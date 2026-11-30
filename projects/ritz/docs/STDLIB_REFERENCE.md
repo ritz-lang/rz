@@ -101,6 +101,7 @@ itself.
 6. [I/O Operations](#io-operations)
    - [io](#io) - Console I/O
    - [fs](#fs) - Filesystem operations
+   - [fs.atomic](#fsatomic) - LockFile and crash-safe whole-file replacement
    - [fd](#fd) - Owned file descriptors, pipes
    - [iovec](#iovec) - Vectored I/O for scatter/gather writes
 7. [Networking](#networking)
@@ -2689,6 +2690,52 @@ fn in_dir(dir: StrView) -> i32
                 Ok(_) => 0
                 Err(e) => e.code()
         Err(e) => e.code()
+```
+
+---
+
+### fs.atomic
+
+**Module**: `ritzlib.fs.atomic`
+
+Crash-safe whole-file replacement: git's `.lock` protocol. `LockFile.acquire`
+creates `<path>.lock` with `O_CREAT|O_EXCL`; `commit` fsyncs the lock, renames
+it over the target and fsyncs the target's directory, so a crash leaves either
+the old file or the new one, never a torn one. Dropping a `LockFile` without
+committing unlinks the lock and leaves the target as it was. `write_atomic` is
+the whole sequence. Linux-only (`O_EXCL`, `fsync`).
+
+| Item | Signature | Description |
+|------|-----------|-------------|
+| `LockFile.acquire` | `fn(path: StrView) -> Result<LockFile, LockError>` | Create and hold `<path>.lock`. `Err(Held)` when another writer has it; `Err(Failed(e))` for another create error |
+| `LockFile.write_all` | `fn(self: @&LockFile, bytes: Span<u8>) -> Result<(), Errno>` | The `Write` trait: write the replacement's bytes into the lock |
+| `LockFile.commit` | `fn(self: LockFile) -> Result<(), Errno>` | fsync the lock, rename it over the target, fsync the directory; takes the lock |
+| `write_atomic` | `fn(path: StrView, bytes: Span<u8>) -> Result<(), Errno>` | Acquire, write and commit. `Err(Exist)` while another writer holds it |
+| `LockError.errno` | `fn(self: LockError) -> Errno` | `Held` is `Exist`; `Failed(e)` is `e` |
+
+A regular target's permission bits are carried to the replacement. A symlink
+is replaced by a regular file at mode 0644 and its target is left untouched,
+as git replaces the link.
+
+```ritz
+import ritzlib.errno { Errno }
+import ritzlib.fs.atomic { LockFile, Write, write_atomic }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+
+# Replace `path` with `bytes`, or leave what was there: Err says why not.
+fn save(path: StrView, bytes: Span<u8>) -> Result<(), Errno>
+    write_atomic(path, bytes)
+
+# The same, spelled out when the bytes are built in more than one piece.
+fn save_streamed(path: StrView, first: Span<u8>, rest: Span<u8>) -> Result<(), Errno>
+    var lock: LockFile = match LockFile.acquire(path)
+        Ok(l) => l
+        Err(e) => return Err(e.errno())
+    lock.write_all(first)?
+    lock.write_all(rest)?
+    lock.commit()
 ```
 
 ---

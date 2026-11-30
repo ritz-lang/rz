@@ -1,0 +1,152 @@
+# ritzlib/fs/atomic.ritz - crash-safe whole-file replacement (git-style .lock)
+#
+# A writer that must replace a file without ever leaving it torn creates
+# `<path>.lock` exclusively, streams the new contents into it, and renames it
+# over the target once they reach the storage device. A crash or a second
+# writer at any point leaves the old file whole: only commit's rename touches
+# the target.
+#
+#     match write_atomic("config", bytes)
+#         Ok(_) => ...
+#         Err(e) => ...            # Err(Exist) while another writer holds it
+#
+# Linux only: O_EXCL and fsync are the mechanism, so ritzlib/ritz.toml's
+# `only_for` leaves this module out of a Harland archive.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_open }
+import ritzlib.fs { lstat, mode_is_file, path_dirname, rename, unlink }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_with_cap }
+import ritzlib.strview { StrView }
+import ritzlib.sys
+
+# 0644: the mode a new target gets, as fs.write_file gives one.
+const LOCK_DEFAULT_MODE: i32 = 420
+# 0777: the permission bits within st_mode.
+const LOCK_MODE_MASK: i32 = 511
+# The name a writer's lock file adds to the target's.
+const LOCK_SUFFIX: StrView = ".lock"
+
+# Why a LockFile was not acquired.
+pub enum LockError
+    Held                # another writer holds <path>.lock
+    Failed(Errno)       # the lock file could not be created for another reason
+
+impl LockError
+    # The Errno a write_atomic caller sees: Held is Exist, as git reports a
+    # file another writer has locked; Failed carries the create's own errno.
+    pub fn errno(self: LockError) -> Errno
+        match self
+            Held => Errno.Exist
+            Failed(e) => e
+
+# A byte sink a file is built in before it is committed: every byte written
+# reaches the target together, on commit, or none of them does.
+pub trait Write
+    fn write_all(self: @&Self, bytes: Span<u8>) -> Result<(), Errno>
+
+# The lock file a writer holds over `target` until commit replaces it.
+# Dropping one that was not committed unlinks the lock, so the target keeps
+# the contents it had.
+pub struct LockFile
+    target: String      # the file commit renames over
+    lock: String        # target + ".lock", written until commit
+    fd: Fd              # the lock's descriptor, closed once committed
+    committed: bool     # false until the rename: Drop then rolls back
+
+impl LockFile
+    # Create `<path>.lock` with O_CREAT|O_EXCL and hold it for writing.
+    # Err(Held) when another writer has the lock, Err(Failed(e)) for any
+    # other create failure. A regular target's permission bits are carried to
+    # the lock, and so to the committed file; a symlink is replaced by a
+    # regular file with the default mode, as git replaces the link.
+    pub fn acquire(path: StrView) -> Result<LockFile, LockError>
+        var target: String = string_with_cap(path.len + 1)
+        if not target.push_str(path)
+            return Err(LockError.Failed(Errno.NoMem))
+        var lock: String = string_with_cap(path.len + LOCK_SUFFIX.len)
+        if not lock.push_str(path) or not lock.push_str(LOCK_SUFFIX)
+            return Err(LockError.Failed(Errno.NoMem))
+
+        # A missing or unstattable target is a new file at the default mode;
+        # the open below reports the failure that matters.
+        var mode: i32 = LOCK_DEFAULT_MODE
+        var preserve: bool = false
+        match lstat(path)
+            Ok(st) =>
+                if mode_is_file(st.st_mode)
+                    mode = st.st_mode & LOCK_MODE_MASK
+                    preserve = true
+            Err(_) => pass
+
+        var fd: Fd = match fd_open(lock.as_view(), O_WRONLY | O_CREAT | O_EXCL, mode)
+            Ok(f) => f
+            Err(e) => return Err(lock_error(e))
+
+        if preserve
+            # open(2) masks `mode` with the umask; fchmod restores the bits
+            # the target had.
+            match fd.chmod(mode)
+                Ok(_) => pass
+                Err(e) =>
+                    fd.close()
+                    unlink(lock.as_view())
+                    return Err(LockError.Failed(e))
+
+        Ok(LockFile { target: target, lock: lock, fd: fd, committed: false })
+
+    # Make the bytes written to the lock the target's contents: fsync the
+    # lock, rename it over the target, then fsync the target's directory, so
+    # a crash after Ok leaves the new file, never a torn or missing one.
+    # Err(errno) from the step that failed; before the rename the target is
+    # untouched and drop unlinks the lock.
+    pub fn commit(self: LockFile) -> Result<(), Errno>
+        self.fd.fsync()?
+        self.fd.close()?
+        rename(self.lock.as_view(), self.target.as_view())?
+        self.committed = true
+        sync_parent(self.target.as_view())
+
+impl Write for LockFile
+    fn write_all(self: @&LockFile, bytes: Span<u8>) -> Result<(), Errno>
+        self.fd.write_all(bytes)
+
+impl Drop for LockFile
+    fn drop(self: @&LockFile)
+        self.fd.close()
+        if not self.committed
+            # The target was never renamed over, so removing the lock is the
+            # rollback. A lock already gone is fine: Drop has no caller to
+            # report cleanup to.
+            unlink(self.lock.as_view())
+
+# Replace `path` with `bytes`, atomically and durably: a crash or a second
+# writer leaves either the old contents or the new, never a mix or neither.
+# Bytes are the file's whole contents, and an empty span truncates it.
+# Err(Exist) while another writer holds `<path>.lock`; any other Err from
+# the create, the write, the fsync or the rename.
+pub fn write_atomic(path: StrView, bytes: Span<u8>) -> Result<(), Errno>
+    var lock: LockFile = match LockFile.acquire(path)
+        Ok(l) => l
+        Err(e) => return Err(e.errno())
+    lock.write_all(bytes)?
+    lock.commit()
+
+# The LockError the open of a lock file failed with: Exist is another
+# writer's lock; anything else is the create's own failure.
+fn lock_error(e: Errno) -> LockError
+    match e
+        Exist => LockError.Held
+        _ => LockError.Failed(e)
+
+# Make a rename in `path`'s directory durable by fsyncing the directory
+# itself. Err(errno) when it cannot be opened or fsynced; the file is already
+# in place, so that is a durability failure, not a lost write.
+fn sync_parent(path: StrView) -> Result<(), Errno>
+    var dir: Fd = match fd_open(path_dirname(path), O_RDONLY | O_DIRECTORY, 0)
+        Ok(d) => d
+        Err(e) => return Err(e)
+    defer dir.close()
+    dir.fsync()

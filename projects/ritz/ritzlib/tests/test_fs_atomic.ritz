@@ -1,0 +1,441 @@
+# ritzlib.fs.atomic: crash-safe whole-file replacement (LockFile + write_atomic).
+#
+#   LockFile.acquire(path) -> Result<LockFile, LockError>
+#       creates "path.lock" with O_CREAT|O_EXCL; Err(Held) when a writer has it
+#   LockFile.write_all(bytes: Span<u8>) -> Result<(), Errno>   (the Write trait)
+#   LockFile.commit() -> Result<(), Errno>
+#       fsync the lock, rename it over the target, fsync the directory
+#   write_atomic(path, bytes: Span<u8>) -> Result<(), Errno>
+#
+# A LockFile dropped before commit unlinks its ".lock" and leaves the target
+# exactly as it was: the target is only ever touched by the rename in commit.
+#
+# Each test owns its fixtures under a sandbox_path, named by pid, and removes
+# them before asserting, so a failure does not leave files for the next run.
+
+import ritzlib.fs
+import ritzlib.fs.atomic
+import ritzlib.sys
+import ritzlib.errno
+import ritzlib.string
+import ritzlib.strview
+import ritzlib.span
+import ritzlib.result
+import ritzlib.testlib
+
+# ============================================================================
+# Helpers
+# ============================================================================
+
+# The file a writer locks: the target's path plus ".lock".
+fn lock_of(path: StrView) -> String
+    var s: String = string_from(path)
+    s.push_str(".lock")
+    s
+
+# Best effort: a fixture that was never created is already clean.
+fn remove(path: StrView)
+    unlink(path)
+
+# True when `path` holds exactly `want`; fails the calling test if it cannot
+# be read, which is itself a bug in the fixture.
+[[test_helper]]
+fn holds(path: StrView, want: StrView) -> bool
+    match read_file(path)
+        Ok(s) => s.eq(want)
+        Err(_) =>
+            assert false, "read the fixture back"
+            false
+
+# The permission bits of `path` (the link itself), or -1.
+fn perm_bits(path: StrView) -> i32
+    match lstat(path)
+        Ok(st) => st.st_mode & 0x1FF
+        Err(_) => -1
+
+# Acquire `path`, write `data` into its lock, and let it drop uncommitted:
+# the same write write_atomic makes, stopping before the rename.
+fn write_then_drop(path: StrView, data: StrView) -> bool
+    var lock: LockFile = match LockFile.acquire(path)
+        Ok(l) => l
+        Err(_) => return false
+    match lock.write_all(span_from_strview(data))
+        Ok(_) => pass
+        Err(_) => return false
+    true
+
+# Acquire `path`, write a prefix, then fail the write the way a full or
+# failing device does, and drop uncommitted. True only when both the partial
+# write and the failing one behaved as the test expects.
+fn write_failing_then_drop(path: StrView, prefix: StrView) -> bool
+    var lock: LockFile = match LockFile.acquire(path)
+        Ok(l) => l
+        Err(_) => return false
+    match lock.write_all(span_from_strview(prefix))
+        Ok(_) => pass
+        Err(_) => return false
+    # write(2) of a null buffer: the kernel refuses it with EFAULT, after
+    # taking the bytes above. The lock keeps a torn prefix; the target is only
+    # touched by commit's rename, which never runs.
+    var failed: bool = false
+    match lock.write_all(Span<u8> { ptr: null, len: 4 })
+        Ok(_) => pass
+        Err(_) => failed = true
+    failed
+
+# ============================================================================
+# Acquire
+# ============================================================================
+
+[[test]]
+fn test_acquire_creates_lock_and_second_writer_is_held() -> i32
+    let path: String = sandbox_path("fs_atomic_held", "t")
+    let lock: String = lock_of(path.as_view())
+    remove(path.as_view())
+    remove(lock.as_view())
+
+    var first: LockFile = match LockFile.acquire(path.as_view())
+        Ok(l) => l
+        Err(_) => return 1
+    let lock_exists: bool = path_exists(lock.as_view())
+
+    var held: bool = false
+    var held_err: Errno = Errno.Inval
+    match LockFile.acquire(path.as_view())
+        Ok(_) => pass
+        Err(e) =>
+            held = true
+            held_err = e.errno()
+
+    if not lock_exists
+        return 2
+    if not held
+        return 3
+    match held_err
+        Exist => pass
+        _ => return 4
+    0
+
+[[test]]
+fn test_acquire_keeps_the_existing_target_untouched() -> i32
+    let path: String = sandbox_path("fs_atomic_keep", "t")
+    let lock: String = lock_of(path.as_view())
+    remove(path.as_view())
+    remove(lock.as_view())
+    match write_file(path.as_view(), "old")
+        Ok(_) => pass
+        Err(_) => return 1
+
+    var l: LockFile = match LockFile.acquire(path.as_view())
+        Ok(x) => x
+        Err(_) =>
+            remove(path.as_view())
+            return 2
+    let intact: bool = holds(path.as_view(), "old")
+    let lock_exists: bool = path_exists(lock.as_view())
+    var wrote: bool = false
+    match l.write_all(span_from_strview("new"))
+        Ok(_) => wrote = true
+        Err(_) => pass
+    let still_intact: bool = holds(path.as_view(), "old")
+    remove(path.as_view())
+
+    if not intact
+        return 3
+    if not lock_exists
+        return 4
+    if not wrote
+        return 5
+    if not still_intact
+        return 6
+    0
+
+[[test]]
+fn test_acquire_failed_reports_the_create_errno() -> i32
+    # The lock's parent directory does not exist: the create is NoEnt.
+    let base: String = sandbox_path("fs_atomic_nodir", "d")
+    let path: String = path_join(base.as_view(), "missing/file")
+
+    var failed: bool = false
+    var err: Errno = Errno.Inval
+    match LockFile.acquire(path.as_view())
+        Ok(_) => pass
+        Err(e) =>
+            failed = true
+            err = e.errno()
+
+    if not failed
+        return 1
+    match err
+        NoEnt => pass
+        _ => return 2
+    0
+
+[[test]]
+fn test_acquire_preserves_the_target_mode() -> i32
+    let path: String = sandbox_path("fs_atomic_mode", "t")
+    let lock: String = lock_of(path.as_view())
+    remove(path.as_view())
+    remove(lock.as_view())
+    match write_file(path.as_view(), "x")
+        Ok(_) => pass
+        Err(_) => return 1
+    match chmod(path.as_view(), 384)  # 0600
+        Ok(_) => pass
+        Err(_) => return 2
+
+    var l: LockFile = match LockFile.acquire(path.as_view())
+        Ok(x) => x
+        Err(_) =>
+            remove(path.as_view())
+            return 3
+    let lock_mode: i32 = perm_bits(lock.as_view())
+
+    remove(lock.as_view())
+    remove(path.as_view())
+    if lock_mode != 384
+        return 4
+    0
+
+# ============================================================================
+# Rollback
+# ============================================================================
+
+[[test]]
+fn test_drop_without_commit_keeps_target_and_removes_lock() -> i32
+    let path: String = sandbox_path("fs_atomic_drop", "t")
+    let lock: String = lock_of(path.as_view())
+    remove(path.as_view())
+    remove(lock.as_view())
+    match write_file(path.as_view(), "old")
+        Ok(_) => pass
+        Err(_) => return 1
+
+    let wrote: bool = write_then_drop(path.as_view(), "part")
+    let intact: bool = holds(path.as_view(), "old")
+    let lock_gone: bool = not path_exists(lock.as_view())
+    remove(path.as_view())
+    remove(lock.as_view())
+    if not wrote
+        return 2
+    if not intact
+        return 3
+    if not lock_gone
+        return 4
+    0
+
+[[test]]
+fn test_write_failure_midway_keeps_the_old_file() -> i32
+    let path: String = sandbox_path("fs_atomic_fault", "t")
+    let lock: String = lock_of(path.as_view())
+    remove(path.as_view())
+    remove(lock.as_view())
+    match write_file(path.as_view(), "old")
+        Ok(_) => pass
+        Err(_) => return 1
+
+    let failed: bool = write_failing_then_drop(path.as_view(), "torn prefix")
+    let intact: bool = holds(path.as_view(), "old")
+    let lock_gone: bool = not path_exists(lock.as_view())
+    remove(path.as_view())
+    remove(lock.as_view())
+    if not failed
+        return 2
+    if not intact
+        return 3
+    if not lock_gone
+        return 4
+    0
+
+[[test]]
+fn test_commit_failure_leaves_target_and_removes_lock() -> i32
+    # A rename cannot replace a directory with a file: commit fails and the
+    # directory, like any target commit cannot replace, is left as it was.
+    let target: String = sandbox_path("fs_atomic_dir", "d")
+    let lock: String = lock_of(target.as_view())
+    remove(target.as_view())
+    remove(lock.as_view())
+    match mkdir(target.as_view(), 493)  # 0755
+        Ok(_) => pass
+        Err(_) => return 1
+
+    let rejected: bool = match write_atomic(target.as_view(), span_from_strview("new"))
+        Ok(_) => false
+        Err(_) => true
+    let still_dir: bool = is_dir(target.as_view())
+    let lock_gone: bool = not path_exists(lock.as_view())
+    rmdir(target.as_view())
+    if not rejected
+        return 2
+    if not still_dir
+        return 3
+    if not lock_gone
+        return 4
+    0
+
+# ============================================================================
+# Commit
+# ============================================================================
+
+[[test]]
+fn test_commit_replaces_contents_and_removes_lock() -> i32
+    let path: String = sandbox_path("fs_atomic_commit", "t")
+    let lock: String = lock_of(path.as_view())
+    remove(path.as_view())
+    remove(lock.as_view())
+    match write_file(path.as_view(), "old")
+        Ok(_) => pass
+        Err(_) => return 1
+
+    var l: LockFile = match LockFile.acquire(path.as_view())
+        Ok(x) => x
+        Err(_) =>
+            remove(path.as_view())
+            return 2
+    var wrote: bool = false
+    match l.write_all(span_from_strview("new bytes"))
+        Ok(_) => wrote = true
+        Err(_) => pass
+    var committed: bool = false
+    if wrote
+        match l.commit()
+            Ok(_) => committed = true
+            Err(_) => pass
+
+    let content_ok: bool = holds(path.as_view(), "new bytes")
+    let lock_gone: bool = not path_exists(lock.as_view())
+    remove(path.as_view())
+    remove(lock.as_view())
+    if not wrote
+        return 3
+    if not committed
+        return 4
+    if not content_ok
+        return 5
+    if not lock_gone
+        return 6
+    0
+
+# ============================================================================
+# write_atomic
+# ============================================================================
+
+[[test]]
+fn test_write_atomic_creates_a_missing_target() -> i32
+    let path: String = sandbox_path("fs_atomic_create", "t")
+    let lock: String = lock_of(path.as_view())
+    remove(path.as_view())
+    remove(lock.as_view())
+
+    let wrote: bool = match write_atomic(path.as_view(), span_from_strview("hello"))
+        Ok(_) => true
+        Err(_) => false
+    let content_ok: bool = holds(path.as_view(), "hello")
+    let lock_gone: bool = not path_exists(lock.as_view())
+    remove(path.as_view())
+    if not wrote
+        return 1
+    if not content_ok
+        return 2
+    if not lock_gone
+        return 3
+    0
+
+[[test]]
+fn test_write_atomic_replaces_an_existing_file() -> i32
+    let path: String = sandbox_path("fs_atomic_replace", "t")
+    let lock: String = lock_of(path.as_view())
+    remove(path.as_view())
+    remove(lock.as_view())
+    match write_file(path.as_view(), "old")
+        Ok(_) => pass
+        Err(_) => return 1
+
+    let wrote: bool = match write_atomic(path.as_view(), span_from_strview("new"))
+        Ok(_) => true
+        Err(_) => false
+    let content_ok: bool = holds(path.as_view(), "new")
+    remove(path.as_view())
+    if not wrote
+        return 2
+    if not content_ok
+        return 3
+    0
+
+[[test]]
+fn test_write_atomic_preserves_the_target_mode() -> i32
+    let path: String = sandbox_path("fs_atomic_perm", "t")
+    let lock: String = lock_of(path.as_view())
+    remove(path.as_view())
+    remove(lock.as_view())
+    match write_file(path.as_view(), "old")
+        Ok(_) => pass
+        Err(_) => return 1
+    match chmod(path.as_view(), 384)  # 0600
+        Ok(_) => pass
+        Err(_) => return 2
+
+    let wrote: bool = match write_atomic(path.as_view(), span_from_strview("new"))
+        Ok(_) => true
+        Err(_) => false
+    let mode: i32 = perm_bits(path.as_view())
+    remove(path.as_view())
+    if not wrote
+        return 3
+    if mode != 384
+        return 4
+    0
+
+[[test]]
+fn test_write_atomic_replaces_a_symlink_not_its_target() -> i32
+    let real: String = sandbox_path("fs_atomic_link_target", "t")
+    let link: String = sandbox_path("fs_atomic_link_name", "t")
+    let lock: String = lock_of(link.as_view())
+    remove(real.as_view())
+    remove(link.as_view())
+    remove(lock.as_view())
+    match write_file(real.as_view(), "old")
+        Ok(_) => pass
+        Err(_) => return 1
+    match symlink(real.as_view(), link.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            remove(real.as_view())
+            return 2
+
+    let wrote: bool = match write_atomic(link.as_view(), span_from_strview("new"))
+        Ok(_) => true
+        Err(_) => false
+    let link_is_file: bool = is_file(link.as_view()) and not is_symlink(link.as_view())
+    let link_ok: bool = holds(link.as_view(), "new")
+    let target_ok: bool = holds(real.as_view(), "old")
+    remove(link.as_view())
+    remove(real.as_view())
+    if not wrote
+        return 3
+    if not link_is_file
+        return 4
+    if not link_ok
+        return 5
+    if not target_ok
+        return 6
+    0
+
+[[test]]
+fn test_write_atomic_writes_empty_bytes() -> i32
+    let path: String = sandbox_path("fs_atomic_empty", "t")
+    let lock: String = lock_of(path.as_view())
+    remove(path.as_view())
+    remove(lock.as_view())
+
+    var empty: [1]u8
+    let wrote: bool = match write_atomic(path.as_view(), Span<u8> { ptr: @empty[0], len: 0 })
+        Ok(_) => true
+        Err(_) => false
+    let content_ok: bool = holds(path.as_view(), "")
+    remove(path.as_view())
+    if not wrote
+        return 1
+    if not content_ok
+        return 2
+    0

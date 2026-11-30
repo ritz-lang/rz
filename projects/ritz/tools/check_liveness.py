@@ -106,6 +106,9 @@ RITZLIB_ALLOWLIST = {
                       "lands with the interpreters",
     "math/hyperbolic.ritz": "the f64 hyperbolic API; its first production "
                             "importer lands with the interpreters",
+    "fs/atomic.ritz": "the LockFile and write_atomic replacement for Deckard's "
+                      "refs, index and config (epic #5190); its first production "
+                      "importer lands with Deckard",
 }
 
 # A `.ritz` file with one of these as a directory component, or named test_*,
