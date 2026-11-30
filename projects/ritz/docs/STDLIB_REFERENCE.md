@@ -135,6 +135,7 @@ itself.
     - [json](#json) - JSON parsing
     - [regex](#regex) - Regular expressions, linear time
     - [glob](#glob) - Shell-style path patterns (`**/*.ritz`)
+    - [shlex](#shlex) - POSIX shell word splitting and quoting
     - [utf8](#utf8) - Decoding UTF-8 one code point at a time
     - [unicode](#unicode) - Character properties: category, identifiers, case, digits
     - [utf16](#utf16) - UTF-16 code units, lone surrogates, and WTF-8
@@ -4446,6 +4447,52 @@ fn test_glob_example() -> i32
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `g.matches(path)` | `fn(path: StrView) -> bool` | True when the pattern matches all of `path` |
+
+### shlex
+
+**Module**: `ritzlib.shlex`
+
+`split` reads a command line the way a POSIX shell splits words: single
+quotes, double quotes (a backslash escapes `$`, `` ` ``, `"`, `\` or a
+newline), a backslash outside quotes, and runs of space, tab, CR and LF.
+`split_with_comments` also drops a `#` comment to end of line. Nothing is
+expanded: `$x`, `` `cmd` `` and `*` come back as written. An unterminated
+quote or a trailing backslash is a `ShlexError`, whose `describe()` names
+the byte offset. `quote` makes one word safe to paste into `sh`; `join`
+does that for an argv, so `split(join(words))` returns `words`.
+
+```ritz
+import ritzlib.gvec
+import ritzlib.shlex
+import ritzlib.string
+import ritzlib.strview
+
+[[test]]
+fn test_shlex_example() -> i32
+    match split("cat \"a b\" 'c d'")
+        Ok(words) =>
+            assert words.len() == 3
+            assert words[0].eq("cat") and words[1].eq("a b") and words[2].eq("c d")
+        Err(_) =>
+            assert false, "a quoted line splits"
+    assert quote("a b").eq("'a b'")
+    var argv: [2]StrView = ["a b", "c"]
+    assert join(@argv).eq("'a b' c")
+    0
+```
+
+| Function | Signature | Description |
+|---|---|---|
+| `split` | `fn(s: StrView) -> Result<Vec<String>, ShlexError>` | POSIX words, no comments |
+| `split_with_comments` | `fn(s: StrView) -> Result<Vec<String>, ShlexError>` | As `split`, `#` to newline is a comment |
+| `quote` | `fn(s: StrView) -> String` | One word, escaped for `sh` |
+| `join` | `fn(words: [StrView]) -> String` | An argv as one shell-safe line |
+
+**Methods** (`impl ShlexError`):
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `e.describe()` | `fn(self: ShlexError) -> String` | The failure as one line |
 
 ### utf8
 
