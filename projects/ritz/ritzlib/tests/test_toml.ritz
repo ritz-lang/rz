@@ -1,0 +1,804 @@
+# Test suite for ritzlib/toml.ritz (AGAST #5099)
+#
+# Unit tests per TOML construct and per error kind.  The corpus test lives in
+# test_toml_corpus.ritz and checks every `ritz.toml` in the repo against a
+# reference dump produced by Python's `tomllib`.
+# Run with: ./rz test ritz/ritzlib/tests
+
+import ritzlib.toml
+import ritzlib.string
+import ritzlib.strview
+import ritzlib.gvec
+import ritzlib.result
+import ritzlib.option
+import ritzlib.span
+import ritzlib.fs
+
+# =============================================================================
+# Helpers.  Result is move-only, so each check matches it where it is.
+# =============================================================================
+
+# Error kinds as numbers, so a test compares one i32.
+const K_NONE: i32 = 0 - 1
+const K_UNEXPECTED_END: i32 = 1
+const K_UNEXPECTED_CHAR: i32 = 2
+const K_EXPECTED_EQUALS: i32 = 3
+const K_EXPECTED_VALUE: i32 = 4
+const K_EXPECTED_NEWLINE: i32 = 5
+const K_UNTERMINATED_STRING: i32 = 6
+const K_INVALID_ESCAPE: i32 = 7
+const K_INVALID_NUMBER: i32 = 8
+const K_INVALID_KEY: i32 = 9
+const K_EXPECTED_BRACKET: i32 = 10
+const K_EXPECTED_BRACE: i32 = 11
+const K_EXPECTED_COMMA: i32 = 12
+const K_DUPLICATE_KEY: i32 = 13
+const K_INVALID_TABLE: i32 = 14
+const K_OUT_OF_MEMORY: i32 = 15
+
+fn kind_code(k: TomlErrorKind) -> i32
+    match k
+        UnexpectedEnd => K_UNEXPECTED_END
+        UnexpectedChar => K_UNEXPECTED_CHAR
+        ExpectedEquals => K_EXPECTED_EQUALS
+        ExpectedValue => K_EXPECTED_VALUE
+        ExpectedNewline => K_EXPECTED_NEWLINE
+        UnterminatedString => K_UNTERMINATED_STRING
+        InvalidEscape => K_INVALID_ESCAPE
+        InvalidNumber => K_INVALID_NUMBER
+        InvalidKey => K_INVALID_KEY
+        ExpectedBracket => K_EXPECTED_BRACKET
+        ExpectedBrace => K_EXPECTED_BRACE
+        ExpectedComma => K_EXPECTED_COMMA
+        DuplicateKey => K_DUPLICATE_KEY
+        InvalidTable => K_INVALID_TABLE
+        OutOfMemory => K_OUT_OF_MEMORY
+
+fn err_code(input: StrView) -> i32
+    match toml_parse(input)
+        Ok(d) => K_NONE
+        Err(e) => kind_code(e.kind)
+
+fn err_line(input: StrView) -> i64
+    match toml_parse(input)
+        Ok(d) => 0 - 1
+        Err(e) => e.line
+
+fn err_column(input: StrView) -> i64
+    match toml_parse(input)
+        Ok(d) => 0 - 1
+        Err(e) => e.column
+
+fn parses(input: StrView) -> bool
+    match toml_parse(input)
+        Ok(d) => true
+        Err(e) => false
+
+fn is_some(o: Option<@TomlValue>) -> bool
+    match o
+        Some(v) => true
+        None => false
+
+fn str_none(o: Option<StrView>) -> bool
+    match o
+        Some(v) => false
+        None => true
+
+fn int_none(o: Option<i64>) -> bool
+    match o
+        Some(v) => false
+        None => true
+
+fn bool_none(o: Option<bool>) -> bool
+    match o
+        Some(v) => false
+        None => true
+
+fn str_is(o: Option<StrView>, want: StrView) -> bool
+    match o
+        Some(sv) => sv.eq(want)
+        None => false
+
+fn val_str(v: @TomlValue, want: StrView) -> bool
+    str_is(v.get_string(), want)
+
+fn val_int(v: @TomlValue, want: i64) -> bool
+    match v.get_integer()
+        Some(n) => n == want
+        None => false
+
+fn val_bool(v: @TomlValue, want: bool) -> bool
+    match v.get_bool()
+        Some(b) => b == want
+        None => false
+
+fn doc_str(d: @TomlDocument, key: StrView, want: StrView) -> bool
+    match d.get(key)
+        Some(v) => val_str(v, want)
+        None => false
+
+fn doc_int(d: @TomlDocument, key: StrView, want: i64) -> bool
+    match d.get(key)
+        Some(v) => val_int(v, want)
+        None => false
+
+fn doc_bool(d: @TomlDocument, key: StrView, want: bool) -> bool
+    match d.get(key)
+        Some(v) => val_bool(v, want)
+        None => false
+
+# =============================================================================
+# Documents, comments, whitespace
+# =============================================================================
+
+[[test]]
+fn test_empty_document() -> i32
+    let d: TomlDocument = match toml_parse("")
+        Ok(d) => d
+        Err(e) => return 1
+    assert d.len() == 0
+    0
+
+[[test]]
+fn test_only_comments_and_blank_lines() -> i32
+    assert parses("# a comment\n\n   \t\n# another\n")
+    0
+
+[[test]]
+fn test_trailing_comment_and_crlf() -> i32
+    assert parses("a = 1 # one\r\nb = 2\r\n")
+    0
+
+# =============================================================================
+# Basic values
+# =============================================================================
+
+[[test]]
+fn test_basic_string() -> i32
+    let d: TomlDocument = match toml_parse("name = \"ritz\"")
+        Ok(d) => d
+        Err(e) => return 1
+    let v: @TomlValue = match d.get("name")
+        Some(v) => v
+        None => return 1
+    assert val_str(v, "ritz")
+    0
+
+[[test]]
+fn test_basic_string_escapes() -> i32
+    let d: TomlDocument = match toml_parse("s = \"a\\tb\\nc\\\"d\\\\e\"")
+        Ok(d) => d
+        Err(e) => return 1
+    let v: @TomlValue = match d.get("s")
+        Some(v) => v
+        None => return 1
+    assert val_str(v, "a\tb\nc\"d\\e")
+    0
+
+[[test]]
+fn test_basic_string_unicode_escape() -> i32
+    let d: TomlDocument = match toml_parse("s = \"\\u00e9\\U0001F600\"")
+        Ok(d) => d
+        Err(e) => return 1
+    let v: @TomlValue = match d.get("s")
+        Some(v) => v
+        None => return 1
+    match v.get_string()
+        Some(sv) =>
+            # é is 2 bytes, the emoji 4.
+            assert sv.len == 6
+        None =>
+            assert false
+    0
+
+[[test]]
+fn test_literal_string_no_escapes() -> i32
+    let d: TomlDocument = match toml_parse("path = 'C:\\Users\\n'")
+        Ok(d) => d
+        Err(e) => return 1
+    let v: @TomlValue = match d.get("path")
+        Some(v) => v
+        None => return 1
+    assert val_str(v, "C:\\Users\\n")
+    0
+
+[[test]]
+fn test_multiline_basic_string() -> i32
+    let d: TomlDocument = match toml_parse("s = \"\"\"\nline1\nline2\"\"\"")
+        Ok(d) => d
+        Err(e) => return 1
+    let v: @TomlValue = match d.get("s")
+        Some(v) => v
+        None => return 1
+    assert val_str(v, "line1\nline2")
+    0
+
+[[test]]
+fn test_multiline_basic_line_ending_backslash() -> i32
+    let d: TomlDocument = match toml_parse("s = \"\"\"\na \\\n   b\"\"\"")
+        Ok(d) => d
+        Err(e) => return 1
+    let v: @TomlValue = match d.get("s")
+        Some(v) => v
+        None => return 1
+    assert val_str(v, "a b")
+    0
+
+[[test]]
+fn test_multiline_literal_string() -> i32
+    let d: TomlDocument = match toml_parse("s = '''\nraw \\n stays'''")
+        Ok(d) => d
+        Err(e) => return 1
+    let v: @TomlValue = match d.get("s")
+        Some(v) => v
+        None => return 1
+    assert val_str(v, "raw \\n stays")
+    0
+
+[[test]]
+fn test_integers() -> i32
+    let d: TomlDocument = match toml_parse("a = 0\nb = 42\nc = -17\nd = +9\ne = 1_000_000\nf = 0xff\ng = 0o755\nh = 0b101")
+        Ok(d) => d
+        Err(e) => return 1
+    assert doc_int(@d, "a", 0)
+    assert doc_int(@d, "b", 42)
+    assert doc_int(@d, "c", 0 - 17)
+    assert doc_int(@d, "d", 9)
+    assert doc_int(@d, "e", 1000000)
+    assert doc_int(@d, "f", 255)
+    assert doc_int(@d, "g", 493)
+    assert doc_int(@d, "h", 5)
+    0
+
+# =============================================================================
+# Tables, dotted keys, arrays of tables
+# =============================================================================
+
+# ritz1 does not yet type a method call on a match-arm binding (AGAST #5033's
+# class: "Cannot call method 'get_field' on unknown type"), so each payload is
+# bound to a typed `let` first, exactly as ritzlib/tests/test_json.ritz does.
+fn sub_of(d: @TomlDocument, table: StrView, key: StrView) -> Option<@TomlValue>
+    match d.get(table)
+        Some(t) =>
+            let v: @TomlValue = t
+            v.get_field(key)
+        None => None
+
+fn str_field(v: @TomlValue, key: StrView) -> Option<StrView>
+    match v.get_field(key)
+        Some(x) =>
+            let val: @TomlValue = x
+            val.get_string()
+        None => None
+
+fn dsub_str(d: @TomlDocument, table: StrView, key: StrView) -> Option<StrView>
+    match d.get(table)
+        Some(t) =>
+            let v: @TomlValue = t
+            str_field(v, key)
+        None => None
+
+fn sub2_of(d: @TomlDocument, t1: StrView, t2: StrView, key: StrView) -> Option<@TomlValue>
+    match d.get(t1)
+        Some(t) =>
+            let v: @TomlValue = t
+            match v.get_field(t2)
+                Some(u) =>
+                    let w: @TomlValue = u
+                    w.get_field(key)
+                None => None
+        None => None
+
+[[test]]
+fn test_table_header() -> i32
+    let d: TomlDocument = match toml_parse("[package]\nname = \"ritz\"\nversion = \"0.1.0\"")
+        Ok(d) => d
+        Err(e) => return 1
+    assert d.len() == 1
+    assert str_is(dsub_str(@d, "package", "name"), "ritz")
+    assert str_is(dsub_str(@d, "package", "version"), "0.1.0")
+    0
+
+[[test]]
+fn test_nested_table_header() -> i32
+    let d: TomlDocument = match toml_parse("[a.b]\nx = 1")
+        Ok(d) => d
+        Err(e) => return 1
+    match sub_of(@d, "a", "b")
+        Some(b) =>
+            let bv: @TomlValue = b
+            match bv.get_field("x")
+                Some(x) =>
+                    assert val_int(x, 1)
+                None =>
+                    assert false
+        None =>
+            assert false
+    0
+
+[[test]]
+fn test_dotted_key() -> i32
+    let d: TomlDocument = match toml_parse("a.b.c = 1")
+        Ok(d) => d
+        Err(e) => return 1
+    match sub2_of(@d, "a", "b", "c")
+        Some(c) =>
+            assert val_int(c, 1)
+        None =>
+            assert false
+    0
+
+[[test]]
+fn test_dotted_key_inside_table() -> i32
+    let d: TomlDocument = match toml_parse("[a]\nb.c = 2")
+        Ok(d) => d
+        Err(e) => return 1
+    match sub2_of(@d, "a", "b", "c")
+        Some(c) =>
+            assert val_int(c, 2)
+        None =>
+            assert false
+    0
+
+[[test]]
+fn test_array_of_tables() -> i32
+    let src: StrView = "[[bin]]\nname = \"a\"\n[[bin]]\nname = \"b\""
+    let d: TomlDocument = match toml_parse(src)
+        Ok(d) => d
+        Err(e) => return 1
+    let bins: @TomlValue = match d.get("bin")
+        Some(v) => v
+        None => return 1
+    assert bins.array_len() == 2
+    let first: @TomlValue = match bins.get_index(0)
+        Some(v) => v
+        None => return 1
+    let second: @TomlValue = match bins.get_index(1)
+        Some(v) => v
+        None => return 1
+    match first.get_field("name")
+        Some(n) =>
+            assert val_str(n, "a")
+        None =>
+            assert false
+    match second.get_field("name")
+        Some(n) =>
+            assert val_str(n, "b")
+        None =>
+            assert false
+    0
+
+[[test]]
+fn test_array_of_tables_subtable_belongs_to_last() -> i32
+    let src: StrView = "[[bin]]\nname = \"a\"\n[bin.flags]\nx = true\n[[bin]]\nname = \"b\""
+    let d: TomlDocument = match toml_parse(src)
+        Ok(d) => d
+        Err(e) => return 1
+    let bins: @TomlValue = match d.get("bin")
+        Some(v) => v
+        None => return 1
+    assert bins.array_len() == 2
+    let first: @TomlValue = match bins.get_index(0)
+        Some(v) => v
+        None => return 1
+    let second: @TomlValue = match bins.get_index(1)
+        Some(v) => v
+        None => return 1
+    match first.get_field("flags")
+        Some(f) =>
+            let fv: @TomlValue = f
+            match fv.get_field("x")
+                Some(x) =>
+                    assert val_bool(x, true)
+                None =>
+                    assert false
+        None =>
+            assert false
+    assert not is_some(second.get_field("flags"))
+    0
+
+[[test]]
+fn test_quoted_keys_and_dots_in_them() -> i32
+    let src: StrView = "[bin.\"bf-save-contract.harland\".flags]\nx = 1"
+    let d: TomlDocument = match toml_parse(src)
+        Ok(d) => d
+        Err(e) => return 1
+    match d.get("bin")
+        Some(b) =>
+            let bin: @TomlValue = b
+            match bin.get_field("bf-save-contract.harland")
+                Some(c) =>
+                    let ctab: @TomlValue = c
+                    match ctab.get_field("flags")
+                        Some(f) =>
+                            let fv: @TomlValue = f
+                            match fv.get_field("x")
+                                Some(x) =>
+                                    assert val_int(x, 1)
+                                None =>
+                                    assert false
+                        None =>
+                            assert false
+                None =>
+                    assert false
+        None =>
+            assert false
+    0
+
+[[test]]
+fn test_header_after_implicit_parent_is_allowed() -> i32
+    assert parses("[a.b]\nx = 1\n[a]\ny = 2")
+    0
+
+# =============================================================================
+# Inline tables and arrays
+# =============================================================================
+
+[[test]]
+fn test_inline_table() -> i32
+    let src: StrView = "dep = { path = \"../x\", sources = [\"lib\"] }"
+    let d: TomlDocument = match toml_parse(src)
+        Ok(d) => d
+        Err(e) => return 1
+    let dep: @TomlValue = match d.get("dep")
+        Some(v) => v
+        None => return 1
+    assert dep.table_len() == 2
+    match dep.get_field("path")
+        Some(p) =>
+            assert val_str(p, "../x")
+        None =>
+            assert false
+    match dep.get_field("sources")
+        Some(s) =>
+            let sv: @TomlValue = s
+            assert sv.array_len() == 1
+            match sv.get_index(0)
+                Some(x) =>
+                    assert val_str(x, "lib")
+                None =>
+                    assert false
+        None =>
+            assert false
+    0
+
+[[test]]
+fn test_inline_table_nested() -> i32
+    let d: TomlDocument = match toml_parse("a = { b = { c = 1 } }")
+        Ok(d) => d
+        Err(e) => return 1
+    match d.get("a")
+        Some(a) =>
+            let av: @TomlValue = a
+            match av.get_field("b")
+                Some(b) =>
+                    let bv: @TomlValue = b
+                    match bv.get_field("c")
+                        Some(c) =>
+                            assert val_int(c, 1)
+                        None =>
+                            assert false
+                None =>
+                    assert false
+        None =>
+            assert false
+    0
+
+[[test]]
+fn test_array_values() -> i32
+    let d: TomlDocument = match toml_parse("xs = [1, 2, 3]")
+        Ok(d) => d
+        Err(e) => return 1
+    let xs: @TomlValue = match d.get("xs")
+        Some(v) => v
+        None => return 1
+    assert xs.array_len() == 3
+    match xs.get_index(2)
+        Some(v) =>
+            assert val_int(v, 3)
+        None =>
+            assert false
+    0
+
+[[test]]
+fn test_array_multiline_comments_trailing_comma() -> i32
+    let src: StrView = "xs = [\n  1, # one\n  2,\n]"
+    let d: TomlDocument = match toml_parse(src)
+        Ok(d) => d
+        Err(e) => return 1
+    let xs: @TomlValue = match d.get("xs")
+        Some(v) => v
+        None => return 1
+    assert xs.array_len() == 2
+    0
+
+[[test]]
+fn test_array_of_strings() -> i32
+    let d: TomlDocument = match toml_parse("xs = [\"a\", \"b\"]")
+        Ok(d) => d
+        Err(e) => return 1
+    let xs: @TomlValue = match d.get("xs")
+        Some(v) => v
+        None => return 1
+    match xs.get_index(1)
+        Some(v) =>
+            assert val_str(v, "b")
+        None =>
+            assert false
+    0
+
+# =============================================================================
+# Booleans, floats, datetimes
+# =============================================================================
+
+[[test]]
+fn test_booleans() -> i32
+    let d: TomlDocument = match toml_parse("t = true\nf = false")
+        Ok(d) => d
+        Err(e) => return 1
+    assert doc_bool(@d, "t", true)
+    assert doc_bool(@d, "f", false)
+    0
+
+fn val_float(v: @TomlValue, want: f64) -> bool
+    match v.get_float()
+        Some(f) => f == want
+        None => false
+
+[[test]]
+fn test_floats() -> i32
+    let d: TomlDocument = match toml_parse("a = 1.5\nb = -2.5e2\nc = 1e3\nd = 6.022_140e23")
+        Ok(d) => d
+        Err(e) => return 1
+    match d.get("a")
+        Some(v) =>
+            assert val_float(v, 1.5)
+        None =>
+            assert false
+    match d.get("b")
+        Some(v) =>
+            assert val_float(v, 0.0 - 250.0)
+        None =>
+            assert false
+    match d.get("c")
+        Some(v) =>
+            assert val_float(v, 1000.0)
+        None =>
+            assert false
+    match d.get("d")
+        Some(v) =>
+            let vv: @TomlValue = v
+            match vv.get_float()
+                Some(f) =>
+                    assert f > 6.0e23 and f < 6.1e23
+                None =>
+                    assert false
+        None =>
+            assert false
+    0
+
+[[test]]
+fn test_special_floats() -> i32
+    let d: TomlDocument = match toml_parse("a = inf\nb = -inf\nc = nan")
+        Ok(d) => d
+        Err(e) => return 1
+    match d.get("a")
+        Some(v) =>
+            let vv: @TomlValue = v
+            match vv.get_float()
+                Some(f) =>
+                    assert f > 1.0e300
+                None =>
+                    assert false
+        None =>
+            assert false
+    match d.get("b")
+        Some(v) =>
+            let vv: @TomlValue = v
+            match vv.get_float()
+                Some(f) =>
+                    assert f < 0.0 - 1.0e300
+                None =>
+                    assert false
+        None =>
+            assert false
+    match d.get("c")
+        Some(v) =>
+            let vv: @TomlValue = v
+            # ritz1 types a `Some(f)` float binding as i64 for a self-compare
+            # (`f == f` lowers to an integer icmp); bind the value from the
+            # call's `unwrap()` instead, which stays an f64 local.
+            let f: f64 = vv.get_float().unwrap()
+            assert not (f == f)
+        None =>
+            assert false
+    0
+
+[[test]]
+fn test_datetime_is_text() -> i32
+    let src: StrView = "odt = 1979-05-27T07:32:00Z\nld = 1979-05-27\nlt = 07:32:00"
+    let d: TomlDocument = match toml_parse(src)
+        Ok(d) => d
+        Err(e) => return 1
+    assert doc_str(@d, "odt", "1979-05-27T07:32:00Z")
+    assert doc_str(@d, "ld", "1979-05-27")
+    assert doc_str(@d, "lt", "07:32:00")
+    0
+
+# =============================================================================
+# Access API
+# =============================================================================
+
+[[test]]
+fn test_accessors_of_other_kinds_are_none() -> i32
+    let d: TomlDocument = match toml_parse("n = 7\ns = \"x\"\nb = true\na = [1]\nt = { k = 1 }")
+        Ok(d) => d
+        Err(e) => return 1
+    let n: @TomlValue = match d.get("n")
+        Some(v) => v
+        None => return 1
+    assert not is_some(n.get_field("k"))
+    assert not is_some(n.get_index(0))
+    assert str_none(n.get_string())
+    assert bool_none(n.get_bool())
+    let s: @TomlValue = match d.get("s")
+        Some(v) => v
+        None => return 1
+    assert int_none(s.get_integer())
+    let a: @TomlValue = match d.get("a")
+        Some(v) => v
+        None => return 1
+    assert not is_some(a.get_index(1))
+    assert not is_some(a.get_index(0 - 1))
+    assert not is_some(a.get_field("x"))
+    let t: @TomlValue = match d.get("t")
+        Some(v) => v
+        None => return 1
+    assert t.is_table()
+    assert not is_some(t.get_index(0))
+    assert not is_some(d.get("missing"))
+    0
+
+[[test]]
+fn test_document_entries_in_order() -> i32
+    let d: TomlDocument = match toml_parse("z = 1\na = 2\nm = 3")
+        Ok(d) => d
+        Err(e) => return 1
+    let es: Span<TomlEntry> = d.entries()
+    assert es.len == 3
+    let base: *TomlEntry = es.ptr
+    assert (*(base + 0)).key.eq("z")
+    assert (*(base + 1)).key.eq("a")
+    assert (*(base + 2)).key.eq("m")
+    0
+
+# =============================================================================
+# Errors: kind, line, column
+# =============================================================================
+
+[[test]]
+fn test_error_missing_equals() -> i32
+    assert err_code("a 1") == K_EXPECTED_EQUALS
+    0
+
+[[test]]
+fn test_error_duplicate_key() -> i32
+    assert err_code("a = 1\na = 2") == K_DUPLICATE_KEY
+    assert err_line("a = 1\na = 2") == 2
+    0
+
+[[test]]
+fn test_error_duplicate_table() -> i32
+    assert err_code("[a]\n[a]") == K_INVALID_TABLE
+    assert err_line("[a]\n[a]") == 2
+    0
+
+[[test]]
+fn test_error_invalid_escape() -> i32
+    assert err_code("a = \"\\q\"") == K_INVALID_ESCAPE
+    0
+
+[[test]]
+fn test_error_unterminated_string() -> i32
+    assert err_code("a = \"x") == K_UNTERMINATED_STRING
+    assert err_code("a = 'x") == K_UNTERMINATED_STRING
+    assert err_line("a = 1\nb = \"x") == 2
+    0
+
+[[test]]
+fn test_error_unclosed_array() -> i32
+    assert err_code("a = [1, 2") == K_EXPECTED_BRACKET
+    0
+
+[[test]]
+fn test_error_unclosed_inline_table() -> i32
+    assert err_code("a = { b = 1") == K_EXPECTED_BRACE
+    0
+
+[[test]]
+fn test_error_invalid_number() -> i32
+    assert err_code("a = abc") == K_INVALID_NUMBER
+    assert err_code("a = 01") == K_INVALID_NUMBER
+    assert err_code("a = 1__0") == K_INVALID_NUMBER
+    assert err_code("a = +0x1") == K_INVALID_NUMBER
+    0
+
+[[test]]
+fn test_error_missing_value() -> i32
+    assert err_code("a =") == K_UNEXPECTED_END
+    0
+
+[[test]]
+fn test_error_expected_newline() -> i32
+    assert err_code("a = 1 b = 2") == K_EXPECTED_NEWLINE
+    assert err_column("a = 1 b = 2") == 7
+    0
+
+[[test]]
+fn test_error_invalid_key() -> i32
+    assert err_code("= 1") == K_INVALID_KEY
+    assert err_code("[= 1]") == K_INVALID_KEY
+    0
+
+[[test]]
+fn test_error_header_bracket() -> i32
+    assert err_code("[a") == K_EXPECTED_BRACKET
+    assert err_code("[[a]") == K_EXPECTED_BRACKET
+    0
+
+[[test]]
+fn test_error_table_conflicts() -> i32
+    assert err_code("[a]\n[[a]]") == K_INVALID_TABLE
+    assert err_code("a = [1]\n[[a]]") == K_INVALID_TABLE
+    assert err_code("a = 1\na.b = 2") == K_INVALID_TABLE
+    0
+
+[[test]]
+fn test_error_line_column() -> i32
+    # "x" is at line 1, column 1 of the second line?  First line is "a = 1".
+    assert err_line("a = 1\n[b]\nc = bad") == 3
+    assert err_column("a = 1\n[b]\nc = bad") == 5
+    0
+
+# =============================================================================
+# Ownership: parsing and dropping many documents must not grow the RSS.
+# =============================================================================
+
+fn rss_pages() -> i64
+    match read_file("/proc/self/statm")
+        Ok(s) =>
+            let text: String = s
+            let v: StrView = text.as_view()
+            var i: i64 = 0
+            while i < v.len and v.get(i) != ' '
+                i += 1
+            i += 1
+            var n: i64 = 0
+            while i < v.len and v.get(i) >= '0' and v.get(i) <= '9'
+                n = n * 10 + (v.get(i) - '0') as i64
+                i += 1
+            n
+        Err(e) =>
+            0 - 1
+
+fn corpus_like_doc() -> StrView
+    "[package]\nname = \"ritz\"\nversion = \"0.1.0\"\n\n[[bin]]\nname = \"ritz0\"\npath = \"ritz0/ritz0.py\"\n\n[dependencies]\nritzlib = { path = \"../ritz/ritzlib\", sources = [\"lib\"] }\n\n[profile.debug]\nopt-level = 2\ndebug = true\n"
+
+fn parse_and_drop(input: StrView) -> i64
+    match toml_parse(input)
+        Ok(d) =>
+            let doc: TomlDocument = d
+            doc.len()
+        Err(e) => 0 - 1
+
+[[test]]
+fn test_drop_does_not_leak() -> i32
+    for w in 0..50
+        assert parse_and_drop(corpus_like_doc()) > 0
+    let before: i64 = rss_pages()
+    assert before > 0
+    for r in 0..5000
+        assert parse_and_drop(corpus_like_doc()) > 0
+    let after: i64 = rss_pages()
+    assert after - before < 1024
+    0

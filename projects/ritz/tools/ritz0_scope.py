@@ -118,8 +118,12 @@ _HASH_COMMENTS = {".sh", ".toml", ".ritz", ".yml", ".yaml", ".txt"}
 _HASH_LINE = re.compile(r"^[ \t]*#.*$", re.M)
 
 # Under projects/ritz but never run by the step (AGAST #4032): the smoke
-# step runs the stack; ritz0's tests only lint its text.
-_NOT_RUN = ("tools/smoke_stack/",)
+# step runs the stack; ritz0's tests only lint its text.  The TOML corpus
+# reference and its fixtures are read by a ritzlib test, not the ritz0 step,
+# and their paths would otherwise name every package the corpus contains
+# (AGAST #5099).
+_NOT_RUN = ("tools/smoke_stack/", "ritzlib/tests/toml_corpus.json",
+            "ritzlib/tests/toml_fixtures/")
 
 # A source that reads Markdown by pattern rather than by name.
 _MD_WILDCARD = re.compile(
