@@ -1,0 +1,153 @@
+# Tests for deckard lib/pathsafe.ritz: the adversarial path corpus.
+#
+# Each test generates one CVE class from DESIGN.md §4.4 and asserts that the
+# pure checkers refuse every member with the reason they name, before any
+# filesystem call. The accepted cases show the checkers do not reject an
+# ordinary deep path, a Unicode name, or a POSIX name that only Windows folds.
+
+import lib.pathsafe {
+    PathError,
+    PathPolicy,
+    check_checkout_target,
+    check_index_path,
+    check_tree_entry,
+}
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+# Assert that `r` refused the path for `want`.
+[[test_helper]]
+fn refused(r: Result<(), PathError>, want: StrView)
+    match r
+        Ok(_) =>
+            assert false, "the path was accepted"
+        Err(e) =>
+            assert e.reason().eq(want), "refusal reason"
+
+# Every case spelling of `.git`, plus the fullwidth form, is refused.
+[[test]]
+fn test_pathsafe_refuses_git_alias() -> i32
+    let posix: PathPolicy = PathPolicy.posix()
+    let letters: StrView = "git"
+    for mask in 0..8
+        var name: String = string_from(".")
+        for i in 0..3
+            var c: u8 = letters.get(i)
+            if ((mask >> i) & 1) != 0
+                c = c - 32
+            name.push(c)
+        refused(check_tree_entry(name.as_view(), @posix), "`.git` alias")
+    refused(check_tree_entry("．ｇｉｔ", @posix), "`.git` alias")
+    let windows: PathPolicy = PathPolicy.windows()
+    refused(check_tree_entry("git~1", @windows), "`.git` alias")
+    refused(check_tree_entry("GIT~1", @windows), "`.git` alias")
+    refused(check_tree_entry(".git~1", @windows), "`.git` alias")
+    refused(check_tree_entry(".git.", @windows), "`.git` alias")
+    0
+
+# An absolute path has already left the worktree.
+[[test]]
+fn test_pathsafe_refuses_absolute() -> i32
+    let posix: PathPolicy = PathPolicy.posix()
+    refused(check_index_path("/etc/passwd", @posix), "absolute path")
+    refused(check_index_path("/", @posix), "absolute path")
+    refused(check_tree_entry("/foo", @posix), "'/' in a tree entry name")
+    0
+
+# `..` climbs out and `.` names the directory, so neither is an entry.
+[[test]]
+fn test_pathsafe_refuses_dot_components() -> i32
+    let posix: PathPolicy = PathPolicy.posix()
+    refused(check_index_path("..", @posix), "'..' component")
+    refused(check_index_path("a/../b", @posix), "'..' component")
+    refused(check_index_path(".", @posix), "'.' component")
+    refused(check_index_path("a/./b", @posix), "'.' component")
+    0
+
+# An empty path, a doubled separator and a trailing one leave an empty name.
+[[test]]
+fn test_pathsafe_refuses_empty_components() -> i32
+    let posix: PathPolicy = PathPolicy.posix()
+    refused(check_index_path("", @posix), "empty path component")
+    refused(check_index_path("a//b", @posix), "empty path component")
+    refused(check_index_path("a/", @posix), "empty path component")
+    refused(check_tree_entry("", @posix), "empty path component")
+    0
+
+# A NUL hides the rest of a name from anything that reads it as a C string.
+[[test]]
+fn test_pathsafe_refuses_nul() -> i32
+    let posix: PathPolicy = PathPolicy.posix()
+    refused(check_index_path("a\x00b", @posix), "NUL byte in path")
+    refused(check_tree_entry("a\x00b", @posix), "NUL byte in path")
+    0
+
+# Windows drops trailing dots and spaces, so `a.` and `a ` colliding is an
+# attack there and an ordinary name on POSIX.
+[[test]]
+fn test_pathsafe_refuses_windows_trailing_dot_space() -> i32
+    let windows: PathPolicy = PathPolicy.windows()
+    refused(check_tree_entry("a.", @windows), "trailing '.' or space")
+    refused(check_tree_entry("a ", @windows), "trailing '.' or space")
+    refused(check_tree_entry("dir..", @windows), "trailing '.' or space")
+    let posix: PathPolicy = PathPolicy.posix()
+    assert check_tree_entry("a.", @posix).is_ok(), "a. is a legal POSIX name"
+    assert check_tree_entry("a ", @posix).is_ok(), "a space is legal on POSIX"
+    0
+
+# A colon opens an NTFS alternate data stream on another file.
+[[test]]
+fn test_pathsafe_refuses_windows_ads() -> i32
+    let windows: PathPolicy = PathPolicy.windows()
+    refused(check_tree_entry("file:stream", @windows), "':' alternate data stream")
+    refused(check_tree_entry(".git:config", @windows), "':' alternate data stream")
+    0
+
+# A backslash is a separator on Windows, so it can hide a `..`.
+[[test]]
+fn test_pathsafe_refuses_windows_backslash() -> i32
+    let windows: PathPolicy = PathPolicy.windows()
+    refused(check_tree_entry("..\\etc", @windows), "'\\' path separator")
+    refused(check_index_path("a\\..\\b", @windows), "'\\' path separator")
+    0
+
+# A component past NAME_MAX or a path past PATH_MAX cannot be written.
+[[test]]
+fn test_pathsafe_refuses_overlong() -> i32
+    let posix: PathPolicy = PathPolicy.posix()
+    var name: String = string_from("")
+    for i in 0..300
+        name.push('a')
+    refused(check_tree_entry(name.as_view(), @posix), "name longer than NAME_MAX")
+    var path: String = string_from("")
+    for i in 0..1100
+        path.push_str("abc/")
+    refused(check_index_path(path.as_view(), @posix), "path longer than PATH_MAX")
+    0
+
+# A symlink whose resolved real path is outside the root is refused, and one
+# under `.git` is an alias.
+[[test]]
+fn test_pathsafe_refuses_symlink_escape() -> i32
+    let posix: PathPolicy = PathPolicy.posix()
+    let escape: StrView = "symlink target outside the root"
+    refused(check_checkout_target("/work", "/etc/passwd", @posix), escape)
+    refused(check_checkout_target("/work", "/work-evil/x", @posix), escape)
+    refused(check_checkout_target("/work", "/work", @posix), escape)
+    refused(check_checkout_target("/work", "/work/.git/config", @posix), "`.git` alias")
+    refused(check_checkout_target("/work", "/work/a/../../etc", @posix), "'..' component")
+    assert check_checkout_target("/work", "/work/src/a.txt", @posix).is_ok(), "inside the root"
+    assert check_checkout_target("/work/", "/work/src/a.txt", @posix).is_ok(), "root slash"
+    0
+
+# An ordinary deep path and a Unicode name are accepted.
+[[test]]
+fn test_pathsafe_accepts_deep_and_unicode() -> i32
+    let posix: PathPolicy = PathPolicy.posix()
+    assert check_index_path("src/deep/tree/file.txt", @posix).is_ok(), "a deep path"
+    assert check_index_path("café/naïve.txt", @posix).is_ok(), "precomposed Unicode"
+    assert check_index_path("日本語/ファイル.txt", @posix).is_ok(), "non-Latin Unicode"
+    assert check_tree_entry("git~1", @posix).is_ok(), "git~1 is legal on POSIX"
+    assert check_index_path("a.b c d/e", @posix).is_ok(), "dots and spaces inside a name"
+    0

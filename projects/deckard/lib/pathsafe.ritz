@@ -1,0 +1,224 @@
+# pathsafe: the gate every tree, index and checkout path passes.
+#
+# A tree entry or index path is untrusted input, and checkout turns it into a
+# filesystem write, so an absolute path, a `..`, an empty or NUL component, or
+# a `.git` alias must be refused before anything is opened (DESIGN.md §4.4,
+# safety.md §7). These checks read only their arguments and never touch the
+# filesystem. Containment of a symlink is decided by comparing an
+# already-resolved real path with the worktree root; the caller does the
+# `realpath(2)`.
+#
+# `.git` is matched after Unicode NFKC and ASCII case folding. The Windows-only
+# aliases — a trailing `.` or ` `, a `:` alternate data stream, a `\`
+# separator, and the 8.3 short name `git~1` — are refused when the policy is
+# Windows. `PathPolicy` chooses the filesystem whose naming rules apply, so a
+# repository may be checked once for every filesystem it is checked out on.
+
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.unicode_normalization { nfkc }
+
+# The longest a tree path may be before it reaches the filesystem.
+const MAX_PATH_BYTES: i64 = 4096
+# The longest one component may be. NAME_MAX is 255 bytes on ext4; counting
+# UTF-8 bytes is conservative for NTFS, whose limit is 255 UTF-16 code units.
+const MAX_NAME_BYTES: i64 = 255
+# The largest ASCII byte; every larger byte starts a multi-byte UTF-8 unit.
+const ASCII_MAX: u8 = 0x7F
+
+# Which filesystem's naming rules a check applies.
+pub struct PathPolicy
+    windows: bool       # also refuse the aliases NTFS folds onto another name
+
+impl PathPolicy
+    # POSIX rules: names are distinct except for `.git` in a case or
+    # compatibility form. A trailing dot or space and a `:` are ordinary
+    # characters here.
+    pub fn posix() -> PathPolicy
+        PathPolicy { windows: false }
+
+    # Windows rules: also refuse a trailing `.` or ` `, a `:` alternate data
+    # stream, a `\` separator, and the 8.3 short name `git~1`, each of which
+    # names something other than what it appears to.
+    pub fn windows() -> PathPolicy
+        PathPolicy { windows: true }
+
+# Why a path was refused. The caller already holds the path, so a variant
+# carries no text; `reason` gives the words to report.
+pub enum PathError
+    Absolute            # starts with '/', so it leaves the root
+    EmptyComponent      # "", "a//b", or a trailing '/'
+    CurrentComponent    # "." names the directory itself
+    ParentComponent     # ".." climbs out of the root
+    NulByte             # a NUL hides the rest of a name
+    Separator           # a '/' inside a single tree entry name
+    GitAlias            # `.git`, or a form the filesystem folds onto it
+    TrailingDotOrSpace  # Windows drops a trailing '.' or ' '
+    AlternateDataStream # a ':' on Windows names another file's stream
+    AlternateSeparator  # a '\' is a Windows path separator
+    NameTooLong         # a component longer than NAME_MAX
+    PathTooLong         # a path longer than PATH_MAX
+    SymlinkEscape       # a resolved target outside the root
+
+impl PathError
+    # The reason, for a user-facing message.
+    pub fn reason(self: PathError) -> StrView
+        match self
+            Absolute => "absolute path"
+            EmptyComponent => "empty path component"
+            CurrentComponent => "'.' component"
+            ParentComponent => "'..' component"
+            NulByte => "NUL byte in path"
+            Separator => "'/' in a tree entry name"
+            GitAlias => "`.git` alias"
+            TrailingDotOrSpace => "trailing '.' or space"
+            AlternateDataStream => "':' alternate data stream"
+            AlternateSeparator => "'\\' path separator"
+            NameTooLong => "name longer than NAME_MAX"
+            PathTooLong => "path longer than PATH_MAX"
+            SymlinkEscape => "symlink target outside the root"
+
+# One tree entry name: the name git stores in a tree, which is one component.
+# Refuses a '/' (an entry is never a path), a NUL, and every component rule.
+pub fn check_tree_entry(name: StrView, policy: @PathPolicy) -> Result<(), PathError>
+    check_no_nul(name)?
+    if name.find_byte('/') < name.len
+        return Err(PathError.Separator)
+    check_component(name, policy)
+
+# A worktree-relative index path: `/`-separated components, each a tree entry.
+# Refuses a leading '/', an empty path, a trailing or doubled '/', and every
+# component rule; `MAX_PATH_BYTES` bounds the whole path.
+pub fn check_index_path(path: StrView, policy: @PathPolicy) -> Result<(), PathError>
+    check_no_nul(path)?
+    if path.is_empty()
+        return Err(PathError.EmptyComponent)
+    if path.len > MAX_PATH_BYTES
+        return Err(PathError.PathTooLong)
+    if path.get(0) == '/'
+        return Err(PathError.Absolute)
+    var rest: StrView = path
+    loop
+        let slash: i64 = rest.find_byte('/')
+        let component: StrView = rest.take(slash)
+        check_component(component, policy)?
+        if slash >= rest.len
+            return Ok(())
+        rest = rest.skip(slash + 1)
+
+# The checkout destination `target` (an absolute real path) must be strictly
+# inside the absolute worktree directory `root`. A symlink whose real path is
+# elsewhere, or whose relative part names `.git` or climbs, is refused. The
+# caller resolves with `realpath(2)`; this function is pure. Call it against
+# every root the target must stay under: the worktree, and a repository's
+# object store when that lives outside the worktree.
+pub fn check_checkout_target(
+    root: StrView,
+    target: StrView,
+    policy: @PathPolicy
+) -> Result<(), PathError>
+    check_no_nul(root)?
+    check_no_nul(target)?
+    if root.is_empty() or target.is_empty()
+        return Err(PathError.EmptyComponent)
+    if root.get(0) != '/' or target.get(0) != '/'
+        return Err(PathError.Absolute)
+    # Trim the root's trailing separators so the prefix test joins on one.
+    var end: i64 = root.len
+    while end > 1 and root.get(end - 1) == '/'
+        end -= 1
+    if end == 1
+        let inside: StrView = target.skip(1)
+        if inside.is_empty()
+            return Err(PathError.SymlinkEscape)
+        return check_index_path(inside, policy)
+    let base: StrView = root.take(end)
+    if target.len <= end
+        return Err(PathError.SymlinkEscape)
+    if not target.take(end).eq(base)
+        return Err(PathError.SymlinkEscape)
+    if target.get(end) != '/'
+        return Err(PathError.SymlinkEscape)
+    let rel: StrView = target.skip(end + 1)
+    if rel.is_empty()
+        return Err(PathError.SymlinkEscape)
+    check_index_path(rel, policy)
+
+# Refuse any byte 0: everything past it is hidden from a reader that stops
+# there, so the name checked is not the name written.
+fn check_no_nul(text: StrView) -> Result<(), PathError>
+    for i in 0..text.len
+        if text.get(i) == 0
+            return Err(PathError.NulByte)
+    Ok(())
+
+# One `/`-free component: non-empty, not "." or "..", within NAME_MAX, not a
+# `.git` alias, and within the policy's extra Windows rules.
+fn check_component(component: StrView, policy: @PathPolicy) -> Result<(), PathError>
+    if component.is_empty()
+        return Err(PathError.EmptyComponent)
+    if component.len > MAX_NAME_BYTES
+        return Err(PathError.NameTooLong)
+    if component.eq(".")
+        return Err(PathError.CurrentComponent)
+    if component.eq("..")
+        return Err(PathError.ParentComponent)
+    if is_git_alias(component, policy)
+        return Err(PathError.GitAlias)
+    if policy.windows
+        if component.ends_with(".") or component.ends_with(" ")
+            return Err(PathError.TrailingDotOrSpace)
+        if component.contains(":")
+            return Err(PathError.AlternateDataStream)
+        if component.contains("\\")
+            return Err(PathError.AlternateSeparator)
+    Ok(())
+
+# True when `component` names the `.git` directory. A non-ASCII name is first
+# folded with NFKC, which maps a compatibility form (fullwidth, ...) to the
+# ASCII it stands for; the result is compared as ASCII, case-insensitively.
+fn is_git_alias(component: StrView, policy: @PathPolicy) -> bool
+    if is_ascii(component)
+        return name_is_git_alias(component, policy)
+    let folded: String = nfkc(component)
+    name_is_git_alias(folded.as_view(), policy)
+
+fn is_ascii(text: StrView) -> bool
+    for i in 0..text.len
+        if text.get(i) > ASCII_MAX
+            return false
+    true
+
+# `name`, with Windows' trailing dots and spaces removed, is `.git` in some
+# case; on Windows also its 8.3 short name.
+fn name_is_git_alias(name: StrView, policy: @PathPolicy) -> bool
+    var end: i64 = name.len
+    if policy.windows
+        while end > 0
+            let c: u8 = name.get(end - 1)
+            if c == '.' or c == ' '
+                end -= 1
+            else
+                break
+    let trimmed: StrView = name.take(end)
+    if eq_ignore_ascii_case(trimmed, ".git")
+        return true
+    if policy.windows
+        if eq_ignore_ascii_case(trimmed, "git~1") or eq_ignore_ascii_case(trimmed, ".git~1")
+            return true
+    false
+
+fn eq_ignore_ascii_case(a: StrView, b: StrView) -> bool
+    if a.len != b.len
+        return false
+    for i in 0..a.len
+        if ascii_lower(a.get(i)) != ascii_lower(b.get(i))
+            return false
+    true
+
+# The lower-case form of an ASCII letter; any other byte is unchanged.
+fn ascii_lower(c: u8) -> u8
+    if c >= 'A' and c <= 'Z'
+        return c + 32
+    c
