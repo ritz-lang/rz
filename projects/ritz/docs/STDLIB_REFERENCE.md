@@ -5169,8 +5169,10 @@ past the last transition the v2/v3 footer's POSIX rules decide.
 `offset_at` gives an `Offset` (seconds, abbreviation, DST flag).
 `resolve_local` turns a wall reading back into an instant: `Unique`,
 `Ambiguous` with both instants (Python's `fold`), or `Nonexistent` for a time
-the clocks skipped. Harland has no zoneinfo yet, so `load` and `local` return
-an error there, while `utc` and `from_posix` work.
+the clocks skipped. Harland's userland image ships the data at
+`/usr/share/zoneinfo` with `/etc/localtime`, so `load` and `local` work
+there too; the confinement check uses a lexical gate and the opened file's
+stat rather than `/proc`, which Harland lacks.
 
 ```ritz
 import ritzlib.datetime

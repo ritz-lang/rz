@@ -26,14 +26,16 @@
 # file's big-endian order; the calendar in ritzlib.datetime converts the
 # civil dates POSIX rules are written in.
 #
-# Harland has no zoneinfo yet: `load` and `local` return an error there,
-# while `utc`, `from_posix` and every operation on a built `TimeZone` work.
+# The Harland userland image ships this data at /usr/share/zoneinfo, with a
+# copy of one zone at /etc/localtime (projects/harland/docs/ZONEINFO.md), so
+# `load` and `local` work there too. Harland has no /proc, so its
+# confinement check reads the opened file instead of the real path.
 
 import ritzlib.datetime { UnixTime, civil_from_days, days_from_civil, is_leap_year }
 import ritzlib.endian { endian_read_u32_be, endian_read_u64_be }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, O_RDONLY, fd_open }
-import ritzlib.fs { read_file, read_link }
+import ritzlib.fs { lstat, mode_is_dir, mode_is_file, read_file, read_link }
 import ritzlib.gvec { Vec, vec_new, vec_with_cap }
 import ritzlib.int_ops { checked_sub }
 import ritzlib.option { Option }
@@ -746,9 +748,10 @@ fn strip_trailing_slashes(path: StrView) -> StrView
         base = base.take(base.len - 1)
     base
 
-# Open `dir/name`, verify the kernel resolved it still under `dir`, then read
-# it: the lexical gate is validate_name, and the real path check catches a
-# symlink that leads out.
+# Open `dir/name`, verify the name reached a file under `dir`, then read it.
+# The lexical gate is validate_name; what proves the file itself stayed under
+# the root is the platform's (a symlink can leave it on Linux, and only the
+# real path says so; Harland has no symlinks).
 fn load_confined(dir: StrView, name: StrView) -> Result<TimeZone, TzError>
     validate_name(name)?
     let base: StrView = strip_trailing_slashes(dir)
@@ -766,19 +769,11 @@ fn load_confined(dir: StrView, name: StrView) -> Result<TimeZone, TzError>
         Err(e) =>
             file.close()
             return Err(TzError.Read(e))
-    var link: String = string_from("/proc/self/fd/")
-    link.push_i64(file.raw() as i64)
-    let resolved: Result<String, Errno> = read_link(link.as_view())
-    match resolved
-        Ok(real) =>
-            var root: String = string_from(base)
-            root.push('/')
-            if not real.starts_with(root.as_view())
-                file.close()
-                return Err(TzError.Outside)
-        Err(_) =>
+    match verify_confined(@file, base)
+        Ok(_) => pass
+        Err(e) =>
             file.close()
-            return Err(TzError.Unverifiable)
+            return Err(e)
     var text: String = string_new()
     match file.read_to_end(@&text)
         Ok(_) => pass
@@ -787,6 +782,40 @@ fn load_confined(dir: StrView, name: StrView) -> Result<TimeZone, TzError>
             return Err(TzError.Read(e))
     file.close()
     TimeZone.parse(text.as_view())
+
+# Confirm the file `load_confined` opened is the one under `base`: its real
+# path, from /proc, must start with the root. A link out is Outside; a file
+# whose real path cannot be read is Unverifiable.
+[[target_os = "linux"]]
+fn verify_confined(file: @Fd, base: StrView) -> Result<(), TzError>
+    var link: String = string_from("/proc/self/fd/")
+    link.push_i64(file.raw() as i64)
+    match read_link(link.as_view())
+        Ok(real) =>
+            var root: String = string_from(base)
+            root.push('/')
+            if not real.starts_with(root.as_view())
+                return Err(TzError.Outside)
+            Ok(())
+        Err(_) => Err(TzError.Unverifiable)
+
+# Harland has neither /proc nor symbolic links, so the lexical gate is
+# complete: no component can leave `base`. lstat the directory and fstat
+# the opened file, so a directory or a device named as a zone is Read(Inval)
+# rather than a parse of whatever bytes it yields.
+[[target_os = "harland"]]
+fn verify_confined(file: @Fd, base: StrView) -> Result<(), TzError>
+    match lstat(base)
+        Ok(status) =>
+            if not mode_is_dir(status.st_mode)
+                return Err(TzError.Read(Errno.NotDir))
+        Err(e) => return Err(TzError.Read(e))
+    match file.stat()
+        Ok(status) =>
+            if not mode_is_file(status.st_mode)
+                return Err(TzError.Read(Errno.Inval))
+        Err(e) => return Err(TzError.Read(e))
+    Ok(())
 
 # ============================================================================
 # TZif parser
