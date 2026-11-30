@@ -1,0 +1,405 @@
+# rythoz/objects/containers.ritz - Python's list, tuple, dict and set
+# operations over the value heap.
+#
+# A payload is immutable once stored (lib.objects.access), so each operation
+# returns the container it computed and leaves its input live. `ListPop` and
+# `DictDelete` carry the two answers those operations have. Equality and
+# hashing come from the value model, so an int and a float that are `==` are
+# one dict key, and a list, dict or set is refused as a key with Unhashable.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sort { try_sort_by }
+
+import lib.objects.access {
+    ObjectError, contains_equal, dict_entries, iter_values, list_items,
+    require_hashable, require_kind, set_items, store_dict, store_list, store_set,
+    store_tuple, tuple_items, values_equal,
+}
+import lib.objects.bounds {
+    IndexRange, index_range, insertion_index, normalize_index, slice_indices,
+}
+import lib.objects.compare { compare_values }
+import lib.value { DictEntry, ObjKind, Value, ValueHeap }
+
+# A list pop's two answers: the list without the item, and the item.
+pub struct ListPop
+    list: Value
+    item: Value
+
+# A dict delete's two answers: the dict without the key, and its value.
+pub struct DictDelete
+    dict: Value
+    value: Value
+
+
+# ============================================================================
+# List
+# ============================================================================
+
+# The list with `item` appended.
+pub fn list_append(h: @&ValueHeap, list: Value, item: Value) -> Result<Value, ObjectError>
+    var items: Vec<Value> = list_items(h, list)?
+    if not items.push(item)
+        return Err(ObjectError.OutOfMemory)
+    store_list(h, items)
+
+# The list with every value `items` yields appended. `items` must be iterable.
+pub fn list_extend(h: @&ValueHeap, list: Value, items: Value) -> Result<Value, ObjectError>
+    var out: Vec<Value> = list_items(h, list)?
+    let extra: Vec<Value> = iter_values(h, items)?
+    for i in 0..extra.len
+        if not out.push(extra.get(i))
+            return Err(ObjectError.OutOfMemory)
+    store_list(h, out)
+
+# The list with `item` inserted before `index`. As in Python, an index past
+# either end clamps to that end.
+pub fn list_insert(
+    h: @&ValueHeap, list: Value, index: i64, item: Value
+) -> Result<Value, ObjectError>
+    var items: Vec<Value> = list_items(h, list)?
+    let at: i64 = insertion_index(items.len, index)
+    if not items.insert(at, item)
+        return Err(ObjectError.OutOfMemory)
+    store_list(h, items)
+
+# The list without its `index`th item, and that item; IndexError for an
+# index past either end. A missing index defaults to the last item.
+pub fn list_pop(h: @&ValueHeap, list: Value, index: i64) -> Result<ListPop, ObjectError>
+    var items: Vec<Value> = list_items(h, list)?
+    let at: i64 = normalize_index(items.len, index)?
+    let item: Value = items.remove(at)
+    let rest: Value = store_list(h, items)?
+    Ok(ListPop { list: rest, item: item })
+
+# The list without the first item equal to `item`; BadValue when there is
+# none, as Python raises ValueError.
+pub fn list_remove(h: @&ValueHeap, list: Value, item: Value) -> Result<Value, ObjectError>
+    var items: Vec<Value> = list_items(h, list)?
+    for i in 0..items.len
+        if values_equal(h, items.get(i), item)
+            items.remove_at(i)
+            return store_list(h, items)
+    Err(ObjectError.BadValue)
+
+# The list's items from `start` to before `stop`, stepping by `step`. Any
+# bound may be negative; None means the Python default. BadValue for step 0.
+pub fn list_slice(
+    h: @&ValueHeap, list: Value, start: Option<i64>, stop: Option<i64>, step: i64
+) -> Result<Value, ObjectError>
+    let items: Vec<Value> = list_items(h, list)?
+    var out: Vec<Value> = vec_new<Value>()
+    let chosen: Vec<i64> = slice_indices(items.len, start, stop, step)?
+    for i in 0..chosen.len
+        if not out.push(items.get(chosen.get(i)))
+            return Err(ObjectError.OutOfMemory)
+    store_list(h, out)
+
+# The position of the first item equal to `item` in `start`..`stop`. BadValue
+# when absent, as Python's list.index raises ValueError.
+pub fn list_index(
+    h: @&ValueHeap, list: Value, item: Value, start: Option<i64>, stop: Option<i64>
+) -> Result<i64, ObjectError>
+    let items: Vec<Value> = list_items(h, list)?
+    let range: IndexRange = index_range(items.len, start, stop)
+    for i in range.start..range.stop
+        if values_equal(h, items.get(i), item)
+            return Ok(i)
+    Err(ObjectError.BadValue)
+
+# An empty list; TypeError when `list` is not a list.
+pub fn list_clear(h: @&ValueHeap, list: Value) -> Result<Value, ObjectError>
+    require_kind(list, ObjKind.List)?
+    store_list(h, vec_new<Value>())
+
+# How many items equal `item`.
+pub fn list_count(h: @&ValueHeap, list: Value, item: Value) -> Result<i64, ObjectError>
+    let items: Vec<Value> = list_items(h, list)?
+    var n: i64 = 0
+    for i in 0..items.len
+        if values_equal(h, items.get(i), item)
+            n += 1
+    Ok(n)
+
+# The list's items in ascending order, stably: equal items keep their order.
+pub fn list_sort(h: @&ValueHeap, list: Value) -> Result<Value, ObjectError>
+    var items: Vec<Value> = list_items(h, list)?
+    try_sort_by<Value, ValueHeap, ObjectError>(@&items, h, compare_value_refs)?
+    store_list(h, items)
+
+# The list's items ordered by `key`, stably. The key is computed once per
+# item, as CPython caches its sort key.
+pub fn list_sort_with_key(
+    h: @&ValueHeap,
+    list: Value,
+    key: fn(@&ValueHeap, Value) -> Result<Value, ObjectError>
+) -> Result<Value, ObjectError>
+    let items: Vec<Value> = list_items(h, list)?
+    var keyed: Vec<KeyedValue> = vec_new<KeyedValue>()
+    for i in 0..items.len
+        let item: Value = items.get(i)
+        let sort_key: Value = key(h, item)?
+        if not keyed.push(KeyedValue { key: sort_key, value: item })
+            return Err(ObjectError.OutOfMemory)
+    try_sort_by<KeyedValue, ValueHeap, ObjectError>(@&keyed, h, compare_keyed)?
+    var out: Vec<Value> = vec_new<Value>()
+    for i in 0..keyed.len
+        if not out.push(keyed.get(i).value)
+            return Err(ObjectError.OutOfMemory)
+    store_list(h, out)
+
+# One item with the key it sorts by. The pair is stable through the sort.
+struct KeyedValue
+    key: Value
+    value: Value
+
+# Compare two decorated items by their keys.
+fn compare_keyed(
+    h: @&ValueHeap, a: @KeyedValue, b: @KeyedValue
+) -> Result<Ordering, ObjectError>
+    compare_values(h, a.key, b.key)
+
+# The sort comparator form: ritzlib.sort lends its elements.
+fn compare_value_refs(h: @&ValueHeap, a: @Value, b: @Value) -> Result<Ordering, ObjectError>
+    compare_values(h, *a, *b)
+
+# ============================================================================
+# Tuple
+# ============================================================================
+
+# The tuple's `index`th item; IndexError past either end.
+pub fn tuple_index(h: @&ValueHeap, tuple: Value, index: i64) -> Result<Value, ObjectError>
+    let items: Vec<Value> = tuple_items(h, tuple)?
+    let at: i64 = normalize_index(items.len, index)?
+    Ok(items.get(at))
+
+# The tuple's items from `start` to before `stop`, stepping by `step`.
+pub fn tuple_slice(
+    h: @&ValueHeap, tuple: Value, start: Option<i64>, stop: Option<i64>, step: i64
+) -> Result<Value, ObjectError>
+    let items: Vec<Value> = tuple_items(h, tuple)?
+    var out: Vec<Value> = vec_new<Value>()
+    let chosen: Vec<i64> = slice_indices(items.len, start, stop, step)?
+    for i in 0..chosen.len
+        if not out.push(items.get(chosen.get(i)))
+            return Err(ObjectError.OutOfMemory)
+    store_tuple(h, out)
+
+# How many items equal `item`.
+pub fn tuple_count(h: @&ValueHeap, tuple: Value, item: Value) -> Result<i64, ObjectError>
+    let items: Vec<Value> = tuple_items(h, tuple)?
+    var n: i64 = 0
+    for i in 0..items.len
+        if values_equal(h, items.get(i), item)
+            n += 1
+    Ok(n)
+
+# The items of `first` followed by the items of `second`.
+pub fn tuple_concat(h: @&ValueHeap, first: Value, second: Value) -> Result<Value, ObjectError>
+    var out: Vec<Value> = tuple_items(h, first)?
+    let extra: Vec<Value> = tuple_items(h, second)?
+    for i in 0..extra.len
+        if not out.push(extra.get(i))
+            return Err(ObjectError.OutOfMemory)
+    store_tuple(h, out)
+
+# ============================================================================
+# Dict
+# ============================================================================
+
+# The dict with `key` set to `value`. A key already present keeps its
+# position and takes the new value; a new key goes last. Unhashable refuses
+# a list, dict or set key.
+pub fn dict_insert(
+    h: @&ValueHeap, dict: Value, key: Value, value: Value
+) -> Result<Value, ObjectError>
+    require_hashable(h, key)?
+    var entries: Vec<DictEntry> = dict_entries(h, dict)?
+    for i in 0..entries.len
+        if values_equal(h, entries.get(i).key, key)
+            # An equal key keeps its original identity and position, as a
+            # Python dict does when d[1.0] updates the entry keyed by 1.
+            let existing: Value = entries.get(i).key
+            entries.set(i, DictEntry { key: existing, value: value })
+            return store_dict(h, entries)
+    if not entries.push(DictEntry { key: key, value: value })
+        return Err(ObjectError.OutOfMemory)
+    store_dict(h, entries)
+
+# The value `key` maps to; KeyError when it maps to nothing.
+pub fn dict_lookup(h: @&ValueHeap, dict: Value, key: Value) -> Result<Value, ObjectError>
+    require_hashable(h, key)?
+    let entries: Vec<DictEntry> = dict_entries(h, dict)?
+    for i in 0..entries.len
+        if values_equal(h, entries.get(i).key, key)
+            return Ok(entries.get(i).value)
+    Err(ObjectError.KeyError)
+
+# The value `key` maps to, or None. An unhashable key is still a TypeError,
+# as Python's dict.get raises for one.
+pub fn dict_get(h: @&ValueHeap, dict: Value, key: Value) -> Result<Option<Value>, ObjectError>
+    require_hashable(h, key)?
+    let entries: Vec<DictEntry> = dict_entries(h, dict)?
+    for i in 0..entries.len
+        if values_equal(h, entries.get(i).key, key)
+            return Ok(Some(entries.get(i).value))
+    Ok(None)
+
+# The dict without `key`, and the value it held; KeyError when absent.
+pub fn dict_delete(h: @&ValueHeap, dict: Value, key: Value) -> Result<DictDelete, ObjectError>
+    require_hashable(h, key)?
+    var entries: Vec<DictEntry> = dict_entries(h, dict)?
+    for i in 0..entries.len
+        if values_equal(h, entries.get(i).key, key)
+            let entry: DictEntry = entries.remove(i)
+            let rest: Value = store_dict(h, entries)?
+            return Ok(DictDelete { dict: rest, value: entry.value })
+    Err(ObjectError.KeyError)
+
+# True when `key` maps to something.
+pub fn dict_contains(h: @&ValueHeap, dict: Value, key: Value) -> Result<bool, ObjectError>
+    require_hashable(h, key)?
+    let entries: Vec<DictEntry> = dict_entries(h, dict)?
+    for i in 0..entries.len
+        if values_equal(h, entries.get(i).key, key)
+            return Ok(true)
+    Ok(false)
+
+# The dict's keys as a list, in insertion order.
+pub fn dict_keys(h: @&ValueHeap, dict: Value) -> Result<Value, ObjectError>
+    let entries: Vec<DictEntry> = dict_entries(h, dict)?
+    var out: Vec<Value> = vec_new<Value>()
+    for i in 0..entries.len
+        if not out.push(entries.get(i).key)
+            return Err(ObjectError.OutOfMemory)
+    store_list(h, out)
+
+# The dict's values as a list, in insertion order.
+pub fn dict_values(h: @&ValueHeap, dict: Value) -> Result<Value, ObjectError>
+    let entries: Vec<DictEntry> = dict_entries(h, dict)?
+    var out: Vec<Value> = vec_new<Value>()
+    for i in 0..entries.len
+        if not out.push(entries.get(i).value)
+            return Err(ObjectError.OutOfMemory)
+    store_list(h, out)
+
+# The dict's (key, value) pairs as a list of two-tuples, in insertion order.
+pub fn dict_items(h: @&ValueHeap, dict: Value) -> Result<Value, ObjectError>
+    let entries: Vec<DictEntry> = dict_entries(h, dict)?
+    var out: Vec<Value> = vec_new<Value>()
+    for i in 0..entries.len
+        var pair: Vec<Value> = vec_new<Value>()
+        if not pair.push(entries.get(i).key)
+            return Err(ObjectError.OutOfMemory)
+        if not pair.push(entries.get(i).value)
+            return Err(ObjectError.OutOfMemory)
+        let item: Value = store_tuple(h, pair)?
+        if not out.push(item)
+            return Err(ObjectError.OutOfMemory)
+    store_list(h, out)
+
+# An empty dict; TypeError when `dict` is not a dict.
+pub fn dict_clear(h: @&ValueHeap, dict: Value) -> Result<Value, ObjectError>
+    require_kind(dict, ObjKind.Dict)?
+    store_dict(h, vec_new<DictEntry>())
+
+# ============================================================================
+# Set
+# ============================================================================
+
+# The set with `item` added. An item already present is a no-op; an
+# unhashable item is a TypeError, as Python's set.add raises.
+pub fn set_add(h: @&ValueHeap, set: Value, item: Value) -> Result<Value, ObjectError>
+    require_hashable(h, item)?
+    var items: Vec<Value> = set_items(h, set)?
+    if not contains_equal(h, @items, item)
+        if not items.push(item)
+            return Err(ObjectError.OutOfMemory)
+    store_set(h, items)
+
+# The set without `item`; absent is a no-op.
+pub fn set_discard(h: @&ValueHeap, set: Value, item: Value) -> Result<Value, ObjectError>
+    require_hashable(h, item)?
+    let items: Vec<Value> = set_items(h, set)?
+    var out: Vec<Value> = vec_new<Value>()
+    for i in 0..items.len
+        if not values_equal(h, items.get(i), item)
+            if not out.push(items.get(i))
+                return Err(ObjectError.OutOfMemory)
+    store_set(h, out)
+
+# The set without `item`; absent is a KeyError, as Python's set.remove raises.
+pub fn set_remove(h: @&ValueHeap, set: Value, item: Value) -> Result<Value, ObjectError>
+    require_hashable(h, item)?
+    let items: Vec<Value> = set_items(h, set)?
+    if not contains_equal(h, @items, item)
+        return Err(ObjectError.KeyError)
+    var out: Vec<Value> = vec_new<Value>()
+    for i in 0..items.len
+        if not values_equal(h, items.get(i), item)
+            if not out.push(items.get(i))
+                return Err(ObjectError.OutOfMemory)
+    store_set(h, out)
+
+# True when `item` is a member.
+pub fn set_contains(h: @&ValueHeap, set: Value, item: Value) -> Result<bool, ObjectError>
+    require_hashable(h, item)?
+    let items: Vec<Value> = set_items(h, set)?
+    Ok(contains_equal(h, @items, item))
+
+# The set of every element of either input.
+pub fn set_union(h: @&ValueHeap, first: Value, second: Value) -> Result<Value, ObjectError>
+    var out: Vec<Value> = set_items(h, first)?
+    let right: Vec<Value> = set_items(h, second)?
+    for i in 0..right.len
+        if not contains_equal(h, @out, right.get(i))
+            if not out.push(right.get(i))
+                return Err(ObjectError.OutOfMemory)
+    store_set(h, out)
+
+# The set of elements present in both inputs.
+pub fn set_intersection(h: @&ValueHeap, first: Value, second: Value) -> Result<Value, ObjectError>
+    let left: Vec<Value> = set_items(h, first)?
+    let right: Vec<Value> = set_items(h, second)?
+    var out: Vec<Value> = vec_new<Value>()
+    for i in 0..left.len
+        if contains_equal(h, @right, left.get(i))
+            if not out.push(left.get(i))
+                return Err(ObjectError.OutOfMemory)
+    store_set(h, out)
+
+# The set of elements of `first` not in `second`.
+pub fn set_difference(h: @&ValueHeap, first: Value, second: Value) -> Result<Value, ObjectError>
+    let left: Vec<Value> = set_items(h, first)?
+    let right: Vec<Value> = set_items(h, second)?
+    var out: Vec<Value> = vec_new<Value>()
+    for i in 0..left.len
+        if not contains_equal(h, @right, left.get(i))
+            if not out.push(left.get(i))
+                return Err(ObjectError.OutOfMemory)
+    store_set(h, out)
+
+# The set of elements in exactly one input.
+pub fn set_symmetric_difference(
+    h: @&ValueHeap, first: Value, second: Value
+) -> Result<Value, ObjectError>
+    let left: Vec<Value> = set_items(h, first)?
+    let right: Vec<Value> = set_items(h, second)?
+    var out: Vec<Value> = vec_new<Value>()
+    for i in 0..left.len
+        if not contains_equal(h, @right, left.get(i))
+            if not out.push(left.get(i))
+                return Err(ObjectError.OutOfMemory)
+    for i in 0..right.len
+        if not contains_equal(h, @left, right.get(i))
+            if not out.push(right.get(i))
+                return Err(ObjectError.OutOfMemory)
+    store_set(h, out)
+
+# An empty set; TypeError when `set` is not a set.
+pub fn set_clear(h: @&ValueHeap, set: Value) -> Result<Value, ObjectError>
+    require_kind(set, ObjKind.Set)?
+    store_set(h, vec_new<Value>())

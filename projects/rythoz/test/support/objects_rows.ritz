@@ -1,0 +1,262 @@
+# test/support/objects_rows.ritz - reading the CPython objects fixture.
+#
+# test/objects/goldens.txt has one operation per line, tab-separated: the
+# operation's name, its inputs and what CPython gave. Ints are plain decimal;
+# a scalar is tagged with its type (`i:3`, `f:1.5`, `s:abc`, `b:abc`,
+# `t:true`, `n:`); a container is its items comma-separated. Each builder
+# here turns one field into the value it names, with BadValue for a field
+# that does not parse.
+
+import ritzlib.float { parse_f64 }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import lib.objects.access { ObjectError }
+import lib.objects.compare { compare_values }
+import lib.value { DictEntry, ObjKind, Value, ValueError, ValueHeap, obj_id }
+
+# The `n`th tab-separated field of `line`, or empty past the last.
+pub fn field(line: StrView, n: i64) -> StrView
+    var rest: StrView = line
+    for _ in 0..n
+        match rest.split_once('\t')
+            Some(pair) => rest = pair.after
+            None => return ""
+    match rest.split_once('\t')
+        Some(pair) => pair.before
+        None => rest
+
+# True for an empty line or a `#` comment.
+pub fn blank(line: StrView) -> bool
+    if line.len == 0
+        return true
+    line.get(0) == '#'
+
+# A slice or search bound: empty is None (Python's default).
+pub fn bound_of(text: StrView) -> Option<i64>
+    if text.len == 0
+        return None
+    text.parse_i64()
+
+# The sort key a fixture row names: `neg`, `abs`, or `x % 3` otherwise.
+pub fn key_fn(name: StrView) -> fn(@&ValueHeap, Value) -> Result<Value, ObjectError>
+    if name.eq("neg")
+        return key_neg
+    if name.eq("abs")
+        return key_abs
+    key_mod3
+
+# `-x`.
+pub fn key_neg(h: @&ValueHeap, value: Value) -> Result<Value, ObjectError>
+    match value.neg(h)
+        Ok(out) => Ok(out)
+        Err(_) => Err(ObjectError.TypeError)
+
+# `abs(x)`.
+pub fn key_abs(h: @&ValueHeap, value: Value) -> Result<Value, ObjectError>
+    let zero: Value = stored(h.int(0))?
+    match compare_values(h, value, zero)?
+        Less => key_neg(h, value)
+        Equal => Ok(value)
+        Greater => Ok(value)
+
+# `x % 3` for a small int; TypeError otherwise.
+pub fn key_mod3(h: @&ValueHeap, value: Value) -> Result<Value, ObjectError>
+    match value.mod_floor(h, stored(h.int(3))?)
+        Ok(remainder) => Ok(remainder)
+        Err(_) => Err(ObjectError.TypeError)
+
+
+# A list of the comma-separated ints in `text`.
+pub fn build_list(h: @&ValueHeap, text: StrView) -> Result<Value, ObjectError>
+    let items: Vec<Value> = split_ints(h, text)?
+    stored(h.list(items))
+
+# A tuple of the comma-separated ints in `text`.
+pub fn build_tuple(h: @&ValueHeap, text: StrView) -> Result<Value, ObjectError>
+    let items: Vec<Value> = split_ints(h, text)?
+    stored(h.tuple(items))
+
+# A set of the comma-separated ints in `text`.
+pub fn build_set(h: @&ValueHeap, text: StrView) -> Result<Value, ObjectError>
+    let items: Vec<Value> = split_ints(h, text)?
+    stored(h.set(items))
+
+# A dict of the comma-separated `key=value` scalars in `text`.
+pub fn build_dict(h: @&ValueHeap, text: StrView) -> Result<Value, ObjectError>
+    var entries: Vec<DictEntry> = vec_new<DictEntry>()
+    if text.len > 0
+        let pairs: Vec<StrView> = split_keep(text, ',')
+        for i in 0..pairs.len
+            let pair: KeyValue = key_value(pairs.get(i))?
+            let entry: DictEntry = DictEntry {
+                key: scalar_of(h, pair.key)?,
+                value: scalar_of(h, pair.value)?,
+            }
+            if not entries.push(entry)
+                return Err(ObjectError.OutOfMemory)
+    stored(h.dict(entries))
+
+# A str holding `text`.
+pub fn build_string(h: @&ValueHeap, text: StrView) -> Result<Value, ObjectError>
+    stored(h.string(text))
+
+# Bytes holding `text`.
+pub fn build_bytes(h: @&ValueHeap, text: StrView) -> Result<Value, ObjectError>
+    var data: Vec<u8> = vec_new<u8>()
+    for i in 0..text.len
+        if not data.push(text.get(i))
+            return Err(ObjectError.OutOfMemory)
+    stored(h.bytes(data))
+
+# A list of bytes, split at `|`; `<>` is the empty list.
+pub fn build_bytes_list(h: @&ValueHeap, text: StrView) -> Result<Value, ObjectError>
+    var out: Vec<Value> = vec_new<Value>()
+    var parts: Vec<StrView> = split_keep(text, '|')
+    if text.eq("<>")
+        parts.len = 0
+    for i in 0..parts.len
+        let part: Value = build_bytes(h, parts.get(i))?
+        if not out.push(part)
+            return Err(ObjectError.OutOfMemory)
+    stored(h.list(out))
+
+# A list of str, split at `|`; `<>` is the empty list.
+pub fn build_text_list(h: @&ValueHeap, text: StrView) -> Result<Value, ObjectError>
+    var out: Vec<Value> = vec_new<Value>()
+    var parts: Vec<StrView> = split_keep(text, '|')
+    if text.eq("<>")
+        parts.len = 0
+    for i in 0..parts.len
+        let part: Value = build_string(h, parts.get(i))?
+        if not out.push(part)
+            return Err(ObjectError.OutOfMemory)
+    stored(h.list(out))
+
+# One sample value of the type a row names (`int`, `str`, `dict`, ...).
+pub fn typed_value(h: @&ValueHeap, tag: StrView) -> Result<Value, ObjectError>
+    match tag
+        "int" => stored(h.int(7))
+        "float" => stored(h.float(1.5))
+        "str" => build_string(h, "x")
+        "bytes" => build_bytes(h, "x")
+        "bool" => stored(h.boolean(true))
+        "none" => stored(h.nothing())
+        "tuple" => build_tuple(h, "")
+        "list" => build_list(h, "")
+        "dict" => build_dict(h, "")
+        "set" => build_set(h, "")
+        "function" => Ok(Value.handle(obj_id(0, ObjKind.Function)))
+        _ => Err(ObjectError.BadValue)
+
+# An untagged decimal int field.
+pub fn plain_of(h: @&ValueHeap, text: StrView) -> Result<Value, ObjectError>
+    match text.parse_i64()
+        Some(n) => stored(h.int(n))
+        None => Err(ObjectError.BadValue)
+
+# A tagged scalar field: `i:`, `f:`, `s:`, `b:`, `t:` or `n:` and its text.
+pub fn scalar_of(h: @&ValueHeap, text: StrView) -> Result<Value, ObjectError>
+    if text.len < 2
+        return Err(ObjectError.BadValue)
+    let body: StrView = text.skip(2)
+    let tag: u8 = text.get(0)
+    if tag == 'i'
+        return match body.parse_i64()
+            Some(n) => stored(h.int(n))
+            None => Err(ObjectError.BadValue)
+    if tag == 'f'
+        return match parse_f64(body)
+            Ok(f) => stored(h.float(f))
+            Err(_) => Err(ObjectError.BadValue)
+    if tag == 's'
+        return build_string(h, body)
+    if tag == 'b'
+        return build_bytes(h, body)
+    if tag == 't'
+        let flag: bool = body.eq("true")
+        return stored(h.boolean(flag))
+    if tag == 'n'
+        return stored(h.nothing())
+    Err(ObjectError.BadValue)
+
+# `text` split at each `sep`, keeping empty pieces.
+pub fn split_keep(text: StrView, sep: u8) -> Vec<StrView>
+    var out: Vec<StrView> = vec_new<StrView>()
+    var start: i64 = 0
+    loop
+        let rest: StrView = text.skip(start)
+        let at: i64 = rest.find_byte(sep)
+        if at >= rest.len
+            out.push(rest)
+            break
+        out.push(rest.take(at))
+        start = start + at + 1
+    out
+
+# The name a fixture row gives an ObjectError: Python's exception name.
+pub fn err_name(e: ObjectError) -> StrView
+    match e
+        TypeError => "TypeError"
+        IndexError => "IndexError"
+        KeyError => "KeyError"
+        BadValue => "ValueError"
+        Unhashable => "TypeError: unhashable type"
+        AttributeError => "AttributeError"
+        OutOfMemory => "MemoryError"
+
+# The comma-separated ints in `text`, as values.
+pub fn split_ints(h: @&ValueHeap, text: StrView) -> Result<Vec<Value>, ObjectError>
+    var out: Vec<Value> = vec_new<Value>()
+    if text.len == 0
+        return Ok(out)
+    let pieces: Vec<StrView> = split_keep(text, ',')
+    for i in 0..pieces.len
+        if not out.push(plain_of(h, pieces.get(i))?)
+            return Err(ObjectError.OutOfMemory)
+    Ok(out)
+
+# The comma-separated `key:value` int pairs in `text`, as dict entries.
+pub fn split_dict(h: @&ValueHeap, text: StrView) -> Result<Vec<DictEntry>, ObjectError>
+    var out: Vec<DictEntry> = vec_new<DictEntry>()
+    if text.len == 0
+        return Ok(out)
+    let pairs: Vec<StrView> = split_keep(text, ',')
+    for i in 0..pairs.len
+        let pair: StrView = pairs.get(i)
+        let colon: i64 = pair.find_byte(':')
+        if colon >= pair.len
+            return Err(ObjectError.BadValue)
+        let entry: DictEntry = DictEntry {
+            key: plain_of(h, pair.take(colon))?,
+            value: plain_of(h, pair.skip(colon + 1))?,
+        }
+        if not out.push(entry)
+            return Err(ObjectError.OutOfMemory)
+    Ok(out)
+
+# A `key=value` field split at its first `=`.
+pub struct KeyValue
+    key: StrView
+    value: StrView
+
+# `text` split at its first `=`; BadValue when it has none.
+pub fn key_value(text: StrView) -> Result<KeyValue, ObjectError>
+    let eq: i64 = text.find_byte('=')
+    if eq >= text.len
+        return Err(ObjectError.BadValue)
+    Ok(KeyValue { key: text.take(eq), value: text.skip(eq + 1) })
+
+# The decimal int in field `n`; BadValue when it is not one.
+pub fn int_field(line: StrView, n: i64) -> Result<i64, ObjectError>
+    match field(line, n).parse_i64()
+        Some(value) => Ok(value)
+        None => Err(ObjectError.BadValue)
+
+# A heap allocation's result as an object operation reports it.
+pub fn stored(result: Result<Value, ValueError>) -> Result<Value, ObjectError>
+    match result
+        Ok(value) => Ok(value)
+        Err(_) => Err(ObjectError.OutOfMemory)

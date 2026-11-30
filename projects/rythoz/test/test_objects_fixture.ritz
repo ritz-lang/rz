@@ -1,0 +1,525 @@
+# rythoz: lib.objects against CPython.
+#
+# test/objects/goldens.txt is generated from CPython by
+# tools/gen_objects_goldens.py; this replays every row through lib.objects
+# and compares with what CPython produced.
+
+import ritzlib.diff { split_lines }
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import lib.objects.access { ObjectError, len_of }
+import lib.objects.containers {
+    DictDelete, ListPop, dict_clear, dict_contains, dict_delete, dict_get,
+    dict_insert, dict_items, dict_keys, dict_lookup, dict_values, list_append,
+    list_clear, list_count, list_extend, list_index, list_insert, list_pop,
+    list_remove, list_slice, list_sort, list_sort_with_key, set_add,
+    set_clear, set_contains, set_difference, set_discard, set_intersection,
+    set_remove, set_symmetric_difference, set_union, tuple_concat,
+    tuple_count, tuple_index, tuple_slice,
+}
+import lib.objects.format { str_format }
+import lib.objects.text {
+    bytes_find, bytes_index, bytes_join, bytes_len, bytes_slice, bytes_split,
+    str_find, str_index, str_join, str_len, str_slice, str_split,
+}
+import lib.objects.types { TypeTable, type_table_new }
+import lib.value { Value, ValueHeap }
+
+import test.support.objects_render {
+    check_bool, number_is, rendered_byte_parts_are, rendered_bytes_is,
+    rendered_dict_is, rendered_int_is, rendered_ints_are, rendered_items_are,
+    rendered_scalar_is, rendered_set_ints_are, rendered_text_is,
+    rendered_text_parts_are, rendered_tuple_ints_are,
+}
+import test.support.objects_rows {
+    KeyValue, blank, bound_of, build_bytes, build_bytes_list, build_dict,
+    build_list, build_set, build_string, build_text_list, build_tuple,
+    err_name, field, int_field, key_fn, key_value, plain_of, scalar_of,
+    split_keep, stored, typed_value,
+}
+
+# A fixture line without its trailing newline; tabs stay field separators.
+fn strip_newline(line: StrView) -> StrView
+    if line.len > 0 and line.get(line.len - 1) == '\n'
+        return line.take(line.len - 1)
+    line
+
+[[test]]
+fn test_objects_matches_the_cpython_fixture() -> i32
+    let text: String = match read_file("test/objects/goldens.txt")
+        Ok(loaded) => loaded
+        Err(_) =>
+            assert false, "the fixture is readable"
+            String.from("")
+    var h: ValueHeap = ValueHeap.new()
+    let table: TypeTable = type_table_new()
+    let lines: Vec<StrView> = split_lines(text.as_view())
+    var checked: i64 = 0
+    var failed: i64 = 0
+    for i in 0..lines.len
+        let line: StrView = strip_newline(lines.get(i))
+        if blank(line)
+            continue
+        checked += 1
+        if not check_row(@&h, @table, line)
+            print("FAILED ROW: {line}\n")
+            failed += 1
+    assert failed == 0, "every fixture row matches CPython"
+    assert checked > 1000, "the fixture was read in full"
+    0
+
+# Run one fixture row; false prints the row and reports a mismatch. A row
+# whose fields do not parse, or whose operation fails where CPython's
+# succeeded, is a mismatch.
+fn check_row(h: @&ValueHeap, table: @TypeTable, line: StrView) -> bool
+    match run_row(h, table, line)
+        Ok(passed) => passed
+        Err(_) => fail(line)
+
+# Run one row by the family its operation's name starts with.
+fn run_row(h: @&ValueHeap, table: @TypeTable, line: StrView) -> Result<bool, ObjectError>
+    let op: StrView = field(line, 0)
+    let family: StrView = op.take(op.find_byte('_'))
+    match family
+        "list" => run_list_row(h, op, line)
+        "tuple" => run_tuple_row(h, op, line)
+        "dict" => run_dict_row(h, op, line)
+        "set" => run_set_row(h, op, line)
+        "str" => run_str_row(h, op, line)
+        "bytes" => run_bytes_row(h, op, line)
+        "type" => run_type_row(h, table, op, line)
+        _ => Ok(fail(line))
+
+# One `list_*` row.
+fn run_list_row(h: @&ValueHeap, op: StrView, line: StrView) -> Result<bool, ObjectError>
+    match op
+        "list_len" =>
+            let xs: Value = build_list(h, field(line, 1))?
+            let n: i64 = len_of(h, xs)?
+            Ok(number_is(n, field(line, 2)))
+        "list_append" =>
+            let xs: Value = build_list(h, field(line, 1))?
+            let item: Value = plain_of(h, field(line, 2))?
+            let out: Value = list_append(h, xs, item)?
+            Ok(rendered_ints_are(h, out, field(line, 3)))
+        "list_extend" =>
+            let xs: Value = build_list(h, field(line, 1))?
+            let extra: Value = build_list(h, field(line, 2))?
+            let out: Value = list_extend(h, xs, extra)?
+            Ok(rendered_ints_are(h, out, field(line, 3)))
+        "list_insert" =>
+            let xs: Value = build_list(h, field(line, 1))?
+            let at: i64 = int_field(line, 2)?
+            let item: Value = plain_of(h, field(line, 3))?
+            let out: Value = list_insert(h, xs, at, item)?
+            Ok(rendered_ints_are(h, out, field(line, 4)))
+        "list_pop" =>
+            let xs: Value = build_list(h, field(line, 1))?
+            let at: i64 = int_field(line, 2)?
+            let expected: StrView = field(line, 3)
+            if expected.eq("IndexError")
+                return Ok(error_is(list_pop(h, xs, at), "IndexError", line))
+            let popped: ListPop = list_pop(h, xs, at)?
+            let passed: bool = rendered_int_is(h, popped.item, expected) and
+                rendered_ints_are(h, popped.list, field(line, 4))
+            Ok(passed)
+        "list_remove" =>
+            let xs: Value = build_list(h, field(line, 1))?
+            let item: Value = plain_of(h, field(line, 2))?
+            let expected: StrView = field(line, 3)
+            if expected.eq("ValueError")
+                return Ok(error_is(list_remove(h, xs, item), "ValueError", line))
+            let out: Value = list_remove(h, xs, item)?
+            Ok(rendered_ints_are(h, out, expected))
+        "list_slice" =>
+            let xs: Value = build_list(h, field(line, 1))?
+            let start: Option<i64> = bound_of(field(line, 2))
+            let stop: Option<i64> = bound_of(field(line, 3))
+            let step: i64 = int_field(line, 4)?
+            let expected: StrView = field(line, 5)
+            if expected.eq("ValueError")
+                return Ok(error_is(list_slice(h, xs, start, stop, step), "ValueError", line))
+            let out: Value = list_slice(h, xs, start, stop, step)?
+            Ok(rendered_ints_are(h, out, expected))
+        "list_index" =>
+            let xs: Value = build_list(h, field(line, 1))?
+            let item: Value = plain_of(h, field(line, 2))?
+            let start: Option<i64> = bound_of(field(line, 3))
+            let stop: Option<i64> = bound_of(field(line, 4))
+            let expected: StrView = field(line, 5)
+            if expected.eq("ValueError")
+                return Ok(error_is(list_index(h, xs, item, start, stop), "ValueError", line))
+            let at: i64 = list_index(h, xs, item, start, stop)?
+            Ok(number_is(at, expected))
+        "list_clear" =>
+            let xs: Value = build_list(h, field(line, 1))?
+            let out: Value = list_clear(h, xs)?
+            Ok(rendered_ints_are(h, out, field(line, 2)))
+        "list_count" =>
+            let xs: Value = build_list(h, field(line, 1))?
+            let item: Value = plain_of(h, field(line, 2))?
+            let n: i64 = list_count(h, xs, item)?
+            Ok(number_is(n, field(line, 3)))
+        "list_sort" =>
+            let xs: Value = build_list(h, field(line, 1))?
+            let out: Value = list_sort(h, xs)?
+            Ok(rendered_ints_are(h, out, field(line, 2)))
+        "list_sort_key" =>
+            let xs: Value = build_list(h, field(line, 1))?
+            let key: fn(@&ValueHeap, Value) -> Result<Value, ObjectError> = key_fn(field(line, 2))
+            let out: Value = list_sort_with_key(h, xs, key)?
+            Ok(rendered_ints_are(h, out, field(line, 3)))
+        _ => Ok(fail(line))
+
+# One `tuple_*` row.
+fn run_tuple_row(h: @&ValueHeap, op: StrView, line: StrView) -> Result<bool, ObjectError>
+    match op
+        "tuple_len" =>
+            let xs: Value = build_tuple(h, field(line, 1))?
+            let n: i64 = len_of(h, xs)?
+            Ok(number_is(n, field(line, 2)))
+        "tuple_index" =>
+            let xs: Value = build_tuple(h, field(line, 1))?
+            let at: i64 = int_field(line, 2)?
+            let expected: StrView = field(line, 3)
+            if expected.eq("IndexError")
+                return Ok(error_is(tuple_index(h, xs, at), "IndexError", line))
+            let item: Value = tuple_index(h, xs, at)?
+            Ok(rendered_int_is(h, item, expected))
+        "tuple_slice" =>
+            let xs: Value = build_tuple(h, field(line, 1))?
+            let start: Option<i64> = bound_of(field(line, 2))
+            let stop: Option<i64> = bound_of(field(line, 3))
+            let step: i64 = int_field(line, 4)?
+            let expected: StrView = field(line, 5)
+            if expected.eq("ValueError")
+                return Ok(error_is(tuple_slice(h, xs, start, stop, step), "ValueError", line))
+            let out: Value = tuple_slice(h, xs, start, stop, step)?
+            Ok(rendered_tuple_ints_are(h, out, expected))
+        "tuple_count" =>
+            let xs: Value = build_tuple(h, field(line, 1))?
+            let item: Value = plain_of(h, field(line, 2))?
+            let n: i64 = tuple_count(h, xs, item)?
+            Ok(number_is(n, field(line, 3)))
+        "tuple_concat" =>
+            let first: Value = build_tuple(h, field(line, 1))?
+            let second: Value = build_tuple(h, field(line, 2))?
+            let out: Value = tuple_concat(h, first, second)?
+            Ok(rendered_tuple_ints_are(h, out, field(line, 3)))
+        _ => Ok(fail(line))
+
+# One `dict_*` row.
+fn run_dict_row(h: @&ValueHeap, op: StrView, line: StrView) -> Result<bool, ObjectError>
+    match op
+        "dict_keys" =>
+            let d: Value = build_dict(h, field(line, 1))?
+            let out: Value = dict_keys(h, d)?
+            Ok(rendered_ints_are(h, out, field(line, 2)))
+        "dict_values" =>
+            let d: Value = build_dict(h, field(line, 1))?
+            let out: Value = dict_values(h, d)?
+            Ok(rendered_ints_are(h, out, field(line, 2)))
+        "dict_items" =>
+            let d: Value = build_dict(h, field(line, 1))?
+            let out: Value = dict_items(h, d)?
+            Ok(rendered_items_are(h, out, field(line, 2)))
+        "dict_clear" =>
+            let d: Value = build_dict(h, field(line, 1))?
+            let out: Value = dict_clear(h, d)?
+            Ok(rendered_dict_is(h, out, field(line, 2)))
+        "dict_contains" =>
+            let d: Value = build_dict(h, field(line, 1))?
+            let key: Value = scalar_of(h, field(line, 2))?
+            let found: bool = dict_contains(h, d, key)?
+            Ok(check_bool(found, field(line, 3)))
+        "dict_lookup" =>
+            let d: Value = build_dict(h, field(line, 1))?
+            let key: Value = scalar_of(h, field(line, 2))?
+            Ok(expected_or_error(h, dict_lookup(h, d, key), line))
+        "dict_get" =>
+            let d: Value = build_dict(h, field(line, 1))?
+            let key: Value = scalar_of(h, field(line, 2))?
+            let found: Option<Value> = dict_get(h, d, key)?
+            let passed: bool = match found
+                Some(value) => rendered_scalar_is(h, value, field(line, 3))
+                None => field(line, 3).eq("None")
+            Ok(passed)
+        "dict_delete" =>
+            let d: Value = build_dict(h, field(line, 1))?
+            let key: Value = scalar_of(h, field(line, 2))?
+            let expected: StrView = field(line, 3)
+            if expected.eq("KeyError") or expected.eq("TypeError: unhashable type")
+                return Ok(error_is(dict_delete(h, d, key), expected, line))
+            let gone: DictDelete = dict_delete(h, d, key)?
+            let passed: bool = rendered_scalar_is(h, gone.value, expected) and
+                rendered_dict_is(h, gone.dict, field(line, 4))
+            Ok(passed)
+        "dict_insert" =>
+            let d: Value = build_dict(h, field(line, 1))?
+            let key: Value = scalar_of(h, field(line, 2))?
+            let value: Value = scalar_of(h, field(line, 3))?
+            let out: Value = dict_insert(h, d, key, value)?
+            Ok(rendered_dict_is(h, out, field(line, 4)))
+        "dict_order" =>
+            replay_order(h, field(line, 1), field(line, 2))
+        "dict_bulk" =>
+            let count: i64 = int_field(line, 1)?
+            bulk_dict(h, count, field(line, 2))
+        "dict_unhashable" =>
+            let d: Value = build_dict(h, "")?
+            let key: Value = build_list(h, field(line, 1))?
+            let value: Value = scalar_of(h, "i:1")?
+            Ok(error_is(dict_insert(h, d, key, value), field(line, 2), line))
+        "dict_lookup_unhashable" =>
+            let d: Value = build_dict(h, field(line, 1))?
+            let key: Value = build_list(h, "1,2")?
+            Ok(error_is(dict_lookup(h, d, key), field(line, 2), line))
+        "dict_delete_unhashable" =>
+            let d: Value = build_dict(h, field(line, 1))?
+            let key: Value = build_list(h, "1,2")?
+            Ok(error_is(dict_delete(h, d, key), field(line, 2), line))
+        _ => Ok(fail(line))
+
+# One `set_*` row.
+fn run_set_row(h: @&ValueHeap, op: StrView, line: StrView) -> Result<bool, ObjectError>
+    match op
+        "set_len" =>
+            let s: Value = build_set(h, field(line, 1))?
+            let n: i64 = len_of(h, s)?
+            Ok(number_is(n, field(line, 2)))
+        "set_clear" =>
+            let s: Value = build_set(h, field(line, 1))?
+            let out: Value = set_clear(h, s)?
+            Ok(rendered_set_ints_are(h, out, field(line, 2)))
+        "set_add" =>
+            let s: Value = build_set(h, field(line, 1))?
+            let item: Value = plain_of(h, field(line, 2))?
+            let out: Value = set_add(h, s, item)?
+            Ok(rendered_set_ints_are(h, out, field(line, 3)))
+        "set_discard" =>
+            let s: Value = build_set(h, field(line, 1))?
+            let item: Value = plain_of(h, field(line, 2))?
+            let out: Value = set_discard(h, s, item)?
+            Ok(rendered_set_ints_are(h, out, field(line, 3)))
+        "set_remove" =>
+            let s: Value = build_set(h, field(line, 1))?
+            let item: Value = plain_of(h, field(line, 2))?
+            let expected: StrView = field(line, 3)
+            if expected.eq("KeyError")
+                return Ok(error_is(set_remove(h, s, item), "KeyError", line))
+            let out: Value = set_remove(h, s, item)?
+            Ok(rendered_set_ints_are(h, out, expected))
+        "set_contains" =>
+            let s: Value = build_set(h, field(line, 1))?
+            let item: Value = plain_of(h, field(line, 2))?
+            let found: bool = set_contains(h, s, item)?
+            Ok(check_bool(found, field(line, 3)))
+        "set_union" =>
+            set_binary(h, line, set_union)
+        "set_intersection" =>
+            set_binary(h, line, set_intersection)
+        "set_difference" =>
+            set_binary(h, line, set_difference)
+        "set_symmetric_difference" =>
+            set_binary(h, line, set_symmetric_difference)
+        "set_unhashable" =>
+            let s: Value = build_set(h, "")?
+            let item: Value = build_list(h, field(line, 1))?
+            Ok(error_is(set_add(h, s, item), field(line, 2), line))
+        _ => Ok(fail(line))
+
+# One `str_*` row.
+fn run_str_row(h: @&ValueHeap, op: StrView, line: StrView) -> Result<bool, ObjectError>
+    match op
+        "str_len" =>
+            let text: Value = build_string(h, field(line, 1))?
+            let n: i64 = str_len(h, text)?
+            Ok(number_is(n, field(line, 2)))
+        "str_index" =>
+            let text: Value = build_string(h, field(line, 1))?
+            let at: i64 = int_field(line, 2)?
+            let expected: StrView = field(line, 3)
+            if expected.eq("IndexError")
+                return Ok(error_is(str_index(h, text, at), "IndexError", line))
+            let ch: Value = str_index(h, text, at)?
+            Ok(rendered_text_is(h, ch, expected))
+        "str_slice" =>
+            let text: Value = build_string(h, field(line, 1))?
+            let start: Option<i64> = bound_of(field(line, 2))
+            let stop: Option<i64> = bound_of(field(line, 3))
+            let step: i64 = int_field(line, 4)?
+            let expected: StrView = field(line, 5)
+            if expected.eq("ValueError")
+                return Ok(error_is(str_slice(h, text, start, stop, step), "ValueError", line))
+            let out: Value = str_slice(h, text, start, stop, step)?
+            Ok(rendered_text_is(h, out, expected))
+        "str_find" =>
+            let text: Value = build_string(h, field(line, 1))?
+            let needle: Value = build_string(h, field(line, 2))?
+            let start: Option<i64> = bound_of(field(line, 3))
+            let stop: Option<i64> = bound_of(field(line, 4))
+            let expected: StrView = field(line, 5)
+            let found: Option<i64> = str_find(h, text, needle, start, stop)?
+            let passed: bool = match found
+                Some(at) => number_is(at, expected)
+                None => expected.eq("-1")
+            Ok(passed)
+        "str_split" =>
+            let text: Value = build_string(h, field(line, 1))?
+            let sep: Value = build_string(h, field(line, 2))?
+            let expected: StrView = field(line, 3)
+            if expected.eq("ValueError")
+                return Ok(error_is(str_split(h, text, sep), "ValueError", line))
+            let parts: Value = str_split(h, text, sep)?
+            Ok(rendered_text_parts_are(h, parts, expected))
+        "str_join" =>
+            let sep: Value = build_string(h, field(line, 1))?
+            let parts: Value = build_text_list(h, field(line, 2))?
+            let out: Value = str_join(h, sep, parts)?
+            Ok(rendered_text_is(h, out, field(line, 3)))
+        "str_format" =>
+            let out: Value = format_with_row_args(h, line)?
+            Ok(rendered_text_is(h, out, field(line, 4)))
+        "str_format_missing" =>
+            Ok(error_is(format_with_row_args(h, line), "IndexError", line))
+        "str_format_bad_spec" =>
+            Ok(error_is(format_with_row_args(h, line), "ValueError", line))
+        _ => Ok(fail(line))
+
+# One `bytes_*` row.
+fn run_bytes_row(h: @&ValueHeap, op: StrView, line: StrView) -> Result<bool, ObjectError>
+    match op
+        "bytes_len" =>
+            let data: Value = build_bytes(h, field(line, 1))?
+            let n: i64 = bytes_len(h, data)?
+            Ok(number_is(n, field(line, 2)))
+        "bytes_index" =>
+            let data: Value = build_bytes(h, field(line, 1))?
+            let at: i64 = int_field(line, 2)?
+            let expected: StrView = field(line, 3)
+            if expected.eq("IndexError")
+                return Ok(error_is(bytes_index(h, data, at), "IndexError", line))
+            let byte: Value = bytes_index(h, data, at)?
+            Ok(rendered_int_is(h, byte, expected))
+        "bytes_slice" =>
+            let data: Value = build_bytes(h, field(line, 1))?
+            let start: Option<i64> = bound_of(field(line, 2))
+            let stop: Option<i64> = bound_of(field(line, 3))
+            let step: i64 = int_field(line, 4)?
+            let expected: StrView = field(line, 5)
+            if expected.eq("ValueError")
+                return Ok(error_is(bytes_slice(h, data, start, stop, step), "ValueError", line))
+            let out: Value = bytes_slice(h, data, start, stop, step)?
+            Ok(rendered_bytes_is(h, out, expected))
+        "bytes_find" =>
+            let data: Value = build_bytes(h, field(line, 1))?
+            let needle: Value = build_bytes(h, field(line, 2))?
+            let start: Option<i64> = bound_of(field(line, 3))
+            let stop: Option<i64> = bound_of(field(line, 4))
+            let expected: StrView = field(line, 5)
+            let found: Option<i64> = bytes_find(h, data, needle, start, stop)?
+            let passed: bool = match found
+                Some(at) => number_is(at, expected)
+                None => expected.eq("-1")
+            Ok(passed)
+        "bytes_split" =>
+            let data: Value = build_bytes(h, field(line, 1))?
+            let sep: Value = build_bytes(h, field(line, 2))?
+            let expected: StrView = field(line, 3)
+            if expected.eq("ValueError")
+                return Ok(error_is(bytes_split(h, data, sep), "ValueError", line))
+            let parts: Value = bytes_split(h, data, sep)?
+            Ok(rendered_byte_parts_are(h, parts, expected))
+        "bytes_join" =>
+            let sep: Value = build_bytes(h, field(line, 1))?
+            let parts: Value = build_bytes_list(h, field(line, 2))?
+            let out: Value = bytes_join(h, sep, parts)?
+            Ok(rendered_bytes_is(h, out, field(line, 3)))
+        _ => Ok(fail(line))
+
+# One `type_*` row.
+fn run_type_row(
+    h: @&ValueHeap, table: @TypeTable, op: StrView, line: StrView
+) -> Result<bool, ObjectError>
+    match op
+        "type_name" =>
+            let value: Value = typed_value(h, field(line, 1))?
+            let name: StrView = table.type_name(value)?
+            Ok(name.eq(field(line, 2)))
+        _ => Ok(fail(line))
+
+# Print a row that did not match and report the mismatch.
+fn fail(line: StrView) -> bool
+    print("objects fixture: {line}\n")
+    false
+
+# True when `result` failed with the error Python names `expected`; a
+# success prints the row.
+fn error_is<T>(result: Result<T, ObjectError>, expected: StrView, line: StrView) -> bool
+    match result
+        Ok(_) => fail(line)
+        Err(e) => err_name(e).eq(expected)
+
+# Column 3 holds either the scalar a lookup gives or the error it raises.
+fn expected_or_error(h: @&ValueHeap, result: Result<Value, ObjectError>, line: StrView) -> bool
+    match result
+        Ok(found) => rendered_scalar_is(h, found, field(line, 3))
+        Err(e) => err_name(e).eq(field(line, 3))
+
+# A set operation on the sets in columns 1 and 2, against column 3.
+fn set_binary(
+    h: @&ValueHeap,
+    line: StrView,
+    op: fn(@&ValueHeap, Value, Value) -> Result<Value, ObjectError>
+) -> Result<bool, ObjectError>
+    let first: Value = build_set(h, field(line, 1))?
+    let second: Value = build_set(h, field(line, 2))?
+    let out: Value = op(h, first, second)?
+    Ok(rendered_set_ints_are(h, out, field(line, 3)))
+
+# The template in column 1 formatted with the two arguments in columns 2-3.
+fn format_with_row_args(h: @&ValueHeap, line: StrView) -> Result<Value, ObjectError>
+    let template: Value = build_string(h, field(line, 1))?
+    var args: Vec<Value> = vec_new<Value>()
+    if not args.push(scalar_of(h, field(line, 2))?)
+        return Err(ObjectError.OutOfMemory)
+    if not args.push(scalar_of(h, field(line, 3))?)
+        return Err(ObjectError.OutOfMemory)
+    let list: Value = stored(h.list(args))?
+    str_format(h, template, list)
+
+# Replay a history of `pK=V` inserts and `dK` deletes into an empty dict
+# and compare its order with `expected`. BadValue for a malformed history.
+fn replay_order(h: @&ValueHeap, history: StrView, expected: StrView) -> Result<bool, ObjectError>
+    var d: Value = build_dict(h, "")?
+    let steps: Vec<StrView> = split_keep(history, ',')
+    for i in 0..steps.len
+        let step: StrView = steps.get(i)
+        if step.len == 0
+            return Err(ObjectError.BadValue)
+        let body: StrView = step.skip(1)
+        match step.get(0)
+            'p' =>
+                let pair: KeyValue = key_value(body)?
+                let key: Value = plain_of(h, pair.key)?
+                let value: Value = plain_of(h, pair.value)?
+                d = dict_insert(h, d, key, value)?
+            'd' =>
+                let key: Value = plain_of(h, body)?
+                d = dict_delete(h, d, key)?.dict
+            _ => return Err(ObjectError.BadValue)
+    Ok(rendered_dict_is(h, d, expected))
+
+# Insert `i: i*i` for each i below `count` and compare with `expected`.
+fn bulk_dict(h: @&ValueHeap, count: i64, expected: StrView) -> Result<bool, ObjectError>
+    var d: Value = build_dict(h, "")?
+    for i in 0..count
+        let key: Value = stored(h.int(i))?
+        let value: Value = stored(h.int(i * i))?
+        d = dict_insert(h, d, key, value)?
+    Ok(rendered_dict_is(h, d, expected))

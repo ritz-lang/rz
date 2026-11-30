@@ -1,0 +1,221 @@
+# rythoz/objects/compare.ritz - Python's ordering and repr of values.
+#
+# Numbers order by value, exactly at every magnitude: an int is never
+# rounded to compare it with a float. Text and bytes order lexicographically
+# (UTF-8's byte order is code point order), and tuples and lists item by
+# item. Python raises TypeError for any other pair, and so do these.
+
+import ritzlib.bigint { BigInt, bigint_from_i64 }
+import ritzlib.cmp { Ordering }
+import ritzlib.gvec { Vec }
+import ritzlib.math.bits { f64_to_bits, is_inf, is_nan }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.objects.access {
+    ObjectError, bytes_of, dict_entries, list_items, scalar_repr, set_items,
+    text_of, tuple_items,
+}
+import lib.value { DictEntry, ObjKind, Object, Value, ValueHeap }
+
+const F64_SIGN: u64 = 0x8000000000000000
+const F64_EXPONENT: u64 = 0x7FF0000000000000
+const F64_FRACTION: u64 = 0x000FFFFFFFFFFFFF
+const F64_HIDDEN_BIT: u64 = 0x0010000000000000
+const F64_FRACTION_BITS: u64 = 52
+# The exponent of a fraction's lowest bit: the IEEE bias plus the 52
+# fraction bits, and one less for a subnormal.
+const F64_NORMAL_SHIFT: i64 = 1075
+const F64_SUBNORMAL_SHIFT: i64 = 1074
+
+# A number as Python compares it: an int (a bool is 0 or 1) or a float.
+enum Number
+    Integer(BigInt)
+    Real(f64)
+
+# Python's ordering of two values. NaN is unordered in Python, where every
+# comparison with it is False; here it is Equal to everything, so a sort
+# leaves it in place. TypeError for a pair Python cannot order: a number
+# against text, a set, a dict, or two values of different kinds.
+pub fn compare_values(
+    h: @&ValueHeap, first: Value, second: Value
+) -> Result<Ordering, ObjectError>
+    match number_of(h, first)
+        Some(a) =>
+            match number_of(h, second)
+                Some(b) => compare_numbers(@a, @b)
+                None => Err(ObjectError.TypeError)
+        None => compare_objects(h, first, second)
+
+# Python's repr of any value: scalars as the value model renders them,
+# containers element by element.
+pub fn value_repr(h: @&ValueHeap, value: Value) -> Result<String, ObjectError>
+    let kind: ObjKind = match container_kind(value)
+        Some(found) => found
+        None => return scalar_repr(h, value)
+    match kind
+        List => sequence_repr(h, list_items(h, value)?, "[", "]")
+        Tuple => tuple_repr(h, value)
+        Set => set_repr(h, value)
+        Dict => dict_repr(h, value)
+        Int | Float | Str | Bytes | Function | Type | Generator | NoneType | Bool =>
+            scalar_repr(h, value)
+
+# The number `value` holds, or None when it is not a number.
+fn number_of(h: @&ValueHeap, value: Value) -> Option<Number>
+    match value.as_small_int()
+        Some(n) => return Some(Number.Integer(bigint_from_i64(n)))
+        None => pass
+    match h.deref(value)
+        Some(object) =>
+            match *object
+                Int(n) => Some(Number.Integer(n.clone()))
+                Bool(flag) => Some(Number.Integer(bigint_from_i64(if flag then 1 else 0)))
+                Float(f) => Some(Number.Real(f))
+                _ => None
+        None => None
+
+fn compare_numbers(a: @Number, b: @Number) -> Result<Ordering, ObjectError>
+    match *a
+        Integer(x) =>
+            match *b
+                Integer(y) => Ok(x.cmp(@y))
+                Real(g) => compare_int_float(@x, g)
+        Real(f) =>
+            match *b
+                Integer(y) => Ok(reversed(compare_int_float(@y, f)?))
+                Real(g) => Ok(compare_floats(f, g))
+
+# `n` against `f`, exactly: `f` is m * 2^e with an integer m, so the integer
+# side is shifted to the other's scale and the two compared as BigInts.
+fn compare_int_float(n: @BigInt, f: f64) -> Result<Ordering, ObjectError>
+    if is_nan(f)
+        return Ok(Ordering.Equal)
+    if is_inf(f)
+        return Ok(if f > 0.0 then Ordering.Less else Ordering.Greater)
+    let bits: u64 = f64_to_bits(f)
+    let exponent_field: u64 = (bits & F64_EXPONENT) >> F64_FRACTION_BITS
+    let fraction: u64 = bits & F64_FRACTION
+    let subnormal: bool = exponent_field == 0
+    let mantissa: u64 = if subnormal then fraction else fraction | F64_HIDDEN_BIT
+    var exponent: i64 = 0 - F64_SUBNORMAL_SHIFT
+    if not subnormal
+        exponent = (exponent_field as i64) - F64_NORMAL_SHIFT
+    let magnitude: i64 = mantissa as i64
+    let negative: bool = (bits & F64_SIGN) != 0
+    let scaled: BigInt = bigint_from_i64(if negative then 0 - magnitude else magnitude)
+    if exponent >= 0
+        let whole: BigInt = shifted(@scaled, exponent)?
+        return Ok(n.cmp(@whole))
+    let rescaled: BigInt = shifted(n, 0 - exponent)?
+    Ok(rescaled.cmp(@scaled))
+
+fn shifted(n: @BigInt, bits: i64) -> Result<BigInt, ObjectError>
+    match n.shl(bits)
+        Ok(out) => Ok(out)
+        Err(_) => Err(ObjectError.OutOfMemory)
+
+fn compare_floats(a: f64, b: f64) -> Ordering
+    if a < b
+        return Ordering.Less
+    if a > b
+        return Ordering.Greater
+    Ordering.Equal
+
+fn reversed(order: Ordering) -> Ordering
+    match order
+        Less => Ordering.Greater
+        Equal => Ordering.Equal
+        Greater => Ordering.Less
+
+# Two non-numbers: text, bytes, tuples and lists of one kind.
+fn compare_objects(h: @&ValueHeap, a: Value, b: Value) -> Result<Ordering, ObjectError>
+    let left: ObjKind = match container_kind(a)
+        Some(kind) => kind
+        None => return Err(ObjectError.TypeError)
+    let right: ObjKind = match container_kind(b)
+        Some(kind) => kind
+        None => return Err(ObjectError.TypeError)
+    if left != right
+        return Err(ObjectError.TypeError)
+    match left
+        Str => Ok(text_of(h, a)?.cmp(text_of(h, b)?))
+        Bytes => Ok(bytes_of(h, a)?.cmp(bytes_of(h, b)?))
+        Tuple =>
+            let left_items: Vec<Value> = tuple_items(h, a)?
+            let right_items: Vec<Value> = tuple_items(h, b)?
+            compare_items(h, @left_items, @right_items)
+        List =>
+            let left_items: Vec<Value> = list_items(h, a)?
+            let right_items: Vec<Value> = list_items(h, b)?
+            compare_items(h, @left_items, @right_items)
+        Int | Float | Dict | Set | Function | Type | Generator | NoneType | Bool =>
+            Err(ObjectError.TypeError)
+
+# Compare item by item; when one runs out first, the shorter sorts first.
+fn compare_items(
+    h: @&ValueHeap, left: @Vec<Value>, right: @Vec<Value>
+) -> Result<Ordering, ObjectError>
+    let n: i64 = if left.len < right.len then left.len else right.len
+    for i in 0..n
+        match compare_values(h, left.get(i), right.get(i))?
+            Less => return Ok(Ordering.Less)
+            Greater => return Ok(Ordering.Greater)
+            Equal => pass
+    Ok(compare_lengths(left.len, right.len))
+
+fn compare_lengths(a: i64, b: i64) -> Ordering
+    if a < b
+        return Ordering.Less
+    if a > b
+        return Ordering.Greater
+    Ordering.Equal
+
+# The kind of a heap object, or None for a small int.
+fn container_kind(value: Value) -> Option<ObjKind>
+    match value.as_obj_id()
+        Some(id) => Some(id.kind())
+        None => None
+
+# "open" + the items' reprs joined by ", " + "close".
+fn sequence_repr(
+    h: @&ValueHeap, items: Vec<Value>, open: StrView, close: StrView
+) -> Result<String, ObjectError>
+    var out: String = string_new()
+    out.push_str(open)
+    for i in 0..items.len
+        if i > 0
+            out.push_str(", ")
+        out.push_str(value_repr(h, items.get(i))?.as_view())
+    out.push_str(close)
+    Ok(out)
+
+# Python's tuple repr, with the trailing comma a one-tuple needs.
+fn tuple_repr(h: @&ValueHeap, value: Value) -> Result<String, ObjectError>
+    let items: Vec<Value> = tuple_items(h, value)?
+    if items.len == 1
+        return sequence_repr(h, items, "(", ",)")
+    sequence_repr(h, items, "(", ")")
+
+# Python's set repr; the empty set is `set()`, as `{}` is a dict.
+fn set_repr(h: @&ValueHeap, value: Value) -> Result<String, ObjectError>
+    let items: Vec<Value> = set_items(h, value)?
+    if items.len == 0
+        return Ok(string_from("set()"))
+    sequence_repr(h, items, "{", "}")
+
+# Python's dict repr, in insertion order.
+fn dict_repr(h: @&ValueHeap, value: Value) -> Result<String, ObjectError>
+    let entries: Vec<DictEntry> = dict_entries(h, value)?
+    var out: String = string_new()
+    out.push('{')
+    for i in 0..entries.len
+        if i > 0
+            out.push_str(", ")
+        out.push_str(value_repr(h, entries.get(i).key)?.as_view())
+        out.push_str(": ")
+        out.push_str(value_repr(h, entries.get(i).value)?.as_view())
+    out.push('}')
+    Ok(out)

@@ -1424,6 +1424,11 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     if isinstance(ptr_ty, (rast.PtrType, rast.RefType)):
                         return ptr_ty.inner
                     return None
+                # A call through a parameter or local holding a fn: its type
+                # says what the call returns. A local shadows a fn's name.
+                callee_type = self.ritz_types.get(fn_name)
+                if isinstance(callee_type, rast.FnType):
+                    return callee_type.ret
                 fn_name = self._call_typed_by(expr, fn_name)
                 if fn_name is None:
                     return None

@@ -1,0 +1,164 @@
+# rythoz/objects/format.ritz - Python's str.format.
+#
+# Positional `{0}` and automatic `{}` fields, `!r` and `!s` conversions,
+# `{{`/`}}` escapes, and a `[[fill]align][width][type]` spec, with Python's
+# default of right-aligning numbers and left-aligning everything else.
+
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+
+import lib.objects.access { ObjectError, iter_values, store_string, text_of }
+import lib.objects.compare { value_repr }
+import lib.value { ObjKind, Value, ValueHeap }
+
+# The widest field a spec may ask for. The width comes from the program's
+# template, so it is capped before it sizes an allocation.
+const MAX_FORMAT_WIDTH: i64 = 1 << 20
+
+# The str `template.format(args)` for positional `{0}` and automatic `{}`
+# fields, `!r` and `!s` conversions, `{{`/`}}` escapes, and a fill/align/width
+# spec. `args` is a list or tuple. A malformed field or unsupported spec is
+# BadValue, a missing argument IndexError.
+pub fn str_format(h: @&ValueHeap, template: Value, args: Value) -> Result<Value, ObjectError>
+    let source: StrView = text_of(h, template)?
+    let values: Vec<Value> = iter_values(h, args)?
+    var out: String = string_new()
+    var next_auto: i64 = 0
+    var i: i64 = 0
+    while i < source.len
+        let c: u8 = source.get(i)
+        if c == '{'
+            if i + 1 < source.len and source.get(i + 1) == '{'
+                out.push('{')
+                i += 2
+                continue
+            let rest: StrView = source.skip(i + 1)
+            let close: i64 = rest.find_byte('}')
+            if close >= rest.len
+                return Err(ObjectError.BadValue)
+            let field: StrView = rest.take(close)
+            let rendered: String = format_field(h, @values, field, @&next_auto)?
+            out.push_str(rendered.as_view())
+            i = i + close + 2
+        else if c == '}'
+            if i + 1 < source.len and source.get(i + 1) == '}'
+                out.push('}')
+                i += 2
+            else
+                return Err(ObjectError.BadValue)
+        else
+            out.push(c)
+            i += 1
+    store_string(h, out.as_view())
+
+# Render one `{...}` field against the arguments.
+fn format_field(
+    h: @&ValueHeap, args: @Vec<Value>, field: StrView, next_auto: @&i64
+) -> Result<String, ObjectError>
+    let at: i64 = field.find_byte('!')
+    let before: StrView = if at < field.len then field.take(at) else field
+    let conversion: StrView = if at < field.len then field.skip(at + 1) else ""
+    let colon: i64 = before.find_byte(':')
+    let name: StrView = if colon < before.len then before.take(colon) else before
+    let spec: Option<StrView> = if colon < before.len then Some(before.skip(colon + 1)) else None
+    var index: i64 = 0
+    if name.len == 0
+        index = *next_auto
+        *next_auto = *next_auto + 1
+    else
+        index = match name.parse_i64()
+            Some(n) => n
+            None => return Err(ObjectError.BadValue)
+    if index < 0 or index >= args.len
+        return Err(ObjectError.IndexError)
+    let value: Value = args.get(index)
+    let text: String = converted(h, value, conversion)?
+    match spec
+        Some(s) => apply_format_spec(h, text, s, value)
+        None => Ok(text)
+
+# The text a field's conversion gives: none and `!s` are str(value), `!r`
+# its repr. BadValue for any other conversion.
+fn converted(h: @&ValueHeap, value: Value, conversion: StrView) -> Result<String, ObjectError>
+    match conversion
+        "" => default_str(h, value)
+        "s" => default_str(h, value)
+        "r" => value_repr(h, value)
+        _ => Err(ObjectError.BadValue)
+
+# str(value): a str is itself, everything else its repr.
+fn default_str(h: @&ValueHeap, value: Value) -> Result<String, ObjectError>
+    match value.as_obj_id()
+        Some(id) =>
+            if id.kind() == ObjKind.Str
+                return Ok(string_from(text_of(h, value)?))
+        None => pass
+    value_repr(h, value)
+
+# Apply a `[[fill]align][width][type]` spec to `text`.
+fn apply_format_spec(
+    h: @&ValueHeap, text: String, spec: StrView, value: Value
+) -> Result<String, ObjectError>
+    var fill: u8 = ' '
+    var align: u8 = if is_numeric(value) then '>' else '<'
+    var i: i64 = 0
+    if spec.len >= 2
+        let second: u8 = spec.get(1)
+        if second == '<' or second == '>' or second == '^'
+            if spec.get(0) != '<' and spec.get(0) != '>' and spec.get(0) != '^'
+                fill = spec.get(0)
+                align = second
+                i = 2
+    if i == 0 and spec.len >= 1
+        let first: u8 = spec.get(0)
+        if first == '<' or first == '>' or first == '^'
+            align = first
+            i = 1
+    var width: i64 = 0
+    while i < spec.len
+        let c: u8 = spec.get(i)
+        if c >= '0' and c <= '9'
+            width = width * 10 + (c - '0') as i64
+            if width > MAX_FORMAT_WIDTH
+                return Err(ObjectError.BadValue)
+            i += 1
+        else
+            if c == 'd' or c == 's'
+                i += 1
+            else
+                return Err(ObjectError.BadValue)
+    if width <= text.len()
+        return Ok(text)
+    let padding: i64 = width - text.len()
+    var out: String = string_with_cap(width)
+    if align == '>'
+        for _ in 0..padding
+            out.push(fill)
+        out.push_str(text.as_view())
+    else if align == '<'
+        out.push_str(text.as_view())
+        for _ in 0..padding
+            out.push(fill)
+    else
+        let left: i64 = padding / 2
+        let right: i64 = padding - left
+        for _ in 0..left
+            out.push(fill)
+        out.push_str(text.as_view())
+        for _ in 0..right
+            out.push(fill)
+    Ok(out)
+
+# True for an int-like or float value, which right-aligns by default.
+fn is_numeric(value: Value) -> bool
+    if value.is_small_int()
+        return true
+    match value.as_obj_id()
+        Some(id) =>
+            match id.kind()
+                Int | Float | Bool => true
+                _ => false
+        None => false
