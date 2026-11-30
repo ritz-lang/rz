@@ -2,11 +2,12 @@
 # rzrz CLI behaviour: exit codes, and what each command delegates to.
 #
 # rzrz must not report success for work it did not do (AGAST #2460).
-# build/test/run/clean delegate to `python3 ./rz <cmd> ...` in the
-# current directory and exit with the child's status (AGAST #2790). Most
-# checks run rzrz inside a scratch workspace whose `./rz` is a fake that
-# prints the argv it got, so they pin the exact delegation without
-# recursing into a real `./rz test rzrz` (which runs this script).
+# build/test/run delegate to `python3 ./rz <cmd> ...` in the current
+# directory and exit with the child's status (AGAST #2790); clean is native
+# (AGAST #5102) and spawns nothing. Most checks run rzrz inside a scratch
+# workspace whose `./rz` is a fake that prints the argv it got, so they pin
+# the exact delegation without recursing into a real `./rz test rzrz` (which
+# runs this script).
 set -u
 cd "$(dirname "$0")"
 # The Ritz binary: `rzrz` before R3, `rz` after (projects/rzrz -> projects/rz).
@@ -77,24 +78,96 @@ expect test-all      0 '^ARGV: test --all --compiler ritz1$'               -- in
 expect run           0 '^ARGV: run p --compiler ritz1$'                    -- inws run p
 expect run-release   0 '^ARGV: run p --compiler ritz1 --release$'          -- inws run p --release
 expect run-passthru  0 '^ARGV: run p --compiler ritz1 -- x -y --all$'      -- inws run p -- x -y --all
-expect clean         0 '^ARGV: clean p$'                                   -- inws clean p
-expect clean-all     0 '^ARGV: clean --all$'                               -- inws clean --all
+# `clean` is native (AGAST #5102): it must spawn nothing, checked below.
 # The child's stderr reaches ours.
 expect stderr        0 '^FAKE-STDERR$'                                     -- inws test p
 
 # The child's exit status is ours, unchanged (not flattened to 1).
-for sub in build test run clean; do
+for sub in build test run; do
     expect "$sub-exit" 3 '^ARGV: '"$sub"' p' -- env FAKE_RZ_EXIT=3 bash -c 'cd "$1" && exec "$2" "$3" p' _ "$WS" "$BIN" "$sub"
 done
 
 # A command missing its project is an error, and spawns nothing.
-for sub in build test run clean; do
+for sub in build test run; do
     expect "$sub-noproject" nonzero 'Error: Specify a project' -- inws "$sub"
     if inws "$sub" 2>&1 </dev/null | grep -q '^ARGV:'; then
         echo "FAIL: $sub-noproject: delegated anyway"; fails=$((fails+1))
     fi
 done
 expect run-all nonzero 'Error: Specify a project' -- inws run --all
+
+# --- native clean (AGAST #5102) --------------------------------------------
+# clean removes build/ itself and needs no ./rz. The fixture has two projects
+# with build/, one without, and one [workspace].exclude with build/ (must be
+# left alone). It has no ./rz, so any delegation would fail outright.
+CW=$TMP/cleanws
+mkdir -p "$CW/projects/alpha/build/debug" "$CW/projects/beta" \
+         "$CW/projects/nested/gamma/build" "$CW/projects/skip/build"
+printf '%s\n' \
+    '[workspace]' 'name = "fixture"' 'version = "0.1.0"' \
+    'members = [' '    "projects/**",' ']' '' \
+    '[workspace.exclude]' '"projects/skip" = "covered elsewhere"' >"$CW/rz.toml"
+for p in alpha beta nested/gamma skip; do
+    printf '[package]\nname = "%s"\nversion = "0.1.0"\n' "$p" >"$CW/projects/$p/ritz.toml"
+done
+incw() { (cd "$CW" && exec "$BIN" "$@"); }
+
+# whole workspace: sorted "Cleaning:" lines, excluded and buildless untouched
+out=$(incw clean --all 2>&1); rc=$?
+want=$(printf 'Cleaning: alpha\nCleaning: nested/gamma')
+if [ $rc -ne 0 ]; then
+    echo "FAIL: clean-all: exit $rc: $out"; fails=$((fails+1))
+elif [ "$out" != "$want" ]; then
+    echo "FAIL: clean-all: output '$out', want '$want'"; fails=$((fails+1))
+elif [ -d "$CW/projects/alpha/build" ] || [ -d "$CW/projects/nested/gamma/build" ]; then
+    echo "FAIL: clean-all: a build/ survived"; fails=$((fails+1))
+elif [ ! -d "$CW/projects/beta" ] || [ ! -d "$CW/projects/skip/build" ]; then
+    echo "FAIL: clean-all: removed a project dir or an excluded build/"; fails=$((fails+1))
+else
+    echo "ok: clean-all"
+fi
+
+# one project: only its build/ goes; a project id prints as the id
+mkdir -p "$CW/projects/alpha/build/debug" "$CW/projects/nested/gamma/build"
+out=$(incw clean alpha 2>&1); rc=$?
+if [ $rc -ne 0 ] || [ "$out" != 'Cleaning: alpha' ]; then
+    echo "FAIL: clean-one: exit $rc: $out"; fails=$((fails+1))
+elif [ -d "$CW/projects/alpha/build" ]; then
+    echo "FAIL: clean-one: alpha/build survived"; fails=$((fails+1))
+elif [ ! -d "$CW/projects/nested/gamma/build" ]; then
+    echo "FAIL: clean-one: cleaned another project"; fails=$((fails+1))
+else
+    echo "ok: clean-one"
+fi
+
+# a project given by path resolves to the same id and message
+mkdir -p "$CW/projects/nested/gamma/build"
+out=$(incw clean projects/nested/gamma 2>&1); rc=$?
+if [ $rc -ne 0 ] || [ "$out" != 'Cleaning: nested/gamma' ]; then
+    echo "FAIL: clean-path: exit $rc: $out"; fails=$((fails+1))
+elif [ -d "$CW/projects/nested/gamma/build" ]; then
+    echo "FAIL: clean-path: build survived"; fails=$((fails+1))
+else
+    echo "ok: clean-path"
+fi
+
+# unknown project: rz's message, exit 1, nothing printed with "Cleaning:"
+out=$(incw clean nope 2>&1); rc=$?
+if [ $rc -ne 1 ]; then
+    echo "FAIL: clean-unknown: exit $rc, want 1: $out"; fails=$((fails+1))
+elif [ "$out" != "Error: Project 'nope' not found (no ritz.toml there)" ]; then
+    echo "FAIL: clean-unknown: output '$out'"; fails=$((fails+1))
+else
+    echo "ok: clean-unknown"
+fi
+
+# no project: rz's message, exit 1
+out=$(incw clean 2>&1); rc=$?
+if [ $rc -ne 1 ] || [ "$out" != 'Error: Specify a project or use --all' ]; then
+    echo "FAIL: clean-noproject: exit $rc: $out"; fails=$((fails+1))
+else
+    echo "ok: clean-noproject"
+fi
 
 # `run` hands the child our stdin (an interactive program must not block on
 # a pipe nobody writes).
