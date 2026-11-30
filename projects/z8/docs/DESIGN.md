@@ -676,8 +676,11 @@ keeps sage and z8 changes cannot break it.
 `test262` is pinned by repository URL, commit and tarball checksum in
 `test262.lock`; `projects/z8/tools/fetch-test262.sh` fetches and verifies it,
 and CI caches the result. It is not vendored: the suite changes and is large, and a
-pin is more honest than a stale copy. The runner is `src/test262.ritz`, built
-with the engine, and it is host code, not script code.
+pin is more honest than a stale copy. The runner is `src/test262.ritz` (the
+command line) over `lib/test262_run.ritz` (the suite walk, the child process
+and the scheduler), with the format and verdict in `lib/test262.ritz` and the
+report and exclusions in `lib/test262_report.ritz` and
+`lib/test262_exclusions.ritz`; it is host code, not script code.
 
 For each file the runner:
 

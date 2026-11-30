@@ -1,0 +1,449 @@
+# test262_run: the host side of the runner — walk the suite, compose each test
+# with lib.test262, run the engine as a subprocess with a timeout and a memory
+# cap, and collect the report. lib.test262 holds the format, the verdict and
+# the report; this module is the files, the clock and the child processes.
+#
+# The engine contract is
+#
+#     ENGINE <composed.js|.mjs> <test source> <script|module>
+#
+# so a module loader can resolve the test's own relative imports against the
+# original file. `--jobs N` runs N tests at once, each in its own child.
+
+import ritzlib.command { command, Child, Command }
+import ritzlib.fd { Pipe, pipe }
+import ritzlib.fs { path_join, write_file }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView, strview_empty }
+import ritzlib.time { sleep_ms }
+import ritzlib.timer { now_millis }
+
+import lib.test262
+import lib.test262_suite
+import lib.test262_exclusions
+import lib.test262_report
+
+# Everything the run needs, resolved from the command line and the pin.
+struct Config
+    engine: String             # the program the runner starts
+    prefix: Vec<String>        # arguments before the composed file
+    test_dir: String           # <suite>/test
+    harness_dir: String        # <suite>/harness
+    scratch: String            # where composed files are written
+    dir_filter: String         # "" runs every directory
+    features: Vec<String>      # empty runs every feature
+    jobs: i64
+    timeout_ms: i64
+    memory_bytes: i64          # 0: no cap
+    fail_fast: bool
+    quiet: bool
+
+# --- the suite -------------------------------------------------------------
+
+fn selected(cfg: @Config, case: @SuiteTest) -> bool
+    if cfg.dir_filter.len() == 0
+        return true
+    let rel: StrView = case.rel.as_view()
+    let filter: StrView = cfg.dir_filter.as_view()
+    if not rel.starts_with(filter)
+        return false
+    rel.len == filter.len or rel.get(filter.len) == '/' 
+
+# --- the run ---------------------------------------------------------------
+
+# The scheduler's place in the suite. `stopped` is --fail-fast after a
+# failure: no further test is started, though the active ones finish.
+struct Scheduler
+    next: i64
+    stopped: bool
+
+fn scheduler_new() -> Scheduler
+    Scheduler { next: 0, stopped: false }
+
+# One run of one mode of one test, in flight.
+struct Slot
+    rel: String
+    source_abs: String
+    source: String             # owns the text `negative.type_name` views
+    features: Vec<String>
+    negative: Option<Negative>
+    is_async: bool
+    modes: Vec<RunMode>
+    composed: Vec<String>      # one scratch path per mode
+    at: i64
+    failed: bool
+    reason: String
+    modes_text: String
+    child: Child
+    pipe: Pipe
+    deadline: i64
+    finished: bool
+
+# A child (and its output pipe) already started for the current mode.
+struct RunningEngine
+    child: Child
+    pipe: Pipe
+
+# What one poll of a child found: it is done.
+struct Polled
+    exit_code: Option<i64>     # None: the child's status could not be collected
+    timed_out: bool
+
+fn record(report: @&Report, result: TestResult, cfg: @Config)
+    if result.status == Status.Fail and not cfg.quiet
+        eprint("FAIL {result.path.as_view()}: {result.reason.as_view()}\n")
+    report.add(result)
+
+# Take the next suite test the filters select and start its first mode. Tests
+# that are excluded, filtered out, or unreadable are recorded (a skip or a
+# fail) inside the loop; None means the suite is exhausted.
+fn try_start(
+    cfg: @Config,
+    harness: @Harness,
+    exclusions: @Vec<Exclusion>,
+    tests: @Vec<SuiteTest>,
+    scheduler: @&Scheduler,
+    report: @&Report
+) -> Option<Slot>
+    while scheduler.next < tests.len
+        let index: i64 = scheduler.next
+        scheduler.next += 1
+        let case: @SuiteTest = @tests[index]
+        if not selected(cfg, case)
+            continue
+        var none: Vec<String> = vec_new<String>()
+        let source_opt: Option<String> = match read_file(case.abs.as_view())
+            Ok(t) => Some(t)
+            Err(e) =>
+                record(report, failed_for(case.rel.as_view(), e.message(), @none, "0"), cfg)
+                None
+        let source: String = match source_opt
+            Some(t) => t
+            None => continue
+        let fm_opt: Option<Frontmatter> = match parse_frontmatter(source.as_view())
+            Ok(f) => Some(f)
+            Err(e) =>
+                let why: String = e.describe()
+                record(report, failed_for(case.rel.as_view(), why.as_view(), @none, "0"), cfg)
+                None
+        let fm: Frontmatter = match fm_opt
+            Some(f) => f
+            None => continue
+        var features: Vec<String> = vec_new<String>()
+        for i in 0..fm.features.len
+            features.push(string_from(fm.feature_at(i)))
+        match skip_of(exclusions, case.rel.as_view(), @features)
+            Some(e) =>
+                record(report, skipped_for(
+                    case.rel.as_view(), e.reason.as_view(), e.name.as_view(), @features), cfg)
+                continue
+            None => pass
+        if cfg.features.len > 0 and not feature_selected(cfg, @features)
+            record(report, skipped_for(
+                case.rel.as_view(), "not selected by --features", "", @features), cfg)
+            continue
+
+        let modes: Vec<RunMode> = fm.flags.modes()
+        let harness_names: Vec<String> = fm.harness_files()
+        var texts: Vec<StrView> = vec_with_cap<StrView>(harness_names.len)
+        var harness_ok: bool = true
+        for h in 0..harness_names.len
+            let name: StrView = harness_names[h].as_view()
+            match harness.text(name)
+                Some(t) => texts.push(t)
+                None =>
+                    var why: String = string_new()
+                    format_into(@&why, "missing harness file {name}")
+                    record(report, failed_for(
+                        case.rel.as_view(), why.as_view(), @features, "0"), cfg)
+                    harness_ok = false
+        if not harness_ok
+            continue
+
+        var composed: Vec<String> = vec_with_cap<String>(modes.len)
+        var write_ok: bool = true
+        for j in 0..modes.len
+            let text: String = compose(source.as_view(), "", @texts, modes[j])
+            let suffix: StrView = if modes[j] == RunMode.Module then ".mjs" else ".js"
+            var name: String = string_new()
+            format_into(@&name, "t{index}_{j}")
+            name.push_str(suffix)
+            let path: String = path_join(cfg.scratch.as_view(), name.as_view())
+            match write_file(path.as_view(), text.as_view())
+                Ok(_) => composed.push(path)
+                Err(e) =>
+                    var why: String = string_new()
+                    format_into(@&why, "cannot write the composed test: {e.message()}")
+                    record(report, failed_for(
+                        case.rel.as_view(), why.as_view(), @features, "0"), cfg)
+                    write_ok = false
+                    break
+        if not write_ok
+            continue
+
+        let first: RunningEngine = match spawn_job(
+            cfg, composed[0].as_view(), case.abs.as_view(), modes[0])
+            Ok(engine) => engine
+            Err(message) =>
+                record(report, failed_for(
+                    case.rel.as_view(), message.as_view(), @features, "0"), cfg)
+                continue
+        var modes_text: String = string_new()
+        for k in 0..modes.len
+            if k > 0
+                modes_text.push(',')
+            modes_text.push_str(modes[k].name())
+        return Some(Slot {
+            rel: String.from(case.rel.as_view()),
+            source_abs: String.from(case.abs.as_view()),
+            source: source,
+            features: features,
+            negative: fm.negative,
+            is_async: fm.flags.is_async,
+            modes: modes,
+            composed: composed,
+            at: 0,
+            failed: false,
+            reason: string_new(),
+            modes_text: modes_text,
+            child: first.child,
+            pipe: first.pipe,
+            deadline: now_millis() + cfg.timeout_ms,
+            finished: false,
+        })
+    None
+
+fn feature_selected(cfg: @Config, features: @Vec<String>) -> bool
+    for i in 0..features.len()
+        for j in 0..cfg.features.len
+            if features[i].as_view().eq(cfg.features[j].as_view())
+                return true
+    false
+
+fn close_write(p: @&Pipe)
+    match p.write.close()
+        Ok(_) => pass
+        Err(_) => pass
+
+fn close_both(p: @&Pipe)
+    close_write(p)
+    match p.read.close()
+        Ok(_) => pass
+        Err(_) => pass
+
+# Start the engine on one composed file, its stdout and stderr merged into a
+# pipe the runner drains once the child exits.
+fn spawn_job(
+    cfg: @Config,
+    composed: StrView,
+    source_abs: StrView,
+    mode: RunMode
+) -> Result<RunningEngine, String>
+    var out_pipe: Pipe = match pipe()
+        Ok(p) => p
+        Err(e) =>
+            var why: String = string_new()
+            format_into(@&why, "pipe: {e.message()}")
+            return Err(why)
+    var argv: Vec<StrView> = vec_with_cap<StrView>(8)
+    argv.push(cfg.engine.as_view())
+    for i in 0..cfg.prefix.len
+        argv.push(cfg.prefix[i].as_view())
+    argv.push(composed)
+    argv.push(source_abs)
+    let goal: StrView = if mode == RunMode.Module then "module" else "script"
+    argv.push(goal)
+
+    var cmd: Command = command(cfg.engine.as_view(), @argv)
+    cmd.stdout_to(@out_pipe.write)
+    cmd.stderr_to(@out_pipe.write)
+    let memory_bytes: i64 = cfg.memory_bytes
+    if memory_bytes > 0
+        cmd.memory_limit(memory_bytes)
+    match cmd.spawn()
+        Ok(c) =>
+            close_write(@&out_pipe)
+            Ok(RunningEngine { child: c, pipe: out_pipe })
+        Err(e) =>
+            close_both(@&out_pipe)
+            var why: String = string_new()
+            format_into(@&why, "cannot start {cfg.engine.as_view()}: {e.message()}")
+            Err(why)
+
+# The child's exit code, once it is collected.
+fn collect_exit(slot: @&Slot) -> Option<i64>
+    match slot.child.wait()
+        Ok(c) => Some(c as i64)
+        Err(_) => None
+
+fn kill_slot(slot: @&Slot) -> Polled
+    match slot.child.kill()
+        Ok(_) => pass
+        Err(_) => pass
+    Polled { exit_code: collect_exit(slot), timed_out: true }
+
+# The current mode's answer, or None while the child runs. A child past its
+# deadline is killed, and its 137 is the timeout's exit code.
+fn poll_slot(slot: @&Slot) -> Option<Polled>
+    let waited: Option<i32> = match slot.child.try_wait()
+        Ok(o) => o
+        Err(_) => return Some(Polled { exit_code: collect_exit(slot), timed_out: false })
+    match waited
+        Some(c) => Some(Polled { exit_code: Some(c as i64), timed_out: false })
+        None =>
+            if now_millis() >= slot.deadline
+                Some(kill_slot(slot))
+            else
+                None
+
+# Judge the mode that just finished; start the test's next mode in the same
+# slot, or record its final result.
+fn finish_slot(slot: @&Slot, polled: Polled, cfg: @Config, report: @&Report)
+    var output: String = string_new()
+    # A timed-out child may have left a grandchild holding the pipe; draining
+    # it would wait for that process too. The timeout's verdict needs none of
+    # its output.
+    if not polled.timed_out
+        match slot.pipe.read.read_to_end(@&output)
+            Ok(_) => pass
+            Err(_) => pass
+    match slot.pipe.read.close()
+        Ok(_) => pass
+        Err(_) => pass
+    let verdict: Verdict = if polled.timed_out
+        var why: String = string_new()
+        format_into(@&why, "timeout after {cfg.timeout_ms} ms")
+        Verdict.Fail(why)
+    else
+        match polled.exit_code
+            Some(code) => judge(slot.negative, slot.is_async, code, output.as_view())
+            None => Verdict.Fail(string_from("cannot collect the engine's exit status"))
+    match verdict
+        Pass => pass
+        Fail(why) =>
+            if not slot.failed
+                let mode: RunMode = slot.modes[slot.at]
+                var text: String = string_new()
+                format_into(@&text, "{mode.name()}: {why.as_view()}")
+                slot.reason = text
+                slot.failed = true
+
+    if slot.at + 1 < slot.modes.len
+        slot.at += 1
+        let mode: RunMode = slot.modes[slot.at]
+        match spawn_job(cfg, slot.composed[slot.at].as_view(), slot.source_abs.as_view(), mode)
+            Ok(engine) =>
+                slot.child = engine.child
+                slot.pipe = engine.pipe
+                slot.deadline = now_millis() + cfg.timeout_ms
+                return
+            Err(message) =>
+                if not slot.failed
+                    var text: String = string_new()
+                    format_into(@&text, "cannot start engine: {message.as_view()}")
+                    slot.reason = text
+                    slot.failed = true
+
+    if slot.failed
+        record(report, failed_for(
+            slot.rel.as_view(), slot.reason.as_view(),
+            @slot.features, slot.modes_text.as_view()), cfg)
+    else
+        record(report, passed_for(
+            slot.rel.as_view(), @slot.features, slot.modes_text.as_view()), cfg)
+    slot.finished = true
+
+# --- results ---------------------------------------------------------------
+
+fn passed_for(rel: StrView, features: @Vec<String>, modes: StrView) -> TestResult
+    TestResult {
+        path: String.from(rel),
+        status: Status.Pass,
+        reason: string_new(),
+        feature: string_new(),
+        features: copy_strings(features),
+        modes: String.from(modes),
+    }
+
+fn failed_for(rel: StrView, reason: StrView, features: @Vec<String>, modes: StrView) -> TestResult
+    TestResult {
+        path: String.from(rel),
+        status: Status.Fail,
+        reason: String.from(reason),
+        feature: string_new(),
+        features: copy_strings(features),
+        modes: String.from(modes),
+    }
+
+fn skipped_for(
+    rel: StrView,
+    reason: StrView,
+    feature: StrView,
+    features: @Vec<String>
+) -> TestResult
+    TestResult {
+        path: String.from(rel),
+        status: Status.Skip,
+        reason: String.from(reason),
+        feature: String.from(feature),
+        features: copy_strings(features),
+        modes: string_new(),
+    }
+
+fn copy_strings(items: @Vec<String>) -> Vec<String>
+    var out: Vec<String> = vec_with_cap<String>(items.len())
+    for i in 0..items.len()
+        out.push(string_from(items[i].as_view()))
+    out
+
+
+impl Config
+    # Run every selected test in the suite, `self.jobs` at a time. The report
+    # carries one result per test; a skip is never a pass.
+    pub fn run(self: @Config, exclusions: @Vec<Exclusion>) -> Result<Report, String>
+        var harness: Harness = load_harness(self.harness_dir.as_view())?
+        var tests: Vec<SuiteTest> = vec_new<SuiteTest>()
+        collect_tests(self.test_dir.as_view(), strview_empty(), @&tests)?
+        var report: Report = report_new()
+        var scheduler: Scheduler = scheduler_new()
+        var active: Vec<Slot> = vec_with_cap<Slot>(self.jobs)
+        while true
+            fill_active(self, @harness, exclusions, @tests, @&scheduler, @&report, @&active)
+            if active.len == 0
+                break
+            sleep_ms(2)
+            reap_active(self, @&report, @&active)
+            if self.fail_fast and report.counts().fail > 0
+                scheduler.stopped = true
+        Ok(report)
+
+# Start tests until `jobs` are in flight or the suite is exhausted.
+fn fill_active(
+    cfg: @Config,
+    harness: @Harness,
+    exclusions: @Vec<Exclusion>,
+    tests: @Vec<SuiteTest>,
+    scheduler: @&Scheduler,
+    report: @&Report,
+    active: @&Vec<Slot>
+)
+    while active.len < cfg.jobs and not scheduler.stopped
+        match try_start(cfg, harness, exclusions, tests, scheduler, report)
+            Some(slot) => active.push(slot)
+            None => break
+
+# Collect every finished child, starting the next mode in its slot or its
+# test's final result.
+fn reap_active(cfg: @Config, report: @&Report, active: @&Vec<Slot>)
+    var i: i64 = active.len - 1
+    while i >= 0
+        match poll_slot(@&active[i])
+            Some(polled) =>
+                finish_slot(@&active[i], polled, cfg, report)
+                if active[i].finished
+                    active.remove_at(i)
+            None => pass
+        i -= 1

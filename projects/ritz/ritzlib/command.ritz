@@ -28,6 +28,9 @@
 # and closes them, and should close its copy of an end it gave the child, or
 # the child's EOF (or the caller's) never arrives.
 #
+# memory_limit(bytes) caps the child's address space (RLIMIT_AS) before it
+# execs; it is Linux-only (Harland spawn is Err(Other(38)) with a limit set).
+#
 # The child gets exactly fds 0-2 as set, and no other fd of the caller's: on
 # Harland a spawned child has only those; on Linux ritzlib.fd's pipe() makes
 # both ends close-on-exec and dup2 onto 0-2 clears the flag. A file fd works
@@ -68,11 +71,15 @@ struct SpawnStdio
     stdout: i32
     stderr: i32
 
+# RLIMIT_AS: the child's address space, in bytes (the value of 9 on Linux).
+const COMMAND_RLIMIT_AS: i32 = 9
+
 # A program to start: Command.spawn starts it, as often as asked.
 pub struct Command
     path: StrView
     args: Span<StrView>
     stdio: SpawnStdio
+    memory_limit_bytes: i64    # 0: no limit (Linux only)
 
 # A started program: wait() collects its exit code, once.
 pub struct Child
@@ -82,7 +89,12 @@ pub struct Child
 # A Command for `path` with argv `args` (args[0] is argv[0]) and the
 # caller's own stdin, stdout and stderr.
 pub fn command(path: StrView, args: Span<StrView>) -> Command
-    Command { path: path, args: args, stdio: SpawnStdio { stdin: 0, stdout: 1, stderr: 2 } }
+    Command {
+        path: path,
+        args: args,
+        stdio: SpawnStdio { stdin: 0, stdout: 1, stderr: 2 },
+        memory_limit_bytes: 0,
+    }
 
 # Methods (S-IMPL-1): a Command is the subject of its setup and its spawn.
 impl Command
@@ -98,6 +110,13 @@ impl Command
     pub fn stderr_to(self: @&Command, fd: @Fd)
         self.stdio.stderr = fd.raw()
 
+    # Cap the child's address space at `bytes` (RLIMIT_AS, soft and hard)
+    # before it execs. A child that reaches the cap fails its next allocation;
+    # it does not get more. Linux only: spawn returns Err(Other(38)) on Harland
+    # when a limit is set, so a capped child is never run uncapped.
+    pub fn memory_limit(self: @&Command, bytes: i64)
+        self.memory_limit_bytes = bytes
+
     # Start the program; it runs alongside the caller. Ok(the Child), or the
     # Errno it could not start with (see the module header).
     pub fn spawn(self: @Command) -> Result<Child, Errno>
@@ -110,7 +129,7 @@ impl Command
         let pathp: *u8 = path.as_ptr()
         if pathp == null
             return Err(Errno.NoMem)
-        command_start(pathp, @&argv, self.args.len, self.stdio)
+        command_start(pathp, @&argv, self.args.len, self.stdio, self.memory_limit_bytes)
 
 impl Child
     # The child's process id.
@@ -238,7 +257,13 @@ fn cstr_vec(views: Span<StrView>) -> CStrVec
 #
 # standard-exempt: raw-ptr-param, lib-exit: the fork/exec boundary: execve(2) takes C strings, and the forked child has no caller to return to (S-ERR-3)
 [[target_os = "linux"]]
-fn command_start(path: *u8, argv: @&CStrVec, argc: i64, stdio: SpawnStdio) -> Result<Child, Errno>
+fn command_start(
+    path: *u8,
+    argv: @&CStrVec,
+    argc: i64,
+    stdio: SpawnStdio,
+    memory_limit_bytes: i64
+) -> Result<Child, Errno>
     let acc: i32 = sys_access(path, X_OK)
     if acc < 0
         return Err(errno_from_raw(acc))
@@ -251,6 +276,13 @@ fn command_start(path: *u8, argv: @&CStrVec, argc: i64, stdio: SpawnStdio) -> Re
     if pid == 0
         # The child: each stream onto its number. dup2 clears close-on-exec
         # on the copy; the originals (ritzlib.fd pipes) close at exec.
+        if memory_limit_bytes > 0
+            var limit: Rlimit = Rlimit {
+                cur: memory_limit_bytes as u64,
+                max: memory_limit_bytes as u64,
+            }
+            if sys_setrlimit(COMMAND_RLIMIT_AS, @limit) < 0
+                sys_exit(127)
         if stdio.stdin != 0
             sys_dup2(stdio.stdin, 0)
         if stdio.stdout != 1
@@ -303,7 +335,15 @@ fn child_kill(pid: i32) -> Result<(), Errno>
 #
 # standard-exempt: raw-ptr-param: harland spawn_io(2) syscall ABI: the path is a NUL-terminated C string
 [[target_os = "harland"]]
-fn command_start(path: *u8, argv: @&CStrVec, argc: i64, stdio: SpawnStdio) -> Result<Child, Errno>
+fn command_start(
+    path: *u8,
+    argv: @&CStrVec,
+    argc: i64,
+    stdio: SpawnStdio,
+    memory_limit_bytes: i64
+) -> Result<Child, Errno>
+    if memory_limit_bytes > 0
+        return Err(Errno.Other(38))     # ENOSYS: no setrlimit on Harland
     var rec: SpawnStdio = stdio
     let rc: i64 = syscall4(SYS_SPAWN_IO, path as i64, argv.ptrs.as_ptr() as i64, argc, @rec as i64)
     if rc < 0

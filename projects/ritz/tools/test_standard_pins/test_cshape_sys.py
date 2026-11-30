@@ -29,7 +29,9 @@ RITZ_ROOT = Path(__file__).resolve().parent.parent.parent
 # that ritzlib.confined wraps as Result<_, ConfineError>.
 # ritz_platform_random_key (#5208) is the same pair as the hosted hook
 # hashmap's seeded constructors call; it fills a raw range or returns -errno.
-PINS = {"out-param": (0, 9), "status-return": (0, 75)}
+# sys_setrlimit (#5220) is setrlimit(2)'s raw -errno; ritzlib.command's
+# memory_limit is the wrapper that applies the child's RLIMIT_AS.
+PINS = {"out-param": (0, 9), "status-return": (0, 76)}
 
 
 def test_sys_c_shapes_only_go_down():

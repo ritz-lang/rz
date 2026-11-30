@@ -31,7 +31,9 @@ RITZ_ROOT = Path(__file__).resolve().parent.parent.parent
 # ritzlib.confined turns into a Result.
 # #5208's ritz_platform_random_key is the random-key platform hook: a raw byte
 # range and getrandom's count-or-errno, which hashmap draws its seed from.
-PINS = {"out-param": (0, 13), "status-return": (0, 90)}
+# #5220's sys_setrlimit is setrlimit(2)'s raw -errno, called from
+# ritzlib.command's memory_limit wrapper.
+PINS = {"out-param": (0, 13), "status-return": (0, 91)}
 
 
 def test_ritzlib_c_shapes_only_go_down():
