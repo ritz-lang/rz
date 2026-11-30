@@ -266,3 +266,43 @@ entry:
 }
 """)
     assert p.returncode == EXIT_UNSUPPORTED, p.stderr
+
+
+# --- immediate compares (AGAST #5055) --------------------------------------
+
+# An `icmp eq/ne` against a negative narrow constant. The register holds the
+# value zero-extended to 64 bits, so `i32 -12` must compare as 0xFFFFFFF4,
+# not as the sign-extended -12: a `cmp $-12` immediate on the rllvm side
+# made an Errno.NoMem-style test miss. The clang oracle is the reference.
+NEG_CMP_IR = """
+define internal i32 @id(i32 %v) {
+entry:
+  ret i32 %v
+}
+
+define i32 @main() {
+entry:
+  %x = call i32 @id(i32 -12)
+  %eq = icmp eq i32 %x, -12
+  %ne = icmp ne i32 %x, -12
+  ; eq must hold and ne must not: bad = (not eq) or ne.
+  %eqz = zext i1 %eq to i32
+  %nez = zext i1 %ne to i32
+  %sub = sub i32 1, %eqz
+  %bad = add i32 %sub, %nez
+  ; also exercise an i8 negative immediate; correct means e8 true (1).
+  %y = call i32 @id(i32 255)
+  %t = trunc i32 %y to i8
+  %e8 = icmp eq i8 %t, -1
+  %e8z = zext i1 %e8 to i32
+  %sub8 = sub i32 1, %e8z
+  %r = add i32 %bad, %sub8
+  ret i32 %r
+}
+"""
+
+
+def test_negative_narrow_compare_runs_as_clang(rllvm_bin, tmp_path):
+    oracle, ours = run_both(rllvm_bin, tmp_path, NEG_CMP_IR)
+    assert oracle.status == 0
+    assert ours == oracle

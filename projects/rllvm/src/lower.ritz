@@ -138,6 +138,45 @@ fn set_cc(pred: StrView) -> String
     s.push_str(cc_of(pred))
     s
 
+# The opposite condition code, for a branch that takes the other edge.
+fn invert_cc(cc: StrView) -> StrView
+    if cc.eq("e")
+        return "ne"
+    if cc.eq("ne")
+        return "e"
+    if cc.eq("a")
+        return "be"
+    if cc.eq("ae")
+        return "b"
+    if cc.eq("b")
+        return "ae"
+    if cc.eq("be")
+        return "a"
+    if cc.eq("g")
+        return "le"
+    if cc.eq("ge")
+        return "l"
+    if cc.eq("l")
+        return "ge"
+    if cc.eq("le")
+        return "g"
+    if cc.eq("s")
+        return "ns"
+    if cc.eq("ns")
+        return "s"
+    if cc.eq("o")
+        return "no"
+    "o"
+
+# `jcc` for `pred`, inverted when `invert`.
+fn jump_cc(pred: StrView, invert: bool) -> String
+    var cc: StrView = cc_of(pred)
+    if invert
+        cc = invert_cc(cc)
+    var s = string_from("j")
+    s.push_str(cc)
+    s
+
 fn opcode_name(op: Opcode) -> StrView
     match op
         Opcode.Ret => "ret"
@@ -279,6 +318,8 @@ pub struct FnLower
     agg_base: HashMap<StrView, i64>    # insertvalue node -> the aggregate it extends
     agg_idx: HashMap<StrView, i64>     # insertvalue node -> the field it sets
     agg_elem: HashMap<StrView, i64>    # insertvalue node -> the value it sets
+    agg_alias: HashMap<StrView, i64>   # extractvalue of a folded chain -> its field's value
+    branch_cond: HashMap<StrView, i64> # icmp used only by br -> its instruction position
 
 # `coff`: the module is a UEFI object, whose default calling convention is
 # Win64. Elsewhere `win64cc` selects it per function and per call.
@@ -316,7 +357,9 @@ pub fn fn_lower(m: @Module, f: Function, coff: bool) -> FnLower
         have_konst: vec_new<i64>(),
         agg_base: hashmap_new<StrView, i64>(),
         agg_idx: hashmap_new<StrView, i64>(),
-        agg_elem: hashmap_new<StrView, i64>()
+        agg_elem: hashmap_new<StrView, i64>(),
+        agg_alias: hashmap_new<StrView, i64>(),
+        branch_cond: hashmap_new<StrView, i64>()
     }
 
 impl FnLower
@@ -443,6 +486,23 @@ impl FnLower
             Some(s) => g.store(RSP, RBP, 0 - s.offset, 8)
             None => Ok(())
 
+    # Does clang's `sspstrong` protect this function? Its own heuristic: a
+    # local array, or a dynamic (variable-length) alloca. A struct or scalar
+    # alloca is not protected, so neither do we (clang -O0 emits no canary
+    # for harland's fmt/klog functions, whose locals are structs and scalars).
+    fn has_protected_local(self: @FnLower) -> bool
+        for b in 0..self.f.nblocks
+            let blk: Block = self.m.blocks.get(self.f.first_block + b)
+            for k in 0..blk.count
+                let inst: Inst = self.m.insts.get(blk.first + k)
+                if inst.op != Opcode.Alloca
+                    continue
+                if inst.count > 0
+                    return true
+                if self.ty_kind(inst.ty) == TypeKind.Array
+                    return true
+        false
+
     # A slot for every parameter and named result.
     fn lay_out(self: @&FnLower) -> Result<(), Fail>
         if self.win64
@@ -453,7 +513,7 @@ impl FnLower
             self.saved_at.push(self.reserve(8, 8))
             self.saved.push(RDI)
             self.saved_at.push(self.reserve(8, 8))
-        if self.has(FA_SSPSTRONG)
+        if self.has(FA_SSPSTRONG) and self.has_protected_local()
             self.guard = self.reserve(8, 8)
         if plan_ret(self.m, self.f.ret_ty).demoted
             self.sret = self.reserve(8, 8)
@@ -529,6 +589,9 @@ impl FnLower
         self.live = live_ranges(self.m, @self.f, @self.index, @self.folded, self.shared.len)?
         self.fold_insertvalues()?
         self.extend_field_live()
+        self.plan_branches()
+        self.extend_branch_live()
+        self.extend_alias_live()
         self.fold_constants()
         self.assign_registers()
         var val_in = vec_new<i64>()
@@ -592,6 +655,7 @@ impl FnLower
                     let folded: Option<i64> = match inst.op
                         Opcode.Add | Opcode.Sub | Opcode.Mul | Opcode.And | Opcode.Or | Opcode.Xor | Opcode.Shl | Opcode.LShr | Opcode.AShr => self.const_binary(@inst)
                         Opcode.Trunc | Opcode.ZExt | Opcode.SExt => self.const_cast(@inst)
+                        Opcode.ICmp => self.const_icmp(@inst)
                         _ => None
                     match folded
                         Some(n) =>
@@ -622,6 +686,31 @@ impl FnLower
         match self.index.get(sigil_name(name))
             Some(i) => if self.is_konst(i) then Some(self.konst.get(i)) else None
             None => None
+
+    # A comparison's right operand as an immediate, when it is a folded
+    # constant `cmp imm32` can encode. A signed predicate sign-extends it from
+    # the operand width (an i8 -1 folded to 255 must compare as -1, matching
+    # the sign-extended register); eq/ne and unsigned ordered compares use the
+    # masked zero-extended value the register holds.
+    fn cmp_immediate(self: @FnLower, vid: i64, bits: i64, pred: StrView) -> Option<i64>
+        let k: i64 = match self.konst_operand(vid)
+            Some(x) => x
+            None => return None
+        var v: i64 = k
+        if pred.starts_with("s")
+            v = sext_bits(k, bits)
+        else if pred.eq("eq") or pred.eq("ne")
+            # The register holds the value zero-extended to 64 bits, so a
+            # narrow negative literal (`i32 -12`, an Errno) must compare as
+            # its masked bit pattern, not sign-extended.
+            v = mask_bits(k, bits)
+        else
+            if k < 0
+                return None
+            v = mask_bits(k, bits)
+        if v < 0 - 2147483648 or v > 2147483647
+            return None
+        Some(v)
 
     fn const_binary(self: @FnLower, inst: @Inst) -> Option<i64>
         # A binary op's type is its first operand's (result_type), not the
@@ -673,6 +762,55 @@ impl FnLower
             return Some(mask_bits(sext_bits(x, from), to))
         None
 
+    # A constant icmp: both operands are folded constants. Its result is a
+    # 0/1 constant, so a div-by-zero guard on a literal divisor (10 == 0)
+    # disappears. Unsigned comparisons run only on operands known to be below
+    # 2^63, where a signed compare is the unsigned one.
+    fn const_icmp(self: @FnLower, inst: @Inst) -> Option<i64>
+        let bits: i64 = int_width(self.m, self.value(self.operand(inst, 0)).ty)
+        let x: i64 = match self.konst_operand(self.operand(inst, 0))
+            Some(v) => v
+            None => return None
+        let y: i64 = match self.konst_operand(self.operand(inst, 1))
+            Some(v) => v
+            None => return None
+        let a: i64 = mask_bits(x, bits)
+        let b: i64 = mask_bits(y, bits)
+        let sa: i64 = sext_bits(x, bits)
+        let sb: i64 = sext_bits(y, bits)
+        var r: bool = false
+        if inst.pred.eq("eq")
+            r = a == b
+        else if inst.pred.eq("ne")
+            r = a != b
+        else if inst.pred.eq("sgt")
+            r = sa > sb
+        else if inst.pred.eq("sge")
+            r = sa >= sb
+        else if inst.pred.eq("slt")
+            r = sa < sb
+        else if inst.pred.eq("sle")
+            r = sa <= sb
+        else if inst.pred.eq("ugt")
+            if a < 0 or b < 0
+                return None
+            r = a > b
+        else if inst.pred.eq("uge")
+            if a < 0 or b < 0
+                return None
+            r = a >= b
+        else if inst.pred.eq("ult")
+            if a < 0 or b < 0
+                return None
+            r = a < b
+        else if inst.pred.eq("ule")
+            if a < 0 or b < 0
+                return None
+            r = a <= b
+        else
+            return None
+        if r then Some(1) else Some(0)
+
     # An instruction whose result is a folded constant emits nothing.
     fn folds_to_const(self: @FnLower, inst: @Inst) -> bool
         if inst.name.len == 0
@@ -680,6 +818,7 @@ impl FnLower
         match self.index.get(sigil_name(inst.name))
             Some(i) => self.is_konst(i)
             None => false
+
     # ritz1 builds every `Span`/`StrView` as an insertvalue chain from
     # `undef` and reads it back with extractvalue or a call's element-wise
     # ABI. When such a chain is only ever read field by field (all leaves an
@@ -727,6 +866,26 @@ impl FnLower
         self.agg_base = base
         self.agg_idx = idx_of
         self.agg_elem = elem
+        # An extractvalue of a folded chain names a field that has no bytes
+        # of its own either: every use can read the inserted value directly.
+        # ritz1's `%.11 = extractvalue ...` between an insertvalue chain and
+        # the next insertvalue otherwise spills a constant to a slot and
+        # reloads it (the fmt hot paths did this once per call argument).
+        var alias: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+        for b in 0..self.f.nblocks
+            let blk: Block = self.m.blocks.get(self.f.first_block + b)
+            for k in 0..blk.count
+                let inst: Inst = self.m.insts.get(blk.first + k)
+                if inst.op != Opcode.ExtractValue or inst.name.len == 0 or inst.idx_count != 1
+                    continue
+                let base0: IrValue = self.value(self.operand(@inst, 0))
+                if base0.kind != ValueKind.Local or not self.is_folded_agg(sigil_name(base0.text))
+                    continue
+                let fv: i64 = match self.field_of(self.operand(@inst, 0), self.m.ints.get(inst.idx_first), inst.line)
+                    Ok(x) => x
+                    Err(_) => continue
+                alias.insert(sigil_name(inst.name), fv)
+        self.agg_alias = alias
         Ok(())
 
     # Is `name` an insertvalue chain rooted at `undef`/zero, every node an
@@ -812,6 +971,111 @@ impl FnLower
                     if f.kind != ValueKind.Local
                         continue
                     match self.index.get(sigil_name(f.text))
+                        Some(ci) =>
+                            let r: Live = self.live.get(ci)
+                            if r.end < end
+                                self.live.set(ci, Live { start: r.start, end: end })
+                        None => pass
+
+    # An extractvalue alias names a field whose value it replaces elsewhere.
+    # Keep that value's slot or register live through the alias's last use,
+    # so it is not reused before the alias's readers get to it.
+    fn extend_alias_live(self: @&FnLower)
+        for b in 0..self.f.nblocks
+            let blk: Block = self.m.blocks.get(self.f.first_block + b)
+            for k in 0..blk.count
+                let inst: Inst = self.m.insts.get(blk.first + k)
+                if inst.op != Opcode.ExtractValue or inst.name.len == 0
+                    continue
+                let name: StrView = sigil_name(inst.name)
+                let ai: i64 = match self.index.get(name)
+                    Some(x) => x
+                    None => continue
+                if self.agg_alias.get(name).is_none()
+                    continue
+                let end: i64 = self.live.get(ai).end
+                var fv: i64 = match self.agg_alias.get(name)
+                    Some(x) => x
+                    None => -1
+                var steps: i64 = 0
+                while fv >= 0 and steps < 64
+                    let f: IrValue = self.value(fv)
+                    if f.kind != ValueKind.Local
+                        break
+                    let fname: StrView = sigil_name(f.text)
+                    match self.agg_alias.get(fname)
+                        Some(next) =>
+                            fv = next
+                            steps += 1
+                            continue
+                        None => pass
+                    match self.index.get(fname)
+                        Some(ci) =>
+                            let r: Live = self.live.get(ci)
+                            if r.end < end
+                                self.live.set(ci, Live { start: r.start, end: end })
+                        None => pass
+                    break
+
+    # An icmp whose only uses are `br` conditions needs no 0/1 value: the
+    # branch emits the compare and jumps on the flags, as clang -O0 does.
+    # Without this every loop test was cmp, setcc, movzb, test, branch.
+    fn plan_branches(self: @&FnLower)
+        var bad: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+        var seen: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+        for b in 0..self.f.nblocks
+            let blk: Block = self.m.blocks.get(self.f.first_block + b)
+            for k in 0..blk.count
+                let inst: Inst = self.m.insts.get(blk.first + k)
+                for j in 0..inst.count
+                    let v: IrValue = self.value(self.operand(@inst, j))
+                    if v.kind != ValueKind.Local
+                        continue
+                    let name: StrView = sigil_name(v.text)
+                    if inst.op == Opcode.Br and j == 0
+                        seen.insert(name, 1)
+                    else
+                        bad.insert(name, 1)
+        var cond: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+        for b in 0..self.f.nblocks
+            let blk: Block = self.m.blocks.get(self.f.first_block + b)
+            for k in 0..blk.count
+                let inst: Inst = self.m.insts.get(blk.first + k)
+                if inst.op != Opcode.ICmp or inst.name.len == 0
+                    continue
+                let name: StrView = sigil_name(inst.name)
+                if bad.get(name).is_some()
+                    continue
+                if seen.get(name).is_none()
+                    continue
+                let ty: i64 = self.value(self.operand(@inst, 0)).ty
+                if self.ty_kind(ty) == TypeKind.Vector
+                    continue
+                if not is_int_or_ptr(self.m, ty)
+                    continue
+                cond.insert(name, blk.first + k)
+        self.branch_cond = cond
+
+    # The compare now runs at the branch, after the icmp's own position: keep
+    # its operands live until then.
+    fn extend_branch_live(self: @&FnLower)
+        for b in 0..self.f.nblocks
+            let blk: Block = self.m.blocks.get(self.f.first_block + b)
+            for k in 0..blk.count
+                let inst: Inst = self.m.insts.get(blk.first + k)
+                if inst.op != Opcode.ICmp or inst.name.len == 0
+                    continue
+                let ri: i64 = match self.index.get(sigil_name(inst.name))
+                    Some(x) => x
+                    None => continue
+                if self.branch_cond.get(sigil_name(inst.name)).is_none()
+                    continue
+                let end: i64 = self.live.get(ri).end
+                for j in 0..inst.count
+                    let v: IrValue = self.value(self.operand(@inst, j))
+                    if v.kind != ValueKind.Local
+                        continue
+                    match self.index.get(sigil_name(v.text))
                         Some(ci) =>
                             let r: Live = self.live.get(ci)
                             if r.end < end
@@ -1079,21 +1343,35 @@ impl FnLower
         let kind: TypeKind = self.ty_kind(ty)
         kind == TypeKind.Struct or kind == TypeKind.Array
 
-    # How many extractvalues read `name` after instruction `k` of `blk`,
-    # before anything that can write memory and before any other use of it.
+    # How many field reads of `name` follow instruction `k` of `blk`, before
+    # anything that can write memory and before any other use. An
+    # extractvalue reads one field; a call argument reads its fields one by
+    # one (the element-wise ABI), so an aggregate load passed to a call can be
+    # read in place through its pointer too. Any other use of the whole
+    # aggregate disqualifies it.
     fn extracts_before_a_write(self: @FnLower, blk: @Block, k: i64, name: StrView) -> i64
         var found: i64 = 0
         for j in (k + 1)..blk.count
             let inst: Inst = self.m.insts.get(blk.first + j)
             var reads: i64 = 0
+            var field_reads: bool = true
             for i in 0..inst.count
                 let v: IrValue = self.value(self.operand(@inst, i))
                 if v.kind == ValueKind.Local and sigil_name(v.text).eq(name)
                     reads += 1
+                    if inst.op == Opcode.ExtractValue and i == 0
+                        continue
+                    # A call argument reads its fields one by one only for an
+                    # all-integer aggregate passed in registers; a float,
+                    # vector or byval argument needs a memory home or an
+                    # address, so it keeps its own slot.
+                    if inst.op == Opcode.Call and i >= 1 and v.attr != ParamAttr.Byval and self.flat_int_agg(v.ty)
+                        continue
+                    field_reads = false
             if reads > 0
-                if inst.op != Opcode.ExtractValue
+                if not field_reads
                     return found
-                found += 1
+                found += reads
             if inst.op == Opcode.Store or inst.op == Opcode.Call or inst.op == Opcode.AtomicRmw or inst.op == Opcode.Cmpxchg or inst.op == Opcode.Fence
                 return found
         found
@@ -1160,6 +1438,12 @@ impl FnLower
         let v: IrValue = self.value(vid)
         match v.kind
             ValueKind.Local =>
+                match self.agg_alias.get(sigil_name(v.text))
+                    Some(fv) =>
+                        if fv < 0
+                            return g.constant(r, 0, int_width(self.m, v.ty))
+                        return self.load_scalar(g, r, fv)
+                    None => pass
                 match self.konst_of(v.text)
                     Some(n) => return g.constant(r, n, int_width(self.m, v.ty))
                     None => pass
@@ -1212,6 +1496,9 @@ impl FnLower
         let size: i64 = type_size(self.m, ty)
         if not is_aggregate(self.m, ty)
             if v.kind == ValueKind.Local
+                if self.agg_alias.get(sigil_name(v.text)).is_some()
+                    self.load_scalar(g, R11, vid)?
+                    return g.store(R11, base, disp, size)
                 match self.assigned_of(v.text)
                     Some(a) => return g.store(a, base, disp, size)
                     None => pass
@@ -1270,6 +1557,15 @@ impl FnLower
                     let inner = Leaf { ty: l.ty, offset: l.offset - e.offset }
                     return self.load_leaf(g, r, fv, e.ty, inner)
             return Err(fail_malformed(g.line, "folded aggregate without that element"))
+        if v.kind == ValueKind.Local
+            match self.folded.get(sigil_name(v.text))
+                Some(at) =>
+                    match self.direct_alloca(at.ptr)
+                        Some(d) => return g.load(r, RBP, d + at.offset + l.offset, bytes)
+                        None => pass
+                    self.load_scalar(g, R10, at.ptr)?
+                    return g.load(r, R10, at.offset + l.offset, bytes)
+                None => pass
         match v.kind
             ValueKind.Local =>
                 let s: ValueSlot = match self.slot_of(v.text)
@@ -1331,6 +1627,8 @@ impl FnLower
         if v.kind != ValueKind.Local
             return None
         let name: StrView = sigil_name(v.text)
+        if self.agg_alias.get(name).is_some()
+            return None
         match self.index.get(name)
             Some(i) => if self.is_gpr(self.shared.get(i).ty) then Some(i) else None
             None => None
@@ -1636,6 +1934,13 @@ impl FnLower
             return Ok(())
         if inst.op == Opcode.InsertValue and inst.name.len > 0 and self.is_folded_agg(sigil_name(inst.name))
             return Ok(())
+        # An extractvalue of a folded chain is an alias for a field value that
+        # already exists: no code, and every reader resolves through it.
+        if inst.op == Opcode.ExtractValue and inst.name.len > 0 and self.agg_alias.get(sigil_name(inst.name)).is_some()
+            return Ok(())
+        # An icmp that only a branch reads is emitted with that branch.
+        if inst.op == Opcode.ICmp and inst.name.len > 0 and self.branch_cond.get(sigil_name(inst.name)).is_some()
+            return Ok(())
         match inst.op
             Opcode.Ret => self.lower_ret(g, inst)
             Opcode.Br => self.lower_br(g, inst)
@@ -1724,13 +2029,69 @@ impl FnLower
             return self.branch_to(g, t)
         let t: i64 = self.block_index(self.value(self.operand(inst, 1)).text, inst.line)?
         let f: i64 = self.block_index(self.value(self.operand(inst, 2)).text, inst.line)?
-        let c: i64 = self.get_reg(g, self.operand(inst, 0))?
+        # The condition is an icmp only this branch reads: emit the compare
+        # here and jump on the flags, no 0/1 value in between.
+        let cvid: i64 = self.operand(inst, 0)
+        # A condition folded to a constant is one edge, no compare.
+        match self.konst_operand(cvid)
+            Some(k) => return self.branch_to(g, if k != 0 then t else f)
+            None => pass
+        let cv: IrValue = self.value(cvid)
+        if cv.kind == ValueKind.Local
+            match self.branch_cond.get(sigil_name(cv.text))
+                Some(pos) =>
+                    let ci: Inst = self.m.insts.get(pos)
+                    return self.lower_br_fused(g, @ci, t, f)
+                None => pass
+        let c: i64 = self.get_reg(g, cvid)?
         g.op2("test", OpSize.Long, r32(c), r32(c))?
         let other: i64 = g.new_label()
         g.jump("je", other)?
         self.branch_to(g, t)?
         g.bind(other)?
         self.branch_to(g, f)
+
+    # `cmp` then `jcc` for a branch whose condition an icmp names, taking the
+    # edge that falls through to the next block without a jump when one does.
+    fn lower_br_fused(self: @&FnLower, g: @&Gen, ci: @Inst, t: i64, f: i64) -> Result<(), Fail>
+        let ty: i64 = self.value(self.operand(ci, 0)).ty
+        let bits: i64 = int_width(self.m, ty)
+        var ra: i64 = self.get_reg(g, self.operand(ci, 0))?
+        # A constant right operand compares against an immediate, so it is
+        # not built in a register first.
+        let imm: Option<i64> = self.cmp_immediate(self.operand(ci, 1), bits, ci.pred)
+        var rb: i64 = 0
+        if ci.pred.starts_with("s")
+            ra = self.sext_operand(g, self.operand(ci, 0), ra, bits)?
+        match imm
+            Some(k) => g.op2("cmp", OpSize.Quad, g.imm(k), r64(ra))?
+            None =>
+                rb = self.get_reg(g, self.operand(ci, 1))?
+                if ci.pred.starts_with("s")
+                    rb = self.sext_operand(g, self.operand(ci, 1), rb, bits)?
+                g.op2("cmp", OpSize.Quad, r64(rb), r64(ra))?
+        let other: i64 = g.new_label()
+        if f == self.block + 1
+            # False edge falls through: jump away when the condition is false.
+            let jc: String = jump_cc(ci.pred, true)
+            g.jump(jc.as_view(), other)?
+            self.branch_to(g, t)?
+            g.bind(other)?
+            self.phi_copies(g, f)
+        else if t == self.block + 1
+            # True edge falls through: jump away when the condition is true.
+            let jc: String = jump_cc(ci.pred, false)
+            g.jump(jc.as_view(), other)?
+            self.branch_to(g, f)?
+            g.bind(other)?
+            self.phi_copies(g, t)
+        else
+            let jc: String = jump_cc(ci.pred, false)
+            g.jump(jc.as_view(), other)?
+            self.branch_to(g, f)?
+            g.bind(other)?
+            self.branch_to(g, t)?
+        Ok(())
 
     # switch: the value against each case in order. A match takes that
     # case's edge (its phi copies, then the jump); no match, the default's.
@@ -1962,13 +2323,19 @@ impl FnLower
             return Err(fail_unsupported(inst.line, "icmp on vectors"))
         let bits: i64 = int_width(self.m, ty)
         var ra: i64 = self.get_reg(g, self.operand(inst, 0))?
-        var rb: i64 = self.get_reg(g, self.operand(inst, 1))?
+        let imm: Option<i64> = self.cmp_immediate(self.operand(inst, 1), bits, inst.pred)
+        var rb: i64 = 0
         if inst.pred.starts_with("s")
             # A signed compare sign-extends copies, never a whole-range
             # register that a later use still reads zero-extended.
             ra = self.sext_operand(g, self.operand(inst, 0), ra, bits)?
-            rb = self.sext_operand(g, self.operand(inst, 1), rb, bits)?
-        g.op2("cmp", OpSize.Quad, r64(rb), r64(ra))?
+        match imm
+            Some(k) => g.op2("cmp", OpSize.Quad, g.imm(k), r64(ra))?
+            None =>
+                rb = self.get_reg(g, self.operand(inst, 1))?
+                if inst.pred.starts_with("s")
+                    rb = self.sext_operand(g, self.operand(inst, 1), rb, bits)?
+                g.op2("cmp", OpSize.Quad, r64(rb), r64(ra))?
         let t: i64 = match self.result_assign(inst)
             Some(r) => r
             None => self.alloc_temp(g)?
@@ -2691,7 +3058,7 @@ impl FnLower
     # A call to an intrinsic (DESIGN.md "Intrinsics"): the operands loaded
     # where intrinsics.ritz expects them, its row emitted, the result stored.
     fn lower_intrinsic(self: @FnLower, g: @&Gen, inst: @Inst, name: StrView) -> Result<(), Fail>
-        var c = IntrinCall { name: name, bits: 0, same: false, imm: 0, features: self.f.features }
+        var c = IntrinCall { name: name, bits: 0, same: false, imm: 0, imm_b: 0, has_imm_b: false, features: self.f.features }
         var ints: i64 = 0
         var xmms: i64 = 0
         for k in 1..inst.count
@@ -2709,6 +3076,14 @@ impl FnLower
                     return Err(fail_malformed(inst.line, "too many intrinsic operands"))
                 if ints == 0
                     c.bits = int_width(self.m, v.ty)
+                if ints == 1 and is_addsub_overflow(name)
+                    match self.cmp_immediate(vid, c.bits, "eq")
+                        Some(kk) =>
+                            c.imm_b = kk
+                            c.has_imm_b = true
+                            ints += 1
+                            continue
+                        None => pass
                 self.load_scalar(g, INT_OPS[ints], vid)?
                 ints += 1
             else
