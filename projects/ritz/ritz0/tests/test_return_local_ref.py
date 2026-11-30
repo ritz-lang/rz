@@ -15,7 +15,7 @@ This is a check for the definite case. A `var` stops being definite once it's
 written or has its address taken, or inside a loop it was declared outside: the
 loop can reach a later write first.
 
-Each row runs on ritz0, ritz1 and ritz1_selfhosted, and all three must report
+Each row runs on ritz0, ritz1_bootstrap and ritz1, and all three must report
 the same `line:col: message`.
 
 Whether an `@x` held in a `*T` counts as a borrow is #2371's, and a reference to

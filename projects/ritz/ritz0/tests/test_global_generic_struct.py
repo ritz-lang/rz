@@ -22,8 +22,8 @@ import pytest
 from test_borrow_param_ref_field import _run
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 _BOX = "struct Box<T>\n    ptr: *T\n\nstruct H\n    k: i64\n\n"
 # `pad` first, so `v` is not at offset 0: an i8-sized global, or a GEP that
@@ -164,7 +164,7 @@ PROGRAMS = {
 
 @pytest.fixture
 def run_with(ritz1_bin, tmp_path):
-    bins = {"ritz1_bootstrap": ritz1_bin, "ritz1_selfhosted": SELFHOSTED_BIN}
+    bins = {"ritz1_bootstrap": ritz1_bin, "ritz1": SELFHOSTED_BIN}
 
     def go(compiler, name, program):
         if compiler == "ritz0":

@@ -27,7 +27,7 @@ from test_ref_into_value import _assert_refused
 
 pytestmark = [pytest.mark.integration, pytest.mark.batched]
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 # Rows a compiler doesn't pass yet: (row, compiler) -> AGAST ticket.
 GAPS = {

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Pack the staged ritzlib and ritzunit in place (AGAST #4867).
 
-    python3 projects/builder/pack_tree.py <stage> [--compiler ritz1_selfhosted]
+    python3 projects/builder/pack_tree.py <stage> [--compiler ritz1]
 
 docs/PACKAGES.md §5 "Consumers". The Dockerfile's bootstrap stage runs this
-on stage_tree.py's output, with the image's own ritz1_selfhosted, so every
+on stage_tree.py's output, with the image's own ritz1, so every
 container links ritzlib's and ritzunit's prebuilt archives instead of
 compiling both again on a cold CAS. In dependency order, each package in
 PACKED is:
@@ -35,7 +35,7 @@ fingerprint covers the driver files (cache.RITZ0_DRIVER_FILES). The default
 driver is the stage's own. So must the producers (stage_producers): pack
 runs with the rllvm and razm it stages, which the image then names. The
 Dockerfile runs this with the system python3, which has no llvmlite, so
-producers.tool_compiler() builds them with ritz1_selfhosted, as a container
+producers.tool_compiler() builds them with ritz1, as a container
 did.
 """
 
@@ -154,8 +154,8 @@ def _leftovers(stage: Path) -> set:
 def main(argv: list[str]) -> int:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("stage")
-    p.add_argument("--compiler", default="ritz1_selfhosted",
-                   choices=["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"])
+    p.add_argument("--compiler", default="ritz1",
+                   choices=["ritz0", "ritz1_bootstrap", "ritz1"])
     args = p.parse_args(argv)
     pack_tree(Path(args.stage), compiler=args.compiler)
     return 0

@@ -1,4 +1,4 @@
-"""AGAST #3419 (LARB R45a, #3413 step 3b): ritz1 and ritz1_selfhosted refuse a
+"""AGAST #3419 (LARB R45a, #3413 step 3b): ritz1_bootstrap and ritz1 refuse a
 call to a fn or method declared without `pub` in another file, located at the
 call, in ritz0's words (#3418, test_private_fn_cross_file.py):
 
@@ -41,7 +41,7 @@ pytestmark = pytest.mark.integration
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
-RITZ1S = ["ritz1_bootstrap", "ritz1_selfhosted"]
+RITZ1S = ["ritz1_bootstrap", "ritz1"]
 
 
 def _ritz1(compiler, tmp_path, src, env_extra=None):

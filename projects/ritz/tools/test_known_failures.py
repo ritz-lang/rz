@@ -167,7 +167,7 @@ def test_known_is_per_gate_and_per_compiler(tmp_path):
           + entry(gate="doc", compiler="ritz1_bootstrap", unit="A.md 0123456789ab"))
     es = kf.load(tmp_path)
     assert kf.known("matrix", "ritz1_bootstrap", es) == {"t": "AGAST #7: why"}
-    assert kf.known("matrix", "ritz1_selfhosted", es) == {}
+    assert kf.known("matrix", "ritz1", es) == {}
     assert kf.known("matrix", "ritz0", es) == {"u": "AGAST #7: other"}
     assert kf.known("build", "any", es) == {}
 
@@ -191,7 +191,7 @@ def test_a_compiler_named_build_entry_excuses_only_that_compiler(tmp_path):
     assert kf.known("build", "ritz1_bootstrap", es) == {"lexis": "AGAST #7: why",
                                               "angelo": "AGAST #7: r1 only"}
     assert kf.known("build", "ritz0", es) == {"lexis": "AGAST #7: why"}
-    assert kf.known("build", "ritz1_selfhosted", es) == {"lexis": "AGAST #7: why"}
+    assert kf.known("build", "ritz1", es) == {"lexis": "AGAST #7: why"}
     assert kf.known("build", "any", es) == {"lexis": "AGAST #7: why"}
 
 
@@ -203,26 +203,26 @@ def test_parity_entries_are_per_self_hosted_compiler(tmp_path):
     the ritz1 ticket.  It is read by no other gate and no other compiler."""
     write(tmp_path, "7.toml",
           entry(gate="parity", compiler="ritz1_bootstrap", unit="angelo")
-          + entry(gate="parity", compiler="ritz1_selfhosted", unit="prism"))
+          + entry(gate="parity", compiler="ritz1", unit="prism"))
     es = kf.load(tmp_path)
     assert kf.known("parity", "ritz1_bootstrap", es) == {"angelo": "AGAST #7: why"}
-    assert kf.known("parity", "ritz1_selfhosted", es) == {"prism": "AGAST #7: why"}
+    assert kf.known("parity", "ritz1", es) == {"prism": "AGAST #7: why"}
     assert kf.known("parity", "ritz0", es) == {}
     assert kf.known("build", "ritz1_bootstrap", es) == {}
 
 
 @pytest.mark.unit
-def test_regression_ritz1_entries_cover_ritz1_selfhosted_and_cannot_be_split(tmp_path):
-    """regression.sh's ritz1 list is shared with ritz1_selfhosted; that is
+def test_regression_ritz1_bootstrap_entries_cover_ritz1_and_cannot_be_split(tmp_path):
+    """regression.sh's ritz1_bootstrap list is shared with ritz1; that is
     safe only because Stage 5 compares the two accept sets with no list at
-    all.  So a ritz1_selfhosted-only regression entry cannot be written."""
+    all.  So a ritz1-only regression entry cannot be written."""
     write(tmp_path, "7.toml", entry(gate="regression", compiler="ritz1_bootstrap", unit="tier1_x"))
     es = kf.load(tmp_path)
-    assert kf.known("regression", "ritz1_selfhosted", es) == {"tier1_x": "AGAST #7: why"}
+    assert kf.known("regression", "ritz1", es) == {"tier1_x": "AGAST #7: why"}
     assert kf.known("regression", "ritz0", es) == {}
-    write(tmp_path, "8.toml", entry(gate="regression", compiler="ritz1_selfhosted",
+    write(tmp_path, "8.toml", entry(gate="regression", compiler="ritz1",
                                     unit="tier1_y", agast=8))
-    with pytest.raises(kf.KnownFailuresError, match="ritz1_selfhosted"):
+    with pytest.raises(kf.KnownFailuresError, match="ritz1"):
         kf.load(tmp_path)
 
 
@@ -332,7 +332,7 @@ def regression_dir(tmp_path):
     ("ritz1_bootstrap", "tier1_y", "pass", "pass"),
     ("ritz1_bootstrap", "tier1_y", "fail", "hard"),
     ("ritz1_bootstrap", "tier1_x", "fail", "known"),
-    ("ritz1_selfhosted", "tier1_x", "fail", "known"),
+    ("ritz1", "tier1_x", "fail", "known"),
     ("ritz0", "tier1_x", "fail", "hard"),
     ("ritz1_bootstrap", "tier1_x", "pass", "xpass"),  # a synthetic xpass
 ])
@@ -355,7 +355,7 @@ def test_cli_verdict_names_ticket_and_file(regression_dir):
 
 @pytest.mark.integration
 def test_cli_list_and_check(regression_dir):
-    r = cli("list", "--gate", "regression", "--compiler", "ritz1_selfhosted",
+    r = cli("list", "--gate", "regression", "--compiler", "ritz1",
             kf_dir=regression_dir)
     assert r.stdout == "tier1_x\tAGAST #7: why\n"
     assert cli("check", kf_dir=regression_dir).returncode == 0

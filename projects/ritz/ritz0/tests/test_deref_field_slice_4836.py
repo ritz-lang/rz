@@ -2,7 +2,7 @@
 deref of a pointer, slices as `d.data[a..b]` does (R9 rule 2: through a
 pointer, `p.f` and `(*p).f` are the same place).
 
-ritz0 compiled it; ritz1 and ritz1_selfhosted refused it: "this can't be
+ritz0 compiled it; ritz1_bootstrap and ritz1 refused it: "this can't be
 sliced (only String, Vec and Span can)".  resolve_member_field had no arm for
 a deref on the left, so the field was never found to be a Vec.  The goliath
 workaround (test_block_store.ritz) wrote `d.data[a..b]`.

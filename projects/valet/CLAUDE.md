@@ -177,7 +177,7 @@ compiler pipeline:
 
 Artifacts land in `projects/valet/build/{debug,release}/`. The dependency cache
 is per-compiler and lives under `projects/ritz/`:
-`.ritz-cache/`, `.ritz-cache-ritz1/`, `.ritz-cache-ritz1_selfhosted/`.
+`.ritz-cache/`, `.ritz-cache-ritz1/`, `.ritz-cache-ritz1/`.
 
 Corrections to earlier revisions of this file: `list_deps.py` is at
 `projects/ritz/ritz0/`, not in this project. `clang-19` is not installed — the

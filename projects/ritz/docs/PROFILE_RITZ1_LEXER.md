@@ -228,7 +228,7 @@ exactly as expected:
 
 **~37× speedup on ritz1, validated end-to-end.**
 
-But selfhost (`ritz1_selfhosted`) failed: when ritz1 self-compiles the new
+But selfhost (`ritz1`) failed: when ritz1 self-compiles the new
 nfa.ritz, the resulting binary's `lexer_match_from` emits `load i8` from a
 pointer that should be `load i64` — the local-pointer-deref counterpart of
 the `d30466f` fix (which only handled global pointers).

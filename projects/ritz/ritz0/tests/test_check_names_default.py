@@ -37,7 +37,7 @@ from ritz0_inproc import run_ritz0
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 WORKSPACE = RITZ_ROOT.parents[1]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 
 def names(source: str) -> list:
@@ -182,7 +182,7 @@ def _compile(compiler, src: Path, ll: Path, *flags):
 def test_unknown_name_refused_by_every_compiler(request, tmp_path, compiler, name):
     """No flag: each compiler refuses the name at the same line and column."""
     request.getfixturevalue({"ritz0": "run_ritz0", "ritz1_bootstrap": "ritz1_bin",
-                             "ritz1_selfhosted": "ritz1_selfhosted"}[compiler])
+                             "ritz1": "ritz1"}[compiler])
     program, (line, col), ritz0_line, ritz1_message = CASES[name]
     src = tmp_path / "main.ritz"
     src.write_text(program)
@@ -236,7 +236,7 @@ pub fn main() -> i32
 def test_known_names_accepted_by_every_compiler(request, tmp_path, compiler):
     """The other side of the variable row: no known name is refused."""
     request.getfixturevalue({"ritz0": "run_ritz0", "ritz1_bootstrap": "ritz1_bin",
-                             "ritz1_selfhosted": "ritz1_selfhosted"}[compiler])
+                             "ritz1": "ritz1"}[compiler])
     src = tmp_path / "main.ritz"
     src.write_text(KNOWN_NAMES)
     comp = _compile(compiler, src, tmp_path / "main.ll")

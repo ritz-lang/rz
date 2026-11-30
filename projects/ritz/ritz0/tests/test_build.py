@@ -736,7 +736,7 @@ class TestCacheWholesaleInvalidation:
         h2 = compute_compiler_hash(tmp_path, "ritz0")
         assert h1 == h2, "editing a test file changed the fingerprint"
 
-    def test_ritz1_fingerprint_is_binary_hash(self, tmp_path):
+    def test_ritz1_bootstrap_fingerprint_is_binary_hash(self, tmp_path):
         from cache import compute_compiler_hash
 
         ritz1_dir = tmp_path / "ritz1" / "build"
@@ -746,7 +746,7 @@ class TestCacheWholesaleInvalidation:
         h1 = compute_compiler_hash(tmp_path, "ritz1_bootstrap")
         ritz1_bin.write_bytes(b"\x7fELF" + b"\x00" * 100 + b"v2-binary")
         h2 = compute_compiler_hash(tmp_path, "ritz1_bootstrap")
-        assert h1 != h2, "ritz1 binary edit did not change fingerprint"
+        assert h1 != h2, "ritz1_bootstrap binary edit did not change fingerprint"
 
     @pytest.mark.parametrize("compiler,driver", [
         ("ritz0", "resolve.py"), ("ritz1_bootstrap", "resolve.py"),
@@ -772,13 +772,13 @@ class TestCacheWholesaleInvalidation:
         resolver.write_text("# v2")
         assert compute_compiler_hash(tmp_path, compiler) != h1
 
-    def test_ritz1_missing_returns_sentinel(self, tmp_path):
+    def test_ritz1_bootstrap_missing_returns_sentinel(self, tmp_path):
         from cache import compute_compiler_hash
-        # No ritz1 binary at all
+        # No ritz1_bootstrap binary at all
         h = compute_compiler_hash(tmp_path, "ritz1_bootstrap")
         assert h == "ritz1_bootstrap-missing"
 
-    def test_namespacing_ritz0_vs_ritz1_differs(self, tmp_path):
+    def test_namespacing_ritz0_vs_ritz1_bootstrap_differs(self, tmp_path):
         """Same project content, different compiler ID → different hash.
         Cross-compiler artifact contamination would be very bad."""
         from cache import compute_compiler_hash
@@ -794,28 +794,28 @@ class TestCacheWholesaleInvalidation:
         h1 = compute_compiler_hash(tmp_path, "ritz1_bootstrap")
         assert h0 != h1
 
-    def test_ritz1_selfhosted_fingerprint_is_binary_hash(self, tmp_path):
-        """AGAST #1269: ritz1_selfhosted is a first-class compiler choice.
-        Its fingerprint is the hash of ritz1/build/ritz1_selfhosted."""
+    def test_ritz1_fingerprint_is_binary_hash(self, tmp_path):
+        """AGAST #1269: ritz1 is a first-class compiler choice.
+        Its fingerprint is the hash of ritz1/build/ritz1."""
         from cache import compute_compiler_hash
 
         build_dir = tmp_path / "ritz1" / "build"
         build_dir.mkdir(parents=True)
-        sh_bin = build_dir / "ritz1_selfhosted"
+        sh_bin = build_dir / "ritz1"
         sh_bin.write_bytes(b"\x7fELF" + b"\x00" * 100 + b"v1-selfhosted")
-        h1 = compute_compiler_hash(tmp_path, "ritz1_selfhosted")
-        assert h1 not in ("ritz1_bootstrap-missing", "ritz1_selfhosted-missing")
+        h1 = compute_compiler_hash(tmp_path, "ritz1")
+        assert h1 not in ("ritz1_bootstrap-missing", "ritz1-missing")
         sh_bin.write_bytes(b"\x7fELF" + b"\x00" * 100 + b"v2-selfhosted")
-        h2 = compute_compiler_hash(tmp_path, "ritz1_selfhosted")
-        assert h1 != h2, "ritz1_selfhosted binary edit did not change fingerprint"
+        h2 = compute_compiler_hash(tmp_path, "ritz1")
+        assert h1 != h2, "ritz1 binary edit did not change fingerprint"
 
-    def test_ritz1_selfhosted_missing_returns_sentinel(self, tmp_path):
+    def test_ritz1_missing_returns_sentinel(self, tmp_path):
         """Missing binary → sentinel string, NOT a ValueError."""
         from cache import compute_compiler_hash
-        h = compute_compiler_hash(tmp_path, "ritz1_selfhosted")
-        assert h == "ritz1_selfhosted-missing"
+        h = compute_compiler_hash(tmp_path, "ritz1")
+        assert h == "ritz1-missing"
 
-    def test_ritz1_selfhosted_vs_ritz1_differs(self, tmp_path):
+    def test_ritz1_bootstrap_vs_ritz1_differs(self, tmp_path):
         """Identical binary bytes under both names must still fingerprint
         differently — the compiler ID namespaces the digest."""
         from cache import compute_compiler_hash
@@ -823,10 +823,10 @@ class TestCacheWholesaleInvalidation:
         build_dir = tmp_path / "ritz1" / "build"
         build_dir.mkdir(parents=True)
         (build_dir / "ritz1_bootstrap").write_bytes(b"same-bytes")
-        (build_dir / "ritz1_selfhosted").write_bytes(b"same-bytes")
+        (build_dir / "ritz1").write_bytes(b"same-bytes")
 
         h1 = compute_compiler_hash(tmp_path, "ritz1_bootstrap")
-        h2 = compute_compiler_hash(tmp_path, "ritz1_selfhosted")
+        h2 = compute_compiler_hash(tmp_path, "ritz1")
         assert h1 != h2
 
     def test_cache_dir_namespacing_all_three_compilers(self, tmp_path):
@@ -836,10 +836,10 @@ class TestCacheWholesaleInvalidation:
 
         dirs = {
             c: BuildCache(project_root=tmp_path, compiler=c).cache_dir
-            for c in ("ritz0", "ritz1_bootstrap", "ritz1_selfhosted")
+            for c in ("ritz0", "ritz1_bootstrap", "ritz1")
         }
         assert len(set(dirs.values())) == 3, f"cache dirs collide: {dirs}"
-        assert dirs["ritz1_selfhosted"].name == ".ritz-cache-ritz1_selfhosted"
+        assert dirs["ritz1"].name == ".ritz-cache-ritz1"
 
 
 class TestCompileFailureReporting:
@@ -1422,7 +1422,7 @@ class TestNamespaceSourceDirs:
     # Real build.py without --no-cache: shared .ritz-cache (#1804, conftest.py).
     @pytest.mark.xdist_group("tree")
     @pytest.mark.integration
-    @pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"])
+    @pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1"])
     def test_package_imports_a_sibling_in_a_non_lib_src_root(self, request, tmp_path, compiler):
         """The #3825 acceptance test: `zeus.echo_handler` from examples/."""
         import subprocess

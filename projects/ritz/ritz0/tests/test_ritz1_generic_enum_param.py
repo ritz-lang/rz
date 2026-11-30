@@ -17,7 +17,7 @@ was defined as `@f$i32(%Option$T %o.arg)`, and clang refused it. `Result<T, i32>
 in a one-parameter fn was worse: T isn't the last component, so even the
 name rewrite missed it (`%Result$T$i32`).
 
-Every row runs on ritz0, ritz1 and ritz1_selfhosted. The expected exit code
+Every row runs on ritz0, ritz1_bootstrap and ritz1. The expected exit code
 comes from what the program says, not from a compiler. Type names are more than
 one letter: a one-letter real type is #2420's bug, not this one.
 """
@@ -36,7 +36,7 @@ from ritz0_inproc import run_ritz0
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 _SLOT = "struct Slot\n    a: i32\n    b: i32\n"
 _PAIR = "struct Pair<T>\n    a: T\n    b: T\n"

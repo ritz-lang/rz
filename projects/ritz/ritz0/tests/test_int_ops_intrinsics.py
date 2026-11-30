@@ -18,7 +18,7 @@ import pytest
 from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-SELFHOSTED = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
+SELFHOSTED = RITZ_ROOT / "ritz1" / "build" / "ritz1"
 
 pytestmark = pytest.mark.integration
 
@@ -103,11 +103,11 @@ def test_ritz0_freestanding_uses_no_syscall(tmp_path):
     )
 
 
-@pytest.mark.parametrize("compiler", ["ritz1", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
 def test_every_compiler_emits_the_same_intrinsics(compiler, request, tmp_path):
-    binary = (request.getfixturevalue("ritz1_bin") if compiler == "ritz1"
-              else request.getfixturevalue("ritz1_selfhosted"))
-    if compiler == "ritz1_selfhosted":
+    binary = (request.getfixturevalue("ritz1_bin") if compiler == "ritz1_bootstrap"
+              else request.getfixturevalue("ritz1"))
+    if compiler == "ritz1":
         assert binary == SELFHOSTED
         assert binary.exists(), f"{binary} missing; run `make -C ritz1 bootstrap`"
     work = tmp_path / compiler

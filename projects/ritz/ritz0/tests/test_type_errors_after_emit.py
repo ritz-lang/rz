@@ -130,7 +130,7 @@ def test_a_lent_slot_still_needs_its_pointee(tmp_path, capsys):
 # A fn reading a `[2]i32` called through a pointer to another array reads
 # that array as a `[2]i32` (AGAST #4278): its slot is another array type, a
 # `:&` one or a plain `@` one alike, as a direct call `f(@b)` refuses it on
-# all three compilers (ritz1 and ritz1_selfhosted: FN_SLOT_REFUSED, #4310).
+# all three compilers (ritz1_bootstrap and ritz1: FN_SLOT_REFUSED, #4310).
 OTHER_ARRAY = [("fn(@[3]i32)", "var b: [3]i32 = [1, 3, 5]"),
                ("fn(@[2]i64)", "var b: [2]i64 = [1, 3]"),
                ("fn(@[2]u32)", "var b: [2]u32 = [1, 3]"),
@@ -267,7 +267,7 @@ def test_another_struct_is_no_future(tmp_path):
 # compilers, in ritz0's words and at ritz0's place (AGAST #4310): the same
 # arity, each param fitting as `_types_compatible`'s FnType branch rules it
 # (a `:&` param fits a `@T` / `@&T` / `*T` slot; arrays agree, #4278) and a
-# return that fits.  ritz1 and ritz1_selfhosted judged none: each row below
+# return that fits.  ritz1_bootstrap and ritz1 judged none: each row below
 # compiled there, and the array rows read a `[3]i32` as a `[2]i32`.  #4324
 # gave ritz1's AST what it was missing: a global's fn signature and a fn
 # type's `-> *T` / `-> @T` pointee.
@@ -367,7 +367,7 @@ FN_SLOT_ACCEPTED = {
                         "fn main() -> i32\n    let s = S { n: 1 }\n    s.run(f)\n"),
 }
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 
 def _compile_with(request, compiler, tmp_path, source):

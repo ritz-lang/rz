@@ -29,7 +29,7 @@ import pytest
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
-RITZ1_SELFHOSTED = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
+RITZ1_SELFHOSTED = RITZ_ROOT / "ritz1" / "build" / "ritz1"
 VG_ERR = 97
 
 # A move-only type with no libc: the temporary's drop is a counter.
@@ -101,7 +101,7 @@ def _compile_and_link(ritz1: Path, tmp_path: Path) -> Path:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("bin_fixture", ["ritz1_bin", "ritz1_selfhosted"])
+@pytest.mark.parametrize("bin_fixture", ["ritz1_bin", "ritz1"])
 def test_a_match_arm_temporary_does_not_drop_on_the_other_arm(
         request, bin_fixture, valgrind, tmp_path):
     ritz1 = request.getfixturevalue(bin_fixture)

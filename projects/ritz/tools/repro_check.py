@@ -10,7 +10,7 @@ then compare the artifacts the compiler produced, byte for byte:
     clang made from them and the linked `ritz1_bootstrap` / `ritz1*`
     binaries;
   * a freestanding artifact built the native way the Harland target will be
-    (`./rz build projects/harland --compiler ritz1_selfhosted`), whose
+    (`./rz build projects/harland --compiler ritz1`), whose
     objects come from the .ll producer (rllvm) and whose binary is linked by
     rld: every kept `.ll` and `.o`, `harland.elf`, `BOOTX64.EFI`, `HWINV.EFI`.
 
@@ -55,9 +55,7 @@ COMPILER_GROUPS = (
     ("projects/ritz/ritz1/build/*.ll",),
     ("projects/ritz/ritz1/build/*.o",),
     ("projects/ritz/ritz1/build/ritz1_bootstrap",),
-    # #5068 (N1 rename) is renaming ritz1_selfhosted to ritz1; accept either
-    # until that lands, and both while the deprecation alias keeps one copy.
-    ("projects/ritz/ritz1/build/ritz1", "projects/ritz/ritz1/build/ritz1_selfhosted"),
+    ("projects/ritz/ritz1/build/ritz1",),
 )
 FREESTANDING_GROUPS = (
     ("projects/harland/build/debug/obj/*.ll",),
@@ -190,10 +188,8 @@ def build_checkout(root: Path, rev: str, variant: int, jobs: int,
     run_step(["make", "-C", str(root / "projects/ritz"), f"-j{jobs}",
               "ritz1-bootstrap"], root, env, log_path)
     if only in ("all", "freestanding"):
-        # The deprecation alias ritz1_selfhosted is accepted for one release
-        # (#5068), so this survives the rename to ritz1 either way.
         run_step([str(root / "rz"), "build", "projects/harland",
-                  "--compiler", "ritz1_selfhosted", "-g", "--no-cache"],
+                  "--compiler", "ritz1", "-g", "--no-cache"],
                  root, env, log_path)
     groups = ()
     if only in ("all", "compiler"):

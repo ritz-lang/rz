@@ -44,8 +44,8 @@ pytestmark = pytest.mark.batched
 compile_with = for_header.compile_with
 run_with = for_header.run_with
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
-RITZ1S = ["ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
+RITZ1S = ["ritz1_bootstrap", "ritz1"]
 
 FNS = """\
 fn g3(a: i32) -> (i32, i64, u8)
@@ -97,7 +97,7 @@ def _program(body: str) -> str:
 
 # LARB R67: every compiler refuses a `(…)` pattern on a named struct
 # (test_tuple_pattern_tuples_only.py for ritz0, test_ritz1_struct_destructure.py
-# for ritz1 and ritz1_selfhosted since #3500).  This file's rows are tuples.
+# for ritz1_bootstrap and ritz1 since #3500).  This file's rows are tuples.
 RUN_ROWS = [(compiler, name) for compiler in COMPILERS for name in sorted(RUNS)]
 
 

@@ -24,7 +24,7 @@ through diag since AGAST #3621; their own tests (test_ritz1_instance_move_*,
 test_borrow_param_ref_slot, ...) hold them to it, and the row below holds
 let_check's emitter-side one, which nothing else located.
 
-Rows run through ritz1 and ritz1_selfhosted (ritz0 words these its own way).
+Rows run through ritz1_bootstrap and ritz1 (ritz0 words these its own way).
 """
 
 import os
@@ -37,7 +37,7 @@ import pytest
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 
-COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz1_bootstrap", "ritz1"]
 
 # name -> (source, line, col, message after `error: `)
 CASES = {

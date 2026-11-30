@@ -18,7 +18,7 @@ test_return_local_ref.py's `in_a_span`).
 `Vec<i32>` is Copy until #2159 gives Vec a Drop, so the move rows use a
 `Vec<T>` of a Drop `T`, which is move-only already.
 
-AGAST #3473 gives ritz1 and ritz1_selfhosted the same rule, in Sema's checking
+AGAST #3473 gives ritz1_bootstrap and ritz1 the same rule, in Sema's checking
 phase (ref_loan.ritz's loans and ref_value.ritz's return check), not in the
 emitter.
 """

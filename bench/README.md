@@ -93,7 +93,7 @@ mix two new factors at once — you'll lose the diagnostic clarity.
 
 `run.sh` measures what the stack does at runtime; `compile.sh` measures
 what it costs to build, under each of the three compilers: **ritz0**
-(Python bootstrap), **ritz1** (built by ritz0) and **ritz1_selfhosted**
+(Python bootstrap), **ritz1_bootstrap** (built by ritz0) and **ritz1**
 (ritz1 built by itself).
 
 ```sh
@@ -115,7 +115,7 @@ what it costs to build, under each of the three compilers: **ritz0**
 | Measurement | How |
 |---|---|
 | ritz1 from clean | `make -C projects/ritz/ritz1 distclean`, then `make … ritz1` timed |
-| Bootstrap | `rm -f build/*_sh.ll build/*_sh.o build/ritz1_selfhosted`, then `make … bootstrap` timed. The ritz0-built `ritzlib_*.o` stay: `ritz1_selfhosted` links them |
+| Bootstrap | `rm -f build/*_sh.ll build/*_sh.o build/ritz1`, then `make … bootstrap` timed. The ritz0-built `ritzlib_*.o` stay: `ritz1` links them |
 | Cold build, per compiler × project | project `build/` and `.ritz-cache*` removed, project modules pruned from the artifact store, `./rz build P --compiler C` timed |
 | Warm rebuild | the same build again with nothing changed |
 | `--help` smoke | the package's binary (the `[[bin]]` named after the package, else the first) run with `--help` under a timeout: `ok`, `exit N`, `timeout` or `crash (signal N)` |
@@ -154,7 +154,7 @@ writes:
 
 - `settings`: compilers, projects, repeat, cold semantics.
 - `provenance`: git HEAD, whether the tree was dirty, and sha256 of ritz0's
-  Python sources and of the `ritz1` and `ritz1_selfhosted` binaries
+  Python sources and of the `ritz1_bootstrap` and `ritz1` binaries
   (`absent` if not built).
 - `results`: one row per sample, with `phase` (`cold`, `warm`,
   `ritz1_clean` or `bootstrap`), `compiler`, `project` (`-` for the

@@ -8,7 +8,7 @@ TYPE_BOOL arm, so it emitted `call i64 @span_is_empty$u8(..)` and used the
 whole register: the callee only sets the low bit, so whatever sat in the
 upper bits of the return register read as true.  test_issue_slice_generic_
 siblings.ritz's test_span_builtin_methods returned 2 on ritz1 and
-ritz1_selfhosted (ritz0 passed).  Every other call path (free fn, impl
+ritz1 (ritz0 passed).  Every other call path (free fn, impl
 method) already called a bool fn as `call i1` and zext'd the result.
 
 THE TESTS

@@ -465,7 +465,7 @@ def _run(compiler: str, tmp_path: Path, name: str, source: str) -> int:
     if compiler == "ritz0":
         comp = run_ritz0([str(src), "-o", str(ll)], cwd=tmp_path, env=env, timeout=300)
     else:
-        binary = RITZ1_BIN.parent / compiler  # ritz1_selfhosted is beside ritz1
+        binary = RITZ1_BIN.parent / compiler  # ritz1 is beside ritz1_bootstrap
         comp = subprocess.run(
             [str(binary), str(src), "-o", str(ll), "-I", str(RITZ_ROOT)],
             cwd=tmp_path,
@@ -798,7 +798,7 @@ fn main() -> i32
 """
 
 
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1"])
 @pytest.mark.parametrize("arg,want", [(8, 8), (0, 54)], ids=["ok", "err"])
 def test_payload_member_from_generic_call_scrutinee(
     request, tmp_path, compiler, arg, want

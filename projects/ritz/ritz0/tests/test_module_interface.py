@@ -431,7 +431,7 @@ class TestBuildKey:
 
     # G9b (AGAST #1899): ritz1 strips its imports to their interfaces
     # (TestRitz1Compiler), so its objects follow interface hashes too.
-    @pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
+    @pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
     def test_body_only_edit_keeps_ritz1_importer_key(self, proj, store, compiler):
         k0 = self._key(proj, compiler)
         assert k0
@@ -439,7 +439,7 @@ class TestBuildKey:
         mi._HASH_MEMO.clear()
         assert self._key(proj, compiler) == k0
 
-    @pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
+    @pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
     def test_signature_edit_changes_ritz1_importer_key(self, proj, store, compiler):
         k0 = self._key(proj, compiler)
         (proj / "lib.ritz").write_text(LIB.replace("plain(x: i64)", "plain(x: i32)"))

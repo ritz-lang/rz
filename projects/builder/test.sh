@@ -8,13 +8,13 @@
 # no work-tree changes, no .git, no build products.  Two passes, as the
 # Dockerfile's header describes: the bootstrap stage (which checks stage 2 ==
 # stage 3 itself), then the runtime image labelled with the commit and
-# ritz1_selfhosted's sha256.
+# ritz1's sha256.
 #
 # Then, in the image:
 #   - the labels name the commit and the shipped binary's sha256;
 #   - every native tool the survey found runs, and clang is CI's major;
 #   - pytest runs (a package's test.sh may call it);
-#   - ritz1_selfhosted runs (usage) and compiles a file to IR;
+#   - ritz1 runs (usage) and compiles a file to IR;
 #   - the entrypoint builds and tests a hello package mounted read-only,
 #     writes /out, and the binary prints the expected line;
 #   - with a cache mounted (RZ_BUILDER_CACHE), a second run of hello
@@ -31,7 +31,7 @@
 #   - with the commit's tree mounted as RZ_ROOT, an in-tree package outside
 #     projects/ builds with the image's compiler and the mount is unchanged;
 #   - no package argument exits 2;
-#   - `rz build --all --compiler ritz1_selfhosted` builds every package the
+#   - `rz build --all --compiler ritz1` builds every package the
 #     image ships, so the shipped sources are complete;
 #   - the tree has no .git, no checkout, no test corpus the build ignores;
 #   - the unpacked image size is within the budget in README.md.
@@ -40,7 +40,7 @@
 # Unset keeps that script's cap. It is not the image default.
 #
 #   --reproducible  rebuild the bootstrap stage with --no-cache and require
-#                   the same ritz1_selfhosted sha256
+#                   the same ritz1 sha256
 #   --keep          keep the images (default: remove them when done)
 #
 # Docker: DOCKER_CONFIG is honoured.  Exit 0 = every check passed.
@@ -107,16 +107,16 @@ build() {
 echo "=== pass 1: bootstrap stage ==="
 build --target bootstrap -t "$boot_tag"
 images+=("$boot_tag")
-sha="$(docker run --rm "$boot_tag" sha256sum projects/ritz/ritz1/build/ritz1_selfhosted | cut -d' ' -f1)"
-echo "ritz1_selfhosted sha256 $sha"
+sha="$(docker run --rm "$boot_tag" sha256sum projects/ritz/ritz1/build/ritz1 | cut -d' ' -f1)"
+echo "ritz1 sha256 $sha"
 
 if [[ $repro -eq 1 ]]; then
     echo "=== reproducible: bootstrap again, no cache ==="
     build --no-cache --target bootstrap -t "$boot_tag-again"
     images+=("$boot_tag-again")
-    sha2="$(docker run --rm "$boot_tag-again" sha256sum projects/ritz/ritz1/build/ritz1_selfhosted | cut -d' ' -f1)"
-    [[ "$sha2" == "$sha" ]] && ok "a no-cache rebuild makes the same ritz1_selfhosted ($sha)" \
-        || bad "a no-cache rebuild made ritz1_selfhosted $sha2, the first $sha"
+    sha2="$(docker run --rm "$boot_tag-again" sha256sum projects/ritz/ritz1/build/ritz1 | cut -d' ' -f1)"
+    [[ "$sha2" == "$sha" ]] && ok "a no-cache rebuild makes the same ritz1 ($sha)" \
+        || bad "a no-cache rebuild made ritz1 $sha2, the first $sha"
 fi
 
 tag="rz-builder:${commit:0:12}-${sha:0:12}"
@@ -132,8 +132,8 @@ echo "=== checks ==="
 label() { docker image inspect "$tag" --format "{{ index .Config.Labels \"$1\" }}"; }
 [[ "$(label dev.ritz.rz.commit)" == "$commit" ]] && ok "label dev.ritz.rz.commit is $commit" \
     || bad "label dev.ritz.rz.commit is '$(label dev.ritz.rz.commit)', want $commit"
-[[ "$(label dev.ritz.ritz1-selfhosted.sha256)" == "$sha" ]] && ok "label dev.ritz.ritz1-selfhosted.sha256 is the shipped binary's" \
-    || bad "label dev.ritz.ritz1-selfhosted.sha256 is '$(label dev.ritz.ritz1-selfhosted.sha256)', want $sha"
+[[ "$(label dev.ritz.ritz1.sha256)" == "$sha" ]] && ok "label dev.ritz.ritz1.sha256 is the shipped binary's" \
+    || bad "label dev.ritz.ritz1.sha256 is '$(label dev.ritz.ritz1.sha256)', want $sha"
 
 # Every tool the survey found a build calling (README.md, "Native tools").
 for t in clang ld.lld lld-link llvm-ar as ld readelf objcopy ar nm objdump python3; do
@@ -144,12 +144,12 @@ if out="$(run python3 -m pytest --version 2>&1)"; then ok "pytest runs: $(head -
 major="$(run clang --version | sed -n 's/.*clang version \([0-9]*\).*/\1/p' | head -1)"
 [[ "$major" == "$LLVM_MAJOR" ]] && ok "clang is LLVM $LLVM_MAJOR" || bad "clang is LLVM '$major', want $LLVM_MAJOR"
 
-# ritz1_selfhosted has no --version: its usage line shows the loader and libc
+# ritz1 has no --version: its usage line shows the loader and libc
 # resolved, and compiling a file shows it works.
-usage="$(run projects/ritz/ritz1/build/ritz1_selfhosted 2>&1 || true)"
-grep -q '^Usage: ritz1 ' <<<"$usage" && ok "ritz1_selfhosted runs (usage)" || bad "ritz1_selfhosted: $usage"
-ir="$(run sh -c 'printf "fn main() -> i32\n    42\n" > /tmp/m.ritz && projects/ritz/ritz1/build/ritz1_selfhosted /tmp/m.ritz -o /tmp/m.ll && grep -c "^define" /tmp/m.ll' 2>&1)" \
-    && ok "ritz1_selfhosted compiles a file to IR ($ir definitions)" || bad "ritz1_selfhosted compile: $ir"
+usage="$(run projects/ritz/ritz1/build/ritz1 2>&1 || true)"
+grep -q '^Usage: ritz1 ' <<<"$usage" && ok "ritz1 runs (usage)" || bad "ritz1: $usage"
+ir="$(run sh -c 'printf "fn main() -> i32\n    42\n" > /tmp/m.ritz && projects/ritz/ritz1/build/ritz1 /tmp/m.ritz -o /tmp/m.ll && grep -c "^define" /tmp/m.ll' 2>&1)" \
+    && ok "ritz1 compiles a file to IR ($ir definitions)" || bad "ritz1 compile: $ir"
 
 # hello: a package outside the image's tree, mounted read-only. The
 # entrypoint builds and tests it and writes /out. The mount must not change.
@@ -250,7 +250,7 @@ else
     grep '📦\|🔨 building' "$work/cold.log" | sed 's/^/     | /'
 fi
 read -r other_rc _ < <(cached_hello other \
-    'cp /rz/projects/ritz/ritz1/build/ritz1_selfhosted /tmp/r1 && printf x >> /tmp/r1 && RITZ1=/tmp/r1 exec rz-builder /src/projects/hello')
+    'cp /rz/projects/ritz/ritz1/build/ritz1 /tmp/r1 && printf x >> /tmp/r1 && RITZ1=/tmp/r1 exec rz-builder /src/projects/hello')
 other=$(cas_field other '(s["cas"]["compiled"] > 0, s["test"]["passed"])')
 # A store is a directory; each keeps a <store>.lock beside it (AGAST #4927),
 # and the old store's lock goes with it.
@@ -265,7 +265,7 @@ else
 fi
 # The changed compiler refuses the archives (their compiler_fp is the
 # image's) and compiles both packages from source; the binary is the same.
-other_pkgs=$(cas_field other '(s["packages"]["ritzlib"]["linked"], "packed by ritz1_selfhosted" in s["packages"]["ritzlib"].get("reason", ""), sorted(s["cas"]["by_package"]))')
+other_pkgs=$(cas_field other '(s["packages"]["ritzlib"]["linked"], "packed by ritz1" in s["packages"]["ritzlib"].get("reason", ""), sorted(s["cas"]["by_package"]))')
 same_other=$(cmp -s "$work/cold-out/bin/hello" "$work/other-out/bin/hello" && echo yes || echo no)
 if [[ $other_pkgs == "('source', True, ['ritzlib', 'ritzunit'])" && $same_other == yes ]]; then
     ok "packages: a changed compiler compiles ritzlib and ritzunit from source, and links the same hello"
@@ -302,7 +302,7 @@ bf_run() {  # <name> [RITZ1 of a changed compiler]: prints "<rc> <seconds>"
     local -a ep=() cmd=(/src/projects/buddhafinger)
     if [[ -n ${2:-} ]]; then
         ep=(--entrypoint bash)
-        cmd=(-c 'cp /rz/projects/ritz/ritz1/build/ritz1_selfhosted /tmp/r1 && printf x >> /tmp/r1 && RITZ1=/tmp/r1 exec rz-builder /src/projects/buddhafinger')
+        cmd=(-c 'cp /rz/projects/ritz/ritz1/build/ritz1 /tmp/r1 && printf x >> /tmp/r1 && RITZ1=/tmp/r1 exec rz-builder /src/projects/buddhafinger')
     fi
     local t0=$SECONDS
     docker run --rm --network=none --security-opt seccomp=unconfined \
@@ -381,7 +381,7 @@ ws_after=$(find "$work/ws" -type f -print0 | sort -z | xargs -0 sha256sum)
 ws_ritz1=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("ritz1_sha256"))' \
     "$work/ws-out/summary.json" 2>/dev/null || echo missing)
 if [[ $ws_rc -eq 0 && $ws_ritz1 == "$sha" && $ws_before == "$ws_after" ]]; then
-    ok "a mounted workspace (RZ_ROOT): $ws_pkg builds with the image's ritz1_selfhosted, mount unchanged"
+    ok "a mounted workspace (RZ_ROOT): $ws_pkg builds with the image's ritz1, mount unchanged"
 else
     bad "mounted workspace rc=$ws_rc ritz1=$ws_ritz1 (want $sha) mount-unchanged=$([[ $ws_before == "$ws_after" ]] && echo yes || echo no)"
     sed 's/^/     | /' "$work/ws-entry.log" | tail -30
@@ -395,10 +395,10 @@ set -e
 [[ $usage_rc -eq 2 ]] && ok "no package argument exits 2" \
     || bad "no package argument exited $usage_rc, want 2"
 
-if run ./rz0 build --all --compiler ritz1_selfhosted > "$work/all.log" 2>&1; then
-    ok "rz0 build --all under ritz1_selfhosted: $(grep -c '^PKG PASS' "$work/all.log") packages, every one the image ships"
+if run ./rz0 build --all --compiler ritz1 > "$work/all.log" 2>&1; then
+    ok "rz0 build --all under ritz1: $(grep -c '^PKG PASS' "$work/all.log") packages, every one the image ships"
 else
-    bad "rz0 build --all under ritz1_selfhosted"; grep -E 'PKG FAIL|✗' "$work/all.log" | sed 's/^/     | /'
+    bad "rz0 build --all under ritz1"; grep -E 'PKG FAIL|✗' "$work/all.log" | sed 's/^/     | /'
 fi
 
 # What must not ship.  test/ ships only where a manifest lists it as sources

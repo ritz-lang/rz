@@ -9,7 +9,7 @@ The refusals are ritz0's: `1e` and `1e+` (no digit after the exponent) are a
 lexer error at the byte where the digit should be; `1.e5` is no float (`1.`
 is no fraction), so it is `1 . e5`, a field of an integer, refused too.
 
-Every row runs on ritz0, ritz1 and ritz1_selfhosted.
+Every row runs on ritz0, ritz1_bootstrap and ritz1.
 """
 
 import pytest

@@ -22,7 +22,7 @@ import test_ritz1_for_header as for_header
 compile_with = for_header.compile_with
 run_with = for_header.run_with
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 # Element type -> (is a struct, setup of `a: [3]T` holding 10, 20, 30).
 WIDTHS = {

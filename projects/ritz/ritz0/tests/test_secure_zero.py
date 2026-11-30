@@ -5,7 +5,7 @@ deletes it (or LTO does, once the zeroing fn is inlined across modules).
 `secure_zero` (ritzlib/memory.ritz, LANGUAGE_SPEC §18.4) writes every byte
 with `volatile_store`, which the optimiser never removes.
 
-Each test runs on ritz0, ritz1 and ritz1_selfhosted:
+Each test runs on ritz0, ritz1_bootstrap and ritz1:
 
 * the zeroing fn emits volatile i8 and i64 stores;
 * after `clang -O2` the volatile stores are still in the fn that wipes a dead

@@ -8,7 +8,7 @@ crashed ritz0's emitter, and ritz1 lowered every one of them to IR that only
 llc refused.  The way in is a `match` on the integer.
 
 Each refusal row must give exactly one error, located at the `as` (`^`),
-in the same words on ritz0, ritz1 and ritz1_selfhosted.  `e as U` (enum to
+in the same words on ritz0, ritz1_bootstrap and ritz1.  `e as U` (enum to
 integer, LANGUAGE_SPEC §10.4) is unchanged: the controls still run.
 """
 

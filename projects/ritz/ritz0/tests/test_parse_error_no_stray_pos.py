@@ -7,7 +7,7 @@ though every failure the parser can produce has already been reported at a
 parse-time refusals counted in g_attr_errors).  The driver now prints its own
 line only for a failure nothing reported, and locates it.
 
-Pinned on ritz1 and ritz1_selfhosted (ritz0 never printed the line).
+Pinned on ritz1_bootstrap and ritz1 (ritz0 never printed the line).
 """
 
 import os
@@ -19,7 +19,7 @@ import pytest
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
-COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz1_bootstrap", "ritz1"]
 
 pytestmark = pytest.mark.integration
 

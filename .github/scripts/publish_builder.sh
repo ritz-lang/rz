@@ -11,7 +11,7 @@
 #
 # It finds the one local `rz-builder:*` image labelled
 # dev.ritz.rz.commit=<commit> (test.sh --keep leaves it), reads the
-# ritz1_selfhosted sha256 from its dev.ritz.ritz1-selfhosted.sha256 label, and
+# ritz1 sha256 from its dev.ritz.ritz1.sha256 label, and
 # pushes it as
 #
 #   refs/tags/<t>     <image>:<t'>  <image>:ritz1-<sha256[:12]>  <image>:<commit>
@@ -121,9 +121,9 @@ if [[ ${#found[@]} -ne 1 ]]; then
     exit 1
 fi
 src="${found[0]}"
-sha="$(docker image inspect "$src" --format '{{ index .Config.Labels "dev.ritz.ritz1-selfhosted.sha256" }}')"
+sha="$(docker image inspect "$src" --format '{{ index .Config.Labels "dev.ritz.ritz1.sha256" }}')"
 if [[ ! "$sha" =~ ^[0-9a-f]{64}$ ]]; then
-    echo "publish_builder: $src's ritz1_selfhosted sha256 label is '$sha'" >&2; exit 1
+    echo "publish_builder: $src's ritz1 sha256 label is '$sha'" >&2; exit 1
 fi
 
 case "$kind" in
@@ -145,7 +145,7 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
     {
         echo "### builder image ${commit:0:12} ($ref)"
         echo
-        echo "ritz1_selfhosted sha256 \`$sha\`"
+        echo "ritz1 sha256 \`$sha\`"
         echo
         [[ $dry -eq 1 ]] && echo "Tags (dry run, nothing pushed):" || echo "Pushed:"
         for t in "${tags[@]}"; do echo "- \`$t\`"; done

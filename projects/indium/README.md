@@ -29,7 +29,7 @@ Named after Indium, a soft malleable metal - the distribution that wraps around 
 
 `make -C projects/indium shell` boots Harland under OVMF to an `rzsh> ` prompt on your terminal. `make -C projects/indium shell-image` builds `projects/indium/build/uefi-shell.img` and creates `build/shell-storage.qcow2` if needed, without launching QEMU.
 
-Both build the kernel and every package with one compiler, printed once at the start (`=== indium: building with ritz1 ... ===`): ritz1 when `projects/ritz/ritz1/build/ritz1_bootstrap` is built (`make -C projects/ritz ritz1_bootstrap`; brought up to date before it builds anything), else ritz0. Override it with `COMPILER`, as in `make -C projects/indium shell-image COMPILER=ritz0`. Buddhafinger always builds with ritz1 (its `initramfs.pkgs` entry pins it). `ritz1_selfhosted` builds no image: it is the bootstrap's fixed-point check (AGAST #5039).
+Both build the kernel and every package with one compiler, printed once at the start (`=== indium: building with ritz1 ... ===`): ritz1 when `projects/ritz/ritz1/build/ritz1_bootstrap` is built (`make -C projects/ritz ritz1_bootstrap`; brought up to date before it builds anything), else ritz0. Override it with `COMPILER`, as in `make -C projects/indium shell-image COMPILER=ritz0`. Buddhafinger always builds with ritz1 (its `initramfs.pkgs` entry pins it). `ritz1` builds no image: it is the bootstrap's fixed-point check (AGAST #5039).
 
 At the prompt, try `ls /bin` and `cat /etc/motd`. To test Goliath persistence, run:
 
@@ -198,7 +198,7 @@ ritz1 compiler only (#4813), so its entry is
 
 `compiler=ritz1_bootstrap` builds the package with ritz1_bootstrap whatever
 `COMPILER` says, on this host like every other entry (AGAST #5039; until
-then the builder image's `ritz1_selfhosted`, through docker). The stager
+then the builder image's `ritz1`, through docker). The stager
 brings ritz1_bootstrap up to date first (`make -C projects/ritz
 ritz1_bootstrap`, a no-op when it is current), and the staged ELFs'
 manifests must name `ritz1_bootstrap`. `bin=` stages only the Harland

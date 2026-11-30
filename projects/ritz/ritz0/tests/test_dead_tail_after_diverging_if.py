@@ -6,7 +6,7 @@ the same block, a `return`, `break` or `continue`; an `if`/`else` (else-if
 chains and nested ifs included) or a `match` whose every arm diverges; or a
 `loop` (or `while` on the literal `true`) with no `break` that leaves it. The
 first such statement of a block is a located error, on ritz0, ritz1 and
-ritz1_selfhosted alike. It extends R13 (every match arm must be reachable) to
+ritz1 alike. It extends R13 (every match arm must be reachable) to
 statements; LANGUAGE_SPEC §6.1.
 
 Before the ruling (#2485) all three accepted these rows and never ran the dead

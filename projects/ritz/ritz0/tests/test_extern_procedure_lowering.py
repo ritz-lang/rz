@@ -134,7 +134,7 @@ def test_definition_alone_lowers_as_procedure(tmp_path, def_ret):
 
 
 @spellings
-@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
 def test_ritz1_extern_procedure_agrees_with_definition(
     tmp_path, compiler, def_ret, ext_ret
 ):

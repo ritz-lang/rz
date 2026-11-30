@@ -21,29 +21,30 @@ higher just wastes time.
 | Level | Command (run from `projects/ritz/`) | Time | Use when |
 |---|---|---|---|
 | **1. Quick** | `make -C ritz1 ritz1_bootstrap && python3 tools/run_regression_matrix.py --compiler ritz1_bootstrap --tests <pattern>` | 5–15 s | Inner-loop iteration on a single failing test |
-| **2. ritz1 full** | `make matrix` | 30–60 s | Pre-commit, no self-hosting concerns |
-| **3. Full matrix** | `make matrix-full` | 4–5 min | Pre-push, OR after touching anything that affects ritz1's own codegen |
+| **2. ritz1_bootstrap full** | `make matrix` | 30–60 s | Pre-commit, no self-hosting concerns |
+| **3. Full matrix** | `make matrix-full` | 4–5 min | Pre-push, OR after touching anything that affects ritz1_bootstrap's own codegen |
 | **4. Pristine** | `make -C ritz1 clean && make -C ritz1 bootstrap && python3 tools/run_regression_matrix.py` | ~5 min | Debugging "is this real or stale build?" — last resort |
 
 **Default cadence**: stay at level 1 until your change passes for the test you're
 working on. Run level 2 once before committing. Run level 3 once before pushing
-(or whenever you touch anything that shows up in `ritz1`'s own compiled output).
+(or whenever you touch anything that shows up in `ritz1_bootstrap`'s own compiled output).
 Level 4 is for genuine "I don't trust the build state" moments and should be
 rare.
 
 ### What each level checks
 
-- **Quick (level 1)** — Builds `ritz1` incrementally (only files whose source
-  changed), then runs a regex-filtered subset of the regression matrix against
-  `ritz1` only. Catches almost all regressions you'd care about during inner-loop
+- **Quick (level 1)** — Builds `ritz1_bootstrap` incrementally (only files whose
+  source changed), then runs a regex-filtered subset of the regression matrix
+  against `ritz1_bootstrap` only. Catches almost all regressions you'd care about during inner-loop
   work.
-- **ritz1 full (level 2)** — Same incremental `ritz1` build, then runs the full
-  matrix (every `[[test]]` fn in `ritz0/test/`) against `ritz1`. Skips selfhost. Catches anything the filtered
+- **ritz1_bootstrap full (level 2)** — Same incremental `ritz1_bootstrap`
+  build, then runs the full matrix (every `[[test]]` fn in `ritz0/test/`)
+  against `ritz1_bootstrap`. Skips selfhost. Catches anything the filtered
   level 1 would miss.
-- **Full matrix (level 3)** — Incremental `ritz1` rebuild **and** incremental
-  `ritz1_selfhosted` rebuild, then runs every test fn against all three compilers
-  (ritz0, ritz1, ritz1_selfhosted). Catches "ritz1 itself miscompiles its own
-  source" bugs.
+- **Full matrix (level 3)** — Incremental `ritz1_bootstrap` rebuild **and**
+  incremental `ritz1` rebuild, then runs every test fn against all three
+  compilers (ritz0, ritz1_bootstrap, ritz1). Catches "ritz1_bootstrap itself
+  miscompiles its own source" bugs.
 - **Pristine (level 4)** — `make clean` + full bootstrap + matrix. Only useful
   when the build itself is the suspect.
 
@@ -56,13 +57,13 @@ These are not suggestions:
 1. **Never `make clean` to "make sure it works."** Make's dependency tracking
    is correct. If incremental gives different results from clean, that is a
    Makefile bug to file and fix, not paper over.
-2. **Build `ritz1` with `make -C ritz1 ritz1_bootstrap`.** It is the only build path
+2. **Build `ritz1_bootstrap` with `make -C ritz1 ritz1_bootstrap`.** It is the only build path
    (`ritz1/compile.sh`, which recompiled every file each time, was deleted
    by AGAST #3912).
 3. **Don't bootstrap selfhost unless you actually need to.** Self-hosting takes
    3+ minutes (ritz1 compiling itself is ~5× slower per file than ritz0). If
-   your change can't possibly affect `ritz1`'s own compiled output (for
-   example, you're only adding a grammar rule that ritz1's source doesn't use),
+   your change can't possibly affect `ritz1_bootstrap`'s own compiled output (for
+   example, you're only adding a grammar rule that the compiler's source doesn't use),
    skip it.
 4. **Never hand-edit `ritz1/src/parser_gen.ritz`.** The grammar (in
    `grammars/ritz1.grammar`) is the source of truth. Edit the grammar, then
@@ -93,7 +94,7 @@ then compares, byte for byte:
 - the compiler build (`make ritz1-bootstrap`): ritz0's `.ll`, the objects
   clang made from them, and the linked `ritz1_bootstrap` / `ritz1*` binaries;
 - a freestanding Harland artifact (`./rz build projects/harland --compiler
-  ritz1_selfhosted`), whose objects come from rllvm and whose binary is
+  ritz1`), whose objects come from rllvm and whose binary is
   linked by rld: every kept `.ll` and `.o`, `harland.elf`, `BOOTX64.EFI`,
   `HWINV.EFI`.
 
@@ -152,7 +153,7 @@ load-bearing. There is deliberately no mechanism for exempting a whole file.
 A hand-copied snapshot from the green-matrix push, kept for its matrix rows
 only. **Don't update the compiler rows by hand: measure.** `bench/compile.sh`
 (see `bench/README.md`) times ritz1 from clean, the bootstrap, and cold and
-warm project builds under each of ritz0, ritz1 and ritz1_selfhosted, and
+warm project builds under each of ritz0, ritz1_bootstrap and ritz1, and
 records the git HEAD and compiler hashes the numbers belong to:
 
 ```sh
@@ -230,7 +231,7 @@ Don't `make clean`. After editing one source file (typically
 
 1. Recompile that file via ritz0 (~2 s)
 2. Recompile via ritz1 for selfhost (~12 s)
-3. Re-link both `ritz1` and `ritz1_selfhosted`
+3. Re-link both `ritz1_bootstrap` and `ritz1`
 
 Total: ~30 s. The matrix run then adds ~1 minute. Five-minute total per
 iteration, not fifty.
@@ -252,7 +253,7 @@ automatically when the `.grammar` is newer.)
 
 ### "I changed `ast_helpers.ritz` but selfhost still has old behavior"
 
-You're running an old `ritz1_selfhosted` binary. Either:
+You're running an old `ritz1` binary. Either:
 
 - Run level 3 (`make matrix-full`) — rebuilds selfhost incrementally, or
 - Manually: `make -C ritz1 bootstrap`
@@ -277,7 +278,7 @@ Historically (AGAST #1279) it meant ritz1's file-level fast path was serving
 every `<src>.ritz.sig` advertising IR from the binary that had just been
 replaced. Symptoms were spectacular and entirely fictional — an incremental
 `make matrix-full` failing with `PHI node entries do not match predecessors`
-on a tree whose emitter bug was already fixed, and a `ritz1_selfhosted 0/50`
+on a tree whose emitter bug was already fixed, and a `ritz1 0/50`
 "NUL-byte miscompilation" that never reproduced from clean. Both were the
 cache talking, not the compiler.
 
@@ -289,7 +290,7 @@ it matches the running binary. Since AGAST #1807 it also records
 imported module invalidates its importers, and sigs no longer live beside the
 source: each compiler keeps its own under
 `$RITZ_CACHE_DIR` (default `~/.cache/ritz`) `/<compiler>/<abs source path>.sig`,
-so ritz0, ritz1 and ritz1_selfhosted stop evicting each other. The binary's
+so ritz0, ritz1_bootstrap and ritz1 stop evicting each other. The binary's
 content hash is memoized beside them in `/<compiler>/exe-id/<dev>-<ino>`,
 keyed by its size, mtime and ctime (AGAST #4851), so ritz1 hashes itself once
 per build of ritz1 rather than on every run. A relink is a new inode, hence a
@@ -315,7 +316,7 @@ The matrix runner has flags for every level above:
 |---|---|
 | (no flags) | Run every `[[test]]` fn in every `ritz0/test/*.ritz` against all 3 compilers (~1 min at -j8) |
 | `--compiler ritz1_bootstrap` | Skip ritz0 and selfhost (~24 s) |
-| `--compiler ritz1_selfhosted` | Just selfhost (~33 s) |
+| `--compiler ritz1` | Just selfhost (~33 s) |
 | `--tests <regex>` | Filter test FILE names (every fn in a selected file runs) |
 | `--jobs N / -j N` | Parallel (file, compiler) cells; default min(8, nproc) |
 | `--rebuild` | `make -C ritz1 bootstrap` first (incremental — fast unless source changed) |

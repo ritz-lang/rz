@@ -42,7 +42,7 @@ RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 
 def _write(tmp_path, files):
@@ -379,7 +379,7 @@ def two_imported_pub_twins_are_refused(compiler, tmp_path):
 
 @_row
 def list_deps_renames_a_twin_without_llvmlite(compiler, tmp_path):
-    """The builder image's ritz1_selfhosted build resolves imports with
+    """The builder image's ritz1 build resolves imports with
     list_deps.py and has no llvmlite (#4959). A twin's rename hashes its
     file (file_digest), which must not import the llvmlite emitter: an
     importer of ritzlib.command that defines its own `Command` (Buddhafinger)

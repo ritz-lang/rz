@@ -15,7 +15,7 @@ suite that cannot fail is not a suite, and ritz1/test/ held 23 files with no
 [[test]] fn, built by nothing, until #1556.
 
 ritz0 builds the test binaries.  ritz1 compiling these same modules is
-covered by the bootstrap (ritz1 builds ritz1_selfhosted from them).
+covered by the bootstrap (ritz1_bootstrap builds ritz1 from them).
 
 Exit 0 only if at least one file ran and every file passed.
 """

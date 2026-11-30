@@ -4,12 +4,12 @@
     python3 projects/builder/stage_tree.py <checkout> <dest>
 
 <dest> becomes a workspace root that `./rz0 build|test <pkg> --compiler
-ritz1_selfhosted` runs in.  What goes in, and why, is the survey in
+ritz1` runs in.  What goes in, and why, is the survey in
 projects/builder/README.md; in short:
 
 - rz0, known-failures/*.toml (its build verdicts read them), and an rz.toml
   written from the checkout's (write_workspace);
-- the Python modules `rz0 build` and `rz0 test` import under ritz1_selfhosted,
+- the Python modules `rz0 build` and `rz0 test` import under ritz1,
   traced with an audit hook (README, "Python");
 - ritzlib and the runtime shims, without their tests;
 - every package another package names as a path dependency, plus ritzunit
@@ -17,7 +17,7 @@ projects/builder/README.md; in short:
   (nothing path-depends on the package itself; the entrypoint builds its
   ELF): its ritz.toml and its sources (.ritz, linker scripts, .s, .ll),
   no tests, docs or examples;
-- ritz1_selfhosted, at the path build_pipeline.RITZ1_SELFHOSTED_BIN names.
+- ritz1, at the path build_pipeline.RITZ1_SELFHOSTED_BIN names.
 
 Nothing else: no .git, no build caches, no ritz0 compiler back end (ritz0
 needs llvmlite, which the image does not carry).
@@ -36,7 +36,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 
 # rz0 and the modules it imports in-process or runs as a child, traced while
-# `rz0 build --all` and `rz0 test` ran under ritz1_selfhosted.  build_pipeline
+# `rz0 build --all` and `rz0 test` ran under ritz1.  build_pipeline
 # imports ritz0/module_interface for its interface hashes, and runs
 # ritz0/list_deps.py for the import graph, so ritz0's front end ships; its
 # back end (emitter_llvmlite and the rest) does not.
@@ -49,6 +49,7 @@ PYTHON_FILES = [
     "projects/ritz/build_testrun.py",
     "projects/ritz/cache.py",
     "projects/ritz/cas.py",
+    "projects/ritz/compiler_names.py",
     "projects/ritz/manifest.py",
     "projects/ritz/package_link.py",
     "projects/ritz/packages.py",
@@ -87,7 +88,7 @@ PYTHON_FILES = [
 # pass in the image and not only against a mounted checkout (AGAST #4867).
 DATA_FILES = ["projects/ritz/ritz.toml", "projects/ritz/ritz1/src/lexer_scan_gen.ritz"]
 
-SELFHOSTED = "projects/ritz/ritz1/build/ritz1_selfhosted"
+SELFHOSTED = "projects/ritz/ritz1/build/ritz1"
 
 # What a package's build reads: sources, linker scripts, assembly, IR shims.
 SOURCE_SUFFIXES = {".ritz", ".ld", ".s", ".S", ".ll"}

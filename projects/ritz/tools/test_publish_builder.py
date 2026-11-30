@@ -76,7 +76,7 @@ case "$1 $2" in
     while read -r tag c s; do
         if [[ "$tag" == "$want" ]]; then
             case "$*" in
-            *ritz1-selfhosted.sha256*) echo "$s" ;;
+            *ritz1.sha256*) echo "$s" ;;
             *rz.commit*) echo "$c" ;;
             *) echo "{}" ;;
             esac
@@ -266,7 +266,7 @@ def test_a_git_tag_that_would_overwrite_a_managed_tag_is_refused(tmp_path, git_t
 @pytest.mark.parametrize("images,why", [
     ([], "no rz-builder image"),
     ([LOCAL, f"rz-builder:other {COMMIT} {SHA}"], "2 rz-builder images"),
-    ([f"rz-builder:x {COMMIT} not-a-sha"], "ritz1_selfhosted sha256"),
+    ([f"rz-builder:x {COMMIT} not-a-sha"], "ritz1 sha256"),
 ], ids=["none", "two", "bad-label"])
 def test_publish_refuses_without_exactly_one_labelled_image(tmp_path, images, why):
     r, calls = _run(tmp_path, images, COMMIT, IMAGE, MAIN)

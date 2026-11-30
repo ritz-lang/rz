@@ -18,7 +18,7 @@ The rule (LANGUAGE_SPEC §17):
   `[[naked]]` with a located error rather than emit something wrong.
 * `[[inline]]` / `[[always_inline]]` / `[[noinline]]` reach each monomorph
   instance of a generic fn too (AGAST #1961); that test also runs on
-  ritz1_selfhosted.
+  ritz1.
 """
 
 import os
@@ -35,7 +35,7 @@ from ritz0_inproc import run_ritz0
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
-RITZ1_SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
+RITZ1_SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
 pytestmark = pytest.mark.integration
@@ -51,7 +51,7 @@ def _compile(compiler: str, tmp_path: Path, src: str, name: str = "t"):
     if compiler == "ritz0":
         proc = run_ritz0([str(path), "-o", str(ll)], cwd=tmp_path, env=env, timeout=300)
     else:
-        binary = RITZ1_SELFHOSTED_BIN if compiler == "ritz1_selfhosted" else RITZ1_BIN
+        binary = RITZ1_SELFHOSTED_BIN if compiler == "ritz1" else RITZ1_BIN
         proc = subprocess.run([str(binary), str(path), "-o", str(ll)], cwd=tmp_path,
                               env=env, capture_output=True, text=True, timeout=300)
     return proc, ll
@@ -70,7 +70,7 @@ def _run(compiler: str, tmp_path: Path, src: str, opt: str = "-O0") -> int:
     exe = tmp_path / f"t_{compiler}"
     link_cmd = ["clang", "--target=x86_64-unknown-linux-gnu", opt, str(ll), "-o", str(exe),
                 "-nostdlib", "-no-pie"]
-    if compiler in ("ritz1_bootstrap", "ritz1_selfhosted"):
+    if compiler in ("ritz1_bootstrap", "ritz1"):
         link_cmd.insert(1, str(RITZ_START))
     link = fast_link.clang(link_cmd, capture_output=True, text=True)
     assert link.returncode == 0, f"{compiler} IR did not link:\n{link.stderr[-2000:]}"
@@ -94,7 +94,7 @@ COMPILERS = ["ritz0", "ritz1_bootstrap"]
 def _need(compiler, request):
     if compiler == "ritz1_bootstrap":
         request.getfixturevalue("ritz1_bin")
-    elif compiler == "ritz1_selfhosted":
+    elif compiler == "ritz1":
         # Never skip (#1327): the gate builds both ritz1 binaries before pytest.
         assert RITZ1_SELFHOSTED_BIN.exists(), (
             f"{RITZ1_SELFHOSTED_BIN} missing; run `make -C ritz1 bootstrap`")
@@ -336,7 +336,7 @@ fn main() -> i32
 """
 
 
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1"])
 def test_inline_family_reaches_generic_instances(request, tmp_path, compiler):
     _need(compiler, request)
     ir = _ir(compiler, tmp_path, GENERIC_INLINE)
@@ -709,7 +709,7 @@ fn main() -> i32
 """
 
 
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1"])
 def test_naked_reaches_generic_instances(request, tmp_path, compiler):
     _need(compiler, request)
     ir = _ir(compiler, tmp_path, GENERIC_NAKED)
@@ -737,7 +737,7 @@ fn main() -> i32
 """
 
 
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1"])
 def test_generic_naked_body_must_be_asm(request, tmp_path, compiler):
     # The instance is judged as a naked fn, at the template's statement.
     _need(compiler, request)

@@ -17,7 +17,7 @@ THE FIX
 a compiler-made generic, `fn __heap<T>(v: T) -> *T` (malloc(sizeof(T)),
 store, return), so T comes from generic inference as `f(e)`'s would.
 
-Every row runs on ritz0, ritz1 and ritz1_selfhosted and reads the value back
+Every row runs on ritz0, ritz1_bootstrap and ritz1 and reads the value back
 through the pointer, so an allocation that merely compiles but stores the
 wrong width or the wrong value still fails.
 """
@@ -30,7 +30,7 @@ from test_table_rows import Run
 
 pytestmark = pytest.mark.integration
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 POINT = """\
 struct Point

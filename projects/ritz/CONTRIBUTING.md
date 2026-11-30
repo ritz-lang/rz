@@ -174,7 +174,7 @@ make test-05_cat
 ### Cross-Compiler Tests (Regression Matrix)
 
 Every `[[test]]` fn in `ritz0/test/*.ritz` runs under ritz0, ritz1 and
-ritz1_selfhosted in the gate. A program that must behave the same on every
+ritz1 in the gate. A program that must behave the same on every
 compiler goes there:
 
 ```bash
@@ -279,7 +279,7 @@ For significant changes, also run `make regression` (full 4-stage).
 The train gate runs the `train` tier: everything CI runs on a push to `main`,
 except ritz0's Tier-1 boot and the full ritz0 unit suite (ritz0 is the
 bootstrap and the oracle now, not the compiler that ships — the bootstrap job
-already boots harland built by ritz1 and ritz1_selfhosted, and the train gate
+already boots harland built by ritz1_bootstrap and ritz1, and the train gate
 still runs the ritz0 unit suite's likely-first pre-pass over the recently
 changed files).
 

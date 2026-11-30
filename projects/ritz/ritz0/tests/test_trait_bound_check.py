@@ -13,7 +13,7 @@ An unknown trait is an error at the bound, and at an impl's trait name
 TypeError on ritz0; before #3469 ritz1 couldn't parse `<T: A>` at all.
 A generic impl satisfying a bound is test_trait_bounds.ritz's run row.
 
-Every row runs on ritz0, ritz1 and ritz1_selfhosted, and all three must
+Every row runs on ritz0, ritz1_bootstrap and ritz1, and all three must
 report the same `line:col: message`.  One row per code path.
 """
 

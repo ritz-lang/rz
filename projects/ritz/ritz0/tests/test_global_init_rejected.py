@@ -6,7 +6,7 @@ initializer not supported", ...): a traceback, no file:line:col, for
 `var g: i32 = 1 + 2` or `var g: i32 = true`, both of which ritz1 refuses with a
 located error.
 
-Every case runs through ritz0, ritz1 and ritz1_selfhosted.  The message is
+Every case runs through ritz0, ritz1_bootstrap and ritz1.  The message is
 ritz1's, and all three locate it at the initializer, not at the global's
 declaration (AGAST #3043: ritz1 said column 1).  Accepted forms (`~0`, `-~2`) are run in test_ritz1_global_var_init.py.
 """
@@ -23,7 +23,7 @@ from ritz0_inproc import run_ritz0
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 _MAIN = "fn main() -> i32\n    0\n"
 _NON_CONST = "global 'g' has a non-constant initializer"
@@ -91,7 +91,7 @@ def test_ritz0_null_into_an_integer_global_is_a_located_error(request, tmp_path)
 
 
 # LARB R60 (§4.3): arithmetic and a float const are constant initialisers.
-# ritz0 lowered them since #3479; ritz1 and ritz1_selfhosted since #3480.
+# ritz0 lowered them since #3479; ritz1_bootstrap and ritz1 since #3480.
 # test_const_init_r60.py runs their values on every compiler.
 # name -> (source, line, column)
 _R60_FORMS = {

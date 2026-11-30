@@ -47,8 +47,8 @@
 #                                        build-all-ritz1
 #   projects/ritz/ritzlib/**             ritzlib ritzlib-ritz1 matrix
 #                                        build-all-ritz1 (ritzlib's tests
-#                                        also run under ritz1 and
-#                                        ritz1_selfhosted: #5242's
+#                                        also run under ritz1_bootstrap
+#                                        and ritz1: #5242's
 #                                        test_temp.ritz broke only there,
 #                                        #5284)
 #   projects/ritz/test/**                ritz-tests matrix
@@ -68,16 +68,16 @@
 #                                        the *_abi trees, tools, build.py and
 #                                        ritz.toml, so every harland path)
 #   projects/<pkg>/**                    ritz1-bootstrap pkg:<pkg>  (./rz
-#                                        build under ritz0, ritz1 and
-#                                        ritz1_selfhosted, then ./rz test
-#                                        under ritz0 and ritz1, #4917),
+#                                        build under ritz0, ritz1_bootstrap
+#                                        and ritz1, then ./rz test
+#                                        under ritz0 and ritz1_bootstrap, #4917),
 #                                        plus pkg:<pkg>/<sub> for a nested
 #                                        package (its own ritz.toml, not in
 #                                        rz.toml's [workspace.exclude])
 #     but a top-level package that       ritz1-bootstrap entry:<pkg>  (`make
 #     [workspace.exclude] names          -C projects/<pkg> test`, its
 #                                        dedicated entry: buddhafinger is
-#                                        ritz1_selfhosted only, #4813)
+#                                        ritz1 only, #4813)
 #   a projects/**/ritz.toml added        pkg:rz, as well as the package
 #     or removed (a workspace             rule above: `./rz test rz` holds
 #     member change)                      the deps-env corpus for every
@@ -147,7 +147,7 @@
 # `make ritz1-unit`, planned by nothing), and #4739 changed a package only
 # ritz1 refused (pkg: built it with ritz0 alone).  Hence ritz1-unit for
 # ritz1/**, pkg: under all three compilers, and build-all-ritz1 (`make
-# build-all-ritz1`: every package under ritz1 and ritz1_selfhosted, the
+# build-all-ritz1`: every package under ritz1_bootstrap and ritz1, the
 # gate's step) for a compiler or language change.  Measured on starbux
 # (2026-11-26; the ticket named omegalisk, this room ran on starbux), ritz1
 # already bootstrapped (~2 min cold): ritz1-unit ~5 s; build-all-ritz1
@@ -195,14 +195,14 @@ cmd_of() {
         # e1000e.ritz, which only ritz1 could not emit, and the train went
         # red at [Test every package with ritz1]).  A compiler whose
         # known-failures/ `build` entries excuse the package is skipped, as
-        # `rz build --all` excuses it; the ritz1 tests are skipped on a ritz1
-        # `build` or `parity` entry, as `rz test --all --compiler ritz1_bootstrap`
+        # `rz build --all` excuses it; the ritz1_bootstrap tests are skipped on a
+        # ritz1_bootstrap `build` or `parity` entry, as `rz test --all --compiler ritz1_bootstrap`
         # excuses them.  The plan's ritz1-bootstrap built the compilers first.
         # An excluded top-level package's own gate (#4813): pkg:'s
         # three-compiler build is the sweep its exclusion keeps it out of.
         entry:*)          echo "make -C projects/${1#entry:} test" ;;
         pkg:*)            local p="${1#pkg:}"
-                          echo "rc=0; for c in ritz0 ritz1_bootstrap ritz1_selfhosted; do if python3 projects/ritz/tools/known_failures.py list --gate build --compiler \$c | cut -f1 | grep -qxF '$p'; then echo \"$p: build under \$c excused by known-failures/\"; else ./rz build $p --compiler \$c || rc=1; fi; done; ./rz test $p || rc=1; if { python3 projects/ritz/tools/known_failures.py list --gate build --compiler ritz1_bootstrap; python3 projects/ritz/tools/known_failures.py list --gate parity --compiler ritz1_bootstrap; } | cut -f1 | grep -qxF '$p'; then echo \"$p: tests under ritz1 excused by known-failures/\"; else ./rz test $p --compiler ritz1_bootstrap || rc=1; fi; exit \$rc" ;;
+                          echo "rc=0; for c in ritz0 ritz1_bootstrap ritz1; do if python3 projects/ritz/tools/known_failures.py list --gate build --compiler \$c | cut -f1 | grep -qxF '$p'; then echo \"$p: build under \$c excused by known-failures/\"; else ./rz build $p --compiler \$c || rc=1; fi; done; ./rz test $p || rc=1; if { python3 projects/ritz/tools/known_failures.py list --gate build --compiler ritz1_bootstrap; python3 projects/ritz/tools/known_failures.py list --gate parity --compiler ritz1_bootstrap; } | cut -f1 | grep -qxF '$p'; then echo \"$p: tests under ritz1 excused by known-failures/\"; else ./rz test $p --compiler ritz1_bootstrap || rc=1; fi; exit \$rc" ;;
         skill:*)          local d=".claude/skills/${1#skill:}"
                           # A test that starts real units (test-*-systemd.sh)
                           # runs through room-unit.sh: rooms may not call
@@ -303,8 +303,8 @@ targets_of() {
 
 # The fixed order targets run and are quoted in: the ritz0-only targets,
 # cheap and broad first, then ritz1-bootstrap, then every target that runs
-# ritz1 or ritz1_selfhosted (AGAST #5000: with unit ahead of the bootstrap, a
-# fresh worktree failed ~6k ritz1_selfhosted rows on missing binaries and a
+# ritz1_bootstrap or ritz1 (AGAST #5000: with unit ahead of the bootstrap, a
+# fresh worktree failed ~6k ritz1 rows on missing binaries and a
 # reused one ran them on stale ones).  Ahead of the bootstrap: smoke builds
 # the ritz1 it uses itself, check-doc-examples, ritzlib, ritz-tests and
 # examples default to ritz0, harness-selftest stubs its binaries in a scratch

@@ -3,7 +3,7 @@
 §13.3-13.4, LARB ruling R1, Aaron's ruling on AGAST #2339).
 
 Mutation is written `@&x`, or a bare place into a `:&` parameter. Each refusal runs
-on ritz0, ritz1 and ritz1_selfhosted, and all three must report the same
+on ritz0, ritz1_bootstrap and ritz1, and all three must report the same
 `line:col: message`.
 
 `@x` of a `let`, or of a place behind an `@T`, keeps the more exact message #2338
@@ -187,7 +187,7 @@ ALLOWED = {
                                       "    var c = C { x: 3 }\n    on(@&c)\n", 3),
 }
 
-# Rows ritz1 and ritz1_selfhosted do not meet yet, each with its ticket.
+# Rows ritz1_bootstrap and ritz1 do not meet yet, each with its ticket.
 GAPS = {}
 # Rows ritz0 does not meet yet.
 RITZ0_GAPS = {}

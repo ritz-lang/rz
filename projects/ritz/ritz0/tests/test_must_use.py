@@ -220,7 +220,7 @@ def test_discard_before_if_expression_arm_value(request, tmp_path, compiler):
     _assert_located_error(compiler, tmp_path, IN_IF_EXPR_ARM, 10, 9, RULE)
 
 
-@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1"])
 @pytest.mark.parametrize("name", sorted(STMT_TAILS))
 def test_statement_tail_discards(request, tmp_path, compiler, name):
     # A statement match/if or a loop body has no value: its tail call is

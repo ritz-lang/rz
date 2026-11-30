@@ -32,8 +32,8 @@ EXIT_SETUP=3
 
 COMPILER="${1:-${COMPILER:-ritz0}}"
 case "$COMPILER" in
-    ritz0|ritz1_bootstrap|ritz1_selfhosted) ;;
-    *) echo "usage: $0 [ritz0|ritz1_bootstrap|ritz1_selfhosted] (got '$COMPILER')" >&2; exit 2 ;;
+    ritz0|ritz1_bootstrap|ritz1) ;;
+    *) echo "usage: $0 [ritz0|ritz1_bootstrap|ritz1] (got '$COMPILER')" >&2; exit 2 ;;
 esac
 PROFILE="${PROFILE:-debug}"
 OUT_DIR="$ROOT_DIR/out/$COMPILER/$PROFILE"

@@ -125,7 +125,7 @@ class TestKnownFailingConfig:
             "x": "AGAST #7: r1", "y": "AGAST #7: p1"}
         assert rz.known_failing_from_config("ritz1_bootstrap") == {"x": "AGAST #7: r1"}
         assert rz.known_failing_from_config("ritz0", kind="test") == {}
-        assert rz.known_failing_from_config("ritz1_selfhosted", kind="test") == {}
+        assert rz.known_failing_from_config("ritz1", kind="test") == {}
 
     def test_a_malformed_excuse_stops_rz(self, rz, tmp_path, monkeypatch, capsys):
         # No ticket: rz refuses rather than honouring it.

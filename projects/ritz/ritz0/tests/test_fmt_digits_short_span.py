@@ -9,7 +9,7 @@ widest result ends the program through `ritz_platform_fatal(.., 101)`, for any
 value, so an undersized buffer fails on its first call rather than on the first
 big number, and never writes past its end.
 
-Each case runs on ritz0, ritz1 and ritz1_selfhosted, linking the ritzlib
+Each case runs on ritz0, ritz1_bootstrap and ritz1, linking the ritzlib
 modules it imports (test_table_rows.ritzlib_build), as the HashMap missing-key
 test in test_struct_index.py does: a trap ends the binary, so it can't be a
 [[test]] in ritzlib/tests/test_fmt_digits.ritz.

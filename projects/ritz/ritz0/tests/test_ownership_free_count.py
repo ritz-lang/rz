@@ -12,7 +12,7 @@ Every program below uses one instrumented `Drop` type, `Tracked`, whose
 expected statuses come from the spec, not from what a compiler does today.
 
 The first gaps these programs exposed are closed: ritz0's by AGAST #2157,
-ritz1 / ritz1_selfhosted's by AGAST #2158 (ritz1/src/ownership.ritz). AGAST
+ritz1_bootstrap / ritz1's by AGAST #2158 (ritz1/src/ownership.ritz). AGAST
 #2161 added enum payloads, array and tuple elements, temporaries and moves
 inside loops, closed for ritz0; ritz1's by AGAST #2165, except tuple
 elements (#1526, ritz1's missing tuple literals: #2956 added tuple
@@ -68,8 +68,8 @@ RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 # Build product, not a tracked file — see test_ritz1_ptr_arith_chain.py.
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
-RITZ1S = ("ritz1_bootstrap", "ritz1_selfhosted")
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
+RITZ1S = ("ritz1_bootstrap", "ritz1")
 
 PRELUDE = """\
 trait Drop
@@ -273,7 +273,7 @@ fn make_mixed(a: i32) -> (Tracked, i32)
 # Tuple rows ritz1 still misses since it types every tuple (AGAST #3005): a
 # pointer or array element (#3024).  #3031's discarded tuple temporary has no
 # effect (LARB R64, AGAST #3491), so its rows bind the tuple instead.
-TUPLE_PTR_ELEM = {"ritz1_bootstrap": 3024, "ritz1_selfhosted": 3024}
+TUPLE_PTR_ELEM = {"ritz1_bootstrap": 3024, "ritz1": 3024}
 
 # name -> (program body, expected exit status, {compiler: gap ticket}).
 # Where a helper returns `DROPS * 10`, the tens digit is the count at that
@@ -3122,7 +3122,7 @@ fn f() -> i32
     GLOBAL = make_holder(1)
 """
 
-# ritz0 refuses it since #3366, ritz1 and ritz1_selfhosted since #3367.
+# ritz0 refuses it since #3366, ritz1_bootstrap and ritz1 since #3367.
 GLOBAL_GAP = {}
 
 GLOBAL_MOVE_OUT = {

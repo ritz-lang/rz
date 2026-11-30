@@ -187,7 +187,7 @@ pub fn main() -> i32
 """
 
 # AGAST #3398: an element whose field is itself a struct.  ritz1 and
-# ritz1_selfhosted wrote `[%P { i64 0 }, ...]`, which clang refuses; #3651
+# ritz1 wrote `[%P { i64 0 }, ...]`, which clang refuses; #3651
 # lowers the nested literal.  Read by field path and by a method on the inner
 # struct, a constant and a runtime index: 3 + 3 - 3, element 0 gives -1.
 NESTED_STRUCT_FIELD = """\
@@ -228,7 +228,7 @@ FORMS = {
 # LARB R48 (AGAST #3391): `@A[i]` of a const array is a shared `@T` into its
 # read-only data, and `@A` is `@[N]T`.  #3337 refused both; these were the
 # `addr_*` rows of CONST_PLACE_ERRORS.  ritz0 since #3391, ritz1 and
-# ritz1_selfhosted since #3392 (test_addr_of_const_array).  Each reads a
+# ritz1 since #3392 (test_addr_of_const_array).  Each reads a
 # different element or field, so the wrong slot, a copy's garbage or a null
 # base gives another code.
 ADDR_ELEM = """\
@@ -358,7 +358,7 @@ CONST_PLACE_ERRORS = {
     "mut_ref_receiver": ("PS[i].bump_ref()", 5, _BORROW.format("PS")),
 }
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 
 @pytest.mark.integration
@@ -387,11 +387,11 @@ def test_const_array_place_refused(request, compiler: str, name: str, tmp_path: 
     assert not ll.exists(), f"{compiler} wrote IR for {name}"
 
 
-# LARB R48 (AGAST #3392): ritz1 and ritz1_selfhosted read `@NS[i]`, `@KS[i]`,
+# LARB R48 (AGAST #3392): ritz1_bootstrap and ritz1 read `@NS[i]`, `@KS[i]`,
 # `@KS[i].len` and `@NS` from the const's global, as ritz0 does.  ritz1 refused
 # each (#3337) until R48.
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
 @pytest.mark.parametrize("name", sorted(ADDR_FORMS))
 def test_addr_of_const_array(request, compiler: str, name: str, tmp_path: Path) -> None:
     request.getfixturevalue("ritz1_bin")
@@ -446,9 +446,9 @@ def test_ritz1_const_array_index(name: str, ritz1_bin: Path, tmp_path: Path) -> 
     )
 
 
-# AGAST #3398: ritz1_selfhosted emitted the same unlinkable nested initializer,
+# AGAST #3398: ritz1 emitted the same unlinkable nested initializer,
 # so the nested form runs on it too.  The other FORMS are ritz1-only.
 @pytest.mark.integration
-def test_ritz1_selfhosted_nested_struct_field(ritz1_bin: Path, tmp_path: Path) -> None:
+def test_ritz1_nested_struct_field(ritz1_bin: Path, tmp_path: Path) -> None:
     name = "nested_struct_field"
-    assert _run("ritz1_selfhosted", tmp_path, name, FORMS[name]) == 3
+    assert _run("ritz1", tmp_path, name, FORMS[name]) == 3

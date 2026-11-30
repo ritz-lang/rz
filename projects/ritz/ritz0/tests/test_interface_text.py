@@ -289,7 +289,7 @@ class TestStore:
 # ritz1 reads it
 # ---------------------------------------------------------------------------
 
-@pytest.fixture(params=["ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.fixture(params=["ritz1_bootstrap", "ritz1"])
 def compiler(request, ritz1_bin, monkeypatch):
     """Both ritz1 binaries: the selfhosted one runs sha256 as ritz1 compiled it."""
     binary = RITZ1_BUILD / request.param

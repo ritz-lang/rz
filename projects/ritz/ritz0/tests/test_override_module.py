@@ -69,7 +69,7 @@ SPELLINGS = (
     "x86_64-pc-linux-gnu", "x86_64-unknown-windows-gnu", "x86_64-unknown-uefi")
 
 SHIMS = sorted((RITZ_ROOT / "runtime").glob("ritz_start*.ll"))
-RITZ1S = ("ritz1_bootstrap", "ritz1_selfhosted")
+RITZ1S = ("ritz1_bootstrap", "ritz1")
 
 
 def _normalize_triple_spells_triples_as_clang_does(triple):

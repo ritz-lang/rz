@@ -10,7 +10,7 @@ binding, a field or a temporary (`[make(); 2]`), and in a generic instance at a
 move-only `T`. `[r; 1]` moves `r` into the one element, and a copy type fills
 any count.
 
-Each row runs on ritz0, ritz1 and ritz1_selfhosted, and each that compiles
+Each row runs on ritz0, ritz1_bootstrap and ritz1, and each that compiles
 must return ritz0's result on all three (#2976).
 """
 

@@ -28,10 +28,10 @@ The rules, all enforced here at load time so no gate can honour a bad excuse:
     only shrinks; an excused unit that did not run is neither;
   * an unexcused failure always gates.
 And two gates have no name here, so nothing can excuse them: regression.sh's
-Stage 5 (ritz1 vs ritz1_selfhosted accept sets, compared with no list at all)
+Stage 5 (ritz1_bootstrap vs ritz1 accept sets, compared with no list at all)
 and a test-side excuse for `rz test --all` (a behavioural failure is never
-excusable; that sweep reads the `build` list, plus, under ritz1 or
-ritz1_selfhosted only, the `parity` list of packages ritz0 passes, #4591).
+excusable; that sweep reads the `build` list, plus, under ritz1_bootstrap or
+ritz1 only, the `parity` list of packages ritz0 passes, #4591).
 
 CLI, for shell callers (regression.sh) and humans:
   known_failures.py verdict --gate G --compiler C UNIT STATUS
@@ -55,10 +55,13 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from compiler_names import normalize as normalize_compiler  # noqa: E402
+
 WORKSPACE = Path(__file__).resolve().parents[3]
 DEFAULT_DIR = WORKSPACE / "known-failures"
 
-COMPILERS = ("ritz0", "ritz1_bootstrap", "ritz1_selfhosted")
+COMPILERS = ("ritz0", "ritz1_bootstrap", "ritz1")
 
 # gate -> (compilers an entry may name, what a unit is).  "any" means the
 # gate's sweep does not vary by compiler, so neither does its excuse.
@@ -71,7 +74,7 @@ GATES: dict[str, tuple[tuple[str, ...], str]] = {
     "matrix": (COMPILERS,
                ("`<file>` (excuses its build failures) or `<file>::<fn>` "
                 "(tools/run_regression_matrix.py)")),
-    # ritz1_bootstrap covers ritz1_selfhosted too, and a selfhosted-only entry is
+    # ritz1_bootstrap covers ritz1 too, and an ritz1-only entry is
     # refused: the shared list is safe only because Stage 5 compares the two
     # accept sets with no list at all (scripts/regression.sh).
     "regression": (("ritz0", "ritz1_bootstrap"),
@@ -79,14 +82,14 @@ GATES: dict[str, tuple[tuple[str, ...], str]] = {
                     "(scripts/regression.sh)")),
     "examples": (("ritz0",),
                  "a test file under examples/ (tools/example_tests.py)"),
-    "doc": (("ritz1_bootstrap", "ritz1_selfhosted"),
+    "doc": (("ritz1_bootstrap", "ritz1"),
             "`<DOC.md> <12-hex block digest>` (tools/check_doc_examples.py)"),
     # AGAST #4591: `rz test --all --compiler C` must match ritz0's sweep.  A
     # package that builds under C but whose tests fail only there is a
     # self-hosted compiler bug, excused here against its ticket, like the
     # matrix's per-fn ritz1 entries.  Never ritz0 or `any`: the reference
     # compiler's test sweep has no excuse (NEVER_EXCUSED["test"]).
-    "parity": (("ritz1_bootstrap", "ritz1_selfhosted"),
+    "parity": (("ritz1_bootstrap", "ritz1"),
                "an rz project id whose tests pass under ritz0 "
                "(`rz test --all --compiler ritz1_bootstrap`)"),
     # AGAST #4669: a ritz0-only test whose program ritz0 refuses and ritz1
@@ -98,7 +101,7 @@ GATES: dict[str, tuple[tuple[str, ...], str]] = {
 }
 
 NEVER_EXCUSED = {
-    "stage5": "Stage 5 compares ritz1 and ritz1_selfhosted with no list: two "
+    "stage5": "Stage 5 compares ritz1_bootstrap and ritz1 with no list: two "
               "compilers disagreeing is a self-hosting bug",
     "test": "a test failure is behavioural; `rz test --all` reads the build "
             "list for packages that cannot compile, and under a self-hosted "
@@ -208,9 +211,10 @@ def _list_compiler(gate: str, compiler: str) -> str:
         raise KnownFailuresError(f"unknown gate {gate!r}; one of {', '.join(GATES)}")
     if gate == "build" and compiler == "any":
         return "any"
+    compiler = normalize_compiler(compiler)
     if compiler not in COMPILERS:
         raise KnownFailuresError(f"unknown compiler {compiler!r}")
-    if gate == "regression" and compiler == "ritz1_selfhosted":
+    if gate == "regression" and compiler == "ritz1":
         return "ritz1_bootstrap"
     return compiler
 

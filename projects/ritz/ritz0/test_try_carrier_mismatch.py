@@ -3,7 +3,7 @@
 
 LANGUAGE_SPEC §14.2: the enclosing function must return the same carrier as
 the `?` operand — an `Option` for an `Option`, a `Result` for a `Result`.
-ritz0 refuses at the emitter. ritz1 and ritz1_selfhosted did not check:
+ritz0 refuses at the emitter. ritz1_bootstrap and ritz1 did not check:
 the early return lowered to `ret % %.N` (an empty type name), clang rejected
 the IR, and the compiler still exited 0 — so check_doc_examples counted the
 program as COMPILED and the §14.2 expect-error block was a known failure.
@@ -25,7 +25,7 @@ pytestmark = pytest.mark.integration
 RITZ_ROOT = Path(__file__).resolve().parent.parent
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
-COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz1_bootstrap", "ritz1"]
 
 OPT_PRELUDE = """\
 import ritzlib.option

@@ -16,7 +16,7 @@ os/env reads that first, with /proc/self/environ as the fallback:
 The rows, each able to fail on its own:
 
   - build.py packages that drop dumpable, then env_get("PATH"): ritz0,
-    ritz1 and ritz1_selfhosted, and ritz0 with a Span main (the adapter);
+    ritz1_bootstrap and ritz1, and ritz0 with a Span main (the adapter);
   - single-file programs that read `__ritz_envp` directly: ritz0's inline
     `_start` per main shape, and ritz1 linked with each Linux shim;
   - every runtime/*.ll, Harland's included (they can't run here), stores it.
@@ -122,7 +122,7 @@ def _build_pkg(compiler: str, tmp_path: Path, name: str, program: str) -> Path:
         ("ritz0", 0),
         ("ritz0", 2),
         ("ritz1_bootstrap", 0),
-        ("ritz1_selfhosted", 0),
+        ("ritz1", 0),
     ],
 )
 def test_env_get_after_dropping_dumpable(request, tmp_path, compiler, arity):

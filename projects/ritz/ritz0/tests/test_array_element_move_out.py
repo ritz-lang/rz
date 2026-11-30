@@ -11,7 +11,7 @@ by ritz0 (move_checker.py) and ritz1 (ownership.ritz), as Rust's E0508 is. A
 copy element, a copy field of a move-only one, a borrow of one, a method that
 lends it and a match on one still read it, and compile.
 
-Each row runs on ritz0, ritz1 and ritz1_selfhosted.
+Each row runs on ritz0, ritz1_bootstrap and ritz1.
 """
 
 import re

@@ -3,7 +3,7 @@
 The parsers spell `x op= v` as `x = x op v`, so a call inside `x` ran twice,
 once for the read and once for the store:
 
-    h(@a)[1] += 7           # called h twice on ritz0, ritz1, ritz1_selfhosted
+    h(@a)[1] += 7           # called h twice on ritz0, ritz1_bootstrap, ritz1
 
 The C-like rule: the place's operands are evaluated once, then the element is
 read, modified and written.  Every program returns `calls * K + miss`, where

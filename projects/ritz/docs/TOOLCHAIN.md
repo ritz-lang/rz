@@ -160,7 +160,7 @@ the **bootstrap** stage:
                                    their ldd closure
 
 (`export` takes the smaller runtime tree instead: `/rz`, with
-`ritz1_selfhosted` and the staged sources, plus the same `/toolchain`.)
+`ritz1` and the staged sources, plus the same `/toolchain`.)
 
 `projects/ritz/tools/toolchain_tarball.py` packs those two trees
 deterministically (sorted, uid/gid 0, mtime 0, gzip mtime 0) into
@@ -189,7 +189,7 @@ python3 projects/ritz/tools/toolchain_tarball.py export-build \
 ```
 
 (`export`, from the `runtime` image's `/rz` and `/toolchain`, ships only
-`ritz1_selfhosted`; a gate that needs just the compiler binary may still
+`ritz1`; a gate that needs just the compiler binary may still
 use it.)  Both write the tarball and its descriptor, and both record
 `"fixed_point": true` in the descriptor: the bootstrap stage ran
 `check_fixed_point.sh`, so a build that fetched this artifact need not run
@@ -228,17 +228,17 @@ swapped artifact never reaches a build. The cache is
 `$RZ_TOOLCHAIN_CACHE`, else `$XDG_CACHE_HOME/rz-toolchain`, else
 `~/.cache/rz-toolchain`.
 
-`build-os` installs the tarball's `ritz1_selfhosted` (and `ritz1`, when the
+`build-os` installs the tarball's `ritz1` (and `ritz1_bootstrap`, when the
 tarball carries it) at the checkout's `projects/ritz/ritz1/build/` (the
 paths `build_pipeline.py` resolves compilers from), puts the tarball's
 native tools first on `PATH` and its libraries on `LD_LIBRARY_PATH`, and
 sets the image's `RITZ_*` names for whatever its `/rz` carries
 (`RITZ_PACKAGES`, `RITZ_RLLVM`, `RITZ_RAZM`, `RITZ_RLD`; the same values the
 Dockerfile's runtime stage sets). It then runs
-`projects/indium/tools/build_os.sh ritz1_selfhosted`, and sets
+`projects/indium/tools/build_os.sh ritz1`, and sets
 `RITZ1_MAKE=true` so an initramfs entry pinned to `ritz1` uses the seeded
 binary instead of `make` rebuilding it from the host's toolchain. The same
 toolchain bytes as the image therefore write `out/<compiler>/<profile>/`
 and its MANIFEST with no container runtime (B2's hand-off, #5070). Today's
-runtime image ships only `ritz1_selfhosted`; B1 (#5069) makes that the
+runtime image ships only `ritz1`; B1 (#5069) makes that the
 compiler every gate builds with.

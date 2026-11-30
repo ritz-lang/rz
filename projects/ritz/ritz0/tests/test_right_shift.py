@@ -8,10 +8,10 @@ that was not a plain name or call, so `(h ^ x) >> 33` on a u64 sign-filled. Each
 was right where the other was wrong, which is why neither column of the table
 below could be copied from a compiler: every expected value comes from `_shr`.
 
-Const folding runs the host compiler's own `>>`, so ritz1 and ritz1_selfhosted
+Const folding runs the host compiler's own `>>`, so ritz1_bootstrap and ritz1
 folded the same source differently. `narrowing.ritz` bounds `<<` with a signed
 `>>` too, and that made them disagree on which programs compile. The tables go
-through ritz0, ritz1 and ritz1_selfhosted, so they pin that as well.
+through ritz0, ritz1_bootstrap and ritz1, so they pin that as well.
 
 A declared slot's type stops at `>>` (#2360). ritz0 used to retype a literal
 inside the left operand from the slot, so `let r: u8 = (a << 4) >> 4` shifted 8
@@ -35,7 +35,7 @@ RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 TYPES = [("i8", 8, True), ("i16", 16, True), ("i32", 32, True), ("i64", 64, True),
          ("u8", 8, False), ("u16", 16, False), ("u32", 32, False), ("u64", 64, False)]
 
@@ -290,8 +290,8 @@ EXACT = {
                           + _main("D as i32"), 15),
     "fold_u64_cast": ("const D: i64 = ((0 - 8) as u64 >> 60) as i64\n" + _main("D as i32"), 15),
 
-    # narrowing.ritz's bound on `<<` is itself a signed `>>`: built by ritz1 it
-    # was a huge positive number, so ritz1_selfhosted rejected this and ritz1 did not.
+    # narrowing.ritz's bound on `<<` is itself a signed `>>`: built by ritz1_bootstrap it
+    # was a huge positive number, so ritz1_bootstrap rejected this and ritz1 did not.
     "narrow_bound": (_main("let x: i8 = (0 - 8) << 2\nif x == -32\n    return 0\n1"), 0),
 }
 

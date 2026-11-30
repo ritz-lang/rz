@@ -49,7 +49,7 @@ DEVBOX_INITRAMFS = \
 # COMPILER=ritz0` overrides it. Every build gets it as `--compiler`: the
 # kernel (harland's `kernel` target), indium's userspace and each
 # initramfs.pkgs entry (the stager's COMPILER). A compiler= entry keeps its
-# own (Buddhafinger: ritz1_bootstrap). ritz1_selfhosted builds no image: it
+# own (Buddhafinger: ritz1_bootstrap). ritz1 builds no image: it
 # is the bootstrap's stage-2 == stage-3 check and CI's sweeps.
 RITZ1_BIN ?= ../ritz/ritz1/build/ritz1_bootstrap
 COMPILER ?= $(if $(wildcard $(RITZ1_BIN)),ritz1_bootstrap,ritz0)

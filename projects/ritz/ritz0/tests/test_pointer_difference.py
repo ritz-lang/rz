@@ -6,7 +6,7 @@
 
 ritz0 lowered `p - s` on two pointers to `sub i8* %p, %s`, which clang
 rejects (`invalid operand type for instruction`); #2597 was the same on two
-`*E` struct pointers (`sub %struct.E*`).  ritz1 and ritz1_selfhosted gave
+`*E` struct pointers (`sub %struct.E*`).  ritz1_bootstrap and ritz1 gave
 the distance.
 
 LANGUAGE_SPEC §7.1 "Pointer difference": `q - p` on two pointers to the same

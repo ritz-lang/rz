@@ -8,7 +8,7 @@ ritz0 and compiled on ritz1.
 Conditions and `and`/`or`/`not` take bool. Bitwise operators take integers on both
 sides. `==`/`!=` need both sides the same kind. bool converts to nothing implicitly
 and nothing converts to it: `b as i32` is 0 or 1, and `x as bool` is gone. Every
-table here goes through ritz0, ritz1 and ritz1_selfhosted, which must give the
+table here goes through ritz0, ritz1_bootstrap and ritz1, which must give the
 same located error.
 
 The accepted half is load-bearing: it is run, not only compiled, so rejecting
@@ -43,7 +43,7 @@ RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
 
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 _MAIN = "fn main() -> i32\n    0\n"
 _WRITE_NE0 = "`x != 0`"
@@ -532,7 +532,7 @@ def test_a_bool_global_is_one_byte(request, tmp_path, compiler):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1_selfhosted"])
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
 def test_a_condition_ritz1_cannot_type_is_an_error(request, tmp_path, compiler):
     """#1364's "stay silent when unsure" doesn't transfer to a condition."""
     proc, ll = _compile(request, compiler, tmp_path, _fn("", "if pass\n    return 1\n0"))

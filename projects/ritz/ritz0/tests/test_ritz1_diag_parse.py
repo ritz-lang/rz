@@ -22,7 +22,7 @@ or helper, so reverting any one port fails its row alone:
     must_use  sema         sema_error_at
     call      call_check   cc_report
 
-Rows run through ritz1 and ritz1_selfhosted.
+Rows run through ritz1_bootstrap and ritz1.
 """
 
 import os
@@ -37,7 +37,7 @@ from parser import ATTRS
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
 
-COMPILERS = ["ritz1_bootstrap", "ritz1_selfhosted"]
+COMPILERS = ["ritz1_bootstrap", "ritz1"]
 
 # name -> (source, the frozen message after `unit.ritz:L:C: error: `)
 CASES = {

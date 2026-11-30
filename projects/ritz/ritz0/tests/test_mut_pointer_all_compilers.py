@@ -1,6 +1,6 @@
 """AGAST #3930: `*mut T` (LANGUAGE_SPEC §5), the same on all three compilers.
 
-ritz1 and ritz1_selfhosted refused `fn raw(p: *mut i32)` with
+ritz1_bootstrap and ritz1 refused `fn raw(p: *mut i32)` with
 `unexpected 'mut'`; ritz0 compiled it.  ritz0 parses `*mut T` as a PtrType with
 `mutable=True`, and nothing but generic type-argument identity reads that flag:
 a `*mut T` and a `*T` pass for each other in a `let`, an argument, a return

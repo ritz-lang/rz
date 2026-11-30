@@ -33,10 +33,10 @@ anything is written (`toolchain_tarball.verify`).  With no source
 configured the exit is 3 (SETUP: the host is not told where the artifact
 is), matching the toolchain-binary-missing convention.
 
-`build-os` seeds the checkout's `projects/ritz/ritz1/build/ritz1_selfhosted`
+`build-os` seeds the checkout's `projects/ritz/ritz1/build/ritz1`
 with the tarball's binary -- `build_pipeline` resolves the compiler from
 that fixed path -- then runs `projects/indium/tools/build_os.sh
-ritz1_selfhosted` with the tarball's native tools first on `PATH` (and its
+ritz1` with the tarball's native tools first on `PATH` (and its
 libraries on `LD_LIBRARY_PATH`).  That is the gate's half of B2: the same
 toolchain bytes as the image write `out/<compiler>/<profile>/` and its
 MANIFEST, without a container runtime.  `--dry-run` prints the environment
@@ -60,10 +60,10 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 import toolchain_tarball as tt  # noqa: E402
 
-SELFHOSTED = "ritz1_selfhosted"
+SELFHOSTED = "ritz1"
 # The tarball's /rz ships the image's compilers at these paths; seeding the
 # checkout with them is what makes build_pipeline run the published bytes.
-COMPILERS = ("ritz1_selfhosted", "ritz1_bootstrap")
+COMPILERS = ("ritz1", "ritz1_bootstrap")
 BUILD_REL = Path("projects/ritz/ritz1/build")
 SELFHOSTED_REL = BUILD_REL / SELFHOSTED
 OS_BUILD = Path("projects/indium/tools/build_os.sh")
@@ -343,7 +343,7 @@ def seed_compiler(root: Path, checkout: Path, name: str = SELFHOSTED) -> Path:
 def seed_compilers(root: Path, checkout: Path) -> list[Path]:
     """Seed every compiler the tarball ships (at least the self-hosted one).
 
-    The runtime image ships `ritz1_selfhosted`; a tarball that also carries
+    The runtime image ships `ritz1`; a tarball that also carries
     the stage-1 `ritz1_bootstrap` seeds that too, so an initramfs entry still
     pinned to ritz1_bootstrap builds from the published bytes instead of
     reaching for make.

@@ -16,7 +16,7 @@ THE FIX
 sbk_receiver names a global array's element struct, as it already did for a
 const array.
 
-Every row runs on ritz0, ritz1 and ritz1_selfhosted, over a global and a local
+Every row runs on ritz0, ritz1_bootstrap and ritz1, over a global and a local
 array (of a struct, and of bool: #3977, folded in), and reads the element both
 ways (a true and a false one), so a check that passes but lowers the wrong
 value still fails.

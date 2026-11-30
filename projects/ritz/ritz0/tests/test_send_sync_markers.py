@@ -7,7 +7,7 @@ already; every other type must say so itself, because Ritz has no `unsafe`
 for the compiler to verify an inferred claim against.  `Rc<T>` and `Weak<T>`
 deliberately do not opt in, so a program cannot move one to another thread.
 
-Each refusing row runs on ritz0, ritz1 and ritz1_selfhosted and all three
+Each refusing row runs on ritz0, ritz1 and ritz1 and all three
 must report the same `line:col: message`.  The type argument is written out
 (`transfer<Rc<i64>>`) because ritz1 does not infer `T` from a generic
 struct argument; the bound is what this file is about.
