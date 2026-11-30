@@ -14,7 +14,7 @@
 # never a stack overflow.
 
 import ritzlib.bigint { BigInt, bigint_from_radix }
-import ritzlib.float { format_f64, parse_f64 }
+import ritzlib.float { Decimal, FloatValue, decompose, parse_f64 }
 import ritzlib.gvec { Vec, vec_new, vec_with_cap }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -427,7 +427,75 @@ fn decode_string(raw: StrView) -> Option<DecodedText>
         return None
     Some(DecodedText { text: out, bytes: is_bytes })
 
+# How Python spells a float: `repr(1.0)` is `1.0`, but the imaginary part of
+# `repr(1j)` drops the `.0`.
+enum FloatSpelling
+    Real
+    Imaginary
+
+# Python's repr switches to scientific notation when the decimal point would
+# sit this far right of the first digit, or this far left of it.
+const REPR_FIXED_MAX_POINT: i64 = 16
+const REPR_FIXED_MIN_POINT: i64 = -3
+
+fn append_zeros(out: @&String, n: i64)
+    for _ in 0..n
+        put_char(out, '0')
+
+fn append_digits(out: @&String, d: @Decimal, from: i64, to: i64)
+    for i in from..to
+        put_char(out, '0' + d.digits[i])
+
+# Append Python's `repr` of a non-negative `v`: the shortest round-trip digits,
+# fixed between 1e-4 and 1e16, else `d.ddde+XX`.
+fn append_float_repr(out: @&String, v: f64, spelling: FloatSpelling)
+    match decompose(v)
+        Infinite(_) => put_text(out, "inf")
+        NaN => put_text(out, "nan")
+        Finite(d) =>
+            if d.count == 0
+                match spelling
+                    Real => put_text(out, "0.0")
+                    Imaginary => put_char(out, '0')
+                return
+            let point: i64 = d.exponent + 1
+            if point > REPR_FIXED_MAX_POINT or point < REPR_FIXED_MIN_POINT
+                append_digits(out, @d, 0, 1)
+                if d.count > 1
+                    put_char(out, '.')
+                    append_digits(out, @d, 1, d.count)
+                put_char(out, 'e')
+                var magnitude: i64 = d.exponent
+                if magnitude < 0
+                    put_char(out, '-')
+                    magnitude = 0 - magnitude
+                else
+                    put_char(out, '+')
+                if magnitude < 10
+                    put_char(out, '0')
+                put_int(out, magnitude)
+            else if point <= 0
+                put_text(out, "0.")
+                append_zeros(out, 0 - point)
+                append_digits(out, @d, 0, d.count)
+            else if point >= d.count
+                append_digits(out, @d, 0, d.count)
+                append_zeros(out, point - d.count)
+                match spelling
+                    Real => put_text(out, ".0")
+                    Imaginary => pass
+            else
+                append_digits(out, @d, 0, point)
+                put_char(out, '.')
+                append_digits(out, @d, point, d.count)
+
+# True for a decimal literal with a fraction or exponent. A radix literal's
+# digits may include `e` (`0x1E`), so a `0x`/`0o`/`0b` prefix is never one.
 fn is_float_text(text: StrView) -> bool
+    if text.len > 1 and text.get(0) == '0'
+        let marker: u8 = ascii_lower(text.get(1))
+        if marker == 'x' or marker == 'o' or marker == 'b'
+            return false
     for b in text
         if b == '.' or b == 'e' or b == 'E'
             return true
@@ -451,36 +519,34 @@ impl Parser
                 body = body.take(body.len - 1)
         if body.len == 0
             return None
-        let float_text: bool = is_float_text(body)
-        var numeric: String = string_new()
-        if float_text
+        if imaginary or is_float_text(body)
             let value: f64 = match parse_f64(body)
                 Ok(v) => v
                 Err(_) => return None
-            numeric = format_f64(value)
-        else
-            var radix: i64 = 10
-            var digits: StrView = body
-            if body.len > 2 and body.get(0) == '0'
-                let marker: u8 = ascii_lower(body.get(1))
-                if marker == 'x'
-                    radix = 16
-                    digits = body.skip(2)
-                else if marker == 'o'
-                    radix = 8
-                    digits = body.skip(2)
-                else if marker == 'b'
-                    radix = 2
-                    digits = body.skip(2)
-            let number: BigInt = match bigint_from_radix(digits, radix)
-                Ok(n) => n
-                Err(_) => return None
-            numeric = number.to_decimal()
-        if imaginary
-            numeric.push('j')
-            return Some(Literal.Imag(self.intern(numeric.as_view())))
-        if float_text
-            return Some(Literal.Float(self.intern(numeric.as_view())))
+            var repr: String = string_new()
+            if imaginary
+                append_float_repr(@&repr, value, FloatSpelling.Imaginary)
+                repr.push('j')
+                return Some(Literal.Imag(self.intern(repr.as_view())))
+            append_float_repr(@&repr, value, FloatSpelling.Real)
+            return Some(Literal.Float(self.intern(repr.as_view())))
+        var radix: i64 = 10
+        var digits: StrView = body
+        if body.len > 2 and body.get(0) == '0'
+            let marker: u8 = ascii_lower(body.get(1))
+            if marker == 'x'
+                radix = 16
+                digits = body.skip(2)
+            else if marker == 'o'
+                radix = 8
+                digits = body.skip(2)
+            else if marker == 'b'
+                radix = 2
+                digits = body.skip(2)
+        let number: BigInt = match bigint_from_radix(digits, radix)
+            Ok(n) => n
+            Err(_) => return None
+        let numeric: String = number.to_decimal()
         Some(Literal.Int(self.intern(numeric.as_view())))
 
 # ============================================================================
@@ -2550,9 +2616,15 @@ impl Parser
 
     fn parse_del(self: @&Parser) -> Result<NodeId, ParseError>
         self.expect_name("del")?
-        let expression: NodeId = self.parse_testlist_star()?
-        let target: NodeId = self.as_target(expression, ExprCtx.Del)?
-        Ok(self.add(Node.Delete { targets: self.seq_one(target) }))
+        var targets: Vec<NodeId> = vec_new<NodeId>()
+        loop
+            let expression: NodeId = self.parse_bit_or()?
+            targets.push(self.as_target(expression, ExprCtx.Del)?)
+            if not self.eat_op(",")
+                break
+            if self.at_statement_end()
+                break
+        Ok(self.add(Node.Delete { targets: self.ast.seq(@targets) }))
 
     fn parse_assert(self: @&Parser) -> Result<NodeId, ParseError>
         self.expect_name("assert")?
@@ -2589,6 +2661,8 @@ impl Parser
             _ => false
 
     fn parse_expression_statement(self: @&Parser) -> Result<NodeId, ParseError>
+        # `(x): int` annotates a parenthesized name, which is not `simple`.
+        let parenthesized: bool = self.is_op("(")
         let first: NodeId = self.parse_testlist_star()?
         if self.is_op(":")
             self.advance()
@@ -2602,7 +2676,7 @@ impl Parser
                 target: target,
                 annotation: annotation,
                 value: value,
-                simple: self.is_name_form(first)
+                simple: not parenthesized and self.is_name_form(first)
             }))
         let aug: Option<BinaryOp> = self.aug_operator()
         match aug
