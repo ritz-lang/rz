@@ -677,7 +677,7 @@ A second bind of a port that is already live fails inside the service with `Errn
 
 ## Rollout
 
-The performance gate in `RING1_DRIVER.md` Rollout measures this service against the in-kernel stack before it builds further. `projects/harland/tools/net_latency.sh` runs it. It is local only and is not a CI step. Each run records its own date, host, and accelerator.
+The performance gate in `RING1_DRIVER.md` Rollout measures this service against the in-kernel stack before it builds further. `projects/harland/tools/net_latency.sh` runs it (`make -C projects/harland net-latency`; the script's header lists the knobs). It is local only and is not a CI step. Each run records its own date, host, and accelerator.
 
 ### 2026-11-27: ICMP echo (AGAST #4768)
 
@@ -856,6 +856,141 @@ Round 3's in-kernel and netd-udp rows and round 5's ring rows were taken while t
 - **The adaptive default is not faster at 10 ms between echoes.** Each echo finds netd parked: the 75 µs window ended long before. So the default pays a wake-up of its own halted vCPU, at the same 1.31 parks per echo as the merged netd and a higher median (457–693 µs against 387–402). On this host waking a halted vCPU costs more than the BSP switching to netd. Polling pays off when frames come closer together than the window, as in a burst or a busy link. Spinning removes the wake-up entirely, at the price of a host core. That is why it stays opt-in.
 - **The BSP loses its page-table switches.** kernel-ring and netd-udp go from 4.01–4.07 CR3 loads per round trip to 0.00–0.01: netd's address space is never loaded on the BSP, and pid 1 and udp-echo no longer alternate with it there.
 - **netd-udp makes two more syscalls per echo when polling** (6.35 against 4.35). A poll pass posts the app's DATA/SPACE notify at once as a `ShmNotify`, rather than in the park's `DrvNotifyWait`: the app must not wait out the idle window. Those syscalls are `SYS_LOCAL` on netd's CPU. Switches fall anyway (2.03 per echo spinning, against 4.36), because netd's own switch pair is gone.
+
+### 2026-11-30: every lever on a quiet KVM host (AGAST #5293)
+
+**Setup.** The #4768 harness, with only its new `CPU` parameter, on skronk-2,
+2026-11-30T11:17Z to 11:34Z. skronk-2 has 48 CPUs (Intel Xeon 6975P-C) and
+runs QEMU 10.2.1 with `/dev/kvm` and the guest accelerator `kvm`. The host is
+itself a KVM guest and `kvm_intel` has nested virtualization enabled
+(`nested=Y`), so the guest here runs under nested KVM, like huburght's. The
+original host (huburght, WSL2) is not reachable from the room, so the
+in-kernel baseline was rerun on skronk-2 too; compare rows inside this entry,
+not against the earlier hosts. The configuration is #4768's: q35 with the
+split irqchip, `-cpu Haswell-v1 -m 2G`, a modern virtio-net
+(`rx_queue_size=1024`), `intel-iommu` and `iommu_platform=on` on the ring
+boot, the hub with slirp and the wire, and 20 warm-up and 200 timed echoes
+10 ms apart, plus the UDP window on `/bin/udp-echo` port 7. The host's load
+average was 5–16 from other rooms (mostly 9–15); the round values below are
+listed in order so the spread shows it. Every echo and every datagram came
+back in every round.
+
+The runs are `make -C projects/harland net-latency`, or the script directly.
+`SMP=1` is the merged netd on the BSP, parking after every pass: #4876's
+loop, the baseline. `SMP=4` is netd pinned to cpu 3, polling for 75 µs before
+it parks (the default). `SMP=4 SPIN=1` adds `\harland\netd-spin`, so netd
+never parks. `BURST=64` is the batching figure: 64 warm-up echoes, then 20
+groups of 64 back to back, on netd only. This CPU model exposes PCID and the
+kernel logs `[vmm] PCID on` on every boot, so these are the first latency
+rows with #4878's tagged TLB; `CPU='Haswell-v1,-pcid,-invpcid'` reruns the
+same configuration on the plain-CR3 path (the kernel logs `[vmm] PCID off`).
+#4878 landed on 2026-11-30 00:46Z, after the 2026-11-29 dedicated-core
+entry, so that entry ran the plain-CR3 path. Rounds: three of `SMP=1`;
+five of `SMP=4`, two then three interleaved against five `SMP=4` PCID-off
+rounds; one of `SPIN=1`; two of `BURST=64`; and a second interleaved A/B of
+three `SMP=1` PCID pairs.
+
+**Results.** In µs. "Slow" counts round trips over 10 ms out of 200. The
+counts are per round trip and stable to two places unless shown.
+
+| build | owner | min | median | p99 | slow | switches/rt | cr3/rt | syscalls/rt | parks/rt |
+|---|---|---|---|---|---|---|---|---|---|
+| SMP=1 | wire-floor | 35 / 36 / 56 | 104 / 89 / 92 | 3162 / 2950 / 637 | 0 / 0 / 0 | – | – | – | – |
+| SMP=1 | in-kernel | 161 / 115 / 183 | 393 / 362 / 346 | 904 / 1005 / 634 | 2 / 2 / 2 | 0.00 | 0.00 | 0.00 | 0.00 |
+| SMP=1 | kernel-ring | 171 / 155 / 177 | 355 / 219 / 410 | 802 / 698 / 618 | 2 / 2 / 2 | 5.10–5.19 | 4.01 | 3.33–3.35 | 3.10–3.18 |
+| SMP=1 | netd | 202 / 216 / 285 | 431 / 315 / 439 | 837 / 468 / 699 | 0 / 0 / 0 | 1.34–1.35 | 0.01 | 1.33–1.35 | 1.33–1.35 |
+| SMP=1 | netd-udp | 235 / 261 / 306 | 656 / 353 / 452 | 1222 / 570 / 614 | 0 / 0 / 0 | 4.37–4.38 | 4.07 | 4.36–4.38 | 4.36–4.38 |
+| SMP=4 | wire-floor | 37 / 35 / 20 / 39 / 50 | 68 / 79 / 69 / 62 / 90 | 2215 / 1782 / 766 / 401 / 2113 | 0 / 0 / 0 / 0 / 1 | – | – | – | – |
+| SMP=4 | in-kernel | 140 / 174 / 145 / 170 / 188 | 311 / 266 / 221 / 246 / 334 | 12384 / 6141 / 18830 / 6626 / 10125 | 3 / 2 / 3 / 2 / 3 | 0.00 | 0.00 | 0.00 | 0.00 |
+| SMP=4 | kernel-ring | 207 / 225 / 196 / 260 / 189 | 836 / 416 / 322 / 356 / 409 | 12395 / 16516 / 9837 / 8268 / 10850 | 3 / 3 / 2 / 2 / 3 | 4.59–5.15 | 0.00 | 3.32 | 2.59–3.14 |
+| SMP=4 | netd-busy | 184 / 213 / 195 / 245 / 243 | 350 / 345 / 262 / 364 / 381 | 898 / 564 / 659 / 508 / 910 | 0 / 0 / 0 / 0 / 0 | 1.00 | 0.00 | 1.00 | 1.00 |
+| SMP=4 | netd | 277 / 230 / 234 / 259 / 317 | 435 / 404 / 383 / 423 / 484 | 1008 / 787 / 765 / 624 / 793 | 0 / 1 / 1 / 0 / 0 | 1.32 | 0.00 | 1.32 | 1.32 |
+| SMP=4 | netd-udp | 326 / 344 / 298 / 316 / 347 | 633 / 503 / 440 / 417 / 547 | 1392 / 870 / 1252 / 706 / 1899 | 0 / 0 / 0 / 0 / 0 | 3.35–3.52 | 0.01 | 6.35 | 3.35–3.51 |
+| SMP=4 spin | wire-floor | 44 | 82 | 1394 | 0 | – | – | – | – |
+| SMP=4 spin | in-kernel | 189 | 294 | 9411 | 2 | 0.00 | 0.00 | 0.00 | 0.00 |
+| SMP=4 spin | kernel-ring | 217 | 435 | 14704 | 3 | 5.12 | 0.00 | 3.32 | 3.11 |
+| SMP=4 spin | netd-busy | 164 | 364 | 3872 | 0 | 0.00 | 0.00 | 0.14 | 0.00 |
+| SMP=4 spin | netd | 229 | 462 | 846 | 1 | 0.00 | 0.00 | 0.45 | 0.00 |
+| SMP=4 spin | netd-udp | 221 | 408 | 644 | 0 | 2.03 | 0.01 | 4.49 | 2.02 |
+
+**Burst.** Two rounds, `BURST=64`, netd only. Echoes per second is over each
+group, from the first send to the last reply.
+
+| received/sent | echoes/s | group median µs | wake-ups/echo | syscalls/echo | switches/echo |
+|---|---|---|---|---|---|
+| 1280 / 1280 | 6678 | 5280 | 0.27 | 0.30 | 0.27 |
+| 1280 / 1280 | 7463 | 5176 | 0.10 | 0.20 | 0.10 |
+
+**PCID.** The tagged path is enabled on every boot (`[vmm] PCID on`); three
+interleaved on/off pairs at `SMP=1`, where the UDP window logs 4.07 CR3 loads
+per round trip, are the isolating measurement. They ran while other rooms
+loaded the host (load average 25–43), so their spread is the host's. Medians
+in µs, with netd's p99 in brackets.
+
+| pair | CR3 path | in-kernel | netd | netd-udp |
+|---|---|---|---|---|
+| 1 | PCID on | 407 | 509 (856) | 652 (1564) |
+| 1 | PCID off | 378 | 511 (736) | 643 (848) |
+| 2 | PCID on | 434 | 630 (4160) | 772 (3870) |
+| 2 | PCID off | 438 | 490 (824) | 672 (1070) |
+| 3 | PCID on | 372 | 382 (718) | 505 (1024) |
+| 3 | PCID off | 288 | 404 (611) | 476 (653) |
+
+The counts are identical on both paths: netd 1.32–1.35 switches and
+1.33–1.35 syscalls per echo; netd-udp 4.36–4.39 switches and 4.35–4.38
+syscalls. The medians move both ways (netd 382–630 µs on against 404–511
+off; netd-udp 505–772 against 476–672), and relative to each round's own
+in-kernel median the ratios overlap: netd 1.03–1.45 on against 1.12–1.40
+off, netd-udp 1.36–1.78 against 1.53–1.70. The `SMP=4` A/B (three pairs,
+0.01 CR3 loads per round trip in the window, so little for the tagged TLB to
+keep) shows the same: no direction outside the spread.
+
+**Reading.**
+
+- **The merged netd is at the in-kernel stack's latency at this cadence.**
+  On the single-CPU boots the in-kernel medians are 346–393 µs and the merged
+  netd's 315–439 µs. Against each boot's own wire floor the guest's share is
+  254–289 µs in-kernel and 226–347 µs on netd: +38, −47 and +93 µs by round,
+  +28 µs on average. #4768's quiet rounds on huburght put the same comparison
+  at about +300 µs (400–460 µs in-kernel against 735–750 µs on netd). The
+  hosts differ, so this is not an A/B of the old and new code; it is the
+  like-for-like reading on the host the room could reach, and on it the gap
+  #4768 measured is not there.
+- **What the counts say.** netd on `SMP=1` makes 1.33–1.35 switches and parks
+  per echo, one wake per echo, and 0.01 CR3 loads: D9's driver switch pair is
+  gone and the page-table load with it. (The D9 entry's 0.00 switches was a
+  dense run where frames were already queued; at 10 ms apart netd parks and
+  is woken once, and on the BSP that park is a switch.) kernel-ring still
+  pays 5.1 switches and 4.0 CR3 loads; the UDP round trip through
+  `udp-echo` pays 4.4 switches and 4.1 CR3 loads on `SMP=1`.
+- **The dedicated core is the busy-link lever, not a single-echo win.** At
+  10 ms apart every echo finds netd parked, so the 75 µs poll window never
+  helps and the default pays the wake of a halted vCPU: median 383–484 µs,
+  +314 to +394 µs of guest share, against 226–347 µs on the BSP. Spinning
+  removes the wake (0.00 switches and parks, 0.45 syscalls per echo) and its
+  median, 462 µs, is inside that spread. With the BSP spinning with
+  interrupts off, netd answers at 262–381 µs: the echo path never needs the
+  BSP. This is the 2026-11-29 result, on the same shape of host.
+- **Batching holds.** Both 64-at-a-time rounds were lossless and made 6678
+  and 7463 echoes/s, with 0.10–0.27 wakes and 0.20–0.30 syscalls per echo,
+  against about 1.3 of each for one echo at a time. That is #4876's drain
+  loop: a wake-up finds the frames the previous pass left, or the next batch
+  already there.
+- **PCID does not move the median at this cadence.** In the three interleaved
+  `SMP=1` pairs, where the UDP window makes 4.07 CR3 loads per round trip,
+  netd's medians are 382–630 µs on the tagged path against 404–511 µs off,
+  and netd-udp's 505–772 against 476–672. The ratios to each round's own
+  in-kernel baseline overlap and the counts are identical. The host was
+  loaded (25–43), and the `SMP=4` A/B, where the window makes 0.01 CR3 loads
+  per round trip, agrees. The mechanism is on and exercised on every boot;
+  its TLB retention does not show at 10 ms between requests.
+- **The tail is still the kernel stack's.** Every in-kernel round has two or
+  three echoes over 10 ms. Its p99 is 6.1–18.8 ms in 11 of the 14 rounds and
+  634–1005 µs in the three `SMP=1` rounds. netd has at most one echo over
+  10 ms and a p99 of 468 µs–1.0 ms; netd-udp has none, with a p99 of
+  570 µs–1.9 ms except one 4.7 ms round at a host-load spike. The huburght
+  entries' 15–45 ms stalls are not reproduced at that size here, but the
+  tail is still the kernel stack's and never netd's.
 
 ## Open questions
 
