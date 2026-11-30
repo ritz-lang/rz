@@ -1,0 +1,1176 @@
+# test/test_vm.ritz - the dispatch loop, frames, calls and unwinding.
+#
+# Every program here is hand-built wordcode: no parser or compiler is involved.
+# The expected value and the expected Python exception come from CPython's
+# semantics, so a VM that quietly diverges fails a named assertion.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.math.bits { bits_to_f64 }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.bytecode { Code, Constant, ExceptionEntry, Opcode, code_new }
+import lib.value {
+    DictEntry, FIXNUM_MAX, ObjKind, Value, ValueHeap, obj_id,
+}
+import lib.vm {
+    BinaryOperator, CompareOperator, PyException, RECURSION_LIMIT, Vm, VmError,
+    vm_new, vm_with_recursion_limit,
+}
+
+# A placeholder value for the arm of a helper that has already failed the
+# calling test.
+fn no_value() -> Value
+    Value.handle(obj_id(0, ObjKind.NoneType))
+
+[[test_helper]]
+fn emit(code: @&Code, op: Opcode, arg: i64) -> i64
+    match code.push(op, arg)
+        Ok(at) => at
+        Err(_) =>
+            assert false, "the instruction fits the wordcode"
+            -1
+
+[[test_helper]]
+fn register(vm: @&Vm, code: Code) -> i64
+    match vm.add_code(code)
+        Ok(index) => index
+        Err(_) =>
+            assert false, "the code registers"
+            -1
+
+[[test_helper]]
+fn protect(code: @&Code, start: i64, end: i64, target: i64,
+           depth: i64, push_lasti: bool)
+    match code.add_exception(ExceptionEntry {
+        start: start,
+        end: end,
+        target: target,
+        depth: depth,
+        push_lasti: push_lasti,
+    })
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the protected range is valid"
+
+[[test_helper]]
+fn patch(code: @&Code, at: i64, target: i64)
+    match code.patch_jump(at, target)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the jump target is a boundary"
+
+# The value `n` in the VM's heap.
+[[test_helper]]
+fn int_value(vm: @&Vm, n: i64) -> Value
+    match vm.value_heap().int(n)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the int fits the value model"
+            no_value()
+
+# The str `text` in the VM's heap.
+[[test_helper]]
+fn text_value(vm: @&Vm, text: StrView) -> Value
+    match vm.value_heap().string(text)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the str allocates"
+            no_value()
+
+# The float `f` in the VM's heap.
+[[test_helper]]
+fn float_value(vm: @&Vm, f: f64) -> Value
+    match vm.value_heap().float(f)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the float allocates"
+            no_value()
+
+# Bind `value` to the module global `name`.
+[[test_helper]]
+fn bind(vm: @&Vm, name: StrView, value: Value)
+    match vm.set_global(name, value)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the global binds"
+
+# The Python text of a scalar value.
+[[test_helper]]
+fn render(vm: @&Vm, value: Value) -> String
+    let view_source: @&ValueHeap = vm.value_heap()
+    let view: @ValueHeap = @*view_source
+    match value.to_str(view)
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the value has a scalar representation"
+            string_new()
+
+[[test_helper]]
+fn int_of(value: Value) -> i64
+    match value.as_small_int()
+        Some(n) => n
+        None =>
+            assert false, "the result is a fixnum"
+            0
+
+[[test_helper]]
+fn run_ok(vm: @&Vm, code_index: i64) -> Value
+    match vm.run(code_index)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the program returns a value"
+            no_value()
+
+[[test_helper]]
+fn run_function_ok(vm: @&Vm, function: Value, args: [Value]) -> Value
+    match vm.run_function(function, args)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the call returns a value"
+            no_value()
+
+[[test_helper]]
+fn run_error(vm: @&Vm, code_index: i64) -> PyException
+    match vm.run(code_index)
+        Ok(_) =>
+            assert false, "the program raises"
+            PyException.TypeError
+        Err(error) =>
+            match error
+                VmError.Python(exc) => exc
+                _ =>
+                    assert false, "the failure is a Python exception"
+                    PyException.TypeError
+
+[[test_helper]]
+fn run_function_error(vm: @&Vm, function: Value, args: [Value]) -> PyException
+    match vm.run_function(function, args)
+        Ok(_) =>
+            assert false, "the call raises"
+            PyException.TypeError
+        Err(error) =>
+            match error
+                VmError.Python(exc) => exc
+                _ =>
+                    assert false, "the failure is a Python exception"
+                    PyException.TypeError
+
+[[test_helper]]
+fn run_failure(vm: @&Vm, code_index: i64) -> VmError
+    match vm.run(code_index)
+        Ok(_) =>
+            assert false, "the program is malformed"
+            VmError.BadBytecode(-1)
+        Err(error) => error
+
+# A code object that loads `constant` and returns it.
+fn constant_program(value: Constant) -> Code
+    var code: Code = code_new()
+    let index: i64 = code.add_constant(value)
+    emit(@&code, Opcode.LoadConst, index)
+    emit(@&code, Opcode.Return, 0)
+    code
+
+# Run a constant-returning program and give its Python text.
+fn constant_text(vm: @&Vm, value: Constant) -> String
+    let code_index: i64 = register(vm, constant_program(value))
+    render(vm, run_ok(vm, code_index))
+
+# A code object computing `left op right` and returning it.
+fn binary_program(left: Constant, op: BinaryOperator, right: Constant) -> Code
+    var code: Code = code_new()
+    let a: i64 = code.add_constant(left)
+    let b: i64 = code.add_constant(right)
+    emit(@&code, Opcode.LoadConst, a)
+    emit(@&code, Opcode.LoadConst, b)
+    emit(@&code, Opcode.BinaryOp, (op as u8) as i64)
+    emit(@&code, Opcode.Return, 0)
+    code
+
+# A code object computing `left op right` and returning it.
+fn compare_program(left: Constant, op: CompareOperator, right: Constant) -> Code
+    var code: Code = code_new()
+    let a: i64 = code.add_constant(left)
+    let b: i64 = code.add_constant(right)
+    emit(@&code, Opcode.LoadConst, a)
+    emit(@&code, Opcode.LoadConst, b)
+    emit(@&code, Opcode.CompareOp, (op as u8) as i64)
+    emit(@&code, Opcode.Return, 0)
+    code
+
+# ============================================================================
+# Constants, locals and the value stack
+# ============================================================================
+
+[[test]]
+fn test_run_returns_a_constant() -> i32
+    var vm: Vm = vm_new()
+    let code_index: i64 = register(@&vm, constant_program(Constant.Int(7)))
+    assert int_of(run_ok(@&vm, code_index)) == 7, "the constant comes back"
+    assert vm.frame_depth() == 0, "the frame is gone after the return"
+    0
+
+[[test]]
+fn test_run_loads_every_constant_kind() -> i32
+    var vm: Vm = vm_new()
+    assert constant_text(@&vm, Constant.None).eq("None"), "None"
+    assert constant_text(@&vm, Constant.True).eq("True"), "True"
+    assert constant_text(@&vm, Constant.False).eq("False"), "False"
+    assert constant_text(@&vm, Constant.Int(-5)).eq("-5"), "an int"
+    assert constant_text(@&vm, Constant.Float(1.5)).eq("1.5"), "a float"
+    assert constant_text(@&vm, Constant.Text("hi")).eq("hi"), "a str"
+    0
+
+[[test]]
+fn test_run_push_null_and_pop_top_keep_the_stack_balanced() -> i32
+    var vm: Vm = vm_new()
+    var code: Code = code_new()
+    emit(@&code, Opcode.Nop, 0)
+    emit(@&code, Opcode.PushNull, 0)
+    emit(@&code, Opcode.PopTop, 0)
+    let one: i64 = code.add_constant(Constant.Int(1))
+    emit(@&code, Opcode.LoadConst, one)
+    emit(@&code, Opcode.Return, 0)
+    let code_index: i64 = register(@&vm, code)
+    assert int_of(run_ok(@&vm, code_index)) == 1, "the value under PUSH_NULL survives"
+    0
+
+[[test]]
+fn test_run_push_null_returns_none() -> i32
+    var vm: Vm = vm_new()
+    var code: Code = code_new()
+    emit(@&code, Opcode.PushNull, 0)
+    emit(@&code, Opcode.Return, 0)
+    let code_index: i64 = register(@&vm, code)
+    let checked_1: Value = run_ok(@&vm, code_index)
+    assert render(@&vm, checked_1).eq("None"), "PUSH_NULL pushes None"
+    0
+
+[[test]]
+fn test_run_fast_locals_store_and_load() -> i32
+    var vm: Vm = vm_new()
+    var code: Code = code_new()
+    code.add_varname("x")
+    let five: i64 = code.add_constant(Constant.Int(5))
+    emit(@&code, Opcode.LoadConst, five)
+    emit(@&code, Opcode.StoreFast, 0)
+    emit(@&code, Opcode.LoadFast, 0)
+    emit(@&code, Opcode.Return, 0)
+    let code_index: i64 = register(@&vm, code)
+    assert int_of(run_ok(@&vm, code_index)) == 5, "the local round-trips"
+    0
+
+[[test]]
+fn test_run_raises_unbound_local_error() -> i32
+    var vm: Vm = vm_new()
+    var code: Code = code_new()
+    code.add_varname("x")
+    emit(@&code, Opcode.LoadFast, 0)
+    emit(@&code, Opcode.Return, 0)
+    let code_index: i64 = register(@&vm, code)
+    assert run_error(@&vm, code_index) == PyException.UnboundLocalError, "reading an unset local"
+    0
+
+[[test]]
+fn test_run_rejects_a_local_past_the_varnames() -> i32
+    var vm: Vm = vm_new()
+    var code: Code = code_new()
+    emit(@&code, Opcode.LoadFast, 3)
+    emit(@&code, Opcode.Return, 0)
+    let code_index: i64 = register(@&vm, code)
+    match run_failure(@&vm, code_index)
+        VmError.BadOperand(index) =>
+            assert index == 3, "the offending local"
+        _ =>
+            assert false, "an out-of-range local is a bad operand"
+    0
+
+# ============================================================================
+# Names and globals
+# ============================================================================
+
+[[test]]
+fn test_run_stores_and_loads_a_module_name() -> i32
+    var vm: Vm = vm_new()
+    var code: Code = code_new()
+    let name: i64 = code.add_name("x")
+    let five: i64 = code.add_constant(Constant.Int(5))
+    emit(@&code, Opcode.LoadConst, five)
+    emit(@&code, Opcode.StoreName, name)
+    emit(@&code, Opcode.LoadName, name)
+    emit(@&code, Opcode.Return, 0)
+    let code_index: i64 = register(@&vm, code)
+    assert int_of(run_ok(@&vm, code_index)) == 5, "STORE_NAME then LOAD_NAME"
+    match vm.global("x")
+        Some(value) =>
+            assert int_of(value) == 5, "the module global survives the run"
+        None =>
+            assert false, "x is bound"
+    0
+
+[[test]]
+fn test_run_stores_and_loads_a_global_binding() -> i32
+    var vm: Vm = vm_new()
+    var code: Code = code_new()
+    let name: i64 = code.add_name("g")
+    let nine: i64 = code.add_constant(Constant.Int(9))
+    emit(@&code, Opcode.LoadConst, nine)
+    emit(@&code, Opcode.StoreGlobal, name)
+    emit(@&code, Opcode.LoadGlobal, name)
+    emit(@&code, Opcode.Return, 0)
+    let code_index: i64 = register(@&vm, code)
+    assert int_of(run_ok(@&vm, code_index)) == 9, "STORE_GLOBAL then LOAD_GLOBAL"
+    0
+
+[[test]]
+fn test_run_raises_name_error_for_an_unbound_global() -> i32
+    var vm: Vm = vm_new()
+    var code: Code = code_new()
+    let name: i64 = code.add_name("missing")
+    emit(@&code, Opcode.LoadGlobal, name)
+    emit(@&code, Opcode.Return, 0)
+    let code_index: i64 = register(@&vm, code)
+    assert run_error(@&vm, code_index) == PyException.NameError, "a missing name"
+    0
+
+[[test]]
+fn test_set_global_replaces_an_existing_binding() -> i32
+    var vm: Vm = vm_new()
+    let first: Value = int_value(@&vm, 1)
+    let second: Value = int_value(@&vm, 2)
+    bind(@&vm, "k", first)
+    bind(@&vm, "k", second)
+    match vm.global("k")
+        Some(value) =>
+            assert int_of(value) == 2, "the later binding wins"
+        None =>
+            assert false, "k is bound"
+    assert vm.global("absent").is_none(), "an absent name is None"
+    0
+
+# ============================================================================
+# Arithmetic, truthiness and comparisons
+# ============================================================================
+
+[[test]]
+fn test_run_adds_with_bigint_promotion() -> i32
+    var vm: Vm = vm_new()
+    let code_index: i64 = register(@&vm,
+        binary_program(Constant.Int(FIXNUM_MAX), BinaryOperator.Add, Constant.Int(1)))
+    let checked_2: Value = run_ok(@&vm, code_index)
+    assert render(@&vm, checked_2).eq("4611686018427387904"), "the fixnum overflows into a BigInt"
+    0
+
+[[test]]
+fn test_run_floor_divides_like_python() -> i32
+    var vm: Vm = vm_new()
+    let quotient: i64 = register(@&vm,
+        binary_program(Constant.Int(7), BinaryOperator.FloorDiv, Constant.Int(-2)))
+    assert int_of(run_ok(@&vm, quotient)) == -4, "7 // -2 is -4"
+    let remainder: i64 = register(@&vm,
+        binary_program(Constant.Int(7), BinaryOperator.Mod, Constant.Int(-2)))
+    assert int_of(run_ok(@&vm, remainder)) == -1, "7 % -2 is -1"
+    0
+
+[[test]]
+fn test_run_true_divides_into_a_float() -> i32
+    var vm: Vm = vm_new()
+    let code_index: i64 = register(@&vm,
+        binary_program(Constant.Int(7), BinaryOperator.TrueDiv, Constant.Int(2)))
+    let checked_3: Value = run_ok(@&vm, code_index)
+    assert render(@&vm, checked_3).eq("3.5"), "7 / 2 is 3.5"
+    0
+
+[[test]]
+fn test_run_bitwise_and_shift_are_arbitrary_precision() -> i32
+    var vm: Vm = vm_new()
+    let and_index: i64 = register(@&vm,
+        binary_program(Constant.Int(5), BinaryOperator.And, Constant.Int(3)))
+    assert int_of(run_ok(@&vm, and_index)) == 1, "5 & 3 is 1"
+    let shl_index: i64 = register(@&vm,
+        binary_program(Constant.Int(1), BinaryOperator.LShift, Constant.Int(10)))
+    assert int_of(run_ok(@&vm, shl_index)) == 1024, "1 << 10 is 1024"
+    let shr_index: i64 = register(@&vm,
+        binary_program(Constant.Int(-8), BinaryOperator.RShift, Constant.Int(2)))
+    assert int_of(run_ok(@&vm, shr_index)) == -2, "-8 >> 2 is -2, arithmetic"
+    0
+
+[[test]]
+fn test_run_raises_zero_division_error() -> i32
+    var vm: Vm = vm_new()
+    let code_index: i64 = register(@&vm,
+        binary_program(Constant.Int(1), BinaryOperator.FloorDiv, Constant.Int(0)))
+    assert run_error(@&vm, code_index) == PyException.ZeroDivisionError, "integer division by zero"
+    let true_index: i64 = register(@&vm,
+        binary_program(Constant.Int(1), BinaryOperator.TrueDiv, Constant.Int(0)))
+    assert run_error(@&vm, true_index) == PyException.ZeroDivisionError, "true division by zero"
+    0
+
+[[test]]
+fn test_run_raises_value_error_for_a_negative_shift() -> i32
+    var vm: Vm = vm_new()
+    let code_index: i64 = register(@&vm,
+        binary_program(Constant.Int(1), BinaryOperator.LShift, Constant.Int(-1)))
+    assert run_error(@&vm, code_index) == PyException.ValueError, "a negative shift count"
+    0
+
+[[test]]
+fn test_run_compares_ints_floats_and_text() -> i32
+    var vm: Vm = vm_new()
+    let less: i64 = register(@&vm,
+        compare_program(Constant.Int(1), CompareOperator.Less, Constant.Int(2)))
+    let checked_4: Value = run_ok(@&vm, less)
+    assert render(@&vm, checked_4).eq("True"), "1 < 2"
+    let equal: i64 = register(@&vm,
+        compare_program(Constant.Int(2), CompareOperator.LessEqual, Constant.Int(2)))
+    let checked_5: Value = run_ok(@&vm, equal)
+    assert render(@&vm, checked_5).eq("True"), "2 <= 2"
+    let not_equal: i64 = register(@&vm,
+        compare_program(Constant.Int(1), CompareOperator.NotEqual, Constant.Int(1)))
+    let checked_6: Value = run_ok(@&vm, not_equal)
+    assert render(@&vm, checked_6).eq("False"), "1 != 1"
+    let mixed: i64 = register(@&vm,
+        compare_program(Constant.Int(1), CompareOperator.Equal, Constant.Float(1.0)))
+    let checked_7: Value = run_ok(@&vm, mixed)
+    assert render(@&vm, checked_7).eq("True"), "1 == 1.0"
+    let text: i64 = register(@&vm,
+        compare_program(Constant.Text("a"), CompareOperator.Less, Constant.Text("b")))
+    let checked_8: Value = run_ok(@&vm, text)
+    assert render(@&vm, checked_8).eq("True"), "\"a\" < \"b\""
+    0
+
+[[test]]
+fn test_run_orders_nan_as_unordered() -> i32
+    var vm: Vm = vm_new()
+    let nan: f64 = bits_to_f64(0x7FF8000000000000)
+    let less: i64 = register(@&vm,
+        compare_program(Constant.Int(1), CompareOperator.Less, Constant.Float(nan)))
+    let checked_9: Value = run_ok(@&vm, less)
+    assert render(@&vm, checked_9).eq("False"), "1 < nan is False"
+    let not_equal: i64 = register(@&vm,
+        compare_program(Constant.Int(1), CompareOperator.NotEqual, Constant.Float(nan)))
+    let checked_10: Value = run_ok(@&vm, not_equal)
+    assert render(@&vm, checked_10).eq("True"), "1 != nan is True"
+    0
+
+[[test]]
+fn test_run_raises_type_error_for_unorderable_types() -> i32
+    var vm: Vm = vm_new()
+    let code_index: i64 = register(@&vm,
+        compare_program(Constant.Int(1), CompareOperator.Less, Constant.Text("a")))
+    assert run_error(@&vm, code_index) == PyException.TypeError, "an int and a str have no ordering"
+    0
+
+[[test]]
+fn test_run_is_uses_identity_and_singletons() -> i32
+    var vm: Vm = vm_new()
+    let same: i64 = register(@&vm,
+        compare_program(Constant.Int(1), CompareOperator.Is, Constant.Int(1)))
+    let checked_11: Value = run_ok(@&vm, same)
+    assert render(@&vm, checked_11).eq("True"), "1 is 1"
+    let differs: i64 = register(@&vm,
+        compare_program(Constant.Int(1), CompareOperator.Is, Constant.Int(2)))
+    let checked_12: Value = run_ok(@&vm, differs)
+    assert render(@&vm, checked_12).eq("False"), "1 is not 2"
+    let none: i64 = register(@&vm,
+        compare_program(Constant.None, CompareOperator.Is, Constant.None))
+    let checked_13: Value = run_ok(@&vm, none)
+    assert render(@&vm, checked_13).eq("True"), "None is None"
+    let bools: i64 = register(@&vm,
+        compare_program(Constant.True, CompareOperator.Is, Constant.True))
+    let checked_14: Value = run_ok(@&vm, bools)
+    assert render(@&vm, checked_14).eq("True"), "True is True"
+    let cross: i64 = register(@&vm,
+        compare_program(Constant.Int(1), CompareOperator.Is, Constant.True))
+    let checked_15: Value = run_ok(@&vm, cross)
+    assert render(@&vm, checked_15).eq("False"), "1 is not True"
+    0
+
+[[test]]
+fn test_run_membership_over_list_text_and_bytes() -> i32
+    var vm: Vm = vm_new()
+    var items: Vec<Value> = vec_new<Value>()
+    items.push(int_value(@&vm, 1))
+    items.push(int_value(@&vm, 2))
+    items.push(int_value(@&vm, 3))
+    let list: Value = match vm.value_heap().list(items)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the list allocates"
+            no_value()
+    bind(@&vm, "xs", list)
+    let sample: Value = text_value(@&vm, "abc")
+    bind(@&vm, "s", sample)
+    var data: Vec<u8> = vec_new<u8>()
+    data.push('a' as u8)
+    data.push('b' as u8)
+    data.push('c' as u8)
+    let bytes: Value = match vm.value_heap().bytes(data)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the bytes allocate"
+            no_value()
+    bind(@&vm, "b", bytes)
+
+    var code: Code = code_new()
+    let xs: i64 = code.add_name("xs")
+    let needle: i64 = code.add_constant(Constant.Int(2))
+    emit(@&code, Opcode.LoadConst, needle)
+    emit(@&code, Opcode.LoadGlobal, xs)
+    emit(@&code, Opcode.CompareOp, (CompareOperator.In as u8) as i64)
+    emit(@&code, Opcode.Return, 0)
+    let in_list: i64 = register(@&vm, code)
+    let checked_16: Value = run_ok(@&vm, in_list)
+    assert render(@&vm, checked_16).eq("True"), "2 in [1, 2, 3]"
+
+    var code2: Code = code_new()
+    let s: i64 = code2.add_name("s")
+    let letter: i64 = code2.add_constant(Constant.Text("b"))
+    emit(@&code2, Opcode.LoadConst, letter)
+    emit(@&code2, Opcode.LoadGlobal, s)
+    emit(@&code2, Opcode.CompareOp, (CompareOperator.In as u8) as i64)
+    emit(@&code2, Opcode.Return, 0)
+    let in_text: i64 = register(@&vm, code2)
+    let checked_17: Value = run_ok(@&vm, in_text)
+    assert render(@&vm, checked_17).eq("True"), "\"b\" in \"abc\""
+
+    var code3: Code = code_new()
+    let b: i64 = code3.add_name("b")
+    let byte: i64 = code3.add_constant(Constant.Int(98))
+    emit(@&code3, Opcode.LoadConst, byte)
+    emit(@&code3, Opcode.LoadGlobal, b)
+    emit(@&code3, Opcode.CompareOp, (CompareOperator.In as u8) as i64)
+    emit(@&code3, Opcode.Return, 0)
+    let in_bytes: i64 = register(@&vm, code3)
+    let checked_18: Value = run_ok(@&vm, in_bytes)
+    assert render(@&vm, checked_18).eq("True"), "98 in b\"abc\""
+    0
+
+[[test]]
+fn test_run_jumps_on_truthiness() -> i32
+    var vm: Vm = vm_new()
+    let false_index: i64 = register(@&vm, truthiness_program(0))
+    assert int_of(run_ok(@&vm, false_index)) == 42, "zero takes the else arm"
+    let true_index: i64 = register(@&vm, truthiness_program(5))
+    assert int_of(run_ok(@&vm, true_index)) == 99, "a non-zero int takes the then arm"
+    0
+
+# `if n: return 99 else: return 42`, branching on the constant `n`.
+fn truthiness_program(n: i64) -> Code
+    var code: Code = code_new()
+    let condition: i64 = code.add_constant(Constant.Int(n))
+    let yes: i64 = code.add_constant(Constant.Int(99))
+    let no: i64 = code.add_constant(Constant.Int(42))
+    emit(@&code, Opcode.LoadConst, condition)
+    let jump: i64 = emit(@&code, Opcode.JumpIfFalse, 0)
+    emit(@&code, Opcode.LoadConst, yes)
+    emit(@&code, Opcode.Return, 0)
+    let otherwise: i64 = emit(@&code, Opcode.LoadConst, no)
+    emit(@&code, Opcode.Return, 0)
+    patch(@&code, jump, otherwise)
+    code
+
+# ============================================================================
+# Calls and frames
+# ============================================================================
+
+# The function value a fresh callee code object defines.
+[[test_helper]]
+fn define(vm: @&Vm, code: Code, argcount: i64) -> Value
+    let code_index: i64 = register(vm, code)
+    match vm.define_function(code_index, argcount)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the function defines"
+            no_value()
+
+[[test]]
+fn test_run_subtracts_arguments_in_order() -> i32
+    var vm: Vm = vm_new()
+    var callee: Code = code_new()
+    callee.add_varname("a")
+    callee.add_varname("b")
+    emit(@&callee, Opcode.LoadFast, 0)
+    emit(@&callee, Opcode.LoadFast, 1)
+    emit(@&callee, Opcode.BinaryOp, (BinaryOperator.Sub as u8) as i64)
+    emit(@&callee, Opcode.Return, 0)
+    let function: Value = define(@&vm, callee, 2)
+    bind(@&vm, "f", function)
+
+    var code: Code = code_new()
+    let f: i64 = code.add_name("f")
+    let seven: i64 = code.add_constant(Constant.Int(7))
+    let three: i64 = code.add_constant(Constant.Int(3))
+    emit(@&code, Opcode.LoadGlobal, f)
+    emit(@&code, Opcode.LoadConst, seven)
+    emit(@&code, Opcode.LoadConst, three)
+    emit(@&code, Opcode.Call, 2)
+    emit(@&code, Opcode.Return, 0)
+    let code_index: i64 = register(@&vm, code)
+    assert int_of(run_ok(@&vm, code_index)) == 4, "f(7, 3) is 7 - 3"
+    0
+
+[[test]]
+fn test_run_nested_calls_return_through_frames() -> i32
+    var vm: Vm = vm_new()
+    var inner: Code = code_new()
+    let ten: i64 = inner.add_constant(Constant.Int(10))
+    emit(@&inner, Opcode.LoadConst, ten)
+    emit(@&inner, Opcode.Return, 0)
+    let g: Value = define(@&vm, inner, 0)
+    bind(@&vm, "g", g)
+
+    var outer: Code = code_new()
+    let g_name: i64 = outer.add_name("g")
+    let one: i64 = outer.add_constant(Constant.Int(1))
+    emit(@&outer, Opcode.LoadGlobal, g_name)
+    emit(@&outer, Opcode.Call, 0)
+    emit(@&outer, Opcode.LoadConst, one)
+    emit(@&outer, Opcode.BinaryOp, (BinaryOperator.Add as u8) as i64)
+    emit(@&outer, Opcode.Return, 0)
+    let f: Value = define(@&vm, outer, 0)
+    bind(@&vm, "f", f)
+
+    var code: Code = code_new()
+    let f_name: i64 = code.add_name("f")
+    emit(@&code, Opcode.LoadGlobal, f_name)
+    emit(@&code, Opcode.Call, 0)
+    emit(@&code, Opcode.Return, 0)
+    let code_index: i64 = register(@&vm, code)
+    assert int_of(run_ok(@&vm, code_index)) == 11, "f calls g and adds one"
+    assert vm.frame_depth() == 0, "no frame survives"
+    0
+
+[[test]]
+fn test_run_raises_type_error_on_wrong_arity() -> i32
+    var vm: Vm = vm_new()
+    var callee: Code = code_new()
+    callee.add_varname("a")
+    emit(@&callee, Opcode.LoadFast, 0)
+    emit(@&callee, Opcode.Return, 0)
+    let function: Value = define(@&vm, callee, 1)
+    bind(@&vm, "f", function)
+
+    var code: Code = code_new()
+    let f: i64 = code.add_name("f")
+    emit(@&code, Opcode.LoadGlobal, f)
+    emit(@&code, Opcode.Call, 0)
+    emit(@&code, Opcode.Return, 0)
+    let code_index: i64 = register(@&vm, code)
+    assert run_error(@&vm, code_index) == PyException.TypeError, "calling a one-argument function with none"
+    0
+
+[[test]]
+fn test_run_raises_type_error_when_not_callable() -> i32
+    var vm: Vm = vm_new()
+    var code: Code = code_new()
+    let five: i64 = code.add_constant(Constant.Int(5))
+    emit(@&code, Opcode.LoadConst, five)
+    emit(@&code, Opcode.Call, 0)
+    emit(@&code, Opcode.Return, 0)
+    let code_index: i64 = register(@&vm, code)
+    assert run_error(@&vm, code_index) == PyException.TypeError, "5() is a TypeError"
+    0
+
+[[test]]
+fn test_run_function_rejects_a_non_function() -> i32
+    var vm: Vm = vm_new()
+    let no_args: Vec<Value> = vec_new<Value>()
+    match vm.run_function(int_value(@&vm, 1), @no_args)
+        Ok(_) =>
+            assert false, "an int is not callable"
+        Err(error) =>
+            match error
+                VmError.Python(exc) =>
+                    assert exc == PyException.TypeError, "a TypeError"
+                _ =>
+                    assert false, "the failure is a Python exception"
+    0
+
+[[test]]
+fn test_run_function_rejects_a_stale_function_handle() -> i32
+    var vm: Vm = vm_new()
+    let no_args: Vec<Value> = vec_new<Value>()
+    let stale: Value = Value.handle(obj_id(99, ObjKind.Function))
+    match vm.run_function(stale, @no_args)
+        Ok(_) =>
+            assert false, "the handle names no function"
+        Err(error) =>
+            match error
+                VmError.InvalidFunction(index) =>
+                    assert index == 99, "the stale index"
+                _ =>
+                    assert false, "a stale handle is an invalid function"
+    0
+
+# ============================================================================
+# Exception tables and unwinding
+# ============================================================================
+
+[[test]]
+fn test_run_unwinds_to_a_handler_in_the_same_frame() -> i32
+    var vm: Vm = vm_new()
+    var code: Code = code_new()
+    let zero: i64 = code.add_constant(Constant.Int(0))
+    let answer: i64 = code.add_constant(Constant.Int(42))
+    let start: i64 = emit(@&code, Opcode.LoadConst, zero)
+    emit(@&code, Opcode.LoadConst, zero)
+    emit(@&code, Opcode.BinaryOp, (BinaryOperator.FloorDiv as u8) as i64)
+    let after: i64 = code.len()
+    let skip: i64 = emit(@&code, Opcode.Jump, 0)
+    let handler: i64 = emit(@&code, Opcode.LoadConst, answer)
+    emit(@&code, Opcode.Return, 0)
+    let end: i64 = code.len()
+    patch(@&code, skip, end)
+    protect(@&code, start, after, handler, 0, false)
+    let code_index: i64 = register(@&vm, code)
+    assert int_of(run_ok(@&vm, code_index)) == 42, "the handler runs"
+    0
+
+[[test]]
+fn test_run_handler_receives_the_faulting_offset() -> i32
+    var vm: Vm = vm_new()
+    var code: Code = code_new()
+    let zero: i64 = code.add_constant(Constant.Int(0))
+    let start: i64 = emit(@&code, Opcode.LoadConst, zero)
+    emit(@&code, Opcode.LoadConst, zero)
+    let fault: i64 = emit(@&code, Opcode.BinaryOp, (BinaryOperator.FloorDiv as u8) as i64)
+    let after: i64 = code.len()
+    let handler: i64 = emit(@&code, Opcode.Return, 0)
+    let end: i64 = code.len()
+    protect(@&code, start, after, handler, 0, true)
+    let code_index: i64 = register(@&vm, code)
+    assert int_of(run_ok(@&vm, code_index)) == fault, "PUSH_LASTI puts the faulting offset on the stack"
+    0
+
+[[test]]
+fn test_run_handler_restores_the_entry_stack_depth() -> i32
+    var vm: Vm = vm_new()
+    var code: Code = code_new()
+    let seven: i64 = code.add_constant(Constant.Int(7))
+    let zero: i64 = code.add_constant(Constant.Int(0))
+    emit(@&code, Opcode.LoadConst, seven)
+    let start: i64 = code.len()
+    emit(@&code, Opcode.LoadConst, zero)
+    emit(@&code, Opcode.LoadConst, zero)
+    emit(@&code, Opcode.BinaryOp, (BinaryOperator.FloorDiv as u8) as i64)
+    let after: i64 = code.len()
+    let handler: i64 = emit(@&code, Opcode.Return, 0)
+    let end: i64 = code.len()
+    protect(@&code, start, after, handler, 1, false)
+    let code_index: i64 = register(@&vm, code)
+    assert int_of(run_ok(@&vm, code_index)) == 7, "the handler sees the values below the protected range"
+    0
+
+[[test]]
+fn test_run_unwinds_from_a_callee_to_the_caller() -> i32
+    var vm: Vm = vm_new()
+    var callee: Code = code_new()
+    let zero: i64 = callee.add_constant(Constant.Int(0))
+    emit(@&callee, Opcode.LoadConst, zero)
+    emit(@&callee, Opcode.LoadConst, zero)
+    emit(@&callee, Opcode.BinaryOp, (BinaryOperator.FloorDiv as u8) as i64)
+    emit(@&callee, Opcode.Return, 0)
+    let g: Value = define(@&vm, callee, 0)
+    bind(@&vm, "g", g)
+
+    var code: Code = code_new()
+    let g_name: i64 = code.add_name("g")
+    let answer: i64 = code.add_constant(Constant.Int(99))
+    let start: i64 = emit(@&code, Opcode.LoadGlobal, g_name)
+    emit(@&code, Opcode.Call, 0)
+    let return_at: i64 = emit(@&code, Opcode.Return, 0)
+    let handler: i64 = emit(@&code, Opcode.LoadConst, answer)
+    emit(@&code, Opcode.Return, 0)
+    let end: i64 = code.len()
+    protect(@&code, start, return_at, handler, 0, false)
+    let code_index: i64 = register(@&vm, code)
+    assert int_of(run_ok(@&vm, code_index)) == 99, "the caller's handler catches the callee's exception"
+    0
+
+[[test]]
+fn test_run_prefers_the_innermost_protected_range() -> i32
+    var vm: Vm = vm_new()
+    var code: Code = code_new()
+    let zero: i64 = code.add_constant(Constant.Int(0))
+    let one: i64 = code.add_constant(Constant.Int(1))
+    let two: i64 = code.add_constant(Constant.Int(2))
+    let outer_start: i64 = emit(@&code, Opcode.LoadConst, zero)
+    let inner_start: i64 = emit(@&code, Opcode.LoadConst, zero)
+    emit(@&code, Opcode.BinaryOp, (BinaryOperator.FloorDiv as u8) as i64)
+    let after: i64 = code.len()
+    let skip: i64 = emit(@&code, Opcode.Jump, 0)
+    let outer_handler: i64 = emit(@&code, Opcode.LoadConst, one)
+    emit(@&code, Opcode.Return, 0)
+    let inner_handler: i64 = emit(@&code, Opcode.LoadConst, two)
+    emit(@&code, Opcode.Return, 0)
+    let end: i64 = code.len()
+    patch(@&code, skip, end)
+    protect(@&code, outer_start, end, outer_handler, 0, false)
+    protect(@&code, inner_start, after, inner_handler, 0, false)
+    let code_index: i64 = register(@&vm, code)
+    assert int_of(run_ok(@&vm, code_index)) == 2, "the inner handler wins"
+    0
+
+[[test]]
+fn test_run_uncaught_exception_leaves_no_frames() -> i32
+    var vm: Vm = vm_new()
+    let code_index: i64 = register(@&vm,
+        binary_program(Constant.Int(1), BinaryOperator.FloorDiv, Constant.Int(0)))
+    assert run_error(@&vm, code_index) == PyException.ZeroDivisionError, "the exception escapes"
+    assert vm.frame_depth() == 0, "the stack is empty afterwards"
+    0
+
+# ============================================================================
+# Iteration and unpacking
+# ============================================================================
+
+# Bind a list of ints to `name`.
+[[test_helper]]
+fn bind_int_list(vm: @&Vm, name: StrView, numbers: [i64])
+    var items: Vec<Value> = vec_new<Value>()
+    for i in 0..numbers.len
+        if not items.push(int_value(vm, numbers[i]))
+            assert false, "the list grows"
+    let value: Value = match vm.value_heap().list(items)
+        Ok(list) => list
+        Err(_) =>
+            assert false, "the list allocates"
+            no_value()
+    bind(vm, name, value)
+
+[[test]]
+fn test_run_sums_a_list_with_for_iter() -> i32
+    var vm: Vm = vm_new()
+    let numbers: [3]i64 = [1, 2, 3]
+    bind_int_list(@&vm, "xs", @numbers)
+    var code: Code = code_new()
+    code.add_varname("sum")
+    code.add_varname("item")
+    let xs: i64 = code.add_name("xs")
+    let zero: i64 = code.add_constant(Constant.Int(0))
+    emit(@&code, Opcode.LoadConst, zero)
+    emit(@&code, Opcode.StoreFast, 0)
+    emit(@&code, Opcode.LoadGlobal, xs)
+    let loop_at: i64 = emit(@&code, Opcode.ForIter, 0)
+    emit(@&code, Opcode.StoreFast, 1)
+    emit(@&code, Opcode.LoadFast, 0)
+    emit(@&code, Opcode.LoadFast, 1)
+    emit(@&code, Opcode.BinaryOp, (BinaryOperator.Add as u8) as i64)
+    emit(@&code, Opcode.StoreFast, 0)
+    let back: i64 = emit(@&code, Opcode.Jump, 0)
+    let done: i64 = code.len()
+    emit(@&code, Opcode.LoadFast, 0)
+    emit(@&code, Opcode.Return, 0)
+    patch(@&code, loop_at, done)
+    patch(@&code, back, loop_at)
+    let code_index: i64 = register(@&vm, code)
+    assert int_of(run_ok(@&vm, code_index)) == 6, "1 + 2 + 3"
+    0
+
+[[test]]
+fn test_run_iterates_a_str_one_character_at_a_time() -> i32
+    var vm: Vm = vm_new()
+    let sample: Value = text_value(@&vm, "abc")
+    bind(@&vm, "s", sample)
+    var code: Code = code_new()
+    code.add_varname("count")
+    let s: i64 = code.add_name("s")
+    let zero: i64 = code.add_constant(Constant.Int(0))
+    let one: i64 = code.add_constant(Constant.Int(1))
+    emit(@&code, Opcode.LoadConst, zero)
+    emit(@&code, Opcode.StoreFast, 0)
+    emit(@&code, Opcode.LoadGlobal, s)
+    let loop_at: i64 = emit(@&code, Opcode.ForIter, 0)
+    emit(@&code, Opcode.PopTop, 0)
+    emit(@&code, Opcode.LoadFast, 0)
+    emit(@&code, Opcode.LoadConst, one)
+    emit(@&code, Opcode.BinaryOp, (BinaryOperator.Add as u8) as i64)
+    emit(@&code, Opcode.StoreFast, 0)
+    let back: i64 = emit(@&code, Opcode.Jump, 0)
+    let done: i64 = code.len()
+    emit(@&code, Opcode.LoadFast, 0)
+    emit(@&code, Opcode.Return, 0)
+    patch(@&code, loop_at, done)
+    patch(@&code, back, loop_at)
+    let code_index: i64 = register(@&vm, code)
+    assert int_of(run_ok(@&vm, code_index)) == 3, "three characters"
+    0
+
+[[test]]
+fn test_run_iterates_bytes_as_ints() -> i32
+    var vm: Vm = vm_new()
+    var data: Vec<u8> = vec_new<u8>()
+    data.push('a' as u8)
+    data.push('b' as u8)
+    data.push('c' as u8)
+    let bytes: Value = match vm.value_heap().bytes(data)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the bytes allocate"
+            no_value()
+    bind(@&vm, "data", bytes)
+    var code: Code = code_new()
+    code.add_varname("sum")
+    let data_name: i64 = code.add_name("data")
+    let zero: i64 = code.add_constant(Constant.Int(0))
+    emit(@&code, Opcode.LoadConst, zero)
+    emit(@&code, Opcode.StoreFast, 0)
+    emit(@&code, Opcode.LoadGlobal, data_name)
+    let loop_at: i64 = emit(@&code, Opcode.ForIter, 0)
+    emit(@&code, Opcode.LoadFast, 0)
+    emit(@&code, Opcode.BinaryOp, (BinaryOperator.Add as u8) as i64)
+    emit(@&code, Opcode.StoreFast, 0)
+    let back: i64 = emit(@&code, Opcode.Jump, 0)
+    let done: i64 = code.len()
+    emit(@&code, Opcode.LoadFast, 0)
+    emit(@&code, Opcode.Return, 0)
+    patch(@&code, loop_at, done)
+    patch(@&code, back, loop_at)
+    let code_index: i64 = register(@&vm, code)
+    assert int_of(run_ok(@&vm, code_index)) == 294, "97 + 98 + 99"
+    0
+
+[[test]]
+fn test_run_iterates_a_dict_by_key() -> i32
+    var vm: Vm = vm_new()
+    var entries: Vec<DictEntry> = vec_new<DictEntry>()
+    entries.push(DictEntry { key: int_value(@&vm, 1), value: int_value(@&vm, 10) })
+    entries.push(DictEntry { key: int_value(@&vm, 2), value: int_value(@&vm, 20) })
+    let dict: Value = match vm.value_heap().dict(entries)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the dict allocates"
+            no_value()
+    bind(@&vm, "d", dict)
+    var code: Code = code_new()
+    code.add_varname("sum")
+    let d: i64 = code.add_name("d")
+    let zero: i64 = code.add_constant(Constant.Int(0))
+    emit(@&code, Opcode.LoadConst, zero)
+    emit(@&code, Opcode.StoreFast, 0)
+    emit(@&code, Opcode.LoadGlobal, d)
+    let loop_at: i64 = emit(@&code, Opcode.ForIter, 0)
+    emit(@&code, Opcode.LoadFast, 0)
+    emit(@&code, Opcode.BinaryOp, (BinaryOperator.Add as u8) as i64)
+    emit(@&code, Opcode.StoreFast, 0)
+    let back: i64 = emit(@&code, Opcode.Jump, 0)
+    let done: i64 = code.len()
+    emit(@&code, Opcode.LoadFast, 0)
+    emit(@&code, Opcode.Return, 0)
+    patch(@&code, loop_at, done)
+    patch(@&code, back, loop_at)
+    let code_index: i64 = register(@&vm, code)
+    assert int_of(run_ok(@&vm, code_index)) == 3, "the keys 1 and 2"
+    0
+
+[[test]]
+fn test_run_rejects_an_invalid_iterator_handle() -> i32
+    var vm: Vm = vm_new()
+    bind(@&vm, "it", Value.handle(obj_id(77, ObjKind.Generator)))
+    var code: Code = code_new()
+    let it: i64 = code.add_name("it")
+    emit(@&code, Opcode.LoadGlobal, it)
+    emit(@&code, Opcode.ForIter, 0)
+    emit(@&code, Opcode.Return, 0)
+    let code_index: i64 = register(@&vm, code)
+    match run_failure(@&vm, code_index)
+        VmError.InvalidIterator(index) =>
+            assert index == 77, "the stale iterator"
+        _ =>
+            assert false, "a stale iterator handle is invalid"
+    0
+
+[[test]]
+fn test_run_unpacks_a_sequence() -> i32
+    var vm: Vm = vm_new()
+    let numbers: [3]i64 = [1, 2, 3]
+    bind_int_list(@&vm, "xs", @numbers)
+    var code: Code = code_new()
+    code.add_varname("a")
+    code.add_varname("b")
+    code.add_varname("c")
+    let xs: i64 = code.add_name("xs")
+    emit(@&code, Opcode.LoadGlobal, xs)
+    emit(@&code, Opcode.UnpackSequence, 3)
+    emit(@&code, Opcode.StoreFast, 0)
+    emit(@&code, Opcode.StoreFast, 1)
+    emit(@&code, Opcode.StoreFast, 2)
+    emit(@&code, Opcode.LoadFast, 0)
+    emit(@&code, Opcode.LoadFast, 1)
+    emit(@&code, Opcode.BinaryOp, (BinaryOperator.Add as u8) as i64)
+    emit(@&code, Opcode.LoadFast, 2)
+    emit(@&code, Opcode.BinaryOp, (BinaryOperator.Add as u8) as i64)
+    emit(@&code, Opcode.Return, 0)
+    let code_index: i64 = register(@&vm, code)
+    assert int_of(run_ok(@&vm, code_index)) == 6, "1 + 2 + 3 after unpacking"
+    0
+
+[[test]]
+fn test_run_raises_value_error_on_the_wrong_unpack_count() -> i32
+    var vm: Vm = vm_new()
+    let numbers: [2]i64 = [1, 2]
+    bind_int_list(@&vm, "xs", @numbers)
+    var code: Code = code_new()
+    code.add_varname("a")
+    code.add_varname("b")
+    code.add_varname("c")
+    let xs: i64 = code.add_name("xs")
+    emit(@&code, Opcode.LoadGlobal, xs)
+    emit(@&code, Opcode.UnpackSequence, 3)
+    emit(@&code, Opcode.Return, 0)
+    let code_index: i64 = register(@&vm, code)
+    assert run_error(@&vm, code_index) == PyException.ValueError, "not enough values to unpack"
+    0
+
+[[test]]
+fn test_run_raises_type_error_unpacking_a_non_sequence() -> i32
+    var vm: Vm = vm_new()
+    var code: Code = code_new()
+    let five: i64 = code.add_constant(Constant.Int(5))
+    emit(@&code, Opcode.LoadConst, five)
+    emit(@&code, Opcode.UnpackSequence, 1)
+    emit(@&code, Opcode.Return, 0)
+    let code_index: i64 = register(@&vm, code)
+    assert run_error(@&vm, code_index) == PyException.TypeError, "an int is not iterable"
+    0
+
+# ============================================================================
+# Attributes, malformed bytecode and the recursion cap
+# ============================================================================
+
+[[test]]
+fn test_run_raises_attribute_error_until_the_object_model_lands() -> i32
+    var vm: Vm = vm_new()
+    var code: Code = code_new()
+    let one: i64 = code.add_constant(Constant.Int(1))
+    let name: i64 = code.add_name("x")
+    emit(@&code, Opcode.LoadConst, one)
+    emit(@&code, Opcode.LoadAttr, name)
+    emit(@&code, Opcode.Return, 0)
+    let code_index: i64 = register(@&vm, code)
+    assert run_error(@&vm, code_index) == PyException.AttributeError, "LOAD_ATTR"
+
+    var store: Code = code_new()
+    let one_in_store: i64 = store.add_constant(Constant.Int(1))
+    let two: i64 = store.add_constant(Constant.Int(2))
+    let store_name: i64 = store.add_name("x")
+    emit(@&store, Opcode.LoadConst, one_in_store)
+    emit(@&store, Opcode.LoadConst, two)
+    emit(@&store, Opcode.StoreAttr, store_name)
+    emit(@&store, Opcode.Return, 0)
+    let store_index: i64 = register(@&vm, store)
+    assert run_error(@&vm, store_index) == PyException.AttributeError, "STORE_ATTR"
+    0
+
+[[test]]
+fn test_run_rejects_a_program_that_runs_off_the_end() -> i32
+    var vm: Vm = vm_new()
+    var code: Code = code_new()
+    emit(@&code, Opcode.Nop, 0)
+    let code_index: i64 = register(@&vm, code)
+    match run_failure(@&vm, code_index)
+        VmError.BadBytecode(offset) =>
+            assert offset == 1, "the end is not an instruction"
+        _ =>
+            assert false, "running off the end is a bytecode error"
+    0
+
+[[test]]
+fn test_run_rejects_a_missing_code_index() -> i32
+    var vm: Vm = vm_new()
+    match vm.run(3)
+        Ok(_) =>
+            assert false, "code 3 was never registered"
+        Err(error) =>
+            match error
+                VmError.NoCode(index) =>
+                    assert index == 3, "the missing index"
+                _ =>
+                    assert false, "an unregistered code is NoCode"
+    0
+
+[[test]]
+fn test_define_function_validates_its_code_and_arity() -> i32
+    var vm: Vm = vm_new()
+    match vm.define_function(0, 0)
+        Ok(_) =>
+            assert false, "no code is registered"
+        Err(error) =>
+            match error
+                VmError.NoCode(index) =>
+                    assert index == 0, "the missing code"
+                _ =>
+                    assert false, "an unregistered code is NoCode"
+    var code: Code = code_new()
+    code.add_varname("only")
+    let code_index: i64 = register(@&vm, code)
+    match vm.define_function(code_index, 2)
+        Ok(_) =>
+            assert false, "the code has one local"
+        Err(error) =>
+            match error
+                VmError.BadOperand(count) =>
+                    assert count == 2, "the arity"
+                _ =>
+                    assert false, "too many arguments is a bad operand"
+    match vm.define_function(code_index, -1)
+        Ok(_) =>
+            assert false, "a negative arity"
+        Err(error) =>
+            match error
+                VmError.BadOperand(count) =>
+                    assert count == -1, "the negative arity"
+                _ =>
+                    assert false, "a negative arity is a bad operand"
+    0
+
+[[test]]
+fn test_add_code_numbers_the_table_from_zero() -> i32
+    var vm: Vm = vm_new()
+    let first: i64 = register(@&vm, constant_program(Constant.Int(1)))
+    let second: i64 = register(@&vm, constant_program(Constant.Int(2)))
+    assert first == 0, "the first code is zero"
+    assert second == 1, "the next code follows"
+    0
+
+[[test]]
+fn test_py_exception_names_match_python() -> i32
+    assert PyException.TypeError.name().eq("TypeError"), "TypeError"
+    assert PyException.ZeroDivisionError.name().eq("ZeroDivisionError"), "ZeroDivisionError"
+    assert PyException.RecursionError.name().eq("RecursionError"), "RecursionError"
+    assert PyException.UnboundLocalError.name().eq("UnboundLocalError"), "UnboundLocalError"
+    0
+
+# The recursive function `f() { return f() }`, ready to call.
+fn recursive_function(vm: @&Vm) -> Value
+    var code: Code = code_new()
+    let name: i64 = code.add_name("f")
+    emit(@&code, Opcode.LoadGlobal, name)
+    emit(@&code, Opcode.Call, 0)
+    emit(@&code, Opcode.Return, 0)
+    let function: Value = define(vm, code, 0)
+    bind(vm, "f", function)
+    function
+
+[[test]]
+fn test_recursion_stops_at_the_named_cap() -> i32
+    var vm: Vm = vm_new()
+    assert RECURSION_LIMIT == 1000, "CPython's default recursion limit"
+    let function: Value = recursive_function(@&vm)
+    let no_args: Vec<Value> = vec_new<Value>()
+    assert run_function_error(@&vm, function, @no_args) == PyException.RecursionError, "unbounded recursion raises RecursionError"
+    assert vm.frame_depth() == 0, "the frames unwind"
+    0
+
+[[test]]
+fn test_recursion_fuzz_stops_at_a_small_cap_every_time() -> i32
+    var vm: Vm = vm_with_recursion_limit(8)
+    let function: Value = recursive_function(@&vm)
+    let no_args: Vec<Value> = vec_new<Value>()
+    for _ in 0..100
+        assert run_function_error(@&vm, function, @no_args) == PyException.RecursionError, "every run stops at the cap"
+        assert vm.frame_depth() == 0, "every run leaves no frame"
+    0
