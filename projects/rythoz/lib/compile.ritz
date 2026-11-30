@@ -228,6 +228,9 @@ impl Compiler
             Constant(lit) =>
                 let value: Constant = literal_constant(ast, lit)?
                 self.block().emit_const(value)?
+            JoinedStr { values } => self.compile_joined_str(ast, table, values)?
+            FormattedValue { value, conversion, format_spec } =>
+                return Err(CompileError.Malformed)
             Name { id, ctx } =>
                 match ctx
                     Load => self.load_name(ast, table, id)?
@@ -883,6 +886,60 @@ impl Compiler
             self.block().emit_const(Constant.None)?
         Ok(())
 
+    # An f-string: each run of its constant parts is concatenated into one
+    # constant at compile time, each replacement field becomes one
+    # `__format_value__` call, and one `__build_string__` joins the parts. A
+    # string with no replacement field folds to its merged constant.
+    fn compile_joined_str(self: @&Compiler, ast: @&Ast, table: @&SymTable,
+                          values: Seq) -> Result<(), CompileError>
+        let parts: [NodeId] = items_of(ast, values)?
+        let any_field: bool = has_field(ast, parts)?
+        if not any_field
+            return self.block().emit_const(Constant.Text(merged_string(ast, parts)?))
+        let operands: i64 = string_operands(ast, parts)?
+        self.block().emit_helper(BUILD_STRING)?
+        var at: i64 = 0
+        while at < parts.len
+            match string_part(ast, parts[at])?
+                Text(_) => at = self.emit_string_run(ast, parts, at)?
+                Field { value, conversion, format_spec } =>
+                    self.emit_field(ast, table, value, conversion, format_spec)?
+                    at += 1
+        self.block().emit(Opcode.Call, operands)
+
+    # One replacement field as its `__format_value__` call.
+    fn emit_field(self: @&Compiler, ast: @&Ast, table: @&SymTable, value: NodeId,
+                  conversion: i64, format_spec: Seq) -> Result<(), CompileError>
+        self.block().emit_helper(FORMAT_VALUE)?
+        self.compile_node(ast, table, value)?
+        self.block().emit_const(Constant.Int(conversion))?
+        self.compile_optional(ast, table, format_spec)?
+        self.block().emit(Opcode.Call, 3)
+
+    # Emit the run of constant parts starting at `at` as one merged constant
+    # and return the index just past it. A run of one emits its text directly.
+    fn emit_string_run(self: @&Compiler, ast: @&Ast, parts: [NodeId],
+                       at: i64) -> Result<i64, CompileError>
+        var next: i64 = at
+        while next < parts.len
+            match string_part(ast, parts[next])?
+                Text(_) =>
+                    next += 1
+                Field { value, conversion, format_spec } => break
+        if next == at + 1
+            match string_part(ast, parts[at])?
+                Text(id) => self.block().emit_const(Constant.Text(text_of(ast, id)?))?
+                Field { value, conversion, format_spec } => pass
+            return Ok(next)
+        var run: String = string_new()
+        for i in at..next
+            match string_part(ast, parts[i])?
+                Text(id) => run.push_str(text_of(ast, id)?)
+                Field { value, conversion, format_spec } => pass
+        let merged: TextId = ast.intern(run.as_view())
+        self.block().emit_const(Constant.Text(text_of(ast, merged)?))?
+        Ok(next)
+
     # ---------------------------------------------------------------- imports
 
     fn compile_import(self: @&Compiler, ast: @&Ast, table: @&SymTable,
@@ -1380,6 +1437,64 @@ impl Compiler
         self.block().store(collected)
 
 
+
+# One part of an f-string: a run's literal text, or a replacement field with
+# CPython's AST conversion code and its optional format specification node.
+enum StringPart
+    Text(TextId)
+    Field
+        value: NodeId
+        conversion: i64
+        format_spec: Seq
+
+# `id` as an f-string part, or Malformed when the tree puts another node in a
+# string.
+fn string_part(ast: @&Ast, id: NodeId) -> Result<StringPart, CompileError>
+    let node: @Node = match ast.get(id)
+        Some(n) => n
+        None => return Err(CompileError.DanglingNode(id))
+    match node
+        Constant(lit) =>
+            match lit
+                Str(text) => Ok(StringPart.Text(text))
+                _ => Err(CompileError.Malformed)
+        FormattedValue { value, conversion, format_spec } =>
+            Ok(StringPart.Field { value: value, conversion: conversion, format_spec: format_spec })
+        _ => Err(CompileError.Malformed)
+
+# Whether any part of an f-string is a replacement field.
+fn has_field(ast: @&Ast, parts: [NodeId]) -> Result<bool, CompileError>
+    for part in parts
+        match string_part(ast, part)?
+            Text(_) => pass
+            Field { value, conversion, format_spec } => return Ok(true)
+    Ok(false)
+
+# The operands `__build_string__` joins: each replacement field, and each run
+# of adjacent constant parts once.
+fn string_operands(ast: @&Ast, parts: [NodeId]) -> Result<i64, CompileError>
+    var operands: i64 = 0
+    var in_run: bool = false
+    for part in parts
+        match string_part(ast, part)?
+            Text(_) =>
+                if not in_run
+                    operands += 1
+                    in_run = true
+            Field { value, conversion, format_spec } =>
+                operands += 1
+                in_run = false
+    Ok(operands)
+
+# Every constant part of an f-string concatenated, for a string with no field.
+fn merged_string(ast: @&Ast, parts: [NodeId]) -> Result<StrView, CompileError>
+    var text: String = string_new()
+    for part in parts
+        match string_part(ast, part)?
+            Text(id) => text.push_str(text_of(ast, id)?)
+            Field { value, conversion, format_spec } => return Err(CompileError.Malformed)
+    let merged: TextId = ast.intern(text.as_view())
+    text_of(ast, merged)
 
 fn is_starred(ast: @&Ast, id: NodeId) -> bool
     match ast.get(id)
