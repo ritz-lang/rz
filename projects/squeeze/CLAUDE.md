@@ -183,7 +183,7 @@ struct Crc32
 fn crc32_init() -> u32
     return 0xFFFFFFFF
 
-fn crc32_update(state: u32, data: *u8, len: i64) -> u32
+fn crc32_update(state: u32, data: [u8]) -> u32
     # ... implementation
 ```
 
@@ -191,18 +191,20 @@ fn crc32_update(state: u32, data: *u8, len: i64) -> u32
 
 Design APIs that support both one-shot and streaming modes:
 
-```ritz
+```text
 # One-shot (convenience)
-fn crc32(data: *u8, len: i64) -> u32
-    var state: u32 = crc32_init()
-    state = crc32_update(state, data, len)
-    return crc32_final(state)
+fn crc32(data: [u8]) -> u32
+    crc32_final(crc32_update(crc32_init(), data))
 
 # Streaming (for large files)
 fn crc32_init() -> u32
-fn crc32_update(state: u32, data: *u8, len: i64) -> u32
+fn crc32_update(state: u32, data: [u8]) -> u32
 fn crc32_final(state: u32) -> u32
 ```
+
+Bytes are a `[u8]` (`Span<u8>`), which carries its length (STANDARD.md
+S-PTR-2). Some of squeeze's older functions still take a pointer and a
+length; don't add more.
 
 ### 5. Stack-First Memory
 

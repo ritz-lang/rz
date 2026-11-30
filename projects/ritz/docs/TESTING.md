@@ -85,12 +85,14 @@ fn test_arithmetic() -> i32
 ```
 
 **Rules:**
-- Test functions must return `i32`; `0` = pass, anything else = fail.
-- `assert <cond>` evaluates `<cond>`, and on `false` calls `exit(1)` via
-  inline syscall (see `ritz0/emitter_llvmlite.py:_emit_assert`). It does
-  *not* return — control never reaches the next line.
-- `assert <cond>, c"message"` — same, but the message is currently
-  ignored by the runner. Useful as a comment for readers.
+- A test takes no parameters and returns an integer (`0` = pass, anything
+  else = fail) or nothing (LANGUAGE_SPEC.md §17.1).
+- `assert <cond>` evaluates `<cond>`, and on `false` writes its diagnostic to
+  stderr and exits with status 1. It does *not* return — control never
+  reaches the next line. A comparison prints both sides.
+- `assert <cond>, "message"` — same, with the message in the diagnostic. The
+  message is a `"..."` literal; a `c"..."` message is refused (§19.2).
+- `assert` is allowed only in `[[test]]` and `[[test_helper]]` functions.
 - Helper functions in the same file (without `[[test]]`) are linked into
   every test binary that uses them.
 
@@ -236,17 +238,15 @@ subprocess, so pids differ per test. No collisions.
 
 ### 3. `assert` is a hard exit, not a return
 
-`assert` lowers to inline assembly: `syscall(60, 1)` on x86_64 if the
-condition is false. The process exits with code 1 immediately —
+A failed `assert` writes its diagnostic and exits the process with code 1 —
 control never reaches subsequent statements, no cleanup runs. This
 matters because:
 
 - Test code that allocates resources after an assert will leak them
   if the assert fires (usually fine in short test processes).
-- Differentiated exit codes for debugging: replace `assert X` with
-  `if !X { sys_exit(70 + variant); }` to get a unique code per failure
-  path. The runner reports `exited with code 70`, telling you exactly
-  which assertion broke without needing stderr (which is captured).
+- To tell failures apart, give each `assert` its own message, or put the
+  check in a `[[test_helper]]`: the diagnostic names the failing test's line
+  and the runner shows the captured stderr of a test that did not pass.
 
 ### 4. Move intentional-failure tests to `examples/`, not `test/`
 
@@ -543,7 +543,7 @@ the replay stays exact.
 | Attribute | Status | Description |
 |---|---|---|
 | `[[test]]` | ✅ Implemented | Function-level annotation; runner compiles + runs each |
-| `@test` | ⚠️ Deprecated | Older syntax, still parses but the migration to `[[test]]` is complete in tier 1/2 |
+| `@test` | ❌ Removed | No longer parses: `@` is the reference operator (LANGUAGE_SPEC.md §17.3) |
 | `[[test(should_fail)]]` | ❌ Not implemented | Test expected to exit non-zero (would unblock isolation_demo) |
 | `[[test(timeout = N)]]` | ❌ Not implemented | Per-test timeout |
 | `[[test(skip)]]` | ❌ Not implemented | Skip unless explicitly requested |

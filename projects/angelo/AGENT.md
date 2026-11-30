@@ -49,60 +49,16 @@ Angelo does NOT handle:
 
 ## Ritz Coding Guidelines
 
-### Parameter Syntax
+Write Ritz from the rule book, not from memory and not from older code in
+this project:
 
-| Syntax | Meaning | Usage |
-|--------|---------|-------|
-| `x: T` | Const borrow | Default (~70% of params) |
-| `x:& T` | Mutable borrow | When modifying the value |
-| `x:= T` | Move ownership | When taking ownership |
-
-**NO SPACE between `:` and modifier!** Write `:&` not `: &`
-
-```ritz
-fn load_font(path: StrView) -> Result<Font, Error>
-fn render_glyph(font: Font, codepoint: u32, cache:& GlyphCache) -> Glyph
-fn shape_text(font: Font, text: StrView) -> Vec<ShapedGlyph>
-```
-
-### Reference Syntax
-
-| Syntax | Meaning |
-|--------|---------|
-| `@x` | Take immutable reference |
-| `@&x` | Take mutable reference |
-| `@T` | Immutable reference type |
-| `@&T` | Mutable reference type |
-
-### Logical Operators
-
-Use **words**, not symbols:
-- `and` not `&&`
-- `or` not `||`
-- `not` not `!`
-
-```ritz
-if font.is_valid() and glyph.has_outline()
-    render(glyph)
-```
-
-### String Literals
-
-```ritz
-"hello"              # StrView (zero-copy) — DEFAULT
-String.from("hello") # String (heap-allocated)
-c"hello"             # *u8 for FFI ONLY
-```
-
-### Testing
-
-```ritz
-[[test]]
-fn test_font_loading() -> i32
-    let font = load_font("test/fixtures/DejaVuSans.ttf").unwrap()
-    assert font.family_name() == "DejaVu Sans"
-    0
-```
+- [`.claude/rules/ritz.md`](../../.claude/rules/ritz.md), the core card: the
+  syntax you will get wrong, how parameters, errors and ownership are
+  written, the shape of a module, the comment rule.
+- The topic pages it indexes under `.claude/skills/ritz/` (text, errors,
+  ownership, types, numbers, design, performance, safety, async).
+- [`projects/ritz/docs/STANDARD.md`](../ritz/docs/STANDARD.md), the rules
+  themselves, and `/ritz-review` on your diff before you commit.
 
 ---
 

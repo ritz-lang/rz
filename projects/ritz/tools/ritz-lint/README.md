@@ -4,27 +4,19 @@ AI-powered Ritz code reviewer that catches "C developer code in Ritz clothing".
 
 ## What It Catches
 
-| Anti-Pattern | Idiomatic Ritz |
-|--------------|----------------|
-| `fn foo(x: *T)` | `fn foo(x: T)` (const borrow) |
-| `fn foo(x: *mut T)` | `fn foo(x:& T)` (mutable borrow) |
-| `c"string"` | `"string"` (StrView default) |
-| `@test` | `[[test]]` |
-| `&&` / `\|\|` / `!` | `and` / `or` / `not` |
-| `if ptr != null` | `match opt { Some(x) => ... }` |
-| Missing `defer` | Resource cleanup with `defer` |
-| Excessive `var` | Prefer `let` (immutable by default) |
+Whole files, against the rule book: its prompt is built at run time from
+`.claude/rules/ritz.md` (the core card) and `projects/ritz/docs/REVIEW.md`
+(the checklist), so it cannot drift from them. Each issue names the REVIEW.md
+item it breaks and the Ritz to write instead.
+
+To review a *change*, use `/ritz-review` or the pull-request bot
+(`.claude/skills/ritz-review/`): they read a diff in tiers, from the
+structure down to single lines. This tool is the pre-commit form of the same
+rules for whole files.
 
 ## Requirements
 
 - `claude` CLI installed and authenticated
-- Works with Claude Max subscription (no API key needed)
-
-## The Purist
-
-This linter is **intentionally strict**. It's not here to make suggestions — it's here to enforce idiomatic Ritz. If your code looks like C, it will tell you. Harshly.
-
-See [PR_CHECKLIST.md](../../docs/PR_CHECKLIST.md) for the full PR readiness process.
 
 ## Usage
 
@@ -111,11 +103,11 @@ git commit --no-verify
 ## How It Works
 
 1. Collects all `.ritz` files from the target path
-2. Sends code to Claude (via `claude` CLI) with a purist system prompt
+2. Sends code to Claude (via `claude` CLI) with the rule book as its system prompt
 3. Parses the structured JSON response
 4. Outputs formatted lint results with harsh but helpful feedback
 
-The system prompt embeds the current Ritz idioms and enforces them strictly.
+The system prompt is the rule book as it stands in the checkout.
 
 ## Cost
 

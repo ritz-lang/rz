@@ -50,64 +50,16 @@ Tempest is a complete web browser built on the Ritz ecosystem. It consumes stand
 
 ## Ritz Coding Guidelines
 
-### Parameter Syntax
+Write Ritz from the rule book, not from memory and not from older code in
+this project:
 
-| Syntax | Meaning | Usage |
-|--------|---------|-------|
-| `x: T` | Const borrow | Default (~70% of params) |
-| `x:& T` | Mutable borrow | When modifying the value |
-| `x:= T` | Move ownership | When taking ownership |
-
-**NO SPACE between `:` and modifier!** Write `:&` not `: &`
-
-```ritz
-fn render_page(document: Document) -> Bitmap    # const borrow
-fn update_tab(tab:& Tab)                        # mutable borrow
-fn close_tab(tab:= Tab)                         # move ownership
-
-# Call sites are always clean
-render_page(doc)
-update_tab(tab)
-close_tab(tab)
-```
-
-### Reference Syntax
-
-| Syntax | Meaning |
-|--------|---------|
-| `@x` | Take immutable reference |
-| `@&x` | Take mutable reference |
-| `@T` | Immutable reference type |
-| `@&T` | Mutable reference type |
-
-### String Literals
-
-```ritz
-"hello"              # StrView (zero-copy) — DEFAULT
-String.from("hello") # String (heap-allocated)
-c"hello"             # *u8 for FFI ONLY
-```
-
-### Testing
-
-```ritz
-[[test]]
-fn test_url_parsing() -> i32
-    let url = parse_url("https://example.com/path")
-    assert url.host == "example.com"
-    0
-```
-
-### Error Handling
-
-```ritz
-fn fetch_page(url: StrView) -> Result<Response, Error>
-    let conn = connect(url)?
-    defer conn.close()
-
-    let response = conn.request("GET", url)?
-    Ok(response)
-```
+- [`.claude/rules/ritz.md`](../../.claude/rules/ritz.md), the core card: the
+  syntax you will get wrong, how parameters, errors and ownership are
+  written, the shape of a module, the comment rule.
+- The topic pages it indexes under `.claude/skills/ritz/` (text, errors,
+  ownership, types, numbers, design, performance, safety, async).
+- [`projects/ritz/docs/STANDARD.md`](../ritz/docs/STANDARD.md), the rules
+  themselves, and `/ritz-review` on your diff before you commit.
 
 ---
 
