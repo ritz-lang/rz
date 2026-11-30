@@ -89,7 +89,7 @@ def test_each_skeleton_package_wires_the_help_and_version_switches(name):
     assert cli.is_file(), (
         f"{name}: src/main.ritz has no -h/-V switches and no lib/cli.ritz")
     text = cli.read_text()
-    for flag in ('"-h"', '"--help"', '"-V"', '"--version"'):
+    for flag in ("-h", "--help", "-V", "--version"):
         assert flag in text, f"{name}: lib/cli.ritz does not handle {flag}"
 
 
