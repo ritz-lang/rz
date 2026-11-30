@@ -1,0 +1,585 @@
+# object: the ordinary z8 object, its properties, elements and hidden shape.
+#
+# An object is a side-table entry named by a Handle: the shape it currently
+# has, its fast property slots, its indexed elements, a dictionary once the
+# fast store is exceeded, its prototype link and whether it is extensible
+# (docs/DESIGN.md §6.1). The heap's object table owns the handle space; this
+# module owns the per-kind payload, as §5.1 models it, so nothing here exposes
+# a raw pointer and a Value's handle stays a plain index.
+#
+# Properties are fast until FAST_PROPERTY_MAX, then a dictionary that preserves
+# insertion order; a delete moves the affected object to the dictionary and
+# leaves every other object sharing its shape untouched. The indexed store
+# and its kind transitions live in lib/elements.
+
+pub import lib.elements
+import lib.shape {
+    Attributes,
+    PropertyKey,
+    ShapeId,
+    ShapeTable,
+    attributes_data,
+    shape_table_new
+}
+import lib.value { Handle, Value }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.indexmap { IndexMap, indexmap_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+# A fast object holds at most this many properties; the next one goes to the
+# dictionary, so no object ever builds an unbounded shape chain.
+pub const FAST_PROPERTY_MAX: i64 = 64
+
+# The largest array length JavaScript allows (2^32 - 1).
+pub const MAX_ARRAY_LENGTH: i64 = 4_294_967_295
+
+# A prototype walk deeper than this is a cycle, not a chain.
+const PROTOTYPE_CHAIN_MAX: i64 = 1_000
+
+# Why an object operation was refused.
+pub enum ObjectError
+    StaleHandle         # the handle names no live object
+    NotExtensible       # the object may not gain a property
+    NotWritable         # the property may not change value
+    NotConfigurable     # the property may not be deleted or redefined
+    PrototypeCycle      # the prototype link would close a cycle
+    InvalidLength       # an array length outside 0..=MAX_ARRAY_LENGTH
+    NotAnArray          # the object has no length internal slot
+    OutOfMemory         # a table could not grow
+
+impl ObjectError
+    # A sentence naming the failure, for a diagnostic.
+    pub fn describe(self: ObjectError) -> StrView
+        match self
+            StaleHandle => "the handle names no live object"
+            NotExtensible => "the object is not extensible"
+            NotWritable => "the property is not writable"
+            NotConfigurable => "the property is not configurable"
+            PrototypeCycle => "the prototype link would close a cycle"
+            InvalidLength => "the array length is invalid"
+            NotAnArray => "the object has no array length"
+            OutOfMemory => "the object table is out of memory"
+
+# An array's length internal slot, kept apart from ordinary properties.
+pub struct ArraySlots
+    length: i64
+
+# The kind-specific part of an object. A match over it is how a caller tells
+# an array's length from an ordinary property.
+pub enum InternalSlots
+    Ordinary
+    Array(ArraySlots)
+    Function
+
+# One named property in dictionary mode: its value and its attributes.
+struct PropertySlot
+    value: Value
+    attributes: Attributes
+
+# A property slot with `value` and `attributes`.
+fn property_slot(value: Value, attributes: Attributes) -> PropertySlot
+    PropertySlot { value: value, attributes: attributes }
+
+# One object of the side table, named by its Handle index.
+struct Object
+    shape: ShapeId
+    slots: Vec<Value>                       # fast properties, by shape offset
+    elements: Elements
+    dictionary: IndexMap<PropertyKey, PropertySlot>   # authoritative when dictionary_mode
+    dictionary_mode: bool
+    prototype: Option<Handle>
+    extensible: bool
+    internal: InternalSlots
+
+# The object side table, and the shape tree its objects share.
+pub struct ObjectStore
+    objects: Vec<Object>
+    shapes: ShapeTable
+
+# An empty store: no objects, no shapes. The first base shape is created on
+# the first object.
+pub fn object_store_new() -> ObjectStore
+    ObjectStore {
+        objects: vec_with_cap<Object>(16),
+        shapes: shape_table_new()
+    }
+
+# The store owns each object's tables: a Vec frees its buffer but not its
+# elements, so they are moved out one by one (ownership.md).
+impl Drop for ObjectStore
+    fn drop(self: @&ObjectStore)
+        while self.objects.len > 0
+            let gone: Object = self.objects.pop()
+
+# True when both attribute sets agree in every bit a transition is keyed by.
+fn attributes_equal(first: Attributes, second: Attributes) -> bool
+    first.enumerable == second.enumerable and
+        first.writable == second.writable and
+        first.configurable == second.configurable
+
+# An array's length, or None for an object without the internal slot.
+fn array_length_slot(entry: @Object) -> Option<i64>
+    match @entry.internal
+        InternalSlots.Array(slots) => Some(slots.length)
+        InternalSlots.Ordinary => None
+        InternalSlots.Function => None
+
+# True for an array (it has a length internal slot).
+fn object_is_array(entry: @Object) -> bool
+    match entry.internal
+        InternalSlots.Array(_) => true
+        InternalSlots.Ordinary => false
+        InternalSlots.Function => false
+
+# The dictionary of an object in dictionary mode, lent, or None in fast mode.
+fn dictionary(entry: @Object) -> Option<@IndexMap<PropertyKey, PropertySlot>>
+    if not entry.dictionary_mode
+        return None
+    Some(@entry.dictionary)
+
+# The dictionary of an object, writable, or None in fast mode.
+fn dictionary_mut(entry: @&Object) -> Option<@&IndexMap<PropertyKey, PropertySlot>>
+    if not entry.dictionary_mode
+        return None
+    Some(@&entry.dictionary)
+
+# The attributes `key` has in `shape`, or the assignment defaults.
+fn attributes_in(shapes: @ShapeTable, shape: ShapeId, key: PropertyKey) -> Attributes
+    shapes.attributes_of(shape, key).unwrap_or(attributes_data())
+
+# The fast named property `key` holds, or None when it is absent.
+fn fast_named(shapes: @ShapeTable, entry: @Object, key: PropertyKey) -> Option<Value>
+    match shapes.offset_of(entry.shape, key)
+        Some(offset) =>
+            if offset < 0 or offset >= entry.slots.len
+                return None
+            Some(entry.slots[offset])
+        None => None
+
+# The own named property `key` holds, or None when it is absent.
+fn own_named(shapes: @ShapeTable, entry: @Object, key: PropertyKey) -> Option<Value>
+    match dictionary(entry)
+        Some(map) =>
+            match map.get(key)
+                Some(slot) => Some(slot.value)
+                None => None
+        None => fast_named(shapes, entry, key)
+
+# Set a named property on an object already in dictionary mode.
+fn dictionary_set(entry: @&Object, key: PropertyKey, value: Value,
+                  extensible: bool) -> Result<(), ObjectError>
+    let map: @&IndexMap<PropertyKey, PropertySlot> = match dictionary_mut(entry)
+        Some(found) => found
+        None => return Err(ObjectError.OutOfMemory)
+    match map.get(key)
+        Some(slot) =>
+            if not slot.attributes.writable
+                return Err(ObjectError.NotWritable)
+            map.insert(key, property_slot(value, slot.attributes))
+            Ok(())
+        None =>
+            if not extensible
+                return Err(ObjectError.NotExtensible)
+            map.insert(key, property_slot(value, attributes_data()))
+            Ok(())
+
+# Delete a named property from an object already in dictionary mode.
+fn dictionary_delete(entry: @&Object, key: PropertyKey) -> Result<bool, ObjectError>
+    let map: @&IndexMap<PropertyKey, PropertySlot> = match dictionary_mut(entry)
+        Some(found) => found
+        None => return Err(ObjectError.OutOfMemory)
+    match map.get(key)
+        Some(slot) =>
+            if not slot.attributes.configurable
+                return Ok(false)
+            map.shift_remove(key)
+            Ok(true)
+        None => Ok(true)
+
+# The own property `key` names, dispatching an index key to the elements.
+fn own_value(shapes: @ShapeTable, entry: @Object, key: PropertyKey) -> Option<Value>
+    if key.is_index()
+        return entry.elements.get(key.id())
+    own_named(shapes, entry, key)
+
+# Move `entry` to dictionary mode: every fast key becomes an ordered entry and
+# the shape returns to its prototype's base. One-way, as §6.2 requires.
+fn to_dictionary(shapes: @&ShapeTable, entry: @&Object)
+    if entry.dictionary_mode
+        return
+    let keys: Vec<PropertyKey> = shapes.keys(entry.shape)
+    var map: IndexMap<PropertyKey, PropertySlot> = indexmap_new<PropertyKey, PropertySlot>()
+    for i in 0..keys.len
+        if i < entry.slots.len
+            let found: Option<Attributes> = shapes.attributes_of(entry.shape, keys[i])
+            let attributes: Attributes = found.unwrap_or(attributes_data())
+            map.insert(keys[i], property_slot(entry.slots[i], attributes))
+    entry.dictionary = map
+    entry.dictionary_mode = true
+    entry.slots = vec_new<Value>()
+    entry.shape = shapes.base_shape(entry.prototype)
+
+# Add a named property that `entry` does not already own. It goes to the
+# dictionary when the fast store is full or the object is already in
+# dictionary mode; otherwise one shape transition extends the fast store.
+fn add_named(shapes: @&ShapeTable, entry: @&Object, key: PropertyKey, value: Value,
+             attributes: Attributes) -> Result<(), ObjectError>
+    if not entry.extensible
+        return Err(ObjectError.NotExtensible)
+    if entry.dictionary_mode or shapes.key_count(entry.shape) >= FAST_PROPERTY_MAX
+        to_dictionary(shapes, entry)
+        match dictionary_mut(entry)
+            Some(map) =>
+                map.insert(key, property_slot(value, attributes))
+                return Ok(())
+            None => return Err(ObjectError.OutOfMemory)
+    let next: ShapeId = shapes.transition(entry.shape, key, attributes)
+    if not entry.slots.push(value)
+        return Err(ObjectError.OutOfMemory)
+    entry.shape = next
+    Ok(())
+
+# Resize the indexed store when an array's length changes.
+fn resize_elements(entry: @&Object, old: i64, length: i64)
+    if length < old
+        entry.elements.truncate(length)
+    else if length > old and entry.elements.holes_needed_for(length)
+        entry.elements.make_holey()
+
+# An array's length at least `needed`, when the object is an array.
+fn grow_array_length(entry: @&Object, needed: i64)
+    match @entry.internal
+        InternalSlots.Array(slots) =>
+            if needed > slots.length
+                entry.internal = InternalSlots.Array(ArraySlots { length: needed })
+        InternalSlots.Ordinary => pass
+        InternalSlots.Function => pass
+
+impl ObjectStore
+    # The object `target` names, or StaleHandle when there is none.
+    fn object_at(self: @ObjectStore, target: Handle) -> Result<@Object, ObjectError>
+        let index: i64 = target.index() as i64
+        if index < 0 or index >= self.objects.len
+            return Err(ObjectError.StaleHandle)
+        Ok(@self.objects[index])
+
+    # The object `target` names, writable.
+    fn object_at_mut(self: @&ObjectStore, target: Handle) -> Result<@&Object, ObjectError>
+        let index: i64 = target.index() as i64
+        if index < 0 or index >= self.objects.len
+            return Err(ObjectError.StaleHandle)
+        Ok(@&self.objects[index])
+
+    # True when following `prototype` from `ancestor` never reaches `target`,
+    # so linking `target` to `ancestor` opens no cycle.
+    fn link_is_acyclic(self: @ObjectStore, target: Handle,
+                       ancestor: Handle) -> Result<bool, ObjectError>
+        if ancestor.index() == target.index()
+            return Ok(false)
+        var current: Handle = ancestor
+        var depth: i64 = 0
+        while depth <= PROTOTYPE_CHAIN_MAX
+            let entry: @Object = self.object_at(current)?
+            match entry.prototype
+                Some(parent) =>
+                    if parent.index() == target.index()
+                        return Ok(false)
+                    current = parent
+                None => return Ok(true)
+            depth = depth + 1
+        Ok(false)
+
+    # Create an object with `prototype` and the given internal slots. The
+    # prototype must be live; the new object is extensible and fast.
+    pub fn create(self: @&ObjectStore, prototype: Option<Handle>,
+                  internal: InternalSlots) -> Result<Handle, ObjectError>
+        match prototype
+            Some(ancestor) =>
+                self.object_at(ancestor)?
+            None => pass
+        let index: i64 = self.objects.len
+        let entry: Object = Object {
+            shape: self.shapes.base_shape(prototype),
+            slots: vec_new<Value>(),
+            elements: elements_new(),
+            dictionary: indexmap_new<PropertyKey, PropertySlot>(),
+            dictionary_mode: false,
+            prototype: prototype,
+            extensible: true,
+            internal: internal
+        }
+        if not self.objects.push(entry)
+            return Err(ObjectError.OutOfMemory)
+        Ok(Handle.new(index as u32))
+
+    # An ordinary object: a plain property bag with `prototype`.
+    pub fn create_ordinary(self: @&ObjectStore,
+                           prototype: Option<Handle>) -> Result<Handle, ObjectError>
+        self.create(prototype, InternalSlots.Ordinary)
+
+    # An array: an ordinary object plus a length internal slot, starting empty.
+    pub fn create_array(self: @&ObjectStore,
+                        prototype: Option<Handle>) -> Result<Handle, ObjectError>
+        self.create(prototype, InternalSlots.Array(ArraySlots { length: 0 }))
+
+    # The value of `key`, following the prototype chain; undefined when the
+    # chain has no such property. A chain deeper than PROTOTYPE_CHAIN_MAX is
+    # a cycle and is refused rather than walked forever.
+    pub fn get(self: @ObjectStore, target: Handle, key: PropertyKey) -> Result<Value, ObjectError>
+        var current: Handle = target
+        var depth: i64 = 0
+        while depth <= PROTOTYPE_CHAIN_MAX
+            let entry: @Object = self.object_at(current)?
+            match own_value(@self.shapes, entry, key)
+                Some(found) => return Ok(found)
+                None => pass
+            match entry.prototype
+                Some(parent) => current = parent
+                None => return Ok(Value.from_undefined())
+            depth = depth + 1
+        Err(ObjectError.PrototypeCycle)
+
+    # True when `key` is present on the object or its prototype chain.
+    pub fn has(self: @ObjectStore, target: Handle, key: PropertyKey) -> Result<bool, ObjectError>
+        var current: Handle = target
+        var depth: i64 = 0
+        while depth <= PROTOTYPE_CHAIN_MAX
+            let entry: @Object = self.object_at(current)?
+            match own_value(@self.shapes, entry, key)
+                Some(_) => return Ok(true)
+                None => pass
+            match entry.prototype
+                Some(parent) => current = parent
+                None => return Ok(false)
+            depth = depth + 1
+        Err(ObjectError.PrototypeCycle)
+
+    # True when the object itself owns `key`, without looking at prototypes.
+    pub fn has_own(self: @ObjectStore, target: Handle,
+                   key: PropertyKey) -> Result<bool, ObjectError>
+        let entry: @Object = self.object_at(target)?
+        match own_value(@self.shapes, entry, key)
+            Some(_) => Ok(true)
+            None => Ok(false)
+
+    # Store `value` at `key`. An existing writable property updates in place;
+    # an absent one is added when the object is extensible. An index key goes
+    # to the elements, where an array's length follows it.
+    pub fn set(self: @&ObjectStore, target: Handle, key: PropertyKey,
+               value: Value) -> Result<(), ObjectError>
+        if key.is_index()
+            return self.set_element(target, key.id(), value)
+        let entry: @&Object = self.object_at_mut(target)?
+        let extensible: bool = entry.extensible
+        if entry.dictionary_mode
+            return dictionary_set(entry, key, value, extensible)
+        match self.shapes.offset_of(entry.shape, key)
+            Some(offset) =>
+                let attributes: Attributes = attributes_in(@self.shapes, entry.shape, key)
+                if not attributes.writable
+                    return Err(ObjectError.NotWritable)
+                entry.slots.set(offset, value)
+                return Ok(())
+            None => pass
+        add_named(@&self.shapes, entry, key, value, attributes_data())
+
+    # Define `key` with explicit `attributes`, as Object.defineProperty does:
+    # the attributes take part in the shape transition, and an existing
+    # non-configurable property only takes a compatible redefine.
+    pub fn define(self: @&ObjectStore, target: Handle, key: PropertyKey, value: Value,
+                  attributes: Attributes) -> Result<(), ObjectError>
+        if key.is_index()
+            return self.set_element(target, key.id(), value)
+        let entry: @&Object = self.object_at_mut(target)?
+        match dictionary_mut(entry)
+            Some(map) =>
+                map.insert(key, property_slot(value, attributes))
+                return Ok(())
+            None => pass
+        match self.shapes.offset_of(entry.shape, key)
+            Some(offset) =>
+                let current: Attributes = attributes_in(@self.shapes, entry.shape, key)
+                if current.configurable or attributes_equal(current, attributes)
+                    entry.slots.set(offset, value)
+                    return Ok(())
+                return Err(ObjectError.NotConfigurable)
+            None => pass
+        add_named(@&self.shapes, entry, key, value, attributes)
+
+    # Delete the own property `key`. True when nothing (or nothing deletable
+    # was there); false when the property is not configurable. Deleting a
+    # fast property moves this object, and only this object, to dictionary
+    # mode. An index key deletes an element and leaves a hole.
+    pub fn delete(self: @&ObjectStore, target: Handle,
+                  key: PropertyKey) -> Result<bool, ObjectError>
+        if key.is_index()
+            return self.delete_element(target, key.id())
+        let entry: @&Object = self.object_at_mut(target)?
+        if entry.dictionary_mode
+            return dictionary_delete(entry, key)
+        match self.shapes.offset_of(entry.shape, key)
+            Some(_) =>
+                let attributes: Attributes = attributes_in(@self.shapes, entry.shape, key)
+                if not attributes.configurable
+                    return Ok(false)
+                to_dictionary(@&self.shapes, entry)
+                dictionary_delete(entry, key)
+            None => Ok(true)
+
+    # Every own property key: array indices ascending first, then the named
+    # keys in insertion order, as the spec's OwnPropertyKeys orders them.
+    pub fn own_keys(self: @ObjectStore, target: Handle) -> Result<Vec<PropertyKey>, ObjectError>
+        let entry: @Object = self.object_at(target)?
+        var out: Vec<PropertyKey> = vec_new<PropertyKey>()
+        let indices: Vec<i64> = entry.elements.indices()
+        for i in 0..indices.len
+            out.push(PropertyKey.index(indices[i]))
+        match dictionary(entry)
+            Some(map) =>
+                var it = map.iter()
+                loop
+                    match it.next()
+                        Some(item) => out.push(*item.key)
+                        None => break
+            None =>
+                let names: Vec<PropertyKey> = self.shapes.keys(entry.shape)
+                for i in 0..names.len
+                    out.push(names[i])
+        Ok(out)
+
+    # The prototype link, or None when the object has no prototype.
+    pub fn prototype(self: @ObjectStore, target: Handle) -> Result<Option<Handle>, ObjectError>
+        let entry: @Object = self.object_at(target)?
+        Ok(entry.prototype)
+
+    # Point `target` at `prototype`, or detach it with None. A link that would
+    # close a cycle is refused; a change reshapes the fast properties under
+    # the new prototype's base shape and invalidates every cached offset.
+    pub fn set_prototype(self: @&ObjectStore, target: Handle,
+                         prototype: Option<Handle>) -> Result<(), ObjectError>
+        match prototype
+            Some(ancestor) =>
+                if not self.link_is_acyclic(target, ancestor)?
+                    return Err(ObjectError.PrototypeCycle)
+            None => pass
+        let view: @Object = self.object_at(target)?
+        let is_dictionary: bool = view.dictionary_mode
+        let keys: Vec<PropertyKey> = self.shapes.keys(view.shape)
+        var values: Vec<Value> = vec_with_cap<Value>(keys.len)
+        var attributes: Vec<Attributes> = vec_with_cap<Attributes>(keys.len)
+        for i in 0..keys.len
+            if i < view.slots.len
+                values.push(view.slots[i])
+            else
+                values.push(Value.from_undefined())
+            let found: Option<Attributes> = self.shapes.attributes_of(view.shape, keys[i])
+            attributes.push(found.unwrap_or(attributes_data()))
+        let entry: @&Object = self.object_at_mut(target)?
+        entry.prototype = prototype
+        if not is_dictionary
+            entry.shape = self.shapes.base_shape(prototype)
+            entry.slots = vec_new<Value>()
+            for j in 0..keys.len
+                let next: ShapeId = self.shapes.transition(entry.shape, keys[j], attributes[j])
+                entry.slots.push(values[j])
+                entry.shape = next
+        self.shapes.invalidate()
+        Ok(())
+
+    # True while new properties may be added.
+    pub fn is_extensible(self: @ObjectStore, target: Handle) -> Result<bool, ObjectError>
+        let entry: @Object = self.object_at(target)?
+        Ok(entry.extensible)
+
+    # Set whether new properties may be added; existing ones stay put.
+    pub fn set_extensible(self: @&ObjectStore, target: Handle,
+                          extensible: bool) -> Result<(), ObjectError>
+        let entry: @&Object = self.object_at_mut(target)?
+        entry.extensible = extensible
+        Ok(())
+
+    # The shape `target` currently has.
+    pub fn shape_of(self: @ObjectStore, target: Handle) -> Result<ShapeId, ObjectError>
+        let entry: @Object = self.object_at(target)?
+        Ok(entry.shape)
+
+    # How many shapes are interned in the realm's shape table.
+    pub fn shape_count(self: @ObjectStore) -> i64
+        self.shapes.shape_count()
+
+    # True when the object's named properties are in the dictionary.
+    pub fn is_dictionary(self: @ObjectStore, target: Handle) -> Result<bool, ObjectError>
+        let entry: @Object = self.object_at(target)?
+        Ok(entry.dictionary_mode)
+
+    # The number of fast named properties; zero in dictionary mode.
+    pub fn fast_property_count(self: @ObjectStore, target: Handle) -> Result<i64, ObjectError>
+        let entry: @Object = self.object_at(target)?
+        if entry.dictionary_mode
+            return Ok(0)
+        Ok(self.shapes.key_count(entry.shape))
+
+    # True when the object has an array length internal slot.
+    pub fn is_array(self: @ObjectStore, target: Handle) -> Result<bool, ObjectError>
+        let entry: @Object = self.object_at(target)?
+        Ok(object_is_array(entry))
+
+    # The array length, or NotAnArray for an object without the slot.
+    pub fn array_length(self: @ObjectStore, target: Handle) -> Result<i64, ObjectError>
+        let entry: @Object = self.object_at(target)?
+        match array_length_slot(entry)
+            Some(found) => Ok(found)
+            None => Err(ObjectError.NotAnArray)
+
+    # Set an array's length: a smaller length drops the tail, a larger one
+    # leaves holes. Outside 0..=MAX_ARRAY_LENGTH is InvalidLength. The object
+    # must be an array and the new length is checked before anything changes.
+    pub fn set_array_length(self: @&ObjectStore, target: Handle,
+                            length: i64) -> Result<(), ObjectError>
+        let entry: @&Object = self.object_at_mut(target)?
+        let old: i64 = match array_length_slot(entry)
+            Some(found) => found
+            None => return Err(ObjectError.NotAnArray)
+        if length < 0 or length > MAX_ARRAY_LENGTH
+            return Err(ObjectError.InvalidLength)
+        resize_elements(entry, old, length)
+        entry.internal = InternalSlots.Array(ArraySlots { length: length })
+        Ok(())
+
+    # The elements layout: packed or holey smi/double/object, or dictionary.
+    pub fn element_kind(self: @ObjectStore, target: Handle) -> Result<ElementsKind, ObjectError>
+        let entry: @Object = self.object_at(target)?
+        Ok(entry.elements.kind())
+
+    # The element at `index`, or undefined for a hole or an absent index.
+    pub fn get_element(self: @ObjectStore, target: Handle,
+                       index: i64) -> Result<Value, ObjectError>
+        let entry: @Object = self.object_at(target)?
+        match entry.elements.get(index)
+            Some(found) => Ok(found)
+            None => Ok(Value.from_undefined())
+
+    # Store `value` at element `index`. A gap makes the store holey, a wider
+    # value widens its class, an index past ELEMENTS_FAST_MAX moves the store
+    # to the dictionary, and an array's length grows to cover the index.
+    pub fn set_element(self: @&ObjectStore, target: Handle, index: i64,
+                       value: Value) -> Result<(), ObjectError>
+        if index < 0
+            return Err(ObjectError.InvalidLength)
+        let entry: @&Object = self.object_at_mut(target)?
+        let is_array: bool = object_is_array(entry)
+        if not entry.elements.set(index, value)
+            return Err(ObjectError.OutOfMemory)
+        if is_array
+            grow_array_length(entry, index + 1)
+        Ok(())
+
+    # Delete element `index`, leaving a hole; the length is unchanged. Always
+    # true, because an array index is configurable.
+    pub fn delete_element(self: @&ObjectStore, target: Handle,
+                          index: i64) -> Result<bool, ObjectError>
+        let entry: @&Object = self.object_at_mut(target)?
+        entry.elements.delete(index)
+        Ok(true)
