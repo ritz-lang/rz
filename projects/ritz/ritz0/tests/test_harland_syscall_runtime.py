@@ -66,6 +66,8 @@ AREAS = {
         "sys_sync_handler",
         "sys_getdents64_handler",  # Getdents64 (217), #4947
         "sys_rename_handler",  # Rename (82), #4959
+        "sys_openat_handler", "sys_mkdirat_handler",  # Openat (257), Mkdirat (258), #5234
+        "at_base",
     ],
     "ipc": [
         "sys_channel_create_handler", "sys_ipc_send_handler", "sys_ipc_recv_handler",
@@ -262,8 +264,8 @@ def test_table_registers_handlers_imported_from_their_area():
     # Unlink (84, 87, #4957); 58 with Pipe and SpawnIo (29, 90, #4955); 59
     # with DrvNotifyWait (231, #4876); 64 with WaitNohang, Kill, Nanosleep,
     # ClockGettime (91-94) and Rename (82, #4959); 65 with GetRandom (232,
-    # the kernel CSPRNG).
-    assert len(regs) == 65, regs
+    # the kernel CSPRNG); 67 with Openat (257) and Mkdirat (258, #5234).
+    assert len(regs) == 67, regs
     for _, handler in regs:
         owner = [a for a, fns in AREAS.items() if handler in fns]
         assert len(owner) == 1, f"{handler} is defined in no area module"

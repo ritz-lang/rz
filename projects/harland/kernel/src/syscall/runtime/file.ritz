@@ -13,12 +13,13 @@ import drivers.display.fbcon { fbcon_write }
 import tty.console { tty_console_read, tty_console_get_flags, tty_console_set_flags, tty_console_set_fg, tty_console_overruns }
 import mm.uptr { uptr_validate_string, uptr_check_read, uptr_check_write }
 import fs.kfs { kfs_ns_for, kfs_local, kfs_list, kfs_errno }
+import fs.vfs { O_CREAT }
 import fs.route { route_is_sys }
 import fs.sysdata { sys_stat_of, sys_readdir_names }
 import goliath.namespace { Namespace }
 import goliath.dir_entry { NsEntry }
 import ritzlib.strview { strview_from_ptr }
-import fs.syscall { sys_close, sys_fs_read, sys_fs_write, sys_fstat, sys_lseek, sys_mkdir, sys_unlink, sys_rmdir, sys_rename, sys_getdents64, is_fs_fd, is_pipe_fd, fs_sync }
+import fs.syscall { sys_close, sys_fs_read, sys_fs_write, sys_fstat, sys_lseek, sys_mkdir, sys_mkdir_at, sys_open_at, fs_dir_abs_path, sys_unlink, sys_rmdir, sys_rename, sys_getdents64, is_fs_fd, is_pipe_fd, fs_sync }
 import syscall.runtime.pipe { pipe_read_wait, pipe_write_wait, pipe_changed }
 import ritzlib.span { span_from_ptr }
 import fs.stat { Stat, stat_at }
@@ -27,6 +28,7 @@ import ritzlib.option
 import syscall.errno { Errno, errno_rc }
 import syscall.runtime.upath { user_path }
 import syscall.runtime.process { current_pid }
+import proc.table { proc_cwd }
 import cap.table { cap_process_has, cap_process_has_any }
 import cap.types { CAP_TYPE_NAMESPACE, CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_CREATE, CAP_RIGHT_DELETE, CAP_RIGHT_LIST }
 import mm.heap { kalloc, kfree }
@@ -181,6 +183,60 @@ pub fn sys_mkdir_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     match user_path(rdi, rsi)
         Ok(path) => sys_mkdir(path)
         Err(e) => e as i64
+
+# AT_FDCWD: the dirfd openat/mkdirat read as the caller's working directory,
+# Linux's -100.
+fn at_fdcwd() -> i32
+    0 - 100
+
+# The absolute path openat/mkdirat's dirfd names: the caller's cwd for
+# AT_FDCWD, else the directory fd's own path. Err(BadF) when dirfd is not an
+# open O_DIRECTORY fd of this process (fd 0-2 included: the console).
+fn at_base(dirfd: i32) -> Result<StrView, Errno>
+    if dirfd == at_fdcwd()
+        return Ok(proc_cwd())
+    match fs_dir_abs_path(dirfd)
+        Some(p) => Ok(p)
+        None => Err(Errno.BadF)
+
+# openat(dirfd, path, flags, mode): as open, with the path relative to the
+# directory fd `dirfd` (or the cwd, AT_FDCWD); an absolute path ignores the
+# base, as openat(2)'s does. The path is NUL-terminated, a syscall path.
+# Harland's namespace has no symlink, so O_NOFOLLOW has nothing to refuse.
+pub fn sys_openat_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let pid: u32 = current_pid()
+    if not cap_process_has(pid, CAP_TYPE_NAMESPACE, CAP_RIGHT_READ)
+        klog("[syscall] openat denied (no namespace capability)\n")
+        return Errno.Perm as i64
+    let flags: i32 = rdx as i32
+    if (flags & O_CREAT) != 0 and not cap_process_has(pid, CAP_TYPE_NAMESPACE, CAP_RIGHT_CREATE)
+        klog("[syscall] openat(O_CREAT) denied (no create right)\n")
+        return Errno.Perm as i64
+    # SECURITY: validate and measure the NUL-terminated path once; openat
+    # composes it into a kernel buffer before anything resolves it.
+    let path_len: i64 = uptr_validate_string(rsi as *u8, 4096)
+    if path_len < 0
+        return Errno.Fault as i64
+    let path: StrView = StrView { ptr: rsi as *u8, len: path_len }
+    let base: StrView = match at_base(rdi as i32)
+        Ok(b) => b
+        Err(e) => return e as i64
+    return sys_open_at(base, path, flags, r10 as u32)
+
+# mkdirat(dirfd, path, mode): as mkdir, with the path relative to `dirfd`
+# (or the cwd) and `mode` the new directory's permission bits.
+pub fn sys_mkdirat_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    if not cap_process_has(current_pid(), CAP_TYPE_NAMESPACE, CAP_RIGHT_CREATE)
+        klog("[syscall] mkdirat denied (no namespace capability)\n")
+        return Errno.Perm as i64
+    let path_len: i64 = uptr_validate_string(rsi as *u8, 4096)
+    if path_len < 0
+        return Errno.Fault as i64
+    let path: StrView = StrView { ptr: rsi as *u8, len: path_len }
+    let base: StrView = match at_base(rdi as i32)
+        Ok(b) => b
+        Err(e) => return e as i64
+    return sys_mkdir_at(base, path, rdx as u32)
 
 # unlink(path, len) and rmdir(path, len): Linux's numbers, the path as bytes
 # and length like mkdir's. Removing an entry needs CAP_RIGHT_DELETE in the
