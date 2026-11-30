@@ -121,6 +121,7 @@ pub fn main() -> i32
 | `option.ritz` | `ritzlib.option` | `Option<T>`, a value that may be absent |
 | `os/env.ritz` | `ritzlib.os.env` | Environment variable access (Ritz-native) |
 | `os/user.ritz` | `ritzlib.os.user` | who this process runs as (AGAST #4959) |
+| `pager.ritz` | `ritzlib.pager` | Send stdout through a pager program (Linux) |
 | `path.ritz` | `ritzlib.path` | lexical path resolution (AGAST #4776) |
 | `process.ritz` | `ritzlib.process` | Process spawning and I/O |
 | `ptr.ritz` | `ritzlib.ptr` | reads through a raw pointer that take ownership |
@@ -143,6 +144,7 @@ pub fn main() -> i32
 | `timedread.ritz` | `ritzlib.timedread` | a read that gives up after a timeout, on Linux and Harland |
 | `timer.ritz` | `ritzlib.timer` | High-performance timing utilities |
 | `toml.ritz` | `ritzlib.toml` | TOML 1.0 core parser: toml_parse(StrView) -> Result<TomlDocument, TomlError> |
+| `tty.ritz` | `ritzlib.tty` | Terminal detection and whether output should carry colour |
 | `unicode.ritz` | `ritzlib.unicode` | Unicode character properties. |
 | `unicode_categories.ritz` | `ritzlib.unicode_categories` | Unicode General_Category values. |
 | `unicode_tables.ritz` | `ritzlib.unicode_tables` | generated Unicode properties from UCD 16.0.0. |

@@ -1,0 +1,156 @@
+# ritzlib/pager.ritz - Send stdout through a pager program (Linux)
+#
+#   Pager.start(cmd) -> Result<Pager, Errno>   git's policy: page a terminal
+#   Pager.spawn(cmd) -> Result<Pager, Errno>   page regardless (--paginate)
+#
+# While a Pager lives, this process's stdout is the pager's stdin, so the
+# program prints as it always does and the pager scrolls it. Dropping the
+# Pager closes the pipe (EOF), waits for the pager, and puts the stdout it
+# replaced back. `start` returns an inactive Pager, which changes nothing,
+# when paging would do no good: stdout is not a terminal, or `cmd` is empty
+# or `cat` (git's rule).
+#
+#   let cmd: StrView = env_get_or("PAGER", "less")
+#   var pager: Pager = Pager.start(cmd)?
+#   prints(diff)                  # goes through the pager, if one started
+#   # pager dropped here: the user scrolls, then we get stdout back
+#
+# `cmd` runs through `sh -c`, so a config's `core.pager` (a pipeline, a flag)
+# works as git's does. When LESS or LV is unset in the environment, the
+# pager's shell exports git's defaults (LESS=FRX, LV=-c) first; an explicit
+# setting is left alone. SIGPIPE is ignored in this process, so a pager the
+# user quits early makes the next write Err(Pipe) instead of killing us.
+#
+# Linux only: starting the pager is ritzlib.command's fork/exec and the
+# signal mask is ritzlib.process's, both Linux interfaces.
+
+import ritzlib.sys { STDOUT, SIGPIPE }
+import ritzlib.fd { Fd, Pipe, pipe, fd_stdout }
+import ritzlib.command { Command, Child, command }
+import ritzlib.span { span_from_ptr }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.os.env { env_get }
+import ritzlib.process { signal_ignore }
+import ritzlib.tty { is_terminal }
+# Errno is every Err here, so importers of pager get it too.
+pub import ritzlib.errno
+
+# The shell that runs a pager command, as git runs one.
+const PAGER_SHELL: StrView = "/bin/sh"
+
+# What a running pager owns: the `sh -c` child and the stdout it replaced.
+struct Paging
+    child: Child
+    saved_stdout: Fd
+
+# The pager git uses for a stream: our stdout, sent through `cmd`, or None
+# when paging was declined.
+pub struct Pager
+    paging: Option<Paging>
+
+impl Pager
+    # The pager for output to stdout, or an inactive one when paging would
+    # do no good: stdout is not a terminal, or `cmd` (trimmed) is empty or
+    # `cat`. An inactive Pager changes nothing and its Drop is a no-op.
+    pub fn start(cmd: StrView) -> Result<Pager, Errno>
+        if not pager_wanted(cmd)
+            return Ok(Pager { paging: None })
+        Pager.spawn(cmd)
+
+    # Whether a pager was started; an inactive one changes nothing.
+    pub fn active(self: @Pager) -> bool
+        self.paging.is_some()
+
+    # Start `cmd` through `sh -c` as this process's pager, whether or not
+    # stdout is a terminal (a forced paging, git's --paginate). Err(Inval)
+    # for an empty command. Our stdout becomes the pager's stdin until the
+    # Pager is dropped, which restores the stdout it replaced.
+    pub fn spawn(cmd: StrView) -> Result<Pager, Errno>
+        if cmd.is_empty()
+            return Err(Errno.Inval)
+        # A pager the user quits must not kill us on the next write.
+        signal_ignore(SIGPIPE)?
+        var p: Pipe = pipe()?
+        # Our copies close on every path; the child's copies are its dup2'd
+        # 0 and our fd 1.
+        defer p.read.close()
+        defer p.write.close()
+        var script: String = pager_script(cmd)
+        var argv: [3]StrView
+        argv[0] = "sh"
+        argv[1] = "-c"
+        argv[2] = script.as_view()
+        var c: Command = command(PAGER_SHELL, span_from_ptr<StrView>(@argv[0], 3))
+        c.stdin_from(@p.read)
+        # The child's stdout is our current stdout, not the pipe: spawn
+        # before the pipe becomes our stdout, or the pager reads its own
+        # output.
+        var child: Child = c.spawn()?
+        var out: Fd = fd_stdout()
+        var saved: Fd = match out.dup()
+            Ok(s) => s
+            Err(e) =>
+                abandon(@&child)
+                return Err(e)
+        match p.write.dup_to(STDOUT)
+            Ok(_) => pass
+            Err(e) =>
+                saved.close()
+                abandon(@&child)
+                return Err(e)
+        Ok(Pager { paging: Some(Paging { child: child, saved_stdout: saved }) })
+
+impl Drop for Pager
+    # Close the pipe (EOF to the pager), wait for it, then put back the
+    # stdout the pager took. Nothing can report a failure here.
+    fn drop(self: @&Pager)
+        match self.paging
+            Some(paging) =>
+                var child: Child = paging.child
+                var saved: Fd = paging.saved_stdout
+                var out: Fd = fd_stdout()
+                match out.close()
+                    Ok(_) => pass
+                    Err(_) => pass
+                match child.wait()
+                    Ok(_) => pass
+                    Err(_) => pass
+                match saved.dup_to(STDOUT)
+                    Ok(_) => pass
+                    Err(_) => pass
+                match saved.close()
+                    Ok(_) => pass
+                    Err(_) => pass
+            None => pass
+
+# Whether paging through `cmd` would show anything: stdout is a terminal and
+# `cmd` (trimmed) is neither empty nor `cat`.
+fn pager_wanted(cmd: StrView) -> bool
+    let text: StrView = cmd.trim()
+    if text.is_empty() or text.eq("cat")
+        return false
+    is_terminal(STDOUT)
+
+# `cmd` for `sh -c`, with git's pager defaults exported first when their
+# variables are unset: LESS=FRX and LV=-c.
+fn pager_script(cmd: StrView) -> String
+    var script: String = string_new()
+    if env_get("LESS").is_none()
+        script.push_str("export LESS=FRX; ")
+    if env_get("LV").is_none()
+        script.push_str("export LV=-c; ")
+    script.push_str(cmd)
+    script
+
+# Stop and reap a child this process is already failing from; why it could
+# not be stopped has no one left to tell.
+fn abandon(child: @&Child)
+    match child.kill()
+        Ok(_) => pass
+        Err(_) => pass
+    match child.wait()
+        Ok(_) => pass
+        Err(_) => pass
