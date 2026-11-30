@@ -105,6 +105,7 @@ pub fn main() -> i32
 | `path.ritz` | `ritzlib.path` | lexical path resolution (AGAST #4776) |
 | `process.ritz` | `ritzlib.process` | Process spawning and I/O |
 | `ptr.ritz` | `ritzlib.ptr` | reads through a raw pointer that take ownership |
+| `random.ritz` | `ritzlib.random` | the OS CSPRNG, getrandom(2), as a Result |
 | `regex.ritz` | `ritzlib.regex` | regular expressions that run in linear time. |
 | `result.ritz` | `ritzlib.result` | `Result<T, E>`, a success value or an error |
 | `sort.ritz` | `ritzlib.sort` | sorting a Vec in place (AGAST #4913) |

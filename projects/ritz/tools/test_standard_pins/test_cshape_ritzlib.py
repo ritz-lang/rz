@@ -25,7 +25,9 @@ RITZ_ROOT = Path(__file__).resolve().parent.parent.parent
 # status-return went to (19, 101) when #4929 taught the rule new shapes;
 # AGAST #4930 ported those 19 to Result / Option / (), leaving 86 exempt
 # protocol boundaries (Writer.push_bytes, the Display bodies, sys_*).
-PINS = {"out-param": (0, 13), "status-return": (0, 86)}
+# #5121's sys_getrandom is one more sys_* raw pair: the count-or-errno the
+# kernel returns, with ritzlib.random.getrandom the Result wrapper.
+PINS = {"out-param": (0, 13), "status-return": (0, 87)}
 
 
 def test_ritzlib_c_shapes_only_go_down():

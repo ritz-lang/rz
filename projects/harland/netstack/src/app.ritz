@@ -58,15 +58,15 @@ pub struct AppEndpoint
 pub struct AppPorts
     eps: [80]AppEndpoint             # APP_ENDPOINT_CAP
     next_handle: [5]u32              # APP_ATTACH_CAP; the next handle of each
-    cursor: u16                      # where the next port-0 search starts
+    rng: u32                         # port-0 start points: seeded by netd
 
 impl AppPorts
-    pub fn init(self: @&AppPorts)
+    pub fn init(self: @&AppPorts, seed: u32)
         for i in 0..APP_ENDPOINT_CAP
             self.eps[i].live = false
         for a in 0..APP_ATTACH_CAP
             self.next_handle[a] = 1
-        self.cursor = APP_PORT_EPHEMERAL_MIN
+        self.rng = seed
 
     # A new attachment in slot `att`: no endpoints, handles from 1. A
     # restart into a reused slot inherits nothing.
@@ -133,18 +133,32 @@ impl AppPorts
                 return Some(AppOwner { att: self.eps[i].att, handle: self.eps[i].handle })
         None
 
-    # The next unbound port at or after the cursor, wrapping once through
-    # the ephemeral range.
+    # The next 32-bit value of this table's xorshift state. The seed comes
+    # from the kernel CSPRNG, so an observer cannot predict the source port a
+    # new bind will get. Zero is not a xorshift state; use a fixed non-zero
+    # one instead of stalling.
+    fn next_random(self: @&AppPorts) -> u32
+        var x: u32 = self.rng
+        if x == 0
+            x = 0x6E657464           # "netd"
+        x = x ^ (x << 13)
+        x = x ^ (x >> 17)
+        x = x ^ (x << 5)
+        self.rng = x
+        x
+
+    # A free port in 49152..=65535, chosen from a random start and then
+    # probed forward, wrapping once: the next port is not the last one plus
+    # one, so a local observer cannot guess the next source port.
     fn ephemeral(self: @&AppPorts) -> Option<u16>
         let span: u32 = (APP_PORT_EPHEMERAL_MAX - APP_PORT_EPHEMERAL_MIN) as u32 + 1
-        for _ in 0..span
-            let p = self.cursor
-            if self.cursor == APP_PORT_EPHEMERAL_MAX
-                self.cursor = APP_PORT_EPHEMERAL_MIN
-            else
-                self.cursor = self.cursor + 1
+        let start: u32 = self.next_random() % span
+        var i: u32 = 0
+        while i < span
+            let p: u16 = (APP_PORT_EPHEMERAL_MIN as u32 + (start + i) % span) as u16
             if self.owner(p).is_none()
                 return Some(p)
+            i += 1
         None
 
 # What the service does with one request.

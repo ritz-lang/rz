@@ -1,0 +1,200 @@
+# The kernel's per-CPU CSPRNG.
+#
+# Userspace asks for random bytes through GetRandom (syscall numbers.ritz);
+# this module is what answers. Each CPU keeps its own Random (random_calc.ritz)
+# seeded from RDSEED, falling back to RDRAND, and re-keyed every RESEED_BYTES
+# so one compromised key cannot expose more than that much keystream.
+#
+# A CPU with neither instruction is never seeded: GetRandom returns
+# Errno.Again rather than bytes an attacker can predict, and boot logs the
+# absence. There is deliberately no TSC or other weak fallback.
+#
+# The seed never leaves the kernel; Random.take serves from a fresh ChaCha20
+# block, so the same call pattern does not repeat bytes.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import io { cpuid, CpuidResult }
+import arch.x86_64.percpu { cpu_index }
+import arch.x86_64.random_calc { Random, entropy_source, SOURCE_NONE, SOURCE_RDSEED }
+
+# CPUID.01H:ECX[30] RDRAND; CPUID.07H:EBX[18] RDSEED (Intel SDM).
+const CPUID1_ECX_RDRAND: u32 = 1 << 30
+const CPUID7_EBX_RDSEED: u32 = 1 << 18
+const CPUID_MAX_BASIC: u32 = 0
+const CPUID_BASIC: u32 = 1
+const CPUID_EXTENDED_FEATURES: u32 = 7
+
+# A hardware RNG can momentarily report "no value" (CF=0) under load; retry a
+# bounded number of times, then let the caller fall back.
+const HW_RETRIES: i32 = 10
+# Six 64-bit words carry the 32-byte key and 12-byte nonce with room to spare.
+const SEED_WORDS: i64 = 6
+# Literal length: MAX_CPUS (arch/x86_64/cpu_map.ritz has no heap-free constant
+# import here, as syscall/dispatch.ritz's counter does the same).
+const RANDOM_CPUS: i32 = 64
+
+# What a fill can fail with. NoEntropy is the CPU-without-RDSEED/RDRAND case
+# the syscall turns into Errno.Again; the caller gets nothing written.
+pub enum RandomError
+    NoEntropy
+    BadLength
+
+# One generator per CPU index, zeroed BSS until seeded, plus the feature bits
+# sampled once at boot. A syscall handler has no caller-owned object to hang
+# these on, and each CPU's generator is its own row, so the state is ambient
+# to the module by design (syscall/dispatch.ritz's table and counts are too).
+var g_rng: [64]Random
+var g_have_rdrand: bool = false
+var g_have_rdseed: bool = false
+
+# Sample the CPU's entropy feature bits once, before any GetRandom. A CPU
+# whose basic CPUID leaf is below 7 is not asked leaf 7 (it would be
+# whatever the last leaf returned).
+pub fn random_init() -> bool
+    let max_leaf: u32 = cpuid(CPUID_MAX_BASIC).eax
+    let basic: CpuidResult = cpuid(CPUID_BASIC)
+    g_have_rdrand = (basic.ecx & CPUID1_ECX_RDRAND) != 0
+    g_have_rdseed = false
+    if max_leaf >= CPUID_EXTENDED_FEATURES
+        g_have_rdseed = (cpuid(CPUID_EXTENDED_FEATURES).ebx & CPUID7_EBX_RDSEED) != 0
+    entropy_source(g_have_rdrand, g_have_rdseed) != SOURCE_NONE
+
+# True when this CPU has an instruction to seed from.
+pub fn random_available() -> bool
+    entropy_source(g_have_rdrand, g_have_rdseed) != SOURCE_NONE
+
+# True when the seed comes from RDSEED rather than the RDRAND fallback.
+pub fn random_source_is_rdseed() -> bool
+    entropy_source(g_have_rdrand, g_have_rdseed) == SOURCE_RDSEED
+
+# One 64-bit value from RDSEED, if CF says this try produced one. `movl`
+# clears the result word without touching EFLAGS; `xorl` would clear CF, the
+# very flag RDSEED sets. Only hw_word calls this, and only after random_init
+# found the CPUID bit: on a CPU without it the instruction is #UD.
+fn rdseed_u64() -> Option<u64>
+    var value: u64 = 0
+    var ok: u64 = 0
+    asm x86_64 (out value: rax, out ok: rdx):
+        movl $0, %edx
+        rdseed %rax
+        setc %dl
+    if ok != 0
+        return Some(value)
+    None
+
+# One 64-bit value from RDRAND, if CF says this try produced one. As
+# rdseed_u64, only after random_init found CPUID.01H:ECX[30].
+fn rdrand_u64() -> Option<u64>
+    var value: u64 = 0
+    var ok: u64 = 0
+    asm x86_64 (out value: rax, out ok: rdx):
+        movl $0, %edx
+        rdrand %rax
+        setc %dl
+    if ok != 0
+        return Some(value)
+    None
+
+# A word from RDSEED if the CPU has it, else RDRAND; each retried a bounded
+# number of times. None when neither produced one.
+fn hw_word() -> Option<u64>
+    if g_have_rdseed
+        for _ in 0..HW_RETRIES
+            match rdseed_u64()
+                Some(v) => return Some(v)
+                None => pass
+    if g_have_rdrand
+        for _ in 0..HW_RETRIES
+            match rdrand_u64()
+                Some(v) => return Some(v)
+                None => pass
+    None
+
+fn write_u64_le(p: *u8, off: i64, v: u64)
+    for i in 0..8
+        p[off + i] = (v >> (i * 8)) as u8
+
+# Replace `state`'s key and nonce with fresh hardware words. False, leaving
+# the state as it was, when the hardware produced none.
+fn seed_from_hw(state: @&Random) -> bool
+    var raw: [48]u8 = [0; 48]
+    for w in 0..SEED_WORDS
+        match hw_word()
+            Some(v) => write_u64_le(@raw[0], w * 8, v)
+            None => return false
+    state.install_seed(@raw[0], @raw[32])
+    true
+
+# Fill `out[0..len]` from the calling CPU's CSPRNG. Every Err writes nothing.
+#   NoEntropy: this CPU has neither RDSEED nor RDRAND (or the hardware
+#              produced no word even after the bounded retries)
+#   BadLength: len is negative
+pub fn random_fill_bytes(out: *u8, len: i64) -> Result<(), RandomError>
+    if len < 0
+        return Err(RandomError.BadLength)
+    if len == 0
+        return Ok(())
+    let cpu: i32 = cpu_index()
+    if cpu < 0 or cpu >= RANDOM_CPUS
+        return Err(RandomError.NoEntropy)
+    if entropy_source(g_have_rdrand, g_have_rdseed) == SOURCE_NONE
+        return Err(RandomError.NoEntropy)
+    let state: @&Random = @&g_rng[cpu]
+    if not state.is_seeded()
+        if not seed_from_hw(state)
+            return Err(RandomError.NoEntropy)
+    var done: i64 = 0
+    while done < len
+        if state.reseed_due()
+            # Best effort: the current key still has keystream, so an
+            # exhausted hardware RNG delays the re-key rather than failing
+            # a caller mid-buffer.
+            seed_from_hw(state)
+        let n: i64 = state.take((out as u64 + done as u64) as *u8, len - done)
+        if n <= 0
+            return Err(RandomError.NoEntropy)
+        done += n
+    Ok(())
+
+fn buffer_is_zero(b: *u8, len: i64) -> bool
+    var i: i64 = 0
+    while i < len
+        if b[i] != 0
+            return false
+        i += 1
+    true
+
+fn buffers_differ(a: *u8, b: *u8, len: i64) -> bool
+    var i: i64 = 0
+    while i < len
+        if a[i] != b[i]
+            return true
+        i += 1
+    false
+
+# The boot-test proof (postinit.ritz "random"): two 64-byte reads differ and
+# are not zeros; on a CPU with neither instruction each read is the error,
+# and no bytes are claimed.
+pub fn random_self_test() -> bool
+    let available: bool = random_available()
+    var a: [64]u8 = [0; 64]
+    var b: [64]u8 = [0; 64]
+    match random_fill_bytes(@a[0], 64)
+        Ok(_) =>
+            if not available
+                return false
+            match random_fill_bytes(@b[0], 64)
+                Ok(_) => pass
+                Err(_) => return false
+            if not buffers_differ(@a[0], @b[0], 64)
+                return false
+            if buffer_is_zero(@a[0], 64) or buffer_is_zero(@b[0], 64)
+                return false
+            true
+        Err(e) =>
+            match e
+                RandomError.NoEntropy =>
+                    not available and buffer_is_zero(@a[0], 64) and buffer_is_zero(@b[0], 64)
+                RandomError.BadLength =>
+                    false

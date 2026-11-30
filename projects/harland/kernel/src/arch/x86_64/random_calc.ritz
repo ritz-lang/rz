@@ -1,0 +1,96 @@
+# The kernel CSPRNG's hardware-free half: which entropy source seeds it, and
+# one per-CPU ChaCha20 stream.
+#
+# The block function is cryptosec's (RFC 8439, with its own vector tests);
+# only the no-stack-burn entry fits a 4 KiB kernel stack. random.ritz
+# supplies the seed from RDSEED/RDRAND and owns one Random per CPU; this
+# file holds no hardware, so a host program can drive it with a stub block.
+
+import cryptosec.chacha20 { chacha20_block_no_stack_burn }
+
+# A seed is a 256-bit key and a 96-bit nonce, as RFC 8439 uses them.
+pub const KEY_BYTES: i64 = 32
+pub const NONCE_BYTES: i64 = 12
+pub const BLOCK_BYTES: i64 = 64
+# ChaCha20's block counter is 32 bits. Re-key before it wraps, or the
+# keystream (and its nonce) repeats.
+const COUNTER_BLOCKS: u64 = 0x100000000
+# Re-key after this many bytes: forward secrecy, and a bound on one key's
+# keystream (a block counter is only 32 bits).
+pub const RESEED_BYTES: u64 = 1 << 20
+
+# Which hardware instruction seeds the CSPRNG, in preference order.
+pub const SOURCE_NONE: u8 = 0
+pub const SOURCE_RDRAND: u8 = 1
+pub const SOURCE_RDSEED: u8 = 2
+
+# RDSEED is the CPU's own entropy; RDRAND is a DRBG behind it. Either beats
+# failing, and neither is a weak fallback (unlike a TSC seed).
+pub fn entropy_source(has_rdrand: bool, has_rdseed: bool) -> u8
+    if has_rdseed
+        return SOURCE_RDSEED
+    if has_rdrand
+        return SOURCE_RDRAND
+    SOURCE_NONE
+
+# One CPU's generator: a key and nonce from the hardware, the keystream block
+# in use, and how much of the key's lifetime has gone. Zero-initialised BSS is
+# an unseeded state, which `take` refuses to serve until `install_seed` runs.
+pub struct Random
+    key: [32]u8
+    nonce: [12]u8
+    block: [64]u8
+    counter: u32
+    pos: i64
+    produced: u64
+    seeded: bool
+
+impl Random
+    # Start a fresh key lifetime from `key[0..32]` and `nonce[0..12]`. The
+    # key must come from the hardware: this installs, it does not mix.
+    pub fn install_seed(self: @&Random, key: *u8, nonce: *u8)
+        for i in 0..KEY_BYTES
+            self.key[i] = key[i]
+        for i in 0..NONCE_BYTES
+            self.nonce[i] = nonce[i]
+        self.counter = 0
+        self.pos = BLOCK_BYTES
+        self.produced = 0
+        self.seeded = true
+
+    # True once install_seed has run on this CPU.
+    pub fn is_seeded(self: @Random) -> bool
+        self.seeded
+
+    # True when the hardware should re-key before the next bytes: one key has
+    # produced its whole RESEED_BYTES lifetime.
+    pub fn reseed_due(self: @Random) -> bool
+        self.produced >= RESEED_BYTES
+
+    # Copy up to `len` bytes into `out`, generating blocks as they are needed,
+    # and return how many were written. An unseeded state writes nothing:
+    # seed it first.
+    pub fn take(self: @&Random, out: *u8, len: i64) -> i64
+        if not self.seeded
+            return 0
+        # Refuse rather than wrap the 32-bit counter (which would repeat the
+        # keystream): random.ritz re-keys far below this bound.
+        let blocks: u64 = ((len + BLOCK_BYTES - 1) / BLOCK_BYTES) as u64
+        if self.counter as u64 + blocks + 1 > COUNTER_BLOCKS
+            return 0
+        var done: i64 = 0
+        while done < len
+            if self.pos >= BLOCK_BYTES
+                let key: *u8 = @self.key[0]
+                let nonce: *u8 = @self.nonce[0]
+                chacha20_block_no_stack_burn(key, self.counter, nonce, @self.block[0])
+                self.counter = self.counter + 1
+                self.pos = 0
+            var room: i64 = BLOCK_BYTES - self.pos
+            let want: i64 = if len - done < room then len - done else room
+            for i in 0..want
+                out[done + i] = self.block[self.pos + i]
+            self.pos = self.pos + want
+            self.produced = self.produced + want as u64
+            done = done + want
+        done
