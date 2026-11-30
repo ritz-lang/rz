@@ -98,6 +98,7 @@ modules links without sys. A freestanding program defines all three itself.
    - [net_addr](#net_addr) - IPv4, IPv6, IP and socket address value types
    - [net](#net) - TCP/IP socket operations
    - [async_net](#async_net) - Async TCP networking
+   - [url](#url) - RFC 3986 references: parse, resolve, normalise
 8. [Async Runtime](#async-runtime)
    - [async.runtime](#asyncruntime) - Drive one future with `rt.block_on`
    - [async.tasks](#asynctasks) - Multi-task executor
@@ -2433,6 +2434,62 @@ Socket I/O through the io_uring runtime.  Sockets are [net](#net)'s `Socket`
 | `runtime_accept` | `fn(rt: @&Runtime, server: @Socket) -> Result<Socket, Errno>` | Async accept |
 | `runtime_send` | `fn(rt: @&Runtime, sock: @Socket, buf: Span<u8>) -> Result<i64, Errno>` | Async send |
 | `runtime_recv` | `fn(rt: @&Runtime, sock: @Socket, buf: Span<u8>) -> Result<i64, Errno>` | Async receive; `Ok(0)` at EOF |
+
+---
+
+### url
+
+**Module**: `ritzlib.url`
+
+URI references per RFC 3986, split into owned parts. `Url.parse` accepts an
+absolute URI or a relative reference; `join` resolves a reference against a
+base (§5.2, including `remove_dot_segments`); `normalise` lowercases the
+scheme and host, drops default ports and uppercases percent-encoding
+(§6.2.2). Every part is an owned `String`, so normalise rewrites each one
+independently. `Host` has a `Name` and an `IpLiteral` variant; the latter
+holds IPv4 dotted-quad or bracketless IPv6 text until the address parser
+validates it.
+
+```ritz
+import ritzlib.string
+import ritzlib.url
+
+# Resolve a redirect's relative Location against the URL that served it.
+fn redirect(page: Url, location: StrView) -> Result<Url, UrlError>
+    page.join(location)
+
+fn main() -> i32
+    match Url.parse("http://example.com/a/b")
+        Ok(page) =>
+            let base: Url = page.normalise()
+            match redirect(base, "../c")
+                Ok(next) =>
+                    let text: String = next.to_string()
+                    if text.as_view().eq("http://example.com/c")
+                        return 0
+                Err(_) => pass
+        Err(_) => pass
+    1
+```
+
+| Operation | Signature | Description |
+|-----------|-----------|-------------|
+| `Url.parse` | `fn(s: StrView) -> Result<Url, UrlError>` | Parse an absolute URI or a relative reference. Each error names and carries the malformed component |
+| `u.join(ref)` | `fn(ref: StrView) -> Result<Url, UrlError>` | Resolve `ref` against `u` (RFC 3986 §5.2) |
+| `u.normalise()` | `fn() -> Url` | §6.2.2 normal form: lower scheme/host, default port dropped, percent-encoding uppercased |
+| `u.to_string()` | `fn() -> String` | The URL as text; an IPv6 host is bracketed |
+| `u.clone()` | `fn() -> Url` | An independent copy |
+| `u.scheme()` / `u.userinfo()` / `u.host()` / `u.query()` / `u.fragment()` | `fn() -> Option<StrView>` | The component, borrowed from `u`; `None` when absent |
+| `u.port()` | `fn() -> Option<u16>` | The port; `None` when absent or empty |
+| `u.path()` | `fn() -> StrView` | The path (empty when absent) |
+| `u.is_absolute()` / `u.has_authority()` | `fn() -> bool` | Whether the reference has a scheme / an authority |
+| `u.host_is_ip()` | `fn() -> bool` | The host is an IP literal, not a name to resolve |
+| `default_port(scheme)` | `fn(scheme: StrView) -> Option<u16>` | The scheme's default port: http 80, https 443, ws/wss, ftp 21 |
+| `percent_encode(s, part)` | `fn(s: StrView, part: UrlComponent) -> String` | Encode for that component; `UrlComponent` is `RegName`, `UserInfo`, `Path`, `Query` or `Fragment` |
+| `percent_decode(s)` | `fn(s: StrView) -> Result<String, UrlError>` | Decode every `%XX`; `Err(BadPercentEncoding)` for a malformed one |
+
+`UrlError.describe()` renders the message `impl Display for UrlError` prints;
+`impl Display for Url` prints `to_string()`.
 
 ---
 

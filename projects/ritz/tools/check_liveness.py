@@ -70,6 +70,8 @@ RITZLIB_ALLOWLIST = {
     "fmt/line.ritz": "LineBuf, a public format_into sink for building a line "
                      "piecewise; #5054 made plain print write once, so only its "
                      "test and docs name it now",
+    "url.ritz": "the RFC 3986 URL type for grab's HTTP client (epic #5167); "
+                "its first production importer lands with grab",
 }
 
 # A `.ritz` file with one of these as a directory component, or named test_*,

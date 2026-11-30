@@ -1,0 +1,811 @@
+# ritzlib/url.ritz - RFC 3986 URI references: parse, resolve, normalise, encode
+#
+# A `Url` is a URI-reference (RFC 3986) split into owned parts: scheme,
+# authority (userinfo, host, port), path, query and fragment.  `Url.parse`
+# accepts an absolute URI or a relative reference, because `join` needs the
+# latter.  `join` resolves a reference against a base per §5.2, including
+# remove_dot_segments.  `normalise` applies §6.2.2: lowercased scheme and
+# host, dropped default ports, uppercased percent-encoding.  Percent
+# encoding is per component (`percent_encode`) and reversible
+# (`percent_decode`).
+#
+# Parts are owned `String`s rather than views into one buffer: normalise
+# rewrites the scheme, the host and the percent-encoding case independently,
+# and owned parts keep those rewrites from depending on each other or on a
+# self-referential struct.
+#
+# Usage:
+#     match Url.parse("http://example.com/a/b?q#f")
+#         Ok(u) => ...
+#         Err(e) => eprint("{e}\n")
+#     match base.join("../c")
+#         Ok(next) => ...
+#         Err(e) => ...
+#
+# The `Host` enum has a `Name` and an `IpLiteral` variant; when the ritzlib
+# address parser lands, `IpLiteral` becomes the parsed address.
+
+import ritzlib.option
+import ritzlib.result
+import ritzlib.string
+import ritzlib.strview
+import ritzlib.fmt.display  # Display for Url and UrlError
+import ritzlib.fmt.impls    # fmt_show_strview
+import ritzlib.fmt.writer   # Writer
+
+# A port is 16 bits; a longer decimal is rejected by parse.
+const MAX_PORT: i64 = 65535
+
+# RFC 3986 sub-delims: allowed unencoded, but only where a component's
+# grammar permits them.
+const SUB_DELIMS: StrView = "!$&'()*+,;="
+
+# The port a scheme uses by default, so normalise can drop it.
+struct SchemePort
+    scheme: StrView
+    port: u16
+
+const DEFAULT_PORTS: [5]SchemePort = [
+    SchemePort { scheme: "http", port: 80 },
+    SchemePort { scheme: "https", port: 443 },
+    SchemePort { scheme: "ws", port: 80 },
+    SchemePort { scheme: "wss", port: 443 },
+    SchemePort { scheme: "ftp", port: 21 }
+]
+
+# The host of an authority.  `IpLiteral` holds an IPv4 dotted-quad or an
+# IPv6 colon form without brackets; the address parser replaces the text
+# with a validated address when it lands.
+pub enum Host
+    Name(String)
+    IpLiteral(String)
+
+# The authority component: `[userinfo "@"] host [":" port]`.
+pub struct Authority
+    userinfo: Option<String>   # present only when the text had '@'
+    host: Host
+    port: Option<u16>          # absent for no port or for an empty one
+
+# A parsed URI-reference.  A relative reference has no scheme and may have
+# no authority; `is_absolute` says whether it has a scheme.
+pub struct Url
+    scheme: Option<String>
+    authority: Option<Authority>
+    path: String
+    query: Option<String>
+    fragment: Option<String>
+
+# Why a URI-reference did not parse.  A variant carries the offending
+# component's text, which views the caller's input and must outlive the
+# error.
+pub enum UrlError
+    BadScheme(StrView)            # not ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
+    BadUserInfo(StrView)          # a byte not allowed in userinfo
+    BadHost(StrView)              # a byte not allowed in a reg-name
+    BadPort(StrView)              # not a decimal port in 0..=65535
+    UnclosedBracket               # "[" with no "]"
+    BadIpLiteral(StrView)         # bracketed text that is not an IPv6 literal
+    BadPath(StrView)              # a byte not allowed in a path
+    BadQuery(StrView)             # a byte not allowed in a query
+    BadFragment(StrView)          # a byte not allowed in a fragment
+    BadPercentEncoding(StrView)   # a '%' not followed by two hex digits
+
+# The component a percent-encoding operation is for.  Each has its own
+# allowed bytes (RFC 3986 §2.2-2.4, §3.2-3.5).
+pub enum UrlComponent
+    RegName       # unreserved / sub-delims / pct-encoded
+    UserInfo      # RegName plus ":"
+    Path          # pchar / "/"
+    Query         # pchar / "/" / "?"
+    Fragment      # Query's set
+
+# The result of scanning one component's bytes.
+enum Scan
+    Valid
+    BadChar
+    BadPercent
+
+# ============================================================================
+# Host and authority
+# ============================================================================
+
+impl Host
+    # The normal form of the host text: ASCII letters lowercased, except
+    # that a percent-encoded triplet's hex digits are uppercased.
+    fn normalised(self: @Host) -> Host
+        match *self
+            Name(n) => Host.Name(host_normalise(n.as_view()))
+            IpLiteral(p) => Host.IpLiteral(host_normalise(p.as_view()))
+
+    # An independent copy of the host.
+    fn duplicate(self: @Host) -> Host
+        match *self
+            Name(n) => Host.Name(String.from(n.as_view()))
+            IpLiteral(p) => Host.IpLiteral(String.from(p.as_view()))
+
+    # Append the host text to `out`, bracketing an IPv6 literal.
+    fn emit(self: @Host, out: @&String)
+        match *self
+            Name(n) => out.push_str(n.as_view())
+            IpLiteral(p) =>
+                if p.as_view().find_byte(':') < p.len()
+                    out.push('[')
+                    out.push_str(p.as_view())
+                    out.push(']')
+                else
+                    out.push_str(p.as_view())
+
+impl Authority
+    # The normal form of the authority: lowercased host, uppercased
+    # percent-encoding, and no port when it is `scheme`'s default.
+    fn normalised(self: @Authority, scheme: Option<StrView>) -> Authority
+        var port: Option<u16> = self.port
+        match self.port
+            Some(p) =>
+                if is_default_port(scheme, p)
+                    port = None
+            None => pass
+        let userinfo: Option<String> = match self.userinfo
+            Some(u) => Some(percent_upper(u.as_view()))
+            None => None
+        Authority {
+            userinfo: userinfo,
+            host: self.host.normalised(),
+            port: port
+        }
+
+    # An independent copy of the authority.
+    fn duplicate(self: @Authority) -> Authority
+        let userinfo: Option<String> = match self.userinfo
+            Some(u) => Some(String.from(u.as_view()))
+            None => None
+        Authority {
+            userinfo: userinfo,
+            host: self.host.duplicate(),
+            port: self.port
+        }
+
+    # Append `[userinfo "@"] host [":" port]` to `out`, without the "//".
+    fn emit(self: @Authority, out: @&String)
+        match self.userinfo
+            Some(u) =>
+                out.push_str(u.as_view())
+                out.push('@')
+            None => pass
+        self.host.emit(out)
+        match self.port
+            Some(port) =>
+                out.push(':')
+                out.push_i64(port as i64)
+            None => pass
+
+# ============================================================================
+# Url
+# ============================================================================
+
+impl Url
+    # Parse `s` as a URI-reference (RFC 3986 §3): an absolute URI, a
+    # network-path reference (`//host`), an absolute-path reference
+    # (`/path`), a relative-path reference, or a query/fragment-only one.
+    # An error names the component that is malformed and carries its text.
+    pub fn parse(s: StrView) -> Result<Url, UrlError>
+        var rest: StrView = s
+
+        var fragment: Option<String> = None
+        let hash: i64 = rest.find_byte('#')
+        if hash < rest.len
+            let frag: StrView = rest.skip(hash + 1)
+            match check_component(frag, UrlComponent.Fragment)
+                Scan.Valid => pass
+                Scan.BadChar => return Err(UrlError.BadFragment(frag))
+                Scan.BadPercent => return Err(UrlError.BadPercentEncoding(frag))
+            fragment = Some(String.from(frag))
+            rest = rest.take(hash)
+
+        var query: Option<String> = None
+        let qmark: i64 = rest.find_byte('?')
+        if qmark < rest.len
+            let q: StrView = rest.skip(qmark + 1)
+            match check_component(q, UrlComponent.Query)
+                Scan.Valid => pass
+                Scan.BadChar => return Err(UrlError.BadQuery(q))
+                Scan.BadPercent => return Err(UrlError.BadPercentEncoding(q))
+            query = Some(String.from(q))
+            rest = rest.take(qmark)
+
+        # A ':' before any '/' introduces a scheme; a relative path's first
+        # segment may not contain one.
+        var scheme: Option<String> = None
+        let colon: i64 = rest.find_byte(':')
+        if colon < rest.len
+            let candidate: StrView = rest.take(colon)
+            if candidate.find_byte('/') >= candidate.len
+                if not is_scheme(candidate)
+                    return Err(UrlError.BadScheme(candidate))
+                scheme = Some(String.from(candidate))
+                rest = rest.skip(colon + 1)
+
+        var authority: Option<Authority> = None
+        if rest.starts_with("//")
+            rest = rest.skip(2)
+            let end: i64 = rest.find_byte('/')
+            authority = Some(parse_authority(rest.take(end))?)
+            rest = rest.skip(end)
+
+        match check_component(rest, UrlComponent.Path)
+            Scan.Valid => pass
+            Scan.BadChar => return Err(UrlError.BadPath(rest))
+            Scan.BadPercent => return Err(UrlError.BadPercentEncoding(rest))
+
+        Ok(Url {
+            scheme: scheme,
+            authority: authority,
+            path: String.from(rest),
+            query: query,
+            fragment: fragment
+        })
+
+    # The scheme, or None for a relative reference.  The view borrows self.
+    pub fn scheme(self: @Url) -> Option<StrView>
+        match self.scheme
+            Some(s) => Some(s.as_view())
+            None => None
+
+    # The userinfo, or None when there is no '@'.  The view borrows self.
+    pub fn userinfo(self: @Url) -> Option<StrView>
+        match self.authority
+            Some(a) =>
+                match a.userinfo
+                    Some(u) => Some(u.as_view())
+                    None => None
+            None => None
+
+    # The host text without brackets, or None when there is no authority.
+    # The view borrows self.
+    pub fn host(self: @Url) -> Option<StrView>
+        match self.authority
+            Some(a) =>
+                match a.host
+                    Name(n) => Some(n.as_view())
+                    IpLiteral(p) => Some(p.as_view())
+            None => None
+
+    # The port, or None when absent or empty.
+    pub fn port(self: @Url) -> Option<u16>
+        match self.authority
+            Some(a) => a.port
+            None => None
+
+    # Whether the host is an IP literal (an IPv4 dotted-quad or a bracketed
+    # IPv6), as opposed to a reg-name that needs name resolution.  False
+    # when there is no authority.
+    pub fn host_is_ip(self: @Url) -> bool
+        match self.authority
+            Some(a) =>
+                match a.host
+                    Name(_) => false
+                    IpLiteral(_) => true
+            None => false
+
+    # The path; empty when absent.  The view borrows self.
+    pub fn path(self: @Url) -> StrView
+        self.path.as_view()
+
+    # The query without '?', or None when there is no '?'.  The view
+    # borrows self.
+    pub fn query(self: @Url) -> Option<StrView>
+        match self.query
+            Some(q) => Some(q.as_view())
+            None => None
+
+    # The fragment without '#', or None when there is no '#'.  The view
+    # borrows self.
+    pub fn fragment(self: @Url) -> Option<StrView>
+        match self.fragment
+            Some(f) => Some(f.as_view())
+            None => None
+
+    # Whether the reference has a scheme.
+    pub fn is_absolute(self: @Url) -> bool
+        self.scheme.is_some()
+
+    # Whether the reference has an authority (`//`).
+    pub fn has_authority(self: @Url) -> bool
+        self.authority.is_some()
+
+    # An independent copy of `self`, with every part duplicated.
+    pub fn clone(self: @Url) -> Url
+        Url {
+            scheme: dup_opt(self.scheme()),
+            authority: self.authority_copy(),
+            path: String.from(self.path.as_view()),
+            query: dup_opt(self.query()),
+            fragment: dup_opt(self.fragment())
+        }
+
+    # An independent copy of the authority, or None.
+    fn authority_copy(self: @Url) -> Option<Authority>
+        match self.authority
+            Some(a) => Some(a.duplicate())
+            None => None
+
+    # The normal form of `self` per §6.2.2: scheme and host lowercased,
+    # default ports dropped, percent-encoding hex digits uppercased.  The
+    # path, query and fragment keep their case.  `self` is unchanged.
+    pub fn normalise(self: @Url) -> Url
+        var scheme: Option<String> = None
+        match self.scheme()
+            Some(s) => scheme = Some(strview_to_lower(s))
+            None => pass
+        var authority: Option<Authority> = None
+        match self.authority
+            Some(a) => authority = Some(a.normalised(self.scheme()))
+            None => pass
+        let query: Option<String> = match self.query()
+            Some(q) => Some(percent_upper(q))
+            None => None
+        let fragment: Option<String> = match self.fragment()
+            Some(f) => Some(percent_upper(f))
+            None => None
+        Url {
+            scheme: scheme,
+            authority: authority,
+            path: percent_upper(self.path.as_view()),
+            query: query,
+            fragment: fragment
+        }
+
+    # Resolve `reference` against `self` per RFC 3986 §5.2.  `reference`
+    # is parsed as a URI-reference; an error's text views `reference`,
+    # which the caller owns.  The result's fragment is always the
+    # reference's.
+    pub fn join(self: @Url, reference: StrView) -> Result<Url, UrlError>
+        let r: Url = Url.parse(reference)?
+        var out: Url = self.clone()
+        out.fragment = dup_opt(r.fragment())
+        if r.is_absolute()
+            out.scheme = dup_opt(r.scheme())
+            out.authority = r.authority_copy()
+            out.path = remove_dot_segments(r.path())
+            out.query = dup_opt(r.query())
+        else if r.has_authority()
+            out.authority = r.authority_copy()
+            out.path = remove_dot_segments(r.path())
+            out.query = dup_opt(r.query())
+        else if r.path().is_empty()
+            out.path = String.from(self.path.as_view())
+            match r.query()
+                Some(q) => out.query = Some(String.from(q))
+                None => pass
+        else
+            if r.path().starts_with("/")
+                out.path = remove_dot_segments(r.path())
+            else
+                let merged: String = merge_path(self, r.path())
+                out.path = remove_dot_segments(merged.as_view())
+            out.query = dup_opt(r.query())
+        Ok(out)
+
+    # The URL as text.  A bracketed IPv6 host keeps its brackets; a default
+    # port is printed as stored (call normalise to drop it).  The caller
+    # owns the String.
+    pub fn to_string(self: @Url) -> String
+        var out: String = string_with_cap(64)
+        match self.scheme
+            Some(s) =>
+                out.push_str(s.as_view())
+                out.push(':')
+            None => pass
+        match self.authority
+            Some(a) =>
+                out.push_str("//")
+                a.emit(@&out)
+            None => pass
+        out.push_str(self.path.as_view())
+        match self.query
+            Some(q) =>
+                out.push('?')
+                out.push_str(q.as_view())
+            None => pass
+        match self.fragment
+            Some(f) =>
+                out.push('#')
+                out.push_str(f.as_view())
+            None => pass
+        out
+
+impl UrlError
+    # A human-readable message naming the malformed component.  An error's
+    # text views the caller's input, which must outlive this.
+    pub fn describe(self: @UrlError) -> String
+        var out: String = string_new()
+        match self
+            BadScheme(s) => format_into(@&out, "invalid scheme `{s}`")
+            BadUserInfo(s) => format_into(@&out, "invalid userinfo `{s}`")
+            BadHost(s) => format_into(@&out, "invalid host `{s}`")
+            BadPort(s) => format_into(@&out, "invalid port `{s}`")
+            UnclosedBracket => format_into(@&out, "unclosed '[' in host")
+            BadIpLiteral(s) => format_into(@&out, "invalid IP literal `{s}`")
+            BadPath(s) => format_into(@&out, "invalid path `{s}`")
+            BadQuery(s) => format_into(@&out, "invalid query `{s}`")
+            BadFragment(s) => format_into(@&out, "invalid fragment `{s}`")
+            BadPercentEncoding(s) => format_into(@&out, "invalid percent-encoding in `{s}`")
+        out
+
+impl Display for UrlError
+    fn show(self: @UrlError, w: @&Writer) -> i64
+        let text: String = self.describe()
+        fmt_show_strview(text.as_view(), w)
+
+impl Display for Url
+    fn show(self: @Url, w: @&Writer) -> i64
+        let text: String = self.to_string()
+        fmt_show_strview(text.as_view(), w)
+
+# ============================================================================
+# Public operations
+# ============================================================================
+
+# The port `scheme` uses by default (case-insensitive), or None for a scheme
+# with no registered default here.
+pub fn default_port(scheme: StrView) -> Option<u16>
+    for entry in DEFAULT_PORTS
+        if eq_ignore_case(entry.scheme, scheme)
+            return Some(entry.port)
+    None
+
+# Whether `port` is `scheme`'s default, so normalise can drop it.
+fn is_default_port(scheme: Option<StrView>, port: u16) -> bool
+    match scheme
+        Some(s) =>
+            match default_port(s)
+                Some(d) => port == d
+                None => false
+        None => false
+
+# `s` with every byte not allowed in `part` percent-encoded.  '%' itself is
+# encoded, so the result holds no bare '%'.  The caller owns the String.
+pub fn percent_encode(s: StrView, part: UrlComponent) -> String
+    var out: String = string_with_cap(s.len + 8)
+    for b in s
+        if b != '%' and component_allows(part, b)
+            out.push(b)
+        else
+            out.push('%')
+            out.push(hex_digit_upper(b >> 4))
+            out.push(hex_digit_upper(b & 15))
+    out
+
+# Decode every `%XX` in `s`, leaving other bytes as they are.  A '%' not
+# followed by two hex digits is BadPercentEncoding, whose text views `s`.
+# The caller owns the returned String.
+pub fn percent_decode(s: StrView) -> Result<String, UrlError>
+    var out: String = string_with_cap(s.len)
+    var i: i64 = 0
+    while i < s.len
+        let b: u8 = s.get(i)
+        if b == '%'
+            if i + 2 >= s.len
+                return Err(UrlError.BadPercentEncoding(s))
+            let hi: u8 = match hex_value(s.get(i + 1))
+                Some(v) => v
+                None => return Err(UrlError.BadPercentEncoding(s))
+            let lo: u8 = match hex_value(s.get(i + 2))
+                Some(v) => v
+                None => return Err(UrlError.BadPercentEncoding(s))
+            out.push(hi * 16 + lo)
+            i += 3
+        else
+            out.push(b)
+            i += 1
+    Ok(out)
+
+# ============================================================================
+# Parsing helpers
+# ============================================================================
+
+# `[userinfo "@"] host [":" port]`, with bracketed IPv6.
+fn parse_authority(text: StrView) -> Result<Authority, UrlError>
+    var rest: StrView = text
+
+    var userinfo: Option<String> = None
+    let at: i64 = rest.find_byte('@')
+    if at < rest.len
+        let ui: StrView = rest.take(at)
+        match check_component(ui, UrlComponent.UserInfo)
+            Scan.Valid => pass
+            Scan.BadChar => return Err(UrlError.BadUserInfo(ui))
+            Scan.BadPercent => return Err(UrlError.BadPercentEncoding(ui))
+        userinfo = Some(String.from(ui))
+        rest = rest.skip(at + 1)
+
+    var host: Host
+    var port: Option<u16> = None
+    if rest.starts_with("[")
+        let close: i64 = rest.find_byte(']')
+        if close >= rest.len
+            return Err(UrlError.UnclosedBracket)
+        let literal: StrView = rest.slice(1, close)
+        if not is_ipv6_literal(literal)
+            return Err(UrlError.BadIpLiteral(literal))
+        host = Host.IpLiteral(String.from(literal))
+        let after: StrView = rest.skip(close + 1)
+        if after.len > 0
+            if after.get(0) != ':'
+                return Err(UrlError.BadHost(after))
+            port = parse_port(after.skip(1))?
+    else
+        let colon: i64 = rest.find_byte(':')
+        let host_text: StrView = rest.take(colon)
+        match check_component(host_text, UrlComponent.RegName)
+            Scan.Valid => pass
+            Scan.BadChar => return Err(UrlError.BadHost(host_text))
+            Scan.BadPercent => return Err(UrlError.BadPercentEncoding(host_text))
+        if is_ipv4(host_text)
+            host = Host.IpLiteral(String.from(host_text))
+        else
+            host = Host.Name(String.from(host_text))
+        if colon < rest.len
+            port = parse_port(rest.skip(colon + 1))?
+
+    Ok(Authority { userinfo: userinfo, host: host, port: port })
+
+# A decimal port in 0..=65535; None for an empty one (RFC 3986 allows it).
+fn parse_port(text: StrView) -> Result<Option<u16>, UrlError>
+    if text.is_empty()
+        return Ok(None)
+    var n: i64 = 0
+    for b in text
+        if b < '0' or b > '9'
+            return Err(UrlError.BadPort(text))
+        n = n * 10 + (b - 48) as i64
+        if n > MAX_PORT
+            return Err(UrlError.BadPort(text))
+    Ok(Some(n as u16))
+
+# ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
+fn is_scheme(s: StrView) -> bool
+    if s.len == 0 or not is_alpha(s.get(0))
+        return false
+    for b in s
+        if not is_alpha(b) and not is_digit_byte(b) and b != '+' and b != '-' and b != '.'
+            return false
+    true
+
+# A dotted-quad of four decimal octets, each 0..=255 with no leading zero.
+fn is_ipv4(s: StrView) -> bool
+    var part: i64 = 0
+    var value: i64 = 0
+    var digits: i64 = 0
+    for b in s
+        if b == '.'
+            if digits == 0 or value > 255
+                return false
+            part += 1
+            value = 0
+            digits = 0
+        else if b >= '0' and b <= '9'
+            if digits == 1 and value == 0
+                return false
+            value = value * 10 + (b - 48) as i64
+            digits += 1
+            if digits > 3
+                return false
+        else
+            return false
+    part == 3 and digits > 0 and value <= 255
+
+# The colon form of an IPv6 literal, without brackets, shape-checked only:
+# hex digits, ':' and an embedded IPv4's '.', at least one ':', and at most
+# one "::".  The address parser tightens this to a validated address.
+fn is_ipv6_literal(s: StrView) -> bool
+    if s.is_empty() or s.find_byte(':') >= s.len
+        return false
+    var doubles: i64 = 0
+    var i: i64 = 0
+    while i < s.len
+        let b: u8 = s.get(i)
+        if b == ':'
+            if i + 1 < s.len and s.get(i + 1) == ':'
+                doubles += 1
+                if doubles > 1
+                    return false
+                i += 2
+                continue
+        else if not is_hex(b) and b != '.'
+            return false
+        i += 1
+    true
+
+# Validate one component's bytes: every byte allowed for `part`, and every
+# '%' a complete hex triplet.
+fn check_component(s: StrView, part: UrlComponent) -> Scan
+    var i: i64 = 0
+    while i < s.len
+        let b: u8 = s.get(i)
+        if b == '%'
+            if i + 2 >= s.len
+                return Scan.BadPercent
+            match hex_value(s.get(i + 1))
+                Some(_) => pass
+                None => return Scan.BadPercent
+            match hex_value(s.get(i + 2))
+                Some(_) => pass
+                None => return Scan.BadPercent
+            i += 3
+        else
+            if not component_allows(part, b)
+                return Scan.BadChar
+            i += 1
+    Scan.Valid
+
+# ============================================================================
+# Resolution helpers (RFC 3986 §5.2)
+# ============================================================================
+
+# The merged path of a relative reference: the base path through its last
+# '/', then the reference path.  With an authority and an empty base path
+# the merge starts at "/".
+fn merge_path(base: @Url, ref_path: StrView) -> String
+    if base.has_authority() and base.path.as_view().is_empty()
+        var out: String = string_new()
+        out.push('/')
+        out.push_str(ref_path)
+        return out
+    let base_path: StrView = base.path.as_view()
+    let slash: i64 = base_path.rfind("/")
+    if slash < base_path.len
+        var out: String = String.from(base_path.take(slash + 1))
+        out.push_str(ref_path)
+        out
+    else
+        String.from(ref_path)
+
+# Drop the last segment of `out` and its preceding '/', if any.
+fn remove_last_segment(out: @&String)
+    while out.len() > 0 and out.get(out.len() - 1) != '/'
+        out.pop()
+    if out.len() > 0
+        out.pop()
+
+# The length of the first segment of `input`, including a leading '/'.
+fn first_segment_len(input: StrView) -> i64
+    let start: i64 = if input.get(0) == '/' then 1 else 0
+    start + input.skip(start).find_byte('/')
+
+# RFC 3986 §5.2.4.  The caller owns the returned String.
+fn remove_dot_segments(path: StrView) -> String
+    var input: StrView = path
+    var out: String = string_new()
+    while input.len > 0
+        if input.starts_with("../")
+            input = input.skip(3)
+        else if input.starts_with("./")
+            input = input.skip(2)
+        else if input.starts_with("/./")
+            input = input.skip(2)
+        else if input.eq("/.")
+            input = "/"
+        else if input.starts_with("/../")
+            input = input.skip(3)
+            remove_last_segment(@&out)
+        else if input.eq("/..")
+            input = "/"
+            remove_last_segment(@&out)
+        else if input.eq(".") or input.eq("..")
+            input = ""
+        else
+            let len: i64 = first_segment_len(input)
+            out.push_str(input.take(len))
+            input = input.skip(len)
+    out
+
+# ============================================================================
+# Byte helpers
+# ============================================================================
+
+fn is_alpha(b: u8) -> bool
+    (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z')
+
+fn is_digit_byte(b: u8) -> bool
+    b >= '0' and b <= '9'
+
+fn is_hex(b: u8) -> bool
+    is_digit_byte(b) or (b >= 'a' and b <= 'f') or (b >= 'A' and b <= 'F')
+
+fn is_unreserved(b: u8) -> bool
+    is_alpha(b) or is_digit_byte(b) or b == '-' or b == '.' or b == '_' or b == '~'
+
+fn is_sub_delim(b: u8) -> bool
+    SUB_DELIMS.find_byte(b) < SUB_DELIMS.len()
+
+# The raw bytes `part` allows without percent-encoding.  '%' is deliberately
+# absent: a literal '%' is always an encoding introducer.
+fn component_allows(part: UrlComponent, b: u8) -> bool
+    if is_unreserved(b)
+        return true
+    match part
+        RegName => is_sub_delim(b)
+        UserInfo => is_sub_delim(b) or b == ':'
+        Path => is_sub_delim(b) or b == ':' or b == '@' or b == '/'
+        Query => is_sub_delim(b) or b == ':' or b == '@' or b == '/' or b == '?'
+        Fragment => is_sub_delim(b) or b == ':' or b == '@' or b == '/' or b == '?'
+
+# The value of one hex digit, or None.
+fn hex_value(b: u8) -> Option<u8>
+    if b >= '0' and b <= '9'
+        Some(b - 48)
+    else if b >= 'a' and b <= 'f'
+        Some(b - 87)
+    else if b >= 'A' and b <= 'F'
+        Some(b - 55)
+    else
+        None
+
+# One uppercase hex digit for a nibble.
+fn hex_digit_upper(nibble: u8) -> u8
+    if nibble < 10
+        nibble + 48
+    else
+        nibble + 55
+
+fn lower_ascii(b: u8) -> u8
+    if b >= 'A' and b <= 'Z'
+        b + 32
+    else
+        b
+
+fn upper_hex(b: u8) -> u8
+    if b >= 'a' and b <= 'f'
+        b - 32
+    else
+        b
+
+fn eq_ignore_case(a: StrView, b: StrView) -> bool
+    if a.len != b.len
+        return false
+    for i in 0..a.len
+        if lower_ascii(a.get(i)) != lower_ascii(b.get(i))
+            return false
+    true
+
+# Append "%HH" for the byte `hi * 16 + lo`, hex digits uppercase.
+fn push_upper_triplet(out: @&String, hi: u8, lo: u8)
+    out.push('%')
+    out.push(upper_hex(hi))
+    out.push(upper_hex(lo))
+
+# Copy `s` with the hex digits of each percent-encoded triplet uppercased.
+fn percent_upper(s: StrView) -> String
+    var out: String = string_with_cap(s.len)
+    var i: i64 = 0
+    while i < s.len
+        let b: u8 = s.get(i)
+        if b == '%' and i + 2 < s.len
+            push_upper_triplet(@&out, s.get(i + 1), s.get(i + 2))
+            i += 3
+        else
+            out.push(b)
+            i += 1
+    out
+
+# Copy `s` with ASCII letters lowercased, but the hex digits of each
+# percent-encoded triplet uppercased.
+fn host_normalise(s: StrView) -> String
+    var out: String = string_with_cap(s.len)
+    var i: i64 = 0
+    while i < s.len
+        let b: u8 = s.get(i)
+        if b == '%' and i + 2 < s.len
+            push_upper_triplet(@&out, s.get(i + 1), s.get(i + 2))
+            i += 3
+        else
+            out.push(lower_ascii(b))
+            i += 1
+    out
+
+# An owned copy of an optional view; None stays None.
+fn dup_opt(v: Option<StrView>) -> Option<String>
+    match v
+        Some(s) => Some(String.from(s))
+        None => None

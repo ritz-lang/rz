@@ -120,6 +120,7 @@ pub fn main() -> i32
 | `timer.ritz` | `ritzlib.timer` | High-performance timing utilities |
 | `toml.ritz` | `ritzlib.toml` | TOML 1.0 core parser: toml_parse(StrView) -> Result<TomlDocument, TomlError> |
 | `uring.ritz` | `ritzlib.uring` | io_uring bindings for Linux |
+| `url.ritz` | `ritzlib.url` | RFC 3986 URI references: parse, resolve, normalise, encode |
 | `utf8.ritz` | `ritzlib.utf8` | decoding UTF-8 text one code point at a time. |
 <!-- END module table -->
 

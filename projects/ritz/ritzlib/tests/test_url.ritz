@@ -1,0 +1,439 @@
+# Tests for ritzlib/url.ritz: RFC 3986 parse, resolve, normalise, encode.
+#
+# The reference-resolution matrices are the RFC's own §5.4 examples, normal
+# and abnormal, so a regression is a mismatch against the published vectors
+# rather than against this implementation.
+
+import ritzlib.option
+import ritzlib.result
+import ritzlib.string
+import ritzlib.strview
+import ritzlib.url
+import ritzlib.fmt.display  # Display: Url.show
+import ritzlib.fmt.writer   # Writer, string_writer
+
+# Whether parsing `input` gives text that reassembles to `want`.
+[[test_helper]]
+fn parses_to(input: StrView, want: StrView) -> bool
+    match Url.parse(input)
+        Ok(u) =>
+            let text: String = u.to_string()
+            text.as_view().eq(want)
+        Err(_) => false
+
+# Whether resolving `reference` against `base` gives text `want`.
+[[test_helper]]
+fn joins_to(base: StrView, reference: StrView, want: StrView) -> bool
+    match Url.parse(base)
+        Ok(b) =>
+            match b.join(reference)
+                Ok(u) =>
+                    let text: String = u.to_string()
+                    text.as_view().eq(want)
+                Err(_) => false
+        Err(_) => false
+
+# Whether parsing `input` fails with the same variant as `want`.  The payload
+# is ignored; a variant is what the caller branches on.
+[[test_helper]]
+fn fails_like(input: StrView, want: UrlError) -> bool
+    match Url.parse(input)
+        Ok(_) => false
+        Err(e) =>
+            match e
+                BadScheme(_) => match want
+                    BadScheme(_) => true
+                    _ => false
+                BadUserInfo(_) => match want
+                    BadUserInfo(_) => true
+                    _ => false
+                BadHost(_) => match want
+                    BadHost(_) => true
+                    _ => false
+                BadPort(_) => match want
+                    BadPort(_) => true
+                    _ => false
+                UnclosedBracket => match want
+                    UnclosedBracket => true
+                    _ => false
+                BadIpLiteral(_) => match want
+                    BadIpLiteral(_) => true
+                    _ => false
+                BadPath(_) => match want
+                    BadPath(_) => true
+                    _ => false
+                BadQuery(_) => match want
+                    BadQuery(_) => true
+                    _ => false
+                BadFragment(_) => match want
+                    BadFragment(_) => true
+                    _ => false
+                BadPercentEncoding(_) => match want
+                    BadPercentEncoding(_) => true
+                    _ => false
+
+[[test]]
+fn test_parse_round_trips_absolute_references() -> i32
+    assert parses_to("http://example.com/a/b?q#f", "http://example.com/a/b?q#f"), "absolute"
+    let with_userinfo: StrView = "http://user:pass@example.com:8080/"
+    assert parses_to(with_userinfo, with_userinfo), "userinfo and port"
+    assert parses_to("https://example.com", "https://example.com"), "empty path"
+    assert parses_to("mailto:a@b", "mailto:a@b"), "no authority"
+    assert parses_to("file:///etc/hosts", "file:///etc/hosts"), "empty host"
+    0
+
+[[test]]
+fn test_parse_round_trips_relative_references() -> i32
+    assert parses_to("//example.com/a", "//example.com/a"), "network-path"
+    assert parses_to("/a/b?q#f", "/a/b?q#f"), "absolute path"
+    assert parses_to("a/b", "a/b"), "relative path"
+    assert parses_to("?q", "?q"), "query only"
+    assert parses_to("#f", "#f"), "fragment only"
+    assert parses_to("", ""), "empty reference"
+    0
+
+[[test]]
+fn test_parse_reads_each_component() -> i32
+    match Url.parse("http://user:pw@example.com:8080/a/b?q=1#frag")
+        Ok(u) =>
+            match u.scheme()
+                Some(s) =>
+                    assert s.eq("http"), "scheme"
+                None =>
+                    assert false, "scheme present"
+            match u.userinfo()
+                Some(s) =>
+                    assert s.eq("user:pw"), "userinfo"
+                None =>
+                    assert false, "userinfo present"
+            match u.host()
+                Some(s) =>
+                    assert s.eq("example.com"), "host"
+                None =>
+                    assert false, "host present"
+            match u.port()
+                Some(p) =>
+                    assert p == 8080, "port"
+                None =>
+                    assert false, "port present"
+            assert u.path().eq("/a/b"), "path"
+            match u.query()
+                Some(s) =>
+                    assert s.eq("q=1"), "query"
+                None =>
+                    assert false, "query present"
+            match u.fragment()
+                Some(s) =>
+                    assert s.eq("frag"), "fragment"
+                None =>
+                    assert false, "fragment present"
+            assert u.is_absolute(), "has a scheme"
+            assert u.has_authority(), "has an authority"
+        Err(_) =>
+            assert false, "the URL is well formed"
+    0
+
+[[test]]
+fn test_parse_absent_parts_are_none() -> i32
+    match Url.parse("/a")
+        Ok(u) =>
+            assert u.scheme().is_none(), "no scheme"
+            assert u.userinfo().is_none(), "no userinfo"
+            assert u.host().is_none(), "no authority"
+            assert u.port().is_none(), "no port"
+            assert u.query().is_none(), "no query"
+            assert u.fragment().is_none(), "no fragment"
+            assert not u.is_absolute(), "relative"
+            assert not u.has_authority(), "no authority"
+        Err(_) =>
+            assert false, "the URL is well formed"
+    0
+
+[[test]]
+fn test_parse_bracketed_ipv6_host() -> i32
+    match Url.parse("http://[::1]:8080/path")
+        Ok(u) =>
+            match u.host()
+                Some(s) =>
+                    assert s.eq("::1"), "IPv6 text without brackets"
+                None =>
+                    assert false, "host present"
+            match u.port()
+                Some(p) =>
+                    assert p == 8080, "port"
+                None =>
+                    assert false, "port present"
+        Err(_) =>
+            assert false, "the IPv6 host parses"
+    assert parses_to("http://[::1]:8080/path", "http://[::1]:8080/path"), "round-trip"
+    assert parses_to("http://[2001:db8::1]/", "http://[2001:db8::1]/"), "longer IPv6"
+    0
+
+[[test]]
+fn test_host_is_ip_distinguishes_literal_from_name() -> i32
+    match Url.parse("http://192.168.0.1/")
+        Ok(u) =>
+            assert u.host_is_ip(), "IPv4 literal"
+        Err(_) =>
+            assert false, "well formed"
+    match Url.parse("http://[::1]/")
+        Ok(u) =>
+            assert u.host_is_ip(), "IPv6 literal"
+        Err(_) =>
+            assert false, "well formed"
+    match Url.parse("http://example.com/")
+        Ok(u) =>
+            assert not u.host_is_ip(), "reg-name"
+        Err(_) =>
+            assert false, "well formed"
+    match Url.parse("/path")
+        Ok(u) =>
+            assert not u.host_is_ip(), "no host"
+        Err(_) =>
+            assert false, "well formed"
+    0
+
+[[test]]
+fn test_parse_rejects_bad_port() -> i32
+    assert fails_like("http://example.com:99999/", BadPort("")), "out of range"
+    assert fails_like("http://example.com:abc/", BadPort("")), "not decimal"
+    0
+
+[[test]]
+fn test_parse_rejects_unclosed_bracket() -> i32
+    assert fails_like("http://[::1/path", UnclosedBracket), "no closing bracket"
+    0
+
+[[test]]
+fn test_parse_rejects_space_in_host() -> i32
+    assert fails_like("http://exa mple.com/", BadHost("")), "space is not a reg-name byte"
+    0
+
+[[test]]
+fn test_parse_rejects_bad_scheme() -> i32
+    assert fails_like("ht tp://example.com/", BadScheme("")), "space before the colon"
+    0
+
+[[test]]
+fn test_parse_rejects_bad_percent_encoding() -> i32
+    assert fails_like("http://example.com/%zz", BadPercentEncoding("")), "not hex"
+    assert fails_like("http://example.com/%2", BadPercentEncoding("")), "truncated"
+    0
+
+[[test]]
+fn test_parse_rejects_bad_ip_literal() -> i32
+    assert fails_like("http://[not-ip]/", BadIpLiteral("")), "not an IPv6 literal"
+    0
+
+[[test]]
+fn test_parse_rejects_bad_userinfo() -> i32
+    assert fails_like("http://a b@example.com/", BadUserInfo("")), "space in userinfo"
+    0
+
+[[test]]
+fn test_parse_rejects_bad_path() -> i32
+    assert fails_like("http://example.com/a b", BadPath("")), "space in path"
+    0
+
+[[test]]
+fn test_parse_rejects_bad_query() -> i32
+    assert fails_like("http://example.com/?a b", BadQuery("")), "space in query"
+    0
+
+[[test]]
+fn test_parse_rejects_bad_fragment() -> i32
+    assert fails_like("http://example.com/#a b", BadFragment("")), "space in fragment"
+    0
+
+[[test]]
+fn test_join_rfc3986_normal_examples() -> i32
+    let base: StrView = "http://a/b/c/d;p?q"
+    assert joins_to(base, "g:h", "g:h"), "g:h"
+    assert joins_to(base, "g", "http://a/b/c/g"), "g"
+    assert joins_to(base, "./g", "http://a/b/c/g"), "./g"
+    assert joins_to(base, "g/", "http://a/b/c/g/"), "g/"
+    assert joins_to(base, "/g", "http://a/g"), "/g"
+    assert joins_to(base, "//g", "http://g"), "//g"
+    assert joins_to(base, "?y", "http://a/b/c/d;p?y"), "?y"
+    assert joins_to(base, "g?y", "http://a/b/c/g?y"), "g?y"
+    assert joins_to(base, "#s", "http://a/b/c/d;p?q#s"), "#s"
+    assert joins_to(base, "g#s", "http://a/b/c/g#s"), "g#s"
+    assert joins_to(base, "g?y#s", "http://a/b/c/g?y#s"), "g?y#s"
+    assert joins_to(base, ";x", "http://a/b/c/;x"), ";x"
+    assert joins_to(base, "g;x", "http://a/b/c/g;x"), "g;x"
+    assert joins_to(base, "g;x?y#s", "http://a/b/c/g;x?y#s"), "g;x?y#s"
+    assert joins_to(base, "", "http://a/b/c/d;p?q"), "empty"
+    assert joins_to(base, ".", "http://a/b/c/"), "."
+    assert joins_to(base, "./", "http://a/b/c/"), "./"
+    assert joins_to(base, "..", "http://a/b/"), ".."
+    assert joins_to(base, "../", "http://a/b/"), "../"
+    assert joins_to(base, "../g", "http://a/b/g"), "../g"
+    assert joins_to(base, "../..", "http://a/"), "../.."
+    assert joins_to(base, "../../", "http://a/"), "../../"
+    assert joins_to(base, "../../g", "http://a/g"), "../../g"
+    0
+
+[[test]]
+fn test_join_rfc3986_abnormal_examples() -> i32
+    let base: StrView = "http://a/b/c/d;p?q"
+    assert joins_to(base, "../../../g", "http://a/g"), "../../../g"
+    assert joins_to(base, "../../../../g", "http://a/g"), "../../../../g"
+    assert joins_to(base, "/./g", "http://a/g"), "/./g"
+    assert joins_to(base, "/../g", "http://a/g"), "/../g"
+    assert joins_to(base, "g.", "http://a/b/c/g."), "g."
+    assert joins_to(base, ".g", "http://a/b/c/.g"), ".g"
+    assert joins_to(base, "g..", "http://a/b/c/g.."), "g.."
+    assert joins_to(base, "..g", "http://a/b/c/..g"), "..g"
+    assert joins_to(base, "./../g", "http://a/b/g"), "./../g"
+    assert joins_to(base, "./g/.", "http://a/b/c/g/"), "./g/."
+    assert joins_to(base, "g/./h", "http://a/b/c/g/h"), "g/./h"
+    assert joins_to(base, "g/../h", "http://a/b/c/h"), "g/../h"
+    assert joins_to(base, "g;x=1/./y", "http://a/b/c/g;x=1/y"), "g;x=1/./y"
+    assert joins_to(base, "g;x=1/../y", "http://a/b/c/y"), "g;x=1/../y"
+    assert joins_to(base, "g?y/./x", "http://a/b/c/g?y/./x"), "query is not a path"
+    assert joins_to(base, "g?y/../x", "http://a/b/c/g?y/../x"), "query is not a path"
+    assert joins_to(base, "g#s/./x", "http://a/b/c/g#s/./x"), "fragment is not a path"
+    assert joins_to(base, "g#s/../x", "http://a/b/c/g#s/../x"), "fragment is not a path"
+    assert joins_to(base, "http:g", "http:g"), "strict absolute form"
+    0
+
+[[test]]
+fn test_join_does_not_normalise() -> i32
+    assert joins_to("HTTP://A/b", "c", "HTTP://A/c"), "join keeps case"
+    0
+
+[[test]]
+fn test_normalise_lowercases_scheme_and_host() -> i32
+    match Url.parse("HTTP://Example.COM/Path")
+        Ok(u) =>
+            let text: String = u.normalise().to_string()
+            assert text.as_view().eq("http://example.com/Path"), "host lower, path not"
+        Err(_) =>
+            assert false, "well formed"
+    0
+
+[[test]]
+fn test_normalise_drops_default_ports() -> i32
+    assert parses_to("http://example.com:80/a", "http://example.com:80/a"), "parse keeps it"
+    match Url.parse("http://example.com:80/a")
+        Ok(u) =>
+            let text: String = u.normalise().to_string()
+            assert text.as_view().eq("http://example.com/a"), "http 80 dropped"
+        Err(_) =>
+            assert false, "well formed"
+    match Url.parse("https://example.com:443/a")
+        Ok(u) =>
+            let text: String = u.normalise().to_string()
+            assert text.as_view().eq("https://example.com/a"), "https 443 dropped"
+        Err(_) =>
+            assert false, "well formed"
+    match Url.parse("http://example.com:8080/a")
+        Ok(u) =>
+            let text: String = u.normalise().to_string()
+            assert text.as_view().eq("http://example.com:8080/a"), "8080 kept"
+        Err(_) =>
+            assert false, "well formed"
+    0
+
+[[test]]
+fn test_normalise_uppercases_percent_encoding() -> i32
+    match Url.parse("http://example.com/a%2fb?q=%3d#%41")
+        Ok(u) =>
+            let text: String = u.normalise().to_string()
+            assert text.as_view().eq("http://example.com/a%2Fb?q=%3D#%41"), "hex digits upper"
+        Err(_) =>
+            assert false, "well formed"
+    0
+
+[[test]]
+fn test_default_port_by_scheme() -> i32
+    match default_port("http")
+        Some(p) =>
+            assert p == 80, "http"
+        None =>
+            assert false, "http has a default"
+    match default_port("HTTPS")
+        Some(p) =>
+            assert p == 443, "case-insensitive"
+        None =>
+            assert false, "https has a default"
+    assert default_port("gopher").is_none(), "unknown scheme"
+    0
+
+[[test]]
+fn test_percent_decode() -> i32
+    match percent_decode("a%20b%2Fc")
+        Ok(s) =>
+            assert s.as_view().eq("a b/c"), "space and slash"
+        Err(_) =>
+            assert false, "valid encoding"
+    match percent_decode("%zz")
+        Ok(_) =>
+            assert false, "%zz is not an encoding"
+        Err(e) =>
+            match e
+                BadPercentEncoding(_) => pass
+                _ =>
+                    assert false, "BadPercentEncoding"
+    0
+
+[[test]]
+fn test_percent_encode_per_component() -> i32
+    let path: String = percent_encode("a b/c", UrlComponent.Path)
+    assert path.as_view().eq("a%20b/c"), "slash is allowed in a path"
+    let user: String = percent_encode("a:b@c", UrlComponent.UserInfo)
+    assert user.as_view().eq("a:b%40c"), "colon allowed, '@' not"
+    let host: String = percent_encode("a:b", UrlComponent.RegName)
+    assert host.as_view().eq("a%3Ab"), "colon not allowed in a reg-name"
+    let query: String = percent_encode("a?b#c", UrlComponent.Query)
+    assert query.as_view().eq("a?b%23c"), "'?' allowed, '#' not"
+    let fragment: String = percent_encode("a?b#c", UrlComponent.Fragment)
+    assert fragment.as_view().eq("a?b%23c"), "a fragment allows '?' but not '#'"
+    let utf8: String = percent_encode("é", UrlComponent.Path)
+    assert utf8.as_view().eq("%C3%A9"), "non-ASCII bytes encoded uppercase"
+    0
+
+[[test]]
+fn test_clone_is_independent() -> i32
+    match Url.parse("http://example.com/a")
+        Ok(a) =>
+            let b: Url = a.clone()
+            let text: String = b.to_string()
+            assert text.as_view().eq("http://example.com/a"), "same text"
+        Err(_) =>
+            assert false, "well formed"
+    0
+
+[[test]]
+fn test_describe_names_the_bad_part() -> i32
+    match Url.parse("http://example.com:99999/")
+        Ok(_) =>
+            assert false, "bad port"
+        Err(e) =>
+            let text: String = e.describe()
+            assert text.as_view().eq("invalid port `99999`"), "port text is carried"
+    0
+
+[[test]]
+fn test_display_prints_the_url() -> i32
+    match Url.parse("http://a/b?q#f")
+        Ok(u) =>
+            var buf: String = string_new()
+            var w: Writer = string_writer(@&buf)
+            u.show(@&w)
+            assert buf.as_view().eq("http://a/b?q#f"), "Display is to_string"
+        Err(_) =>
+            assert false, "well formed"
+    0
+
+[[test]]
+fn test_error_display_names_the_bad_part() -> i32
+    match Url.parse("http://[::1/path")
+        Ok(_) =>
+            assert false, "unclosed bracket"
+        Err(e) =>
+            var buf: String = string_new()
+            var w: Writer = string_writer(@&buf)
+            e.show(@&w)
+            assert buf.as_view().eq("unclosed '[' in host"), "Display is describe"
+    0
