@@ -24,7 +24,7 @@ Until that process exists, the in-kernel stack in `kernel/src/net/` sits in the 
 | Device queues, BAR, virtio header | netd's NIC library (D9) | Virtio avail and used rings, inside netd |
 | Ethernet frames, virtio header already stripped on RX | netd, after the seat handoff. The frame rings only while the kernel holds the seat | RX: the NIC library hands netd's stack the frame in its device buffer. TX: the stack builds the frame in a device buffer after the virtio header. Before the handoff the rings carry frames between netd's NIC library and the kernel seat |
 | MAC, link up, MTU, device type | netd's NIC library (D9) | `NetInfo` (224) |
-| IPv4 address, gateway, netmask, DNS server addresses | Ring-2 service (netd) | The service's address page. Apps read it with `NetAddr` (225). `resolvd` uses the DNS entries as its default policy servers ([`DNS.md`](DNS.md)) |
+| IPv4 address, gateway, netmask, DNS servers and search list | Ring-2 service (netd) | The service's address page. Apps read it with `NetAddr` (225). `resolvd` uses the DNS entries as its default policy servers ([`DNS.md`](DNS.md)) |
 | Address snapshot | Ring 0 | A read-only copy of one generation, refreshed only by `NetPublish` (226). Invalidated if the service faults |
 | ARP cache, DHCP client state | Ring-2 service | Private to the service |
 | TCP connection state | Ring-2 service, later | Not created on the first cutover |
@@ -75,7 +75,7 @@ The frame path is a direct call between netd's stack and its NIC library (D9). T
 
 The service binary is `/bin/netd`. Its source is `projects/harland/system/src/netd.ritz`, the `[[bin]] netd` target of the Harland system package below. The kernel spawns it on the same path as the driver: `proc_new_child`, `sched_prepare_user` with the ordinary CPL-3 frame (CS `0x23`, SS `0x1B`) and entry arguments the kernel chose, and `proc_start`. It grants the frame object and the address page as `CAP_TYPE_SHM`, and passes those initial handles in the entry arguments.
 
-The kernel writes netd's handles beside its address record, because the frame region's advisory span already holds the driver's `DriverBoot`. Before netd first runs, the kernel maps the address page into it at `DRV_RING_BASE` and writes one `ServiceBoot` (`driver_abi/src/boot.ritz`, magic `NSB1`) at `ADDR_BOOT_OFF` (0x40), past the record and its seqlock word, which are the only bytes `NetPublish` samples. The record holds the frame handle, the address handle and the kernel's TSC rate, `tsc_hz`. Harland has no user clock, and `ShmWait`'s deadline is relative for that reason, so netd times DHCP and ARP with the TSC (CR4.TSD is clear) divided by `tsc_hz / 1000`. netd copies the record once and checks it: the magic, `tsc_hz` of at least 1 MHz, and the address handle's `ShmMap` returning `DRV_RING_BASE`. Then it maps the frame object. Its host-tested loop body is `system/src/netsvc.ritz`.
+The kernel writes netd's handles beside its address record, because the frame region's advisory span already holds the driver's `DriverBoot`. Before netd first runs, the kernel maps the address page into it at `DRV_RING_BASE` and writes one `ServiceBoot` (`driver_abi/src/boot.ritz`, magic `NSB1`) at `ADDR_BOOT_OFF` (0x180), past the record and its seqlock word, which are the only bytes `NetPublish` samples. The record holds the frame handle, the address handle and the kernel's TSC rate, `tsc_hz`. Harland has no user clock, and `ShmWait`'s deadline is relative for that reason, so netd times DHCP and ARP with the TSC (CR4.TSD is clear) divided by `tsc_hz / 1000`. netd copies the record once and checks it: the magic, `tsc_hz` of at least 1 MHz, and the address handle's `ShmMap` returning `DRV_RING_BASE`. Then it maps the frame object. Its host-tested loop body is `system/src/netsvc.ritz`.
 
 The kernel restarts `netd` when it exits or faults. Each death first runs the exit-or-fault path in the frame-seat section. That path invalidates the snapshot, closes every attachment, and retires the frame object. The kernel allows three restarts per boot, one after each of the first three deaths, with a doubling backoff before each restart: 250 ms after the first death, 500 ms after the second, and 1 s after the third. Each restart gets a new frame object, a new address page, and an empty attachment list, the same as a first spawn. The fourth death starts no process. The kernel logs that the restart budget is spent, `NetAddr` keeps returning `Errno.NoDev`, and networking stays down until reboot. The count is per boot and does not reset after a long healthy run. A boot that is still within its budget is down only for the backoff and the new process's start.
 
@@ -359,6 +359,8 @@ In SELECTING there is no selected server yet. A valid OFFER may be chosen, and o
 
 Retransmission of discover and request starts at 4 seconds, randomized by one second either way, then doubles, and is capped at 64 seconds. That is the RFC 2131 client schedule. T1 defaults to half the lease when the ACK omits it, and T2 defaults to seven eighths. At T1 the client unicasts a request to the selected server. At T2 it broadcasts. At expiry the service clears the snapshot and returns to discover. Link down, `link_up` of 0 in the link snapshot, clears it and returns to idle. Off-link routing stays unavailable until a later ACK includes a router.
 
+The client asks for options 1, 3, 6, 15, 51 and 119. It keeps every DNS server option 6 lists, up to four in the server's order, and decodes the option 119 search list, with option 15 as a one-name fallback. Those are what the address record publishes beside the address, gateway and netmask.
+
 Any other UDP datagram is for a ring-3 port. Receive delivers it on the app exchange when an app has bound that destination port, and drops it otherwise. Today `handle_udp_packet` drops every non-DHCP datagram, so the app delivery is the intended path beside the live one. Send of an app datagram wraps UDP, then IPv4, then Ethernet. DNS is `resolvd`, its own ring-3 service that is a client of this path ([`DNS.md`](DNS.md)).
 
 ```mermaid
@@ -536,7 +538,7 @@ A `Bad` slot, a length above 2048, a non-zero `flags` or `_pad`, or an `arena_of
 
 ## Address publication
 
-The address record is the lease. Its fields are the IPv4 address, the gateway, the netmask, the DNS server, a configured flag, and a generation. The service is the only writer of that page. `dhcp_on_ack` is the write that sets configured. A NAK, expiry, or link loss publishes a cleared record, configured 0, with the generation advanced. The service reads its own page when it chooses a next hop. Apps do not map the page.
+The address record is the lease. Its fields are the IPv4 address, the gateway, the netmask, up to four DNS servers in the order option 6 listed them, the domain search list, a configured flag, and a generation. The search list is stored in uncompressed DNS wire form (each name's length-prefixed labels and zero terminator, concatenated), decoded from option 119 or, when that is absent, option 15. The service is the only writer of that page. `dhcp_on_ack` is the write that sets configured. A NAK, expiry, or link loss publishes a cleared record, configured 0, with the generation advanced. The service reads its own page when it chooses a next hop. Apps do not map the page.
 
 Readers do not trust the shared page across a fault, because a faulting service cannot clear it. The publication is the same seqlock as `link_seq`, including `fence()`. Ritz `seq_cst` atomics do not order the plain bytes against the generation by themselves. Generation 0 is unpublished. The first stable value is 2.
 
@@ -561,7 +563,7 @@ flowchart TB
   write --> page[Published page]
   clear --> page
   page --> snap[Kernel snapshot on NetPublish]
-  snap --> reader[NetAddr 225 copies address gateway netmask DNS]
+  snap --> reader[NetAddr 225 copies address gateway netmask every DNS server and the search list]
   page --> route[Service reads the gateway for the next hop]
   link[NetInfo 224 reads the link record] --> mac[MAC link MTU device type]
 ```
