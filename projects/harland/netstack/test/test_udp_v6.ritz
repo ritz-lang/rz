@@ -1,0 +1,284 @@
+# Harland netstack: UDP over IPv6 (RFC 8200 section 8.1)
+#
+# The pseudo-header checksum is mandatory over IPv6: a received zero is
+# verified like any other value, and a checksum computed as zero goes on
+# the wire as 0xFFFF. The pinned values come from an independent
+# pseudo-header implementation, not from this package.
+
+import ritzlib.strview { StrView }
+
+import ritzlib.net_addr { Ipv6Addr }
+import netstack.bytes { be16_get, be16_put }
+import netstack.ethernet { MacAddr, EtherType, SendError, ETH_PAYLOAD_OFF, eth_demux, eth_header_write }
+import netstack.ipv6 { Ipv6Chain, NextHeader, IPV6_HEADER_LEN, IPV6_DEFAULT_HOP_LIMIT, ipv6_header_write, ipv6_chain }
+import netstack.udp { UdpDrop, UdpRx, UDP_HEADER_LEN, udp6_parse, udp6_header_write, udp6_frame_write }
+import driver_abi.link { NetInfo }
+
+const UDP6_AT: i64 = ETH_PAYLOAD_OFF + IPV6_HEADER_LEN
+
+var g_frame: [2048]u8
+var g_seg: [64]u8
+
+[[test_helper]]
+fn v6(text: StrView) -> Ipv6Addr
+    match Ipv6Addr.parse(text)
+        Ok(a) => a
+        Err(_) =>
+            assert false, "the test address parses"
+            Ipv6Addr.from_segments([0; 8])
+
+fn our_mac() -> MacAddr
+    [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
+
+fn link() -> NetInfo
+    NetInfo { mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], link_up: 1, device_type: 1, mtu: 1500 }
+
+# The UDP datagram of a frame from fec0::15 to fec0::3, 44000 -> 9999.
+fn datagram(payload: [u8]) -> [u8]
+    let out: [u8] = @g_frame
+    let n = match udp6_frame_write(out, link(), our_mac(), v6("fec0::15"), v6("fec0::3"), 44000, 9999, payload)
+        Ok(len) => len
+        Err(_) => UDP6_AT
+    let d = out[UDP6_AT..n]
+    d
+
+fn dropped(r: Result<UdpRx, UdpDrop>, why: UdpDrop) -> bool
+    match r
+        Err(w) => w == why
+        Ok(_) => false
+
+fn payload_is(r: Result<UdpRx, UdpDrop>, want: [u8]) -> bool
+    match r
+        Ok(u) =>
+            if u.src_port != 44000 or u.dst_port != 9999 or u.payload.len != want.len
+                return false
+            for i in 0..want.len
+                if u.payload[i] != want[i]
+                    return false
+            true
+        Err(_) => false
+
+fn too_big(r: Result<i64, SendError>) -> bool
+    match r
+        Err(e) => e == SendError.TooBig
+        Ok(_) => false
+
+[[test]]
+fn test_v6_checksum_matches_the_reference() -> i32
+    let body: [u8] = "udp6-csum-7f3a"
+    let d = datagram(body)
+    if d.len != 8 + body.len or be16_get(d, 4) != (8 + body.len) as u16
+        return 1
+    if be16_get(d, 6) != 0xD0D0
+        return 2
+    if not payload_is(udp6_parse(d, v6("fec0::15"), v6("fec0::3")), body)
+        return 3
+    0
+
+[[test]]
+fn test_v6_odd_length_checksum_matches_the_reference() -> i32
+    let seg: [u8] = @g_seg
+    seg[8] = 'o'
+    seg[9] = 'd'
+    seg[10] = 'd'
+    match udp6_header_write(seg, v6("fec0::15"), v6("fec0::3"), 44000, 9999, 3)
+        Ok(n) =>
+            if n != 11
+                return 1
+        Err(_) => return 2
+    if be16_get(seg, 6) != 0x5BEA
+        return 3
+    let d = seg[0..11]
+    match udp6_parse(d, v6("fec0::15"), v6("fec0::3"))
+        Ok(u) =>
+            if u.src_port != 44000 or u.dst_port != 9999 or u.payload.len != 3 or u.payload[0] != 'o'
+                return 4
+        Err(_) => return 5
+    0
+
+[[test]]
+fn test_v6_bad_checksum_is_dropped() -> i32
+    let body: [u8] = "udp6-csum-bad"
+    let d = datagram(body)
+    let good = be16_get(d, 6)
+    be16_put(d, 6, good ^ 0x0100)
+    if not dropped(udp6_parse(d, v6("fec0::15"), v6("fec0::3")), UdpDrop.Checksum)
+        return 1
+    be16_put(d, 6, good)
+    # The pseudo-header counts: the same bytes from another source fail.
+    if not dropped(udp6_parse(d, v6("fec0::16"), v6("fec0::3")), UdpDrop.Checksum)
+        return 2
+    if not dropped(udp6_parse(d, v6("fec0::15"), v6("fec0::4")), UdpDrop.Checksum)
+        return 3
+    # A payload byte flipped after the checksum was written.
+    d[8] = d[8] ^ 0x20
+    if not dropped(udp6_parse(d, v6("fec0::15"), v6("fec0::3")), UdpDrop.Checksum)
+        return 4
+    0
+
+[[test]]
+fn test_v6_zero_field_is_not_no_checksum() -> i32
+    # RFC 8200 section 8.1: unlike IPv4, zero is verified, not "none".
+    let body: [u8] = "v6-no-zero"
+    let d = datagram(body)
+    be16_put(d, 6, 0)
+    if not dropped(udp6_parse(d, v6("fec0::15"), v6("fec0::3")), UdpDrop.Checksum)
+        return 1
+    0
+
+[[test]]
+fn test_v6_computed_zero_is_sent_as_ffff() -> i32
+    # With a zero two-byte payload the datagram's checksum is 0x023E;
+    # putting that in the payload makes the next sum 0xFFFF, which folds to
+    # zero and must be written as 0xFFFF.
+    let seg: [u8] = @g_seg
+    seg[8] = 0
+    seg[9] = 0
+    if udp6_header_write(seg, v6("fec0::15"), v6("fec0::3"), 1, 2, 2).is_err()
+        return 1
+    let c = be16_get(seg, 6)
+    be16_put(seg, 8, c)
+    if udp6_header_write(seg, v6("fec0::15"), v6("fec0::3"), 1, 2, 2).is_err()
+        return 2
+    if be16_get(seg, 6) != 0xFFFF
+        return 3
+    # 0xFFFF is the same one's-complement value, so it verifies.
+    let d = seg[0..10]
+    match udp6_parse(d, v6("fec0::15"), v6("fec0::3"))
+        Ok(u) =>
+            if u.payload.len != 2
+                return 4
+        Err(_) => return 5
+    0
+
+[[test]]
+fn test_v6_length_is_8_to_the_remaining_body() -> i32
+    let body: [u8] = "length"
+    let d = datagram(body)
+    let short = d[0..7]
+    if not dropped(udp6_parse(short, v6("fec0::15"), v6("fec0::3")), UdpDrop.Short)
+        return 1
+    be16_put(d, 4, 7)
+    if not dropped(udp6_parse(d, v6("fec0::15"), v6("fec0::3")), UdpDrop.Length)
+        return 2
+    be16_put(d, 4, (d.len + 1) as u16)
+    if not dropped(udp6_parse(d, v6("fec0::15"), v6("fec0::3")), UdpDrop.Length)
+        return 3
+    0
+
+[[test]]
+fn test_v6_parse_stops_at_the_udp_length() -> i32
+    # Bytes past the UDP length are padding and not covered by the sum.
+    let body: [u8] = "abc"
+    let d = datagram(body)
+    let all: [u8] = @g_frame
+    all[UDP6_AT + d.len] = 'X'
+    let longer = all[UDP6_AT..UDP6_AT + d.len + 1]
+    if not payload_is(udp6_parse(longer, v6("fec0::15"), v6("fec0::3")), body)
+        return 1
+    0
+
+[[test]]
+fn test_v6_frame_builds_the_header() -> i32
+    let out: [u8] = @g_frame
+    let body: [u8] = "header"
+    let n = match udp6_frame_write(out, link(), our_mac(), v6("fec0::15"), v6("fec0::3"), 44000, 9999, body)
+        Ok(len) => len
+        Err(_) => return 1
+    if n != ETH_PAYLOAD_OFF + IPV6_HEADER_LEN + UDP_HEADER_LEN + body.len
+        return 2
+    if be16_get(out, 12) != 0x86DD
+        return 3
+    if out[ETH_PAYLOAD_OFF] >> 4 != 6
+        return 4
+    if out[ETH_PAYLOAD_OFF + 6] != 17          # Next Header: UDP
+        return 5
+    if be16_get(out, ETH_PAYLOAD_OFF + 4) != (UDP_HEADER_LEN + body.len) as u16
+        return 6
+    # The demux routes it to the IPv6 chain, which ends at the UDP bytes.
+    match eth_demux(out[0..n], our_mac())
+        Ok(eth) =>
+            if eth.ethertype != EtherType.Ipv6
+                return 7
+            match ipv6_chain(eth.payload)
+                Ok(pkt) =>
+                    match pkt.chain
+                        Ipv6Chain.Upper(next, upper) =>
+                            if next != NextHeader.Udp
+                                return 8
+                            if not payload_is(udp6_parse(upper, v6("fec0::15"), v6("fec0::3")), body)
+                                return 9
+                        _ => return 10
+                Err(_) => return 11
+        Err(_) => return 12
+    0
+
+[[test]]
+fn test_v6_extension_header_dispatch() -> i32
+    # A hop-by-hop header in front of the UDP datagram: the chain walk
+    # skips it and hands the UDP bytes to the UDP parser.
+    var pkt: [128]u8 = [0; 128]
+    let src = v6("fec0::15")
+    let dst = v6("fec0::3")
+    let body: [u8] = "ext"
+    let udp_len = UDP_HEADER_LEN + body.len
+    # Hop-by-hop: next = UDP, length 0 (eight bytes total), six PAD1.
+    pkt[IPV6_HEADER_LEN] = 17
+    pkt[IPV6_HEADER_LEN + 1] = 0
+    let udp_at = IPV6_HEADER_LEN + 8
+    let bytes: [u8] = @pkt
+    var at = udp_at + UDP_HEADER_LEN
+    for i in 0..body.len
+        bytes[at + i] = body[i]
+    let seg = bytes[udp_at..bytes.len]
+    match udp6_header_write(seg, src, dst, 44000, 9999, 3)
+        Ok(_) => pass
+        Err(_) => return 1
+    match ipv6_header_write(bytes, src, dst, NextHeader.HopByHop, IPV6_DEFAULT_HOP_LIMIT, 8 + udp_len)
+        Ok(_) => pass
+        Err(_) => return 2
+    let whole = bytes[0..udp_at + udp_len]
+    match ipv6_chain(whole)
+        Ok(parsed) =>
+            match parsed.chain
+                Ipv6Chain.Upper(next, upper) =>
+                    if next != NextHeader.Udp
+                        return 3
+                    match udp6_parse(upper, src, dst)
+                        Ok(u) =>
+                            if u.payload.len != body.len
+                                return 4
+                            for i in 0..body.len
+                                if u.payload[i] != body[i]
+                                    return 4
+                        Err(_) => return 5
+                _ => return 6
+        Err(_) => return 7
+    0
+
+[[test]]
+fn test_v6_send_fits_the_link_mtu() -> i32
+    var l = link()
+    l.mtu = 1280                      # the IPv6 minimum MTU
+    let out: [u8] = @g_frame
+    var big: [1240]u8 = [0; 1240]
+    let bigs: [u8] = @big
+    let exactly: [u8] = bigs[0..1232]  # 40 IPv6 + 8 UDP + 1232 = 1280
+    match udp6_frame_write(out, l, our_mac(), v6("fec0::15"), v6("fec0::3"), 1, 2, exactly)
+        Ok(n) =>
+            if n != ETH_PAYLOAD_OFF + 1280
+                return 1
+        Err(_) => return 2
+    out[UDP6_AT + UDP_HEADER_LEN] = 0xEE
+    let over: [u8] = bigs[0..1233]
+    if not too_big(udp6_frame_write(out, l, our_mac(), v6("fec0::15"), v6("fec0::3"), 1, 2, over))
+        return 3
+    if out[UDP6_AT + UDP_HEADER_LEN] != 0xEE
+        return 4                      # nothing copied
+    l.mtu = 1500
+    let small = out[0..ETH_PAYLOAD_OFF + IPV6_HEADER_LEN + UDP_HEADER_LEN + 11]
+    let twelve: [u8] = "twelve-bytes"
+    if not too_big(udp6_frame_write(small, l, our_mac(), v6("fec0::15"), v6("fec0::3"), 1, 2, twelve))
+        return 5                      # the buffer bounds it too
+    0
+

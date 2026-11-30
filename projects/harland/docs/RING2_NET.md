@@ -235,7 +235,7 @@ Under D9 the paragraph that follows has no case left between processes. netd's d
 
 ## Ethernet demux
 
-The RX ring delivers one Ethernet frame. The service checks the destination MAC: our MAC, the broadcast MAC, or a multicast group the NIC's filter admitted. A frame to a foreign unicast address is dropped. The service then switches on ethertype. ARP, IPv4 and IPv6 are the types the demux keeps; the service handles ARP and IPv4, and drops IPv6 until the IPv6 stack lands.
+The RX ring delivers one Ethernet frame. The service checks the destination MAC: our MAC, the broadcast MAC, or a multicast group the NIC's filter admitted. A frame to a foreign unicast address is dropped. The service then switches on ethertype. ARP, IPv4 and IPv6 are the types the demux keeps; the service handles ARP, IPv4 and IPv6 (UDP, and the Neighbor Discovery advertisements that feed the neighbour cache, below).
 
 On send, ARP and IPv4 hand the service a payload, a destination MAC, and an ethertype. The service writes the source MAC from the link snapshot, publishes one TX slot, and `ShmNotify`s `DATA` onto the driver's mapping. A full TX ring does not drop a frame that was already accepted, and it does not stop RX. The service keeps a pending-TX queue of depth 32, one virtio posted pool. While that queue has room, a send that finds the TX ring full is queued and the service returns to RX, timers, and app rings. When the queue is full, the new send fails to its caller and RX continues. The driver, when the RX ring toward the service is full, keeps draining TX. That is the ring-1 rule. Scheduling both sides is not enough on its own: if the driver waited only for RX space while the service waited only for TX space, both would stay blocked. The required test fills both rings at once and still fires a protocol timer on an otherwise idle link.
 
@@ -247,11 +247,11 @@ flowchart TB
     mac -->|foreign unicast| dropMac[Drop]
     etype -->|0x0806 ARP| toArp[ARP]
     etype -->|0x0800 IPv4| toIp[IPv4]
-    etype -->|0x86DD IPv6| dropV6[Drop until the IPv6 stack]
+    etype -->|0x86DD IPv6| toV6[IPv6 chain: UDP or NDP]
     etype -->|other| dropType[Drop]
   end
   subgraph tx [Send]
-    body[Payload from ARP or IPv4] --> hdr[Source MAC from the link record]
+    body[Payload from ARP, IPv4 or IPv6] --> hdr[Source MAC from the link record]
     hdr --> txOut[TX frame ring]
     txOut --> kick[ShmNotify DATA]
   end
@@ -389,6 +389,38 @@ flowchart TB
 
 The service stores only the options the ACK contains. A missing router leaves the gateway unset, and off-link destinations stay unreachable. A missing netmask installs no prefix, so only the host address is on-link. The QEMU user-net fixture supplies 10.0.2.2 and 255.255.255.0 when a test needs those values. `dhcp_on_ack` stops inventing them.
 
+## UDP over IPv6
+
+An `0x86DD` frame goes to `netstack/src/ipv6.ritz`'s `ipv6_chain`, which
+walks past the extension headers and hands on the upper layer by next
+header. UDP (17) goes to `udp6_parse`; ICMPv6 (58) is parsed by
+`ndp_parse` and a Neighbor or Router Advertisement is fed to the
+neighbour cache. Any other upper layer, a fragment, and an ESP payload
+are dropped and counted.
+
+The IPv6 UDP checksum is mandatory (RFC 8200 section 8.1): it covers a
+pseudo-header of the source and destination addresses, the payload
+length and a zero, and a computed value of zero goes on the wire as
+`0xFFFF`. A received zero is verified like any other value, so a wrong
+or absent checksum drops the datagram with `UdpDrop.Checksum` and a
+count. Mixed odd payloads are summed with the trailing zero byte the
+pseudo-header requires.
+
+The peer crosses the app exchange as `net_abi`'s family-neutral
+`AppAddr` (`family`, sixteen wire bytes, IPv6 `scope_id`), not as a
+four-byte IPv4 address; the IPv4 path stays byte-identical. A reply to
+`EV_DATAGRAM` is sent from the destination address that arrived, so a
+link-local or global IPv6 peer sees the address it addressed.
+
+For IPv6 the next hop's MAC comes from the neighbour cache
+(`netstack/src/neighbor.ritz`, #5372) when it holds a resolved entry.
+QEMU's user network answers every on-link address itself behind one host
+MAC, so an unresolved destination goes to
+`SLIRP_GATEWAY_MAC` (`52:55:0a:00:02:02`); emitting a solicitation on a
+cache miss is the remaining NDP work. The QEMU fixture puts the guest at
+`fec0::15`, the gateway at `fec0::2` and the DNS server at `fec0::3` on
+the `fec0::/64` link; SLAAC (#5373) will replace that static source.
+
 ## Wall clock (SNTP)
 
 netd is the wall-clock service (AGAST #5288). The pure client is
@@ -514,7 +546,7 @@ The region is `0x23000` bytes. Indexes are monotonic `u64`. Depth is `APP_DEPTH 
 | `0x3000` | 65536 | Request arena. |
 | `0x13000` | 65536 | Event arena. The region ends at `0x23000`. |
 
-`AppDesc` is 32 bytes, little-endian, the endianness of this kernel. A reader copies it once into private memory and validates that copy. The payload copy uses only that copy's `length` and `arena_off`.
+`AppDesc` is 52 bytes, little-endian, the endianness of this kernel. A reader copies it once into private memory and validates that copy. The payload copy uses only that copy's `length` and `arena_off`.
 
 | Offset | Type | Field |
 |---|---|---|
@@ -524,10 +556,13 @@ The region is `0x23000` bytes. Indexes are monotonic `u64`. Depth is `APP_DEPTH 
 | 8 | `u32` | `handle`. `0` in a request that creates an endpoint. Otherwise the endpoint the service assigned. `0` is never a live endpoint. |
 | 12 | `u16` | `port`. Host endian, little-endian on this kernel. Local port for bind, remote port for send, peer port for a datagram event. The service swaps it when it builds or checks UDP. `addr` stays wire order. |
 | 14 | `i16` | `status`. `0` in a request. `0` or a negative `Errno` in an event. |
-| 16 | `[4]u8` | `addr`. IPv4 in wire order. Four zero bytes when the call has no address. |
-| 20 | `u32` | `length`. Payload bytes, `0..=2048`. |
-| 24 | `u32` | `arena_off`. Must equal `(seq & 31) * 2048`. |
-| 28 | `u32` | `_pad`. Must be `0`. |
+| 16 | `u8` | `family`. `APP_ADDR_*`: 0 none, 1 IPv4, 2 IPv6. |
+| 17 | `[3]u8` | `_af`. Must be `0`. |
+| 20 | `[16]u8` | `addr`. The family's wire address: the four IPv4 octets then twelve zero bytes, or all sixteen IPv6 bytes. Zero when the call has no address. |
+| 36 | `u32` | `scope_id`. The IPv6 link-local interface index, else 0. |
+| 40 | `u32` | `length`. Payload bytes, `0..=2048`. |
+| 44 | `u32` | `arena_off`. Must equal `(seq & 31) * 2048`. |
+| 48 | `u32` | `_pad`. Must be `0`. |
 
 Request `kind` values, written by the app:
 
@@ -553,9 +588,9 @@ Event `kind` values, written by the service:
 
 `APP_CONNECT`, `APP_WRITE`, and `EV_STREAM` are names for the TCP milestone. The first cutover does not encode them in the tools below. A request of kind 6 or 7 is answered with `EV_ERROR` and `Errno.NoSys` (-38). It does not open a stream, and this draft still does not pick a retransmission interval or a congestion number.
 
-`net_bind(port)` publishes `APP_BIND` with `handle` 0, `length` 0, and `addr` zero. Port 0 asks the service to assign a port in `49152..=65535` that is not already bound. Any other port is the requested local port. Ports 67 and 68 belong to the DHCP client. `net_bind` of either returns `Errno.Exist` and allocates no handle. The library waits for the event whose `id` matches. While it waits, it copies every event off the ring. A datagram goes to that handle's queue, whose depth is `APP_DEPTH`. The arriving datagram is dropped when the queue is full, and the library counts that drop. The datagrams already queued stay. A reply stays until the call with its `id` takes it, and it is not dropped to make room for a datagram. One attachment has one outstanding reply. The library does not publish a second `APP_BIND`, `APP_PING`, or `APP_CLOSE` while one of those calls is waiting. `EV_BOUND` carries `status` 0, the new `handle`, and the bound `port`. `EV_ERROR` carries no handle. A second bind of a live port is `Errno.Exist`.
+`net_bind(port)` publishes `APP_BIND` with `handle` 0, `length` 0, and `family` `APP_ADDR_NONE`. Port 0 asks the service to assign a port in `49152..=65535` that is not already bound. Any other port is the requested local port. Ports 67 and 68 belong to the DHCP client. `net_bind` of either returns `Errno.Exist` and allocates no handle. The library waits for the event whose `id` matches. While it waits, it copies every event off the ring. A datagram goes to that handle's queue, whose depth is `APP_DEPTH`. The arriving datagram is dropped when the queue is full, and the library counts that drop. The datagrams already queued stay. A reply stays until the call with its `id` takes it, and it is not dropped to make room for a datagram. One attachment has one outstanding reply. The library does not publish a second `APP_BIND`, `APP_PING`, or `APP_CLOSE` while one of those calls is waiting. `EV_BOUND` carries `status` 0, the new `handle`, and the bound `port`. `EV_ERROR` carries no handle. A second bind of a live port is `Errno.Exist`.
 
-`net_send_to(handle, bytes, address, port)` publishes `APP_SEND_TO` with that handle, the remote port, the remote address, and the bytes at `arena_off`. `length` above 2048 is rejected in the library and is not published. So is a length above `mtu - 28`, where `mtu` is the `NetInfo` value and 28 is an IPv4 header with no options plus a UDP header. `NetInfo` returning `Errno.NoDev` rejects the send the same way. The service checks the private copy, copies `length` bytes from that offset, and wraps them in UDP, IPv4, and Ethernet. The call returns when the request is on the ring. It does not wait for an event, and the service does not post `EV_ERROR` for it. A send the service cannot finish increments `send_drops`. A full request ring waits for `SPACE`, the same way a full frame ring waits.
+`net_send_to(handle, bytes, address, port)` publishes `APP_SEND_TO` with that handle, the remote port, the remote address, and the bytes at `arena_off`. `length` above 2048 is rejected in the library and is not published. So is a length above `mtu - 28` for an IPv4 peer or `mtu - 48` for an IPv6 peer, where `mtu` is the `NetInfo` value and the overhead is a header with no options plus a UDP header. `NetInfo` returning `Errno.NoDev` rejects the send the same way. The service checks the private copy, copies `length` bytes from that offset, and wraps them in UDP, IPv4, and Ethernet. The call returns when the request is on the ring. It does not wait for an event, and the service does not post `EV_ERROR` for it. A send the service cannot finish increments `send_drops`. A full request ring waits for `SPACE`, the same way a full frame ring waits.
 
 `net_recv_from(handle)` publishes nothing. It returns the next datagram from that handle's queue. The returned bytes are the payload, the address, and the port from that private copy. `EV_ERROR` for the handle, or `PEER_CLOSE` on the exchange, ends the wait.
 

@@ -81,17 +81,22 @@ import netstack.arp {
     arp_parse, arp_request_write, arp_reply_write, arp_should_reply,
 }
 import netstack.ipv4 { Ipv4Config, Ipv4Rx, IpProto, IPV4_HEADER_MIN, IPV4_BROADCAST, DHCP_SERVER_PORT, DHCP_CLIENT_PORT, ipv4_parse, ipv4_next_hop }
+import netstack.ipv6 { Ipv6Chain, NextHeader, ipv6_chain }
+import netstack.neighbor { NeighborTable, NeighborObserved, neighbor_table_new, REACHABLE_TIME_MS, RETRANS_TIMER_MS }
+import netstack.ndp { NdpMessage, ndp_parse }
 import netstack.icmp { IcmpRx, IcmpType, icmp_parse, icmp_should_reply, icmp_reply_next_hop, icmp_echo_reply_frame_write, icmp_echo_request_frame_write }
-import netstack.udp { UdpRx, UDP_HEADER_LEN, udp_parse, udp_frame_write }
+import netstack.udp { UdpRx, UDP_HEADER_LEN, udp_parse, udp_frame_write, udp6_parse, udp6_frame_write }
 import netstack.dhcp { DhcpClient, DhcpStep, DhcpSend, DhcpRecord, DhcpTx, DhcpLease, ADDR_LIST_MAX }
 import netstack.sntp { SntpClient, SntpSample, SntpAction, Clock, Rng, SNTP_PORT, SNTP_CLIENT_PORT, SNTP_PACKET_LEN, sntp_start, sntp_receive }
 import netstack.app { AppPorts, AppOwner, AppReq, PortView, BindError, APP_ATTACH_CAP, APP_EBADF, APP_EEXIST, APP_EINVAL, APP_EIO, APP_ENFILE, APP_ENOSYS, app_request }
 import netstack.tcp.stats { TcpStats }
-import net_abi.app { AppDesc, APP_DEPTH, APP_SLOT, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, PING_DEADLINE_MS }
+import net_abi.app { AppDesc, AppAddr, APP_ADDR_V4, APP_ADDR_V6, app_addr_none, app_addr_v4, app_addr_v6, APP_DEPTH, APP_SLOT, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, PING_DEADLINE_MS }
 import libnet.ring { AppConsumer, AppProducer, AppPoll, AppTake, AppPublish, AppBytes, app_req_ring, app_ev_ring }
 import ritzlib.span
 import ritzlib.strview { StrView }
 import ritzlib.fmt.digits { fmt_u64_into }
+import ritzlib.net_addr { Ipv6Addr }
+import ritzlib.rand { SplitMix64 }
 import sys_abi.sys { SysHeader, SYS_MAGIC, SYS_STATE_REQUEST, SYS_STATE_DONE, SYS_OP_OPEN, SYS_OP_STAT, SYS_OP_LIST, SYS_KIND_FILE, SYS_KIND_DIR, SYS_E_NOENT, SYS_E_NOTDIR, SYS_E_ISDIR, SYS_E_INVAL, SYS_REPLY_MAX, sys_header_at, sys_path_ptr, sys_reply_ptr }
 
 # The pending-TX queue's depth: one virtio posted pool (RING2_NET.md
@@ -145,6 +150,20 @@ pub const OWED_RETRY_MS: u64 = 100
 # the ICMP identifier alone (a fresh one per echo) tells echoes apart.
 pub const PING_SEQ: u16 = 1
 
+# The slirp test bed's static IPv6 configuration: QEMU's user network puts
+# the guest at fec0::15 on the fec0::/64 link and answers as the gateway
+# fec0::2 and DNS server fec0::3 behind one host MAC. slaac.ritz will
+# configure addresses from RAs; until then this is the only v6 source.
+fn slirp_v6_addr() -> Ipv6Addr
+    Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 0x15])
+
+# The next hop's MAC for an on-link IPv6 destination whose neighbour entry
+# is not resolved. QEMU's user network answers every on-link address itself
+# behind one host MAC and does not need a solicitation; the neighbour
+# cache above wins when a real link has advertised one. Emitting a
+# solicitation on a miss is the remaining NDP work, not wired here.
+const SLIRP_GATEWAY_MAC: MacAddr = [0x52, 0x55, 0x0A, 0x00, 0x02, 0x02]
+
 # What happened to one send.
 pub enum Sent
     Published                        # submitted to the NIC
@@ -188,7 +207,7 @@ pub struct Owed
     handle: u32
     port: u16
     status: i16
-    addr: [4]u8                      # the peer of an EV_PING_REPLY, else zero
+    addr: AppAddr                    # the peer of an EV_PING_REPLY, else none
 
 # Where an attachment's one APP_PING is.
 pub enum PingState
@@ -246,6 +265,10 @@ fn opt_ip_bytes(ip: Option<u32>) -> [4]u8
     match ip
         Some(a) => ip_bytes(a)
         None => [0, 0, 0, 0]
+
+# The four IPv4 octets of a request's family-neutral address.
+fn desc_v4(d: AppDesc) -> [4]u8
+    [d.addr[0], d.addr[1], d.addr[2], d.addr[3]]
 
 # The address record a lease writes, or the cleared one (configured 0).
 pub fn addr_record(lease: Option<DhcpLease>) -> NetAddr
@@ -333,6 +356,9 @@ pub struct NetSvc<N: Nic>
     # The server a lease's option 42 does not override.
     configured_ntp: Option<u32>
     arp: ArpTable
+    # The IPv6 neighbour cache: a resolved destination is sent to its
+    # advertised MAC, the rest to SLIRP_GATEWAY_MAC.
+    neighbors: NeighborTable
     # The pending-TX queue: a FIFO of whole frames, PENDING_TX_CAP deep.
     # Its fields sit directly in NetSvc: a 64 KiB nested struct is loaded
     # whole by a field read, which clang's instruction selection crashes on.
@@ -400,6 +426,7 @@ impl<N: Nic> NetSvc<N>
         self.wall_ns = None
         self.configured_ntp = None
         self.arp.init()
+        self.neighbors = neighbor_table_new(SplitMix64.new(seed as u64), REACHABLE_TIME_MS, RETRANS_TIMER_MS)
         self.pend_head = 0
         self.pend_count = 0
         for i in 0..ARP_WAIT_CAP
@@ -877,9 +904,7 @@ impl<N: Nic> NetSvc<N>
                 match eth.ethertype
                     EtherType.Arp => self.on_arp(eth.payload, now)
                     EtherType.Ipv4 => self.on_ipv4(eth, now)
-                    # No IPv6 handler in the stack yet (AGAST #5375).
-                    EtherType.Ipv6 =>
-                        self.counters.rx_drops += 1
+                    EtherType.Ipv6 => self.on_ipv6(eth, now)
 
     fn on_arp(self: @&NetSvc<N>, payload: [u8], now: u64)
         let rx = match arp_parse(payload)
@@ -925,7 +950,7 @@ impl<N: Nic> NetSvc<N>
             return
         if udp.src_port != DHCP_SERVER_PORT or udp.dst_port != DHCP_CLIENT_PORT
             match self.ports.owner(udp.dst_port)
-                Some(o) => self.deliver(o, ip.src, udp.src_port, udp.payload)
+                Some(o) => self.deliver(o, app_addr_v4(ip_bytes(ip.src)), udp.src_port, udp.payload)
                 None =>
                     self.counters.udp_unbound += 1
             return
@@ -934,6 +959,58 @@ impl<N: Nic> NetSvc<N>
             Ok(step) => self.dhcp_apply(step, now)
             Err(_) =>
                 self.counters.rx_drops += 1
+
+    # An IPv6 packet: walk its extension chain and hand each upper layer
+    # on. UDP is served; an ICMPv6 Neighbor or Router Advertisement feeds
+    # the neighbour cache; every other upper layer and a fragmented
+    # datagram are dropped and counted.
+    fn on_ipv6(self: @&NetSvc<N>, eth: EthRx, now: u64)
+        let pkt = match ipv6_chain(eth.payload)
+            Ok(p) => p
+            Err(_) =>
+                self.counters.rx_drops += 1
+                return
+        match pkt.chain
+            Ipv6Chain.Upper(next, upper) =>
+                match next
+                    NextHeader.Udp => self.on_udp6(pkt.src, pkt.dst, upper)
+                    NextHeader.Icmpv6 => self.on_ndp(pkt.hop_limit, pkt.src, pkt.dst, upper, now)
+                    _ =>
+                        self.counters.rx_drops += 1
+            _ =>
+                self.counters.rx_drops += 1
+
+    # Feed a parsed Neighbor Discovery message into the neighbour cache.
+    # An advertisement populates it; a solicitation (which a responder
+    # would answer) is not served yet and counts as a drop.
+    fn on_ndp(self: @&NetSvc<N>, hop_limit: u8, src: Ipv6Addr, dst: Ipv6Addr, message: [u8], now: u64)
+        let msg: NdpMessage = match ndp_parse(hop_limit, @src, @dst, message)
+            Ok(m) => m
+            Err(_) =>
+                self.counters.rx_drops += 1
+                return
+        match self.neighbors.observe(msg, src, now)
+            NeighborObserved.Ignored =>
+                self.counters.rx_drops += 1
+            _ => pass
+
+    # The next hop's MAC for `dst`: its resolved neighbour entry, or the
+    # slirp gateway when no advertisement has reached us.
+    fn next_hop_mac(self: @&NetSvc<N>, dst: Ipv6Addr) -> MacAddr
+        match self.neighbors.mac_of(dst)
+            Some(mac) => mac
+            None => SLIRP_GATEWAY_MAC
+
+    fn on_udp6(self: @&NetSvc<N>, src: Ipv6Addr, dst: Ipv6Addr, body: [u8])
+        let udp = match udp6_parse(body, src, dst)
+            Ok(u) => u
+            Err(_) =>
+                self.counters.rx_drops += 1
+                return
+        match self.ports.owner(udp.dst_port)
+            Some(o) => self.deliver(o, app_addr_v6(src.to_bytes(), 0), udp.src_port, udp.payload)
+            None =>
+                self.counters.udp_unbound += 1
 
     fn on_icmp(self: @&NetSvc<N>, ip: Ipv4Rx, eth_dst: MacAddr, cfg: Ipv4Config, now: u64)
         let msg = match icmp_parse(ip.body)
@@ -972,7 +1049,7 @@ impl<N: Nic> NetSvc<N>
                 for i in 0..n
                     self.ping_bufs[a][i] = msg.body[i]
                 self.apps[a].ping_len = n as u32
-                self.owe_at(a, EV_PING_REPLY, self.apps[a].ping_id, 0, 0, 0, ip_bytes(src))
+                self.owe_at(a, EV_PING_REPLY, self.apps[a].ping_id, 0, 0, 0, app_addr_v4(ip_bytes(src)))
                 self.apps[a].ping = PingState.Replied
                 return
         self.counters.rx_drops += 1
@@ -1162,9 +1239,9 @@ impl<N: Nic> NetSvc<N>
                 self.apps[a].counters.rejects += 1
 
     fn owe(self: @&NetSvc<N>, a: i64, kind: u16, id: u32, handle: u32, port: u16, status: i16)
-        self.owe_at(a, kind, id, handle, port, status, [0, 0, 0, 0])
+        self.owe_at(a, kind, id, handle, port, status, app_addr_none())
 
-    fn owe_at(self: @&NetSvc<N>, a: i64, kind: u16, id: u32, handle: u32, port: u16, status: i16, addr: [4]u8)
+    fn owe_at(self: @&NetSvc<N>, a: i64, kind: u16, id: u32, handle: u32, port: u16, status: i16, addr: AppAddr)
         let slot = (self.apps[a].owed_head + self.apps[a].owed_count) % OWED_CAP
         self.apps[a].owed[slot] = Owed { kind: kind, id: id, handle: handle, port: port, status: status, addr: addr }
         self.apps[a].owed_count += 1
@@ -1183,7 +1260,11 @@ impl<N: Nic> NetSvc<N>
             None =>
                 self.owe(a, EV_ERROR, id, 0, 0, APP_EIO)
                 return
-        let dst = ip_of(d.addr)
+        let dst = match d.family
+            APP_ADDR_V4 => ip_of(desc_v4(d))
+            _ =>
+                self.owe(a, EV_ERROR, id, 0, 0, APP_EIO)
+                return
         let hop = match ipv4_next_hop(cfg, dst)
             Ok(h) => h
             Err(_) =>
@@ -1262,10 +1343,10 @@ impl<N: Nic> NetSvc<N>
             if o.kind == EV_PING_REPLY
                 self.apps[a].ping = PingState.Idle
 
-    # A UDP datagram for `o`'s port from `src`:`src_port`. Posted as
+    # A UDP datagram for `o`'s port from `peer`:`src_port`. Posted as
     # EV_DATAGRAM only while one event slot stays free for a reply. `o` is
     # live: AppPorts holds only live attachments' ports.
-    fn deliver(self: @&NetSvc<N>, o: AppOwner, src: u32, src_port: u16, payload: [u8])
+    fn deliver(self: @&NetSvc<N>, o: AppOwner, peer: AppAddr, src_port: u16, payload: [u8])
         let a = o.att
         self.post_owed(a)
         var ev = self.apps[a].ev
@@ -1278,7 +1359,7 @@ impl<N: Nic> NetSvc<N>
         if used + 1 >= APP_DEPTH
             self.apps[a].counters.ev_drops += 1
             return
-        match ev.publish(EV_DATAGRAM, 0, o.handle, src_port, 0, ip_bytes(src), payload)
+        match ev.publish(EV_DATAGRAM, 0, o.handle, src_port, 0, peer, payload)
             AppPublish.Done =>
                 self.apps[a].posted += 1
                 self.app_moves += 1
@@ -1300,25 +1381,43 @@ impl<N: Nic> NetSvc<N>
         let port = match self.ports.port_of(a, d.handle)
             Some(p) => p
             None => return false
-        let cfg = self.dhcp.config()
-        let src = match cfg.addr
-            Some(s) => s
-            None => return false
-        let dst = ip_of(d.addr)
-        let hop = match ipv4_next_hop(cfg, dst)
-            Ok(h) => h
-            Err(_) => return false
         let buf: [u8] = @self.req_buf
-        let out: [u8] = self.out_buf()
-        let n = match udp_frame_write(out, self.link, [0, 0, 0, 0, 0, 0], src, dst, port, d.port, buf[0..len as i64])
-            Ok(n) => n
-            Err(_) => return false
-        self.out_app = Some(a)
-        let sent = self.send_ip(hop, n, now)
-        self.out_app = None
-        match sent
-            Sent.Failed => false
-            _ => true
+        let payload: [u8] = buf[0..len as i64]
+        match d.family
+            APP_ADDR_V6 =>
+                let src = slirp_v6_addr()
+                let dst = Ipv6Addr.from_bytes(d.addr)
+                let out: [u8] = self.out_buf()
+                let n = match udp6_frame_write(out, self.link, self.next_hop_mac(dst), src, dst, port, d.port, payload)
+                    Ok(n) => n
+                    Err(_) => return false
+                self.out_app = Some(a)
+                let sent = self.send_out(n)
+                self.out_app = None
+                match sent
+                    Sent.Failed => false
+                    _ => true
+            APP_ADDR_V4 =>
+                let cfg = self.dhcp.config()
+                let src = match cfg.addr
+                    Some(s) => s
+                    None => return false
+                let dst = ip_of(desc_v4(d))
+                let hop = match ipv4_next_hop(cfg, dst)
+                    Ok(h) => h
+                    Err(_) => return false
+                let out: [u8] = self.out_buf()
+                let n = match udp_frame_write(out, self.link, [0, 0, 0, 0, 0, 0], src, dst, port, d.port, payload)
+                    Ok(n) => n
+                    Err(_) => return false
+                self.out_app = Some(a)
+                let sent = self.send_ip(hop, n, now)
+                self.out_app = None
+                match sent
+                    Sent.Failed => false
+                    _ => true
+            _ =>
+                false
 
     # ------------------------------------------------------------------
     # DHCP, timers and the address record
@@ -1512,7 +1611,10 @@ impl<N: Nic> NetSvc<N>
     fn sys_fmt_field(self: @&NetSvc<N>, f: IfField, out: [u8]) -> i64
         match f
             IfField.Addr =>
-                let at: i64 = sys_put_ip(out, 0, self.address().unwrap_or(0))
+                let addr: u32 = match self.address()
+                    Some(a) => a
+                    None => 0
+                let at: i64 = sys_put_ip(out, 0, addr)
                 sys_put_byte(out, at, 10)
             IfField.Mac =>
                 let at: i64 = sys_put_mac(out, 0, self.link.mac)

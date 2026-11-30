@@ -22,9 +22,10 @@
 #   - a closed handle answers BadF to every later call
 #     (test_badf_after_close).
 
-import net_abi.app { APP_DEPTH, APP_SLOT, MAX_ENDPOINTS, PING_DEADLINE_MS, APP_REGION_SIZE, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR }
+import net_abi.app { AppAddr, app_addr_none, app_addr_v4, app_addr_v6, APP_DEPTH, APP_SLOT, MAX_ENDPOINTS, PING_DEADLINE_MS, APP_REGION_SIZE, APP_ADDR_V6, APP_SEND_TO, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR }
 import libnet.ring { AppProducer, AppConsumer, AppPublish, AppPoll, AppTake, AppBytes, app_req_ring, app_ev_ring }
-import libnet.client { NetExchange, BindResult, SendResult, RecvResult, PingResult, CloseResult }
+import libnet.client { NetExchange, socket_of, BindResult, SendResult, RecvResult, PingResult, CloseResult }
+import ritzlib.net_addr { IpAddr, Ipv4Addr, Ipv6Addr }
 import ritzlib.option
 
 # One app-exchange region, u64s so the control words are 8-aligned.
@@ -50,7 +51,11 @@ fn fake_service(region: u64) -> AppProducer
 fn no_addr() -> [4]u8
     [0, 0, 0, 0]
 
-fn svc_publish(svc: @&AppProducer, kind: u16, id: u32, handle: u32, port: u16, status: i16, addr: [4]u8, payload: [u8]) -> bool
+# The no-peer address for the fake service's publishes.
+fn empty_addr() -> AppAddr
+    app_addr_none()
+
+fn svc_publish(svc: @&AppProducer, kind: u16, id: u32, handle: u32, port: u16, status: i16, addr: AppAddr, payload: [u8]) -> bool
     match svc.publish(kind, id, handle, port, status, addr, payload)
         AppPublish.Done => true
         _ => false
@@ -150,7 +155,7 @@ fn test_oversize_datagrams_do_not_stall_bind() -> i32
     # ever issues.
     if not is_bind_pending(g_exchange.net_bind(100))
         return 1
-    if not svc_publish(@&svc, EV_BOUND, 1, 10, 100, 0, no_addr(), @empty)
+    if not svc_publish(@&svc, EV_BOUND, 1, 10, 100, 0, empty_addr(), @empty)
         return 2
     if not is_bound(g_exchange.net_bind(100), 10)
         return 3
@@ -161,7 +166,7 @@ fn test_oversize_datagrams_do_not_stall_bind() -> i32
         return 4
 
     let oversize: [2000]u8 = [0x5A; 2000]
-    let peer: [4]u8 = [10, 0, 0, 1]
+    let peer = app_addr_v4([10, 0, 0, 1])
     for i in 0..33
         if not svc_publish(@&svc, EV_DATAGRAM, 0, 10, 53, 0, peer, @oversize)
             return 5
@@ -173,7 +178,7 @@ fn test_oversize_datagrams_do_not_stall_bind() -> i32
         return 7
 
     # EV_BOUND for id 2 is still found, undisturbed by the flood.
-    if not svc_publish(@&svc, EV_BOUND, 2, 20, 200, 0, no_addr(), @empty)
+    if not svc_publish(@&svc, EV_BOUND, 2, 20, 200, 0, empty_addr(), @empty)
         return 8
     if not is_bound(g_exchange.net_bind(200), 20)
         return 9
@@ -197,7 +202,7 @@ fn test_repeated_bind_receive_close_bounded_state() -> i32
     var svc = fake_service(region)
     var req_con = AppConsumer.new(app_req_ring(region))
     let payload: [16]u8 = [0xAB; 16]
-    let peer: [4]u8 = [1, 2, 3, 4]
+    let peer = app_addr_v4([1, 2, 3, 4])
     let empty: [0]u8 = []
 
     # Three times MAX_ENDPOINTS worth of cycles: a client that reuses a
@@ -215,7 +220,7 @@ fn test_repeated_bind_receive_close_bounded_state() -> i32
         if not is_bind_pending(g_exchange.net_bind(7000))
             return 1
         svc_drain_requests(@&req_con)
-        if not svc_publish(@&svc, EV_BOUND, bind_id, handle, 7000, 0, no_addr(), @empty)
+        if not svc_publish(@&svc, EV_BOUND, bind_id, handle, 7000, 0, empty_addr(), @empty)
             return 2
         if not is_bound(g_exchange.net_bind(7000), handle)
             return 3
@@ -230,7 +235,7 @@ fn test_repeated_bind_receive_close_bounded_state() -> i32
         if not is_close_pending(g_exchange.net_close(handle))
             return 7
         svc_drain_requests(@&req_con)
-        if not svc_publish(@&svc, EV_CLOSED, close_id, handle, 0, 0, no_addr(), @empty)
+        if not svc_publish(@&svc, EV_CLOSED, close_id, handle, 0, 0, empty_addr(), @empty)
             return 8
         if not is_closed(g_exchange.net_close(handle))
             return 9
@@ -254,14 +259,14 @@ fn test_badf_after_close() -> i32
 
     if not is_bind_pending(g_exchange.net_bind(55))
         return 1
-    if not svc_publish(@&svc, EV_BOUND, 1, 7, 55, 0, no_addr(), @empty)
+    if not svc_publish(@&svc, EV_BOUND, 1, 7, 55, 0, empty_addr(), @empty)
         return 2
     if not is_bound(g_exchange.net_bind(55), 7)
         return 3
 
     if not is_close_pending(g_exchange.net_close(7))
         return 4
-    if not svc_publish(@&svc, EV_CLOSED, 2, 7, 0, 0, no_addr(), @empty)
+    if not svc_publish(@&svc, EV_CLOSED, 2, 7, 0, 0, empty_addr(), @empty)
         return 5
     if not is_closed(g_exchange.net_close(7))
         return 6
@@ -286,7 +291,7 @@ fn test_send_to_validates_before_publish() -> i32
 
     if not is_bind_pending(g_exchange.net_bind(9))
         return 1
-    if not svc_publish(@&svc, EV_BOUND, 1, 3, 9, 0, no_addr(), @empty)
+    if not svc_publish(@&svc, EV_BOUND, 1, 3, 9, 0, empty_addr(), @empty)
         return 2
     if not is_bound(g_exchange.net_bind(9), 3)
         return 3
@@ -350,7 +355,7 @@ fn test_take_published_counts_each_request_once() -> i32
         return 4
     if g_exchange.take_published() != 0
         return 5
-    if not svc_publish(@&svc, EV_BOUND, 1, 4, 7777, 0, no_addr(), @empty)
+    if not svc_publish(@&svc, EV_BOUND, 1, 4, 7777, 0, empty_addr(), @empty)
         return 6
     if not is_bound(g_exchange.net_bind(7777), 4)
         return 7
@@ -385,3 +390,85 @@ fn test_take_published_counts_each_request_once() -> i32
     if g_exchange.take_published() != 1
         return 18
     0
+
+# ---------------------------------------------------------------------------
+# 7. The family-neutral send: the MTU budget is the family's overhead, and
+#    the request carries the family and the sixteen wire bytes.
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_send_to_addr_carries_the_family_and_overhead() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    let empty: [0]u8 = []
+
+    if not is_bind_pending(g_exchange.net_bind(9))
+        return 1
+    if not svc_publish(@&svc, EV_BOUND, 1, 3, 9, 0, empty_addr(), @empty)
+        return 2
+    if not is_bound(g_exchange.net_bind(9), 3)
+        return 3
+
+    var b: [16]u8 = [0; 16]
+    b[0] = 0xFE
+    b[1] = 0xC0
+    b[15] = 3
+    let peer = app_addr_v6(b, 0)
+    # 1500 - 48 is the exact IPv6 payload maximum; one more is too big.
+    let exact: [1452]u8 = [1; 1452]
+    if not is_send_sent(g_exchange.net_send_to_addr(3, @exact, peer, 53, Some(1500)))
+        return 4
+    let over: [1453]u8 = [1; 1453]
+    if send_err(g_exchange.net_send_to_addr(3, @over, peer, 53, Some(1500))) != -22
+        return 5
+    # The same 1453 bytes fit an IPv4 peer's 1472-byte budget.
+    let v4 = app_addr_v4([10, 0, 0, 1])
+    if not is_send_sent(g_exchange.net_send_to_addr(3, @over, v4, 53, Some(1500)))
+        return 6
+
+    # The first request is the bind; the next is the IPv6 send.
+    var con = AppConsumer.new(app_req_ring(region))
+    var discard: AppBytes = [0; 2048]
+    match con.poll()
+        AppPoll.Ready(d) =>
+            con.take(d, @&discard)
+        _ => return 7
+    match con.poll()
+        AppPoll.Ready(d) =>
+            if d.kind != APP_SEND_TO or d.family != APP_ADDR_V6 or d.port != 53
+                return 8
+            for i in 0..16
+                if d.addr[i] != b[i]
+                    return 9
+            con.take(d, @&discard)
+        _ => return 10
+    0
+
+# 8. socket_of reads either family back out of the exchange's wire address.
+
+[[test]]
+fn test_socket_of_round_trips_both_families() -> i32
+    let v4 = socket_of(app_addr_v4([10, 0, 2, 15]), 53)
+    if v4.port() != 53
+        return 1
+    match v4.ip()
+        IpAddr.V4(a) =>
+            let o: [4]u8 = a.octets()
+            if o[0] != 10 or o[1] != 0 or o[2] != 2 or o[3] != 15
+                return 2
+        IpAddr.V6(_) => return 3
+    var b: [16]u8 = [0; 16]
+    b[0] = 0xFE
+    b[1] = 0xC0
+    b[15] = 3
+    let v6 = socket_of(app_addr_v6(b, 7), 5353)
+    if v6.port() != 5353 or v6.scope_id() != 7
+        return 4
+    match v6.ip()
+        IpAddr.V6(a) =>
+            let o: [16]u8 = a.to_bytes()
+            if o[0] != 0xFE or o[1] != 0xC0 or o[15] != 3
+                return 5
+        IpAddr.V4(_) => return 6
+    0
+

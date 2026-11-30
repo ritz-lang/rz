@@ -30,10 +30,10 @@
 # that is a ritz0/clang limit, not a language rule, so the payload bytes
 # are kept out of any struct that lives in a dynamically indexed array.
 
-import net_abi.app { AppDesc, APP_DEPTH, APP_DEPTH_MASK, APP_SLOT, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, EV_STREAM, EV_CONNECTED, EV_ACCEPTED, EV_WRITABLE, EV_EOF, MAX_ENDPOINTS, PING_DEADLINE_MS }
+import net_abi.app { AppDesc, AppAddr, APP_ADDR_NONE, APP_ADDR_V4, APP_ADDR_V6, app_addr_none, app_addr_v4, app_addr_v6, APP_DEPTH, APP_DEPTH_MASK, APP_SLOT, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, EV_STREAM, EV_CONNECTED, EV_ACCEPTED, EV_WRITABLE, EV_EOF, MAX_ENDPOINTS, PING_DEADLINE_MS }
 import libnet.ring { AppRing, AppProducer, AppConsumer, AppPublish, AppPoll, AppTake, AppBytes }
 import libnet.error { NetError, net_error }
-import libnet.addr { SocketAddr }
+import ritzlib.net_addr { SocketAddr, IpAddr, Ipv4Addr, Ipv6Addr }
 import ritzlib.option
 
 pub const ERRNO_IO: i32 = -5
@@ -66,7 +66,7 @@ pub const DATAGRAM_ARENA_SIZE: u64 = 1048576
 # length. `bytes[0..length]` of the row it belongs to is the payload;
 # see the datagram arena on NetExchange.
 pub struct QueueMeta
-    addr: [4]u8
+    addr: AppAddr
     port: u16
     length: u32
 
@@ -74,7 +74,7 @@ pub struct QueueMeta
 # payload itself is copied into the caller's own `@&AppBytes` out
 # parameter, not carried here (see this file's header comment).
 pub struct Datagram
-    addr: [4]u8
+    addr: AppAddr
     port: u16
     length: u32
 
@@ -106,10 +106,33 @@ struct ReplyEvent
     kind: u16
     handle: u32
     status: i16
-    addr: [4]u8
+    addr: AppAddr
     port: u16
     length: u32
     bytes: AppBytes
+
+# The exchange's wire address of `d` (a request or event descriptor).
+fn desc_addr(d: AppDesc) -> AppAddr
+    AppAddr { family: d.family, bytes: d.addr, scope_id: d.scope_id }
+
+# `peer` as the exchange's wire address.
+fn socket_addr(peer: SocketAddr) -> AppAddr
+    match peer.ip()
+        IpAddr.V4(v) => app_addr_v4(v.octets())
+        IpAddr.V6(v) => app_addr_v6(v.to_bytes(), peer.scope_id())
+
+# The IPv4 octets of `ip`; zero for IPv6, which the stream handles do not
+# record (the service's stream calls are IPv4-only today).
+fn ip_v4_octets(ip: IpAddr) -> [4]u8
+    match ip
+        IpAddr.V4(v) => v.octets()
+        IpAddr.V6(_) => [0, 0, 0, 0]
+
+# A received peer as a family-neutral SocketAddr.
+pub fn socket_of(addr: AppAddr, port: u16) -> SocketAddr
+    match addr.family
+        APP_ADDR_V6 => SocketAddr.with_scope(IpAddr.V6(Ipv6Addr.from_bytes(addr.bytes)), port, addr.scope_id)
+        _ => SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets(addr.v4_octets())), port)
 
 pub enum BindResult
     Bound(u32)
@@ -288,7 +311,7 @@ impl NetExchange
     # into `bytes`.
     # Append one validated chunk to handle slot `hidx`'s queue, counting a
     # drop when the queue is full. `len` bytes are already in `bytes`.
-    fn queue_chunk(self: @&NetExchange, hidx: u64, addr: [4]u8, port: u16, bytes: @AppBytes, len: u32)
+    fn queue_chunk(self: @&NetExchange, hidx: u64, addr: AppAddr, port: u16, bytes: @AppBytes, len: u32)
         if self.handles[hidx].count == APP_DEPTH as u32
             self.handles[hidx].drops += 1
             return
@@ -317,7 +340,7 @@ impl NetExchange
                 else if self.handles[hidx].closing
                     pass          # net_abi: discarded while net_close waits, not queued
                 else
-                    self.queue_chunk(hidx, d.addr, d.port, bytes, len)
+                    self.queue_chunk(hidx, desc_addr(d), d.port, bytes, len)
 
     # Route one decoded EV_STREAM to its stream handle's byte queue. An
     # empty slot carries no bytes and is skipped, so a read never mistakes
@@ -333,7 +356,7 @@ impl NetExchange
                 if self.handles[hidx].kind != EP_STREAM or self.handles[hidx].closing
                     pass
                 else
-                    self.queue_chunk(hidx, d.addr, d.port, bytes, len)
+                    self.queue_chunk(hidx, desc_addr(d), d.port, bytes, len)
 
     # A stream's peer FIN: every earlier byte is queued, so reads drain the
     # queue and then report EOF.
@@ -403,7 +426,7 @@ impl NetExchange
                 None =>
                     self.pending_reply = Some(ReplyEvent {
                         kind: d.kind, handle: d.handle, status: d.status,
-                        addr: d.addr, port: d.port, length: len, bytes: *bytes
+                        addr: desc_addr(d), port: d.port, length: len, bytes: *bytes
                     })
                 Some(_) => pass
             return
@@ -428,7 +451,7 @@ impl NetExchange
             return BindResult.Err(ERRNO_IO)
         if self.outstanding_id == 0
             let id = self.alloc_id()
-            let addr: [4]u8 = [0, 0, 0, 0]
+            let addr = app_addr_none()
             let empty: [0]u8 = []
             match self.req.publish(APP_BIND, id, 0, port, 0, addr, @empty)
                 AppPublish.Done =>
@@ -447,7 +470,7 @@ impl NetExchange
         self.pending_reply = None
         self.outstanding_id = 0
         if ev.kind == EV_BOUND
-            match self.claim_slot(ev.handle, EP_UDP, ev.addr, ev.port)
+            match self.claim_slot(ev.handle, EP_UDP, ev.addr.v4_octets(), ev.port)
                 None => BindResult.Err(ERRNO_NFILE)
                 Some(_) => BindResult.Bound(ev.handle)
         else if ev.kind == EV_ERROR
@@ -455,11 +478,21 @@ impl NetExchange
         else
             BindResult.Err(ERRNO_IO)
 
-    # `net_send_to(handle, bytes, address, port)`: reject what the
-    # service would, then publish APP_SEND_TO. Returns once the request
-    # is on the ring; it does not wait for an event. `link_mtu` is the
-    # caller's current `NetInfo` MTU, or None for NetInfo's NoDev.
+    # `net_send_to(handle, bytes, address, port)`: the IPv4 form. See
+    # `net_send_addr` for the shared body.
     pub fn net_send_to(self: @&NetExchange, handle: u32, bytes: [u8], addr: [4]u8, port: u16, link_mtu: Option<u32>) -> SendResult
+        self.net_send_addr(handle, bytes, app_addr_v4(addr), port, link_mtu)
+
+    # `net_send_to(handle, bytes, peer)`: a family-neutral peer address, so
+    # the same call sends over IPv4 or IPv6.
+    pub fn net_send_to_addr(self: @&NetExchange, handle: u32, bytes: [u8], addr: AppAddr, port: u16, link_mtu: Option<u32>) -> SendResult
+        self.net_send_addr(handle, bytes, addr, port, link_mtu)
+
+    # Publish APP_SEND_TO for `addr`: reject what the service would, then
+    # return once the request is on the ring; it does not wait for an
+    # event. `link_mtu` is the caller's current `NetInfo` MTU, or None for
+    # NetInfo's NoDev. The MTU check uses the family's header overhead.
+    fn net_send_addr(self: @&NetExchange, handle: u32, bytes: [u8], addr: AppAddr, port: u16, link_mtu: Option<u32>) -> SendResult
         if self.peer_closed
             return SendResult.Err(ERRNO_IO)
         match self.find_handle(handle)
@@ -472,7 +505,11 @@ impl NetExchange
             Some(m) => m
         if bytes.len as u64 > APP_SLOT
             return SendResult.Err(ERRNO_INVAL)
-        if mtu < 28 or bytes.len as u64 > (mtu as u64 - 28)
+        let overhead: u64 = match addr.family
+            APP_ADDR_V4 => 28
+            APP_ADDR_V6 => 48
+            _ => return SendResult.Err(ERRNO_INVAL)
+        if mtu as u64 < overhead or bytes.len as u64 > (mtu as u64 - overhead)
             return SendResult.Err(ERRNO_INVAL)
         let id = self.alloc_id()
         match self.req.publish(APP_SEND_TO, id, handle, port, 0, addr, bytes)
@@ -511,11 +548,11 @@ impl NetExchange
         self.handles[hidx].count -= 1
         RecvResult.Datagram(Datagram { addr: m.addr, port: m.port, length: m.length })
 
-    # `net_ping(address, payload)`: publish APP_PING once, then drain
-    # until EV_PING_REPLY, EV_ERROR, or `PING_DEADLINE_MS` has elapsed
-    # (`now` is the caller's clock each call, so this stays host- and
-    # kernel-testable alike). The echoed bytes land in `dst`.
+    # `net_ping(address, payload)`: the IPv4 form.
     pub fn net_ping(self: @&NetExchange, addr: [4]u8, payload: [u8], now: u64, dst: @&AppBytes) -> PingResult
+        self.ping_addr(app_addr_v4(addr), payload, now, dst)
+
+    fn ping_addr(self: @&NetExchange, addr: AppAddr, payload: [u8], now: u64, dst: @&AppBytes) -> PingResult
         if self.peer_closed
             return PingResult.Err(ERRNO_IO)
         if self.outstanding_id == 0
@@ -563,7 +600,7 @@ impl NetExchange
         let hidx = idx as u64
         if self.outstanding_id == 0 and not self.handles[hidx].closing
             let id = self.alloc_id()
-            let addr: [4]u8 = [0, 0, 0, 0]
+            let addr = app_addr_none()
             let empty: [0]u8 = []
             match self.req.publish(APP_CLOSE, id, handle, 0, 0, addr, @empty)
                 AppPublish.Done =>
@@ -598,15 +635,15 @@ impl NetExchange
     # not. A stream and a listener are handles in the same table as a UDP
     # endpoint; a caller waits for DATA and calls again.
 
-    # `APP_CONNECT` to `addr:port`. Connected(handle) once the handshake
+    # `APP_CONNECT` to `peer`. Connected(handle) once the handshake
     # finished; the stream's peer is the address asked for.
-    pub fn tcp_connect(self: @&NetExchange, addr: [4]u8, port: u16) -> TcpConnectOutcome
+    pub fn tcp_connect(self: @&NetExchange, peer: SocketAddr) -> TcpConnectOutcome
         if self.peer_closed
             return TcpConnectOutcome.Failed(NetError.Io)
         if self.outstanding_id == 0
             let id = self.alloc_id()
             let empty: [0]u8 = []
-            match self.req.publish(APP_CONNECT, id, 0, port, 0, addr, @empty)
+            match self.req.publish(APP_CONNECT, id, 0, peer.port(), 0, socket_addr(peer), @empty)
                 AppPublish.Done =>
                     self.published += 1
                 AppPublish.Full => return TcpConnectOutcome.Pending
@@ -623,22 +660,22 @@ impl NetExchange
         self.pending_reply = None
         self.outstanding_id = 0
         if ev.kind == EV_CONNECTED
-            match self.claim_slot(ev.handle, EP_STREAM, addr, port)
+            match self.claim_slot(ev.handle, EP_STREAM, ip_v4_octets(peer.ip()), peer.port())
                 None => return TcpConnectOutcome.Failed(NetError.Io)
                 Some(_) => return TcpConnectOutcome.Connected(ev.handle)
         if ev.kind == EV_ERROR
             return TcpConnectOutcome.Failed(net_error(ev.status as i32))
         TcpConnectOutcome.Failed(NetError.Io)
 
-    # `APP_LISTEN` on `addr:port` (port 0 asks the service to assign one).
+    # `APP_LISTEN` on `peer` (port 0 asks the service to assign one).
     # Bound(handle) once EV_BOUND arrives; the handle is the listener.
-    pub fn tcp_listen(self: @&NetExchange, addr: [4]u8, port: u16) -> TcpListenOutcome
+    pub fn tcp_listen(self: @&NetExchange, peer: SocketAddr) -> TcpListenOutcome
         if self.peer_closed
             return TcpListenOutcome.Failed(NetError.Io)
         if self.outstanding_id == 0
             let id = self.alloc_id()
             let empty: [0]u8 = []
-            match self.req.publish(APP_LISTEN, id, 0, port, 0, addr, @empty)
+            match self.req.publish(APP_LISTEN, id, 0, peer.port(), 0, socket_addr(peer), @empty)
                 AppPublish.Done =>
                     self.published += 1
                 AppPublish.Full => return TcpListenOutcome.Pending
@@ -655,7 +692,7 @@ impl NetExchange
         self.pending_reply = None
         self.outstanding_id = 0
         if ev.kind == EV_BOUND
-            match self.claim_slot(ev.handle, EP_LISTENER, addr, ev.port)
+            match self.claim_slot(ev.handle, EP_LISTENER, ip_v4_octets(peer.ip()), ev.port)
                 None => return TcpListenOutcome.Failed(NetError.Io)
                 Some(_) => return TcpListenOutcome.Bound(ev.handle)
         if ev.kind == EV_ERROR
@@ -675,7 +712,7 @@ impl NetExchange
         if self.outstanding_id == 0
             let id = self.alloc_id()
             let empty: [0]u8 = []
-            let none: [4]u8 = [0, 0, 0, 0]
+            let none = app_addr_none()
             match self.req.publish(APP_ACCEPT, id, listener, 0, 0, none, @empty)
                 AppPublish.Done =>
                     self.published += 1
@@ -693,10 +730,10 @@ impl NetExchange
         self.pending_reply = None
         self.outstanding_id = 0
         if ev.kind == EV_ACCEPTED
-            match self.claim_slot(ev.handle, EP_STREAM, ev.addr, ev.port)
+            match self.claim_slot(ev.handle, EP_STREAM, ev.addr.v4_octets(), ev.port)
                 None => return TcpAcceptOutcome.Failed(NetError.Io)
                 Some(_) =>
-                    let peer = SocketAddr { addr: ev.addr, port: ev.port }
+                    let peer = socket_of(ev.addr, ev.port)
                     return TcpAcceptOutcome.Accepted(ev.handle, peer)
         if ev.kind == EV_ERROR
             return TcpAcceptOutcome.Failed(net_error(ev.status as i32))
@@ -752,7 +789,7 @@ impl NetExchange
         if self.peer_closed
             return TcpWriteOutcome.Failed(NetError.Io)
         var sent: i64 = 0
-        let none: [4]u8 = [0, 0, 0, 0]
+        let none = app_addr_none()
         loop
             if sent >= bytes.len
                 break
@@ -789,7 +826,7 @@ impl NetExchange
             return TcpShutdownOutcome.Failed(NetError.Io)
         let id = self.alloc_id()
         let empty: [0]u8 = []
-        let none: [4]u8 = [0, 0, 0, 0]
+        let none = app_addr_none()
         var outcome: TcpShutdownOutcome = TcpShutdownOutcome.Pending
         match self.req.publish(APP_SHUTDOWN, id, handle, 0, 0, none, @empty)
             AppPublish.Done =>
@@ -816,7 +853,7 @@ impl NetExchange
             return
         let id = self.alloc_id()
         let empty: [0]u8 = []
-        let none: [4]u8 = [0, 0, 0, 0]
+        let none = app_addr_none()
         match self.req.publish(APP_CLOSE, id, handle, 0, 0, none, @empty)
             AppPublish.Done =>
                 self.published += 1
