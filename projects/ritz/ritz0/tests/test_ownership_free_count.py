@@ -4106,6 +4106,133 @@ def test_vec_string_free_count(request, tmp_path, compiler):
     assert not failures, f"{compiler}: {len(failures)} row(s) failed:\n" + "\n".join(failures)
 
 
+# A constructor is a static method, `Wrap.new(..)`: its receiver is the type
+# name, not a value. The move checker must still see its arguments move, or a
+# caller's binding is dropped at the end of the callee's scope although the
+# returned struct owns it (AGAST #5401). The reproduction moves a Vec of
+# move-only elements and a Drop-owning struct into the result; the controls
+# are the same value built with a literal, and a constructor with a plain
+# Vec/String result. `scratch` reuses the freed block's memory, so a release
+# that should not have happened shows up as a wrong element.
+CONSTRUCTOR_MOVES = """\
+import ritzlib.gvec
+import ritzlib.string
+
+struct Big
+    a: Vec<i64>
+    c: String
+    d: i64
+    h: Vec<String>
+
+impl Drop for Big
+    fn drop(self: @&Big)
+        self.d = 0
+
+struct Item
+    kind: i64
+    text: String
+
+struct Wrap
+    items: Vec<Item>
+    big: Big
+    at: i64
+
+impl Wrap
+    fn new(items: Vec<Item>, big: Big) -> Wrap
+        Wrap { items: items, big: big, at: 0 }
+
+struct Plain
+    v: Vec<i64>
+    s: String
+
+impl Plain
+    fn new(v: Vec<i64>, s: String) -> Plain
+        Plain { v: v, s: s }
+
+fn make_items() -> Vec<Item>
+    var items: Vec<Item> = vec_new<Item>()
+    items.push(Item { kind: 7, text: string_from("x") })
+    items.push(Item { kind: 8, text: string_from("y") })
+    items
+
+fn make_big() -> Big
+    Big { a: vec_new<i64>(), c: string_from("src"), d: 1, h: vec_new<String>() }
+
+fn build_wrap_ctor() -> Wrap
+    var items: Vec<Item> = make_items()
+    let big: Big = make_big()
+    Wrap.new(items, big)
+
+fn build_wrap_literal() -> Wrap
+    var items: Vec<Item> = make_items()
+    let big: Big = make_big()
+    Wrap { items: items, big: big, at: 0 }
+
+fn build_plain_ctor() -> Plain
+    var v: Vec<i64> = vec_new<i64>()
+    v.push(1)
+    let s: String = string_from("ok")
+    Plain.new(v, s)
+
+fn churn() -> i64
+    var scratch: Vec<i64> = vec_new<i64>()
+    for i in 0..64
+        scratch.push(i + 1000)
+    scratch.len()
+
+fn constructor_keeps_items() -> i32
+    var w: Wrap = build_wrap_ctor()
+    if churn() != 64
+        return 1
+    if w.items.get_ptr(1).kind != 8
+        return 1
+    0
+
+fn literal_keeps_items() -> i32
+    var w: Wrap = build_wrap_literal()
+    if churn() != 64
+        return 2
+    if w.items.get_ptr(1).kind != 8
+        return 2
+    0
+
+fn plain_constructor_keeps_values() -> i32
+    var p: Plain = build_plain_ctor()
+    if churn() != 64
+        return 4
+    if p.v.len() != 1
+        return 4
+    if p.s.len() != 2
+        return 4
+    0
+
+pub fn main() -> i32
+    if constructor_keeps_items() != 0
+        return 1
+    if literal_keeps_items() != 0
+        return 2
+    if plain_constructor_keeps_values() != 0
+        return 4
+    0
+"""
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_constructor_moves_arguments(request, tmp_path, compiler):
+    """A static constructor's arguments move into its result (AGAST #5401)."""
+    _ritz1(request, compiler)
+    proc, exe = _build_pkg(compiler, tmp_path, "constructor_moves", CONSTRUCTOR_MOVES)
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0 and exe.exists(), (
+        f"{compiler} failed to build:\n{out[-3000:]}")
+    rc = subprocess.run([str(exe)], capture_output=True, timeout=60,
+                        check=False).returncode
+    assert rc == 0, (
+        f"{compiler}: a constructor freed an argument it moved into its "
+        f"result (exit {rc}: 1 constructor, 2 literal, 4 plain)")
+
+
 # The manual call that is now a use-after-move: `v` moved into `consume`, so
 # `v.deinit()` would free the buffer `consume`'s drop already freed.
 MOVE_THEN_MANUAL_DROP = """\
