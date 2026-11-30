@@ -1,8 +1,8 @@
 # rzrz
 
 `rz` rewritten in Ritz — the Ritz-native port of the workspace CLI.
-("rz in rz" = rzrz.) `list`, `--help` and `--version` run natively.
-`build`, `test`, `run` and `clean` delegate to `python3 ./rz`
+("rz in rz" = rzrz.) `list`, `--help`, `--version` and `clean` run natively.
+`build`, `test` and `run` delegate to `python3 ./rz`
 (see below) and exit with its status (AGAST #2790). An unknown command
 exits 2.
 
@@ -84,15 +84,16 @@ Options:
     --help, -h                  Show this help message
     --version, -V               Show version information
 
-build/test/run/clean run `python3 ./rz` (build, test and
-run with --compiler ritz1) from the workspace root.
+build/test/run run `python3 ./rz` (with --compiler ritz1) from
+the workspace root; clean runs natively.
 ```
 
-## Current limitation: it re-enters Python
+## Remaining limitation: some commands re-enter Python
 
-`rzrz` does **not** compile anything itself. Every command but `list`,
-`--help` and `--version` runs `python3 ./rz` with the child on rzrz's own
-stdin/stdout/stderr, and exits with the child's status:
+`rzrz` does **not** compile anything itself. `build`, `test` and `run` each
+run `python3 ./rz` with the child on rzrz's own stdin/stdout/stderr, and exit
+with the child's status. `clean` no longer does: it removes `build/` itself
+(AGAST #5102).
 
 | rzrz                               | runs                                                |
 |------------------------------------|-----------------------------------------------------|
@@ -100,20 +101,20 @@ stdin/stdout/stderr, and exits with the child's status:
 | `build --all`                      | the above, once per `projects/*/ritz.toml`          |
 | `test <p>` / `test --all`          | `./rz test <p>\|--all --compiler ritz1`             |
 | `run <p> [--release] [-- ARGS]`    | `./rz run <p> --compiler ritz1 [--release] [-- ARGS]` |
-| `clean <p>` / `clean --all`        | `./rz clean <p>\|--all`                             |
+| `clean <p>` / `clean --all`        | nothing: native (removes `projects/<p>/build`)      |
 
 Before #2790 `build` read the child's stdout to EOF and only then its
 stderr, through pipes: a child writing more than a pipe's worth (64 KiB) to
 stderr hung it. Inherited stdio can't; `test.sh` pins it with 1 MiB.
 
-`build`, `test`, `run` and `clean` without a project (`run` takes no
-`--all`) are an error and spawn nothing.
+`build`, `test` and `run` without a project (`run` takes no `--all`) are an
+error and spawn nothing; `clean` without a project or `--all` is an error too.
 
 So two things that are easy to assume are not true:
 
-1. **It is not a Python-free orchestrator.** It requires `python3` and the `rz`
-   script to be present, and must be run from the workspace root so that `./rz`
-   resolves.
+1. **It is not fully Python-free yet.** `build`, `test` and `run` require
+   `python3` and the `rz` script, and must be run from the workspace root so
+   that `./rz` resolves. `clean` needs neither.
 2. **It does not drive `ritz1_selfhosted`.** It hardcodes `--compiler ritz1`.
    Running `rzrz build <project>` measures the ritz1 column a second time. For
    the self-hosted column use
@@ -124,14 +125,17 @@ ritz1_selfhosted" until 2026-09-12; it never did.
 
 `test`, `run`, `clean` and `compare` used to print "Testing project: X" (and
 so on) and exit 0 having done nothing; #2460 made them exit 1, and #2790
-implemented them by delegation. `compare` went with `./rz compare`
-(AGAST #1836), which was dead code. `test.sh` pins every exit code and the exact
-argv each command hands `./rz`, using a fake `./rz` in a scratch directory.
+implemented them by delegation. `clean` became native in #5102, reading only
+rz.toml's `[workspace].members`/`[workspace].exclude` to find `build/` dirs.
+`compare` went with `./rz compare` (AGAST #1836), which was dead code.
+`test.sh` pins every exit code, clean's output and removed paths against a
+fixture workspace, and the exact argv each delegating command hands `./rz`.
 
 ## Dependencies
 
 - `ritzlib` (`../ritz/ritzlib`)
-- `python3` and the workspace `./rz` script, at runtime (see above)
+- `python3` and the workspace `./rz` script at runtime for `build`/`test`/`run`;
+  `clean` needs neither (see above)
 
 ## Status
 

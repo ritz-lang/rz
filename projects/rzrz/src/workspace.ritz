@@ -1,0 +1,310 @@
+# workspace.ritz - the project set `clean --all` sweeps.
+#
+# `clean` needs only two facts about the workspace: which package
+# directories `--all` visits (their build/ is what it removes) and which of
+# them [workspace].exclude keeps out. This module reads exactly those two
+# keys from rz.toml and walks the member patterns. It is the seam for
+# workspace discovery: when the shared workspace model lands (R5, AGAST
+# #5103) `discover_projects` should delegate to it rather than parse
+# rz.toml here. Nothing below knows about [[bin]]/[[lib]]/profiles, so
+# there is no second copy of R5's manifest model to keep in step.
+#
+# Paths are relative to the workspace root (the cwd), like the rest of
+# rzrz. A project id is a directory relative to projects/ - "ritz",
+# "ritz/ritzlib", or "../bench/..." for a member outside projects/ - the
+# same id `rz build <name>` and known-failures entries key on.
+
+import ritzlib.cmp
+import ritzlib.fs
+import ritzlib.glob { glob_match }
+import ritzlib.gvec
+import ritzlib.option
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+# ============================================================================
+# Config
+# ============================================================================
+
+# The two [workspace] keys `clean --all` reads.
+pub struct WorkspaceConfig
+    members: Vec<String>
+    excludes: Vec<String>
+
+# True when `seg` has a glob metacharacter (*, ? or [).
+fn has_glob_meta(seg: StrView) -> bool
+    var i: i64 = 0
+    while i < seg.len
+        let c: u8 = seg.get(i)
+        if c == ('*' as u8) or c == ('?' as u8) or c == ('[' as u8)
+            return true
+        i += 1
+    false
+
+# Append TOML basic strings on `line` to `out`, or just the first one.
+# Escaped characters keep the character they escape; an unterminated string
+# ends the scan. (An exclude line is `"path" = "reason"`: only the key is
+# wanted, so `first_only` stops after it.)
+fn push_quoted(line: StrView, out: @&Vec<String>, first_only: bool)
+    var i: i64 = 0
+    while i < line.len
+        if line.get(i) == ('"' as u8)
+            var buf: String = string_new()
+            var j: i64 = i + 1
+            var closed: bool = false
+            while j < line.len
+                let c: u8 = line.get(j)
+                if c == ('\\' as u8) and j + 1 < line.len
+                    buf.push(line.get(j + 1))
+                    j += 2
+                else if c == ('"' as u8)
+                    closed = true
+                    break
+                else
+                    buf.push(c)
+                    j += 1
+            if not closed
+                return
+            out.push(buf)
+            if first_only
+                return
+            i = j + 1
+        else
+            i += 1
+
+# The [workspace].members patterns and [workspace].exclude paths of a
+# rz.toml's text. No other key is read, and no other table is looked at.
+pub fn parse_workspace_config(text: StrView) -> WorkspaceConfig
+    var cfg: WorkspaceConfig = WorkspaceConfig {
+        members: vec_new<String>(),
+        excludes: vec_new<String>(),
+    }
+    var section: String = string_new()
+    var in_members: bool = false
+    var i: i64 = 0
+    while i <= text.len
+        var end: i64 = i
+        while end < text.len and text.get(end) != ('\n' as u8)
+            end += 1
+        let line: StrView = text.slice(i, end).trim()
+        if line.len > 0 and line.get(0) != ('#' as u8)
+            if line.get(0) == ('[' as u8) and line.get(line.len - 1) == (']' as u8)
+                section = string_from(line.slice(1, line.len - 1).trim())
+                in_members = false
+            else if section.eq("workspace")
+                if in_members
+                    push_quoted(line, @&cfg.members, false)
+                    if line.contains("]")
+                        in_members = false
+                else if line.starts_with("members")
+                    in_members = true
+                    push_quoted(line, @&cfg.members, false)
+                    if line.contains("]")
+                        in_members = false
+            else if section.eq("workspace.exclude")
+                # `"path" = "reason"`: the key is what excludes.
+                push_quoted(line, @&cfg.excludes, true)
+        i = end + 1
+    cfg
+
+# ============================================================================
+# Paths
+# ============================================================================
+
+# The literal directory a member pattern starts in: the segments before the
+# first one with a metacharacter. "." means the workspace root.
+pub fn literal_root(pattern: StrView) -> StrView
+    var seg_start: i64 = 0
+    var i: i64 = 0
+    while i <= pattern.len
+        if i == pattern.len or pattern.get(i) == ('/' as u8)
+            if has_glob_meta(pattern.slice(seg_start, i))
+                if seg_start == 0
+                    return "."
+                return pattern.slice(0, seg_start - 1)
+            seg_start = i + 1
+        i += 1
+    pattern
+
+# A workspace-relative directory as a project id (relative to projects/).
+pub fn project_id_of(dir: StrView) -> String
+    if dir.eq("projects")
+        return string_from(".")
+    if dir.starts_with("projects/")
+        return string_from(dir.skip(9))
+    var id: String = string_new()
+    id.push_str("../")
+    id.push_str(dir)
+    id
+
+# True when `dir` is `exclude` or lies below it, by path component.
+pub fn under_exclude(dir: StrView, exclude: StrView) -> bool
+    if dir.eq(exclude)
+        return true
+    if dir.len > exclude.len and dir.starts_with(exclude)
+        return dir.get(exclude.len) == ('/' as u8)
+    false
+
+# The build directory a project id cleans: projects/<id>/build. The id may
+# carry "../" segments (a member outside projects/); the OS resolves them.
+pub fn build_dir(project: StrView) -> String
+    let dir: String = path_join("projects", project)
+    path_join(dir.as_view(), "build")
+
+# ============================================================================
+# Discovery
+# ============================================================================
+
+# Visit `dir` and everything below it, appending each directory whose path
+# matches `pattern` and holds a ritz.toml. "" is the workspace root. Build
+# output and .git are never walked: a package never lives under build/, and
+# a `**` sweep must not wander into it.
+fn walk_matching(dir: StrView, pattern: StrView, out: @&Vec<String>)
+    if dir.len > 0 and glob_match(pattern, dir)
+        let toml: String = path_join(dir, "ritz.toml")
+        if is_file(toml.as_view())
+            out.push(string_from(dir))
+    let scan: StrView = if dir.len > 0 then dir else "."
+    match list_dir(scan)
+        Ok(names) =>
+            var k: i64 = 0
+            while k < names.len
+                let name: StrView = names[k].as_view()
+                k += 1
+                if name.eq("build") or name.eq(".git")
+                    continue
+                let child: String = path_join(dir, name)
+                if is_dir(child.as_view())
+                    walk_matching(child.as_view(), pattern, out)
+        Err(_) => pass
+
+# Add `item` to the id set unless it is already there. `arena` keeps the
+# bytes alive: `ids` is a set of copyable StrViews that can be sorted
+# (a String is move-only, so a Vec<String> can be neither got nor swapped).
+fn add_unique(arena: @&Vec<String>, ids: @&Vec<StrView>, item: StrView)
+    var found: bool = false
+    var i: i64 = 0
+    while i < ids.len
+        if ids[i].eq(item)
+            found = true
+            break
+        i += 1
+    if not found
+        let owned: String = string_from(item)
+        let view: StrView = owned.as_view()
+        ids.push(view)
+        arena.push(owned)
+
+# Ascending by project id, so "Cleaning: <id>" lines come out in Python's
+# sorted() order.
+fn sort_ids(v: @&Vec<StrView>)
+    var i: i64 = 1
+    while i < v.len
+        var j: i64 = i
+        while j > 0
+            if not v[j].cmp(v[j - 1]).is_lt()
+                break
+            v.swap(j, j - 1)
+            j -= 1
+        i += 1
+
+# Every workspace project id, sorted, the way rz's discover_projects does:
+# each [workspace].members pattern swept for ritz.toml-bearing directories,
+# [workspace.exclude] dropping subtrees, a pattern that matches nothing and
+# an exclusion that excuses nothing both errors. A package can be reached
+# by more than one pattern; its id appears once.
+pub fn discover_projects() -> Result<Vec<String>, String>
+    let text: String = match read_file("rz.toml")
+        Ok(t) => t
+        Err(_) => return Err(string_from("rz.toml not found"))
+    let cfg: WorkspaceConfig = parse_workspace_config(text.as_view())
+    if cfg.members.len == 0
+        return Err(string_from("rz.toml: [workspace].members is missing or empty"))
+
+    var arena: Vec<String> = vec_new<String>()
+    var ids: Vec<StrView> = vec_new<StrView>()
+    var used: Vec<bool> = vec_new<bool>()
+    var ei: i64 = 0
+    while ei < cfg.excludes.len
+        used.push(false)
+        ei += 1
+
+    var mi: i64 = 0
+    while mi < cfg.members.len
+        let pattern: StrView = cfg.members[mi].as_view()
+        var candidates: Vec<String> = vec_new<String>()
+        let root: StrView = literal_root(pattern)
+        let start: StrView = if root.eq(".") then "" else root
+        walk_matching(start, pattern, @&candidates)
+        if candidates.len == 0
+            var msg: String = string_new()
+            msg.push_str("rz.toml: workspace member '")
+            msg.push_str(pattern)
+            msg.push_str("' matches no package (no directory with a ritz.toml)")
+            return Err(msg)
+        var ci: i64 = 0
+        while ci < candidates.len
+            let cand: StrView = candidates[ci].as_view()
+            ci += 1
+            var excluded: bool = false
+            var x: i64 = 0
+            while x < cfg.excludes.len
+                if under_exclude(cand, cfg.excludes[x].as_view())
+                    used.set(x, true)
+                    excluded = true
+                    break
+                x += 1
+            if not excluded
+                let id: String = project_id_of(cand)
+                add_unique(@&arena, @&ids, id.as_view())
+        mi += 1
+
+    var stale: String = string_new()
+    var s: i64 = 0
+    while s < cfg.excludes.len
+        if not used.get(s)
+            if stale.len() > 0
+                stale.push_str(", ")
+            stale.push_str(cfg.excludes[s].as_view())
+        s += 1
+    if stale.len() > 0
+        var msg: String = string_new()
+        msg.push_str("rz.toml: [workspace.exclude] entries match no package that `members` would sweep: ")
+        msg.push_str(stale.as_view())
+        return Err(msg)
+
+    sort_ids(@&ids)
+    var out: Vec<String> = vec_new<String>()
+    var o: i64 = 0
+    while o < ids.len
+        out.push(string_from(ids[o]))
+        o += 1
+    Ok(out)
+
+# ============================================================================
+# Single project
+# ============================================================================
+
+# Map a `clean <arg>` argument to its project id, or None. Accepts a project
+# id ("ritz", "ritz/ritzlib") or a path to the package relative to projects/
+# or the workspace root ("projects/ritz/ritzlib"), like rz's resolve_project.
+# Resolution is by ritz.toml existing, not by workspace membership, so an
+# excluded package can still be cleaned by path.
+pub fn resolve_project(arg: StrView) -> Option<String>
+    var end: i64 = arg.len
+    while end > 0 and arg.get(end - 1) == ('/' as u8)
+        end -= 1
+    var a: StrView = arg.slice(0, end)
+    if a.starts_with("./")
+        a = a.skip(2)
+
+    let under_projects: String = path_join("projects", a)
+    let proj_toml: String = path_join(under_projects.as_view(), "ritz.toml")
+    if is_file(proj_toml.as_view())
+        return Some(project_id_of(under_projects.as_view()))
+
+    let root_toml: String = path_join(a, "ritz.toml")
+    if is_file(root_toml.as_view())
+        return Some(project_id_of(a))
+
+    None
