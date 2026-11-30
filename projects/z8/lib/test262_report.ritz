@@ -1,0 +1,354 @@
+# test262_report: what a run found — one result per test, the counts per
+# directory and per feature, the JSON the builder matrix reads, and the diff
+# against a previous run. A skips is reported with its reason, never as a pass.
+
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.hashmap { HashMap, hashmap_with_cap }
+import ritzlib.json { Json, JsonError, json_parse, json_emit_string }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string {
+    String, string_new, string_with_cap, string_from, string_from_i64, string_from_bytes
+}
+import ritzlib.strview { StrView, strview_empty }
+
+# One test's final status, after all its modes agreed.
+pub enum Status
+    Pass
+    Fail
+    Skip
+
+impl Status
+    pub fn name(self: Status) -> StrView
+        match self
+            Pass => "pass"
+            Fail => "fail"
+            Skip => "skip"
+
+    pub fn from_name(text: StrView) -> Option<Status>
+        match text
+            "pass" => Some(Status.Pass)
+            "fail" => Some(Status.Fail)
+            "skip" => Some(Status.Skip)
+            _ => None
+
+pub struct TestResult
+    path: String               # relative to the suite's test/
+    status: Status
+    reason: String             # why it failed or was skipped; empty on pass
+    feature: String            # the skipped feature or directory; empty otherwise
+    features: Vec<String>      # the test's frontmatter features
+    modes: String              # how many runs it took ("" for a skip)
+
+pub struct Counts
+    pass: i64
+    fail: i64
+    skip: i64
+
+pub fn counts_new() -> Counts
+    Counts { pass: 0, fail: 0, skip: 0 }
+
+impl Counts
+    pub fn total(self: @Counts) -> i64
+        self.pass + self.fail + self.skip
+
+    pub fn run(self: @Counts) -> i64
+        self.pass + self.fail
+
+    # Passes per thousand of the tests that ran (0 when none did), so the
+    # report has no floating point.
+    pub fn pass_rate_x1000(self: @Counts) -> i64
+        let run: i64 = self.pass + self.fail
+        if run == 0
+            return 0
+        self.pass * 1000 / run
+
+    pub fn add(self: @&Counts, status: Status)
+        match status
+            Pass =>
+                self.pass += 1
+            Fail =>
+                self.fail += 1
+            Skip =>
+                self.skip += 1
+
+pub struct DirectoryCounts
+    directory: String
+    counts: Counts
+
+pub struct FeatureCounts
+    feature: String
+    counts: Counts
+
+# Every test's result and the totals derived from them. Baseline diffing
+# reads the per-test statuses, so the JSON carries them all.
+pub struct Report
+    counts: Counts
+    directories: Vec<DirectoryCounts>
+    features: Vec<FeatureCounts>
+    results: Vec<TestResult>
+
+pub fn report_new() -> Report
+    Report {
+        counts: counts_new(),
+        directories: vec_new<DirectoryCounts>(),
+        features: vec_new<FeatureCounts>(),
+        results: vec_with_cap<TestResult>(1024),
+    }
+
+impl Report
+    pub fn counts(self: @Report) -> @Counts
+        @self.counts
+
+    pub fn results(self: @Report) -> @Vec<TestResult>
+        @self.results
+
+    pub fn add(self: @&Report, result: TestResult)
+        self.counts.add(result.status)
+        let dir: String = directory_of(result.path.as_view())
+        match self.directory_slot(dir.as_view())
+            Some(slot) =>
+                self.directories[slot].counts.add(result.status)
+            None =>
+                var counts: Counts = counts_new()
+                counts.add(result.status)
+                self.directories.push(DirectoryCounts { directory: dir, counts: counts })
+        for i in 0..result.features.len
+            let name: StrView = result.features[i].as_view()
+            match self.feature_slot(name)
+                Some(slot) =>
+                    self.features[slot].counts.add(result.status)
+                None =>
+                    var counts: Counts = counts_new()
+                    counts.add(result.status)
+                    self.features.push(FeatureCounts { feature: string_from(name), counts: counts })
+        self.results.push(result)
+
+    fn directory_slot(self: @Report, dir: StrView) -> Option<i64>
+        for i in 0..self.directories.len
+            if self.directories[i].directory.as_view().eq(dir)
+                return Some(i)
+        None
+
+    fn feature_slot(self: @Report, name: StrView) -> Option<i64>
+        for i in 0..self.features.len
+            if self.features[i].feature.as_view().eq(name)
+                return Some(i)
+        None
+
+    # The machine-readable report the builder matrix reads.
+    pub fn to_json(self: @Report) -> String
+        var buf: Vec<u8> = vec_with_cap<u8>(4096)
+        put_text(@&buf, "{\"total\":")
+        put_i64(@&buf, self.counts.total())
+        put_text(@&buf, ",\"pass\":")
+        put_i64(@&buf, self.counts.pass)
+        put_text(@&buf, ",\"fail\":")
+        put_i64(@&buf, self.counts.fail)
+        put_text(@&buf, ",\"skip\":")
+        put_i64(@&buf, self.counts.skip)
+        put_text(@&buf, ",\"directories\":[")
+        for i in 0..self.directories.len
+            if i > 0
+                put_text(@&buf, ",")
+            put_text(@&buf, "{\"directory\":")
+            put_json_string(@&buf, self.directories[i].directory.as_view())
+            put_text(@&buf, ",\"total\":")
+            put_i64(@&buf, self.directories[i].counts.total())
+            put_text(@&buf, ",\"pass\":")
+            put_i64(@&buf, self.directories[i].counts.pass)
+            put_text(@&buf, ",\"fail\":")
+            put_i64(@&buf, self.directories[i].counts.fail)
+            put_text(@&buf, ",\"skip\":")
+            put_i64(@&buf, self.directories[i].counts.skip)
+            put_text(@&buf, "}")
+        put_text(@&buf, "],\"features\":[")
+        for i in 0..self.features.len
+            if i > 0
+                put_text(@&buf, ",")
+            put_text(@&buf, "{\"feature\":")
+            put_json_string(@&buf, self.features[i].feature.as_view())
+            put_text(@&buf, ",\"total\":")
+            put_i64(@&buf, self.features[i].counts.total())
+            put_text(@&buf, ",\"pass\":")
+            put_i64(@&buf, self.features[i].counts.pass)
+            put_text(@&buf, ",\"fail\":")
+            put_i64(@&buf, self.features[i].counts.fail)
+            put_text(@&buf, ",\"skip\":")
+            put_i64(@&buf, self.features[i].counts.skip)
+            put_text(@&buf, "}")
+        put_text(@&buf, "],\"tests\":[")
+        for i in 0..self.results.len
+            if i > 0
+                put_text(@&buf, ",")
+            put_text(@&buf, "{\"test\":")
+            put_json_string(@&buf, self.results[i].path.as_view())
+            put_text(@&buf, ",\"status\":")
+            put_json_string(@&buf, self.results[i].status.name())
+            put_text(@&buf, ",\"reason\":")
+            put_json_string(@&buf, self.results[i].reason.as_view())
+            put_text(@&buf, ",\"feature\":")
+            put_json_string(@&buf, self.results[i].feature.as_view())
+            put_text(@&buf, ",\"modes\":")
+            put_json_string(@&buf, self.results[i].modes.as_view())
+            put_text(@&buf, "}")
+        put_text(@&buf, "]}\n")
+        string_from_bytes(span_from_vec<u8>(@buf))
+
+    # The text summary: the total, every directory with a failure, the first
+    # failures, and the exclusions that skipped the rest.
+    pub fn summary(self: @Report) -> String
+        var out: String = string_with_cap(2048)
+        let total: i64 = self.counts.total()
+        let pass: i64 = self.counts.pass
+        let fail: i64 = self.counts.fail
+        let skip: i64 = self.counts.skip
+        format_into(@&out, "test262: {total} tests: {pass} pass, {fail} fail, {skip} skip")
+        if self.counts.run() > 0
+            let rate: String = percent(self.counts.pass_rate_x1000())
+            let rate_text: StrView = rate.as_view()
+            format_into(@&out, " — pass {rate_text}% of run")
+        out.push('\n')
+        for i in 0..self.directories.len
+            let dpass: i64 = self.directories[i].counts.pass
+            let dfail: i64 = self.directories[i].counts.fail
+            let dskip: i64 = self.directories[i].counts.skip
+            let drun: i64 = self.directories[i].counts.run()
+            if dfail > 0
+                let name: StrView = self.directories[i].directory.as_view()
+                let rate: String = percent(self.directories[i].counts.pass_rate_x1000())
+                let rate_text: StrView = rate.as_view()
+                format_into(@&out, "  {name}: {dpass}/{drun} pass ({rate_text}%)")
+                format_into(@&out, ", {dfail} fail, {dskip} skip\n")
+        var shown: i64 = 0
+        for i in 0..self.results.len
+            if self.results[i].status == Status.Fail
+                if shown < 20
+                    let path: StrView = self.results[i].path.as_view()
+                    let reason: StrView = self.results[i].reason.as_view()
+                    format_into(@&out, "  FAIL {path}: {reason}\n")
+                shown += 1
+        if shown > 20
+            format_into(@&out, "  ... {shown - 20} more failures\n")
+        for i in 0..self.features.len
+            let fskip: i64 = self.features[i].counts.skip
+            let ffail: i64 = self.features[i].counts.fail
+            if fskip > 0 and ffail > 0
+                let name: StrView = self.features[i].feature.as_view()
+                format_into(@&out, "  feature {name}: {fskip} skipped, {ffail} failed\n")
+        out
+
+# "99.8" from 998 (per mille).
+fn percent(rate_x1000: i64) -> String
+    var out: String = string_new()
+    format_into(@&out, "{rate_x1000 / 10}.{rate_x1000 % 10}")
+    out
+
+# `rel_path`'s directory, cut to its first two components so the report is a
+# readable number of rows: `language/expressions` for a test in
+# `language/expressions/addition/`.
+fn directory_of(rel_path: StrView) -> String
+    let last_slash: i64 = rel_path.rfind("/")
+    var dir: StrView = strview_empty()
+    if last_slash < rel_path.len
+        dir = rel_path.take(last_slash)
+    if dir.len == 0
+        return string_from("(root)")
+    let first_slash: i64 = dir.find_byte('/')
+    if first_slash < dir.len
+        let after: StrView = dir.skip(first_slash + 1)
+        let second: i64 = after.find_byte('/')
+        if second < after.len
+            return string_from(dir.take(first_slash + 1 + second))
+    string_from(dir)
+
+# A previous run's per-test status, for the diff.
+pub struct BaselineEntry
+    path: String
+    status: Status
+
+pub enum BaselineError
+    Invalid(JsonError)         # not JSON at all
+    NotATest262Report          # JSON, but not this report's shape
+
+impl BaselineError
+    pub fn describe(self: @BaselineError) -> String
+        var out: String = string_new()
+        match self
+            Invalid(e) =>
+                let why: StrView = e.message()
+                format_into(@&out, "not JSON: {why}")
+            NotATest262Report =>
+                format_into(@&out, "not a z8 test262 report (no tests[] of test/status)")
+        out
+
+# The per-test statuses in a previous `to_json` report.
+pub fn parse_baseline(text: StrView) -> Result<Vec<BaselineEntry>, BaselineError>
+    var root: Json = match json_parse(text)
+        Ok(j) => j
+        Err(e) => return Err(BaselineError.Invalid(e))
+    let tests: @Json = match root.get_field("tests")
+        Some(t) => t
+        None => return Err(BaselineError.NotATest262Report)
+    var out: Vec<BaselineEntry> = vec_new<BaselineEntry>()
+    let items: Span<Json> = tests.items()
+    for i in 0..items.len
+        let item: @Json = @items[i]
+        let path: String = match item.get_field("test")
+            Some(v) => match v.get_string()
+                Some(s) => string_from(s)
+                None => return Err(BaselineError.NotATest262Report)
+            None => return Err(BaselineError.NotATest262Report)
+        let status: Status = match item.get_field("status")
+            Some(v) => match v.get_string()
+                Some(s) => match Status.from_name(s)
+                    Some(st) => st
+                    None => return Err(BaselineError.NotATest262Report)
+                None => return Err(BaselineError.NotATest262Report)
+            None => return Err(BaselineError.NotATest262Report)
+        out.push(BaselineEntry { path: path, status: status })
+    Ok(out)
+
+pub struct Diff
+    newly_passing: Vec<String>
+    newly_failing: Vec<String>
+
+# What changed since `baseline`: tests that failed and now pass, and the
+# reverse. A test absent from either run is not a change.
+pub fn diff_against(current: @Vec<TestResult>, baseline: @Vec<BaselineEntry>) -> Diff
+    var by_path: HashMap<StrView, i64> = hashmap_with_cap<StrView, i64>(baseline.len * 2)
+    for i in 0..baseline.len
+        by_path.insert(baseline[i].path.as_view(), i)
+    var diff: Diff = Diff { newly_passing: vec_new<String>(), newly_failing: vec_new<String>() }
+    for i in 0..current.len
+        let path: StrView = current[i].path.as_view()
+        match by_path.get(path)
+            Some(j) =>
+                let was: Status = baseline[j].status
+                let now: Status = current[i].status
+                if was == Status.Fail and now == Status.Pass
+                    diff.newly_passing.push(string_from(path))
+                if was == Status.Pass and now == Status.Fail
+                    diff.newly_failing.push(string_from(path))
+            None => pass
+    diff
+
+impl Diff
+    pub fn newly_passing(self: @Diff) -> @Vec<String>
+        @self.newly_passing
+
+    pub fn newly_failing(self: @Diff) -> @Vec<String>
+        @self.newly_failing
+
+# --- JSON emission helpers -------------------------------------------------
+
+fn put_text(buf: @&Vec<u8>, text: StrView)
+    buf.push_span(text.as_bytes())
+
+fn put_i64(buf: @&Vec<u8>, n: i64)
+    let text: String = string_from_i64(n)
+    buf.push_span(text.as_view().as_bytes())
+
+fn put_json_string(buf: @&Vec<u8>, text: StrView)
+    json_emit_string(text, buf)

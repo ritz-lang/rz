@@ -1,0 +1,286 @@
+# The test262 runner as a program: it walks a fixture suite, composes each
+# test, starts the engine, and reports. The engine here is a shell script that
+# answers from the composed text, so the runner's own behaviour is what is
+# under test.
+
+import ritzlib.fs { chmod, mkdir, read_file, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.process { ProcessResult }
+import ritzlib.span { Span, span_empty, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, exec_capture, sandbox_path }
+
+import lib.test262_exclusions { Exclusion, parse_exclusions }
+import lib.test262_run { Config }
+import lib.test262_suite { Harness, SuiteTest, collect_tests, load_harness }
+import z8.test262 { test262_main }
+
+# The fake engine: it reads the composed program (`$1`) and answers from the
+# markers the fixture test put in the test source.
+const ENGINE: StrView = "#!/bin/sh\nf=\"$1\"\nif grep -q EXPECT_FAIL \"$f\"; then echo \"Test262Error: boom\" >&2; exit 1; fi\nif grep -q EXPECT_SYNTAX \"$f\"; then echo \"SyntaxError: nope\" >&2; exit 1; fi\nif grep -q EXPECT_WRONG \"$f\"; then echo \"TypeError: nope\" >&2; exit 1; fi\nif grep -q SLEEP \"$f\"; then sleep 5; exit 0; fi\nif grep -q EXPECT_STRICT \"$f\"; then grep -q '^\"use strict\";' \"$f\" || exit 3; fi\nif grep -q EXPECT_HARNESS \"$f\"; then grep -q 'STA-MARKER' \"$f\" || exit 4; fi\nexit 0\n"
+
+fn path_under(dir: StrView, name: StrView) -> String
+    var path: String = String.from(dir)
+    path.push('/')
+    path.push_str(name)
+    path
+
+fn make_dir(path: StrView)
+    match mkdir(path, 493)
+        Ok(_) => pass
+        Err(_) => pass
+
+[[test_helper]]
+fn write_at(path: StrView, body: StrView)
+    match write_file(path, body)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write a fixture file"
+
+# A suite root with harness/ and test/language/expressions/.
+[[test_helper]]
+fn suite_root(name: StrView) -> String
+    let root: String = sandbox_path("z8_t262", name)
+    let harness: String = path_under(root.as_view(), "harness")
+    let test_dir: String = path_under(root.as_view(), "test")
+    let language: String = path_under(test_dir.as_view(), "language")
+    let expressions: String = path_under(language.as_view(), "expressions")
+    make_dir(root.as_view())
+    make_dir(harness.as_view())
+    make_dir(test_dir.as_view())
+    make_dir(language.as_view())
+    make_dir(expressions.as_view())
+    write_at(path_under(harness.as_view(), "sta.js").as_view(), "/* STA-MARKER */\n")
+    write_at(path_under(harness.as_view(), "assert.js").as_view(), "/* assert */\n")
+    write_at(path_under(harness.as_view(), "doneprintHandle.js").as_view(), "/* done */\n")
+    root
+
+[[test_helper]]
+fn write_test(root: StrView, name: StrView, body: StrView)
+    var dir: String = String.from(root)
+    dir.push_str("/test/language/expressions/")
+    write_at(path_under(dir.as_view(), name).as_view(), body)
+
+[[test_helper]]
+fn engine_of(root: StrView) -> String
+    let path: String = path_under(root, "engine.sh")
+    write_at(path.as_view(), ENGINE)
+    match chmod(path.as_view(), 493)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "make the engine executable"
+    path
+
+[[test_helper]]
+fn exclusions_of(root: StrView, text: StrView) -> String
+    let path: String = path_under(root, "exclusions.txt")
+    write_at(path.as_view(), text)
+    path
+
+# z8 --test262 with the fixture's paths and `extra` arguments after them.
+[[test_helper]]
+fn run_runner(root: StrView, engine: StrView, exclusions: StrView, extra: Span<StrView>) -> Captured
+    var argv: Vec<StrView> = vec_new<StrView>()
+    argv.push("--test262")
+    argv.push("--test262-dir")
+    argv.push(root)
+    argv.push("--engine")
+    argv.push(engine)
+    argv.push("--exclusions")
+    argv.push(exclusions)
+    for i in 0..extra.len
+        argv.push(extra.get(i))
+    match exec_capture("./z8", @argv, span_empty<StrView>(), span_empty<u8>())
+        Ok(c) => c
+        Err(_) =>
+            assert false, "the runner starts"
+            Captured {
+                status: ProcessResult { exit_code: -1, signaled: 0, signal: 0 },
+                out: vec_new<u8>(),
+                err: vec_new<u8>(),
+            }
+
+fn output_of(c: @Captured) -> StrView
+    span_from_vec<u8>(@c.out).as_strview()
+
+[[test]]
+fn test_runner_counts_pass_fail_and_skip() -> i32
+    let root: String = suite_root("counts")
+    write_test(root.as_view(), "ok.js", "/*---\n---*/\nvar x = 1;\n")
+    write_test(root.as_view(), "bad.js", "/*---\n---*/\nEXPECT_FAIL\n")
+    write_test(root.as_view(), "skip.js", "/*---\nfeatures: [Temporal]\n---*/\nEXPECT_FAIL\n")
+    let engine: String = engine_of(root.as_view())
+    let exclusions: String = exclusions_of(
+        root.as_view(), "feature Temporal | later edition | #5183\n")
+    let json: String = path_under(root.as_view(), "report.json")
+    let extra: [2]StrView = ["--json", json.as_view()]
+    let c: Captured = run_runner(
+        root.as_view(), engine.as_view(), exclusions.as_view(), @extra)
+    assert c.status.exit_code == 1, "one failure means exit 1"
+    let report: String = match read_file(json.as_view())
+        Ok(t) => t
+        Err(_) =>
+            assert false, "the report is written"
+            return 1
+    assert report.as_view().contains("\"total\":3"), "three tests"
+    assert report.as_view().contains("\"pass\":1"), "one pass"
+    assert report.as_view().contains("\"fail\":1"), "one fail"
+    assert report.as_view().contains("\"skip\":1"), "one skip"
+    assert report.as_view().contains("Temporal"), "the skip names its feature"
+    # The same run against itself: no test changed.
+    let again: [3]StrView = ["--baseline", json.as_view(), "--quiet"]
+    let rerun: Captured = run_runner(root.as_view(), engine.as_view(), exclusions.as_view(), @again)
+    assert rerun.status.exit_code == 1, "the same failure"
+    let text: StrView = output_of(@rerun)
+    assert text.contains("newly passing: 0"), "nothing newly passing"
+    assert text.contains("newly failing: 0"), "nothing newly failing"
+    0
+
+[[test]]
+fn test_runner_runs_a_strict_only_test_in_strict_mode() -> i32
+    let root: String = suite_root("strict")
+    write_test(root.as_view(), "strict.js", "/*---\nflags: [onlyStrict]\n---*/\nEXPECT_STRICT\n")
+    let engine: String = engine_of(root.as_view())
+    let exclusions: String = exclusions_of(root.as_view(), "# none\n")
+    let c: Captured = run_runner(
+        root.as_view(), engine.as_view(), exclusions.as_view(), span_empty<StrView>())
+    assert c.status.exit_code == 0, "the strict directive is first"
+    0
+
+[[test]]
+fn test_runner_composes_the_harness_and_accepts_a_negative() -> i32
+    let root: String = suite_root("harness")
+    write_test(root.as_view(), "harness.js", "/*---\n---*/\nEXPECT_HARNESS\n")
+    write_test(root.as_view(), "negative.js", "/*---\nnegative: { phase: parse, type: SyntaxError }\n---*/\nEXPECT_SYNTAX\n")
+    let engine: String = engine_of(root.as_view())
+    let exclusions: String = exclusions_of(root.as_view(), "# none\n")
+    let c: Captured = run_runner(
+        root.as_view(), engine.as_view(), exclusions.as_view(), span_empty<StrView>())
+    assert c.status.exit_code == 0, "the harness is composed and the negative passes"
+    0
+
+[[test]]
+fn test_runner_rejects_a_negative_of_the_wrong_type() -> i32
+    let root: String = suite_root("wrongneg")
+    write_test(root.as_view(), "wrong.js", "/*---\nnegative: { phase: parse, type: SyntaxError }\n---*/\nEXPECT_WRONG\n")
+    let engine: String = engine_of(root.as_view())
+    let exclusions: String = exclusions_of(root.as_view(), "# none\n")
+    let c: Captured = run_runner(
+        root.as_view(), engine.as_view(), exclusions.as_view(), span_empty<StrView>())
+    assert c.status.exit_code == 1, "the wrong error type fails"
+    assert output_of(@c).contains("expected SyntaxError in parse"), "the reason names the expectation"
+    0
+
+[[test]]
+fn test_runner_kills_a_test_at_its_timeout() -> i32
+    let root: String = suite_root("timeout")
+    write_test(root.as_view(), "slow.js", "/*---\nflags: [onlyStrict]\n---*/\nSLEEP\n")
+    let engine: String = engine_of(root.as_view())
+    let exclusions: String = exclusions_of(root.as_view(), "# none\n")
+    let extra: [2]StrView = ["--timeout-ms", "100"]
+    let c: Captured = run_runner(
+        root.as_view(), engine.as_view(), exclusions.as_view(), @extra)
+    assert c.status.exit_code == 1, "a timeout fails the test"
+    assert output_of(@c).contains("timeout after 100 ms"), "the reason names the timeout"
+    0
+
+[[test]]
+fn test_runner_needs_an_engine() -> i32
+    let root: String = suite_root("noengine")
+    write_test(root.as_view(), "ok.js", "/*---\n---*/\nvar x = 1;\n")
+    let exclusions: String = exclusions_of(root.as_view(), "# none\n")
+    var argv: Vec<StrView> = vec_new<StrView>()
+    argv.push("--test262")
+    argv.push("--test262-dir")
+    argv.push(root.as_view())
+    argv.push("--exclusions")
+    argv.push(exclusions.as_view())
+    let c: Captured = match exec_capture("./z8", @argv, span_empty<StrView>(), span_empty<u8>())
+        Ok(x) => x
+        Err(_) =>
+            assert false, "the runner starts"
+            return 1
+    assert c.status.exit_code == 2, "a missing engine is a usage error"
+    0
+
+
+[[test]]
+fn test_test262_main_refuses_an_unknown_option() -> i32
+    let args: [1]StrView = ["--nonsense"]
+    assert test262_main(@args) == 2, "a usage error"
+    0
+
+[[test]]
+fn test_run_suite_runs_a_fixture_through_the_host_layer() -> i32
+    let root: String = suite_root("hostlayer")
+    write_test(root.as_view(), "ok.js", "/*---\n---*/\nvar x = 1;\n")
+    write_test(root.as_view(), "bad.js", "/*---\n---*/\nEXPECT_FAIL\n")
+    let engine: String = engine_of(root.as_view())
+    let exclusions: Vec<Exclusion> = match parse_exclusions("# none\n")
+        Ok(e) => e
+        Err(_) =>
+            assert false, "the exclusions parse"
+            return 1
+    let test_dir: String = path_under(root.as_view(), "test")
+    let harness_dir: String = path_under(root.as_view(), "harness")
+    let scratch: String = path_under(root.as_view(), "scratch")
+    make_dir(scratch.as_view())
+    var cfg: Config = Config {
+        engine: engine,
+        prefix: vec_new<String>(),
+        test_dir: test_dir,
+        harness_dir: harness_dir,
+        scratch: scratch,
+        dir_filter: string_new(),
+        features: vec_new<String>(),
+        jobs: 2,
+        timeout_ms: 5000,
+        memory_bytes: 0,
+        fail_fast: false,
+        quiet: true,
+    }
+    match cfg.run(@exclusions)
+        Ok(report) =>
+            let counts = report.counts()
+            assert counts.pass == 1, "one pass"
+            assert counts.fail == 1, "one fail"
+            assert counts.skip == 0, "no skip"
+        Err(_) =>
+            assert false, "the suite runs"
+            return 2
+    0
+
+
+[[test]]
+fn test_collect_tests_walks_the_suite_and_skips_fixtures() -> i32
+    let root: String = suite_root("suitewalk")
+    write_test(root.as_view(), "ok.js", "/*---\n---*/\nvar x = 1;\n")
+    write_test(root.as_view(), "helper_FIXTURE.js", "/*---\n---*/\nexport default 1;\n")
+    let test_dir: String = path_under(root.as_view(), "test")
+    var tests: Vec<SuiteTest> = vec_new<SuiteTest>()
+    match collect_tests(test_dir.as_view(), strview_empty(), @&tests)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the suite walk"
+            return 1
+    assert tests.len == 1, "the fixture is not a test"
+    assert tests[0].rel.as_view().eq("language/expressions/ok.js"), "the relative path"
+    0
+
+[[test]]
+fn test_load_harness_reads_the_harness_files() -> i32
+    let root: String = suite_root("harnessload")
+    let harness_dir: String = path_under(root.as_view(), "harness")
+    let harness: Harness = match load_harness(harness_dir.as_view())
+        Ok(h) => h
+        Err(_) =>
+            assert false, "the harness loads"
+            return 1
+    match harness.text("sta.js")
+        Some(text) =>
+            assert text.contains("STA-MARKER"), "the sta.js text"
+        None =>
+            assert false, "sta.js is a harness file"
+    assert harness.text("missing.js").is_none(), "a missing harness file"
+    0

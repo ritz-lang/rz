@@ -29,7 +29,7 @@ def test_string_strview_gvec_io_str_name_no_c_string_exemption():
 
     No exemption reason in str/io/string/strview/gvec says "C string ABI" or
     "NUL-terminated", and the raw-pointer shapes that remain are the counts
-    below (ritzlib raw-ptr-param 140 -> 129, null-return 11 -> 9, sentinel-return
+    below (ritzlib raw-ptr-param 140 -> 130, null-return 11 -> 9, sentinel-return
     5 -> 4). #5121's sys_getrandom is the raw-ptr pair for getrandom(2),
     #5199's sys_openat/sys_mkdirat the pair for the confined walk, #5208's
     hashmap_with_seed_in and ritz_platform_random_key two more platform-boundary

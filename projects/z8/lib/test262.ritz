@@ -1,0 +1,514 @@
+# test262: the suite's format and its results — the frontmatter subset, the
+# modes a test runs in, harness composition, the verdict, the feature
+# exclusions and the report. Host I/O (reading files, starting the engine,
+# walking the suite) is src/test262.ritz's; every function here is pure.
+#
+# The format is test262's (INTERPRETING.md, DESIGN.md §9.1): a test is a
+# `/*--- ... ---*/` YAML frontmatter and JavaScript. The parser reads the
+# subset the suite uses (`includes`, `features`, `flags`, `negative`,
+# `locale`); every other key is skipped, including a `|`/`>` block scalar's
+# indented continuation lines. It is not a general YAML reader.
+
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new, string_with_cap, string_from }
+import ritzlib.strview { StrView, strview_empty }
+
+# The phase a `negative` expectation names: the test must fail while its
+# source is parsed, while its imports resolve, or while it runs.
+pub enum Phase
+    Parse
+    Resolution
+    Runtime
+
+impl Phase
+    pub fn name(self: Phase) -> StrView
+        match self
+            Parse => "parse"
+            Resolution => "resolution"
+            Runtime => "runtime"
+
+    # The phase `text` names, or None for anything else.
+    pub fn from_name(text: StrView) -> Option<Phase>
+        match text
+            "parse" => Some(Phase.Parse)
+            "resolution" => Some(Phase.Resolution)
+            "runtime" => Some(Phase.Runtime)
+            _ => None
+
+# How one run executes a test: as a sloppy or strict script, or as a module.
+pub enum RunMode
+    Sloppy
+    Strict
+    Module
+
+impl RunMode
+    pub fn name(self: RunMode) -> StrView
+        match self
+            Sloppy => "sloppy"
+            Strict => "strict"
+            Module => "module"
+
+# The execution flags the runner acts on. Other test262 flags (`generated`,
+# `CanBlockIsTrue`) are harmless metadata and are ignored.
+pub struct TestFlags
+    only_strict: bool
+    no_strict: bool
+    raw: bool
+    module: bool
+    is_async: bool
+    can_block_is_false: bool   # the test must not block; informational here
+
+pub fn test_flags_new() -> TestFlags
+    TestFlags {
+        only_strict: false,
+        no_strict: false,
+        raw: false,
+        module: false,
+        is_async: false,
+        can_block_is_false: false,
+    }
+
+# A `negative` expectation: the phase and the error type the test must raise.
+pub struct Negative
+    phase: Phase
+    type_name: StrView         # views the source's frontmatter
+
+pub struct Frontmatter
+    includes: Vec<String>      # harness files the test names, in its order
+    features: Vec<String>
+    locales: Vec<String>
+    flags: TestFlags
+    negative: Option<Negative>
+
+pub fn frontmatter_new() -> Frontmatter
+    Frontmatter {
+        includes: vec_new<String>(),
+        features: vec_new<String>(),
+        locales: vec_new<String>(),
+        flags: test_flags_new(),
+        negative: None,
+    }
+
+impl Frontmatter
+    pub fn include_at(self: @Frontmatter, i: i64) -> StrView
+        self.includes[i].as_view()
+
+    pub fn feature_at(self: @Frontmatter, i: i64) -> StrView
+        self.features[i].as_view()
+
+    pub fn has_feature(self: @Frontmatter, name: StrView) -> bool
+        for i in 0..self.features.len
+            if self.features[i].as_view().eq(name)
+                return true
+        false
+
+# Why the frontmatter did not parse. `BadValue.text` and the error's other
+# views point into the source the caller handed `parse_frontmatter`.
+pub enum FrontmatterError
+    MissingOpen
+    MissingClose
+    BadValue
+        line: i64
+        text: StrView
+
+impl FrontmatterError
+    pub fn describe(self: @FrontmatterError) -> String
+        var out: String = string_new()
+        match self
+            MissingOpen =>
+                format_into(@&out, "no /*--- frontmatter")
+            MissingClose =>
+                format_into(@&out, "no ---*/ closing the frontmatter")
+            BadValue { line, text } =>
+                format_into(@&out, "line {line}: cannot read `{text}`")
+        out
+
+# The frontmatter `source` opens with, or why it has none. Views in the
+# result point into `source`, which must outlive them.
+pub fn parse_frontmatter(source: StrView) -> Result<Frontmatter, FrontmatterError>
+    let open_at: i64 = source.find("/*---")
+    if open_at >= source.len
+        return Err(FrontmatterError.MissingOpen)
+    let after: StrView = source.skip(open_at + 5)
+    let close_at: i64 = after.find("---*/")
+    if close_at >= after.len
+        return Err(FrontmatterError.MissingClose)
+    let body: StrView = after.take(close_at)
+    # test262 frontmatter may indent every key (the whole block under the
+    # marker); a key's own indentation is the block's base, and anything more
+    # indented is its continuation.
+    let base: i64 = base_indent(body)
+
+    var fm: Frontmatter = frontmatter_new()
+    var in_negative: bool = false
+    var draft: NegativeDraft = negative_draft_new()
+    var seq_open: bool = false
+    var seq_field: i64 = 0
+    var seq_items: Vec<String> = vec_new<String>()
+    var line_no: i64 = 0
+    var rest: StrView = body
+    while rest.len > 0
+        let nl: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(nl)
+        line_no += 1
+        rest = rest.skip(nl + 1)
+        if line.trim().is_empty()
+            continue
+        if indent_of(line) > base
+            # An indented line: a block scalar's text, which is not ours, one
+            # field of a `negative:` mapping, or one item of a block sequence.
+            if in_negative
+                feed_negative(@&draft, line, line_no)?
+            else if seq_open
+                let item: StrView = line.trim()
+                if item.starts_with("- ")
+                    seq_items.push(string_from(item.skip(2).trim()))
+            continue
+
+        let top: StrView = line.skip(base)
+        if in_negative
+            fm.negative = Some(finish_negative(@draft)?)
+            in_negative = false
+        if seq_open
+            commit_sequence(@&fm, seq_field, seq_items)
+            seq_open = false
+            seq_items = vec_new<String>()
+        let pair = match top.split_once(':')
+            Some(p) => p
+            None => return Err(FrontmatterError.BadValue { line: line_no, text: line })
+        let key: StrView = pair.before.trim()
+        let value: StrView = pair.after.trim()
+        match key
+            "includes" =>
+                if value.len == 0
+                    seq_open = true
+                    seq_field = 1
+                else
+                    fm.includes = parse_sequence(value, line_no)?
+            "features" =>
+                if value.len == 0
+                    seq_open = true
+                    seq_field = 2
+                else
+                    fm.features = parse_sequence(value, line_no)?
+            "locale" =>
+                if value.len == 0
+                    seq_open = true
+                    seq_field = 3
+                else
+                    fm.locales = parse_sequence(value, line_no)?
+            "flags" =>
+                if value.len == 0
+                    seq_open = true
+                    seq_field = 4
+                else
+                    let names: Vec<String> = parse_sequence(value, line_no)?
+                    apply_flags(@&fm, @names)
+            "negative" =>
+                if value.len > 0 and value.get(0) == '{'
+                    fm.negative = Some(parse_flow_negative(value, line_no)?)
+                else if value.len == 0
+                    in_negative = true
+                    draft = negative_draft_new()
+                    draft.line = line_no
+                else
+                    return Err(FrontmatterError.BadValue { line: line_no, text: line })
+            _ => pass
+
+    if in_negative
+        fm.negative = Some(finish_negative(@draft)?)
+    if seq_open
+        commit_sequence(@&fm, seq_field, seq_items)
+    Ok(fm)
+
+# Put a block sequence's items in the field that opened it: 1 includes,
+# 2 features, 3 locale, 4 flags.
+fn commit_sequence(fm: @&Frontmatter, field: i64, items: Vec<String>)
+    match field
+        1 => fm.includes = items
+        2 => fm.features = items
+        3 => fm.locales = items
+        4 =>
+            var names: Vec<String> = items
+            apply_flags(fm, @names)
+        _ => pass
+
+# The indentation of the first non-empty line of a frontmatter block.
+fn base_indent(body: StrView) -> i64
+    var rest: StrView = body
+    while rest.len > 0
+        let nl: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(nl)
+        rest = rest.skip(nl + 1)
+        if not line.trim().is_empty()
+            return indent_of(line)
+    0
+
+# The leading spaces and tabs of `line`.
+fn indent_of(line: StrView) -> i64
+    for n in 0..line.len
+        let c: u8 = line.get(n)
+        if c != ' ' and c != '\t'
+            return n
+    line.len
+
+# The `negative:` mapping being read, line by line, and the line it starts on.
+struct NegativeDraft
+    line: i64
+    phase: Option<Phase>
+    type_name: StrView
+    have_type: bool
+
+fn negative_draft_new() -> NegativeDraft
+    NegativeDraft {
+        line: 0,
+        phase: None,
+        type_name: strview_empty(),
+        have_type: false,
+    }
+
+# One indented line of a `negative:` mapping: `phase: parse` or `type: X`.
+fn feed_negative(
+    draft: @&NegativeDraft,
+    line: StrView,
+    line_no: i64
+) -> Result<(), FrontmatterError>
+    let pair = match line.trim().split_once(':')
+        Some(p) => p
+        None => return Err(FrontmatterError.BadValue { line: line_no, text: line })
+    let key: StrView = pair.before.trim()
+    let value: StrView = pair.after.trim()
+    match key
+        "phase" =>
+            match Phase.from_name(value)
+                Some(p) => draft.phase = Some(p)
+                None => return Err(FrontmatterError.BadValue { line: line_no, text: line })
+        "type" =>
+            draft.type_name = value
+            draft.have_type = true
+        _ => pass
+    Ok(())
+
+# The `negative:` mapping that just ended, or why it is incomplete.
+fn finish_negative(draft: @NegativeDraft) -> Result<Negative, FrontmatterError>
+    let found: Phase = match draft.phase
+        Some(p) => p
+        None => return Err(FrontmatterError.BadValue { line: draft.line, text: "negative:" })
+    if not draft.have_type
+        return Err(FrontmatterError.BadValue { line: draft.line, text: "negative:" })
+    Ok(Negative { phase: found, type_name: draft.type_name })
+
+# A flow sequence `[a, b]` as its items, each unquoted. `line` names the
+# frontmatter line when it is not one.
+fn parse_sequence(value: StrView, line: i64) -> Result<Vec<String>, FrontmatterError>
+    let text: StrView = value.trim()
+    if text.len < 2 or text.get(0) != '[' or text.get(text.len - 1) != ']'
+        return Err(FrontmatterError.BadValue { line: line, text: value })
+    var out: Vec<String> = vec_with_cap<String>(4)
+    let inner: StrView = text.slice(1, text.len - 1)
+    var rest: StrView = inner
+    while rest.len > 0
+        let comma: i64 = rest.find_byte(',')
+        let raw: StrView = rest.take(comma).trim()
+        rest = rest.skip(comma + 1)
+        if raw.len == 0
+            continue
+        var item: StrView = raw
+        if item.len >= 2
+            let quote: u8 = item.get(0)
+            if (quote == '"' or quote == '\'') and item.get(item.len - 1) == quote
+                item = item.slice(1, item.len - 1)
+        out.push(string_from(item))
+    Ok(out)
+
+# A flow mapping `{ phase: parse, type: SyntaxError }`.
+fn parse_flow_negative(value: StrView, line: i64) -> Result<Negative, FrontmatterError>
+    let text: StrView = value.trim()
+    if text.len < 2 or text.get(0) != '{' or text.get(text.len - 1) != '}'
+        return Err(FrontmatterError.BadValue { line: line, text: value })
+    var phase: Option<Phase> = None
+    var type_name: StrView = strview_empty()
+    var have_type: bool = false
+    let inner: StrView = text.slice(1, text.len - 1)
+    var rest: StrView = inner
+    while rest.len > 0
+        let comma: i64 = rest.find_byte(',')
+        let part: StrView = rest.take(comma).trim()
+        rest = rest.skip(comma + 1)
+        if part.len == 0
+            continue
+        let pair = match part.split_once(':')
+            Some(p) => p
+            None => return Err(FrontmatterError.BadValue { line: line, text: part })
+        let key: StrView = pair.before.trim()
+        let field: StrView = pair.after.trim()
+        match key
+            "phase" =>
+                match Phase.from_name(field)
+                    Some(p) => phase = Some(p)
+                    None => return Err(FrontmatterError.BadValue { line: line, text: part })
+            "type" =>
+                type_name = field
+                have_type = true
+            _ => pass
+    let found: Phase = match phase
+        Some(p) => p
+        None => return Err(FrontmatterError.BadValue { line: line, text: text })
+    if not have_type
+        return Err(FrontmatterError.BadValue { line: line, text: text })
+    Ok(Negative { phase: found, type_name: type_name })
+
+fn apply_flags(fm: @&Frontmatter, names: @Vec<String>)
+    for i in 0..names.len
+        let name: StrView = names[i].as_view()
+        match name
+            "onlyStrict" => fm.flags.only_strict = true
+            "noStrict" => fm.flags.no_strict = true
+            "raw" => fm.flags.raw = true
+            "module" => fm.flags.module = true
+            "async" => fm.flags.is_async = true
+            "CanBlockIsFalse" => fm.flags.can_block_is_false = true
+            _ => pass
+
+impl TestFlags
+    # The runs these flags ask for: a module once, a strict-only or sloppy-only
+    # script once, and otherwise the script in both modes. A `raw` test runs
+    # once, as written: its source must stay at byte 0 (a hashbang is only a
+    # comment there) and the runner cannot prepend a strict directive.
+    pub fn modes(self: @TestFlags) -> Vec<RunMode>
+        var modes: Vec<RunMode> = vec_with_cap<RunMode>(2)
+        if self.module
+            modes.push(RunMode.Module)
+        else if self.raw
+            modes.push(RunMode.Sloppy)
+        else if self.only_strict
+            modes.push(RunMode.Strict)
+        else if self.no_strict
+            modes.push(RunMode.Sloppy)
+        else
+            modes.push(RunMode.Sloppy)
+            modes.push(RunMode.Strict)
+        modes
+
+
+impl Frontmatter
+    # The harness files this run concatenates, in order, from the names the
+    # standard requires: `sta.js` and `assert.js` unless the test is raw, the
+    # test's own `includes`, and `doneprintHandle.js` for an async test. A
+    # negative test that fails before running needs no harness at all.
+    pub fn harness_files(self: @Frontmatter) -> Vec<String>
+        var out: Vec<String> = vec_with_cap<String>(8)
+        match self.negative
+            Some(n) => match n.phase
+                Parse => return out
+                Resolution => return out
+                Runtime => pass
+            None => pass
+        if self.flags.raw
+            return out
+        out.push(string_from("sta.js"))
+        out.push(string_from("assert.js"))
+        for i in 0..self.includes.len
+            out.push(string_from(self.includes[i].as_view()))
+        if self.flags.is_async
+            out.push(string_from("doneprintHandle.js"))
+        out
+
+# The program the engine runs: the strict directive, then `prelude`, the
+# harness texts in order, then the test. The directive is first so it is the
+# program's directive prologue, as test262's own runners compose it.
+pub fn compose(source: StrView, prelude: StrView, harness_texts: [StrView], mode: RunMode) -> String
+    # A hashbang is only a comment at byte 0 of the program; composed after a
+    # directive or harness it would be a syntax error. It is a comment, so a
+    # test whose source the runner puts something in front of loses nothing by
+    # it. A raw test keeps it: nothing precedes it, and the test may be about
+    # the hashbang itself.
+    var body: StrView = source
+    if source.starts_with("#!") and (mode == RunMode.Strict or prelude.len > 0 or harness_texts.len > 0)
+        let nl: i64 = source.find_byte('\n')
+        body = if nl < source.len then source.skip(nl + 1) else strview_empty()
+    var out: String = string_with_cap(body.len + 1024)
+    if mode == RunMode.Strict
+        out.push_str("\"use strict\";\n")
+    if prelude.len > 0
+        out.push_str(prelude)
+        if not prelude.ends_with("\n")
+            out.push('\n')
+    for i in 0..harness_texts.len
+        out.push_str(harness_texts[i])
+        if not harness_texts[i].ends_with("\n")
+            out.push('\n')
+    out.push_str(body)
+    out
+
+# What one run of a test showed.
+pub enum Verdict
+    Pass
+    Fail(String)
+
+const ASYNC_COMPLETE: StrView = "Test262:AsyncTestComplete"
+const ASYNC_FAILURE: StrView = "Test262:AsyncTestFailure"
+
+# The verdict for one run. `negative` is the test's expectation, if any;
+# `is_async` is its `async` flag. A negative test must exit nonzero with its
+# error type in the output; an async test must report `$DONE` complete and
+# exit zero; anything else must exit zero.
+pub fn judge(negative: Option<Negative>, is_async: bool, exit_code: i64, output: StrView) -> Verdict
+    match negative
+        Some(n) =>
+            var why: String = string_new()
+            let want: StrView = n.type_name
+            let phase: StrView = n.phase.name()
+            if exit_code == 0
+                format_into(@&why, "expected {want} in {phase}, engine exited 0")
+                return Verdict.Fail(why)
+            if output.contains(want)
+                return Verdict.Pass
+            let got: StrView = first_line(output)
+            format_into(@&why, "expected {want} in {phase}, got exit {exit_code}: {got}")
+            return Verdict.Fail(why)
+        None => pass
+    if is_async
+        if output.contains(ASYNC_FAILURE)
+            var why: String = string_new()
+            let line: StrView = line_with(output, ASYNC_FAILURE)
+            format_into(@&why, "async failure: {line}")
+            return Verdict.Fail(why)
+        if not output.contains(ASYNC_COMPLETE)
+            return Verdict.Fail(string_from("async test did not call $DONE"))
+        if exit_code != 0
+            var why: String = string_new()
+            let line: StrView = first_line(output)
+            format_into(@&why, "async test completed, then exit {exit_code}: {line}")
+            return Verdict.Fail(why)
+        return Verdict.Pass
+    if exit_code == 0
+        return Verdict.Pass
+    var why: String = string_new()
+    let line: StrView = first_line(output)
+    format_into(@&why, "exit {exit_code}: {line}")
+    Verdict.Fail(why)
+
+# The first non-empty line of `output`, cut to 200 bytes, for a report.
+fn first_line(output: StrView) -> StrView
+    var rest: StrView = output
+    while rest.len > 0
+        let nl: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(nl).trim()
+        if line.len > 0
+            return line.take(200)
+        rest = rest.skip(nl + 1)
+    strview_empty()
+
+# The first line of `output` that contains `needle`, cut to 200 bytes.
+fn line_with(output: StrView, needle: StrView) -> StrView
+    var rest: StrView = output
+    while rest.len > 0
+        let nl: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(nl)
+        if line.contains(needle)
+            return line.trim().take(200)
+        rest = rest.skip(nl + 1)
+    first_line(output)
