@@ -1,0 +1,346 @@
+# pack/delta: git's copy/insert delta codec over a base object.
+#
+# A delta is two LEB128 sizes (the base and the result), then instructions:
+# a copy of a run of the base at an offset and size, or an insert of up to
+# 127 literal bytes. Offsets and sizes are little-endian byte fields selected
+# by the opcode's low bits; a size of zero means 0x10000 bytes.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+
+# The largest object or delta result Deckard resolves, git's 2 GiB limit.
+pub const MAX_OBJECT_BYTES: i64 = 2147483647
+
+# Why a delta cannot be applied or built.
+pub enum DeltaError
+    Truncated
+    CorruptVarint
+    BaseSizeMismatch(i64, i64)      # declared, actual
+    CopyPastBase(i64, i64)          # offset, size
+    InsertPastEnd(i64)              # literal length, more than the delta holds
+    ZeroOpcode
+    ResultTooBig(i64)               # declared result size
+    ResultSizeMismatch(i64, i64)    # declared, produced
+
+impl DeltaError
+    # The failure as one sentence, for the caller's diagnostic.
+    pub fn describe(self: DeltaError) -> String
+        var out: String = string_new()
+        match self
+            Truncated => format_into(@&out, "delta ends inside an instruction")
+            CorruptVarint => format_into(@&out, "delta size is not a valid varint")
+            BaseSizeMismatch(declared, actual) =>
+                format_into(@&out, "base is {declared} bytes, not {actual}")
+            CopyPastBase(offset, size) =>
+                format_into(@&out, "copy of {size} at {offset} runs past the base")
+            InsertPastEnd(length) =>
+                format_into(@&out, "insert of {length} bytes runs past the delta")
+            ZeroOpcode => format_into(@&out, "delta has a zero opcode")
+            ResultTooBig(declared) =>
+                format_into(@&out, "object of {declared} bytes is too large")
+            ResultSizeMismatch(declared, produced) =>
+                format_into(@&out, "result is {declared} bytes, produced {produced}")
+        out
+
+const COPY_OPCODE: u8 = 0x80
+const MAX_INSERT_BYTES: i64 = 127
+const ZERO_SIZE_MEANS: i64 = 0x10000
+const MAX_COPY_BYTES: i64 = 0xFFFFFF
+const MAX_VARINT_SHIFT: i64 = 63
+const OFFSET_FIELDS: i64 = 4
+const SIZE_FIELDS: i64 = 3
+const BITS_PER_BYTE: i64 = 8
+const BYTE_MASK: i64 = 0xff
+const OFFSET_BITS: [4]u8 = [0x01, 0x02, 0x04, 0x08]
+const SIZE_BITS: [3]u8 = [0x10, 0x20, 0x40]
+
+# The encoder indexes the base in 16-byte blocks, as git's diff-delta does.
+const WINDOW: i64 = 16
+const HASH_BASE: u64 = 1099511628211
+const MAX_INDEX_SLOTS: i64 = 1048576
+
+# The value of one LEB128 integer at `start`, and where the next field begins.
+# i64's sign bit is refused, so the value is never negative.
+fn read_varint(delta: [u8], start: i64) -> Result<(i64, i64), DeltaError>
+    var value: i64 = 0
+    var shift: i64 = 0
+    var at: i64 = start
+    loop
+        if at >= delta.len
+            return Err(DeltaError.Truncated)
+        let b: u8 = delta[at]
+        at += 1
+        let bits: i64 = (b & 0x7f) as i64
+        if shift > MAX_VARINT_SHIFT
+            return Err(DeltaError.CorruptVarint)
+        if shift == MAX_VARINT_SHIFT and bits != 0
+            return Err(DeltaError.CorruptVarint)
+        value = value | (bits << shift)
+        if (b & 0x80) == 0
+            return Ok((value, at))
+        shift += 7
+
+fn write_varint(out: @&Vec<u8>, value: i64)
+    var n: i64 = value
+    while n >= 0x80
+        out.push(((n & 0x7f) as u8) | 0x80)
+        n = n >> 7
+    out.push(n as u8)
+
+# Apply `delta` to `base`, giving the result in a new buffer.
+pub fn apply(base: [u8], delta: [u8]) -> Result<Vec<u8>, DeltaError>
+    var out: Vec<u8> = vec_new<u8>()
+    apply_into(base, delta, @&out)?
+    Ok(out)
+
+# Apply `delta` to `base`, clearing `out` and filling it with the result.
+pub fn apply_into(base: [u8], delta: [u8], out: @&Vec<u8>) -> Result<(), DeltaError>
+    out.clear()
+    let (base_declared, after_base) = read_varint(delta, 0)?
+    if base_declared != base.len
+        return Err(DeltaError.BaseSizeMismatch(base_declared, base.len))
+    let (result_size, after_sizes) = read_varint(delta, after_base)?
+    if result_size > MAX_OBJECT_BYTES
+        return Err(DeltaError.ResultTooBig(result_size))
+    out.ensure_cap(result_size)
+    var at: i64 = after_sizes
+    var produced: i64 = 0
+    while at < delta.len
+        let op: u8 = delta[at]
+        at += 1
+        if op == 0
+            return Err(DeltaError.ZeroOpcode)
+        if (op & COPY_OPCODE) != 0
+            let copy: CopyOp = read_copy(delta, at, op)?
+            at = copy.next
+            if copy.offset > base.len
+                return Err(DeltaError.CopyPastBase(copy.offset, copy.size))
+            if copy.size > base.len - copy.offset
+                return Err(DeltaError.CopyPastBase(copy.offset, copy.size))
+            if produced > result_size - copy.size
+                return Err(DeltaError.ResultSizeMismatch(result_size, produced + copy.size))
+            let piece: Span<u8> = base.slice(copy.offset, copy.offset + copy.size)
+            out.push_span(piece)
+            produced += copy.size
+        else
+            let length: i64 = op as i64
+            if length > delta.len - at
+                return Err(DeltaError.InsertPastEnd(length))
+            if produced > result_size - length
+                return Err(DeltaError.ResultSizeMismatch(result_size, produced + length))
+            let piece: Span<u8> = delta.slice(at, at + length)
+            out.push_span(piece)
+            at += length
+            produced += length
+    # A push that could not allocate leaves `out` shorter than the bytes counted.
+    let filled: i64 = out.len()
+    if produced != result_size or filled != produced
+        return Err(DeltaError.ResultSizeMismatch(result_size, filled))
+    Ok(())
+
+# The offset and size a copy opcode selects, and where the next opcode begins.
+struct CopyOp
+    offset: i64
+    size: i64
+    next: i64
+
+fn read_copy(delta: [u8], start: i64, op: u8) -> Result<CopyOp, DeltaError>
+    var offset: i64 = 0
+    var at: i64 = start
+    for ko in 0..OFFSET_FIELDS
+        if (op & OFFSET_BITS[ko]) != 0
+            if at >= delta.len
+                return Err(DeltaError.Truncated)
+            offset = offset | ((delta[at] as i64) << (BITS_PER_BYTE * ko))
+            at += 1
+    var size: i64 = 0
+    for ks in 0..SIZE_FIELDS
+        if (op & SIZE_BITS[ks]) != 0
+            if at >= delta.len
+                return Err(DeltaError.Truncated)
+            size = size | ((delta[at] as i64) << (BITS_PER_BYTE * ks))
+            at += 1
+    if size == 0
+        size = ZERO_SIZE_MEANS
+    Ok(CopyOp { offset: offset, size: size, next: at })
+
+# Build a delta that turns `base` into `target`.
+pub fn create(base: [u8], target: [u8]) -> Result<Vec<u8>, DeltaError>
+    if base.len > MAX_OBJECT_BYTES
+        return Err(DeltaError.ResultTooBig(base.len))
+    if target.len > MAX_OBJECT_BYTES
+        return Err(DeltaError.ResultTooBig(target.len))
+    var out: Vec<u8> = vec_new<u8>()
+    write_varint(@&out, base.len)
+    write_varint(@&out, target.len)
+    let index: BlockIndex = block_index_new(base)
+    if not index.has_windows()
+        emit_insert(@&out, target)
+        return Ok(out)
+
+    var p_window: u64 = 1
+    for k in 0..(WINDOW - 1)
+        p_window = p_window *% HASH_BASE
+    var i: i64 = 0
+    var lit_start: i64 = 0
+    var h: u64 = 0
+    if target.len >= WINDOW
+        h = hash_window(target, 0)
+    while i + WINDOW <= target.len
+        var hit: Option<i64> = None
+        match index.find(h)
+            Some(pos) =>
+                if window_eq(base, pos, target, i)
+                    hit = Some(pos)
+            None => pass
+        match hit
+            Some(pos) =>
+                if i > lit_start
+                    emit_insert(@&out, target.slice(lit_start, i))
+                let length: i64 = matched_length(base, target, pos, i)
+                emit_copy(@&out, pos, length)
+                i += length
+                lit_start = i
+                if i + WINDOW <= target.len
+                    h = hash_window(target, i)
+            None =>
+                if i + WINDOW < target.len
+                    h = roll_hash(h, target[i], target[i + WINDOW], p_window)
+                i += 1
+    if lit_start < target.len
+        emit_insert(@&out, target.slice(lit_start, target.len))
+    Ok(out)
+
+fn min_i64(a: i64, b: i64) -> i64
+    if a < b
+        return a
+    b
+
+# How many bytes match from `pos` in the base and `i` in the target, at least
+# one window (the two are known equal over it).
+fn matched_length(base: [u8], target: [u8], pos: i64, i: i64) -> i64
+    var length: i64 = WINDOW
+    let limit: i64 = min_i64(base.len - pos, target.len - i)
+    while length < limit
+        if base[pos + length] != target[i + length]
+            break
+        length += 1
+    length
+
+fn window_eq(a: [u8], a_at: i64, b: [u8], b_at: i64) -> bool
+    for k in 0..WINDOW
+        if a[a_at + k] != b[b_at + k]
+            return false
+    true
+
+fn hash_window(data: [u8], at: i64) -> u64
+    var h: u64 = 0
+    for k in 0..WINDOW
+        h = h *% HASH_BASE +% (data[at + k] as u64)
+    h
+
+fn roll_hash(h: u64, leaving: u8, entering: u8, p_window: u64) -> u64
+    (h -% ((leaving as u64) *% p_window)) *% HASH_BASE +% (entering as u64)
+
+# A hash table over the base's 16-byte blocks, the index the scan looks up in.
+struct BlockIndex
+    hashes: Vec<u64>
+    positions: Vec<i64>     # position + 1, or 0 in an empty slot
+    blocks: i64
+
+impl BlockIndex
+    # True when the base has at least one full window to index.
+    fn has_windows(self: @BlockIndex) -> bool
+        self.blocks != 0
+
+    # The first position whose 16-byte hash is `h`, or None.
+    fn find(self: @BlockIndex, h: u64) -> Option<i64>
+        let cap: i64 = self.positions.len()
+        let mask: i64 = cap - 1
+        var slot: i64 = (h as i64) & mask
+        for probe in 0..cap
+            if self.positions.get(slot) == 0
+                return None
+            if self.hashes.get(slot) == h
+                return Some(self.positions.get(slot) - 1)
+            slot = (slot + 1) & mask
+        None
+
+    # Remember `pos` for `h`, keeping the first position a hash lands on.
+    fn insert(self: @&BlockIndex, h: u64, pos: i64)
+        let cap: i64 = self.positions.len()
+        let mask: i64 = cap - 1
+        var slot: i64 = (h as i64) & mask
+        for probe in 0..cap
+            if self.positions.get(slot) == 0
+                self.hashes.set(slot, h)
+                self.positions.set(slot, pos + 1)
+                return
+            if self.hashes.get(slot) == h
+                return
+            slot = (slot + 1) & mask
+
+fn block_index_new(base: [u8]) -> BlockIndex
+    let blocks: i64 = if base.len >= WINDOW then base.len - WINDOW + 1 else 0
+    var indexed: i64 = blocks
+    if indexed > MAX_INDEX_SLOTS / 2
+        indexed = MAX_INDEX_SLOTS / 2
+    var cap: i64 = 16
+    while cap < indexed * 2
+        cap *= 2
+    var index: BlockIndex = BlockIndex {
+        hashes: vec_zeroed<u64>(cap),
+        positions: vec_zeroed<i64>(cap),
+        blocks: blocks
+    }
+    if blocks == 0
+        return index
+    var stride: i64 = blocks / indexed
+    if stride < 1
+        stride = 1
+    var p: i64 = 0
+    while p < blocks
+        index.insert(hash_window(base, p), p)
+        p += stride
+    index
+
+fn emit_insert(out: @&Vec<u8>, bytes: Span<u8>)
+    var at: i64 = 0
+    while at < bytes.len
+        var n: i64 = bytes.len - at
+        if n > MAX_INSERT_BYTES
+            n = MAX_INSERT_BYTES
+        out.push(n as u8)
+        out.push_span(bytes.slice(at, at + n))
+        at += n
+
+fn emit_copy(out: @&Vec<u8>, offset: i64, size: i64)
+    var at: i64 = offset
+    var left: i64 = size
+    while left > 0
+        var n: i64 = left
+        if n > MAX_COPY_BYTES
+            n = MAX_COPY_BYTES
+        emit_copy_chunk(out, at, n)
+        at += n
+        left -= n
+
+# One copy instruction: the opcode's bits say which offset and size bytes follow.
+fn emit_copy_chunk(out: @&Vec<u8>, offset: i64, size: i64)
+    var op: u8 = COPY_OPCODE
+    for ko in 0..OFFSET_FIELDS
+        if ((offset >> (BITS_PER_BYTE * ko)) & BYTE_MASK) != 0
+            op = op | OFFSET_BITS[ko]
+    for ks in 0..SIZE_FIELDS
+        if ((size >> (BITS_PER_BYTE * ks)) & BYTE_MASK) != 0
+            op = op | SIZE_BITS[ks]
+    out.push(op)
+    for bo in 0..OFFSET_FIELDS
+        if (op & OFFSET_BITS[bo]) != 0
+            out.push(((offset >> (BITS_PER_BYTE * bo)) & BYTE_MASK) as u8)
+    for bs in 0..SIZE_FIELDS
+        if (op & SIZE_BITS[bs]) != 0
+            out.push(((size >> (BITS_PER_BYTE * bs)) & BYTE_MASK) as u8)
