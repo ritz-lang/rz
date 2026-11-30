@@ -6,7 +6,7 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_ptr }
-import ritzlib.string { string_from }
+import ritzlib.string { string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.url { Url }
 
@@ -15,8 +15,9 @@ import http.message { HttpError, Method }
 import http.stream { Stream, StreamError }
 
 import lib.exit { ExitCode }
-import lib.fetch { Exchange, FetchError, exchange, fetch }
-import lib.options { Header, Options, Output }
+import lib.fetch { Exchange, FetchError, Wire, exchange, fetch }
+import lib.protocol { RangeSpec }
+import lib.options { BodyKind, Header, Options, Output }
 
 # "hello", `gzip.compress(b"hello", 9, mtime=0)` in Python.
 const GZIP_HELLO: [25]u8 = [
@@ -67,7 +68,14 @@ fn default_opts() -> Options
         headers: vec_new<Header>(), head: false, silent: false,
         verbose: false, compressed: false, fail_on_status: false,
         max_time_ms: None, max_redirects: 10,
+        method: None, body: string_new(), body_kind: BodyKind.None,
+        upload: None, continue_at: None, range: None,
     }
+
+# A GET request with no body or range.
+[[test_helper]]
+fn wire_of(method: Method) -> Wire
+    Wire { method: method, body: "", has_body: false, range: None, if_range: None }
 
 # ============================================================================
 # One exchange over canned bytes
@@ -76,10 +84,10 @@ fn default_opts() -> Options
 [[test]]
 fn test_exchange_reads_a_content_length_body() -> i32
     let input = bytes_of("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
-    let client: Client<CannedStream> = client_from(input)
+    var client: Client<CannedStream> = client_from(input)
     let url = url_of("http://127.0.0.1/")
     let opts = default_opts()
-    match exchange(client, @url, Method.Get, @opts)
+    match exchange(@&client, @url, wire_of(Method.Get), @opts)
         Ok(result) =>
             match result
                 Exchange.Reply { status, head, body } =>
@@ -99,10 +107,10 @@ fn test_exchange_decodes_a_chunked_body() -> i32
     var input: Vec<u8> = vec_new<u8>()
     input.push_view("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
     input.push_view("5\r\nhello\r\n0\r\n\r\n")
-    let client: Client<CannedStream> = client_from(input)
+    var client: Client<CannedStream> = client_from(input)
     let url = url_of("http://127.0.0.1/")
     let opts = default_opts()
-    match exchange(client, @url, Method.Get, @opts)
+    match exchange(@&client, @url, wire_of(Method.Get), @opts)
         Ok(result) =>
             match result
                 Exchange.Reply { status, head, body } =>
@@ -122,10 +130,10 @@ fn test_exchange_decodes_a_gzip_body() -> i32
     var input: Vec<u8> = vec_new<u8>()
     input.push_view("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 25\r\n\r\n")
     input.push_span(span_from_ptr<u8>(@GZIP_HELLO[0], 25))
-    let client: Client<CannedStream> = client_from(input)
+    var client: Client<CannedStream> = client_from(input)
     let url = url_of("http://127.0.0.1/")
     let opts = default_opts()
-    match exchange(client, @url, Method.Get, @opts)
+    match exchange(@&client, @url, wire_of(Method.Get), @opts)
         Ok(result) =>
             match result
                 Exchange.Reply { status, head, body } =>
@@ -143,10 +151,10 @@ fn test_exchange_decodes_a_gzip_body() -> i32
 [[test]]
 fn test_exchange_head_reads_no_body() -> i32
     let input = bytes_of("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
-    let client: Client<CannedStream> = client_from(input)
+    var client: Client<CannedStream> = client_from(input)
     let url = url_of("http://127.0.0.1/")
     let opts = default_opts()
-    match exchange(client, @url, Method.Head, @opts)
+    match exchange(@&client, @url, wire_of(Method.Head), @opts)
         Ok(result) =>
             match result
                 Exchange.Reply { status, head, body } =>
@@ -164,10 +172,10 @@ fn test_exchange_head_reads_no_body() -> i32
 [[test]]
 fn test_exchange_returns_a_redirect_before_the_body() -> i32
     let input = bytes_of("HTTP/1.1 301 Moved\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n")
-    let client: Client<CannedStream> = client_from(input)
+    var client: Client<CannedStream> = client_from(input)
     let url = url_of("http://127.0.0.1/")
     let opts = default_opts()
-    match exchange(client, @url, Method.Get, @opts)
+    match exchange(@&client, @url, wire_of(Method.Get), @opts)
         Ok(result) =>
             match result
                 Exchange.Redirect { status, location } =>
@@ -184,10 +192,10 @@ fn test_exchange_returns_a_redirect_before_the_body() -> i32
 [[test]]
 fn test_exchange_keeps_a_404_body() -> i32
     let input = bytes_of("HTTP/1.1 404 Not Found\r\nContent-Length: 7\r\n\r\nmissing")
-    let client: Client<CannedStream> = client_from(input)
+    var client: Client<CannedStream> = client_from(input)
     let url = url_of("http://127.0.0.1/")
     let opts = default_opts()
-    match exchange(client, @url, Method.Get, @opts)
+    match exchange(@&client, @url, wire_of(Method.Get), @opts)
         Ok(result) =>
             match result
                 Exchange.Reply { status, head, body } =>
@@ -205,10 +213,10 @@ fn test_exchange_keeps_a_404_body() -> i32
 [[test]]
 fn test_exchange_reports_a_malformed_head() -> i32
     let input = bytes_of("NOT A STATUS LINE\r\n\r\n")
-    let client: Client<CannedStream> = client_from(input)
+    var client: Client<CannedStream> = client_from(input)
     let url = url_of("http://127.0.0.1/")
     let opts = default_opts()
-    match exchange(client, @url, Method.Get, @opts)
+    match exchange(@&client, @url, wire_of(Method.Get), @opts)
         Err(why) =>
             match why
                 FetchError.Protocol(_) => pass
@@ -360,5 +368,164 @@ fn test_fetch_refuses_a_relative_url() -> i32
                     pass
         Ok(_) =>
             assert false, "a relative reference is not fetched"
+            pass
+    0
+
+# ============================================================================
+# Request bodies and ranges over canned bytes
+# ============================================================================
+
+# Canned input, and the request bytes the client wrote.
+struct RecordingStream
+    input: Vec<u8>
+    pos: i64
+    written: Vec<u8>
+
+impl Stream for RecordingStream
+    fn read(self: @&RecordingStream, buf: [u8]) -> Result<i64, StreamError>
+        let left: i64 = self.input.len - self.pos
+        let room: i64 = if buf.len < left then buf.len else left
+        for i in 0..room
+            buf[i] = self.input.get(self.pos + i)
+        self.pos += room
+        Ok(room)
+
+    fn write_all(self: @&RecordingStream, data: [u8]) -> Result<(), StreamError>
+        self.written.push_span(data)
+        Ok(())
+
+[[test_helper]]
+fn recording_from(input: Vec<u8>) -> Client<RecordingStream>
+    client_new(RecordingStream { input: input, pos: 0, written: vec_new<u8>() })
+
+[[test]]
+fn test_exchange_sends_a_post_body_with_its_length() -> i32
+    let input = bytes_of("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+    var client: Client<RecordingStream> = recording_from(input)
+    let url = url_of("http://127.0.0.1/echo")
+    let opts = default_opts()
+    let payload: [u8] = "a=1"
+    let wire = Wire {
+        method: Method.Post, body: payload, has_body: true,
+        range: None, if_range: None,
+    }
+    match exchange(@&client, @url, wire, @opts)
+        Ok(result) =>
+            match result
+                Exchange.Reply { status, head, body } =>
+                    assert status == 200, "status"
+                    assert body.as_view().eq("ok"), "the reply body"
+                _ =>
+                    assert false, "a 200 is a reply"
+                    pass
+        Err(_) =>
+            assert false, "the POST exchange succeeds"
+            pass
+    let sent: StrView = client.stream().written.as_view()
+    assert sent.contains("POST /echo HTTP/1.1"), "the method and target"
+    assert sent.contains("Content-Length: 3"), "the body is length framed"
+    assert sent.contains("Content-Type: application/x-www-form-urlencoded"), "the default type"
+    assert sent.contains("\r\n\r\na=1"), "the body follows the head"
+    0
+
+[[test]]
+fn test_exchange_sends_range_and_if_range() -> i32
+    let input = bytes_of(
+        "HTTP/1.1 206 Partial\r\nContent-Range: bytes 10-14/20\r\nContent-Length: 5\r\n\r\nhello"
+    )
+    var client: Client<RecordingStream> = recording_from(input)
+    let url = url_of("http://127.0.0.1/data")
+    let opts = default_opts()
+    let wire = Wire {
+        method: Method.Get, body: "", has_body: false,
+        range: Some(RangeSpec.From(10)),
+        if_range: Some("Sun, 06 Nov 1994 08:49:37 GMT"),
+    }
+    match exchange(@&client, @url, wire, @opts)
+        Ok(result) =>
+            match result
+                Exchange.Reply { status, head, body } =>
+                    assert status == 206, "status"
+                    assert body.as_view().eq("hello"), "the named bytes"
+                _ =>
+                    assert false, "a 206 is a reply"
+                    pass
+        Err(_) =>
+            assert false, "the 206 exchange succeeds"
+            pass
+    let sent: StrView = client.stream().written.as_view()
+    assert sent.contains("Range: bytes=10-"), "the Range field"
+    assert sent.contains("If-Range: Sun, 06 Nov 1994 08:49:37 GMT"), "the If-Range field"
+    0
+
+[[test]]
+fn test_exchange_refuses_a_content_range_past_the_request() -> i32
+    let input = bytes_of(
+        "HTTP/1.1 206 Partial\r\nContent-Range: bytes 11-15/20\r\nContent-Length: 5\r\n\r\nhello"
+    )
+    var client: Client<RecordingStream> = recording_from(input)
+    let url = url_of("http://127.0.0.1/data")
+    let opts = default_opts()
+    let wire = Wire {
+        method: Method.Get, body: "", has_body: false,
+        range: Some(RangeSpec.From(10)), if_range: None,
+    }
+    match exchange(@&client, @url, wire, @opts)
+        Err(why) =>
+            match why
+                FetchError.BadContentRange(_) => pass
+                _ =>
+                    assert false, "a mismatched Content-Range is a protocol error"
+                    pass
+        Ok(_) =>
+            assert false, "the wrong Content-Range is refused"
+            pass
+    0
+
+[[test]]
+fn test_exchange_refuses_a_content_range_of_the_wrong_length() -> i32
+    let input = bytes_of(
+        "HTTP/1.1 206 Partial\r\nContent-Range: bytes 10-15/20\r\nContent-Length: 5\r\n\r\nhello"
+    )
+    var client: Client<RecordingStream> = recording_from(input)
+    let url = url_of("http://127.0.0.1/data")
+    let opts = default_opts()
+    let wire = Wire {
+        method: Method.Get, body: "", has_body: false,
+        range: Some(RangeSpec.From(10)), if_range: None,
+    }
+    match exchange(@&client, @url, wire, @opts)
+        Err(why) =>
+            match why
+                FetchError.BadContentRange(_) => pass
+                _ =>
+                    assert false, "a Content-Range naming more bytes is refused"
+                    pass
+        Ok(_) =>
+            assert false, "the short body is refused"
+            pass
+    0
+
+[[test]]
+fn test_exchange_maps_416_to_its_own_error() -> i32
+    var input: Vec<u8> = vec_new<u8>()
+    input.push_view("HTTP/1.1 416 Range Not Satisfiable\r\n")
+    input.push_view("Content-Range: bytes */20\r\nContent-Length: 0\r\n\r\n")
+    var client: Client<RecordingStream> = recording_from(input)
+    let url = url_of("http://127.0.0.1/data")
+    let opts = default_opts()
+    let wire = Wire {
+        method: Method.Get, body: "", has_body: false,
+        range: Some(RangeSpec.From(20)), if_range: None,
+    }
+    match exchange(@&client, @url, wire, @opts)
+        Err(why) =>
+            match why
+                FetchError.RangeNotSatisfiable => pass
+                _ =>
+                    assert false, "416 is not a generic protocol error"
+                    pass
+        Ok(_) =>
+            assert false, "416 fails the exchange"
             pass
     0

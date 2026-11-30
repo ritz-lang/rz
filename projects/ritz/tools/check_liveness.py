@@ -79,9 +79,6 @@ RITZLIB_ALLOWLIST = {
                  "land with those tasks",
     "pager.ritz": "the pager for Deckard's log/diff (AGAST #5248); its first "
                   "production importer lands with Deckard",
-    "fs/walk.ritz": "the sorted recursive directory walk (AGAST #5241) for "
-                    "Deckard's status/add, rz's source walk and Buddhafinger's "
-                    "file picker; its first production importer lands with Deckard",
     "shlex.ritz": "POSIX shell word splitting and quoting for Deckard's "
                   "core.editor/core.pager and `!`-alias command lines, and "
                   "Rythoz's shlex (AGAST #5244, epic #5181); its first "
@@ -98,8 +95,6 @@ RITZLIB_ALLOWLIST = {
     "rand.ritz": "seedable PRNGs for Rythoz's random module, z8's Math.random "
                  "and the fuzzer (AGAST #5237); their first importers land with "
                  "those tasks",
-    "datetime.ritz": "civil-time conversion for Deckard and grab (epic #5188); "
-                     "its first production importers land with them",
     "math/exp.ritz": "the f64 exp/log API; its first production importer "
                      "lands with the interpreters",
     "math/pow.ritz": "the f64 x^y API; its first production importer "

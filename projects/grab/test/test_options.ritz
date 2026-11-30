@@ -6,11 +6,16 @@
 import ritzlib.gvec { vec_new }
 import ritzlib.option { Option }
 import ritzlib.span { Span, span_from_ptr }
+import ritzlib.string { string_new }
 import ritzlib.strview { StrView }
 
+import http.message { Method }
+
 import lib.options {
-    DEFAULT_MAX_REDIRECTS, Header, Options, Output, UsageError, parse,
+    DEFAULT_MAX_REDIRECTS, BodyKind, ContinueAt, Header, Options, Output,
+    UsageError, parse,
 }
+import lib.protocol { RangeSpec }
 
 [[test_helper]]
 fn ok(args: Span<StrView>) -> Options
@@ -23,6 +28,8 @@ fn ok(args: Span<StrView>) -> Options
                 headers: vec_new<Header>(), head: false, silent: false,
                 verbose: false, compressed: false, fail_on_status: false,
                 max_time_ms: None, max_redirects: DEFAULT_MAX_REDIRECTS,
+                method: None, body: string_new(), body_kind: BodyKind.None,
+                upload: None, continue_at: None, range: None,
             }
 
 [[test_helper]]
@@ -245,4 +252,226 @@ fn test_options_double_dash_takes_a_dash_url() -> i32
     let argv: [2]StrView = ["--", "-weird"]
     let opts = ok(span_from_ptr<StrView>(@argv[0], 2))
     assert opts.url.eq("-weird"), "a URL may start with a dash after --"
+    0
+
+# ============================================================================
+# Methods, bodies, resume and ranges
+# ============================================================================
+
+[[test]]
+fn test_options_request_method_overrides_the_default() -> i32
+    let argv: [3]StrView = ["-X", "PUT", "http://127.0.0.1/"]
+    let opts = ok(span_from_ptr<StrView>(@argv[0], 3))
+    match opts.method
+        Some(_) => pass
+        None =>
+            assert false, "-X is recorded"
+            pass
+    let sent: Method = opts.request_method()
+    let put: Method = Method.Put
+    assert sent.code() == put.code(), "the request uses it"
+    0
+
+[[test]]
+fn test_options_method_equals_form_is_case_insensitive() -> i32
+    let argv: [2]StrView = ["--request=patch", "http://127.0.0.1/"]
+    let opts = ok(span_from_ptr<StrView>(@argv[0], 2))
+    let sent: Method = opts.request_method()
+    let patch: Method = Method.Patch
+    assert sent.code() == patch.code(), "case-insensitive"
+    0
+
+[[test]]
+fn test_options_unknown_method_is_refused() -> i32
+    let argv: [3]StrView = ["-X", "FLY", "http://127.0.0.1/"]
+    match refused(span_from_ptr<StrView>(@argv[0], 3))
+        BadMethod(text) =>
+            assert text.eq("FLY"), "the method is named"
+            pass
+        _ =>
+            assert false, "an unknown method is refused"
+            pass
+    0
+
+[[test]]
+fn test_options_data_parts_join_with_ampersand() -> i32
+    let argv: [5]StrView = ["--data", "a=1", "--data", "b=2", "http://127.0.0.1/"]
+    let opts = ok(span_from_ptr<StrView>(@argv[0], 5))
+    assert opts.body.eq("a=1&b=2"), "the parts are joined"
+    let sent: Method = opts.request_method()
+    let post: Method = Method.Post
+    assert sent.code() == post.code(), "--data implies POST"
+    match opts.body_kind
+        BodyKind.Form => pass
+        _ =>
+            assert false, "--data is form encoded"
+            pass
+    0
+
+[[test]]
+fn test_options_data_binary_keeps_the_bytes() -> i32
+    let argv: [3]StrView = ["--data-binary", "line1\nline2", "http://127.0.0.1/"]
+    let opts = ok(span_from_ptr<StrView>(@argv[0], 3))
+    assert opts.body.eq("line1\nline2"), "binary data is untouched"
+    0
+
+[[test]]
+fn test_options_data_urlencode_encodes_only_the_value() -> i32
+    let argv: [3]StrView = ["--data-urlencode", "a=b c&d", "http://127.0.0.1/"]
+    let opts = ok(span_from_ptr<StrView>(@argv[0], 3))
+    assert opts.body.eq("a=b%20c%26d"), "the name is kept, the value encoded"
+    0
+
+[[test]]
+fn test_options_json_sets_the_kind() -> i32
+    let argv: [3]StrView = ["--json", "{\"a\":1}", "http://127.0.0.1/"]
+    let opts = ok(span_from_ptr<StrView>(@argv[0], 3))
+    assert opts.body.eq("{\"a\":1}"), "the JSON text"
+    match opts.body_kind
+        BodyKind.Json => pass
+        _ =>
+            assert false, "--json marks the body"
+            pass
+    0
+
+[[test]]
+fn test_options_upload_is_put_and_reads_a_file() -> i32
+    let argv: [3]StrView = ["-T", "payload.bin", "http://127.0.0.1/"]
+    let opts = ok(span_from_ptr<StrView>(@argv[0], 3))
+    match opts.upload
+        Some(path) =>
+            assert path.eq("payload.bin"), "the upload path"
+            pass
+        None =>
+            assert false, "-T is recorded"
+            pass
+    let sent: Method = opts.request_method()
+    let put: Method = Method.Put
+    assert sent.code() == put.code(), "-T implies PUT"
+    assert opts.has_body(), "an upload is a body"
+    0
+
+[[test]]
+fn test_options_upload_refuses_stdin() -> i32
+    let argv: [3]StrView = ["-T", "-", "http://127.0.0.1/"]
+    match refused(span_from_ptr<StrView>(@argv[0], 3))
+        BadUpload(_) => pass
+        _ =>
+            assert false, "-T - is not supported yet"
+            pass
+    0
+
+[[test]]
+fn test_options_upload_with_data_conflicts() -> i32
+    let argv: [5]StrView = ["-T", "f", "--data", "x", "http://127.0.0.1/"]
+    match refused(span_from_ptr<StrView>(@argv[0], 5))
+        BodyConflict => pass
+        _ =>
+            assert false, "one body, not two"
+            pass
+    0
+
+[[test]]
+fn test_options_continue_at_auto_needs_a_file() -> i32
+    let alone: [3]StrView = ["-C", "-", "http://127.0.0.1/"]
+    match refused(span_from_ptr<StrView>(@alone[0], 3))
+        ContinueNeedsFile => pass
+        _ =>
+            assert false, "-C without -o has no file"
+            pass
+    let with_output: [5]StrView = ["-C", "-", "-o", "out", "http://127.0.0.1/"]
+    let opts = ok(span_from_ptr<StrView>(@with_output[0], 5))
+    match opts.continue_at
+        Some(at) =>
+            match at
+                ContinueAt.Auto => pass
+                _ =>
+                    assert false, "-C - is automatic"
+                    pass
+        None =>
+            assert false, "-C is recorded"
+            pass
+    0
+
+[[test]]
+fn test_options_continue_at_offset() -> i32
+    let argv: [5]StrView = ["-C", "100", "-o", "out", "http://127.0.0.1/"]
+    let opts = ok(span_from_ptr<StrView>(@argv[0], 5))
+    match opts.continue_at
+        Some(at) =>
+            match at
+                ContinueAt.Offset(offset) =>
+                    assert offset == 100, "the explicit offset"
+                _ =>
+                    assert false, "-C 100 is an offset"
+                    pass
+        None =>
+            assert false, "-C is recorded"
+            pass
+    0
+
+[[test]]
+fn test_options_continue_with_range_conflicts() -> i32
+    let argv: [7]StrView = ["-C", "-", "--range", "0-9", "-o", "out", "http://127.0.0.1/"]
+    match refused(span_from_ptr<StrView>(@argv[0], 7))
+        RangeConflict => pass
+        _ =>
+            assert false, "-C and --range conflict"
+            pass
+    0
+
+[[test]]
+fn test_options_range_forms() -> i32
+    let closed: [3]StrView = ["--range", "0-99", "http://127.0.0.1/"]
+    let opts = ok(span_from_ptr<StrView>(@closed[0], 3))
+    match opts.range
+        Some(spec) =>
+            match spec
+                RangeSpec.FromTo(start, end) =>
+                    assert start == 0, "start"
+                    assert end == 99, "end"
+                _ =>
+                    assert false, "0-99 is a closed range"
+                    pass
+        None =>
+            assert false, "--range is recorded"
+            pass
+
+    let open: [3]StrView = ["--range", "100-", "http://127.0.0.1/"]
+    let o2 = ok(span_from_ptr<StrView>(@open[0], 3))
+    match o2.range
+        Some(spec) =>
+            match spec
+                RangeSpec.From(first) =>
+                    assert first == 100, "the first byte"
+                _ =>
+                    assert false, "100- is open ended"
+                    pass
+        None =>
+            assert false, "--range is recorded"
+            pass
+
+    let suffixed: [3]StrView = ["--range", "-500", "http://127.0.0.1/"]
+    let o3 = ok(span_from_ptr<StrView>(@suffixed[0], 3))
+    match o3.range
+        Some(spec) =>
+            match spec
+                RangeSpec.Suffix(length) =>
+                    assert length == 500, "the suffix length"
+                _ =>
+                    assert false, "-500 is a suffix"
+                    pass
+        None =>
+            assert false, "--range is recorded"
+            pass
+    0
+
+[[test]]
+fn test_options_bad_range_is_refused() -> i32
+    let argv: [3]StrView = ["--range", "abc", "http://127.0.0.1/"]
+    match refused(span_from_ptr<StrView>(@argv[0], 3))
+        BadRange(_) => pass
+        _ =>
+            assert false, "a malformed range is refused"
+            pass
     0
