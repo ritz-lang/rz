@@ -1,33 +1,123 @@
-# ping: one ICMP echo through the ring-2 network service (AGAST #4751)
+# ping: an ICMP echo every second through the ring-2 network service
+# (AGAST #4751, #5087)
 #
 # harland docs/RING2_NET.md "Ring-3 tools": NetAttach, ShmMap and NetAddr
-# (net_attach), then one libnet net_ping. Prints the echoed payload, or
-# ends on the errno net_ping answers: Errno.Io once PING_DEADLINE_MS has
-# passed with no reply. No count and no interval. With no network service
-# NetAttach answers Errno.NoDev and ping exits 19 before publishing.
+# (net_attach) once, then one libnet net_ping per probe. `ping [-c N]
+# <address>` sends one probe a second until N have gone; with no -c it runs
+# until Ctrl-C, which the console delivers to the foreground tool
+# (tty/console.ritz, TTY_FG_CHILDREN from rzsh) as status 130. With no
+# network service NetAttach answers Errno.NoDev and ping exits 19 before
+# publishing.
+#
+# A reply prints `N bytes from A: icmp_seq=S time=T ms`, a probe with no
+# reply by its deadline prints `no reply for icmp_seq=S`, and -c N ends with
+# the transmitted/received/loss line and the rtt min/avg/max line. Exit 0 if
+# any reply arrived, 1 if none did; an attach failure exits its errno.
+#
+# Each probe is its own APP_PING, and libnet's request id and netd's fresh
+# ICMP identifier per echo match a reply to its own probe (net_abi,
+# netsvc.ritz ping_answers), so a late reply to probe S-1 is dropped rather
+# than taken for S's. The sequence ping prints is its own probe ordinal; the
+# wire echo's ICMP sequence is netd's fixed PING_SEQ.
+#
+# Time is CLOCK_MONOTONIC (ritzlib.timer), not a count of poll rounds: a
+# probe's deadline and its round trip both come from that clock, and ping
+# parks in ShmWait (net_attach wait_data) between replies instead of
+# yielding in a busy loop. The command line and the summary arithmetic are
+# ping_cli.ritz, host-tested in test/test_ping_cli.ritz.
 
 import ritzlib.span { Span, span_from_strview }
 import ritzlib.strview { StrView }
-import libnet.client { NetExchange, PingResult }
+import ritzlib.timer { now_nanos, NANOS_PER_MILLI, NANOS_PER_MICRO }
+import ritzlib.time { sleep_ms }
+import ritzlib.option
+import libnet.client { NetExchange, PingResult, ERRNO_INVAL }
 import libnet.ring { AppBytes, app_req_ring, app_ev_ring }
-import net_attach { wake_service, Ipv4, net_attach, parse_addr, wait_round, usage_error, PING_ROUNDS_PER_MS }
-import net_tool { fail, print_received }
+import net_addr { Ipv4 }
+import net_attach { wake_service, net_attach, wait_data, usage_error }
+import net_tool { fail, print_ping_reply, print_ping_summary, print_ping_timeout }
+import ping_cli { PingCommand, PingOptions, USAGE, parse_command, stats_new, PingStats }
+
+# libnet's PING_DEADLINE_MS: no reply this many ms after a probe is
+# published means it got none.
+const PROBE_DEADLINE_MS: i64 = 1000
+# One probe a second, counted from the probe's start.
+const PROBE_INTERVAL_NS: i64 = 1000 * NANOS_PER_MILLI
+# netd keeps one APP_PING per attachment and answers a second one
+# Errno.Inval. Its deadline starts after ours (it starts when netd
+# publishes the echo, not when the app does), and its expiry is noticed on
+# the service's 100 Hz tick, so a new probe can arrive before netd is Idle
+# again. ping waits this long and republishes; BUSY_LIMIT_NS bounds the
+# wait so a wedged service ends as a lost probe, not a hang.
+const BUSY_GRACE_MS: u64 = 10
+const BUSY_LIMIT_NS: i64 = 2000 * NANOS_PER_MILLI
+
+# One reply worth printing: who answered, how many payload bytes came back
+# and how long the round trip took.
+struct ProbeAnswer
+    addr: [4]u8
+    length: u32
+    rtt_us: u64
 
 # The attachment: a global, since NetExchange is over 1 MiB (libnet's
 # NetExchange.init comment).
 var g_exchange: NetExchange
 
+# One probe: publish one APP_PING, then park in ShmWait until its reply or
+# its deadline. Some(answer) for a reply, None for no reply by the
+# deadline. An Errno.Inval from netd (it still holds the previous probe)
+# republishes this probe after BUSY_GRACE_MS; the probe's clock restarts
+# with each publish.
+fn probe(host: Ipv4, payload: StrView, exchange: u64) -> Option<ProbeAnswer>
+    var reply: AppBytes = [0; 2048]      # APP_SLOT, written out as libnet does
+    let busy_since: i64 = now_nanos()
+    loop
+        let sent_ns: i64 = now_nanos()
+        var decided: bool = false
+        var answer: Option<ProbeAnswer> = None
+        loop
+            let now_ms: u64 = ((now_nanos() - sent_ns) / NANOS_PER_MILLI) as u64
+            let r = g_exchange.net_ping(host.octets, span_from_strview(payload), now_ms, @&reply)
+            wake_service(exchange, g_exchange.take_published())
+            match r
+                PingResult.Reply(d) =>
+                    answer = Some(ProbeAnswer {
+                        addr: d.addr,
+                        length: d.length,
+                        rtt_us: ((now_nanos() - sent_ns) / NANOS_PER_MICRO) as u64
+                    })
+                    decided = true
+                    break
+                PingResult.Err(e) =>
+                    if e == ERRNO_INVAL
+                        break                # republish; netd was not Idle yet
+                    decided = true           # deadline passed, or the service is gone
+                    break
+                PingResult.Pending =>
+                    let elapsed: i64 = now_nanos() - sent_ns
+                    let deadline_ns: i64 = PROBE_DEADLINE_MS * NANOS_PER_MILLI
+                    if elapsed < deadline_ns
+                        var remaining_ms: i64 = (deadline_ns - elapsed) / NANOS_PER_MILLI
+                        if remaining_ms < 1
+                            remaining_ms = 1
+                        wait_data(exchange, remaining_ms as u64)
+                    else
+                        # The next net_ping call sees now past the deadline
+                        # and answers Err, which clears the outstanding probe.
+                        wait_data(exchange, 1)
+        if decided
+            return answer
+        if now_nanos() - busy_since > BUSY_LIMIT_NS
+            return None
+        wait_data(exchange, BUSY_GRACE_MS)
+
 pub fn main(args: Span<StrView>) -> i32
-    let usage: StrView = "Usage: ping <address>\n"
-    if args.len != 2
-        return usage_error(usage)
-    let host: StrView = args.get(1)
-    if host.eq("--help") or host.eq("-h")
-        print("{usage}")
-        return 0
-    let addr: Ipv4 = match parse_addr(host)
-        Some(a) => a
-        None => return usage_error(usage)
+    let opts: PingOptions = match parse_command(args)
+        PingCommand.Help =>
+            print("{USAGE}")
+            return 0
+        PingCommand.Usage => return usage_error(USAGE)
+        PingCommand.Run(o) => o
 
     var exchange: u64 = 0
     match net_attach()
@@ -37,16 +127,30 @@ pub fn main(args: Span<StrView>) -> i32
         Err(e) => return fail("ping", e.call, e.errno)
 
     let payload: StrView = "ritz ping"
-    var reply: AppBytes = [0; 2048]       # APP_SLOT, written out as libnet does
-    var rounds: u64 = 0
+    var stats: PingStats = stats_new()
+    var seq: u64 = 1
     loop
-        let r = g_exchange.net_ping(addr.octets, span_from_strview(payload), rounds / PING_ROUNDS_PER_MS, @&reply)
-        wake_service(exchange, g_exchange.take_published())
-        match r
-            PingResult.Reply(d) =>
-                print_received("reply from ", d.addr, None, @reply, d.length)
-                return 0
-            PingResult.Err(e) => return fail("ping", "net_ping", e)
-            PingResult.Pending =>
-                wait_round()
-                rounds += 1
+        let started: i64 = now_nanos()
+        match probe(opts.host, payload, exchange)
+            Some(answer) =>
+                stats.record_reply(answer.rtt_us)
+                print_ping_reply(answer.addr, answer.length, seq, answer.rtt_us)
+            None =>
+                stats.record_timeout()
+                print_ping_timeout(seq)
+        if opts.count != 0 and stats.transmitted() >= opts.count
+            break
+        # One probe a second, counted from this probe's start: a reply
+        # returns before the interval, a lost probe at its deadline.
+        let elapsed: i64 = now_nanos() - started
+        if elapsed < PROBE_INTERVAL_NS
+            sleep_ms((PROBE_INTERVAL_NS - elapsed) / NANOS_PER_MILLI)
+        seq += 1
+
+    print_ping_summary(
+        stats.transmitted(), stats.received_count(), stats.loss_percent(),
+        stats.min_rtt_us(), stats.avg_rtt_us(), stats.max_rtt_us()
+    )
+    if stats.received_count() > 0
+        return 0
+    1

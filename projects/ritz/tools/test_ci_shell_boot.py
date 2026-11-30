@@ -180,7 +180,7 @@ REPLIES = {
     "ls": "cat   init  rzsh\n",
     "ls -1": "cat\ninit\nrzsh\n",
     "cat /etc/motd": "Welcome to Harland!\n",
-    "ping --help": "Usage: ping <address>\n",
+    "ping --help": "Usage: ping [-c N] <address>\n",
     "ping 1.1.1.1": "ping: NetAttach: Errno.NoDev (no network service) (-19)\n",
     "ls -1 /shell-fs-test": "child\n",
     "ls etc": "hostname  motd\n",

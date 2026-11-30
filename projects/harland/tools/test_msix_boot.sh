@@ -150,7 +150,8 @@
 # budget, and these tools need a live netd). Its NIC also forwards host UDP
 # 127.0.0.1:P to the guest's P (hostfwd=udp), P claimed by
 # tools/shell_session.py --net auto (AGAST #5013), which drives rzsh over
-# its serial port: `ping 10.0.2.2` prints one reply;
+# its serial port: `ping -c 3 10.0.2.2` prints three replies and the
+# 3-sent/3-received/0%-loss summary;
 # `udp-send 10.0.2.2 <port> hello` reaches a host listener; `udp-recv P`
 # prints a datagram the host sends through the hostfwd; with `udp-recv P &`
 # holding the port, a second bind exits 17 with Errno.Exist; and six more

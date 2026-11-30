@@ -38,7 +38,9 @@ and runs /bin/netd. This script claims PORT and puts it in place of each
 @PORT@, held until the session ends (claim_fwd_port, AGAST #5013). Slirp's
 gateway 10.0.2.2 is the host:
 
-  ping 10.0.2.2               prints one reply and exits 0;
+  ping -c 3 10.0.2.2          prints three replies, the 3-sent/3-received/
+                              0%-loss line and the rtt min/avg/max line,
+                              and exits 0;
   udp-send 10.0.2.2 L hello   exits 0 and a host listener on L gets `hello`;
   udp-recv PORT               prints a datagram the host sends through
                               the hostfwd, with its peer port, and exits 0;
@@ -81,7 +83,9 @@ FATAL = re.compile(rb"KERNEL PANIC|!!! EXCEPTION !!!|EXCEPTION:")
 NETD_CONFIGURED = b"[netd] configured "
 # What the ring-3 net tools print (indium user/ping.ritz, udp_recv.ritz,
 # net_tool.ritz fail()).
-PING_REPLY = "reply from 10.0.2.2: 9 bytes: ritz ping"
+PING_REPLY_RE = re.compile(r"^9 bytes from 10\.0\.2\.2: icmp_seq=[1-3] time=\d+\.\d{3} ms$")
+PING_LOSS = "3 packets transmitted, 3 received, 0% packet loss"
+PING_RTT_RE = re.compile(r"^rtt min/avg/max = \d+\.\d{3}/\d+\.\d{3}/\d+\.\d{3} ms$")
 EXIST_LINE = b"udp-recv: net_bind: Errno.Exist (port in use) (-17)"
 # Udp-recv's report, from the host sender's port with `payload`.
 def _from_line(port: int, payload: bytes) -> bytes:
@@ -169,7 +173,7 @@ SESSION = [
      lambda ls: "Welcome to Harland!" in ls
      and not any(line.startswith(("[spawn]", "[spawn_args]")) for line in ls)),
     ("ping --help", "prints usage",
-     lambda ls: [line for line in ls if line] == ["Usage: ping <address>"]),
+     lambda ls: [line for line in ls if line] == ["Usage: ping [-c N] <address>"]),
     # No network service runs in this boot, so ping's first call (NetAttach)
     # answers NoDev (#4751).
     ("ping 1.1.1.1", "reports NetAttach NoDev with no network service",
@@ -471,10 +475,16 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
     # The rest of netd's line, and any prompt redraw, before the first command.
     con.drain(1.0)
 
-    con.type_line("ping 10.0.2.2 ; echo $?")
+    con.type_line("ping -c 3 10.0.2.2 ; echo $?")
     out = con.expect(PROMPT, timeout)
-    fails += _ok(out is not None and _listing(_lines(out[: -len(PROMPT)])) == [PING_REPLY, "0"],
-                 f"`ping 10.0.2.2`: one echo through netd prints `{PING_REPLY}` and exits 0", out)
+    pinged = _listing(_lines(out[: -len(PROMPT)])) if out is not None else []
+    fails += _ok(out is not None
+                 and sum(1 for line in pinged if PING_REPLY_RE.match(line)) == 3
+                 and PING_LOSS in pinged
+                 and any(PING_RTT_RE.match(line) for line in pinged)
+                 and pinged[-1:] == ["0"],
+                 "`ping -c 3 10.0.2.2`: three echoes through netd, the "
+                 "3/3/0%-loss and rtt lines, and exit 0", out)
 
     con.type_line(f"udp-send 10.0.2.2 {host.listen_port} hello ; echo $?")
     out = con.expect(PROMPT, timeout)

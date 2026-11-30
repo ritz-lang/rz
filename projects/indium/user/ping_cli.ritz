@@ -1,0 +1,113 @@
+# ping's command line and reply statistics (AGAST #5087)
+#
+# Apart from the network tool so both are host-testable: test/test_ping_cli
+# calls parse_command and PingStats with no kernel, no netd and no
+# NetAttach. ping.ritz keeps the exchange, the probes and the printing.
+#
+# The command line is `ping [-c N] <address>`, args[0] the program name
+# (indium's tools receive main's Span<StrView> with it). With no -c, count
+# is 0 and ping runs until Ctrl-C: Harland's console delivers Ctrl-C to the
+# foreground process (tty/console.ritz, TTY_FG_CHILDREN from rzsh), which
+# ends the tool with status 130 and no summary. -c N sends exactly N probes.
+#
+# PingStats holds the whole run, in microseconds: the transmitted and
+# received counts (a probe that got no reply by its deadline is sent but
+# not received), the loss as a whole percent (real ping's integer line), and
+# min/avg/max over the replies. min/avg/max are 0 while nothing has
+# replied, so the summary prints without a special case.
+
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+import ritzlib.option
+import net_addr { Ipv4, parse_addr }
+
+pub const USAGE: StrView = "Usage: ping [-c N] <address>\n"
+
+# One parsed command line: the peer and the probe count (0: until Ctrl-C).
+pub struct PingOptions
+    host: Ipv4
+    count: u64
+
+# What the command line asked for. Help and Usage both end main early;
+# only Run attaches to the network service.
+pub enum PingCommand
+    Run(PingOptions)
+    Help
+    Usage
+
+# `ping [-c N] <address>`, with args[0] the program name. `-c` comes first
+# and needs its value; anything else is Usage. A count must be at least 1
+# (-c 0 would say "send none", and standard ping rejects it too).
+pub fn parse_command(args: Span<StrView>) -> PingCommand
+    if args.len == 2
+        let only: StrView = args.get(1)
+        if only.eq("--help") or only.eq("-h")
+            return PingCommand.Help
+    var i: i64 = 1
+    var count: u64 = 0
+    if i < args.len and args.get(i).eq("-c")
+        if i + 1 >= args.len
+            return PingCommand.Usage
+        let n: i64 = match args.get(i + 1).parse_i64()
+            Some(v) => v
+            None => return PingCommand.Usage
+        if n < 1
+            return PingCommand.Usage
+        count = n as u64
+        i += 2
+    if i + 1 != args.len
+        return PingCommand.Usage
+    let host: Ipv4 = match parse_addr(args.get(i))
+        Some(a) => a
+        None => return PingCommand.Usage
+    PingCommand.Run(PingOptions { host: host, count: count })
+
+# One run's counts and round trips, in microseconds.
+pub struct PingStats
+    sent: u64
+    received: u64
+    min_us: u64
+    max_us: u64
+    total_us: u64
+
+pub fn stats_new() -> PingStats
+    PingStats { sent: 0, received: 0, min_us: 0, max_us: 0, total_us: 0 }
+
+impl PingStats
+    # Count a probe whose reply took `rtt_us`.
+    pub fn record_reply(self: @&PingStats, rtt_us: u64)
+        self.sent += 1
+        self.received += 1
+        self.total_us += rtt_us
+        if self.received == 1 or rtt_us < self.min_us
+            self.min_us = rtt_us
+        if rtt_us > self.max_us
+            self.max_us = rtt_us
+
+    # Count a probe that got no reply by its deadline.
+    pub fn record_timeout(self: @&PingStats)
+        self.sent += 1
+
+    pub fn transmitted(self: @PingStats) -> u64
+        self.sent
+
+    pub fn received_count(self: @PingStats) -> u64
+        self.received
+
+    # Whole percent lost, as ping prints it: one lost of three is 33.
+    pub fn loss_percent(self: @PingStats) -> u64
+        if self.sent == 0
+            return 0
+        (self.sent - self.received) * 100 / self.sent
+
+    pub fn min_rtt_us(self: @PingStats) -> u64
+        self.min_us
+
+    # The mean over the replies; 0 while none have come back.
+    pub fn avg_rtt_us(self: @PingStats) -> u64
+        if self.received == 0
+            return 0
+        self.total_us / self.received
+
+    pub fn max_rtt_us(self: @PingStats) -> u64
+        self.max_us

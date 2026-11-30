@@ -12,7 +12,8 @@ its own, LANGUAGE_SPEC.md "A print's value"). Two halves to the fix, each
 pinned here at source level; tools/test_msix_boot.sh is the runtime check:
 
 * a line is built whole in a ritzlib.fmt.line LineBuf and written by one
-  flush: indium's net tools (net_tool.ritz print_received, fail) and every
+  flush: indium's net tools (net_tool.ritz print_received,
+  print_ping_reply, print_ping_timeout, print_ping_summary, fail) and every
   interpolated line netd prints (netd's own lease line was split the same
   way: `[netd] configured 10.[init] hello_gfx completed`);
 * the kernel's console write puts a write the TX ring can hold on in one
@@ -43,17 +44,22 @@ def _fn_body(path: Path, name: str) -> str:
 
 
 def test_a_console_line_is_one_write_and_one_take():
-    # The tools: the received line and the error line go out in one write.
-    received = _fn_body(USER / "net_tool.ritz", "print_received")
-    assert "var line: LineBuf = stdout_line()" in received and received.count("line.flush()") == 1, received
-    assert not re.search(r"\bprint\(", received), "print_received writes in pieces"
+    # The tools: every stdout line and the error line go out in one write.
+    for name in ("print_received", "print_ping_reply", "print_ping_timeout",
+                 "print_ping_summary"):
+        body = _fn_body(USER / "net_tool.ritz", name)
+        assert "var line: LineBuf = stdout_line()" in body and body.count("line.flush()") == 1, body
+        assert not re.search(r"\bprint\(", body), f"{name} writes in pieces"
     fail = _fn_body(USER / "net_tool.ritz", "fail")
     assert "var line: LineBuf = stderr_line()" in fail and fail.count("line.flush()") == 1, fail
     assert not re.search(r"\beprint\(", fail), fail
-    for tool in ("udp_recv.ritz", "ping.ritz"):
-        src = (USER / tool).read_text()
-        assert "print_received(" in src, f"{tool} prints its line in pieces"
-        assert not re.search(r'\bprint\("(from|reply from) ', src), tool
+    udp_recv = (USER / "udp_recv.ritz").read_text()
+    assert "print_received(" in udp_recv, "udp-recv prints its line in pieces"
+    assert not re.search(r'\bprint\("(from|reply from) ', udp_recv), "udp_recv.ritz"
+    ping = (USER / "ping.ritz").read_text()
+    for name in ("print_ping_reply(", "print_ping_timeout(", "print_ping_summary("):
+        assert name in ping, f"ping.ritz prints its line in pieces (no {name})"
+    assert not re.search(r'\bprint\("(from|reply from) ', ping), "ping.ritz"
 
     # netd: no interpolated print (one with a `{`), which writes in pieces.
     netd = (PROJECTS / "harland" / "system" / "src" / "netd.ritz").read_text()

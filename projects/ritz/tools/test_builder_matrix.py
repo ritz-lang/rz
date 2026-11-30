@@ -202,8 +202,9 @@ def _pkg(root: Path, rel: str, *, test_file: bool = False, test_sh: bool = False
 
 @pytest.mark.unit
 def test_a_package_with_no_tests_is_build_only(tmp_path):
-    """indium, bench s2/s3: `rz test` says "No tests found", which the zero-
-    test guard rightly fails; such a package is built, not tested."""
+    """A package with no tests (the bench s2/s3): `rz test` says "No tests
+    found", which the zero-test guard rightly fails; such a package is built,
+    not tested."""
     _pkg(tmp_path / "projects", "lib")
     assert builder_matrix.has_tests(tmp_path / "projects" / "lib") is False
 
@@ -249,7 +250,7 @@ def test_every_eligible_package_would_still_map_to_a_real_path():
     got = builder_matrix.matrix_entries(only=tuple(builder_matrix.eligible_packages()))
     by_pkg = {e["package"]: e for e in got}
     assert "ritz" not in by_pkg
-    assert by_pkg["indium"]["build_only"] is True
+    assert by_pkg["indium"]["build_only"] is False  # test/test_ping_cli.ritz (#5087)
     assert by_pkg["rllvm"]["build_only"] is False  # test.sh, pytest in the image
     for e in got:
         assert (REPO_ROOT / e["path"] / "ritz.toml").is_file(), e

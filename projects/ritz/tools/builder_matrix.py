@@ -31,7 +31,8 @@ directory relative to projects/, so "buddhafinger", "ritz/ritzlib/tests").
 the package's workspace-relative `path` (a bench package's id is
 "../bench/...", which is not a path inside the container) and `build_only`,
 true for a package with no tests. `rz test` prints "No tests found" for such a
-package (indium, the bench regressions), and run_builder_package.sh's zero-test
+package (the bench regressions; indium was one until it gained
+test/test_ping_cli.ritz in AGAST #5087), and run_builder_package.sh's zero-test
 guard would fail it, so the job builds it and doesn't test it.
 """
 

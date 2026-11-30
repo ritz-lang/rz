@@ -98,7 +98,7 @@ sleep 30
 # udp-recv binds the hostfwd port and prints the first datagram it gets; a
 # background `udp-recv` holds the port until `wait`, and a second bind
 # meanwhile prints Errno.Exist and exits 17. Knobs, each one guest bug:
-# $FAKE_PING replaces ping's reply line, $FAKE_EXIST the second bind's
+# $FAKE_PING replaces ping's output, $FAKE_EXIST the second bind's
 # error line.
 NET_GUEST = r"""import os, re, socket, sys
 args = sys.argv[1:]
@@ -127,8 +127,17 @@ def run(cmd):
     # (output lines, status)
     global job
     argv = cmd.split()
-    if argv == ["ping", "10.0.2.2"]:
-        return [os.environ.get("FAKE_PING", "reply from 10.0.2.2: 9 bytes: ritz ping")], 0
+    if argv == ["ping", "-c", "3", "10.0.2.2"]:
+        fake = os.environ.get("FAKE_PING")
+        if fake:
+            return [fake], 0
+        return [
+            "9 bytes from 10.0.2.2: icmp_seq=1 time=0.512 ms",
+            "9 bytes from 10.0.2.2: icmp_seq=2 time=0.613 ms",
+            "9 bytes from 10.0.2.2: icmp_seq=3 time=0.714 ms",
+            "3 packets transmitted, 3 received, 0% packet loss",
+            "rtt min/avg/max = 0.512/0.613/0.714 ms",
+        ], 0
     if argv[:2] == ["udp-send", "10.0.2.2"]:
         u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         u.sendto(argv[3].encode(), ("127.0.0.1", int(argv[2])))
@@ -568,7 +577,7 @@ def test_all_checks_pass_and_the_serial_log_is_kept(tree):
     assert "PASS: virtio-net delivered 8 interrupts on its vector" in r.stdout
     assert "interrupts: 8" in (keep / "msix.log").read_text()
     assert "[vtd] translation on" in (keep / "msix-vtd.log").read_text()
-    assert "reply from 10.0.2.2" in (keep / "msix-vtd-shell.log").read_text()
+    assert "9 bytes from 10.0.2.2: icmp_seq=1" in (keep / "msix-vtd-shell.log").read_text()
     assert "PASS: VT-d DMA translation is on" in r.stdout
 
 
@@ -1242,7 +1251,7 @@ def test_vtd_shell_net_session_passes(tree):
     r = _run(tree, PASSED, boots="vtd-shell")
     assert r.returncode == 0, r.stdout + r.stderr
     shell = r.stdout.split("===== msix boot (vtd-shell): ring-3 networking =====")[1].split("=====")[0]
-    assert "PASS: `ping 10.0.2.2`: one echo through netd" in shell
+    assert "PASS: `ping -c 3 10.0.2.2`" in shell
     assert "PASS: the host listener on" in shell and "got one datagram `hello`" in shell
     assert "a second bind of live port" in shell and "FAIL" not in shell
     assert shell.count("from a new process rebinds the port") == 6
@@ -1255,7 +1264,7 @@ def test_vtd_shell_net_session_passes(tree):
 @pytest.mark.parametrize(
     "env, want",
     [
-        ({"FAKE_PING": "ping: timeout"}, "FAIL: `ping 10.0.2.2`"),
+        ({"FAKE_PING": "ping: timeout"}, "FAIL: `ping -c 3 10.0.2.2`"),
         ({"FAKE_EXIST": "udp-recv: net_bind: Errno.Io (-5)"},
          "answered Errno.Exist"),
         ({"FAKE_SHELL_BANNER": SHELL_OK.replace("[net] seat -> netd pid 2\r\n", "")},
@@ -1322,7 +1331,7 @@ def test_e1000e_boot_passes(tree):
     # virtio-net's own lines are not asked of an e1000e
     assert "FAIL" not in e1k and "virtio-net is driven" not in e1k and "ACCESS_PLATFORM" not in e1k.split("-----")[-1]
     shell = r.stdout.split("===== msix boot (e1000e-shell): ring-3 networking =====")[1].split("===== msix boot (e1000e-msi)")[0]
-    assert "PASS: `ping 10.0.2.2`: one echo through netd" in shell
+    assert "PASS: `ping -c 3 10.0.2.2`" in shell
     assert shell.count("from a new process rebinds the port") == 6
     assert "PASS: e1000e-shell: netd's e1000e library drove the NIC" in shell
 
@@ -1433,7 +1442,7 @@ def test_e1000e_msi_boot_passes(tree):
         assert want in msi, want
     assert "FAIL" not in msi and "e1000e is in MSI-X mode" not in msi
     shell = r.stdout.split("===== msix boot (e1000e-msi-shell): ring-3 networking =====")[1]
-    assert "PASS: `ping 10.0.2.2`: one echo through netd" in shell
+    assert "PASS: `ping -c 3 10.0.2.2`" in shell
     assert "PASS: the e1000e's MSI-X stayed off" in shell and "FAIL" not in shell
 
 
