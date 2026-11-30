@@ -11,10 +11,11 @@
 # QEMU runs the translating machine of `make prism` / AGAST #5086 (q35, an
 # Intel IOMMU, the VirtIO NIC behind it, so netd starts) with `-display none
 # -serial none`: no COM1 is exactly what the target asks for, and the screen
-# is read back with QMP screendumps through tools/prism_frame.py. The first
-# boot is the target's configuration; with PRISM_COMPARE_SERIAL=1 (the
-# default) a second boot attaches `-serial file:...` and both print their
-# time-to-first-frame, so the cost of driving COM1 is measured, not guessed.
+# is read back with QMP screendumps through tools/prism_frame.py. A second
+# boot attaches `-serial file:...`: init_prism runs `/bin/rz --version` there,
+# so that transcript is the Prism image's rz check (AGAST #5126), and both
+# boots print their time-to-first-frame, so the cost of driving COM1 is
+# measured, not guessed.
 #
 # Usage: tools/test_prism_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
@@ -22,7 +23,6 @@
 #        KEEP_WORK=DIR   copy each boot's frame (prism-*.ppm) and decoded
 #                        screen (prism-*.txt) into DIR
 #        PRISM_INIT=NAME the ELF installed as /bin/init (default init_prism)
-#        PRISM_COMPARE_SERIAL=0 skip the with-serial measurement boot
 #        OVMF_CODE=F     OVMF firmware to use (default: search the usual paths)
 #
 # Exit: 0 = pass; 1 = no frame, a shell prompt on screen, an unexpected
@@ -37,7 +37,6 @@ PROJECTS_DIR="$(dirname "$INDIUM_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
 TIMEOUT="${BOOT_TIMEOUT:-300}"
 PRISM_INIT="${PRISM_INIT:-init_prism}"
-COMPARE_SERIAL="${PRISM_COMPARE_SERIAL:-1}"
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
@@ -75,6 +74,7 @@ cleanup() {
             cp "$WORK/$b/frame.ppm" "$KEEP_WORK/prism-$b.ppm" 2>/dev/null
             cp "$WORK/$b/screen.txt" "$KEEP_WORK/prism-$b.txt" 2>/dev/null
         done
+        cp "$WORK/serial.log" "$KEEP_WORK/prism-serial.log" 2>/dev/null
     fi
     rm -rf "$WORK"
 }
@@ -122,19 +122,25 @@ out_none="$(boot no-serial none)" || rc=1
 printf '%s\n' "$out_none"
 t_none="$(frame_time "$out_none")"
 
-t_file=""
-if [ "$COMPARE_SERIAL" = "1" ]; then
-    out_file="$(boot serial "file:$WORK/serial.log")" || rc=1
-    printf '%s\n' "$out_file"
-    t_file="$(frame_time "$out_file")"
+# Always the serial-file boot: init_prism's `/bin/rz --version` writes there,
+# and the version line is the Prism image's evidence that /bin/rz runs.
+out_file="$(boot serial "file:$WORK/serial.log")" || rc=1
+printf '%s\n' "$out_file"
+t_file="$(frame_time "$out_file")"
+
+if [ "$rc" -eq 0 ]; then
+    if [ ! -f "$WORK/serial.log" ] || ! grep -q 'rz 0\.1\.0' "$WORK/serial.log"; then
+        echo "FAIL: /bin/rz --version did not run in the Prism image: no 'rz 0.1.0' in the serial log" >&2
+        if [ -f "$WORK/serial.log" ]; then
+            sed 's/^/  serial: /' "$WORK/serial.log" >&2
+        fi
+        rc=1
+    fi
 fi
 
 if [ "$rc" -eq 0 ]; then
     echo "PASS: make prism boots to Prism's first frame, no shell, no serial console"
-    if [ -n "$t_file" ]; then
-        echo "Prism first frame: no serial ${t_none}s; serial file ${t_file}s"
-    else
-        echo "Prism first frame: no serial ${t_none}s"
-    fi
+    echo "PASS: /bin/rz --version ran in the Prism image (serial log)"
+    echo "Prism first frame: no serial ${t_none}s; serial file ${t_file}s"
 fi
 exit "$rc"

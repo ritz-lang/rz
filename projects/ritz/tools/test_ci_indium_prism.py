@@ -18,7 +18,9 @@ What the ticket asks for, and what these pin:
   * projects/indium/tools/test_prism_boot.sh boots the image headless and
     reads Prism's first frame back from QMP screendumps
     (projects/indium/tools/prism_frame.py): the demo's grey background and
-    white triangle, and no rzsh prompt.
+    white triangle, and no rzsh prompt. Its serial-file boot also carries
+    `/bin/rz --version`, which init_prism runs before Prism's first frame
+    (AGAST #5126): the log must contain `rz 0.1.0`.
   * the gate runs that boot, with a timeout, consuming the one OS build in
     out/<compiler>/<profile>/ (AGAST #5062) and uploading its screenshot.
 
@@ -172,6 +174,21 @@ def test_init_prism_starts_prism_and_never_rzsh():
 
 
 @pytest.mark.unit
+def test_init_prism_runs_bin_rz_version_before_starting_prism():
+    """AGAST #5126: the Prism image has no shell, so its init is the boot
+    path that runs /bin/rz. It runs before Prism's first frame: QEMU is
+    killed once that frame is seen, and the layer below (a COM1 file when
+    one is attached) is where the gate reads the line back."""
+    source = INIT.read_text()
+    assert '"--version"' in source, source
+    call_at = source.find("run_rz_version()")
+    demo_at = source.find('command("/bin/prism_demo"')
+    assert call_at != -1 and demo_at != -1, source
+    assert call_at < demo_at, "rz --version must finish before prism_demo starts"
+    assert "stay_alive" in source, source
+
+
+@pytest.mark.unit
 def _prism_pkg_entry() -> list[str]:
     """initramfs.pkgs' `prism` entry fields (`#` starts a comment)."""
     for line in (INDIUM / "initramfs.pkgs").read_text().splitlines():
@@ -207,6 +224,17 @@ def test_prism_boot_script_reads_the_first_frame_headless():
     assert IOMMU in text, text
     assert "mkinitramfs.py" in text and "harland/initramfs.tar" in text, text
     assert FRAME_TOOL.is_file()
+
+
+@pytest.mark.unit
+def test_prism_boot_script_requires_rz_version_in_the_serial_log():
+    """AGAST #5126: the serial-file boot is the Prism image's `/bin/rz
+    --version` check. It is evidence, not a timing option, so that boot
+    always runs and its transcript must carry the version line."""
+    text = BOOT_SCRIPT.read_text()
+    assert "file:$WORK/serial.log" in text, text
+    assert "rz 0.1.0" in text, text
+    assert "PRISM_COMPARE_SERIAL" not in text, text
 
 
 @pytest.mark.integration
