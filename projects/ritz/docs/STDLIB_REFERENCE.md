@@ -1322,7 +1322,10 @@ fns: `fmt_show_T(v, w)`, `fmt_show_T_with(v, w, spec)` and
 `fmt_debug_T(v, w)`. `String` also has the real `impl Display` and `impl
 Debug`. Debug quotes text and escapes `"`, `\`, `\n`, `\t`, `\r` and other
 bytes outside `' '`..`'~'` as `\xNN`; `Span<u8>` is `[1, 2, 255]`; integers
-and `bool` are as Display.
+and `bool` are as Display. `f64` has the two impls and `fmt_show_f64` /
+`fmt_debug_f64`, which print its shortest round-trip text (below); it has no
+`_with` form because no radix or zero padding applies to it, though a width
+still does.
 
 **Specs** (`ritzlib.fmt.spec`). `fmt_spec_parse(spec: StrView) -> FmtSpec`
 reads the v1 set: `x` `X` `b` `o`, a width before them with an optional
@@ -1330,6 +1333,46 @@ reads the v1 set: `x` `X` `b` `o`, a width before them with an optional
 `ok == false`, and the `_with` fns then write nothing and return -1. Under
 `x` `X` `b` `o` a negative signed value prints its two's complement at its own
 width (`-1 as i8` is `ff`). A width never truncates.
+
+### float
+
+**Module**: `ritzlib.float` (hosted)
+
+An f64 to and from decimal text, exactly (AGAST #5185). Parsing is correctly
+rounded: the digits are compared with the two neighbouring f64 values through
+a small bignum, never accumulated in f64 arithmetic, so `0.1`, the halfway
+cases and the subnormal edge land on the right bits. Formatting is the
+shortest decimal that reads back as the same value (Burger & Dybvig), handed
+to the caller as data so each syntax can lay it out its own way. Neither
+direction allocates, and neither uses `c"..."` or a status code.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `parse_f64` | `fn(s: StrView) -> Result<f64, ParseFloatError>` | An optional sign, then digits with an optional fraction and exponent, or `inf` / `infinity` / `nan` (case-insensitive). Nearest, ties to even. A magnitude past the range is the matching infinity; one that rounds to zero is the matching signed zero. `Empty` for no text, `Invalid(text)` otherwise |
+| `decompose` | `fn(v: f64) -> FloatValue` | `Finite(Decimal)`, `Infinite(negative)` or `NaN` |
+| `format_f64_into` | `fn(buf: [u8], v: f64) -> StrView` | The shortest text in `buf` (needs `FLOAT_TEXT_MAX` bytes). Plain for exponents -6..20 and scientific outside; `inf`, `-inf`, `nan` |
+| `format_f64` | `fn(v: f64) -> String` | The same text, owned |
+| `float_bits` / `float_from_bits` | `fn(v: f64) -> u64` / `fn(bits: u64) -> f64` | The IEEE-754 bit pattern, sign of zero and NaN payload included |
+
+`Decimal` is the data a caller lays out itself: a `bool negative`, and
+`count()`, `digit(i)` and `exponent()` such that the value is
+`digit(0).digit(1)... * 10^exponent`. `count()` is 0 for zero.
+
+```ritz
+import ritzlib.float
+
+fn main() -> i32
+    match parse_f64("0.1")
+        Ok(v) =>
+            match decompose(v)
+                FloatValue.Finite(d) =>
+                    if d.count() == 1 and d.digit(0) == 1 and d.exponent() == -1 then 0 else 1
+                _ => 1
+        Err(_) => 1
+```
+
+`toml` parses its float tokens through `parse_f64`, so `1_0.0_1` is correctly
+rounded rather than accumulated.
 
 ### ct
 

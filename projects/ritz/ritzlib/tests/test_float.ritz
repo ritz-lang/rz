@@ -1,0 +1,330 @@
+# Tests for ritzlib/float.ritz: correctly rounded parsing, shortest
+# round-trip formatting, and the digits+exponent view callers lay out
+# themselves.
+
+import ritzlib.float
+import ritzlib.fmt.digits { fmt_i64_into }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+# =============================================================================
+# Helpers
+# =============================================================================
+
+# The next value of a 64-bit LCG: a deterministic sample of bit patterns.
+fn next_bits(state: u64) -> u64
+    state *% 6364136223846793005 +% 1442695040888963407
+
+# `n` copies of `c`, for the long-mantissa and huge-exponent cases.
+fn repeat_byte(c: u8, n: i64) -> String
+    var s: String = string_new()
+    var i: i64 = 0
+    while i < n
+        s.push(c)
+        i += 1
+    s
+
+# The text `v` formats to, as an owned copy of a local buffer.
+fn format(v: f64) -> String
+    var buf: [32]u8
+    let text: StrView = format_f64_into(@buf, v)
+    string_from(text)
+
+# The bits of text that must parse; fails the calling test otherwise.
+[[test_helper]]
+fn parsed_bits(text: StrView) -> u64
+    match parse_f64(text)
+        Ok(v) => float_bits(v)
+        Err(_) =>
+            assert false, "expected the text to parse"
+            0
+
+# =============================================================================
+# Parsing: plain values
+# =============================================================================
+
+[[test]]
+fn test_parse_plain_decimals() -> i32
+    assert parsed_bits("0") == 0x0000000000000000, "0"
+    assert parsed_bits("-0") == 0x8000000000000000, "-0 keeps the sign"
+    assert parsed_bits("1") == 0x3FF0000000000000, "1"
+    assert parsed_bits("-1") == 0xBFF0000000000000, "-1"
+    assert parsed_bits("1.5") == 0x3FF8000000000000, "1.5"
+    assert parsed_bits("100") == 0x4059000000000000, "100"
+    assert parsed_bits("0.1") == 0x3FB999999999999A, "0.1"
+    assert parsed_bits(".5") == 0x3FE0000000000000, ".5"
+    assert parsed_bits("5.") == 0x4014000000000000, "5."
+    assert parsed_bits("1e3") == 0x408F400000000000, "1e3"
+    assert parsed_bits("1E-3") == 0x3F50624DD2F1A9FC, "1E-3"
+    assert parsed_bits("+2.5e2") == 0x406F400000000000, "+2.5e2"
+    0
+
+[[test]]
+fn test_parse_specials() -> i32
+    assert parsed_bits("inf") == 0x7FF0000000000000, "inf"
+    assert parsed_bits("+inf") == 0x7FF0000000000000, "+inf"
+    assert parsed_bits("-inf") == 0xFFF0000000000000, "-inf"
+    assert parsed_bits("Infinity") == 0x7FF0000000000000, "Infinity"
+    assert parsed_bits("-INFINITY") == 0xFFF0000000000000, "-INFINITY"
+    assert parsed_bits("nan") == 0x7FF8000000000000, "nan"
+    assert parsed_bits("-NaN") == 0xFFF8000000000000, "-NaN"
+    0
+
+[[test]]
+fn test_parse_overflow_and_underflow() -> i32
+    assert parsed_bits("1e309") == 0x7FF0000000000000, "1e309 rounds to +inf"
+    assert parsed_bits("-1e309") == 0xFFF0000000000000, "-1e309 rounds to -inf"
+    assert parsed_bits("1e-400") == 0x0000000000000000, "1e-400 rounds to +0"
+    assert parsed_bits("-1e-400") == 0x8000000000000000, "-1e-400 rounds to -0"
+    assert parsed_bits("1.7976931348623157e308") == 0x7FEFFFFFFFFFFFFF, "max finite"
+    assert parsed_bits("4.9406564584124654e-324") == 0x0000000000000001, "min subnormal"
+    0
+
+[[test]]
+fn test_parse_exponent_does_not_trap() -> i32
+    # An exponent far past i64 must saturate, not overflow the accumulation.
+    var s: String = string_new()
+    s.push_str("1e")
+    s.push_str(repeat_byte(57, 40).as_view())     # 40 nines
+    assert parsed_bits(s.as_view()) == 0x7FF0000000000000, "huge positive exponent"
+    var t: String = string_new()
+    t.push_str("1e-")
+    t.push_str(repeat_byte(57, 40).as_view())
+    assert parsed_bits(t.as_view()) == 0x0000000000000000, "huge negative exponent"
+    var u: String = string_new()
+    u.push_str("1.")
+    u.push_str(repeat_byte(48, 900).as_view())    # 900 zeros
+    u.push_str("1")
+    assert parsed_bits(u.as_view()) == 0x3FF0000000000000, "900 fraction digits past the buffer"
+    0
+
+# =============================================================================
+# Parsing: the hard, correctly rounded cases
+# =============================================================================
+
+[[test]]
+fn test_parse_hard_cases() -> i32
+    # 2^53 + 1 is a halfway case: ties to the even mantissa (2^53).
+    assert parsed_bits("9007199254740993") == 0x4340000000000000, "2^53+1"
+    assert parsed_bits("9007199254740995") == 0x4340000000000002, "2^53+3"
+    # The Eisel-Lemire paper's cases: a naive float loop gets these wrong.
+    assert parsed_bits("2.2250738585072011e-308") == 0x000FFFFFFFFFFFFF, "hard subnormal edge"
+    assert parsed_bits("2.2250738585072014e-308") == 0x0010000000000000, "min normal"
+    assert parsed_bits("1e23") == 0x44B52D02C7E14AF6, "1e23 is not exact"
+    let halfway: StrView = "1.00000000000000011102230246251565404236316680908203125"
+    assert parsed_bits(halfway) == 0x3FF0000000000000, "halfway to 1"
+    0
+
+[[test]]
+fn test_parse_errors() -> i32
+    match parse_f64("")
+        Ok(_) =>
+            assert false, "empty is not a float"
+        Err(e) =>
+            match e
+                ParseFloatError.Empty => pass
+                _ =>
+                    assert false, "empty reports Empty"
+    let bad: [9]StrView = [" ", "abc", "1x", "1e", "1e+", "e5", "0x10", "--1", "1 2"]
+    for i in 0..9
+        match parse_f64(bad[i])
+            Ok(_) =>
+                assert false, "not a float"
+            Err(_) => pass
+    0
+
+[[test]]
+fn test_parse_error_describes_itself() -> i32
+    match parse_f64("")
+        Ok(_) =>
+            assert false, "empty is not a float"
+        Err(e) =>
+            assert e.describe().eq("empty float text"), "Empty sentence"
+    match parse_f64("oops")
+        Ok(_) =>
+            assert false, "oops is not a float"
+        Err(e) =>
+            assert e.describe().eq("`oops` is not a float"), "Invalid sentence"
+    0
+
+# =============================================================================
+# Formatting: shortest round-trip text
+# =============================================================================
+
+[[test]]
+fn test_format_common_values() -> i32
+    assert format(0.0).eq("0"), "0"
+    let neg_zero: f64 = float_from_bits(0x8000000000000000)
+    assert format(neg_zero).eq("-0"), "-0 keeps the sign"
+    assert format(1.0).eq("1"), "1"
+    assert format(1.5).eq("1.5"), "1.5"
+    assert format(0.1).eq("0.1"), "0.1"
+    assert format(100.0).eq("100"), "100"
+    assert format(0.000001).eq("0.000001"), "1e-6 is plain"
+    assert format(1e-7).eq("1e-7"), "1e-7 is scientific"
+    assert format(1e20).eq("100000000000000000000"), "1e20 is plain"
+    assert format(1e21).eq("1e+21"), "1e21 is scientific"
+    assert format(1.7976931348623157e308).eq("1.7976931348623157e+308"), "max finite"
+    assert format(4.9406564584124654e-324).eq("5e-324"), "min subnormal"
+    0
+
+[[test]]
+fn test_format_specials() -> i32
+    var zero: f64 = 0.0
+    let inf: f64 = 1.0 / zero
+    assert format(inf).eq("inf"), "inf"
+    assert format(0.0 - inf).eq("-inf"), "-inf"
+    assert format(zero / zero).eq("nan"), "nan"
+    0
+
+[[test]]
+fn test_format_f64_returns_owned_text() -> i32
+    assert format_f64(0.1).eq("0.1"), "0.1"
+    assert format_f64(1e21).eq("1e+21"), "1e21"
+    0
+
+# =============================================================================
+# The digits+exponent view
+# =============================================================================
+
+[[test]]
+fn test_decompose_digits_and_exponent() -> i32
+    match decompose(0.1)
+        FloatValue.Finite(d) =>
+            assert not d.is_negative(), "0.1 sign"
+            assert d.count() == 1, "0.1 has one digit"
+            assert d.digit(0) == 1, "0.1 digit"
+            assert d.exponent() == 0 - 1, "0.1 exponent"
+        _ =>
+            assert false, "0.1 is finite"
+    match decompose(123.5)
+        FloatValue.Finite(d) =>
+            assert d.count() == 4, "123.5 has four digits"
+            assert d.digit(0) == 1 and d.digit(1) == 2, "123.5 first digits"
+            assert d.digit(2) == 3 and d.digit(3) == 5, "123.5 last digits"
+            assert d.exponent() == 2, "123.5 exponent"
+        _ =>
+            assert false, "123.5 is finite"
+    match decompose(1e21)
+        FloatValue.Finite(d) =>
+            assert d.count() == 1, "1e21 has one digit"
+            assert d.exponent() == 21, "1e21 exponent"
+        _ =>
+            assert false, "1e21 is finite"
+    0
+
+[[test]]
+fn test_decompose_zero_and_specials() -> i32
+    match decompose(0.0)
+        FloatValue.Finite(d) =>
+            assert d.is_zero(), "0 is zero"
+            assert not d.is_negative(), "0 is positive"
+        _ =>
+            assert false, "0 is finite"
+    match decompose(float_from_bits(0x8000000000000000))
+        FloatValue.Finite(d) =>
+            assert d.is_zero() and d.is_negative(), "negative zero"
+        _ =>
+            assert false, "negative zero is finite"
+    match decompose(two_inf())
+        FloatValue.Infinite(neg) =>
+            assert not neg, "+inf"
+        _ =>
+            assert false, "+inf is infinite"
+    match decompose(0.0 - two_inf())
+        FloatValue.Infinite(neg) =>
+            assert neg, "-inf"
+        _ =>
+            assert false, "-inf is infinite"
+    match decompose(two_nan())
+        FloatValue.NaN => pass
+        _ =>
+            assert false, "nan is NaN"
+    0
+
+fn two_inf() -> f64
+    var zero: f64 = 0.0
+    1.0 / zero
+
+fn two_nan() -> f64
+    var zero: f64 = 0.0
+    zero / zero
+
+# =============================================================================
+# Round-trip over bit patterns
+# =============================================================================
+
+[[test]]
+fn test_round_trip_random_bits() -> i32
+    var state: u64 = 0x123456789ABCDEF0
+    var checked: i64 = 0
+    for i in 0..100000
+        state = next_bits(state)
+        let v: f64 = float_from_bits(state)
+        if v != v
+            continue                              # NaN has no text round trip
+        var buf: [32]u8
+        let text: StrView = format_f64_into(@buf, v)
+        match parse_f64(text)
+            Ok(w) =>
+                if float_bits(w) != state
+                    assert false, "random bit pattern did not round trip"
+            Err(_) =>
+                assert false, "our own text did not parse"
+        checked += 1
+    assert checked > 99000, "most bit patterns are not NaN"
+    0
+
+[[test]]
+fn test_round_trip_edges() -> i32
+    let edges: [11]u64 = [
+        0x0000000000000000,  # +0
+        0x8000000000000000,  # -0
+        0x0000000000000001,  # min subnormal
+        0x000FFFFFFFFFFFFF,  # max subnormal
+        0x0010000000000000,  # min normal
+        0x7FEFFFFFFFFFFFFF,  # max finite
+        0xFFEFFFFFFFFFFFFF,  # -max finite
+        0x3FF0000000000000,  # 1
+        0x3FB999999999999A,  # 0.1
+        0x44B52D02C7E14AF6,  # 1e23
+        0x7FF0000000000000,  # +inf
+    ]
+    for i in 0..11
+        let v: f64 = float_from_bits(edges[i])
+        var buf: [32]u8
+        let text: StrView = format_f64_into(@buf, v)
+        match parse_f64(text)
+            Ok(w) =>
+                if float_bits(w) != edges[i]
+                    assert false, "edge bit pattern did not round trip"
+            Err(_) =>
+                assert false, "edge text did not parse"
+    0
+
+[[test]]
+fn test_round_trip_powers_of_ten() -> i32
+    var i: i64 = 0 - 323
+    while i <= 308
+        var text: String = string_new()
+        text.push_str("1e")
+        var n: i64 = i
+        if n < 0
+            text.push_str("-")
+            n = 0 - n
+        var digits: [20]u8
+        text.push_str(fmt_i64_into(@digits, n))
+        match parse_f64(text.as_view())
+            Ok(v) =>
+                var buf: [32]u8
+                let again: StrView = format_f64_into(@buf, v)
+                match parse_f64(again)
+                    Ok(w) =>
+                        if float_bits(w) != float_bits(v)
+                            assert false, "power of ten did not round trip"
+                    Err(_) =>
+                        assert false, "formatted power of ten did not parse"
+            Err(_) =>
+                assert false, "power of ten did not parse"
+        i += 1
+    0

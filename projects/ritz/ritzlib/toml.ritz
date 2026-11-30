@@ -40,6 +40,7 @@ import ritzlib.result
 import ritzlib.option
 import ritzlib.strview
 import ritzlib.string
+import ritzlib.float
 import ritzlib.ptr
 import ritzlib.fmt.display  # impl Display for TomlError
 import ritzlib.fmt.impls    # fmt_show_strview
@@ -660,17 +661,45 @@ fn toml_parse_int_token(t: StrView) -> Option<i64>
             return toml_parse_radix(t, i + 2, radix)
     toml_parse_decimal(t, i, neg)
 
+# Where a run of TOML digits (with '_' between them) ended.
+struct TomlDigits
+    end: i64
+    count: i64
+    any: bool
+    ok: bool
+
+# Scan digits at t[start..], allowing '_' only between two digits.
+fn toml_scan_digits(t: StrView, start: i64) -> TomlDigits
+    var i: i64 = start
+    var count: i64 = 0
+    var any: bool = false
+    var prev_digit: bool = false
+    while i < t.len
+        let c: u8 = t.get(i)
+        if c == '_'
+            if not prev_digit
+                return TomlDigits { end: i, count: count, any: any, ok: false }
+            prev_digit = false
+            i += 1
+            continue
+        if not toml_is_digit(c as i32)
+            break
+        any = true
+        count += 1
+        prev_digit = true
+        i += 1
+    # A trailing '_' leaves prev_digit false.
+    TomlDigits { end: i, count: count, any: any, ok: prev_digit or not any }
+
 # A finite float: an integer part, an optional fraction and/or exponent.
 # Underscores may sit between digits.  Returns None if the token is not a
-# float (including a plain integer).
+# float (including a plain integer).  The value is correctly rounded by
+# ritzlib.float, not accumulated in f64 arithmetic.
 fn toml_parse_float_token(t: StrView) -> Option<f64>
     if t.len == 0
         return None
     var i: i64 = 0
-    var neg: bool = false
-    let c0: i32 = t.get(0) as i32
-    if c0 == '+' or c0 == '-'
-        neg = c0 == '-'
+    if t.get(0) == '+' or t.get(0) == '-'
         i = 1
         if i >= t.len
             return None
@@ -679,99 +708,51 @@ fn toml_parse_float_token(t: StrView) -> Option<f64>
             let nxt: i32 = t.get(i + 1) as i32
             if toml_is_digit(nxt) or nxt == '_'
                 return None
-    var mant: f64 = 0.0
-    var exp10: i64 = 0
-    var any_int: bool = false
-    var prev_digit: bool = false
-    while i < t.len
-        let c: i32 = t.get(i) as i32
-        if c == '_'
-            if not prev_digit
-                return None
-            prev_digit = false
-            i += 1
-            continue
-        if not toml_is_digit(c)
-            break
-        mant = mant * 10.0 + (c - 48) as f64
-        any_int = true
-        prev_digit = true
-        i += 1
-    if not any_int or not prev_digit
+    let ints: TomlDigits = toml_scan_digits(t, i)
+    if not ints.any or not ints.ok
         return None
+    i = ints.end
+
     var has_frac: bool = false
     if i < t.len and t.get(i) == '.'
         has_frac = true
-        i += 1
-        var frac_digits: i64 = 0
-        var prev: bool = false
-        while i < t.len
-            let c: i32 = t.get(i) as i32
-            if c == '_'
-                if not prev
-                    return None
-                prev = false
-                i += 1
-                continue
-            if not toml_is_digit(c)
-                break
-            mant = mant * 10.0 + (c - 48) as f64
-            frac_digits += 1
-            prev = true
-            i += 1
-        if frac_digits == 0 or not prev
+        let frac: TomlDigits = toml_scan_digits(t, i + 1)
+        if not frac.any or not frac.ok
             return None
-        exp10 -= frac_digits
+        i = frac.end
+
     var has_exp: bool = false
-    if i < t.len
-        let e: i32 = t.get(i) as i32
-        if e == 'e' or e == 'E'
-            has_exp = true
+    if i < t.len and (t.get(i) == 'e' or t.get(i) == 'E')
+        has_exp = true
+        i += 1
+        if i < t.len and (t.get(i) == '+' or t.get(i) == '-')
             i += 1
-            var eneg: bool = false
-            if i < t.len
-                let s: i32 = t.get(i) as i32
-                if s == '+' or s == '-'
-                    eneg = s == '-'
-                    i += 1
-            var ev: i64 = 0
-            var any_e: bool = false
-            var prev_e: bool = false
-            while i < t.len
-                let c: i32 = t.get(i) as i32
-                if c == '_'
-                    if not prev_e
-                        return None
-                    prev_e = false
-                    i += 1
-                    continue
-                if not toml_is_digit(c)
-                    return None
-                if ev < 1000000
-                    ev = ev * 10 + (c - 48) as i64
-                any_e = true
-                prev_e = true
-                i += 1
-            if not any_e or not prev_e
-                return None
-            if eneg
-                ev = 0 - ev
-            exp10 += ev
+        let exp: TomlDigits = toml_scan_digits(t, i)
+        if not exp.any or not exp.ok
+            return None
+        i = exp.end
     if i != t.len
         return None
     if not has_frac and not has_exp
         return None
-    var result: f64 = mant
-    var e10: i64 = exp10
-    while e10 > 0
-        result = result * 10.0
-        e10 -= 1
-    while e10 < 0
-        result = result / 10.0
-        e10 += 1
-    if neg
-        result = 0.0 - result
-    Some(result)
+    toml_float_syntax(t)
+
+# Strip TOML's digit-grouping '_' and parse the rest through ritzlib.float.
+fn toml_float_syntax(t: StrView) -> Option<f64>
+    if t.find_byte(95) >= t.len
+        return toml_float_of(t)
+    var clean: String = string_with_cap(t.len)
+    for k in 0..t.len
+        if t.get(k) != 95
+            if not clean.push(t.get(k))
+                return None
+    toml_float_of(clean.as_view())
+
+# The token's value, or None when it is outside the f64 syntax.
+fn toml_float_of(text: StrView) -> Option<f64>
+    match parse_f64(text)
+        Ok(v) => Some(v)
+        Err(_) => None
 
 impl TomlParser
     fn at_eof(self: @TomlParser) -> bool

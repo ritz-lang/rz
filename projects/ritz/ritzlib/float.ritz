@@ -1,0 +1,741 @@
+# ritzlib/float.ritz - f64 to and from decimal text, exactly
+#
+# parse_f64 reads a decimal (an optional sign, digits with an optional
+# fraction and exponent) or inf / infinity / nan, case-insensitively, and
+# returns the nearest f64 (round to nearest, ties to even). It works on the
+# digits with a small bignum, never on float arithmetic, so 0.1 and the
+# halfway cases land on the right bits. A magnitude past the f64 range is
+# inf; one that rounds to zero is that signed zero.
+#
+# decompose is the formatting side: the shortest decimal digits that read
+# back as the same f64, with the power of ten they are scaled by, as data.
+# The caller lays them out (ECMAScript and Python repr choose different
+# fixed/scientific ranges and exponent spellings). format_f64_into is one
+# such layout: the shortest form, plain for the ECMAScript range and
+# scientific outside it, with the sign of zero kept so the text round-trips.
+#
+# Both directions use the same 32-bit-limb bignum: parsing compares the
+# decimal against the two neighbouring f64 values, and formatting runs
+# Burger & Dybvig's free-format algorithm. Neither needs a heap.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.fmt.digits { fmt_i64_into }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+# Bytes format_f64_into needs: "-1.7976931348623157e+308" is 24.
+pub const FLOAT_TEXT_MAX: i64 = 32
+
+# Longest shortest-form significand of an f64 is 17 digits.
+const FLOAT_MAX_DIGITS: i64 = 17
+
+# 10^1124 (an 800-digit mantissa scaled by 10^324) is 117 limbs; rounding
+# shifts by up to 64 more bits. 160 limbs (5120 bits) leaves headroom.
+const FLOAT_BIG_LIMBS: i64 = 160
+
+const FLOAT_SIGN_BIT: u64 = 0x8000000000000000
+const FLOAT_EXP_MASK: u64 = 0x7FF0000000000000
+const FLOAT_INF_BITS: u64 = 0x7FF0000000000000
+const FLOAT_FRAC_MASK: u64 = 0x000FFFFFFFFFFFFF
+const FLOAT_HIDDEN_BIT: u64 = 0x0010000000000000
+const FLOAT_QUIET_NAN: u64 = 0x7FF8000000000000
+
+# Normal exponents run from -1022 to 1023; `e` is the exponent of the
+# unbiased significand (value = f * 2^e), so a normal's e is -1075 + its
+# biased exponent and a subnormal's is -1074.
+const FLOAT_MIN_NORMAL_EXP: i64 = -1022
+const FLOAT_MAX_EXP: i64 = 1023
+
+# Significant decimal digits parsing keeps before it switches to a sticky
+# bit. A halfway point between two f64 values has at most 767 significant
+# digits, so 800 decides every rounding.
+const FLOAT_PARSE_MAX_DIGITS: i64 = 800
+
+# ============================================================================
+# The f64's bits
+# ============================================================================
+
+# The IEEE-754 bit pattern of `v`. Ritz has no bit-cast operator, so this
+# reads the value through a byte-compatible pointer, the one place a raw
+# pointer belongs in a numeric primitive.
+pub fn float_bits(v: f64) -> u64
+    var value: f64 = v
+    let raw: *u64 = @value as *u64
+    *raw
+
+# The f64 whose IEEE-754 bit pattern is `bits`, including the sign of zero,
+# infinities and NaN payloads.
+pub fn float_from_bits(bits: u64) -> f64
+    var value: f64 = 0.0
+    let raw: *u64 = @value as *u64
+    *raw = bits
+    value
+
+# ============================================================================
+# Bignum: an unsigned integer of 32-bit limbs, least significant first
+# ============================================================================
+
+struct FloatBig
+    n: i64                  # limbs in use; 0 is zero
+    d: [FLOAT_BIG_LIMBS]u32
+
+impl FloatBig
+    # Set self to v.
+    fn set_u64(self: @&FloatBig, v: u64)
+        self.d[0] = (v & 0xFFFFFFFF) as u32
+        self.d[1] = (v >> 32) as u32
+        self.n = 2
+        self.trim()
+
+    # Drop zero limbs above the most significant nonzero one.
+    fn trim(self: @&FloatBig)
+        while self.n > 0 and self.d[self.n - 1] == 0
+            self.n -= 1
+
+    # True for zero.
+    fn is_zero(self: @FloatBig) -> bool
+        self.n == 0
+
+    # Copy other into self.
+    fn copy_from(self: @&FloatBig, other: @FloatBig)
+        self.n = other.n
+        for i in 0..other.n
+            self.d[i] = other.d[i]
+
+    # Multiply self by m and add add.
+    fn mul_add_small(self: @&FloatBig, m: u32, add: u32)
+        var carry: u64 = add as u64
+        for i in 0..self.n
+            let t: u64 = (self.d[i] as u64) * (m as u64) + carry
+            self.d[i] = (t & 0xFFFFFFFF) as u32
+            carry = t >> 32
+        if carry != 0
+            self.d[self.n] = carry as u32
+            self.n += 1
+
+    # Multiply self by 10^k.
+    fn mul_pow10(self: @&FloatBig, k: i64)
+        var left: i64 = k
+        while left >= 9
+            self.mul_add_small(1000000000, 0)
+            left -= 9
+        var m: u32 = 1
+        while left > 0
+            m = m * 10
+            left -= 1
+        if m != 1
+            self.mul_add_small(m, 0)
+
+    # Shift self left by bits.
+    fn shl(self: @&FloatBig, bits: i64)
+        if self.n == 0 or bits == 0
+            return
+        let limbs: i64 = bits / 32
+        let sh: u64 = (bits % 32) as u64
+        # Move limbs up, carrying `sh` bits between neighbours, top first.
+        var i: i64 = self.n
+        self.d[self.n + limbs] = 0
+        while i > 0
+            i -= 1
+            let v: u64 = self.d[i] as u64
+            if sh != 0
+                self.d[i + limbs + 1] = self.d[i + limbs + 1] | ((v >> (32 - sh)) as u32)
+            self.d[i + limbs] = ((v << sh) & 0xFFFFFFFF) as u32
+        for low in 0..limbs
+            self.d[low] = 0
+        self.n = self.n + limbs + 1
+        self.trim()
+
+    # Number of significant bits (0 for zero).
+    fn bitlen(self: @FloatBig) -> i64
+        if self.n == 0
+            return 0
+        var top: u32 = self.d[self.n - 1]
+        var bits: i64 = 0
+        while top != 0
+            bits += 1
+            top = top >> 1
+        (self.n - 1) * 32 + bits
+
+    # Three-way compare with `other`.
+    fn cmp(self: @FloatBig, other: @FloatBig) -> Ordering
+        if self.n != other.n
+            if self.n < other.n
+                return Ordering.Less
+            return Ordering.Greater
+        var i: i64 = self.n
+        while i > 0
+            i -= 1
+            if self.d[i] != other.d[i]
+                if self.d[i] < other.d[i]
+                    return Ordering.Less
+                return Ordering.Greater
+        Ordering.Equal
+
+    # Add other into self.
+    fn add(self: @&FloatBig, other: @FloatBig)
+        var n: i64 = self.n
+        if other.n > n
+            n = other.n
+        var carry: u64 = 0
+        for i in 0..n
+            var x: u64 = carry
+            if i < self.n
+                x += self.d[i] as u64
+            if i < other.n
+                x += other.d[i] as u64
+            self.d[i] = (x & 0xFFFFFFFF) as u32
+            carry = x >> 32
+        self.n = n
+        if carry != 0
+            self.d[n] = carry as u32
+            self.n = n + 1
+
+    # Subtract other from self; self must be at least other.
+    fn sub(self: @&FloatBig, other: @FloatBig)
+        var borrow: u64 = 0
+        for i in 0..self.n
+            var take: u64 = borrow
+            if i < other.n
+                take += other.d[i] as u64
+            let x: u64 = self.d[i] as u64
+            if x >= take
+                self.d[i] = (x - take) as u32
+                borrow = 0
+            else
+                self.d[i] = (x + 0x100000000 - take) as u32
+                borrow = 1
+        self.trim()
+
+    # Compare self + other with third.
+    fn add_cmp(self: @FloatBig, other: @FloatBig, third: @FloatBig) -> Ordering
+        var sum: FloatBig = FloatBig { n: 0, d: [0; 160] }
+        sum.copy_from(self)
+        sum.add(other)
+        sum.cmp(third)
+
+    # Store sign | the f64 nearest self / other (self > 0) as the bits of an
+    # f64. `sticky` says the true value is a little above self / other,
+    # because parsing dropped nonzero digits below the last one kept.
+    fn rounded_bits(self: @&FloatBig, other: @&FloatBig, sign: u64, sticky_in: bool) -> u64
+        var sticky: bool = sticky_in
+        # Scale so that other <= self < 2 * other; the value is in
+        # [2^b, 2^(b+1)).
+        var b: i64 = self.bitlen() - other.bitlen()
+        if b >= 0
+            other.shl(b)
+        else
+            self.shl(0 - b)
+        if self.cmp(other).is_lt()
+            self.shl(1)
+            b -= 1
+
+        # 64 quotient bits by long division; what is left over is nonzero
+        # exactly when the true value is more than the quotient.
+        var q: u64 = 0
+        var k: i64 = 0
+        while k < 64
+            q = q << 1
+            if self.cmp(other).is_ge()
+                self.sub(other)
+                q = q | 1
+            self.shl(1)
+            k += 1
+        if not self.is_zero()
+            sticky = true
+
+        if b >= FLOAT_MIN_NORMAL_EXP
+            # Normal: keep 53 bits, round away the other 11.
+            var mant: u64 = q >> 11
+            let rest: u64 = q & 0x7FF
+            if rest > 0x400 or (rest == 0x400 and (sticky or (mant & 1) == 1))
+                mant += 1
+                if mant == 0x20000000000000     # carried into the next binade
+                    mant = mant >> 1
+                    b += 1
+            if b > FLOAT_MAX_EXP
+                return sign | FLOAT_INF_BITS
+            return sign | (((b + 1023) as u64) << 52) | (mant & FLOAT_FRAC_MASK)
+
+        # Subnormal: the exponent is pinned, so fewer than 53 bits remain.
+        let shift: i64 = 11 + (FLOAT_MIN_NORMAL_EXP - b)
+        if shift > 64
+            return sign
+        var mant: u64 = 0
+        var low: bool = sticky
+        if shift == 64
+            low = low or (q << 1) != 0
+        else
+            mant = q >> (shift as u64)
+            let one: u64 = 1
+            let below: u64 = q & ((one << ((shift - 1) as u64)) - 1)
+            low = low or below != 0
+        var round_bit: u64 = 1
+        if shift < 64
+            round_bit = (q >> ((shift - 1) as u64)) & 1
+        if round_bit == 1 and (low or (mant & 1) == 1)
+            mant += 1                           # may carry into the least normal
+        if mant == 0
+            return sign
+        sign | mant
+
+# ============================================================================
+# Parsing
+# ============================================================================
+
+# Why text is not an f64.
+pub enum ParseFloatError
+    Empty                   # no text at all
+    Invalid(StrView)        # text that is not a decimal, inf or nan
+
+impl ParseFloatError
+    # The failure as a sentence. The Invalid text views the caller's text.
+    pub fn describe(self: @ParseFloatError) -> String
+        var out: String = string_new()
+        match self
+            Empty =>
+                out.push_str("empty float text")
+            Invalid(text) =>
+                out.push_str("`")
+                out.push_str(text)
+                out.push_str("` is not a float")
+        out
+
+# True for an ASCII decimal digit.
+fn float_is_digit(c: u8) -> bool
+    c >= 48 and c <= 57
+
+# True when `text` is `word`, ASCII case-insensitively.
+fn float_eq_ci(text: StrView, word: StrView) -> bool
+    if text.len != word.len
+        return false
+    for i in 0..text.len
+        if (text.get(i) | 32) != (word.get(i) | 32)
+            return false
+    true
+
+# floor(a / b) for b > 0.
+fn float_floor_div(a: i64, b: i64) -> i64
+    var q: i64 = a / b
+    if a % b != 0 and a < 0
+        q -= 1
+    q
+
+# A decimal mantissa scanned out of text: where it ended and what it names.
+struct FloatMantissa
+    end: i64                # index just past the last digit scanned
+    count: i64              # significant digits kept, leading zeros dropped
+    scale: i64              # power of ten the kept integer digits are scaled by
+    sticky: bool            # a nonzero digit was dropped below the kept ones
+    saw_digit: bool
+
+# Scan text[start..]'s integer and fraction digits into `digits` (FLOAT_PARSE_MAX_DIGITS
+# of them), returning where the mantissa ended and its decimal value.
+fn float_scan_mantissa(text: StrView, start: i64, digits: [u8]) -> FloatMantissa
+    var m: FloatMantissa = FloatMantissa {
+        end: start, count: 0, scale: 0, sticky: false, saw_digit: false
+    }
+    var i: i64 = start
+
+    while i < text.len and float_is_digit(text.get(i))
+        let d: u8 = text.get(i) - 48
+        m.saw_digit = true
+        if m.count == 0 and d == 0
+            i += 1
+            continue
+        if m.count < FLOAT_PARSE_MAX_DIGITS
+            digits[m.count] = d
+            m.count += 1
+        else
+            m.scale += 1
+            if d != 0
+                m.sticky = true
+        i += 1
+
+    if i < text.len and text.get(i) == 46                  # '.'
+        i += 1
+        while i < text.len and float_is_digit(text.get(i))
+            let d: u8 = text.get(i) - 48
+            m.saw_digit = true
+            if m.count == 0 and d == 0
+                m.scale -= 1
+            else if m.count < FLOAT_PARSE_MAX_DIGITS
+                digits[m.count] = d
+                m.count += 1
+                m.scale -= 1
+            else if d != 0
+                m.sticky = true
+            i += 1
+
+    m.end = i
+    m
+
+# An exponent scanned out of text: the magnitude saturates at 100000, past
+# which the value has long since overflowed or underflowed (or is zero).
+struct FloatExponent
+    end: i64
+    value: i64
+    ok: bool
+
+fn float_scan_exponent(text: StrView, start: i64) -> FloatExponent
+    var i: i64 = start
+    var negative: bool = false
+    if i < text.len and (text.get(i) == 43 or text.get(i) == 45)
+        negative = text.get(i) == 45
+        i += 1
+    if i >= text.len or not float_is_digit(text.get(i))
+        return FloatExponent { end: i, value: 0, ok: false }
+    var value: i64 = 0
+    while i < text.len and float_is_digit(text.get(i))
+        if value < 100000
+            value = value * 10 + ((text.get(i) - 48) as i64)
+        i += 1
+    if negative
+        value = 0 - value
+    FloatExponent { end: i, value: value, ok: true }
+
+# The f64 nearest the decimal in text[start..len], with `sign` for the
+# leading sign bit. The caller has already passed the sign and ruled out
+# inf / nan.
+fn float_parse_decimal(text: StrView, start: i64, sign: u64) -> Result<f64, ParseFloatError>
+    var digits: [FLOAT_PARSE_MAX_DIGITS]u8
+    let m: FloatMantissa = float_scan_mantissa(text, start, @digits)
+    if not m.saw_digit
+        return Err(ParseFloatError.Invalid(text))
+
+    var i: i64 = m.end
+    var dexp: i64 = m.scale
+    if i < text.len and (text.get(i) | 32) == 101          # 'e'
+        let e: FloatExponent = float_scan_exponent(text, i + 1)
+        if not e.ok
+            return Err(ParseFloatError.Invalid(text))
+        dexp += e.value
+        i = e.end
+    if i != text.len
+        return Err(ParseFloatError.Invalid(text))
+    if m.count == 0
+        return Ok(float_from_bits(sign))                         # signed zero
+
+    # Trailing zeros carry no information; drop them unless the dropped
+    # digits below the buffer were nonzero.
+    var nd: i64 = m.count
+    var sticky: bool = m.sticky
+    while nd > 1 and digits[nd - 1] == 0 and not sticky
+        nd -= 1
+        dexp += 1
+
+    # value = D * 10^dexp with 10^(nd+dexp-1) <= value < 10^(nd+dexp).
+    if nd + dexp > 309
+        return Ok(float_from_bits(sign | FLOAT_INF_BITS))
+    if nd + dexp <= 0 - 324
+        return Ok(float_from_bits(sign))
+
+    var num: FloatBig = FloatBig { n: 0, d: [0; 160] }
+    var den: FloatBig = FloatBig { n: 0, d: [0; 160] }
+    for j in 0..nd
+        num.mul_add_small(10, digits[j] as u32)
+    den.set_u64(1)
+    if dexp >= 0
+        num.mul_pow10(dexp)
+    else
+        den.mul_pow10(0 - dexp)
+    Ok(float_from_bits(num.rounded_bits(@&den, sign, sticky)))
+
+# Parse `text` as an f64, correctly rounded (nearest, ties to even).
+#
+# Accepts an optional '+' or '-', then either decimal digits with an
+# optional fraction and an optional 'e' exponent, or (case-insensitively)
+# `inf`, `infinity` or `nan`. Surrounding whitespace and trailing text are
+# errors. A magnitude past the f64 range is the matching infinity, and one
+# that rounds to zero is the matching signed zero, as IEEE-754 says.
+pub fn parse_f64(text: StrView) -> Result<f64, ParseFloatError>
+    if text.is_empty()
+        return Err(ParseFloatError.Empty)
+    var i: i64 = 0
+    var sign: u64 = 0
+    let first: u8 = text.get(0)
+    if first == 43 or first == 45
+        if first == 45
+            sign = FLOAT_SIGN_BIT
+        i = 1
+        if i >= text.len
+            return Err(ParseFloatError.Invalid(text))
+    let rest: StrView = text.skip(i)
+    if float_eq_ci(rest, "inf") or float_eq_ci(rest, "infinity")
+        return Ok(float_from_bits(sign | FLOAT_INF_BITS))
+    if float_eq_ci(rest, "nan")
+        return Ok(float_from_bits(sign | FLOAT_QUIET_NAN))
+    float_parse_decimal(text, i, sign)
+
+# ============================================================================
+# Decomposition: shortest round-trip digits, as data
+# ============================================================================
+
+# A finite f64's shortest round-trip decimal. The value is
+#
+#     digit(0) . digit(1) digit(2) ... * 10^exponent
+#
+# with `count` significant digits (none when the value is zero). A caller
+# choosing a layout of its own (Python repr pads the exponent, JavaScript
+# not) reads these fields; it keeps `negative` so it can render -0.
+pub struct Decimal
+    negative: bool
+    digits: [FLOAT_MAX_DIGITS]u8
+    count: i64
+    exponent: i64
+
+impl Decimal
+    # The zero decimal with the given sign.
+    fn zero(negative: bool) -> Decimal
+        Decimal { negative: negative, digits: [0; 17], count: 0, exponent: 0 }
+
+    # True when the value is negative (including -0).
+    pub fn is_negative(self: @Decimal) -> bool
+        self.negative
+
+    # True for zero (either sign).
+    pub fn is_zero(self: @Decimal) -> bool
+        self.count == 0
+
+    # Significant digits, 0 to 17.
+    pub fn count(self: @Decimal) -> i64
+        self.count
+
+    # The power of ten on the first digit.
+    pub fn exponent(self: @Decimal) -> i64
+        self.exponent
+
+    # The i-th significant digit (0..9); i must be below count().
+    pub fn digit(self: @Decimal, i: i64) -> u8
+        self.digits[i]
+
+    # Write the shortest text of self at buf[at..] and return the index just
+    # past it. Plain notation for exponents -6..20 and scientific outside,
+    # as ECMAScript's Number#toString chooses; the sign of zero is written.
+    # The caller guarantees buf holds FLOAT_TEXT_MAX bytes.
+    fn write_into(self: @Decimal, buf: [u8], at: i64) -> i64
+        var pos: i64 = at
+        if self.negative
+            pos = float_put(buf, pos, 45)                  # '-'
+        if self.count == 0
+            return float_put(buf, pos, 48)                 # '0'
+
+        let nd: i64 = self.count
+        let exponent: i64 = self.exponent
+        let scale: i64 = exponent - (nd - 1)               # power on the last digit
+
+        if exponent >= 0 - 6 and exponent <= 20
+            if scale >= 0
+                for j in 0..nd
+                    pos = float_put(buf, pos, self.digits[j] + 48)
+                for j in 0..scale
+                    pos = float_put(buf, pos, 48)
+                return pos
+            let point: i64 = nd + scale
+            if point <= 0
+                pos = float_put(buf, pos, 48)              # '0'
+                pos = float_put(buf, pos, 46)              # '.'
+                var z: i64 = 0
+                while z < 0 - point
+                    pos = float_put(buf, pos, 48)
+                    z += 1
+                for j in 0..nd
+                    pos = float_put(buf, pos, self.digits[j] + 48)
+                return pos
+            for j in 0..nd
+                if j == point
+                    pos = float_put(buf, pos, 46)
+                pos = float_put(buf, pos, self.digits[j] + 48)
+            return pos
+
+        # Scientific: d[.ddd]e(+|-)N, with no zero padding on the exponent.
+        pos = float_put(buf, pos, self.digits[0] + 48)
+        if nd > 1
+            pos = float_put(buf, pos, 46)
+            for j in 1..nd
+                pos = float_put(buf, pos, self.digits[j] + 48)
+        pos = float_put(buf, pos, 101)                     # 'e'
+        var magnitude: i64 = exponent
+        if exponent < 0
+            pos = float_put(buf, pos, 45)
+            magnitude = 0 - exponent
+        else
+            pos = float_put(buf, pos, 43)
+        var exp_buf: [20]u8
+        let exp_digits: StrView = fmt_i64_into(@exp_buf, magnitude)
+        for e in 0..exp_digits.len
+            pos = float_put(buf, pos, exp_digits.get(e))
+        pos
+
+# What an f64 is, as data: a finite decimal, an infinity, or NaN.
+pub enum FloatValue
+    Finite(Decimal)
+    Infinite(bool)          # true for -inf
+    NaN
+
+# The shortest decimal of `v` that parses back to the same bits, or its
+# special class. Zero is a Finite Decimal with count 0, keeping its sign.
+pub fn decompose(v: f64) -> FloatValue
+    let bits: u64 = float_bits(v)
+    let negative: bool = (bits & FLOAT_SIGN_BIT) != 0
+    let expf: u64 = (bits & FLOAT_EXP_MASK) >> 52
+    let frac: u64 = bits & FLOAT_FRAC_MASK
+    if expf == 0x7FF
+        if frac != 0
+            return FloatValue.NaN
+        return FloatValue.Infinite(negative)
+    if expf == 0 and frac == 0
+        return FloatValue.Finite(Decimal.zero(negative))
+    var f: u64 = frac
+    var e: i64 = 0 - 1074
+    if expf != 0
+        f = frac | FLOAT_HIDDEN_BIT
+        e = (expf as i64) - 1075
+    # A power of two has a closer neighbour below, except at the bottom of
+    # the normal range, where the subnormal below has the same spacing.
+    let unequal: bool = frac == 0 and expf > 1
+    FloatValue.Finite(float_shortest_digits(f, e, unequal, negative))
+
+# Write the shortest round-trip text of `v` at the front of `buf` and return
+# it as a view; `buf` must hold FLOAT_TEXT_MAX bytes. Plain notation for
+# exponents -6..20, scientific outside; `inf`, `-inf` and `nan` for the
+# special values. The sign of zero is kept, so parse_f64 gives back the same
+# bits.
+pub fn format_f64_into(buf: [u8], v: f64) -> StrView
+    float_require(buf, FLOAT_TEXT_MAX, "format_f64_into: buffer shorter than 32 bytes")
+    match decompose(v)
+        FloatValue.Finite(d) =>
+            let end: i64 = d.write_into(buf, 0)
+            StrView { ptr: buf.ptr, len: end }
+        FloatValue.Infinite(negative) =>
+            var at: i64 = 0
+            if negative
+                at = float_put(buf, at, 45)
+            at = float_put(buf, at, 105)                   # 'i'
+            at = float_put(buf, at, 110)                   # 'n'
+            at = float_put(buf, at, 102)                   # 'f'
+            StrView { ptr: buf.ptr, len: at }
+        FloatValue.NaN =>
+            var at: i64 = 0
+            at = float_put(buf, at, 110)                   # 'n'
+            at = float_put(buf, at, 97)                    # 'a'
+            at = float_put(buf, at, 110)                   # 'n'
+            StrView { ptr: buf.ptr, len: at }
+
+# The shortest round-trip text of `v` in a new String.
+pub fn format_f64(v: f64) -> String
+    var buf: [FLOAT_TEXT_MAX]u8
+    let text: StrView = format_f64_into(@buf, v)
+    string_from(text)
+
+# ============================================================================
+# Internals
+# ============================================================================
+
+# One byte at buf[at]; return the next index.
+fn float_put(buf: [u8], at: i64, c: u8) -> i64
+    buf[at] = c
+    at + 1
+
+# Stop the program, rather than write past buf, when it cannot hold `need`.
+fn float_require(buf: [u8], need: i64, msg: StrView)
+    if buf.len < need
+        ritz_platform_fatal(msg.ptr, msg.len, 101)
+
+# The shortest digits of the finite, nonzero f64 with mantissa `f` and
+# exponent `e` (value f * 2^e), as a Decimal. Burger & Dybvig's free-format
+# algorithm, all quantities doubled to keep the ends integral: value = r/s,
+# the rounding interval reaching mm/s below it and mp/s above.
+fn float_shortest_digits(f: u64, e: i64, unequal: bool, negative: bool) -> Decimal
+    let even: bool = (f & 1) == 0
+    var r: FloatBig = FloatBig { n: 0, d: [0; 160] }
+    var s: FloatBig = FloatBig { n: 0, d: [0; 160] }
+    var mp: FloatBig = FloatBig { n: 0, d: [0; 160] }
+    var mm: FloatBig = FloatBig { n: 0, d: [0; 160] }
+    if e >= 0
+        if unequal
+            r.set_u64(f)
+            r.shl(e + 2)
+            s.set_u64(4)
+            mp.set_u64(1)
+            mp.shl(e + 1)
+            mm.set_u64(1)
+            mm.shl(e)
+        else
+            r.set_u64(f)
+            r.shl(e + 1)
+            s.set_u64(2)
+            mp.set_u64(1)
+            mp.shl(e)
+            mm.set_u64(1)
+            mm.shl(e)
+    else
+        if unequal
+            r.set_u64(f << 2)
+            s.set_u64(1)
+            s.shl(2 - e)
+            mp.set_u64(2)
+            mm.set_u64(1)
+        else
+            r.set_u64(f << 1)
+            s.set_u64(1)
+            s.shl(1 - e)
+            mp.set_u64(1)
+            mm.set_u64(1)
+
+    # k from log10(2) = 78913 / 2^18 (a hair low), minus one so the estimate
+    # never exceeds the answer; the loop below walks it up.
+    var flen: i64 = 0
+    var t: u64 = f
+    while t != 0
+        flen += 1
+        t = t >> 1
+    var k: i64 = float_floor_div((e + flen - 1) * 78913, 262144) - 1
+    if k >= 0
+        s.mul_pow10(k)
+    else
+        r.mul_pow10(0 - k)
+        mp.mul_pow10(0 - k)
+        mm.mul_pow10(0 - k)
+
+    # Smallest k with the top of the interval below 10^k.
+    loop
+        let c: Ordering = r.add_cmp(@mp, @s)
+        if c.is_gt() or (even and c.is_eq())
+            s.mul_add_small(10, 0)
+            k += 1
+        else
+            break
+
+    var out: Decimal = Decimal.zero(negative)
+    loop
+        r.mul_add_small(10, 0)
+        mp.mul_add_small(10, 0)
+        mm.mul_add_small(10, 0)
+        var d: u8 = 0
+        while r.cmp(@s).is_ge()
+            r.sub(@s)
+            d += 1
+        let lc: Ordering = r.cmp(@mm)
+        let low_ok: bool = lc.is_lt() or (even and lc.is_eq())
+        let hc: Ordering = r.add_cmp(@mp, @s)
+        let high_ok: bool = hc.is_gt() or (even and hc.is_eq())
+        if not low_ok and not high_ok
+            out.digits[out.count] = d
+            out.count += 1
+            continue
+        if low_ok and high_ok
+            # Both d and d+1 lie in the interval: take the nearer.
+            var r2: FloatBig = FloatBig { n: 0, d: [0; 160] }
+            r2.copy_from(@r)
+            r2.shl(1)
+            if r2.cmp(@s).is_ge()
+                d += 1
+        else if high_ok
+            d += 1
+        out.digits[out.count] = d
+        out.count += 1
+        break
+
+    out.exponent = k - 1
+    out

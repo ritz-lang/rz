@@ -79,6 +79,7 @@ pub fn main() -> i32
 | `endian.ritz` | `ritzlib.endian` | big- and little-endian integers in a byte span |
 | `errno.ritz` | `ritzlib.errno` | `Errno`, a typed kernel error code (AGAST #4248) |
 | `fd.ritz` | `ritzlib.fd` | Fd, an owned file descriptor with Result methods; pipe() |
+| `float.ritz` | `ritzlib.float` | f64 to and from decimal text, exactly |
 | `fmt.ritz` | `ritzlib.fmt` | formatting and printing: the one import |
 | `fmt/digits.ritz` | `ritzlib.fmt.digits` | the one integer-to-text digit routine |
 | `fmt/display.ritz` | `ritzlib.fmt.display` | the Display and Debug traits |
