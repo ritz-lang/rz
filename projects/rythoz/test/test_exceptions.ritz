@@ -1,0 +1,388 @@
+# test/test_exceptions.ritz - building exception tables and finding a handler.
+
+import lib.bytecode { Code, Opcode, code_new }
+import lib.exceptions { Builder, ExceptionClass, ExceptionTable, Protected, Unwind }
+import lib.exceptions { MAX_NESTING, exception_builder_new, exception_table }
+import lib.exceptions { protected_range, range_spec }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+
+# A tiny hierarchy for the unwinder: Child is a Base; Other is unrelated.
+enum TestClass
+    Base
+    Child
+    Other
+
+impl ExceptionClass for TestClass
+    fn is_caught_by(self: @TestClass, catch: @TestClass) -> bool
+        match catch
+            Base => match *self
+                Base => true
+                Child => true
+                Other => false
+            Child => match *self
+                Base => false
+                Child => true
+                Other => false
+            Other => match *self
+                Base => false
+                Child => false
+                Other => true
+
+# `n` NOPs: every code-unit offset in it is an instruction boundary.
+[[test_helper]]
+fn code_of_nops(n: i64) -> Code
+    var code: Code = code_new()
+    for _ in 0..n
+        match code.push(Opcode.Nop, 0)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "a NOP always fits"
+    code
+
+# A table holding one range that closes at `end`; the target sits at the end
+# of the code, outside the range.
+[[test_helper]]
+fn one_range(start: i64, end: i64, target: i64, depth: i64,
+             catch: Option<TestClass>) -> ExceptionTable<TestClass>
+    let code: Code = code_of_nops(end)
+    var b: Builder<TestClass> = exception_builder_new<TestClass>()
+    match b.push(@code, start, range_spec<TestClass>(target, depth, false, catch))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the range opens"
+    match b.pop(@code, end)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the range closes"
+    match b.finish()
+        Ok(t) => t
+        Err(_) =>
+            assert false, "the range closed"
+            exception_table(vec_new<Protected<TestClass>>())
+
+# The unwind `table` chooses for a raise at `offset`, failing when none does.
+[[test_helper]]
+fn handler_at(table: @ExceptionTable<TestClass>, offset: i64, raised: TestClass) -> Unwind
+    match table.find_handler(offset, raised)
+        Some(u) => u
+        None =>
+            assert false, "a handler catches this raise"
+            Unwind { target: 0, depth: 0, push_lasti: false }
+
+# Fail unless the raise at `offset` escapes every range in `table`.
+[[test_helper]]
+fn unwinds_out(table: @ExceptionTable<TestClass>, offset: i64, raised: TestClass)
+    match table.find_handler(offset, raised)
+        Some(_) =>
+            assert false, "no handler catches this raise"
+        None => pass
+
+[[test]]
+fn test_find_handler_takes_the_innermost_range_of_a_nested_try() -> i32
+    let code: Code = code_of_nops(21)
+    var b: Builder<TestClass> = exception_builder_new<TestClass>()
+    # The finally range wraps both the try body and the except body.
+    match b.push(@code, 0, range_spec<TestClass>(20, 0, false, None))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the finally range opens"
+    # The except range covers the try body.
+    match b.push(@code, 0, range_spec<TestClass>(10, 2, true, Some(Base)))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the except range opens"
+    match b.pop(@code, 10)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the except range closes"
+    match b.pop(@code, 15)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the finally range closes"
+    let table: ExceptionTable<TestClass> = match b.finish()
+        Ok(t) => t
+        Err(_) =>
+            assert false, "every range closed"
+            exception_table(vec_new<Protected<TestClass>>())
+
+    # Child is a Base, so the inner except catches it.
+    let caught: Unwind = handler_at(@table, 5, Child)
+    assert caught.target == 10, "the except handler"
+    assert caught.depth == 2, "the stack is cut to the except's depth"
+    assert caught.push_lasti, "the except pushes the faulting offset"
+
+    # Other is no Base, so the bare finally catches it.
+    let missed: Unwind = handler_at(@table, 5, Other)
+    assert missed.target == 20, "the finally handler"
+
+    # A raise in the except body is outside the except range.
+    let in_except: Unwind = handler_at(@table, 12, Child)
+    assert in_except.target == 20, "the finally still covers the except body"
+
+    unwinds_out(@table, 16, Child)
+    0
+
+[[test]]
+fn test_find_handler_matches_a_class_and_its_subclasses() -> i32
+    let table: ExceptionTable<TestClass> = one_range(0, 8, 8, 0, Some(Base))
+    assert handler_at(@table, 3, Base).target == 8, "Base catches Base"
+    assert handler_at(@table, 3, Child).target == 8, "Base catches Child"
+    unwinds_out(@table, 3, Other)
+    0
+
+[[test]]
+fn test_bare_except_catches_every_class() -> i32
+    let table: ExceptionTable<TestClass> = one_range(0, 8, 8, 0, None)
+    assert handler_at(@table, 3, Base).target == 8, "a bare except catches Base"
+    assert handler_at(@table, 3, Child).target == 8, "a bare except catches Child"
+    assert handler_at(@table, 3, Other).target == 8, "a bare except catches Other"
+    0
+
+[[test]]
+fn test_unmatched_raise_unwinds_out() -> i32
+    let table: ExceptionTable<TestClass> = one_range(0, 8, 8, 0, Some(Child))
+    unwinds_out(@table, 3, Other)
+    unwinds_out(@table, 9, Child)
+    0
+
+[[test]]
+fn test_builder_refuses_an_empty_range() -> i32
+    let code: Code = code_of_nops(2)
+    var b: Builder<TestClass> = exception_builder_new<TestClass>()
+    match b.push(@code, 1, range_spec<TestClass>(0, 0, false, None))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the range opens"
+    match b.pop(@code, 1)
+        Ok(_) =>
+            assert false, "end == start is empty"
+        Err(e) =>
+            match e
+                EmptyRange(start, end) =>
+                    assert start == 1 and end == 1, "the empty range"
+                _ =>
+                    assert false, "an empty range is the error"
+    0
+
+[[test]]
+fn test_builder_refuses_a_crossing_range() -> i32
+    let code: Code = code_of_nops(6)
+    var b: Builder<TestClass> = exception_builder_new<TestClass>()
+    match b.push(@code, 0, range_spec<TestClass>(4, 0, false, None))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the first range opens"
+    match b.pop(@code, 4)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the first range closes"
+    match b.push(@code, 2, range_spec<TestClass>(0, 0, false, None))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the second range opens"
+    match b.pop(@code, 6)
+        Ok(_) =>
+            assert false, "a crossing range is refused"
+        Err(e) =>
+            match e
+                CrossingRange(start, end) =>
+                    assert start == 2 and end == 6, "the crossing range"
+                _ =>
+                    assert false, "a crossing range is the error"
+    0
+
+[[test]]
+fn test_builder_refuses_a_handler_target_inside_its_range() -> i32
+    let code: Code = code_of_nops(4)
+    var b: Builder<TestClass> = exception_builder_new<TestClass>()
+    match b.push(@code, 0, range_spec<TestClass>(2, 0, false, None))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the range opens"
+    match b.pop(@code, 4)
+        Ok(_) =>
+            assert false, "a target inside the range would re-enter it"
+        Err(e) =>
+            match e
+                TargetInsideRange(target) =>
+                    assert target == 2, "the handler target"
+                _ =>
+                    assert false, "a target inside the range is the error"
+    0
+
+[[test]]
+fn test_builder_refuses_a_start_that_is_not_an_instruction_boundary() -> i32
+    var code: Code = code_new()
+    match code.push(Opcode.LoadGlobal, 0)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "LOAD_GLOBAL fits"
+    var b: Builder<TestClass> = exception_builder_new<TestClass>()
+    match b.push(@code, 1, range_spec<TestClass>(0, 0, false, None))
+        Ok(_) =>
+            assert false, "offset 1 is a cache unit"
+        Err(e) =>
+            match e
+                NotABoundary(start) =>
+                    assert start == 1, "the cache unit"
+                _ =>
+                    assert false, "a non-boundary start is the error"
+    0
+
+[[test]]
+fn test_builder_refuses_an_end_that_is_not_an_instruction_boundary() -> i32
+    var code: Code = code_new()
+    match code.push(Opcode.LoadGlobal, 0)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "LOAD_GLOBAL fits"
+    var b: Builder<TestClass> = exception_builder_new<TestClass>()
+    match b.push(@code, 0, range_spec<TestClass>(0, 0, false, None))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the range opens"
+    match b.pop(@code, 1)
+        Ok(_) =>
+            assert false, "offset 1 is a cache unit"
+        Err(e) =>
+            match e
+                NotABoundary(end) =>
+                    assert end == 1, "the cache unit"
+                _ =>
+                    assert false, "a non-boundary end is the error"
+    0
+
+[[test]]
+fn test_builder_refuses_a_target_outside_the_code() -> i32
+    let code: Code = code_of_nops(2)
+    var b: Builder<TestClass> = exception_builder_new<TestClass>()
+    match b.push(@code, 0, range_spec<TestClass>(9, 0, false, None))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the range opens"
+    match b.pop(@code, 2)
+        Ok(_) =>
+            assert false, "target 9 is past the code"
+        Err(e) =>
+            match e
+                BadTarget(target) =>
+                    assert target == 9, "the target"
+                _ =>
+                    assert false, "a target outside the code is the error"
+    0
+
+[[test]]
+fn test_builder_refuses_a_negative_stack_depth() -> i32
+    let code: Code = code_of_nops(2)
+    var b: Builder<TestClass> = exception_builder_new<TestClass>()
+    match b.push(@code, 0, range_spec<TestClass>(1, -1, false, None))
+        Ok(_) =>
+            assert false, "a depth below zero is no stack"
+        Err(e) =>
+            match e
+                BadDepth(depth) =>
+                    assert depth == -1, "the depth"
+                _ =>
+                    assert false, "a negative depth is the error"
+    0
+
+[[test]]
+fn test_builder_refuses_a_pop_with_no_open_range() -> i32
+    let code: Code = code_of_nops(2)
+    var b: Builder<TestClass> = exception_builder_new<TestClass>()
+    match b.pop(@code, 1)
+        Ok(_) =>
+            assert false, "nothing is open"
+        Err(e) =>
+            match e
+                NoOpenRange => pass
+                _ =>
+                    assert false, "no open range is the error"
+    0
+
+[[test]]
+fn test_builder_refuses_to_finish_with_an_open_range() -> i32
+    let code: Code = code_of_nops(2)
+    var b: Builder<TestClass> = exception_builder_new<TestClass>()
+    match b.push(@code, 0, range_spec<TestClass>(1, 0, false, None))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the range opens"
+    match b.finish()
+        Ok(_) =>
+            assert false, "a range is still open"
+        Err(e) =>
+            match e
+                UnclosedRange(start) =>
+                    assert start == 0, "the open range"
+                _ =>
+                    assert false, "an open range is the error"
+    0
+
+[[test]]
+fn test_builder_bounds_nesting_at_the_named_cap() -> i32
+    let code: Code = code_new()
+    var b: Builder<TestClass> = exception_builder_new<TestClass>()
+    for _ in 0..MAX_NESTING
+        match b.push(@code, 0, range_spec<TestClass>(0, 0, false, None))
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "a range below the cap opens"
+    assert MAX_NESTING == 1000, "the cap is one thousand"
+    assert b.depth() == MAX_NESTING, "all ranges below the cap stay open"
+    match b.push(@code, 0, range_spec<TestClass>(0, 0, false, None))
+        Ok(_) =>
+            assert false, "the cap refuses the next range"
+        Err(e) =>
+            match e
+                NestingTooDeep(limit) =>
+                    assert limit == MAX_NESTING, "the named cap"
+                _ =>
+                    assert false, "the nesting cap is the error"
+    0
+
+[[test]]
+fn test_table_emit_fills_the_code_exception_table() -> i32
+    var code: Code = code_of_nops(20)
+    var b: Builder<TestClass> = exception_builder_new<TestClass>()
+    match b.push(@code, 0, range_spec<TestClass>(18, 0, false, None))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the outer range opens"
+    match b.push(@code, 2, range_spec<TestClass>(10, 1, true, Some(Base)))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the inner range opens"
+    match b.pop(@code, 8)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the inner range closes"
+    match b.pop(@code, 18)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the outer range closes"
+    let table: ExceptionTable<TestClass> = match b.finish()
+        Ok(t) => t
+        Err(_) =>
+            assert false, "every range closed"
+            exception_table(vec_new<Protected<TestClass>>())
+    assert table.len() == 2, "two ranges"
+    match table.emit(@&code)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the code accepts both ranges"
+    assert code.exception_table.len() == 2, "both ranges reach the code"
+    0
+
+[[test]]
+fn test_hand_built_table_looks_up_innermost_first() -> i32
+    var entries: Vec<Protected<TestClass>> = vec_new<Protected<TestClass>>()
+    # Supplied inner first; the table orders them for lookup.
+    entries.push(protected_range<TestClass>(2, 8, range_spec<TestClass>(10, 1, true, Some(Base))))
+    entries.push(protected_range<TestClass>(0, 18, range_spec<TestClass>(18, 0, false, None)))
+    let table: ExceptionTable<TestClass> = exception_table<TestClass>(entries)
+    assert table.len() == 2, "two ranges"
+    assert handler_at(@table, 5, Base).target == 10, "the inner range wins at 5"
+    assert handler_at(@table, 12, Base).target == 18, "the outer covers the rest"
+    0

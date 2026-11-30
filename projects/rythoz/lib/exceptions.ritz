@@ -1,0 +1,255 @@
+# rythoz/exceptions.ritz - the zero-cost exception table and its unwinder.
+#
+# A code object carries a sorted table of protected ranges. Each range says:
+# while the instruction pointer is in `start..end`, a raise cuts the value
+# stack to `depth` and jumps to `target`. The code object holds the range in
+# an `ExceptionEntry`; the class a handler catches is kept beside it here,
+# because a class is a runtime value the bytecode cannot carry.
+#
+# A raise walks the covering ranges innermost first and takes the first whose
+# class catches it; when none does, the raise unwinds out of the code. A bare
+# `except` names no class and catches every one.
+#
+# `C` is a class handle: a small copy type such as the VM's handle or a test
+# enum, so a range, a spec and a table are copy types and the table owns only
+# its `Vec` buffer.
+
+import lib.bytecode { BytecodeError, Code, ExceptionEntry }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+# The deepest protected ranges may nest. The builder refuses one more, so a
+# malformed program cannot grow the unwinder's walk without bound.
+pub const MAX_NESTING: i64 = 1000
+
+# A class in the builtin exception hierarchy as the unwinder sees it. The VM's
+# class handle implements this, and a test implements it for a small enum, so
+# this module needs no VM types.
+pub trait ExceptionClass
+    # True when a value of this class is caught by a handler naming `catch`:
+    # a class catches itself and every subclass.
+    fn is_caught_by(self: @Self, catch: @Self) -> bool
+
+# Why the builder refused a protected range.
+pub enum ExceptionError
+    EmptyRange(i64, i64)        # end is not after start
+    NotABoundary(i64)           # start or end names no instruction start
+    BadTarget(i64)              # target is outside the code or mid-instruction
+    TargetInsideRange(i64)      # target lies in start..end and would re-enter
+    CrossingRange(i64, i64)     # partially overlaps a range without nesting
+    BadDepth(i64)               # a negative value-stack depth
+    NestingTooDeep(i64)         # one more than MAX_NESTING open ranges
+    NoOpenRange                 # pop with nothing open
+    UnclosedRange(i64)          # finish with a range still open
+
+# The handler a protected range opens: where execution continues, how far the
+# value stack is cut, whether the faulting offset is pushed for the traceback,
+# and the class caught. `catch` is None for a bare `except`.
+pub struct RangeSpec<C>
+    target: i64
+    depth: i64
+    push_lasti: bool
+    catch: Option<C>
+
+# One range and the class its handler catches. `catch` is None for a bare
+# `except`, which catches every class.
+pub struct Protected<C>
+    entry: ExceptionEntry
+    catch: Option<C>
+
+# A range being built, before `pop` fixes its end.
+struct OpenRange<C>
+    start: i64
+    target: i64
+    depth: i64
+    push_lasti: bool
+    catch: Option<C>
+
+# The exception table of one code object as it is emitted.
+pub struct Builder<C>
+    open: Vec<OpenRange<C>>
+    entries: Vec<Protected<C>>
+
+# The ordered exception table of one code object: ranges by ascending start,
+# and for a shared start the outer (longer) range first.
+pub struct ExceptionTable<C>
+    entries: Vec<Protected<C>>
+
+# Where a raise transfers and how far it cuts the value stack.
+pub struct Unwind
+    target: i64                 # the instruction to continue at
+    depth: i64                  # the value-stack size to cut back to
+    push_lasti: bool            # whether to push the faulting offset
+
+# The handler a protected range opens.
+pub fn range_spec<C>(target: i64, depth: i64, push_lasti: bool, catch: Option<C>) -> RangeSpec<C>
+    RangeSpec<C> {
+        target: target,
+        depth: depth,
+        push_lasti: push_lasti,
+        catch: catch,
+    }
+
+# One finished range with the class it catches, for a table built by hand
+# rather than by the builder.
+pub fn protected_range<C>(start: i64, end: i64, spec: RangeSpec<C>) -> Protected<C>
+    Protected<C> {
+        entry: ExceptionEntry {
+            start: start,
+            end: end,
+            target: spec.target,
+            depth: spec.depth,
+            push_lasti: spec.push_lasti,
+        },
+        catch: spec.catch,
+    }
+
+# The table the given ranges make. They may arrive in any order; the table
+# orders them for lookup.
+pub fn exception_table<C>(entries: Vec<Protected<C>>) -> ExceptionTable<C>
+    var ordered: Vec<Protected<C>> = vec_new<Protected<C>>()
+    for i in 0..entries.len()
+        insert_ordered(@&ordered, entries.get(i))
+    ExceptionTable<C> { entries: ordered }
+
+# An empty builder.
+pub fn exception_builder_new<C>() -> Builder<C>
+    Builder<C> {
+        open: vec_new<OpenRange<C>>(),
+        entries: vec_new<Protected<C>>(),
+    }
+
+impl<C> Builder<C>
+    # Open a protected range at `start`. `pop` fixes its end and validates the
+    # range against the code emitted so far. Err when `start` is not an
+    # instruction boundary, `spec.depth` is negative, more than MAX_NESTING
+    # ranges are already open, or `spec.target` is negative.
+    pub fn push(self: @&Builder<C>, code: @Code, start: i64,
+                spec: RangeSpec<C>) -> Result<(), ExceptionError>
+        if self.open.len() >= MAX_NESTING
+            return Err(ExceptionError.NestingTooDeep(MAX_NESTING))
+        if start < 0 or start > code.len() or not code.is_boundary(start)
+            return Err(ExceptionError.NotABoundary(start))
+        if spec.depth < 0
+            return Err(ExceptionError.BadDepth(spec.depth))
+        if spec.target < 0
+            return Err(ExceptionError.BadTarget(spec.target))
+        self.open.push(OpenRange<C> {
+            start: start,
+            target: spec.target,
+            depth: spec.depth,
+            push_lasti: spec.push_lasti,
+            catch: spec.catch,
+        })
+        Ok(())
+
+    # Close the innermost open range at `end` and add it to the table. Err when
+    # no range is open, `end` is not after `start` or is not an instruction
+    # boundary, the target is outside the code or inside the range, or the
+    # range crosses one already closed instead of nesting with it.
+    pub fn pop(self: @&Builder<C>, code: @Code, end: i64) -> Result<(), ExceptionError>
+        if self.open.len() == 0
+            return Err(ExceptionError.NoOpenRange)
+        let range: OpenRange<C> = self.open.get(self.open.len() - 1)
+        if end <= range.start
+            return Err(ExceptionError.EmptyRange(range.start, end))
+        if end > code.len() or not code.is_boundary(end)
+            return Err(ExceptionError.NotABoundary(end))
+        if range.target > code.len()
+            return Err(ExceptionError.BadTarget(range.target))
+        if range.target != code.len() and not code.is_boundary(range.target)
+            return Err(ExceptionError.BadTarget(range.target))
+        if range.target >= range.start and range.target < end
+            return Err(ExceptionError.TargetInsideRange(range.target))
+        for i in 0..self.entries.len()
+            let other: Protected<C> = self.entries.get(i)
+            if ranges_cross(range.start, end, other.entry.start, other.entry.end)
+                return Err(ExceptionError.CrossingRange(range.start, end))
+        self.open.pop()
+        let spec: RangeSpec<C> = RangeSpec<C> {
+            target: range.target,
+            depth: range.depth,
+            push_lasti: range.push_lasti,
+            catch: range.catch,
+        }
+        insert_ordered(@&self.entries, protected_range(range.start, end, spec))
+        Ok(())
+
+    # How many ranges are open: pushed and not yet popped.
+    pub fn depth(self: @Builder<C>) -> i64
+        self.open.len()
+
+    # The finished table. Err with UnclosedRange when a pushed range was never
+    # popped.
+    pub fn finish(self: @Builder<C>) -> Result<ExceptionTable<C>, ExceptionError>
+        if self.open.len() > 0
+            let range: OpenRange<C> = self.open.get(self.open.len() - 1)
+            return Err(ExceptionError.UnclosedRange(range.start))
+        var entries: Vec<Protected<C>> = vec_new<Protected<C>>()
+        for i in 0..self.entries.len()
+            entries.push(self.entries.get(i))
+        Ok(ExceptionTable<C> { entries: entries })
+
+impl<C> ExceptionTable<C>
+    # The number of protected ranges.
+    pub fn len(self: @ExceptionTable<C>) -> i64
+        self.entries.len()
+
+    # Add every range to `code`'s exception table. The ranges are already
+    # ordered; Err when the code refuses one.
+    pub fn emit(self: @ExceptionTable<C>, code: @&Code) -> Result<(), BytecodeError>
+        for i in 0..self.entries.len()
+            let item: Protected<C> = self.entries.get(i)
+            code.add_exception(item.entry)?
+        Ok(())
+
+impl<C: ExceptionClass> ExceptionTable<C>
+    # The handler a raise at `offset` of `raised` transfers to: the innermost
+    # covering range whose class catches it, or None to unwind out of the code.
+    pub fn find_handler(self: @ExceptionTable<C>, offset: i64, raised: C) -> Option<Unwind>
+        var i: i64 = self.entries.len() - 1
+        while i >= 0
+            let item: Protected<C> = self.entries.get(i)
+            let entry: ExceptionEntry = item.entry
+            if offset >= entry.start and offset < entry.end
+                let caught: bool = match item.catch
+                    None => true
+                    Some(catch) => raised.is_caught_by(@catch)
+                if caught
+                    return Some(Unwind {
+                        target: entry.target,
+                        depth: entry.depth,
+                        push_lasti: entry.push_lasti,
+                    })
+            i -= 1
+        None
+
+# True when `item` sorts before `other` for lookup: ascending start, and for a
+# shared start the outer (longer) range first, so a backward walk meets the
+# innermost range first.
+fn ordered_before(item: ExceptionEntry, other: ExceptionEntry) -> bool
+    if item.start != other.start
+        return item.start < other.start
+    item.end > other.end
+
+# Insert `item` into `entries`, which stays ordered.
+fn insert_ordered<C>(entries: @&Vec<Protected<C>>, item: Protected<C>)
+    var at: i64 = entries.len()
+    for i in 0..entries.len()
+        let existing: Protected<C> = entries.get(i)
+        if ordered_before(item.entry, existing.entry)
+            at = i
+            break
+    entries.insert(at, item)
+
+# True when two ranges partially overlap. Disjoint ranges and one wholly
+# inside the other are fine; a crossing pair is not.
+fn ranges_cross(start: i64, end: i64, other_start: i64, other_end: i64) -> bool
+    if end <= other_start or other_end <= start
+        return false
+    if start == other_start and end == other_end
+        return true
+    let inside: bool = start <= other_start and other_end <= end
+    let contains: bool = other_start <= start and end <= other_end
+    not (inside or contains)
