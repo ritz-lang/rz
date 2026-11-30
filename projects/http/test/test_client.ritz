@@ -1,0 +1,872 @@
+# test/test_client.ritz - the HTTP/1.1 client against canned byte streams
+#
+# Every parse rule is exercised without a socket: a CannedStream hands the
+# client a fixed response and records what it wrote. One test at the end
+# runs the same client over a real 127.0.0.1 socket.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net { Socket, socket_tcp }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.client { Client, client_new }
+import lib.message {
+    BodyMode, Headers, HttpError, Method, Request, Version, parse_head,
+}
+import lib.limits { H1_MAX_CHUNK_LINE, H1_MAX_HEADER_BYTES, H1_MAX_HEADERS }
+import lib.stream { Stream, StreamError, TcpStream }
+import lib.types { METHOD_DELETE, METHOD_GET, VERSION_HTTP10, VERSION_HTTP11 }
+
+# ============================================================================
+# A canned stream: fixed input bytes, written bytes recorded
+# ============================================================================
+
+struct CannedStream
+    input: Vec<u8>
+    pos: i64
+    written: Vec<u8>
+    limit: i64                  # most bytes one read returns
+
+impl Stream for CannedStream
+    fn read(self: @&CannedStream, buf: [u8]) -> Result<i64, StreamError>
+        let left: i64 = self.input.len - self.pos
+        let room: i64 = if buf.len < left then buf.len else left
+        let n: i64 = if self.limit < room then self.limit else room
+        for i in 0..n
+            buf[i] = self.input[self.pos + i]
+        self.pos += n
+        Ok(n)
+
+    fn write_all(self: @&CannedStream, data: [u8]) -> Result<(), StreamError>
+        self.written.push_span(data)
+        Ok(())
+
+# A client that reads `text` and starts at its first byte.
+fn canned(text: StrView) -> Client<CannedStream>
+    canned_by(text, 8192)
+
+# The same, with at most `limit` bytes per read, to force refills.
+fn canned_by(text: StrView, limit: i64) -> Client<CannedStream>
+    var input: Vec<u8> = vec_new<u8>()
+    input.push_view(text)
+    client_new(CannedStream { input: input, pos: 0, written: vec_new<u8>(), limit: limit })
+
+# `a` and `b` as one owned string, for a canned message too long for one line.
+fn joined(a: StrView, b: StrView) -> String
+    var out: String = string_from(a)
+    out.push_str(b)
+    out
+
+# The whole body of `c`, which must read without error.
+[[test_helper]]
+fn body_of<S: Stream>(c: @&Client<S>) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    match c.read_body_all(@&out)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the body reads without error"
+    out
+
+[[test_helper]]
+fn header_is(value: Option<StrView>, want: StrView) -> bool
+    match value
+        Some(v) => v.eq(want)
+        None => false
+
+[[test_helper]]
+fn is_body_unread(e: HttpError) -> bool
+    match e
+        HttpError.BodyUnread => true
+        _ => false
+
+[[test_helper]]
+fn is_header_too_large(e: HttpError) -> bool
+    match e
+        HttpError.HeaderSectionTooLarge => true
+        _ => false
+
+[[test]]
+fn test_method_and_version_bridge_the_old_codes() -> i32
+    match Method.from(METHOD_GET as u8)
+        Some(m) =>
+            let get: Method = m
+            assert get.code() == METHOD_GET, "GET code"
+        None =>
+            return 1
+    assert Method.from(0).is_none(), "no METHOD_* 0"
+    let get: Method = Method.Get
+    let get_token = get.wire()
+    assert get_token.eq("GET"), "the token"
+    let delete: Method = Method.Delete
+    let delete_token = delete.wire()
+    assert delete_token.eq("DELETE"), "another token"
+    assert delete.code() == METHOD_DELETE, "back to the old code"
+    assert not get.is_head(), "GET is not HEAD"
+    let head: Method = Method.Head
+    assert head.is_head(), "HEAD is HEAD"
+    match Version.from(VERSION_HTTP11 as u8)
+        Some(v) =>
+            let v11: Version = v
+            assert v11.code() == VERSION_HTTP11, "1.1 code"
+        None =>
+            return 2
+    let v10: Version = Version.Http10
+    assert v10.code() == VERSION_HTTP10, "1.0 code"
+    assert Version.from(99).is_none(), "not a version"
+    0
+
+# ============================================================================
+# Response head
+# ============================================================================
+
+[[test]]
+fn test_receive_parses_status_line() -> i32
+    var c = canned("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+    match c.receive()
+        Ok(resp) =>
+            assert resp.status() == 200, "status"
+            assert resp.reason().eq("OK"), "reason"
+            match resp.version()
+                Version.Http11 => pass
+                Version.Http10 =>
+                    return 4
+        Err(_) =>
+            return 1
+    0
+
+[[test]]
+fn test_receive_header_lookup_is_case_insensitive() -> i32
+    var c = canned("HTTP/1.1 200 OK\r\ncontent-length: 3\r\nX-Mixed-Case: yes\r\n\r\nabc")
+    match c.receive()
+        Ok(resp) =>
+            assert header_is(resp.header("Content-Length"), "3"), "lowercase field found"
+            assert header_is(resp.header("x-mixed-case"), "yes"), "mixed case found"
+            assert resp.header("absent").is_none(), "missing header is None"
+        Err(_) =>
+            return 1
+    0
+
+[[test]]
+fn test_receive_keeps_repeated_headers() -> i32
+    var c = canned("HTTP/1.1 200 OK\r\nX-A: 1\r\nX-A: 2\r\nX-B: 3\r\n\r\n")
+    match c.receive()
+        Ok(resp) =>
+            assert resp.headers().len() == 3, "all three kept"
+            assert resp.headers().count("x-a") == 2, "two X-A"
+            assert header_is(resp.header("X-A"), "1"), "find gives the first"
+            var all: Vec<StrView> = vec_new<StrView>()
+            resp.headers().find_all("X-A", @&all)
+            assert all.len() == 2, "both X-A values"
+            assert all[0].eq("1") and all[1].eq("2"), "in order"
+        Err(_) =>
+            return 1
+    0
+
+# ============================================================================
+# Body framing
+# ============================================================================
+
+[[test]]
+fn test_body_content_length() -> i32
+    var c = canned("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+    match c.receive()
+        Ok(resp) =>
+            match resp.body_mode()
+                BodyMode.ContentLength(n) =>
+                    assert n == 5, "the length"
+                _ =>
+                    assert false, "Content-Length framing"
+        Err(_) =>
+            return 1
+    let body = body_of(@&c)
+    assert body.as_view().eq("hello"), "the body"
+    0
+
+[[test]]
+fn test_body_chunked_with_extensions_and_trailers() -> i32
+    let raw = joined("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;part=one\r\nhello\r\n",
+        "6\r\n world\r\n0\r\nX-Sum: 11\r\n\r\n")
+    var c = canned(raw.as_view())
+    match c.receive()
+        Ok(resp) =>
+            match resp.body_mode()
+                BodyMode.Chunked => pass
+                _ =>
+                    assert false, "chunked framing"
+        Err(_) =>
+            return 1
+    let body = body_of(@&c)
+    assert body.as_view().eq("hello world"), "the decoded body"
+    assert header_is(c.trailers().find("X-Sum"), "11"), "the trailer survives"
+    0
+
+[[test]]
+fn test_body_until_close() -> i32
+    var c = canned("HTTP/1.1 200 OK\r\n\r\nbody until close")
+    match c.receive()
+        Ok(resp) =>
+            match resp.body_mode()
+                BodyMode.UntilClose => pass
+                _ =>
+                    assert false, "close-delimited framing"
+        Err(_) =>
+            return 1
+    let body = body_of(@&c)
+    assert body.as_view().eq("body until close"), "everything before EOF"
+    0
+
+[[test]]
+fn test_informational_responses_are_skipped() -> i32
+    let first = joined("HTTP/1.1 100 Continue\r\n\r\n",
+        "HTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\n")
+    let raw = joined(first.as_view(), "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+    var c = canned(raw.as_view())
+    match c.receive()
+        Ok(resp) =>
+            assert resp.status() == 200, "the final response"
+        Err(_) =>
+            return 1
+    assert body_of(@&c).as_view().eq("hi"), "its body"
+    0
+
+[[test]]
+fn test_switching_protocols_is_not_skipped() -> i32
+    let raw = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n"
+    var c = canned(raw)
+    match c.receive()
+        Ok(_) =>
+            return 1
+        Err(e) =>
+            match e
+                HttpError.UnsupportedUpgrade => pass
+                _ =>
+                    assert false, "101 is an upgrade this client cannot use"
+    0
+
+[[test]]
+fn test_head_response_has_no_body() -> i32
+    # An answer to HEAD may carry Content-Length but never the bytes; reading
+    # a body here would consume the next response.
+    var c = canned("HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n")
+    var req = Request.new(Method.Head, "/x")
+    match c.send(@req)
+        Ok(_) => pass
+        Err(_) =>
+            return 1
+    match c.receive()
+        Ok(resp) =>
+            match resp.body_mode()
+                BodyMode.NoBody => pass
+                _ =>
+                    assert false, "HEAD is bodiless"
+        Err(_) =>
+            return 2
+    assert body_of(@&c).len() == 0, "no bytes read"
+    0
+
+[[test]]
+fn test_204_and_304_have_no_body() -> i32
+    var c204 = canned("HTTP/1.1 204 No Content\r\nContent-Length: 10\r\n\r\n")
+    match c204.receive()
+        Ok(resp) =>
+            match resp.body_mode()
+                BodyMode.NoBody => pass
+                _ =>
+                    assert false, "204 is bodiless"
+        Err(_) =>
+            return 1
+    var c304 = canned("HTTP/1.1 304 Not Modified\r\nContent-Length: 10\r\n\r\n")
+    match c304.receive()
+        Ok(resp) =>
+            match resp.body_mode()
+                BodyMode.NoBody => pass
+                _ =>
+                    assert false, "304 is bodiless"
+        Err(_) =>
+            return 2
+    0
+
+[[test]]
+fn test_zero_content_length_is_no_body() -> i32
+    var c = canned("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+    match c.receive()
+        Ok(resp) =>
+            match resp.body_mode()
+                BodyMode.NoBody => pass
+                _ =>
+                    assert false, "zero length is no body"
+        Err(_) =>
+            return 1
+    0
+
+[[test]]
+fn test_205_reset_content_has_no_body() -> i32
+    # RFC 9110 15.3.6: a 205 is terminated by the empty line and can carry no
+    # content, so waiting for bytes here would hang a keep-alive connection.
+    var c = canned("HTTP/1.1 205 Reset Content\r\nContent-Length: 10\r\n\r\n")
+    match c.receive()
+        Ok(resp) =>
+            match resp.body_mode()
+                BodyMode.NoBody => pass
+                _ =>
+                    assert false, "205 is bodiless"
+        Err(_) =>
+            return 1
+    0
+
+# ============================================================================
+# Malformed and hostile input: an error, never a crash or a hang
+# ============================================================================
+
+[[test]]
+fn test_truncated_content_length_body_is_an_error() -> i32
+    var c = canned("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhel")
+    match c.receive()
+        Ok(_) => pass
+        Err(_) =>
+            return 1
+    var out: Vec<u8> = vec_new<u8>()
+    match c.read_body_all(@&out)
+        Ok(_) =>
+            return 2
+        Err(e) =>
+            match e
+                HttpError.TruncatedBody => pass
+                _ =>
+                    assert false, "a short body is TruncatedBody"
+    0
+
+[[test]]
+fn test_oversized_header_section_is_an_error() -> i32
+    var raw: String = string_from("HTTP/1.1 200 OK\r\nX: ")
+    for i in 0..H1_MAX_HEADER_BYTES
+        raw.push('a')
+    var c = canned(raw.as_view())
+    match c.receive()
+        Ok(_) =>
+            return 1
+        Err(e) =>
+            assert is_header_too_large(e), "the head is over the limit"
+    0
+
+[[test]]
+fn test_too_many_headers_is_an_error() -> i32
+    var raw: String = string_from("HTTP/1.1 200 OK\r\n")
+    for i in 0..(H1_MAX_HEADERS + 1)
+        raw.push_str("X-N: v\r\n")
+    raw.push_str("\r\n")
+    var c = canned(raw.as_view())
+    match c.receive()
+        Ok(_) =>
+            return 1
+        Err(e) =>
+            match e
+                HttpError.TooManyHeaders => pass
+                _ =>
+                    assert false, "one over H1_MAX_HEADERS"
+    0
+
+[[test]]
+fn test_bad_status_line_is_an_error() -> i32
+    var c = canned("NONSENSE\r\n\r\n")
+    match c.receive()
+        Ok(_) =>
+            return 1
+        Err(e) =>
+            match e
+                HttpError.BadStatusLine => pass
+                _ =>
+                    assert false, "not a status line"
+    0
+
+[[test]]
+fn test_bad_header_line_is_an_error() -> i32
+    var c = canned("HTTP/1.1 200 OK\r\nNoColonHere\r\n\r\n")
+    match c.receive()
+        Ok(_) =>
+            return 1
+        Err(e) =>
+            match e
+                HttpError.BadHeaderLine => pass
+                _ =>
+                    assert false, "a field with no colon"
+    0
+
+[[test]]
+fn test_bad_content_length_is_an_error() -> i32
+    var c = canned("HTTP/1.1 200 OK\r\nContent-Length: five\r\n\r\n")
+    match c.receive()
+        Ok(_) =>
+            return 1
+        Err(e) =>
+            match e
+                HttpError.BadContentLength => pass
+                _ =>
+                    assert false, "non-numeric length"
+    0
+
+[[test]]
+fn test_content_length_with_transfer_encoding_is_an_error() -> i32
+    var c = canned("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n")
+    match c.receive()
+        Ok(_) =>
+            return 1
+        Err(e) =>
+            match e
+                HttpError.ConflictingFraming => pass
+                _ =>
+                    assert false, "CL with TE is a framing conflict"
+    0
+
+[[test]]
+fn test_unsupported_transfer_encoding_is_an_error() -> i32
+    var c = canned("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n")
+    match c.receive()
+        Ok(_) =>
+            return 1
+        Err(e) =>
+            match e
+                HttpError.UnsupportedTransferEncoding => pass
+                _ =>
+                    assert false, "only chunked is understood"
+    0
+
+[[test]]
+fn test_bad_chunk_size_is_an_error() -> i32
+    var c = canned("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")
+    match c.receive()
+        Ok(_) => pass
+        Err(_) => return 1
+    var out: Vec<u8> = vec_new<u8>()
+    match c.read_body_all(@&out)
+        Ok(_) =>
+            return 2
+        Err(e) =>
+            match e
+                HttpError.BadChunkSize => pass
+                _ =>
+                    assert false, "not hex"
+    0
+
+[[test]]
+fn test_overlong_chunk_size_line_is_an_error() -> i32
+    var raw: String = string_from("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+    for i in 0..(H1_MAX_CHUNK_LINE + 1)
+        raw.push('a')
+    var c = canned(raw.as_view())
+    match c.receive()
+        Ok(_) => pass
+        Err(_) => return 1
+    var out: Vec<u8> = vec_new<u8>()
+    match c.read_body_all(@&out)
+        Ok(_) =>
+            return 2
+        Err(e) =>
+            match e
+                HttpError.ChunkLineTooLong => pass
+                _ =>
+                    assert false, "the size line is over the limit"
+    0
+
+[[test]]
+fn test_truncated_chunk_is_an_error() -> i32
+    var c = canned("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel")
+    match c.receive()
+        Ok(_) => pass
+        Err(_) =>
+            return 1
+    var out: Vec<u8> = vec_new<u8>()
+    match c.read_body_all(@&out)
+        Ok(_) =>
+            return 2
+        Err(e) =>
+            match e
+                HttpError.TruncatedBody => pass
+                _ =>
+                    assert false, "the chunk data is short"
+    0
+
+[[test]]
+fn test_bad_chunk_terminator_is_an_error() -> i32
+    var c = canned("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nAXX")
+    match c.receive()
+        Ok(_) => pass
+        Err(_) =>
+            return 1
+    var out: Vec<u8> = vec_new<u8>()
+    match c.read_body_all(@&out)
+        Ok(_) =>
+            return 2
+        Err(e) =>
+            match e
+                HttpError.BadChunkTerminator => pass
+                _ =>
+                    assert false, "chunk data must end CRLF"
+    0
+
+# ============================================================================
+# The exchange state: one body at a time
+# ============================================================================
+
+[[test]]
+fn test_receive_refuses_while_the_last_body_is_unread() -> i32
+    let first = joined("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc",
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+    let raw = first
+    var c = canned(raw.as_view())
+    match c.receive()
+        Ok(_) => pass
+        Err(_) =>
+            return 1
+    match c.receive()
+        Ok(_) =>
+            return 2
+        Err(e) =>
+            assert is_body_unread(e), "the first body is still on the stream"
+    assert body_of(@&c).as_view().eq("abc"), "reading it clears the way"
+    match c.receive()
+        Ok(resp) =>
+            assert resp.status() == 200, "the second response"
+        Err(_) =>
+            return 3
+    0
+
+# ============================================================================
+# The request side
+# ============================================================================
+
+[[test]]
+fn test_send_writes_a_get_with_headers() -> i32
+    var c = canned("")
+    var req = Request.new(Method.Get, "/hello")
+    req.add_header("Host", "example.com")
+    match c.send(@req)
+        Ok(_) => pass
+        Err(_) =>
+            return 1
+    let want = joined("GET /hello HTTP/1.1\r\n", "Host: example.com\r\n\r\n")
+    let seen = c.stream()
+    assert seen.written.as_view().eq(want.as_view()), "the request bytes"
+    0
+
+[[test]]
+fn test_send_adds_content_length_for_a_body() -> i32
+    var c = canned("")
+    var req = Request.new(Method.Post, "/x")
+    req.set_body("ab")
+    match c.send(@req)
+        Ok(_) => pass
+        Err(_) =>
+            return 1
+    let want = joined("POST /x HTTP/1.1\r\nContent-Length: 2\r\n\r\n", "ab")
+    let seen = c.stream()
+    assert seen.written.as_view().eq(want.as_view()), "framed body"
+    0
+
+[[test]]
+fn test_send_refuses_a_mismatched_content_length() -> i32
+    var c = canned("")
+    var req = Request.new(Method.Post, "/x")
+    req.add_header("Content-Length", "9")
+    req.set_body("ab")
+    match c.send(@req)
+        Ok(_) =>
+            return 1
+        Err(e) =>
+            match e
+                HttpError.RequestLengthMismatch => pass
+                _ =>
+                    assert false, "9 declared, 2 sent"
+    0
+
+[[test]]
+fn test_send_refuses_crlf_in_the_target_or_a_header() -> i32
+    var c1 = canned("")
+    var bad_target = Request.new(Method.Get, "/x\r\nInjected: 1")
+    match c1.send(@bad_target)
+        Ok(_) =>
+            return 1
+        Err(e) =>
+            match e
+                HttpError.InvalidRequest => pass
+                _ =>
+                    assert false, "CRLF in the target"
+    var c3 = canned("")
+    var tab_target = Request.new(Method.Get, "/x\ty")
+    match c3.send(@tab_target)
+        Ok(_) =>
+            return 2
+        Err(e) =>
+            match e
+                HttpError.InvalidRequest => pass
+                _ =>
+                    assert false, "a control byte in the target"
+    var c2 = canned("")
+    var bad_header = Request.new(Method.Get, "/x")
+    bad_header.add_header("X-Ok", "v\r\nInjected: 1")
+    match c2.send(@bad_header)
+        Ok(_) =>
+            return 3
+        Err(e) =>
+            match e
+                HttpError.InvalidRequest => pass
+                _ =>
+                    assert false, "CRLF in a header value"
+    var c4 = canned("")
+    var bad_name = Request.new(Method.Get, "/x")
+    bad_name.add_header("X Bad", "v")
+    match c4.send(@bad_name)
+        Ok(_) =>
+            return 4
+        Err(e) =>
+            match e
+                HttpError.InvalidRequest => pass
+                _ =>
+                    assert false, "a space in a header name"
+    0
+
+[[test]]
+fn test_send_refuses_a_user_transfer_encoding() -> i32
+    var c = canned("")
+    var req = Request.new(Method.Post, "/x")
+    req.add_header("Transfer-Encoding", "chunked")
+    match c.send(@req)
+        Ok(_) =>
+            return 1
+        Err(e) =>
+            match e
+                HttpError.UnsupportedTransferEncoding => pass
+                _ =>
+                    assert false, "send frames the body itself"
+    0
+
+[[test]]
+fn test_body_survives_short_reads() -> i32
+    # Three bytes per read: the buffer compacts and refills mid-body.
+    var c = canned_by("HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nhello world", 3)
+    match c.receive()
+        Ok(_) => pass
+        Err(_) =>
+            return 1
+    assert body_of(@&c).as_view().eq("hello world"), "the body"
+    0
+
+[[test]]
+fn test_chunked_body_survives_short_reads() -> i32
+    let raw = joined("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+        "6\r\n world\r\n0\r\nX-Sum: 11\r\n\r\n")
+    var c = canned_by(raw.as_view(), 2)
+    match c.receive()
+        Ok(_) => pass
+        Err(_) =>
+            return 1
+    assert body_of(@&c).as_view().eq("hello world"), "the decoded body"
+    assert header_is(c.trailers().find("X-Sum"), "11"), "the trailer"
+    0
+
+[[test]]
+fn test_request_accessors() -> i32
+    var req = Request.new(Method.Post, "/a?b=1")
+    assert req.method().code() == METHOD_POST, "method"
+    assert req.target().eq("/a?b=1"), "target"
+    assert req.headers().is_empty(), "no fields yet"
+    assert req.set_body("xy"), "the body copies"
+    assert req.body().len == 2, "two body bytes"
+    0
+
+[[test]]
+fn test_headers_expose_fields_in_order() -> i32
+    var c = canned("HTTP/1.1 200 OK\r\nA: 1\r\nB: 2\r\n\r\n")
+    match c.receive()
+        Ok(resp) =>
+            assert resp.headers().len() == 2, "two fields"
+            assert resp.headers().name_at(0).eq("A"), "first name"
+            assert resp.headers().value_at(0).eq("1"), "first value"
+            assert resp.headers().name_at(1).eq("B"), "second name"
+            assert resp.headers().value_at(1).eq("2"), "second value"
+        Err(_) =>
+            return 1
+    0
+
+[[test]]
+fn test_error_describe_names_the_failure() -> i32
+    var c = canned("NONSENSE\r\n\r\n")
+    match c.receive()
+        Ok(_) =>
+            return 1
+        Err(e) =>
+            let text = e.describe()
+            let view = text.as_view()
+            assert view.eq("malformed status line"), "status line text"
+    let closed_err: StreamError = StreamError.Closed
+    let closed = closed_err.describe()
+    let closed_view = closed.as_view()
+    assert closed_view.eq("connection closed"), "closed text"
+    0
+
+[[test]]
+fn test_read_body_returns_one_piece_at_a_time() -> i32
+    var c = canned_by("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", 2)
+    match c.receive()
+        Ok(_) => pass
+        Err(_) =>
+            return 1
+    var out: Vec<u8> = vec_new<u8>()
+    let first: i64 = match c.read_body(@&out)
+        Ok(n) => n
+        Err(_) =>
+            return 2
+    assert first > 0 and first < 5, "a piece, not the whole body"
+    match c.read_body_all(@&out)
+        Ok(_) => pass
+        Err(_) =>
+            return 3
+    assert out.as_view().eq("hello"), "every piece together"
+    0
+
+[[test]]
+fn test_headers_clear_empties_the_list() -> i32
+    var h = Headers.new()
+    h.add("X-A", "1")
+    h.add("X-A", "2")
+    assert h.len() == 2, "two fields"
+    h.clear()
+    assert h.is_empty(), "cleared"
+    assert h.find("X-A").is_none(), "no field left"
+    0
+
+[[test]]
+fn test_parse_head_reads_status_and_fields() -> i32
+    match parse_head("HTTP/1.1 201 Created\r\nX-A: one\r\n\r\n".as_bytes())
+        Ok(resp) =>
+            assert resp.status() == 201, "status"
+            assert resp.reason().eq("Created"), "reason"
+            assert header_is(resp.header("x-a"), "one"), "field"
+            match resp.body_mode()
+                BodyMode.NoBody => pass
+                _ =>
+                    assert false, "a head alone has no body"
+        Err(_) =>
+            return 1
+    0
+
+[[test]]
+fn test_set_body_mode_changes_the_framing() -> i32
+    match parse_head("HTTP/1.1 200 OK\r\n\r\n".as_bytes())
+        Ok(resp) =>
+            var r = resp
+            r.set_body_mode(BodyMode.Chunked)
+            match r.body_mode()
+                BodyMode.Chunked => pass
+                _ =>
+                    assert false, "the framing is replaced"
+        Err(_) =>
+            return 1
+    0
+
+[[test]]
+fn test_framing_reads_the_head_and_the_method() -> i32
+    let first = joined("HTTP/1.1 200 OK\r\n", "Content-Length: 4\r\n\r\n")
+    var c = canned(first.as_view())
+    match c.receive()
+        Ok(resp) =>
+            match resp.framing(Method.Head)
+                Ok(mode) =>
+                    match mode
+                        BodyMode.NoBody => pass
+                        _ =>
+                            assert false, "HEAD never has a body"
+                Err(_) =>
+                    return 1
+            match resp.body_mode()
+                BodyMode.ContentLength(n) =>
+                    assert n == 4, "GET takes the length"
+                _ =>
+                    assert false, "Content-Length framing"
+        Err(_) =>
+            return 2
+    0
+
+# ============================================================================
+# The same client over a real loopback socket
+# ============================================================================
+
+fn ends_with_crlfcrlf(buf: @Vec<u8>) -> bool
+    if buf.len < 4
+        return false
+    buf[buf.len - 4] == '\r' and buf[buf.len - 3] == '\n' and
+        buf[buf.len - 2] == '\r' and buf[buf.len - 1] == '\n'
+
+[[test]]
+fn test_loopback_exchange_over_tcp() -> i32
+    # Port 0: the kernel picks, and the test reads the port back. Picking a
+    # free port and binding it later would race another process onto it.
+    var listener: Socket = match socket_tcp()
+        Ok(s) => s
+        Err(_) =>
+            assert false, "listener socket"
+            return 1
+    match listener.bind("127.0.0.1", 0)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "bind 127.0.0.1:0"
+            return 2
+    let port: i32 = match listener.local_port()
+        Ok(p) => p
+        Err(_) =>
+            assert false, "read the bound port"
+            return 3
+    match listener.listen(1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "listen"
+            return 4
+
+    let stream: TcpStream = match TcpStream.connect("127.0.0.1", port)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "connect"
+            return 5
+    var c = client_new(stream)
+    var req = Request.new(Method.Get, "/hello")
+    req.add_header("Host", "127.0.0.1")
+    match c.send(@req)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "send"
+            return 6
+
+    var server: Socket = match listener.accept()
+        Ok(s) => s
+        Err(_) =>
+            assert false, "accept"
+            return 7
+    var got: Vec<u8> = vec_new<u8>()
+    var complete: bool = false
+    while not complete
+        let n: i64 = match server.recv(@&got, 4096)
+            Ok(k) => k
+            Err(_) =>
+                return 8
+        if n == 0
+            break
+        complete = ends_with_crlfcrlf(@&got)
+    let want = joined("GET /hello HTTP/1.1\r\n", "Host: 127.0.0.1\r\n\r\n")
+    assert got.as_view().eq(want.as_view()), "the server saw the request"
+
+    match server.send_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "server write"
+            return 9
+
+    match c.receive()
+        Ok(resp) =>
+            assert resp.status() == 200, "status"
+        Err(_) =>
+            return 10
+    assert body_of(@&c).as_view().eq("hello"), "the body over TCP"
+    0

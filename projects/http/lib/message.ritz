@@ -1,0 +1,499 @@
+# lib/message.ritz - the client-facing HTTP/1.1 request, response and headers.
+#
+# A Request is what goes on the wire; a Response is a received head, with its
+# body still on the stream. This module owns the types, the text checks that
+# keep a request from splitting itself, the serializer, the head parser and
+# the body-framing rules (RFC 9112 6.1-6.3). lib.client moves the bytes.
+
+import ritzlib.drop
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.ptr { ptr_read }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_with_cap }
+import ritzlib.strview { StrView }
+
+import lib.h1_framing { h1_parse_decimal }
+import lib.h1_request { h1_parse_header }
+import lib.h1_response { H1Response, h1_response_init, h1_parse_status_line }
+import lib.limits
+import lib.stream { StreamError }
+
+# ============================================================================
+# Errors
+# ============================================================================
+
+# Why an exchange failed. The stream's own failure is wrapped, so a caller
+# sees one error type and can still tell a closed connection from a
+# malformed message.
+pub enum HttpError
+    Io(StreamError)                 # the byte stream itself failed
+    Closed                          # the stream ended inside a message head
+    BadStatusLine                   # not "HTTP/1.x NNN reason"
+    BadHeaderLine                   # a header line with no colon, or malformed
+    TooManyHeaders                  # over limits.H1_MAX_HEADERS
+    HeaderSectionTooLarge           # the head over limits.H1_MAX_HEADER_BYTES
+    TrailersTooLarge          # a trailer section over the same limit
+    BadContentLength                # a Content-Length that is not one number
+    ConflictingFraming              # Content-Length together with Transfer-Encoding
+    UnsupportedTransferEncoding     # a coding other than chunked
+    UnsupportedUpgrade              # 101: this client cannot switch protocols
+    BadChunkSize                    # a chunk-size line that is not hex
+    ChunkLineTooLong                # over limits.H1_MAX_CHUNK_LINE
+    BadChunkTerminator              # chunk data not followed by CRLF
+    TruncatedBody                   # the stream ended before the body did
+    BodyUnread                      # receive() with the last body still on the stream
+    InvalidRequest                  # a target or header that would split the request
+    RequestLengthMismatch           # a declared Content-Length that is not the body
+
+impl HttpError
+    # The failure as one line for a log or a diagnostic.
+    pub fn describe(self: HttpError) -> String
+        match self
+            Io(e) => e.describe()
+            Closed => string_from("connection closed inside the message")
+            BadStatusLine => string_from("malformed status line")
+            BadHeaderLine => string_from("malformed header line")
+            TooManyHeaders => string_from("too many headers")
+            HeaderSectionTooLarge => string_from("header section too large")
+            TrailersTooLarge => string_from("trailer section too large")
+            BadContentLength => string_from("malformed Content-Length")
+            ConflictingFraming => string_from("Content-Length with Transfer-Encoding")
+            UnsupportedTransferEncoding => string_from("unsupported Transfer-Encoding")
+            UnsupportedUpgrade => string_from("protocol upgrade is not supported")
+            BadChunkSize => string_from("malformed chunk size")
+            ChunkLineTooLong => string_from("chunk-size line too long")
+            BadChunkTerminator => string_from("chunk data not followed by CRLF")
+            TruncatedBody => string_from("body shorter than its framing")
+            BodyUnread => string_from("the previous response body is unread")
+            InvalidRequest => string_from("request text would split the request")
+            RequestLengthMismatch => string_from("Content-Length does not match the body")
+
+# ============================================================================
+# Headers
+# ============================================================================
+
+struct Header
+    name: String
+    value: String
+
+# An ordered list of fields, repeats kept. The views it hands out point into
+# its own strings, so they live no longer than the Headers.
+pub struct Headers
+    items: Vec<Header>
+
+impl Headers
+    # An empty list.
+    pub fn new() -> Headers
+        Headers { items: vec_new<Header>() }
+
+    # Drop every field. Views taken before this are invalid.
+    pub fn clear(self: @&Headers)
+        let base: *Header = self.items.as_ptr()
+        let n: i64 = self.items.len
+        self.items.len = 0
+        # Each move releases the field's two Strings; the pointer is into
+        # the Vec's own buffer, still ours, and i < n.
+        for i in 0..n
+            let old: Header = ptr_read<Header>(base + i)
+
+    # Append a field. The name and value are copied, so repeats are kept.
+    pub fn add(self: @&Headers, name: StrView, value: StrView)
+        self.items.push(Header { name: string_from(name), value: string_from(value) })
+
+    # The number of fields, repeats counted separately.
+    pub fn len(self: @Headers) -> i64
+        self.items.len
+
+    # True when there are no fields.
+    pub fn is_empty(self: @Headers) -> bool
+        self.items.len == 0
+
+    # The name of field `i`; `i` must be in 0..len().
+    pub fn name_at(self: @Headers, i: i64) -> StrView
+        self.items[i].name.as_view()
+
+    # The value of field `i`; `i` must be in 0..len().
+    pub fn value_at(self: @Headers, i: i64) -> StrView
+        self.items[i].value.as_view()
+
+    # The value of the first field named `name`, case-insensitively, or None.
+    pub fn find(self: @Headers, name: StrView) -> Option<StrView>
+        for i in 0..self.items.len
+            if eq_ci(self.items[i].name.as_view(), name)
+                return Some(self.items[i].value.as_view())
+        None
+
+    # How many fields are named `name`, case-insensitively.
+    pub fn count(self: @Headers, name: StrView) -> i64
+        var n: i64 = 0
+        for i in 0..self.items.len
+            if eq_ci(self.items[i].name.as_view(), name)
+                n += 1
+        n
+
+    # Append every value named `name` to `out`, in order. Returns the count.
+    pub fn find_all(self: @Headers, name: StrView, out: @&Vec<StrView>) -> i64
+        var n: i64 = 0
+        for i in 0..self.items.len
+            if eq_ci(self.items[i].name.as_view(), name)
+                out.push(self.items[i].value.as_view())
+                n += 1
+        n
+
+impl Drop for Headers
+    fn drop(self: @&Headers)
+        self.clear()
+
+# ============================================================================
+# Method and version
+# ============================================================================
+
+# A request method. Each value is its old METHOD_* code, so Method.from
+# reads one and code() writes it; the wire token is wire().
+pub enum Method: u8
+    Get = 1                         # lib.types' METHOD_GET
+    Post = 2                        # METHOD_POST
+    Put = 3                         # METHOD_PUT
+    Delete = 4                      # METHOD_DELETE
+    Head = 5                        # METHOD_HEAD
+    Options = 6                     # METHOD_OPTIONS
+    Patch = 7                       # METHOD_PATCH
+    Connect = 8                     # METHOD_CONNECT
+    Trace = 9                       # METHOD_TRACE
+
+impl Method
+    # The token as it goes on the request line.
+    pub fn wire(self: Method) -> StrView
+        match self
+            Method.Get => "GET"
+            Method.Post => "POST"
+            Method.Put => "PUT"
+            Method.Delete => "DELETE"
+            Method.Head => "HEAD"
+            Method.Options => "OPTIONS"
+            Method.Patch => "PATCH"
+            Method.Connect => "CONNECT"
+            Method.Trace => "TRACE"
+
+    # The method's old METHOD_* code, for code that still speaks it.
+    pub fn code(self: Method) -> i32
+        (self as u8) as i32
+
+    # True for HEAD, the only method whose response is always bodiless.
+    pub fn is_head(self: Method) -> bool
+        match self
+            Method.Head => true
+            _ => false
+
+# The HTTP version a status line names. Each value is its old VERSION_*
+# code, so Version.from reads one and code() writes it.
+pub enum Version: u8
+    Http10 = 10                     # lib.types' VERSION_HTTP10
+    Http11 = 11                     # VERSION_HTTP11
+
+impl Version
+    # The version's old VERSION_HTTP* code.
+    pub fn code(self: Version) -> i32
+        (self as u8) as i32
+
+# ============================================================================
+# Request
+# ============================================================================
+
+# One outgoing request. `target` is the origin-form path and query
+# ("/path?query"); the caller sets Host and every other field.
+pub struct Request
+    method: Method
+    target: String
+    headers: Headers
+    body: Vec<u8>
+
+impl Request
+    # A request with no fields and no body.
+    pub fn new(method: Method, target: StrView) -> Request
+        Request {
+            method: method,
+            target: string_from(target),
+            headers: Headers.new(),
+            body: vec_new<u8>(),
+        }
+
+    # Append a field. Repeats are kept.
+    pub fn add_header(self: @&Request, name: StrView, value: StrView)
+        self.headers.add(name, value)
+
+    # Replace the body. False when the copy could not be allocated.
+    pub fn set_body(self: @&Request, body: [u8]) -> bool
+        self.body.clear()
+        self.body.push_span(body)
+
+    # The method the request was built with.
+    pub fn method(self: @Request) -> Method
+        self.method
+
+    # The origin-form target, as sent.
+    pub fn target(self: @Request) -> StrView
+        self.target.as_view()
+
+    # The request's fields, borrowed.
+    pub fn headers(self: @Request) -> @Headers
+        @self.headers
+
+    # The body, a view into the request; send() frames it with Content-Length.
+    pub fn body(self: @Request) -> [u8]
+        span_from_vec<u8>(@self.body)
+
+    # Why the request cannot be put on the wire, or Ok when it can. A target
+    # or field that would split the request is Err(InvalidRequest); a
+    # Content-Length that is not the body's is Err(RequestLengthMismatch); a
+    # caller-set Transfer-Encoding is Err(UnsupportedTransferEncoding).
+    pub fn validate(self: @Request) -> Result<(), HttpError>
+        if not valid_target(self.target.as_view())
+            return Err(HttpError.InvalidRequest)
+        for i in 0..self.headers.len()
+            if not valid_header_name(self.headers.name_at(i))
+                return Err(HttpError.InvalidRequest)
+            if not valid_header_value(self.headers.value_at(i))
+                return Err(HttpError.InvalidRequest)
+        if self.headers.count("Transfer-Encoding") > 0
+            return Err(HttpError.UnsupportedTransferEncoding)
+        let cl_count: i64 = self.headers.count("Content-Length")
+        if cl_count > 1
+            return Err(HttpError.InvalidRequest)
+        if cl_count == 1
+            let text: StrView = match self.headers.find("Content-Length")
+                Some(v) => v
+                None => return Err(HttpError.InvalidRequest)
+            let declared: i64 = h1_parse_decimal(text)
+            if declared < 0
+                return Err(HttpError.InvalidRequest)
+            if declared != self.body.len()
+                return Err(HttpError.RequestLengthMismatch)
+        Ok(())
+
+    # The request as bytes: request line (HTTP/1.1), every field, a
+    # Content-Length when there is a body and none was given, the empty line,
+    # then the body. Call validate() first.
+    pub fn serialize(self: @Request) -> String
+        var out: String = string_with_cap(256 + self.body.len())
+        out.push_str(self.method.wire())
+        out.push(' ')
+        out.push_str(self.target.as_view())
+        out.push_str(" HTTP/1.1\r\n")
+        for i in 0..self.headers.len()
+            out.push_str(self.headers.name_at(i))
+            out.push_str(": ")
+            out.push_str(self.headers.value_at(i))
+            out.push_str("\r\n")
+        if self.body.len() > 0 and self.headers.count("Content-Length") == 0
+            out.push_str("Content-Length: ")
+            out.push_i64(self.body.len())
+            out.push_str("\r\n")
+        out.push_str("\r\n")
+        if self.body.len() > 0
+            out.push_span(span_from_vec<u8>(@self.body))
+        out
+
+# ============================================================================
+# Response
+# ============================================================================
+
+# How the response body is delimited on the stream.
+pub enum BodyMode
+    NoBody
+    ContentLength(i64)              # this many bytes follow
+    Chunked                         # chunked transfer coding
+    UntilClose                      # every byte until the stream ends
+
+# A received response head. Its body is still on the stream; read it through
+# the Client that received it.
+pub struct Response
+    version: Version
+    status: u16
+    reason: String
+    headers: Headers
+    body: BodyMode
+
+impl Response
+    # The HTTP version of the status line.
+    pub fn version(self: @Response) -> Version
+        self.version
+
+    # The status code, e.g. 200.
+    pub fn status(self: @Response) -> u16
+        self.status
+
+    # The reason phrase, e.g. "OK".
+    pub fn reason(self: @Response) -> StrView
+        self.reason.as_view()
+
+    # The response's fields, borrowed. Repeats are kept.
+    pub fn headers(self: @Response) -> @Headers
+        @self.headers
+
+    # The first field named `name`, case-insensitively, or None.
+    pub fn header(self: @Response, name: StrView) -> Option<StrView>
+        self.headers.find(name)
+
+    # How the body still on the stream is delimited.
+    pub fn body_mode(self: @Response) -> BodyMode
+        self.body
+
+    # Set the framing read_response worked out. The body bytes themselves
+    # stay in the stream.
+    pub fn set_body_mode(self: @&Response, mode: BodyMode)
+        self.body = mode
+
+    # The framing this head and the request's method give the body (RFC
+    # 9112 6.3, 9110 15.3.6): none for HEAD, 204, 205 or 304, chunked for
+    # that coding, the length for Content-Length, and otherwise every byte
+    # until close.
+    pub fn framing(self: @Response, method: Method) -> Result<BodyMode, HttpError>
+        if method.is_head()
+            return Ok(BodyMode.NoBody)
+        if self.status == 204 or self.status == 205 or self.status == 304
+            return Ok(BodyMode.NoBody)
+        let te_count: i64 = self.headers.count("Transfer-Encoding")
+        let cl_count: i64 = self.headers.count("Content-Length")
+        if te_count > 0
+            if cl_count > 0
+                return Err(HttpError.ConflictingFraming)
+            if te_count > 1
+                return Err(HttpError.UnsupportedTransferEncoding)
+            let coding: StrView = match self.headers.find("Transfer-Encoding")
+                Some(v) => v
+                None => return Err(HttpError.UnsupportedTransferEncoding)
+            if not eq_ci(coding.trim(), "chunked")
+                return Err(HttpError.UnsupportedTransferEncoding)
+            return Ok(BodyMode.Chunked)
+        if cl_count > 1
+            return Err(HttpError.BadContentLength)
+        if cl_count == 1
+            let text: StrView = match self.headers.find("Content-Length")
+                Some(v) => v
+                None => return Err(HttpError.BadContentLength)
+            let n: i64 = h1_parse_decimal(text)
+            if n < 0
+                return Err(HttpError.BadContentLength)
+            if n == 0
+                return Ok(BodyMode.NoBody)
+            return Ok(BodyMode.ContentLength(n))
+        Ok(BodyMode.UntilClose)
+
+# ============================================================================
+# Parsing the head
+# ============================================================================
+
+# A message head (status line and headers, through the empty line) as a
+# Response with BodyMode.NoBody. Returns Err(BadStatusLine) for a line that
+# is not one, Err(BadHeaderLine) for a field without a colon, and
+# Err(TooManyHeaders) past limits.H1_MAX_HEADERS.
+pub fn parse_head(block: [u8]) -> Result<Response, HttpError>
+    var scratch: H1Response
+    h1_response_init(@scratch)
+    var rest: Span<u8> = block
+    let used: i32 = h1_parse_status_line(@scratch, @rest)
+    if used <= 0
+        return Err(HttpError.BadStatusLine)
+    let version: Version = match Version.from(scratch.version as u8)
+        Some(v) => v
+        None => return Err(HttpError.BadStatusLine)
+    if scratch.status < 100 or scratch.status > 999
+        return Err(HttpError.BadStatusLine)
+
+    var headers: Headers = Headers.new()
+    var fields: Span<u8> = block.from(used as i64)
+    loop
+        var name: Span<u8>
+        var value: Span<u8>
+        let field: i32 = h1_parse_header(@fields, @name, @value)
+        if field < 0
+            return Err(HttpError.BadHeaderLine)
+        if field == 0
+            break
+        if headers.len() >= H1_MAX_HEADERS as i64
+            return Err(HttpError.TooManyHeaders)
+        headers.add(name.as_strview(), value.as_strview())
+        fields = fields.from(field as i64)
+
+    Ok(Response {
+        version: version,
+        status: scratch.status as u16,
+        reason: string_from(scratch.reason.as_strview()),
+        headers: headers,
+        body: BodyMode.NoBody,
+    })
+
+# ============================================================================
+# Text checks
+# ============================================================================
+
+# Case-insensitive equality of two ASCII views.
+fn eq_ci(a: StrView, b: StrView) -> bool
+    if a.len != b.len
+        return false
+    for i in 0..a.len
+        if lower(a.get(i)) != lower(b.get(i))
+            return false
+    true
+
+fn lower(c: u8) -> u8
+    if c >= 'A' and c <= 'Z'
+        return c + 32
+    c
+
+# A request target: visible ASCII and no space, so it cannot end the
+# request line or start a field.
+fn valid_target(target: StrView) -> bool
+    if target.is_empty()
+        return false
+    for b in target
+        if b <= ' ' or b == 127
+            return false
+    true
+
+# A field name is an RFC 9110 token: no whitespace, control or separator.
+fn valid_header_name(name: StrView) -> bool
+    if name.is_empty()
+        return false
+    for b in name
+        if not is_token_char(b)
+            return false
+    true
+
+# A field value has no CR, LF or other control but HTAB (which cannot split a
+# line). obs-text (0x80..) passes through.
+fn valid_header_value(value: StrView) -> bool
+    for b in value
+        if b == '\t'
+            continue
+        if b < ' ' or b == 127
+            return false
+    true
+
+fn is_token_char(c: u8) -> bool
+    if c >= 'a' and c <= 'z'
+        return true
+    if c >= 'A' and c <= 'Z'
+        return true
+    if c >= '0' and c <= '9'
+        return true
+    match c
+        '!' => true
+        '#' => true
+        '$' => true
+        '%' => true
+        '&' => true
+        '\'' => true
+        '*' => true
+        '+' => true
+        '-' => true
+        '.' => true
+        '^' => true
+        '_' => true
+        '`' => true
+        '|' => true
+        '~' => true
+        _ => false

@@ -1,0 +1,94 @@
+# lib/stream.ritz - the byte stream an HTTP client runs over.
+#
+# `Stream` is the only thing the HTTP/1.1 client asks of the layer below:
+# read bytes, write bytes, report failure as a value. `TcpStream` is the
+# Linux implementation over ritzlib's Socket/Fd; a TLS stream or a test's
+# canned bytes implement the same two methods, so the client is tested
+# without a socket and runs over TLS unchanged.
+
+import ritzlib.drop
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_borrow }
+import ritzlib.net { Socket, socket_tcp }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+# Why bytes did not move.
+pub enum StreamError
+    Closed              # the peer ended the stream before the message did
+    Failed(Errno)       # the operating system refused the read or write
+
+impl StreamError
+    # The failure as one line for a log or a diagnostic.
+    pub fn describe(self: StreamError) -> String
+        match self
+            Closed => string_from("connection closed")
+            Failed(e) => string_from(e.message())
+
+# Where the HTTP client's bytes come from and go to.
+pub trait Stream
+    # Read up to buf.len bytes into buf. Ok(0) means the peer ended the
+    # stream; a short read is not an error.
+    fn read(self: @&Self, buf: [u8]) -> Result<i64, StreamError>
+
+    # Write every byte of data, or Err after none or some were written.
+    fn write_all(self: @&Self, data: [u8]) -> Result<(), StreamError>
+
+# A connected TCP socket, read and written through the fd layer. The Socket
+# owns the descriptor; `fd` borrows it for the slice-shaped read/write calls.
+pub struct TcpStream
+    sock: Socket
+    fd: Fd
+
+impl TcpStream
+    # A connection to `host:port`, blocking until the kernel resolves it.
+    # `host` is a dotted IPv4 quad. On failure the socket is closed.
+    pub fn connect(host: StrView, port: i32) -> Result<TcpStream, StreamError>
+        var sock: Socket = match socket_tcp()
+            Ok(s) => s
+            Err(e) => return Err(StreamError.Failed(e))
+        match sock.connect(host, port)
+            Ok(_) => pass
+            Err(e) =>
+                sock.close()
+                return Err(StreamError.Failed(e))
+        let fd: Fd = fd_borrow(sock.raw())
+        Ok(TcpStream { sock: sock, fd: fd })
+
+    # connect with a wall-clock bound `ms`: Err(TimedOut) when the
+    # kernel has not resolved the connection by then.
+    pub fn connect_timeout(host: StrView, port: i32, ms: i32) -> Result<TcpStream, StreamError>
+        var sock: Socket = match socket_tcp()
+            Ok(s) => s
+            Err(e) => return Err(StreamError.Failed(e))
+        match sock.connect_timeout(host, port, ms)
+            Ok(_) => pass
+            Err(e) =>
+                sock.close()
+                return Err(StreamError.Failed(e))
+        let fd: Fd = fd_borrow(sock.raw())
+        Ok(TcpStream { sock: sock, fd: fd })
+
+impl Stream for TcpStream
+    fn read(self: @&TcpStream, buf: [u8]) -> Result<i64, StreamError>
+        match self.fd.read(buf)
+            Ok(n) => Ok(n)
+            Err(e) => Err(StreamError.Failed(e))
+
+    fn write_all(self: @&TcpStream, data: [u8]) -> Result<(), StreamError>
+        match self.fd.write_all(data)
+            Ok(_) => Ok(())
+            Err(e) => Err(StreamError.Failed(e))
+
+impl TcpStream
+    # Bound every later read and write by `ms` milliseconds; 0 clears the
+    # bound. A stalled peer is then Err(TimedOut) instead of an endless wait.
+    pub fn set_timeout(self: @&TcpStream, ms: i32) -> Result<(), StreamError>
+        match self.sock.set_io_timeout(ms)
+            Ok(_) => Ok(())
+            Err(e) => Err(StreamError.Failed(e))
+
+impl Drop for TcpStream
+    fn drop(self: @&TcpStream)
+        self.sock.close()

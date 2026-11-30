@@ -1,0 +1,324 @@
+# lib/client.ritz - an HTTP/1.1 client over a byte stream.
+#
+# One exchange: build a Request, send it, receive a Response, then read its
+# body. The message types and framing rules are lib.message's; this module
+# buffers the stream, drives the body state machine (Content-Length, chunked
+# with trailers, or until close) and skips informational 1xx responses.
+# Every length from the peer is bounded (lib.limits), and malformed or
+# oversized input is a typed error, never a crash or a wait for bytes that
+# will not come.
+#
+# The transport is lib.stream's Stream trait, so the same client runs over
+# TcpStream, a future TLS stream, or a test's canned bytes.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+
+import lib.chunked { chunk_size_from_line }
+import lib.h1_request { h1_parse_header }
+import lib.limits
+import lib.message {
+    BodyMode, Headers, HttpError, Method, Request, Response, parse_head,
+}
+import lib.stream { Stream }
+
+# Where a response body has got to. The head is read; these are the states
+# of the body still on the stream.
+enum BodyState
+    Idle                            # nothing left to read
+    Length(i64)                     # Content-Length bytes still to come
+    ChunkSize                       # at a chunk-size line
+    ChunkData(i64)                  # inside chunk data, this many bytes left
+    ChunkCrLf                       # after chunk data, the CRLF
+    Trailers                        # after the last chunk, the trailer section
+    UntilClose                      # until the stream ends
+
+# An HTTP/1.1 connection: one stream, one request and one response at a
+# time. `S` is any lib.stream Stream.
+pub struct Client<S: Stream>
+    stream: S
+    buf: Vec<u8>                    # H1_READ_BUF_SIZE zeros; unread bytes are buf[pos..len)
+    pos: i64
+    len: i64
+    body: BodyState
+    trailers: Headers               # the last chunked body's trailer section
+    request_method: Method          # the last request's method; Get before one is sent
+
+# A client over `stream`, which it owns and writes to.
+pub fn client_new<S: Stream>(stream: S) -> Client<S>
+    Client {
+        stream: stream,
+        buf: vec_zeroed<u8>(H1_READ_BUF_SIZE),
+        pos: 0,
+        len: 0,
+        body: BodyState.Idle,
+        trailers: Headers.new(),
+        request_method: Method.Get,
+    }
+
+impl<S: Stream> Client<S>
+    # The stream, borrowed. Its position is wherever the client left it.
+    pub fn stream(self: @Client<S>) -> @S
+        @self.stream
+
+    # The trailer fields of the last chunked body, borrowed.
+    pub fn trailers(self: @Client<S>) -> @Headers
+        @self.trailers
+
+    # Validate and write `req`, then remember its method so a HEAD answer is
+    # framed without a body. The error is Request.validate's.
+    pub fn send(self: @&Client<S>, req: @Request) -> Result<(), HttpError>
+        req.validate()?
+        let bytes = req.serialize()
+        match self.stream.write_all(bytes.as_view().as_bytes())
+            Ok(_) =>
+                self.request_method = req.method()
+                Ok(())
+            Err(e) =>
+                Err(HttpError.Io(e))
+
+    # Read the next response head, skipping informational 1xx responses. The
+    # body stays on the stream for read_body. Err(BodyUnread) when the last
+    # response's body was never read (the stream positions would be lost).
+    pub fn receive(self: @&Client<S>) -> Result<Response, HttpError>
+        if body_pending(self.body)
+            return Err(HttpError.BodyUnread)
+        loop
+            let block: Vec<u8> = self.read_head_block()?
+            var resp: Response = parse_head(span_from_vec<u8>(@block))?
+            if resp.status() >= 100 and resp.status() < 200
+                if resp.status() == 101
+                    return Err(HttpError.UnsupportedUpgrade)
+                continue
+            let mode: BodyMode = resp.framing(self.request_method)?
+            resp.set_body_mode(mode)
+            self.body = state_of(mode)
+            self.trailers.clear()
+            return Ok(resp)
+
+    # Read the next piece of the current body into `out`, appending. Ok(0)
+    # once the body is whole. Chunked bodies are decoded; at their end the
+    # trailer fields are in trailers().
+    pub fn read_body(self: @&Client<S>, out: @&Vec<u8>) -> Result<i64, HttpError>
+        loop
+            match self.body
+                BodyState.Idle =>
+                    return Ok(0)
+                BodyState.UntilClose =>
+                    return self.read_until_close(out)
+                BodyState.Length(remaining) =>
+                    if remaining == 0
+                        self.body = BodyState.Idle
+                        return Ok(0)
+                    return self.read_length(out, remaining)
+                BodyState.ChunkSize =>
+                    self.begin_chunk()?
+                BodyState.ChunkData(remaining) =>
+                    if remaining == 0
+                        self.body = BodyState.ChunkCrLf
+                        continue
+                    return self.read_chunk_data(out, remaining)
+                BodyState.ChunkCrLf =>
+                    self.finish_chunk()?
+                BodyState.Trailers =>
+                    self.read_trailers()?
+                    self.body = BodyState.Idle
+                    return Ok(0)
+
+    # Read the whole current body into `out`, appending.
+    pub fn read_body_all(self: @&Client<S>, out: @&Vec<u8>) -> Result<(), HttpError>
+        loop
+            let n: i64 = self.read_body(out)?
+            if n == 0
+                break
+        Ok(())
+
+    # --- the body states ---------------------------------------------------
+
+    fn read_until_close(self: @&Client<S>, out: @&Vec<u8>) -> Result<i64, HttpError>
+        if self.available() == 0
+            if not self.fill()?
+                self.body = BodyState.Idle
+                return Ok(0)
+        Ok(self.take_into(out, self.available()))
+
+    fn read_length(self: @&Client<S>, out: @&Vec<u8>, remaining: i64) -> Result<i64, HttpError>
+        if self.available() == 0
+            if not self.fill()?
+                return Err(HttpError.TruncatedBody)
+        let got: i64 = self.take_into(out, min_i64(self.available(), remaining))
+        if got == remaining
+            self.body = BodyState.Idle
+        else
+            self.body = BodyState.Length(remaining - got)
+        Ok(got)
+
+    fn read_chunk_data(self: @&Client<S>, out: @&Vec<u8>, remaining: i64) -> Result<i64, HttpError>
+        if self.available() == 0
+            if not self.fill()?
+                return Err(HttpError.TruncatedBody)
+        let got: i64 = self.take_into(out, min_i64(self.available(), remaining))
+        if got == remaining
+            self.body = BodyState.ChunkCrLf
+        else
+            self.body = BodyState.ChunkData(remaining - got)
+        Ok(got)
+
+    # Read the chunk-size line and move to its data, or to the trailers.
+    fn begin_chunk(self: @&Client<S>) -> Result<(), HttpError>
+        let line: Vec<u8> = self.read_line(H1_MAX_CHUNK_LINE, HttpError.ChunkLineTooLong)?
+        let size: i64 = match chunk_size_from_line(span_from_vec<u8>(@line))
+            Ok(n) => n
+            Err(_) => return Err(HttpError.BadChunkSize)
+        if size == 0
+            self.body = BodyState.Trailers
+        else
+            self.body = BodyState.ChunkData(size)
+        Ok(())
+
+    # Consume the CRLF that ends a chunk's data.
+    fn finish_chunk(self: @&Client<S>) -> Result<(), HttpError>
+        while self.available() < 2
+            let more: bool = self.fill()?
+            if not more and self.available() < 2
+                return Err(HttpError.TruncatedBody)
+        let cr: u8 = self.take_byte()
+        let lf: u8 = self.take_byte()
+        if cr != '\r' or lf != '\n'
+            return Err(HttpError.BadChunkTerminator)
+        self.body = BodyState.ChunkSize
+        Ok(())
+
+    # --- reading below the API ---------------------------------------------
+
+    fn available(self: @Client<S>) -> i64
+        self.len - self.pos
+
+    fn take_byte(self: @&Client<S>) -> u8
+        let b: u8 = self.buf[self.pos]
+        self.pos += 1
+        b
+
+    # Move the unread bytes to the front and append one read's worth. False
+    # when the stream ended (there may still be unread bytes when true).
+    fn fill(self: @&Client<S>) -> Result<bool, HttpError>
+        if self.pos > 0
+            let n: i64 = self.len - self.pos
+            for i in 0..n
+                self.buf[i] = self.buf[self.pos + i]
+            self.pos = 0
+            self.len = n
+        if self.len >= H1_READ_BUF_SIZE
+            return Ok(true)
+        let space: i64 = H1_READ_BUF_SIZE - self.len
+        let all: Span<u8> = span_from_vec<u8>(@self.buf)
+        let dst: Span<u8> = all.slice(self.len, self.len + space)
+        match self.stream.read(dst)
+            Ok(n) =>
+                self.len += n
+                Ok(n > 0)
+            Err(e) =>
+                Err(HttpError.Io(e))
+
+    # Append `n` of the buffered bytes to `out`; `n` must be <= available().
+    fn take_into(self: @&Client<S>, out: @&Vec<u8>, n: i64) -> i64
+        let all: Span<u8> = span_from_vec<u8>(@self.buf)
+        out.push_span(all.slice(self.pos, self.pos + n))
+        self.pos += n
+        n
+
+    # The head of one message (status line and headers, through the empty
+    # line) as raw bytes, bounded by H1_MAX_HEADER_BYTES.
+    fn read_head_block(self: @&Client<S>) -> Result<Vec<u8>, HttpError>
+        var block: Vec<u8> = vec_new<u8>()
+        var crlf: i32 = 0
+        loop
+            if self.available() == 0
+                if not self.fill()?
+                    return Err(HttpError.Closed)
+            let b: u8 = self.take_byte()
+            block.push(b)
+            if b == '\r'
+                crlf = if crlf == 2 then 3 else 1
+            else if b == '\n' and (crlf == 1 or crlf == 3)
+                crlf += 1
+            else
+                crlf = 0
+            if crlf == 4
+                return Ok(block)
+            if block.len() > H1_MAX_HEADER_BYTES
+                return Err(HttpError.HeaderSectionTooLarge)
+
+    # One CRLF-terminated line's bytes, without the CRLF. A bare LF or CR is
+    # included and left to the caller's parser to reject, except after CR,
+    # which must be LF. `too_long` is returned past `limit` bytes.
+    fn read_line(self: @&Client<S>, limit: i64, too_long: HttpError) -> Result<Vec<u8>, HttpError>
+        var line: Vec<u8> = vec_new<u8>()
+        loop
+            if self.available() == 0
+                if not self.fill()?
+                    return Err(HttpError.Closed)
+            let b: u8 = self.take_byte()
+            if b == '\r'
+                if self.available() == 0
+                    if not self.fill()?
+                        return Err(HttpError.Closed)
+                if self.take_byte() != '\n'
+                    return Err(HttpError.BadChunkSize)
+                return Ok(line)
+            line.push(b)
+            if line.len() > limit
+                return Err(too_long)
+
+    # The trailer section after the last chunk, into self.trailers.
+    fn read_trailers(self: @&Client<S>) -> Result<(), HttpError>
+        var block: Vec<u8> = vec_new<u8>()
+        var count: i64 = 0
+        loop
+            let line: Vec<u8> = self.read_line(H1_MAX_HEADER_BYTES, HttpError.TrailersTooLarge)?
+            if line.len() == 0
+                break
+            count += 1
+            if count > H1_MAX_HEADERS as i64
+                return Err(HttpError.TooManyHeaders)
+            block.push_span(span_from_vec<u8>(@line))
+            block.push_view("\r\n")
+            if block.len() > H1_MAX_HEADER_BYTES
+                return Err(HttpError.TrailersTooLarge)
+        # h1_parse_header wants each field line CRLF-terminated.
+        block.push_view("\r\n")
+        var rest: Span<u8> = span_from_vec<u8>(@block)
+        loop
+            var name: Span<u8>
+            var value: Span<u8>
+            let used: i32 = h1_parse_header(@rest, @name, @value)
+            if used < 0
+                return Err(HttpError.BadHeaderLine)
+            if used == 0
+                break
+            self.trailers.add(name.as_strview(), value.as_strview())
+            rest = rest.from(used as i64)
+        Ok(())
+
+# The body state a mode starts in.
+fn state_of(mode: BodyMode) -> BodyState
+    match mode
+        BodyMode.NoBody => BodyState.Idle
+        BodyMode.ContentLength(n) =>
+            if n == 0 then BodyState.Idle else BodyState.Length(n)
+        BodyMode.Chunked => BodyState.ChunkSize
+        BodyMode.UntilClose => BodyState.UntilClose
+
+fn body_pending(state: BodyState) -> bool
+    match state
+        BodyState.Idle => false
+        BodyState.Length(_) => true
+        BodyState.ChunkSize => true
+        BodyState.ChunkData(_) => true
+        BodyState.ChunkCrLf => true
+        BodyState.Trailers => true
+        BodyState.UntilClose => true
+
+fn min_i64(a: i64, b: i64) -> i64
+    if a < b then a else b
