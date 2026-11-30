@@ -6,6 +6,9 @@
 # fixture cover the pieces a fixture row cannot: stability, the type table's
 # C3 order and the failure paths.
 
+import ritzlib.diff { split_lines }
+import ritzlib.float { parse_f64 }
+import ritzlib.fs { read_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -14,18 +17,17 @@ import ritzlib.string { String, string_from, string_from_i64, string_new }
 import ritzlib.strview { StrView }
 
 import lib.objects {
-    DictDelete, ListPop, ObjectError, TypeTable, bytes_find, bytes_index,
-    bytes_join, bytes_len, bytes_of, bytes_slice, bytes_split, compare_values,
-    dict_clear, dict_contains, dict_delete, dict_entries, dict_get,
-    dict_insert, dict_items, dict_keys, dict_lookup, dict_values, iter_values,
-    len_of, list_append, list_clear, list_count, list_extend, list_index,
-    list_insert, list_items, list_pop, list_remove, list_slice, list_sort,
-    list_sort_with_key, set_add, set_clear, set_contains, set_difference,
-    set_discard, set_intersection, set_items, set_remove,
-    set_symmetric_difference, set_union, str_find, str_format, str_index,
-    str_join, str_len, str_slice, str_split, text_of, tuple_concat,
-    tuple_count, tuple_index, tuple_items, tuple_slice, type_table_new,
-    value_repr,
+    ObjectError, TypeTable, bytes_find, bytes_index, bytes_join, bytes_len,
+    bytes_of, bytes_slice, bytes_split, dict_clear, dict_contains,
+    dict_delete, dict_entries, dict_get, dict_insert, dict_items, dict_keys,
+    dict_lookup, dict_values, len_of, list_append, list_clear, list_count,
+    list_extend, list_index, list_insert, list_items, list_pop, list_remove,
+    list_slice, list_sort, list_sort_with_key, set_add, set_clear,
+    set_contains, set_difference, set_discard, set_intersection, set_items,
+    set_remove, set_symmetric_difference, set_union, str_find, str_format,
+    str_index, str_join, str_len, str_slice, str_split, text_of,
+    tuple_concat, tuple_count, tuple_index, tuple_items, tuple_slice,
+    type_table_new,
 }
 import lib.value { DictEntry, ObjKind, Value, ValueHeap, ValueError, obj_id }
 
@@ -159,6 +161,1091 @@ fn test_attribute_lookup_follows_the_mro() -> i32
         Err(e) =>
             assert err_name(e).eq("AttributeError"), "AttributeError"
     0
+
+
+# ---------------------------------------------------------------------------
+# The CPython differential fixture
+# ---------------------------------------------------------------------------
+
+# A fixture line without its trailing newline; tabs stay field separators.
+fn strip_newline(line: StrView) -> StrView
+    if line.len > 0 and line.get(line.len - 1) == '\n'
+        return line.take(line.len - 1)
+    line
+
+[[test]]
+fn test_objects_matches_the_cpython_fixture() -> i32
+    let text: String = match read_file("test/objects/goldens.txt")
+        Ok(loaded) => loaded
+        Err(_) =>
+            assert false, "the fixture is readable"
+            String.from("")
+    var h: ValueHeap = ValueHeap.new()
+    let table: TypeTable = type_table_new()
+    let lines: Vec<StrView> = split_lines(text.as_view())
+    var checked: i64 = 0
+    var failed: i64 = 0
+    for i in 0..lines.len
+        let line: StrView = strip_newline(lines.get(i))
+        if blank(line)
+            continue
+        checked += 1
+        if not check_row(@&h, @table, line)
+            print("FAILED ROW: {line}\n")
+            failed += 1
+    assert failed == 0, "every fixture row matches CPython"
+    assert checked > 1000, "the fixture was read in full"
+    0
+
+# Run one fixture row; false prints the row and reports a mismatch.
+fn check_row(h: @&ValueHeap, table: @TypeTable, line: StrView) -> bool
+    let op: StrView = field(line, 0)
+    match op
+        "list_len" =>
+            let xs: Value = match build_list(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            match len_of(h, xs)
+                Ok(n) => number_is(n, field(line, 2))
+                Err(_) => fail(line)
+        "list_append" =>
+            let xs: Value = match build_list(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let item: Value = match plain_of(h, field(line, 2))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            match list_append(h, xs, item)
+                Ok(out) => rendered_ints_are(h, out, field(line, 3))
+                Err(_) => fail(line)
+        "list_extend" =>
+            let xs: Value = match build_list(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let extra: Value = match build_list(h, field(line, 2))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            match list_extend(h, xs, extra)
+                Ok(out) => rendered_ints_are(h, out, field(line, 3))
+                Err(_) => fail(line)
+        "list_insert" =>
+            let xs: Value = match build_list(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let at: i64 = match field(line, 2).parse_i64()
+                Some(n) => n
+                None => return fail(line)
+            let item: Value = match plain_of(h, field(line, 3))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            match list_insert(h, xs, at, item)
+                Ok(out) => rendered_ints_are(h, out, field(line, 4))
+                Err(_) => fail(line)
+        "list_pop" =>
+            let xs: Value = match build_list(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let at: i64 = match field(line, 2).parse_i64()
+                Some(n) => n
+                None => return fail(line)
+            let expected: StrView = field(line, 3)
+            if expected.eq("IndexError")
+                return error_is(list_pop(h, xs, at), "IndexError", line)
+            match list_pop(h, xs, at)
+                Ok(popped) =>
+                    rendered_int_is(h, popped.item, expected) and
+                        rendered_ints_are(h, popped.list, field(line, 4))
+                Err(_) => fail(line)
+        "list_remove" =>
+            let xs: Value = match build_list(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let item: Value = match plain_of(h, field(line, 2))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let expected: StrView = field(line, 3)
+            if expected.eq("ValueError")
+                return error_is(list_remove(h, xs, item), "ValueError", line)
+            match list_remove(h, xs, item)
+                Ok(out) => rendered_ints_are(h, out, expected)
+                Err(_) => fail(line)
+        "list_slice" =>
+            let xs: Value = match build_list(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let start: Option<i64> = bound_of(field(line, 2))
+            let stop: Option<i64> = bound_of(field(line, 3))
+            let step: i64 = match field(line, 4).parse_i64()
+                Some(n) => n
+                None => return fail(line)
+            let expected: StrView = field(line, 5)
+            if expected.eq("ValueError")
+                return error_is(list_slice(h, xs, start, stop, step), "ValueError", line)
+            match list_slice(h, xs, start, stop, step)
+                Ok(out) => rendered_ints_are(h, out, expected)
+                Err(_) => fail(line)
+        "list_index" =>
+            let xs: Value = match build_list(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let item: Value = match plain_of(h, field(line, 2))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let start: Option<i64> = bound_of(field(line, 3))
+            let stop: Option<i64> = bound_of(field(line, 4))
+            let expected: StrView = field(line, 5)
+            if expected.eq("ValueError")
+                return error_is(list_index(h, xs, item, start, stop), "ValueError", line)
+            match list_index(h, xs, item, start, stop)
+                Ok(at) => number_is(at, expected)
+                Err(_) => fail(line)
+        "list_clear" =>
+            let xs: Value = match build_list(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            match list_clear(h, xs)
+                Ok(out) => rendered_ints_are(h, out, field(line, 2))
+                Err(_) => fail(line)
+        "list_count" =>
+            let xs: Value = match build_list(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let item: Value = match plain_of(h, field(line, 2))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            match list_count(h, xs, item)
+                Ok(n) => number_is(n, field(line, 3))
+                Err(_) => fail(line)
+        "list_sort" =>
+            let xs: Value = match build_list(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            match list_sort(h, xs)
+                Ok(out) => rendered_ints_are(h, out, field(line, 2))
+                Err(_) => fail(line)
+        "list_sort_key" =>
+            let xs: Value = match build_list(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let key: fn(@&ValueHeap, Value) -> Result<Value, ObjectError> = key_fn(field(line, 2))
+            match list_sort_with_key(h, xs, key)
+                Ok(out) => rendered_ints_are(h, out, field(line, 3))
+                Err(_) => fail(line)
+        "tuple_len" =>
+            let xs: Value = match build_tuple(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            match len_of(h, xs)
+                Ok(n) => number_is(n, field(line, 2))
+                Err(_) => fail(line)
+        "tuple_index" =>
+            let xs: Value = match build_tuple(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let at: i64 = match field(line, 2).parse_i64()
+                Some(n) => n
+                None => return fail(line)
+            let expected: StrView = field(line, 3)
+            if expected.eq("IndexError")
+                return error_is(tuple_index(h, xs, at), "IndexError", line)
+            match tuple_index(h, xs, at)
+                Ok(item) => rendered_int_is(h, item, expected)
+                Err(_) => fail(line)
+        "tuple_slice" =>
+            let xs: Value = match build_tuple(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let start: Option<i64> = bound_of(field(line, 2))
+            let stop: Option<i64> = bound_of(field(line, 3))
+            let step: i64 = match field(line, 4).parse_i64()
+                Some(n) => n
+                None => return fail(line)
+            let expected: StrView = field(line, 5)
+            if expected.eq("ValueError")
+                return error_is(tuple_slice(h, xs, start, stop, step), "ValueError", line)
+            match tuple_slice(h, xs, start, stop, step)
+                Ok(out) => rendered_tuple_ints_are(h, out, expected)
+                Err(_) => fail(line)
+        "tuple_count" =>
+            let xs: Value = match build_tuple(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let item: Value = match plain_of(h, field(line, 2))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            match tuple_count(h, xs, item)
+                Ok(n) => number_is(n, field(line, 3))
+                Err(_) => fail(line)
+        "tuple_concat" =>
+            let first: Value = match build_tuple(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let second: Value = match build_tuple(h, field(line, 2))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            match tuple_concat(h, first, second)
+                Ok(out) => rendered_tuple_ints_are(h, out, field(line, 3))
+                Err(_) => fail(line)
+        "dict_keys" =>
+            let d: Value = match build_dict(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            match dict_keys(h, d)
+                Ok(out) => rendered_ints_are(h, out, field(line, 2))
+                Err(_) => fail(line)
+        "dict_values" =>
+            let d: Value = match build_dict(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            match dict_values(h, d)
+                Ok(out) => rendered_ints_are(h, out, field(line, 2))
+                Err(_) => fail(line)
+        "dict_items" =>
+            let d: Value = match build_dict(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            match dict_items(h, d)
+                Ok(out) => rendered_items_are(h, out, field(line, 2))
+                Err(_) => fail(line)
+        "dict_clear" =>
+            let d: Value = match build_dict(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            match dict_clear(h, d)
+                Ok(out) => rendered_dict_is(h, out, field(line, 2))
+                Err(_) => fail(line)
+        "dict_contains" =>
+            let d: Value = match build_dict(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let key: Value = match scalar_of(h, field(line, 2))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            match dict_contains(h, d, key)
+                Ok(found) => check_bool(found, field(line, 3))
+                Err(_) => fail(line)
+        "dict_lookup" =>
+            let d: Value = match build_dict(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let key: Value = match scalar_of(h, field(line, 2))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            expected_or_error(h, dict_lookup(h, d, key), line)
+        "dict_get" =>
+            let d: Value = match build_dict(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let key: Value = match scalar_of(h, field(line, 2))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            match dict_get(h, d, key)
+                Ok(found) =>
+                    match found
+                        Some(value) => rendered_scalar_is(h, value, field(line, 3))
+                        None => field(line, 3).eq("None")
+                Err(_) => fail(line)
+        "dict_delete" =>
+            let d: Value = match build_dict(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let key: Value = match scalar_of(h, field(line, 2))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let expected: StrView = field(line, 3)
+            if expected.eq("KeyError") or expected.eq("TypeError: unhashable type")
+                return error_is(dict_delete(h, d, key), expected, line)
+            match dict_delete(h, d, key)
+                Ok(gone) =>
+                    rendered_scalar_is(h, gone.value, expected) and
+                        rendered_dict_is(h, gone.dict, field(line, 4))
+                Err(_) => fail(line)
+        "dict_insert" =>
+            let d: Value = match build_dict(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let key: Value = match scalar_of(h, field(line, 2))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let value: Value = match scalar_of(h, field(line, 3))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            match dict_insert(h, d, key, value)
+                Ok(out) => rendered_dict_is(h, out, field(line, 4))
+                Err(_) => fail(line)
+        "dict_order" =>
+            replay_order(h, field(line, 1), field(line, 2), line)
+        "dict_bulk" =>
+            let count: i64 = match field(line, 1).parse_i64()
+                Some(n) => n
+                None => return fail(line)
+            bulk_dict(h, count, field(line, 2), line)
+        "dict_unhashable" =>
+            let d: Value = match build_dict(h, "")
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let key: Value = match build_list(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let value: Value = match scalar_of(h, "i:1")
+                Ok(v) => v
+                Err(_) => return fail(line)
+            error_is(dict_insert(h, d, key, value), field(line, 2), line)
+        "dict_lookup_unhashable" =>
+            let d: Value = match build_dict(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let key: Value = match build_list(h, "1,2")
+                Ok(v) => v
+                Err(_) => return fail(line)
+            error_is(dict_lookup(h, d, key), field(line, 2), line)
+        "dict_delete_unhashable" =>
+            let d: Value = match build_dict(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let key: Value = match build_list(h, "1,2")
+                Ok(v) => v
+                Err(_) => return fail(line)
+            error_is(dict_delete(h, d, key), field(line, 2), line)
+        "set_len" =>
+            let s: Value = match build_set(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            match len_of(h, s)
+                Ok(n) => number_is(n, field(line, 2))
+                Err(_) => fail(line)
+        "set_clear" =>
+            let s: Value = match build_set(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            match set_clear(h, s)
+                Ok(out) => rendered_set_ints_are(h, out, field(line, 2))
+                Err(_) => fail(line)
+        "set_add" =>
+            let s: Value = match build_set(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let item: Value = match plain_of(h, field(line, 2))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            match set_add(h, s, item)
+                Ok(out) => rendered_set_ints_are(h, out, field(line, 3))
+                Err(_) => fail(line)
+        "set_discard" =>
+            let s: Value = match build_set(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let item: Value = match plain_of(h, field(line, 2))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            match set_discard(h, s, item)
+                Ok(out) => rendered_set_ints_are(h, out, field(line, 3))
+                Err(_) => fail(line)
+        "set_remove" =>
+            let s: Value = match build_set(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let item: Value = match plain_of(h, field(line, 2))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let expected: StrView = field(line, 3)
+            if expected.eq("KeyError")
+                return error_is(set_remove(h, s, item), "KeyError", line)
+            match set_remove(h, s, item)
+                Ok(out) => rendered_set_ints_are(h, out, expected)
+                Err(_) => fail(line)
+        "set_contains" =>
+            let s: Value = match build_set(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let item: Value = match plain_of(h, field(line, 2))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            match set_contains(h, s, item)
+                Ok(found) => check_bool(found, field(line, 3))
+                Err(_) => fail(line)
+        "set_union" =>
+            set_binary(h, line, set_union)
+        "set_intersection" =>
+            set_binary(h, line, set_intersection)
+        "set_difference" =>
+            set_binary(h, line, set_difference)
+        "set_symmetric_difference" =>
+            set_binary(h, line, set_symmetric_difference)
+        "set_unhashable" =>
+            let s: Value = match build_set(h, "")
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let item: Value = match build_list(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            error_is(set_add(h, s, item), field(line, 2), line)
+        "str_len" =>
+            let text: Value = match build_string(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            match str_len(h, text)
+                Ok(n) => number_is(n, field(line, 2))
+                Err(_) => fail(line)
+        "str_index" =>
+            let text: Value = match build_string(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let at: i64 = match field(line, 2).parse_i64()
+                Some(n) => n
+                None => return fail(line)
+            let expected: StrView = field(line, 3)
+            if expected.eq("IndexError")
+                return error_is(str_index(h, text, at), "IndexError", line)
+            match str_index(h, text, at)
+                Ok(ch) => rendered_text_is(h, ch, expected)
+                Err(_) => fail(line)
+        "str_slice" =>
+            let text: Value = match build_string(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let start: Option<i64> = bound_of(field(line, 2))
+            let stop: Option<i64> = bound_of(field(line, 3))
+            let step: i64 = match field(line, 4).parse_i64()
+                Some(n) => n
+                None => return fail(line)
+            let expected: StrView = field(line, 5)
+            if expected.eq("ValueError")
+                return error_is(str_slice(h, text, start, stop, step), "ValueError", line)
+            match str_slice(h, text, start, stop, step)
+                Ok(out) => rendered_text_is(h, out, expected)
+                Err(_) => fail(line)
+        "str_find" =>
+            let text: Value = match build_string(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let needle: Value = match build_string(h, field(line, 2))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let start: Option<i64> = bound_of(field(line, 3))
+            let stop: Option<i64> = bound_of(field(line, 4))
+            let expected: StrView = field(line, 5)
+            match str_find(h, text, needle, start, stop)
+                Ok(found) =>
+                    match found
+                        Some(at) => number_is(at, expected)
+                        None => expected.eq("-1")
+                Err(_) => fail(line)
+        "str_split" =>
+            let text: Value = match build_string(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let sep: Value = match build_string(h, field(line, 2))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let expected: StrView = field(line, 3)
+            if expected.eq("ValueError")
+                return error_is(str_split(h, text, sep), "ValueError", line)
+            match str_split(h, text, sep)
+                Ok(parts) => rendered_text_parts_are(h, parts, expected)
+                Err(_) => fail(line)
+        "str_join" =>
+            let sep: Value = match build_string(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let parts: Value = match build_text_list(h, field(line, 2))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            match str_join(h, sep, parts)
+                Ok(out) => rendered_text_is(h, out, field(line, 3))
+                Err(_) => fail(line)
+        "str_format" =>
+            format_row(h, line)
+        "str_format_missing" =>
+            format_error_row(h, line, "IndexError")
+        "str_format_bad_spec" =>
+            format_error_row(h, line, "ValueError")
+        "bytes_len" =>
+            let data: Value = match build_bytes(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            match bytes_len(h, data)
+                Ok(n) => number_is(n, field(line, 2))
+                Err(_) => fail(line)
+        "bytes_index" =>
+            let data: Value = match build_bytes(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let at: i64 = match field(line, 2).parse_i64()
+                Some(n) => n
+                None => return fail(line)
+            let expected: StrView = field(line, 3)
+            if expected.eq("IndexError")
+                return error_is(bytes_index(h, data, at), "IndexError", line)
+            match bytes_index(h, data, at)
+                Ok(byte) => rendered_int_is(h, byte, expected)
+                Err(_) => fail(line)
+        "bytes_slice" =>
+            let data: Value = match build_bytes(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let start: Option<i64> = bound_of(field(line, 2))
+            let stop: Option<i64> = bound_of(field(line, 3))
+            let step: i64 = match field(line, 4).parse_i64()
+                Some(n) => n
+                None => return fail(line)
+            let expected: StrView = field(line, 5)
+            if expected.eq("ValueError")
+                return error_is(bytes_slice(h, data, start, stop, step), "ValueError", line)
+            match bytes_slice(h, data, start, stop, step)
+                Ok(out) => rendered_bytes_is(h, out, expected)
+                Err(_) => fail(line)
+        "bytes_find" =>
+            let data: Value = match build_bytes(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let needle: Value = match build_bytes(h, field(line, 2))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let start: Option<i64> = bound_of(field(line, 3))
+            let stop: Option<i64> = bound_of(field(line, 4))
+            let expected: StrView = field(line, 5)
+            match bytes_find(h, data, needle, start, stop)
+                Ok(found) =>
+                    match found
+                        Some(at) => number_is(at, expected)
+                        None => expected.eq("-1")
+                Err(_) => fail(line)
+        "bytes_split" =>
+            let data: Value = match build_bytes(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let sep: Value = match build_bytes(h, field(line, 2))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let expected: StrView = field(line, 3)
+            if expected.eq("ValueError")
+                return error_is(bytes_split(h, data, sep), "ValueError", line)
+            match bytes_split(h, data, sep)
+                Ok(parts) => rendered_byte_parts_are(h, parts, expected)
+                Err(_) => fail(line)
+        "bytes_join" =>
+            let sep: Value = match build_bytes(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let parts: Value = match build_bytes_list(h, field(line, 2))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            match bytes_join(h, sep, parts)
+                Ok(out) => rendered_bytes_is(h, out, field(line, 3))
+                Err(_) => fail(line)
+        "type_name" =>
+            let value: Value = match typed_value(h, field(line, 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            match table.type_name(value)
+                Ok(name) => name.eq(field(line, 2))
+                Err(_) => fail(line)
+        _ => fail(line)
+
+# ---------------------------------------------------------------- row helpers
+
+fn fail(line: StrView) -> bool
+    eprint("objects fixture: {line}\n")
+    false
+
+fn field(line: StrView, n: i64) -> StrView
+    var rest: StrView = line
+    var i: i64 = 0
+    while i < n
+        match rest.split_once('\t')
+            Some(pair) => rest = pair.after
+            None => return ""
+        i += 1
+    match rest.split_once('\t')
+        Some(pair) => pair.before
+        None => rest
+
+fn blank(line: StrView) -> bool
+    if line.len == 0
+        return true
+    line.get(0) == '#'
+
+fn bound_of(text: StrView) -> Option<i64>
+    if text.len == 0
+        return None
+    match text.parse_i64()
+        Some(n) => Some(n)
+        None => None
+
+fn number_is(got: i64, expected: StrView) -> bool
+    string_from_i64(got).eq(expected)
+
+fn check_bool(got: bool, expected: StrView) -> bool
+    if got
+        return expected.eq("true")
+    expected.eq("false")
+
+fn error_is<T>(result: Result<T, ObjectError>, expected: StrView, line: StrView) -> bool
+    match result
+        Ok(_) => fail(line)
+        Err(e) => err_name(e).eq(expected)
+
+fn expected_or_error(h: @&ValueHeap, result: Result<Value, ObjectError>, line: StrView) -> bool
+    match result
+        Ok(found) => rendered_scalar_is(h, found, field(line, 3))
+        Err(e) => err_name(e).eq(field(line, 3))
+
+fn set_binary(
+    h: @&ValueHeap,
+    line: StrView,
+    op: fn(@&ValueHeap, Value, Value) -> Result<Value, ObjectError>
+) -> bool
+    let first: Value = match build_set(h, field(line, 1))
+        Ok(v) => v
+        Err(_) => return fail(line)
+    let second: Value = match build_set(h, field(line, 2))
+        Ok(v) => v
+        Err(_) => return fail(line)
+    match op(h, first, second)
+        Ok(out) => rendered_set_ints_are(h, out, field(line, 3))
+        Err(_) => fail(line)
+
+fn format_row(h: @&ValueHeap, line: StrView) -> bool
+    let template: Value = match build_string(h, field(line, 1))
+        Ok(v) => v
+        Err(_) => return fail(line)
+    let first: Value = match scalar_of(h, field(line, 2))
+        Ok(v) => v
+        Err(_) => return fail(line)
+    let second: Value = match scalar_of(h, field(line, 3))
+        Ok(v) => v
+        Err(_) => return fail(line)
+    var args: Vec<Value> = vec_new<Value>()
+    if not args.push(first)
+        return fail(line)
+    if not args.push(second)
+        return fail(line)
+    let list: Value = match h.list(args)
+        Ok(v) => v
+        Err(_) => return fail(line)
+    match str_format(h, template, list)
+        Ok(out) => rendered_text_is(h, out, field(line, 4))
+        Err(_) => fail(line)
+
+fn format_error_row(h: @&ValueHeap, line: StrView, expected: StrView) -> bool
+    let template: Value = match build_string(h, field(line, 1))
+        Ok(v) => v
+        Err(_) => return fail(line)
+    let first: Value = match scalar_of(h, field(line, 2))
+        Ok(v) => v
+        Err(_) => return fail(line)
+    let second: Value = match scalar_of(h, field(line, 3))
+        Ok(v) => v
+        Err(_) => return fail(line)
+    var args: Vec<Value> = vec_new<Value>()
+    if not args.push(first)
+        return fail(line)
+    if not args.push(second)
+        return fail(line)
+    let list: Value = match h.list(args)
+        Ok(v) => v
+        Err(_) => return fail(line)
+    error_is(str_format(h, template, list), expected, line)
+
+fn replay_order(h: @&ValueHeap, history: StrView, expected: StrView, line: StrView) -> bool
+    var d: Value = match build_dict(h, "")
+        Ok(v) => v
+        Err(_) => return fail(line)
+    var rest: StrView = history
+    loop
+        let comma: i64 = rest.find_byte(',')
+        let token: StrView = if comma < rest.len then rest.take(comma) else rest
+        if token.len == 0
+            return fail(line)
+        let kind: u8 = token.get(0)
+        let body: StrView = token.skip(1)
+        if kind == 'p'
+            let eq: i64 = body.find_byte('=')
+            if eq >= body.len
+                return fail(line)
+            let key: Value = match plain_of(h, body.take(eq))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            let value: Value = match plain_of(h, body.skip(eq + 1))
+                Ok(v) => v
+                Err(_) => return fail(line)
+            d = match dict_insert(h, d, key, value)
+                Ok(v) => v
+                Err(_) => return fail(line)
+        else if kind == 'd'
+            let key: Value = match plain_of(h, body)
+                Ok(v) => v
+                Err(_) => return fail(line)
+            match dict_delete(h, d, key)
+                Ok(gone) => d = gone.dict
+                Err(_) => return fail(line)
+        else
+            return fail(line)
+        if comma >= rest.len
+            break
+        rest = rest.skip(comma + 1)
+    rendered_dict_is(h, d, expected)
+
+fn bulk_dict(h: @&ValueHeap, count: i64, expected: StrView, line: StrView) -> bool
+    var d: Value = match build_dict(h, "")
+        Ok(v) => v
+        Err(_) => return fail(line)
+    for i in 0..count
+        let key: Value = match h.int(i)
+            Ok(v) => v
+            Err(_) => return fail(line)
+        let value: Value = match h.int(i * i)
+            Ok(v) => v
+            Err(_) => return fail(line)
+        d = match dict_insert(h, d, key, value)
+            Ok(v) => v
+            Err(_) => return fail(line)
+    rendered_dict_is(h, d, expected)
+
+fn key_fn(name: StrView) -> fn(@&ValueHeap, Value) -> Result<Value, ObjectError>
+    if name.eq("neg")
+        return key_neg
+    if name.eq("abs")
+        return key_abs
+    key_mod3
+
+fn key_neg(h: @&ValueHeap, value: Value) -> Result<Value, ObjectError>
+    match value.neg(h)
+        Ok(out) => Ok(out)
+        Err(_) => Err(ObjectError.TypeError)
+
+fn key_abs(h: @&ValueHeap, value: Value) -> Result<Value, ObjectError>
+    match value.as_small_int()
+        Some(n) =>
+            if n < 0
+                return key_neg(h, value)
+            Ok(value)
+        None => match value.neg(h)
+            Ok(out) => Ok(out)
+            Err(_) => Err(ObjectError.TypeError)
+
+# ---------------------------------------------------------------- builders
+
+fn build_list(h: @&ValueHeap, text: StrView) -> Result<Value, ObjectError>
+    let items: Vec<Value> = split_ints(h, text)?
+    match h.list(items)
+        Ok(v) => Ok(v)
+        Err(_) => Err(ObjectError.OutOfMemory)
+
+fn build_tuple(h: @&ValueHeap, text: StrView) -> Result<Value, ObjectError>
+    let items: Vec<Value> = split_ints(h, text)?
+    match h.tuple(items)
+        Ok(v) => Ok(v)
+        Err(_) => Err(ObjectError.OutOfMemory)
+
+fn build_set(h: @&ValueHeap, text: StrView) -> Result<Value, ObjectError>
+    let items: Vec<Value> = split_ints(h, text)?
+    match h.set(items)
+        Ok(v) => Ok(v)
+        Err(_) => Err(ObjectError.OutOfMemory)
+
+fn build_dict(h: @&ValueHeap, text: StrView) -> Result<Value, ObjectError>
+    var entries: Vec<DictEntry> = vec_new<DictEntry>()
+    if text.len > 0
+        var rest: StrView = text
+        loop
+            let comma: i64 = rest.find_byte(',')
+            let pair: StrView = if comma < rest.len then rest.take(comma) else rest
+            let eq: i64 = pair.find_byte('=')
+            if eq >= pair.len
+                return Err(ObjectError.BadValue)
+            let key: Value = scalar_of(h, pair.take(eq))?
+            let value: Value = scalar_of(h, pair.skip(eq + 1))?
+            if not entries.push(DictEntry { key: key, value: value })
+                return Err(ObjectError.OutOfMemory)
+            if comma >= rest.len
+                break
+            rest = rest.skip(comma + 1)
+    match h.dict(entries)
+        Ok(v) => Ok(v)
+        Err(_) => Err(ObjectError.OutOfMemory)
+
+fn build_string(h: @&ValueHeap, text: StrView) -> Result<Value, ObjectError>
+    match h.string(text)
+        Ok(v) => Ok(v)
+        Err(_) => Err(ObjectError.OutOfMemory)
+
+fn build_bytes(h: @&ValueHeap, text: StrView) -> Result<Value, ObjectError>
+    var data: Vec<u8> = vec_new<u8>()
+    for i in 0..text.len
+        if not data.push(text.get(i))
+            return Err(ObjectError.OutOfMemory)
+    match h.bytes(data)
+        Ok(v) => Ok(v)
+        Err(_) => Err(ObjectError.OutOfMemory)
+
+fn build_bytes_list(h: @&ValueHeap, text: StrView) -> Result<Value, ObjectError>
+    var out: Vec<Value> = vec_new<Value>()
+    var parts: Vec<StrView> = split_keep(text, '|')
+    if text.eq("<>")
+        parts.len = 0
+    for i in 0..parts.len
+        let part: Value = build_bytes(h, parts.get(i))?
+        if not out.push(part)
+            return Err(ObjectError.OutOfMemory)
+    match h.list(out)
+        Ok(v) => Ok(v)
+        Err(_) => Err(ObjectError.OutOfMemory)
+
+fn build_text_list(h: @&ValueHeap, text: StrView) -> Result<Value, ObjectError>
+    var out: Vec<Value> = vec_new<Value>()
+    var parts: Vec<StrView> = split_keep(text, '|')
+    if text.eq("<>")
+        parts.len = 0
+    for i in 0..parts.len
+        let part: Value = build_string(h, parts.get(i))?
+        if not out.push(part)
+            return Err(ObjectError.OutOfMemory)
+    match h.list(out)
+        Ok(v) => Ok(v)
+        Err(_) => Err(ObjectError.OutOfMemory)
+
+fn typed_value(h: @&ValueHeap, tag: StrView) -> Result<Value, ObjectError>
+    match tag
+        "int" => match h.int(7)
+            Ok(v) => Ok(v)
+            Err(_) => Err(ObjectError.OutOfMemory)
+        "float" => match h.float(1.5)
+            Ok(v) => Ok(v)
+            Err(_) => Err(ObjectError.OutOfMemory)
+        "str" => build_string(h, "x")
+        "bytes" => build_bytes(h, "x")
+        "bool" => match h.boolean(true)
+            Ok(v) => Ok(v)
+            Err(_) => Err(ObjectError.OutOfMemory)
+        "none" => match h.nothing()
+            Ok(v) => Ok(v)
+            Err(_) => Err(ObjectError.OutOfMemory)
+        "tuple" => build_tuple(h, "")
+        "list" => build_list(h, "")
+        "dict" => build_dict(h, "")
+        "set" => build_set(h, "")
+        "function" => Ok(Value.handle(obj_id(0, ObjKind.Function)))
+        _ => Err(ObjectError.BadValue)
+
+# A plain decimal int field: the int lists and item columns are untagged.
+fn plain_of(h: @&ValueHeap, text: StrView) -> Result<Value, ObjectError>
+    match text.parse_i64()
+        Some(n) => match h.int(n)
+            Ok(v) => Ok(v)
+            Err(_) => Err(ObjectError.OutOfMemory)
+        None => Err(ObjectError.BadValue)
+
+fn scalar_of(h: @&ValueHeap, text: StrView) -> Result<Value, ObjectError>
+    if text.len < 2
+        return Err(ObjectError.BadValue)
+    let body: StrView = text.skip(2)
+    let tag: u8 = text.get(0)
+    if tag == 'i'
+        return match body.parse_i64()
+            Some(n) => match h.int(n)
+                Ok(v) => Ok(v)
+                Err(_) => Err(ObjectError.OutOfMemory)
+            None => Err(ObjectError.BadValue)
+    if tag == 'f'
+        return match parse_f64(body)
+            Ok(f) => match h.float(f)
+                Ok(v) => Ok(v)
+                Err(_) => Err(ObjectError.OutOfMemory)
+            Err(_) => Err(ObjectError.BadValue)
+    if tag == 's'
+        return build_string(h, body)
+    if tag == 'b'
+        return build_bytes(h, body)
+    if tag == 't'
+        let flag: bool = body.eq("true")
+        return match h.boolean(flag)
+            Ok(v) => Ok(v)
+            Err(_) => Err(ObjectError.OutOfMemory)
+    if tag == 'n'
+        return match h.nothing()
+            Ok(v) => Ok(v)
+            Err(_) => Err(ObjectError.OutOfMemory)
+    Err(ObjectError.BadValue)
+
+# ---------------------------------------------------------------- renderers
+
+fn split_keep(text: StrView, sep: u8) -> Vec<StrView>
+    var out: Vec<StrView> = vec_new<StrView>()
+    var start: i64 = 0
+    loop
+        let rest: StrView = text.skip(start)
+        let at: i64 = rest.find_byte(sep)
+        if at >= rest.len
+            out.push(rest)
+            break
+        out.push(rest.take(at))
+        start = start + at + 1
+    out
+
+fn rendered_text_is(h: @&ValueHeap, value: Value, expected: StrView) -> bool
+    match text_of(h, value)
+        Ok(text) => text.eq(expected)
+        Err(_) => false
+
+fn rendered_bytes_is(h: @&ValueHeap, value: Value, expected: StrView) -> bool
+    match bytes_of(h, value)
+        Ok(data) => data.eq(expected)
+        Err(_) => false
+
+fn rendered_int_is(h: @&ValueHeap, value: Value, expected: StrView) -> bool
+    match value.as_small_int()
+        Some(n) => number_is(n, expected)
+        None =>
+            match value.to_str(@*h)
+                Ok(text) => text.eq(expected)
+                Err(_) => false
+
+fn rendered_ints_are(h: @&ValueHeap, value: Value, expected: StrView) -> bool
+    let items: Vec<Value> = match list_items(h, value)
+        Ok(v) => v
+        Err(_) => return false
+    render_int_sequence(h, @items).eq(expected)
+
+fn rendered_tuple_ints_are(h: @&ValueHeap, value: Value, expected: StrView) -> bool
+    let items: Vec<Value> = match tuple_items(h, value)
+        Ok(v) => v
+        Err(_) => return false
+    render_int_sequence(h, @items).eq(expected)
+
+fn rendered_set_ints_are(h: @&ValueHeap, value: Value, expected: StrView) -> bool
+    let items: Vec<Value> = match set_items(h, value)
+        Ok(v) => v
+        Err(_) => return false
+    var numbers: Vec<i64> = vec_new<i64>()
+    for i in 0..items.len
+        match items.get(i).as_small_int()
+            Some(n) =>
+                if not numbers.push(n)
+                    return false
+            None => return false
+    sort<i64>(@&numbers)
+    var out: String = string_new()
+    for i in 0..numbers.len
+        if i > 0
+            out.push(',')
+        out.push_str(string_from_i64(numbers.get(i)).as_view())
+    out.eq(expected)
+
+fn render_int_sequence(h: @&ValueHeap, items: @Vec<Value>) -> String
+    var out: String = string_new()
+    for i in 0..items.len
+        if i > 0
+            out.push(',')
+        out.push_str(rendered_int_text(h, items.get(i)).as_view())
+    out
+
+fn rendered_int_text(h: @&ValueHeap, value: Value) -> String
+    match value.as_small_int()
+        Some(n) => string_from_i64(n)
+        None => match value.to_str(@*h)
+            Ok(text) => text
+            Err(_) => string_from("?")
+
+fn rendered_scalar_is(h: @&ValueHeap, value: Value, expected: StrView) -> bool
+    rendered_scalar(h, value).eq(expected)
+
+fn rendered_scalar(h: @&ValueHeap, value: Value) -> String
+    match value.as_small_int()
+        Some(n) =>
+            var out: String = string_from("i:")
+            out.push_str(string_from_i64(n).as_view())
+            return out
+        None => pass
+    match value.as_obj_id()
+        Some(id) =>
+            match id.kind()
+                Float =>
+                    var out: String = string_from("f:")
+                    match value.to_repr(@*h)
+                        Ok(text) => out.push_str(text.as_view())
+                        Err(_) => pass
+                    out
+                Str =>
+                    var out: String = string_from("s:")
+                    match text_of(h, value)
+                        Ok(text) => out.push_str(text)
+                        Err(_) => pass
+                    out
+                Bytes =>
+                    var out: String = string_from("b:")
+                    match bytes_of(h, value)
+                        Ok(data) => out.push_str(data)
+                        Err(_) => pass
+                    out
+                Bool =>
+                    match value.to_repr(@*h)
+                        Ok(text) =>
+                            if text.eq("True")
+                                return string_from("t:true")
+                            string_from("t:false")
+                        Err(_) => string_from("t:false")
+                NoneType => string_from("n:")
+                _ => string_from("?")
+        None => string_from("?")
+
+fn rendered_dict_is(h: @&ValueHeap, value: Value, expected: StrView) -> bool
+    let entries: Vec<DictEntry> = match dict_entries(h, value)
+        Ok(v) => v
+        Err(_) => return false
+    var out: String = string_new()
+    for i in 0..entries.len
+        if i > 0
+            out.push(',')
+        out.push_str(rendered_scalar(h, entries.get(i).key).as_view())
+        out.push('=')
+        out.push_str(rendered_scalar(h, entries.get(i).value).as_view())
+    out.eq(expected)
+
+fn rendered_items_are(h: @&ValueHeap, value: Value, expected: StrView) -> bool
+    let items: Vec<Value> = match list_items(h, value)
+        Ok(v) => v
+        Err(_) => return false
+    var out: String = string_new()
+    for i in 0..items.len
+        let pair: Vec<Value> = match tuple_items(h, items.get(i))
+            Ok(v) => v
+            Err(_) => return false
+        if pair.len != 2
+            return false
+        if i > 0
+            out.push(',')
+        out.push_str(rendered_scalar(h, pair.get(0)).as_view())
+        out.push('=')
+        out.push_str(rendered_scalar(h, pair.get(1)).as_view())
+    out.eq(expected)
+
+fn rendered_text_parts_are(h: @&ValueHeap, value: Value, expected: StrView) -> bool
+    let items: Vec<Value> = match list_items(h, value)
+        Ok(v) => v
+        Err(_) => return false
+    var out: String = string_new()
+    for i in 0..items.len
+        if i > 0
+            out.push('|')
+        match text_of(h, items.get(i))
+            Ok(text) => out.push_str(text)
+            Err(_) => return false
+    out.eq(expected)
+
+fn rendered_byte_parts_are(h: @&ValueHeap, value: Value, expected: StrView) -> bool
+    let items: Vec<Value> = match list_items(h, value)
+        Ok(v) => v
+        Err(_) => return false
+    var out: String = string_new()
+    for i in 0..items.len
+        if i > 0
+            out.push('|')
+        match bytes_of(h, items.get(i))
+            Ok(data) => out.push_str(data)
+            Err(_) => return false
+    out.eq(expected)
 
 # ---------------------------------------------------------------------------
 # Helpers
