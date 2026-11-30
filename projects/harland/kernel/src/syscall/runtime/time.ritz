@@ -22,9 +22,12 @@ import ritzlib.option
 import mm.uptr { uptr_check_read, uptr_check_write }
 import syscall.errno { Errno }
 import arch.x86_64.tsc { time_ns, deadline_after_us, deadline_passed }
-import drivers.rtc { realtime_ns_now }
+import drivers.rtc { realtime_ns_now, set_realtime }
+import cap.table { cap_process_has }
+import cap.types { CAP_TYPE_CLOCK, CAP_RIGHT_WRITE }
+import klog { klog }
 import tty.console { tty_console_wait }
-import proc.table { proc_current, proc_reap_pending }
+import proc.table { proc_current, proc_current_pid, proc_reap_pending }
 
 # ritzlib.timer's Timespec: Linux's struct timespec.
 struct Timespec
@@ -39,6 +42,9 @@ const CLOCK_BOOTTIME: u64 = 7
 
 const NS_PER_S: u64 = 1000000000
 const NS_PER_US: u64 = 1000
+# The largest second a normalised wall-clock request may name and still fit
+# u64 nanoseconds (u64::MAX / NS_PER_S, less one for the fraction).
+const MAX_WALL_SECS: i64 = 18446744072
 
 # Whether `clock_id` is one this kernel keeps: the monotonic ones.
 pub fn clock_is_monotonic(clock_id: u64) -> bool
@@ -70,6 +76,23 @@ pub fn sys_clock_gettime_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if uptr_check_write(rsi as *u8, sizeof(Timespec) as u64) != 0
         return Errno.Fault as i64
     *(rsi as *Timespec) = timespec_from_ns(time_ns())
+    0
+
+# clock_settime(clock_id, *Timespec): the caller's page table is loaded.
+# Only CLOCK_REALTIME changes, and only a process the kernel granted
+# CAP_TYPE_CLOCK may change it (the wall-clock service).
+pub fn sys_clock_settime_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    if rdi != CLOCK_REALTIME
+        return Errno.Inval as i64
+    if not cap_process_has(proc_current_pid() as u32, CAP_TYPE_CLOCK, CAP_RIGHT_WRITE)
+        klog("[clock_settime] denied (no capability)\n")
+        return Errno.Perm as i64
+    if uptr_check_read(rsi as *u8, sizeof(Timespec) as u64) != 0
+        return Errno.Fault as i64
+    let ts: Timespec = *(rsi as *Timespec)
+    if ts.tv_sec < 0 or ts.tv_sec > MAX_WALL_SECS or ts.tv_nsec < 0 or ts.tv_nsec >= NS_PER_S as i64
+        return Errno.Inval as i64
+    set_realtime(ts.tv_sec as u64 * NS_PER_S + ts.tv_nsec as u64)
     0
 
 # nanosleep(*Timespec req, *Timespec rem): the caller's page table is loaded.

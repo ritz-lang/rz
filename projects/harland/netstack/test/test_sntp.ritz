@@ -1,0 +1,439 @@
+# Harland netstack: SNTP client (RFC 4330, RFC 5905 section 8)
+#
+# Constructed packets on a fake clock and entropy source: a request is
+# checked field by field; every rejection is a packet the client must not
+# use; the four timestamps give the offset and delay the specification
+# names; the era is resolved by the local wall clock and falls back to era 0
+# without one.
+
+import netstack.bytes { be32_get, be32_put }
+import netstack.sntp { SntpClient, SntpError, SntpSample, SntpAction, Clock, Rng, SNTP_PACKET_LEN, SNTP_STEP_NS, NTP_EPOCH_OFFSET_SECS, request_write, parse_reply, offset_delay, ntp_unix_ns, sntp_start, sntp_receive }
+
+const NS_PER_SEC: u64 = 1000000000
+# 2026-01-01T00:00:00Z, the wall clock the fake starts at.
+const WALL_2026: u64 = 1767225600
+const NTP_2026: u64 = WALL_2026 + (NTP_EPOCH_OFFSET_SECS as u64)
+const SERVER_FIRST: u8 = 0x24      # LI 0, VN 4, mode 4
+
+var g_pkt: [48]u8
+var g_req: [48]u8
+
+struct FakeClock
+    wall: Option<u64>
+    mono: u64
+
+impl Clock for FakeClock
+    fn wall_ns(self: @FakeClock) -> Option<u64>
+        self.wall
+    fn mono_ns(self: @FakeClock) -> u64
+        self.mono
+
+struct FixedRng
+    value: u64
+
+impl Rng for FixedRng
+    fn next_u64(self: @&FixedRng) -> u64
+        self.value
+
+fn clock_at(wall_ns: u64) -> FakeClock
+    FakeClock { wall: Some(wall_ns), mono: 7 }
+
+fn monotonic(mono_ns: u64) -> FakeClock
+    FakeClock { wall: None, mono: mono_ns }
+
+# One NTP timestamp from its seconds and fraction halves.
+fn stamp(secs: u64, frac: u64) -> u64
+    (secs << 32) | frac
+
+fn put_stamp(pkt: [u8], at: i64, v: u64)
+    be32_put(pkt, at, (v >> 32) as u32)
+    be32_put(pkt, at + 4, (v & 0xFFFFFFFF) as u32)
+
+# A reply in g_pkt with every field the client reads.
+fn reply(originate: u64, receive: u64, transmit: u64, stratum: u8, first: u8)
+    for i in 0..SNTP_PACKET_LEN
+        g_pkt[i] = 0
+    g_pkt[0] = first
+    g_pkt[1] = stratum
+    put_stamp(@g_pkt, 24, originate)
+    put_stamp(@g_pkt, 32, receive)
+    put_stamp(@g_pkt, 40, transmit)
+
+fn packet() -> [u8]
+    let p: [u8] = @g_pkt
+    p
+
+fn request() -> [u8]
+    let p: [u8] = @g_req
+    p
+
+fn sent_transmit() -> u64
+    ((be32_get(request(), 40) as u64) << 32) | (be32_get(request(), 44) as u64)
+
+fn is_err(r: Result<SntpSample, SntpError>, why: SntpError) -> bool
+    match r
+        Err(e) => e == why
+        Ok(_) => false
+
+fn kept(a: SntpAction) -> bool
+    match a
+        SntpAction.Keep => true
+        SntpAction.Step(_) => false
+
+fn stepped_to(a: SntpAction, want: u64) -> bool
+    match a
+        SntpAction.Step(ns) => ns == want
+        SntpAction.Keep => false
+
+fn near(got: i64, want: i64, tolerance: i64) -> bool
+    let d: i64 = got - want
+    d <= tolerance and d >= -tolerance
+
+# ---------------------------------------------------------------------------
+# The request
+
+[[test]]
+fn test_request_is_a_mode_3_v4_packet_with_the_transmit_timestamp() -> i32
+    let want: u64 = stamp(0x11223344, 0x5566)
+    match request_write(request(), want)
+        Ok(_) => pass
+        Err(_) => return 1
+    let p = request()
+    if p.len != SNTP_PACKET_LEN
+        return 2
+    if p[0] != 0x23
+        return 3
+    # LI/version/mode is the whole of byte 0, and every other fixed field
+    # but transmit is zero.
+    for i in 1..40
+        if p[i] != 0
+            return 4
+    if be32_get(p, 40) != 0x11223344 or be32_get(p, 44) != 0x5566
+        return 5
+    0
+
+[[test]]
+fn test_request_refuses_a_buffer_under_48_bytes() -> i32
+    var small: [47]u8
+    let p: [u8] = @small
+    match request_write(p, 1)
+        Err(e) => if e == SntpError.Buffer then 0 else 1
+        Ok(_) => 2
+
+[[test]]
+fn test_start_stamps_the_wall_clock_and_random_low_bits() -> i32
+    var c = SntpClient.new()
+    let clock = clock_at(WALL_2026 * NS_PER_SEC)
+    var rng = FixedRng { value: 0xBEEF }
+    match sntp_start(@&c, @clock, @&rng, request())
+        Ok(_) => pass
+        Err(_) => return 1
+    if not c.outstanding()
+        return 2
+    let tx: u64 = sent_transmit()
+    if (tx >> 32) != NTP_2026
+        return 3
+    if (tx & 0xFFFF) != 0xBEEF
+        return 4
+    # The upper fraction bits beyond the nonce are the wall clock's.
+    0
+
+[[test]]
+fn test_start_without_a_wall_clock_uses_the_monotonic_reading() -> i32
+    var c = SntpClient.new()
+    let clock = monotonic(2 * NS_PER_SEC + 500000000)
+    var rng = FixedRng { value: 0x1234 }
+    match sntp_start(@&c, @clock, @&rng, request())
+        Ok(_) => pass
+        Err(_) => return 1
+    let tx: u64 = sent_transmit()
+    if (tx >> 32) != 2
+        return 2
+    if (tx & 0xFFFF) != 0x1234
+        return 3
+    0
+
+# ---------------------------------------------------------------------------
+# Reply rejection
+
+[[test]]
+fn test_reply_under_48_bytes_is_short() -> i32
+    reply(0, 1, 2, 2, SERVER_FIRST)
+    let p: [u8] = @g_pkt
+    match parse_reply(p[0..47], 0)
+        Err(e) => if e == SntpError.Short then 0 else 1
+        Ok(_) => 2
+
+[[test]]
+fn test_client_and_unknown_modes_are_rejected() -> i32
+    # Mode 3 (client).
+    reply(0, 1, 2, 2, 0x23)
+    var idle = SntpClient.new()
+    if not is_err(sntp_receive(@&idle, packet(), @clock_at(0)), SntpError.NoRequest)
+        return 1
+    # parse_reply names the mode itself, with no request involved.
+    match parse_reply(packet(), 0)
+        Err(e) =>
+            if e != SntpError.Mode
+                return 2
+        Ok(_) => return 3
+    # Mode 5 and 7 are not server messages either.
+    reply(0, 1, 2, 2, 0x25)
+    match parse_reply(packet(), 0)
+        Err(e) =>
+            if e != SntpError.Mode
+                return 4
+        Ok(_) => return 5
+    reply(0, 1, 2, 2, 0x27)
+    match parse_reply(packet(), 0)
+        Err(e) =>
+            if e != SntpError.Mode
+                return 6
+        Ok(_) => return 7
+    0
+
+[[test]]
+fn test_versions_other_than_3_and_4_are_rejected() -> i32
+    # VN 2, mode 4.
+    reply(0, 1, 2, 2, 0x14)
+    match parse_reply(packet(), 0)
+        Err(e) =>
+            if e != SntpError.Version
+                return 1
+        Ok(_) => return 2
+    # VN 3 is accepted.
+    reply(0, 1, 2, 2, 0x1C)
+    match parse_reply(packet(), 0)
+        Ok(_) => pass
+        Err(_) => return 3
+    # VN 5 is not.
+    reply(0, 1, 2, 2, 0x2C)
+    match parse_reply(packet(), 0)
+        Err(e) =>
+            if e != SntpError.Version
+                return 4
+        Ok(_) => return 5
+    0
+
+[[test]]
+fn test_leap_3_stratum_0_and_a_zero_transmit_are_rejected() -> i32
+    # LI 3: the server's own clock is unsynchronized.
+    reply(0, 1, 2, 2, 0xE4)
+    match parse_reply(packet(), 0)
+        Err(e) =>
+            if e != SntpError.Unsynchronized
+                return 1
+        Ok(_) => return 2
+    # Stratum 0: a kiss-o'-death, not a time.
+    reply(0, 1, 2, 0, SERVER_FIRST)
+    match parse_reply(packet(), 0)
+        Err(e) =>
+            if e != SntpError.KissOfDeath
+                return 3
+        Ok(_) => return 4
+    # A zero transmit timestamp carries no time.
+    reply(0, 1, 0, 2, SERVER_FIRST)
+    match parse_reply(packet(), 0)
+        Err(e) =>
+            if e != SntpError.ZeroTransmit
+                return 5
+        Ok(_) => return 6
+    0
+
+[[test]]
+fn test_an_originate_that_is_not_ours_is_rejected() -> i32
+    reply(0x1111, 1, 2, 2, SERVER_FIRST)
+    match parse_reply(packet(), 0x2222)
+        Err(e) => if e != SntpError.Originate then 1 else 0
+        Ok(_) => 2
+
+# ---------------------------------------------------------------------------
+# Measurement
+
+[[test]]
+fn test_offset_and_delay_from_the_four_timestamps() -> i32
+    # The server is 0.390625 s ahead; the round trip is 1.21875 s.
+    let t1: u64 = stamp(1000, 0)
+    let t2: u64 = stamp(1001, 0)
+    let t3: u64 = stamp(1001, 0x08000000)
+    let t4: u64 = stamp(1001, 0x40000000)
+    let m = offset_delay(t1, t2, t3, t4)
+    if not near(m.offset_ns, 390625000, 1)
+        return 1
+    if m.delay_ns < 1218750000 or m.delay_ns > 1218750001
+        return 2
+    0
+
+[[test]]
+fn test_measurement_uses_the_local_clock_at_send_and_receive() -> i32
+    var c = SntpClient.new()
+    let send_clock = clock_at(WALL_2026 * NS_PER_SEC)
+    var rng = FixedRng { value: 0 }
+    match sntp_start(@&c, @send_clock, @&rng, request())
+        Ok(_) => pass
+        Err(_) => return 1
+    let t1: u64 = sent_transmit()
+    # The server clock is 250 ms ahead. It receives 100 ms after we send and
+    # answers at once; we receive 200 ms after we send.
+    let server: u64 = WALL_2026 * NS_PER_SEC + 250000000
+    let t2: u64 = ntp_of(server + 100000000)
+    let t3: u64 = t2
+    let recv_clock = clock_at(WALL_2026 * NS_PER_SEC + 200000000)
+    reply(t1, t2, t3, 2, SERVER_FIRST)
+    match sntp_receive(@&c, packet(), @recv_clock)
+        Ok(s) =>
+            if not near(s.offset_ns, 250000000, 1000)
+                return 2
+            if s.delay_ns < 199999000 or s.delay_ns > 200001000
+                return 3
+            # The server's transmit time is its wall clock 350 ms into 2026.
+            let want: u64 = WALL_2026 * NS_PER_SEC + 350000000
+            if not near(s.server_unix_ns as i64, want as i64, 1000)
+                return 4
+            if s.stratum != 2
+                return 5
+        Err(_) => return 6
+    if c.outstanding()
+        return 7
+    0
+
+[[test]]
+fn test_a_rejected_reply_leaves_the_request_outstanding() -> i32
+    var c = SntpClient.new()
+    let clock = clock_at(WALL_2026 * NS_PER_SEC)
+    var rng = FixedRng { value: 0 }
+    match sntp_start(@&c, @clock, @&rng, request())
+        Ok(_) => pass
+        Err(_) => return 1
+    # The right originate, but a kiss-o'-death: the real reply may still come.
+    reply(sent_transmit(), 1, 2, 0, SERVER_FIRST)
+    match sntp_receive(@&c, packet(), @clock)
+        Err(e) =>
+            if e != SntpError.KissOfDeath
+                return 2
+        Ok(_) => return 3
+    if not c.outstanding()
+        return 4
+    # A good one now clears it.
+    reply(sent_transmit(), 1, 2, 2, SERVER_FIRST)
+    match sntp_receive(@&c, packet(), @clock)
+        Ok(_) => pass
+        Err(_) => return 5
+    if c.outstanding()
+        return 6
+    0
+
+[[test]]
+fn test_a_reply_with_no_outstanding_request_is_rejected() -> i32
+    var c = SntpClient.new()
+    reply(0, 1, 2, 2, SERVER_FIRST)
+    if not is_err(sntp_receive(@&c, packet(), @clock_at(WALL_2026 * NS_PER_SEC)), SntpError.NoRequest)
+        return 1
+    0
+
+[[test]]
+fn test_a_wall_clock_that_appears_after_the_send_keeps_the_delay_small() -> i32
+    var c = SntpClient.new()
+    let send_clock = monotonic(0)
+    var rng = FixedRng { value: 0 }
+    match sntp_start(@&c, @send_clock, @&rng, request())
+        Ok(_) => pass
+        Err(_) => return 1
+    let t1: u64 = sent_transmit()
+    let server: u64 = NTP_2026 << 32
+    reply(t1, server, server, 2, SERVER_FIRST)
+    # The request was stamped on the monotonic clock. By the time the reply
+    # arrives the RTC has set the wall clock, but t4 must stay on the
+    # monotonic reading (10 ms later): mixing the epochs would report a
+    # delay of decades.
+    let recv_clock = FakeClock { wall: Some(WALL_2026 * NS_PER_SEC + 10 * 1000000), mono: 10 * 1000000 }
+    match sntp_receive(@&c, packet(), @recv_clock)
+        Ok(s) =>
+            if s.delay_ns > NS_PER_SEC
+                return 2
+            if s.server_unix_ns != WALL_2026 * NS_PER_SEC
+                return 3
+        Err(_) => return 4
+    0
+
+# ---------------------------------------------------------------------------
+# The NTP era
+
+[[test]]
+fn test_era_0_is_used_for_a_current_date() -> i32
+    let ts: u64 = stamp(NTP_2026, 0)
+    let got: u64 = ntp_unix_ns(ts, Some(WALL_2026 * NS_PER_SEC))
+    if got != WALL_2026 * NS_PER_SEC
+        return 1
+    # With no pivot the same era-0 reading is what comes out.
+    let no_pivot: u64 = ntp_unix_ns(ts, None)
+    if no_pivot != WALL_2026 * NS_PER_SEC
+        return 2
+    0
+
+[[test]]
+fn test_the_pivot_selects_the_era_after_the_2036_rollover() -> i32
+    # A 2057 wall clock; the server's seconds field wrapped in 2036.
+    let pivot_unix: u64 = 3000000000
+    let pivot_ns: u64 = pivot_unix * NS_PER_SEC
+    let wrapped: u64 = (pivot_unix + (NTP_EPOCH_OFFSET_SECS as u64)) % 0x100000000
+    let ts: u64 = stamp(wrapped, 0)
+    let got: u64 = ntp_unix_ns(ts, Some(pivot_ns))
+    if got != pivot_ns
+        return 1
+    # Without the pivot the same field is era 0, before 1970: that is why a
+    # wall clock matters, and the first fix sets it.
+    let no_pivot: u64 = ntp_unix_ns(ts, None)
+    if no_pivot >= pivot_ns
+        return 2
+    0
+
+[[test]]
+fn test_the_era_rounds_to_the_nearest_reading() -> i32
+    # Just over half an era away from the pivot still resolves to the
+    # physical instant the server meant.
+    let pivot_unix: u64 = 2100000000
+    let pivot_ns: u64 = pivot_unix * NS_PER_SEC
+    let raw: u64 = (pivot_unix + (NTP_EPOCH_OFFSET_SECS as u64) + 100) % 0x100000000
+    let got: u64 = ntp_unix_ns(stamp(raw, 0), Some(pivot_ns))
+    if got != (pivot_unix + 100) * NS_PER_SEC
+        return 1
+    0
+
+# ---------------------------------------------------------------------------
+# Stepping policy
+
+[[test]]
+fn test_action_steps_only_past_the_threshold() -> i32
+    let base: u64 = WALL_2026 * NS_PER_SEC
+    let limit: u64 = SNTP_STEP_NS as u64
+    let small = SntpSample { offset_ns: 0, delay_ns: 0, server_unix_ns: base + limit - 1, stratum: 2 }
+    let at_limit = SntpSample { offset_ns: 0, delay_ns: 0, server_unix_ns: base + limit, stratum: 2 }
+    let large = SntpSample { offset_ns: 0, delay_ns: 0, server_unix_ns: base + limit + 1, stratum: 2 }
+    let behind = SntpSample { offset_ns: 0, delay_ns: 0, server_unix_ns: base - limit - 1, stratum: 2 }
+    if not kept(small.action(Some(base)))
+        return 1
+    if not kept(at_limit.action(Some(base)))
+        return 2
+    if not stepped_to(large.action(Some(base)), base + limit + 1)
+        return 3
+    if not stepped_to(behind.action(Some(base)), base - limit - 1)
+        return 4
+    0
+
+[[test]]
+fn test_no_wall_clock_always_steps_to_the_server_time() -> i32
+    let base: u64 = WALL_2026 * NS_PER_SEC
+    let sample = SntpSample { offset_ns: 0, delay_ns: 2000000, server_unix_ns: base, stratum: 2 }
+    if sample.instant_unix_ns() != base + 1000000
+        return 1
+    if not stepped_to(sample.action(None), base + 1000000)
+        return 2
+    0
+
+# A Unix nanosecond instant in NTP 64-bit fixed point (wall clock, so the
+# 1900 epoch), matching netstack.sntp's local conversion.
+fn ntp_of(unix_ns: u64) -> u64
+    let secs: u64 = unix_ns / NS_PER_SEC + (NTP_EPOCH_OFFSET_SECS as u64)
+    let rem: u64 = unix_ns % NS_PER_SEC
+    ((secs & 0xFFFFFFFF) << 32) | ((rem * 0x100000000) / NS_PER_SEC)
