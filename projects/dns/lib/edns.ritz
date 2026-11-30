@@ -1,0 +1,287 @@
+# lib/edns.ritz - EDNS0 (RFC 6891): the OPT pseudo-RR and its options
+#
+# EDNS0 adds one pseudo-RR of type OPT to a message's additional section.  Its
+# class is the sender's UDP payload size, its TTL packs the extended RCODE,
+# version and flags, and its rdata is a sequence of option TLVs.  This module
+# builds that RR for a query and decodes it, with codecs for NSID (RFC 5001),
+# COOKIE (RFC 7873) and PADDING (RFC 7830).  An option payload is a view into
+# the buffer that was parsed; the bytes must outlive it.
+
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+import lib.types
+
+# ============================================================================
+# Wire constants
+# ============================================================================
+
+pub const OPTION_NSID: u16 = 3                     # RFC 5001
+pub const OPTION_COOKIE: u16 = 10                  # RFC 7873
+pub const OPTION_PADDING: u16 = 12                 # RFC 7830
+
+# The DNSSEC OK bit in the OPT TTL's flags word (RFC 4035).
+pub const FLAG_DO: u16 = 0x8000
+
+# Root owner, type, class, TTL and rdlength ahead of the options.
+pub const OPT_RR_LEN: i64 = 11
+
+# A COOKIE option is an eight-byte client cookie and, in a response, a server
+# cookie of eight to thirty-two bytes after it (RFC 7873 §4).
+pub const COOKIE_CLIENT_LEN: i64 = 8
+pub const COOKIE_SERVER_MIN_LEN: i64 = 8
+pub const COOKIE_SERVER_MAX_LEN: i64 = 32
+
+# ============================================================================
+# Errors
+# ============================================================================
+
+# Why an OPT record or one of its options did not decode.
+pub enum EdnsError
+    Truncated                       # an option header or payload past the end
+    BadCookieLength(i64)            # a COOKIE that is not 8, or 16..40, bytes
+    DuplicateCookie                 # a second COOKIE option in one OPT
+    TooLarge(i64)                   # an option or the options past 16 bits
+    Oom                             # an allocation failed
+
+impl EdnsError
+    # The failure as one line of text, for a caller's diagnostic.
+    pub fn describe(self: @EdnsError) -> String
+        var out: String = string_new()
+        match *self
+            Truncated =>
+                format_into(@&out, "option header or payload past the end")
+            BadCookieLength(n) =>
+                format_into(@&out, "cookie option of {n} bytes")
+            DuplicateCookie =>
+                format_into(@&out, "more than one cookie option")
+            TooLarge(n) =>
+                format_into(@&out, "needs {n} bytes, over the 16-bit limit")
+            Oom =>
+                format_into(@&out, "out of memory")
+        out
+
+# ============================================================================
+# The OPT record
+# ============================================================================
+
+# One EDNS option.  NSID, padding and unknown payloads view the parsed
+# packet; a cookie is the same view split at the client/server boundary.
+pub enum EdnsOption
+    Nsid(Span<u8>)
+    Cookie
+        client: Span<u8>            # exactly eight bytes
+        server: Span<u8>            # empty, or eight to thirty-two bytes
+    Padding(i64)                    # octet count; the octets are zero
+    Unknown
+        code: u16
+        data: Span<u8>
+
+# The fields of an OPT pseudo-RR: what its class and TTL carry plus its
+# options.  The owner name, type and lengths are wire framing, not here.
+pub struct OptRecord
+    udp_size: u16
+    ext_rcode: u8                   # the TTL's high byte
+    version: u8
+    flags: u16                      # the TTL's low word, FLAG_DO included
+    options: Vec<EdnsOption>
+
+impl OptRecord
+    # An OPT advertising `udp_size`, EDNS version 0, no flags or options.
+    pub fn new(udp_size: u16) -> OptRecord
+        OptRecord {
+            udp_size: udp_size,
+            ext_rcode: 0,
+            version: 0,
+            flags: 0,
+            options: vec_new<EdnsOption>()
+        }
+
+    # True when the DNSSEC OK flag is set.
+    pub fn dnssec_ok(self: @OptRecord) -> bool
+        (self.flags & FLAG_DO) != 0
+
+    # Append one option in wire order.
+    pub fn add_option(self: @&OptRecord, option: EdnsOption) -> Result<(), EdnsError>
+        if not self.options.push(option)
+            return Err(EdnsError.Oom)
+        Ok(())
+
+    # The OPT pseudo-RR as an additional-section record: root owner, type 41,
+    # the payload size as its class, the packed TTL, and the option TLVs.  The
+    # caller appends it after the questions and other records.
+    pub fn to_wire(self: @OptRecord) -> Result<Vec<u8>, EdnsError>
+        var rdata: Vec<u8> = vec_new<u8>()
+        for i in 0..self.options.len
+            write_option(@&rdata, self.options[i])?
+        if rdata.len > MAX_U16
+            return Err(EdnsError.TooLarge(rdata.len))
+        var out: Vec<u8> = vec_with_cap<u8>(OPT_RR_LEN + rdata.len)
+        put_u8(@&out, 0)?                      # the root owner name
+        put_u16(@&out, TYPE_OPT)?
+        put_u16(@&out, self.udp_size)?
+        let high: u32 = ((self.ext_rcode as u32) << 24) | ((self.version as u32) << 16)
+        put_u32(@&out, high | (self.flags as u32))?
+        put_u16(@&out, rdata.len as u16)?
+        if not out.push_span(span_from_vec(@rdata))
+            return Err(EdnsError.Oom)
+        Ok(out)
+
+# ============================================================================
+# Writing
+# ============================================================================
+
+fn put_u8(out: @&Vec<u8>, v: u8) -> Result<(), EdnsError>
+    if not out.push(v)
+        return Err(EdnsError.Oom)
+    Ok(())
+
+fn put_u16(out: @&Vec<u8>, v: u16) -> Result<(), EdnsError>
+    put_u8(out, (v >> 8) as u8)?
+    put_u8(out, (v & 0xFF) as u8)
+
+fn put_u32(out: @&Vec<u8>, v: u32) -> Result<(), EdnsError>
+    put_u16(out, (v >> 16) as u16)?
+    put_u16(out, (v & 0xFFFF) as u16)
+
+# `n` when it fits the wire's 16-bit length field.
+fn checked_u16(n: i64) -> Result<i64, EdnsError>
+    if n < 0 or n > MAX_U16
+        return Err(EdnsError.TooLarge(n))
+    Ok(n)
+
+fn option_code(option: EdnsOption) -> u16
+    match option
+        Nsid(_) => OPTION_NSID
+        Cookie(_, _) => OPTION_COOKIE
+        Padding(_) => OPTION_PADDING
+        Unknown(code, _) => code
+
+# The payload length of `option`, after checking that it is a legal size.
+fn option_len(option: EdnsOption) -> Result<i64, EdnsError>
+    match option
+        Nsid(data) =>
+            checked_u16(data.len)
+        Cookie(client, server) =>
+            if client.len != COOKIE_CLIENT_LEN
+                return Err(EdnsError.BadCookieLength(client.len + server.len))
+            if server.len != 0 and (server.len < COOKIE_SERVER_MIN_LEN or
+                    server.len > COOKIE_SERVER_MAX_LEN)
+                return Err(EdnsError.BadCookieLength(client.len + server.len))
+            Ok(client.len + server.len)
+        Padding(n) =>
+            checked_u16(n)
+        Unknown(_, data) =>
+            checked_u16(data.len)
+
+fn write_option(out: @&Vec<u8>, option: EdnsOption) -> Result<(), EdnsError>
+    let len: i64 = option_len(option)?
+    put_u16(out, option_code(option))?
+    put_u16(out, len as u16)?
+    match option
+        Nsid(data) =>
+            if not out.push_span(data)
+                return Err(EdnsError.Oom)
+        Cookie(client, server) =>
+            if not out.push_span(client)
+                return Err(EdnsError.Oom)
+            if not out.push_span(server)
+                return Err(EdnsError.Oom)
+        Padding(n) =>
+            for _ in 0..n
+                put_u8(out, 0)?
+        Unknown(_, data) =>
+            if not out.push_span(data)
+                return Err(EdnsError.Oom)
+    Ok(())
+
+# ============================================================================
+# Reading
+# ============================================================================
+
+# The COOKIE option over `payload`, split into its client and optional server
+# parts.  Anything but eight bytes, or sixteen to forty, is malformed.
+fn parse_cookie(payload: Span<u8>) -> Result<EdnsOption, EdnsError>
+    let len: i64 = payload.len
+    if len < COOKIE_CLIENT_LEN or len > COOKIE_CLIENT_LEN + COOKIE_SERVER_MAX_LEN
+        return Err(EdnsError.BadCookieLength(len))
+    if len > COOKIE_CLIENT_LEN and len < COOKIE_CLIENT_LEN + COOKIE_SERVER_MIN_LEN
+        return Err(EdnsError.BadCookieLength(len))
+    if len == COOKIE_CLIENT_LEN
+        return Ok(EdnsOption.Cookie { client: payload, server: payload.slice(len, len) })
+    Ok(EdnsOption.Cookie {
+        client: payload.slice(0, COOKIE_CLIENT_LEN),
+        server: payload.slice(COOKIE_CLIENT_LEN, len)
+    })
+
+# The option TLVs of an OPT rdata; the options view `data`.  Each length is
+# checked against what is left before the payload is read; an option this
+# codec does not know is kept as `Unknown`, which RFC 6891 §6.1.2 lets the
+# caller ignore.
+pub fn parse_options(data: Span<u8>) -> Result<Vec<EdnsOption>, EdnsError>
+    var options: Vec<EdnsOption> = vec_with_cap<EdnsOption>(data.len / 4 + 1)
+    var pos: i64 = 0
+    var seen_cookie: bool = false
+    while pos < data.len
+        if data.len - pos < 4
+            return Err(EdnsError.Truncated)
+        let code: u16 = ((data[pos] as u16) << 8) | (data[pos + 1] as u16)
+        let len: i64 = ((data[pos + 2] as i64) << 8) | (data[pos + 3] as i64)
+        if len > data.len - pos - 4
+            return Err(EdnsError.Truncated)
+        let payload: Span<u8> = data.slice(pos + 4, pos + 4 + len)
+        let option: EdnsOption = match code
+            OPTION_NSID =>
+                EdnsOption.Nsid(payload)
+            OPTION_COOKIE =>
+                if seen_cookie
+                    return Err(EdnsError.DuplicateCookie)
+                seen_cookie = true
+                parse_cookie(payload)?
+            OPTION_PADDING =>
+                EdnsOption.Padding(len)
+            _ =>
+                EdnsOption.Unknown { code: code, data: payload }
+        if not options.push(option)
+            return Err(EdnsError.Oom)
+        pos += 4 + len
+    Ok(options)
+
+# An OPT from the fields its record carries: the class is the payload size,
+# the TTL is the extended RCODE, version and flags, and `rdata` is the
+# options, which the result views.  Use `message_opt` for a parsed message.
+pub fn parse_opt(udp_size: u16, ttl: u32, rdata: Span<u8>) -> Result<OptRecord, EdnsError>
+    Ok(OptRecord {
+        udp_size: udp_size,
+        ext_rcode: (ttl >> 24) as u8,
+        version: ((ttl >> 16) & MASK_LOW8) as u8,
+        flags: (ttl & MASK_LOW16) as u16,
+        options: parse_options(rdata)?
+    })
+
+# The OPT that `rec` carries, or None when it is another record type.
+fn opt_of_record(msg: @Message, rec: @Record) -> Result<Option<OptRecord>, EdnsError>
+    match rec.rdata
+        Opt(udp_size, _, _, _, options) =>
+            let arena: Span<u8> = msg.arena_bytes()
+            if options.at < 0 or options.len < 0 or
+                    options.len > arena.len or options.at > arena.len - options.len
+                return Err(EdnsError.Truncated)
+            let rdata: Span<u8> = arena.slice(options.at, options.at + options.len)
+            Ok(Some(parse_opt(udp_size, rec.ttl, rdata)?))
+        _ =>
+            Ok(None)
+
+# The OPT record in `msg`'s additional section, or None when the message has
+# none.  The returned options view `msg`'s arena.
+pub fn message_opt(msg: @Message) -> Result<Option<OptRecord>, EdnsError>
+    for i in 0..msg.additionals.len
+        let found: Option<OptRecord> = opt_of_record(msg, @msg.additionals[i])?
+        match found
+            Some(opt) =>
+                return Ok(Some(opt))
+            None =>
+                pass
+    Ok(None)
