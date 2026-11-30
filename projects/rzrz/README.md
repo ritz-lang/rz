@@ -36,7 +36,21 @@ commands; `src/args.ritz`, `parse_args`), one test file
 ./rz clean rzrz && ./rz build rzrz --compiler ritz1_selfhosted
 
 # Tests
-./rz test rzrz          # test/test_args.ritz, then test.sh (CLI exit codes)
+./rz test rzrz          # test/test_args.ritz, then test.sh (CLI exit codes
+                        # and the rz parity harness, test/parity.py)
+```
+
+`test/parity.py` is the rz parity harness (AGAST #5100, epic #5095): it runs
+a command through the Python `rz` and the Ritz binary, each in a fresh copy
+of a tiny workspace from `testdata/fixtures/`, and compares exit status,
+normalised stdout/stderr and the files produced. `test/parity-cases.txt`
+lists the cases; later slices append the command they are about to flip from
+the Python `rz` (soon `rz0`) to the Ritz one. The two implementations are
+arguments, so the harness survives the R3 rename. From the repository root:
+
+```bash
+python3 projects/rzrz/test/parity.py ./rz projects/rzrz/build/debug/rzrz --list
+python3 projects/rzrz/test/parity.py ./rz projects/rzrz/build/debug/rzrz
 ```
 
 All four commands above were measured at exit 0 on 2026-09-12.

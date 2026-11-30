@@ -9,8 +9,10 @@
 # recursing into a real `./rz test rzrz` (which runs this script).
 set -u
 cd "$(dirname "$0")"
+# The Ritz binary: `rzrz` before R3, `rz` after (projects/rzrz -> projects/rz).
 BIN=$PWD/build/debug/rzrz
-[ -x "$BIN" ] || { echo "FAIL: $BIN not built"; exit 1; }
+[ -x "$BIN" ] || BIN=$PWD/build/debug/rz
+[ -x "$BIN" ] || { echo "FAIL: no build/debug/rzrz or rz"; exit 1; }
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 fails=0
 
@@ -112,5 +114,51 @@ done
 # No ./rz to delegate to: an error, not a silent success.
 mkdir -p "$TMP/empty"
 expect no-rz nonzero '' -- bash -c 'cd "$1" && exec "$2" test p' _ "$TMP/empty" "$BIN"
+
+# --- rz parity harness (AGAST #5100) ---------------------------------------
+# Run commands through the Python rz and the Ritz rz, each in its own fresh
+# copy of testdata/fixtures/workspace, and compare exit status, normalised
+# output and produced files. The Python implementation is rz0 after R3, rz
+# before.
+ROOT=$(cd "$PWD/../.." && pwd -P)
+PYRZ=$ROOT/rz0
+[ -x "$PYRZ" ] || PYRZ=$ROOT/rz
+if [ ! -x "$PYRZ" ]; then
+    echo "FAIL: parity: no Python rz (rz0 or rz) at $ROOT"; fails=$((fails+1))
+elif ! command -v python3 >/dev/null 2>&1; then
+    echo "FAIL: parity: python3 not found"; fails=$((fails+1))
+elif python3 "$PWD/test/parity.py" "$PYRZ" "$BIN" \
+        --cases "$PWD/test/parity-cases.txt" --fixtures "$PWD/testdata/fixtures"; then
+    echo "ok: parity"
+else
+    echo "FAIL: parity: a case differs"; fails=$((fails+1))
+fi
+
+# A deliberately broken implementation must be caught: a differing version
+# line and an extra produced file both have to show up in a readable diff.
+broken=$TMP/rz-broken
+cat >"$broken" <<'EOF'
+#!/bin/sh
+printf 'rz 9.9.9\n'
+: > parity-extra
+exit 0
+EOF
+chmod +x "$broken"
+plog=$TMP/parity-broken.log
+if python3 "$PWD/test/parity.py" "$PYRZ" "$broken" \
+        --cases "$PWD/test/parity-cases.txt" --fixtures "$PWD/testdata/fixtures" \
+        --filter version >"$plog" 2>&1; then
+    echo "FAIL: parity-broken: a differing implementation was accepted"
+    fails=$((fails+1))
+elif ! grep -q '^FAIL: version' "$plog" \
+     || ! grep -q -- '-rz 0.1.0' "$plog" \
+     || ! grep -q -- '+rz 9.9.9' "$plog" \
+     || ! grep -q 'only in B: parity-extra' "$plog"; then
+    echo "FAIL: parity-broken: the diff is not readable:"
+    sed 's/^/    /' "$plog"
+    fails=$((fails+1))
+else
+    echo "ok: parity-broken-diff"
+fi
 
 [ $fails -eq 0 ] || { echo "$fails rzrz CLI check(s) failed"; exit 1; }
