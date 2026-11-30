@@ -94,6 +94,8 @@ RITZLIB_ALLOWLIST = {
                    "(epic #5182); its first production importer lands with Rythoz",
     "utf16.ritz": "UTF-16 units and WTF-8 for z8 and ritz-lsp (epic #5183); "
                   "its first production importer lands with them",
+    "datetime.ritz": "civil-time conversion for Deckard and grab (epic #5188); "
+                     "its first production importers land with them",
 }
 
 # A `.ritz` file with one of these as a directory component, or named test_*,

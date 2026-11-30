@@ -1,0 +1,943 @@
+# ritzlib/datetime.ritz - civil time: UTC calendar, RFC 3339, HTTP and git date text
+#
+# A civil timestamp is a calendar date and clock time with no time zone; a
+# `UtcOffset` says how far that civil time is from UTC. This module converts
+# between civil fields and Unix seconds for UTC, and formats and parses the
+# date grammars a program meets at an edge: RFC 3339 / ISO 8601 extended, the
+# RFC 9110 HTTP-date (IMF-fixdate, plus the two obsolete forms its recipients
+# must accept), and git's raw `<secs> <+hhmm>` and `--date=default` forms.
+#
+# The calendar is the proleptic Gregorian one Hinnant's algorithms use, with
+# astronomical year numbering (year 0 is 1 BC), over the range JavaScript's
+# Date supports: +/-100,000,000 days around 1970-01-01. Time is UTC; there is
+# no time-zone database here, only a fixed offset.
+#
+#     let utc: UtcDateTime = UtcDateTime.from_unix(UnixTime { seconds: 1700000000, nanos: 0 })?
+#     let text: String = utc.to_rfc3339(UtcOffset.zero())?
+#
+# None of this reads a clock; `ritzlib.time` owns "now", and
+# `UtcDateTime.from_unix` takes its result.
+
+import ritzlib.fmt.digits { fmt_i64_into }
+import ritzlib.fmt.display   # Display impls for the `{n}` in describe
+import ritzlib.fmt.impls
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new, string_with_cap }
+import ritzlib.strview { StrView, SplitPair }
+
+# The epoch range this calendar covers, in days either side of 1970-01-01.
+# JavaScript's Date is defined over exactly this span.
+pub const MAX_ABS_DAYS: i64 = 100000000
+
+# A year bound that keeps the unchecked intermediate products inside i64; a
+# date past MAX_ABS_DAYS reports DaysOutOfRange first, and a year past this
+# reports YearOutOfRange.
+const MAX_CIVIL_YEAR: i64 = 300000
+
+const SECONDS_PER_MINUTE: i64 = 60
+const SECONDS_PER_HOUR: i64 = 3600
+const SECONDS_PER_DAY: i64 = 86400
+const NANOS_PER_SECOND: i64 = 1000000000
+
+# A fixed offset never exceeds -14:00..=+14:00; no real zone, and no ISO
+# 8601 `±hh:mm`, is wider.
+const MAX_OFFSET_SECONDS: i64 = 50400
+
+# 10^n nanos for an n-digit fraction, so a parsed fraction scales without a
+# loop.
+const NANOS_SCALE: [10]i64 = [
+    1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000
+]
+
+# The lengths of the months in a common year, January first; February is the
+# one leap years change.
+const MONTH_LENGTHS: [12]i64 = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+
+# Hinnant's constants: the days in 4, 100 and 400 proleptic Gregorian years,
+# and the day count from 0000-03-01 to 1970-01-01.
+const DAYS_PER_4_YEARS: i64 = 1460
+const DAYS_PER_100_YEARS: i64 = 36524
+const DAYS_PER_400_YEARS: i64 = 146097
+const CIVIL_EPOCH_SHIFT: i64 = 719468
+
+struct MonthName
+    name: StrView
+    number: i64
+
+const MONTH_NAMES: [12]MonthName = [
+    MonthName { name: "Jan", number: 1 },
+    MonthName { name: "Feb", number: 2 },
+    MonthName { name: "Mar", number: 3 },
+    MonthName { name: "Apr", number: 4 },
+    MonthName { name: "May", number: 5 },
+    MonthName { name: "Jun", number: 6 },
+    MonthName { name: "Jul", number: 7 },
+    MonthName { name: "Aug", number: 8 },
+    MonthName { name: "Sep", number: 9 },
+    MonthName { name: "Oct", number: 10 },
+    MonthName { name: "Nov", number: 11 },
+    MonthName { name: "Dec", number: 12 }
+]
+
+# Which field of a date or a time a parse failed on, so the caller can report
+# it without re-reading the grammar.
+pub enum DateTimeField
+    Year
+    Month
+    Day
+    Hour
+    Minute
+    Second
+    Nanos
+    Offset
+    Weekday
+    Zone
+
+# Why civil-time conversion or parsing failed. The numeric variants carry the
+# value that was out of range; `BadField` carries the field and the text that
+# did not fit it (a view into the caller's input).
+pub enum DateTimeError
+    YearOutOfRange(i64)
+    MonthOutOfRange(i64)
+    DayOutOfRange(i64)
+    HourOutOfRange(i64)
+    MinuteOutOfRange(i64)
+    SecondOutOfRange(i64)
+    NanosOutOfRange(i64)
+    DaysOutOfRange(i64)
+    OffsetOutOfRange
+    BadField(DateTimeField, StrView)
+    TooShort
+    TrailingText(StrView)
+
+# A calendar date with no time of day. Fields use astronomical year
+# numbering: year 0 is 1 BC, and -1 the year before it.
+pub struct CivilDate
+    year: i64
+    month: i64    # 1..=12
+    day: i64      # 1..=31, checked against the month
+
+# A time of day with the nanoseconds within its second.
+pub struct ClockTime
+    hour: i64     # 0..=23
+    minute: i64   # 0..=59
+    second: i64   # 0..=59
+    nanos: i64    # 0..=999,999,999
+
+# An instant as Unix seconds and a nanosecond within that second.
+pub struct UnixTime
+    seconds: i64   # since 1970-01-01T00:00:00Z, negative before it
+    nanos: i64     # 0..=999,999,999
+
+# A UTC civil timestamp. Build one with `from_unix` or `from_civil`, so the
+# fields keep their ranges.
+pub struct UtcDateTime
+    year: i64
+    month: i64     # 1..=12
+    day: i64       # 1..=31
+    hour: i64      # 0..=23
+    minute: i64    # 0..=59
+    second: i64    # 0..=59
+    nanos: i64     # 0..=999,999,999
+
+# A day of the week, Monday first.
+pub enum Weekday
+    Monday
+    Tuesday
+    Wednesday
+    Thursday
+    Friday
+    Saturday
+    Sunday
+
+# An ISO 8601 week-numbering year and week. The year can differ from the
+# calendar year of any day in that week.
+pub struct IsoWeek
+    year: i64
+    week: i64     # 1..=53
+
+# The sign of a fixed offset from UTC.
+pub enum OffsetSign
+    Plus      # east of Greenwich
+    Minus     # west of Greenwich
+
+# A fixed offset from UTC. Build one with `from_seconds` or `from_parts`.
+pub struct UtcOffset
+    seconds: i64   # -50400..=50400
+
+# A git date: the instant and the local offset git recorded beside it. Raw
+# git timestamps are already UTC seconds; the offset is display metadata.
+pub struct GitDate
+    time: UnixTime
+    offset: UtcOffset
+
+# ============================================================================
+# UtcDateTime
+# ============================================================================
+
+impl UtcDateTime
+    # The UTC timestamp `t` names. `Err(NanosOutOfRange)` for nanos outside
+    # one second, and `Err(DaysOutOfRange)` for an instant outside
+    # +/-100,000,000 days of the epoch.
+    pub fn from_unix(t: UnixTime) -> Result<UtcDateTime, DateTimeError>
+        if t.nanos < 0 or t.nanos >= NANOS_PER_SECOND
+            return Err(DateTimeError.NanosOutOfRange(t.nanos))
+        let days: i64 = floor_div(t.seconds, SECONDS_PER_DAY)
+        if days < -MAX_ABS_DAYS or days > MAX_ABS_DAYS
+            return Err(DateTimeError.DaysOutOfRange(days))
+        let of_day: i64 = t.seconds - days * SECONDS_PER_DAY
+        let date: CivilDate = civil_from_days_unchecked(days)
+        Ok(UtcDateTime {
+            year: date.year,
+            month: date.month,
+            day: date.day,
+            hour: of_day / SECONDS_PER_HOUR,
+            minute: (of_day % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE,
+            second: of_day % SECONDS_PER_MINUTE,
+            nanos: t.nanos
+        })
+
+    # The UTC timestamp with the given civil date and time of day. Each field
+    # is range checked; the first bad one is named in the `Err`.
+    pub fn from_civil(date: CivilDate, time: ClockTime) -> Result<UtcDateTime, DateTimeError>
+        check_clock(time.hour, time.minute, time.second, time.nanos)?
+        let days: i64 = days_from_civil(date.year, date.month, date.day)?
+        let day_seconds: i64 = days * SECONDS_PER_DAY
+        let hour_seconds: i64 = time.hour * SECONDS_PER_HOUR
+        let clock_seconds: i64 = hour_seconds + time.minute * SECONDS_PER_MINUTE + time.second
+        UtcDateTime.from_unix(UnixTime { seconds: day_seconds + clock_seconds, nanos: time.nanos })
+
+    # The instant these fields name. The fields are checked again, so a value
+    # built by a literal is not trusted.
+    pub fn to_unix(self: @UtcDateTime) -> Result<UnixTime, DateTimeError>
+        check_clock(self.hour, self.minute, self.second, self.nanos)?
+        let days: i64 = days_from_civil(self.year, self.month, self.day)?
+        let day_seconds: i64 = days * SECONDS_PER_DAY
+        let hour_seconds: i64 = self.hour * SECONDS_PER_HOUR
+        let clock_seconds: i64 = hour_seconds + self.minute * SECONDS_PER_MINUTE + self.second
+        Ok(UnixTime { seconds: day_seconds + clock_seconds, nanos: self.nanos })
+
+    # The day of the week of this date.
+    pub fn weekday(self: @UtcDateTime) -> Result<Weekday, DateTimeError>
+        let days: i64 = days_from_civil(self.year, self.month, self.day)?
+        Ok(weekday_of_days(days))
+
+    # The ISO 8601 week of this date. The first and last days of a calendar
+    # year can belong to the neighbouring ISO year.
+    pub fn iso_week(self: @UtcDateTime) -> Result<IsoWeek, DateTimeError>
+        let days: i64 = days_from_civil(self.year, self.month, self.day)?
+        Ok(iso_week_of(self.year, self.month, self.day, days))
+
+    # `YYYY-MM-DDTHH:MM:SS[.nnnnnnnnn](Z|+hh:mm)` for this instant in
+    # `offset`. A nonzero fraction is nine digits; a zero offset is `Z`.
+    # `Err(YearOutOfRange)` when the local year is not a four-digit RFC 3339
+    # year.
+    pub fn to_rfc3339(self: @UtcDateTime, offset: UtcOffset) -> Result<String, DateTimeError>
+        let utc: UnixTime = self.to_unix()?
+        let shifted: i64 = utc.seconds + offset.as_seconds()
+        let shifted_time: UnixTime = UnixTime { seconds: shifted, nanos: utc.nanos }
+        let local: UtcDateTime = UtcDateTime.from_unix(shifted_time)?
+        if local.year < 0 or local.year > 9999
+            return Err(DateTimeError.YearOutOfRange(local.year))
+        var out: String = string_with_cap(35)
+        push_date(@&out, local.year, local.month, local.day)
+        out.push('T')
+        push_time(@&out, local.hour, local.minute, local.second)
+        if local.nanos != 0
+            out.push('.')
+            push_padded(@&out, local.nanos, 9)
+        push_offset_colon(@&out, offset.as_seconds())
+        Ok(out)
+
+    # `Www, DD Mon YYYY HH:MM:SS GMT`, the RFC 9110 IMF-fixdate for this
+    # instant.
+    pub fn to_imf_fixdate(self: @UtcDateTime) -> Result<String, DateTimeError>
+        check_clock(self.hour, self.minute, self.second, self.nanos)?
+        if self.year < 0 or self.year > 9999
+            return Err(DateTimeError.YearOutOfRange(self.year))
+        let wd: Weekday = self.weekday()?
+        let wd_name: StrView = wd.short_name()
+        let mon: StrView = month_short_name(self.month)
+        var out: String = string_with_cap(29)
+        out.push_str(wd_name)
+        out.push_str(", ")
+        push_padded(@&out, self.day, 2)
+        out.push(' ')
+        out.push_str(mon)
+        out.push(' ')
+        push_padded(@&out, self.year, 4)
+        out.push(' ')
+        push_time(@&out, self.hour, self.minute, self.second)
+        out.push_str(" GMT")
+        Ok(out)
+
+    # git's raw `<secs> <+hhmm>` for this instant: the UTC seconds and
+    # `offset` as a sign and two fields.
+    pub fn to_git_raw(self: @UtcDateTime, offset: UtcOffset) -> Result<String, DateTimeError>
+        let utc: UnixTime = self.to_unix()?
+        var out: String = string_with_cap(32)
+        out.push_i64(utc.seconds)
+        out.push(' ')
+        push_offset_compact(@&out, offset.as_seconds())
+        Ok(out)
+
+    # git's `--date=default` form `Www Mon D HH:MM:SS YYYY +hhmm` for this
+    # instant in `offset`. The day and year carry no leading zero.
+    pub fn to_git_default(self: @UtcDateTime, offset: UtcOffset) -> Result<String, DateTimeError>
+        let utc: UnixTime = self.to_unix()?
+        let shifted: i64 = utc.seconds + offset.as_seconds()
+        let shifted_time: UnixTime = UnixTime { seconds: shifted, nanos: utc.nanos }
+        let local: UtcDateTime = UtcDateTime.from_unix(shifted_time)?
+        let wd: Weekday = local.weekday()?
+        let wd_name: StrView = wd.short_name()
+        let mon: StrView = month_short_name(local.month)
+        var out: String = string_with_cap(32)
+        out.push_str(wd_name)
+        out.push(' ')
+        out.push_str(mon)
+        out.push(' ')
+        out.push_i64(local.day)
+        out.push(' ')
+        push_time(@&out, local.hour, local.minute, local.second)
+        out.push(' ')
+        out.push_i64(local.year)
+        out.push(' ')
+        push_offset_compact(@&out, offset.as_seconds())
+        Ok(out)
+
+# ============================================================================
+# Weekday
+# ============================================================================
+
+impl Weekday
+    fn from_index(index: i64) -> Option<Weekday>
+        match index
+            0 => Some(Weekday.Monday)
+            1 => Some(Weekday.Tuesday)
+            2 => Some(Weekday.Wednesday)
+            3 => Some(Weekday.Thursday)
+            4 => Some(Weekday.Friday)
+            5 => Some(Weekday.Saturday)
+            6 => Some(Weekday.Sunday)
+            _ => None
+
+    fn from_short_name(name: StrView) -> Option<Weekday>
+        match name
+            "Mon" => Some(Weekday.Monday)
+            "Tue" => Some(Weekday.Tuesday)
+            "Wed" => Some(Weekday.Wednesday)
+            "Thu" => Some(Weekday.Thursday)
+            "Fri" => Some(Weekday.Friday)
+            "Sat" => Some(Weekday.Saturday)
+            "Sun" => Some(Weekday.Sunday)
+            _ => None
+
+    fn from_long_name(name: StrView) -> Option<Weekday>
+        match name
+            "Monday" => Some(Weekday.Monday)
+            "Tuesday" => Some(Weekday.Tuesday)
+            "Wednesday" => Some(Weekday.Wednesday)
+            "Thursday" => Some(Weekday.Thursday)
+            "Friday" => Some(Weekday.Friday)
+            "Saturday" => Some(Weekday.Saturday)
+            "Sunday" => Some(Weekday.Sunday)
+            _ => None
+
+    # "Mon", "Tue", ... .
+    pub fn short_name(self: Weekday) -> StrView
+        match self
+            Monday => "Mon"
+            Tuesday => "Tue"
+            Wednesday => "Wed"
+            Thursday => "Thu"
+            Friday => "Fri"
+            Saturday => "Sat"
+            Sunday => "Sun"
+
+    # "Monday", "Tuesday", ... .
+    pub fn long_name(self: Weekday) -> StrView
+        match self
+            Monday => "Monday"
+            Tuesday => "Tuesday"
+            Wednesday => "Wednesday"
+            Thursday => "Thursday"
+            Friday => "Friday"
+            Saturday => "Saturday"
+            Sunday => "Sunday"
+
+# ============================================================================
+# UtcOffset
+# ============================================================================
+
+impl UtcOffset
+    # UTC itself.
+    pub fn zero() -> UtcOffset
+        UtcOffset { seconds: 0 }
+
+    # The offset `seconds` from UTC, or `Err(OffsetOutOfRange)` past
+    # +/-14:00.
+    pub fn from_seconds(seconds: i64) -> Result<UtcOffset, DateTimeError>
+        if seconds < -MAX_OFFSET_SECONDS or seconds > MAX_OFFSET_SECONDS
+            return Err(DateTimeError.OffsetOutOfRange)
+        Ok(UtcOffset { seconds: seconds })
+
+    # The offset `hours`:`minutes` with `sign`, or `Err(OffsetOutOfRange)`
+    # when an hour is above 14, a minute above 59, or the pair is past 14:00.
+    pub fn from_parts(hours: i64, minutes: i64,
+                      sign: OffsetSign) -> Result<UtcOffset, DateTimeError>
+        if hours < 0 or hours > 14
+            return Err(DateTimeError.OffsetOutOfRange)
+        if minutes < 0 or minutes > 59
+            return Err(DateTimeError.OffsetOutOfRange)
+        if hours == 14 and minutes != 0
+            return Err(DateTimeError.OffsetOutOfRange)
+        var seconds: i64 = hours * SECONDS_PER_HOUR + minutes * SECONDS_PER_MINUTE
+        match sign
+            Plus => pass
+            Minus =>
+                seconds = 0 - seconds
+        Ok(UtcOffset { seconds: seconds })
+
+    # The offset in seconds, positive east of Greenwich.
+    pub fn as_seconds(self: @UtcOffset) -> i64
+        self.seconds
+
+# ============================================================================
+# Calendar
+# ============================================================================
+
+# True for a proleptic Gregorian leap year, including year 0 and negatives.
+pub fn is_leap_year(year: i64) -> bool
+    if year % 4 != 0
+        return false
+    if year % 100 != 0
+        return true
+    year % 400 == 0
+
+# The day count of a civil date from 1970-01-01, or the first field that is
+# out of range. The result is within +/-MAX_ABS_DAYS.
+pub fn days_from_civil(year: i64, month: i64, day: i64) -> Result<i64, DateTimeError>
+    if month < 1 or month > 12
+        return Err(DateTimeError.MonthOutOfRange(month))
+    let limit: i64 = days_in_month(year, month)
+    if day < 1 or day > limit
+        return Err(DateTimeError.DayOutOfRange(day))
+    if year < -MAX_CIVIL_YEAR or year > MAX_CIVIL_YEAR
+        return Err(DateTimeError.YearOutOfRange(year))
+    let days: i64 = days_from_civil_unchecked(year, month, day)
+    if days < -MAX_ABS_DAYS or days > MAX_ABS_DAYS
+        return Err(DateTimeError.DaysOutOfRange(days))
+    Ok(days)
+
+# The civil date `days` from 1970-01-01, or `Err(DaysOutOfRange)` outside
+# +/-MAX_ABS_DAYS.
+pub fn civil_from_days(days: i64) -> Result<CivilDate, DateTimeError>
+    if days < -MAX_ABS_DAYS or days > MAX_ABS_DAYS
+        return Err(DateTimeError.DaysOutOfRange(days))
+    Ok(civil_from_days_unchecked(days))
+
+# Hinnant's days_from_civil. The month and day must already be in range and
+# the year within MAX_CIVIL_YEAR, so no product overflows.
+fn days_from_civil_unchecked(year: i64, month: i64, day: i64) -> i64
+    var y: i64 = year
+    if month <= 2
+        y -= 1
+    var era: i64 = 0
+    if y >= 0
+        era = y / 400
+    else
+        era = (y - 399) / 400
+    let yoe: i64 = y - era * 400
+    let mp: i64 = floor_mod(month + 9, 12)
+    let doy: i64 = (153 * mp + 2) / 5 + day - 1
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * DAYS_PER_400_YEARS + doe - CIVIL_EPOCH_SHIFT
+
+# Hinnant's civil_from_days, for a day count within MAX_ABS_DAYS.
+fn civil_from_days_unchecked(days: i64) -> CivilDate
+    let z: i64 = days + CIVIL_EPOCH_SHIFT
+    var era: i64 = 0
+    if z >= 0
+        era = z / DAYS_PER_400_YEARS
+    else
+        era = (z - (DAYS_PER_400_YEARS - 1)) / DAYS_PER_400_YEARS
+    let doe: i64 = z - era * DAYS_PER_400_YEARS
+    let doe_year: i64 = doe - doe / DAYS_PER_4_YEARS + doe / DAYS_PER_100_YEARS
+    let yoe: i64 = (doe_year - doe / (DAYS_PER_400_YEARS - 1)) / 365
+    let y: i64 = yoe + era * 400
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: i64 = (5 * doy + 2) / 153
+    let d: i64 = doy - (153 * mp + 2) / 5 + 1
+    var m: i64 = mp + 3
+    if mp >= 10
+        m = mp - 9
+    var year: i64 = y
+    if m <= 2
+        year = y + 1
+    CivilDate { year: year, month: m, day: d }
+
+# The length of a month, for a month in 1..=12 and any year.
+fn days_in_month(year: i64, month: i64) -> i64
+    if month == 2 and is_leap_year(year)
+        return 29
+    MONTH_LENGTHS[month - 1]
+
+# The day of the year, 1-based, for a valid month and day.
+fn day_of_year(year: i64, month: i64, day: i64) -> i64
+    var total: i64 = day
+    for m in 1..month
+        total += days_in_month(year, m)
+    total
+
+# The weekday of `days` from 1970-01-01, a Thursday.
+fn weekday_of_days(days: i64) -> Weekday
+    let index: i64 = floor_mod(days + 3, 7)
+    match Weekday.from_index(index)
+        Some(w) => w
+        None => Weekday.Monday    # floor_mod stays in 0..=6
+
+fn iso_week_of(year: i64, month: i64, day: i64, days: i64) -> IsoWeek
+    let doy: i64 = day_of_year(year, month, day)
+    let weekday: i64 = floor_mod(days + 3, 7) + 1    # 1 = Monday
+    var week: i64 = (doy - weekday + 10) / 7
+    var iso_year: i64 = year
+    if week < 1
+        iso_year = year - 1
+        week = weeks_in_iso_year(iso_year)
+    else if week > weeks_in_iso_year(year)
+        iso_year = year + 1
+        week = 1
+    IsoWeek { year: iso_year, week: week }
+
+# A year has 53 ISO weeks when its first day is a Thursday, or a Wednesday in
+# a leap year.
+fn weeks_in_iso_year(year: i64) -> i64
+    let jan1: i64 = days_from_civil_unchecked(year, 1, 1)
+    let weekday: i64 = floor_mod(jan1 + 3, 7) + 1
+    if weekday == 4 or (weekday == 3 and is_leap_year(year))
+        53
+    else
+        52
+
+# The clock fields of a UtcDateTime, or the first that is out of range.
+fn check_clock(hour: i64, minute: i64, second: i64, nanos: i64) -> Result<(), DateTimeError>
+    if hour < 0 or hour > 23
+        return Err(DateTimeError.HourOutOfRange(hour))
+    if minute < 0 or minute > 59
+        return Err(DateTimeError.MinuteOutOfRange(minute))
+    if second < 0 or second > 59
+        return Err(DateTimeError.SecondOutOfRange(second))
+    if nanos < 0 or nanos >= NANOS_PER_SECOND
+        return Err(DateTimeError.NanosOutOfRange(nanos))
+    Ok(())
+
+fn floor_div(a: i64, b: i64) -> i64
+    var q: i64 = a / b
+    if a % b != 0 and a < 0
+        q -= 1
+    q
+
+fn floor_mod(a: i64, b: i64) -> i64
+    let r: i64 = a % b
+    if r < 0
+        return r + b
+    r
+
+# ============================================================================
+# Formatting helpers
+# ============================================================================
+
+# Push `n` in decimal, left-padded with '0' to `width` characters. `n` is a
+# clock or date field and so non-negative.
+fn push_padded(out: @&String, n: i64, width: i64)
+    var buf: [20]u8
+    let digits: StrView = fmt_i64_into(@buf, n)
+    var pad: i64 = width - digits.len
+    while pad > 0
+        out.push('0')
+        pad -= 1
+    out.push_str(digits)
+
+fn push_date(out: @&String, year: i64, month: i64, day: i64)
+    push_padded(out, year, 4)
+    out.push('-')
+    push_padded(out, month, 2)
+    out.push('-')
+    push_padded(out, day, 2)
+
+fn push_time(out: @&String, hour: i64, minute: i64, second: i64)
+    push_padded(out, hour, 2)
+    out.push(':')
+    push_padded(out, minute, 2)
+    out.push(':')
+    push_padded(out, second, 2)
+
+# `Z` for a zero offset, else `+hh:mm` / `-hh:mm`.
+fn push_offset_colon(out: @&String, seconds: i64)
+    if seconds == 0
+        out.push_str("Z")
+        return
+    var sign: StrView = "+"
+    var magnitude: i64 = seconds
+    if seconds < 0
+        sign = "-"
+        magnitude = 0 - seconds
+    out.push_str(sign)
+    push_padded(out, magnitude / SECONDS_PER_HOUR, 2)
+    out.push(':')
+    push_padded(out, (magnitude % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE, 2)
+
+# `+hhmm` / `-hhmm`, as git writes an offset.
+fn push_offset_compact(out: @&String, seconds: i64)
+    var sign: StrView = "+"
+    var magnitude: i64 = seconds
+    if seconds < 0
+        sign = "-"
+        magnitude = 0 - seconds
+    out.push_str(sign)
+    push_padded(out, magnitude / SECONDS_PER_HOUR, 2)
+    push_padded(out, (magnitude % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE, 2)
+
+fn month_short_name(month: i64) -> StrView
+    MONTH_NAMES[month - 1].name
+
+# ============================================================================
+# Parsing
+# ============================================================================
+
+# Space-separated words. Views the caller's text; `next` advances past the
+# current word.
+struct Tokenizer
+    text: StrView
+    at: i64
+
+impl Tokenizer
+    fn next(self: @&Tokenizer) -> Option<StrView>
+        while self.at < self.text.len
+            if self.text.get(self.at) != ' '
+                break
+            self.at += 1
+        if self.at >= self.text.len
+            return None
+        var end: i64 = self.at
+        while end < self.text.len and self.text.get(end) != ' '
+            end += 1
+        let word: StrView = self.text.slice(self.at, end)
+        self.at = end
+        Some(word)
+
+fn next_word(toks: @&Tokenizer) -> Result<StrView, DateTimeError>
+    match toks.next()
+        Some(w) => Ok(w)
+        None => Err(DateTimeError.TooShort)
+
+fn require_end(toks: @&Tokenizer) -> Result<(), DateTimeError>
+    match toks.next()
+        Some(w) => Err(DateTimeError.TrailingText(w))
+        None => Ok(())
+
+fn all_ascii_digits(text: StrView) -> bool
+    if text.is_empty()
+        return false
+    for c in text
+        if c < '0' or c > '9'
+            return false
+    true
+
+# `text[at..at+n]` as an unsigned decimal field, or an error naming it.
+fn digits_field(text: StrView, at: i64, n: i64, field: DateTimeField) -> Result<i64, DateTimeError>
+    if at < 0 or at + n > text.len
+        return Err(DateTimeError.TooShort)
+    let part: StrView = text.slice(at, at + n)
+    if not all_ascii_digits(part)
+        return Err(DateTimeError.BadField(field, part))
+    match part.parse_i64()
+        Some(v) => Ok(v)
+        None => Err(DateTimeError.BadField(field, part))
+
+# A whole word as an unsigned decimal field.
+fn word_digits(word: StrView, field: DateTimeField) -> Result<i64, DateTimeError>
+    if not all_ascii_digits(word)
+        return Err(DateTimeError.BadField(field, word))
+    match word.parse_i64()
+        Some(v) => Ok(v)
+        None => Err(DateTimeError.BadField(field, word))
+
+fn expect_byte(text: StrView, at: i64, want: u8, field: DateTimeField) -> Result<(), DateTimeError>
+    if at >= text.len
+        return Err(DateTimeError.TooShort)
+    if text.get(at) != want
+        return Err(DateTimeError.BadField(field, text.slice(at, at + 1)))
+    Ok(())
+
+fn month_from_name(name: StrView) -> Result<i64, DateTimeError>
+    for i in 0..12
+        if MONTH_NAMES[i].name.eq(name)
+            return Ok(MONTH_NAMES[i].number)
+    Err(DateTimeError.BadField(DateTimeField.Month, name))
+
+fn parse_hms(word: StrView) -> Result<ClockTime, DateTimeError>
+    let first: SplitPair = match word.split_once(':')
+        Some(p) => p
+        None => return Err(DateTimeError.BadField(DateTimeField.Hour, word))
+    let second: SplitPair = match first.after.split_once(':')
+        Some(p) => p
+        None => return Err(DateTimeError.BadField(DateTimeField.Minute, word))
+    let hour: i64 = word_digits(first.before, DateTimeField.Hour)?
+    let minute: i64 = word_digits(second.before, DateTimeField.Minute)?
+    let second_of_minute: i64 = word_digits(second.after, DateTimeField.Second)?
+    Ok(ClockTime { hour: hour, minute: minute, second: second_of_minute, nanos: 0 })
+
+fn offset_from_compact(word: StrView) -> Result<UtcOffset, DateTimeError>
+    if word.len != 5
+        return Err(DateTimeError.BadField(DateTimeField.Offset, word))
+    let sign_char: u8 = word.get(0)
+    if sign_char != '+' and sign_char != '-'
+        return Err(DateTimeError.BadField(DateTimeField.Offset, word))
+    let hours: i64 = digits_field(word, 1, 2, DateTimeField.Offset)?
+    let minutes: i64 = digits_field(word, 3, 2, DateTimeField.Offset)?
+    if hours > 14 or minutes > 59 or (hours == 14 and minutes != 0)
+        return Err(DateTimeError.BadField(DateTimeField.Offset, word))
+    let sign: OffsetSign = if sign_char == '-' then OffsetSign.Minus else OffsetSign.Plus
+    UtcOffset.from_parts(hours, minutes, sign)
+
+# The clock and the index just after it.
+struct ScannedTime
+    clock: ClockTime
+    end: i64
+
+# An offset and the index just after it.
+struct ScannedOffset
+    seconds: i64
+    end: i64
+
+# `HH:MM:SS[.fraction]` starting at `at`.
+fn parse_rfc3339_time(text: StrView, at: i64) -> Result<ScannedTime, DateTimeError>
+    let hour: i64 = digits_field(text, at, 2, DateTimeField.Hour)?
+    expect_byte(text, at + 2, ':', DateTimeField.Minute)?
+    let minute: i64 = digits_field(text, at + 3, 2, DateTimeField.Minute)?
+    expect_byte(text, at + 5, ':', DateTimeField.Second)?
+    let second: i64 = digits_field(text, at + 6, 2, DateTimeField.Second)?
+    var next: i64 = at + 8
+    var nanos: i64 = 0
+    if next < text.len and text.get(next) == '.'
+        let start: i64 = next + 1
+        var end: i64 = start
+        while end < text.len and text.get(end) >= '0' and text.get(end) <= '9'
+            end += 1
+        let frac_len: i64 = end - start
+        if frac_len < 1 or frac_len > 9
+            return Err(DateTimeError.BadField(DateTimeField.Nanos, text.slice(next, end)))
+        let frac: i64 = word_digits(text.slice(start, end), DateTimeField.Nanos)?
+        nanos = frac * NANOS_SCALE[9 - frac_len]
+        next = end
+    Ok(ScannedTime {
+        clock: ClockTime { hour: hour, minute: minute, second: second, nanos: nanos },
+        end: next
+    })
+
+# `Z` or `+hh:mm` / `-hh:mm`, starting at `at`.
+fn parse_rfc3339_offset(text: StrView, at: i64) -> Result<ScannedOffset, DateTimeError>
+    if at >= text.len
+        return Err(DateTimeError.TooShort)
+    let zone: u8 = text.get(at)
+    if zone == 'Z' or zone == 'z'
+        return Ok(ScannedOffset { seconds: 0, end: at + 1 })
+    if zone != '+' and zone != '-'
+        return Err(DateTimeError.BadField(DateTimeField.Offset, text.slice(at, at + 1)))
+    if at + 6 > text.len
+        return Err(DateTimeError.TooShort)
+    let oh: i64 = digits_field(text, at + 1, 2, DateTimeField.Offset)?
+    expect_byte(text, at + 3, ':', DateTimeField.Offset)?
+    let om: i64 = digits_field(text, at + 4, 2, DateTimeField.Offset)?
+    if oh > 14 or om > 59 or (oh == 14 and om != 0)
+        return Err(DateTimeError.BadField(DateTimeField.Offset, text.slice(at, at + 6)))
+    let sign: OffsetSign = if zone == '-' then OffsetSign.Minus else OffsetSign.Plus
+    let offset: UtcOffset = UtcOffset.from_parts(oh, om, sign)?
+    Ok(ScannedOffset { seconds: offset.as_seconds(), end: at + 6 })
+
+# RFC 3339 / ISO 8601 extended: `YYYY-MM-DDTHH:MM:SS[.fraction](Z|+hh:mm)`.
+# Returns the instant in UTC, with any offset applied.
+pub fn parse_rfc3339(text: StrView) -> Result<UtcDateTime, DateTimeError>
+    if text.len < 20
+        return Err(DateTimeError.TooShort)
+    let year: i64 = digits_field(text, 0, 4, DateTimeField.Year)?
+    expect_byte(text, 4, '-', DateTimeField.Month)?
+    let month: i64 = digits_field(text, 5, 2, DateTimeField.Month)?
+    expect_byte(text, 7, '-', DateTimeField.Day)?
+    let day: i64 = digits_field(text, 8, 2, DateTimeField.Day)?
+    if text.get(10) != 'T' and text.get(10) != 't'
+        return Err(DateTimeError.BadField(DateTimeField.Hour, text.slice(10, 11)))
+    let scanned: ScannedTime = parse_rfc3339_time(text, 11)?
+    let zone: ScannedOffset = parse_rfc3339_offset(text, scanned.end)?
+    if zone.end != text.len
+        return Err(DateTimeError.TrailingText(text.skip(zone.end)))
+    let date: CivilDate = CivilDate { year: year, month: month, day: day }
+    let local: UtcDateTime = UtcDateTime.from_civil(date, scanned.clock)?
+    let local_unix: UnixTime = local.to_unix()?
+    UtcDateTime.from_unix(UnixTime {
+        seconds: local_unix.seconds - zone.seconds,
+        nanos: scanned.clock.nanos
+    })
+
+# Any RFC 9110 HTTP-date: IMF-fixdate, the obsolete RFC 850 form, or the
+# obsolete asctime form. All three name UTC.
+pub fn parse_http_date(text: StrView) -> Result<UtcDateTime, DateTimeError>
+    let comma: i64 = text.find_byte(',')
+    if comma >= text.len
+        return parse_asctime(text)
+    if comma == 3
+        return parse_imf(text)
+    parse_rfc850(text)
+
+# `Www, DD Mon YYYY HH:MM:SS GMT`.
+fn parse_imf(text: StrView) -> Result<UtcDateTime, DateTimeError>
+    var toks = Tokenizer { text: text, at: 0 }
+    let wd_word: StrView = next_word(@&toks)?
+    let day_word: StrView = next_word(@&toks)?
+    let mon_word: StrView = next_word(@&toks)?
+    let year_word: StrView = next_word(@&toks)?
+    let time_word: StrView = next_word(@&toks)?
+    let zone_word: StrView = next_word(@&toks)?
+    require_end(@&toks)?
+    if wd_word.len != 4 or wd_word.get(3) != ','
+        return Err(DateTimeError.BadField(DateTimeField.Weekday, wd_word))
+    match Weekday.from_short_name(wd_word.take(3))
+        Some(_) => pass
+        None => return Err(DateTimeError.BadField(DateTimeField.Weekday, wd_word))
+    let day: i64 = word_digits(day_word, DateTimeField.Day)?
+    let month: i64 = month_from_name(mon_word)?
+    let year: i64 = word_digits(year_word, DateTimeField.Year)?
+    let clock: ClockTime = parse_hms(time_word)?
+    if not zone_word.eq("GMT")
+        return Err(DateTimeError.BadField(DateTimeField.Zone, zone_word))
+    UtcDateTime.from_civil(CivilDate { year: year, month: month, day: day }, clock)
+
+# `Weekday, DD-Mon-YY HH:MM:SS GMT`. A two-digit year below 69 is 20xx and
+# the rest 19xx, the usual static pivot (git records no century).
+fn parse_rfc850(text: StrView) -> Result<UtcDateTime, DateTimeError>
+    var toks = Tokenizer { text: text, at: 0 }
+    let wd_word: StrView = next_word(@&toks)?
+    let date_word: StrView = next_word(@&toks)?
+    let time_word: StrView = next_word(@&toks)?
+    let zone_word: StrView = next_word(@&toks)?
+    require_end(@&toks)?
+    if wd_word.len < 2 or wd_word.get(wd_word.len - 1) != ','
+        return Err(DateTimeError.BadField(DateTimeField.Weekday, wd_word))
+    match Weekday.from_long_name(wd_word.take(wd_word.len - 1))
+        Some(_) => pass
+        None => return Err(DateTimeError.BadField(DateTimeField.Weekday, wd_word))
+    let first: SplitPair = match date_word.split_once('-')
+        Some(p) => p
+        None => return Err(DateTimeError.BadField(DateTimeField.Day, date_word))
+    let second: SplitPair = match first.after.split_once('-')
+        Some(p) => p
+        None => return Err(DateTimeError.BadField(DateTimeField.Month, date_word))
+    let day: i64 = word_digits(first.before, DateTimeField.Day)?
+    let month: i64 = month_from_name(second.before)?
+    let yy: i64 = word_digits(second.after, DateTimeField.Year)?
+    if yy > 99
+        return Err(DateTimeError.BadField(DateTimeField.Year, second.after))
+    var year: i64 = 1900 + yy
+    if yy < 69
+        year = 2000 + yy
+    let clock: ClockTime = parse_hms(time_word)?
+    if not zone_word.eq("GMT")
+        return Err(DateTimeError.BadField(DateTimeField.Zone, zone_word))
+    UtcDateTime.from_civil(CivilDate { year: year, month: month, day: day }, clock)
+
+# `Www Mon D HH:MM:SS YYYY`; the day may be space-padded.
+fn parse_asctime(text: StrView) -> Result<UtcDateTime, DateTimeError>
+    var toks = Tokenizer { text: text, at: 0 }
+    let wd_word: StrView = next_word(@&toks)?
+    let mon_word: StrView = next_word(@&toks)?
+    let day_word: StrView = next_word(@&toks)?
+    let time_word: StrView = next_word(@&toks)?
+    let year_word: StrView = next_word(@&toks)?
+    require_end(@&toks)?
+    match Weekday.from_short_name(wd_word)
+        Some(_) => pass
+        None => return Err(DateTimeError.BadField(DateTimeField.Weekday, wd_word))
+    let month: i64 = month_from_name(mon_word)?
+    let day: i64 = word_digits(day_word, DateTimeField.Day)?
+    let clock: ClockTime = parse_hms(time_word)?
+    let year: i64 = word_digits(year_word, DateTimeField.Year)?
+    UtcDateTime.from_civil(CivilDate { year: year, month: month, day: day }, clock)
+
+# git's raw `<secs> <+hhmm>` or `--date=default` form. A raw timestamp is
+# already UTC; a default-form timestamp is local civil time, so its offset is
+# subtracted to get the instant.
+pub fn parse_git_date(text: StrView) -> Result<GitDate, DateTimeError>
+    var toks = Tokenizer { text: text, at: 0 }
+    let first: StrView = next_word(@&toks)?
+    match first.parse_i64()
+        Some(seconds) =>
+            let off_word: StrView = next_word(@&toks)?
+            require_end(@&toks)?
+            let offset: UtcOffset = offset_from_compact(off_word)?
+            Ok(GitDate { time: UnixTime { seconds: seconds, nanos: 0 }, offset: offset })
+        None =>
+            let mon_word: StrView = next_word(@&toks)?
+            let day_word: StrView = next_word(@&toks)?
+            let time_word: StrView = next_word(@&toks)?
+            let year_word: StrView = next_word(@&toks)?
+            let off_word: StrView = next_word(@&toks)?
+            require_end(@&toks)?
+            if first.len != 3
+                return Err(DateTimeError.BadField(DateTimeField.Weekday, first))
+            match Weekday.from_short_name(first)
+                Some(_) => pass
+                None => return Err(DateTimeError.BadField(DateTimeField.Weekday, first))
+            let month: i64 = month_from_name(mon_word)?
+            let day: i64 = word_digits(day_word, DateTimeField.Day)?
+            let year: i64 = word_digits(year_word, DateTimeField.Year)?
+            let clock: ClockTime = parse_hms(time_word)?
+            let offset: UtcOffset = offset_from_compact(off_word)?
+            let date: CivilDate = CivilDate { year: year, month: month, day: day }
+            let local: UtcDateTime = UtcDateTime.from_civil(date, clock)?
+            let local_unix: UnixTime = local.to_unix()?
+            Ok(GitDate {
+                time: UnixTime { seconds: local_unix.seconds - offset.as_seconds(), nanos: 0 },
+                offset: offset
+            })
+
+# ============================================================================
+# Errors
+# ============================================================================
+
+impl DateTimeField
+    # The field's name in a diagnostic.
+    fn name(self: DateTimeField) -> StrView
+        match self
+            Year => "year"
+            Month => "month"
+            Day => "day"
+            Hour => "hour"
+            Minute => "minute"
+            Second => "second"
+            Nanos => "nanos"
+            Offset => "offset"
+            Weekday => "weekday"
+            Zone => "zone"
+
+impl DateTimeError
+    # One line describing the failure, for a caller to print.
+    pub fn describe(self: DateTimeError) -> String
+        var out: String = string_new()
+        match self
+            YearOutOfRange(n) => format_into(@&out, "year {n} is out of range")
+            MonthOutOfRange(n) => format_into(@&out, "month {n} is out of range")
+            DayOutOfRange(n) => format_into(@&out, "day {n} is out of range")
+            HourOutOfRange(n) => format_into(@&out, "hour {n} is out of range")
+            MinuteOutOfRange(n) => format_into(@&out, "minute {n} is out of range")
+            SecondOutOfRange(n) => format_into(@&out, "second {n} is out of range")
+            NanosOutOfRange(n) => format_into(@&out, "nanoseconds {n} are out of range")
+            DaysOutOfRange(n) => format_into(@&out, "day count {n} is outside +/-{MAX_ABS_DAYS}")
+            OffsetOutOfRange => format_into(@&out, "offset is outside -14:00..=+14:00")
+            BadField(field, text) =>
+                let label: StrView = field.name()
+                format_into(@&out, "{label}: `{text}`")
+            TooShort => format_into(@&out, "the date text is too short")
+            TrailingText(text) => format_into(@&out, "unexpected text `{text}`")
+        out

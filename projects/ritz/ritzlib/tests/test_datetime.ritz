@@ -1,0 +1,771 @@
+# Tests for ritzlib/datetime.ritz: the UTC calendar, offsets, and the
+# RFC 3339, HTTP-date and git date texts.
+#
+# Calendar and ISO-week expectations come from published references
+# (Hinnant's algorithm, the ISO 8601 week rules, Python's datetime oracle),
+# not from this implementation.
+
+import ritzlib.datetime
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+struct Ymd
+    year: i64
+    month: i64
+    day: i64
+
+const ROUND_TRIP_DATES: [9]Ymd = [
+    Ymd { year: 1970, month: 1, day: 1 },
+    Ymd { year: 2000, month: 2, day: 29 },
+    Ymd { year: 1900, month: 3, day: 1 },
+    Ymd { year: 0, month: 1, day: 1 },
+    Ymd { year: -1, month: 12, day: 31 },
+    Ymd { year: 2024, month: 2, day: 29 },
+    Ymd { year: 2400, month: 2, day: 29 },
+    Ymd { year: 275760, month: 9, day: 13 },
+    Ymd { year: -271821, month: 4, day: 20 }
+]
+
+# The day count of y-m-d, failing the calling test if it does not convert.
+[[test_helper]]
+fn days_of(y: i64, m: i64, d: i64) -> i64
+    match days_from_civil(y, m, d)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "a valid date converts"
+            0
+
+[[test_helper]]
+fn expect_days(y: i64, m: i64, d: i64, want: i64)
+    assert days_of(y, m, d) == want, "days since the epoch"
+
+[[test_helper]]
+fn expect_utc(r: Result<UtcDateTime, DateTimeError>, y: i64, mo: i64, d: i64,
+              h: i64, mi: i64, s: i64, ns: i64)
+    match r
+        Ok(dt) =>
+            assert dt.year == y, "year"
+            assert dt.month == mo, "month"
+            assert dt.day == d, "day"
+            assert dt.hour == h, "hour"
+            assert dt.minute == mi, "minute"
+            assert dt.second == s, "second"
+            assert dt.nanos == ns, "nanos"
+        Err(_) =>
+            assert false, "expected a UTC datetime"
+
+[[test_helper]]
+fn expect_seconds(r: Result<UnixTime, DateTimeError>, want: i64)
+    match r
+        Ok(t) =>
+            assert t.seconds == want, "unix seconds"
+        Err(_) =>
+            assert false, "expected a unix time"
+
+[[test_helper]]
+fn weekday_short(dt: @UtcDateTime) -> StrView
+    match dt.weekday()
+        Ok(w) => w.short_name()
+        Err(_) =>
+            assert false, "a valid date has a weekday"
+            ""
+
+[[test_helper]]
+fn expect_iso(dt: @UtcDateTime, year: i64, week: i64)
+    match dt.iso_week()
+        Ok(w) =>
+            assert w.year == year, "ISO year"
+            assert w.week == week, "ISO week"
+        Err(_) =>
+            assert false, "a valid date has an ISO week"
+
+[[test_helper]]
+fn expect_rfc3339(r: Result<String, DateTimeError>, want: StrView)
+    match r
+        Ok(text) =>
+            assert text.as_view().eq(want), "RFC 3339 text"
+        Err(_) =>
+            assert false, "expected RFC 3339 text"
+
+[[test_helper]]
+fn try_utc(y: i64, mo: i64, d: i64, h: i64,
+           mi: i64, s: i64, ns: i64) -> Result<UtcDateTime, DateTimeError>
+    let date: CivilDate = CivilDate { year: y, month: mo, day: d }
+    let time: ClockTime = ClockTime { hour: h, minute: mi, second: s, nanos: ns }
+    UtcDateTime.from_civil(date, time)
+
+[[test_helper]]
+fn utc(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64, ns: i64) -> UtcDateTime
+    match try_utc(y, mo, d, h, mi, s, ns)
+        Ok(dt) => dt
+        Err(_) =>
+            assert false, "a valid UTC datetime"
+            UtcDateTime { year: 0, month: 1, day: 1, hour: 0, minute: 0, second: 0, nanos: 0 }
+
+[[test_helper]]
+fn offset(h: i64, m: i64, sign: OffsetSign) -> UtcOffset
+    match UtcOffset.from_parts(h, m, sign)
+        Ok(o) => o
+        Err(_) =>
+            assert false, "a valid offset"
+            UtcOffset.zero()
+
+# ============================================================================
+# Calendar
+# ============================================================================
+
+[[test]]
+fn test_days_from_civil_epoch_and_reference_days() -> i32
+    expect_days(1970, 1, 1, 0)
+    expect_days(1969, 12, 31, -1)
+    expect_days(2000, 1, 1, 10957)
+    expect_days(2000, 2, 29, 11016)
+    expect_days(2024, 2, 29, 19782)
+    expect_days(2400, 2, 29, 157113)
+    expect_days(2026, 11, 30, 20787)
+    0
+
+[[test]]
+fn test_days_from_civil_leap_years() -> i32
+    assert not is_leap_year(1900), "1900 is not a leap year"
+    assert is_leap_year(2000), "2000 is a leap year"
+    assert is_leap_year(2400), "2400 is a leap year"
+    assert not is_leap_year(2100), "2100 is not a leap year"
+    assert is_leap_year(2024), "2024 is a leap year"
+    assert is_leap_year(0), "year 0 is a leap year"
+    assert is_leap_year(-4), "-4 is a leap year"
+    assert not is_leap_year(-100), "-100 is not a leap year"
+    assert is_leap_year(-400), "-400 is a leap year"
+
+    match days_from_civil(1900, 2, 29)
+        Ok(_) =>
+            assert false, "1900-02-29 must be rejected"
+        Err(e) => match e
+            DayOutOfRange(n) =>
+                assert n == 29, "the day names what failed"
+            _ =>
+                assert false, "a day error"
+    match days_from_civil(2100, 2, 29)
+        Ok(_) =>
+            assert false, "2100-02-29 must be rejected"
+        Err(_) => pass
+    0
+
+[[test]]
+fn test_days_from_civil_year_zero_and_negative() -> i32
+    expect_days(0, 1, 1, -719528)
+    expect_days(-1, 12, 31, -719529)
+    expect_days(-4, 2, 29, -720930)
+    0
+
+[[test]]
+fn test_days_from_civil_rejects_bad_fields() -> i32
+    match days_from_civil(2023, 0, 1)
+        Ok(_) =>
+            assert false, "month 0"
+        Err(e) => match e
+            MonthOutOfRange(n) =>
+                assert n == 0, "month 0"
+            _ =>
+                assert false, "a month error"
+    match days_from_civil(2023, 13, 1)
+        Ok(_) =>
+            assert false, "month 13"
+        Err(e) => match e
+            MonthOutOfRange(n) =>
+                assert n == 13, "month 13"
+            _ =>
+                assert false, "a month error"
+    match days_from_civil(2023, 1, 0)
+        Ok(_) =>
+            assert false, "day 0"
+        Err(e) => match e
+            DayOutOfRange(n) =>
+                assert n == 0, "day 0"
+            _ =>
+                assert false, "a day error"
+    match days_from_civil(2023, 1, 32)
+        Ok(_) =>
+            assert false, "day 32"
+        Err(e) => match e
+            DayOutOfRange(n) =>
+                assert n == 32, "day 32"
+            _ =>
+                assert false, "a day error"
+    0
+
+[[test]]
+fn test_days_from_civil_range_edges() -> i32
+    expect_days(275760, 9, 13, MAX_ABS_DAYS)
+    expect_days(-271821, 4, 20, -MAX_ABS_DAYS)
+
+    match days_from_civil(275760, 12, 31)
+        Ok(_) =>
+            assert false, "past +100,000,000 days"
+        Err(e) => match e
+            DaysOutOfRange(_) => pass
+            _ =>
+                assert false, "a day-count error"
+    match days_from_civil(-271822, 1, 1)
+        Ok(_) =>
+            assert false, "past -100,000,000 days"
+        Err(e) => match e
+            DaysOutOfRange(_) => pass
+            _ =>
+                assert false, "a day-count error"
+    match days_from_civil(1000000, 1, 1)
+        Ok(_) =>
+            assert false, "an absurd year"
+        Err(e) => match e
+            YearOutOfRange(_) => pass
+            _ =>
+                assert false, "a year error"
+    match days_from_civil(-1000000, 1, 1)
+        Ok(_) =>
+            assert false, "an absurd year"
+        Err(e) => match e
+            YearOutOfRange(_) => pass
+            _ =>
+                assert false, "a year error"
+    0
+
+[[test]]
+fn test_civil_from_days_round_trips() -> i32
+    for want in ROUND_TRIP_DATES
+        let days: i64 = days_of(want.year, want.month, want.day)
+        match civil_from_days(days)
+            Ok(got) =>
+                assert got.year == want.year, "year round trip"
+                assert got.month == want.month, "month round trip"
+                assert got.day == want.day, "day round trip"
+            Err(_) =>
+                assert false, "a valid day count converts"
+    0
+
+[[test]]
+fn test_civil_from_days_rejects_out_of_range() -> i32
+    match civil_from_days(MAX_ABS_DAYS + 1)
+        Ok(_) =>
+            assert false, "one past the maximum"
+        Err(e) => match e
+            DaysOutOfRange(n) =>
+                assert n == MAX_ABS_DAYS + 1, "the day count"
+            _ =>
+                assert false, "a day-count error"
+    match civil_from_days(0 - MAX_ABS_DAYS - 1)
+        Ok(_) =>
+            assert false, "one before the minimum"
+        Err(_) => pass
+    0
+
+# ============================================================================
+# UtcDateTime and Unix time
+# ============================================================================
+
+[[test]]
+fn test_utc_from_unix_epoch_and_negative() -> i32
+    let zero: UnixTime = UnixTime { seconds: 0, nanos: 0 }
+    let before: UnixTime = UnixTime { seconds: -1, nanos: 0 }
+    let stamp: UnixTime = UnixTime { seconds: 1700000000, nanos: 0 }
+    let precise: UnixTime = UnixTime { seconds: 1700000000, nanos: 123456789 }
+    expect_utc(UtcDateTime.from_unix(zero), 1970, 1, 1, 0, 0, 0, 0)
+    expect_utc(UtcDateTime.from_unix(before), 1969, 12, 31, 23, 59, 59, 0)
+    expect_utc(UtcDateTime.from_unix(stamp), 2023, 11, 14, 22, 13, 20, 0)
+    expect_utc(UtcDateTime.from_unix(precise), 2023, 11, 14, 22, 13, 20, 123456789)
+    0
+
+[[test]]
+fn test_utc_from_unix_rejects_bad_input() -> i32
+    match UtcDateTime.from_unix(UnixTime { seconds: 0, nanos: 1000000000 })
+        Ok(_) =>
+            assert false, "a full second of nanos is out of range"
+        Err(e) => match e
+            NanosOutOfRange(n) =>
+                assert n == 1000000000, "the nanos"
+            _ =>
+                assert false, "a nanos error"
+    match UtcDateTime.from_unix(UnixTime { seconds: 0, nanos: -1 })
+        Ok(_) =>
+            assert false, "negative nanos"
+        Err(e) => match e
+            NanosOutOfRange(n) =>
+                assert n == -1, "the nanos"
+            _ =>
+                assert false, "a nanos error"
+    let big: i64 = (MAX_ABS_DAYS + 1) * 86400
+    match UtcDateTime.from_unix(UnixTime { seconds: big, nanos: 0 })
+        Ok(_) =>
+            assert false, "one day past the range"
+        Err(e) => match e
+            DaysOutOfRange(_) => pass
+            _ =>
+                assert false, "a day-count error"
+    0
+
+[[test]]
+fn test_utc_to_unix_round_trips() -> i32
+    expect_seconds(utc(2023, 11, 14, 22, 13, 20, 0).to_unix(), 1700000000)
+    expect_seconds(utc(1969, 12, 31, 23, 59, 59, 0).to_unix(), -1)
+    for want in ROUND_TRIP_DATES
+        let days: i64 = days_of(want.year, want.month, want.day)
+        let secs: i64 = days * 86400
+        let instant: UnixTime = UnixTime { seconds: secs, nanos: 0 }
+        expect_utc(UtcDateTime.from_unix(instant), want.year, want.month, want.day, 0, 0, 0, 0)
+        expect_seconds(utc(want.year, want.month, want.day, 0, 0, 0, 0).to_unix(), secs)
+    0
+
+[[test]]
+fn test_utc_from_civil_rejects_bad_clock() -> i32
+    match try_utc(2023, 1, 1, 24, 0, 0, 0)
+        Ok(_) =>
+            assert false, "hour 24"
+        Err(e) => match e
+            HourOutOfRange(n) =>
+                assert n == 24, "the hour"
+            _ =>
+                assert false, "an hour error"
+    match try_utc(2023, 1, 1, 0, 60, 0, 0)
+        Ok(_) =>
+            assert false, "minute 60"
+        Err(e) => match e
+            MinuteOutOfRange(n) =>
+                assert n == 60, "the minute"
+            _ =>
+                assert false, "a minute error"
+    match try_utc(2023, 1, 1, 0, 0, 60, 0)
+        Ok(_) =>
+            assert false, "second 60"
+        Err(e) => match e
+            SecondOutOfRange(n) =>
+                assert n == 60, "the second"
+            _ =>
+                assert false, "a second error"
+    match try_utc(2023, 1, 1, 0, 0, 0, 1000000000)
+        Ok(_) =>
+            assert false, "a full second of nanos"
+        Err(_) => pass
+    0
+
+[[test]]
+fn test_weekday_matches_dates() -> i32
+    let epoch: UtcDateTime = utc(1970, 1, 1, 0, 0, 0, 0)
+    assert weekday_short(@epoch).eq("Thu"), "1970-01-01 is a Thursday"
+
+    let y2k: UtcDateTime = utc(2000, 1, 1, 0, 0, 0, 0)
+    assert weekday_short(@y2k).eq("Sat"), "2000-01-01 is a Saturday"
+
+    let old: UtcDateTime = utc(1900, 1, 1, 0, 0, 0, 0)
+    assert weekday_short(@old).eq("Mon"), "1900-01-01 is a Monday"
+
+    let leap: UtcDateTime = utc(2024, 2, 29, 0, 0, 0, 0)
+    assert weekday_short(@leap).eq("Thu"), "2024-02-29 is a Thursday"
+
+    let day: UtcDateTime = utc(2023, 11, 14, 0, 0, 0, 0)
+    assert weekday_short(@day).eq("Tue"), "2023-11-14 is a Tuesday"
+    0
+
+[[test]]
+fn test_weekday_names() -> i32
+    let monday: Weekday = Weekday.Monday
+    let thursday: Weekday = Weekday.Thursday
+    let sunday: Weekday = Weekday.Sunday
+    let mon: StrView = monday.short_name()
+    let thu: StrView = thursday.short_name()
+    let sun: StrView = sunday.short_name()
+    let mon_long: StrView = monday.long_name()
+    let thu_long: StrView = thursday.long_name()
+    let sun_long: StrView = sunday.long_name()
+    assert mon.eq("Mon"), "Monday short"
+    assert thu.eq("Thu"), "Thursday short"
+    assert sun.eq("Sun"), "Sunday short"
+    assert mon_long.eq("Monday"), "Monday long"
+    assert thu_long.eq("Thursday"), "Thursday long"
+    assert sun_long.eq("Sunday"), "Sunday long"
+    0
+
+[[test]]
+fn test_iso_week_reference_vectors() -> i32
+    expect_iso(@utc(2005, 1, 1, 0, 0, 0, 0), 2004, 53)
+    expect_iso(@utc(2005, 1, 3, 0, 0, 0, 0), 2005, 1)
+    expect_iso(@utc(2008, 12, 29, 0, 0, 0, 0), 2009, 1)
+    expect_iso(@utc(2021, 1, 1, 0, 0, 0, 0), 2020, 53)
+    expect_iso(@utc(2020, 1, 1, 0, 0, 0, 0), 2020, 1)
+    expect_iso(@utc(2019, 12, 30, 0, 0, 0, 0), 2020, 1)
+    expect_iso(@utc(1970, 1, 1, 0, 0, 0, 0), 1970, 1)
+    expect_iso(@utc(2015, 12, 31, 0, 0, 0, 0), 2015, 53)
+    expect_iso(@utc(2023, 11, 14, 0, 0, 0, 0), 2023, 46)
+    0
+
+# ============================================================================
+# Offsets
+# ============================================================================
+
+[[test]]
+fn test_offset_from_seconds_bounds() -> i32
+    assert UtcOffset.zero().as_seconds() == 0, "zero offset"
+    match UtcOffset.from_seconds(50400)
+        Ok(o) =>
+            assert o.as_seconds() == 50400, "+14:00"
+        Err(_) =>
+            assert false, "+14:00 is the maximum"
+    match UtcOffset.from_seconds(-50400)
+        Ok(o) =>
+            assert o.as_seconds() == -50400, "-14:00"
+        Err(_) =>
+            assert false, "-14:00 is the minimum"
+    match UtcOffset.from_seconds(50401)
+        Ok(_) =>
+            assert false, "one second past +14:00"
+        Err(_) => pass
+    match UtcOffset.from_seconds(-50401)
+        Ok(_) =>
+            assert false, "one second past -14:00"
+        Err(_) => pass
+    0
+
+[[test]]
+fn test_offset_from_parts() -> i32
+    match UtcOffset.from_parts(5, 30, OffsetSign.Minus)
+        Ok(o) =>
+            assert o.as_seconds() == -19800, "-05:30"
+        Err(_) =>
+            assert false, "-05:30 is valid"
+    match UtcOffset.from_parts(14, 0, OffsetSign.Plus)
+        Ok(o) =>
+            assert o.as_seconds() == 50400, "+14:00"
+        Err(_) =>
+            assert false, "+14:00 is valid"
+    match UtcOffset.from_parts(14, 1, OffsetSign.Plus)
+        Ok(_) =>
+            assert false, "+14:01 is past the maximum"
+        Err(_) => pass
+    match UtcOffset.from_parts(0, 60, OffsetSign.Plus)
+        Ok(_) =>
+            assert false, "60 minutes is not valid"
+        Err(_) => pass
+    match UtcOffset.from_parts(15, 0, OffsetSign.Plus)
+        Ok(_) =>
+            assert false, "15 hours is past the maximum"
+        Err(_) => pass
+    0
+
+# ============================================================================
+# RFC 3339
+# ============================================================================
+
+[[test]]
+fn test_rfc3339_format_zero_offset() -> i32
+    let dt: UtcDateTime = utc(2023, 11, 14, 22, 13, 20, 0)
+    expect_rfc3339(dt.to_rfc3339(UtcOffset.zero()), "2023-11-14T22:13:20Z")
+    let frac: UtcDateTime = utc(2023, 11, 14, 22, 13, 20, 123456789)
+    expect_rfc3339(frac.to_rfc3339(UtcOffset.zero()), "2023-11-14T22:13:20.123456789Z")
+    0
+
+[[test]]
+fn test_rfc3339_format_with_offset() -> i32
+    let dt: UtcDateTime = utc(2023, 11, 14, 22, 13, 20, 0)
+    let plus: UtcOffset = offset(1, 30, OffsetSign.Plus)
+    expect_rfc3339(dt.to_rfc3339(plus), "2023-11-14T23:43:20+01:30")
+    let minus: UtcOffset = offset(5, 0, OffsetSign.Minus)
+    expect_rfc3339(dt.to_rfc3339(minus), "2023-11-14T17:13:20-05:00")
+    let edge: UtcOffset = offset(14, 0, OffsetSign.Plus)
+    expect_rfc3339(dt.to_rfc3339(edge), "2023-11-15T12:13:20+14:00")
+    0
+
+[[test]]
+fn test_rfc3339_parse_basic() -> i32
+    expect_utc(parse_rfc3339("2023-11-14T22:13:20Z"), 2023, 11, 14, 22, 13, 20, 0)
+    expect_utc(parse_rfc3339("2023-11-14t22:13:20z"), 2023, 11, 14, 22, 13, 20, 0)
+    expect_utc(parse_rfc3339("2023-11-14T23:43:20+01:30"), 2023, 11, 14, 22, 13, 20, 0)
+    expect_utc(parse_rfc3339("2023-11-14T17:13:20-05:00"), 2023, 11, 14, 22, 13, 20, 0)
+    expect_utc(parse_rfc3339("2023-11-14T22:13:20.5Z"), 2023, 11, 14, 22, 13, 20, 500000000)
+    expect_utc(parse_rfc3339("2023-11-14T22:13:20.000000001Z"), 2023, 11, 14, 22, 13, 20, 1)
+    expect_utc(parse_rfc3339("2023-11-14T22:13:20.123456789Z"), 2023, 11, 14, 22, 13, 20, 123456789)
+    0
+
+[[test]]
+fn test_rfc3339_parse_rejects() -> i32
+    match parse_rfc3339("2023-13-01T00:00:00Z")
+        Ok(_) =>
+            assert false, "month 13"
+        Err(e) => match e
+            MonthOutOfRange(n) =>
+                assert n == 13, "the month"
+            _ =>
+                assert false, "a month error"
+    match parse_rfc3339("2023-02-29T00:00:00Z")
+        Ok(_) =>
+            assert false, "2023 is not a leap year"
+        Err(e) => match e
+            DayOutOfRange(n) =>
+                assert n == 29, "the day"
+            _ =>
+                assert false, "a day error"
+    match parse_rfc3339("2023-01-01T24:00:00Z")
+        Ok(_) =>
+            assert false, "hour 24"
+        Err(e) => match e
+            HourOutOfRange(n) =>
+                assert n == 24, "the hour"
+            _ =>
+                assert false, "an hour error"
+    match parse_rfc3339("2023-01-01T00:60:00Z")
+        Ok(_) =>
+            assert false, "minute 60"
+        Err(e) => match e
+            MinuteOutOfRange(n) =>
+                assert n == 60, "the minute"
+            _ =>
+                assert false, "a minute error"
+    match parse_rfc3339("2023-01-01T00:00:60Z")
+        Ok(_) =>
+            assert false, "second 60"
+        Err(e) => match e
+            SecondOutOfRange(n) =>
+                assert n == 60, "the second"
+            _ =>
+                assert false, "a second error"
+    match parse_rfc3339("2023-01-01T00:00:00+15:00")
+        Ok(_) =>
+            assert false, "an offset beyond +14:00"
+        Err(e) => match e
+            BadField(f, _) => match f
+                Offset => pass
+                _ =>
+                    assert false, "the offset field"
+            _ =>
+                assert false, "a bad field"
+    match parse_rfc3339("2023-01-01T00:00:00")
+        Ok(_) =>
+            assert false, "no offset"
+        Err(_) => pass
+    match parse_rfc3339("2023-01-01T00:00:00Zx")
+        Ok(_) =>
+            assert false, "trailing text"
+        Err(e) => match e
+            TrailingText(_) => pass
+            _ =>
+                assert false, "a trailing-text error"
+    match parse_rfc3339("2023/01/01T00:00:00Z")
+        Ok(_) =>
+            assert false, "a wrong date separator"
+        Err(_) => pass
+    match parse_rfc3339("")
+        Ok(_) =>
+            assert false, "empty text"
+        Err(_) => pass
+    0
+
+# ============================================================================
+# HTTP dates
+# ============================================================================
+
+[[test]]
+fn test_imf_fixdate_format() -> i32
+    let dt: UtcDateTime = utc(1994, 11, 6, 8, 49, 37, 0)
+    match dt.to_imf_fixdate()
+        Ok(text) =>
+            assert text.as_view().eq("Sun, 06 Nov 1994 08:49:37 GMT"), "IMF-fixdate"
+        Err(_) =>
+            assert false, "a valid instant formats"
+    0
+
+[[test]]
+fn test_parse_http_date_imf() -> i32
+    expect_utc(parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"), 1994, 11, 6, 8, 49, 37, 0)
+    0
+
+[[test]]
+fn test_parse_http_date_rfc850_and_year_pivot() -> i32
+    expect_utc(parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT"), 1994, 11, 6, 8, 49, 37, 0)
+    expect_utc(parse_http_date("Thursday, 01-Jan-70 00:00:00 GMT"), 1970, 1, 1, 0, 0, 0, 0)
+    expect_utc(parse_http_date("Saturday, 01-Jan-00 00:00:00 GMT"), 2000, 1, 1, 0, 0, 0, 0)
+    expect_utc(parse_http_date("Friday, 31-Dec-99 23:59:59 GMT"), 1999, 12, 31, 23, 59, 59, 0)
+    expect_utc(parse_http_date("Sunday, 01-Jan-68 00:00:00 GMT"), 2068, 1, 1, 0, 0, 0, 0)
+    expect_utc(parse_http_date("Wednesday, 01-Jan-69 00:00:00 GMT"), 1969, 1, 1, 0, 0, 0, 0)
+    0
+
+[[test]]
+fn test_parse_http_date_asctime() -> i32
+    expect_utc(parse_http_date("Sun Nov  6 08:49:37 1994"), 1994, 11, 6, 8, 49, 37, 0)
+    expect_utc(parse_http_date("Thu Jan  1 00:00:00 1970"), 1970, 1, 1, 0, 0, 0, 0)
+    0
+
+[[test]]
+fn test_http_date_rejects_bad_parts() -> i32
+    match parse_http_date("Sun, 06 Nov 1994 08:49:37 UTC")
+        Ok(_) =>
+            assert false, "a zone that is not GMT"
+        Err(e) => match e
+            BadField(f, _) => match f
+                Zone => pass
+                _ =>
+                    assert false, "the zone field"
+            _ =>
+                assert false, "a bad field"
+    match parse_http_date("Xyz, 06 Nov 1994 08:49:37 GMT")
+        Ok(_) =>
+            assert false, "an unknown weekday"
+        Err(e) => match e
+            BadField(f, _) => match f
+                Weekday => pass
+                _ =>
+                    assert false, "the weekday field"
+            _ =>
+                assert false, "a bad field"
+    match parse_http_date("Sun, 06 Xxx 1994 08:49:37 GMT")
+        Ok(_) =>
+            assert false, "an unknown month name"
+        Err(e) => match e
+            BadField(f, _) => match f
+                Month => pass
+                _ =>
+                    assert false, "the month field"
+            _ =>
+                assert false, "a bad field"
+    0
+
+# ============================================================================
+# git dates
+# ============================================================================
+
+[[test]]
+fn test_git_raw_round_trip() -> i32
+    match parse_git_date("1700000000 +0100")
+        Ok(d) =>
+            assert d.time.seconds == 1700000000, "seconds"
+            assert d.offset.as_seconds() == 3600, "offset"
+        Err(_) =>
+            assert false, "raw git date"
+    match parse_git_date("1700000000 -0700")
+        Ok(d) =>
+            assert d.time.seconds == 1700000000, "seconds"
+            assert d.offset.as_seconds() == -25200, "offset"
+        Err(_) =>
+            assert false, "raw git date"
+
+    let dt: UtcDateTime = utc(2023, 11, 14, 22, 13, 20, 0)
+    let plus: UtcOffset = offset(1, 0, OffsetSign.Plus)
+    match dt.to_git_raw(plus)
+        Ok(text) =>
+            assert text.as_view().eq("1700000000 +0100"), "raw git text"
+        Err(_) =>
+            assert false, "a valid instant formats"
+    0
+
+[[test]]
+fn test_git_default_format() -> i32
+    let dt: UtcDateTime = utc(2023, 11, 14, 22, 13, 20, 0)
+    match dt.to_git_default(UtcOffset.zero())
+        Ok(text) =>
+            assert text.as_view().eq("Tue Nov 14 22:13:20 2023 +0000"), "UTC default"
+        Err(_) =>
+            assert false, "UTC formats"
+    let plus: UtcOffset = offset(1, 0, OffsetSign.Plus)
+    match dt.to_git_default(plus)
+        Ok(text) =>
+            assert text.as_view().eq("Tue Nov 14 23:13:20 2023 +0100"), "+01:00 default"
+        Err(_) =>
+            assert false, "+01:00 formats"
+    let minus: UtcOffset = offset(7, 0, OffsetSign.Minus)
+    match dt.to_git_default(minus)
+        Ok(text) =>
+            assert text.as_view().eq("Tue Nov 14 15:13:20 2023 -0700"), "-07:00 default"
+        Err(_) =>
+            assert false, "-07:00 formats"
+    0
+
+[[test]]
+fn test_git_default_parse() -> i32
+    match parse_git_date("Tue Nov 14 22:13:20 2023 +0000")
+        Ok(d) =>
+            assert d.time.seconds == 1700000000, "UTC seconds"
+            assert d.offset.as_seconds() == 0, "UTC offset"
+        Err(_) =>
+            assert false, "default git date"
+    match parse_git_date("Tue Nov 14 23:13:20 2023 +0100")
+        Ok(d) =>
+            assert d.time.seconds == 1700000000, "+01:00 seconds"
+            assert d.offset.as_seconds() == 3600, "+01:00 offset"
+        Err(_) =>
+            assert false, "default git date with an offset"
+    match parse_git_date("Tue Nov 14 15:13:20 2023 -0700")
+        Ok(d) =>
+            assert d.time.seconds == 1700000000, "-07:00 seconds"
+            assert d.offset.as_seconds() == -25200, "-07:00 offset"
+        Err(_) =>
+            assert false, "default git date with a negative offset"
+
+    # A single-digit day is one space, and an extra space is accepted too.
+    let want: i64 = match utc(2026, 11, 9, 23, 34, 14, 0).to_unix()
+        Ok(t) => t.seconds
+        Err(_) => 0
+    match parse_git_date("Mon Nov 9 23:34:14 2026 +0000")
+        Ok(d) =>
+            assert d.time.seconds == want, "single-digit day"
+        Err(_) =>
+            assert false, "single-digit day parses"
+    match parse_git_date("Mon Nov  9 23:34:14 2026 +0000")
+        Ok(d) =>
+            assert d.time.seconds == want, "space-padded day"
+        Err(_) =>
+            assert false, "space-padded day parses"
+    0
+
+[[test]]
+fn test_git_date_rejects() -> i32
+    match parse_git_date("1700000000")
+        Ok(_) =>
+            assert false, "no offset"
+        Err(_) => pass
+    match parse_git_date("1700000000 0100")
+        Ok(_) =>
+            assert false, "an offset with no sign"
+        Err(e) => match e
+            BadField(f, _) => match f
+                Offset => pass
+                _ =>
+                    assert false, "the offset field"
+            _ =>
+                assert false, "a bad field"
+    match parse_git_date("Thu Xxx 14 22:13:20 2023 +0000")
+        Ok(_) =>
+            assert false, "an unknown month"
+        Err(e) => match e
+            BadField(f, _) => match f
+                Month => pass
+                _ =>
+                    assert false, "the month field"
+            _ =>
+                assert false, "a bad field"
+    match parse_git_date("1700000000 +0100 extra")
+        Ok(_) =>
+            assert false, "trailing text"
+        Err(e) => match e
+            TrailingText(_) => pass
+            _ =>
+                assert false, "a trailing-text error"
+    0
+
+# ============================================================================
+# Errors
+# ============================================================================
+
+[[test]]
+fn test_error_describe_names_field_or_value() -> i32
+    let month_err: DateTimeError = MonthOutOfRange(13)
+    let bad_err: DateTimeError = BadField(DateTimeField.Month, "xx")
+    let short_err: DateTimeError = TooShort
+    let offset_err: DateTimeError = OffsetOutOfRange
+    let month_text: String = month_err.describe()
+    let bad_text: String = bad_err.describe()
+    let short_text: String = short_err.describe()
+    let offset_text: String = offset_err.describe()
+    assert month_text.contains("month 13"), "a month value"
+    assert bad_text.contains("month"), "a field name"
+    assert bad_text.contains("xx"), "the offending text"
+    assert short_text.contains("short"), "the short-text error"
+    assert offset_text.contains("14:00"), "the offset bound"
+    0

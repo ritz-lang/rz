@@ -3883,6 +3883,74 @@ fn wait_until(ready: fn() -> bool, limit: Duration) -> bool
 
 ---
 
+### datetime
+
+**Module**: `ritzlib.datetime`
+
+Civil time with no time zone. `days_from_civil` and `civil_from_days` are
+Hinnant's proleptic-Gregorian conversions over the range JavaScript's `Date`
+covers (+/-100,000,000 days around 1970-01-01, astronomical year numbering so
+year 0 is 1 BC); out-of-range input is a `Result`, never a wrapped value.
+`UtcDateTime` converts to and from Unix seconds, reports a weekday and an ISO
+8601 week, and formats; `UtcOffset` is a fixed offset, `-14:00..=+14:00`,
+with no time-zone database. Text forms are RFC 3339 / ISO 8601 extended, the
+RFC 9110 HTTP-date (IMF-fixdate and the two obsolete forms recipients must
+accept), and git's raw and `--date=default` forms.
+
+Nothing here reads a clock: `ritzlib.time`'s `now` supplies the instant.
+
+```ritz
+import ritzlib.datetime
+import ritzlib.string
+
+# The RFC 3339 text of a Unix second, in `offset`.
+fn stamp(seconds: i64, offset: UtcOffset) -> Result<String, DateTimeError>
+    let utc: UtcDateTime = UtcDateTime.from_unix(UnixTime { seconds: seconds, nanos: 0 })?
+    utc.to_rfc3339(offset)
+
+fn main() -> i32
+    let offset: UtcOffset = match UtcOffset.from_parts(1, 30, OffsetSign.Plus)
+        Ok(o) => o
+        Err(_) => return 1
+    match stamp(1700000000, offset)
+        Ok(text) =>
+            if text.as_view().eq("2023-11-14T23:43:20+01:30")
+                return 0
+        Err(_) => pass
+    1
+```
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `is_leap_year` | `fn(year: i64) -> bool` | Proleptic Gregorian leap year, including year 0 and negatives |
+| `days_from_civil` | `fn(year, month, day: i64) -> Result<i64, DateTimeError>` | Days from 1970-01-01; the first bad field is named |
+| `civil_from_days` | `fn(days: i64) -> Result<CivilDate, DateTimeError>` | The date `days` from the epoch |
+| `parse_rfc3339` | `fn(text: StrView) -> Result<UtcDateTime, DateTimeError>` | RFC 3339 / ISO 8601 extended, normalized to UTC |
+| `parse_http_date` | `fn(text: StrView) -> Result<UtcDateTime, DateTimeError>` | IMF-fixdate, RFC 850 or asctime; all name UTC |
+| `parse_git_date` | `fn(text: StrView) -> Result<GitDate, DateTimeError>` | git raw `<secs> <+hhmm>` or `--date=default` |
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `UtcDateTime.from_unix(t)` | `fn(t: UnixTime) -> Result<UtcDateTime, DateTimeError>` | The UTC timestamp of an instant |
+| `UtcDateTime.from_civil(date, time)` | `fn(date: CivilDate, time: ClockTime) -> Result<UtcDateTime, DateTimeError>` | A UTC timestamp from a civil date and time of day |
+| `UtcOffset.zero()` | `fn() -> UtcOffset` | UTC itself |
+| `UtcOffset.from_seconds(s)` | `fn(seconds: i64) -> Result<UtcOffset, DateTimeError>` | A fixed offset, `Err` past +/-14:00 |
+| `UtcOffset.from_parts(h, m, sign)` | `fn(hours, minutes: i64, sign: OffsetSign) -> Result<UtcOffset, DateTimeError>` | An offset from `+hh:mm` fields |
+| `t.to_unix()` | `fn() -> Result<UnixTime, DateTimeError>` | The instant the fields name |
+| `t.weekday()` | `fn() -> Result<Weekday, DateTimeError>` | Monday-first; `w.short_name()` / `long_name()` give text |
+| `t.iso_week()` | `fn() -> Result<IsoWeek, DateTimeError>` | ISO 8601 week-numbering year and week |
+| `t.to_rfc3339(offset)` | `fn(offset: UtcOffset) -> Result<String, DateTimeError>` | `YYYY-MM-DDTHH:MM:SS[.nnnnnnnnn](Z\|+hh:mm)` |
+| `t.to_imf_fixdate()` | `fn() -> Result<String, DateTimeError>` | `Www, DD Mon YYYY HH:MM:SS GMT` |
+| `t.to_git_raw(offset)` / `t.to_git_default(offset)` | `fn(offset: UtcOffset) -> Result<String, DateTimeError>` | git's raw and `--date=default` forms |
+| `o.as_seconds()` | `fn() -> i64` | The offset, positive east of Greenwich |
+| `e.describe()` | `fn() -> String` | One line for a `DateTimeError` |
+
+`DateTimeError` names each failure: `MonthOutOfRange`/`DayOutOfRange`/… carry
+the value, `BadField(field, text)` names the field a parse failed on, and
+`TooShort`/`TrailingText` cover a text of the wrong length.
+
+---
+
 ### json
 
 **Module**: `ritzlib.json`
