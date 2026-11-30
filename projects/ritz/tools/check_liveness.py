@@ -71,9 +71,6 @@ RITZLIB_ALLOWLIST = {
                      "test and docs name it now",
     "url.ritz": "the RFC 3986 URL type for grab's HTTP client (epic #5167); "
                 "its first production importer lands with grab",
-    "base64.ritz": "RFC 4648 base64 for HTTP Basic auth, data: URLs and "
-                   "PEM/JSON tooling (AGAST #5246); its first production "
-                   "importers are grab and Deckard, and cryptosec after S1",
     "hex.ritz": "hex for byte dumps and wire tooling (AGAST #5246); its first "
                 "production importers land with grab and Deckard",
     "confined.ritz": "the ConfinedRoot untrusted-path walk (AGAST #5199); its "

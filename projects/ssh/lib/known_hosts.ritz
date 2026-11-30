@@ -1,0 +1,332 @@
+# projects/ssh/lib/known_hosts.ritz - OpenSSH's known_hosts file
+#
+# A line is `<host field> <key type> <base64 key> [comment]`, with an optional
+# `@cert-authority` or `@revoked` marker first. The host field is either a
+# comma-separated list of globs (`*` and `?`, a leading `!` negating a name,
+# a non-default port spelled `[host]:port`) or one hashed field,
+# `|1|<base64 salt>|<base64 HMAC-SHA1(host)>`.
+#
+# The parser keeps views into the text it was given and owns only the decoded
+# key blobs, so that text must outlive the result. A line it cannot use is
+# skipped and reported with its line number; the rest of the file still parses.
+
+import cryptosec.sha1 { Sha1Plain }
+import ritzlib.base64 { Alphabet, base64_decode, base64_encode }
+import ritzlib.ct { ct_eq }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Bytes, span_from_vec }
+import ritzlib.string { String, string_with_cap }
+import ritzlib.strview { StrView }
+
+# OpenSSH's default SSH port. A lookup for this port uses the bare host name;
+# any other port is matched as `[host]:port`.
+pub const DEFAULT_PORT: i64 = 22
+
+# A hashed field's salt and digest are both SHA-1 outputs, and OpenSSH matches
+# only a 20-byte salt.
+const HASHED_LEN: i64 = 20
+
+# The RFC 2104 pad bytes, and the space a bracketed port or a `|1|` field adds
+# beyond its parts, for the two capacity hints below.
+const HMAC_IPAD: u8 = 0x36
+const HMAC_OPAD: u8 = 0x5c
+const BRACKETED_PORT_EXTRA: i64 = 8     # '[' ']' ':' and five port digits
+const HASHED_FIELD_EXTRA: i64 = 4       # "|1|" and the separator '|'
+
+# What a line's leading marker says about its key.
+pub enum Marker
+    Plain
+    CertAuthority       # "@cert-authority": a CA key, not a host key
+    Revoked             # "@revoked": the key must not be accepted
+
+# The decoded salt and HMAC of a hashed host field.
+pub struct HashedHost
+    salt: [20]u8
+    hash: [20]u8
+
+# The host field of an entry: a comma-separated pattern list, or one hash.
+pub enum HostSet
+    Patterns(StrView)
+    Hashed(HashedHost)
+
+# One usable line. `host`, `key_type` and `comment` view the text `parse` was
+# given; `key` is the decoded public-key blob, owned by the entry.
+pub struct Entry
+    marker: Marker
+    host: HostSet
+    key_type: StrView
+    key: Vec<u8>
+    comment: StrView
+
+impl Entry
+    # True when this entry's host field selects `host`, which is in OpenSSH's
+    # lookup form: the bare host name, or `[host]:port` for another port.
+    # Patterns are matched case-insensitively; a hash is compared by
+    # HMAC-SHA1, so it is case-sensitive, as OpenSSH's is.
+    pub fn matches(self: @Entry, host: StrView) -> bool
+        match self.host
+            Patterns(field) => patterns_match(field, host)
+            Hashed(hashed) => hashed_matches(hashed, host)
+
+    # True when `blob` is exactly this entry's public-key bytes. The public
+    # key is not a secret, but the comparison is constant-time anyway.
+    pub fn key_matches(self: @Entry, blob: [u8]) -> bool
+        let stored: [u8] = span_from_vec(@self.key)
+        ct_eq(stored.as_strview(), blob.as_strview())
+
+# Why a line was skipped. A variant that carries text views the parsed input.
+pub enum SkipReason
+    MissingFields               # no host, key type and key
+    UnknownMarker(StrView)      # an `@` marker this parser does not know
+    MalformedHost(StrView)      # a `|1|` field that is not salt and digest
+    BadKey(StrView)             # the key field is not base64
+
+# A skipped line and why, counted from one.
+pub struct SkippedLine
+    line: i64
+    reason: SkipReason
+
+# What a whole file parsed to: the usable entries in file order, and the
+# lines that were skipped.
+pub struct ParseResult
+    entries: Vec<Entry>
+    skipped: Vec<SkippedLine>
+
+impl Drop for ParseResult
+    # A bare `Vec<Entry>` frees its buffer, not the entries' own key blobs.
+    # Popping each entry hands it to a local whose drop releases the key.
+    fn drop(self: @&ParseResult)
+        while self.entries.len() > 0
+            let entry: Entry = self.entries.pop()
+            pass
+
+# Parse `text`, which must outlive the result. Comments, blank lines and lines
+# with an unknown marker are skipped; the entries keep their file order.
+pub fn parse(text: StrView) -> ParseResult
+    var entries: Vec<Entry> = vec_new<Entry>()
+    var skipped: Vec<SkippedLine> = vec_new<SkippedLine>()
+    var pos: i64 = 0
+    var line_no: i64 = 0
+    loop
+        let line: StrView = match next_line(text, @&pos)
+            Some(rest) => rest
+            None => break
+        line_no += 1
+        let head: StrView = line.trim_start()
+        if head.is_empty() or head.starts_with("#")
+            continue
+        match parse_line(line)
+            Ok(entry) => entries.push(entry)
+            Err(reason) => skipped.push(SkippedLine { line: line_no, reason: reason })
+    ParseResult { entries: entries, skipped: skipped }
+
+# The first entry whose host field selects `host` for `port`, or None. The
+# borrow of `entries` outlives the result; a port other than `DEFAULT_PORT`
+# is matched as `[host]:port`.
+pub fn lookup(entries: @Vec<Entry>, host: StrView, port: i64) -> Option<@Entry>
+    if port == DEFAULT_PORT
+        return find_entry(entries, host)
+    var name: String = string_with_cap(host.len + BRACKETED_PORT_EXTRA)
+    format_into(@&name, "[{host}]:{port}")
+    find_entry(entries, name.as_view())
+
+# The OpenSSH hashed host field for `host` under `salt`, without the key and
+# comment. The caller supplies a fresh random salt; the result is a `String`
+# the caller owns.
+pub fn hash_host(host: StrView, salt: [20]u8) -> String
+    let salt_text: String = base64_encode(@salt, Alphabet.Standard)
+    let mac: [20]u8 = hmac_sha1(salt, host.as_bytes())
+    let mac_text: String = base64_encode(@mac, Alphabet.Standard)
+    var out: String = string_with_cap(salt_text.len() + mac_text.len() + HASHED_FIELD_EXTRA)
+    format_into(@&out, "|1|{salt_text.as_view()}|{mac_text.as_view()}")
+    out
+
+# The first entry selecting `name`, or None.
+fn find_entry(entries: @Vec<Entry>, name: StrView) -> Option<@Entry>
+    for i in 0..entries.len()
+        let entry: @Entry = @entries[i]
+        if entry.matches(name)
+            return Some(entry)
+    None
+
+# The line starting at `pos`, without its newline; advances `pos` past it.
+fn next_line(text: StrView, pos: @&i64) -> Option<StrView>
+    if *pos >= text.len
+        return None
+    let rest: StrView = text.skip(*pos)
+    let newline: i64 = rest.find_byte('\n')
+    if newline >= rest.len
+        *pos = text.len
+        return Some(rest)
+    *pos = *pos + newline + 1
+    Some(rest.take(newline))
+
+# The next whitespace-delimited field of `line`, advancing `pos`; None at the
+# end. A field is never empty.
+fn next_field(line: StrView, pos: @&i64) -> Option<StrView>
+    while *pos < line.len and is_space(line.get(*pos))
+        *pos = *pos + 1
+    if *pos >= line.len
+        return None
+    let start: i64 = *pos
+    while *pos < line.len and not is_space(line.get(*pos))
+        *pos = *pos + 1
+    Some(line.slice(start, *pos))
+
+fn is_space(b: u8) -> bool
+    b == ' ' or b == '\t' or b == '\r'
+
+# One line to an entry, or the reason it cannot be used.
+fn parse_line(line: StrView) -> Result<Entry, SkipReason>
+    var pos: i64 = 0
+    let first_field: StrView = match next_field(line, @&pos)
+        Some(field) => field
+        None => return Err(SkipReason.MissingFields)
+    var marker: Marker = Marker.Plain
+    var host_field: StrView = first_field
+    if first_field.starts_with("@")
+        match first_field
+            "@cert-authority" => marker = Marker.CertAuthority
+            "@revoked" => marker = Marker.Revoked
+            _ => return Err(SkipReason.UnknownMarker(first_field))
+        host_field = match next_field(line, @&pos)
+            Some(field) => field
+            None => return Err(SkipReason.MissingFields)
+    let key_type: StrView = match next_field(line, @&pos)
+        Some(field) => field
+        None => return Err(SkipReason.MissingFields)
+    let key_text: StrView = match next_field(line, @&pos)
+        Some(field) => field
+        None => return Err(SkipReason.MissingFields)
+    let host: HostSet = parse_host(host_field)?
+    let key: Vec<u8> = match base64_decode(key_text, Alphabet.Standard)
+        Ok(bytes) => bytes
+        Err(_) => return Err(SkipReason.BadKey(key_text))
+    if key.is_empty()
+        return Err(SkipReason.BadKey(key_text))
+    let comment: StrView = line.skip(pos).trim()
+    Ok(Entry {
+        marker: marker,
+        host: host,
+        key_type: key_type,
+        key: key,
+        comment: comment
+    })
+
+# The host field: a pattern list, or a `|1|` hash with a 20-byte salt.
+fn parse_host(field: StrView) -> Result<HostSet, SkipReason>
+    if not field.starts_with("|")
+        return Ok(HostSet.Patterns(field))
+    if not field.starts_with("|1|")
+        return Err(SkipReason.MalformedHost(field))
+    let rest: StrView = field.skip(3)
+    let bar: i64 = rest.find_byte('|')
+    if bar >= rest.len
+        return Err(SkipReason.MalformedHost(field))
+    let salt_text: StrView = rest.take(bar)
+    let hash_text: StrView = rest.skip(bar + 1)
+    if hash_text.find_byte('|') < hash_text.len
+        return Err(SkipReason.MalformedHost(field))
+    let salt_bytes: Vec<u8> = match base64_decode(salt_text, Alphabet.Standard)
+        Ok(bytes) => bytes
+        Err(_) => return Err(SkipReason.MalformedHost(field))
+    let hash_bytes: Vec<u8> = match base64_decode(hash_text, Alphabet.Standard)
+        Ok(bytes) => bytes
+        Err(_) => return Err(SkipReason.MalformedHost(field))
+    if salt_bytes.len != HASHED_LEN or hash_bytes.len != HASHED_LEN
+        return Err(SkipReason.MalformedHost(field))
+    var salt: [20]u8
+    var hash: [20]u8
+    for i in 0..HASHED_LEN
+        salt[i] = salt_bytes.get(i)
+        hash[i] = hash_bytes.get(i)
+    Ok(HostSet.Hashed(HashedHost { salt: salt, hash: hash }))
+
+# Whether a comma-separated pattern list selects `host`. A name any `!`
+# pattern matches excludes it; otherwise at least one positive must match.
+fn patterns_match(field: StrView, host: StrView) -> bool
+    var pos: i64 = 0
+    var positive: bool = false
+    while pos < field.len
+        let pattern: StrView = next_pattern(field, @&pos)
+        if pattern.starts_with("!")
+            if glob_match(pattern.skip(1), host)
+                return false
+            continue
+        if glob_match(pattern, host)
+            positive = true
+    positive
+
+# The next comma-separated pattern of `field`, advancing `pos`.
+fn next_pattern(field: StrView, pos: @&i64) -> StrView
+    let rest: StrView = field.skip(*pos)
+    let comma: i64 = rest.find_byte(',')
+    if comma >= rest.len
+        *pos = field.len
+        return rest
+    *pos = *pos + comma + 1
+    rest.take(comma)
+
+# Whether `pattern`, with `*` for any run and `?` for one byte, selects
+# `text`, ignoring ASCII case.
+fn glob_match(pattern: StrView, text: StrView) -> bool
+    var p: i64 = 0
+    var t: i64 = 0
+    var star_p: i64 = -1
+    var star_t: i64 = 0
+    while t < text.len
+        if p < pattern.len
+            let pc: u8 = pattern.get(p)
+            if pc == '*'
+                star_p = p
+                star_t = t
+                p += 1
+                continue
+            if pc == '?' or ascii_lower(pc) == ascii_lower(text.get(t))
+                p += 1
+                t += 1
+                continue
+        if star_p >= 0
+            p = star_p + 1
+            star_t += 1
+            t = star_t
+            continue
+        return false
+    while p < pattern.len and pattern.get(p) == '*'
+        p += 1
+    p == pattern.len
+
+fn ascii_lower(b: u8) -> u8
+    if b >= 'A' and b <= 'Z'
+        return b + 32
+    b
+
+# Whether the hashed field is the hash of `host`: HMAC-SHA1 keyed by the salt,
+# over the host's exact bytes, compared in constant time.
+fn hashed_matches(hashed: HashedHost, host: StrView) -> bool
+    let digest: [20]u8 = hmac_sha1(hashed.salt, host.as_bytes())
+    let got: [u8] = @digest
+    let want: [u8] = @hashed.hash
+    ct_eq(got.as_strview(), want.as_strview())
+
+# HMAC-SHA1 (RFC 2104) over `data`, keyed by a 20-byte salt. The SHA-1
+# compression is cryptosec's; only the HMAC framing is here.
+fn hmac_sha1(key: [20]u8, data: [u8]) -> [20]u8
+    var block: [64]u8 = [0; 64]
+    for i in 0..HASHED_LEN
+        block[i] = key[i]
+    var inner_pad: [64]u8
+    var outer_pad: [64]u8
+    for i in 0..64
+        inner_pad[i] = block[i] ^ HMAC_IPAD
+        outer_pad[i] = block[i] ^ HMAC_OPAD
+    var inner: Sha1Plain = Sha1Plain.new()
+    inner.update(@inner_pad)
+    inner.update(data)
+    let inner_digest: [20]u8 = inner.finish()
+    var outer: Sha1Plain = Sha1Plain.new()
+    outer.update(@outer_pad)
+    outer.update(@inner_digest)
+    outer.finish()
