@@ -104,6 +104,9 @@ RITZLIB_ALLOWLIST = {
                       "lands with the interpreters",
     "math/hyperbolic.ritz": "the f64 hyperbolic API; its first production "
                             "importer lands with the interpreters",
+    "fs/temp.ritz": "TempDir/TempFile scratch paths (AGAST #5242); its first "
+                    "production importers are Deckard's checkout (epic #5181) "
+                    "and squeeze, landing with them",
 }
 
 # A `.ritz` file with one of these as a directory component, or named test_*,

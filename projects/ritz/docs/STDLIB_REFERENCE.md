@@ -2632,7 +2632,7 @@ extension.
 | `temp_dir` | `fn() -> Result<StrView, Errno>` | The scratch directory: `$TMPDIR` if it is a directory by an absolute path, else `/tmp`; `Err(NoEnt)` if neither is |
 | `temp_dir_from` | `fn(tmpdir: Option<StrView>) -> Result<StrView, Errno>` | `temp_dir`'s rule for a given `$TMPDIR` (`None`: unset) |
 
-`mkdir`, `unlink`, `rmdir`, `list_dir` and `temp_dir` work on Linux and Harland. Harland's
+`mkdir`, `unlink`, `rmdir`, `remove_dir_all`, `list_dir` and `temp_dir` work on Linux and Harland. Harland's
 kernel gives every process `TMPDIR=/tmp`, a directory only RAM holds, so
 `temp_dir` there names a scratch directory that is empty at every boot.
 
@@ -2688,6 +2688,53 @@ fn in_dir(dir: StrView) -> i32
             match chdir(home.as_view())
                 Ok(_) => 0
                 Err(e) => e.code()
+        Err(e) => e.code()
+```
+
+---
+
+### fs.temp
+
+**Module**: `ritzlib.fs.temp`
+
+Scratch paths that clean up after themselves (AGAST #5242). `TempDir` and
+`TempFile` create an unpredictable name under `$TMPDIR` (else `/tmp`) and
+remove it on `Drop`; a symlink inside a `TempDir` is removed, never followed,
+so nothing outside the tree is touched. On Linux the directory is `0700` and
+the file `0600`; Harland enforces no permission bits. A name collision retries
+with fresh OS randomness, up to `TEMP_NAME_RETRIES` times.
+
+| Item | Signature | Description |
+|------|-----------|-------------|
+| `TempDir.new` | `fn() -> Result<TempDir, Errno>` | A new scratch directory |
+| `TempDir.new_in` | `fn(parent: StrView, prefix: StrView) -> Result<TempDir, Errno>` | A new directory under `parent` |
+| `TempDir.path` | `fn(self: @TempDir) -> StrView` | The directory's path |
+| `TempDir.keep` | `fn(self: TempDir) -> String` | Take the path and leave the tree in place |
+| `TempFile.new` | `fn() -> Result<TempFile, Errno>` | A new scratch file (`O_EXCL`, `0600` on Linux) |
+| `TempFile.new_in` | `fn(parent: StrView, prefix: StrView) -> Result<TempFile, Errno>` | A new file under `parent` |
+| `TempFile.path` | `fn(self: @TempFile) -> StrView` | The file's path |
+| `TempFile.read` / `read_exact` / `read_to_end` | as `Fd` | Read from the file |
+| `TempFile.write` / `write_all` / `write_str` | as `Fd` | Write to the file |
+| `TempFile.seek` | `fn(self: @TempFile, offset: i64, whence: i32) -> Result<i64, Errno>` | Move the position (`SEEK_*` from `ritzlib.fd`) |
+| `TempFile.fsync` | `fn(self: @TempFile) -> Result<(), Errno>` | Flush to stable storage |
+| `TempFile.persist` | `fn(self: TempFile, dest: StrView) -> Result<(), Errno>` | Rename into `dest`, disarming `Drop` |
+
+There is no `Read`/`Write`/`Seek` trait in ritzlib: a `TempFile` exposes the
+method surface of `Fd`, whose descriptor it owns.
+
+```ritz
+import ritzlib.fs { write_file, path_join }
+import ritzlib.fs.temp { TempDir }
+import ritzlib.string { String }
+
+# Write a scratch file and let the tree remove itself; 0, or the errno's number.
+fn scratch_roundtrip() -> i32
+    let d: TempDir = match TempDir.new()
+        Ok(x) => x
+        Err(e) => return e.code()
+    let file: String = path_join(d.path(), "note.txt")
+    match write_file(file.as_view(), "hello")
+        Ok(_) => 0
         Err(e) => e.code()
 ```
 

@@ -1,0 +1,256 @@
+# Tests for ritzlib.fs.temp: TempDir and TempFile.
+#
+# A scratch value creates an unpredictable name under $TMPDIR (else /tmp) and
+# its Drop removes what it made. Each test cleans up after itself; the
+# sandbox_path prefix plus the pid keeps parallel workers apart.
+
+import ritzlib.fs { temp_dir, stat, path_exists, is_dir, is_file, mkdir }
+import ritzlib.fs { rmdir, unlink, write_file, read_file, symlink }
+import ritzlib.fs { remove_dir_all, path_join, path_basename }
+import ritzlib.fs.temp { TempDir, TempFile }
+import ritzlib.fd { SEEK_SET }
+import ritzlib.errno { Errno }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.span { Span }
+import ritzlib.result { Result }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.ptr { ptr_read }
+import ritzlib.testlib { sandbox_path }
+
+const E_NOENT: i32 = 2
+
+# `r`'s Err code, 0 when it is Ok.
+fn err_code<T>(r: Result<T, Errno>) -> i32
+    match r
+        Ok(_) => 0
+        Err(e) => e.code()
+
+# Permission bits of `path`, or -1 if it cannot be statted.
+fn mode_of(path: StrView) -> i32
+    match stat(path)
+        Ok(st) => st.st_mode & 4095
+        Err(_) => -1
+
+fn bytes_of(s: StrView) -> Span<u8>
+    Span<u8> { ptr: s.ptr, len: s.len }
+
+# Move `d` in; it drops at the end of this call, removing its tree.
+fn release_tempdir(d: TempDir)
+    pass
+
+# Move `f` in; it drops at the end of this call, closing and removing it.
+fn release_tempfile(f: TempFile)
+    pass
+
+# ============================================================================
+# TempDir
+# ============================================================================
+
+[[test]]
+fn test_tempdir_new_creates_a_private_directory() -> i32
+    let d: TempDir = match TempDir.new()
+        Ok(x) => x
+        Err(e) => return 10 + e.code()
+    assert path_exists(d.path()), "the directory exists"
+    assert is_dir(d.path()), "it is a directory"
+    assert (mode_of(d.path()) & 511) == 448, "mode 0700"
+    let root: String = string_from(d.path())
+    release_tempdir(d)
+    assert not path_exists(root.as_view()), "Drop removed the directory"
+    0
+
+[[test]]
+fn test_tempdir_new_in_honours_parent_and_prefix() -> i32
+    let parent: String = sandbox_path("temp", "parent")
+    assert err_code(mkdir(parent.as_view(), 493)) == 0, "parent created"
+    let d: TempDir = match TempDir.new_in(parent.as_view(), "case")
+        Ok(x) => x
+        Err(e) => return 10 + e.code()
+    assert d.path().starts_with(parent.as_view()), "under the parent"
+    assert path_basename(d.path()).starts_with("case"), "prefix then randomness"
+    release_tempdir(d)
+    assert err_code(rmdir(parent.as_view())) == 0, "parent cleaned up"
+    0
+
+[[test]]
+fn test_tempdir_new_in_missing_parent_is_noent() -> i32
+    let parent: String = sandbox_path("temp", "absent")
+    match TempDir.new_in(parent.as_view(), "x")
+        Ok(d) =>
+            let p: String = string_from(d.path())
+            release_tempdir(d)
+            return 1
+        Err(e) =>
+            assert e.code() == E_NOENT, "ENOENT under a missing parent"
+    0
+
+[[test]]
+fn test_tempdir_names_are_unique_over_1000_creations() -> i32
+    var dirs: Vec<TempDir> = vec_new<TempDir>()
+    for _ in 0..1000
+        match TempDir.new()
+            Ok(d) => dirs.push(d)
+            Err(e) => return 10 + e.code()
+    var unique: bool = true
+    for a in 0..dirs.len
+        for b in (a + 1)..dirs.len
+            if dirs[a].path().eq(dirs[b].path())
+                unique = false
+    assert unique, "1000 random names are distinct"
+    # A Vec frees its buffer, not its elements: take each TempDir out so its
+    # Drop removes the tree.
+    let base: *TempDir = dirs.as_ptr()
+    let n: i64 = dirs.len
+    dirs.len = 0
+    for j in 0..n
+        let d: TempDir = ptr_read<TempDir>(base + j)
+    0
+
+[[test]]
+fn test_tempdir_drop_removes_tree_without_following_symlinks() -> i32
+    let outside: String = sandbox_path("temp", "outside")
+    assert err_code(mkdir(outside.as_view(), 493)) == 0, "outside directory"
+    let precious: String = path_join(outside.as_view(), "precious.txt")
+    assert err_code(write_file(precious.as_view(), "survive")) == 0, "target written"
+
+    let d: TempDir = match TempDir.new()
+        Ok(x) => x
+        Err(e) => return 10 + e.code()
+    let nested: String = path_join(d.path(), "nested")
+    assert err_code(mkdir(nested.as_view(), 493)) == 0, "nested directory"
+    let deep: String = path_join(nested.as_view(), "deep.txt")
+    assert err_code(write_file(deep.as_view(), "x")) == 0, "deep file"
+    let link: String = path_join(d.path(), "to_outside")
+    assert err_code(symlink(outside.as_view(), link.as_view())) == 0, "symlink created"
+
+    let root: String = string_from(d.path())
+    release_tempdir(d)
+    assert not path_exists(root.as_view()), "the tree is gone"
+    assert path_exists(precious.as_view()), "the symlink target survives"
+    assert err_code(remove_dir_all(outside.as_view())) == 0, "outside cleaned up"
+    0
+
+[[test]]
+fn test_tempdir_keep_leaves_the_tree_in_place() -> i32
+    let d: TempDir = match TempDir.new()
+        Ok(x) => x
+        Err(e) => return 10 + e.code()
+    let inner: String = path_join(d.path(), "kept.txt")
+    assert err_code(write_file(inner.as_view(), "x")) == 0, "content written"
+    let root: String = string_from(d.path())
+    let kept: String = d.keep()
+    assert kept.eq(root.as_view()), "keep returns the path"
+    assert path_exists(root.as_view()), "directory left in place"
+    assert path_exists(inner.as_view()), "contents left in place"
+    assert err_code(remove_dir_all(kept.as_view())) == 0, "caller cleans up"
+    0
+
+[[test]]
+fn test_tempdir_new_uses_the_scratch_directory() -> i32
+    let base: StrView = match temp_dir()
+        Ok(b) => b
+        Err(e) => return 10 + e.code()
+    let d: TempDir = match TempDir.new()
+        Ok(x) => x
+        Err(e) => return 20 + e.code()
+    assert d.path().starts_with(base), "under $TMPDIR or /tmp"
+    release_tempdir(d)
+    0
+
+# ============================================================================
+# TempFile
+# ============================================================================
+
+[[test]]
+fn test_tempfile_write_seek_read_and_drop() -> i32
+    let f: TempFile = match TempFile.new()
+        Ok(x) => x
+        Err(e) => return 10 + e.code()
+    assert path_exists(f.path()), "the file exists"
+    assert is_file(f.path()), "it is a regular file"
+    assert (mode_of(f.path()) & 511) == 384, "mode 0600"
+    assert err_code(f.write_str("ab")) == 0, "write_str"
+    match f.write(bytes_of("c"))
+        Ok(n) =>
+            assert n == 1, "write one byte"
+        Err(e) => return 15 + e.code()
+    assert err_code(f.write_all(bytes_of("d"))) == 0, "write_all"
+    assert err_code(f.fsync()) == 0, "fsync"
+    match f.seek(0, SEEK_SET)
+        Ok(n) =>
+            assert n == 0, "seek to start"
+        Err(e) => return 20 + e.code()
+    var head: [4]u8
+    assert err_code(f.read_exact(Span<u8> { ptr: @head[0], len: 4 })) == 0, "read_exact"
+    assert head[0] == 'a' and head[1] == 'b' and head[2] == 'c' and head[3] == 'd', "abcd"
+    match f.seek(0, SEEK_SET)
+        Ok(_) => pass
+        Err(e) => return 30 + e.code()
+    var two: [2]u8
+    match f.read(Span<u8> { ptr: @two[0], len: 2 })
+        Ok(n) =>
+            assert n == 2, "read two bytes"
+        Err(e) => return 40 + e.code()
+    var rest: String = string_new()
+    match f.read_to_end(@&rest)
+        Ok(n) =>
+            assert n == 2, "read_to_end the tail"
+        Err(e) => return 50 + e.code()
+    assert rest.eq("cd"), "the tail"
+    match f.seek(0, SEEK_SET)
+        Ok(_) => pass
+        Err(e) => return 60 + e.code()
+    var whole: String = string_new()
+    match f.read_to_end(@&whole)
+        Ok(n) =>
+            assert n == 4, "read_to_end the whole file"
+        Err(e) => return 70 + e.code()
+    assert whole.eq("abcd"), "the whole file"
+    let root: String = string_from(f.path())
+    release_tempfile(f)
+    assert not path_exists(root.as_view()), "Drop removed the file"
+    0
+
+[[test]]
+fn test_tempfile_new_in_honours_parent_and_prefix() -> i32
+    let parent: String = sandbox_path("temp", "fparent")
+    assert err_code(mkdir(parent.as_view(), 493)) == 0, "parent created"
+    let f: TempFile = match TempFile.new_in(parent.as_view(), "case")
+        Ok(x) => x
+        Err(e) => return 10 + e.code()
+    assert f.path().starts_with(parent.as_view()), "under the parent"
+    assert path_basename(f.path()).starts_with("case"), "prefix then randomness"
+    release_tempfile(f)
+    assert err_code(rmdir(parent.as_view())) == 0, "parent cleaned up"
+    0
+
+[[test]]
+fn test_tempfile_new_in_missing_parent_is_noent() -> i32
+    let parent: String = sandbox_path("temp", "fabsent")
+    match TempFile.new_in(parent.as_view(), "x")
+        Ok(f) =>
+            let p: String = string_from(f.path())
+            release_tempfile(f)
+            return 1
+        Err(e) =>
+            assert e.code() == E_NOENT, "ENOENT under a missing parent"
+    0
+
+[[test]]
+fn test_tempfile_persist_renames_into_place() -> i32
+    let f: TempFile = match TempFile.new()
+        Ok(x) => x
+        Err(e) => return 10 + e.code()
+    assert err_code(f.write_str("payload")) == 0, "write"
+    let src: String = string_from(f.path())
+    let dest: String = sandbox_path("temp", "persisted")
+    assert err_code(write_file(dest.as_view(), "old")) == 0, "an old file at dest"
+    assert err_code(f.persist(dest.as_view())) == 0, "persist"
+    assert not path_exists(src.as_view()), "the scratch path is gone"
+    match read_file(dest.as_view())
+        Ok(s) =>
+            assert s.eq("payload"), "persist replaced the contents"
+        Err(e) => return 20 + e.code()
+    unlink(dest.as_view())
+    0
