@@ -1,0 +1,164 @@
+# ritzlib/rc.ritz - single-threaded shared ownership: Rc<T> and Weak<T>
+#
+# Rc<T> shares one heap value among its clones: cloning a strong Rc bumps a
+# count, and the value drops when the last strong Rc goes. Weak<T> refers to
+# an Rc without keeping its value alive, and upgrade hands an Rc back only
+# while a strong one exists. The block lives until the last strong AND the
+# last weak are gone, so a Weak never dangles.
+#
+# A cycle of strong Rcs never frees: break it with a Weak back-link. That is
+# the parent/child shape -- the parent owns each child with Rc and the child
+# points back with Weak.
+#
+# Not thread-safe: the counts are plain i64 with no atomic or lock, so an
+# Rc<T> must stay on one thread. Ritz has no Send/Sync marker to enforce that
+# yet (AGAST #5280), so this comment states the restriction.
+#
+# The counts are checked i64 arithmetic: a clone that would overflow aborts
+# the program, as Rust's Rc does, rather than wrap to a premature free.
+
+import ritzlib.memory
+import ritzlib.option { Option }
+import ritzlib.ptr
+import ritzlib.result { Result }
+
+# Why a shared block could not be created. Nothing was allocated.
+pub enum RcError
+    OutOfMemory
+
+# The counts and the value behind one Rc. Private: this module moves the
+# value in or out only where the counts make that safe.
+struct RcInner<T>
+    strong: i64
+    weak: i64
+    value: T
+
+# A shared, reference-counted handle to a T. Clone it to share the value;
+# the value drops with the last strong Rc. Move-only.
+struct Rc<T>
+    ptr: *RcInner<T>
+
+# A non-owning handle to an Rc's value. It keeps the block alive but not the
+# value: upgrade fails once the last strong Rc is gone. Move-only.
+struct Weak<T>
+    ptr: *RcInner<T>
+
+impl<T> Rc<T>
+    # Another strong handle to the same value: the count goes up and the
+    # value lives until the last strong handle drops. Aborts if the count
+    # would overflow an i64.
+    pub fn clone(self: @Rc<T>) -> Rc<T>
+        self.ptr.strong += 1
+        Rc<T> { ptr: self.ptr }
+
+    # The value, lent. It lives while this Rc does.
+    pub fn get(self: @Rc<T>) -> @T
+        @self.ptr.value
+
+    # The value, writable, or None while another strong Rc shares it.
+    pub fn get_mut(self: @&Rc<T>) -> Option<@&T>
+        if self.ptr.strong != 1
+            return None
+        Some(@&self.ptr.value)
+
+    # How many strong Rcs share the value.
+    pub fn strong_count(self: @Rc<T>) -> i64
+        self.ptr.strong
+
+    # How many Weaks refer to the value.
+    pub fn weak_count(self: @Rc<T>) -> i64
+        self.ptr.weak
+
+    # True when both handles point at one shared value.
+    pub fn ptr_eq(self: @Rc<T>, other: @Rc<T>) -> bool
+        self.ptr == other.ptr
+
+    # A Weak handle to the same value: it adds a weak count and does not keep
+    # the value alive.
+    pub fn downgrade(self: @Rc<T>) -> Weak<T>
+        self.ptr.weak += 1
+        Weak<T> { ptr: self.ptr }
+
+    # The value when this is the only strong Rc; otherwise the same Rc comes
+    # back in Err. A live Weak keeps the now-empty block until it drops.
+    pub fn try_unwrap(self: Rc<T>) -> Result<T, Rc<T>>
+        if self.ptr.strong != 1
+            return Err(self)
+        let value: T = ptr_read<T>(@self.ptr.value)
+        self.ptr.strong = 0
+        if self.ptr.weak == 0
+            free(self.ptr as *u8)
+        self.ptr = null
+        Ok(value)
+
+impl<T> Weak<T>
+    # A strong handle to the value, or None once every strong Rc is gone. The
+    # strong count goes up only while the value is still alive.
+    pub fn upgrade(self: @Weak<T>) -> Option<Rc<T>>
+        if self.ptr.strong == 0
+            return None
+        self.ptr.strong += 1
+        Some(Rc<T> { ptr: self.ptr })
+
+    # How many strong Rcs share the value; 0 after the last one dropped.
+    pub fn strong_count(self: @Weak<T>) -> i64
+        self.ptr.strong
+
+    # How many Weaks refer to the value, this one included.
+    pub fn weak_count(self: @Weak<T>) -> i64
+        self.ptr.weak
+
+# `r.field` reads the shared value's field through the Rc.
+impl<T> Deref for Rc<T>
+    fn deref(self: @Rc<T>) -> @T
+        @self.ptr.value
+
+# The last strong Rc drops the value exactly once. A live Weak keeps the
+# block (its value already gone) until the last Weak drops, which frees it.
+impl<T> Drop for Rc<T>
+    fn drop(self: @&Rc<T>)
+        if self.ptr == null
+            return
+        self.ptr.strong -= 1
+        if self.ptr.strong != 0
+            return
+        let value: T = ptr_read<T>(@self.ptr.value)
+        if self.ptr.weak == 0
+            free(self.ptr as *u8)
+
+# A Weak never keeps the value alive; the last Weak frees a block whose last
+# strong is already gone.
+impl<T> Drop for Weak<T>
+    fn drop(self: @&Weak<T>)
+        if self.ptr == null
+            return
+        self.ptr.weak -= 1
+        if self.ptr.weak != 0
+            return
+        if self.ptr.strong == 0
+            free(self.ptr as *u8)
+
+# ============================================================================
+# Constructors
+# ============================================================================
+# Free generic functions, like vec_new<T> and box_new<T>: a fallible
+# constructor cannot be `Rc.new`, because a static generic method takes its
+# type from the slot it fills and Rc.new's slot is a Result<Rc<T>, RcError>.
+
+# A new strong handle holding `value` on the global heap.
+# Err(RcError.OutOfMemory) when the heap cannot hold the block.
+pub fn rc_new<T>(value: T) -> Result<Rc<T>, RcError>
+    rc_new_in<T>(null, value)
+
+# rc_new with the block in memory from `a` (a null `a` is the global heap);
+# every clone and the last Weak keep it there. Err(OutOfMemory) when `a` has
+# no room.
+# standard-exempt: raw-ptr-param: allocator: the *Allocator the shared block lives in
+pub fn rc_new_in<T>(a: *Allocator, value: T) -> Result<Rc<T>, RcError>
+    let p: *RcInner<T> = a.malloc(sizeof(RcInner<T>)) as *RcInner<T>
+    if p == null
+        return Err(RcError.OutOfMemory)
+    p.strong = 1
+    p.weak = 0
+    p.value = value
+    Ok(Rc<T> { ptr: p })

@@ -77,6 +77,9 @@ RITZLIB_ALLOWLIST = {
     "heap.ritz": "BinaryHeap, the H1 priority queue (epic #5191); its "
                  "production importers (Deckard's history walk, timer queues) "
                  "land with those tasks",
+    "rc.ritz": "Rc/Weak shared ownership for Deckard's shared pack mappings, "
+               "interpreter host objects and Tempest/iris parent back-links "
+               "(AGAST #5247); its first production importer lands with them",
     "diff.ritz": "the line diff for Deckard's working tree and diff/merge "
                  "(epic #5181); its first production importer lands with Deckard",
     "intern.ritz": "the string interner for z8 identifiers and Rythoz names "

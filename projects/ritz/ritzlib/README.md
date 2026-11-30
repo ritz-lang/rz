@@ -122,6 +122,7 @@ pub fn main() -> i32
 | `process.ritz` | `ritzlib.process` | Process spawning and I/O |
 | `ptr.ritz` | `ritzlib.ptr` | reads through a raw pointer that take ownership |
 | `random.ritz` | `ritzlib.random` | the OS CSPRNG, getrandom(2), as a Result |
+| `rc.ritz` | `ritzlib.rc` | single-threaded shared ownership: Rc<T> and Weak<T> |
 | `regex.ritz` | `ritzlib.regex` | regular expressions that run in linear time. |
 | `result.ritz` | `ritzlib.result` | `Result<T, E>`, a success value or an error |
 | `siphash.ritz` | `ritzlib.siphash` | SipHash-1-3 and SipHash-2-4 over a byte span |
