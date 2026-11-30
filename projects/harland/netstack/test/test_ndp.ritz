@@ -1,0 +1,701 @@
+# Harland netstack: Neighbor Discovery message codec (RFC 4861)
+#
+# Round trips for the five messages and every option, the RFC 8106 RDNSS
+# and DNSSL forms, RFC 4443/4861 validation, every rejection, and every
+# truncation of a well-formed message.
+
+import netstack.icmpv6 { icmpv6_checksum }
+import netstack.bytes { be16_put }
+import netstack.ethernet { MacAddr, mac_eq }
+import netstack.ndp {
+    NDP_HOP_LIMIT, NDP_OPTION_MAX, NdpKind, RouterPreference, RouterFlags,
+    PrefixFlags, PrefixInformation, RdnsOption, DnsslOption, NdpOption,
+    NdpOptions, NdpMessage, NdpDrop, NdpBuildError, ndp_parse, ndp_write,
+}
+import ritzlib.net_addr { Ipv6Addr }
+
+var g_buf: [2048]u8
+var g_other: [2048]u8
+var g_raw: [3]u8 = ['r', 'a', 'w']
+var g_names: [19]u8 = [
+    7, 'e', 'x', 'a', 'm', 'p', 'l', 'e',
+    3, 'c', 'o', 'm', 0,
+    4, 'h', 'o', 'm', 'e', 0,
+]
+
+fn router_addr() -> Ipv6Addr
+    Ipv6Addr.from_segments([0xFE80, 0, 0, 0, 0, 0, 0, 1])
+
+fn target_addr() -> Ipv6Addr
+    Ipv6Addr.from_segments([0xFE80, 0, 0, 0, 0, 0, 0, 0xABCD])
+
+fn unspecified() -> Ipv6Addr
+    Ipv6Addr.from_segments([0, 0, 0, 0, 0, 0, 0, 0])
+
+fn prefix_addr() -> Ipv6Addr
+    Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 0])
+
+fn dns_addr() -> Ipv6Addr
+    Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 3])
+
+fn dns_addr2() -> Ipv6Addr
+    Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 4])
+
+fn all_nodes() -> Ipv6Addr
+    Ipv6Addr.from_segments([0xFF02, 0, 0, 0, 0, 0, 0, 1])
+
+fn our_mac() -> MacAddr
+    [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
+
+fn peer_mac() -> MacAddr
+    [0x52, 0x54, 0x00, 0xAA, 0xBB, 0xCC]
+
+fn dns_names() -> [u8]
+    @g_names
+
+# The length a write returned, failing the calling test if it did not.
+[[test_helper]]
+fn wrote(r: Result<i64, NdpBuildError>) -> i64
+    match r
+        Ok(n) => n
+        Err(_) =>
+            assert false, "write should succeed"
+            0
+
+# The message a parse returned, failing the calling test if it did not.
+[[test_helper]]
+fn parsed(r: Result<NdpMessage, NdpDrop>) -> NdpMessage
+    match r
+        Ok(m) => m
+        Err(_) =>
+            assert false, "the message parses"
+            NdpMessage.RouterSolicitation { options: NdpOptions.new() }
+
+# A bounded list took what was pushed.
+[[test_helper]]
+fn fits(r: Result<(), NdpBuildError>)
+    match r
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the bounded list should take it"
+
+fn kept(r: Result<NdpMessage, NdpDrop>) -> bool
+    match r
+        Ok(_) => true
+        Err(_) => false
+
+fn dropped(r: Result<NdpMessage, NdpDrop>, why: NdpDrop) -> bool
+    match r
+        Err(w) => w == why
+        Ok(_) => false
+
+fn same(a: [u8], b: [u8]) -> bool
+    if a.len != b.len
+        return false
+    for i in 0..a.len
+        if a[i] != b[i]
+            return false
+    true
+
+# Recompute the checksum of a message built in `g_buf`.
+fn reseal(msg: [u8])
+    let s = router_addr()
+    let d = all_nodes()
+    be16_put(msg, 2, 0)
+    be16_put(msg, 2, icmpv6_checksum(@s, @d, msg))
+
+# A zeroed message of `len` bytes with `kind` and its checksum.
+fn blank(kind: u8, len: i64) -> [u8]
+    let out: [u8] = @g_buf
+    for i in 0..len
+        out[i] = 0
+    out[0] = kind
+    reseal(out[0..len])
+    out[0..len]
+
+# ---------------------------------------------------------------------------
+# Messages
+# ---------------------------------------------------------------------------
+
+fn rs_message() -> NdpMessage
+    var options = NdpOptions.new()
+    let ours = our_mac()
+    fits(options.push(NdpOption.SourceLinkLayerAddress(ours)))
+    NdpMessage.RouterSolicitation { options: options }
+
+fn rs() -> [u8]
+    let out: [u8] = @g_buf
+    let s = router_addr()
+    let d = all_nodes()
+    let n = wrote(ndp_write(out, @s, @d, rs_message()))
+    out[0..n]
+
+fn ra_message() -> NdpMessage
+    var options = NdpOptions.new()
+    let prefix = PrefixInformation {
+        prefix: prefix_addr(),
+        prefix_len: 64,
+        flags: PrefixFlags { on_link: true, autonomous: true },
+        valid_lifetime: 2592000,
+        preferred_lifetime: 604800,
+    }
+    fits(options.push(NdpOption.PrefixInformation(prefix)))
+    fits(options.push(NdpOption.Mtu(1500)))
+    var rdns = RdnsOption.new(600)
+    fits(rdns.add_server(dns_addr()))
+    fits(rdns.add_server(dns_addr2()))
+    fits(options.push(NdpOption.Rdns(rdns)))
+    let dnssl = DnsslOption.with_names(600, dns_names())
+    fits(options.push(NdpOption.Dnssl(dnssl)))
+    NdpMessage.RouterAdvertisement {
+        cur_hop_limit: 64,
+        flags: RouterFlags {
+            managed: false, other: true, home_agent: false, preference: RouterPreference.High
+        },
+        router_lifetime: 1800,
+        reachable_time: 30000,
+        retrans_timer: 1000,
+        options: options,
+    }
+
+fn ra() -> [u8]
+    let out: [u8] = @g_buf
+    let s = router_addr()
+    let d = all_nodes()
+    let n = wrote(ndp_write(out, @s, @d, ra_message()))
+    out[0..n]
+
+# The options of a round-tripped Router Advertisement.
+[[test_helper]]
+fn ra_options() -> NdpOptions
+    let s = router_addr()
+    let d = all_nodes()
+    match parsed(ndp_parse(NDP_HOP_LIMIT, @s, @d, ra()))
+        NdpMessage.RouterAdvertisement(_, _, _, _, _, options) => options
+        _ =>
+            assert false, "an RA parses"
+            NdpOptions.new()
+
+fn opt_source_mac(options: NdpOptions, index: i64) -> Option<MacAddr>
+    match options.get(index)
+        Some(option) =>
+            match option
+                NdpOption.SourceLinkLayerAddress(mac) => Some(mac)
+                _ => None
+        None => None
+
+fn opt_target_mac(options: NdpOptions, index: i64) -> Option<MacAddr>
+    match options.get(index)
+        Some(option) =>
+            match option
+                NdpOption.TargetLinkLayerAddress(mac) => Some(mac)
+                _ => None
+        None => None
+
+fn opt_prefix(options: NdpOptions, index: i64) -> Option<PrefixInformation>
+    match options.get(index)
+        Some(option) =>
+            match option
+                NdpOption.PrefixInformation(info) => Some(info)
+                _ => None
+        None => None
+
+fn opt_mtu(options: NdpOptions, index: i64) -> Option<u32>
+    match options.get(index)
+        Some(option) =>
+            match option
+                NdpOption.Mtu(mtu) => Some(mtu)
+                _ => None
+        None => None
+
+fn opt_rdns(options: NdpOptions, index: i64) -> Option<RdnsOption>
+    match options.get(index)
+        Some(option) =>
+            match option
+                NdpOption.Rdns(rdns) => Some(rdns)
+                _ => None
+        None => None
+
+fn opt_dnssl(options: NdpOptions, index: i64) -> Option<DnsslOption>
+    match options.get(index)
+        Some(option) =>
+            match option
+                NdpOption.Dnssl(dnssl) => Some(dnssl)
+                _ => None
+        None => None
+
+fn ns_message() -> NdpMessage
+    var options = NdpOptions.new()
+    let ours = our_mac()
+    fits(options.push(NdpOption.SourceLinkLayerAddress(ours)))
+    NdpMessage.NeighborSolicitation { target: target_addr(), options: options }
+
+fn ns() -> [u8]
+    let out: [u8] = @g_buf
+    let s = router_addr()
+    let d = all_nodes()
+    let n = wrote(ndp_write(out, @s, @d, ns_message()))
+    out[0..n]
+
+fn na_message() -> NdpMessage
+    var options = NdpOptions.new()
+    let peer = peer_mac()
+    fits(options.push(NdpOption.TargetLinkLayerAddress(peer)))
+    NdpMessage.NeighborAdvertisement {
+        router: false,
+        solicited: true,
+        override: true,
+        target: target_addr(),
+        options: options,
+    }
+
+fn na() -> [u8]
+    let out: [u8] = @g_buf
+    let s = router_addr()
+    let d = all_nodes()
+    let n = wrote(ndp_write(out, @s, @d, na_message()))
+    out[0..n]
+
+fn redirect_message() -> NdpMessage
+    var options = NdpOptions.new()
+    let peer = peer_mac()
+    fits(options.push(NdpOption.TargetLinkLayerAddress(peer)))
+    NdpMessage.Redirect { target: target_addr(), destination: prefix_addr(), options: options }
+
+fn redirect() -> [u8]
+    let out: [u8] = @g_buf
+    let s = router_addr()
+    let d = all_nodes()
+    let n = wrote(ndp_write(out, @s, @d, redirect_message()))
+    out[0..n]
+
+# ---------------------------------------------------------------------------
+# Round trips
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_router_solicitation_round_trips() -> i32
+    let s = router_addr()
+    let d = all_nodes()
+    let m = parsed(ndp_parse(NDP_HOP_LIMIT, @s, @d, rs()))
+    assert m.kind() == NdpKind.RouterSolicitation, "kind"
+    let ok = match m
+        NdpMessage.RouterSolicitation(options) =>
+            let one = match opt_source_mac(options, 0)
+                Some(mac) => mac_eq(mac, our_mac())
+                None => false
+            options.len() == 1 and one
+        _ => false
+    assert ok, "one source link-layer address option"
+    0
+
+[[test]]
+fn test_router_advertisement_round_trips_flags_and_timers() -> i32
+    let s = router_addr()
+    let d = all_nodes()
+    let m = parsed(ndp_parse(NDP_HOP_LIMIT, @s, @d, ra()))
+    assert m.kind() == NdpKind.RouterAdvertisement, "kind"
+    let ok = match m
+        NdpMessage.RouterAdvertisement(hop, flags, life, reach, retrans, options) =>
+            hop == 64 and life == 1800 and reach == 30000 and retrans == 1000 and
+            not flags.managed and flags.other and not flags.home_agent and
+            flags.preference == RouterPreference.High and options.len() == 4
+        _ => false
+    assert ok, "hop limit, lifetimes, flags and four options"
+    0
+
+[[test]]
+fn test_router_advertisement_prefix_option() -> i32
+    let want = prefix_addr()
+    let options = ra_options()
+    let ok = match opt_prefix(options, 0)
+        Some(info) =>
+            info.prefix_len == 64 and info.flags.on_link and info.flags.autonomous and
+            info.valid_lifetime == 2592000 and info.preferred_lifetime == 604800 and
+            info.prefix.equals(@want)
+        _ => false
+    assert ok, "prefix information"
+    0
+
+[[test]]
+fn test_router_advertisement_mtu_option() -> i32
+    let options = ra_options()
+    let ok = match opt_mtu(options, 1)
+        Some(mtu) => mtu == 1500
+        None => false
+    assert ok, "mtu"
+    0
+
+[[test]]
+fn test_rdnss_option_round_trips_servers() -> i32
+    let want0 = dns_addr()
+    let want1 = dns_addr2()
+    let options = ra_options()
+    let ok = match opt_rdns(options, 2)
+        Some(rdns) =>
+            let first = match rdns.server(0)
+                Some(addr) => addr.equals(@want0)
+                None => false
+            let second = match rdns.server(1)
+                Some(addr) => addr.equals(@want1)
+                None => false
+            rdns.lifetime == 600 and rdns.len() == 2 and
+            first and second and rdns.server(2).is_none()
+        None => false
+    assert ok, "rdnss lifetime, servers and the bound"
+    0
+
+[[test]]
+fn test_dnssl_option_round_trips_names() -> i32
+    let options = ra_options()
+    let ok = match opt_dnssl(options, 3)
+        Some(dnssl) =>
+            let first = match dnssl.name(0)
+                Some(labels) => labels.len == 12 and labels[0] == 7 and labels[1] == 'e'
+                None => false
+            let second = match dnssl.name(1)
+                Some(labels) => labels.len == 5 and labels[0] == 4 and labels[1] == 'h'
+                None => false
+            dnssl.lifetime == 600 and dnssl.len() == 2 and
+            first and second and dnssl.name(2).is_none()
+        None => false
+    assert ok, "dnssl lifetime, names and the bound"
+    0
+
+[[test]]
+fn test_neighbor_solicitation_round_trips() -> i32
+    let s = router_addr()
+    let d = all_nodes()
+    let want = target_addr()
+    let m = parsed(ndp_parse(NDP_HOP_LIMIT, @s, @d, ns()))
+    let ok = match m
+        NdpMessage.NeighborSolicitation(target, options) =>
+            let one = match opt_source_mac(options, 0)
+                Some(mac) => mac_eq(mac, our_mac())
+                None => false
+            target.equals(@want) and options.len() == 1 and one
+        _ => false
+    assert ok, "target and source link-layer address"
+    0
+
+[[test]]
+fn test_neighbor_advertisement_round_trips_flags() -> i32
+    let s = router_addr()
+    let d = all_nodes()
+    let want = target_addr()
+    let m = parsed(ndp_parse(NDP_HOP_LIMIT, @s, @d, na()))
+    let ok = match m
+        NdpMessage.NeighborAdvertisement(router, solicited, override, target, options) =>
+            let one = match opt_target_mac(options, 0)
+                Some(mac) => mac_eq(mac, peer_mac())
+                None => false
+            not router and solicited and override and target.equals(@want) and
+            options.len() == 1 and one
+        _ => false
+    assert ok, "R/S/O flags, target and target link-layer address"
+    0
+
+[[test]]
+fn test_redirect_round_trips_both_addresses() -> i32
+    let s = router_addr()
+    let d = all_nodes()
+    let want_target = target_addr()
+    let want_destination = prefix_addr()
+    let m = parsed(ndp_parse(NDP_HOP_LIMIT, @s, @d, redirect()))
+    let ok = match m
+        NdpMessage.Redirect(target, destination, options) =>
+            target.equals(@want_target) and destination.equals(@want_destination) and
+            options.len() == 1
+        _ => false
+    assert ok, "target, destination and the target link-layer address"
+    0
+
+[[test]]
+fn test_router_advertisement_reencodes_exactly() -> i32
+    let s = router_addr()
+    let d = all_nodes()
+    let original = ra()
+    let again: [u8] = @g_other
+    let n = wrote(ndp_write(again, @s, @d, ra_message()))
+    assert n == original.len, "the same length"
+    assert same(original, again[0..n]), "and the same bytes"
+    0
+
+# ---------------------------------------------------------------------------
+# Options and flags on their own
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_unknown_option_is_kept_verbatim() -> i32
+    var options = NdpOptions.new()
+    let raw: [u8] = @g_raw
+    fits(options.push(NdpOption.Unknown { kind: 99, data: raw }))
+    let out: [u8] = @g_buf
+    let s = router_addr()
+    let d = all_nodes()
+    let n = wrote(ndp_write(out, @s, @d, NdpMessage.RouterSolicitation { options: options }))
+    let m = parsed(ndp_parse(NDP_HOP_LIMIT, @s, @d, out[0..n]))
+    let ok = match m
+        NdpMessage.RouterSolicitation(opts) =>
+            let body = match opts.get(0)
+                Some(option) =>
+                    match option
+                        NdpOption.Unknown { kind, data } =>
+                            kind == 99 and data.len == 6 and
+                            data[0] == 'r' and data[1] == 'a' and data[2] == 'w'
+                        _ => false
+                None => false
+            opts.len() == 1 and body
+        _ => false
+    assert ok, "an unnamed option survives with its body and padding"
+    0
+
+[[test]]
+fn test_every_router_preference_round_trips() -> i32
+    let preferences: [4]RouterPreference = [
+        RouterPreference.Medium,
+        RouterPreference.High,
+        RouterPreference.Low,
+        RouterPreference.Reserved,
+    ]
+    for want in preferences
+        let out: [u8] = @g_buf
+        let s = router_addr()
+        let d = all_nodes()
+        let msg = NdpMessage.RouterAdvertisement {
+            cur_hop_limit: 64,
+            flags: RouterFlags { managed: true, other: false, home_agent: true, preference: want },
+            router_lifetime: 1,
+            reachable_time: 2,
+            retrans_timer: 3,
+            options: NdpOptions.new(),
+        }
+        let n = wrote(ndp_write(out, @s, @d, msg))
+        let m = parsed(ndp_parse(NDP_HOP_LIMIT, @s, @d, out[0..n]))
+        let ok = match m
+            NdpMessage.RouterAdvertisement(_, flags, _, _, _, _) =>
+                flags.managed and not flags.other and flags.home_agent and flags.preference == want
+            _ => false
+        assert ok, "the flags byte round trips"
+    0
+
+[[test]]
+fn test_options_list_bounds_and_lookup() -> i32
+    var options = NdpOptions.new()
+    for i in 0..NDP_OPTION_MAX
+        fits(options.push(NdpOption.Mtu(i as u32)))
+    assert options.len() == NDP_OPTION_MAX, "at capacity"
+    let full = match options.push(NdpOption.Mtu(0))
+        Ok(_) => false
+        Err(e) => e == NdpBuildError.Full
+    assert full, "a ninth option is Full"
+    assert options.get(0).is_some(), "the first"
+    assert options.get(NDP_OPTION_MAX).is_none(), "past the end"
+    assert options.get(0 - 1).is_none(), "before the start"
+    0
+
+# ---------------------------------------------------------------------------
+# Validation
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_parse_rejects_a_wrong_hop_limit() -> i32
+    let s = router_addr()
+    let d = all_nodes()
+    assert dropped(ndp_parse(64, @s, @d, rs()), NdpDrop.HopLimit), "64 is not 255"
+    assert dropped(ndp_parse(0, @s, @d, rs()), NdpDrop.HopLimit), "0 is not 255"
+    0
+
+[[test]]
+fn test_parse_rejects_a_nonzero_code() -> i32
+    let s = router_addr()
+    let d = all_nodes()
+    let msg = rs()
+    msg[1] = 1
+    reseal(msg)
+    assert dropped(ndp_parse(NDP_HOP_LIMIT, @s, @d, msg), NdpDrop.Code), "code must be zero"
+    0
+
+[[test]]
+fn test_parse_rejects_another_icmpv6_type() -> i32
+    let s = router_addr()
+    let d = all_nodes()
+    let echo = dropped(ndp_parse(NDP_HOP_LIMIT, @s, @d, blank(128, 8)), NdpDrop.Type)
+    assert echo, "an echo is no NDP message"
+    0
+
+[[test]]
+fn test_parse_rejects_a_bad_checksum() -> i32
+    let s = router_addr()
+    let d = all_nodes()
+    let msg = rs()
+    msg[4] = msg[4] ^ 0x01
+    assert dropped(ndp_parse(NDP_HOP_LIMIT, @s, @d, msg), NdpDrop.Checksum), "a flipped byte"
+    0
+
+[[test]]
+fn test_parse_rejects_a_message_under_eight_bytes() -> i32
+    let s = router_addr()
+    let d = all_nodes()
+    let raw: [u8] = @g_buf
+    assert dropped(ndp_parse(NDP_HOP_LIMIT, @s, @d, raw[0..7]), NdpDrop.Short), "under the header"
+    0
+
+[[test]]
+fn test_parse_rejects_a_short_fixed_part() -> i32
+    let s = router_addr()
+    let d = all_nodes()
+    assert dropped(ndp_parse(NDP_HOP_LIMIT, @s, @d, blank(134, 8)), NdpDrop.Short), "an RA needs 16"
+    assert dropped(ndp_parse(NDP_HOP_LIMIT, @s, @d, blank(135, 8)), NdpDrop.Short), "an NS needs 24"
+    assert dropped(ndp_parse(NDP_HOP_LIMIT, @s, @d, blank(136, 8)), NdpDrop.Short), "an NA needs 24"
+    let redirect_short = dropped(ndp_parse(NDP_HOP_LIMIT, @s, @d, blank(137, 8)), NdpDrop.Short)
+    assert redirect_short, "a Redirect needs 40"
+    0
+
+[[test]]
+fn test_parse_rejects_an_illegal_source() -> i32
+    let d = all_nodes()
+    # A Router Advertisement's source must be link-local, never unspecified.
+    let unset = unspecified()
+    let out: [u8] = @g_buf
+    let n = wrote(ndp_write(out, @unset, @d, ra_message()))
+    let bad_ra_source = dropped(
+        ndp_parse(NDP_HOP_LIMIT, @unset, @d, out[0..n]), NdpDrop.SourceAddress
+    )
+    assert bad_ra_source, "unspecified RA source"
+    # A Router Solicitation's source is link-local or unspecified, not site-local.
+    let site = prefix_addr()
+    let n2 = wrote(ndp_write(out, @site, @d, rs_message()))
+    let bad_rs_source = dropped(
+        ndp_parse(NDP_HOP_LIMIT, @site, @d, out[0..n2]), NdpDrop.SourceAddress
+    )
+    assert bad_rs_source, "site-local RS source"
+    0
+
+[[test]]
+fn test_parse_rejects_a_zero_option_length() -> i32
+    let s = router_addr()
+    let d = all_nodes()
+    let msg = rs()
+    msg[9] = 0
+    reseal(msg)
+    assert dropped(ndp_parse(NDP_HOP_LIMIT, @s, @d, msg), NdpDrop.OptionLength), "length zero"
+    0
+
+[[test]]
+fn test_parse_rejects_an_option_past_the_end() -> i32
+    let s = router_addr()
+    let d = all_nodes()
+    let msg = rs()
+    msg[9] = 2                  # 16 bytes, but the option area is 8
+    reseal(msg)
+    assert dropped(ndp_parse(NDP_HOP_LIMIT, @s, @d, msg), NdpDrop.OptionOverrun), "past the end"
+    0
+
+[[test]]
+fn test_parse_rejects_a_malformed_link_layer_option() -> i32
+    let s = router_addr()
+    let d = all_nodes()
+    let msg = blank(133, 24)
+    msg[8] = 1
+    msg[9] = 2                  # two units, not the one a link-layer address takes
+    reseal(msg)
+    assert dropped(ndp_parse(NDP_HOP_LIMIT, @s, @d, msg), NdpDrop.OptionField), "wrong length"
+    0
+
+[[test]]
+fn test_parse_rejects_a_prefix_length_over_128() -> i32
+    let s = router_addr()
+    let d = all_nodes()
+    let msg = ra()
+    msg[18] = 200               # the prefix option's prefix-length byte
+    reseal(msg)
+    assert dropped(ndp_parse(NDP_HOP_LIMIT, @s, @d, msg), NdpDrop.PrefixLength), "200 is over 128"
+    0
+
+[[test]]
+fn test_parse_rejects_too_many_options() -> i32
+    let s = router_addr()
+    let d = all_nodes()
+    let count = NDP_OPTION_MAX + 1
+    let msg = blank(133, 8 + count * 8)
+    for i in 0..count
+        msg[8 + i * 8] = 1
+        msg[8 + i * 8 + 1] = 1
+    reseal(msg)
+    let over = dropped(ndp_parse(NDP_HOP_LIMIT, @s, @d, msg), NdpDrop.TooManyOptions)
+    assert over, "one over the cap"
+    0
+
+[[test]]
+fn test_parse_rejects_too_many_rdnss_servers() -> i32
+    let s = router_addr()
+    let d = all_nodes()
+    let units = 1 + 2 * (NDP_OPTION_MAX + 1)
+    let msg = blank(133, 8 + units * 8)
+    msg[8] = 25
+    msg[9] = units as u8
+    reseal(msg)
+    let over = dropped(ndp_parse(NDP_HOP_LIMIT, @s, @d, msg), NdpDrop.TooManyServers)
+    assert over, "one over the cap"
+    0
+
+[[test]]
+fn test_parse_rejects_a_malformed_rdnss_length() -> i32
+    let s = router_addr()
+    let d = all_nodes()
+    let msg = blank(133, 24)
+    msg[8] = 25
+    msg[9] = 2                  # 16 bytes: 8 fixed and 8, not a whole server
+    reseal(msg)
+    let half = dropped(ndp_parse(NDP_HOP_LIMIT, @s, @d, msg), NdpDrop.OptionField)
+    assert half, "a stray half address"
+    0
+
+[[test]]
+fn test_parse_rejects_a_malformed_domain_name() -> i32
+    let s = router_addr()
+    let d = all_nodes()
+    let msg = blank(133, 24)
+    msg[8] = 31
+    msg[9] = 2
+    msg[16] = 200               # a label over 63 cannot be a DNS name
+    reseal(msg)
+    assert dropped(ndp_parse(NDP_HOP_LIMIT, @s, @d, msg), NdpDrop.OptionField), "bad label"
+    0
+
+[[test]]
+fn test_write_refuses_a_short_buffer() -> i32
+    var tiny: [8]u8
+    let out: [u8] = @tiny
+    let s = router_addr()
+    let d = all_nodes()
+    match ndp_write(out, @s, @d, ra_message())
+        Ok(_) =>
+            assert false, "an RA needs 16 bytes"
+        Err(e) =>
+            assert e == NdpBuildError.TooBig, "TooBig for the fixed part"
+    match ndp_write(out, @s, @d, rs_message())
+        Ok(_) =>
+            assert false, "the option needs 8 more bytes"
+        Err(e) =>
+            assert e == NdpBuildError.TooBig, "TooBig for the options"
+    0
+
+[[test_helper]]
+fn truncations_rejected(msg: [u8])
+    let s = router_addr()
+    let d = all_nodes()
+    for k in 0..msg.len
+        let part = msg[0..k]
+        let survived = kept(ndp_parse(NDP_HOP_LIMIT, @s, @d, part))
+        assert not survived, "a truncated message does not parse"
+
+[[test]]
+fn test_every_truncation_of_every_message_is_rejected() -> i32
+    truncations_rejected(rs())
+    truncations_rejected(ra())
+    truncations_rejected(ns())
+    truncations_rejected(na())
+    truncations_rejected(redirect())
+    0

@@ -1,0 +1,328 @@
+# Harland netstack: ICMPv6 message codec (RFC 4443)
+#
+# Parse and build an ICMPv6 message: echo request and reply, Destination
+# Unreachable, Packet Too Big, Time Exceeded and Parameter Problem. The
+# checksum covers the IPv6 pseudo-header, so a message verifies only
+# against the addresses it was sent between; `icmpv6_checksum` is the
+# same sum UDP and TCP over IPv6 will add their own bytes to.
+#
+# Every length is checked before it is indexed. An error message includes
+# at most as much of the invoking packet as fits the minimum IPv6 MTU
+# (RFC 4443 section 2.4): the message never exceeds ICMPV6_ERROR_MAX
+# bytes, which with the 40-byte IPv6 header is 1280.
+
+import netstack.bytes { be16_get, be16_put, be32_get, be32_put }
+import netstack.checksum { inet_v6_pseudo_sum, inet_sum, inet_fold }
+import ritzlib.net_addr { Ipv6Addr }
+import ritzlib.option { Option }
+
+# The Next Header value an ICMPv6 message rides on.
+pub const IPPROTO_ICMPV6: u8 = 58
+
+# Type, code and checksum; the smallest ICMPv6 message header.
+pub const ICMPV6_HEADER_LEN: i64 = 4
+
+# The smallest well-formed message: the header and four type-specific
+# bytes (an echo id and sequence, or an error's unused/mtu/pointer word).
+pub const ICMPV6_MIN_MSG: i64 = 8
+
+# The largest error message: the minimum IPv6 MTU (1280) less the IPv6
+# header (RFC 4443 section 2.4).
+pub const ICMPV6_ERROR_MAX: i64 = 1240
+
+# The ICMPv6 types this codec handles (RFC 4443 section 3).
+pub enum Icmpv6Kind: u8
+    DestinationUnreachable = 1
+    PacketTooBig = 2
+    TimeExceeded = 3
+    ParameterProblem = 4
+    EchoRequest = 128
+    EchoReply = 129
+
+# Destination Unreachable codes (RFC 4443 section 3.1).
+pub enum UnreachableCode: u8
+    NoRoute = 0
+    AdministrativelyProhibited = 1
+    BeyondScope = 2
+    AddressUnreachable = 3
+    PortUnreachable = 4
+
+# Time Exceeded codes (RFC 4443 section 3.3).
+pub enum TimeExceededCode: u8
+    HopLimit = 0
+    FragmentReassembly = 1
+
+# Parameter Problem codes (RFC 4443 section 3.4).
+pub enum ParameterProblemCode: u8
+    ErroneousHeaderField = 0
+    UnrecognizedNextHeader = 1
+    UnrecognizedOption = 2
+
+# One parsed ICMPv6 message. `data` is the echo payload past the 8-byte
+# header; `invoking` is the as-much-as-fits copy of the packet that caused
+# an error. Each view is into the caller's message.
+pub enum Icmpv6Message
+    EchoRequest
+        id: u16
+        seq: u16
+        data: [u8]
+    EchoReply
+        id: u16
+        seq: u16
+        data: [u8]
+    DestinationUnreachable
+        code: UnreachableCode
+        invoking: [u8]
+    PacketTooBig
+        mtu: u32
+        invoking: [u8]
+    TimeExceeded
+        code: TimeExceededCode
+        invoking: [u8]
+    ParameterProblem
+        code: ParameterProblemCode
+        pointer: u32
+        invoking: [u8]
+
+impl Icmpv6Message
+    # The wire kind of this message.
+    pub fn kind(self: @Icmpv6Message) -> Icmpv6Kind
+        match self
+            Icmpv6Message.EchoRequest(_, _, _) => Icmpv6Kind.EchoRequest
+            Icmpv6Message.EchoReply(_, _, _) => Icmpv6Kind.EchoReply
+            Icmpv6Message.DestinationUnreachable(_, _) => Icmpv6Kind.DestinationUnreachable
+            Icmpv6Message.PacketTooBig(_, _) => Icmpv6Kind.PacketTooBig
+            Icmpv6Message.TimeExceeded(_, _) => Icmpv6Kind.TimeExceeded
+            Icmpv6Message.ParameterProblem(_, _, _) => Icmpv6Kind.ParameterProblem
+
+    # True for the four error messages, false for an echo.
+    pub fn is_error(self: @Icmpv6Message) -> bool
+        match self
+            Icmpv6Message.EchoRequest(_, _, _) => false
+            Icmpv6Message.EchoReply(_, _, _) => false
+            Icmpv6Message.DestinationUnreachable(_, _) => true
+            Icmpv6Message.PacketTooBig(_, _) => true
+            Icmpv6Message.TimeExceeded(_, _) => true
+            Icmpv6Message.ParameterProblem(_, _, _) => true
+
+# Why a message did not parse.
+pub enum Icmpv6Drop
+    Short                            # under ICMPV6_MIN_MSG bytes
+    Checksum                         # the pseudo-header checksum does not verify
+    Type                             # a type this codec does not handle
+    Code                             # the type does not carry this code
+
+# Why a message could not be written.
+pub enum Icmpv6WriteError
+    TooBig                           # the destination buffer is too short
+
+# The checksum field value for `message`, sent `src` to `dst`. The
+# checksum field itself must be zero when the message is built.
+pub fn icmpv6_checksum(src: @Ipv6Addr, dst: @Ipv6Addr, message: [u8]) -> u16
+    let sum = inet_v6_pseudo_sum(
+        0, src.to_bytes(), dst.to_bytes(), IPPROTO_ICMPV6, message.len as u32
+    )
+    inet_fold(inet_sum(sum, message))
+
+# True when `message` carries its own correct checksum. A valid message,
+# checksum field included, sums to all ones and folds to zero.
+pub fn icmpv6_checksum_valid(src: @Ipv6Addr, dst: @Ipv6Addr, message: [u8]) -> bool
+    let sum = inet_v6_pseudo_sum(
+        0, src.to_bytes(), dst.to_bytes(), IPPROTO_ICMPV6, message.len as u32
+    )
+    inet_fold(inet_sum(sum, message)) == 0
+
+# Parse one ICMPv6 message sent `src` to `dst`.
+pub fn icmpv6_parse(
+    src: @Ipv6Addr,
+    dst: @Ipv6Addr,
+    message: [u8]
+) -> Result<Icmpv6Message, Icmpv6Drop>
+    if message.len < ICMPV6_MIN_MSG
+        return Err(Icmpv6Drop.Short)
+    if not icmpv6_checksum_valid(src, dst, message)
+        return Err(Icmpv6Drop.Checksum)
+    let kind = match Icmpv6Kind.from(message[0])
+        Some(k) => k
+        None => return Err(Icmpv6Drop.Type)
+    let code = message[1]
+    match kind
+        Icmpv6Kind.EchoRequest =>
+            if code != 0
+                return Err(Icmpv6Drop.Code)
+            Ok(Icmpv6Message.EchoRequest {
+                id: be16_get(message, 4),
+                seq: be16_get(message, 6),
+                data: message[ICMPV6_MIN_MSG..message.len],
+            })
+        Icmpv6Kind.EchoReply =>
+            if code != 0
+                return Err(Icmpv6Drop.Code)
+            Ok(Icmpv6Message.EchoReply {
+                id: be16_get(message, 4),
+                seq: be16_get(message, 6),
+                data: message[ICMPV6_MIN_MSG..message.len],
+            })
+        Icmpv6Kind.DestinationUnreachable =>
+            let unreachable = match UnreachableCode.from(code)
+                Some(c) => c
+                None => return Err(Icmpv6Drop.Code)
+            Ok(Icmpv6Message.DestinationUnreachable {
+                code: unreachable,
+                invoking: message[ICMPV6_MIN_MSG..message.len],
+            })
+        Icmpv6Kind.PacketTooBig =>
+            if code != 0
+                return Err(Icmpv6Drop.Code)
+            Ok(Icmpv6Message.PacketTooBig {
+                mtu: be32_get(message, 4),
+                invoking: message[ICMPV6_MIN_MSG..message.len],
+            })
+        Icmpv6Kind.TimeExceeded =>
+            let exceeded = match TimeExceededCode.from(code)
+                Some(c) => c
+                None => return Err(Icmpv6Drop.Code)
+            Ok(Icmpv6Message.TimeExceeded {
+                code: exceeded,
+                invoking: message[ICMPV6_MIN_MSG..message.len],
+            })
+        Icmpv6Kind.ParameterProblem =>
+            let problem = match ParameterProblemCode.from(code)
+                Some(c) => c
+                None => return Err(Icmpv6Drop.Code)
+            Ok(Icmpv6Message.ParameterProblem {
+                code: problem,
+                pointer: be32_get(message, 4),
+                invoking: message[ICMPV6_MIN_MSG..message.len],
+            })
+
+# Write one message with its checksum into the start of `buf`, sent `src`
+# to `dst`, and return its length. An error message carries as much of
+# `invoking` as `buf` and ICMPV6_ERROR_MAX allow; an echo carries all of
+# `data` or fails with TooBig. Nothing is written when it does not fit.
+pub fn icmpv6_write(
+    buf: [u8],
+    src: @Ipv6Addr,
+    dst: @Ipv6Addr,
+    msg: Icmpv6Message
+) -> Result<i64, Icmpv6WriteError>
+    let len = match msg
+        Icmpv6Message.EchoRequest { id, seq, data } =>
+            write_echo(buf, Icmpv6Kind.EchoRequest as u8, id, seq, data)?
+        Icmpv6Message.EchoReply { id, seq, data } =>
+            write_echo(buf, Icmpv6Kind.EchoReply as u8, id, seq, data)?
+        Icmpv6Message.DestinationUnreachable { code, invoking } =>
+            write_error(buf, Icmpv6Kind.DestinationUnreachable as u8, code as u8, 0, invoking)?
+        Icmpv6Message.PacketTooBig { mtu, invoking } =>
+            write_error(buf, Icmpv6Kind.PacketTooBig as u8, 0, mtu, invoking)?
+        Icmpv6Message.TimeExceeded { code, invoking } =>
+            write_error(buf, Icmpv6Kind.TimeExceeded as u8, code as u8, 0, invoking)?
+        Icmpv6Message.ParameterProblem { code, pointer, invoking } =>
+            write_error(buf, Icmpv6Kind.ParameterProblem as u8, code as u8, pointer, invoking)?
+    be16_put(buf, 2, icmpv6_checksum(src, dst, buf[0..len]))
+    Ok(len)
+
+# Write an echo request.
+pub fn icmpv6_echo_request_write(
+    buf: [u8],
+    src: @Ipv6Addr,
+    dst: @Ipv6Addr,
+    id: u16,
+    seq: u16,
+    data: [u8]
+) -> Result<i64, Icmpv6WriteError>
+    icmpv6_write(buf, src, dst, Icmpv6Message.EchoRequest { id: id, seq: seq, data: data })
+
+# Write an echo reply.
+pub fn icmpv6_echo_reply_write(
+    buf: [u8],
+    src: @Ipv6Addr,
+    dst: @Ipv6Addr,
+    id: u16,
+    seq: u16,
+    data: [u8]
+) -> Result<i64, Icmpv6WriteError>
+    icmpv6_write(buf, src, dst, Icmpv6Message.EchoReply { id: id, seq: seq, data: data })
+
+# Write a Destination Unreachable for `invoking`.
+pub fn icmpv6_destination_unreachable_write(
+    buf: [u8],
+    src: @Ipv6Addr,
+    dst: @Ipv6Addr,
+    code: UnreachableCode,
+    invoking: [u8]
+) -> Result<i64, Icmpv6WriteError>
+    let msg = Icmpv6Message.DestinationUnreachable {
+        code: code,
+        invoking: invoking,
+    }
+    icmpv6_write(buf, src, dst, msg)
+
+# Write a Packet Too Big naming `mtu` for `invoking`.
+pub fn icmpv6_packet_too_big_write(
+    buf: [u8],
+    src: @Ipv6Addr,
+    dst: @Ipv6Addr,
+    mtu: u32,
+    invoking: [u8]
+) -> Result<i64, Icmpv6WriteError>
+    icmpv6_write(buf, src, dst, Icmpv6Message.PacketTooBig { mtu: mtu, invoking: invoking })
+
+# Write a Time Exceeded for `invoking`.
+pub fn icmpv6_time_exceeded_write(
+    buf: [u8],
+    src: @Ipv6Addr,
+    dst: @Ipv6Addr,
+    code: TimeExceededCode,
+    invoking: [u8]
+) -> Result<i64, Icmpv6WriteError>
+    icmpv6_write(buf, src, dst, Icmpv6Message.TimeExceeded { code: code, invoking: invoking })
+
+# Write a Parameter Problem naming the byte `pointer` for `invoking`.
+pub fn icmpv6_parameter_problem_write(
+    buf: [u8],
+    src: @Ipv6Addr,
+    dst: @Ipv6Addr,
+    code: ParameterProblemCode,
+    pointer: u32,
+    invoking: [u8]
+) -> Result<i64, Icmpv6WriteError>
+    let msg = Icmpv6Message.ParameterProblem {
+        code: code,
+        pointer: pointer,
+        invoking: invoking,
+    }
+    icmpv6_write(buf, src, dst, msg)
+
+fn write_echo(buf: [u8], kind: u8, id: u16, seq: u16, data: [u8]) -> Result<i64, Icmpv6WriteError>
+    let len = ICMPV6_MIN_MSG + data.len
+    if len > buf.len
+        return Err(Icmpv6WriteError.TooBig)
+    buf[0] = kind
+    buf[1] = 0
+    be16_put(buf, 2, 0)
+    be16_put(buf, 4, id)
+    be16_put(buf, 6, seq)
+    for i in 0..data.len
+        buf[ICMPV6_MIN_MSG + i] = data[i]
+    Ok(len)
+
+fn write_error(
+    buf: [u8],
+    kind: u8,
+    code: u8,
+    field: u32,
+    invoking: [u8]
+) -> Result<i64, Icmpv6WriteError>
+    if buf.len < ICMPV6_MIN_MSG
+        return Err(Icmpv6WriteError.TooBig)
+    let cap = if buf.len < ICMPV6_ERROR_MAX then buf.len else ICMPV6_ERROR_MAX
+    buf[0] = kind
+    buf[1] = code
+    be16_put(buf, 2, 0)
+    be32_put(buf, 4, field)
+    let room = cap - ICMPV6_MIN_MSG
+    let n = if invoking.len < room then invoking.len else room
+    for i in 0..n
+        buf[ICMPV6_MIN_MSG + i] = invoking[i]
+    Ok(ICMPV6_MIN_MSG + n)
