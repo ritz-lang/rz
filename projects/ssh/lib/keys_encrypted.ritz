@@ -1,0 +1,251 @@
+# projects/ssh/lib/keys_encrypted.ritz - the openssh-key-v1 private-key container
+#
+# An OpenSSH private key (OpenSSH's PROTOCOL.key) is a binary container: the
+# magic "openssh-key-v1\0", the cipher and key-derivation names, the KDF's
+# options, a key count, one public key, and one private-key section. The
+# section is encrypted unless the cipher is "none". "bcrypt" derives a
+# 32-byte AES key and a 16-byte IV from the passphrase, the KDF's salt and
+# its round count; "aes256-ctr" then decrypts the section.
+#
+# This module parses the container and returns the private-key section. The
+# section's own fields - two check integers, the key-type-specific key and
+# the 1,2,3... padding - are parsed by the caller, which alone knows where
+# the key fields end. Here we verify the two check integers match (a wrong
+# passphrase and a corrupt section are caught there) and that the section
+# length suits its cipher's block. The key material is wiped on drop.
+#
+# Armor and base64 (-----BEGIN OPENSSH PRIVATE KEY-----) are the caller's;
+# this module takes the decoded container.
+
+import ritzlib.endian { endian_read_u32_be }
+import ritzlib.gvec { Vec, vec_with_cap, vec_zeroed }
+import ritzlib.span { Bytes, span_from_strview, span_from_vec, span_of_bytes }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import cryptosec.aes_ctr { Aes256Ctr }
+import cryptosec.bcrypt_pbkdf { bcrypt_pbkdf }
+import cryptosec.crypto_error { CryptoError }
+
+# The container's first bytes, NUL included (PROTOCOL.key).
+const MAGIC: StrView = "openssh-key-v1\0"
+const CIPHER_NONE: StrView = "none"
+const CIPHER_AES256_CTR: StrView = "aes256-ctr"
+const KDF_NONE: StrView = "none"
+const KDF_BCRYPT: StrView = "bcrypt"
+
+# bcrypt_pbkdf derives the AES-256 key followed by the counter-mode IV.
+const AES256_KEY_BYTES: i64 = 32
+const AES_IV_BYTES: i64 = 16
+const DERIVED_BYTES: i64 = AES256_KEY_BYTES + AES_IV_BYTES
+# The cipher's block: padding rounds the section up to it. "none" uses 8.
+const AES_BLOCK_BYTES: i64 = 16
+const NONE_BLOCK_BYTES: i64 = 8
+# Two 32-bit check integers open the section.
+const CHECKINT_BYTES: i64 = 8
+
+# ssh-keygen writes one key per file, and so does OpenSSH's writer.
+const SUPPORTED_KEYS: u32 = 1
+
+# The round count is a work factor read from an untrusted file; without a cap
+# it is a request to run for hours. ssh-keygen's default is 16 and its -a
+# option raises it by the user's patience.
+pub const MAX_BCRYPT_ROUNDS: u32 = 1_000
+
+# Why a private-key container was not decrypted.
+pub enum PrivateKeyError
+    NotOpenSshKey                    # the magic does not match
+    Truncated                        # a length runs past the end
+    TrailingBytes                    # bytes after the container's last field
+    UnsupportedKeyCount(u32)         # OpenSSH writes exactly one key
+    UnknownCipher(StrView)           # the ciphername, viewed in the input
+    UnknownKdf(StrView)              # the kdfname, viewed in the input
+    BadRounds(u32)                   # zero, or above MAX_BCRYPT_ROUNDS
+    WrongPassphrase                  # the two check integers differ
+    BadPadding                       # the section length does not suit its block
+    Crypto(CryptoError)              # a primitive refused
+    AllocationFailed                 # the decrypted section could not be buffered
+
+impl PrivateKeyError
+    # A message for a tool's stderr. Never includes key material.
+    pub fn describe(self: PrivateKeyError) -> String
+        var out: String = string_new()
+        match self
+            NotOpenSshKey => format_into(@&out, "not an openssh-key-v1 file")
+            Truncated => format_into(@&out, "truncated key container")
+            TrailingBytes => format_into(@&out, "trailing bytes after the private key")
+            UnsupportedKeyCount(count) => format_into(@&out, "unsupported key count {count}")
+            UnknownCipher(name) => format_into(@&out, "unknown cipher `{name}`")
+            UnknownKdf(name) => format_into(@&out, "unknown key derivation `{name}`")
+            BadRounds(rounds) =>
+                format_into(@&out, "bcrypt rounds {rounds} outside 1..{MAX_BCRYPT_ROUNDS}")
+            WrongPassphrase => format_into(@&out, "wrong passphrase or corrupt key")
+            BadPadding => format_into(@&out, "private-key padding is not block aligned")
+            Crypto(error) => format_into(@&out, "crypto: {error.message()}")
+            AllocationFailed => format_into(@&out, "out of memory for the decrypted key")
+        out
+
+# The decrypted private-key section, owned and wiped on drop. It is the
+# bytes OpenSSH's own reader holds: checkint1, checkint2, the key fields and
+# the padding, in that order.
+pub struct PrivateKeySection
+    bytes: Vec<u8>
+
+impl Drop for PrivateKeySection
+    fn drop(self: @&PrivateKeySection)
+        if self.bytes.len() > 0
+            span_from_vec<u8>(@self.bytes).secure_zero()
+
+impl PrivateKeySection
+    # A view of the section, valid while the section lives. The bytes are
+    # secret: do not print them or keep the view past the owner.
+    pub fn bytes(self: @PrivateKeySection) -> [u8]
+        span_from_vec<u8>(@self.bytes)
+
+# Reads SSH length-prefixed strings and uint32s from a container. `buf` is a
+# view of the caller's bytes, so the strings this returns view them too and
+# live as long as the container does.
+struct Reader
+    buf: [u8]
+    at: i64
+
+impl Reader
+    fn at_end(self: @Reader) -> bool
+        self.at == self.buf.len
+
+    # The next big-endian uint32.
+    fn read_u32(self: @&Reader) -> Result<u32, PrivateKeyError>
+        if self.buf.len - self.at < 4
+            return Err(PrivateKeyError.Truncated)
+        let value: u32 = endian_read_u32_be(self.buf, self.at)
+        self.at += 4
+        Ok(value)
+
+    # The next string's bytes, not including its length.
+    fn read_string(self: @&Reader) -> Result<[u8], PrivateKeyError>
+        let declared: u32 = self.read_u32()?
+        let length: i64 = declared as i64
+        if length > self.buf.len - self.at
+            return Err(PrivateKeyError.Truncated)
+        let value: [u8] = self.buf.slice(self.at, self.at + length)
+        self.at += length
+        Ok(value)
+
+# True when `buf` opens with the openssh-key-v1 magic.
+fn has_magic(buf: [u8]) -> bool
+    if buf.len < MAGIC.len
+        return false
+    buf.slice(0, MAGIC.len).as_strview().eq(MAGIC)
+
+# The section must open with two equal check integers and be a whole number
+# of cipher blocks. The 1,2,3... padding is carried through: its start is
+# the end of the key fields, which this module does not parse (the caller
+# does), and a section with no padding is legal.
+fn verify_section(section: [u8], block_bytes: i64) -> Result<(), PrivateKeyError>
+    if section.len < CHECKINT_BYTES
+        return Err(PrivateKeyError.Truncated)
+    if section.len % block_bytes != 0
+        return Err(PrivateKeyError.BadPadding)
+    if endian_read_u32_be(section, 0) != endian_read_u32_be(section, 4)
+        return Err(PrivateKeyError.WrongPassphrase)
+    Ok(())
+
+# An owned copy of a section already in the clear.
+fn owned_section(bytes: [u8]) -> Result<Vec<u8>, PrivateKeyError>
+    var out: Vec<u8> = vec_with_cap<u8>(bytes.len)
+    if out.cap() < bytes.len
+        return Err(PrivateKeyError.AllocationFailed)
+    for byte in bytes
+        out.push(byte)
+    if out.len() != bytes.len()
+        return Err(PrivateKeyError.AllocationFailed)
+    Ok(out)
+
+# Decrypt the section under bcrypt's salt and rounds. `kdf_options` is the
+# container's kdfoptions field: a salt string then a uint32 round count.
+fn decrypt_with_bcrypt(
+    encrypted: [u8],
+    kdf_options: [u8],
+    passphrase: StrView
+) -> Result<Vec<u8>, PrivateKeyError>
+    var options = Reader { buf: kdf_options, at: 0 }
+    let salt: [u8] = options.read_string()?
+    let rounds: u32 = options.read_u32()?
+    if not options.at_end()
+        return Err(PrivateKeyError.TrailingBytes)
+    if rounds == 0 or rounds > MAX_BCRYPT_ROUNDS
+        return Err(PrivateKeyError.BadRounds(rounds))
+
+    var derived: [DERIVED_BYTES]u8 = [0; DERIVED_BYTES]
+    match bcrypt_pbkdf(span_from_strview(passphrase), salt, rounds, @derived)
+        Ok(_) => pass
+        Err(error) =>
+            span_of_bytes<[DERIVED_BYTES]u8>(@&derived).secure_zero()
+            return Err(PrivateKeyError.Crypto(error))
+
+    var key: [AES256_KEY_BYTES]u8
+    var iv: [AES_IV_BYTES]u8
+    for i in 0..AES256_KEY_BYTES
+        key[i] = derived[i]
+    for i in 0..AES_IV_BYTES
+        iv[i] = derived[AES256_KEY_BYTES + i]
+
+    var cipher = Aes256Ctr.new(key)
+    cipher.set_counter(iv)
+    span_of_bytes<[DERIVED_BYTES]u8>(@&derived).secure_zero()
+    span_of_bytes<[AES256_KEY_BYTES]u8>(@&key).secure_zero()
+    span_of_bytes<[AES_IV_BYTES]u8>(@&iv).secure_zero()
+
+    var plain: Vec<u8> = vec_zeroed<u8>(encrypted.len)
+    if plain.len() != encrypted.len()
+        return Err(PrivateKeyError.AllocationFailed)
+    let out: [u8] = span_from_vec<u8>(@plain)
+    match cipher.apply(encrypted, out)
+        Ok(_) => pass
+        Err(error) =>
+            out.secure_zero()
+            return Err(PrivateKeyError.Crypto(error))
+    Ok(plain)
+
+# The private-key section of an openssh-key-v1 container, decrypted when the
+# cipher is not "none". `passphrase` is read, never retained or printed; it
+# is ignored for an unencrypted key (pass "").
+#
+# Errors name the reason the container was refused. Text in an error views
+# `container`, which the caller owns.
+pub fn decrypt_private_key(
+    container: [u8],
+    passphrase: StrView
+) -> Result<PrivateKeySection, PrivateKeyError>
+    if not has_magic(container)
+        return Err(PrivateKeyError.NotOpenSshKey)
+
+    var reader = Reader { buf: container, at: MAGIC.len }
+    let cipher = reader.read_string()?
+    let kdf = reader.read_string()?
+    let kdf_options = reader.read_string()?
+    let key_count = reader.read_u32()?
+    if key_count != SUPPORTED_KEYS
+        return Err(PrivateKeyError.UnsupportedKeyCount(key_count))
+    let _public_key = reader.read_string()?
+    let encrypted = reader.read_string()?
+    if not reader.at_end()
+        return Err(PrivateKeyError.TrailingBytes)
+
+    let cipher_name: StrView = cipher.as_strview()
+    let kdf_name: StrView = kdf.as_strview()
+    if cipher_name.eq(CIPHER_NONE)
+        if not kdf_name.eq(KDF_NONE)
+            return Err(PrivateKeyError.UnknownKdf(kdf_name))
+        let section = PrivateKeySection { bytes: owned_section(encrypted)? }
+        verify_section(section.bytes(), NONE_BLOCK_BYTES)?
+        return Ok(section)
+    if cipher_name.eq(CIPHER_AES256_CTR)
+        if not kdf_name.eq(KDF_BCRYPT)
+            return Err(PrivateKeyError.UnknownKdf(kdf_name))
+        let section = PrivateKeySection {
+            bytes: decrypt_with_bcrypt(encrypted, kdf_options, passphrase)?
+        }
+        verify_section(section.bytes(), AES_BLOCK_BYTES)?
+        return Ok(section)
+    Err(PrivateKeyError.UnknownCipher(cipher_name))
