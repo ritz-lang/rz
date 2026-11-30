@@ -1,156 +1,240 @@
 # ritzlib/pager.ritz - Send stdout through a pager program (Linux)
 #
-#   Pager.start(cmd) -> Result<Pager, Errno>   git's policy: page a terminal
-#   Pager.spawn(cmd) -> Result<Pager, Errno>   page regardless (--paginate)
+#   var pager: Pager = Pager.open()
+#   match pager.write(span_from_strview(text))
+#       Ok(_) => pass
+#       Err(e) => ...
+#   let status: i32 = pager.finish()
 #
-# While a Pager lives, this process's stdout is the pager's stdin, so the
-# program prints as it always does and the pager scrolls it. Dropping the
-# Pager closes the pipe (EOF), waits for the pager, and puts the stdout it
-# replaced back. `start` returns an inactive Pager, which changes nothing,
-# when paging would do no good: stdout is not a terminal, or `cmd` is empty
-# or `cat` (git's rule).
+# `open` applies git's policy: page only when stdout is a terminal and a
+# pager is available. $PAGER names it, split into words by ritzlib.shlex's
+# POSIX rules; when $PAGER is unset, `less` is used if $PATH holds it. A
+# command that is empty or `cat` declines, as git's does. A caller whose
+# --no-pager was given simply does not open one.
 #
-#   let cmd: StrView = env_get_or("PAGER", "less")
-#   var pager: Pager = Pager.start(cmd)?
-#   prints(diff)                  # goes through the pager, if one started
-#   # pager dropped here: the user scrolls, then we get stdout back
+# An active Pager holds the pager's stdin pipe: `write` sends bytes to it in
+# bounded chunks, and `finish` closes the pipe (EOF), waits for the pager and
+# returns its exit status; dropping a Pager calls finish. When paging is
+# declined, or the pager could not be started, writes go straight to stdout;
+# a start failure also prints one warning naming the command and the error.
+# The child's environment is the caller's plus LESS=FRX when it has none, and
+# the child gets only its own fds 0-2. A pager the user quits closes its
+# input: the next write is EPIPE, which `write` treats as the pager being
+# done rather than an error. SIGPIPE is ignored once a pager starts, so that
+# write cannot end the process.
 #
-# `cmd` runs through `sh -c`, so a config's `core.pager` (a pipeline, a flag)
-# works as git's does. When LESS or LV is unset in the environment, the
-# pager's shell exports git's defaults (LESS=FRX, LV=-c) first; an explicit
-# setting is left alone. SIGPIPE is ignored in this process, so a pager the
-# user quits early makes the next write Err(Pipe) instead of killing us.
-#
-# Linux only: starting the pager is ritzlib.command's fork/exec and the
-# signal mask is ritzlib.process's, both Linux interfaces.
+# Linux only: starting the pager is ritzlib.process's fork/exec.
 
-import ritzlib.sys { STDOUT, SIGPIPE }
-import ritzlib.fd { Fd, Pipe, pipe, fd_stdout }
-import ritzlib.command { Command, Child, command }
-import ritzlib.span { span_from_ptr }
+import ritzlib.sys { STDOUT, STDERR, SIGPIPE }
+import ritzlib.fd { Fd, pipe, fd_stdout }
+import ritzlib.process { Process, ChildLimits, spawn_env_files, signal_ignore, wait_pid }
+import ritzlib.command { find_command }
+import ritzlib.os.env { env_get, env_iter }
+import ritzlib.shlex { split }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
+import ritzlib.tty { is_terminal }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.os.env { env_get }
-import ritzlib.process { signal_ignore }
-import ritzlib.tty { is_terminal }
+import ritzlib.io { eprintln }
 # Errno is every Err here, so importers of pager get it too.
 pub import ritzlib.errno
 
-# The shell that runs a pager command, as git runs one.
-const PAGER_SHELL: StrView = "/bin/sh"
+# The most bytes one write hands the pager: a stream of any size moves
+# through memory this big at a time.
+const PAGER_CHUNK: i64 = 65536
 
-# What a running pager owns: the `sh -c` child and the stdout it replaced.
-struct Paging
-    child: Child
-    saved_stdout: Fd
+# What a pager is given when the caller's environment has no LESS.
+const LESS_DEFAULT: StrView = "LESS=FRX"
 
-# The pager git uses for a stream: our stdout, sent through `cmd`, or None
-# when paging was declined.
+# A command that names no pager: $PAGER unset and `less` not on $PATH.
+const NO_PAGER: StrView = ""
+
+# The pager a stream goes through, or an inactive one whose writes go
+# straight to stdout.
 pub struct Pager
-    paging: Option<Paging>
+    out: Option<Fd>         # write end of the pager's stdin; None when inactive
+    pid: Option<i32>        # the pager process; None when inactive
+    finished: bool          # finish has closed the pipe and waited
+    status: i32             # the exit status finish returned
 
 impl Pager
-    # The pager for output to stdout, or an inactive one when paging would
-    # do no good: stdout is not a terminal, or `cmd` (trimmed) is empty or
-    # `cat`. An inactive Pager changes nothing and its Drop is a no-op.
-    pub fn start(cmd: StrView) -> Result<Pager, Errno>
-        if not pager_wanted(cmd)
-            return Ok(Pager { paging: None })
-        Pager.spawn(cmd)
+    # The pager for output to stdout, applying git's policy to the process
+    # environment: a terminal, $PAGER or `less`, and not `cat`.
+    pub fn open() -> Pager
+        Pager.open_with(pager_setting(), is_terminal(STDOUT), env_iter())
 
-    # Whether a pager was started; an inactive one changes nothing.
+    # The pager for `command`, with the policy's inputs given instead of read
+    # from the process: page only when `is_tty`, and when `command` splits to
+    # a word that is neither empty nor `cat`. `env` is the child's whole
+    # environment, one KEY=VALUE per entry; LESS=FRX is appended when none of
+    # them sets LESS. A caller forcing paging passes `is_tty` true (git's
+    # --paginate); one disabling it passes false. Never fails: a command that
+    # cannot start warns on stderr and leaves an inactive Pager that writes
+    # to stdout.
+    pub fn open_with(command: StrView, is_tty: bool, env: Span<StrView>) -> Pager
+        let text: StrView = command.trim()
+        if not is_tty or text.is_empty() or text.eq("cat")
+            return Pager.inactive()
+        match split(text)
+            Ok(words) => Pager.launch(words, env)
+            Err(e) =>
+                let why: String = e.describe()
+                warn_failed(text, why.as_view())
+                Pager.inactive()
+
+    # Whether a pager was started; an inactive Pager writes to stdout.
     pub fn active(self: @Pager) -> bool
-        self.paging.is_some()
+        self.pid.is_some()
 
-    # Start `cmd` through `sh -c` as this process's pager, whether or not
-    # stdout is a terminal (a forced paging, git's --paginate). Err(Inval)
-    # for an empty command. Our stdout becomes the pager's stdin until the
-    # Pager is dropped, which restores the stdout it replaced.
-    pub fn spawn(cmd: StrView) -> Result<Pager, Errno>
-        if cmd.is_empty()
-            return Err(Errno.Inval)
-        # A pager the user quits must not kill us on the next write.
-        signal_ignore(SIGPIPE)?
-        var p: Pipe = pipe()?
-        # Our copies close on every path; the child's copies are its dup2'd
-        # 0 and our fd 1.
-        defer p.read.close()
-        defer p.write.close()
-        var script: String = pager_script(cmd)
-        var argv: [3]StrView
-        argv[0] = "sh"
-        argv[1] = "-c"
-        argv[2] = script.as_view()
-        var c: Command = command(PAGER_SHELL, span_from_ptr<StrView>(@argv[0], 3))
-        c.stdin_from(@p.read)
-        # The child's stdout is our current stdout, not the pipe: spawn
-        # before the pipe becomes our stdout, or the pager reads its own
-        # output.
-        var child: Child = c.spawn()?
-        var out: Fd = fd_stdout()
-        var saved: Fd = match out.dup()
-            Ok(s) => s
+    # Write `data` to the pager in PAGER_CHUNK-sized pieces, or straight to
+    # stdout when none was started. A pager that stopped reading makes the
+    # next write EPIPE, which is normal (the user quit): the rest of `data`
+    # is dropped and Ok is returned. Any other Err is the write itself
+    # failing.
+    pub fn write(self: @&Pager, data: Span<u8>) -> Result<(), Errno>
+        match self.out
+            None => fd_stdout().write_all(data)
+            Some(fd) =>
+                if self.finished
+                    return Ok(())
+                write_paged(fd, data)
+
+    # Close the pager's input and wait for it: its exit status (128 + n for
+    # one a signal killed), or 0 when no pager was started. Safe twice; Drop
+    # calls it when the caller did not.
+    pub fn finish(self: @&Pager) -> i32
+        if self.finished
+            return self.status
+        match self.out
+            Some(fd) =>
+                var handle: Fd = fd
+                close_fd(@&handle)
+            None => pass
+        self.finished = true
+        match self.pid
+            Some(pid) =>
+                match wait_pid(pid)
+                    Ok(r) => self.status = r.exit_code
+                    Err(_) => self.status = -1
+            None => pass
+        self.status
+
+    # Start the words `split` made from the command with `env` as the child's
+    # environment, and take its stdin pipe. A failure warns and leaves an
+    # inactive Pager.
+    fn launch(words: Vec<String>, env: Span<StrView>) -> Pager
+        if words.len() == 0
+            return Pager.inactive()
+        var views: Vec<StrView> = vec_new<StrView>()
+        for i in 0..words.len()
+            views.push(words.get_ptr(i).as_view())
+        let cmd: StrView = views.get(0)
+        var args: Vec<StrView> = vec_new<StrView>()
+        for i in 1..views.len()
+            args.push(views.get(i))
+        let child_env: Vec<StrView> = pager_env(env)
+        match pipe()
             Err(e) =>
-                abandon(@&child)
-                return Err(e)
-        match p.write.dup_to(STDOUT)
-            Ok(_) => pass
+                warn_failed(cmd, e.name())
+                Pager.inactive()
+            Ok(p) =>
+                Pager.start(cmd, span_from_vec(@args), span_from_vec(@child_env), p.read, p.write)
+
+    # Spawn `cmd` with its stdin on the pipe's read end, and keep `feed`, the
+    # write end, as the Pager's input.
+    fn start(cmd: StrView, args: Span<StrView>, env: Span<StrView>, read_end: Fd, feed: Fd) -> Pager
+        var take: Fd = read_end
+        var feed_end: Fd = feed
+        let limits: ChildLimits = ChildLimits.none()
+        match spawn_env_files(cmd, args, env, take.raw(), STDOUT, STDERR, @limits)
             Err(e) =>
-                saved.close()
-                abandon(@&child)
-                return Err(e)
-        Ok(Pager { paging: Some(Paging { child: child, saved_stdout: saved }) })
+                close_fd(@&take)
+                close_fd(@&feed_end)
+                warn_failed(cmd, e.name())
+                Pager.inactive()
+            Ok(spawned) =>
+                var child: Process = spawned
+                let pid: i32 = child.pid()
+                close_fd(@&take)
+                match signal_ignore(SIGPIPE)
+                    Err(e) =>
+                        child.kill()
+                        match child.wait()
+                            Ok(_) => pass
+                            Err(_) => pass
+                        close_fd(@&feed_end)
+                        warn_failed(cmd, e.name())
+                        Pager.inactive()
+                    Ok(_) => Pager {
+                        out: Some(feed_end),
+                        pid: Some(pid),
+                        finished: false,
+                        status: 0,
+                    }
+
+    # A Pager that pages nothing and writes to stdout.
+    fn inactive() -> Pager
+        Pager { out: None, pid: None, finished: false, status: 0 }
 
 impl Drop for Pager
-    # Close the pipe (EOF to the pager), wait for it, then put back the
-    # stdout the pager took. Nothing can report a failure here.
+    # Give the pager EOF and reclaim it if the caller did not finish.
     fn drop(self: @&Pager)
-        match self.paging
-            Some(paging) =>
-                var child: Child = paging.child
-                var saved: Fd = paging.saved_stdout
-                var out: Fd = fd_stdout()
-                match out.close()
-                    Ok(_) => pass
-                    Err(_) => pass
-                match child.wait()
-                    Ok(_) => pass
-                    Err(_) => pass
-                match saved.dup_to(STDOUT)
-                    Ok(_) => pass
-                    Err(_) => pass
-                match saved.close()
-                    Ok(_) => pass
-                    Err(_) => pass
-            None => pass
+        match self.finish()
+            0 => pass
+            _ => pass
 
-# Whether paging through `cmd` would show anything: stdout is a terminal and
-# `cmd` (trimmed) is neither empty nor `cat`.
-fn pager_wanted(cmd: StrView) -> bool
-    let text: StrView = cmd.trim()
-    if text.is_empty() or text.eq("cat")
-        return false
-    is_terminal(STDOUT)
+# Move `data` to `fd` a chunk at a time. Ok once it is all sent; Ok when the
+# reader is gone too, since a pager that quit is not a failure.
+fn write_paged(fd: Fd, data: Span<u8>) -> Result<(), Errno>
+    var off: i64 = 0
+    while off < data.len
+        let end: i64 = chunk_end(off, data.len)
+        match fd.write_all(data.slice(off, end))
+            Ok(_) => off = end
+            Err(e) => match e
+                Pipe => return Ok(())
+                _ => return Err(e)
+    Ok(())
 
-# `cmd` for `sh -c`, with git's pager defaults exported first when their
-# variables are unset: LESS=FRX and LV=-c.
-fn pager_script(cmd: StrView) -> String
-    var script: String = string_new()
-    if env_get("LESS").is_none()
-        script.push_str("export LESS=FRX; ")
-    if env_get("LV").is_none()
-        script.push_str("export LV=-c; ")
-    script.push_str(cmd)
-    script
+# The end of the chunk starting at `off` in `len` bytes: at most PAGER_CHUNK.
+fn chunk_end(off: i64, len: i64) -> i64
+    let next: i64 = off + PAGER_CHUNK
+    if next < len then next else len
 
-# Stop and reap a child this process is already failing from; why it could
-# not be stopped has no one left to tell.
-fn abandon(child: @&Child)
-    match child.kill()
-        Ok(_) => pass
-        Err(_) => pass
-    match child.wait()
+# The pager command the process environment asks for: $PAGER when set and
+# not blank, else `less` when $PATH finds it, else none.
+fn pager_setting() -> StrView
+    match env_get("PAGER")
+        Some(setting) =>
+            if setting.trim().is_empty() then NO_PAGER else setting
+        None =>
+            match find_command("less")
+                Some(_) => "less"
+                None => NO_PAGER
+
+# `env` plus LESS=FRX when it has no LESS entry, as the child's environment.
+fn pager_env(env: Span<StrView>) -> Vec<StrView>
+    var out: Vec<StrView> = vec_new<StrView>()
+    var has_less: bool = false
+    for i in 0..env.len
+        let entry: StrView = env.get(i)
+        out.push(entry)
+        if entry.starts_with("LESS=")
+            has_less = true
+    if not has_less
+        out.push(LESS_DEFAULT)
+    out
+
+# One warning naming the pager and why it will not be used.
+fn warn_failed(cmd: StrView, why: StrView)
+    var msg: String = string_new()
+    format_into(@&msg, "warning: pager '{cmd}' failed: {why}; writing to stdout")
+    eprintln(msg.as_view())
+
+fn close_fd(fd: @&Fd)
+    match fd.close()
         Ok(_) => pass
         Err(_) => pass

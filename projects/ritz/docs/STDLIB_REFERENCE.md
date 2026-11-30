@@ -4222,33 +4222,39 @@ fn echo_hi() -> Option<String>
 
 **Module**: `ritzlib.pager` (Linux)
 
-Send this process's stdout through a pager program, as git does. While a
-`Pager` lives, our stdout is the pager's stdin, so the program prints as it
-always does; dropping it closes the pipe (EOF), waits for the pager and puts
-the stdout it replaced back. `start` applies git's policy and returns an
-inactive pager when paging would do no good (stdout is not a terminal, or the
-command is empty or `cat`); `spawn` pages regardless, for a forced
-`--paginate`. The command runs through `sh -c`; `LESS=FRX` and `LV=-c` are
-exported first when those variables are unset. SIGPIPE is ignored, so a
-pager the user quits makes the next write `Err(Pipe)` instead of killing the
-process. `Errno` comes with the import.
+Send stdout through a pager program, as git does. `open` applies git's
+policy: page only when stdout is a terminal and a pager is available.
+`$PAGER` names it, split into words by POSIX shell rules; when `$PAGER` is
+unset, `less` is used if `$PATH` holds it. A command that is empty or `cat`
+declines, as git's does, and a caller's `--no-pager` simply does not open one.
+An active `Pager` owns the pager's stdin pipe: `write` sends bytes to it in
+bounded chunks, and `finish` closes the pipe, waits and returns the pager's
+exit status; dropping a `Pager` calls `finish`. When paging is declined, or
+the pager cannot start, writes go straight to stdout and a start failure
+prints one warning naming the command and the error. The child's environment
+is the caller's plus `LESS=FRX` when it has none, and SIGPIPE is ignored once
+a pager starts, so a pager the user quits makes the next write `EPIPE`, which
+`write` treats as the pager being done. `Errno` comes with the import.
 
 | Item | Signature | Description |
 |------|-----------|-------------|
-| `Pager.start` | `fn(cmd: StrView) -> Result<Pager, Errno>` | The pager for stdout, or an inactive one when paging would do nothing; `Err` from the pipe or the spawn |
-| `Pager.spawn` | `fn(cmd: StrView) -> Result<Pager, Errno>` | Start `cmd` as the pager whether or not stdout is a terminal; `Err(Inval)` for an empty command |
-| `Pager.active` | `fn(self: @Pager) -> bool` | Whether a pager was started (an inactive one changes nothing) |
+| `Pager.open` | `fn() -> Pager` | The pager for stdout by git's policy, reading `$PAGER`; inactive when paging would do nothing |
+| `Pager.open_with` | `fn(command: StrView, is_tty: bool, env: Span<StrView>) -> Pager` | The same decision with its inputs given (`is_tty` forces or disables, `env` is the child's environment); never fails |
+| `Pager.active` | `fn(self: @Pager) -> bool` | Whether a pager was started; an inactive one writes to stdout |
+| `Pager.write` | `fn(self: @&Pager, data: Span<u8>) -> Result<(), Errno>` | Send bytes in bounded chunks, or to stdout when inactive; `EPIPE` is the pager quitting, not an error |
+| `Pager.finish` | `fn(self: @&Pager) -> i32` | Close the pager's input, wait, and return its exit status (0 when none started) |
 
 ```ritz
-import ritzlib.io
 import ritzlib.pager
 import ritzlib.result
+import ritzlib.span
 import ritzlib.strview
 
-# Print `text` through a pager that starts only for a terminal.
+# Send `text` through a pager when stdout is a terminal.
 fn paged(text: StrView) -> Result<(), Errno>
-    let pager: Pager = Pager.start("less")?
-    prints(text)
+    var pager: Pager = Pager.open()
+    pager.write(span_from_strview(text))?
+    pager.finish()
     Ok(())
 ```
 
