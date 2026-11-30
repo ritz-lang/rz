@@ -1,0 +1,227 @@
+# ritzlib.process: spawn_env_files: a child whose stdin,
+# stdout and stderr are caller-supplied fds and whose memory and CPU are
+# capped before execve(2).
+#
+#   spawn_env_files(cmd, args, env, in_fd, out_fd, err_fd, @limits)
+#       -> Result<Process, Errno>   the Process has no pipes
+#   ChildLimits.with_caps(memory_bytes, cpu_seconds) / ChildLimits.none()
+#   Rlimit: Inherit | At(n)
+#
+# Each test owns its fixtures under a sandbox_path, named by pid. The
+# unbounded/capped pair proves the address-space cap took effect: the same
+# allocation succeeds with no limit and fails under 64 MiB.
+
+import ritzlib.sys
+import ritzlib.fd
+import ritzlib.fs
+import ritzlib.process
+import ritzlib.string
+import ritzlib.strview
+import ritzlib.span
+import ritzlib.option
+import ritzlib.result
+import ritzlib.errno
+import ritzlib.os.env { env_iter }
+import ritzlib.time { now_unix_ms, sleep_ms }
+import ritzlib.testlib { sandbox_path }
+
+# One child's result and the two streams it wrote.
+struct CapturedFiles
+    result: ProcessResult
+    out: String
+    err: String
+
+# A scratch path this test owns; `tag` and `part` tell several paths apart.
+fn scratch(tag: StrView, part: StrView) -> String
+    var joined: String = string_from(tag)
+    joined.push('-')
+    joined.push_str(part)
+    sandbox_path("process-files", joined.as_view())
+
+# `path` opened for reading as the child's stdin.
+fn open_in(path: @String) -> Fd
+    match fd_open(path.as_view(), O_RDONLY, 0)
+        Ok(f) => f
+        Err(_) => fd_adopt(-1)
+
+# `path` created or truncated and opened for the child to write to.
+fn open_out(path: @String) -> Fd
+    match fd_open(path.as_view(), O_WRONLY + O_CREAT + O_TRUNC, 420)
+        Ok(f) => f
+        Err(_) => fd_adopt(-1)
+
+fn close_fd(fd: @&Fd)
+    match fd.close()
+        Ok(_) => pass
+        Err(_) => pass
+
+fn remove(path: @String)
+    match unlink(path.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+
+fn read_or_empty(path: @String) -> String
+    match read_file(path.as_view())
+        Ok(text) => text
+        Err(_) => string_new()
+
+# The Process's result within `deadline_ms`, or None after killing it.
+fn wait_until(p: @&Process, deadline_ms: i64) -> Option<ProcessResult>
+    let deadline: i64 = now_unix_ms() + deadline_ms
+    loop
+        match p.try_wait()
+            Some(pr) => return Some(pr)
+            None => pass
+        if now_unix_ms() >= deadline
+            p.kill()
+            match p.wait()
+                Ok(_) => pass
+                Err(_) => pass
+            return None
+        sleep_ms(5)
+
+# Run `cmd`/`args` with the three streams on files named after `tag`, stdin
+# `stdin_text`, and `limits`. None when the spawn itself failed.
+fn run_to_files(cmd: StrView, args: [StrView], stdin_text: StrView, limits: ChildLimits, tag: StrView) -> Option<CapturedFiles>
+    let in_path: String = scratch(tag, "in")
+    let out_path: String = scratch(tag, "out")
+    let err_path: String = scratch(tag, "err")
+    match write_file(in_path.as_view(), stdin_text)
+        Ok(_) => pass
+        Err(_) => pass
+    var in_fd: Fd = open_in(@in_path)
+    var out_fd: Fd = open_out(@out_path)
+    var err_fd: Fd = open_out(@err_path)
+    let spawned: Result<Process, Errno> = spawn_env_files(cmd, args, env_iter(), in_fd.raw(), out_fd.raw(), err_fd.raw(), @limits)
+    close_fd(@&in_fd)
+    close_fd(@&out_fd)
+    close_fd(@&err_fd)
+    var q: Process
+    match spawned
+        Ok(p) => q = p
+        Err(_) =>
+            remove(@in_path)
+            remove(@out_path)
+            remove(@err_path)
+            return None
+    let outcome: Option<ProcessResult> = wait_until(@&q, 5000)
+    q.cleanup()
+    let out: String = read_or_empty(@out_path)
+    let err: String = read_or_empty(@err_path)
+    remove(@in_path)
+    remove(@out_path)
+    remove(@err_path)
+    match outcome
+        Some(pr) => Some(CapturedFiles { result: pr, out: out, err: err })
+        None => None
+
+[[test]]
+fn test_stdout_and_stderr_go_to_their_own_files() -> i32
+    let args: [2]StrView = ["-c", "echo out; echo err 1>&2"]
+    match run_to_files("/bin/sh", @args, "", ChildLimits.none(), "streams")
+        Some(t) =>
+            assert t.result.exit_code == 0, "exit"
+            assert t.out.as_view().eq("out\n"), "stdout"
+            assert t.err.as_view().eq("err\n"), "stderr"
+        None =>
+            assert false, "spawn"
+    0
+
+[[test]]
+fn test_stdin_comes_from_the_file() -> i32
+    match run_to_files("/bin/cat", span_empty<StrView>(), "passed through\n", ChildLimits.none(), "stdin")
+        Some(t) =>
+            assert t.result.exit_code == 0, "exit"
+            assert t.out.as_view().eq("passed through\n"), "stdout echoes stdin"
+        None =>
+            assert false, "spawn"
+    0
+
+[[test]]
+fn test_exit_status_is_the_child_s() -> i32
+    let args: [2]StrView = ["-c", "exit 3"]
+    match run_to_files("/bin/sh", @args, "", ChildLimits.none(), "exit")
+        Some(t) =>
+            assert t.result.exit_code == 3, "exit 3"
+            assert t.result.signaled == 0, "not signaled"
+        None =>
+            assert false, "spawn"
+    0
+
+[[test]]
+fn test_a_missing_program_is_an_error_before_the_fork() -> i32
+    let limits: ChildLimits = ChildLimits.none()
+    match spawn_env_files("/nonexistent/ritz-nope", span_empty<StrView>(), env_iter(), 0, 1, 2, @limits)
+        Ok(_) =>
+            assert false, "a missing program must not spawn"
+        Err(e) =>
+            assert e.code() == 2, "ENOENT"
+    0
+
+[[test]]
+fn test_a_closed_stream_is_bad_f() -> i32
+    let limits: ChildLimits = ChildLimits.none()
+    match spawn_env_files("/bin/true", span_empty<StrView>(), env_iter(), -1, 1, 2, @limits)
+        Ok(_) =>
+            assert false, "a closed stream must not spawn"
+        Err(e) =>
+            assert e.code() == 9, "EBADF"
+    0
+
+[[test]]
+fn test_address_space_cap_stops_a_large_allocation() -> i32
+    let args: [2]StrView = ["-c", "bytearray(200 * 1024 * 1024)"]
+    match run_to_files("python3", @args, "", ChildLimits.none(), "mem-none")
+        Some(free_run) =>
+            assert free_run.result.exit_code == 0, "unbounded allocation succeeds"
+        None =>
+            assert false, "spawn unbounded"
+    match run_to_files("python3", @args, "", ChildLimits.with_caps(64 * 1024 * 1024, 0), "mem-capped")
+        Some(capped) =>
+            assert capped.result.exit_code != 0, "the cap refuses the allocation"
+        None =>
+            assert false, "spawn capped"
+    0
+
+[[test]]
+fn test_cpu_time_cap_stops_a_busy_child() -> i32
+    let args: [2]StrView = ["-c", "while true; do :; done"]
+    match run_to_files("/bin/sh", @args, "", ChildLimits.with_caps(0, 1), "cpu")
+        Some(t) =>
+            assert t.result.exit_code != 0, "the CPU cap stops the loop"
+        None =>
+            assert false, "spawn or deadline"
+    0
+
+[[test]]
+fn test_child_limits_sets_only_what_was_asked() -> i32
+    let none: ChildLimits = ChildLimits.none()
+    match none.address_space
+        Inherit => pass
+        At(_) =>
+            assert false, "none inherits address space"
+    match none.core
+        Inherit => pass
+        At(_) =>
+            assert false, "none inherits core"
+    let capped: ChildLimits = ChildLimits.with_caps(4096, 0)
+    match capped.address_space
+        At(n) =>
+            assert n == 4096, "address space"
+        Inherit =>
+            assert false, "address space was set"
+    match capped.cpu_time
+        Inherit => pass
+        At(_) =>
+            assert false, "cpu was not set"
+    match capped.core
+        At(n) =>
+            assert n == 0, "no core dump"
+        Inherit =>
+            assert false, "core is capped"
+    0
+
+[[test]]
+fn test_setrlimit_sets_the_core_limit() -> i32
+    assert sys_setrlimit(RLIMIT_RESOURCE_CORE, 0) == 0, "lowering RLIMIT_CORE to 0"
+    0

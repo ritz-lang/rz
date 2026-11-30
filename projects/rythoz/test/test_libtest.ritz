@@ -1,0 +1,182 @@
+# rythoz: the Lib/test classifier and the run-to-run report.
+#
+# The fixtures are regrtest's own output shapes: a pass, a test failure, a
+# module whose tests all skipped, and an uncaught exception. The report test
+# round-trips through JSON and checks each change class.
+
+import ritzlib.strview { StrView }
+import ritzlib.string { String }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.fs { write_file, chmod, unlink }
+import ritzlib.testlib { sandbox_path }
+import lib.exec { limits_none }
+import lib.libtest {
+    ModuleResult, ModuleOutcome, classify, run_module, run_test_command,
+    junit_says_failed,
+}
+import lib.report {
+    results_json, BaselineEntry, parse_baseline, diff_outcomes, OutcomeChange,
+}
+
+const PASS_OUTPUT: StrView = "0:00:00 load avg: 1.0 [1/1] test_math\n0:00:00 load avg: 1.0 [1/1] test_math passed\n\n== Tests result: SUCCESS ==\n\nTotal duration: 1.0 sec\nTotal tests: run=89 skipped=3\nTotal test files: run=1/1\nResult: SUCCESS\n"
+
+const FAIL_OUTPUT: StrView = "0:00:00 load avg: 1.0 [1/1/1] test_beta\nFAIL: test_bad (test_beta.T.test_bad)\n\n0:00:00 load avg: 1.0 [1/1/1] test_beta failed (1 failure)\n\n== Tests result: FAILURE ==\n\nTotal duration: 0.1 sec\nTotal tests: run=3 failures=1 skipped=1\nTotal test files: run=1/1 failed=1\nResult: FAILURE\n"
+
+const SKIP_OUTPUT: StrView = "0:00:00 load avg: 1.0 [1/1] test_gamma\n0:00:00 load avg: 1.0 [1/1] test_gamma passed\n\nTotal tests: run=1 skipped=1\nResult: SUCCESS\n"
+
+const CRASH_OUTPUT: StrView = "test test_delta crashed -- Traceback (most recent call last):\nModuleNotFoundError: No module named 'test.test_delta'\n0:00:00 load avg: 1.0 [1/1/1] test_delta failed (uncaught exception)\n\nTotal tests: run=0\nResult: FAILURE\n"
+
+fn result_of(name: StrView, outcome: ModuleOutcome, failures: i64) -> ModuleResult
+    ModuleResult { module: String.from(name), outcome: outcome, run: 10, failures: failures, errors: 0, skipped: 0 }
+
+[[test]]
+fn test_a_passing_module_is_pass_with_its_counts() -> i32
+    let result: ModuleResult = classify("test_math", PASS_OUTPUT, 0)
+    match result.outcome
+        Pass => pass
+        _ =>
+            assert false, "a passing module"
+    assert result.run == 89, "run"
+    assert result.skipped == 3, "skipped"
+    assert result.failures == 0, "failures"
+    0
+
+[[test]]
+fn test_a_failing_module_is_fail() -> i32
+    let result: ModuleResult = classify("test_beta", FAIL_OUTPUT, 2)
+    match result.outcome
+        Fail => pass
+        _ =>
+            assert false, "a failing module"
+    assert result.failures == 1, "failures"
+    assert result.skipped == 1, "skipped"
+    0
+
+[[test]]
+fn test_a_module_whose_tests_all_skipped_is_skip() -> i32
+    let result: ModuleResult = classify("test_gamma", SKIP_OUTPUT, 0)
+    match result.outcome
+        Skip => pass
+        _ =>
+            assert false, "an all-skipped module"
+    0
+
+[[test]]
+fn test_an_uncaught_exception_is_a_crash() -> i32
+    let result: ModuleResult = classify("test_delta", CRASH_OUTPUT, 2)
+    match result.outcome
+        Crash => pass
+        _ =>
+            assert false, "a crashing module"
+    0
+
+[[test]]
+fn test_json_round_trips_and_reports_each_change() -> i32
+    var now: Vec<ModuleResult> = vec_new<ModuleResult>()
+    now.push(result_of("test_a", ModuleOutcome.Pass, 0))
+    now.push(result_of("test_b", ModuleOutcome.Fail, 1))
+
+    var previous_results: Vec<ModuleResult> = vec_new<ModuleResult>()
+    previous_results.push(result_of("test_a", ModuleOutcome.Fail, 2))
+    previous_results.push(result_of("test_b", ModuleOutcome.Pass, 0))
+    previous_results.push(result_of("test_gone", ModuleOutcome.Pass, 0))
+    let previous_json: String = results_json(@previous_results, "3.15.2", "/usr/bin/python3")
+
+    var previous: Vec<BaselineEntry> = vec_new<BaselineEntry>()
+    assert parse_baseline(previous_json.as_view(), @&previous), "the report parses back"
+    assert previous.len() == 3, "three previous modules"
+
+    let current_json: String = results_json(@now, "3.15.2", "/usr/bin/python3")
+    assert current_json.as_view().find("\"module\": \"test_a\"") < current_json.as_view().len, "module name in JSON"
+    assert current_json.as_view().find("\"outcome\": \"pass\"") < current_json.as_view().len, "outcome in JSON"
+
+    var changes: Vec<OutcomeChange> = diff_outcomes(@previous, @now)
+    assert changes.len() == 3, "a fix, a regression and a gone module"
+    var fixes: i64 = 0
+    var regressions: i64 = 0
+    var gone: i64 = 0
+    for i in 0..changes.len()
+        let change: @OutcomeChange = @*changes.get_ptr(i)
+        if change.kind.name().eq("fix")
+            fixes += 1
+        if change.kind.name().eq("regression")
+            regressions += 1
+        if change.kind.name().eq("gone")
+            gone += 1
+    assert fixes == 1, "test_a improved"
+    assert regressions == 1, "test_b got worse"
+    assert gone == 1, "test_gone did not run"
+    0
+
+# A fake `python -m test`: the last argument names the module. A module whose
+# name holds "fail" reports a failure (exit 2 and a JUnit <failure>); any
+# other reports a pass with one skipped test. Nothing here is Python, so the
+# harness's own command shape and parsing are what is under test.
+const FAKE_PYTHON: StrView = "#!/bin/sh\nlast=\"\"\nfor a in \"$@\"; do last=\"$a\"; done\nif [ \"$3\" = \"--junit-xml\" ]; then\n  case \"$last\" in\n    *fail*) printf '<testsuite><failure/></testsuite>' > \"$4\" ;;\n    *) printf '<testsuite></testsuite>' > \"$4\" ;;\n  esac\n  exit 0\nfi\ncase \"$last\" in\n  *fail*) printf '0:00:00 [1/1/1] test_fail failed (1 failure)\\nTotal tests: run=3 failures=1\\n' ; exit 2 ;;\n  *) printf '0:00:00 [1/1] test_fake passed\\nTotal tests: run=4 skipped=1\\n' ; exit 0 ;;\nesac\n"
+
+fn fake_python() -> String
+    let path: String = sandbox_path("libtest", "fake-python")
+    match write_file(path.as_view(), FAKE_PYTHON)
+        Ok(_) => pass
+        Err(_) => pass
+    match chmod(path.as_view(), 493)
+        Ok(_) => pass
+        Err(_) => pass
+    path
+
+[[test]]
+fn test_run_module_classifies_the_command_it_ran() -> i32
+    let fake: String = fake_python()
+    match run_module(fake.as_view(), None, "test_fake", 5000, limits_none())
+        Ok(result) =>
+            match result.outcome
+                Pass => pass
+                _ =>
+                    assert false, "the fake reports a pass"
+            assert result.run == 4, "run"
+            assert result.skipped == 1, "skipped"
+        Err(_) =>
+            assert false, "the fake runs"
+    match run_module(fake.as_view(), None, "test_fail", 5000, limits_none())
+        Ok(result) =>
+            match result.outcome
+                Fail => pass
+                _ =>
+                    assert false, "the fake reports a failure"
+        Err(_) =>
+            assert false, "the fake runs"
+    0
+
+[[test]]
+fn test_junit_report_is_the_second_opinion() -> i32
+    let fake: String = fake_python()
+    let xml: String = sandbox_path("libtest", "report.xml")
+    match junit_says_failed(fake.as_view(), None, "test_fail", xml.as_view(), 5000, limits_none())
+        Ok(reported) =>
+            match reported
+                Some(failed) =>
+                    assert failed, "the JUnit report says failure"
+                None =>
+                    assert false, "the fake did not time out"
+        Err(_) =>
+            assert false, "the fake runs"
+    match unlink(xml.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    0
+
+[[test]]
+fn test_run_test_command_returns_the_raw_run() -> i32
+    let fake: String = fake_python()
+    let extra: [1]StrView = ["test_fake"]
+    match run_test_command(fake.as_view(), None, @extra, 5000, limits_none())
+        Ok(result) =>
+            match result.status
+                Exited(code) =>
+                    assert code == 0, "the fake exits 0"
+                _ =>
+                    assert false, "the fake completes"
+            assert result.stdout.as_view().find("test_fake passed") < result.stdout.as_view().len, "the fake's output"
+        Err(_) =>
+            assert false, "the fake runs"
+    0

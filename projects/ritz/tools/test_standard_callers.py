@@ -73,6 +73,10 @@ PINS = {
     # (nanosleep; exempt only for its free-fn name) in 10_sleep and 40_watch,
     # process.exec (execve; owns the argv block) in 35_nohup.
     "ritz": 806,
+    # rythoz: ritzlib.process.spawn_env_files x1, lib/exec.ritz. The function
+    # is exempt for the argv/envp block it owns and was newly added by #5221,
+    # so its first caller counts here; named per the policy above.
+    "rythoz": 1,
     "ritz-lsp": 0,
     # ritzunit: ritzlib.process.spawn_env_stdin x1 in difftest.ritz. The
     # function is exempt for the envp block it owns and was newly added by
@@ -118,6 +122,9 @@ PINS = {
 # subject.
 RITZLIB_TESTS = RITZ_ROOT / "ritzlib" / "tests"
 RITZLIB_TEST_PINS = {
+    # #5221: spawn_env_files x3 and sys_setrlimit x1 test the new raw
+    # boundary itself: caller-supplied stdio and RLIMIT_AS/RLIMIT_CPU.
+    "test_process_files.ritz": 4,
     # ritzlib.memory: malloc/free/realloc/calloc, memcpy/memmove/memset/
     # memcmp, the allocator's own API, each tested directly.
     "test_memory.ritz": 116,

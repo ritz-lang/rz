@@ -1,0 +1,196 @@
+# rythoz: run a program to a deadline, capturing its streams.
+#
+# The differential and Lib/test lanes both compare a program's stdout, stderr
+# and exit status, so both run it through here: streams on scratch files (no
+# pipe to drain), and a memory/CPU cap plus a wall-clock deadline so a test
+# under construction can hang or eat the box without hanging the harness.
+
+import ritzlib.sys
+import ritzlib.fd { Fd, fd_open }
+import ritzlib.fs { temp_dir, path_join, read_file, write_file, remove_dir_all, mkdir }
+import ritzlib.process { Process, ProcessResult, spawn_env_files, ChildLimits, process_id }
+import ritzlib.string { String, string_from_i64 }
+import ritzlib.strview { StrView }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.errno { Errno }
+import ritzlib.os.env { env_iter }
+import ritzlib.time { now_unix_ms, sleep_ms }
+
+const DIR_MODE: i32 = 493    # 0755
+const FILE_MODE: i32 = 420   # 0644
+
+# A child's resource caps. 0 leaves that limit at the parent's: memory_bytes
+# is RLIMIT_AS, cpu_seconds is RLIMIT_CPU.
+pub struct Limits
+    memory_bytes: i64
+    cpu_seconds: i64
+
+# No caps beyond what the parent already has (and no core dump).
+pub fn limits_none() -> Limits
+    Limits { memory_bytes: 0, cpu_seconds: 0 }
+
+# How a bounded run ended.
+pub enum ExecStatus
+    Exited(i32)
+    Signaled(i32)
+    TimedOut
+
+impl ExecStatus
+    # The status as a report line: "exit 3", "signal 9" or "timeout".
+    pub fn name(self: @ExecStatus) -> String
+        match self
+            Exited(code) =>
+                var text: String = String.from("exit ")
+                let digits: String = string_from_i64(code as i64)
+                text.push_string(@digits)
+                text
+            Signaled(sig) =>
+                var text: String = String.from("signal ")
+                let digits: String = string_from_i64(sig as i64)
+                text.push_string(@digits)
+                text
+            TimedOut => String.from("timeout")
+
+# What a bounded run saw: the status and the two streams as the child wrote
+# them. The strings are owned.
+pub struct ExecResult
+    status: ExecStatus
+    stdout: String
+    stderr: String
+
+# Why a bounded run could not be made. NotFound is a program that is not on
+# PATH; Spawn is a failed fork/exec; Io is a scratch file that could not be
+# made or read back.
+pub enum ExecError
+    NotFound
+    Spawn(Errno)
+    Io(Errno)
+
+impl ExecError
+    # A short label for a report, without the errno detail.
+    pub fn name(self: @ExecError) -> StrView
+        match self
+            NotFound => "not found"
+            Spawn(_) => "spawn failed"
+            Io(_) => "scratch I/O failed"
+
+# The scratch directory one call owns. A runner is one process at a time, so
+# the pid is enough to keep concurrent runners apart.
+fn scratch_base() -> String
+    let dir: StrView = match temp_dir()
+        Ok(d) => d
+        Err(_) => "/tmp"
+    var base: String = String.from(dir)
+    base.push_str("/rythoz-run-")
+    let pid: String = string_from_i64(process_id() as i64)
+    base.push_string(@pid)
+    base
+
+fn discard_scratch(base: @String)
+    match remove_dir_all(base.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+
+# `path` opened with `flags`; Err carries the errno.
+fn open_stream(path: @String, flags: i32) -> Result<Fd, Errno>
+    fd_open(path.as_view(), flags, FILE_MODE)
+
+# The child's result within `timeout_ms`; at the deadline it is killed.
+struct WaitOutcome
+    result: ProcessResult
+    timed_out: bool
+
+fn wait_bounded(p: @&Process, timeout_ms: i64) -> WaitOutcome
+    let deadline: i64 = now_unix_ms() + timeout_ms
+    loop
+        match p.try_wait()
+            Some(pr) => return WaitOutcome { result: pr, timed_out: false }
+            None => pass
+        if now_unix_ms() >= deadline
+            p.kill()
+            match p.wait()
+                Ok(pr) => return WaitOutcome { result: pr, timed_out: true }
+                Err(_) => pass
+            var lost: ProcessResult
+            return WaitOutcome { result: lost, timed_out: true }
+        sleep_ms(2)
+
+# Run `program` with `args` (argv[1..]), `stdin_text` as its whole stdin,
+# killed after `timeout_ms`, capped by `limits`. The scratch tree is removed
+# before returning, on every path.
+pub fn exec_bounded(
+    program: StrView,
+    args: [StrView],
+    stdin_text: StrView,
+    timeout_ms: i64,
+    limits: Limits,
+) -> Result<ExecResult, ExecError>
+    exec_bounded_env(program, args, env_iter(), stdin_text, timeout_ms, limits)
+
+# exec_bounded with the child's environment exactly `env` ("KEY=VALUE" views)
+# instead of ours.
+pub fn exec_bounded_env(
+    program: StrView,
+    args: [StrView],
+    env: [StrView],
+    stdin_text: StrView,
+    timeout_ms: i64,
+    limits: Limits,
+) -> Result<ExecResult, ExecError>
+    let base: String = scratch_base()
+    match mkdir(base.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(e) => match e
+            Exist => pass
+            _ => return Err(ExecError.Io(e))
+    defer discard_scratch(@base)
+    let in_path: String = path_join(base.as_view(), "in")
+    let out_path: String = path_join(base.as_view(), "out")
+    let err_path: String = path_join(base.as_view(), "err")
+
+    match write_file(in_path.as_view(), stdin_text)
+        Ok(_) => pass
+        Err(e) => return Err(ExecError.Io(e))
+    var in_fd: Fd = match open_stream(@in_path, O_RDONLY)
+        Ok(f) => f
+        Err(e) => return Err(ExecError.Io(e))
+    defer in_fd.close()
+    var out_fd: Fd = match open_stream(@out_path, O_WRONLY + O_CREAT + O_TRUNC)
+        Ok(f) => f
+        Err(e) => return Err(ExecError.Io(e))
+    defer out_fd.close()
+    var err_fd: Fd = match open_stream(@err_path, O_WRONLY + O_CREAT + O_TRUNC)
+        Ok(f) => f
+        Err(e) => return Err(ExecError.Io(e))
+    defer err_fd.close()
+
+    let wall: i64 = if timeout_ms > 0 then timeout_ms else 1
+    let cpu_seconds: i64 = if limits.cpu_seconds > 0 then limits.cpu_seconds else wall / 1000 + 1
+    let caps: ChildLimits = ChildLimits.with_caps(limits.memory_bytes, cpu_seconds)
+    let spawned: Result<Process, Errno> = spawn_env_files(
+        program, args, env, in_fd.raw(), out_fd.raw(), err_fd.raw(), @caps,
+    )
+    var child: Process
+    match spawned
+        Ok(p) => child = p
+        Err(e) => match e
+            NoEnt => return Err(ExecError.NotFound)
+            _ => return Err(ExecError.Spawn(e))
+
+    let outcome: WaitOutcome = wait_bounded(@&child, wall)
+    child.cleanup()
+
+    let out: String = match read_file(out_path.as_view())
+        Ok(text) => text
+        Err(e) => return Err(ExecError.Io(e))
+    let err: String = match read_file(err_path.as_view())
+        Ok(text) => text
+        Err(e) => return Err(ExecError.Io(e))
+
+    var status: ExecStatus = ExecStatus.Exited(outcome.result.exit_code)
+    if outcome.result.signaled != 0
+        status = ExecStatus.Signaled(outcome.result.signal)
+    if outcome.timed_out
+        status = ExecStatus.TimedOut
+    Ok(ExecResult { status: status, stdout: out, stderr: err })

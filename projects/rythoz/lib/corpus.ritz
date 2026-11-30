@@ -1,0 +1,134 @@
+# rythoz: the differential corpus - programs every run compares with CPython.
+#
+# A program listed in `test/diff/known-failures.toml` is expected to differ,
+# and its entry names the AGAST ticket that owns the gap. The list is
+# a ratchet: a known failure that starts matching is an unexpected pass and
+# fails the run, so it cannot hide a fix that landed.
+
+import ritzlib.fs { list_dir, path_join }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.sort { sort_by }
+import ritzlib.cmp { Ordering }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.errno { Errno }
+import ritzlib.toml { toml_parse, TomlDocument, TomlValue }
+import lib.diff { Comparison }
+
+# One program the corpus expects to differ, and the ticket that owns it.
+pub struct KnownFailure
+    program: String
+    agast: i64
+    reason: String
+
+# Why the known-failures list could not be read.
+pub enum CorpusError
+    Malformed
+    MissingField
+
+# A program in the corpus directory: its file name and full path.
+pub struct CorpusProgram
+    name: String
+    path: String
+
+# What a corpus program's run is worth.
+pub enum CorpusVerdict
+    Pass
+    Fail
+    ExpectedFail
+    UnexpectedPass
+
+impl CorpusVerdict
+    # True when this verdict fails the run.
+    pub fn is_failure(self: @CorpusVerdict) -> bool
+        match self
+            Fail => true
+            UnexpectedPass => true
+            _ => false
+
+impl CorpusVerdict
+    # The verdict's word in the report.
+    pub fn name(self: @CorpusVerdict) -> StrView
+        match self
+            Pass => "pass"
+            Fail => "fail"
+            ExpectedFail => "xfail"
+            UnexpectedPass => "xpass"
+
+# A field of a TOML table entry as text, borrowed from `item`.
+fn text_field(item: @TomlValue, key: StrView) -> Option<StrView>
+    match item.get_field(key)
+        Some(v) => v.get_string()
+        None => None
+
+fn int_field(item: @TomlValue, key: StrView) -> Option<i64>
+    match item.get_field(key)
+        Some(v) => v.get_integer()
+        None => None
+
+# Parse a known-failures document: a top-level `[[entry]]` array, each entry
+# naming `program`, `agast` and `reason`.
+pub fn parse_known_failures(text: StrView) -> Result<Vec<KnownFailure>, CorpusError>
+    let doc: TomlDocument = match toml_parse(text)
+        Ok(d) => d
+        Err(_) => return Err(CorpusError.Malformed)
+    var out: Vec<KnownFailure> = vec_new<KnownFailure>()
+    let entries: @TomlValue = match doc.get("entry")
+        Some(v) => v
+        None => return Err(CorpusError.Malformed)
+    let items = entries.items()
+    for i in 0..items.len
+        let item: @TomlValue = @*items.get_ptr(i)
+        let program: StrView = match text_field(item, "program")
+            Some(s) => s
+            None => return Err(CorpusError.MissingField)
+        let agast: i64 = match int_field(item, "agast")
+            Some(n) => n
+            None => return Err(CorpusError.MissingField)
+        let reason: StrView = match text_field(item, "reason")
+            Some(s) => s
+            None => return Err(CorpusError.MissingField)
+        out.push(KnownFailure { program: string_from(program), agast: agast, reason: string_from(reason) })
+    Ok(out)
+
+# The entry for `program`, if the list excuses it.
+pub fn find_known(list: @Vec<KnownFailure>, program: StrView) -> Option<@KnownFailure>
+    let items: Span<KnownFailure> = span_from_vec<KnownFailure>(list)
+    for i in 0..items.len
+        let entry: @KnownFailure = @*items.get_ptr(i)
+        if entry.program.as_view().eq(program)
+            return Some(entry)
+    None
+
+# A sort context with nothing in it: program names sort by their bytes.
+struct NameOrder
+
+fn compare_names(ctx: @NameOrder, a: @StrView, b: @StrView) -> Ordering
+    (*a).cmp(*b)
+
+# The `.py` programs in `dir`, sorted by name for a stable report.
+pub fn list_programs(dir: StrView) -> Result<Vec<CorpusProgram>, Errno>
+    var names: Vec<String> = list_dir(dir)?
+    var views: Vec<StrView> = vec_new<StrView>()
+    for i in 0..names.len()
+        let name: @String = @*names.get_ptr(i)
+        if name.as_view().ends_with(".py")
+            views.push(name.as_view())
+    var order: NameOrder = NameOrder {}
+    sort_by<StrView, NameOrder>(@&views, @&order, compare_names)
+    var out: Vec<CorpusProgram> = vec_new<CorpusProgram>()
+    for i in 0..views.len()
+        let name: StrView = views.get(i)
+        out.push(CorpusProgram { name: String.from(name), path: path_join(dir, name) })
+    Ok(out)
+
+# The verdict for a program whose comparison is `comparison`: a known
+# failure that differs is expected; one that matches is an unexpected pass.
+pub fn corpus_verdict(known: Option<@KnownFailure>, comparison: @Comparison) -> CorpusVerdict
+    let matched: bool = comparison.matches()
+    match known
+        Some(_) => if matched then CorpusVerdict.UnexpectedPass else CorpusVerdict.ExpectedFail
+        None => if matched then CorpusVerdict.Pass else CorpusVerdict.Fail

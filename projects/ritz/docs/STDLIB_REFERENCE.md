@@ -3930,7 +3930,16 @@ struct ProcessResult
 | `spawn_env_merged` | `fn(cmd: StrView, args: Span<StrView>, env: Span<StrView>, stdin_fd: i32) -> Result<Process, Errno>` | `spawn_env`, but the child reads stdin from `stdin_fd` (dup'd; the caller still closes it; negative is `Err(BadF)`) and its stderr goes down the stdout pipe (`2>&1`), so `read_stdout_all` gets both in order. The `Process` has no stdin or stderr pipe. For test harnesses: `ritzlib.testlib`'s `exec_capture` (a binary's merged output) and `capture(body: fn() -> i32)` (a function's stdout and stderr, apart, from a forked child) |
 | `spawn_env_stdin` | `fn(cmd: StrView, args: Span<StrView>, env: Span<StrView>, stdin_fd: i32) -> Result<Process, Errno>` | `spawn_env`, but the child reads stdin from `stdin_fd` (dup'd; the caller still closes it; negative is `Err(BadF)`) and keeps stdout and stderr on their separate pipes. For a harness comparing two programs' two outputs, where merging them would hide which differed. Use a regular file for `stdin_fd` (see `spawn_env_merged`) |
 | `spawn_env_inherit` | `fn(cmd: StrView, args: Span<StrView>, env: Span<StrView>) -> Result<Process, Errno>` | `spawn_env`, but the child's stdin, stdout and stderr are inherited from this process instead of going to pipes; the `Process` has `pid` set and every fd `-1`, so there is nothing to read or write, only `wait`/`cleanup`. For a caller that pointed its own fd 0/1/2 at the files the child should use: the child writes there directly, in its own order, with no drain loop and no pipe buffer to fill |
+| `spawn_env_files` | `fn(cmd: StrView, args: Span<StrView>, env: Span<StrView>, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, limits: @ChildLimits) -> Result<Process, Errno>` | `spawn_env`, but the child's fds 0-2 are the three caller-supplied fds (each `>= 0`, dup'd then closed; a negative one is `Err(BadF)`) and `limits` is applied before execve(2). The `Process` has no pipes; use `try_wait`/`wait`/`kill`. A harness points the three streams at scratch files, caps memory and CPU, and kills at its own deadline |
 | `spawn_fn` | `fn(body: fn() -> i32) -> Result<Process, Errno>` | Fork, and run `body` in the child with stdin, stdout and stderr on pipes; the child exits with `body`'s value. The `Process` is used as `spawn`'s is (`close_stdin`, `read_stdout_all` / `read_stderr_all`, `wait`, `cleanup`). `ritzlib.testlib`'s `capture` is built on it |
+
+**Child limits** (`spawn_env_files`'s `@ChildLimits`; a field is an `Rlimit`,
+`Inherit` or `At(n)`):
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `ChildLimits.none()` | `fn() -> ChildLimits` | Inherit every limit from the parent |
+| `ChildLimits.with_caps(memory_bytes, cpu_seconds)` | `fn(memory_bytes: i64, cpu_seconds: i64) -> ChildLimits` | Cap the child's `RLIMIT_AS` and `RLIMIT_CPU` (a non-positive cap inherits that limit) and set `RLIMIT_CORE` to 0 |
 
 A spawned child starts with an empty signal mask, whatever this process has
 blocked (for a signalfd, say): the mask would otherwise survive execve(2)
