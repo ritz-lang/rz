@@ -1,0 +1,431 @@
+# ritzlib/fs/walk.ritz - sorted recursive directory walk
+#
+# `Walk.new(root)` yields every descendant of `root` depth first, each as a
+# `Result<WalkEntry, WalkError>`. Entries are sorted within each directory by
+# byte order (so a listing is reproducible), symlinks are reported as
+# themselves and never entered unless asked, and an unreadable directory is a
+# single error entry after which the walk continues.
+#
+#     var walk = Walk.new("src").max_depth(4)
+#     loop
+#         match walk.next()
+#             Some(r) =>
+#                 match r
+#                     Ok(e) => print("{e.rel_path.as_view()}\n")
+#                     Err(err) => eprintln("{err.describe().as_view()}\n")
+#             None => break
+#
+# There is no recursion on the call stack: the directories still to be read
+# sit in an explicit stack, and each directory's names are read in one pass
+# (they must be, to sort them) so no directory descriptor stays open across a
+# yield. MAX_WALK_DEPTH bounds the stack, so a hostile tree cannot exhaust
+# memory; a caller's smaller max_depth bounds it further. Followed symlinks
+# are checked against the (dev, ino) of the directories already on that stack,
+# so a loop is reported instead of walked forever.
+#
+# Import ritzlib.fs for the FileType's meaning: kinds come from lstat, so a
+# symlink is Link even when it is followed.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.errno { Errno }
+import ritzlib.fs
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sort { sort_by }
+import ritzlib.string { String, string_new, string_from }
+import ritzlib.strview { StrView }
+
+# The deepest entry any walk yields, and the most directories it can hold on
+# its stack. A tree deeper than this is cut off, not exhausted.
+pub const MAX_WALK_DEPTH: i64 = 64
+
+# What lstat reports an entry is. `Link` is the link itself, never its target.
+pub enum FileType
+    File
+    Dir
+    Link
+    Other
+
+# One entry the walk yielded. `path` is the root as written joined with the
+# path below it ("src/main.ritz"); `rel_path` is that path below the root
+# ("main.ritz"). Depth 1 is a direct child of the root. The walk owns both
+# Strings; the caller keeps them.
+pub struct WalkEntry
+    path: String
+    rel_path: String
+    depth: i64
+    kind: FileType
+
+# Why the walk could not yield an entry. Each owns the path it names, so the
+# error is valid after the walk moves on.
+pub enum WalkError
+    # A directory whose names cannot be read.
+    Unreadable
+        path: String
+        err: Errno
+    # A followed link back into its own ancestry.
+    Loop
+        path: String
+    # An entry that vanished between being listed and being statted. A race,
+    # so no test reaches it.
+    Lstat
+        path: String
+        err: Errno
+
+impl WalkError
+    # One line for the user, ending without a newline. Consumes the error.
+    pub fn describe(self: WalkError) -> String
+        var out: String = string_new()
+        match self
+            Unreadable { path, err } =>
+                out.push_str("cannot read directory `")
+                out.push_str(path.as_view())
+                out.push_str("`: ")
+                out.push_str(err.message())
+            Loop { path } =>
+                out.push_str("symlink loop back into `")
+                out.push_str(path.as_view())
+                out.push('`')
+            Lstat { path, err } =>
+                out.push_str("cannot stat `")
+                out.push_str(path.as_view())
+                out.push_str("`: ")
+                out.push_str(err.message())
+        out
+
+# A name inside a directory's `storage`, at `offset`, `len` bytes long. Plain
+# data, so the sort copies it and the frame owns the bytes separately.
+struct NameRef
+    offset: i64
+    len: i64
+
+# The text a sort comparison reads: the frame's concatenated names.
+struct NameStore
+    text: StrView
+
+# A directory found but not yet entered. The consumer may prune it first, so
+# opening waits until the next next().
+struct PendingDir
+    dir_path: String
+    rel_path: String
+    depth: i64
+    dev: i64
+    ino: i64
+
+# The identity of a directory on the current path, for loop detection.
+struct DirId
+    dev: i64
+    ino: i64
+
+# A directory being walked: whose it is, how deep, and its names in the order
+# they will be yielded.
+struct WalkFrame
+    dir_path: String
+    rel_path: String
+    depth: i64
+    storage: String      # every name, concatenated
+    names: Vec<NameRef>  # offsets into storage, in yield order
+    next: i64            # the next name to yield
+
+# A root being walked. Build it with Walk.new, adjust with the builder
+# methods, then call next() until it answers None.
+pub struct Walk
+    root: String
+    root_dev: i64
+    stack: Vec<WalkFrame>
+    ancestors: Vec<DirId>       # one per stack frame, same order
+    pending: PendingDir
+    has_pending: bool
+    prune: bool
+    started: bool
+    follow_links: bool
+    sort_entries: bool
+    depth_limit: i64
+    stay_on_device: bool
+
+impl Walk
+    # Walk every descendant of `root`. The root itself is not yielded. The
+    # root is not opened until the first next(), so a missing root is an
+    # Unreadable entry there rather than a failed constructor.
+    pub fn new(root: StrView) -> Walk
+        Walk {
+            root: string_from(root),
+            root_dev: -1,
+            stack: vec_new<WalkFrame>(),
+            ancestors: vec_new<DirId>(),
+            pending: empty_pending(),
+            has_pending: false,
+            prune: false,
+            started: false,
+            follow_links: false,
+            sort_entries: true,
+            depth_limit: MAX_WALK_DEPTH,
+            stay_on_device: false,
+        }
+
+    # Enter directory symlinks (and report a loop instead of following one
+    # back into its ancestry). Off by default: a link is yielded as Link.
+    pub fn follow_symlinks(self: Walk, on: bool) -> Walk
+        var w: Walk = self
+        w.follow_links = on
+        w
+
+    # Yield nothing deeper than `n` (a direct child is depth 1). Clamped to
+    # 0..MAX_WALK_DEPTH.
+    pub fn max_depth(self: Walk, n: i64) -> Walk
+        var w: Walk = self
+        w.depth_limit = clamp_depth(n)
+        w
+
+    # Sort each directory's names by byte order. On by default, so the order
+    # is the same on every machine and filesystem.
+    pub fn sorted(self: Walk, on: bool) -> Walk
+        var w: Walk = self
+        w.sort_entries = on
+        w
+
+    # Do not enter a directory on a different device from the root (as
+    # find -xdev). Off by default.
+    pub fn same_device(self: Walk, on: bool) -> Walk
+        var w: Walk = self
+        w.stay_on_device = on
+        w
+
+    # The next entry, a WalkError, or None when the root is exhausted. A
+    # directory comes out before its children and before its next sibling
+    # (depth-first pre-order).
+    pub fn next(self: @&Walk) -> Option<Result<WalkEntry, WalkError>>
+        if not self.started
+            self.started = true
+            match self.open_root()
+                Ok(_) => pass
+                Err(e) => return Some(Err(e))
+
+        # After a directory was yielded, enter it now unless the consumer
+        # pruned it. An unreadable one is one error entry, then the walk
+        # continues with the directory's siblings.
+        if self.has_pending
+            self.has_pending = false
+            let descend: bool = not self.prune
+            self.prune = false
+            if descend
+                var opened: Result<WalkFrame, Errno> = read_dir_frame(
+                    self.pending.dir_path.as_view(),
+                    self.pending.rel_path.as_view(),
+                    self.pending.depth,
+                    self.sort_entries)
+                match opened
+                    Ok(frame) =>
+                        let dev: i64 = self.pending.dev
+                        let ino: i64 = self.pending.ino
+                        self.pending = empty_pending()
+                        self.stack.push(frame)
+                        self.ancestors.push(DirId { dev: dev, ino: ino })
+                    Err(e) =>
+                        let path: String = string_from(self.pending.dir_path.as_view())
+                        self.pending = empty_pending()
+                        return Some(Err(WalkError.Unreadable { path: path, err: e }))
+            else
+                self.pending = empty_pending()
+
+        loop
+            if self.stack.is_empty()
+                return None
+            var frame: WalkFrame = self.stack.pop()
+            if frame.next >= frame.names.len()
+                # This directory is done: drop its frame and its ancestry.
+                self.ancestors.pop()
+                continue
+
+            let idx: i64 = frame.next
+            frame.next = idx + 1
+            let name: StrView = frame.name_at(idx)
+            let joined: String = path_join(frame.dir_path.as_view(), name)
+            let rel: String = rel_join(frame.rel_path.as_view(), name)
+            let depth: i64 = frame.depth + 1
+            self.stack.push(frame)
+
+            var mode: i32 = 0
+            var dev: i64 = -1
+            var ino: i64 = -1
+            match lstat(joined.as_view())
+                Ok(found) =>
+                    mode = found.st_mode
+                    dev = found.st_dev
+                    ino = found.st_ino
+                Err(e) => return Some(Err(WalkError.Lstat { path: joined, err: e }))
+
+            let kind: FileType = file_type_of(mode)
+            let target: Option<DirId> = self.descend_target(kind, depth, joined.as_view(), dev, ino)
+            match target
+                Some(id) =>
+                    # A followed link back into a directory on this path is
+                    # reported, not entered.
+                    if self.follow_links and self.is_ancestor(id.dev, id.ino)
+                        return Some(Err(WalkError.Loop { path: joined }))
+                    self.pending.dir_path = string_from(joined.as_view())
+                    self.pending.rel_path = string_from(rel.as_view())
+                    self.pending.depth = depth
+                    self.pending.dev = id.dev
+                    self.pending.ino = id.ino
+                    self.has_pending = true
+                None => pass
+            return Some(Ok(WalkEntry { path: joined, rel_path: rel, depth: depth, kind: kind }))
+
+    # Do not enter the directory the last next() yielded. Returns false when
+    # that entry was not a directory (there is nothing to prune).
+    pub fn skip_current_dir(self: @&Walk) -> bool
+        if not self.has_pending
+            return false
+        self.prune = true
+        true
+
+    # Open the root and stack it. The root is its own first ancestor.
+    fn open_root(self: @&Walk) -> Result<(), WalkError>
+        var dev: i64 = -1
+        var ino: i64 = -1
+        match stat(self.root.as_view())
+            Ok(st) =>
+                dev = st.st_dev
+                ino = st.st_ino
+                self.root_dev = st.st_dev
+            Err(_) => self.root_dev = -1
+        match read_dir_frame(self.root.as_view(), "", 0, self.sort_entries)
+            Ok(frame) =>
+                self.stack.push(frame)
+                self.ancestors.push(DirId { dev: dev, ino: ino })
+            Err(e) =>
+                return Err(WalkError.Unreadable { path: string_from(self.root.as_view()), err: e })
+        Ok(())
+
+    # Whether `(dev, ino)` is a directory already on the current path.
+    fn is_ancestor(self: @&Walk, dev: i64, ino: i64) -> bool
+        for i in 0..self.ancestors.len()
+            let d: DirId = self.ancestors.get(i)
+            if d.dev == dev and d.ino == ino
+                return true
+        false
+
+    # Whether a directory on `dev` may be entered.
+    fn device_ok(self: @&Walk, dev: i64) -> bool
+        if not self.stay_on_device
+            return true
+        if self.root_dev < 0
+            return true
+        dev == self.root_dev
+
+    # The directory to enter for an entry of `kind` at `depth`, or None when it
+    # must not be entered: too deep, on another device, or (a link) not
+    # followed or not a directory. `dev`/`ino` are lstat's; a followed link's
+    # target supplies the directory's own.
+    fn descend_target(
+        self: @&Walk,
+        kind: FileType,
+        depth: i64,
+        path: StrView,
+        dev: i64,
+        ino: i64
+    ) -> Option<DirId>
+        if depth >= self.depth_limit
+            return None
+        match kind
+            FileType.Dir =>
+                if self.device_ok(dev)
+                    return Some(DirId { dev: dev, ino: ino })
+                None
+            FileType.Link =>
+                if not self.follow_links
+                    return None
+                match stat(path)
+                    Ok(target) =>
+                        if mode_is_dir(target.st_mode) and self.device_ok(target.st_dev)
+                            return Some(DirId { dev: target.st_dev, ino: target.st_ino })
+                        None
+                    # A dangling link has no directory to enter; the caller
+                    # still yields it as Link.
+                    Err(_) => None
+            _ => None
+
+impl WalkFrame
+    # The `i`th name, a view into the frame's storage.
+    fn name_at(self: @&WalkFrame, i: i64) -> StrView
+        let r: NameRef = self.names.get(i)
+        self.storage.as_view().skip(r.offset).take(r.len)
+
+# Read a directory's names into a frame. The descriptor is closed before
+# returning: the names are copied, so nothing borrows the getdents buffer
+# across a yield.
+fn read_dir_frame(
+    dir_path: StrView,
+    rel_path: StrView,
+    depth: i64,
+    sort_entries: bool
+) -> Result<WalkFrame, Errno>
+    var dir: DirIter = dir_open(dir_path)?
+    var storage: String = string_new()
+    var names: Vec<NameRef> = vec_new<NameRef>()
+    loop
+        match dir.next_entry()
+            Some(e) =>
+                if not e.name.eq(".") and not e.name.eq("..")
+                    add_name(@&storage, @&names, e.name)?
+            None => break
+    dir.close()
+    if sort_entries and names.len() > 1
+        var store: NameStore = NameStore { text: storage.as_view() }
+        sort_by<NameRef, NameStore>(@&names, @&store, cmp_name_refs)
+    Ok(WalkFrame {
+        dir_path: string_from(dir_path),
+        rel_path: string_from(rel_path),
+        depth: depth,
+        storage: storage,
+        names: names,
+        next: 0,
+    })
+
+# Append `name` to a frame's storage and record where it landed.
+fn add_name(storage: @&String, names: @&Vec<NameRef>, name: StrView) -> Result<(), Errno>
+    let offset: i64 = storage.len()
+    if not storage.push_str(name)
+        return Err(Errno.NoMem)
+    if not names.push(NameRef { offset: offset, len: name.len })
+        return Err(Errno.NoMem)
+    Ok(())
+
+fn cmp_name_refs(store: @&NameStore, a: @NameRef, b: @NameRef) -> Ordering
+    let x: StrView = store.text.skip(a.offset).take(a.len)
+    let y: StrView = store.text.skip(b.offset).take(b.len)
+    x.cmp(y)
+
+# `rel` and `name` joined, with no leading separator at the root ("" + "a" is
+# "a", not "/a").
+fn rel_join(rel: StrView, name: StrView) -> String
+    if rel.is_empty()
+        return string_from(name)
+    path_join(rel, name)
+
+fn file_type_of(mode: i32) -> FileType
+    if mode_is_dir(mode)
+        return FileType.Dir
+    if mode_is_file(mode)
+        return FileType.File
+    if mode_is_link(mode)
+        return FileType.Link
+    FileType.Other
+
+fn clamp_depth(n: i64) -> i64
+    if n < 0
+        return 0
+    if n > MAX_WALK_DEPTH
+        return MAX_WALK_DEPTH
+    n
+
+fn empty_pending() -> PendingDir
+    PendingDir {
+        dir_path: string_new(),
+        rel_path: string_new(),
+        depth: 0,
+        dev: 0,
+        ino: 0,
+    }

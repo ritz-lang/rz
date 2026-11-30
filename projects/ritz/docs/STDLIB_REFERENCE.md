@@ -101,6 +101,7 @@ itself.
 6. [I/O Operations](#io-operations)
    - [io](#io) - Console I/O
    - [fs](#fs) - Filesystem operations
+   - [fs.walk](#fswalk) - Recursive, sorted directory walk
    - [fd](#fd) - Owned file descriptors, pipes
    - [iovec](#iovec) - Vectored I/O for scatter/gather writes
 7. [Networking](#networking)
@@ -2689,6 +2690,67 @@ fn in_dir(dir: StrView) -> i32
                 Ok(_) => 0
                 Err(e) => e.code()
         Err(e) => e.code()
+```
+
+---
+
+### fs.walk
+
+**Module**: `ritzlib.fs.walk`
+
+A recursive, sorted directory walk. `Walk.new(root)` yields every descendant of
+`root` depth first, each as `Result<WalkEntry, WalkError>`; the root itself is
+not yielded. Entries within a directory are byte-order sorted by default, so a
+listing does not depend on the filesystem's order. A symlink is reported as
+`Link` and not entered unless `follow_symlinks(true)`; a followed link back into
+a directory on the current path is reported as `Loop` and never entered, so the
+walk terminates. An unreadable directory is one `Unreadable` error after which
+the walk continues with its siblings. `MAX_WALK_DEPTH` (64) caps the explicit
+stack so a hostile deep tree cannot exhaust memory; the walk is iterative, so
+depth does not grow the call stack.
+
+**Builder options** (each consumes and returns the walk):
+
+| Method | Effect |
+|--------|--------|
+| `follow_symlinks(on: bool)` | Enter directory symlinks; a loop is reported, not followed (default off) |
+| `max_depth(n: i64)` | Yield nothing deeper than `n` (clamped to `0..MAX_WALK_DEPTH`; default `MAX_WALK_DEPTH`) |
+| `sorted(on: bool)` | Sort each directory's names by byte order (default on) |
+| `same_device(on: bool)` | Do not enter a directory on another device (default off) |
+
+**Iteration**: `walk.next() -> Option<Result<WalkEntry, WalkError>>`.
+`walk.skip_current_dir() -> bool` keeps the walk out of the directory the last
+`next()` yielded (false when that entry was not a directory). A `WalkEntry`
+carries `path` (the root as written joined with the relative path), `rel_path`,
+`depth` (a direct child is 1) and `kind` (`File`, `Dir`, `Link`, `Other`, from
+lstat). `WalkError.describe()` renders a variant as one line; it consumes the
+error.
+
+```ritz
+import ritzlib.fs.walk
+import ritzlib.io { eprintln }
+import ritzlib.option
+import ritzlib.result
+import ritzlib.string
+import ritzlib.strview { StrView }
+
+# Print every regular file under `root`, one relative path per line; report an
+# unreadable directory on stderr and keep walking.
+fn list_files(root: StrView) -> i32
+    var walk: Walk = Walk.new(root)
+    loop
+        match walk.next()
+            Some(r) =>
+                match r
+                    Ok(e) =>
+                        match e.kind
+                            FileType.File =>
+                                print("{e.rel_path.as_view()}\n")
+                            _ => pass
+                    Err(err) =>
+                        eprintln("{err.describe().as_view()}\n")
+            None => break
+    0
 ```
 
 ---

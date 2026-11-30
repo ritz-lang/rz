@@ -79,6 +79,9 @@ RITZLIB_ALLOWLIST = {
                  "land with those tasks",
     "diff.ritz": "the line diff for Deckard's working tree and diff/merge "
                  "(epic #5181); its first production importer lands with Deckard",
+    "fs/walk.ritz": "the sorted recursive directory walk (AGAST #5241) for "
+                    "Deckard's status/add, rz's source walk and Buddhafinger's "
+                    "file picker; its first production importer lands with Deckard",
     "intern.ritz": "the string interner for z8 identifiers and Rythoz names "
                    "(AGAST #5206, epic #5183); its first production importer "
                    "lands with z8",
