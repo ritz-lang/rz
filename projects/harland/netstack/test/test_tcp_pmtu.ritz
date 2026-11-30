@@ -1,0 +1,90 @@
+# Harland netstack: TCP path-MTU handling (docs/TCP.md section 4). The
+# segment size follows the peer's MSS, and an ICMP Fragmentation Needed
+# lowers it to the next hop's MTU, bounded below by MIN_MSS, then resends
+# the dropped bytes at the new size. IPv4 already sets DF, so the router's
+# error is the only feedback the core gets.
+
+import netstack.tcp.segment { Segment, TCP_SYN, TCP_ACK, seq_add }
+import netstack.tcp.conn { TcpState, AppCommand, DEFAULT_PEER_MSS, MIN_MSS }
+import test.support.tcp {
+    CLIENT_ISS, CLIENT_PORT, SERVER_ISS, SERVER_PORT, PEER_WINDOW,
+    new_client, new_server, force_established,
+}
+
+var g_data: [8192]u8
+
+# ---------------------------------------------------------------------------
+# The peer's MSS is honoured
+
+[[test]]
+fn test_we_send_no_larger_than_the_peer_mss() -> i32
+    var c = new_client()
+    c.on_app(AppCommand.Connect, 0)
+    let empty: [0]u8 = []
+    var synack = Segment.new(
+        SERVER_PORT, CLIENT_PORT, SERVER_ISS, seq_add(CLIENT_ISS, 1),
+        TCP_SYN | TCP_ACK, PEER_WINDOW, @empty
+    )
+    match synack.add_mss(1200)
+        Ok(_) => pass
+        Err(_) => return 1
+    let a = c.on_segment(@synack, 10)
+    assert c.state == TcpState.Established, "the handshake completes"
+    assert c.mss == 1200, "the peer's MSS is adopted"
+    # Two full-MSS writes are segmented at the peer's smaller MSS.
+    let big: [u8] = @g_data
+    let w = c.on_app(AppCommand.Write(big[0..2400]), 20)
+    assert w.reply_count == 2, "two segments at the peer's MSS"
+    assert w.replies[0].len == 1200, "the first is the peer MSS"
+    assert w.replies[1].len == 1200, "and so is the second"
+    0
+
+# ---------------------------------------------------------------------------
+# ICMP Fragmentation Needed lowers the segment size and resends
+
+[[test]]
+fn test_frag_needed_lowers_the_mss_and_retransmits() -> i32
+    var c = new_client()
+    force_established(@&c)
+    let big: [u8] = @g_data
+    let w = c.on_app(AppCommand.Write(big[0..1460]), 100)
+    assert w.reply_count == 1 and w.replies[0].len == 1460, "a full MSS goes"
+    # A 1400-byte link MTU leaves 1360 bytes for TCP payload.
+    let a = c.on_frag_needed(1400, 200)
+    assert c.mss == 1360, "the segment size fits the path"
+    assert a.reply_count == 1, "the dropped bytes are resent"
+    assert a.replies[0].len == 1360, "at the new size"
+    assert a.replies[0].seq == 2000, "from the oldest unacknowledged byte"
+    assert c.snd_nxt == seq_add(2000, 1360), "the resend advances SND.NXT"
+    assert c.retransmitted, "this is a loss recovery under Karn's rule"
+    0
+
+[[test]]
+fn test_frag_needed_never_lowers_the_mss_below_the_floor() -> i32
+    var c = new_client()
+    force_established(@&c)
+    let big: [u8] = @g_data
+    let w = c.on_app(AppCommand.Write(big[0..100]), 100)
+    assert w.reply_count == 1 and w.replies[0].len == 100, "a short segment"
+    let a = c.on_frag_needed(100, 200)   # 60 bytes left after the headers
+    assert c.mss == MIN_MSS, "clamped to IPv4's required minimum"
+    assert a.reply_count == 1 and a.replies[0].len == 100, "the short segment is resent whole"
+    0
+
+[[test]]
+fn test_frag_needed_above_the_peer_mss_changes_nothing() -> i32
+    var c = new_client()
+    force_established(@&c)
+    c.mss = 600                          # the peer already asked for little
+    let a = c.on_frag_needed(1400, 200)  # 1360 fits, so 600 still wins
+    assert c.mss == 600, "the peer's smaller MSS stands"
+    assert a.reply_count == 0, "no needless retransmission"
+    0
+
+[[test]]
+fn test_frag_needed_on_a_connection_with_nothing_to_send_is_silent() -> i32
+    var c = new_server()
+    let a = c.on_frag_needed(1400, 0)
+    assert c.mss == DEFAULT_PEER_MSS, "a listener has no path state yet"
+    assert a.reply_count == 0, "and sends nothing"
+    0
