@@ -118,9 +118,6 @@ RITZLIB_ALLOWLIST = {
                   "index v2, gzip and zip (AGAST #5236); the callers migrate "
                   "in follow-up cards, since squeeze and cryptosec have rooms "
                   "running",
-    "fs/atomic.ritz": "the LockFile and write_atomic replacement for Deckard's "
-                      "refs, index and config (epic #5190); its first production "
-                      "importer lands with Deckard",
 }
 
 # A `.ritz` file with one of these as a directory component, or named test_*,
