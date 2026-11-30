@@ -64,49 +64,16 @@ Lexis does NOT handle:
 
 ## Ritz Coding Guidelines
 
-### Parameter Syntax
+Write Ritz from the rule book, not from memory and not from older code in
+this project:
 
-| Syntax | Meaning | Usage |
-|--------|---------|-------|
-| `x: T` | Const borrow | Default (~70% of params) |
-| `x:& T` | Mutable borrow | When modifying the value |
-| `x:= T` | Move ownership | When taking ownership |
-
-**NO SPACE between `:` and modifier!** Write `:&` not `: &`
-
-```ritz
-fn parse_html(source: StrView) -> Result<Document, ParseError>
-fn parse_css(source: StrView) -> Stylesheet
-fn resolve_styles(doc:& Document, sheets: Vec<Stylesheet>)
-```
-
-### Reference Syntax
-
-| Syntax | Meaning |
-|--------|---------|
-| `@x` | Take immutable reference |
-| `@&x` | Take mutable reference |
-| `@T` | Immutable reference type |
-| `@&T` | Mutable reference type |
-
-### String Literals
-
-```ritz
-"hello"              # StrView (zero-copy) — DEFAULT
-String.from("hello") # String (heap-allocated)
-c"hello"             # *u8 for FFI ONLY
-```
-
-### Testing
-
-```ritz
-[[test]]
-fn test_html_parsing() -> i32
-    let doc = parse_html("<div class='test'>Hello</div>").unwrap()
-    let div = doc.query_selector("div.test").unwrap()
-    assert div.text_content() == "Hello"
-    0
-```
+- [`.claude/rules/ritz.md`](../../.claude/rules/ritz.md), the core card: the
+  syntax you will get wrong, how parameters, errors and ownership are
+  written, the shape of a module, the comment rule.
+- The topic pages it indexes under `.claude/skills/ritz/` (text, errors,
+  ownership, types, numbers, design, performance, safety, async).
+- [`projects/ritz/docs/STANDARD.md`](../ritz/docs/STANDARD.md), the rules
+  themselves, and `/ritz-review` on your diff before you commit.
 
 ---
 

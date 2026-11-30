@@ -132,8 +132,16 @@ have not been:
 - `docs/STDLIB_REFERENCE.md` - ritzlib reference
 - `docs/ECOSYSTEM.md` - ecosystem overview
 
-`docs/REVIEW.md` is the review checklist (`/ritz-review` runs it on a diff):
-run it on your own diff before you commit.
+`docs/REVIEW.md` is the review checklist (`/ritz-review` runs it on a diff,
+in tiers from the structure down to single lines): run it on your own diff
+before you commit.
+
+**The rule book** is how these are meant to be read while writing code:
+`.claude/rules/ritz.md` (the core card, loaded when you open a `.ritz` file)
+and one short page per topic under `.claude/skills/ritz/`, indexed from the
+card. Their examples are compiled too, by `make tools-unit`
+(`tools/test_ritz_review.py`). Read a page before the work it covers; open
+the spec by section when a page cites it.
 
 The spec, the stdlib reference and the ecosystem overview moved here from
 `projects/larb/docs/` on 2026-09-03 (AGAST #1311):

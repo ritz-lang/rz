@@ -159,25 +159,11 @@ CONN_STATE_SEND (2)  →  Send response, then:
 
 ## Ritz Language Notes
 
-```ritz
-# Imports
-import ritzlib.io
-import lib.valet
-
-# Structs
-struct Request
-    method_ptr: *u8
-    method_len: i32
-
-# Functions (no null global pointer init)
-var g_ptr: i64 = 0  # Use i64 and cast
-fn get_ptr() -> *T
-    return g_ptr as *T
-
-# Handler pattern
-fn handler(path: *u8, path_len: i32) -> i32
-    return ctx_ok("Hello!")
-```
+The language rules are in the rule book, `.claude/rules/ritz.md`, which loads
+when you open a `.ritz` file. Much of valet predates the standard (requests
+and handlers that carry a `*u8` and a length): don't copy that shape. New
+code takes `StrView` and `[u8]` and returns `Option`/`Result`
+(`projects/ritz/docs/STANDARD.md` S-PTR-2, S-RESULT-1).
 
 ## Build System
 

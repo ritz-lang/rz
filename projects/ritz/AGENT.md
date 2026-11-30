@@ -50,45 +50,20 @@ All development follows strict TDD:
 
 ---
 
-## Idiomatic Ritz (What NOT to Write)
+## Idiomatic Ritz
 
 **You are not a C developer. Write Ritz, not C-with-indentation.**
 
-### Anti-Patterns → Idiomatic Ritz
+Write Ritz from the rule book, not from memory and not from older code in
+this project:
 
-| ❌ C-Style (Bad) | ✅ Idiomatic Ritz (Good) |
-|------------------|--------------------------|
-| `fn process(data: *Data)` | `fn process(data: Data)` — const borrow |
-| `fn update(data: *mut Data)` | `fn update(data:& Data)` — mutable borrow |
-| `fn consume(data: *Data)` | `fn consume(data:= Data)` — move ownership |
-| `c"hello"` | `"hello"` — StrView is default |
-| `@test` | `[[test]]` — new attribute syntax |
-| `if a && b \|\| !c` | `if a and b or not c` — keywords, not symbols |
-| `if ptr != null` | `match opt { Some(x) => ... }` — use Option |
-| Manual cleanup | `defer close(fd)` — automatic cleanup |
-| `var x = 42` | `let x = 42` — immutable by default |
-
-### Ownership Modifiers (The Ritz Way)
-
-| Syntax | Meaning | When to Use |
-|--------|---------|-------------|
-| `x: T` | Const borrow | Default — ~70% of parameters |
-| `x:& T` | Mutable borrow | When you modify the value |
-| `x:= T` | Move ownership | When caller gives up the value |
-
-**Call sites are always clean** — no `&x` or `&mut x` annotations:
-
-```ritz
-# Function signatures tell the story
-fn read_data(source: DataSource) -> Vec<u8>      # const borrow
-fn update_counter(counter:& i32)                  # mutable borrow
-fn consume_connection(conn:= Connection)          # takes ownership
-
-# Call sites are clean
-let data = read_data(source)
-update_counter(counter)
-consume_connection(conn)
-```
+- [`.claude/rules/ritz.md`](../../.claude/rules/ritz.md), the core card: the
+  syntax you will get wrong, how parameters, errors and ownership are
+  written, the shape of a module, the comment rule.
+- The topic pages it indexes under `.claude/skills/ritz/` (text, errors,
+  ownership, types, numbers, design, performance, safety, async).
+- [`projects/ritz/docs/STANDARD.md`](docs/STANDARD.md), the rules
+  themselves, and `/ritz-review` on your diff before you commit.
 
 ---
 
@@ -223,113 +198,9 @@ If you're tempted to work around a language limitation:
 
 ## Language Quick Reference
 
-### Basic Syntax
-
-```ritz
-# Functions
-fn add(a: i32, b: i32) -> i32
-    a + b
-
-# Variables
-let x: i32 = 42        # immutable (preferred)
-var count: i32 = 0     # mutable (only when needed)
-
-# Control flow
-if x > 0
-    print("positive\n")
-else
-    print("non-positive\n")
-
-# Loops
-while condition
-    do_work()
-
-for i in 0..10         # exclusive range
-    process(i)
-
-for i in 0..=10        # inclusive range
-    process(i)
-
-loop
-    if done
-        break
-```
-
-### Types
-
-| Type | Description |
-|------|-------------|
-| `i8`, `i16`, `i32`, `i64` | Signed integers |
-| `u8`, `u16`, `u32`, `u64` | Unsigned integers |
-| `f32`, `f64` | Floating point |
-| `bool` | Boolean |
-| `*T` | Raw pointer (FFI only) |
-| `@T` | Immutable reference |
-| `@&T` | Mutable reference |
-| `[N]T` | Fixed-size array |
-| `Vec<T>` | Dynamic array |
-| `Option<T>` | Optional value |
-| `Result<T, E>` | Error handling |
-| `StrView` | String slice (default for literals) |
-| `String` | Owned heap string |
-
-### String Literals
-
-```ritz
-"hello"              # StrView (zero-copy) — DEFAULT
-String.from("hello") # String (heap-allocated)
-"hello".as_cstr()    # *u8 for FFI
-```
-
-### Structs and Enums
-
-```ritz
-struct Point
-    x: i32
-    y: i32
-
-enum Option<T>
-    Some(T)
-    None
-
-# Pattern matching
-match result
-    Ok(value) => use(value)
-    Err(e) => handle(e)
-```
-
-### Error Handling
-
-```ritz
-fn load_config(path: StrView) -> Result<Config, Error>
-    let fd = open(path)?           # Propagate error with ?
-    defer close(fd)                # Cleanup on scope exit
-
-    let content = read_all(fd)?
-    let config = parse(content)?
-    Ok(config)
-```
-
-### Testing
-
-```ritz
-[[test]]
-fn test_addition() -> i32
-    assert 2 + 2 == 4
-    0  # return 0 = pass
-```
-
-### Imports
-
-```ritz
-import ritzlib.sys               # Import all pub items
-import ritzlib.sys { write }     # Selective import
-import ritzlib.sys as sys        # Namespace alias
-import squeeze.gzip              # From ecosystem package
-
-pub fn exported()                # Public
-fn private()                     # Module-private
-```
+`.claude/skills/ritz/syntax.md` is the quick reference: one annotated
+program, and the compiler's messages with what each one wants. The full
+language is `projects/ritz/docs/LANGUAGE_SPEC.md`, read by section.
 
 ---
 

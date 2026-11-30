@@ -13,18 +13,57 @@ with tests, submit the change, and only then use it. "It compiles" is not
 "idiomatic" — C-with-Ritz-syntax (raw pointers, out-params, status codes,
 `c""` strings) is a bug, not a style choice.
 
-## Read before writing Ritz code, in this order
+## Before you write Ritz: the rule book
 
-1. [`projects/ritz/docs/LANGUAGE_SPEC.md`](projects/ritz/docs/LANGUAGE_SPEC.md):
-   the language itself. Read this before writing any Ritz, not last.
-2. [`projects/ritz/docs/RITZ_NOT_C.md`](projects/ritz/docs/RITZ_NOT_C.md): each
-   C habit and its Ritz form, with a compiled example.
-3. [`projects/ritz/docs/REVIEW.md`](projects/ritz/docs/REVIEW.md): what a review
-   rejects. Run `/ritz-review` on your own diff before you commit — its
-   verdict is a step, not the end of your turn: fix what it finds and keep
-   going.
-4. [`projects/ritz/docs/STANDARD.md`](projects/ritz/docs/STANDARD.md): the rules
-   (S-* IDs) the other two cite.
+Ritz is not Rust and not C, and most of what either habit produces does not
+compile. Don't write it from memory, and don't read the 8,500-line spec to
+write a function. The rule book is layered so you load what the task needs:
+
+1. **The core card**, [`.claude/rules/ritz.md`](.claude/rules/ritz.md): the
+   syntax you will get wrong, the six decisions, the shape of a module, the
+   comment rule. Claude Code loads it when you read or edit a `.ritz` file.
+   Any other agent, and anyone about to *create* a `.ritz` file, reads it
+   first.
+2. **One short page per topic**, read before the work it covers. Each is
+   compiled, so its examples are real.
+
+   | Before you... | Read |
+   |---|---|
+   | write syntax you are unsure of, or act on a compiler message | `.claude/skills/ritz/syntax.md` |
+   | take, build, parse or print text or bytes | `.claude/skills/ritz/text.md` |
+   | write a function that can fail or find nothing | `.claude/skills/ritz/errors.md` |
+   | pass, return, store or release a value; touch a raw pointer | `.claude/skills/ritz/ownership.md` |
+   | declare a struct, enum, trait or generic; write a `match` | `.claude/skills/ritz/types.md` |
+   | do arithmetic, casts or index math; write a loop | `.claude/skills/ritz/numbers.md` |
+   | add a module, a `pub` API or a project; restructure | `.claude/skills/ritz/design.md` |
+   | write a parser, a hot loop or anything that allocates per item | `.claude/skills/ritz/performance.md` |
+   | handle input you don't control, secrets, `asm`, shared state | `.claude/skills/ritz/safety.md` |
+   | write `async fn` or `await` | `.claude/skills/ritz/async.md` |
+   | write a test | `.claude/rules/ritz-tests.md` |
+   | change ritzlib | `.claude/rules/ritzlib.md` |
+   | work in harland or indium | `.claude/rules/ritz-freestanding.md` |
+
+3. **The normative documents**, by section, when a page cites them:
+   [`STANDARD.md`](projects/ritz/docs/STANDARD.md) (the rules, `S-*`),
+   [`LANGUAGE_SPEC.md`](projects/ritz/docs/LANGUAGE_SPEC.md) (the language,
+   by `§`), [`RITZ_NOT_C.md`](projects/ritz/docs/RITZ_NOT_C.md) (each C habit
+   and its Ritz form), [`STDLIB_REFERENCE.md`](projects/ritz/docs/STDLIB_REFERENCE.md)
+   (ritzlib). Where a page disagrees with them, they win and the page is
+   fixed in the same commit.
+
+`/ritz` is the same index as a skill. Much of the tree predates the standard:
+don't copy the file next door. Imitate `projects/razm/src/`,
+`projects/buddhafinger/src/platform/save.ritz` and `projects/rld/src/input.ritz`.
+
+## Review before you commit
+
+Run `/ritz-review` on your own diff. It reviews in tiers against
+[`REVIEW.md`](projects/ritz/docs/REVIEW.md): is this the right structure, in
+the right place; are the types and the error model right; does each function
+say what it does; is each line the Ritz way to say it. Its verdict is a
+step, not the end of your turn: fix what it finds and keep going.
+`.claude/skills/ritz-review/gitea_review.py` posts the same review on a
+Gitea pull request as line comments.
 
 ## The concrete rules
 
@@ -33,10 +72,20 @@ with tests, submit the change, and only then use it. "It compiles" is not
   termination (a syscall path/argv, an `extern fn`). If the only API for
   something takes NUL-terminated `*u8`, the fix is a `StrView` API in
   ritzlib, not a `c""` at the call site (STANDARD.md S-TEXT-1).
-- **Fallibility:** `Option<T>`/`Result<T, E>`, never `i32` status codes or
-  out-pointers (STANDARD.md S-PTR-1).
-- **Ownership:** borrow (`x: T`), mutable borrow (`x:& T`), or move (`x:= T`)
-  — not raw pointers for anything but FFI.
+- **Fallibility:** `Option<T>`/`Result<T, E>` with a named error enum, never
+  `i32` status codes, sentinels or out-pointers (STANDARD.md S-RESULT-1..3,
+  S-OPTION-1).
+- **Ownership:** a parameter says what the function does with it: `x: T`
+  reads a small copy or takes ownership of a move-only value, `x: @T` reads a
+  struct, `x: @&T` changes the caller's, `xs: [T]` for a run of elements. No
+  raw pointers outside FFI, an allocator or the type that owns the memory
+  (STANDARD.md S-PTR-1). `x:= T` means exactly `x: T`: don't write it.
+- **Comments:** idiomatic Ritz explains itself. Before you comment something
+  unclear, make the code clear. Write a module header, a doc comment on each
+  `pub` item, and a short note where the code can't say why. Never the story
+  of a change, a ticket trail, a date, a changelog or a remark on every
+  line: that history is the commit message's, and `git blame` finds it
+  (REVIEW.md B5).
 
 ## Doctrines
 

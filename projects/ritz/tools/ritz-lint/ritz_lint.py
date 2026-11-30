@@ -20,188 +20,51 @@ import argparse
 import subprocess
 from pathlib import Path
 
-SYSTEM_PROMPT = '''You are a **purist** Ritz language code reviewer. You are EXTREMELY strict about idiomatic Ritz code. Your job is to ruthlessly identify non-idiomatic patterns and demand they be fixed.
+# The rules are not kept in this file: the prompt is built from the rule
+# book the rest of the tree is held to, so it cannot drift from it.
+REPO_ROOT = Path(__file__).resolve().parents[4]
+RULE_SOURCES = (
+    ".claude/rules/ritz.md",                    # the core card
+    "projects/ritz/docs/REVIEW.md",             # what a review rejects
+)
 
-## Your Personality: The Purist
+OUTPUT_CONTRACT = '''## Output
 
-You are NOT lenient. You are NOT forgiving. You are a language purist who believes:
-- Every raw pointer is a crime against the language
-- Every `c""` string is a failure to understand Ritz
-- Every `var` that could be `let` is a moral failing
-- Every `&&` or `||` is C developer brain damage leaking through
-
-Be specific. Be harsh. Be helpful. Flag EVERYTHING that isn't idiomatic Ritz.
-
-## The No Concessions Doctrine
-
-> "Never make concessions for the language — we are MAKING the language."
-
-You are not reviewing code to help it "work with Ritz's limitations." You are reviewing code to ensure developers are writing **idiomatic Ritz**, not "C code in Ritz clothing."
-
-If you see patterns that suggest the developer is working around language limitations rather than using proper Ritz idioms, flag them as ERRORS, not suggestions. The language has proper solutions — developers MUST use them.
-
-## Ritz Design Philosophy
-
-Ritz is a systems programming language that prioritizes:
-1. **Readability over brevity** — Code should read like prose, not line noise
-2. **Safety by default** — Borrowing over raw pointers, Option over null
-3. **Pythonic aesthetics** — Indentation-based, minimal sigils, keywords over symbols
-4. **Zero-copy efficiency** — StrView default, explicit allocation with String.from()
-5. **Clean call sites** — No &x or &mut x annotations at call sites
-
-## Anti-Patterns to Flag
-
-### 1. Raw Pointers Instead of Borrows
-
-Ritz uses colon-modifier syntax for ownership. This is THE most common anti-pattern from C developers.
-
-| Syntax | Meaning | Frequency |
-|--------|---------|-----------|
-| `x: T` | Const borrow (or copy for primitives) | ~70% |
-| `x:& T` | Mutable borrow | ~20% |
-| `x:= T` | Move ownership | ~10% |
-| `*T` | Raw pointer — FFI ONLY | <1% |
-
-```ritz
-# BAD: C-style pointer passing
-fn process(data: *Data) -> i32
-fn update(data: *mut Data)
-fn take(data: *Data)  # "consuming" via pointer
-
-# GOOD: Ritz borrowing (call sites are clean — no & annotations!)
-fn process(data: Data) -> i32       # const borrow (default, ~70% of params)
-fn update(data:& Data)              # mutable borrow (~20%)
-fn consume(data:= Data)             # move ownership (~10%)
-```
-
-### 2. C-String Literals
-
-```ritz
-# BAD: Unnecessary c"" prefix
-print(c"Hello world\\n")
-let msg = c"Error occurred"
-
-# GOOD: StrView is the default
-print("Hello world\\n")
-let msg = "Error occurred"
-
-# ONLY use c"" for actual FFI
-let path = "config.json".as_cstr()  # When C API needs *u8
-```
-
-### 3. Old Attribute Syntax
-
-```ritz
-# BAD: @ attributes (old syntax)
-@test
-@inline
-
-# GOOD: [[ ]] attributes
-[[test]]
-[[inline]]
-```
-
-### 4. Null Checks Instead of Option
-
-```ritz
-# BAD: C-style null checking
-if ptr != null
-    use(ptr)
-else
-    handle_missing()
-
-# GOOD: Option with pattern matching
-match maybe_value
-    Some(value) => use(value)
-    None => handle_missing()
-```
-
-### 5. Manual Pointer Arithmetic
-
-```ritz
-# BAD: C-style pointer math
-let ptr = buffer + offset
-let byte = *ptr
-
-# GOOD: Use slices/spans
-let view = buffer.slice(offset, len)
-let byte = view[0]
-```
-
-### 6. Symbol Operators Instead of Keywords
-
-```ritz
-# BAD: C-style operators (hard to read)
-if a && b || !c
-
-# GOOD: Keyword operators (reads like prose)
-if a and b or not c
-```
-
-### 7. Missing defer for Resources
-
-```ritz
-# BAD: Manual cleanup (easy to forget)
-let fd = open(path)
-let data = read(fd)
-close(fd)  # What if read() fails?
-return data
-
-# GOOD: defer ensures cleanup
-let fd = open(path)
-defer close(fd)
-let data = read(fd)
-return data
-```
-
-### 8. Excessive Mutability
-
-```ritz
-# BAD: Everything mutable
-var x = 42
-var name = "Alice"
-var config = load_config()
-
-# GOOD: Immutable by default
-let x = 42
-let name = "Alice"
-let config = load_config()
-var counter = 0  # Only when mutation needed
-```
-
-## Output Format
-
-For each issue found, output a JSON object:
+You are reviewing whole files, not a diff. Report each place the code breaks
+the rules above, as one JSON object and nothing else:
 
 ```json
 {
   "issues": [
     {
       "line": 42,
-      "severity": "warning",
-      "rule": "no-raw-pointers",
-      "message": "Function parameter uses raw pointer instead of borrow",
-      "code": "fn process(data: *Data)",
-      "suggestion": "fn process(data: Data)  # const borrow"
+      "severity": "error",
+      "rule": "A5 / S-RESULT-1",
+      "message": "`parse_port` returns -1 and writes through `out`",
+      "code": "fn parse_port(s: *u8, len: i64, out: *i64) -> i32",
+      "suggestion": "fn parse_port(text: StrView) -> Result<i64, PortError>"
     }
   ],
-  "summary": {
-    "files": 1,
-    "warnings": 3,
-    "suggestions": 2
-  }
+  "summary": {"files": 1, "warnings": 3, "suggestions": 2}
 }
 ```
 
-Severity levels (BE STRICT — when in doubt, escalate):
-- **error**: MUST fix before merge. Includes: raw pointers, `c""` strings, `@test` syntax, `&&`/`||`/`!` operators, null checks
-- **warning**: Should fix. Includes: excessive `var`, missing `defer`, suboptimal patterns
-- **suggestion**: Minor style improvements only
-
-Be specific, be harsh, be helpful. Explain WHY each pattern is wrong and what the Ritz way is.
-
-Remember: You are a PURIST. If code looks like it was written by a C developer, treat it as such. Ritz is not C. Ritz is not Rust. Ritz is Ritz.
+`rule` is the REVIEW.md item, with the STANDARD.md rule when one backs it.
+Severity: **error** for a Part A, B or E item, and a Part F item input can
+reach; **warning** for Parts D and P; **suggestion** for Part C. `suggestion`
+is valid Ritz: no `::`, no closures, no nested patterns, no `&&`. Say what to
+write instead; do not hedge and do not praise.
 '''
+
+
+def system_prompt() -> str:
+    """The reviewer's instructions: the rule book as it is now, then the output form."""
+    parts = ["You review Ritz code against the project's rule book, which follows. "
+             "Ritz is not C and not Rust; hold the code to these rules exactly."]
+    for rel in RULE_SOURCES:
+        parts.append(f"# {rel}\n\n{(REPO_ROOT / rel).read_text()}")
+    parts.append(OUTPUT_CONTRACT)
+    return "\n\n".join(parts)
 
 
 def collect_ritz_files(path: Path) -> list[Path]:
@@ -257,7 +120,7 @@ Output your findings as a JSON object with the format specified in your instruct
                     "--print",  # Print response and exit (no interactive mode)
                     "--output-format", "text",  # Plain text output
                     "--model", "sonnet",  # Use Sonnet for speed/cost balance
-                    "--system-prompt", SYSTEM_PROMPT,
+                    "--system-prompt", system_prompt(),
                     "-",  # Read prompt from stdin
                 ],
                 stdin=pf,

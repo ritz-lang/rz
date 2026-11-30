@@ -6809,8 +6809,8 @@ import ritzlib.option
 import ritzlib.strview
 
 fn first_comma(s: StrView) -> Option<i64>
-    let i = s.find_byte(',')
-    if i < 0 then None else Some(i)
+    let i = s.find_byte(',')        # the index, or s.len when absent
+    if i < s.len then Some(i) else None
 
 fn after_comma(s: StrView) -> Option<i64>
     let i = first_comma(s)?
@@ -6832,8 +6832,8 @@ import ritzlib.option
 import ritzlib.strview
 
 fn first_comma(s: StrView) -> Option<i64>
-    let i = s.find_byte(',')
-    if i < 0 then None else Some(i)
+    let i = s.find_byte(',')        # the index, or s.len when absent
+    if i < s.len then Some(i) else None
 
 fn after_comma(s: StrView) -> i64
     let i = first_comma(s)?
