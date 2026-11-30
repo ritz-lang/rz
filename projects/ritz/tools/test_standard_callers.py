@@ -162,6 +162,9 @@ RITZLIB_TEST_PINS = {
     "test_strview.ritz": 2,
     # time.sleep (exempt only as a free fn): its own tests.
     "test_time.ritz": 2,
+    # toml_write (exempt only as a free fn, the document-level pair of
+    # TomlValue.write_into): the writer's own tests call it.
+    "test_toml.ritz": 3,
 }
 
 

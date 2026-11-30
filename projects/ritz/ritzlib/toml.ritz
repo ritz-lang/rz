@@ -1,17 +1,23 @@
-# ritzlib/toml.ritz - TOML 1.0 core parser: toml_parse(StrView) -> Result<TomlDocument, TomlError>
+# ritzlib/toml.ritz - TOML 1.0 core parser and writer: toml_parse, toml_write
 #
-# Every rz port slice that reads a `ritz.toml` needs this (AGAST #5099, epic
-# #5095).  The parser covers the TOML 1.0 core the workspace uses and then
-# some: tables, arrays of tables (`[[bin]]`), dotted keys, inline tables,
-# arrays, basic and literal strings (single- and multi-line, with escapes),
-# integers (decimal/hex/octal/binary, underscores), floats, booleans and
-# datetimes.  A datetime parses to a `Text` value: the lexical form is kept
-# and no calendar arithmetic is done.
+# Every rz port slice that reads a `ritz.toml` needs the parser, and the
+# tools that rewrite one (resolvctl, deckard) need the writer. The parser
+# covers the TOML 1.0 core the workspace uses and then some: tables, arrays
+# of tables (`[[bin]]`), dotted keys, inline tables, arrays, basic and
+# literal strings (single- and multi-line, with escapes), integers
+# (decimal/hex/octal/binary, underscores), floats, booleans and datetimes. A
+# datetime parses to a `Text` value: the lexical form is kept and no calendar
+# arithmetic is done.
 #
-# Usage (AGAST #5099):
+# Usage:
 #     match toml_parse(input)                       # input: StrView
 #         Ok(doc) => use_doc(doc)
 #         Err(err) => report(err)                   # {err} prints err.message()
+#
+#     var out: String = string_new()
+#     match toml_write(@doc, @&out)                 # out gets the TOML text
+#         Ok(_) => publish(out)
+#         Err(err) => report(err)                   # no comment survives a rewrite
 #
 # Lookups borrow from the document and return Option, so a missing field, an
 # out-of-range index and a value of another kind are all None:
@@ -42,6 +48,7 @@ import ritzlib.strview
 import ritzlib.string
 import ritzlib.float
 import ritzlib.ptr
+import ritzlib.fmt.digits  # fmt_i64_into: integers in toml_write
 import ritzlib.fmt.display  # impl Display for TomlError
 import ritzlib.fmt.impls    # fmt_show_strview
 import ritzlib.fmt.writer   # Writer
@@ -112,6 +119,11 @@ impl TomlError
 impl Display for TomlError
     fn show(self: @TomlError, w: @&Writer) -> i64
         fmt_show_strview(self.message(), w)
+
+# Why a document could not be written.
+pub enum TomlWriteError
+    TooDeep             # a table nested past the writer's depth limit
+    OutOfMemory         # an append to the output String failed
 
 # The error's 1-based line and column, from its byte offset.
 fn toml_error_at(src: StrView, pos: i64, kind: TomlErrorKind) -> TomlError
@@ -1316,6 +1328,12 @@ impl TomlDocument
     pub fn len(self: @TomlDocument) -> i64
         self.entries.len
 
+    # True when both documents hold the same value. Tables compare as maps
+    # (their pair order is not part of a TOML value); arrays compare in
+    # order; floats compare by bit pattern, so a parsed `nan` equals another.
+    pub fn equals(self: @TomlDocument, other: @TomlDocument) -> bool
+        toml_entries_equal(@self.entries, @other.entries)
+
 impl TomlValue
     # The value of `key` in table `self`; None when `self` is not a table or
     # has no such key.  Keys compare byte-for-byte, length included.
@@ -1386,3 +1404,330 @@ impl TomlValue
         match *self
             Table(_) => true
             _ => false
+
+    # True when both values hold the same value: text byte for byte, numbers
+    # by kind and value (floats by bit pattern, so `nan` equals `nan`),
+    # arrays in order, tables as key maps.
+    pub fn equals(self: @TomlValue, other: @TomlValue) -> bool
+        toml_values_equal(self, other)
+
+    # Append `self` as one TOML value: a basic string, integer, float,
+    # boolean, array or inline table. This is the value form, with no key or
+    # path, so a table is written inline here (and so is any table nested in
+    # an array); use toml_write for a document so tables can take `[header]`
+    # form. Err(TooDeep) when a value nests past MAX_WRITE_DEPTH and
+    # Err(OutOfMemory) when an append fails; `out` then holds a partial prefix.
+    pub fn write_into(self: @TomlValue, out: @&String) -> Result<(), TomlWriteError>
+        toml_write_value(self, out, 0)
+
+# =============================================================================
+# Writing
+# =============================================================================
+
+# A table nested deeper than this is refused instead of recursed through. A
+# dotted key builds one table per segment, so a parsed document may nest as
+# deeply as its input is long.
+const MAX_WRITE_DEPTH: i64 = 64
+
+# A table with at most this many pairs, and no table anywhere below it, is
+# written inline (`key = { ... }`); any other table gets a `[header]`.
+const MAX_INLINE_PAIRS: i64 = 4
+
+# Append the TOML text of `doc` to `out`, which the caller starts empty.
+# Entries keep their document order within each table, the output is LF-only,
+# and toml_parse reads it back to a document equal to `doc`. Comments are not
+# part of the parsed value and are not preserved. A small flat table stays
+# inline; every other table gets a `[table]` or `[[array-of-tables]]` header.
+# Err(TooDeep) when a table nests past MAX_WRITE_DEPTH, Err(OutOfMemory) when
+# an append fails; `out` then holds a partial prefix.
+# standard-exempt: free-fn-method: the document-level pair of TomlValue.write_into
+pub fn toml_write(doc: @TomlDocument, out: @&String) -> Result<(), TomlWriteError>
+    var path: Vec<StrView> = vec_new<StrView>()
+    toml_write_table(@doc.entries, @&path, out, 0)
+
+fn toml_write_table(entries: @Vec<TomlEntry>, path: @&Vec<StrView>,
+                    out: @&String, depth: i64) -> Result<(), TomlWriteError>
+    if depth > MAX_WRITE_DEPTH
+        return Err(TomlWriteError.TooDeep)
+    let base: *TomlEntry = entries.as_ptr()
+    let n: i64 = entries.len
+    # Values that fit on one `key = value` line come first, in document order.
+    for i in 0..n
+        let e: *TomlEntry = base + i
+        if not is_section_value(@e.value)
+            toml_put_key(e.key.as_view(), out)?
+            toml_put_str(out, " = ")?
+            let v: @TomlValue = @e.value
+            v.write_into(out)?
+            toml_put(out, '\n')?
+    # Then the child tables, in document order, each set off by a blank line.
+    for i in 0..n
+        let e: *TomlEntry = base + i
+        let v: @TomlValue = @e.value
+        if is_section_value(v)
+            if not path.push(e.key.as_view())
+                return Err(TomlWriteError.OutOfMemory)
+            toml_write_child(v, path, out, depth)?
+            path.pop()
+    Ok(())
+
+# One child of the table at `path`: a `[header]` table or a run of
+# `[[header]]` array-of-tables elements.
+fn toml_write_child(v: @TomlValue, path: @&Vec<StrView>,
+                    out: @&String, depth: i64) -> Result<(), TomlWriteError>
+    match *v
+        Table(es) =>
+            toml_blank_line(out)?
+            toml_put(out, '[')?
+            toml_put_path(path, out)?
+            toml_put_str(out, "]\n")?
+            toml_write_table(@es, path, out, depth + 1)
+        Array(xs) =>
+            toml_write_array_of_tables(@xs, path, out, depth)
+        _ =>
+            Ok(())
+
+fn toml_write_array_of_tables(xs: @Vec<TomlValue>, path: @&Vec<StrView>,
+                              out: @&String, depth: i64) -> Result<(), TomlWriteError>
+    let base: *TomlValue = xs.as_ptr()
+    for j in 0..xs.len
+        let elem: @TomlValue = @*(base + j)
+        toml_write_aot_element(elem, path, out, depth)?
+    Ok(())
+
+fn toml_write_aot_element(elem: @TomlValue, path: @&Vec<StrView>,
+                          out: @&String, depth: i64) -> Result<(), TomlWriteError>
+    match *elem
+        Table(es) =>
+            toml_blank_line(out)?
+            toml_put_str(out, "[[")?
+            toml_put_path(path, out)?
+            toml_put_str(out, "]]\n")?
+            toml_write_table(@es, path, out, depth + 1)
+        _ =>
+            Ok(())
+
+# True when `v` cannot sit on a `key = value` line and needs a header: a
+# table too distinct to inline, or a non-empty array of tables.
+fn is_section_value(v: @TomlValue) -> bool
+    match *v
+        Table(es) => not inline_eligible(@es)
+        Array(xs) => xs.len > 0 and all_tables(@xs)
+        _ => false
+
+# A table is inline when it is small and holds no table anywhere below it.
+fn inline_eligible(es: @Vec<TomlEntry>) -> bool
+    if es.len > MAX_INLINE_PAIRS
+        return false
+    let base: *TomlEntry = es.as_ptr()
+    for i in 0..es.len
+        let e: *TomlEntry = base + i
+        if has_table(@e.value)
+            return false
+    true
+
+fn has_table(v: @TomlValue) -> bool
+    match *v
+        Table(_) => true
+        Array(xs) =>
+            let base: *TomlValue = xs.as_ptr()
+            for i in 0..xs.len
+                if has_table(@*(base + i))
+                    return true
+            false
+        _ => false
+
+fn all_tables(xs: @Vec<TomlValue>) -> bool
+    let base: *TomlValue = xs.as_ptr()
+    for i in 0..xs.len
+        if not is_table_value(@*(base + i))
+            return false
+    true
+
+fn is_table_value(v: @TomlValue) -> bool
+    match *v
+        Table(_) => true
+        _ => false
+
+fn toml_write_value(v: @TomlValue, out: @&String, depth: i64) -> Result<(), TomlWriteError>
+    if depth > MAX_WRITE_DEPTH
+        return Err(TomlWriteError.TooDeep)
+    match *v
+        Text(s) =>
+            toml_write_string(s.as_view(), out)
+        Integer(n) =>
+            var buf: [FMT_DEC_MAX]u8
+            toml_put_str(out, fmt_i64_into(@buf, n))
+        Float(f) =>
+            toml_write_float(f, out)
+        Boolean(b) =>
+            if b
+                toml_put_str(out, "true")
+            else
+                toml_put_str(out, "false")
+        Array(xs) =>
+            toml_put(out, '[')?
+            let base: *TomlValue = xs.as_ptr()
+            for i in 0..xs.len
+                if i > 0
+                    toml_put_str(out, ", ")?
+                toml_write_value(@*(base + i), out, depth + 1)?
+            toml_put(out, ']')
+        Table(es) =>
+            toml_put(out, '{')?
+            let base: *TomlEntry = es.as_ptr()
+            for i in 0..es.len
+                if i > 0
+                    toml_put_str(out, ", ")?
+                else
+                    toml_put(out, ' ')?
+                let e: *TomlEntry = base + i
+                toml_put_key(e.key.as_view(), out)?
+                toml_put_str(out, " = ")?
+                toml_write_value(@e.value, out, depth + 1)?
+            if es.len > 0
+                toml_put(out, ' ')?
+            toml_put(out, '}')
+
+# A float needs a '.' or an exponent to read back as a Float: format_f64_into
+# writes a whole value such as 1.0 as "1", which would parse as an Integer.
+fn toml_write_float(f: f64, out: @&String) -> Result<(), TomlWriteError>
+    var buf: [FLOAT_TEXT_MAX]u8
+    let text: StrView = format_f64_into(@buf, f)
+    toml_put_str(out, text)?
+    if text.eq("inf") or text.eq("-inf") or text.eq("nan")
+        return Ok(())
+    for i in 0..text.len
+        let b: u8 = text.get(i)
+        if b == '.' or b == 'e' or b == 'E'
+            return Ok(())
+    toml_put_str(out, ".0")
+
+# `s` as a TOML basic string: quotes, backslash and control characters are
+# escaped; other bytes (UTF-8 included) are written as they are.
+fn toml_write_string(s: StrView, out: @&String) -> Result<(), TomlWriteError>
+    toml_put(out, '"')?
+    for i in 0..s.len
+        let b: u8 = s.get(i)
+        if b == '"'
+            toml_put_str(out, "\\\"")?
+        else if b == '\\'
+            toml_put_str(out, "\\\\")?
+        else if b == 8
+            toml_put_str(out, "\\b")?
+        else if b == 9
+            toml_put_str(out, "\\t")?
+        else if b == 10
+            toml_put_str(out, "\\n")?
+        else if b == 12
+            toml_put_str(out, "\\f")?
+        else if b == 13
+            toml_put_str(out, "\\r")?
+        else if b < 32 or b == 127
+            toml_put_str(out, "\\u00")?
+            toml_put(out, toml_hex_lower(b >> 4))?
+            toml_put(out, toml_hex_lower(b & 15))?
+        else
+            toml_put(out, b)?
+    toml_put(out, '"')
+
+fn toml_hex_lower(d: u8) -> u8
+    if d < 10
+        return d + 48
+    d + 87
+
+# A key as TOML spells it: bare when it is `[A-Za-z0-9_-]+`, else quoted.
+fn toml_put_key(key: StrView, out: @&String) -> Result<(), TomlWriteError>
+    if is_bare_key(key)
+        toml_put_str(out, key)
+    else
+        toml_write_string(key, out)
+
+fn is_bare_key(key: StrView) -> bool
+    if key.len == 0
+        return false
+    for i in 0..key.len
+        let b: u8 = key.get(i)
+        let lower: bool = b >= 'a' and b <= 'z'
+        let upper: bool = b >= 'A' and b <= 'Z'
+        let digit: bool = b >= '0' and b <= '9'
+        if not (lower or upper or digit) and b != '_' and b != '-'
+            return false
+    true
+
+# A `[a.b.c]` path, each segment quoted as a key when it must be.
+fn toml_put_path(path: @Vec<StrView>, out: @&String) -> Result<(), TomlWriteError>
+    for i in 0..path.len
+        if i > 0
+            toml_put(out, '.')?
+        toml_put_key(path.get(i), out)?
+    Ok(())
+
+fn toml_blank_line(out: @&String) -> Result<(), TomlWriteError>
+    if out.len() > 0
+        toml_put(out, '\n')?
+    Ok(())
+
+fn toml_put(out: @&String, b: u8) -> Result<(), TomlWriteError>
+    if not out.push(b)
+        return Err(TomlWriteError.OutOfMemory)
+    Ok(())
+
+fn toml_put_str(out: @&String, s: StrView) -> Result<(), TomlWriteError>
+    if not out.push_str(s)
+        return Err(TomlWriteError.OutOfMemory)
+    Ok(())
+
+fn toml_values_equal(a: @TomlValue, b: @TomlValue) -> bool
+    match *a
+        Text(sa) =>
+            match *b
+                Text(sb) => sa.eq(sb.as_view())
+                _ => false
+        Integer(na) =>
+            match *b
+                Integer(nb) => na == nb
+                _ => false
+        Float(fa) =>
+            match *b
+                Float(fb) => float_bits(fa) == float_bits(fb)
+                _ => false
+        Boolean(ba) =>
+            match *b
+                Boolean(bb) => ba == bb
+                _ => false
+        Array(xa) =>
+            match *b
+                Array(xb) => toml_arrays_equal(@xa, @xb)
+                _ => false
+        Table(ea) =>
+            match *b
+                Table(eb) => toml_entries_equal(@ea, @eb)
+                _ => false
+
+fn toml_arrays_equal(a: @Vec<TomlValue>, b: @Vec<TomlValue>) -> bool
+    if a.len != b.len
+        return false
+    let abase: *TomlValue = a.as_ptr()
+    let bbase: *TomlValue = b.as_ptr()
+    for i in 0..a.len
+        if not toml_values_equal(@*(abase + i), @*(bbase + i))
+            return false
+    true
+
+fn toml_entries_equal(a: @Vec<TomlEntry>, b: @Vec<TomlEntry>) -> bool
+    if a.len != b.len
+        return false
+    let abase: *TomlEntry = a.as_ptr()
+    let bbase: *TomlEntry = b.as_ptr()
+    for i in 0..a.len
+        let e: *TomlEntry = abase + i
+        var found: bool = false
+        for j in 0..b.len
+            let f: *TomlEntry = bbase + j
+            if e.key.eq(f.key.as_view()) and toml_values_equal(@e.value, @f.value)
+                found = true
+                break
+        if not found
+            return false
+    true
