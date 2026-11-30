@@ -9,11 +9,15 @@ import ritzlib.span
 import ritzlib.strview
 import ritzlib.string
 import ritzlib.process
-import ritzlib.testlib { capture }
+import ritzlib.fs
+import ritzlib.testlib { capture, sandbox_path }
 import ritzunit.assertions
 import ritzunit.reporter
 import ritzunit.types { TEST_SKIP_EXIT }
 import ritzunit.difftest
+
+# Owner-only scratch directory mode (0700).
+const SCRATCH_DIR_MODE: i32 = 448
 
 # `/bin/sh -c script`.
 fn sh(script: StrView) -> Command
@@ -69,6 +73,10 @@ fn a_watched_file_that_differs_fails_the_pair() -> i32
     assert run_pair(@case, @norm) == 1
     0
 
+# True when `needle` occurs in `haystack`.
+fn contains(haystack: StrView, needle: StrView) -> bool
+    haystack.find(needle) < haystack.len
+
 # ============================================================================
 # A failing pair and its diff
 # ============================================================================
@@ -86,9 +94,91 @@ fn a_differing_stdout_prints_a_unified_diff() -> i32
         Ok(c) =>
             assert c.status.success()
             let report: StrView = c.output().as_strview()
-            assert_contains_sv(report, "difftest: stdout differs (normaliser: identity)")
-            assert_contains_sv(report, "-alpha")
-            assert_contains_sv(report, "+beta")
+            var expected: String = string_new()
+            expected.push_str("difftest: stdout differs (normaliser: identity)\n")
+            expected.push_str("--- reference\n+++ ritz\n")
+            expected.push_str("@@ -1 +1 @@\n")
+            expected.push_str("-alpha\n\\ No newline at end of file\n")
+            expected.push_str("+beta\n\\ No newline at end of file\n")
+            assert_str_eq_sv(report, expected.as_view())
+        Err(_) =>
+            assert false, "capture forked"
+    0
+
+fn context_pair_body() -> i32
+    out_discard()
+    let norm = identity()
+    let ref = sh("printf 'one\\ntwo\\nthree\\nfour\\nfive\\nsix\\nseven\\neight\\n'")
+    let ours = sh("printf 'one\\ntwo\\nthree\\nFOUR\\nfive\\nsix\\nseven\\neight\\n'")
+    var case: Case = case_new(ref, ours)
+    run_pair(@case, @norm)
+    0
+
+[[test]]
+fn a_change_shows_three_lines_of_context() -> i32
+    match capture(context_pair_body)
+        Ok(c) =>
+            assert c.status.success()
+            let report: StrView = c.output().as_strview()
+            var expected: String = string_new()
+            expected.push_str("difftest: stdout differs (normaliser: identity)\n")
+            expected.push_str("--- reference\n+++ ritz\n")
+            expected.push_str("@@ -1,7 +1,7 @@\n")
+            expected.push_str(" one\n two\n three\n")
+            expected.push_str("-four\n+FOUR\n")
+            expected.push_str(" five\n six\n seven\n")
+            assert_str_eq_sv(report, expected.as_view())
+        Err(_) =>
+            assert false, "capture forked"
+    0
+
+# 300 numbered lines with every tenth replaced on our side: 30 separate
+# hunks, each change ten lines from the next so three lines of context keep
+# them apart.
+fn many_hunks_body() -> i32
+    out_discard()
+    let norm = identity()
+    let dir: String = sandbox_path("difftest-hunks", "d")
+    match mkdir(dir.as_view(), SCRATCH_DIR_MODE)
+        Ok(_) => pass
+        Err(_) => pass
+    var ref_text: String = string_new()
+    var ours_text: String = string_new()
+    for i in 0..300
+        ref_text.push_str("l")
+        ref_text.push_i64(i)
+        ref_text.push_str("\n")
+        ours_text.push_str(if (i % 10) == 0 then "X" else "l")
+        ours_text.push_i64(i)
+        ours_text.push_str("\n")
+    let ref_path: String = path_join(dir.as_view(), "ref.txt")
+    let ours_path: String = path_join(dir.as_view(), "ours.txt")
+    match write_file(ref_path.as_view(), ref_text.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    match write_file(ours_path.as_view(), ours_text.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    var ref: Command = program("/bin/cat")
+    ref.arg(ref_path.as_view())
+    var ours: Command = program("/bin/cat")
+    ours.arg(ours_path.as_view())
+    var case: Case = case_new(ref, ours)
+    run_pair(@case, @norm)
+    match remove_dir_all(dir.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    0
+
+[[test]]
+fn a_large_diff_prints_the_first_hunks_and_counts_the_rest() -> i32
+    match capture(many_hunks_body)
+        Ok(c) =>
+            assert c.status.success()
+            let report: StrView = c.output().as_strview()
+            assert contains(report, "-l0\n"), "the first hunk is printed"
+            assert contains(report, "... 10 more hunks omitted\n"), "30 hunks, 20 printed"
+            assert not contains(report, "l200"), "the 21st hunk is past the cap"
         Err(_) =>
             assert false, "capture forked"
     0
