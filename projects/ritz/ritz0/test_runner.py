@@ -31,7 +31,7 @@ import os
 import shutil
 import threading
 from pathlib import Path
-from typing import List, Tuple, Optional, Dict
+from typing import List, Tuple, Optional, Dict, Sequence
 
 from lexer import Lexer
 from parser import Parser
@@ -463,11 +463,13 @@ def _cas_context(project_root, dependencies, compiler="ritz0"):
 
 def _ritz0_compile_dependency(ritz0_py: Path, src: str, ll_path: str,
                               project_root: Optional[Path],
-                              dependencies: Optional[Dict[str, DependencyMapping]]
+                              dependencies: Optional[Dict[str, DependencyMapping]],
+                              extra_flags: Sequence[str] = ()
                               ) -> Optional[str]:
     """`ritz0 <src> --no-runtime` to `ll_path`; an error message or None."""
     import json
     compile_cmd = [sys.executable, str(ritz0_py), src, "-o", ll_path, "--no-runtime"]
+    compile_cmd.extend(extra_flags)
 
     # Pass dependencies to ritz0 if provided (Issue #48)
     if dependencies:
@@ -496,6 +498,7 @@ def compile_dependencies(
     dependencies: Dict[str, DependencyMapping] = None,
     project_root: Path = None,
     compiler: str = "ritz0",
+    extra_flags: Sequence[str] = (),
 ) -> Tuple[List[str], Optional[str]]:
     """Compile dependencies to LLVM IR with `compiler`, using cache when possible.
 
@@ -512,7 +515,10 @@ def compile_dependencies(
     ritz0_dir = Path(__file__).parent
     ritz0_py = ritz0_dir / "ritz0.py"
     ll_files = []
-    ctx = _cas_context(project_root, dependencies, compiler) if source_files else None
+    # A variant flag (the fuzz binary's --fuzz-counters) changes the IR, so
+    # the CAS, which keys on source and compiler alone, must not answer it.
+    ctx = (_cas_context(project_root, dependencies, compiler)
+           if source_files and not extra_flags else None)
 
     for src in source_files:
         src_key = str(Path(src).resolve())
@@ -538,9 +544,10 @@ def compile_dependencies(
         def emit_ll(src=src, ll_path=ll_path) -> Optional[str]:
             """`compiler` --no-runtime of `src` into ll_path; an error, or None."""
             if compiler != "ritz0":
-                return _ritz1_compile(compiler, str(src), ll_path, project_root, dependencies)
+                return _ritz1_compile(compiler, str(src), ll_path, project_root,
+                                      dependencies, *extra_flags)
             return _ritz0_compile_dependency(ritz0_py, str(src), ll_path, project_root,
-                                             dependencies)
+                                             dependencies, extra_flags)
 
         if cas_key is None:
             error = emit_ll()
