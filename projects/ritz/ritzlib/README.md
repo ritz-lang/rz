@@ -117,6 +117,7 @@ pub fn main() -> i32
 | `time.ritz` | `ritzlib.time` | Duration, sleep(Duration) and the wall clock |
 | `timedread.ritz` | `ritzlib.timedread` | a read that gives up after a timeout, on Linux and Harland |
 | `timer.ritz` | `ritzlib.timer` | High-performance timing utilities |
+| `toml.ritz` | `ritzlib.toml` | TOML 1.0 core parser: toml_parse(StrView) -> Result<TomlDocument, TomlError> |
 | `uring.ritz` | `ritzlib.uring` | io_uring bindings for Linux |
 | `utf8.ritz` | `ritzlib.utf8` | decoding UTF-8 text one code point at a time. |
 <!-- END module table -->

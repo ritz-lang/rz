@@ -67,6 +67,8 @@ EXTERNAL_DIRS = ("", "tools", "scripts")
 # reported, so this list cannot outlive its reasons.
 RITZLIB_ALLOWLIST = {
     "testlib.ritz": "the test assertion library: every importer is a test by design",
+    "toml.ritz": "the TOML parser for the rz-in-Ritz port (AGAST #5099); "
+                 "its first production reader lands with R5",
 }
 
 # A `.ritz` file with one of these as a directory component, or named test_*,
