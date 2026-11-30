@@ -56,10 +56,10 @@ pub fn emit_array_place_ptr(s: *EmitterState, value: *Expr) -> i32
 # the sret slot it wrote (emit_sret_array_call_slot), copied pointer-to-pointer.
 fn emit_call_array_store(s: *EmitterState, value: *Expr, ra: *Param, dst_ptr: i32)
     let cv: i32 = emit_expr(s, value)
-    if array_param_uses_byval(s, ra) == 1 and ra.param_array_shape != null
+    if array_param_uses_byval(s, ra) and ra.param_array_shape != null
         emit_nd_plane_copy(s, ra.param_array_shape, 0, dst_ptr, cv)   # AGAST #3634
         return
-    if array_param_uses_byval(s, ra) == 1
+    if array_param_uses_byval(s, ra)
         emit_local_array_copy(s, ra.param_array_size, ra.param_array_elem_type, ra.param_type_name, cv, dst_ptr)
         return
     format_into(s, "  store ")
@@ -277,7 +277,7 @@ pub fn emit_nd_array_value_into(s: *EmitterState, dst_ptr: i32, sh: *ArrayShape,
 # row 0 and copies it into the rest, so a move-only leaf can fill only one
 # row (as `[v; n]` itself, ref_check_fill).  Any other row (a named `[M]T`
 # local, a call) is refused, located.  Returns 1 when it wrote `e`.
-pub fn emit_nd_array_init_into(s: *EmitterState, sh: *ArrayShape, d: i32, ptr: i32, e: *Expr) -> i32
+pub fn emit_nd_array_init_into(s: *EmitterState, sh: *ArrayShape, d: i32, ptr: i32, e: *Expr) -> bool
     var count: i32 = -1
     match e.kind
         ExprKind.ArrayLit =>
@@ -286,10 +286,10 @@ pub fn emit_nd_array_init_into(s: *EmitterState, sh: *ArrayShape, d: i32, ptr: i
             count = e.int_val as i32
         _ =>
             emit_nd_error_sv(s, e.span.line, e.span.col, "a row of a multi-dimensional array initializer must be `[a, b, ..]` or `[v; n]` in ritz1")
-            return 0
+            return false
     if count != sh.dims[d]
         emit_nd_error_sv(s, e.span.line, e.span.col, ND_SHAPE_MISMATCH)
-        return 0
+        return false
     if d == sh.rank - 1
         # The leaf slot checks (`300` into a u8, a `"A"` into a `*u8`, #2357)
         # are Sema's: literal_slot.ritz's lit_nd_rows (#3510), bool_check (#3502).
@@ -297,28 +297,28 @@ pub fn emit_nd_array_init_into(s: *EmitterState, sh: *ArrayShape, d: i32, ptr: i
             emit_array_lit_into(s, ptr, sh.dims[d], sh.leaf_type, sh.leaf_name, e)
         else
             emit_array_fill_into(s, ptr, sh.dims[d], sh.leaf_type, sh.leaf_name, e.left)
-        return 1
+        return true
     if e.kind == ExprKind.ArrayLit
         var idx: i32 = 0
         var it: *Expr = e.args
         while it != null
             let row: i32 = emit_nd_row_gep(s, sh, d, ptr, idx)
-            if emit_nd_array_init_into(s, sh, d + 1, row, it) == 0
-                return 0
+            if not emit_nd_array_init_into(s, sh, d + 1, row, it)
+                return false
             idx = idx + 1
             it = it.next
-        return 1
+        return true
     if count > 1 and sh.leaf_type == TypeKind.Struct and own_type_is_move_only(s, sh.leaf_name)
         emit_nd_error_sv(s, e.span.line, e.span.col, "`[v; n]` copies `v` into every element: a move-only value fills one, `[v; 1]`")
-        return 0
+        return false
     let row0: i32 = emit_nd_row_gep(s, sh, d, ptr, 0)
-    if emit_nd_array_init_into(s, sh, d + 1, row0, e.left) == 0
-        return 0
+    if not emit_nd_array_init_into(s, sh, d + 1, row0, e.left)
+        return false
     var i: i32 = 1
     while i < count
         emit_nd_plane_copy(s, sh, d + 1, emit_nd_row_gep(s, sh, d, ptr, i), row0)
         i = i + 1
-    1
+    true
 
 # AGAST #2169: a 1-D local `[N]T` array at `dst_ptr` (length `dst_size`,
 # element `dst_et`, element struct `dst_name`) gets a whole-array value, as
@@ -551,7 +551,7 @@ pub fn emit_array_field_whole_assign(s: *EmitterState, field_ptr: i32, field: *S
 # `float` / `double` for bool / f32 / f64 (array_elem_typed_scalar, #1966,
 # #2063), else an i64 slot.  A struct element is spelled `%T` by its caller.
 fn array_slot_elem_llvm(elem_ty: TypeKind) -> StrView
-    if ty_int_bits(elem_ty) > 0 or array_elem_typed_scalar(elem_ty) == 1
+    if ty_int_bits(elem_ty) > 0 or array_elem_typed_scalar(elem_ty)
         return elem_mem_llvm(elem_ty)
     if ty_is_ptr(elem_ty) == 1
         return "ptr"
@@ -638,10 +638,10 @@ fn emit_array_fill_struct_loop(s: *EmitterState, base_reg: i32, arr_size: i32, s
 # 1 when an element of `[N]elem_ty` is stored with emit_field_elem_narrow at
 # `float` / `double` / `i1` width: every f32 / f64 / bool array, field or
 # local (#1966; bool locals are `i1` since #2063).
-pub fn array_elem_typed_scalar(elem_ty: TypeKind) -> i32
+pub fn array_elem_typed_scalar(elem_ty: TypeKind) -> bool
     if elem_ty == TypeKind.F32 or elem_ty == TypeKind.F64 or elem_ty == TypeKind.Bool
-        return 1
-    0
+        return true
+    false
 
 # Write `[v; arr_size]` into the array at `base_reg`, a local array or an
 # inline STRUCT FIELD array: both share one element layout (bool `i1`,
@@ -695,7 +695,7 @@ pub fn emit_array_fill_into(s: *EmitterState, base_reg: i32, arr_size: i32, elem
     # re-emit the trunc inside the loop body (and so a pointer
     # element type gets one inttoptr we can reuse).
     var fill_narrow: i32 = fill_val_reg
-    if array_elem_typed_scalar(elem_ty) == 1
+    if array_elem_typed_scalar(elem_ty)
         fill_narrow = emit_field_elem_narrow(s, fill_val_reg, elem_ty, fill_val)
     else if ty_int_bits(elem_ty) == 8
         fill_narrow = ir_trunc_i64_i8(s.ir.out, @s.fcx.reg_counter, fill_val_reg)
@@ -705,7 +705,7 @@ pub fn emit_array_fill_into(s: *EmitterState, base_reg: i32, arr_size: i32, elem
         fill_narrow = ir_trunc_i64_i32(s.ir.out, @s.fcx.reg_counter, fill_val_reg)
     else if ty_is_ptr(elem_ty) == 1
         # AGAST #3029: `@&x` is a `ptr` already
-        if expr_is_ptr_valued(s, fill_val) != 1
+        if not expr_is_ptr_valued(s, fill_val)
             fill_narrow = ir_inttoptr_ptr(s.ir.out, @s.fcx.reg_counter, fill_val_reg)
     else if elem_ty == TypeKind.Ref or elem_ty == TypeKind.MutRef
         fill_narrow = ptr_value_to_i64(s, fill_val, fill_val_reg)   # AGAST #2369: an `[N]@&T` holds i64s
@@ -776,10 +776,10 @@ pub fn emit_array_lit_into(s: *EmitterState, base_reg: i32, arr_size: i32, elem_
 # The i64 value `val_reg` of array-literal element `it` narrowed to the
 # `elem_llvm` slot of a scalar `[N]elem_ty`.
 fn emit_array_lit_elem_narrow(s: *EmitterState, it: *Expr, val_reg: i32, elem_ty: TypeKind, elem_llvm: StrView) -> i32
-    if array_elem_typed_scalar(elem_ty) == 1
+    if array_elem_typed_scalar(elem_ty)
         return emit_field_elem_narrow(s, val_reg, elem_ty, it)
     if ty_is_ptr(elem_ty) == 1
-        if expr_is_ptr_valued(s, it) == 1
+        if expr_is_ptr_valued(s, it)
             return val_reg   # AGAST #3029: `@&x` is a `ptr` already
         let as_ptr: i32 = next_reg(s)
         format_into(s, "  %.{as_ptr} = inttoptr i64 %.{val_reg} to ptr\n")
@@ -805,19 +805,19 @@ fn struct_lit_field_ptr(s: *EmitterState, st: *StructDef, base_reg: i32, field_i
 # inside `base_reg` and write it in place; return 1. Otherwise emit nothing
 # and return 0 so the caller's generic evaluate-then-store path handles the
 # field.
-pub fn emit_struct_lit_array_fill_field(s: *EmitterState, st: *StructDef, field_idx: i32, value: *Expr, base_reg: i32) -> i32
+pub fn emit_struct_lit_array_fill_field(s: *EmitterState, st: *StructDef, field_idx: i32, value: *Expr, base_reg: i32) -> bool
     if value == null or (value.kind != ExprKind.ArrayFill and value.kind != ExprKind.ArrayLit)
-        return 0
+        return false
     let field: *StructField = get_field_type(st, field_idx)
     if field.field_type != TypeKind.Array
-        return 0
+        return false
     let field_ptr: i32 = struct_lit_field_ptr(s, st, base_reg, field_idx)
     let elem_sv: StrView = field.array_elem_type_name
     if value.kind == ExprKind.ArrayLit
         emit_array_lit_into(s, field_ptr, field.array_size, field.array_elem_type, elem_sv, value)
     else
         emit_array_fill_into(s, field_ptr, field.array_size, field.array_elem_type, elem_sv, value.left)
-    1
+    true
 
 # `  store <ty> %.{val}, ptr %.{field_ptr}`: a struct-literal field's store.
 fn struct_lit_field_put(s: *EmitterState, ty: StrView, val: i32, field_ptr: i32)
@@ -922,7 +922,7 @@ pub fn emit_struct_lit_to_alloca(s: *EmitterState, e: *Expr, alloca_reg: i32) ->
     while fi != null
         let field_idx: i32 = find_field_index(st, fi.name).unwrap_or(-1)
         # `a: [v; N]` for an array field is written in place (AGAST #1605).
-        if field_idx >= 0 and emit_struct_lit_array_fill_field(s, st, field_idx, fi.value, alloca_reg) == 0
+        if field_idx >= 0 and not emit_struct_lit_array_fill_field(s, st, field_idx, fi.value, alloca_reg)
             emit_struct_lit_field_store(s, st, field_idx, fi.value, alloca_reg)
         fi = fi.next
     emit_struct_lit_zero_omitted(s, st, e, alloca_reg)

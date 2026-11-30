@@ -24,7 +24,13 @@ emits the same shape as hand-written code (tools/ritzgen_py).
 an out-param is the same C habit (`int find(...)` returning -1), so it is
 counted too and must be `Option<T>` / `Result<T, E>` / an enum (S-RESULT-1).
 
-    ritz1_out_status.py [DIR]    # list both site sets; exit 1 if any
+#5046 adds the yes/no predicate with no out-param: a non-test fn whose
+integer return is exactly the literal `0` and the literal `1` is a `bool`
+spelled as a code (S-BOOL-2).  A constant `0` or `1` is not a decision, so
+it is left to the `-> ()` rule (#4991).  Generated files are scanned too:
+`p_expect` and `lexer_same` are the two this catches (tools/ritzgen_py).
+
+    ritz1_out_status.py [DIR]    # list every site set; exit 1 if any
 """
 
 from __future__ import annotations
@@ -138,6 +144,42 @@ def scan_sentinel_tree(src: Path = DEFAULT_SRC) -> list[str]:
     return sites
 
 
+# A fn that answers a yes/no question but spells the answer as an integer
+# (S-BOOL-2): its every result is the literal 0 or 1, and both occur.  A
+# constant `0` or `1` is a status or a count, not a decision, so it is not
+# this rule's; the `-> ()` / `Result` rules (#4991) cover it.
+_BOOL_RESULTS = frozenset({"0", "1"})
+
+
+def boolean_result(fn: sr.Fn) -> bool:
+    """`fn`'s integer return is a yes/no answer: exactly 0 and 1, never else.
+
+    `main` is exempt: its integer return is the process exit status, which
+    the language requires to be `i32` (LANGUAGE_SPEC §5.7).
+    """
+    if fn.ret not in sr.INT_TYPES or fn.name == "main":
+        return False
+    return set(_results(fn)) == _BOOL_RESULTS
+
+
+def scan_bool_source(text: str, path: str = "<src>") -> list[str]:
+    """`path:line: fn -> ret` for each integer-returning predicate in one source."""
+    fns, _, _ = sr.parse_fns(text)
+    return [
+        f"{path}:{fn.line}: {fn.name} -> {fn.ret}"
+        for fn in fns
+        if not fn.is_test and boolean_result(fn)
+    ]
+
+
+def scan_bool_tree(src: Path = DEFAULT_SRC) -> list[str]:
+    """Every integer-returning yes/no predicate in `src` (tests exempt)."""
+    sites = []
+    for p in sorted(src.rglob("*.ritz")):
+        sites.extend(scan_bool_source(p.read_text(), str(p.relative_to(src))))
+    return sites
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     src = Path(argv[0]) if argv else DEFAULT_SRC
@@ -149,7 +191,11 @@ def main(argv: list[str] | None = None) -> int:
     for s in sentinels:
         print(s)
     print(f"{len(sentinels)} sentinel-return fn(s)", file=sys.stderr)
-    return 1 if (sites or sentinels) else 0
+    booleans = scan_bool_tree(src)
+    for s in booleans:
+        print(s)
+    print(f"{len(booleans)} integer-returning predicate(s)", file=sys.stderr)
+    return 1 if (sites or sentinels or booleans) else 0
 
 
 if __name__ == "__main__":

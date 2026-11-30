@@ -12,6 +12,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from ritz1_out_status import (  # noqa: E402
+    scan_bool_source,
+    scan_bool_tree,
     scan_sentinel_source,
     scan_sentinel_tree,
     scan_source,
@@ -188,6 +190,65 @@ SENTINEL_CLEAN = {
 }
 
 
+# Integer returns that are really a yes/no answer (#5046): both literals are
+# present, so it is a decision, not a constant status.
+BOOL_FOUND = {
+    "return 0/1 literal": (
+        "fn is_empty(s: StrView) -> i32\n"
+        "    if s.len == 0\n"
+        "        return 1\n"
+        "    0\n",
+        ["is_empty -> i32"],
+    ),
+    "i64 predicate": (
+        "fn has_tag(k: i64) -> i64\n"
+        "    match k\n"
+        "        3 =>\n"
+        "            return 0\n"
+        "    return 1\n",
+        ["has_tag -> i64"],
+    ),
+}
+
+BOOL_CLEAN = {
+    "already bool": (
+        "fn is_empty(s: StrView) -> bool\n"
+        "    s.len == 0\n"
+    ),
+    "constant 1 is not a decision": (
+        "fn one() -> i32\n"
+        "    1\n"
+    ),
+    "constant 0 is not a decision": (
+        "fn zero() -> i32\n"
+        "    if true\n"
+        "        return 0\n"
+        "    0\n"
+    ),
+    "a value, not a predicate": (
+        "fn code(n: i32) -> i32\n"
+        "    n\n"
+    ),
+    "test fns are exempt": (
+        "[[test]]\n"
+        "fn test_f() -> i32\n"
+        "    if true\n"
+        "        return 1\n"
+        "    0\n"
+    ),
+    "main's 0/1 is the exit status": (
+        "pub fn main(args: Span<StrView>) -> i32\n"
+        "    if args.len == 0\n"
+        "        return 1\n"
+        "    0\n"
+    ),
+}
+
+
+def _bool_sites(src: str) -> list[str]:
+    return [s.split(": ", 1)[1] for s in scan_bool_source(src)]
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize("case", sorted(FOUND))
 def test_finds_the_shape(case):
@@ -212,6 +273,25 @@ def test_finds_the_sentinel_shape(case):
 @pytest.mark.parametrize("case", sorted(SENTINEL_CLEAN))
 def test_leaves_the_ritz_sentinel_shapes(case):
     assert _sentinel_sites(SENTINEL_CLEAN[case]) == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("case", sorted(BOOL_FOUND))
+def test_finds_the_yes_no_predicate(case):
+    src, want = BOOL_FOUND[case]
+    assert _bool_sites(src) == want
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("case", sorted(BOOL_CLEAN))
+def test_leaves_the_bool_shapes(case):
+    assert _bool_sites(BOOL_CLEAN[case]) == []
+
+
+@pytest.mark.unit
+def test_ritz1_has_no_integer_returning_predicate():
+    """DONE WHEN of #5046: predicates return bool, generated files included."""
+    assert scan_bool_tree() == []
 
 
 @pytest.mark.unit

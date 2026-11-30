@@ -145,7 +145,7 @@ fn emit_implicit_return_tail(s: *EmitterState, has_explicit_return: bool, ret_ty
             else if ty_int_bits(ret_type) == 16
                 let btrunc16: i32 = ir_trunc_i64_i16(s.ir.out, @s.fcx.reg_counter, ival)
                 format_into(s, "  ret i16 %.{btrunc16}\n")
-            else if named_struct and s.fcx.ret_sret == 1
+            else if named_struct and s.fcx.ret_sret
                 emit_sret_ret_value(s, ival)   # AGAST #1730
             else if named_struct
                 # tagged-enum or named-struct return: use the named type
@@ -206,9 +206,9 @@ fn bind_nd_pointee_param(s: *EmitterState, param: *Param)
 # `@&T` params are not borrows).  `bool` (#2994) and f32 / f64 (#1668) bind the
 # same way.
 # An array pointee binds the same way, as an array local (AGAST #2290).
-fn bind_scalar_borrow_param(s: *EmitterState, param: *Param, alloca_reg: i32) -> i32
+fn bind_scalar_borrow_param(s: *EmitterState, param: *Param, alloca_reg: i32) -> bool
     if param.is_borrow != 1 or param.param_type != TypeKind.MutRef
-        return 0
+        return false
     let pt: TypeKind = param.param_pointee_type
     # AGAST #2290: `a:& [N]T` binds as an array local whose slot is the array
     # behind the borrow, so `a[i]`, `a[i] = v`, `@a[i]`, `a[i].f` and every
@@ -226,7 +226,7 @@ fn bind_scalar_borrow_param(s: *EmitterState, param: *Param, alloca_reg: i32) ->
             let aloc: *LocalVar = find_local_struct_name(s, param.name)
             lv_set_array_shape(aloc, param.param_pointee_array_shape)
             mark_lent_param(s, param)
-            return 1
+            return true
         # AGAST #2075: `p:& *T` (T an integer or a struct) is a borrow of a
         # pointer variable, and like the integer case `p` reads as the
         # referent: the `*T` value.  Bind it as a `*T` local whose slot is the
@@ -248,20 +248,20 @@ fn bind_scalar_borrow_param(s: *EmitterState, param: *Param, alloca_reg: i32) ->
                 let bloc: *LocalVar = find_local_struct_name(s, param.name)
                 lv_set_pointee_array_shape(bloc, param.param_pointee_array_shape)
                 name_array_ptr_param(s, param)
-                return 1
+                return true
             # AGAST #2086: and `p:& *bool`, `*f32`, `*f64`: left to the normal
             # path, `*p` read the borrow slot as the pointer's referent, so
             # `*p = 3.0` stored a double where the `*f64` lives (invalid IR) and
             # `*p = true` refused a `bool` as a pointer.
             let float_or_bool: bool = ipt == TypeKind.Bool or ipt == TypeKind.F32 or ipt == TypeKind.F64
-            if is_borrow_scalar_kind(ipt) == 0 and ipt != TypeKind.Struct and float_or_bool == false
-                return 0
+            if not is_borrow_scalar_kind(ipt) and ipt != TypeKind.Struct and float_or_bool == false
+                return false
             if ipt == TypeKind.Struct and param.param_type_name.len <= 0
-                return 0
+                return false
             let pslot: i32 = emit_borrow_slot_load(s, alloca_reg)
             add_local_full(s, param.name, pslot, TypeKind.Ptr, param.param_type_name, ipt, 0, TypeKind.Void)
             set_local_inner_ref(s, param.name, param.param_inner_ref)   # AGAST #2399: `p:& @S`
-            return 1
+            return true
         _ => pass
     # AGAST #2372: `p:& **S` the same way, as a `**S` local.
     if param_borrows_struct_ptr_ptr(param) == 1
@@ -269,21 +269,21 @@ fn bind_scalar_borrow_param(s: *EmitterState, param: *Param, alloca_reg: i32) ->
         add_local_full(s, param.name, ppslot, TypeKind.PtrPtr, param.param_type_name, TypeKind.Ptr, 0, TypeKind.Void)
         set_local_inner_pointee(s, param.name, param.param_inner_pointee_type)
         set_local_inner_ref(s, param.name, param.param_inner_ref)
-        return 1
+        return true
     # AGAST #2994: `b:& bool` the same way, as a `bool` local whose slot is
     # the caller's: i1, the one byte every `bool` place holds its value in
     # (a `bool` local keeps it in the low byte of a wider slot).
     # AGAST #1668: and `x:& f32` / `x:& f64`, as a float local: `x` reads the
     # caller's float, `x = x + 1.0` writes it, `@&x` is the caller's pointer.
     let float_pt: bool = pt == TypeKind.F32 or pt == TypeKind.F64
-    if is_borrow_scalar_kind(pt) == 0 and pt != TypeKind.Bool and float_pt == false
-        return 0
+    if not is_borrow_scalar_kind(pt) and pt != TypeKind.Bool and float_pt == false
+        return false
     let slot: i32 = emit_borrow_slot_load(s, alloca_reg)
     add_local(s, param.name, slot, pt)
     if pt == TypeKind.Bool
         local_at(s, (s.fcx.locals.len() as i32) - 1).is_bool = 1
     mark_lent_param(s, param)
-    return 1
+    return true
 
 # AGAST #3131: the inner pointee a pointer or reference param's local records.
 # An `@*T` / `@&*T` param records T as a `**T` does (T is the `*T`'s pointee),
@@ -332,7 +332,7 @@ fn mark_lent_param(s: *EmitterState, param: *Param)
     if param.is_borrow != 1 or param.param_type != TypeKind.MutRef
         return
     let pt: TypeKind = param.param_pointee_type
-    if pt != TypeKind.Struct and pt != TypeKind.Array and is_borrow_scalar_kind(pt) == 0
+    if pt != TypeKind.Struct and pt != TypeKind.Array and not is_borrow_scalar_kind(pt)
         return
     lv_set_is_lent(loc, 1)
 
@@ -349,16 +349,16 @@ fn emit_borrow_slot_load(s: *EmitterState, alloca_reg: i32) -> i32
 # register (locals are keyed by register number), and the param registers
 # exactly like a spilled struct param.  Writes to the param stay local.
 # Returns 0 for every other param.
-fn bind_byval_param(s: *EmitterState, param: *Param) -> i32
-    if param_uses_byval(s, param) == 0
-        return 0
+fn bind_byval_param(s: *EmitterState, param: *Param) -> bool
+    if not param_uses_byval(s, param)
+        return false
     let slot: i32 = next_reg(s)
     let name: StrView = param.name
     let name_ir: String = ir_name(name)
     format_into(s, "  %.{slot} = getelementptr i8, ptr %{name_ir.as_view()}.arg, i64 0  ; #1739 byval param\n")
     add_local_struct(s, name, slot, param.param_type, param.param_type_name)
     set_local_fn_sig(s, name, param.fn_sig)  # AGAST #1671
-    return 1
+    return true
 
 # AGAST #2287: bind a by-value `[N]T` param (`[N x T] %a.arg`, as in ritz0) to
 # a slot of its own, registered as an array local: it is the callee's copy, and
@@ -366,13 +366,13 @@ fn bind_byval_param(s: *EmitterState, param: *Param) -> i32
 # AGAST #2306: a large one arrives `ptr byval([N x T])`, which already IS the
 # callee's copy: a no-op GEP names it as a `%.N` slot, as bind_byval_param does,
 # with no first-class `store [N x T]`.
-fn bind_array_param(s: *EmitterState, param: *Param) -> i32
+fn bind_array_param(s: *EmitterState, param: *Param) -> bool
     if param.param_type != TypeKind.Array
-        return 0
+        return false
     let slot: i32 = next_reg(s)
     let name: StrView = param.name
     let name_ir: String = ir_name(name)
-    if array_param_uses_byval(s, param) == 1
+    if array_param_uses_byval(s, param)
         format_into(s, "  %.{slot} = getelementptr i8, ptr %{name_ir.as_view()}.arg, i64 0  ; #2306 byval array param\n")
     else
         entry_alloca_reg_begin(s, slot)
@@ -386,7 +386,7 @@ fn bind_array_param(s: *EmitterState, param: *Param) -> i32
     let arr: *LocalVar = find_local_struct_name(s, name)
     lv_set_array_elem_pointee(arr, param.param_array_elem_pointee)   # AGAST #2343
     lv_set_array_shape(arr, param.param_array_shape)   # AGAST #3634: an N-D local
-    return 1
+    return true
 
 # Spill a bool parameter into an i64 slot and register it as TypeKind.I64.
 #
@@ -528,23 +528,23 @@ fn tag_intrinsic_target_features(s: *EmitterState, attr_pos: i64)
     out_insert(s, attr_pos, attrs.as_view())
 
 # 1 for an async fn's poll fn: its name ends in `$poll` (async_lower).
-fn fn_name_ends_poll(f: *FnDef) -> i32
+fn fn_name_ends_poll(f: *FnDef) -> bool
     if f.name.ends_with("$poll")
-        return 1
-    0
+        return true
+    false
 
 # AGAST #4609: 1 for a generated `E.from` (§10.4): every object that uses it
 # defines its own internal copy, as an instance's (two files' enums `E` each
 # generate one).  Not async_lower's injected `future_poll` (each unit's own
 # copy, merged weak_odr), nor a monomorph instance ('$'), whose
 # `from_generated` its clone leaves unset.
-fn fn_is_enum_from(f: *FnDef) -> i32
+fn fn_is_enum_from(f: *FnDef) -> bool
     if f == null or f.from_generated != 1
-        return 0
+        return false
     let name: StrView = f.name
     if name.ends_with("__from") and name.find_byte('$') == name.len
-        return 1
-    0
+        return true
+    false
 
 # 1 when fn_linkage gives the fn an ODR linkage (linkonce_odr / weak_odr).
 fn fn_is_odr(is_main: bool, is_monomorph: bool, is_pub: i32, from_generated: i32) -> bool
@@ -617,7 +617,7 @@ fn emit_fn(s: *EmitterState, f: *FnDef)
     # paying ~80 bytes per declare for fns this module doesn't reach.
     # AGAST #3585: an eligible [[inline]] import is the exception, defined
     # available_externally below (fn_inline_import, ast_helpers.ritz).
-    if f.is_local == 0 and f.body != null and fn_inline_import(s.sym.mono.pctx, f) == 0
+    if f.is_local == 0 and f.body != null and not fn_inline_import(s.sym.mono.pctx, f)
         # Side-channel: register so emit_extern_declarations doesn't
         # accidentally emit a `(...)` fallback declare for fns we'd
         # otherwise resolve concretely.  Actually we don't add_extern
@@ -673,17 +673,17 @@ fn emit_fn(s: *EmitterState, f: *FnDef)
             name_i = name_i + 1
     # AGAST #4609: a generated `E.from` is each object's own copy, as an
     # instance is (fn_linkage): two files' enums `E` each have one.
-    let own_copy: bool = is_monomorph or fn_is_enum_from(f) == 1
+    let own_copy: bool = is_monomorph or fn_is_enum_from(f)
     # An async fn's poll fn (`go$poll`, async_lower) is no instance: the
     # importer calls the one its definer's object has, `linkonce_odr` as
     # before #4609.  Its name is the async fn's, which is one per program.
-    let poll_odr: bool = is_monomorph and fn_name_ends_poll(f) == 1
+    let poll_odr: bool = is_monomorph and fn_name_ends_poll(f)
     if f.is_local == 0
         # AGAST #3585: an imported [[inline]] fn, a body for -O2 to inline;
         # the defining module's object has the symbol.
         format_into(s, "define available_externally ")
     else
-        if fn_private_free(f) == 1
+        if fn_private_free(f)
             # AGAST #4356: a private free fn is external but mangled (below),
             # so a generic's instance emitted in another object can call it.
             format_into(s, "define ")
@@ -695,7 +695,7 @@ fn emit_fn(s: *EmitterState, f: *FnDef)
                 emit_odr_comdat_start(s, f.name, strview_empty())
             emit_sv(s, fn_linkage(is_main, own_copy, f.is_pub, f.from_generated))
     emit_sv(s, fn_callconv_kw(s.sym.mono.pctx, f))   # [[callconv = "win64"]] (AGAST #1879)
-    if s.fcx.ret_sret == 1
+    if s.fcx.ret_sret
         format_into(s, "void")
     else
         emit_fn_ret_llvm_type(s, f)   # AGAST #2302: `-> [N]T` is `[N x T]`
@@ -705,7 +705,7 @@ fn emit_fn(s: *EmitterState, f: *FnDef)
 
     var param2: *Param = f.params
     var first2: i32 = 1
-    if s.fcx.ret_sret == 1
+    if s.fcx.ret_sret
         emit_sret_attr(s, f.return_type_name)
         format_into(s, "%ret.sret")
         first2 = 0
@@ -731,7 +731,7 @@ fn emit_fn(s: *EmitterState, f: *FnDef)
     # body is asm only (emit_naked_fn_body drops every other statement), so
     # loop-idiom has no loop to rewrite, and there is no prologue to align.
     # Same for `_start` below and runtime/*.ll.  Revisit if that changes.
-    if fn_is_naked(s.sym.mono.pctx, f) == 1
+    if fn_is_naked(s.sym.mono.pctx, f)
         format_into(s, ") naked noinline {\nentry:\n")
         emit_naked_fn_body(s, f)
         format_into(s, "}\n\n")
@@ -753,10 +753,10 @@ fn emit_fn(s: *EmitterState, f: *FnDef)
             emit_bool_param_spill(s, param3)
             param3 = param3.next
             continue
-        if bind_byval_param(s, param3) == 1   # AGAST #1739
+        if bind_byval_param(s, param3)   # AGAST #1739
             param3 = param3.next
             continue
-        if bind_array_param(s, param3) == 1   # AGAST #2287
+        if bind_array_param(s, param3)   # AGAST #2287
             param3 = param3.next
             continue
         let alloca_reg: i32 = entry_alloca_begin(s)
@@ -771,7 +771,7 @@ fn emit_fn(s: *EmitterState, f: *FnDef)
         # For pointer-to-struct params like *Vec<u8>, we need both:
         # - param_pointee_type (TypeKind.Struct) to know it's a pointer to struct
         # - param_type_name ("Vec$u8") to mangle method calls correctly
-        if bind_scalar_borrow_param(s, param3, alloca_reg) == 1
+        if bind_scalar_borrow_param(s, param3, alloca_reg)
             param3 = param3.next
             continue
         match param3.param_type
@@ -799,11 +799,11 @@ fn emit_fn(s: *EmitterState, f: *FnDef)
     var stmt: *Stmt = f.body
     while stmt != null
         # AGAST #2279: a `c:& C` tail in a `-> C` fn returns the referent.
-        if stmt.next == null and emit_array_return_if_stmt(s, stmt, ret_array_of(f)) == 1
+        if stmt.next == null and emit_array_return_if_stmt(s, stmt, ret_array_of(f))
             has_explicit_return = true   # AGAST #2305: a tail `if` / `else` of arrays
             stmt = stmt.next
             continue
-        if stmt.next == null and stmt.kind == StmtKind.Expr and emit_lent_return(s, stmt.expr, f.return_type) == 1
+        if stmt.next == null and stmt.kind == StmtKind.Expr and emit_lent_return(s, stmt.expr, f.return_type)
             has_explicit_return = true
             stmt = stmt.next
             continue
@@ -815,7 +815,7 @@ fn emit_fn(s: *EmitterState, f: *FnDef)
             has_explicit_return = true
             struct_return_as_int_refused(s, stmt.expr, f.return_type)   # AGAST #3008
             own_tail_moves(s, stmt.expr)   # AGAST #2158: the tail is moved out
-            if emit_array_return(s, stmt.expr, ret_array_of(f)) == 1
+            if emit_array_return(s, stmt.expr, ret_array_of(f))
                 has_explicit_return = true   # AGAST #2302: a `-> [N]T` tail is returned whole
             # Special handling for struct literal returns
             else if stmt.expr.kind == ExprKind.StructLit and f.return_type == TypeKind.Struct
@@ -827,7 +827,7 @@ fn emit_fn(s: *EmitterState, f: *FnDef)
                 format_into(s, "{struct_name_ir.as_view()}\n")
                 entry_alloca_reg_end(s)
                 emit_struct_lit_to_alloca(s, stmt.expr, alloca_reg)
-                if s.fcx.ret_sret == 1
+                if s.fcx.ret_sret
                     emit_sret_ret_from_ptr(s, alloca_reg)   # AGAST #1730
                 else
                     # Load the struct value and return it
@@ -842,7 +842,7 @@ fn emit_fn(s: *EmitterState, f: *FnDef)
                 # `return e` is, so `p[i]` / `(*r)[i]` of a `C` loads it.
                 if stmt.expr.kind == ExprKind.Ident
                     let local: *LocalVar = struct_value_local(s, stmt.expr)
-                    if local != null and s.fcx.ret_sret == 1
+                    if local != null and s.fcx.ret_sret
                         emit_sret_ret_from_ptr(s, find_local(s, stmt.expr.ident).unwrap_or(-1))   # AGAST #1730
                     else if local != null
                         let loc: i32 = find_local(s, stmt.expr.ident).unwrap_or(-1)
@@ -852,20 +852,20 @@ fn emit_fn(s: *EmitterState, f: *FnDef)
                         # %Span$u8; a `-> StrView` fn returns it as a %StrView.
                         var ret_name: StrView = lv_name(local)
                         var ret_val: i32 = val
-                        if is_layout_equiv_pair(lv_name(local), s.fcx.ret_type_name) == 1
+                        if is_layout_equiv_pair(lv_name(local), s.fcx.ret_type_name)
                             ret_val = rebuild_layout_equiv(s, val, lv_name(local), s.fcx.ret_type_name)
                             ret_name = s.fcx.ret_type_name
                         format_into(s, "  ret ")
                         emit_llvm_type_struct(s, TypeKind.Struct, ret_name)
                         format_into(s, " %.{ret_val}\n")
-                    else if s.fcx.ret_sret == 1
+                    else if s.fcx.ret_sret
                         emit_sret_ret_value(s, emit_struct_copy(s, stmt.expr, TypeKind.Struct))   # AGAST #1730
                     else
                         let val: i32 = emit_struct_copy(s, stmt.expr, TypeKind.Struct)
                         format_into(s, "  ret ")
                         emit_llvm_type_struct(s, TypeKind.Struct, s.fcx.ret_type_name)
                         format_into(s, " %.{val}\n")
-                else if s.fcx.ret_sret == 1
+                else if s.fcx.ret_sret
                     emit_sret_ret_value(s, ret_struct_copy(s, stmt.expr, s.fcx.ret_type_name))   # AGAST #1730
                 else
                     # Function call or other expression returning struct.
@@ -1042,7 +1042,7 @@ fn emit_impl_method(s: *EmitterState, ib: *ImplBlock, method: *FnDef)
     # emit_llvm_type which preserves the legacy i64 default for
     # TypeKind.Struct-without-name (impl methods whose return slot lost the
     # name during parse — strview_slice etc. land here).
-    if s.fcx.ret_sret == 1
+    if s.fcx.ret_sret
         format_into(s, "void")
     else
         emit_method_ret_type(s, method)
@@ -1052,7 +1052,7 @@ fn emit_impl_method(s: *EmitterState, ib: *ImplBlock, method: *FnDef)
 
     var param: *Param = method.params
     var first: bool = true
-    if s.fcx.ret_sret == 1
+    if s.fcx.ret_sret
         emit_sret_attr(s, method.return_type_name)
         format_into(s, "%ret.sret")
         first = false
@@ -1066,7 +1066,7 @@ fn emit_impl_method(s: *EmitterState, ib: *ImplBlock, method: *FnDef)
         first = false
         # A lent `self` (task-99 cluster #1): callers pass the receiver as
         # `ptr <reg>`.  A by-value one is a by-value param (AGAST #2393).
-        if param_self_is_ptr(param) == 1
+        if param_self_is_ptr(param)
             format_into(s, "ptr")
         else
             # emit_llvm_type_struct so struct params declare `%Tag` rather
@@ -1098,33 +1098,33 @@ fn emit_impl_method(s: *EmitterState, ib: *ImplBlock, method: *FnDef)
         # levels or more from its struct (`**S`, `@*S`) is bound at the levels it
         # declares, as any such param is: `self` is the pointer to the pointer,
         # so `*self` is the `*S` and `f(self)` passes the `**S` (AGAST #3071).
-        let p2_self_ptr: i32 = param_self_is_ptr(param2)   # arrives as a `ptr`
-        let p2_is_self: i32 = (p2_self_ptr == 1 and self_struct_levels(param2) < 2) as i32
-        if p2_is_self == 0 and bind_byval_param(s, param2) == 1   # AGAST #1739
+        let p2_self_ptr: bool = param_self_is_ptr(param2)   # arrives as a `ptr`
+        let p2_is_self: bool = p2_self_ptr and self_struct_levels(param2) < 2
+        if not p2_is_self and bind_byval_param(s, param2)   # AGAST #1739
             param2 = param2.next
             continue
-        if p2_is_self == 0 and bind_array_param(s, param2) == 1   # AGAST #2287
+        if not p2_is_self and bind_array_param(s, param2)   # AGAST #2287
             param2 = param2.next
             continue
         let alloca_reg: i32 = entry_alloca_begin(s)
-        if p2_self_ptr == 1
+        if p2_self_ptr
             format_into(s, "ptr")
         else
             emit_llvm_type_struct(s, param2.param_type, param2.param_type_name)
         format_into(s, "\n")
         entry_alloca_end(s)
         format_into(s, "  store ")
-        if p2_self_ptr == 1
+        if p2_self_ptr
             format_into(s, "ptr")
         else
             emit_llvm_type_struct(s, param2.param_type, param2.param_type_name)
         let param2_ir: String = ir_name(param2.name)
         format_into(s, " %{param2_ir.as_view()}.arg, ptr %.{alloca_reg}\n")
         # Track parameter type including struct name for method calls
-        if p2_is_self == 0 and bind_scalar_borrow_param(s, param2, alloca_reg) == 1
+        if not p2_is_self and bind_scalar_borrow_param(s, param2, alloca_reg)
             param2 = param2.next
             continue
-        if p2_is_self == 1
+        if p2_is_self
             # Register `self` as a pointer-to-struct local so `self.field`
             # member access resolves via the impl type. (task-99 cluster #1)
             # AGAST #3079: `self: @C` is an `@C`, read-only (was a `*C` plus
@@ -1176,11 +1176,11 @@ fn emit_impl_method(s: *EmitterState, ib: *ImplBlock, method: *FnDef)
     var has_explicit_return: bool = false
     var stmt: *Stmt = method.body
     while stmt != null
-        if stmt.next == null and emit_array_return_if_stmt(s, stmt, ret_array_of(method)) == 1
+        if stmt.next == null and emit_array_return_if_stmt(s, stmt, ret_array_of(method))
             has_explicit_return = true   # AGAST #2305: a tail `if` / `else` of arrays
             stmt = stmt.next
             continue
-        if stmt.next == null and stmt.kind == StmtKind.Expr and emit_lent_return(s, stmt.expr, method.return_type) == 1
+        if stmt.next == null and stmt.kind == StmtKind.Expr and emit_lent_return(s, stmt.expr, method.return_type)
             has_explicit_return = true   # AGAST #2279, as in emit_fn
             stmt = stmt.next
             continue
@@ -1189,7 +1189,7 @@ fn emit_impl_method(s: *EmitterState, ib: *ImplBlock, method: *FnDef)
             has_explicit_return = true   # AGAST #4072: a procedure's tail is a statement
             struct_return_as_int_refused(s, stmt.expr, method.return_type)   # AGAST #3008
             own_tail_moves(s, stmt.expr)   # AGAST #2158
-            if emit_array_return(s, stmt.expr, ret_array_of(method)) == 1
+            if emit_array_return(s, stmt.expr, ret_array_of(method))
                 has_explicit_return = true   # AGAST #2302: a `-> [N]T` tail is returned whole
             # Special handling for struct literal returns
             else if stmt.expr.kind == ExprKind.StructLit and method.return_type == TypeKind.Struct
@@ -1201,7 +1201,7 @@ fn emit_impl_method(s: *EmitterState, ib: *ImplBlock, method: *FnDef)
                 format_into(s, "{struct_name_ir.as_view()}\n")
                 entry_alloca_reg_end(s)
                 emit_struct_lit_to_alloca(s, stmt.expr, alloca_reg)
-                if s.fcx.ret_sret == 1
+                if s.fcx.ret_sret
                     emit_sret_ret_from_ptr(s, alloca_reg)   # AGAST #1730
                 else
                     # Load the struct value and return it
@@ -1251,10 +1251,10 @@ fn emit_impl_method(s: *EmitterState, ib: *ImplBlock, method: *FnDef)
                     # aggregate, so it takes the value path, as in emit_fn.
                     let tail_is_local: i32 = (stmt.expr.kind == ExprKind.Ident and find_local(s, stmt.expr.ident).is_some()) as i32
                     let tail_holds_ptr: i32 = (tail_is_local == 1 and struct_value_local(s, stmt.expr) == null) as i32
-                    if tail_holds_ptr == 1 and s.fcx.ret_sret == 1
+                    if tail_holds_ptr == 1 and s.fcx.ret_sret
                         let spp: i32 = ir_inttoptr_ptr(s.ir.out, @s.fcx.reg_counter, val)
                         emit_sret_ret_from_ptr(s, spp)   # AGAST #1730
-                    else if s.fcx.ret_sret == 1
+                    else if s.fcx.ret_sret
                         emit_sret_ret_value(s, val)   # AGAST #1730
                     else if tail_holds_ptr == 1
                         let pp: i32 = ir_inttoptr_ptr(s.ir.out, @s.fcx.reg_counter, val)
@@ -1316,24 +1316,24 @@ fn emit_string_constants(s: *EmitterState)
 # AGAST #3585: 1 if this .ll defines imported `f` available_externally: an
 # eligible [[inline]] fn (fn_inline_import) whose name this file doesn't
 # define itself.  emit_module's fn loop emits exactly these.
-fn inline_import_defines(ctx: *ParseCtx, m: *Module, f: *FnDef) -> i32
-    if f.is_local != 0 or fn_inline_import(ctx, f) == 0
-        return 0
-    if is_local_function(m, f.name) == 1
-        return 0
-    1
+fn inline_import_defines(ctx: *ParseCtx, m: *Module, f: *FnDef) -> bool
+    if f.is_local != 0 or not fn_inline_import(ctx, f)
+        return false
+    if is_local_function(m, f.name)
+        return false
+    true
 
 # 1 if some fn named `name` is one inline_import_defines picks, so no
 # `declare` of it may be emitted beside its definition.
-fn inline_import_defined(ctx: *ParseCtx, m: *Module, name_sv: StrView) -> i32
+fn inline_import_defined(ctx: *ParseCtx, m: *Module, name_sv: StrView) -> bool
     var f: *FnDef = m.functions
     while f != null
-        if f.name.eq(name_sv) and inline_import_defines(ctx, m, f) == 1
-            return 1
+        if f.name.eq(name_sv) and inline_import_defines(ctx, m, f)
+            return true
         f = f.next
-    0
+    false
 
-fn is_local_function(m: *Module, name: StrView) -> i32
+fn is_local_function(m: *Module, name: StrView) -> bool
     var f: *FnDef = m.functions
     while f != null
         # AGAST #194: a fn is "local" only when this .ll actually
@@ -1343,8 +1343,8 @@ fn is_local_function(m: *Module, name: StrView) -> i32
         # files carry is_local == 0 and must NOT short-circuit the
         # extern-declare path here — otherwise call sites in the
         # current .ll would reference unresolved symbols.
-        if f.body != null and f.is_local == 1 and name_eq(f.name, name) == 1
-            return 1
+        if f.body != null and f.is_local == 1 and f.name.eq(name)
+            return true
         f = f.next
     # Also check impl block methods (mangled as Type_method). Without this,
     # emit_extern_declarations emits a conflicting `declare` for any impl
@@ -1356,71 +1356,71 @@ fn is_local_function(m: *Module, name: StrView) -> i32
     # extern-declare suppression check.
     let method: *FnDef = find_impl_method_by_symbol(m, name)
     if method != null and method.is_local == 1
-        return 1
-    0
+        return true
+    false
 
 # AGAST #167: Recognize LLVM x86 intrinsic names registered as externs by
 # emit_x86_simd_intrinsic.  These need typed `declare <vec> @llvm.x86.foo(<vec>...)`
 # instead of the generic `declare i64 @name(...)`.
-fn is_llvm_x86_intrinsic_name(name: StrView) -> i32
+fn is_llvm_x86_intrinsic_name(name: StrView) -> bool
     # Cheap prefix match on "llvm.x86.".
     if name.len < 9
-        return 0
+        return false
     if name.get(0) != 'l'
-        return 0
+        return false
     if name.get(1) != 'l'
-        return 0
+        return false
     if name.get(2) != 'v'
-        return 0
+        return false
     if name.get(3) != 'm'
-        return 0
+        return false
     if name.get(4) != '.'
-        return 0
+        return false
     if name.get(5) != 'x'
-        return 0
+        return false
     if name.get(6) != '8'
-        return 0
+        return false
     if name.get(7) != '6'
-        return 0
+        return false
     if name.get(8) != '.'
-        return 0
-    1
+        return false
+    true
 
 # Emit a `declare` for one of the supported x86 SIMD LLVM intrinsics.  Keeps
 # signature data co-located with name detection so the ritz1 dispatch and
 # the module-level extern emission stay in sync.
 fn emit_llvm_x86_intrinsic_decl(s: *EmitterState, name_sv: StrView)
-    if name_eq(name_sv, "llvm.x86.sha256rnds2") == 1
+    if name_sv.eq("llvm.x86.sha256rnds2")
         format_into(s, "declare <4 x i32> @llvm.x86.sha256rnds2(<4 x i32>, <4 x i32>, <4 x i32>)\n")
         return
-    if name_eq(name_sv, "llvm.x86.sha256msg1") == 1
+    if name_sv.eq("llvm.x86.sha256msg1")
         format_into(s, "declare <4 x i32> @llvm.x86.sha256msg1(<4 x i32>, <4 x i32>)\n")
         return
-    if name_eq(name_sv, "llvm.x86.sha256msg2") == 1
+    if name_sv.eq("llvm.x86.sha256msg2")
         format_into(s, "declare <4 x i32> @llvm.x86.sha256msg2(<4 x i32>, <4 x i32>)\n")
         return
-    if name_eq(name_sv, "llvm.x86.aesni.aesenc") == 1
+    if name_sv.eq("llvm.x86.aesni.aesenc")
         format_into(s, "declare <2 x i64> @llvm.x86.aesni.aesenc(<2 x i64>, <2 x i64>)\n")
         return
-    if name_eq(name_sv, "llvm.x86.aesni.aesenclast") == 1
+    if name_sv.eq("llvm.x86.aesni.aesenclast")
         format_into(s, "declare <2 x i64> @llvm.x86.aesni.aesenclast(<2 x i64>, <2 x i64>)\n")
         return
-    if name_eq(name_sv, "llvm.x86.aesni.aesdec") == 1
+    if name_sv.eq("llvm.x86.aesni.aesdec")
         format_into(s, "declare <2 x i64> @llvm.x86.aesni.aesdec(<2 x i64>, <2 x i64>)\n")
         return
-    if name_eq(name_sv, "llvm.x86.aesni.aesdeclast") == 1
+    if name_sv.eq("llvm.x86.aesni.aesdeclast")
         format_into(s, "declare <2 x i64> @llvm.x86.aesni.aesdeclast(<2 x i64>, <2 x i64>)\n")
         return
-    if name_eq(name_sv, "llvm.x86.aesni.aesimc") == 1
+    if name_sv.eq("llvm.x86.aesni.aesimc")
         format_into(s, "declare <2 x i64> @llvm.x86.aesni.aesimc(<2 x i64>)\n")
         return
-    if name_eq(name_sv, "llvm.x86.aesni.aeskeygenassist") == 1
+    if name_sv.eq("llvm.x86.aesni.aeskeygenassist")
         format_into(s, "declare <2 x i64> @llvm.x86.aesni.aeskeygenassist(<2 x i64>, i8)\n")
         return
-    if name_eq(name_sv, "llvm.x86.sse2.psad.bw") == 1
+    if name_sv.eq("llvm.x86.sse2.psad.bw")
         format_into(s, "declare <2 x i64> @llvm.x86.sse2.psad.bw(<16 x i8>, <16 x i8>)\n")
         return
-    if name_eq(name_sv, "llvm.x86.pclmulqdq") == 1
+    if name_sv.eq("llvm.x86.pclmulqdq")
         format_into(s, "declare <2 x i64> @llvm.x86.pclmulqdq(<2 x i64>, <2 x i64>, i8)\n")
         return
     # Unknown llvm.x86.* — fall back to a vague declare so the IR at least
@@ -1429,15 +1429,15 @@ fn emit_llvm_x86_intrinsic_decl(s: *EmitterState, name_sv: StrView)
     format_into(s, "declare void @{name_ir.as_view()}(...)\n")
 
 # AGAST #1739: 1 when `f` has a large by-value struct param (param_uses_byval).
-fn fn_has_byval_param(s: *EmitterState, f: *FnDef) -> i32
+fn fn_has_byval_param(s: *EmitterState, f: *FnDef) -> bool
     if f == null
-        return 0
+        return false
     var p: *Param = f.params
     while p != null
-        if param_uses_byval(s, p) == 1
-            return 1
+        if param_uses_byval(s, p)
+            return true
         p = p.next
-    0
+    false
 
 # Refuse each param of `f` passed `ptr byval` at 4 GiB or more, at its name,
 # in ritz0's words (AGAST #3668).  Every fn, method and extern the module
@@ -1471,17 +1471,17 @@ fn emit_declare_attrs_nl(s: *EmitterState)
 # `is_method` = 1 for an impl method: emit_impl_method spells its `self`
 # param as plain `ptr` whatever its declared type, so the declare must too.
 fn emit_concrete_extern_declare(s: *EmitterState, f: *FnDef, name: StrView, is_method: i32)
-    let sret: i32 = struct_ret_uses_sret(s, f.return_type, f.return_type_name)
+    let sret: bool = struct_ret_uses_sret(s, f.return_type, f.return_type_name)
     format_into(s, "declare ")
     emit_sv(s, fn_callconv_kw(s.sym.mono.pctx, f))
-    if sret == 1
+    if sret
         format_into(s, "void")
     else
         emit_fn_ret_llvm_type(s, f)   # AGAST #2302
     let name_ir: String = ir_name(name)
     format_into(s, " @{name_ir.as_view()}(")
     var first: bool = true
-    if sret == 1
+    if sret
         let ret_type_ir: String = ir_name(f.return_type_name)
         format_into(s, "ptr sret(%{ret_type_ir.as_view()})")
         first = false
@@ -1495,7 +1495,7 @@ fn emit_concrete_extern_declare(s: *EmitterState, f: *FnDef, name: StrView, is_m
         if not first
             format_into(s, ", ")
         first = false
-        if is_method == 1 and param_self_is_ptr(p) == 1
+        if is_method == 1 and param_self_is_ptr(p)
             format_into(s, "ptr")
         else
             emit_param_llvm_type(s, p)
@@ -1504,14 +1504,14 @@ fn emit_concrete_extern_declare(s: *EmitterState, f: *FnDef, name: StrView, is_m
     emit_declare_attrs_nl(s)
 
 # The hooks emit_platform_hooks defines weak in a test binary.
-fn is_platform_hook_name(name: StrView) -> i32
-    if name_eq(name, "ritz_platform_fatal") == 1
-        return 1
-    if name_eq(name, "ritz_platform_page_map") == 1
-        return 1
-    if name_eq(name, "ritz_platform_page_unmap") == 1
-        return 1
-    0
+fn is_platform_hook_name(name: StrView) -> bool
+    if name.eq("ritz_platform_fatal")
+        return true
+    if name.eq("ritz_platform_page_map")
+        return true
+    if name.eq("ritz_platform_page_unmap")
+        return true
+    false
 
 # AGAST #4853: `declare <ret> @sym(ptr, i64, ...)`, the typed prototype of a
 # callee typed_proto_callee accepts (emit_expr_call calls it the same way).
@@ -1538,17 +1538,17 @@ fn emit_extern_declarations(s: *EmitterState)
         # by emit_x86_simd_intrinsic.  Detect by `llvm.x86.` prefix and emit
         # the right vector signature; everything else falls through to the
         # generic `declare i64 @name(...)` path below.
-        if is_llvm_x86_intrinsic_name(ex_name) == 1
+        if is_llvm_x86_intrinsic_name(ex_name)
             emit_llvm_x86_intrinsic_decl(s, ex_name)
             continue
         # A test binary defines the platform hooks weak (emit_platform_hooks);
         # a `declare` beside that `define` is an invalid redefinition (#4648:
         # gvec's generic Vec.set calls `extern fn ritz_platform_fatal`).
-        if g_emit_test_table == 1 and is_platform_hook_name(ex_name) == 1
+        if g_emit_test_table == 1 and is_platform_hook_name(ex_name)
             continue
         # Skip if this function is defined in this module (an [[inline]]
         # import defined available_externally included, AGAST #3585)
-        if is_local_function(s.sym.module, ex_name) == 0 and inline_import_defined(s.sym.mono.pctx, s.sym.module, ex_name) == 0
+        if not is_local_function(s.sym.module, ex_name) and not inline_import_defined(s.sym.mono.pctx, s.sym.module, ex_name)
                 # Look up the function's return type from its definition
                 var fn_def: *FnDef = find_fn(s, ex_name)
                 # AGAST #1518: an imported impl method (`Type_method`) is not
@@ -1563,14 +1563,14 @@ fn emit_extern_declarations(s: *EmitterState)
                 # symbol its defining object defines (fn_symbol); a method is
                 # not (twins may not share `T_m`, type_twins.ritz).
                 var sym: StrView = ex_name
-                if is_method == 0 and fn_private_free(fn_def) == 1
+                if is_method == 0 and fn_private_free(fn_def)
                     sym = fn_symbol(fn_def)
                 if typed_proto_callee(s, fn_def, is_method == 1)
                     emit_typed_proto_declare(s, fn_def, sym)   # AGAST #4853
-                else if fn_has_byval_param(s, fn_def) == 1 or ret_array_of(fn_def) != null
+                else if fn_has_byval_param(s, fn_def) or ret_array_of(fn_def) != null
                     # AGAST #2302: a `-> [N]T` is declared `[N x T]`, its signature whole.
                     emit_concrete_extern_declare(s, fn_def, sym, is_method)   # AGAST #1739
-                else if fn_def != null and struct_ret_uses_sret(s, fn_def.return_type, fn_def.return_type_name) == 1
+                else if fn_def != null and struct_ret_uses_sret(s, fn_def.return_type, fn_def.return_type_name)
                     # AGAST #1730 — the call sites pass `ptr sret(%T)`.
                     let sym_ir: String = ir_name(sym)
                     format_into(s, "declare ")
@@ -1611,37 +1611,37 @@ fn emit_extern_declarations(s: *EmitterState)
 # structs (TypeKind.Array whose elem is TypeKind.Struct) require the dependent
 # struct's body to be in scope before the use, so they DO count.
 # ritz-task-169.
-fn struct_deps_satisfied(s: *EmitterState, st: *StructDef) -> i32
+fn struct_deps_satisfied(s: *EmitterState, st: *StructDef) -> bool
     var field: *StructField = st.fields
     while field != null
         match field.field_type
             TypeKind.Struct =>
                 if field.field_type_name.ptr != null
                     if field.field_type_name.len > 0
-                        if was_struct_emitted(s, field.field_type_name) == 0
-                            return 0
+                        if not was_struct_emitted(s, field.field_type_name)
+                            return false
             TypeKind.Array =>
                 if field.array_elem_type == TypeKind.Struct
                     if field.array_elem_type_name.ptr != null
                         if field.array_elem_type_name.len > 0
-                            if was_struct_emitted(s, field.array_elem_type_name) == 0
-                                return 0
+                            if not was_struct_emitted(s, field.array_elem_type_name)
+                                return false
                 # AGAST #2097: `m: [2][2]P` holds P by value too.
                 let fsh: *ArrayShape = field.array_shape
                 if fsh != null and fsh.leaf_type == TypeKind.Struct and fsh.leaf_name.len > 0
-                    if was_struct_emitted(s, fsh.leaf_name) == 0
-                        return 0
+                    if not was_struct_emitted(s, fsh.leaf_name)
+                        return false
             _ => pass
         field = field.next
-    1
+    true
 
 # Emit a single `%Name = type { ... }` definition and mark it emitted.
 fn emit_one_struct_type(s: *EmitterState, st: *StructDef)
     mark_struct_emitted(s, st.name)
     let name_ir: String = ir_name(st.name)
     # `[[packed]]` (AGAST #1847): an LLVM packed struct, no padding.
-    let packed: i32 = struct_is_packed(s.sym.mono.pctx, st)
-    if packed == 1
+    let packed: bool = struct_is_packed(s.sym.mono.pctx, st)
+    if packed
         format_into(s, "%{name_ir.as_view()} = type <{")
     else
         format_into(s, "%{name_ir.as_view()} = type {")
@@ -1653,7 +1653,7 @@ fn emit_one_struct_type(s: *EmitterState, st: *StructDef)
         first = false
         emit_field_llvm_type(s, field)
         field = field.next
-    if packed == 1
+    if packed
         format_into(s, "}>\n")
     else
         format_into(s, "}\n")
@@ -1677,10 +1677,10 @@ fn emit_struct_types(s: *EmitterState)
             if st.type_params != null
                 st = st.next
                 continue
-            if was_struct_emitted(s, st.name) == 1
+            if was_struct_emitted(s, st.name)
                 st = st.next
                 continue
-            if struct_deps_satisfied(s, st) == 0
+            if not struct_deps_satisfied(s, st)
                 st = st.next
                 continue
             emit_one_struct_type(s, st)
@@ -1696,7 +1696,7 @@ fn emit_struct_types(s: *EmitterState)
         if st2.type_params != null
             st2 = st2.next
             continue
-        if was_struct_emitted(s, st2.name) == 1
+        if was_struct_emitted(s, st2.name)
             st2 = st2.next
             continue
         emit_one_struct_type(s, st2)
@@ -1711,7 +1711,7 @@ fn emit_struct_types(s: *EmitterState)
 fn emit_tagged_enum_decl_once(s: *EmitterState, name: StrView)
     if name.ptr == null or name.len == 0
         return
-    if is_tagged_enum_type(name) == 0
+    if not is_tagged_enum_type(name)
         return
     # Skip template-shaped names like `Option$T` / `Result$E` — these are
     # the raw generic placeholders that leak in from function signatures
@@ -1732,7 +1732,7 @@ fn emit_tagged_enum_decl_once(s: *EmitterState, name: StrView)
         if ch >= 'A' and ch <= 'Z'
             if is_concrete_payload_type(s, name.skip(suffix_start).take(1), 1) == 0
                 return
-    if was_struct_emitted(s, name) == 1
+    if was_struct_emitted(s, name)
         return
     mark_struct_emitted(s, name)
     let name_ir: String = ir_name(name)
@@ -1849,14 +1849,14 @@ fn emit_late_enum_types(s: *EmitterState, pos: i64)
     s.ir.out.data.len = pos
     for i in 0..namelist_count(@s.ir.late_enums)
         let ln: StrView = namelist_view(@s.ir.late_enums, i)
-        if is_tagged_enum_type(ln) == 1
+        if is_tagged_enum_type(ln)
             emit_tagged_enum_decl_once(s, ln)
         else
             emit_enum_fallback_decl(s, ln)   # a generic user enum's instance (AGAST #2437)
     # AGAST #3005: the tuple structs tuple_lit_infer synthesized.
     for i in 0..namelist_count(@s.ir.late_tuples)
         let tst: *StructDef = find_struct(s, namelist_view(@s.ir.late_tuples, i))
-        if tst != null and was_struct_emitted(s, tst.name) == 0
+        if tst != null and not was_struct_emitted(s, tst.name)
             emit_one_struct_type(s, tst)
     s.ir.out.push_span(Span<u8> { ptr: (tail), len: (n) as i64 })
     free(tail)
@@ -1905,16 +1905,16 @@ fn emit_tagged_enum_scan_stmts(s: *EmitterState, body: *Stmt)
 fn emit_enum_fallback_decl(s: *EmitterState, name: StrView)
     if name.ptr == null or name.len == 0
         return
-    if is_tagged_enum_type(name) == 1
+    if is_tagged_enum_type(name)
         return
-    if is_primitive_type_name(name) == 1
+    if is_primitive_type_name(name)
         return
     # AGAST #167: SIMD vector type names lower to `<N x iM>` directly — they
     # never need (and must not get) a `%v4i32 = type { i8 }` named-struct
     # decl which would pin the LLVM type to a bogus `{ i8 }` layout.
-    if is_simd_vector_type_name(name) == 1
+    if is_simd_vector_type_name(name)
         return
-    if was_struct_emitted(s, name) == 1
+    if was_struct_emitted(s, name)
         return
     # AGAST #2975: a tuple over a generic parameter (`tuple_T_T`, a template
     # fn's `-> (T, T)`) is a template, never a type.
@@ -2059,10 +2059,10 @@ pub fn emitter_set_no_red_zone(on: i32)
 
 # `--target <triple>` (AGAST #4607): 1 when it names no OS (`-none-`, as
 # ritz0's is_freestanding).  emit_module derives it from the triple.
-pub fn target_is_freestanding(triple: StrView) -> i32
+pub fn target_is_freestanding(triple: StrView) -> bool
     if triple.contains("-none-")
-        return 1
-    0
+        return true
+    false
 
 # The triple a module compiles for when `--target` names none: ritz0's
 # default, and build_pipeline.HOSTED_TRIPLE, the one a hosted build hands
@@ -2128,19 +2128,19 @@ fn test_ret_bits(f: *FnDef) -> Option<i32>
         return Some(64)
     if t == TypeKind.Struct
         let n_sv: StrView = f.return_type_name
-        if name_eq(n_sv, "void") == 1
+        if n_sv.eq("void")
             return Some(0)
-        if name_eq(n_sv, "bool") == 1
+        if n_sv.eq("bool")
             return Some(1)
-        if name_eq(n_sv, "i8") == 1 or name_eq(n_sv, "u8") == 1
+        if n_sv.eq("i8") or n_sv.eq("u8")
             return Some(8)
-        if name_eq(n_sv, "i16") == 1 or name_eq(n_sv, "u16") == 1
+        if n_sv.eq("i16") or n_sv.eq("u16")
             return Some(16)
-        if name_eq(n_sv, "i32") == 1 or name_eq(n_sv, "u32") == 1
+        if n_sv.eq("i32") or n_sv.eq("u32")
             return Some(32)
-        if name_eq(n_sv, "i64") == 1 or name_eq(n_sv, "u64") == 1
+        if n_sv.eq("i64") or n_sv.eq("u64")
             return Some(64)
-        if name_eq(n_sv, "isize") == 1 or name_eq(n_sv, "usize") == 1
+        if n_sv.eq("isize") or n_sv.eq("usize")
             return Some(64)
     None
 
@@ -2168,23 +2168,23 @@ fn emit_test_bits_type(s: *EmitterState, bits: i32)
         format_into(s, "i{bits as i64}")
 
 # 1 if this module (imports included) has a global `var` named `name`.
-fn module_has_global(s: *EmitterState, name: StrView) -> i32
+fn module_has_global(s: *EmitterState, name: StrView) -> bool
     var g: *GlobalVarDef = s.sym.module.globals
     while g != null
-        if name_eq(g.name, name) == 1
-            return 1
+        if g.name.eq(name)
+            return true
         g = g.next
-    0
+    false
 
 # 1 when this file itself has a fn `name` (defined or `extern`): ritz1 writes
 # a define or declare for it, so a weak definition beside it would clash.
-fn module_has_local_fn(s: *EmitterState, name: StrView) -> i32
+fn module_has_local_fn(s: *EmitterState, name: StrView) -> bool
     var f: *FnDef = s.sym.module.functions
     while f != null
-        if f.is_local == 1 and name_eq(f.name, name) == 1
-            return 1
+        if f.is_local == 1 and f.name.eq(name)
+            return true
         f = f.next
-    0
+    false
 
 # `declare void @ritz_platform_fatal(ptr, i64, i32)` when a freestanding
 # stop called it (AGAST #4607) and nothing else in this .ll defines or
@@ -2194,7 +2194,7 @@ fn emit_platform_fatal_decl(s: *EmitterState)
     if (s.ir.platform_stop & PSTOP_USED) == 0 or (s.ir.platform_stop & PSTOP_DEFINED) != 0
         return
     let name: StrView = "ritz_platform_fatal"
-    if is_local_function(s.sym.module, name) == 1 or inline_import_defined(s.sym.mono.pctx, s.sym.module, name) == 1
+    if is_local_function(s.sym.module, name) or inline_import_defined(s.sym.mono.pctx, s.sym.module, name)
         return
     if namelist_find(@s.ir.externs, name).is_some()
         return
@@ -2208,21 +2208,21 @@ fn emit_platform_fatal_decl(s: *EmitterState)
 # munmap 11 (PROT_READ|PROT_WRITE = 3, MAP_PRIVATE|MAP_ANONYMOUS = 0x22),
 # write 1, exit 60.
 fn emit_platform_hooks(s: *EmitterState)
-    if module_has_local_fn(s, "ritz_platform_page_map") == 0
+    if not module_has_local_fn(s, "ritz_platform_page_map")
         format_into(s, "define weak ptr @ritz_platform_page_map(i64 %len)")
         emit_no_red_zone_attr(s)
         format_into(s, " {\nentry:\n")
         format_into(s, "  %r = call i64 asm sideeffect \"syscall\", \"={{rax}},{{rax}},{{rdi}},{{rsi}},{{rdx}},{{r10}},{{r8}},{{r9}},~{{rcx}},~{{r11}},~{{memory}}\"(i64 9, i64 0, i64 %len, i64 3, i64 34, i64 -1, i64 0)\n")
         format_into(s, "  %p = inttoptr i64 %r to ptr\n")
         format_into(s, "  ret ptr %p\n}\n")
-    if module_has_local_fn(s, "ritz_platform_page_unmap") == 0
+    if not module_has_local_fn(s, "ritz_platform_page_unmap")
         format_into(s, "define weak i32 @ritz_platform_page_unmap(ptr %p, i64 %len)")
         emit_no_red_zone_attr(s)
         format_into(s, " {\nentry:\n  %a = ptrtoint ptr %p to i64\n")
         format_into(s, "  %r = call i64 asm sideeffect \"syscall\", \"={{rax}},{{rax}},{{rdi}},{{rsi}},~{{rcx}},~{{r11}},~{{memory}}\"(i64 11, i64 %a, i64 %len)\n")
         format_into(s, "  %t = trunc i64 %r to i32\n")
         format_into(s, "  ret i32 %t\n}\n")
-    if module_has_local_fn(s, "ritz_platform_fatal") == 0
+    if not module_has_local_fn(s, "ritz_platform_fatal")
         s.ir.platform_stop = s.ir.platform_stop | PSTOP_DEFINED
         format_into(s, "define weak void @ritz_platform_fatal(ptr %msg, i64 %len, i32 %status)")
         emit_no_red_zone_attr(s)
@@ -2316,7 +2316,7 @@ fn emit_test_table(s: *EmitterState)
     emit_declare_attrs_nl(s)
     # AGAST #3737: it also stores envp in `__ritz_envp` for ritzlib.os.env,
     # defined weak here unless an imported os/env already defines it.
-    if module_has_global(s, "__ritz_envp") == 0
+    if not module_has_global(s, "__ritz_envp")
         format_into(s, "@__ritz_envp = weak global ptr null\n")
     emit_platform_hooks(s)
     # Bare `naked`, no alignstack/"no-builtins": asm only (AGAST #1326).
@@ -2347,7 +2347,7 @@ fn lower_ref_fields(m: *Module)
         st = st.next
 
 pub fn emit_module(m: *Module, out: *String, alloc: *Allocator, mono: *MonoCtx, target: StrView) -> i32
-    let freestanding: i32 = target_is_freestanding(target)   # AGAST #4607
+    let freestanding: bool = target_is_freestanding(target)   # AGAST #4607
     # Built whole (AGAST #3592): EmitterState is move-only (its HashMapI64
     # maps have Drop).  This was R59's migration site; R59 now allows a
     # splittable struct to be written field by field (AGAST #4328).
@@ -2369,7 +2369,7 @@ pub fn emit_module(m: *Module, out: *String, alloc: *Allocator, mono: *MonoCtx, 
             fmod_helpers_used: 0,   # AGAST #3817 — see emit_fmod_helpers
             print_helpers_used: 0,   # AGAST #1521 — see emit_print_helpers
             fmt_helpers_used: 0,   # AGAST #1824 — see emit_format_helpers
-            platform_stop: freestanding * PSTOP_FREESTANDING,   # AGAST #4607
+            platform_stop: if freestanding then PSTOP_FREESTANDING else 0,   # AGAST #4607
             assert_helpers_used: 0,
             assert_site_used: 0,
             assert_file_str: -1
@@ -2385,7 +2385,7 @@ pub fn emit_module(m: *Module, out: *String, alloc: *Allocator, mono: *MonoCtx, 
             last_expr_model: LAST_EXPR_UNKNOWN,   # AGAST #2950
             current_label: ENTRY_BLOCK_LABEL,   # AGAST #1335
             ret_type_name: strview_empty(),
-            ret_sret: 0,   # AGAST #1730 — set per fn by emit_fn / emit_impl_method
+            ret_sret: false,   # AGAST #1730 — set per fn by emit_fn / emit_impl_method
             fn_ret_type: TypeKind.Void,   # AGAST #1454 — set per fn like ret_sret
             sret_last_val: 0,
             sret_last_slot: 0,
@@ -2524,13 +2524,13 @@ pub fn emit_module(m: *Module, out: *String, alloc: *Allocator, mono: *MonoCtx, 
         # available_externally, unless this file defines the name itself;
         # marked, so emit_extern_declarations doesn't also declare it.
         if f.is_local == 0
-            if inline_import_defines(mono.pctx, m, f) == 1 and was_fn_emitted(@s, f.name) == 0
+            if inline_import_defines(mono.pctx, m, f) and not was_fn_emitted(@s, f.name)
                 mark_fn_emitted(@s, f.name)
                 emit_fn(@s, f)
             f = f.next
             continue
         # Skip already-emitted functions (deduplication for imports)
-        if was_fn_emitted(@s, f.name) == 1
+        if was_fn_emitted(@s, f.name)
             skipped_dup = skipped_dup + 1
             f = f.next
             continue

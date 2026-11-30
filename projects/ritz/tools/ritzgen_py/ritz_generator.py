@@ -404,7 +404,7 @@ class RitzGenerator:
         self._emit('            p.max_pos = p.pos')
         self._emit('    return k')
         self._emit('')
-        self._emit('fn p_expect(p: *Parser, kind: i32) -> i32')
+        self._emit('fn p_expect(p: *Parser, kind: i32) -> bool')
         # AGAST #1819: once an alternative has failed, every later expectation
         # in its sequence is a no-op.  That is what lets the emitter drop the
         # per-symbol `if p.error == 0` nesting: the parse functions return at
@@ -412,15 +412,15 @@ class RitzGenerator:
         # the consumed-prefix and the recorded farthest failure are identical
         # to the nested form.
         self._emit('    if p.error != 0')
-        self._emit('        return 0')
+        self._emit('        return false')
         self._emit('    if p_peek(p) == kind')
         self._emit('        p_advance(p)')
-        self._emit('        return 1')
+        self._emit('        return true')
         # AGAST #1819: remember what a failure here wanted, at the farthest
         # token the parse reached, for the located "expected ..." list.
         self._emit('    p_record_fail(p, kind)')
         self._emit('    p.error = 1')
-        self._emit('    return 0')
+        self._emit('    return false')
         self._emit('')
         # AGAST #1819: the backtracking reset between alternatives, one call
         # instead of two emitted lines per alternative.
@@ -522,6 +522,8 @@ class RitzGenerator:
             return 'p_current_token(p)'  # Return a dummy token
         elif rt == 'i32':
             return '0'
+        elif rt == 'bool':
+            return 'false'
         elif rt in KIND_ENUM_ZERO:
             return KIND_ENUM_ZERO[rt]
         return 'null'
@@ -546,6 +548,8 @@ class RitzGenerator:
             return 'null'
         elif ty == 'Token':
             return 'p_current_token(p)'
+        elif ty == 'bool':
+            return 'false'
         elif ty in KIND_ENUM_ZERO:
             return KIND_ENUM_ZERO[ty]
         return '0'
@@ -856,7 +860,7 @@ class RitzGenerator:
         # For other return types we return the default (null / 0).
         recovery_tokens = self.grammar.recovery.get(rule.name)
         if recovery_tokens:
-            recovery_ret = '1' if rt == 'i32' else default_ret
+            recovery_ret = '1' if rt == 'i32' else ('true' if rt == 'bool' else default_ret)
             self._emit('')
             self._emit('    # Recovery: report the failure, skip to the next anchor token,')
             self._emit('    # then report progress so the enclosing loop keeps going.')
@@ -1193,14 +1197,14 @@ class RitzGenerator:
         self._emit('fn lexer_byte(p: *u8, k: i64) -> i32')
         self._emit('    ((*(p + k)) as i32) & 255')
         self._emit('')
-        self._emit('# 1 if the n bytes at p are those of the NUL-terminated `word`.')
-        self._emit('fn lexer_same(p: *u8, word: *u8, n: i64) -> i32')
+        self._emit('# True if the n bytes at p are those of the NUL-terminated `word`.')
+        self._emit('fn lexer_same(p: *u8, word: *u8, n: i64) -> bool')
         self._emit('    var k: i64 = 1')
         self._emit('    while k < n')
         self._emit('        if *(p + k) != *(word + k)')
-        self._emit('            return 0')
+        self._emit('            return false')
         self._emit('        k = k + 1')
-        self._emit('    1')
+        self._emit('    true')
         self._emit('')
         # Keywords: by length, then first byte, then the rest.
         self._emit('# The keyword spelled by the identifier p[0..n), or TOK_IDENT.  A keyword')
@@ -1217,7 +1221,7 @@ class RitzGenerator:
                 if n == 1:
                     self._emit(f'        if c0 == {ord(text[0])}')
                 else:
-                    self._emit(f'        if c0 == {ord(text[0])} and lexer_same(p, c"{text}", {n}) == 1')
+                    self._emit(f'        if c0 == {ord(text[0])} and lexer_same(p, c"{text}", {n})')
                 self._emit(f'            return TOK_{name}')
             self._emit('        return TOK_IDENT')
         self._emit('    TOK_IDENT')
