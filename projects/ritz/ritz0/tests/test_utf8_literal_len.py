@@ -62,6 +62,17 @@ pub fn main() -> i32
 """,
         "C7😀",
     ),
+    # The plain (non-interpolated) print literal: calls.py sized it with
+    # Python's len() until #1694's fix reached this one site too.
+    "print_plain_literal": (
+        BOTH,
+        """\
+pub fn main() -> i32
+    print("P😀|")
+    0
+""",
+        "P😀|",
+    ),
     "const_strview": (
         BOTH,
         """\

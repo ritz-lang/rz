@@ -1,0 +1,387 @@
+# build_closure.ritz - the ritz0 import closure and its fingerprint.
+#
+# `cache.compute_compiler_hash("ritz0")` folds in
+# `ritz0/compiler_identity.hash_ritz0_sources`: a sha256 over every file
+# ritz0's two entry points can import, transitively, each file's path
+# relative to projects/ritz and its bytes. A binary's provenance records the
+# result as `compiler_hash`, so the native build must compute the same
+# digest from the same files.
+#
+# The scan is the reference's line-oriented one, not an AST: `import` and
+# `from` at the start of a line, a parenthesised name list allowed, `#`
+# comments and `;` dropped, relative `from .x import y` resolved against the
+# importing file's directory. Its only consumer is the fingerprint, so a
+# line that looks like an import over-approximates harmlessly, as it does in
+# ritz0.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.fs { is_file, path_basename, path_dirname, path_join, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.path { path_absolute }
+import ritzlib.ptr { ptr_read }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.sha256 { sha256_hex }
+import lib.manifest_types { string_at }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+const ENTRY_POINTS: [2]StrView = ["ritz0.py", "list_deps.py"]
+
+const NEWLINE: u8 = 10
+const TAB: u8 = 9
+const SPACE: u8 = 32
+const LPAREN: u8 = 40
+const RPAREN: u8 = 41
+const BACKSLASH: u8 = 92
+const COMMA: u8 = 44
+const HASH: u8 = 35
+const SEMI: u8 = 59
+const DOT: u8 = 46
+const STAR: u8 = 42
+const SLASH: u8 = 47
+
+# Every file ritz0's entry points can import, as paths relative to
+# projects/ritz, sorted. The same set `hash_ritz0_sources` hashes.
+pub fn ritz0_sources(ritz0_root: StrView) -> Vec<String>
+    var rels: Vec<String> = vec_new<String>()
+    var bodies: Vec<String> = vec_new<String>()
+    collect(ritz0_root, @&rels, @&bodies)
+    rels
+
+# `hash_ritz0_sources(ritz0_root)` as 64 lowercase hex digits.
+pub fn ritz0_sources_hash(ritz0_root: StrView) -> String
+    var rels: Vec<String> = vec_new<String>()
+    var bodies: Vec<String> = vec_new<String>()
+    collect(ritz0_root, @&rels, @&bodies)
+    var buf: String = string_from("ritz0-sources\n")
+    for i in 0..rels.len
+        buf.push_str(string_at(@rels, i))
+        buf.push(0)
+        buf.push_str(string_at(@bodies, i))
+        buf.push(0)
+    sha256_hex(buf.as_view())
+
+fn collect(ritz0_root: StrView, rels: @&Vec<String>, bodies: @&Vec<String>)
+    let root: String = match path_absolute(ritz0_root)
+        Ok(r) => r
+        Err(_) => string_from(ritz0_root)
+    let parent: StrView = path_dirname(root.as_view())
+    let base: StrView = path_basename(root.as_view())
+    var todo: Vec<String> = vec_new<String>()
+    for entry_name in ENTRY_POINTS
+        var entry: String = string_from(base)
+        entry.push('/')
+        entry.push_str(entry_name)
+        let full: String = path_join(parent, entry.as_view())
+        if is_file(full.as_view())
+            todo.push(entry)
+
+    while todo.len > 0
+        let rel: String = todo.pop()
+        if contains(rels, rel.as_view())
+            continue
+        var path: String = string_from(parent)
+        path.push('/')
+        path.push_str(rel.as_view())
+        let body: String = match read_file(path.as_view())
+            Ok(b) => b
+            Err(_) => continue
+        imports_into(root.as_view(), path.as_view(), body.as_view(), @&todo)
+        rels.push(rel)
+        bodies.push(body)
+
+    sort_pairs(rels, bodies)
+
+fn contains(items: @Vec<String>, want: StrView) -> bool
+    for i in 0..items.len
+        if items[i].eq(want)
+            return true
+    false
+
+# Sort `rels` and its parallel `bodies` by the relative path.
+fn sort_pairs(rels: @&Vec<String>, bodies: @&Vec<String>)
+    var i: i64 = 1
+    while i < rels.len
+        var j: i64 = i
+        while j > 0 and string_at(rels, j - 1).cmp(string_at(rels, j)) == Ordering.Greater
+            swap_strings(rels, j - 1, j)
+            swap_strings(bodies, j - 1, j)
+            j -= 1
+        i += 1
+
+# Swap two elements without moving through a reference (Vec.swap needs a
+# copyable T; a String is move-only). Each slot is read once and both are
+# written before either value can be freed, so neither String is released
+# twice.
+fn swap_strings(items: @&Vec<String>, i: i64, j: i64)
+    let base: *String = items.as_ptr()
+    let a: String = ptr_read<String>(base + i)
+    let b: String = ptr_read<String>(base + j)
+    *(base + i) = b
+    *(base + j) = a
+
+# =============================================================================
+# Import scanning
+# =============================================================================
+
+fn is_ws(c: u8) -> bool
+    c == SPACE or c == TAB
+
+fn is_word(c: u8) -> bool
+    (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c == DOT
+
+fn at(text: StrView, i: i64) -> u8
+    text.get(i)
+
+# First `needle` at or after `from`, or text.len.
+fn find_from(text: StrView, needle: StrView, from: i64) -> i64
+    if from >= text.len
+        return text.len
+    let raw: i64 = text.skip(from).find(needle)
+    if raw >= text.len - from
+        return text.len
+    from + raw
+
+# True when `i` is the first non-blank character on its line.
+fn line_start(text: StrView, i: i64) -> bool
+    var j: i64 = i
+    while j > 0 and is_ws(at(text, j - 1))
+        j -= 1
+    j == 0 or at(text, j - 1) == NEWLINE
+
+# The name list after `import`, to the end of the statement: a
+# parenthesised list's closing `)`, else the end of the line; `#` comments
+# and a `;` tail dropped.
+fn clause(text: StrView, start: i64) -> StrView
+    var k: i64 = start
+    while k < text.len and is_ws(at(text, k))
+        k += 1
+    var end: i64 = text.len
+    if k < text.len and at(text, k) == LPAREN
+        let close: i64 = find_from(text, ")", k)
+        end = text.len
+        if close < text.len
+            end = close + 1
+    else
+        end = find_from(text, "\n", start)
+    var raw: StrView = text.slice(start, end)
+    let hash: i64 = raw.find_byte(HASH)
+    if hash < raw.len
+        raw = raw.take(hash)
+    let semi: i64 = raw.find_byte(SEMI)
+    if semi < raw.len
+        raw = raw.take(semi)
+    raw
+
+# Insert the first word of each comma-separated part of a clause into `out`,
+# dropping comments, `*` and anything that is not a dotted name.
+fn names_into(clause_text: StrView, out: @&Vec<String>)
+    var rest: StrView = clause_text
+    loop
+        let comma: i64 = rest.find_byte(COMMA)
+        var part: StrView = rest
+        if comma < rest.len
+            part = rest.take(comma)
+        push_name(part, out)
+        if comma >= rest.len
+            break
+        rest = rest.skip(comma + 1)
+
+# Trim `()` and `\` from both ends, then take the first whitespace-delimited
+# word when it is a dotted name.
+fn push_name(part: StrView, out: @&Vec<String>)
+    var s: StrView = part.trim()
+    loop
+        if s.len == 0
+            return
+        let c: u8 = s.get(0)
+        if c == LPAREN or c == RPAREN or c == BACKSLASH
+            s = s.skip(1)
+        else
+            break
+    loop
+        if s.len == 0
+            return
+        let c: u8 = s.get(s.len - 1)
+        if c == LPAREN or c == RPAREN or c == BACKSLASH
+            s = s.take(s.len - 1)
+        else
+            break
+    var word: StrView = s
+    var i: i64 = 0
+    while i < s.len and not is_ws(s.get(i))
+        i += 1
+    word = s.take(i)
+    if word.len == 0
+        return
+    if word.get(0) == STAR
+        return
+    for k in 0..word.len
+        if not is_word(word.get(k))
+            return
+    out.push(string_from(word))
+
+# Append the files `text` imports, each named relative to `ritz0_root`'s
+# parent, to `out`.
+fn imports_into(ritz0_root: StrView, path: StrView, text: StrView, out: @&Vec<String>)
+    var found: Vec<String> = vec_new<String>()
+    scan_into(ritz0_root, path, text, @&found)
+    let parent: StrView = path_dirname(ritz0_root)
+    for i in 0..found.len
+        out.push(to_rel(parent, string_at(@found, i)))
+
+# `path` relative to `parent` when it is below it, else unchanged.
+fn to_rel(parent: StrView, path: StrView) -> String
+    if path.starts_with(parent) and path.len > parent.len and path.get(parent.len) == SLASH
+        return string_from(path.skip(parent.len + 1))
+    string_from(path)
+
+# Append the files `text` imports (absolute paths) to `out`.
+fn scan_into(ritz0_root: StrView, path: StrView, text: StrView, out: @&Vec<String>)
+    # `import a, b.c as d`: one statement per occurrence.
+    var kw: i64 = find_from(text, "import", 0)
+    while kw < text.len
+        let after: i64 = kw + 6
+        if after < text.len and is_ws(at(text, after)) and line_start(text, kw)
+            var names: Vec<String> = vec_new<String>()
+            names_into(clause(text, after), @&names)
+            for i in 0..names.len
+                absolute_into(ritz0_root, string_at(@names, i), out)
+        kw = find_from(text, "import", kw + 1)
+
+    # `from a.b import c`, `from . import d`, `from ..x import e`.
+    kw = find_from(text, "from", 0)
+    while kw < text.len
+        let after: i64 = kw + 4
+        if after < text.len and is_ws(at(text, after)) and line_start(text, kw)
+            var k: i64 = after
+            while k < text.len and is_ws(at(text, k))
+                k += 1
+            var m: i64 = k
+            while m < text.len and not is_ws(at(text, m)) and at(text, m) != NEWLINE
+                m += 1
+            var q: i64 = m
+            while q < text.len and is_ws(at(text, q))
+                q += 1
+            if q + 6 < text.len and text.slice(q, q + 6).eq("import") and is_ws(at(text, q + 6))
+                let module: StrView = text.slice(k, m)
+                var names: Vec<String> = vec_new<String>()
+                names_into(clause(text, q + 6), @&names)
+                from_import_into(ritz0_root, path, module, @names, out)
+        kw = find_from(text, "from", kw + 1)
+
+# `from <module> import <names>`: a dotted module, or one relative to the
+# importing file's package.
+fn from_import_into(ritz0_root: StrView, path: StrView, module: StrView,
+                    names: @Vec<String>, out: @&Vec<String>)
+    var dots: i64 = 0
+    while dots < module.len and module.get(dots) == DOT
+        dots += 1
+    let plain: StrView = module.skip(dots)
+    if dots == 0
+        if plain.len == 0
+            return
+        absolute_into(ritz0_root, plain, out)
+        for i in 0..names.len
+            var dotted: String = string_from(plain)
+            dotted.push('.')
+            dotted.push_str(string_at(names, i))
+            absolute_into(ritz0_root, dotted.as_view(), out)
+        return
+    var base: StrView = path_dirname(path)
+    var up: i64 = 1
+    while up < dots
+        base = path_dirname(base)
+        up += 1
+    var parts: Vec<String> = vec_new<String>()
+    if plain.len > 0
+        split_dotted(plain, @&parts)
+        under_into(base, @parts, out)
+    else
+        let init: String = path_join(base, "__init__.py")
+        if is_file(init.as_view())
+            out.push(init)
+    for i in 0..names.len
+        var extended: Vec<String> = clone_strings(@parts)
+        extended.push(string_from(string_at(names, i)))
+        under_into(base, @extended, out)
+
+# `dotted` looked up with ritz0's sys.path: ritz0/ first, then its parent.
+fn absolute_into(ritz0_root: StrView, dotted: StrView, out: @&Vec<String>)
+    var parts: Vec<String> = vec_new<String>()
+    split_dotted(dotted, @&parts)
+    if parts.len == 0
+        return
+    let parent: StrView = path_dirname(ritz0_root)
+    let top: StrView = string_at(@parts, 0)
+    if has_top(ritz0_root, top)
+        under_into(ritz0_root, @parts, out)
+        return
+    if has_top(parent, top)
+        under_into(parent, @parts, out)
+
+fn has_top(base: StrView, top: StrView) -> bool
+    var module: String = path_join(base, top)
+    module.push_str(".py")
+    if is_file(module.as_view())
+        return true
+    let package: String = path_join(base, top)
+    let init: String = path_join(package.as_view(), "__init__.py")
+    is_file(init.as_view())
+
+# The files importing `parts` from `base` loads: each package's
+# `__init__.py` on the way, then the module (or package) itself.
+fn under_into(base: StrView, parts: @Vec<String>, out: @&Vec<String>)
+    var found: Vec<String> = vec_new<String>()
+    var prefix: String = string_from(base)
+    var i: i64 = 0
+    while i + 1 < parts.len
+        prefix = path_join(prefix.as_view(), string_at(parts, i))
+        let init: String = path_join(prefix.as_view(), "__init__.py")
+        if not is_file(init.as_view())
+            return
+        found.push(init)
+        i += 1
+    var dir: String = string_from(base)
+    for k in 0..parts.len
+        dir = path_join(dir.as_view(), string_at(parts, k))
+    var module: String = string_from(dir.as_view())
+    module.push_str(".py")
+    if is_file(module.as_view())
+        found.push(module)
+        drain_into(@&found, out)
+        return
+    let init: String = path_join(dir.as_view(), "__init__.py")
+    if is_file(init.as_view())
+        found.push(init)
+        drain_into(@&found, out)
+
+fn split_dotted(dotted: StrView, out: @&Vec<String>)
+    var rest: StrView = dotted
+    loop
+        let dot: i64 = rest.find_byte(DOT)
+        var part: StrView = rest
+        if dot < rest.len
+            part = rest.take(dot)
+        if part.len > 0
+            out.push(string_from(part))
+        if dot >= rest.len
+            break
+        rest = rest.skip(dot + 1)
+
+# Move every element of `found` into `out`, leaving `found` empty: each slot
+# is read once and the length zeroed, so nothing is freed twice.
+fn drain_into(found: @&Vec<String>, out: @&Vec<String>)
+    let base: *String = found.as_ptr()
+    for i in 0..found.len
+        let item: String = ptr_read<String>(base + i)
+        out.push(item)
+    found.len = 0
+
+fn clone_strings(items: @Vec<String>) -> Vec<String>
+    var out: Vec<String> = vec_new<String>()
+    for i in 0..items.len
+        out.push(string_from(string_at(items, i)))
+    out

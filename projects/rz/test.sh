@@ -1,10 +1,10 @@
 #!/bin/bash
 # rz CLI behaviour: exit codes, and what each command delegates to.
 #
-# The Ritz rz must not report success for work it did not do (AGAST #2460).
-# build/test/run delegate to `python3 ./rz0 <cmd> ...` in the current
-# directory and exit with the child's status (AGAST #2790); clean is native
-# (AGAST #5102) and spawns nothing. Most checks run rz inside a scratch
+# The Ritz rz must not report success for work it did not do.
+# `build` and `clean` are native and spawn nothing; `test` and `run` delegate
+# to `python3 ./rz0 <cmd> ...` in the current directory and exit with the
+# child's status. Most checks run rz inside a scratch
 # workspace whose `./rz0` is a fake that prints the argv it got, so they pin
 # the exact delegation without recursing into a real `./rz test rz` (which
 # runs this script).
@@ -73,8 +73,8 @@ else
 fi
 
 # Exact delegation (anchored: nothing may follow the expected argv).
-expect build         0 '^ARGV: build p --compiler ritz1_bootstrap$'                  -- inws build p
-expect build-release 0 '^ARGV: build p --compiler ritz1_bootstrap --release$'        -- inws build p --release
+# `build` is native (AGAST #5105) and has its own checks below; test and run
+# still delegate to rz0.
 expect test          0 '^ARGV: test p --compiler ritz1_bootstrap$'                   -- inws test p
 expect test-all      0 '^ARGV: test --all --compiler ritz1_bootstrap$'               -- inws test --all
 expect run           0 '^ARGV: run p --compiler ritz1_bootstrap$'                    -- inws run p
@@ -85,7 +85,7 @@ expect run-passthru  0 '^ARGV: run p --compiler ritz1_bootstrap -- x -y --all$' 
 expect stderr        0 '^FAKE-STDERR$'                                     -- inws test p
 
 # The child's exit status is ours, unchanged (not flattened to 1).
-for sub in build test run; do
+for sub in test run; do
     expect "$sub-exit" 3 '^ARGV: '"$sub"' p' -- env FAKE_RZ_EXIT=3 bash -c 'cd "$1" && exec "$2" "$3" p' _ "$WS" "$BIN" "$sub"
 done
 
@@ -182,13 +182,21 @@ fi
 
 # A child that writes 1 MiB to stderr does not hang rz (LARB #1874 (b)):
 # a pipe drained stdout-first would fill at 64 KiB and deadlock.
-for sub in build test; do
-    expect "$sub-big-stderr" 0 '^ARGV: ' -- env FAKE_RZ_BIG=1 timeout 30 bash -c 'cd "$1" && exec "$2" "$3" p' _ "$WS" "$BIN" "$sub"
-done
+expect test-big-stderr 0 '^ARGV: ' -- env FAKE_RZ_BIG=1 timeout 30 bash -c 'cd "$1" && exec "$2" "$3" p' _ "$WS" "$BIN" test
 
 # No ./rz0 to delegate to: an error, not a silent success.
 mkdir -p "$TMP/empty"
 expect no-rz nonzero '' -- bash -c 'cd "$1" && exec "$2" test p' _ "$TMP/empty" "$BIN"
+
+# `build` is native (AGAST #5105): the error paths need no compiler, so they
+# run here; a real build is covered by the parity harness (`build *` cases)
+# and by ./rz test rz's own project build.
+expect build-noproject 1 'Error: Specify a project' -- inws build
+expect build-unknown-project 1 "Error: Project 'p' not found" -- inws build p
+expect build-unknown-compiler 1 'Unknown compiler' -- inws build p --compiler nope
+if inws build p 2>&1 </dev/null | grep -q '^ARGV:'; then
+    echo "FAIL: build-native: delegated to ./rz0"; fails=$((fails+1))
+fi
 
 # The alias: the old binary name still builds and runs for one release.
 ALIAS=$PWD/build/debug/rzrz

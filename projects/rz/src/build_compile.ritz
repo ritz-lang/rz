@@ -1,0 +1,134 @@
+# build_compile.ritz - compile a package's modules to objects.
+#
+# Every module is emitted by the selected compiler, `clang -c`'d (or rllvm
+# for an unoptimized target), and every failure is reported, not just the
+# first (build_pipeline.compile_modules). No cache: every module compiles
+# every build.
+
+import lib.manifest_types { drain_strings, string_at }
+import ritzlib.fs { path_basename, path_stem }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.ptr { ptr_read }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new, string_with_cap }
+import ritzlib.strview { StrView, strview_empty }
+import src.build_ctx {
+    BuildContext, error_is_setup, owned_at, report_compile_failures, report_object_failures,
+    report_step_error
+}
+import src.build_hash { md5_hex }
+import src.build_prov { ensure_tool, obj_producer }
+import src.build_step {
+    Artifacts, StepError, artifact_paths, emit_module, is_optimized, object_with, relay_warnings
+}
+
+
+pub struct CompileResult
+    objects: Vec<String>
+    failed: bool
+    setup: bool
+
+impl CompileResult
+    # Move the objects out, leaving the result empty (its Drop frees the
+    # rest). Each slot is read once and the length zeroed first, so no String
+    # is freed twice.
+    pub fn take_objects(self: @&CompileResult) -> Vec<String>
+        var out: Vec<String> = vec_new<String>()
+        let base: *String = self.objects.as_ptr()
+        for i in 0..self.objects.len
+            out.push(ptr_read<String>(base + i))
+        self.objects.len = 0
+        out
+
+impl Drop for CompileResult
+    fn drop(self: @&CompileResult)
+        drain_strings(@&self.objects)
+
+# What compiling one module produced: an object, a compile diagnostic, or a
+# fatal step failure.
+enum ModuleOutcome
+    Object(String)
+    Compile(String, String)     # source name, diagnostic
+    ObjectFail(String)          # the object producer's diagnostic
+    Fatal(StepError)
+
+# The rllvm binary this target's objects go through, or "" when clang writes
+# them (an optimized compile, or RITZ_OBJ_PRODUCER=clang).
+fn resolve_rllvm(ctx: @BuildContext, obj_flags: @Vec<StrView>,
+                 env: Span<StrView>) -> Result<String, String>
+    if is_optimized(obj_flags)
+        return Ok(string_new())
+    let wants: bool = match obj_producer(env)
+        Ok(use_rllvm) => use_rllvm
+        Err(message) => return Err(message)
+    if not wants
+        return Ok(string_new())
+    ensure_tool(ctx, "rllvm", env)
+
+# Emit and object-compile one module.
+fn compile_module(ctx: @BuildContext, src: StrView, scratch: StrView,
+                  obj_flags: @Vec<StrView>, compiler_args: @Vec<String>,
+                  rllvm: StrView, env: Span<StrView>) -> ModuleOutcome
+    let artifacts: Artifacts = artifact_paths(scratch, src)
+    let compiler_binary: StrView = match @ctx.compiler_binary
+        Some(path) => path.as_view()
+        None => strview_empty()
+    match emit_module(ctx.compiler_name, compiler_binary,
+                      ctx.python.as_view(), ctx.ritz0.as_view(),
+                      ctx.root.as_view(), src, artifacts.ll.as_view(),
+                      ctx.pkg_dir.as_view(), ctx.deps_json.as_view(),
+                      ctx.sources_json.as_view(), @ctx.dep_args,
+                      compiler_args, env)
+        Ok(out) =>
+            relay_warnings(out.out.as_view())
+        Err(e) =>
+            match e
+                StepError.Compile(name, diagnostic) =>
+                    return ModuleOutcome.Compile(name, diagnostic)
+                other =>
+                    return ModuleOutcome.Fatal(other)
+    match object_with(obj_flags, artifacts.ll.as_view(),
+                      artifacts.obj.as_view(), src, rllvm, env)
+        Ok(_) => ModuleOutcome.Object(artifacts.obj)
+        Err(e) =>
+            match e
+                StepError.Object(message) => ModuleOutcome.ObjectFail(message)
+                other => ModuleOutcome.Fatal(other)
+
+# Emit and object-compile every module, reporting every failure (not just the
+# first), as build_pipeline.compile_modules does. `objects` is in module
+# order and non-empty only when nothing failed.
+pub fn compile_modules(ctx: @BuildContext, modules: @Vec<String>, scratch: StrView,
+                       obj_flags: @Vec<StrView>, compiler_args: @Vec<String>,
+                       env: Span<StrView>) -> CompileResult
+    var objects: Vec<String> = vec_new<String>()
+    var fail_names: Vec<String> = vec_new<String>()
+    var fail_diags: Vec<String> = vec_new<String>()
+    var obj_failures: Vec<String> = vec_new<String>()
+    let rllvm: String = match resolve_rllvm(ctx, obj_flags, env)
+        Ok(path) => path
+        Err(message) =>
+            eprint("  ✗ no object producer: {message.as_view()}\n")
+            return CompileResult { objects: objects, failed: true, setup: true }
+    var setup: bool = false
+    for i in 0..modules.len
+        let src: StrView = string_at(modules, i)
+        match compile_module(ctx, src, scratch, obj_flags, compiler_args,
+                             rllvm.as_view(), env)
+            Object(path) =>
+                objects.push(path)
+            Compile(name, diagnostic) =>
+                fail_names.push(name)
+                fail_diags.push(diagnostic)
+            ObjectFail(message) =>
+                obj_failures.push(message)
+            Fatal(e) =>
+                if error_is_setup(@e)
+                    setup = true
+                report_step_error(@e)
+    let compile_failed: bool = fail_names.len > 0 or obj_failures.len > 0
+    report_compile_failures(ctx.compiler_name, @fail_names, @fail_diags)
+    report_object_failures(@obj_failures)
+    CompileResult { objects: objects, failed: compile_failed, setup: setup }

@@ -1,40 +1,55 @@
-# build_one.ritz - the seam between the workspace scheduler and one package's
-# build: `build_one` is the whole of one package's compile/link.
+# build_one.ritz - `rz build <one package>`: the native compile/link pipeline.
 #
-# The scheduler calls it once per package in a forked worker whose fds 1 and 2
-# are that package's capture; it prints the package's own output and returns
-# its exit status (0 pass, 1 failure, 3 EXIT_SETUP). The body is the seam the
-# native pipeline fills; today it runs build.py exactly as rz0 does.
+# The single-package path of build_pipeline.build_package. It reads the
+# package's ritz.toml through the typed model, plans its declared [[bin]] and
+# [[lib]] targets, and builds each through src/build_exec (hosted) or
+# src/build_free (freestanding), writing the same binary, archive and
+# provenance as rz0 and printing the same lines. Everything is rebuilt every
+# time: the build cache and a job pool come later.
+#
+# The compiler is chosen by the caller (`--compiler`); the default is ritz0,
+# the Python reference's default, so the parity harness (test/parity.py) can
+# run the same command through both.
 
-import ritzlib.errno { Errno }
+import lib.manifest { Manifest, Package, manifest_load }
+import lib.manifest_plan { BinaryPlan, BinaryTarget, LibraryTarget, Skipped, plan_binaries }
+import lib.manifest_types { Profile, span_at }
 import ritzlib.fs { is_file, path_dirname, path_join, read_link }
+import ritzlib.path { path_absolute }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
-import ritzlib.os.env { env_iter }
-import ritzlib.process { Process, spawn_env_inherit }
 import ritzlib.result { Result }
-import ritzlib.span { Span, span_from_vec }
+import ritzlib.span { Span }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
-import src.deps { DepsError }
-import src.env { ChildEnv, child_env }
+import src.build_ctx { BuildContext, BuildSpec, Tally, display_path }
+import src.build_exec { build_bin, build_lib, link_convenience }
+import src.build_proc { mkdir_all }
+import src.deps {
+    Dependencies, dependency_order, import_namespaces, package_sources, parse_dependencies
+}
 
-# Which compiler builds the package.
+# =============================================================================
+# The public seam
+# =============================================================================
+
+# The compiler a build drives.
 pub enum Compiler
-    Ritz0                # the Python bootstrap (the reference default)
-    Ritz1Bootstrap       # ritz1 built by ritz0
-    Ritz1                # ritz1 built by itself
+    Ritz0             # python3 ritz0/ritz0.py (the reference default)
+    Ritz1Bootstrap    # the ritz1 built by ritz0
+    Ritz1             # the self-hosted ritz1
 
-# The `--compiler` spelling of `compiler`.
+# The `--compiler` spelling of `c`. The self-hosted binary is still named
+# `ritz1_selfhosted` on this base; #5068 step 2 renames it (and this string)
+# to `ritz1`.
 pub fn compiler_text(c: Compiler) -> StrView
     match c
-        Ritz0 => "ritz0"
-        Ritz1Bootstrap => "ritz1_bootstrap"
-        Ritz1 => "ritz1_selfhosted"
+        Compiler.Ritz0 => "ritz0"
+        Compiler.Ritz1Bootstrap => "ritz1_bootstrap"
+        Compiler.Ritz1 => "ritz1_selfhosted"
 
-# The compiler a `--compiler` value names, or None when it names none. The
-# `ritz1` spelling is the one-release alias #5068 is heading for, accepted
-# here so the native CLI takes every value rz0 does.
+# The compiler a `--compiler` value names, or None when it names none. Both
+# the pre- and post-#5068 spellings of the self-hosted compiler are accepted.
 pub fn compiler_from_text(text: StrView) -> Option<Compiler>
     if text.eq("ritz0")
         return Some(Compiler.Ritz0)
@@ -44,101 +59,190 @@ pub fn compiler_from_text(text: StrView) -> Option<Compiler>
         return Some(Compiler.Ritz1)
     None
 
-# One package build: `project_dir` is what build.py takes ("projects/rz"),
-# and cwd must be the workspace root.
+# One single-package build.
 pub struct BuildRequest
-    project_dir: StrView
-    release: bool
+    project_dir: StrView   # the package directory, e.g. "projects/rz"
+    release: bool          # the release profile instead of debug
     compiler: Compiler
 
-# The project id (relative to projects/) a "projects/<id>" path names.
-fn project_id(project_dir: StrView) -> StrView
-    if project_dir.starts_with("projects/")
-        return project_dir.skip(9)
-    project_dir
+# Exit code for "every failure was a missing toolchain binary"
+# (build_pipeline.EXIT_SETUP): neither a pass nor the code's fault.
+pub const EXIT_SETUP: i32 = 3
 
-# `entry` is one "KEY=VALUE" environment entry.
-fn is_key(entry: StrView, key: StrView) -> bool
-    if entry.len <= key.len
-        return false
-    if not entry.take(key.len).eq(key)
-        return false
-    entry.get(key.len) == ('=' as u8)
+# =============================================================================
+# Toolchain locations: the one place compiler names are chosen
+# =============================================================================
 
-# The environment for the build.py child: ours, with RITZ_PATH and
-# PYTHONUNBUFFERED replaced (rz0.child_env). The owned strings stay in
-# `owned` until spawn_env_inherit has copied them.
-fn child_environment(project: StrView, entries: @&Vec<StrView>,
-                     owned: @&Vec<String>) -> Result<(), DepsError>
-    let names: [1]StrView = [project]
-    let env: ChildEnv = child_env("projects", @names)?
-    let all: Span<StrView> = env_iter()
-    for i in 0..all.len
-        let entry: StrView = all[i]
-        if not is_key(entry, "RITZ_PATH") and not is_key(entry, "PYTHONUNBUFFERED")
-            entries.push(entry)
-    var path: String = string_new()
-    path.push_str("RITZ_PATH=")
-    path.push_str(env.ritz_path_value().as_view())
-    let path_view: StrView = path.as_view()
-    entries.push(path_view)
-    owned.push(path)
-    entries.push("PYTHONUNBUFFERED=1")
-    Ok(())
+# The compiler tree this binary was built from: projects/ritz above its own
+# projects/rz/build/debug/rz. /proc/self/exe names the real path, so a
+# workspace that reaches the compiler through a symlink still uses the one
+# tree the reference build uses.
+fn compiler_root() -> String
+    match read_link("/proc/self/exe")
+        Ok(exe) =>
+            var dir: StrView = path_dirname(exe.as_view())
+            dir = path_dirname(dir)
+            dir = path_dirname(dir)
+            dir = path_dirname(dir)
+            path_join(dir, "ritz")
+        Err(_) => string_from("projects/ritz")
 
-# The build.py a delegated single-package build runs. It lives in the real
-# repository, not in the workspace a parity run copies (rz0 resolves it from
-# its own script directory the same way), so it is found from the running
-# executable: <repo>/projects/rz/build/debug/rz.
-fn build_py_path() -> String
-    let exe: String = match read_link("/proc/self/exe")
-        Ok(p) => p
-        Err(_) => return string_new()
-    var dir: StrView = exe.as_view()
-    for i in 0..5
-        dir = path_dirname(dir)
-    let root: String = string_from(dir)
-    let buildpy: String = path_join(root.as_view(), "projects/ritz/build.py")
-    if is_file(buildpy.as_view())
-        return buildpy
-    string_new()
+# The ritz1-family binary for `compiler`. #5068 renames the self-hosted
+# binary from ritz1_selfhosted to ritz1; either on disk is that compiler.
+fn compiler_binary(root: StrView, compiler: Compiler) -> Option<String>
+    match compiler
+        Compiler.Ritz0 => None
+        Compiler.Ritz1Bootstrap =>
+            Some(path_join(root, "ritz1/build/ritz1_bootstrap"))
+        Compiler.Ritz1 =>
+            let renamed: String = path_join(root, "ritz1/build/ritz1")
+            if is_file(renamed.as_view())
+                Some(renamed)
+            else
+                Some(path_join(root, "ritz1/build/ritz1_selfhosted"))
 
-# Build one package, printing its output to this process's stdout/stderr.
-# Returns the build's exit status: 0 on success, build.py's code on failure,
-# 127 when python3/build.py could not be started.
+# =============================================================================
+# The build
+# =============================================================================
+
+# Build one package and print its lines. Returns build.py's exit status:
+# 0, 1 on a failure, or EXIT_SETUP when every failure was a missing tool.
 pub fn build_one(req: BuildRequest) -> i32
-    let buildpy: String = build_py_path()
-    if buildpy.len() == 0
-        eprint("rz: build.py not found\n")
-        return 127
-    let id: StrView = project_id(req.project_dir)
-    var entries: Vec<StrView> = vec_new<StrView>()
-    var owned: Vec<String> = vec_new<String>()
-    match child_environment(id, @&entries, @&owned)
-        Ok(_) => pass
+    let pkg_dir: String = match path_absolute(req.project_dir)
+        Ok(p) => p
+        Err(_) =>
+            eprint("Error: cannot resolve {req.project_dir}\n")
+            return 1
+    let manifest: Manifest = match manifest_load(pkg_dir.as_view())
+        Ok(m) => m
         Err(e) =>
-            eprint("rz: {e.message().as_view()}\n")
+            let path: String = path_join(pkg_dir.as_view(), "ritz.toml")
+            let rendered: String = e.render(path.as_view())
+            eprint("Error: {rendered.as_view()}\n")
+            return 1
+    let pkg: @Package = manifest.package()
+    if pkg.test_only()
+        print("📦 {pkg.name()} (test-only, nothing to build)\n")
+        return 0
+
+    let profile: Profile = pkg.build_profile(if req.release then "release" else "")
+
+    let deps: Dependencies = match parse_dependencies(manifest.document(), pkg_dir.as_view())
+        Ok(d) => d
+        Err(e) =>
+            eprint("Error: {e.message().as_view()}\n")
+            return 1
+    for i in 0..deps.warnings.len
+        eprint("{deps.warnings[i].as_view()}\n")
+
+    let namespaces: Dependencies = match import_namespaces(manifest.document(), pkg_dir.as_view())
+        Ok(d) => d
+        Err(e) =>
+            eprint("Error: {e.message().as_view()}\n")
             return 1
 
-    var argv: Vec<StrView> = vec_new<StrView>()
-    argv.push(buildpy.as_view())
-    argv.push("build")
-    argv.push(req.project_dir)
-    if req.release
-        argv.push("--release")
-    argv.push("--compiler")
-    argv.push(compiler_text(req.compiler))
+    if deps.deps.len > 0
+        print("📦 Building {pkg.name()} ({profile.name()}) with {deps.deps.len} dependencies...\n")
+    else
+        print("📦 Building {pkg.name()} ({profile.name()})...\n")
 
-    let proc: Result<Process, Errno> = spawn_env_inherit("python3",
-        span_from_vec<StrView>(@argv), span_from_vec<StrView>(@entries))
-    match proc
-        Ok(p) =>
-            var child: Process = p
-            match child.wait()
-                Ok(result) => result.exit_code
-                Err(_) =>
-                    eprint("rz: could not wait for build.py\n")
-                    1
+    var out_dir: String = string_from(pkg_dir.as_view())
+    out_dir.push_str("/build/")
+    out_dir.push_str(profile.name())
+    match mkdir_all(out_dir.as_view())
+        Ok(_) => pass
         Err(_) =>
-            eprint("rz: could not start python3 build.py\n")
-            127
+            eprint("Error: cannot create {out_dir.as_view()}\n")
+            return 1
+
+    let sources: Vec<String> = package_sources(manifest.document())
+    let root: String = compiler_root()
+    let binary: Option<String> = compiler_binary(root.as_view(), req.compiler)
+    let spec: BuildSpec = BuildSpec {
+        pkg_dir: string_from(pkg_dir.as_view()),
+        root: root,
+        compiler_name: compiler_text(req.compiler),
+        compiler_binary: binary,
+        profile: profile,
+        namespaces: namespaces,
+        sources: sources,
+        out_dir: out_dir,
+    }
+    let ctx: BuildContext = match BuildContext.from_spec(spec)
+        Ok(c) => c
+        Err(message) =>
+            eprint("Error: {message.as_view()}\n")
+            return 1
+
+    let plan: BinaryPlan = plan_binaries(pkg_dir.as_view(), pkg)
+    var tally: Tally = Tally {
+        built: vec_new<String>(),
+        failed: vec_new<String>(),
+        setup_failed: vec_new<String>(),
+        imports_unknown: false,
+    }
+    run_targets(@ctx, @plan, @&tally)
+    report_summary(@&tally, pkg)
+
+# Build every planned target, recording each verdict in `tally`.
+fn run_targets(ctx: @BuildContext, plan: @BinaryPlan, tally: @&Tally)
+    # A target whose source cannot be found is a failure, not an absence.
+    let unresolved: Span<Skipped> = plan.unresolved()
+    for i in 0..unresolved.len
+        let skipped: @Skipped = span_at<Skipped>(@unresolved, i)
+        eprint("  ✗ {skipped.name()}: {skipped.reason()}\n")
+        tally.failed.push(string_from(skipped.name()))
+
+    let skipped_list: Span<Skipped> = plan.skipped()
+    for i in 0..skipped_list.len
+        let skipped: @Skipped = span_at<Skipped>(@skipped_list, i)
+        print("  ⏭ {skipped.name()} skipped: {skipped.reason()}\n")
+
+    let bins: Span<BinaryTarget> = plan.buildable()
+    for i in 0..bins.len
+        let bin: @BinaryTarget = span_at<BinaryTarget>(@bins, i)
+        match build_bin(ctx, bin)
+            Ok(path) =>
+                tally.done(display_path(path.as_view()))
+                # A freestanding binary never runs on the host, so it gets no
+                # `<pkg>/<name>` link (manifest.wants_convenience_link).
+                if not bin.freestanding()
+                    link_convenience(ctx.pkg_dir.as_view(), bin.name(), path.as_view())
+            Err(e) =>
+                if e.setup
+                    tally.setup_failed.push(string_from(bin.name()))
+                if e.import_failed
+                    tally.imports_unknown = true
+                tally.fail(bin.name())
+
+    let libs: Span<LibraryTarget> = plan.libraries()
+    for i in 0..libs.len
+        let lib: @LibraryTarget = span_at<LibraryTarget>(@libs, i)
+        match build_lib(ctx, lib)
+            Ok(path) => tally.done(display_path(path.as_view()))
+            Err(e) =>
+                var target: String = string_from("lib")
+                target.push_str(lib.name())
+                if e.setup
+                    tally.setup_failed.push(string_from(target.as_view()))
+                tally.fail(target.as_view())
+
+# The package-level verdict: 0, 1, or EXIT_SETUP when only tools were absent.
+fn report_summary(tally: @Tally, pkg: @Package) -> i32
+    if tally.imports_unknown
+        print("  ⚠ orphan check skipped: an import resolution failed, so")
+        print(" which src/ modules are compiled is unknown\n")
+    if tally.failed.len == 0
+        return 0
+    let built_n: i64 = tally.built.len
+    let failed_n: i64 = tally.failed.len
+    var summary: String = string_new()
+    format_into(@&summary, "{failed_n} of {built_n + failed_n} targets failed: ")
+    for i in 0..tally.failed.len
+        if i > 0
+            summary.push_str(", ")
+        summary.push_str(tally.failed[i].as_view())
+    eprint("  ✗ Failed to build {pkg.name()}: {summary.as_view()}\n")
+    if tally.setup_failed.len == tally.failed.len and tally.failed.len > 0
+        return EXIT_SETUP
+    1

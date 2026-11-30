@@ -1,0 +1,240 @@
+# build_exec.ritz - build one hosted [[bin]] or [[lib]] of a package.
+#
+# build_bin compiles the entry's import closure, links it with rld, and
+# publishes it with its provenance; build_lib archives its modules. A
+# freestanding bin goes to build_free. build_pipeline's compile_binary,
+# compile_library and link_hosted are the reference.
+
+import lib.manifest_plan { BinaryTarget, LibraryTarget }
+import lib.manifest_types { string_at }
+import ritzlib.io { prints }
+import ritzlib.fs {
+    is_dir, is_file, is_symlink, path_basename, path_dirname, path_join,
+    remove_dir_all, rename, symlink, unlink
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import src.build_compile { CompileResult, compile_modules }
+import src.build_ctx {
+    BuildContext, BuildFailure, error_is_setup, is_import_failure, owned_at,
+    private_path, relative_to, remove_scratch, report_step_error
+}
+import src.build_free { build_free_bin }
+import src.build_manifest { write_binary_manifest }
+import src.build_proc { as_strings }
+import src.build_prov { Prov, compute_provenance, ensure_tool, sha256_file }
+import src.build_step {
+    HOSTED_OBJ_FLAGS, StepError, ensure_runtime_object, link_hosted,
+    module_list, write_archive
+}
+
+# `src` relative to the package, for the rebuild line.
+fn source_label(ctx: @BuildContext, src: StrView) -> StrView
+    match relative_to(src, ctx.pkg_dir.as_view())
+        Some(rel) => rel
+        None => path_basename(src)
+
+# The rebuild line, with `\n`-free ending so the next step continues it.
+fn hammer_line(ctx: @BuildContext, bin: @BinaryTarget) -> String
+    let src_rel: StrView = source_label(ctx, bin.src_path())
+    var hammer: String = string_new()
+    if bin.freestanding()
+        let target_text: StrView = if bin.target().len > 0 then bin.target() else "freestanding"
+        let asm_count: i64 = bin.asm_file_count()
+        format_into(@&hammer, "  🔨 {bin.name()} <- {src_rel} ({target_text}, ")
+        format_into(@&hammer, "{asm_count} asm files)")
+    else
+        format_into(@&hammer, "  🔨 {bin.name()} <- {src_rel}")
+    hammer
+
+# The compiler environment for one hosted target.
+fn target_env(ctx: @BuildContext) -> Vec<StrView>
+    as_strings(ctx.compile_env())
+
+# The entry's import closure, reporting a resolution failure after the
+# rebuild line (the target is named even when discovery failed).
+fn discover_bin(ctx: @BuildContext, bin: @BinaryTarget, hammer: StrView,
+                env: Span<StrView>) -> Result<Vec<String>, BuildFailure>
+    match module_list(ctx.python.as_view(), ctx.list_deps.as_view(),
+                      bin.src_path(), ctx.pkg_dir.as_view(),
+                      ctx.deps_json.as_view(), ctx.sources_json.as_view(), env)
+        Ok(modules) => Ok(modules)
+        Err(e) =>
+            prints(hammer)
+            report_step_error(@e)
+            Err(BuildFailure {
+                setup: error_is_setup(@e),
+                import_failed: is_import_failure(@e),
+            })
+
+fn runtime_for(ctx: @BuildContext, env: Span<StrView>) -> Result<String, BuildFailure>
+    match ensure_runtime_object(ctx.root.as_view(), env)
+        Ok(path) => Ok(path)
+        Err(e) =>
+            report_step_error(@e)
+            Err(BuildFailure { setup: error_is_setup(@e), import_failed: false })
+
+fn scratch_for(ctx: @BuildContext, name: StrView) -> Result<String, BuildFailure>
+    match ctx.scratch_dir(name)
+        Ok(path) => Ok(path)
+        Err(message) =>
+            eprint("  ✗ {message.as_view()}\n")
+            Err(BuildFailure { setup: false, import_failed: false })
+
+# Compile a hosted target's modules.
+fn compile_hosted(ctx: @BuildContext, modules: @Vec<String>, scratch: StrView,
+                  env: Span<StrView>) -> Result<CompileResult, BuildFailure>
+    var hosted_flags: Vec<StrView> = vec_new<StrView>()
+    for flag in HOSTED_OBJ_FLAGS
+        hosted_flags.push(flag)
+    var no_args: Vec<String> = vec_new<String>()
+    let compiled: CompileResult = compile_modules(ctx, modules, scratch,
+                                                  @hosted_flags, @no_args, env)
+    if compiled.failed
+        remove_scratch(scratch)
+        return Err(BuildFailure { setup: compiled.setup, import_failed: false })
+    Ok(compiled)
+
+# The rld binary this link takes.
+fn linker_for(ctx: @BuildContext, env: Span<StrView>) -> Result<String, BuildFailure>
+    match ensure_tool(ctx, "rld", env)
+        Ok(path) => Ok(path)
+        Err(message) =>
+            eprint("  ✗ no linker: {message.as_view()}\n")
+            Err(BuildFailure { setup: true, import_failed: false })
+
+# Link `objects` to `bin_path` and write its provenance. A failed link
+# removes the partial binary and the scratch directory.
+fn link_and_publish(ctx: @BuildContext, name: StrView, bin_path: StrView,
+                    modules: @Vec<String>, provenance: Option<Prov>,
+                    runtime_obj: StrView, objects: @Vec<String>,
+                    scratch: StrView, env: Span<StrView>) -> Result<(), BuildFailure>
+    let rld: String = linker_for(ctx, env)?
+    print("  ⚡ Linking {objects.len} object files...\n")
+    let linked: String = private_path(ctx.out_dir.as_view(), name)
+    var archives: Vec<String> = vec_new<String>()
+    match link_hosted(rld.as_view(), linked.as_view(), runtime_obj,
+                      objects, @archives, env)
+        Ok(_) => pass
+        Err(e) =>
+            report_step_error(@e)
+            match unlink(linked.as_view())
+                Ok(_) => pass
+                Err(_) => pass
+            remove_scratch(scratch)
+            return Err(BuildFailure { setup: error_is_setup(@e), import_failed: false })
+    let binary_sha: String = match sha256_file(linked.as_view())
+        Ok(digest) => digest
+        Err(message) =>
+            eprint("  ✗ {message.as_view()}\n")
+            return Err(BuildFailure { setup: false, import_failed: false })
+    match rename(linked.as_view(), bin_path)
+        Ok(_) => pass
+        Err(_) =>
+            eprint("  ✗ cannot write {bin_path}\n")
+            return Err(BuildFailure { setup: false, import_failed: false })
+    match provenance
+        Some(record) =>
+            write_binary_manifest(ctx, bin_path, @record, modules, binary_sha.as_view())
+        None => pass
+    remove_scratch(scratch)
+    Ok(())
+
+# Build one [[bin]]. A freestanding target goes to build_free; a hosted one
+# is discovered, compiled and linked here.
+pub fn build_bin(ctx: @BuildContext, bin: @BinaryTarget) -> Result<String, BuildFailure>
+    let hammer: String = hammer_line(ctx, bin)
+    if bin.freestanding()
+        return build_free_bin(ctx, bin, hammer.as_view())
+
+    let env_views: Vec<StrView> = target_env(ctx)
+    let env: Span<StrView> = span_from_vec<StrView>(@env_views)
+    let modules: Vec<String> = discover_bin(ctx, bin, hammer.as_view(), env)?
+
+    # Provenance before the rebuild line: computing it may build rllvm and
+    # rld, whose progress goes to stderr ahead of the target's line.
+    let provenance: Option<Prov> = compute_provenance(ctx, @modules, env)
+    prints(hammer.as_view())
+    let runtime_obj: String = runtime_for(ctx, env)?
+    let scratch: String = scratch_for(ctx, bin.name())?
+    let compiled: CompileResult = compile_hosted(ctx, @modules, scratch.as_view(), env)?
+
+    var bin_path: String = string_from(ctx.out_dir.as_view())
+    bin_path.push('/')
+    bin_path.push_str(bin.name())
+    match link_and_publish(ctx, bin.name(), bin_path.as_view(), @modules,
+                           provenance, runtime_obj.as_view(), @compiled.objects,
+                           scratch.as_view(), env)
+        Ok(_) => Ok(bin_path)
+        Err(e) => Err(e)
+
+# Build one [[lib]]: compile every module under its sources and archive them.
+pub fn build_lib(ctx: @BuildContext, lib: @LibraryTarget) -> Result<String, BuildFailure>
+    let count: i64 = lib.module_count()
+    let plural: StrView = if count == 1 then "module" else "modules"
+    var hammer: String = string_new()
+    format_into(@&hammer, "  🔨 lib{lib.name()} <- {count} {plural}")
+    prints(hammer.as_view())
+
+    let env_views: Vec<StrView> = target_env(ctx)
+    let env: Span<StrView> = span_from_vec<StrView>(@env_views)
+    let scratch: String = scratch_for(ctx, lib.name())?
+    let modules: Vec<String> = lib_modules(lib)
+    let compiled: CompileResult = compile_hosted(ctx, @modules, scratch.as_view(), env)?
+
+    var archive: String = string_from(ctx.out_dir.as_view())
+    archive.push_str("/lib")
+    archive.push_str(lib.name())
+    archive.push_str(".a")
+    let tmp_name: String = archive_name(lib.name())
+    let tmp: String = private_path(ctx.out_dir.as_view(), tmp_name.as_view())
+    match write_archive(tmp.as_view(), @compiled.objects, env)
+        Ok(_) => pass
+        Err(e) =>
+            report_step_error(@e)
+            match unlink(tmp.as_view())
+                Ok(_) => pass
+                Err(_) => pass
+            remove_scratch(scratch.as_view())
+            return Err(BuildFailure { setup: error_is_setup(@e), import_failed: false })
+    match rename(tmp.as_view(), archive.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            eprint("  ✗ cannot write {archive.as_view()}\n")
+            return Err(BuildFailure { setup: false, import_failed: false })
+    remove_scratch(scratch.as_view())
+    Ok(archive)
+
+# A library target's modules, owned.
+fn lib_modules(lib: @LibraryTarget) -> Vec<String>
+    var out: Vec<String> = vec_new<String>()
+    for i in 0..lib.module_count()
+        out.push(string_from(lib.module(i)))
+    out
+
+# `lib<name>.a`, without the directory.
+fn archive_name(name: StrView) -> String
+    var out: String = string_from("lib")
+    out.push_str(name)
+    out.push_str(".a")
+    out
+
+# Point `pkg_dir/<name>` at the profile binary, relatively, so tests that run
+# `./<name>` find the build and the link survives moving the tree.
+pub fn link_convenience(pkg_dir: StrView, name: StrView, bin_path: StrView)
+    match relative_to(bin_path, pkg_dir)
+        Some(rel) =>
+            let link: String = path_join(pkg_dir, name)
+            if is_symlink(link.as_view()) or is_file(link.as_view()) or is_dir(link.as_view())
+                match unlink(link.as_view())
+                    Ok(_) => pass
+                    Err(_) => pass
+            match symlink(rel, link.as_view())
+                Ok(_) => pass
+                Err(_) =>
+                    eprint("  ⚠ Could not create convenience symlink {link.as_view()}\n")
+        None => pass
