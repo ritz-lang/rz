@@ -1,0 +1,218 @@
+# ritzlib/bitset.ritz - Word-packed growable bit set with rank and set iteration
+#
+# BitSet stores bit `i` at bit `i % 64` of word `i / 64` in a growable
+# Vec<u64>.  Reading (contains, len, rank, iteration) allocates nothing;
+# a write grows the word array only when the index is past what it holds.
+# The bit index is an i64 throughout, matching len and other ritzlib counts.
+#
+# Usage:
+#   var used: BitSet = BitSet.with_len(1024)
+#   used.insert(7)
+#   used.contains(7)            # true
+#   used.rank(8)                # 1: set bits below 8
+#   var it: BitIter = used.iter()
+#   loop
+#       match it.next()
+#           Some(i) => ...      # 7, then the rest in ascending order
+#           None => break
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+
+const WORD_BITS: i64 = 64
+
+# The words needed to hold `bits` bits, rounded up; none for a non-positive
+# count.
+fn words_for(bits: i64) -> i64
+    if bits <= 0
+        return 0
+    bits / WORD_BITS + (if bits % WORD_BITS != 0 then 1 else 0)
+
+# The one-bit mask of index `i` within its word.  `i` is non-negative.
+fn bit_mask(i: i64) -> u64
+    let one: u64 = 1
+    one << (i % WORD_BITS)
+
+# A growable set of non-negative integers, packed 64 to a word.
+pub struct BitSet
+    words: Vec<u64>    # bit i is bit i % 64 of words[i / 64]
+
+# Drop (free) the word array.  An owned BitSet is released at scope end.
+impl Drop for BitSet
+    fn drop(self: @&BitSet)
+        self.words.deinit()
+
+impl BitSet
+    # An empty set: no bits and no capacity.
+    pub fn new() -> BitSet
+        BitSet { words: vec_new<u64>() }
+
+    # An empty set with room for `bits` bits, all zero.  capacity() rounds the
+    # request up to whole words, so it may exceed `bits`.
+    pub fn with_len(bits: i64) -> BitSet
+        BitSet { words: vec_zeroed<u64>(words_for(bits)) }
+
+    # Set bit `i`, growing the set to hold it.  A negative index is ignored.
+    pub fn insert(self: @&BitSet, i: i64)
+        if i < 0
+            return
+        let w: i64 = i / WORD_BITS
+        while self.words.len() <= w
+            if not self.words.push(0)
+                return
+        let word: u64 = self.words.get(w)
+        self.words.set(w, word | bit_mask(i))
+
+    # Clear bit `i`; a negative or out-of-range index is ignored.
+    pub fn remove(self: @&BitSet, i: i64)
+        if i < 0
+            return
+        let w: i64 = i / WORD_BITS
+        if w >= self.words.len()
+            return
+        let word: u64 = self.words.get(w)
+        self.words.set(w, word & ~bit_mask(i))
+
+    # Flip bit `i`, growing the set to hold it.  A negative index is ignored.
+    pub fn toggle(self: @&BitSet, i: i64)
+        if i < 0
+            return
+        let w: i64 = i / WORD_BITS
+        while self.words.len() <= w
+            if not self.words.push(0)
+                return
+        let word: u64 = self.words.get(w)
+        self.words.set(w, word ^ bit_mask(i))
+
+    # Whether bit `i` is set.  A negative or out-of-range index is false.
+    pub fn contains(self: @BitSet, i: i64) -> bool
+        if i < 0
+            return false
+        let w: i64 = i / WORD_BITS
+        if w >= self.words.len()
+            return false
+        (self.words.get(w) & bit_mask(i)) != 0
+
+    # The number of set bits.
+    pub fn len(self: @BitSet) -> i64
+        var total: i64 = 0
+        for w in 0..self.words.len()
+            total += self.words.get(w).popcnt() as i64
+        total
+
+    # The number of bits the set can hold without growing, a multiple of 64.
+    pub fn capacity(self: @BitSet) -> i64
+        self.words.len() * WORD_BITS
+
+    # Whether the set holds no bit.
+    pub fn is_empty(self: @BitSet) -> bool
+        self.len() == 0
+
+    # Clear every bit, keeping the words.
+    pub fn clear(self: @&BitSet)
+        for w in 0..self.words.len()
+            self.words.set(w, 0)
+
+    # Add every member of `other` to this set, growing to the wider of the two.
+    pub fn union_with(self: @&BitSet, other: @BitSet)
+        for w in 0..other.words.len()
+            let theirs: u64 = other.words.get(w)
+            if w < self.words.len()
+                let mine: u64 = self.words.get(w)
+                self.words.set(w, mine | theirs)
+            else
+                self.words.push(theirs)
+
+    # Keep only the bits also in `other`; the capacity is unchanged.
+    pub fn intersect_with(self: @&BitSet, other: @BitSet)
+        for w in 0..self.words.len()
+            let mine: u64 = self.words.get(w)
+            let theirs: u64 = if w < other.words.len() then other.words.get(w) else 0
+            self.words.set(w, mine & theirs)
+
+    # Remove every bit of `other` from this set.
+    pub fn difference_with(self: @&BitSet, other: @BitSet)
+        for w in 0..other.words.len()
+            if w >= self.words.len()
+                break
+            let mine: u64 = self.words.get(w)
+            let theirs: u64 = other.words.get(w)
+            self.words.set(w, mine & ~theirs)
+
+    # Keep the bits in exactly one of the two sets, growing to the wider of
+    # the two.
+    pub fn symmetric_difference_with(self: @&BitSet, other: @BitSet)
+        for w in 0..other.words.len()
+            let theirs: u64 = other.words.get(w)
+            if w < self.words.len()
+                let mine: u64 = self.words.get(w)
+                self.words.set(w, mine ^ theirs)
+            else
+                self.words.push(theirs)
+
+    # Whether every member of this set is also in `other`.
+    pub fn is_subset(self: @BitSet, other: @BitSet) -> bool
+        for w in 0..self.words.len()
+            let mine: u64 = self.words.get(w)
+            let theirs: u64 = if w < other.words.len() then other.words.get(w) else 0
+            if (mine & ~theirs) != 0
+                return false
+        true
+
+    # Whether the two sets share no member.
+    pub fn is_disjoint(self: @BitSet, other: @BitSet) -> bool
+        for w in 0..self.words.len()
+            if w >= other.words.len()
+                break
+            let mine: u64 = self.words.get(w)
+            let theirs: u64 = other.words.get(w)
+            if (mine & theirs) != 0
+                return false
+        true
+
+    # The number of set bits at indexes below `i`.  An `i` past capacity
+    # counts every bit; a non-positive `i` counts none.
+    pub fn rank(self: @BitSet, i: i64) -> i64
+        if i <= 0
+            return 0
+        let full: i64 = i / WORD_BITS
+        let whole: i64 = if full < self.words.len() then full else self.words.len()
+        var total: i64 = 0
+        for w in 0..whole
+            total += self.words.get(w).popcnt() as i64
+        let rem: i64 = i % WORD_BITS
+        if rem != 0 and full < self.words.len()
+            let one: u64 = 1
+            let mask: u64 = (one << rem) - one
+            let word: u64 = self.words.get(full)
+            total += (word & mask).popcnt() as i64
+        total
+
+    # A walk over the set bits in ascending order.
+    pub fn iter(self: @BitSet) -> BitIter
+        BitIter { set: self, word: 0, bits: 0, base: 0 }
+
+# A walk over a BitSet's members, ascending.  It borrows the set by
+# convention: finish the walk before mutating (the compiler does not check a
+# reference held in a struct).
+pub struct BitIter
+    set: @BitSet       # the set being walked
+    word: i64          # next word to load
+    bits: u64          # set bits of the loaded word still to yield
+    base: i64          # bit index of `bits`'s lowest bit
+
+impl BitIter
+    # The next set bit index, or None when the walk is done.  Reads the next
+    # word only when the current one runs out, and finds each bit with ctz.
+    pub fn next(self: @&BitIter) -> Option<i64>
+        loop
+            if self.bits != 0
+                # x & -x isolates the lowest set bit; `0 -% x` is that -x.
+                let low: u64 = self.bits & (0 -% self.bits)
+                let at: u8 = low.ctz()
+                self.bits = self.bits ^ low
+                return Some(self.base + (at as i64))
+            if self.word >= self.set.words.len()
+                return None
+            self.bits = self.set.words.get(self.word)
+            self.base = self.word * WORD_BITS
+            self.word += 1

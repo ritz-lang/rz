@@ -1,0 +1,331 @@
+# Tests for ritzlib.bitset: growth, membership, set algebra, rank and iteration.
+import ritzlib.bitset { BitSet, BitIter }
+import ritzlib.gvec { Vec, vec_zeroed }
+
+# The differential model's width, and how many random operations it takes.
+const MODEL_BITS: i64 = 200
+const TEST_STEPS: i64 = 4000
+const CHECK_EVERY: i64 = 200
+
+# splitmix64: deterministic, so a randomised differential run is reproducible.
+struct Rng
+    state: u64
+
+impl Rng
+    fn next(self: @&Rng) -> u64
+        self.state = self.state +% 0x9E3779B97F4A7C15
+        var z: u64 = self.state
+        z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9
+        z = (z ^ (z >> 27)) *% 0x94D049BB133111EB
+        z ^ (z >> 31)
+
+# Number of set bits in model[0..at), the oracle for BitSet.rank.
+[[test_helper]]
+fn model_rank(model: @Vec<bool>, at: i64) -> i64
+    var total: i64 = 0
+    for i in 0..model.len()
+        if i >= at
+            break
+        if model.get(i)
+            total += 1
+    total
+
+# `bs` holds exactly the bits `model` does, and len() is their count.
+[[test_helper]]
+fn assert_matches_model(bs: @BitSet, model: @Vec<bool>)
+    var set: i64 = 0
+    for i in 0..model.len()
+        let want: bool = model.get(i)
+        assert bs.contains(i) == want, "contains agrees with the model at every index"
+        if want
+            set += 1
+    assert bs.len() == set, "len is the number of set bits"
+    for i in 0..model.len()
+        assert bs.rank(i) == model_rank(model, i), "rank counts set bits below i"
+
+# The iterator yields exactly the model's set indexes, in ascending order.
+[[test_helper]]
+fn assert_iterates_model(bs: @BitSet, model: @Vec<bool>)
+    var it: BitIter = bs.iter()
+    var next_wanted: i64 = 0
+    loop
+        match it.next()
+            Some(b) =>
+                assert b >= next_wanted, "set bits come out in ascending order"
+                for i in next_wanted..b
+                    assert not model.get(i), "no set bit is skipped"
+                assert model.get(b), "a yielded index is set in the model"
+                next_wanted = b + 1
+            None => break
+    for i in next_wanted..model.len()
+        assert not model.get(i), "the walk yields every set bit"
+    assert it.next().is_none(), "an exhausted walk stays exhausted"
+
+[[test]]
+fn test_bitset_new_is_empty() -> i32
+    let bs: BitSet = BitSet.new()
+    assert bs.len() == 0, "no bits set"
+    assert bs.capacity() == 0, "no words"
+    assert bs.is_empty(), "empty"
+    assert not bs.contains(0), "bit 0 is clear"
+    assert not bs.contains(-1), "a negative index is never contained"
+    assert bs.rank(0) == 0, "nothing below 0"
+    assert bs.rank(100) == 0, "nothing below 100"
+    var it: BitIter = bs.iter()
+    assert it.next().is_none(), "the walk yields nothing"
+    0
+
+[[test]]
+fn test_bitset_with_len_is_zeroed_and_rounds_up_to_words() -> i32
+    let zero: BitSet = BitSet.with_len(0)
+    assert zero.capacity() == 0, "0 bits need no word"
+    let under: BitSet = BitSet.with_len(63)
+    assert under.capacity() == 64, "63 bits fit one word"
+    let exact: BitSet = BitSet.with_len(64)
+    assert exact.capacity() == 64, "64 bits fit one word"
+    let over: BitSet = BitSet.with_len(65)
+    assert over.capacity() == 128, "65 bits need two words"
+    assert over.len() == 0, "with_len sets no bit"
+    assert not over.contains(0), "the first bit is clear"
+    assert not over.contains(64), "the last representable bit is clear"
+    0
+
+[[test]]
+fn test_bitset_insert_contains_remove() -> i32
+    var bs: BitSet = BitSet.new()
+    assert not bs.contains(5), "clear before insert"
+    bs.insert(5)
+    assert bs.contains(5), "set after insert"
+    assert bs.len() == 1, "one bit"
+    bs.insert(5)
+    assert bs.len() == 1, "inserting again changes nothing"
+    bs.remove(5)
+    assert not bs.contains(5), "clear after remove"
+    assert bs.len() == 0, "no bits"
+    bs.remove(5)
+    assert bs.len() == 0, "removing a clear bit changes nothing"
+    bs.remove(-1)
+    bs.insert(-1)
+    assert bs.len() == 0, "negative indices are ignored"
+    0
+
+[[test]]
+fn test_bitset_contains_out_of_range_is_false() -> i32
+    var bs: BitSet = BitSet.with_len(64)
+    bs.insert(63)
+    assert not bs.contains(64), "one past the capacity"
+    assert not bs.contains(1000), "far past the capacity"
+    assert not bs.contains(-1), "negative"
+    assert bs.contains(63), "the last representable bit"
+    0
+
+[[test]]
+fn test_bitset_insert_grows_to_hold_the_index() -> i32
+    var bs: BitSet = BitSet.new()
+    bs.insert(200)
+    assert bs.contains(200), "the index is set"
+    assert bs.capacity() == 256, "three words do not reach 200, four do"
+    assert bs.len() == 1, "one bit"
+    bs.insert(0)
+    assert bs.contains(0) and bs.contains(200), "both ends"
+    0
+
+[[test]]
+fn test_bitset_word_boundaries_are_independent() -> i32
+    var bs: BitSet = BitSet.with_len(130)
+    bs.insert(63)
+    bs.insert(64)
+    bs.insert(65)
+    assert bs.len() == 3, "three distinct bits"
+    assert bs.contains(63) and bs.contains(64) and bs.contains(65), "all set"
+    assert not bs.contains(62) and not bs.contains(66), "neighbours clear"
+    assert bs.rank(63) == 0, "nothing below bit 63"
+    assert bs.rank(64) == 1, "bit 63 below 64"
+    assert bs.rank(65) == 2, "bits 63 and 64 below 65"
+    assert bs.rank(66) == 3, "all three below 66"
+    bs.remove(64)
+    assert bs.contains(63) and not bs.contains(64) and bs.contains(65), "remove is local"
+    assert bs.rank(65) == 1, "only bit 63 below 65 now"
+    0
+
+[[test]]
+fn test_bitset_toggle_flips_one_bit() -> i32
+    var bs: BitSet = BitSet.with_len(64)
+    bs.toggle(7)
+    assert bs.contains(7), "a clear bit toggles on"
+    bs.toggle(7)
+    assert not bs.contains(7), "a set bit toggles off"
+    bs.toggle(130)
+    assert bs.contains(130), "toggle grows to hold the index"
+    assert bs.capacity() == 192, "130 needs three words"
+    assert bs.len() == 1, "only bit 130 is set"
+    0
+
+[[test]]
+fn test_bitset_clear_keeps_capacity() -> i32
+    var bs: BitSet = BitSet.with_len(128)
+    bs.insert(0)
+    bs.insert(64)
+    bs.insert(127)
+    let cap: i64 = bs.capacity()
+    bs.clear()
+    assert bs.len() == 0, "clear empties the set"
+    assert bs.capacity() == cap, "clear keeps the words"
+    assert not bs.contains(0) and not bs.contains(64), "every bit is clear"
+    0
+
+[[test]]
+fn test_bitset_union_covers_both_and_grows() -> i32
+    var a: BitSet = BitSet.with_len(64)
+    a.insert(1)
+    a.insert(63)
+    var b: BitSet = BitSet.with_len(256)
+    b.insert(2)
+    b.insert(200)
+    a.union_with(@b)
+    assert a.len() == 4, "union counts both"
+    assert a.contains(1) and a.contains(2) and a.contains(63) and a.contains(200), "every member"
+    assert a.capacity() == 256, "union grows to the wider set"
+    0
+
+[[test]]
+fn test_bitset_intersect_keeps_only_common_bits() -> i32
+    var a: BitSet = BitSet.with_len(128)
+    a.insert(1)
+    a.insert(64)
+    a.insert(127)
+    var b: BitSet = BitSet.with_len(64)
+    b.insert(1)
+    b.insert(64)
+    b.insert(2)
+    a.intersect_with(@b)
+    assert a.len() == 2, "bits 1 and 64 are in both"
+    assert a.contains(1) and a.contains(64), "the common bits survive"
+    assert not a.contains(127) and not a.contains(2), "the rest go"
+    0
+
+[[test]]
+fn test_bitset_difference_removes_the_other() -> i32
+    var a: BitSet = BitSet.with_len(128)
+    a.insert(1)
+    a.insert(64)
+    a.insert(127)
+    var b: BitSet = BitSet.with_len(64)
+    b.insert(1)
+    b.insert(64)
+    a.difference_with(@b)
+    assert a.len() == 1, "two members went"
+    assert a.contains(127), "a bit outside the other set survives"
+    assert not a.contains(1) and not a.contains(64), "common bits go"
+    0
+
+[[test]]
+fn test_bitset_symmetric_difference_keeps_the_odd_side() -> i32
+    var a: BitSet = BitSet.with_len(64)
+    a.insert(1)
+    a.insert(2)
+    var b: BitSet = BitSet.with_len(128)
+    b.insert(2)
+    b.insert(3)
+    b.insert(100)
+    a.symmetric_difference_with(@b)
+    assert a.len() == 3, "the common bit 2 goes"
+    assert a.contains(1) and a.contains(3) and a.contains(100), "one-sided bits survive"
+    assert not a.contains(2), "the common bit is gone"
+    assert a.capacity() == 128, "it grows to the wider set"
+    0
+
+[[test]]
+fn test_bitset_subset_and_disjoint() -> i32
+    var empty: BitSet = BitSet.new()
+    var small: BitSet = BitSet.with_len(128)
+    small.insert(1)
+    small.insert(64)
+    var big: BitSet = BitSet.with_len(256)
+    big.insert(1)
+    big.insert(64)
+    big.insert(200)
+    var other: BitSet = BitSet.with_len(128)
+    other.insert(2)
+    assert empty.is_subset(@big), "the empty set is a subset of any set"
+    assert small.is_subset(@big), "every member is present"
+    assert not big.is_subset(@small), "big has a member small lacks"
+    assert not small.is_subset(@other), "different members"
+    assert empty.is_disjoint(@big), "the empty set meets nothing"
+    assert small.is_disjoint(@other), "no common member"
+    assert not small.is_disjoint(@big), "two shared members"
+    0
+
+[[test]]
+fn test_bitset_rank_across_word_boundaries() -> i32
+    var bs: BitSet = BitSet.with_len(256)
+    bs.insert(0)
+    bs.insert(63)
+    bs.insert(64)
+    bs.insert(127)
+    bs.insert(128)
+    bs.insert(200)
+    assert bs.rank(0) == 0, "nothing below 0"
+    assert bs.rank(1) == 1, "bit 0 below 1"
+    assert bs.rank(63) == 1, "bit 0 below 63"
+    assert bs.rank(64) == 2, "bits 0 and 63 below 64"
+    assert bs.rank(65) == 3, "bits 0, 63, 64 below 65"
+    assert bs.rank(128) == 4, "four below 128"
+    assert bs.rank(129) == 5, "five below 129"
+    assert bs.rank(201) == 6, "all six below 201"
+    assert bs.rank(1000) == 6, "past the capacity counts every bit"
+    assert bs.rank(-5) == 0, "a negative index counts nothing"
+    0
+
+[[test]]
+fn test_bitset_iterates_ascending_across_words() -> i32
+    var bs: BitSet = BitSet.with_len(MODEL_BITS)
+    var model: Vec<bool> = vec_zeroed<bool>(MODEL_BITS)
+    let at: [6]i64 = [0, 63, 64, 65, 127, MODEL_BITS - 1]
+    for i in at
+        bs.insert(i)
+        model.set(i, true)
+    assert_iterates_model(@bs, @model)
+    0
+
+[[test]]
+fn test_bitset_matches_vec_model() -> i32
+    var rng: Rng = Rng { state: 0x0123456789ABCDEF }
+    var bs: BitSet = BitSet.with_len(MODEL_BITS)
+    var model: Vec<bool> = vec_zeroed<bool>(MODEL_BITS)
+    for step in 0..TEST_STEPS
+        let idx: i64 = (rng.next() % MODEL_BITS) as i64
+        let op: u64 = rng.next() % 3
+        if op == 0
+            bs.insert(idx)
+            model.set(idx, true)
+        else if op == 1
+            bs.remove(idx)
+            model.set(idx, false)
+        else
+            bs.toggle(idx)
+            model.set(idx, not model.get(idx))
+        if step % CHECK_EVERY == 0
+            assert_matches_model(@bs, @model)
+            assert_iterates_model(@bs, @model)
+    assert_matches_model(@bs, @model)
+    assert_iterates_model(@bs, @model)
+    0
+
+[[test]]
+fn test_bitset_empty_set_operations() -> i32
+    var a: BitSet = BitSet.new()
+    var b: BitSet = BitSet.with_len(64)
+    b.insert(3)
+    a.union_with(@b)
+    assert a.len() == 1 and a.contains(3), "union with empty takes the other"
+    a.intersect_with(@b)
+    assert a.len() == 1, "the one common bit survives"
+    var c: BitSet = BitSet.new()
+    c.intersect_with(@b)
+    assert c.len() == 0, "intersection with empty is empty"
+    c.symmetric_difference_with(@b)
+    assert c.len() == 1 and c.contains(3), "symmetric difference with empty takes the other"
+    c.difference_with(@b)
+    assert c.len() == 0, "difference with empty is itself again"
+    0

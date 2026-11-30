@@ -79,6 +79,7 @@ itself.
    - [box](#box) - Heap-allocated single values
 3. [Collections](#collections)
    - [gvec](#gvec) - Generic dynamic array (`Vec<T>`)
+   - [bitset](#bitset) - Growable 64-bit word bit set with rank and iteration
    - [arena](#arena) - Typed slab addressed by generational handles
    - [string](#string) - Owned UTF-8 strings
    - [hashmap](#hashmap) - Hash map for i64 keys
@@ -735,6 +736,79 @@ struct LineBounds
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `v.find_lines(lines)` | `fn(lines: @&Vec<LineBounds>) -> bool` | Append each line's bounds (trailing newline included) to `lines`; `Vec<u8>` only; false if a push fails |
+
+---
+
+### bitset
+
+**Module**: `ritzlib.bitset`
+
+A growable set of non-negative integers, packed 64 bits to a `u64` word.
+Bit `i` lives at bit `i % 64` of word `i / 64`; a write past the current
+capacity grows the word array, and the reads (`contains`, `len`, `rank`,
+iteration) allocate nothing. `len` is the number of **set bits**, not the
+capacity; `capacity` is the number of bits the words can hold, a multiple of
+64. An out-of-range or negative index is not an error: `contains` is `false`
+and `remove` does nothing.
+
+The set-algebra methods change the receiver in place. `union_with` and
+`symmetric_difference_with` grow it to the wider of the two sets;
+`intersect_with` keeps the receiver's capacity.
+
+**Constructors**:
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `BitSet.new()` | `fn() -> BitSet` | An empty set, no words |
+| `BitSet.with_len(bits)` | `fn(bits: i64) -> BitSet` | An empty set with room for `bits` bits |
+
+Operations are methods:
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `s.insert(i)` | `fn(i: i64)` | Set bit `i`, growing to hold it (negative: ignored) |
+| `s.remove(i)` | `fn(i: i64)` | Clear bit `i` (negative or out of range: ignored) |
+| `s.toggle(i)` | `fn(i: i64)` | Flip bit `i`, growing to hold it (negative: ignored) |
+| `s.contains(i)` | `fn(i: i64) -> bool` | Whether bit `i` is set (negative or out of range: false) |
+| `s.len()` | `fn() -> i64` | The number of set bits |
+| `s.capacity()` | `fn() -> i64` | The bits the words can hold, a multiple of 64 |
+| `s.is_empty()` | `fn() -> bool` | Whether no bit is set |
+| `s.clear()` | `fn()` | Clear every bit, keeping the words |
+| `s.union_with(other)` | `fn(other: @BitSet)` | Add every member of `other` |
+| `s.intersect_with(other)` | `fn(other: @BitSet)` | Keep only the bits also in `other` |
+| `s.difference_with(other)` | `fn(other: @BitSet)` | Remove every bit of `other` |
+| `s.symmetric_difference_with(other)` | `fn(other: @BitSet)` | Keep the bits in exactly one set |
+| `s.is_subset(other)` | `fn(other: @BitSet) -> bool` | Whether every member of `s` is in `other` |
+| `s.is_disjoint(other)` | `fn(other: @BitSet) -> bool` | Whether the sets share no member |
+| `s.rank(i)` | `fn(i: i64) -> i64` | Set bits at indexes below `i` |
+| `s.iter()` | `fn() -> BitIter` | A walk over the set bits, ascending |
+
+`BitIter.next()` returns `Option<i64>`. It reads each word once and finds its
+bits with count-trailing-zeros, so the walk costs one step per set bit rather
+than one per index. The iterator borrows the set by convention; finish the
+walk before mutating, since the compiler does not check a reference held in a
+struct.
+
+```ritz
+import ritzlib.bitset { BitSet, BitIter }
+
+fn main() -> i32
+    var seen: BitSet = BitSet.with_len(256)
+    seen.insert(3)
+    seen.insert(64)
+    seen.insert(70)
+    if not seen.contains(64) or seen.contains(65)
+        return 1
+    if seen.len() != 3 or seen.rank(65) != 2
+        return 2
+    var it: BitIter = seen.iter()
+    var sum: i64 = 0
+    loop
+        match it.next()
+            Some(i) => sum = sum + i
+            None => break
+    (sum - 137) as i32          # 3 + 64 + 70
+```
 
 ---
 

@@ -70,6 +70,7 @@ pub fn main() -> i32
 | `async/tasks.ritz` | `ritzlib.async.tasks` | Multi-task async executor with io_uring |
 | `async_net.ritz` | `ritzlib.async_net` | Async TCP networking |
 | `bigint.ritz` | `ritzlib.bigint` | arbitrary-precision signed integers, Python semantics |
+| `bitset.ritz` | `ritzlib.bitset` | Word-packed growable bit set with rank and set iteration |
 | `box.ritz` | `ritzlib.box` | Owned heap allocation |
 | `buf.ritz` | `ritzlib.buf` | Buffer and reader utilities for parsing |
 | `cmp.ritz` | `ritzlib.cmp` | Ordering, the result of a three-way comparison |
