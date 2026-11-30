@@ -1,0 +1,570 @@
+# ritzlib/ls.ritz - a POSIX-style `ls`: listing and formatting (AGAST #5093)
+#
+# One implementation of the listing both callers share: the shell's `ls`
+# builtin and the standalone /bin/ls. Neither formats a row itself, so the
+# two cannot drift.
+#
+#   ls_main(args, default_columns) -> i32   # parse argv[1..], print, exit status
+#   ls_collect(args, default_columns)       # the same as data: stdout text,
+#                                           # stderr text and the status
+#
+# `default_columns` is the caller's stdout-is-a-terminal answer: a terminal
+# gets -C layout, a pipe or file gets one name per line (what GNU ls does).
+#
+# Options: -1 one per line, -C columns, -l long (mode, size, mtime, name),
+# -a every entry including dotfiles and "." / "..", -F classify (/ dir,
+# * executable, @ symlink, | fifo, = socket). Short options combine (-la),
+# `--` ends them. Several operands are accepted: files list themselves,
+# directories list their contents, and with more than one operand each
+# directory gets a `name:` header and groups are separated by a blank line
+# (GNU ls's order: the file operands first, then the directories, each sorted
+# by name).
+#
+# Exit status: 0; 1 when an operand or directory cannot be read (the others
+# are still listed); 2 on a bad option.
+#
+# Text is StrView throughout; the one owning type is String, for the output
+# and for joined paths. Sorting is ritzlib.sort, not a hand-rolled loop.
+#
+# Output is POSIX-style, not GNU-ls-identical in the long format: -l prints
+# mode, size, mtime and name (no link count, owner or group), which is what
+# this program can know on Harland as well as Linux. -1, -a and -F are
+# byte-identical to GNU ls when run with LC_ALL=C on the same tree.
+
+import ritzlib.io { prints, print_char, eprints, eprint_char }
+import ritzlib.fs
+import ritzlib.errno { Errno }
+import ritzlib.strview { StrView }
+import ritzlib.string
+import ritzlib.gvec
+import ritzlib.option
+import ritzlib.result
+import ritzlib.cmp { Ordering, Ord }
+import ritzlib.sort { sort }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.fmt.digits { fmt_i64_into, fmt_u64_into }
+
+# Default terminal width for -C, as before in the shell builtin.
+const LS_WIDTH: i64 = 80
+
+# `--help`: usage on stdout, exit 0, before any listing (every Linux binary
+# in the workspace answers it; the smoke stack checks each one).
+const LS_USAGE: StrView = "Usage: ls [-1|-C] [-l] [-a] [-F] [--] [FILE|DIR]...\n  -1  one entry per line\n  -C  columns (the default on a terminal)\n  -l  long: mode, size, mtime, name\n  -a  include dotfiles, and . and ..\n  -F  classify: / directory, * executable, @ symlink, | fifo, = socket\n"
+
+# ============================================================================
+# Options and output
+# ============================================================================
+
+pub struct LsOptions
+    long: bool        # -l
+    all: bool         # -a
+    classify: bool    # -F
+    columns: bool     # -C (false: -1, one per line)
+
+# The listing as data: stdout text (newline-terminated lines), stderr text,
+# and the exit status. ls_main prints them; a test inspects them.
+pub struct LsOutput
+    out: String
+    err: String
+    status: i32
+
+fn out_line(out: @&LsOutput, line: String)
+    out.out.push_string(@line)
+    out.out.push('\n')
+
+fn out_line_str(out: @&LsOutput, text: StrView)
+    out.out.push_str(text)
+    out.out.push('\n')
+
+fn err_line(out: @&LsOutput, text: StrView)
+    out.err.push_str(text)
+    out.err.push('\n')
+
+# ============================================================================
+# Argument parsing
+# ============================================================================
+
+struct Parsed
+    opts: LsOptions
+    operands: Vec<StrView>
+    bad: bool
+    bad_char: u8
+    help: bool
+
+fn parse_args(args: Span<StrView>, default_columns: bool) -> Parsed
+    var opts: LsOptions = LsOptions { long: false, all: false, classify: false, columns: default_columns }
+    var operands: Vec<StrView> = vec_new<StrView>()
+    var bad: bool = false
+    var bad_char: u8 = 0
+    var help: bool = false
+    var flags_done: bool = false
+    var i: i64 = 1
+    while i < args.len and not bad
+        let a: StrView = args.get(i)
+        i += 1
+        if flags_done or not a.starts_with("-") or a.eq("-")
+            operands.push(a)
+        else if a.eq("--")
+            flags_done = true
+        else if a.eq("--help")
+            help = true
+        else
+            var j: i64 = 1
+            while j < a.len and not bad
+                let c: u8 = a.get(j)
+                if c == 'l'
+                    opts.long = true
+                else if c == 'a'
+                    opts.all = true
+                else if c == 'F'
+                    opts.classify = true
+                else if c == '1'
+                    opts.columns = false
+                else if c == 'C'
+                    opts.columns = true
+                else
+                    bad = true
+                    bad_char = c
+                j += 1
+    Parsed { opts: opts, operands: operands, bad: bad, bad_char: bad_char, help: help }
+
+# ============================================================================
+# Entries and rows
+# ============================================================================
+
+# A directory entry's name, a view into the listing's name storage. Plain
+# data so ritzlib.sort's copying merge sort can move it.
+struct LsEntry
+    name: StrView
+
+impl Ord for LsEntry
+    fn compare(self: @LsEntry, other: @LsEntry) -> Ordering
+        self.name.cmp(other.name)
+
+# The -F marker for the file at `path`, or 0. Stats only when -F asked.
+fn suffix_at(path: StrView, classify: bool) -> u8
+    if not classify
+        return 0
+    match lstat(path)
+        Ok(st) => classify_suffix(st.st_mode)
+        Err(_) => 0
+
+fn visible_len(name: StrView, suffix: u8) -> i64
+    var w: i64 = name.len
+    if suffix != 0
+        w += 1
+    w
+
+# ============================================================================
+# Mode, size and time columns (long format)
+# ============================================================================
+
+fn mode_type_char(mode: i32) -> u8
+    if mode_is_dir(mode)
+        return 'd'
+    if mode_is_link(mode)
+        return 'l'
+    if mode_is_char(mode)
+        return 'c'
+    if mode_is_block(mode)
+        return 'b'
+    if mode_is_fifo(mode)
+        return 'p'
+    if mode_is_socket(mode)
+        return 's'
+    '-'
+
+fn is_executable(mode: i32) -> bool
+    (mode & 64) != 0 or (mode & 8) != 0 or (mode & 1) != 0
+
+# The -F marker for `mode`, or 0 for none: '/' directory, '@' symlink,
+# '|' fifo, '=' socket, '*' executable regular file.
+fn classify_suffix(mode: i32) -> u8
+    if mode_is_dir(mode)
+        return '/'
+    if mode_is_link(mode)
+        return '@'
+    if mode_is_fifo(mode)
+        return '|'
+    if mode_is_socket(mode)
+        return '='
+    if mode_is_file(mode) and is_executable(mode)
+        return '*'
+    0
+
+# "drwxr-xr-x": the type character and the nine permission bits, with the
+# setuid/setgid/sticky uppercase when their execute bit is clear.
+fn push_mode(line: @&String, mode: i32)
+    line.push(mode_type_char(mode))
+    let suid: bool = (mode & 2048) != 0
+    let sgid: bool = (mode & 1024) != 0
+    let sticky: bool = (mode & 512) != 0
+
+    var c: u8 = if (mode & 256) != 0 then 'r' else '-'
+    line.push(c)
+    c = if (mode & 128) != 0 then 'w' else '-'
+    line.push(c)
+    if suid
+        c = if (mode & 64) != 0 then 's' else 'S'
+    else
+        c = if (mode & 64) != 0 then 'x' else '-'
+    line.push(c)
+
+    c = if (mode & 32) != 0 then 'r' else '-'
+    line.push(c)
+    c = if (mode & 16) != 0 then 'w' else '-'
+    line.push(c)
+    if sgid
+        c = if (mode & 8) != 0 then 's' else 'S'
+    else
+        c = if (mode & 8) != 0 then 'x' else '-'
+    line.push(c)
+
+    c = if (mode & 4) != 0 then 'r' else '-'
+    line.push(c)
+    c = if (mode & 2) != 0 then 'w' else '-'
+    line.push(c)
+    if sticky
+        c = if (mode & 1) != 0 then 't' else 'T'
+    else
+        c = if (mode & 1) != 0 then 'x' else '-'
+    line.push(c)
+
+fn pad_spaces(line: @&String, n: i64)
+    var i: i64 = 0
+    while i < n
+        line.push(' ')
+        i += 1
+
+# How many characters `n` formats to: the size column's width.
+fn digits_i64(n: i64) -> i64
+    var buf: [24]u8
+    let s: StrView = fmt_i64_into(@buf, n)
+    s.len
+
+# A calendar date, from days since 1970-01-01 (proleptic Gregorian).
+struct Civil
+    year: i64
+    month: i64     # 1..12
+    day: i64       # 1..31
+
+# Howard Hinnant's civil_from_days: exact for every i64 day count.
+fn civil_from_days(days: i64) -> Civil
+    let z: i64 = days + 719468
+    var era: i64 = z
+    if z < 0
+        era = z - 146096
+    era = era / 146097
+    let doe: i64 = z - era * 146097
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    var y: i64 = yoe + era * 400
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: i64 = (5 * doy + 2) / 153
+    let d: i64 = doy - (153 * mp + 2) / 5 + 1
+    var m: i64 = mp
+    if mp < 10
+        m = mp + 3
+    else
+        m = mp - 9
+    if m <= 2
+        y += 1
+    Civil { year: y, month: m, day: d }
+
+fn month_name(month: i64) -> StrView
+    match month
+        1 => "Jan"
+        2 => "Feb"
+        3 => "Mar"
+        4 => "Apr"
+        5 => "May"
+        6 => "Jun"
+        7 => "Jul"
+        8 => "Aug"
+        9 => "Sep"
+        10 => "Oct"
+        11 => "Nov"
+        12 => "Dec"
+        _ => "???"
+
+fn push_two(line: @&String, n: i64)
+    var buf: [20]u8
+    let s: StrView = fmt_u64_into(@buf, n as u64)
+    if s.len < 2
+        line.push('0')
+    line.push_str(s)
+
+# "Nov 30 00:47" in UTC, GNU ls's shape for a recent file; the year is not
+# printed, so the column never widens. (The ticket compares mode, size and
+# name with GNU ls; the timestamp is informational.)
+fn push_time(line: @&String, t: i64)
+    var days: i64 = t / 86400
+    var secs: i64 = t - days * 86400
+    if secs < 0
+        secs += 86400
+        days -= 1
+    let c: Civil = civil_from_days(days)
+    let hour: i64 = secs / 3600
+    let minute: i64 = (secs % 3600) / 60
+    line.push_str(month_name(c.month))
+    line.push(' ')
+    if c.day < 10
+        line.push(' ')
+    line.push_i64(c.day)
+    line.push(' ')
+    push_two(line, hour)
+    line.push(':')
+    push_two(line, minute)
+
+# One -l line: mode, size (right-aligned to `width`), mtime, name, suffix.
+fn long_line(display: StrView, mode: i32, size: i64, mtime: i64, stat_ok: bool, suffix: u8, width: i64) -> String
+    var line: String = string_new()
+    if not stat_ok
+        line.push_str("??????????")
+        line.push(' ')
+        pad_spaces(@&line, width)
+        line.push(' ')
+        line.push_str(display)
+        if suffix != 0
+            line.push(suffix)
+        return line
+    push_mode(@&line, mode)
+    line.push(' ')
+    pad_spaces(@&line, width - digits_i64(size))
+    line.push_i64(size)
+    line.push(' ')
+    push_time(@&line, mtime)
+    line.push(' ')
+    line.push_str(display)
+    if suffix != 0
+        line.push(suffix)
+    line
+
+# One name line (the default and -1/-F format).
+fn plain_line(display: StrView, suffix: u8) -> String
+    var line: String = string_from(display)
+    if suffix != 0
+        line.push(suffix)
+    line
+
+# ============================================================================
+# Line layouts
+# ============================================================================
+
+# One -l line per entry. Two passes so the size column is as wide as its
+# widest value: the first measures, the second prints. Nothing per-entry is
+# kept: a Vec of rows would be a large allocation, and on Harland a large
+# allocation's munmap is a kernel log line in the caller's output.
+fn append_long_lines(dir: StrView, entries: @Vec<LsEntry>, opts: LsOptions, out: @&LsOutput)
+    var width: i64 = 0
+    for i in 0..entries.len()
+        let name: StrView = entries.get(i).name
+        var path: String = path_join(dir, name)
+        match lstat(path.as_view())
+            Ok(st) =>
+                let d: i64 = digits_i64(st.st_size)
+                if d > width
+                    width = d
+            Err(_) => pass
+    for i in 0..entries.len()
+        let name: StrView = entries.get(i).name
+        var path: String = path_join(dir, name)
+        match lstat(path.as_view())
+            Ok(st) =>
+                var suffix: u8 = 0
+                if opts.classify
+                    suffix = classify_suffix(st.st_mode)
+                out_line(out, long_line(name, st.st_mode, st.st_size, st.st_mtime, true, suffix, width))
+            Err(_) =>
+                out_line(out, long_line(name, 0, 0, 0, false, 0, width))
+
+# Top-to-bottom columns, as ls -C: each non-final cell padded to `stride`.
+fn append_column_lines(dir: StrView, entries: @Vec<LsEntry>, opts: LsOptions, out: @&LsOutput)
+    let n: i64 = entries.len()
+    if n == 0
+        return
+    var suffixes: Vec<u8> = vec_with_cap<u8>(n)
+    var widest: i64 = 0
+    for i in 0..n
+        let name: StrView = entries.get(i).name
+        var path: String = path_join(dir, name)
+        let suffix: u8 = suffix_at(path.as_view(), opts.classify)
+        suffixes.push(suffix)
+        let w: i64 = visible_len(name, suffix)
+        if w > widest
+            widest = w
+    let stride: i64 = widest + 2
+    var per_row: i64 = LS_WIDTH / stride
+    if per_row < 1
+        per_row = 1
+    let line_count: i64 = (n + per_row - 1) / per_row
+    for row in 0..line_count
+        var line: String = string_new()
+        var index: i64 = row
+        while index < n
+            let name: StrView = entries.get(index).name
+            let suffix: u8 = suffixes.get(index)
+            line.push_str(name)
+            if suffix != 0
+                line.push(suffix)
+            index += line_count
+            if index < n
+                pad_spaces(@&line, stride - visible_len(name, suffix))
+        out_line(out, line)
+
+fn append_plain_lines(dir: StrView, entries: @Vec<LsEntry>, opts: LsOptions, out: @&LsOutput)
+    for i in 0..entries.len()
+        let name: StrView = entries.get(i).name
+        var path: String = path_join(dir, name)
+        out_line(out, plain_line(name, suffix_at(path.as_view(), opts.classify)))
+
+fn append_rows(dir: StrView, entries: @Vec<LsEntry>, opts: LsOptions, out: @&LsOutput)
+    if opts.long
+        append_long_lines(dir, entries, opts, out)
+    else if opts.columns
+        append_column_lines(dir, entries, opts, out)
+    else
+        append_plain_lines(dir, entries, opts, out)
+
+# ============================================================================
+# Reading a directory
+# ============================================================================
+
+# Fill `entries` with `dir`'s names (and, with -a, "." and ".."), each view
+# into `storage`. Linux's getdents and Harland's readdir both report "." and
+# ".."; when -a is on we add our own so Harland (which reports neither) and
+# Linux agree.
+#
+# `storage` and `entries` are out-parameters on purpose: every entry's name
+# views the storage's bytes, so returning them as one value would be a
+# self-referential struct (and the views must not outlive the buffer). The
+# Result carries only the failure; nothing here returns a status code.
+fn collect_entries(dir: StrView, all: bool, storage: @&String, entries: @&Vec<LsEntry>) -> Result<(), Errno>
+    var d: DirIter = dir_open(dir)?
+    if all
+        if not storage.push_str(".") or not storage.push(0)
+            return Err(Errno.NoMem)
+        if not storage.push_str("..") or not storage.push(0)
+            return Err(Errno.NoMem)
+    loop
+        match d.next_entry()
+            Some(e) =>
+                let name: StrView = e.name
+                var keep: bool = not name.starts_with(".")
+                if all
+                    keep = not name.eq(".") and not name.eq("..")
+                if keep
+                    if not storage.push_str(name) or not storage.push(0)
+                        return Err(Errno.NoMem)
+            None => break
+    d.close()
+    var view: StrView = storage.as_view()
+    var pos: i64 = 0
+    while pos < view.len
+        let rel: StrView = view.skip(pos)
+        let end: i64 = rel.find_byte(0)
+        if end < 0
+            return Err(Errno.Io)
+        entries.push(LsEntry { name: rel.take(end) })
+        pos = pos + end + 1
+    Ok(())
+
+# ============================================================================
+# Listing operands
+# ============================================================================
+
+fn collect_dir_lines(dir: StrView, opts: LsOptions, out: @&LsOutput, header: bool) -> Result<(), Errno>
+    var storage: String = string_new()
+    var entries: Vec<LsEntry> = vec_new<LsEntry>()
+    collect_entries(dir, opts.all, @&storage, @&entries)?
+    sort<LsEntry>(@&entries)
+    if header
+        var h: String = string_from(dir)
+        h.push(':')
+        out_line(out, h)
+    append_rows(dir, @&entries, opts, out)
+    Ok(())
+
+fn collect_file_lines(files: @Vec<LsEntry>, opts: LsOptions, out: @&LsOutput)
+    # File operands are one per line even in -C mode: they are not a column
+    # grid, and the ticket's oracle lists a single tree. An empty `dir` makes
+    # path_join return the operand as it was written.
+    if opts.long
+        append_long_lines("", files, opts, out)
+    else
+        append_plain_lines("", files, opts, out)
+
+# True when any operand could not be read (the others are still listed).
+fn collect_operands(operands: Span<StrView>, opts: LsOptions, out: @&LsOutput) -> bool
+    var files: Vec<LsEntry> = vec_new<LsEntry>()
+    var dirs: Vec<LsEntry> = vec_new<LsEntry>()
+    var failed: bool = false
+    for i in 0..operands.len
+        let p: StrView = operands.get(i)
+        match lstat(p)
+            Ok(st) =>
+                if mode_is_dir(st.st_mode)
+                    dirs.push(LsEntry { name: p })
+                else
+                    files.push(LsEntry { name: p })
+            Err(_) =>
+                var msg: String = string_from("ls: cannot access '")
+                msg.push_str(p)
+                msg.push_str("'")
+                err_line(out, msg.as_view())
+                failed = true
+    sort<LsEntry>(@&files)
+    sort<LsEntry>(@&dirs)
+
+    let header: bool = operands.len > 1
+    var printed: bool = false
+
+    if not files.is_empty()
+        collect_file_lines(@files, opts, out)
+        printed = true
+
+    for k in 0..dirs.len()
+        let d: StrView = dirs.get(k).name
+        if header and printed
+            out_line_str(out, "")
+        match collect_dir_lines(d, opts, out, header)
+            Ok(_) => printed = true
+            Err(_) =>
+                var msg: String = string_from("ls: cannot open directory '")
+                msg.push_str(d)
+                msg.push_str("'")
+                err_line(out, msg.as_view())
+                failed = true
+    failed
+
+# ============================================================================
+# Entry points
+# ============================================================================
+
+# The listing for `args` (argv: args[0] is the program name) as data.
+pub fn ls_collect(args: Span<StrView>, default_columns: bool) -> LsOutput
+    var out: LsOutput = LsOutput { out: string_new(), err: string_new(), status: 0 }
+    let parsed: Parsed = parse_args(args, default_columns)
+    if parsed.help
+        out.out.push_str(LS_USAGE)
+        return out
+    if parsed.bad
+        var msg: String = string_from("ls: invalid option -- '")
+        msg.push(parsed.bad_char)
+        msg.push_str("'")
+        err_line(@&out, msg.as_view())
+        out.status = 2
+        return out
+    var operands: Vec<StrView> = parsed.operands
+    if operands.is_empty()
+        operands.push(".")
+    let failed: bool = collect_operands(span_from_vec<StrView>(@operands), parsed.opts, @&out)
+    if failed
+        out.status = 1
+    out
+
+# Print a listing and return its exit status.
+pub fn ls_main(args: Span<StrView>, default_columns: bool) -> i32
+    var result: LsOutput = ls_collect(args, default_columns)
+    prints(result.out.as_view())
+    eprints(result.err.as_view())
+    result.status

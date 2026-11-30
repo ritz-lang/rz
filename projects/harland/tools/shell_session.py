@@ -167,6 +167,13 @@ SESSION = [
     ("ls -1", "lists /bin one name per line in sorted order",
      lambda ls: all(name in ls for name in ("cat", "init", "rzsh"))
      and _listing(ls) == sorted(_listing(ls))),
+    # The standalone /bin/ls (AGAST #5093), a spawned program, not the
+    # builtin: its -l long format and -a dot entries on a real image.
+    ("/bin/ls -l /bin", "the standalone /bin/ls -l lists /bin in long format",
+     lambda ls: any("rzsh" in line and (line.startswith("-") or line.startswith("d"))
+                    and len(line.split()) >= 6 for line in _listing(ls))),
+    ("/bin/ls -a /tmp", "the standalone /bin/ls -a shows . and ..",
+     lambda ls: {".", ".."}.issubset(set(" ".join(_listing(ls)).split()))),
     ("cd /", "returns to the root directory",
      lambda ls: not any(line.startswith("cd:") for line in ls)),
     ("cat /etc/motd", "/bin/cat (a spawned program) prints /etc/motd",

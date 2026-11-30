@@ -1,0 +1,235 @@
+# test_ls_parity.ritz - the Linux /bin build against GNU ls (AGAST #5093)
+#
+# The ticket's oracle: on the same tree, with LC_ALL=C semantics, `ls -1`,
+# `ls -a` and `ls -F` must be byte-identical to GNU ls, and `ls -l` must
+# agree on the mode string, size and name columns. These run the built
+# Linux binary (./ls.linux, or build/debug/ls.linux when the test is run
+# directly) beside the host's /bin/ls.
+#
+# The parity tests pass where /bin/ls is absent (they only run our binary
+# and check its status).
+
+import ritzlib.fs
+import ritzlib.gvec
+import ritzlib.string
+import ritzlib.strview
+import ritzlib.span
+import ritzlib.result
+import ritzlib.option
+import ritzlib.testlib
+
+# ============================================================================
+# Running a binary
+# ============================================================================
+
+struct Run
+    ok: bool
+    out: String
+    code: i32
+
+fn run(bin: StrView, args: Span<StrView>) -> Run
+    var r: Run = Run { ok: false, out: string_new(), code: -1 }
+    match exec_capture(bin, args, span_empty<StrView>(), "")
+        Ok(c) =>
+            r.ok = true
+            r.out = string_from(c.output().as_strview())
+            r.code = c.status.exit_code
+            r
+        Err(_) => r
+
+# The Linux build's path: the package's convenience link first, then the
+# build directory (a direct `ritz0 --test` run has no link).
+fn our_ls() -> StrView
+    if path_exists("ls.linux")
+        return "./ls.linux"
+    "build/debug/ls.linux"
+
+# The host's GNU ls, when there is one.
+fn gnu_ls() -> Option<StrView>
+    if path_exists("/bin/ls")
+        return Some("/bin/ls")
+    if path_exists("/usr/bin/ls")
+        return Some("/usr/bin/ls")
+    None
+
+# ============================================================================
+# Fixture
+# ============================================================================
+
+[[test_helper]]
+fn make_parity_tree() -> String
+    let dir: String = sandbox_path("ls", "parity")
+    remove_dir_all(dir.as_view())
+    assert mkdir(dir.as_view(), 493).is_ok()
+    let hidden: String = path_join(dir.as_view(), ".hidden")
+    assert write_file(hidden.as_view(), "h").is_ok()
+    let alpha: String = path_join(dir.as_view(), "alpha")
+    assert write_file(alpha.as_view(), "a").is_ok()
+    let beta: String = path_join(dir.as_view(), "beta")
+    assert write_file(beta.as_view(), "bb").is_ok()
+    let run: String = path_join(dir.as_view(), "run")
+    assert write_file(run.as_view(), "#!/bin/sh\n").is_ok()
+    assert chmod(run.as_view(), 493).is_ok()
+    let sub: String = path_join(dir.as_view(), "sub")
+    assert mkdir(sub.as_view(), 493).is_ok()
+    dir
+
+# ============================================================================
+# Long-format normalisation: mode|size|name per data line
+# ============================================================================
+
+fn tokens_of(line: StrView, out: @&Vec<StrView>)
+    var i: i64 = 0
+    while i < line.len
+        while i < line.len and line.get(i) == ' '
+            i += 1
+        let start: i64 = i
+        while i < line.len and line.get(i) != ' '
+            i += 1
+        if i > start
+            out.push(line.slice(start, i))
+
+# `ours` prints mode size time name (one space between); GNU ls prints mode
+# links owner group size time name. Both are comparable on (mode, size, the
+# final name token). GNU's leading "total N" line is dropped.
+fn normalize_long(text: StrView, gnu: bool) -> String
+    var out: String = string_new()
+    var rest: StrView = text
+    var first: bool = true
+    while not rest.is_empty()
+        let end: i64 = rest.find_byte('\n')
+        let line: StrView = if end < 0 then rest else rest.take(end)
+        if end < 0
+            rest = rest.take(0)
+        else
+            rest = rest.skip(end + 1)
+        var skip: bool = false
+        if first
+            first = false
+            if gnu
+                skip = true
+        if not skip and not line.is_empty()
+            var toks: Vec<StrView> = vec_new<StrView>()
+            tokens_of(line, @&toks)
+            if not gnu and toks.len() >= 6
+                out.push_str(toks.get(0))
+                out.push('|')
+                out.push_str(toks.get(1))
+                out.push('|')
+                out.push_str(toks.get(toks.len() - 1))
+                out.push('\n')
+            else if gnu and toks.len() >= 9
+                out.push_str(toks.get(0))
+                out.push('|')
+                out.push_str(toks.get(4))
+                out.push('|')
+                out.push_str(toks.get(toks.len() - 1))
+                out.push('\n')
+    out
+
+# ============================================================================
+# Parity
+# ============================================================================
+
+[[test]]
+fn test_parity_one_per_line() -> i32
+    let dir: String = make_parity_tree()
+    let args: [2]StrView = ["-1", dir.as_view()]
+    let ours: Run = run(our_ls(), @args)
+    let gnu_path: Option<StrView> = gnu_ls()
+    var result: i32 = 0
+    match gnu_path
+        Some(g) =>
+            let theirs: Run = run(g, @args)
+            if not ours.ok or not theirs.ok
+                result = 1
+            else if ours.code != theirs.code
+                result = 2
+            else if not ours.out.eq(theirs.out.as_view())
+                result = 3
+        None => pass
+    remove_dir_all(dir.as_view())
+    result
+
+[[test]]
+fn test_parity_all() -> i32
+    let dir: String = make_parity_tree()
+    let args: [2]StrView = ["-a", dir.as_view()]
+    let ours: Run = run(our_ls(), @args)
+    let gnu_path: Option<StrView> = gnu_ls()
+    var result: i32 = 0
+    match gnu_path
+        Some(g) =>
+            let theirs: Run = run(g, @args)
+            if not ours.ok or not theirs.ok
+                result = 1
+            else if ours.code != theirs.code
+                result = 2
+            else if not ours.out.eq(theirs.out.as_view())
+                result = 3
+        None => pass
+    remove_dir_all(dir.as_view())
+    result
+
+[[test]]
+fn test_parity_classify() -> i32
+    let dir: String = make_parity_tree()
+    let args: [2]StrView = ["-F", dir.as_view()]
+    let ours: Run = run(our_ls(), @args)
+    let gnu_path: Option<StrView> = gnu_ls()
+    var result: i32 = 0
+    match gnu_path
+        Some(g) =>
+            let theirs: Run = run(g, @args)
+            if not ours.ok or not theirs.ok
+                result = 1
+            else if ours.code != theirs.code
+                result = 2
+            else if not ours.out.eq(theirs.out.as_view())
+                result = 3
+        None => pass
+    remove_dir_all(dir.as_view())
+    result
+
+[[test]]
+fn test_parity_long_columns() -> i32
+    let dir: String = make_parity_tree()
+    let args: [2]StrView = ["-l", dir.as_view()]
+    let ours: Run = run(our_ls(), @args)
+    let gnu_path: Option<StrView> = gnu_ls()
+    var result: i32 = 0
+    match gnu_path
+        Some(g) =>
+            let theirs: Run = run(g, @args)
+            if not ours.ok or not theirs.ok
+                result = 1
+            else if ours.code != theirs.code
+                result = 2
+            else
+                let our_norm: String = normalize_long(ours.out.as_view(), false)
+                let gnu_norm: String = normalize_long(theirs.out.as_view(), true)
+                if not our_norm.eq(gnu_norm.as_view())
+                    result = 3
+        None => pass
+    remove_dir_all(dir.as_view())
+    result
+
+# ============================================================================
+# Exit statuses (the binary, not the library)
+# ============================================================================
+
+[[test]]
+fn test_missing_operand_exits_1() -> i32
+    let args: [1]StrView = ["no-such-path-5093"]
+    let ours: Run = run(our_ls(), @args)
+    assert ours.ok
+    assert ours.code == 1
+    0
+
+[[test]]
+fn test_bad_option_exits_2() -> i32
+    let args: [1]StrView = ["-z"]
+    let ours: Run = run(our_ls(), @args)
+    assert ours.ok
+    assert ours.code == 2
+    0

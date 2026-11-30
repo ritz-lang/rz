@@ -1,0 +1,319 @@
+# test_ls.ritz - ritzlib.ls: the listing /bin/ls and the shell builtin share
+# (AGAST #5093). Each test owns a fixture tree under sandbox_path and removes
+# it, so the verdict does not depend on the cwd the harness happens to use.
+
+import ritzlib.ls
+import ritzlib.fs
+import ritzlib.gvec
+import ritzlib.string
+import ritzlib.strview
+import ritzlib.span
+import ritzlib.result
+import ritzlib.testlib
+
+# ============================================================================
+# Output helpers
+# ============================================================================
+
+# The first line of `text` that contains `needle`, or "" when none does.
+fn line_containing(text: StrView, needle: StrView) -> StrView
+    var rest: StrView = text
+    while not rest.is_empty()
+        let end: i64 = rest.find_byte('\n')
+        let line: StrView = if end < 0 then rest else rest.take(end)
+        if line.contains(needle)
+            return line
+        if end < 0
+            break
+        rest = rest.skip(end + 1)
+    rest.take(0)
+
+fn has_line(text: StrView, want: StrView) -> bool
+    var rest: StrView = text
+    while not rest.is_empty()
+        let end: i64 = rest.find_byte('\n')
+        let line: StrView = if end < 0 then rest else rest.take(end)
+        if line.eq(want)
+            return true
+        if end < 0
+            break
+        rest = rest.skip(end + 1)
+    false
+
+fn has_line_ending(text: StrView, suffix: StrView) -> bool
+    var rest: StrView = text
+    while not rest.is_empty()
+        let end: i64 = rest.find_byte('\n')
+        let line: StrView = if end < 0 then rest else rest.take(end)
+        if line.ends_with(suffix)
+            return true
+        if end < 0
+            break
+        rest = rest.skip(end + 1)
+    false
+
+fn count_lines(text: StrView) -> i64
+    var n: i64 = 0
+    var rest: StrView = text
+    while not rest.is_empty()
+        n += 1
+        let end: i64 = rest.find_byte('\n')
+        if end < 0
+            break
+        rest = rest.skip(end + 1)
+    n
+
+# argv for ls_collect: "ls", then each argument given.
+fn ls_args1(arg: StrView) -> LsOutput
+    var argv: Vec<StrView> = vec_new<StrView>()
+    argv.push("ls")
+    argv.push(arg)
+    ls_collect(span_from_vec<StrView>(@argv), false)
+
+fn ls_args2(a: StrView, b: StrView) -> LsOutput
+    var argv: Vec<StrView> = vec_new<StrView>()
+    argv.push("ls")
+    argv.push(a)
+    argv.push(b)
+    ls_collect(span_from_vec<StrView>(@argv), false)
+
+fn ls_args3(a: StrView, b: StrView, c: StrView) -> LsOutput
+    var argv: Vec<StrView> = vec_new<StrView>()
+    argv.push("ls")
+    argv.push(a)
+    argv.push(b)
+    argv.push(c)
+    ls_collect(span_from_vec<StrView>(@argv), false)
+
+# ============================================================================
+# Fixture tree
+# ============================================================================
+
+# A tree with a hidden dotfile, a plain file, an executable file and a
+# subdirectory; returns its path.
+[[test_helper]]
+fn make_tree(suffix: StrView) -> String
+    let dir: String = sandbox_path("ls", suffix)
+    remove_dir_all(dir.as_view())
+    assert mkdir(dir.as_view(), 493).is_ok()
+    let hidden: String = path_join(dir.as_view(), ".hidden")
+    assert write_file(hidden.as_view(), "h").is_ok()
+    let alpha: String = path_join(dir.as_view(), "alpha")
+    assert write_file(alpha.as_view(), "a").is_ok()
+    let beta: String = path_join(dir.as_view(), "beta")
+    assert write_file(beta.as_view(), "bb").is_ok()
+    let run: String = path_join(dir.as_view(), "run")
+    assert write_file(run.as_view(), "#!/bin/sh\n").is_ok()
+    assert chmod(run.as_view(), 493).is_ok()
+    let sub: String = path_join(dir.as_view(), "sub")
+    assert mkdir(sub.as_view(), 493).is_ok()
+    dir
+
+# ============================================================================
+# -1 / default: sorted names, dotfiles hidden
+# ============================================================================
+
+[[test]]
+fn test_one_per_line_sorted_and_no_dotfiles() -> i32
+    let dir: String = make_tree("sort")
+    let r: LsOutput = ls_args1(dir.as_view())
+    remove_dir_all(dir.as_view())
+    assert r.status == 0
+    assert r.err.as_view().is_empty()
+    assert count_lines(r.out.as_view()) == 4
+    assert has_line(r.out.as_view(), "alpha")
+    assert has_line(r.out.as_view(), "beta")
+    assert has_line(r.out.as_view(), "run")
+    assert has_line(r.out.as_view(), "sub")
+    assert not r.out.as_view().contains(".hidden")
+    # Sorted: alpha before beta before run before sub.
+    let text: StrView = r.out.as_view()
+    let ia: i64 = text.find("alpha")
+    let ib: i64 = text.find("beta")
+    let ir: i64 = text.find("run")
+    let isub: i64 = text.find("sub")
+    assert ia >= 0 and ia < ib and ib < ir and ir < isub
+    0
+
+# ============================================================================
+# -a: "." / ".." and dotfiles
+# ============================================================================
+
+[[test]]
+fn test_all_on_a_named_directory() -> i32
+    let dir: String = make_tree("allnamed")
+    let r: LsOutput = ls_args2("-a", dir.as_view())
+    remove_dir_all(dir.as_view())
+    assert r.status == 0
+    assert count_lines(r.out.as_view()) == 7
+    assert has_line(r.out.as_view(), ".")
+    assert has_line(r.out.as_view(), "..")
+    assert has_line(r.out.as_view(), ".hidden")
+    assert has_line(r.out.as_view(), "alpha")
+    assert has_line(r.out.as_view(), "beta")
+    assert has_line(r.out.as_view(), "run")
+    0
+
+# ============================================================================
+# -F: classify
+# ============================================================================
+
+[[test]]
+fn test_classify_marks_dirs_and_executables() -> i32
+    let dir: String = make_tree("classify")
+    let r: LsOutput = ls_args2("-F", dir.as_view())
+    remove_dir_all(dir.as_view())
+    assert r.status == 0
+    assert has_line(r.out.as_view(), "sub/")
+    assert has_line(r.out.as_view(), "run*")
+    assert has_line(r.out.as_view(), "alpha")
+    assert not has_line(r.out.as_view(), "alpha*")
+    0
+
+# ============================================================================
+# -l: mode, size, mtime, name
+# ============================================================================
+
+[[test]]
+fn test_long_prints_mode_size_and_name() -> i32
+    let dir: String = make_tree("long")
+    let r: LsOutput = ls_args2("-l", dir.as_view())
+    remove_dir_all(dir.as_view())
+    assert r.status == 0
+    let alpha: StrView = line_containing(r.out.as_view(), "alpha")
+    assert not alpha.is_empty()
+    # A regular file, readable and writable by owner and group (0644-style,
+    # as the test harness's umask leaves it): the type char and 9 bits.
+    assert alpha.starts_with("-rw")
+    assert alpha.ends_with("alpha")
+    # Each -l line carries nine permission characters before the first space.
+    assert alpha.len > 10 and alpha.get(10) == ' '
+    0
+
+[[test]]
+fn test_long_classified_marks_directory() -> i32
+    let dir: String = make_tree("longF")
+    let r: LsOutput = ls_args3("-l", "-F", dir.as_view())
+    remove_dir_all(dir.as_view())
+    assert r.status == 0
+    let sub: StrView = line_containing(r.out.as_view(), "sub")
+    assert sub.starts_with("drwx")
+    assert sub.ends_with("sub/")
+    0
+
+# ============================================================================
+# Several operands: file itself, directory header
+# ============================================================================
+
+[[test]]
+fn test_file_operand_lists_itself() -> i32
+    let dir: String = make_tree("fileop")
+    let f: String = path_join(dir.as_view(), "alpha")
+    let r: LsOutput = ls_args2("-1", f.as_view())
+    remove_dir_all(dir.as_view())
+    assert r.status == 0
+    assert count_lines(r.out.as_view()) == 1
+    assert has_line(r.out.as_view(), f.as_view())
+    0
+
+[[test_helper]]
+fn make_dir(dir: StrView, name: StrView)
+    let p: String = path_join(dir, name)
+    assert mkdir(p.as_view(), 493).is_ok()
+
+[[test_helper]]
+fn make_file(dir: StrView, sub: StrView, name: StrView, body: StrView)
+    let d: String = path_join(dir, sub)
+    let p: String = path_join(d.as_view(), name)
+    assert write_file(p.as_view(), body).is_ok()
+
+[[test]]
+fn test_two_directories_get_headers() -> i32
+    let dir: String = sandbox_path("ls", "two")
+    remove_dir_all(dir.as_view())
+    assert mkdir(dir.as_view(), 493).is_ok()
+    make_dir(dir.as_view(), "d1")
+    make_dir(dir.as_view(), "d2")
+    make_file(dir.as_view(), "d1", "x", "x")
+    make_file(dir.as_view(), "d2", "y", "y")
+    let d1: String = path_join(dir.as_view(), "d1")
+    let d2: String = path_join(dir.as_view(), "d2")
+    let r: LsOutput = ls_args3("-1", d1.as_view(), d2.as_view())
+    remove_dir_all(dir.as_view())
+    assert r.status == 0
+    var h1: String = string_from(d1.as_view())
+    h1.push(':')
+    var h2: String = string_from(d2.as_view())
+    h2.push(':')
+    assert has_line(r.out.as_view(), h1.as_view())
+    assert has_line(r.out.as_view(), h2.as_view())
+    assert has_line(r.out.as_view(), "x")
+    assert has_line(r.out.as_view(), "y")
+    0
+
+# ============================================================================
+# Exit statuses
+# ============================================================================
+
+[[test]]
+fn test_missing_operand_status_1_and_others_listed() -> i32
+    let dir: String = make_tree("missing")
+    let r: LsOutput = ls_args3("-1", "no-such-path-5093", dir.as_view())
+    remove_dir_all(dir.as_view())
+    assert r.status == 1
+    assert r.err.as_view().contains("cannot access 'no-such-path-5093'")
+    assert has_line(r.out.as_view(), "alpha")
+    0
+
+[[test]]
+fn test_bad_option_status_2() -> i32
+    let r: LsOutput = ls_args1("-z")
+    assert r.status == 2
+    assert r.err.as_view().contains("invalid option -- 'z'")
+    assert r.out.as_view().is_empty()
+    0
+
+[[test]]
+fn test_help_prints_usage_and_exits_0() -> i32
+    let r: LsOutput = ls_args1("--help")
+    assert r.status == 0
+    assert r.err.as_view().is_empty()
+    assert r.out.as_view().starts_with("Usage: ls")
+    0
+
+[[test]]
+fn test_double_dash_ends_options() -> i32
+    let r: LsOutput = ls_args2("--", "-strange-name")
+    # The operand does not exist, so the status is 1, but it is treated as a
+    # path rather than a bad option (status 2).
+    assert r.status == 1
+    assert r.err.as_view().contains("cannot access '-strange-name'")
+    0
+
+# ============================================================================
+# Combined flags and empty directory
+# ============================================================================
+
+[[test]]
+fn test_combined_flags() -> i32
+    let dir: String = make_tree("combined")
+    let r: LsOutput = ls_args2("-la", dir.as_view())
+    remove_dir_all(dir.as_view())
+    assert r.status == 0
+    assert has_line_ending(r.out.as_view(), " .")
+    assert has_line_ending(r.out.as_view(), " ..")
+    assert has_line_ending(r.out.as_view(), ".hidden")
+    let hidden: StrView = line_containing(r.out.as_view(), ".hidden")
+    assert hidden.starts_with("-rw")
+    0
+
+[[test]]
+fn test_empty_directory_prints_nothing() -> i32
+    let dir: String = sandbox_path("ls", "empty")
+    remove_dir_all(dir.as_view())
+    assert mkdir(dir.as_view(), 493).is_ok()
+    let r: LsOutput = ls_args1(dir.as_view())
+    remove_dir_all(dir.as_view())
+    assert r.status == 0
+    assert r.out.as_view().is_empty()
+    0
