@@ -419,6 +419,16 @@ class Emitter:
             return self.node(f"Node.Constant(Literal.Bytes({self.text(value.decode('latin-1'))}))")
         raise Unsupported(f"constant {value!r} at line {node.lineno}")
 
+    def emit_JoinedStr(self, node: ast.JoinedStr) -> str:
+        values = self.seq([self.emit(v) for v in node.values])
+        return self.node(f"Node.JoinedStr {{ values: {values} }}")
+
+    def emit_FormattedValue(self, node: ast.FormattedValue) -> str:
+        value = self.emit(node.value)
+        spec = self.maybe_seq(None if node.format_spec is None else self.emit(node.format_spec))
+        return self.node(
+            f"Node.FormattedValue {{ value: {value}, conversion: {node.conversion}, format_spec: {spec} }}")
+
     def emit_Name(self, node: ast.Name) -> str:
         return self.node(f"Node.Name {{ id: {self.text(node.id)}, ctx: {CTX[type(node.ctx).__name__]} }}")
 
