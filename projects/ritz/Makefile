@@ -362,11 +362,20 @@ ritz1-bootstrap:
 	@echo "=== Building ritz1_bootstrap + ritz1_selfhosted (-j$(RITZ1_J)) ==="
 	@$(MAKE) -j$(RITZ1_J) -C ritz1 bootstrap
 
+# ritz1's Python tools tests (AGAST #5382).  The monomorphisation pressure
+# metric compiles its corpus with ritz1_selfhosted, so this target builds both
+# compilers first.  It is a prerequisite of ritz1-unit, which CI's bootstrap
+# job and the room smoke plan already run.
+.PHONY: ritz1-tools-unit
+ritz1-tools-unit: ritz1-bootstrap
+	@echo "=== Running ritz1 tools unit tests ==="
+	@$(PYTHON) -m pytest -q ritz1/tools/
+
 # ritz1's unit suites: every ritz1/test/*.ritz is a [[test]] file importing
 # ritz1/src modules (AGAST #1556).  Fails on a file with no tests and on no
 # files at all.  CI's bootstrap job runs it; ~5 s.
 .PHONY: ritz1-unit
-ritz1-unit:
+ritz1-unit: ritz1-tools-unit
 	@$(PYTHON) tools/ritz1_unit.py $(GATE_J)
 
 # ritzlib's [[test]] suites under ritz1 AND ritz1_selfhosted (AGAST #3805).
