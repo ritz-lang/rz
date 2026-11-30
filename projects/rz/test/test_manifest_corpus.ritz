@@ -1,0 +1,136 @@
+# Corpus parity for the ritz.toml model.
+#
+# `projects/rz/tools/manifest_corpus.py` freezes every ritz.toml the
+# repository held (its text and the Python reader's canonical dump) into
+# testdata/manifest_corpus.json. This test parses each frozen text with
+# lib.manifest and compares lib.manifest_dump's JSON with the reference's,
+# so a green run is "the Ritz model agrees with the Python reader on every
+# manifest in the tree".
+#
+# The corpus is frozen, like ritzlib's TOML corpus, so an unrelated change to
+# a package cannot turn `main` red for a manifest the model handles. Re-take
+# it with `python3 projects/rz/tools/manifest_corpus.py --write`.
+#
+# Run with: ./rz test rz
+
+import ritzlib.fs { cwd, path_dirname, path_exists, path_join, read_file }
+import ritzlib.json { Json, json_parse }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import lib.manifest { manifest_parse, span_at }
+import lib.manifest_dump { canonical_json }
+
+const REFERENCE: StrView = "projects/rz/testdata/manifest_corpus.json"
+
+# The repository root: the nearest ancestor of the cwd holding this package's
+# manifest. Tests run in their package directory; a shadow run dir is outside
+# the tree, so RITZ_PATH (<repo>/projects/ritz) is the fallback.
+fn repo_root() -> Option<String>
+    match cwd()
+        Ok(c) =>
+            var dir: StrView = c.as_view()
+            loop
+                let marker: String = path_join(dir, "projects/rz/ritz.toml")
+                if path_exists(marker.as_view())
+                    return Some(string_from(dir))
+                let parent: StrView = path_dirname(dir)
+                if parent.eq(dir) or parent.len == 0
+                    break
+                dir = parent
+        Err(_) =>
+            pass
+    match env_get("RITZ_PATH")
+        Some(paths) =>
+            var rest: StrView = paths
+            loop
+                let idx: i64 = rest.find_byte(':')
+                let entry: StrView = if idx >= rest.len then rest else rest.slice(0, idx)
+                match root_from_entry(entry)
+                    Some(root) => return Some(root)
+                    None => pass
+                if idx >= rest.len
+                    break
+                rest = rest.skip(idx + 1)
+        None =>
+            pass
+    None
+
+# `<repo>/projects/ritz` -> `<repo>`.
+fn root_from_entry(entry: StrView) -> Option<String>
+    if not entry.ends_with("/projects/ritz")
+        return None
+    let root: StrView = entry.slice(0, entry.len - 14)
+    let marker: String = path_join(root, "projects/rz/ritz.toml")
+    if path_exists(marker.as_view())
+        return Some(string_from(root))
+    None
+
+# One reference entry: its frozen text parsed by the Ritz model, and its dump
+# emitted; true when that text equals the reference dump's.
+fn matches(item: @Json) -> bool
+    let path_json: @Json = match item.get_field("path")
+        Some(v) => v
+        None => return false
+    let path: StrView = match path_json.get_string()
+        Some(s) => s
+        None => return false
+    let text_json: @Json = match item.get_field("text")
+        Some(v) => v
+        None => return false
+    let text: StrView = match text_json.get_string()
+        Some(s) => s
+        None => return false
+    let want: @Json = match item.get_field("dump")
+        Some(v) => v
+        None => return false
+    match manifest_parse(path_dirname(path), text)
+        Ok(m) =>
+            var ours: Json = canonical_json(m.package())
+            let got: String = ours.to_string()
+            let want_text: String = want.to_string()
+            got.eq(want_text.as_view())
+        Err(_) =>
+            false
+
+[[test]]
+fn test_reference_exists_and_parses() -> i32
+    let root: String = match repo_root()
+        Some(r) => r
+        None => return 1
+    let ref_path: String = path_join(root.as_view(), REFERENCE)
+    let text: String = match read_file(ref_path.as_view())
+        Ok(s) => s
+        Err(_) => return 1
+    match json_parse(text.as_view())
+        Ok(_) => 0
+        Err(_) => 1
+
+[[test]]
+fn test_every_frozen_manifest_matches_the_python_reader() -> i32
+    let root: String = match repo_root()
+        Some(r) => r
+        None => return 1
+    let ref_path: String = path_join(root.as_view(), REFERENCE)
+    let text: String = match read_file(ref_path.as_view())
+        Ok(s) => s
+        Err(_) => return 1
+    let ref: Json = match json_parse(text.as_view())
+        Ok(j) => j
+        Err(_) => return 1
+    let files: @Json = match ref.get_field("files")
+        Some(v) => v
+        None => return 1
+    let items: Span<Json> = files.items()
+    # The frozen set is every ritz.toml at snapshot time; the floor stops it
+    # silently shrinking to nothing.
+    assert items.len >= 140, "the corpus has too few manifests"
+    var failures: i64 = 0
+    for i in 0..items.len
+        let item: @Json = span_at<Json>(@items, i)
+        if not matches(item)
+            failures += 1
+    assert failures == 0, "a frozen ritz.toml differs from the Python reader"
+    0

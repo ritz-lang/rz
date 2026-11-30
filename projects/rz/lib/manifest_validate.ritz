@@ -1,0 +1,417 @@
+# manifest_validate.ritz - reject a ritz.toml the Python reader rejects.
+#
+# The PACKAGE_SCHEMA in projects/ritz/manifest.py, spelled as Ritz rules:
+# unknown keys, wrong value kinds, missing required keys, retired spellings,
+# and `[[bin.NAME]]`'s self-named sub-table. Each error carries the line the
+# key is defined at, from `lib.manifest_lines`, and the same words the Python
+# message uses so a caller can compare them.
+#
+# [dependencies] is deliberately not validated: the deps slice owns it.
+
+import ritzlib.gvec
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.toml { TomlDocument, TomlEntry, TomlValue }
+import lib.manifest_lines { ManifestLines, path_child, path_dotted, path_index,
+                            path_where }
+import lib.manifest_types { drain_move, span_at }
+import lib.manifest_repr { FieldKind, python_repr, python_type_name, value_is_kind }
+
+# The first error the schema found, and how many others followed it (the
+# count is already in `message` as Python's "(and N more)").
+pub struct ValidationError
+    line: i64
+    message: String
+
+impl ValidationError
+    pub fn line(self: @ValidationError) -> i64
+        self.line
+    pub fn message(self: @ValidationError) -> StrView
+        self.message.as_view()
+
+# Every error the schema has against `doc`, or None. The first in file order
+# is returned; the rest are counted in its message.
+pub fn validate_document(doc: @TomlDocument, lines: @ManifestLines) -> Option<ValidationError>
+    var c: Checker = Checker { lines: lines, problems: vec_new<Problem>() }
+    validate_top(@&c, doc.entries())
+    if c.problems.len == 0
+        return None
+    let best: i64 = first_problem(@&c.problems)
+    let p0: *Problem = c.problems.get_ptr(best)
+    var msg: String = string_new()
+    msg.push_str(p0.message.as_view())
+    let more: i64 = c.problems.len - 1
+    if more > 0
+        format_into(@&msg, " (and {more} more)")
+    let line: i64 = p0.line
+    Some(ValidationError { line: line, message: msg })
+
+struct Problem
+    line: i64
+    message: String
+
+struct Checker
+    lines: @ManifestLines
+    problems: Vec<Problem>
+
+impl Drop for Checker
+    fn drop(self: @&Checker)
+        drain_move<Problem>(@&self.problems)
+
+impl Checker
+    fn add(self: @&Checker, path: StrView, message: String)
+        let line: i64 = self.lines.line_of(path)
+        self.problems.push(Problem { line: line, message: message })
+
+
+# The first problem in file order: the lowest line, the earliest inserted on
+# a tie. (The reader returns one error; the rest are only counted.)
+fn first_problem(ps: @&Vec<Problem>) -> i64
+    var best: i64 = 0
+    for i in 1..ps.len
+        let here: *Problem = ps.get_ptr(i)
+        let cur: *Problem = ps.get_ptr(best)
+        if here.line < cur.line
+            best = i
+    best
+
+fn type_error(c: @&Checker, path: StrView, kind: FieldKind, v: @TomlValue)
+    var msg: String = string_new()
+    let dotted: String = path_dotted(path)
+    let word: StrView = kind.word()
+    let tname: StrView = python_type_name(v)
+    let repr_text: String = python_repr(v)
+    format_into(@&msg, "'{dotted.as_view()}' must be a {word}, got {tname} {repr_text.as_view()}")
+    c.add(path, msg)
+
+fn table_error(c: @&Checker, path: StrView)
+    var msg: String = string_new()
+    let dotted: String = path_dotted(path)
+    format_into(@&msg, "'{dotted.as_view()}' must be a table")
+    c.add(path, msg)
+
+fn array_of_tables_error(c: @&Checker, path: StrView)
+    var msg: String = string_new()
+    let dotted: String = path_dotted(path)
+    format_into(@&msg, "'{dotted.as_view()}' must be an array of tables ([[{dotted.as_view()}]])")
+    c.add(path, msg)
+
+fn unknown_key(c: @&Checker, path: StrView, key: StrView, allowed: StrView)
+    var msg: String = string_new()
+    let where: String = path_where(path)
+    format_into(@&msg, "unknown key '{key}' in {where.as_view()} (allowed: {allowed})")
+    c.add(path, msg)
+
+fn moved_key(c: @&Checker, path: StrView, reason: StrView)
+    var msg: String = string_new()
+    let dotted: String = path_dotted(path)
+    format_into(@&msg, "'{dotted.as_view()}' is not read: {reason}")
+    c.add(path, msg)
+
+fn missing_key(c: @&Checker, path: StrView, key: StrView)
+    var msg: String = string_new()
+    let where: String = path_where(path)
+    format_into(@&msg, "{where.as_view()} is missing required key '{key}'")
+    c.add(path, msg)
+
+fn check_field(c: @&Checker, v: @TomlValue, path: StrView, kind: FieldKind)
+    if not value_is_kind(v, kind)
+        type_error(c, path, kind, v)
+
+# False (and one error) when `v` is not a table.
+fn check_table(c: @&Checker, v: @TomlValue, path: StrView) -> bool
+    if not v.is_table()
+        table_error(c, path)
+        return false
+    true
+
+const MOVED_SOURCES: StrView = "`sources` belongs in [package]: move it under the [package] header"
+
+# ------------------------------ top level ------------------------------
+
+const TOP_ALLOWED: StrView = "bin, build, dependencies, lib, package, profile, test"
+
+fn validate_top(c: @&Checker, entries: Span<TomlEntry>)
+    for i in 0..entries.len
+        let e: *TomlEntry = span_at<TomlEntry>(@entries, i)
+        let key: StrView = e.key.as_view()
+        let path: String = path_child("", key)
+        if key.eq("sources")
+            moved_key(c, path.as_view(), MOVED_SOURCES)
+        else if key.eq("package")
+            if check_table(c, @e.value, path.as_view())
+                validate_package(c, @e.value, path.as_view())
+        else if key.eq("build")
+            if check_table(c, @e.value, path.as_view())
+                validate_build(c, @e.value, path.as_view())
+        else if key.eq("profile")
+            if check_table(c, @e.value, path.as_view())
+                validate_profile(c, @e.value, path.as_view())
+        else if key.eq("lib")
+            validate_lib_array(c, @e.value, path.as_view())
+        else if key.eq("bin")
+            validate_bin_array(c, @e.value, path.as_view())
+        else if key.eq("test")
+            if check_table(c, @e.value, path.as_view())
+                validate_test(c, @e.value, path.as_view())
+        else if key.eq("dependencies")
+            pass                  # the deps slice validates this table
+        else
+            unknown_key(c, "", key, TOP_ALLOWED)
+    var has_package: bool = false
+    for j in 0..entries.len
+        let e: *TomlEntry = span_at<TomlEntry>(@entries, j)
+        if e.key.as_view().eq("package")
+            has_package = true
+    if not has_package
+        missing_key(c, "", "package")
+
+const PACKAGE_ALLOWED: StrView = "description, name, sources, version"
+
+fn validate_package(c: @&Checker, v: @TomlValue, path: StrView)
+    let fields: Span<TomlEntry> = v.fields()
+    for i in 0..fields.len
+        let e: *TomlEntry = span_at<TomlEntry>(@fields, i)
+        let key: StrView = e.key.as_view()
+        let p: String = path_child(path, key)
+        if key.eq("name")
+            check_field(c, @e.value, p.as_view(), FieldKind.Str)
+        else if key.eq("version")
+            check_field(c, @e.value, p.as_view(), FieldKind.Str)
+        else if key.eq("description")
+            check_field(c, @e.value, p.as_view(), FieldKind.Str)
+        else if key.eq("sources")
+            check_field(c, @e.value, p.as_view(), FieldKind.StrOrList)
+        else
+            unknown_key(c, path, key, PACKAGE_ALLOWED)
+    match v.get_field("name")
+        Some(_) => pass
+        None => missing_key(c, path, "name")
+
+const BUILD_ALLOWED: StrView = "debug, lto, opt-level, test_only"
+
+fn validate_build(c: @&Checker, v: @TomlValue, path: StrView)
+    let fields: Span<TomlEntry> = v.fields()
+    for i in 0..fields.len
+        let e: *TomlEntry = span_at<TomlEntry>(@fields, i)
+        let key: StrView = e.key.as_view()
+        let p: String = path_child(path, key)
+        if key.eq("test_only")
+            check_field(c, @e.value, p.as_view(), FieldKind.Bool)
+        else if key.eq("opt-level")
+            check_field(c, @e.value, p.as_view(), FieldKind.Int)
+        else if key.eq("debug")
+            check_field(c, @e.value, p.as_view(), FieldKind.Bool)
+        else if key.eq("lto")
+            check_field(c, @e.value, p.as_view(), FieldKind.Bool)
+        else if key.eq("sources")
+            moved_key(c, p.as_view(), MOVED_SOURCES)
+        else
+            unknown_key(c, path, key, BUILD_ALLOWED)
+
+const PROFILE_ALLOWED: StrView = "debug, release"
+
+fn validate_profile(c: @&Checker, v: @TomlValue, path: StrView)
+    let fields: Span<TomlEntry> = v.fields()
+    for i in 0..fields.len
+        let e: *TomlEntry = span_at<TomlEntry>(@fields, i)
+        let key: StrView = e.key.as_view()
+        let p: String = path_child(path, key)
+        if key.eq("debug") or key.eq("release")
+            if check_table(c, @e.value, p.as_view())
+                validate_profile_entry(c, @e.value, p.as_view())
+        else
+            unknown_key(c, path, key, PROFILE_ALLOWED)
+
+const PROFILE_ENTRY_ALLOWED: StrView = "debug, lto, opt-level"
+
+fn validate_profile_entry(c: @&Checker, v: @TomlValue, path: StrView)
+    let fields: Span<TomlEntry> = v.fields()
+    for i in 0..fields.len
+        let e: *TomlEntry = span_at<TomlEntry>(@fields, i)
+        let key: StrView = e.key.as_view()
+        let p: String = path_child(path, key)
+        if key.eq("opt-level")
+            check_field(c, @e.value, p.as_view(), FieldKind.Int)
+        else if key.eq("debug")
+            check_field(c, @e.value, p.as_view(), FieldKind.Bool)
+        else if key.eq("lto")
+            check_field(c, @e.value, p.as_view(), FieldKind.Bool)
+        else
+            unknown_key(c, path, key, PROFILE_ENTRY_ALLOWED)
+
+const TEST_ALLOWED: StrView = "sources"
+
+fn validate_test(c: @&Checker, v: @TomlValue, path: StrView)
+    let fields: Span<TomlEntry> = v.fields()
+    for i in 0..fields.len
+        let e: *TomlEntry = span_at<TomlEntry>(@fields, i)
+        let key: StrView = e.key.as_view()
+        let p: String = path_child(path, key)
+        if key.eq("sources")
+            check_field(c, @e.value, p.as_view(), FieldKind.StrList)
+        else
+            unknown_key(c, path, key, TEST_ALLOWED)
+
+const LIB_ALLOWED: StrView = "name, only_for, sources"
+
+fn validate_lib_array(c: @&Checker, v: @TomlValue, path: StrView)
+    if not is_table_array(v)
+        array_of_tables_error(c, path)
+        return
+    let items: Span<TomlValue> = v.items()
+    for i in 0..items.len
+        let item: @TomlValue = span_at<TomlValue>(@items, i)
+        validate_lib_item(c, item, path_index(path, i))
+
+fn validate_lib_item(c: @&Checker, v: @TomlValue, path: String)
+    let fields: Span<TomlEntry> = v.fields()
+    for i in 0..fields.len
+        let e: *TomlEntry = span_at<TomlEntry>(@fields, i)
+        let key: StrView = e.key.as_view()
+        let p: String = path_child(path.as_view(), key)
+        if key.eq("name")
+            check_field(c, @e.value, p.as_view(), FieldKind.Str)
+        else if key.eq("sources")
+            check_field(c, @e.value, p.as_view(), FieldKind.StrOrList)
+        else if key.eq("only_for")
+            if check_table(c, @e.value, p.as_view())
+                validate_only_for(c, @e.value, p.as_view())
+        else
+            unknown_key(c, path.as_view(), key, LIB_ALLOWED)
+    match v.get_field("name")
+        Some(_) => pass
+        None => missing_key(c, path.as_view(), "name")
+
+fn validate_only_for(c: @&Checker, v: @TomlValue, path: StrView)
+    let fields: Span<TomlEntry> = v.fields()
+    for i in 0..fields.len
+        let e: *TomlEntry = span_at<TomlEntry>(@fields, i)
+        let key: StrView = e.key.as_view()
+        let p: String = path_child(path, key)
+        check_field(c, @e.value, p.as_view(), FieldKind.StrOrList)
+
+const BIN_ALLOWED: StrView = "entry, freestanding, link_runtime, name, path, sources, target, target_os"
+
+fn validate_bin_array(c: @&Checker, v: @TomlValue, path: StrView)
+    if not is_table_array(v)
+        array_of_tables_error(c, path)
+        return
+    let items: Span<TomlValue> = v.items()
+    for i in 0..items.len
+        let item: @TomlValue = span_at<TomlValue>(@items, i)
+        validate_bin_item(c, item, path_index(path, i))
+
+fn validate_bin_item(c: @&Checker, v: @TomlValue, path: String)
+    var own: StrView = ""
+    match v.get_field("name")
+        Some(n) =>
+            let name_value: @TomlValue = n
+            match name_value.get_string()
+                Some(s) => own = s
+                None => pass
+        None => pass
+    var allowed: String = string_from(BIN_ALLOWED)
+    allowed.push_str(", ")
+    if own.len > 0
+        allowed.push_str(own)
+    else
+        allowed.push_str("NAME")
+    allowed.push_str(" (= name)")
+
+    let fields: Span<TomlEntry> = v.fields()
+    for i in 0..fields.len
+        let e: *TomlEntry = span_at<TomlEntry>(@fields, i)
+        let key: StrView = e.key.as_view()
+        let p: String = path_child(path.as_view(), key)
+        if key.eq("name")
+            check_field(c, @e.value, p.as_view(), FieldKind.Str)
+        else if key.eq("entry") or key.eq("path") or key.eq("target") or key.eq("target_os")
+            check_field(c, @e.value, p.as_view(), FieldKind.Str)
+        else if key.eq("freestanding") or key.eq("link_runtime")
+            check_field(c, @e.value, p.as_view(), FieldKind.Bool)
+        else if key.eq("sources")
+            check_field(c, @e.value, p.as_view(), FieldKind.StrOrList)
+        else if own.len > 0 and key.eq(own)
+            if check_table(c, @e.value, p.as_view())
+                validate_bin_self_named(c, @e.value, p.as_view())
+        else
+            unknown_key(c, path.as_view(), key, allowed.as_view())
+    match v.get_field("name")
+        Some(_) => pass
+        None => missing_key(c, path.as_view(), "name")
+
+const SELF_ALLOWED: StrView = "asm, flags, linker"
+
+fn validate_bin_self_named(c: @&Checker, v: @TomlValue, path: StrView)
+    let fields: Span<TomlEntry> = v.fields()
+    for i in 0..fields.len
+        let e: *TomlEntry = span_at<TomlEntry>(@fields, i)
+        let key: StrView = e.key.as_view()
+        let p: String = path_child(path, key)
+        if key.eq("linker")
+            if check_table(c, @e.value, p.as_view())
+                validate_linker(c, @e.value, p.as_view())
+        else if key.eq("asm")
+            if check_table(c, @e.value, p.as_view())
+                validate_asm(c, @e.value, p.as_view())
+        else if key.eq("flags")
+            if check_table(c, @e.value, p.as_view())
+                validate_flags(c, @e.value, p.as_view())
+        else
+            unknown_key(c, path, key, SELF_ALLOWED)
+
+const LINKER_ALLOWED: StrView = "script"
+
+fn validate_linker(c: @&Checker, v: @TomlValue, path: StrView)
+    let fields: Span<TomlEntry> = v.fields()
+    for i in 0..fields.len
+        let e: *TomlEntry = span_at<TomlEntry>(@fields, i)
+        let key: StrView = e.key.as_view()
+        let p: String = path_child(path, key)
+        if key.eq("script")
+            check_field(c, @e.value, p.as_view(), FieldKind.Str)
+        else
+            unknown_key(c, path, key, LINKER_ALLOWED)
+
+const ASM_ALLOWED: StrView = "files"
+
+fn validate_asm(c: @&Checker, v: @TomlValue, path: StrView)
+    let fields: Span<TomlEntry> = v.fields()
+    for i in 0..fields.len
+        let e: *TomlEntry = span_at<TomlEntry>(@fields, i)
+        let key: StrView = e.key.as_view()
+        let p: String = path_child(path, key)
+        if key.eq("files")
+            check_field(c, @e.value, p.as_view(), FieldKind.StrList)
+        else
+            unknown_key(c, path, key, ASM_ALLOWED)
+
+const FLAGS_ALLOWED: StrView = "code-model, no-red-zone, pic, stack-protector"
+
+fn validate_flags(c: @&Checker, v: @TomlValue, path: StrView)
+    let fields: Span<TomlEntry> = v.fields()
+    for i in 0..fields.len
+        let e: *TomlEntry = span_at<TomlEntry>(@fields, i)
+        let key: StrView = e.key.as_view()
+        let p: String = path_child(path, key)
+        if key.eq("code-model")
+            check_field(c, @e.value, p.as_view(), FieldKind.Str)
+        else if key.eq("no-red-zone") or key.eq("stack-protector") or key.eq("pic")
+            check_field(c, @e.value, p.as_view(), FieldKind.Bool)
+        else
+            unknown_key(c, path, key, FLAGS_ALLOWED)
+
+fn is_table_array(v: @TomlValue) -> bool
+    match *v
+        Array(_) =>
+            let items: Span<TomlValue> = v.items()
+            for i in 0..items.len
+                let item: @TomlValue = span_at<TomlValue>(@items, i)
+                if not item.is_table()
+                    return false
+            true
+        _ =>
+            false

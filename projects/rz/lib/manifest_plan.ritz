@@ -1,0 +1,351 @@
+# manifest_plan.ritz - what a typed manifest asks a build to compile.
+#
+# `plan_binaries` in the Python reader (projects/ritz/manifest.py) turns a
+# package's declared targets into four disjoint buckets: buildable binaries,
+# libraries, deliberate skips, and declared targets whose source cannot be
+# found. This module makes that decision from the typed model; where a
+# target's source comes from is `lib.manifest_sources`'s job.
+
+import ritzlib.fs { path_basename, path_join }
+import ritzlib.gvec
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import lib.manifest { Bin, Lib, OnlyFor, Package }
+import lib.manifest_repr { string_vec_repr }
+import lib.manifest_sources { EntryPoint, discover_sources, resolve_entry_point }
+import lib.manifest_types { drain_move, drain_strings, span_at, string_at }
+
+# =============================================================================
+# Types
+# =============================================================================
+
+# A declared target that a build deliberately does not compile, or one whose
+# source cannot be found: a named target and the reason.
+pub struct Skipped
+    name: String
+    reason: String
+
+impl Skipped
+    pub fn name(self: @Skipped) -> StrView
+        self.name.as_view()
+    pub fn reason(self: @Skipped) -> StrView
+        self.reason.as_view()
+
+# One binary to compile, with every setting its [[bin]] declared.
+pub struct BinaryTarget
+    name: String
+    src_path: String
+    entry: String                # "module::fn", or "" when none was declared
+    entry_fn: String
+    freestanding: bool
+    target: String
+    target_os: String
+    linker_script: Option<String>
+    asm_files: Vec<String>
+    code_model: String
+    no_red_zone: bool
+    stack_protector: bool
+    pic: bool
+    link_runtime: bool
+    bin_sources: Vec<String>     # the [[bin]]'s own `sources`, [] when absent
+
+impl BinaryTarget
+    pub fn name(self: @BinaryTarget) -> StrView
+        self.name.as_view()
+    pub fn src_path(self: @BinaryTarget) -> StrView
+        self.src_path.as_view()
+    pub fn entry(self: @BinaryTarget) -> StrView
+        self.entry.as_view()
+    pub fn entry_fn(self: @BinaryTarget) -> StrView
+        self.entry_fn.as_view()
+    pub fn freestanding(self: @BinaryTarget) -> bool
+        self.freestanding
+    pub fn target(self: @BinaryTarget) -> StrView
+        self.target.as_view()
+    pub fn target_os(self: @BinaryTarget) -> StrView
+        self.target_os.as_view()
+    pub fn linker_script(self: @BinaryTarget) -> Option<StrView>
+        match self.linker_script
+            Some(s) => Some(s.as_view())
+            None => None
+    pub fn asm_file_count(self: @BinaryTarget) -> i64
+        self.asm_files.len
+    pub fn asm_file(self: @BinaryTarget, i: i64) -> StrView
+        string_at(@self.asm_files, i)
+    pub fn code_model(self: @BinaryTarget) -> StrView
+        self.code_model.as_view()
+    pub fn no_red_zone(self: @BinaryTarget) -> bool
+        self.no_red_zone
+    pub fn stack_protector(self: @BinaryTarget) -> bool
+        self.stack_protector
+    pub fn pic(self: @BinaryTarget) -> bool
+        self.pic
+    pub fn link_runtime(self: @BinaryTarget) -> bool
+        self.link_runtime
+    pub fn bin_sources(self: @BinaryTarget) -> @Vec<String>
+        @self.bin_sources
+
+# The modules a [[lib]] compiles for one target OS alone.
+pub struct LibraryModules
+    target_os: String
+    modules: Vec<String>
+
+impl LibraryModules
+    pub fn target_os(self: @LibraryModules) -> StrView
+        self.target_os.as_view()
+    pub fn modules(self: @LibraryModules) -> @Vec<String>
+        @self.modules
+    pub fn module_count(self: @LibraryModules) -> i64
+        self.modules.len
+    pub fn module(self: @LibraryModules, i: i64) -> StrView
+        string_at(@self.modules, i)
+
+impl Drop for LibraryModules
+    fn drop(self: @&LibraryModules)
+        drain_strings(@&self.modules)
+
+# One library to archive.
+pub struct LibraryTarget
+    name: String
+    modules: Vec<String>
+    only_for: Vec<LibraryModules>
+
+impl LibraryTarget
+    pub fn name(self: @LibraryTarget) -> StrView
+        self.name.as_view()
+    pub fn modules(self: @LibraryTarget) -> @Vec<String>
+        @self.modules
+    pub fn module_count(self: @LibraryTarget) -> i64
+        self.modules.len
+    pub fn module(self: @LibraryTarget, i: i64) -> StrView
+        string_at(@self.modules, i)
+    pub fn only_for(self: @LibraryTarget) -> Span<LibraryModules>
+        span_from_vec<LibraryModules>(@self.only_for)
+
+impl Drop for LibraryTarget
+    fn drop(self: @&LibraryTarget)
+        drain_strings(@&self.modules)
+        drain_move(@&self.only_for)
+
+impl Drop for BinaryTarget
+    fn drop(self: @&BinaryTarget)
+        drain_strings(@&self.asm_files)
+        drain_strings(@&self.bin_sources)
+
+# Every declared target's fate. `buildable` and `libraries` must produce an
+# artifact; `unresolved` is a failure (a declared target with no source);
+# `skipped` is deliberate and named.
+pub struct BinaryPlan
+    buildable: Vec<BinaryTarget>
+    libraries: Vec<LibraryTarget>
+    skipped: Vec<Skipped>
+    unresolved: Vec<Skipped>
+
+impl BinaryPlan
+    pub fn buildable(self: @BinaryPlan) -> Span<BinaryTarget>
+        span_from_vec<BinaryTarget>(@self.buildable)
+    pub fn libraries(self: @BinaryPlan) -> Span<LibraryTarget>
+        span_from_vec<LibraryTarget>(@self.libraries)
+    pub fn skipped(self: @BinaryPlan) -> Span<Skipped>
+        span_from_vec<Skipped>(@self.skipped)
+    pub fn unresolved(self: @BinaryPlan) -> Span<Skipped>
+        span_from_vec<Skipped>(@self.unresolved)
+
+impl Drop for BinaryPlan
+    fn drop(self: @&BinaryPlan)
+        drain_move(@&self.buildable)
+        drain_move(@&self.libraries)
+        drain_move(@&self.skipped)
+        drain_move(@&self.unresolved)
+
+# =============================================================================
+# The plan
+# =============================================================================
+
+# Every declared target, in the four buckets `manifest.py`'s plan_binaries
+# uses. A test-only package plans nothing; a package with no [[bin]] and no
+# [[lib]] gets one binary named after it.
+pub fn plan_binaries(pkg_dir: StrView, pkg: @Package) -> BinaryPlan
+    var plan: BinaryPlan = BinaryPlan {
+        buildable: vec_new<BinaryTarget>(),
+        libraries: vec_new<LibraryTarget>(),
+        skipped: vec_new<Skipped>(),
+        unresolved: vec_new<Skipped>(),
+    }
+    if pkg.test_only()
+        return plan
+
+    let libs: Span<Lib> = pkg.libs()
+    for i in 0..libs.len
+        let lib: @Lib = span_at<Lib>(@libs, i)
+        let modules: Vec<String> = discover_sources(pkg_dir, lib.sources())
+        let name: String = string_from(lib.name())
+        if modules.len > 0
+            var only_for: Vec<LibraryModules> = vec_new<LibraryModules>()
+            copy_only_for(lib, @&only_for)
+            plan.libraries.push(LibraryTarget {
+                name: name,
+                modules: modules,
+                only_for: only_for,
+            })
+        else
+            var reason: String = string_new()
+            let list: String = string_vec_repr(lib.sources())
+            format_into(@&reason, "[[lib]] has no .ritz modules under ")
+            format_into(@&reason, "{list.as_view()}")
+            plan.unresolved.push(Skipped { name: name, reason: reason })
+
+    if pkg.has_bins()
+        let bins: Span<Bin> = pkg.bins()
+        for i in 0..bins.len
+            let bin: @Bin = span_at<Bin>(@bins, i)
+            plan_one(pkg_dir, bin, @&plan)
+    else if not pkg.has_libs()
+        let name: String = string_from(pkg.name())
+        match resolve_entry_point("main::main", pkg_dir, pkg.sources())
+            Some(ep) =>
+                plan.buildable.push(default_target(name, ep))
+            None =>
+                var reason: String = string_new()
+                let list: String = string_vec_repr(pkg.sources())
+                format_into(@&reason, "no main.ritz under sources ")
+                format_into(@&reason, "{list.as_view()}; declare a [[bin]] or a [[lib]]")
+                plan.unresolved.push(Skipped { name: name, reason: reason })
+    plan
+
+# What a [[bin]] resolved to: a source to build, a named skip, or a declared
+# target whose source is missing.
+enum BinSource
+    Found
+        path: String
+        entry: String
+        entry_fn: String
+    Skipped
+        reason: String
+    Unresolved
+        reason: String
+
+fn plan_one(pkg_dir: StrView, bin: @Bin, plan: @&BinaryPlan)
+    let name: String = string_from(bin.name())
+    match bin_source(pkg_dir, bin)
+        Found { path, entry, entry_fn } =>
+            plan.buildable.push(make_target(pkg_dir, bin, name, path, entry, entry_fn))
+        Skipped { reason } =>
+            plan.skipped.push(Skipped { name: name, reason: reason })
+        Unresolved { reason } =>
+            plan.unresolved.push(Skipped { name: name, reason: reason })
+
+fn bin_source(pkg_dir: StrView, bin: @Bin) -> BinSource
+    match bin.entry()
+        Some(text) =>
+            match resolve_entry_point(text, pkg_dir, bin.sources())
+                Some(ep) => resolved_entry(text, ep, bin.freestanding())
+                None => unresolved_entry(text)
+        None =>
+            path_source(pkg_dir, bin)
+
+# A resolved `entry`: buildable unless a hosted target names another fn.
+fn resolved_entry(text: StrView, ep: EntryPoint, freestanding: bool) -> BinSource
+    let fn_view: StrView = ep.function()
+    if freestanding or fn_view.eq("main")
+        return BinSource.Found {
+            path: string_from(ep.path()),
+            entry: string_from(text),
+            entry_fn: string_from(fn_view),
+        }
+    var reason: String = string_new()
+    format_into(@&reason, "entry '{text}' names '{fn_view}'; ")
+    format_into(@&reason, "a hosted binary's entry function is 'main'")
+    BinSource.Unresolved { reason: reason }
+
+fn unresolved_entry(text: StrView) -> BinSource
+    var reason: String = string_new()
+    format_into(@&reason, "could not resolve entry point '{text}'")
+    BinSource.Unresolved { reason: reason }
+
+fn path_source(pkg_dir: StrView, bin: @Bin) -> BinSource
+    match bin.path()
+        Some(path) =>
+            if path.ends_with(".ritz")
+                BinSource.Found {
+                    path: path_join(pkg_dir, path),
+                    entry: string_new(),
+                    entry_fn: string_from("main"),
+                }
+            else
+                var reason: String = string_new()
+                let base: StrView = path_basename(path)
+                format_into(@&reason, "not a Ritz source ({base})")
+                BinSource.Skipped { reason: reason }
+        None =>
+            var stem: String = string_from(bin.name())
+            stem.push_str(".ritz")
+            let src: String = path_join(pkg_dir, "src")
+            BinSource.Found {
+                path: path_join(src.as_view(), stem.as_view()),
+                entry: string_new(),
+                entry_fn: string_from("main"),
+            }
+
+fn make_target(pkg_dir: StrView, bin: @Bin, name: String, src_path: String,
+               entry: String, entry_fn: String) -> BinaryTarget
+    var linker_script: Option<String> = None
+    match bin.linker_script()
+        Some(s) => linker_script = Some(path_join(pkg_dir, s))
+        None => pass
+    var asm_files: Vec<String> = vec_new<String>()
+    for i in 0..bin.asm_file_count()
+        asm_files.push(path_join(pkg_dir, bin.asm_file(i)))
+    var bin_sources: Vec<String> = vec_new<String>()
+    if bin.declared_sources()
+        for i in 0..bin.source_count()
+            bin_sources.push(string_from(bin.source(i)))
+    BinaryTarget {
+        name: name,
+        src_path: src_path,
+        entry: entry,
+        entry_fn: entry_fn,
+        freestanding: bin.freestanding(),
+        target: string_from(bin.target()),
+        target_os: string_from(bin.target_os()),
+        linker_script: linker_script,
+        asm_files: asm_files,
+        code_model: string_from(bin.code_model()),
+        no_red_zone: bin.no_red_zone(),
+        stack_protector: bin.stack_protector(),
+        pic: bin.pic(),
+        link_runtime: bin.link_runtime(),
+        bin_sources: bin_sources,
+    }
+
+fn default_target(name: String, ep: EntryPoint) -> BinaryTarget
+    let path: String = string_from(ep.path())
+    BinaryTarget {
+        name: name,
+        src_path: path,
+        entry: string_new(),
+        entry_fn: string_from("main"),
+        freestanding: false,
+        target: string_new(),
+        target_os: string_new(),
+        linker_script: None,
+        asm_files: vec_new<String>(),
+        code_model: string_new(),
+        no_red_zone: false,
+        stack_protector: false,
+        pic: false,
+        link_runtime: false,
+        bin_sources: vec_new<String>(),
+    }
+
+fn copy_only_for(lib: @Lib, out: @&Vec<LibraryModules>)
+    let src: Span<OnlyFor> = lib.only_for()
+    for i in 0..src.len
+        let item: @OnlyFor = span_at<OnlyFor>(@src, i)
+        var modules: Vec<String> = vec_new<String>()
+        for j in 0..item.module_count()
+            modules.push(string_from(item.module(j)))
+        let os: String = string_from(item.target_os())
+        out.push(LibraryModules { target_os: os, modules: modules })

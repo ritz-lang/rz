@@ -1,0 +1,358 @@
+# manifest_lines.ritz - the 1-based line that defines each key of a manifest.
+#
+# The Python reader reports a schema error as `<file>:<line>: <message>`, so
+# the Ritz model needs the same line for the same key. This is a line
+# scanner, not a parser: it only has to be right for text ritzlib.toml has
+# already accepted, and it mirrors manifest.py's `key_lines`/`line_of`.
+#
+# A key path is its components joined by ESC, with an array entry's index
+# written `#<n>`: `bin\e#2\eharland\elinker\escript`. `path_dotted` and
+# `path_where` read it back the way the Python error messages spell it.
+
+import ritzlib.gvec
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from, string_from_i64, string_new }
+import ritzlib.strview { StrView }
+import lib.manifest_types { drain_move, drain_strings, string_at }
+
+# The component separator. A TOML bare key cannot hold it, and no manifest
+# uses it in a quoted key.
+const PATH_SEP: StrView = "\e"
+
+# One key path and the line that defines it.
+struct PathLine
+    path: String
+    line: i64
+
+# An array header's running count, for `[bin.NAME...]` after `[[bin]]`.
+struct Count
+    key: String
+    n: i64
+
+# The key paths of one manifest text, with their defining lines.
+pub struct ManifestLines
+    entries: Vec<PathLine>
+
+impl Drop for ManifestLines
+    fn drop(self: @&ManifestLines)
+        drain_move<PathLine>(@&self.entries)
+
+impl ManifestLines
+    # The line that defines `path`, or the nearest ancestor's when the key
+    # sits inside an inline or multi-line value; 1 when nothing matches.
+    pub fn line_of(self: @ManifestLines, path: StrView) -> i64
+        var p: StrView = path
+        loop
+            for i in 0..self.entries.len
+                if self.entries[i].path.eq(p)
+                    return self.entries[i].line
+            if p.len == 0
+                return 1
+            let sep: i64 = p.rfind(PATH_SEP)
+            if sep >= p.len
+                return 1
+            p = p.slice(0, sep)
+
+# `parent` with `key` appended.
+pub fn path_child(parent: StrView, key: StrView) -> String
+    var out: String = string_new()
+    if parent.len > 0
+        out.push_str(parent)
+        out.push_str(PATH_SEP)
+    out.push_str(key)
+    out
+
+# `parent` with an array entry's index appended.
+pub fn path_index(parent: StrView, idx: i64) -> String
+    let digits: String = string_from_i64(idx)
+    var tag: String = string_new()
+    tag.push('#')
+    tag.push_str(digits.as_view())
+    path_child(parent, tag.as_view())
+
+# The path as TOML writes it: bin[2].harland.linker -> bin.harland.linker.
+pub fn path_dotted(path: StrView) -> String
+    var out: String = string_new()
+    var rest: StrView = path
+    var first: bool = true
+    loop
+        let sep: i64 = rest.find(PATH_SEP)
+        let comp: StrView = if sep < rest.len then rest.take(sep) else rest
+        if comp.len > 0 and comp.get(0) != ('#' as u8)
+            if not first
+                out.push('.')
+            out.push_str(comp)
+            first = false
+        if sep >= rest.len
+            break
+        rest = rest.skip(sep + 1)
+    out
+
+# The table an error message names: `[package]`, or "the top level". An
+# array index is skipped, matching `_where`.
+pub fn path_where(path: StrView) -> String
+    let dotted: String = path_dotted(path)
+    if dotted.len() == 0
+        return string_from("the top level")
+    var out: String = string_new()
+    out.push('[')
+    out.push_str(dotted.as_view())
+    out.push(']')
+    out
+
+# =============================================================================
+# Scanner
+# =============================================================================
+
+# The key lines of `text`. Never fails: malformed lines are skipped, and the
+# caller only uses the result for text a TOML parser has accepted.
+pub fn manifest_lines_scan(text: StrView) -> ManifestLines
+    var out: ManifestLines = ManifestLines { entries: vec_new<PathLine>() }
+    var counts: Vec<Count> = vec_new<Count>()
+    var current: String = string_new()
+    var state: ScanState = ScanState { multiline: 0, depth: 0 }
+    var lineno: i64 = 1
+    var i: i64 = 0
+    while i <= text.len
+        var end: i64 = i
+        while end < text.len and text.get(end) != ('\n' as u8)
+            end += 1
+        let line: StrView = text.slice(i, end).trim()
+        state = scan_line(line, @&out, @&counts, @&current, lineno, state)
+        lineno += 1
+        i = end + 1
+
+    drain_move<Count>(@&counts)
+    out
+
+# What a multi-line value or a bracketed value leaves open: which triple
+# quote (1 for a basic string, 2 for a literal one) or the bracket depth.
+struct ScanState
+    multiline: i64
+    depth: i64
+
+# The state after scanning one line.
+fn scan_line(line: StrView, out: @&ManifestLines, counts: @&Vec<Count>,
+             current: @&String, lineno: i64, state: ScanState) -> ScanState
+    if state.multiline != 0
+        if count_triple(line, state.multiline) % 2 == 1
+            return ScanState { multiline: 0, depth: 0 }
+        return state
+    if state.depth > 0
+        return ScanState { multiline: 0, depth: state.depth + bracket_delta(line) }
+    if line.len > 0 and line.get(0) == ('[' as u8)
+        scan_header(line, out, counts, current, lineno)
+        return ScanState { multiline: 0, depth: 0 }
+    scan_assignment_line(line, out, current, lineno)
+
+fn scan_assignment_line(line: StrView, out: @&ManifestLines,
+                        current: @&String, lineno: i64) -> ScanState
+    let eq: i64 = assignment_eq(line)
+    if eq < 0
+        return ScanState { multiline: 0, depth: 0 }
+    scan_assignment(line, eq, current.as_view(), out, lineno)
+    let rest: StrView = line.slice(eq + 1, line.len)
+    if count_triple(rest, 1) % 2 == 1
+        return ScanState { multiline: 1, depth: 0 }
+    if count_triple(rest, 2) % 2 == 1
+        return ScanState { multiline: 2, depth: 0 }
+    var depth: i64 = bracket_delta(rest)
+    if depth < 0
+        depth = 0
+    ScanState { multiline: 0, depth: depth }
+
+fn scan_header(line: StrView, out: @&ManifestLines, counts: @&Vec<Count>,
+               current: @&String, lineno: i64)
+    var array: bool = false
+    var start: i64 = 1
+    if line.len > 1 and line.get(1) == ('[' as u8)
+        array = true
+        start = 2
+    let close: i64 = find_header_close(line, start, array)
+    if close < 0
+        return
+    let inner: StrView = line.slice(start, close).trim()
+    var parts: Vec<String> = split_dotted(inner)
+    let key: String = join_parts(@parts)
+    if array
+        let idx: i64 = count_bump(counts, key.as_view())
+        set_default(out, key.as_view(), lineno)
+        var resolved: String = resolve_arrays(@parts, counts)
+        let tagged: String = path_index(resolved.as_view(), idx)
+        set_default(out, tagged.as_view(), lineno)
+        current.clear()
+        current.push_str(tagged.as_view())
+    else
+        let resolved: String = resolve_arrays(@parts, counts)
+        set_default(out, resolved.as_view(), lineno)
+        current.clear()
+        current.push_str(resolved.as_view())
+    drain_strings(@&parts)
+
+fn scan_assignment(line: StrView, eq: i64, current: StrView,
+                   out: @&ManifestLines, lineno: i64)
+    let keytext: StrView = line.slice(0, eq).trim()
+    var parts: Vec<String> = split_dotted(keytext)
+    var path: String = string_from(current)
+    for i in 0..parts.len
+        let next: String = path_child(path.as_view(), string_at(@parts, i))
+        path = next
+    set_default(out, path.as_view(), lineno)
+    drain_strings(@&parts)
+
+# The index of the closing bracket of a header, or -1.
+fn find_header_close(line: StrView, from: i64, array: bool) -> i64
+    for i in from..line.len
+        if array
+            if i + 1 < line.len and line.get(i) == (']' as u8) and line.get(i + 1) == (']' as u8)
+                return i
+        else if line.get(i) == (']' as u8)
+            return i
+    -1
+
+# `[bin.harland.linker]` after the third `[[bin]]` is bin#2.harland.linker.
+fn resolve_arrays(parts: @Vec<String>, counts: @Vec<Count>) -> String
+    var out: String = string_new()
+    var prefix: String = string_new()
+    for i in 0..parts.len
+        let comp: StrView = string_at(parts, i)
+        if i > 0
+            out.push_str(PATH_SEP)
+            prefix.push_str(PATH_SEP)
+        out.push_str(comp)
+        prefix.push_str(comp)
+        if i + 1 < parts.len
+            match count_get(counts, prefix.as_view())
+                Some(n) =>
+                    out.push_str(PATH_SEP)
+                    let idx: i64 = n - 1
+                    let digits: String = string_from_i64(idx)
+                    var tag: String = string_new()
+                    tag.push('#')
+                    tag.push_str(digits.as_view())
+                    out.push_str(tag.as_view())
+                None =>
+                    pass
+    out
+
+# A dotted key's components, quotes stripped. `a."b.c"` is [a, b.c].
+fn split_dotted(text: StrView) -> Vec<String>
+    var parts: Vec<String> = vec_new<String>()
+    var i: i64 = 0
+    while i < text.len
+        while i < text.len and text.get(i) == (' ' as u8)
+            i += 1
+        if i >= text.len
+            break
+        let c: u8 = text.get(i)
+        if c == ('"' as u8) or c == ('\'' as u8)
+            let q: u8 = c
+            i += 1
+            let start: i64 = i
+            while i < text.len and text.get(i) != q
+                i += 1
+            parts.push(string_from(text.slice(start, i)))
+            if i < text.len
+                i += 1
+        else
+            let start: i64 = i
+            while i < text.len
+                let d: u8 = text.get(i)
+                if d == ('.' as u8) or d == (' ' as u8)
+                    break
+                i += 1
+            parts.push(string_from(text.slice(start, i)))
+        while i < text.len and text.get(i) == (' ' as u8)
+            i += 1
+        if i < text.len and text.get(i) == ('.' as u8)
+            i += 1
+    parts
+
+# The header components joined into a path.
+fn join_parts(parts: @Vec<String>) -> String
+    var out: String = string_new()
+    for i in 0..parts.len
+        if i > 0
+            out.push_str(PATH_SEP)
+        out.push_str(string_at(parts, i))
+    out
+
+fn set_default(out: @&ManifestLines, path: StrView, line: i64)
+    for i in 0..out.entries.len
+        if out.entries[i].path.eq(path)
+            return
+    out.entries.push(PathLine { path: string_from(path), line: line })
+
+fn count_get(counts: @Vec<Count>, key: StrView) -> Option<i64>
+    for i in 0..counts.len
+        if counts[i].key.eq(key)
+            return Some(counts[i].n)
+    None
+
+# The count before this header, then one more recorded.
+fn count_bump(counts: @&Vec<Count>, key: StrView) -> i64
+    for i in 0..counts.len
+        if counts[i].key.eq(key)
+            let n: i64 = counts[i].n
+            counts[i].n = n + 1
+            return n
+    counts.push(Count { key: string_from(key), n: 1 })
+    0
+
+# The index of the first '=' outside a quoted string, or -1.
+fn assignment_eq(line: StrView) -> i64
+    var quote: u8 = 0
+    var i: i64 = 0
+    while i < line.len
+        let c: u8 = line.get(i)
+        if quote != 0
+            if c == ('\\' as u8) and quote == ('"' as u8) and i + 1 < line.len
+                i += 2
+                continue
+            if c == quote
+                quote = 0
+        else if c == ('"' as u8) or c == ('\'' as u8)
+            quote = c
+        else if c == ('=' as u8)
+            return i
+        i += 1
+    -1
+
+# `[` + `{` minus `]` + `}` outside quoted strings and after `#`.
+fn bracket_delta(s: StrView) -> i64
+    var delta: i64 = 0
+    var quote: u8 = 0
+    var i: i64 = 0
+    while i < s.len
+        let c: u8 = s.get(i)
+        if quote != 0
+            if c == ('\\' as u8) and quote == ('"' as u8) and i + 1 < s.len
+                i += 2
+                continue
+            if c == quote
+                quote = 0
+        else if c == ('"' as u8) or c == ('\'' as u8)
+            quote = c
+        else if c == ('#' as u8)
+            break
+        else if c == ('[' as u8) or c == ('{' as u8)
+            delta += 1
+        else if c == (']' as u8) or c == ('}' as u8)
+            delta -= 1
+        i += 1
+    delta
+
+# How many times a triple quote of the given kind occurs in `s`.
+fn count_triple(s: StrView, kind: i64) -> i64
+    let marker: StrView = if kind == 1 then "\"\"\"" else "'''"
+    var n: i64 = 0
+    var i: i64 = 0
+    while i + 3 <= s.len
+        if s.slice(i, i + 3).eq(marker)
+            n += 1
+            i += 3
+        else
+            i += 1
+    n
+
+

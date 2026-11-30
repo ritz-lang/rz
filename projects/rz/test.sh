@@ -63,8 +63,8 @@ expect compare   2       'Unknown command' -- inws compare
 if inws compare 2>&1 </dev/null | grep -q '^ARGV:'; then
     echo "FAIL: compare: delegated to a deleted ./rz command"; fails=$((fails+1))
 fi
-# list reads ./projects: run it from the workspace root.
-expect list      0       'projects found'  -- bash -c 'cd ../.. && exec "$0" list' "$BIN"
+# list prints rz0's metadata table: run it from the workspace root.
+expect list      0       'Projects \([0-9]+\):' -- bash -c 'cd ../.. && exec "$0" list' "$BIN"
 # --help no longer advertises anything as unimplemented.
 if "$BIN" --help | grep -qi 'not implemented'; then
     echo "FAIL: help-no-stubs: --help still lists unimplemented commands"; fails=$((fails+1))

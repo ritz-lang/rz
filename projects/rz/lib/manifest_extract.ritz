@@ -1,0 +1,301 @@
+# manifest_extract.ritz - a validated ritz.toml as the typed model.
+#
+# `lib.manifest_validate` has already proven every required key is present and
+# every value has the kind the schema names, so this module only fills in the
+# schema's defaults and copies out the declared targets. It builds
+# `lib.manifest_types`'s Package; the Drop that releases it lives beside the
+# type, as the language requires.
+
+import ritzlib.gvec
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.toml { TomlDocument, TomlEntry, TomlValue }
+import lib.manifest_types { Bin, Lib, OnlyFor, Package, ProfileOverrides, span_at, string_at }
+
+pub fn extract_package(dir: StrView, doc: @TomlDocument) -> Option<Package>
+    let pkg: @TomlValue = match doc.get("package")
+        Some(v) => v
+        None => return None
+    let name: String = required_string(pkg, "name")
+    var sources: Vec<String> = vec_new<String>()
+    if has_field(pkg, "sources")
+        string_or_list_field(pkg, "sources", @&sources)
+    else
+        sources.push(string_from("src"))
+
+    var opt_level: i64 = 0
+    var debug: bool = true
+    var lto: bool = false
+    var test_only: bool = false
+    var debug_profile: ProfileOverrides = empty_overrides()
+    var release_profile: ProfileOverrides = empty_overrides()
+    match doc.get("build")
+        Some(b) =>
+            let build: @TomlValue = b
+            opt_level = int_field(build, "opt-level", 0)
+            debug = bool_field(build, "debug", true)
+            lto = bool_field(build, "lto", false)
+            test_only = bool_field(build, "test_only", false)
+        None => pass
+    match doc.get("profile")
+        Some(p) =>
+            let profile: @TomlValue = p
+            match profile.get_field("debug")
+                Some(d) =>
+                    let debug_cfg: @TomlValue = d
+                    debug_profile = overrides_from(debug_cfg)
+                None => pass
+            match profile.get_field("release")
+                Some(r) =>
+                    let release_cfg: @TomlValue = r
+                    release_profile = overrides_from(release_cfg)
+                None => pass
+        None => pass
+
+    var libs: Vec<Lib> = vec_new<Lib>()
+    var has_libs: bool = false
+    match doc.get("lib")
+        Some(l) =>
+            has_libs = true
+            extract_libs(l, @sources, @&libs)
+        None => pass
+
+    var has_bins: bool = false
+    var bins: Vec<Bin> = vec_new<Bin>()
+    match doc.get("bin")
+        Some(b) =>
+            has_bins = true
+            extract_bins(b, @sources, @&bins)
+        None => pass
+
+    Some(Package {
+        dir: string_from(dir),
+        name: name,
+        version: opt_string_view_field(pkg, "version"),
+        description: opt_string_view_field(pkg, "description"),
+        sources: sources,
+        test_only: test_only,
+        has_bins: has_bins,
+        has_libs: has_libs,
+        opt_level: opt_level,
+        debug: debug,
+        lto: lto,
+        debug_profile: debug_profile,
+        release_profile: release_profile,
+        bins: bins,
+        libs: libs,
+    })
+
+fn empty_overrides() -> ProfileOverrides
+    ProfileOverrides { opt_level: None, debug: None, lto: None }
+
+fn overrides_from(v: @TomlValue) -> ProfileOverrides
+    ProfileOverrides {
+        opt_level: opt_int_field(v, "opt-level"),
+        debug: opt_bool_field(v, "debug"),
+        lto: opt_bool_field(v, "lto"),
+    }
+
+fn extract_libs(v: @TomlValue, pkg_sources: @Vec<String>, out: @&Vec<Lib>)
+    let items: Span<TomlValue> = v.items()
+    for i in 0..items.len
+        let item: @TomlValue = span_at<TomlValue>(@items, i)
+        var sources: Vec<String> = vec_new<String>()
+        if has_field(item, "sources")
+            string_or_list_field(item, "sources", @&sources)
+        else
+            copy_strings(pkg_sources, @&sources)
+        var only_for: Vec<OnlyFor> = vec_new<OnlyFor>()
+        match item.get_field("only_for")
+            Some(o) => extract_only_for(o, @&only_for)
+            None => pass
+        let name: String = required_string(item, "name")
+        out.push(Lib { name: name, sources: sources, only_for: only_for })
+
+fn extract_only_for(v: @TomlValue, out: @&Vec<OnlyFor>)
+    let fields: Span<TomlEntry> = v.fields()
+    for i in 0..fields.len
+        let e: @TomlEntry = span_at<TomlEntry>(@fields, i)
+        var modules: Vec<String> = vec_new<String>()
+        append_string_or_list(@e.value, @&modules)
+        out.push(OnlyFor { target_os: string_from(e.key.as_view()), modules: modules })
+
+fn extract_bins(v: @TomlValue, pkg_sources: @Vec<String>, out: @&Vec<Bin>)
+    let items: Span<TomlValue> = v.items()
+    for i in 0..items.len
+        let item: @TomlValue = span_at<TomlValue>(@items, i)
+        out.push(extract_bin(item, pkg_sources))
+
+# The [bin.NAME.*] sub-table's settings, defaulted.
+struct BinSettings
+    linker_script: Option<StrView>
+    asm_files: Vec<String>
+    code_model: StrView
+    no_red_zone: bool
+    stack_protector: bool
+    pic: bool
+
+# [bin.NAME.flags], defaulted.
+struct Flags
+    code_model: StrView
+    no_red_zone: bool
+    stack_protector: bool
+    pic: bool
+
+fn nested_linker(nested: @TomlValue) -> Option<StrView>
+    match nested.get_field("linker")
+        Some(linker) => opt_string_view_field(linker, "script")
+        None => None
+
+fn nested_asm(nested: @TomlValue, out: @&Vec<String>)
+    match nested.get_field("asm")
+        Some(asm_cfg) =>
+            let asm_value: @TomlValue = asm_cfg
+            match asm_value.get_field("files")
+                Some(files) =>
+                    let files_value: @TomlValue = files
+                    string_list_field(files_value, out)
+                None => pass
+        None => pass
+
+fn nested_flags(nested: @TomlValue) -> Flags
+    match nested.get_field("flags")
+        Some(flags) => Flags {
+            code_model: string_view_field(flags, "code-model", ""),
+            no_red_zone: bool_field(flags, "no-red-zone", false),
+            stack_protector: bool_field(flags, "stack-protector", false),
+            pic: bool_field(flags, "pic", false),
+        }
+        None => Flags {
+            code_model: "",
+            no_red_zone: false,
+            stack_protector: false,
+            pic: false,
+        }
+
+fn bin_settings(item: @TomlValue, name: StrView) -> BinSettings
+    var settings: BinSettings = BinSettings {
+        linker_script: None,
+        asm_files: vec_new<String>(),
+        code_model: "",
+        no_red_zone: false,
+        stack_protector: false,
+        pic: false,
+    }
+    match item.get_field(name)
+        Some(nested) =>
+            settings.linker_script = nested_linker(nested)
+            nested_asm(nested, @&settings.asm_files)
+            let flags: Flags = nested_flags(nested)
+            settings.code_model = flags.code_model
+            settings.no_red_zone = flags.no_red_zone
+            settings.stack_protector = flags.stack_protector
+            settings.pic = flags.pic
+        None => pass
+    settings
+
+fn extract_bin(item: @TomlValue, pkg_sources: @Vec<String>) -> Bin
+    let name: String = required_string(item, "name")
+    let declared_sources: bool = has_field(item, "sources")
+    var sources: Vec<String> = vec_new<String>()
+    if declared_sources
+        string_or_list_field(item, "sources", @&sources)
+    else
+        copy_strings(pkg_sources, @&sources)
+    let settings: BinSettings = bin_settings(item, name.as_view())
+    Bin {
+        name: name,
+        entry: opt_string_view_field(item, "entry"),
+        path: opt_string_view_field(item, "path"),
+        sources: sources,
+        declared_sources: declared_sources,
+        freestanding: bool_field(item, "freestanding", false),
+        target: string_view_field(item, "target", ""),
+        target_os: string_view_field(item, "target_os", ""),
+        link_runtime: bool_field(item, "link_runtime", false),
+        linker_script: settings.linker_script,
+        asm_files: settings.asm_files,
+        code_model: settings.code_model,
+        no_red_zone: settings.no_red_zone,
+        stack_protector: settings.stack_protector,
+        pic: settings.pic,
+    }
+
+# ------------------------------ field readers ------------------------------
+
+fn has_field(v: @TomlValue, key: StrView) -> bool
+    match v.get_field(key)
+        Some(_) => true
+        None => false
+
+fn opt_string_view_field(v: @TomlValue, key: StrView) -> Option<StrView>
+    match v.get_field(key)
+        Some(f) =>
+            let field: @TomlValue = f
+            field.get_string()
+        None => None
+
+fn string_view_field(v: @TomlValue, key: StrView, default: StrView) -> StrView
+    match opt_string_view_field(v, key)
+        Some(s) => s
+        None => default
+
+fn required_string(v: @TomlValue, key: StrView) -> String
+    match opt_string_view_field(v, key)
+        Some(s) => string_from(s)
+        None => string_new()
+
+fn opt_int_field(v: @TomlValue, key: StrView) -> Option<i64>
+    match v.get_field(key)
+        Some(f) =>
+            let field: @TomlValue = f
+            field.get_integer()
+        None => None
+
+fn opt_bool_field(v: @TomlValue, key: StrView) -> Option<bool>
+    match v.get_field(key)
+        Some(f) =>
+            let field: @TomlValue = f
+            field.get_bool()
+        None => None
+
+fn int_field(v: @TomlValue, key: StrView, default: i64) -> i64
+    opt_int_field(v, key).unwrap_or(default)
+
+fn bool_field(v: @TomlValue, key: StrView, default: bool) -> bool
+    opt_bool_field(v, key).unwrap_or(default)
+
+# A string-or-list field appended to `out`; nothing when absent.
+fn string_or_list_field(v: @TomlValue, key: StrView, out: @&Vec<String>)
+    match v.get_field(key)
+        Some(f) => append_string_or_list(f, out)
+        None => pass
+
+# A string-or-list value appended to `out`.
+fn append_string_or_list(v: @TomlValue, out: @&Vec<String>)
+    match *v
+        Text(s) => out.push(string_from(s.as_view()))
+        Array(_) =>
+            let items: Span<TomlValue> = v.items()
+            for i in 0..items.len
+                let item: @TomlValue = span_at<TomlValue>(@items, i)
+                match *item
+                    Text(s) => out.push(string_from(s.as_view()))
+                    _ => pass
+        _ => pass
+
+# A string-list value (already proven one by validation) appended to `out`.
+fn string_list_field(v: @TomlValue, out: @&Vec<String>)
+    let items: Span<TomlValue> = v.items()
+    for i in 0..items.len
+        let item: @TomlValue = span_at<TomlValue>(@items, i)
+        match *item
+            Text(s) => out.push(string_from(s.as_view()))
+            _ => pass
+
+fn copy_strings(src: @Vec<String>, out: @&Vec<String>)
+    for i in 0..src.len
+        out.push(string_from(string_at(src, i)))

@@ -1,0 +1,243 @@
+# manifest_sources.ritz - the files a manifest's `sources` name.
+#
+# `sources` specs are directories, globs, single files and `!exclusions`;
+# `entry = "module::function"` names a source file under them. This module
+# turns both into paths on disk, as `discover_sources` and
+# `resolve_entry_point` in projects/ritz/manifest.py do, so the planner and a
+# test fixture can agree on which files a target sees.
+
+import ritzlib.cmp
+import ritzlib.fs { is_dir, is_file, list_dir, path_join }
+import ritzlib.glob { glob_match }
+import ritzlib.gvec
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import lib.manifest_types { drain_strings, string_at }
+
+# An `entry = "module::function"` resolved to its file.
+pub struct EntryPoint
+    path: String
+    function: String
+
+impl EntryPoint
+    pub fn path(self: @EntryPoint) -> StrView
+        self.path.as_view()
+    pub fn function(self: @EntryPoint) -> StrView
+        self.function.as_view()
+
+fn add_unique(v: @&Vec<String>, item: StrView)
+    for i in 0..v.len
+        if string_at(v, i).eq(item)
+            return
+    v.push(string_from(item))
+
+# =============================================================================
+# Source discovery
+# =============================================================================
+
+# Every `.ritz` file the `sources` specs name, package-relative paths joined
+# onto `pkg_dir`, sorted. A directory expands to every `.ritz` below it, a
+# spec with a glob is matched against package-relative paths, `!spec`
+# excludes, and a plain file is itself.
+pub fn discover_sources(pkg_dir: StrView, sources: @Vec<String>) -> Vec<String>
+    var includes: Vec<String> = vec_new<String>()
+    var excludes: Vec<String> = vec_new<String>()
+    for i in 0..sources.len
+        let spec: StrView = string_at(sources, i)
+        if spec.starts_with("!")
+            excludes.push(string_from(spec.skip(1)))
+        else
+            includes.push(string_from(spec))
+
+    var found: Vec<String> = vec_new<String>()
+    for i in 0..includes.len
+        collect_include(pkg_dir, includes[i].as_view(), @&found)
+
+    var kept: Vec<StrView> = vec_new<StrView>()
+    for i in 0..found.len
+        let rel: StrView = found[i].as_view()
+        if not excluded(pkg_dir, rel, @&excludes)
+            kept.push(rel)
+    sort_views(@&kept)
+
+    var result: Vec<String> = vec_new<String>()
+    for i in 0..kept.len
+        result.push(path_join(pkg_dir, kept[i]))
+
+    drain_strings(@&includes)
+    drain_strings(@&excludes)
+    drain_strings(@&found)
+    result
+
+fn collect_include(pkg_dir: StrView, spec: StrView, out: @&Vec<String>)
+    let full: String = path_join(pkg_dir, spec)
+    if is_dir(full.as_view())
+        walk_ritz(pkg_dir, spec, out)
+        return
+    if spec.contains("*")
+        let root: StrView = literal_root(spec)
+        var candidates: Vec<String> = vec_new<String>()
+        walk_files(pkg_dir, root, @&candidates)
+        for i in 0..candidates.len
+            let rel: StrView = candidates[i].as_view()
+            if rel.ends_with(".ritz") and glob_match(spec, rel)
+                add_unique(out, rel)
+        drain_strings(@&candidates)
+        return
+    if spec.ends_with(".ritz") and is_file(full.as_view())
+        add_unique(out, spec)
+
+# The literal directory a pattern starts in; "" is the package root.
+fn literal_root(pattern: StrView) -> StrView
+    var seg_start: i64 = 0
+    var i: i64 = 0
+    while i <= pattern.len
+        if i == pattern.len or pattern.get(i) == ('/' as u8)
+            let seg: StrView = pattern.slice(seg_start, i)
+            if has_meta(seg)
+                if seg_start == 0
+                    return ""
+                return pattern.slice(0, seg_start - 1)
+            seg_start = i + 1
+        i += 1
+    pattern
+
+fn has_meta(seg: StrView) -> bool
+    for i in 0..seg.len
+        let c: u8 = seg.get(i)
+        if c == ('*' as u8) or c == ('?' as u8) or c == ('[' as u8)
+            return true
+    false
+
+fn walk_ritz(pkg_dir: StrView, rel_dir: StrView, out: @&Vec<String>)
+    let dir: String = path_join(pkg_dir, rel_dir)
+    var names: Vec<String> = match list_dir(dir.as_view())
+        Ok(n) => n
+        Err(_) => return
+    for i in 0..names.len
+        let name: StrView = names[i].as_view()
+        if not name.eq(".") and not name.eq("..")
+            let rel: String = path_join(rel_dir, name)
+            let child: String = path_join(pkg_dir, rel.as_view())
+            if is_dir(child.as_view())
+                walk_ritz(pkg_dir, rel.as_view(), out)
+            else if name.ends_with(".ritz")
+                add_unique(out, rel.as_view())
+    drain_strings(@&names)
+
+fn walk_files(pkg_dir: StrView, rel_dir: StrView, out: @&Vec<String>)
+    let dir: String = path_join(pkg_dir, rel_dir)
+    var names: Vec<String> = match list_dir(dir.as_view())
+        Ok(n) => n
+        Err(_) => return
+    for i in 0..names.len
+        let name: StrView = names[i].as_view()
+        if not name.eq(".") and not name.eq("..")
+            let rel: String = path_join(rel_dir, name)
+            let child: String = path_join(pkg_dir, rel.as_view())
+            if is_dir(child.as_view())
+                walk_files(pkg_dir, rel.as_view(), out)
+            else
+                add_unique(out, rel.as_view())
+    drain_strings(@&names)
+
+fn excluded(pkg_dir: StrView, rel: StrView, excludes: @Vec<String>) -> bool
+    for i in 0..excludes.len
+        let excl: String = trim_trailing_slash(string_at(excludes, i))
+        let full: String = path_join(pkg_dir, excl.as_view())
+        if is_dir(full.as_view())
+            if rel.eq(excl.as_view())
+                return true
+            if rel.len > excl.len() and rel.starts_with(excl.as_view())
+                if rel.get(excl.len()) == ('/' as u8)
+                    return true
+        else
+            if glob_match(excl.as_view(), rel)
+                return true
+            var recursive: String = string_from(excl.as_view())
+            recursive.push_str("/**")
+            if glob_match(recursive.as_view(), rel)
+                return true
+    false
+
+fn trim_trailing_slash(s: StrView) -> String
+    var end: i64 = s.len
+    while end > 0 and s.get(end - 1) == ('/' as u8)
+        end -= 1
+    string_from(s.slice(0, end))
+
+# Ascending by text. A Vec<StrView> copies, so `swap` moves a view safely;
+# a Vec<String>'s elements are move-only and `swap` cannot move them.
+fn sort_views(v: @&Vec<StrView>)
+    var i: i64 = 1
+    while i < v.len
+        var j: i64 = i
+        while j > 0
+            if not v[j].cmp(v[j - 1]).is_lt()
+                break
+            v.swap(j, j - 1)
+            j -= 1
+        i += 1
+
+# =============================================================================
+# Entry points
+# =============================================================================
+
+# `entry = "module::function"` resolved to the file under `sources` that
+# `module` names: `http.server` is `http/server.ritz`. None when there is no
+# `::`, or no source directory holds the file.
+pub fn resolve_entry_point(entry: StrView, pkg_dir: StrView,
+                           sources: @Vec<String>) -> Option<EntryPoint>
+    let sep: i64 = entry.rfind("::")
+    if sep >= entry.len
+        return None
+    let rel: String = entry_file_rel(entry.slice(0, sep))
+    let fn_name: StrView = entry.slice(sep + 2, entry.len)
+    for i in 0..sources.len
+        match entry_in_source(pkg_dir, string_at(sources, i), rel.as_view(), fn_name)
+            Some(ep) => return Some(ep)
+            None => pass
+    None
+
+# `rel` under one source spec, when that spec's directory holds it.
+fn entry_in_source(pkg_dir: StrView, spec: StrView, rel: StrView,
+                   fn_name: StrView) -> Option<EntryPoint>
+    let dir: String = match source_dir(pkg_dir, spec)
+        Some(d) => d
+        None => return None
+    let candidate: String = path_join(dir.as_view(), rel)
+    if not is_file(candidate.as_view())
+        return None
+    Some(EntryPoint { path: candidate, function: string_from(fn_name) })
+
+# `http.server` -> `http/server.ritz`.
+fn entry_file_rel(module_path: StrView) -> String
+    var rel: String = string_new()
+    for i in 0..module_path.len
+        let c: u8 = module_path.get(i)
+        if c == ('.' as u8)
+            rel.push('/')
+        else
+            rel.push(c)
+    rel.push_str(".ritz")
+    rel
+
+# The directory a source spec names, or None when it is an exclusion or does
+# not exist under `pkg_dir`.
+fn source_dir(pkg_dir: StrView, spec: StrView) -> Option<String>
+    if spec.starts_with("!")
+        return None
+    let base: String = trim_trailing_slash(spec_base(spec))
+    let dir: String = path_join(pkg_dir, base.as_view())
+    if is_dir(dir.as_view())
+        return Some(dir)
+    None
+
+# The part of a source spec before its first `*`.
+fn spec_base(spec: StrView) -> StrView
+    let star: i64 = spec.find_byte('*')
+    if star >= spec.len
+        return spec
+    spec.slice(0, star)

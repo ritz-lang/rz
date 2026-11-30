@@ -1,0 +1,330 @@
+# manifest_types.ritz - the typed ritz.toml model and its accessors.
+#
+# `Package`, `Bin`, `Lib`, `Profile` and `Manifest`: what a ritz.toml means
+# once the Python reader's defaults are filled in. `manifest_parse` (in
+# `lib.manifest`) validates the text and builds these; `manifest_plan` and
+# `manifest_dump` read them.
+#
+# A package's text fields view the manifest's own document, so a Package must
+# not outlive the Manifest it came from; `Manifest.package()` lends it and
+# `Manifest` owns the document. Declared targets and source lists are owned
+# copies.
+
+import ritzlib.gvec
+import ritzlib.option { Option }
+import ritzlib.ptr { ptr_read }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.toml { TomlDocument }
+
+# =============================================================================
+# Errors
+# =============================================================================
+
+# A manifest the model rejects, with the 1-based line it was rejected at.
+pub struct ManifestError
+    line: i64
+    message: String
+
+impl ManifestError
+    # The 1-based line, or 0 when the file itself could not be read.
+    pub fn line(self: @ManifestError) -> i64
+        self.line
+
+    # What is wrong, without the file or line prefix.
+    pub fn message(self: @ManifestError) -> StrView
+        self.message.as_view()
+
+    # `<path>:<line>: <message>`, the form every caller prints.
+    pub fn render(self: @ManifestError, path: StrView) -> String
+        var out: String = string_new()
+        let line: i64 = self.line
+        let msg: StrView = self.message.as_view()
+        format_into(@&out, "{path}:{line}: {msg}")
+        out
+
+# =============================================================================
+# The model
+# =============================================================================
+
+# [profile.debug] / [profile.release]: only the keys that override [build].
+pub struct ProfileOverrides
+    opt_level: Option<i64>
+    debug: Option<bool>
+    lto: Option<bool>
+
+# A profile with [build] folded in and the named profile's overrides applied.
+pub struct Profile
+    name: StrView
+    opt_level: i64
+    debug: bool
+    lto: bool
+
+# One [[bin]] target.
+pub struct Bin
+    name: String
+    entry: Option<StrView>       # "module::function"; views the manifest text
+    path: Option<StrView>        # explicit source file; views the manifest text
+    sources: Vec<String>         # declared, else the package's
+    declared_sources: bool       # the [[bin]] spelled `sources = ...`
+    freestanding: bool
+    target: StrView              # views the manifest text, or ""
+    target_os: StrView
+    link_runtime: bool
+    linker_script: Option<StrView>
+    asm_files: Vec<String>
+    code_model: StrView
+    no_red_zone: bool
+    stack_protector: bool
+    pic: bool
+
+# The modules a [[lib]] compiles for one target OS alone.
+pub struct OnlyFor
+    target_os: String
+    modules: Vec<String>
+
+# One [[lib]] target.
+pub struct Lib
+    name: String
+    sources: Vec<String>         # declared, else the package's
+    only_for: Vec<OnlyFor>
+
+# The whole package manifest, typed and defaulted.
+pub struct Package
+    dir: String
+    name: String
+    version: Option<StrView>     # views the manifest text
+    description: Option<StrView> # views the manifest text
+    sources: Vec<String>
+    test_only: bool
+    has_bins: bool               # a [[bin]] key is present, even if empty
+    has_libs: bool               # a [[lib]] key is present, even if empty
+    opt_level: i64               # [build] base
+    debug: bool
+    lto: bool
+    debug_profile: ProfileOverrides
+    release_profile: ProfileOverrides
+    bins: Vec<Bin>
+    libs: Vec<Lib>
+
+# A parsed manifest: the typed package, plus the document its [dependencies]
+# table can still be read from.
+pub struct Manifest
+    package: Package
+    document: TomlDocument
+
+impl Manifest
+    # The typed model. Borrows the manifest.
+    pub fn package(self: @Manifest) -> @Package
+        @self.package
+
+    # The TOML document, for a reader the model leaves alone ([dependencies]).
+    pub fn document(self: @Manifest) -> @TomlDocument
+        @self.document
+
+# =============================================================================
+# Drop: a Vec does not drop its elements, so an owner of move-only Vecs does
+# =============================================================================
+
+impl Drop for OnlyFor
+    fn drop(self: @&OnlyFor)
+        drain_strings(@&self.modules)
+
+impl Drop for Lib
+    fn drop(self: @&Lib)
+        drain_strings(@&self.sources)
+        drain_move(@&self.only_for)
+
+impl Drop for Bin
+    fn drop(self: @&Bin)
+        drain_strings(@&self.sources)
+        drain_strings(@&self.asm_files)
+
+impl Drop for Package
+    fn drop(self: @&Package)
+        drain_strings(@&self.sources)
+        drain_move(@&self.bins)
+        drain_move(@&self.libs)
+
+# Release a Vec<String> an owning type is dropping. A Vec's Drop frees its
+# buffer but does not drop its elements; taking each out with ptr_read moves
+# it into a `let`, whose own Drop runs, and the emptied Vec then frees the
+# buffer. Every model type's Drop uses this, so callers do not either.
+pub fn drain_strings(xs: @&Vec<String>)
+    let base: *String = xs.as_ptr()
+    for i in 0..xs.len
+        let s: String = ptr_read<String>(base + i)
+    xs.len = 0
+
+# The same release for a Vec of any move-only element (`Bin`, `Lib`, ...).
+pub fn drain_move<T>(xs: @&Vec<T>)
+    let base: *T = xs.as_ptr()
+    for i in 0..xs.len
+        let item: T = ptr_read<T>(base + i)
+    xs.len = 0
+
+# The element at `i`, borrowed. A Span borrows its elements, and `Span.get`
+# copies one; taking its address is how a move-only element (TomlValue, Bin,
+# Lib) is read without moving it out of the caller's data.
+pub fn span_at<T>(items: @Span<T>, i: i64) -> @T
+    @*(items.ptr + i)
+
+# Element `i` of a Vec<String> as a view. ritz1 cannot infer the element type
+# of `vec[i]` for a borrowed Vec, so an owning type reads its Strings here.
+pub fn string_at(items: @Vec<String>, i: i64) -> StrView
+    let span: Span<String> = span_from_vec<String>(items)
+    let s: @String = span_at<String>(@span, i)
+    s.as_view()
+
+# =============================================================================
+# Accessors
+# =============================================================================
+
+impl Profile
+    pub fn name(self: @Profile) -> StrView
+        self.name
+    pub fn opt_level(self: @Profile) -> i64
+        self.opt_level
+    pub fn debug(self: @Profile) -> bool
+        self.debug
+    pub fn lto(self: @Profile) -> bool
+        self.lto
+
+impl ProfileOverrides
+    pub fn opt_level(self: @ProfileOverrides) -> Option<i64>
+        self.opt_level
+    pub fn debug(self: @ProfileOverrides) -> Option<bool>
+        self.debug
+    pub fn lto(self: @ProfileOverrides) -> Option<bool>
+        self.lto
+
+impl Bin
+    pub fn name(self: @Bin) -> StrView
+        self.name.as_view()
+    pub fn entry(self: @Bin) -> Option<StrView>
+        self.entry
+    pub fn path(self: @Bin) -> Option<StrView>
+        self.path
+    pub fn sources(self: @Bin) -> @Vec<String>
+        @self.sources
+    pub fn source_count(self: @Bin) -> i64
+        self.sources.len
+    pub fn source(self: @Bin, i: i64) -> StrView
+        string_at(@self.sources, i)
+    pub fn declared_sources(self: @Bin) -> bool
+        self.declared_sources
+    pub fn freestanding(self: @Bin) -> bool
+        self.freestanding
+    pub fn target(self: @Bin) -> StrView
+        self.target
+    pub fn target_os(self: @Bin) -> StrView
+        self.target_os
+    pub fn link_runtime(self: @Bin) -> bool
+        self.link_runtime
+    pub fn linker_script(self: @Bin) -> Option<StrView>
+        self.linker_script
+    pub fn asm_files(self: @Bin) -> @Vec<String>
+        @self.asm_files
+    pub fn asm_file_count(self: @Bin) -> i64
+        self.asm_files.len
+    pub fn asm_file(self: @Bin, i: i64) -> StrView
+        string_at(@self.asm_files, i)
+    pub fn code_model(self: @Bin) -> StrView
+        self.code_model
+    pub fn no_red_zone(self: @Bin) -> bool
+        self.no_red_zone
+    pub fn stack_protector(self: @Bin) -> bool
+        self.stack_protector
+    pub fn pic(self: @Bin) -> bool
+        self.pic
+
+impl OnlyFor
+    pub fn target_os(self: @OnlyFor) -> StrView
+        self.target_os.as_view()
+    pub fn modules(self: @OnlyFor) -> @Vec<String>
+        @self.modules
+    pub fn module_count(self: @OnlyFor) -> i64
+        self.modules.len
+    pub fn module(self: @OnlyFor, i: i64) -> StrView
+        string_at(@self.modules, i)
+
+impl Lib
+    pub fn name(self: @Lib) -> StrView
+        self.name.as_view()
+    pub fn sources(self: @Lib) -> @Vec<String>
+        @self.sources
+    pub fn source_count(self: @Lib) -> i64
+        self.sources.len
+    pub fn source(self: @Lib, i: i64) -> StrView
+        string_at(@self.sources, i)
+    pub fn only_for(self: @Lib) -> Span<OnlyFor>
+        span_from_vec<OnlyFor>(@self.only_for)
+
+impl Package
+    pub fn dir(self: @Package) -> StrView
+        self.dir.as_view()
+    pub fn name(self: @Package) -> StrView
+        self.name.as_view()
+    pub fn version(self: @Package) -> Option<StrView>
+        self.version
+    pub fn description(self: @Package) -> Option<StrView>
+        self.description
+    pub fn sources(self: @Package) -> @Vec<String>
+        @self.sources
+    pub fn source_count(self: @Package) -> i64
+        self.sources.len
+    pub fn source(self: @Package, i: i64) -> StrView
+        string_at(@self.sources, i)
+    pub fn test_only(self: @Package) -> bool
+        self.test_only
+    pub fn has_bins(self: @Package) -> bool
+        self.has_bins
+    pub fn has_libs(self: @Package) -> bool
+        self.has_libs
+    pub fn build_opt_level(self: @Package) -> i64
+        self.opt_level
+    pub fn build_debug(self: @Package) -> bool
+        self.debug
+    pub fn build_lto(self: @Package) -> bool
+        self.lto
+    pub fn debug_profile(self: @Package) -> @ProfileOverrides
+        @self.debug_profile
+    pub fn release_profile(self: @Package) -> @ProfileOverrides
+        @self.release_profile
+    pub fn bins(self: @Package) -> Span<Bin>
+        span_from_vec<Bin>(@self.bins)
+    pub fn libs(self: @Package) -> Span<Lib>
+        span_from_vec<Lib>(@self.libs)
+
+    # The build profile named `name` ("debug" when empty), with [build] folded
+    # in and that profile's overrides applied. A name the manifest has no
+    # [profile] table for gets the [build] base, as the Python reader does.
+    pub fn build_profile(self: @Package, name: StrView) -> Profile
+        var effective: StrView = "debug"
+        if name.len > 0
+            effective = name
+        var opt: i64 = self.opt_level
+        var dbg: bool = self.debug
+        var lto: bool = self.lto
+        if effective.eq("release")
+            match self.release_profile.opt_level
+                Some(n) => opt = n
+                None => pass
+            match self.release_profile.debug
+                Some(b) => dbg = b
+                None => pass
+            match self.release_profile.lto
+                Some(b) => lto = b
+                None => pass
+        else if effective.eq("debug")
+            match self.debug_profile.opt_level
+                Some(n) => opt = n
+                None => pass
+            match self.debug_profile.debug
+                Some(b) => dbg = b
+                None => pass
+            match self.debug_profile.lto
+                Some(b) => lto = b
+                None => pass
+        Profile { name: effective, opt_level: opt, debug: dbg, lto: lto }

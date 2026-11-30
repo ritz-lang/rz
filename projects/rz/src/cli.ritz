@@ -2,14 +2,19 @@
 #
 # list, --help and --version are the same on Linux and Harland, and so is
 # the message that names a command that cannot run on this target, so both
-# entry points import this module. Paths and directory reads are ritzlib.fs,
-# which has a Harland variant; the Linux-only delegation lives in main.ritz
-# and is never reached from the Harland entry point.
+# entry points import this module. `list` reads each project's ritz.toml
+# through the typed manifest model (lib.manifest); paths and file reads are
+# ritzlib.fs, which has a Harland variant. The Linux-only delegation lives in
+# main.ritz and is never reached from the Harland entry point.
 
 import ritzlib.fmt
-import ritzlib.fs { DirEntry, DirIter, dir_open, path_exists, path_join }
-import ritzlib.string { String }
+import ritzlib.fs { cwd, path_basename, path_join, read_file }
+import ritzlib.gvec
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
+import lib.manifest { Package, drain_strings, manifest_load }
+import src.workspace { WorkspaceConfig, discover_projects, parse_workspace_config }
 
 # Print the command list and options.
 pub fn print_help()
@@ -36,45 +41,97 @@ pub fn print_help()
 pub fn print_version()
     print("rz 0.1.0\n")
 
-# Print the projects in ./projects and their count. Reads the directory the
-# same way on Linux and Harland (fs's getdents64 iterator), skipping "." and
-# ".." and any entry without a ritz.toml.
+# The workspace name to print when rz.toml has no [workspace].name: the
+# working directory's basename, as the Python reference uses WORKSPACE_ROOT.name.
+[[target_os = "linux"]]
+fn workspace_name_fallback() -> String
+    match cwd()
+        Ok(c) => string_from(path_basename(c.as_view()))
+        Err(_) => string_from(".")
+
+# Harland has no current-working-directory call, and its relative rz.toml
+# read fails before this is reached; "." keeps the binary buildable.
+[[target_os = "harland"]]
+fn workspace_name_fallback() -> String
+    string_from(".")
+
+# The workspace and every project's [package] header, in the Python reader's
+# `rz0 list` layout: `Workspace: <name> <version>`, the description line, then
+# `  <name:20> <version:12> <description>` per project, in project-id order.
 pub fn cmd_list() -> i32
-    var dir: DirIter = match dir_open("projects")
-        Ok(d) => d
+    let text: String = match read_file("rz.toml")
+        Ok(t) => t
         Err(_) =>
-            eprint("Error: Could not open projects directory\n")
+            eprint("Error: rz.toml not found\n")
+            return 1
+    let cfg: WorkspaceConfig = parse_workspace_config(text.as_view())
+    var projects: Vec<String> = match discover_projects()
+        Ok(v) => v
+        Err(msg) =>
+            eprint("{msg.as_view()}\n")
             return 1
 
-    print("Workspace: rz\n")
-    print("Projects:\n\n")
+    var header: String = string_new()
+    match cfg.name
+        Some(n) => header.push_str(n)
+        None =>
+            let fallback: String = workspace_name_fallback()
+            header.push_str(fallback.as_view())
+    match cfg.version
+        Some(v) =>
+            if v.len > 0
+                header.push(' ')
+                header.push_str(v)
+        None => pass
+    print("Workspace: {header.as_view()}\n")
+    match cfg.description
+        Some(d) =>
+            if d.len > 0
+                print("  {d}\n")
+        None => pass
 
-    var count: i32 = 0
-    while dir.next()
-        let entry: DirEntry = dir.entry()
-        let name: StrView = entry.name
+    let count: i64 = projects.len
+    print("Projects ({count}):\n")
+    print("\n")
+    for i in 0..projects.len
+        let id: StrView = projects[i].as_view()
+        let dir: String = path_join("projects", id)
+        match manifest_load(dir.as_view())
+            Ok(m) =>
+                print_row(m.package())
+            Err(_) =>
+                print("  {id}\n")
 
-        # Skip . and ..
-        if name.eq(".") or name.eq("..")
-            continue
-
-        # Skip if not a directory
-        if not dir.entry_is_dir()
-            continue
-
-        # Check if ritz.toml exists in this subdirectory
-        var proj: String = path_join("projects", name)
-        var toml: String = path_join(proj.as_view(), "ritz.toml")
-        let has_toml: bool = path_exists(toml.as_view())
-
-        if has_toml
-            print("  {name}\n")
-            count += 1
-
-    dir.close()
-
-    print("\n{count} projects found\n")
+    drain_projects(@&projects)
     0
+
+# `  <name:20> <version:12> <description>`: Python pads a string field to its
+# width on the right, and so does this. The `:<20` format spec is parsed but
+# not printed until AGAST #202, so the pad is appended here.
+fn print_row(pkg: @Package)
+    let name: StrView = pkg.name()
+    let version: StrView = pkg.version().unwrap_or("")
+    let desc: StrView = pkg.description().unwrap_or("")
+    var line: String = string_new()
+    line.push_str("  ")
+    line.push_str(name)
+    pad_field(@&line, name.len, 20)
+    line.push(' ')
+    line.push_str(version)
+    pad_field(@&line, version.len, 12)
+    line.push(' ')
+    line.push_str(desc)
+    line.push('\n')
+    prints(line.as_view())
+
+fn pad_field(out: @&String, used: i64, width: i64)
+    var pad: i64 = width - used
+    while pad > 0
+        out.push(' ')
+        pad -= 1
+
+fn drain_projects(projects: @&Vec<String>)
+    drain_strings(projects)
 
 # Say that `cmd` cannot run on this target yet, and return its exit status.
 # A missing native command must fail loudly, never fall back or hang

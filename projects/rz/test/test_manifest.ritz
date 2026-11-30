@@ -1,0 +1,570 @@
+# test_manifest.ritz - the typed ritz.toml model.
+#
+# Every [package] field and default the Python reader supplies, every
+# declared target, the build profiles, and each validation error's exact
+# wording and line.
+#
+# Run with: ./rz test rz
+
+import ritzlib.gvec
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import lib.manifest { Bin, Lib, OnlyFor, Package, drain_move, drain_strings,
+                      manifest_load, manifest_parse, span_at }
+import lib.manifest_extract { extract_package }
+import lib.manifest_repr { FieldKind, python_repr, python_type_name, quote_string,
+                           string_vec_repr, value_is_kind }
+import lib.manifest_validate { validate_document }
+import ritzlib.toml { TomlDocument, TomlValue, toml_parse }
+import lib.manifest_lines { ManifestLines, manifest_lines_scan, path_child,
+                            path_dotted, path_index, path_where }
+
+[[test_helper]]
+fn err_text(text: StrView) -> String
+    match manifest_parse("pkg", text)
+        Ok(_) =>
+            assert false, "a manifest that should be rejected was accepted"
+            string_from("")
+        Err(e) =>
+            string_from(e.message())
+
+[[test_helper]]
+fn err_line(text: StrView) -> i64
+    match manifest_parse("pkg", text)
+        Ok(_) =>
+            assert false, "a manifest that should be rejected was accepted"
+            0
+        Err(e) => e.line()
+
+[[test_helper]]
+fn err_render(text: StrView) -> String
+    match manifest_parse("pkg", text)
+        Ok(_) =>
+            assert false, "a manifest that should be rejected was accepted"
+            string_from("")
+        Err(e) => e.render("pkg/ritz.toml")
+
+# =============================================================================
+# Fields and defaults
+# =============================================================================
+
+[[test]]
+fn test_package_identity_and_defaults() -> i32
+    match manifest_parse("projects/app", "[package]\nname = \"app\"\nversion = \"1.2.3\"\ndescription = \"hi\"\n")
+        Ok(m) =>
+            let p: @Package = m.package()
+            assert p.dir().eq("projects/app"), "dir"
+            assert p.name().eq("app"), "name"
+            assert p.version().unwrap_or("").eq("1.2.3"), "version"
+            assert p.description().unwrap_or("").eq("hi"), "description"
+            assert p.source_count() == 1, "default sources count"
+            assert p.source(0).eq("src"), "default sources is src"
+            assert not p.test_only(), "test_only defaults false"
+            assert not p.has_bins(), "no [[bin]]"
+            assert not p.has_libs(), "no [[lib]]"
+            assert p.bins().len == 0, "no bins"
+            assert p.libs().len == 0, "no libs"
+            assert p.build_opt_level() == 0, "opt-level defaults 0"
+            assert p.build_debug(), "debug defaults true"
+            assert not p.build_lto(), "lto defaults false"
+            0
+        Err(_) =>
+            assert false, "a valid manifest was rejected"
+            1
+
+[[test]]
+fn test_absent_version_and_description_are_none() -> i32
+    match manifest_parse("pkg", "[package]\nname = \"app\"\n")
+        Ok(m) =>
+            let p: @Package = m.package()
+            let no_version: bool = match p.version()
+                Some(_) => false
+                None => true
+            let no_description: bool = match p.description()
+                Some(_) => false
+                None => true
+            assert no_version, "version is None"
+            assert no_description, "description is None"
+            0
+        Err(_) =>
+            assert false, "a valid manifest was rejected"
+            1
+
+[[test]]
+fn test_sources_accept_a_string() -> i32
+    match manifest_parse("pkg", "[package]\nname = \"a\"\nsources = \"lib\"\n")
+        Ok(m) =>
+            let p: @Package = m.package()
+            assert p.source_count() == 1, "one source"
+            assert p.source(0).eq("lib"), "the string form"
+            0
+        Err(_) =>
+            assert false, "a string source was rejected"
+            1
+
+[[test]]
+fn test_sources_accept_a_list() -> i32
+    match manifest_parse("pkg", "[package]\nname = \"a\"\nsources = [\"src\", \"lib\"]\n")
+        Ok(m) =>
+            let p: @Package = m.package()
+            assert p.source_count() == 2, "two sources"
+            assert p.source(1).eq("lib"), "the list form"
+            0
+        Err(_) =>
+            assert false, "a list source was rejected"
+            1
+
+[[test]]
+fn test_build_base_and_profile_overrides() -> i32
+    let text: StrView = "[package]\nname = \"a\"\n\n[build]\nopt-level = 2\ndebug = false\nlto = true\n\n[profile.debug]\nopt-level = 1\n\n[profile.release]\ndebug = true\n"
+    match manifest_parse("pkg", text)
+        Ok(m) =>
+            let p: @Package = m.package()
+            assert p.build_opt_level() == 2, "build opt-level"
+            assert not p.build_debug(), "build debug"
+            assert p.build_lto(), "build lto"
+            assert p.debug_profile().opt_level().unwrap_or(-1) == 1, "debug override stored"
+            let debug = p.build_profile("")
+            assert debug.name().eq("debug"), "empty name defaults debug"
+            assert debug.opt_level() == 1, "debug overrides opt-level"
+            assert not debug.debug(), "debug inherits build.debug"
+            assert debug.lto(), "debug inherits build.lto"
+            let release = p.build_profile("release")
+            assert release.name().eq("release"), "release name"
+            assert release.opt_level() == 2, "release inherits build opt-level"
+            assert release.debug(), "release overrides debug"
+            assert release.lto(), "release inherits lto"
+            assert p.release_profile().debug().unwrap_or(false), "release override stored"
+            0
+        Err(_) =>
+            assert false, "a valid manifest was rejected"
+            1
+
+[[test]]
+fn test_build_section_without_keys_keeps_defaults() -> i32
+    match manifest_parse("pkg", "[package]\nname = \"a\"\n[build]\ntest_only = false\n")
+        Ok(m) =>
+            let p: @Package = m.package()
+            assert p.build_opt_level() == 0, "opt-level defaults 0"
+            assert p.build_debug(), "debug defaults true"
+            assert not p.build_lto(), "lto defaults false"
+            0
+        Err(_) =>
+            assert false, "a valid manifest was rejected"
+            1
+
+[[test]]
+fn test_bin_fields_and_nested_settings() -> i32
+    let text: StrView = "[package]\nname = \"a\"\n\n[[bin]]\nname = \"k\"\nentry = \"main::kernel_main\"\nfreestanding = true\ntarget = \"x86_64-none-elf\"\ntarget_os = \"harland\"\nlink_runtime = true\nsources = [\"src\"]\n\n[bin.k.linker]\nscript = \"link.ld\"\n\n[bin.k.asm]\nfiles = [\"boot.s\", \"isr.s\"]\n\n[bin.k.flags]\ncode-model = \"kernel\"\nno-red-zone = true\nstack-protector = true\npic = true\n"
+    match manifest_parse("pkg", text)
+        Ok(m) =>
+            let p: @Package = m.package()
+            assert p.bins().len == 1, "one bin"
+            let bin: BinRef = bin_at(p, 0)
+            assert bin.name.eq("k"), "bin name"
+            assert bin.entry.eq("main::kernel_main"), "entry"
+            assert bin.declared, "sources declared"
+            assert bin.freestanding, "freestanding"
+            assert bin.target.eq("x86_64-none-elf"), "target"
+            assert bin.target_os.eq("harland"), "target_os"
+            assert bin.link_runtime, "link_runtime"
+            assert bin.linker.eq("link.ld"), "linker script"
+            let bins: Span<Bin> = p.bins()
+            let raw_bin: @Bin = span_at<Bin>(@bins, 0)
+            assert raw_bin.asm_file_count() == 2, "asm file count"
+            assert raw_bin.asm_file(1).eq("isr.s"), "asm file"
+            assert bin.code_model.eq("kernel"), "code-model"
+            assert bin.no_red_zone, "no-red-zone"
+            assert bin.stack_protector, "stack-protector"
+            assert bin.pic, "pic"
+            0
+        Err(_) =>
+            assert false, "a valid manifest was rejected"
+            1
+
+struct BinRef
+    name: StrView
+    entry: StrView
+    declared: bool
+    freestanding: bool
+    target: StrView
+    target_os: StrView
+    link_runtime: bool
+    linker: StrView
+    code_model: StrView
+    no_red_zone: bool
+    stack_protector: bool
+    pic: bool
+
+fn bin_at(p: @Package, i: i64) -> BinRef
+    let items: Span<Bin> = p.bins()
+    let bin: @Bin = span_at<Bin>(@items, i)
+    BinRef {
+        name: bin.name(),
+        entry: bin.entry().unwrap_or(""),
+        declared: bin.declared_sources(),
+        freestanding: bin.freestanding(),
+        target: bin.target(),
+        target_os: bin.target_os(),
+        link_runtime: bin.link_runtime(),
+        linker: bin.linker_script().unwrap_or(""),
+        code_model: bin.code_model(),
+        no_red_zone: bin.no_red_zone(),
+        stack_protector: bin.stack_protector(),
+        pic: bin.pic(),
+    }
+
+[[test]]
+fn test_bin_defaults() -> i32
+    match manifest_parse("pkg", "[package]\nname = \"a\"\nsources = [\"lib\"]\n\n[[bin]]\nname = \"b\"\n")
+        Ok(m) =>
+            let p: @Package = m.package()
+            let bin: BinRef = bin_at(p, 0)
+            assert not bin.declared, "sources not declared"
+            assert bin.entry.len == 0, "no entry"
+            assert not bin.freestanding, "freestanding defaults false"
+            assert bin.target.len == 0, "target defaults empty"
+            assert not bin.link_runtime, "link_runtime defaults false"
+            assert bin.linker.len == 0, "no linker script"
+            let bins: Span<Bin> = p.bins()
+            let raw_bin: @Bin = span_at<Bin>(@bins, 0)
+            assert raw_bin.asm_file_count() == 0, "no asm files"
+            assert bin.code_model.len == 0, "code-model defaults empty"
+            assert not bin.no_red_zone, "no-red-zone defaults false"
+            assert not bin.stack_protector, "stack-protector defaults false"
+            assert not bin.pic, "pic defaults false"
+            0
+        Err(_) =>
+            assert false, "a valid manifest was rejected"
+            1
+
+[[test]]
+fn test_lib_fields_and_only_for() -> i32
+    let text: StrView = "[package]\nname = \"a\"\nsources = [\"lib\"]\n\n[[lib]]\nname = \"g\"\n\n[[lib]]\nname = \"z\"\nsources = [\"src\"]\n\n[lib.only_for]\nlinux = [\"a.ritz\"]\nharland = \"b.ritz\"\n"
+    match manifest_parse("pkg", text)
+        Ok(m) =>
+            let p: @Package = m.package()
+            assert p.libs().len == 2, "two libs"
+            let libs: Span<Lib> = p.libs()
+            let first: @Lib = span_at<Lib>(@libs, 0)
+            assert first.name().eq("g"), "lib name"
+            assert first.source_count() == 1 and first.source(0).eq("lib"), "lib inherits package sources"
+            let second_lib: @Lib = span_at<Lib>(@libs, 1)
+            assert second_lib.source(0).eq("src"), "lib overrides sources"
+            assert second_lib.only_for().len == 2, "two only_for entries"
+            let entries: Span<OnlyFor> = second_lib.only_for()
+            let entry: @OnlyFor = span_at<OnlyFor>(@entries, 0)
+            assert entry.target_os().eq("linux"), "only_for os"
+            assert entry.module_count() == 1 and entry.module(0).eq("a.ritz"), "only_for modules"
+            let scalar: @OnlyFor = span_at<OnlyFor>(@entries, 1)
+            assert scalar.module(0).eq("b.ritz"), "only_for string form"
+            0
+        Err(_) =>
+            assert false, "a valid manifest was rejected"
+            1
+
+[[test]]
+fn test_test_only_flag() -> i32
+    match manifest_parse("pkg", "[package]\nname = \"a\"\n\n[build]\ntest_only = true\n")
+        Ok(m) =>
+            assert m.package().test_only(), "test_only"
+            0
+        Err(_) =>
+            assert false, "a valid manifest was rejected"
+            1
+
+[[test]]
+fn test_dependencies_table_is_accepted() -> i32
+    # The deps slice validates [dependencies]; the model must not reject it.
+    let text: StrView = "[package]\nname = \"a\"\n\n[dependencies]\nritzlib = { path = \"../ritz/ritzlib\" }\nother = \"../other\"\n"
+    match manifest_parse("pkg", text)
+        Ok(_) => 0
+        Err(_) =>
+            assert false, "a dependencies table was rejected"
+            1
+
+[[test]]
+fn test_manifest_load_reads_the_fixture_package() -> i32
+    match manifest_load("testdata/fixtures/workspace/projects/app")
+        Ok(m) =>
+            let p: @Package = m.package()
+            assert p.name().eq("app"), "fixture name"
+            assert p.version().unwrap_or("").eq("0.1.0"), "fixture version"
+            assert p.bins().len == 1, "one fixture bin"
+            let bin: BinRef = bin_at(p, 0)
+            assert bin.entry.eq("main::main"), "fixture entry"
+            0
+        Err(_) =>
+            assert false, "the app fixture did not load"
+            1
+
+[[test]]
+fn test_manifest_load_missing_file_is_an_error() -> i32
+    match manifest_load("testdata/plan/does-not-exist")
+        Ok(_) =>
+            assert false, "a missing manifest loaded"
+            1
+        Err(e) =>
+            assert e.line() == 0, "no line for an unreadable file"
+            0
+
+# =============================================================================
+# Validation errors
+# =============================================================================
+
+[[test]]
+fn test_error_missing_package() -> i32
+    assert err_text("").eq("the top level is missing required key 'package'"), "missing package"
+    0
+
+[[test]]
+fn test_error_missing_package_name() -> i32
+    assert err_text("[package]\nversion = \"1\"\n").eq("[package] is missing required key 'name'"), "missing name"
+    0
+
+[[test]]
+fn test_error_unknown_top_level_key() -> i32
+    assert err_text("foo = 1\n[package]\nname = \"a\"\n").eq("unknown key 'foo' in the top level (allowed: bin, build, dependencies, lib, package, profile, test)"), "unknown top key"
+    assert err_line("foo = 1\n[package]\nname = \"a\"\n") == 1, "unknown top key line"
+    0
+
+[[test]]
+fn test_error_unknown_package_key() -> i32
+    assert err_text("[package]\nname = \"a\"\nfoo = 1\n").eq("unknown key 'foo' in [package] (allowed: description, name, sources, version)"), "unknown package key"
+    0
+
+[[test]]
+fn test_error_wrong_scalar_types() -> i32
+    assert err_text("[package]\nname = 5\n").eq("'package.name' must be a string, got int 5"), "name type"
+    assert err_text("[package]\nname = \"a\"\n[build]\ntest_only = 1\n").eq("'build.test_only' must be a bool, got int 1"), "bool type"
+    assert err_text("[package]\nname = \"a\"\n[build]\nopt-level = \"x\"\n").eq("'build.opt-level' must be a integer, got str 'x'"), "int type"
+    0
+
+[[test]]
+fn test_error_string_or_list_and_list_types() -> i32
+    assert err_text("[package]\nname = \"a\"\nsources = 5\n").eq("'package.sources' must be a string or string list, got int 5"), "string or list"
+    assert err_text("[package]\nname = \"a\"\n[test]\nsources = \"x\"\n").eq("'test.sources' must be a string list, got str 'x'"), "string list"
+    0
+
+[[test]]
+fn test_error_repr_quotes_and_lists() -> i32
+    assert err_text("[package]\nname = \"a\"\n[build]\ndebug = \"a\\\"b\"\n").eq("'build.debug' must be a bool, got str 'a\"b'"), "double quote picks single"
+    assert err_text("[package]\nname = \"a\"\nsources = [1, \"a\"]\n").eq("'package.sources' must be a string or string list, got list [1, 'a']"), "list repr"
+    0
+
+[[test]]
+fn test_error_table_and_array_shapes() -> i32
+    assert err_text("package = 5\n").eq("'package' must be a table"), "table shape"
+    assert err_text("bin = \"x\"\n[package]\nname = \"a\"\n").eq("'bin' must be an array of tables ([[bin]])"), "array shape"
+    0
+
+[[test]]
+fn test_error_bin_item() -> i32
+    assert err_text("[package]\nname = \"a\"\n[[bin]]\nentry = \"main::main\"\n").eq("[bin] is missing required key 'name'"), "bin name required"
+    assert err_text("[package]\nname = \"a\"\n[[bin]]\nname = \"x\"\nfoo = 1\n").eq("unknown key 'foo' in [bin] (allowed: entry, freestanding, link_runtime, name, path, sources, target, target_os, x (= name))"), "bin unknown key"
+    assert err_text("[package]\nname = \"a\"\n[[bin]]\nname = \"x\"\n[bin.x]\nfoo = 1\n").eq("unknown key 'foo' in [bin.x] (allowed: asm, flags, linker)"), "self-named unknown key"
+    0
+
+[[test]]
+fn test_error_lib_item() -> i32
+    assert err_text("[package]\nname = \"a\"\n[[lib]]\nsources = [\"lib\"]\n").eq("[lib] is missing required key 'name'"), "lib name required"
+    assert err_text("[package]\nname = \"a\"\n[[lib]]\nname = \"l\"\n[lib.only_for]\nlinux = 5\n").eq("'lib.only_for.linux' must be a string or string list, got int 5"), "only_for type"
+    0
+
+[[test]]
+fn test_error_moved_sources() -> i32
+    assert err_text("sources = [\"src\"]\n[package]\nname = \"a\"\n").eq("'sources' is not read: `sources` belongs in [package]: move it under the [package] header"), "moved top sources"
+    assert err_text("[package]\nname = \"a\"\n[build]\nsources = [\"src\"]\n").eq("'build.sources' is not read: `sources` belongs in [package]: move it under the [package] header"), "moved build sources"
+    0
+
+[[test]]
+fn test_error_profile_key() -> i32
+    assert err_text("[package]\nname = \"a\"\n[profile]\nfoo = {}\n").eq("unknown key 'foo' in [profile] (allowed: debug, release)"), "profile key"
+    assert err_text("[package]\nname = \"a\"\n[profile.debug]\nfoo = 1\n").eq("unknown key 'foo' in [profile.debug] (allowed: debug, lto, opt-level)"), "profile entry key"
+    0
+
+[[test]]
+fn test_error_render_has_file_and_line() -> i32
+    assert err_render("[package]\nname = 5\n").eq("pkg/ritz.toml:2: 'package.name' must be a string, got int 5"), "render"
+    0
+
+[[test]]
+fn test_error_counts_the_rest() -> i32
+    let text: StrView = "foo = 1\nbar = 2\n[package]\nname = \"a\"\n"
+    assert err_text(text).as_view().contains("unknown key 'foo'"), "the first error"
+    assert err_text(text).as_view().contains("(and 1 more)"), "the count"
+    assert err_line(text) == 1, "the first error's line"
+    0
+
+# =============================================================================
+# Line scanner
+# =============================================================================
+
+[[test]]
+fn test_lines_finds_headers_assignments_and_arrays() -> i32
+    let text: StrView = "[package]\nname = \"a\"\n\n[[bin]]\nname = \"x\"\n\n[bin.x.flags]\npic = true\n"
+    let lines: ManifestLines = manifest_lines_scan(text)
+    assert lines.line_of("package") == 1, "header line"
+    assert lines.line_of("package\ename") == 2, "assignment line"
+    assert lines.line_of("bin\e#0") == 4, "array header line"
+    assert lines.line_of("bin\e#0\ex\eflags\epic") == 8, "nested table after array"
+    0
+
+[[test]]
+fn test_lines_multi_line_values_do_not_shift_later_keys() -> i32
+    let text: StrView = "[package]\nname = \"a\"\nsources = [\n    \"src\",\n    \"lib\",\n]\nversion = \"1\"\n"
+    let lines: ManifestLines = manifest_lines_scan(text)
+    assert lines.line_of("package\eversion") == 7, "the key after a multi-line array"
+    0
+
+[[test]]
+fn test_path_helpers() -> i32
+    let p: String = path_child("bin", "x")
+    assert path_dotted(p.as_view()).eq("bin.x"), "dotted"
+    assert path_where(p.as_view()).eq("[bin.x]"), "where"
+    let indexed: String = path_index(p.as_view(), 2)
+    assert path_dotted(indexed.as_view()).eq("bin.x"), "index is skipped in dotted"
+    assert path_where("").eq("the top level"), "empty is top level"
+    0
+
+# =============================================================================
+# Public surface: the pieces manifest_parse builds on
+# =============================================================================
+
+[[test]]
+fn test_manifest_keeps_the_document_for_dependencies() -> i32
+    match manifest_parse("pkg", "[package]\nname = \"a\"\n[dependencies]\nx = \"../x\"\n")
+        Ok(m) =>
+            let doc: @TomlDocument = m.document()
+            let has_deps: bool = match doc.get("dependencies")
+                Some(_) => true
+                None => false
+            assert has_deps, "the [dependencies] table is still readable"
+            0
+        Err(_) =>
+            assert false, "a valid manifest was rejected"
+            1
+
+[[test]]
+fn test_extract_package_requires_the_package_table() -> i32
+    let good: TomlDocument = match toml_parse("[package]\nname = \"a\"\n")
+        Ok(d) => d
+        Err(_) => return 1
+    match extract_package("pkg", @good)
+        Some(p) =>
+            assert p.name().eq("a"), "extracted name"
+            pass
+        None =>
+            assert false, "a package table did not extract"
+            pass
+    let bad: TomlDocument = match toml_parse("[build]\ntest_only = true\n")
+        Ok(d) => d
+        Err(_) => return 1
+    match extract_package("pkg", @bad)
+        Some(_) =>
+            assert false, "extracted without a [package] table"
+            pass
+        None => pass
+    0
+
+[[test]]
+fn test_validate_document_reports_the_first_error() -> i32
+    let bad: StrView = "[package]\nname = 5\n"
+    let bad_doc: TomlDocument = match toml_parse(bad)
+        Ok(d) => d
+        Err(_) => return 1
+    let bad_lines: ManifestLines = manifest_lines_scan(bad)
+    match validate_document(@bad_doc, @bad_lines)
+        Some(e) =>
+            assert e.line() == 2, "error line"
+            assert e.message().eq("'package.name' must be a string, got int 5"), "error message"
+            pass
+        None =>
+            assert false, "a wrong type was accepted"
+            pass
+    let good: StrView = "[package]\nname = \"a\"\n"
+    let good_doc: TomlDocument = match toml_parse(good)
+        Ok(d) => d
+        Err(_) => return 1
+    let good_lines: ManifestLines = manifest_lines_scan(good)
+    match validate_document(@good_doc, @good_lines)
+        Some(_) =>
+            assert false, "a valid manifest was rejected"
+            pass
+        None => pass
+    0
+
+[[test]]
+fn test_drain_helpers_release_and_empty() -> i32
+    var strings: Vec<String> = vec_new<String>()
+    strings.push(string_from("a"))
+    strings.push(string_from("b"))
+    drain_strings(@&strings)
+    assert strings.len == 0, "drain_strings empties"
+    var moved: Vec<String> = vec_new<String>()
+    moved.push(string_from("c"))
+    drain_move<String>(@&moved)
+    assert moved.len == 0, "drain_move empties"
+    0
+
+[[test]]
+fn test_value_kinds_and_python_repr() -> i32
+    let text: StrView = "s = \"x\"\ni = 5\nb = true\nl = [\"a\"]\n"
+    let doc: TomlDocument = match toml_parse(text)
+        Ok(d) => d
+        Err(_) => return 1
+    let text_value: @TomlValue = match doc.get("s")
+        Some(v) => v
+        None => return 1
+    assert value_is_kind(text_value, FieldKind.Str), "text is a string"
+    assert not value_is_kind(text_value, FieldKind.Int), "text is not an integer"
+    assert python_type_name(text_value).eq("str"), "str type name"
+    assert python_repr(text_value).eq("'x'"), "str repr"
+    let int_value: @TomlValue = match doc.get("i")
+        Some(v) => v
+        None => return 1
+    assert value_is_kind(int_value, FieldKind.Int), "integer"
+    assert python_repr(int_value).eq("5"), "int repr"
+    let bool_value: @TomlValue = match doc.get("b")
+        Some(v) => v
+        None => return 1
+    assert value_is_kind(bool_value, FieldKind.Bool), "bool"
+    assert python_repr(bool_value).eq("True"), "bool repr"
+    let list_value: @TomlValue = match doc.get("l")
+        Some(v) => v
+        None => return 1
+    assert value_is_kind(list_value, FieldKind.StrList), "string list"
+    assert value_is_kind(list_value, FieldKind.StrOrList), "string or list"
+    assert python_type_name(list_value).eq("list"), "list type name"
+    assert python_repr(list_value).eq("['a']"), "list repr"
+    0
+
+# =============================================================================
+# Representation helpers
+# =============================================================================
+
+[[test]]
+fn test_quote_string_chooses_the_quote() -> i32
+    assert quote_string("ab").eq("'ab'"), "plain"
+    assert quote_string("it's").eq("\"it's\""), "only single quote"
+    assert quote_string("say \"hi\"").eq("'say \"hi\"'"), "only double quote"
+    assert quote_string("a\nb").eq("'a\\nb'"), "newline escape"
+    0
+
+[[test]]
+fn test_string_vec_repr() -> i32
+    var items: Vec<String> = vec_new<String>()
+    items.push(string_from("src"))
+    items.push(string_from("lib"))
+    assert string_vec_repr(@items).eq("['src', 'lib']"), "list repr"
+    0
+
+[[test]]
+fn test_field_kinds() -> i32
+    let kind: FieldKind = FieldKind.StrOrList
+    let word: StrView = kind.word()
+    let same: bool = word.eq("string or string list")
+    assert same, "kind word"
+    0

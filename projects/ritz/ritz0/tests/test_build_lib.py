@@ -244,13 +244,34 @@ class TestWorkspaceManifests:
         assert unresolved == {}
 
 
+def _workspace_excludes() -> list[tuple[str, ...]]:
+    """[workspace].exclude from the root rz.toml, as workspace-relative tuples.
+
+    An excluded package is deliberately in no gate (projects/rz/testdata's
+    fixture workspaces, for one), so this tree-wide check must not police it.
+    """
+    config = tomllib.loads((WORKSPACE / "rz.toml").read_text(encoding="utf-8"))
+    return [tuple(Path(p).parts) for p in config.get("workspace", {}).get("exclude", {})]
+
+
+def _is_excluded(rel: Path, excludes: list[tuple[str, ...]]) -> bool:
+    for exclude in excludes:
+        if rel.parts[:len(exclude)] == exclude:
+            return True
+    return False
+
+
 def _manifests() -> list[Path]:
-    """Package manifests in the tree, minus retired code nothing should build."""
+    """Package manifests in the tree, minus retired and workspace-excluded code."""
+    excludes = _workspace_excludes()
     found = []
     for root in (WORKSPACE / "projects", WORKSPACE / "bench" / "regressions"):
         for toml in root.rglob("ritz.toml"):
-            parts = toml.relative_to(WORKSPACE).parts
+            rel = toml.relative_to(WORKSPACE)
+            parts = rel.parts
             if "build" in parts or ("docs" in parts and "archive" in parts):
+                continue
+            if _is_excluded(rel, excludes):
                 continue
             found.append(toml)
     return found

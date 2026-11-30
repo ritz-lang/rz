@@ -1,0 +1,280 @@
+# test_manifest_plan.ritz - target discovery and planning.
+#
+# `plan_binaries`, `discover_sources` and `resolve_entry_point` against the
+# fixture trees under testdata/plan: every bucket, every default, and the
+# same reasons the Python reader gives.
+#
+# Run with: ./rz test rz
+
+import ritzlib.gvec
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import lib.manifest { manifest_load, span_at }
+import lib.manifest_plan { BinaryPlan, BinaryTarget, LibraryModules,
+                           LibraryTarget, Skipped, plan_binaries }
+import lib.manifest_sources { discover_sources, resolve_entry_point }
+
+fn fail(name: StrView) -> i32
+    print("FAIL: {name}\n")
+    1
+
+fn one_source(spec: StrView) -> Vec<String>
+    var out: Vec<String> = vec_new<String>()
+    out.push(string_from(spec))
+    out
+
+fn two_sources(first: StrView, second: StrView) -> Vec<String>
+    var out: Vec<String> = vec_new<String>()
+    out.push(string_from(first))
+    out.push(string_from(second))
+    out
+
+fn target_at(plan: @BinaryPlan, i: i64) -> @BinaryTarget
+    let items: Span<BinaryTarget> = plan.buildable()
+    span_at<BinaryTarget>(@items, i)
+
+fn skip_name(skips: Span<Skipped>, i: i64) -> StrView
+    let s: @Skipped = span_at<Skipped>(@skips, i)
+    s.name()
+
+fn skip_reason(skips: Span<Skipped>, i: i64) -> StrView
+    let s: @Skipped = span_at<Skipped>(@skips, i)
+    s.reason()
+
+# =============================================================================
+# discover_sources
+# =============================================================================
+
+[[test]]
+fn test_discover_a_directory_recursively() -> i32
+    let sources: Vec<String> = one_source("src")
+    let found: Vec<String> = discover_sources("testdata/plan/tree", @sources)
+    assert found.len == 3, "src/ holds three .ritz files, recursively"
+    assert found[0].as_view().eq("testdata/plan/tree/src/main.ritz"), "sorted: main"
+    assert found[1].as_view().eq("testdata/plan/tree/src/skip.ritz"), "sorted: skip"
+    assert found[2].as_view().eq("testdata/plan/tree/src/sub/util.ritz"), "sorted: sub/util"
+    0
+
+[[test]]
+fn test_discover_honours_exclusions() -> i32
+    let sources: Vec<String> = two_sources("src", "!src/skip.ritz")
+    let found: Vec<String> = discover_sources("testdata/plan/tree", @sources)
+    assert found.len == 2, "the exclusion drops one file"
+    assert not found[0].as_view().eq("testdata/plan/tree/src/skip.ritz"), "skip.ritz excluded"
+    assert found[0].as_view().eq("testdata/plan/tree/src/main.ritz"), "main kept"
+    assert found[1].as_view().eq("testdata/plan/tree/src/sub/util.ritz"), "sub/util kept"
+    0
+
+[[test]]
+fn test_discover_a_glob_does_not_cross_directories() -> i32
+    let sources: Vec<String> = one_source("src/*.ritz")
+    let found: Vec<String> = discover_sources("testdata/plan/tree", @sources)
+    assert found.len == 2, "src/*.ritz is one level"
+    assert found[1].as_view().eq("testdata/plan/tree/src/skip.ritz"), "the second top-level file"
+    0
+
+[[test]]
+fn test_discover_a_single_file_and_an_empty_list() -> i32
+    let one: Vec<String> = one_source("lib/g.ritz")
+    let found: Vec<String> = discover_sources("testdata/plan/tree", @one)
+    assert found.len == 1, "a plain file is itself"
+    assert found[0].as_view().eq("testdata/plan/tree/lib/g.ritz"), "the file"
+    let none: Vec<String> = vec_new<String>()
+    assert discover_sources("testdata/plan/tree", @none).len == 0, "no sources, no files"
+    0
+
+# =============================================================================
+# resolve_entry_point
+# =============================================================================
+
+[[test]]
+fn test_entry_point_module_paths() -> i32
+    let sources: Vec<String> = one_source("src")
+    match resolve_entry_point("main::main", "testdata/plan/tree", @sources)
+        Some(ep) =>
+            assert ep.path().eq("testdata/plan/tree/src/main.ritz"), "main file"
+            assert ep.function().eq("main"), "main fn"
+        None => return fail("main::main did not resolve")
+    match resolve_entry_point("sub.util::run", "testdata/plan/tree", @sources)
+        Some(ep) =>
+            assert ep.path().eq("testdata/plan/tree/src/sub/util.ritz"), "dots become directories"
+            assert ep.function().eq("run"), "the function half"
+        None => return fail("sub.util::run did not resolve")
+    0
+
+[[test]]
+fn test_entry_point_refusals() -> i32
+    let sources: Vec<String> = one_source("src")
+    let missing_module: bool = match resolve_entry_point("nope::main", "testdata/plan/tree", @sources)
+        Some(_) => false
+        None => true
+    let no_separator: bool = match resolve_entry_point("main", "testdata/plan/tree", @sources)
+        Some(_) => false
+        None => true
+    assert missing_module, "a missing module"
+    assert no_separator, "no ::"
+    0
+
+# =============================================================================
+# plan_binaries
+# =============================================================================
+
+[[test]]
+fn test_plan_multi_buckets() -> i32
+    match manifest_load("testdata/plan/multi")
+        Ok(m) =>
+            let plan: BinaryPlan = plan_binaries("testdata/plan/multi", m.package())
+            assert plan.buildable().len == 2, "two buildable bins"
+            assert plan.skipped().len == 1, "one deliberate skip"
+            assert plan.unresolved().len == 1, "one unresolved target"
+            assert plan.libraries().len == 0, "no libraries"
+            assert skip_name(plan.skipped(), 0).eq("b"), "skipped is b"
+            assert skip_reason(plan.skipped(), 0).eq("not a Ritz source (run.sh)"), "skip reason"
+            assert skip_name(plan.unresolved(), 0).eq("c"), "unresolved is c"
+            assert skip_reason(plan.unresolved(), 0).eq("could not resolve entry point 'missing::main'"), "unresolved reason"
+            0
+        Err(_) =>
+            assert false, "the multi fixture did not load"
+            1
+
+[[test]]
+fn test_plan_plain_binary() -> i32
+    match manifest_load("testdata/plan/multi")
+        Ok(m) =>
+            let plan: BinaryPlan = plan_binaries("testdata/plan/multi", m.package())
+            let t: @BinaryTarget = target_at(@plan, 0)
+            assert t.name().eq("a"), "name"
+            assert t.src_path().eq("testdata/plan/multi/src/main.ritz"), "src path"
+            assert t.entry().eq("main::main"), "entry"
+            assert t.entry_fn().eq("main"), "entry fn"
+            assert not t.freestanding(), "hosted"
+            assert t.target().len == 0, "target defaults empty"
+            assert t.target_os().len == 0, "target_os defaults empty"
+            assert not t.link_runtime(), "link_runtime defaults false"
+            assert t.linker_script().is_none(), "no linker script"
+            assert t.asm_file_count() == 0, "no asm files"
+            assert t.code_model().len == 0, "code-model defaults empty"
+            assert not t.no_red_zone(), "no-red-zone defaults false"
+            assert not t.stack_protector(), "stack-protector defaults false"
+            assert not t.pic(), "pic defaults false"
+            assert t.bin_sources().len == 0, "no per-bin sources declared"
+            0
+        Err(_) =>
+            assert false, "the multi fixture did not load"
+            1
+
+[[test]]
+fn test_plan_freestanding_settings() -> i32
+    match manifest_load("testdata/plan/multi")
+        Ok(m) =>
+            let plan: BinaryPlan = plan_binaries("testdata/plan/multi", m.package())
+            let t: @BinaryTarget = target_at(@plan, 1)
+            assert t.name().eq("d"), "name"
+            assert t.entry().eq("main::kernel_main"), "entry"
+            assert t.entry_fn().eq("kernel_main"), "entry fn names the function half"
+            assert t.freestanding(), "freestanding"
+            assert t.target().eq("x86_64-none-elf"), "target"
+            assert t.target_os().eq("harland"), "target_os"
+            assert t.link_runtime(), "link_runtime"
+            assert t.linker_script().unwrap_or("").eq("testdata/plan/multi/link.ld"), "linker script path"
+            assert t.asm_file_count() == 2, "two asm files"
+            assert t.asm_file(0).eq("testdata/plan/multi/boot.s"), "asm path"
+            assert t.code_model().eq("kernel"), "code-model"
+            assert t.no_red_zone(), "no-red-zone"
+            assert t.stack_protector(), "stack-protector"
+            assert t.pic(), "pic"
+            0
+        Err(_) =>
+            assert false, "the multi fixture did not load"
+            1
+
+[[test]]
+fn test_plan_default_binary_takes_the_package_name() -> i32
+    match manifest_load("testdata/plan/solo")
+        Ok(m) =>
+            let plan: BinaryPlan = plan_binaries("testdata/plan/solo", m.package())
+            assert plan.buildable().len == 1, "the default binary"
+            let t: @BinaryTarget = target_at(@plan, 0)
+            assert t.name().eq("solo"), "named after the package"
+            assert t.src_path().eq("testdata/plan/solo/lib/main.ritz"), "from main::main under sources"
+            assert t.entry().len == 0, "no declared entry"
+            assert t.entry_fn().eq("main"), "entry fn is main"
+            0
+        Err(_) =>
+            assert false, "the solo fixture did not load"
+            1
+
+[[test]]
+fn test_plan_unresolved_default_binary() -> i32
+    match manifest_load("testdata/plan/empty")
+        Ok(m) =>
+            let plan: BinaryPlan = plan_binaries("testdata/plan/empty", m.package())
+            assert plan.buildable().len == 0, "nothing to build"
+            assert plan.unresolved().len == 1, "the missing main is reported"
+            assert skip_name(plan.unresolved(), 0).eq("empty"), "package name"
+            assert skip_reason(plan.unresolved(), 0).eq("no main.ritz under sources ['src']; declare a [[bin]] or a [[lib]]"), "reason"
+            0
+        Err(_) =>
+            assert false, "the empty fixture did not load"
+            1
+
+[[test]]
+fn test_plan_test_only_package_is_empty() -> i32
+    match manifest_load("testdata/plan/testonly")
+        Ok(m) =>
+            let plan: BinaryPlan = plan_binaries("testdata/plan/testonly", m.package())
+            assert plan.buildable().len == 0, "no binaries"
+            assert plan.libraries().len == 0, "no libraries"
+            assert plan.skipped().len == 0, "no skips"
+            assert plan.unresolved().len == 0, "nothing unresolved"
+            0
+        Err(_) =>
+            assert false, "the testonly fixture did not load"
+            1
+
+[[test]]
+fn test_plan_hosted_binary_may_not_name_another_function() -> i32
+    match manifest_load("testdata/plan/hosted_other")
+        Ok(m) =>
+            let plan: BinaryPlan = plan_binaries("testdata/plan/hosted_other", m.package())
+            assert plan.unresolved().len == 1, "unresolved"
+            assert skip_reason(plan.unresolved(), 0).eq("entry 'main::kernel_main' names 'kernel_main'; a hosted binary's entry function is 'main'"), "static entry error"
+            0
+        Err(_) =>
+            assert false, "the hosted_other fixture did not load"
+            1
+
+[[test]]
+fn test_plan_library_modules_and_only_for() -> i32
+    match manifest_load("testdata/plan/libonly")
+        Ok(m) =>
+            let plan: BinaryPlan = plan_binaries("testdata/plan/libonly", m.package())
+            assert plan.libraries().len == 1, "one library"
+            let libraries: Span<LibraryTarget> = plan.libraries()
+            let lib: @LibraryTarget = span_at<LibraryTarget>(@libraries, 0)
+            assert lib.name().eq("libonly"), "library name"
+            assert lib.module_count() == 2, "two modules"
+            assert lib.only_for().len == 1, "one only_for os"
+            let only: Span<LibraryModules> = lib.only_for()
+            let entry: @LibraryModules = span_at<LibraryModules>(@only, 0)
+            assert entry.target_os().eq("linux"), "only_for os"
+            assert entry.module_count() == 1 and entry.module(0).eq("src/a.ritz"), "only_for modules"
+            0
+        Err(_) =>
+            assert false, "the libonly fixture did not load"
+            1
+
+[[test]]
+fn test_plan_empty_library_is_unresolved() -> i32
+    match manifest_load("testdata/plan/empty_lib")
+        Ok(m) =>
+            let plan: BinaryPlan = plan_binaries("testdata/plan/empty_lib", m.package())
+            assert plan.libraries().len == 0, "no library built"
+            assert plan.unresolved().len == 1, "the empty library is reported"
+            assert skip_reason(plan.unresolved(), 0).eq("[[lib]] has no .ritz modules under ['nowhere']"), "reason"
+            0
+        Err(_) =>
+            assert false, "the empty_lib fixture did not load"
+            1

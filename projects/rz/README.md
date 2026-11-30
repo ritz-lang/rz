@@ -30,8 +30,21 @@ shares: list, help, version, and the "not available" line), `src/main.ritz`
 (the Linux entry point and its delegation to `rz0`), `src/main_harland.ritz`
 (the Harland entry point, which runs only the native commands), `src/args.ritz`
 (`parse_args`), `src/workspace.ritz` (workspace discovery for `clean`),
-`src/deps.ritz` and `src/env.ritz` (dependency resolution), the tests under
-`test/`, `test.sh`, and `ritzlib` as its only dependency.
+`lib/manifest.ritz` (the typed `ritz.toml` model), `src/deps.ritz` and
+`src/env.ritz` (dependency resolution), the tests under `test/`, `test.sh`,
+and `ritzlib` as its only dependency.
+
+## The manifest model
+
+`lib/manifest.ritz` (with `manifest_types`, `manifest_extract`,
+`manifest_lines`, `manifest_validate`, `manifest_plan`, `manifest_sources`,
+`manifest_dump` and `manifest_repr`) is the typed `ritz.toml` model —
+`Package`, `Bin`, `Lib`, `Profile` — matching the Python reader's defaults,
+source discovery, target planning and `file:line` validation errors. `rz list`
+prints the metadata table from it; `test/` pins every field, every error, every
+plan bucket and a frozen corpus of every `ritz.toml` the tree held, compared
+against the Python reader. `test.sh` covers the CLI, and `ritzlib` is the only
+dependency.
 
 ## Dependencies and the child environment
 
@@ -68,7 +81,9 @@ it runs a command through the Python `rz0` and the Ritz `rz`, each in a fresh
 copy of a tiny workspace from `testdata/fixtures/`, and compares exit status,
 normalised stdout/stderr and the files produced. `test/parity-cases.txt` lists
 the cases; a slice appends the command it is about to flip from `rz0` to the
-Ritz `rz`, and `tools/rz-routes` flips it once the harness passes. From the
+Ritz `rz`, and `tools/rz-routes` flips it once the harness passes. `list` is
+compared exactly, byte for byte, now that the manifest model prints rz0's
+metadata table. From the
 repository root:
 
 ```bash

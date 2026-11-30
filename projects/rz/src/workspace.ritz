@@ -1,13 +1,11 @@
-# workspace.ritz - the project set `clean --all` sweeps.
+# workspace.ritz - the workspace header and the project set `clean --all`
+# sweeps.
 #
-# `clean` needs only two facts about the workspace: which package
-# directories `--all` visits (their build/ is what it removes) and which of
-# them [workspace].exclude keeps out. This module reads exactly those two
-# keys from rz.toml and walks the member patterns. It is the seam for
-# workspace discovery: when the shared workspace model lands (R5, AGAST
-# #5103) `discover_projects` should delegate to it rather than parse
-# rz.toml here. Nothing below knows about [[bin]]/[[lib]]/profiles, so
-# there is no second copy of R5's manifest model to keep in step.
+# `rz list` prints [workspace].name, version and description; `clean --all`
+# needs which package directories the member patterns reach and which
+# [workspace].exclude keeps out. This module parses that header and walks
+# the patterns. A package's own ritz.toml is `lib.manifest`'s job: nothing
+# here knows about [[bin]]/[[lib]]/profiles.
 #
 # Paths are relative to the workspace root (the cwd), like the rest of
 # rz. A project id is a directory relative to projects/ - "ritz",
@@ -18,7 +16,7 @@ import ritzlib.cmp
 import ritzlib.fs
 import ritzlib.glob { glob_match }
 import ritzlib.gvec
-import ritzlib.option
+import ritzlib.option { Option }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
@@ -26,19 +24,20 @@ import ritzlib.strview { StrView }
 # Config
 # ============================================================================
 
-# The two [workspace] keys `clean --all` reads.
+# The [workspace] header rz prints, plus the keys `clean --all` reads.
 pub struct WorkspaceConfig
+    name: Option<StrView>        # views into the rz.toml text the caller owns
+    version: Option<StrView>
+    description: Option<StrView>
     members: Vec<String>
     excludes: Vec<String>
 
 # True when `seg` has a glob metacharacter (*, ? or [).
 fn has_glob_meta(seg: StrView) -> bool
-    var i: i64 = 0
-    while i < seg.len
+    for i in 0..seg.len
         let c: u8 = seg.get(i)
         if c == ('*' as u8) or c == ('?' as u8) or c == ('[' as u8)
             return true
-        i += 1
     false
 
 # Append TOML basic strings on `line` to `out`, or just the first one.
@@ -72,10 +71,32 @@ fn push_quoted(line: StrView, out: @&Vec<String>, first_only: bool)
         else
             i += 1
 
+# The first TOML basic string after `key =` on `line`, when `key` is the
+# line's key. A view into `line`; None for any other line, or an unterminated
+# string. A [workspace] header value has no escapes (`clean`'s quoted
+# scanner is the one that decodes them).
+fn quoted_value(line: StrView, key: StrView) -> Option<StrView>
+    let pair = match line.split_once('=')
+        Some(p) => p
+        None => return None
+    if not pair.before.trim().eq(key)
+        return None
+    let open: i64 = pair.after.find_byte('"')
+    if open >= pair.after.len
+        return None
+    let rest: StrView = pair.after.skip(open + 1)
+    let close: i64 = rest.find_byte('"')
+    if close >= rest.len
+        return None
+    Some(rest.take(close))
+
 # The [workspace].members patterns and [workspace].exclude paths of a
-# rz.toml's text. No other key is read, and no other table is looked at.
+# rz.toml's text, plus its name, version and description.
 pub fn parse_workspace_config(text: StrView) -> WorkspaceConfig
     var cfg: WorkspaceConfig = WorkspaceConfig {
+        name: None,
+        version: None,
+        description: None,
         members: vec_new<String>(),
         excludes: vec_new<String>(),
     }
@@ -91,21 +112,36 @@ pub fn parse_workspace_config(text: StrView) -> WorkspaceConfig
             if line.get(0) == ('[' as u8) and line.get(line.len - 1) == (']' as u8)
                 section = string_from(line.slice(1, line.len - 1).trim())
                 in_members = false
-            else if section.eq("workspace")
-                if in_members
-                    push_quoted(line, @&cfg.members, false)
-                    if line.contains("]")
-                        in_members = false
-                else if line.starts_with("members")
-                    in_members = true
-                    push_quoted(line, @&cfg.members, false)
-                    if line.contains("]")
-                        in_members = false
-            else if section.eq("workspace.exclude")
-                # `"path" = "reason"`: the key is what excludes.
-                push_quoted(line, @&cfg.excludes, true)
+            else
+                in_members = scan_config_line(line, section.as_view(), @&cfg, in_members)
         i = end + 1
     cfg
+
+# The membership flag after handling one non-header line of a [workspace] or
+# [workspace.exclude] section.
+fn scan_config_line(line: StrView, section: StrView, cfg: @&WorkspaceConfig,
+                    in_members: bool) -> bool
+    if section.eq("workspace")
+        if in_members
+            push_quoted(line, @&cfg.members, false)
+            return not line.contains("]")
+        if line.starts_with("members")
+            push_quoted(line, @&cfg.members, false)
+            return not line.contains("]")
+        match quoted_value(line, "name")
+            Some(v) => cfg.name = Some(v)
+            None => pass
+        match quoted_value(line, "version")
+            Some(v) => cfg.version = Some(v)
+            None => pass
+        match quoted_value(line, "description")
+            Some(v) => cfg.description = Some(v)
+            None => pass
+        return false
+    if section.eq("workspace.exclude")
+        # `"path" = "reason"`: the key is what excludes.
+        push_quoted(line, @&cfg.excludes, true)
+    in_members
 
 # ============================================================================
 # Paths
@@ -167,10 +203,8 @@ fn walk_matching(dir: StrView, pattern: StrView, out: @&Vec<String>)
     let scan: StrView = if dir.len > 0 then dir else "."
     match list_dir(scan)
         Ok(names) =>
-            var k: i64 = 0
-            while k < names.len
+            for k in 0..names.len
                 let name: StrView = names[k].as_view()
-                k += 1
                 if name.eq("build") or name.eq(".git")
                     continue
                 let child: String = path_join(dir, name)
@@ -183,12 +217,10 @@ fn walk_matching(dir: StrView, pattern: StrView, out: @&Vec<String>)
 # (a String is move-only, so a Vec<String> can be neither got nor swapped).
 fn add_unique(arena: @&Vec<String>, ids: @&Vec<StrView>, item: StrView)
     var found: bool = false
-    var i: i64 = 0
-    while i < ids.len
+    for i in 0..ids.len
         if ids[i].eq(item)
             found = true
             break
-        i += 1
     if not found
         let owned: String = string_from(item)
         let view: StrView = owned.as_view()
@@ -224,13 +256,10 @@ pub fn discover_projects() -> Result<Vec<String>, String>
     var arena: Vec<String> = vec_new<String>()
     var ids: Vec<StrView> = vec_new<StrView>()
     var used: Vec<bool> = vec_new<bool>()
-    var ei: i64 = 0
-    while ei < cfg.excludes.len
+    for ei in 0..cfg.excludes.len
         used.push(false)
-        ei += 1
 
-    var mi: i64 = 0
-    while mi < cfg.members.len
+    for mi in 0..cfg.members.len
         let pattern: StrView = cfg.members[mi].as_view()
         var candidates: Vec<String> = vec_new<String>()
         let root: StrView = literal_root(pattern)
@@ -242,31 +271,24 @@ pub fn discover_projects() -> Result<Vec<String>, String>
             msg.push_str(pattern)
             msg.push_str("' matches no package (no directory with a ritz.toml)")
             return Err(msg)
-        var ci: i64 = 0
-        while ci < candidates.len
+        for ci in 0..candidates.len
             let cand: StrView = candidates[ci].as_view()
-            ci += 1
             var excluded: bool = false
-            var x: i64 = 0
-            while x < cfg.excludes.len
+            for x in 0..cfg.excludes.len
                 if under_exclude(cand, cfg.excludes[x].as_view())
                     used.set(x, true)
                     excluded = true
                     break
-                x += 1
             if not excluded
                 let id: String = project_id_of(cand)
                 add_unique(@&arena, @&ids, id.as_view())
-        mi += 1
 
     var stale: String = string_new()
-    var s: i64 = 0
-    while s < cfg.excludes.len
+    for s in 0..cfg.excludes.len
         if not used.get(s)
             if stale.len() > 0
                 stale.push_str(", ")
             stale.push_str(cfg.excludes[s].as_view())
-        s += 1
     if stale.len() > 0
         var msg: String = string_new()
         msg.push_str("rz.toml: [workspace.exclude] entries match no package that `members` would sweep: ")
@@ -275,10 +297,8 @@ pub fn discover_projects() -> Result<Vec<String>, String>
 
     sort_ids(@&ids)
     var out: Vec<String> = vec_new<String>()
-    var o: i64 = 0
-    while o < ids.len
+    for o in 0..ids.len
         out.push(string_from(ids[o]))
-        o += 1
     Ok(out)
 
 # ============================================================================
