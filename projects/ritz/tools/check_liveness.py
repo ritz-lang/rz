@@ -86,6 +86,9 @@ RITZLIB_ALLOWLIST = {
     "indexmap.ritz": "the insertion-ordered map for Deckard's config and "
                      "Buddhafinger's registers (#5207); its first production "
                      "importer lands with them",
+    "arena.ritz": "the typed generational arena for z8's and Rythoz's syntax "
+                  "trees and Deckard's commit graph (#5183); its first "
+                  "production importer lands with them",
 }
 
 # A `.ritz` file with one of these as a directory component, or named test_*,

@@ -1,0 +1,169 @@
+# ritzlib/arena.ritz - typed slab of values addressed by generational handles
+#
+# One `Vec` owns every value; a caller refers to a value by a small copy-type
+# `Handle<T>`. A freed slot bumps its generation, so a handle to it resolves to
+# `None` instead of to whatever is stored there next. A tree or graph built on
+# this holds handles, not pointers between nodes
+# (`.claude/skills/ritz/ownership.md`, "Handles instead of pointers").
+#
+# A parser that only grows an arena calls `alloc` and never `free`: the free
+# list stays empty and each allocation is one `Vec` push. That is the bump
+# arena, so this module has no second type for it.
+#
+# This is not `memory.Arena`, the untyped bump region that `malloc` comes from:
+# that one hands out bytes, this one owns typed values and hands out handles.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.ptr { ptr_read }
+
+# The largest generation a slot can hold. A slot that reaches it is retired:
+# its index is never reused, so no handle can outlive the values it named.
+pub const GENERATION_MAX: i64 = 9223372036854775807
+
+# One slab entry. `value` is a live value only while `live` is true; `free`
+# moves it out and leaves the slot's bytes behind until `alloc` overwrites them.
+struct Slot<T>
+    value: T
+    generation: i64
+    live: bool
+
+# A handle to a value in an `Arena<T>`. Copy; storing one is free. The type
+# parameter ties it to its arena, so a `Handle<A>` cannot index an `Arena<B>`.
+pub struct Handle<T>
+    index: i64
+    generation: i64
+
+impl<T> Handle<T>
+    # The slab index this handle names.
+    pub fn index(self: @Handle<T>) -> i64
+        self.index
+
+    # The generation its slot must still hold for the handle to resolve.
+    pub fn generation(self: @Handle<T>) -> i64
+        self.generation
+
+# A cursor over the live entries of an `Arena<T>`, from `Arena.iter`.
+pub struct Iter<T>
+    # Borrows the arena's slab: the arena must outlive the Iter and must not
+    # be changed while it is used.
+    slots: @Vec<Slot<T>>
+    at: i64
+
+impl<T> Iter<T>
+    # The next live value, or None past the end. A freed slot is skipped.
+    pub fn next(self: @&Iter<T>) -> Option<@T>
+        let base: *Slot<T> = self.slots.as_ptr()
+        while self.at < self.slots.len
+            let at: i64 = self.at
+            self.at = at + 1
+            let slot: *Slot<T> = base + at
+            if slot.live
+                return Some(@slot.value)
+        None
+
+# A slab of `T` whose entries are addressed by `Handle<T>`. Owns every live
+# value and drops them when the arena does.
+pub struct Arena<T>
+    slots: Vec<Slot<T>>
+    free: Vec<i64>              # indices of freed slots `alloc` may reuse
+    live: i64                   # slots currently holding a value
+    start_generation: i64       # generation a newly appended slot begins at
+
+# The generation a freed slot takes next, or None when it has none: the slot
+# is retired then and its index is never reused.
+pub fn next_generation(current: i64) -> Option<i64>
+    if current < GENERATION_MAX
+        Some(current + 1)
+    else
+        None
+
+# True when `index` names a live slot whose generation is still `generation`.
+fn slot_holds<T>(slots: @Vec<Slot<T>>, index: i64, generation: i64) -> bool
+    if index < 0 or index >= slots.len
+        return false
+    slots[index].live and slots[index].generation == generation
+
+impl<T> Arena<T>
+    # An empty arena whose slots start at generation 0.
+    pub fn new() -> Arena<T>
+        Arena<T> { slots: vec_new<Slot<T>>(), free: vec_new<i64>(),
+                   live: 0, start_generation: 0 }
+
+    # An empty arena whose slots start at `generation`. Production code wants
+    # `Arena.new`; a test passes a high value to reach the retirement policy
+    # without freeing a slot 2^63 times.
+    pub fn with_generation(generation: i64) -> Arena<T>
+        Arena<T> { slots: vec_new<Slot<T>>(), free: vec_new<i64>(),
+                   live: 0, start_generation: generation }
+
+    # Store `value` and return its handle. Reuses a freed slot when there is
+    # one, with the generation that slot now holds. As with `Vec.push`, an
+    # allocation failure leaves the value unstored, and the returned handle
+    # then resolves to None.
+    pub fn alloc(self: @&Arena<T>, value: T) -> Handle<T>
+        if self.free.len > 0
+            let index: i64 = self.free.pop()
+            let slot: *Slot<T> = self.slots.get_ptr(index)
+            let generation: i64 = slot.generation
+            self.slots.set(index, Slot<T> { value: value,
+                                            generation: generation,
+                                            live: true })
+            self.live = self.live + 1
+            return Handle<T> { index: index, generation: generation }
+        let index: i64 = self.slots.len
+        self.slots.push(Slot<T> { value: value,
+                                  generation: self.start_generation,
+                                  live: true })
+        self.live = self.live + 1
+        Handle<T> { index: index, generation: self.start_generation }
+
+    # The value `h` names, or None once its slot was freed or reused.
+    pub fn get(self: @Arena<T>, h: Handle<T>) -> Option<@T>
+        if not slot_holds<T>(@self.slots, h.index, h.generation)
+            return None
+        Some(@self.slots[h.index].value)
+
+    # The value `h` names, writable, or None once its slot was freed or reused.
+    pub fn get_mut(self: @&Arena<T>, h: Handle<T>) -> Option<@&T>
+        if not slot_holds<T>(@self.slots, h.index, h.generation)
+            return None
+        Some(@&self.slots[h.index].value)
+
+    # Remove the value `h` names and return it to the caller, who now owns it.
+    # None when the slot was already freed: it holds no value, or its
+    # generation has moved past the handle's.
+    pub fn free(self: @&Arena<T>, h: Handle<T>) -> Option<T>
+        if not slot_holds<T>(@self.slots, h.index, h.generation)
+            return None
+        let slot: *Slot<T> = self.slots.get_ptr(h.index)
+        let value: T = ptr_read<T>(@slot.value)
+        slot.live = false
+        self.live = self.live - 1
+        match next_generation(slot.generation)
+            Some(generation) =>
+                slot.generation = generation
+                self.free.push(h.index)
+            None => pass
+        Some(value)
+
+    # How many slots currently hold a value.
+    pub fn len(self: @Arena<T>) -> i64
+        self.live
+
+    # A cursor over the live values, in slab order.
+    pub fn iter(self: @Arena<T>) -> Iter<T>
+        Iter<T> { slots: @self.slots, at: 0 }
+
+# Free the slab's buffer, and drop each value still in it: a `Vec` frees its
+# elements' memory but not the elements themselves.
+impl<T> Drop for Arena<T>
+    fn drop(self: @&Arena<T>)
+        let base: *Slot<T> = self.slots.as_ptr()
+        let count: i64 = self.slots.len
+        self.slots.len = 0
+        for i in 0..count
+            let slot: *Slot<T> = base + i
+            if slot.live
+                # Binding the read value is what drops it, at this point.
+                let value: T = ptr_read<T>(@slot.value)

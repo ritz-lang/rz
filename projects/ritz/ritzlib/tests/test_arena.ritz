@@ -1,0 +1,178 @@
+# Tests for ritzlib.arena: a typed slab whose handles carry a generation.
+import ritzlib.arena
+import ritzlib.option { Option }
+
+# Drops seen by the Drop tests. Each [[test]] runs in its own process, so the
+# count starts clean every time.
+var g_drops: i64 = 0
+
+struct Tracked
+    id: i64
+
+impl Drop for Tracked
+    fn drop(self: @&Tracked)
+        g_drops = g_drops + 1
+
+[[test]]
+fn test_arena_get_returns_the_allocated_value() -> i32
+    var a: Arena<i64> = Arena.new()
+    let h = a.alloc(42)
+    match a.get(h)
+        Some(v) =>
+            assert *v == 42, "the value alloc stored"
+        None =>
+            assert false, "a live handle resolves"
+    0
+
+[[test]]
+fn test_arena_get_mut_changes_the_allocated_value() -> i32
+    var a: Arena<i64> = Arena.new()
+    let h = a.alloc(1)
+    match a.get_mut(h)
+        Some(v) =>
+            *v = 99
+        None =>
+            assert false, "a live handle is writable"
+    match a.get(h)
+        Some(v) =>
+            assert *v == 99, "the write through get_mut is visible"
+        None =>
+            assert false, "the handle is still live"
+    0
+
+[[test]]
+fn test_arena_free_hands_back_the_value_and_kills_the_handle() -> i32
+    var a: Arena<i64> = Arena.new()
+    let h = a.alloc(7)
+    match a.free(h)
+        Some(v) =>
+            assert v == 7, "free returns the value"
+        None =>
+            assert false, "a live handle frees"
+    assert a.get(h).is_none(), "a freed handle resolves to None"
+    assert a.get_mut(h).is_none(), "a freed handle is not writable"
+    assert a.free(h).is_none(), "freeing twice is None"
+    0
+
+[[test]]
+fn test_arena_len_counts_only_live_entries() -> i32
+    var a: Arena<i64> = Arena.new()
+    assert a.len() == 0, "a new arena is empty"
+    let h1 = a.alloc(1)
+    let h2 = a.alloc(2)
+    assert a.len() == 2, "two live entries"
+    a.free(h1)
+    assert a.len() == 1, "a freed entry is not counted"
+    a.free(h2)
+    assert a.len() == 0, "all freed"
+    0
+
+[[test]]
+fn test_arena_reuses_a_freed_slot_with_a_new_generation() -> i32
+    var a: Arena<i64> = Arena.new()
+    let first = a.alloc(10)
+    a.free(first)
+    let second = a.alloc(20)
+    assert second.index() == first.index(), "the freed slot's index is reused"
+    assert second.generation() == first.generation() + 1, "reuse bumps the generation"
+    assert a.get(first).is_none(), "the old handle never sees the new value"
+    match a.get(second)
+        Some(v) =>
+            assert *v == 20, "the new handle sees its own value"
+        None =>
+            assert false, "the reused handle is live"
+    0
+
+[[test]]
+fn test_arena_iteration_skips_a_freed_entry() -> i32
+    var a: Arena<i64> = Arena.new()
+    a.alloc(1)
+    let h2 = a.alloc(2)
+    a.alloc(3)
+    a.free(h2)
+    var it = a.iter()
+    var sum: i64 = 0
+    var seen: i64 = 0
+    loop
+        match it.next()
+            Some(v) =>
+                sum = sum + *v
+                seen = seen + 1
+            None =>
+                break
+    assert seen == 2, "two live entries are visited"
+    assert sum == 4, "the freed entry is not visited"
+    0
+
+[[test]]
+fn test_next_generation_counts_up_to_the_maximum() -> i32
+    match next_generation(0)
+        Some(g) =>
+            assert g == 1, "one past the start"
+        None =>
+            assert false, "zero has a next generation"
+    match next_generation(GENERATION_MAX - 1)
+        Some(g) =>
+            assert g == GENERATION_MAX, "the last step"
+        None =>
+            assert false, "one below the maximum has a next generation"
+    assert next_generation(GENERATION_MAX).is_none(), "the maximum retires the slot"
+    0
+
+[[test]]
+fn test_arena_retires_a_slot_whose_generations_run_out() -> i32
+    var a: Arena<i64> = Arena.with_generation(GENERATION_MAX - 1)
+    let first = a.alloc(1)
+    assert first.generation() == GENERATION_MAX - 1, "a new slot starts where asked"
+    a.free(first)
+    let second = a.alloc(2)
+    assert second.index() == first.index(), "the slot is reused once more"
+    assert second.generation() == GENERATION_MAX, "at the maximum generation"
+    a.free(second)
+    let third = a.alloc(3)
+    assert third.index() != first.index(), "a retired slot's index is never reused"
+    assert a.get(second).is_none(), "the retired slot is dead for its last handle"
+    match a.get(third)
+        Some(v) =>
+            assert *v == 3, "a fresh slot serves the next allocation"
+        None =>
+            assert false, "the fresh handle is live"
+    0
+
+[[test]]
+fn test_arena_drops_each_live_element_once() -> i32
+    g_drops = 0
+    if true
+        var a: Arena<Tracked> = Arena.new()
+        a.alloc(Tracked { id: 1 })
+        a.alloc(Tracked { id: 2 })
+        a.alloc(Tracked { id: 3 })
+        assert g_drops == 0, "nothing drops while the arena lives"
+    assert g_drops == 3, "one drop per live element at scope end"
+    0
+
+[[test]]
+fn test_arena_does_not_drop_a_freed_element_twice() -> i32
+    g_drops = 0
+    if true
+        var a: Arena<Tracked> = Arena.new()
+        let h = a.alloc(Tracked { id: 1 })
+        a.free(h)
+        assert g_drops == 1, "the value free hands back drops at once"
+    assert g_drops == 1, "the arena does not drop the freed slot again"
+    0
+
+[[test]]
+fn test_arena_churns_a_million_alloc_and_free() -> i32
+    var a: Arena<i64> = Arena.new()
+    for i in 0..1000000
+        let h = a.alloc(i)
+        match a.free(h)
+            Some(v) =>
+                if v != i
+                    return 1
+            None =>
+                return 2
+    if a.len() != 0
+        return 3
+    0

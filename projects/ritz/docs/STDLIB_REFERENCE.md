@@ -33,7 +33,7 @@ Ritzlib is built on three core principles:
 ### Core and hosted
 
 ritzlib has two layers (AGAST #4119). The **core** (`str`, `strview`, `span`,
-`option`, `result`, `cmp`, `gvec`, `string`, `hashmap`, `indexmap`, `memory`,
+`option`, `result`, `cmp`, `gvec`, `arena`, `string`, `hashmap`, `indexmap`, `memory`,
 and `fmt.digits`, `drop` and `hash`, which they use) builds for a freestanding
 target, such as a kernel
 with no syscalls: no core module imports a module outside the core, so
@@ -76,6 +76,7 @@ modules links without sys. A freestanding program defines all three itself.
    - [box](#box) - Heap-allocated single values
 3. [Collections](#collections)
    - [gvec](#gvec) - Generic dynamic array (`Vec<T>`)
+   - [arena](#arena) - Typed slab addressed by generational handles
    - [string](#string) - Owned UTF-8 strings
    - [hashmap](#hashmap) - Hash map for i64 keys
    - [intern](#intern) - Interned strings: `Symbol` and `Interner`
@@ -647,6 +648,52 @@ struct LineBounds
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `v.find_lines(lines)` | `fn(lines: @&Vec<LineBounds>) -> bool` | Append each line's bounds (trailing newline included) to `lines`; `Vec<u8>` only; false if a push fails |
+
+---
+
+### arena
+
+**Module**: `ritzlib.arena`
+
+A slab of values addressed by `Handle<T>`: the way a tree or graph refers to
+its nodes without pointers between them. Freeing a slot bumps its generation,
+so a handle to it resolves to `None` rather than to whatever is stored there
+next. `Handle<T>` is a copy type, and its type parameter ties it to its arena.
+
+```ritz
+import ritzlib.arena { Arena, Handle }
+
+fn main() -> i32
+    var arena: Arena<i64> = Arena.new()
+    let a: Handle<i64> = arena.alloc(2)
+    let b: Handle<i64> = arena.alloc(3)
+    arena.free(a)
+    let c: Handle<i64> = arena.alloc(4)
+    match arena.get(c)
+        Some(v) => (*v - 4) as i32
+        None => 1
+```
+
+**Constructors** (methods on the typed type, so the slot spells `T`):
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `Arena.new()` | `fn<T>() -> Arena<T>` | Empty arena; slots start at generation 0 |
+| `Arena.with_generation(g)` | `fn<T>(generation: i64) -> Arena<T>` | Empty, slots start at `generation` (a test seam for the retirement policy) |
+
+**Methods**:
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `a.alloc(v)` | `fn(v: T) -> Handle<T>` | Store `v`, reusing a freed slot when there is one; returns its handle |
+| `a.get(h)` | `fn(h: Handle<T>) -> Option<@T>` | The value, or `None` once its slot was freed or reused |
+| `a.get_mut(h)` | `fn(h: Handle<T>) -> Option<@&T>` | The value, writable, with the same `None` |
+| `a.free(h)` | `fn(h: Handle<T>) -> Option<T>` | Remove the value and hand ownership back; `None` for a stale handle |
+| `a.len()` | `fn() -> i64` | How many slots hold a value |
+| `a.iter()` | `fn() -> Iter<T>` | Cursor over the live values in slab order; `it.next()` is `Option<@T>` |
+
+A slot that reaches `GENERATION_MAX` is retired: its index is never reused, so
+no handle can outlive the value it named (`next_generation` is that policy).
 
 ---
 
