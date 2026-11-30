@@ -1,0 +1,216 @@
+# ritzlib/fs/temp.ritz - TempDir and TempFile: unpredictable, self-cleaning scratch paths
+#
+# A scratch directory or file that removes itself. TempDir.new() and
+# TempFile.new() build a name with an OS-random suffix under $TMPDIR (else
+# /tmp) and create it exclusively; the value's Drop removes what it made.
+# A symlink inside a TempDir is removed, never followed, so nothing outside
+# the tree is touched.
+#
+#   TempDir.new() / TempDir.new_in(parent, prefix)  -> Result<TempDir, Errno>
+#   TempDir.path() -> StrView        the directory just created
+#   TempDir.keep(self) -> String     take the path and leave the tree in place
+#
+#   TempFile.new() / TempFile.new_in(parent, prefix) -> Result<TempFile, Errno>
+#   TempFile.path() -> StrView       the file just created
+#   TempFile.read / read_exact / read_to_end / write / write_all / write_str /
+#            seek / fsync           the same shapes as ritzlib.fd's Fd methods
+#   TempFile.persist(self, dest)     rename it into place and disarm Drop
+#
+# A name is retried with fresh randomness on EEXIST (TEMP_NAME_RETRIES times)
+# rather than abandoning or overwriting the existing entry. On Linux the
+# directory is 0700 and the file 0600; Harland enforces no permission bits, so
+# there mkdir keeps the kernel's fixed mode.
+#
+# There is no Read/Write/Seek trait in ritzlib: a TempFile exposes the method
+# surface of Fd, whose descriptor it owns and closes on Drop.
+
+import ritzlib.fs { temp_dir, mkdir, unlink, rename, remove_dir_all, path_join }
+import ritzlib.fd { Fd, fd_open, O_CREAT, O_EXCL, O_RDWR }
+import ritzlib.random { getrandom }
+import ritzlib.string { String, string_with_cap }
+import ritzlib.strview { StrView }
+import ritzlib.span { Span }
+import ritzlib.result { Result }
+# Errno is part of this API (every Err), so importers of temp get it too.
+pub import ritzlib.errno
+
+const TEMP_DEFAULT_PREFIX: StrView = "tmp"
+const TEMP_NAME_RETRIES: i32 = 32
+const TEMP_DIR_MODE: i32 = 448      # 0700
+const TEMP_FILE_MODE: i32 = 384     # 0600
+const TEMP_EEXIST: i32 = 17
+const TEMP_SUFFIX_BYTES: i64 = 8
+const TEMP_HEX: StrView = "0123456789abcdef"
+
+# Fill `buf` fully from the OS CSPRNG, repeating a short read.
+fn temp_fill_random(buf: Span<u8>) -> Result<(), Errno>
+    var off: i64 = 0
+    while off < buf.len
+        let chunk: Span<u8> = Span<u8> { ptr: buf.ptr + off, len: buf.len - off }
+        let got: u64 = getrandom(chunk)?
+        if got == 0
+            return Err(Errno.Io)
+        off += got as i64
+    Ok(())
+
+# TEMP_SUFFIX_BYTES of OS randomness as hex digits.
+fn temp_suffix() -> Result<String, Errno>
+    var bytes: [8]u8
+    temp_fill_random(Span<u8> { ptr: @bytes[0], len: TEMP_SUFFIX_BYTES })?
+    var suffix: String = string_with_cap(TEMP_SUFFIX_BYTES * 2)
+    for i in 0..TEMP_SUFFIX_BYTES
+        let b: u8 = bytes[i]
+        let hi: u8 = TEMP_HEX.get((b as i64) / 16)
+        let lo: u8 = TEMP_HEX.get((b as i64) % 16)
+        if not suffix.push(hi) or not suffix.push(lo)
+            return Err(Errno.NoMem)
+    Ok(suffix)
+
+# A fresh "<parent>/<prefix>-<random>" path, with no check that it is free.
+fn temp_candidate(parent: StrView, prefix: StrView) -> Result<String, Errno>
+    let suffix: String = temp_suffix()?
+    var name: String = string_with_cap(prefix.len + 1 + TEMP_SUFFIX_BYTES * 2)
+    if not name.push_str(prefix) or not name.push('-') or not name.push_string(@suffix)
+        return Err(Errno.NoMem)
+    Ok(path_join(parent, name.as_view()))
+
+# ============================================================================
+# TempDir
+# ============================================================================
+
+# A scratch directory whose Drop removes it and everything under it.
+pub struct TempDir
+    path: String
+    armed: bool     # false once keep() has handed the path to the caller
+
+impl TempDir
+    # A new directory under the process's scratch directory.
+    pub fn new() -> Result<TempDir, Errno>
+        let base: StrView = temp_dir()?
+        tempdir_new_in(base, TEMP_DEFAULT_PREFIX)
+
+    # A new directory under `parent`, named `prefix` plus a random suffix.
+    # Err(Exist) after TEMP_NAME_RETRIES collisions; any other errno is the
+    # mkdir failure.
+    pub fn new_in(parent: StrView, prefix: StrView) -> Result<TempDir, Errno>
+        tempdir_new_in(parent, prefix)
+
+    # The directory's absolute path. Borrows the TempDir.
+    pub fn path(self: @TempDir) -> StrView
+        self.path.as_view()
+
+    # Take the path and leave the tree in place; the caller owns the cleanup.
+    # This is for debugging a failed test.
+    pub fn keep(self: TempDir) -> String
+        let kept: String = self.path.clone()
+        self.armed = false
+        kept
+
+impl Drop for TempDir
+    fn drop(self: @&TempDir)
+        if self.armed
+            # Drop cannot report a failure: the owner has already let go, so
+            # what remains of the tree is left where it is.
+            match remove_dir_all(self.path.as_view())
+                Ok(_) => pass
+                Err(_) => pass
+
+fn tempdir_new_in(parent: StrView, prefix: StrView) -> Result<TempDir, Errno>
+    var attempt: i32 = 0
+    while attempt < TEMP_NAME_RETRIES
+        attempt += 1
+        let path: String = temp_candidate(parent, prefix)?
+        match mkdir(path.as_view(), TEMP_DIR_MODE)
+            Ok(_) => return Ok(TempDir { path: path, armed: true })
+            Err(e) =>
+                if e.code() != TEMP_EEXIST
+                    return Err(e)
+    Err(Errno.Exist)
+
+# ============================================================================
+# TempFile
+# ============================================================================
+
+# A scratch file whose Drop closes and removes it, unless persist() moved it
+# into place. It owns its descriptor.
+pub struct TempFile
+    path: String
+    fd: Fd
+    armed: bool     # false once persist() has renamed it into place
+
+impl TempFile
+    # A new file under the process's scratch directory.
+    pub fn new() -> Result<TempFile, Errno>
+        let base: StrView = temp_dir()?
+        tempfile_new_in(base, TEMP_DEFAULT_PREFIX)
+
+    # A new file under `parent`, named `prefix` plus a random suffix.
+    # Err(Exist) after TEMP_NAME_RETRIES collisions; any other errno is the
+    # open(2) failure.
+    pub fn new_in(parent: StrView, prefix: StrView) -> Result<TempFile, Errno>
+        tempfile_new_in(parent, prefix)
+
+    # The file's absolute path. Borrows the TempFile.
+    pub fn path(self: @TempFile) -> StrView
+        self.path.as_view()
+
+    # Read up to buf.len bytes; Ok is the count, 0 at end of file.
+    pub fn read(self: @TempFile, buf: Span<u8>) -> Result<i64, Errno>
+        self.fd.read(buf)
+
+    # Read exactly buf.len bytes, or Err.
+    pub fn read_exact(self: @TempFile, buf: Span<u8>) -> Result<(), Errno>
+        self.fd.read_exact(buf)
+
+    # Append the rest of the file to out; Ok is the bytes read.
+    pub fn read_to_end(self: @TempFile, out: @&String) -> Result<i64, Errno>
+        self.fd.read_to_end(out)
+
+    # Write up to data.len bytes; Ok is the count.
+    pub fn write(self: @TempFile, data: Span<u8>) -> Result<i64, Errno>
+        self.fd.write(data)
+
+    # Write all of data, or Err.
+    pub fn write_all(self: @TempFile, data: Span<u8>) -> Result<(), Errno>
+        self.fd.write_all(data)
+
+    # Write all of s, or Err.
+    pub fn write_str(self: @TempFile, s: StrView) -> Result<(), Errno>
+        self.fd.write_str(s)
+
+    # Move the read/write position; whence is SEEK_SET, SEEK_CUR or SEEK_END
+    # from ritzlib.fd. Ok is the new absolute position.
+    pub fn seek(self: @TempFile, offset: i64, whence: i32) -> Result<i64, Errno>
+        self.fd.seek(offset, whence)
+
+    # Flush the file's bytes to stable storage.
+    pub fn fsync(self: @TempFile) -> Result<(), Errno>
+        self.fd.fsync()
+
+    # Rename the file to `dest`, replacing it, and disarm Drop. On Err the
+    # TempFile still owns the file and its Drop removes it.
+    pub fn persist(self: TempFile, dest: StrView) -> Result<(), Errno>
+        rename(self.path.as_view(), dest)?
+        self.armed = false
+        Ok(())
+
+impl Drop for TempFile
+    fn drop(self: @&TempFile)
+        self.fd.close()
+        if self.armed
+            # As TempDir's Drop: an owner that is already gone cannot be told.
+            match unlink(self.path.as_view())
+                Ok(_) => pass
+                Err(_) => pass
+
+fn tempfile_new_in(parent: StrView, prefix: StrView) -> Result<TempFile, Errno>
+    var attempt: i32 = 0
+    while attempt < TEMP_NAME_RETRIES
+        attempt += 1
+        let path: String = temp_candidate(parent, prefix)?
+        match fd_open(path.as_view(), O_CREAT | O_EXCL | O_RDWR, TEMP_FILE_MODE)
+            Ok(f) => return Ok(TempFile { path: path, fd: f, armed: true })
+            Err(e) =>
+                if e.code() != TEMP_EEXIST
+                    return Err(e)
+    Err(Errno.Exist)
