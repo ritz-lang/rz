@@ -61,7 +61,7 @@ def operand(arg):
 def add(op, arg, base, status, result):
     result = str(result)
     if "\t" in result or "\n" in result:
-        sys.exit(f"gen_builtin_goldens: {op} {arg!r} gives a result with a tab or newline")
+        sys.exit(f"gen_builtin_goldens: {op} {arg!r} gives a tab or newline")
     rows.append("\t".join([op, escape(arg), str(base), status, result]))
 
 
@@ -86,16 +86,18 @@ def main():
     call("int", [
         "0", "1", "42", "-17", "+5", "  7  ", "-0", "010", "1_000", "1__0",
         "_1", "1_", "0x1f", "0X1F", "0o17", "0b101", "-0x10", "z", "1.5", "",
-        "  ", "99999999999999999999", "@7", "%2.7", "%-2.7", "%1e20", "%nan",
-        "%inf",
+        "  ", "+-5", "--5", "- 5", "99999999999999999999", "@7", "%2.7",
+        "%-2.7", "%1e20", "%nan", "%inf",
     ])
 
-    # int(text, base): each radix, the base bounds, prefixes under base 0 and
-    # a non-string operand.
+    # int(text, base): each radix, the base bounds, prefixes and underscores
+    # under base 0, and a non-string operand.
     for text, base in [
         ("101", 2), ("1f", 16), ("z", 36), ("Z", 36), ("2", 2), ("10", 3),
         ("777", 8), ("10", 1), ("10", 37), ("0x1f", 0), ("0x1f", 16),
-        ("0b11", 0), ("-0o17", 0), ("010", 0), ("0", 0), ("1_0", 0), ("@3", 2),
+        ("0b11", 0), ("-0o17", 0), ("010", 0), ("00", 0), ("0", 0), ("1_0", 0),
+        ("0x_1f", 0), ("0x__1f", 0), ("0x1_f", 0), ("0x_", 0), ("-_1", 0),
+        ("@3", 2),
     ]:
         outcome("int_base", text, base,
                 lambda text=text, base=base: int(operand(text), base))
@@ -108,8 +110,13 @@ def main():
     ])
 
     # str(x) and repr(x): text quoting and escapes, ints and floats.
-    texts = ["", "a", "a'b", 'a"b', "a'b\"c", "a\\b", "tab\ttab", "line\nbreak", "héllo"]
-    numbers = ["@0", "@-5", "%2.5", "%1e16", "%1e-5", "%-0.0", "%nan", "%inf", "%0.1"]
+    texts = [
+        "", "a", "a'b", 'a"b', "a'b\"c", "a\\b", "tab\ttab", "line\nbreak",
+        "héllo",
+    ]
+    numbers = [
+        "@0", "@-5", "%2.5", "%1e16", "%1e-5", "%-0.0", "%nan", "%inf", "%0.1",
+    ]
     call("str", texts + numbers)
     call("repr", texts + numbers)
 
