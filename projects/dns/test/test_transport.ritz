@@ -1,0 +1,260 @@
+# test/test_transport.ritz - reply matching and the retry loop
+#
+# A FakeTransport stands in for the socket: it returns a canned datagram,
+# times out, or fails with a bad address, which lets the resolver's rules be
+# tested without a network.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.strview { StrView }
+import lib.build { build_query }
+import lib.resolve { ResolveError, resolve }
+import lib.transport {
+    DnsTransport, Reply, TransportError, reply_matches,
+}
+import lib.types
+import test.support.fixture { ANSWER_FLAGS, FIXTURE_A, simple_response }
+
+const QUERY_ID: u16 = 0x1234
+const OTHER_PORT: u16 = 9999
+
+# How a FakeTransport answers.
+enum FakeMode
+    HasReply
+    TimedOut
+    Bad
+
+# A transport that returns `reply` from `from`, or fails as `mode` says, and
+# counts how many times it was asked.
+struct FakeTransport
+    mode: FakeMode
+    reply: Vec<u8>
+    from: SocketAddr
+    calls: i64
+
+impl DnsTransport for FakeTransport
+    fn exchange(
+        self: @&FakeTransport, query: Span<u8>,
+        server: @SocketAddr, deadline: i64) -> Result<Reply, TransportError>
+        self.calls += 1
+        match self.mode
+            HasReply =>
+                Ok(Reply { bytes: self.reply.clone(), from: self.from })
+            TimedOut =>
+                Err(TransportError.TimedOut)
+            Bad =>
+                Err(TransportError.BadAddress)
+
+# 127.0.0.1:`port`.
+fn loopback(port: u16) -> SocketAddr
+    SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets([127, 0, 0, 1])), port)
+
+# The query this file tests with, or an empty Vec on the impossible error.
+fn test_query() -> Vec<u8>
+    match build_query(QUERY_ID, "example.com", RecordType.A)
+        Ok(q) => q
+        Err(_) => vec_new<u8>()
+
+# The fixture's answer for "example.com A".
+fn a_response(id: u16, name: StrView, qtype: u16, qclass: u16) -> Vec<u8>
+    simple_response(id, ANSWER_FLAGS, name, qtype, qclass, TYPE_A, @FIXTURE_A)
+
+# True when `reply` answers `query`, both borrowed from their Vecs.
+fn matches(query: @Vec<u8>, reply: @Vec<u8>, from: @SocketAddr, to: @SocketAddr) -> bool
+    reply_matches(span_from_vec<u8>(query), span_from_vec<u8>(reply), from, to)
+
+fn is_no_reply(e: ResolveError) -> bool
+    match e
+        ResolveError.NoReply => true
+        _ => false
+
+fn is_bad_address(e: ResolveError) -> bool
+    match e
+        ResolveError.Transport(_) => true
+        _ => false
+
+# ============================================================================
+# reply_matches
+# ============================================================================
+
+[[test]]
+fn test_reply_matches_accepts_the_answer_to_the_query() -> i32
+    let query: Vec<u8> = test_query()
+    let reply: Vec<u8> = a_response(QUERY_ID, "example.com", TYPE_A, CLASS_IN)
+    let server: SocketAddr = loopback(53)
+    assert matches(@query, @reply, @server, @server), "the answer"
+    0
+
+[[test]]
+fn test_reply_matches_rejects_a_wrong_id() -> i32
+    let query: Vec<u8> = test_query()
+    let reply: Vec<u8> = a_response(QUERY_ID + 1, "example.com", TYPE_A, CLASS_IN)
+    let server: SocketAddr = loopback(53)
+    assert not matches(@query, @reply, @server, @server), "another ID"
+    0
+
+[[test]]
+fn test_reply_matches_rejects_another_source() -> i32
+    let query: Vec<u8> = test_query()
+    let reply: Vec<u8> = a_response(QUERY_ID, "example.com", TYPE_A, CLASS_IN)
+    let server: SocketAddr = loopback(53)
+    let other: SocketAddr = loopback(OTHER_PORT)
+    assert not matches(@query, @reply, @other, @server), "another port"
+    0
+
+[[test]]
+fn test_reply_matches_rejects_another_question_name() -> i32
+    let query: Vec<u8> = test_query()
+    let reply: Vec<u8> = a_response(QUERY_ID, "other.com", TYPE_A, CLASS_IN)
+    let server: SocketAddr = loopback(53)
+    assert not matches(@query, @reply, @server, @server), "another name"
+    0
+
+[[test]]
+fn test_reply_matches_rejects_a_packet_that_is_not_a_response() -> i32
+    let query: Vec<u8> = test_query()
+    let reply: Vec<u8> = simple_response(
+        QUERY_ID, FLAG_RECURSION_DESIRED, "example.com", TYPE_A, CLASS_IN,
+        TYPE_A, @FIXTURE_A)
+    let server: SocketAddr = loopback(53)
+    assert not matches(@query, @reply, @server, @server), "QR is clear"
+    0
+
+[[test]]
+fn test_reply_matches_compares_the_name_case_insensitively() -> i32
+    let query: Vec<u8> = test_query()
+    let reply: Vec<u8> = a_response(QUERY_ID, "EXAMPLE.COM", TYPE_A, CLASS_IN)
+    let server: SocketAddr = loopback(53)
+    assert matches(@query, @reply, @server, @server), "DNS names fold case"
+    0
+
+[[test]]
+fn test_reply_matches_rejects_another_type_or_class() -> i32
+    let query: Vec<u8> = test_query()
+    let server: SocketAddr = loopback(53)
+    let wrong_type: Vec<u8> = a_response(QUERY_ID, "example.com", TYPE_AAAA, CLASS_IN)
+    assert not matches(@query, @wrong_type, @server, @server), "another type"
+    let wrong_class: Vec<u8> = a_response(QUERY_ID, "example.com", TYPE_A, CLASS_CH)
+    assert not matches(@query, @wrong_class, @server, @server), "another class"
+    0
+
+[[test]]
+fn test_reply_matches_rejects_garbage() -> i32
+    let server: SocketAddr = loopback(53)
+    let query: Vec<u8> = test_query()
+    var short: Vec<u8> = vec_new<u8>()
+    short.push(0x12)
+    short.push(0x34)
+    assert not matches(@query, @short, @server, @server), "no header"
+    let reply: Vec<u8> = a_response(QUERY_ID, "example.com", TYPE_A, CLASS_IN)
+    let empty_query: Vec<u8> = vec_new<u8>()
+    assert not matches(@empty_query, @reply, @server, @server), "no query"
+    0
+
+# ============================================================================
+# resolve
+# ============================================================================
+
+[[test]]
+fn test_resolve_returns_the_parsed_answer_once() -> i32
+    let query: Vec<u8> = test_query()
+    let reply: Vec<u8> = a_response(QUERY_ID, "example.com", TYPE_A, CLASS_IN)
+    let expected: i64 = reply.len
+    let server: SocketAddr = loopback(53)
+    var transport = FakeTransport {
+        mode: FakeMode.HasReply,
+        reply: reply,
+        from: server,
+        calls: 0,
+    }
+    match resolve(@&transport, span_from_vec<u8>(@query), @server, 1000, 3)
+        Ok(answer) =>
+            assert transport.calls == 1, "one exchange when it answers"
+            assert answer.rcvd_bytes() == expected, "the reply size"
+            let elapsed: i64 = answer.query_time_ms()
+            assert elapsed >= 0, "the elapsed time"
+            assert answer.message().answers.len == 1, "one answer"
+            assert answer.server().port() == 53, "the server"
+        Err(_) =>
+            assert false, "the reply resolves"
+    0
+
+[[test]]
+fn test_errors_describe_themselves() -> i32
+    let timeout: TransportError = TransportError.TimedOut
+    assert timeout.describe().eq("timed out"), "timeout"
+    let refused: TransportError = TransportError.Refused
+    assert refused.describe().eq("connection refused"), "refused"
+    let bad: TransportError = TransportError.BadAddress
+    assert bad.describe().eq("unsupported server address"), "bad address"
+    let io: TransportError = TransportError.Io(Errno.Inval)
+    let io_text: i64 = io.describe().len()
+    assert io_text > 0, "the errno text"
+    let no_reply: ResolveError = ResolveError.NoReply
+    assert no_reply.describe().eq("no reply from the server"), "no reply"
+    let parse: ResolveError = ResolveError.Parse(DnsError.Truncated)
+    assert parse.describe().eq("truncated message"), "parse"
+    let transport: ResolveError = ResolveError.Transport(TransportError.TimedOut)
+    assert transport.describe().eq("timed out"), "transport"
+    0
+
+[[test]]
+fn test_resolve_retries_a_timeout_and_then_gives_up() -> i32
+    let query: Vec<u8> = test_query()
+    let server: SocketAddr = loopback(53)
+    var transport = FakeTransport {
+        mode: FakeMode.TimedOut,
+        reply: vec_new<u8>(),
+        from: server,
+        calls: 0,
+    }
+    match resolve(@&transport, span_from_vec<u8>(@query), @server, 10, 3)
+        Ok(_) =>
+            assert false, "no reply is no answer"
+        Err(e) =>
+            assert is_no_reply(e), "NoReply"
+            assert transport.calls == 3, "three attempts"
+    0
+
+[[test]]
+fn test_resolve_turns_a_bad_address_into_an_error_at_once() -> i32
+    let query: Vec<u8> = test_query()
+    let server: SocketAddr = loopback(53)
+    var transport = FakeTransport {
+        mode: FakeMode.Bad,
+        reply: vec_new<u8>(),
+        from: server,
+        calls: 0,
+    }
+    match resolve(@&transport, span_from_vec<u8>(@query), @server, 10, 3)
+        Ok(_) =>
+            assert false, "a bad address is an error"
+        Err(e) =>
+            assert is_bad_address(e), "Transport(BadAddress)"
+            assert transport.calls == 1, "an unusable address is not retried"
+    0
+
+[[test]]
+fn test_resolve_reports_a_truncated_answer_without_retrying() -> i32
+    let query: Vec<u8> = test_query()
+    let server: SocketAddr = loopback(53)
+    let truncated_flags: u16 = ANSWER_FLAGS | FLAG_TRUNCATED
+    let reply: Vec<u8> = simple_response(
+        QUERY_ID, truncated_flags, "example.com", TYPE_A, CLASS_IN,
+        TYPE_A, @FIXTURE_A)
+    var transport = FakeTransport {
+        mode: FakeMode.HasReply,
+        reply: reply,
+        from: server,
+        calls: 0,
+    }
+    match resolve(@&transport, span_from_vec<u8>(@query), @server, 1000, 3)
+        Ok(answer) =>
+            assert answer.message().header.truncated, "TC survives"
+            assert transport.calls == 1, "TC is not retried"
+        Err(_) =>
+            assert false, "a truncated answer still parses"
+    0

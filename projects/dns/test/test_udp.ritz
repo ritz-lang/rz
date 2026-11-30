@@ -1,0 +1,162 @@
+# test/test_udp.ritz - UdpTransport over a real loopback socket
+#
+# A forked child runs the fixture server, so the parent's exchange can send
+# and wait while the answer is produced.  The globals are copied by fork;
+# the child reaches them through the fixture's methods.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { SocketAddr }
+import ritzlib.process { Process, spawn_fn }
+import ritzlib.span { span_from_vec }
+import ritzlib.timer { now_nanos }
+import ritzlib.time { sleep_ms }
+import lib.build { build_query }
+import lib.transport { TransportError }
+import lib.types
+import lib.wire { parse_message }
+import lib.udp { UdpTransport, random_query_id }
+import test.support.fixture {
+    ANSWER_FLAGS, FIXTURE_A, Server, bind_loopback, echo_response,
+}
+
+const QUERY_ID: u16 = 0x1234
+const DEADLINE_MS: i64 = 2000
+
+var g_server: Server
+var g_attacker: Server
+
+# The query this file sends.
+fn test_query() -> Vec<u8>
+    match build_query(QUERY_ID, "example.com", RecordType.A)
+        Ok(q) => q
+        Err(_) => vec_new<u8>()
+
+# Child body: answer one query with the fixture's A record.
+fn serve_echo_child() -> i32
+    g_server.serve_echo_once(ANSWER_FLAGS, TYPE_A, @FIXTURE_A)
+
+# Child body: send a valid-looking reply from the attacker's port first, then
+# the real one from the server's port.
+fn serve_forged_then_real_child() -> i32
+    var buf: Vec<u8> = vec_new<u8>()
+    let from: SocketAddr = match g_server.receive(@&buf)
+        Some(a) => a
+        None => return 1
+    let reply: Vec<u8> = echo_response(span_from_vec<u8>(@buf), ANSWER_FLAGS, TYPE_A, @FIXTURE_A)
+    if reply.len == 0
+        return 2
+    if not g_attacker.send_to(span_from_vec<u8>(@reply), @from)
+        return 3
+    sleep_ms(50)
+    if not g_server.send_to(span_from_vec<u8>(@reply), @from)
+        return 4
+    0
+
+# Whether `p` exited 0.
+fn child_ok(p: @&Process) -> bool
+    match p.wait()
+        Ok(st) => st.exit_code == 0
+        Err(_) => false
+
+[[test]]
+fn test_udp_transport_returns_the_matching_reply() -> i32
+    match bind_loopback()
+        Some(s) => g_server = s
+        None =>
+            assert false, "bind a fixture server"
+            return 1
+    let server: SocketAddr = g_server.address()
+    var child: Process = match spawn_fn(serve_echo_child)
+        Ok(p) => p
+        Err(_) =>
+            assert false, "fork the fixture"
+            return 2
+    var transport: UdpTransport = UdpTransport.new()
+    let query: Vec<u8> = test_query()
+    let deadline: i64 = now_nanos() + DEADLINE_MS * 1000 * 1000
+    match transport.exchange(span_from_vec<u8>(@query), @server, deadline)
+        Ok(reply) =>
+            match parse_message(reply.view())
+                Ok(msg) =>
+                    assert msg.header.id == QUERY_ID, "the ID"
+                    assert msg.answers.len == 1, "one answer"
+                Err(_) =>
+                    assert false, "the reply parses"
+            assert reply.from().port() == server.port(), "from the server"
+        Err(_) =>
+            assert false, "the exchange answers"
+    assert child_ok(@&child), "the fixture served"
+    g_server.close()
+    0
+
+[[test]]
+fn test_udp_transport_drops_a_reply_from_another_port() -> i32
+    match bind_loopback()
+        Some(s) => g_server = s
+        None =>
+            assert false, "bind the server"
+            return 1
+    match bind_loopback()
+        Some(s) => g_attacker = s
+        None =>
+            assert false, "bind the attacker"
+            g_server.close()
+            return 2
+    let server: SocketAddr = g_server.address()
+    var child: Process = match spawn_fn(serve_forged_then_real_child)
+        Ok(p) => p
+        Err(_) =>
+            assert false, "fork the fixture"
+            return 3
+    var transport: UdpTransport = UdpTransport.new()
+    let query: Vec<u8> = test_query()
+    let deadline: i64 = now_nanos() + DEADLINE_MS * 1000 * 1000
+    match transport.exchange(span_from_vec<u8>(@query), @server, deadline)
+        Ok(reply) =>
+            assert reply.from().port() == server.port(), "the forged reply was dropped"
+            assert reply.from().port() != g_attacker.address().port(), "not the attacker"
+        Err(_) =>
+            assert false, "the real reply is accepted after the forged one"
+    assert child_ok(@&child), "the fixture served"
+    g_attacker.close()
+    g_server.close()
+    0
+
+[[test]]
+fn test_udp_transport_times_out_when_nothing_answers() -> i32
+    match bind_loopback()
+        Some(s) => g_server = s
+        None =>
+            assert false, "bind a silent server"
+            return 1
+    let server: SocketAddr = g_server.address()
+    var transport: UdpTransport = UdpTransport.new()
+    let query: Vec<u8> = test_query()
+    let deadline: i64 = now_nanos() + 100 * 1000 * 1000
+    match transport.exchange(span_from_vec<u8>(@query), @server, deadline)
+        Ok(_) =>
+            assert false, "nothing answers"
+        Err(e) =>
+            let timed_out: bool = match e
+                TransportError.TimedOut => true
+                _ => false
+            assert timed_out, "TimedOut"
+    g_server.close()
+    0
+
+[[test]]
+fn test_random_query_id_comes_from_the_os() -> i32
+    var first: u16 = 0
+    var differ: bool = false
+    for i in 0..8
+        let id: u16 = match random_query_id()
+            Ok(v) => v
+            Err(_) =>
+                assert false, "getrandom supplies an ID"
+                return 1
+        if i == 0
+            first = id
+        else if id != first
+            differ = true
+    assert differ, "eight IDs are not all the same"
+    0

@@ -1,7 +1,7 @@
 # dns
 
-DNS wire codec for Ritz: RFC 1035 messages, names with compression, and
-RFC 3597 unknown types.
+DNS wire codec for Ritz (RFC 1035, RFC 3597) and `dig`, a compatible lookup
+tool for Linux.
 
 **Part of the [Ritz Ecosystem](../ritz/docs/ECOSYSTEM.md).** The Harland
 resolver that uses it is designed in
@@ -9,13 +9,40 @@ resolver that uses it is designed in
 
 ## Overview
 
-`projects/dns` is pure Ritz with no I/O. It imports only the ritzlib core, so a
-kernel or a userspace service can use it. A parsed message owns an arena; names
-and raw rdata are bounds into it, and a failed parse frees everything it built.
+The codec half has no I/O: it imports only the ritzlib core, so a kernel or a
+userspace service can use it. A parsed message owns an arena; names and raw
+rdata are bounds into it, and a failed parse frees everything it built.
 
-- `lib/types.ritz`: the message tree, per-type rdata, and `DnsError`.
+- `lib/types.ritz`: the message tree, per-type rdata, `DnsError`, and
+  presentation type/class names.
 - `lib/wire.ritz`: `parse_message`, `encode_message`, and `build_query`.
 - `lib/text.ritz`: RFC 1035 presentation text and RFC 3597 generic rdata.
+- `lib/reverse.ritz`: the `in-addr.arpa` / `ip6.arpa` name for `dig -x`.
+
+The lookup half is Linux userspace, over ritzlib's UDP socket:
+
+- `lib/transport.ritz`: the `DnsTransport` trait (carry a query to a server,
+  return the first matching reply), `Reply`, and `reply_matches`, which drops
+  a datagram whose source address/port, ID or question does not match.
+- `lib/udp.ritz`: `UdpTransport`, one exchange per socket, with the query ID
+  from `getrandom(2)`.
+- `lib/resolve.ritz`: retries with a per-attempt deadline and no TCP retry on
+  a truncated (TC) answer.
+- `lib/config.ritz`: the default server, the first `nameserver` in
+  `/etc/resolv.conf`.
+- `lib/output.ritz`: dig's header and QUESTION/ANSWER/AUTHORITY/ADDITIONAL
+  sections, `;; Query time`, `;; SERVER`, and `+short`.
+
+`src/dig/main.ritz` is the `dig` binary:
+
+```bash
+dig [@server] [-p port] [-x addr] [+short] [+norecurse] [+timeout=N] [+tries=N] name [type] [class]
+```
+
+It exits 0 when a reply arrived (any RCODE), 9 when there was no reply or the
+answer was truncated, and 10 for an internal error — dig's codes. Servers are
+IPv4 addresses: ritzlib's UDP socket is `AF_INET` (an IPv6 `@server` or
+nameserver is reported as an internal error).
 
 Supported rdata: A, AAAA, NS, CNAME, PTR, MX, TXT, SOA, SRV, and OPT (EDNS0).
 Any other type is kept as bytes and printed as `\# <len> <hex>`.
@@ -48,7 +75,11 @@ labels, and a chain is capped at 127 pointer hops. Malformed input is a
 ./rz test dns
 ```
 
-The suite covers every decoded type, round trips, golden responses
+The codec suite covers every decoded type, round trips, golden responses
 (including a compressed CNAME chain and an NXDOMAIN with SOA authority),
 malformed input (truncations, bad pointers, length overruns) and a deterministic
-random-bytes run.
+random-bytes run. The lookup suite drives `UdpTransport` against a forked
+fixture server on 127.0.0.1, tests reply matching (wrong ID, source or
+question), the retry and truncation rules, the command line, the dig report,
+and compares our QUESTION and ANSWER sections with the system `dig` (skipped
+with a reason when `dig` is not installed).
