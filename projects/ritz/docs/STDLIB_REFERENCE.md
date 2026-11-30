@@ -78,6 +78,7 @@ modules links without sys. A freestanding program defines all three itself.
    - [string](#string) - Owned UTF-8 strings
    - [hashmap](#hashmap) - Hash map for i64 keys
    - [sort](#sort) - Stable in-place sort of a `Vec<T: Ord>`
+   - [heap](#heap) - Binary heap priority queue (`BinaryHeap<T: Ord>`)
    - [span](#span) - Non-owning memory views
 4. [String Utilities](#string-utilities)
    - [strview](#strview) - Borrowed string views (`StrView`)
@@ -920,6 +921,92 @@ fn test_sort_example() -> i32
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `sort<T: Ord>` | `fn(v: @&Vec<T>)` | Stable ascending sort in place |
+
+---
+
+### heap
+
+**Module**: `ritzlib.heap`
+
+`BinaryHeap<T: Ord>` is a priority queue on a `Vec<T>`: a **max-heap**, so
+`pop` returns the greatest element by `T`'s `compare` (`ritzlib.cmp`'s `Ord`)
+and `peek` lends it. `push` and `pop` cost O(log n); `heap_from_vec` orders an
+existing `Vec` in O(n) by heapifying. The heap owns its elements and releases
+them when it drops, unlike a bare `Vec<T>`, which frees only its buffer.
+
+Ordering is total but **not stable**: elements that compare `Equal` come out
+in no promised order. Break a tie by pairing the key with a sequence number,
+as git's commit queue does (and Deckard will): a heap of `Task` below pops the
+newest commit first among equal priorities.
+
+A **min-heap** is a heap of `Reverse<T>`: `push(reverse_new(x))`, and a popped
+`Reverse` gives `x` back with `into_inner()`.
+
+```ritz
+import ritzlib.cmp
+import ritzlib.gvec
+import ritzlib.heap { BinaryHeap, heap_new, heap_from_vec, Reverse, reverse_new }
+
+struct Task
+    priority: i64
+    seq: i64            # rises as tasks arrive: the newest wins a tie
+
+impl Ord for Task
+    fn compare(self: @Task, other: @Task) -> Ordering
+        let by_priority: Ordering = cmp_i64(self.priority, other.priority)
+        if by_priority.is_ne()
+            return by_priority
+        cmp_i64(self.seq, other.seq)
+
+[[test]]
+fn test_heap_example() -> i32
+    var urgent: BinaryHeap<Task> = heap_new<Task>()
+    urgent.push(Task { priority: 1, seq: 0 })
+    urgent.push(Task { priority: 9, seq: 1 })
+    match urgent.peek()
+        Some(top) =>
+            assert top.priority == 9, "the highest priority is the root"
+        None =>
+            assert false, "the heap has a task"
+    match urgent.pop()
+        Some(task) =>
+            assert task.priority == 9
+        None =>
+            assert false, "the heap pops"
+
+    var smallest: BinaryHeap<Reverse<i64>> = heap_new<Reverse<i64>>()
+    smallest.push(reverse_new<i64>(5))
+    smallest.push(reverse_new<i64>(2))
+    match smallest.pop()
+        Some(r) =>
+            assert r.into_inner() == 2
+        None =>
+            assert false, "the min-heap pops"
+
+    var ns: Vec<i64> = vec_new<i64>()
+    ns.push(3)
+    ns.push(1)
+    let ordered: BinaryHeap<i64> = heap_from_vec<i64>(ns)
+    let sorted: Vec<i64> = ordered.into_sorted_vec()
+    assert sorted.get(0) == 1 and sorted.get(1) == 3
+    0
+```
+
+| Item | Signature | Description |
+|------|-----------|-------------|
+| `BinaryHeap<T: Ord>` | `struct` on `Vec<T>` | A max-heap priority queue, owning `T` |
+| `heap_new<T>` | `fn() -> BinaryHeap<T>` | An empty heap |
+| `heap_from_vec<T: Ord>` | `fn(items: Vec<T>) -> BinaryHeap<T>` | Take the Vec and heapify, O(n) |
+| `h.len()` | `fn() -> i64` | Element count |
+| `h.is_empty()` | `fn() -> bool` | True when no element is held |
+| `h.peek()` | `fn() -> Option<@T>` | The greatest element, borrowed; `None` when empty |
+| `h.push(item)` | `fn(item: T) -> bool` | Add, O(log n); false only when allocation fails |
+| `h.pop()` | `fn() -> Option<T>` | Remove and return the greatest; `None` when empty |
+| `h.into_sorted_vec()` | `fn() -> Vec<T>` | Consume the heap; every element ascending, O(n log n) |
+| `Reverse<T>` | `struct` | A value ordered the other way round: a min-heap |
+| `reverse_new<T>` | `fn(value: T) -> Reverse<T>` | Wrap a value with reversed order |
+| `r.inner()` | `fn() -> @T` | Borrow the wrapped value |
+| `r.into_inner()` | `fn() -> T` | The wrapped value, by value; consumes the `Reverse` |
 
 ---
 
