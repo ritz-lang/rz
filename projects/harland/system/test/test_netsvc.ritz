@@ -158,6 +158,15 @@ fn opt4(code: u8, v: u32)
     be32_put(m, g_at + 2, v)
     g_at += 6
 
+# Option `code` from an address list, as options 6 and 42 spell it.
+fn opt_addrs(code: u8, addrs: [u32], count: i64)
+    let m: [u8] = @g_msg
+    m[g_at] = code
+    m[g_at + 1] = (count * 4) as u8
+    for i in 0..count
+        be32_put(m, g_at + 2 + i * 4, addrs[i])
+    g_at += 2 + count * 4
+
 fn reply_end() -> [u8]
     let m: [u8] = @g_msg
     m[g_at] = 255
@@ -172,6 +181,21 @@ fn drv_dhcp(kind: u8, lease: u32) -> bool
         opt4(1, NETMASK)
         opt4(3, SERVER_IP)
         opt4(6, DNS_IP)
+    let payload = reply_end()
+    let f: [u8] = @g_frame
+    match udp_frame_write(f, server_link(), [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], SERVER_IP, IPV4_BROADCAST, 67, 68, payload)
+        Ok(len) => drv_publish(f[0..len])
+        Err(_) => false
+
+# An ACK that also names `server` in option 42 (the NTP server).
+fn drv_dhcp_ntp(lease: u32, server: u32) -> bool
+    reply_begin(5, g_svc.dhcp.xid)
+    opt4(54, SERVER_IP)
+    opt4(51, lease)
+    opt4(1, NETMASK)
+    opt4(3, SERVER_IP)
+    let one: [1]u32 = [server]
+    opt_addrs(42, @one, 1)
     let payload = reply_end()
     let f: [u8] = @g_frame
     match udp_frame_write(f, server_link(), [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], SERVER_IP, IPV4_BROADCAST, 67, 68, payload)
@@ -253,6 +277,187 @@ fn sample() -> AddrSample
 
 fn bytes_are(b: [4]u8, ip: u32) -> bool
     b[0] == (ip >> 24) as u8 and b[1] == ((ip >> 16) & 0xFF) as u8 and b[2] == ((ip >> 8) & 0xFF) as u8 and b[3] == (ip & 0xFF) as u8
+
+# ---------------------------------------------------------------------------
+# The wall clock
+
+# 2026-01-01T00:00:00Z in Unix seconds, NTP seconds, and nanoseconds.
+const WALL_2026: u64 = 1767225600
+const NTP_2026: u64 = WALL_2026 + 2208988800
+const NS_PER_SEC: u64 = 1000000000
+
+# The SNTP request's payload offset in a frame (Ethernet, IPv4, UDP).
+const SNTP_PAYLOAD_AT: i64 = PAYLOAD_AT
+
+# g_got is the SNTP client's request: 49151 -> 123, mode 3, VN 4.
+fn got_is_sntp_request() -> bool
+    let g = got()
+    if be16_get(g, 12) != 0x0800 or g[14 + 9] != 17
+        return false
+    if be16_get(g, UDP_AT) != 49151 or be16_get(g, UDP_AT + 2) != 123
+        return false
+    g[SNTP_PAYLOAD_AT] == 0x23
+
+fn got_sntp_transmit() -> u64
+    let g = got()
+    ((be32_get(g, SNTP_PAYLOAD_AT + 40) as u64) << 32) | (be32_get(g, SNTP_PAYLOAD_AT + 44) as u64)
+
+fn put_stamp(m: [u8], at: i64, v: u64)
+    be32_put(m, at, (v >> 32) as u32)
+    be32_put(m, at + 4, (v & 0xFFFFFFFF) as u32)
+
+# A server reply (UDP 123 -> 49151) echoing `originate` and carrying the
+# server's `stamp` in its receive and transmit timestamps.
+fn drv_sntp(originate: u64, stamp: u64) -> bool
+    let m: [u8] = @g_msg
+    for i in 0..48
+        m[i] = 0
+    m[0] = 0x24                      # LI 0, VN 4, mode 4
+    m[1] = 2                         # stratum
+    put_stamp(m, 24, originate)
+    put_stamp(m, 32, stamp)
+    put_stamp(m, 40, stamp)
+    let f: [u8] = @g_frame
+    match udp_frame_write(f, server_link(), our_mac(), SERVER_IP, OUR_IP, 123, 49151, m[0..48])
+        Ok(len) => drv_publish(f[0..len])
+        Err(_) => false
+
+[[test]]
+fn test_lease_option_42_arms_one_query_to_that_server() -> i32
+    let svc = fresh()
+    svc.ready(link_info(1))
+    svc.set_link(link_info(1), 0)
+    drv_take_all()
+    drv_dhcp(2, 3600)
+    svc.service(1)
+    drv_take_all()
+    if not drv_dhcp_ntp(3600, SERVER_IP)
+        return 1
+    svc.set_now(0, None)
+    svc.service(2)
+    # The query waits for ARP: the pass sent the request for the server.
+    if drv_take() == 0
+        return 2
+    drv_arp(2, our_mac(), SERVER_IP, server_mac(), OUR_IP)
+    svc.service(3)
+    if drv_take() == 0 or not got_is_sntp_request()
+        return 3
+    if be32_get(got(), 14 + 16) != SERVER_IP
+        return 4
+    if got_sntp_transmit() == 0
+        return 5
+    # The next query is a poll interval after the reply, not this pass.
+    if drv_take() != 0
+        return 6
+    0
+
+# Put `svc` in Bound with option 42 naming SERVER_IP, then resolve the
+# server's MAC and send the first query. Returns whether that worked.
+fn sntp_ready(svc: @&NetSvc<LoopNic>, wall: Option<u64>) -> bool
+    svc.ready(link_info(1))
+    svc.set_link(link_info(1), 0)
+    drv_take_all()
+    drv_dhcp(2, 3600)
+    svc.service(1)
+    drv_take_all()
+    if not drv_dhcp_ntp(3600, SERVER_IP)
+        return false
+    svc.set_now(0, wall)
+    svc.service(2)
+    drv_take()                       # the ARP request
+    drv_arp(2, our_mac(), SERVER_IP, server_mac(), OUR_IP)
+    svc.service(3)
+    drv_take() > 0 and got_is_sntp_request()
+
+[[test]]
+fn test_a_configured_server_is_used_when_option_42_is_absent() -> i32
+    let svc = fresh()
+    svc.set_ntp_server(Some(SERVER_IP))
+    svc.ready(link_info(1))
+    svc.set_link(link_info(1), 0)
+    drv_take_all()
+    drv_dhcp(2, 3600)
+    svc.service(1)
+    drv_take_all()
+    # An ACK with no option 42; the configured server stands in.
+    drv_dhcp(5, 3600)
+    svc.set_now(0, None)
+    svc.service(2)
+    drv_take()                       # the ARP request
+    drv_arp(2, our_mac(), SERVER_IP, server_mac(), OUR_IP)
+    svc.service(3)
+    if drv_take() == 0 or not got_is_sntp_request()
+        return 1
+    if be32_get(got(), 14 + 16) != SERVER_IP
+        return 2
+    0
+
+[[test]]
+fn test_a_valid_reply_steps_the_clock_without_a_wall_clock() -> i32
+    let svc = fresh()
+    if not sntp_ready(svc, None)
+        return 1
+    let originate: u64 = got_sntp_transmit()
+    if not drv_sntp(originate, NTP_2026 << 32)
+        return 2
+    # The reply is outstanding, so the wall clock is wanted this pass; once
+    # it is measured the next query is a poll interval away.
+    if not svc.clock_due(3)
+        return 7
+    # Ten milliseconds later (monotonic), with no wall clock: always step.
+    svc.set_now(10 * 1000000, None)
+    svc.service(4)
+    match svc.take_clock_step()
+        Some(ns) =>
+            let want: u64 = WALL_2026 * NS_PER_SEC
+            if ns < want or ns > want + 11 * 1000000
+                return 3
+        None => return 4
+    if svc.clock_due(5)
+        return 8
+    # It is handed over once.
+    if svc.take_clock_step().is_some()
+        return 5
+    0
+
+[[test]]
+fn test_a_wall_clock_after_the_send_steps_to_the_server_instant() -> i32
+    let svc = fresh()
+    if not sntp_ready(svc, None)
+        return 1
+    let originate: u64 = got_sntp_transmit()
+    if not drv_sntp(originate, NTP_2026 << 32)
+        return 2
+    # The RTC has set the wall clock by the reply, a year before the
+    # server's: the step is to the server instant, never to a delay computed
+    # across two epochs.
+    let year_ns: u64 = 365 * 24 * 3600 * NS_PER_SEC
+    svc.set_now(10 * 1000000, Some(WALL_2026 * NS_PER_SEC - year_ns))
+    svc.service(4)
+    match svc.take_clock_step()
+        Some(ns) =>
+            let want: u64 = WALL_2026 * NS_PER_SEC
+            if ns < want or ns > want + 11 * 1000000
+                return 3
+        None => return 4
+    0
+
+[[test]]
+fn test_a_small_offset_with_a_wall_clock_is_left_alone() -> i32
+    let svc = fresh()
+    if not sntp_ready(svc, Some(WALL_2026 * NS_PER_SEC))
+        return 1
+    let originate: u64 = got_sntp_transmit()
+    # The server is 50 ms ahead; we receive 10 ms after sending.
+    let fifty_ms: u64 = 214748365          # 0.05 s in NTP fraction
+    if not drv_sntp(originate, (NTP_2026 << 32) | fifty_ms)
+        return 2
+    svc.set_now(10 * 1000000, Some(WALL_2026 * NS_PER_SEC + 10 * 1000000))
+    svc.service(4)
+    # A ~45 ms offset is inside the 128 ms threshold: keep.
+    if svc.take_clock_step().is_some()
+        return 3
+    0
 
 # ---------------------------------------------------------------------------
 # Ready, DHCP and the address record

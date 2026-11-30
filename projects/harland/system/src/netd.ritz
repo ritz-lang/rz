@@ -69,6 +69,7 @@ import ritzlib.strview { StrView }
 import ritzlib.errno { Errno, errno_from_raw }
 import ritzlib.sys { syscall0, syscall1, syscall2, syscall3, syscall4 }
 import ritzlib.random { getrandom }
+import ritzlib.timer { clock_gettime, clock_set_realtime, CLOCK_REALTIME }
 import driver_abi.boot { NETD_POLL_SPIN, DriverBoot, DriverWindow, ServiceBoot, DRV_RING_BASE, SERVICE_BOOT_MAGIC, SERVICE_BOOT_TSC_MIN_HZ, driver_boot_at, service_boot_at }
 import driver_abi.dma { DmaAlloc }
 import driver_abi.link { NetInfo, link_publish }
@@ -77,7 +78,7 @@ import nic.nic { Nic, DmaRun }
 import nic.virtio { VirtioNic, VirtioRegs, VirtioDma, VirtioMsix, VirtioUp, BootWindows, VirtioUpError, RX_BUFFERS, TX_BUFFERS, COMMON_LEN, NOTIFY_LEN, NET_CFG_LEN, ring_run_bytes, virtio_pool_bytes }
 import nic.e1000e { E1000eNic, MmioRegs, Regs, E1000eDma, UpError, E1000E_RING_USABLE, ring_bytes, pool_bytes, E1000ePart, e1000e_part, up_error_name }
 import system.nicboot { NicChoice, BootRefused, nic_choice }
-import system.netsvc { NetSvc, AppNotify }
+import system.netsvc { NetSvc, AppNotify, SNTP_CONFIGURED_SERVER }
 import system.netpoll { Poller, PollStep, POLL_CHECK_US, poll_ticks }
 import system.seat { FrameSeat, SeatPass, SeatDrain, seat_pump, seat_hand_over }
 
@@ -184,6 +185,33 @@ fn cpu_relax()
 # leaves its home but for a forwarded syscall, SMP_USER.md section 2).
 fn now_ms() -> u64
     rdtsc() / g_tsc_per_ms
+
+# Nanoseconds on the same clock: the SNTP client's timestamp resolution.
+fn now_ns() -> u64
+    rdtsc() * 1000000 / g_tsc_per_ms
+
+# The kernel's wall clock, None until the RTC read or a step has set it.
+fn wall_ns() -> Option<u64>
+    match clock_gettime(CLOCK_REALTIME)
+        Ok(ts) => Some(ts.tv_sec as u64 * 1000000000 + ts.tv_nsec as u64)
+        Err(_) => None
+
+# Hand the stack the clock each pass. The wall clock costs a forwarded
+# gettime syscall, so it is read only when SNTP has a query due or a reply
+# outstanding (`clock_due`); the monotonic TSC is free.
+fn clock_now<N: Nic>(svc: @&NetSvc<N>, now: u64)
+    let mono: u64 = now_ns()
+    svc.set_now(mono, None)
+    if svc.clock_due(now)
+        svc.set_now(mono, wall_ns())
+
+fn clock_apply<N: Nic>(svc: @&NetSvc<N>)
+    match svc.take_clock_step()
+        Some(unix_ns) =>
+            match clock_set_realtime(unix_ns)
+                Ok(_) => print("[netd] wall clock set {unix_ns / 1000000000}\n")
+                Err(_) => print("[netd] clock_settime refused\n")
+        None => pass
 
 # A non-zero seed for the service's port PRNG from the kernel's CSPRNG. A
 # CPU without RDSEED/RDRAND answers Errno.Again; netd still has to serve, so
@@ -679,7 +707,9 @@ fn wait_and_take<N: Nic + FirstDma>(svc: @&NetSvc<N>, deadline: u64) -> Result<(
 # on an AP once a poll found nothing for a whole idle window.
 fn park<N: Nic + FirstDma>(svc: @&NetSvc<N>) -> Result<(), Errno>
     let now = now_ms()
+    clock_now(svc, now)
     svc.service(now)
+    clock_apply(svc)
     after_pass(svc)
     follow_link(svc)
     wait_and_take(svc, svc.deadline(now))
@@ -692,7 +722,10 @@ fn park<N: Nic + FirstDma>(svc: @&NetSvc<N>) -> Result<(), Errno>
 # is due; a check's failed wait is its errno.
 fn poll<N: Nic + FirstDma>(svc: @&NetSvc<N>, poller: @&Poller) -> Result<(), Errno>
     while true
-        let worked: bool = svc.poll(now_ms())
+        let now = now_ms()
+        clock_now(svc, now)
+        let worked: bool = svc.poll(now)
+        clock_apply(svc)
         after_pass(svc)
         match poller.after(rdtsc(), worked)
             PollStep.Spin =>
@@ -728,6 +761,8 @@ fn run_once<N: Nic + FirstDma>(svc: @&NetSvc<N>, poller: @&Poller) -> Result<(),
 
 fn serve<N: Nic + FirstDma>(svc: @&NetSvc<N>) -> i32
     let hz: u64 = g_service.tsc_hz
+    # The server a lease's DHCP option 42 does not override.
+    svc.set_ntp_server(Some(SNTP_CONFIGURED_SERVER))
     var poller: Poller = Poller.new(poll_ticks(g_boot.poll_us, hz), poll_ticks(POLL_CHECK_US, hz))
     log_placement()
     while true

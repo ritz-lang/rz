@@ -75,6 +75,9 @@ NON_BLOCKING = {
     # GetRandom: the per-CPU CSPRNG fills the caller's buffer and returns;
     # a CPU with no hardware entropy answers Errno.Again (never parks).
     "GetRandom",
+    # ClockGettime (94) and ClockSettime (95): read or rebase the kernel's
+    # wall clock and return; netd's SNTP client calls both.
+    "ClockGettime", "ClockSettime",
 }
 ALLOWED = NON_BLOCKING | {"DrvNotifyWait"}
 

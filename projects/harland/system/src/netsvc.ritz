@@ -79,7 +79,8 @@ import netstack.arp { ArpOp, ArpRx, ArpLearn, ArpSend, ArpEvent, ArpTable, ARP_H
 import netstack.ipv4 { Ipv4Config, Ipv4Rx, IpProto, IPV4_HEADER_MIN, IPV4_BROADCAST, DHCP_SERVER_PORT, DHCP_CLIENT_PORT, ipv4_parse, ipv4_next_hop }
 import netstack.icmp { IcmpRx, IcmpType, icmp_parse, icmp_should_reply, icmp_reply_next_hop, icmp_echo_reply_frame_write, icmp_echo_request_frame_write }
 import netstack.udp { UdpRx, UDP_HEADER_LEN, udp_parse, udp_frame_write }
-import netstack.dhcp { DhcpClient, DhcpStep, DhcpSend, DhcpRecord, DhcpTx, DhcpLease, DNS_SERVER_MAX }
+import netstack.dhcp { DhcpClient, DhcpStep, DhcpSend, DhcpRecord, DhcpTx, DhcpLease, ADDR_LIST_MAX }
+import netstack.sntp { SntpClient, SntpSample, SntpAction, Clock, Rng, SNTP_PORT, SNTP_CLIENT_PORT, SNTP_PACKET_LEN, sntp_start, sntp_receive }
 import netstack.app { AppPorts, AppOwner, AppReq, BindError, APP_ATTACH_CAP, APP_EBADF, APP_EEXIST, APP_EINVAL, APP_EIO, APP_ENFILE, APP_ENOSYS, app_request }
 import net_abi.app { AppDesc, APP_DEPTH, APP_SLOT, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, PING_DEADLINE_MS }
 import libnet.ring { AppConsumer, AppProducer, AppPoll, AppTake, AppPublish, AppBytes, app_req_ring, app_ev_ring }
@@ -110,6 +111,18 @@ pub const RX_FLUSHES: i64 = 4
 # The DHCP payload buffer: a 576-byte minimum datagram covers every
 # message the client writes.
 const DHCP_BUF_LEN: i64 = 576
+
+# The wall clock: the first query goes out as soon as a lease
+# gives an address, then the server is polled this often. A query that goes
+# unanswered is retried after SNTP_RETRY_MS.
+pub const SNTP_POLL_MS: u64 = 64000
+const SNTP_TIMEOUT_MS: u64 = 2000
+const SNTP_RETRY_MS: u64 = 4000
+
+# The configured server when DHCP option 42 names none: QEMU's slirp host
+# address, the only time source a bare test boot has. A DHCP lease that
+# carries option 42 always wins.
+pub const SNTP_CONFIGURED_SERVER: u32 = 0x0A000202
 
 # Replies owed to one attachment, consumed requests whose event has not
 # found an event slot. One per request slot: a drain stops taking requests
@@ -231,11 +244,13 @@ pub fn addr_record(lease: Option<DhcpLease>) -> NetAddr
     rec.gateway = [0, 0, 0, 0]
     rec.netmask = [0, 0, 0, 0]
     rec.dns_count = 0
-    for i in 0..DNS_SERVER_MAX
+    for i in 0..ADDR_LIST_MAX
         rec.dns[i] = [0, 0, 0, 0]
+    rec.ntp_count = 0
+    for i in 0..ADDR_LIST_MAX
+        rec.ntp[i] = [0, 0, 0, 0]
     rec.search_len = 0
     rec.configured = 0
-    rec._pad = [0]
     rec.generation = 0
     rec._tail = [0]
     match lease
@@ -246,12 +261,38 @@ pub fn addr_record(lease: Option<DhcpLease>) -> NetAddr
             rec.dns_count = l.dns.count as u8
             for i in 0..l.dns.count
                 rec.dns[i] = ip_bytes(l.dns.addrs[i])
+            rec.ntp_count = l.ntp.count as u8
+            for i in 0..l.ntp.count
+                rec.ntp[i] = ip_bytes(l.ntp.addrs[i])
             rec.search_len = l.search.len as u8
             for i in 0..l.search.len
                 rec.search[i] = l.search.bytes[i]
             rec.configured = 1
         None => pass
     rec
+
+# The clock SNTP stamps from: netd's TSC reading and the kernel's wall
+# clock, copied in so the host tests can drive it. This is netstack's
+# `Clock` trait's one real implementation.
+struct SvcClock
+    wall: Option<u64>
+    mono: u64
+
+impl Clock for SvcClock
+    fn wall_ns(self: @SvcClock) -> Option<u64>
+        self.wall
+    fn mono_ns(self: @SvcClock) -> u64
+        self.mono
+
+# The entropy SNTP stamps the transmit timestamp's low bits from: two draws
+# of the service's own xorshift, advanced by the caller so this borrows
+# nothing.
+struct OneShotRng
+    value: u64
+
+impl Rng for OneShotRng
+    fn next_u64(self: @&OneShotRng) -> u64
+        self.value
 
 pub struct NetSvc<N: Nic>
     # The NIC, in this process (D9). netd brings it up before init.
@@ -268,6 +309,19 @@ pub struct NetSvc<N: Nic>
     link: NetInfo
     up: bool
     dhcp: DhcpClient
+    # The wall-clock client and its timers (ms): the next query, and the
+    # outstanding request's timeout. `clock_step` is a Unix instant netd
+    # must hand to clock_settime.
+    sntp: SntpClient
+    sntp_at: Option<u64>
+    sntp_timeout: Option<u64>
+    clock_step: Option<u64>
+    # The local clock, set by netd each pass: monotonic ns and the wall
+    # clock (None until the RTC or a step has set it).
+    now_ns: u64
+    wall_ns: Option<u64>
+    # The server a lease's option 42 does not override.
+    configured_ntp: Option<u32>
     arp: ArpTable
     # The pending-TX queue: a FIFO of whole frames, PENDING_TX_CAP deep.
     # Its fields sit directly in NetSvc: a 64 KiB nested struct is loaded
@@ -325,6 +379,13 @@ impl<N: Nic> NetSvc<N>
         self.link = NetInfo { mac: [0, 0, 0, 0, 0, 0], link_up: 0, device_type: 0, mtu: 0 }
         self.up = false
         self.dhcp = DhcpClient.new([0, 0, 0, 0, 0, 0], 1)
+        self.sntp = SntpClient.new()
+        self.sntp_at = None
+        self.sntp_timeout = None
+        self.clock_step = None
+        self.now_ns = 0
+        self.wall_ns = None
+        self.configured_ntp = None
         self.arp.init()
         self.pend_head = 0
         self.pend_count = 0
@@ -386,6 +447,45 @@ impl<N: Nic> NetSvc<N>
             Some(l) => Some(l.addr)
             None => None
 
+    # The local clock for the next pass: monotonic nanoseconds and the wall
+    # clock (None until the kernel's RTC read or a step has set it). netd
+    # calls this before service or poll.
+    pub fn set_now(self: @&NetSvc<N>, mono_ns: u64, wall_ns: Option<u64>)
+        self.now_ns = mono_ns
+        self.wall_ns = wall_ns
+
+    # The instant netd must set CLOCK_REALTIME to, once; None when the last
+    # sample was within the step threshold.
+    pub fn take_clock_step(self: @&NetSvc<N>) -> Option<u64>
+        let step = self.clock_step
+        self.clock_step = None
+        step
+
+    # Whether this pass needs the wall clock: a query is due or its reply is
+    # outstanding. netd reads CLOCK_REALTIME only then, so an idle service's
+    # pass stays free of the forwarded gettime syscall.
+    pub fn clock_due(self: @NetSvc<N>, now: u64) -> bool
+        if self.sntp.outstanding()
+            return true
+        if self.dhcp.config().addr.is_none()
+            return false
+        match self.sntp_at
+            Some(at) => now >= at
+            None => false
+
+    # The server a lease's option 42 does not name, or None for no fallback.
+    pub fn set_ntp_server(self: @&NetSvc<N>, ip: Option<u32>)
+        self.configured_ntp = ip
+
+    # The NTP server the lease names, else the configured one.
+    fn ntp_server(self: @NetSvc<N>) -> Option<u32>
+        match self.dhcp.lease
+            Some(l) =>
+                if l.ntp.count > 0
+                    return Some(l.ntp.addrs[0])
+            None => pass
+        self.configured_ntp
+
     # A new link snapshot. Link up starts DHCP from Idle; link down clears
     # the record and leaves DHCP in Idle (RING2_NET.md "UDP and DHCP").
     pub fn set_link(self: @&NetSvc<N>, link: NetInfo, now: u64)
@@ -399,6 +499,9 @@ impl<N: Nic> NetSvc<N>
             self.dhcp_apply(step, now)
         else if not want and self.up
             self.up = false
+            self.sntp.forget()
+            self.sntp_timeout = None
+            self.sntp_at = None
             let step = self.dhcp.link_down()
             self.dhcp_apply(step, now)
 
@@ -476,6 +579,18 @@ impl<N: Nic> NetSvc<N>
                 if d < at
                     at = d
             None => pass
+        if self.sntp.outstanding()
+            match self.sntp_timeout
+                Some(d) =>
+                    if d < at
+                        at = d
+                None => pass
+        else
+            match self.sntp_at
+                Some(d) =>
+                    if d < at
+                        at = d
+                None => pass
         if at <= now
             return 0
         at - now
@@ -785,6 +900,9 @@ impl<N: Nic> NetSvc<N>
             Err(_) =>
                 self.counters.rx_drops += 1
                 return
+        if udp.src_port == SNTP_PORT and udp.dst_port == SNTP_CLIENT_PORT
+            self.on_sntp(udp.payload, ip.src, now)
+            return
         if udp.src_port != DHCP_SERVER_PORT or udp.dst_port != DHCP_CLIENT_PORT
             match self.ports.owner(udp.dst_port)
                 Some(o) => self.deliver(o, ip.src, udp.src_port, udp.payload)
@@ -1188,8 +1306,17 @@ impl<N: Nic> NetSvc<N>
 
     fn dhcp_apply(self: @&NetSvc<N>, step: DhcpStep, now: u64)
         match step.record
-            DhcpRecord.Write => self.publish(self.dhcp.lease)
-            DhcpRecord.Clear => self.publish(None)
+            DhcpRecord.Write =>
+                self.publish(self.dhcp.lease)
+                # A lease is the first moment a clock query can leave, and
+                # only when it names a server or one is configured.
+                if self.sntp_at.is_none() and not self.sntp.outstanding() and self.ntp_server().is_some()
+                    self.sntp_at = Some(now)
+            DhcpRecord.Clear =>
+                self.publish(None)
+                self.sntp.forget()
+                self.sntp_timeout = None
+                self.sntp_at = None
             DhcpRecord.Keep => pass
         match step.send
             Some(kind) => self.dhcp_send(kind, now)
@@ -1229,6 +1356,92 @@ impl<N: Nic> NetSvc<N>
                 ArpEvent.Retry(hop) => self.send_arp_request(hop)
                 ArpEvent.GiveUp(hop, _) => self.drop_waits(hop)
         self.ping_tick(now)
+        self.sntp_tick(now)
+
+    # The wall clock's timers: a query when it is due, and the outstanding
+    # request's timeout. The first query is armed by the lease, so this does
+    # nothing while the address is unconfigured.
+    fn sntp_tick(self: @&NetSvc<N>, now: u64)
+        if self.sntp.outstanding()
+            match self.sntp_timeout
+                Some(d) =>
+                    if now >= d
+                        self.sntp.forget()
+                        self.sntp_timeout = None
+                        self.sntp_at = Some(now + SNTP_RETRY_MS)
+                None => pass
+            return
+        let due = match self.sntp_at
+            Some(at) => now >= at
+            None => false
+        if not due or self.our_ip().is_none()
+            return
+        if self.sntp_send(now) == Sent.Failed
+            self.sntp_at = Some(now + SNTP_RETRY_MS)
+            return
+        self.sntp_at = None
+        self.sntp_timeout = Some(now + SNTP_TIMEOUT_MS)
+
+    # One SNTP request to the lease's server (or the configured one), from
+    # the service's client port. It goes through ARP like any UDP send.
+    fn sntp_send(self: @&NetSvc<N>, now: u64) -> Sent
+        let server = match self.ntp_server()
+            Some(s) => s
+            None =>
+                self.counters.send_fails += 1
+                return Sent.Failed
+        let cfg = self.dhcp.config()
+        let src = match cfg.addr
+            Some(a) => a
+            None =>
+                self.counters.send_fails += 1
+                return Sent.Failed
+        let hop = match ipv4_next_hop(cfg, server)
+            Ok(h) => h
+            Err(_) =>
+                self.counters.send_fails += 1
+                return Sent.Failed
+        let clock = SvcClock { wall: self.wall_ns, mono: self.now_ns }
+        var rng = OneShotRng { value: self.next_rand64() }
+        var request: [SNTP_PACKET_LEN]u8
+        let payload: [u8] = @request
+        match sntp_start(@&self.sntp, @clock, @&rng, payload)
+            Ok(_) => pass
+            Err(_) =>
+                self.counters.send_fails += 1
+                return Sent.Failed
+        let out: [u8] = self.out_buf()
+        match udp_frame_write(out, self.link, [0, 0, 0, 0, 0, 0], src, server, SNTP_CLIENT_PORT, SNTP_PORT, payload)
+            Ok(len) => self.send_ip(hop, len, now)
+            Err(_) =>
+                self.counters.send_fails += 1
+                Sent.Failed
+
+    # One reply from the selected server: a valid sample arms the next poll
+    # and (past the threshold, or with no wall clock) asks netd to step.
+    fn on_sntp(self: @&NetSvc<N>, payload: [u8], src: u32, now: u64)
+        let server = match self.ntp_server()
+            Some(s) => s
+            None => return
+        if src != server
+            self.counters.rx_drops += 1
+            return
+        let clock = SvcClock { wall: self.wall_ns, mono: self.now_ns }
+        match sntp_receive(@&self.sntp, payload, @clock)
+            Ok(sample) =>
+                self.sntp_timeout = None
+                self.sntp_at = Some(now + SNTP_POLL_MS)
+                match sample.action(self.wall_ns)
+                    SntpAction.Step(unix_ns) => self.clock_step = Some(unix_ns)
+                    SntpAction.Keep => pass
+            Err(_) =>
+                self.counters.rx_drops += 1
+
+    # Two xorshift32 draws as one u64, for the SNTP nonce.
+    fn next_rand64(self: @&NetSvc<N>) -> u64
+        let hi: u64 = self.next_rand() as u64
+        let lo: u64 = self.next_rand() as u64
+        ((hi << 32) | lo) | 1
 
     # Writer steps 1-4 of the address page (the T36 seqlock) for `lease`,
     # or the cleared record; NetPublish is netd's.

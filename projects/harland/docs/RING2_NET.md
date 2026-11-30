@@ -359,7 +359,7 @@ In SELECTING there is no selected server yet. A valid OFFER may be chosen, and o
 
 Retransmission of discover and request starts at 4 seconds, randomized by one second either way, then doubles, and is capped at 64 seconds. That is the RFC 2131 client schedule. T1 defaults to half the lease when the ACK omits it, and T2 defaults to seven eighths. At T1 the client unicasts a request to the selected server. At T2 it broadcasts. At expiry the service clears the snapshot and returns to discover. Link down, `link_up` of 0 in the link snapshot, clears it and returns to idle. Off-link routing stays unavailable until a later ACK includes a router.
 
-The client asks for options 1, 3, 6, 15, 51 and 119. It keeps every DNS server option 6 lists, up to four in the server's order, and decodes the option 119 search list, with option 15 as a one-name fallback. Those are what the address record publishes beside the address, gateway and netmask.
+The client asks for options 1, 3, 6, 15, 42, 51 and 119. It keeps every DNS server option 6 lists and every NTP server option 42 lists, up to four each in the server's order, and decodes the option 119 search list, with option 15 as a one-name fallback. Those are what the address record publishes beside the address, gateway and netmask.
 
 Any other UDP datagram is for a ring-3 port. Receive delivers it on the app exchange when an app has bound that destination port, and drops it otherwise. Today `handle_udp_packet` drops every non-DHCP datagram, so the app delivery is the intended path beside the live one. Send of an app datagram wraps UDP, then IPv4, then Ethernet. DNS is `resolvd`, its own ring-3 service that is a client of this path ([`DNS.md`](DNS.md)).
 
@@ -387,6 +387,34 @@ flowchart TB
 ```
 
 The service stores only the options the ACK contains. A missing router leaves the gateway unset, and off-link destinations stay unreachable. A missing netmask installs no prefix, so only the host address is on-link. The QEMU user-net fixture supplies 10.0.2.2 and 255.255.255.0 when a test needs those values. `dhcp_on_ack` stops inventing them.
+
+## Wall clock (SNTP)
+
+netd is the wall-clock service (AGAST #5288). The pure client is
+`netstack/src/sntp.ritz`: the 48-byte RFC 4330 packet, the RFC 5905
+four-timestamp offset and delay, and the NTP 32-bit-seconds era resolved
+against the local wall clock. The caller supplies the clock and entropy
+through `Clock` and `Rng`, so the host tests drive it on a fake.
+
+The first query goes out when DHCP writes a lease, and then every 64
+seconds; an unanswered query is retried after 4 seconds. The server is the
+first address option 42 names, else the configured fallback
+(`SNTP_CONFIGURED_SERVER`, QEMU's host gateway). A reply is used only from
+that address, with mode 4, version 3 or 4, a leap indicator other than 3, a
+non-zero stratum and transmit timestamp, and an originate timestamp equal to
+the request's randomized transmit; a rejected packet leaves the request
+outstanding. The transmit timestamp's low 16 fraction bits are random
+(RFC 5905 section 9), so an off-path guess at the nonce is hard and the send
+instant moves by under 16 us.
+
+netd hands the resulting Unix instant to `clock_settime` (95), which needs
+`CAP_TYPE_CLOCK`; the kernel grants that to netd alone. The wall clock is
+stepped when it has never been set, or when the offset exceeds 128 ms.
+Harland does not slew: the wall clock is the RTC base plus the TSC, whose
+drift over one poll interval is far below the threshold, so a smaller
+offset is left for a later sample. A step logs `[netd] wall clock set
+<unix-seconds>`, which `tools/test_ntp_boot.sh` checks against its host
+fixture's known time.
 
 ## TCP
 

@@ -107,7 +107,7 @@ AREAS = {
     # Pipe (29) and the blocking pipe read/write (#4955).
     "pipe": ["sys_pipe_handler", "pipe_read_wait", "pipe_write_wait", "pipe_changed"],
     # ClockGettime (94) and Nanosleep (93): the monotonic clock and sleeping (#4959).
-    "time": ["sys_clock_gettime_handler", "sys_nanosleep_handler", "clock_is_monotonic", "timespec_from_ns", "timespec_sleep_us"],
+    "time": ["sys_clock_gettime_handler", "sys_clock_settime_handler", "sys_nanosleep_handler", "clock_is_monotonic", "timespec_from_ns", "timespec_sleep_us"],
     # GetRandom (232): the calling CPU's CSPRNG into the caller's buffer.
     "random": ["sys_getrandom_handler"],
 }
@@ -264,8 +264,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # Unlink (84, 87, #4957); 58 with Pipe and SpawnIo (29, 90, #4955); 59
     # with DrvNotifyWait (231, #4876); 64 with WaitNohang, Kill, Nanosleep,
     # ClockGettime (91-94) and Rename (82, #4959); 65 with GetRandom (232,
-    # the kernel CSPRNG); 67 with Openat (257) and Mkdirat (258, #5234).
-    assert len(regs) == 67, regs
+    # the kernel CSPRNG); 67 with Openat (257) and Mkdirat (258, #5234);
+    # 68 with ClockSettime (95, the wall-clock service).
+    assert len(regs) == 68, regs
     for _, handler in regs:
         owner = [a for a, fns in AREAS.items() if handler in fns]
         assert len(owner) == 1, f"{handler} is defined in no area module"

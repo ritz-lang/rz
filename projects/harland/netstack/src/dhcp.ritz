@@ -68,6 +68,7 @@ const OPT_NETMASK: u8 = 1
 const OPT_ROUTER: u8 = 3
 const OPT_DNS: u8 = 6
 const OPT_DOMAIN: u8 = 15
+const OPT_NTP: u8 = 42
 const OPT_REQUESTED_IP: u8 = 50
 const OPT_LEASE: u8 = 51
 const OPT_MSG_TYPE: u8 = 53
@@ -84,14 +85,14 @@ const MSG_REQUEST: u8 = 3
 const MSG_ACK: u8 = 5
 const MSG_NAK: u8 = 6
 
-# The DNS servers one lease can hold, and the decoded search-list bytes
-# (driver_abi.link's NetAddr carries the same bounds).
-pub const DNS_SERVER_MAX: i64 = 4
+# The DNS and NTP servers one lease can hold, and the decoded search-list
+# bytes (driver_abi.link's NetAddr carries the same bounds).
+pub const ADDR_LIST_MAX: i64 = 4
 pub const DNS_SEARCH_MAX: i64 = 255
 
-# Option 53 (3 bytes), option 55 asking for 1, 3, 6, 15, 51 and 119 (8), the
-# end (1).
-const SEND_OPTS_LEN: i64 = 12
+# Option 53 (3 bytes), option 55 asking for 1, 3, 6, 15, 42, 51 and 119 (9),
+# the end (1).
+const SEND_OPTS_LEN: i64 = 13
 # Options 50 and 54, 6 bytes each: only the request in Requesting.
 const SELECT_OPTS_LEN: i64 = 12
 
@@ -121,9 +122,10 @@ pub enum DhcpKind
     Ack
     Nak
 
-# Up to DNS_SERVER_MAX DNS servers, in the order option 6 listed them.
-pub struct DnsServers
-    addrs: [DNS_SERVER_MAX]u32
+# Up to ADDR_LIST_MAX addresses, in the order the option listed them. The
+# same layout serves option 6 (DNS) and option 42 (NTP).
+pub struct AddrList
+    addrs: [ADDR_LIST_MAX]u32
     count: i64
 
 # A domain search list in uncompressed DNS wire form: length-prefixed
@@ -134,14 +136,16 @@ pub struct DnsSearch
     len: i64
 
 # One checked server message. The router and netmask carry their first
-# address; the DNS servers and search list carry every one that fits.
+# address; the DNS and NTP servers and the search list carry every one that
+# fits.
 pub struct DhcpMsg
     kind: DhcpKind
     yiaddr: u32
     server: Option<u32>
     netmask: Option<u32>
     router: Option<u32>
-    dns: DnsServers
+    dns: AddrList
+    ntp: AddrList
     search: DnsSearch
     lease_secs: Option<u32>
     t1_secs: Option<u32>
@@ -153,7 +157,8 @@ pub struct DhcpLease
     server: u32
     netmask: Option<u32>
     router: Option<u32>
-    dns: DnsServers
+    dns: AddrList
+    ntp: AddrList
     search: DnsSearch
     lease_secs: u32
 
@@ -198,21 +203,21 @@ fn addr_list(payload: [u8], at: i64, len: i64) -> Result<u32, DhcpDrop>
         return Err(DhcpDrop.Option)
     Ok(be32_get(payload, at))
 
-# Every address option 6 lists, up to DNS_SERVER_MAX, in its order.
-fn dns_list(payload: [u8], at: i64, len: i64) -> Result<DnsServers, DhcpDrop>
+# Every address option 6 or 42 lists, up to ADDR_LIST_MAX, in its order.
+fn addr_list_all(payload: [u8], at: i64, len: i64) -> Result<AddrList, DhcpDrop>
     if len < 4 or len % 4 != 0
         return Err(DhcpDrop.Option)
-    var dns = no_dns()
+    var list = no_addrs()
     var count = len / 4
-    if count > DNS_SERVER_MAX
-        count = DNS_SERVER_MAX
+    if count > ADDR_LIST_MAX
+        count = ADDR_LIST_MAX
     for i in 0..count
-        dns.addrs[i] = be32_get(payload, at + i * 4)
-    dns.count = count
-    Ok(dns)
+        list.addrs[i] = be32_get(payload, at + i * 4)
+    list.count = count
+    Ok(list)
 
-fn no_dns() -> DnsServers
-    DnsServers { addrs: [0, 0, 0, 0], count: 0 }
+fn no_addrs() -> AddrList
+    AddrList { addrs: [0, 0, 0, 0], count: 0 }
 
 fn no_search() -> DnsSearch
     var out: DnsSearch
@@ -363,7 +368,9 @@ fn read_options(payload: [u8], msg: @&DhcpMsg) -> Result<DhcpKind, DhcpDrop>
         else if code == OPT_ROUTER
             msg.router = Some(addr_list(payload, data, len)?)
         else if code == OPT_DNS
-            msg.dns = dns_list(payload, data, len)?
+            msg.dns = addr_list_all(payload, data, len)?
+        else if code == OPT_NTP
+            msg.ntp = addr_list_all(payload, data, len)?
         else if code == OPT_SEARCH
             msg.search = search_option(payload[data..data + len])?
             has_search = true
@@ -397,7 +404,8 @@ pub fn dhcp_parse(payload: [u8], xid: u32, chaddr: MacAddr) -> Result<DhcpMsg, D
         server: None,
         netmask: None,
         router: None,
-        dns: no_dns(),
+        dns: no_addrs(),
+        ntp: no_addrs(),
         search: no_search(),
         lease_secs: None,
         t1_secs: None,
@@ -627,14 +635,15 @@ impl DhcpClient
             be32_put(out, at + 8, server)
             at += SELECT_OPTS_LEN
         out[at] = OPT_PARAMS
-        out[at + 1] = 6
+        out[at + 1] = 7
         out[at + 2] = OPT_NETMASK
         out[at + 3] = OPT_ROUTER
         out[at + 4] = OPT_DNS
         out[at + 5] = OPT_DOMAIN
-        out[at + 6] = OPT_LEASE
-        out[at + 7] = OPT_SEARCH
-        out[at + 8] = OPT_END
+        out[at + 6] = OPT_NTP
+        out[at + 7] = OPT_LEASE
+        out[at + 8] = OPT_SEARCH
+        out[at + 9] = OPT_END
         Ok(DhcpTx { src: src, dst: dst, len: len })
 
     # Enter Selecting with a fresh offer slot and the first discover wait.
@@ -686,6 +695,7 @@ impl DhcpClient
             netmask: msg.netmask,
             router: msg.router,
             dns: msg.dns,
+            ntp: msg.ntp,
             search: msg.search,
             lease_secs: lease_secs,
         })
