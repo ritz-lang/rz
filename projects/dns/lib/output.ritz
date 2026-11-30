@@ -1,0 +1,246 @@
+# lib/output.ritz - dig's presentation of an answer
+#
+# The header and the QUESTION, ANSWER, AUTHORITY and ADDITIONAL sections in
+# dig's layout, the `;; Query time` and `;; SERVER` lines, and the `+short`
+# form.  Names print with a trailing dot; an RR type this codec does not
+# decode prints in RFC 3597 generic form.
+
+import ritzlib.net_addr { IpAddr, SocketAddr }
+import ritzlib.string { String }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.strview { StrView }
+import lib.types
+import lib.text
+import lib.resolve { Answer }
+
+# Append `name` in absolute presentation form (a trailing dot).
+fn push_name_abs(out: @&String, message: @Message, name: Name)
+    let text: String = name_text(message, name)
+    out.push_str(text.as_view())
+    if not text.ends_with(".")
+        out.push('.')
+
+# Append the opcode's dig mnemonic.
+fn push_opcode(out: @&String, op: Opcode)
+    match op
+        Query => out.push_str("QUERY")
+        IQuery => out.push_str("IQUERY")
+        Status => out.push_str("STATUS")
+        Notify => out.push_str("NOTIFY")
+        Update => out.push_str("UPDATE")
+        Other(n) =>
+            out.push_str("OPCODE")
+            out.push_i64(n as i64)
+
+# Append the response code's dig mnemonic.
+fn push_rcode(out: @&String, rcode: RCode)
+    match rcode
+        NoError => out.push_str("NOERROR")
+        FormatError => out.push_str("FORMERR")
+        ServerFailure => out.push_str("SERVFAIL")
+        NameError => out.push_str("NXDOMAIN")
+        NotImplemented => out.push_str("NOTIMP")
+        Refused => out.push_str("REFUSED")
+        Other(n) =>
+            out.push_str("RCODE")
+            out.push_i64(n as i64)
+
+# Append dig's two header lines.
+fn push_header(msg: @Message, out: @&String)
+    let h: Header = msg.header
+    out.push_str(";; Got answer:\n")
+    out.push_str(";; ->>HEADER<<- opcode: ")
+    push_opcode(out, h.opcode)
+    out.push_str(", status: ")
+    push_rcode(out, h.rcode)
+    out.push_str(", id: ")
+    out.push_i64(h.id as i64)
+    out.push('\n')
+    out.push_str(";; flags:")
+    if h.response
+        out.push_str(" qr")
+    if h.authoritative
+        out.push_str(" aa")
+    if h.truncated
+        out.push_str(" tc")
+    if h.recursion_desired
+        out.push_str(" rd")
+    if h.recursion_available
+        out.push_str(" ra")
+    out.push_str("; QUERY: ")
+    out.push_i64(h.question_count)
+    out.push_str(", ANSWER: ")
+    out.push_i64(h.answer_count)
+    out.push_str(", AUTHORITY: ")
+    out.push_i64(h.authority_count)
+    out.push_str(", ADDITIONAL: ")
+    out.push_i64(h.additional_count)
+    out.push('\n')
+
+# Append one question line: ";<name>\t\t\t<class>\t<type>".
+fn push_question(out: @&String, msg: @Message, q: Question)
+    out.push(';')
+    push_name_abs(out, msg, q.name)
+    out.push('\t')
+    out.push('\t')
+    out.push('\t')
+    class_text(q.qclass, out)
+    out.push('\t')
+    q.qtype.write_into(out)
+    out.push('\n')
+
+# Append one RR's rdata in presentation form.
+fn push_rdata(out: @&String, msg: @Message, rec: Record)
+    let text: String = rdata_text(msg, @rec)
+    out.push_str(text.as_view())
+
+# Append one RR line: "<name>\t\t<ttl>\t<class>\t<type>\t<rdata>".
+fn push_rr(out: @&String, msg: @Message, rec: Record)
+    push_name_abs(out, msg, rec.name)
+    out.push('\t')
+    out.push('\t')
+    out.push_i64(rec.ttl as i64)
+    out.push('\t')
+    class_text(rec.class, out)
+    out.push('\t')
+    rec.rtype.write_into(out)
+    out.push('\t')
+    push_rdata(out, msg, rec)
+    out.push('\n')
+
+# Append a ";; QUESTION SECTION:" block when there is a question.
+fn push_questions(out: @&String, msg: @Message)
+    if msg.questions.len == 0
+        return
+    out.push_str("\n;; QUESTION SECTION:\n")
+    for i in 0..msg.questions.len
+        let q: Question = msg.questions[i]
+        push_question(out, msg, q)
+
+# Append one of the RR sections when it has records.
+fn push_records(out: @&String, msg: @Message, title: StrView, records: Span<Record>)
+    if records.len == 0
+        return
+    out.push_str("\n;; ")
+    out.push_str(title)
+    out.push_str(" SECTION:\n")
+    for i in 0..records.len
+        push_rr(out, msg, records[i])
+
+# True for an OPT pseudo-RR, which dig prints in its own section.
+fn is_opt(rec: Record) -> bool
+    match rec.rdata
+        Opt(_, _, _, _, _) => true
+        _ => false
+
+# How many additional records are not OPT.
+fn solid_additionals(msg: @Message) -> i64
+    var solid: i64 = 0
+    for i in 0..msg.additionals.len
+        let rec: Record = msg.additionals[i]
+        if not is_opt(rec)
+            solid += 1
+    solid
+
+# The OPT pseudosection: one EDNS line per OPT record.
+fn push_opt_section(out: @&String, msg: @Message)
+    out.push_str("\n;; OPT PSEUDOSECTION:\n")
+    for i in 0..msg.additionals.len
+        let rec: Record = msg.additionals[i]
+        match rec.rdata
+            Opt(udp_size, _, version, flags, _) =>
+                out.push_str("; EDNS: version: ")
+                out.push_i64(version as i64)
+                out.push_str(", flags:")
+                if flags != 0
+                    out.push(' ')
+                    out.push_i64(flags as i64)
+                out.push_str("; udp: ")
+                out.push_i64(udp_size as i64)
+                out.push('\n')
+            _ =>
+                pass
+
+# Append the OPT pseudosection, then any real ADDITIONAL records.
+fn push_additionals(out: @&String, msg: @Message)
+    var have_opt: bool = false
+    for i in 0..msg.additionals.len
+        if is_opt(msg.additionals[i])
+            have_opt = true
+    if have_opt
+        push_opt_section(out, msg)
+    if solid_additionals(msg) > 0
+        out.push_str("\n;; ADDITIONAL SECTION:\n")
+        for i in 0..msg.additionals.len
+            let rec: Record = msg.additionals[i]
+            if not is_opt(rec)
+                push_rr(out, msg, rec)
+
+# Append `;; SERVER: <ip>#<port>(<ip>) (UDP)`.
+fn push_server(out: @&String, server: SocketAddr)
+    let ip: IpAddr = server.ip()
+    let ip_text: String = ip.to_string()
+    out.push_str(ip_text.as_view())
+    out.push('#')
+    out.push_i64(server.port() as i64)
+    out.push('(')
+    out.push_str(ip_text.as_view())
+    out.push(')')
+
+# The full dig report for `answer`, appended to `out`.
+pub fn render(answer: @Answer, out: @&String)
+    let msg: @Message = answer.message()
+    push_header(msg, out)
+    if msg.header.truncated
+        out.push_str("\n;; Truncated\n")
+    push_questions(out, msg)
+    push_records(out, msg, "ANSWER", span_from_vec<Record>(@msg.answers))
+    push_records(out, msg, "AUTHORITY", span_from_vec<Record>(@msg.authorities))
+    push_additionals(out, msg)
+    out.push_str("\n;; Query time: ")
+    out.push_i64(answer.query_time_ms())
+    out.push_str(" msec\n")
+    out.push_str(";; SERVER: ")
+    push_server(out, answer.server())
+    out.push_str(" (UDP)\n")
+    out.push_str(";; MSG SIZE  rcvd: ")
+    out.push_i64(answer.rcvd_bytes())
+    out.push('\n')
+
+# The `+short` rdata of one RR: the address, the target name, or the typed
+# rdata in presentation form.
+fn push_short_rdata(out: @&String, msg: @Message, rec: Record)
+    let typed: String = rdata_text(msg, @rec)
+    match rec.rdata
+        Opt(_, _, _, _, _) =>
+            pass
+        Ns(name) =>
+            push_name_abs(out, msg, name)
+        Cname(name) =>
+            push_name_abs(out, msg, name)
+        Ptr(name) =>
+            push_name_abs(out, msg, name)
+        Mx { preference, exchange } =>
+            out.push_i64(preference as i64)
+            out.push(' ')
+            push_name_abs(out, msg, exchange)
+        Srv { priority, weight, port, target } =>
+            out.push_i64(priority as i64)
+            out.push(' ')
+            out.push_i64(weight as i64)
+            out.push(' ')
+            out.push_i64(port as i64)
+            out.push(' ')
+            push_name_abs(out, msg, target)
+        _ =>
+            out.push_str(typed.as_view())
+
+# The `+short` form: one rdata per answer line.
+pub fn render_short(answer: @Answer, out: @&String)
+    let msg: @Message = answer.message()
+    if msg.header.truncated
+        out.push_str(";; Truncated\n")
+    for i in 0..msg.answers.len
+        let rec: Record = msg.answers[i]
+        push_short_rdata(out, msg, rec)
+        out.push('\n')

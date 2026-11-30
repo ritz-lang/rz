@@ -1,0 +1,109 @@
+# lib/resolve.ritz - run one query with retries over a DnsTransport
+#
+# Each attempt gets its own deadline of `timeout_ms`; the transport keeps
+# waiting within it for a reply that matches the query.  A timeout or refusal
+# is retried, `tries` times in all.  A truncated (TC) answer is not retried
+# over TCP: it is returned, and the caller reports it and exits non-zero.
+
+import ritzlib.net_addr { SocketAddr }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String }
+import ritzlib.timer { now_millis }
+import lib.types
+import lib.wire
+import lib.transport { DnsTransport, Reply, TransportError }
+
+# Why a query produced no answer.
+pub enum ResolveError
+    NoReply                     # every attempt timed out or was refused
+    Transport(TransportError)   # the server address cannot be used
+    Parse(DnsError)             # the reply could not be parsed
+
+impl ResolveError
+    # The failure as one line, for a caller's diagnostic.
+    pub fn describe(self: ResolveError) -> String
+        match self
+            NoReply => String.from("no reply from the server")
+            Transport(e) => e.describe()
+            Parse(e) => e.describe()
+
+# One answer: the parsed reply and what producing it cost.
+pub struct Answer
+    message: Message
+    server: SocketAddr
+    query_time_ms: i64
+    rcvd_bytes: i64
+
+impl Answer
+    # The parsed reply: header, question and the three RR sections.
+    pub fn message(self: @Answer) -> @Message
+        @self.message
+
+    # The server the query went to.
+    pub fn server(self: @Answer) -> SocketAddr
+        self.server
+
+    # Whole milliseconds from the first send to the matching reply.
+    pub fn query_time_ms(self: @Answer) -> i64
+        self.query_time_ms
+
+    # The size of the reply datagram.
+    pub fn rcvd_bytes(self: @Answer) -> i64
+        self.rcvd_bytes
+
+# The parsed answer to a matching `reply`, stamped with `server` and how
+# long the exchange took.
+fn answer_of(reply: Reply, server: @SocketAddr, elapsed: i64) -> Result<Answer, ResolveError>
+    let bytes: Span<u8> = reply.view()
+    let message: Message = match parse_message(bytes)
+        Ok(m) => m
+        Err(e) => return Err(ResolveError.Parse(e))
+    Ok(Answer {
+        message: message,
+        server: *server,
+        query_time_ms: elapsed,
+        rcvd_bytes: bytes.len
+    })
+
+# True when `e` is worth another attempt.
+fn retryable(e: @ResolveError) -> bool
+    match *e
+        NoReply => true
+        _ => false
+
+# One exchange: a matching reply, a retryable NoReply, or a final error.
+fn attempt<T: DnsTransport>(
+    transport: @&T, query: Span<u8>,
+    server: SocketAddr, deadline: u64) -> Result<Reply, ResolveError>
+    match transport.exchange(query, server, deadline)
+        Ok(reply) =>
+            Ok(reply)
+        Err(e) =>
+            match e
+                BadAddress =>
+                    Err(ResolveError.Transport(e))
+                _ =>
+                    Err(ResolveError.NoReply)
+
+# Send `query` to `server` and return the first matching reply, retrying a
+# timeout or refusal up to `tries` times (at least once).  `timeout_ms` bounds
+# each attempt.
+pub fn resolve<T: DnsTransport>(
+    transport: @&T, query: Span<u8>, server: SocketAddr,
+    timeout_ms: i64, tries: i64) -> Result<Answer, ResolveError>
+    let start: i64 = now_millis()
+    var attempts: i64 = tries
+    if attempts < 1
+        attempts = 1
+    let budget: u64 = timeout_ms as u64
+    for _ in 0..attempts
+        let deadline: u64 = (now_millis() as u64) + budget
+        match attempt(transport, query, server, deadline)
+            Ok(reply) =>
+                let elapsed: i64 = now_millis() - start
+                return answer_of(reply, @server, elapsed)
+            Err(e) =>
+                if not retryable(@e)
+                    return Err(e)
+    Err(ResolveError.NoReply)
