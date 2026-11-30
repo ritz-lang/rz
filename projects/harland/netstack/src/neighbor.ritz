@@ -1,0 +1,618 @@
+# Harland netstack: the NDP neighbour cache and Neighbor Unreachability
+# Detection (RFC 4861 sections 6-7).
+#
+# The IPv4 ARP cache's IPv6 counterpart, on the landed Neighbor Discovery
+# codec: neighbours keyed by Ipv6Addr in one bounded table, default routers
+# in another. A cache entry is INCOMPLETE while a solicitation is
+# outstanding, REACHABLE for a jittered reachable time, STALE when that
+# time passes, DELAY when a stale entry is next used, and PROBE while a
+# unicast solicitation confirms it; a probe that goes unanswered past the
+# retry limit removes the entry.
+#
+# Sans I/O: the caller transmits what an operation reports and supplies
+# the clock. `resolve` says whether a packet can go now (`Send`), was
+# queued (`Queued`/`Solicit`), or could not be cached (`Dropped`);
+# `on_timer` reports retransmissions, probes, failures and router
+# expiries; `observe` consumes a parsed Neighbor or Router Advertisement.
+# Every time a neighbour becomes reachable its timer is drawn from the
+# injected SplitMix64, as RFC 4861 section 6.3.4 requires.
+#
+# A queued packet is a view of the caller's bytes, not a copy: whatever it
+# points into must outlive its entry. `take_pending` hands the views back.
+
+import netstack.ndp {
+    NdpMessage, NdpOption, NdpOptions, NdpBuildError, RouterPreference, ndp_write,
+}
+import netstack.ethernet { MacAddr }
+import ritzlib.net_addr { Ipv6Addr }
+import ritzlib.option { Option }
+import ritzlib.rand { SplitMix64 }
+
+# RFC 4861 section 10. Three solicitations resolve an entry; a probe sends
+# at most three unicast solicitations; a delayed entry probes after five
+# seconds. The default host reachable and retransmit times are 30 s and 1 s.
+pub const MAX_MULTICAST_SOLICIT: i64 = 3
+pub const MAX_UNICAST_SOLICIT: i64 = 3
+pub const DELAY_FIRST_PROBE_TIME_MS: u64 = 5000
+pub const REACHABLE_TIME_MS: u32 = 30000
+pub const RETRANS_TIMER_MS: u32 = 1000
+
+# This table's own sizing, generous for one link: a full table stops
+# learning new neighbours (and stale slots are reused) and a full per-entry
+# queue drops its oldest packet, so neither grows without bound.
+pub const NEIGHBOR_CACHE_CAP: i64 = 64
+pub const NEIGHBOR_ROUTER_CAP: i64 = 16
+pub const NEIGHBOR_PENDING_CAP: i64 = 8
+pub const NEIGHBOR_EVENT_MAX: i64 = NEIGHBOR_CACHE_CAP + NEIGHBOR_ROUTER_CAP
+
+# Where one cache entry is in RFC 4861 section 7.3.2's state machine.
+pub enum NeighborState
+    Incomplete
+    Reachable
+    Stale
+    Delay
+    Probe
+
+# What the caller should do with the packet it offered `resolve`.
+pub enum Lookup
+    Send(MacAddr)          # resolved: transmit the packet with this MAC now
+    Queued                 # an entry is incomplete; the packet was queued
+    Solicit                # the packet was queued; transmit a solicitation now
+    Dropped                # no entry could be made; the caller drops the packet
+
+# One timer action. `on_timer` reports these for the caller to act on.
+pub enum NeighborEvent
+    Idle                            # the zero value; never reported
+    Solicit(Ipv6Addr)               # retransmit a multicast solicitation
+    Probe(Ipv6Addr, MacAddr)        # send a unicast solicitation to this MAC
+    Failed(Ipv6Addr, i64)           # entry removed; i64 = queued packets dropped
+    Stale(Ipv6Addr)                 # the reachable timer expired
+    RouterExpired(Ipv6Addr)         # a default router's lifetime ran out
+
+# The variant of a NeighborEvent, without its payload, for comparison.
+pub enum NeighborEventKind
+    Idle
+    Solicit
+    Probe
+    Failed
+    Stale
+    RouterExpired
+
+impl NeighborEvent
+    # This event's variant.
+    pub fn kind(self: @NeighborEvent) -> NeighborEventKind
+        match self
+            Idle => NeighborEventKind.Idle
+            Solicit(_) => NeighborEventKind.Solicit
+            Probe(_, _) => NeighborEventKind.Probe
+            Failed(_, _) => NeighborEventKind.Failed
+            Stale(_) => NeighborEventKind.Stale
+            RouterExpired(_) => NeighborEventKind.RouterExpired
+
+# The bounded list `on_timer` returns; only the first `len` entries are set.
+pub struct NeighborTimers
+    count: i64
+    events: [NEIGHBOR_EVENT_MAX]NeighborEvent
+
+impl NeighborTimers
+    # An empty event list.
+    pub fn new() -> NeighborTimers
+        NeighborTimers { count: 0 }
+
+    # How many events this pass reported.
+    pub fn len(self: @NeighborTimers) -> i64
+        self.count
+
+    # The `index`-th event, or None.
+    pub fn get(self: @NeighborTimers, index: i64) -> Option<NeighborEvent>
+        if index < 0 or index >= self.count
+            return None
+        Some(self.events[index])
+
+    fn push(self: @&NeighborTimers, event: NeighborEvent)
+        if self.count < NEIGHBOR_EVENT_MAX
+            self.events[self.count] = event
+            self.count += 1
+
+# What `observe` did with a parsed message.
+pub enum NeighborObserved
+    Ignored
+    Added                  # an NA created a REACHABLE entry
+    Updated                # an NA changed the cached MAC, state unchanged
+    Confirmed              # an NA confirmed a reachable/probing entry
+    Resolved(i64)          # an INCOMPLETE entry resolved; i64 = queued packets
+    RouterRecorded         # an RA added or refreshed a default router
+    RouterRemoved          # a zero-lifetime RA withdrew it
+    Full                   # no table slot for a new neighbour
+
+# The three flags of a Neighbor Advertisement (RFC 4861 section 4.4).
+pub struct NaFlags
+    router: bool
+    solicited: bool
+    override: bool
+
+struct NeighborEntry
+    addr: Ipv6Addr
+    mac: MacAddr
+    state: NeighborState
+    router: bool
+    live: bool
+    deadline: u64          # the next transition or retransmission
+    solicit: i64           # solicitations sent in this resolution or probe
+    reachable_time: u32    # learned from an RA, jittered per residency
+    retrans_timer: u32
+    last_used: u64         # for stale eviction at the cap
+    pending_head: i64
+    pending_count: i64
+    pending: [NEIGHBOR_PENDING_CAP][u8]    # views; they outlive the entry
+
+struct RouterEntry
+    addr: Ipv6Addr
+    preference: RouterPreference
+    deadline: u64
+    live: bool
+
+# The Router Advertisement fields the cache uses (RFC 4861 section 4.2).
+struct RouterAdv
+    lifetime: u16
+    preference: RouterPreference
+    reachable_time: u32
+    retrans_timer: u32
+
+# The neighbour and router tables plus the injected randomness. Every field
+# is scalar or a fixed array, so a zeroed `var` starts every slot with
+# `live` false; `neighbor_table_new` sets only the non-zero defaults.
+pub struct NeighborTable
+    rng: SplitMix64
+    entries: [NEIGHBOR_CACHE_CAP]NeighborEntry
+    routers: [NEIGHBOR_ROUTER_CAP]RouterEntry
+    reachable_time: u32
+    retrans_timer: u32
+    queue_drops: i64
+    send_drops: i64
+
+# A table whose reachable and retransmit defaults are `reachable_time` and
+# `retrans_timer` milliseconds, drawing reachability jitter from `rng`.
+pub fn neighbor_table_new(
+    rng: SplitMix64,
+    reachable_time: u32,
+    retrans_timer: u32,
+) -> NeighborTable
+    NeighborTable {
+        rng: rng,
+        reachable_time: reachable_time,
+        retrans_timer: retrans_timer,
+    }
+
+impl NeighborTable
+    # The configured reachable time, ms.
+    pub fn reachable_time(self: @NeighborTable) -> u32
+        self.reachable_time
+
+    # The configured retransmit timer, ms.
+    pub fn retrans_timer(self: @NeighborTable) -> u32
+        self.retrans_timer
+
+    # How many live neighbours the table holds.
+    pub fn entry_count(self: @NeighborTable) -> i64
+        var n: i64 = 0
+        for i in 0..NEIGHBOR_CACHE_CAP
+            if self.entries[i].live
+                n += 1
+        n
+
+    # How many live default routers the table holds.
+    pub fn router_count(self: @NeighborTable) -> i64
+        var n: i64 = 0
+        for i in 0..NEIGHBOR_ROUTER_CAP
+            if self.routers[i].live
+                n += 1
+        n
+
+    # Packets evicted from a full pending queue.
+    pub fn queue_drops(self: @NeighborTable) -> i64
+        self.queue_drops
+
+    # Queued packets discarded with a failed or evicted entry.
+    pub fn send_drops(self: @NeighborTable) -> i64
+        self.send_drops
+
+    fn find(self: @NeighborTable, addr: Ipv6Addr) -> Option<i64>
+        for i in 0..NEIGHBOR_CACHE_CAP
+            if self.entries[i].live and self.entries[i].addr.equals(@addr)
+                return Some(i)
+        None
+
+    # The state of `addr`, or None when it is not cached.
+    pub fn state_of(self: @NeighborTable, addr: Ipv6Addr) -> Option<NeighborState>
+        match self.find(addr)
+            Some(idx) => Some(self.entries[idx].state)
+            None => None
+
+    # The cached link-layer address for `addr`, or None.
+    pub fn mac_of(self: @NeighborTable, addr: Ipv6Addr) -> Option<MacAddr>
+        match self.find(addr)
+            Some(idx) =>
+                let mac: MacAddr = self.entries[idx].mac
+                Some(mac)
+            None => None
+
+    # Whether `addr`'s entry was learned from a Router Advertisement or an
+    # NA with the router flag.
+    pub fn neighbor_is_router(self: @NeighborTable, addr: Ipv6Addr) -> bool
+        match self.find(addr)
+            Some(idx) => self.entries[idx].router
+            None => false
+
+    # How many packets are queued for `addr`.
+    pub fn pending_len(self: @NeighborTable, addr: Ipv6Addr) -> i64
+        match self.find(addr)
+            Some(idx) => self.entries[idx].pending_count
+            None => 0
+
+    # A free slot, or (a full table) the least-recently-used STALE one.
+    # Packets waiting on an evicted slot are counted in send_drops.
+    fn slot(self: @&NeighborTable) -> Option<i64>
+        for i in 0..NEIGHBOR_CACHE_CAP
+            if not self.entries[i].live
+                return Some(i)
+        var oldest: i64 = -1
+        for i in 0..NEIGHBOR_CACHE_CAP
+            if self.entries[i].state == NeighborState.Stale
+                if oldest < 0 or self.entries[i].last_used < self.entries[oldest].last_used
+                    oldest = i
+        if oldest < 0
+            return None
+        self.send_drops += self.entries[oldest].pending_count
+        Some(oldest)
+
+    fn create(self: @&NeighborTable, addr: Ipv6Addr, now: u64) -> Option<i64>
+        let idx = match self.slot()
+            Some(i) => i
+            None => return None
+        self.entries[idx] = NeighborEntry {
+            addr: addr,
+            state: NeighborState.Incomplete,
+            live: true,
+            solicit: 1,
+            reachable_time: self.reachable_time,
+            retrans_timer: self.retrans_timer,
+            deadline: now + self.retrans_delay(1),
+            last_used: now,
+        }
+        Some(idx)
+
+    # An IPv6 address is reachable for a random time in [0.5, 1.5) of the
+    # configured reachable time (RFC 4861 section 6.3.4).
+    fn reachable_deadline(self: @&NeighborTable, now: u64) -> u64
+        let base: u64 = self.reachable_time as u64
+        if base == 0
+            return now + REACHABLE_TIME_MS as u64
+        now + base / 2 + (self.rng.next_u32() as u64) % base
+
+    # The wait before the `attempt`-th solicitation: RetransTimer, then
+    # twice that, and so on. `attempt` counts from one.
+    fn retrans_delay(self: @NeighborTable, attempt: i64) -> u64
+        (self.retrans_timer as u64) * ((1 << (attempt - 1)) as u64)
+
+    # Queue a view of `packet` on `idx`, dropping the oldest view when the
+    # queue is full.
+    fn enqueue(self: @&NeighborTable, idx: i64, packet: [u8])
+        if self.entries[idx].pending_count >= NEIGHBOR_PENDING_CAP
+            let next_head = (self.entries[idx].pending_head + 1) % NEIGHBOR_PENDING_CAP
+            self.entries[idx].pending_head = next_head
+            self.entries[idx].pending_count -= 1
+            self.queue_drops += 1
+        let head = self.entries[idx].pending_head
+        let tail = (head + self.entries[idx].pending_count) % NEIGHBOR_PENDING_CAP
+        self.entries[idx].pending[tail] = packet
+        self.entries[idx].pending_count += 1
+
+    # Resolve `addr` for a packet that is in `out_packet`. A cached MAC is
+    # returned with `Send`; otherwise the view is queued and the caller is
+    # told whether a solicitation is now due. The packet must outlive its
+    # entry.
+    pub fn resolve(self: @&NeighborTable, addr: Ipv6Addr, now: u64, out_packet: [u8]) -> Lookup
+        match self.find(addr)
+            Some(idx) =>
+                let state = self.entries[idx].state
+                match state
+                    NeighborState.Incomplete =>
+                        self.enqueue(idx, out_packet)
+                        Lookup.Queued
+                    NeighborState.Reachable =>
+                        self.entries[idx].last_used = now
+                        let mac: MacAddr = self.entries[idx].mac
+                        Lookup.Send(mac)
+                    NeighborState.Stale =>
+                        self.entries[idx].state = NeighborState.Delay
+                        self.entries[idx].deadline = now + DELAY_FIRST_PROBE_TIME_MS
+                        self.entries[idx].last_used = now
+                        let mac: MacAddr = self.entries[idx].mac
+                        Lookup.Send(mac)
+                    NeighborState.Delay =>
+                        self.entries[idx].last_used = now
+                        let mac: MacAddr = self.entries[idx].mac
+                        Lookup.Send(mac)
+                    NeighborState.Probe =>
+                        self.entries[idx].last_used = now
+                        let mac: MacAddr = self.entries[idx].mac
+                        Lookup.Send(mac)
+            None =>
+                match self.create(addr, now)
+                    Some(idx) =>
+                        self.enqueue(idx, out_packet)
+                        Lookup.Solicit
+                    None => Lookup.Dropped
+
+    # The next queued packet for `addr`, oldest first, or None.
+    pub fn take_pending(self: @&NeighborTable, addr: Ipv6Addr) -> Option<[u8]>
+        let idx = match self.find(addr)
+            Some(i) => i
+            None => return None
+        if self.entries[idx].pending_count == 0
+            return None
+        let view = self.entries[idx].pending[self.entries[idx].pending_head]
+        self.entries[idx].pending_head = (self.entries[idx].pending_head + 1) % NEIGHBOR_PENDING_CAP
+        self.entries[idx].pending_count -= 1
+        Some(view)
+
+    # Move `idx` to REACHABLE with `mac`, drawing a fresh jittered timer.
+    fn mark_reachable(self: @&NeighborTable, idx: i64, mac: MacAddr, router: bool, now: u64)
+        self.entries[idx].mac = mac
+        self.entries[idx].router = router
+        self.entries[idx].state = NeighborState.Reachable
+        self.entries[idx].deadline = self.reachable_deadline(now)
+
+    # Consume one parsed Neighbor Discovery message sent by `src`. A
+    # Neighbor Advertisement updates the cache; a Router Advertisement
+    # refreshes the timer defaults and the default-router table; the rest
+    # are ignored.
+    pub fn observe(
+        self: @&NeighborTable,
+        msg: NdpMessage,
+        src: Ipv6Addr,
+        now: u64,
+    ) -> NeighborObserved
+        match msg
+            NdpMessage.NeighborAdvertisement(router, solicited, override, target, options) =>
+                let flags = NaFlags {
+                    router: router,
+                    solicited: solicited,
+                    override: override,
+                }
+                self.observe_na(target, flags, @options, now)
+            NdpMessage.RouterAdvertisement(_, flags, lifetime, reachable, retrans, _) =>
+                let adv = RouterAdv {
+                    lifetime: lifetime,
+                    preference: flags.preference,
+                    reachable_time: reachable,
+                    retrans_timer: retrans,
+                }
+                self.observe_ra(src, adv, now)
+            NdpMessage.RouterSolicitation(_) => NeighborObserved.Ignored
+            NdpMessage.NeighborSolicitation(_, _) => NeighborObserved.Ignored
+            NdpMessage.Redirect(_, _, _) => NeighborObserved.Ignored
+
+    fn observe_na(
+        self: @&NeighborTable,
+        target: Ipv6Addr,
+        flags: NaFlags,
+        options: @NdpOptions,
+        now: u64,
+    ) -> NeighborObserved
+        let advertised = target_link_layer(options)
+        match self.find(target)
+            Some(idx) =>
+                let state = self.entries[idx].state
+                if state == NeighborState.Incomplete
+                    if not flags.solicited
+                        return NeighborObserved.Ignored
+                    let queued = self.entries[idx].pending_count
+                    match advertised
+                        Some(m) =>
+                            self.mark_reachable(idx, m, flags.router, now)
+                            NeighborObserved.Resolved(queued)
+                        None => NeighborObserved.Ignored
+                else
+                    var changed: bool = false
+                    match advertised
+                        Some(m) =>
+                            if flags.override or state != NeighborState.Reachable
+                                self.entries[idx].mac = m
+                                changed = true
+                        None => pass
+                    if flags.solicited
+                        let mac: MacAddr = self.entries[idx].mac
+                        self.mark_reachable(idx, mac, flags.router, now)
+                        NeighborObserved.Confirmed
+                    else if changed
+                        NeighborObserved.Updated
+                    else
+                        NeighborObserved.Ignored
+            None =>
+                if not flags.solicited
+                    return NeighborObserved.Ignored
+                match advertised
+                    Some(m) =>
+                        match self.create(target, now)
+                            Some(idx) =>
+                                self.mark_reachable(idx, m, flags.router, now)
+                                NeighborObserved.Added
+                            None => NeighborObserved.Full
+                    None => NeighborObserved.Ignored
+
+    fn observe_ra(
+        self: @&NeighborTable,
+        src: Ipv6Addr,
+        adv: RouterAdv,
+        now: u64,
+    ) -> NeighborObserved
+        if adv.reachable_time != 0
+            self.reachable_time = adv.reachable_time
+        if adv.retrans_timer != 0
+            self.retrans_timer = adv.retrans_timer
+        let idx = match self.router_find(src)
+            Some(i) => i
+            None =>
+                if adv.lifetime == 0
+                    return NeighborObserved.Ignored
+                let slot = self.router_slot()
+                self.routers[slot] = RouterEntry {
+                    addr: src,
+                    preference: adv.preference,
+                    deadline: 0,
+                    live: true,
+                }
+                slot
+        if adv.lifetime == 0
+            self.routers[idx].live = false
+            return NeighborObserved.RouterRemoved
+        self.routers[idx].preference = adv.preference
+        self.routers[idx].deadline = now + adv.lifetime as u64 * 1000
+        NeighborObserved.RouterRecorded
+
+    fn router_find(self: @NeighborTable, addr: Ipv6Addr) -> Option<i64>
+        for i in 0..NEIGHBOR_ROUTER_CAP
+            if self.routers[i].live and self.routers[i].addr.equals(@addr)
+                return Some(i)
+        None
+
+    # A free router slot, or the one expiring soonest (RFC 4861 section
+    # 6.3.5 lets a router be discarded to make room for another).
+    fn router_slot(self: @NeighborTable) -> i64
+        for i in 0..NEIGHBOR_ROUTER_CAP
+            if not self.routers[i].live
+                return i
+        var soonest: i64 = 0
+        for i in 1..NEIGHBOR_ROUTER_CAP
+            if self.routers[i].deadline < self.routers[soonest].deadline
+                soonest = i
+        soonest
+
+    # The deadline of the default router `addr`, ms, or None.
+    pub fn router_deadline(self: @NeighborTable, addr: Ipv6Addr) -> Option<u64>
+        match self.router_find(addr)
+            Some(idx) => Some(self.routers[idx].deadline)
+            None => None
+
+    # The advertised preference of the default router `addr`, or None.
+    pub fn router_preference(self: @NeighborTable, addr: Ipv6Addr) -> Option<RouterPreference>
+        match self.router_find(addr)
+            Some(idx) => Some(self.routers[idx].preference)
+            None => None
+
+    # The earliest deadline in either table, ms, or None when nothing is
+    # pending: when the caller's next `on_timer` has work to do. A STALE
+    # entry keeps the timestamp it went stale at but has no transition
+    # left, so it is skipped.
+    pub fn next_deadline(self: @NeighborTable) -> Option<u64>
+        var found: bool = false
+        var at: u64 = 0
+        for i in 0..NEIGHBOR_CACHE_CAP
+            if self.entries[i].live and self.entries[i].state != NeighborState.Stale
+                if not found or self.entries[i].deadline < at
+                    at = self.entries[i].deadline
+                    found = true
+        for i in 0..NEIGHBOR_ROUTER_CAP
+            if self.routers[i].live and (not found or self.routers[i].deadline < at)
+                at = self.routers[i].deadline
+                found = true
+        if not found
+            return None
+        Some(at)
+
+    # Advance every due timer and report what the caller must do. Entries
+    # keep their usual retry state, so a caller may call this again to
+    # drain anything a single buffer of events could not carry.
+    pub fn on_timer(self: @&NeighborTable, now: u64) -> NeighborTimers
+        var timers = NeighborTimers.new()
+        for i in 0..NEIGHBOR_CACHE_CAP
+            if not self.entries[i].live or now < self.entries[i].deadline
+                continue
+            let addr = self.entries[i].addr
+            match self.entries[i].state
+                NeighborState.Incomplete =>
+                    if self.entries[i].solicit < MAX_MULTICAST_SOLICIT
+                        self.entries[i].solicit += 1
+                        self.entries[i].deadline = now + self.retrans_delay(self.entries[i].solicit)
+                        timers.push(NeighborEvent.Solicit(addr))
+                    else
+                        let dropped = self.entries[i].pending_count
+                        self.send_drops += dropped
+                        self.entries[i].live = false
+                        timers.push(NeighborEvent.Failed(addr, dropped))
+                NeighborState.Reachable =>
+                    self.entries[i].state = NeighborState.Stale
+                    timers.push(NeighborEvent.Stale(addr))
+                NeighborState.Delay =>
+                    self.entries[i].state = NeighborState.Probe
+                    self.entries[i].solicit = 1
+                    self.entries[i].deadline = now + self.retrans_delay(1)
+                    let mac: MacAddr = self.entries[i].mac
+                    timers.push(NeighborEvent.Probe(addr, mac))
+                NeighborState.Probe =>
+                    if self.entries[i].solicit < MAX_UNICAST_SOLICIT
+                        self.entries[i].solicit += 1
+                        self.entries[i].deadline = now + self.retrans_delay(self.entries[i].solicit)
+                        let mac: MacAddr = self.entries[i].mac
+                        timers.push(NeighborEvent.Probe(addr, mac))
+                    else
+                        let dropped = self.entries[i].pending_count
+                        self.send_drops += dropped
+                        self.entries[i].live = false
+                        timers.push(NeighborEvent.Failed(addr, dropped))
+                NeighborState.Stale =>
+                    pass
+        for i in 0..NEIGHBOR_ROUTER_CAP
+            if self.routers[i].live and now >= self.routers[i].deadline
+                self.routers[i].live = false
+                timers.push(NeighborEvent.RouterExpired(self.routers[i].addr))
+        timers
+
+# The Target Link-Layer Address option of an advertisement, if present.
+fn target_link_layer(options: @NdpOptions) -> Option<MacAddr>
+    for i in 0..options.len()
+        match options.get(i)
+            Some(option) =>
+                match option
+                    NdpOption.TargetLinkLayerAddress(mac) => return Some(mac)
+                    _ => pass
+            None => pass
+    None
+
+# Write a Neighbor Solicitation sent by `src` (whose link-layer address is
+# `src_mac`) to `dst`, asking for `target`'s. The source link-layer option
+# is omitted when the source is unspecified, as duplicate address detection
+# requires (RFC 4861 section 7.2.1).
+pub fn ns_write(
+    src: @Ipv6Addr,
+    src_mac: MacAddr,
+    target: Ipv6Addr,
+    dst: @Ipv6Addr,
+    buf: [u8],
+) -> Result<i64, NdpBuildError>
+    var options = NdpOptions.new()
+    if not src.is_unspecified()
+        options.push(NdpOption.SourceLinkLayerAddress(src_mac))?
+    ndp_write(buf, src, dst, NdpMessage.NeighborSolicitation { target: target, options: options })
+
+# Write a Neighbor Advertisement announcing `target` (whose link-layer
+# address is `target_mac`) to `dst`. Its source is the target address
+# (RFC 4861 section 4.4).
+pub fn na_write(
+    target: Ipv6Addr,
+    target_mac: MacAddr,
+    flags: NaFlags,
+    dst: @Ipv6Addr,
+    buf: [u8],
+) -> Result<i64, NdpBuildError>
+    var options = NdpOptions.new()
+    options.push(NdpOption.TargetLinkLayerAddress(target_mac))?
+    ndp_write(buf, @target, dst, NdpMessage.NeighborAdvertisement {
+        router: flags.router,
+        solicited: flags.solicited,
+        override: flags.override,
+        target: target,
+        options: options,
+    })

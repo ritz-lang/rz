@@ -114,9 +114,6 @@ RITZLIB_ALLOWLIST = {
                   "production importer lands with Deckard",
     "bigint.ritz": "general-purpose arbitrary-precision integers for Rythoz "
                    "(epic #5182); its first production importer lands with Rythoz",
-    "rand.ritz": "seedable PRNGs for Rythoz's random module, z8's Math.random "
-                 "and the fuzzer (AGAST #5237); their first importers land with "
-                 "those tasks",
     "utf16.ritz": "UTF-16 units and WTF-8 for z8 and ritz-lsp (epic #5183); "
                   "its first production importer lands with them",
     "datetime.ritz": "civil-time conversion for Deckard and grab (epic #5188); "
