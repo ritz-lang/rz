@@ -4966,6 +4966,7 @@ struct Stopwatch
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `clock_gettime` | `fn(clock_id: i32) -> Result<Timespec, Errno>` | The time on `clock_id`; `Err(Inval)` for a clock the kernel doesn't have |
+| `clock_set_realtime` | `fn(unix_ns: u64) -> Result<(), Errno>` | Harland: set CLOCK_REALTIME to `unix_ns` (needs `CAP_TYPE_CLOCK`); `Err(Perm)` without it |
 | `now_nanos` | `fn() -> i64` | Current time in nanoseconds |
 | `now_micros` | `fn() -> i64` | Current time in microseconds |
 | `now_millis` | `fn() -> i64` | Current time in milliseconds |

@@ -156,6 +156,23 @@ fn sys_clock_gettime(clock_id: i32, ts: *Timespec) -> i32
 - **Returns**: 0, or EINVAL (a clock Harland has not got; a negative or
   non-normalised `req`), EFAULT
 
+#### SYS_CLOCK_SETTIME (95)
+
+```ritz
+# clock_settime(clock_id: i32, ts: *Timespec) -> i32
+fn sys_clock_settime(clock_id: i32, ts: *Timespec) -> i32
+```
+
+- Rebases CLOCK_REALTIME to `ts`, still advancing with the monotonic clock:
+  the wall-clock service (`/bin/netd`) calls it with an SNTP result (AGAST
+  #5288). Only CLOCK_REALTIME (0) may be set.
+- Requires `CAP_TYPE_CLOCK` with `CAP_RIGHT_WRITE`. The kernel grants it to
+  netd at spawn; no other process has it, and it is never inherited.
+- `tv_nsec` must be 0..999,999,999 and `tv_sec` must be non-negative and
+  representable in Unix nanoseconds.
+- **Returns**: 0, or EINVAL (another clock, or a time not normalised or
+  representable), EPERM (no clock capability), EFAULT
+
 #### SYS_RENAME (82)
 
 ```ritz
