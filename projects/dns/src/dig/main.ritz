@@ -1,0 +1,108 @@
+# src/dig/main.ritz - a dig-compatible DNS lookup on Linux
+#
+# Parses dig's command line, picks the server (the @server token, else the
+# first nameserver in /etc/resolv.conf), builds one recursive query, runs it
+# over UDP with retries, and prints dig's report.  The exit codes are dig's:
+# 0 answered, 9 no reply, 10 internal error.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { eprints, prints }
+import ritzlib.net_addr { IpAddr, SocketAddr }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import lib.build { build_query_with }
+import lib.cli { CliError, Options, parse, spec }
+import lib.config { default_server }
+import lib.output { render, render_short }
+import lib.resolve { ResolveError, resolve }
+import lib.udp { UdpTransport, random_query_id }
+
+const EXIT_ANSWERED: i32 = 0
+const EXIT_NO_REPLY: i32 = 9
+const EXIT_INTERNAL: i32 = 10
+
+# Report `message` on stderr and return the internal-error status.
+fn internal(message: StrView) -> i32
+    eprints("dig: ")
+    eprints(message)
+    eprints("\n")
+    EXIT_INTERNAL
+
+# Report a command-line failure and return its status.
+fn cli_code(e: CliError) -> i32
+    match e
+        CliError.Args(arg) =>
+            let arg_spec = spec()
+            arg_spec.error_print(@arg)
+            EXIT_INTERNAL
+        _ =>
+            let why: String = e.describe()
+            internal(why.as_view())
+
+# The server to query: the @server token, else /etc/resolv.conf.
+fn server_for(opts: @Options) -> Result<SocketAddr, i32>
+    match opts.server
+        Some(text) =>
+            match IpAddr.parse(text)
+                Ok(ip) =>
+                    Ok(SocketAddr.new(ip, opts.port as u16))
+                Err(_) =>
+                    Err(internal("the @server is not an IP address"))
+        None =>
+            match default_server()
+                Ok(s) => Ok(s)
+                Err(e) =>
+                    let why: String = e.describe()
+                    Err(internal(why.as_view()))
+
+# Send one query and print its answer; the exit status.
+fn query(opts: Options, server: SocketAddr) -> i32
+    var id: u16 = 0
+    match random_query_id()
+        Ok(v) => id = v
+        Err(e) => return internal(e.message())
+
+    var wire: Vec<u8> = vec_new<u8>()
+    match build_query_with(id, opts.name.as_view(), opts.qtype, opts.recurse)
+        Ok(q) => wire = q
+        Err(e) =>
+            let why: String = e.describe()
+            return internal(why.as_view())
+
+    var transport: UdpTransport = UdpTransport.new()
+    match resolve(@&transport, span_from_vec<u8>(@wire), @server, opts.timeout_ms, opts.tries)
+        Ok(answer) =>
+            var out: String = String.new()
+            if opts.short
+                render_short(@answer, @&out)
+            else
+                render(@answer, @&out)
+            prints(out.as_view())
+            let message = answer.message()
+            if message.header.truncated
+                return EXIT_NO_REPLY
+            return EXIT_ANSWERED
+        Err(e) =>
+            match e
+                ResolveError.NoReply =>
+                    eprint("dig: no reply from the server\n")
+                    EXIT_NO_REPLY
+                ResolveError.Transport(t) =>
+                    let why: String = t.describe()
+                    internal(why.as_view())
+                ResolveError.Parse(d) =>
+                    let why: String = d.describe()
+                    internal(why.as_view())
+
+# Parse `args` and run the lookup; the exit status.
+fn run(opts: Options) -> i32
+    match server_for(@opts)
+        Ok(server) => query(opts, server)
+        Err(code) => code
+
+pub fn main(args: Span<StrView>) -> i32
+    match parse(args.from(1))
+        Ok(opts) => run(opts)
+        Err(e) => cli_code(e)

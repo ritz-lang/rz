@@ -61,6 +61,11 @@ PINS = {
     # child and execs the built binary on a pty slave, as mausoleum's tests do;
     # ritzlib.process.exec is that process boundary.
     "dash": 1,
+    # dns: ritzlib.process.spawn_fn x4 in the UDP fixture tests.  The test's
+    # server must answer while the parent's transport waits, and spawn_fn is
+    # how ritzlib.testlib's capture runs a body; there is no higher-level
+    # "run this concurrently" helper (AGAST #5122).
+    "dns": 4,
     "goliath": 0,
     "harland": 10,
     "http": 0,
