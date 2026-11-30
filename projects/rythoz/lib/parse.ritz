@@ -1,0 +1,2644 @@
+# rythoz/parse.ritz - the YM1 recursive-descent parser and AST dumper.
+#
+# Source goes through the landed tokenizer into a token buffer, so the parser
+# can look ahead and re-read without a pushback API. INDENT and DEDENT drive
+# suites; a soft keyword is an ordinary NAME except where a statement rule
+# says otherwise. The tree is built in lib.ast's arena.
+#
+# The shape mirrors the grammar ritzgen will generate from
+# grammars/rythoz.grammar (DESIGN.md §2.1), so the switch is a swap. Every
+# literal keeps its value text; `dump` renders CPython 3.15.2's `ast.dump`
+# form, which is what the golden corpus pins.
+#
+# Recursion is bounded by MAX_PARSE_DEPTH: a hostile source is a SyntaxError,
+# never a stack overflow.
+
+import ritzlib.bigint { BigInt, bigint_from_radix }
+import ritzlib.float { format_f64, parse_f64 }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.ast { Ast, BinaryOp, BoolOp, CompareOp, ExprCtx, Literal, MAX_NEST_DEPTH,
+                 Node, NodeId, Seq, TextId, TextSeq, UnaryOp }
+import lib.chars { ascii_lower }
+import lib.token { Pos, Token, TokenKind, TokenizeError }
+import lib.tokenize { Tokenizer, tokenizer_new }
+
+# The deepest expression or statement nest a source may contain (DESIGN.md
+# §2.3). Deeper input is a SyntaxError naming this limit.
+pub const MAX_PARSE_DEPTH: i64 = MAX_NEST_DEPTH
+
+# A parser failure that is not the tokenizer's.
+pub struct SyntaxFault
+    message: String
+    line: i64                    # 1-based
+    column: i64                  # 0-based, as CPython reports it
+
+impl SyntaxFault
+    # The fault as one line, the shape a compiler diagnostic prints.
+    pub fn describe(self: @SyntaxFault) -> String
+        var out: String = string_new()
+        format_into(@&out, "line {self.line}, column {self.column}: {self.message.as_view()}")
+        out
+
+# Why a source did not parse.
+pub enum ParseError
+    Tokenize(TokenizeError)
+    Syntax(SyntaxFault)
+
+impl ParseError
+    # The failure as one line, naming its position when it has one.
+    pub fn describe(self: @ParseError) -> String
+        match self
+            Tokenize(e) =>
+                var out: String = string_new()
+                format_into(@&out, "line {e.line}, column {e.column}: {e.message.as_view()}")
+                out
+            Syntax(f) => f.describe()
+
+    # The 1-based line the failure was found on, or 0 when none is known.
+    pub fn line(self: @ParseError) -> i64
+        match self
+            Tokenize(e) => e.line
+            Syntax(f) => f.line
+
+    # The 0-based column the failure was found at, or 0 when none is known.
+    pub fn column(self: @ParseError) -> i64
+        match self
+            Tokenize(e) => e.column
+            Syntax(f) => f.column
+
+# The tokenizer's failure, widened to the parser's error type.
+fn tokenize_error(e: TokenizeError) -> ParseError
+    ParseError.Tokenize(e)
+
+# A parsed module: the arena that owns its nodes and the module handle.
+pub struct Parsed
+    ast: Ast
+    root: NodeId
+
+impl Parsed
+    # The tree's arena, lent for reading a node or its text.
+    pub fn ast(self: @Parsed) -> @Ast
+        @self.ast
+
+    # The module node's handle.
+    pub fn root(self: @Parsed) -> NodeId
+        self.root
+
+    # The CPython 3.15.2 `ast.dump` rendering of the module, the form the
+    # golden corpus records.
+    pub fn dump(self: @Parsed) -> Result<String, ParseError>
+        var out: String = string_new()
+        render_node(@self.ast, self.root, @&out)?
+        Ok(out)
+
+# The parser's mutable state. `owner` owns the decoded source that every
+# token's text views; `tokens` lives no longer than it.
+struct Parser
+    tokens: Vec<Token>
+    owner: Tokenizer
+    at: i64
+    depth: i64
+    ast: Ast
+
+fn malformed() -> ParseError
+    ParseError.Syntax(SyntaxFault {
+        message: string_from("malformed AST range"),
+        line: 0,
+        column: 0
+    })
+
+# Every token of `source` but the ones a parser never sees, into a buffer.
+fn gather(source: StrView) -> Result<Parser, ParseError>
+    var tz: Tokenizer = match tokenizer_new(source)
+        Ok(t) => t
+        Err(e) => return Err(tokenize_error(e))
+    var tokens: Vec<Token> = vec_with_cap<Token>(source.len() / 2 + 8)
+    loop
+        let tok: Token = match tz.next()
+            Ok(t) => t
+            Err(e) => return Err(tokenize_error(e))
+        let kind: TokenKind = tok.kind
+        if kind == TokenKind.Comment or kind == TokenKind.NL or kind == TokenKind.Encoding
+            continue
+        tokens.push(tok)
+        if kind == TokenKind.EndMarker
+            break
+    Ok(Parser {
+        tokens: tokens,
+        owner: tz,
+        at: 0,
+        depth: 0,
+        ast: Ast.new()
+    })
+
+impl Parser
+    # The token at the cursor, or the EndMarker once it is past the end.
+    fn peek(self: @&Parser) -> Token
+        let last: i64 = self.tokens.len - 1
+        if self.at >= last
+            return *self.tokens.get_ptr(last)
+        *self.tokens.get_ptr(self.at)
+
+    # The token `ahead` positions after the cursor, clamped to the EndMarker.
+    fn peek_at(self: @&Parser, ahead: i64) -> Token
+        let last: i64 = self.tokens.len - 1
+        let at: i64 = self.at + ahead
+        if at >= last
+            return *self.tokens.get_ptr(last)
+        *self.tokens.get_ptr(at)
+
+    # Move past one token, stopping on the EndMarker.
+    fn advance(self: @&Parser)
+        if self.at < self.tokens.len - 1
+            self.at += 1
+
+    fn kind(self: @&Parser) -> TokenKind
+        self.peek().kind
+
+    fn text(self: @&Parser) -> StrView
+        self.peek().text
+
+    # True when the cursor is on `op`.
+    fn is_op(self: @&Parser, op: StrView) -> bool
+        let tok: Token = self.peek()
+        tok.kind == TokenKind.Op and tok.text.eq(op)
+
+    # True when the token `ahead` after the cursor is `op`.
+    fn is_op_at(self: @&Parser, ahead: i64, op: StrView) -> bool
+        let tok: Token = self.peek_at(ahead)
+        tok.kind == TokenKind.Op and tok.text.eq(op)
+
+    # True when the cursor is on the identifier `word`.
+    fn is_name(self: @&Parser, word: StrView) -> bool
+        let tok: Token = self.peek()
+        tok.kind == TokenKind.Name and tok.text.eq(word)
+
+    fn eat_op(self: @&Parser, op: StrView) -> bool
+        if self.is_op(op)
+            self.advance()
+            return true
+        false
+
+    fn expect_op(self: @&Parser, op: StrView) -> Result<(), ParseError>
+        if self.eat_op(op)
+            return Ok(())
+        Err(self.unexpected(op))
+
+    fn expect_name(self: @&Parser, word: StrView) -> Result<(), ParseError>
+        if self.is_name(word)
+            self.advance()
+            return Ok(())
+        Err(self.unexpected(word))
+
+    # A failure at the cursor naming what was expected there.
+    fn unexpected(self: @&Parser, expected: StrView) -> ParseError
+        let tok: Token = self.peek()
+        var message: String = string_new()
+        format_into(@&message, "expected {expected}, found {tok.kind.name()} `{tok.text}`")
+        ParseError.Syntax(SyntaxFault {
+            message: message,
+            line: tok.start.line,
+            column: tok.start.col
+        })
+
+    # A failure with `message` at the cursor.
+    fn fault(self: @&Parser, message: StrView) -> ParseError
+        let tok: Token = self.peek()
+        ParseError.Syntax(SyntaxFault {
+            message: string_from(message),
+            line: tok.start.line,
+            column: tok.start.col
+        })
+
+    fn too_deep(self: @&Parser) -> ParseError
+        var message: String = string_new()
+        format_into(@&message, "nesting exceeds {MAX_PARSE_DEPTH} levels")
+        self.fault(message.as_view())
+
+    # A node in the tree.
+    fn add(self: @&Parser, node: Node) -> NodeId
+        self.ast.add(node)
+
+    # Interned text, viewed from the tree.
+    fn intern(self: @&Parser, text: StrView) -> TextId
+        self.ast.intern(text)
+
+    fn seq_of(self: @&Parser, items: [NodeId]) -> Seq
+        self.ast.seq(items)
+
+    fn seq_one(self: @&Parser, id: NodeId) -> Seq
+        let items: [1]NodeId = [id]
+        self.ast.seq(@items)
+
+    fn seq_empty(self: @&Parser) -> Seq
+        var items: Vec<NodeId> = vec_new<NodeId>()
+        self.ast.seq(@items)
+
+    fn text_seq_one(self: @&Parser, id: TextId) -> TextSeq
+        let items: [1]TextId = [id]
+        self.ast.text_seq(@items)
+
+    fn text_seq_empty(self: @&Parser) -> TextSeq
+        var items: Vec<TextId> = vec_new<TextId>()
+        self.ast.text_seq(@items)
+
+    fn text_seq_of(self: @&Parser, items: [TextId]) -> TextSeq
+        self.ast.text_seq(items)
+
+    # True at the token that ends a simple statement.
+    fn at_statement_end(self: @&Parser) -> bool
+        let k: TokenKind = self.kind()
+        k == TokenKind.Newline or k == TokenKind.Dedent or k == TokenKind.EndMarker or
+            self.is_op(";")
+
+    # True at a token that can start an expression.
+    fn starts_expression(self: @&Parser) -> bool
+        let tok: Token = self.peek()
+        match tok.kind
+            Name => true
+            Number => true
+            StringLit => true
+            FStringStart => true
+            TStringStart => true
+            Op =>
+                tok.text.eq("(") or tok.text.eq("[") or tok.text.eq("{") or
+                    tok.text.eq("...") or tok.text.eq("*") or tok.text.eq("+") or
+                    tok.text.eq("-") or tok.text.eq("~")
+            _ => false
+
+# ============================================================================
+# String and number literals
+# ============================================================================
+
+# A decoded string literal: its value bytes and whether it is a `b"..."`.
+struct DecodedText
+    text: String
+    bytes: bool
+
+fn hex_digit(b: u8) -> i64
+    if b >= '0' and b <= '9'
+        return (b - '0') as i64
+    if b >= 'a' and b <= 'f'
+        return (b - 'a') as i64 + 10
+    if b >= 'A' and b <= 'F'
+        return (b - 'A') as i64 + 10
+    -1
+
+# Append Unicode scalar `cp` as UTF-8; false when it is not a scalar value.
+fn append_codepoint(out: @&String, cp: i64) -> bool
+    if cp < 0 or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF)
+        return false
+    if cp < 0x80
+        put_char(out, cp as u8)
+    else if cp < 0x800
+        put_char(out, (0xC0 | (cp >> 6)) as u8)
+        put_char(out, (0x80 | (cp & 0x3F)) as u8)
+    else if cp < 0x10000
+        put_char(out, (0xE0 | (cp >> 12)) as u8)
+        put_char(out, (0x80 | ((cp >> 6) & 0x3F)) as u8)
+        put_char(out, (0x80 | (cp & 0x3F)) as u8)
+    else
+        put_char(out, (0xF0 | (cp >> 18)) as u8)
+        put_char(out, (0x80 | ((cp >> 12) & 0x3F)) as u8)
+        put_char(out, (0x80 | ((cp >> 6) & 0x3F)) as u8)
+        put_char(out, (0x80 | (cp & 0x3F)) as u8)
+    true
+
+# Read `n` hexadecimal digits at `at`; the value, or -1 past the end.
+fn read_hex(body: StrView, at: i64, n: i64) -> i64
+    if at + n > body.len
+        return -1
+    var value: i64 = 0
+    for i in at..(at + n)
+        let digit: i64 = hex_digit(body.get(i))
+        if digit < 0
+            return -1
+        value = value * 16 + digit
+    value
+
+# Append the value of `body` with backslash escapes processed, unless `raw`.
+# False on a malformed escape for the literal's kind.
+fn append_decoded(out: @&String, body: StrView, raw: bool, bytes: bool) -> bool
+    var i: i64 = 0
+    while i < body.len
+        let c: u8 = body.get(i)
+        if c != '\\' or raw
+            put_char(out, c)
+            i += 1
+            continue
+        i += 1
+        if i >= body.len
+            put_char(out, '\\')
+            break
+        let e: u8 = body.get(i)
+        if e == '\n'
+            i += 1
+            continue
+        if e == '\r' and i + 1 < body.len and body.get(i + 1) == '\n'
+            i += 2
+            continue
+        if e == '\\'
+            put_char(out, '\\')
+        else if e == '\''
+            put_char(out, '\'')
+        else if e == '"'
+            put_char(out, '"')
+        else if e == 'a'
+            put_char(out, 7)
+        else if e == 'b'
+            put_char(out, 8)
+        else if e == 'f'
+            put_char(out, 12)
+        else if e == 'n'
+            put_char(out, 10)
+        else if e == 'r'
+            put_char(out, 13)
+        else if e == 't'
+            put_char(out, 9)
+        else if e == 'v'
+            put_char(out, 11)
+        else if e == 'x'
+            let value: i64 = read_hex(body, i + 1, 2)
+            if value < 0
+                return false
+            put_char(out, value as u8)
+            i += 2
+        else if e >= '0' and e <= '7'
+            var value: i64 = 0
+            var taken: i64 = 0
+            while taken < 3 and i < body.len
+                let d: u8 = body.get(i)
+                if d < '0' or d > '7'
+                    break
+                value = value * 8 + ((d - '0') as i64)
+                i += 1
+                taken += 1
+            if bytes and value > 0xFF
+                return false
+            i -= 1
+            if bytes
+                put_char(out, value as u8)
+            else if not append_codepoint(out, value)
+                return false
+        else if e == 'u' or e == 'U'
+            if bytes
+                return false
+            let width: i64 = if e == 'u' then 4 else 8
+            let value: i64 = read_hex(body, i + 1, width)
+            if value < 0 or not append_codepoint(out, value)
+                return false
+            i += width
+        else
+            put_char(out, '\\')
+            put_char(out, e)
+        i += 1
+    true
+
+# Decode one plain string token (prefix and quotes included), or None when
+# its escapes are malformed for its kind.
+fn decode_string(raw: StrView) -> Option<DecodedText>
+    var i: i64 = 0
+    var raw_flag: bool = false
+    var is_bytes: bool = false
+    while i < raw.len
+        let c: u8 = raw.get(i)
+        if c == '\'' or c == '"'
+            break
+        let lower: u8 = ascii_lower(c)
+        if lower == 'r'
+            raw_flag = true
+        if lower == 'b'
+            is_bytes = true
+        i += 1
+    if i >= raw.len
+        return None
+    let q: u8 = raw.get(i)
+    var quote_width: i64 = 1
+    if i + 2 < raw.len and raw.get(i + 1) == q and raw.get(i + 2) == q
+        quote_width = 3
+    let body: StrView = raw.slice(i + quote_width, raw.len - quote_width)
+    var out: String = string_new()
+    if not append_decoded(@&out, body, raw_flag, is_bytes)
+        return None
+    Some(DecodedText { text: out, bytes: is_bytes })
+
+fn is_float_text(text: StrView) -> bool
+    for b in text
+        if b == '.' or b == 'e' or b == 'E'
+            return true
+    false
+
+impl Parser
+    # The literal text of a number token: decimal int digits, float repr, or
+    # the imaginary component's digits followed by `j`. None when the token is
+    # malformed, which the tokenizer should already have refused.
+    fn number_literal(self: @&Parser, raw: StrView) -> Option<Literal>
+        var clean: String = string_new()
+        for b in raw
+            if b != '_'
+                clean.push(b)
+        var body: StrView = clean.as_view()
+        var imaginary: bool = false
+        if body.len > 0
+            let last: u8 = body.get(body.len - 1)
+            if last == 'j' or last == 'J'
+                imaginary = true
+                body = body.take(body.len - 1)
+        if body.len == 0
+            return None
+        let float_text: bool = is_float_text(body)
+        var numeric: String = string_new()
+        if float_text
+            let value: f64 = match parse_f64(body)
+                Ok(v) => v
+                Err(_) => return None
+            numeric = format_f64(value)
+        else
+            var radix: i64 = 10
+            var digits: StrView = body
+            if body.len > 2 and body.get(0) == '0'
+                let marker: u8 = ascii_lower(body.get(1))
+                if marker == 'x'
+                    radix = 16
+                    digits = body.skip(2)
+                else if marker == 'o'
+                    radix = 8
+                    digits = body.skip(2)
+                else if marker == 'b'
+                    radix = 2
+                    digits = body.skip(2)
+            let number: BigInt = match bigint_from_radix(digits, radix)
+                Ok(n) => n
+                Err(_) => return None
+            numeric = number.to_decimal()
+        if imaginary
+            numeric.push('j')
+            return Some(Literal.Imag(self.intern(numeric.as_view())))
+        if float_text
+            return Some(Literal.Float(self.intern(numeric.as_view())))
+        Some(Literal.Int(self.intern(numeric.as_view())))
+
+# ============================================================================
+# The dumper: CPython 3.15.2 `ast.dump` text
+# ============================================================================
+
+# The dumper's writes return nothing, so every match arm yields unit and the
+# arms of one match stay one type.
+fn put_char(out: @&String, b: u8)
+    put_char(out, b)
+
+fn put_text(out: @&String, s: StrView)
+    put_text(out, s)
+
+fn put_int(out: @&String, n: i64)
+    put_int(out, n)
+
+# Append Python's repr of `text`, quoted with `'` unless only `"` can quote
+# it. Bytes escape every non-ASCII byte; a str keeps its printable UTF-8.
+fn append_repr(out: @&String, text: StrView, bytes: bool)
+    var has_single: bool = false
+    var has_double: bool = false
+    for b in text
+        if b == '\''
+            has_single = true
+        if b == '"'
+            has_double = true
+    var quote: u8 = '\''
+    if has_single and not has_double
+        quote = '"'
+    if bytes
+        put_char(out, 'b')
+    put_char(out, quote)
+    for b in text
+        if b == '\\'
+            put_text(out, "\\\\")
+        else if b == quote
+            put_char(out, '\\')
+            put_char(out, b)
+        else if b == '\n'
+            put_text(out, "\\n")
+        else if b == '\r'
+            put_text(out, "\\r")
+        else if b == '\t'
+            put_text(out, "\\t")
+        else if b < 0x20 or b == 0x7F or (bytes and b >= 0x80)
+            put_text(out, "\\x")
+            append_hex_byte(out, b)
+        else
+            put_char(out, b)
+    put_char(out, quote)
+
+fn append_hex_byte(out: @&String, b: u8)
+    let high: u8 = b >> 4
+    let low: u8 = b & 0x0F
+    put_char(out, hex_char(high))
+    put_char(out, hex_char(low))
+
+fn hex_char(n: u8) -> u8
+    if n < 10
+        return '0' + n
+    'a' + (n - 10)
+
+fn binary_name(op: BinaryOp) -> StrView
+    match op
+        Add => "Add"
+        Sub => "Sub"
+        Mult => "Mult"
+        MatMult => "MatMult"
+        Div => "Div"
+        Mod => "Mod"
+        Pow => "Pow"
+        LShift => "LShift"
+        RShift => "RShift"
+        BitOr => "BitOr"
+        BitXor => "BitXor"
+        BitAnd => "BitAnd"
+        FloorDiv => "FloorDiv"
+
+fn unary_name(op: UnaryOp) -> StrView
+    match op
+        Invert => "Invert"
+        Not => "Not"
+        UAdd => "UAdd"
+        USub => "USub"
+
+fn bool_name(op: BoolOp) -> StrView
+    match op
+        And => "And"
+        Or => "Or"
+
+fn compare_name(op: CompareOp) -> StrView
+    match op
+        Eq => "Eq"
+        NotEq => "NotEq"
+        Lt => "Lt"
+        LtE => "LtE"
+        Gt => "Gt"
+        GtE => "GtE"
+        In => "In"
+        NotIn => "NotIn"
+        Is => "Is"
+        IsNot => "IsNot"
+
+fn ctx_name(ctx: ExprCtx) -> StrView
+    match ctx
+        Load => "Load"
+        Store => "Store"
+        Del => "Del"
+
+fn append_operator(out: @&String, name: StrView)
+    put_text(out, name)
+    put_text(out, "()")
+
+# `, ` before a field that is not the first.
+fn field(out: @&String, first: @&bool, name: StrView)
+    if not *first
+        put_text(out, ", ")
+    *first = false
+    put_text(out, name)
+    put_char(out, '=')
+
+fn render_node(ast: @Ast, id: NodeId, out: @&String) -> Result<(), ParseError>
+    match ast.get(id)
+        Some(node) => render(ast, node, out)
+        None => Err(malformed())
+
+fn render_seq(ast: @Ast, seq: Seq, out: @&String) -> Result<(), ParseError>
+    match ast.seq_items(seq)
+        Some(items) =>
+            put_char(out, '[')
+            for i in 0..items.len
+                if i > 0
+                    put_text(out, ", ")
+                render_node(ast, items[i], out)?
+            put_char(out, ']')
+            Ok(())
+        None => Err(malformed())
+
+fn append_text(ast: @Ast, id: TextId, out: @&String) -> Result<(), ParseError>
+    match ast.text(id)
+        Some(text) =>
+            append_repr(out, text, false)
+            Ok(())
+        None => Err(malformed())
+
+fn render_text_seq(ast: @Ast, seq: TextSeq, out: @&String) -> Result<(), ParseError>
+    match ast.text_items(seq)
+        Some(items) =>
+            put_char(out, '[')
+            for i in 0..items.len
+                if i > 0
+                    put_text(out, ", ")
+                append_text(ast, items[i], out)?
+            put_char(out, ']')
+            Ok(())
+        None => Err(malformed())
+
+fn append_repr_text(ast: @Ast, id: TextId, bytes: bool, out: @&String) -> Result<(), ParseError>
+    match ast.text(id)
+        Some(text) =>
+            append_repr(out, text, bytes)
+            Ok(())
+        None => Err(malformed())
+
+fn render_literal(ast: @Ast, lit: Literal, out: @&String) -> Result<(), ParseError>
+    match lit
+        NoneLit => put_text(out, "None")
+        Bool(value) =>
+            if value
+                put_text(out, "True")
+            else
+                put_text(out, "False")
+        Ellipsis => put_text(out, "Ellipsis")
+        Int(id) => append_text(ast, id, out)?
+        Float(id) => append_text(ast, id, out)?
+        Imag(id) => append_text(ast, id, out)?
+        Str(id) => append_repr_text(ast, id, false, out)?
+        Bytes(id) => append_repr_text(ast, id, true, out)?
+    Ok(())
+
+# Render the `ctx=` field of a context-bearing node, omitting Load.
+fn render_ctx_field(out: @&String, first: @&bool, ctx: ExprCtx)
+    if ctx != ExprCtx.Load
+        field(out, first, "ctx")
+        append_operator(out, ctx_name(ctx))
+
+# The two fields of a Dict's entry node, copied out of the arena.
+fn dict_entry(ast: @Ast, id: NodeId) -> Result<(Seq, NodeId), ParseError>
+    match ast.get(id)
+        Some(node) =>
+            match node
+                DictEntry { key, value } => Ok((key, value))
+                _ => Err(malformed())
+        None => Err(malformed())
+
+# True when `id` is the NoValue hole of kw_defaults.
+fn is_no_value(ast: @Ast, id: NodeId) -> bool
+    match ast.get(id)
+        Some(node) =>
+            match node
+                NoValue => true
+                _ => false
+        None => false
+
+fn render_kw_defaults(ast: @Ast, seq: Seq, out: @&String) -> Result<(), ParseError>
+    match ast.seq_items(seq)
+        Some(items) =>
+            put_char(out, '[')
+            for i in 0..items.len
+                if i > 0
+                    put_text(out, ", ")
+                if is_no_value(ast, items[i])
+                    put_text(out, "None")
+                else
+                    render_node(ast, items[i], out)?
+            put_char(out, ']')
+            Ok(())
+        None => Err(malformed())
+
+# How many children a range holds; a range that is not inside the tree is
+# malformed, so every field goes through a length check.
+fn seq_len(ast: @Ast, seq: Seq) -> Result<i64, ParseError>
+    match ast.seq_items(seq)
+        Some(items) => Ok(items.len)
+        None => Err(malformed())
+
+fn text_seq_len(ast: @Ast, seq: TextSeq) -> Result<i64, ParseError>
+    match ast.text_items(seq)
+        Some(items) => Ok(items.len)
+        None => Err(malformed())
+
+fn append_text_first(ast: @Ast, seq: TextSeq, out: @&String) -> Result<(), ParseError>
+    match ast.text_items(seq)
+        Some(items) =>
+            if items.len == 0
+                return Err(malformed())
+            append_text(ast, items[0], out)
+        None => Err(malformed())
+
+fn render(ast: @Ast, node: @Node, out: @&String) -> Result<(), ParseError>
+    var first: bool = true
+    match node
+        Module(body) =>
+            put_text(out, "Module(body=")
+            render_seq(ast, body, out)?
+            put_char(out, ')')
+        ExprStmt(value) =>
+            put_text(out, "Expr(value=")
+            render_node(ast, value, out)?
+            put_char(out, ')')
+        Assign { targets, value } =>
+            put_text(out, "Assign(")
+            field(out, @&first, "targets")
+            render_seq(ast, targets, out)?
+            field(out, @&first, "value")
+            render_node(ast, value, out)?
+            put_char(out, ')')
+        AugAssign { target, op, value } =>
+            put_text(out, "AugAssign(")
+            field(out, @&first, "target")
+            render_node(ast, target, out)?
+            field(out, @&first, "op")
+            append_operator(out, binary_name(op))
+            field(out, @&first, "value")
+            render_node(ast, value, out)?
+            put_char(out, ')')
+        AnnAssign { target, annotation, value, simple } =>
+            put_text(out, "AnnAssign(")
+            field(out, @&first, "target")
+            render_node(ast, target, out)?
+            field(out, @&first, "annotation")
+            render_node(ast, annotation, out)?
+            if seq_len(ast, value)? > 0
+                field(out, @&first, "value")
+                render_seq_only(ast, value, out)?
+            field(out, @&first, "simple")
+            if simple
+                put_int(out, 1)
+            else
+                put_int(out, 0)
+            put_char(out, ')')
+        If { test, body, orelse } =>
+            put_text(out, "If(")
+            field(out, @&first, "test")
+            render_node(ast, test, out)?
+            field(out, @&first, "body")
+            render_seq(ast, body, out)?
+            if seq_len(ast, orelse)? > 0
+                field(out, @&first, "orelse")
+                render_seq(ast, orelse, out)?
+            put_char(out, ')')
+        While { test, body, orelse } =>
+            put_text(out, "While(")
+            field(out, @&first, "test")
+            render_node(ast, test, out)?
+            field(out, @&first, "body")
+            render_seq(ast, body, out)?
+            if seq_len(ast, orelse)? > 0
+                field(out, @&first, "orelse")
+                render_seq(ast, orelse, out)?
+            put_char(out, ')')
+        For { target, iter, body, orelse, is_async } =>
+            if is_async
+                put_text(out, "AsyncFor(")
+            else
+                put_text(out, "For(")
+            field(out, @&first, "target")
+            render_node(ast, target, out)?
+            field(out, @&first, "iter")
+            render_node(ast, iter, out)?
+            field(out, @&first, "body")
+            render_seq(ast, body, out)?
+            if seq_len(ast, orelse)? > 0
+                field(out, @&first, "orelse")
+                render_seq(ast, orelse, out)?
+            put_char(out, ')')
+        With { items, body, is_async } =>
+            if is_async
+                put_text(out, "AsyncWith(")
+            else
+                put_text(out, "With(")
+            field(out, @&first, "items")
+            render_seq(ast, items, out)?
+            field(out, @&first, "body")
+            render_seq(ast, body, out)?
+            put_char(out, ')')
+        Try { body, handlers, orelse, finalbody } =>
+            put_text(out, "Try(")
+            field(out, @&first, "body")
+            render_seq(ast, body, out)?
+            if seq_len(ast, handlers)? > 0
+                field(out, @&first, "handlers")
+                render_seq(ast, handlers, out)?
+            if seq_len(ast, orelse)? > 0
+                field(out, @&first, "orelse")
+                render_seq(ast, orelse, out)?
+            if seq_len(ast, finalbody)? > 0
+                field(out, @&first, "finalbody")
+                render_seq(ast, finalbody, out)?
+            put_char(out, ')')
+        FunctionDef { name, args, body, decorators, is_async } =>
+            if is_async
+                put_text(out, "AsyncFunctionDef(")
+            else
+                put_text(out, "FunctionDef(")
+            field(out, @&first, "name")
+            append_text(ast, name, out)?
+            field(out, @&first, "args")
+            render_node(ast, args, out)?
+            field(out, @&first, "body")
+            render_seq(ast, body, out)?
+            if seq_len(ast, decorators)? > 0
+                field(out, @&first, "decorator_list")
+                render_seq(ast, decorators, out)?
+            put_char(out, ')')
+        ClassDef { name, bases, keywords, body, decorators } =>
+            put_text(out, "ClassDef(")
+            field(out, @&first, "name")
+            append_text(ast, name, out)?
+            if seq_len(ast, bases)? > 0
+                field(out, @&first, "bases")
+                render_seq(ast, bases, out)?
+            if seq_len(ast, keywords)? > 0
+                field(out, @&first, "keywords")
+                render_seq(ast, keywords, out)?
+            field(out, @&first, "body")
+            render_seq(ast, body, out)?
+            if seq_len(ast, decorators)? > 0
+                field(out, @&first, "decorator_list")
+                render_seq(ast, decorators, out)?
+            put_char(out, ')')
+        Return { value } =>
+            put_text(out, "Return(")
+            if seq_len(ast, value)? > 0
+                put_text(out, "value=")
+                render_seq_only(ast, value, out)?
+            put_char(out, ')')
+        Raise { exc, cause } =>
+            put_text(out, "Raise(")
+            if seq_len(ast, exc)? > 0
+                field(out, @&first, "exc")
+                render_seq_only(ast, exc, out)?
+            if seq_len(ast, cause)? > 0
+                field(out, @&first, "cause")
+                render_seq_only(ast, cause, out)?
+            put_char(out, ')')
+        Yield { value } =>
+            put_text(out, "Yield(")
+            if seq_len(ast, value)? > 0
+                put_text(out, "value=")
+                render_seq_only(ast, value, out)?
+            put_char(out, ')')
+        YieldFrom { value } =>
+            put_text(out, "YieldFrom(value=")
+            render_node(ast, value, out)?
+            put_char(out, ')')
+        Assert { test, msg } =>
+            put_text(out, "Assert(")
+            field(out, @&first, "test")
+            render_node(ast, test, out)?
+            if seq_len(ast, msg)? > 0
+                field(out, @&first, "msg")
+                render_seq_only(ast, msg, out)?
+            put_char(out, ')')
+        Import { names } =>
+            put_text(out, "Import(")
+            field(out, @&first, "names")
+            render_seq(ast, names, out)?
+            put_text(out, ", is_lazy=0)")
+        ImportFrom { module, names, level } =>
+            put_text(out, "ImportFrom(")
+            if text_seq_len(ast, module)? > 0
+                field(out, @&first, "module")
+                append_text_first(ast, module, out)?
+            field(out, @&first, "names")
+            render_seq(ast, names, out)?
+            put_text(out, ", level=")
+            put_int(out, level)
+            put_text(out, ", is_lazy=0)")
+        Global { names } =>
+            put_text(out, "Global(")
+            field(out, @&first, "names")
+            render_text_seq(ast, names, out)?
+            put_char(out, ')')
+        Nonlocal { names } =>
+            put_text(out, "Nonlocal(")
+            field(out, @&first, "names")
+            render_text_seq(ast, names, out)?
+            put_char(out, ')')
+        Pass => put_text(out, "Pass()")
+        Break => put_text(out, "Break()")
+        Continue => put_text(out, "Continue()")
+        Delete { targets } =>
+            put_text(out, "Delete(")
+            field(out, @&first, "targets")
+            render_seq(ast, targets, out)?
+            put_char(out, ')')
+        Constant(lit) =>
+            put_text(out, "Constant(value=")
+            render_literal(ast, lit, out)?
+            put_char(out, ')')
+        JoinedStr { values } =>
+            put_text(out, "JoinedStr(")
+            field(out, @&first, "values")
+            render_seq(ast, values, out)?
+            put_char(out, ')')
+        FormattedValue { value, conversion, format_spec } =>
+            put_text(out, "FormattedValue(")
+            field(out, @&first, "value")
+            render_node(ast, value, out)?
+            field(out, @&first, "conversion")
+            put_int(out, conversion)
+            if seq_len(ast, format_spec)? > 0
+                field(out, @&first, "format_spec")
+                render_seq_only(ast, format_spec, out)?
+            put_char(out, ')')
+        Name { id, ctx } =>
+            put_text(out, "Name(")
+            field(out, @&first, "id")
+            append_text(ast, id, out)?
+            render_ctx_field(out, @&first, ctx)
+            put_char(out, ')')
+        Unary { op, operand } =>
+            put_text(out, "UnaryOp(")
+            field(out, @&first, "op")
+            append_operator(out, unary_name(op))
+            field(out, @&first, "operand")
+            render_node(ast, operand, out)?
+            put_char(out, ')')
+        Binary { op, left, right } =>
+            put_text(out, "BinOp(")
+            field(out, @&first, "left")
+            render_node(ast, left, out)?
+            field(out, @&first, "op")
+            append_operator(out, binary_name(op))
+            field(out, @&first, "right")
+            render_node(ast, right, out)?
+            put_char(out, ')')
+        Bool { op, values } =>
+            put_text(out, "BoolOp(")
+            field(out, @&first, "op")
+            append_operator(out, bool_name(op))
+            field(out, @&first, "values")
+            render_seq(ast, values, out)?
+            put_char(out, ')')
+        Compare { left, ops, comparators } =>
+            put_text(out, "Compare(")
+            field(out, @&first, "left")
+            render_node(ast, left, out)?
+            field(out, @&first, "ops")
+            match ast.op_items(ops)
+                Some(found) =>
+                    put_char(out, '[')
+                    for i in 0..found.len
+                        if i > 0
+                            put_text(out, ", ")
+                        append_operator(out, compare_name(found[i]))
+                    put_char(out, ']')
+                None => return Err(malformed())
+            field(out, @&first, "comparators")
+            render_seq(ast, comparators, out)?
+            put_char(out, ')')
+        Call { func, args, keywords } =>
+            put_text(out, "Call(")
+            field(out, @&first, "func")
+            render_node(ast, func, out)?
+            if seq_len(ast, args)? > 0
+                field(out, @&first, "args")
+                render_seq(ast, args, out)?
+            if seq_len(ast, keywords)? > 0
+                field(out, @&first, "keywords")
+                render_seq(ast, keywords, out)?
+            put_char(out, ')')
+        Attribute { value, attr, ctx } =>
+            put_text(out, "Attribute(")
+            field(out, @&first, "value")
+            render_node(ast, value, out)?
+            field(out, @&first, "attr")
+            append_text(ast, attr, out)?
+            render_ctx_field(out, @&first, ctx)
+            put_char(out, ')')
+        Subscript { value, slice, ctx } =>
+            put_text(out, "Subscript(")
+            field(out, @&first, "value")
+            render_node(ast, value, out)?
+            field(out, @&first, "slice")
+            render_node(ast, slice, out)?
+            render_ctx_field(out, @&first, ctx)
+            put_char(out, ')')
+        Slice { lower, upper, step } =>
+            put_text(out, "Slice(")
+            if seq_len(ast, lower)? > 0
+                field(out, @&first, "lower")
+                render_seq_only(ast, lower, out)?
+            if seq_len(ast, upper)? > 0
+                field(out, @&first, "upper")
+                render_seq_only(ast, upper, out)?
+            if seq_len(ast, step)? > 0
+                field(out, @&first, "step")
+                render_seq_only(ast, step, out)?
+            put_char(out, ')')
+        Starred { value, ctx } =>
+            put_text(out, "Starred(")
+            field(out, @&first, "value")
+            render_node(ast, value, out)?
+            render_ctx_field(out, @&first, ctx)
+            put_char(out, ')')
+        List { elts, ctx } =>
+            put_text(out, "List(")
+            if seq_len(ast, elts)? > 0
+                field(out, @&first, "elts")
+                render_seq(ast, elts, out)?
+            render_ctx_field(out, @&first, ctx)
+            put_char(out, ')')
+        Tuple { elts, ctx } =>
+            put_text(out, "Tuple(")
+            if seq_len(ast, elts)? > 0
+                field(out, @&first, "elts")
+                render_seq(ast, elts, out)?
+            render_ctx_field(out, @&first, ctx)
+            put_char(out, ')')
+        Set { elts } =>
+            put_text(out, "Set(")
+            if seq_len(ast, elts)? > 0
+                field(out, @&first, "elts")
+                render_seq(ast, elts, out)?
+            put_char(out, ')')
+        Dict { items } =>
+            match ast.seq_items(items)
+                Some(entries) =>
+                    if entries.len > 0
+                        put_text(out, "Dict(keys=[")
+                        for i in 0..entries.len
+                            if i > 0
+                                put_text(out, ", ")
+                            let (key, _) = dict_entry(ast, entries[i])?
+                            match ast.seq_items(key)
+                                Some(keys) =>
+                                    if keys.len > 0
+                                        render_node(ast, keys[0], out)?
+                                        pass
+                                    else
+                                        put_text(out, "None")
+                                        pass
+                                None => return Err(malformed())
+                        put_text(out, "], values=[")
+                        for i in 0..entries.len
+                            if i > 0
+                                put_text(out, ", ")
+                            let (_, value) = dict_entry(ast, entries[i])?
+                            render_node(ast, value, out)?
+                        put_text(out, "])")
+                    else
+                        put_text(out, "Dict()")
+                None => return Err(malformed())
+        DictEntry { key, value } =>
+            put_text(out, "DictEntry(key=")
+            render_seq(ast, key, out)?
+            put_text(out, ", value=")
+            render_node(ast, value, out)?
+            put_char(out, ')')
+        IfExp { test, body, orelse } =>
+            put_text(out, "IfExp(")
+            field(out, @&first, "test")
+            render_node(ast, test, out)?
+            field(out, @&first, "body")
+            render_node(ast, body, out)?
+            field(out, @&first, "orelse")
+            render_node(ast, orelse, out)?
+            put_char(out, ')')
+        ListComp { elt, generators } =>
+            put_text(out, "ListComp(")
+            field(out, @&first, "elt")
+            render_node(ast, elt, out)?
+            field(out, @&first, "generators")
+            render_seq(ast, generators, out)?
+            put_char(out, ')')
+        SetComp { elt, generators } =>
+            put_text(out, "SetComp(")
+            field(out, @&first, "elt")
+            render_node(ast, elt, out)?
+            field(out, @&first, "generators")
+            render_seq(ast, generators, out)?
+            put_char(out, ')')
+        DictComp { key, value, generators } =>
+            put_text(out, "DictComp(")
+            field(out, @&first, "key")
+            render_node(ast, key, out)?
+            field(out, @&first, "value")
+            render_node(ast, value, out)?
+            field(out, @&first, "generators")
+            render_seq(ast, generators, out)?
+            put_char(out, ')')
+        GeneratorExp { elt, generators } =>
+            put_text(out, "GeneratorExp(")
+            field(out, @&first, "elt")
+            render_node(ast, elt, out)?
+            field(out, @&first, "generators")
+            render_seq(ast, generators, out)?
+            put_char(out, ')')
+        Generator { target, iter, ifs, is_async } =>
+            put_text(out, "comprehension(")
+            field(out, @&first, "target")
+            render_node(ast, target, out)?
+            field(out, @&first, "iter")
+            render_node(ast, iter, out)?
+            if seq_len(ast, ifs)? > 0
+                field(out, @&first, "ifs")
+                render_seq(ast, ifs, out)?
+            put_text(out, ", is_async=")
+            if is_async
+                put_int(out, 1)
+            else
+                put_int(out, 0)
+            put_char(out, ')')
+        Lambda { args, body } =>
+            put_text(out, "Lambda(")
+            field(out, @&first, "args")
+            render_node(ast, args, out)?
+            field(out, @&first, "body")
+            render_node(ast, body, out)?
+            put_char(out, ')')
+        NamedExpr { target, value } =>
+            put_text(out, "NamedExpr(")
+            field(out, @&first, "target")
+            render_node(ast, target, out)?
+            field(out, @&first, "value")
+            render_node(ast, value, out)?
+            put_char(out, ')')
+        Arguments { posonlyargs, args, vararg, kwonlyargs, kw_defaults, kwarg, defaults } =>
+            put_text(out, "arguments(")
+            if seq_len(ast, posonlyargs)? > 0
+                field(out, @&first, "posonlyargs")
+                render_seq(ast, posonlyargs, out)?
+            if seq_len(ast, args)? > 0
+                field(out, @&first, "args")
+                render_seq(ast, args, out)?
+            if seq_len(ast, vararg)? > 0
+                field(out, @&first, "vararg")
+                render_seq_only(ast, vararg, out)?
+            if seq_len(ast, kwonlyargs)? > 0
+                field(out, @&first, "kwonlyargs")
+                render_seq(ast, kwonlyargs, out)?
+            if seq_len(ast, kw_defaults)? > 0
+                field(out, @&first, "kw_defaults")
+                render_kw_defaults(ast, kw_defaults, out)?
+            if seq_len(ast, kwarg)? > 0
+                field(out, @&first, "kwarg")
+                render_seq_only(ast, kwarg, out)?
+            if seq_len(ast, defaults)? > 0
+                field(out, @&first, "defaults")
+                render_seq(ast, defaults, out)?
+            put_char(out, ')')
+        Arg { name } =>
+            put_text(out, "arg(arg=")
+            append_text(ast, name, out)?
+            put_char(out, ')')
+        NoValue => put_text(out, "None")
+        Keyword { arg, value } =>
+            put_text(out, "keyword(")
+            if text_seq_len(ast, arg)? > 0
+                put_text(out, "arg=")
+                append_text_first(ast, arg, out)?
+            field(out, @&first, "value")
+            render_node(ast, value, out)?
+            put_char(out, ')')
+        Alias { name, asname } =>
+            put_text(out, "alias(")
+            field(out, @&first, "name")
+            append_text(ast, name, out)?
+            if text_seq_len(ast, asname)? > 0
+                field(out, @&first, "asname")
+                append_text_first(ast, asname, out)?
+            put_char(out, ')')
+        WithItem { context_expr, optional_vars } =>
+            put_text(out, "withitem(")
+            field(out, @&first, "context_expr")
+            render_node(ast, context_expr, out)?
+            if seq_len(ast, optional_vars)? > 0
+                field(out, @&first, "optional_vars")
+                render_seq_only(ast, optional_vars, out)?
+            put_char(out, ')')
+        ExceptHandler { exc_type, name, body } =>
+            put_text(out, "ExceptHandler(")
+            if seq_len(ast, exc_type)? > 0
+                field(out, @&first, "type")
+                render_seq_only(ast, exc_type, out)?
+            if text_seq_len(ast, name)? > 0
+                field(out, @&first, "name")
+                append_text_first(ast, name, out)?
+            field(out, @&first, "body")
+            render_seq(ast, body, out)?
+            put_char(out, ')')
+
+    Ok(())
+
+# Render the elements of a non-empty range without its brackets.
+fn render_seq_items(ast: @Ast, seq: Seq, out: @&String) -> Result<(), ParseError>
+    match ast.seq_items(seq)
+        Some(items) =>
+            for i in 0..items.len
+                if i > 0
+                    put_text(out, ", ")
+                render_node(ast, items[i], out)?
+            Ok(())
+        None => Err(malformed())
+
+# Render the one node of an optional range, after its field name was written.
+fn render_seq_only(ast: @Ast, seq: Seq, out: @&String) -> Result<(), ParseError>
+    match ast.seq_items(seq)
+        Some(items) =>
+            if items.len == 0
+                return Err(malformed())
+            render_node(ast, items[0], out)
+        None => Err(malformed())
+
+# ============================================================================
+# The parser
+# ============================================================================
+
+# Parse a module. The tree owns every node and every interned name, so the
+# caller needs only `Parsed`.
+pub fn parse(source: StrView) -> Result<Parsed, ParseError>
+    var parser: Parser = gather(source)?
+    let root: NodeId = parser.parse_module()?
+    Ok(Parsed { ast: parser.ast, root: root })
+
+# What a node must become when it is used as an assignment target.
+enum TargetForm
+    Name(TextId)
+    Attribute(NodeId, TextId)
+    Subscript(NodeId, NodeId)
+    Starred(NodeId)
+    ListElts(Seq)
+    TupleElts(Seq)
+    Invalid
+
+fn target_form(ast: @Ast, at: NodeId) -> TargetForm
+    match ast.get(at)
+        Some(node) =>
+            match node
+                Name { id, ctx } => TargetForm.Name(id)
+                Attribute { value, attr, ctx } => TargetForm.Attribute(value, attr)
+                Subscript { value, slice, ctx } => TargetForm.Subscript(value, slice)
+                Starred { value, ctx } => TargetForm.Starred(value)
+                List { elts, ctx } => TargetForm.ListElts(elts)
+                Tuple { elts, ctx } => TargetForm.TupleElts(elts)
+                _ => TargetForm.Invalid
+        None => TargetForm.Invalid
+
+impl Parser
+    fn parse_module(self: @&Parser) -> Result<NodeId, ParseError>
+        var body: Vec<NodeId> = vec_new<NodeId>()
+        loop
+            if self.kind() == TokenKind.EndMarker
+                break
+            if self.kind() == TokenKind.Newline
+                self.advance()
+                continue
+            if self.kind() == TokenKind.Indent or self.kind() == TokenKind.Dedent
+                return Err(self.unexpected("a statement"))
+            self.append_statement(@&body)?
+        Ok(self.add(Node.Module(self.ast.seq(@body))))
+
+    # One statement with the recursion cap applied (DESIGN.md §2.3).
+    fn append_statement(self: @&Parser, out: @&Vec<NodeId>) -> Result<(), ParseError>
+        self.depth += 1
+        if self.depth > MAX_PARSE_DEPTH
+            self.depth -= 1
+            return Err(self.too_deep())
+        let result: Result<(), ParseError> = self.append_statement_inner(out)
+        self.depth -= 1
+        result
+
+    fn append_statement_inner(self: @&Parser, out: @&Vec<NodeId>) -> Result<(), ParseError>
+        if self.starts_compound()
+            let node: NodeId = self.parse_compound()?
+            out.push(node)
+            return Ok(())
+        self.parse_simple_line_into(out)
+
+    fn starts_compound(self: @&Parser) -> bool
+        let kind: TokenKind = self.kind()
+        if kind == TokenKind.Op
+            return self.is_op("@")
+        if kind != TokenKind.Name
+            return false
+        let word: StrView = self.text()
+        word.eq("if") or word.eq("while") or word.eq("for") or word.eq("try") or
+            word.eq("with") or word.eq("def") or word.eq("class") or word.eq("async")
+
+    # Simple statements to the end of the logical line, separated by `;`.
+    fn parse_simple_line_into(self: @&Parser, out: @&Vec<NodeId>) -> Result<(), ParseError>
+        loop
+            out.push(self.parse_small_stmt()?)
+            if not self.is_op(";")
+                break
+            self.advance()
+            if self.kind() == TokenKind.Newline
+                break
+        if self.kind() != TokenKind.Newline
+            return Err(self.unexpected("end of statement"))
+        self.advance()
+        Ok(())
+
+    # A suite after `:`: an indented block, or one simple line.
+    fn parse_suite(self: @&Parser) -> Result<Seq, ParseError>
+        self.expect_op(":")?
+        if self.kind() == TokenKind.Newline
+            self.advance()
+            if self.kind() != TokenKind.Indent
+                return Err(self.unexpected("an indented block"))
+            self.advance()
+            var body: Vec<NodeId> = vec_new<NodeId>()
+            loop
+                if self.kind() == TokenKind.Newline
+                    self.advance()
+                    continue
+                if self.kind() == TokenKind.Dedent
+                    self.advance()
+                    break
+                if self.kind() == TokenKind.EndMarker
+                    return Err(self.unexpected("a dedent"))
+                self.append_statement(@&body)?
+            return Ok(self.ast.seq(@body))
+        var inline: Vec<NodeId> = vec_new<NodeId>()
+        self.parse_simple_line_into(@&inline)?
+        Ok(self.ast.seq(@inline))
+
+    fn parse_compound(self: @&Parser) -> Result<NodeId, ParseError>
+        var decorators: Vec<NodeId> = vec_new<NodeId>()
+        while self.is_op("@")
+            self.advance()
+            decorators.push(self.parse_expression()?)
+            if self.kind() != TokenKind.Newline
+                return Err(self.unexpected("end of decorator"))
+            self.advance()
+        var is_async: bool = false
+        if self.is_name("async")
+            self.advance()
+            is_async = true
+        if self.is_name("def")
+            return self.parse_function(is_async, @&decorators)
+        if is_async
+            if decorators.len > 0
+                return Err(self.fault("decorators precede only def or class"))
+            if self.is_name("for")
+                return self.parse_for(true)
+            if self.is_name("with")
+                return self.parse_with(true)
+            return Err(self.unexpected("def, for or with"))
+        if decorators.len > 0
+            return Err(self.fault("decorators precede only def or class"))
+        if self.is_name("if")
+            return self.parse_if()
+        if self.is_name("while")
+            return self.parse_while()
+        if self.is_name("for")
+            return self.parse_for(false)
+        if self.is_name("with")
+            return self.parse_with(false)
+        if self.is_name("try")
+            return self.parse_try()
+        if self.is_name("class")
+            return self.parse_class(@&decorators)
+        Err(self.unexpected("a statement"))
+
+    fn parse_if(self: @&Parser) -> Result<NodeId, ParseError>
+        self.expect_name("if")?
+        let test: NodeId = self.parse_expression()?
+        let body: Seq = self.parse_suite()?
+        var orelse: Seq = self.seq_empty()
+        if self.is_name("elif")
+            orelse = self.seq_one(self.parse_elif()?)
+        else if self.is_name("else")
+            self.advance()
+            orelse = self.parse_suite()?
+        Ok(self.add(Node.If { test: test, body: body, orelse: orelse }))
+
+    fn parse_elif(self: @&Parser) -> Result<NodeId, ParseError>
+        self.expect_name("elif")?
+        let test: NodeId = self.parse_expression()?
+        let body: Seq = self.parse_suite()?
+        var orelse: Seq = self.seq_empty()
+        if self.is_name("elif")
+            orelse = self.seq_one(self.parse_elif()?)
+        else if self.is_name("else")
+            self.advance()
+            orelse = self.parse_suite()?
+        Ok(self.add(Node.If { test: test, body: body, orelse: orelse }))
+
+    fn parse_while(self: @&Parser) -> Result<NodeId, ParseError>
+        self.expect_name("while")?
+        let test: NodeId = self.parse_expression()?
+        let body: Seq = self.parse_suite()?
+        var orelse: Seq = self.seq_empty()
+        if self.is_name("else")
+            self.advance()
+            orelse = self.parse_suite()?
+        Ok(self.add(Node.While { test: test, body: body, orelse: orelse }))
+
+    fn parse_for(self: @&Parser, is_async: bool) -> Result<NodeId, ParseError>
+        self.expect_name("for")?
+        let target: NodeId = self.as_target(self.parse_target_list()?, ExprCtx.Store)?
+        self.expect_name("in")?
+        let iter: NodeId = self.parse_testlist_star()?
+        let body: Seq = self.parse_suite()?
+        var orelse: Seq = self.seq_empty()
+        if self.is_name("else")
+            self.advance()
+            orelse = self.parse_suite()?
+        Ok(self.add(Node.For { target: target, iter: iter, body: body,
+                                orelse: orelse, is_async: is_async }))
+
+    fn parse_with(self: @&Parser, is_async: bool) -> Result<NodeId, ParseError>
+        self.expect_name("with")?
+        var items: Vec<NodeId> = vec_new<NodeId>()
+        loop
+            let context_expr: NodeId = self.parse_expression()?
+            var optional_vars: Seq = self.seq_empty()
+            if self.is_name("as")
+                self.advance()
+                let bare: NodeId = self.parse_primary()?
+                optional_vars = self.seq_one(self.as_target(bare, ExprCtx.Store)?)
+            items.push(self.add(Node.WithItem {
+                context_expr: context_expr,
+                optional_vars: optional_vars
+            }))
+            if not self.is_op(",")
+                break
+            self.advance()
+        let body: Seq = self.parse_suite()?
+        Ok(self.add(Node.With { items: self.ast.seq(@items), body: body,
+                                is_async: is_async }))
+
+    fn parse_try(self: @&Parser) -> Result<NodeId, ParseError>
+        self.expect_name("try")?
+        let body: Seq = self.parse_suite()?
+        var handlers: Vec<NodeId> = vec_new<NodeId>()
+        while self.is_name("except")
+            self.advance()
+            var exc_type: Seq = self.seq_empty()
+            var name: TextSeq = self.text_seq_empty()
+            if not self.is_op(":")
+                var types: Vec<NodeId> = vec_new<NodeId>()
+                types.push(self.parse_expression()?)
+                while self.is_op(",")
+                    self.advance()
+                    types.push(self.parse_expression()?)
+                if types.len == 1
+                    exc_type = self.seq_one(types.pop())
+                else
+                    let tuple: NodeId = self.add(Node.Tuple {
+                        elts: self.ast.seq(@types),
+                        ctx: ExprCtx.Load
+                    })
+                    exc_type = self.seq_one(tuple)
+                if self.is_name("as")
+                    self.advance()
+                    if self.kind() != TokenKind.Name
+                        return Err(self.unexpected("an exception name"))
+                    name = self.text_seq_one(self.intern(self.text()))
+                    self.advance()
+            let handler_body: Seq = self.parse_suite()?
+            handlers.push(self.add(Node.ExceptHandler {
+                exc_type: exc_type, name: name, body: handler_body
+            }))
+        var orelse: Seq = self.seq_empty()
+        var finalbody: Seq = self.seq_empty()
+        if self.is_name("else")
+            self.advance()
+            orelse = self.parse_suite()?
+        if self.is_name("finally")
+            self.advance()
+            finalbody = self.parse_suite()?
+        if handlers.len == 0 and self.count_seq(finalbody) == 0
+            return Err(self.fault("try needs an except or finally clause"))
+        Ok(self.add(Node.Try { body: body, handlers: self.ast.seq(@handlers),
+                               orelse: orelse, finalbody: finalbody }))
+
+    fn count_seq(self: @&Parser, seq: Seq) -> i64
+        match self.ast.seq_items(seq)
+            Some(items) => items.len
+            None => 0
+
+    fn parse_function(self: @&Parser, is_async: bool,
+                      decorators: @&Vec<NodeId>) -> Result<NodeId, ParseError>
+        self.expect_name("def")?
+        if self.kind() != TokenKind.Name
+            return Err(self.unexpected("a function name"))
+        let name: TextId = self.intern(self.text())
+        self.advance()
+        self.expect_op("(")?
+        let args: NodeId = self.parse_parameters(true)?
+        self.expect_op(")")?
+        if self.is_op("->")
+            return Err(self.fault("return annotations are not supported by the YM1 AST"))
+        let body: Seq = self.parse_suite()?
+        Ok(self.add(Node.FunctionDef {
+            name: name, args: args, body: body,
+            decorators: self.ast.seq(decorators), is_async: is_async
+        }))
+
+    fn parse_class(self: @&Parser, decorators: @&Vec<NodeId>) -> Result<NodeId, ParseError>
+        self.expect_name("class")?
+        if self.kind() != TokenKind.Name
+            return Err(self.unexpected("a class name"))
+        let name: TextId = self.intern(self.text())
+        self.advance()
+        var bases: Vec<NodeId> = vec_new<NodeId>()
+        var keywords: Vec<NodeId> = vec_new<NodeId>()
+        if self.is_op("(")
+            self.advance()
+            let args: CallArguments = self.parse_arguments(false)?
+            bases = args.positional
+            keywords = args.keywords
+            self.expect_op(")")?
+        let body: Seq = self.parse_suite()?
+        Ok(self.add(Node.ClassDef {
+            name: name,
+            bases: self.ast.seq(@bases),
+            keywords: self.ast.seq(@keywords),
+            body: body,
+            decorators: self.ast.seq(decorators)
+        }))
+
+    # A parameter list ending at `)` (or `:` for a lambda). Arguments that
+    # type annotations would decorate are refused: the YM1 AST has no field.
+    fn parse_parameters(self: @&Parser, in_parens: bool) -> Result<NodeId, ParseError>
+        var posonly: Vec<NodeId> = vec_new<NodeId>()
+        var plain: Vec<NodeId> = vec_new<NodeId>()
+        var kwonly: Vec<NodeId> = vec_new<NodeId>()
+        var defaults: Vec<NodeId> = vec_new<NodeId>()
+        var kw_defaults: Vec<NodeId> = vec_new<NodeId>()
+        var vararg: Seq = self.seq_empty()
+        var kwarg: Seq = self.seq_empty()
+        var in_kwonly: bool = false
+        var seen_default: bool = false
+        var seen_star: bool = false
+        let stop: StrView = if in_parens then ")" else ":"
+        loop
+            if self.is_op(stop)
+                break
+            if self.is_op("**")
+                self.advance()
+                if self.kind() != TokenKind.Name
+                    return Err(self.unexpected("a keyword argument name"))
+                let name: TextId = self.intern(self.text())
+                self.advance()
+                kwarg = self.seq_one(self.add(Node.Arg { name: name }))
+            else if self.is_op("*")
+                self.advance()
+                seen_star = true
+                in_kwonly = true
+                if self.kind() == TokenKind.Name
+                    let name: TextId = self.intern(self.text())
+                    self.advance()
+                    vararg = self.seq_one(self.add(Node.Arg { name: name }))
+            else if self.is_op("/")
+                self.advance()
+                for i in 0..plain.len
+                    let item: NodeId = *plain.get_ptr(i)
+                    posonly.push(item)
+                plain.clear()
+            else
+                if self.kind() != TokenKind.Name
+                    return Err(self.unexpected("a parameter name"))
+                let name: TextId = self.intern(self.text())
+                self.advance()
+                if self.is_op(":")
+                    return Err(self.fault("parameter annotations are not supported by the YM1 AST"))
+                var has_default: bool = false
+                if self.is_op("=")
+                    self.advance()
+                    let default: NodeId = self.parse_expression()?
+                    if in_kwonly
+                        kw_defaults.push(default)
+                    else
+                        defaults.push(default)
+                    has_default = true
+                let arg: NodeId = self.add(Node.Arg { name: name })
+                if in_kwonly
+                    kwonly.push(arg)
+                    if not has_default
+                        kw_defaults.push(self.add(Node.NoValue))
+                else
+                    plain.push(arg)
+                    if has_default
+                        seen_default = true
+                    else if seen_default
+                        return Err(self.fault("a non-default argument follows a default argument"))
+            if not self.is_op(",")
+                break
+            self.advance()
+        if seen_star and kwonly.len == 0 and self.seq_is_empty(vararg)
+            return Err(self.fault("a bare `*` needs a keyword-only argument"))
+        Ok(self.add(Node.Arguments {
+            posonlyargs: self.ast.seq(@posonly),
+            args: self.ast.seq(@plain),
+            vararg: vararg,
+            kwonlyargs: self.ast.seq(@kwonly),
+            kw_defaults: self.ast.seq(@kw_defaults),
+            kwarg: kwarg,
+            defaults: self.ast.seq(@defaults)
+        }))
+
+    fn seq_is_empty(self: @&Parser, seq: Seq) -> bool
+        match self.ast.seq_items(seq)
+            Some(items) => items.len == 0
+            None => true
+
+    # Become an assignment target in `want` context, rebuilding the node so
+    # the arena's handles keep their one-way shape.
+    fn as_target(self: @&Parser, at: NodeId, want: ExprCtx) -> Result<NodeId, ParseError>
+        match target_form(@self.ast, at)
+            TargetForm.Name(id) =>
+                Ok(self.add(Node.Name { id: id, ctx: want }))
+            TargetForm.Attribute(value, attr) =>
+                Ok(self.add(Node.Attribute { value: value, attr: attr, ctx: want }))
+            TargetForm.Subscript(value, slice) =>
+                Ok(self.add(Node.Subscript { value: value, slice: slice, ctx: want }))
+            TargetForm.Starred(value) =>
+                let inner: NodeId = self.as_target(value, want)?
+                Ok(self.add(Node.Starred { value: inner, ctx: want }))
+            TargetForm.ListElts(elts) =>
+                let rebuilt: Seq = self.targets_at(elts, want)?
+                Ok(self.add(Node.List { elts: rebuilt, ctx: want }))
+            TargetForm.TupleElts(elts) =>
+                let rebuilt: Seq = self.targets_at(elts, want)?
+                Ok(self.add(Node.Tuple { elts: rebuilt, ctx: want }))
+            TargetForm.Invalid =>
+                Err(self.fault("cannot assign to this expression"))
+
+    fn targets_at(self: @&Parser, seq: Seq, want: ExprCtx) -> Result<Seq, ParseError>
+        match self.ast.seq_items(seq)
+            Some(items) =>
+                var out: Vec<NodeId> = vec_with_cap<NodeId>(items.len)
+                for i in 0..items.len
+                    out.push(self.as_target(items[i], want)?)
+                Ok(self.ast.seq(@out))
+            None => Err(malformed())
+
+    fn is_simple_target(self: @&Parser, at: NodeId) -> bool
+        match target_form(@self.ast, at)
+            TargetForm.Name(_) => true
+            TargetForm.Attribute(_, _) => true
+            TargetForm.Subscript(_, _) => true
+            _ => false
+
+    # ---- expressions -----------------------------------------------------
+
+    fn parse_expression(self: @&Parser) -> Result<NodeId, ParseError>
+        self.depth += 1
+        if self.depth > MAX_PARSE_DEPTH
+            self.depth -= 1
+            return Err(self.too_deep())
+        let result: Result<NodeId, ParseError> = self.parse_namedexpr()
+        self.depth -= 1
+        result
+
+    fn parse_namedexpr(self: @&Parser) -> Result<NodeId, ParseError>
+        if self.is_name("yield")
+            return self.parse_yield()
+        if self.is_name("await")
+            return Err(self.fault("await is not part of YM1"))
+        let first: NodeId = self.parse_ternary()?
+        if not self.is_op(":=")
+            return Ok(first)
+        self.advance()
+        let value: NodeId = self.parse_expression()?
+        let target: NodeId = self.as_target(first, ExprCtx.Store)?
+        Ok(self.add(Node.NamedExpr { target: target, value: value }))
+
+    fn parse_ternary(self: @&Parser) -> Result<NodeId, ParseError>
+        if self.is_name("lambda")
+            return self.parse_lambda()
+        let body: NodeId = self.parse_or()?
+        if not self.is_name("if")
+            return Ok(body)
+        self.advance()
+        let test: NodeId = self.parse_or()?
+        self.expect_name("else")?
+        let orelse: NodeId = self.parse_ternary()?
+        Ok(self.add(Node.IfExp { test: test, body: body, orelse: orelse }))
+
+    fn parse_lambda(self: @&Parser) -> Result<NodeId, ParseError>
+        self.expect_name("lambda")?
+        let args: NodeId = self.parse_parameters(false)?
+        self.expect_op(":")?
+        let body: NodeId = self.parse_ternary()?
+        Ok(self.add(Node.Lambda { args: args, body: body }))
+
+    fn parse_or(self: @&Parser) -> Result<NodeId, ParseError>
+        var values: Vec<NodeId> = vec_new<NodeId>()
+        values.push(self.parse_and()?)
+        while self.is_name("or")
+            self.advance()
+            values.push(self.parse_and()?)
+        if values.len == 1
+            return Ok(values.pop())
+        Ok(self.add(Node.Bool { op: BoolOp.Or, values: self.ast.seq(@values) }))
+
+    fn parse_and(self: @&Parser) -> Result<NodeId, ParseError>
+        var values: Vec<NodeId> = vec_new<NodeId>()
+        values.push(self.parse_not()?)
+        while self.is_name("and")
+            self.advance()
+            values.push(self.parse_not()?)
+        if values.len == 1
+            return Ok(values.pop())
+        Ok(self.add(Node.Bool { op: BoolOp.And, values: self.ast.seq(@values) }))
+
+    fn parse_not(self: @&Parser) -> Result<NodeId, ParseError>
+        if self.is_name("not")
+            self.advance()
+            let operand: NodeId = self.parse_not()?
+            return Ok(self.add(Node.Unary { op: UnaryOp.Not, operand: operand }))
+        self.parse_comparison()
+
+    # The comparison operator at the cursor, consuming it, or None.
+    fn take_compare_op(self: @&Parser) -> Option<CompareOp>
+        if self.is_op("<")
+            self.advance()
+            return Some(CompareOp.Lt)
+        if self.is_op(">")
+            self.advance()
+            return Some(CompareOp.Gt)
+        if self.is_op("<=")
+            self.advance()
+            return Some(CompareOp.LtE)
+        if self.is_op(">=")
+            self.advance()
+            return Some(CompareOp.GtE)
+        if self.is_op("==")
+            self.advance()
+            return Some(CompareOp.Eq)
+        if self.is_op("!=")
+            self.advance()
+            return Some(CompareOp.NotEq)
+        if self.is_name("in")
+            self.advance()
+            return Some(CompareOp.In)
+        if self.is_name("is")
+            self.advance()
+            if self.is_name("not")
+                self.advance()
+                return Some(CompareOp.IsNot)
+            return Some(CompareOp.Is)
+        if self.is_name("not") and self.peek_at(1).kind == TokenKind.Name and
+                self.peek_at(1).text.eq("in")
+            self.advance()
+            self.advance()
+            return Some(CompareOp.NotIn)
+        None
+
+    fn parse_comparison(self: @&Parser) -> Result<NodeId, ParseError>
+        let left: NodeId = self.parse_bit_or()?
+        var ops: Vec<CompareOp> = vec_new<CompareOp>()
+        var comparators: Vec<NodeId> = vec_new<NodeId>()
+        loop
+            let next: Option<CompareOp> = self.take_compare_op()
+            match next
+                Some(op) =>
+                    ops.push(op)
+                    comparators.push(self.parse_bit_or()?)
+                None => break
+        if ops.len == 0
+            return Ok(left)
+        Ok(self.add(Node.Compare {
+            left: left,
+            ops: self.ast.op_seq(@ops),
+            comparators: self.ast.seq(@comparators)
+        }))
+
+    fn parse_bit_or(self: @&Parser) -> Result<NodeId, ParseError>
+        var left: NodeId = self.parse_bit_xor()?
+        while self.is_op("|")
+            self.advance()
+            let right: NodeId = self.parse_bit_xor()?
+            left = self.add(Node.Binary { op: BinaryOp.BitOr, left: left, right: right })
+        Ok(left)
+
+    fn parse_bit_xor(self: @&Parser) -> Result<NodeId, ParseError>
+        var left: NodeId = self.parse_bit_and()?
+        while self.is_op("^")
+            self.advance()
+            let right: NodeId = self.parse_bit_and()?
+            left = self.add(Node.Binary { op: BinaryOp.BitXor, left: left, right: right })
+        Ok(left)
+
+    fn parse_bit_and(self: @&Parser) -> Result<NodeId, ParseError>
+        var left: NodeId = self.parse_shift()?
+        while self.is_op("&")
+            self.advance()
+            let right: NodeId = self.parse_shift()?
+            left = self.add(Node.Binary { op: BinaryOp.BitAnd, left: left, right: right })
+        Ok(left)
+
+    fn parse_shift(self: @&Parser) -> Result<NodeId, ParseError>
+        var left: NodeId = self.parse_arith()?
+        loop
+            if self.is_op("<<")
+                self.advance()
+                let right: NodeId = self.parse_arith()?
+                left = self.add(Node.Binary { op: BinaryOp.LShift, left: left, right: right })
+                continue
+            if self.is_op(">>")
+                self.advance()
+                let right: NodeId = self.parse_arith()?
+                left = self.add(Node.Binary { op: BinaryOp.RShift, left: left, right: right })
+                continue
+            break
+        Ok(left)
+
+    fn parse_arith(self: @&Parser) -> Result<NodeId, ParseError>
+        var left: NodeId = self.parse_term()?
+        loop
+            if self.is_op("+")
+                self.advance()
+                let right: NodeId = self.parse_term()?
+                left = self.add(Node.Binary { op: BinaryOp.Add, left: left, right: right })
+                continue
+            if self.is_op("-")
+                self.advance()
+                let right: NodeId = self.parse_term()?
+                left = self.add(Node.Binary { op: BinaryOp.Sub, left: left, right: right })
+                continue
+            break
+        Ok(left)
+
+    fn parse_term(self: @&Parser) -> Result<NodeId, ParseError>
+        var left: NodeId = self.parse_factor()?
+        loop
+            var op: Option<BinaryOp> = None
+            if self.is_op("*")
+                op = Some(BinaryOp.Mult)
+            else if self.is_op("@")
+                op = Some(BinaryOp.MatMult)
+            else if self.is_op("/")
+                op = Some(BinaryOp.Div)
+            else if self.is_op("//")
+                op = Some(BinaryOp.FloorDiv)
+            else if self.is_op("%")
+                op = Some(BinaryOp.Mod)
+            match op
+                Some(chosen) =>
+                    self.advance()
+                    let right: NodeId = self.parse_factor()?
+                    left = self.add(Node.Binary { op: chosen, left: left, right: right })
+                None => break
+        Ok(left)
+
+    fn parse_factor(self: @&Parser) -> Result<NodeId, ParseError>
+        if self.is_op("+")
+            self.advance()
+            let operand: NodeId = self.parse_factor()?
+            return Ok(self.add(Node.Unary { op: UnaryOp.UAdd, operand: operand }))
+        if self.is_op("-")
+            self.advance()
+            let operand: NodeId = self.parse_factor()?
+            return Ok(self.add(Node.Unary { op: UnaryOp.USub, operand: operand }))
+        if self.is_op("~")
+            self.advance()
+            let operand: NodeId = self.parse_factor()?
+            return Ok(self.add(Node.Unary { op: UnaryOp.Invert, operand: operand }))
+        self.parse_power()
+
+    fn parse_power(self: @&Parser) -> Result<NodeId, ParseError>
+        let base: NodeId = self.parse_primary()?
+        if not self.is_op("**")
+            return Ok(base)
+        self.advance()
+        let exponent: NodeId = self.parse_factor()?
+        Ok(self.add(Node.Binary { op: BinaryOp.Pow, left: base, right: exponent }))
+
+    fn parse_primary(self: @&Parser) -> Result<NodeId, ParseError>
+        var node: NodeId = self.parse_atom()?
+        loop
+            if self.is_op("(")
+                node = self.parse_call(node)?
+            else if self.is_op("[")
+                node = self.parse_subscript(node)?
+            else if self.is_op(".")
+                self.advance()
+                if self.kind() != TokenKind.Name
+                    return Err(self.unexpected("an attribute name"))
+                let attr: TextId = self.intern(self.text())
+                self.advance()
+                node = self.add(Node.Attribute { value: node, attr: attr, ctx: ExprCtx.Load })
+            else
+                break
+        Ok(node)
+
+    # ---- atoms and trailers ---------------------------------------------
+
+    fn parse_atom(self: @&Parser) -> Result<NodeId, ParseError>
+        let tok: Token = self.peek()
+        match tok.kind
+            Number =>
+                self.advance()
+                match self.number_literal(tok.text)
+                    Some(lit) => Ok(self.add(Node.Constant(lit)))
+                    None => Err(self.fault("invalid numeric literal"))
+            StringLit =>
+                self.parse_strings()
+            FStringStart =>
+                self.parse_fstring(tok.text)
+            TStringStart =>
+                Err(self.fault("t-strings are not part of YM1"))
+            Name =>
+                if tok.text.eq("True")
+                    self.advance()
+                    Ok(self.add(Node.Constant(Literal.Bool(true))))
+                else if tok.text.eq("False")
+                    self.advance()
+                    Ok(self.add(Node.Constant(Literal.Bool(false))))
+                else if tok.text.eq("None")
+                    self.advance()
+                    Ok(self.add(Node.Constant(Literal.NoneLit)))
+                else
+                    self.advance()
+                    let id: TextId = self.intern(tok.text)
+                    Ok(self.add(Node.Name { id: id, ctx: ExprCtx.Load }))
+            Op =>
+                if tok.text.eq("...")
+                    self.advance()
+                    Ok(self.add(Node.Constant(Literal.Ellipsis)))
+                else if tok.text.eq("(")
+                    self.parse_paren()
+                else if tok.text.eq("[")
+                    self.parse_list_display()
+                else if tok.text.eq("{")
+                    self.parse_brace()
+                else
+                    Err(self.unexpected("an expression"))
+            _ =>
+                Err(self.unexpected("an expression"))
+
+    # Adjacent string tokens are one value, as Python concatenates them.
+    fn parse_strings(self: @&Parser) -> Result<NodeId, ParseError>
+        var text: String = string_new()
+        var first: bool = true
+        var is_bytes: bool = false
+        while self.kind() == TokenKind.StringLit
+            let raw: StrView = self.text()
+            let decoded: DecodedText = match decode_string(raw)
+                Some(d) => d
+                None => return Err(self.fault("invalid string literal"))
+            if first
+                is_bytes = decoded.bytes
+                first = false
+            else if decoded.bytes != is_bytes
+                return Err(self.fault("cannot mix bytes and string literals"))
+            text.push_str(decoded.text.as_view())
+            self.advance()
+        let id: TextId = self.intern(text.as_view())
+        if is_bytes
+            return Ok(self.add(Node.Constant(Literal.Bytes(id))))
+        Ok(self.add(Node.Constant(Literal.Str(id))))
+
+    fn parse_paren(self: @&Parser) -> Result<NodeId, ParseError>
+        self.expect_op("(")?
+        if self.is_op(")")
+            self.advance()
+            return Ok(self.add(Node.Tuple {
+                elts: self.seq_empty(), ctx: ExprCtx.Load
+            }))
+        let first: NodeId = self.parse_star_expression()?
+        if self.is_comprehension_start()
+            let gens: Vec<NodeId> = self.parse_generators()?
+            self.expect_op(")")?
+            return Ok(self.add(Node.GeneratorExp {
+                elt: first, generators: self.ast.seq(@gens)
+            }))
+        if not self.is_op(",")
+            self.expect_op(")")?
+            return Ok(first)
+        var elts: Vec<NodeId> = vec_new<NodeId>()
+        elts.push(first)
+        loop
+            if not self.is_op(",")
+                break
+            self.advance()
+            if self.is_op(")")
+                break
+            elts.push(self.parse_star_expression()?)
+        self.expect_op(")")?
+        Ok(self.add(Node.Tuple { elts: self.ast.seq(@elts), ctx: ExprCtx.Load }))
+
+    fn parse_list_display(self: @&Parser) -> Result<NodeId, ParseError>
+        self.expect_op("[")?
+        if self.is_op("]")
+            self.advance()
+            return Ok(self.add(Node.List {
+                elts: self.seq_empty(), ctx: ExprCtx.Load
+            }))
+        let first: NodeId = self.parse_star_expression()?
+        if self.is_comprehension_start()
+            let gens: Vec<NodeId> = self.parse_generators()?
+            self.expect_op("]")?
+            return Ok(self.add(Node.ListComp {
+                elt: first, generators: self.ast.seq(@gens)
+            }))
+        var elts: Vec<NodeId> = vec_new<NodeId>()
+        elts.push(first)
+        loop
+            if not self.is_op(",")
+                break
+            self.advance()
+            if self.is_op("]")
+                break
+            elts.push(self.parse_star_expression()?)
+        self.expect_op("]")?
+        Ok(self.add(Node.List { elts: self.ast.seq(@elts), ctx: ExprCtx.Load }))
+
+    fn parse_brace(self: @&Parser) -> Result<NodeId, ParseError>
+        self.expect_op("{")?
+        if self.is_op("}")
+            self.advance()
+            return Ok(self.add(Node.Dict { items: self.seq_empty() }))
+        if self.is_op("**")
+            return self.parse_dict_tail(self.seq_empty(), true)
+        let first: NodeId = self.parse_star_expression()?
+        if self.is_op(":")
+            self.advance()
+            let value: NodeId = self.parse_expression()?
+            if self.is_comprehension_start()
+                let gens: Vec<NodeId> = self.parse_generators()?
+                self.expect_op("}")?
+                return Ok(self.add(Node.DictComp {
+                    key: first, value: value, generators: self.ast.seq(@gens)
+                }))
+            var items: Vec<NodeId> = vec_new<NodeId>()
+            items.push(self.add(Node.DictEntry {
+                key: self.seq_one(first), value: value
+            }))
+            return self.parse_dict_entries(@&items)
+        if self.is_comprehension_start()
+            let gens: Vec<NodeId> = self.parse_generators()?
+            self.expect_op("}")?
+            return Ok(self.add(Node.SetComp {
+                elt: first, generators: self.ast.seq(@gens)
+            }))
+        var elts: Vec<NodeId> = vec_new<NodeId>()
+        elts.push(first)
+        loop
+            if not self.is_op(",")
+                break
+            self.advance()
+            if self.is_op("}")
+                break
+            elts.push(self.parse_star_expression()?)
+        self.expect_op("}")?
+        Ok(self.add(Node.Set { elts: self.ast.seq(@elts) }))
+
+    # The entries of a dict whose first entry begins at `**`; `at_unpack`
+    # says the cursor starts just past that `**`.
+    fn parse_dict_tail(self: @&Parser, first_key: Seq, at_unpack: bool) -> Result<NodeId, ParseError>
+        var items: Vec<NodeId> = vec_new<NodeId>()
+        if at_unpack
+            let value: NodeId = self.parse_expression()?
+            items.push(self.add(Node.DictEntry { key: first_key, value: value }))
+        return self.parse_dict_entries(@&items)
+
+    fn parse_dict_entries(self: @&Parser, items: @&Vec<NodeId>) -> Result<NodeId, ParseError>
+        loop
+            if not self.is_op(",")
+                break
+            self.advance()
+            if self.is_op("}")
+                break
+            if self.is_op("**")
+                self.advance()
+                let value: NodeId = self.parse_expression()?
+                items.push(self.add(Node.DictEntry {
+                    key: self.seq_empty(), value: value
+                }))
+            else
+                let key: NodeId = self.parse_expression()?
+                self.expect_op(":")?
+                let value: NodeId = self.parse_expression()?
+                items.push(self.add(Node.DictEntry {
+                    key: self.seq_one(key), value: value
+                }))
+        self.expect_op("}")?
+        Ok(self.add(Node.Dict { items: self.ast.seq(items) }))
+
+    fn parse_call(self: @&Parser, func: NodeId) -> Result<NodeId, ParseError>
+        self.expect_op("(")?
+        let args: CallArguments = self.parse_arguments(true)?
+        self.expect_op(")")?
+        Ok(self.add(Node.Call {
+            func: func,
+            args: self.ast.seq(@args.positional),
+            keywords: self.ast.seq(@args.keywords)
+        }))
+
+    fn parse_arguments(self: @&Parser, allow_genexp: bool) -> Result<CallArguments, ParseError>
+        var positional: Vec<NodeId> = vec_new<NodeId>()
+        var keywords: Vec<NodeId> = vec_new<NodeId>()
+        if self.is_op(")")
+            return Ok(CallArguments { positional: positional, keywords: keywords })
+        loop
+            if self.is_op("*")
+                self.advance()
+                let value: NodeId = self.parse_expression()?
+                positional.push(self.add(Node.Starred { value: value, ctx: ExprCtx.Load }))
+            else if self.is_op("**")
+                self.advance()
+                let value: NodeId = self.parse_expression()?
+                keywords.push(self.add(Node.Keyword {
+                    arg: self.text_seq_empty(), value: value
+                }))
+            else if self.keyword_start()
+                let name: TextId = self.intern(self.text())
+                self.advance()
+                self.advance()
+                let value: NodeId = self.parse_expression()?
+                keywords.push(self.add(Node.Keyword {
+                    arg: self.text_seq_one(name), value: value
+                }))
+            else
+                let value: NodeId = self.parse_expression()?
+                if allow_genexp and positional.len == 0 and keywords.len == 0 and
+                        self.is_comprehension_start()
+                    let gens: Vec<NodeId> = self.parse_generators()?
+                    positional.push(self.add(Node.GeneratorExp {
+                        elt: value, generators: self.ast.seq(@gens)
+                    }))
+                    return Ok(CallArguments { positional: positional, keywords: keywords })
+                positional.push(value)
+            if not self.is_op(",")
+                break
+            self.advance()
+            if self.is_op(")")
+                break
+        Ok(CallArguments { positional: positional, keywords: keywords })
+
+    fn keyword_start(self: @&Parser) -> bool
+        self.kind() == TokenKind.Name and self.is_op_at(1, "=")
+
+    fn parse_subscript(self: @&Parser, value: NodeId) -> Result<NodeId, ParseError>
+        self.expect_op("[")?
+        if self.is_op("]")
+            return Err(self.fault("an empty subscript"))
+        let item: NodeId = self.parse_subscript_item()?
+        if self.is_op(",")
+            var items: Vec<NodeId> = vec_new<NodeId>()
+            items.push(item)
+            loop
+                if not self.is_op(",")
+                    break
+                self.advance()
+                if self.is_op("]")
+                    break
+                items.push(self.parse_subscript_item()?)
+            self.expect_op("]")?
+            let tuple: NodeId = self.add(Node.Tuple {
+                elts: self.ast.seq(@items), ctx: ExprCtx.Load
+            })
+            return Ok(self.add(Node.Subscript {
+                value: value, slice: tuple, ctx: ExprCtx.Load
+            }))
+        self.expect_op("]")?
+        Ok(self.add(Node.Subscript {
+            value: value, slice: item, ctx: ExprCtx.Load
+        }))
+
+    fn parse_subscript_item(self: @&Parser) -> Result<NodeId, ParseError>
+        var lower: Seq = self.seq_empty()
+        if not self.is_op(":")
+            let item: NodeId = self.parse_expression()?
+            if not self.is_op(":")
+                return Ok(item)
+            lower = self.seq_one(item)
+        self.expect_op(":")?
+        var upper: Seq = self.seq_empty()
+        if not self.at_slice_boundary()
+            upper = self.seq_one(self.parse_expression()?)
+        var step: Seq = self.seq_empty()
+        if self.is_op(":")
+            self.advance()
+            if not self.at_slice_boundary()
+                step = self.seq_one(self.parse_expression()?)
+        Ok(self.add(Node.Slice { lower: lower, upper: upper, step: step }))
+
+    fn at_slice_boundary(self: @&Parser) -> bool
+        self.is_op("]") or self.is_op(",") or self.is_op(":")
+
+    # ---- comprehension and target clauses -------------------------------
+
+    fn is_comprehension_start(self: @&Parser) -> bool
+        if self.is_name("for")
+            return true
+        self.is_name("async") and self.peek_at(1).kind == TokenKind.Name and
+            self.peek_at(1).text.eq("for")
+
+    fn parse_generators(self: @&Parser) -> Result<Vec<NodeId>, ParseError>
+        var gens: Vec<NodeId> = vec_new<NodeId>()
+        loop
+            var is_async: bool = false
+            if self.is_name("async") and self.peek_at(1).kind == TokenKind.Name and
+                    self.peek_at(1).text.eq("for")
+                self.advance()
+                is_async = true
+            if not self.is_name("for")
+                break
+            self.advance()
+            let target: NodeId = self.as_target(self.parse_target_list()?, ExprCtx.Store)?
+            self.expect_name("in")?
+            let iter: NodeId = self.parse_or()?
+            var ifs: Vec<NodeId> = vec_new<NodeId>()
+            while self.is_name("if")
+                self.advance()
+                ifs.push(self.parse_or()?)
+            gens.push(self.add(Node.Generator {
+                target: target, iter: iter, ifs: self.ast.seq(@ifs), is_async: is_async
+            }))
+        if gens.len == 0
+            return Err(self.fault("expected a comprehension clause"))
+        Ok(gens)
+
+    fn parse_target_list(self: @&Parser) -> Result<NodeId, ParseError>
+        let first: NodeId = self.parse_star_target()?
+        if not self.is_op(",")
+            return Ok(first)
+        var items: Vec<NodeId> = vec_new<NodeId>()
+        items.push(first)
+        loop
+            if not self.is_op(",")
+                break
+            self.advance()
+            if self.is_name("in")
+                break
+            items.push(self.parse_star_target()?)
+        Ok(self.add(Node.Tuple { elts: self.ast.seq(@items), ctx: ExprCtx.Load }))
+
+    fn parse_star_target(self: @&Parser) -> Result<NodeId, ParseError>
+        if self.is_op("*")
+            self.advance()
+            let value: NodeId = self.parse_primary()?
+            return Ok(self.add(Node.Starred { value: value, ctx: ExprCtx.Load }))
+        self.parse_primary()
+
+    # A comma list of star-expressions, wrapped in a Tuple when it has one.
+    fn parse_testlist_star(self: @&Parser) -> Result<NodeId, ParseError>
+        let first: NodeId = self.parse_star_expression()?
+        if not self.is_op(",")
+            return Ok(first)
+        var items: Vec<NodeId> = vec_new<NodeId>()
+        items.push(first)
+        loop
+            if not self.is_op(",")
+                break
+            self.advance()
+            if not self.starts_expression()
+                break
+            items.push(self.parse_star_expression()?)
+        Ok(self.add(Node.Tuple { elts: self.ast.seq(@items), ctx: ExprCtx.Load }))
+
+    fn parse_star_expression(self: @&Parser) -> Result<NodeId, ParseError>
+        if self.is_op("*")
+            self.advance()
+            let value: NodeId = self.parse_expression()?
+            return Ok(self.add(Node.Starred { value: value, ctx: ExprCtx.Load }))
+        self.parse_expression()
+
+    # ---- yield -----------------------------------------------------------
+
+    fn parse_yield(self: @&Parser) -> Result<NodeId, ParseError>
+        self.expect_name("yield")?
+        if self.is_name("from")
+            self.advance()
+            let value: NodeId = self.parse_expression()?
+            return Ok(self.add(Node.YieldFrom { value: value }))
+        if self.at_yield_end()
+            return Ok(self.add(Node.Yield { value: self.seq_empty() }))
+        let value: NodeId = self.parse_testlist_star()?
+        Ok(self.add(Node.Yield { value: self.seq_one(value) }))
+
+    fn at_yield_end(self: @&Parser) -> bool
+        let kind: TokenKind = self.kind()
+        if kind == TokenKind.Newline or kind == TokenKind.Dedent or
+                kind == TokenKind.EndMarker
+            return true
+        self.is_op(";") or self.is_op(")") or self.is_op("]") or self.is_op("}") or
+            self.is_op(",") or self.is_op(":")
+
+    # ---- f-strings -------------------------------------------------------
+
+    fn parse_fstring(self: @&Parser, start_text: StrView) -> Result<NodeId, ParseError>
+        let raw_flag: bool = fstring_is_raw(start_text)
+        self.advance()
+        var parts: Vec<NodeId> = vec_new<NodeId>()
+        var literal: String = string_new()
+        loop
+            let kind: TokenKind = self.kind()
+            if kind == TokenKind.FStringMiddle
+                let chunk: StrView = self.text()
+                self.advance()
+                if not append_decoded(@&literal, chunk, raw_flag, false)
+                    return Err(self.fault("bad escape in an f-string"))
+                continue
+            if self.is_op("{")
+                self.advance()
+                self.flush_fstring(@&parts, @&literal)?
+                parts.push(self.parse_fstring_field(raw_flag)?)
+                continue
+            if kind == TokenKind.FStringEnd
+                self.advance()
+                break
+            return Err(self.unexpected("f-string text"))
+        self.flush_fstring(@&parts, @&literal)?
+        Ok(self.add(Node.JoinedStr { values: self.ast.seq(@parts) }))
+
+    fn flush_fstring(self: @&Parser, parts: @&Vec<NodeId>, literal: @&String) -> Result<(), ParseError>
+        if literal.len() > 0
+            let id: TextId = self.intern(literal.as_view())
+            parts.push(self.add(Node.Constant(Literal.Str(id))))
+            literal.clear()
+        Ok(())
+
+    fn parse_fstring_field(self: @&Parser, raw_flag: bool) -> Result<NodeId, ParseError>
+        if self.is_op("}")
+            return Err(self.fault("an empty f-string field"))
+        let value: NodeId = self.parse_expression()?
+        var conversion: i64 = -1
+        if self.is_op("!")
+            self.advance()
+            if self.kind() != TokenKind.Name
+                return Err(self.unexpected("s, r or a"))
+            let flag: StrView = self.text()
+            self.advance()
+            if flag.eq("s")
+                conversion = 115
+            else if flag.eq("r")
+                conversion = 114
+            else if flag.eq("a")
+                conversion = 97
+            else
+                return Err(self.fault("bad f-string conversion"))
+        var format_spec: Seq = self.seq_empty()
+        if self.is_op(":")
+            self.advance()
+            format_spec = self.seq_one(self.parse_format_spec(raw_flag)?)
+        self.expect_op("}")?
+        Ok(self.add(Node.FormattedValue {
+            value: value, conversion: conversion, format_spec: format_spec
+        }))
+
+    fn parse_format_spec(self: @&Parser, raw_flag: bool) -> Result<NodeId, ParseError>
+        var parts: Vec<NodeId> = vec_new<NodeId>()
+        var literal: String = string_new()
+        loop
+            let kind: TokenKind = self.kind()
+            if kind == TokenKind.FStringMiddle
+                let chunk: StrView = self.text()
+                self.advance()
+                if not append_decoded(@&literal, chunk, raw_flag, false)
+                    return Err(self.fault("bad escape in a format spec"))
+                continue
+            if self.is_op("{")
+                self.advance()
+                self.flush_fstring(@&parts, @&literal)?
+                parts.push(self.parse_fstring_field(raw_flag)?)
+                continue
+            if self.is_op("}")
+                break
+            return Err(self.unexpected("end of format spec"))
+        self.flush_fstring(@&parts, @&literal)?
+        Ok(self.add(Node.JoinedStr { values: self.ast.seq(@parts) }))
+
+    # ---- simple statements ----------------------------------------------
+
+    fn parse_small_stmt(self: @&Parser) -> Result<NodeId, ParseError>
+        if self.kind() != TokenKind.Name
+            return self.parse_expression_statement()
+        let word: StrView = self.text()
+        match word
+            "pass" =>
+                self.advance()
+                Ok(self.add(Node.Pass))
+            "break" =>
+                self.advance()
+                Ok(self.add(Node.Break))
+            "continue" =>
+                self.advance()
+                Ok(self.add(Node.Continue))
+            "return" =>
+                self.parse_return()
+            "raise" =>
+                self.parse_raise()
+            "import" =>
+                self.parse_import()
+            "from" =>
+                self.parse_import_from()
+            "global" =>
+                self.parse_global(false)
+            "nonlocal" =>
+                self.parse_global(true)
+            "del" =>
+                self.parse_del()
+            "assert" =>
+                self.parse_assert()
+            "yield" =>
+                let node: NodeId = self.parse_yield()?
+                Ok(self.add(Node.ExprStmt(node)))
+            _ =>
+                self.parse_expression_statement()
+
+    fn parse_return(self: @&Parser) -> Result<NodeId, ParseError>
+        self.expect_name("return")?
+        if self.at_statement_end()
+            return Ok(self.add(Node.Return { value: self.seq_empty() }))
+        let value: NodeId = self.parse_testlist_star()?
+        Ok(self.add(Node.Return { value: self.seq_one(value) }))
+
+    fn parse_raise(self: @&Parser) -> Result<NodeId, ParseError>
+        self.expect_name("raise")?
+        if self.at_statement_end()
+            return Ok(self.add(Node.Raise {
+                exc: self.seq_empty(), cause: self.seq_empty()
+            }))
+        let exc: NodeId = self.parse_expression()?
+        var cause: Seq = self.seq_empty()
+        if self.is_name("from")
+            self.advance()
+            cause = self.seq_one(self.parse_expression()?)
+        Ok(self.add(Node.Raise { exc: self.seq_one(exc), cause: cause }))
+
+    fn parse_import(self: @&Parser) -> Result<NodeId, ParseError>
+        self.expect_name("import")?
+        var names: Vec<NodeId> = vec_new<NodeId>()
+        loop
+            let name: TextId = self.parse_dotted_name()?
+            var asname: TextSeq = self.text_seq_empty()
+            if self.is_name("as")
+                self.advance()
+                if self.kind() != TokenKind.Name
+                    return Err(self.unexpected("an alias"))
+                asname = self.text_seq_one(self.intern(self.text()))
+                self.advance()
+            names.push(self.add(Node.Alias { name: name, asname: asname }))
+            if not self.is_op(",")
+                break
+            self.advance()
+        Ok(self.add(Node.Import { names: self.ast.seq(@names) }))
+
+    fn parse_dotted_name(self: @&Parser) -> Result<TextId, ParseError>
+        if self.kind() != TokenKind.Name
+            return Err(self.unexpected("a module name"))
+        var buf: String = string_new()
+        buf.push_str(self.text())
+        self.advance()
+        while self.is_op(".")
+            self.advance()
+            if self.kind() != TokenKind.Name
+                return Err(self.unexpected("a module name"))
+            buf.push('.')
+            buf.push_str(self.text())
+            self.advance()
+        Ok(self.intern(buf.as_view()))
+
+    fn parse_import_from(self: @&Parser) -> Result<NodeId, ParseError>
+        self.expect_name("from")?
+        var level: i64 = 0
+        while self.is_op(".")
+            level += 1
+            self.advance()
+        var module: TextSeq = self.text_seq_empty()
+        if self.kind() == TokenKind.Name and not self.is_name("import")
+            module = self.text_seq_one(self.parse_dotted_name()?)
+        self.expect_name("import")?
+        var names: Vec<NodeId> = vec_new<NodeId>()
+        if self.is_op("*")
+            self.advance()
+            names.push(self.add(Node.Alias {
+                name: self.intern("*"), asname: self.text_seq_empty()
+            }))
+        else
+            var parenthesised: bool = false
+            if self.is_op("(")
+                parenthesised = true
+                self.advance()
+            loop
+                if self.kind() != TokenKind.Name
+                    return Err(self.unexpected("an imported name"))
+                let name: TextId = self.intern(self.text())
+                self.advance()
+                var asname: TextSeq = self.text_seq_empty()
+                if self.is_name("as")
+                    self.advance()
+                    if self.kind() != TokenKind.Name
+                        return Err(self.unexpected("an alias"))
+                    asname = self.text_seq_one(self.intern(self.text()))
+                    self.advance()
+                names.push(self.add(Node.Alias { name: name, asname: asname }))
+                if not self.is_op(",")
+                    break
+                self.advance()
+                if parenthesised and self.is_op(")")
+                    break
+            if parenthesised
+                self.expect_op(")")?
+        Ok(self.add(Node.ImportFrom {
+            module: module, names: self.ast.seq(@names), level: level
+        }))
+
+    fn parse_global(self: @&Parser, nonlocal_names: bool) -> Result<NodeId, ParseError>
+        if nonlocal_names
+            self.expect_name("nonlocal")?
+        else
+            self.expect_name("global")?
+        var ids: Vec<TextId> = vec_new<TextId>()
+        loop
+            if self.kind() != TokenKind.Name
+                return Err(self.unexpected("a name"))
+            ids.push(self.intern(self.text()))
+            self.advance()
+            if not self.is_op(",")
+                break
+            self.advance()
+        if nonlocal_names
+            return Ok(self.add(Node.Nonlocal { names: self.ast.text_seq(@ids) }))
+        Ok(self.add(Node.Global { names: self.ast.text_seq(@ids) }))
+
+    fn parse_del(self: @&Parser) -> Result<NodeId, ParseError>
+        self.expect_name("del")?
+        let expression: NodeId = self.parse_testlist_star()?
+        let target: NodeId = self.as_target(expression, ExprCtx.Del)?
+        Ok(self.add(Node.Delete { targets: self.seq_one(target) }))
+
+    fn parse_assert(self: @&Parser) -> Result<NodeId, ParseError>
+        self.expect_name("assert")?
+        let test: NodeId = self.parse_expression()?
+        var msg: Seq = self.seq_empty()
+        if self.is_op(",")
+            self.advance()
+            msg = self.seq_one(self.parse_expression()?)
+        Ok(self.add(Node.Assert { test: test, msg: msg }))
+
+    fn aug_operator(self: @&Parser) -> Option<BinaryOp>
+        if self.kind() != TokenKind.Op
+            return None
+        let text: StrView = self.text()
+        match text
+            "+=" => Some(BinaryOp.Add)
+            "-=" => Some(BinaryOp.Sub)
+            "*=" => Some(BinaryOp.Mult)
+            "@=" => Some(BinaryOp.MatMult)
+            "/=" => Some(BinaryOp.Div)
+            "%=" => Some(BinaryOp.Mod)
+            "**=" => Some(BinaryOp.Pow)
+            "<<=" => Some(BinaryOp.LShift)
+            ">>=" => Some(BinaryOp.RShift)
+            "|=" => Some(BinaryOp.BitOr)
+            "^=" => Some(BinaryOp.BitXor)
+            "&=" => Some(BinaryOp.BitAnd)
+            "//=" => Some(BinaryOp.FloorDiv)
+            _ => None
+
+    fn is_name_form(self: @&Parser, at: NodeId) -> bool
+        match target_form(@self.ast, at)
+            TargetForm.Name(_) => true
+            _ => false
+
+    fn parse_expression_statement(self: @&Parser) -> Result<NodeId, ParseError>
+        let first: NodeId = self.parse_testlist_star()?
+        if self.is_op(":")
+            self.advance()
+            let annotation: NodeId = self.parse_expression()?
+            var value: Seq = self.seq_empty()
+            if self.is_op("=")
+                self.advance()
+                value = self.seq_one(self.parse_testlist_star()?)
+            let target: NodeId = self.as_target(first, ExprCtx.Store)?
+            return Ok(self.add(Node.AnnAssign {
+                target: target,
+                annotation: annotation,
+                value: value,
+                simple: self.is_name_form(first)
+            }))
+        let aug: Option<BinaryOp> = self.aug_operator()
+        match aug
+            Some(op) =>
+                if not self.is_simple_target(first)
+                    return Err(self.fault("an augmented assignment needs a name, attribute or subscript"))
+                self.advance()
+                let value: NodeId = self.parse_testlist_star()?
+                let target: NodeId = self.as_target(first, ExprCtx.Store)?
+                return Ok(self.add(Node.AugAssign { target: target, op: op, value: value }))
+            None =>
+                pass
+        if self.is_op("=")
+            var targets: Vec<NodeId> = vec_new<NodeId>()
+            targets.push(self.as_target(first, ExprCtx.Store)?)
+            loop
+                self.expect_op("=")?
+                let rhs: NodeId = self.parse_testlist_star()?
+                if self.is_op("=")
+                    targets.push(self.as_target(rhs, ExprCtx.Store)?)
+                    continue
+                return Ok(self.add(Node.Assign {
+                    targets: self.ast.seq(@targets), value: rhs
+                }))
+        Ok(self.add(Node.ExprStmt(first)))
+
+# One call or class argument list, split as CPython's AST splits it.
+struct CallArguments
+    positional: Vec<NodeId>
+    keywords: Vec<NodeId>
+
+# True when an f-string start token (`f"`, `rf'`, ...) is raw.
+fn fstring_is_raw(start_text: StrView) -> bool
+    for b in start_text
+        if b == '\'' or b == '"'
+            break
+        if ascii_lower(b) == 'r'
+            return true
+    false
