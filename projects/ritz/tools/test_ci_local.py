@@ -598,19 +598,65 @@ def test_setup_error_does_not_stop_fail_fast(tmp_path, monkeypatch, capsys):
 # other group.
 # --------------------------------------------------------------------------
 
+def _parallel_barrier_jobs(tmp_path, monkeypatch, barrier_s=30):
+    """Two jobs that only finish if both are alive at once.
+
+    Each job announces itself with a `.ready` file, then blocks until the
+    peer's file appears (bounded, so a sequential runner fails instead of
+    hanging). That handshake is the overlap proof: it cannot be crossed
+    unless both steps were running at the same time, and CPU load only
+    delays a start -- it cannot make the handshake fail (AGAST #5390).
+    """
+    def job(me, other):
+        mine = tmp_path / f"{me}.ready"
+        peer = tmp_path / f"{other}.ready"
+        return (f"touch {mine}; timeout {barrier_s} bash -c "
+                f"'until [ -e {peer} ]; do sleep 0.02; done'")
+    _two_jobs(tmp_path, monkeypatch, a=job("alpha", "beta"),
+              b=job("beta", "alpha"))
+    return tmp_path / "alpha.ready", tmp_path / "beta.ready"
+
+
+def _assert_two_jobs_overlap(tmp_path, monkeypatch):
+    a_ready, b_ready = _parallel_barrier_jobs(tmp_path, monkeypatch)
+    assert ci_local.main(["--parallel", "--job", "alpha", "--job", "beta"]) == 0
+    assert a_ready.exists() and b_ready.exists(), \
+        "a job never announced itself: the two steps did not overlap"
+
+
 @pytest.mark.integration
 def test_parallel_runs_two_jobs_concurrently(tmp_path, monkeypatch, capsys):
-    _two_jobs(tmp_path, monkeypatch, a="sleep 2", b="sleep 2")
-    t0 = time.monotonic()
-    assert ci_local.main(["--parallel", "--job", "alpha", "--job", "beta"]) == 0
-    wall = time.monotonic() - t0
-    # Sequential would be ~4 s; concurrent is ~2 s. The margin is for load.
-    assert wall < 3.2, f"two 2 s jobs should overlap, took {wall:.1f}s"
+    # Overlap, not wall time. The old `wall < 3.2` bound reddened on a loaded
+    # coordinator (AGAST #5390): a starved start pushed two genuinely
+    # concurrent jobs past it. Recorded timestamps have the same blind spot,
+    # since enough skew makes a late start look sequential. The barrier has
+    # no timing budget at all.
+    _assert_two_jobs_overlap(tmp_path, monkeypatch)
     out = capsys.readouterr().out
     assert "[ci-local] job section: alpha" in out
     assert "[ci-local] job section: beta" in out
     assert "concurrent jobs wall time:" in out
     assert "all steps passed for: alpha, beta" in out
+
+
+@pytest.mark.integration
+def test_parallel_overlap_holds_under_cpu_load(tmp_path, monkeypatch):
+    # #5390 regression: saturating the CPUs must not change the verdict. A
+    # busy box can delay a start, but it cannot break a handshake between two
+    # live processes.
+    burners = [subprocess.Popen([sys.executable, "-c", "while True: pass"])
+               for _ in range(4)]
+    try:
+        _assert_two_jobs_overlap(tmp_path, monkeypatch)
+    finally:
+        for p in burners:
+            p.terminate()
+        for p in burners:
+            try:
+                p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
 
 
 @pytest.mark.integration
