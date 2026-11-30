@@ -44,7 +44,7 @@
 #     SET_IDLE, Configure Endpoint): "hc1 slot 1: keyboard ready" in the
 #     boot log on screen;
 #   - `echo hi` + Enter at rzsh's prompt shows `hi` under it;
-#   - Ctrl-C kills `spin` (ring 3, no syscalls: the kill is the xHCI
+#   - Ctrl-C kills `/test/spin` (ring 3, no syscalls: the kill is the xHCI
 #     interrupt's) and `echo $?` then shows 130;
 #   - Caps Lock (with its LED report) types `echo ABc` as typed;
 #   - a key held 1.2 s repeats (the BSP tick's typematic repeat);
@@ -62,7 +62,7 @@
 # sets on both controllers. Passes only if hc1's keyboard is ready on that source (its ready line
 # names it: "MSI" or "polled"; the keyboard boot's says "MSI-X"), no
 # controller is seen running any other way, `echo hi` types, and Ctrl-C
-# kills `spin` ($? = 130: on the poll, the kill is the tick's).
+# kills `/test/spin` ($? = 130: on the poll, the kill is the tick's).
 #
 # keyboard-hub (AGAST #4890, docs/USB.md "Hubs"): the keyboard boot with
 # the keyboard behind a hub, QEMU's usb-hub (a full-speed hub, 8 ports) on
@@ -73,7 +73,7 @@
 #     string ("hc1 port 5.1": QEMU's bus port 1 is the controller's first
 #     USB 2 root port, after its four USB 3 ones) and ready: "hc1 slot 2: keyboard ready";
 #   - `echo hi` + Enter at rzsh's prompt shows `hi` under it, and Ctrl-C
-#     kills `spin` (`echo $?` shows 130);
+#     kills `/test/spin` (`echo $?` shows 130);
 #   - after QMP device_del of the hub, both it and the keyboard below it
 #     are detached (each slot disabled) and the keyboard's keys released;
 #   - after device_add of the hub and of the keyboard on its port 1, the
@@ -169,9 +169,10 @@ if [ -n "$OVMF_VARS" ]; then
 fi
 
 if [ "$KBD" = 1 ]; then
-    # Each --send waits for its text on screen, then types. `spin` prints
-    # one line and computes in ring 3 until killed; the prompt after its ^C
-    # is the one `echo $?` is typed at.
+    # Each --send waits for its text on screen, then types. `/test/spin`
+    # (AGAST #5092: fixtures live in /test) prints one line and computes in
+    # ring 3 until killed; the prompt after its ^C is the one `echo $?` is
+    # typed at.
     # The keyboard-ready line names how its controller is serviced: the
     # line that proves the boot option took. (Each controller's "running"
     # line comes earlier and can scroll by between screenshots.)
@@ -191,7 +192,7 @@ if [ "$KBD" = 1 ]; then
         --expect "\\[usb\\] hc1 slot $KSLOT: keyboard ready \\(endpoint 0x81, interval [0-9]+, $VIA\\)"
         --send '(?m)^rzsh>$' 'e c h o spc h i ret'
         --expect '(?m)^rzsh> echo hi\nhi$'
-        --send '(?m)^hi\nrzsh>$' 's p i n ret'
+        --send '(?m)^hi\nrzsh>$' 'slash t e s t slash s p i n ret'
         --send '(?m)^spin: running, Ctrl-C stops me$' 'ctrl-c'
         --send '(?m)^\^C\nrzsh>$' 'e c h o spc shift-4 shift-slash ret'
         --expect '(?m)^rzsh> echo \$\?\n130$'

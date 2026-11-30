@@ -482,7 +482,7 @@ def test_keyboard_boot_types_each_step_with_the_usb_keyboard_alone(tree):
     assert qemu.count("usb-kbd,id=kbd,bus=xhci1.0") == 1
     assert _steps(argv) == [
         "e c h o spc h i ret",
-        "s p i n ret",
+        "slash t e s t slash s p i n ret",
         "ctrl-c",
         "e c h o spc shift-4 shift-slash ret",
         "e c h o spc caps_lock a b caps_lock c ret",
@@ -555,7 +555,7 @@ def test_fallback_boot_sets_its_option_and_types_on_it(tree, mode):
     assert any("130" in e for e in expects), "Ctrl-C's kill must show $? = 130"
     assert _steps(argv) == [
         "e c h o spc h i ret",
-        "s p i n ret",
+        "slash t e s t slash s p i n ret",
         "ctrl-c",
         "e c h o spc shift-4 shift-slash ret",
     ]
@@ -631,7 +631,7 @@ def test_hub_boot_types_through_the_hub_and_replugs_it(tree):
     assert not {"usb-no-msix", "usb-poll", "fault-usb"} & set(esp), esp
     assert _steps(argv) == [
         "e c h o spc h i ret",
-        "s p i n ret",
+        "slash t e s t slash s p i n ret",
         "ctrl-c",
         "e c h o spc shift-4 shift-slash ret",
         # Unplug the hub with the keyboard on it; plug both back.
