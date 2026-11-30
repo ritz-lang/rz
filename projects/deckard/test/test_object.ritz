@@ -1,0 +1,234 @@
+# test/test_object.ritz - object headers, kinds and hashing (lib/object/object).
+#
+# The blob IDs are git's own: the empty blob, `hello\n`, `hello world\n`, `a`
+# and `test content\n`. The SHA-256 IDs come from a `git init
+# --object-format=sha256` repository, so both hash kinds are pinned to an
+# oracle rather than to this module's arithmetic.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { MAX_OBJECT_BYTES, Object, ObjectError, ObjectKind,
+                           decode_object, find_byte_from, hash_object }
+
+const BLOB_EMPTY: StrView = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+const BLOB_HELLO: StrView = "ce013625030ba8dba906f756967f9e9ca394464a"
+const BLOB_WORLD: StrView = "3b18e512dba79e4c8300dd08aeb37f8e728b8dad"
+const BLOB_A: StrView = "2e65efe2a145dda7ee51d1741299f848e5bf752e"
+const BLOB_TEST: StrView = "d670460b4b4aece5915caf5c68d12f560a9fe3e4"
+
+const SHA256_EMPTY: StrView = "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813"
+const SHA256_HELLO: StrView = "2cf8d83d9ee29543b34a87727421fdecb7e3f3a183d337639025de576db9ebb4"
+const SHA256_WORLD: StrView = "0bd69098bd9b9cc5934a610ab65da429b525361147faa7b5b922919e9a23143d"
+
+# A blob's ID for `body` under SHA-1, or a zero ID if hashing failed.
+[[test_helper]]
+fn blob_id(body: StrView) -> String
+    match hash_object(HashKind.Sha1, ObjectKind.Blob, body.as_bytes())
+        Ok(id) => id.to_hex()
+        Err(_) =>
+            assert false, "SHA-1 of a blob does not collide"
+            String.from("")
+
+[[test]]
+fn test_kind_names_and_from_name_agree() -> i32
+    let kinds: [4]ObjectKind = [ObjectKind.Blob, ObjectKind.Tree, ObjectKind.Commit, ObjectKind.Tag]
+    for k in kinds
+        match ObjectKind.from_name(k.name())
+            Some(again) =>
+                assert again == k, "a kind's own name parses back to it"
+            None =>
+                assert false, "a kind's own name parses"
+    assert ObjectKind.from_name("widget").is_none(), "an unknown word is None"
+    assert ObjectKind.from_name("").is_none(), "the empty word is None"
+    0
+
+[[test]]
+fn test_decode_splits_the_header_from_the_body() -> i32
+    match decode_object("blob 5\0hello".as_bytes())
+        Ok(obj) =>
+            assert obj.kind().name().eq("blob"), "kind"
+            assert obj.size() == 5, "size"
+            assert obj.body().as_strview().eq("hello"), "body"
+        Err(_) =>
+            assert false, "a well-formed header decodes"
+    match decode_object("tree 0\0".as_bytes())
+        Ok(obj) =>
+            assert obj.kind().name().eq("tree"), "tree kind"
+            assert obj.size() == 0, "empty body"
+        Err(_) =>
+            assert false, "an empty body is well formed"
+    0
+
+[[test]]
+fn test_decode_rejects_a_truncated_body() -> i32
+    match decode_object("blob 5\0hell".as_bytes())
+        Ok(_) =>
+            assert false, "four bytes cannot satisfy five"
+        Err(e) =>
+            match e
+                Truncated =>
+                    pass
+                _ =>
+                    assert false, "the reason is a truncated body"
+    0
+
+[[test]]
+fn test_decode_rejects_a_longer_body() -> i32
+    match decode_object("blob 3\0hello".as_bytes())
+        Ok(_) =>
+            assert false, "five bytes are not three"
+        Err(e) =>
+            match e
+                SizeMismatch(declared, actual) =>
+                    assert declared == 3, "declared"
+                    assert actual == 5, "actual"
+                _ =>
+                    assert false, "the reason is a size mismatch"
+    0
+
+[[test]]
+fn test_decode_rejects_a_missing_nul() -> i32
+    match decode_object("blob 5hello".as_bytes())
+        Ok(_) =>
+            assert false, "there is no header NUL"
+        Err(e) =>
+            match e
+                MissingNul =>
+                    pass
+                _ =>
+                    assert false, "the reason is a missing NUL"
+    0
+
+[[test]]
+fn test_decode_rejects_a_missing_space() -> i32
+    match decode_object("blob5\0hello".as_bytes())
+        Ok(_) =>
+            assert false, "there is no type/size space"
+        Err(e) =>
+            match e
+                MissingSpace =>
+                    pass
+                _ =>
+                    assert false, "the reason is a missing space"
+    0
+
+[[test]]
+fn test_decode_rejects_an_unknown_kind() -> i32
+    match decode_object("widget 0\0".as_bytes())
+        Ok(_) =>
+            assert false, "`widget` is not an object type"
+        Err(e) =>
+            match e
+                UnknownKind(word) =>
+                    assert word.eq("widget"), "names the word"
+                _ =>
+                    assert false, "the reason is an unknown kind"
+    0
+
+[[test]]
+fn test_decode_rejects_a_bad_size_field() -> i32
+    match decode_object("blob \0".as_bytes())
+        Ok(_) =>
+            assert false, "an empty size is not a number"
+        Err(e) =>
+            match e
+                BadSize(_) =>
+                    pass
+                _ =>
+                    assert false, "empty size is BadSize"
+    match decode_object("blob 12x\0hello".as_bytes())
+        Ok(_) =>
+            assert false, "`12x` is not decimal"
+        Err(e) =>
+            match e
+                BadSize(_) =>
+                    pass
+                _ =>
+                    assert false, "non-decimal size is BadSize"
+    0
+
+[[test]]
+fn test_decode_rejects_an_oversized_size_field() -> i32
+    match decode_object("blob 99999999999\0x".as_bytes())
+        Ok(_) =>
+            assert false, "ten thousand million bytes is over the cap"
+        Err(e) =>
+            match e
+                TooLarge(_) =>
+                    pass
+                _ =>
+                    assert false, "an oversized size is TooLarge"
+    assert MAX_OBJECT_BYTES == 2147483647, "the cap is git's"
+    0
+
+[[test]]
+fn test_serialize_rebuilds_the_content() -> i32
+    let content: Vec<u8> = ObjectKind.Blob.encode("hello".as_bytes())
+    assert content.as_view().as_bytes().as_strview().eq("blob 5\0hello"), "header and body"
+    match decode_object(content.as_view().as_bytes())
+        Ok(obj) =>
+            assert obj.kind().name().eq("blob"), "kind round trips"
+            assert obj.body().as_strview().eq("hello"), "body round trips"
+        Err(_) =>
+            assert false, "our own content decodes"
+    0
+
+[[test]]
+fn test_find_byte_from_reads_from_an_offset() -> i32
+    let data: [5]u8 = [1, 2, 3, 2, 5]
+    assert find_byte_from(@data, 0, 2) == 1, "the first match"
+    assert find_byte_from(@data, 2, 2) == 3, "the first match after the offset"
+    assert find_byte_from(@data, 0, 9) == 5, "absent is the length"
+    assert find_byte_from(@data, 5, 2) == 5, "past the end is the length"
+    0
+
+[[test]]
+fn test_hash_object_matches_git_blob_ids() -> i32
+    assert blob_id("").eq(BLOB_EMPTY), "empty blob"
+    assert blob_id("hello\n").eq(BLOB_HELLO), "hello blob"
+    assert blob_id("hello world\n").eq(BLOB_WORLD), "hello world blob"
+    assert blob_id("a").eq(BLOB_A), "a blob"
+    assert blob_id("test content\n").eq(BLOB_TEST), "test content blob"
+    0
+
+[[test]]
+fn test_hash_object_sha256_matches_git_ids() -> i32
+    match hash_object(HashKind.Sha256, ObjectKind.Blob, "".as_bytes())
+        Ok(id) =>
+            assert id.kind() == HashKind.Sha256, "SHA-256 kind"
+            assert id.to_hex().as_view().eq(SHA256_EMPTY), "empty blob"
+        Err(_) =>
+            assert false, "SHA-256 has no collision error"
+    match hash_object(HashKind.Sha256, ObjectKind.Blob, "hello\n".as_bytes())
+        Ok(id) =>
+            assert id.to_hex().as_view().eq(SHA256_HELLO), "hello blob"
+        Err(_) =>
+            assert false, "SHA-256 has no collision error"
+    match hash_object(HashKind.Sha256, ObjectKind.Blob, "hello world\n".as_bytes())
+        Ok(id) =>
+            assert id.to_hex().as_view().eq(SHA256_WORLD), "hello world blob"
+        Err(_) =>
+            assert false, "SHA-256 has no collision error"
+    0
+
+[[test]]
+fn test_hash_object_names_the_kind_in_the_header() -> i32
+    # A tree and a blob with the same body hash differently: the type word is
+    # part of the hashed content.
+    let as_blob: String = match hash_object(HashKind.Sha1, ObjectKind.Blob, "".as_bytes())
+        Ok(id) => id.to_hex()
+        Err(_) =>
+            assert false, "no collision"
+            String.from("")
+    let as_tree: String = match hash_object(HashKind.Sha1, ObjectKind.Tree, "".as_bytes())
+        Ok(id) => id.to_hex()
+        Err(_) =>
+            assert false, "no collision"
+            String.from("")
+    assert not as_blob.eq_string(@as_tree), "blob and tree IDs differ"
+    0

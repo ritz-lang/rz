@@ -1,0 +1,210 @@
+# object/headers: the header block shared by commits and tags, and the
+# `Name <email> epoch +hhmm` signature values carried in it.
+#
+# A header block is `<name> SP <value>` lines, a continuation line beginning
+# with a space, a blank line, then the message. Unknown headers and their
+# order are kept, so a parse followed by an encode reproduces the body.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span
+import ritzlib.strview { StrView }
+
+import lib.object.object { ObjectError }
+
+const LF: u8 = 10
+const SPACE: u8 = 32
+const PLUS: u8 = 43
+const MINUS: u8 = 45
+const DIGIT_ZERO: u8 = 48
+const DIGIT_NINE: u8 = 57
+const TZ_LEN: i64 = 5
+
+# One header line. `value` is everything after the first space, including the
+# "\n " that joins continuation lines; both fields view the object body.
+pub struct Header
+    name: StrView
+    value: StrView
+
+impl Header
+    # The header's name, before its first space.
+    pub fn name(self: @Header) -> StrView
+        self.name
+
+    # The header's value, after its first space.
+    pub fn value(self: @Header) -> StrView
+        self.value
+
+# A parsed header block: the headers in file order and the message after the
+# blank line. Headers and message view the body passed to `parse_headers`.
+pub struct HeaderBlock
+    headers: Vec<Header>
+    message: StrView
+
+# The index of the first `\n\n`, or body.len when the block has no terminator.
+fn find_blank_line(body: [u8]) -> i64
+    if body.len < 2
+        return body.len
+    for i in 0..body.len - 1
+        if body[i] == LF and body[i + 1] == LF
+            return i
+    body.len
+
+# True when `text` is `+hhmm` or `-hhmm`.
+fn valid_timezone(text: StrView) -> bool
+    if text.len != TZ_LEN
+        return false
+    let sign: u8 = text.get(0)
+    if sign != PLUS and sign != MINUS
+        return false
+    for i in 1..TZ_LEN
+        let c: u8 = text.get(i)
+        if c < DIGIT_ZERO or c > DIGIT_NINE
+            return false
+    true
+
+# Parse a header block and the message after it. Body must itself be a valid
+# object body; every header line needs a name and a space, and a continuation
+# line needs a header before it.
+pub fn parse_headers(body: [u8]) -> Result<HeaderBlock, ObjectError>
+    let terminator: i64 = find_blank_line(body)
+    if terminator >= body.len
+        return Err(ObjectError.NoBlankLine)
+
+    var headers: Vec<Header> = vec_new<Header>()
+    var last_start: i64 = 0
+    var at: i64 = 0
+    while at < terminator
+        var line_end: i64 = at
+        while line_end < terminator and body[line_end] != LF
+            line_end += 1
+        if line_end == at
+            return Err(ObjectError.BadHeaderLine(body.slice(at, line_end).as_strview()))
+        let line: StrView = body.slice(at, line_end).as_strview()
+        if line.get(0) == SPACE
+            if headers.is_empty()
+                return Err(ObjectError.BadHeaderLine(line))
+            let last: i64 = headers.len - 1
+            let previous: Header = headers.get(last)
+            let value: StrView = body.slice(last_start, line_end).as_strview()
+            headers.set(last, Header { name: previous.name, value: value })
+        else
+            let space: i64 = line.find_byte(SPACE)
+            if space >= line.len
+                return Err(ObjectError.BadHeaderLine(line))
+            if space == 0
+                return Err(ObjectError.BadHeaderLine(line))
+            headers.push(Header { name: line.take(space), value: line.skip(space + 1) })
+            last_start = at + space + 1
+        at = line_end + 1
+
+    let message: StrView = body.slice(terminator + 2, body.len).as_strview()
+    Ok(HeaderBlock { headers: headers, message: message })
+
+impl HeaderBlock
+    # The number of header lines.
+    pub fn count(self: @HeaderBlock) -> i64
+        self.headers.len
+
+    # The header at `i`, or None when `i` is out of range.
+    pub fn get(self: @HeaderBlock, i: i64) -> Option<@Header>
+        if i < 0 or i >= self.headers.len
+            return None
+        Some(@self.headers[i])
+
+    # The message after the blank line; empty when there is none.
+    pub fn message(self: @HeaderBlock) -> StrView
+        self.message
+
+    # The value of the `nth` (0-based) header named `name`, or None.
+    pub fn find(self: @HeaderBlock, name: StrView, nth: i64) -> Option<StrView>
+        if nth < 0
+            return None
+        var seen: i64 = 0
+        for i in 0..self.headers.len
+            let header: Header = self.headers.get(i)
+            if header.name.eq(name)
+                if seen == nth
+                    return Some(header.value)
+                seen += 1
+        None
+
+    # Every value of the headers named `name`, in file order.
+    pub fn collect(self: @HeaderBlock, name: StrView) -> Vec<StrView>
+        var values: Vec<StrView> = vec_new<StrView>()
+        for i in 0..self.headers.len
+            let header: Header = self.headers.get(i)
+            if header.name.eq(name)
+                values.push(header.value)
+        values
+
+    # The first value of the header named `name`, or Err(MissingHeader).
+    pub fn require(self: @HeaderBlock, name: StrView) -> Result<StrView, ObjectError>
+        match self.find(name, 0)
+            Some(value) => Ok(value)
+            None => Err(ObjectError.MissingHeader(name))
+
+    # The body this block reconstructs: every header, a blank line, the message.
+    pub fn encode_block(self: @HeaderBlock) -> Vec<u8>
+        var out: Vec<u8> = vec_new<u8>()
+        for i in 0..self.headers.len
+            let header: Header = self.headers.get(i)
+            out.push_view(header.name)
+            out.push(SPACE)
+            out.push_view(header.value)
+            out.push(LF)
+        out.push(LF)
+        out.push_view(self.message)
+        out
+
+# One author/committer/tagger value: `Name <email> epoch +hhmm`. The name,
+# email and timezone view the value that was parsed.
+pub struct Signature
+    name: StrView
+    email: StrView
+    time: i64
+    timezone: StrView
+
+impl Signature
+    # The display name, without the trailing space before `<`.
+    pub fn name(self: @Signature) -> StrView
+        self.name
+
+    # The address between `<` and `>`.
+    pub fn email(self: @Signature) -> StrView
+        self.email
+
+    # The recorded time, as seconds since the epoch.
+    pub fn time(self: @Signature) -> i64
+        self.time
+
+    # The literal timezone, `+hhmm` or `-hhmm`.
+    pub fn timezone(self: @Signature) -> StrView
+        self.timezone
+
+# Parse `Name <email> epoch +hhmm`. Every field is bounds-checked; a value
+# missing a part, or with a non-numeric epoch or timezone, is BadSignature.
+pub fn parse_signature(text: StrView) -> Result<Signature, ObjectError>
+    let gt: i64 = text.rfind(">")
+    if gt >= text.len
+        return Err(ObjectError.BadSignature(text))
+    let before_gt: StrView = text.take(gt)
+    let lt: i64 = before_gt.rfind("<")
+    if lt >= before_gt.len
+        return Err(ObjectError.BadSignature(text))
+
+    let name: StrView = before_gt.take(lt).trim_end()
+    let email: StrView = before_gt.skip(lt + 1)
+    let rest: StrView = text.skip(gt + 1).trim_start()
+    let space: i64 = rest.find_byte(SPACE)
+    if space >= rest.len
+        return Err(ObjectError.BadSignature(text))
+    let time_text: StrView = rest.take(space)
+    let time: i64 = match time_text.parse_i64()
+        Some(t) => t
+        None => return Err(ObjectError.BadSignature(text))
+    let timezone: StrView = rest.skip(space + 1)
+    if not valid_timezone(timezone)
+        return Err(ObjectError.BadSignature(text))
+    Ok(Signature { name: name, email: email, time: time, timezone: timezone })

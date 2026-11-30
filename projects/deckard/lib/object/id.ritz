@@ -1,0 +1,171 @@
+# object/id: what a repository calls an object, and the hash that names it.
+#
+# A git object ID is the hash of `<type> SP <decimal size> NUL <body>`. The
+# hash kind travels with the value, so a SHA-1 ID can never be passed where a
+# SHA-256 ID is expected and no call site handles a bare byte array.
+
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+
+# The number of raw hash bytes each kind records.
+pub const SHA1_RAW_LEN: i64 = 20
+pub const SHA256_RAW_LEN: i64 = 32
+
+const HEX_DIGITS: StrView = "0123456789abcdef"
+const DECIMAL_ZERO: u8 = 48
+const DECIMAL_NINE: u8 = 57
+const LOWER_A: u8 = 97
+const LOWER_F: u8 = 102
+const UPPER_A: u8 = 65
+const UPPER_F: u8 = 70
+const NIBBLE_MASK: u8 = 15
+
+# The hash a repository records object IDs with, from extensions.objectFormat.
+pub enum HashKind
+    Sha1
+    Sha256
+
+impl HashKind
+    # The number of raw bytes a digest of this kind has.
+    pub fn raw_len(self: HashKind) -> i64
+        match self
+            Sha1 => SHA1_RAW_LEN
+            Sha256 => SHA256_RAW_LEN
+
+    # The number of hex digits a digest of this kind prints as.
+    pub fn hex_len(self: HashKind) -> i64
+        self.raw_len() * 2
+
+# Why a text value is not an object ID.
+pub enum IdError
+    WrongLength(i64)        # the text's length is neither 40 nor 64
+    BadDigit(u8)            # the first byte that is not a hex digit
+
+impl IdError
+    # One sentence naming what was wrong, for a command's fatal message.
+    pub fn describe(self: IdError) -> String
+        var out: String = string_new()
+        match self
+            WrongLength(n) => format_into(@&out, "an object ID is 40 or 64 hex digits, not {n}")
+            BadDigit(c) => format_into(@&out, "`{c}` is not a hex digit")
+        out
+
+# A git object ID. A copy type: passed by value into maps and comparisons.
+pub enum ObjectId
+    Sha1([20]u8)
+    Sha256([32]u8)
+
+# The value of one hex digit, either case, or None.
+fn hex_digit(c: u8) -> Option<u8>
+    if c >= DECIMAL_ZERO and c <= DECIMAL_NINE
+        return Some(c - DECIMAL_ZERO)
+    if c >= LOWER_A and c <= LOWER_F
+        return Some(c - LOWER_A + 10)
+    if c >= UPPER_A and c <= UPPER_F
+        return Some(c - UPPER_A + 10)
+    None
+
+# Fill `out` from `text`, which must hold exactly two hex digits per byte.
+fn parse_hex_into(text: StrView, out: [u8]) -> Result<(), IdError>
+    if text.len != out.len * 2
+        return Err(IdError.WrongLength(text.len))
+    for i in 0..out.len
+        let hi_byte: u8 = text.get(i * 2)
+        let lo_byte: u8 = text.get(i * 2 + 1)
+        let hi: u8 = match hex_digit(hi_byte)
+            Some(v) => v
+            None => return Err(IdError.BadDigit(hi_byte))
+        let lo: u8 = match hex_digit(lo_byte)
+            Some(v) => v
+            None => return Err(IdError.BadDigit(lo_byte))
+        out[i] = (hi << 4) | lo
+    Ok(())
+
+# True when the bytes of `a` and `b` are equal.
+fn bytes_equal(a: [u8], b: [u8]) -> bool
+    if a.len != b.len
+        return false
+    for i in 0..a.len
+        if a[i] != b[i]
+            return false
+    true
+
+impl ObjectId
+    # The hash kind this ID was made with.
+    pub fn kind(self: ObjectId) -> HashKind
+        match self
+            Sha1(_) => HashKind.Sha1
+            Sha256(_) => HashKind.Sha256
+
+    # The number of raw bytes this ID occupies on disk.
+    pub fn raw_len(self: ObjectId) -> i64
+        self.kind().raw_len()
+
+    # 40 hex digits for SHA-1, 64 for SHA-256; any other length or digit is Err.
+    pub fn parse(text: StrView) -> Result<ObjectId, IdError>
+        if text.len == SHA1_RAW_LEN * 2
+            var raw: [20]u8
+            parse_hex_into(text, @raw)?
+            return Ok(ObjectId.Sha1(raw))
+        if text.len == SHA256_RAW_LEN * 2
+            var raw: [32]u8
+            parse_hex_into(text, @raw)?
+            return Ok(ObjectId.Sha256(raw))
+        Err(IdError.WrongLength(text.len))
+
+    # The ID whose raw digest is `raw`, which must be `kind`'s length.
+    pub fn from_raw(kind: HashKind, raw: [u8]) -> Result<ObjectId, IdError>
+        if raw.len != kind.raw_len()
+            return Err(IdError.WrongLength(raw.len))
+        match kind
+            Sha1 =>
+                var bytes: [20]u8
+                for i in 0..SHA1_RAW_LEN
+                    bytes[i] = raw[i]
+                Ok(ObjectId.Sha1(bytes))
+            Sha256 =>
+                var bytes: [32]u8
+                for i in 0..SHA256_RAW_LEN
+                    bytes[i] = raw[i]
+                Ok(ObjectId.Sha256(bytes))
+
+    # The ID as the on-disk name and the wire spell it: lower-case hex.
+    pub fn to_hex(self: ObjectId) -> String
+        var out: String = string_with_cap(self.raw_len() * 2)
+        match self
+            Sha1(bytes) =>
+                for i in 0..SHA1_RAW_LEN
+                    let b: u8 = bytes[i]
+                    out.push(HEX_DIGITS.get(((b >> 4) & NIBBLE_MASK) as i64))
+                    out.push(HEX_DIGITS.get((b & NIBBLE_MASK) as i64))
+            Sha256(bytes) =>
+                for i in 0..SHA256_RAW_LEN
+                    let b: u8 = bytes[i]
+                    out.push(HEX_DIGITS.get(((b >> 4) & NIBBLE_MASK) as i64))
+                    out.push(HEX_DIGITS.get((b & NIBBLE_MASK) as i64))
+        out
+
+    # Append the raw hash bytes to `out` (tree entries, index, pack).
+    pub fn write_raw(self: ObjectId, out: @&Vec<u8>)
+        match self
+            Sha1(bytes) =>
+                for i in 0..SHA1_RAW_LEN
+                    out.push(bytes[i])
+            Sha256(bytes) =>
+                for i in 0..SHA256_RAW_LEN
+                    out.push(bytes[i])
+
+    # True when both IDs name the same hash with the same kind.
+    pub fn same(self: ObjectId, other: ObjectId) -> bool
+        match self
+            Sha1(a) =>
+                match other
+                    Sha1(b) => bytes_equal(@a, @b)
+                    Sha256(_) => false
+            Sha256(a) =>
+                match other
+                    Sha1(_) => false
+                    Sha256(b) => bytes_equal(@a, @b)

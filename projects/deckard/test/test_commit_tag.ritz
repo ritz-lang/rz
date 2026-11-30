@@ -1,0 +1,255 @@
+# test/test_commit_tag.ritz - commit and tag codecs and signatures
+# (lib/object/commit, lib/object/tag, lib/object/headers).
+#
+# Every round-trip test states the body git would store; the parser's own
+# accessors then read the same facts back.
+
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { buf_eq }
+
+import lib.object.commit { CommitObject, parse_commit }
+import lib.object.headers { Signature, parse_signature }
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { ObjectError }
+import lib.object.tag { TagObject, parse_tag }
+
+const TREE_HEX: StrView = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+const PARENT_HEX: StrView = "ce013625030ba8dba906f756967f9e9ca394464a"
+const PARENT2_HEX: StrView = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+
+const COMMIT_BODY: StrView = "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor A U Thor <author@example.com> 1700000000 +0200\ncommitter C O Mitter <committer@example.com> 1700000001 -0500\n\nfirst line\nsecond line\n"
+
+const TAG_BODY: StrView = "object 4b825dc642cb6eb9a060e54bf8d69288fbee4904\ntype tree\ntag v1.0\ntagger T <tagger@example.com> 1700000002 +0000\n\nrelease\n"
+
+[[test]]
+fn test_parse_commit_reads_its_headers() -> i32
+    match parse_commit(COMMIT_BODY.as_bytes(), HashKind.Sha1)
+        Ok(commit) =>
+            assert commit.tree().to_hex().as_view().eq(TREE_HEX), "tree"
+            assert commit.parents().len() == 0, "a root commit has no parents"
+            let author: Signature = commit.author()
+            assert author.name().eq("A U Thor"), "author name"
+            assert author.email().eq("author@example.com"), "author email"
+            assert author.time() == 1700000000, "author time"
+            assert author.timezone().eq("+0200"), "author timezone"
+            let committer: Signature = commit.committer()
+            assert committer.name().eq("C O Mitter"), "committer name"
+            assert committer.time() == 1700000001, "committer time"
+            assert committer.timezone().eq("-0500"), "committer timezone"
+            assert commit.message().eq("first line\nsecond line\n"), "message"
+        Err(_) =>
+            assert false, "a canonical commit parses"
+    0
+
+[[test]]
+fn test_parse_commit_reads_parents_in_order() -> i32
+    let body: StrView = "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nparent ce013625030ba8dba906f756967f9e9ca394464a\nparent e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\nauthor A <a@b> 1 +0000\ncommitter C <c@d> 2 +0000\n\nm\n"
+    match parse_commit(body.as_bytes(), HashKind.Sha1)
+        Ok(commit) =>
+            let parents: @Vec<ObjectId> = commit.parents()
+            assert parents.len() == 2, "two parents"
+            assert parents.get(0).to_hex().as_view().eq(PARENT_HEX), "first parent"
+            assert parents.get(1).to_hex().as_view().eq(PARENT2_HEX), "second parent"
+        Err(_) =>
+            assert false, "a merge commit parses"
+    0
+
+[[test]]
+fn test_commit_encode_round_trips() -> i32
+    match parse_commit(COMMIT_BODY.as_bytes(), HashKind.Sha1)
+        Ok(commit) =>
+            assert buf_eq(commit.encode().as_view().as_bytes(), COMMIT_BODY.as_bytes()), "round trip"
+        Err(_) =>
+            assert false, "a canonical commit parses"
+    0
+
+[[test]]
+fn test_commit_encode_keeps_unknown_headers_and_continuations() -> i32
+    let body: StrView = "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor A <a@b> 1 +0000\ncommitter C <c@d> 2 +0000\nencoding UTF-8\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n abc\n -----END PGP SIGNATURE-----\n\nsigned\n"
+    match parse_commit(body.as_bytes(), HashKind.Sha1)
+        Ok(commit) =>
+            assert buf_eq(commit.encode().as_view().as_bytes(), body.as_bytes()), "unknown headers survive"
+            assert commit.message().eq("signed\n"), "message after continuations"
+        Err(_) =>
+            assert false, "a signed commit parses"
+    0
+
+[[test]]
+fn test_parse_commit_rejects_a_missing_terminator() -> i32
+    let body: StrView = "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor A <a@b> 1 +0000\ncommitter C <c@d> 2 +0000\n"
+    match parse_commit(body.as_bytes(), HashKind.Sha1)
+        Ok(_) =>
+            assert false, "a header block with no blank line is malformed"
+        Err(e) =>
+            match e
+                NoBlankLine =>
+                    pass
+                _ =>
+                    assert false, "the reason is NoBlankLine"
+    0
+
+[[test]]
+fn test_parse_commit_rejects_missing_or_bad_headers() -> i32
+    let no_tree: StrView = "author A <a@b> 1 +0000\ncommitter C <c@d> 2 +0000\n\nm\n"
+    match parse_commit(no_tree.as_bytes(), HashKind.Sha1)
+        Ok(_) =>
+            assert false, "a commit needs a tree"
+        Err(e) =>
+            match e
+                MissingHeader(name) =>
+                    assert name.eq("tree"), "names the tree header"
+                _ =>
+                    assert false, "the reason is a missing header"
+    let bad_tree: StrView = "tree nothex\nauthor A <a@b> 1 +0000\ncommitter C <c@d> 2 +0000\n\nm\n"
+    match parse_commit(bad_tree.as_bytes(), HashKind.Sha1)
+        Ok(_) =>
+            assert false, "a tree must be an object ID"
+        Err(e) =>
+            match e
+                BadId(_) =>
+                    pass
+                _ =>
+                    assert false, "the reason is a bad ID"
+    let bad_author: StrView = "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor nope\ncommitter C <c@d> 2 +0000\n\nm\n"
+    match parse_commit(bad_author.as_bytes(), HashKind.Sha1)
+        Ok(_) =>
+            assert false, "an author needs a full signature"
+        Err(e) =>
+            match e
+                BadSignature(_) =>
+                    pass
+                _ =>
+                    assert false, "the reason is a bad signature"
+    0
+
+[[test]]
+fn test_parse_commit_rejects_a_bad_header_line() -> i32
+    let body: StrView = "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nnospace\nauthor A <a@b> 1 +0000\ncommitter C <c@d> 2 +0000\n\nm\n"
+    match parse_commit(body.as_bytes(), HashKind.Sha1)
+        Ok(_) =>
+            assert false, "a header line without a space is malformed"
+        Err(e) =>
+            match e
+                BadHeaderLine(_) =>
+                    pass
+                _ =>
+                    assert false, "the reason is a bad header line"
+    0
+
+[[test]]
+fn test_parse_signature_reads_every_field() -> i32
+    match parse_signature("A U Thor <author@example.com> 1700000000 +0200")
+        Ok(sig) =>
+            assert sig.name().eq("A U Thor"), "name"
+            assert sig.email().eq("author@example.com"), "email"
+            assert sig.time() == 1700000000, "time"
+            assert sig.timezone().eq("+0200"), "timezone"
+        Err(_) =>
+            assert false, "a canonical signature parses"
+    match parse_signature("Name   <a@b> -5 -0130")
+        Ok(sig) =>
+            assert sig.name().eq("Name"), "trailing spaces before < are trimmed"
+            assert sig.email().eq("a@b"), "email"
+            assert sig.time() == -5, "a negative epoch is a number"
+            assert sig.timezone().eq("-0130"), "negative timezone"
+        Err(_) =>
+            assert false, "a negative epoch parses"
+    0
+
+[[test]]
+fn test_parse_signature_rejects_malformed_values() -> i32
+    let cases: [6]StrView = [
+        "no brackets 1 +0000",
+        "A a@b 1 +0000",
+        "A <a@b 1 +0000",
+        "A <a@b>",
+        "A <a@b> nope +0000",
+        "A <a@b> 1 +00"
+    ]
+    for text in cases
+        match parse_signature(text)
+            Ok(_) =>
+                assert false, "a malformed signature parses"
+            Err(e) =>
+                match e
+                    BadSignature(_) =>
+                        pass
+                    _ =>
+                        assert false, "the reason is a bad signature"
+    0
+
+[[test]]
+fn test_parse_tag_reads_its_headers() -> i32
+    match parse_tag(TAG_BODY.as_bytes(), HashKind.Sha1)
+        Ok(tag) =>
+            assert tag.object().to_hex().as_view().eq(TREE_HEX), "object"
+            assert tag.object_type().name().eq("tree"), "object type"
+            assert tag.name().eq("v1.0"), "tag name"
+            match tag.tagger()
+                Some(sig) =>
+                    assert sig.name().eq("T"), "tagger name"
+                    assert sig.email().eq("tagger@example.com"), "tagger email"
+                    assert sig.time() == 1700000002, "tagger time"
+                None =>
+                    assert false, "this tag records a tagger"
+            assert tag.message().eq("release\n"), "message"
+        Err(_) =>
+            assert false, "a canonical tag parses"
+    0
+
+[[test]]
+fn test_tag_encode_round_trips() -> i32
+    match parse_tag(TAG_BODY.as_bytes(), HashKind.Sha1)
+        Ok(tag) =>
+            assert buf_eq(tag.encode().as_view().as_bytes(), TAG_BODY.as_bytes()), "round trip"
+        Err(_) =>
+            assert false, "a canonical tag parses"
+    0
+
+[[test]]
+fn test_parse_tag_accepts_a_missing_tagger() -> i32
+    let body: StrView = "object 4b825dc642cb6eb9a060e54bf8d69288fbee4904\ntype commit\ntag v2\n\nmessage\n"
+    match parse_tag(body.as_bytes(), HashKind.Sha1)
+        Ok(tag) =>
+            assert tag.tagger().is_none(), "no tagger recorded"
+            assert tag.object_type().name().eq("commit"), "commit target"
+        Err(_) =>
+            assert false, "a tagger is optional"
+    0
+
+[[test]]
+fn test_parse_tag_rejects_malformed_headers() -> i32
+    let no_object: StrView = "type tree\ntag v1\n\nm\n"
+    match parse_tag(no_object.as_bytes(), HashKind.Sha1)
+        Ok(_) =>
+            assert false, "a tag needs an object"
+        Err(e) =>
+            match e
+                MissingHeader(_) =>
+                    pass
+                _ =>
+                    assert false, "the reason is a missing header"
+    let bad_type: StrView = "object 4b825dc642cb6eb9a060e54bf8d69288fbee4904\ntype widget\ntag v1\n\nm\n"
+    match parse_tag(bad_type.as_bytes(), HashKind.Sha1)
+        Ok(_) =>
+            assert false, "`widget` is not an object kind"
+        Err(e) =>
+            match e
+                UnknownKind(_) =>
+                    pass
+                _ =>
+                    assert false, "the reason is an unknown kind"
+    let empty_tag: StrView = "object 4b825dc642cb6eb9a060e54bf8d69288fbee4904\ntype tree\ntag \n\ntagger A <a@b> 1 +0000\n\nm\n"
+    match parse_tag(empty_tag.as_bytes(), HashKind.Sha1)
+        Ok(_) =>
+            assert false, "an empty tag name is malformed"
+        Err(e) =>
+            match e
+                BadHeaderLine(_) =>
+                    pass
+                _ =>
+                    assert false, "the reason is a bad header line"
+    0

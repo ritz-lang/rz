@@ -1,0 +1,229 @@
+# test/test_tree.ritz - tree parsing, canonical ordering and writing
+# (lib/object/tree). The ordering cases are git's base_name_compare.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span
+import ritzlib.strview { StrView }
+import ritzlib.testlib { buf_eq }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.object.tree { FileMode, TreeEntry, encode_tree, parse_tree }
+
+const ID_11: StrView = "1111111111111111111111111111111111111111"
+const ID_22: StrView = "2222222222222222222222222222222222222222"
+const ID_33: StrView = "3333333333333333333333333333333333333333"
+
+# A SHA-1 ID whose 20 bytes are all `b`.
+[[test_helper]]
+fn id_of_byte(b: u8) -> ObjectId
+    var raw: [20]u8
+    for i in 0..20
+        raw[i] = b
+    match ObjectId.from_raw(HashKind.Sha1, @raw)
+        Ok(id) => id
+        Err(_) =>
+            assert false, "20 bytes are a SHA-1 ID"
+            var zeros: [20]u8
+            ObjectId.Sha1(zeros)
+
+# Append `<mode> SP <name> NUL <20 raw id bytes>` to `out`.
+fn push_entry(out: @&Vec<u8>, mode_text: StrView, name: StrView, b: u8)
+    out.push_view(mode_text)
+    out.push(32)
+    out.push_view(name)
+    out.push(0)
+    for i in 0..20
+        out.push(b)
+
+# A canonical two-entry body: a file `a.txt` then a directory `dir`.
+fn two_entry_body() -> Vec<u8>
+    var body: Vec<u8> = vec_new<u8>()
+    push_entry(@&body, "100644", "a.txt", 0x11)
+    push_entry(@&body, "40000", "dir", 0x22)
+    body
+
+[[test]]
+fn test_parse_reads_modes_names_and_ids() -> i32
+    let body: Vec<u8> = two_entry_body()
+    match parse_tree(body.as_view().as_bytes(), HashKind.Sha1)
+        Ok(tree) =>
+            assert tree.count() == 2, "two entries"
+            match tree.get(0)
+                Some(first) =>
+                    assert first.mode() == FileMode.Regular, "a file mode"
+                    assert first.name().eq("a.txt"), "a file name"
+                    assert first.id().to_hex().as_view().eq(ID_11), "a file ID"
+                None =>
+                    assert false, "entry 0 exists"
+            match tree.get(1)
+                Some(second) =>
+                    assert second.mode() == FileMode.Directory, "a directory mode"
+                    assert second.name().eq("dir"), "a directory name"
+                    assert second.id().to_hex().as_view().eq(ID_22), "a directory ID"
+                None =>
+                    assert false, "entry 1 exists"
+        Err(_) =>
+            assert false, "a canonical body parses"
+    0
+
+[[test]]
+fn test_parse_of_an_empty_body_is_an_empty_tree() -> i32
+    match parse_tree(span_empty<u8>(), HashKind.Sha1)
+        Ok(tree) =>
+            assert tree.count() == 0, "no entries"
+            assert tree.get(0).is_none(), "no entry 0"
+        Err(_) =>
+            assert false, "the empty tree body is valid"
+    0
+
+[[test]]
+fn test_parse_rejects_a_bad_mode() -> i32
+    match parse_tree("10064x a\0".as_bytes(), HashKind.Sha1)
+        Ok(_) =>
+            assert false, "`10064x` is not octal"
+        Err(e) =>
+            match e
+                BadMode(_) =>
+                    pass
+                _ =>
+                    assert false, "the reason is a bad mode"
+    match parse_tree("100777 a\0".as_bytes(), HashKind.Sha1)
+        Ok(_) =>
+            assert false, "`100777` is not one of git's modes"
+        Err(e) =>
+            match e
+                BadMode(_) =>
+                    pass
+                _ =>
+                    assert false, "the reason is a bad mode"
+    0
+
+[[test]]
+fn test_parse_rejects_an_empty_name() -> i32
+    match parse_tree("100644 \0".as_bytes(), HashKind.Sha1)
+        Ok(_) =>
+            assert false, "an empty entry name is invalid"
+        Err(e) =>
+            match e
+                BadName(_) =>
+                    pass
+                _ =>
+                    assert false, "the reason is a bad name"
+    0
+
+[[test]]
+fn test_parse_rejects_a_name_with_a_slash() -> i32
+    # Build `100644 a/b\0` plus a full ID so only the name is wrong.
+    var body: Vec<u8> = vec_new<u8>()
+    push_entry(@&body, "100644", "a/b", 0x11)
+    match parse_tree(body.as_view().as_bytes(), HashKind.Sha1)
+        Ok(_) =>
+            assert false, "a tree entry name cannot contain `/`"
+        Err(e) =>
+            match e
+                BadName(_) =>
+                    pass
+                _ =>
+                    assert false, "the reason is a bad name"
+    0
+
+[[test]]
+fn test_parse_rejects_a_truncated_id() -> i32
+    var body: Vec<u8> = vec_new<u8>()
+    body.push_view("100644 a\0")
+    for i in 0..5
+        body.push(0x11)
+    match parse_tree(body.as_view().as_bytes(), HashKind.Sha1)
+        Ok(_) =>
+            assert false, "five ID bytes cannot fill twenty"
+        Err(e) =>
+            match e
+                Truncated =>
+                    pass
+                _ =>
+                    assert false, "the reason is a truncated entry"
+    0
+
+[[test]]
+fn test_parse_rejects_missing_separators() -> i32
+    match parse_tree("100644".as_bytes(), HashKind.Sha1)
+        Ok(_) =>
+            assert false, "a mode with no space is truncated"
+        Err(e) =>
+            match e
+                Truncated =>
+                    pass
+                _ =>
+                    assert false, "the reason is Truncated"
+    match parse_tree("100644 a-id".as_bytes(), HashKind.Sha1)
+        Ok(_) =>
+            assert false, "a name with no NUL is truncated"
+        Err(e) =>
+            match e
+                Truncated =>
+                    pass
+                _ =>
+                    assert false, "the reason is Truncated"
+    0
+
+[[test]]
+fn test_encode_rebuilds_the_parsed_body() -> i32
+    let body: Vec<u8> = two_entry_body()
+    match parse_tree(body.as_view().as_bytes(), HashKind.Sha1)
+        Ok(tree) =>
+            let rebuilt: Vec<u8> = tree.encode()
+            assert buf_eq(rebuilt.as_view().as_bytes(), body.as_view().as_bytes()), "round trip"
+        Err(_) =>
+            assert false, "a canonical body parses"
+    0
+
+[[test]]
+fn test_serialize_sorts_as_git_does() -> i32
+    # A directory compares as its name plus '/', so file `a.b` (46) comes
+    # before directory `a` (47) comes before file `ab` (98).
+    let dir_id: ObjectId = id_of_byte(0x33)
+    let ab_id: ObjectId = id_of_byte(0x11)
+    let adotb_id: ObjectId = id_of_byte(0x22)
+    var entries: Vec<TreeEntry> = vec_new<TreeEntry>()
+    entries.push(TreeEntry { mode: FileMode.Directory, name: "a", id: dir_id })
+    entries.push(TreeEntry { mode: FileMode.Regular, name: "ab", id: ab_id })
+    entries.push(TreeEntry { mode: FileMode.Regular, name: "a.b", id: adotb_id })
+
+    var expected: Vec<u8> = vec_new<u8>()
+    push_entry(@&expected, "100644", "a.b", 0x22)
+    push_entry(@&expected, "40000", "a", 0x33)
+    push_entry(@&expected, "100644", "ab", 0x11)
+
+    let out: Vec<u8> = encode_tree(@entries)
+    assert buf_eq(out.as_view().as_bytes(), expected.as_view().as_bytes()), "sorted body"
+    0
+
+[[test]]
+fn test_file_mode_octal_round_trips() -> i32
+    let modes: [5]FileMode = [
+        FileMode.Directory,
+        FileMode.Regular,
+        FileMode.Executable,
+        FileMode.Symlink,
+        FileMode.Submodule
+    ]
+    for m in modes
+        match FileMode.from_octal(m.to_octal())
+            Some(again) =>
+                assert again == m, "its own octal text parses back"
+            None =>
+                assert false, "a mode's own octal text parses"
+    assert FileMode.from_octal("").is_none(), "empty"
+    assert FileMode.from_octal("1234567").is_none(), "too many digits"
+    assert FileMode.from_octal("1006448").is_none(), "a non-octal digit"
+    0
+
+[[test]]
+fn test_file_mode_names_the_entry_kind() -> i32
+    assert FileMode.Directory.object_kind().name().eq("tree"), "directory names a tree"
+    assert FileMode.Submodule.object_kind().name().eq("commit"), "submodule names a commit"
+    assert FileMode.Regular.object_kind().name().eq("blob"), "a file names a blob"
+    assert FileMode.Executable.object_kind().name().eq("blob"), "an executable names a blob"
+    assert FileMode.Symlink.object_kind().name().eq("blob"), "a symlink names a blob"
+    0

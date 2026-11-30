@@ -16,3 +16,22 @@
 #     ./rz test deckard
 #     ./projects/deckard/deckard --help
 #     ./projects/deckard/deckard --version
+#
+# Objects (DM1) are implemented:
+#
+#     lib/object/id.ritz        ObjectId (SHA-1 or SHA-256), parse and print
+#     lib/object/object.ritz    the four kinds, decode/encode, hash_object
+#     lib/object/tree.ritz      tree entries, byte-exact parse and write
+#     lib/object/commit.ritz    commit headers and message
+#     lib/object/tag.ritz       annotated tag headers and message
+#     lib/odb/store.ritz        ObjectBuf and the ObjectStore trait
+#     lib/odb/loose.ritz        loose objects: squeeze zlib, atomic writes
+#     lib/repo.ritz             discovery of the .git directory
+#
+# Commands:
+#
+#     deckard hash-object [-w] <file>   the blob ID, optionally stored loose
+#     deckard cat-file -t|-s|-p <obj>   type, size or pretty content
+#     deckard -C <dir> ...              run as if started in <dir>
+#
+# Packed objects, the index and refs are later milestones (DM2, DM3).

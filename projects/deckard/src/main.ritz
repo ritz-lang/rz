@@ -1,30 +1,144 @@
-# deckard: the binary's command line. The git implementation lives behind it.
+# deckard: the binary's command line. Commands live in src/cmd_*.ritz; this
+# file parses argv and is the one place that decides an exit code.
 
-import ritzlib.argspec { ArgSpec, ParsedArgs, argspec_new }
+import ritzlib.fs { chdir }
+import ritzlib.io { eprints, prints }
+import ritzlib.option { Option }
 import ritzlib.span { Span }
+import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
 import lib.deckard { version_line }
 
-fn build_spec() -> ArgSpec
-    var spec = argspec_new("deckard", "A git implementation in Ritz.")
-    spec.switch('h', "help", "Show this help")
-    spec.switch('V', "version", "Show the version")
-    spec
+import src.cmd_cat_file { CatMode, run_cat_file }
+import src.cmd_hash_object { run_hash_object }
 
-fn run(spec: @ArgSpec, parsed: ParsedArgs) -> i32
-    if parsed.switch("version")
-        print("{version_line().as_view()}\n")
-        return 0
-    spec.print_help()
+const EXIT_FATAL: i32 = 128
+const EXIT_USAGE: i32 = 129
+
+const USAGE_HEAD: StrView = "usage: deckard [-C <dir>] <command> [<args>]\n"
+const USAGE_COMMANDS: StrView = "\ncommands:\n"
+const USAGE_HASH: StrView = "  hash-object [-w] <file>   print the blob ID of a file\n"
+const USAGE_CAT: StrView = "  cat-file -t|-s|-p <obj>   show an object's type, size or contents\n"
+
+fn usage() -> i32
+    eprints(USAGE_HEAD)
+    eprints(USAGE_COMMANDS)
+    eprints(USAGE_HASH)
+    eprints(USAGE_CAT)
+    EXIT_USAGE
+
+fn help() -> i32
+    prints(USAGE_HEAD)
+    prints(USAGE_COMMANDS)
+    prints(USAGE_HASH)
+    prints(USAGE_CAT)
     0
 
-pub fn main(args: Span<StrView>) -> i32
-    var spec = build_spec()
-    let status: i32 = match spec.parse(args.from(1))
-        Ok(p) => run(@spec, p)
+fn fatal_text(message: String) -> i32
+    let view: StrView = message.as_view()
+    eprint("fatal: {view}\n")
+    EXIT_FATAL
+
+fn fatal_name(name: StrView) -> i32
+    eprint("fatal: Not a valid object name {name}\n")
+    EXIT_FATAL
+
+fn run_hash_object_command(args: Span<StrView>, start: i64) -> i32
+    var write: bool = false
+    var path: Option<StrView> = None
+    var at: i64 = start
+    while at < args.len
+        let arg: StrView = args.get(at)
+        if arg.eq("-w")
+            write = true
+        else if arg.starts_with("-")
+            return usage()
+        else
+            match path
+                Some(_) => return usage()
+                None => path = Some(arg)
+        at += 1
+    let file: StrView = match path
+        Some(value) => value
+        None => return usage()
+
+    match run_hash_object(write, file)
+        Ok(hex) =>
+            let view: StrView = hex.as_view()
+            print("{view}\n")
+            0
         Err(e) =>
-            spec.error_print(@e)
-            2
-    spec.deinit()
-    status
+            fatal_text(e.describe())
+
+fn run_cat_file_command(args: Span<StrView>, start: i64) -> i32
+    var mode: Option<CatMode> = None
+    var name: Option<StrView> = None
+    var at: i64 = start
+    while at < args.len
+        let arg: StrView = args.get(at)
+        if arg.eq("-t")
+            mode = Some(CatMode.Type)
+        else if arg.eq("-s")
+            mode = Some(CatMode.Size)
+        else if arg.eq("-p")
+            mode = Some(CatMode.Pretty)
+        else if arg.starts_with("-")
+            return usage()
+        else
+            match name
+                Some(_) => return usage()
+                None => name = Some(arg)
+        at += 1
+
+    let chosen: CatMode = match mode
+        Some(value) => value
+        None => return usage()
+    let object_name: StrView = match name
+        Some(value) => value
+        None => return usage()
+
+    match run_cat_file(chosen, object_name)
+        Ok(out) =>
+            prints(out.as_view())
+            0
+        Err(e) =>
+            match e
+                InvalidName(text) => fatal_name(text)
+                NotFound(text) => fatal_name(text)
+                Repo(err) => fatal_text(err.describe())
+                Odb(err) => fatal_text(err.describe())
+
+pub fn main(args: Span<StrView>) -> i32
+    var at: i64 = 1
+    while at < args.len
+        let arg: StrView = args.get(at)
+        if arg.eq("-C")
+            if at + 1 >= args.len
+                return usage()
+            let dir: StrView = args.get(at + 1)
+            match chdir(dir)
+                Ok(_) => pass
+                Err(e) =>
+                    let text: StrView = e.message()
+                    eprint("fatal: cannot change to `{dir}`: {text}\n")
+                    return EXIT_FATAL
+            at += 2
+        else
+            break
+
+    if at >= args.len
+        return usage()
+    let command: StrView = args.get(at)
+    if command.eq("--version") or command.eq("-V")
+        let line = version_line()
+        let view: StrView = line.as_view()
+        print("{view}\n")
+        return 0
+    if command.eq("--help") or command.eq("-h") or command.eq("help")
+        return help()
+    if command.eq("hash-object")
+        return run_hash_object_command(args, at + 1)
+    if command.eq("cat-file")
+        return run_cat_file_command(args, at + 1)
+    usage()

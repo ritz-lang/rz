@@ -1,0 +1,141 @@
+# odb/loose: the loose object store, `objects/xx/yyyy...`.
+#
+# Reads inflate with squeeze and decode the header; writes compress with
+# squeeze, then put the bytes in a temporary file in the same directory,
+# fsync it, and rename it over the final name, so a reader never sees a half
+# object.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_open, O_WRONLY, O_CREAT, O_TRUNC }
+import ritzlib.fs { file_size, is_dir, is_file, mkdir, path_join, read_file, rename, unlink }
+import ritzlib.gvec { Vec }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import squeeze.compress { Level, zlib_encode }
+import squeeze.decompress { zlib_decode }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { MAX_OBJECT_BYTES, Object, ObjectKind, decode_object, hash_object }
+import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
+
+const OBJECTS_DIR: StrView = "objects"
+const TEMP_SUFFIX: StrView = ".tmp"
+const HEX_FANOUT: i64 = 2
+const DIR_MODE: i32 = 493        # 0755
+const FILE_MODE: i32 = 420       # 0644
+
+# The most bytes a loose file may occupy. A deflate stream of content at the
+# object cap is at most 0.01% larger, so this admits any well-formed object
+# and refuses a file big enough to exhaust memory before inflating it.
+const MAX_LOOSE_FILE_BYTES: i64 = MAX_OBJECT_BYTES + MAX_OBJECT_BYTES / 1000
+
+# The loose objects under one `.git` directory.
+pub struct LooseStore
+    objects_dir: String
+    kind: HashKind
+
+# Delete a temporary file, ignoring a failure (it may already be renamed away).
+fn remove_temp(path: StrView)
+    match unlink(path)
+        Ok(_) => pass
+        Err(_) => pass
+
+# Write `bytes` to `path` atomically: temporary file, fsync, rename.
+fn write_atomic(path: StrView, bytes: [u8]) -> Result<(), OdbError>
+    var tmp_name: String = string_from(path)
+    tmp_name.push_str(TEMP_SUFFIX)
+    let tmp: StrView = tmp_name.as_view()
+
+    var file: Fd = match fd_open(tmp, O_WRONLY | O_CREAT | O_TRUNC, FILE_MODE)
+        Ok(f) => f
+        Err(e) => return Err(OdbError.Io(e))
+    defer file.close()
+    defer remove_temp(tmp)
+    match file.write_all(bytes)
+        Ok(_) => pass
+        Err(e) => return Err(OdbError.Io(e))
+    match file.fsync()
+        Ok(_) => pass
+        Err(e) => return Err(OdbError.Io(e))
+    match rename(tmp, path)
+        Ok(_) => Ok(())
+        Err(e) => Err(OdbError.Io(e))
+
+impl LooseStore
+    # Open the loose store under `git_dir` (the `.git` directory). Err when
+    # there is no `objects` directory there.
+    pub fn open(git_dir: StrView, kind: HashKind) -> Result<LooseStore, OdbError>
+        let dir: String = path_join(git_dir, OBJECTS_DIR)
+        if not is_dir(dir.as_view())
+            return Err(OdbError.Io(Errno.NoEnt))
+        Ok(LooseStore { objects_dir: dir, kind: kind })
+
+    # The hash kind this store names objects with.
+    pub fn hash_kind(self: @LooseStore) -> HashKind
+        self.kind
+
+    # The path an object with `id` lives at.
+    pub fn path_for(self: @LooseStore, id: ObjectId) -> String
+        let hex: String = id.to_hex()
+        let fanout: String = path_join(self.objects_dir.as_view(), hex.as_view().take(HEX_FANOUT))
+        path_join(fanout.as_view(), hex.as_view().skip(HEX_FANOUT))
+
+    # Store `body` as an object of `kind`, returning the ID git gives it. An
+    # object already present is left alone; the write is atomic.
+    pub fn write(self: @LooseStore, kind: ObjectKind, body: [u8]) -> Result<ObjectId, OdbError>
+        let id: ObjectId = match hash_object(self.kind, kind, body)
+            Ok(value) => value
+            Err(_) => return Err(OdbError.Collision)
+        let path: String = self.path_for(id)
+        if is_file(path.as_view())
+            return Ok(id)
+
+        let hex: String = id.to_hex()
+        let fanout: String = path_join(self.objects_dir.as_view(), hex.as_view().take(HEX_FANOUT))
+        match mkdir(fanout.as_view(), DIR_MODE)
+            Ok(_) => pass
+            Err(e) =>
+                match e
+                    Errno.Exist => pass
+                    _ => return Err(OdbError.Io(e))
+
+        let content: Vec<u8> = kind.encode(body)
+        let compressed: Vec<u8> = match zlib_encode(content.as_view().as_bytes(), Level.Default)
+            Ok(value) => value
+            Err(_) => return Err(OdbError.Corrupt("zlib encoding the object"))
+        write_atomic(path.as_view(), compressed.as_view().as_bytes())
+        Ok(id)
+
+impl ObjectStore for LooseStore
+    fn read(self: @LooseStore, id: ObjectId, buf: @&ObjectBuf) -> Result<Object, OdbError>
+        let path: String = self.path_for(id)
+        # Refuse an oversized file before reading it into memory.
+        let on_disk: i64 = match file_size(path.as_view())
+            Ok(value) => value
+            Err(e) =>
+                match e
+                    Errno.NoEnt => return Err(OdbError.NotFound(id))
+                    _ => return Err(OdbError.Io(e))
+        if on_disk > MAX_LOOSE_FILE_BYTES
+            return Err(OdbError.Corrupt("loose object file over the size cap"))
+        let raw: String = match read_file(path.as_view())
+            Ok(value) => value
+            Err(e) =>
+                match e
+                    Errno.NoEnt => return Err(OdbError.NotFound(id))
+                    _ => return Err(OdbError.Io(e))
+        if raw.len() > MAX_LOOSE_FILE_BYTES
+            return Err(OdbError.Corrupt("loose object file over the size cap"))
+        let decoded: Vec<u8> = match zlib_decode(raw.as_view().as_bytes(), MAX_OBJECT_BYTES)
+            Ok(value) => value
+            Err(_) => return Err(OdbError.Corrupt("inflating the loose object"))
+        buf.set(decoded)
+        match decode_object(buf.view())
+            Ok(obj) => Ok(obj)
+            Err(_) => Err(OdbError.Corrupt("parsing the object header"))
+
+    fn contains(self: @LooseStore, id: ObjectId) -> Result<bool, OdbError>
+        let path: String = self.path_for(id)
+        Ok(is_file(path.as_view()))
