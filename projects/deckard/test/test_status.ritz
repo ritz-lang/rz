@@ -1,0 +1,415 @@
+# test/test_status.ritz - the worktree scanner against real git's porcelain.
+#
+# `fixtures/status/basic` is a repository captured as two trees: `worktree/`
+# and the parts of `.git/` a status read needs (`gitdir/`). Each test copies
+# them into a scratch directory, runs Deckard's scan on it and renders the
+# report in `git status --porcelain=v1 -z` form, then requires the render to
+# equal real git's output for the same copy. A second fixture-shaped test
+# builds a 10,000-file tree and requires the scan to finish inside the stated
+# budget.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs {
+    copy_file,
+    lstat,
+    mkdir,
+    path_join,
+    read_link,
+    remove_dir_all,
+    symlink,
+    write_file,
+}
+import ritzlib.fs.walk { FileType, Walk }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
+import ritzlib.io { eprintln }
+import ritzlib.option { Option }
+import ritzlib.process { ProcessResult }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.string { String, string_from_i64, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, buf_eq, exec_capture, sandbox_path }
+
+import lib.status {
+    Change,
+    StatusEntry,
+    StatusOptions,
+    StatusReport,
+    scan,
+}
+
+const GIT: StrView = "/usr/bin/git"
+const DIR_MODE: i32 = 493          # 0755
+const FILE_MODE_MASK: i32 = 511    # 0777
+
+# The 10,000-file scan budget. The number is the dev host's measurement
+# (about 120 ms) with ample room for a slow builder.
+const TEN_K_BUDGET_MS: i64 = 2000
+
+fn git_env() -> [3]StrView
+    ["GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "LC_ALL=C"]
+
+fn empty_capture() -> Captured
+    let status: ProcessResult = ProcessResult { exit_code: -1, signaled: 0, signal: 0 }
+    Captured { status: status, out: vec_new<u8>(), err: vec_new<u8>() }
+
+# Run `bin` and require exit 0; fails the calling test otherwise.
+[[test_helper]]
+fn capture_ok(bin: StrView, args: Span<StrView>, env: Span<StrView>) -> Captured
+    match exec_capture(bin, args, env, "")
+        Ok(c) =>
+            if c.status.exit_code != 0
+                assert false, "the child process exits 0"
+            c
+        Err(_) =>
+            assert false, "the child process spawns"
+            empty_capture()
+
+[[test_helper]]
+fn make_dir(path: StrView)
+    match mkdir(path, DIR_MODE)
+        Ok(_) => pass
+        Err(e) =>
+            match e
+                Errno.Exist => pass
+                _ =>
+                    assert false, "mkdir"
+
+# Copy `src` to `dst`, directories first, symlinks as links and files with
+# their permission bits.
+[[test_helper]]
+fn copy_tree(src: StrView, dst: StrView)
+    make_dir(dst)
+    var walk: Walk = Walk.new(src)
+    loop
+        match walk.next()
+            Some(result) =>
+                match result
+                    Ok(entry) =>
+                        let from: String = path_join(src, entry.rel_path.as_view())
+                        let to: String = path_join(dst, entry.rel_path.as_view())
+                        match entry.kind
+                            FileType.Dir =>
+                                make_dir(to.as_view())
+                            FileType.Link =>
+                                let target: String = match read_link(from.as_view())
+                                    Ok(t) => t
+                                    Err(_) =>
+                                        assert false, "fixture symlink reads"
+                                        string_new()
+                                match symlink(target.as_view(), to.as_view())
+                                    Ok(_) => pass
+                                    Err(_) =>
+                                        assert false, "fixture symlink copies"
+                            FileType.File =>
+                                let mode: i32 = match lstat(from.as_view())
+                                    Ok(st) => st.st_mode & FILE_MODE_MASK
+                                    Err(_) =>
+                                        assert false, "fixture file stats"
+                                        0
+                                match copy_file(from.as_view(), to.as_view(), mode)
+                                    Ok(_) => pass
+                                    Err(_) =>
+                                        assert false, "fixture file copies"
+                            FileType.Other =>
+                                pass
+                    Err(_) =>
+                        assert false, "the fixture tree walks"
+            None =>
+                break
+
+# The fixture's worktree and gitdir assembled into a scratch repository.
+[[test_helper]]
+fn copy_fixture(root: StrView)
+    copy_tree("test/fixtures/status/basic/worktree", root)
+    let git_dir: String = path_join(root, ".git")
+    copy_tree("test/fixtures/status/basic/gitdir", git_dir.as_view())
+
+# Scan, failing the calling test on the impossible error.
+[[test_helper]]
+fn scan_ok(git_dir: StrView, worktree: StrView, options: StatusOptions) -> StatusReport
+    match scan(git_dir, worktree, options)
+        Ok(report) => report
+        Err(e) =>
+            let why: String = e.describe()
+            eprintln(why.as_view())
+            assert false, "the scan succeeds"
+            StatusReport { entries: vec_new<StatusEntry>() }
+
+# One entry's two status columns, as git writes them.
+fn status_code(change: Change) -> u8
+    match change
+        Unmodified => ' ' as u8
+        Added => 'A' as u8
+        Modified => 'M' as u8
+        Deleted => 'D' as u8
+        Renamed => 'R' as u8
+        TypeChanged => 'T' as u8
+        Untracked => '?' as u8
+        Ignored => '!' as u8
+
+# The report as `git status --porcelain=v1 -z` bytes. A rename adds its old
+# path after the entry, as git does in the -z form.
+[[test_helper]]
+fn render(report: @StatusReport) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    for i in 0..report.len()
+        match report.entry(i)
+            Some(entry) =>
+                out.push(status_code(entry.index_status()))
+                out.push(status_code(entry.worktree_status()))
+                out.push(' ' as u8)
+                out.push_view(entry.path())
+                if entry.is_directory()
+                    out.push('/' as u8)
+                out.push(0)
+                match entry.rename_from()
+                    Some(old) =>
+                        out.push_view(old)
+                        out.push(0)
+                    None =>
+                        pass
+            None =>
+                assert false, "entry in range"
+    out
+
+[[test_helper]]
+fn find_entry(report: @StatusReport, path: StrView) -> Option<@StatusEntry>
+    for i in 0..report.len()
+        match report.entry(i)
+            Some(entry) =>
+                if entry.path().eq(path)
+                    return Some(entry)
+            None =>
+                break
+    None
+
+[[test_helper]]
+fn git_status(git_args: Span<StrView>, env: Span<StrView>) -> Captured
+    capture_ok(GIT, git_args, env)
+
+# A scratch repository with a user identity, for a test that commits.
+[[test_helper]]
+fn git_init(root: StrView, env: Span<StrView>)
+    let init_args: [3]StrView = ["init", "-q", root]
+    capture_ok(GIT, @init_args, env)
+    let name_args: [5]StrView = ["-C", root, "config", "user.name", "A U Thor"]
+    capture_ok(GIT, @name_args, env)
+    let email_args: [5]StrView = ["-C", root, "config", "user.email", "a@example.com"]
+    capture_ok(GIT, @email_args, env)
+
+[[test]]
+fn test_fixture_matches_git_status() -> i32
+    let env = git_env()
+    let root: String = sandbox_path("5362", "status-basic")
+    make_dir(root.as_view())
+    copy_fixture(root.as_view())
+
+    let args: [5]StrView = ["-C", root.as_view(), "status", "--porcelain=v1", "-z"]
+    let oracle: Captured = git_status(@args, @env)
+
+    let git_dir: String = path_join(root.as_view(), ".git")
+    let report: StatusReport = scan_ok(git_dir.as_view(), root.as_view(), StatusOptions.new())
+    let got: Vec<u8> = render(@report)
+    assert buf_eq(span_from_strview(got.as_view()), oracle.output()), "porcelain matches git"
+
+    # The typed model names each interesting state, not just the letters.
+    match find_entry(@report, "ren_dst.txt")
+        Some(entry) =>
+            assert entry.index_status() == Change.Renamed, "staged rename"
+            match entry.rename_from()
+                Some(old) =>
+                    assert old.eq("ren_src.txt"), "rename source"
+                None =>
+                    assert false, "a rename names its source"
+        None =>
+            assert false, "the renamed path is reported"
+    match find_entry(@report, "typechg.txt")
+        Some(entry) =>
+            assert entry.index_status() == Change.TypeChanged, "staged type change"
+        None =>
+            assert false, "the staged type change is reported"
+    match find_entry(@report, "typefile.txt")
+        Some(entry) =>
+            assert entry.worktree_status() == Change.TypeChanged, "worktree type change"
+        None =>
+            assert false, "the worktree type change is reported"
+    match find_entry(@report, "newdir")
+        Some(entry) =>
+            assert entry.is_directory(), "an untracked directory is one entry"
+            assert entry.index_status() == Change.Untracked, "untracked"
+        None =>
+            assert false, "the untracked directory is reported"
+
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_fixture_matches_git_status_with_ignored() -> i32
+    let env = git_env()
+    let root: String = sandbox_path("5362", "status-ignored")
+    make_dir(root.as_view())
+    copy_fixture(root.as_view())
+
+    let args: [6]StrView = ["-C", root.as_view(), "status", "--porcelain=v1", "-z", "--ignored"]
+    let oracle: Captured = git_status(@args, @env)
+
+    let git_dir: String = path_join(root.as_view(), ".git")
+    let options: StatusOptions = StatusOptions.new().with_ignored(true)
+    let report: StatusReport = scan_ok(git_dir.as_view(), root.as_view(), options)
+    let got: Vec<u8> = render(@report)
+    assert buf_eq(span_from_strview(got.as_view()), oracle.output()), "porcelain matches git --ignored"
+    match find_entry(@report, "ignored_dir")
+        Some(entry) =>
+            assert entry.index_status() == Change.Ignored, "ignored directory"
+            assert entry.is_directory(), "an ignored directory is one entry"
+        None =>
+            assert false, "the ignored directory is reported"
+
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_untracked_all_matches_git_status() -> i32
+    let env = git_env()
+    let root: String = sandbox_path("5362", "status-all")
+    make_dir(root.as_view())
+    copy_fixture(root.as_view())
+
+    let args: [7]StrView = [
+        "-C", root.as_view(), "status", "--porcelain=v1", "-z",
+        "--ignored", "--untracked-files=all"
+    ]
+    let oracle: Captured = git_status(@args, @env)
+
+    let git_dir: String = path_join(root.as_view(), ".git")
+    let options: StatusOptions = StatusOptions.new().with_ignored(true).with_untracked_all(true)
+    let report: StatusReport = scan_ok(git_dir.as_view(), root.as_view(), options)
+    let got: Vec<u8> = render(@report)
+    assert buf_eq(span_from_strview(got.as_view()), oracle.output()), "porcelain matches -uall"
+    match find_entry(@report, "newdir/one.txt")
+        Some(entry) =>
+            assert entry.index_status() == Change.Untracked, "expanded untracked file"
+        None =>
+            assert false, "an untracked file inside a directory is listed"
+
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_clean_repository_reports_nothing() -> i32
+    let env = git_env()
+    let root: String = sandbox_path("5362", "status-clean")
+    make_dir(root.as_view())
+
+    let init_args: [3]StrView = ["init", "-q", root.as_view()]
+    capture_ok(GIT, @init_args, @env)
+    let name_args: [5]StrView = ["-C", root.as_view(), "config", "user.name", "A U Thor"]
+    capture_ok(GIT, @name_args, @env)
+    let email_args: [5]StrView = ["-C", root.as_view(), "config", "user.email", "a@example.com"]
+    capture_ok(GIT, @email_args, @env)
+    let file: String = path_join(root.as_view(), "one.txt")
+    match write_file(file.as_view(), "one\n")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write one.txt"
+    let add_args: [4]StrView = ["-C", root.as_view(), "add", "-A"]
+    capture_ok(GIT, @add_args, @env)
+    let commit_args: [5]StrView = ["-C", root.as_view(), "commit", "-m", "one"]
+    capture_ok(GIT, @commit_args, @env)
+
+    let git_dir: String = path_join(root.as_view(), ".git")
+    let report: StatusReport = scan_ok(git_dir.as_view(), root.as_view(), StatusOptions.new())
+    assert report.len() == 0, "a clean repository has no entries"
+
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_tracked_file_under_ignored_directory_matches_git_status() -> i32
+    let env = git_env()
+    let root: String = sandbox_path("5362", "status-ignored-tracked")
+    make_dir(root.as_view())
+    git_init(root.as_view(), @env)
+
+    let dir: String = path_join(root.as_view(), "dir")
+    make_dir(dir.as_view())
+    let tracked: String = path_join(dir.as_view(), "tracked.txt")
+    match write_file(tracked.as_view(), "one\n")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write the tracked file"
+    let add_base: [4]StrView = ["-C", root.as_view(), "add", "-A"]
+    capture_ok(GIT, @add_base, @env)
+    let commit_base: [5]StrView = ["-C", root.as_view(), "commit", "-m", "base"]
+    capture_ok(GIT, @commit_base, @env)
+
+    # The directory is excluded only after its file is already tracked.
+    let ignore: String = path_join(root.as_view(), ".gitignore")
+    match write_file(ignore.as_view(), "dir/\n")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write .gitignore"
+    let add_ignore: [4]StrView = ["-C", root.as_view(), "add", "-A"]
+    capture_ok(GIT, @add_ignore, @env)
+    let commit_ignore: [5]StrView = ["-C", root.as_view(), "commit", "-m", "ignore"]
+    capture_ok(GIT, @commit_ignore, @env)
+
+    match write_file(tracked.as_view(), "two\n")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "modify the tracked file"
+
+    let args: [5]StrView = ["-C", root.as_view(), "status", "--porcelain=v1", "-z"]
+    let oracle: Captured = git_status(@args, @env)
+    let git_dir: String = path_join(root.as_view(), ".git")
+    let report: StatusReport = scan_ok(git_dir.as_view(), root.as_view(), StatusOptions.new())
+    let got: Vec<u8> = render(@report)
+    assert buf_eq(span_from_strview(got.as_view()), oracle.output()), "porcelain matches git"
+    match find_entry(@report, "dir/tracked.txt")
+        Some(entry) =>
+            assert entry.worktree_status() == Change.Modified, "the tracked change is not hidden"
+        None =>
+            assert false, "a tracked file under an ignored directory is reported"
+
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_ten_thousand_file_tree_scans_within_budget() -> i32
+    let root: String = sandbox_path("5362", "status-10k")
+    make_dir(root.as_view())
+    let git_dir: String = path_join(root.as_view(), ".git")
+    make_dir(git_dir.as_view())
+    make_dir(path_join(git_dir.as_view(), "objects").as_view())
+    make_dir(path_join(git_dir.as_view(), "refs").as_view())
+    let head: String = path_join(git_dir.as_view(), "HEAD")
+    match write_file(head.as_view(), "ref: refs/heads/master\n")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write HEAD"
+
+    var d: i64 = 0
+    while d < 100
+        let dir: String = path_join(root.as_view(), string_from_i64(d).as_view())
+        make_dir(dir.as_view())
+        var f: i64 = 0
+        while f < 100
+            let name: String = string_from_i64(f)
+            let path: String = path_join(dir.as_view(), name.as_view())
+            match write_file(path.as_view(), "x\n")
+                Ok(_) => pass
+                Err(_) =>
+                    assert false, "write a 10k file"
+            f += 1
+        d += 1
+
+    let start: Instant = Instant.now()
+    let report: StatusReport = scan_ok(git_dir.as_view(), root.as_view(), StatusOptions.new())
+    let took_ms: i64 = start.elapsed().as_millis()
+    assert report.len() == 100, "each untracked directory is one entry"
+    assert took_ms < TEN_K_BUDGET_MS, "10,000 files scan inside the budget"
+
+    remove_dir_all(root.as_view())
+    0
