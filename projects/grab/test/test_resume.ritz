@@ -1,0 +1,330 @@
+# test/test_resume.ritz - request bodies and methods, and resumable
+# downloads, against the local fixture server.
+#
+# The server covers a POST/PUT echo, a 303 after a POST, a 206 with a
+# correct and a deliberately wrong Content-Range, a 416, and an endpoint
+# that ignores Range. The resumed download is checked on disk: the missing
+# bytes append and the whole file matches, or a full reply replaces it.
+
+import ritzlib.fs { read_file, unlink, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.process { Process, spawn }
+import ritzlib.span { span_from_ptr }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+
+import http.message { Method }
+
+import lib.fetch { FetchError, fetch }
+import lib.options {
+    BodyKind, ContinueAt, Header, Options, Output,
+}
+import lib.resume { Plan }
+
+# 36 bytes, the fixture's /range content.
+const RANGE_CONTENT: StrView = "0123456789abcdefghijklmnopqrstuvwxyz"
+const PARTIAL: StrView = "0123456789"
+
+[[test_helper]]
+fn default_opts() -> Options
+    Options {
+        url: "", output: Output.Stdout,
+        headers: vec_new<Header>(), head: false, silent: true,
+        verbose: false, compressed: false, fail_on_status: false,
+        max_time_ms: None, max_redirects: 10,
+        retry: 0, retry_delay_ms: None, retry_max_time_ms: None,
+        method: None, body: string_new(), body_kind: BodyKind.None,
+        upload: None, continue_at: None, range: None,
+    }
+
+struct Server
+    child: Process
+    base: String
+
+[[test_helper]]
+fn start_server() -> Server
+    let argv: [1]StrView = ["test/fixture_server.py"]
+    var child: Process = match spawn("python3", span_from_ptr<StrView>(@argv[0], 1))
+        Ok(process) => process
+        Err(_) =>
+            assert false, "python3 runs the fixture server"
+            spawn("python3", span_from_ptr<StrView>(@argv[0], 1)).unwrap()
+    let port_line: Vec<u8> = child.read_line()
+    let port: i64 = port_line.as_view().trim().parse_i64().unwrap_or(0)
+    assert port > 0, "the fixture prints its port"
+    var base: String = string_from("http://127.0.0.1:")
+    base.push_i64(port)
+    Server { child: child, base: base }
+
+[[test_helper]]
+fn with_path(base: @String, path: StrView) -> String
+    var out: String = base.clone()
+    out.push_str(path)
+    out
+
+[[test_helper]]
+fn partial_ten() -> StrView
+    "0123456789"
+
+# A scratch file holding `text`.
+[[test_helper]]
+fn partial_file(name: StrView, text: StrView) -> String
+    let path: String = sandbox_path("grab_resume", name)
+    unlink(path.as_view())
+    match write_file(path.as_view(), text)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the partial file writes"
+            pass
+    path
+
+# ============================================================================
+# Methods and bodies
+# ============================================================================
+
+[[test]]
+fn test_request_methods_and_bodies_are_echoed() -> i32
+    var server = start_server()
+    let echo: String = with_path(@server.base, "/echo")
+
+    # --data: a POST with a form body.
+    var post = default_opts()
+    post.method = Some(Method.Post)
+    post.body = string_from("a=1&b=2")
+    post.body_kind = BodyKind.Form
+    match fetch(echo.as_view(), @post)
+        Ok(result) =>
+            assert result.status == 200, "the POST status"
+            assert result.body.as_view().eq("POST\na=1&b=2"), "the POST and its body"
+        Err(_) =>
+            assert false, "the POST echo fetches"
+            pass
+
+    # -T: the body is the file, and the method is PUT.
+    let upload: String = partial_file(".up", "payload")
+    var put = default_opts()
+    put.upload = Some(upload.as_view())
+    put.body_kind = BodyKind.Upload
+    match fetch(echo.as_view(), @put)
+        Ok(result) =>
+            assert result.body.as_view().eq("PUT\npayload"), "the upload is the body"
+        Err(_) =>
+            assert false, "the PUT upload fetches"
+            pass
+    unlink(upload.as_view())
+
+    # A 303 after a POST reissues GET without the body.
+    let redirecting: String = with_path(@server.base, "/postredirect")
+    match fetch(redirecting.as_view(), @post)
+        Ok(result) =>
+            assert result.status == 200, "the follow-up status"
+            assert result.body.as_view().eq("GET\n"), "303 turns the method into GET"
+        Err(_) =>
+            assert false, "the redirect after a POST fetches"
+            pass
+
+    server.child.cleanup()
+    0
+
+[[test]]
+fn test_an_explicit_method_overrides_the_body_default() -> i32
+    var server = start_server()
+    let echo: String = with_path(@server.base, "/echo")
+    var opts = default_opts()
+    opts.method = Some(Method.Put)
+    opts.body = string_from("x")
+    opts.body_kind = BodyKind.Form
+    match fetch(echo.as_view(), @opts)
+        Ok(result) =>
+            assert result.body.as_view().eq("PUT\nx"), "-X wins over the body default"
+        Err(_) =>
+            assert false, "the explicit method fetches"
+            pass
+    server.child.cleanup()
+    0
+
+# ============================================================================
+# Resumable ranges
+# ============================================================================
+
+[[test]]
+fn test_resume_appends_exactly_the_missing_bytes() -> i32
+    var server = start_server()
+    let data: String = with_path(@server.base, "/range")
+    let path: String = partial_file(".part", PARTIAL)
+    var opts = default_opts()
+    opts.output = Output.Path(path.as_view())
+    opts.continue_at = Some(ContinueAt.Auto)
+    match fetch(data.as_view(), @opts)
+        Ok(result) =>
+            assert result.status == 206, "the server answers 206"
+            assert result.body.as_view().eq("abcdefghijklmnopqrstuvwxyz"), "only the missing bytes"
+            assert not result.range_ignored, "the range was honoured"
+            match @result.resume
+                Some(planned) =>
+                    assert planned.offset == 10, "the plan starts at the file's size"
+                    match planned.write(result.body.as_view().as_bytes(), result.range_ignored)
+                        Ok(_) => pass
+                        Err(_) =>
+                            assert false, "the missing bytes append"
+                            pass
+                None =>
+                    assert false, "-C planned a continuation"
+                    pass
+            match read_file(path.as_view())
+                Ok(text) =>
+                    assert text.eq(RANGE_CONTENT), "the file holds the whole body once"
+                Err(_) =>
+                    assert false, "the resumed file reads back"
+                    pass
+        Err(_) =>
+            assert false, "the resumed fetch succeeds"
+            pass
+    unlink(path.as_view())
+    server.child.cleanup()
+    0
+
+[[test]]
+fn test_continue_at_offset_rewinds_a_longer_file() -> i32
+    var server = start_server()
+    let data: String = with_path(@server.base, "/range")
+    let path: String = partial_file(".offset", partial_ten())
+    var opts = default_opts()
+    opts.output = Output.Path(path.as_view())
+    opts.continue_at = Some(ContinueAt.Offset(5))
+    match fetch(data.as_view(), @opts)
+        Ok(result) =>
+            assert result.status == 206, "the server answers 206"
+            assert result.body.as_view().eq("56789abcdefghijklmnopqrstuvwxyz"), "from byte 5"
+            match @result.resume
+                Some(planned) =>
+                    assert planned.offset == 5, "the explicit offset"
+                    match planned.write(result.body.as_view().as_bytes(), result.range_ignored)
+                        Ok(_) => pass
+                        Err(_) =>
+                            assert false, "the explicit continuation writes"
+                            pass
+                None =>
+                    assert false, "-C planned a continuation"
+                    pass
+            match read_file(path.as_view())
+                Ok(text) =>
+                    assert text.eq(RANGE_CONTENT), "the tail after the offset is replaced"
+                Err(_) =>
+                    assert false, "the continued file reads back"
+                    pass
+        Err(_) =>
+            assert false, "the explicit continuation fetches"
+            pass
+    unlink(path.as_view())
+    server.child.cleanup()
+    0
+
+[[test]]
+fn test_resume_sends_range_and_if_range() -> i32
+    var server = start_server()
+    let headers: String = with_path(@server.base, "/echo-headers")
+    let path: String = partial_file(".cond", PARTIAL)
+    var opts = default_opts()
+    opts.output = Output.Path(path.as_view())
+    opts.continue_at = Some(ContinueAt.Auto)
+    match fetch(headers.as_view(), @opts)
+        Ok(result) =>
+            let body: StrView = result.body.as_view()
+            assert body.contains("Range: bytes=10-"), "the missing range"
+            assert not body.contains("If-Range: -"), "a conditional range is sent"
+            assert body.contains("GMT"), "If-Range is an HTTP date"
+        Err(_) =>
+            assert false, "the header echo fetches"
+            pass
+    unlink(path.as_view())
+    server.child.cleanup()
+    0
+
+[[test]]
+fn test_resume_refuses_a_wrong_content_range() -> i32
+    var server = start_server()
+    let data: String = with_path(@server.base, "/range-wrong")
+    let path: String = partial_file(".wrong", PARTIAL)
+    var opts = default_opts()
+    opts.output = Output.Path(path.as_view())
+    opts.continue_at = Some(ContinueAt.Auto)
+    match fetch(data.as_view(), @opts)
+        Err(why) =>
+            match why
+                FetchError.BadContentRange(_) => pass
+                _ =>
+                    assert false, "a Content-Range past the request is a protocol error"
+                    pass
+        Ok(_) =>
+            assert false, "the wrong Content-Range is refused"
+            pass
+    match read_file(path.as_view())
+        Ok(text) =>
+            assert text.eq(PARTIAL), "the refused reply leaves the file alone"
+        Err(_) =>
+            assert false, "the partial file is still there"
+            pass
+    unlink(path.as_view())
+    server.child.cleanup()
+    0
+
+[[test]]
+fn test_resume_416_is_an_error() -> i32
+    var server = start_server()
+    let data: String = with_path(@server.base, "/range-416")
+    let path: String = sandbox_path("grab_resume", ".absent")
+    unlink(path.as_view())
+    var opts = default_opts()
+    opts.output = Output.Path(path.as_view())
+    opts.continue_at = Some(ContinueAt.Offset(100))
+    match fetch(data.as_view(), @opts)
+        Err(why) =>
+            match why
+                FetchError.RangeNotSatisfiable => pass
+                _ =>
+                    assert false, "416 is its own error"
+                    pass
+        Ok(_) =>
+            assert false, "an unsatisfiable range fails"
+            pass
+    server.child.cleanup()
+    0
+
+[[test]]
+fn test_resume_restarts_when_the_server_ignores_the_range() -> i32
+    var server = start_server()
+    let data: String = with_path(@server.base, "/range-ignore")
+    let path: String = partial_file(".ignore", PARTIAL)
+    var opts = default_opts()
+    opts.output = Output.Path(path.as_view())
+    opts.continue_at = Some(ContinueAt.Auto)
+    match fetch(data.as_view(), @opts)
+        Ok(result) =>
+            assert result.status == 200, "the server sent the whole body"
+            assert result.range_ignored, "the ignored range is reported"
+            assert result.body.as_view().eq(RANGE_CONTENT), "the whole body arrived"
+            match @result.resume
+                Some(planned) =>
+                    match planned.write(result.body.as_view().as_bytes(), result.range_ignored)
+                        Ok(_) => pass
+                        Err(_) =>
+                            assert false, "the restart writes"
+                            pass
+                None =>
+                    assert false, "-C planned a continuation"
+                    pass
+            match read_file(path.as_view())
+                Ok(text) =>
+                    assert text.eq(RANGE_CONTENT), "the full body replaces the partial file"
+                Err(_) =>
+                    assert false, "the restarted file reads back"
+                    pass
+        Err(_) =>
+            assert false, "the ignoring server still fetches"
+            pass
+    unlink(path.as_view())
+    server.child.cleanup()
+    0

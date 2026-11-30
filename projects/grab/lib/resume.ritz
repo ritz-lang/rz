@@ -1,0 +1,99 @@
+# lib/resume.ritz - where a -C download continues and how its bytes land.
+#
+# A plan names the output file and the offset the next request starts at; the
+# offset is the local file's current size, so a re-run fetches only what is
+# missing. Writing the reply appends those bytes at that offset, and a server
+# that answered a range request with the whole body replaces the file from
+# zero instead of appending a second copy.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, SEEK_SET, fd_open, O_WRONLY, O_CREAT }
+import ritzlib.fs { mode_is_file, stat }
+import ritzlib.fs.atomic { write_atomic }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.url { Url }
+
+import lib.options { ContinueAt, Options }
+import lib.output { Destination, destination }
+
+# Where a continuation writes and the byte it starts at. `mtime` is the
+# local file's modification time in Unix seconds, for If-Range; None when the
+# file does not exist yet.
+pub struct Plan
+    path: String
+    offset: i64
+    mtime: Option<i64>
+
+impl Plan
+    # Put `body` where this plan says. The missing bytes are written at
+    # `offset` (the file is cut back to that point, so a stale tail after an
+    # explicit -C N cannot survive); when the server ignored the range
+    # (`ignored`), or nothing was downloaded yet, the whole body replaces the
+    # file atomically.
+    pub fn write(self: @Plan, body: [u8], ignored: bool) -> Result<(), Errno>
+        if ignored or self.offset == 0
+            return write_atomic(self.path.as_view(), body)
+        var out: Fd = fd_open(self.path.as_view(), O_WRONLY | O_CREAT, 420)?
+        out.truncate(self.offset)?
+        out.seek(self.offset, SEEK_SET)?
+        out.write_all(body)?
+        out.close()
+
+# Why a continuation could not be planned.
+pub enum PlanError
+    NoFileName                # -O and the URL path has no final segment
+    NotAFile                  # the existing output path is not a regular file
+    Stat(Errno)               # it exists but its status could not be read
+
+impl PlanError
+    # One line for stderr.
+    pub fn describe(self: PlanError) -> String
+        match self
+            NoFileName => string_from("-O: the URL path has no file name to use")
+            NotAFile => string_from("the output path is not a regular file")
+            Stat(why) =>
+                var out: String = string_new()
+                format_into(@&out, "cannot read the output file: {why.message()}")
+                out
+
+# The continuation `opts` asks for, or None without -C. `url` is the start
+# URL, which names the -O output file.
+pub fn plan(opts: @Options, url: @Url) -> Result<Option<Plan>, PlanError>
+    match opts.continue_at
+        None => Ok(None)
+        Some(at) =>
+            let path: String = output_path(opts, url)?
+            match at
+                ContinueAt.Auto => Ok(Some(existing(path, None)?))
+                ContinueAt.Offset(offset) => Ok(Some(existing(path, Some(offset))?))
+
+# The plan for `path`: an explicit offset, or the file's size when `explicit`
+# is None. A missing file starts at zero; anything but a regular file is an
+# error, since appending to it makes no sense.
+fn existing(path: String, explicit: Option<i64>) -> Result<Plan, PlanError>
+    match stat(path.as_view())
+        Ok(st) =>
+            if not mode_is_file(st.st_mode)
+                return Err(PlanError.NotAFile)
+            let offset: i64 = match explicit
+                Some(given) => given
+                None => st.st_size
+            Ok(Plan { path: path, offset: offset, mtime: Some(st.st_mtime) })
+        Err(e) =>
+            match e
+                Errno.NoEnt =>
+                    let offset: i64 = explicit.unwrap_or(0)
+                    Ok(Plan { path: path, offset: offset, mtime: None })
+                _ => Err(PlanError.Stat(e))
+
+# The file -o names, or the name -O derives from `url`. A continuation runs
+# before any response, so there is no Content-Disposition to name the file.
+fn output_path(opts: @Options, url: @Url) -> Result<String, PlanError>
+    match destination(opts, url, None)
+        Ok(place) =>
+            match place
+                Destination.File(path) => Ok(path)
+                Destination.Stdout => Err(PlanError.NoFileName)
+        Err(_) => Err(PlanError.NoFileName)

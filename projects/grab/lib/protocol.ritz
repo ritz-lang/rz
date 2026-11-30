@@ -3,8 +3,11 @@
 # Nothing here touches a socket or a file: a URL is turned into a request
 # target and Host field, a response head is rendered for `-I`, a redirect
 # status is classified, a file name is taken from a URL, and a body is
-# decoded by its Content-Encoding. `lib.fetch` is the part that moves bytes.
+# decoded by its Content-Encoding. A method name, a byte range and its
+# Content-Range, a form-encoded value and an If-Range date are also read or
+# written here. `lib.fetch` is the part that moves bytes.
 
+import ritzlib.datetime { UnixTime, UtcDateTime }
 import ritzlib.gvec { Vec }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -136,3 +139,230 @@ pub fn describe_encoding_error(e: ContentEncodingError) -> String
             out.push('\'')
             out
         ContentEncodingError.Decode(_) => string_from("malformed compressed body")
+
+# ============================================================================
+# Request methods
+# ============================================================================
+
+struct MethodName
+    name: StrView
+    method: Method
+
+const METHOD_NAMES: [9]MethodName = [
+    MethodName { name: "GET", method: Method.Get },
+    MethodName { name: "POST", method: Method.Post },
+    MethodName { name: "PUT", method: Method.Put },
+    MethodName { name: "DELETE", method: Method.Delete },
+    MethodName { name: "HEAD", method: Method.Head },
+    MethodName { name: "OPTIONS", method: Method.Options },
+    MethodName { name: "PATCH", method: Method.Patch },
+    MethodName { name: "CONNECT", method: Method.Connect },
+    MethodName { name: "TRACE", method: Method.Trace },
+]
+
+# The method `-X` names, case-insensitively, or None for a token the HTTP
+# client cannot put on the wire.
+pub fn method_from_name(name: StrView) -> Option<Method>
+    for entry in METHOD_NAMES
+        if eq_ci(entry.name, name)
+            return Some(entry.method)
+    None
+
+# ============================================================================
+# Byte ranges
+# ============================================================================
+
+# The byte range a `--range` (or `-C`) asks for. A suffix keeps its length
+# because the first byte is not known until the server names the total.
+pub enum RangeSpec
+    FromTo
+        start: i64
+        end: i64                    # bytes=start-end
+    From(i64)                       # bytes=start- (the first byte)
+    Suffix(i64)                     # bytes=-length (the last N bytes)
+
+impl RangeSpec
+    # The first byte this range names, or None for a suffix.
+    pub fn first_byte(self: RangeSpec) -> Option<i64>
+        match self
+            FromTo(start, _) => Some(start)
+            From(start) => Some(start)
+            Suffix(_) => None
+
+    # The `Range` field text, e.g. "bytes=100-" or "bytes=-500".
+    pub fn format(self: RangeSpec) -> String
+        var out: String = string_with_cap(32)
+        out.push_str("bytes=")
+        match self
+            FromTo(start, end) =>
+                out.push_i64(start)
+                out.push('-')
+                out.push_i64(end)
+            From(start) =>
+                out.push_i64(start)
+                out.push('-')
+            Suffix(length) =>
+                out.push('-')
+                out.push_i64(length)
+        out
+
+# Why a range or a Content-Range does not parse.
+pub enum RangeError
+    Syntax
+    BadNumber
+    ZeroLength
+    Reversed
+    TotalTooSmall
+
+impl RangeError
+    # One line describing the refusal.
+    pub fn describe(self: RangeError) -> String
+        match self
+            Syntax => string_from("malformed byte range")
+            BadNumber => string_from("byte range has a non-number")
+            ZeroLength => string_from("byte range has zero length")
+            Reversed => string_from("byte range ends before it starts")
+            TotalTooSmall => string_from("byte range lies past the total")
+
+# The range `text` names, with or without a "bytes=" prefix. Only one range
+# is accepted; a comma-separated list is a syntax error, not a first range.
+pub fn parse_range(text: StrView) -> Result<RangeSpec, RangeError>
+    var spec: StrView = text.trim()
+    if starts_with_ci(spec, "bytes=")
+        spec = spec.skip(6)
+    let dash: i64 = spec.find_byte('-')
+    if dash >= spec.len
+        return Err(RangeError.Syntax)
+    if spec.take(dash).contains(",") or spec.skip(dash + 1).contains(",")
+        return Err(RangeError.Syntax)
+    let before: StrView = spec.take(dash)
+    let after: StrView = spec.skip(dash + 1)
+    if before.is_empty() and after.is_empty()
+        return Err(RangeError.Syntax)
+    if before.is_empty()
+        let count: i64 = match after.parse_i64()
+            Some(n) => n
+            None => return Err(RangeError.BadNumber)
+        if count <= 0
+            return Err(RangeError.ZeroLength)
+        return Ok(RangeSpec.Suffix(count))
+    let start: i64 = match before.parse_i64()
+        Some(n) => n
+        None => return Err(RangeError.BadNumber)
+    if start < 0
+        return Err(RangeError.BadNumber)
+    if after.is_empty()
+        return Ok(RangeSpec.From(start))
+    let end: i64 = match after.parse_i64()
+        Some(n) => n
+        None => return Err(RangeError.BadNumber)
+    if end < start
+        return Err(RangeError.Reversed)
+    Ok(RangeSpec.FromTo(start, end))
+
+# A parsed `Content-Range: bytes start-end/total|*` response field.
+pub struct ContentRange
+    start: i64
+    end: i64
+    total: Option<i64>
+
+# `text` as a Content-Range, or why it is not one. `total` is None for "*".
+pub fn parse_content_range(text: StrView) -> Result<ContentRange, RangeError>
+    let field: StrView = text.trim()
+    if not starts_with_ci(field, "bytes ")
+        return Err(RangeError.Syntax)
+    let rest: StrView = field.skip(6)
+    let slash: i64 = rest.find_byte('/')
+    if slash >= rest.len
+        return Err(RangeError.Syntax)
+    let span: StrView = rest.take(slash)
+    let total_text: StrView = rest.skip(slash + 1).trim()
+    if total_text.is_empty()
+        return Err(RangeError.Syntax)
+    let dash: i64 = span.find_byte('-')
+    if dash >= span.len
+        return Err(RangeError.Syntax)
+    let start: i64 = match span.take(dash).parse_i64()
+        Some(n) => n
+        None => return Err(RangeError.BadNumber)
+    let end: i64 = match span.skip(dash + 1).parse_i64()
+        Some(n) => n
+        None => return Err(RangeError.BadNumber)
+    if start < 0 or end < 0
+        return Err(RangeError.BadNumber)
+    if end < start
+        return Err(RangeError.Reversed)
+    let total: Option<i64> = if total_text.eq("*")
+        None
+    else
+        let value: i64 = match total_text.parse_i64()
+            Some(n) => n
+            None => return Err(RangeError.BadNumber)
+        if value <= end
+            return Err(RangeError.TotalTooSmall)
+        Some(value)
+    Ok(ContentRange { start: start, end: end, total: total })
+
+# ============================================================================
+# Bodies and conditional ranges
+# ============================================================================
+
+const HEX_DIGITS: [16]u8 = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+]
+
+# `text` percent-encoded for application/x-www-form-urlencoded: the RFC 3986
+# unreserved set stays, every other byte is %XX. A space is %20, not '+'.
+pub fn form_urlencode(text: StrView) -> String
+    var out: String = string_with_cap(text.len)
+    for b in text
+        if is_unreserved(b)
+            out.push(b)
+        else
+            out.push('%')
+            out.push(HEX_DIGITS[((b >> 4) as i64)])
+            out.push(HEX_DIGITS[((b & 15) as i64)])
+    out
+
+fn is_unreserved(b: u8) -> bool
+    if b >= 'a' and b <= 'z'
+        return true
+    if b >= 'A' and b <= 'Z'
+        return true
+    if b >= '0' and b <= '9'
+        return true
+    b == '-' or b == '.' or b == '_' or b == '~'
+
+# The `If-Range` field for a local file last modified at `mtime_seconds`, or
+# None when that instant cannot be written as an HTTP date.
+pub fn if_range_value(mtime_seconds: i64) -> Option<String>
+    match UtcDateTime.from_unix(UnixTime { seconds: mtime_seconds, nanos: 0 })
+        Ok(stamp) =>
+            match stamp.to_imf_fixdate()
+                Ok(text) => Some(text)
+                Err(_) => None
+        Err(_) => None
+
+# Case-insensitive ASCII equality.
+fn eq_ci(a: StrView, b: StrView) -> bool
+    if a.len != b.len
+        return false
+    for i in 0..a.len
+        if lower(a.get(i)) != lower(b.get(i))
+            return false
+    true
+
+# True when `text` begins with `prefix`, ASCII-case-insensitively.
+fn starts_with_ci(text: StrView, prefix: StrView) -> bool
+    if text.len < prefix.len
+        return false
+    for i in 0..prefix.len
+        if lower(text.get(i)) != lower(prefix.get(i))
+            return false
+    true
+
+fn lower(c: u8) -> u8
+    if c >= 'A' and c <= 'Z'
+        return c + 32
+    c
