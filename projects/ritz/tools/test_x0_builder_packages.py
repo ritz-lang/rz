@@ -78,9 +78,19 @@ def test_each_package_is_a_bin_with_a_library_and_a_test(name, epic):
 @pytest.mark.unit
 @pytest.mark.parametrize("name", SKELETON_PACKAGES)
 def test_each_skeleton_package_wires_the_help_and_version_switches(name):
-    main = (REPO_ROOT / "projects" / name / "src" / "main.ritz").read_text()
-    assert 'switch(\'h\', "help"' in main
-    assert 'switch(\'V\', "version"' in main
+    pkg = REPO_ROOT / "projects" / name
+    main = (pkg / "src" / "main.ritz").read_text()
+    if 'switch(\'h\', "help"' in main:
+        assert 'switch(\'V\', "version"' in main
+        return
+    # A package that has grown its own CLI module (z8 #5312, rythoz #5319)
+    # keeps the switches there and delegates from main; check that module.
+    cli = pkg / "lib" / "cli.ritz"
+    assert cli.is_file(), (
+        f"{name}: src/main.ritz has no -h/-V switches and no lib/cli.ritz")
+    text = cli.read_text()
+    for flag in ('"-h"', '"--help"', '"-V"', '"--version"'):
+        assert flag in text, f"{name}: lib/cli.ritz does not handle {flag}"
 
 
 @pytest.mark.unit
