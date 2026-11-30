@@ -1,0 +1,462 @@
+# test/test_index_refresh.ritz - index refresh against real git, the oracle.
+#
+# Each case builds a scratch repository, captures the index's bytes and its
+# file timestamp, runs `git update-index --refresh`, and then refreshes the
+# same bytes with deckard and the same timestamp. Deckard's session must
+# write the same index bytes git wrote and must agree on whether anything
+# needs an update. The racy case crafts an index whose stat cache exactly
+# matches the worktree but whose blob ID is wrong, and varies the index
+# file's timestamp so only the racy rule can catch it.
+
+import lib.index { Index, IndexEntry, index_entry_new, index_new }
+import lib.index_refresh { IndexTimestamp, Refresh, RefreshOutcome, index_timestamp, refresh_index }
+import lib.object.id { HashKind, ObjectId }
+import lib.worktree_stat { FileStat, Mtime, file_mtime, file_stat, join, read_content }
+import ritzlib.fs { FileTime, chmod, mkdir, path_join, read_file }
+import ritzlib.fs { remove_dir_all, set_times, symlink, unlink, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.process { ProcessResult }
+import ritzlib.span { span_from_strview }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, exec_capture, sandbox_path }
+
+const GIT: StrView = "/usr/bin/git"
+const DIR_MODE: i32 = 493              # 0755
+const EXEC_MODE: i32 = 493             # 0755, for the chmod case
+const NANOS_PER_SEC: i64 = 1000000000
+
+# Git with no host or system configuration.
+fn git_env() -> [2]StrView
+    ["GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"]
+
+# A value to hand back after a failed assertion, so the arm still has a type.
+fn empty_capture() -> Captured
+    let status: ProcessResult = ProcessResult { exit_code: -1, signaled: 0, signal: 0 }
+    Captured { status: status, out: vec_new<u8>(), err: vec_new<u8>() }
+
+# Run `args` with the hermetic git environment; fails the calling test if git
+# cannot be spawned.
+[[test_helper]]
+fn run_git(args: Span<StrView>) -> Captured
+    let env = git_env()
+    match exec_capture(GIT, args, @env, "")
+        Ok(c) => c
+        Err(_) =>
+            assert false, "git spawns"
+            empty_capture()
+
+# Run git and require exit 0.
+[[test_helper]]
+fn git_ok(args: Span<StrView>)
+    let cap: Captured = run_git(args)
+    if cap.status.exit_code != 0
+        assert false, "git exits 0"
+
+# The outcome for entry `i` as its short name, or "none" past the end.
+fn outcome_name(refresh: @Refresh, i: i64) -> StrView
+    match refresh.outcome(i)
+        Some(o) => o.describe()
+        None => "none"
+
+# Remove a scratch repository, ignoring a directory that is not there.
+fn cleanup(repo: StrView)
+    match remove_dir_all(repo)
+        Ok(_) => pass
+        Err(_) => pass
+
+# A fresh, empty scratch repository at a path no other test uses.
+[[test_helper]]
+fn new_repo(label: StrView) -> String
+    let dir: String = sandbox_path("index_refresh", label)
+    cleanup(dir.as_view())
+    match mkdir(dir.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch directory is created"
+    let args: [3]StrView = ["init", "-q", dir.as_view()]
+    git_ok(@args)
+    dir
+
+# Write `text` to `name` under `repo`.
+[[test_helper]]
+fn write_file_in(repo: StrView, name: StrView, text: StrView)
+    let path: String = path_join(repo, name)
+    match write_file(path.as_view(), text)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the fixture file is written"
+
+# The absolute path of `name` under `repo`.
+fn in_repo(repo: StrView, name: StrView) -> String
+    path_join(repo, name)
+
+# Refresh `repo`'s index with deckard and check it against git's own refresh:
+# the same bytes, and the same needs-update verdict. Returns deckard's session.
+[[test_helper]]
+fn refresh_matches_git(repo: StrView) -> Refresh
+    let index_path: String = in_repo(repo, ".git/index")
+    let before: String = match read_file(index_path.as_view())
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the index exists"
+            string_new()
+    let stamp: IndexTimestamp = match index_timestamp(index_path.as_view())
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the index stamp is read"
+            IndexTimestamp.from_time(0)
+    let args: [4]StrView = ["-C", repo, "update-index", "--refresh"]
+    let cap: Captured = run_git(@args)
+    let git_exit: i32 = cap.status.exit_code
+    let after: String = match read_file(index_path.as_view())
+        Ok(text) => text
+        Err(_) =>
+            assert false, "git's refreshed index is read"
+            string_new()
+    let index: Index = match Index.parse(span_from_strview(before.as_view()), HashKind.Sha1)
+        Ok(parsed) => parsed
+        Err(_) =>
+            assert false, "the fixture index parses"
+            index_new(2, HashKind.Sha1)
+    let refreshed: Refresh = refresh_index(@index, repo, stamp)
+    let ours: Vec<u8> = match refreshed.index().to_bytes()
+        Ok(encoded) => encoded
+        Err(_) =>
+            assert false, "the refreshed index writes"
+            vec_new<u8>()
+    assert ours.as_view().eq(after.as_view()), "the refreshed index is byte-identical to git's"
+    let verdict_matches: bool = (git_exit != 0) == (refreshed.needs_update_count() > 0)
+    assert verdict_matches, "the needs-update verdict matches git"
+    refreshed
+
+# ============================================================================
+# The fixture matrix
+# ============================================================================
+
+[[test]]
+fn test_clean_index_needs_nothing() -> i32
+    let repo: String = new_repo("clean")
+    write_file_in(repo.as_view(), "a.txt", "hello\n")
+    let add: [4]StrView = ["-C", repo.as_view(), "add", "a.txt"]
+    git_ok(@add)
+    let refreshed: Refresh = refresh_matches_git(repo.as_view())
+    assert refreshed.count() == 1, "one entry"
+    assert outcome_name(@refreshed, 0).eq("up to date"), "an untouched entry is up to date"
+    assert refreshed.needs_update_count() == 0, "nothing needs an update"
+    cleanup(repo.as_view())
+    0
+
+[[test]]
+fn test_touch_without_change_refreshes_the_stat() -> i32
+    let repo: String = new_repo("touch")
+    write_file_in(repo.as_view(), "a.txt", "hello\n")
+    let add: [4]StrView = ["-C", repo.as_view(), "add", "a.txt"]
+    git_ok(@add)
+    let path: String = in_repo(repo.as_view(), "a.txt")
+    let mtime: Mtime = match file_mtime(path.as_view())
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the file stats"
+            Mtime { sec: 0, nsec: 0 }
+    let older: i64 = mtime.sec * NANOS_PER_SEC + mtime.nsec - NANOS_PER_SEC
+    match set_times(path.as_view(), FileTime.Omit, FileTime.At(older))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the file's time is set"
+    let refreshed: Refresh = refresh_matches_git(repo.as_view())
+    assert refreshed.count() == 1, "one entry"
+    let touched: StrView = outcome_name(@refreshed, 0)
+    assert touched.eq("refreshed"), "changed metadata with matching content refreshes"
+    assert refreshed.needs_update_count() == 0, "nothing needs an update"
+    cleanup(repo.as_view())
+    0
+
+[[test]]
+fn test_same_second_content_change_needs_update() -> i32
+    let repo: String = new_repo("samesecond")
+    write_file_in(repo.as_view(), "a.txt", "hello\n")
+    let add: [4]StrView = ["-C", repo.as_view(), "add", "a.txt"]
+    git_ok(@add)
+    write_file_in(repo.as_view(), "a.txt", "world\n")
+    let refreshed: Refresh = refresh_matches_git(repo.as_view())
+    assert refreshed.count() == 1, "one entry"
+    assert outcome_name(@refreshed, 0).eq("modified"), "a changed body needs update"
+    assert refreshed.needs_update_count() == 1, "one entry needs an update"
+    cleanup(repo.as_view())
+    0
+
+[[test]]
+fn test_chmod_needs_update() -> i32
+    let repo: String = new_repo("chmod")
+    write_file_in(repo.as_view(), "a.txt", "hello\n")
+    let add: [4]StrView = ["-C", repo.as_view(), "add", "a.txt"]
+    git_ok(@add)
+    let path: String = in_repo(repo.as_view(), "a.txt")
+    match chmod(path.as_view(), EXEC_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the mode changes"
+    let refreshed: Refresh = refresh_matches_git(repo.as_view())
+    assert refreshed.count() == 1, "one entry"
+    assert outcome_name(@refreshed, 0).eq("modified"), "a mode change needs update"
+    assert refreshed.needs_update_count() == 1, "one entry needs an update"
+    cleanup(repo.as_view())
+    0
+
+[[test]]
+fn test_symlink_retarget_needs_update() -> i32
+    let repo: String = new_repo("symlink")
+    write_file_in(repo.as_view(), "t1", "one\n")
+    write_file_in(repo.as_view(), "t2", "two\n")
+    let link: String = in_repo(repo.as_view(), "link")
+    match symlink("t1", link.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the link is created"
+    let add: [4]StrView = ["-C", repo.as_view(), "add", "link"]
+    git_ok(@add)
+    match unlink(link.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the old link is removed"
+    match symlink("t2", link.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the link is retargeted"
+    let refreshed: Refresh = refresh_matches_git(repo.as_view())
+    assert refreshed.count() == 1, "one entry"
+    assert outcome_name(@refreshed, 0).eq("modified"), "a retargeted link needs update"
+    assert refreshed.needs_update_count() == 1, "one entry needs an update"
+    cleanup(repo.as_view())
+    0
+
+[[test]]
+fn test_intent_to_add_is_reported_as_added() -> i32
+    let repo: String = new_repo("intent")
+    write_file_in(repo.as_view(), "a.txt", "hello\n")
+    let add: [6]StrView = ["-c", "index.version=3", "-C", repo.as_view(), "add", "a.txt"]
+    git_ok(@add)
+    write_file_in(repo.as_view(), "n.txt", "new\n")
+    let add_new: [7]StrView = ["-c", "index.version=3", "-C", repo.as_view(), "add", "-N", "n.txt"]
+    git_ok(@add_new)
+    let refreshed: Refresh = refresh_matches_git(repo.as_view())
+    assert refreshed.count() == 2, "two entries"
+    assert outcome_name(@refreshed, 0).eq("up to date"), "a.txt is unchanged"
+    assert outcome_name(@refreshed, 1).eq("intent to add"), "n.txt is added but not committed"
+    assert refreshed.needs_update_count() == 1, "the intent-to-add entry needs an update"
+    cleanup(repo.as_view())
+    0
+
+[[test]]
+fn test_skip_worktree_is_not_examined() -> i32
+    let repo: String = new_repo("skipworktree")
+    write_file_in(repo.as_view(), "a.txt", "hello\n")
+    let add: [6]StrView = ["-c", "index.version=3", "-C", repo.as_view(), "add", "a.txt"]
+    git_ok(@add)
+    let skip: [7]StrView = [
+        "-c", "index.version=3", "-C", repo.as_view(),
+        "update-index", "--skip-worktree", "a.txt"
+    ]
+    git_ok(@skip)
+    write_file_in(repo.as_view(), "a.txt", "changed\n")
+    let refreshed: Refresh = refresh_matches_git(repo.as_view())
+    assert refreshed.count() == 1, "one entry"
+    assert outcome_name(@refreshed, 0).eq("skip-worktree"), "the entry is not examined"
+    assert refreshed.needs_update_count() == 0, "nothing needs an update"
+    cleanup(repo.as_view())
+    0
+
+[[test]]
+fn test_assume_unchanged_is_not_examined() -> i32
+    let repo: String = new_repo("assumeunchanged")
+    write_file_in(repo.as_view(), "a.txt", "hello\n")
+    let add: [4]StrView = ["-C", repo.as_view(), "add", "a.txt"]
+    git_ok(@add)
+    let assume: [5]StrView = ["-C", repo.as_view(), "update-index", "--assume-unchanged", "a.txt"]
+    git_ok(@assume)
+    write_file_in(repo.as_view(), "a.txt", "changed\n")
+    let refreshed: Refresh = refresh_matches_git(repo.as_view())
+    assert refreshed.count() == 1, "one entry"
+    assert outcome_name(@refreshed, 0).eq("assume-unchanged"), "the entry is not examined"
+    assert refreshed.needs_update_count() == 0, "nothing needs an update"
+    cleanup(repo.as_view())
+    0
+
+[[test]]
+fn test_missing_file_needs_update() -> i32
+    let repo: String = new_repo("missing")
+    write_file_in(repo.as_view(), "a.txt", "hello\n")
+    write_file_in(repo.as_view(), "b.txt", "world\n")
+    let add: [4]StrView = ["-C", repo.as_view(), "add", "."]
+    git_ok(@add)
+    let path: String = in_repo(repo.as_view(), "a.txt")
+    match unlink(path.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the file is removed"
+    let refreshed: Refresh = refresh_matches_git(repo.as_view())
+    assert refreshed.count() == 2, "two entries"
+    assert outcome_name(@refreshed, 0).eq("missing"), "a.txt is gone"
+    assert outcome_name(@refreshed, 1).eq("up to date"), "b.txt is unchanged"
+    assert refreshed.needs_update_count() == 1, "one entry needs an update"
+    cleanup(repo.as_view())
+    0
+
+# ============================================================================
+# The racy rule: a matching stat is not trusted when the index is as new
+# ============================================================================
+
+# The empty blob's ID: a real, non-null object no text file hashes to. A
+# null ID would make git refuse to write the index, which is a different case.
+fn empty_blob_id() -> ObjectId
+    match ObjectId.parse("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")
+        Ok(id) => id
+        Err(_) => ObjectId.Sha1([0; 20])
+
+[[test]]
+fn test_racy_timestamp_forces_a_content_compare() -> i32
+    let repo: String = new_repo("racy")
+    write_file_in(repo.as_view(), "a.txt", "hello\n")
+    let path: String = in_repo(repo.as_view(), "a.txt")
+    let st: FileStat = match file_stat(path.as_view())
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the file stats"
+            return 1
+    # A cached stat that exactly matches the file, but names the wrong blob.
+    var index: Index = index_new(2, HashKind.Sha1)
+    var entry: IndexEntry = index_entry_new("a.txt", empty_blob_id(), 0x81A4)
+    entry.stat.ctime_s = st.ctime_s
+    entry.stat.ctime_ns = st.ctime_ns
+    entry.stat.mtime_s = st.mtime_s
+    entry.stat.mtime_ns = st.mtime_ns
+    entry.stat.dev = st.dev
+    entry.stat.ino = st.ino
+    entry.stat.uid = st.uid
+    entry.stat.gid = st.gid
+    entry.stat.size = st.size as u32
+    index.add(entry)
+    let bytes: Vec<u8> = match index.to_bytes()
+        Ok(encoded) => encoded
+        Err(_) =>
+            assert false, "the crafted index writes"
+            vec_new<u8>()
+    let index_path: String = in_repo(repo.as_view(), ".git/index")
+    let file_ns: i64 = st.mtime_s as i64 * NANOS_PER_SEC + st.mtime_ns as i64
+    # Older than and equal to the file's mtime is racy; newer is not.
+    let deltas: [3]i64 = [-5 * NANOS_PER_SEC, 0, 5 * NANOS_PER_SEC]
+    let expected: [3]StrView = ["modified", "modified", "up to date"]
+    for i in 0..3
+        match write_file(index_path.as_view(), bytes.as_view())
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "the crafted index is written"
+        match set_times(index_path.as_view(), FileTime.Omit, FileTime.At(file_ns + deltas[i]))
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "the index time is set"
+        let stamp: IndexTimestamp = match index_timestamp(index_path.as_view())
+            Ok(found) => found
+            Err(_) =>
+                assert false, "the index stamp is read"
+                IndexTimestamp.from_time(0)
+        let git_args: [4]StrView = ["-C", repo.as_view(), "update-index", "--refresh"]
+        let cap: Captured = run_git(@git_args)
+        let git_exit: i32 = cap.status.exit_code
+        let after: String = match read_file(index_path.as_view())
+            Ok(text) => text
+            Err(_) =>
+                assert false, "git's index is read"
+                string_new()
+        let parsed: Index = match Index.parse(span_from_strview(bytes.as_view()), HashKind.Sha1)
+            Ok(found) => found
+            Err(_) =>
+                assert false, "the crafted index parses"
+                index_new(2, HashKind.Sha1)
+        let refreshed: Refresh = refresh_index(@parsed, repo.as_view(), stamp)
+        let ours: Vec<u8> = match refreshed.index().to_bytes()
+            Ok(encoded) => encoded
+            Err(_) =>
+                assert false, "our index writes"
+                vec_new<u8>()
+        assert ours.as_view().eq(after.as_view()), "the bytes match git"
+        let verdict_matches: bool = (git_exit != 0) == (refreshed.needs_update_count() > 0)
+        assert verdict_matches, "the verdict matches git"
+        assert outcome_name(@refreshed, 0).eq(expected[i]), "the racy rule's outcome"
+    cleanup(repo.as_view())
+    0
+
+# ============================================================================
+# The public helpers on their own
+# ============================================================================
+
+[[test]]
+fn test_every_outcome_says_whether_it_needs_update() -> i32
+    assert not RefreshOutcome.UpToDate.needs_update(), "up to date"
+    assert not RefreshOutcome.Refreshed.needs_update(), "refreshed"
+    assert not RefreshOutcome.SkipWorktree.needs_update(), "skip-worktree"
+    assert not RefreshOutcome.AssumeUnchanged.needs_update(), "assume-unchanged"
+    assert RefreshOutcome.Modified.needs_update(), "modified"
+    assert RefreshOutcome.Missing.needs_update(), "missing"
+    assert RefreshOutcome.Unmerged.needs_update(), "unmerged"
+    assert RefreshOutcome.IntentToAdd.needs_update(), "intent to add"
+    assert RefreshOutcome.Unreadable.needs_update(), "unreadable"
+    0
+
+[[test]]
+fn test_racy_rule_compares_whole_seconds() -> i32
+    var entry: IndexEntry = index_entry_new("a.txt", empty_blob_id(), 0x81A4)
+    entry.stat.mtime_s = 100
+    assert IndexTimestamp.from_time(100).is_racy(@entry), "the same second"
+    assert IndexTimestamp.from_time(99).is_racy(@entry), "an older index"
+    assert not IndexTimestamp.from_time(101).is_racy(@entry), "a newer index"
+    assert not IndexTimestamp.from_time(0).is_racy(@entry), "an unset timestamp"
+    entry.stat.mode = 0xE000
+    assert not IndexTimestamp.from_time(100).is_racy(@entry), "a gitlink is never racy"
+    0
+
+[[test]]
+fn test_worktree_stat_reads_content_and_a_link() -> i32
+    let dir: String = sandbox_path("index_refresh", "worktree_stat")
+    cleanup(dir.as_view())
+    match mkdir(dir.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch directory is created"
+    let file: String = path_join(dir.as_view(), "a.txt")
+    match write_file(file.as_view(), "hello\n")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the file is written"
+    let st: FileStat = match file_stat(file.as_view())
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the file stats"
+            return 1
+    assert st.size == 6, "the file's size"
+    let mtime: Mtime = match file_mtime(file.as_view())
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the file's time reads"
+            return 1
+    assert mtime.sec > 0, "a real modification time"
+    match read_content(false, file.as_view())
+        Some(text) =>
+            assert text.as_view().eq("hello\n"), "the file's bytes"
+        None =>
+            assert false, "the file's content reads"
+    let link: String = path_join(dir.as_view(), "link")
+    match symlink("a.txt", link.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the link is created"
+    match read_content(true, link.as_view())
+        Some(target) =>
+            assert target.as_view().eq("a.txt"), "the link's target text"
+        None =>
+            assert false, "the link's target reads"
+    let joined: String = join(dir.as_view(), "a.txt")
+    assert joined.as_view().eq(file.as_view()), "join builds the same path"
+    cleanup(dir.as_view())
+    0

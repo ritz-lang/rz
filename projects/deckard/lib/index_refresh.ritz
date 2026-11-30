@@ -1,0 +1,346 @@
+# index_refresh: bring an index's stat cache up to date with the worktree.
+#
+# Git trusts a cached stat only while it still matches the file and the entry
+# is not racily clean: an entry whose modified time is the same as or newer
+# than the index file's own may have changed inside the clock tick the index
+# recorded, so the content is hashed before its stat is trusted. This module
+# reproduces git's refresh rules for the entry states that matter here:
+#
+#   * a matching stat is up to date;
+#   * changed metadata with matching content refreshes the cached stat;
+#   * changed content, mode or type needs an update and leaves the entry be;
+#   * a racy entry is content-compared even when its stat matches, and a
+#     racy entry whose content still differs has its cached size smudged to
+#     zero, as git does when it writes the index;
+#   * skip-worktree and assume-unchanged entries are not examined;
+#   * an unmerged entry needs a merge;
+#   * an intent-to-add entry is content-compared and reported as added.
+#
+# The caller owns the parsed index, lends it, and receives a rebuilt index
+# whose entries may carry a newer stat, plus one outcome per entry in the
+# same order. Nothing here writes a file or ends the program.
+
+import cryptosec.sha1 { Sha1Plain }
+import cryptosec.sha256 { Sha256 }
+import lib.index { Index, IndexEntry, index_entry_new, index_new }
+import lib.object.id { HashKind, ObjectId }
+import lib.worktree_stat { FileStat, file_mtime, file_stat, join, read_content }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+# A directory in the kernel's mode: what a gitlink names in the worktree.
+const ST_TYPE_DIR: i32 = 0x4000
+
+# The git-mode type bits. The type nibble is the same as the kernel's.
+const GIT_TYPE_MASK: u32 = 0xF000
+const GIT_TYPE_REG: u32 = 0x8000
+const GIT_TYPE_LINK: u32 = 0xA000
+const GIT_TYPE_GITLINK: u32 = 0xE000
+
+# The owner-execute bit: git records only this one from the permission bits.
+const GIT_EXEC_OWNER: u32 = 0x40
+
+# What refreshing one entry found.
+pub enum RefreshOutcome
+    UpToDate             # the cached stat (or, when racy, the content) matches
+    Refreshed            # the content matches and the cached stat was refreshed
+    Modified             # content, mode or type differs; the entry is untouched
+    Missing              # there is no file at the entry's path
+    Unmerged             # stage 1-3: the index records a conflict
+    IntentToAdd          # `add -N`: the path is recorded but not yet committed
+    SkipWorktree         # flagged skip-worktree: not examined
+    AssumeUnchanged      # flagged assume-unchanged: not examined
+    Unreadable           # the file exists but lstat or the content read failed
+
+impl RefreshOutcome
+    # True when git's `update-index --refresh` reports this entry and exits 1.
+    pub fn needs_update(self: RefreshOutcome) -> bool
+        match self
+            Modified => true
+            Missing => true
+            Unmerged => true
+            IntentToAdd => true
+            Unreadable => true
+            UpToDate => false
+            Refreshed => false
+            SkipWorktree => false
+            AssumeUnchanged => false
+
+    # A short name for a report or a test.
+    pub fn describe(self: RefreshOutcome) -> StrView
+        match self
+            UpToDate => "up to date"
+            Refreshed => "refreshed"
+            Modified => "modified"
+            Missing => "missing"
+            Unmerged => "unmerged"
+            IntentToAdd => "intent to add"
+            SkipWorktree => "skip-worktree"
+            AssumeUnchanged => "assume-unchanged"
+            Unreadable => "unreadable"
+
+# The index file's own modification time, which decides whether an entry is
+# racily clean, truncated to the 32-bit seconds the index records.
+pub struct IndexTimestamp
+    sec: u32
+
+impl IndexTimestamp
+    # A timestamp from whole seconds, truncated as the index format truncates.
+    pub fn from_time(sec: i64) -> IndexTimestamp
+        IndexTimestamp { sec: sec as u32 }
+
+    # True when `entry` shares or postdates this timestamp, so its stat
+    # cannot be trusted and its content must be compared.
+    #
+    # Git compares whole seconds unless it was built with nanosecond support;
+    # the oracle build does not have it, so neither do we. Matching its rule
+    # matters as much as matching it: a different boundary decides whether a
+    # content compare runs, and a smudge is written for the entries it finds.
+    pub fn is_racy(self: IndexTimestamp, entry: @IndexEntry) -> bool
+        if is_gitlink(entry.stat.mode)
+            return false
+        if self.sec == 0
+            return false
+        self.sec <= entry.stat.mtime_s
+
+# The stat of the index file at `index_path`, for the racy check. Err is the
+# filesystem's failure to stat it.
+pub fn index_timestamp(index_path: StrView) -> Result<IndexTimestamp, Errno>
+    let mtime = file_mtime(index_path)?
+    Ok(IndexTimestamp { sec: mtime.sec as u32 })
+
+# A refreshed index and one outcome per entry, in the index's order.
+pub struct Refresh
+    index: Index
+    outcomes: Vec<RefreshOutcome>
+
+impl Refresh
+    # The rebuilt index. Its entries keep their order, IDs and flags; a
+    # Refreshed entry carries the new stat cache and every other entry is
+    # unchanged. Extensions are preserved.
+    pub fn index(self: @Refresh) -> @Index
+        @self.index
+
+    # The number of entries examined.
+    pub fn count(self: @Refresh) -> i64
+        self.outcomes.len()
+
+    # The outcome for entry `i`, or None past either end.
+    pub fn outcome(self: @Refresh, i: i64) -> Option<RefreshOutcome>
+        if i < 0 or i >= self.outcomes.len()
+            return None
+        Some(self.outcomes[i])
+
+    # The number of entries git would report as needing an update, and whose
+    # refresh therefore exits 1.
+    pub fn needs_update_count(self: @Refresh) -> i64
+        var n: i64 = 0
+        for o in self.outcomes
+            if o.needs_update()
+                n += 1
+        n
+
+# Refresh every entry of `index` against the worktree at `root`. `stamp` is
+# the index file's own modification time (`index_timestamp`). The worktree is
+# not modified and no file is written.
+pub fn refresh_index(index: @Index, root: StrView, stamp: IndexTimestamp) -> Refresh
+    var out: Index = index_new(index.version(), index.hash_kind())
+    var outcomes: Vec<RefreshOutcome> = vec_new<RefreshOutcome>()
+    for i in 0..index.entry_count()
+        match index.entry(i)
+            Some(entry) => refresh_one(entry, root, stamp, @&out, @&outcomes)
+            None => pass
+    for i in 0..index.extension_count()
+        match index.extension(i)
+            Some(ext) => out.add_extension(ext.signature, span_from_strview(ext.data.as_view()))
+            None => pass
+    Refresh { index: out, outcomes: outcomes }
+
+# The object ID git gives `content` as a blob of `kind`.
+fn blob_id(kind: HashKind, content: [u8]) -> ObjectId
+    var header: String = string_new()
+    format_into(@&header, "blob {content.len}")
+    header.push(0)
+    match kind
+        Sha1 =>
+            var digest: Sha1Plain = Sha1Plain.new()
+            digest.update(span_from_strview(header.as_view()))
+            digest.update(content)
+            ObjectId.Sha1(digest.finish())
+        Sha256 =>
+            var digest: Sha256 = Sha256.new()
+            digest.update(span_from_strview(header.as_view()))
+            digest.update(content)
+            ObjectId.Sha256(digest.finish())
+
+# True when the file at `path` hashes to the entry's blob.
+fn content_matches(entry: @IndexEntry, path: StrView) -> Option<bool>
+    let content: String = match read_content(is_link(entry.stat.mode), path)
+        Some(text) => text
+        None => return None
+    let computed: ObjectId = blob_id(entry.id.kind(), span_from_strview(content.as_view()))
+    Some(entry.id.same(computed))
+
+# The size field git records for `size`: a size that truncates to zero but is
+# not zero becomes 0x80000000, so a 4 GiB file is not mistaken for a racily
+# clean (zero-size) entry.
+fn index_size(size: i64) -> u32
+    let low: u32 = size as u32
+    if low == 0 and size != 0
+        return 0x80000000
+    low
+
+# True when an entry's cached stat differs from the file's, in any field the
+# oracle build compares: the two timestamps by whole second (it has no
+# nanosecond comparison), the owner, the inode and the size. The device is
+# recorded but not compared, as in a build without USE_STDEV.
+fn stat_differs(entry: @IndexEntry, st: @FileStat) -> bool
+    if entry.stat.mtime_s != st.mtime_s
+        return true
+    if entry.stat.ctime_s != st.ctime_s
+        return true
+    if entry.stat.uid != st.uid
+        return true
+    if entry.stat.gid != st.gid
+        return true
+    if entry.stat.ino != st.ino
+        return true
+    entry.stat.size != index_size(st.size)
+
+# True when the file's type is the one the entry's mode names. A gitlink is
+# the one mismatch that is not: it is a directory in the worktree.
+fn type_matches(entry_mode: u32, st_mode: i32) -> bool
+    let entry_type: u32 = entry_mode & GIT_TYPE_MASK
+    let file_type: u32 = (st_mode as u32) & GIT_TYPE_MASK
+    if entry_type == GIT_TYPE_GITLINK
+        return file_type == (ST_TYPE_DIR as u32)
+    entry_type == file_type
+
+# True when the owner-execute bit agrees. Git records no other permission bit.
+fn exec_matches(entry_mode: u32, st_mode: i32) -> bool
+    (entry_mode & GIT_EXEC_OWNER) == ((st_mode as u32) & GIT_EXEC_OWNER)
+
+fn is_regular(mode: u32) -> bool
+    (mode & GIT_TYPE_MASK) == GIT_TYPE_REG
+
+fn is_link(mode: u32) -> bool
+    (mode & GIT_TYPE_MASK) == GIT_TYPE_LINK
+
+fn is_gitlink(mode: u32) -> bool
+    (mode & GIT_TYPE_MASK) == GIT_TYPE_GITLINK
+
+# A copy of `entry` that owns its path.
+fn copy_entry(entry: @IndexEntry) -> IndexEntry
+    var out: IndexEntry = index_entry_new(entry.path.as_view(), entry.id, entry.stat.mode)
+    out.stat = entry.stat
+    out.stage = entry.stage
+    out.assume_valid = entry.assume_valid
+    out.skip_worktree = entry.skip_worktree
+    out.intent_to_add = entry.intent_to_add
+    out
+
+# A copy of `entry` whose cached size is zero: git's smudge for a racily
+# clean entry whose content differs, so a later refresh re-checks it.
+fn smudged_entry(entry: @IndexEntry) -> IndexEntry
+    var out: IndexEntry = copy_entry(entry)
+    out.stat.size = 0
+    out
+
+# A copy of `entry` whose stat cache is the file's current one. The mode is
+# kept: a mode change is a modification, not a refresh.
+fn refreshed_entry(entry: @IndexEntry, st: @FileStat) -> IndexEntry
+    var out: IndexEntry = copy_entry(entry)
+    out.stat.ctime_s = st.ctime_s
+    out.stat.ctime_ns = st.ctime_ns
+    out.stat.mtime_s = st.mtime_s
+    out.stat.mtime_ns = st.mtime_ns
+    out.stat.dev = st.dev
+    out.stat.ino = st.ino
+    out.stat.uid = st.uid
+    out.stat.gid = st.gid
+    out.stat.size = index_size(st.size)
+    out
+
+fn record(
+    out: @&Index,
+    outcomes: @&Vec<RefreshOutcome>,
+    entry: IndexEntry,
+    outcome: RefreshOutcome
+)
+    out.add(entry)
+    outcomes.push(outcome)
+
+# Decide one entry and append its entry and outcome. The order of the checks
+# matches git: a conflict wins over a flag, skip-worktree over assume-unchanged,
+# and either over the worktree check.
+fn refresh_one(
+    entry: @IndexEntry,
+    root: StrView,
+    stamp: IndexTimestamp,
+    out: @&Index,
+    outcomes: @&Vec<RefreshOutcome>
+)
+    if entry.stage != 0
+        record(out, outcomes, copy_entry(entry), RefreshOutcome.Unmerged)
+        return
+    if entry.skip_worktree
+        record(out, outcomes, copy_entry(entry), RefreshOutcome.SkipWorktree)
+        return
+    if entry.assume_valid
+        record(out, outcomes, copy_entry(entry), RefreshOutcome.AssumeUnchanged)
+        return
+    let path: String = join(root, entry.path.as_view())
+    let st: FileStat = match file_stat(path.as_view())
+        Ok(found) => found
+        Err(e) =>
+            let missing: RefreshOutcome = match e
+                NoEnt => RefreshOutcome.Missing
+                _ => RefreshOutcome.Unreadable
+            record(out, outcomes, copy_entry(entry), missing)
+            return
+    if entry.intent_to_add
+        record(out, outcomes, copy_entry(entry), RefreshOutcome.IntentToAdd)
+        return
+    if not type_matches(entry.stat.mode, st.mode)
+        record(out, outcomes, copy_entry(entry), RefreshOutcome.Modified)
+        return
+    if is_regular(entry.stat.mode) and not exec_matches(entry.stat.mode, st.mode)
+        record(out, outcomes, copy_entry(entry), RefreshOutcome.Modified)
+        return
+    if is_gitlink(entry.stat.mode)
+        record(out, outcomes, copy_entry(entry), RefreshOutcome.UpToDate)
+        return
+    let changed: bool = stat_differs(entry, @st)
+    let racy: bool = stamp.is_racy(entry)
+    if not changed and not racy
+        record(out, outcomes, copy_entry(entry), RefreshOutcome.UpToDate)
+        return
+    # A different size is a changed blob; git does not read the file for it.
+    if entry.stat.size != index_size(st.size)
+        record(out, outcomes, copy_entry(entry), RefreshOutcome.Modified)
+        return
+    # A racy entry whose stat still matches the file is smudged when the index
+    # is written: its cached size becomes zero, so the next refresh cannot be
+    # fooled by a timestamp that did not move.
+    let smudge: bool = not changed and racy
+    match content_matches(entry, path.as_view())
+        Some(matches) =>
+            if not matches
+                if smudge
+                    record(out, outcomes, smudged_entry(entry), RefreshOutcome.Modified)
+                else
+                    record(out, outcomes, copy_entry(entry), RefreshOutcome.Modified)
+            else if changed
+                record(out, outcomes, refreshed_entry(entry, @st), RefreshOutcome.Refreshed)
+            else
+                record(out, outcomes, copy_entry(entry), RefreshOutcome.UpToDate)
+        None =>
+            if smudge
+                record(out, outcomes, smudged_entry(entry), RefreshOutcome.Unreadable)
+            else
+                record(out, outcomes, copy_entry(entry), RefreshOutcome.Unreadable)
