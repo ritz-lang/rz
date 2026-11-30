@@ -1,0 +1,378 @@
+# lib/punycode.ritz - Punycode and ACE label codecs (RFC 3492, RFC 5890/5891)
+#
+# A U-label is Unicode text; its A-label is "xn--" followed by the label's
+# Punycode.  Encoding and decoding are RFC 3492's algorithm with every
+# arithmetic step checked, so hostile input is an `Err` rather than a trap.
+#
+# IDNA's mapping step is a parameter: `ace_encode` takes it, and
+# `identity_mapping` is the one that changes nothing.  Full UTS #46 mapping
+# and normalisation are not applied here; a caller that wants them passes
+# their mapping function.
+
+import ritzlib.fmt.digits { fmt_u64_radix_into }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.int_ops { checked_add, checked_div, checked_mul, checked_rem, checked_sub }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
+
+const MAX_LABEL_BYTES: i64 = 63
+const ACE_PREFIX: StrView = "xn--"
+
+# Bootstring parameters and the delimiter, RFC 3492 §5.
+const BASE: i64 = 36
+const TMIN: i64 = 1
+const TMAX: i64 = 26
+const SKEW: i64 = 38
+const DAMP: i64 = 700
+const INITIAL_BIAS: i64 = 72
+const INITIAL_N: i64 = 128
+const DELIMITER: u8 = '-'
+const ACE_PREFIX_LEN: i64 = 4
+const NON_ASCII: i64 = 0x80
+const MAX_CODE_POINT: i64 = 0x10FFFF
+const SURROGATE_FIRST: i64 = 0xD800
+const SURROGATE_LAST: i64 = 0xDFFF
+
+# adapt() rewrites a base-36 digit above this, RFC 3492 §6.1.
+const ADAPT_THRESHOLD: i64 = ((BASE - TMIN) * TMAX) / 2
+
+# Why a label is not a Punycode or ACE label.
+pub enum PunycodeError
+    EmptyLabel
+    LabelTooLong
+    NulByte
+    InvalidUtf8(i64)         # byte offset of the first malformed sequence
+    BadCodePoint(i64)        # decoded value above U+10FFFF or a surrogate
+    BadByte(i64)             # non-ASCII byte where ASCII is required
+    BadDigit(i64)            # a byte outside the Punycode alphabet
+    Truncated                # the encoded part ends inside a delta
+    Overflow                 # an arithmetic step left i64
+    Oom
+
+impl PunycodeError
+    # The failure in words, for a caller's diagnostic.
+    pub fn describe(self: @PunycodeError) -> String
+        var out: String = string_new()
+        match *self
+            EmptyLabel =>
+                format_into(@&out, "empty label")
+            LabelTooLong =>
+                format_into(@&out, "label longer than 63 bytes")
+            NulByte =>
+                format_into(@&out, "label contains U+0000")
+            InvalidUtf8(at) =>
+                format_into(@&out, "malformed UTF-8 at byte {at}")
+            BadCodePoint(cp) =>
+                push_bad_code_point(@&out, cp)
+            BadByte(at) =>
+                format_into(@&out, "non-ASCII byte at {at}")
+            BadDigit(at) =>
+                format_into(@&out, "not a Punycode digit at byte {at}")
+            Truncated =>
+                format_into(@&out, "truncated Punycode delta")
+            Overflow =>
+                format_into(@&out, "Punycode arithmetic overflow")
+            Oom =>
+                format_into(@&out, "out of memory")
+        out
+
+# IDNA's mapping step: the label text after case folding and normalisation.
+# An `Err` is the caller's to report.
+pub type LabelMapping = fn(StrView) -> Result<String, PunycodeError>
+
+# The mapping that changes nothing.  The caller owns the result.
+pub fn identity_mapping(label: StrView) -> Result<String, PunycodeError>
+    Ok(string_from(label))
+
+# The Punycode of `label`, without an ACE prefix (RFC 3492 §6.3).  An empty
+# label, malformed UTF-8, U+0000 and an arithmetic overflow are errors.
+pub fn punycode_encode(label: StrView) -> Result<String, PunycodeError>
+    let cps: Vec<i64> = label_code_points(label)?
+    if cps.len == 0
+        return Err(PunycodeError.EmptyLabel)
+    var out: String = string_with_cap(cps.len)
+    var basic: i64 = 0
+    for cp in @cps
+        if cp < NON_ASCII
+            if not out.push(cp as u8)
+                return Err(PunycodeError.Oom)
+            basic += 1
+    if basic > 0
+        if not out.push(DELIMITER)
+            return Err(PunycodeError.Oom)
+    var n: i64 = INITIAL_N
+    var delta: i64 = 0
+    var bias: i64 = INITIAL_BIAS
+    var handled: i64 = basic
+    while handled < cps.len
+        var m: i64 = MAX_CODE_POINT + 1
+        for cp in @cps
+            if cp >= n and cp < m
+                m = cp
+        if m > MAX_CODE_POINT
+            return Err(PunycodeError.Overflow)
+        let distance: i64 = fits(checked_sub(m, n))?
+        let scaled: i64 = fits(checked_mul(distance, handled + 1))?
+        delta = fits(checked_add(delta, scaled))?
+        n = m
+        for cp in @cps
+            if cp < n
+                delta = fits(checked_add(delta, 1))?
+            else if cp == n
+                push_delta(@&out, delta, bias)?
+                bias = adapt(delta, handled + 1, handled == basic)?
+                delta = 0
+                handled = fits(checked_add(handled, 1))?
+        delta = fits(checked_add(delta, 1))?
+        n = fits(checked_add(n, 1))?
+    Ok(out)
+
+# The Unicode text of the Punycode `encoded`, the part after "xn--"
+# (RFC 3492 §6.2).  Rejects an empty label, non-ASCII input, a bad or
+# truncated delta, and a decoded value that is not a Unicode scalar value.
+pub fn punycode_decode(encoded: StrView) -> Result<String, PunycodeError>
+    let bytes: [u8] = encoded.as_bytes()
+    if bytes.len == 0
+        return Err(PunycodeError.EmptyLabel)
+    var last: i64 = -1
+    for pos in 0..bytes.len
+        if bytes[pos] == DELIMITER
+            last = pos
+    var out: Vec<i64> = vec_new<i64>()
+    for pos in 0..last
+        let b: u8 = bytes[pos]
+        if b >= 0x80
+            return Err(PunycodeError.BadByte(pos))
+        if b == 0
+            return Err(PunycodeError.NulByte)
+        if not out.push(b as i64)
+            return Err(PunycodeError.Oom)
+    var n: i64 = INITIAL_N
+    var i: i64 = 0
+    var bias: i64 = INITIAL_BIAS
+    var in_at: i64 = last + 1
+    while in_at < bytes.len
+        let old_i: i64 = i
+        let read: DeltaRead = read_delta(bytes, in_at, bias)?
+        in_at = read.next_at
+        bias = adapt(read.delta, out.len + 1, old_i == 0)?
+        i = fits(checked_add(old_i, read.delta))?
+        let width: i64 = out.len + 1
+        let step: i64 = fits(checked_div(i, width))?
+        i = fits(checked_rem(i, width))?
+        n = fits(checked_add(n, step))?
+        if n > MAX_CODE_POINT or (n >= SURROGATE_FIRST and n <= SURROGATE_LAST)
+            return Err(PunycodeError.BadCodePoint(n))
+        if not out.insert(i, n)
+            return Err(PunycodeError.Oom)
+        i = fits(checked_add(i, 1))?
+    if out.len == 0
+        return Err(PunycodeError.EmptyLabel)
+    var text: String = string_with_cap(encoded.len)
+    for cp in @out
+        push_code_point(@&text, cp)?
+    Ok(text)
+
+# The A-label of `label`: `label` after `map`, in its "xn--" form when it
+# contains a non-ASCII code point, otherwise unchanged.  The result is at
+# most 63 bytes.
+pub fn ace_encode(label: StrView, map: LabelMapping) -> Result<String, PunycodeError>
+    # The indirect call's type is named first so `?` can see the Result.
+    let outcome: Result<String, PunycodeError> = map(label)
+    let mapped: String = outcome?
+    let cps: Vec<i64> = label_code_points(mapped.as_view())?
+    if cps.len == 0
+        return Err(PunycodeError.EmptyLabel)
+    var has_non_ascii: bool = false
+    for cp in @cps
+        if cp >= NON_ASCII
+            has_non_ascii = true
+    if not has_non_ascii
+        if mapped.len() > MAX_LABEL_BYTES
+            return Err(PunycodeError.LabelTooLong)
+        return Ok(mapped)
+    let tail: String = punycode_encode(mapped.as_view())?
+    var out: String = string_with_cap(ACE_PREFIX_LEN + tail.len())
+    if not out.push_str(ACE_PREFIX)
+        return Err(PunycodeError.Oom)
+    if not out.push_str(tail.as_view())
+        return Err(PunycodeError.Oom)
+    if out.len() > MAX_LABEL_BYTES
+        return Err(PunycodeError.LabelTooLong)
+    Ok(out)
+
+# The U-label of `label`, a label in A-label ("xn--") or plain ASCII form.
+# A label without the ACE prefix comes back unchanged; the 63-byte limit is
+# checked on the label as given, which is the A-label's limit.
+pub fn ace_decode(label: StrView) -> Result<String, PunycodeError>
+    let bytes: [u8] = label.as_bytes()
+    if bytes.len == 0
+        return Err(PunycodeError.EmptyLabel)
+    if bytes.len > MAX_LABEL_BYTES
+        return Err(PunycodeError.LabelTooLong)
+    if has_ace_prefix(bytes)
+        return punycode_decode(label.skip(ACE_PREFIX_LEN))
+    for pos in 0..bytes.len
+        if bytes[pos] >= 0x80
+            return Err(PunycodeError.BadByte(pos))
+        if bytes[pos] == 0
+            return Err(PunycodeError.NulByte)
+    Ok(string_from(label))
+
+# Append `delta` as Punycode digits under `bias`, RFC 3492 §6.3.
+fn push_delta(out: @&String, delta: i64, bias: i64) -> Result<(), PunycodeError>
+    var q: i64 = delta
+    var k: i64 = BASE
+    loop
+        let t: i64 = threshold(k, bias)
+        if q < t
+            break
+        let left: i64 = fits(checked_sub(q, t))?
+        let width: i64 = BASE - t
+        let digit: i64 = fits(checked_rem(left, width))?
+        if not out.push(encode_digit(t + digit))
+            return Err(PunycodeError.Oom)
+        q = fits(checked_div(left, width))?
+        k = fits(checked_add(k, BASE))?
+    if not out.push(encode_digit(q))
+        return Err(PunycodeError.Oom)
+    Ok(())
+
+# One delta of an encoded label.
+struct DeltaRead
+    delta: i64
+    next_at: i64         # the index after the delta's last digit
+
+# Read one delta at `start`, RFC 3492 §6.2.  A cut-short or non-Punycode
+# digit is an error.
+fn read_delta(bytes: [u8], start: i64, bias: i64) -> Result<DeltaRead, PunycodeError>
+    var delta: i64 = 0
+    var w: i64 = 1
+    var k: i64 = BASE
+    var at: i64 = start
+    loop
+        if at >= bytes.len
+            return Err(PunycodeError.Truncated)
+        let d: i64 = match decode_digit(bytes[at])
+            Some(value) => value
+            None => return Err(PunycodeError.BadDigit(at))
+        at += 1
+        let product: i64 = fits(checked_mul(d, w))?
+        delta = fits(checked_add(delta, product))?
+        let t: i64 = threshold(k, bias)
+        if d < t
+            break
+        w = fits(checked_mul(w, BASE - t))?
+        k = fits(checked_add(k, BASE))?
+    Ok(DeltaRead { delta: delta, next_at: at })
+
+# The code points of label `text`, or why it is not a label's text.
+fn label_code_points(text: StrView) -> Result<Vec<i64>, PunycodeError>
+    var cps: Vec<i64> = vec_new<i64>()
+    let bytes: [u8] = text.as_bytes()
+    var at: i64 = 0
+    while at < bytes.len
+        let unit: Utf8Unit = utf8_unit_at(bytes, at)
+        let cp: i64 = unit.cp as i64
+        # utf8_unit_at reports a malformed byte as a surrogateescape value,
+        # so the surrogate range is exactly "not well-formed UTF-8".
+        if cp >= SURROGATE_FIRST and cp <= SURROGATE_LAST
+            return Err(PunycodeError.InvalidUtf8(at))
+        if cp == 0
+            return Err(PunycodeError.NulByte)
+        if not cps.push(cp)
+            return Err(PunycodeError.Oom)
+        at += unit.len
+    Ok(cps)
+
+# The value of a checked step, or Overflow when it left i64.
+fn fits(value: Option<i64>) -> Result<i64, PunycodeError>
+    match value
+        Some(v) => Ok(v)
+        None => Err(PunycodeError.Overflow)
+
+# The bias the next delta uses, RFC 3492 §6.1.
+fn adapt(delta: i64, numpoints: i64, first_delta: bool) -> Result<i64, PunycodeError>
+    var d: i64 = if first_delta then delta / DAMP else delta / 2
+    d = fits(checked_add(d, d / numpoints))?
+    var k: i64 = 0
+    while d > ADAPT_THRESHOLD
+        d = d / (BASE - TMIN)
+        k = fits(checked_add(k, BASE))?
+    let scaled: i64 = fits(checked_mul(BASE - TMIN + 1, d))?
+    let denominator: i64 = fits(checked_add(d, SKEW))?
+    fits(checked_add(k, scaled / denominator))
+
+# The `t` threshold for digit position k under `bias`, RFC 3492 §6.1.
+fn threshold(k: i64, bias: i64) -> i64
+    if k <= bias
+        return TMIN
+    let rest: i64 = k - bias
+    if rest >= TMAX
+        return TMAX
+    rest
+
+# The value of an upper- or lower-case Punycode digit byte, or None.
+fn decode_digit(b: u8) -> Option<i64>
+    if b >= 'a' and b <= 'z'
+        return Some((b - 'a') as i64)
+    if b >= 'A' and b <= 'Z'
+        return Some((b - 'A') as i64)
+    if b >= '0' and b <= '9'
+        return Some(26 + (b - '0') as i64)
+    None
+
+# The byte for Punycode digit `d` in 0..36.
+fn encode_digit(d: i64) -> u8
+    if d < 26
+        return 'a' + (d as u8)
+    '0' + ((d - 26) as u8)
+
+# True when `bytes` begins with "xn--", in either case.
+fn has_ace_prefix(bytes: [u8]) -> bool
+    if bytes.len < ACE_PREFIX_LEN
+        return false
+    fold_lower(bytes[0]) == 'x' and fold_lower(bytes[1]) == 'n' and
+    bytes[2] == '-' and bytes[3] == '-'
+
+# An ASCII letter's lower-case byte; every other byte is unchanged.
+fn fold_lower(b: u8) -> u8
+    if b >= 'A' and b <= 'Z'
+        return b + 32
+    b
+
+# Append `cp` as UTF-8; an Oom error when the String cannot grow.
+fn push_code_point(out: @&String, cp: i64) -> Result<(), PunycodeError>
+    if cp < 0x80
+        if not out.push(cp as u8)
+            return Err(PunycodeError.Oom)
+        return Ok(())
+    if cp < 0x800
+        let first: u8 = (0xC0 | (cp >> 6)) as u8
+        let second: u8 = (0x80 | (cp & 0x3F)) as u8
+        if not (out.push(first) and out.push(second))
+            return Err(PunycodeError.Oom)
+        return Ok(())
+    if cp < 0x10000
+        let first: u8 = (0xE0 | (cp >> 12)) as u8
+        let second: u8 = (0x80 | ((cp >> 6) & 0x3F)) as u8
+        let third: u8 = (0x80 | (cp & 0x3F)) as u8
+        if not (out.push(first) and out.push(second) and out.push(third))
+            return Err(PunycodeError.Oom)
+        return Ok(())
+    let first: u8 = (0xF0 | (cp >> 18)) as u8
+    let second: u8 = (0x80 | ((cp >> 12) & 0x3F)) as u8
+    let third: u8 = (0x80 | ((cp >> 6) & 0x3F)) as u8
+    let fourth: u8 = (0x80 | (cp & 0x3F)) as u8
+    if not (out.push(first) and out.push(second) and out.push(third) and out.push(fourth))
+        return Err(PunycodeError.Oom)
+    Ok(())
+
+# The BadCodePoint message for `cp`.
+fn push_bad_code_point(out: @&String, cp: i64)
+    var digits: [64]u8
+    let hex: StrView = fmt_u64_radix_into(@digits, cp as u64, 16, true)
+    format_into(out, "U+{hex} is not a Unicode scalar value")
