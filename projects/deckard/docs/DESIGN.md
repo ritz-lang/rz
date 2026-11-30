@@ -27,7 +27,7 @@ and exit codes are under `src/`. A package that already does a job keeps it.
 | refs | `lib/refs.ritz` | loose refs, `packed-refs`, `HEAD`, reflogs, name validation | `lib/object` |
 | config | `lib/config.ritz` | `.git/config` and `~/.gitconfig`, includes, comments kept | `ritzlib` |
 | proto | `lib/proto/pktline.ritz`, `v2.ritz`, `fetch.ritz`, `push.ritz` | pkt-line and protocol v2 as a sans-IO state machine | `lib/object`, `lib/pack` |
-| worktree | `lib/worktree.ritz` | checkout, `.gitignore`, path confinement | ritzlib P2 #5199, D1 #5198 |
+| worktree | `lib/worktree.ritz`, `lib/ignore.ritz` | checkout, `.gitignore` layering, path confinement | ritzlib P2 #5199, D1 #5198 |
 | repo | `lib/repo.ritz` | open/discover a repository and own its stores | every layer above |
 | commands | `src/main.ritz`, `src/cmd_*.ritz`, `src/transport/*.ritz` | argv, wiring, exit codes; HTTP and SSH drivers | `lib/*`, grab #5167, ssh #5136 |
 
