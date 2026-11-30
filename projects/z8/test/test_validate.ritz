@@ -1,0 +1,474 @@
+# test_validate: the early errors z8 reports over its syntax tree.
+#
+# Each case names the JavaScript it models and pins the error code and the
+# node that carries it, so a check that fires on the wrong node fails here.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+import lib.ast {
+    Ast, NodeId, Node, ChildRun, BinOp, UnOp, UpdateOp, UpdateFixity, AssignOp,
+    VarKind, FunctionKind, FunctionData, ast_new
+}
+import lib.validate {
+    EarlyError, EarlyErrorKind, Strictness, MAX_ERRORS, MAX_VALIDATE_DEPTH,
+    validate
+}
+
+# An empty child run.
+[[test_helper]]
+fn empty_run(ast: @&Ast) -> ChildRun
+    let ids: Vec<NodeId> = vec_new<NodeId>()
+    ast.add_children(@ids)
+
+# A name node.
+[[test_helper]]
+fn ident(ast: @&Ast, name: StrView) -> NodeId
+    ast.add(Node.Identifier(name))
+
+# A number literal node, used where a non-reference is wanted.
+[[test_helper]]
+fn literal(ast: @&Ast, value: f64) -> NodeId
+    ast.add(Node.NumberLiteral(value))
+
+# A `Program` over `statements`.
+[[test_helper]]
+fn program_of(ast: @&Ast, statements: [NodeId]) -> NodeId
+    let run: ChildRun = ast.add_children(statements)
+    ast.add(Node.Program(run))
+
+# A `Block` over `statements`.
+[[test_helper]]
+fn block_of(ast: @&Ast, statements: [NodeId]) -> NodeId
+    let run: ChildRun = ast.add_children(statements)
+    ast.add(Node.Block(run))
+
+# An empty `Block`.
+[[test_helper]]
+fn empty_block(ast: @&Ast) -> NodeId
+    let run: ChildRun = empty_run(ast)
+    ast.add(Node.Block(run))
+
+# A `var`/`let`/`const` declaration over `declarators`.
+[[test_helper]]
+fn declaration(ast: @&Ast, kind: VarKind, declarators: [NodeId]) -> NodeId
+    let run: ChildRun = ast.add_children(declarators)
+    ast.add(Node.VariableDeclaration(kind, run))
+
+# One declarator: `target` and its optional initializer.
+[[test_helper]]
+fn declarator(ast: @&Ast, target: NodeId, init: Option<NodeId>) -> NodeId
+    ast.add(Node.VariableDeclarator(target, init))
+
+# `target op value`.
+[[test_helper]]
+fn assignment(ast: @&Ast, op: AssignOp, target: NodeId, value: NodeId) -> NodeId
+    ast.add(Node.Assignment(op, target, value))
+
+# `expression` as a statement.
+[[test_helper]]
+fn expression_statement(ast: @&Ast, expression: NodeId) -> NodeId
+    ast.add(Node.ExpressionStatement(expression))
+
+# A named function declaration.
+[[test_helper]]
+fn function_decl(ast: @&Ast, name: StrView, params: [NodeId], body: NodeId) -> NodeId
+    let run: ChildRun = ast.add_children(params)
+    let data: FunctionData = FunctionData {
+        kind: FunctionKind.Declaration,
+        name: Some(name),
+        params: run,
+        body: body
+    }
+    ast.add(Node.Function(data))
+
+# An arrow function; its body may be a block or an expression.
+[[test_helper]]
+fn arrow(ast: @&Ast, params: [NodeId], body: NodeId) -> NodeId
+    let run: ChildRun = ast.add_children(params)
+    let data: FunctionData = FunctionData {
+        kind: FunctionKind.Arrow,
+        name: None,
+        params: run,
+        body: body
+    }
+    ast.add(Node.Function(data))
+
+# Exactly one error, of `kind`, on `span`.
+[[test_helper]]
+fn expect_error(errors: @Vec<EarlyError>, kind: EarlyErrorKind, span: NodeId)
+    assert errors.len == 1, "exactly one early error"
+    let got: EarlyError = errors.get(0)
+    assert got.kind() == kind, "the error kind"
+    assert got.span().index() == span.index(), "the span names the offending slot"
+    assert got.span().generation() == span.generation(), "and its generation"
+
+# No errors at all.
+[[test_helper]]
+fn expect_clean(errors: @Vec<EarlyError>)
+    assert errors.is_empty(), "the program is valid"
+
+# `let x = 1` is good code in either mode.
+[[test]]
+fn test_valid_program_has_no_errors() -> i32
+    var ast: Ast = ast_new("let x = 1")
+    let one: NodeId = literal(@&ast, 1.0)
+    let x: NodeId = ident(@&ast, "x")
+    let decl: NodeId = declarator(@&ast, x, Some(one))
+    let stmt: NodeId = declaration(@&ast, VarKind.Let, @[decl])
+    let root: NodeId = program_of(@&ast, @[stmt])
+    let sloppy: Vec<EarlyError> = validate(@ast, root, Strictness.Sloppy)
+    expect_clean(@sloppy)
+    let strict: Vec<EarlyError> = validate(@ast, root, Strictness.Strict)
+    expect_clean(@strict)
+    0
+
+# `f() = 1` assigns to a call, not a reference.
+[[test]]
+fn test_assignment_to_a_call_is_invalid() -> i32
+    var ast: Ast = ast_new("f() = 1")
+    let callee: NodeId = ident(@&ast, "f")
+    let arg: NodeId = literal(@&ast, 0.0)
+    let args: ChildRun = ast.add_children(@[arg])
+    let call: NodeId = ast.add(Node.Call(callee, args))
+    let one: NodeId = literal(@&ast, 1.0)
+    let bad: NodeId = assignment(@&ast, AssignOp.Assign, call, one)
+    let stmt: NodeId = expression_statement(@&ast, bad)
+    let root: NodeId = program_of(@&ast, @[stmt])
+    let errors: Vec<EarlyError> = validate(@ast, root, Strictness.Sloppy)
+    expect_error(@errors, EarlyErrorKind.InvalidAssignmentTarget, call)
+    0
+
+# `1 = x` is the same error, with the literal as its span.
+[[test]]
+fn test_assignment_to_a_literal_is_invalid() -> i32
+    var ast: Ast = ast_new("1 = x")
+    let one: NodeId = literal(@&ast, 1.0)
+    let x: NodeId = ident(@&ast, "x")
+    let bad: NodeId = assignment(@&ast, AssignOp.Assign, one, x)
+    let stmt: NodeId = expression_statement(@&ast, bad)
+    let root: NodeId = program_of(@&ast, @[stmt])
+    let errors: Vec<EarlyError> = validate(@ast, root, Strictness.Sloppy)
+    expect_error(@errors, EarlyErrorKind.InvalidAssignmentTarget, one)
+    0
+
+# `obj.p = obj[k] = n = 1`: names, members and indexes are references.
+[[test]]
+fn test_names_members_and_indexes_are_assignment_targets() -> i32
+    var ast: Ast = ast_new("obj.p = obj[k] = n = 1")
+    let obj: NodeId = ident(@&ast, "obj")
+    let key: NodeId = ident(@&ast, "k")
+    let one: NodeId = literal(@&ast, 1.0)
+    let name: NodeId = ident(@&ast, "n")
+    let name_assign: NodeId = assignment(@&ast, AssignOp.Assign, name, one)
+    let index: NodeId = ast.add(Node.Index(obj, key))
+    let index_assign: NodeId = assignment(@&ast, AssignOp.Assign, index, name_assign)
+    let member: NodeId = ast.add(Node.Member(obj, "p"))
+    let member_assign: NodeId = assignment(@&ast, AssignOp.Assign, member, index_assign)
+    let stmt: NodeId = expression_statement(@&ast, member_assign)
+    let root: NodeId = program_of(@&ast, @[stmt])
+    let errors: Vec<EarlyError> = validate(@ast, root, Strictness.Strict)
+    expect_clean(@errors)
+    0
+
+# `f()++` cannot be updated.
+[[test]]
+fn test_update_requires_a_reference() -> i32
+    var ast: Ast = ast_new("f()++")
+    let callee: NodeId = ident(@&ast, "f")
+    let args: ChildRun = empty_run(@&ast)
+    let call: NodeId = ast.add(Node.Call(callee, args))
+    let bad: NodeId = ast.add(Node.Update(UpdateOp.Increment, UpdateFixity.Postfix, call))
+    let stmt: NodeId = expression_statement(@&ast, bad)
+    let root: NodeId = program_of(@&ast, @[stmt])
+    let errors: Vec<EarlyError> = validate(@ast, root, Strictness.Sloppy)
+    expect_error(@errors, EarlyErrorKind.InvalidUpdateTarget, call)
+    0
+
+# `n++` updates a reference.
+[[test]]
+fn test_update_of_a_name_is_valid() -> i32
+    var ast: Ast = ast_new("n++")
+    let target: NodeId = ident(@&ast, "n")
+    let update: NodeId = ast.add(Node.Update(UpdateOp.Increment, UpdateFixity.Postfix, target))
+    let stmt: NodeId = expression_statement(@&ast, update)
+    let root: NodeId = program_of(@&ast, @[stmt])
+    let errors: Vec<EarlyError> = validate(@ast, root, Strictness.Strict)
+    expect_clean(@errors)
+    0
+
+# A `return` at the top level is not inside a function.
+[[test]]
+fn test_return_outside_a_function_is_an_error() -> i32
+    var ast: Ast = ast_new("return 1")
+    let value: NodeId = literal(@&ast, 1.0)
+    let ret: NodeId = ast.add(Node.Return(Some(value)))
+    let root: NodeId = program_of(@&ast, @[ret])
+    let errors: Vec<EarlyError> = validate(@ast, root, Strictness.Sloppy)
+    expect_error(@errors, EarlyErrorKind.ReturnOutsideFunction, ret)
+    0
+
+# The same `return` in a function body is a normal completion.
+[[test]]
+fn test_return_inside_a_function_is_valid() -> i32
+    var ast: Ast = ast_new("function f() { return 1 }")
+    let value: NodeId = literal(@&ast, 1.0)
+    let ret: NodeId = ast.add(Node.Return(Some(value)))
+    let body: NodeId = block_of(@&ast, @[ret])
+    let no_params: Vec<NodeId> = vec_new<NodeId>()
+    let function: NodeId = function_decl(@&ast, "f", @no_params, body)
+    let root: NodeId = program_of(@&ast, @[function])
+    let errors: Vec<EarlyError> = validate(@ast, root, Strictness.Strict)
+    expect_clean(@errors)
+    0
+
+# `let x; let x;` declares one lexical name twice.
+[[test]]
+fn test_duplicate_let_in_a_scope_is_an_error() -> i32
+    var ast: Ast = ast_new("let x; let x;")
+    let first_target: NodeId = ident(@&ast, "x")
+    let first_decl: NodeId = declarator(@&ast, first_target, None)
+    let first: NodeId = declaration(@&ast, VarKind.Let, @[first_decl])
+    let second_target: NodeId = ident(@&ast, "x")
+    let second_decl: NodeId = declarator(@&ast, second_target, None)
+    let second: NodeId = declaration(@&ast, VarKind.Let, @[second_decl])
+    let root: NodeId = program_of(@&ast, @[first, second])
+    let errors: Vec<EarlyError> = validate(@ast, root, Strictness.Sloppy)
+    expect_error(@errors, EarlyErrorKind.DuplicateLexicalBinding, second_target)
+    0
+
+# `var x; var x;` is legal; `var x; let x;` is not.
+[[test]]
+fn test_var_redeclaration_is_allowed_but_let_over_var_is_not() -> i32
+    var allowed: Ast = ast_new("var x; var x;")
+    let a_target: NodeId = ident(@&allowed, "x")
+    let a_decl: NodeId = declarator(@&allowed, a_target, None)
+    let a_stmt: NodeId = declaration(@&allowed, VarKind.Var, @[a_decl])
+    let b_target: NodeId = ident(@&allowed, "x")
+    let b_decl: NodeId = declarator(@&allowed, b_target, None)
+    let b_stmt: NodeId = declaration(@&allowed, VarKind.Var, @[b_decl])
+    let allowed_root: NodeId = program_of(@&allowed, @[a_stmt, b_stmt])
+    let allowed_errors: Vec<EarlyError> = validate(@allowed, allowed_root, Strictness.Sloppy)
+    expect_clean(@allowed_errors)
+
+    var ast: Ast = ast_new("var x; let x;")
+    let var_target: NodeId = ident(@&ast, "x")
+    let var_decl: NodeId = declarator(@&ast, var_target, None)
+    let var_stmt: NodeId = declaration(@&ast, VarKind.Var, @[var_decl])
+    let let_target: NodeId = ident(@&ast, "x")
+    let let_decl: NodeId = declarator(@&ast, let_target, None)
+    let let_stmt: NodeId = declaration(@&ast, VarKind.Let, @[let_decl])
+    let root: NodeId = program_of(@&ast, @[var_stmt, let_stmt])
+    let errors: Vec<EarlyError> = validate(@ast, root, Strictness.Sloppy)
+    expect_error(@errors, EarlyErrorKind.DuplicateLexicalBinding, let_target)
+    0
+
+# A block opens a lexical scope, so an inner `let` may shadow an outer one.
+[[test]]
+fn test_a_block_scopes_its_lexical_bindings() -> i32
+    var ast: Ast = ast_new("let x; { let x; }")
+    let outer_target: NodeId = ident(@&ast, "x")
+    let outer_decl: NodeId = declarator(@&ast, outer_target, None)
+    let outer: NodeId = declaration(@&ast, VarKind.Let, @[outer_decl])
+    let inner_target: NodeId = ident(@&ast, "x")
+    let inner_decl: NodeId = declarator(@&ast, inner_target, None)
+    let inner: NodeId = declaration(@&ast, VarKind.Let, @[inner_decl])
+    let block: NodeId = block_of(@&ast, @[inner])
+    let root: NodeId = program_of(@&ast, @[outer, block])
+    let errors: Vec<EarlyError> = validate(@ast, root, Strictness.Strict)
+    expect_clean(@errors)
+    0
+
+# `const x;` has no value to bind.
+[[test]]
+fn test_const_without_an_initializer_is_an_error() -> i32
+    var ast: Ast = ast_new("const x;")
+    let target: NodeId = ident(@&ast, "x")
+    let decl: NodeId = declarator(@&ast, target, None)
+    let stmt: NodeId = declaration(@&ast, VarKind.Const, @[decl])
+    let root: NodeId = program_of(@&ast, @[stmt])
+    let errors: Vec<EarlyError> = validate(@ast, root, Strictness.Sloppy)
+    expect_error(@errors, EarlyErrorKind.MissingConstInitializer, decl)
+    0
+
+[[test]]
+fn test_const_with_an_initializer_is_valid() -> i32
+    var ast: Ast = ast_new("const x = 1")
+    let target: NodeId = ident(@&ast, "x")
+    let one: NodeId = literal(@&ast, 1.0)
+    let decl: NodeId = declarator(@&ast, target, Some(one))
+    let stmt: NodeId = declaration(@&ast, VarKind.Const, @[decl])
+    let root: NodeId = program_of(@&ast, @[stmt])
+    let errors: Vec<EarlyError> = validate(@ast, root, Strictness.Strict)
+    expect_clean(@errors)
+    0
+
+# Strict code reserves `static` (and its neighbours) as binding names; sloppy
+# code accepts them.
+[[test]]
+fn test_strict_reserved_binding() -> i32
+    var strict_ast: Ast = ast_new("let static = 1")
+    let target: NodeId = ident(@&strict_ast, "static")
+    let one: NodeId = literal(@&strict_ast, 1.0)
+    let decl: NodeId = declarator(@&strict_ast, target, Some(one))
+    let stmt: NodeId = declaration(@&strict_ast, VarKind.Let, @[decl])
+    let root: NodeId = program_of(@&strict_ast, @[stmt])
+    let strict_errors: Vec<EarlyError> = validate(@strict_ast, root, Strictness.Strict)
+    expect_error(@strict_errors, EarlyErrorKind.StrictReservedBinding, target)
+
+    var sloppy_ast: Ast = ast_new("var static = 1")
+    let sloppy_target: NodeId = ident(@&sloppy_ast, "static")
+    let sloppy_one: NodeId = literal(@&sloppy_ast, 1.0)
+    let sloppy_decl: NodeId = declarator(@&sloppy_ast, sloppy_target, Some(sloppy_one))
+    let sloppy_stmt: NodeId = declaration(@&sloppy_ast, VarKind.Var, @[sloppy_decl])
+    let sloppy_root: NodeId = program_of(@&sloppy_ast, @[sloppy_stmt])
+    let sloppy_errors: Vec<EarlyError> = validate(@sloppy_ast, sloppy_root, Strictness.Sloppy)
+    expect_clean(@sloppy_errors)
+    0
+
+# Strict code may not bind `eval` or `arguments`.
+[[test]]
+fn test_strict_eval_or_arguments_binding() -> i32
+    var ast: Ast = ast_new("let eval = 1")
+    let target: NodeId = ident(@&ast, "eval")
+    let one: NodeId = literal(@&ast, 1.0)
+    let decl: NodeId = declarator(@&ast, target, Some(one))
+    let stmt: NodeId = declaration(@&ast, VarKind.Let, @[decl])
+    let root: NodeId = program_of(@&ast, @[stmt])
+    let errors: Vec<EarlyError> = validate(@ast, root, Strictness.Strict)
+    expect_error(@errors, EarlyErrorKind.StrictEvalOrArgumentsBinding, target)
+    0
+
+# Strict code may not assign to `eval` either; sloppy code may.
+[[test]]
+fn test_strict_assignment_to_eval() -> i32
+    var ast: Ast = ast_new("eval = 1")
+    let target: NodeId = ident(@&ast, "eval")
+    let one: NodeId = literal(@&ast, 1.0)
+    let bad: NodeId = assignment(@&ast, AssignOp.Assign, target, one)
+    let stmt: NodeId = expression_statement(@&ast, bad)
+    let root: NodeId = program_of(@&ast, @[stmt])
+    let errors: Vec<EarlyError> = validate(@ast, root, Strictness.Strict)
+    expect_error(@errors, EarlyErrorKind.StrictEvalOrArgumentsAssignment, target)
+
+    var sloppy_ast: Ast = ast_new("eval = 1")
+    let sloppy_target: NodeId = ident(@&sloppy_ast, "eval")
+    let sloppy_one: NodeId = literal(@&sloppy_ast, 1.0)
+    let sloppy_bad: NodeId = assignment(@&sloppy_ast, AssignOp.Assign, sloppy_target, sloppy_one)
+    let sloppy_stmt: NodeId = expression_statement(@&sloppy_ast, sloppy_bad)
+    let sloppy_root: NodeId = program_of(@&sloppy_ast, @[sloppy_stmt])
+    let sloppy_errors: Vec<EarlyError> = validate(@sloppy_ast, sloppy_root, Strictness.Sloppy)
+    expect_clean(@sloppy_errors)
+    0
+
+# `function f(a, a)` is legal sloppy code and an error in strict code; an
+# arrow always refuses a repeated parameter.
+[[test]]
+fn test_duplicate_parameters() -> i32
+    var strict_ast: Ast = ast_new("function f(a, a) {}")
+    let a1: NodeId = ident(@&strict_ast, "a")
+    let a2: NodeId = ident(@&strict_ast, "a")
+    let strict_body: NodeId = empty_block(@&strict_ast)
+    let fn_node: NodeId = function_decl(@&strict_ast, "f", @[a1, a2], strict_body)
+    let strict_root: NodeId = program_of(@&strict_ast, @[fn_node])
+    let strict_errors: Vec<EarlyError> = validate(@strict_ast, strict_root, Strictness.Strict)
+    expect_error(@strict_errors, EarlyErrorKind.DuplicateParameter, a2)
+
+    var sloppy_ast: Ast = ast_new("function f(a, a) {}")
+    let s1: NodeId = ident(@&sloppy_ast, "a")
+    let s2: NodeId = ident(@&sloppy_ast, "a")
+    let sloppy_body: NodeId = empty_block(@&sloppy_ast)
+    let sloppy_fn: NodeId = function_decl(@&sloppy_ast, "f", @[s1, s2], sloppy_body)
+    let sloppy_root: NodeId = program_of(@&sloppy_ast, @[sloppy_fn])
+    let sloppy_errors: Vec<EarlyError> = validate(@sloppy_ast, sloppy_root, Strictness.Sloppy)
+    expect_clean(@sloppy_errors)
+
+    var arrow_ast: Ast = ast_new("(a, a) => a")
+    let x1: NodeId = ident(@&arrow_ast, "a")
+    let x2: NodeId = ident(@&arrow_ast, "a")
+    let body: NodeId = ident(@&arrow_ast, "a")
+    let arrow_fn: NodeId = arrow(@&arrow_ast, @[x1, x2], body)
+    let arrow_root: NodeId = program_of(@&arrow_ast, @[arrow_fn])
+    let arrow_errors: Vec<EarlyError> = validate(@arrow_ast, arrow_root, Strictness.Sloppy)
+    expect_error(@arrow_errors, EarlyErrorKind.DuplicateParameter, x2)
+    0
+
+# `delete x` is refused in strict code; `delete obj.p` is not.
+[[test]]
+fn test_strict_delete_of_an_unqualified_name() -> i32
+    var ast: Ast = ast_new("delete x")
+    let operand: NodeId = ident(@&ast, "x")
+    let del: NodeId = ast.add(Node.Unary(UnOp.Delete, operand))
+    let stmt: NodeId = expression_statement(@&ast, del)
+    let root: NodeId = program_of(@&ast, @[stmt])
+    let errors: Vec<EarlyError> = validate(@ast, root, Strictness.Strict)
+    expect_error(@errors, EarlyErrorKind.StrictDeleteIdentifier, operand)
+
+    var sloppy_ast: Ast = ast_new("delete x")
+    let sloppy_operand: NodeId = ident(@&sloppy_ast, "x")
+    let sloppy_del: NodeId = sloppy_ast.add(Node.Unary(UnOp.Delete, sloppy_operand))
+    let sloppy_stmt: NodeId = expression_statement(@&sloppy_ast, sloppy_del)
+    let sloppy_root: NodeId = program_of(@&sloppy_ast, @[sloppy_stmt])
+    let sloppy_errors: Vec<EarlyError> = validate(@sloppy_ast, sloppy_root, Strictness.Sloppy)
+    expect_clean(@sloppy_errors)
+
+    var member_ast: Ast = ast_new("delete obj.p")
+    let obj: NodeId = ident(@&member_ast, "obj")
+    let member: NodeId = member_ast.add(Node.Member(obj, "p"))
+    let member_del: NodeId = member_ast.add(Node.Unary(UnOp.Delete, member))
+    let member_stmt: NodeId = expression_statement(@&member_ast, member_del)
+    let member_root: NodeId = program_of(@&member_ast, @[member_stmt])
+    let member_errors: Vec<EarlyError> = validate(@&member_ast, member_root, Strictness.Strict)
+    expect_clean(@member_errors)
+    0
+
+# A parameter and the function body share one scope, so `let` over a
+# parameter is the same duplicate.
+[[test]]
+fn test_let_over_a_parameter_is_an_error() -> i32
+    var ast: Ast = ast_new("function f(a) { let a; }")
+    let param: NodeId = ident(@&ast, "a")
+    let target: NodeId = ident(@&ast, "a")
+    let decl: NodeId = declarator(@&ast, target, None)
+    let stmt: NodeId = declaration(@&ast, VarKind.Let, @[decl])
+    let body: NodeId = block_of(@&ast, @[stmt])
+    let function: NodeId = function_decl(@&ast, "f", @[param], body)
+    let root: NodeId = program_of(@&ast, @[function])
+    let errors: Vec<EarlyError> = validate(@ast, root, Strictness.Strict)
+    expect_error(@errors, EarlyErrorKind.DuplicateLexicalBinding, target)
+    0
+
+# A malformed tree deeper than the cap is rejected, not followed.
+[[test]]
+fn test_a_100_deep_tree_hits_the_depth_cap() -> i32
+    var ast: Ast = ast_new("")
+    let leaf_node: NodeId = literal(@&ast, 0.0)
+    var chain: Vec<NodeId> = vec_new<NodeId>()
+    chain.push(leaf_node)
+    var root: NodeId = leaf_node
+    for _ in 0..100
+        root = ast.add(Node.Binary(BinOp.Add, root, leaf_node))
+        chain.push(root)
+    assert ast.depth(root) == 101, "the fixture is one hundred plus one deep"
+    assert MAX_VALIDATE_DEPTH < 100, "the cap is below the fixture's depth"
+    let errors: Vec<EarlyError> = validate(@ast, root, Strictness.Sloppy)
+    let first_too_deep: i64 = 100 - (MAX_VALIDATE_DEPTH + 1)
+    expect_error(@errors, EarlyErrorKind.TooDeep, chain.get(first_too_deep))
+    0
+
+# More errors than the cap reports the cap and stops: the list stays bounded.
+[[test]]
+fn test_error_collection_stops_at_the_cap() -> i32
+    var ast: Ast = ast_new("")
+    let one: NodeId = literal(@&ast, 1.0)
+    var statements: Vec<NodeId> = vec_new<NodeId>()
+    for _ in 0..MAX_ERRORS + 5
+        let bad: NodeId = assignment(@&ast, AssignOp.Assign, one, one)
+        statements.push(expression_statement(@&ast, bad))
+    let root: NodeId = program_of(@&ast, @statements)
+    let errors: Vec<EarlyError> = validate(@ast, root, Strictness.Sloppy)
+    assert errors.len == MAX_ERRORS + 1, "the cap plus the cap error"
+    let last: EarlyError = errors.get(errors.len - 1)
+    assert last.kind() == EarlyErrorKind.TooManyErrors, "the last error is the cap"
+    0
