@@ -1,0 +1,5 @@
+f()
+f(a, b, *c, d=1, **e)
+f(x for x in y)
+obj.attr.method(1)(2)
+f(*a, *b, k=1, *c)
