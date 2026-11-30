@@ -1,0 +1,250 @@
+# test_grapheme.ritz - extended grapheme cluster boundaries (UAX #29).
+#
+# Pin each rule family by name, then check every case in the official
+# GraphemeBreakTest.txt for the pinned Unicode version. Like test_unicode,
+# the exhaustive test reads the UCD file it checks against; tests run with
+# this package's directory as cwd, so the UCD path is two levels up.
+
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_strview }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.unicode.grapheme { GraphemeIter, grapheme_class, graphemes }
+import ritzlib.unicode_tables { GraphemeClass }
+import ritzlib.utf8 { Utf8Unit, utf8_unit_at }
+
+# Append `cp`'s UTF-8 bytes to `out`. The official test file names code points.
+fn push_utf8(out: @&Vec<u8>, cp: u32)
+    if cp < 0x80
+        out.push(cp as u8)
+    else if cp < 0x800
+        out.push((0xC0 | (cp >> 6)) as u8)
+        out.push((0x80 | (cp & 0x3F)) as u8)
+    else if cp < 0x10000
+        out.push((0xE0 | (cp >> 12)) as u8)
+        out.push((0x80 | ((cp >> 6) & 0x3F)) as u8)
+        out.push((0x80 | (cp & 0x3F)) as u8)
+    else
+        out.push((0xF0 | (cp >> 18)) as u8)
+        out.push((0x80 | ((cp >> 12) & 0x3F)) as u8)
+        out.push((0x80 | ((cp >> 6) & 0x3F)) as u8)
+        out.push((0x80 | (cp & 0x3F)) as u8)
+
+# The number of code points in `s`.
+fn cp_count(s: StrView) -> i64
+    let bytes: [u8] = span_from_strview(s)
+    var at: i64 = 0
+    var n: i64 = 0
+    while at < bytes.len
+        let unit: Utf8Unit = utf8_unit_at(bytes, at)
+        at += unit.len
+        n += 1
+    n
+
+# The clusters of `text`.
+fn count_clusters(text: StrView) -> i64
+    var it: GraphemeIter = graphemes(text)
+    var n: i64 = 0
+    loop
+        match it.next()
+            Some(_) =>
+                n += 1
+            None => break
+    n
+
+# The first cluster of `text`, or the empty view.
+fn first_cluster(text: StrView) -> StrView
+    var it: GraphemeIter = graphemes(text)
+    match it.next()
+        Some(cluster) => cluster
+        None => ""
+
+fn hex_digit(c: u8) -> Option<u32>
+    if c >= '0' and c <= '9'
+        return Some((c - '0') as u32)
+    if c >= 'a' and c <= 'f'
+        return Some((c - 'a' + 10) as u32)
+    if c >= 'A' and c <= 'F'
+        return Some((c - 'A' + 10) as u32)
+    None
+
+fn parse_hex(text: StrView) -> Option<u32>
+    if text.len == 0
+        return None
+    var value: u32 = 0
+    for c in text
+        let digit: u32 = hex_digit(c)?
+        value = value * 16 + digit
+    Some(value)
+
+# The line up to its first `#`, trimmed.
+fn content(raw: StrView) -> StrView
+    let hash: i64 = raw.find_byte('#')
+    let body: StrView = if hash >= raw.len then raw else raw.take(hash)
+    body.trim()
+
+# Whitespace-separated tokens: the symbols and code points of one test line.
+struct Tokens
+    text: StrView
+    at: i64
+
+impl Tokens
+    fn new(text: StrView) -> Tokens
+        Tokens { text: text, at: 0 }
+
+    fn next(self: @&Tokens) -> Option<StrView>
+        let rest: StrView = self.text.skip(self.at)
+        var i: i64 = 0
+        while i < rest.len and (rest.get(i) == ' ' or rest.get(i) == '\t')
+            i += 1
+        if i >= rest.len
+            self.at = self.text.len
+            return None
+        let start: i64 = i
+        while i < rest.len
+            let c: u8 = rest.get(i)
+            if c == ' ' or c == '\t'
+                break
+            i += 1
+        self.at = self.at + i
+        Some(rest.slice(start, i))
+
+# Check one GraphemeBreakTest line: encode its code points, walk the clusters
+# and compare each boundary with the ÷ and × the line marks. False, after
+# reporting the line and boundary, on a mismatch.
+fn check_case(line: StrView, line_no: i64) -> bool
+    var cps: Vec<u32> = vec_new<u32>()
+    var expected: Vec<bool> = vec_new<bool>()
+    var tokens: Tokens = Tokens.new(line)
+    var want_cp: bool = false
+    loop
+        match tokens.next()
+            Some(token) =>
+                if want_cp
+                    match parse_hex(token)
+                        Some(cp) => cps.push(cp)
+                        None => return false
+                    want_cp = false
+                else
+                    if cps.len > 0
+                        expected.push(token.eq("÷"))
+                    want_cp = true
+            None => break
+    if cps.len == 0 or expected.len != cps.len
+        return false
+
+    var bytes: Vec<u8> = vec_new<u8>()
+    var j: i64 = 0
+    while j < cps.len
+        push_utf8(@&bytes, cps.get(j))
+        j += 1
+    let text: StrView = bytes.as_view()
+
+    var actual: Vec<bool> = vec_new<bool>()
+    var i: i64 = 0
+    while i < cps.len - 1
+        actual.push(false)
+        i += 1
+    var it: GraphemeIter = graphemes(text)
+    var seen: i64 = 0
+    loop
+        match it.next()
+            Some(cluster) =>
+                seen += cp_count(cluster)
+                if seen < cps.len
+                    actual.set(seen - 1, true)
+            None => break
+
+    i = 0
+    while i < cps.len - 1
+        if actual.get(i) != expected.get(i)
+            print("GraphemeBreakTest line {line_no}: boundary {i} differs\n")
+            return false
+        i += 1
+    true
+
+[[test]]
+fn test_grapheme_class_reads_the_break_property() -> i32
+    assert grapheme_class(0x0D) == GraphemeClass.CR, "carriage return"
+    assert grapheme_class(0x0A) == GraphemeClass.LF, "line feed"
+    assert grapheme_class(0x0301) == GraphemeClass.Extend, "combining acute"
+    assert grapheme_class(0x200D) == GraphemeClass.ZWJ, "zero width joiner"
+    assert grapheme_class(0x1F1E6) == GraphemeClass.Regional_Indicator, "a regional indicator"
+    assert grapheme_class(0x41) == GraphemeClass.Other, "A is Other"
+    0
+
+[[test]]
+fn test_each_ascii_letter_is_its_own_cluster() -> i32
+    assert count_clusters("abc") == 3, "one cluster per ASCII letter"
+    assert count_clusters("") == 0, "no clusters in empty text"
+    assert first_cluster("abc").eq("a"), "the first cluster is a"
+    0
+
+[[test]]
+fn test_combining_mark_joins_its_base() -> i32
+    assert count_clusters("á") == 1, "a plus U+0301 is one cluster"
+    assert count_clusters("áb") == 2, "the next base starts a cluster"
+    0
+
+[[test]]
+fn test_crlf_is_one_cluster_but_cr_alone_breaks() -> i32
+    assert count_clusters("\r\n") == 1, "GB3: CR x LF"
+    assert count_clusters("\r\n\r\n") == 2, "two CRLF pairs"
+    assert count_clusters("a\nb") == 3, "GB4/GB5: a control breaks on both sides"
+    0
+
+[[test]]
+fn test_emoji_zwj_sequence_is_one_cluster() -> i32
+    assert count_clusters("👨‍👩‍👧‍👦") == 1, "GB11: the family ZWJ sequence"
+    assert count_clusters("👨‍👩") == 1, "two joined pictographs"
+    assert count_clusters("👨👩") == 2, "two pictographs with no ZWJ"
+    0
+
+[[test]]
+fn test_regional_indicator_pairs_flag() -> i32
+    assert count_clusters("🇺🇸") == 1, "GB12: one flag is a pair of RIs"
+    assert count_clusters("🇺🇸🇬") == 2, "GB13: the third RI starts a cluster"
+    assert count_clusters("🇺🇸🇬🇧") == 2, "four RIs are two flags"
+    0
+
+[[test]]
+fn test_hangul_jamo_sequence_is_one_cluster() -> i32
+    assert count_clusters("각") == 1, "GB6..GB8: L V T is one cluster"
+    assert count_clusters("가") == 1, "L V is one cluster"
+    0
+
+[[test]]
+fn test_indic_conjunct_is_one_cluster() -> i32
+    assert count_clusters("क्ष") == 1, "GB9c: ka + virama + ssa"
+    0
+
+[[test]]
+fn test_prepend_and_spacing_mark_join() -> i32
+    assert count_clusters("؀1") == 1, "GB9b: Prepend joins the next character"
+    assert count_clusters("कः") == 1, "GB9a: SpacingMark joins its base"
+    0
+
+[[test]]
+fn test_grapheme_break_test_file_matches_every_case() -> i32
+    let text: String = match read_file("../../ucd/16.0.0/GraphemeBreakTest.txt")
+        Ok(t) => t
+        Err(_) => return 1
+    let src: StrView = text.as_view()
+    var at: i64 = 0
+    var line_no: i64 = 0
+    var checked: i64 = 0
+    while at < src.len
+        let rest: StrView = src.skip(at)
+        let nl: i64 = rest.find_byte('\n')
+        let raw: StrView = if nl >= rest.len then rest else rest.take(nl)
+        at = if nl >= rest.len then src.len else at + nl + 1
+        line_no += 1
+        let line: StrView = content(raw)
+        if line.len > 0
+            if not check_case(line, line_no)
+                return 1
+            checked += 1
+    assert checked >= 1000, "every data line in GraphemeBreakTest.txt is checked"
+    0

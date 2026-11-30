@@ -5,7 +5,8 @@
 # module is the source of truth for ritzlib.unicode, and the regen check fails
 # when the committed copy drifts from a fresh run.
 
-import ucd { CATEGORY_NAMES, FullMap, GenError, NO_DECIMAL, Range, UcdEntry, decomp_none }
+import ucd { CATEGORY_NAMES, FullMap, GCB_NAMES, GenError, NO_DECIMAL, PropertyRange,
+             Range, UcdEntry, decomp_none, gcb_index }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.string { String, string_from_hex, string_new }
 import ritzlib.strview { StrView }
@@ -53,6 +54,12 @@ pub struct Decompositions
     entries: Vec<DecompEntry>
     points: Vec<u32>
 
+# A Grapheme_Cluster_Break run; `cls` indexes GCB_NAMES.
+pub struct GcbRange
+    start: u32
+    end: u32
+    cls: u8
+
 # Everything the exporter writes, gathered after parsing.
 pub struct Tables
     version: StrView
@@ -79,6 +86,13 @@ pub struct Tables
     nfkc_maybe: Vec<Range>
     nfkd_no: Vec<Range>
     nfkd_maybe: Vec<Range>
+    gcb: Vec<GcbRange>
+    ext_pict: Vec<Range>
+    incb_consonant: Vec<Range>
+    incb_extend: Vec<Range>
+    incb_linker: Vec<Range>
+    eaw_wide: Vec<Range>
+    eaw_ambiguous: Vec<Range>
 
 # General_Category runs, merging adjacent records of the same category.
 pub fn build_gc(entries: [UcdEntry]) -> Vec<GcRange>
@@ -243,6 +257,60 @@ pub fn merge_props(ranges: [Range]) -> Vec<Range>
             out.push(Range { start: r.start, end: r.end })
     out
 
+# True when `value` is one of `names`.
+fn name_in(names: [StrView], value: StrView) -> bool
+    for n in names
+        if n.eq(value)
+            return true
+    false
+
+# Grapheme_Cluster_Break runs, sorted by start and merging touching runs of
+# one class. GraphemeBreakProperty.txt groups its lines by class rather than
+# by code point, so the runtime's binary search needs this sort.
+pub fn build_gcb(pairs: [PropertyRange]) -> Vec<GcbRange>
+    var sorted: Vec<GcbRange> = vec_new<GcbRange>()
+    for p in pairs
+        match gcb_index(p.value)
+            Some(cls) =>
+                sorted.push(GcbRange { start: p.range.start, end: p.range.end, cls: cls })
+            None => pass
+    var i: i64 = 1
+    while i < sorted.len
+        let item: GcbRange = sorted[i]
+        var j: i64 = i
+        while j > 0 and sorted[j - 1].start > item.start
+            sorted[j] = sorted[j - 1]
+            j -= 1
+        sorted[j] = item
+        i += 1
+    var out: Vec<GcbRange> = vec_new<GcbRange>()
+    for r in sorted
+        var merged: bool = false
+        if out.len > 0
+            let last: GcbRange = out[out.len - 1]
+            if last.end + 1 == r.start and last.cls == r.cls
+                out[out.len - 1].end = r.end
+                merged = true
+        if not merged
+            out.push(r)
+    out
+
+# Merged runs whose value is one of `names`, in ascending file order. The
+# East_Asian_Width property names its value in a two-field file, so this
+# picks out the W and F runs (wide) or the A runs (ambiguous).
+pub fn merge_selected(pairs: [PropertyRange], names: [StrView]) -> Vec<Range>
+    var out: Vec<Range> = vec_new<Range>()
+    for p in pairs
+        if name_in(names, p.value)
+            var merged: bool = false
+            if out.len > 0
+                if out[out.len - 1].end + 1 == p.range.start
+                    out[out.len - 1].end = p.range.end
+                    merged = true
+            if not merged
+                out.push(Range { start: p.range.start, end: p.range.end })
+    out
+
 fn push_hex(out: @&String, value: u32)
     out.push_str(string_from_hex(value as u64).as_view())
 
@@ -364,10 +432,21 @@ fn emit_compositions(out: @&String, entries: [ComposeEntry])
         out.push_str(" },\n")
     out.push_str("]\n\n")
 
+fn emit_gcb(out: @&String, ranges: [GcbRange])
+    emit_begin(out, "GCB_RANGES", ranges.len, "GcbRange")
+    for r in ranges
+        out.push_str("    GcbRange { start: ")
+        push_hex(out, r.start)
+        out.push_str(", end: ")
+        push_hex(out, r.end)
+        out.push_str(", cls: ")
+        out.push_str(GCB_NAMES[r.cls as i64])
+        out.push_str(" },\n")
+    out.push_str("]\n\n")
+
 impl Tables
     # The whole of unicode_tables.ritz. The header names the pinned version
-    # and the licence, and says the file is generated: the U2 normalization
-    # tables will be emitted here too, from the same UCD files.
+    # and the licence, and says the file is generated from the same UCD files.
     pub fn emit(self: @Tables) -> String
         var out: String = string_new()
         out.push_str("# ritzlib/unicode_tables.ritz - generated Unicode properties from UCD ")
@@ -378,7 +457,8 @@ impl Tables
         out.push_str("# Files: ucd/")
         out.push_str(self.version)
         out.push_str("/UnicodeData.txt, DerivedCoreProperties.txt, PropList.txt,\n")
-        out.push_str("#        SpecialCasing.txt, CaseFolding.txt and\n")
+        out.push_str("#        SpecialCasing.txt, CaseFolding.txt, GraphemeBreakProperty.txt,\n")
+        out.push_str("#        emoji-data.txt, EastAsianWidth.txt and\n")
         out.push_str("#        DerivedNormalizationProps.txt, under the\n")
         out.push_str("#        Unicode License v3 (ucd/")
         out.push_str(self.version)
@@ -425,6 +505,27 @@ impl Tables
         out.push_str("    first: u32\n")
         out.push_str("    second: u32\n")
         out.push_str("    composite: u32\n\n")
+        out.push_str("# The Grapheme_Cluster_Break class of a code point (UAX #29).\n")
+        out.push_str("pub enum GraphemeClass: u8\n")
+        out.push_str("    Other\n")
+        out.push_str("    CR\n")
+        out.push_str("    LF\n")
+        out.push_str("    Control\n")
+        out.push_str("    Extend\n")
+        out.push_str("    ZWJ\n")
+        out.push_str("    Regional_Indicator\n")
+        out.push_str("    Prepend\n")
+        out.push_str("    SpacingMark\n")
+        out.push_str("    L\n")
+        out.push_str("    V\n")
+        out.push_str("    T\n")
+        out.push_str("    LV\n")
+        out.push_str("    LVT\n\n")
+        out.push_str("# A Grapheme_Cluster_Break run; `cls` is its class.\n")
+        out.push_str("pub struct GcbRange\n")
+        out.push_str("    start: u32\n")
+        out.push_str("    end: u32\n")
+        out.push_str("    cls: GraphemeClass\n\n")
 
         emit_gc(@&out, @self.gc)
         emit_cases(@&out, @self.cases)
@@ -449,6 +550,13 @@ impl Tables
         emit_ranges(@&out, "NFKC_MAYBE", @self.nfkc_maybe)
         emit_ranges(@&out, "NFKD_NO", @self.nfkd_no)
         emit_ranges(@&out, "NFKD_MAYBE", @self.nfkd_maybe)
+        emit_gcb(@&out, @self.gcb)
+        emit_ranges(@&out, "EXTENDED_PICTOGRAPHIC", @self.ext_pict)
+        emit_ranges(@&out, "INCB_CONSONANT", @self.incb_consonant)
+        emit_ranges(@&out, "INCB_EXTEND", @self.incb_extend)
+        emit_ranges(@&out, "INCB_LINKER", @self.incb_linker)
+        emit_ranges(@&out, "EAW_WIDE", @self.eaw_wide)
+        emit_ranges(@&out, "EAW_AMBIGUOUS", @self.eaw_ambiguous)
         out
 
 fn test_entry(start: u32, end: u32, category: u8, upper: u32, lower: u32) -> UcdEntry
@@ -590,10 +698,43 @@ fn test_emit_writes_a_counted_array() -> i32
         nfc_no: vec_new<Range>(), nfc_maybe: vec_new<Range>(),
         nfd_no: vec_new<Range>(), nfd_maybe: vec_new<Range>(),
         nfkc_no: vec_new<Range>(), nfkc_maybe: vec_new<Range>(),
-        nfkd_no: vec_new<Range>(), nfkd_maybe: vec_new<Range>()
+        nfkd_no: vec_new<Range>(), nfkd_maybe: vec_new<Range>(),
+        gcb: vec_new<GcbRange>(), ext_pict: vec_new<Range>(),
+        incb_consonant: vec_new<Range>(), incb_extend: vec_new<Range>(),
+        incb_linker: vec_new<Range>(), eaw_wide: vec_new<Range>(),
+        eaw_ambiguous: vec_new<Range>()
     }
     t.gc.push(GcRange { start: 0x41, end: 0x5A, cat: 0 })
     let text: String = t.emit()
+    assert text.contains("GCB_RANGES: [0]GcbRange"), "the grapheme table is emitted"
+    assert text.contains("Regional_Indicator"), "the class is its variant name"
+    assert text.contains("EAW_AMBIGUOUS: [0]Range"), "the width table is emitted"
     assert text.contains("GC_RANGES: [1]GcRange"), "the count is in the type"
     assert text.contains("cat: Lu"), "the category is its variant name"
+    0
+
+[[test]]
+fn test_build_gcb_sorts_by_code_point_and_merges_touching_runs() -> i32
+    var pairs: Vec<PropertyRange> = vec_new<PropertyRange>()
+    pairs.push(PropertyRange { range: Range { start: 0x1F1E6, end: 0x1F1FF },
+                                value: "Regional_Indicator" })
+    pairs.push(PropertyRange { range: Range { start: 0x300, end: 0x301 }, value: "Extend" })
+    pairs.push(PropertyRange { range: Range { start: 0x302, end: 0x302 }, value: "Extend" })
+    let runs: Vec<GcbRange> = build_gcb(@pairs)
+    assert runs.len == 2, "the two Extend runs touch; the RIs are a second run"
+    assert runs[0].start == 0x300 and runs[0].end == 0x302, "sorted, then merged Extend run"
+    assert GCB_NAMES[runs[0].cls as i64].eq("Extend"), "the class is kept"
+    assert GCB_NAMES[runs[1].cls as i64].eq("Regional_Indicator"), "the RI class"
+    0
+
+[[test]]
+fn test_merge_selected_takes_named_values_in_order() -> i32
+    var pairs: Vec<PropertyRange> = vec_new<PropertyRange>()
+    pairs.push(PropertyRange { range: Range { start: 0x41, end: 0x41 }, value: "Na" })
+    pairs.push(PropertyRange { range: Range { start: 0x1100, end: 0x115F }, value: "W" })
+    pairs.push(PropertyRange { range: Range { start: 0xFF01, end: 0xFF60 }, value: "F" })
+    let names: [2]StrView = ["W", "F"]
+    let wide: Vec<Range> = merge_selected(@pairs, @names)
+    assert wide.len == 2, "the Na run is skipped"
+    assert wide[0].start == 0x1100 and wide[1].start == 0xFF01, "file order is kept"
     0
