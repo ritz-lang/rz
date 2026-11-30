@@ -100,7 +100,8 @@ def _lines(out: bytes) -> list[str]:
 
 def _listing(lines: list[str]) -> list[str]:
     # Non-empty lines only. No kernel line is filtered: a command's output
-    # must be its own (the kernel's mmap success log was dropped for this).
+    # must be its own (the kernel's mmap/munmap success logs were dropped
+    # for this).
     return [line for line in lines if line]
 
 
@@ -215,8 +216,9 @@ SESSION = [
     ("cd /test/rz-workspace", "enters the staged rz fixture workspace",
      lambda ls: not any(line.startswith("cd:") for line in ls)),
     ("rz list", "the Harland rz lists the fixture's two projects",
-     lambda ls: "alpha" in ls and "beta" in ls
-     and "2 projects found" in ls),
+     lambda ls: "Projects (2):" in ls
+     and any(line.startswith("alpha") for line in ls)
+     and any(line.startswith("beta") for line in ls)),
     ("rz build", "build is not available on Harland yet",
      lambda ls: _only("rz: 'build' is not available on Harland yet (#5110)")(ls)),
     ("echo $?", "the not-available build exits 2",

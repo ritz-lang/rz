@@ -204,7 +204,8 @@ REPLIES = {
     # boot script; the cd into it needs no reply (an error would be `cd:`).
     "rz --version": "rz 0.1.0\n",
     "rz --help": "Usage:\n",
-    "rz list": "alpha\nbeta\n2 projects found\n",
+    "rz list": "Workspace: harland-fixture 0.1.0\nProjects (2):\n\n"
+               "alpha                0.1.0\nbeta                 0.1.0\n",
     "rz build": "rz: 'build' is not available on Harland yet (#5110)\n",
 }
 # tty_session()'s commands (#4254), kept apart so the wrong-answer cases above

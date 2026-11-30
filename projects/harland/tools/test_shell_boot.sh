@@ -22,8 +22,8 @@
 #     rz --version     -> rz 0.1.0 (AGAST #5126)
 #     rz --help        -> the usage text
 #     cd /test/rz-workspace; rz list
-#                      -> the fixture workspace staged there: alpha, beta,
-#                         "2 projects found"
+#                      -> the fixture workspace staged there: "Projects (2):",
+#                         then alpha and beta (rz0's table layout)
 #     rz build         -> "rz: 'build' is not available on Harland yet
 #                         (#5110)" and exit 2 (echo $? -> 2)
 #     exit             -> Goodbye!, "[init] Shell exited", "[exit] init
