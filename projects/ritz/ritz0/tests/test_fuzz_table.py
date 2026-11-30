@@ -104,3 +104,60 @@ def test_a_fuzz_compile_without_the_flag_emits_no_table(tmp_path):
     proc, ll = _compile(tmp_path, FUZZ_SOURCE, "t")
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "__ritz_fuzz_table" not in ll.read_text()
+
+
+BRANCH_SOURCE = """\
+[[fuzz]]
+fn fuzz_branch(input: [u8]) -> i32
+    if input.len > 3
+        return 1
+    if input.len == 0
+        return 2
+    0
+"""
+
+DEPENDENCY_SOURCE = """\
+fn classify(n: i32) -> i32
+    if n > 0
+        return 1
+    0
+
+fn main() -> i32
+    classify(0)
+"""
+
+
+def test_fuzz_mode_instruments_every_block_with_an_edge_counter(tmp_path):
+    proc, ll = _compile(tmp_path, BRANCH_SOURCE, "t", "--fuzz-table")
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0, out
+    ir = ll.read_text()
+    assert "__ritz_edges_cells" in ir, "the shared counter slots"
+    assert "__ritz_edges_prev" in ir, "the previous block, for edge hashing"
+    assert "__ritz_edges_install" in ir, "the driver installs the mapping"
+    assert "__ritz_edges_enabled" in ir, "only the forked child counts"
+    assert "__ritz_edges_child_begin" in ir
+    assert "__ritz_edge_base" in ir and "__ritz_edges_scratch" in ir, "a disabled probe counts into private scratch"
+    # One increment at each basic block: the entry, both if arms and the
+    # fall-through, at least.
+    assert ir.count("add i64") >= 4, ir
+    assert "__ritz_edge_slot" in ir, "each edge names its counter"
+
+
+def test_edge_counters_are_off_outside_fuzz_mode(tmp_path):
+    proc, ll = _compile(tmp_path, BRANCH_SOURCE, "t")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "__ritz_edges" not in ll.read_text()
+
+
+def test_fuzz_counters_instrument_a_dependency_without_a_table(tmp_path):
+    proc, ll = _compile(tmp_path, DEPENDENCY_SOURCE, "t",
+                        "--fuzz-counters", "--no-runtime")
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0, out
+    ir = ll.read_text()
+    assert "__ritz_edges_cells" in ir, "a dependency joins the counter table"
+    assert "__ritz_fuzz_table" not in ir, "only the root emits a table"
+    assert "@_start" not in ir, "a dependency has no entry point"
+    # The global slots belong to the fuzz-mode root.
+    assert "__ritz_edges_install" not in ir

@@ -1,0 +1,90 @@
+# ritzunit/src/fuzz_coverage.ritz - the edge table a coverage-guided
+# campaign reads.
+#
+# A fuzz binary compiled from `--fuzz-table` root + `--fuzz-counters`
+# dependencies counts every basic-block edge into a fixed table. The driver
+# maps that table shared before it forks, so a child's increments survive
+# into the parent once it has waited. Before each execution the parent zeroes
+# the table; afterwards `record` folds the cells into the campaign's seen set
+# and says how many edges are new.
+#
+# The table is read as a bitmap: which cells a run touched, not how often.
+# An index is a hash of the edge, so two edges may share a cell; that is the
+# usual collision a coverage map accepts, and it errs towards keeping an
+# input, never towards missing one.
+#
+# The mappings are never unmapped: instrumented code runs until the driver
+# returns into `_start`, so an early munmap would leave its next increment
+# in a hole. The process exit releases them.
+
+import ritzlib.bitset { BitSet }
+import ritzlib.errno { Errno }
+import ritzlib.mapping { mmap_anon_shared }
+import ritzlib.span { Span }
+
+# Must match the compiler's table (ritz0 emitter_llvmlite EDGE_TABLE_SIZE and
+# ritz1's emitter; LANGUAGE_SPEC §17.1).
+pub const EDGE_TABLE_SIZE: i64 = 1 << 16
+const EDGE_CELL_BYTES: i64 = 8
+
+# The fuzz-mode root defines this: store the two shared slots and return the
+# table's length, so a driver and compiler that disagree fail loudly; the
+# reset zeroes the previous-block slot, which is private to this process and
+# so must not be shared (the driver's own instrumented code runs beside a
+# forked child).
+extern fn __ritz_edges_install(cells: *u64) -> i64
+extern fn __ritz_edges_reset()
+extern fn __ritz_edges_child_begin()
+
+# Start counting in the forked child, just before it runs the target. The
+# driver passes this to `Isolator.run_with`; the parent stays disabled.
+pub fn child_begin()
+    __ritz_edges_child_begin()
+
+# Why a campaign cannot read coverage: the mapping failed, or the binary was
+# built with a table the driver does not understand.
+pub enum CoverageError
+    Map(Errno)
+    TableSize(i64)
+
+# One campaign's coverage: the shared cells and the parent's record of what
+# it has already seen.
+pub struct Coverage
+    cells: Span<u8>
+    seen: BitSet
+    seen_edges: i64
+
+impl Coverage
+    # Map and install a fresh table; zeroed, so no edge is seen yet.
+    pub fn new() -> Result<Coverage, CoverageError>
+        let cells: Span<u8> = match mmap_anon_shared(EDGE_TABLE_SIZE * EDGE_CELL_BYTES)
+            Ok(m) => m
+            Err(e) => return Err(CoverageError.Map(e))
+        let size: i64 = __ritz_edges_install(cells.ptr as *u64)
+        if size != EDGE_TABLE_SIZE
+            return Err(CoverageError.TableSize(size))
+        let seen: BitSet = BitSet.with_len(EDGE_TABLE_SIZE)
+        Ok(Coverage { cells: cells, seen: seen, seen_edges: 0 })
+
+    # Zero the table and the previous-block slot before one execution.
+    pub fn reset(self: @Coverage)
+        let cells: *u64 = self.cells.ptr as *u64
+        for i in 0..EDGE_TABLE_SIZE
+            *(cells + i) = 0
+        __ritz_edges_reset()
+
+    # Fold the cells just touched into the seen set; the number of edges
+    # this execution reached for the first time.
+    pub fn record(self: @&Coverage) -> i64
+        let cells: *u64 = self.cells.ptr as *u64
+        var fresh: i64 = 0
+        for i in 0..EDGE_TABLE_SIZE
+            if *(cells + i) != 0 and not self.seen.contains(i)
+                self.seen.insert(i)
+                self.seen_edges = self.seen_edges + 1
+                fresh = fresh + 1
+        fresh
+
+    # Distinct edges the campaign has reached so far.
+    pub fn edge_count(self: @Coverage) -> i64
+        self.seen_edges

@@ -2,8 +2,10 @@
 #
 # A fuzz binary is a `[[fuzz]]` target file compiled in fuzz mode (ritz0
 # --fuzz-table), linked with this driver as its `main`. The compiler emits
-# the target table; this module runs each target over a deterministic,
-# seeded mutation campaign, in a forked child per execution.
+# the target table and counts each basic-block edge; this module runs each
+# target over a deterministic, seeded mutation campaign, in a forked child
+# per execution. An input that reaches a new edge is kept in the corpus, so
+# later mutations build on it.
 #
 # A child that exits non-zero, dies by a signal, or outlives its deadline is
 # a finding: it is written to the crashes directory and delta-minimised with
@@ -18,6 +20,7 @@ import ritzlib.io
 import ritzlib.option { Option }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.cmp { Ordering }
 import ritzlib.string { String, string_from_hex }
 import ritzlib.strview { StrView }
 import ritzlib.errno { Errno }
@@ -26,6 +29,7 @@ import ritzlib.time { now_unix_ms }
 import ritzunit.fuzz_isolation { Outcome, Isolator, isolator_new }
 import ritzunit.fuzz_mutate { Rng, rng_new, dict_line_decode, minimise,
                               Probe, MAX_INPUT }
+import ritzunit.fuzz_coverage { Coverage, CoverageError, child_begin }
 import ritzunit.fuzz_options { FuzzOptions, ParseResult, parse_args, EXIT_USAGE }
 
 # ============================================================================
@@ -50,10 +54,6 @@ pub struct FuzzEntry
 # bounded whatever the inputs look like.
 const MAX_POOL: i64 = 4096
 const MAX_POOL_BYTES: i64 = 16 * 1024 * 1024
-
-# One mutation in this many is kept in the pool. Coverage-guided fuzzing is
-# out of scope: it needs edge counters in the compiler.
-const KEEP_ONE_IN: i64 = 8
 
 const EXIT_OK: i32 = 0
 const EXIT_FINDING: i32 = 1
@@ -91,15 +91,19 @@ fn append_input_file(path: StrView, pool: @&Vec<Vec<u8>>) -> bool
         Some(bytes) => pool.push(bytes)
         None => false
 
-# Every regular file in `dir` as an input. A missing directory is an empty
-# corpus; None means a file or the directory itself could not be read.
+# Every regular file in `dir` as an input, sorted by name. A missing
+# directory is an empty corpus; None means a file or the directory itself
+# could not be read. `list_dir` gives kernel order, which differs between
+# hosts and directory histories; a campaign replays from its seed only if
+# the same seed inputs are in the same order.
 fn load_corpus(dir: StrView) -> Option<Vec<Vec<u8>>>
     var pool: Vec<Vec<u8>> = vec_new<Vec<u8>>()
     match list_dir(dir)
         Ok(names) =>
-            for i in 0..names.len()
-                let name: @String = @names[i]
-                let path: String = path_join(dir, name.as_view())
+            let ordered: Vec<StrView> = sorted_views(@names)
+            for i in 0..ordered.len()
+                let name: StrView = ordered.get(i)
+                let path: String = path_join(dir, name)
                 if not append_input_file(path.as_view(), @&pool)
                     return None
             Some(pool)
@@ -107,6 +111,24 @@ fn load_corpus(dir: StrView) -> Option<Vec<Vec<u8>>>
             match e
                 NoEnt => Some(pool)
                 _ => list_failed(dir, e)
+
+# The directory's names as views, sorted lexicographically. The views borrow
+# `names`, which outlives the campaign's use of them.
+fn sorted_views(names: @Vec<String>) -> Vec<StrView>
+    var views: Vec<StrView> = vec_new<StrView>()
+    for i in 0..names.len()
+        let name: @String = @names[i]
+        views.push(name.as_view())
+    var i: i64 = 1
+    while i < views.len()
+        let key: StrView = views.get(i)
+        var j: i64 = i - 1
+        while j >= 0 and views.get(j).cmp(key).is_gt()
+            views.set(j + 1, views.get(j))
+            j = j - 1
+        views.set(j + 1, key)
+        i = i + 1
+    views
 
 # Report a corpus directory that exists but cannot be listed, and fail the
 # campaign: an empty corpus would silently fuzz nothing.
@@ -143,8 +165,8 @@ fn load_dictionary(path: StrView, dict: @&Vec<Vec<u8>>)
 # ============================================================================
 
 # FNV-1a: a stable name for an input's contents. Two equal inputs share a
-# name, so a replay finding overwrites its crash file instead of piling up
-# duplicates.
+# name, so a replay finding overwrites its crash file and a re-found corpus
+# entry overwrites itself instead of piling up duplicates.
 fn fnv1a(bytes: Span<u8>) -> u64
     var h: u64 = 0xcbf29ce484222325
     for i in 0..bytes.len
@@ -152,7 +174,7 @@ fn fnv1a(bytes: Span<u8>) -> u64
         h = h *% 0x100000001b3
     h
 
-fn finding_name(bytes: Span<u8>) -> String
+fn content_name(bytes: Span<u8>) -> String
     var name: String = string_from_hex(fnv1a(bytes))
     name.push_str(".bin")
     name
@@ -169,7 +191,7 @@ fn ensure_dir(path: StrView)
                     eprints("\n")
 
 fn save_finding(dir: StrView, bytes: @Vec<u8>) -> Option<String>
-    let name: String = finding_name(span_from_vec(bytes))
+    let name: String = content_name(span_from_vec(bytes))
     let path: String = path_join(dir, name.as_view())
     match write_file(path.as_view(), bytes.as_view())
         Ok(_) => Some(path)
@@ -178,6 +200,19 @@ fn save_finding(dir: StrView, bytes: @Vec<u8>) -> Option<String>
             eprints(dir)
             eprints("\n")
             None
+
+# Persist an input that reached a new edge, so the next campaign and
+# `./rz test`'s replay start from it. A failed write only costs that
+# admission: the input is still in this campaign's pool.
+fn save_corpus_input(dir: StrView, bytes: @Vec<u8>)
+    let name: String = content_name(span_from_vec(bytes))
+    let path: String = path_join(dir, name.as_view())
+    match write_file(path.as_view(), bytes.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            eprints("fuzz: cannot keep a new-coverage input in ")
+            eprints(dir)
+            eprints("\n")
 
 # ============================================================================
 # Minimisation: a Probe that runs the target in isolation again
@@ -233,7 +268,7 @@ fn report_and_save(name: StrView, opts: @FuzzOptions, bytes: @Vec<u8>,
         None => report_finding(name, outcome, bytes, None)
 
 # Run `runs` mutations of one target; EXIT_OK, or EXIT_FINDING when the
-# corpus itself could not be loaded.
+# corpus could not be loaded or coverage could not be mapped.
 fn campaign(entry: @FuzzEntry, opts: @FuzzOptions, iso: @Isolator,
             seed: i64, runs: i64) -> i32
     var dict: Vec<Vec<u8>> = vec_new<Vec<u8>>()
@@ -255,8 +290,26 @@ fn campaign(entry: @FuzzEntry, opts: @FuzzOptions, iso: @Isolator,
     match opts.crashes
         Some(dir) => ensure_dir(dir)
         None => pass
+    match opts.corpus
+        Some(dir) => ensure_dir(dir)
+        None => pass
     if not opts.quiet
         print("fuzz: {entry.name}: seed {seed}, {runs} execution(s)\n")
+
+    var cov: Coverage = match Coverage.new()
+        Ok(c) => c
+        Err(e) =>
+            eprints("fuzz: ")
+            eprints(entry.name)
+            eprints(": ")
+            match e
+                CoverageError.Map(_) =>
+                    eprints("cannot map the edge table\n")
+                CoverageError.TableSize(n) =>
+                    eprints("edge table size ")
+                    eprint_int(n)
+                    eprints(" differs from the driver's\n")
+            return EXIT_FINDING
 
     var rng: Rng = rng_new(seed as u64)
     var current: Vec<u8> = vec_new<u8>()
@@ -264,6 +317,7 @@ fn campaign(entry: @FuzzEntry, opts: @FuzzOptions, iso: @Isolator,
     # own budget (each file is capped at MAX_INPUT when it is loaded).
     var pool_bytes: i64 = 0
     var findings: i64 = 0
+    var kept: i64 = 0
     var hashes: Vec<u64> = vec_new<u64>()
     let start_ms: i64 = now_unix_ms()
     var done: i64 = 0
@@ -272,23 +326,32 @@ fn campaign(entry: @FuzzEntry, opts: @FuzzOptions, iso: @Isolator,
             break
         let base: Vec<u8> = copy_at(@pool, rng.below(pool.len()))
         rng.mutate(@dict, @base, @&current)
-        let outcome: Outcome = iso.run(entry.run, @current)
+        cov.reset()
+        let outcome: Outcome = iso.run_with(entry.run, @current, child_begin)
+        let fresh: i64 = cov.record()
         if outcome.is_finding()
             let h: u64 = fnv1a(span_from_vec(@current))
             if not hash_seen(@hashes, h)
                 hashes.push(h)
                 findings = findings + 1
                 save_and_report(entry, opts, iso, @current, @outcome)
-        else if rng.below(KEEP_ONE_IN) == 0
+        else if fresh > 0
+            # The input reached an edge no earlier execution had: it is
+            # worth mutating again, and a regression worth replaying.
+            kept = kept + 1
+            match opts.corpus
+                Some(dir) => save_corpus_input(dir, @current)
+                None => pass
             if pool.len() < MAX_POOL and pool_bytes + current.len() <= MAX_POOL_BYTES
                 let keep: Vec<u8> = current.slice(0, current.len())
                 if pool.push(keep)
                     pool_bytes = pool_bytes + current.len()
         done = done + 1
 
+    let edges: i64 = cov.edge_count()
     let elapsed: i64 = now_unix_ms() - start_ms
     if not opts.quiet or findings > 0
-        print("fuzz: {entry.name}: {done} execution(s), {findings} finding(s), {elapsed} ms\n")
+        print("fuzz: {entry.name}: {done} execution(s), {findings} finding(s), {edges} edge(s), {kept} new-coverage input(s), {elapsed} ms\n")
     if ok == 0
         return EXIT_FINDING
     EXIT_OK
