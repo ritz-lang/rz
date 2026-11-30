@@ -19,7 +19,8 @@
 #
 # Mirrors ritz0's Monomorphizer._infer_call_type_args (monomorph.py): the
 # same argument typing, the same literal rule, the same message.  An
-# argument whose type this pass can't tell binds nothing.
+# argument whose type this pass can't tell binds nothing; a method call's
+# declared return type counts as its type, as a free call's does.
 
 import ritzlib.sys
 import ritzlib.io
@@ -46,6 +47,12 @@ pub struct GiType
     kind: TypeKind
     name: StrView
     pointee: TypeKind
+
+# A method found for a receiver: its definition, and the type params of the
+# impl block that holds it (`null` for a non-generic impl).
+struct GiMethod
+    f: *FnDef
+    impl_params: *TypeParam
 
 # ----------------------------------------------------------------------------
 # Locals of the fn being walked: params, then each let/var as it's declared.
@@ -208,6 +215,74 @@ fn gi_call_type(mono: *MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
             # AGAST #4182: `put<[2]i32>(..)` is a `*[2]i32`; name keeps the
             # `[N]E` spelling ("arr2_i32") for gi_index_type.
             return Some(gi_new(f.return_type, inner.name, TypeKind.Array))
+    None
+
+# The index of the `$` separating a type's base name from its args, or None.
+fn gi_dollar_index(name_sv: StrView) -> Option<i32>
+    var i: i32 = 0
+    while i < (name_sv.len as i32) and name_sv.get(i) != '$'   # '$'
+        i = i + 1
+    if i == (name_sv.len as i32)
+        return None
+    Some(i)
+
+# The impl method `recv.name`, or None.  `recv` is exact for a non-generic
+# impl (`TempFile`); a generic impl's instance (`Vec$u8`) matches its base
+# name (`Vec`) with `impl_params` the block's, for substitution.
+fn gi_find_method(m: *Module, recv: StrView, name_sv: StrView) -> Option<GiMethod>
+    var ib: *ImplBlock = m.impls
+    while ib != null
+        if ib.type_name.eq(recv)
+            var f: *FnDef = ib.methods
+            while f != null
+                if f.name.eq(name_sv)
+                    return Some(GiMethod { f: f, impl_params: ib.type_params })
+                f = f.next
+        ib = ib.next
+    let dollar: i32 = gi_dollar_index(recv)?
+    let base: StrView = recv.take(dollar as i64)
+    ib = m.impls
+    while ib != null
+        if ib.type_name.eq(base)
+            var f: *FnDef = ib.methods
+            while f != null
+                if f.name.eq(name_sv)
+                    return Some(GiMethod { f: f, impl_params: ib.type_params })
+                f = f.next
+        ib = ib.next
+    None
+
+# `recv.name(args)`: the method's declared return type, as gi_call_type
+# types a free call's.  A generic impl's params go back into its return
+# name (`Option$T` on `Vec$u8` is `Option$u8`); a template receiver inside
+# a generic fn (`Vec$T`) keeps its `$T`, which specialisation substitutes.
+fn gi_method_type(mono: *MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
+    let base: GiType = gi_type_of(mono, m, e.left)?
+    let recv: StrView = gi_struct_of(base)
+    if recv.ptr == null
+        return None
+    let md: GiMethod = gi_find_method(m, recv, e.ident)?
+    let f: *FnDef = md.f
+    if f.return_type == TypeKind.Void
+        return None
+    var rname: StrView = f.return_type_name
+    if md.impl_params != null and rname.ptr != null and rname.len > 0
+        match gi_dollar_index(recv)
+            Some(dollar) =>
+                let suffix: StrView = recv.skip(dollar as i64)
+                let n: i32 = count_type_params(md.impl_params)
+                let args: Vec<StrView> = mangled_args_of(mono.pctx, m, suffix, n)?
+                rname = substitute_params_in_mangled(mono, md.impl_params, @args, rname)
+            None => pass
+    if f.return_type == TypeKind.Struct
+        if rname.ptr == null or rname.len <= 0
+            return None
+        return Some(gi_new(TypeKind.Struct, rname, TypeKind.Void))
+    if gi_is_prim(f.return_type) == 1
+        return Some(gi_new(f.return_type, strview_empty(), TypeKind.Void))
+    let ptr_named: bool = rname.ptr != null and f.ret_ptr_array == null and f.ret_fn_sig == null
+    if gi_is_ptr_kind(f.return_type) and ptr_named
+        return gi_ptr_type(f.return_type, rname, primitive_type_from_name(rname))
     None
 
 # The struct a value of type t is, or points at (one level): its name, or null.
@@ -375,6 +450,8 @@ fn gi_type_of(mono: *MonoCtx, m: *Module, e: *Expr) -> Option<GiType>
             return l
         ExprKind.Call =>
             return gi_call_type(mono, m, e)
+        ExprKind.Method =>
+            return gi_method_type(mono, m, e)
         ExprKind.Member =>
             return gi_member_type(mono, m, e)
         ExprKind.Index =>
