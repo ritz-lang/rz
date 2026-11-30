@@ -644,3 +644,22 @@ class TypeQueriesMixin:
             if variant.name == want and len(variant.fields) == 1:
                 return variant.fields[0]
         return None
+
+    def _check_try_op(self, expr: rast.TryOp) -> rast.Type:
+        """Type check try operator (?)."""
+        inner_type = self._infer_type(expr.expr)
+
+        # Result<T, E> or Option<T>: the Ok / Some payload T.  The
+        # emitter's drop of `var t = try_make(1)?` needs it (#2264, #3555).
+        if isinstance(inner_type, rast.NamedType):
+            if inner_type.name.startswith('Result') or inner_type.name == 'Option':
+                if inner_type.args:
+                    return inner_type.args[0]
+            # ritzlib's Result and Option, once monomorphised, are the
+            # instances `Result$T_E` and `Option$T`, with no type args: the
+            # payload is the Ok / Some variant's own field.
+            payload = self._try_instance_payload(inner_type.name)
+            if payload is not None:
+                return payload
+
+        return rast.NamedType(expr.span, 'unknown', [])

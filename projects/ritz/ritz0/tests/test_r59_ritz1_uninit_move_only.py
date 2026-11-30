@@ -31,6 +31,16 @@ from ritz0 import compile_file  # noqa: E402
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 EMITTER = RITZ_ROOT / "ritz1" / "src" / "emitter.ritz"
 
+# `ptr_read<T>` is the raw read primitive: one memcpy writes the whole T into
+# its `var out: T` before anything reads, borrows or moves it. The walk cannot
+# see through memcpy, and the function is a standard-exempt raw boundary, so
+# its site is not a source that builds a value field by field.
+RAW_WHOLE_WRITES = {("ptr.ritz", "out")}
+
+
+def _is_raw_whole_write(file: str, name: str) -> bool:
+    return (Path(file).name, name) in RAW_WHOLE_WRITES
+
 
 @pytest.fixture
 def uninit_move_only(monkeypatch):
@@ -94,4 +104,5 @@ def test_hook_sees_an_uninitialised_move_only_var(tmp_path, uninit_move_only):
 def test_emit_module_builds_emitter_state_whole(tmp_path, uninit_move_only):
     """emitter.ritz (with its imports) has no uninitialised move-only `var`."""
     _check(EMITTER, tmp_path / "emitter.ll", no_runtime=True)
-    assert sorted(set(uninit_move_only)) == []
+    unbuilt = {h for h in uninit_move_only if not _is_raw_whole_write(h[0], h[2])}
+    assert sorted(unbuilt) == []

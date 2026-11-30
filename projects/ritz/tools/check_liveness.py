@@ -79,9 +79,6 @@ RITZLIB_ALLOWLIST = {
     "heap.ritz": "BinaryHeap, the H1 priority queue (epic #5191); its "
                  "production importers (Deckard's history walk, timer queues) "
                  "land with those tasks",
-    "tty.ritz": "terminal detection and the colour policy for Deckard's "
-                "log/diff, rz and ritz-lsp diagnostics (AGAST #5248); its "
-                "first production importers land with them",
     "pager.ritz": "the pager for Deckard's log/diff (AGAST #5248); its first "
                   "production importer lands with Deckard",
     "fs/walk.ritz": "the sorted recursive directory walk (AGAST #5241) for "

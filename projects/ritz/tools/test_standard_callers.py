@@ -57,6 +57,10 @@ PINS = {
     # hands out *X509Certificate slots by bump allocation; munmap(span) is
     # its release, the ritzlib.mapping pair of mmap_anon.
     "cryptosec": 1,
+    # dash: ritzlib.process.exec x1, test/test_tty.ritz: the TUI test forks a
+    # child and execs the built binary on a pty slave, as mausoleum's tests do;
+    # ritzlib.process.exec is that process boundary.
+    "dash": 1,
     "goliath": 0,
     "harland": 10,
     "http": 0,
