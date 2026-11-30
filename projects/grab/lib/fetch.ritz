@@ -1,0 +1,352 @@
+# lib/fetch.ritz - the part of grab that moves bytes.
+#
+# `exchange` is one request and response over any `http.stream.Stream`, so a
+# test drives it with canned bytes and the same code runs over a socket.
+# `fetch` is the redirect loop: it resolves the URL, opens a TCP connection,
+# exchanges one message, and either follows a Location on a fresh connection
+# or returns the decoded body. Resolution is getaddrinfo-free: an IP-literal
+# host is used as it is; a reg-name has no resolver on Linux yet, so it is a
+# clean Resolve error, never a crash.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { eprints }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.url { Url }
+import ritzlib.net_addr { IpAddr }
+
+import http.client { Client, client_new }
+import http.limits { H1_MAX_DECOMPRESSED_BODY }
+import http.message { HttpError, Method, Request, Response }
+import http.stream { Stream, StreamError, TcpStream }
+
+import lib.exit { ExitCode }
+import lib.options { Header, Options }
+import lib.protocol {
+    decode_content, describe_encoding_error, host_header, redirect_method,
+    redirect_status, render_head, request_target,
+}
+
+# Why a fetch failed, before a shell exit code is chosen. Every payload is
+# owned, so an error can outlive the text it was made from.
+pub enum FetchError
+    BadUrl(String)                 # Url.parse refused the text; describes why
+    BadRedirect(String)            # a Location that would not join; the Location
+    UnsupportedScheme(String)      # not http (https gets its own variant)
+    HttpsUnsupported               # G7 (#5297) has not landed yet
+    NoAuthority                    # a relative reference, or an empty host
+    Unresolved(String)             # a reg-name: Linux has no resolver wired yet
+    UnsupportedAddress             # an IPv6 literal: ritzlib net is IPv4-only
+    Connect(StreamError)           # the socket or the connect failed
+    Protocol(HttpError)            # the peer's bytes were not HTTP
+    TooManyRedirects(i64)          # the cap was reached
+    TooLarge(i64)                  # the body is over the named byte cap
+    HttpStatus(u16)                # --fail saw a 4xx or 5xx
+    Decode(String)                 # the body did not undo its Content-Encoding
+
+impl FetchError
+    # One line for stderr.
+    pub fn describe(self: FetchError) -> String
+        match self
+            BadUrl(why) =>
+                var out: String = string_from("bad URL: ")
+                out.push_str(why.as_view())
+                out
+            BadRedirect(location) =>
+                var out: String = string_from("bad redirect Location '")
+                out.push_str(location.as_view())
+                out.push('\'')
+                out
+            UnsupportedScheme(scheme) =>
+                var out: String = string_from("unsupported URL scheme '")
+                out.push_str(scheme.as_view())
+                out.push_str("' (only http; HTTPS lands in G7)")
+                out
+            HttpsUnsupported =>
+                string_from("HTTPS not yet supported (G7)")
+            NoAuthority =>
+                string_from("the URL has no host")
+            Unresolved(host) =>
+                var out: String = string_from("cannot resolve '")
+                out.push_str(host.as_view())
+                out.push_str("': name resolution is not available yet (use an IP address)")
+                out
+            UnsupportedAddress =>
+                string_from("IPv6 addresses are not connectable yet (ritzlib net is IPv4-only)")
+            Connect(why) =>
+                if stream_timed_out(why)
+                    string_from("timed out")
+                else
+                    var out: String = string_from("connect failed: ")
+                    out.push_str(why.describe().as_view())
+                    out
+            Protocol(why) =>
+                if http_timed_out(why)
+                    string_from("timed out")
+                else
+                    var out: String = string_from("HTTP error: ")
+                    out.push_str(why.describe().as_view())
+                    out
+            TooManyRedirects(limit) =>
+                var out: String = string_from("too many redirects (limit ")
+                out.push_i64(limit)
+                out.push(')')
+                out
+            TooLarge(limit) =>
+                var out: String = string_from("response body over the ")
+                out.push_i64(limit)
+                out.push_str("-byte cap")
+                out
+            HttpStatus(code) =>
+                var out: String = string_from("HTTP status ")
+                out.push_i64(code as i64)
+                out.push_str(" (--fail)")
+                out
+            Decode(why) =>
+                var out: String = string_from("content decoding failed: ")
+                out.push_str(why.as_view())
+                out
+
+    # The exit code this failure maps to. A read or connect cut short by
+    # --max-time is TimedOut: a blocking socket read stopped by SO_RCVTIMEO
+    # reports EAGAIN, so Again counts as the timeout it is here.
+    pub fn exit_code(self: @FetchError) -> ExitCode
+        match self
+            BadUrl(_) => ExitCode.Usage
+            UnsupportedScheme(_) => ExitCode.Usage
+            HttpsUnsupported => ExitCode.Usage
+            NoAuthority => ExitCode.Usage
+            BadRedirect(_) => ExitCode.Protocol
+            Unresolved(_) => ExitCode.Resolve
+            UnsupportedAddress => ExitCode.Connect
+            Connect(why) =>
+                if stream_timed_out(why) then ExitCode.TimedOut else ExitCode.Connect
+            Protocol(why) =>
+                if http_timed_out(why) then ExitCode.TimedOut else ExitCode.Protocol
+            TooManyRedirects(_) => ExitCode.Protocol
+            TooLarge(_) => ExitCode.Protocol
+            HttpStatus(_) => ExitCode.HttpStatus
+            Decode(_) => ExitCode.Protocol
+
+# Where to connect: an IPv4 literal and a port.
+struct ResolvedAddr
+    host: String
+    port: i32
+
+# One request/response over `client`. A redirect returns before reading its
+# body, because the caller reconnects and the connection closes with the
+# Client. Everything else is read whole; the body comes back decoded.
+pub enum Exchange
+    Redirect
+        status: u16
+        location: String
+    Reply
+        status: u16
+        head: String               # the response head as it arrived
+        body: Vec<u8>              # the body, decoded
+
+# The result of a whole fetch: the last response and the URL it came from.
+pub struct Fetched
+    status: u16
+    head: String
+    body: Vec<u8>
+    final_url: Url
+
+# One request/response over `client`, which it consumes (the connection is
+# one exchange long). `opts.verbose` prints the request and response heads
+# to stderr as they go.
+pub fn exchange<S: Stream>(
+    client: Client<S>,
+    url: @Url,
+    method: Method,
+    opts: @Options
+) -> Result<Exchange, FetchError>
+    let request: Request = build_request(url, method, opts)
+    let request_head: String = request.serialize()
+    if opts.verbose
+        eprints(request_head.as_view())
+    match client.send(@request)
+        Ok(_) => pass
+        Err(why) => return Err(FetchError.Protocol(why))
+    let response: Response = match client.receive()
+        Ok(head) => head
+        Err(why) => return Err(FetchError.Protocol(why))
+    let status: u16 = response.status()
+    let head: String = render_head(
+        response.version(), status, response.reason(), response.headers()
+    )
+    if opts.verbose
+        eprints(head.as_view())
+    let location: Option<String> = match response.header("location")
+        Some(text) =>
+            if text.is_empty()
+                None
+            else
+                Some(String.from(text))
+        None => None
+    if redirect_status(status)
+        match location
+            Some(target) =>
+                return Ok(Exchange.Redirect { status: status, location: target })
+            None => pass
+    var body: Vec<u8> = vec_new<u8>()
+    loop
+        let n: i64 = match client.read_body(@&body)
+            Ok(count) => count
+            Err(why) => return Err(FetchError.Protocol(why))
+        if n == 0
+            break
+        if body.len > H1_MAX_DECOMPRESSED_BODY
+            return Err(FetchError.TooLarge(H1_MAX_DECOMPRESSED_BODY))
+    var coding: String = string_new()
+    match response.header("content-encoding")
+        Some(text) => coding = String.from(text)
+        None => pass
+    let coding_view: Option<StrView> = if coding.is_empty() then None else Some(coding.as_view())
+    let decoded: Vec<u8> = match decode_content(coding_view, body)
+        Ok(value) => value
+        Err(why) => return Err(FetchError.Decode(describe_encoding_error(why)))
+    Ok(Exchange.Reply { status: status, head: head, body: decoded })
+
+# Fetch `url_text`, following redirects up to `opts.max_redirects`. The
+# final response's body is decoded; the URL it came from is in the result.
+pub fn fetch(url_text: StrView, opts: @Options) -> Result<Fetched, FetchError>
+    let start: Url = match Url.parse(url_text)
+        Ok(parsed) => parsed.normalise()
+        Err(why) => return Err(FetchError.BadUrl(why.describe()))
+    var url: Url = start
+    var method: Method = if opts.head then Method.Head else Method.Get
+    var redirects: i64 = 0
+    loop
+        let target: ResolvedAddr = resolve_host(@url)?
+        var stream: TcpStream = connect_stream(@target, opts)?
+        match opts.max_time_ms
+            Some(ms) =>
+                match stream.set_timeout(ms as i32)
+                    Ok(_) => pass
+                    Err(why) => return Err(FetchError.Connect(why))
+            None => pass
+        let client: Client<TcpStream> = client_new(stream)
+        let result: Exchange = exchange(client, @url, method, opts)?
+        match result
+            Exchange.Redirect { status, location } =>
+                redirects += 1
+                if redirects > opts.max_redirects
+                    return Err(FetchError.TooManyRedirects(opts.max_redirects))
+                let next: Url = match url.join(location.as_view())
+                    Ok(joined) => joined.normalise()
+                    Err(_) => return Err(FetchError.BadRedirect(location))
+                url = next
+                method = redirect_method(status, method)
+            Exchange.Reply { status, head, body } =>
+                if opts.fail_on_status and status >= 400
+                    return Err(FetchError.HttpStatus(status))
+                return Ok(Fetched {
+                    status: status,
+                    head: head,
+                    body: body,
+                    final_url: url,
+                })
+
+# The connect address for `url`: an IPv4 literal, or the error that says why
+# there is none. Runs before any socket is opened.
+fn resolve_host(url: @Url) -> Result<ResolvedAddr, FetchError>
+    match url.scheme()
+        Some(scheme) =>
+            if scheme.eq("http")
+                pass
+            else if scheme.eq("https")
+                return Err(FetchError.HttpsUnsupported)
+            else
+                return Err(FetchError.UnsupportedScheme(String.from(scheme)))
+        None => return Err(FetchError.NoAuthority)
+    if not url.has_authority()
+        return Err(FetchError.NoAuthority)
+    let port_value: u16 = url.port().unwrap_or(80)
+    let port: i32 = port_value as i32
+    match url.host_addr()
+        Some(ip) =>
+            match ip
+                IpAddr.V4(v4) =>
+                    let host: String = v4.to_string()
+                    Ok(ResolvedAddr { host: host, port: port })
+                IpAddr.V6(_) => Err(FetchError.UnsupportedAddress)
+        None =>
+            match url.host_name()
+                Some(name) => Err(FetchError.Unresolved(String.from(name)))
+                None => Err(FetchError.NoAuthority)
+
+# Open a TCP connection, bounded by --max-time when one is set.
+fn connect_stream(target: @ResolvedAddr, opts: @Options) -> Result<TcpStream, FetchError>
+    match opts.max_time_ms
+        Some(ms) =>
+            match TcpStream.connect_timeout(target.host.as_view(), target.port, ms as i32)
+                Ok(stream) => Ok(stream)
+                Err(why) => Err(FetchError.Connect(why))
+        None =>
+            match TcpStream.connect(target.host.as_view(), target.port)
+                Ok(stream) => Ok(stream)
+                Err(why) => Err(FetchError.Connect(why))
+
+# The request for one exchange, with grab's defaults unless `-H` replaced
+# one of them.
+fn build_request(url: @Url, method: Method, opts: @Options) -> Request
+    let target: String = request_target(url)
+    var request: Request = Request.new(method, target.as_view())
+    if not has_custom(opts, "Host")
+        let host: String = host_header(url)
+        request.add_header("Host", host.as_view())
+    if not has_custom(opts, "User-Agent")
+        request.add_header("User-Agent", "grab/0.1")
+    if not has_custom(opts, "Connection")
+        request.add_header("Connection", "close")
+    if opts.compressed and not has_custom(opts, "Accept-Encoding")
+        request.add_header("Accept-Encoding", "gzip, deflate")
+    for i in 0..opts.headers.len
+        let field: Header = opts.headers.get(i)
+        request.add_header(field.name, field.value)
+    request
+
+# Whether `-H` already names `name`, so grab does not send its own.
+fn has_custom(opts: @Options, name: StrView) -> bool
+    for i in 0..opts.headers.len
+        if eq_ci(opts.headers.get(i).name, name)
+            return true
+    false
+
+# Case-insensitive ASCII equality.
+fn eq_ci(a: StrView, b: StrView) -> bool
+    if a.len != b.len
+        return false
+    for i in 0..a.len
+        if lower(a.get(i)) != lower(b.get(i))
+            return false
+    true
+
+fn lower(c: u8) -> u8
+    if c >= 'A' and c <= 'Z'
+        return c + 32
+    c
+
+# Whether a stream failure is a --max-time expiry.
+fn stream_timed_out(e: StreamError) -> bool
+    match e
+        StreamError.Failed(err) => errno_timed_out(err)
+        StreamError.Closed => false
+
+# Whether an HTTP error wraps a stream timeout.
+fn http_timed_out(e: HttpError) -> bool
+    match e
+        HttpError.Io(inner) => stream_timed_out(inner)
+        _ => false
+
+# SO_RCVTIMEO makes a blocking read fail with EAGAIN on Linux, so that is a
+# timeout here too.
+fn errno_timed_out(e: Errno) -> bool
+    match e
+        Errno.TimedOut => true
+        Errno.Again => true
+        _ => false
