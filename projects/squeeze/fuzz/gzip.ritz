@@ -1,0 +1,86 @@
+# fuzz/gzip.ritz - squeeze's decoders and streaming encoder against arbitrary
+# bytes.
+#
+# `fuzz_decode` is the untrusted-input boundary: a gzip, zlib or raw-deflate
+# stream from anywhere must answer Ok or Err, never a crash, an overread, a
+# hang or an allocation past the caller's output cap. `fuzz_roundtrip` drives
+# the streaming encoder (GzipWriter) and checks the one-shot decoder returns
+# exactly the input, so an encoder and decoder that disagree fail the campaign.
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+
+import lib.decompress { GzipDecoder, deflate_decode, gzip_decode,
+                        gzip_decoder_new, zlib_decode }
+import lib.gzip_stream { GzipWriter, gzip_writer_finish, gzip_writer_free,
+                          gzip_writer_init, gzip_writer_write }
+
+# A decompression bomb is refused at this many output bytes, well below the
+# fuzz child's memory cap.
+const OUTPUT_CAP: i64 = 65536
+
+[[fuzz]]
+fn fuzz_decode(input: [u8]) -> i32
+    match gzip_decode(input, OUTPUT_CAP)
+        Ok(_) => pass
+        Err(_) => pass
+    match zlib_decode(input, OUTPUT_CAP)
+        Ok(_) => pass
+        Err(_) => pass
+    match deflate_decode(input, OUTPUT_CAP)
+        Ok(_) => pass
+        Err(_) => pass
+
+    # The streaming decoder buffers chunks and decodes at finish; feed it in
+    # two pieces so a chunk boundary inside the header or a block is covered.
+    var stream: GzipDecoder = gzip_decoder_new(OUTPUT_CAP)
+    let half: i64 = input.len / 2
+    match stream.feed(input.slice(0, half))
+        Ok(_) => pass
+        Err(_) => return 0
+    match stream.feed(input.slice(half, input.len))
+        Ok(_) => pass
+        Err(_) => return 0
+    match stream.finish()
+        Ok(_) => pass
+        Err(_) => pass
+    0
+
+# True when `a` and `b` hold exactly the same bytes.
+fn same_bytes(a: [u8], b: [u8]) -> bool
+    if a.len != b.len
+        return false
+    for i in 0..a.len
+        if a[i] != b[i]
+            return false
+    true
+
+# `input` through the streaming gzip encoder, or None when the writer could
+# not encode it (a buffer error, never a finding).
+fn encode(input: [u8]) -> Option<Vec<u8>>
+    let cap: i64 = input.len * 2 + 1024
+    var out: Vec<u8> = vec_zeroed<u8>(cap)
+    var writer: GzipWriter
+    if gzip_writer_init(@writer, 6) != 0
+        return None
+    defer gzip_writer_free(@writer)
+    let wrote: i64 = gzip_writer_write(@writer, input.as_ptr(), input.len, out.as_ptr(), cap)
+    if wrote < 0
+        return None
+    let finished: i64 = gzip_writer_finish(@writer, out.as_ptr() + wrote, cap - wrote)
+    if finished < 0
+        return None
+    out.truncate(wrote + finished)
+    Some(out)
+
+[[fuzz]]
+fn fuzz_roundtrip(input: [u8]) -> i32
+    let encoded: Vec<u8> = match encode(input)
+        Some(bytes) => bytes
+        None => return 0
+    match gzip_decode(encoded.as_view().as_bytes(), input.len + 64)
+        Ok(decoded) =>
+            if same_bytes(decoded.as_view().as_bytes(), input)
+                0
+            else
+                1
+        Err(_) => 1
