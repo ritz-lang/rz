@@ -1,0 +1,240 @@
+# projects/ssh/test/test_ssh_keygen.ritz - `ssh-keygen` parity with OpenSSH
+#
+# Each test drives our built binary and the system's OpenSSH `ssh-keygen`
+# against the same files, in both directions: OpenSSH reads ours (`-y`, `-l`,
+# `-l -v`, encrypted with `-P`), and ours reads OpenSSH's. Absent OpenSSH is
+# an honest skip (status 77), never a pass. Everything runs in a scratch
+# directory; no host key or user configuration is touched.
+
+import ritzlib.fs {
+    mkdir, path_exists, path_join, read_file, remove_dir_all, stat,
+}
+import ritzlib.gvec { vec_new }
+import ritzlib.process { ProcessResult, find_command }
+import ritzlib.span { Span, span_empty, span_from_strview }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib {
+    Captured, buf_contains, buf_eq, exec_capture, sandbox_path,
+}
+
+# The runner maps a test's status 77 to SKIPPED (ritzunit/types.ritz).
+const SKIP_STATUS: i32 = 77
+const SCRATCH_MODE: i32 = 448  # 0700
+
+fn empty_captured() -> Captured
+    var status: ProcessResult
+    Captured { status: status, out: vec_new<u8>(), err: vec_new<u8>() }
+
+[[test_helper]]
+fn run(bin: StrView, args: Span<StrView>) -> Captured
+    match exec_capture(bin, args, span_empty<StrView>(), "")
+        Ok(captured) => captured
+        Err(_) =>
+            assert false, "the command spawns"
+            empty_captured()
+
+# The binary the package just built; the test runs in the package directory.
+fn our_keygen() -> StrView
+    if path_exists("build/debug/ssh-keygen")
+        return "build/debug/ssh-keygen"
+    "./build/debug/ssh-keygen"
+
+fn reference_keygen() -> Option<String>
+    match find_command("ssh-keygen")
+        Some(path) => Some(path)
+        None => None
+
+[[test_helper]]
+fn scratch(prefix: StrView) -> String
+    let dir: String = sandbox_path("keygen", prefix)
+    remove_dir_all(dir.as_view())
+    assert mkdir(dir.as_view(), SCRATCH_MODE).is_ok(), "the scratch directory"
+    dir
+
+# True when `text` is on a subprocess's merged output.
+fn output_has(captured: @Captured, text: StrView) -> bool
+    buf_contains(captured.output(), span_from_strview(text))
+
+fn output_is(captured: @Captured, text: StrView) -> bool
+    buf_eq(captured.output(), span_from_strview(text))
+
+[[test_helper]]
+fn file_text(path: StrView) -> String
+    match read_file(path)
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the file is readable"
+            string_new()
+
+# The permission bits of `path`, or -1 when it cannot be read.
+fn mode_of(path: StrView) -> i32
+    match stat(path)
+        Ok(info) => info.st_mode & 511
+        Err(_) => -1
+
+# The system command's absolute path, or None after reporting the skip.
+fn reference_or_skip() -> Option<String>
+    match reference_keygen()
+        Some(path) => Some(path)
+        None =>
+            eprint("skip: no system ssh-keygen on PATH\n")
+            None
+
+# ============================================================================
+# ours -> OpenSSH
+# ============================================================================
+
+[[test]]
+fn test_ssh_keygen_openssh_reads_our_plain_key() -> i32
+    let reference: String = match reference_or_skip()
+        Some(path) => path
+        None => return SKIP_STATUS
+    let dir: String = scratch("ours_plain")
+    let key: String = path_join(dir.as_view(), "id")
+    let args: [8]StrView = ["-t", "ed25519", "-f", key.as_view(), "-C", "parity one", "-N", ""]
+    let made: Captured = run(our_keygen(), @args)
+    assert made.status.exit_code == 0, "our key generation succeeds"
+    assert mode_of(key.as_view()) == 384, "the private key is 0600"
+    let public_path: String = path_join(dir.as_view(), "id.pub")
+    assert mode_of(public_path.as_view()) == 420, "the public key is 0644"
+
+    let public_line: String = file_text(public_path.as_view())
+
+    let read_args: [3]StrView = ["-y", "-f", key.as_view()]
+    let theirs: Captured = run(reference.as_view(), @read_args)
+    assert theirs.status.exit_code == 0, "OpenSSH reads our private key"
+    assert output_is(@theirs, public_line.as_view()), "OpenSSH's -y is our .pub line"
+
+    let list_args: [3]StrView = ["-l", "-f", key.as_view()]
+    let their_list: Captured = run(reference.as_view(), @list_args)
+    let our_list: Captured = run(our_keygen(), @list_args)
+    assert output_is(@our_list, their_list.output().as_strview()), "the -l line matches"
+
+    let art_args: [4]StrView = ["-l", "-v", "-f", key.as_view()]
+    let their_art: Captured = run(reference.as_view(), @art_args)
+    let our_art: Captured = run(our_keygen(), @art_args)
+    assert output_is(@our_art, their_art.output().as_strview()), "the randomart matches"
+
+    remove_dir_all(dir.as_view())
+    0
+
+[[test]]
+fn test_ssh_keygen_openssh_reads_our_encrypted_key() -> i32
+    let reference: String = match reference_or_skip()
+        Some(path) => path
+        None => return SKIP_STATUS
+    let dir: String = scratch("ours_enc")
+    let key: String = path_join(dir.as_view(), "id")
+    let args: [8]StrView = [
+        "-t", "ed25519", "-f", key.as_view(),
+        "-C", "parity two", "-N", "ritz-pass",
+    ]
+    let made: Captured = run(our_keygen(), @args)
+    assert made.status.exit_code == 0, "our encrypted key generation succeeds"
+
+    var public_path: String = String.from(key.as_view())
+    public_path.push_str(".pub")
+    let public_line: String = file_text(public_path.as_view())
+
+    let read_args: [5]StrView = ["-y", "-f", key.as_view(), "-P", "ritz-pass"]
+    let theirs: Captured = run(reference.as_view(), @read_args)
+    assert theirs.status.exit_code == 0, "OpenSSH decrypts our key with -P"
+    assert output_is(@theirs, public_line.as_view()), "OpenSSH's -y is our .pub line"
+
+    let wrong_args: [5]StrView = ["-y", "-f", key.as_view(), "-N", "not-it"]
+    let wrong: Captured = run(our_keygen(), @wrong_args)
+    assert wrong.status.exit_code == 1, "a wrong passphrase exits 1"
+    assert output_has(@wrong, "wrong passphrase"), "and says why"
+
+    remove_dir_all(dir.as_view())
+    0
+
+# ============================================================================
+# OpenSSH -> ours
+# ============================================================================
+
+[[test]]
+fn test_ssh_keygen_reads_openssh_plain_key() -> i32
+    let reference: String = match reference_or_skip()
+        Some(path) => path
+        None => return SKIP_STATUS
+    let dir: String = scratch("theirs_plain")
+    let key: String = path_join(dir.as_view(), "id")
+    let make_args: [9]StrView = [
+        "-q", "-t", "ed25519", "-f", key.as_view(),
+        "-N", "", "-C", "their comment",
+    ]
+    let made: Captured = run(reference.as_view(), @make_args)
+    assert made.status.exit_code == 0, "OpenSSH makes the key"
+
+    let read_args: [3]StrView = ["-y", "-f", key.as_view()]
+    let theirs: Captured = run(reference.as_view(), @read_args)
+    let ours: Captured = run(our_keygen(), @read_args)
+    assert ours.status.exit_code == 0, "we read OpenSSH's private key"
+    assert output_is(@ours, theirs.output().as_strview()), "our -y matches theirs"
+
+    let list_args: [4]StrView = ["-l", "-v", "-f", key.as_view()]
+    let their_list: Captured = run(reference.as_view(), @list_args)
+    let our_list: Captured = run(our_keygen(), @list_args)
+    assert output_is(@our_list, their_list.output().as_strview()), "our -l -v matches theirs"
+
+    remove_dir_all(dir.as_view())
+    0
+
+[[test]]
+fn test_ssh_keygen_reads_openssh_encrypted_key() -> i32
+    let reference: String = match reference_or_skip()
+        Some(path) => path
+        None => return SKIP_STATUS
+    let dir: String = scratch("theirs_enc")
+    let key: String = path_join(dir.as_view(), "id")
+    let make_args: [9]StrView = [
+        "-q", "-t", "ed25519", "-f", key.as_view(),
+        "-N", "other-pass", "-C", "their enc",
+    ]
+    let made: Captured = run(reference.as_view(), @make_args)
+    assert made.status.exit_code == 0, "OpenSSH makes an encrypted key"
+
+    let read_args: [5]StrView = ["-y", "-f", key.as_view(), "-N", "other-pass"]
+    let ours: Captured = run(our_keygen(), @read_args)
+    assert ours.status.exit_code == 0, "we decrypt OpenSSH's key"
+    let their_args: [5]StrView = ["-y", "-f", key.as_view(), "-P", "other-pass"]
+    let theirs: Captured = run(reference.as_view(), @their_args)
+    assert output_is(@ours, theirs.output().as_strview()), "our -y matches theirs"
+
+    remove_dir_all(dir.as_view())
+    0
+
+# ============================================================================
+# -p
+# ============================================================================
+
+[[test]]
+fn test_ssh_keygen_changes_the_passphrase() -> i32
+    let reference: String = match reference_or_skip()
+        Some(path) => path
+        None => return SKIP_STATUS
+    let dir: String = scratch("change")
+    let key: String = path_join(dir.as_view(), "id")
+    let make_args: [8]StrView = [
+        "-t", "ed25519", "-f", key.as_view(),
+        "-C", "to change", "-N", "old-pass",
+    ]
+    let made: Captured = run(our_keygen(), @make_args)
+    assert made.status.exit_code == 0, "our key generation succeeds"
+
+    let change_args: [7]StrView = ["-p", "-f", key.as_view(), "-N", "new-pass", "-P", "old-pass"]
+    let changed: Captured = run(our_keygen(), @change_args)
+    assert changed.status.exit_code == 0, "the passphrase changes"
+
+    let new_args: [5]StrView = ["-y", "-f", key.as_view(), "-P", "new-pass"]
+    let opened: Captured = run(reference.as_view(), @new_args)
+    assert opened.status.exit_code == 0, "OpenSSH opens it with the new passphrase"
+
+    let old_args: [5]StrView = ["-y", "-f", key.as_view(), "-P", "old-pass"]
+    let refused: Captured = run(reference.as_view(), @old_args)
+    assert refused.status.exit_code != 0, "the old passphrase no longer works"
+
+    remove_dir_all(dir.as_view())
+    0

@@ -1,22 +1,485 @@
 # projects/ssh/src/ssh_keygen.ritz - the `ssh-keygen` entry point
 #
-#   ssh-keygen [-t TYPE] [-f FILE]
+#   ssh-keygen [-t ed25519] [-f FILE] [-C COMMENT] [-N PASSPHRASE]
+#              [-y | -l [-v] | -p]
 #
-# Scaffold: key generation and the OpenSSH key format live in lib/ (RFC 4251
-# and the OpenSSH private-key format); this binary will call them. Until they
-# land it answers --help and otherwise reports its usage.
+# Generates an ed25519 key pair by default, printing the public key (-y), its
+# fingerprint line and randomart (-l, -l -v), or changing its passphrase
+# (-p). The private key is written 0600 through a scratch directory and a
+# rename, the `.pub` 0644. An absent -N prompts twice without echo; an empty
+# -N makes an unencrypted key.
 
-import ritzlib.io { prints, eprints }
-import ritzlib.span { Span }
+import ritzlib.argspec {
+    ArgSpec, ArgError, ParsedArgs, argspec_new,
+}
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_stdin }
+import ritzlib.fs {
+    chmod, is_dir, mkdir, path_exists, path_join, read_file, remove_dir_all,
+    rename, write_file,
+}
+import ritzlib.gvec { Vec }
+import ritzlib.io { eprints, prints }
+import ritzlib.os.env { env_get, env_get_or }
+import ritzlib.process { process_id }
+import ritzlib.span { Span, span_from_strview, span_from_vec, span_of_bytes }
+import ritzlib.string { String, string_from_i64, string_new }
 import ritzlib.strview { StrView }
+import ritzlib.sys { ECHO, Termios }
+import ritzlib.term { TcsetWhen, tcgetattr, tcsetattr }
 
-import ssh.cli { SSH_KEYGEN_USAGE, wants_help }
+import ssh.cli { wants_help }
+import ssh.keyfile {
+    Ed25519Key, KeyFileError, fingerprint_line_of, parse_private,
+}
+import ssh.pubkey { parse }
+import ssh.randomart { randomart_of }
 
+const EXIT_OK: i32 = 0
+const EXIT_FAIL: i32 = 1
 const EXIT_USAGE: i32 = 2
 
+const MODE_PRIVATE: i32 = 384   # 0600: only the owner reads the private key
+const MODE_PUBLIC: i32 = 420    # 0644
+const MODE_PRIVATE_DIR: i32 = 448  # 0700
+
+const DEFAULT_TYPE: StrView = "ed25519"
+const DEFAULT_FILE: StrView = "id_ed25519"
+const ARMOR_BEGIN: StrView = "-----BEGIN OPENSSH PRIVATE KEY-----"
+const NOT_MATCHING: StrView = "Passphrases do not match.  Try again."
+const CANNOT_READ: StrView = "cannot read key file"
+const NO_ECHO_MASK: u32 = 0xFFFFFFFF ^ ECHO
+
+fn build_spec() -> ArgSpec
+    var spec = argspec_new("ssh-keygen", "Create, inspect and change OpenSSH ed25519 keys.")
+    spec.option('t', "type", "TYPE", "Key type; only ed25519", Some(DEFAULT_TYPE))
+    spec.option('f', "file", "FILE", "Key file", None)
+    spec.option('C', "comment", "COMMENT", "Comment for a new key", None)
+    spec.option('N', "passphrase", "PASSPHRASE", "New passphrase (empty for none)", None)
+    spec.option('P', "old-passphrase", "PASSPHRASE", "Current passphrase for -p", None)
+    spec.switch('y', "public", "Print the public key from a private key")
+    spec.switch('l', "fingerprint", "Print the key's fingerprint line")
+    spec.switch('v', "verbose", "With -l, also print the randomart")
+    spec.switch('p', "change-passphrase", "Change a private key's passphrase")
+    spec
+
 pub fn main(args: Span<StrView>) -> i32
+    var spec: ArgSpec = build_spec()
     if wants_help(args)
-        prints(SSH_KEYGEN_USAGE)
-        return 0
-    eprints(SSH_KEYGEN_USAGE)
-    EXIT_USAGE
+        spec.print_help()
+        return EXIT_OK
+    let rest: Span<StrView> = args.from(1)
+    let status: i32 = match spec.parse(rest)
+        Ok(parsed) => run(parsed)
+        Err(error) =>
+            spec.error_print(@error)
+            EXIT_USAGE
+    spec.deinit()
+    status
+
+fn run(p: ParsedArgs) -> i32
+    var parsed: ParsedArgs = p
+    var status: i32 = EXIT_OK
+    if parsed.switch("public")
+        status = run_public(@parsed)
+    else if parsed.switch("fingerprint")
+        status = run_fingerprint(@parsed)
+    else if parsed.switch("change-passphrase")
+        status = run_change(@parsed)
+    else
+        status = run_generate(@parsed)
+    parsed.deinit()
+    status
+
+# ============================================================================
+# Generation
+# ============================================================================
+
+fn run_generate(p: @ParsedArgs) -> i32
+    let kind: StrView = match p.value("type")
+        Some(value) => value
+        None => DEFAULT_TYPE
+    if not kind.eq(DEFAULT_TYPE)
+        return fail_text("unsupported key type")
+
+    let path: String = match key_path(p)
+        Some(found) => found
+        None => return fail_text("cannot find HOME for the default key path")
+    if not confirm_overwrite(path.as_view())
+        return EXIT_FAIL
+    if not ensure_default_dir(p)
+        return EXIT_FAIL
+
+    let comment: String = match p.value("comment")
+        Some(text) => String.from(text)
+        None => default_comment()
+    let passphrase: String = match obtain_new_passphrase(p)
+        Some(text) => text
+        None => return EXIT_FAIL
+    defer span_from_strview(passphrase.as_view()).secure_zero()
+
+    let key: Ed25519Key = match Ed25519Key.generate(comment.as_view())
+        Ok(generated) => generated
+        Err(error) => return fail_key(error)
+    let armored: String = match key.private_armored(passphrase.as_view())
+        Ok(text) => text
+        Err(error) => return fail_key(error)
+    match write_private(path.as_view(), armored.as_view())
+        Ok(_) => pass
+        Err(error) => return fail_io("cannot write", path.as_view(), error)
+
+    var public_text: String = match key.public_line()
+        Ok(line) => line
+        Err(error) => return fail_key(error)
+    public_text.push('\n')
+    match write_public(path.as_view(), public_text.as_view())
+        Ok(_) => pass
+        Err(error) => return fail_io("cannot write", path.as_view(), error)
+
+    var saved: String = string_new()
+    format_into(@&saved, "Your identification has been saved in {path.as_view()}")
+    print_line(saved.as_view())
+    var public_path: String = String.from(path.as_view())
+    public_path.push_str(".pub")
+    var saved_public: String = string_new()
+    format_into(@&saved_public, "Your public key has been saved in {public_path.as_view()}")
+    print_line(saved_public.as_view())
+
+    let fingerprint: String = match key.fingerprint()
+        Ok(line) => line
+        Err(error) => return fail_key(error)
+    var fingerprint_heading: String = string_new()
+    format_into(@&fingerprint_heading, "The key fingerprint is:\n{fingerprint.as_view()}")
+    print_line(fingerprint_heading.as_view())
+
+    let art: String = match key.randomart()
+        Ok(picture) => picture
+        Err(error) => return fail_key(error)
+    print_line("The key's randomart image is:")
+    prints(art.as_view())
+    EXIT_OK
+
+# ============================================================================
+# -y: the public key from a private key
+# ============================================================================
+
+fn run_public(p: @ParsedArgs) -> i32
+    let path: String = match key_path(p)
+        Some(found) => found
+        None => return fail_text("cannot find HOME for the default key path")
+    let text: String = match read_key_file(path.as_view())
+        Some(found) => found
+        None => return EXIT_FAIL
+    let key: Ed25519Key = match load_private_key(text.as_view(), p)
+        Some(found) => found
+        None => return EXIT_FAIL
+    let line: String = match key.public_line()
+        Ok(text_line) => text_line
+        Err(error) => return fail_key(error)
+    print_line(line.as_view())
+    EXIT_OK
+
+# ============================================================================
+# -l: the fingerprint line (and, with -v, the randomart)
+# ============================================================================
+
+fn run_fingerprint(p: @ParsedArgs) -> i32
+    let path: String = match key_path(p)
+        Some(found) => found
+        None => return fail_text("cannot find HOME for the default key path")
+    let text: String = match read_key_file(path.as_view())
+        Some(found) => found
+        None => return EXIT_FAIL
+
+    if text.as_view().contains(ARMOR_BEGIN)
+        let key: Ed25519Key = match load_private_key(text.as_view(), p)
+            Some(found) => found
+            None => return EXIT_FAIL
+        let blob: Vec<u8> = match key.public_blob()
+            Ok(bytes) => bytes
+            Err(error) => return fail_key(error)
+        let line: String = fingerprint_line_of(span_from_vec<u8>(@blob), key.comment())
+        print_line(line.as_view())
+        if p.switch("verbose")
+            let art: String = randomart_of(span_from_vec<u8>(@blob))
+            prints(art.as_view())
+        return EXIT_OK
+
+    match parse(text.as_view())
+        Ok(line) =>
+            let fingerprint: String = fingerprint_line_of(line.blob(), line.comment())
+            print_line(fingerprint.as_view())
+            if p.switch("verbose")
+                let art: String = randomart_of(line.blob())
+                prints(art.as_view())
+            EXIT_OK
+        Err(error) =>
+            eprints("ssh-keygen: ")
+            eprints(error.describe())
+            eprints("\n")
+            EXIT_FAIL
+
+# ============================================================================
+# -p: change the passphrase
+# ============================================================================
+
+fn run_change(p: @ParsedArgs) -> i32
+    let path: String = match key_path(p)
+        Some(found) => found
+        None => return fail_text("cannot find HOME for the default key path")
+    let text: String = match read_key_file(path.as_view())
+        Some(found) => found
+        None => return EXIT_FAIL
+    let key: Ed25519Key = match load_private_key_old(text.as_view(), p)
+        Some(found) => found
+        None => return EXIT_FAIL
+    let passphrase: String = match obtain_new_passphrase(p)
+        Some(new_pass) => new_pass
+        None => return EXIT_FAIL
+    defer span_from_strview(passphrase.as_view()).secure_zero()
+    let armored: String = match key.private_armored(passphrase.as_view())
+        Ok(rewritten) => rewritten
+        Err(error) => return fail_key(error)
+    match write_private(path.as_view(), armored.as_view())
+        Ok(_) => pass
+        Err(error) => return fail_io("cannot write", path.as_view(), error)
+    print_line("Your identification has been saved with the new passphrase.")
+    EXIT_OK
+
+# ============================================================================
+# The key on the command line
+# ============================================================================
+
+# The key file named by -f, or ~/.ssh/id_ed25519. None when there is no -f
+# and no HOME.
+fn key_path(p: @ParsedArgs) -> Option<String>
+    match p.value("file")
+        Some(named) => return Some(String.from(named))
+        None => pass
+    match env_get("HOME")
+        Some(home) =>
+            let directory: String = path_join(home, ".ssh")
+            Some(path_join(directory.as_view(), DEFAULT_FILE))
+        None => None
+
+# A default key's ~/.ssh directory, created 0700 when missing. True when the
+# directory is there (or -f named another place).
+fn ensure_default_dir(p: @ParsedArgs) -> bool
+    if p.is_set("file")
+        return true
+    match env_get("HOME")
+        Some(home) =>
+            let directory: String = path_join(home, ".ssh")
+            if is_dir(directory.as_view())
+                return true
+            match mkdir(directory.as_view(), MODE_PRIVATE_DIR)
+                Ok(_) => true
+                Err(error) =>
+                    fail_io("cannot create", directory.as_view(), error)
+                    false
+        None => false
+
+# OpenSSH's default comment: the current user at the current host.
+fn default_comment() -> String
+    let user: StrView = env_get_or("USER", "user")
+    let host: StrView = env_get_or("HOSTNAME", "host")
+    var out: String = string_new()
+    format_into(@&out, "{user}@{host}")
+    out
+
+# ============================================================================
+# Passphrases
+# ============================================================================
+
+# The passphrase for a new key or a -p change: -N as given, else two
+# no-echo prompts that must agree. None when they do not.
+fn obtain_new_passphrase(p: @ParsedArgs) -> Option<String>
+    if p.is_set("passphrase")
+        match p.value("passphrase")
+            Some(given) => return Some(String.from(given))
+            None => return Some(string_new())
+    let first: String = read_passphrase("Enter passphrase (empty for no passphrase): ")
+    let second: String = read_passphrase("Enter same passphrase again: ")
+    defer span_from_strview(second.as_view()).secure_zero()
+    if not first.eq(second.as_view())
+        eprints(NOT_MATCHING)
+        eprints("\n")
+        return None
+    Some(first)
+
+# The value of option `name`, or "" when it was not given.
+fn option_value(p: @ParsedArgs, name: StrView) -> StrView
+    match p.value(name)
+        Some(value) => value
+        None => ""
+
+# Parse `text` under `passphrase`, reporting and giving None on failure.
+fn unlock(text: StrView, passphrase: StrView) -> Option<Ed25519Key>
+    match parse_private(text, passphrase)
+        Ok(key) => Some(key)
+        Err(error) => key_error_option(error)
+
+# The passphrase for reading an existing key: -P (OpenSSH's spelling), else
+# -N, else the key's own passphrase when it has one. Tries the empty
+# passphrase first, so an unencrypted key asks nothing.
+fn load_private_key(text: StrView, p: @ParsedArgs) -> Option<Ed25519Key>
+    if p.is_set("old-passphrase")
+        return unlock(text, option_value(p, "old-passphrase"))
+    if p.is_set("passphrase")
+        return unlock(text, option_value(p, "passphrase"))
+    match parse_private(text, "")
+        Ok(key) => Some(key)
+        Err(error) =>
+            match error
+                KeyFileError.WrongPassphrase =>
+                    let prompted: String = read_passphrase("Enter passphrase: ")
+                    defer span_from_strview(prompted.as_view()).secure_zero()
+                    unlock(text, prompted.as_view())
+                _ => key_error_option(error)
+
+# The old passphrase of a key being changed. -N names the *new* passphrase, so
+# the old one comes from -P, else the empty one or a prompt.
+fn load_private_key_old(text: StrView, p: @ParsedArgs) -> Option<Ed25519Key>
+    if p.is_set("old-passphrase")
+        return unlock(text, option_value(p, "old-passphrase"))
+    match parse_private(text, "")
+        Ok(key) => Some(key)
+        Err(error) =>
+            match error
+                KeyFileError.WrongPassphrase =>
+                    let prompted: String = read_passphrase("Enter old passphrase: ")
+                    defer span_from_strview(prompted.as_view()).secure_zero()
+                    unlock(text, prompted.as_view())
+                _ => key_error_option(error)
+
+# Append the bytes of `chunk` before the first newline to `out`; true when
+# the newline was in this chunk.
+fn take_line(chunk: [u8], count: i64, out: @&String) -> bool
+    for i in 0..count
+        let byte: u8 = chunk[i]
+        if byte == 10
+            return true
+        if byte != 13
+            out.push(byte)
+    false
+
+# Read one line from stdin in chunks, dropping the newline. Used for
+# passphrases and the overwrite answer; the caller turns echo off around a
+# passphrase.
+fn read_line() -> String
+    let stdin: Fd = fd_stdin()
+    var chunk: [128]u8
+    var out: String = string_new()
+    let buffer: [u8] = span_of_bytes<[128]u8>(@&chunk)
+    var done: bool = false
+    while not done
+        match stdin.read(buffer)
+            Ok(count) =>
+                if count <= 0
+                    break
+                done = take_line(@chunk, count, @&out)
+            Err(_) => break
+    out
+
+# Print `prompt`, read a line with echo off when stdin is a terminal, then
+# restore the terminal and end the line.
+fn read_passphrase(prompt: StrView) -> String
+    eprints(prompt)
+    var saved: Termios
+    var quieted: bool = false
+    match tcgetattr(0)
+        Ok(original) =>
+            saved = original
+            var quiet: Termios = original
+            quiet.c_lflag = quiet.c_lflag & NO_ECHO_MASK
+            match tcsetattr(0, @quiet, TcsetWhen.Now)
+                Ok(_) => quieted = true
+                Err(_) => pass
+        Err(_) => pass
+    let line: String = read_line()
+    if quieted
+        match tcsetattr(0, @saved, TcsetWhen.Now)
+            Ok(_) => pass
+            Err(_) => pass
+    eprints("\n")
+    line
+
+# ============================================================================
+# Files
+# ============================================================================
+
+# True when `path` may be replaced: it is absent, or the user answers yes.
+fn confirm_overwrite(path: StrView) -> bool
+    if not path_exists(path)
+        return true
+    var prompt: String = string_new()
+    format_into(@&prompt, "File {path} already exists. Overwrite (y/n)? ")
+    eprints(prompt.as_view())
+    let answer: String = read_line()
+    if answer.eq("y") or answer.eq("yes")
+        return true
+    eprints("Not overwriting.\n")
+    false
+
+fn read_key_file(path: StrView) -> Option<String>
+    match read_file(path)
+        Ok(text) => Some(text)
+        Err(error) =>
+            fail_io(CANNOT_READ, path, error)
+            None
+
+# Write a private key 0600 through a 0700 scratch directory in the key's own
+# directory: a rename then replaces `path` atomically and never exposes a
+# readable key. The scratch directory is removed on every path.
+fn write_private(path: StrView, content: StrView) -> Result<(), Errno>
+    var scratch: String = String.from(path)
+    scratch.push_str(".tmp.")
+    let pid: String = string_from_i64(process_id() as i64)
+    scratch.push_string(@pid)
+    mkdir(scratch.as_view(), MODE_PRIVATE_DIR)?
+    defer remove_dir_all(scratch.as_view())
+    let inside: String = path_join(scratch.as_view(), "key")
+    write_file(inside.as_view(), content)?
+    chmod(inside.as_view(), MODE_PRIVATE)?
+    rename(inside.as_view(), path)
+
+fn write_public(path: StrView, content: StrView) -> Result<(), Errno>
+    var public_path: String = String.from(path)
+    public_path.push_str(".pub")
+    write_file(public_path.as_view(), content)?
+    chmod(public_path.as_view(), MODE_PUBLIC)
+
+# ============================================================================
+# Reporting
+# ============================================================================
+
+fn print_line(text: StrView)
+    prints(text)
+    prints("\n")
+
+fn fail_text(message: StrView) -> i32
+    eprints("ssh-keygen: ")
+    eprints(message)
+    eprints("\n")
+    EXIT_FAIL
+
+fn fail_key(error: KeyFileError) -> i32
+    var message: String = error.describe()
+    eprints("ssh-keygen: ")
+    eprints(message.as_view())
+    eprints("\n")
+    EXIT_FAIL
+
+fn key_error_option(error: KeyFileError) -> Option<Ed25519Key>
+    fail_key(error)
+    None
+
+fn fail_io(action: StrView, path: StrView, error: Errno) -> i32
+    eprints("ssh-keygen: ")
+    eprints(action)
+    eprints(" ")
+    eprints(path)
+    eprints(": ")
+    eprints(error.message())
+    eprints("\n")
+    EXIT_FAIL
