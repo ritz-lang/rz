@@ -1,0 +1,873 @@
+# test/test_refs.ritz - loose refs, packed-refs, HEAD, reflogs and name
+# validation (lib/refs), with real git as the oracle.
+#
+# Each test makes a repository with the real git binary, reads or writes it
+# through lib.refs, and compares against `git rev-parse`, `git for-each-ref`,
+# `git check-ref-format`, `git reflog exists` or `git fsck --strict`.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs {
+    is_file,
+    mkdir,
+    path_join,
+    read_file,
+    remove_dir_all,
+    symlink,
+    write_file,
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.process { ProcessResult }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.string { String, string_from, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, buf_eq, exec_capture, sandbox_path }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.refs {
+    HeadValue,
+    MAX_SYMREF_DEPTH,
+    RefError,
+    RefNameError,
+    RefRecord,
+    RefStore,
+    RefValue,
+    ReflogEntry,
+    check_ref_name,
+    filter_packed_refs,
+    is_valid_ref_name,
+    parse_packed_refs,
+}
+import lib.refs.error { require_ref_name }
+
+const GIT: StrView = "/usr/bin/git"
+const DIR_MODE: i32 = 493
+const ZERO_SHA1: StrView = "0000000000000000000000000000000000000000"
+
+fn git_env() -> [3]StrView
+    ["GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "LC_ALL=C"]
+
+fn empty_capture() -> Captured
+    let status: ProcessResult = ProcessResult { exit_code: -1, signaled: 0, signal: 0 }
+    Captured { status: status, out: vec_new<u8>(), err: vec_new<u8>() }
+
+# Run `bin` and require exit 0.
+[[test_helper]]
+fn capture_ok(bin: StrView, args: Span<StrView>, env: Span<StrView>) -> Captured
+    match exec_capture(bin, args, env, "")
+        Ok(c) =>
+            if c.status.exit_code != 0
+                assert false, "the child process exits 0"
+            c
+        Err(_) =>
+            assert false, "the child process spawns"
+            empty_capture()
+
+# Run `bin`, whatever its exit status.
+[[test_helper]]
+fn capture_any(bin: StrView, args: Span<StrView>, env: Span<StrView>) -> Captured
+    match exec_capture(bin, args, env, "")
+        Ok(c) => c
+        Err(_) =>
+            assert false, "the child process spawns"
+            empty_capture()
+
+fn trimmed(c: @Captured) -> StrView
+    c.output().as_strview().trim()
+
+[[test_helper]]
+fn read_text(path: StrView) -> String
+    match read_file(path)
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the file is readable"
+            string_new()
+
+# A fresh sandbox directory named by `suffix`.
+[[test_helper]]
+fn make_root(suffix: StrView) -> String
+    let root: String = sandbox_path("5216", suffix)
+    match remove_dir_all(root.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    match mkdir(root.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sandbox root is created"
+    root
+
+# `git init` and a user identity; returns the `.git` directory.
+[[test_helper]]
+fn git_init(root: StrView) -> String
+    let env = git_env()
+    let init_args: [3]StrView = ["init", "-q", root]
+    capture_ok(GIT, @init_args, @env)
+    let name_args: [5]StrView = ["-C", root, "config", "user.name", "A U Thor"]
+    capture_ok(GIT, @name_args, @env)
+    let email_args: [5]StrView = ["-C", root, "config", "user.email", "a@example.com"]
+    capture_ok(GIT, @email_args, @env)
+    path_join(root, ".git")
+
+[[test_helper]]
+fn git_rev_parse(root: StrView, rev: StrView, env: Span<StrView>) -> String
+    let args: [4]StrView = ["-C", root, "rev-parse", rev]
+    let capture: Captured = capture_ok(GIT, @args, env)
+    string_from(trimmed(@capture))
+
+# Write `name` in the worktree at `root`, stage everything and commit it;
+# returns the new commit's hex ID.
+[[test_helper]]
+fn commit_file(root: StrView, name: StrView, content: StrView, message: StrView) -> String
+    let env = git_env()
+    let file: String = path_join(root, name)
+    match write_file(file.as_view(), content)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the worktree file is written"
+    let add_args: [4]StrView = ["-C", root, "add", "-A"]
+    capture_ok(GIT, @add_args, @env)
+    let commit_args: [5]StrView = ["-C", root, "commit", "-m", message]
+    capture_ok(GIT, @commit_args, @env)
+    git_rev_parse(root, "HEAD", @env)
+
+[[test_helper]]
+fn sha1(text: StrView) -> ObjectId
+    match ObjectId.parse(text)
+        Ok(id) => id
+        Err(_) =>
+            assert false, "a valid SHA-1 ID"
+            var zeros: [20]u8
+            ObjectId.Sha1(zeros)
+
+[[test_helper]]
+fn zero_id() -> ObjectId
+    var zeros: [20]u8
+    ObjectId.Sha1(zeros)
+
+# Write `content` to the loose ref `name` under `git_dir`, making its parents.
+[[test_helper]]
+fn write_ref(git_dir: StrView, name: StrView, content: StrView)
+    var dir: String = string_from(git_dir)
+    var rest: StrView = name
+    loop
+        let slash: i64 = rest.find_byte('/')
+        if slash >= rest.len
+            break
+        let component: StrView = rest.take(slash)
+        let next: String = path_join(dir.as_view(), component)
+        match mkdir(next.as_view(), DIR_MODE)
+            Ok(_) => pass
+            Err(e) =>
+                match e
+                    Errno.Exist => pass
+                    _ =>
+                        assert false, "a ref parent directory is created"
+        dir = next
+        rest = rest.skip(slash + 1)
+    let path: String = path_join(git_dir, name)
+    match write_file(path.as_view(), content)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the ref file is written"
+
+[[test_helper]]
+fn pack_refs(root: StrView)
+    let env = git_env()
+    let args: [4]StrView = ["-C", root, "pack-refs", "--all"]
+    capture_ok(GIT, @args, @env)
+
+# The index of the record named `name`, or None.
+[[test_helper]]
+fn find_record(records: @Vec<RefRecord>, name: StrView) -> Option<i64>
+    for i in 0..records.len()
+        if records[i].name.as_view().eq(name)
+            return Some(i)
+    None
+
+# Every record as `for-each-ref --format=%(refname)%09%(objectname)%09%(*objectname)`.
+fn render_records(records: @Vec<RefRecord>) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    for i in 0..records.len()
+        out.push_view(records[i].name.as_view())
+        out.push(9)
+        let hex: String = records[i].id.to_hex()
+        out.push_view(hex.as_view())
+        out.push(9)
+        match records[i].peeled
+            Some(id) =>
+                let peeled: String = id.to_hex()
+                out.push_view(peeled.as_view())
+            None => pass
+        out.push(10)
+    out
+
+[[test]]
+fn test_check_ref_name_matches_git() -> i32
+    let env = git_env()
+    let names: [25]StrView = [
+        "refs/heads/main",
+        "refs/tags/v1.0",
+        "refs/heads/a/b/c",
+        "refs/heads/@",
+        "refs/heads/a]b",
+        "refs/heads/a{b}c",
+        "refs/heads/a.b",
+        "refs/heads/a./b",
+        "refs/heads/a.locked",
+        "refs/heads/foo.lock.x",
+        "foo",
+        "@",
+        "refs/heads/a..b",
+        "refs/heads/a.lock",
+        "refs/heads/.a",
+        "refs/heads/a.",
+        "refs//heads/a",
+        "/refs/heads/a",
+        "refs/heads/a/",
+        "refs/heads/a@{b",
+        "refs/heads/a b",
+        "refs/heads/a~b",
+        "refs/heads/a^b",
+        "refs/heads/a:b",
+        "refs/heads/a\\b"
+    ]
+    for name in names
+        let ours: bool = match check_ref_name(name)
+            Ok(_) => true
+            Err(_) => false
+        assert is_valid_ref_name(name) == ours, "the predicate agrees with check_ref_name"
+        let args: [2]StrView = ["check-ref-format", name]
+        let capture: Captured = capture_any(GIT, @args, @env)
+        let git_ok: bool = capture.status.exit_code == 0
+        assert ours == git_ok, "our rule agrees with git check-ref-format"
+
+    match require_ref_name("refs/heads/main")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a valid name passes require_ref_name"
+    match require_ref_name("bad")
+        Err(e) =>
+            match e
+                RefError.InvalidName(reason) =>
+                    assert reason.describe().len() > 0, "the reason describes itself"
+                _ =>
+                    assert false, "an invalid name is InvalidName"
+        Ok(_) =>
+            assert false, "require_ref_name refuses an invalid name"
+    0
+
+[[test]]
+fn test_check_ref_name_refuses_control_bytes_and_overlong_names() -> i32
+    let env = git_env()
+    var control: String = string_from("refs/heads/a")
+    control.push(1)
+    control.push_str("b")
+    let control_view: StrView = control.as_view()
+    let args: [2]StrView = ["check-ref-format", control_view]
+    let capture: Captured = capture_any(GIT, @args, @env)
+    assert capture.status.exit_code != 0, "git refuses a control byte"
+    match check_ref_name(control_view)
+        Err(reason) =>
+            match reason
+                RefNameError.ForbiddenByte(b) =>
+                    assert b == 1, "the forbidden byte is named"
+                _ =>
+                    assert false, "a control byte is ForbiddenByte"
+        Ok(_) =>
+            assert false, "our rule refuses a control byte"
+
+    var long: String = string_from("refs/heads/")
+    for _ in 0..1100
+        long.push('a')
+    match check_ref_name(long.as_view())
+        Err(reason) =>
+            match reason
+                RefNameError.TooLong(_) => pass
+                _ =>
+                    assert false, "an overlong name is TooLong"
+        Ok(_) =>
+            assert false, "the length cap is enforced"
+    0
+
+[[test]]
+fn test_head_is_symbolic_and_unborn_then_detached() -> i32
+    let root: String = make_root("head")
+    let git_dir: String = git_init(root.as_view())
+    let store: RefStore = RefStore.open(git_dir.as_view(), HashKind.Sha1)
+    assert store.hash_kind() == HashKind.Sha1, "the store keeps its hash kind"
+    assert store.git_dir().eq(git_dir.as_view()), "the store keeps its .git directory"
+
+    match store.read_head()
+        Ok(head) =>
+            match head
+                HeadValue.Symbolic(target) =>
+                    assert target.starts_with("refs/heads/"), "a fresh HEAD names a branch"
+                    match store.resolve(target.as_view())
+                        Ok(value) =>
+                            match value
+                                Some(_) =>
+                                    assert false, "an unborn branch resolves to nothing"
+                                None => pass
+                        Err(_) =>
+                            assert false, "resolving an unborn branch succeeds"
+                HeadValue.Detached(_) =>
+                    assert false, "a fresh HEAD is symbolic"
+        Err(_) =>
+            assert false, "HEAD reads"
+
+    let commit: String = commit_file(root.as_view(), "a.txt", "one\n", "one")
+    match store.read_head()
+        Ok(head) =>
+            match head
+                HeadValue.Symbolic(target) =>
+                    match store.resolve(target.as_view())
+                        Ok(value) =>
+                            match value
+                                Some(id) =>
+                                    let found: String = id.to_hex()
+                                    assert found.eq(commit.as_view()), "HEAD resolves to the commit"
+                                None =>
+                                    assert false, "the branch is born"
+                        Err(_) =>
+                            assert false, "the branch resolves"
+                HeadValue.Detached(_) =>
+                    assert false, "committing keeps HEAD symbolic"
+        Err(_) =>
+            assert false, "HEAD reads after a commit"
+
+    let env = git_env()
+    let detach_args: [6]StrView = [
+        "-C", root.as_view(), "checkout", "-q", "--detach", commit.as_view()
+    ]
+    capture_ok(GIT, @detach_args, @env)
+    match store.read_head()
+        Ok(head) =>
+            match head
+                HeadValue.Detached(id) =>
+                    assert id.to_hex().eq(commit.as_view()), "detached HEAD holds the commit"
+                HeadValue.Symbolic(_) =>
+                    assert false, "a detached HEAD is not symbolic"
+        Err(_) =>
+            assert false, "detached HEAD reads"
+
+    match store.read_loose("refs/heads/master")
+        Ok(value) =>
+            match value
+                Some(ref_value) =>
+                    match ref_value
+                        RefValue.Direct(id) =>
+                            let found: String = id.to_hex()
+                            assert found.eq(commit.as_view()), "the loose branch is the commit"
+                        RefValue.Symbolic(_) =>
+                            assert false, "a branch is a direct ref"
+                None =>
+                    assert false, "the loose branch exists"
+        Err(_) =>
+            assert false, "the loose branch reads"
+    0
+
+[[test]]
+fn test_packed_refs_read_peeled_lines_and_header() -> i32
+    let root: String = make_root("packed")
+    let git_dir: String = git_init(root.as_view())
+    let commit: String = commit_file(root.as_view(), "a.txt", "one\n", "one")
+    let env = git_env()
+    let tag_args: [7]StrView = ["-C", root.as_view(), "tag", "-a", "v1", "-m", "release"]
+    capture_ok(GIT, @tag_args, @env)
+    pack_refs(root.as_view())
+
+    let packed_text: String = read_text(path_join(git_dir.as_view(), "packed-refs").as_view())
+    assert packed_text.as_view().starts_with("# pack-refs with:"), "git wrote the header"
+
+    let store: RefStore = RefStore.open(git_dir.as_view(), HashKind.Sha1)
+    let records: Vec<RefRecord> = match store.read_packed()
+        Ok(value) => value
+        Err(_) =>
+            assert false, "packed-refs parses"
+            vec_new<RefRecord>()
+
+    let tag_id: String = git_rev_parse(root.as_view(), "refs/tags/v1", @env)
+    let peeled_id: String = git_rev_parse(root.as_view(), "v1^{commit}", @env)
+    match find_record(@records, "refs/tags/v1")
+        Some(i) =>
+            assert records[i].id.to_hex().eq(tag_id.as_view()), "the tag object ID"
+            match records[i].peeled
+                Some(id) =>
+                    assert id.to_hex().eq(peeled_id.as_view()), "the peeled commit"
+                None =>
+                    assert false, "the annotated tag records its peeled commit"
+        None =>
+            assert false, "the tag is packed"
+
+    match find_record(@records, "refs/heads/master")
+        Some(i) =>
+            assert records[i].id.to_hex().eq(commit.as_view()), "the branch ID"
+            match records[i].peeled
+                Some(_) =>
+                    assert false, "a branch has no peeled line"
+                None => pass
+        None =>
+            assert false, "the branch is packed"
+    0
+
+[[test]]
+fn test_loose_ref_wins_over_packed() -> i32
+    let root: String = make_root("loose-wins")
+    let git_dir: String = git_init(root.as_view())
+    let first: String = commit_file(root.as_view(), "a.txt", "one\n", "one")
+    let second: String = commit_file(root.as_view(), "a.txt", "two\n", "two")
+    let env = git_env()
+    pack_refs(root.as_view())
+
+    let store: RefStore = RefStore.open(git_dir.as_view(), HashKind.Sha1)
+    let packed: Vec<RefRecord> = match store.read_packed()
+        Ok(value) => value
+        Err(_) =>
+            assert false, "packed-refs parses"
+            vec_new<RefRecord>()
+    match find_record(@packed, "refs/heads/master")
+        Some(i) =>
+            assert packed[i].id.to_hex().eq(second.as_view()), "packed holds the newer commit"
+        None =>
+            assert false, "the branch is packed"
+
+    let update_args: [5]StrView = [
+        "-C", root.as_view(), "update-ref", "refs/heads/master", first.as_view()
+    ]
+    capture_ok(GIT, @update_args, @env)
+    let loose_path: String = path_join(git_dir.as_view(), "refs/heads/master")
+    assert is_file(loose_path.as_view()), "git wrote a loose ref"
+
+    match store.resolve("refs/heads/master")
+        Ok(value) =>
+            match value
+                Some(id) =>
+                    assert id.to_hex().eq(first.as_view()), "the loose ref wins"
+                None =>
+                    assert false, "the branch resolves"
+        Err(_) =>
+            assert false, "the branch resolves without error"
+    0
+
+[[test]]
+fn test_symbolic_refs_resolve_and_stop_at_the_depth_cap() -> i32
+    let root: String = make_root("symref")
+    let git_dir: String = git_init(root.as_view())
+    let commit: String = commit_file(root.as_view(), "a.txt", "one\n", "one")
+    let store: RefStore = RefStore.open(git_dir.as_view(), HashKind.Sha1)
+
+    write_ref(git_dir.as_view(), "refs/heads/s6", "ref: refs/heads/master\n")
+    write_ref(git_dir.as_view(), "refs/heads/s5", "ref: refs/heads/s6\n")
+    write_ref(git_dir.as_view(), "refs/heads/s4", "ref: refs/heads/s5\n")
+    write_ref(git_dir.as_view(), "refs/heads/s3", "ref: refs/heads/s4\n")
+    write_ref(git_dir.as_view(), "refs/heads/s2", "ref: refs/heads/s3\n")
+    write_ref(git_dir.as_view(), "refs/heads/s1", "ref: refs/heads/s2\n")
+
+    match store.resolve("refs/heads/s2")
+        Ok(value) =>
+            match value
+                Some(id) =>
+                    assert id.to_hex().eq(commit.as_view()), "MAX_SYMREF_DEPTH symbolic refs follow"
+                None =>
+                    assert false, "the chain resolves"
+        Err(_) =>
+            assert false, "the chain resolves without error"
+
+    match store.resolve("refs/heads/s1")
+        Ok(_) =>
+            assert false, "one symbolic ref past the cap is refused"
+        Err(e) =>
+            match e
+                RefError.SymrefTooDeep => pass
+                _ =>
+                    assert false, "the depth cap names SymrefTooDeep"
+    0
+
+[[test]]
+fn test_list_matches_git_for_each_ref() -> i32
+    let root: String = make_root("for-each-ref")
+    let git_dir: String = git_init(root.as_view())
+    let commit: String = commit_file(root.as_view(), "a.txt", "one\n", "one")
+    let env = git_env()
+
+    let branch_args: [5]StrView = ["-C", root.as_view(), "branch", "topic", commit.as_view()]
+    capture_ok(GIT, @branch_args, @env)
+    let nested_args: [5]StrView = ["-C", root.as_view(), "branch", "feature/x/y", commit.as_view()]
+    capture_ok(GIT, @nested_args, @env)
+    let light_args: [5]StrView = ["-C", root.as_view(), "tag", "light", commit.as_view()]
+    capture_ok(GIT, @light_args, @env)
+    let annotated_args: [7]StrView = ["-C", root.as_view(), "tag", "-a", "v1", "-m", "release"]
+    capture_ok(GIT, @annotated_args, @env)
+    pack_refs(root.as_view())
+
+    let store: RefStore = RefStore.open(git_dir.as_view(), HashKind.Sha1)
+    let records: Vec<RefRecord> = match store.list()
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the ref list builds"
+            vec_new<RefRecord>()
+    let ours: Vec<u8> = render_records(@records)
+
+    let format: StrView = "--format=%(refname)%09%(objectname)%09%(*objectname)"
+    let args: [4]StrView = ["-C", root.as_view(), "for-each-ref", format]
+    let capture: Captured = capture_ok(GIT, @args, @env)
+    let ours_view: StrView = ours.as_view()
+    assert buf_eq(span_from_strview(ours_view), capture.output()), "for-each-ref output matches"
+    0
+
+[[test]]
+fn test_update_ref_matches_git_and_passes_fsck() -> i32
+    let root: String = make_root("update")
+    let git_dir: String = git_init(root.as_view())
+    let commit: String = commit_file(root.as_view(), "a.txt", "one\n", "one")
+    let env = git_env()
+    let store: RefStore = RefStore.open(git_dir.as_view(), HashKind.Sha1)
+    let id: ObjectId = sha1(commit.as_view())
+
+    match store.update("refs/heads/new", id, None, None)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a new direct ref is written"
+    let path: String = path_join(git_dir.as_view(), "refs/heads/new")
+    let written: String = read_text(path.as_view())
+    assert written.as_view().trim().eq(commit.as_view()), "the ref file holds the ID and a newline"
+    let seen: String = git_rev_parse(root.as_view(), "refs/heads/new", @env)
+    assert seen.eq(commit.as_view()), "git reads the ref"
+
+    match store.update("refs/heads/new", id, Some(zero_id()), None)
+        Ok(_) =>
+            assert false, "the zero old value requires the ref not to exist"
+        Err(e) =>
+            match e
+                RefError.OldValueMismatch => pass
+                _ =>
+                    assert false, "an existing ref mismatches a zero old value"
+
+    let other: ObjectId = sha1("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    match store.update("refs/heads/new", id, Some(other), None)
+        Ok(_) =>
+            assert false, "a different old value is refused"
+        Err(e) =>
+            match e
+                RefError.OldValueMismatch => pass
+                _ =>
+                    assert false, "a wrong old value is OldValueMismatch"
+
+    match store.update("refs/heads/new", id, Some(id), None)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the matching old value is accepted"
+
+    match store.update("refs/heads/feature/x/y", id, None, None)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a nested ref name creates its directories"
+    let nested: String = git_rev_parse(root.as_view(), "refs/heads/feature/x/y", @env)
+    assert nested.eq(commit.as_view()), "git reads the nested ref"
+
+    let fsck_args: [5]StrView = ["-C", root.as_view(), "fsck", "--strict", "--no-progress"]
+    capture_ok(GIT, @fsck_args, @env)
+    0
+
+[[test]]
+fn test_update_ref_refuses_an_existing_lock() -> i32
+    let root: String = make_root("lock")
+    let git_dir: String = git_init(root.as_view())
+    let commit: String = commit_file(root.as_view(), "a.txt", "one\n", "one")
+    let store: RefStore = RefStore.open(git_dir.as_view(), HashKind.Sha1)
+    let id: ObjectId = sha1(commit.as_view())
+
+    let lock: String = path_join(git_dir.as_view(), "refs/heads/locked.lock")
+    match write_file(lock.as_view(), "held\n")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the lock file is written"
+
+    match store.update("refs/heads/locked", id, None, None)
+        Ok(_) =>
+            assert false, "a held lock refuses the update"
+        Err(e) =>
+            match e
+                RefError.Locked => pass
+                _ =>
+                    assert false, "a held lock is Locked"
+    let path: String = path_join(git_dir.as_view(), "refs/heads/locked")
+    assert not is_file(path.as_view()), "the held lock left the ref unchanged"
+    0
+
+[[test]]
+fn test_delete_ref_removes_loose_and_packed_storage() -> i32
+    let root: String = make_root("delete")
+    let git_dir: String = git_init(root.as_view())
+    let commit: String = commit_file(root.as_view(), "a.txt", "one\n", "one")
+    let env = git_env()
+    let store: RefStore = RefStore.open(git_dir.as_view(), HashKind.Sha1)
+    let id: ObjectId = sha1(commit.as_view())
+
+    match store.update("refs/heads/loose", id, None, None)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the loose ref is written"
+    match store.delete("refs/heads/loose", None)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the loose ref is deleted"
+    let loose_path: String = path_join(git_dir.as_view(), "refs/heads/loose")
+    assert not is_file(loose_path.as_view()), "the loose file is gone"
+    let loose_args: [4]StrView = ["-C", root.as_view(), "rev-parse", "refs/heads/loose"]
+    let loose_capture: Captured = capture_any(GIT, @loose_args, @env)
+    assert loose_capture.status.exit_code != 0, "git no longer sees the loose ref"
+
+    let branch_args: [5]StrView = ["-C", root.as_view(), "branch", "packed", commit.as_view()]
+    capture_ok(GIT, @branch_args, @env)
+    pack_refs(root.as_view())
+    let packed: Vec<RefRecord> = match store.read_packed()
+        Ok(value) => value
+        Err(_) =>
+            assert false, "packed-refs parses"
+            vec_new<RefRecord>()
+    match find_record(@packed, "refs/heads/packed")
+        Some(_) => pass
+        None =>
+            assert false, "the branch is packed"
+
+    match store.delete("refs/heads/packed", None)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the packed ref is deleted"
+    let after: Vec<RefRecord> = match store.read_packed()
+        Ok(value) => value
+        Err(_) =>
+            assert false, "packed-refs parses after the rewrite"
+            vec_new<RefRecord>()
+    match find_record(@after, "refs/heads/packed")
+        Some(_) =>
+            assert false, "the packed entry is gone"
+        None => pass
+    let packed_args: [4]StrView = ["-C", root.as_view(), "rev-parse", "refs/heads/packed"]
+    let packed_capture: Captured = capture_any(GIT, @packed_args, @env)
+    assert packed_capture.status.exit_code != 0, "git no longer sees the packed ref"
+    match store.resolve("refs/heads/master")
+        Ok(value) =>
+            match value
+                Some(resolved) =>
+                    let found: String = resolved.to_hex()
+                    assert found.eq(commit.as_view()), "another ref survives the rewrite"
+                None =>
+                    assert false, "the surviving ref resolves"
+        Err(_) =>
+            assert false, "the surviving ref resolves without error"
+
+    let fsck_args: [5]StrView = ["-C", root.as_view(), "fsck", "--strict", "--no-progress"]
+    capture_ok(GIT, @fsck_args, @env)
+    0
+
+[[test]]
+fn test_reflog_append_uses_gits_line_format() -> i32
+    let root: String = make_root("reflog")
+    let git_dir: String = git_init(root.as_view())
+    let first: String = commit_file(root.as_view(), "a.txt", "one\n", "one")
+    let second: String = commit_file(root.as_view(), "a.txt", "two\n", "two")
+    let store: RefStore = RefStore.open(git_dir.as_view(), HashKind.Sha1)
+    let first_id: ObjectId = sha1(first.as_view())
+    let second_id: ObjectId = sha1(second.as_view())
+
+    let entry: ReflogEntry = ReflogEntry {
+        ident: "A U Thor <a@example.com>",
+        time: 1700000000,
+        timezone: "+0000",
+        message: "commit: one"
+    }
+    match store.append_reflog("refs/heads/logged", None, first_id, @entry)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the first reflog line is appended"
+
+    let log_path: String = path_join(git_dir.as_view(), "logs/refs/heads/logged")
+    var expected: String = string_with_cap(160)
+    format_into(@&expected, "{ZERO_SHA1} {first.as_view()} ")
+    format_into(@&expected, "A U Thor <a@example.com> 1700000000 +0000\tcommit: one\n")
+    let first_line: String = read_text(log_path.as_view())
+    assert first_line.eq(expected.as_view()), "the reflog line matches git's format"
+
+    let entry2: ReflogEntry = ReflogEntry {
+        ident: "A U Thor <a@example.com>",
+        time: 1700000001,
+        timezone: "-0500",
+        message: "commit: two"
+    }
+    match store.append_reflog("refs/heads/logged", Some(first_id), second_id, @entry2)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the second reflog line is appended"
+    format_into(@&expected, "{first.as_view()} {second.as_view()} ")
+    format_into(@&expected, "A U Thor <a@example.com> 1700000001 -0500\tcommit: two\n")
+    let text: String = read_text(log_path.as_view())
+    assert text.as_view().ends_with(expected.as_view()), "the second line is appended"
+
+    let env = git_env()
+    let exists_args: [5]StrView = ["-C", root.as_view(), "reflog", "exists", "refs/heads/logged"]
+    capture_ok(GIT, @exists_args, @env)
+
+    let bad: ReflogEntry = ReflogEntry {
+        ident: "A U Thor <a@example.com>",
+        time: 1700000002,
+        timezone: "+00x0",
+        message: "bad"
+    }
+    let before: String = read_text(log_path.as_view())
+    match store.append_reflog("refs/heads/logged", Some(second_id), second_id, @bad)
+        Ok(_) =>
+            assert false, "a bad timezone is refused"
+        Err(e) =>
+            match e
+                RefError.BadTimezone => pass
+                _ =>
+                    assert false, "a bad timezone is BadTimezone"
+    let after_bad: String = read_text(log_path.as_view())
+    assert after_bad.eq(before.as_view()), "a refused append writes nothing"
+    0
+
+[[test]]
+fn test_update_ref_appends_its_reflog() -> i32
+    let root: String = make_root("update-reflog")
+    let git_dir: String = git_init(root.as_view())
+    let commit: String = commit_file(root.as_view(), "a.txt", "one\n", "one")
+    let store: RefStore = RefStore.open(git_dir.as_view(), HashKind.Sha1)
+    let id: ObjectId = sha1(commit.as_view())
+    let entry: ReflogEntry = ReflogEntry {
+        ident: "A U Thor <a@example.com>",
+        time: 1700000000,
+        timezone: "+0000",
+        message: "branch: created"
+    }
+
+    match store.update("refs/heads/logged", id, Some(zero_id()), Some(entry))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the update writes the ref and its reflog"
+    let log_path: String = path_join(git_dir.as_view(), "logs/refs/heads/logged")
+    var expected: String = string_with_cap(160)
+    format_into(@&expected, "{ZERO_SHA1} {commit.as_view()} ")
+    format_into(@&expected, "A U Thor <a@example.com> 1700000000 +0000\tbranch: created\n")
+    assert read_text(log_path.as_view()).eq(expected.as_view()), "the update wrote one reflog line"
+    0
+
+[[test]]
+fn test_confined_refs_refuse_a_symlinked_ref_file() -> i32
+    let root: String = make_root("symlink")
+    let git_dir: String = git_init(root.as_view())
+    let commit: String = commit_file(root.as_view(), "a.txt", "one\n", "one")
+    let outside: String = path_join(root.as_view(), "outside.txt")
+    match write_file(outside.as_view(), commit.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the outside file is written"
+    let link: String = path_join(git_dir.as_view(), "refs/heads/evil")
+    match symlink(outside.as_view(), link.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the ref symlink is made"
+
+    let store: RefStore = RefStore.open(git_dir.as_view(), HashKind.Sha1)
+    match store.read_loose("refs/heads/evil")
+        Ok(_) =>
+            assert false, "a symlinked ref file is refused"
+        Err(e) =>
+            match e
+                RefError.UnsafePath => pass
+                _ =>
+                    assert false, "a symlinked ref is UnsafePath"
+    0
+
+[[test]]
+fn test_read_loose_names_an_unparseable_file_and_an_invalid_name() -> i32
+    let root: String = make_root("bad-loose")
+    let git_dir: String = git_init(root.as_view())
+    let store: RefStore = RefStore.open(git_dir.as_view(), HashKind.Sha1)
+    write_ref(git_dir.as_view(), "refs/heads/garbage", "not a ref value\n")
+
+    match store.read_loose("refs/heads/garbage")
+        Ok(_) =>
+            assert false, "a file that is not a ref is refused"
+        Err(e) =>
+            match e
+                RefError.NotARef => pass
+                _ =>
+                    assert false, "an unparseable ref file is NotARef"
+
+    match store.read_loose("bad")
+        Ok(_) =>
+            assert false, "an invalid name is refused"
+        Err(e) =>
+            match e
+                RefError.InvalidName(_) => pass
+                _ =>
+                    assert false, "an invalid name is InvalidName"
+    0
+
+[[test]]
+fn test_update_ref_refuses_a_symbolic_ref() -> i32
+    let root: String = make_root("symref-update")
+    let git_dir: String = git_init(root.as_view())
+    let commit: String = commit_file(root.as_view(), "a.txt", "one\n", "one")
+    let store: RefStore = RefStore.open(git_dir.as_view(), HashKind.Sha1)
+    let id: ObjectId = sha1(commit.as_view())
+    write_ref(git_dir.as_view(), "refs/heads/alias", "ref: refs/heads/master\n")
+
+    match store.update("refs/heads/alias", id, None, None)
+        Ok(_) =>
+            assert false, "a direct update of a symbolic ref is refused"
+        Err(e) =>
+            match e
+                RefError.SymbolicRef => pass
+                _ =>
+                    assert false, "a symbolic ref is SymbolicRef"
+
+    match store.update("bad", id, None, None)
+        Ok(_) =>
+            assert false, "an invalid name is refused before the write"
+        Err(e) =>
+            match e
+                RefError.InvalidName(_) => pass
+                _ =>
+                    assert false, "an invalid update name is InvalidName"
+    0
+
+const PACKED_SAMPLE: StrView = "# header\n1 refs/heads/a\n2 refs/tags/t\n^3\n4 refs/heads/b\n"
+
+const PACKED_WITHOUT_TAG: StrView = "# header\n1 refs/heads/a\n4 refs/heads/b\n"
+
+[[test]]
+fn test_filter_packed_refs_removes_a_ref_and_its_peel() -> i32
+    let filtered: String = filter_packed_refs(PACKED_SAMPLE, "refs/tags/t")
+    assert filtered.eq(PACKED_WITHOUT_TAG), "the tag line and its peel are gone"
+
+    let untouched: String = filter_packed_refs(PACKED_SAMPLE, "refs/heads/zzz")
+    assert untouched.eq(PACKED_SAMPLE), "an absent name leaves the text intact"
+    0
+
+[[test]]
+fn test_parse_packed_refs_rejects_corrupt_lines() -> i32
+    match parse_packed_refs("# pack-refs with: peeled sorted\nnot-a-ref\n", HashKind.Sha1)
+        Ok(_) =>
+            assert false, "a line that is not an ID and a name is refused"
+        Err(e) =>
+            match e
+                RefError.CorruptPackedRefs(line) =>
+                    assert line == 2, "the bad line is named"
+                _ =>
+                    assert false, "a corrupt line is CorruptPackedRefs"
+
+    let peeled_only: StrView = "^aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
+    match parse_packed_refs(peeled_only, HashKind.Sha1)
+        Ok(_) =>
+            assert false, "a peeled line with no ref is refused"
+        Err(e) =>
+            match e
+                RefError.CorruptPackedRefs(line) =>
+                    assert line == 1, "the peeled line is named"
+                _ =>
+                    assert false, "a stray peeled line is CorruptPackedRefs"
+    0

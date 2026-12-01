@@ -1,0 +1,117 @@
+# refs/packed: the `packed-refs` file: parsed records and line filtering.
+#
+# A `# pack-refs with:` header is ignored, a `^` line after a ref records the
+# commit an annotated tag points at, and everything else is `<id> <refname>`.
+# The file is untrusted, so every line and every ID is checked. The result
+# owns its names, so it may outlive the text it was parsed from.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_with_cap }
+import ritzlib.strview { SplitPair, StrView }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.refs.error { RefError, require_ref_name }
+
+# One packed ref: the object ID and, for an annotated tag, the peeled commit.
+pub struct RefRecord
+    name: String                    # owned
+    id: ObjectId
+    peeled: Option<ObjectId>
+
+# Every record in `text`, peeled lines included, in file order.
+# Err(CorruptPackedRefs) names the first line that does not parse.
+pub fn parse_packed_refs(text: StrView, kind: HashKind) -> Result<Vec<RefRecord>, RefError>
+    var out: Vec<RefRecord> = vec_new<RefRecord>()
+    var rest: StrView = text
+    var line_number: i64 = 0
+    var last: i64 = -1
+    while not rest.is_empty()
+        let newline: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(newline).trim()
+        line_number += 1
+        last = absorb_line(@&out, kind, line, line_number, last)?
+        if newline >= rest.len
+            break
+        rest = rest.skip(newline + 1)
+    Ok(out)
+
+# Fold one trimmed line into `out`; returns the index a following peeled line
+# applies to, or -1 when the line was not a ref.
+fn absorb_line(
+    out: @&Vec<RefRecord>,
+    kind: HashKind,
+    line: StrView,
+    line_number: i64,
+    last: i64
+) -> Result<i64, RefError>
+    if line.is_empty() or line.get(0) == '#'
+        return Ok(last)
+    if line.get(0) == '^'
+        return absorb_peeled(out, kind, line, line_number, last)
+    let pair: SplitPair = match line.split_once(' ')
+        Some(value) => value
+        None => return Err(RefError.CorruptPackedRefs(line_number))
+    let id: ObjectId = match ObjectId.parse(pair.before)
+        Ok(value) => value
+        Err(_) => return Err(RefError.CorruptPackedRefs(line_number))
+    if id.kind() != kind
+        return Err(RefError.CorruptPackedRefs(line_number))
+    require_ref_name(pair.after)?
+    out.push(RefRecord { name: string_from(pair.after), id: id, peeled: None })
+    Ok(out.len() - 1)
+
+# Fold a `^<peeled-id>` line onto the ref before it.
+fn absorb_peeled(
+    out: @&Vec<RefRecord>,
+    kind: HashKind,
+    line: StrView,
+    line_number: i64,
+    last: i64
+) -> Result<i64, RefError>
+    if last < 0
+        return Err(RefError.CorruptPackedRefs(line_number))
+    let peeled: ObjectId = match ObjectId.parse(line.skip(1))
+        Ok(value) => value
+        Err(_) => return Err(RefError.CorruptPackedRefs(line_number))
+    if peeled.kind() != kind
+        return Err(RefError.CorruptPackedRefs(line_number))
+    out[last].peeled = Some(peeled)
+    Ok(-1)
+
+# `text` with the line naming `name` and the peeled line after it removed.
+# Header and other lines are copied byte for byte.
+pub fn filter_packed_refs(text: StrView, name: StrView) -> String
+    var out: String = string_with_cap(text.len)
+    var rest: StrView = text
+    var skip_peeled: bool = false
+    while not rest.is_empty()
+        let newline: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(newline)
+        let trimmed: StrView = line.trim()
+        var keep: bool = true
+        if skip_peeled and trimmed.starts_with("^")
+            skip_peeled = false
+            keep = false
+        else
+            skip_peeled = false
+            if ref_line_is(name, trimmed)
+                keep = false
+                skip_peeled = true
+        if keep
+            out.push_str(line)
+            if newline < rest.len
+                out.push('\n')
+        if newline >= rest.len
+            break
+        rest = rest.skip(newline + 1)
+    out
+
+# True when `trimmed` is the `<id> <name>` line for `name`.
+fn ref_line_is(name: StrView, trimmed: StrView) -> bool
+    if trimmed.is_empty() or trimmed.get(0) == '#'
+        return false
+    match trimmed.split_once(' ')
+        Some(pair) => pair.after.eq(name)
+        None => false
