@@ -1,0 +1,136 @@
+# cat: copy files or standard input to standard output.
+#
+# The input is read in chunks and each chunk written as it arrives; the
+# whole file is never held at once. `-n` numbers every line, `-b` numbers
+# only non-blank lines and overrides `-n`. A line number is six digits wide
+# and followed by a tab, as GNU cat prints it. A missing path and `-` both
+# mean standard input. `--` ends the flags.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_open, fd_stdin, O_RDONLY }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new, string_from_i64 }
+import ritzlib.strview { StrView }
+import coreutils.tool {
+    EXIT_FAIL, EXIT_OK, EXIT_USAGE, ToolOutput,
+    help_output, report_read_error, wants_help
+}
+
+const USAGE: StrView = "cat: copy input to output\nusage: cat [-n] [-b] [FILE]...\n"
+
+const READ_CHUNK: i64 = 4096
+const NUMBER_WIDTH: i64 = 6
+
+struct CatFlags
+    number_all: bool
+    number_nonblank: bool
+
+struct CatState
+    flags: CatFlags
+    line: i64
+    at_line_start: bool
+
+# Append `n` right-justified in `width` columns, then a tab.
+fn push_number(out: @&String, n: i64, width: i64)
+    let text: String = string_from_i64(n)
+    var pad: i64 = width - text.len()
+    while pad > 0
+        out.push(' ')
+        pad -= 1
+    out.push_str(text.as_view())
+    out.push('\t')
+
+# Read `fd` to its end, appending it to `out` with any requested line
+# numbers. Numbering state carries across chunks, so a line split by a
+# chunk boundary keeps one number.
+fn cat_fd(fd: @Fd, state: @&CatState, out: @&String) -> Result<(), Errno>
+    var buf: [4096]u8
+    loop
+        let n: i64 = fd.read(@buf)?
+        if n <= 0
+            return Ok(())
+        var i: i64 = 0
+        while i < n
+            let b: u8 = buf[i]
+            if state.at_line_start
+                state.at_line_start = false
+                let blank: bool = b == '\n'
+                let nonblank: bool = state.flags.number_nonblank and not blank
+                let numbered: bool = state.flags.number_all or nonblank
+                if numbered
+                    state.line += 1
+                    push_number(out, state.line, NUMBER_WIDTH)
+            out.push(b)
+            if b == '\n'
+                state.at_line_start = true
+            i += 1
+
+fn append_input(path: StrView, state: @&CatState, out: @&String) -> Result<(), Errno>
+    if path.len == 0 or path.eq("-")
+        let input: Fd = fd_stdin()
+        return cat_fd(@input, state, out)
+    var fd: Fd = fd_open(path, O_RDONLY, 0)?
+    let result: Result<(), Errno> = cat_fd(@fd, state, out)
+    match fd.close()
+        Ok(_) => pass
+        Err(_) => pass
+    result
+
+fn parse_flag(tok: StrView, flags: @&CatFlags) -> bool
+    if tok.len < 2
+        return false
+    var j: i64 = 1
+    while j < tok.len
+        let c: u8 = tok.get(j)
+        if c == 'n'
+            flags.number_all = true
+        else if c == 'b'
+            flags.number_nonblank = true
+        else
+            return false
+        j += 1
+    true
+
+fn usage() -> ToolOutput
+    var err: String = string_new()
+    err.push_str("usage: cat [-n] [-b] [FILE]...\n")
+    ToolOutput { status: EXIT_USAGE, out: string_new(), err: err }
+
+# `cat`'s output for `args` (argv, including the program name).
+pub fn cat_run(args: Span<StrView>) -> ToolOutput
+    if wants_help(args)
+        return help_output(USAGE)
+    var flags: CatFlags = CatFlags { number_all: false, number_nonblank: false }
+    var paths: Vec<StrView> = vec_new<StrView>()
+    var i: i64 = 1
+    var end_flags: bool = false
+    while i < args.len
+        let tok: StrView = args[i]
+        if not end_flags and tok.eq("--")
+            end_flags = true
+        else if not end_flags and (tok.eq("-") or not tok.starts_with("-"))
+            paths.push(tok)
+        else if not end_flags and tok.starts_with("-")
+            if not parse_flag(tok, @&flags)
+                return usage()
+        else
+            paths.push(tok)
+        i += 1
+    if flags.number_nonblank
+        flags.number_all = false
+    if paths.is_empty()
+        paths.push("-")
+    var out: String = string_new()
+    var err: String = string_new()
+    var status: i32 = EXIT_OK
+    var state: CatState = CatState { flags: flags, line: 0, at_line_start: true }
+    for k in 0..paths.len()
+        let path: StrView = paths.get(k)
+        match append_input(path, @&state, @&out)
+            Ok(_) => pass
+            Err(e) =>
+                report_read_error(@&err, "cat", path, e)
+                status = EXIT_FAIL
+    ToolOutput { status: status, out: out, err: err }
