@@ -9,7 +9,12 @@
 #      "echo hi" at the master reaches it, the typed line is echoed back,
 #      and the command's own "hi" comes back from the master
 #   4  the shell's raw-mode line editor worked: it read and ran the command
-#   5  the slave's exit is collected
+#   5  a builtin piped into cat prints through a pipe
+#   6  `>` creates, `>>` appends and `<` reads back
+#   7  a failed `<` names the file on stderr
+#   8  a producer larger than a pipe (4096 bytes) drains through the reader
+#   9  a like-sized stdout redirected to a file is drained while it runs
+#   10 the slave's exit is collected
 #
 # Exit 0 only if every claim held; each failure has its own code.
 
@@ -18,6 +23,7 @@ import ritzlib.span { Span, span_from_ptr, span_from_strview }
 import ritzlib.option
 import ritzlib.result
 import ritzlib.fd
+import ritzlib.fs { write_file }
 import ritzlib.command
 import ritzlib.term { Pty, Winsize, get_winsize, pty_open, set_winsize }
 import ritzlib.timedread { wait_readable }
@@ -89,6 +95,21 @@ fn roundtrip(pty: @Pty) -> i32
         Err(_) => return fail(4, "window size round-trip")
     0
 
+# Write all of `text` to the master.
+fn send(pty: @Pty, text: StrView) -> bool
+    match pty.master_fd().write_all(span_from_strview(text))
+        Ok(_) => true
+        Err(_) => false
+
+# /tmp/pty_big: 6000 'a's, more than a pipe's 4096 bytes.
+fn make_big_file() -> bool
+    var big: [6000]u8
+    for i in 0..6000
+        big[i] = 'a'
+    match write_file("/tmp/pty_big", span_from_ptr<u8>(@big[0], 6000).as_strview())
+        Ok(_) => true
+        Err(_) => false
+
 fn run(pty: @Pty) -> i32
     var args: [1]StrView
     args[0] = "rzsh"
@@ -106,17 +127,54 @@ fn run(pty: @Pty) -> i32
     # echoes it (cooked) or the editor redraws it (raw), and the command's
     # output follows. "hi" thus appears twice: once in the echoed line, once
     # in echo's output.
-    match pty.master_fd().write(span_from_strview("echo hi\r"))
-        Ok(_) => pass
-        Err(_) => return fail(6, "write to the master")
+    if not send(pty, "echo hi\r")
+        return fail(6, "write to the master")
     if not wait_for(pty.master_fd(), "hi", 2)
         return fail(7, "rzsh echoed the line and ran echo hi")
+
+    # A two-stage pipe whose producer is a builtin: echo runs in a child, so
+    # its output reaches the pipe and cat prints it.
+    if not send(pty, "echo pipeone | cat\r")
+        return fail(8, "write a pipe line")
+    if not wait_for(pty.master_fd(), "pipeone", 2)
+        return fail(9, "a builtin piped into cat")
+
+    # `>` creates, `>>` appends, and `<` reads back.
+    if not send(pty, "echo appone > /tmp/pty_f ; echo apptwo >> /tmp/pty_f ; cat < /tmp/pty_f\r")
+        return fail(10, "write a redirection line")
+    if not wait_for(pty.master_fd(), "apptwo", 2)
+        return fail(11, "append and input redirection")
+
+    # A failed open names the file on stderr.
+    if not send(pty, "cat < /tmp/pty_nope_5446\r")
+        return fail(12, "write a failed-open line")
+    if not wait_for(pty.master_fd(), "cannot open /tmp/pty_nope_5446", 1)
+        return fail(13, "a failed open names the file")
+
+    # A producer larger than a pipe drains through a concurrent reader
+    # instead of hanging.
+    if not make_big_file()
+        return fail(14, "write the big file")
+    if not send(pty, "cat /tmp/pty_big | wc\r")
+        return fail(15, "write the big-pipe line")
+    if not wait_for(pty.master_fd(), "6000", 1)
+        return fail(16, "more than a pipe buffer through a pipeline")
+
+    # A file-bound stdout larger than a pipe: the shell drains the child's
+    # output while it runs, and wc then reports the copied size.
+    if not send(pty, "cat /tmp/pty_big > /tmp/pty_copy\r")
+        return fail(17, "write a file redirection")
+    if not send(pty, "wc /tmp/pty_copy\r")
+        return fail(18, "write a wc line")
+    if not wait_for(pty.master_fd(), "6000", 2)
+        return fail(19, "more than a pipe drained into a file")
+
     match child.kill()
         Ok(_) => pass
         Err(_) => pass
     match child.wait()
         Ok(_) => pass
-        Err(_) => return fail(8, "collect rzsh's exit")
+        Err(_) => return fail(20, "collect rzsh's exit")
     0
 
 fn main() -> i32
