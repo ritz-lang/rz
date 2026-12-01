@@ -1,0 +1,151 @@
+# cp: copy files and, with -r, directory trees.
+#
+# A symbolic link is copied as a link, never followed: its text is read and
+# the link recreated, so a link leading out of the tree copies nothing from
+# outside it. A destination directory receives the source's base name, and a
+# new file keeps the source's mode.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { DirIter, copy_file, dir_open, is_dir, lstat, mkdir, mode_is_dir, mode_is_link, path_basename, path_join, read_link, symlink }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import coreutils.tool { EXIT_FAIL, EXIT_OK, EXIT_USAGE, ToolOutput, help_output, wants_help }
+
+const CP_USAGE: StrView = "cp: copy files and directories\nusage: cp [-r] SOURCE... DEST\n"
+const MODE_MASK: i32 = 4095
+
+# Why one copy failed.
+pub enum CpError
+    Missing(StrView)            # the source is absent
+    IsDirectory(StrView)        # a directory operand without -r
+    NotDirectory(StrView)       # several sources but the destination is not a directory
+    Io(StrView, Errno)          # the kernel refused the copy
+
+impl CpError
+    # The message for `err`, ending in a newline.
+    pub fn describe(self: CpError) -> String
+        var out: String = string_new()
+        match self
+            Missing(path) => format_into(@&out, "cp: {path}: No such file or directory\n")
+            IsDirectory(path) => format_into(@&out, "cp: {path}: Is a directory (use -r)\n")
+            NotDirectory(path) => format_into(@&out, "cp: {path}: Not a directory\n")
+            Io(path, e) =>
+                let why: StrView = e.message()
+                format_into(@&out, "cp: {path}: {why}\n")
+        out
+
+fn copy_file_keep(src: StrView, dest: StrView, mode: i32) -> Result<(), CpError>
+    match copy_file(src, dest, mode & MODE_MASK)
+        Ok(_) => Ok(())
+        Err(e) => Err(CpError.Io(dest, e))
+
+# A link is recreated with its own text, so copying it never follows it.
+[[target_os = "linux"]]
+fn copy_link(src: StrView, dest: StrView) -> Result<(), CpError>
+    let target: String = match read_link(src)
+        Ok(t) => t
+        Err(e) => return Err(CpError.Io(src, e))
+    match symlink(target.as_view(), dest)
+        Ok(_) => Ok(())
+        Err(e) => Err(CpError.Io(dest, e))
+
+# Harland has no symbolic links, so there is nothing here to recreate.
+[[target_os = "harland"]]
+fn copy_link(src: StrView, dest: StrView) -> Result<(), CpError>
+    Err(CpError.Io(src, Errno.Inval))
+
+
+# A directory tree: make `dest`, then copy each entry under it.
+fn copy_tree(src: StrView, dest: StrView, mode: i32) -> Result<(), CpError>
+    match mkdir(dest, mode & MODE_MASK)
+        Ok(_) => pass
+        Err(e) =>
+            if e.code() != Errno.Exist.code()
+                return Err(CpError.Io(dest, e))
+    var dir: DirIter = match dir_open(src)
+        Ok(d) => d
+        Err(e) => return Err(CpError.Io(src, e))
+    var failed: Option<CpError> = None
+    loop
+        match dir.next_entry()
+            Some(entry) =>
+                if entry.name.eq(".") or entry.name.eq("..")
+                    continue
+                let from: String = path_join(src, entry.name)
+                let to: String = path_join(dest, entry.name)
+                match copy_path(from.as_view(), to.as_view(), true)
+                    Ok(_) => pass
+                    Err(e) =>
+                        failed = Some(e)
+                        break
+            None => break
+    dir.close()
+    match failed
+        Some(e) => Err(e)
+        None => Ok(())
+
+# Copy `src` to `dest`. A directory needs `recurse`; a link is recreated as
+# a link whatever `recurse` says. A destination directory gets `src`'s base
+# name. Returns Err(Missing) for an absent source.
+pub fn copy_path(src: StrView, dest: StrView, recurse: bool) -> Result<(), CpError>
+    let st = match lstat(src)
+        Ok(s) => s
+        Err(e) =>
+            if e.code() == Errno.NoEnt.code()
+                return Err(CpError.Missing(src))
+            return Err(CpError.Io(src, e))
+    if mode_is_link(st.st_mode)
+        return copy_link(src, dest)
+    if mode_is_dir(st.st_mode)
+        if not recurse
+            return Err(CpError.IsDirectory(src))
+        return copy_tree(src, dest, st.st_mode)
+    if is_dir(dest)
+        let child: String = path_join(dest, path_basename(src))
+        return copy_file_keep(src, child.as_view(), st.st_mode)
+    copy_file_keep(src, dest, st.st_mode)
+
+# `cp`'s output for `args` (argv, including the program name).
+pub fn cp_collect(args: Span<StrView>) -> ToolOutput
+    if wants_help(args)
+        return help_output(CP_USAGE)
+    var recurse: bool = false
+    var first: i64 = 1
+    while first < args.len
+        let tok: StrView = args[first]
+        if not tok.starts_with("-") or tok.eq("-")
+            break
+        if tok.eq("--")
+            first += 1
+            break
+        if tok.eq("-r") or tok.eq("-R")
+            recurse = true
+            first += 1
+            continue
+        var err: String = string_new()
+        format_into(@&err, "cp: unknown flag {tok}\n")
+        err.push_str(CP_USAGE)
+        return ToolOutput { status: EXIT_USAGE, out: string_new(), err: err }
+    if args.len - first < 2
+        var err: String = string_new()
+        err.push_str("cp: missing destination\n")
+        err.push_str(CP_USAGE)
+        return ToolOutput { status: EXIT_USAGE, out: string_new(), err: err }
+    let dest: StrView = args[args.len - 1]
+    let count: i64 = args.len - first - 1
+    if count > 1 and not is_dir(dest)
+        let e: String = CpError.NotDirectory(dest).describe()
+        return ToolOutput { status: EXIT_FAIL, out: string_new(), err: e }
+    var err: String = string_new()
+    var status: i32 = EXIT_OK
+    for i in first..args.len - 1
+        match copy_path(args[i], dest, recurse)
+            Ok(_) => pass
+            Err(e) =>
+                let why: String = e.describe()
+                err.push_str(why.as_view())
+                status = EXIT_FAIL
+    ToolOutput { status: status, out: string_new(), err: err }

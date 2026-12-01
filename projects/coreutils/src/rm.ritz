@@ -1,0 +1,118 @@
+# rm: remove files and directories named on the command line.
+#
+# `-f` ignores a missing operand, `-r` removes a directory tree and `-d`
+# removes an empty directory. A symbolic link is always removed as the link,
+# never followed, so a dangling link goes and its target is untouched. `/`,
+# `.` and `..` are refused. Each failure is reported and the rest still run.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { is_dir, lstat, mode_is_dir, rmdir, unlink, remove_dir_all }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import coreutils.tool { EXIT_FAIL, EXIT_OK, EXIT_USAGE, ToolOutput, help_output, wants_help }
+
+const RM_USAGE: StrView = "rm: remove files and directories\nusage: rm [-f] [-r] [-d] FILE...\n"
+
+# Why one operand could not be removed.
+pub enum RmError
+    Refused(StrView)            # "/", ".", ".."
+    Missing(StrView)            # absent and -f was not given
+    Io(StrView, Errno)          # the kernel refused the removal
+
+impl RmError
+    # The message for `err`, ending in a newline.
+    pub fn describe(self: RmError) -> String
+        var out: String = string_new()
+        match self
+            Refused(path) => format_into(@&out, "rm: refusing to remove {path}\n")
+            Missing(path) => format_into(@&out, "rm: {path}: No such file or directory\n")
+            Io(path, e) =>
+                let why: StrView = e.message()
+                format_into(@&out, "rm: {path}: {why}\n")
+        out
+
+fn is_refused(path: StrView) -> bool
+    path.eq("/") or path.eq(".") or path.eq("..")
+
+# Remove `path`. `recurse` removes a directory tree, `dirs` removes an empty
+# directory, and `force` ignores a missing path.
+pub fn remove_one(path: StrView, recurse: bool, dirs: bool, force: bool) -> Result<(), RmError>
+    if is_refused(path)
+        return Err(RmError.Refused(path))
+    let st = match lstat(path)
+        Ok(s) => s
+        Err(e) =>
+            if e.code() == Errno.NoEnt.code() and force
+                return Ok(())
+            if e.code() == Errno.NoEnt.code()
+                return Err(RmError.Missing(path))
+            return Err(RmError.Io(path, e))
+    if not mode_is_dir(st.st_mode)
+        return match unlink(path)
+            Ok(_) => Ok(())
+            Err(e) =>
+                if force and e.code() == Errno.NoEnt.code()
+                    return Ok(())
+                Err(RmError.Io(path, e))
+    if recurse
+        return match remove_dir_all(path)
+            Ok(_) => Ok(())
+            Err(e) => Err(RmError.Io(path, e))
+    if dirs
+        return match rmdir(path)
+            Ok(_) => Ok(())
+            Err(e) => Err(RmError.Io(path, e))
+    Err(RmError.Io(path, Errno.IsDir))
+
+# `rm`'s output for `args` (argv, including the program name).
+pub fn rm_collect(args: Span<StrView>) -> ToolOutput
+    if wants_help(args)
+        return help_output(RM_USAGE)
+    var force: bool = false
+    var recurse: bool = false
+    var dirs: bool = false
+    var first: i64 = 1
+    while first < args.len
+        let tok: StrView = args[first]
+        if not tok.starts_with("-") or tok.eq("-")
+            break
+        if tok.eq("--")
+            first += 1
+            break
+        var i: i64 = 1
+        while i < tok.len
+            let ch: u8 = tok.get(i)
+            if ch == 'f'
+                force = true
+            else if ch == 'r'
+                recurse = true
+            else if ch == 'R'
+                recurse = true
+            else if ch == 'd'
+                dirs = true
+            else
+                var err: String = string_new()
+                format_into(@&err, "rm: unknown flag {tok}\n")
+                err.push_str(RM_USAGE)
+                return ToolOutput { status: EXIT_USAGE, out: string_new(), err: err }
+            i += 1
+        first += 1
+    if first >= args.len
+        if force
+            return ToolOutput { status: EXIT_OK, out: string_new(), err: string_new() }
+        var err: String = string_new()
+        err.push_str("rm: missing operand\n")
+        err.push_str(RM_USAGE)
+        return ToolOutput { status: EXIT_USAGE, out: string_new(), err: err }
+    var err: String = string_new()
+    var status: i32 = EXIT_OK
+    for i in first..args.len
+        match remove_one(args[i], recurse, dirs, force)
+            Ok(_) => pass
+            Err(e) =>
+                let why: String = e.describe()
+                err.push_str(why.as_view())
+                status = EXIT_FAIL
+    ToolOutput { status: status, out: string_new(), err: err }
