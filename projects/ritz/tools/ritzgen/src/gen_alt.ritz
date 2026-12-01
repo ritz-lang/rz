@@ -224,17 +224,31 @@ pub fn emit_guard_else(out: @&String, first_test: StrView, first: TokenSet,
             push_bits(out, first)
             out.push_str(")\n")
 
-fn emit_terminal(out: @&String, sym: GrammarSymbol, name_var: StrView, read: bool)
-    if read
-        out.push_str("    let ")
-        out.push_str(name_var)
-        out.push_str(": Token = p_take(p, TOK_")
-        out.push_str(sym.name)
-        out.push_str(")\n")
-    else
-        out.push_str("    p_expect(p, TOK_")
-        out.push_str(sym.name)
-        out.push_str(")\n")
+fn emit_terminal(out: @&String, g: @Grammar, sym: GrammarSymbol,
+                 name_var: StrView, read: bool)
+    match g.is_soft(sym.name)
+        Some(text) =>
+            if read
+                out.push_str("    let ")
+                out.push_str(name_var)
+                out.push_str(": Token = p_take_soft(p, \"")
+                out.push_str(text)
+                out.push_str("\")\n")
+            else
+                out.push_str("    p_expect_soft(p, \"")
+                out.push_str(text)
+                out.push_str("\")\n")
+        None =>
+            if read
+                out.push_str("    let ")
+                out.push_str(name_var)
+                out.push_str(": Token = p_take(p, TOK_")
+                out.push_str(sym.name)
+                out.push_str(")\n")
+            else
+                out.push_str("    p_expect(p, TOK_")
+                out.push_str(sym.name)
+                out.push_str(")\n")
 
 fn emit_nonterminal(out: @&String, g: @Grammar, sym: GrammarSymbol,
                     name_var: StrView, read: bool)
@@ -262,9 +276,15 @@ fn emit_optional(out: @&String, g: @Grammar, sym: GrammarSymbol,
         out.push_str(symbol_default(g, sym))
         out.push('\n')
     if name_is_upper(sym.name)
-        out.push_str("    if p.error == 0 and p_peek(p) == TOK_")
-        out.push_str(sym.name)
-        out.push('\n')
+        match g.is_soft(sym.name)
+            Some(text) =>
+                out.push_str("    if p.error == 0 and p_is_soft(p, \"")
+                out.push_str(text)
+                out.push_str("\")\n")
+            None =>
+                out.push_str("    if p.error == 0 and p_peek(p) == TOK_")
+                out.push_str(sym.name)
+                out.push('\n')
         if read
             out.push_str("        ")
             out.push_str(name_var)
@@ -286,9 +306,16 @@ fn emit_optional(out: @&String, g: @Grammar, sym: GrammarSymbol,
 
 fn emit_star(out: @&String, g: @Grammar, sym: GrammarSymbol)
     if name_is_upper(sym.name)
-        out.push_str("    while p.error == 0 and p_peek(p) == TOK_")
-        out.push_str(sym.name)
-        out.push('\n')
+        out.push_str("    while p.error == 0 and ")
+        match g.is_soft(sym.name)
+            Some(text) =>
+                out.push_str("p_is_soft(p, \"")
+                out.push_str(text)
+                out.push_str("\")\n")
+            None =>
+                out.push_str("p_peek(p) == TOK_")
+                out.push_str(sym.name)
+                out.push('\n')
         emit(out, "        p_advance(p)")
     else
         emit(out, "    while p.error == 0")
@@ -316,14 +343,73 @@ fn emit_plus(out: @&String, g: @Grammar, sym: GrammarSymbol,
         out.push_str("(p)\n")
     emit_star(out, g, sym)
 
+# `&x` (positive) or `!x`: evaluate the operand, then rewind so it consumes
+# nothing. A terminal is a look at the current kind; a rule runs and is
+# rewound. The operand's value, if any, is discarded.
+fn emit_lookahead(out: @&String, g: @Grammar, sym: GrammarSymbol,
+                  name_var: StrView, positive: bool)
+    if name_is_upper(sym.name)
+        out.push_str("    if p.error == 0 and ")
+        let soft: Option<StrView> = g.is_soft(sym.name)
+        if positive
+            match soft
+                Some(text) =>
+                    out.push_str("not p_is_soft(p, \"")
+                    out.push_str(text)
+                    out.push_str("\")")
+                None =>
+                    out.push_str("p_peek(p) != TOK_")
+                    out.push_str(sym.name)
+        else
+            match soft
+                Some(text) =>
+                    out.push_str("p_is_soft(p, \"")
+                    out.push_str(text)
+                    out.push_str("\")")
+                None =>
+                    out.push_str("p_peek(p) == TOK_")
+                    out.push_str(sym.name)
+        out.push('\n')
+        emit(out, "        p.error = 1")
+        return
+    var save: String = string_new()
+    save.push_str(name_var)
+    save.push_str("_pos")
+    var ok: String = string_new()
+    ok.push_str(name_var)
+    ok.push_str("_ok")
+    emit(out, "    if p.error == 0")
+    out.push_str("        let ")
+    out.push_str(save.as_view())
+    out.push_str(": i32 = p.pos\n")
+    out.push_str("        parse_")
+    out.push_str(sym.name)
+    out.push_str("(p)\n")
+    out.push_str("        let ")
+    out.push_str(ok.as_view())
+    out.push_str(": bool = p.error == 0\n")
+    out.push_str("        p.pos = ")
+    out.push_str(save.as_view())
+    out.push('\n')
+    emit(out, "        p.error = 0")
+    if positive
+        out.push_str("        if not ")
+    else
+        out.push_str("        if ")
+    out.push_str(ok.as_view())
+    out.push('\n')
+    emit(out, "            p.error = 1")
+
 fn emit_symbol(out: @&String, g: @Grammar, sym: GrammarSymbol,
                name_var: StrView, read: bool)
     match sym.kind
-        Terminal => emit_terminal(out, sym, name_var, read)
+        Terminal => emit_terminal(out, g, sym, name_var, read)
         Nonterminal => emit_nonterminal(out, g, sym, name_var, read)
         Optional => emit_optional(out, g, sym, name_var, read)
         Star => emit_star(out, g, sym)
         Plus => emit_plus(out, g, sym, name_var, read)
+        Lookahead => emit_lookahead(out, g, sym, name_var, true)
+        NotLookahead => emit_lookahead(out, g, sym, name_var, false)
 
 fn is_void_action(rule: @GrammarRule, alt: GrammarAlt) -> bool
     match alt.action
