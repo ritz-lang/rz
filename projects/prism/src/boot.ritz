@@ -18,7 +18,7 @@ import ritzlib.termsession { TermSession, term_enter_raw }
 import ritzlib.time { sleep_ms }
 
 import backend.gop { Gop }
-import backend.harland_fb { OpenError, gop_open }
+import backend.harland_fb { OpenError, fb_epoch, gop_open }
 import session.desk { Session, session_paint }
 
 # How long the splash stays up, so a poller sees it before the login.
@@ -46,8 +46,14 @@ impl ShellError
             Read(e) => format_into(@&out, "rzsh: lost its output: {e.message()}\n")
         out
 
-# `/bin/rzsh -c line`, and what it wrote to stdout and stderr.
-fn run_rzsh(line: StrView) -> Result<String, ShellError>
+# `/bin/rzsh -c line`, what it wrote to stdout and stderr, and whether it
+# took the frame: a command that maps the display (a client) owns it until
+# the session next has input.
+struct Ran
+    output: String
+    drew: bool
+
+fn run_rzsh(line: StrView) -> Result<Ran, ShellError>
     let argv: [3]StrView = ["rzsh", "-c", line]
     var out: Pipe = match pipe()
         Ok(p) => p
@@ -56,6 +62,8 @@ fn run_rzsh(line: StrView) -> Result<String, ShellError>
     var cmd: Command = command(RZSH, @argv)
     cmd.stdout_to(@out.write)
     cmd.stderr_to(@out.write)
+    # Before the spawn: a client that maps the frame during the line rises it.
+    let epoch: u64 = fb_epoch()
     let spawned: Result<Child, Errno> = cmd.spawn()
     # Our copy of the write end closes before the read, or it never sees EOF.
     let _closed: Result<(), Errno> = out.write.close()
@@ -66,8 +74,9 @@ fn run_rzsh(line: StrView) -> Result<String, ShellError>
     let got: Result<i64, Errno> = out.read.read_to_end(@&text)
     # rzsh's own failures are in its output; its exit status adds nothing.
     let _status: Result<i32, Errno> = child.wait()
+    let drew: bool = fb_epoch() != epoch
     match got
-        Ok(_) => Ok(text)
+        Ok(_) => Ok(Ran { output: text, drew: drew })
         Err(e) => Err(ShellError.Read(e))
 
 # Paint the session and log the frame when it took long enough to notice.
@@ -79,14 +88,27 @@ fn paint(s: @&Session, gop: @&Gop)
         print("prism: frame {took}ms\n")
 
 # Enter: run what the session hands back as a shell line, and show what it
-# printed. The login answers None; a keystroke elsewhere never gets here.
-fn apply_enter(s: @&Session)
+# printed. True when the command took the frame for itself. The login
+# answers None; a keystroke elsewhere never gets here.
+fn apply_enter(s: @&Session) -> bool
     match s.enter()
         Some(entered) =>
             match run_rzsh(entered.as_view())
-                Ok(output) => s.show_output(output.as_view())
-                Err(e) => s.show_output(e.describe().as_view())
-        None => pass
+                Ok(ran) =>
+                    s.show_output(ran.output.as_view())
+                    ran.drew
+                Err(e) =>
+                    s.show_output(e.describe().as_view())
+                    false
+        None => false
+
+# Enter, run the line, and paint the session. A command that took the frame
+# keeps it until the session has input again.
+fn run_line(s: @&Session, gop: @&Gop)
+    if apply_enter(s)
+        s.invalidate()
+    else
+        paint(s, gop)
 
 # Read standard input a byte at a time, echoing each into the session and
 # painting it, and run the line when Enter lands. The line discipline is in
@@ -102,18 +124,21 @@ fn run_keys(s: @&Session, gop: @&Gop) -> Result<(), Errno>
         if n == 0
             return Ok(())
         for b in chunk.slice(0, n)
-            if b == '\r'
-                apply_enter(s)
-                skip_lf = true
-            else if b == '\n'
-                if skip_lf
-                    skip_lf = false
-                else
-                    apply_enter(s)
-            else
-                s.type_byte(b)
+            if b == '\n' and skip_lf
                 skip_lf = false
-            paint(s, gop)
+            else
+                # A client's frame stays until the session has input again.
+                if s.needs_paint()
+                    paint(s, gop)
+                if b == '\r'
+                    run_line(s, gop)
+                    skip_lf = true
+                else if b == '\n'
+                    run_line(s, gop)
+                else
+                    s.type_byte(b)
+                    skip_lf = false
+                    paint(s, gop)
 
 [[target_os = "harland"]]
 pub fn main() -> i32
