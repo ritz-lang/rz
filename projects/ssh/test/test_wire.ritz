@@ -1,0 +1,130 @@
+# projects/ssh/test/test_wire.ritz - RFC 4251 wire codec
+#
+# Every primitive round-trips through the writer and the reader unchanged,
+# and a read that runs past the buffer, or a UTF-8 string that is not
+# well-formed, is refused with the error that names why. mpints are stored in
+# their minimal two's-complement form.
+
+import ritzlib.span { Bytes, span_from_strview, span_of_bytes }
+
+import ssh.wire { Mpint, Reader, WireError, is_valid_utf8, Writer }
+
+# Byte-for-byte equality of two views, without building a StrView.
+[[test_helper]]
+fn bytes_equal(a: [u8], b: [u8]) -> bool
+    if a.len != b.len
+        return false
+    var i: i64 = 0
+    while i < a.len
+        if a.get(i) != b.get(i)
+            return false
+        i += 1
+    true
+
+[[test]]
+fn test_wire_round_trips_scalars() -> i32
+    var out = Writer.new()
+    out.write_byte(0xAB).unwrap_or(())
+    out.write_bool(true).unwrap_or(())
+    out.write_bool(false).unwrap_or(())
+    out.write_u32(0x0102_0304).unwrap_or(())
+    out.write_u64(0x0102_0304_0506_0708).unwrap_or(())
+    var reader = Reader.new(out.bytes())
+    assert reader.read_byte().unwrap_or(0xFF) == 0xAB, "byte"
+    assert reader.read_bool().unwrap_or(false), "true"
+    assert not reader.read_bool().unwrap_or(true), "false"
+    assert reader.read_u32().unwrap_or(0) == 0x0102_0304, "u32"
+    assert reader.read_u64().unwrap_or(0) == 0x0102_0304_0506_0708, "u64"
+    assert reader.at_end(), "all bytes consumed"
+    0
+
+[[test]]
+fn test_wire_round_trips_strings_and_name_list() -> i32
+    var out = Writer.new()
+    out.write_string(span_from_strview("hello")).unwrap_or(())
+    out.write_utf8("host.example.com").unwrap_or(())
+    out.write_name_list("ssh-ed25519,ssh-rsa").unwrap_or(())
+    var reader = Reader.new(out.bytes())
+    assert reader.read_string().unwrap_or(span_from_strview("")).as_strview().eq("hello"), "string"
+    assert reader.read_utf8().unwrap_or("").eq("host.example.com"), "utf8"
+    assert reader.read_name_list().unwrap_or("").eq("ssh-ed25519,ssh-rsa"), "name-list"
+    0
+
+[[test]]
+fn test_wire_read_past_end_is_truncated() -> i32
+    let buf: [u8] = span_from_strview("\x01\x02")
+    var reader = Reader.new(buf)
+    reader.read_u32()  # runs off the end
+    match reader.read_u32()
+        Ok(_) =>
+            assert false, "a two-byte buffer has no uint32"
+        Err(error) =>
+            assert error == WireError.Truncated, "Truncated"
+    0
+
+[[test]]
+fn test_wire_read_string_past_end_is_truncated() -> i32
+    # A length of 4 with only two bytes behind it.
+    var raw: [6]u8 = [0, 0, 0, 4, 0xAA, 0xBB]
+    var reader = Reader.new(span_of_bytes<[6]u8>(@&raw))
+    match reader.read_string()
+        Ok(_) =>
+            assert false, "the declared string is longer than the buffer"
+        Err(error) =>
+            assert error == WireError.Truncated, "Truncated"
+    0
+
+[[test]]
+fn test_wire_read_utf8_rejects_malformed_bytes() -> i32
+    var out = Writer.new()
+    out.write_u32(1).unwrap_or(())
+    out.write_byte(0xFF).unwrap_or(())
+    var reader = Reader.new(out.bytes())
+    match reader.read_utf8()
+        Ok(_) =>
+            assert false, "0xFF does not start a UTF-8 sequence"
+        Err(error) =>
+            assert error == WireError.InvalidUtf8, "InvalidUtf8"
+    0
+
+[[test]]
+fn test_wire_is_valid_utf8_accepts_text_and_rejects_surrogate_byte() -> i32
+    var good: [3]u8 = [0xE2, 0x82, 0xAC]   # U+20AC EURO SIGN
+    assert is_valid_utf8(span_of_bytes<[3]u8>(@&good)), "a three-byte letter"
+    var bad: [1]u8 = [0x80]
+    assert not is_valid_utf8(span_of_bytes<[1]u8>(@&bad)), "a lone continuation byte"
+    0
+
+[[test]]
+fn test_wire_mpint_is_canonical_minimal() -> i32
+    var positive_sign: [2]u8 = [0x00, 0x80]
+    let plus128 = Mpint.from_bytes(span_of_bytes<[2]u8>(@&positive_sign)).unwrap_or(Mpint.zero())
+    assert bytes_equal(plus128.bytes(), span_of_bytes<[2]u8>(@&positive_sign)), "+128 keeps its sign byte"
+    assert not plus128.is_negative(), "+128 is positive"
+
+    var redundant_zero: [2]u8 = [0x00, 0x7F]
+    let plus127 = Mpint.from_bytes(span_of_bytes<[2]u8>(@&redundant_zero)).unwrap_or(Mpint.zero())
+    var just_7f: [1]u8 = [0x7F]
+    assert bytes_equal(plus127.bytes(), span_of_bytes<[1]u8>(@&just_7f)), "a redundant 0x00 is stripped"
+
+    var redundant_ff: [3]u8 = [0xFF, 0xFF, 0x80]
+    let minus128 = Mpint.from_bytes(span_of_bytes<[3]u8>(@&redundant_ff)).unwrap_or(Mpint.zero())
+    var min128: [1]u8 = [0x80]
+    assert bytes_equal(minus128.bytes(), span_of_bytes<[1]u8>(@&min128)), "redundant 0xFF bytes are stripped"
+    assert minus128.is_negative(), "-128 is negative"
+
+    let zero = Mpint.from_bytes(span_from_strview("")).unwrap_or(Mpint.zero())
+    assert zero.is_zero(), "an empty string is zero"
+    0
+
+[[test]]
+fn test_wire_round_trips_mpint() -> i32
+    var raw: [3]u8 = [0xFF, 0xFF, 0x80]
+    let value = Mpint.from_bytes(span_of_bytes<[3]u8>(@&raw)).unwrap_or(Mpint.zero())
+    var out = Writer.new()
+    out.write_mpint(@value).unwrap_or(())
+    var reader = Reader.new(out.bytes())
+    let back = reader.read_mpint().unwrap_or(Mpint.zero())
+    assert back.eq(@value), "the canonical value survives a round trip"
+    assert reader.at_end(), "all bytes consumed"
+    0
