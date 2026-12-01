@@ -1,0 +1,156 @@
+# lib/toml_positions.ritz - source line numbers for a parsed TOML document
+#
+# ritzlib.toml keeps values, not positions: a TomlValue carries no line.  A
+# validator that must report the line of an unknown key, a bad value or a
+# duplicate re-reads the same text with these helpers.  They understand the
+# spelling a config schema uses: bare keys and `[header]` / `[[header]]`
+# lines.  `text` is the same text that was parsed.
+
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+# A table's header line and the lines of its body.
+pub struct Block
+    header_line: i64
+    body_start: i64           # first line after the header
+    body_end: i64             # first line of the next section (exclusive)
+
+# `found`, or an empty block anchored at `header_line` when the section is
+# missing.  A caller's lookup then falls back to the anchor.
+pub fn block_or(found: Option<Block>, header_line: i64) -> Block
+    match found
+        Some(b) => b
+        None => Block { header_line: header_line, body_start: 0, body_end: 0 }
+
+# The `index`-th `[name]` (or `[[name]]`) block in `text`.
+pub fn block_at(text: StrView, name: StrView, is_array: bool, index: i64) -> Option<Block>
+    var pos: i64 = 0
+    var number: i64 = 0
+    var seen: i64 = 0
+    var active: bool = false
+    var header: i64 = 0
+    while pos < text.len
+        let rest: StrView = text.skip(pos)
+        let newline: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(newline)
+        number += 1
+        if active and has_header(line)
+            return Some(Block {
+                header_line: header,
+                body_start: header + 1,
+                body_end: number,
+            })
+        else if is_header_for(line, name, is_array)
+            if seen == index
+                active = true
+                header = number
+            else
+                seen += 1
+        pos += if newline < rest.len then newline + 1 else rest.len + 1
+    if active
+        return Some(Block {
+            header_line: header,
+            body_start: header + 1,
+            body_end: number + 1,
+        })
+    None
+
+# The 1-based line of `key` inside `block`, or the header when it is absent.
+pub fn line_of_key(text: StrView, block: Block, key: StrView) -> i64
+    var number: i64 = 0
+    var pos: i64 = 0
+    while pos < text.len
+        let rest: StrView = text.skip(pos)
+        let newline: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(newline)
+        number += 1
+        if number >= block.body_start and number < block.body_end
+            if is_key_line(line, key)
+                return number
+        pos += if newline < rest.len then newline + 1 else rest.len + 1
+    block.header_line
+
+# The first line of `block` whose text contains `needle`.
+pub fn line_of_text(text: StrView, block: Block, needle: StrView) -> i64
+    var number: i64 = 0
+    var pos: i64 = 0
+    while pos < text.len
+        let rest: StrView = text.skip(pos)
+        let newline: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(newline)
+        number += 1
+        if number >= block.body_start and number < block.body_end
+            if line.contains(needle)
+                return number
+        pos += if newline < rest.len then newline + 1 else rest.len + 1
+    block.header_line
+
+# The 1-based line of a top-level key: a root assignment or a `[header]`.
+pub fn line_of_top_key(text: StrView, key: StrView) -> i64
+    var number: i64 = 0
+    var pos: i64 = 0
+    var in_section: bool = false
+    while pos < text.len
+        let rest: StrView = text.skip(pos)
+        let newline: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(newline)
+        number += 1
+        match parse_header(line)
+            Some(h) =>
+                if h.name.eq(key)
+                    return number
+                in_section = true
+            None =>
+                if not in_section and is_key_line(line, key)
+                    return number
+        pos += if newline < rest.len then newline + 1 else rest.len + 1
+    1
+
+struct Header
+    name: StrView
+    is_array: bool
+
+# True when `line` is any `[header]` or `[[header]]`.
+fn has_header(line: StrView) -> bool
+    match parse_header(line)
+        Some(_) => true
+        None => false
+
+# True when `line` opens the block the caller asked for.
+fn is_header_for(line: StrView, name: StrView, is_array: bool) -> bool
+    match parse_header(line)
+        Some(h) => h.name.eq(name) and h.is_array == is_array
+        None => false
+
+# `[name]` or `[[name]]`, with surrounding whitespace ignored.
+fn parse_header(line: StrView) -> Option<Header>
+    let t: StrView = line.trim()
+    if t.len < 2 or t.get(0) != '['
+        return None
+    var is_array: bool = false
+    var start: i64 = 1
+    if t.get(1) == '['
+        is_array = true
+        start = 2
+    let body: StrView = t.skip(start)
+    let end: i64 = body.find_byte(']')
+    if end >= body.len
+        return None
+    let name: StrView = body.take(end).trim()
+    if name.len == 0
+        return None
+    Some(Header { name: name, is_array: is_array })
+
+# True when `line` is `key = ...` with a whole key, not a longer name.
+fn is_key_line(line: StrView, key: StrView) -> bool
+    let t: StrView = line.trim()
+    if not t.starts_with(key)
+        return false
+    let after: StrView = t.skip(key.len)
+    if after.len == 0
+        return false
+    let c: u8 = after.get(0)
+    if c != '=' and c != ' ' and c != '\t'
+        return false
+    let rest: StrView = after.trim_start()
+    rest.len > 0 and rest.get(0) == '='

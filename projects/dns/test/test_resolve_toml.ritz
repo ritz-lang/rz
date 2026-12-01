@@ -1,0 +1,274 @@
+# test_resolve_toml.ritz - /etc/resolve.toml schema, loading and validation
+#
+# The resolver's config file is TOML, read with ritzlib's parser and turned
+# into D6's policy and config types.  These tests drive the text directly:
+# a good file round-trips into the policy, and every bad one reports its
+# exact message and the source line that caused it.
+
+import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+
+import lib.policy { Policy }
+import lib.resolve_toml {
+    ResolveFile, load_resolve_file, parse_resolve_file, resolve_file_default,
+}
+
+# A socket address from its text; the zero address when it does not parse.
+fn addr(text: StrView) -> SocketAddr
+    match SocketAddr.parse(text)
+        Ok(value) => value
+        Err(_) => SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets([0, 0, 0, 0])), 0)
+
+# The message of the error `text` parses to; fails when it parses.
+[[test_helper]]
+fn error_text(text: StrView) -> String
+    match parse_resolve_file(text)
+        Ok(_) =>
+            assert false, "expected the config to be rejected"
+            string_from("unexpected success")
+        Err(e) =>
+            e.describe()
+
+# A file with every section: a static default, a split rule, two profiles
+# (one overriding the rule's servers) and a hosts path.
+fn good_config() -> String
+    var out: String = string_from("[default]\n")
+    out.push_str("servers = [\"10.0.0.53\"]\n")
+    out.push_str("timeout = 1500\n")
+    out.push_str("tries = 2\n")
+    out.push_str("\n[[rule]]\n")
+    out.push_str("suffix = \"corp.example.com\"\n")
+    out.push_str("servers = [\"10.0.0.54\"]\n")
+    out.push_str("\n[[profile]]\n")
+    out.push_str("name = \"unrestricted\"\n")
+    out.push_str("rules = [\".\"]\n")
+    out.push_str("\n[[profile]]\n")
+    out.push_str("name = \"corp\"\n")
+    out.push_str("rules = [\"corp.example.com\"]\n")
+    out.push_str("servers = [\"10.0.0.55\"]\n")
+    out.push_str("\n[hosts]\n")
+    out.push_str("path = \"/etc/hosts.local\"\n")
+    out
+
+# Two rules with the same suffix; the second is on line 6.
+fn duplicate_rule_config() -> String
+    var out: String = string_from("[[rule]]\n")
+    out.push_str("suffix = \"corp.example.com\"\n")
+    out.push_str("servers = [\"10.0.0.1\"]\n")
+    out.push_str("\n[[rule]]\n")
+    out.push_str("suffix = \"corp.example.com\"\n")
+    out.push_str("servers = [\"10.0.0.2\"]\n")
+    out
+
+# Two profiles with the same name; the second name is on line 6.
+fn duplicate_profile_config() -> String
+    var out: String = string_from("[[profile]]\n")
+    out.push_str("name = \"corp\"\n")
+    out.push_str("rules = [\"corp.example.com\"]\n")
+    out.push_str("\n[[profile]]\n")
+    out.push_str("name = \"corp\"\n")
+    out.push_str("rules = [\"other.example.com\"]\n")
+    out
+
+[[test]]
+fn test_resolve_file_default_is_the_dhcp_lease() -> i32
+    let file: ResolveFile = resolve_file_default()
+    assert file.uses_dhcp(), "DHCP is the default"
+    assert file.timeout_ms() == 2000, "the default timeout"
+    assert file.tries() == 3, "the default tries"
+    assert file.config().timeout_ms == 2000, "the D6 config carries it"
+    assert file.policy().default_servers().len == 0, "no static servers"
+    assert file.hosts_path().is_none(), "no hosts file"
+    0
+
+[[test]]
+fn test_missing_file_means_dhcp_with_no_rules() -> i32
+    let path: String = sandbox_path("resolve_toml_5129", "toml")
+    match load_resolve_file(path.as_view())
+        Ok(file) =>
+            assert file.uses_dhcp(), "DHCP is the default"
+            assert file.policy().default_servers().len == 0, "no static servers"
+            let nobody = file.policy().servers_for("host.example.com", "nobody")
+            assert nobody.is_none(), "no profiles"
+            assert file.hosts_path().is_none(), "no hosts file"
+        Err(_) =>
+            assert false, "a missing file is not an error"
+    0
+
+[[test]]
+fn test_unreadable_path_is_an_error() -> i32
+    # A directory is not a config file: the read fails with an errno, which is
+    # reported rather than treated as a missing file.
+    match load_resolve_file("/")
+        Ok(_) =>
+            assert false, "a directory is not a config file"
+        Err(e) =>
+            assert e.describe().len() > 0, "the failure says why"
+    0
+
+[[test]]
+fn test_empty_document_is_the_dhcp_default() -> i32
+    match parse_resolve_file("")
+        Ok(file) =>
+            assert file.uses_dhcp(), "an empty file leaves DHCP"
+            assert file.policy().default_servers().len == 0, "no servers"
+        Err(_) =>
+            assert false, "an empty file is valid"
+    0
+
+[[test]]
+fn test_good_config_round_trips_into_policy() -> i32
+    let text: String = good_config()
+    match parse_resolve_file(text.as_view())
+        Ok(file) =>
+            assert not file.uses_dhcp(), "static default servers"
+            assert file.timeout_ms() == 1500, "the timeout"
+            assert file.tries() == 2, "the tries"
+            assert file.config().timeout_ms == 1500, "the timeout reaches D6"
+            assert file.config().tries == 2, "the tries reach D6"
+            match file.hosts_path()
+                Some(path) =>
+                    assert path.eq("/etc/hosts.local"), "the hosts path"
+                None =>
+                    assert false, "the hosts path is read"
+            let policy: @Policy = file.policy()
+            let corp: SocketAddr = addr("10.0.0.55:53")
+            let shared: SocketAddr = addr("10.0.0.54:53")
+            let fallback: SocketAddr = addr("10.0.0.53:53")
+            match policy.servers_for("host.corp.example.com", "corp")
+                Some(servers) =>
+                    assert servers.len == 1, "one override server"
+                    assert servers[0].equals(@corp), "the profile override wins"
+                None =>
+                    assert false, "the corp profile may ask for corp names"
+            match policy.servers_for("host.corp.example.com", "unrestricted")
+                Some(servers) =>
+                    assert servers.len == 1, "one shared server"
+                    assert servers[0].equals(@shared), "the shared split rule"
+                None =>
+                    assert false, "unrestricted may ask for anything"
+            match policy.servers_for("host.example.com", "unrestricted")
+                Some(servers) =>
+                    assert servers.len == 1, "one default server"
+                    assert servers[0].equals(@fallback), "the static default"
+                None =>
+                    assert false, "unrestricted falls back to the default"
+            assert policy.servers_for("other.net", "corp").is_none(), "a profile may not widen"
+        Err(_) =>
+            assert false, "the good config parses"
+    0
+
+[[test]]
+fn test_default_dhcp_spelling_chooses_the_lease() -> i32
+    let text: StrView = "[default]\nservers = \"dhcp\"\n"
+    match parse_resolve_file(text)
+        Ok(file) =>
+            assert file.uses_dhcp(), "servers = \"dhcp\" means the lease"
+            assert file.policy().default_servers().len == 0, "no static servers"
+        Err(_) =>
+            assert false, "dhcp is a valid default"
+    0
+
+[[test]]
+fn test_empty_default_servers_mean_the_lease() -> i32
+    let text: StrView = "[default]\nservers = []\n"
+    match parse_resolve_file(text)
+        Ok(file) =>
+            assert file.uses_dhcp(), "an empty list means DHCP"
+            assert file.policy().default_servers().len == 0, "no static servers"
+        Err(_) =>
+            assert false, "an empty list is valid"
+    0
+
+[[test]]
+fn test_unknown_key_reports_its_line() -> i32
+    let text: StrView = "[default]\nservers = [\"10.0.0.53\"]\nbogus = 1\n"
+    let want: StrView = "config line 3: unknown key 'bogus'"
+    assert error_text(text).eq(want), "the key and line"
+    0
+
+[[test]]
+fn test_unknown_top_level_section_reports_its_line() -> i32
+    let text: StrView = "[resolver]\ntimeout = 1\n"
+    let want: StrView = "config line 1: unknown key 'resolver'"
+    assert error_text(text).eq(want), "the section and line"
+    0
+
+[[test]]
+fn test_bad_address_reports_its_line_and_text() -> i32
+    let text: StrView = "[default]\nservers = [\"10.0.0.53\", \"not-an-ip\"]\n"
+    let want: StrView = "config line 2: 'not-an-ip' is not an IP address"
+    assert error_text(text).eq(want), "the address and line"
+    0
+
+[[test]]
+fn test_duplicate_suffix_reports_the_second_line() -> i32
+    let text: String = duplicate_rule_config()
+    let want: StrView = "config line 6: duplicate suffix 'corp.example.com'"
+    assert error_text(text.as_view()).eq(want), "the suffix and line"
+    0
+
+[[test]]
+fn test_missing_rule_key_reports_the_block_header() -> i32
+    let text: StrView = "[[rule]]\nsuffix = \"corp.example.com\"\n"
+    let want: StrView = "config line 1: missing key 'servers'"
+    assert error_text(text).eq(want), "the missing key and header line"
+    0
+
+[[test]]
+fn test_bad_timeout_reports_its_line() -> i32
+    let text: StrView = "[default]\ntimeout = 0\n"
+    let want: StrView = "config line 2: bad value for 'timeout'"
+    assert error_text(text).eq(want), "the timeout and line"
+    0
+
+[[test]]
+fn test_bad_tries_reports_its_line() -> i32
+    let text: StrView = "[default]\ntries = 0\n"
+    let want: StrView = "config line 2: bad value for 'tries'"
+    assert error_text(text).eq(want), "the tries and line"
+    0
+
+[[test]]
+fn test_rule_servers_must_be_an_array() -> i32
+    let text: StrView = "[[rule]]\nsuffix = \"corp.example.com\"\nservers = 5\n"
+    let want: StrView = "config line 3: bad value for 'servers'"
+    assert error_text(text).eq(want), "the servers and line"
+    0
+
+[[test]]
+fn test_duplicate_profile_reports_the_second_name() -> i32
+    let text: String = duplicate_profile_config()
+    let want: StrView = "config line 6: duplicate profile 'corp'"
+    assert error_text(text.as_view()).eq(want), "the profile and line"
+    0
+
+[[test]]
+fn test_syntax_error_reports_the_parser_line() -> i32
+    let text: StrView = "[default\n"
+    let want: StrView = "config line 1: expected ']'"
+    assert error_text(text).eq(want), "the parser's line and message"
+    0
+
+[[test]]
+fn test_hosts_path_is_accepted_at_the_top_level() -> i32
+    let text: StrView = "hosts_path = \"/etc/hosts.local\"\n"
+    match parse_resolve_file(text)
+        Ok(file) =>
+            match file.hosts_path()
+                Some(path) =>
+                    assert path.eq("/etc/hosts.local"), "the top-level hosts path"
+                None =>
+                    assert false, "the hosts path is read"
+        Err(_) =>
+            assert false, "a top-level hosts path is valid"
+    0
+
+[[test]]
+fn test_hosts_path_given_twice_is_an_error() -> i32
+    let text: StrView = "hosts_path = \"a\"\n[hosts]\npath = \"b\"\n"
+    let want: StrView = "config line 3: hosts path given twice"
+    assert error_text(text).eq(want), "the duplicate and line"
+    0
