@@ -352,17 +352,21 @@ def _harness(module):
 
 @pytest.mark.integration
 @pytest.mark.skipif(not HAS_CLANG, reason="clang not on PATH")
-@pytest.mark.parametrize(
-    "only",
-    [lambda m: not _harness(m), _harness],
-    ids=["dependency-object", "harness-object"],
-)
-def test_test_runner_rebuilds_when_gc_wins_after_the_hit(tmp_path, monkeypatch, only):
+def test_test_runner_rebuilds_when_gc_wins_after_the_hit(tmp_path, monkeypatch):
     """ritz0/test_runner.py copied a module (compile_dependencies) or harness
-    (_harness_obj) hit out with no lock."""
+    (_harness_obj) hit out with no lock.  One cold run is shared by both races
+    so each does not pay its own (AGAST #5422)."""
     test_runner = importlib.import_module("test_runner")
     t = _test_pkg(tmp_path)
     assert test_runner.run_test_file(str(t))[:2] == (1, 0)
-    hits = _gc_after_every_hit(monkeypatch, only=only)
-    assert test_runner.run_test_file(str(t))[:2] == (1, 0)
-    assert hits, "the warm run should have hit the store"
+
+    original_hit = cas.ArtifactStore._hit
+    for only, label in ((lambda m: not _harness(m), "dependency object"),
+                        (_harness, "harness object")):
+        hits = _gc_after_every_hit(monkeypatch, only=only)
+        try:
+            assert test_runner.run_test_file(str(t))[:2] == (1, 0), label
+            assert hits, f"the warm run should have hit the {label}"
+        finally:
+            # Each race wraps the true _hit, not the previous race's wrapper.
+            cas.ArtifactStore._hit = original_hit
