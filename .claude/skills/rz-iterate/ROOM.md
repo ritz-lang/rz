@@ -112,6 +112,18 @@ vouches that the subsystems you changed pass **in full** on that commit.
 
 ## Standing rules
 
+**Bulk MCP calls: one call per batch, not one per item.** A run of finished
+tickets is one `batch_tasks` call with `close` ops (each claims and completes
+in one step; `claim`, `release`, `update` and `add_dependency` batch the same
+way); a run of new tickets is one `create_tasks`; a run of roll-ups is one
+`get_rollups`; several scratchpad ticks are one
+`check_scratchpad_items(indices=[...])`; several rooms are one
+`archive_rooms(room_ids=[...])`; and a fan-out is one
+`send_room_messages(messages=[...], sender_name=...)`, with `sender_name` on
+every entry. Read the reply: each op is reported on its own, so report every
+failed op and never hide one behind the rest. Never bulk-close a ticket whose
+claim would be refused.
+
 **Never end a turn with work pending:** nothing wakes you when a gate, run
 or subagent finishes. Wait in the foreground in slices under 10 minutes; a
 background wait silent for 600s ends the turn. Polling a gate is a
