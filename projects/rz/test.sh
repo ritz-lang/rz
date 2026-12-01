@@ -15,7 +15,9 @@ cd "$(dirname "$0")"
 ROOT=$(cd ../.. && pwd)
 BIN=$PWD/build/debug/rz
 [ -x "$BIN" ] || { echo "FAIL: $BIN not built"; exit 1; }
-TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
+TMP=$(mktemp -d)
+GEN_DIR=$TMP/new-none
+trap 'rm -rf "$TMP" "$GEN_DIR"' EXIT
 fails=0
 
 # The fake ./rz0: prints its argv, echoes stdin when FAKE_RZ_STDIN=1, writes
@@ -405,6 +407,81 @@ if [ $rc -eq 2 ] && grep -q -- '-j must be a positive integer' "$JW/build.out"; 
 else
     echo "FAIL: build-jobs-invalid: exit $rc, want 2 with the -j message: $(cat "$JW/build.out")"; fails=$((fails+1))
 fi
+
+# --- native new (AGAST #5258) ----------------------------------------------
+# The scaffolded files and the refusals. The generated package is a member of
+# the workspace it lands in (projects/* here, projects/** at the root), so
+# build/test/run accept it without any rz.toml edit.
+NW=$TMP/newws
+mkdir -p "$NW/projects"
+printf '%s\n' '[workspace]' 'name = "newfixture"' 'version = "0.1.0"' \
+    'members = ["projects/*"]' >"$NW/rz.toml"
+innew() { (cd "$NW" && exec "$BIN" "$@"); }
+
+out=$(innew new hello 2>&1); rc=$?
+if [ $rc -eq 0 ] && grep -qx 'Created projects/hello (bin)' <<<"$out" \
+    && [ -f "$NW/projects/hello/ritz.toml" ] \
+    && [ -f "$NW/projects/hello/src/main.ritz" ] \
+    && [ -f "$NW/projects/hello/src/greeting.ritz" ] \
+    && [ -f "$NW/projects/hello/test/test_hello.ritz" ] \
+    && grep -q '^\[\[bin\]\]$' "$NW/projects/hello/ritz.toml" \
+    && grep -q 'ritzlib = { path = "../ritz/ritzlib" }' "$NW/projects/hello/ritz.toml" \
+    && grep -q '^\[\[test\]\]$' "$NW/projects/hello/test/test_hello.ritz"; then
+    echo "ok: new-bin"
+else
+    echo "FAIL: new-bin: rc=$rc: $out"; fails=$((fails+1))
+fi
+
+out=$(innew new hello 2>&1); rc=$?
+if [ $rc -eq 1 ] && [ "$out" = 'Error: projects/hello already exists' ]; then
+    echo "ok: new-exists"
+else
+    echo "FAIL: new-exists: rc=$rc: $out"; fails=$((fails+1))
+fi
+
+out=$(innew new 'bad name' 2>&1); rc=$?
+if [ $rc -eq 1 ] && grep -q 'not a valid project name' <<<"$out"; then
+    echo "ok: new-invalid-name"
+else
+    echo "FAIL: new-invalid-name: rc=$rc: $out"; fails=$((fails+1))
+fi
+
+out=$(innew new --lib mylib 2>&1); rc=$?
+if [ $rc -eq 0 ] && [ -f "$NW/projects/mylib/lib/mylib.ritz" ] \
+    && grep -q '^\[\[lib\]\]$' "$NW/projects/mylib/ritz.toml" \
+    && ! grep -q '^\[\[bin\]\]$' "$NW/projects/mylib/ritz.toml"; then
+    echo "ok: new-lib"
+else
+    echo "FAIL: new-lib: rc=$rc: $out"; fails=$((fails+1))
+fi
+
+out=$(innew create other 2>&1); rc=$?
+if [ $rc -eq 0 ] && [ -d "$NW/projects/other" ]; then
+    echo "ok: new-create-alias"
+else
+    echo "FAIL: new-create-alias: rc=$rc: $out"; fails=$((fails+1))
+fi
+
+# The generated package builds, tests and lists under the default compiler
+# in the real tree, where the ritzlib dependency resolves.
+GEN=zznew$$
+GEN_DIR=$ROOT/projects/$GEN
+rm -rf "$GEN_DIR"
+out=$(cd "$ROOT" && "$BIN" new "$GEN" 2>&1); rc=$?
+out2=$(cd "$ROOT" && "$BIN" build "$GEN" 2>&1); rc2=$?
+out3=$(cd "$ROOT" && "$BIN" test "$GEN" 2>&1); rc3=$?
+out4=$(cd "$ROOT" && "$BIN" list 2>&1); rc4=$?
+if [ $rc -eq 0 ] && [ $rc2 -eq 0 ] && [ $rc3 -eq 0 ] && [ $rc4 -eq 0 ] \
+    && grep -q 'All tests passed' <<<"$out3" \
+    && grep -q "^  $GEN " <<<"$out4"; then
+    echo "ok: new-builds-tests-lists"
+else
+    echo "FAIL: new-builds-tests-lists: new=$rc build=$rc2 test=$rc3 list=$rc4"
+    tail -n 8 <<<"$out2" | sed 's/^/    build: /'
+    tail -n 8 <<<"$out3" | sed 's/^/    test: /'
+    fails=$((fails+1))
+fi
+rm -rf "$GEN_DIR"
 
 # The alias: the old binary name still builds and runs for one release.
 ALIAS=$PWD/build/debug/rzrz

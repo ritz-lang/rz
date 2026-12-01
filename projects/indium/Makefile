@@ -33,6 +33,9 @@ LINKER_PIE = user/linker_pie.ld
 RITZLIB_SRC = $(HARLAND_DIR)/../ritz/ritzlib
 RZ_FIXTURE = $(REPO_ROOT)/projects/rz/testdata/fixtures/harland-workspace
 DEVBOX_HELLO = $(REPO_ROOT)/projects/indium/test/fixtures/hello.ritz
+# A real package (ritz.toml + a ritzlib dependency) the guest builds against
+# /share/ritzlib with its own toolchain (AGAST #5258).
+DEVBOX_PKG = $(REPO_ROOT)/projects/indium/test/fixtures/devbox-pkg
 # mkinitramfs.py's dev-box extras. One list, so `make shell` and
 # tools/devbox_smoke.sh's build of it cannot drift.
 DEVBOX_INITRAMFS = \
@@ -42,6 +45,7 @@ DEVBOX_INITRAMFS = \
 	--dir $(DEVBOX_SRC)/rz:/src/rz \
 	--dir $(DEVBOX_HOME):/home \
 	--file $(DEVBOX_HELLO):/src/hello.ritz \
+	--dir $(DEVBOX_PKG):/src/devbox-pkg \
 	--dir $(RZ_FIXTURE):/test/rz-workspace
 
 # The compiler, picked once for everything this Makefile builds (AGAST
@@ -305,7 +309,7 @@ $(RUNTIME_SHIM):
 # The dev-box extras (DEVBOX_INITRAMFS) put the toolchain's link inputs, the
 # compiler sources and the hello fixture on the image, so the prompt can
 # compile and run a program (AGAST #5384).
-$(SHELL_TAR): initramfs-bin $(RUNTIME_SHIM) $(DEVBOX_HELLO)
+$(SHELL_TAR): initramfs-bin $(RUNTIME_SHIM) $(DEVBOX_HELLO) $(DEVBOX_PKG)
 	@echo "=== Staging the compiler sources for /src/rz ==="
 	python3 $(HARLAND_DIR)/tools/selfhost_src.py stage --root $(REPO_ROOT) --out $(DEVBOX_SRC)
 	@mkdir -p $(DEVBOX_HOME)

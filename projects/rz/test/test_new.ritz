@@ -1,0 +1,217 @@
+# test_new.ritz - `rz new`'s name rule, templates, member editing and the
+# filesystem scaffold.
+#
+# The end-to-end create/build/test path is test.sh's; these call the command's
+# own functions, including create_project against a scratch workspace.
+
+import ritzlib.fs { is_file, mkdir, path_join, read_file, remove_dir_all, write_file }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import src.new {
+    Kind, NewError, add_member, create_project, members_cover,
+    render_greeting, render_lib, render_main, render_manifest, render_test,
+    valid_name
+}
+
+# True when `doc` contains `needle`.
+fn has(doc: @String, needle: StrView) -> bool
+    doc.as_view().contains(needle)
+
+# True when the file at `root/rel` exists.
+fn has_file(root: StrView, rel: StrView) -> bool
+    is_file(path_join(root, rel).as_view())
+
+[[test]]
+fn test_valid_name_accepts_identifiers() -> i32
+    assert valid_name("hello"), "hello"
+    assert valid_name("hello_world2"), "letters, digits and _"
+    assert valid_name("a"), "one letter"
+    0
+
+[[test]]
+fn test_valid_name_refuses_anything_but_an_identifier() -> i32
+    assert not valid_name(""), "the empty name"
+    assert not valid_name("Hello"), "uppercase"
+    assert not valid_name("hello-world"), "a dash is not a module name"
+    assert not valid_name("2hello"), "a leading digit"
+    assert not valid_name("hello world"), "a space"
+    assert not valid_name("hello.ritz"), "a dot"
+    assert not valid_name("../evil"), "a path"
+    0
+
+[[test]]
+fn test_manifest_bin_has_a_bin_target_and_ritzlib() -> i32
+    let text = render_manifest("hello", Kind.Bin)
+    assert has(@text, "[[bin]]"), "a [[bin]] target"
+    assert has(@text, "name = \"hello\""), "the package name"
+    assert has(@text, "ritzlib = { path = \"../ritz/ritzlib\" }"), "the ritzlib dependency"
+    assert not has(@text, "[[lib]]"), "no [[lib]]"
+    0
+
+[[test]]
+fn test_manifest_lib_has_a_lib_target() -> i32
+    let text = render_manifest("hello", Kind.Lib)
+    assert has(@text, "[[lib]]"), "a [[lib]] target"
+    assert not has(@text, "[[bin]]"), "no [[bin]]"
+    0
+
+[[test]]
+fn test_main_module_is_idiomatic() -> i32
+    let text = render_main("hello")
+    assert has(@text, "pub fn main(args: Span<StrView>) -> i32"), "the entry point"
+    assert has(@text, "import src.greeting { greeting }"), "the helper has its own module"
+    0
+
+[[test]]
+fn test_greeting_module_defaults_to_the_world() -> i32
+    let text = render_greeting("hello")
+    assert has(@text, "pub fn greeting(args: Span<StrView>) -> StrView"), "the helper"
+    assert has(@text, "\"world\""), "the default"
+    0
+
+[[test]]
+fn test_lib_module_returns_a_result() -> i32
+    let text = render_lib("hello")
+    assert has(@text, "Result<String, GreetError>"), "the Result signature"
+    assert has(@text, "GreetError.EmptyName"), "the error variant"
+    0
+
+[[test]]
+fn test_test_templates_import_what_they_pin() -> i32
+    let bin = render_test("hello", Kind.Bin)
+    assert has(@bin, "[[test]]"), "a test fn"
+    assert has(@bin, "import src.greeting"), "the bin helper"
+    let lib = render_test("hello", Kind.Lib)
+    assert has(@lib, "[[test]]"), "a test fn"
+    assert has(@lib, "import lib.hello"), "the lib module"
+    0
+
+[[test]]
+fn test_members_cover_uses_the_pattern() -> i32
+    let glob = "[workspace]\nmembers = [\n    \"projects/**\",\n]\n"
+    assert members_cover(glob, "projects/hello"), "projects/** reaches it"
+    let explicit = "[workspace]\nmembers = [\"apps/*\"]\n"
+    assert not members_cover(explicit, "projects/hello"), "apps/* does not"
+    0
+
+[[test]]
+fn test_add_member_appends_to_a_multiline_array() -> i32
+    let text = "[workspace]\nmembers = [\n    \"apps/*\",\n]\n"
+    match add_member(text, "hello")
+        Some(out) =>
+            assert has(@out, "    \"projects/hello\",\n"), "an indented entry"
+        None =>
+            assert false, "a members array is present"
+    0
+
+[[test]]
+fn test_add_member_appends_to_an_inline_array() -> i32
+    let text = "[workspace]\nmembers = [\"apps/*\"]\n"
+    match add_member(text, "hello")
+        Some(out) =>
+            assert has(@out, "[\"apps/*\", \"projects/hello\"]"), "a comma-separated entry"
+        None =>
+            assert false, "a members array is present"
+    0
+
+[[test]]
+fn test_add_member_without_members_is_none() -> i32
+    match add_member("[workspace]\nname = \"x\"\n", "hello")
+        Some(_) =>
+            assert false, "there is no members key"
+        None => pass
+    0
+
+[[test]]
+fn test_new_error_messages_name_the_problem() -> i32
+    let missing = NewError.NotAWorkspace
+    let missing_text = missing.message()
+    assert missing_text.as_view().eq("not inside a Ritz workspace (no rz.toml here)"), "workspace"
+    let taken = NewError.Exists("hello")
+    let taken_text = taken.message()
+    assert taken_text.as_view().eq("projects/hello already exists"), "exists"
+    let bad = NewError.InvalidName("Bad Name")
+    let bad_text = bad.message()
+    assert bad_text.as_view().contains("not a valid project name"), "invalid"
+    0
+
+[[test]]
+fn test_create_project_scaffolds_edits_members_and_refuses() -> i32
+    let root: String = sandbox_path("new", "root")
+    let noroot: String = sandbox_path("new", "noroot")
+    match mkdir(root.as_view(), 493)
+        Ok(_) => pass
+        Err(_) => return 1
+    match mkdir(noroot.as_view(), 493)
+        Ok(_) => pass
+        Err(_) =>
+            remove_dir_all(root.as_view())
+            return 1
+
+    let toml_path: String = path_join(root.as_view(), "rz.toml")
+    match write_file(toml_path.as_view(), "[workspace]\nmembers = [\"apps/*\"]\n")
+        Ok(_) => pass
+        Err(_) =>
+            remove_dir_all(root.as_view())
+            remove_dir_all(noroot.as_view())
+            return 1
+
+    var created: bool = false
+    match create_project(root.as_view(), "hello", Kind.Bin)
+        Ok(id) =>
+            created = id.eq("hello")
+        Err(_) => pass
+
+    var files_ok: bool = has_file(root.as_view(), "projects/hello/ritz.toml")
+    files_ok = files_ok and has_file(root.as_view(), "projects/hello/src/main.ritz")
+    files_ok = files_ok and has_file(root.as_view(), "projects/hello/src/greeting.ritz")
+    files_ok = files_ok and has_file(root.as_view(), "projects/hello/test/test_hello.ritz")
+
+    var member_added: bool = false
+    match read_file(toml_path.as_view())
+        Ok(text) =>
+            member_added = text.as_view().contains("\"projects/hello\"")
+        Err(_) => pass
+
+    var exists_refused: bool = false
+    match create_project(root.as_view(), "hello", Kind.Bin)
+        Ok(_) => pass
+        Err(e) =>
+            match e
+                NewError.Exists(name) =>
+                    exists_refused = name.eq("hello")
+                _ => pass
+
+    var invalid_refused: bool = false
+    match create_project(root.as_view(), "Bad Name", Kind.Bin)
+        Ok(_) => pass
+        Err(e) =>
+            match e
+                NewError.InvalidName(_) =>
+                    invalid_refused = true
+                _ => pass
+
+    var not_workspace_refused: bool = false
+    match create_project(noroot.as_view(), "hello", Kind.Bin)
+        Ok(_) => pass
+        Err(e) =>
+            match e
+                NewError.NotAWorkspace =>
+                    not_workspace_refused = true
+                _ => pass
+
+    match remove_dir_all(root.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    match remove_dir_all(noroot.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+
+    assert created, "create_project returns the id"
+    assert files_ok, "the package files are written"
+    assert member_added, "an explicit member list gains the entry"
+    assert exists_refused, "an existing directory is refused"
+    assert invalid_refused, "an invalid name is refused"
+    assert not_workspace_refused, "a directory with no rz.toml is refused"
+    0

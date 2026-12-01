@@ -1,0 +1,356 @@
+# new.ritz - `rz new <name> [--lib]`: scaffold a workspace project.
+#
+# The package is written under the caller's `projects/`, so the workspace's
+# member patterns reach it (the root `projects/**` does) and `rz build`,
+# `rz test` and `rz run` accept it at once. A workspace whose members are an
+# explicit list gets a literal `projects/<name>` entry.
+#
+# The source is the standard shape, not a copy of a neighbour that predates
+# it: a module header, StrView text and a one-line [[test]] under test/.
+
+import ritzlib.fmt
+import ritzlib.fs { is_dir, is_file, path_join, read_file, write_file }
+import ritzlib.glob { glob_match }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import src.build_proc { mkdir_all }
+import src.workspace { WorkspaceConfig, parse_workspace_config }
+
+# The package shape `rz new` writes.
+pub enum Kind
+    Bin         # src/main.ritz and a [[bin]]
+    Lib         # lib/<name>.ritz and a [[lib]]
+
+# Why a project could not be scaffolded. Every variant views text the caller
+# owns (the name it passed), which outlives the error.
+pub enum NewError
+    NotAWorkspace       # no rz.toml in the current directory
+    InvalidName(StrView)
+    Exists(StrView)
+    CreateFailed(StrView)
+    WriteFailed(StrView)
+    NotAMember(StrView) # no member pattern reaches it and none can be added
+
+impl NewError
+    # The failure as one line the caller prints.
+    pub fn message(self: @NewError) -> String
+        var out: String = string_new()
+        match *self
+            NotAWorkspace =>
+                format_into(@&out, "not inside a Ritz workspace (no rz.toml here)")
+            InvalidName(name) =>
+                format_into(@&out, "'{name}' is not a valid project name: use [a-z0-9_]")
+            Exists(name) =>
+                format_into(@&out, "projects/{name} already exists")
+            CreateFailed(name) =>
+                format_into(@&out, "cannot create projects/{name}")
+            WriteFailed(name) =>
+                format_into(@&out, "cannot write the files of projects/{name}")
+            NotAMember(name) =>
+                format_into(@&out, "no workspace member pattern reaches projects/{name}")
+        out
+
+# True when `name` is a lowercase Ritz identifier: a letter, then letters,
+# digits and underscores. The name is a directory and, for a library, a
+# module name, so a dash, a dot or a path separator is refused.
+pub fn valid_name(name: StrView) -> bool
+    if name.len == 0
+        return false
+    let first: u8 = name.get(0)
+    if first < ('a' as u8) or first > ('z' as u8)
+        return false
+    for i in 1..name.len
+        let c: u8 = name.get(i)
+        if not is_name_byte(c)
+            return false
+    true
+
+fn is_name_byte(c: u8) -> bool
+    if c >= ('a' as u8) and c <= ('z' as u8)
+        return true
+    if c >= ('0' as u8) and c <= ('9' as u8)
+        return true
+    c == ('_' as u8)
+
+# The package's ritz.toml: [package], the bin or lib target, and ritzlib.
+pub fn render_manifest(name: StrView, kind: Kind) -> String
+    let description: StrView = "A Ritz package created by rz new"
+    var out: String = string_new()
+    format_into(@&out, "# {name} - {description}.\n")
+    out.push_str("#\n")
+    format_into(@&out, "#   rz build {name}\n")
+    format_into(@&out, "#   rz test {name}\n")
+    out.push_str("\n[package]\n")
+    format_into(@&out, "name = \"{name}\"\n")
+    out.push_str("version = \"0.1.0\"\n")
+    format_into(@&out, "description = \"{description}\"\n")
+    match kind
+        Kind.Bin =>
+            out.push_str("\nsources = [\"src\"]\n")
+            out.push_str("\n[[bin]]\n")
+            format_into(@&out, "name = \"{name}\"\n")
+            out.push_str("entry = \"main::main\"\n")
+            out.push_str("target = \"x86_64-unknown-linux-gnu\"\n")
+            out.push_str("target_os = \"linux\"\n")
+            out.push_str("link_runtime = true\n")
+            pass
+        Kind.Lib =>
+            out.push_str("\nsources = [\"lib\"]\n")
+            out.push_str("\n[[lib]]\n")
+            format_into(@&out, "name = \"{name}\"\n")
+            pass
+    # A literal brace in a push_str argument stays a brace; format_into would
+    # read it as a placeholder.
+    out.push_str("\n[dependencies]\n")
+    out.push_str("ritzlib = { path = \"../ritz/ritzlib\" }\n")
+    out.push_str("\n[test]\n")
+    out.push_str("sources = [\"test\"]\n")
+    out
+
+# src/main.ritz: the entry point. The greeting helper is its own module, so
+# a test imports the helper without importing a `main`.
+pub fn render_main(name: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "# {name}: greet the world, or the name in the first argument.\n")
+    out.push_str("#\n")
+    format_into(@&out, "#   rz run {name} [NAME]\n")
+    out.push_str("\nimport ritzlib.fmt\n")
+    out.push_str("import ritzlib.span { Span }\n")
+    out.push_str("import ritzlib.strview { StrView }\n")
+    out.push_str("import src.greeting { greeting }\n")
+    out.push_str("\npub fn main(args: Span<StrView>) -> i32\n")
+    out.push_str("    let who: StrView = greeting(args)\n")
+    out.push_str("    print(\"Hello, {who}!\\n\")\n")
+    out.push_str("    0\n")
+    out
+
+# src/greeting.ritz: the pure helper the generated test pins.
+pub fn render_greeting(name: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "# {name}: the name to greet.\n")
+    out.push_str("\nimport ritzlib.span { Span }\n")
+    out.push_str("import ritzlib.strview { StrView }\n")
+    out.push_str("\n# The first argument, or \"world\" when there is none.\n")
+    out.push_str("pub fn greeting(args: Span<StrView>) -> StrView\n")
+    out.push_str("    if args.len > 1\n")
+    out.push_str("        args[1]\n")
+    out.push_str("    else\n")
+    out.push_str("        \"world\"\n")
+    out
+
+# lib/<name>.ritz: the library's one module, showing the Result model.
+pub fn render_lib(name: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "# {name}: greet a name, refusing the empty one.\n")
+    out.push_str("\nimport ritzlib.result { Result }\n")
+    out.push_str("import ritzlib.string { String, string_new }\n")
+    out.push_str("import ritzlib.strview { StrView }\n")
+    out.push_str("\n# Why a greeting cannot be built.\n")
+    out.push_str("pub enum GreetError\n")
+    out.push_str("    EmptyName\n")
+    out.push_str("\n# \"Hello, <who>!\", or EmptyName for empty text.\n")
+    out.push_str("pub fn greeting(who: StrView) -> Result<String, GreetError>\n")
+    out.push_str("    if who.len == 0\n")
+    out.push_str("        return Err(GreetError.EmptyName)\n")
+    out.push_str("    var text: String = string_new()\n")
+    out.push_str("    text.push_str(\"Hello, \")\n")
+    out.push_str("    text.push_str(who)\n")
+    out.push_str("    text.push('!')\n")
+    out.push_str("    Ok(text)\n")
+    out
+
+# test/test_<name>.ritz: one [[test]] over the scaffolded code.
+pub fn render_test(name: StrView, kind: Kind) -> String
+    var out: String = string_new()
+    match kind
+        Kind.Bin =>
+            out.push_str("# The greeting helper in src/greeting.ritz.\n")
+            out.push_str("\nimport ritzlib.strview { StrView }\n")
+            out.push_str("import src.greeting { greeting }\n")
+            out.push_str("\n[[test]]\n")
+            out.push_str("fn test_greeting_reads_the_argument_and_defaults() -> i32\n")
+            out.push_str("    let none: [1]StrView = [\"")
+            out.push_str(name)
+            out.push_str("\"]\n")
+            out.push_str("    assert greeting(@none).eq(\"world\"), \"default\"\n")
+            out.push_str("    let named: [2]StrView = [\"")
+            out.push_str(name)
+            out.push_str("\", \"ritz\"]\n")
+            out.push_str("    assert greeting(@named).eq(\"ritz\"), \"argument\"\n")
+            out.push_str("    0\n")
+        Kind.Lib =>
+            out.push_str("# The greeting in lib/")
+            out.push_str(name)
+            out.push_str(".ritz.\n")
+            out.push_str("\nimport lib.")
+            out.push_str(name)
+            out.push_str(" { GreetError, greeting }\n")
+            out.push_str("\n[[test]]\n")
+            out.push_str("fn test_greeting_builds_the_line_and_refuses_empty() -> i32\n")
+            out.push_str("    match greeting(\"ritz\")\n")
+            out.push_str("        Ok(text) =>\n")
+            out.push_str("            assert text.as_view().eq(\"Hello, ritz!\"), \"greeting\"\n")
+            out.push_str("        Err(_) =>\n")
+            out.push_str("            assert false, \"ritz is a name\"\n")
+            out.push_str("    match greeting(\"\")\n")
+            out.push_str("        Ok(_) =>\n")
+            out.push_str("            assert false, \"the empty name is refused\"\n")
+            out.push_str("        Err(e) =>\n")
+            out.push_str("            match e\n")
+            out.push_str("                GreetError.EmptyName => pass\n")
+            out.push_str("    0\n")
+    out
+
+# True when some [workspace].members pattern in `text` matches `dir`.
+pub fn members_cover(text: StrView, dir: StrView) -> bool
+    let cfg: WorkspaceConfig = parse_workspace_config(text)
+    for i in 0..cfg.members.len
+        if glob_match(cfg.members[i].as_view(), dir)
+            return true
+    false
+
+# `text` with `projects/<name>` added to the [workspace].members array. None
+# when the file has no `members` key, so the caller reports NotAMember rather
+# than rewriting a header it does not understand.
+pub fn add_member(text: StrView, name: StrView) -> Option<String>
+    let key_at: i64 = find_members_key(text)
+    if key_at >= text.len
+        return None
+    let open_rel: i64 = text.skip(key_at).find_byte('[')
+    if open_rel >= text.skip(key_at).len
+        return None
+    let open_at: i64 = key_at + open_rel
+    let tail: StrView = text.skip(open_at + 1)
+    let close_rel: i64 = tail.find_byte(']')
+    if close_rel >= tail.len
+        return None
+    let close_at: i64 = open_at + 1 + close_rel
+    let between: StrView = text.slice(open_at + 1, close_at)
+
+    var out: String = string_new()
+    out.push_str(text.take(open_at + 1))
+    out.push_str(between)
+    let entry: String = member_entry(name)
+    if between.contains("\n")
+        out.push_str("    \"")
+        out.push_str(entry.as_view())
+        out.push_str("\",\n")
+    else
+        if between.trim().len > 0
+            out.push_str(", ")
+        out.push('"')
+        out.push_str(entry.as_view())
+        out.push('"')
+    out.push_str(text.skip(close_at))
+    Some(out)
+
+# The index of the first `members` key at the start of a line, or text.len.
+fn find_members_key(text: StrView) -> i64
+    var i: i64 = 0
+    while i <= text.len
+        var end: i64 = i
+        while end < text.len and text.get(end) != ('\n' as u8)
+            end += 1
+        let line: StrView = text.slice(i, end)
+        let trimmed: StrView = line.trim_start()
+        if trimmed.starts_with("members")
+            return i + (line.len - trimmed.len)
+        i = end + 1
+    text.len
+
+fn member_entry(name: StrView) -> String
+    var out: String = string_new()
+    out.push_str("projects/")
+    out.push_str(name)
+    out
+
+# Scaffold `root/projects/<name>` from the templates above. Returns the
+# project id (the name) on success. `root` is the workspace directory; its
+# `rz.toml` must exist and be the caller's workspace.
+pub fn create_project(root: StrView, name: StrView, kind: Kind) -> Result<String, NewError>
+    let toml_path: String = path_join(root, "rz.toml")
+    let workspace_text: String = match read_file(toml_path.as_view())
+        Ok(t) => t
+        Err(_) => return Err(NewError.NotAWorkspace)
+    if not valid_name(name)
+        return Err(NewError.InvalidName(name))
+    let projects_dir: String = path_join(root, "projects")
+    let project_dir: String = path_join(projects_dir.as_view(), name)
+    if is_dir(project_dir.as_view()) or is_file(project_dir.as_view())
+        return Err(NewError.Exists(name))
+
+    # The project must be a workspace member. The usual workspace reaches it
+    # through a glob already; an explicit member list gets one more entry.
+    let rel: String = member_entry(name)
+    var member_text: Option<String> = None
+    if not members_cover(workspace_text.as_view(), rel.as_view())
+        member_text = match add_member(workspace_text.as_view(), name)
+            Some(t) => Some(t)
+            None => return Err(NewError.NotAMember(name))
+
+    let src_root: StrView = match kind
+        Kind.Bin => "src"
+        Kind.Lib => "lib"
+    let src_dir: String = path_join(project_dir.as_view(), src_root)
+    let test_dir: String = path_join(project_dir.as_view(), "test")
+    match mkdir_all(projects_dir.as_view())
+        Ok(_) => pass
+        Err(_) => return Err(NewError.CreateFailed(name))
+    match mkdir_all(project_dir.as_view())
+        Ok(_) => pass
+        Err(_) => return Err(NewError.CreateFailed(name))
+    match mkdir_all(src_dir.as_view())
+        Ok(_) => pass
+        Err(_) => return Err(NewError.CreateFailed(name))
+    match mkdir_all(test_dir.as_view())
+        Ok(_) => pass
+        Err(_) => return Err(NewError.CreateFailed(name))
+
+    let manifest: String = render_manifest(name, kind)
+    let manifest_path: String = path_join(project_dir.as_view(), "ritz.toml")
+    write_project_file(manifest_path.as_view(), manifest.as_view(), name)?
+    match kind
+        Kind.Bin =>
+            let main_text: String = render_main(name)
+            let main_path: String = path_join(src_dir.as_view(), "main.ritz")
+            write_project_file(main_path.as_view(), main_text.as_view(), name)?
+            let greet_text: String = render_greeting(name)
+            let greet_path: String = path_join(src_dir.as_view(), "greeting.ritz")
+            write_project_file(greet_path.as_view(), greet_text.as_view(), name)?
+        Kind.Lib =>
+            let lib_text: String = render_lib(name)
+            let lib_path: String = path_join(src_dir.as_view(), lib_file_name(name).as_view())
+            write_project_file(lib_path.as_view(), lib_text.as_view(), name)?
+    let test_text: String = render_test(name, kind)
+    let test_path: String = path_join(test_dir.as_view(), test_file_name(name).as_view())
+    write_project_file(test_path.as_view(), test_text.as_view(), name)?
+
+    match member_text
+        Some(t) =>
+            match write_file(toml_path.as_view(), t.as_view())
+                Ok(_) => pass
+                Err(_) => return Err(NewError.WriteFailed(name))
+        None => pass
+    Ok(string_from(name))
+
+# `lib/<name>.ritz`.
+fn lib_file_name(name: StrView) -> String
+    var out: String = string_new()
+    out.push_str(name)
+    out.push_str(".ritz")
+    out
+
+# `test/test_<name>.ritz`.
+fn test_file_name(name: StrView) -> String
+    var out: String = string_new()
+    out.push_str("test_")
+    out.push_str(name)
+    out.push_str(".ritz")
+    out
+
+fn write_project_file(path: StrView, content: StrView, name: StrView) -> Result<(), NewError>
+    match write_file(path, content)
+        Ok(_) => Ok(())
+        Err(_) => Err(NewError.WriteFailed(name))

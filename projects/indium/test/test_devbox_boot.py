@@ -15,10 +15,14 @@ This test pins:
     tools/selfhost_src.py, and makes the `/home` directory;
   * tools/devbox_smoke.sh is the boot test and names the session it drives;
   * the fixture it compiles is a self-contained Hello, world!
+  * `/src/devbox-pkg` is a real package (ritz.toml + a ritzlib dependency)
+    the guest builds against `/share/ritzlib`, so a missing or stale copy
+    fails the build (AGAST #5258);
   * (integration) the real boot: the smoke script boots the image, the guest
     compiles and runs `/src/hello.ritz` with its own ritz1 -> rllvm -> rld,
-    and the serial transcript shows `ls /bin`, `rz --version`, `rz list`,
-    `/home` and `/tmp` writes, and `Hello, world!`.
+    then builds and runs `/src/devbox-pkg`, and the serial transcript shows
+    `ls /bin`, `rz --version`, `rz list`, `/home` and `/tmp` writes,
+    `Hello, world!` and `package ok: 2 names, first ritz`.
 
 Run the fast pins:
     python3 -m pytest projects/indium/test/test_devbox_boot.py -q -m "not integration"
@@ -40,6 +44,7 @@ INDIUM = REPO / "projects" / "indium"
 MAKEFILE = INDIUM / "Makefile"
 SMOKE = INDIUM / "tools" / "devbox_smoke.sh"
 HELLO = INDIUM / "test" / "fixtures" / "hello.ritz"
+DEVBOX_PKG = INDIUM / "test" / "fixtures" / "devbox-pkg"
 
 
 def _make_n(*args: str) -> str:
@@ -64,6 +69,7 @@ def test_shell_image_packs_the_dev_box_inputs():
         "devbox-src/rz:/src/rz",
         "devbox-home:/home",
         "fixtures/hello.ritz:/src/hello.ritz",
+        "devbox-pkg:/src/devbox-pkg",
         "harland-workspace:/test/rz-workspace",
     ):
         assert want in out, f"shell initramfs is missing {want}:\n{out}"
@@ -86,6 +92,10 @@ def test_smoke_is_the_boot_test_and_drives_the_dev_box_session():
         "rld --pie --no-dynamic-linker",
         "/tmp/hello",
         "mkdir /home/devbox",
+        "ls /share/ritzlib",
+        "/src/devbox-pkg/src/main.ritz",
+        "-I /share",
+        "/tmp/pkg",
     ):
         assert command in code, f"{SMOKE.name} does not drive `{command}`"
 
@@ -96,6 +106,23 @@ def test_hello_fixture_is_self_contained_and_prints():
     assert 'print("Hello, world!\\n")' in text, text
     # Self-contained: the .ll depends on nothing but the runtime shim.
     assert "import " not in text, text
+
+
+def test_devbox_package_fixture_is_a_real_ritzlib_package():
+    """The guest builds a package with a ritz.toml and a ritzlib dependency
+    (AGAST #5258), not a self-contained single file."""
+    manifest = (DEVBOX_PKG / "ritz.toml").read_text()
+    assert "[package]" in manifest, manifest
+    assert "[[bin]]" in manifest, manifest
+    assert "ritzlib = { path =" in manifest, manifest
+    main = (DEVBOX_PKG / "src" / "main.ritz").read_text()
+    assert "import ritzlib.gvec" in main, main
+    assert 'print("package ok:' in main, main
+    # It is staged into the guest image, not built by the host sweep, so the
+    # root workspace declares it excluded.
+    workspace = (REPO / "rz.toml").read_text()
+    assert '"projects/indium/test/fixtures/devbox-pkg"' in workspace, (
+        "the dev-box package fixture must be a [workspace].exclude entry")
 
 
 @pytest.mark.integration
@@ -116,3 +143,5 @@ def test_devbox_boot_compiles_hello_on_the_guest(tmp_path):
     assert "rz 0.1.0" in log, log[-2000:]
     assert "Projects (2):" in log and "alpha" in log and "beta" in log
     assert "Hello, world!" in log, log[-2000:]
+    # The guest built a real package against /share/ritzlib and ran it.
+    assert "package ok: 2 names, first ritz" in log, log[-2000:]

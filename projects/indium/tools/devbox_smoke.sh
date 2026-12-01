@@ -15,8 +15,14 @@
 #   rllvm -c /tmp/hello.ll ... ; echo $?          -> 0
 #   rld ... /bin/ritz_start.o /tmp/hello.o ; echo $? -> 0
 #   /tmp/hello                    -> Hello, world!
+#   ls /share/ritzlib             -> ships ritzlib's sources
+#   ritz1_bootstrap /src/devbox-pkg/src/main.ritz ... -I /share ; echo $? -> 0
+#   rllvm, rld and the run of /tmp/pkg
+#                                 -> package ok: 2 names, first ritz
 # then `exit`, which returns to init_interactive and powers the machine off.
 # Nothing is compiled on the host: the guest's own toolchain does the work.
+# The package build (AGAST #5258) is a real ritz.toml package with a ritzlib
+# dependency, so it fails if /share/ritzlib is missing or too old.
 #
 # Usage: tools/devbox_smoke.sh
 #        SKIP_BUILD=1      consume build/uefi-shell.img and its storage disk
@@ -174,6 +180,26 @@ DEVBOX_SESSION = [
      lambda ls: not any("error" in line.lower() for line in ls)),
     ("echo $?", "rld exits 0", only("0")),
     ("/tmp/hello", "the linked program runs and prints", contains("Hello, world!")),
+    # A real package (AGAST #5258): the guest compiles its ritz.toml entry
+    # against the image's /share/ritzlib with -I /share. A missing or stale
+    # ritzlib fails the compile, and the run pins what it built.
+    ("ls /share/ritzlib", "the image ships ritzlib's sources",
+     lambda ls: "gvec.ritz" in words(ls) and "strview.ritz" in words(ls)),
+    ("ritz1_bootstrap /src/devbox-pkg/src/main.ritz -o /tmp/pkg.ll "
+     "--target x86_64-unknown-none --target-os harland -I /share",
+     "the guest compiles a package against /share/ritzlib",
+     lambda ls: not any("error:" in line for line in ls)),
+    ("echo $?", "the package compile exits 0", only("0")),
+    ("rllvm -c /tmp/pkg.ll -o /tmp/pkg.o",
+     "rllvm turns the package .ll into an object",
+     lambda ls: not any("error" in line.lower() for line in ls)),
+    ("echo $?", "rllvm exits 0", only("0")),
+    ("rld --pie --no-dynamic-linker -T /bin/linker_pie.ld -o /tmp/pkg "
+     "/bin/ritz_start.o /tmp/pkg.o", "rld links the package against the shim",
+     lambda ls: not any("error" in line.lower() for line in ls)),
+    ("echo $?", "rld exits 0", only("0")),
+    ("/tmp/pkg", "the package runs and reports its collection",
+     contains("package ok: 2 names, first ritz")),
     ("ls /home", "the session's /home directory is still there after the build",
      lambda ls: "devbox" in words(ls)),
 ]
