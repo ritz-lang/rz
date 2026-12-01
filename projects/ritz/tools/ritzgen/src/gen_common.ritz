@@ -5,7 +5,10 @@ import ritzlib.gvec { Vec, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.string { String, string_new, string_with_cap }
 import ritzlib.strview { StrView }
-import grammar { Grammar, GrammarAlt, GrammarRule, GrammarSymbol, SymbolKind, TokenDef }
+import grammar {
+    Grammar, GrammarAlt, GrammarRule, GrammarSymbol, SymbolKind, TokenDef,
+    name_is_upper,
+}
 
 # Why generation refused a grammar.
 pub enum GenError
@@ -15,6 +18,7 @@ pub enum GenError
     UnsupportedOperator(StrView)
     DuplicateOperator(StrView)
     TooManyTokens(StrView)      # a mode grammar needs an id above the bitset range
+    UnsupportedMemo(StrView)    # a memo rule whose value cannot be held in i64
 
 # A token name and the id ritz1's lexer gives it.
 struct TokenId
@@ -156,12 +160,20 @@ pub fn hand_id(name: StrView) -> Option<i32>
 # The first id a mode grammar gives a token ritz1 does not name.
 const MODE_TOKEN_BASE: i32 = 160
 
-# The id `name` takes in a generated parser. A token ritz1 names keeps its
-# ritz1 id. A grammar with modes gives every other token the next free id
-# above ritz1's range, in declaration order, so a self-contained grammar
-# needs no hand-written table. A grammar without modes has no such tokens;
-# unmapped_tokens reports one.
+# The id `name` takes in a generated parser. A soft keyword is a token the
+# parser reads by its text, so it shares the `%soft` base token's id. A token
+# ritz1 names keeps its ritz1 id. A grammar with modes gives every other token
+# the next free id above ritz1's range, in declaration order, so a
+# self-contained grammar needs no hand-written table. A grammar without modes
+# has no such tokens; unmapped_tokens reports one.
 pub fn grammar_id(g: @Grammar, name: StrView) -> Option<i32>
+    match g.is_soft(name)
+        Some(_) =>
+            let base: StrView = g.soft_base()
+            if base.eq(name)
+                return None
+            return grammar_id(g, base)
+        None => pass
     match hand_id(name)
         Some(id) => return Some(id)
         None => pass
@@ -188,6 +200,23 @@ pub fn unmapped_tokens(g: @Grammar) -> Option<StrView>
         let name: StrView = g.tokens.get(i).name
         match hand_id(name)
             Some(_) => pass
+            None => return Some(name)
+    None
+
+# The first `%memo` rule whose value cannot be stored in the memo table (two
+# i64 cells per rule and position), or None when every marked rule can. Only
+# `i32` and pointer results are kept; a bool or enum would need a cast the
+# generated parser cannot write generically.
+pub fn memo_unsupported(g: @Grammar) -> Option<StrView>
+    for i in 0..g.memo.len
+        let name: StrView = g.memo.get(i)
+        match g.rule_index(name)
+            Some(ri) =>
+                let rt: StrView = match g.rules.get(ri).return_type
+                    Some(rt) => rt
+                    None => "i32"
+                if not (rt.eq("i32") or rt.starts_with("*"))
+                    return Some(name)
             None => return Some(name)
     None
 
@@ -274,6 +303,8 @@ pub fn symbol_nullable(g: @Grammar, nullable: @Vec<bool>, sym: GrammarSymbol) ->
         Terminal => false
         Nonterminal => nullable_of(g, nullable, sym.name)
         Plus => nullable_of(g, nullable, sym.name)
+        Lookahead => true
+        NotLookahead => true
 
 # True when the rule named `name` can match empty.
 pub fn nullable_of(g: @Grammar, nullable: @Vec<bool>, name: StrView) -> bool
@@ -294,18 +325,26 @@ pub fn first_of(g: @Grammar, first: @Vec<TokenSet>, name: StrView) -> TokenSet
         Some(ri) => first.get(ri)
         None => set_empty()
 
-# The terminals this alternative can begin with.
+# The terminals `sym` can begin with. A positive lookahead requires its
+# operand next, a negative one requires nothing.
+fn first_of_symbol(g: @Grammar, first: @Vec<TokenSet>, sym: GrammarSymbol) -> TokenSet
+    match sym.kind
+        Terminal | Lookahead =>
+            if name_is_upper(sym.name)
+                match grammar_id(g, sym.name)
+                    Some(id) => set_empty().add(id)
+                    None => set_empty()
+            else
+                first_of(g, first, sym.name)
+        NotLookahead => set_empty()
+        Nonterminal | Optional | Star | Plus => first_of(g, first, sym.name)
+
 pub fn alt_first(g: @Grammar, nullable: @Vec<bool>, first: @Vec<TokenSet>,
              alt: GrammarAlt) -> TokenSet
     var out: TokenSet = set_empty()
     for k in 0..alt.sym_count
         let sym: GrammarSymbol = g.symbol_at(@alt, k)
-        if sym.kind == SymbolKind.Terminal
-            match grammar_id(g, sym.name)
-                Some(id) => out = out.add(id)
-                None => pass
-        else
-            out = out.union(first_of(g, first, sym.name))
+        out = out.union(first_of_symbol(g, first, sym))
         if not symbol_nullable(g, nullable, sym)
             break
     out

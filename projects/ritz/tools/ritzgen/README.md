@@ -37,6 +37,12 @@ IDENT = /[a-zA-Z_]+/     # Regex source, verbatim
 %skip
 WHITESPACE = /[ \t]+/    # Tokens the lexer discards
 
+%soft
+MATCH = "match"          # An identifier token one rule reads as a keyword
+
+%memo
+expr term                # Rules whose result is cached per position
+
 %recovery
 item = FN PUB STRUCT ;   # tokens to resynchronise to after a failed rule
 
@@ -48,9 +54,80 @@ rule -> ReturnType
 ```
 
 A symbol is `NAME` (a terminal in capitals, a rule in lowercase), `NAME?`,
-`NAME*` or `NAME+`. An action uses `$N` for the Nth symbol's value, and
-`$N.field` for one of its fields; the generator renames them to the captured
-locals.
+`NAME*`, `NAME+`, `&NAME` or `!NAME`. An action uses `$N` for the Nth
+symbol's value, and `$N.field` for one of its fields; the generator renames
+them to the captured locals.
+
+## PEG lookahead
+
+`&NAME` (positive) and `!NAME` are syntactic predicates: they try the rule
+or terminal at the cursor and then rewind, consuming nothing. A terminal is
+just a kind test; a rule is called and `p.pos` restored.
+
+```
+with_item
+    : expr AS star_target &separator { $1 }
+    | expr
+    ;
+```
+
+CPython writes `&(',' | ')' | ':')`; this grammar has no inline groups, so
+name the alternatives as a helper rule (`separator`) and look ahead at it.
+Lookahead may name a terminal or a rule, without `?`/`*`/`+`. Its value is
+discarded, so `$N` must not reference it.
+
+## Soft keywords
+
+A soft keyword is a word the lexer emits as an identifier token that one rule
+reads as a keyword. `%soft MATCH = "match"` makes `MATCH` a terminal with the
+identifier token's id; the generated parser checks the token's text:
+
+```
+%soft NAME            # the token soft keywords are compared against; IDENT if omitted
+MATCH = "match"
+```
+
+- `MATCH` in a rule emits `p_take_soft(p, "match")` / `p_expect_soft(...)`,
+  which match a `NAME` whose text is exactly `match` and record `TOK_NAME` as
+  expected when it is not.
+- Any other `NAME` in any other rule still matches the word as a name, so
+  `match x: ...` starts a match statement while `match = 1` and
+  `print(match)` read `match` as an identifier. PEG's ordered alternatives
+  and backtracking decide which rule applies.
+
+The lexer never sees a soft keyword: it is not emitted into the keyword
+table and it has no `TOK_` constant of its own. The base token must be
+declared in `%tokens` (or be a ritz1 token), and the host lexer must emit it
+for soft keyword text.
+
+## Packrat memoisation
+
+`%memo` lists rules whose result is cached per input position, so a rule
+tried twice at the same position (which lookahead and backtracking do
+routinely) runs once:
+
+```
+%memo
+expr
+star_target
+```
+
+On entry the generated `parse_<rule>` checks a table of cells keyed by
+`(position, rule)`; on a hit it restores the position and returns the cached
+result. The rule's body is generated as `parse_<rule>_inner`, and the wrapper
+is the function other rules call. Only `i32` and pointer results can be
+cached, and the generator refuses any other `%memo` return type.
+
+The trade-off is memory: the table holds two `i64` cells per position per
+marked rule, so it is O(input tokens × marked rules) and is held for the
+parse. Mark the rules lookahead and backtracking actually revisit; every
+other rule stays uncached. The host `Parser` must declare `memo: Vec<i64>`;
+the generator sizes it (`vec_zeroed` for the array parser, growth in `p_fill`
+for a lazy mode parser). A cached failure sets `p.error` but does not replay
+the failed attempt's expected-token set, so the "expected one of" text can be
+less rich than an uncached parse. In a grammar with lexer modes the token
+index alone identifies a position; a rule whose result depends on the pushed
+mode should not be memoised.
 
 ## Lexer modes
 
@@ -127,7 +204,10 @@ tools/ritzgen/
 │   ├── gen_lexer.ritz   # lexer_scan_gen.ritz: keywords, operators, modes
 │   ├── gen_alt.ritz     # one alternative's symbols and its action
 │   └── main.ritz        # the CLI
-└── test/test_ritzgen.ritz
+└── test/
+    ├── test_ritzgen.ritz
+    ├── test_modes.ritz
+    └── test_peg.ritz            # lookahead, soft keywords, memoisation
 ```
 
 The grammar model is flat: a rule names a range of alternatives, an

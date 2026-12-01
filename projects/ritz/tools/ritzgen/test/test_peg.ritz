@@ -1,0 +1,285 @@
+# ritzgen's PEG features: `&e`/`!e` lookahead, soft keywords and packrat
+# memoisation of marked rules.
+import ritzlib.fs { read_file }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import grammar {
+    Grammar, GrammarAlt, GrammarSymbol, SymbolKind, parse_grammar,
+}
+import gen_common {
+    build_first, build_nullable, first_of, grammar_id, hand_id, memo_unsupported,
+    symbol_nullable,
+}
+import gen_mode_parser { generate_mode_parser }
+import gen_parser {
+    emit_memo_helpers, emit_soft_helpers, generate_parse_function, generate_parser,
+}
+import gen_tokens { generate_tokens }
+
+const PEG: StrView = "test/support/peg.grammar"
+
+# The grammar's text. A Grammar views its source, so the caller keeps this
+# alive for as long as it uses the parsed Grammar.
+[[test_helper]]
+fn peg_text() -> String
+    match read_file(PEG)
+        Ok(text) => text
+        Err(_) =>
+            assert false, "read the support grammar"
+            string_new()
+
+[[test_helper]]
+fn rule_named(g: @Grammar, name: StrView) -> GrammarAlt
+    match g.rule_index(name)
+        Some(ri) => g.alt_at(ri, 0)
+        None =>
+            assert false, "the grammar has the rule"
+            g.alt_at(0, 0)
+
+[[test]]
+fn test_peg_parses_lookahead_symbols() -> i32
+    let text: String = peg_text()
+    let g: Grammar = parse_grammar(text.as_view())
+    let with_item: GrammarAlt = rule_named(@g, "with_item")
+    assert with_item.sym_count == 4, "expr AS star_target &separator"
+    let look: GrammarSymbol = g.symbol_at(@with_item, 3)
+    match look.kind
+        Lookahead =>
+            assert look.name.eq("separator"), "the positive lookahead operand"
+        _ =>
+            assert false, "&separator is a positive lookahead"
+    let name_atom: GrammarAlt = rule_named(@g, "name_atom")
+    let neg: GrammarSymbol = g.symbol_at(@name_atom, 1)
+    match neg.kind
+        NotLookahead =>
+            assert neg.name.eq("DOT"), "the negative lookahead operand"
+        _ =>
+            assert false, "!DOT is a negative lookahead"
+    0
+
+[[test]]
+fn test_lookahead_consumes_nothing() -> i32
+    let text: String = peg_text()
+    let g: Grammar = parse_grammar(text.as_view())
+    let nullable = build_nullable(@g)
+    let with_item: GrammarAlt = rule_named(@g, "with_item")
+    let look: GrammarSymbol = g.symbol_at(@with_item, 3)
+    assert symbol_nullable(@g, @nullable, look), "a lookahead matches without consuming"
+    let with_ri: i64 = match g.rule_index("with_item")
+        Some(ri) => ri
+        None => 0
+    assert not nullable.get(with_ri), "the alternative still needs expr"
+    let first = build_first(@g, @nullable)
+    let match_stmt: GrammarAlt = rule_named(@g, "match_stmt")
+    let soft: GrammarSymbol = g.symbol_at(@match_stmt, 0)
+    let firsts = first_of(@g, @first, "match_stmt")
+    assert firsts.count() > 0, "the soft keyword starts the rule"
+    match firsts.single_id()
+        Some(id) =>
+            assert id == 130, "a soft keyword starts with IDENT"
+        None =>
+            assert false, "match_stmt starts with one kind"
+    let name_atom_first = first_of(@g, @first, "name_atom")
+    match name_atom_first.single_id()
+        Some(id) =>
+            assert id == 130, "a negative lookahead adds nothing to FIRST"
+        None =>
+            assert false, "name_atom starts with IDENT alone"
+    match soft.kind
+        Terminal => pass
+        _ =>
+            assert false, "MATCH is a terminal"
+    0
+
+[[test]]
+fn test_soft_keyword_is_an_identifier_terminal() -> i32
+    let text: String = peg_text()
+    let g: Grammar = parse_grammar(text.as_view())
+    match g.is_soft("MATCH")
+        Some(word) =>
+            assert word.eq("match"), "MATCH is soft, spelled match"
+        None =>
+            assert false, "MATCH is a soft keyword"
+    match g.is_soft("IDENT")
+        None => pass
+        Some(_) =>
+            assert false, "IDENT is not soft"
+    assert g.soft_base().eq("IDENT"), "a bare %soft compares against IDENT"
+    match grammar_id(@g, "MATCH")
+        Some(id) =>
+            assert id == 130, "a soft keyword is the IDENT token"
+        None =>
+            assert false, "a soft keyword has a token id"
+    assert hand_id("IDENT").unwrap_or(0) == 130, "IDENT is 130"
+    0
+
+[[test]]
+fn test_memo_rules_are_declared_and_supported() -> i32
+    let text: String = peg_text()
+    let g: Grammar = parse_grammar(text.as_view())
+    assert g.memo.len == 3, "expr, star_target and ptr_target are memoised"
+    match g.memo_index("expr")
+        Some(slot) =>
+            assert slot == 0, "expr is the first slot"
+        None =>
+            assert false, "expr is marked"
+    match g.memo_index("star_target")
+        Some(slot) =>
+            assert slot == 1, "star_target is the second slot"
+        None =>
+            assert false, "star_target is marked"
+    match g.memo_index("ptr_target")
+        Some(slot) =>
+            assert slot == 2, "ptr_target is a pointer slot"
+        None =>
+            assert false, "ptr_target is marked"
+    match memo_unsupported(@g)
+        None => pass
+        Some(_) =>
+            assert false, "an i32 rule can be memoised"
+    0
+
+[[test]]
+fn test_memo_rejects_a_rule_that_cannot_hold_a_value() -> i32
+    var text: String = string_new()
+    text.push_str("%tokens\nA = \"a\"\n%memo\nflag\n%grammar\ntop : flag ;\n")
+    text.push_str("flag -> bool\n    : A { true }\n    ;\n")
+    let g: Grammar = parse_grammar(text.as_view())
+    match memo_unsupported(@g)
+        Some(name) =>
+            assert name.eq("flag"), "a bool rule cannot be memoised"
+        None =>
+            assert false, "bool is not a value-carrying memo type"
+    0
+
+[[test]]
+fn test_soft_keyword_base_token_is_configurable() -> i32
+    # Python's tokenizer emits NAME, not IDENT; the %soft line names it.
+    var text: String = string_new()
+    text.push_str("%tokens\nTYPE = \"type\"\nIDENT = /[a-zA-Z_]+/\n")
+    text.push_str("%soft TYPE\nMATCH = \"match\"\n%grammar\ntop : MATCH ;\n")
+    let g: Grammar = parse_grammar(text.as_view())
+    assert g.soft_base().eq("TYPE"), "the %soft line names the base token"
+    match grammar_id(@g, "MATCH")
+        Some(id) =>
+            assert id == 46, "MATCH shares TYPE's id"
+        None =>
+            assert false, "a soft keyword has the base's id"
+    let code: String = generate_parser(@g)
+    assert code.contains("if p_peek(p) != TOK_TYPE"), "the helper compares the base kind"
+    assert code.contains("p_expect_soft(p, \"match\")"), "MATCH still matches by text"
+    0
+
+[[test]]
+fn test_soft_keyword_base_must_be_a_known_token() -> i32
+    var text: String = string_new()
+    text.push_str("%tokens\nIDENT = /[a-zA-Z_]+/\n")
+    text.push_str("%soft MADE_UP\nMATCH = \"match\"\n%grammar\ntop : MATCH ;\n")
+    let g: Grammar = parse_grammar(text.as_view())
+    match grammar_id(@g, "MADE_UP")
+        Some(_) =>
+            assert false, "MADE_UP has no ritz1 id"
+        None => pass
+    match grammar_id(@g, "MATCH")
+        Some(_) =>
+            assert false, "a soft keyword takes its base's id, and it has none"
+        None => pass
+    0
+
+[[test]]
+fn test_parser_emits_positive_lookahead_and_rewinds() -> i32
+    let text: String = peg_text()
+    let g: Grammar = parse_grammar(text.as_view())
+    let code: String = generate_parser(@g)
+    assert code.contains("let result_a1_4_pos: i32 = p.pos"), "the lookahead saves the cursor"
+    assert code.contains("p.pos = result_a1_4_pos"), "and restores it"
+    assert code.contains("let result_a1_4_ok: bool = p.error == 0"), "whether the operand matched"
+    assert code.contains("if not result_a1_4_ok"), "positive: the operand must match"
+    0
+
+[[test]]
+fn test_parser_emits_negative_lookahead() -> i32
+    let text: String = peg_text()
+    let g: Grammar = parse_grammar(text.as_view())
+    let code: String = generate_parser(@g)
+    assert code.contains("if p.error == 0 and p_peek(p) == TOK_DOT"), "!DOT fails on a dot"
+    0
+
+[[test]]
+fn test_parser_matches_a_soft_keyword_by_text() -> i32
+    let text: String = peg_text()
+    let g: Grammar = parse_grammar(text.as_view())
+    let code: String = generate_parser(@g)
+    assert code.contains("p_expect_soft(p, \"match\")"), "an unread MATCH expects IDENT text"
+    assert code.contains("let result_1: Token = p_take_soft(p, \"match\")"), "a read MATCH takes it"
+    assert code.contains("fn p_is_soft(p: *Parser, word: StrView) -> bool"), "the soft check"
+    assert code.contains("fn p_take_soft(p: *Parser, word: StrView) -> Token"), "the soft take"
+    0
+
+[[test]]
+fn test_soft_keyword_has_no_lexer_entry() -> i32
+    let text: String = peg_text()
+    let g: Grammar = parse_grammar(text.as_view())
+    match generate_tokens(@g)
+        Ok(code) =>
+            assert not code.contains("TOK_MATCH"), "a soft keyword is not a lexer token"
+        Err(_) =>
+            assert false, "token generation succeeds"
+    0
+
+[[test]]
+fn test_parser_memoises_marked_rules() -> i32
+    let text: String = peg_text()
+    let g: Grammar = parse_grammar(text.as_view())
+    let code: String = generate_parser(@g)
+    assert code.contains("const MEMO_RULES: i64 = 3"), "one slot per marked rule"
+    assert code.contains("pub fn parse_expr(p: *Parser) -> i32"), "the memoised wrapper"
+    assert code.contains("fn parse_expr_inner(p: *Parser) -> i32"), "the rule body"
+    assert code.contains("fn parse_star_target_inner(p: *Parser) -> i32"), "the second slot"
+    assert code.contains("fn parse_ptr_target(p: *Parser) -> *u8"), "a pointer wrapper"
+    assert code.contains("return p_memo_get(p, memo_off + 1) as *u8"), "a pointer round-trips"
+    assert code.contains("fn p_memo_get(p: *Parser, off: i64) -> i64"), "the memo reader"
+    assert code.contains("p.memo.set("), "the memo writer"
+    assert code.contains("(memo_cell & 3) == 2"), "a success hit"
+    var early: String = string_new()
+    early.push_str("pub fn parse_expr(p: *Parser) -> i32\n")
+    early.push_str("    if p.error != 0\n        return 0")
+    assert code.contains(early.as_view()), "an entry with an error is never cached"
+    assert code.contains("p.memo = vec_zeroed<i64>"), "the table is sized with the token count"
+    0
+
+[[test]]
+fn test_helper_emitters_write_soft_and_memo_helpers() -> i32
+    var out: String = string_new()
+    emit_soft_helpers(@&out, "NAME")
+    emit_memo_helpers(@&out, true)
+    assert out.contains("fn p_is_soft(p: *Parser, word: StrView) -> bool"), "the soft check"
+    assert out.contains("if p_peek(p) != TOK_NAME"), "the base token is a parameter"
+    assert out.contains("fn p_take_soft(p: *Parser, word: StrView) -> Token"), "the soft take"
+    assert out.contains("fn p_memo_get(p: *Parser, off: i64) -> i64"), "the memo reader"
+    assert out.contains("fn p_memo_open(p: *Parser)"), "the growth helper"
+    0
+
+[[test]]
+fn test_generate_parse_function_emits_one_rule() -> i32
+    let text: String = peg_text()
+    let g: Grammar = parse_grammar(text.as_view())
+    let nullable = build_nullable(@g)
+    let first = build_first(@g, @nullable)
+    let ri: i64 = match g.rule_index("match_stmt")
+        Some(ri) => ri
+        None => 0
+    var out: String = string_new()
+    generate_parse_function(@&out, @g, @nullable, @first, ri)
+    assert out.contains("fn parse_match_stmt(p: *Parser) -> i32"), "the rule's function"
+    0
+
+[[test]]
+fn test_mode_parser_grows_the_memo_table() -> i32
+    let text: String = peg_text()
+    let g: Grammar = parse_grammar(text.as_view())
+    let code: String = generate_mode_parser(@g)
+    assert code.contains("p.memo = vec_new<i64>()"), "a lazy parser grows the table"
+    assert code.contains("p_memo_open(p)"), "one pair of cells per buffered token"
+    assert code.contains("fn p_memo_open(p: *Parser)"), "the growth helper"
+    0
