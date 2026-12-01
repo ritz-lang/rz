@@ -5,7 +5,7 @@ lowering had no ArrayLit case: it materialised the literal only for a typed
 `[N]T` slot.  It now builds an addressable `[N]T` temporary, takes its
 address, and a Span parameter gets `{ &literal[0], N }`.
 
-Every row runs on ritz0, ritz1 and ritz1_selfhosted, and answers 0 on success
+Every row runs on ritz0, ritz1_bootstrap and ritz1, and answers 0 on success
 or the number of the first check that failed.
 """
 
@@ -16,8 +16,8 @@ import pytest
 from test_borrow_param_ref_field import _compile, _run
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
-SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_selfhosted"
-COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1_selfhosted"]
+SELFHOSTED_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1"
+COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
 
 pytestmark = pytest.mark.integration
 
@@ -61,7 +61,7 @@ pub fn main() -> i32
 
 def _bin(compiler, ritz1_bin):
     return {"ritz0": None, "ritz1_bootstrap": ritz1_bin,
-            "ritz1_selfhosted": SELFHOSTED_BIN}[compiler]
+            "ritz1": SELFHOSTED_BIN}[compiler]
 
 
 @pytest.mark.parametrize("compiler", COMPILERS)
