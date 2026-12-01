@@ -216,6 +216,7 @@ pub enum SymError
     DeclaredAfterUse(TextId, DeclConflict)
     NamedExprInIterable
     NamedExprInClass(TextId)
+    AnnotationScope                # a def's annotations need PEP 649 scopes, not modelled
 
 impl SymError
     # The diagnostic this error prints, with the offending name rendered from
@@ -249,6 +250,8 @@ impl SymError
             NamedExprInClass(name) =>
                 let shown: StrView = text_of(ast, name)
                 format_into(@&out, "assignment expression in a class comprehension: {shown}")
+            AnnotationScope =>
+                format_into(@&out, "function annotations need annotation scopes (PEP 649)")
         out
 
 # Which conflict a declaration is, for a global or a nonlocal statement.
@@ -486,8 +489,7 @@ impl Builder
         self.mark_namespace(name)
         self.visit_defaults(ast, args, depth)?
         self.visit_seq(ast, decorators, depth)?
-        self.visit_annotations(ast, args, depth)?
-        self.visit_seq(ast, returns, depth)?
+        self.refuse_annotations(ast, args, returns)?
         let _ = self.enter(ScopeKind.Function, Some(name), false)
         self.visit_arguments(ast, args, depth)?
         self.visit_seq(ast, body, depth)?
@@ -515,30 +517,27 @@ impl Builder
         self.exit()
         Ok(())
 
-    # Parameter annotations, read in the enclosing block as AnnAssign's are.
-    # PEP 649 annotation scopes are not modelled.
-    fn visit_annotations(self: @&Builder, ast: @&Ast, arguments_id: NodeId,
-                          depth: i64) -> Result<(), SymError>
-        match ast.get(arguments_id)
+    # A def whose parameters or return carry annotations. CPython 3.14+
+    # evaluates them in an annotation scope (PEP 649), which this table does
+    # not model yet, so such a def is refused rather than analysed wrongly.
+    fn refuse_annotations(self: @&Builder, ast: @&Ast, arguments_id: NodeId,
+                          returns: Seq) -> Result<(), SymError>
+        if seq_count(ast, returns)? > 0
+            return Err(SymError.AnnotationScope)
+        let params: [5]Seq = match ast.get(arguments_id)
             Some(node) =>
                 match node
                     Arguments { posonlyargs, args, vararg, kwonlyargs, kw_defaults,
-                                kwarg, defaults } =>
-                        self.visit_arg_annotations(ast, posonlyargs, depth)?
-                        self.visit_arg_annotations(ast, args, depth)?
-                        self.visit_arg_annotations(ast, vararg, depth)?
-                        self.visit_arg_annotations(ast, kwonlyargs, depth)?
-                        self.visit_arg_annotations(ast, kwarg, depth)
-                    _ => Err(SymError.Malformed)
-            None => Err(SymError.DanglingNode(arguments_id))
-
-    fn visit_arg_annotations(self: @&Builder, ast: @&Ast, params: Seq,
-                              depth: i64) -> Result<(), SymError>
-        match ast.seq_items(params)
-            Some(items) =>
-                for item in items
-                    self.visit_seq(ast, arg_annotation(ast, item)?, depth)?
-            None => return Err(SymError.Malformed)
+                                kwarg, defaults } => [posonlyargs, args, vararg, kwonlyargs, kwarg]
+                    _ => return Err(SymError.Malformed)
+            None => return Err(SymError.DanglingNode(arguments_id))
+        for seq in @params
+            let ids: [NodeId] = match ast.seq_items(seq)
+                Some(items) => items
+                None => return Err(SymError.Malformed)
+            for id in ids
+                if seq_count(ast, arg_annotation(ast, id)?)? > 0
+                    return Err(SymError.AnnotationScope)
         Ok(())
 
     # Defaults and keyword defaults are evaluated in the enclosing block,
@@ -1239,3 +1238,9 @@ fn arg_annotation(ast: @Ast, id: NodeId) -> Result<Seq, SymError>
                 Arg { name, annotation } => Ok(annotation)
                 _ => Err(SymError.Malformed)
         None => Err(SymError.DanglingNode(id))
+
+# How many children `seq` holds.
+fn seq_count(ast: @Ast, seq: Seq) -> Result<i64, SymError>
+    match ast.seq_items(seq)
+        Some(items) => Ok(items.len)
+        None => Err(SymError.Malformed)
