@@ -65,6 +65,20 @@ step, not the end of your turn: fix what it finds and keep going.
 `.claude/skills/ritz-review/gitea_review.py` posts the same review on a
 Gitea pull request as line comments.
 
+## Security review
+
+`/ritz-sec <project>` triages a Ritz package for exploitable input handling:
+SCAN the code for exploit primitives, CHAIN them into exploit theories, and
+PROVE each theory as a failing test in `test/test_sec_<module>.ritz`. The
+triage run stops at the published ledger and does not edit code; every open
+chain is filed as an AGAST task. Remediation is a separate phase:
+`/ritz-sec <project> seal` works from those findings in its own session (or
+room) and turns the tests green. Run triage after a change to a parser, a
+protocol or an authentication path. It reads and tests Ritz code in this
+workspace and nothing else: it is not a pen-test tool, and its scope gate
+(`.claude/skills/ritz-sec/scan.py`) refuses an address, a path outside the
+workspace or a directory that is not a Ritz package.
+
 ## The concrete rules
 
 - **Text:** `StrView`/`String`, never `*u8` + length. `c"strings"` are only
