@@ -111,20 +111,6 @@ def _spy(monkeypatch, module):
 # --- harness IR from the store -----------------------------------------------
 
 
-@pytest.mark.integration
-@needs_clang
-def test_warm_run_compiles_no_harness(tmp_path, monkeypatch, test_runner):
-    _pkg_dir, t = _pkg(tmp_path)
-    calls = _spy(monkeypatch, test_runner)
-
-    assert test_runner.run_test_file(str(t))[:2] == (1, 0)
-    assert len(calls["harness"]) == 1
-
-    calls["harness"].clear()
-    assert test_runner.run_test_file(str(t))[:2] == (1, 0)
-    assert calls["harness"] == [], "the harness was recompiled although the store had it"
-
-
 def _spy_obj_compiles(monkeypatch, test_runner):
     """Record the .ll files build.compile_ll_to_obj (clang -c -O2) is run on."""
     build = test_runner._build_module()
@@ -140,11 +126,18 @@ def _spy_obj_compiles(monkeypatch, test_runner):
 
 @pytest.mark.integration
 @needs_clang
-def test_the_harness_is_linked_as_an_O2_object(tmp_path, monkeypatch, test_runner):
-    """AGAST #1917: the harness went to the link as .ll, i.e. at clang's -O0,
-    while every other object (and every shipped program) is -O2. Tests that
-    passed only unoptimised hid real bugs."""
+def test_the_harness_is_stored_warmed_and_recompiled_on_edit(
+        tmp_path, monkeypatch, test_runner):
+    """The harness IR and its -O2 object both come from the store, and only it.
+
+    One cold run then one warm run proves what four separate scenarios did,
+    each of which paid a full cold compile (AGAST #1915, #1917, #5422): the
+    cold run compiles the harness IR and its -O2 object once and links the
+    object, never the .ll; the warm run compiles neither; and editing the
+    test file recompiles the harness, flipping the verdict.
+    """
     _pkg_dir, t = _pkg(tmp_path)
+    calls = _spy(monkeypatch, test_runner)
     seen = _spy_obj_compiles(monkeypatch, test_runner)
     linked = []
     real_link = test_runner._link
@@ -155,30 +148,15 @@ def test_the_harness_is_linked_as_an_O2_object(tmp_path, monkeypatch, test_runne
     monkeypatch.setattr(test_runner, "_link", spy_link)
 
     assert test_runner.run_test_file(str(t))[:2] == (1, 0)
-    assert "test_main.ll" in seen, seen
+    assert len(calls["harness"]) == 1
+    assert seen.count("test_main.ll") == 1, seen
     assert linked and not [o for o in linked if not o.endswith(".o")], linked
 
-
-@pytest.mark.integration
-@needs_clang
-def test_warm_run_compiles_no_harness_object(tmp_path, monkeypatch, test_runner):
-    """The -O2 harness object is stored, so a warm run runs no clang -c on it."""
-    _pkg_dir, t = _pkg(tmp_path)
-    seen = _spy_obj_compiles(monkeypatch, test_runner)
-    assert test_runner.run_test_file(str(t))[:2] == (1, 0)
-    assert seen.count("test_main.ll") == 1, seen
-
+    calls["harness"].clear()
     seen.clear()
     assert test_runner.run_test_file(str(t))[:2] == (1, 0)
+    assert calls["harness"] == [], "the harness was recompiled although the store had it"
     assert "test_main.ll" not in seen, "the harness object was rebuilt although the store had it"
-
-
-@pytest.mark.integration
-@needs_clang
-def test_editing_the_test_file_recompiles_its_harness(tmp_path, monkeypatch, test_runner):
-    _pkg_dir, t = _pkg(tmp_path)
-    calls = _spy(monkeypatch, test_runner)
-    assert test_runner.run_test_file(str(t))[:2] == (1, 0)
 
     t.write_text(TEST_SRC.format(want=8))
     calls["harness"].clear()

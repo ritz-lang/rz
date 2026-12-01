@@ -492,7 +492,11 @@ def test_second_worktree_build_compiles_nothing(tmp_path, monkeypatch):
 @pytest.mark.integration
 @pytest.mark.skipif(not HAS_CLANG, reason="clang not on PATH")
 def test_concurrent_build_py_processes_share_one_store(tmp_path, private_store):
-    """Acceptance 3: two build.py processes, one cold store, 20 rounds."""
+    """Acceptance 3: two build.py processes, one cold store, 8 rounds.
+
+    Each round is two whole build.py processes; 20 cost the suite ~6 CPU-s a
+    round more than the race needs to show the store is shared (AGAST #5422).
+    """
     pkg, main = _pkg(tmp_path)
     (pkg / "ritz.toml").write_text(
         '[package]\nname = "app"\nversion = "0.1.0"\nsources = ["src"]\n\n'
@@ -508,7 +512,7 @@ def test_concurrent_build_py_processes_share_one_store(tmp_path, private_store):
         assert r.returncode == 0, r.stdout + r.stderr
         return subprocess.run([str(mine / "build" / "debug" / "app")], timeout=30).returncode
 
-    for rnd in range(20):
+    for rnd in range(8):
         shutil.rmtree(private_store, ignore_errors=True)
         with ThreadPoolExecutor(2) as ex:
             codes = list(ex.map(build, [f"{rnd}a", f"{rnd}b"]))
