@@ -14,6 +14,7 @@ import ritzlib.fs {
 }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
@@ -25,11 +26,11 @@ import src.build_ctx {
 }
 import src.build_free { build_free_bin }
 import src.build_manifest { write_binary_manifest }
-import src.build_proc { as_strings }
+import src.build_proc { as_strings, which }
 import src.build_prov { Prov, compute_provenance, ensure_tool, sha256_file }
 import src.build_step {
     HOSTED_OBJ_FLAGS, StepError, ensure_runtime_object, link_hosted,
-    module_list, write_archive
+    link_hosted_shared, module_list, write_archive
 }
 
 # `src` relative to the package, for the rebuild line.
@@ -107,18 +108,113 @@ fn linker_for(ctx: @BuildContext, env: Span<StrView>) -> Result<String, BuildFai
             eprint("  ✗ no linker: {message.as_view()}\n")
             Err(BuildFailure { setup: true, import_failed: false })
 
+# One byte of a `-l` name: the set build_pipeline accepts, so a manifest
+# cannot smuggle another linker flag through `libs`.
+fn lib_name_byte(b: u8) -> bool
+    if b >= 97 and b <= 122        # a-z
+        return true
+    if b >= 65 and b <= 90         # A-Z
+        return true
+    if b >= 48 and b <= 57         # 0-9
+        return true
+    b == 95 or b == 46 or b == 43 or b == 45    # _ . + -
+
+# True when `name` is a safe `-l` name: a non-empty run of lib_name_byte.
+pub fn valid_lib_name(name: StrView) -> bool
+    if name.len == 0
+        return false
+    for b in name
+        if not lib_name_byte(b)
+            return false
+    true
+
+# The C driver a shared-library link runs through, as build_pipeline's
+# link_hosted picks it: clang, else gcc.
+fn shared_linker() -> Option<String>
+    match which("clang")
+        Some(path) => Some(path)
+        None => which("gcc")
+
+# The build environment plus PATH: the C driver invokes `ld` (and friends) by
+# name, so it needs the caller's search path, which every other step here
+# does not. build_pipeline runs its link under the full environment.
+fn link_env(env: Span<StrView>) -> Vec<String>
+    var out: Vec<String> = vec_new<String>()
+    for i in 0..env.len
+        out.push(string_from(env[i]))
+    match env_get("PATH")
+        Some(value) =>
+            var entry: String = string_new()
+            entry.push_str("PATH=")
+            entry.push_str(value)
+            out.push(entry)
+        None => pass
+    out
+
+# A final link step's failure, after the shared-library names and the driver
+# were accepted: the C driver, or why it could not run.
+fn link_with_libs(ctx: @BuildContext, linked: StrView, runtime_obj: StrView,
+                  objects: @Vec<String>, libs: @Vec<String>, env: Span<StrView>,
+                  driver: StrView) -> Result<(), StepError>
+    var script: String = string_from(ctx.root.as_view())
+    script.push_str("/runtime/hosted_hide.ver")
+    link_hosted_shared(driver, linked, runtime_obj, objects, libs,
+                       script.as_view(), env)
+
+# The validated shared-library link: every `-l` name is safe, the C driver is
+# found, and the link runs with PATH. Reports a failure; the caller removes
+# the partial binary and the scratch directory.
+fn run_shared_link(ctx: @BuildContext, linked: StrView, runtime_obj: StrView,
+                   objects: @Vec<String>, libs: @Vec<String>,
+                   env: Span<StrView>) -> Result<(), BuildFailure>
+    for i in 0..libs.len
+        let lib: StrView = libs[i].as_view()
+        if not valid_lib_name(lib)
+            var message: String = string_new()
+            message.push_str("shared library name '")
+            message.push_str(lib)
+            message.push_str("' is not a -l name")
+            eprint("  ✗ {message.as_view()}\n")
+            return Err(BuildFailure { setup: false, import_failed: false })
+    let driver: String = match shared_linker()
+        Some(path) => path
+        None =>
+            eprint("  ✗ Neither clang nor gcc found in PATH\n")
+            return Err(BuildFailure { setup: true, import_failed: false })
+    let link_owned: Vec<String> = link_env(env)
+    let link_views: Vec<StrView> = as_strings(@link_owned)
+    match link_with_libs(ctx, linked, runtime_obj, objects, libs,
+                         span_from_vec<StrView>(@link_views), driver.as_view())
+        Ok(_) => Ok(())
+        Err(e) =>
+            report_step_error(@e)
+            Err(BuildFailure { setup: error_is_setup(@e), import_failed: false })
+
 # Link `objects` to `bin_path` and write its provenance. A failed link
 # removes the partial binary and the scratch directory.
 fn link_and_publish(ctx: @BuildContext, name: StrView, bin_path: StrView,
                     modules: @Vec<String>, provenance: Option<Prov>,
                     runtime_obj: StrView, objects: @Vec<String>,
-                    scratch: StrView, env: Span<StrView>) -> Result<(), BuildFailure>
-    let rld: String = linker_for(ctx, env)?
+                    libs: @Vec<String>, scratch: StrView,
+                    env: Span<StrView>) -> Result<(), BuildFailure>
     print("  ⚡ Linking {objects.len} object files...\n")
     let linked: String = private_path(ctx.out_dir.as_view(), name)
-    var archives: Vec<String> = vec_new<String>()
-    match link_hosted(rld.as_view(), linked.as_view(), runtime_obj,
-                      objects, @archives, env)
+    var link: Result<(), StepError> = Ok(())
+    if libs.len > 0
+        match run_shared_link(ctx, linked.as_view(), runtime_obj, objects, libs, env)
+            Ok(_) => pass
+            Err(f) =>
+                match unlink(linked.as_view())
+                    Ok(_) => pass
+                    Err(_) => pass
+                remove_scratch(scratch)
+                return Err(f)
+    else
+        let rld: String = linker_for(ctx, env)?
+        var archives: Vec<String> = vec_new<String>()
+        link = link_hosted(rld.as_view(), linked.as_view(), runtime_obj,
+                           objects, @archives, env)
+    match link
         Ok(_) => pass
         Err(e) =>
             report_step_error(@e)
@@ -168,7 +264,7 @@ pub fn build_bin(ctx: @BuildContext, bin: @BinaryTarget) -> Result<String, Build
     bin_path.push_str(bin.name())
     match link_and_publish(ctx, bin.name(), bin_path.as_view(), @modules,
                            provenance, runtime_obj.as_view(), @compiled.objects,
-                           scratch.as_view(), env)
+                           bin.shared_libs(), scratch.as_view(), env)
         Ok(_) => Ok(bin_path)
         Err(e) => Err(e)
 

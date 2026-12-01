@@ -1,13 +1,12 @@
 #!/bin/bash
-# rz CLI behaviour: exit codes, and what each command delegates to.
+# rz CLI behaviour: exit codes, and what each command does itself.
 #
 # The Ritz rz must not report success for work it did not do.
-# `build`, `clean` and `test` are native and spawn nothing; `run` delegates
-# to `python3 ./rz0 <cmd> ...` in the current directory and exits with the
-# child's status. Most checks run rz inside a scratch
-# workspace whose `./rz0` is a fake that prints the argv it got, so they pin
-# the exact delegation without recursing into a real `./rz test rz` (which
-# runs this script).
+# `build`, `clean`, `test` and `run` are native: none of them delegates to
+# `python3 ./rz0`. Most error-path checks run rz inside a scratch workspace
+# whose `./rz0` is a fake that prints the argv it got, so a regression that
+# starts delegating again is caught without recursing into a real
+# `./rz test rz` (which runs this script).
 #
 # The last block exercises the root `./rz` dispatcher (AGAST #5101):
 # tools/rz-routes, the rz0 default, and no silent fallback.
@@ -72,28 +71,72 @@ else
     echo "ok: help-no-stubs"
 fi
 
-# Exact delegation (anchored: nothing may follow the expected argv).
-# Only `run` still delegates: build and test are native (checked below).
-expect run           0 '^ARGV: run p --compiler ritz1_bootstrap$'                    -- inws run p
-expect run-release   0 '^ARGV: run p --compiler ritz1_bootstrap --release$'          -- inws run p --release
-expect run-passthru  0 '^ARGV: run p --compiler ritz1_bootstrap -- x -y --all$'      -- inws run p -- x -y --all
-# `clean` is native (AGAST #5102): it must spawn nothing, checked below.
-# The child's stderr reaches ours.
-expect stderr        0 '^FAKE-STDERR$'                                     -- inws run p
-
-# The child's exit status is ours, unchanged (not flattened to 1).
+# `run` is native (AGAST #5109): it resolves the project and builds it, so a
+# workspace with no such package reports that without touching the fake rz0.
+expect run-noproject 1 '^Error: Specify a project to run$' -- inws run
+expect run-unknown   1 "^Error: Project 'p' not found \\(no ritz.toml there\\)$" -- inws run p
 for sub in run; do
-    expect "$sub-exit" 3 '^ARGV: '"$sub"' p' -- env FAKE_RZ_EXIT=3 bash -c 'cd "$1" && exec "$2" "$3" p' _ "$WS" "$BIN" "$sub"
+    if inws "$sub" p 2>&1 </dev/null | grep -q '^ARGV:'; then
+        echo "FAIL: $sub-native: delegated to ./rz0"; fails=$((fails+1))
+    fi
 done
+expect run-all nonzero 'Error: Specify a project' -- inws run --all
+
+# A real run builds then execs: the program's exit status is ours, the args
+# after `--` reach it, stdin is inherited, and 130 KiB from the child does not
+# deadlock (inherited stdio, not two pipes drained in turn). The fixture's
+# status is stdin's length plus its argument count: 6 + 1 = 7 without args,
+# 6 + 3 with `-- a b`.
+RW=$TMP/runws
+mkdir -p "$RW/projects/runner/src"
+printf '%s\n' \
+    '[workspace]' 'name = "runfixture"' 'version = "0.1.0"' \
+    'members = ["projects/*"]' >"$RW/rz.toml"
+printf '%s\n' \
+    '[package]' 'name = "runner"' 'version = "0.1.0"' '' \
+    '[[bin]]' 'name = "runner"' 'entry = "main::main"' \
+    'target = "x86_64-unknown-linux-gnu"' 'target_os = "linux"' \
+    'link_runtime = true' >"$RW/projects/runner/ritz.toml"
+cat >"$RW/projects/runner/src/main.ritz" <<'EOF'
+# The `run` fixture: status is stdin's length plus the argument count, after
+# 130 KiB to stderr (a reader that pipes both and drains one first fills the
+# other's 64 KiB pipe and hangs).
+import ritzlib.fd { Fd, fd_adopt }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+pub fn main(args: Span<StrView>) -> i32
+    var i: i64 = 0
+    while i < 2000
+        eprint("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n")
+        i += 1
+    var text: String = string_new()
+    let input: Fd = fd_adopt(0)
+    match input.read_to_end(@&text)
+        Ok(n) => (n + args.len) as i32
+        Err(_) => 1
+EOF
+out=$(echo hello | timeout 30 bash -c 'cd "$1" && exec "$2" run runner' _ "$RW" "$BIN" 2>&1); rc=$?
+if [ $rc -eq 7 ] && [ "${#out}" -gt 65536 ]; then
+    echo "ok: run-native"
+else
+    echo "FAIL: run-native: exit $rc (want 7), stderr ${#out} bytes (want >65536)"; fails=$((fails+1))
+fi
+out=$(echo hello | timeout 30 bash -c 'cd "$1" && exec "$2" run runner -- a b' _ "$RW" "$BIN" 2>&1); rc=$?
+if [ $rc -eq 9 ]; then
+    echo "ok: run-passthru"
+else
+    echo "FAIL: run-passthru: exit $rc (want 9: 6 stdin bytes + 3 argv)"; fails=$((fails+1))
+fi
 
 # A command missing its project is an error, and spawns nothing.
-for sub in build run; do
+for sub in build; do
     expect "$sub-noproject" nonzero 'Error: Specify a project' -- inws "$sub"
     if inws "$sub" 2>&1 </dev/null | grep -q '^ARGV:'; then
         echo "FAIL: $sub-noproject: delegated anyway"; fails=$((fails+1))
     fi
 done
-expect run-all nonzero 'Error: Specify a project' -- inws run --all
 
 # --- native clean (AGAST #5102) --------------------------------------------
 # clean removes build/ itself and needs no ./rz. The fixture has two projects
@@ -181,19 +224,6 @@ if inws test nope 2>&1 </dev/null | grep -q '^ARGV:'; then
     echo "FAIL: test-unknown: delegated to ./rz0"; fails=$((fails+1))
 fi
 
-# `run` hands the child our stdin (an interactive program must not block on
-# a pipe nobody writes).
-out=$(cd "$WS" && echo hello-stdin | FAKE_RZ_STDIN=1 "$BIN" run p 2>&1); rc=$?
-if [ $rc -eq 0 ] && grep -q '^STDIN: hello-stdin$' <<<"$out"; then
-    echo "ok: run-stdin"
-else
-    echo "FAIL: run-stdin: exit $rc: $out"; fails=$((fails+1))
-fi
-
-# A child that writes 1 MiB to stderr does not hang rz (LARB #1874 (b)):
-# a pipe drained stdout-first would fill at 64 KiB and deadlock.
-expect run-big-stderr 0 '^ARGV: ' -- env FAKE_RZ_BIG=1 timeout 30 bash -c 'cd "$1" && exec "$2" "$3" p' _ "$WS" "$BIN" run
-
 # No ./rz0 to delegate to: an error, not a silent success.
 mkdir -p "$TMP/empty"
 expect no-rz nonzero '' -- bash -c 'cd "$1" && exec "$2" run p' _ "$TMP/empty" "$BIN"
@@ -278,14 +308,29 @@ else
     echo "FAIL: dispatch-no-fallback: rc=$rc log=$(tr '\n' ';' <"$LOG")"; fails=$((fails+1))
 fi
 
-# A command the table does not list runs rz0.
+# A command the table does not list runs rz0. `cache` is still rz0's
+# (pack/install/uninstall/cache stay on the Python reference).
 : > "$LOG"
-out=$(dispatch build p 2>&1); rc=$?
-if [ $rc -eq 0 ] && grep -qx 'RZ0 build p' "$LOG" && ! grep -q '^NATIVE' <<<"$out"; then
+out=$(dispatch cache path 2>&1); rc=$?
+if [ $rc -eq 0 ] && grep -qx 'RZ0 cache path' "$LOG" && ! grep -q '^NATIVE' <<<"$out"; then
     echo "ok: dispatch-default-rz0"
 else
     echo "FAIL: dispatch-default-rz0: rc=$rc: $out"; fails=$((fails+1))
 fi
+
+# build/test/run are native in the table (AGAST #5109): the dispatcher starts
+# no Python for them, only the Ritz rz. The fake native echoes its argv; the
+# fake rz0 logs every argv it receives, so a Python start would show up.
+for sub in build test run; do
+    : > "$LOG"
+    out=$(dispatch "$sub" p 2>&1); rc=$?
+    if [ $rc -eq 0 ] && grep -qx "NATIVE $sub p" <<<"$out" \
+            && ! grep -q "^RZ0 $sub p" "$LOG"; then
+        echo "ok: dispatch-$sub-native"
+    else
+        echo "FAIL: dispatch-$sub-native: rc=$rc log=$(tr '\n' ';' <"$LOG"): $out"; fails=$((fails+1))
+    fi
+done
 
 # RZ_IMPL overrides the table either way.
 : > "$LOG"
@@ -303,7 +348,7 @@ else
     echo "FAIL: dispatch-impl-native: $out"; fails=$((fails+1))
 fi
 
-# `clean` is native in tools/rz-routes (#5102's native clean lands first).
+# `clean` is native in tools/rz-routes (#5102).
 out=$(dispatch clean p 2>/dev/null); rc=$?
 if [ $rc -eq 0 ] && grep -qx 'NATIVE clean p' <<<"$out"; then
     echo "ok: dispatch-clean-native"

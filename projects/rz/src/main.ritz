@@ -8,15 +8,15 @@
 #     rz clean [PROJECT]          Remove a project's build/ (or all with --all)
 #
 # The commands every target shares (list, help, version) are in cli.ritz;
-# the Harland entry point is main_harland.ritz. Here, `clean`, `build` and
-# `test` run natively (build --all is src/build_all.ritz, one package is the
-# src/build_one.ritz pipeline; test is src/testrun.ritz) and `run` delegates
-# to `python3 ./rz0 <cmd>` in the current directory and exits with its status.
-# The root `./rz` dispatcher still sends build and test to rz0 until the
-# parity harness passes for their routes (tools/rz-routes).
+# the Harland entry point is main_harland.ritz. Here, `clean`, `build`,
+# `test` and `run` run natively: build --all is src/build_all.ritz and one
+# package is the src/build_one.ritz pipeline; test is src/testrun.ritz; run
+# builds through the same pipeline and then execs the program it built. The
+# root `./rz` dispatcher sends every one of them here (tools/rz-routes).
 
 import ritzlib.fmt
-import ritzlib.fs { path_join }
+import ritzlib.fs { path_basename, path_exists, path_join }
+import ritzlib.path { path_absolute }
 import ritzlib.string
 import ritzlib.strview
 import ritzlib.span { Span, span_from_vec }
@@ -31,44 +31,8 @@ import src.testrun { cmd_test }
 import src.workspace { resolve_project }
 
 # ============================================================================
-# Commands that need Linux: rz0 delegation and removing build directories
+# Commands that need Linux: run and removing build directories
 # ============================================================================
-
-# `python3 ./rz0 <cmd>`: the start of every argv handed to delegate().
-fn rz_argv(cmd: StrView) -> Vec<StrView>
-    var v: Vec<StrView> = vec_new<StrView>()
-    v.push("python3")
-    v.push("./rz0")
-    v.push(cmd)
-    v
-
-# Run argv (from rz_argv) with OUR stdin/stdout/stderr, then drop it, and
-# return the child's exit status (128+N if killed by signal N). Inherited
-# stdio, not pipes: `run` may start an interactive program, and draining
-# two pipes in turn can deadlock once the unread one fills.
-fn delegate(argv:= Vec<StrView>) -> i32
-    let no_env: Vec<String> = vec_new<String>()
-    run_inherited_env(span_from_vec<StrView>(@argv), @no_env, None)
-
-# `--compiler ritz1_bootstrap`: the Ritz rz is the third matrix column, so the
-# compiles it drives MUST go through ritz1_bootstrap, not the default ritz0. See
-# docs/STACK_MATRIX.md.
-fn push_ritz1(v: @&Vec<StrView>)
-    v.push("--compiler")
-    v.push("ritz1_bootstrap")
-
-# Whether `args` names a project (or `--all`, when `allow_all`); if not,
-# says so on stderr.
-fn has_project(args: Args, allow_all: bool) -> bool
-    if args.project.is_some()
-        return true
-    if allow_all and args.all_projects
-        return true
-    if allow_all
-        eprint("Error: Specify a project or use --all\n")
-    else
-        eprint("Error: Specify a project\n")
-    false
 
 # `clean [PROJECT]` / `clean --all`: remove build/ under each named project,
 # or under every workspace project. Output and exit codes match rz's
@@ -108,18 +72,81 @@ fn cmd_clean(args: Args) -> i32
                     return 1
     0
 
+# `run PROJECT [-- ARGS]`: build the package, exec the program it built with
+# our stdin/stdout/stderr, and exit with the program's status. The lookup and
+# the failure messages are rz0's, so the parity harness compares them.
 fn cmd_run(args: Args, all: Span<StrView>) -> i32
-    if not has_project(args, false)
+    let raw: StrView = match args.project
+        Some(project) => project
+        None => return run_missing_project()
+    let project: String = match resolve_project(raw)
+        Some(id) => id
+        None => return run_unknown_project(raw)
+    let compiler: Compiler = match selected_compiler(args)
+        Some(c) => c
+        None => return 1
+
+    let project_dir: String = path_join("projects", project.as_view())
+    let status: i32 = build_one(BuildRequest {
+        project_dir: project_dir.as_view(),
+        release: args.release_mode,
+        compiler: compiler,
+    })
+    if status != 0
         return 1
-    var v: Vec<StrView> = rz_argv("run")
-    v.push(args.project.unwrap_or(""))
-    push_ritz1(@&v)
-    if args.release_mode
-        v.push("--release")
-    if args.rest_index != 0
-        v.push("--")
-        v.push_span(all[args.rest_index as i64..all.len])
-    delegate(v)
+
+    let binary: String = match built_binary(project_dir.as_view(), project.as_view())
+        Some(path) => path
+        None => return run_no_binary(raw)
+    exec_program(binary.as_view(), all, args.rest_index)
+
+fn run_missing_project() -> i32
+    eprint("Error: Specify a project to run\n")
+    1
+
+fn run_unknown_project(raw: StrView) -> i32
+    eprint("Error: Project '{raw}' not found (no ritz.toml there)\n")
+    1
+
+fn run_no_binary(raw: StrView) -> i32
+    eprint("Error: Could not find binary for '{raw}'\n")
+    1
+
+# The program `run` starts: `<pkg>/build/<name>` (the older layout), else
+# `<pkg>/build/debug/<name>`. `<name>` is the package id's last segment, as
+# rz0 derives it; a package whose [[bin]] name differs is not found.
+fn built_binary(project_dir: StrView, project: StrView) -> Option<String>
+    let name: StrView = path_basename(project)
+    let build_dir: String = path_join(project_dir, "build")
+    let plain: String = path_join(build_dir.as_view(), name)
+    if path_exists(plain.as_view())
+        return Some(plain)
+    let debug_dir: String = path_join(build_dir.as_view(), "debug")
+    let debug: String = path_join(debug_dir.as_view(), name)
+    if path_exists(debug.as_view())
+        return Some(debug)
+    None
+
+# Exec `binary` with the arguments after `--` and RITZ_PATH naming this
+# workspace's compiler tree, as rz0 sets it for the program. Inherited stdio:
+# an interactive program must not block on a pipe nobody writes.
+fn exec_program(binary: StrView, all: Span<StrView>, rest_index: i32) -> i32
+    let program: String = match path_absolute(binary)
+        Ok(abs) => abs
+        Err(_) => string_from(binary)
+    var argv: Vec<StrView> = vec_new<StrView>()
+    argv.push(program.as_view())
+    if rest_index != 0
+        argv.push_span(all[rest_index as i64..all.len])
+
+    var env: Vec<String> = vec_new<String>()
+    match path_absolute("projects/ritz")
+        Ok(root) =>
+            var kv: String = string_new()
+            format_into(@&kv, "RITZ_PATH={root.as_view()}")
+            env.push(kv)
+        Err(_) => pass
+    run_inherited_env(span_from_vec<StrView>(@argv), @env, None)
 
 # `--compiler` as the enum the native pipeline takes. The default is ritz0,
 # the reference's default.
