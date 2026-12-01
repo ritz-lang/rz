@@ -1,0 +1,177 @@
+# opt_inline: splice a single-block internal function into its caller when
+# the body is pure and short. The callee stays in the module for anyone else.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import rllvm.ir
+import rllvm.opt_ir
+
+const MAX_BODY: i64 = 8
+const MAX_INLINE: i64 = 8
+
+# Inline eligible calls. At most eight per function.
+pub fn inline_calls(m: @&Module) -> bool
+    var changed: bool = false
+    var fi: i64 = 0
+    while fi < m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if has_body(@f) and inline_fn(m, @f)
+            changed = true
+        fi += 1
+    changed
+
+fn inline_fn(m: @&Module, f: @Function) -> bool
+    var budget: i64 = MAX_INLINE
+    var changed: bool = false
+    var b: i64 = 0
+    while b < f.nblocks and budget > 0
+        if inline_block(m, f, b)
+            changed = true
+            budget -= 1
+        else
+            b += 1
+    changed
+
+fn inline_block(m: @&Module, f: @Function, b: i64) -> bool
+    let blk: Block = m.blocks.get(f.first_block + b)
+    var k: i64 = 0
+    while k < blk.count
+        if inline_at(m, f, b, blk.first + k)
+            return true
+        k += 1
+    false
+
+fn inline_at(m: @&Module, f: @Function, b: i64, at: i64) -> bool
+    let call: Inst = m.insts.get(at)
+    if call.op != Opcode.Call or call.count < 1
+        return false
+    let callee: IrValue = m.values.get(operand(m, @call, 0))
+    if callee.kind != ValueKind.Global
+        return false
+    if sigil_name(callee.text).starts_with("llvm.")
+        return false
+    let ci: i64 = func_named(m, callee.text)
+    if ci < 0
+        return false
+    let cf: Function = m.funcs.get(ci)
+    if not eligible(m, @cf, f, @call)
+        return false
+    var map: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+    var i: i64 = 0
+    while i < cf.nparams
+        let p: Param = m.params.get(cf.first_param + i)
+        if p.name.len == 0
+            return false
+        let arg: i64 = operand(m, @call, i + 1)
+        if m.values.get(arg).attr != ParamAttr.Plain
+            return false
+        map.insert(sigil_name(p.name), arg)
+        i += 1
+    let body: Block = m.blocks.get(cf.first_block)
+    var cloned: Vec<i64> = vec_new<i64>()
+    var ret_vid: i64 = -1
+    var saw_ret: bool = false
+    var k: i64 = 0
+    while k < body.count
+        let src: Inst = m.insts.get(body.first + k)
+        if src.op == Opcode.Ret
+            if saw_ret
+                return false
+            saw_ret = true
+            if src.count == 1
+                match mapped(m, @map, operand(m, @src, 0))
+                    Some(v) => ret_vid = v
+                    None => return false
+            else if src.count != 0
+                return false
+        else if not pure_op(src.op) or src.is_volatile or src.is_atomic
+            return false
+        else
+            var ops: Vec<i64> = vec_new<i64>()
+            var n: i64 = 0
+            while n < src.count
+                match mapped(m, @map, operand(m, @src, n))
+                    Some(v) => ops.push(v)
+                    None => return false
+                n += 1
+            var copy: Inst = src
+            if src.name.len > 0
+                let name: StrView = fresh(m)
+                copy.name = name
+                let ty: i64 = cloned_ty(m, @copy, @ops)
+                let vid: i64 = add_local(m, ty, name)
+                map.insert(sigil_name(src.name), vid)
+            else
+                copy.name = ""
+            cloned.push(emit(m, copy, @ops))
+        k += 1
+    if not saw_ret
+        return false
+    if call.name.len > 0
+        if ret_vid < 0
+            return false
+        rauw(m, f, call.name, ret_vid)
+    let blk: Block = m.blocks.get(f.first_block + b)
+    var keep: Vec<i64> = vec_new<i64>()
+    k = 0
+    while k < blk.count
+        let idx: i64 = blk.first + k
+        if idx == at
+            var c: i64 = 0
+            while c < cloned.len
+                keep.push(cloned.get(c))
+                c += 1
+        else
+            keep.push(idx)
+        k += 1
+    rebuild_block(m, f.first_block + b, @keep)
+    true
+
+fn eligible(m: @Module, cf: @Function, caller: @Function, call: @Inst) -> bool
+    if not has_body(cf) or cf.nblocks != 1 or cf.variadic
+        return false
+    if cf.linkage != Linkage.Internal and cf.linkage != Linkage.Private
+        return false
+    if (cf.attrs & FA_NOINLINE) != 0 or (cf.attrs & FA_NAKED) != 0
+        return false
+    if sigil_name(cf.name).eq(sigil_name(caller.name))
+        return false
+    if call.count != cf.nparams + 1
+        return false
+    let body: Block = m.blocks.get(cf.first_block)
+    body.count > 0 and body.count <= MAX_BODY
+
+# The value a callee-local stands for in the caller, or None when `vid`
+# names something the clone cannot see.
+fn mapped(m: @Module, map: @HashMap<StrView, i64>, vid: i64) -> Option<i64>
+    let v: IrValue = m.values.get(vid)
+    if v.kind == ValueKind.Local and v.ty != TY_LABEL
+        return map.get(sigil_name(v.text))
+    Some(vid)
+
+fn cloned_ty(m: @Module, inst: @Inst, ops: @Vec<i64>) -> i64
+    if inst.op == Opcode.ICmp or inst.op == Opcode.FCmp
+        return inst.ty
+    if inst.op == Opcode.Gep
+        return TY_PTR
+    if inst.op == Opcode.ExtractValue and ops.len >= 1
+        return indexed_ty(m, m.values.get(ops.get(0)).ty, inst)
+    if inst.op == Opcode.ExtractElement and ops.len >= 1
+        return element_ty(m, m.values.get(ops.get(0)).ty)
+    if inst.op == Opcode.Select and ops.len >= 2
+        return m.values.get(ops.get(1)).ty
+    if inst.ty >= 0 and inst.op != Opcode.Add and inst.op != Opcode.Sub and inst.op != Opcode.Mul and inst.op != Opcode.And and inst.op != Opcode.Or and inst.op != Opcode.Xor and inst.op != Opcode.Shl and inst.op != Opcode.LShr and inst.op != Opcode.AShr
+        return inst.ty
+    if ops.len > 0
+        return m.values.get(ops.get(0)).ty
+    TY_I64
+
+fn func_named(m: @Module, text: StrView) -> i64
+    let bare: StrView = sigil_name(text)
+    var i: i64 = 0
+    while i < m.funcs.len
+        if sigil_name(m.funcs.get(i).name).eq(bare)
+            return i
+        i += 1
+    -1

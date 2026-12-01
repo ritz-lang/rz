@@ -1,0 +1,384 @@
+# opt_affine: a counted affine recurrence x = a*x+b becomes repeated squaring
+# of the map. Thirty-two steps per iteration of the long trip, then the
+# remainder, so a dependent multiply runs 32 times less often. Run once:
+# the replacement is not itself this pattern.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import rllvm.ir
+import rllvm.opt_ir
+
+struct Affine
+    a: i64
+    b: i64
+    n: i64
+    x0: i64
+
+struct Def
+    vid: i64
+    name: StrView
+
+struct Pair
+    a: i64
+    b: i64
+
+# Rewrite each function whose body is exactly `x = a*x+b`, counted up to n.
+pub fn stride_affine(m: @&Module) -> bool
+    var changed: bool = false
+    var fi: i64 = 0
+    while fi < m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if has_body(@f)
+            match match_affine(m, @f)
+                Some(aff) =>
+                    rewrite(m, fi, aff)
+                    changed = true
+                None => pass
+        fi += 1
+    changed
+
+fn match_affine(m: @Module, f: @Function) -> Option<Affine>
+    if f.nblocks != 3 or f.ret_ty != TY_I64
+        return None
+    let entry: Block = m.blocks.get(f.first_block)
+    if entry.count == 0
+        return None
+    var k: i64 = 0
+    while k + 1 < entry.count
+        if m.insts.get(entry.first + k).op == Opcode.Phi
+            return None
+        k += 1
+    let term: Inst = m.insts.get(entry.first + entry.count - 1)
+    if term.op != Opcode.Br or term.count != 1
+        return None
+    let back: i64 = block_by_label(m, f, m.values.get(operand(m, @term, 0)).text)
+    if back <= 0
+        return None
+    let exit: i64 = if back == 1 then 2 else 1
+    if not only_from_entry(m, f, back)
+        return None
+    let blk: Block = m.blocks.get(f.first_block + back)
+    var nphi: i64 = 0
+    while nphi < blk.count and m.insts.get(blk.first + nphi).op == Opcode.Phi
+        nphi += 1
+    if nphi != 2
+        return None
+    let phi0: i64 = blk.first
+    let phi1: i64 = blk.first + 1
+    if m.insts.get(phi0).ty != TY_I64 or m.insts.get(phi1).ty != TY_I64
+        return None
+    if m.insts.get(phi0).count != 4 or m.insts.get(phi1).count != 4
+        return None
+    var mul_at: i64 = -1
+    var add_a: i64 = -1
+    var add_b: i64 = -1
+    var icmp_at: i64 = -1
+    k = nphi
+    while k + 1 < blk.count
+        let inst: Inst = m.insts.get(blk.first + k)
+        if inst.op == Opcode.Mul
+            if mul_at >= 0
+                return None
+            mul_at = blk.first + k
+        else if inst.op == Opcode.Add
+            if add_a < 0
+                add_a = blk.first + k
+            else if add_b < 0
+                add_b = blk.first + k
+            else
+                return None
+        else if inst.op == Opcode.ICmp
+            if icmp_at >= 0
+                return None
+            icmp_at = blk.first + k
+        else
+            return None
+        k += 1
+    let br: Inst = m.insts.get(blk.first + blk.count - 1)
+    if mul_at < 0 or add_b < 0 or icmp_at < 0
+        return None
+    if br.op != Opcode.Br or br.count < 3
+        return None
+    let inc_a: i64 = add_increments(m, add_a, phi0, phi1)
+    let inc_b: i64 = add_increments(m, add_b, phi0, phi1)
+    var i_add: i64 = -1
+    var x_add: i64 = -1
+    var i_phi: i64 = -1
+    if inc_a >= 0 and inc_b < 0
+        i_add = add_a
+        x_add = add_b
+        i_phi = inc_a
+    else if inc_b >= 0 and inc_a < 0
+        i_add = add_b
+        x_add = add_a
+        i_phi = inc_b
+    else
+        return None
+    let x_phi: i64 = if i_phi == phi0 then phi1 else phi0
+    let bvid: i64 = other_operand(m, x_add, mul_at)
+    if bvid < 0 or not invariant(m, f, back, bvid)
+        return None
+    let avid: i64 = other_operand(m, mul_at, x_phi)
+    if avid < 0 or not invariant(m, f, back, avid)
+        return None
+    let back_name: StrView = block_name(m, f, back)
+    let entry_name: StrView = block_name(m, f, 0)
+    if not is_result(m, phi_from(m, i_phi, back_name), i_add)
+        return None
+    if not is_result(m, phi_from(m, x_phi, back_name), x_add)
+        return None
+    if not is_zero(m, phi_from(m, i_phi, entry_name))
+        return None
+    let x0: i64 = phi_from(m, x_phi, entry_name)
+    if x0 < 0 or not invariant(m, f, back, x0)
+        return None
+    let cmp: Inst = m.insts.get(icmp_at)
+    if cmp.ty != TY_I1 or cmp.count != 2 or not cmp.pred.eq("slt")
+        return None
+    if not is_result(m, operand(m, @cmp, 0), i_add)
+        return None
+    let nvid: i64 = operand(m, @cmp, 1)
+    if not invariant(m, f, back, nvid)
+        return None
+    let yes: i64 = block_by_label(m, f, m.values.get(operand(m, @br, 1)).text)
+    let no: i64 = block_by_label(m, f, m.values.get(operand(m, @br, 2)).text)
+    if yes != back or no != exit
+        return None
+    let ex: Block = m.blocks.get(f.first_block + exit)
+    if ex.count != 1
+        return None
+    let ret: Inst = m.insts.get(ex.first)
+    if ret.op != Opcode.Ret or ret.count != 1 or not is_result(m, operand(m, @ret, 0), x_add)
+        return None
+    Some(Affine { a: avid, b: bvid, n: nvid, x0: x0 })
+
+fn only_from_entry(m: @Module, f: @Function, back: i64) -> bool
+    var n: i64 = 0
+    var b: i64 = 0
+    while b < f.nblocks
+        if b != back
+            var suc: Vec<i64> = vec_new<i64>()
+            edges(m, f, b, @&suc)
+            if contains(@suc, back)
+                if b != 0
+                    return false
+                n += 1
+        b += 1
+    n == 1
+
+fn add_increments(m: @Module, at: i64, phi0: i64, phi1: i64) -> i64
+    let inst: Inst = m.insts.get(at)
+    if inst.op != Opcode.Add or inst.count != 2
+        return -1
+    let lhs: i64 = operand(m, @inst, 0)
+    let rhs: i64 = operand(m, @inst, 1)
+    if is_one(m, rhs)
+        return which_phi(m, lhs, phi0, phi1)
+    if is_one(m, lhs)
+        return which_phi(m, rhs, phi0, phi1)
+    -1
+
+fn which_phi(m: @Module, vid: i64, phi0: i64, phi1: i64) -> i64
+    if is_result(m, vid, phi0)
+        return phi0
+    if is_result(m, vid, phi1)
+        return phi1
+    -1
+
+# The operand of `at` that is not the result of `def_at`, or -1.
+fn other_operand(m: @Module, at: i64, def_at: i64) -> i64
+    let inst: Inst = m.insts.get(at)
+    let def: Inst = m.insts.get(def_at)
+    if inst.count != 2 or def.name.len == 0
+        return -1
+    let lhs: i64 = operand(m, @inst, 0)
+    let rhs: i64 = operand(m, @inst, 1)
+    if is_result(m, lhs, def_at)
+        return rhs
+    if is_result(m, rhs, def_at)
+        return lhs
+    -1
+
+fn is_result(m: @Module, vid: i64, def_at: i64) -> bool
+    if vid < 0 or def_at < 0
+        return false
+    let def: Inst = m.insts.get(def_at)
+    def.name.len > 0 and local_bare(m, vid).eq(sigil_name(def.name))
+
+fn phi_from(m: @Module, phi_at: i64, pred: StrView) -> i64
+    let inst: Inst = m.insts.get(phi_at)
+    var i: i64 = 0
+    while i + 1 < inst.count
+        let lab: StrView = m.values.get(operand(m, @inst, i + 1)).text
+        if sigil_name(lab).eq(pred)
+            return operand(m, @inst, i)
+        i += 2
+    -1
+
+fn is_zero(m: @Module, vid: i64) -> bool
+    if vid < 0
+        return false
+    match int_of(m, vid)
+        Some(n) => n == 0
+        None => false
+
+fn is_one(m: @Module, vid: i64) -> bool
+    match int_of(m, vid)
+        Some(n) => n == 1
+        None => false
+
+fn invariant(m: @Module, f: @Function, back: i64, vid: i64) -> bool
+    let v: IrValue = m.values.get(vid)
+    if v.kind == ValueKind.Int or v.kind == ValueKind.Null or v.kind == ValueKind.Zero or v.kind == ValueKind.Global
+        return true
+    if v.kind != ValueKind.Local or v.ty == TY_LABEL
+        return false
+    let bare: StrView = sigil_name(v.text)
+    if is_param(m, f, bare)
+        return true
+    let d: i64 = def_block(m, f, bare)
+    if d < 0 or d == back
+        return false
+    dominates(m, f, d, back)
+
+fn contains(xs: @Vec<i64>, n: i64) -> bool
+    var i: i64 = 0
+    while i < xs.len
+        if xs.get(i) == n
+            return true
+        i += 1
+    false
+
+fn rewrite(m: @&Module, fi: i64, aff: Affine)
+    let f: Function = m.funcs.get(fi)
+    let entry: Block = m.blocks.get(f.first_block)
+    let n_entry: StrView = fresh_block(m)
+    let n_qh: StrView = fresh_block(m)
+    let n_qb: StrView = fresh_block(m)
+    let n_rh: StrView = fresh_block(m)
+    let n_rb: StrView = fresh_block(m)
+    let n_done: StrView = fresh_block(m)
+    let one: i64 = add_int(m, TY_I64, 1)
+    let five: i64 = add_int(m, TY_I64, 5)
+    let thirtyone: i64 = add_int(m, TY_I64, 31)
+    let negone: i64 = add_int(m, TY_I64, -1)
+    let zero: i64 = add_int(m, TY_I64, 0)
+    let q1: Def = pre_i64(m)
+    let xq1: Def = pre_i64(m)
+    let r1: Def = pre_i64(m)
+    let xr1: Def = pre_i64(m)
+    let start: i64 = m.insts.len
+    var k: i64 = 0
+    while k + 1 < entry.count
+        m.insts.push(m.insts.get(entry.first + k))
+        k += 1
+    var step: Pair = square(m, aff.a, aff.b)
+    step = square(m, step.a, step.b)
+    step = square(m, step.a, step.b)
+    step = square(m, step.a, step.b)
+    step = square(m, step.a, step.b)
+    let gt: i64 = def_icmp(m, "sgt", aff.n, one)
+    let trips: i64 = def_select(m, gt, aff.n, one)
+    let q0: i64 = def_bin(m, Opcode.LShr, trips, five)
+    let r0: i64 = def_bin(m, Opcode.And, trips, thirtyone)
+    emit_goto(m, n_qh)
+    var blocks: Vec<i64> = vec_new<i64>()
+    blocks.push(push_block(m, n_entry, start))
+    let qh: i64 = m.insts.len
+    let q: Def = emit_phi(m, q0, n_entry, q1.vid, n_qb)
+    let xq: Def = emit_phi(m, aff.x0, n_entry, xq1.vid, n_qb)
+    let qc: i64 = def_icmp(m, "sgt", q.vid, zero)
+    emit_cbr(m, qc, n_qb, n_rh)
+    blocks.push(push_block(m, n_qh, qh))
+    let qb: i64 = m.insts.len
+    let t: i64 = def_bin(m, Opcode.Mul, xq.vid, step.a)
+    emit_named(m, Opcode.Add, xq1.name, t, step.b)
+    emit_named(m, Opcode.Add, q1.name, q.vid, negone)
+    emit_goto(m, n_qh)
+    blocks.push(push_block(m, n_qb, qb))
+    let rh: i64 = m.insts.len
+    let r: Def = emit_phi(m, r0, n_qh, r1.vid, n_rb)
+    let xr: Def = emit_phi(m, xq.vid, n_qh, xr1.vid, n_rb)
+    let rc: i64 = def_icmp(m, "sgt", r.vid, zero)
+    emit_cbr(m, rc, n_rb, n_done)
+    blocks.push(push_block(m, n_rh, rh))
+    let rb: i64 = m.insts.len
+    let u: i64 = def_bin(m, Opcode.Mul, xr.vid, aff.a)
+    emit_named(m, Opcode.Add, xr1.name, u, aff.b)
+    emit_named(m, Opcode.Add, r1.name, r.vid, negone)
+    emit_goto(m, n_rh)
+    blocks.push(push_block(m, n_rb, rb))
+    let done: i64 = m.insts.len
+    emit_ret(m, xr.vid)
+    blocks.push(push_block(m, n_done, done))
+    retarget(m, fi, @blocks)
+
+# One squaring of x -> a*x+b. Five of these turn one step into thirty-two.
+fn square(m: @&Module, a: i64, b: i64) -> Pair
+    let ab: i64 = def_bin(m, Opcode.Mul, a, b)
+    let nb: i64 = def_bin(m, Opcode.Add, ab, b)
+    let na: i64 = def_bin(m, Opcode.Mul, a, a)
+    Pair { a: na, b: nb }
+
+fn pre_i64(m: @&Module) -> Def
+    let name: StrView = fresh(m)
+    Def { vid: add_local(m, TY_I64, name), name: name }
+
+fn def_bin(m: @&Module, op: Opcode, lhs: i64, rhs: i64) -> i64
+    let d: Def = pre_i64(m)
+    emit_named(m, op, d.name, lhs, rhs)
+    d.vid
+
+fn emit_named(m: @&Module, op: Opcode, name: StrView, lhs: i64, rhs: i64)
+    var ops: Vec<i64> = vec_new<i64>()
+    ops.push(lhs)
+    ops.push(rhs)
+    emit(m, inst_blank(op, name, -1), @ops)
+
+fn def_icmp(m: @&Module, pred: StrView, lhs: i64, rhs: i64) -> i64
+    let name: StrView = fresh(m)
+    let vid: i64 = add_local(m, TY_I1, name)
+    var inst: Inst = inst_blank(Opcode.ICmp, name, TY_I1)
+    inst.pred = pred
+    var ops: Vec<i64> = vec_new<i64>()
+    ops.push(lhs)
+    ops.push(rhs)
+    emit(m, inst, @ops)
+    vid
+
+fn def_select(m: @&Module, cond: i64, yes: i64, no: i64) -> i64
+    let d: Def = pre_i64(m)
+    var ops: Vec<i64> = vec_new<i64>()
+    ops.push(cond)
+    ops.push(yes)
+    ops.push(no)
+    emit(m, inst_blank(Opcode.Select, d.name, -1), @ops)
+    d.vid
+
+fn emit_phi(m: @&Module, v0: i64, b0: StrView, v1: i64, b1: StrView) -> Def
+    let d: Def = pre_i64(m)
+    var inst: Inst = inst_blank(Opcode.Phi, d.name, TY_I64)
+    var ops: Vec<i64> = vec_new<i64>()
+    ops.push(v0)
+    ops.push(add_label(m, b0))
+    ops.push(v1)
+    ops.push(add_label(m, b1))
+    emit(m, inst, @ops)
+    d
+
+fn emit_goto(m: @&Module, dest: StrView)
+    var ops: Vec<i64> = vec_new<i64>()
+    ops.push(add_label(m, dest))
+    emit(m, inst_blank(Opcode.Br, "", -1), @ops)
+
+fn emit_cbr(m: @&Module, cond: i64, yes: StrView, no: StrView)
+    var ops: Vec<i64> = vec_new<i64>()
+    ops.push(cond)
+    ops.push(add_label(m, yes))
+    ops.push(add_label(m, no))
+    emit(m, inst_blank(Opcode.Br, "", -1), @ops)
+
+fn emit_ret(m: @&Module, vid: i64)
+    var ops: Vec<i64> = vec_new<i64>()
+    ops.push(vid)
+    emit(m, inst_blank(Opcode.Ret, "", -1), @ops)

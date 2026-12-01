@@ -1,0 +1,252 @@
+# opt_redun: block-local value numbering, and loop-invariant arithmetic
+# hoisted into a unique unconditional preheader. Loops here are a single
+# block that branches back to itself.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.strview { StrView }
+import rllvm.ir
+import rllvm.opt_ir
+
+# Delete a later pure instruction that computes the same value as an earlier
+# one in the same block.
+pub fn eliminate_redundancy(m: @&Module) -> bool
+    var changed: bool = false
+    var fi: i64 = 0
+    while fi < m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if has_body(@f) and cse_fn(m, @f)
+            changed = true
+        fi += 1
+    changed
+
+# Move invariant arithmetic out of a single-block loop. At most eight
+# instructions per function: a loop that is still busy after that is left
+# for a later round.
+pub fn hoist_invariants(m: @&Module) -> bool
+    var changed: bool = false
+    var fi: i64 = 0
+    while fi < m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if has_body(@f) and hoist_fn(m, @f)
+            changed = true
+        fi += 1
+    changed
+
+fn cse_fn(m: @&Module, f: @Function) -> bool
+    var changed: bool = false
+    var b: i64 = 0
+    while b < f.nblocks
+        if cse_block(m, f, b)
+            changed = true
+        b += 1
+    changed
+
+fn cse_block(m: @&Module, f: @Function, b: i64) -> bool
+    let blk: Block = m.blocks.get(f.first_block + b)
+    var dead: Vec<i64> = vec_new<i64>()
+    var k: i64 = 0
+    while k < blk.count
+        let at: i64 = blk.first + k
+        let inst: Inst = m.insts.get(at)
+        if inst.name.len > 0 and pure_op(inst.op) and not marked(@dead, at)
+            var j: i64 = 0
+            while j < k
+                let prev: i64 = blk.first + j
+                if not marked(@dead, prev) and same_pure(m, m.insts.get(prev), @inst)
+                    let ty: i64 = result_ty(m, @inst)
+                    rauw(m, f, inst.name, add_local(m, ty, m.insts.get(prev).name))
+                    dead.push(at)
+                    j = k
+                j += 1
+        k += 1
+    if dead.len == 0
+        return false
+    var keep: Vec<i64> = vec_new<i64>()
+    k = 0
+    while k < blk.count
+        let at: i64 = blk.first + k
+        if not marked(@dead, at)
+            keep.push(at)
+        k += 1
+    rebuild_block(m, f.first_block + b, @keep)
+    true
+
+fn same_pure(m: @Module, a: Inst, b: @Inst) -> bool
+    if a.name.len == 0 or a.op != b.op or a.count != b.count or not pure_op(a.op)
+        return false
+    if not a.pred.eq(b.pred) or a.ty != b.ty
+        return false
+    if not same_indices(m, @a, b)
+        return false
+    if a.is_volatile or b.is_volatile or a.is_atomic or b.is_atomic
+        return false
+    if a.count == 2 and commutative(a.op)
+        let a0: i64 = operand(m, @a, 0)
+        let a1: i64 = operand(m, @a, 1)
+        let b0: i64 = operand(m, b, 0)
+        let b1: i64 = operand(m, b, 1)
+        if same_val(m, a0, b0) and same_val(m, a1, b1)
+            return true
+        return same_val(m, a0, b1) and same_val(m, a1, b0)
+    var i: i64 = 0
+    while i < a.count
+        if not same_val(m, operand(m, @a, i), operand(m, b, i))
+            return false
+        i += 1
+    true
+
+fn commutative(op: Opcode) -> bool
+    op == Opcode.Add or op == Opcode.Mul or op == Opcode.And or op == Opcode.Or or op == Opcode.Xor
+
+# extractvalue's field index is not an operand, so two reads of one aggregate
+# are the same value only when they name the same index.
+fn same_indices(m: @Module, a: @Inst, b: @Inst) -> bool
+    if a.idx_count != b.idx_count
+        return false
+    var k: i64 = 0
+    while k < a.idx_count
+        if m.ints.get(a.idx_first + k) != m.ints.get(b.idx_first + k)
+            return false
+        k += 1
+    true
+
+fn result_ty(m: @Module, inst: @Inst) -> i64
+    if inst.op == Opcode.ICmp or inst.op == Opcode.FCmp
+        return inst.ty
+    if inst.op == Opcode.Gep or inst.op == Opcode.Alloca
+        return TY_PTR
+    if inst.op == Opcode.ExtractValue and inst.count >= 1
+        return indexed_ty(m, m.values.get(operand(m, inst, 0)).ty, inst)
+    if inst.op == Opcode.ExtractElement and inst.count >= 1
+        return element_ty(m, m.values.get(operand(m, inst, 0)).ty)
+    if inst.op == Opcode.Select and inst.count >= 2
+        return m.values.get(operand(m, inst, 1)).ty
+    if inst.ty >= 0 and inst.op != Opcode.Add and inst.op != Opcode.Sub and inst.op != Opcode.Mul and inst.op != Opcode.And and inst.op != Opcode.Or and inst.op != Opcode.Xor and inst.op != Opcode.Shl and inst.op != Opcode.LShr and inst.op != Opcode.AShr
+        return inst.ty
+    if inst.count > 0
+        return m.values.get(operand(m, inst, 0)).ty
+    TY_I64
+
+fn marked(xs: @Vec<i64>, n: i64) -> bool
+    var i: i64 = 0
+    while i < xs.len
+        if xs.get(i) == n
+            return true
+        i += 1
+    false
+
+fn hoist_fn(m: @&Module, f: @Function) -> bool
+    var moved: i64 = 0
+    var changed: bool = false
+    while moved < 8
+        if hoist_one(m, f)
+            changed = true
+            moved += 1
+        else
+            moved = 8
+    changed
+
+fn hoist_one(m: @&Module, f: @Function) -> bool
+    var b: i64 = 0
+    while b < f.nblocks
+        if is_self_loop(m, f, b)
+            let pre: i64 = preheader(m, f, b)
+            if pre >= 0
+                let blk: Block = m.blocks.get(f.first_block + b)
+                var k: i64 = 0
+                while k + 1 < blk.count
+                    let at: i64 = blk.first + k
+                    if can_hoist(m, f, b, pre, m.insts.get(at))
+                        hoist_at(m, f, pre, b, at)
+                        return true
+                    k += 1
+        b += 1
+    false
+
+fn can_hoist(m: @Module, f: @Function, head: i64, pre: i64, inst: Inst) -> bool
+    if inst.name.len == 0 or not arith(inst.op) or inst.count != 2
+        return false
+    if inst.is_volatile or inst.is_atomic
+        return false
+    invariant(m, f, head, pre, operand(m, @inst, 0)) and invariant(m, f, head, pre, operand(m, @inst, 1))
+
+fn arith(op: Opcode) -> bool
+    op == Opcode.Add or op == Opcode.Sub or op == Opcode.Mul or op == Opcode.And or op == Opcode.Or or op == Opcode.Xor or op == Opcode.Shl or op == Opcode.LShr or op == Opcode.AShr
+
+fn invariant(m: @Module, f: @Function, head: i64, pre: i64, vid: i64) -> bool
+    let v: IrValue = m.values.get(vid)
+    if v.kind == ValueKind.Int or v.kind == ValueKind.Null or v.kind == ValueKind.Zero or v.kind == ValueKind.Global
+        return true
+    if v.kind != ValueKind.Local or v.ty == TY_LABEL
+        return false
+    let bare: StrView = sigil_name(v.text)
+    if is_param(m, f, bare)
+        return true
+    let d: i64 = def_block(m, f, bare)
+    if d < 0 or d == head
+        return false
+    dominates(m, f, d, pre)
+
+fn is_self_loop(m: @Module, f: @Function, b: i64) -> bool
+    let blk: Block = m.blocks.get(f.first_block + b)
+    if blk.count == 0
+        return false
+    let term: Inst = m.insts.get(blk.first + blk.count - 1)
+    if term.op != Opcode.Br or term.count < 3
+        return false
+    let yes: i64 = block_by_label(m, f, m.values.get(operand(m, @term, 1)).text)
+    let no: i64 = block_by_label(m, f, m.values.get(operand(m, @term, 2)).text)
+    (yes == b and no != b) or (no == b and yes != b)
+
+# The one block outside `loop` that jumps to it, when that jump is unconditional.
+fn preheader(m: @Module, f: @Function, head: i64) -> i64
+    var found: i64 = -1
+    var n: i64 = 0
+    var b: i64 = 0
+    while b < f.nblocks
+        if b != head
+            var suc: Vec<i64> = vec_new<i64>()
+            edges(m, f, b, @&suc)
+            if contains(@suc, head)
+                let blk: Block = m.blocks.get(f.first_block + b)
+                if blk.count == 0
+                    return -1
+                let term: Inst = m.insts.get(blk.first + blk.count - 1)
+                if term.op != Opcode.Br or term.count != 1
+                    return -1
+                n += 1
+                found = b
+        b += 1
+    if n == 1
+        return found
+    -1
+
+fn hoist_at(m: @&Module, f: @Function, pre: i64, head: i64, at: i64)
+    let inst: Inst = m.insts.get(at)
+    let head_blk: Block = m.blocks.get(f.first_block + head)
+    var kept: Vec<i64> = vec_new<i64>()
+    var k: i64 = 0
+    while k < head_blk.count
+        if head_blk.first + k != at
+            kept.push(head_blk.first + k)
+        k += 1
+    rebuild_block(m, f.first_block + head, @kept)
+    let neu: i64 = m.insts.len
+    m.insts.push(inst)
+    let pre_blk: Block = m.blocks.get(f.first_block + pre)
+    var pre_keep: Vec<i64> = vec_new<i64>()
+    k = 0
+    while k + 1 < pre_blk.count
+        pre_keep.push(pre_blk.first + k)
+        k += 1
+    pre_keep.push(neu)
+    if pre_blk.count > 0
+        pre_keep.push(pre_blk.first + pre_blk.count - 1)
+    rebuild_block(m, f.first_block + pre, @pre_keep)
+
+fn contains(xs: @Vec<i64>, n: i64) -> bool
+    var i: i64 = 0
+    while i < xs.len
+        if xs.get(i) == n
+            return true
+        i += 1
+    false

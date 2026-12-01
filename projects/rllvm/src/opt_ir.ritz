@@ -1,0 +1,369 @@
+# opt_ir: queries and rewrites the flat tables the optimizing passes share.
+# Names and literals the passes create live in Module.pool, filled once by
+# optimize and never grown, so a view taken here stays valid through lowering.
+import ritzlib.fmt.digits { fmt_i64_into }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import rllvm.ir
+import rllvm.layout { member, member_count }
+import rllvm.lower { int_value }
+
+# The low `bits` of `v`.
+pub fn mask_bits(v: i64, bits: i64) -> i64
+    if bits >= 64
+        return v
+    v & ((1 << bits) -% 1)
+
+# True when `a` and `b` are the same integer at `bits`. A narrow all-ones
+# is written `-1` or as its unsigned magnitude, and both spell the same value.
+pub fn same_bits(a: i64, b: i64, bits: i64) -> bool
+    if bits <= 0 or bits >= 64
+        return a == b
+    mask_bits(a, bits) == mask_bits(b, bits)
+
+# `v` sign-extended from `bits` to an i64.
+pub fn sext_bits(v: i64, bits: i64) -> i64
+    if bits >= 64
+        return v
+    let m: i64 = mask_bits(v, bits)
+    (m ^ (1 << (bits - 1))) -% (1 << (bits - 1))
+
+# The signed spelling of `v` at `bits`, which is what a folded literal means.
+pub fn canon(v: i64, bits: i64) -> i64
+    sext_bits(mask_bits(v, bits), bits)
+
+pub fn operand(m: @Module, inst: @Inst, k: i64) -> i64
+    m.value_lists.get(inst.first + k)
+
+pub fn inst_blank(op: Opcode, name: StrView, ty: i64) -> Inst
+    Inst { op: op, line: 0, name: name, ty: ty, first: 0, count: 0, idx_first: 0, idx_count: 0, pred: "", align: 0, is_volatile: false, is_atomic: false, inbounds: false, win64: false }
+
+# Append `text` to the pool and view the copy. `text` itself is not kept.
+pub fn intern(m: @&Module, text: StrView) -> StrView
+    let start: i64 = m.pool.len()
+    m.pool.push_str(text)
+    m.pool.as_view().slice(start, m.pool.len())
+
+pub fn intern_i64(m: @&Module, n: i64) -> StrView
+    var buf: [20]u8
+    let digits: StrView = fmt_i64_into(@buf, n)
+    intern(m, digits)
+
+pub fn add_int(m: @&Module, ty: i64, n: i64) -> i64
+    let bits: i64 = int_width_of(m, ty)
+    m.add_value(value_new(ValueKind.Int, ty, intern_i64(m, canon(n, bits))))
+
+pub fn add_local(m: @&Module, ty: i64, name: StrView) -> i64
+    m.add_value(value_new(ValueKind.Local, ty, name))
+
+# A `label %name` operand. `block` is the block's name, without `%`.
+pub fn add_label(m: @&Module, block: StrView) -> i64
+    let start: i64 = m.pool.len()
+    m.pool.push_str("%")
+    m.pool.push_str(block)
+    let text: StrView = m.pool.as_view().slice(start, m.pool.len())
+    m.add_value(value_new(ValueKind.Local, TY_LABEL, text))
+
+# A new `%oN` name, unique because N is the pool's length at the call.
+pub fn fresh(m: @&Module) -> StrView
+    var buf: [20]u8
+    let digits: StrView = fmt_i64_into(@buf, m.pool.len())
+    let start: i64 = m.pool.len()
+    m.pool.push_str("%o")
+    m.pool.push_str(digits)
+    m.pool.as_view().slice(start, m.pool.len())
+
+# A new block name, without `%`.
+pub fn fresh_block(m: @&Module) -> StrView
+    var buf: [20]u8
+    let digits: StrView = fmt_i64_into(@buf, m.pool.len())
+    let start: i64 = m.pool.len()
+    m.pool.push_str("b")
+    m.pool.push_str(digits)
+    m.pool.as_view().slice(start, m.pool.len())
+
+pub fn set_ops(m: @&Module, at: i64, ops: @Vec<i64>)
+    var inst: Inst = m.insts.get(at)
+    inst.first = m.value_lists.len
+    inst.count = ops.len
+    var i: i64 = 0
+    while i < ops.len
+        m.value_lists.push(ops.get(i))
+        i += 1
+    m.insts.set(at, inst)
+
+# Append a finished instruction. Returns its index.
+pub fn emit(m: @&Module, inst: Inst, ops: @Vec<i64>) -> i64
+    var copy: Inst = inst
+    copy.first = m.value_lists.len
+    copy.count = ops.len
+    var i: i64 = 0
+    while i < ops.len
+        m.value_lists.push(ops.get(i))
+        i += 1
+    let at: i64 = m.insts.len
+    m.insts.push(copy)
+    at
+
+# A block covering the instructions emitted since `first`. Returns its index.
+pub fn push_block(m: @&Module, name: StrView, first: i64) -> i64
+    let at: i64 = m.blocks.len
+    m.blocks.push(Block { name: name, first: first, count: m.insts.len - first })
+    at
+
+pub fn int_of(m: @Module, vid: i64) -> Option<i64>
+    let v: IrValue = m.values.get(vid)
+    if v.kind == ValueKind.Int
+        return Some(int_value(v.text))
+    None
+
+# The sigil-stripped name of a local, or empty.
+pub fn local_bare(m: @Module, vid: i64) -> StrView
+    let v: IrValue = m.values.get(vid)
+    if v.kind == ValueKind.Local and v.ty != TY_LABEL
+        return sigil_name(v.text)
+    ""
+
+pub fn same_val(m: @Module, a: i64, b: i64) -> bool
+    if a == b
+        return true
+    let va: IrValue = m.values.get(a)
+    let vb: IrValue = m.values.get(b)
+    if va.kind == ValueKind.Int and vb.kind == ValueKind.Int
+        return int_value(va.text) == int_value(vb.text)
+    if va.kind == ValueKind.Local and vb.kind == ValueKind.Local
+        return sigil_name(va.text).eq(sigil_name(vb.text))
+    if va.kind == ValueKind.Global and vb.kind == ValueKind.Global
+        return sigil_name(va.text).eq(sigil_name(vb.text))
+    false
+
+pub fn is_param(m: @Module, f: @Function, bare: StrView) -> bool
+    var i: i64 = 0
+    while i < f.nparams
+        let p: Param = m.params.get(f.first_param + i)
+        if p.name.len > 0 and sigil_name(p.name).eq(bare)
+            return true
+        i += 1
+    false
+
+# The instruction that defines `%name` in `f`, or -1.
+pub fn find_def(m: @Module, f: @Function, name: StrView) -> i64
+    if name.len == 0
+        return -1
+    let bare: StrView = sigil_name(name)
+    var b: i64 = 0
+    while b < f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        var k: i64 = 0
+        while k < blk.count
+            let inst: Inst = m.insts.get(blk.first + k)
+            if inst.name.len > 0 and sigil_name(inst.name).eq(bare)
+                return blk.first + k
+            k += 1
+        b += 1
+    -1
+
+# The block index of the instruction that defines `bare`, or -1.
+pub fn def_block(m: @Module, f: @Function, bare: StrView) -> i64
+    if bare.len == 0
+        return -1
+    var b: i64 = 0
+    while b < f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        var k: i64 = 0
+        while k < blk.count
+            let inst: Inst = m.insts.get(blk.first + k)
+            if inst.name.len > 0 and sigil_name(inst.name).eq(bare)
+                return b
+            k += 1
+        b += 1
+    -1
+
+pub fn block_by_label(m: @Module, f: @Function, label: StrView) -> i64
+    let name: StrView = sigil_name(label)
+    var b: i64 = 0
+    while b < f.nblocks
+        if unquoted(m.blocks.get(f.first_block + b).name).eq(name)
+            return b
+        b += 1
+    -1
+
+pub fn block_name(m: @Module, f: @Function, b: i64) -> StrView
+    unquoted(m.blocks.get(f.first_block + b).name)
+
+# How many operands in `f` name `name`, ignoring label operands.
+pub fn use_count(m: @Module, f: @Function, name: StrView) -> i64
+    if name.len == 0
+        return 0
+    let bare: StrView = sigil_name(name)
+    var n: i64 = 0
+    var b: i64 = 0
+    while b < f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        var k: i64 = 0
+        while k < blk.count
+            let inst: Inst = m.insts.get(blk.first + k)
+            var i: i64 = 0
+            while i < inst.count
+                let vid: i64 = m.value_lists.get(inst.first + i)
+                let v: IrValue = m.values.get(vid)
+                if v.kind == ValueKind.Local and v.ty != TY_LABEL and sigil_name(v.text).eq(bare)
+                    n += 1
+                i += 1
+            k += 1
+        b += 1
+    n
+
+# Replace every non-label use of `name` in `f` with `vid`.
+pub fn rauw(m: @&Module, f: @Function, name: StrView, vid: i64)
+    if name.len == 0
+        return
+    let bare: StrView = sigil_name(name)
+    var b: i64 = 0
+    while b < f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        var k: i64 = 0
+        while k < blk.count
+            let at: i64 = blk.first + k
+            let inst: Inst = m.insts.get(at)
+            var ops: Vec<i64> = vec_new<i64>()
+            var hit: bool = false
+            var i: i64 = 0
+            while i < inst.count
+                let old: i64 = m.value_lists.get(inst.first + i)
+                let v: IrValue = m.values.get(old)
+                if v.kind == ValueKind.Local and v.ty != TY_LABEL and sigil_name(v.text).eq(bare)
+                    ops.push(vid)
+                    hit = true
+                else
+                    ops.push(old)
+                i += 1
+            if hit
+                set_ops(m, at, @ops)
+            k += 1
+        b += 1
+
+# Arithmetic, casts and address math with no side effect. Division is absent:
+# an unused `udiv` by zero is still a trap, and deleting it would hide that.
+pub fn pure_op(op: Opcode) -> bool
+    match op
+        Opcode.Add | Opcode.Sub | Opcode.Mul | Opcode.And | Opcode.Or | Opcode.Xor | Opcode.Shl | Opcode.LShr | Opcode.AShr | Opcode.ICmp | Opcode.Trunc | Opcode.ZExt | Opcode.SExt | Opcode.Select | Opcode.Gep | Opcode.PtrToInt | Opcode.IntToPtr | Opcode.Bitcast | Opcode.ExtractValue | Opcode.InsertValue => true
+        _ => false
+
+pub fn has_body(f: @Function) -> bool
+    not f.is_decl and f.nblocks > 0 and f.linkage != Linkage.AvailableExternally
+
+# Rewrite block `bi` to contain exactly the instruction indices in `keep`,
+# copied to the end of the instruction table.
+pub fn rebuild_block(m: @&Module, bi: i64, keep: @Vec<i64>)
+    let start: i64 = m.insts.len
+    var i: i64 = 0
+    while i < keep.len
+        m.insts.push(m.insts.get(keep.get(i)))
+        i += 1
+    var blk: Block = m.blocks.get(bi)
+    blk.first = start
+    blk.count = keep.len
+    m.blocks.set(bi, blk)
+
+# `blocks` becomes `f`'s contiguous block range, copied to the end of the table.
+pub fn retarget(m: @&Module, fi: i64, blocks: @Vec<i64>)
+    let start: i64 = m.blocks.len
+    var i: i64 = 0
+    while i < blocks.len
+        m.blocks.push(m.blocks.get(blocks.get(i)))
+        i += 1
+    var f: Function = m.funcs.get(fi)
+    f.first_block = start
+    f.nblocks = blocks.len
+    m.funcs.set(fi, f)
+
+fn int_width_of(m: @Module, ty: i64) -> i64
+    if ty < 0 or ty >= m.types.len
+        return 64
+    let id: i64 = m.resolve(ty)
+    if id < 0 or id >= m.types.len
+        return 64
+    let t: Type = m.types.get(id)
+    if t.kind == TypeKind.Int
+        return t.width
+    64
+
+# The integer width of a binary operand, or 64 when the value is not an int.
+pub fn value_bits(m: @Module, vid: i64) -> i64
+    int_width_of(m, m.values.get(vid).ty)
+
+# The type `extractvalue` of `base` yields. The indices sit beside the
+# instruction, not in its operand list.
+pub fn indexed_ty(m: @Module, base: i64, inst: @Inst) -> i64
+    var ty: i64 = base
+    var k: i64 = 0
+    while k < inst.idx_count
+        let i: i64 = m.ints.get(inst.idx_first + k)
+        if i < 0 or i >= member_count(m, ty)
+            return ty
+        ty = member(m, ty, i).ty
+        k += 1
+    ty
+
+# The element type of a vector or an array.
+pub fn element_ty(m: @Module, ty: i64) -> i64
+    let id: i64 = m.resolve(ty)
+    if id < 0 or id >= m.types.len
+        return TY_I64
+    m.types.get(id).elem
+
+# Block index of each syntactic successor of `b`.
+pub fn edges(m: @Module, f: @Function, b: i64, out: @&Vec<i64>)
+    let blk: Block = m.blocks.get(f.first_block + b)
+    if blk.count == 0
+        return
+    let inst: Inst = m.insts.get(blk.first + blk.count - 1)
+    if inst.op == Opcode.Br
+        if inst.count == 1
+            push_dest(m, f, operand(m, @inst, 0), out)
+        else if inst.count >= 3
+            push_dest(m, f, operand(m, @inst, 1), out)
+            push_dest(m, f, operand(m, @inst, 2), out)
+        return
+    if inst.op == Opcode.Switch and inst.count >= 2
+        # Operand 0 is the value, 1 the default, then case, dest, case, dest.
+        push_dest(m, f, operand(m, @inst, 1), out)
+        var i: i64 = 2
+        while i + 1 < inst.count
+            push_dest(m, f, operand(m, @inst, i + 1), out)
+            i += 2
+
+fn push_dest(m: @Module, f: @Function, vid: i64, out: @&Vec<i64>)
+    let s: i64 = block_by_label(m, f, m.values.get(vid).text)
+    if s >= 0
+        out.push(s)
+
+# True when every path from the entry to `p` passes through `d`.
+pub fn dominates(m: @Module, f: @Function, d: i64, p: i64) -> bool
+    if d == p
+        return true
+    var seen: Vec<i64> = vec_new<i64>()
+    var i: i64 = 0
+    while i < f.nblocks
+        seen.push(0)
+        i += 1
+    var stack: Vec<i64> = vec_new<i64>()
+    if d != 0
+        stack.push(0)
+        seen.set(0, 1)
+    while stack.len > 0
+        let b: i64 = stack.pop()
+        if b == p
+            return false
+        var suc: Vec<i64> = vec_new<i64>()
+        edges(m, f, b, @&suc)
+        var k: i64 = 0
+        while k < suc.len
+            let s: i64 = suc.get(k)
+            if s != d and seen.get(s) == 0
+                seen.set(s, 1)
+                stack.push(s)
+            k += 1
+    true

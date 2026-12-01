@@ -1,0 +1,347 @@
+# opt_cfg: dead-code elimination, jump threading and CFG cleanup. Empty
+# blocks are folded only when the successor's phis can be retargeted onto
+# the same predecessors, and unreachable blocks leave the function's range
+# so the lowerer does not emit them.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.strview { StrView }
+import rllvm.ir
+import rllvm.opt_ir
+
+pub fn eliminate_dead(m: @&Module) -> bool
+    var changed: bool = false
+    var fi: i64 = 0
+    while fi < m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if has_body(@f) and dce_fn(m, @f)
+            changed = true
+        fi += 1
+    changed
+
+pub fn thread_jumps(m: @&Module) -> bool
+    var changed: bool = false
+    var fi: i64 = 0
+    while fi < m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if has_body(@f) and thread_fn(m, @f)
+            changed = true
+        fi += 1
+    changed
+
+pub fn simplify_cfg(m: @&Module) -> bool
+    var changed: bool = false
+    var fi: i64 = 0
+    while fi < m.funcs.len
+        if has_body(@m.funcs.get(fi)) and cfg_fn(m, fi)
+            changed = true
+        fi += 1
+    changed
+
+fn dce_fn(m: @&Module, f: @Function) -> bool
+    var changed: bool = false
+    var round: i64 = 0
+    while round < 12
+        var killed: bool = false
+        for b in 0..f.nblocks
+            let blk: Block = m.blocks.get(f.first_block + b)
+            var keep: Vec<i64> = vec_new<i64>()
+            for k in 0..blk.count
+                let at: i64 = blk.first + k
+                if dead_inst(m, f, m.insts.get(at))
+                    killed = true
+                else
+                    keep.push(at)
+            if keep.len != blk.count
+                rebuild_block(m, f.first_block + b, @keep)
+        if not killed
+            round = 12
+        else
+            changed = true
+        round += 1
+    changed
+
+fn dead_inst(m: @Module, f: @Function, inst: Inst) -> bool
+    if inst.name.len == 0 or inst.is_volatile or inst.is_atomic
+        return false
+    if not pure_op(inst.op) and inst.op != Opcode.Phi and inst.op != Opcode.Alloca
+        return false
+    use_count(m, f, inst.name) == 0
+
+fn thread_fn(m: @&Module, f: @Function) -> bool
+    var changed: bool = false
+    for b in 0..f.nblocks
+        if thread_at(m, f, b)
+            changed = true
+    changed
+
+# If every predecessor arrives on the same sense of this block's condition,
+# the other edge never runs.
+fn thread_at(m: @&Module, f: @Function, b: i64) -> bool
+    let blk: Block = m.blocks.get(f.first_block + b)
+    if blk.count == 0
+        return false
+    let term: Inst = m.insts.get(blk.first + blk.count - 1)
+    if term.op != Opcode.Br or term.count < 3
+        return false
+    let bare: StrView = local_bare(m, operand(m, @term, 0))
+    if bare.len == 0
+        return false
+    var preds: Vec<i64> = vec_new<i64>()
+    collect_preds(m, f, b, @&preds)
+    if preds.len == 0
+        return false
+    var sense: i64 = -1
+    for p in preds
+        let proved: i64 = proved_sense(m, f, p, b, bare)
+        if proved < 0
+            return false
+        if sense < 0
+            sense = proved
+        else if sense != proved
+            return false
+    let idx: i64 = if sense == 1 then 1 else 2
+    goto_label(m, blk.first + blk.count - 1, operand(m, @term, idx))
+    true
+
+# 1 when `pred` reaches `target` only on the true edge of `bare`, 0 on the
+# false edge, -1 when the edge does not decide the condition.
+fn proved_sense(m: @Module, f: @Function, pred: i64, target: i64, bare: StrView) -> i64
+    let blk: Block = m.blocks.get(f.first_block + pred)
+    if blk.count == 0
+        return -1
+    let term: Inst = m.insts.get(blk.first + blk.count - 1)
+    if term.op != Opcode.Br or term.count < 3
+        return -1
+    if not local_bare(m, operand(m, @term, 0)).eq(bare)
+        return -1
+    let yes: i64 = block_by_label(m, f, m.values.get(operand(m, @term, 1)).text)
+    let no: i64 = block_by_label(m, f, m.values.get(operand(m, @term, 2)).text)
+    if yes == target and no != target
+        return 1
+    if no == target and yes != target
+        return 0
+    -1
+
+fn cfg_fn(m: @&Module, fi: i64) -> bool
+    var changed: bool = false
+    var round: i64 = 0
+    let limit: i64 = m.funcs.get(fi).nblocks + 1
+    while round < limit
+        let f: Function = m.funcs.get(fi)
+        if collapse_once(m, @f)
+            changed = true
+        else
+            round = limit
+        round += 1
+    let f2: Function = m.funcs.get(fi)
+    if drop_unreachable(m, fi, @f2)
+        changed = true
+    changed
+
+fn collapse_once(m: @&Module, f: @Function) -> bool
+    var changed: bool = false
+    for mi in 1..f.nblocks
+        if collapse_block(m, f, mi)
+            changed = true
+    changed
+
+fn collapse_block(m: @&Module, f: @Function, mi: i64) -> bool
+    let blk: Block = m.blocks.get(f.first_block + mi)
+    if blk.count != 1
+        return false
+    let term: Inst = m.insts.get(blk.first)
+    if term.op != Opcode.Br or term.count != 1
+        return false
+    let dest: i64 = block_by_label(m, f, m.values.get(operand(m, @term, 0)).text)
+    if dest < 0 or dest == mi
+        return false
+    var preds: Vec<i64> = vec_new<i64>()
+    collect_preds(m, f, mi, @&preds)
+    if preds.len == 0
+        return false
+    if contains(@preds, dest)
+        return false
+    var dest_preds: Vec<i64> = vec_new<i64>()
+    collect_preds(m, f, dest, @&dest_preds)
+    var pi: i64 = 0
+    while pi < preds.len
+        let pred: i64 = preds.get(pi)
+        if pred != mi and contains(@dest_preds, pred)
+            return false
+        pi += 1
+    let dest_lab: i64 = add_label(m, block_name(m, f, dest))
+    pi = 0
+    while pi < preds.len
+        retarget_labels(m, f, preds.get(pi), mi, dest_lab)
+        pi += 1
+    rewrite_phis(m, f, dest, mi, @preds)
+    true
+
+fn drop_unreachable(m: @&Module, fi: i64, f: @Function) -> bool
+    var reach: Vec<i64> = vec_new<i64>()
+    var i: i64 = 0
+    while i < f.nblocks
+        reach.push(0)
+        i += 1
+    var stack: Vec<i64> = vec_new<i64>()
+    stack.push(0)
+    reach.set(0, 1)
+    while stack.len > 0
+        let b: i64 = stack.pop()
+        var suc: Vec<i64> = vec_new<i64>()
+        const_succs(m, f, b, @&suc)
+        for s in suc
+            if reach.get(s) == 0
+                reach.set(s, 1)
+                stack.push(s)
+    var seen: i64 = 0
+    for b in 0..f.nblocks
+        if reach.get(b) != 0
+            seen += 1
+            trim_phis(m, f, b, @reach)
+    if seen == f.nblocks
+        return false
+    var keep: Vec<i64> = vec_new<i64>()
+    for b in 0..f.nblocks
+        if reach.get(b) != 0
+            keep.push(f.first_block + b)
+    retarget(m, fi, @keep)
+    true
+
+# Drop phi inputs from blocks that cannot run, and forward a phi that has
+# one input left.
+fn trim_phis(m: @&Module, f: @Function, b: i64, reach: @Vec<i64>)
+    let blk: Block = m.blocks.get(f.first_block + b)
+    for k in 0..blk.count
+        let at: i64 = blk.first + k
+        let inst: Inst = m.insts.get(at)
+        if inst.op != Opcode.Phi
+            return
+        var ops: Vec<i64> = vec_new<i64>()
+        var p: i64 = 0
+        while p + 1 < inst.count
+            let lab: i64 = operand(m, @inst, p + 1)
+            let from: i64 = block_by_label(m, f, m.values.get(lab).text)
+            if from >= 0 and reach.get(from) != 0
+                ops.push(operand(m, @inst, p))
+                ops.push(lab)
+            p += 2
+        if ops.len >= 2 and ops.len != inst.count
+            set_ops(m, at, @ops)
+        if ops.len == 2
+            rauw(m, f, inst.name, ops.get(0))
+
+fn rewrite_phis(m: @&Module, f: @Function, dest: i64, mi: i64, preds: @Vec<i64>)
+    let blk: Block = m.blocks.get(f.first_block + dest)
+    for k in 0..blk.count
+        let at: i64 = blk.first + k
+        let inst: Inst = m.insts.get(at)
+        if inst.op != Opcode.Phi
+            return
+        var ops: Vec<i64> = vec_new<i64>()
+        var p: i64 = 0
+        var hit: bool = false
+        while p + 1 < inst.count
+            let val: i64 = operand(m, @inst, p)
+            let lab: i64 = operand(m, @inst, p + 1)
+            let from: i64 = block_by_label(m, f, m.values.get(lab).text)
+            if from == mi
+                hit = true
+                for pred in preds
+                    ops.push(val)
+                    ops.push(add_label(m, block_name(m, f, pred)))
+            else
+                ops.push(val)
+                ops.push(lab)
+            p += 2
+        if hit
+            set_ops(m, at, @ops)
+            if ops.len == 2
+                rauw(m, f, inst.name, ops.get(0))
+
+fn retarget_labels(m: @&Module, f: @Function, pred: i64, mi: i64, dest: i64)
+    let blk: Block = m.blocks.get(f.first_block + pred)
+    if blk.count == 0
+        return
+    let at: i64 = blk.first + blk.count - 1
+    let inst: Inst = m.insts.get(at)
+    var ops: Vec<i64> = vec_new<i64>()
+    var hit: bool = false
+    for i in 0..inst.count
+        let vid: i64 = operand(m, @inst, i)
+        let v: IrValue = m.values.get(vid)
+        if v.ty == TY_LABEL and block_by_label(m, f, v.text) == mi
+            ops.push(dest)
+            hit = true
+        else
+            ops.push(vid)
+    if hit
+        set_ops(m, at, @ops)
+
+fn const_succs(m: @Module, f: @Function, b: i64, out: @&Vec<i64>)
+    let blk: Block = m.blocks.get(f.first_block + b)
+    if blk.count == 0
+        return
+    let inst: Inst = m.insts.get(blk.first + blk.count - 1)
+    if inst.op == Opcode.Br
+        if inst.count == 1
+            cfg_edge(m, f, operand(m, @inst, 0), out)
+        else if inst.count >= 3
+            match int_of(m, operand(m, @inst, 0))
+                Some(c) =>
+                    let idx: i64 = if c != 0 then 1 else 2
+                    cfg_edge(m, f, operand(m, @inst, idx), out)
+                None =>
+                    cfg_edge(m, f, operand(m, @inst, 1), out)
+                    cfg_edge(m, f, operand(m, @inst, 2), out)
+        return
+    if inst.op != Opcode.Switch
+        return
+    match int_of(m, operand(m, @inst, 0))
+        Some(c) =>
+            let bits: i64 = value_bits(m, operand(m, @inst, 0))
+            var i: i64 = 2
+            var found: bool = false
+            while i + 1 < inst.count
+                match int_of(m, operand(m, @inst, i))
+                    Some(n) =>
+                        if same_bits(n, c, bits)
+                            cfg_edge(m, f, operand(m, @inst, i + 1), out)
+                            found = true
+                            i = inst.count
+                    None => pass
+                i += 2
+            if not found and inst.count >= 2
+                cfg_edge(m, f, operand(m, @inst, 1), out)
+        None =>
+            if inst.count >= 2
+                cfg_edge(m, f, operand(m, @inst, 1), out)
+            var j: i64 = 2
+            while j + 1 < inst.count
+                cfg_edge(m, f, operand(m, @inst, j + 1), out)
+                j += 2
+
+fn cfg_edge(m: @Module, f: @Function, vid: i64, out: @&Vec<i64>)
+    let s: i64 = block_by_label(m, f, m.values.get(vid).text)
+    if s >= 0
+        out.push(s)
+
+fn collect_preds(m: @Module, f: @Function, target: i64, out: @&Vec<i64>)
+    for b in 0..f.nblocks
+        var suc: Vec<i64> = vec_new<i64>()
+        edges(m, f, b, @&suc)
+        if contains(@suc, target)
+            out.push(b)
+
+fn contains(xs: @Vec<i64>, n: i64) -> bool
+    for i in 0..xs.len
+        if xs.get(i) == n
+            return true
+    false
+
+fn goto_label(m: @&Module, at: i64, label: i64)
+    var inst: Inst = m.insts.get(at)
+    inst.op = Opcode.Br
+    m.insts.set(at, inst)
+    var ops: Vec<i64> = vec_new<i64>()
+    ops.push(label)
+    set_ops(m, at, @ops)

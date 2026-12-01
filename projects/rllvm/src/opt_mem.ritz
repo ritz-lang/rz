@@ -1,0 +1,206 @@
+# opt_mem: per-block store-to-load forwarding for a scalar alloca that never
+# escapes. A load sees the last store in its own block; once nothing loads
+# the alloca, the stores and the alloca go away too.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import rllvm.ir
+import rllvm.opt_ir
+
+# Forward stores and drop allocas that no longer have a load.
+pub fn forward_stores(m: @&Module) -> bool
+    var changed: bool = false
+    var fi: i64 = 0
+    while fi < m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if has_body(@f) and forward_fn(m, @f)
+            changed = true
+        fi += 1
+    changed
+
+fn forward_fn(m: @&Module, f: @Function) -> bool
+    var good: Vec<StrView> = vec_new<StrView>()
+    var b: i64 = 0
+    while b < f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        var k: i64 = 0
+        while k < blk.count
+            let inst: Inst = m.insts.get(blk.first + k)
+            if inst.op == Opcode.Alloca and scalar_alloca(m, @inst) and private_alloca(m, f, @inst)
+                good.push(sigil_name(inst.name))
+            k += 1
+        b += 1
+    if good.len == 0
+        return false
+    var changed: bool = false
+    b = 0
+    while b < f.nblocks
+        if forward_block(m, f, b, @good)
+            changed = true
+        b += 1
+    var dead: Vec<StrView> = vec_new<StrView>()
+    var g: i64 = 0
+    while g < good.len
+        let name: StrView = good.get(g)
+        if not still_loaded(m, f, name)
+            dead.push(name)
+        g += 1
+    if dead.len > 0
+        b = 0
+        while b < f.nblocks
+            if drop_dead_mem(m, f, b, @dead)
+                changed = true
+            b += 1
+    changed
+
+# One cell, or `alloca T, i64 1`, of an integer or a pointer.
+fn scalar_alloca(m: @Module, inst: @Inst) -> bool
+    if inst.name.len == 0
+        return false
+    if inst.count > 1
+        return false
+    if inst.count == 1
+        match int_of(m, operand(m, inst, 0))
+            Some(n) =>
+                if n != 1
+                    return false
+            None => return false
+    let id: i64 = m.resolve(inst.ty)
+    if id < 0 or id >= m.types.len
+        return false
+    let t: Type = m.types.get(id)
+    t.kind == TypeKind.Int or t.kind == TypeKind.Ptr
+
+# Every use is the pointer operand of a plain load or store.
+fn private_alloca(m: @Module, f: @Function, alloca: @Inst) -> bool
+    let bare: StrView = sigil_name(alloca.name)
+    var b: i64 = 0
+    while b < f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        var k: i64 = 0
+        while k < blk.count
+            let inst: Inst = m.insts.get(blk.first + k)
+            var i: i64 = 0
+            while i < inst.count
+                if names(m, operand(m, @inst, i), bare)
+                    let load_ok: bool = inst.op == Opcode.Load and i == 0 and not inst.is_volatile and not inst.is_atomic
+                    let store_ok: bool = inst.op == Opcode.Store and i == 1 and not inst.is_volatile and not inst.is_atomic
+                    if not load_ok and not store_ok
+                        return false
+                i += 1
+            k += 1
+        b += 1
+    true
+
+fn forward_block(m: @&Module, f: @Function, b: i64, good: @Vec<StrView>) -> bool
+    let blk: Block = m.blocks.get(f.first_block + b)
+    var keys: Vec<StrView> = vec_new<StrView>()
+    var vals: Vec<i64> = vec_new<i64>()
+    var keep: Vec<i64> = vec_new<i64>()
+    var killed: bool = false
+    var k: i64 = 0
+    while k < blk.count
+        let at: i64 = blk.first + k
+        let inst: Inst = m.insts.get(at)
+        if inst.op == Opcode.Store and inst.count >= 2
+            let bare: StrView = pointer_name(m, operand(m, @inst, 1))
+            if listed(good, bare)
+                remember(@&keys, @&vals, bare, operand(m, @inst, 0))
+            keep.push(at)
+        else if inst.op == Opcode.Load and inst.count >= 1 and inst.name.len > 0
+            let bare: StrView = pointer_name(m, operand(m, @inst, 0))
+            if listed(good, bare)
+                match recall(@keys, @vals, bare)
+                    Some(v) =>
+                        # A load of a different type is a pun (i64 bits read
+                        # back as a double). Forwarding would change it.
+                        let stored: i64 = m.values.get(v).ty
+                        if stored == inst.ty
+                            rauw(m, f, inst.name, v)
+                            killed = true
+                        else
+                            keep.push(at)
+                        pass
+                    None => keep.push(at)
+            else
+                keep.push(at)
+        else
+            keep.push(at)
+        k += 1
+    if not killed
+        return false
+    rebuild_block(m, f.first_block + b, @keep)
+    true
+
+fn drop_dead_mem(m: @&Module, f: @Function, b: i64, dead: @Vec<StrView>) -> bool
+    let blk: Block = m.blocks.get(f.first_block + b)
+    var keep: Vec<i64> = vec_new<i64>()
+    var killed: bool = false
+    var k: i64 = 0
+    while k < blk.count
+        let at: i64 = blk.first + k
+        let inst: Inst = m.insts.get(at)
+        var drop_it: bool = false
+        if inst.op == Opcode.Alloca and listed(dead, sigil_name(inst.name))
+            drop_it = true
+        if inst.op == Opcode.Store and inst.count >= 2 and listed(dead, pointer_name(m, operand(m, @inst, 1)))
+            drop_it = true
+        if drop_it
+            killed = true
+        else
+            keep.push(at)
+        k += 1
+    if not killed
+        return false
+    rebuild_block(m, f.first_block + b, @keep)
+    true
+
+fn still_loaded(m: @Module, f: @Function, bare: StrView) -> bool
+    var b: i64 = 0
+    while b < f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        var k: i64 = 0
+        while k < blk.count
+            let inst: Inst = m.insts.get(blk.first + k)
+            if inst.op == Opcode.Load and inst.count >= 1 and names(m, operand(m, @inst, 0), bare)
+                return true
+            k += 1
+        b += 1
+    false
+
+fn pointer_name(m: @Module, vid: i64) -> StrView
+    let v: IrValue = m.values.get(vid)
+    if v.kind == ValueKind.Local and v.ty != TY_LABEL
+        return sigil_name(v.text)
+    ""
+
+fn names(m: @Module, vid: i64, bare: StrView) -> bool
+    pointer_name(m, vid).eq(bare) and bare.len > 0
+
+fn listed(xs: @Vec<StrView>, name: StrView) -> bool
+    if name.len == 0
+        return false
+    var i: i64 = 0
+    while i < xs.len
+        if xs.get(i).eq(name)
+            return true
+        i += 1
+    false
+
+fn remember(keys: @&Vec<StrView>, vals: @&Vec<i64>, name: StrView, vid: i64)
+    var i: i64 = 0
+    while i < keys.len
+        if keys.get(i).eq(name)
+            vals.set(i, vid)
+            return
+        i += 1
+    keys.push(name)
+    vals.push(vid)
+
+fn recall(keys: @Vec<StrView>, vals: @Vec<i64>, name: StrView) -> Option<i64>
+    var i: i64 = 0
+    while i < keys.len
+        if keys.get(i).eq(name)
+            return Some(vals.get(i))
+        i += 1
+    None

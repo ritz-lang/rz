@@ -1,0 +1,754 @@
+# opt_fold: algebraic simplification, reassociation, pointer-offset
+# canonicalization and sparse conditional constant propagation. Folds use
+# wrapping arithmetic, the same meaning the lowerer gives these opcodes.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import rllvm.ir
+import rllvm.layout { Member, member, type_size }
+import rllvm.opt_ir
+
+pub fn simplify_algebra(m: @&Module) -> bool
+    var changed: bool = false
+    var fi: i64 = 0
+    while fi < m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if has_body(@f) and algebra_fn(m, @f)
+            changed = true
+        fi += 1
+    changed
+
+pub fn reassociate(m: @&Module) -> bool
+    var changed: bool = false
+    var fi: i64 = 0
+    while fi < m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if has_body(@f) and reassoc_fn(m, @f)
+            changed = true
+        fi += 1
+    changed
+
+pub fn canonicalize_geps(m: @&Module) -> bool
+    var changed: bool = false
+    var fi: i64 = 0
+    while fi < m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if has_body(@f) and gep_fn(m, @f)
+            changed = true
+        fi += 1
+    changed
+
+pub fn constprop(m: @&Module) -> bool
+    var changed: bool = false
+    var fi: i64 = 0
+    while fi < m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if has_body(@f) and constprop_fn(m, @f)
+            changed = true
+        fi += 1
+    changed
+
+fn algebra_fn(m: @&Module, f: @Function) -> bool
+    var changed: bool = false
+    for b in 0..f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        for k in 0..blk.count
+            if algebra_at(m, f, blk.first + k)
+                changed = true
+    changed
+
+fn algebra_at(m: @&Module, f: @Function, at: i64) -> bool
+    let inst: Inst = m.insts.get(at)
+    if inst.name.len == 0 or inst.count < 1
+        return false
+    if inst.op == Opcode.ICmp
+        return algebra_icmp(m, f, at, @inst)
+    if inst.op == Opcode.Select
+        return algebra_select(m, f, at, @inst)
+    if inst.count != 2 or not commutative(inst.op) and inst.op != Opcode.Sub and inst.op != Opcode.Shl and inst.op != Opcode.LShr and inst.op != Opcode.AShr
+        return false
+    let bits: i64 = int_bits(m, operand(m, @inst, 0))
+    if bits <= 0
+        return false
+    let lhs: i64 = operand(m, @inst, 0)
+    let rhs: i64 = operand(m, @inst, 1)
+    if same_local(m, lhs, rhs)
+        if inst.op == Opcode.Sub or inst.op == Opcode.Xor
+            return become_const(m, f, @inst, bits, 0)
+        if inst.op == Opcode.And or inst.op == Opcode.Or
+            return become(m, f, inst.name, lhs)
+    if is_zero(m, rhs, bits)
+        if inst.op == Opcode.Add or inst.op == Opcode.Sub or inst.op == Opcode.Or or inst.op == Opcode.Xor or inst.op == Opcode.Shl or inst.op == Opcode.LShr or inst.op == Opcode.AShr
+            return become(m, f, inst.name, lhs)
+        if inst.op == Opcode.Mul or inst.op == Opcode.And
+            return become_const(m, f, @inst, bits, 0)
+    if is_zero(m, lhs, bits)
+        if inst.op == Opcode.Add or inst.op == Opcode.Or or inst.op == Opcode.Xor
+            return become(m, f, inst.name, rhs)
+        if inst.op == Opcode.Mul or inst.op == Opcode.And
+            return become_const(m, f, @inst, bits, 0)
+    if is_one(m, rhs, bits) and inst.op == Opcode.Mul
+        return become(m, f, inst.name, lhs)
+    if is_one(m, lhs, bits) and inst.op == Opcode.Mul
+        return become(m, f, inst.name, rhs)
+    if is_all_ones(m, rhs, bits)
+        if inst.op == Opcode.Or
+            return become_const(m, f, @inst, bits, -1)
+        if inst.op == Opcode.And
+            return become(m, f, inst.name, lhs)
+    if is_all_ones(m, lhs, bits)
+        if inst.op == Opcode.Or
+            return become_const(m, f, @inst, bits, -1)
+        if inst.op == Opcode.And
+            return become(m, f, inst.name, rhs)
+    if inst.op == Opcode.Mul
+        match pow2_shift(m, rhs, bits)
+            Some(s) => return become_shl(m, at, lhs, bits, s)
+            None => pass
+        match pow2_shift(m, lhs, bits)
+            Some(s) => return become_shl(m, at, rhs, bits, s)
+            None => pass
+    false
+
+fn algebra_icmp(m: @&Module, f: @Function, at: i64, inst: @Inst) -> bool
+    if inst.ty != TY_I1 or inst.count != 2
+        return false
+    if not same_local(m, operand(m, inst, 0), operand(m, inst, 1))
+        return false
+    match reflexive(inst.pred)
+        Some(n) => become_const(m, f, inst, 1, n)
+        None => false
+
+fn algebra_select(m: @&Module, f: @Function, at: i64, inst: @Inst) -> bool
+    if inst.count != 3
+        return false
+    match int_of(m, operand(m, inst, 0))
+        Some(c) =>
+            let arm: i64 = if c != 0 then operand(m, inst, 1) else operand(m, inst, 2)
+            become(m, f, inst.name, arm)
+        None => false
+
+fn become(m: @&Module, f: @Function, name: StrView, vid: i64) -> bool
+    rauw(m, f, name, vid)
+    true
+
+fn become_const(m: @&Module, f: @Function, inst: @Inst, bits: i64, n: i64) -> bool
+    let ty: i64 = if inst.op == Opcode.ICmp then TY_I1 else operand_ty(m, operand(m, inst, 0))
+    rauw(m, f, inst.name, add_int(m, ty, canon(n, bits)))
+    true
+
+fn become_shl(m: @&Module, at: i64, value: i64, bits: i64, sh: i64) -> bool
+    var inst: Inst = m.insts.get(at)
+    inst.op = Opcode.Shl
+    m.insts.set(at, inst)
+    var ops: Vec<i64> = vec_new<i64>()
+    ops.push(value)
+    ops.push(add_int(m, operand_ty(m, value), sh))
+    set_ops(m, at, @ops)
+    true
+
+fn reassoc_fn(m: @&Module, f: @Function) -> bool
+    var changed: bool = false
+    for b in 0..f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        for k in 0..blk.count
+            if reassoc_at(m, f, blk.first + k)
+                changed = true
+    changed
+
+fn reassoc_at(m: @&Module, f: @Function, at: i64) -> bool
+    let inst: Inst = m.insts.get(at)
+    if inst.count != 2 or not commutative(inst.op)
+        return false
+    let bits: i64 = int_bits(m, operand(m, @inst, 0))
+    if bits <= 0
+        return false
+    var lhs: i64 = operand(m, @inst, 0)
+    var rhs: i64 = operand(m, @inst, 1)
+    var changed: bool = false
+    if int_of(m, lhs).is_some() and int_of(m, rhs).is_none()
+        let swap: i64 = lhs
+        lhs = rhs
+        rhs = swap
+        var ops: Vec<i64> = vec_new<i64>()
+        ops.push(lhs)
+        ops.push(rhs)
+        set_ops(m, at, @ops)
+        changed = true
+    match int_of(m, rhs)
+        None => return changed
+        Some(c2) =>
+            let bare: StrView = local_bare(m, lhs)
+            if bare.len == 0
+                return changed
+            let def_at: i64 = find_def(m, f, m.values.get(lhs).text)
+            if def_at < 0
+                return changed
+            let inner: Inst = m.insts.get(def_at)
+            if inner.op != inst.op or inner.count != 2
+                return changed
+            let il: i64 = operand(m, @inner, 0)
+            let ir: i64 = operand(m, @inner, 1)
+            var other: i64 = il
+            var c1: i64 = 0
+            if int_of(m, ir).is_some()
+                c1 = int_of(m, ir).unwrap_or(0)
+                other = il
+            else if int_of(m, il).is_some()
+                c1 = int_of(m, il).unwrap_or(0)
+                other = ir
+            else
+                return changed
+            match fold_binop(inst.op, c1, c2, bits)
+                Some(combined) =>
+                    var ops2: Vec<i64> = vec_new<i64>()
+                    ops2.push(other)
+                    ops2.push(add_int(m, operand_ty(m, other), combined))
+                    set_ops(m, at, @ops2)
+                    true
+                None => changed
+
+fn gep_fn(m: @&Module, f: @Function) -> bool
+    var changed: bool = false
+    for b in 0..f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        for k in 0..blk.count
+            if gep_at(m, f, blk.first + k)
+                changed = true
+    changed
+
+fn gep_at(m: @&Module, f: @Function, at: i64) -> bool
+    let inst: Inst = m.insts.get(at)
+    if inst.op != Opcode.Gep or inst.name.len == 0 or inst.count < 1
+        return false
+    match gep_offset(m, @inst)
+        None => false
+        Some(off0) =>
+            var base: i64 = operand(m, @inst, 0)
+            var total: i64 = off0
+            var guard: i64 = 0
+            while guard < 8
+                let stepped: i64 = fold_base(m, f, base)
+                if stepped < 0
+                    guard = 8
+                else
+                    let inner: Inst = m.insts.get(stepped)
+                    match gep_offset(m, @inner)
+                        Some(extra) =>
+                            total = total +% extra
+                            base = operand(m, @inner, 0)
+                        None => guard = 8
+                guard += 1
+            if inst.ty == TY_I8 and inst.count == 2 and same_val(m, operand(m, @inst, 0), base)
+                match int_of(m, operand(m, @inst, 1))
+                    Some(n) =>
+                        if n == total
+                            return false
+                    None => pass
+            var nw: Inst = inst
+            nw.ty = TY_I8
+            m.insts.set(at, nw)
+            var ops: Vec<i64> = vec_new<i64>()
+            ops.push(base)
+            ops.push(add_int(m, TY_I64, total))
+            set_ops(m, at, @ops)
+            true
+
+# The defining gep instruction of `base`, or -1.
+fn fold_base(m: @Module, f: @Function, base: i64) -> i64
+    let v: IrValue = m.values.get(base)
+    if v.kind != ValueKind.Local
+        return -1
+    let at: i64 = find_def(m, f, v.text)
+    if at < 0
+        return -1
+    if m.insts.get(at).op != Opcode.Gep
+        return -1
+    at
+
+# The byte offset of a gep whose every index is a constant, or None.
+fn gep_offset(m: @Module, inst: @Inst) -> Option<i64>
+    var ty: i64 = inst.ty
+    var off: i64 = 0
+    var k: i64 = 1
+    while k < inst.count
+        match int_of(m, operand(m, inst, k))
+            None => return None
+            Some(n) =>
+                if k == 1
+                    off = off +% n *% type_size(m, ty)
+                else
+                    let id: i64 = m.resolve(ty)
+                    if id < 0
+                        return None
+                    let t: Type = m.types.get(id)
+                    if t.kind == TypeKind.Struct
+                        if n < 0 or n >= t.count
+                            return None
+                        let e: Member = member(m, ty, n)
+                        off = off +% e.offset
+                        ty = e.ty
+                    else if t.kind == TypeKind.Array
+                        ty = t.elem
+                        off = off +% n *% type_size(m, ty)
+                    else
+                        return None
+        k += 1
+    Some(off)
+
+# --------------------------------------------------------------------- const
+
+struct Lat
+    st: i64
+    val: i64
+
+fn lat_c(n: i64) -> Lat
+    Lat { st: 1, val: n }
+
+fn lat_over() -> Lat
+    Lat { st: 2, val: 0 }
+
+fn constprop_fn(m: @&Module, f: @Function) -> bool
+    var st: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+    var val: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+    var round: i64 = 0
+    while round < 32
+        if not prop_round(m, f, @&st, @&val)
+            round = 32
+        round += 1
+    apply_const(m, f, @st, @val)
+
+fn prop_round(m: @Module, f: @Function, st: @&HashMap<StrView, i64>, val: @&HashMap<StrView, i64>) -> bool
+    var reach: Vec<i64> = vec_new<i64>()
+    var b0: i64 = 0
+    while b0 < f.nblocks
+        reach.push(0)
+        b0 += 1
+    var stack: Vec<i64> = vec_new<i64>()
+    stack.push(0)
+    reach.set(0, 1)
+    var changed: bool = false
+    while stack.len > 0
+        let b: i64 = stack.pop()
+        let blk: Block = m.blocks.get(f.first_block + b)
+        for k in 0..blk.count
+            if lat_inst(m, st, val, m.insts.get(blk.first + k))
+                changed = true
+        var suc: Vec<i64> = vec_new<i64>()
+        live_succs(m, f, b, st, val, @&suc)
+        for s in suc
+            if reach.get(s) == 0
+                reach.set(s, 1)
+                stack.push(s)
+    changed
+
+fn lat_inst(m: @Module, st: @&HashMap<StrView, i64>, val: @&HashMap<StrView, i64>, inst: Inst) -> bool
+    if inst.name.len == 0
+        return false
+    let name: StrView = sigil_name(inst.name)
+    if inst.op == Opcode.Phi or inst.is_volatile or inst.is_atomic
+        return set_lat(st, val, name, lat_over())
+    if inst.op == Opcode.ICmp and inst.ty == TY_I1 and inst.count == 2 and same_local(m, operand(m, @inst, 0), operand(m, @inst, 1))
+        match reflexive(inst.pred)
+            Some(n) => return set_lat(st, val, name, lat_c(n))
+            None => pass
+    let folded: Option<i64> = fold_inst(m, st, val, @inst)
+    match folded
+        Some(n) => set_lat(st, val, name, lat_c(n))
+        None =>
+            if over_operands(m, st, @inst)
+                set_lat(st, val, name, lat_over())
+            else
+                false
+
+fn fold_inst(m: @Module, st: @HashMap<StrView, i64>, val: @HashMap<StrView, i64>, inst: @Inst) -> Option<i64>
+    if inst.op == Opcode.Trunc or inst.op == Opcode.ZExt or inst.op == Opcode.SExt
+        if inst.count != 1
+            return None
+        let src: Lat = eval(m, st, val, operand(m, inst, 0))
+        if src.st != 1
+            return None
+        let from: i64 = int_bits(m, operand(m, inst, 0))
+        let to: i64 = width_of(m, inst.ty)
+        return fold_cast(inst.op, src.val, from, to)
+    if inst.op == Opcode.ICmp
+        if inst.count != 2 or inst.ty != TY_I1
+            return None
+        let a: Lat = eval(m, st, val, operand(m, inst, 0))
+        let b: Lat = eval(m, st, val, operand(m, inst, 1))
+        if a.st != 1 or b.st != 1
+            return None
+        return fold_icmp(inst.pred, a.val, b.val, int_bits(m, operand(m, inst, 0)))
+    if inst.count != 2 or not foldable_binop(inst.op)
+        return None
+    let bits: i64 = int_bits(m, operand(m, inst, 0))
+    if bits <= 0
+        return None
+    let a: Lat = eval(m, st, val, operand(m, inst, 0))
+    let b: Lat = eval(m, st, val, operand(m, inst, 1))
+    if a.st != 1 or b.st != 1
+        return None
+    fold_binop(inst.op, a.val, b.val, bits)
+
+fn over_operands(m: @Module, st: @HashMap<StrView, i64>, inst: @Inst) -> bool
+    if inst.op == Opcode.Call or inst.op == Opcode.Load or inst.op == Opcode.Alloca or inst.op == Opcode.Gep
+        return true
+    var i: i64 = 0
+    while i < inst.count
+        let v: IrValue = m.values.get(operand(m, inst, i))
+        if v.ty == TY_LABEL
+            i += 1
+            continue
+        if v.kind == ValueKind.Int
+            i += 1
+            continue
+        if v.kind != ValueKind.Local
+            return true
+        match st.get(sigil_name(v.text))
+            Some(s) =>
+                if s == 2
+                    return true
+            None => pass
+        i += 1
+    false
+
+fn eval(m: @Module, st: @HashMap<StrView, i64>, val: @HashMap<StrView, i64>, vid: i64) -> Lat
+    match int_of(m, vid)
+        Some(n) => lat_c(n)
+        None =>
+            let v: IrValue = m.values.get(vid)
+            if v.kind != ValueKind.Local or v.ty == TY_LABEL
+                return lat_over()
+            let bare: StrView = sigil_name(v.text)
+            match st.get(bare)
+                Some(s) =>
+                    if s == 2
+                        return lat_over()
+                    if s == 1
+                        match val.get(bare)
+                            Some(n) => return lat_c(n)
+                            None => return lat_over()
+                    Lat { st: 0, val: 0 }
+                None => Lat { st: 0, val: 0 }
+
+fn set_lat(st: @&HashMap<StrView, i64>, val: @&HashMap<StrView, i64>, name: StrView, lat: Lat) -> bool
+    let old: i64 = match st.get(name)
+        Some(s) => s
+        None => 0
+    if old == 2 or lat.st == 0
+        return false
+    if lat.st == 2
+        st.insert(name, 2)
+        return true
+    if old == 1
+        match val.get(name)
+            Some(n) =>
+                if n == lat.val
+                    return false
+                st.insert(name, 2)
+                true
+            None =>
+                st.insert(name, 2)
+                true
+    else
+        st.insert(name, 1)
+        val.insert(name, lat.val)
+        true
+
+fn live_succs(m: @Module, f: @Function, b: i64, st: @HashMap<StrView, i64>, val: @HashMap<StrView, i64>, out: @&Vec<i64>)
+    let blk: Block = m.blocks.get(f.first_block + b)
+    if blk.count == 0
+        return
+    let inst: Inst = m.insts.get(blk.first + blk.count - 1)
+    if inst.op == Opcode.Br
+        if inst.count == 1
+            push_lab(m, f, operand(m, @inst, 0), out)
+        else if inst.count >= 3
+            match cond_of(m, st, val, operand(m, @inst, 0))
+                Some(c) =>
+                    let idx: i64 = if c != 0 then 1 else 2
+                    push_lab(m, f, operand(m, @inst, idx), out)
+                None =>
+                    push_lab(m, f, operand(m, @inst, 1), out)
+                    push_lab(m, f, operand(m, @inst, 2), out)
+        return
+    if inst.op != Opcode.Switch or inst.count < 2
+        return
+    match cond_of(m, st, val, operand(m, @inst, 0))
+        Some(c) => push_lab(m, f, switch_dest(m, @inst, c), out)
+        None =>
+            if inst.count >= 2
+                push_lab(m, f, operand(m, @inst, 1), out)
+            var i: i64 = 2
+            while i + 1 < inst.count
+                push_lab(m, f, operand(m, @inst, i + 1), out)
+                i += 2
+
+fn cond_of(m: @Module, st: @HashMap<StrView, i64>, val: @HashMap<StrView, i64>, vid: i64) -> Option<i64>
+    let lat: Lat = eval(m, st, val, vid)
+    if lat.st == 1
+        return Some(lat.val)
+    None
+
+fn switch_dest(m: @Module, inst: @Inst, c: i64) -> i64
+    let bits: i64 = value_bits(m, operand(m, inst, 0))
+    var i: i64 = 2
+    while i + 1 < inst.count
+        match int_of(m, operand(m, inst, i))
+            Some(n) =>
+                if same_bits(n, c, bits)
+                    return operand(m, inst, i + 1)
+            None => pass
+        i += 2
+    operand(m, inst, 1)
+
+fn push_lab(m: @Module, f: @Function, vid: i64, out: @&Vec<i64>)
+    let s: i64 = block_by_label(m, f, m.values.get(vid).text)
+    if s >= 0
+        out.push(s)
+
+fn apply_const(m: @&Module, f: @Function, st: @HashMap<StrView, i64>, val: @HashMap<StrView, i64>) -> bool
+    var reach: Vec<i64> = vec_new<i64>()
+    var i0: i64 = 0
+    while i0 < f.nblocks
+        reach.push(0)
+        i0 += 1
+    var stack: Vec<i64> = vec_new<i64>()
+    stack.push(0)
+    reach.set(0, 1)
+    var order: Vec<i64> = vec_new<i64>()
+    while stack.len > 0
+        let b: i64 = stack.pop()
+        order.push(b)
+        var suc: Vec<i64> = vec_new<i64>()
+        live_succs(m, f, b, st, val, @&suc)
+        for s in suc
+            if reach.get(s) == 0
+                reach.set(s, 1)
+                stack.push(s)
+    var changed: bool = false
+    for b in order
+        let blk: Block = m.blocks.get(f.first_block + b)
+        for k in 0..blk.count
+            let at: i64 = blk.first + k
+            let inst: Inst = m.insts.get(at)
+            if inst.name.len > 0
+                match val.get(sigil_name(inst.name))
+                    Some(n) =>
+                        match st.get(sigil_name(inst.name))
+                            Some(s) =>
+                                if s == 1
+                                    let ty: i64 = const_ty(m, @inst)
+                                    rauw(m, f, inst.name, add_int(m, ty, n))
+                                    changed = true
+                            None => pass
+                    None => pass
+            if rewrite_term(m, f, at, st, val)
+                changed = true
+    changed
+
+fn rewrite_term(m: @&Module, f: @Function, at: i64, st: @HashMap<StrView, i64>, val: @HashMap<StrView, i64>) -> bool
+    let inst: Inst = m.insts.get(at)
+    if inst.op == Opcode.Br and inst.count >= 3
+        match cond_of(m, st, val, operand(m, @inst, 0))
+            Some(c) =>
+                let idx: i64 = if c != 0 then 1 else 2
+                rewrite_goto(m, at, operand(m, @inst, idx))
+                true
+            None => false
+    else if inst.op == Opcode.Switch and inst.count >= 2
+        match cond_of(m, st, val, operand(m, @inst, 0))
+            Some(c) =>
+                rewrite_goto(m, at, switch_dest(m, @inst, c))
+                true
+            None => false
+    else
+        false
+
+fn rewrite_goto(m: @&Module, at: i64, label: i64)
+    var inst: Inst = m.insts.get(at)
+    inst.op = Opcode.Br
+    m.insts.set(at, inst)
+    var ops: Vec<i64> = vec_new<i64>()
+    ops.push(label)
+    set_ops(m, at, @ops)
+
+fn const_ty(m: @Module, inst: @Inst) -> i64
+    if inst.op == Opcode.ICmp
+        return TY_I1
+    if inst.op == Opcode.Trunc or inst.op == Opcode.ZExt or inst.op == Opcode.SExt
+        return inst.ty
+    operand_ty(m, operand(m, inst, 0))
+
+# --------------------------------------------------------------------- folds
+
+fn fold_binop(op: Opcode, a: i64, b: i64, bits: i64) -> Option<i64>
+    let x: i64 = mask_bits(a, bits)
+    let y: i64 = mask_bits(b, bits)
+    if op == Opcode.Add
+        return Some(canon(x +% y, bits))
+    if op == Opcode.Sub
+        return Some(canon(x -% y, bits))
+    if op == Opcode.Mul
+        return Some(canon(x *% y, bits))
+    if op == Opcode.And
+        return Some(canon(x & y, bits))
+    if op == Opcode.Or
+        return Some(canon(x | y, bits))
+    if op == Opcode.Xor
+        return Some(canon(x ^ y, bits))
+    if op == Opcode.Shl
+        if y < 0 or y >= bits
+            return None
+        return Some(canon(x << y, bits))
+    if op == Opcode.LShr
+        if y < 0 or y >= bits
+            return None
+        let shifted: u64 = (x as u64) >> (y as u64)
+        return Some(canon(shifted as i64, bits))
+    if op == Opcode.AShr
+        if y < 0 or y >= bits
+            return None
+        return Some(canon(sext_bits(a, bits) >> y, bits))
+    if op == Opcode.UDiv or op == Opcode.URem
+        if y == 0
+            return None
+        let q: u64 = (x as u64) / (y as u64)
+        let r: u64 = (x as u64) % (y as u64)
+        if op == Opcode.UDiv
+            return Some(canon(q as i64, bits))
+        return Some(canon(r as i64, bits))
+    if op == Opcode.SDiv or op == Opcode.SRem
+        let sa: i64 = sext_bits(a, bits)
+        let sb: i64 = sext_bits(b, bits)
+        if sb == 0
+            return None
+        if sa == (1 << 63) and sb == -1
+            return None
+        if op == Opcode.SDiv
+            return Some(canon(sa / sb, bits))
+        return Some(canon(sa % sb, bits))
+    None
+
+fn fold_cast(op: Opcode, x: i64, from: i64, to: i64) -> Option<i64>
+    if from <= 0 or to <= 0
+        return None
+    if op == Opcode.Trunc
+        return Some(canon(x, to))
+    if op == Opcode.ZExt
+        return Some(canon(mask_bits(x, from), to))
+    if op == Opcode.SExt
+        return Some(canon(sext_bits(x, from), to))
+    None
+
+fn fold_icmp(pred: StrView, a: i64, b: i64, bits: i64) -> Option<i64>
+    if bits <= 0
+        return None
+    let x: i64 = mask_bits(a, bits)
+    let y: i64 = mask_bits(b, bits)
+    let sx: i64 = sext_bits(a, bits)
+    let sy: i64 = sext_bits(b, bits)
+    var r: bool = false
+    if pred.eq("eq")
+        r = x == y
+    else if pred.eq("ne")
+        r = x != y
+    else if pred.eq("sgt")
+        r = sx > sy
+    else if pred.eq("sge")
+        r = sx >= sy
+    else if pred.eq("slt")
+        r = sx < sy
+    else if pred.eq("sle")
+        r = sx <= sy
+    else if pred.eq("ugt")
+        r = (x as u64) > (y as u64)
+    else if pred.eq("uge")
+        r = (x as u64) >= (y as u64)
+    else if pred.eq("ult")
+        r = (x as u64) < (y as u64)
+    else if pred.eq("ule")
+        r = (x as u64) <= (y as u64)
+    else
+        return None
+    if r then Some(1) else Some(0)
+
+fn reflexive(pred: StrView) -> Option<i64>
+    if pred.eq("eq") or pred.eq("sle") or pred.eq("sge") or pred.eq("ule") or pred.eq("uge")
+        return Some(1)
+    if pred.eq("ne") or pred.eq("slt") or pred.eq("sgt") or pred.eq("ult") or pred.eq("ugt")
+        return Some(0)
+    None
+
+fn commutative(op: Opcode) -> bool
+    op == Opcode.Add or op == Opcode.Mul or op == Opcode.And or op == Opcode.Or or op == Opcode.Xor
+
+# Only the arithmetic opcodes. A call, a store or an insertvalue can also
+# have two operands, and folding one of those as an add is a miscompile.
+fn foldable_binop(op: Opcode) -> bool
+    op == Opcode.Add or op == Opcode.Sub or op == Opcode.Mul or op == Opcode.And or op == Opcode.Or or op == Opcode.Xor or op == Opcode.Shl or op == Opcode.LShr or op == Opcode.AShr or op == Opcode.UDiv or op == Opcode.SDiv or op == Opcode.URem or op == Opcode.SRem
+
+fn int_bits(m: @Module, vid: i64) -> i64
+    let ty: i64 = operand_ty(m, vid)
+    if ty < 0 or ty >= m.types.len
+        return -1
+    let id: i64 = m.resolve(ty)
+    if id < 0
+        return -1
+    let t: Type = m.types.get(id)
+    if t.kind != TypeKind.Int
+        return -1
+    t.width
+
+fn operand_ty(m: @Module, vid: i64) -> i64
+    m.values.get(vid).ty
+
+fn width_of(m: @Module, ty: i64) -> i64
+    if ty < 0 or ty >= m.types.len
+        return -1
+    let id: i64 = m.resolve(ty)
+    if id < 0
+        return -1
+    let t: Type = m.types.get(id)
+    if t.kind != TypeKind.Int
+        return -1
+    t.width
+
+fn is_zero(m: @Module, vid: i64, bits: i64) -> bool
+    match int_of(m, vid)
+        Some(n) => mask_bits(n, bits) == 0
+        None => false
+
+fn is_one(m: @Module, vid: i64, bits: i64) -> bool
+    match int_of(m, vid)
+        Some(n) => mask_bits(n, bits) == 1
+        None => false
+
+fn is_all_ones(m: @Module, vid: i64, bits: i64) -> bool
+    match int_of(m, vid)
+        Some(n) => mask_bits(n, bits) == mask_bits(-1, bits)
+        None => false
+
+fn pow2_shift(m: @Module, vid: i64, bits: i64) -> Option<i64>
+    match int_of(m, vid)
+        None => None
+        Some(n) =>
+            let v0: i64 = mask_bits(n, bits)
+            if v0 <= 1
+                return None
+            var v: i64 = v0
+            var s: i64 = 0
+            while v > 1
+                if (v & 1) != 0
+                    return None
+                v = v >> 1
+                s += 1
+            if s <= 0 or s >= bits
+                return None
+            Some(s)
+
+fn same_local(m: @Module, a: i64, b: i64) -> bool
+    let na: StrView = local_bare(m, a)
+    let nb: StrView = local_bare(m, b)
+    na.len > 0 and na.eq(nb)
