@@ -398,7 +398,7 @@ class TestGateWiring:
         calls = self._run(rz, monkeypatch, ["test", "--all", "-j", "4"],
                           ["q"])
         assert calls["par"] == (["p", "q"], 4)
-        assert calls["kf"] == "ritz0"
+        assert calls["kf"] == "ritz1"
         assert calls["gate"] == ("test", ["q"], {"q": "AGAST #1 — x"},
                                  ["p", "q"])
 
