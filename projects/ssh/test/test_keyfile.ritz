@@ -1,0 +1,370 @@
+# projects/ssh/test/test_keyfile.ritz - OpenSSH ed25519 key files
+#
+# The RFC 8032 §7.1 first vector gives the seed, the public key and so the
+# canonical key blob; OpenSSH's own output for the fixture key is the oracle
+# for a fingerprint line. The randomart expected here is the drunken-bishop
+# picture OpenSSH prints for that blob. The encrypted round trip uses a seed
+# and a passphrase, so it tests the writer against the reader and checks the
+# one error a wrong passphrase must become.
+
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { span_empty, span_from_ptr, span_from_strview, span_from_vec, span_of_bytes }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import cryptosec.random { random_test_force_failure }
+
+import ssh.keyfile {
+    KeyFileError,
+    armor,
+    dearmor,
+    fingerprint_line_of,
+    parse_private,
+    Ed25519Key,
+}
+import ssh.randomart { randomart_of }
+
+# RFC 8032 §7.1, test 1: the seed and the public key it derives.
+const SEED: [32]u8 = [
+    0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60,
+    0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
+    0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19,
+    0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60,
+]
+
+const PUBLIC_LINE: StrView = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea test@ritz"
+const FINGERPRINT_LINE: StrView = "256 SHA256:bbXpuKG6zhzdmnxq256TlqzFBzRl2f6OOg722cYNbU8 test@ritz (ED25519)"
+const RANDOMART: StrView = "+--[ED25519 256]--+\n|            oo   |\n|           o. .  |\n|          o ..   |\n|         o o o.  |\n|        S + o  o |\n|       . + +  . E|\n|      . ..Ooo. B.|\n|     o o.BBB.o+ +|\n|     .*+OB=o=+.  |\n+----[SHA256]-----+\n"
+
+# The fixture OpenSSH made: its public line and fingerprint, from `ssh-keygen
+# -y` and `ssh-keygen -l` on the 0600 copy of test/fixtures/keys/ed25519_none.
+const FIXTURE_PUBLIC: StrView = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAGrcwX1L3MsPU9Z1OYQRx4ckGMGMotjUVl/YHT8TWo/ ritz encryption test none"
+const FIXTURE_FINGERPRINT: StrView = "256 SHA256:qY5DUC2vOnoBWPD5eMavtCEQ3wHGoe3fMtQFaqYFito ritz encryption test none (ED25519)"
+
+[[test_helper]]
+fn vector_key() -> Ed25519Key
+    Ed25519Key.from_seed(SEED, "test@ritz")
+
+[[test_helper]]
+fn read_fixture(name: StrView) -> String
+    var path: String = String.from("test/fixtures/keys/")
+    path.push_str(name)
+    match read_file(path.as_view())
+        Ok(text) => text
+        Err(_) =>
+            assert false, "fixture present"
+            String.new()
+
+# A whole container would not fit in a test, so the section's fields are
+# written by hand: the fields `parse_section` reads, with valid check
+# integers and padding, inside an otherwise valid "none"/"none" container.
+fn put_u32(out: @&Vec<u8>, value: u32)
+    out.push((value >> 24) as u8)
+    out.push((value >> 16) as u8)
+    out.push((value >> 8) as u8)
+    out.push(value as u8)
+
+fn put_bytes(out: @&Vec<u8>, data: [u8])
+    put_u32(out, data.len as u32)
+    for byte in data
+        out.push(byte)
+
+fn put_text(out: @&Vec<u8>, text: StrView)
+    put_bytes(out, span_from_strview(text))
+
+fn armored_container(key_type: StrView, public_len: i64, private_len: i64) -> String
+    var public: [32]u8 = [1; 32]
+    var private_key: [64]u8 = [2; 64]
+    var section: Vec<u8> = vec_new<u8>()
+    put_u32(@&section, 7)
+    put_u32(@&section, 7)
+    put_text(@&section, key_type)
+    put_bytes(@&section, span_from_ptr<u8>(@public[0], public_len))
+    put_bytes(@&section, span_from_ptr<u8>(@private_key[0], private_len))
+    put_text(@&section, "")
+    let pad: i64 = 8 - (section.len() % 8)
+    for i in 1..(pad + 1)
+        section.push(i as u8)
+
+    var container: Vec<u8> = vec_new<u8>()
+    for byte in span_from_strview("openssh-key-v1\0")
+        container.push(byte)
+    put_text(@&container, "none")
+    put_text(@&container, "none")
+    put_bytes(@&container, span_empty<u8>())
+    put_u32(@&container, 1)
+    put_bytes(@&container, span_empty<u8>())
+    put_bytes(@&container, span_from_vec<u8>(@section))
+    armor(span_from_vec<u8>(@container))
+
+[[test]]
+fn test_keyfile_public_line_matches_rfc_vector() -> i32
+    let line: String = match vector_key().public_line()
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the public line formats"
+            String.new()
+    assert line.as_view().eq(PUBLIC_LINE), "RFC 8032 test 1 public key"
+    0
+
+[[test]]
+fn test_keyfile_randomart_matches_openssh() -> i32
+    let key: Ed25519Key = vector_key()
+    let blob: Vec<u8> = match key.public_blob()
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the blob formats"
+            vec_new<u8>()
+    let art: String = randomart_of(span_from_vec<u8>(@blob))
+    assert art.as_view().eq(RANDOMART), "the drunken bishop picture"
+    0
+
+[[test]]
+fn test_keyfile_fingerprint_line_matches_known_digest() -> i32
+    let key: Ed25519Key = vector_key()
+    let line: String = match key.fingerprint()
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the fingerprint formats"
+            String.new()
+    assert line.as_view().eq(FINGERPRINT_LINE), "SHA256 fingerprint line"
+    0
+
+[[test]]
+fn test_keyfile_armor_round_trips_the_container() -> i32
+    let key: Ed25519Key = vector_key()
+    let container: Vec<u8> = match key.private_container("")
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the container builds"
+            vec_new<u8>()
+    let armored: String = armor(span_from_vec<u8>(@container))
+    assert armored.as_view().starts_with("-----BEGIN OPENSSH PRIVATE KEY-----\n"), "begin armor"
+    assert armored.as_view().ends_with("-----END OPENSSH PRIVATE KEY-----\n"), "end armor"
+    match dearmor(armored.as_view())
+        Ok(decoded) =>
+            assert decoded.len() == container.len(), "dearmored length"
+            for i in 0..container.len()
+                if decoded.get(i) != container.get(i)
+                    assert false, "dearmored byte for byte"
+        Err(_) =>
+            assert false, "dearmor succeeds"
+    0
+
+[[test]]
+fn test_keyfile_unencrypted_private_round_trips() -> i32
+    let key: Ed25519Key = vector_key()
+    let armored: String = match key.private_armored("")
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the armored key builds"
+            String.new()
+    match parse_private(armored.as_view(), "")
+        Ok(parsed) =>
+            let line: String = match parsed.public_line()
+                Ok(text) => text
+                Err(_) =>
+                    assert false, "the public line formats"
+                    String.new()
+            assert line.as_view().eq(PUBLIC_LINE), "the same key comes back"
+        Err(_) =>
+            assert false, "the key parses without a passphrase"
+    0
+
+[[test]]
+fn test_keyfile_encrypted_private_needs_the_passphrase() -> i32
+    let key: Ed25519Key = vector_key()
+    let armored: String = match key.private_armored("correct horse")
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the encrypted key builds"
+            String.new()
+    match parse_private(armored.as_view(), "correct horse")
+        Ok(parsed) =>
+            let line: String = match parsed.public_line()
+                Ok(text) => text
+                Err(_) =>
+                    assert false, "the public line formats"
+                    String.new()
+            assert line.as_view().eq(PUBLIC_LINE), "the right passphrase opens it"
+        Err(_) =>
+            assert false, "the right passphrase opens it"
+    match parse_private(armored.as_view(), "wrong")
+        Ok(_) =>
+            assert false, "a wrong passphrase is refused"
+        Err(error) =>
+            match error
+                KeyFileError.WrongPassphrase => pass
+                _ =>
+                    assert false, "WrongPassphrase"
+    0
+
+[[test]]
+fn test_keyfile_parses_an_openssh_made_unencrypted_key() -> i32
+    let text: String = read_fixture("ed25519_none")
+    match parse_private(text.as_view(), "")
+        Ok(key) =>
+            let line: String = match key.public_line()
+                Ok(public_text) => public_text
+                Err(_) =>
+                    assert false, "the public line formats"
+                    String.new()
+            assert line.as_view().eq(FIXTURE_PUBLIC), "the public key OpenSSH made"
+            let fingerprint: String = match key.fingerprint()
+                Ok(fp) => fp
+                Err(_) =>
+                    assert false, "the fingerprint formats"
+                    String.new()
+            assert fingerprint.as_view().eq(FIXTURE_FINGERPRINT), "the fingerprint line"
+        Err(error) =>
+            print("{error.describe().as_view()}\n")
+            assert false, "the OpenSSH key parses"
+    0
+
+[[test]]
+fn test_keyfile_parses_an_openssh_made_encrypted_key() -> i32
+    let text: String = read_fixture("ed25519_pass_a")
+    match parse_private(text.as_view(), "ritz-test-pass-a")
+        Ok(key) =>
+            let blob: Vec<u8> = match key.public_blob()
+                Ok(bytes) => bytes
+                Err(_) =>
+                    assert false, "the blob formats"
+                    vec_new<u8>()
+            assert blob.len() > 0, "the encrypted key decrypts"
+        Err(error) =>
+            print("{error.describe().as_view()}\n")
+            assert false, "the OpenSSH encrypted key parses"
+    0
+
+[[test]]
+fn test_keyfile_refuses_malformed_padding() -> i32
+    let key: Ed25519Key = vector_key()
+    let armored: String = match key.private_armored("")
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the unencrypted key builds"
+            String.new()
+    var container: Vec<u8> = match dearmor(armored.as_view())
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the key dearmors"
+            vec_new<u8>()
+    let last: i64 = container.len() - 1
+    container.set(last, container.get(last) ^ 0xFF)
+    let broken: String = armor(span_from_vec<u8>(@container))
+    match parse_private(broken.as_view(), "")
+        Ok(_) =>
+            assert false, "a wrong padding byte is refused"
+        Err(error) =>
+            match error
+                KeyFileError.BadPadding => pass
+                _ =>
+                    assert false, "BadPadding"
+    0
+
+[[test]]
+fn test_keyfile_dearmor_refuses_plain_text() -> i32
+    match dearmor("not a key")
+        Ok(_) =>
+            assert false, "plain text is not an armored key"
+        Err(error) =>
+            match error
+                KeyFileError.NotArmored => pass
+                _ =>
+                    assert false, "NotArmored"
+    0
+
+[[test]]
+fn test_keyfile_describe_names_the_refusal() -> i32
+    let error: KeyFileError = KeyFileError.WrongPassphrase
+    assert error.describe().as_view().eq("wrong passphrase or corrupt key"), "the message"
+    0
+
+[[test]]
+fn test_keyfile_generate_makes_a_usable_key() -> i32
+    let key: Ed25519Key = match Ed25519Key.generate("generated")
+        Ok(generated) => generated
+        Err(_) =>
+            assert false, "generation succeeds"
+            vector_key()
+    assert key.comment().eq("generated"), "the comment is kept"
+    let blob: Vec<u8> = match key.public_blob()
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the generated blob formats"
+            vec_new<u8>()
+    assert blob.len() == 51, "ssh-ed25519 blob: two strings and their lengths"
+    0
+
+[[test]]
+fn test_keyfile_generate_reports_rng_failure() -> i32
+    random_test_force_failure(1)
+    let result: Result<Ed25519Key, KeyFileError> = Ed25519Key.generate("no entropy")
+    random_test_force_failure(0)
+    match result
+        Ok(_) =>
+            assert false, "a failed RNG is refused"
+        Err(error) =>
+            match error
+                KeyFileError.RngFailed => pass
+                _ =>
+                    assert false, "RngFailed"
+    0
+
+[[test]]
+fn test_keyfile_dearmor_refuses_bad_base64() -> i32
+    var text: String = String.new()
+    text.push_str("-----BEGIN OPENSSH PRIVATE KEY-----\n")
+    text.push_str("!!!!\n")
+    text.push_str("-----END OPENSSH PRIVATE KEY-----\n")
+    match dearmor(text.as_view())
+        Ok(_) =>
+            assert false, "a body that is not base64 is refused"
+        Err(error) =>
+            match error
+                KeyFileError.BadBase64(_) => pass
+                _ =>
+                    assert false, "BadBase64"
+    0
+
+[[test]]
+fn test_keyfile_refuses_a_non_ed25519_section() -> i32
+    let armored: String = armored_container("ssh-rsa", 32, 64)
+    match parse_private(armored.as_view(), "")
+        Ok(_) =>
+            assert false, "a foreign key type is refused"
+        Err(error) =>
+            match error
+                KeyFileError.NotEd25519 => pass
+                _ =>
+                    assert false, "NotEd25519"
+    0
+
+[[test]]
+fn test_keyfile_refuses_a_wrong_length_field() -> i32
+    let armored: String = armored_container("ssh-ed25519", 31, 64)
+    match parse_private(armored.as_view(), "")
+        Ok(_) =>
+            assert false, "a short public field is refused"
+        Err(error) =>
+            match error
+                KeyFileError.BadKeyLength => pass
+                _ =>
+                    assert false, "BadKeyLength"
+    0
+
+[[test]]
+fn test_keyfile_refuses_mismatched_key_halves() -> i32
+    let armored: String = armored_container("ssh-ed25519", 32, 64)
+    match parse_private(armored.as_view(), "")
+        Ok(_) =>
+            assert false, "a private/public mismatch is refused"
+        Err(error) =>
+            match error
+                KeyFileError.SeedMismatch => pass
+                _ =>
+                    assert false, "SeedMismatch"
+    0
