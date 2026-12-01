@@ -164,6 +164,10 @@ def run(cmd):
         ], 0
     if argv == ["ls", "-1", "/sys/net"]:
         return ["arp", "eth0", "sockets", "tcp"], 0
+    if argv == ["ls", "-1", "/sys"]:
+        # The parent lists netd's prefix (AGAST #5439): every child that
+        # opens, net included.
+        return ["cpu", "irq", "klog", "mem", "net", "pci", "proc"], 0
     if argv == ["ls", "-1", "/sys/net/eth0"]:
         return ["addr", "drops", "mac", "rx_bytes", "rx_packets", "tx_bytes", "tx_packets"], 0
     if argv[:2] == ["udp-send", "10.0.2.2"]:

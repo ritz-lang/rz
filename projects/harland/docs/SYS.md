@@ -121,5 +121,7 @@ answer gives an `Errno`, never a hang. One owner per prefix, registered with
 
 netd owns `/sys/net`: `eth0`'s `addr`, `mac`, `rx_packets`, `tx_packets`,
 `rx_bytes`, `tx_bytes` and `drops`, plus `arp` and `sockets`. Its formats
-are the table in [`VFS.md`](VFS.md).
+are the table in [`VFS.md`](VFS.md). A registered prefix is a child of the
+directory above it, so `ls /sys` names `net` while netd serves it — the
+listing and the lookup read the same registry.
 
