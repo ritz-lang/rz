@@ -131,8 +131,9 @@ def test_loader_reads_the_net_responder_marker():
     probe = _fn_body(code, "load_boot_options_from_fs")
     assert 'ascii_to_ucs2("\\\\harland\\\\net-responder"' in probe
     assert "boot_flags = boot_flags | HARLAND_BOOT_FLAG_NET_RESPONDER" in probe
-    # Called while the root volume is open, as the initramfs probe is...
-    assert "load_boot_options_from_fs(root_file)" in _fn_body(code, "load_kernel_from_fs")
+    # Called while that volume's root is open, as the initramfs probe is (the
+    # kernel, initramfs and options all come from the volume that has them).
+    assert "load_boot_options_from_fs(root_file)" in _fn_body(code, "load_kernel_from_volume")
     # ...and handed to the kernel in BootInfo.
     assert "boot_info.flags = boot_flags" in _fn_body(code, "build_boot_info")
 

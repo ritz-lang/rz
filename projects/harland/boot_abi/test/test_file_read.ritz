@@ -1,0 +1,115 @@
+# Reading a file whole, however many firmware reads it takes
+#
+# The loader asks EFI_FILE_PROTOCOL.Read once per chunk; a firmware FAT driver
+# may return less than asked, so read_exactly loops from where the last read
+# stopped. These tests drive the loop through a fake read that returns short
+# counts, ends early, or fails.
+
+import ritzlib.option
+import ritzlib.result
+import boot_abi.file_read { ReadError, read_exactly }
+
+const READ_FAILED: u64 = 0x800000000000000E
+
+var g_src: [32]u8
+var g_dst: [32]u8
+var g_offset: u64 = 0
+var g_calls: u64 = 0
+var g_limit: u64 = 0                          # bytes one call may return (0: all)
+var g_fail_at: u64 = 0xFFFFFFFFFFFFFFFF       # call index that fails
+var g_end_at: u64 = 0xFFFFFFFFFFFFFFFF        # call index that returns EOF
+
+fn reset()
+    g_offset = 0
+    g_calls = 0
+    g_limit = 0
+    g_fail_at = 0xFFFFFFFFFFFFFFFF
+    g_end_at = 0xFFFFFFFFFFFFFFFF
+    let src: *u8 = @g_src[0]
+    let dst: *u8 = @g_dst[0]
+    var i: u64 = 0
+    while i < 32
+        *(src + i) = (i * 7 + 3) as u8
+        *(dst + i) = 0
+        i = i + 1
+
+fn copy(n: u64, buf: u64)
+    let src: *u8 = @g_src[0]
+    var k: u64 = 0
+    while k < n
+        *((buf + k) as *u8) = *(src + g_offset + k)
+        k = k + 1
+    g_offset = g_offset + n
+
+# standard-exempt: raw-ptr-param: mirrors EFI_FILE_PROTOCOL.Read's BufferSize out-param
+fn fake_read(file: u64, size: *u64, buf: u64) -> u64
+    let call: u64 = g_calls
+    g_calls = g_calls + 1
+    if call == g_fail_at
+        return READ_FAILED
+    if call == g_end_at
+        *size = 0
+        return 0
+    var n: u64 = *size
+    if g_limit != 0 and n > g_limit
+        n = g_limit
+    copy(n, buf)
+    *size = n
+    0
+
+fn has(n: u64) -> bool
+    let src: *u8 = @g_src[0]
+    let dst: *u8 = @g_dst[0]
+    var i: u64 = 0
+    while i < n
+        if *(dst + i) != *(src + i)
+            return false
+        i = i + 1
+    true
+
+# A short read is asked again from where it stopped: 8 bytes in three calls.
+[[test]]
+fn test_short_reads_are_looped() -> i32
+    reset()
+    g_limit = 3
+    match read_exactly(fake_read, 0, @g_dst[0] as u64, 8)
+        Ok(n) =>
+            assert n == 8, "every byte read"
+            assert g_calls == 3, "one read per 3-byte chunk"
+            assert has(8), "the bytes are the file's, in order"
+        Err(_) =>
+            assert false, "short reads are not an error"
+    0
+
+# A file that ends before the promised size is a failure, not a short success.
+[[test]]
+fn test_file_ending_early_is_short() -> i32
+    reset()
+    g_limit = 3
+    g_end_at = 1
+    match read_exactly(fake_read, 0, @g_dst[0] as u64, 8)
+        Ok(_) =>
+            assert false, "3 of 8 bytes is not the file"
+        Err(e) =>
+            match e
+                ReadError.Short => pass
+                ReadError.Failed(_) =>
+                    assert false, "no read failed"
+    0
+
+# The firmware's status reaches the caller.
+[[test]]
+fn test_failed_read_reports_the_status() -> i32
+    reset()
+    g_limit = 3
+    g_fail_at = 1
+    match read_exactly(fake_read, 0, @g_dst[0] as u64, 8)
+        Ok(_) =>
+            assert false, "a failed read is not a read file"
+        Err(e) =>
+            match e
+                ReadError.Failed(st) =>
+                    assert st == READ_FAILED, "the status is kept"
+                ReadError.Short =>
+                    assert false, "the read failed, it did not end"
+    0
