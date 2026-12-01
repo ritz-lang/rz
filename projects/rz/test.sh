@@ -327,6 +327,85 @@ if inws build p 2>&1 </dev/null | grep -q '^ARGV:'; then
     echo "FAIL: build-native: delegated to ./rz0"; fails=$((fails+1))
 fi
 
+# --- -j bounds concurrent compiler processes (AGAST #5437) ------------------
+# A single-package build runs one compiler process per module; `-j N` is the
+# ceiling on how many run at once. It used to be parsed and then ignored, so
+# every module compiled one at a time. Count the compiler runs with a python3
+# shim that logs when each starts and ends; the sleep makes the overlap a
+# property of the pool rather than of how fast the host spawns.
+JW=$TMP/jobsws
+mkdir -p "$JW/projects/multi/src" "$JW/shim"
+printf '%s\n' '[workspace]' 'name = "jobsfixture"' 'version = "0.1.0"' \
+    'members = ["projects/*"]' >"$JW/rz.toml"
+printf '%s\n' '[package]' 'name = "multi"' 'version = "0.1.0"' \
+    'sources = ["src"]' '' '[[bin]]' 'name = "multi"' 'entry = "main::main"' \
+    'target = "x86_64-unknown-linux-gnu"' 'target_os = "linux"' \
+    'link_runtime = true' >"$JW/projects/multi/ritz.toml"
+python3 - "$JW/projects/multi/src" <<'PY'
+import pathlib, sys
+src = pathlib.Path(sys.argv[1])
+mods = range(1, 9)
+for i in mods:
+    (src / f"m{i}.ritz").write_text(f"pub fn f{i}() -> i32\n    {i}\n")
+imports = "\n".join(f"import src.m{i} {{ f{i} }}" for i in mods)
+calls = " + ".join(f"f{i}()" for i in mods)
+(src / "main.ritz").write_text(f"{imports}\n\nfn main() -> i32\n    {calls}\n")
+PY
+REALPY=$(command -v python3)
+cat >"$JW/shim/python3" <<EOF
+#!/bin/bash
+echo "START \$\$ \$(date +%s%N)" >> "$JW/concurrency.log"
+sleep 0.25
+"$REALPY" "\$@"
+rc=\$?
+echo "END \$\$ \$(date +%s%N)" >> "$JW/concurrency.log"
+exit \$rc
+EOF
+chmod +x "$JW/shim/python3"
+peaks() {
+    python3 - "$1" <<'PY'
+import sys
+events = []
+for line in open(sys.argv[1]):
+    parts = line.split()
+    if len(parts) == 3 and parts[0] in ("START", "END"):
+        events.append((int(parts[2]), 1 if parts[0] == "START" else -1))
+events.sort()
+peak = now = 0
+for _, delta in events:
+    now += delta
+    peak = max(peak, now)
+print(peak)
+PY
+}
+jrun() {
+    : >"$JW/concurrency.log"
+    ( cd "$JW" && PATH="$JW/shim:$PATH" timeout 120 "$BIN" build multi "$@" \
+        --compiler ritz0 ) >"$JW/build.out" 2>&1
+}
+jrun -j4; rc=$?; peak=$(peaks "$JW/concurrency.log")
+if [ $rc -ne 0 ]; then
+    echo "FAIL: build-jobs-parallel: exit $rc: $(tail -4 "$JW/build.out")"; fails=$((fails+1))
+elif [ "$peak" -ne 4 ]; then
+    echo "FAIL: build-jobs-parallel: peak $peak compiler processes for -j4, want 4"; fails=$((fails+1))
+else
+    echo "ok: build-jobs-parallel"
+fi
+jrun -j1; rc=$?; peak=$(peaks "$JW/concurrency.log")
+if [ $rc -ne 0 ]; then
+    echo "FAIL: build-jobs-serial: exit $rc: $(tail -4 "$JW/build.out")"; fails=$((fails+1))
+elif [ "$peak" -ne 1 ]; then
+    echo "FAIL: build-jobs-serial: peak $peak compiler processes for -j1, want 1"; fails=$((fails+1))
+else
+    echo "ok: build-jobs-serial"
+fi
+jrun -j0; rc=$?
+if [ $rc -eq 2 ] && grep -q -- '-j must be a positive integer' "$JW/build.out"; then
+    echo "ok: build-jobs-invalid"
+else
+    echo "FAIL: build-jobs-invalid: exit $rc, want 2 with the -j message: $(cat "$JW/build.out")"; fails=$((fails+1))
+fi
+
 # The alias: the old binary name still builds and runs for one release.
 ALIAS=$PWD/build/debug/rzrz
 if [ -x "$ALIAS" ] && "$ALIAS" --version >/dev/null 2>&1; then

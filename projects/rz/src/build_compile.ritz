@@ -1,24 +1,33 @@
 # build_compile.ritz - compile a package's modules to objects.
 #
 # Every module is emitted by the selected compiler, `clang -c`'d (or rllvm
-# for an unoptimized target), and every failure is reported, not just the
-# first (build_pipeline.compile_modules). No cache: every module compiles
-# every build.
+# for an unoptimized target), on up to `ctx.jobs` forked workers, and every
+# failure is reported, not just the first (build_pipeline.compile_modules).
+# Each worker writes to its own memfd and the parent replays the output in
+# module order, so a log is identical whatever order the workers finish in.
+# No cache: every module compiles every build.
 
 import lib.manifest_types { string_at }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd }
 import ritzlib.fs { path_basename, path_stem }
 import ritzlib.gvec { Vec, vec_new }
-import ritzlib.ptr { ptr_read }
+import ritzlib.io { eprints, prints }
 import ritzlib.option { Option }
+import ritzlib.process { ForkResult, fork, try_wait_pid }
+import ritzlib.ptr { ptr_read }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_from, string_new, string_with_cap }
 import ritzlib.strview { StrView, strview_empty }
+import ritzlib.sys { sys_exit }
+import ritzlib.time { sleep_ms }
 import src.build_ctx {
     BuildContext, error_is_setup, owned_at, report_compile_failures, report_object_failures,
     report_step_error
 }
 import src.build_hash { md5_hex }
+import src.build_proc { capture_open, capture_read }
 import src.build_prov { ensure_tool, obj_producer }
 import src.build_step {
     Artifacts, StepError, artifact_paths, emit_module, is_optimized, object_with, relay_warnings
@@ -92,38 +101,185 @@ fn compile_module(ctx: @BuildContext, src: StrView, scratch: StrView,
                 StepError.Object(message) => ModuleOutcome.ObjectFail(message)
                 other => ModuleOutcome.Fatal(other)
 
-# Emit and object-compile every module, reporting every failure (not just the
-# first), as build_pipeline.compile_modules does. `objects` is in module
-# order and non-empty only when nothing failed.
-pub fn compile_modules(ctx: @BuildContext, modules: @Vec<String>, scratch: StrView,
-                       obj_flags: @Vec<StrView>, compiler_args: @Vec<String>,
-                       env: Span<StrView>) -> CompileResult
+# A worker's exit status says what compiling its module produced; any
+# diagnostic was written to the worker's capture first.
+const OUTCOME_OBJECT: i32 = 0
+const OUTCOME_COMPILE: i32 = 10        # the capture is the compiler diagnostic
+const OUTCOME_OBJECT_FAIL: i32 = 11    # the capture is the object message
+const OUTCOME_FATAL_SETUP: i32 = 12    # the capture is a rendered step error
+const OUTCOME_FATAL: i32 = 13          # the capture is a rendered step error
+const OUTCOME_UNSTARTED: i32 = -1      # the parent never spawned a worker
+const OUTCOME_WORKER: i32 = 14         # the worker could not run to an outcome
+
+# A module compile running in a forked worker, and the memfd holding its
+# merged stdout and stderr until it is reaped.
+struct Worker
+    pid: i32
+    unit: i64
+    capture: Fd
+
+# Compile one module in a worker and exit with the OUTCOME_* that says what
+# happened, the diagnostic already written to the capture.
+fn worker_outcome(ctx: @BuildContext, src: StrView, scratch: StrView,
+                  obj_flags: @Vec<StrView>, compiler_args: @Vec<String>,
+                  rllvm: StrView, env: Span<StrView>) -> i32
+    match compile_module(ctx, src, scratch, obj_flags, compiler_args, rllvm, env)
+        Object(_) => OUTCOME_OBJECT
+        Compile(_, diagnostic) =>
+            prints(diagnostic.as_view())
+            OUTCOME_COMPILE
+        ObjectFail(message) =>
+            prints(message.as_view())
+            OUTCOME_OBJECT_FAIL
+        Fatal(e) =>
+            report_step_error(@e)
+            if error_is_setup(@e)
+                OUTCOME_FATAL_SETUP
+            else
+                OUTCOME_FATAL
+
+# The forked side of launch_worker: point this worker's stdout and stderr at
+# its capture, compile, and exit with the outcome. It never returns: a forked
+# child has no caller to hand a result to (S-ERR-3).
+fn run_child_worker(capture: @Fd, ctx: @BuildContext, src: StrView, scratch: StrView,
+                    obj_flags: @Vec<StrView>, compiler_args: @Vec<String>,
+                    rllvm: StrView, env: Span<StrView>)
+    match capture.dup_to(1)
+        Ok(_) => pass
+        Err(_) => sys_exit(OUTCOME_FATAL)
+    match capture.dup_to(2)
+        Ok(_) => pass
+        Err(_) => sys_exit(OUTCOME_FATAL)
+    let code: i32 = worker_outcome(ctx, src, scratch, obj_flags, compiler_args, rllvm, env)
+    sys_exit(code)
+
+# Fork a worker compiling module `unit`, its stdout and stderr on one capture.
+fn launch_worker(unit: i64, ctx: @BuildContext, src: StrView, scratch: StrView,
+                 obj_flags: @Vec<StrView>, compiler_args: @Vec<String>,
+                 rllvm: StrView, env: Span<StrView>) -> Result<Worker, Errno>
+    var capture: Fd = capture_open("rz-compile-capture")?
+    let side: ForkResult = match fork()
+        Ok(forked) => forked
+        Err(e) =>
+            capture.close()
+            return Err(e)
+    match side
+        Parent(pid) => Ok(Worker { pid: pid, unit: unit, capture: capture })
+        Child =>
+            run_child_worker(@capture, ctx, src, scratch, obj_flags,
+                             compiler_args, rllvm, env)
+            Err(Errno.Other(0))
+
+# Reap worker `i` if it has exited, recording its outcome; true when it did,
+# in which case the last worker moved into its place. A worker whose status
+# was lost is a failed unit, not one to wait for forever.
+fn reap_one(workers: @&Vec<Worker>, codes: @&Vec<i32>, captures: @&Vec<String>,
+            i: i64) -> bool
+    var worker: Worker = workers.get(i)
+    match try_wait_pid(worker.pid)
+        Ok(exited) =>
+            match exited
+                Some(result) =>
+                    var captured: String = string_new()
+                    capture_read(@worker.capture, @&captured)
+                    worker.capture.close()
+                    var code: i32 = result.exit_code
+                    if result.signaled != 0
+                        code = OUTCOME_WORKER
+                    codes.set(worker.unit, code)
+                    captures.set(worker.unit, captured)
+                    worker_remove(workers, i)
+                    true
+                None => false
+        Err(_) =>
+            codes.set(worker.unit, OUTCOME_WORKER)
+            worker.capture.close()
+            worker_remove(workers, i)
+            true
+
+# Remove worker `i`, keeping the last element in its place.
+fn worker_remove(workers: @&Vec<Worker>, i: i64)
+    let last_index: i64 = workers.len() - 1
+    let last: Worker = workers.pop()
+    if i != last_index
+        workers.set(i, last)
+
+# Classify every module's worker outcome in module order, replaying each
+# capture, and report the failures as build_pipeline.compile_modules does.
+# `objects` is in module order and non-empty only when nothing failed.
+fn collect_outcomes(compiler: StrView, modules: @Vec<String>, scratch: StrView,
+                    codes: @Vec<i32>, captures: @Vec<String>) -> CompileResult
     var objects: Vec<String> = vec_new<String>()
     var fail_names: Vec<String> = vec_new<String>()
     var fail_diags: Vec<String> = vec_new<String>()
     var obj_failures: Vec<String> = vec_new<String>()
+    var setup: bool = false
+    var worker_failed: bool = false
+    for i in 0..modules.len
+        let code: i32 = codes.get(i)
+        let captured: StrView = string_at(captures, i)
+        let src: StrView = string_at(modules, i)
+        if code == OUTCOME_OBJECT
+            eprints(captured)
+            objects.push(artifact_paths(scratch, src).obj)
+        else if code == OUTCOME_COMPILE
+            fail_names.push(string_from(path_basename(src)))
+            fail_diags.push(string_from(captured))
+        else if code == OUTCOME_OBJECT_FAIL
+            obj_failures.push(string_from(captured))
+        else
+            if code == OUTCOME_FATAL_SETUP
+                setup = true
+            if code == OUTCOME_WORKER
+                worker_failed = true
+            eprints(captured)
+    let compile_failed: bool = fail_names.len > 0 or obj_failures.len > 0 or worker_failed
+    report_compile_failures(compiler, @fail_names, @fail_diags)
+    report_object_failures(@obj_failures)
+    CompileResult { objects: objects, failed: compile_failed, setup: setup }
+
+# Emit and object-compile every module on at most `ctx.jobs` workers, then
+# classify the outcomes in module order, so the log does not depend on which
+# worker finished first.
+pub fn compile_modules(ctx: @BuildContext, modules: @Vec<String>, scratch: StrView,
+                       obj_flags: @Vec<StrView>, compiler_args: @Vec<String>,
+                       env: Span<StrView>) -> CompileResult
     let rllvm: String = match resolve_rllvm(ctx, obj_flags, env)
         Ok(path) => path
         Err(message) =>
             eprint("  ✗ no object producer: {message.as_view()}\n")
-            return CompileResult { objects: objects, failed: true, setup: true }
-    var setup: bool = false
-    for i in 0..modules.len
-        let src: StrView = string_at(modules, i)
-        match compile_module(ctx, src, scratch, obj_flags, compiler_args,
-                             rllvm.as_view(), env)
-            Object(path) =>
-                objects.push(path)
-            Compile(name, diagnostic) =>
-                fail_names.push(name)
-                fail_diags.push(diagnostic)
-            ObjectFail(message) =>
-                obj_failures.push(message)
-            Fatal(e) =>
-                if error_is_setup(@e)
-                    setup = true
-                report_step_error(@e)
-    let compile_failed: bool = fail_names.len > 0 or obj_failures.len > 0
-    report_compile_failures(ctx.compiler_name, @fail_names, @fail_diags)
-    report_object_failures(@obj_failures)
-    CompileResult { objects: objects, failed: compile_failed, setup: setup }
+            return CompileResult {
+                objects: vec_new<String>(), failed: true, setup: true }
+    let n: i64 = modules.len
+    let jobs: i64 = if ctx.jobs < 1 then 1 else ctx.jobs
+    var codes: Vec<i32> = vec_new<i32>()
+    var captures: Vec<String> = vec_new<String>()
+    for i in 0..n
+        codes.push(OUTCOME_UNSTARTED)
+        captures.push(string_new())
+    var workers: Vec<Worker> = vec_new<Worker>()
+
+    var next: i64 = 0
+    while next < n or workers.len() > 0
+        while workers.len() < jobs and next < n
+            let src: StrView = string_at(modules, next)
+            match launch_worker(next, ctx, src, scratch, obj_flags,
+                                compiler_args, rllvm.as_view(), env)
+                Ok(worker) => workers.push(worker)
+                Err(_) =>
+                    eprint("  ✗ could not start a compile worker\n")
+                    codes.set(next, OUTCOME_WORKER)
+            next += 1
+        if workers.len() == 0
+            break
+        var reaped: bool = false
+        var i: i64 = 0
+        while i < workers.len()
+            if reap_one(@&workers, @&codes, @&captures, i)
+                reaped = true
+            else
+                i += 1
+        if not reaped
+            sleep_ms(2)
+
+    collect_outcomes(ctx.compiler_name, modules, scratch, @codes, @captures)

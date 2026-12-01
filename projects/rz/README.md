@@ -272,11 +272,14 @@ package only after its workspace dependencies finish. Each package's output
 is captured and released in project order, so `-j1` and `-jN` print the same
 lines. Each package's build is `src/build_one.ritz`
 (`build_one(BuildRequest) -> i32`), the native pipeline of #5105. #5109
-flipped the dispatcher's route to this binary.
+flipped the dispatcher's route to this binary. One package's build compiles
+its modules on the same `-j` ceiling (`src/build_compile.ritz`), with each
+worker's output replayed in module order; under `--all` a package worker
+compiles one module at a time, so the sweep's `-j` stays the ceiling.
 
 | native rz                          | runs                                                 |
 |------------------------------------|------------------------------------------------------|
-| `build <p> [--release]`            | the native pipeline (`src/build_one.ritz`)           |
+| `build <p> [-j N] [--release]`     | the native pipeline (`src/build_one.ritz`)           |
 | `build --all [-j N]`               | the native scheduler; each package through `build_one` |
 | `test <p>` / `test --all`          | native: discovery, per-file runs, Σ, known-failures; builds through `projects/ritz/build.py` (the R7 seam) |
 | `run <p> [--release] [-- ARGS]`    | the native pipeline, then exec the program it built  |

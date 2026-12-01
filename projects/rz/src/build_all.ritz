@@ -9,25 +9,23 @@
 # and printer are src.schedule.
 
 import ritzlib.errno { Errno }
-import ritzlib.fd { Fd, SEEK_SET, fd_adopt, memfd_create }
+import ritzlib.fd { Fd, fd_adopt }
 import ritzlib.fs { path_join, read_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.io { eprints, prints }
 import ritzlib.option { Option }
 import ritzlib.process { ForkResult, Reaped, fork, try_wait_any }
 import ritzlib.result { Result }
-import ritzlib.span { span_from_ptr }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.sys { sys_exit }
 import ritzlib.time { now_unix_ms, sleep_ms }
 import src.build_one { BuildRequest, Compiler, build_one, compiler_from_text, compiler_text }
+import src.build_proc { capture_open, capture_read }
 import src.graph { WorkspaceGraph, build_graph }
 import src.jobs { cpu_count, resolve_jobs }
 import src.schedule { Edge, Printer, Scheduler, printer_new, scheduler_new }
 import src.workspace { discover_projects }
-
-const MFD_CLOEXEC: i32 = 1
 
 # One package's captured output: where it starts and how long it is in the
 # sweep's stdout or stderr buffer.
@@ -69,39 +67,23 @@ impl Captures
         let err_c: Capture = self.err_at.get(unit)
         self.err_at.set(unit, Capture { start: err_c.start, len: self.err.len() - err_c.start })
 
-# A memfd to capture one worker's output; invalid (-1) when it could not be
-# made, which makes the worker launch fail rather than interleave output.
-fn capture_open() -> Fd
-    match memfd_create("rz-build-capture", MFD_CLOEXEC)
+# A worker's capture fd; invalid (-1) when the kernel refused the memfd,
+# which makes the worker fail to start rather than interleave output.
+fn worker_capture() -> Fd
+    match capture_open("rz-build-capture")
         Ok(fd) => fd
         Err(_) => fd_adopt(-1)
-
-# Append everything `fd` holds to `into`, from the start.
-fn capture_read(fd: @Fd, into: @&String)
-    if not fd.valid()
-        return
-    match fd.seek(0, SEEK_SET)
-        Ok(_) => pass
-        Err(_) => return
-    var buf: [4096]u8
-    loop
-        match fd.read(span_from_ptr<u8>(@buf[0], 4096))
-            Ok(n) =>
-                if n <= 0
-                    break
-                into.push_span(span_from_ptr<u8>(@buf[0], n))
-            Err(_) => break
 
 # Fork a worker that builds `unit`. stdout and stderr are the capture fds; in
 # merged mode they are the same memfd, as rz0's parallel unit merges them.
 fn launch(unit: i64, project_dir: StrView, release: bool, compiler: Compiler,
           merged: bool) -> Result<Slot, Errno>
-    var out: Fd = capture_open()
+    var out: Fd = worker_capture()
     if not out.valid()
         return Err(Errno.NoMem)
     var err: Fd = fd_adopt(-1)
     if not merged
-        err = capture_open()
+        err = worker_capture()
         if not err.valid()
             out.close()
             return Err(Errno.NoMem)
@@ -115,8 +97,12 @@ fn launch(unit: i64, project_dir: StrView, release: bool, compiler: Compiler,
                         out.dup_to(2)
                     else
                         err.dup_to(2)
+                    # One module compiler at a time per worker: the sweep's
+                    # -j is the ceiling on concurrent compiler processes, so
+                    # a per-package pool would multiply it.
                     let code: i32 = build_one(BuildRequest {
-                        project_dir: project_dir, release: release, compiler: compiler })
+                        project_dir: project_dir, release: release, compiler: compiler,
+                        jobs: 1 })
                     sys_exit(code)
                     return Err(Errno.Other(0))
                 Parent(child) => pid = child
