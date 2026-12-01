@@ -45,10 +45,11 @@
 # A package with no tests at all is run --build-only instead, which the
 # matrix decides from the package's files, not from the run.
 #
-# A failed run also prints a ready-to-file AGAST task tagged with the
-# package's epic (report_builder_failure.py, AGAST #5194). The matrix is a
-# post-merge, non-gating job, so that printed task is how a failure in the
-# skeleton packages is tracked.
+# A failed run also files an AGAST task tagged with the package's epic
+# (report_builder_failure.py --file, AGAST #5194/#5235). The matrix is a
+# post-merge, non-gating job, so that task is how a failure in the skeleton
+# packages is tracked; AGAST_TOKEN is the job's secret, and without it the
+# report is printed instead.
 #
 # Exit: 0 built (and, unless --build-only, tested, at least one test
 # passed); 1 the container's own failure, a missing summary.json, or zero
@@ -100,12 +101,13 @@ docker run --rm --network=none --security-opt seccomp=unconfined \
 
 summary="$out/summary.json"
 
-# AGAST #5194: a failed package run is non-blocking and prints a
-# ready-to-file AGAST task tagged with its epic. Reporting must never change
-# the run's verdict, so its own failure is swallowed. The captured run log
-# names the first failing test for the task's dedup key.
+# AGAST #5194/#5235: a failed package run is non-blocking and is filed as an
+# AGAST task tagged with its epic (--file; without AGAST_TOKEN in the job's
+# env, the reporter prints it and says so). Reporting must never change the
+# run's verdict, so its own failure is swallowed. The captured run log names
+# the first failing test for the task's dedup key.
 report_failure() {
-    python3 "$(dirname "$0")/report_builder_failure.py" \
+    python3 "$(dirname "$0")/report_builder_failure.py" --file \
         "$summary" "$pkg" "${1:-0}" "$run_log" || true
 }
 

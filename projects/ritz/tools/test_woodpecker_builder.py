@@ -150,12 +150,12 @@ def test_every_package_runs_after_another_fails_but_the_wait_gates():
 # --- the cluster's rules ----------------------------------------------------
 
 @pytest.mark.unit
-def test_no_privilege_services_or_secrets_and_no_volume_but_the_cas():
+def test_no_privilege_services_or_secrets_but_the_failure_reporter_token():
     # The YAML, not its header comment (which names what it leaves out).
     text = "\n".join(ln for ln in PIPELINE.read_text().splitlines()
                      if not ln.lstrip().startswith("#"))
-    for word in ("privileged", "hostPath", "docker.sock", "from_secret",
-                 "secrets", "network_mode", "entrypoint", "services", "detach"):
+    for word in ("privileged", "hostPath", "docker.sock",
+                 "network_mode", "entrypoint", "services", "detach"):
         assert word not in text, word
     spec = _pipeline()
     assert not spec.get("services")
@@ -164,6 +164,12 @@ def test_no_privilege_services_or_secrets_and_no_volume_but_the_cas():
     for s in _steps():
         assert set(s) <= {"name", "image", "commands", "when", "backend_options",
                           "volumes", "environment"}, s
+    # AGAST #5235: the one secret is the failure reporter's AGAST_TOKEN, on
+    # the package steps alone; the image wait has no business with it.
+    assert text.count("from_secret") == len(_package_steps())
+    for s in _package_steps():
+        assert s["environment"]["AGAST_TOKEN"] == {"from_secret": "AGAST_TOKEN"}, s
+    assert "from_secret" not in json.dumps(_steps()[0])
 
 
 @pytest.mark.unit
@@ -172,10 +178,14 @@ def test_package_steps_keep_the_cas_on_adeles_pvc():
     (woodpecker-steps, local-path, 2Gi; adele, 2026-11-27) at /cache and names
     it in RZ_BUILDER_CACHE, so the entrypoint keeps its CAS between runs. A
     PVC by name, never a hostPath (baseline Pod Security). Only the package
-    steps: the image wait has nothing to cache."""
+    steps: the image wait has nothing to cache. AGAST #5235 adds the
+    reporter's AGAST_TOKEN secret to the same environment."""
     for s in _package_steps():
         assert s["volumes"] == ["rz-builder-cas:/cache"], s["name"]
-        assert s["environment"] == {"RZ_BUILDER_CACHE": "/cache"}, s["name"]
+        assert s["environment"] == {
+            "RZ_BUILDER_CACHE": "/cache",
+            "AGAST_TOKEN": {"from_secret": "AGAST_TOKEN"},
+        }, s["name"]
 
 
 @pytest.mark.unit
@@ -261,6 +271,9 @@ def _step(tmp_path: Path, *args: str, summary: dict | None, exit_code: int = 0,
     (ws / pkg / "ritz.toml").write_text("[package]\nname = \"x\"\n")
     (ws / ".github" / "scripts").mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, PATH=f"{stub}:{os.environ['PATH']}", STUB_DIR=str(tmp_path))
+    # The step files failures with --file; never let a developer's own token
+    # reach the live API from a test (AGAST #5235).
+    env.pop("AGAST_TOKEN", None)
     r = subprocess.run(["bash", str(STEP_SCRIPT), *args], cwd=ws, env=env,
                        capture_output=True, text=True, timeout=30, check=False)
     return r, (tmp_path / "calls").read_text().splitlines(), ws

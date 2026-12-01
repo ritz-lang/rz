@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -57,8 +58,16 @@ def _run(tmp_path: Path, pkg: Path, *, exit_code: int = 0, summary: dict | None 
     stub.mkdir(exist_ok=True)
     (stub / "docker").write_text(DOCKER_STUB)
     (stub / "docker").chmod(0o755)
+    # A python3 that records its argv and delegates, so a test can see the
+    # failure reporter called with --file (AGAST #5235).
+    (stub / "python3").write_text(
+        "#!/usr/bin/env bash\n"
+        'echo "$*" >> "$PY_CALLS"\n'
+        f'exec "{sys.executable}" "$@"\n')
+    (stub / "python3").chmod(0o755)
     (tmp_path / "exit").write_text(str(exit_code))
     (tmp_path / "calls").write_text("")
+    (tmp_path / "py_calls").write_text("")
     if summary is not None:
         (tmp_path / "summary.json").write_text(json.dumps(summary))
     out = tmp_path / "out"
@@ -70,6 +79,10 @@ def _run(tmp_path: Path, pkg: Path, *, exit_code: int = 0, summary: dict | None 
     env = dict(os.environ)
     env["PATH"] = f"{stub}:{env['PATH']}"
     env["STUB_DIR"] = str(tmp_path)
+    env["PY_CALLS"] = str(tmp_path / "py_calls")
+    # The script files failures with --file; never let a developer's own token
+    # reach the live API from a test.
+    env.pop("AGAST_TOKEN", None)
     r = subprocess.run(
         ["bash", str(SCRIPT), *flags, IMAGE, str(pkg), str(out)],
         cwd=cwd, env=env, capture_output=True, text=True, timeout=30)
@@ -201,3 +214,24 @@ def test_a_passing_test_sh_counts_as_tests_run(tmp_path):
     r, calls, out = _run(tmp_path, Path("projects/rllvm"), summary=summary)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "test.sh passed" in r.stdout, r.stdout
+
+
+@pytest.mark.integration
+def test_a_failed_run_files_the_agast_task(tmp_path):
+    """AGAST #5235: the reporter is called with --file, so CI files the task
+    instead of printing it (without AGAST_TOKEN it still exits 0)."""
+    r, calls, out = _run(tmp_path, Path("projects/z8"), exit_code=1,
+                         summary=_summary(False, 0))
+    assert r.returncode == 1, r.stdout + r.stderr
+    py = (tmp_path / "py_calls").read_text().splitlines()
+    report = [line for line in py if "report_builder_failure.py" in line]
+    assert report, py
+    assert "--file" in report[0], report
+
+
+@pytest.mark.integration
+def test_a_passing_run_never_calls_the_failure_reporter(tmp_path):
+    r, calls, out = _run(tmp_path, Path("projects/z8"), summary=_summary(True, 1))
+    assert r.returncode == 0, r.stdout + r.stderr
+    py = (tmp_path / "py_calls").read_text().splitlines()
+    assert not any("report_builder_failure.py" in line for line in py), py

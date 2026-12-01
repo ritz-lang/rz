@@ -1,27 +1,31 @@
 #!/usr/bin/env python3
-"""Print a ready-to-file AGAST task for a failed builder-matrix run (AGAST #5194).
+"""File a failed builder-matrix run as an AGAST task (AGAST #5194, #5235).
 
-    report_builder_failure.py <summary.json> <package-path> [<exit-code> [<run-log>]]
+    report_builder_failure.py <summary.json> <package-path>
+                             [<exit-code> [<run-log>]] [--file]
 
 deckard, rythoz and z8 are built and tested by the builder matrix after each
-merge, non-blocking (main.yml's builder-matrix job is continue-on-error): a
-broken skeleton package must not gate a merge or turn main red while its
-epic is filling it in. Instead a failure prints this summary, tagged with
-the package's epic (builder_matrix.MATRIX_EPICS).
+merge, non-blocking: a broken skeleton package must not gate a merge or turn
+main red while its epic is filling it in. Instead a failure is filed as an
+AGAST task tagged with the package's epic (builder_matrix.MATRIX_EPICS).
 
-The dedup key is the package plus its first failing test, so a filing step
-updates one task per (package, failure) instead of filing a duplicate on
-every push. Filing needs an AGAST token CI does not have yet, so this prints
-the task (title, labels, body) and says it was not filed; the token is a
-follow-up card. It exits 0 on any input: the failing run is the step's
+The dedup key is the package plus its first failing test, so filing updates
+one task per (package, failure) instead of filing a duplicate on every push.
+With --file this searches the AGAST REST API for the key and PATCHes the task
+that carries it, or POSTs a new one under project 1 and the package's epic.
+It needs AGAST_TOKEN (a CI secret, never in the repo); without one it prints
+the task and says so. It exits 0 on any input: the failing run is the step's
 verdict, and a reporting failure must not hide it.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -104,6 +108,7 @@ def report(summary: dict, package_path: str, log_path=None) -> dict:
         "title": f"builder matrix: {pkg}: {failure}",
         "labels": labels,
         "dedup": dedup,
+        "epic": epic,
         "body": body,
     }
 
@@ -111,6 +116,11 @@ def report(summary: dict, package_path: str, log_path=None) -> dict:
 def report_text(summary: dict, package_path: str, log_path=None) -> str:
     """The printed, ready-to-file summary of report()."""
     task = report(summary, package_path, log_path)
+    return task_text(task)
+
+
+def task_text(task: dict) -> str:
+    """The printed summary of a task from report()."""
     return "\n".join([
         f"Title: {task['title']}",
         f"Labels: {', '.join(task['labels'])}",
@@ -121,14 +131,99 @@ def report_text(summary: dict, package_path: str, log_path=None) -> str:
     ])
 
 
+#: The AGAST REST API's tasks endpoint, and the project a filed task lives
+#: under (AGAST #5235; the briefing's `project:1`).
+AGAST_API_URL = "https://stage.agast.lab.amazingland.live"
+AGAST_PROJECT_ID = 1
+AGAST_TIMEOUT = 20
+
+
+def task_payload(task: dict) -> dict:
+    """The REST body that files a report()'s task: project 1, under the
+    package's epic when builder_matrix.MATRIX_EPICS names one."""
+    payload = {
+        "title": task["title"],
+        "description": task["body"],
+        "project": AGAST_PROJECT_ID,
+    }
+    if task.get("epic") is not None:
+        payload["parent_task"] = task["epic"]
+    return payload
+
+
+def _request(method: str, url: str, token: str, payload=None):
+    """One JSON call to the AGAST API with a Bearer token. Returns
+    (status, parsed body); raises on a transport or HTTP error."""
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method=method, headers={
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    })
+    with urllib.request.urlopen(req, timeout=AGAST_TIMEOUT) as r:
+        body = r.read()
+        return r.status, (json.loads(body) if body else None)
+
+
+def _find_filed(results, dedup: str):
+    """The task in a search response whose description carries
+    `Dedup: <dedup>`, or None. The API's `query` is a substring search over
+    title and description, so this confirms the key rather than trusting a
+    hit."""
+    marker = f"Dedup: {dedup}"
+    for task in results or []:
+        if marker in (task.get("description") or ""):
+            return task
+    return None
+
+
+def file_task(task: dict, *, token: str | None = None, base_url: str | None = None,
+              http=None) -> dict:
+    """File `task` (from report()) with the AGAST API, or update the task
+    whose dedup key it carries.
+
+    Returns `{"action": "created"|"updated", "id": n}`, `{"action":
+    "printed"}` when no token is set, or `{"action": "error", "reason": ...}`.
+    Never raises: a reporting failure must not change the run's verdict.
+    """
+    if not token:
+        return {"action": "printed", "reason": "AGAST_TOKEN is not set"}
+    http = http or _request
+    base = base_url or os.environ.get("AGAST_API_URL") or AGAST_API_URL
+    tasks_url = base.rstrip("/") + "/api/tasks/"
+    try:
+        search = tasks_url + "?" + urllib.parse.urlencode({"query": task["dedup"]})
+        status, found = http("GET", search, token)
+        if status >= 400:
+            raise RuntimeError(f"search returned HTTP {status}")
+        existing = _find_filed((found or {}).get("results"), task["dedup"])
+        if existing is not None:
+            target = f"{tasks_url}{existing['id']}/"
+            payload = task_payload(task)
+            if existing.get("completed"):
+                payload["completed"] = False
+            status, _ = http("PATCH", target, token, payload)
+            if status >= 400:
+                raise RuntimeError(f"update returned HTTP {status}")
+            return {"action": "updated", "id": existing["id"]}
+        status, created = http("POST", tasks_url, token, task_payload(task))
+        if status >= 400:
+            raise RuntimeError(f"create returned HTTP {status}")
+        return {"action": "created", "id": (created or {}).get("id")}
+    except Exception as e:  # noqa: BLE001 - the failing run is the verdict
+        return {"action": "error", "reason": str(e)}
+
+
 def main(argv: list[str]) -> int:
-    if len(argv) not in (3, 4, 5):
+    file_mode = "--file" in argv[1:]
+    args = [a for a in argv[1:] if a != "--file"]
+    if len(args) not in (2, 3, 4):
         print("usage: report_builder_failure.py <summary.json> <package-path> "
-              "[<exit-code> [<run-log>]]", file=sys.stderr)
+              "[<exit-code> [<run-log>]] [--file]", file=sys.stderr)
         return 2
-    summary_path, package_path = argv[1], argv[2]
-    rc = int(argv[3]) if len(argv) >= 4 and argv[3].lstrip("-").isdigit() else 0
-    log_path = argv[4] if len(argv) == 5 else None
+    summary_path, package_path = args[0], args[1]
+    rc = int(args[2]) if len(args) >= 3 and args[2].lstrip("-").isdigit() else 0
+    log_path = args[3] if len(args) == 4 else None
     try:
         summary = json.loads(Path(summary_path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
@@ -137,9 +232,19 @@ def main(argv: list[str]) -> int:
         summary = {"package": None, "ok": False,
                    "build": {"exit": rc},
                    "test": {"skipped": True, "reason": "no summary"}}
-    print(report_text(summary, package_path, log_path))
-    print("note: AGAST_TOKEN is not set in CI, so this was printed, not filed "
-          "(the token is a follow-up card).")
+    task = report(summary, package_path, log_path)
+    print(task_text(task))
+    if not file_mode:
+        print("note: --file was not given, so this was printed, not filed.")
+        return 0
+    result = file_task(task, token=os.environ.get("AGAST_TOKEN"))
+    if result["action"] == "printed":
+        print("note: AGAST_TOKEN is not set, so this was printed, not filed.")
+    elif result["action"] == "error":
+        print(f"note: filing failed ({result['reason']}); printed, not filed.")
+    else:
+        print(f"filed: {result['action']} AGAST task {result['id']}: "
+              f"{task['title']}")
     return 0
 
 
