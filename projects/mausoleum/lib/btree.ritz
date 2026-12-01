@@ -60,6 +60,10 @@ const BTREE_NODE_HEADER_SIZE: i32 = 16
 const BTREE_SLOT_SIZE: i32 = 4
 const BTREE_MAX_KEY_SIZE: i32 = 1024
 
+# A page can address this many slots. The directory sits in the data area,
+# so a count from the file past this does not select a slot.
+const BTREE_MAX_KEYS: i32 = (PAGE_DATA_SIZE as i32 - BTREE_NODE_HEADER_SIZE) / BTREE_SLOT_SIZE
+
 # Bytes a node's entries and slots can use: PAGE_DATA_SIZE (4032) less the
 # node header.
 const BTREE_NODE_CAPACITY: i32 = 4016
@@ -116,6 +120,37 @@ fn get_node_header(page: *Page) -> *BTreeNodeHeader
 fn get_slot_ptr(page: *Page, idx: i32) -> *u8
     let base: *u8 = page_data(page) + BTREE_NODE_HEADER_SIZE
     return base + (idx * BTREE_SLOT_SIZE)
+
+# True when the node's key count addresses slots that fit in the page.
+fn key_count_ok(page: *Page) -> bool
+    let n: i32 = get_node_header(page).num_keys
+    n >= 0 and n <= BTREE_MAX_KEYS
+
+# True when the leaf entry `length` bytes at `offset` lies in `node` and
+# its key and value lie in that entry.
+fn leaf_entry_fits(node: [u8], offset: i32, length: i32) -> bool
+    if offset < BTREE_NODE_HEADER_SIZE or length < 4
+        return false
+    let off: i64 = offset as i64
+    let span: i64 = length as i64
+    if span > node.len or off > node.len - span
+        return false
+    let key_len: i64 = (node[off] as i64) | ((node[off + 1] as i64) << 8)
+    let val_len: i64 = (node[off + 2] as i64) | ((node[off + 3] as i64) << 8)
+    let body: i64 = 4 + key_len + val_len
+    body <= span
+
+# True when the internal entry `length` bytes at `offset` lies in `node`
+# and its key lies in that entry.
+fn internal_entry_fits(node: [u8], offset: i32, length: i32) -> bool
+    if offset < BTREE_NODE_HEADER_SIZE or length < 10
+        return false
+    let off: i64 = offset as i64
+    let span: i64 = length as i64
+    if span > node.len or off > node.len - span
+        return false
+    let key_len: i64 = (node[off] as i64) | ((node[off + 1] as i64) << 8)
+    10 + key_len <= span
 
 # Read slot (offset, length)
 fn read_slot(page: *Page, idx: i32, offset: *i32, length: *i32)
@@ -208,6 +243,11 @@ fn find_key_position(page: *Page, key: [u8], found: *i32) -> i32
     let header: *BTreeNodeHeader = get_node_header(page)
     *found = 0
 
+    # -1: the page's count or a slot does not fit. Callers refuse the page.
+    if not key_count_ok(page)
+        *found = -1
+        return 0
+
     if header.num_keys == 0
         return 0
 
@@ -219,6 +259,9 @@ fn find_key_position(page: *Page, key: [u8], found: *i32) -> i32
         var offset: i32 = 0
         var length: i32 = 0
         read_slot(page, mid, @offset, @length)
+        if not leaf_entry_fits(node_bytes(page), offset, length)
+            *found = -1
+            return 0
 
         let cmp: Ordering = key.cmp(@leaf_key(node_bytes(page), offset))
 
@@ -236,6 +279,10 @@ fn find_key_position(page: *Page, key: [u8], found: *i32) -> i32
 fn find_child_position(page: *Page, key: [u8]) -> i32
     let header: *BTreeNodeHeader = get_node_header(page)
 
+    # -1: the page's count or a slot does not fit.
+    if not key_count_ok(page)
+        return -1
+
     if header.num_keys == 0
         return 0
 
@@ -247,6 +294,8 @@ fn find_child_position(page: *Page, key: [u8]) -> i32
         var offset: i32 = 0
         var length: i32 = 0
         read_slot(page, mid, @offset, @length)
+        if not internal_entry_fits(node_bytes(page), offset, length)
+            return -1
 
         let cmp: Ordering = key.cmp(@internal_key(node_bytes(page), offset))
 
@@ -262,6 +311,9 @@ fn find_child_position(page: *Page, key: [u8]) -> i32
 # Get child page ID at position in internal node
 fn get_child_at(page: *Page, pos: i32) -> i64
     let header: *BTreeNodeHeader = get_node_header(page)
+
+    if pos < 0 or not key_count_ok(page) or pos > header.num_keys
+        return INVALID_PAGE_ID
 
     if pos == 0
         return header.next_leaf  # first_child
@@ -386,6 +438,9 @@ pub fn btree_get(tree: *BTree, key: [u8], value: [u8], value_len: *i32) -> i32
         let page: *Page = option_unwrap_or<*Page>(@page_opt, null)
 
         let pos: i32 = find_child_position(page, key)
+        if pos < 0
+            buffer_pool_unpin(tree.pool, page_id, 0)
+            return ERR_CORRUPT
         let child_id: i64 = get_child_at(page, pos)
 
         buffer_pool_unpin(tree.pool, page_id, 0)
@@ -400,6 +455,10 @@ pub fn btree_get(tree: *BTree, key: [u8], value: [u8], value_len: *i32) -> i32
 
     var found: i32 = 0
     let pos: i32 = find_key_position(leaf, key, @found)
+
+    if found < 0
+        buffer_pool_unpin(tree.pool, page_id, 0)
+        return ERR_CORRUPT
 
     if found == 0
         buffer_pool_unpin(tree.pool, page_id, 0)
@@ -462,6 +521,8 @@ fn leaf_insert_entry(page: *Page, key: [u8], val: [u8]) -> i32
     let val_len: i32 = val.len as i32
     var found: i32 = 0
     let pos: i32 = find_key_position(page, key, @found)
+    if found < 0
+        return -1
     let entry_size: i32 = leaf_entry_size(key_len, val_len)
 
     # Handle update case
@@ -583,6 +644,9 @@ fn leaf_put(tree: *BTree, page: *Page, page_id: i64, key: [u8], val: [u8], sep_k
     let header: *BTreeNodeHeader = get_node_header(page)
     var found: i32 = 0
     let pos: i32 = find_key_position(page, key, @found)
+    if found < 0
+        buffer_pool_unpin(tree.pool, page_id, 0)
+        return ERR_CORRUPT
     let entry_size: i32 = leaf_entry_size(key.len as i32, val.len as i32)
     *new_child_id = INVALID_PAGE_ID
 
@@ -702,6 +766,9 @@ fn leaf_put(tree: *BTree, page: *Page, page_id: i64, key: [u8], val: [u8], sep_k
 fn internal_put(tree: *BTree, page: *Page, page_id: i64, key: [u8], child_id: i64, sep_key: [u8], sep_key_len: *i32, new_child_id: *i64) -> i32
     let header: *BTreeNodeHeader = get_node_header(page)
     let pos: i32 = find_child_position(page, key)
+    if pos < 0
+        buffer_pool_unpin(tree.pool, page_id, 0)
+        return ERR_CORRUPT
     let entry_size: i32 = internal_entry_size(key.len as i32)
     *new_child_id = INVALID_PAGE_ID
 
@@ -824,6 +891,9 @@ fn btree_insert_recursive(tree: *BTree, page_id: i64, level: i32, key: [u8], val
     else
         # Internal node - find child and recurse
         let pos: i32 = find_child_position(page, key)
+        if pos < 0
+            buffer_pool_unpin(tree.pool, page_id, 0)
+            return ERR_CORRUPT
         let child_id: i64 = get_child_at(page, pos)
 
         buffer_pool_unpin(tree.pool, page_id, 0)
@@ -938,6 +1008,9 @@ pub fn btree_delete(tree: *BTree, key: [u8]) -> i32
         let page: *Page = option_unwrap_or<*Page>(@page_opt, null)
 
         let pos: i32 = find_child_position(page, key)
+        if pos < 0
+            buffer_pool_unpin(tree.pool, page_id, 0)
+            return ERR_CORRUPT
         let child_id: i64 = get_child_at(page, pos)
 
         buffer_pool_unpin(tree.pool, page_id, 0)
@@ -954,6 +1027,10 @@ pub fn btree_delete(tree: *BTree, key: [u8]) -> i32
 
     var found: i32 = 0
     let pos: i32 = find_key_position(page, key, @found)
+
+    if found < 0
+        buffer_pool_unpin(tree.pool, page_id, 0)
+        return ERR_CORRUPT
 
     if found == 0
         buffer_pool_unpin(tree.pool, page_id, 0)
@@ -998,6 +1075,9 @@ pub fn btree_scan(tree: *BTree, start_key: [u8], end_key: [u8]) -> Option<BTreeI
         var pos: i32 = 0
         if start_key.len > 0
             pos = find_child_position(page, start_key)
+            if pos < 0
+                buffer_pool_unpin(tree.pool, page_id, 0)
+                return None
 
         let child_id: i64 = get_child_at(page, pos)
 
@@ -1015,6 +1095,9 @@ pub fn btree_scan(tree: *BTree, start_key: [u8], end_key: [u8]) -> Option<BTreeI
     var slot_idx: i32 = 0
     if start_key.len > 0
         slot_idx = find_key_position(leaf, start_key, @found)
+        if found < 0
+            buffer_pool_unpin(tree.pool, page_id, 0)
+            return None
 
     buffer_pool_unpin(tree.pool, page_id, 0)
 

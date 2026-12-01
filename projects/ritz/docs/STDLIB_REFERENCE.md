@@ -2090,8 +2090,8 @@ Slicing (no allocation):
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `s.slice(start, end)` | `fn(start: i64, end: i64) -> StrView` | Bytes `[start, end)`, bounds clamped to `[0, len]`; empty if `start >= end` |
-| `s.take(n)` | `fn(n: i64) -> StrView` | First `n` bytes (all if `n >= len`) |
-| `s.skip(n)` | `fn(n: i64) -> StrView` | Everything after the first `n` bytes |
+| `s.take(n)` | `fn(n: i64) -> StrView` | First `n` bytes (all if `n >= len`, none if `n <= 0`) |
+| `s.skip(n)` | `fn(n: i64) -> StrView` | Everything after the first `n` bytes (nothing if `n >= len`, everything if `n <= 0`) |
 | `s.trim_start()` | `fn() -> StrView` | Drop leading space, `\t`, `\n`, `\r` |
 | `s.trim_end()` | `fn() -> StrView` | Drop trailing whitespace |
 | `s.trim()` | `fn() -> StrView` | Both ends |
@@ -2512,7 +2512,7 @@ struct Buffer
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `b.peek()` | `fn() -> u8` | Peek current byte (0 at end) |
-| `b.peek_at(offset)` | `fn(offset: i64) -> u8` | Peek at offset (0 out of range) |
+| `b.peek_at(offset)` | `fn(offset: i64) -> u8` | Byte at the cursor plus `offset`, or `0` when that byte is outside the buffer |
 | `b.peek_view(n)` | `fn(n: i64) -> StrView` | Up to `n` bytes, as a slice |
 
 **Consume (Advance)**:
@@ -2520,8 +2520,8 @@ struct Buffer
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `b.advance()` | `fn() -> u8` | Read and advance |
-| `b.advance_n(n)` | `fn(n: i64) -> i64` | Advance n bytes (clamped) |
-| `b.skip(n)` | `fn(n: i64)` | Skip n bytes (clamped) |
+| `b.advance_n(n)` | `fn(n: i64) -> i64` | Advance by up to `n` bytes; `0` when `n <= 0`. Returns how many the cursor moved |
+| `b.skip(n)` | `fn(n: i64)` | Move the cursor `n` bytes on, stopping at the end; a count `<= 0` leaves it |
 
 **Pattern Matching**:
 
