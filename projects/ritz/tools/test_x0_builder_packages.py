@@ -9,6 +9,8 @@ prints a ready-to-file AGAST summary tagged with the package's epic.
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
 import subprocess
 import sys
 import tomllib
@@ -187,3 +189,140 @@ def test_the_first_failing_test_comes_from_the_captured_run_log():
            "test/test_z8_parser.ritz (1 failed) | 2 file(s) passed, 9 tests passed\n")
     assert reporter.first_failed_in_log(log) == "test/test_z8_lexer.ritz"
     assert reporter.first_failed_in_log("no summary line here") is None
+
+
+# --- AGAST #5235: filing the report -----------------------------------------
+#
+# Filing is one HTTP exchange against the AGAST REST API: search by dedup key,
+# PATCH the task that carries it or POST a new one under project 1 and the
+# package's epic. These stub the client; nothing here touches the live API.
+
+def _file_summary(package="z8", first="test/test_z8_lexer.ritz"):
+    return {"package": package, "ok": False, "build": {"exit": 0},
+            "test": {"passed": 3, "failed": 1, "first_failed": first}}
+
+
+def _stub_http(*responses):
+    """A stub HTTP client: records each call and returns these
+    (status, body) pairs in order."""
+    calls = []
+    queue = list(responses)
+
+    def http(method, url, token, payload=None):
+        calls.append({"method": method, "url": url, "token": token,
+                      "payload": payload})
+        return queue.pop(0)
+
+    return http, calls
+
+
+@pytest.mark.unit
+def test_file_creates_a_task_under_project_1_and_the_package_epic():
+    reporter = _load(REPORT_SCRIPT, "report_builder_failure_5235_create")
+    http, calls = _stub_http((200, {"count": 0, "results": []}),
+                             (201, {"id": 99}))
+    task = reporter.report(_file_summary(), "projects/z8")
+    result = reporter.file_task(task, token="tok",
+                                base_url="https://agast.example", http=http)
+
+    assert result == {"action": "created", "id": 99}
+    assert [c["method"] for c in calls] == ["GET", "POST"]
+    search = calls[0]["url"]
+    assert search.startswith("https://agast.example/api/tasks/?query="), search
+    assert "builder-matrix%3Az8%3Atest%2Ftest_z8_lexer.ritz" in search, search
+    assert calls[0]["token"] == "tok"
+    post = calls[1]["payload"]
+    assert post["project"] == 1
+    assert post["parent_task"] == 5183
+    assert post["title"] == "builder matrix: z8: test/test_z8_lexer.ritz"
+    assert "Dedup: builder-matrix:z8:test/test_z8_lexer.ritz" in post["description"]
+
+
+@pytest.mark.unit
+def test_file_updates_the_existing_task_found_by_dedup_key():
+    reporter = _load(REPORT_SCRIPT, "report_builder_failure_5235_update")
+    existing = {"id": 77, "completed": False,
+                "description": "Fix it.\n\nDedup: builder-matrix:deckard:build"}
+    http, calls = _stub_http((200, {"results": [existing]}), (200, {"id": 77}))
+    task = reporter.report({"package": "deckard", "build": {"exit": 1},
+                            "test": {"skipped": True, "reason": "build failed"}},
+                           "projects/deckard")
+    result = reporter.file_task(task, token="tok",
+                                base_url="https://agast.example", http=http)
+
+    assert result == {"action": "updated", "id": 77}
+    assert [c["method"] for c in calls] == ["GET", "PATCH"]
+    assert calls[1]["url"] == "https://agast.example/api/tasks/77/", calls[1]
+    assert calls[1]["payload"]["parent_task"] == 5181
+
+
+@pytest.mark.unit
+def test_file_reopens_a_completed_task_whose_failure_came_back():
+    reporter = _load(REPORT_SCRIPT, "report_builder_failure_5235_reopen")
+    existing = {"id": 12, "completed": True,
+                "description": "Dedup: builder-matrix:rythoz:build"}
+    http, calls = _stub_http((200, {"results": [existing]}), (200, {"id": 12}))
+    task = reporter.report({"package": "rythoz", "build": {"exit": 1},
+                            "test": {"skipped": True}}, "projects/rythoz")
+    reporter.file_task(task, token="tok", base_url="https://agast.example",
+                       http=http)
+
+    assert calls[1]["payload"]["completed"] is False
+
+
+@pytest.mark.unit
+def test_file_without_a_token_prints_and_calls_no_api():
+    reporter = _load(REPORT_SCRIPT, "report_builder_failure_5235_notoken")
+    http, calls = _stub_http()
+    task = reporter.report(_file_summary(), "projects/z8")
+    result = reporter.file_task(task, token=None, http=http)
+
+    assert result["action"] == "printed"
+    assert calls == []
+
+
+@pytest.mark.unit
+def test_file_swallows_an_api_error_so_the_run_verdict_stands():
+    reporter = _load(REPORT_SCRIPT, "report_builder_failure_5235_error")
+
+    def http(method, url, token, payload=None):
+        raise RuntimeError("connection refused")
+
+    task = reporter.report(_file_summary(), "projects/z8")
+    result = reporter.file_task(task, token="tok", http=http)
+
+    assert result["action"] == "error"
+    assert "connection refused" in result["reason"]
+
+
+@pytest.mark.unit
+def test_file_mode_files_through_the_api(tmp_path, monkeypatch):
+    reporter = _load(REPORT_SCRIPT, "report_builder_failure_5235_main")
+    summary = tmp_path / "summary.json"
+    summary.write_text(json.dumps(_file_summary()))
+    seen = []
+
+    def fake(task, *, token=None, base_url=None, http=None):
+        seen.append((task["dedup"], token))
+        return {"action": "created", "id": 5}
+
+    monkeypatch.setattr(reporter, "file_task", fake)
+    monkeypatch.setenv("AGAST_TOKEN", "tok")
+    rc = reporter.main(["report_builder_failure.py", str(summary),
+                        "projects/z8", "--file"])
+
+    assert rc == 0
+    assert seen == [("builder-matrix:z8:test/test_z8_lexer.ritz", "tok")]
+
+
+@pytest.mark.integration
+def test_file_mode_without_a_token_exits_0_and_says_not_filed(tmp_path):
+    env = dict(os.environ)
+    env.pop("AGAST_TOKEN", None)
+    r = subprocess.run(
+        [sys.executable, str(REPORT_SCRIPT), str(tmp_path / "missing.json"),
+         "projects/rythoz", "--file"],
+        capture_output=True, text=True, timeout=30, env=env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "AGAST #5182" in r.stdout, r.stdout
+    assert "not filed" in r.stdout, r.stdout

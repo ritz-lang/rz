@@ -17,10 +17,11 @@
 # The entrypoint refuses a path that leaves the workspace or has no
 # ritz.toml (exit 2) and echoes its build and test logs as it runs.
 #
-# A failed run also prints a ready-to-file AGAST task tagged with the
-# package's epic (report_builder_failure.py, AGAST #5194). The matrix is a
-# post-merge, non-gating run, so that printed task is how a failure in the
-# skeleton packages is tracked.
+# A failed run also files an AGAST task tagged with the package's epic
+# (report_builder_failure.py --file, AGAST #5194/#5235). The matrix is a
+# post-merge, non-gating run, so that task is how a failure in the skeleton
+# packages is tracked; AGAST_TOKEN is the pipeline's secret (Aaron adds it
+# in Woodpecker), and without it the report is printed instead.
 #
 # Exit: 0 built (and, unless --build-only, at least one test passed);
 # 1 the entrypoint's own failure, a missing summary.json, or zero tests
@@ -74,11 +75,13 @@ RZ_ROOT=$PWD RZ_OUT=$out/out rz-builder "${mode[@]}" "$pkg" 2>&1 | tee "$run_log
 
 summary=$out/out/summary.json
 
-# AGAST #5194: a failed run is non-blocking and prints a ready-to-file AGAST
-# task tagged with its epic. Reporting never changes the step's verdict; the
-# captured run log names the first failing test for the task's dedup key.
+# AGAST #5194/#5235: a failed run is non-blocking and is filed as an AGAST
+# task tagged with its epic (--file; without AGAST_TOKEN in the pod's env,
+# the reporter prints it and says so). Reporting never changes the step's
+# verdict; the captured run log names the first failing test for the dedup
+# key.
 report_failure() {
-    python3 "$(dirname "$0")/report_builder_failure.py" \
+    python3 "$(dirname "$0")/report_builder_failure.py" --file \
         "$summary" "$pkg" "${1:-0}" "$run_log" || true
 }
 
