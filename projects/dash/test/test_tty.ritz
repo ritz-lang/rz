@@ -215,6 +215,40 @@ fn strip_csi(src: StrView) -> String
 fn plain_has(text: StrView, needle: StrView) -> bool
     text.find(needle) < text.len
 
+# The escape sequence each frame starts with, which makes it a marker between
+# one frame and the next.
+const CLEAR: StrView = "\e[2J"
+
+# The paint between the last two screen clears: one complete frame.
+fn last_complete_frame(src: StrView) -> StrView
+    var rest = src
+    var base: i64 = 0
+    var prev: i64 = -1
+    var last: i64 = -1
+    loop
+        let at = rest.find(CLEAR)
+        if at >= rest.len
+            break
+        prev = last
+        last = base + at
+        base = last + CLEAR.len
+        rest = rest.skip(at + CLEAR.len)
+    if prev < 0
+        return src.take(0)
+    src.slice(prev + CLEAR.len, last)
+
+# How many terminal rows one frame paints: a newline between each pair, and
+# none after the last, so the bottom row is written and not scrolled past.
+fn frame_rows(frame: StrView) -> i64
+    count_text(frame, "\n") + 1
+
+# The text of a frame's last terminal row.
+fn last_row(frame: StrView) -> StrView
+    let at = frame.rfind("\n")
+    if at >= frame.len
+        return frame
+    frame.skip(at + 1)
+
 # A whitespace-separated token equal to `want`. A longer word that only
 # starts with `want` is not that token.
 fn is_space(c: u8) -> bool
@@ -407,4 +441,65 @@ fn test_q_restores_the_terminal_and_shows_the_host() -> i32
     assert paints >= 2, "a second sample is drawn within 3 seconds"
     assert exited, "q exits 0"
     assert term_ok, "termios is restored"
+    0
+
+# A pty as tall as the frame is drawn to its own last row: the footer lands
+# on terminal row 60, and the frame stops there instead of scrolling the
+# whole screen up by the newline it would write past the bottom.
+[[test]]
+fn test_a_frame_fills_the_terminal_down_to_its_last_row() -> i32
+    var child = match spawn_dash(60, 160)
+        Some(c) => c
+        None =>
+            assert false, "pty opened and dash forked"
+            return 1
+    let deadline = now_millis() + WAIT_MS
+    while now_millis() < deadline and count_text(child.seen.as_view(), CLEAR) < 3
+        if not child.pump(100)
+            break
+    let frame = last_complete_frame(child.seen.as_view())
+    let rows = frame_rows(frame)
+    let footer = strip_csi(last_row(frame))
+    let _quit = child.send("q")
+    let _exited = child.exits_with(0)
+    child.close_pty()
+    assert rows == 60, "a 60-row terminal paints a 60-row frame"
+    assert plain_has(footer.as_view(), "q quit"), "the footer is on the last row"
+    0
+
+# Resizing the pty to 80 by 24 repaints the frame at the new size: a new
+# clear, 24 rows, and the footer on the new last row.
+[[test]]
+fn test_a_resize_repaints_at_the_new_size() -> i32
+    var child = match spawn_dash(60, 160)
+        Some(c) => c
+        None =>
+            assert false, "pty opened and dash forked"
+            return 1
+    let start = now_millis() + WAIT_MS
+    while now_millis() < start and count_text(child.seen.as_view(), CLEAR) < 3
+        if not child.pump(100)
+            break
+    let before = count_text(child.seen.as_view(), CLEAR)
+    let ws = Winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 }
+    let resized = match set_winsize(child.pty.master.raw(), @ws)
+        Ok(_) => true
+        Err(_) => false
+    let deadline = now_millis() + WAIT_MS
+    while resized and now_millis() < deadline
+        if not child.pump(100)
+            break
+        if frame_rows(last_complete_frame(child.seen.as_view())) == 24
+            break
+    let frame = last_complete_frame(child.seen.as_view())
+    let rows = frame_rows(frame)
+    let footer = strip_csi(last_row(frame))
+    let after = count_text(child.seen.as_view(), CLEAR)
+    let _quit = child.send("q")
+    let _exited = child.exits_with(0)
+    child.close_pty()
+    assert resized, "the pty resized"
+    assert after > before, "the resize draws a new frame"
+    assert rows == 24, "the repaint is the new height"
+    assert plain_has(footer.as_view(), "q quit"), "the footer is on the new last row"
     0
