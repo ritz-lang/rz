@@ -156,14 +156,22 @@ room until the current one is merged, pushed, and verified.
    .claude/host-budget.sh --remove ritz-task-<id>
    ```
 
-10. **Mark AGAST task complete** (if not already done by the child room):
+10. **Close the AGAST ticket(s)** (if not already done by the child room).
+    A single room is one `batch_tasks` `close` op, which claims and completes
+    in one step; a batch of rooms is **one** call:
     ```
-    mcp__agast__complete_task(task_id=<id>, results="Merged to main, tests green at <commit>")
+    batch_tasks(ops=[
+        {"op": "close", "task_id": <id>, "agent_name": "rz",
+         "results": "Merged to main, tests green at <commit>"},
+        ...
+    ])
     ```
+    Each op is reported on its own: report every `ok: false`, and never add a
+    `close` op for a ticket whose claim would be refused.
 
-11. **Archive the room**:
+11. **Archive the room(s)** in one call:
     ```
-    mcp__adele-context__archive_room(room_id="ritz-task-<id>")
+    archive_rooms(room_ids=["ritz-task-<id>", ...])
     ```
 
 ## Batch Reaping
@@ -174,12 +182,13 @@ onto the updated main. Order by risk: smallest/safest first.
 The scratchpad is the FIFO queue and holds **one line per pending reap**
 (`reap ritz-task-<id> — rz-task-<id>`; see `/spawn-ritz-room`). Work it in order:
 
-1. `mcp__adele-context__get_scratchpad(room_id="rz")` — re-read it, always.
-   Never address an item by a remembered index; positions are stable but your
-   memory of them is not.
+1. `get_scratchpad(room_id="rz", unchecked_only=True)` — re-read the open
+   queue, always. Never address an item by a remembered index; positions are
+   stable but your memory of them is not.
 2. Reap position 1 to **full completion** — merged, pushed, CI green.
-3. `mcp__adele-context__check_scratchpad_item(room_id="rz", index=<n>)`.
-4. Only then move to the next.
+3. Only then move to the next. Tick off a whole finished batch with **one**
+   `check_scratchpad_items(room_id="rz", indices=[...])`, never one call per
+   item; a bad index is reported on its own and the rest are still checked.
 
 A callback that arrives mid-reap is **queued, not an interrupt**: append the
 one-line entry immediately (so a context reset can't lose it), then carry on with

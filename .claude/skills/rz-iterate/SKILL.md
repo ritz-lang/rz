@@ -82,9 +82,11 @@ sections below give the mechanics; this is the policy they serve:
      go in the turn report, not into AGAST. Fold related tickets into one
      room ("do #a and #b in one commit") rather than spawning two.
    - **Survey rooms** run only when the next goal has no `ready` ticket.
-     Each files **at most 5 tickets**, one per root cause, ordered by how
-     much of the goal each closes. They never file tickets for findings
-     that block no goal.
+     Each files **at most 5 tickets in one `create_tasks(tasks=[...])`
+     call**, one item per root cause, ordered by how much of the goal each
+     closes (an item may name an earlier one as `parent_task_id` or
+     `depends_on` with `"$0"`, `"$1"`, ...). They never file tickets for
+     findings that block no goal.
    - **Spawn only for goal work.** A `ready` ticket that moves no goal stays
      parked. Don't spawn it to fill a slot, and don't break it into more
      tickets.
@@ -154,9 +156,9 @@ Repeat until the goal is met:
    M1.3 #1830 → #1812, M1.4 #1831 + ritz0 maintenance #3787), #48 Kernel
    (M2.1–M2.5), #47 ritzlib, #1833 Tooling & gate, #50 Foundation, or the
    parked #49/#51/#52.
-   - **Empty Triage (#3788) every cycle:** re-parent each child under its
-     milestone (`update_task(parent_task_id=...)`), fold it into an
-     existing ticket, or close it.
+   - **Empty Triage (#3788) every cycle:** re-parent its children in one
+     `batch_tasks(ops=[{"op": "update", "task_id": <id>, "parent_task_id":
+     <milestone>}, ...])`, fold one into an existing ticket, or close it.
    - **Catch orphans:** `search_tasks(project_id=1, parent_task_id=0,
      completed=False, count_only=True)` should return 8 (the root tickets
      themselves). `search_tasks(project_id=0, completed=False, query="ritz")`
@@ -166,6 +168,8 @@ Repeat until the goal is met:
      Place anything else you find.
    - **Briefing `<milestone>`** is the parent of the ticket being worked
      (Triage #3788 if it has none).
+   - **Roll up a run of tickets in one call:** `get_rollups(task_ids=[...],
+     recursive=True)`, not a `get_rollup` per ticket.
 5. **No tickets for the next goal?** Spawn a **survey room**: it measures
    the goal, files at most 5 tickets, one per root cause (Operating mode
    item 7), and REAPs with only its notes, or no commit at all (see "Survey
@@ -433,22 +437,27 @@ done. `rz` holds both ends; the room only works in between.
 
 | Step | Who | What |
 |---|---|---|
-| Claim | `rz`, **before** anything is created | `claim_task` as `ritz-task-<id>` (omegalisk) or `ritz-task-<id>@<host>`. Check the reply says `executing` with that name; a claim conflict aborts the spawn. Spawn with `--no-claim`, and say in the briefing (and the `SPAWN`) which name holds it |
+| Claim | `rz`, **before** anything is created | `claim_task` as `ritz-task-<id>` (omegalisk) or `ritz-task-<id>@<host>`; a batch of spawns is one `batch_tasks` with `claim` ops. Check every reply says `executing` with that name; a claim conflict aborts only that spawn. Spawn with `--no-claim`, and say in the briefing (and the `SPAWN`) which name holds it |
 | Work | room | Reads the ticket and files new tickets for anything out of scope. **Never** claims, releases or completes its own ticket when it has a commit to REAP. The evidence goes in the REAP line |
-| Close (merged) | `rz`, after `git push origin main` | `complete_task` with `Merged to main as <sha8>. <the REAP line>` |
+| Close (merged) | `rz`, after `git push origin main` | One `batch_tasks` call with a `close` op per car: `{"op": "close", "task_id": <id>, "agent_name": "rz", "results": "Merged to main as <sha8>. <the REAP line>"}`. `close` claims and completes in one step, and refuses exactly what a claim would |
 | Close (already fixed) | room | REAP `none`: the room may `complete_task` with the evidence (ROOM.md step 1). That's final: it makes no commit after it. If a test is still worth landing, `rz` files a new ticket for it |
-| Abandon | `rz` | Torn down or `SPAWN-FAILED` without a merge: `release_task`, so the ticket is `ready` again |
-| Wait on another | `rz` | `add_dependency`. The waiting room keeps its claim (e.g. #2582 holding for #2689) |
+| Abandon | `rz` | Torn down or `SPAWN-FAILED` without a merge: `release_task`, so the ticket is `ready` again; a batch is one `batch_tasks` with `release` ops |
+| Wait on another | `rz` | `add_dependency`. The waiting room keeps its claim (e.g. #2582 holding for #2689); a batch is one `batch_tasks` with `add_dependency` ops |
 
-**`complete_task` refused ("must be in executing status")?** Don't move on.
-Look the ticket up by its exact claim name. If the room closed it itself
-(#2595 at 01:26 and #2592 17 s before its REAP, 2026-11-11), it's already
-`completed`: check its `results` name the merged SHA, and if they don't, or
-say something that's no longer true (#2595's said "REAP none" for a test that
-then merged), append `MERGED to main as <sha8> (<date>)` to its description
-with `update_task`. Then tell the room in one line that it broke "Who owns
-the ticket". If it's `ready` or unclaimed instead, `claim_task` as `rz`,
-then `complete_task`.
+**A `close` op refused (or `complete_task` says "must be in executing
+status")?** Don't move on. `batch_tasks` reports each op on its own, so a
+refusal is that op's `error`, never a reason to retry the whole batch. Look
+the ticket up by its exact claim name. If the room closed it itself (#2595 at
+01:26 and #2592 17 s before its REAP, 2026-11-11), it's already `completed`:
+check its `results` name the merged SHA, and if they don't, or say something
+that's no longer true (#2595's said "REAP none" for a test that then merged),
+append `MERGED to main as <sha8> (<date>)` to its description with
+`update_task`. Then tell the room in one line that it broke "Who owns the
+ticket". If it's `ready` or unclaimed instead, board it as one `batch_tasks`
+`close` op (`agent_name="rz"`), which claims and completes in one step.
+Never add a `close` op for a ticket you know is claimed by someone else or
+not `ready`: it would be refused, and the refusal is the check, not a licence
+to take the claim over.
 
 **After `TORNDOWN`**, the ticket must be `completed` (merged) or `ready`
 (released). An `executing` ticket with no room behind it is a leak: fix it
@@ -570,7 +579,8 @@ You can't run `git worktree`, `systemctl`, `provision-room.sh` or
    the remote agent doesn't crash-loop on HTTP 400.
 2. **Claim the ticket here** as `ritz-task-<id>@<host>`, so the claim records
    the host, and confirm the result says `executing` with that name before
-   sending `SPAWN`. The host spawns with `--no-claim`. Remote rooms have the
+   sending `SPAWN`. A batch of remote spawns is one `batch_tasks` with
+   `claim` ops. The host spawns with `--no-claim`. Remote rooms have the
    AGAST tools (2026-11-10): they read the ticket and file new ones, but
    close it only for REAP `none` (see "Who owns the ticket").
 3. **Send `SPAWN`** to `adele-<host>`: the verb line, then the briefing below
@@ -633,6 +643,15 @@ Copy the room id from the REAP line or the AGAST claim (`assigned_agent`
 minus any `@<host>`), and treat a message whose answer matters as
 undelivered until the room replies. Host rooms are `adele-<host>` (see
 "Hosts").
+
+**Fan out in one call.** Messages to several rooms — briefings, resumes,
+nudges, host verbs — are one
+`send_room_messages(sender_name="rz", messages=[{"room_id": <room>,
+"message": <text>, "ask_claude": True, "sender_name": "rz"}, ...])` with
+`sender_name` on every entry. Each entry is sent independently and reported
+on its own, so send the whole batch and read the failed entries; do not fall
+back to one `send_room_message` per room. A single room still uses
+`send_room_message`.
 
 **Re-spawning after a spot loss:** keep the room ID (the evacuate refs and
 the hand-off message are keyed by it), and post this resume briefing in the
@@ -959,7 +978,8 @@ one to train 1.
    cherry-picks it onto the new base. Bounce only a `CONFLICT`, a `BAD`, or
    a car named by a red gate.
 3. **Build the train** from the unchecked items, oldest first
-   (`get_scratchpad` first, never from memory).
+   (`get_scratchpad(room_id="rz", unchecked_only=True)` first, never from
+   memory).
    **No train gating:** every unchecked item, on `origin/main`:
    ```bash
    .claude/skills/rz-iterate/train.sh build ritz-task-2593:3f42ab80 ritz-task-1844:4b699a83 ...
@@ -1214,13 +1234,19 @@ one to train 1.
    renews the gate's reservation (#3365), so the 10 minutes count from the
    push: build and gate the next train promptly. A `build` with no car
    (`gate=not-needed`) drops the reservation; if nothing else is queued, just
-   let it expire. For each:
-   `complete_task` (`Merged to main as <main sha8> (train <tip sha8>). <REAP
-   line>`; if refused, see "Who owns the ticket"), `check_scratchpad_item`,
-   and clean up (`systemctl --user stop/disable adele-agent@ritz-task-<id>`,
-   remove `~/.config/adele/rooms/ritz-task-<id>`, `.claude/host-budget.sh
-   --remove ritz-task-<id>`, `git worktree remove`, `git branch -D`,
-   `git push origin --delete ritz-task-<id>`).
+   let it expire. **Close and tick off the landed cars in two calls, not two
+   per car** (AGAST #5405): one `batch_tasks(ops=[{"op": "close", "task_id":
+   <id>, "agent_name": "rz", "results": "Merged to main as <main sha8>
+   (train <tip sha8>). <REAP line>"}, ...])` for every `MERGED` line, and
+   one `check_scratchpad_items(room_id="rz", indices=[...])` for their queue
+   positions. `close` claims and completes in one op and refuses exactly what
+   a claim would, so **never add a `close` op for a ticket whose claim would
+   be refused**: report that op's error and take the "Who owns the ticket"
+   path. Read the reply per op: report every failed op, never hide it behind
+   the rest. Then clean up each room (`systemctl --user stop/disable
+   adele-agent@ritz-task-<id>`, remove `~/.config/adele/rooms/ritz-task-<id>`,
+   `.claude/host-budget.sh --remove ritz-task-<id>`, `git worktree remove`,
+   `git branch -D`, `git push origin --delete ritz-task-<id>`).
    **Prune leaked refs** (AGAST #4753): `land` itself deletes every held
    tail/resolve (`RZ_HELD_TAILS`/`RZ_HELD_RESOLVES`) that this land
    subsumed, but a train that failed outright, or a resolve whose car was
@@ -1230,14 +1256,15 @@ one to train 1.
    previews. Never run this against a room's or a test's own origin.
    **Archive every MERGED room on the server** (Aaron, 2026-11-14), local
    or remote, in one call once the train has landed:
-   ```bash
-   .claude/skills/rz-iterate/archive-rooms.py ritz-task-2593 ritz-task-1844 ...
    ```
-   It prints `ARCHIVED <room>` per room (history kept; `unarchive_room`
-   reverses it). Do the same for a ticket closed by a REAP `none`. To catch
-   up on rooms that were missed, run `archive-rooms.py --from-git 400`
-   (dry run; add `--apply`). It reads the `ritz-task-<id>:` subjects on
-   `main` and archives only rooms whose ticket is `completed`.
+   archive_rooms(room_ids=["ritz-task-2593", "ritz-task-1844", ...])
+   ```
+   The reply counts `archived` and `failed` and reports each room on its own;
+   report any `ok: false`. History is kept; `unarchive_room` reverses it. Do
+   the same for tickets closed by a REAP `none`. To catch up on rooms that
+   were missed, run `.claude/skills/rz-iterate/archive-rooms.py --from-git
+   400` (dry run; add `--apply`), which reads the `ritz-task-<id>:` subjects
+   on `main` and archives only rooms whose ticket is `completed`.
    **Remote room:** send `TEARDOWN ritz-task-<id> merged=<main sha12>` to its
    host room instead of the local steps, and delete the branch on GitHub
    **only after the host answers `TORNDOWN`.** Delete it first and the host's
@@ -1471,9 +1498,10 @@ high-priority ticket and a room. Don't block merges on CI.
 
 Only when the next goal has no `ready` ticket (Operating mode item 7).
 Spawn `ritz-survey-<slug>` with the same briefing, but its job is: measure
-the goal, then file **at most 5 tickets**, one per root cause (repro,
-file:line, suggested fix), ordered by how much of the goal each closes, with
-dependencies between them. Findings that block no goal go in the REAP
+the goal, then file **at most 5 tickets in one `create_tasks(tasks=[...])`
+call**, one item per root cause (repro, file:line, suggested fix), ordered by
+how much of the goal each closes; dependencies are each item's `depends_on`
+on the same call. Findings that block no goal go in the REAP
 line's counts, not into AGAST. If it commits nothing, its REAP line is
 `REAP ritz-survey-<slug> none`, and reaping it means only cleanup.
 (2026-11-24: two uncapped surveys filed 13 and 18 tickets in one pass.)

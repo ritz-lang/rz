@@ -46,20 +46,29 @@ Also: `git fetch origin && git rebase origin/main` to ensure we're on latest.
 ## Process
 
 1. **Fetch and claim the AGAST task** before creating anything, so a claim
-   conflict aborts the spawn (see `rz-iterate` "Who owns the ticket"):
+   conflict aborts the spawn (see `rz-iterate` "Who owns the ticket"). One
+   spawn is `claim_task(task_id=<id>, agent_name="ritz-task-<id>")`; a batch
+   of spawns is **one** call, and every op's reply must say `executing`:
    ```
-   mcp__agast__search_tasks(query="", status="ready")
-   mcp__agast__claim_task(task_id=<id>, agent_name="ritz-task-<id>")   # must come back `executing`
+   batch_tasks(ops=[
+       {"op": "claim", "task_id": <id>, "agent_name": "ritz-task-<id>"},
+       ...
+   ])
    ```
+   A refused op aborts only that spawn; report it.
 
-2. **Create the Django room** (must exist before agent connects):
+2. **Create the room(s)** (each must exist before its agent connects). One
+   room is `send_room_message(...)`; a batch is **one** call:
    ```
-   mcp__adele-context__send_room_message(
-       room_id="ritz-task-<id>",
-       message="Room initialized for AGAST #<id>.",
-       sender_name="Adele (rz)"
-   )
+   send_room_messages(
+       sender_name="rz",
+       messages=[
+           {"room_id": "ritz-task-<id>", "message": "Room initialized for AGAST #<id>.",
+            "sender_name": "rz"},
+           ...
+       ])
    ```
+   Each entry is independent and reported on its own; read the failed ones.
 
 3. **Create a git worktree** as a sibling to the monorepo:
    ```bash
@@ -150,14 +159,15 @@ Also: `git fetch origin && git rebase origin/main` to ensure we're on latest.
    are in `.claude/skills/rz-iterate/ROOM.md`, which the room reads from
    its own worktree; don't paste them.
 
-   Send with `ask_claude=True`:
+   Send with `ask_claude=True`; a batch of briefings is **one** call:
    ```
-   mcp__adele-context__send_room_message(
-       room_id="ritz-task-<id>",
-       message=briefing_message,
-       sender_name="Adele (rz)",
-       ask_claude=True
-   )
+   send_room_messages(
+       sender_name="rz",
+       messages=[
+           {"room_id": "ritz-task-<id>", "message": briefing_message,
+            "ask_claude": True, "sender_name": "rz"},
+           ...
+       ])
    ```
 
 9. **Verify** the room is running **and can write**:
@@ -205,7 +215,10 @@ If you are tempted to write a second sentence, **stop** — it belongs in the AG
 task (`mcp__agast__update_task`), not here. A scratchpad entry that needs a scroll
 bar has already failed at its one job: telling you which room is next.
 
-The queue is FIFO. Reap position 1, `check_scratchpad_item` it, then position 2.
+The queue is FIFO. Reap position 1 to completion, then position 2. Once a
+batch is done, tick them all off in one
+`check_scratchpad_items(room_id="rz", indices=[...])`; don't check one per
+reap.
 
 ## Batch Spawning
 
@@ -235,5 +248,13 @@ adele install --room ritz-task-70 ...
 systemctl --user start adele-agent@ritz-task-69.service
 systemctl --user start adele-agent@ritz-task-70.service
 
-# 4. Send briefings (with ask_claude=True)
+# 4. Send every briefing in ONE call (ask_claude per entry)
+send_room_messages(
+    sender_name="rz",
+    messages=[
+        {"room_id": "ritz-task-69", "message": briefing_69,
+         "ask_claude": True, "sender_name": "rz"},
+        {"room_id": "ritz-task-70", "message": briefing_70,
+         "ask_claude": True, "sender_name": "rz"},
+    ])
 ```
