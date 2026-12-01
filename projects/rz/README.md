@@ -5,13 +5,11 @@ The workspace CLI, written in Ritz — the Ritz-native port of `./rz`.
 
 The root `./rz` is a thin POSIX-sh dispatcher (epic #5095, R3 #5101). It
 reads `tools/rz-routes` and, per command, runs either this binary (`native`)
-or the Python `rz0` at the workspace root. `list`, `clean`, `--help` and
-`--version` are routed to this binary; `build` (one package and `--all`, R8
-#5106) and `test` (R10 #5108) are implemented natively and parity tested,
-with their per-package work on the R7 seam (`src/build_one.ritz`). The
-dispatcher still routes `build`, `test` and `run` to `rz0`; each flips to
-this binary as the parity harness (`test/`, R2 #5100) passes for it. An
-unlisted command defaults to `rz0`.
+or the Python `rz0` at the workspace root. `list`, `clean`, `build`, `test`,
+`run`, `--help` and `--version` are routed to this binary (R11 #5109);
+`cache`, `pack`, `install` and `uninstall` still run `rz0`. A command the
+table does not list defaults to `rz0`; a native command that fails never
+falls back to it.
 
 This project was named `projects/rzrz` until the Ritz one took the `rz`
 name. The `rzrz` binary in this package is a one-release alias for the old
@@ -187,8 +185,8 @@ python3 projects/rz/test/parity.py ./rz0 projects/rz/build/debug/rz
 ## Build
 
 ```bash
-# From the monorepo root. `./rz` sets RITZ_PATH itself; build runs rz0,
-# which sees the project as `rz`.
+# From the monorepo root. `./rz` sets RITZ_PATH itself; this binary builds
+# the package (and the dispatcher builds this binary with rz0 on a stale key).
 ./rz build rz
 # Produces projects/rz/build/debug/rz (and the rzrz alias)
 
@@ -224,9 +222,9 @@ You do not run this binary by hand: `./rz` runs it for the native routes.
 ./rz list                  # native
 ./rz --help                # native
 ./rz --version             # native
-./rz build <project>       # rz0 in the dispatcher; the binary's build is native (R11)
-./rz test <project>        # rz0 in the dispatcher; the binary's test is native (R11)
-./rz run <project> -- args # rz0
+./rz build <project>       # native
+./rz test <project>        # native
+./rz run <project> -- args # native
 ./rz clean <project>       # native
 ```
 
