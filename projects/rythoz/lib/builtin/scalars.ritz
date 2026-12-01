@@ -1,0 +1,377 @@
+# builtin/scalars.ritz - the scalar constructors and their parsing rules.
+#
+# `int`, `float`, `bool`, `str`, `repr` and `len` over the value model. The
+# number parsers follow CPython's literal rules (prefixes, underscores, base
+# 0), and every failure carries CPython's message so the differential fixture
+# can compare the exception line.
+
+import ritzlib.bigint { BigInt, bigint_from_radix, bigint_from_u64 }
+import ritzlib.float { float_bits, parse_f64 }
+import ritzlib.gvec { Vec }
+import ritzlib.math.bits { is_inf, is_nan }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+
+import lib.chars { ascii_lower, is_dec_digit, is_letter }
+import lib.value { ObjKind, Object, Value, ValueHeap }
+import lib.builtin.arity { takes_one, too_many }
+import lib.builtin.exceptions {
+    PyError, memory_error, overflow_error, system_error, type_error, value_error,
+}
+import lib.builtin.object {
+    allocated, value_len, value_repr, value_str, value_type_name,
+}
+
+const MIN_INT_BASE: i64 = 2
+const MAX_INT_BASE: i64 = 36
+const PREFIX_LEN: i64 = 2                    # "0x", "0o" or "0b"
+const INT_BASE_RANGE: StrView = "int() base must be >= 2 and <= 36, or 0"
+
+# An f64's layout: 52 stored mantissa bits under an 11-bit biased exponent.
+const F64_MANTISSA_BITS: u64 = 52
+const F64_EXPONENT_MASK: u64 = 0x7FF
+const F64_MANTISSA_MASK: u64 = 0xFFFFFFFFFFFFF
+const F64_IMPLICIT_ONE: u64 = 0x10000000000000
+const F64_EXPONENT_BIAS: i64 = 1075          # 1023, plus 52 to make the mantissa an integer
+const I64_SPAN: f64 = 9223372036854775808.0  # 2**63: floats below it in magnitude fit an i64
+
+# The value's text as an int, with CPython's invalid-literal message.
+fn parse_int(h: @&ValueHeap, value: Value, base: i64) -> Result<Value, PyError>
+    let object: @Object = match h.deref(value)
+        Some(found) => found
+        None => return Err(type_error("invalid int literal"))
+    match *object
+        Str(text) => parse_int_text(h, value, text.as_view(), base)
+        Bytes(data) => parse_int_text(h, value, data.as_view(), base)
+        _ =>
+            var message: String = string_new()
+            format_into(@&message, "int() argument must be a string, a bytes-like object ")
+            format_into(@&message, "or a real number, not '{value_type_name(value)}'")
+            Err(type_error(message.as_view()))
+
+# Parse `text` as an int literal in `base`, then allocate. The error names
+# the base the caller gave, 0 included, as CPython's does.
+fn parse_int_text(
+    h: @&ValueHeap,
+    original: Value,
+    text: StrView,
+    base: i64
+) -> Result<Value, PyError>
+    if base != 0 and (base < MIN_INT_BASE or base > MAX_INT_BASE)
+        return Err(value_error(INT_BASE_RANGE))
+    match int_literal(text.trim(), base)
+        Some(number) => allocated(h.big_int(number))
+        None => Err(invalid_int_literal(h, original, base))
+
+# The integer `text` spells in `base`, or None when it is not one, by
+# Python's rules: an optional sign; a `0x`/`0o`/`0b` prefix that base 0 reads
+# and its own base allows; single underscores between digits and one after a
+# prefix; and in base 0 no leading zero before a non-zero digit.
+fn int_literal(text: StrView, base: i64) -> Option<BigInt>
+    var digits: String = string_with_cap(text.len)
+    var body: StrView = text
+    if body.starts_with("+") or body.starts_with("-")
+        digits.push(body.get(0))
+        body = body.skip(1)
+    var radix: i64 = if base == 0 then 10 else base
+    match prefix_radix(body)
+        Some(named) =>
+            if base == 0 or base == named
+                radix = named
+                body = body.skip(PREFIX_LEN)
+                if body.starts_with("_")
+                    body = body.skip(1)
+        None =>
+            if base == 0 and has_leading_zero(body)
+                return None
+    if body.len == 0
+        return None
+    match without_underscores(body, is_alnum)
+        Some(bare) => digits.push_str(bare.as_view())
+        None => return None
+    match bigint_from_radix(digits.as_view(), radix)
+        Ok(number) => Some(number)
+        Err(_) => None
+
+# The radix a `0x`, `0o` or `0b` prefix names, or None when `text` has none.
+fn prefix_radix(text: StrView) -> Option<i64>
+    if text.len < PREFIX_LEN or text.get(0) != '0'
+        return None
+    match ascii_lower(text.get(1))
+        'x' => Some(16)
+        'o' => Some(8)
+        'b' => Some(2)
+        _ => None
+
+# True for a decimal literal whose leading zero is followed by a non-zero
+# digit, which base 0 refuses ("00" reads, "010" does not).
+fn has_leading_zero(body: StrView) -> bool
+    if not body.starts_with("0")
+        return false
+    for b in body
+        if b != '0' and b != '_'
+            return true
+    false
+
+# `text` without its underscores, or None when one is not between two bytes
+# `is_digit` accepts: Python's rule for underscores in a numeric literal.
+fn without_underscores(text: StrView, is_digit: fn(u8) -> bool) -> Option<String>
+    var out: String = string_with_cap(text.len)
+    for i in 0..text.len
+        let b: u8 = text.get(i)
+        if b != '_'
+            out.push(b)
+        else if i == 0 or i + 1 >= text.len
+            return None
+        else if not is_digit(text.get(i - 1)) or not is_digit(text.get(i + 1))
+            return None
+    Some(out)
+
+# True for an ASCII digit or letter: a digit in some base up to 36.
+fn is_alnum(b: u8) -> bool
+    is_dec_digit(b) or is_letter(b)
+
+# "invalid literal for int() with base N: 'text'", CPython's text.
+fn invalid_int_literal(h: @&ValueHeap, original: Value, base: i64) -> PyError
+    let shown: String = match value_repr(h, original)
+        Ok(text) => text
+        Err(_) => string_from("''")
+    var message: String = string_new()
+    format_into(@&message, "invalid literal for int() with base {base}: {shown.as_view()}")
+    value_error(message.as_view())
+
+# int(), int(x) and int(x, base), reading the base from the second argument
+# when the call gave one.
+pub fn builtin_int(h: @&ValueHeap, args: @Vec<Value>) -> Result<Value, PyError>
+    let count: i64 = args.len
+    if count > 2
+        return Err(too_many("int", 2, count))
+    if count == 0
+        return allocated(h.int(0))
+    let first: Value = args.get(0)
+    if count == 2
+        let radix: i64 = int_base_argument(h, args.get(1))?
+        return int_with_base(h, first, radix)
+    int_from_value(h, first)
+
+# int(x, base): only text converts when a base is named.
+fn int_with_base(h: @&ValueHeap, first: Value, radix: i64) -> Result<Value, PyError>
+    match first.as_small_int()
+        Some(_) => Err(type_error("int() can't convert non-string with explicit base"))
+        None =>
+            match first.as_obj_id()
+                Some(id) =>
+                    if id.kind() == ObjKind.Str or id.kind() == ObjKind.Bytes
+                        parse_int(h, first, radix)
+                    else
+                        Err(type_error("int() can't convert non-string with explicit base"))
+                None => Err(type_error("int() can't convert non-string with explicit base"))
+
+# int(x) with no base: a number converts, text parses as decimal.
+fn int_from_value(h: @&ValueHeap, first: Value) -> Result<Value, PyError>
+    match first.as_small_int()
+        Some(n) => allocated(h.int(n))
+        None =>
+            let object: @Object = match h.deref(first)
+                Some(found) => found
+                None => return Err(system_error("a stale int operand"))
+            match *object
+                Int(_) => Ok(first)
+                Bool(flag) => allocated(h.int(if flag then 1 else 0))
+                Float(f) => float_to_int(h, f)
+                Str(_) => parse_int(h, first, 10)
+                Bytes(_) => parse_int(h, first, 10)
+                _ =>
+                    var message: String = string_new()
+                    let shown: StrView = value_type_name(first)
+                    format_into(@&message, "int() argument must be a string, ")
+                    format_into(@&message, "a bytes-like object or a real number, ")
+                    format_into(@&message, "not '{shown}'")
+                    Err(type_error(message.as_view()))
+
+# The explicit base of int(text, base). A bool is an int; any other type is
+# CPython's TypeError, and an int too large for the base range is its
+# ValueError.
+fn int_base_argument(h: @&ValueHeap, value: Value) -> Result<i64, PyError>
+    match value.as_small_int()
+        Some(n) => return Ok(n)
+        None => pass
+    let object: @Object = match h.deref(value)
+        Some(found) => found
+        None => return Err(system_error("a stale int base"))
+    match *object
+        Bool(flag) => Ok(if flag then 1 else 0)
+        Int(_) =>
+            let text: String = match value.to_str(h)
+                Ok(shown) => shown
+                Err(_) => return Err(value_error(INT_BASE_RANGE))
+            match text.as_view().parse_i64()
+                Some(n) => Ok(n)
+                None => Err(value_error(INT_BASE_RANGE))
+        _ =>
+            var message: String = string_new()
+            format_into(@&message, "'{value_type_name(value)}' object cannot be interpreted ")
+            format_into(@&message, "as an integer")
+            Err(type_error(message.as_view()))
+
+# A float truncated toward zero, with CPython's two errors. Past the i64
+# range a float is an exact integer, its mantissa times a power of two.
+fn float_to_int(h: @&ValueHeap, f: f64) -> Result<Value, PyError>
+    if is_nan(f)
+        return Err(value_error("cannot convert float NaN to integer"))
+    if is_inf(f)
+        return Err(overflow_error("cannot convert float infinity to integer"))
+    if f >= 0.0 - I64_SPAN and f < I64_SPAN
+        return allocated(h.int(f as i64))
+    let bits: u64 = float_bits(f)
+    let biased: u64 = (bits >> F64_MANTISSA_BITS) & F64_EXPONENT_MASK
+    let mantissa: BigInt = bigint_from_u64((bits & F64_MANTISSA_MASK) | F64_IMPLICIT_ONE)
+    let magnitude: BigInt = match mantissa.shl(biased as i64 - F64_EXPONENT_BIAS)
+        Ok(shifted) => shifted
+        Err(_) => return Err(memory_error())
+    let number: BigInt = if f < 0.0 then magnitude.neg() else magnitude
+    allocated(h.big_int(number))
+
+# float(), float(x).
+pub fn builtin_float(h: @&ValueHeap, args: @Vec<Value>) -> Result<Value, PyError>
+    let count: i64 = args.len
+    if count > 1
+        return Err(too_many("float", 1, count))
+    if count == 0
+        return allocated(h.float(0.0))
+    let first: Value = args.get(0)
+    match first.as_small_int()
+        Some(n) => allocated(h.float(n as f64))
+        None =>
+            let object: @Object = match h.deref(first)
+                Some(found) => found
+                None => return Err(system_error("a stale float operand"))
+            match *object
+                Float(f) => Ok(first)
+                Bool(_) =>
+                    let flag: bool = first.truthy(h)
+                    allocated(h.float(if flag then 1.0 else 0.0))
+                Int(_) => int_value_to_float(h, first)
+                Str(_) => parse_float(h, first)
+                Bytes(_) => parse_float(h, first)
+                _ =>
+                    var message: String = string_new()
+                    format_into(@&message, "float() argument must be a string or a real number, ")
+                    format_into(@&message, "not '{value_type_name(first)}'")
+                    Err(type_error(message.as_view()))
+
+# A heap BigInt as a float, or CPython's OverflowError past f64's range.
+fn int_value_to_float(h: @&ValueHeap, value: Value) -> Result<Value, PyError>
+    let text: String = match value.to_str(h)
+        Ok(shown) => shown
+        Err(_) => return Err(type_error("cannot convert int to float"))
+    match parse_f64(text.as_view())
+        Ok(f) =>
+            if is_inf(f)
+                return Err(overflow_error("int too large to convert to float"))
+            allocated(h.float(f))
+        Err(_) => Err(overflow_error("int too large to convert to float"))
+
+# A string or bytes parsed as a float, or CPython's conversion message.
+# Underscores may sit between digits, as in a float literal.
+fn parse_float(h: @&ValueHeap, value: Value) -> Result<Value, PyError>
+    let object: @Object = match h.deref(value)
+        Some(found) => found
+        None => return Err(system_error("a stale string was parsed as a float"))
+    let shown: StrView = match *object
+        Str(text) => text.as_view()
+        Bytes(data) => data.as_view()
+        _ => return Err(type_error("could not convert string to float"))
+    let parsed: Option<f64> = match without_underscores(shown.trim(), is_dec_digit)
+        Some(bare) =>
+            match parse_f64(bare.as_view())
+                Ok(f) => Some(f)
+                Err(_) => None
+        None => None
+    match parsed
+        Some(f) => allocated(h.float(f))
+        None =>
+            var message: String = string_new()
+            let quoted: String = match value_repr(h, value)
+                Ok(text) => text
+                Err(_) => string_from("''")
+            format_into(@&message, "could not convert string to float: {quoted.as_view()}")
+            Err(value_error(message.as_view()))
+
+# bool() and bool(x).
+pub fn builtin_bool(h: @&ValueHeap, args: @Vec<Value>) -> Result<Value, PyError>
+    let count: i64 = args.len
+    if count > 1
+        return Err(too_many("bool", 1, count))
+    if count == 0
+        return allocated(h.boolean(false))
+    allocated(h.boolean(args.get(0).truthy(h)))
+
+# The bytes of a bytes value, as text; None for any other type.
+fn bytes_text(h: @&ValueHeap, value: Value) -> Option<String>
+    match h.deref(value)
+        Some(object) =>
+            match *object
+                Bytes(data) => Some(string_from(data.as_view()))
+                _ => None
+        None => None
+
+# True for a str value.
+fn is_text(h: @&ValueHeap, value: Value) -> bool
+    match h.deref(value)
+        Some(object) =>
+            match *object
+                Str(_) => true
+                _ => false
+        None => false
+
+# str() and str(x). With a second argument CPython decodes a bytes object:
+# str(b'hi', 'utf-8'), with an optional third errors name.
+pub fn builtin_str(h: @&ValueHeap, args: @Vec<Value>) -> Result<Value, PyError>
+    let count: i64 = args.len
+    if count > 3
+        return Err(too_many("str", 3, count))
+    if count == 0
+        return allocated(h.string(""))
+    if count == 1
+        let text: String = value_str(h, args.get(0))?
+        return allocated(h.string(text.as_view()))
+    let encoding: Value = args.get(1)
+    if not is_text(h, encoding)
+        var message: String = string_new()
+        format_into(@&message, "str() argument 'encoding' must be str, ")
+        format_into(@&message, "not {value_type_name(encoding)}")
+        return Err(type_error(message.as_view()))
+    if count == 3
+        let errors: Value = args.get(2)
+        if not is_text(h, errors)
+            var message: String = string_new()
+            format_into(@&message, "str() argument 'errors' must be str, ")
+            format_into(@&message, "not {value_type_name(errors)}")
+            return Err(type_error(message.as_view()))
+    let first: Value = args.get(0)
+    match bytes_text(h, first)
+        Some(text) => allocated(h.string(text.as_view()))
+        None =>
+            var message: String = string_new()
+            format_into(@&message, "decoding to str: need a bytes-like object, ")
+            format_into(@&message, "{value_type_name(first)} found")
+            Err(type_error(message.as_view()))
+
+# repr(x).
+pub fn builtin_repr(h: @&ValueHeap, args: @Vec<Value>) -> Result<Value, PyError>
+    let count: i64 = args.len
+    if count != 1
+        return Err(takes_one("repr", count))
+    let text: String = value_repr(h, args.get(0))?
+    allocated(h.string(text.as_view()))
+
+# len(x).
+pub fn builtin_len(h: @&ValueHeap, args: @Vec<Value>) -> Result<Value, PyError>
+    let count: i64 = args.len
+    if count != 1
+        return Err(takes_one("len", count))
+    let length: i64 = value_len(h, args.get(0))?
+    allocated(h.int(length))

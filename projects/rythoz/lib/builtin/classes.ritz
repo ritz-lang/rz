@@ -1,0 +1,345 @@
+# builtin/classes.ritz - the class hierarchy: every class, its bases and
+# its method resolution order.
+#
+# The class table registers the builtin classes from `BUILTIN_CLASSES` and
+# the exception hierarchy from `EXCEPTION_CLASSES`, each after its bases, and
+# adds the classes a program defines. Each class's MRO is computed once, when
+# the class is added, and stored (DESIGN.md §4.2): `mro` and `issubclass`
+# read the stored line and never allocate. A class handle the table did not
+# hand out is a bug in the VM, so it is a SystemError, not a made-up answer.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.value { ObjKind }
+import lib.builtin.attrs { AttrId }
+import lib.builtin.exceptions {
+    EXCEPTION_CLASSES, ExceptionKind, NO_PARENT, PyError, memory_error, system_error,
+    type_error,
+}
+import lib.builtin.handle { TypeId }
+import lib.builtin.mro { MergeError, c3_merge }
+import lib.builtin.strings { StringPool }
+
+# The module CPython reports for a builtin class, which its repr leaves out.
+pub const BUILTINS_MODULE: StrView = "builtins"
+
+# How many rows `BUILTIN_CLASSES` has.
+pub const BUILTIN_CLASS_COUNT: i64 = 19
+
+# The row of `object`.
+pub const OBJECT_ROW: i64 = 0
+
+# Row `FIRST_KIND_ROW + k` is the class of `ObjKind` k.
+pub const FIRST_KIND_ROW: i64 = 1
+
+# How many variants `lib.value`'s `ObjKind` has.
+pub const OBJ_KIND_COUNT: i64 = 13
+
+# A builtin class: its name and the row of its base, NO_PARENT for object.
+pub struct BuiltinClass
+    name: StrView
+    base: i16
+
+# `object`, the classes of the value kinds in `ObjKind` order, then the
+# iterator classes.
+pub const BUILTIN_CLASSES: [BUILTIN_CLASS_COUNT]BuiltinClass = [
+    BuiltinClass { name: "object", base: NO_PARENT },
+    BuiltinClass { name: "int", base: 0 },
+    BuiltinClass { name: "float", base: 0 },
+    BuiltinClass { name: "str", base: 0 },
+    BuiltinClass { name: "bytes", base: 0 },
+    BuiltinClass { name: "tuple", base: 0 },
+    BuiltinClass { name: "list", base: 0 },
+    BuiltinClass { name: "dict", base: 0 },
+    BuiltinClass { name: "set", base: 0 },
+    BuiltinClass { name: "function", base: 0 },
+    BuiltinClass { name: "type", base: 0 },
+    BuiltinClass { name: "generator", base: 0 },
+    BuiltinClass { name: "NoneType", base: 0 },
+    BuiltinClass { name: "bool", base: 1 },
+    BuiltinClass { name: "range", base: 0 },
+    BuiltinClass { name: "enumerate", base: 0 },
+    BuiltinClass { name: "zip", base: 0 },
+    BuiltinClass { name: "map", base: 0 },
+    BuiltinClass { name: "filter", base: 0 },
+]
+
+# One class. Its bases and MRO are ranges of the table's entry stores.
+struct PyClass
+    name: StrView               # outlives the table: a const, or kept in its pool
+    module: StrView
+    base_start: i64
+    base_len: i64
+    mro_start: i64              # the class itself, then its ancestors
+    mro_len: i64
+    attrs: Option<AttrId>       # the head of its attribute chain
+    builtin: bool               # a builtin class is immutable
+
+# What a new class is before its bases are checked and its MRO computed.
+struct NewClass
+    name: StrView
+    module: StrView
+    attrs: Option<AttrId>
+    builtin: bool
+
+# Owns every class of one interpreter run.
+pub struct ClassTable
+    classes: Vec<PyClass>
+    base_entries: Vec<TypeId>
+    mro_entries: Vec<TypeId>
+    names: StringPool               # user classes' names and modules
+    kind_classes: Vec<TypeId>       # indexed by ObjKind
+    exception_classes: Vec<TypeId>  # indexed by ExceptionKind
+    object_type: TypeId
+    type_type: TypeId
+
+# A table with every builtin class and exception registered, or MemoryError.
+pub fn class_table_new() -> Result<ClassTable, PyError>
+    var table: ClassTable = ClassTable {
+        classes: vec_new<PyClass>(),
+        base_entries: vec_new<TypeId>(),
+        mro_entries: vec_new<TypeId>(),
+        names: StringPool.new(),
+        kind_classes: vec_new<TypeId>(),
+        exception_classes: vec_new<TypeId>(),
+        object_type: TypeId { index: 0 },
+        type_type: TypeId { index: 0 },
+    }
+    table.register_builtins()?
+    table.register_exceptions()?
+    Ok(table)
+
+impl ClassTable
+    # The root class, `object`.
+    pub fn object_class(self: @ClassTable) -> TypeId
+        self.object_type
+
+    # The class of classes, `type`.
+    pub fn type_class(self: @ClassTable) -> TypeId
+        self.type_type
+
+    # The builtin class of a heap value of `kind`.
+    pub fn kind_class(self: @ClassTable, kind: ObjKind) -> TypeId
+        self.kind_classes[kind as u8 as i64]
+
+    # The class of the builtin exception `kind`.
+    pub fn exception_class(self: @ClassTable, kind: ExceptionKind) -> TypeId
+        self.exception_classes[kind as u8 as i64]
+
+    # The class of a raised error.
+    pub fn error_class(self: @ClassTable, error: @PyError) -> TypeId
+        match error.class()
+            Builtin(kind) => self.exception_class(kind)
+            User(class) => class
+
+    # True when `except cls:` catches `error`: its class is `cls` or derives
+    # from it.
+    pub fn error_matches(
+        self: @ClassTable,
+        error: @PyError,
+        cls: TypeId
+    ) -> Result<bool, PyError>
+        self.issubclass(self.error_class(error), cls)
+
+    # A class's `__name__`.
+    pub fn type_name(self: @ClassTable, id: TypeId) -> Result<StrView, PyError>
+        let found: PyClass = self.class(id)?
+        Ok(found.name)
+
+    # The name a repr shows: `int` for a builtin, `module.Name` otherwise.
+    pub fn display_name(self: @ClassTable, id: TypeId) -> Result<String, PyError>
+        let found: PyClass = self.class(id)?
+        var out: String = string_new()
+        if found.module.eq(BUILTINS_MODULE)
+            format_into(@&out, "{found.name}")
+        else
+            format_into(@&out, "{found.module}.{found.name}")
+        Ok(out)
+
+    # True for a builtin class, which is immutable.
+    pub fn is_builtin_type(self: @ClassTable, id: TypeId) -> Result<bool, PyError>
+        let found: PyClass = self.class(id)?
+        Ok(found.builtin)
+
+    # A class's direct bases, `__bases__`, lent from the table.
+    pub fn bases_of(self: @ClassTable, id: TypeId) -> Result<Span<TypeId>, PyError>
+        let found: PyClass = self.class(id)?
+        let end: i64 = found.base_start + found.base_len
+        Ok(span_from_vec(@self.base_entries).slice(found.base_start, end))
+
+    # A class's C3 linearisation, `__mro__`, lent from the table.
+    pub fn mro(self: @ClassTable, id: TypeId) -> Result<Span<TypeId>, PyError>
+        let found: PyClass = self.class(id)?
+        Ok(self.mro_line(found))
+
+    # `issubclass(a, b)`: True when `b` is in `a`'s MRO.
+    pub fn issubclass(self: @ClassTable, a: TypeId, b: TypeId) -> Result<bool, PyError>
+        let found: PyClass = self.class(a)?
+        self.class(b)?
+        Ok(position(self.mro_line(found), b).is_some())
+
+    # The head of a class's own attribute chain.
+    pub fn attrs_of(self: @ClassTable, id: TypeId) -> Result<Option<AttrId>, PyError>
+        let found: PyClass = self.class(id)?
+        Ok(found.attrs)
+
+    # Make `head` the head of a class's attribute chain.
+    pub fn set_attrs(self: @&ClassTable, id: TypeId, head: AttrId) -> Result<(), PyError>
+        self.class(id)?
+        self.classes[id.index].attrs = Some(head)
+        Ok(())
+
+    # Add the class `name` of `module`, deriving from `bases` (`object` when
+    # empty), whose attribute chain starts at `attrs`. TypeError for a
+    # repeated base or a hierarchy C3 cannot order; then nothing is stored.
+    pub fn add(
+        self: @&ClassTable,
+        name: StrView,
+        module: StrView,
+        bases: [TypeId],
+        attrs: Option<AttrId>
+    ) -> Result<TypeId, PyError>
+        let kept_name: StrView = self.names.add(name)?
+        let kept_module: StrView = self.names.add(module)?
+        let class: NewClass = NewClass {
+            name: kept_name,
+            module: kept_module,
+            attrs: attrs,
+            builtin: false,
+        }
+        if bases.len == 0
+            let implicit: [1]TypeId = [self.object_type]
+            return self.add_class(class, @implicit)
+        self.add_class(class, bases)
+
+    # One class, or SystemError for a handle the table never made.
+    fn class(self: @ClassTable, id: TypeId) -> Result<PyClass, PyError>
+        if id.index < 0 or id.index >= self.classes.len
+            return Err(system_error("invalid class handle"))
+        Ok(self.classes[id.index])
+
+    # The stored MRO of `found`.
+    fn mro_line(self: @ClassTable, found: PyClass) -> Span<TypeId>
+        let end: i64 = found.mro_start + found.mro_len
+        span_from_vec(@self.mro_entries).slice(found.mro_start, end)
+
+    # Register `BUILTIN_CLASSES`, each after its base, and fill `kind_classes`.
+    fn register_builtins(self: @&ClassTable) -> Result<(), PyError>
+        var rows: Vec<TypeId> = vec_new<TypeId>()       # the class of each row
+        for row in BUILTIN_CLASSES
+            var bases: Vec<TypeId> = vec_new<TypeId>()
+            if row.base != NO_PARENT
+                if not bases.push(rows[row.base as i64])
+                    return Err(memory_error())
+            let id: TypeId = self.add_builtin(row.name, @bases)?
+            if not rows.push(id)
+                return Err(memory_error())
+        self.object_type = rows[OBJECT_ROW]
+        for kind in 0..OBJ_KIND_COUNT
+            if not self.kind_classes.push(rows[FIRST_KIND_ROW + kind])
+                return Err(memory_error())
+        self.type_type = self.kind_class(ObjKind.Type)
+        Ok(())
+
+    # Register `EXCEPTION_CLASSES`, each after its bases, and fill
+    # `exception_classes`.
+    fn register_exceptions(self: @&ClassTable) -> Result<(), PyError>
+        for row in EXCEPTION_CLASSES
+            var bases: Vec<TypeId> = vec_new<TypeId>()
+            var first: TypeId = self.object_type
+            if row.parent != NO_PARENT
+                first = self.exception_classes[row.parent as i64]
+            if not bases.push(first)
+                return Err(memory_error())
+            if row.second_parent != NO_PARENT
+                if not bases.push(self.exception_classes[row.second_parent as i64])
+                    return Err(memory_error())
+            let id: TypeId = self.add_builtin(row.name, @bases)?
+            if not self.exception_classes.push(id)
+                return Err(memory_error())
+        Ok(())
+
+    # Add a builtin class, with no attributes. `name` is a const.
+    fn add_builtin(self: @&ClassTable, name: StrView, bases: [TypeId]) -> Result<TypeId, PyError>
+        let class: NewClass = NewClass {
+            name: name,
+            module: BUILTINS_MODULE,
+            attrs: None,
+            builtin: true,
+        }
+        self.add_class(class, bases)
+
+    # Validate `bases`, compute the MRO, and store `class` with them. On any
+    # error nothing is stored.
+    fn add_class(self: @&ClassTable, class: NewClass, bases: [TypeId]) -> Result<TypeId, PyError>
+        for i in 0..bases.len
+            let base: PyClass = self.class(bases[i])?
+            for j in 0..i
+                if bases[j].same(bases[i])
+                    var message: String = string_new()
+                    format_into(@&message, "duplicate base class {base.name}")
+                    return Err(type_error(message.as_view()))
+        let merged: Vec<TypeId> = self.merge_bases(bases)?
+        let id: TypeId = TypeId { index: self.classes.len }
+        let base_mark: i64 = self.base_entries.len
+        let mro_mark: i64 = self.mro_entries.len
+        let stored: PyClass = PyClass {
+            name: class.name,
+            module: class.module,
+            base_start: base_mark,
+            base_len: bases.len,
+            mro_start: mro_mark,
+            mro_len: merged.len + 1,
+            attrs: class.attrs,
+            builtin: class.builtin,
+        }
+        var pushed: bool = self.mro_entries.push(id)
+        for ancestor in merged
+            pushed = pushed and self.mro_entries.push(ancestor)
+        for base in bases
+            pushed = pushed and self.base_entries.push(base)
+        if pushed and self.classes.push(stored)
+            return Ok(id)
+        self.base_entries.truncate(base_mark)
+        self.mro_entries.truncate(mro_mark)
+        Err(memory_error())
+
+    # The C3 merge of the bases' stored MROs and the base list itself.
+    fn merge_bases(self: @ClassTable, bases: [TypeId]) -> Result<Vec<TypeId>, PyError>
+        var lines: Vec<Span<TypeId>> = vec_new<Span<TypeId>>()
+        for base in bases
+            let found: PyClass = self.class(base)?
+            if not lines.push(self.mro_line(found))
+                return Err(memory_error())
+        if not lines.push(bases)
+            return Err(memory_error())
+        match c3_merge(@lines)
+            Ok(merged) => Ok(merged)
+            Err(reason) =>
+                match reason
+                    Inconsistent(heads) => Err(self.mro_error(@heads)?)
+                    OutOfMemory => Err(memory_error())
+
+    # CPython's TypeError for a hierarchy C3 cannot order, naming the heads
+    # the merge got stuck on.
+    fn mro_error(self: @ClassTable, heads: [TypeId]) -> Result<PyError, PyError>
+        var message: String = string_new()
+        format_into(@&message, "Cannot create a consistent method resolution order (MRO) ")
+        format_into(@&message, "for bases ")
+        for i in 0..heads.len
+            if i > 0
+                format_into(@&message, ", ")
+            format_into(@&message, "{self.type_name(heads[i])?}")
+        Ok(type_error(message.as_view()))
+
+# Where `id` sits in `line`, or None.
+pub fn position(line: [TypeId], id: TypeId) -> Option<i64>
+    for i in 0..line.len
+        if line[i].same(id)
+            return Some(i)
+    None
