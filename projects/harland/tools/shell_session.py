@@ -211,7 +211,8 @@ SESSION = [
     ("ls -1 /sys/pci", "ls lists the guest's PCI devices under /sys/pci",
      lambda ls: any(line.startswith("0000:") for line in _listing(ls))),
     ("ping --help", "prints usage",
-     lambda ls: [line for line in ls if line] == ["Usage: ping [-c N] <address>"]),
+     lambda ls: [line for line in ls if line]
+     == ["Usage: ping [-6] [-c N] [-i secs] [-W secs] <addr|host>"]),
     # No network service runs in this boot, so ping's first call (NetAttach)
     # answers NoDev (#4751).
     ("ping 1.1.1.1", "reports NetAttach NoDev with no network service",
