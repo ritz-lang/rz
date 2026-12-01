@@ -12,6 +12,7 @@ import ritzlib.strview { StrView }
 import ritzlib.option
 import ritzlib.net_addr { Ipv6Addr }
 import netstack.bytes { be16_get, be16_put }
+import netstack.ipv6 { NextHeader, IPV6_HEADER_LEN, ipv6_header_write }
 import netstack.icmpv6 {
     UnreachableCode, TimeExceededCode,
     icmpv6_echo_reply_write,
@@ -22,6 +23,7 @@ import ping_cli {
     PingCommand, PingOptions, PingTarget, PingStats, ProbeFault, ReplyMatch,
     ECHO_IDENTIFIER, ECHO_TIMESTAMP_LEN,
     parse_command, stats_new, build_echo_request, match_reply, exit_code,
+    match_packet_reply, echo_data_len,
     EXIT_REPLIES, EXIT_NONE,
 }
 
@@ -400,6 +402,83 @@ fn test_error_for_another_probe_is_stale() -> i32
     match match_incoming(source, n, 4)
         ReplyMatch.Stale => 0
         _ => 1
+
+# ============================================================================
+# The whole IPv6 packet netd returns for an APP_PING over IPv6
+# ============================================================================
+
+var g_packet: [2048]u8
+
+# A whole IPv6 packet: an echo reply from peer() to us() with `id`/`seq`.
+[[test_helper]]
+fn reply_packet(id: u16, seq: u16, payload: [u8]) -> [u8]
+    let out: [u8] = @g_packet
+    let s = peer()
+    let d = us()
+    let at = IPV6_HEADER_LEN
+    let n: i64 = match icmpv6_echo_reply_write(out[at..out.len], @s, @d, id, seq, payload)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "the reply writes"
+            0
+    match ipv6_header_write(out, s, d, NextHeader.Icmpv6, 64, n)
+        Ok(_) => out[0..IPV6_HEADER_LEN + n]
+        Err(_) =>
+            assert false, "the header writes"
+            out[0..0]
+
+# The packet's own pseudo-header makes a matching reply a Reply.
+[[test]]
+fn test_packet_reply_matches() -> i32
+    let p = peer()
+    let packet = reply_packet(ECHO_IDENTIFIER, 4, "abcdefgh")
+    match match_packet_reply(@p, 4, packet)
+        ReplyMatch.Reply => 0
+        _ => 1
+
+# A packet whose ICMPv6 sequence is another probe's is Stale.
+[[test]]
+fn test_packet_reply_for_another_probe_is_stale() -> i32
+    let p = peer()
+    let packet = reply_packet(ECHO_IDENTIFIER, 3, "abcdefgh")
+    match match_packet_reply(@p, 4, packet)
+        ReplyMatch.Stale => 0
+        _ => 1
+
+# A packet whose ICMPv6 checksum does not verify over the header's
+# addresses is Stale.
+[[test]]
+fn test_packet_reply_bad_checksum_is_stale() -> i32
+    let packet = reply_packet(ECHO_IDENTIFIER, 4, "abcdefgh")
+    let out: [u8] = @g_packet
+    out[IPV6_HEADER_LEN + 8] = out[IPV6_HEADER_LEN + 8] ^ 0xFF
+    let p = peer()
+    match match_packet_reply(@p, 4, out[0..packet.len])
+        ReplyMatch.Stale => 0
+        _ => 1
+
+# A packet whose next header is not ICMPv6 is Stale.
+[[test]]
+fn test_packet_reply_with_another_next_header_is_stale() -> i32
+    let out: [u8] = @g_packet
+    let s = peer()
+    let d = us()
+    let n = match ipv6_header_write(out, s, d, NextHeader.Udp, 64, 8)
+        Ok(n) => n
+        Err(_) => return 1
+    let p = peer()
+    match match_packet_reply(@p, 4, out[0..n])
+        ReplyMatch.Stale => 0
+        _ => 1
+
+# The echoed payload length is the ICMPv6 message less its header.
+[[test]]
+fn test_packet_reply_echo_data_len() -> i32
+    let packet = reply_packet(ECHO_IDENTIFIER, 4, "abcdefgh")
+    let empty: [0]u8 = []
+    assert echo_data_len(packet) == ECHO_TIMESTAMP_LEN, "eight echoed bytes"
+    assert echo_data_len(@empty) == 0, "a packet that does not parse has none"
+    0
 
 # ============================================================================
 # A fake run: replies, a loss, and the exit statuses
