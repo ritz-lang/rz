@@ -1,0 +1,836 @@
+# deckard's pack index tests: git's own `.idx` files and hostile bytes.
+#
+# `ofs.idx` and `ref.idx` were written by git 2.53.0 (`git index-pack`) beside
+# the two packs of the same 73-object history. `git verify-pack -v`'s object
+# list is each `.manifest`: `<id> <type> <offset> <size>`, in id order. Opening
+# the index and reading every object through the pack reader must reproduce
+# that listing byte for byte, and the CRCs the index stores must cover the
+# pack's own entry spans. The synthetic indexes cover what git does not write:
+# a 64-bit offset table, an out-of-range slot, an unsorted id table and a
+# lying fanout.
+
+import ritzlib.cmp { Ordering }
+import squeeze.crc32 { crc32 }
+import ritzlib.fs { read_file, unlink, write_file }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+
+import cryptosec.sha1 { sha1_plain }
+import cryptosec.sha256 { Sha256 }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { ObjectKind }
+import lib.odb.store { ObjectBuf }
+import lib.pack.idx { IndexError, PackEntry, PackIndex, PrefixError }
+import lib.pack.reader { PackFile }
+
+const T_OFS_PACK: StrView = "test/fixtures/pack/ofs.pack"
+const T_OFS_IDX: StrView = "test/fixtures/pack/ofs.idx"
+const T_OFS_MANIFEST: StrView = "test/fixtures/pack/ofs.manifest"
+const T_REF_PACK: StrView = "test/fixtures/pack/ref.pack"
+const T_REF_IDX: StrView = "test/fixtures/pack/ref.idx"
+const T_REF_MANIFEST: StrView = "test/fixtures/pack/ref.manifest"
+
+const T_PACK_OBJECT_COUNT: i64 = 73
+const T_SHA1_LEN: i64 = 20
+const T_SHA256_LEN: i64 = 32
+const T_IDX_HEADER_LEN: i64 = 8
+const T_FANOUT_BYTES: i64 = 1024
+const T_HIGH_BIT: i64 = 0x80000000
+const T_WIDE_OFFSET: i64 = 2147483650          # 2 GiB + 2, which a 31-bit field cannot hold
+const T_SMALL_OFFSET: i64 = 16
+const T_IDS_AT: i64 = T_IDX_HEADER_LEN + T_FANOUT_BYTES
+
+# One line of a manifest: the object verify-pack listed, in id order.
+struct Row
+    id: ObjectId
+    kind: ObjectKind
+    offset: i64
+    size: i64
+
+# A deterministic byte source: xorshift64, so a failure can be reproduced.
+struct Rng
+    state: u64
+
+fn rng_new(seed: u64) -> Rng
+    Rng { state: seed }
+
+impl Rng
+    fn next(self: @&Rng) -> u64
+        var x: u64 = self.state
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        self.state = x
+        x
+
+[[test_helper]]
+fn read_bytes(path: StrView) -> Vec<u8>
+    match read_file(path)
+        Ok(text) =>
+            let raw: [u8] = text.as_view().as_bytes()
+            var out: Vec<u8> = vec_with_cap<u8>(raw.len)
+            out.push_span(raw)
+            out
+        Err(_) =>
+            assert false, "the fixture is readable"
+            pass
+            vec_new<u8>()
+
+# Split `line` on spaces, keeping each non-empty word in order.
+fn split_words(line: StrView, out: @&Vec<StrView>)
+    var rest: StrView = line.trim()
+    while not rest.is_empty()
+        match rest.split_once(' ')
+            Some(pair) =>
+                if not pair.before.is_empty()
+                    out.push(pair.before)
+                rest = pair.after.trim_start()
+            None =>
+                out.push(rest)
+                rest = ""
+
+# `path`'s lines as `Row`s, in the manifest's (id) order.
+[[test_helper]]
+fn load_manifest(path: StrView) -> Vec<Row>
+    let text: String = match read_file(path)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the manifest is readable"
+            pass
+            string_new()
+    var rows: Vec<Row> = vec_new<Row>()
+    var rest: StrView = text.as_view()
+    while not rest.trim().is_empty()
+        let pair = rest.split_once('\n')
+        let line: StrView = match pair
+            Some(p) => p.before
+            None => rest
+        rest = match pair
+            Some(p) => p.after
+            None => ""
+        var words: Vec<StrView> = vec_new<StrView>()
+        split_words(line, @&words)
+        if words.len >= 4
+            let id: ObjectId = match ObjectId.parse(words.get(0))
+                Ok(value) => value
+                Err(_) =>
+                    assert false, "the manifest names an object id"
+                    pass
+                    ObjectId.Sha1([0; 20])
+            let kind: ObjectKind = match ObjectKind.from_name(words.get(1))
+                Some(value) => value
+                None =>
+                    assert false, "the manifest names an object type"
+                    pass
+                    ObjectKind.Blob
+            let offset: i64 = words.get(2).parse_i64().unwrap_or(0 - 1)
+            let size: i64 = words.get(3).parse_i64().unwrap_or(0 - 1)
+            assert offset >= 0, "the manifest names an offset"
+            assert size >= 0, "the manifest names a size"
+            rows.push(Row { id: id, kind: kind, offset: offset, size: size })
+    rows
+
+# The index at `path` and the pack it names, read back through the reader.
+[[test_helper]]
+fn verify_pack_against_manifest(pack_path: StrView, idx_path: StrView, manifest_path: StrView)
+    let rows: Vec<Row> = load_manifest(manifest_path)
+    match PackIndex.open(idx_path, HashKind.Sha1)
+        Ok(index) =>
+            match PackFile.open(pack_path, HashKind.Sha1, index.entries())
+                Ok(opened) =>
+                    var pack: PackFile = opened
+                    var buf: ObjectBuf = ObjectBuf.new()
+                    for i in 0..rows.len
+                        let row: Row = rows.get(i)
+                        match index.find(row.id)
+                            Some(entry) =>
+                                assert entry.offset() == row.offset, "the offset verify-pack lists"
+                            None =>
+                                assert false, "the index holds every manifest id"
+                        match pack.entry_header(row.offset)
+                            Ok(header) =>
+                                assert header.size() == row.size, "the size verify-pack lists"
+                                assert header.offset() == row.offset, "the entry's offset"
+                            Err(_) =>
+                                assert false, "every entry has a readable header"
+                        match pack.get(row.id, @&buf)
+                            Ok(obj) =>
+                                assert obj.kind() == row.kind, "the type verify-pack lists"
+                            Err(_) =>
+                                assert false, "every object decodes and hashes"
+                Err(_) =>
+                    assert false, "the fixture pack opens"
+        Err(_) =>
+            assert false, "the fixture index opens"
+
+# Every stored CRC-32 must cover its entry's bytes in the pack: from the
+# entry's offset to the next entry's, the last to the trailer.
+[[test_helper]]
+fn verify_pack_crcs(pack_path: StrView, idx_path: StrView)
+    match PackIndex.open(idx_path, HashKind.Sha1)
+        Ok(index) =>
+            let pack: Vec<u8> = read_bytes(pack_path)
+            let entries: Vec<PackEntry> = index.entries()
+            var order: Vec<PackEntry> = vec_with_cap<PackEntry>(entries.len)
+            for i in 0..entries.len
+                order.push(entries.get(i))
+            sort_by_offset(@&order)
+            let data_end: i64 = pack.len - T_SHA1_LEN
+            for i in 0..order.len
+                let entry: PackEntry = order.get(i)
+                var end: i64 = data_end
+                if i + 1 < order.len
+                    end = order.get(i + 1).offset()
+                let span: [u8] = pack.as_view().as_bytes().slice(entry.offset(), end)
+                # squeeze's CRC-32: the package already links it, and a build
+                # cannot carry ritzlib's same-named copy beside it.
+                let actual: u32 = crc32(span.ptr, span.len)
+                match index.crc_of(entry.id())
+                    Some(wanted) =>
+                        assert actual == wanted, "the CRC verify-pack stores"
+                    None =>
+                        assert false, "every entry has a CRC"
+        Err(_) =>
+            assert false, "the fixture index opens"
+
+# Insertion sort by pack offset, so each entry's CRC span ends where the next
+# one begins.
+fn sort_by_offset(entries: @&Vec<PackEntry>)
+    for i in 1..entries.len
+        let value: PackEntry = entries.get(i)
+        var j: i64 = i - 1
+        while j >= 0 and entries.get(j).offset() > value.offset()
+            entries.set(j + 1, entries.get(j))
+            j -= 1
+        entries.set(j + 1, value)
+
+fn zero_id() -> ObjectId
+    var raw: [20]u8 = [0; 20]
+    ObjectId.Sha1(raw)
+
+fn zero_sha1_checksum() -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    for i in 0..T_SHA1_LEN
+        out.push(0)
+    out
+
+fn sha1_id(first: u8) -> ObjectId
+    var raw: [20]u8 = [0; 20]
+    raw[0] = first
+    ObjectId.Sha1(raw)
+
+fn sha256_id(first: u8) -> ObjectId
+    var raw: [32]u8 = [0; 32]
+    raw[0] = first
+    ObjectId.Sha256(raw)
+
+fn first_byte(id: ObjectId) -> i64
+    match id
+        Sha1(bytes) => bytes[0] as i64
+        Sha256(bytes) => bytes[0] as i64
+
+fn push_u32_be(out: @&Vec<u8>, value: i64)
+    out.push(((value >> 24) & 0xff) as u8)
+    out.push(((value >> 16) & 0xff) as u8)
+    out.push(((value >> 8) & 0xff) as u8)
+    out.push((value & 0xff) as u8)
+
+fn push_u64_be(out: @&Vec<u8>, value: u64)
+    out.push(((value >> 56) & 0xff) as u8)
+    out.push(((value >> 48) & 0xff) as u8)
+    out.push(((value >> 40) & 0xff) as u8)
+    out.push(((value >> 32) & 0xff) as u8)
+    out.push(((value >> 24) & 0xff) as u8)
+    out.push(((value >> 16) & 0xff) as u8)
+    out.push(((value >> 8) & 0xff) as u8)
+    out.push((value & 0xff) as u8)
+
+# A complete index v2. `ids` is written as given (a test may pass an unsorted
+# list); the fanout counts their first bytes, so it stays consistent.
+fn build_index(
+    kind: HashKind,
+    ids: Vec<ObjectId>,
+    crcs: Vec<u32>,
+    offsets: Vec<i64>,
+    pack_checksum: Vec<u8>
+) -> Vec<u8>
+    var counts: [256]i64 = [0; 256]
+    for i in 0..ids.len
+        counts[first_byte(ids.get(i))] += 1
+    var out: Vec<u8> = vec_new<u8>()
+    out.push(0xff)
+    out.push(0x74)
+    out.push(0x4f)
+    out.push(0x63)
+    push_u32_be(@&out, 2)
+    var total: i64 = 0
+    for b in 0..256
+        total += counts[b]
+        push_u32_be(@&out, total)
+    for i in 0..ids.len
+        ids.get(i).write_raw(@&out)
+    for i in 0..crcs.len
+        push_u32_be(@&out, crcs.get(i) as i64)
+    var wide: Vec<u64> = vec_new<u64>()
+    for i in 0..offsets.len
+        let offset: i64 = offsets.get(i)
+        if offset < T_HIGH_BIT
+            push_u32_be(@&out, offset)
+        else
+            let slot: i64 = wide.len
+            push_u32_be(@&out, T_HIGH_BIT + slot)
+            wide.push(offset as u64)
+    for i in 0..wide.len
+        push_u64_be(@&out, wide.get(i))
+    out.push_span(pack_checksum.as_view().as_bytes())
+    append_checksum(@&out, kind)
+    out
+
+# Replace the trailing hash with the hash of everything before it.
+fn resign(bytes: @&Vec<u8>, kind: HashKind)
+    match kind
+        Sha1 =>
+            let body: [u8] = bytes.as_view().as_bytes().slice(0, bytes.len - T_SHA1_LEN)
+            let digest: [20]u8 = sha1_plain(body)
+            for i in 0..T_SHA1_LEN
+                bytes.set(bytes.len - T_SHA1_LEN + i, digest[i])
+        Sha256 =>
+            let body: [u8] = bytes.as_view().as_bytes().slice(0, bytes.len - T_SHA256_LEN)
+            var hasher: Sha256 = Sha256.new()
+            hasher.update(body)
+            let digest: [32]u8 = hasher.finish()
+            for i in 0..T_SHA256_LEN
+                bytes.set(bytes.len - T_SHA256_LEN + i, digest[i])
+
+# Append the hash of everything already written.
+fn append_checksum(out: @&Vec<u8>, kind: HashKind)
+    match kind
+        Sha1 =>
+            let digest: [20]u8 = sha1_plain(out.as_view().as_bytes())
+            for i in 0..T_SHA1_LEN
+                out.push(digest[i])
+        Sha256 =>
+            var hasher: Sha256 = Sha256.new()
+            hasher.update(out.as_view().as_bytes())
+            let digest: [32]u8 = hasher.finish()
+            for i in 0..T_SHA256_LEN
+                out.push(digest[i])
+
+[[test_helper]]
+fn write_scratch(suffix: StrView, bytes: StrView) -> String
+    let path: String = sandbox_path("packidx", suffix)
+    match write_file(path.as_view(), bytes)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch index is writable"
+            pass
+    path
+
+# --- git's own indexes ---
+
+[[test]]
+fn test_pack_idx_reads_a_git_index() -> i32
+    match PackIndex.open(T_OFS_IDX, HashKind.Sha1)
+        Ok(index) =>
+            assert index.count() == T_PACK_OBJECT_COUNT, "the fanout's object count"
+            assert index.checksum_ok(), "a git index verifies its trailing hash"
+            match index.hash_kind()
+                HashKind.Sha1 => pass
+                HashKind.Sha256 =>
+                    assert false, "the fixture index is SHA-1"
+        Err(_) =>
+            assert false, "the git index opens"
+    0
+
+# The id table is verify-pack's order and every offset agrees with its listing.
+[[test]]
+fn test_pack_idx_tables_match_verify_pack() -> i32
+    let rows: Vec<Row> = load_manifest(T_OFS_MANIFEST)
+    match PackIndex.open(T_OFS_IDX, HashKind.Sha1)
+        Ok(index) =>
+            let entries: Vec<PackEntry> = index.entries()
+            assert entries.len == rows.len, "every manifest object is an entry"
+            for i in 0..rows.len
+                let row: Row = rows.get(i)
+                let entry: PackEntry = entries.get(i)
+                assert entry.id().same(row.id), "the index is in id order"
+                assert entry.offset() == row.offset, "the offset verify-pack lists"
+                match index.find(row.id)
+                    Some(found) =>
+                        assert found.offset() == row.offset, "find gives the same offset"
+                    None =>
+                        assert false, "every manifest id is in the index"
+        Err(_) =>
+            assert false, "the fixture index opens"
+    0
+
+[[test]]
+fn test_pack_idx_reads_every_object_through_the_pack() -> i32
+    verify_pack_against_manifest(T_OFS_PACK, T_OFS_IDX, T_OFS_MANIFEST)
+    verify_pack_against_manifest(T_REF_PACK, T_REF_IDX, T_REF_MANIFEST)
+    0
+
+[[test]]
+fn test_pack_idx_crcs_cover_their_pack_entries() -> i32
+    verify_pack_crcs(T_OFS_PACK, T_OFS_IDX)
+    verify_pack_crcs(T_REF_PACK, T_REF_IDX)
+    0
+
+[[test]]
+fn test_pack_idx_stores_the_pack_checksum() -> i32
+    let pack: Vec<u8> = read_bytes(T_OFS_PACK)
+    match PackIndex.open(T_OFS_IDX, HashKind.Sha1)
+        Ok(index) =>
+            let stored: [u8] = index.pack_checksum()
+            assert stored.len == T_SHA1_LEN, "a SHA-1 pack checksum"
+            for i in 0..T_SHA1_LEN
+                let want: u8 = pack.get(pack.len - T_SHA1_LEN + i)
+                assert stored.get(i) == want, "the pack's trailer hash"
+        Err(_) =>
+            assert false, "the fixture index opens"
+    0
+
+# --- lookup ---
+
+[[test]]
+fn test_pack_idx_finds_ids_and_ignores_another_hash_kind() -> i32
+    match PackIndex.open(T_OFS_IDX, HashKind.Sha1)
+        Ok(index) =>
+            let first: PackEntry = index.entries().get(0)
+            assert index.contains(first.id()), "an indexed id is present"
+            match index.find(first.id())
+                Some(found) =>
+                    assert found.offset() == first.offset(), "find returns its entry"
+                None =>
+                    assert false, "find returns the first entry"
+            assert not index.contains(zero_id()), "a made-up id is absent"
+            assert not index.contains(sha256_id(0x06)), "an id of another kind is absent"
+        Err(_) =>
+            assert false, "the fixture index opens"
+    0
+
+[[test]]
+fn test_pack_idx_resolves_a_unique_prefix() -> i32
+    let rows: Vec<Row> = load_manifest(T_OFS_MANIFEST)
+    let expected: ObjectId = rows.get(0).id
+    match PackIndex.open(T_OFS_IDX, HashKind.Sha1)
+        Ok(index) =>
+            match index.resolve_prefix("0643")
+                Ok(found) =>
+                    match found
+                        Some(id) =>
+                            assert id.same(expected), "the unique prefix's id"
+                        None =>
+                            assert false, "0643 names one object"
+                Err(_) =>
+                    assert false, "0643 is unambiguous"
+            # An odd number of digits is a nibble prefix, not an error.
+            match index.resolve_prefix("0643a")
+                Ok(found) =>
+                    match found
+                        Some(id) =>
+                            assert id.same(expected), "the odd-length prefix's id"
+                        None =>
+                            assert false, "0643a names one object"
+                Err(_) =>
+                    assert false, "0643a is unambiguous"
+            # The whole id resolves to itself.
+            let full: String = expected.to_hex()
+            match index.resolve_prefix(full.as_view())
+                Ok(found) =>
+                    match found
+                        Some(id) =>
+                            assert id.same(expected), "a full id names its object"
+                        None =>
+                            assert false, "a full id names one object"
+                Err(_) =>
+                    assert false, "a full id is unambiguous"
+        Err(_) =>
+            assert false, "the fixture index opens"
+    0
+
+[[test]]
+fn test_pack_idx_reports_an_ambiguous_prefix() -> i32
+    let rows: Vec<Row> = load_manifest(T_OFS_MANIFEST)
+    # The fixture's first two ids both begin with `0`.
+    let first: ObjectId = rows.get(0).id
+    let second: ObjectId = rows.get(1).id
+    match PackIndex.open(T_OFS_IDX, HashKind.Sha1)
+        Ok(index) =>
+            match index.resolve_prefix("0")
+                Ok(_) =>
+                    assert false, "0 names more than one object"
+                Err(e) =>
+                    match e
+                        PrefixError.Ambiguous(candidates, total) =>
+                            assert total == 2, "two objects begin with 0"
+                            assert candidates.len == 2, "both candidates are listed"
+                            var saw_first: bool = false
+                            var saw_second: bool = false
+                            for id in candidates
+                                if id.same(first)
+                                    saw_first = true
+                                if id.same(second)
+                                    saw_second = true
+                            assert saw_first, "the first candidate"
+                            assert saw_second, "the second candidate"
+                        _ =>
+                            assert false, "an ambiguous prefix is Ambiguous"
+        Err(_) =>
+            assert false, "the fixture index opens"
+    0
+
+[[test]]
+fn test_pack_idx_rejects_a_bad_prefix() -> i32
+    match PackIndex.open(T_OFS_IDX, HashKind.Sha1)
+        Ok(index) =>
+            match index.resolve_prefix("")
+                Ok(_) =>
+                    assert false, "an empty prefix is an error"
+                Err(e) =>
+                    match e
+                        PrefixError.Empty => pass
+                        _ =>
+                            assert false, "an empty prefix is Empty"
+            match index.resolve_prefix("0g")
+                Ok(_) =>
+                    assert false, "a non-hex prefix is an error"
+                Err(e) =>
+                    match e
+                        PrefixError.BadDigit(c) =>
+                            assert c == 'g', "names the bad digit"
+                        _ =>
+                            assert false, "a non-hex prefix is BadDigit"
+            var long: String = string_new()
+            for i in 0..41
+                long.push('a')
+            match index.resolve_prefix(long.as_view())
+                Ok(_) =>
+                    assert false, "an over-long prefix is an error"
+                Err(e) =>
+                    match e
+                        PrefixError.TooLong(given, most) =>
+                            assert given == 41, "the given length"
+                            assert most == 40, "a SHA-1 id's hex length"
+                        _ =>
+                            assert false, "an over-long prefix is TooLong"
+        Err(_) =>
+            assert false, "the fixture index opens"
+    0
+
+[[test]]
+fn test_pack_idx_orders_ids_by_raw_bytes() -> i32
+    let low: ObjectId = sha1_id(0x04)
+    let high: ObjectId = sha1_id(0x05)
+    assert low.compare(high).is_lt(), "a lower byte orders first"
+    assert high.compare(low).is_gt(), "a higher byte orders last"
+    assert low.compare(low).is_eq(), "an id equals itself"
+    0
+
+# --- corruption git does not write ---
+
+[[test]]
+fn test_pack_idx_rejects_bad_magic() -> i32
+    var bytes: Vec<u8> = read_bytes(T_OFS_IDX)
+    bytes.set(0, 'X')
+    let path: String = write_scratch("magic", bytes.as_view())
+    let opened = PackIndex.open(path.as_view(), HashKind.Sha1)
+    assert unlink(path.as_view()).is_ok(), "the scratch file is removed"
+    match opened
+        Ok(_) =>
+            assert false, "a bad magic is refused"
+        Err(e) =>
+            match e
+                IndexError.BadMagic => pass
+                _ =>
+                    assert false, "a bad magic is BadMagic"
+    0
+
+[[test]]
+fn test_pack_idx_rejects_unknown_version() -> i32
+    var bytes: Vec<u8> = read_bytes(T_OFS_IDX)
+    bytes.set(4, 0)
+    bytes.set(5, 0)
+    bytes.set(6, 0)
+    bytes.set(7, 3)
+    let path: String = write_scratch("version", bytes.as_view())
+    let opened = PackIndex.open(path.as_view(), HashKind.Sha1)
+    assert unlink(path.as_view()).is_ok(), "the scratch file is removed"
+    match opened
+        Ok(_) =>
+            assert false, "version 3 is refused"
+        Err(e) =>
+            match e
+                IndexError.UnsupportedVersion(version) =>
+                    assert version == 3, "names the version"
+                _ =>
+                    assert false, "an unknown version is UnsupportedVersion"
+    0
+
+[[test]]
+fn test_pack_idx_rejects_bad_checksum() -> i32
+    var bytes: Vec<u8> = read_bytes(T_OFS_IDX)
+    # A CRC table byte: changing it cannot disturb the order or the fanout, so
+    # the trailing hash is what rejects the file.
+    let crcs_at: i64 = T_IDS_AT + T_PACK_OBJECT_COUNT * T_SHA1_LEN
+    bytes.set(crcs_at + 10, bytes.get(crcs_at + 10) ^ 0xff)
+    let path: String = write_scratch("checksum", bytes.as_view())
+    let opened = PackIndex.open(path.as_view(), HashKind.Sha1)
+    assert unlink(path.as_view()).is_ok(), "the scratch file is removed"
+    match opened
+        Ok(_) =>
+            assert false, "a flipped byte is refused"
+        Err(e) =>
+            match e
+                IndexError.BadChecksum => pass
+                _ =>
+                    assert false, "a flipped byte is BadChecksum"
+    0
+
+[[test]]
+fn test_pack_idx_reports_a_missing_file() -> i32
+    let path: String = sandbox_path("packidx", "missing-index")
+    match unlink(path.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    match PackIndex.open(path.as_view(), HashKind.Sha1)
+        Ok(_) =>
+            assert false, "a missing index is an error"
+        Err(e) =>
+            match e
+                IndexError.Io(_) => pass
+                _ =>
+                    assert false, "a missing index is Io"
+    0
+
+# A checker reports the bad hash and still reads the tables, as git fsck does.
+[[test]]
+fn test_pack_idx_open_unverified_reports_a_bad_hash() -> i32
+    var bytes: Vec<u8> = read_bytes(T_OFS_IDX)
+    let crcs_at: i64 = T_IDS_AT + T_PACK_OBJECT_COUNT * T_SHA1_LEN
+    bytes.set(crcs_at + 10, bytes.get(crcs_at + 10) ^ 0xff)
+    let path: String = write_scratch("unverified", bytes.as_view())
+    let opened = PackIndex.open_unverified(path.as_view(), HashKind.Sha1)
+    assert unlink(path.as_view()).is_ok(), "the scratch file is removed"
+    match opened
+        Ok(index) =>
+            assert not index.checksum_ok(), "the wrong trailing hash is reported"
+            assert index.count() == T_PACK_OBJECT_COUNT, "the tables still parse"
+        Err(_) =>
+            assert false, "the tables parse despite the bad hash"
+    0
+
+# Every error variant can be shown to a user: `describe` names the problem.
+[[test]]
+fn test_pack_idx_errors_describe_what_was_wrong() -> i32
+    let magic: String = IndexError.BadMagic.describe()
+    assert magic.as_view().contains("signature"), "a bad magic names the signature"
+    let version: String = IndexError.UnsupportedVersion(7).describe()
+    assert version.as_view().contains("7"), "the unsupported version is named"
+    let order: String = IndexError.BadOrder(3).describe()
+    assert order.as_view().contains("3"), "the out-of-order entry is named"
+    let empty: String = PrefixError.Empty.describe()
+    assert empty.as_view().contains("empty"), "an empty prefix says so"
+    let digit: String = PrefixError.BadDigit('z').describe()
+    assert digit.as_view().contains("hex digit"), "the bad digit is explained"
+    let long: String = PrefixError.TooLong(41, T_SHA1_LEN * 2).describe()
+    assert long.as_view().contains("40"), "the hash's hex length is named"
+    0
+
+[[test]]
+fn test_pack_idx_rejects_a_truncated_file() -> i32
+    let bytes: Vec<u8> = read_bytes(T_OFS_IDX)
+    let path: String = write_scratch("truncated", bytes.as_view().take(20))
+    let opened = PackIndex.open(path.as_view(), HashKind.Sha1)
+    assert unlink(path.as_view()).is_ok(), "the scratch file is removed"
+    match opened
+        Ok(_) =>
+            assert false, "a short file is refused"
+        Err(e) =>
+            match e
+                IndexError.Truncated => pass
+                _ =>
+                    assert false, "a short file is Truncated"
+    0
+
+# A two-object index whose second offset needs the 64-bit table.
+fn wide_index() -> Vec<u8>
+    var ids: Vec<ObjectId> = vec_new<ObjectId>()
+    ids.push(sha1_id(0x10))
+    ids.push(sha1_id(0x20))
+    var crcs: Vec<u32> = vec_new<u32>()
+    crcs.push(0x11111111)
+    crcs.push(0x22222222)
+    var offsets: Vec<i64> = vec_new<i64>()
+    offsets.push(T_SMALL_OFFSET)
+    offsets.push(T_WIDE_OFFSET)
+    var pack_checksum: Vec<u8> = vec_new<u8>()
+    for i in 0..T_SHA1_LEN
+        pack_checksum.push(0)
+    build_index(HashKind.Sha1, ids, crcs, offsets, pack_checksum)
+
+[[test]]
+fn test_pack_idx_reads_a_64_bit_offset() -> i32
+    let bytes: Vec<u8> = wide_index()
+    let path: String = write_scratch("wide", bytes.as_view())
+    let opened = PackIndex.open(path.as_view(), HashKind.Sha1)
+    assert unlink(path.as_view()).is_ok(), "the scratch file is removed"
+    match opened
+        Ok(index) =>
+            assert index.count() == 2, "two objects"
+            let entries: Vec<PackEntry> = index.entries()
+            assert entries.get(0).offset() == T_SMALL_OFFSET, "the 31-bit offset"
+            assert entries.get(1).offset() == T_WIDE_OFFSET, "the 64-bit offset"
+            match index.find(sha1_id(0x20))
+                Some(entry) =>
+                    assert entry.offset() == T_WIDE_OFFSET, "lookup resolves the 64-bit offset"
+                None =>
+                    assert false, "the second object is present"
+        Err(_) =>
+            assert false, "a 64-bit offset table opens"
+    0
+
+[[test]]
+fn test_pack_idx_rejects_a_wide_slot_past_the_table() -> i32
+    var bytes: Vec<u8> = wide_index()
+    # The second offset word points at slot 5, but the table holds one slot.
+    let offsets_at: i64 = T_IDS_AT + 2 * T_SHA1_LEN + 2 * 4
+    bytes.set(offsets_at + 4, 0x80)
+    bytes.set(offsets_at + 5, 0)
+    bytes.set(offsets_at + 6, 0)
+    bytes.set(offsets_at + 7, 5)
+    resign(@&bytes, HashKind.Sha1)
+    let path: String = write_scratch("wideslot", bytes.as_view())
+    let opened = PackIndex.open(path.as_view(), HashKind.Sha1)
+    assert unlink(path.as_view()).is_ok(), "the scratch file is removed"
+    match opened
+        Ok(_) =>
+            assert false, "a slot past the table is refused"
+        Err(e) =>
+            match e
+                IndexError.BadOffset(_) => pass
+                _ =>
+                    assert false, "a slot past the table is BadOffset"
+    0
+
+[[test]]
+fn test_pack_idx_rejects_an_unsorted_id_table() -> i32
+    var ids: Vec<ObjectId> = vec_new<ObjectId>()
+    ids.push(sha1_id(0x20))
+    ids.push(sha1_id(0x10))
+    var crcs: Vec<u32> = vec_new<u32>()
+    crcs.push(0)
+    crcs.push(0)
+    var offsets: Vec<i64> = vec_new<i64>()
+    offsets.push(T_SMALL_OFFSET)
+    offsets.push(T_SMALL_OFFSET + 8)
+    let bytes: Vec<u8> = build_index(HashKind.Sha1, ids, crcs, offsets, zero_sha1_checksum())
+    let path: String = write_scratch("order", bytes.as_view())
+    let opened = PackIndex.open(path.as_view(), HashKind.Sha1)
+    assert unlink(path.as_view()).is_ok(), "the scratch file is removed"
+    match opened
+        Ok(_) =>
+            assert false, "a descending id table is refused"
+        Err(e) =>
+            match e
+                IndexError.BadOrder(_) => pass
+                _ =>
+                    assert false, "a descending id table is BadOrder"
+    0
+
+[[test]]
+fn test_pack_idx_rejects_a_lying_fanout() -> i32
+    var bytes: Vec<u8> = wide_index()
+    # Entry 0 claims one object begins with a zero byte; entry 1 claims none
+    # does, so the table is not monotonic.
+    bytes.set(T_IDX_HEADER_LEN + 3, 1)
+    resign(@&bytes, HashKind.Sha1)
+    let path: String = write_scratch("fanout", bytes.as_view())
+    let opened = PackIndex.open(path.as_view(), HashKind.Sha1)
+    assert unlink(path.as_view()).is_ok(), "the scratch file is removed"
+    match opened
+        Ok(_) =>
+            assert false, "a decreasing fanout is refused"
+        Err(e) =>
+            match e
+                IndexError.BadFanout(_) => pass
+                _ =>
+                    assert false, "a decreasing fanout is BadFanout"
+    0
+
+# --- SHA-256 ids ---
+
+[[test]]
+fn test_pack_idx_reads_a_sha256_index() -> i32
+    var ids: Vec<ObjectId> = vec_new<ObjectId>()
+    ids.push(sha256_id(0x10))
+    ids.push(sha256_id(0x20))
+    var crcs: Vec<u32> = vec_new<u32>()
+    crcs.push(1)
+    crcs.push(2)
+    var offsets: Vec<i64> = vec_new<i64>()
+    offsets.push(T_SMALL_OFFSET)
+    offsets.push(T_SMALL_OFFSET + 8)
+    var pack_checksum: Vec<u8> = vec_new<u8>()
+    for i in 0..T_SHA256_LEN
+        pack_checksum.push(0x5a)
+    let bytes: Vec<u8> = build_index(HashKind.Sha256, ids, crcs, offsets, pack_checksum)
+    let path: String = write_scratch("sha256", bytes.as_view())
+    let opened = PackIndex.open(path.as_view(), HashKind.Sha256)
+    assert unlink(path.as_view()).is_ok(), "the scratch file is removed"
+    match opened
+        Ok(index) =>
+            assert index.count() == 2, "two objects"
+            match index.find(sha256_id(0x20))
+                Some(entry) =>
+                    assert entry.offset() == T_SMALL_OFFSET + 8, "lookup uses 32-byte ids"
+                None =>
+                    assert false, "the SHA-256 id is present"
+            let stored: [u8] = index.pack_checksum()
+            assert stored.len == T_SHA256_LEN, "a SHA-256 pack checksum"
+        Err(_) =>
+            assert false, "a SHA-256 index opens"
+    0
+
+# --- fuzzing ---
+
+# 200 mutations of a real index, each with its trailing hash recomputed so the
+# checksum cannot stop the parse: open, iterate and look up must return
+# errors, never panic.
+[[test]]
+fn test_pack_idx_fuzz_never_panics() -> i32
+    let original: Vec<u8> = read_bytes(T_OFS_IDX)
+    let data_end: i64 = original.len - T_SHA1_LEN
+    let span: i64 = data_end - T_IDX_HEADER_LEN
+    let path: String = sandbox_path("packidx", "fuzz")
+    var rng: Rng = rng_new(0x9e3779b97f4a7c15)
+    var work: Vec<u8> = original.clone()
+    for iteration in 0..200
+        work = original.clone()
+        let flips: i64 = ((rng.next() % 4) as i64) + 1
+        for k in 0..flips
+            let at: i64 = T_IDX_HEADER_LEN + ((rng.next() % (span as u64)) as i64)
+            work.set(at, rng.next() as u8)
+        resign(@&work, HashKind.Sha1)
+        match write_file(path.as_view(), work.as_view())
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "the scratch index is writable"
+                pass
+        match PackIndex.open(path.as_view(), HashKind.Sha1)
+            Ok(index) =>
+                let entries: Vec<PackEntry> = index.entries()
+                if entries.len > 0
+                    let first: PackEntry = entries.get(0)
+                    match index.find(first.id())
+                        Some(_) => pass
+                        None => pass
+                match index.resolve_prefix("0")
+                    Ok(_) => pass
+                    Err(_) => pass
+            Err(_) => pass
+    assert unlink(path.as_view()).is_ok(), "the scratch file is removed"
+    0
