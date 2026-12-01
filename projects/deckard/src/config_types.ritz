@@ -1,0 +1,308 @@
+# config_types: the vocabulary the config command's parts share.
+#
+# The scope, the typed read, the failure and its git message, and the small
+# character and tilde helpers. It performs no I/O and parses nothing;
+# cmd_config, config_read and config_write all depend on this file.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+
+const EXIT_GET_MISSING: i32 = 1
+const EXIT_WRITE_FAILED: i32 = 5
+const EXIT_FATAL: i32 = 128
+const EXIT_USAGE: i32 = 129
+const EXIT_INVALID_SECTION: i32 = 255
+
+# git's include limit (DESIGN.md §4); an eleventh level is a fatal error.
+pub const MAX_INCLUDE_DEPTH: i64 = 10
+
+# A typed read, selected with `--type`.
+pub enum ConfigType
+    Plain
+    Bool
+    Int
+    Path
+
+# Which file or files an invocation reads, and where a write goes.
+pub enum Scope
+    All                     # system, then global, then repository
+    System
+    Global
+    Local
+    File(StrView)
+
+# The operation an invocation asks for.
+pub enum Action
+    Get(StrView)
+    GetAll(StrView)
+    Set(StrView, StrView)
+    Add(StrView, StrView)
+    Unset(StrView)
+    UnsetAll(StrView)
+    List
+    RemoveSection(StrView)
+    RenameSection(StrView, StrView)
+
+# The files a command reads from. The empty/None cases mean a level that does
+# not exist here: no repository, no HOME, a system path with no file.
+pub struct ConfigSources
+    system: String
+    global: Vec<String>
+    local: Option<String>     # <git-dir>/config
+    git_dir: Option<String>
+    branch: Option<String>    # short name from HEAD, for includeIf onbranch
+    home: Option<String>
+
+# The streams and exit status one `config` invocation produced. The caller
+# writes `out` to stdout, `err` to stderr, and returns `code`.
+pub struct ConfigRun
+    out: String
+    err: String
+    code: i32
+
+impl ConfigRun
+    # The text for stdout; empty on failure.
+    pub fn output(self: @ConfigRun) -> StrView
+        self.out.as_view()
+
+    # The text for stderr; empty on success.
+    pub fn error(self: @ConfigRun) -> StrView
+        self.err.as_view()
+
+    # git's exit status for this invocation.
+    pub fn status(self: @ConfigRun) -> i32
+        self.code
+
+# Why an invocation could not produce its answer, and what git says about it.
+pub enum ConfigFail
+    GetMissing                       # no such key: silent, 1
+    NotSet                           # nothing to unset: silent, 5
+    BadKey(StrView)                  # no section in the name
+    BadVariable(StrView)             # no key after the last dot
+    InvalidKey(StrView)              # a character the name may not carry
+    InvalidSection(StrView)          # a rename target that is not a section
+    NoSection(StrView)               # remove/rename of a section not present
+    MultipleSet(StrView)             # --set on a key with several values
+    MultipleUnset(StrView)           # --unset on a key with several values
+    BadBool(String, StrView)        # value (owned: it outlives the parse), name
+    BadInt(String, StrView, String, IntegerProblem)  # value, name, file, why
+    BadType(StrView)                 # not bool, int or path
+    NoLocalRepository                # --local outside a repository
+    NotInGitDir                      # an unscoped write outside a repository
+    HomeUnset                        # --global with no target path
+    IncludeDepth(String, String)     # included, including
+    ReadFile(String, Errno)
+    ParseFile(String)                # already described by lib.config
+    WriteFile(String, Errno)
+    Usage
+
+# Why a numeric value does not parse; the wording git uses.
+pub enum IntegerProblem
+    InvalidUnit
+    OutOfRange
+
+# Which edit found the failure, for the one message that differs.
+pub enum EditKind
+    Set
+    Unset
+
+pub fn expand_tilde(value: StrView, home: Option<StrView>) -> String
+    if value.len > 0 and value.get(0) == '~'
+        if value.len == 1
+            match home
+                Some(h) =>
+                    return string_from(h)
+                None =>
+                    return string_from(value)
+        if value.get(1) == '/'
+            match home
+                Some(h) =>
+                    var out: String = string_from(h)
+                    out.push_str(value.skip(1))
+                    return out
+                None =>
+                    return string_from(value)
+    string_from(value)
+
+
+pub fn hex_value(c: u8) -> u8
+    if c >= '0' and c <= '9'
+        c - '0'
+    else if c >= 'a' and c <= 'f'
+        (c - 'a') + 10
+    else
+        (c - 'A') + 10
+
+pub fn is_digit(c: u8) -> bool
+    c >= '0' and c <= '9'
+
+pub fn is_hex_digit(c: u8) -> bool
+    is_digit(c) or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F')
+
+pub fn is_alpha(c: u8) -> bool
+    (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')
+
+pub fn is_key_char(c: u8) -> bool
+    is_alpha(c) or is_digit(c) or c == '-'
+
+pub fn is_section_char(c: u8) -> bool
+    is_alpha(c) or is_digit(c) or c == '-' or c == '.'
+
+pub fn is_hspace(c: u8) -> bool
+    c == ' ' or c == '\t'
+
+pub fn skip_hspace(text: StrView, at: i64) -> i64
+    var i: i64 = at
+    while i < text.len and is_hspace(text.get(i))
+        i += 1
+    i
+
+pub fn ascii_lower(c: u8) -> u8
+    if c >= 'A' and c <= 'Z'
+        (c - 'A') + 'a'
+    else
+        c
+
+pub fn byte_eq(a: u8, b: u8, insensitive: bool) -> bool
+    if insensitive
+        return ascii_lower(a) == ascii_lower(b)
+    a == b
+
+pub fn lower_string(text: StrView) -> String
+    var out: String = string_with_cap(text.len)
+    for c in text
+        out.push(ascii_lower(c))
+    out
+
+pub fn eq_ignore_case(a: StrView, b: StrView) -> bool
+    if a.len != b.len
+        return false
+    for i in 0..a.len
+        if ascii_lower(a.get(i)) != ascii_lower(b.get(i))
+            return false
+    true
+
+impl ConfigSources
+    pub fn home_view(self: @ConfigSources) -> Option<StrView>
+        match self.home
+            Some(home) =>
+                Some(home.as_view())
+            None =>
+                None
+
+# The words git uses for an integer that does not parse.
+fn integer_reason(why: IntegerProblem) -> StrView
+    match why
+        InvalidUnit =>
+            "invalid unit"
+        OutOfRange =>
+            "out of range"
+
+impl ConfigFail
+    # This failure's exit status, in git's terms.
+    pub fn exit_code(self: @ConfigFail) -> i32
+        match self
+            GetMissing =>
+                EXIT_GET_MISSING
+            BadKey(_) =>
+                EXIT_GET_MISSING
+            BadVariable(_) =>
+                EXIT_GET_MISSING
+            InvalidKey(_) =>
+                EXIT_GET_MISSING
+            NotSet =>
+                EXIT_WRITE_FAILED
+            MultipleSet(_) =>
+                EXIT_WRITE_FAILED
+            MultipleUnset(_) =>
+                EXIT_WRITE_FAILED
+            InvalidSection(_) =>
+                EXIT_INVALID_SECTION
+            NoSection(_) =>
+                EXIT_FATAL
+            BadBool(_, _) =>
+                EXIT_FATAL
+            BadInt(_, _, _, _) =>
+                EXIT_FATAL
+            BadType(_) =>
+                EXIT_FATAL
+            NoLocalRepository =>
+                EXIT_FATAL
+            NotInGitDir =>
+                EXIT_FATAL
+            HomeUnset =>
+                EXIT_FATAL
+            IncludeDepth(_, _) =>
+                EXIT_FATAL
+            ReadFile(_, _) =>
+                EXIT_FATAL
+            ParseFile(_) =>
+                EXIT_FATAL
+            WriteFile(_, _) =>
+                EXIT_FATAL
+            Usage =>
+                EXIT_USAGE
+
+    # The text this failure writes to stderr, in git's wording.
+    pub fn render(self: ConfigFail) -> String
+        var out: String = string_new()
+        match self
+            GetMissing =>
+                pass
+            NotSet =>
+                pass
+            BadKey(name) =>
+                format_into(@&out, "error: key does not contain a section: {name}\n")
+            BadVariable(name) =>
+                format_into(@&out, "error: key does not contain variable name: {name}\n")
+            InvalidKey(name) =>
+                format_into(@&out, "error: invalid key: {name}\n")
+            InvalidSection(name) =>
+                format_into(@&out, "error: invalid section name: {name}\n")
+            NoSection(name) =>
+                format_into(@&out, "fatal: no such section: {name}\n")
+            MultipleSet(name) =>
+                format_into(@&out, "warning: {name} has multiple values\n")
+                out.push_str("error: cannot overwrite multiple values with a single value\n")
+                out.push_str("       Use a regexp, --add or --replace-all to change ")
+                format_into(@&out, "{name}.\n")
+                pass
+            MultipleUnset(name) =>
+                format_into(@&out, "warning: {name} has multiple values\n")
+            BadBool(value, name) =>
+                format_into(@&out, "fatal: bad boolean config value '{value.as_view()}' for '{name}'\n")
+            BadInt(value, name, file, why) =>
+                let reason: StrView = integer_reason(why)
+                format_into(@&out, "fatal: bad numeric config value '{value.as_view()}' for '{name}'")
+                format_into(@&out, " in file {file.as_view()}: {reason}\n")
+                pass
+            BadType(text) =>
+                format_into(@&out, "fatal: unrecognized --type argument, {text}\n")
+            NoLocalRepository =>
+                format_into(@&out, "fatal: --local can only be used inside a git repository\n")
+            NotInGitDir =>
+                format_into(@&out, "fatal: not in a git directory\n")
+            HomeUnset =>
+                format_into(@&out, "fatal: $HOME not set\n")
+            IncludeDepth(included, from) =>
+                format_into(@&out, "fatal: exceeded maximum include depth ")
+                format_into(@&out, "({MAX_INCLUDE_DEPTH}) while including\n")
+                format_into(@&out, "\t{included.as_view()}\nfrom\n\t{from.as_view()}\n")
+                out.push_str("This might be due to circular includes.\n")
+                pass
+            ReadFile(path, e) =>
+                format_into(@&out, "fatal: unable to read config file '{path.as_view()}': ")
+                format_into(@&out, "{e.message()}\n")
+                pass
+            ParseFile(described) =>
+                format_into(@&out, "fatal: {described.as_view()}\n")
+            WriteFile(path, e) =>
+                format_into(@&out, "fatal: could not write config file {path.as_view()}: ")
+                format_into(@&out, "{e.message()}\n")
+                pass
+            Usage =>
+                format_into(@&out, "usage: deckard config [<options>] <action> [<args>]\n")
+        out
