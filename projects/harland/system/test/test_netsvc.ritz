@@ -26,6 +26,11 @@ import netstack.icmpv6 {
     icmpv6_echo_reply_write, icmpv6_parse, icmpv6_checksum_valid,
 }
 import netstack.ipv4 { IpProto, ipv4_frame_write }
+import netstack.tcp.segment {
+    Segment, TCP_SYN, TCP_ACK, TCP_RST, TCP_PSH,
+    seq_add, parse, tcp_frame_write,
+}
+import netstack.tcp.conn { INITIAL_RTO_MS, APP_ECONNRESET, APP_ECONNREFUSED }
 import netstack.ipv6 { Ipv6Chain, NextHeader, IPV6_HEADER_LEN, ipv6_header_write, ipv6_chain }
 import netstack.ndp { NDP_HOP_LIMIT }
 import netstack.mcast { solicited_node, multicast_mac }
@@ -36,8 +41,9 @@ import system.netsvc { NetSvc, Sent, SysLookup, PENDING_TX_CAP, WAIT_IDLE_MS, RX
 import net_abi.app {
     AppDesc, AppAddr, app_addr_none, app_addr_v4, app_addr_v6, APP_ADDR_V4,
     APP_ADDR_V6, APP_DEPTH, APP_REQ_DESC_OFF, APP_BIND, APP_SEND_TO, APP_PING,
-    APP_CLOSE, APP_CONNECT, APP_WRITE, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND,
-    EV_CLOSED, EV_ERROR, PING_DEADLINE_MS,
+    APP_CLOSE, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT,
+    EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR,
+    EV_STREAM, EV_CONNECTED, EV_ACCEPTED, PING_DEADLINE_MS,
 }
 import libnet.ring { AppProducer, AppConsumer, AppPublish, AppPoll, AppTake, AppBytes, app_req_ring, app_ev_ring }
 import ritzlib.strview { StrView }
@@ -1356,16 +1362,17 @@ fn test_sixth_attachment_is_refused() -> i32
     0
 
 [[test]]
-fn test_reserved_kinds_answer_nosys() -> i32
+fn test_malformed_stream_requests_answer_inval() -> i32
     let svc = bound(0)
     app_attach(svc)
     let none: [u8] = @g_evbuf
+    # CONNECT with no peer, WRITE with no handle: Inval, still answered.
     app_req(APP_CONNECT, 1, 0, 80, no_addr(), none[0..0])
     app_req(APP_WRITE, 2, 0, 0, no_addr(), none[0..0])
     svc.service(1)
-    if not app_event() or not ev_is(EV_ERROR, 1, -38)
+    if not app_event() or not ev_is(EV_ERROR, 1, -22)
         return 1
-    if not app_event() or not ev_is(EV_ERROR, 2, -38)
+    if not app_event() or not ev_is(EV_ERROR, 2, -22)
         return 2
     0
 
@@ -2402,4 +2409,288 @@ fn test_inbound_icmpv6_echo_request_is_answered() -> i32
                         _ => return 9
                 Err(_) => return 10
         _ => return 11
+    0
+
+# TCP (docs/TCP.md): the connection table, its wire and the app exchange
+# ---------------------------------------------------------------------------
+
+fn ip4(ip: u32) -> [4]u8
+    [(ip >> 24) as u8, ((ip >> 16) & 0xFF) as u8, ((ip >> 8) & 0xFF) as u8, (ip & 0xFF) as u8]
+
+fn app_connect(id: u32, ip: u32, port: u16) -> bool
+    let none: [u8] = @g_evbuf
+    app_req(APP_CONNECT, id, 0, port, app_addr_v4(ip4(ip)), none[0..0])
+
+fn app_write(id: u32, handle: u32, body: [u8]) -> bool
+    app_req(APP_WRITE, id, handle, 0, no_addr(), body)
+
+fn app_listen(id: u32, port: u16) -> bool
+    let none: [u8] = @g_evbuf
+    app_req(APP_LISTEN, id, 0, port, no_addr(), none[0..0])
+
+fn app_accept(id: u32, listener: u32) -> bool
+    let none: [u8] = @g_evbuf
+    app_req(APP_ACCEPT, id, listener, 0, no_addr(), none[0..0])
+
+# One TCP segment from SERVER_IP:src_port to OUR_IP:dst_port on the RX ring.
+fn drv_tcp(
+    src_port: u16, dst_port: u16, seq: u32, ack: u32,
+    flags: u8, window: u16, payload: [u8]
+) -> bool
+    var seg = Segment.new(src_port, dst_port, seq, ack, flags, window, payload)
+    drv_tcp_seg(@seg)
+
+fn drv_tcp_seg(seg: @Segment) -> bool
+    let f: [u8] = @g_frame
+    let peer = NetInfo { mac: peer_mac(), link_up: 1, device_type: 1, mtu: 1500 }
+    match tcp_frame_write(f, peer, our_mac(), PEER_IP, OUR_IP, seg)
+        Ok(n) => drv_publish(f[0..n])
+        Err(_) => false
+
+# A SYN-ACK from SERVER_IP:src_port carrying its MSS.
+fn drv_syn_ack(src_port: u16, dst_port: u16, seq: u32, ack: u32, mss: u16) -> bool
+    let empty: [0]u8 = []
+    var seg = Segment.new(src_port, dst_port, seq, ack, TCP_SYN | TCP_ACK, 4096, @empty)
+    match seg.add_mss(mss)
+        Ok(_) => pass
+        Err(_) => return false
+    drv_tcp_seg(@seg)
+
+# The segment drv_take copied into g_got, parsed from OUR_IP to SERVER_IP.
+fn got_tcp(n: i64) -> Option<Segment>
+    if n < 34
+        return None
+    let frame: [u8] = @g_got
+    let body: [u8] = frame[34..n]
+    match parse(body, OUR_IP, PEER_IP)
+        Ok(s) => Some(s)
+        Err(_) => None
+
+# Answer the ARP request our next hop opened, so a parked TCP segment leaves.
+fn resolve_peer(svc: @&NetSvc<LoopNic>) -> bool
+    if drv_take() != 14 + 28
+        return false
+    drv_arp(2, our_mac(), PEER_IP, peer_mac(), OUR_IP)
+    true
+
+# A connected stream, as establish() returns it.
+struct TcpTestStream
+    local_port: u16
+    our_iss: u32
+    peer_iss: u32
+    handle: u32
+
+# Attach, CONNECT to SERVER_IP:port, resolve ARP, take the SYN and answer
+# it with a SYN-ACK from peer ISS 0x5000.
+fn establish(svc: @&NetSvc<LoopNic>, port: u16) -> Option<TcpTestStream>
+    if not app_connect(1, PEER_IP, port)
+        return None
+    svc.service(10)
+    if not resolve_peer(svc)
+        return None
+    svc.service(10)
+    let syn = match got_tcp(drv_take())
+        Some(s) => s
+        None => return None
+    if not syn.has(TCP_SYN)
+        return None
+    let peer_iss: u32 = 0x5000
+    if not drv_syn_ack(port, syn.src_port, peer_iss, seq_add(syn.seq, 1), 1460)
+        return None
+    svc.service(12)
+    if not app_event() or g_evd.kind != EV_CONNECTED
+        return None
+    let handle = g_evd.handle
+    drv_take_all()
+    Some(TcpTestStream {
+        local_port: syn.src_port, our_iss: syn.seq,
+        peer_iss: peer_iss, handle: handle,
+    })
+
+[[test]]
+fn test_tcp_connect_sends_a_mss_carrying_syn_and_reports_connected() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    if not app_connect(1, PEER_IP, 80)
+        return 1
+    svc.service(10)
+    if not resolve_peer(svc)
+        return 2
+    svc.service(10)
+    let syn = match got_tcp(drv_take())
+        Some(s) => s
+        None => return 3
+    if not syn.has(TCP_SYN) or syn.has(TCP_ACK) or syn.dst_port != 80
+        return 4
+    if syn.src_port < 49152
+        return 5
+    match syn.mss()
+        Some(m) =>
+            if m != 1460
+                return 6
+        None => return 7
+    if not drv_syn_ack(80, syn.src_port, 0x5000, seq_add(syn.seq, 1), 1460)
+        return 8
+    svc.service(12)
+    if not app_event() or not ev_is(EV_CONNECTED, 1, 0)
+        return 9
+    if g_evd.handle == 0
+        return 10
+    0
+
+[[test]]
+fn test_tcp_write_reaches_the_wire_and_inbound_data_the_app() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match establish(svc, 80)
+        Some(s) => s
+        None => return 1
+    let body: [u8] = "hello"
+    if not app_write(2, st.handle, body)
+        return 2
+    svc.service(20)
+    let out = match got_tcp(drv_take())
+        Some(s) => s
+        None => return 3
+    if not out.has(TCP_ACK) or not out.has(TCP_PSH) or out.payload.len != 5
+        return 4
+    for i in 0..5
+        if out.payload[i] != body[i]
+            return 5
+    # One in-order peer segment: rcv_nxt is peer_iss+1.
+    if not drv_tcp(
+        80, st.local_port, seq_add(st.peer_iss, 1), seq_add(st.our_iss, 6),
+        TCP_ACK | TCP_PSH, 4096, "hi"
+    )
+        return 6
+    svc.service(21)
+    if not app_event() or g_evd.kind != EV_STREAM or g_evd.handle != st.handle
+        return 7
+    if g_evd.length != 2
+        return 8
+    if g_evbuf[0] != 'h' as u8 or g_evbuf[1] != 'i' as u8
+        return 9
+    0
+
+[[test]]
+fn test_tcp_reset_mid_stream_is_connection_reset() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match establish(svc, 80)
+        Some(s) => s
+        None => return 1
+    let empty: [0]u8 = []
+    # RFC 5961: a RST at rcv_nxt drops the connection.
+    if not drv_tcp(
+        80, st.local_port, seq_add(st.peer_iss, 1), seq_add(st.our_iss, 1),
+        TCP_RST | TCP_ACK, 0, @empty
+    )
+        return 2
+    svc.service(20)
+    if not app_event() or g_evd.kind != EV_ERROR or g_evd.status != APP_ECONNRESET
+        return 3
+    0
+
+[[test]]
+fn test_tcp_rst_to_a_syn_is_refused() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    if not app_connect(1, PEER_IP, 81)
+        return 1
+    svc.service(10)
+    if not resolve_peer(svc)
+        return 2
+    svc.service(10)
+    let syn = match got_tcp(drv_take())
+        Some(s) => s
+        None => return 3
+    let empty: [0]u8 = []
+    if not drv_tcp(81, syn.src_port, 0x5000, seq_add(syn.seq, 1), TCP_RST | TCP_ACK, 0, @empty)
+        return 4
+    svc.service(12)
+    if not app_event() or g_evd.kind != EV_ERROR or g_evd.status != APP_ECONNREFUSED
+        return 5
+    0
+
+[[test]]
+fn test_tcp_syn_is_retransmitted_at_the_rto() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    if not app_connect(1, PEER_IP, 82)
+        return 1
+    svc.service(10)
+    if not resolve_peer(svc)
+        return 2
+    svc.service(10)
+    let syn = match got_tcp(drv_take())
+        Some(s) => s
+        None => return 3
+    svc.service(10 + INITIAL_RTO_MS - 1)
+    if drv_take() != 0
+        return 4
+    svc.service(10 + INITIAL_RTO_MS)
+    let again = match got_tcp(drv_take())
+        Some(s) => s
+        None => return 5
+    if not again.has(TCP_SYN) or again.seq != syn.seq or again.src_port != syn.src_port
+        return 6
+    0
+
+[[test]]
+fn test_attachment_close_resets_its_connections() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    if not app_connect(1, PEER_IP, 83)
+        return 1
+    svc.service(10)
+    if not resolve_peer(svc)
+        return 2
+    svc.service(10)
+    if drv_take() == 0
+        return 3
+    var evs: [1]WaitEvent
+    evs[0] = WaitEvent { handle: APP_H, bits: EVENT_PEER_CLOSE, _pad: 0 }
+    svc.app_wake(@evs)
+    svc.service(20)
+    let rst = match got_tcp(drv_take())
+        Some(s) => s
+        None => return 4
+    if not rst.has(TCP_RST)
+        return 5
+    0
+
+[[test]]
+fn test_tcp_listen_and_accept() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    if not app_listen(1, 8080)
+        return 1
+    svc.service(10)
+    if not app_event() or not ev_is(EV_BOUND, 1, 0) or g_evd.port != 8080
+        return 2
+    let listener = g_evd.handle
+    let empty: [0]u8 = []
+    if not drv_tcp(40000, 8080, 0x7000, 0, TCP_SYN, 4096, @empty)
+        return 3
+    svc.service(11)
+    if not resolve_peer(svc)
+        return 4
+    svc.service(11)
+    let sa = match got_tcp(drv_take())
+        Some(s) => s
+        None => return 5
+    if not sa.has(TCP_SYN) or not sa.has(TCP_ACK) or sa.dst_port != 40000
+        return 6
+    if sa.ack != seq_add(0x7000, 1)
+        return 7
+    if not drv_tcp(40000, 8080, seq_add(0x7000, 1), seq_add(sa.seq, 1), TCP_ACK, 4096, @empty)
+        return 8
+    svc.service(12)
+    if not app_accept(2, listener)
+        return 9
+    svc.service(13)
+    if not app_event() or not ev_is(EV_ACCEPTED, 2, 0)
+        return 10
+    if g_evd.handle == 0 or g_evd.port != 40000
+        return 11
     0
