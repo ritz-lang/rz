@@ -202,8 +202,9 @@ SESSION = [
     ("/bin/ls -l /bin", "the standalone /bin/ls -l lists /bin in long format",
      lambda ls: any("rzsh" in line and (line.startswith("-") or line.startswith("d"))
                     and len(line.split()) >= 6 for line in _listing(ls))),
-    ("/bin/ls -a /tmp", "the standalone /bin/ls -a lists the current directory",
-     lambda ls: "." in {tok.rstrip("/") for tok in " ".join(_listing(ls)).split()}),
+    ("/bin/ls -a /tmp", "the standalone /bin/ls -a lists . but never ..",
+     lambda ls: (toks := {tok.rstrip("/") for tok in " ".join(_listing(ls)).split()})
+     and "." in toks and ".." not in toks),
     ("cd /", "returns to the root directory",
      lambda ls: not any(line.startswith("cd:") for line in ls)),
     ("cat /etc/motd", "/bin/cat (a spawned program) prints /etc/motd",

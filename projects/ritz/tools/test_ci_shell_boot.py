@@ -182,7 +182,7 @@ REPLIES = {
     # The standalone /bin/ls (AGAST #5093): a long line for -l and a column
     # list with the dot entries for -a.
     "/bin/ls -l /bin": "-rwxr-xr-x  1234 Nov 30 00:00 rzsh\n",
-    "/bin/ls -a /tmp": ".  ..  tmpfile\n",
+    "/bin/ls -a /tmp": ".  tmpfile\n",
     "cat /etc/motd": "Welcome to Harland!\n",
     # /sys, the kernel's read-only view (AGAST #5096).
     "cat /sys/proc/1/name": "init\n",
