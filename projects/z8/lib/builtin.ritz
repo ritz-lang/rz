@@ -1,0 +1,686 @@
+# builtin: the intrinsic registry of one realm (docs/DESIGN.md §7).
+#
+# A realm's builtins are ordinary objects and function objects in the object
+# store, named by the same handles a script's values use. This module owns the
+# store pair they live in, the realm's property-name interning and the
+# function metadata (`name`, `length`, constructability) that a call site
+# needs. The per-kind modules in lib/builtin/ install the globalThis members,
+# constructors and prototypes on top of it.
+#
+# A property name is interned to a small integer here, and that integer is the
+# id shape.PropertyKey.string takes. No raw pointer or heap address ever names
+# a builtin: a caller passes a Handle or a Value.
+
+import ritzlib.float { float_bits, float_from_bits }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_from_i64, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+
+import lib.heap { HeapError }
+import lib.host { HostError }
+import lib.object {
+    InternalSlots,
+    ObjectError,
+    ObjectStore,
+    object_store_new
+}
+import lib.shape {
+    Attributes,
+    PropertyKey,
+    attributes_constant,
+    attributes_fixed,
+    attributes_hidden
+}
+import lib.string {
+    InternError,
+    JSString,
+    StringStore,
+    string_store_new
+}
+import lib.value { Handle, Value, ValueTag, number_to_string, string_to_number }
+
+# Bit patterns for the f64 special values the builtins expose.
+const REG_QUIET_NAN_BITS: u64 = 0x7FF8000000000000
+const REG_INFINITY_BITS: u64 = 0x7FF0000000000000
+const REG_NEG_INFINITY_BITS: u64 = 0xFFF0000000000000
+const REG_FLOAT_SIGN_BIT: u64 = 0x8000000000000000
+
+# The largest integer a double represents without loss.
+pub const MAX_SAFE_INTEGER: f64 = 9007199254740991.0
+
+# A self-referential array or object would recurse forever; past this depth a
+# value renders as its generic tag instead, as a console does.
+const DISPLAY_MAX_DEPTH: i64 = 32
+
+# Why a builtin operation failed. The object and heap variants keep the inner
+# failure so a caller can report the same words the store does.
+pub enum BuiltinError
+    Object(ObjectError)
+    Heap(HeapError)
+    Intern(InternError)
+    AlreadyInstalled            # begin ran twice on one realm
+    MissingPrototype            # a constructor was installed before its base
+    NotObject                   # an object operation on a primitive
+    NotAnArray                  # an array operation on a non-array
+    NotANumber                  # a number operation on a non-number
+    NotAString                  # a string operation on a non-string
+    NotABoolean                 # a boolean operation on a non-boolean
+    BadDescriptor               # Object.defineProperty's descriptor is not an object
+    BadKey                      # a key id outside the interning table
+    SymbolToString              # ToString(Symbol) is a TypeError
+    SymbolToNumber              # ToNumber(Symbol) is a TypeError
+    Range                       # an argument is outside the operation's range
+    Host(HostError)             # the embedder's host refused the operation
+    OutOfMemory                 # a table could not grow
+
+impl BuiltinError
+    # A sentence naming the failure, for a diagnostic. The caller owns the
+    # returned text.
+    pub fn describe(self: BuiltinError) -> String
+        var out: String = string_new()
+        match self
+            Object(cause) =>
+                format_into(@&out, "object: {cause.describe()}")
+            Heap(cause) =>
+                format_into(@&out, "heap: {cause.describe().as_view()}")
+            Intern(cause) =>
+                format_into(@&out, "name: {cause.describe().as_view()}")
+            AlreadyInstalled =>
+                format_into(@&out, "the realm's intrinsics are already installed")
+            MissingPrototype =>
+                format_into(@&out, "the base prototype is not installed")
+            NotObject =>
+                format_into(@&out, "the value is not an object")
+            NotAnArray =>
+                format_into(@&out, "the object is not an array")
+            NotANumber =>
+                format_into(@&out, "the value is not a number")
+            NotAString =>
+                format_into(@&out, "the value is not a string")
+            NotABoolean =>
+                format_into(@&out, "the value is not a boolean")
+            BadDescriptor =>
+                format_into(@&out, "the property descriptor is not an object")
+            BadKey =>
+                format_into(@&out, "the property name is not interned")
+            SymbolToString =>
+                format_into(@&out, "a Symbol cannot become a string")
+            SymbolToNumber =>
+                format_into(@&out, "a Symbol cannot become a number")
+            Range =>
+                format_into(@&out, "an argument is outside the valid range")
+            Host(cause) =>
+                match cause
+                    HostError.Console => format_into(@&out, "the console refused the text")
+                    HostError.Clock => format_into(@&out, "the clock could not be read")
+                    HostError.Timer => format_into(@&out, "the timer could not be scheduled")
+                    HostError.Fetch => format_into(@&out, "the module source could not be fetched")
+            OutOfMemory =>
+                format_into(@&out, "the builtin tables are out of memory")
+        out
+
+# What a call site needs to know about a builtin function.
+pub struct FunctionInfo
+    name: i64                    # the property-name id of the function's name
+    arity: i64
+    constructable: bool
+
+# One slot of the function side table, indexed by the function object's
+# handle index. A slot is empty until a function is recorded there.
+struct FunctionSlot
+    present: bool
+    info: FunctionInfo
+
+# One realm's intrinsics: the object and string stores, the interned property
+# names, the function metadata, and the prototypes begin installs.
+pub struct Intrinsics
+    objects: ObjectStore
+    strings: StringStore
+    names: Vec<Handle>           # names[i] is the interned String handle for id i
+    functions: Vec<FunctionSlot>
+    object_prototype: Option<Handle>
+    function_prototype: Option<Handle>
+    array_prototype: Option<Handle>
+    global: Option<Handle>
+
+# A realm with empty stores and no intrinsics installed yet. The string store
+# holds at most `max_string_heap_bytes` payload bytes and `max_interned`
+# distinct names.
+pub fn intrinsics_new(max_string_heap_bytes: i64,
+                      max_interned: i64) -> Intrinsics
+    Intrinsics {
+        objects: object_store_new(),
+        strings: string_store_new(max_string_heap_bytes, max_interned),
+        names: vec_new<Handle>(),
+        functions: vec_new<FunctionSlot>(),
+        object_prototype: None,
+        function_prototype: None,
+        array_prototype: None,
+        global: None
+    }
+
+impl Intrinsics
+    # The object store the realm's objects live in, for reading.
+    pub fn objects(self: @Intrinsics) -> @ObjectStore
+        @self.objects
+
+    # The string store the realm's text lives in, for reading.
+    pub fn strings(self: @Intrinsics) -> @StringStore
+        @self.strings
+
+    # The global object, or None before the global install runs.
+    pub fn global(self: @Intrinsics) -> Option<Handle>
+        self.global
+
+    # The realm's Object.prototype, or None before begin.
+    pub fn object_prototype(self: @Intrinsics) -> Option<Handle>
+        self.object_prototype
+
+    # The realm's Function.prototype, or None before begin.
+    pub fn function_prototype(self: @Intrinsics) -> Option<Handle>
+        self.function_prototype
+
+    # The realm's Array.prototype, or None until the array install runs.
+    pub fn array_prototype(self: @Intrinsics) -> Option<Handle>
+        self.array_prototype
+
+    # Record the base prototypes begin builds. A second call is
+    # AlreadyInstalled.
+    pub fn begin(self: @&Intrinsics, object_proto: Handle,
+                 function_proto: Handle) -> Result<(), BuiltinError>
+        if self.object_prototype.is_some() or self.function_prototype.is_some()
+            return Err(BuiltinError.AlreadyInstalled)
+        self.object_prototype = Some(object_proto)
+        self.function_prototype = Some(function_proto)
+        Ok(())
+
+    # Record `proto` as the realm's Array.prototype.
+    pub fn set_array_prototype(self: @&Intrinsics, proto: Handle)
+        self.array_prototype = Some(proto)
+
+    # Record `global` as the realm's global object.
+    pub fn set_global(self: @&Intrinsics, global: Handle)
+        self.global = Some(global)
+
+    # The property-name id for `text`, interning it on first sight. The id is
+    # stable for the realm's lifetime.
+    pub fn name_id(self: @&Intrinsics, text: StrView) -> Result<i64, BuiltinError>
+        for i in 0..self.names.len
+            match self.strings.text(self.names[i])
+                Some(stored) =>
+                    if stored.to_utf8().as_view().eq(text)
+                        return Ok(i)
+                None => pass
+        let js: JSString = JSString.from_utf8(text)
+        let handle: Handle = match self.strings.intern(@js)
+            Ok(found) => found
+            Err(cause) => return Err(BuiltinError.Intern(cause))
+        if not self.names.push(handle)
+            return Err(BuiltinError.OutOfMemory)
+        Ok(self.names.len - 1)
+
+    # The text of the name interned as `id`, or None outside the table.
+    pub fn name_text(self: @Intrinsics, id: i64) -> Option<String>
+        if id < 0 or id >= self.names.len
+            return None
+        match self.strings.text(self.names[id])
+            Some(stored) => Some(stored.to_utf8())
+            None => None
+
+    # The interned name `id` as a String value, or BadKey.
+    pub fn name_value(self: @Intrinsics, id: i64) -> Result<Value, BuiltinError>
+        if id < 0 or id >= self.names.len
+            return Err(BuiltinError.BadKey)
+        Ok(Value.from_string(self.names[id]))
+
+    # A fresh heap string holding `text`. The caller owns the handle through
+    # the realm's string store.
+    pub fn make_string(self: @&Intrinsics, text: StrView) -> Result<Handle, BuiltinError>
+        match self.strings.alloc(JSString.from_utf8(text))
+            Ok(handle) => Ok(handle)
+            Err(cause) => Err(BuiltinError.Heap(cause))
+
+    # The String value holding `text`.
+    pub fn string_value(self: @&Intrinsics, text: StrView) -> Result<Value, BuiltinError>
+        Ok(Value.from_string(self.make_string(text)?))
+
+    # An ordinary object whose prototype is the realm's Object.prototype.
+    pub fn new_object(self: @&Intrinsics) -> Result<Handle, BuiltinError>
+        self.new_object_with(self.object_prototype)
+
+    # An ordinary object with exactly `prototype` (None for no prototype).
+    pub fn new_object_with(self: @&Intrinsics,
+                           prototype: Option<Handle>) -> Result<Handle, BuiltinError>
+        match self.objects.create(prototype, InternalSlots.Ordinary)
+            Ok(handle) => Ok(handle)
+            Err(cause) => Err(BuiltinError.Object(cause))
+
+    # A function object with `prototype` and no metadata yet.
+    pub fn new_function_object(self: @&Intrinsics,
+                               prototype: Option<Handle>) -> Result<Handle, BuiltinError>
+        match self.objects.create(prototype, InternalSlots.Function)
+            Ok(handle) => Ok(handle)
+            Err(cause) => Err(BuiltinError.Object(cause))
+
+    # An array whose prototype is the realm's Array.prototype, or an ordinary
+    # object when the array install has not run.
+    pub fn new_array(self: @&Intrinsics) -> Result<Handle, BuiltinError>
+        match self.objects.create_array(self.array_prototype)
+            Ok(handle) => Ok(handle)
+            Err(cause) => Err(BuiltinError.Object(cause))
+
+    # Record the metadata of `handle` and define its `name` and `length`.
+    fn make_function(self: @&Intrinsics, name: StrView, arity: i64,
+                     constructable: bool) -> Result<Handle, BuiltinError>
+        let proto: Handle = match self.function_prototype
+            Some(found) => found
+            None => return Err(BuiltinError.MissingPrototype)
+        let handle: Handle = self.new_function_object(Some(proto))?
+        let name_id: i64 = self.name_id(name)?
+        self.record_function(handle, name_id, arity, constructable)?
+        self.define_fixed(handle, "name", self.name_value(name_id)?)?
+        self.define_fixed(handle, "length", Value.from_number(arity as f64))?
+        Ok(handle)
+
+    # A builtin method: a function with `name`, `arity` and `constructable`.
+    pub fn define_function(self: @&Intrinsics, name: StrView, arity: i64,
+                           constructable: bool) -> Result<Handle, BuiltinError>
+        self.make_function(name, arity, constructable)
+
+    # A constructor: its own `.prototype` is `prototype_obj`, which gets the
+    # matching `.constructor` back-reference.
+    pub fn define_constructor(self: @&Intrinsics, name: StrView, arity: i64,
+                              prototype_obj: Handle) -> Result<Handle, BuiltinError>
+        let handle: Handle = self.make_function(name, arity, true)?
+        self.define_constant(handle, "prototype", Value.from_object(prototype_obj))?
+        self.define(prototype_obj, "constructor", Value.from_object(handle))
+        Ok(handle)
+
+    # Give function slot `at` its metadata. A slot beyond the table grows it
+    # with empty entries.
+    fn record_function(self: @&Intrinsics, handle: Handle, name_id: i64,
+                       arity: i64, constructable: bool) -> Result<(), BuiltinError>
+        let at: i64 = handle.index()
+        while self.functions.len <= at
+            if not self.functions.push(FunctionSlot {
+                present: false,
+                info: FunctionInfo { name: 0, arity: 0, constructable: false }
+            })
+                return Err(BuiltinError.OutOfMemory)
+        self.functions.set(at, FunctionSlot {
+            present: true,
+            info: FunctionInfo {
+                name: name_id,
+                arity: arity,
+                constructable: constructable
+            }
+        })
+        Ok(())
+
+    # The metadata of the function `value` names, or None when it is not a
+    # recorded builtin function.
+    pub fn function_info(self: @Intrinsics, value: Value) -> Option<FunctionInfo>
+        if value.tag != ValueTag.Object
+            return None
+        let at: i64 = value.payload.index()
+        if at < 0 or at >= self.functions.len
+            return None
+        let slot: FunctionSlot = self.functions[at]
+        if not slot.present
+            return None
+        Some(slot.info)
+
+    # True when `value` is an object with a [[Call]] internal slot.
+    pub fn is_function_value(self: @Intrinsics, value: Value) -> bool
+        if value.tag != ValueTag.Object
+            return false
+        match self.objects.is_function(value.payload)
+            Ok(found) => found
+            Err(_) => false        # a stale handle is not a callable
+
+    # `typeof value`. A stale handle renders as an object.
+    pub fn type_of(self: @Intrinsics, value: Value) -> StrView
+        match value.tag
+            ValueTag.Undefined => "undefined"
+            ValueTag.Null => "object"
+            ValueTag.Boolean => "boolean"
+            ValueTag.Number => "number"
+            ValueTag.String => "string"
+            ValueTag.Symbol => "symbol"
+            ValueTag.BigInt => "bigint"
+            ValueTag.Object =>
+                if self.is_function_value(value) then "function" else "object"
+
+    # Define `name` on `object` as a builtin method or writable global.
+    pub fn define(self: @&Intrinsics, object: Handle, name: StrView,
+                  value: Value) -> Result<(), BuiltinError>
+        let id: i64 = self.name_id(name)?
+        self.object_define(object, PropertyKey.string(id), value, attributes_hidden())
+
+    # Define `name` on `object` with the fixed builtin attribute set.
+    pub fn define_fixed(self: @&Intrinsics, object: Handle, name: StrView,
+                        value: Value) -> Result<(), BuiltinError>
+        let id: i64 = self.name_id(name)?
+        self.object_define(object, PropertyKey.string(id), value, attributes_fixed())
+
+    # Define `name` on `object` as an immutable builtin constant.
+    pub fn define_constant(self: @&Intrinsics, object: Handle, name: StrView,
+                           value: Value) -> Result<(), BuiltinError>
+        let id: i64 = self.name_id(name)?
+        self.object_define(object, PropertyKey.string(id), value, attributes_constant())
+
+    # Define `key` on `object` as an immutable builtin constant.
+    pub fn define_constant_key(self: @&Intrinsics, object: Handle,
+                               key: PropertyKey, value: Value) -> Result<(), BuiltinError>
+        self.object_define(object, key, value, attributes_constant())
+
+    # The string value a property key spells: the decimal for an element
+    # index, the interned text for a name.
+    pub fn key_string(self: @&Intrinsics, key: PropertyKey) -> Result<Value, BuiltinError>
+        if key.is_index()
+            let text: String = string_from_i64(key.id())
+            let handle: Handle = self.make_string(text.as_view())?
+            return Ok(Value.from_string(handle))
+        return self.name_value(key.id())
+
+    # ToPropertyKey: a value's text, as an element index when it is a
+    # canonical array index and as an interned name otherwise.
+    pub fn key_of(self: @&Intrinsics, key: Value) -> Result<PropertyKey, BuiltinError>
+        let text: String = self.display_string(key)?
+        let view: StrView = text.as_view()
+        let js: JSString = JSString.from_utf8(view)
+        match js.as_array_index()
+            Some(index) => Ok(PropertyKey.index(index))
+            None => Ok(PropertyKey.string(self.name_id(text.as_view())?))
+
+    # Every own enumerable property key of `value`: indices ascending, then
+    # names in insertion order. A String primitive enumerates its code-unit
+    # indices; every other primitive has none.
+    pub fn enumerable_keys(self: @Intrinsics,
+                           value: Value) -> Result<Vec<PropertyKey>, BuiltinError>
+        var out: Vec<PropertyKey> = vec_new<PropertyKey>()
+        match value.tag
+            ValueTag.Object =>
+                let handle: Handle = value.payload
+                let all: Vec<PropertyKey> = self.object_own_keys(handle)?
+                for i in 0..all.len
+                    let key: PropertyKey = all[i]
+                    if key.is_index()
+                        out.push(key)
+                        continue
+                    match self.object_attributes(handle, key)?
+                        Some(attrs) =>
+                            if attrs.enumerable
+                                out.push(key)
+                        None => pass
+            ValueTag.String =>
+                match self.strings.text(value.payload)
+                    Some(stored) =>
+                        for i in 0..stored.len()
+                            out.push(PropertyKey.index(i))
+                    None => pass
+            ValueTag.Undefined => pass
+            ValueTag.Null => pass
+            ValueTag.Boolean => pass
+            ValueTag.Number => pass
+            ValueTag.Symbol => pass
+            ValueTag.BigInt => pass
+        Ok(out)
+
+    # The String value holding code unit `index` of the string at `handle`, or
+    # undefined past its end.
+    pub fn string_unit(self: @&Intrinsics, handle: Handle,
+                       index: i64) -> Result<Value, BuiltinError>
+        let stored: @JSString = match self.strings.text(handle)
+            Some(found) => found
+            None => return Err(BuiltinError.NotAString)
+        let unit: u16 = match stored.code_unit_at(index)
+            Some(found) => found
+            None => return Ok(Value.from_undefined())
+        var units: Vec<u16> = vec_new<u16>()
+        units.push(unit)
+        let text: String = JSString.from_units(units).to_utf8()
+        self.string_value(text.as_view())
+
+    # True when `a` and `b` are the same value (§7.2.11): NaN equals NaN and
+    # +0 differs from -0.
+    pub fn same_value(self: @Intrinsics, a: Value, b: Value) -> bool
+        if a.tag != b.tag
+            return false
+        match a.tag
+            ValueTag.Undefined => true
+            ValueTag.Null => true
+            ValueTag.Boolean => a.number == b.number
+            ValueTag.Number =>
+                if a.number != a.number and b.number != b.number
+                    return true
+                if a.number == 0.0 and b.number == 0.0
+                    return float_bits(a.number) == float_bits(b.number)
+                a.number == b.number
+            ValueTag.String =>
+                match self.strings.text(a.payload)
+                    Some(left) =>
+                        match self.strings.text(b.payload)
+                            Some(right) => left.eq_string(right)
+                            None => false
+                    None => false
+            ValueTag.Symbol => a.payload.index() == b.payload.index()
+            ValueTag.BigInt => a.payload.index() == b.payload.index()
+            ValueTag.Object => a.payload.index() == b.payload.index()
+
+    # ToBoolean for the builtin surface. A BigInt reads as truthy until the
+    # heap answers whether it is 0n.
+    pub fn to_boolean(self: @Intrinsics, value: Value) -> bool
+        match value.tag
+            ValueTag.Undefined => false
+            ValueTag.Null => false
+            ValueTag.Boolean => value.number != 0.0
+            ValueTag.Number =>
+                not (value.number != value.number) and value.number != 0.0
+            ValueTag.String =>
+                match self.strings.text(value.payload)
+                    Some(stored) => not stored.is_empty()
+                    None => false
+            ValueTag.Symbol => true
+            ValueTag.BigInt => true
+            ValueTag.Object => true
+
+    # ToNumber for the builtin surface. An object converts through its text,
+    # which is the array join for an array and NaN for any other object.
+    pub fn to_number(self: @&Intrinsics, value: Value) -> Result<f64, BuiltinError>
+        match value.tag
+            ValueTag.Undefined => Ok(float_from_bits(REG_QUIET_NAN_BITS))
+            ValueTag.Null => Ok(0.0)
+            ValueTag.Boolean => Ok(value.number)
+            ValueTag.Number => Ok(value.number)
+            ValueTag.String =>
+                match self.strings.text(value.payload)
+                    Some(stored) =>
+                        let text: String = stored.to_utf8()
+                        Ok(string_to_number(text.as_view()))
+                    None => Err(BuiltinError.NotAString)
+            ValueTag.Symbol => Err(BuiltinError.SymbolToNumber)
+            ValueTag.BigInt => Ok(float_from_bits(REG_QUIET_NAN_BITS))
+            ValueTag.Object =>
+                match self.objects.is_array(value.payload)
+                    Ok(is_array) =>
+                        if is_array
+                            let text: String = self.array_text(value.payload, 0)?
+                            return Ok(string_to_number(text.as_view()))
+                        Ok(float_from_bits(REG_QUIET_NAN_BITS))
+                    Err(cause) => Err(BuiltinError.Object(cause))
+
+    # ToString for the builtin surface: primitives spell themselves, an
+    # array joins its elements with commas, and every other object is
+    # "[object Object]". The caller owns the returned text.
+    pub fn display_string(self: @&Intrinsics, value: Value) -> Result<String, BuiltinError>
+        self.display_inner(value, 0)
+
+    # ToString at `depth`; a structure past DISPLAY_MAX_DEPTH stops expanding.
+    fn display_inner(self: @&Intrinsics, value: Value,
+                     depth: i64) -> Result<String, BuiltinError>
+        match value.tag
+            ValueTag.Undefined => Ok(string_from("undefined"))
+            ValueTag.Null => Ok(string_from("null"))
+            ValueTag.Boolean =>
+                if value.number != 0.0
+                    return Ok(string_from("true"))
+                Ok(string_from("false"))
+            ValueTag.Number => Ok(number_to_string(value.number))
+            ValueTag.String =>
+                match self.strings.text(value.payload)
+                    Some(stored) => Ok(stored.to_utf8())
+                    None => Err(BuiltinError.NotAString)
+            ValueTag.Symbol => Err(BuiltinError.SymbolToString)
+            ValueTag.BigInt => Ok(string_from("[bigint]"))
+            ValueTag.Object =>
+                if depth >= DISPLAY_MAX_DEPTH
+                    return Ok(string_from("[object Object]"))
+                match self.objects.is_array(value.payload)
+                    Ok(is_array) =>
+                        if is_array
+                            return self.array_text(value.payload, depth)
+                        Ok(string_from("[object Object]"))
+                    Err(cause) => Err(BuiltinError.Object(cause))
+
+    # The comma join of `array`'s elements, with undefined and null reading as
+    # the empty string. This is Array.prototype.toString and the array half of
+    # ToString.
+    pub fn array_text(self: @&Intrinsics, array: Handle,
+                      depth: i64) -> Result<String, BuiltinError>
+        var out: String = string_with_cap(16)
+        let length: i64 = self.object_array_length(array)?
+        for i in 0..length
+            if i > 0
+                out.push_str(",")
+            let element: Value = self.object_get_element(array, i)?
+            match element.tag
+                ValueTag.Undefined => pass
+                ValueTag.Null => pass
+                _ =>
+                    let text: String = self.display_inner(element, depth + 1)?
+                    out.push_str(text.as_view())
+        Ok(out)
+
+    # --- Object store wrappers: the error naming stays in one place. ---
+
+    # The value of `key` on `target`, following prototypes; nested arrays
+    # answer their `length`.
+    pub fn object_get(self: @Intrinsics, target: Handle,
+                      key: PropertyKey) -> Result<Value, BuiltinError>
+        match self.objects.get(target, key)
+            Ok(found) => Ok(found)
+            Err(cause) => Err(BuiltinError.Object(cause))
+
+    # Store `value` at `key` on `target`.
+    pub fn object_set(self: @&Intrinsics, target: Handle,
+                      key: PropertyKey, value: Value) -> Result<(), BuiltinError>
+        match self.objects.set(target, key, value)
+            Ok(_) => Ok(())
+            Err(cause) => Err(BuiltinError.Object(cause))
+
+    # Define `key` on `target` with explicit attributes.
+    pub fn object_define(self: @&Intrinsics, target: Handle, key: PropertyKey,
+                         value: Value, attributes: Attributes) -> Result<(), BuiltinError>
+        match self.objects.define(target, key, value, attributes)
+            Ok(_) => Ok(())
+            Err(cause) => Err(BuiltinError.Object(cause))
+
+    # Every own property key of `target`: indices ascending, then names in
+    # insertion order.
+    pub fn object_own_keys(self: @Intrinsics,
+                           target: Handle) -> Result<Vec<PropertyKey>, BuiltinError>
+        match self.objects.own_keys(target)
+            Ok(keys) => Ok(keys)
+            Err(cause) => Err(BuiltinError.Object(cause))
+
+    # The own attributes of `key`, or None when the object does not own it.
+    pub fn object_attributes(self: @Intrinsics, target: Handle,
+                             key: PropertyKey) -> Result<Option<Attributes>, BuiltinError>
+        match self.objects.attributes(target, key)
+            Ok(found) => Ok(found)
+            Err(cause) => Err(BuiltinError.Object(cause))
+
+    # True when `target` owns `key`, without following prototypes.
+    pub fn object_has_own(self: @Intrinsics, target: Handle,
+                          key: PropertyKey) -> Result<bool, BuiltinError>
+        match self.objects.has_own(target, key)
+            Ok(found) => Ok(found)
+            Err(cause) => Err(BuiltinError.Object(cause))
+
+    # True when `target` has an array length internal slot.
+    pub fn object_is_array(self: @Intrinsics,
+                           target: Handle) -> Result<bool, BuiltinError>
+        match self.objects.is_array(target)
+            Ok(found) => Ok(found)
+            Err(cause) => Err(BuiltinError.Object(cause))
+
+    # The length internal slot of `target`, or NotAnArray.
+    pub fn object_array_length(self: @Intrinsics,
+                               target: Handle) -> Result<i64, BuiltinError>
+        match self.objects.array_length(target)
+            Ok(found) => Ok(found)
+            Err(cause) => Err(BuiltinError.Object(cause))
+
+    # Set `target`'s array length.
+    pub fn object_set_array_length(self: @&Intrinsics, target: Handle,
+                                   length: i64) -> Result<(), BuiltinError>
+        match self.objects.set_array_length(target, length)
+            Ok(_) => Ok(())
+            Err(cause) => Err(BuiltinError.Object(cause))
+
+    # The element at `index`, or undefined for a hole.
+    pub fn object_get_element(self: @Intrinsics, target: Handle,
+                              index: i64) -> Result<Value, BuiltinError>
+        match self.objects.get_element(target, index)
+            Ok(found) => Ok(found)
+            Err(cause) => Err(BuiltinError.Object(cause))
+
+    # Store `value` at element `index`, growing an array's length.
+    pub fn object_set_element(self: @&Intrinsics, target: Handle, index: i64,
+                              value: Value) -> Result<(), BuiltinError>
+        match self.objects.set_element(target, index, value)
+            Ok(_) => Ok(())
+            Err(cause) => Err(BuiltinError.Object(cause))
+
+    # Delete element `index`, leaving a hole.
+    pub fn object_delete_element(self: @&Intrinsics, target: Handle,
+                                 index: i64) -> Result<(), BuiltinError>
+        match self.objects.delete_element(target, index)
+            Ok(_) => Ok(())
+            Err(cause) => Err(BuiltinError.Object(cause))
+
+    # True while `target` may gain a property.
+    pub fn object_is_extensible(self: @Intrinsics,
+                                target: Handle) -> Result<bool, BuiltinError>
+        match self.objects.is_extensible(target)
+            Ok(found) => Ok(found)
+            Err(cause) => Err(BuiltinError.Object(cause))
+
+    # Stop `target` accepting new properties.
+    pub fn object_set_extensible(self: @&Intrinsics, target: Handle,
+                                 extensible: bool) -> Result<(), BuiltinError>
+        match self.objects.set_extensible(target, extensible)
+            Ok(_) => Ok(())
+            Err(cause) => Err(BuiltinError.Object(cause))
+
+    # The prototype link of `target`.
+    pub fn object_prototype_of(self: @Intrinsics,
+                               target: Handle) -> Result<Option<Handle>, BuiltinError>
+        match self.objects.prototype(target)
+            Ok(found) => Ok(found)
+            Err(cause) => Err(BuiltinError.Object(cause))
+
+    # Point `target` at `prototype` (None detaches it).
+    pub fn object_set_prototype(self: @&Intrinsics, target: Handle,
+                                prototype: Option<Handle>) -> Result<(), BuiltinError>
+        match self.objects.set_prototype(target, prototype)
+            Ok(_) => Ok(())
+            Err(cause) => Err(BuiltinError.Object(cause))
+
+    # The bytes the realm's string store has allocated: the allocation budget
+    # a numeric-key map must not spend.
+    pub fn string_bytes(self: @&Intrinsics) -> i64
+        self.strings.heap_used()

@@ -1,0 +1,320 @@
+# built-in String: its constructor, statics and prototype (DESIGN.md §7).
+#
+# String operations count UTF-16 code units, so they run on lib/string's
+# JSString: slice, substring and concat there, and the searches, case mapping,
+# trim and repeat this module adds. Text in and out is a Value; the tests and
+# the compiler's call sites use the same functions.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.unicode { is_white_space, to_lower, to_upper }
+
+import lib.builtin { BuiltinError, Intrinsics }
+import lib.string { JSString }
+import lib.value { Handle, Value, ValueTag, string_to_number }
+
+# U+10000, the first code point past the BMP.
+const CASE_SUPPLEMENTARY_BASE: u32 = 0x10000
+const CASE_BMP_MAX: u32 = 0xFFFF
+const CASE_SURROGATE_HIGH_MIN: u32 = 0xD800
+const CASE_SURROGATE_LOW_MIN: u32 = 0xDC00
+const CASE_SURROGATE_SHIFT: u32 = 10
+const CASE_SURROGATE_UNIT_MASK: u32 = 0x3FF
+const CASE_MAX_CODE_POINT: i64 = 0x10FFFF
+
+# The most code units repeat() will build.
+const MAX_REPEAT_LEN: i64 = 1_000_000
+
+# The String constructor and its prototype object.
+pub struct StringIntrinsics
+    constructor: Handle
+    prototype: Handle
+
+impl StringIntrinsics
+    # The String constructor function.
+    pub fn constructor(self: @StringIntrinsics) -> Handle
+        self.constructor
+
+    # The String.prototype object.
+    pub fn prototype(self: @StringIntrinsics) -> Handle
+        self.prototype
+
+# Define `name` on `target` as a non-constructable builtin method.
+fn string_define_method(i: @&Intrinsics, target: Handle, name: StrView,
+                        arity: i64) -> Result<(), BuiltinError>
+    let function: Handle = i.define_function(name, arity, false)?
+    i.define(target, name, Value.from_object(function))
+
+# Install String on a realm whose Object.prototype begin has recorded.
+pub fn install_string(i: @&Intrinsics) -> Result<StringIntrinsics, BuiltinError>
+    let object_proto: Option<Handle> = i.object_prototype()
+    let prototype: Handle = i.new_object_with(object_proto)?
+    let constructor: Handle = i.define_constructor("String", 1, prototype)?
+    string_define_method(i, prototype, "charAt", 1)?
+    string_define_method(i, prototype, "charCodeAt", 1)?
+    string_define_method(i, prototype, "slice", 2)?
+    string_define_method(i, prototype, "substring", 2)?
+    string_define_method(i, prototype, "concat", 1)?
+    string_define_method(i, prototype, "includes", 1)?
+    string_define_method(i, prototype, "indexOf", 1)?
+    string_define_method(i, prototype, "toUpperCase", 0)?
+    string_define_method(i, prototype, "toLowerCase", 0)?
+    string_define_method(i, prototype, "trim", 0)?
+    string_define_method(i, prototype, "repeat", 1)?
+    string_define_method(i, prototype, "toString", 0)?
+    string_define_method(i, prototype, "valueOf", 0)?
+    string_define_method(i, constructor, "fromCharCode", 1)?
+    string_define_method(i, constructor, "fromCodePoint", 1)?
+    Ok(StringIntrinsics { constructor: constructor, prototype: prototype })
+
+# The receiver as a JSString: the string itself, or the text any other value
+# converts to.
+fn string_receiver(i: @&Intrinsics, value: Value) -> Result<JSString, BuiltinError>
+    if value.tag == ValueTag.String
+        match i.strings().text(value.payload)
+            Some(stored) => return Ok(stored.clone())
+            None => return Err(BuiltinError.NotAString)
+    let text: String = i.display_string(value)?
+    let view: StrView = text.as_view()
+    Ok(JSString.from_utf8(view))
+
+# The argument at `at`, or `fallback` past the end.
+fn string_arg(args: [Value], at: i64, fallback: Value) -> Value
+    if at >= 0 and at < args.len
+        return args[at]
+    fallback
+
+# ToInteger for a string operation: NaN and the nullish values are 0, and a
+# float saturates to the i64 it casts to.
+fn to_index(i: @&Intrinsics, value: Value) -> Result<i64, BuiltinError>
+    match value.tag
+        ValueTag.Undefined => Ok(0)
+        ValueTag.Null => Ok(0)
+        ValueTag.Boolean =>
+            if value.number != 0.0
+                return Ok(1)
+            Ok(0)
+        ValueTag.Number =>
+            if value.number != value.number
+                return Ok(0)
+            Ok(value.number as i64)
+        ValueTag.String =>
+            match i.strings().text(value.payload)
+                Some(stored) =>
+                    let text: String = stored.to_utf8()
+                    let n: f64 = string_to_number(text.as_view())
+                    if n != n
+                        return Ok(0)
+                    Ok(n as i64)
+                None => Ok(0)
+        ValueTag.Symbol => Err(BuiltinError.SymbolToNumber)
+        ValueTag.BigInt => Ok(0)
+        ValueTag.Object => Ok(0)
+
+# The String value holding one code unit.
+fn unit_string(i: @&Intrinsics, unit: u16) -> Result<Value, BuiltinError>
+    var units: Vec<u16> = vec_new<u16>()
+    units.push(unit)
+    let text: String = JSString.from_units(units).to_utf8()
+    i.string_value(text.as_view())
+
+# Append `cp` to `units` as one BMP unit or a surrogate pair.
+fn append_code_point(units: @&Vec<u16>, cp: u32)
+    if cp <= CASE_BMP_MAX
+        units.push(cp as u16)
+        return
+    let offset: u32 = cp - CASE_SUPPLEMENTARY_BASE
+    let high: u32 = CASE_SURROGATE_HIGH_MIN + (offset >> CASE_SURROGATE_SHIFT)
+    let low: u32 = CASE_SURROGATE_LOW_MIN + (offset & CASE_SURROGATE_UNIT_MASK)
+    units.push(high as u16)
+    units.push(low as u16)
+
+# The index of `needle` in `hay` at or past `from`, or -1.
+fn find_units(hay: @JSString, needle: @JSString, from: i64) -> i64
+    let hay_len: i64 = hay.len()
+    let needle_len: i64 = needle.len()
+    var start: i64 = from
+    if start < 0
+        start = 0
+    if start > hay_len
+        start = hay_len
+    if needle_len == 0
+        return start
+    var at: i64 = start
+    while at + needle_len <= hay_len
+        var same: bool = true
+        for n in 0..needle_len
+            if hay.code_unit_at(at + n).unwrap_or(0) != needle.code_unit_at(n).unwrap_or(0)
+                same = false
+                break
+        if same
+            return at
+        at += 1
+    -1
+
+# `js` with simple case mapping applied to every code unit.
+fn map_case(js: @JSString, upper: bool) -> JSString
+    var units: Vec<u16> = vec_new<u16>()
+    for at in 0..js.len()
+        let unit: u16 = js.code_unit_at(at).unwrap_or(0)
+        let mapped: u32 = if upper then to_upper(unit as u32) else to_lower(unit as u32)
+        append_code_point(@&units, mapped)
+    JSString.from_units(units)
+
+# `js` without the White_Space code units at either end.
+fn trim_js(js: @JSString) -> JSString
+    var start: i64 = 0
+    var end: i64 = js.len()
+    while start < end and is_white_space(js.code_unit_at(start).unwrap_or(0) as u32)
+        start += 1
+    while end > start and is_white_space(js.code_unit_at(end - 1).unwrap_or(0) as u32)
+        end -= 1
+    js.slice(start, end)
+
+# String(value): the text a value converts to.
+pub fn string_call(i: @&Intrinsics, args: [Value]) -> Result<Value, BuiltinError>
+    if args.len == 0
+        return i.string_value("")
+    let text: String = i.display_string(args[0])?
+    i.string_value(text.as_view())
+
+# String.fromCharCode(...units): every argument's low 16 bits.
+pub fn string_from_char_code(i: @&Intrinsics, args: [Value]) -> Result<Value, BuiltinError>
+    var units: Vec<u16> = vec_new<u16>()
+    for at in 0..args.len
+        let n: i64 = to_index(i, args[at])?
+        units.push((n & 0xFFFF) as u16)
+    let text: String = JSString.from_units(units).to_utf8()
+    i.string_value(text.as_view())
+
+# String.fromCodePoint(...points): every argument's code point as UTF-16 units.
+pub fn string_from_code_point(i: @&Intrinsics, args: [Value]) -> Result<Value, BuiltinError>
+    var units: Vec<u16> = vec_new<u16>()
+    for at in 0..args.len
+        let n: i64 = to_index(i, args[at])?
+        if n < 0 or n > CASE_MAX_CODE_POINT
+            return Err(BuiltinError.Range)
+        append_code_point(@&units, n as u32)
+    let text: String = JSString.from_units(units).to_utf8()
+    i.string_value(text.as_view())
+
+# String.prototype.charAt(index).
+pub fn string_char_at(i: @&Intrinsics, value: Value,
+                     args: [Value]) -> Result<Value, BuiltinError>
+    let js: JSString = string_receiver(i, value)?
+    let index: i64 = to_index(i, string_arg(args, 0, Value.from_number(0.0)))?
+    match js.code_unit_at(index)
+        Some(unit) => unit_string(i, unit)
+        None => i.string_value("")
+
+# String.prototype.charCodeAt(index): the code unit as a number, else NaN.
+pub fn string_char_code_at(i: @&Intrinsics, value: Value,
+                           args: [Value]) -> Result<Value, BuiltinError>
+    let js: JSString = string_receiver(i, value)?
+    let index: i64 = to_index(i, string_arg(args, 0, Value.from_number(0.0)))?
+    Ok(Value.from_number(js.char_code_at(index)))
+
+# String.prototype.slice(start, end).
+pub fn string_slice(i: @&Intrinsics, value: Value,
+                    args: [Value]) -> Result<Value, BuiltinError>
+    let js: JSString = string_receiver(i, value)?
+    let start: i64 = to_index(i, string_arg(args, 0, Value.from_number(0.0)))?
+    var end: i64 = js.len()
+    if args.len > 1
+        end = to_index(i, args[1])?
+    let text: String = js.slice(start, end).to_utf8()
+    i.string_value(text.as_view())
+
+# String.prototype.substring(start, end).
+pub fn string_substring(i: @&Intrinsics, value: Value,
+                        args: [Value]) -> Result<Value, BuiltinError>
+    let js: JSString = string_receiver(i, value)?
+    let start: i64 = to_index(i, string_arg(args, 0, Value.from_number(0.0)))?
+    var end: i64 = js.len()
+    if args.len > 1
+        end = to_index(i, args[1])?
+    let text: String = js.substring(start, end).to_utf8()
+    i.string_value(text.as_view())
+
+# String.prototype.concat(...pieces).
+pub fn string_concat(i: @&Intrinsics, value: Value,
+                     args: [Value]) -> Result<Value, BuiltinError>
+    var out: JSString = string_receiver(i, value)?
+    for at in 0..args.len
+        let piece: String = i.display_string(args[at])?
+        let view: StrView = piece.as_view()
+        let piece_js: JSString = JSString.from_utf8(view)
+        out = out.concat(@piece_js)
+    let text: String = out.to_utf8()
+    i.string_value(text.as_view())
+
+# String.prototype.includes(search, position).
+pub fn string_includes(i: @&Intrinsics, value: Value,
+                       args: [Value]) -> Result<Value, BuiltinError>
+    let hay: JSString = string_receiver(i, value)?
+    let needle: JSString = string_receiver(i, string_arg(args, 0, Value.from_undefined()))?
+    var from: i64 = 0
+    if args.len > 1
+        from = to_index(i, args[1])?
+    Ok(Value.from_bool(find_units(@hay, @needle, from) >= 0))
+
+# String.prototype.indexOf(search, position).
+pub fn string_index_of(i: @&Intrinsics, value: Value,
+                       args: [Value]) -> Result<Value, BuiltinError>
+    let hay: JSString = string_receiver(i, value)?
+    let needle: JSString = string_receiver(i, string_arg(args, 0, Value.from_undefined()))?
+    var from: i64 = 0
+    if args.len > 1
+        from = to_index(i, args[1])?
+    Ok(Value.from_number(find_units(@hay, @needle, from) as f64))
+
+# String.prototype.toUpperCase().
+pub fn string_to_upper(i: @&Intrinsics, value: Value) -> Result<Value, BuiltinError>
+    let js: JSString = string_receiver(i, value)?
+    let text: String = map_case(@js, true).to_utf8()
+    i.string_value(text.as_view())
+
+# String.prototype.toLowerCase().
+pub fn string_to_lower(i: @&Intrinsics, value: Value) -> Result<Value, BuiltinError>
+    let js: JSString = string_receiver(i, value)?
+    let text: String = map_case(@js, false).to_utf8()
+    i.string_value(text.as_view())
+
+# String.prototype.trim().
+pub fn string_trim(i: @&Intrinsics, value: Value) -> Result<Value, BuiltinError>
+    let js: JSString = string_receiver(i, value)?
+    let text: String = trim_js(@js).to_utf8()
+    i.string_value(text.as_view())
+
+# String.prototype.repeat(count).
+pub fn string_repeat(i: @&Intrinsics, value: Value,
+                     args: [Value]) -> Result<Value, BuiltinError>
+    let js: JSString = string_receiver(i, value)?
+    let count: i64 = to_index(i, string_arg(args, 0, Value.from_number(0.0)))?
+    if count < 0
+        return Err(BuiltinError.Range)
+    let n: i64 = js.len()
+    if count == 0 or n == 0
+        return i.string_value("")
+    if count > MAX_REPEAT_LEN / n
+        return Err(BuiltinError.Range)
+    var units: Vec<u16> = vec_new<u16>()
+    for r in 0..count
+        for at in 0..n
+            units.push(js.code_unit_at(at).unwrap_or(0))
+    let text: String = JSString.from_units(units).to_utf8()
+    i.string_value(text.as_view())
+
+# String.prototype.toString().
+pub fn string_to_string(i: @&Intrinsics, value: Value) -> Result<Value, BuiltinError>
+    let js: JSString = string_receiver(i, value)?
+    let text: String = js.to_utf8()
+    i.string_value(text.as_view())
+
+# String.prototype.valueOf().
+pub fn string_value_of(i: @&Intrinsics, value: Value) -> Result<Value, BuiltinError>
+    let js: JSString = string_receiver(i, value)?
+    let text: String = js.to_utf8()
+    i.string_value(text.as_view())
