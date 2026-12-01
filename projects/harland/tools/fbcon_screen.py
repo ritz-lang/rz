@@ -13,7 +13,8 @@ A cell under the cursor matches on its top 14 rows. Anything else is '?'.
       print the screen's text
 
   fbcon_screen.py watch --qmp SOCK --shots DIR --timeout S
-                        [--expect RE]... [--absent RE]... [--idle-after RE]
+                        [--poll S] [--expect RE]... [--absent RE]...
+                        [--idle-after RE]
                         [--send RE KEYS]... [--qmp-do RE CMD]... -- QEMU ARGV...
       start QEMU with `-qmp unix:SOCK,server=on,wait=off` appended, take a
       screendump every second, and pass once every --expect regex has been
@@ -294,7 +295,7 @@ def watch(args: argparse.Namespace) -> int:
             shot = shots / "shot.ppm"
             reply = qmp.call("screendump", filename=str(shot))
             if "error" in reply or not shot.exists():
-                time.sleep(1)
+                time.sleep(args.poll)
                 continue
             lines = decode_file(shot, glyphs)
             text = "\n".join(lines)
@@ -321,7 +322,7 @@ def watch(args: argparse.Namespace) -> int:
                 rc = 0
                 why = "pass"
                 break
-            time.sleep(1)
+            time.sleep(args.poll)
     except (OSError, ConnectionError) as e:
         why = f"QMP: {e}"
     finally:
@@ -351,6 +352,9 @@ def main(argv: list[str]) -> int:
     w.add_argument("--qmp", required=True)
     w.add_argument("--shots", required=True)
     w.add_argument("--timeout", type=float, default=300)
+    w.add_argument("--poll", type=float, default=1.0,
+                   help="seconds between screendumps: lower catches a line that "
+                        "a fast boot scrolls past in under the default")
     w.add_argument("--expect", action="append", default=[])
     w.add_argument("--absent", action="append", default=[])
     w.add_argument("--idle-after")

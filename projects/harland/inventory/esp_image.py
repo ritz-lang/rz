@@ -20,6 +20,8 @@ Usage:
     esp_image.py build OUT.img --efi HWINV.EFI [--size-mib N] [--label NAME]
     esp_image.py build OUT.img --file DEST=SRC ... [--no-readme]
     esp_image.py extract IMG DESTDIR
+    esp_image.py read IMG PATH          (print one file's bytes)
+    esp_image.py put IMG DEST SRC       (add or replace one file)
 """
 
 import argparse
@@ -425,6 +427,26 @@ def read_files(img):
     return dict(_FatReader(partition_bytes(img)).walk())
 
 
+def put_file(img, dest, src):
+    """Add or replace one file on img's ESP, rebuilding the same image.
+
+    The other files, the FAT volume label and the image size are kept, so the
+    caller (the laptop boot test, adding a fault marker) updates the stick it
+    just built rather than describing a new one.
+    """
+    dest = dest.strip("/")
+    files = read_files(img)
+    data = Path(src).read_bytes()
+    files[dest] = data
+    part = partition_bytes(img)
+    label = part[71:82]                       # the boot sector's volume label
+    total = Path(img).stat().st_size
+    if total % (1024 * 1024):
+        raise ValueError(f"{img}: size is not a whole number of MiB")
+    build_image(img, files, size_mib=total // (1024 * 1024), label=label)
+    return data
+
+
 # --- CLI ----------------------------------------------------------------------
 
 def _label_bytes(name):
@@ -458,6 +480,13 @@ def main(argv=None):
     x = sub.add_parser("extract", help="copy every file off an image's ESP")
     x.add_argument("img")
     x.add_argument("dest")
+    r = sub.add_parser("read", help="print one file from an image's ESP")
+    r.add_argument("img")
+    r.add_argument("path")
+    put = sub.add_parser("put", help="add or replace one file on an image's ESP")
+    put.add_argument("img")
+    put.add_argument("dest")
+    put.add_argument("src")
     args = ap.parse_args(argv)
     if args.cmd == "build":
         files = {}
@@ -476,6 +505,26 @@ def main(argv=None):
                     label=_label_bytes(args.label))
         payload = sum(1 for name in files if name != "README.TXT")
         print(f"{args.out}: {args.size_mib} MiB, GPT + FAT32 ESP with {payload} file(s)")
+        return 0
+    if args.cmd == "read":
+        key = args.path.strip("/")
+        files = read_files(args.img)
+        if key not in files:
+            print(f"{args.img}: no {args.path} on the ESP", file=sys.stderr)
+            return 1
+        out = getattr(sys.stdout, "buffer", None)
+        if out is None:
+            sys.stdout.write(files[key].decode("latin-1"))
+        else:
+            out.write(files[key])
+            out.flush()
+        return 0
+    if args.cmd == "put":
+        try:
+            put_file(args.img, args.dest, args.src)
+        except ValueError as e:
+            ap.error(str(e))
+        print(f"{args.img}: put {args.dest.strip('/')}")
         return 0
     dest = Path(args.dest)
     n = 0
