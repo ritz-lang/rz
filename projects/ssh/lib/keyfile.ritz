@@ -1,0 +1,459 @@
+# projects/ssh/lib/keyfile.ritz - generate, write and read OpenSSH ed25519 keys
+#
+# A private key file is OpenSSH's openssh-key-v1 container (PROTOCOL.key),
+# armored between "-----BEGIN/END OPENSSH PRIVATE KEY-----" lines. The
+# container holds the public key blob and the private-key section; when a
+# passphrase is set, the section is encrypted with AES-256-CTR under a key
+# bcrypt derives from the passphrase and a random salt. A `.pub` file is one
+# `ssh-ed25519 <base64 blob> <comment>` line.
+#
+# Reading builds on ssh.keys_encrypted, which unwraps the container and
+# decrypts the section. This module owns the ed25519 section's own fields,
+# the writer, and the armor; it knows only ed25519.
+
+import ritzlib.base64 { Alphabet, Base64Error, base64_decode, base64_encode }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.span { Span, span_from_strview, span_from_vec, span_of_bytes }
+import ritzlib.string { String, string_from_bytes, string_new }
+import ritzlib.strview { StrView }
+
+import cryptosec.aes_ctr { Aes256Ctr }
+import cryptosec.bcrypt_pbkdf { bcrypt_pbkdf }
+import cryptosec.crypto_error { CryptoError }
+import cryptosec.ed25519 { Ed25519PublicKey, Ed25519SecretKey }
+import cryptosec.random { random_bytes }
+import ssh.randomart { randomart_of }
+
+import ssh.keys_encrypted { PrivateKeyError, PrivateKeySection, decrypt_private_key }
+import ssh.pubkey { fingerprint }
+import ssh.wire { Reader, WireError, Writer }
+
+# The public-key algorithm name in the blob and the authorized_keys line.
+pub const KEY_TYPE: StrView = "ssh-ed25519"
+
+# The container's first bytes, NUL included (PROTOCOL.key).
+const CONTAINER_MAGIC: StrView = "openssh-key-v1\0"
+const BEGIN_MARK: StrView = "-----BEGIN OPENSSH PRIVATE KEY-----"
+const END_MARK: StrView = "-----END OPENSSH PRIVATE KEY-----"
+const CIPHER_CLEAR: StrView = "none"
+const CIPHER_AES: StrView = "aes256-ctr"
+const KDF_NONE_NAME: StrView = "none"
+const KDF_BCRYPT_NAME: StrView = "bcrypt"
+
+
+# bcrypt_pbkdf derives the AES-256 key followed by the counter-mode IV, from a
+# random 16-byte salt. The round count is PROTOCOL.key's default work factor.
+pub const DEFAULT_BCRYPT_ROUNDS: u32 = 16
+const KEYFILE_SALT_BYTES: i64 = 16
+const KEYFILE_AES_KEY_BYTES: i64 = 32
+const KEYFILE_AES_IV_BYTES: i64 = 16
+const KEYFILE_DERIVED_BYTES: i64 = KEYFILE_AES_KEY_BYTES + KEYFILE_AES_IV_BYTES
+const KEYFILE_AES_BLOCK_BYTES: i64 = 16
+const KEYFILE_NONE_BLOCK_BYTES: i64 = 8
+const KEYFILE_SEED_BYTES: i64 = 32
+const KEYFILE_PUBLIC_BYTES: i64 = 32
+const KEYFILE_PRIVATE_KEY_BYTES: i64 = 64
+const ARMOR_WIDTH: i64 = 70
+
+
+# Why a key file could not be written or read.
+pub enum KeyFileError
+    NotArmored                       # no BEGIN OPENSSH PRIVATE KEY line
+    BadBase64(Base64Error)           # the armored body is not base64
+    BadContainer(PrivateKeyError)    # the openssh-key-v1 container was refused
+    WrongPassphrase                  # the check integers did not match
+    Wire(WireError)                  # a length-prefixed field was malformed
+    NotEd25519                       # the key type is not ssh-ed25519
+    BadKeyLength                     # a key field is not its fixed size
+    SeedMismatch                     # the private and public halves disagree
+    BadPadding                       # the section's 1,2,3... padding is wrong
+    Crypto(CryptoError)              # a primitive refused
+    RngFailed                        # getrandom failed
+    AllocationFailed                 # a buffer could not be sized
+
+impl KeyFileError
+    # A message for a tool's stderr. Never includes key material.
+    pub fn describe(self: KeyFileError) -> String
+        var out: String = string_new()
+        match self
+            NotArmored => out.push_str("not an OpenSSH armored private key")
+            BadBase64(_) => out.push_str("private key armor is not base64")
+            BadContainer(error) =>
+                let message: String = error.describe()
+                out.push_string(@message)
+            WrongPassphrase => out.push_str("wrong passphrase or corrupt key")
+            Wire(error) => out.push_str(error.describe())
+            NotEd25519 => out.push_str("not an ed25519 key")
+            BadKeyLength => out.push_str("key field has the wrong length")
+            SeedMismatch => out.push_str("private and public key halves disagree")
+            BadPadding => out.push_str("private-key padding is malformed")
+            Crypto(error) => out.push_str(error.message())
+            RngFailed => out.push_str("the random source failed")
+            AllocationFailed => out.push_str("out of memory for a key buffer")
+        out
+
+# An ed25519 private key: the 32-byte seed and the key's comment. The seed is
+# secret and wiped on drop.
+pub struct Ed25519Key
+    seed: [32]u8
+    comment: String
+
+impl Drop for Ed25519Key
+    fn drop(self: @&Ed25519Key)
+        let seed_view: [u8] = @self.seed
+        seed_view.secure_zero()
+
+impl Ed25519Key
+    # A key for a seed the caller supplies, e.g. an RFC 8032 test vector.
+    pub fn from_seed(seed: [32]u8, comment: StrView) -> Ed25519Key
+        Ed25519Key { seed: seed, comment: String.from(comment) }
+
+    # A fresh key from the platform RNG.
+    pub fn generate(comment: StrView) -> Result<Ed25519Key, KeyFileError>
+        var seed: [32]u8
+        if random_bytes(@seed[0], KEYFILE_SEED_BYTES) != 0
+            return Err(KeyFileError.RngFailed)
+        Ok(Ed25519Key { seed: seed, comment: String.from(comment) })
+
+    # The comment the key was made with.
+    pub fn comment(self: @Ed25519Key) -> StrView
+        self.comment.as_view()
+
+    # The 32-byte public key.
+    pub fn public_bytes(self: @Ed25519Key) -> [32]u8
+        let secret: Ed25519SecretKey = Ed25519SecretKey.from_seed(self.seed)
+        let public: Ed25519PublicKey = secret.public()
+        public.to_bytes()
+
+    # The RFC 4253 public-key blob: `string "ssh-ed25519"`, `string key`.
+    pub fn public_blob(self: @Ed25519Key) -> Result<Vec<u8>, KeyFileError>
+        var public: [32]u8 = self.public_bytes()
+        var writer: Writer = Writer.new()
+        put_text(@&writer, KEY_TYPE)?
+        put_bytes(@&writer, span_of_bytes<[32]u8>(@&public))?
+        Ok(writer.into_vec())
+
+    # The authorized_keys line, without a trailing newline.
+    pub fn public_line(self: @Ed25519Key) -> Result<String, KeyFileError>
+        let blob: Vec<u8> = self.public_blob()?
+        var out: String = string_new()
+        out.push_str(KEY_TYPE)
+        out.push(' ')
+        out.push_string(@base64_encode(span_from_vec<u8>(@blob), Alphabet.Standard))
+        if not self.comment.is_empty()
+            out.push(' ')
+            out.push_str(self.comment.as_view())
+        Ok(out)
+
+    # OpenSSH's short fingerprint line, without a trailing newline.
+    pub fn fingerprint(self: @Ed25519Key) -> Result<String, KeyFileError>
+        let blob: Vec<u8> = self.public_blob()?
+        Ok(fingerprint_line_of(span_from_vec<u8>(@blob), self.comment.as_view()))
+
+    # The drunken-bishop randomart OpenSSH prints for this key, with its
+    # header and footer and a newline after every line.
+    pub fn randomart(self: @Ed25519Key) -> Result<String, KeyFileError>
+        let blob: Vec<u8> = self.public_blob()?
+        Ok(randomart_of(span_from_vec<u8>(@blob)))
+
+    # The unarmored openssh-key-v1 container. An empty passphrase leaves the
+    # private section in the clear; otherwise it is AES-256-CTR encrypted.
+    pub fn private_container(
+        self: @Ed25519Key,
+        passphrase: StrView
+    ) -> Result<Vec<u8>, KeyFileError>
+        var public: [32]u8 = self.public_bytes()
+        let blob: Vec<u8> = self.public_blob()?
+        let encrypted: bool = not passphrase.is_empty()
+        let block: i64 = if encrypted then KEYFILE_AES_BLOCK_BYTES else KEYFILE_NONE_BLOCK_BYTES
+        var section: Vec<u8> = build_section(self, span_of_bytes<[32]u8>(@&public), block)?
+        var cipher: StrView = CIPHER_CLEAR
+        var kdf: StrView = KDF_NONE_NAME
+        var options: Vec<u8> = vec_new<u8>()
+        var section_bytes: Vec<u8>
+        if encrypted
+            cipher = CIPHER_AES
+            kdf = KDF_BCRYPT_NAME
+            let protected: ProtectedSection = encrypt_section(@&section, passphrase)?
+            options = protected.options
+            section_bytes = protected.bytes
+            span_from_vec<u8>(@section).secure_zero()
+        else
+            section_bytes = section
+
+        var writer: Writer = Writer.new()
+        write_raw(@&writer, span_from_strview(CONTAINER_MAGIC))?
+        put_text(@&writer, cipher)?
+        put_text(@&writer, kdf)?
+        put_bytes(@&writer, span_from_vec<u8>(@options))?
+        put_u32(@&writer, 1)?
+        put_bytes(@&writer, span_from_vec<u8>(@blob))?
+        put_bytes(@&writer, span_from_vec<u8>(@section_bytes))?
+        Ok(writer.into_vec())
+
+    # The armored private key file's whole text.
+    pub fn private_armored(self: @Ed25519Key, passphrase: StrView) -> Result<String, KeyFileError>
+        let container: Vec<u8> = self.private_container(passphrase)?
+        Ok(armor(span_from_vec<u8>(@container)))
+
+# The kdfoptions field and the encrypted section from encrypt_section.
+struct ProtectedSection
+    options: Vec<u8>
+    bytes: Vec<u8>
+
+# The private-key section before encryption: two equal check integers, the
+# key type, the public key, seed || public key, the comment, then 1,2,3...
+# padding to a whole cipher block. OpenSSH pads a full block when the fields
+# already end on one.
+fn build_section(
+    key: @Ed25519Key,
+    public: [u8],
+    block: i64
+) -> Result<Vec<u8>, KeyFileError>
+    var check_bytes: [4]u8
+    if random_bytes(@check_bytes[0], 4) != 0
+        return Err(KeyFileError.RngFailed)
+    let high: u32 = (check_bytes[0] as u32) << 24
+    let upper: u32 = (check_bytes[1] as u32) << 16
+    let lower: u32 = (check_bytes[2] as u32) << 8
+    let lowest: u32 = check_bytes[3] as u32
+    let check: u32 = high | upper | lower | lowest
+
+    var private_key: [64]u8
+    for i in 0..KEYFILE_SEED_BYTES
+        private_key[i] = key.seed[i]
+    for i in 0..KEYFILE_PUBLIC_BYTES
+        private_key[KEYFILE_SEED_BYTES + i] = public[i]
+
+    var writer: Writer = Writer.new()
+    put_u32(@&writer, check)?
+    put_u32(@&writer, check)?
+    put_text(@&writer, KEY_TYPE)?
+    put_bytes(@&writer, public)?
+    put_bytes(@&writer, span_of_bytes<[64]u8>(@&private_key))?
+    put_text(@&writer, key.comment.as_view())?
+
+    let used: i64 = writer.len()
+    let pad: i64 = block - (used % block)
+    var i: i64 = 1
+    while i <= pad
+        put_u8(@&writer, i as u8)?
+        i += 1
+
+    span_of_bytes<[64]u8>(@&private_key).secure_zero()
+    Ok(writer.into_vec())
+
+# Encrypt a section under bcrypt_pbkdf's AES-256 key and IV, returning the
+# kdfoptions that name the salt and round count.
+fn encrypt_section(
+    section: @&Vec<u8>,
+    passphrase: StrView
+) -> Result<ProtectedSection, KeyFileError>
+    var salt: [16]u8
+    if random_bytes(@salt[0], KEYFILE_SALT_BYTES) != 0
+        return Err(KeyFileError.RngFailed)
+
+    var derived: [KEYFILE_DERIVED_BYTES]u8 = [0; KEYFILE_DERIVED_BYTES]
+    let pass_bytes: [u8] = span_from_strview(passphrase)
+    let salt_bytes: [u8] = span_of_bytes<[16]u8>(@&salt)
+    let derived_bytes: [u8] = span_of_bytes<[KEYFILE_DERIVED_BYTES]u8>(@&derived)
+    match bcrypt_pbkdf(pass_bytes, salt_bytes, DEFAULT_BCRYPT_ROUNDS, derived_bytes)
+        Ok(_) => pass
+        Err(error) =>
+            span_of_bytes<[KEYFILE_DERIVED_BYTES]u8>(@&derived).secure_zero()
+            return Err(KeyFileError.Crypto(error))
+
+    var key: [KEYFILE_AES_KEY_BYTES]u8
+    var iv: [KEYFILE_AES_IV_BYTES]u8
+    for i in 0..KEYFILE_AES_KEY_BYTES
+        key[i] = derived[i]
+    for i in 0..KEYFILE_AES_IV_BYTES
+        iv[i] = derived[KEYFILE_AES_KEY_BYTES + i]
+
+    var cipher: Aes256Ctr = Aes256Ctr.new(key)
+    cipher.set_counter(iv)
+    span_of_bytes<[KEYFILE_DERIVED_BYTES]u8>(@&derived).secure_zero()
+    span_of_bytes<[KEYFILE_AES_KEY_BYTES]u8>(@&key).secure_zero()
+    span_of_bytes<[KEYFILE_AES_IV_BYTES]u8>(@&iv).secure_zero()
+
+    let plain: [u8] = span_from_vec<u8>(section)
+    var encrypted: Vec<u8> = vec_zeroed<u8>(plain.len)
+    if encrypted.len() != plain.len
+        return Err(KeyFileError.AllocationFailed)
+    let out: [u8] = span_from_vec<u8>(@encrypted)
+    match cipher.apply(plain, out)
+        Ok(_) => pass
+        Err(error) =>
+            out.secure_zero()
+            return Err(KeyFileError.Crypto(error))
+
+    var options_writer: Writer = Writer.new()
+    put_bytes(@&options_writer, span_of_bytes<[16]u8>(@&salt))?
+    put_u32(@&options_writer, DEFAULT_BCRYPT_ROUNDS)?
+    Ok(ProtectedSection {
+        options: options_writer.into_vec(),
+        bytes: encrypted,
+    })
+
+# The armored text for a container. The body is base64 in 70-column lines,
+# with both markers and a newline ending every line.
+pub fn armor(container: [u8]) -> String
+    var out: String = string_new()
+    out.push_str(BEGIN_MARK)
+    out.push('\n')
+    let encoded: String = base64_encode(container, Alphabet.Standard)
+    var at: i64 = 0
+    while at < encoded.len()
+        var end: i64 = at + ARMOR_WIDTH
+        if end > encoded.len()
+            end = encoded.len()
+        out.push_str(encoded.as_view().slice(at, end))
+        out.push('\n')
+        at = end
+    out.push_str(END_MARK)
+    out.push('\n')
+    out
+
+# Decode an armored private key. Whitespace in the body is ignored.
+pub fn dearmor(text: StrView) -> Result<Vec<u8>, KeyFileError>
+    let begin_at: i64 = text.find(BEGIN_MARK)
+    if begin_at >= text.len
+        return Err(KeyFileError.NotArmored)
+    let body_all: StrView = text.skip(begin_at + BEGIN_MARK.len)
+    let end_at: i64 = body_all.find(END_MARK)
+    if end_at >= body_all.len
+        return Err(KeyFileError.NotArmored)
+    let body: StrView = body_all.take(end_at)
+
+    var packed: String = string_new()
+    for byte in body
+        if byte != 10 and byte != 13 and byte != 32 and byte != 9
+            packed.push(byte)
+    match base64_decode(packed.as_view(), Alphabet.Standard)
+        Ok(decoded) => Ok(decoded)
+        Err(error) => Err(KeyFileError.BadBase64(error))
+
+# Parse an armored private key, decrypting its section with `passphrase`.
+pub fn parse_private(text: StrView, passphrase: StrView) -> Result<Ed25519Key, KeyFileError>
+    let container: Vec<u8> = dearmor(text)?
+    var section: PrivateKeySection
+    match decrypt_private_key(span_from_vec<u8>(@container), passphrase)
+        Ok(decrypted) => section = decrypted
+        Err(error) =>
+            match error
+                PrivateKeyError.WrongPassphrase => return Err(KeyFileError.WrongPassphrase)
+                _ => pass
+            return Err(KeyFileError.BadContainer(error))
+    parse_section(section.bytes())
+
+# The ed25519 fields of a decrypted private-key section.
+fn parse_section(section: [u8]) -> Result<Ed25519Key, KeyFileError>
+    var reader: Reader = Reader.new(section)
+    let check_first: u32 = take_u32(@&reader)?
+    let check_second: u32 = take_u32(@&reader)?
+    if check_first != check_second
+        return Err(KeyFileError.WrongPassphrase)
+
+    let key_type: [u8] = take_string(@&reader)?
+    if not bytes_eq(key_type, span_from_strview(KEY_TYPE))
+        return Err(KeyFileError.NotEd25519)
+
+    let public_field: [u8] = take_string(@&reader)?
+    if public_field.len != KEYFILE_PUBLIC_BYTES
+        return Err(KeyFileError.BadKeyLength)
+    var public: [32]u8
+    for i in 0..KEYFILE_PUBLIC_BYTES
+        public[i] = public_field[i]
+
+    let private_field: [u8] = take_string(@&reader)?
+    if private_field.len != KEYFILE_PRIVATE_KEY_BYTES
+        return Err(KeyFileError.BadKeyLength)
+    var seed: [32]u8
+    for i in 0..KEYFILE_SEED_BYTES
+        seed[i] = private_field[i]
+    var private_public: [32]u8
+    for i in 0..KEYFILE_PUBLIC_BYTES
+        private_public[i] = private_field[KEYFILE_SEED_BYTES + i]
+    let private_public_view: [u8] = span_of_bytes<[32]u8>(@&private_public)
+    let public_view: [u8] = span_of_bytes<[32]u8>(@&public)
+    if not bytes_eq(private_public_view, public_view)
+        return Err(KeyFileError.SeedMismatch)
+
+    let comment_field: [u8] = take_string(@&reader)?
+    var expected_pad: u8 = 1
+    while not reader.at_end()
+        if expected_pad as i64 > KEYFILE_AES_BLOCK_BYTES
+            return Err(KeyFileError.BadPadding)
+        let padding: u8 = take_byte(@&reader)?
+        if padding != expected_pad
+            return Err(KeyFileError.BadPadding)
+        expected_pad = expected_pad + 1
+    let comment: String = string_from_bytes(comment_field)
+    let key: Ed25519Key = Ed25519Key { seed: seed, comment: comment }
+    var derived: [32]u8 = key.public_bytes()
+    let derived_view: [u8] = span_of_bytes<[32]u8>(@&derived)
+    if not bytes_eq(derived_view, public_view)
+        return Err(KeyFileError.SeedMismatch)
+    Ok(key)
+
+# OpenSSH's short fingerprint line for `blob`: key bits, SHA256 digest, the
+# comment (or "no comment"), and the algorithm in parentheses.
+pub fn fingerprint_line_of(blob: [u8], comment: StrView) -> String
+    let digest: String = fingerprint(blob)
+    var out: String = string_new()
+    if comment.is_empty()
+        format_into(@&out, "256 {digest.as_view()} no comment (ED25519)")
+    else
+        format_into(@&out, "256 {digest.as_view()} {comment} (ED25519)")
+    out
+
+# ============================================================================
+# Wire helpers
+# ============================================================================
+
+# A writer field error is a KeyFileError here; the caller never sees WireError.
+fn put_u32(writer: @&Writer, value: u32) -> Result<(), KeyFileError>
+    match writer.write_u32(value)
+        Ok(_) => Ok(())
+        Err(error) => Err(KeyFileError.Wire(error))
+
+fn put_u8(writer: @&Writer, value: u8) -> Result<(), KeyFileError>
+    match writer.write_byte(value)
+        Ok(_) => Ok(())
+        Err(error) => Err(KeyFileError.Wire(error))
+
+fn put_bytes(writer: @&Writer, data: [u8]) -> Result<(), KeyFileError>
+    match writer.write_string(data)
+        Ok(_) => Ok(())
+        Err(error) => Err(KeyFileError.Wire(error))
+
+fn put_text(writer: @&Writer, text: StrView) -> Result<(), KeyFileError>
+    put_bytes(writer, span_from_strview(text))
+
+fn write_raw(writer: @&Writer, data: [u8]) -> Result<(), KeyFileError>
+    for byte in data
+        put_u8(writer, byte)?
+    Ok(())
+
+fn take_u32(reader: @&Reader) -> Result<u32, KeyFileError>
+    match reader.read_u32()
+        Ok(value) => Ok(value)
+        Err(error) => Err(KeyFileError.Wire(error))
+
+fn take_string(reader: @&Reader) -> Result<[u8], KeyFileError>
+    match reader.read_string()
+        Ok(value) => Ok(value)
+        Err(error) => Err(KeyFileError.Wire(error))
+
+fn take_byte(reader: @&Reader) -> Result<u8, KeyFileError>
+    match reader.read_byte()
+        Ok(value) => Ok(value)
+        Err(error) => Err(KeyFileError.Wire(error))
+
+fn bytes_eq(a: [u8], b: [u8]) -> bool
+    if a.len != b.len
+        return false
+    for i in 0..a.len
+        if a[i] != b[i]
+            return false
+    true
