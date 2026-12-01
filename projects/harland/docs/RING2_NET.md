@@ -446,7 +446,9 @@ poll path must not need the BSP ("Polling on a dedicated core"). The reading
 is kept as an anchor with the monotonic instant it was taken at, and a reply
 is dated at anchor + (TSC now - anchor TSC). That is exact, because the
 kernel's wall clock is its RTC base plus the same TSC, so the time between a
-query and its reply costs no syscall.
+query and its reply costs no syscall. The nanosecond conversion in
+`system/src/tsc.ritz` scales whole milliseconds and the remainder separately:
+the tick count times 10^6 leaves a u64 after about 102 minutes at 3 GHz.
 
 netd hands the resulting Unix instant to `clock_settime` (95), which needs
 `CAP_TYPE_CLOCK`; the kernel grants that to netd alone. The wall clock is
