@@ -20,27 +20,32 @@
 # than taken for S's. The sequence ping prints is its own probe ordinal; the
 # wire echo's ICMP sequence is netd's fixed PING_SEQ.
 #
+# Over IPv6 the APP_PING payload is the whole ICMPv6 echo request built by
+# ping_cli's build_echo_request. netd stamps this host's source address,
+# rebuilds the checksum, and returns the received IPv6 packet as the
+# EV_PING_REPLY payload; match_packet_reply parses that and applies
+# match_reply's id/sequence/source rule. The IPv4 path carries the echo
+# bytes and netd builds the ICMP header itself.
+#
 # The command line, the ICMPv6 echo core and the summary arithmetic are
-# ping_cli.ritz, host-tested in test/test_ping_cli.ritz. The exchange's
-# APP_PING carries a 4-byte IPv4 peer (net_abi's AppDesc.addr), so that is
-# the path this tool drives today; naming an IPv6 destination on the
-# exchange waits on netd's IPv6 path, and the ICMPv6 core here is ready for
-# it.
+# ping_cli.ritz, host-tested in test/test_ping_cli.ritz.
 
 import ritzlib.span { Span, span_from_strview }
 import ritzlib.strview { StrView }
 import ritzlib.timer { now_nanos, NANOS_PER_MILLI, NANOS_PER_MICRO }
 import ritzlib.time { sleep_ms }
 import ritzlib.option
+import ritzlib.net_addr { Ipv6Addr }
 import libnet.client { NetExchange, PingResult, ERRNO_INVAL }
 import libnet.ring { AppBytes, app_req_ring, app_ev_ring }
-import net_abi.app { AppAddr }
+import net_abi.app { AppAddr, app_addr_v6 }
 import net_addr { Ipv4 }
 import net_attach { wake_service, net_attach, wait_data, usage_error }
 import net_tool { fail, print_ping_reply, print_ping_summary, print_ping_timeout }
 import ping_cli {
     PingCommand, PingOptions, PingTarget, USAGE, EXIT_NONE, parse_command,
-    stats_new, PingStats, exit_code,
+    stats_new, PingStats, exit_code, ReplyMatch, build_echo_request,
+    match_packet_reply, echo_data_len,
 }
 
 # netd keeps one APP_PING per attachment and answers a second one
@@ -62,6 +67,15 @@ struct ProbeAnswer
 # The attachment: a global, since NetExchange is over 1 MiB (libnet's
 # NetExchange.init comment).
 var g_exchange: NetExchange
+
+# Park until the service posts for this probe or the deadline is near: the
+# remaining wait, clamped to at least 1 ms so a passed deadline is seen by
+# the next call, which answers Err and clears the outstanding probe.
+fn wait_probe(exchange: u64, sent_ns: i64, deadline_ns: i64)
+    var remaining_ms: i64 = (deadline_ns - (now_nanos() - sent_ns)) / NANOS_PER_MILLI
+    if remaining_ms < 1
+        remaining_ms = 1
+    wait_data(exchange, remaining_ms as u64)
 
 # One probe: publish one APP_PING, then park in ShmWait until its reply or
 # its `wait_ms` deadline. Some(answer) for a reply, None for no reply by the
@@ -95,16 +109,7 @@ fn probe(host: Ipv4, payload: StrView, exchange: u64, wait_ms: u64) -> Option<Pr
                     decided = true           # deadline passed, or the service is gone
                     break
                 PingResult.Pending =>
-                    let elapsed: i64 = now_nanos() - sent_ns
-                    if elapsed < deadline_ns
-                        var remaining_ms: i64 = (deadline_ns - elapsed) / NANOS_PER_MILLI
-                        if remaining_ms < 1
-                            remaining_ms = 1
-                        wait_data(exchange, remaining_ms as u64)
-                    else
-                        # The next net_ping call sees now past the deadline
-                        # and answers Err, which clears the outstanding probe.
-                        wait_data(exchange, 1)
+                    wait_probe(exchange, sent_ns, deadline_ns)
         if decided
             return answer
         if now_nanos() - busy_since > BUSY_LIMIT_NS
@@ -142,14 +147,104 @@ fn run_v4(host: Ipv4, opts: PingOptions, exchange: u64) -> i32
     )
     exit_code(stats.received_count())
 
-# An IPv6 target has no exchange path yet: net_abi's AppDesc.addr names an
-# IPv4 peer, and netd's IPv6 echo is part of the IPv6 netd work (AGAST
-# #5371..#5375). The ICMPv6 core (ping_cli's build_echo_request and
-# match_reply) is ready for that path, so ping -6 reports the service is
-# IPv4-only and exits as a run with no replies.
-fn run_v6() -> i32
-    eprint("ping: IPv6 echo is not answered by this network service\n")
-    EXIT_NONE
+# What one publish-and-wait of an IPv6 probe produced: a reply, no reply by
+# the deadline (or a message the probe does not match), or netd still
+# holding the previous probe, which the caller retries.
+enum V6Probe
+    Answer(ProbeAnswer)
+    NoReply
+    Republish
+
+# Publish one APP_PING (payload `message`) and park in ShmWait until its
+# reply or `deadline_ns` from `sent_ns`. The reply's whole IPv6 packet is
+# matched against `seq` for the host `host`.
+fn wait_v6(
+    exchange: u64,
+    host: Ipv6Addr,
+    seq: u16,
+    message: [u8],
+    sent_ns: i64,
+    deadline_ns: i64
+) -> V6Probe
+    var reply: AppBytes = [0; 2048]
+    let peer: AppAddr = app_addr_v6(host.to_bytes(), 0)
+    loop
+        let now_ms: u64 = ((now_nanos() - sent_ns) / NANOS_PER_MILLI) as u64
+        let r = g_exchange.net_ping_addr(peer, message, now_ms, @&reply)
+        wake_service(exchange, g_exchange.take_published())
+        match r
+            PingResult.Reply(d) =>
+                let rbuf: [u8] = @reply
+                let packet: [u8] = rbuf[0..d.length as i64]
+                match match_packet_reply(@host, seq, packet)
+                    ReplyMatch.Reply =>
+                        return V6Probe.Answer(ProbeAnswer {
+                            addr: d.addr,
+                            length: echo_data_len(packet) as u32,
+                            rtt_us: ((now_nanos() - sent_ns) / NANOS_PER_MICRO) as u64
+                        })
+                    _ => return V6Probe.NoReply
+            PingResult.Err(e) =>
+                if e == ERRNO_INVAL
+                    return V6Probe.Republish
+                return V6Probe.NoReply
+            PingResult.Pending =>
+                wait_probe(exchange, sent_ns, deadline_ns)
+
+# One IPv6 probe for sequence `seq`: build its ICMPv6 echo request, publish
+# one APP_PING (its payload is that whole message), then park in ShmWait
+# until the reply or the `wait_ms` deadline. Some(answer) for a reply the
+# probe matches, None for none. netd stamps this host's source address and
+# rebuilds the checksum, so the `src` handed to build_echo_request is only
+# a placeholder. An Errno.Inval from netd (it still holds the previous
+# probe) republishes this probe after BUSY_GRACE_MS, as the IPv4 path does.
+fn probe_v6(host: Ipv6Addr, seq: u16, exchange: u64, wait_ms: u64) -> Option<ProbeAnswer>
+    var request: AppBytes = [0; 2048]      # APP_SLOT, written out as libnet does
+    var src: Ipv6Addr = Ipv6Addr.from_segments([0; 8])
+    let buf: [u8] = @request
+    let n: i64 = match build_echo_request(buf, @src, @host, seq, now_nanos() as u64)
+        Ok(n) => n
+        Err(_) => return None
+    let message: [u8] = buf[0..n]
+    let deadline_ns: i64 = (wait_ms as i64) * NANOS_PER_MILLI
+    let busy_since: i64 = now_nanos()
+    loop
+        let sent_ns: i64 = now_nanos()
+        match wait_v6(exchange, host, seq, message, sent_ns, deadline_ns)
+            V6Probe.Answer(a) => return Some(a)
+            V6Probe.NoReply => return None
+            V6Probe.Republish => pass
+        if now_nanos() - busy_since > BUSY_LIMIT_NS
+            return None
+        wait_data(exchange, BUSY_GRACE_MS)
+
+# Probe `host` over IPv6 `count` times (0: until Ctrl-C), one every
+# `interval_ms` from the probe's start, and print each reply and the final
+# summary. Returns the run's exit status.
+fn run_v6(host: Ipv6Addr, opts: PingOptions, exchange: u64) -> i32
+    let interval_ns: i64 = (opts.interval_ms as i64) * NANOS_PER_MILLI
+    var stats: PingStats = stats_new()
+    var seq: u64 = 1
+    loop
+        let started: i64 = now_nanos()
+        match probe_v6(host, seq as u16, exchange, opts.wait_ms)
+            Some(answer) =>
+                stats.record_reply(answer.rtt_us)
+                print_ping_reply(answer.addr, answer.length, seq, answer.rtt_us)
+            None =>
+                stats.record_timeout()
+                print_ping_timeout(seq)
+        if opts.count != 0 and stats.transmitted() >= opts.count
+            break
+        let elapsed: i64 = now_nanos() - started
+        if elapsed < interval_ns
+            sleep_ms((interval_ns - elapsed) / NANOS_PER_MILLI)
+        seq += 1
+    print_ping_summary(
+        stats.transmitted(), stats.received_count(), stats.loss_percent(),
+        stats.min_rtt_us(), stats.avg_rtt_us(), stats.max_rtt_us()
+    )
+    exit_code(stats.received_count())
 
 pub fn main(args: Span<StrView>) -> i32
     let opts: PingOptions = match parse_command(args)
@@ -168,4 +263,4 @@ pub fn main(args: Span<StrView>) -> i32
 
     match opts.target
         PingTarget.V4(host) => run_v4(host, opts, exchange)
-        PingTarget.V6(_) => run_v6()
+        PingTarget.V6(host) => run_v6(host, opts, exchange)
