@@ -1,0 +1,189 @@
+# Rendering for indium's interface tools.
+#
+# ifconfig and ip print the link record (NetInfo 224) and the DHCP lease
+# (NetAddr 225) as the text a person reads. The records are plain values and
+# this module imports only ritzlib and the ABI, so the output is tested on
+# the host (test/test_net_show.ritz) with no kernel, no netd and no
+# NetAttach. netd owns the lease; these functions only render it.
+
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import driver_abi.link { NetInfo, NetAddr, NETDEV_TYPE_VIRTIO, NETDEV_TYPE_E1000E }
+
+# The interface's name. netd serves its state at /sys/net/eth0 (docs/SYS.md),
+# and every boot has the one NIC.
+pub const INTERFACE_NAME: StrView = "eth0"
+
+# The index `ip` prints before the name; this interface is the only one.
+const INTERFACE_INDEX: i64 = 1
+
+const ADDR_BYTES: i64 = 4
+const MAC_BYTES: i64 = 6
+# A DHCP record carries at most four of each server (NetAddr's dns/ntp).
+const MAX_SERVERS: i64 = 4
+
+# One hex digit is one nibble.
+const NIBBLE_BITS: u8 = 4
+const NIBBLE_MASK: u8 = 0xF
+const HEX_DIGITS: StrView = "0123456789abcdef"
+
+const HIGH_BIT: u32 = 0x80
+const BYTE_MASK: u8 = 0xFF
+
+# `octets` as a dotted-quad IPv4 address, e.g. `10.0.2.15`.
+pub fn ipv4_text(octets: [4]u8) -> String
+    var out: String = string_new()
+    let a: u8 = octets[0]
+    let b: u8 = octets[1]
+    let c: u8 = octets[2]
+    let d: u8 = octets[3]
+    format_into(@&out, "{a}.{b}.{c}.{d}")
+    out
+
+# `value`'s low nibble as one lower-case hex digit.
+fn hex_digit(value: u8) -> u8
+    HEX_DIGITS.get((value & NIBBLE_MASK) as i64)
+
+# `mac` as six colon-separated lower-case hex pairs, e.g.
+# `52:54:00:12:34:56`.
+pub fn mac_text(mac: [6]u8) -> String
+    var out: String = string_new()
+    for i in 0..MAC_BYTES
+        if i > 0
+            format_into(@&out, ":")
+        let byte: u8 = mac[i]
+        out.push(hex_digit(byte >> NIBBLE_BITS))
+        out.push(hex_digit(byte))
+    out
+
+# The NIC driver that published the link record.
+pub fn device_type_text(device_type: u8) -> StrView
+    if device_type == NETDEV_TYPE_VIRTIO
+        return "virtio-net"
+    if device_type == NETDEV_TYPE_E1000E
+        return "e1000e"
+    "unknown"
+
+# `link_up` as ifconfig and ip spell it.
+fn flags_text(link_up: u8) -> StrView
+    if link_up != 0
+        return "UP"
+    "DOWN"
+
+fn is_zero(address: [4]u8) -> bool
+    address[0] == 0 and address[1] == 0 and address[2] == 0 and address[3] == 0
+
+# The subnet's highest address: every host bit set.
+fn broadcast(address: [4]u8, netmask: [4]u8) -> [4]u8
+    var out: [4]u8 = [0, 0, 0, 0]
+    for i in 0..ADDR_BYTES
+        out[i] = address[i] | (netmask[i] ^ BYTE_MASK)
+    out
+
+# The subnet's lowest address: the host bits cleared.
+fn network(address: [4]u8, netmask: [4]u8) -> [4]u8
+    var out: [4]u8 = [0, 0, 0, 0]
+    for i in 0..ADDR_BYTES
+        out[i] = address[i] & netmask[i]
+    out
+
+# The number of leading one bits in `netmask`: the prefix length `ip` prints.
+fn prefix_len(netmask: [4]u8) -> i32
+    var bits: i32 = 0
+    for i in 0..ADDR_BYTES
+        var octet: u32 = netmask[i] as u32
+        while (octet & HIGH_BIT) != 0
+            bits += 1
+            octet = octet << 1
+    bits
+
+# The `        dns A` / `        ntp A` lines for `count` servers, in the
+# record's order. `count` comes from outside, so it is clamped before it
+# indexes the array.
+fn append_servers(out: @&String, label: StrView, servers: [4][4]u8, count: u8)
+    var limit: i64 = count as i64
+    if limit > MAX_SERVERS
+        limit = MAX_SERVERS
+    for i in 0..limit
+        let text: String = ipv4_text(servers[i])
+        format_into(out, "        {label} {text.as_view()}\n")
+
+# The lease's address, gateway, DNS and NTP lines for ifconfig. A record the
+# service cleared (configured 0) has no lease to show.
+fn append_lease(out: @&String, record: NetAddr)
+    if record.configured == 0
+        format_into(out, "        inet not configured (no DHCP lease)\n")
+    else
+        let ip: String = ipv4_text(record.address)
+        let mask: String = ipv4_text(record.netmask)
+        let cast: String = ipv4_text(broadcast(record.address, record.netmask))
+        format_into(out, "        inet {ip.as_view()} netmask {mask.as_view()}\n")
+        format_into(out, "        broadcast {cast.as_view()}\n")
+        if not is_zero(record.gateway)
+            let gateway: String = ipv4_text(record.gateway)
+            format_into(out, "        gateway {gateway.as_view()}\n")
+        append_servers(out, "dns", record.dns, record.dns_count)
+        append_servers(out, "ntp", record.ntp, record.ntp_count)
+
+# ifconfig's report: the link and, when the service published a lease, its
+# address, gateway, DNS and NTP servers. `lease` is None while no ring-2
+# service runs, and the report says so.
+pub fn ifconfig_text(info: NetInfo, lease: Option<NetAddr>) -> String
+    var out: String = string_new()
+    let name: StrView = INTERFACE_NAME
+    let state: StrView = flags_text(info.link_up)
+    format_into(@&out, "{name}: flags={state} mtu {info.mtu}\n")
+    let mac: String = mac_text(info.mac)
+    format_into(@&out, "        ether {mac.as_view()}\n")
+    match lease
+        Some(record) =>
+            append_lease(@&out, record)
+        None =>
+            format_into(@&out, "        inet unavailable (no network service)\n")
+    out
+
+# `ip link`'s report: the interface, its state, MTU and driver.
+pub fn ip_link_text(info: NetInfo) -> String
+    var out: String = string_new()
+    let name: StrView = INTERFACE_NAME
+    let state: StrView = flags_text(info.link_up)
+    let kind: StrView = device_type_text(info.device_type)
+    format_into(@&out, "{INTERFACE_INDEX}: {name}: <{state}> mtu {info.mtu} type {kind}\n")
+    let mac: String = mac_text(info.mac)
+    format_into(@&out, "    link/ether {mac.as_view()}\n")
+    out
+
+# `ip addr`'s report: the link and the lease with its prefix length.
+pub fn ip_addr_text(info: NetInfo, record: NetAddr) -> String
+    var out: String = string_new()
+    let name: StrView = INTERFACE_NAME
+    let state: StrView = flags_text(info.link_up)
+    format_into(@&out, "{INTERFACE_INDEX}: {name}: <{state}> mtu {info.mtu}\n")
+    let mac: String = mac_text(info.mac)
+    format_into(@&out, "    link/ether {mac.as_view()}\n")
+    if record.configured == 0
+        format_into(@&out, "    inet not configured (no DHCP lease)\n")
+    else
+        let ip: String = ipv4_text(record.address)
+        let cast: String = ipv4_text(broadcast(record.address, record.netmask))
+        let prefix: i32 = prefix_len(record.netmask)
+        format_into(@&out, "    inet {ip.as_view()}/{prefix} brd {cast.as_view()} ")
+        format_into(@&out, "scope global {name}\n")
+    out
+
+# `ip route`'s report: the default route through the gateway and the
+# subnet's own route. A record with no lease has neither.
+pub fn ip_route_text(record: NetAddr) -> String
+    var out: String = string_new()
+    if record.configured == 0
+        format_into(@&out, "no route (no DHCP lease)\n")
+        return out
+    let name: StrView = INTERFACE_NAME
+    if not is_zero(record.gateway)
+        let gateway: String = ipv4_text(record.gateway)
+        format_into(@&out, "default via {gateway.as_view()} dev {name}\n")
+    let net: String = ipv4_text(network(record.address, record.netmask))
+    let prefix: i32 = prefix_len(record.netmask)
+    format_into(@&out, "{net.as_view()}/{prefix} dev {name}\n")
+    out
