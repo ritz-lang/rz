@@ -30,11 +30,11 @@ compiler bootstrap layering.
 
 The project is deliberately small: `src/cli.ritz` (the commands every target
 shares: list, help, version, and the "not available" line), `src/main.ritz`
-(the Linux entry point: the native commands and the `rz0` delegation),
+(the Linux entry point: the native commands),
 `src/testrun.ritz` (the native test command and its R7 seam),
 `src/test_discovery.ritz`, `src/test_report.ritz`,
 `src/known_failures.ritz` and `src/listing.ritz` (the runner's parts),
-`src/proc.ritz` (inherited child exec shared by delegation and the runner),
+`src/proc.ritz` (inherited child exec shared by `run` and the runner),
 `src/main_harland.ritz`
 (the Harland entry point, which runs only the native commands), `src/args.ritz`
 (`parse_args`), `src/workspace.ritz` (workspace discovery for `clean` and
@@ -248,18 +248,20 @@ Options:
     --help, -h                  Show this help message
     --version, -V               Show version information
 
-build runs natively; test/run run `python3 ./rz0` (with
---compiler ritz1_bootstrap) from the workspace root; clean runs natively.
+build, test, run and clean run natively; cache, pack, install and
+uninstall run the Python rz0 from the workspace root.
 ```
 
-## Remaining limitation: some commands re-enter Python
+## Remaining limitation: build and test still reach Python
 
-`build` compiles a package natively now (`src/build_one.ritz`, above) and
-`build --all` is the native scheduler (AGAST #5106). `run` still runs
-`python3 ./rz0` with the child on its own stdin/stdout/stderr, and exits with
-the child's status. `clean` does not:
-it reads only `rz.toml`'s
-`[workspace].members`/`[workspace].exclude` and removes
+The root `./rz` dispatcher starts no `rz0` for `build`, `test`, `run` or
+`clean` (AGAST #5109); each runs in the Ritz binary. What still reaches
+Python is below that layer. `build` compiles a package natively
+(`src/build_one.ritz`, above) and `build --all` is the native scheduler
+(AGAST #5106), but they run the selected compiler, and the default `ritz0`
+is `python3`. `run` builds through the same pipeline, then execs the program
+it built with inherited stdio and exits with its status. `clean` reads only
+`rz.toml`'s `[workspace].members`/`[workspace].exclude` and removes
 `projects/<id>/build` itself (`src/workspace.ritz`); `test` discovers, runs
 and summarizes itself (`src/testrun.ritz`), but builds a package's binaries
 and test harnesses through the Python build system: building the harness
@@ -292,43 +294,46 @@ too.
 
 So one thing that is easy to assume is not true:
 
-1. **It is not fully Python-free yet.** `run` requires `python3` and `rz0`;
-   `test` requires `python3` and the tree (it drives
-   `projects/ritz/build.py`, the R7 seam), but not `./rz0`. `build` and `clean`
-   need neither. `build`, `run` and `test` must run from the workspace root:
-   the binary reads `./rz.toml`, `./projects` and `./known-failures` from the
-   cwd (`./rz` guarantees it; running the binary by hand does not).
+1. **The command layer is Python-free; the compiler layer is not.** The
+   dispatcher starts no `rz0` for `build`, `test`, `run` or `clean`. `build`
+   and `run` still run the selected compiler, and the default `ritz0` is
+   `python3`; `test` drives `projects/ritz/build.py` for package and harness
+   builds (the R7 seam). `clean` needs neither. `build`, `run` and `test`
+   must run from the workspace root: the binary reads `./rz.toml`,
+   `./projects` and `./known-failures` from the cwd (`./rz` guarantees it;
+   running the binary by hand does not).
 
-`build` takes `--compiler ritz0` (the reference default), `ritz1_bootstrap`
-or `ritz1_selfhosted`; the root `./rz` dispatcher passes `ritz1_bootstrap`
-so it measures the same column the delegated commands did. For the
-self-hosted column use
+`build` and `run` take `--compiler ritz0` (the reference default),
+`ritz1_bootstrap` or `ritz1_selfhosted`. For the self-hosted column use
 `./rz clean <project> && ./rz build <project> --compiler ritz1_selfhosted`.
 
 `test`, `run`, `clean` and `compare` used to print "Testing project: X" (and
 so on) and exit 0 having done nothing; #2460 made them exit 1, #2790
-implemented them by delegation, #5102 made `clean` native, and #5108 made
-`test` native. `compare` went with `./rz compare` (AGAST #1836), which was
-dead code. `test.sh` pins every exit code, clean's output and removed paths
-against a fixture workspace, the exact argv each delegating command hands
-`./rz0`, the native test runner's verdicts and known-failures gate, the
-parity harness, and the root dispatcher's routing, caching and no-fallback.
+implemented them by delegation, #5102 made `clean` native, #5108 made `test`
+native, and #5109 made `run` native and flipped the routing table. `compare`
+went with `./rz compare` (AGAST #1836), which was dead code. `test.sh` pins
+every exit code, clean's output and removed paths against a fixture
+workspace, run's build-exec-exit path, the native test runner's verdicts and
+known-failures gate, the parity harness, and the root dispatcher's routing,
+caching, no-fallback and no-Python-for-native commands.
 
 ## Dependencies
 
 - `ritzlib` (`../ritz/ritzlib`), including `ritzlib.sha256` for provenance
 - `cryptosec` (`../cryptosec`), for the cache key's SHA-256
-- `python3` at runtime for `run` (through `./rz0`) and for `test` (it drives
-  `projects/ritz/build.py` for the harness); `rz0` itself is needed only for
-  `run`. `build` and `clean` need neither (see above)
+- `python3` while the default `ritz0` compiler is selected, and for `test`
+  (it drives `projects/ritz/build.py` for package and harness builds).
+  `rz0` is needed only by the routes that still use it (cache, pack, install,
+  uninstall). `clean` needs none of these (see above)
 
 ## Status
 
-**Working as a compiler driver for `build`.** It builds with all
-three compiler stages and its tests pass. `build` compiles and links in
-Ritz; `test` runs natively but its package and harness compile/link go
-through the Python build system (the R7 seam); `run` still spawns
-`python3 ./rz0`. The rest of epic #5095 flips them.
+**Working as the workspace CLI.** It builds with all three compiler stages
+and its tests pass. `build` compiles and links in Ritz; `test` runs natively
+but its package and harness compile/link go through the Python build system
+(the R7 seam); `run` builds on the native pipeline and execs the program.
+The dispatcher routes build, test, run, list, clean, help and version here
+(AGAST #5109); Harland is #5110.
 
 ## License
 
