@@ -1,0 +1,616 @@
+# built-in RegExp: the constructor, prototype and exec protocol (DESIGN.md §7).
+#
+# lib/regexp owns the pattern compiler and the bounded backtracking executor;
+# this module gives its RegExp a JavaScript object, the `lastIndex` protocol
+# of `exec` and `test`, and the capture array with `index`, `input` and named
+# `groups`. The compiled program lives in the realm's RegexpIntrinsics, keyed
+# by the object's handle: an object carries nothing the script can see, and a
+# stale handle names no record, so an arbitrary object is a TypeError.
+#
+# Every failure is a RegexpFault naming the exception the VM raises. The two
+# engine budgets surface as named errors instead of a hang, so a pattern from
+# untrusted input always ends in a throw a script can catch.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.indexmap { IndexMap, indexmap_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+import ritzlib.utf16 { utf8_to_utf16 }
+
+import lib.builtin { BuiltinError, Intrinsics }
+import lib.regexp {
+    RegExp, RegExpError, RegExpFlags, RegExpMatch, RegExpSyntaxError, compile
+}
+import lib.shape { PropertyKey }
+import lib.string { JSString }
+import lib.value { Handle, Value, ValueTag }
+
+# The order of the flags in a RegExp's `flags` string (ECMA-262 22.2.6.4).
+const FLAG_ORDER_GLOBAL: u8 = 'g'
+const FLAG_ORDER_IGNORE_CASE: u8 = 'i'
+const FLAG_ORDER_MULTILINE: u8 = 'm'
+const FLAG_ORDER_DOT_ALL: u8 = 's'
+const FLAG_ORDER_UNICODE: u8 = 'u'
+const FLAG_ORDER_STICKY: u8 = 'y'
+
+# The largest value ToLength returns (2^53 - 1).
+const MAX_TO_LENGTH: f64 = 9007199254740991.0
+
+# The UTF-16 units the pattern scanner looks for.
+const UNIT_BACKSLASH: u16 = 0x5C          # \
+const UNIT_LBRACKET: u16 = 0x5B           # [
+const UNIT_RBRACKET: u16 = 0x5D           # ]
+const UNIT_LPAREN: u16 = 0x28             # (
+const UNIT_QUESTION: u16 = 0x3F           # ?
+const UNIT_LESS: u16 = 0x3C               # <
+const UNIT_GREATER: u16 = 0x3E            # >
+const UNIT_EQUALS: u16 = 0x3D             # =
+const UNIT_BANG: u16 = 0x21               # !
+const UNIT_SLASH: u8 = 0x2F               # /
+const UNIT_NEWLINE: u8 = 0x0A
+const UNIT_CARRIAGE: u8 = 0x0D
+const UNIT_OPEN_BRACE: u8 = 0x7B
+const UNIT_ZERO: u8 = 0x30
+const UNIT_NINE: u8 = 0x39
+
+# Why a RegExp operation threw. The VM turns each variant into the exception
+# of the same name; Realm carries a store failure the engine reports instead.
+pub enum RegexpFault
+    Type                    # TypeError: the receiver is not a RegExp
+    Syntax(RegExpSyntaxError)   # SyntaxError: the pattern does not compile
+    StepLimit               # the search passed MAX_REGEXP_STEPS
+    StackLimit              # the parser or the choice-point stack passed its cap
+    Realm(BuiltinError)     # the realm's object or string store refused
+
+impl RegexpFault
+    # The exception name a caller catches; the VM throws this name and the
+    # fixture table records it.
+    pub fn name(self: @RegexpFault) -> StrView
+        match self
+            Type => "TypeError"
+            Syntax(_) => "SyntaxError"
+            StepLimit => "step-limit"
+            StackLimit => "stack-limit"
+            Realm(_) => "realm"
+
+# One RegExp object's compiled state. `pattern` is the text it was built from
+# so a copy or a recompile needs no access to the object's properties;
+# `names` is source order because a `groups` object preserves it.
+pub struct RegExpRecord
+    generation: i64
+    program: RegExp
+    pattern: String
+    names: Vec<String>
+
+impl RegExpRecord
+    # The compiled program, for a search.
+    pub fn program(self: @RegExpRecord) -> @RegExp
+        @self.program
+
+    # The pattern text this record was compiled from.
+    pub fn pattern(self: @RegExpRecord) -> StrView
+        self.pattern.as_view()
+
+    # The capturing-group names, in source order.
+    pub fn names(self: @RegExpRecord) -> @Vec<String>
+        @self.names
+
+    # The capture-group number `name` denotes, or None.
+    pub fn group_index(self: @RegExpRecord, name: StrView) -> Option<i64>
+        self.program.group_index(name)
+
+# The RegExp constructor, its prototype, and the realm's compiled programs.
+pub struct RegexpIntrinsics
+    constructor: Handle
+    prototype: Handle
+    records: IndexMap<i64, RegExpRecord>
+
+impl RegexpIntrinsics
+    # The RegExp constructor function.
+    pub fn constructor(self: @RegexpIntrinsics) -> Handle
+        self.constructor
+
+    # The RegExp.prototype object.
+    pub fn prototype(self: @RegexpIntrinsics) -> Handle
+        self.prototype
+
+    # The record `handle` owns, or None when it is not a live RegExp object.
+    pub fn record(self: @RegexpIntrinsics, handle: Handle) -> Option<@RegExpRecord>
+        match self.records.get(handle.index())
+            Some(found) =>
+                if found.generation == handle.generation() then Some(found) else None
+            None => None
+
+    # The record `handle` owns, to replace its program in place.
+    fn record_mut(self: @&RegexpIntrinsics, handle: Handle) -> Option<@&RegExpRecord>
+        match self.records.get_mut(handle.index())
+            Some(found) =>
+                if found.generation == handle.generation() then Some(found) else None
+            None => None
+
+    # Record `record` as the state of `handle`, replacing any previous one.
+    fn put(self: @&RegexpIntrinsics, handle: Handle, record: RegExpRecord)
+        self.records.insert(handle.index(), record)
+
+    # True when `value` is an object this realm built as a RegExp.
+    pub fn is_regexp(self: @RegexpIntrinsics, value: Value) -> bool
+        if value.tag != ValueTag.Object
+            return false
+        self.record(value.payload).is_some()
+
+    # The RegExp object `value` names, or TypeError when it names none.
+    pub fn handle_of(self: @RegexpIntrinsics,
+                     value: Value) -> Result<Handle, RegexpFault>
+        if value.tag != ValueTag.Object
+            return Err(RegexpFault.Type)
+        match self.record(value.payload)
+            Some(_) => Ok(value.payload)
+            None => Err(RegexpFault.Type)
+
+# The fault a realm store failure raises. A Symbol can never become text or a
+# number, so those two are TypeErrors; everything else is the engine's.
+pub fn regexp_fault(cause: BuiltinError) -> RegexpFault
+    match cause
+        SymbolToString => RegexpFault.Type
+        SymbolToNumber => RegexpFault.Type
+        _ => RegexpFault.Realm(cause)
+
+# The argument at `at`, or undefined past the end.
+pub fn arg_at(args: [Value], at: i64) -> Value
+    if at >= 0 and at < args.len
+        return args[at]
+    Value.from_undefined()
+
+# The String value holding `text`.
+pub fn regexp_string_value(i: @&Intrinsics, text: StrView) -> Result<Value, RegexpFault>
+    match i.string_value(text)
+        Ok(value) => Ok(value)
+        Err(cause) => Err(regexp_fault(cause))
+
+# ToString for the regexp builtins. A Symbol is a TypeError.
+pub fn regexp_text_of(i: @&Intrinsics, value: Value) -> Result<String, RegexpFault>
+    match i.display_string(value)
+        Ok(text) => Ok(text)
+        Err(cause) => Err(regexp_fault(cause))
+
+# The pattern text a RegExp argument denotes: undefined is the empty pattern,
+# every other value its ToString.
+pub fn regexp_pattern_text(i: @&Intrinsics, value: Value) -> Result<String, RegexpFault>
+    if value.tag == ValueTag.Undefined
+        return Ok(string_new())
+    regexp_text_of(i, value)
+
+# The receiver as a JSString: the string itself, or the text it converts to.
+pub fn regexp_input_js(i: @&Intrinsics, value: Value) -> Result<JSString, RegexpFault>
+    if value.tag == ValueTag.String
+        match i.strings().text(value.payload)
+            Some(stored) => return Ok(stored.clone())
+            None => return Err(RegexpFault.Realm(BuiltinError.NotAString))
+    let text: String = regexp_text_of(i, value)?
+    Ok(JSString.from_utf8(text.as_view()))
+
+# A String value owning `js`.
+pub fn regexp_make_string(i: @&Intrinsics, js: JSString) -> Result<Value, RegexpFault>
+    match i.make_js_string(js)
+        Ok(value) => Ok(value)
+        Err(cause) => Err(regexp_fault(cause))
+
+# A String value holding the units `start..end` of `input`, clamped to it.
+pub fn regexp_slice_value(i: @&Intrinsics, input: @JSString,
+                          start: i64, end: i64) -> Result<Value, RegexpFault>
+    let n: i64 = input.len()
+    var from: i64 = start
+    var to: i64 = end
+    if from < 0
+        from = 0
+    if to > n
+        to = n
+    if to < from
+        to = from
+    regexp_make_string(i, input.slice(from, to))
+
+# The UTF-16 units of `js`.
+pub fn regexp_js_units(js: @JSString) -> Vec<u16>
+    var units: Vec<u16> = vec_new<u16>()
+    for at in 0..js.len()
+        match js.code_unit_at(at)
+            Some(unit) => units.push(unit)
+            None => pass
+    units
+
+# An ordinary object with `prototype`.
+fn new_object(i: @&Intrinsics, prototype: Option<Handle>) -> Result<Handle, RegexpFault>
+    match i.new_object_with(prototype)
+        Ok(handle) => Ok(handle)
+        Err(cause) => Err(regexp_fault(cause))
+
+# An empty array.
+fn new_array(i: @&Intrinsics) -> Result<Handle, RegexpFault>
+    match i.new_array()
+        Ok(handle) => Ok(handle)
+        Err(cause) => Err(regexp_fault(cause))
+
+# Define `name` on `object` with the builtin method attributes.
+fn define_prop(i: @&Intrinsics, object: Handle, name: StrView,
+               value: Value) -> Result<(), RegexpFault>
+    match i.define(object, name, value)
+        Ok(_) => Ok(())
+        Err(cause) => Err(regexp_fault(cause))
+
+# The value of `name` on `object`.
+fn get_prop(i: @&Intrinsics, object: Handle,
+            name: StrView) -> Result<Value, RegexpFault>
+    match i.name_id(name)
+        Ok(id) => match i.object_get(object, PropertyKey.string(id))
+            Ok(value) => Ok(value)
+            Err(cause) => Err(regexp_fault(cause))
+        Err(cause) => Err(regexp_fault(cause))
+
+# Set `name` on `object`.
+fn set_prop(i: @&Intrinsics, object: Handle, name: StrView,
+            value: Value) -> Result<(), RegexpFault>
+    match i.name_id(name)
+        Ok(id) => match i.object_set(object, PropertyKey.string(id), value)
+            Ok(_) => Ok(())
+            Err(cause) => Err(regexp_fault(cause))
+        Err(cause) => Err(regexp_fault(cause))
+
+# Store `value` at element `index` of `array`.
+fn set_element(i: @&Intrinsics, array: Handle, index: i64,
+               value: Value) -> Result<(), RegexpFault>
+    match i.object_set_element(array, index, value)
+        Ok(_) => Ok(())
+        Err(cause) => Err(regexp_fault(cause))
+
+# The array's length.
+fn array_length(i: @&Intrinsics, array: Handle) -> Result<i64, RegexpFault>
+    match i.object_array_length(array)
+        Ok(length) => Ok(length)
+        Err(cause) => Err(regexp_fault(cause))
+
+# Append `value` to `array`.
+fn array_push(i: @&Intrinsics, array: Handle, value: Value) -> Result<(), RegexpFault>
+    let at: i64 = array_length(i, array)?
+    set_element(i, array, at, value)
+
+# The lastIndex property of `handle`.
+pub fn regexp_get_last_index(i: @&Intrinsics, handle: Handle) -> Result<i64, RegexpFault>
+    to_length(i, get_prop(i, handle, "lastIndex")?)
+
+# Set the lastIndex property of `handle`.
+pub fn regexp_set_last_index(i: @&Intrinsics, handle: Handle,
+                             value: i64) -> Result<(), RegexpFault>
+    set_prop(i, handle, "lastIndex", Value.from_number(value as f64))
+
+# ToLength: NaN and the negative values are 0, anything past 2^53 - 1 stays
+# there, and a Symbol is a TypeError.
+fn to_length(i: @&Intrinsics, value: Value) -> Result<i64, RegexpFault>
+    let n: f64 = match i.to_number(value)
+        Ok(found) => found
+        Err(cause) => return Err(regexp_fault(cause))
+    if n != n or n < 0.0
+        return Ok(0)
+    if n > MAX_TO_LENGTH
+        return Ok(MAX_TO_LENGTH as i64)
+    Ok(n as i64)
+
+# The `source` text a pattern shows: the empty pattern is `(?:)`, and `/`
+# and the line terminators are escaped.
+fn canonical_source(pattern: StrView) -> String
+    if pattern.len == 0
+        return string_from("(?:)")
+    var out: String = string_with_cap(pattern.len)
+    var at: i64 = 0
+    while at < pattern.len
+        let byte: u8 = pattern.get(at)
+        if byte == UNIT_SLASH
+            out.push_str("\\/")
+            at += 1
+        else if byte == UNIT_NEWLINE
+            out.push_str("\\n")
+            at += 1
+        else if byte == UNIT_CARRIAGE
+            out.push_str("\\r")
+            at += 1
+        else if byte == 0xE2 and at + 2 < pattern.len and
+                pattern.get(at + 1) == 0x80 and
+                (pattern.get(at + 2) == 0xA8 or pattern.get(at + 2) == 0xA9)
+            if pattern.get(at + 2) == 0xA8
+                out.push_str("\\u2028")
+            else
+                out.push_str("\\u2029")
+            at += 3
+        else
+            out.push(byte)
+            at += 1
+    out
+
+# The `flags` string in the spec's order.
+pub fn flags_text(flags: RegExpFlags) -> String
+    var out: String = string_new()
+    if flags.global
+        out.push(FLAG_ORDER_GLOBAL)
+    if flags.ignore_case
+        out.push(FLAG_ORDER_IGNORE_CASE)
+    if flags.multiline
+        out.push(FLAG_ORDER_MULTILINE)
+    if flags.dot_all
+        out.push(FLAG_ORDER_DOT_ALL)
+    if flags.unicode
+        out.push(FLAG_ORDER_UNICODE)
+    if flags.sticky
+        out.push(FLAG_ORDER_STICKY)
+    out
+
+# The capturing-group names `pattern` declares, in source order. The engine
+# looks a name's group number up but does not enumerate them, and `groups`
+# must list every one, so the declarations are read here: `(?<name>` outside
+# a class and an escape, but not the `(?<=`/`(?<!` lookbehinds.
+fn scan_names(pattern: StrView) -> Vec<String>
+    var names: Vec<String> = vec_new<String>()
+    let units: Vec<u16> = utf8_to_utf16(pattern)
+    var at: i64 = 0
+    var in_class: bool = false
+    while at < units.len
+        let unit: u16 = units.get(at)
+        if unit == UNIT_BACKSLASH
+            at += 2
+            continue
+        if in_class
+            if unit == UNIT_RBRACKET
+                in_class = false
+            at += 1
+            continue
+        if unit == UNIT_LBRACKET
+            in_class = true
+            at += 1
+            continue
+        if unit == UNIT_LPAREN and at + 2 < units.len and
+                units.get(at + 1) == UNIT_QUESTION and units.get(at + 2) == UNIT_LESS
+            if at + 3 < units.len and
+                    (units.get(at + 3) == UNIT_EQUALS or units.get(at + 3) == UNIT_BANG)
+                at += 4
+                continue
+            var name: String = string_new()
+            var k: i64 = at + 3
+            while k < units.len and units.get(k) != UNIT_GREATER
+                name.push(units.get(k) as u8)
+                k += 1
+            names.push(name)
+            at = k + 1
+            continue
+        at += 1
+    names
+
+# A compiled pattern and its group names.
+struct Built
+    program: RegExp
+    names: Vec<String>
+
+# Compile `pattern` under `flags`, naming the syntax or budget fault.
+fn build_regexp(pattern: StrView, flags: StrView) -> Result<Built, RegexpFault>
+    match compile(pattern, flags)
+        Ok(program) =>
+            Ok(Built { program: program, names: scan_names(pattern) })
+        Err(cause) =>
+            match cause
+                RegExpError.StepLimit => Err(RegexpFault.StepLimit)
+                RegExpError.StackLimit => Err(RegexpFault.StackLimit)
+                RegExpError.Syntax(fault) => Err(RegexpFault.Syntax(fault))
+
+# The fault a search raised.
+pub fn search_fault(cause: RegExpError) -> RegexpFault
+    match cause
+        RegExpError.StepLimit => RegexpFault.StepLimit
+        RegExpError.StackLimit => RegexpFault.StackLimit
+        RegExpError.Syntax(fault) => RegexpFault.Syntax(fault)
+
+# Define the instance properties of a RegExp built from `pattern`.
+fn define_regexp_properties(i: @&Intrinsics, handle: Handle,
+                            program: @RegExp, pattern: StrView) -> Result<(), RegexpFault>
+    let source: String = canonical_source(pattern)
+    let flags: String = flags_text(program.flags())
+    let f: RegExpFlags = program.flags()
+    define_prop(i, handle, "source", regexp_string_value(i, source.as_view())?)?
+    define_prop(i, handle, "flags", regexp_string_value(i, flags.as_view())?)?
+    define_prop(i, handle, "global", Value.from_bool(f.global))?
+    define_prop(i, handle, "ignoreCase", Value.from_bool(f.ignore_case))?
+    define_prop(i, handle, "multiline", Value.from_bool(f.multiline))?
+    define_prop(i, handle, "dotAll", Value.from_bool(f.dot_all))?
+    define_prop(i, handle, "unicode", Value.from_bool(f.unicode))?
+    define_prop(i, handle, "sticky", Value.from_bool(f.sticky))?
+    define_prop(i, handle, "lastIndex", Value.from_number(0.0))
+
+# The capture `group` of `m` as a String, or undefined when it did not take
+# part.
+pub fn regexp_capture_value(i: @&Intrinsics, input: @JSString,
+                            m: @RegExpMatch, group: i64) -> Result<Value, RegexpFault>
+    match m.capture(group)
+        Some(capture) => regexp_slice_value(i, input, capture.start(), capture.end())
+        None => Ok(Value.from_undefined())
+
+# The `groups` object of a match: one property per named group, or undefined
+# when the pattern declares none.
+fn build_groups(i: @&Intrinsics, record: @RegExpRecord, input: @JSString,
+                m: @RegExpMatch) -> Result<Value, RegexpFault>
+    if record.names.len == 0
+        return Ok(Value.from_undefined())
+    let groups: Handle = new_object(i, None)?
+    for at in 0..record.names.len
+        let name: StrView = record.names[at].as_view()
+        let value: Value = match record.group_index(name)
+            Some(group) => regexp_capture_value(i, input, m, group)?
+            None => Value.from_undefined()
+        define_prop(i, groups, name, value)?
+    Ok(Value.from_object(groups))
+
+# The array one match produces: the whole match, each group or undefined,
+# `index`, `input` and `groups`.
+pub fn regexp_match_array(i: @&Intrinsics, record: @RegExpRecord,
+                          input: @JSString, input_value: Value,
+                          m: @RegExpMatch) -> Result<Value, RegexpFault>
+    let array: Handle = new_array(i)?
+    for group in 0..m.group_count()
+        set_element(i, array, group, regexp_capture_value(i, input, m, group)?)?
+    define_prop(i, array, "index", Value.from_number(m.index() as f64))?
+    define_prop(i, array, "input", input_value)?
+    define_prop(i, array, "groups", build_groups(i, record, input, m)?)?
+    Ok(Value.from_object(array))
+
+# A fresh RegExp object for `pattern` under `flags`.
+pub fn regexp_new(i: @&Intrinsics, re: @&RegexpIntrinsics,
+                  pattern: StrView, flags: StrView) -> Result<Handle, RegexpFault>
+    let built: Built = build_regexp(pattern, flags)?
+    let handle: Handle = new_object(i, Some(re.prototype()))?
+    define_regexp_properties(i, handle, @built.program, pattern)?
+    re.put(handle, RegExpRecord {
+        generation: handle.generation(),
+        program: built.program,
+        pattern: string_from(pattern),
+        names: built.names
+    })
+    Ok(handle)
+
+# A copy of the RegExp `value`: same pattern and flags, fresh lastIndex.
+pub fn regexp_copy(i: @&Intrinsics, re: @&RegexpIntrinsics,
+                   value: Value) -> Result<Handle, RegexpFault>
+    let handle: Handle = re.handle_of(value)?
+    let record: @RegExpRecord = match re.record(handle)
+        Some(found) => found
+        None => return Err(RegexpFault.Type)
+    let flags: String = flags_text(record.program.flags())
+    regexp_new(i, re, record.pattern(), flags.as_view())
+
+# RegExp(pattern, flags): a fresh RegExp object. A missing pattern is the
+# empty pattern, and a RegExp pattern with no flags is copied from its source
+# and flags; with flags it is a TypeError, as the spec says.
+pub fn regexp_call(i: @&Intrinsics, re: @&RegexpIntrinsics,
+                   args: [Value]) -> Result<Handle, RegexpFault>
+    let pattern_arg: Value = arg_at(args, 0)
+    let flags_arg: Value = arg_at(args, 1)
+    if re.is_regexp(pattern_arg)
+        if flags_arg.tag != ValueTag.Undefined
+            return Err(RegexpFault.Type)
+        return regexp_copy(i, re, pattern_arg)
+    let pattern: String = regexp_pattern_text(i, pattern_arg)?
+    let flags: String = if flags_arg.tag == ValueTag.Undefined
+        string_new()
+    else
+        regexp_text_of(i, flags_arg)?
+    regexp_new(i, re, pattern.as_view(), flags.as_view())
+
+# RegExp.prototype.exec(string): the match array, or null. A global or sticky
+# RegExp starts at lastIndex, advances it after a match and resets it to 0 on
+# failure; any other leaves it alone.
+pub fn regexp_exec(i: @&Intrinsics, re: @&RegexpIntrinsics,
+                   this: Value, args: [Value]) -> Result<Value, RegexpFault>
+    let handle: Handle = re.handle_of(this)?
+    let record: @RegExpRecord = match re.record(handle)
+        Some(found) => found
+        None => return Err(RegexpFault.Type)
+    let input: JSString = regexp_input_js(i, arg_at(args, 0))?
+    let input_value: Value = regexp_make_string(i, input.clone())?
+    let units: Vec<u16> = regexp_js_units(@input)
+    let text: [u16] = span_from_vec(@units)
+    let flags: RegExpFlags = record.program().flags()
+    let stateful: bool = flags.global or flags.sticky
+    var from: i64 = 0
+    if stateful
+        from = regexp_get_last_index(i, handle)?
+        if from > units.len
+            regexp_set_last_index(i, handle, 0)?
+            return Ok(Value.from_null())
+    let found: Option<RegExpMatch> = match record.program().search_units(text, from)
+        Ok(result) => result
+        Err(cause) => return Err(search_fault(cause))
+    match found
+        Some(m) =>
+            if stateful
+                regexp_set_last_index(i, handle, m.end())?
+            return regexp_match_array(i, record, @input, input_value, @m)
+        None =>
+            if stateful
+                regexp_set_last_index(i, handle, 0)?
+            return Ok(Value.from_null())
+
+# RegExp.prototype.test(string): true when exec finds a match.
+pub fn regexp_test(i: @&Intrinsics, re: @&RegexpIntrinsics,
+                   this: Value, args: [Value]) -> Result<Value, RegexpFault>
+    let result: Value = regexp_exec(i, re, this, args)?
+    Ok(Value.from_bool(result.tag != ValueTag.Null))
+
+# RegExp.prototype.compile(pattern, flags): recompile this RegExp in place and
+# return it. The pattern and flags follow the constructor's rules.
+pub fn regexp_compile(i: @&Intrinsics, re: @&RegexpIntrinsics,
+                      this: Value, args: [Value]) -> Result<Value, RegexpFault>
+    let handle: Handle = re.handle_of(this)?
+    let pattern_arg: Value = arg_at(args, 0)
+    let flags_arg: Value = arg_at(args, 1)
+    var pattern: String = string_new()
+    var flags: String = string_new()
+    if re.is_regexp(pattern_arg)
+        let source: Handle = pattern_arg.payload
+        let record: @RegExpRecord = match re.record(source)
+            Some(found) => found
+            None => return Err(RegexpFault.Type)
+        pattern = string_from(record.pattern())
+        flags = flags_text(record.program().flags())
+        if flags_arg.tag != ValueTag.Undefined
+            flags = regexp_text_of(i, flags_arg)?
+    else
+        pattern = regexp_pattern_text(i, pattern_arg)?
+        if flags_arg.tag != ValueTag.Undefined
+            flags = regexp_text_of(i, flags_arg)?
+    let built: Built = build_regexp(pattern.as_view(), flags.as_view())?
+    define_regexp_properties(i, handle, @built.program, pattern.as_view())?
+    match re.record_mut(handle)
+        Some(record) =>
+            record.program = built.program
+            record.pattern = pattern
+            record.names = built.names
+        None => return Err(RegexpFault.Type)
+    Ok(this)
+
+# RegExp.prototype.toString(): `/source/flags`.
+pub fn regexp_to_string(i: @&Intrinsics, re: @&RegexpIntrinsics,
+                        this: Value, args: [Value]) -> Result<Value, RegexpFault>
+    let handle: Handle = re.handle_of(this)?
+    let source: String = regexp_text_of(i, get_prop(i, handle, "source")?)?
+    let flags: String = regexp_text_of(i, get_prop(i, handle, "flags")?)?
+    var out: String = string_with_cap(source.len() + flags.len() + 2)
+    out.push(UNIT_SLASH)
+    format_into(@&out, "{source.as_view()}")
+    out.push(UNIT_SLASH)
+    format_into(@&out, "{flags.as_view()}")
+    regexp_string_value(i, out.as_view())
+
+# Define `name` on `target` as a non-constructable builtin method.
+fn define_method(i: @&Intrinsics, target: Handle, name: StrView,
+                 arity: i64) -> Result<(), BuiltinError>
+    let function: Handle = i.define_function(name, arity, false)?
+    i.define(target, name, Value.from_object(function))
+
+# Install RegExp and the regex paths of String.prototype on a realm whose
+# Object.prototype and String.prototype are installed.
+pub fn install_regexp(i: @&Intrinsics,
+                      string_prototype: Handle) -> Result<RegexpIntrinsics, BuiltinError>
+    let prototype: Handle = i.new_object_with(i.object_prototype())?
+    let constructor: Handle = i.define_constructor("RegExp", 2, prototype)?
+    define_method(i, prototype, "exec", 1)?
+    define_method(i, prototype, "test", 1)?
+    define_method(i, prototype, "compile", 2)?
+    define_method(i, prototype, "toString", 0)?
+    define_method(i, string_prototype, "match", 1)?
+    define_method(i, string_prototype, "matchAll", 1)?
+    define_method(i, string_prototype, "search", 1)?
+    define_method(i, string_prototype, "split", 2)?
+    define_method(i, string_prototype, "replace", 2)?
+    define_method(i, string_prototype, "replaceAll", 2)?
+    Ok(RegexpIntrinsics {
+        constructor: constructor,
+        prototype: prototype,
+        records: indexmap_new<i64, RegExpRecord>()
+    })

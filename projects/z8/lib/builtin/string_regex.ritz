@@ -1,0 +1,720 @@
+# The regexp paths of String.prototype: match, matchAll, search, split,
+# replace and replaceAll (ECMA-262 22.1.3.8, .11, .12, .14, .15, .16).
+#
+# The RegExp object, its compiled program and the exec protocol live in
+# lib/builtin/regexp.ritz; this module keeps lib/builtin/string.ritz
+# untouched and owns the method bodies that take a regular expression. All
+# text is handled as UTF-16 code units, so a lone surrogate survives a slice
+# and a replacement exactly as the spec says.
+#
+# A string argument follows the spec's per-method rule: match, matchAll and
+# search build a RegExp from its text, while split, replace and replaceAll use
+# it as literal text. A callable replacer needs a synchronous call back into
+# the VM's bytecode, which ZM2 does not have (native call dispatch is ZM3), so
+# the JS method rejects one with a TypeError; the algorithm itself is written
+# against the Replacer trait and tested with in-package replacers.
+#
+# matchAll is an ES2020 method built on the iterator protocol, also ZM3. Until
+# then it returns the match arrays a script would spread out of the iterator;
+# the values are identical, and the test compares them as such.
+
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.builtin { BuiltinError, Intrinsics, MAX_SAFE_INTEGER }
+import lib.builtin.regexp {
+    RegExpRecord, RegexpFault, RegexpIntrinsics,
+    arg_at, flags_text, regexp_capture_value, regexp_copy, regexp_exec,
+    regexp_get_last_index, regexp_input_js, regexp_js_units, regexp_make_string,
+    regexp_match_array, regexp_new, regexp_pattern_text, regexp_set_last_index,
+    search_fault
+}
+import lib.regexp { RegExp, RegExpFlags, RegExpMatch, compile }
+import lib.string { JSString }
+import lib.value { Handle, Value, ValueTag }
+
+# The largest limit split accepts (ToUint32's ceiling).
+const SPLIT_LIMIT_MAX: i64 = 4_294_967_295
+
+# The 2^32 divisor ToUint32 reduces by.
+const UINT32_MODULUS: i64 = 4_294_967_296
+
+# UTF-16 units the replacement scanner recognises.
+const SUB_DOLLAR: u16 = 0x24          # $
+const SUB_AMPERSAND: u16 = 0x26       # &
+const SUB_BACKTICK: u16 = 0x60        # `
+const SUB_QUOTE: u16 = 0x27           # '
+const SUB_LESS: u16 = 0x3C            # <
+const SUB_GREATER: u16 = 0x3E         # >
+const SUB_ZERO: u16 = 0x30
+const SUB_NINE: u16 = 0x39
+const FLAG_STICKY: u8 = 'y'
+
+# The first code unit a Latin-1 byte cannot hold.
+const FIRST_NON_LATIN1: u16 = 256
+
+# Extra room for a replacement that outgrows its input.
+const REPLACEMENT_HEADROOM: i64 = 16
+
+# An inclusive-exclusive span in UTF-16 code units.
+struct GroupSpan
+    start: i64
+    end: i64
+
+# One match as a replacer sees it: the whole match, the capture groups and,
+# for a RegExp search, the record that names the groups.
+pub struct ReplaceView
+    input: @JSString
+    start: i64
+    end: i64
+    groups: Vec<Option<GroupSpan>>       # groups 1..n
+    named: Option<@RegExpRecord>
+
+impl ReplaceView
+    # The offset of the match in the input.
+    pub fn offset(self: @ReplaceView) -> i64
+        self.start
+
+    # The whole matched text.
+    pub fn matched(self: @ReplaceView) -> JSString
+        self.input.slice(self.start, self.end)
+
+    # Group `group`'s span (1-based), or None when it did not take part.
+    fn group_span(self: @ReplaceView, group: i64) -> Option<GroupSpan>
+        if group < 1 or group > self.groups.len
+            return None
+        self.groups[group - 1]
+
+    # The text of group `group` (1-based), or None when it did not take part.
+    pub fn group(self: @ReplaceView, group: i64) -> Option<JSString>
+        match self.group_span(group)
+            Some(span) => Some(self.input.slice(span.start, span.end))
+            None => None
+
+    # The number of capture groups, excluding the whole match.
+    pub fn group_count(self: @ReplaceView) -> i64
+        self.groups.len
+
+    # The span of the named group `name` when it is declared and took part.
+    fn named_span(self: @ReplaceView, name: StrView) -> Option<GroupSpan>
+        match self.named
+            Some(record) => match record.group_index(name)
+                Some(group) => self.group_span(group)
+                None => None
+            None => None
+
+    # The text of the named group `name`: Some(empty) when it is declared but
+    # did not take part, None when the pattern has no such name or the search
+    # was literal.
+    pub fn named_group(self: @ReplaceView, name: StrView) -> Option<JSString>
+        match self.named
+            Some(record) => match record.group_index(name)
+                Some(group) => match self.group(group)
+                    Some(text) => Some(text)
+                    None => Some(JSString.new())
+                None => None
+            None => None
+
+    # True when `$<name>` has a table to look a name up in.
+    pub fn has_named(self: @ReplaceView) -> bool
+        match self.named
+            Some(record) => record.names().len > 0
+            None => false
+
+# Whether replace stops at the first match or walks them all.
+pub enum ReplaceMode
+    First
+    All
+
+# True when `mode` replaces every match.
+fn replaces_all(mode: ReplaceMode) -> bool
+    match mode
+        First => false
+        All => true
+
+# What a replacer produces for one match. A string replacement expands a
+# template through GetSubstitution; a callable replacer would answer here too
+# once the VM can run it.
+pub trait Replacer
+    fn replacement(self: @Self, view: @ReplaceView) -> Result<JSString, RegexpFault>
+
+# A replacement-string template.
+struct TemplateReplacer
+    template: JSString
+
+impl Replacer for TemplateReplacer
+    fn replacement(self: @TemplateReplacer, view: @ReplaceView) -> Result<JSString, RegexpFault>
+        var out: Vec<u16> = vec_new<u16>()
+        expand_template(@&out, @self.template, view)
+        Ok(JSString.from_units(out))
+
+# RequireObjectCoercible(this), then ToString as UTF-16 units: a String keeps
+# its code units (a lone surrogate is not replaced), any other value converts.
+fn this_string(i: @&Intrinsics, this: Value) -> Result<JSString, RegexpFault>
+    if this.tag == ValueTag.Null or this.tag == ValueTag.Undefined
+        return Err(RegexpFault.Type)
+    regexp_input_js(i, this)
+
+# The RegExp record `handle` owns, or TypeError for a stale handle.
+fn record_for(re: @&RegexpIntrinsics, handle: Handle) -> Result<@RegExpRecord, RegexpFault>
+    match re.record(handle)
+        Some(record) => Ok(record)
+        None => Err(RegexpFault.Type)
+
+# The RegExp `value` denotes, or a fresh one compiled from its text.
+fn coerce_regex(i: @&Intrinsics, re: @&RegexpIntrinsics,
+                value: Value) -> Result<Handle, RegexpFault>
+    if re.is_regexp(value)
+        return Ok(value.payload)
+    let pattern: String = regexp_pattern_text(i, value)?
+    regexp_new(i, re, pattern.as_view(), "")
+
+# The RegExp `value` denotes, or a fresh one compiled from its text with `g`.
+fn coerce_regex_global(i: @&Intrinsics, re: @&RegexpIntrinsics,
+                       value: Value) -> Result<Handle, RegexpFault>
+    if re.is_regexp(value)
+        return Ok(value.payload)
+    let pattern: String = regexp_pattern_text(i, value)?
+    regexp_new(i, re, pattern.as_view(), "g")
+
+# Compile `pattern` under `flags`, naming the fault.
+fn compile_program(pattern: StrView, flags: StrView) -> Result<RegExp, RegexpFault>
+    match compile(pattern, flags)
+        Ok(program) => Ok(program)
+        Err(cause) => Err(search_fault(cause))
+
+# The fault a realm store failure raises.
+fn realm_fault(cause: BuiltinError) -> RegexpFault
+    RegexpFault.Realm(cause)
+
+# An empty array.
+fn new_array(i: @&Intrinsics) -> Result<Handle, RegexpFault>
+    match i.new_array()
+        Ok(handle) => Ok(handle)
+        Err(cause) => Err(realm_fault(cause))
+
+# The array's current length.
+fn array_length(i: @&Intrinsics, array: Handle) -> Result<i64, RegexpFault>
+    match i.object_array_length(array)
+        Ok(length) => Ok(length)
+        Err(cause) => Err(realm_fault(cause))
+
+# Append `value` to `array`.
+fn array_push(i: @&Intrinsics, array: Handle, value: Value) -> Result<(), RegexpFault>
+    let at: i64 = array_length(i, array)?
+    match i.object_set_element(array, at, value)
+        Ok(_) => Ok(())
+        Err(cause) => Err(realm_fault(cause))
+
+# The portion `start..end` of `input` as a String value, clamped to it.
+fn slice_value(i: @&Intrinsics, input: @JSString,
+               start: i64, end: i64) -> Result<Value, RegexpFault>
+    let n: i64 = input.len()
+    var from: i64 = start
+    var to: i64 = end
+    if from < 0
+        from = 0
+    if to > n
+        to = n
+    if to < from
+        to = from
+    regexp_make_string(i, input.slice(from, to))
+
+# Append code units `start..end` of `units` to `out`.
+fn append_units(out: @&Vec<u16>, units: [u16], start: i64, end: i64)
+    var at: i64 = start
+    while at < end and at < units.len
+        out.push(units[at])
+        at += 1
+
+# Append every code unit of `text` to `out`.
+fn append_js(out: @&Vec<u16>, text: @JSString)
+    var at: i64 = 0
+    while at < text.len()
+        match text.code_unit_at(at)
+            Some(unit) => out.push(unit)
+            None => pass
+        at += 1
+
+# Append code units `start..end` of `text` to `out`, clamped to it.
+fn append_slice(out: @&Vec<u16>, text: @JSString, start: i64, end: i64)
+    let n: i64 = text.len()
+    var at: i64 = start
+    while at < end and at < n
+        match text.code_unit_at(at)
+            Some(unit) => out.push(unit)
+            None => pass
+        at += 1
+
+# True when `unit` is an ASCII digit.
+fn is_digit(unit: u16) -> bool
+    unit >= SUB_ZERO and unit <= SUB_NINE
+
+# The digit `unit` denotes.
+fn digit_value(unit: u16) -> i64
+    unit as i64 - SUB_ZERO as i64
+
+# GetSubstitution (§22.2.6.11): append `template` to `out`, expanding `$$`,
+# `$&`, `` $` ``, `$'`, `$n`, `$nn` and `$<name>` against `view`.
+fn expand_template(out: @&Vec<u16>, template: @JSString, view: @ReplaceView)
+    let n: i64 = template.len()
+    var at: i64 = 0
+    while at < n
+        let unit: u16 = template.code_unit_at(at).unwrap_or(0)
+        if unit != SUB_DOLLAR or at + 1 >= n
+            out.push(unit)
+            at += 1
+            continue
+        let next: u16 = template.code_unit_at(at + 1).unwrap_or(0)
+        if next == SUB_DOLLAR
+            out.push(SUB_DOLLAR)
+            at += 2
+        else if next == SUB_AMPERSAND
+            append_slice(out, view.input, view.start, view.end)
+            at += 2
+        else if next == SUB_BACKTICK
+            append_slice(out, view.input, 0, view.start)
+            at += 2
+        else if next == SUB_QUOTE
+            append_slice(out, view.input, view.end, view.input.len())
+            at += 2
+        else if is_digit(next)
+            at = expand_number(out, template, view, at)
+        else if next == SUB_LESS and view.has_named()
+            at = expand_named(out, template, view, at)
+        else
+            out.push(SUB_DOLLAR)
+            at += 1
+
+# The `$n` or `$nn` at `at`; returns the next template offset.
+fn expand_number(out: @&Vec<u16>, template: @JSString,
+                 view: @ReplaceView, at: i64) -> i64
+    let n: i64 = template.len()
+    let first: i64 = digit_value(template.code_unit_at(at + 1).unwrap_or(0))
+    if at + 2 < n and is_digit(template.code_unit_at(at + 2).unwrap_or(0))
+        let second: i64 = digit_value(template.code_unit_at(at + 2).unwrap_or(0))
+        let two: i64 = first * 10 + second
+        if two >= 1 and two <= view.group_count()
+            append_group(out, view, two)
+            return at + 3
+    if first >= 1 and first <= view.group_count()
+        append_group(out, view, first)
+        return at + 2
+    out.push(SUB_DOLLAR)
+    at + 1
+
+# Append group `group`'s text, or nothing when it did not take part.
+fn append_group(out: @&Vec<u16>, view: @ReplaceView, group: i64)
+    match view.group_span(group)
+        Some(span) => append_slice(out, view.input, span.start, span.end)
+        None => pass
+
+# The `$<name>` at `at`; returns the next template offset.
+fn expand_named(out: @&Vec<u16>, template: @JSString,
+                view: @ReplaceView, at: i64) -> i64
+    let n: i64 = template.len()
+    var close: i64 = at + 2
+    while close < n and template.code_unit_at(close).unwrap_or(0) != SUB_GREATER
+        close += 1
+    if close >= n
+        out.push(SUB_DOLLAR)
+        return at + 1
+    var name: String = string_new()
+    var k: i64 = at + 2
+    while k < close
+        match template.code_unit_at(k)
+            Some(unit) =>
+                if unit < FIRST_NON_LATIN1
+                    name.push(unit as u8)
+            None => pass
+        k += 1
+    match view.named_span(name.as_view())
+        Some(span) => append_slice(out, view.input, span.start, span.end)
+        None => pass
+    close + 1
+
+# Build the view a replacer sees for `m`.
+fn view_of(input: @JSString, m: @RegExpMatch,
+           named: Option<@RegExpRecord>) -> ReplaceView
+    var groups: Vec<Option<GroupSpan>> = vec_new<Option<GroupSpan>>()
+    for group in 1..m.group_count()
+        match m.capture(group)
+            Some(capture) =>
+                groups.push(Some(GroupSpan { start: capture.start(), end: capture.end() }))
+            None => groups.push(None)
+    ReplaceView {
+        input: input,
+        start: m.index(),
+        end: m.end(),
+        groups: groups,
+        named: named
+    }
+
+# The view for a literal-string match.
+fn literal_view(input: @JSString, start: i64, end: i64) -> ReplaceView
+    ReplaceView {
+        input: input,
+        start: start,
+        end: end,
+        groups: vec_new<Option<GroupSpan>>(),
+        named: None
+    }
+
+# The next occurrence of `needle` at or after `from`, or None.
+fn find_needle(haystack: [u16], needle: [u16], from: i64) -> Option<i64>
+    if needle.len == 0
+        if from <= haystack.len
+            return Some(from)
+        return None
+    if needle.len > haystack.len
+        return None
+    var at: i64 = from
+    while at + needle.len <= haystack.len
+        var k: i64 = 0
+        var same: bool = true
+        while k < needle.len
+            if haystack[at + k] != needle[k]
+                same = false
+                break
+            k += 1
+        if same
+            return Some(at)
+        at += 1
+    None
+
+# Search `units` from `from`; the match or None.
+fn search_from(program: @RegExp, units: [u16],
+               from: i64) -> Result<Option<RegExpMatch>, RegexpFault>
+    match program.search_units(units, from)
+        Ok(found) => Ok(found)
+        Err(cause) => Err(search_fault(cause))
+
+# The view `units` as a span.
+fn span_of(units: @Vec<u16>) -> [u16]
+    span_from_vec(units)
+
+# --- String.prototype.match -------------------------------------------------
+
+# @@match with the global flag: every matched text, or null.
+fn match_global(i: @&Intrinsics, handle: Handle, record: @RegExpRecord,
+                input: @JSString, units: [u16]) -> Result<Value, RegexpFault>
+    regexp_set_last_index(i, handle, 0)?
+    let out: Handle = new_array(i)?
+    var scan: i64 = 0
+    loop
+        match search_from(record.program(), units, scan)?
+            None => break
+            Some(m) =>
+                array_push(i, out, slice_value(i, input, m.index(), m.end())?)?
+                if m.end() == m.index()
+                    scan = m.end() + 1
+                else
+                    scan = m.end()
+                regexp_set_last_index(i, handle, scan)?
+    regexp_set_last_index(i, handle, 0)?
+    if array_length(i, out)? == 0
+        return Ok(Value.from_null())
+    Ok(Value.from_object(out))
+
+# String.prototype.match(regexp): a match array, or null.
+pub fn string_regex_match(i: @&Intrinsics, re: @&RegexpIntrinsics,
+                          this: Value, args: [Value]) -> Result<Value, RegexpFault>
+    let input: JSString = this_string(i, this)?
+    let handle: Handle = coerce_regex(i, re, arg_at(args, 0))?
+    let record: @RegExpRecord = record_for(re, handle)?
+    let flags: RegExpFlags = record.program().flags()
+    if flags.global
+        let units: Vec<u16> = regexp_js_units(@input)
+        return match_global(i, handle, record, @input, span_of(@units))
+    let argument: Value = regexp_make_string(i, input.clone())?
+    var argv: Vec<Value> = vec_new<Value>()
+    argv.push(argument)
+    regexp_exec(i, re, Value.from_object(handle), span_from_vec(@argv))
+
+# --- String.prototype.matchAll ---------------------------------------------
+
+# String.prototype.matchAll(regexp): the match arrays a script would iterate.
+pub fn string_regex_match_all(i: @&Intrinsics, re: @&RegexpIntrinsics,
+                              this: Value, args: [Value]) -> Result<Value, RegexpFault>
+    let input: JSString = this_string(i, this)?
+    let handle: Handle = coerce_regex_global(i, re, arg_at(args, 0))?
+    let record: @RegExpRecord = record_for(re, handle)?
+    if not record.program().flags().global
+        return Err(RegexpFault.Type)
+    let clone: Handle = regexp_copy(i, re, Value.from_object(handle))?
+    let clone_record: @RegExpRecord = record_for(re, clone)?
+    let units: Vec<u16> = regexp_js_units(@input)
+    let input_value: Value = regexp_make_string(i, input.clone())?
+    let out: Handle = new_array(i)?
+    var scan: i64 = 0
+    loop
+        match search_from(clone_record.program(), span_of(@units), scan)?
+            None => break
+            Some(m) =>
+                let array: Value = regexp_match_array(i, clone_record, @input, input_value, @m)?
+                array_push(i, out, array)?
+                if m.end() == m.index()
+                    scan = m.end() + 1
+                else
+                    scan = m.end()
+    Ok(Value.from_object(out))
+
+# --- String.prototype.search -----------------------------------------------
+
+# String.prototype.search(regexp): the index of the first match, or -1. It
+# never mutates the RegExp's lastIndex.
+pub fn string_regex_search(i: @&Intrinsics, re: @&RegexpIntrinsics,
+                           this: Value, args: [Value]) -> Result<Value, RegexpFault>
+    let input: JSString = this_string(i, this)?
+    let handle: Handle = coerce_regex(i, re, arg_at(args, 0))?
+    let record: @RegExpRecord = record_for(re, handle)?
+    let units: Vec<u16> = regexp_js_units(@input)
+    match search_from(record.program(), span_of(@units), 0)?
+        Some(m) => Ok(Value.from_number(m.index() as f64))
+        None => Ok(Value.from_number(-1.0))
+
+# --- String.prototype.split ------------------------------------------------
+
+# ToUint32 for a split limit; an undefined limit is 2^32 - 1.
+fn split_limit(i: @&Intrinsics, value: Value) -> Result<i64, RegexpFault>
+    if value.tag == ValueTag.Undefined
+        return Ok(SPLIT_LIMIT_MAX)
+    let n: f64 = match i.to_number(value)
+        Ok(found) => found
+        Err(cause) => return Err(realm_fault(cause))
+    if n != n or n < -MAX_SAFE_INTEGER or n > MAX_SAFE_INTEGER
+        return Ok(0)
+    var k: i64 = n as i64
+    var reduced: i64 = k % UINT32_MODULUS
+    if reduced < 0
+        reduced += UINT32_MODULUS
+    Ok(reduced)
+
+# String.prototype.split(separator, limit). A non-RegExp separator is literal.
+pub fn string_regex_split(i: @&Intrinsics, re: @&RegexpIntrinsics,
+                          this: Value, args: [Value]) -> Result<Value, RegexpFault>
+    let input: JSString = this_string(i, this)?
+    let units: Vec<u16> = regexp_js_units(@input)
+    let limit: i64 = split_limit(i, arg_at(args, 1))?
+    let separator: Value = arg_at(args, 0)
+    if separator.tag == ValueTag.Undefined
+        return split_undefined_separator(i, @input, limit)
+    if re.is_regexp(separator)
+        return split_regex(i, re, separator.payload, @input, @units, limit)
+    let text: JSString = regexp_input_js(i, separator)?
+    let needle: Vec<u16> = regexp_js_units(@text)
+    split_literal(i, @input, @units, @needle, limit)
+
+# The `separator === undefined` arm: one element, unless the limit forbids it.
+fn split_undefined_separator(i: @&Intrinsics, input: @JSString,
+                             limit: i64) -> Result<Value, RegexpFault>
+    let out: Handle = new_array(i)?
+    if limit > 0
+        array_push(i, out, regexp_make_string(i, input.clone())?)?
+    Ok(Value.from_object(out))
+
+# Split with a literal separator.
+fn split_literal(i: @&Intrinsics, input: @JSString, units: [u16],
+                 needle: [u16], limit: i64) -> Result<Value, RegexpFault>
+    let out: Handle = new_array(i)?
+    if limit == 0
+        return Ok(Value.from_object(out))
+    if needle.len == 0
+        var at: i64 = 0
+        while at < units.len and array_length(i, out)? < limit
+            array_push(i, out, slice_value(i, input, at, at + 1)?)?
+            at += 1
+        return Ok(Value.from_object(out))
+    var from: i64 = 0
+    var scan: i64 = 0
+    loop
+        match find_needle(units, needle, scan)
+            None => break
+            Some(at) =>
+                array_push(i, out, slice_value(i, input, from, at)?)?
+                if array_length(i, out)? >= limit
+                    return Ok(Value.from_object(out))
+                from = at + needle.len
+                scan = from
+    array_push(i, out, slice_value(i, input, from, units.len)?)?
+    Ok(Value.from_object(out))
+
+# Split with a RegExp separator: a sticky clone steps through the input.
+fn split_regex(i: @&Intrinsics, re: @&RegexpIntrinsics, handle: Handle,
+               input: @JSString, units: [u16], limit: i64) -> Result<Value, RegexpFault>
+    let out: Handle = new_array(i)?
+    if limit == 0
+        return Ok(Value.from_object(out))
+    let record: @RegExpRecord = record_for(re, handle)?
+    let pattern: String = string_from(record.pattern())
+    let flags: String = sticky_flags(record.program().flags())
+    let program: RegExp = compile_program(pattern.as_view(), flags.as_view())?
+    if units.len == 0
+        match search_from(@program, units, 0)?
+            Some(m) =>
+                if m.end() == 0
+                    return Ok(Value.from_object(out))
+            None => pass
+        array_push(i, out, regexp_make_string(i, input.clone())?)?
+        return Ok(Value.from_object(out))
+    var p: i64 = 0
+    var q: i64 = 0
+    while q < units.len
+        match search_from(@program, units, q)?
+            None =>
+                q += 1
+            Some(m) =>
+                let e: i64 = m.end()
+                if e == p
+                    q += 1
+                else
+                    array_push(i, out, slice_value(i, input, p, q)?)?
+                    if array_length(i, out)? >= limit
+                        return Ok(Value.from_object(out))
+                    var group: i64 = 1
+                    while group < m.group_count()
+                        array_push(i, out, regexp_capture_value(i, input, @m, group)?)?
+                        if array_length(i, out)? >= limit
+                            return Ok(Value.from_object(out))
+                        group += 1
+                    p = e
+                    q = p
+    array_push(i, out, slice_value(i, input, p, units.len)?)?
+    Ok(Value.from_object(out))
+
+# The flags text with `y` set, for the sticky splitter.
+fn sticky_flags(flags: RegExpFlags) -> String
+    var text: String = flags_text(flags)
+    if not flags.sticky
+        text.push(FLAG_STICKY)
+    text
+
+# --- String.prototype.replace / replaceAll ---------------------------------
+
+# The replacement template a value denotes; a callable is a TypeError until
+# the VM's native-call bridge exists.
+fn template_for(i: @&Intrinsics, value: Value) -> Result<TemplateReplacer, RegexpFault>
+    if i.is_function_value(value)
+        return Err(RegexpFault.Type)
+    let template: JSString = regexp_input_js(i, value)?
+    Ok(TemplateReplacer { template: template })
+
+# Replace every match of `record` in `units`, calling `replacer` for each.
+fn replace_regex<R: Replacer>(i: @&Intrinsics, handle: Handle,
+                              record: @RegExpRecord, input: @JSString,
+                              units: [u16], flags: RegExpFlags,
+                              replacer: @R,
+                              out: @&Vec<u16>) -> Result<(), RegexpFault>
+    let global: bool = flags.global
+    let sticky: bool = flags.sticky
+    let stateful: bool = global or sticky
+    if global
+        regexp_set_last_index(i, handle, 0)?
+    var scan: i64 = 0
+    if sticky and not global
+        scan = regexp_get_last_index(i, handle)?
+        if scan > units.len
+            regexp_set_last_index(i, handle, 0)?
+            scan = 0
+    var tail: i64 = 0
+    loop
+        match search_from(record.program(), units, scan)?
+            None =>
+                if stateful
+                    regexp_set_last_index(i, handle, 0)?
+                break
+            Some(m) =>
+                append_units(out, units, tail, m.index())
+                let view: ReplaceView = view_of(input, @m, Some(record))
+                let replacement: JSString = replacer.replacement(@view)?
+                append_js(out, @replacement)
+                tail = m.end()
+                if stateful
+                    regexp_set_last_index(i, handle, m.end())?
+                if not global
+                    break
+                if m.end() == m.index()
+                    scan = m.end() + 1
+                    regexp_set_last_index(i, handle, scan)?
+                else
+                    scan = m.end()
+    append_units(out, units, tail, units.len)
+    Ok(())
+
+# Replace every occurrence of a literal needle in `units`.
+fn replace_literal<R: Replacer>(input: @JSString, units: [u16], needle: [u16],
+                                mode: ReplaceMode, replacer: @R,
+                                out: @&Vec<u16>) -> Result<(), RegexpFault>
+    let global: bool = replaces_all(mode)
+    var tail: i64 = 0
+    var scan: i64 = 0
+    loop
+        match find_needle(units, needle, scan)
+            None => break
+            Some(at) =>
+                append_units(out, units, tail, at)
+                let view: ReplaceView = literal_view(input, at, at + needle.len)
+                let replacement: JSString = replacer.replacement(@view)?
+                append_js(out, @replacement)
+                tail = at + needle.len
+                if not global
+                    break
+                if needle.len == 0
+                    if at >= units.len
+                        tail = units.len
+                        break
+                    scan = at + 1
+                    tail = at
+                else
+                    scan = tail
+    append_units(out, units, tail, units.len)
+    Ok(())
+
+# The common body of replace and replaceAll.
+fn replace_body<R: Replacer>(i: @&Intrinsics, re: @&RegexpIntrinsics,
+                             this: Value, args: [Value], mode: ReplaceMode,
+                             replacer: @R) -> Result<Value, RegexpFault>
+    let input: JSString = this_string(i, this)?
+    let search_value: Value = arg_at(args, 0)
+    let units: Vec<u16> = regexp_js_units(@input)
+    var out: Vec<u16> = vec_with_cap<u16>(units.len + REPLACEMENT_HEADROOM)
+    if re.is_regexp(search_value)
+        let handle: Handle = search_value.payload
+        let record: @RegExpRecord = record_for(re, handle)?
+        let flags: RegExpFlags = record.program().flags()
+        if replaces_all(mode) and not flags.global
+            return Err(RegexpFault.Type)
+        replace_regex(i, handle, record, @input, span_of(@units), flags,
+                      replacer, @&out)?
+    else
+        let text: JSString = regexp_input_js(i, search_value)?
+        let needle: Vec<u16> = regexp_js_units(@text)
+        replace_literal(@input, span_of(@units), span_of(@needle), mode,
+                        replacer, @&out)?
+    regexp_make_string(i, JSString.from_units(out))
+
+# String.prototype.replace(searchValue, replaceValue).
+pub fn string_regex_replace(i: @&Intrinsics, re: @&RegexpIntrinsics,
+                            this: Value, args: [Value]) -> Result<Value, RegexpFault>
+    let replacer: TemplateReplacer = template_for(i, arg_at(args, 1))?
+    replace_body(i, re, this, args, ReplaceMode.First, @replacer)
+
+# String.prototype.replaceAll(searchValue, replaceValue).
+pub fn string_regex_replace_all(i: @&Intrinsics, re: @&RegexpIntrinsics,
+                                this: Value, args: [Value]) -> Result<Value, RegexpFault>
+    let replacer: TemplateReplacer = template_for(i, arg_at(args, 1))?
+    replace_body(i, re, this, args, ReplaceMode.All, @replacer)
+
+# replace/replaceAll with a caller-supplied replacer. A JS callable needs the
+# VM to run it for each match, which the ZM2 object layer cannot do; a caller
+# that can (the VM, once native dispatch exists) supplies one here.
+pub fn string_regex_replace_with<R: Replacer>(i: @&Intrinsics,
+                                              re: @&RegexpIntrinsics,
+                                              this: Value, args: [Value],
+                                              mode: ReplaceMode,
+                                              replacer: @R) -> Result<Value, RegexpFault>
+    replace_body(i, re, this, args, mode, replacer)

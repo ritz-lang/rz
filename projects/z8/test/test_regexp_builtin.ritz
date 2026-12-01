@@ -1,0 +1,1010 @@
+# test_regexp_builtin: the RegExp object and the regex paths of String.
+#
+# The oracle is test/regexp/builtin_cases.tsv, produced by
+# test/regexp/gen_builtin_cases.js under the pinned Node 22 LTS (v22.23.5;
+# see test/js/README.md). A row names an operation, the RegExp's pattern and
+# flags, the input and the expected value, the RegExp's lastIndex afterwards,
+# and the exception a fault maps to. `exec` and `test` run once per `calls`,
+# so the table checks the lastIndex protocol across a sequence, not only a
+# single call. The step-limit row names z8's own budget: Node has no analogue.
+#
+# A match array serialises as `index/whole/caps/groups`: captures are groups
+# 1..n with `-` for a group that did not take part, and groups are
+# `name=text` entries in source order, `-` when the pattern names none.
+
+import ritzlib.diff { split_lines }
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_from_i64, string_new }
+import ritzlib.strview { StrView, SplitPair }
+
+import lib.builtin { BuiltinError, Intrinsics, intrinsics_new }
+import lib.builtin.global { GlobalIntrinsics, install }
+import lib.builtin.regexp {
+    RegexpFault, RegexpIntrinsics,
+    arg_at, flags_text, regexp_call, regexp_capture_value, regexp_compile,
+    regexp_copy, regexp_exec, regexp_fault, regexp_get_last_index,
+    install_regexp, regexp_input_js, regexp_js_units, regexp_make_string,
+    regexp_match_array, regexp_new, regexp_pattern_text,
+    regexp_set_last_index, regexp_slice_value, regexp_string_value,
+    regexp_test, regexp_text_of, regexp_to_string, search_fault
+}
+import lib.regexp { RegExpError, RegExpMatch, compile }
+import lib.builtin.string_regex {
+    Replacer, ReplaceMode, ReplaceView, string_regex_match,
+    string_regex_match_all,
+    string_regex_replace, string_regex_replace_all, string_regex_replace_with,
+    string_regex_search, string_regex_split
+}
+import lib.shape { PropertyKey }
+import lib.string { JSString }
+import lib.value { Handle, Value, ValueTag }
+
+const FIXTURE: StrView = "test/regexp/builtin_cases.tsv"
+const MIN_CASES: i64 = 55
+
+# One tab-separated fixture row.
+struct Row
+    op: StrView
+    pattern: StrView
+    flags: StrView
+    text: StrView
+    arg1: StrView
+    arg2: StrView
+    calls: StrView
+    expect: StrView
+    last: StrView
+    error: StrView
+
+# `line` without its line terminator.
+fn without_newline(line: StrView) -> StrView
+    var text: StrView = line
+    if text.ends_with("\n")
+        text = text.take(text.len - 1)
+    if text.ends_with("\r")
+        text = text.take(text.len - 1)
+    text
+
+fn parse_row(line: StrView) -> Option<Row>
+    let op: SplitPair = line.split_once('\t')?
+    let pattern: SplitPair = op.after.split_once('\t')?
+    let flags: SplitPair = pattern.after.split_once('\t')?
+    let text: SplitPair = flags.after.split_once('\t')?
+    let arg1: SplitPair = text.after.split_once('\t')?
+    let arg2: SplitPair = arg1.after.split_once('\t')?
+    let calls: SplitPair = arg2.after.split_once('\t')?
+    let expect: SplitPair = calls.after.split_once('\t')?
+    let last: SplitPair = expect.after.split_once('\t')?
+    Some(Row {
+        op: op.before,
+        pattern: pattern.before,
+        flags: flags.before,
+        text: text.before,
+        arg1: arg1.before,
+        arg2: arg2.before,
+        calls: calls.before,
+        expect: expect.before,
+        last: last.before,
+        error: last.after
+    })
+
+# Decode the fixture escaping (\\, \t, \r, \n, \v, \f); other bytes pass.
+fn unescape(text: StrView) -> String
+    var out: String = string_new()
+    var at: i64 = 0
+    while at < text.len
+        let byte: u8 = text.get(at)
+        if byte == '\\' and at + 1 < text.len
+            at += 1
+            let kind: u8 = text.get(at)
+            if kind == 't'
+                out.push(9)
+            else if kind == 'r'
+                out.push(13)
+            else if kind == 'n'
+                out.push(10)
+            else if kind == 'v'
+                out.push(11)
+            else if kind == 'f'
+                out.push(12)
+            else
+                out.push(kind)
+        else
+            out.push(byte)
+        at += 1
+    out
+
+# The expected column, decoded from the fixture escaping.
+fn expected(row: Row) -> String
+    unescape(row.expect)
+
+# --- value helpers ----------------------------------------------------------
+
+[[test_helper]]
+fn must_i64(text: StrView) -> i64
+    match text.parse_i64()
+        Some(n) => n
+        None =>
+            assert false, "a fixture number parses"
+            0
+
+# The text of a String value, or its display form for any other value.
+fn text_of(i: @&Intrinsics, value: Value) -> String
+    if value.tag == ValueTag.String
+        match i.strings().text(value.payload)
+            Some(stored) => return stored.to_utf8()
+            None => return string_new()
+    match i.display_string(value)
+        Ok(text) => text
+        Err(_) => string_new()
+
+# A capture's text, `-` when the group did not take part.
+fn capture_text(i: @&Intrinsics, value: Value) -> String
+    if value.tag == ValueTag.Undefined
+        return string_from("-")
+    text_of(i, value)
+
+# An array element's text, `~` for undefined (split's holes).
+fn element_text(i: @&Intrinsics, value: Value) -> String
+    if value.tag == ValueTag.Undefined
+        return string_from("~")
+    text_of(i, value)
+
+# The value of `name` on `object`, undefined when absent.
+fn named_value(i: @&Intrinsics, object: Handle, name: StrView) -> Value
+    match i.name_id(name)
+        Ok(id) => match i.object_get(object, PropertyKey.string(id))
+            Ok(value) => value
+            Err(_) => Value.from_undefined()
+        Err(_) => Value.from_undefined()
+
+# Element `index` of `array`.
+fn element(i: @&Intrinsics, array: Handle, index: i64) -> Value
+    match i.object_get_element(array, index)
+        Ok(value) => value
+        Err(_) => Value.from_undefined()
+
+# The array's length, 0 when it is not an array.
+fn length_of(i: @&Intrinsics, array: Handle) -> i64
+    match i.object_array_length(array)
+        Ok(length) => length
+        Err(_) => 0
+
+# Serialise a match array as `index/whole/caps/groups`.
+fn serialize_match_array(i: @&Intrinsics, array: Handle) -> String
+    let len: i64 = length_of(i, array)
+    let index: String = text_of(i, named_value(i, array, "index"))
+    var whole: String = string_new()
+    if len > 0
+        whole = text_of(i, element(i, array, 0))
+    else
+        whole.push('-')
+    var caps: String = string_new()
+    if len > 1
+        var group: i64 = 1
+        while group < len
+            if group > 1
+                caps.push(',')
+            caps.push_str(capture_text(i, element(i, array, group)).as_view())
+            group += 1
+    else
+        caps.push('-')
+    var groups: String = string_new()
+    let found: Value = named_value(i, array, "groups")
+    if found.tag == ValueTag.Object
+        let keys: Vec<PropertyKey> = match i.object_own_keys(found.payload)
+            Ok(list) => list
+            Err(_) => vec_new<PropertyKey>()
+        if keys.len == 0
+            groups.push('-')
+        var at: i64 = 0
+        while at < keys.len
+            if at > 0
+                groups.push(',')
+            let key: PropertyKey = keys[at]
+            let name: String = text_of(i, key_value(i, key))
+            groups.push_str(name.as_view())
+            groups.push('=')
+            let value: Value = match i.object_get(found.payload, key)
+                Ok(v) => v
+                Err(_) => Value.from_undefined()
+            groups.push_str(capture_text(i, value).as_view())
+            at += 1
+    else
+        groups.push('-')
+    var out: String = string_new()
+    format_into(@&out, "{index.as_view()}/{whole.as_view()}/{caps.as_view()}/{groups.as_view()}")
+    out
+
+fn key_value(i: @&Intrinsics, key: PropertyKey) -> Value
+    match i.key_string(key)
+        Ok(value) => value
+        Err(_) => Value.from_undefined()
+
+# The comma join of an array of strings (the value of a global match).
+fn serialize_string_array(i: @&Intrinsics, array: Handle) -> String
+    var out: String = string_new()
+    let len: i64 = length_of(i, array)
+    var at: i64 = 0
+    while at < len
+        if at > 0
+            out.push(',')
+        out.push_str(text_of(i, element(i, array, at)).as_view())
+        at += 1
+    out
+
+# The semicolon join of an array's elements, `~` for undefined.
+fn serialize_elements(i: @&Intrinsics, array: Handle) -> String
+    let len: i64 = length_of(i, array)
+    if len == 0
+        return string_from("-")
+    var out: String = string_new()
+    var at: i64 = 0
+    while at < len
+        if at > 0
+            out.push(';')
+        out.push_str(element_text(i, element(i, array, at)).as_view())
+        at += 1
+    out
+
+# --- function replacers used by the function-replacer rows ------------------
+
+fn push_js(out: @&Vec<u16>, text: @JSString)
+    var at: i64 = 0
+    while at < text.len()
+        match text.code_unit_at(at)
+            Some(unit) => out.push(unit)
+            None => pass
+        at += 1
+
+# Append the decimal text of `n` as code units.
+fn push_number(out: @&Vec<u16>, n: i64)
+    let text: String = string_from_i64(n)
+    var at: i64 = 0
+    while at < text.len()
+        out.push(text.get(at) as u16)
+        at += 1
+
+struct BangReplacer
+
+impl Replacer for BangReplacer
+    fn replacement(self: @BangReplacer, view: @ReplaceView) -> Result<JSString, RegexpFault>
+        var out: Vec<u16> = vec_new<u16>()
+        let text: JSString = view.matched()
+        push_js(@&out, @text)
+        out.push('!' as u16)
+        Ok(JSString.from_units(out))
+
+struct DescribeReplacer
+
+impl Replacer for DescribeReplacer
+    fn replacement(self: @DescribeReplacer, view: @ReplaceView) -> Result<JSString, RegexpFault>
+        var out: Vec<u16> = vec_new<u16>()
+        let text: JSString = view.matched()
+        push_js(@&out, @text)
+        out.push('@' as u16)
+        push_number(@&out, view.offset())
+        Ok(JSString.from_units(out))
+
+struct GroupReplacer
+
+impl Replacer for GroupReplacer
+    fn replacement(self: @GroupReplacer, view: @ReplaceView) -> Result<JSString, RegexpFault>
+        var out: Vec<u16> = vec_new<u16>()
+        match view.group(1)
+            Some(text) =>
+                out.push('<' as u16)
+                push_js(@&out, @text)
+                out.push('>' as u16)
+            None => pass
+        Ok(JSString.from_units(out))
+
+# --- row dispatch -----------------------------------------------------------
+
+[[test_helper]]
+fn string_value(i: @&Intrinsics, text: StrView) -> Value
+    match i.string_value(text)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the realm stores a fixture string"
+            Value.from_undefined()
+
+# Check the lastIndex column when it names one.
+[[test_helper]]
+fn check_last(i: @&Intrinsics, re: @RegexpIntrinsics, handle: Handle,
+              row: Row)
+    if row.last.eq("-")
+        return
+    let actual: i64 = match regexp_get_last_index(i, handle)
+        Ok(n) => n
+        Err(_) => -1
+    assert actual == must_i64(row.last), "lastIndex after the call"
+
+[[test_helper]]
+fn set_start(i: @&Intrinsics, handle: Handle, row: Row)
+    if row.arg2.eq("-")
+        return
+    match regexp_set_last_index(i, handle, must_i64(row.arg2))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the fixture's lastIndex is set"
+
+fn make_re(i: @&Intrinsics, re: @&RegexpIntrinsics, pattern: StrView,
+           flags: StrView) -> Result<Handle, RegexpFault>
+    regexp_new(i, re, pattern, flags)
+
+# One row against the builtin layer.
+[[test_helper]]
+fn check_row(i: @&Intrinsics, re: @&RegexpIntrinsics, row: Row)
+    let pattern: String = unescape(row.pattern)
+    let flags: String = unescape(row.flags)
+    let text: String = unescape(row.text)
+    let arg1: String = unescape(row.arg1)
+    if row.op.eq("ctor")
+        check_ctor(i, re, row, pattern.as_view(), flags.as_view())
+        return
+    if row.op.eq("split_lit")
+        let limit: Value = split_limit_value(row.arg1)
+        var argv: Vec<Value> = vec_new<Value>()
+        argv.push(string_value(i, pattern.as_view()))
+        argv.push(limit)
+        let receiver: Value = string_value(i, text.as_view())
+        let result: Result<Value, RegexpFault> = string_regex_split(
+            i, re, receiver, span_from_vec(@argv))
+        check_element_result(i, result, row)
+        return
+    if row.op.eq("split_undef")
+        let limit: Value = split_limit_value(row.arg1)
+        var argv: Vec<Value> = vec_new<Value>()
+        argv.push(Value.from_undefined())
+        argv.push(limit)
+        let receiver: Value = string_value(i, text.as_view())
+        let result: Result<Value, RegexpFault> = string_regex_split(
+            i, re, receiver, span_from_vec(@argv))
+        check_element_result(i, result, row)
+        return
+    if row.op.eq("replace_lit") or row.op.eq("replaceAll_lit")
+        var argv: Vec<Value> = vec_new<Value>()
+        argv.push(string_value(i, pattern.as_view()))
+        argv.push(string_value(i, arg1.as_view()))
+        let replace_all: bool = row.op.eq("replaceAll_lit")
+        let result: Result<Value, RegexpFault> = if replace_all
+            string_regex_replace_all(i, re, string_value(i, text.as_view()), span_from_vec(@argv))
+        else
+            string_regex_replace(i, re, string_value(i, text.as_view()), span_from_vec(@argv))
+        check_text_result(i, result, row)
+        return
+    let handle: Handle = match make_re(i, re, pattern.as_view(), flags.as_view())
+        Ok(h) => h
+        Err(_) =>
+            assert row.error.eq("SyntaxError"), "a rejected pattern is a SyntaxError"
+            return
+    let receiver: Value = string_value(i, text.as_view())
+    if row.op.eq("exec") or row.op.eq("test")
+        check_exec(i, re, row, handle)
+        return
+    if row.op.eq("match") or row.op.eq("match_str")
+        set_start(i, handle, row)
+        var argv: Vec<Value> = vec_new<Value>()
+        if row.op.eq("match_str")
+            argv.push(string_value(i, pattern.as_view()))
+        else
+            argv.push(Value.from_object(handle))
+        match string_regex_match(i, re, receiver, span_from_vec(@argv))
+            Ok(value) => check_match_value(i, re, handle, value, row)
+            Err(cause) =>
+                assert row.error.eq(cause.name()), "the named fault"
+        check_last(i, re, handle, row)
+        return
+    if row.op.eq("matchAll") or row.op.eq("matchAll_str")
+        var argv: Vec<Value> = vec_new<Value>()
+        if row.op.eq("matchAll_str")
+            argv.push(string_value(i, pattern.as_view()))
+        else
+            argv.push(Value.from_object(handle))
+        set_start(i, handle, row)
+        match string_regex_match_all(i, re, receiver, span_from_vec(@argv))
+            Ok(value) => check_match_all(i, value, row)
+            Err(cause) =>
+                assert row.error.eq(cause.name()), "the named fault"
+        check_last(i, re, handle, row)
+        return
+    if row.op.eq("search") or row.op.eq("search_str")
+        var argv: Vec<Value> = vec_new<Value>()
+        if row.op.eq("search_str")
+            argv.push(string_value(i, pattern.as_view()))
+        else
+            argv.push(Value.from_object(handle))
+        set_start(i, handle, row)
+        match string_regex_search(i, re, receiver, span_from_vec(@argv))
+            Ok(value) =>
+                assert text_of(i, value).as_view().eq(expected(row).as_view()), "search index"
+            Err(cause) =>
+                assert row.error.eq(cause.name()), "the named fault"
+        check_last(i, re, handle, row)
+        return
+    if row.op.eq("split")
+        var argv: Vec<Value> = vec_new<Value>()
+        argv.push(Value.from_object(handle))
+        argv.push(split_limit_value(row.arg1))
+        let result: Result<Value, RegexpFault> = string_regex_split(
+            i, re, receiver, span_from_vec(@argv))
+        check_element_result(i, result, row)
+        check_last(i, re, handle, row)
+        return
+    if row.op.eq("replace") or row.op.eq("replaceAll")
+        var argv: Vec<Value> = vec_new<Value>()
+        argv.push(Value.from_object(handle))
+        argv.push(string_value(i, arg1.as_view()))
+        let result: Result<Value, RegexpFault> = if row.op.eq("replaceAll")
+            string_regex_replace_all(i, re, receiver, span_from_vec(@argv))
+        else
+            string_regex_replace(i, re, receiver, span_from_vec(@argv))
+        check_text_result(i, result, row)
+        check_last(i, re, handle, row)
+        return
+    if row.op.eq("replace_bang") or row.op.eq("replaceAll_bang")
+        var argv: Vec<Value> = vec_new<Value>()
+        argv.push(Value.from_object(handle))
+        argv.push(Value.from_undefined())
+        let mode: ReplaceMode = if row.op.eq("replaceAll_bang")
+            ReplaceMode.All
+        else
+            ReplaceMode.First
+        let replacer: BangReplacer = BangReplacer { }
+        match string_regex_replace_with(i, re, receiver, span_from_vec(@argv), mode, @replacer)
+            Ok(value) =>
+                assert text_of(i, value).as_view().eq(expected(row).as_view()), "replace output"
+            Err(cause) =>
+                assert row.error.eq(cause.name()), "the named fault"
+        check_last(i, re, handle, row)
+        return
+    if row.op.eq("replace_describe")
+        var argv: Vec<Value> = vec_new<Value>()
+        argv.push(Value.from_object(handle))
+        argv.push(Value.from_undefined())
+        let replacer: DescribeReplacer = DescribeReplacer { }
+        match string_regex_replace_with(i, re, receiver, span_from_vec(@argv),
+                                        ReplaceMode.First, @replacer)
+            Ok(value) =>
+                assert text_of(i, value).as_view().eq(expected(row).as_view()), "replace output"
+            Err(cause) =>
+                assert row.error.eq(cause.name()), "the named fault"
+        check_last(i, re, handle, row)
+        return
+    if row.op.eq("replaceAll_group")
+        var argv: Vec<Value> = vec_new<Value>()
+        argv.push(Value.from_object(handle))
+        argv.push(Value.from_undefined())
+        let replacer: GroupReplacer = GroupReplacer { }
+        match string_regex_replace_with(i, re, receiver, span_from_vec(@argv),
+                                        ReplaceMode.All, @replacer)
+            Ok(value) =>
+                assert text_of(i, value).as_view().eq(expected(row).as_view()), "replace output"
+            Err(cause) =>
+                assert row.error.eq(cause.name()), "the named fault"
+        check_last(i, re, handle, row)
+        return
+    assert false, "the fixture names a known operation"
+
+# The split limit: undefined unless arg1 names a number.
+fn split_limit_value(arg1: StrView) -> Value
+    if arg1.eq("-")
+        return Value.from_undefined()
+    Value.from_number(must_i64(arg1) as f64)
+
+[[test_helper]]
+fn check_ctor(i: @&Intrinsics, re: @&RegexpIntrinsics, row: Row,
+              pattern: StrView, flags: StrView)
+    var argv: Vec<Value> = vec_new<Value>()
+    argv.push(string_value(i, pattern))
+    argv.push(string_value(i, flags))
+    match regexp_call(i, re, span_from_vec(@argv))
+        Ok(handle) =>
+            let source: String = text_of(i, named_value(i, handle, "source"))
+            let text: String = text_of(i, named_value(i, handle, "flags"))
+            var out: String = string_new()
+            format_into(@&out, "{source.as_view()}/{text.as_view()}")
+            assert out.as_view().eq(expected(row).as_view()), "source and flags"
+        Err(cause) =>
+            assert row.error.eq(cause.name()), "the named constructor fault"
+
+[[test_helper]]
+fn check_exec(i: @&Intrinsics, re: @&RegexpIntrinsics, row: Row, handle: Handle)
+    set_start(i, handle, row)
+    let calls: i64 = must_i64(row.calls)
+    let text: String = unescape(row.text)
+    var results: String = string_new()
+    var at: i64 = 0
+    let sep: u8 = if row.op.eq("exec") then ';' else '/'
+    while at < calls
+        if at > 0
+            results.push(sep)
+        var argv: Vec<Value> = vec_new<Value>()
+        argv.push(string_value(i, text.as_view()))
+        if row.op.eq("exec")
+            match regexp_exec(i, re, Value.from_object(handle), span_from_vec(@argv))
+                Ok(value) =>
+                    if value.tag == ValueTag.Null
+                        results.push_str("null")
+                    else
+                        results.push_str(serialize_match_array(i, value.payload).as_view())
+                Err(cause) =>
+                    assert row.error.eq(cause.name()), "the named fault"
+                    return
+        else
+            match regexp_test(i, re, Value.from_object(handle), span_from_vec(@argv))
+                Ok(value) => results.push_str(text_of(i, value).as_view())
+                Err(cause) =>
+                    assert row.error.eq(cause.name()), "the named fault"
+                    return
+        at += 1
+    assert results.as_view().eq(expected(row).as_view()), "the exec/test sequence"
+    check_last(i, re, handle, row)
+
+[[test_helper]]
+fn check_match_value(i: @&Intrinsics, re: @&RegexpIntrinsics, handle: Handle,
+                     value: Value, row: Row)
+    if value.tag == ValueTag.Null
+        assert expected(row).as_view().eq("null"), "no match reads null"
+        return
+    if value.tag != ValueTag.Object
+        assert false, "a match is an array or null"
+        return
+    match re.record(handle)
+        Some(record) =>
+            if record.program().flags().global
+                let actual: String = serialize_string_array(i, value.payload)
+                assert actual.as_view().eq(expected(row).as_view()), "the global match"
+            else
+                let actual: String = serialize_match_array(i, value.payload)
+                assert actual.as_view().eq(expected(row).as_view()), "the match array"
+        None =>
+            assert false, "the RegExp handle is live"
+
+[[test_helper]]
+fn check_match_all(i: @&Intrinsics, value: Value, row: Row)
+    if value.tag != ValueTag.Object
+        assert false, "matchAll returns an array in ZM2"
+        return
+    var out: String = string_new()
+    let len: i64 = length_of(i, value.payload)
+    var at: i64 = 0
+    while at < len
+        if at > 0
+            out.push(';')
+        let item: Value = element(i, value.payload, at)
+        assert item.tag == ValueTag.Object, "a matchAll element is an array"
+        out.push_str(serialize_match_array(i, item.payload).as_view())
+        at += 1
+    assert out.as_view().eq(expected(row).as_view()), "the matchAll values"
+
+[[test_helper]]
+fn check_element_result(i: @&Intrinsics,
+                        result: Result<Value, RegexpFault>, row: Row)
+    match result
+        Ok(value) =>
+            assert value.tag == ValueTag.Object, "a split is an array"
+            let actual: String = serialize_elements(i, value.payload)
+            assert actual.as_view().eq(expected(row).as_view()), "the split elements"
+        Err(cause) =>
+            assert row.error.eq(cause.name()), "the named fault"
+
+[[test_helper]]
+fn check_text_result(i: @&Intrinsics,
+                     result: Result<Value, RegexpFault>, row: Row)
+    match result
+        Ok(value) =>
+            assert text_of(i, value).as_view().eq(expected(row).as_view()), "the replacement text"
+        Err(cause) =>
+            assert row.error.eq(cause.name()), "the named fault"
+
+# --- the corpus -------------------------------------------------------------
+
+[[test_helper]]
+fn check_corpus(i: @&Intrinsics, re: @&RegexpIntrinsics)
+    let text: String = match read_file(FIXTURE)
+        Ok(t) => t
+        Err(_) =>
+            assert false, "the fixture is readable"
+            string_new()
+    let lines: Vec<StrView> = split_lines(text.as_view())
+    var cases: i64 = 0
+    var error_cases: i64 = 0
+    for raw in lines
+        let line: StrView = without_newline(raw)
+        if line.len > 0 and line.get(0) != '#'
+            match parse_row(line)
+                Some(row) =>
+                    check_row(i, re, row)
+                    cases += 1
+                    if not row.error.eq("-")
+                        error_cases += 1
+                None =>
+                    assert false, "a fixture row has ten fields"
+    assert cases >= MIN_CASES, "the corpus covers the builtin layer"
+    assert error_cases >= 4, "the corpus covers the thrown types"
+
+[[test]]
+fn test_regexp_builtin_matches_the_node_corpus() -> i32
+    var intrinsics: Intrinsics = intrinsics_new(1_048_576, 4096)
+    var globals: GlobalIntrinsics = match install(@&intrinsics)
+        Ok(g) => g
+        Err(_) =>
+            assert false, "the realm installs"
+            return 1
+    check_corpus(@&intrinsics, globals.regexp_mut())
+    0
+
+# A RegExp argument copies source and flags; flags with a RegExp is a
+# TypeError; compile() recompiles in place from the engine's named error.
+[[test]]
+fn test_regexp_builtin_constructor_and_compile() -> i32
+    var intrinsics: Intrinsics = intrinsics_new(1_048_576, 4096)
+    var globals: GlobalIntrinsics = match install(@&intrinsics)
+        Ok(g) => g
+        Err(_) =>
+            assert false, "the realm installs"
+            return 1
+    var argv: Vec<Value> = vec_new<Value>()
+    argv.push(string_value(@&intrinsics, "a"))
+    argv.push(string_value(@&intrinsics, "gi"))
+    let source: Handle = match regexp_call(@&intrinsics, globals.regexp_mut(), span_from_vec(@argv))
+        Ok(h) => h
+        Err(_) =>
+            assert false, "the constructor compiles a pattern"
+            return 1
+    var copy: Vec<Value> = vec_new<Value>()
+    copy.push(Value.from_object(source))
+    let copied: Handle = match regexp_call(@&intrinsics, globals.regexp_mut(), span_from_vec(@copy))
+        Ok(h) => h
+        Err(_) =>
+            assert false, "a RegExp argument is copied"
+            return 1
+    let copied_source: Value = named_value(@&intrinsics, copied, "source")
+    assert text_of(@&intrinsics, copied_source).as_view().eq("a"), "copied source"
+    let copied_flags: Value = named_value(@&intrinsics, copied, "flags")
+    assert text_of(@&intrinsics, copied_flags).as_view().eq("gi"), "copied flags"
+    var bad: Vec<Value> = vec_new<Value>()
+    bad.push(Value.from_object(source))
+    bad.push(string_value(@&intrinsics, "g"))
+    match regexp_call(@&intrinsics, globals.regexp_mut(), span_from_vec(@bad))
+        Ok(_) =>
+            assert false, "flags with a RegExp is a TypeError"
+        Err(cause) =>
+            assert cause.name().eq("TypeError"), "flags with a RegExp is a TypeError"
+    var compile_args: Vec<Value> = vec_new<Value>()
+    compile_args.push(string_value(@&intrinsics, "(a)"))
+    compile_args.push(string_value(@&intrinsics, "g"))
+    match regexp_compile(@&intrinsics, globals.regexp_mut(),
+                         Value.from_object(copied), span_from_vec(@compile_args))
+        Ok(value) =>
+            let compiled_source: Value = named_value(@&intrinsics, value.payload, "source")
+            assert text_of(@&intrinsics, compiled_source).as_view().eq("(a)"), "recompiled source"
+            let compiled_flags: Value = named_value(@&intrinsics, value.payload, "flags")
+            assert text_of(@&intrinsics, compiled_flags).as_view().eq("g"), "recompiled flags"
+        Err(_) =>
+            assert false, "compile recompiles a valid pattern"
+    var bad_compile: Vec<Value> = vec_new<Value>()
+    bad_compile.push(string_value(@&intrinsics, "("))
+    match regexp_compile(@&intrinsics, globals.regexp_mut(),
+                         Value.from_object(copied), span_from_vec(@bad_compile))
+        Ok(_) =>
+            assert false, "compile names a syntax error"
+        Err(cause) =>
+            assert cause.name().eq("SyntaxError"), "compile names a syntax error"
+    0
+
+# A receiver that is null or undefined is a TypeError, never a crash.
+[[test]]
+fn test_regexp_builtin_wrong_this_is_typeerror() -> i32
+    var intrinsics: Intrinsics = intrinsics_new(1_048_576, 4096)
+    var globals: GlobalIntrinsics = match install(@&intrinsics)
+        Ok(g) => g
+        Err(_) =>
+            assert false, "the realm installs"
+            return 1
+    var argv: Vec<Value> = vec_new<Value>()
+    argv.push(string_value(@&intrinsics, "a"))
+    match regexp_exec(@&intrinsics, globals.regexp_mut(), Value.from_null(), span_from_vec(@argv))
+        Ok(_) =>
+            assert false, "exec of null is a TypeError"
+        Err(cause) =>
+            assert cause.name().eq("TypeError"), "exec of null is a TypeError"
+    match string_regex_match(@&intrinsics, globals.regexp_mut(),
+                             Value.from_undefined(), span_from_vec(@argv))
+        Ok(_) =>
+            assert false, "match of undefined is a TypeError"
+        Err(cause) =>
+            assert cause.name().eq("TypeError"), "match of undefined is a TypeError"
+    match string_regex_search(@&intrinsics, globals.regexp_mut(),
+                              Value.from_null(), span_from_vec(@argv))
+        Ok(_) =>
+            assert false, "search of null is a TypeError"
+        Err(cause) =>
+            assert cause.name().eq("TypeError"), "search of null is a TypeError"
+    match string_regex_split(@&intrinsics, globals.regexp_mut(),
+                             Value.from_null(), span_from_vec(@argv))
+        Ok(_) =>
+            assert false, "split of null is a TypeError"
+        Err(cause) =>
+            assert cause.name().eq("TypeError"), "split of null is a TypeError"
+    match string_regex_replace(@&intrinsics, globals.regexp_mut(),
+                               Value.from_null(), span_from_vec(@argv))
+        Ok(_) =>
+            assert false, "replace of null is a TypeError"
+        Err(cause) =>
+            assert cause.name().eq("TypeError"), "replace of null is a TypeError"
+    0
+
+# A pathological pattern ends in the named engine budget, never a hang.
+[[test]]
+fn test_regexp_builtin_budget_is_a_named_error() -> i32
+    var intrinsics: Intrinsics = intrinsics_new(1_048_576, 4096)
+    var globals: GlobalIntrinsics = match install(@&intrinsics)
+        Ok(g) => g
+        Err(_) =>
+            assert false, "the realm installs"
+            return 1
+    let re: @&RegexpIntrinsics = globals.regexp_mut()
+    let handle: Handle = match regexp_new(@&intrinsics, re, "(a+)+$", "")
+        Ok(h) => h
+        Err(_) =>
+            assert false, "the pattern compiles"
+            return 1
+    var input: String = string_new()
+    var at: i64 = 0
+    while at < 29
+        input.push('a')
+        at += 1
+    input.push('!')
+    var argv: Vec<Value> = vec_new<Value>()
+    argv.push(string_value(@&intrinsics, input.as_view()))
+    match regexp_exec(@&intrinsics, re, Value.from_object(handle), span_from_vec(@argv))
+        Ok(_) =>
+            assert false, "the step budget stops the search"
+        Err(cause) =>
+            assert cause.name().eq("step-limit"), "the step budget is a named fault"
+    0
+
+# matchAll leaves the original RegExp's lastIndex alone (it walks a clone).
+[[test]]
+fn test_regexp_builtin_match_all_does_not_touch_last_index() -> i32
+    var intrinsics: Intrinsics = intrinsics_new(1_048_576, 4096)
+    var globals: GlobalIntrinsics = match install(@&intrinsics)
+        Ok(g) => g
+        Err(_) =>
+            assert false, "the realm installs"
+            return 1
+    let re: @&RegexpIntrinsics = globals.regexp_mut()
+    let handle: Handle = match regexp_new(@&intrinsics, re, "a", "g")
+        Ok(h) => h
+        Err(_) =>
+            assert false, "the pattern compiles"
+            return 1
+    match regexp_set_last_index(@&intrinsics, handle, 2)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "lastIndex is writable"
+    var argv: Vec<Value> = vec_new<Value>()
+    argv.push(Value.from_object(handle))
+    let receiver: Value = string_value(@&intrinsics, "aaa")
+    match string_regex_match_all(@&intrinsics, re, receiver, span_from_vec(@argv))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "matchAll runs"
+    match regexp_get_last_index(@&intrinsics, handle)
+        Ok(n) =>
+            assert n == 2, "matchAll leaves lastIndex"
+        Err(_) =>
+            assert false, "lastIndex is readable"
+    0
+
+# A RegExp-heavy loop stays stable: one compiled program drives a thousand
+# searches and replacements, and the same handle keeps its state. (ZM2's
+# stores are not collected and the VM cannot run a script's RegExp methods
+# yet, so this is the reachable half of the `z8 --gc-stress` goal.)
+[[test]]
+fn test_regexp_builtin_repeated_use_is_stable() -> i32
+    var intrinsics: Intrinsics = intrinsics_new(4_194_304, 4096)
+    var globals: GlobalIntrinsics = match install(@&intrinsics)
+        Ok(g) => g
+        Err(_) =>
+            assert false, "the realm installs"
+            return 1
+    let re: @&RegexpIntrinsics = globals.regexp_mut()
+    let handle: Handle = match regexp_new(@&intrinsics, re, "(\\d+)", "")
+        Ok(h) => h
+        Err(_) =>
+            assert false, "the pattern compiles"
+            return 1
+    var round: i64 = 0
+    while round < 1_000
+        var argv: Vec<Value> = vec_new<Value>()
+        argv.push(string_value(@&intrinsics, "a12b34c56"))
+        match regexp_exec(@&intrinsics, re, Value.from_object(handle), span_from_vec(@argv))
+            Ok(value) =>
+                assert value.tag == ValueTag.Object, "each round matches"
+                let record_index: Value = named_value(@&intrinsics, value.payload, "index")
+                assert text_of(@&intrinsics, record_index).as_view().eq("1"), "the match index"
+            Err(_) =>
+                assert false, "each round matches"
+                return 1
+        match regexp_get_last_index(@&intrinsics, handle)
+            Ok(n) =>
+                assert n == 0, "a non-global exec leaves lastIndex at 0"
+            Err(_) =>
+                assert false, "lastIndex is readable"
+        round += 1
+    0
+
+# Every public helper the string methods rely on, called directly: the
+# coercion surface, the handle-to-record lookup, a copy, toString, and the
+# capture array with an unset group.
+[[test]]
+fn test_regexp_builtin_public_surface() -> i32
+    var intrinsics: Intrinsics = intrinsics_new(1_048_576, 4096)
+    var globals: GlobalIntrinsics = match install(@&intrinsics)
+        Ok(g) => g
+        Err(_) =>
+            assert false, "the realm installs"
+            return 1
+    let re: @&RegexpIntrinsics = globals.regexp_mut()
+    let symbol_fault: RegexpFault = regexp_fault(BuiltinError.SymbolToString)
+    assert symbol_fault.name().eq("TypeError"), "a Symbol is a TypeError"
+    assert regexp_fault(BuiltinError.NotAString).name().eq("realm"), "a store fault is the realm's"
+    var args: Vec<Value> = vec_new<Value>()
+    args.push(string_value(@&intrinsics, "a"))
+    let argv: [Value] = span_from_vec(@args)
+    assert arg_at(argv, 0).tag == ValueTag.String, "arg_at reads an argument"
+    assert arg_at(argv, 3).tag == ValueTag.Undefined, "arg_at past the end is undefined"
+    let hello: Value = match regexp_string_value(@&intrinsics, "hello")
+        Ok(value) => value
+        Err(_) =>
+            assert false, "a string value builds"
+            Value.from_undefined()
+    let hello_text: String = match regexp_text_of(@&intrinsics, hello)
+        Ok(text) => text
+        Err(_) =>
+            assert false, "a String converts to text"
+            string_new()
+    assert hello_text.as_view().eq("hello"), "regexp_text_of"
+    let empty_pattern: String = match regexp_pattern_text(@&intrinsics, Value.from_undefined())
+        Ok(text) => text
+        Err(_) =>
+            assert false, "an absent pattern is the empty one"
+            string_new()
+    assert empty_pattern.len() == 0, "an absent pattern is empty"
+    let hello_js: JSString = match regexp_input_js(@&intrinsics, hello)
+        Ok(js) => js
+        Err(_) =>
+            assert false, "a String becomes code units"
+            JSString.new()
+    assert hello_js.len() == 5, "the input keeps its code units"
+    let made: Value = match regexp_make_string(@&intrinsics, JSString.from_utf8("xy"))
+        Ok(value) => value
+        Err(_) =>
+            assert false, "a JSString becomes a String value"
+            Value.from_undefined()
+    assert text_of(@&intrinsics, made).as_view().eq("xy"), "regexp_make_string"
+    let units: Vec<u16> = regexp_js_units(@hello_js)
+    assert units.len == 5, "regexp_js_units reads every unit"
+    let handle: Handle = match regexp_new(@&intrinsics, re, "a", "g")
+        Ok(found) => found
+        Err(_) =>
+            assert false, "a pattern compiles"
+            return 1
+    assert re.is_regexp(Value.from_object(handle)), "a constructed object is a RegExp"
+    assert not re.is_regexp(Value.from_number(1.0)), "a number is not a RegExp"
+    match re.handle_of(Value.from_object(handle))
+        Ok(found) =>
+            assert found.index() == handle.index(), "handle_of returns the object"
+        Err(_) =>
+            assert false, "handle_of accepts a RegExp"
+    match re.handle_of(Value.from_number(1.0))
+        Ok(_) =>
+            assert false, "handle_of rejects a non-RegExp"
+        Err(cause) =>
+            assert cause.name().eq("TypeError"), "handle_of names a TypeError"
+    assert re.constructor().index() != re.prototype().index(), "constructor and prototype differ"
+    match re.record(handle)
+        Some(record) =>
+            assert record.pattern().eq("a"), "the record keeps the pattern"
+            assert record.names().len == 0, "no named groups"
+            assert record.group_index("x").is_none(), "no such name"
+            assert record.program().group_count() == 0, "no capturing groups"
+            assert flags_text(record.program().flags()).eq("g"), "flags_text"
+        None =>
+            assert false, "the handle names a record"
+    let copied: Handle = match regexp_copy(@&intrinsics, re, Value.from_object(handle))
+        Ok(found) => found
+        Err(_) =>
+            assert false, "a RegExp is copied"
+            return 1
+    let empty_args: Vec<Value> = vec_new<Value>()
+    let printed: Value = match regexp_to_string(@&intrinsics, re,
+                                                Value.from_object(copied),
+                                                span_from_vec(@empty_args))
+        Ok(value) => value
+        Err(_) =>
+            assert false, "toString prints the source and flags"
+            Value.from_undefined()
+    assert text_of(@&intrinsics, printed).as_view().eq("/a/g"), "toString is /source/flags"
+    let budget_fault: RegexpFault = search_fault(RegExpError.StepLimit)
+    assert budget_fault.name().eq("step-limit"), "search_fault names the budget"
+    let program = match compile("(a)(x)?", "")
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the engine compiles directly"
+            return 1
+    let source_js: JSString = JSString.from_utf8("xab")
+    let source_units: Vec<u16> = regexp_js_units(@source_js)
+    let maybe: Option<RegExpMatch> = match program.search_units(span_from_vec(@source_units), 0)
+        Ok(found) => found
+        Err(_) => None
+    match maybe
+        Some(m) =>
+            match re.record(handle)
+                Some(record) =>
+                    let input_value: Value = match regexp_make_string(
+                        @&intrinsics, source_js.clone())
+                        Ok(value) => value
+                        Err(_) =>
+                            assert false, "the input value builds"
+                            Value.from_undefined()
+                    match regexp_match_array(@&intrinsics, record, @source_js, input_value, @m)
+                        Ok(array) =>
+                            assert array.tag == ValueTag.Object, "the capture array builds"
+                        Err(_) =>
+                            assert false, "the capture array builds"
+                    match regexp_capture_value(@&intrinsics, @source_js, @m, 2)
+                        Ok(value) =>
+                            assert value.tag == ValueTag.Undefined, "an unset group is undefined"
+                        Err(_) =>
+                            assert false, "an unset group reads"
+                None =>
+                    assert false, "the handle names a record"
+        None =>
+            assert false, "the pattern matches xab"
+    let slice: Value = match regexp_slice_value(@&intrinsics, @hello_js, 1, 3)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "a slice of code units builds"
+            Value.from_undefined()
+    assert text_of(@&intrinsics, slice).as_view().eq("el"), "regexp_slice_value"
+    let direct: Value = match intrinsics.make_js_string(JSString.from_utf8("z"))
+        Ok(value) => value
+        Err(_) =>
+            assert false, "make_js_string builds a value"
+            Value.from_undefined()
+    assert text_of(@&intrinsics, direct).as_view().eq("z"), "make_js_string"
+    var second: Intrinsics = intrinsics_new(65_536, 64)
+    let obj_proto: Handle = match second.new_object_with(None)
+        Ok(found) => found
+        Err(_) =>
+            assert false, "a second realm starts"
+            return 1
+    let fn_proto: Handle = match second.new_function_object(Some(obj_proto))
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the second realm has a Function prototype"
+            return 1
+    match second.begin(obj_proto, fn_proto)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the second realm begins"
+    let string_proto: Handle = match second.new_object_with(Some(obj_proto))
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the second realm has a String prototype"
+            return 1
+    match install_regexp(@&second, string_proto)
+        Ok(installed) =>
+            let constructor: Handle = installed.constructor()
+            assert constructor.index() != installed.prototype().index(), "install_regexp"
+        Err(_) =>
+            assert false, "install_regexp installs on a begun realm"
+    0
