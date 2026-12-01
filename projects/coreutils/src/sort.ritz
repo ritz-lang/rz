@@ -1,0 +1,254 @@
+# sort: sort the lines of files or standard input.
+#
+# The lines of every input are gathered into one buffer, split into line
+# records, and ranked with ritzlib's stable sort. `-n` compares leading
+# decimal numbers, `-r` reverses the order, and `-u` keeps only the first
+# of each run of equal keys. The whole input is held, so inputs above the
+# named cap are refused with an error rather than sorted. `--` ends flags.
+
+import ritzlib.cmp { Ordering, cmp_i64 }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_open, fd_stdin, O_RDONLY }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.sort { sort_by }
+import ritzlib.span { Span, span_from_ptr }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import coreutils.tool {
+    EXIT_FAIL, EXIT_OK, EXIT_USAGE, ToolOutput,
+    help_output, input_paths, report_read_error, wants_help
+}
+
+const USAGE: StrView = "sort: sort lines of text\nusage: sort [-n] [-r] [-u] [FILE]...\n"
+
+# The most input this tool holds in memory before refusing to sort it.
+pub const MAX_INPUT_BYTES: i64 = 67108864
+
+# The largest numeric key; a longer run of digits saturates here.
+const NUM_MAX: i64 = 9223372036854775807
+
+# Why sort refused an input.
+pub enum SortError
+    TooLarge                   # the input would grow past MAX_INPUT_BYTES
+    Read(Errno)                # reading an input failed
+
+struct Line
+    start: i64
+    end: i64
+
+struct SortCtx
+    buf: StrView
+    numeric: bool
+    reverse: bool
+    unique: bool
+
+struct SortFlags
+    numeric: bool
+    reverse: bool
+    unique: bool
+
+# Ok when `n` bytes may be sorted, Err(TooLarge) above MAX_INPUT_BYTES.
+pub fn check_cap(n: i64) -> Result<(), SortError>
+    if n > MAX_INPUT_BYTES
+        return Err(SortError.TooLarge)
+    Ok(())
+
+fn too_large() -> ToolOutput
+    var err: String = string_new()
+    err.push_str("sort: input exceeds the 64 MiB cap\n")
+    ToolOutput { status: EXIT_FAIL, out: string_new(), err: err }
+
+# Begin a new input operand: terminate the previous operand's last line if it
+# had no newline, so one file's lines do not merge with the next file's.
+fn separate_inputs(buf: @&String)
+    if buf.len() > 0 and buf.get(buf.len() - 1) != '\n'
+        buf.push('\n')
+
+# Read `path` (or standard input) into `buf`, stopping once it would grow
+# past MAX_INPUT_BYTES; an input above the cap is never held whole.
+fn read_capped(path: StrView, buf: @&String) -> Result<(), SortError>
+    var fd: Fd = fd_stdin()
+    var from_file: bool = false
+    if path.len > 0 and not path.eq("-")
+        match fd_open(path, O_RDONLY, 0)
+            Ok(opened) =>
+                fd = opened
+                from_file = true
+            Err(e) => return Err(SortError.Read(e))
+    var result: Result<(), SortError> = Ok(())
+    var chunk: [4096]u8
+    loop
+        let n: i64 = match fd.read(@chunk)
+            Ok(got) => got
+            Err(e) =>
+                result = Err(SortError.Read(e))
+                break
+        if n <= 0
+            break
+        match check_cap(buf.len() + n)
+            Ok(_) => buf.push_bytes(span_from_ptr<u8>(@chunk[0], n))
+            Err(_) =>
+                result = Err(SortError.TooLarge)
+                break
+    if from_file
+        match fd.close()
+            Ok(_) => pass
+            Err(_) => pass
+    result
+
+# What loading one input did: read it, report a read error and go on, or
+# refuse because the input would pass the cap.
+enum LoadOutcome
+    Loaded
+    Skipped
+    TooLarge
+
+fn load_input(path: StrView, buf: @&String, err: @&String) -> LoadOutcome
+    separate_inputs(buf)
+    match read_capped(path, buf)
+        Ok(_) => LoadOutcome.Loaded
+        Err(e) =>
+            match e
+                SortError.TooLarge => LoadOutcome.TooLarge
+                SortError.Read(io) =>
+                    report_read_error(err, "sort", path, io)
+                    LoadOutcome.Skipped
+
+fn split_lines(buf: StrView) -> Vec<Line>
+    var lines: Vec<Line> = vec_new<Line>()
+    var start: i64 = 0
+    for i in 0..buf.len
+        if buf.get(i) == '\n'
+            lines.push(Line { start: start, end: i })
+            start = i + 1
+    if start < buf.len
+        lines.push(Line { start: start, end: buf.len })
+    lines
+
+# The value of the leading decimal number in `v`, as sort's `-n` reads it.
+fn numeric_key(v: StrView) -> i64
+    var i: i64 = 0
+    while i < v.len
+        let c: u8 = v.get(i)
+        if c == ' ' or c == '\t'
+            i += 1
+        else
+            break
+    var neg: bool = false
+    if i < v.len and v.get(i) == '-'
+        neg = true
+        i += 1
+    var n: i64 = 0
+    while i < v.len
+        let c: u8 = v.get(i)
+        if c >= '0' and c <= '9'
+            let d: i64 = (c - '0') as i64
+            if n > (NUM_MAX - d) / 10
+                n = NUM_MAX
+            else
+                n = n * 10 + d
+            i += 1
+        else
+            break
+    if neg
+        return -n
+    n
+
+fn invert(o: Ordering) -> Ordering
+    match o
+        Less => Greater
+        Equal => Equal
+        Greater => Less
+
+# The order by the sort key alone, before the last-resort tie-break.
+fn key_compare(ctx: @&SortCtx, a: @Line, b: @Line) -> Ordering
+    let ka: StrView = ctx.buf.slice(a.start, a.end)
+    let kb: StrView = ctx.buf.slice(b.start, b.end)
+    if ctx.numeric
+        return cmp_i64(numeric_key(ka), numeric_key(kb))
+    ka.cmp(kb)
+
+# GNU sort breaks a key tie with the whole line, except under -u, where
+# equal keys are duplicates and the existing order is kept.
+fn compare_lines(ctx: @&SortCtx, a: @Line, b: @Line) -> Ordering
+    var ord: Ordering = key_compare(ctx, a, b)
+    if not ctx.unique
+        match ord
+            Equal =>
+                let ka: StrView = ctx.buf.slice(a.start, a.end)
+                let kb: StrView = ctx.buf.slice(b.start, b.end)
+                ord = ka.cmp(kb)
+            _ => pass
+    if ctx.reverse
+        ord = invert(ord)
+    ord
+
+fn parse_flag(tok: StrView, flags: @&SortFlags) -> bool
+    if tok.len < 2
+        return false
+    for j in 1..tok.len
+        let c: u8 = tok.get(j)
+        if c == 'n'
+            flags.numeric = true
+        else if c == 'r'
+            flags.reverse = true
+        else if c == 'u'
+            flags.unique = true
+        else
+            return false
+    true
+
+fn usage() -> ToolOutput
+    var err: String = string_new()
+    err.push_str("usage: sort [-n] [-r] [-u] [FILE]...\n")
+    ToolOutput { status: EXIT_USAGE, out: string_new(), err: err }
+
+# `sort`'s output for `args` (argv, including the program name).
+pub fn sort_run(args: Span<StrView>) -> ToolOutput
+    if wants_help(args)
+        return help_output(USAGE)
+    var flags: SortFlags = SortFlags { numeric: false, reverse: false, unique: false }
+    var first: i64 = 1
+    while first < args.len
+        let tok: StrView = args[first]
+        if tok.eq("--")
+            first += 1
+            break
+        if tok.eq("-") or not tok.starts_with("-")
+            break
+        if not parse_flag(tok, @&flags)
+            return usage()
+        first += 1
+    let paths: Vec<StrView> = input_paths(args, first)
+    var buf: String = string_new()
+    var err: String = string_new()
+    var status: i32 = EXIT_OK
+    for k in 0..paths.len()
+        let path: StrView = paths.get(k)
+        match load_input(path, @&buf, @&err)
+            LoadOutcome.TooLarge => return too_large()
+            LoadOutcome.Skipped => status = EXIT_FAIL
+            LoadOutcome.Loaded => pass
+    let text: StrView = buf.as_view()
+    var lines: Vec<Line> = split_lines(text)
+    var ctx: SortCtx = SortCtx {
+        buf: text,
+        numeric: flags.numeric,
+        reverse: flags.reverse,
+        unique: flags.unique
+    }
+    sort_by<Line, SortCtx>(@&lines, @&ctx, compare_lines)
+    var out: String = string_new()
+    for i in 0..lines.len()
+        let line: Line = lines.get(i)
+        var keep: bool = true
+        if flags.unique and i > 0
+            let prev_line: Line = lines.get(i - 1)
+            match compare_lines(@&ctx, @prev_line, @line)
+                Equal => keep = false
+                _ => pass
+        if keep
+            out.push_str(text.slice(line.start, line.end))
+            out.push('\n')
+    ToolOutput { status: status, out: out, err: err }
