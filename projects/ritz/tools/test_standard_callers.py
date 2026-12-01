@@ -48,10 +48,10 @@ PROJECTS = RITZ_ROOT.parent
 
 PINS = {
     "angelo": 0,
-    # deckard: ritzlib.mapping's mmap_read x1 + munmap x2, lib/pack/reader.ritz.
-    # PackFile maps the .pack private read-only and owns the mapping; munmap is
-    # its parse-failure release and Drop (the pair of mmap_read, #5361).
-    "deckard": 3,
+    # deckard: ritzlib.mapping's mmap_read x1 + munmap x1, lib/pack/mapped.ritz.
+    # MappedFile is the one owner of the pack and index mappings; the reader
+    # and the index parse spans over it.
+    "deckard": 2,
     # cryptosec: ritzlib.mapping's munmap x1, lib/ca_store.ritz
     # ca_store_destroy: the certificate arena is an mmap_anon mapping that
     # hands out *X509Certificate slots by bump allocation; munmap(span) is

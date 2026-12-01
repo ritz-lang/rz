@@ -8,17 +8,13 @@
 # MAX_DELTA_DEPTH, through a bounded cache, and every resolved body is hashed
 # and checked against the id the index names.
 #
-# The offsets and ids a reader needs are the `.idx` table, which another card
-# owns; here they arrive as a Vec<PackEntry> sorted by id, exactly as that
-# table lists them.
+# The offsets and ids a reader needs are the `.idx` table: `pack/idx` produces
+# them as a Vec<PackEntry> sorted by id, and they arrive here in that order.
 
 import ritzlib.cmp { Ordering }
 import ritzlib.endian { endian_read_u32_be }
 import ritzlib.errno { Errno }
-import ritzlib.fd { Fd, O_RDONLY, fd_open }
-import ritzlib.fs { file_size }
 import ritzlib.gvec { Vec, vec_new, vec_with_cap }
-import ritzlib.mapping { mmap_read, munmap }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.sort { sort }
@@ -35,6 +31,8 @@ import lib.object.id { HashKind, ObjectId }
 import lib.object.object { MAX_OBJECT_BYTES, Object, ObjectKind, decode_object, hash_object }
 import lib.odb.store { ObjectBuf }
 import lib.pack.delta { DeltaError, apply }
+import lib.pack.idx { PackEntry }
+import lib.pack.mapped { MapError, MappedFile }
 
 # Tells the first bytes of a pack from anything else.
 const PACK_MAGIC_0: u8 = 'P'
@@ -76,7 +74,7 @@ const MAX_OFS_STEP: i64 = 72057594037927934
 
 # A pack file, its entries and the cache of bases resolved from it.
 pub struct PackFile
-    map: Span<u8>                # the whole file; Drop unmaps it
+    file: MappedFile             # the whole file; MappedFile unmaps it
     kind: HashKind
     count: i64                   # objects the header declares
     data_end: i64                # the first byte of the trailer
@@ -84,22 +82,45 @@ pub struct PackFile
     offsets: Vec<i64>            # every entry offset, ascending
     cache: BaseCache
 
-# One object in a pack: the id the index names it and where its entry starts.
-pub struct PackEntry
-    id: ObjectId
+# The type a pack entry's 3-bit header code names. A delta's entry header
+# carries the delta's own type; the object's type is its base chain's.
+pub enum PackObjectType
+    Commit
+    Tree
+    Blob
+    Tag
+    OfsDelta
+    RefDelta
+
+impl PackObjectType
+    # The word git prints for the type in `verify-pack` listings.
+    pub fn name(self: PackObjectType) -> StrView
+        match self
+            Commit => "commit"
+            Tree => "tree"
+            Blob => "blob"
+            Tag => "tag"
+            OfsDelta => "ofs-delta"
+            RefDelta => "ref-delta"
+
+# One entry's header: its type, the size it declares and where it starts.
+pub struct PackEntryHeader
+    kind: PackObjectType
+    size: i64
     offset: i64
 
-impl PackEntry
-    # An entry for `id` at `offset`.
-    pub fn new(id: ObjectId, offset: i64) -> PackEntry
-        PackEntry { id: id, offset: offset }
+impl PackEntryHeader
+    # The type the entry header carries.
+    pub fn kind(self: @PackEntryHeader) -> PackObjectType
+        self.kind
 
-    # The id the index names this object with.
-    pub fn id(self: @PackEntry) -> ObjectId
-        self.id
+    # The uncompressed size the header declares: the object's body for a plain
+    # entry, the delta instruction stream for a delta.
+    pub fn size(self: @PackEntryHeader) -> i64
+        self.size
 
     # Where the entry starts in the pack.
-    pub fn offset(self: @PackEntry) -> i64
+    pub fn offset(self: @PackEntryHeader) -> i64
         self.offset
 
 # Why a pack could not be read.
@@ -194,27 +215,12 @@ impl PackFile
         kind: HashKind,
         entries: Vec<PackEntry>
     ) -> Result<PackFile, PackError>
-        let size: i64 = match file_size(path)
+        let file: MappedFile = match MappedFile.open(path)
             Ok(value) => value
-            Err(e) => return Err(PackError.Io(e))
-        if size <= 0
-            return Err(PackError.Truncated)
-        var file: Fd = match fd_open(path, O_RDONLY, 0)
-            Ok(value) => value
-            Err(e) => return Err(PackError.Io(e))
-        defer file.close()
-        let map: Span<u8> = match mmap_read(@file, size)
-            Ok(value) => value
-            Err(e) => return Err(PackError.Io(e))
-        # `Span` is a copy type: on a parse failure the mapping is still ours
-        # to release here; on success the returned PackFile owns it.
-        match parse_pack(map, kind, entries)
-            Ok(pack) => Ok(pack)
-            Err(e) =>
-                match munmap(map)
-                    Ok(_) => pass
-                    Err(_) => pass
-                Err(e)
+            Err(e) => return Err(pack_error_of(e))
+        # On a parse failure `file` drops here and unmaps; on success the
+        # returned PackFile owns it.
+        parse_pack(file, kind, entries)
 
     # The number of objects the pack header declares.
     pub fn count(self: @PackFile) -> i64
@@ -248,6 +254,16 @@ impl PackFile
         let entry: PackEntry = self.entries.get(index)
         let resolved: Resolved = self.resolve(entry.offset, 0)?
         self.finish(id, resolved, buf)
+
+    # The header of the entry at `offset`: its type, its declared size and
+    # where it starts. Every byte the header reads is checked against the
+    # pack first; an unknown type is an error.
+    pub fn entry_header(self: @PackFile, offset: i64) -> Result<PackEntryHeader, PackError>
+        let header: EntryHeader = self.read_entry_header(offset)?
+        let kind: PackObjectType = match pack_type_of(header.type_code)
+            Some(value) => value
+            None => return Err(PackError.UnknownObjectType(header.type_code))
+        Ok(PackEntryHeader { kind: kind, size: header.size, offset: offset })
 
     # Decode the entry the table names, checking its body against its id.
     pub fn read_entry(
@@ -301,7 +317,7 @@ impl PackFile
         let body_end: i64 = self.entry_end(offset)?
         if body_end <= body_start
             return Err(PackError.BadObjectHeader(offset))
-        let compressed: Span<u8> = self.map.slice(body_start, body_end)
+        let compressed: Span<u8> = self.file.bytes().slice(body_start, body_end)
         let inflated: Vec<u8> = match zlib_decode(compressed, header.size)
             Ok(value) => value
             Err(why) => return Err(PackError.Inflate(offset, why))
@@ -354,7 +370,7 @@ impl PackFile
         let raw_len: i64 = self.kind.raw_len()
         if header.at > self.data_end - raw_len
             return Err(PackError.Truncated)
-        let raw: Span<u8> = self.map.slice(header.at, header.at + raw_len)
+        let raw: Span<u8> = self.file.bytes().slice(header.at, header.at + raw_len)
         let base_id: ObjectId = match ObjectId.from_raw(self.kind, raw)
             Ok(value) => value
             Err(_) => return Err(PackError.BadObjectHeader(offset))
@@ -376,7 +392,7 @@ impl PackFile
         if offset < PACK_HEADER_LEN or offset >= self.data_end
             return Err(PackError.BadObjectHeader(offset))
         var at: i64 = offset
-        var first: u8 = self.map.get(at)
+        var first: u8 = self.file.bytes().get(at)
         at += 1
         let type_code: i64 = ((first >> 4) & 7) as i64
         var size: i64 = (first & 0x0f) as i64
@@ -384,7 +400,7 @@ impl PackFile
         while (first & CONTINUATION_BIT) != 0
             if at >= self.data_end
                 return Err(PackError.Truncated)
-            first = self.map.get(at)
+            first = self.file.bytes().get(at)
             at += 1
             if shift > PACK_SIZE_MAX_SHIFT
                 return Err(PackError.BadObjectHeader(offset))
@@ -412,7 +428,7 @@ impl PackFile
         if at >= self.data_end
             return Err(PackError.Truncated)
         var cursor: i64 = at
-        var byte: u8 = self.map.get(cursor)
+        var byte: u8 = self.file.bytes().get(cursor)
         cursor += 1
         var distance: i64 = (byte & VARINT_CHUNK_MASK) as i64
         while (byte & CONTINUATION_BIT) != 0
@@ -420,7 +436,7 @@ impl PackFile
                 return Err(PackError.Truncated)
             if distance > MAX_OFS_STEP
                 return Err(PackError.BadObjectHeader(offset))
-            byte = self.map.get(cursor)
+            byte = self.file.bytes().get(cursor)
             cursor += 1
             distance = ((distance + 1) << VARINT_SHIFT_STEP) | ((byte & VARINT_CHUNK_MASK) as i64)
         Ok((distance, cursor))
@@ -453,7 +469,7 @@ impl PackFile
         while lo < hi
             let mid: i64 = lo + (hi - lo) / 2
             let entry: PackEntry = self.entries.get(mid)
-            let order: Ordering = compare_ids(entry.id, id)
+            let order: Ordering = entry.id.compare(id)
             if order.is_eq()
                 return Some(mid)
             if order.is_lt()
@@ -461,6 +477,17 @@ impl PackFile
             else
                 hi = mid
         None
+
+# The type a header's 3-bit code names, or None for a code git reserves.
+fn pack_type_of(code: i64) -> Option<PackObjectType>
+    match code
+        1 => Some(PackObjectType.Commit)
+        2 => Some(PackObjectType.Tree)
+        3 => Some(PackObjectType.Blob)
+        4 => Some(PackObjectType.Tag)
+        6 => Some(PackObjectType.OfsDelta)
+        7 => Some(PackObjectType.RefDelta)
+        _ => None
 
 # One entry header: its 3-bit type, its declared uncompressed size and the
 # offset its delta fields or zlib body begin at.
@@ -513,9 +540,20 @@ impl BaseCache
         self.bytes.push_span(body)
         self.bases.push(CachedBase { offset: offset, kind: kind, start: start, len: body.len })
 
-# Parse the mapped pack: header, trailer hash, index table. On Err the caller
-# still owns the mapping.
-fn parse_pack(map: Span<u8>, kind: HashKind, entries: Vec<PackEntry>) -> Result<PackFile, PackError>
+# A mapping failure as the pack reader's error.
+fn pack_error_of(e: MapError) -> PackError
+    match e
+        MapError.Io(err) => PackError.Io(err)
+        MapError.Empty => PackError.Truncated
+
+# Parse the mapped pack: header, trailer hash, index table. On Err the
+# mapping is released here.
+fn parse_pack(
+    file: MappedFile,
+    kind: HashKind,
+    entries: Vec<PackEntry>
+) -> Result<PackFile, PackError>
+    let map: [u8] = file.bytes()
     let hash_len: i64 = kind.raw_len()
     if map.len < PACK_HEADER_LEN + hash_len
         return Err(PackError.Truncated)
@@ -541,7 +579,7 @@ fn parse_pack(map: Span<u8>, kind: HashKind, entries: Vec<PackEntry>) -> Result<
         let entry: PackEntry = entries.get(i)
         match previous
             Some(before) =>
-                if not compare_ids(before, entry.id).is_lt()
+                if not before.compare(entry.id).is_lt()
                     return Err(PackError.IndexOrder)
             None => pass
         previous = Some(entry.id)
@@ -553,7 +591,7 @@ fn parse_pack(map: Span<u8>, kind: HashKind, entries: Vec<PackEntry>) -> Result<
         if offsets.get(i - 1) >= offsets.get(i)
             return Err(PackError.IndexOrder)
     Ok(PackFile {
-        map: map,
+        file: file,
         kind: kind,
         count: count,
         data_end: data_end,
@@ -590,39 +628,3 @@ fn bytes_equal(a: [u8], b: [u8]) -> bool
         if a.get(i) != b.get(i)
             return false
     true
-
-# Ids in the index's order: the raw hash bytes, lexicographically. An id of
-# another hash kind never meets one of this pack's.
-fn compare_ids(a: ObjectId, b: ObjectId) -> Ordering
-    match a
-        Sha1(x) =>
-            match b
-                Sha1(y) => compare_bytes(@x, @y)
-                Sha256(_) => Ordering.Less
-        Sha256(x) =>
-            match b
-                Sha1(_) => Ordering.Greater
-                Sha256(y) => compare_bytes(@x, @y)
-
-fn compare_bytes(a: [u8], b: [u8]) -> Ordering
-    let common: i64 = if a.len < b.len then a.len else b.len
-    for i in 0..common
-        let left: u8 = a.get(i)
-        let right: u8 = b.get(i)
-        if left < right
-            return Ordering.Less
-        if left > right
-            return Ordering.Greater
-    if a.len < b.len
-        return Ordering.Less
-    if a.len > b.len
-        return Ordering.Greater
-    Ordering.Equal
-
-# Release the mapping. A mapping made by mmap_read always unmaps whole and
-# aligned, so a failure here has nothing left to do.
-impl Drop for PackFile
-    fn drop(self: @&PackFile)
-        match munmap(self.map)
-            Ok(_) => pass
-            Err(_) => pass

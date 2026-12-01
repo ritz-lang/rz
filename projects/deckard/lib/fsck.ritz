@@ -14,7 +14,7 @@
 
 import cryptosec.sha1 { sha1_plain }
 import cryptosec.sha256 { Sha256 }
-import ritzlib.endian { endian_read_u32_be, endian_read_u64_be }
+import ritzlib.endian { endian_read_u32_be }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -32,6 +32,7 @@ import lib.object.commit { parse_commit }
 import lib.object.tag { parse_tag }
 import lib.odb.loose { LooseStore }
 import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
+import lib.pack.idx { IndexError, PackEntry, PackIndex }
 
 const OBJECTS_DIR: StrView = "objects"
 const PACK_DIR: StrView = "pack"
@@ -39,15 +40,8 @@ const IDX_SUFFIX: StrView = ".idx"
 const PACK_SUFFIX: StrView = ".pack"
 const HEX_FANOUT: i64 = 2
 const PACK_HEADER_BYTES: i64 = 12
-const FANOUT_BYTES: i64 = 256 * 4
-const IDX_MAGIC_0: u8 = 0xff
-const IDX_MAGIC_1: u8 = 0x74
-const IDX_MAGIC_2: u8 = 0x4f
-const IDX_MAGIC_3: u8 = 0x63
 const PACK_VERSION_MIN: u32 = 2
 const PACK_VERSION_MAX: u32 = 3
-const HIGH_BIT: u32 = 0x80000000
-const LOW_31_MASK: u32 = 0x7fffffff
 
 # Exit-status bits, matching the categories git's fsck reports: a parse or
 # hash error, a missing object, a pack that fails its index's CRC.
@@ -291,20 +285,6 @@ struct LooseRecord
     id: ObjectId
     kind: ObjectKind
 
-# One object's place in a pack index.
-struct PackEntry
-    offset: i64
-    crc: u32
-    id: ObjectId
-
-# An index v2, parsed into parallel tables. `offsets` is resolved: a 64-bit
-# offset is already the full value, not its table index.
-struct PackIndex
-    count: i64
-    ids: Vec<ObjectId>
-    crcs: Vec<u32>
-    offsets: Vec<i64>
-
 # True when every byte of `a` and `b` is equal.
 fn bytes_equal(a: [u8], b: [u8]) -> bool
     if a.len != b.len
@@ -441,88 +421,32 @@ fn scan_loose(store: @LooseStore, git_dir: StrView,
                     inspect_loose(store, id, @&buf, report, records)
                 None => pass
 
-# Read the index v2 in `data`, or None when it is truncated or inconsistent.
-fn parse_pack_index(data: [u8], kind: HashKind) -> Option<PackIndex>
-    let raw: i64 = kind.raw_len()
-    let ids_at: i64 = 8 + FANOUT_BYTES
-    if data.len < ids_at + raw * 2
-        return None
-    if not (data[0] == IDX_MAGIC_0 and data[1] == IDX_MAGIC_1 and
-            data[2] == IDX_MAGIC_2 and data[3] == IDX_MAGIC_3)
-        return None
-    if endian_read_u32_be(data, 4) != 2
-        return None
-
-    var previous: i64 = 0
-    for i in 0..256
-        let value: i64 = endian_read_u32_be(data, 8 + i * 4) as i64
-        if value < previous
-            return None
-        previous = value
-    let count: i64 = previous
-    if count > (data.len - ids_at) / raw
-        return None
-
-    let crcs_at: i64 = ids_at + count * raw
-    let offsets_at: i64 = crcs_at + count * 4
-    let trailer_at: i64 = data.len - raw * 2
-    if offsets_at + count * 4 > trailer_at
-        return None
-
-    var ids: Vec<ObjectId> = vec_new<ObjectId>()
-    for i in 0..count
-        let at: i64 = ids_at + i * raw
-        let id: ObjectId = match ObjectId.from_raw(kind, data.slice(at, at + raw))
-            Ok(value) => value
-            Err(_) => return None
-        ids.push(id)
-
-    var crcs: Vec<u32> = vec_new<u32>()
-    for i in 0..count
-        crcs.push(endian_read_u32_be(data, crcs_at + i * 4))
-
-    var offsets: Vec<i64> = vec_new<i64>()
-    let wide_at: i64 = offsets_at + count * 4
-    for i in 0..count
-        let value: u32 = endian_read_u32_be(data, offsets_at + i * 4)
-        if (value & HIGH_BIT) != 0
-            let entry: i64 = (value & LOW_31_MASK) as i64
-            let at: i64 = wide_at + entry * 8
-            if at + 8 > trailer_at
-                return None
-            offsets.push(endian_read_u64_be(data, at) as i64)
-        else
-            offsets.push(value as i64)
-
-    Some(PackIndex { count: count, ids: ids, crcs: crcs, offsets: offsets })
 
 # Compare every object's stored CRC-32 with its bytes in the pack.
 fn check_pack_crcs(pack: [u8], body_len: i64, index: @PackIndex, ordinal: i64,
                    report: @&FsckReport)
-    var entries: Vec<PackEntry> = vec_new<PackEntry>()
-    for i in 0..index.count
-        entries.push(PackEntry {
-            offset: index.offsets.get(i),
-            crc: index.crcs.get(i),
-            id: index.ids.get(i),
-        })
+    var entries: Vec<PackEntry> = index.entries()
     sort_entries(@&entries)
 
     for i in 0..entries.len
         let entry: PackEntry = entries.get(i)
         var end: i64 = body_len
         if i + 1 < entries.len
-            end = entries.get(i + 1).offset
-        if entry.offset < PACK_HEADER_BYTES or end > body_len or end < entry.offset
+            end = entries.get(i + 1).offset()
+        if entry.offset() < PACK_HEADER_BYTES or end > body_len or end < entry.offset()
             report.add(Finding.CorruptPack(ordinal, PackProblem.IndexMalformed))
             return
-        let span: [u8] = pack.slice(entry.offset, end)
+        let span: [u8] = pack.slice(entry.offset(), end)
         # squeeze's CRC-32 is the one this package already depends on; ritzlib
         # exports the same name, and a build cannot carry both. `span.ptr` and
         # `span.len` are the slice's own bounds, so the read stays in the pack.
         let actual: u32 = crc32(span.ptr, span.len)
-        if actual != entry.crc
-            report.add(Finding.BadPackCrc(ordinal, entry.id))
+        match index.crc_of(entry.id())
+            Some(wanted) =>
+                if actual != wanted
+                    report.add(Finding.BadPackCrc(ordinal, entry.id()))
+            None =>
+                report.add(Finding.CorruptPack(ordinal, PackProblem.IndexMalformed))
 
 # Order pack entries by file offset for CRC spans; insertion sort keeps the
 # helper local and the entry set small.
@@ -530,7 +454,7 @@ fn sort_entries(entries: @&Vec<PackEntry>)
     for i in 1..entries.len
         let value: PackEntry = entries.get(i)
         var j: i64 = i - 1
-        while j >= 0 and entries.get(j).offset > value.offset
+        while j >= 0 and entries.get(j).offset() > value.offset()
             entries.set(j + 1, entries.get(j))
             j = j - 1
         entries.set(j + 1, value)
@@ -554,15 +478,8 @@ fn check_pack(ordinal: i64, index_path: StrView, kind: HashKind,
         Err(_) =>
             report.add(Finding.CorruptPack(ordinal, PackProblem.Unreadable))
             return
-    let index_text: String = match read_file(index_path)
-        Ok(value) => value
-        Err(_) =>
-            report.add(Finding.CorruptPack(ordinal, PackProblem.Unreadable))
-            return
-
     let pack: [u8] = pack_text.as_view().as_bytes()
-    let index_bytes: [u8] = index_text.as_view().as_bytes()
-    if pack.len < PACK_HEADER_BYTES + raw or index_bytes.len < raw * 2
+    if pack.len < PACK_HEADER_BYTES + raw
         report.add(Finding.CorruptPack(ordinal, PackProblem.Header))
         return
     if not (pack[0] == 80 and pack[1] == 65 and pack[2] == 67 and pack[3] == 75)
@@ -578,21 +495,29 @@ fn check_pack(ordinal: i64, index_path: StrView, kind: HashKind,
     if not digest_matches(kind, pack.slice(0, body_len), pack.slice(body_len, pack.len))
         report.add(Finding.CorruptPack(ordinal, PackProblem.PackChecksum))
 
-    let index: PackIndex = match parse_pack_index(index_bytes, kind)
-        Some(value) => value
-        None =>
-            report.add(Finding.CorruptPack(ordinal, PackProblem.IndexMalformed))
+    # Parse the tables even when the trailing hash is wrong: git fsck names
+    # both that hash and each entry's CRC, so the check is worth completing.
+    let index: PackIndex = match PackIndex.open_unverified(index_path, kind)
+        Ok(parsed) =>
+            if not parsed.checksum_ok()
+                report.add(Finding.CorruptPack(ordinal, PackProblem.IndexChecksum))
+            parsed
+        Err(e) =>
+            match e
+                IndexError.Io(_) =>
+                    report.add(Finding.CorruptPack(ordinal, PackProblem.Unreadable))
+                _ =>
+                    report.add(Finding.CorruptPack(ordinal, PackProblem.IndexMalformed))
             return
-    for i in 0..index.count
-        packed.push(index.ids.get(i))
-    if index.count != pack_count
+    # The index names the pack it was written for; a stale pair is corrupt.
+    if not bytes_equal(index.pack_checksum(), pack.slice(body_len, pack.len))
+        report.add(Finding.CorruptPack(ordinal, PackProblem.IndexChecksum))
+    let entries: Vec<PackEntry> = index.entries()
+    for i in 0..entries.len
+        packed.push(entries.get(i).id())
+    if index.count() != pack_count
         report.add(Finding.CorruptPack(ordinal, PackProblem.CountMismatch))
         return
-
-    let index_body: i64 = index_bytes.len - raw
-    if not digest_matches(kind, index_bytes.slice(0, index_body),
-                          index_bytes.slice(index_body, index_bytes.len))
-        report.add(Finding.CorruptPack(ordinal, PackProblem.IndexChecksum))
 
     check_pack_crcs(pack, body_len, @index, ordinal, report)
 
