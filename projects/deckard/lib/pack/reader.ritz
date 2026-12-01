@@ -8,9 +8,8 @@
 # MAX_DELTA_DEPTH, through a bounded cache, and every resolved body is hashed
 # and checked against the id the index names.
 #
-# The offsets and ids a reader needs are the `.idx` table, which another card
-# owns; here they arrive as a Vec<PackEntry> sorted by id, exactly as that
-# table lists them.
+# The offsets and ids a reader needs are the `.idx` table: `pack/idx` produces
+# them as a Vec<PackEntry> sorted by id, and they arrive here in that order.
 
 import ritzlib.cmp { Ordering }
 import ritzlib.endian { endian_read_u32_be }
@@ -35,6 +34,7 @@ import lib.object.id { HashKind, ObjectId }
 import lib.object.object { MAX_OBJECT_BYTES, Object, ObjectKind, decode_object, hash_object }
 import lib.odb.store { ObjectBuf }
 import lib.pack.delta { DeltaError, apply }
+import lib.pack.idx { PackEntry, compare_ids }
 
 # Tells the first bytes of a pack from anything else.
 const PACK_MAGIC_0: u8 = 'P'
@@ -84,22 +84,45 @@ pub struct PackFile
     offsets: Vec<i64>            # every entry offset, ascending
     cache: BaseCache
 
-# One object in a pack: the id the index names it and where its entry starts.
-pub struct PackEntry
-    id: ObjectId
+# The type a pack entry's 3-bit header code names. A delta's entry header
+# carries the delta's own type; the object's type is its base chain's.
+pub enum PackObjectType
+    Commit
+    Tree
+    Blob
+    Tag
+    OfsDelta
+    RefDelta
+
+impl PackObjectType
+    # The word git prints for the type in `verify-pack` listings.
+    pub fn name(self: PackObjectType) -> StrView
+        match self
+            Commit => "commit"
+            Tree => "tree"
+            Blob => "blob"
+            Tag => "tag"
+            OfsDelta => "ofs-delta"
+            RefDelta => "ref-delta"
+
+# One entry's header: its type, the size it declares and where it starts.
+pub struct PackEntryHeader
+    kind: PackObjectType
+    size: i64
     offset: i64
 
-impl PackEntry
-    # An entry for `id` at `offset`.
-    pub fn new(id: ObjectId, offset: i64) -> PackEntry
-        PackEntry { id: id, offset: offset }
+impl PackEntryHeader
+    # The type the entry header carries.
+    pub fn kind(self: @PackEntryHeader) -> PackObjectType
+        self.kind
 
-    # The id the index names this object with.
-    pub fn id(self: @PackEntry) -> ObjectId
-        self.id
+    # The uncompressed size the header declares: the object's body for a plain
+    # entry, the delta instruction stream for a delta.
+    pub fn size(self: @PackEntryHeader) -> i64
+        self.size
 
     # Where the entry starts in the pack.
-    pub fn offset(self: @PackEntry) -> i64
+    pub fn offset(self: @PackEntryHeader) -> i64
         self.offset
 
 # Why a pack could not be read.
@@ -248,6 +271,16 @@ impl PackFile
         let entry: PackEntry = self.entries.get(index)
         let resolved: Resolved = self.resolve(entry.offset, 0)?
         self.finish(id, resolved, buf)
+
+    # The header of the entry at `offset`: its type, its declared size and
+    # where it starts. Every byte the header reads is checked against the
+    # pack first; an unknown type is an error.
+    pub fn entry_header(self: @PackFile, offset: i64) -> Result<PackEntryHeader, PackError>
+        let header: EntryHeader = self.read_entry_header(offset)?
+        let kind: PackObjectType = match pack_type_of(header.type_code)
+            Some(value) => value
+            None => return Err(PackError.UnknownObjectType(header.type_code))
+        Ok(PackEntryHeader { kind: kind, size: header.size, offset: offset })
 
     # Decode the entry the table names, checking its body against its id.
     pub fn read_entry(
@@ -462,6 +495,17 @@ impl PackFile
                 hi = mid
         None
 
+# The type a header's 3-bit code names, or None for a code git reserves.
+fn pack_type_of(code: i64) -> Option<PackObjectType>
+    match code
+        1 => Some(PackObjectType.Commit)
+        2 => Some(PackObjectType.Tree)
+        3 => Some(PackObjectType.Blob)
+        4 => Some(PackObjectType.Tag)
+        6 => Some(PackObjectType.OfsDelta)
+        7 => Some(PackObjectType.RefDelta)
+        _ => None
+
 # One entry header: its 3-bit type, its declared uncompressed size and the
 # offset its delta fields or zlib body begin at.
 struct EntryHeader
@@ -590,34 +634,6 @@ fn bytes_equal(a: [u8], b: [u8]) -> bool
         if a.get(i) != b.get(i)
             return false
     true
-
-# Ids in the index's order: the raw hash bytes, lexicographically. An id of
-# another hash kind never meets one of this pack's.
-fn compare_ids(a: ObjectId, b: ObjectId) -> Ordering
-    match a
-        Sha1(x) =>
-            match b
-                Sha1(y) => compare_bytes(@x, @y)
-                Sha256(_) => Ordering.Less
-        Sha256(x) =>
-            match b
-                Sha1(_) => Ordering.Greater
-                Sha256(y) => compare_bytes(@x, @y)
-
-fn compare_bytes(a: [u8], b: [u8]) -> Ordering
-    let common: i64 = if a.len < b.len then a.len else b.len
-    for i in 0..common
-        let left: u8 = a.get(i)
-        let right: u8 = b.get(i)
-        if left < right
-            return Ordering.Less
-        if left > right
-            return Ordering.Greater
-    if a.len < b.len
-        return Ordering.Less
-    if a.len > b.len
-        return Ordering.Greater
-    Ordering.Equal
 
 # Release the mapping. A mapping made by mmap_read always unmaps whole and
 # aligned, so a failure here has nothing left to do.

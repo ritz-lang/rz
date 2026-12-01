@@ -1,0 +1,537 @@
+# pack/idx: git's `.idx` v2 — the fanout, id, CRC and offset tables of a pack.
+#
+# The index names every object a `.pack` holds by id and offset and carries the
+# pack's trailer hash, so a reader can pair the two files. It is untrusted
+# input: every table is bounded by the file before it is read, the fanout must
+# be monotonic and end at the object count, the id list strictly ascending,
+# the 64-bit offset table exactly as long as the flagged entries need, and the
+# trailing hash must cover every byte before it.
+#
+# Lookup is a binary search bounded by the fanout. A unique abbreviated id
+# resolves to its object id; an ambiguous one is an error carrying the
+# candidates, so a command can print them.
+
+import cryptosec.sha1 { sha1 }
+import cryptosec.sha256 { Sha256 }
+import ritzlib.cmp { Ordering }
+import ritzlib.endian { endian_read_u32_be, endian_read_u64_be }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, O_RDONLY, fd_open }
+import ritzlib.fs { file_size }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.mapping { mmap_read, munmap }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.object.id { HashKind, ObjectId }
+
+# The four signature bytes git writes before an index v2 header: `\xfftOc`.
+const IDX_MAGIC_0: u8 = 0xff
+const IDX_MAGIC_1: u8 = 0x74
+const IDX_MAGIC_2: u8 = 0x4f
+const IDX_MAGIC_3: u8 = 0x63
+const IDX_VERSION: i64 = 2
+
+# The header is the signature and the version; the fanout follows it.
+const HEADER_LEN: i64 = 8
+const FANOUT_ENTRIES: i64 = 256
+const FANOUT_BYTES: i64 = FANOUT_ENTRIES * 4
+
+# One table word each: a 4-byte CRC and a 4-byte offset, or an 8-byte offset
+# when the offset's high bit says the 4-byte value is a table index.
+const CRC_BYTES: i64 = 4
+const OFFSET_BYTES: i64 = 4
+const WIDE_OFFSET_BYTES: i64 = 8
+const HIGH_BIT: u32 = 0x80000000
+const LOW_31_MASK: u32 = 0x7fffffff
+const I64_MAX_U64: u64 = 9223372036854775807
+
+# The count is a request for memory, so it is capped like a pack header's.
+pub const MAX_INDEX_OBJECTS: i64 = 268435456
+
+# An ambiguous prefix lists at most this many ids; the error carries the full
+# match count separately.
+pub const MAX_PREFIX_CANDIDATES: i64 = 16
+
+# One object in a pack: the id the index names it and where its entry starts.
+# Sorted by id wherever the index hands them out.
+pub struct PackEntry
+    id: ObjectId
+    offset: i64
+
+impl PackEntry
+    # An entry for `id` at `offset`.
+    pub fn new(id: ObjectId, offset: i64) -> PackEntry
+        PackEntry { id: id, offset: offset }
+
+    # The id the index names this object with.
+    pub fn id(self: @PackEntry) -> ObjectId
+        self.id
+
+    # Where the entry starts in the pack.
+    pub fn offset(self: @PackEntry) -> i64
+        self.offset
+
+# Why an index could not be read.
+pub enum IndexError
+    Io(Errno)                       # the file could not be opened or mapped
+    BadMagic                        # the first four bytes are not `\xfftOc`
+    UnsupportedVersion(i64)         # the version field
+    Truncated                       # a table or the trailer does not fit the file
+    TooManyObjects(i64)             # the fanout's last entry, past the cap
+    BadFanout(i64)                  # the fanout entry that disagrees with the ids
+    BadOrder(i64)                   # the first id out of ascending order
+    BadOffset(i64)                  # the entry whose offset does not decode
+    BadChecksum                     # the trailing hash does not cover the file
+
+impl IndexError
+    # One sentence naming what was wrong, for a command's fatal message.
+    pub fn describe(self: IndexError) -> String
+        var out: String = string_new()
+        match self
+            Io(e) =>
+                let text: StrView = e.message()
+                format_into(@&out, "{text}")
+            BadMagic => format_into(@&out, "the index does not start with the v2 signature")
+            UnsupportedVersion(version) =>
+                format_into(@&out, "index version {version} is not supported")
+            Truncated => format_into(@&out, "the index ends inside a table")
+            TooManyObjects(count) =>
+                format_into(@&out, "the index declares {count} objects")
+            BadFanout(entry) =>
+                format_into(@&out, "the fanout entry {entry} does not match the object ids")
+            BadOrder(entry) =>
+                format_into(@&out, "object id {entry} is not after the one before it")
+            BadOffset(entry) =>
+                format_into(@&out, "the offset for entry {entry} does not decode")
+            BadChecksum => format_into(@&out, "the index checksum does not match its contents")
+        out
+
+# Why an abbreviated id did not resolve to exactly one object.
+pub enum PrefixError
+    Empty                           # no hex digits
+    TooLong(i64, i64)               # given, the hash's hex length
+    BadDigit(u8)                    # the first byte that is not a hex digit
+    Ambiguous(Vec<ObjectId>, i64)   # the first candidates, how many matched
+
+impl PrefixError
+    # One sentence naming what was wrong, for a command's fatal message.
+    pub fn describe(self: PrefixError) -> String
+        var out: String = string_new()
+        match self
+            Empty => format_into(@&out, "the object id prefix is empty")
+            TooLong(given, most) =>
+                format_into(@&out, "a prefix is 1 to {most} hex digits, not {given}")
+            BadDigit(c) => format_into(@&out, "`{c}` is not a hex digit")
+            Ambiguous(candidates, total) =>
+                format_into(@&out, "{total} objects match the prefix:")
+                for id in candidates
+                    let hex: String = id.to_hex()
+                    format_into(@&out, " {hex.as_view()}")
+        out
+
+# A mapped `.idx` v2 file; Drop unmaps it.
+pub struct PackIndex
+    map: Span<u8>               # the whole file
+    kind: HashKind
+    count: i64                  # objects the fanout names
+    ids_at: i64                 # first raw id
+    crcs_at: i64                # first CRC-32
+    offsets_at: i64             # first 4-byte offset
+    wide_at: i64                # first 8-byte offset, when there are any
+    wide_count: i64             # entries in the 8-byte table
+    trailer_at: i64             # the stored pack checksum; the index hash follows it
+
+impl PackIndex
+    # Map and check the index at `path`. The fanout, the id order, the offset
+    # table and the trailing hash are all verified before the index is
+    # returned; `kind` says how wide an id and the trailer are.
+    pub fn open(path: StrView, kind: HashKind) -> Result<PackIndex, IndexError>
+        let index: PackIndex = map_and_parse(path, kind)?
+        if index_checksum_ok(index.map, index.kind)
+            return Ok(index)
+        Err(IndexError.BadChecksum)
+
+    # Map and check the tables, but report a bad trailing hash instead of
+    # rejecting the file. `git fsck` names both the bad hash and each entry's
+    # mismatched CRC, so a checker uses this; a reader uses `open`.
+    pub fn open_unverified(path: StrView, kind: HashKind) -> Result<(PackIndex, bool), IndexError>
+        let index: PackIndex = map_and_parse(path, kind)?
+        let ok: bool = index_checksum_ok(index.map, index.kind)
+        Ok((index, ok))
+
+    # The number of objects the index names.
+    pub fn count(self: @PackIndex) -> i64
+        self.count
+
+    # The hash kind the ids and the trailers use.
+    pub fn hash_kind(self: @PackIndex) -> HashKind
+        self.kind
+
+    # Every entry, sorted by id as the index lists them.
+    pub fn entries(self: @PackIndex) -> Vec<PackEntry>
+        var out: Vec<PackEntry> = vec_with_cap<PackEntry>(self.count)
+        for i in 0..self.count
+            out.push(PackEntry.new(self.id_at(i), self.offset_at(i)))
+        out
+
+    # The entry `id` names, or None when the index does not hold it.
+    pub fn find(self: @PackIndex, id: ObjectId) -> Option<PackEntry>
+        match self.find_index(id)
+            Some(i) => Some(PackEntry.new(id, self.offset_at(i)))
+            None => None
+
+    # True when the index names `id`.
+    pub fn contains(self: @PackIndex, id: ObjectId) -> bool
+        match self.find_index(id)
+            Some(_) => true
+            None => false
+
+    # The CRC-32 the index records for `id`, or None when it does not hold it.
+    pub fn crc_of(self: @PackIndex, id: ObjectId) -> Option<u32>
+        match self.find_index(id)
+            Some(i) => Some(endian_read_u32_be(self.map, self.crcs_at + i * CRC_BYTES))
+            None => None
+
+    # The pack trailer hash the index was written against, as a view that
+    # lives while the index does.
+    pub fn pack_checksum(self: @PackIndex) -> [u8]
+        let raw: i64 = self.kind.raw_len()
+        self.map.slice(self.trailer_at, self.trailer_at + raw)
+
+    # The one id `prefix` abbreviates. None when nothing matches; an empty or
+    # non-hex prefix and a prefix that matches several objects are errors.
+    pub fn resolve_prefix(
+        self: @PackIndex,
+        prefix: StrView
+    ) -> Result<Option<ObjectId>, PrefixError>
+        let raw_len: i64 = self.kind.raw_len()
+        let hex_len: i64 = raw_len * 2
+        if prefix.len == 0
+            return Err(PrefixError.Empty)
+        if prefix.len > hex_len
+            return Err(PrefixError.TooLong(prefix.len, hex_len))
+        var target: [32]u8 = [0; 32]
+        for i in 0..prefix.len
+            let c: u8 = prefix.get(i)
+            let digit: u8 = match hex_digit(c)
+                Some(value) => value
+                None => return Err(PrefixError.BadDigit(c))
+            if (i & 1) == 0
+                target[i / 2] = target[i / 2] | (digit << 4)
+            else
+                target[i / 2] = target[i / 2] | digit
+        let all: Span<u8> = @target
+        let wanted: [u8] = all.slice(0, raw_len)
+        var at: i64 = self.lower_bound(wanted)
+        var total: i64 = 0
+        var first: Option<ObjectId> = None
+        var listed: Vec<ObjectId> = vec_with_cap<ObjectId>(MAX_PREFIX_CANDIDATES)
+        while at < self.count
+            let raw: [u8] = self.raw_at(at)
+            if not raw_matches(raw, wanted, prefix.len)
+                break
+            let id: ObjectId = self.id_at(at)
+            if total == 0
+                first = Some(id)
+            if total < MAX_PREFIX_CANDIDATES
+                listed.push(id)
+            total += 1
+            at += 1
+        if total == 0
+            return Ok(None)
+        if total == 1
+            match first
+                Some(id) => return Ok(Some(id))
+                None => return Ok(None)
+        Err(PrefixError.Ambiguous(listed, total))
+
+    # The raw bytes of the id at `i`; `i` must be below count.
+    fn raw_at(self: @PackIndex, i: i64) -> [u8]
+        let raw_len: i64 = self.kind.raw_len()
+        let at: i64 = self.ids_at + i * raw_len
+        self.map.slice(at, at + raw_len)
+
+    # The id at `i`, copied out of the mapping.
+    fn id_at(self: @PackIndex, i: i64) -> ObjectId
+        read_id(self.raw_at(i), self.kind)
+
+    # The pack offset at `i`; `i` must be below count.
+    fn offset_at(self: @PackIndex, i: i64) -> i64
+        let value: u32 = endian_read_u32_be(self.map, self.offsets_at + i * OFFSET_BYTES)
+        if (value & HIGH_BIT) == 0
+            return value as i64
+        let slot: i64 = (value & LOW_31_MASK) as i64
+        endian_read_u64_be(self.map, self.wide_at + slot * WIDE_OFFSET_BYTES) as i64
+
+    # The table position of `id`, by binary search in the id order. The fanout
+    # bounds the search to the ids that share its first byte.
+    fn find_index(self: @PackIndex, id: ObjectId) -> Option<i64>
+        if id.kind() != self.kind
+            return None
+        let first: i64 = id_first_byte(id)
+        var lo: i64 = 0
+        if first > 0
+            lo = fanout_at(self.map, first - 1)
+        var hi: i64 = fanout_at(self.map, first)
+        while lo < hi
+            let mid: i64 = lo + (hi - lo) / 2
+            let order: Ordering = compare_ids(self.id_at(mid), id)
+            if order.is_eq()
+                return Some(mid)
+            if order.is_lt()
+                lo = mid + 1
+            else
+                hi = mid
+        None
+
+    # The first table position whose id is not less than `wanted`.
+    fn lower_bound(self: @PackIndex, wanted: [u8]) -> i64
+        var lo: i64 = 0
+        var hi: i64 = self.count
+        while lo < hi
+            let mid: i64 = lo + (hi - lo) / 2
+            let raw: [u8] = self.raw_at(mid)
+            if raw_less(raw, wanted)
+                lo = mid + 1
+            else
+                hi = mid
+        lo
+
+# Map `path` and parse it. On Err the mapping is released here; on Ok the
+# returned PackIndex owns it.
+fn map_and_parse(path: StrView, kind: HashKind) -> Result<PackIndex, IndexError>
+    let size: i64 = match file_size(path)
+        Ok(value) => value
+        Err(e) => return Err(IndexError.Io(e))
+    if size <= 0
+        return Err(IndexError.Truncated)
+    var file: Fd = match fd_open(path, O_RDONLY, 0)
+        Ok(value) => value
+        Err(e) => return Err(IndexError.Io(e))
+    defer file.close()
+    let map: Span<u8> = match mmap_read(@file, size)
+        Ok(value) => value
+        Err(e) => return Err(IndexError.Io(e))
+    # `Span` is a copy type: on a parse failure the mapping is still ours to
+    # release here; on success the returned PackIndex owns it.
+    match parse_index(map, kind)
+        Ok(index) => Ok(index)
+        Err(e) =>
+            match munmap(map)
+                Ok(_) => pass
+                Err(_) => pass
+            Err(e)
+
+# Parse the mapped index. The trailing hash is left to the caller, so a
+# checker can still read a file whose hash is wrong.
+fn parse_index(map: Span<u8>, kind: HashKind) -> Result<PackIndex, IndexError>
+    let raw_len: i64 = kind.raw_len()
+    let trailer_at: i64 = map.len - raw_len * 2
+    if map.len < HEADER_LEN + FANOUT_BYTES + raw_len * 2
+        return Err(IndexError.Truncated)
+    if not has_index_magic(map)
+        return Err(IndexError.BadMagic)
+    let version: i64 = endian_read_u32_be(map, 4) as i64
+    if version != IDX_VERSION
+        return Err(IndexError.UnsupportedVersion(version))
+
+    var previous: i64 = 0
+    for i in 0..FANOUT_ENTRIES
+        let value: i64 = endian_read_u32_be(map, HEADER_LEN + i * 4) as i64
+        if value < previous
+            return Err(IndexError.BadFanout(i))
+        previous = value
+    let count: i64 = previous
+    if count > MAX_INDEX_OBJECTS
+        return Err(IndexError.TooManyObjects(count))
+
+    # The four tables must fit between the fanout and the two trailers.
+    let ids_at: i64 = HEADER_LEN + FANOUT_BYTES
+    let crcs_at: i64 = ids_at + count * raw_len
+    let offsets_at: i64 = crcs_at + count * CRC_BYTES
+    let wide_at: i64 = offsets_at + count * OFFSET_BYTES
+    if wide_at > trailer_at
+        return Err(IndexError.Truncated)
+
+    # Every high-bit offset takes one 8-byte slot; the table holds exactly the
+    # slots those entries name, and reaches the trailers with no slack.
+    var wide_count: i64 = 0
+    for i in 0..count
+        let value: u32 = endian_read_u32_be(map, offsets_at + i * OFFSET_BYTES)
+        if (value & HIGH_BIT) != 0
+            wide_count += 1
+    if wide_at + wide_count * WIDE_OFFSET_BYTES != trailer_at
+        return Err(IndexError.Truncated)
+    for i in 0..count
+        let value: u32 = endian_read_u32_be(map, offsets_at + i * OFFSET_BYTES)
+        if (value & HIGH_BIT) == 0
+            continue
+        let slot: i64 = (value & LOW_31_MASK) as i64
+        if slot >= wide_count
+            return Err(IndexError.BadOffset(i))
+        let wide: u64 = endian_read_u64_be(map, wide_at + slot * WIDE_OFFSET_BYTES)
+        if wide > I64_MAX_U64
+            return Err(IndexError.BadOffset(i))
+
+    # The id table is strictly ascending: a lookup's binary search depends on it.
+    for i in 1..count
+        let before: [u8] = raw_slice(map, ids_at + (i - 1) * raw_len, raw_len)
+        let after: [u8] = raw_slice(map, ids_at + i * raw_len, raw_len)
+        if not raw_less(before, after)
+            return Err(IndexError.BadOrder(i))
+
+    # The fanout is the prefix count table: entry b is how many ids begin with
+    # a byte at most b. With the ids ascending, one pass proves every entry.
+    var bucket: i64 = 0
+    var seen: i64 = 0
+    for i in 0..count
+        let first: i64 = raw_slice(map, ids_at + i * raw_len, 1).get(0) as i64
+        while bucket < first
+            if fanout_at(map, bucket) != seen
+                return Err(IndexError.BadFanout(bucket))
+            bucket += 1
+        seen += 1
+    while bucket < FANOUT_ENTRIES
+        if fanout_at(map, bucket) != count
+            return Err(IndexError.BadFanout(bucket))
+        bucket += 1
+
+    Ok(PackIndex {
+        map: map,
+        kind: kind,
+        count: count,
+        ids_at: ids_at,
+        crcs_at: crcs_at,
+        offsets_at: offsets_at,
+        wide_at: wide_at,
+        wide_count: wide_count,
+        trailer_at: trailer_at
+    })
+
+# The fanout entry `bucket`, as an i64 count.
+fn fanout_at(map: [u8], bucket: i64) -> i64
+    endian_read_u32_be(map, HEADER_LEN + bucket * 4) as i64
+
+# True when `map` starts with the index v2 signature.
+fn has_index_magic(map: [u8]) -> bool
+    map.get(0) == IDX_MAGIC_0 and map.get(1) == IDX_MAGIC_1 and
+        map.get(2) == IDX_MAGIC_2 and map.get(3) == IDX_MAGIC_3
+
+# The last raw_len bytes are the hash of everything before them.
+fn index_checksum_ok(map: [u8], kind: HashKind) -> bool
+    let raw_len: i64 = kind.raw_len()
+    let body: [u8] = map.slice(0, map.len - raw_len)
+    let trailer: [u8] = map.slice(map.len - raw_len, map.len)
+    match kind
+        Sha1 =>
+            match sha1(body)
+                Ok(digest) => bytes_equal(@digest, trailer)
+                Err(_) => false
+        Sha256 =>
+            var hasher: Sha256 = Sha256.new()
+            hasher.update(body)
+            let digest: [32]u8 = hasher.finish()
+            bytes_equal(@digest, trailer)
+
+# `n` bytes at `at`, a view into `map`.
+fn raw_slice(map: [u8], at: i64, n: i64) -> [u8]
+    map.slice(at, at + n)
+
+# Copy a raw digest into the ObjectId of `kind`; the digest's length is the
+# kind's, so no conversion can fail here.
+fn read_id(raw: [u8], kind: HashKind) -> ObjectId
+    match kind
+        Sha1 =>
+            var bytes: [20]u8
+            for i in 0..20
+                bytes[i] = raw.get(i)
+            ObjectId.Sha1(bytes)
+        Sha256 =>
+            var bytes: [32]u8
+            for i in 0..32
+                bytes[i] = raw.get(i)
+            ObjectId.Sha256(bytes)
+
+# The first byte of `id`, which selects its fanout bucket.
+fn id_first_byte(id: ObjectId) -> i64
+    match id
+        Sha1(bytes) => bytes[0] as i64
+        Sha256(bytes) => bytes[0] as i64
+
+# The value of one hex digit, either case, or None.
+fn hex_digit(c: u8) -> Option<u8>
+    if c >= '0' and c <= '9'
+        return Some(c - '0')
+    if c >= 'a' and c <= 'f'
+        return Some(c - 'a' + 10)
+    if c >= 'A' and c <= 'F'
+        return Some(c - 'A' + 10)
+    None
+
+# True when `raw` is lexicographically less than `wanted`.
+fn raw_less(raw: [u8], wanted: [u8]) -> bool
+    for i in 0..raw.len
+        if raw.get(i) < wanted.get(i)
+            return true
+        if raw.get(i) > wanted.get(i)
+            return false
+    false
+
+# True when the first `digits` hex digits of `raw` are those of `wanted`.
+fn raw_matches(raw: [u8], wanted: [u8], digits: i64) -> bool
+    let whole: i64 = digits / 2
+    for i in 0..whole
+        if raw.get(i) != wanted.get(i)
+            return false
+    if (digits & 1) != 0
+        if (raw.get(whole) >> 4) != (wanted.get(whole) >> 4)
+            return false
+    true
+
+fn bytes_equal(a: [u8], b: [u8]) -> bool
+    if a.len != b.len
+        return false
+    for i in 0..a.len
+        if a.get(i) != b.get(i)
+            return false
+    true
+
+# Ids in the index's order: the raw hash bytes, lexicographically. An id of
+# another hash kind never meets one of this index's.
+pub fn compare_ids(a: ObjectId, b: ObjectId) -> Ordering
+    match a
+        Sha1(x) =>
+            match b
+                Sha1(y) => compare_bytes(@x, @y)
+                Sha256(_) => Ordering.Less
+        Sha256(x) =>
+            match b
+                Sha1(_) => Ordering.Greater
+                Sha256(y) => compare_bytes(@x, @y)
+
+fn compare_bytes(a: [u8], b: [u8]) -> Ordering
+    let common: i64 = if a.len < b.len then a.len else b.len
+    for i in 0..common
+        let left: u8 = a.get(i)
+        let right: u8 = b.get(i)
+        if left < right
+            return Ordering.Less
+        if left > right
+            return Ordering.Greater
+    if a.len < b.len
+        return Ordering.Less
+    if a.len > b.len
+        return Ordering.Greater
+    Ordering.Equal
+
+# Release the mapping. A mapping made by mmap_read always unmaps whole and
+# aligned, so a failure here has nothing left to do.
+impl Drop for PackIndex
+    fn drop(self: @&PackIndex)
+        match munmap(self.map)
+            Ok(_) => pass
+            Err(_) => pass
