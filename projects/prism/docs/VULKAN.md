@@ -2,8 +2,8 @@
 
 Prism the display server does not own a GPU. The Harland session
 (`prism_session`) paints through the GOP framebuffer and Scanout, and stays
-off Vulkan. This note is the host-side Vulkan reference: what `prism_vk`
-draws, how, and how it is linked.
+off Vulkan. This note is the host-side cube: what `prism_vk` draws, how
+Ritz's software device renders it, and how it is linked.
 
 ## What Prism owns
 
@@ -13,14 +13,13 @@ and the terminal. `prism_demo` and `hello_gfx` stay freestanding images
 for that framebuffer. None of them create a Vulkan device.
 
 The host `prism` binary is the mock-backend compositing self-check. It
-does not link Vulkan.
+does not link Vulkan either.
 
-## What the GPU path owns
+## What the cube owns
 
 `prism_vk` (`src/vk_cube.ritz`, built with `./rz build prism`) is a Linux
-program. It creates a Vulkan 1.0 instance and a device with no extensions,
-builds one graphics pipeline from one vertex shader and one fragment
-shader, and draws a closed cube.
+program. It opens Ritz's software Vulkan device and draws a closed cube:
+one vertex stage, one fragment stage, and an offscreen readback.
 
 | Module | Holds |
 |---|---|
@@ -28,20 +27,19 @@ shader, and draws a closed cube.
 | `gpu/shaders.ritz` | the two SPIR-V modules, written by `tools/gen_cube_spirv.py` |
 | `gpu/frame.ritz` | a read-back frame, its tally, and the check against a yaw; no device |
 | `gpu/report.ritz` | the text of `report.txt`; no device |
-| `gpu/vk_enums.ritz`, `gpu/vk_types.ritz` | the Vulkan 1.0 enums, flags and structs, sizes locked by `test/test_cube.ritz` |
-| `gpu/vk_call.ritz` | `DrawError`, the `VkResult` check, NUL-terminated names |
-| `gpu/instance.ritz` | the instance, physical devices, and a device with its graphics queue |
-| `gpu/objects.ritz` | device objects that destroy themselves, attachments and host buffers |
-| `gpu/pipeline.ritz` | the render pass and the graphics pipeline |
-| `gpu/renderer.ritz` | `Gpu`: everything a draw needs, and `Gpu.draw` |
+| `gpu/vk_enums.ritz`, `gpu/vk_types.ritz` | the Vulkan 1.0 enums, flags and structs, sizes locked by `test/test_cube.ritz`: the ABI a hardware backend will take |
+| `gpu/vk_call.ritz` | `DrawError` and its description |
+| `gpu/instance.ritz` | the software instance, its one CPU physical device, and the logical device's reported identity |
+| `gpu/pipeline.ritz` | the fixed-function state a draw honors: R8G8B8A8 color, D32 depth, a less-than depth test and a 24-byte vertex |
+| `gpu/raster.ritz` | the CPU rasterizer: viewport transform, pixel-center coverage, depth test and flat face colors |
+| `gpu/renderer.ritz` | `Gpu`: the software device, the pipeline and the mesh, and `Gpu.draw` |
 
-Every Vulkan object is owned by a value whose `Drop` destroys it, and each
-owner is declared so the objects it holds drop before the device that made
-them: `Gpu` drops its device last, and `main` drops the `Gpu` before the
-`Instance`.
+The two shaders are still shipped and checked as SPIR-V 1.0. The first
+slice's software device draws the triangle list and flat colors those
+shaders describe; it does not execute SPIR-V.
 
-The vertex shader reads a position and a color and multiplies the position
-by a push-constant column-major matrix. The fragment shader writes that
+The vertex entry reads a position and a color and multiplies the position
+by a push-constant column-major matrix. The fragment entry writes that
 color with alpha 1. Both are SPIR-V 1.0 modules.
 
 The matrix at angle 0 is an exact orthographic projection: +Z is nearer
@@ -59,13 +57,19 @@ Angles come from the command line, not from the clock:
 prism_vk --out DIR 0 1.5707963267948966
 ```
 
-## How a frame is read back
+## How a frame is drawn
 
-There is no window and no swapchain. The pass renders a 128×128
-R8G8B8A8 image and a D32 depth image. The color attachment's final layout
-is transfer-source. The command buffer copies it into a host-visible
-buffer. `prism_vk` writes `frameN.rgba` (raw bytes, width × height × 4)
-and `report.txt` (device name, vendor, device id, size, background, and
+`Gpu.draw` clears a 128×128 R8G8B8A8 color frame to opaque black and a
+128×128 D32 depth buffer to 1, multiplies the cube's 36 vertices by the
+angle's MVP, and rasterizes the 12 triangles. A fragment whose pixel
+center lies inside all three edges interpolates its window depth and
+writes its flat face color when it passes the less-than depth test.
+
+There is no window, no swapchain and no host-visible readback buffer:
+the rasterizer writes the caller's frame directly.
+
+`prism_vk` writes `frameN.rgba` (raw bytes, width × height × 4) and
+`report.txt` (device name, vendor, device id, size, background, and
 per-angle face counts plus the inside-margin check), and prints the report.
 
 It exits 1 when a frame is not the cube its angle should show
@@ -74,35 +78,32 @@ one-pixel margin, red must strictly lead face-on, and yellow after the
 quarter turn. Every frame and the report are written first. The same angles
 produce the same bytes.
 
-The loader enumerates every ICD. Hardware devices are tried first; a device
-that reports the CPU type (lavapipe, SwiftShader) only after every hardware
-device has failed to build, so a real GPU wins when one works and lavapipe
-still covers a host without one.
+The software device reports the reference device's identity — llvmpipe,
+vendor `00010005`, device 0 — so the report's device lines stay
+byte-identical to the libvulkan-built binary's.
+
+## Golden fixtures
+
+`test/golden/` holds `frame0.rgba`, `frame1.rgba` and `report.txt`, written
+by the libvulkan build before the software device replaced it.
+`test/test_cube.ritz` draws both angles through the software device and
+compares each frame and the report byte for byte against them.
 
 ## Link
 
-`rld --hosted` records no `DT_NEEDED`, so it cannot bind `libvulkan.so.1`.
-`prism_vk` is the one binary with `[bin.prism_vk.linker] libs = ["vulkan"]`.
-That link is clang `-no-pie -nostdlib -lvulkan` with the system dynamic
-linker. A version script makes the binary's symbols local, so the loader
-binds libc's `access` rather than ritzlib's. The Vulkan calls stay in
-`src/gpu/`. The freestanding images do not use it.
-
-Building `prism_vk` needs the loader's development files (`libvulkan-dev`
-on Debian/Ubuntu), which provide the `libvulkan.so` symlink `-lvulkan`
-resolves; the runtime package (`libvulkan1`) alone does not. CI installs it
-in `.github/actions/setup`, and a gate host running `build-all` without it
-fails the link.
+`prism_vk` links no shared library. `rld` produces a static host binary,
+and the cube has no `[bin.prism_vk.linker] libs` entry: building prism
+needs neither the Vulkan loader nor `libvulkan-dev`. `nm`/`readelf` on the
+binary show no libvulkan symbols and no `DT_NEEDED`.
 
 ## GPUs on the team's machines
 
-The ids match `projects/harland/docs/hardware/`.
+The ids match `projects/harland/docs/hardware/`. The current software
+device does not open them; a Harland GPU backend behind the same `Gpu`
+interface is the next slice.
 
 | Machine | Command | GPU |
 |---|---|---|
 | chungus | `ssh chungus` | AMD/ATI Mendocino [Radeon 610M] `[1002:1506]` at 03:00.0. `acer-aspire-a315-24pt` |
 | the X99, via WSL | `powershell.exe` `Win32_VideoController` | NVIDIA GeForce GTX 1070 `VEN_10DE&DEV_1B81`, driver 32.0.15.8266. `asrock-x99m-extreme4` |
 | bangerang | `ssh bangerang` | Intel Raptor Lake-S UHD `[8086:a788]` at 00:02.0 and NVIDIA AD104GLM [RTX 3500 Ada] `[10de:27bb]` at 01:00.0. `thinkpad-p16-gen2` |
-
-WSL's ICD directory has lavapipe, not an NVIDIA ICD. The GTX 1070 is not
-the device `prism_vk` opens there unless an ICD enumerates it.
