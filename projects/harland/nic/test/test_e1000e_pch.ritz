@@ -44,6 +44,7 @@ var g_smbus_at_toggle: bool
 var g_swflag_held: bool
 var g_stuck_own: bool
 var g_stuck_lan_init: bool
+var g_stuck_rst: bool
 # What the driver did that it must not.
 var g_unlocked: bool
 var g_mdic_addr_bad: bool
@@ -126,6 +127,11 @@ fn model_ctrl(v: u32)
             g_phy_resets = g_phy_resets + 1
             if not g_stuck_lan_init
                 set_reg(REG_STATUS, reg(REG_STATUS) | STATUS_LAN_INIT_DONE | STATUS_PHYRA)
+        if g_stuck_rst
+            # CTRL.RST never self-clears: the reset has not finished, so
+            # nothing else it does has happened either.
+            set_reg(REG_CTRL, c)
+            return
         # The reset clears itself, GIO_MASTER_DISABLE and PHY_RST, bus
         # mastering is back on, and the hardware lets go of SWFLAG.
         c = c & (0xFFFFFFFF ^ (CTRL_RST | CTRL_PHY_RST | CTRL_GIO_MASTER_DISABLE))
@@ -212,6 +218,7 @@ fn model_reset()
     g_swflag_held = false
     g_stuck_own = false
     g_stuck_lan_init = false
+    g_stuck_rst = false
     g_unlocked = false
     g_mdic_addr_bad = false
     g_icr_writes = 0
@@ -363,6 +370,82 @@ fn test_pch_reset_takes_swflag_and_resets_the_phy_with_the_mac() -> i32
     assert info.mac[0] == 0x52 and info.mac[5] == 0x56 and info.device_type == NETDEV_TYPE_E1000E
     assert g_phy0[MII_BMCR] == (0x1140 | BMCR_ANENABLE | BMCR_ANRESTART)
     assert reg(REG_RCTL) == RCTL_VALUE and reg(REG_TCTL) == TCTL_VALUE
+    0
+
+# ---------------------------------------------------------------------------
+# The shared PCH reset (pch_reset)
+# ---------------------------------------------------------------------------
+#
+# The kernel's probe and quiesce run the same register sequence over its own
+# BAR0 mapping (E1000E.md "Kernel side"), so each wait and the RSPCIPHY
+# block is pinned here directly.
+
+[[test]]
+fn test_shared_pch_reset_waits_out_a_held_swflag() -> i32
+    model_reset()
+    g_swflag_held = true
+    set_reg(REG_EXTCNF_CTRL, EXTCNF_SWFLAG)
+    g_reads = 0
+    var m: Model = Model { unused: 0 }
+    match pch_reset(@&m)
+        PchReset.Phy(e) =>
+            assert e == PhyError.Busy
+        _ => return 1
+    # 100 ms of polling, and no CTRL write: the reset never began.
+    assert g_reads >= ms(SWFLAG_FREE_MS)
+    assert find_bits(REG_CTRL, CTRL_RST, 0) == g_log_len
+    0
+
+[[test]]
+fn test_shared_pch_reset_reports_a_ctrl_rst_that_never_clears() -> i32
+    model_reset()
+    g_stuck_rst = true
+    var m: Model = Model { unused: 0 }
+    match pch_reset(@&m)
+        PchReset.Reset => pass
+        _ => return 1
+    # One CTRL write, holding SWFLAG and PHY_RST; the 20 ms settle ran.
+    assert find_bits(REG_CTRL, CTRL_RST | CTRL_PHY_RST, 0) < g_log_len
+    assert find_bits(REG_EXTCNF_CTRL, EXTCNF_SWFLAG, 0) < g_log_len
+    assert g_reads >= ms(RESET_SETTLE_MS)
+    0
+
+[[test]]
+fn test_shared_pch_reset_waits_for_lan_init_done() -> i32
+    model_reset()
+    g_stuck_lan_init = true
+    var m: Model = Model { unused: 0 }
+    match pch_reset(@&m)
+        PchReset.LanInit => pass
+        _ => return 1
+    assert g_reads >= ms(RESET_SETTLE_MS + LAN_INIT_MS)
+    0
+
+[[test]]
+fn test_shared_pch_reset_requires_the_phy_to_answer() -> i32
+    model_reset()
+    g_phy_dead = true
+    var m: Model = Model { unused: 0 }
+    match pch_reset(@&m)
+        PchReset.PhyAccess => pass
+        _ => return 1
+    # The PHY-accessible check let go of SWFLAG.
+    assert (reg(REG_EXTCNF_CTRL) & EXTCNF_SWFLAG) == 0
+    assert not g_unlocked
+    0
+
+[[test]]
+fn test_shared_pch_reset_leaves_the_phy_alone_when_rspciphy_blocks_it() -> i32
+    model_reset()
+    set_reg(REG_FWSM, 0)
+    g_phy_dead = true
+    var m: Model = Model { unused: 0 }
+    match pch_reset(@&m)
+        PchReset.Done => pass
+        _ => return 1
+    # The MAC alone: no PHY reset bit, so no LAN_INIT_DONE or PHY check.
+    assert g_resets == 1 and g_phy_resets == 0
+    assert find_bits(REG_CTRL, CTRL_PHY_RST, 0) == g_log_len
     0
 
 [[test]]
