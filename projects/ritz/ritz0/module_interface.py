@@ -259,6 +259,43 @@ def inline_import_eligible(fn: rast.FnDef) -> bool:
     return True
 
 
+# `body_is_self_contained`'s node set: inline_import_eligible's, plus the
+# `for` loop and its `..` range.
+_SELF_CONTAINED_TYPES = (_INLINE_EXPRS + _INLINE_STMTS
+                         + (rast.ForStmt, rast.Range))
+
+
+def body_is_self_contained(fn: rast.FnDef) -> bool:
+    """Does `fn`'s body name nothing its own module's object must provide?
+
+    True when every name in it is a parameter, a `let`/`var`/`for` binding
+    or a literal/operator: it calls no other fn and reads no module var or
+    const.  An importer may then define the body too without asking the
+    linker for a symbol, which is how a generic's instance emitted in the
+    consumer's object reaches a helper its defining module imports:
+    `memcpy`'s byte loop is such a body, a vector method's `malloc` is not.
+    The same walk as `inline_import_eligible`, but a body need not be marked
+    `[[inline]]` and a `for` loop is allowed.
+    """
+    body = fn.body
+    if body is None or not (body.stmts or body.expr is not None):
+        return False
+    names = {p.name for p in fn.params}
+    for node in _walk(body):
+        if isinstance(node, (rast.LetStmt, rast.VarStmt)):
+            names.add(node.name)
+        elif isinstance(node, rast.ForStmt):
+            names.add(node.var)
+    for node in _walk(body):
+        if not isinstance(node, _SELF_CONTAINED_TYPES):
+            return False
+        if isinstance(node, rast.Ident) and node.name not in names:
+            return False
+        if isinstance(node, rast.AsmStmt) and any(o.name not in names for o in node.operands):
+            return False
+    return True
+
+
 def _walk(node):
     """`node` and every Expr / Stmt under it (types are not walked)."""
     stack = [node]
