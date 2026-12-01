@@ -325,9 +325,13 @@ fi
 # `make smoke` first (AGAST #1803): a fully broken commit fails in ~2 min, not
 # ~26.  main.yml's bootstrap job also starts with "Smoke"; ci-local skips it
 # (`--skip Smoke`, AGAST #1897) rather than pay ~30 s to run it again.
-# build-all, test-all and bootstrap then run concurrently (--parallel, AGAST
-# #5057): GitHub runs the jobs in parallel on separate runners, so the gate's
-# wall time is its slowest job, not their sum.  `--parallel` gives each job its
+# build-all, test-all, tools-tests and bootstrap then run concurrently
+# (--parallel, AGAST #5057): GitHub runs the jobs in parallel on separate
+# runners, so the gate's wall time is its slowest job, not their sum.
+# tools-tests is its own job because the tools/ suite is the bootstrap chain's
+# largest step (~266 s of ~875 s at p50) and depends on none of that chain
+# (AGAST #5409), so it no longer belongs in the serial bootstrap job.
+# `--parallel` gives each job its
 # own git checkout for the same reason a separate runner does: in one tree,
 # build-all rebuilt harland.elf with ritz0 while bootstrap's boot asserted the
 # manifest named ritz1 (a red step neither job produces alone).  build-all's
@@ -356,7 +360,7 @@ SHA="$(git -C "$WT" rev-parse HEAD)"
 # commits after it (toolchain_gate.plan's bootstrap=False).  A stub tree, a
 # missing tool, or any error leaves the default, full command untouched.
 TOOLCHAIN_FETCH=0
-TOOLCHAIN_JOBS="--job build-all --job test-all --job bootstrap"
+TOOLCHAIN_JOBS="--job build-all --job test-all --job tools-tests --job bootstrap"
 TOOLCHAIN_KEY=""
 TOOLCHAIN_CACHE=""
 if [[ -z "${RZ_GATE_CMD:-}" && -f "$WT/projects/ritz/tools/toolchain_gate.py" ]]; then
@@ -373,7 +377,7 @@ if [[ -z "${RZ_GATE_CMD:-}" && -f "$WT/projects/ritz/tools/toolchain_gate.py" ]]
     fi
     if [[ "$PLAN" == bootstrap=0* ]]; then
         TOOLCHAIN_FETCH=1
-        TOOLCHAIN_JOBS="--job build-all --job test-all"
+        TOOLCHAIN_JOBS="--job build-all --job test-all --job tools-tests"
         # The unit's systemd environment does not inherit a custom
         # RZ_TOOLCHAIN_CACHE; name the one the plan just unpacked into.
         if [[ "$PLAN" == *" root="* ]]; then

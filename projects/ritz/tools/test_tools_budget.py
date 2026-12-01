@@ -28,6 +28,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 TOOLS = Path(__file__).resolve().parent
 PKG = TOOLS.parent
@@ -219,6 +220,21 @@ def _tools_step() -> str:
     start = text.index("- name: tools/ unit tests")
     end = text.index("\n      - name:", start + 1)
     return text[start:end]
+
+
+@pytest.mark.unit
+def test_tools_unit_tests_are_their_own_gate_job():
+    """AGAST #5409: the suite is the bootstrap chain's largest step (~266 s of
+    ~875 s at p50), so the gate's wall is that chain's.  It runs as its own
+    job, beside build-all/test-all/bootstrap, and no longer in the chain."""
+    jobs = yaml.safe_load(MAIN_YML.read_text())["jobs"]
+    owners = [name for name, job in jobs.items()
+              if any(s.get("name") == "tools/ unit tests"
+                     for s in job.get("steps") or [])]
+    assert owners == ["tools-tests"], owners
+    assert "tools/ unit tests" not in {
+        s.get("name") for s in jobs["bootstrap"]["steps"]}, (
+        "tools/ unit tests is still a serial bootstrap step")
 
 
 @pytest.mark.unit

@@ -574,6 +574,42 @@ jobs:
       - name: Test workspace
         run: ./rz test --all -j "${RZ_GATE_JOBS:-$(nproc)}"
 
+  # AGAST #5409: the tools/ suite is the bootstrap job's largest step (~266 s
+  # of its ~875 s p50 serial chain), and it depends on none of that chain's
+  # built compilers: it needs the checkout and the setup action only.  Its own
+  # job lets GitHub run it on another runner, and lets the gate run it beside
+  # build-all/test-all/bootstrap (run-gate.sh), so the gate's wall is the
+  # slowest job (the bootstrap chain less ~266 s) instead of their sum.
+  tools-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python, toolchain and ritz0 dependencies
+        uses: ./.github/actions/setup
+        with:
+          clang-version: ${{ env.CLANG_VERSION }}
+
+      # AGAST #5059: tools/ has its own CPU-s budget (tools/tools_budget.toml),
+      # checked the way the ritz0 step is, so the suite cannot grow back
+      # unnoticed. cpu_calibrate.py is the same fixed workload; a host's fixed
+      # factor (RZ_CPU_FACTOR) replaces the live reading, and its budget scale
+      # (RZ_TEST_BUDGET_SCALE) reaches the check alone, never pytest. The
+      # pytest line mirrors `make tools-unit` (tools-unit writes no report, so
+      # a room's smoke run stays as cheap as before); --durations and
+      # --cost-report are tools/check_test_budget.py's inputs.
+      - name: tools/ unit tests
+        run: |
+          set -o pipefail
+          BUDGET_SCALE="${RZ_TEST_BUDGET_SCALE:-${RITZ_TEST_BUDGET_SCALE:-1}}"
+          unset RZ_TEST_BUDGET_SCALE RITZ_TEST_BUDGET_SCALE
+          CPU_FACTOR="${RZ_CPU_FACTOR:-}"
+          unset RZ_CPU_FACTOR
+          python tools/cpu_calibrate.py --out tools/cpu-calibration.json ${CPU_FACTOR:+--factor "$CPU_FACTOR"}
+          python -m pytest -o tmp_path_retention_policy=failed -q -n "${PYTEST_J:-8}" --dist loadgroup --durations=30 --cost-report=tools/pytest-cost.json tools/
+          RITZ_TEST_BUDGET_SCALE="$BUDGET_SCALE" python tools/check_test_budget.py tools/pytest-cost.json --budget tools/tools_budget.toml --calibration tools/cpu-calibration.json
+        working-directory: projects/ritz
+
   # The bootstrap chain is the language's acceptance criterion:
   #   1. compile examples with ritz0        (Python-hosted compiler)
   #   2. compile the compiler with ritz0    -> ritz1_bootstrap
@@ -639,26 +675,6 @@ jobs:
       # schema every ritz.toml / rz.toml is validated against; fail on drift.
       - name: Manifest spec matches schema
         run: make check-manifest-spec
-        working-directory: projects/ritz
-
-      # AGAST #5059: tools/ has its own CPU-s budget (tools/tools_budget.toml),
-      # checked the way the ritz0 step is, so the suite cannot grow back
-      # unnoticed. cpu_calibrate.py is the same fixed workload; a host's fixed
-      # factor (RZ_CPU_FACTOR) replaces the live reading, and its budget scale
-      # (RZ_TEST_BUDGET_SCALE) reaches the check alone, never pytest. The
-      # pytest line mirrors `make tools-unit` (tools-unit writes no report, so
-      # a room's smoke run stays as cheap as before); --durations and
-      # --cost-report are tools/check_test_budget.py's inputs.
-      - name: tools/ unit tests
-        run: |
-          set -o pipefail
-          BUDGET_SCALE="${RZ_TEST_BUDGET_SCALE:-${RITZ_TEST_BUDGET_SCALE:-1}}"
-          unset RZ_TEST_BUDGET_SCALE RITZ_TEST_BUDGET_SCALE
-          CPU_FACTOR="${RZ_CPU_FACTOR:-}"
-          unset RZ_CPU_FACTOR
-          python tools/cpu_calibrate.py --out tools/cpu-calibration.json ${CPU_FACTOR:+--factor "$CPU_FACTOR"}
-          python -m pytest -o tmp_path_retention_policy=failed -q -n "${PYTEST_J:-8}" --dist loadgroup --durations=30 --cost-report=tools/pytest-cost.json tools/
-          RITZ_TEST_BUDGET_SCALE="$BUDGET_SCALE" python tools/check_test_budget.py tools/pytest-cost.json --budget tools/tools_budget.toml --calibration tools/cpu-calibration.json
         working-directory: projects/ritz
 
       # AGAST #3729. Every examples/**/test/*.ritz [[test]] suite, with ritz0.
