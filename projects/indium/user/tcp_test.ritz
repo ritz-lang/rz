@@ -1,0 +1,261 @@
+# tcp_test: the guest end of the TCP boot test (docs/TCP.md)
+#
+# projects/harland/tools/test_tcp_boot.sh installs this as /bin/init on a
+# translating boot, so the kernel spawns /bin/netd and this program drives
+# libnet's TcpStream against the host fixture (tools/tcp_wire.py) on
+# 10.0.2.2. It prints one `[tcp_test] <name> PASS|FAIL` line per check and
+# `[tcp_test] ALL PASSED` at the end; init's exit powers the machine off.
+#
+#   echo     1 MiB written and read back, byte for byte, over 1024-byte
+#            chunks; dropping the stream closes it
+#   http     `GET /fixture`: the status is 200 and the body is printed as
+#            hex for the script to sha256 against the fixture's own body
+#   reset    a peer RST after the handshake is NetError.Reset
+#   refused  a SYN to a closed port is answered with a RST (NetError.Refused)
+#   timeout  a SYN to an off-link, unreachable peer gives up (TimedOut)
+#
+# The exchange is a global: NetExchange is over 1 MiB (libnet's init note).
+
+import ritzlib.option
+import ritzlib.result { Result }
+import ritzlib.strview { StrView, strview_from_ptr }
+import ritzlib.net_addr { SocketAddr, IpAddr, Ipv4Addr }
+import libnet.client { NetExchange }
+import libnet.ring { app_req_ring, app_ev_ring }
+import libnet.tcp { TcpStream }
+import libnet.error { NetError }
+import net_attach { net_attach, wake_service, wait_data, wait_round, net_addr_snapshot }
+
+const SERVER: [4]u8 = [10, 0, 2, 2]
+const UNROUTABLE: [4]u8 = [192, 0, 2, 1]
+
+const ECHO_PORT: u16 = 7000
+const HTTP_PORT: u16 = 7001
+const RST_PORT: u16 = 7002
+const CLOSED_PORT: u16 = 7003
+
+# The echo check's size: 1 MiB, in one arena slot per write.
+const ECHO_TOTAL: i64 = 1048576
+const CHUNK: i64 = 1024
+
+# A park lasts this long; every answer wakes it sooner.
+const WAIT_MS: u64 = 1000
+
+# Bounds a loop that waits on a service answer, so a lost wake fails the
+# check instead of hanging the boot.
+const ROUND_CAP: i64 = 200000
+
+var g_exchange: NetExchange
+var g_handle: u64 = 0
+
+fn addr_of(ip: [4]u8, port: u16) -> SocketAddr
+    SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets(ip)), port)
+
+fn wake()
+    wake_service(g_handle, g_exchange.take_published())
+
+fn park()
+    wait_data(g_handle, WAIT_MS)
+
+# netd publishes its ready address record only after the lease is
+# configured, so this is the signal that a connect can leave.
+fn wait_service() -> bool
+    for _ in 0..4000000
+        match net_addr_snapshot()
+            Some(rec) =>
+                if rec.configured != 0
+                    return true
+            None => pass
+        wait_round()
+    false
+
+fn connect(addr: SocketAddr) -> Result<TcpStream, NetError>
+    for _ in 0..ROUND_CAP
+        let v = TcpStream.connect(@&g_exchange, addr)?
+        match v
+            Some(s) => return Ok(s)
+            None => pass
+        wake()
+        park()
+    Err(NetError.TimedOut)
+
+# Queue every byte of `bytes`, waiting on the request ring when it is full.
+fn write_bytes(s: @TcpStream, bytes: [u8]) -> Result<i64, NetError>
+    let total: i64 = bytes.len
+    var sent: i64 = 0
+    while sent < total
+        let rest: [u8] = bytes[sent..total]
+        let n = s.write(rest)?
+        if n > 0
+            sent += n
+            wake()
+        else
+            park()
+    Ok(sent)
+
+# The next available bytes, waiting for a DATA event; Ok(0) is EOF.
+fn read_some(s: @TcpStream, buf: [u8]) -> Result<i64, NetError>
+    for _ in 0..ROUND_CAP
+        let v = s.read(buf)?
+        match v
+            Some(n) => return Ok(n)
+            None => pass
+        park()
+    Err(NetError.TimedOut)
+
+fn echo_test(addr: SocketAddr) -> Result<(), NetError>
+    let s = connect(addr)?
+    var buf: [CHUNK]u8
+    var got: [CHUNK]u8
+    let out: [u8] = @got
+    var written: i64 = 0
+    var read_back: i64 = 0
+    while written < ECHO_TOTAL
+        for i in 0..CHUNK
+            buf[i] = ((written + i) & 0xFF) as u8
+        let chunk: [u8] = @buf
+        let n = write_bytes(@s, chunk)?
+        written += n
+        while read_back < written
+            let k = read_some(@s, out)?
+            if k == 0
+                return Err(NetError.Io)
+            for i in 0..k
+                if out[i] != ((read_back + i) & 0xFF) as u8
+                    return Err(NetError.Io)
+            read_back += k
+    if read_back != ECHO_TOTAL
+        return Err(NetError.Io)
+    Ok(())
+
+# The offset just past the response's headers, or -1.
+fn header_end(buf: [u8], total: i64) -> i64
+    var i: i64 = 0
+    while i + 3 < total
+        if buf[i] == 13 and buf[i + 1] == 10 and buf[i + 2] == 13 and buf[i + 3] == 10
+            return i + 4
+        i += 1
+    -1
+
+fn status_is_200(buf: [u8], total: i64) -> bool
+    let want: [u8] = "HTTP/1.1 200"
+    if total < 12
+        return false
+    for i in 0..12
+        if buf[i] != want[i]
+            return false
+    true
+
+fn print_hex_body(buf: [u8], at: i64, n: i64)
+    let digits: StrView = "0123456789abcdef"
+    var hex: [2048]u8
+    var j: i64 = 0
+    for i in 0..n
+        let b: u8 = buf[at + i]
+        hex[j] = digits.get(((b >> 4) & 0x0F) as i64) as u8
+        hex[j + 1] = digits.get((b & 0x0F) as i64) as u8
+        j += 2
+    let text: StrView = strview_from_ptr(@hex[0], j)
+    print("[tcp_test] http body {n} {text}\n")
+
+fn http_test(addr: SocketAddr) -> Result<(), NetError>
+    let s = connect(addr)?
+    let request: [u8] = "GET /fixture HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n\r\n"
+    write_bytes(@s, request)?
+    var resp: [4096]u8
+    let out: [u8] = @resp
+    var total: i64 = 0
+    var eof: bool = false
+    var rounds: i64 = 0
+    while not eof and total < 4096 and rounds < ROUND_CAP
+        let rest: [u8] = out[total..4096]
+        let k = read_some(@s, rest)?
+        if k == 0
+            eof = true
+        else
+            total += k
+        rounds += 1
+    if not eof or total < 12
+        return Err(NetError.Io)
+    if not status_is_200(out, total)
+        return Err(NetError.Io)
+    let at = header_end(out, total)
+    if at < 0 or at > total
+        return Err(NetError.Io)
+    let body_len: i64 = total - at
+    if body_len <= 0 or body_len > 1024
+        return Err(NetError.Io)
+    print_hex_body(out, at, body_len)
+    Ok(())
+
+fn reset_test(addr: SocketAddr) -> Result<(), NetError>
+    let s = connect(addr)?
+    var buf: [1024]u8
+    let out: [u8] = @buf
+    for _ in 0..ROUND_CAP
+        let n = read_some(@s, out)?
+        if n == 0
+            return Err(NetError.Io)
+    Err(NetError.TimedOut)
+
+pub fn main() -> i32
+    if not wait_service()
+        print("[tcp_test] FAIL no network service\n")
+        return 1
+    let attached = match net_attach()
+        Ok(a) => a
+        Err(_) =>
+            print("[tcp_test] FAIL attach\n")
+            return 1
+    g_handle = attached.handle
+    g_exchange.init(app_req_ring(attached.region), app_ev_ring(attached.region))
+    print("[tcp_test] attached\n")
+
+    var fails: i64 = 0
+    match echo_test(addr_of(SERVER, ECHO_PORT))
+        Ok(_) => print("[tcp_test] echo PASS\n")
+        Err(_) =>
+            print("[tcp_test] echo FAIL\n")
+            fails += 1
+    match http_test(addr_of(SERVER, HTTP_PORT))
+        Ok(_) => print("[tcp_test] http PASS\n")
+        Err(_) =>
+            print("[tcp_test] http FAIL\n")
+            fails += 1
+    match reset_test(addr_of(SERVER, RST_PORT))
+        Ok(_) =>
+            print("[tcp_test] reset FAIL\n")
+            fails += 1
+        Err(e) =>
+            match e
+                NetError.Reset => print("[tcp_test] reset PASS\n")
+                _ =>
+                    print("[tcp_test] reset FAIL\n")
+                    fails += 1
+    match connect(addr_of(SERVER, CLOSED_PORT))
+        Ok(_) =>
+            print("[tcp_test] refused FAIL\n")
+            fails += 1
+        Err(e) =>
+            match e
+                NetError.Refused => print("[tcp_test] refused PASS\n")
+                _ =>
+                    print("[tcp_test] refused FAIL\n")
+                    fails += 1
+    match connect(addr_of(UNROUTABLE, 9))
+        Ok(_) =>
+            print("[tcp_test] timeout FAIL\n")
+            fails += 1
+        Err(e) =>
+            match e
+                NetError.TimedOut => print("[tcp_test] timeout PASS\n")
+                _ =>
+                    print("[tcp_test] timeout FAIL\n")
+                    fails += 1
+
+    if fails == 0
+        print("[tcp_test] ALL PASSED\n")
+        0
+    else
+        print("[tcp_test] FAILED\n")
+        1

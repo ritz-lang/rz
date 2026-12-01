@@ -4,7 +4,11 @@
 # src/app.ritz alone: ports across every attachment, handles per
 # attachment, and the private copy of one request turned into an action.
 
-import net_abi.app { AppDesc, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE, APP_CONNECT, APP_WRITE, APP_F_NONE, APP_ADDR_NONE, APP_ADDR_V4, MAX_ENDPOINTS }
+import net_abi.app {
+    AppDesc, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE,
+    APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN,
+    APP_F_NONE, APP_ADDR_NONE, APP_ADDR_V4, APP_SLOT, MAX_ENDPOINTS,
+}
 import netstack.app { AppPorts, AppBound, BindError, AppOwner, AppReq, PortView, APP_PORT_EPHEMERAL_MIN, APP_ATTACH_CAP, app_request }
 
 # The port PRNG is seeded from the kernel CSPRNG by netd; a test uses a
@@ -218,14 +222,6 @@ fn test_request_kinds() -> i32
     match app_request(req(APP_SEND_TO, 0, 4, 99, 10))
         AppReq.SendTo => pass
         _ => return 5
-    # Reserved stream kinds answer NoSys.
-    let kinds: [2]u16 = [APP_CONNECT, APP_WRITE]
-    for i in 0..2
-        match app_request(req(kinds[i], 3, 0, 0, 0))
-            AppReq.NoSys(id) =>
-                if id != 3
-                    return 6
-            _ => return 7
     0
 
 [[test]]
@@ -296,6 +292,124 @@ fn test_ping_is_served_with_its_fields_checked() -> i32
     bad.id = 0
     if not is_bad(app_request(bad))
         return 7
+    0
+
+# ---------------------------------------------------------------------------
+# Stream requests (docs/TCP.md "App ABI")
+# ---------------------------------------------------------------------------
+
+# A stream handle shares the attachment's endpoint handle space, so a UDP
+# endpoint and a stream never collide in the client's one handle table.
+[[test]]
+fn test_alloc_handle_advances_the_same_sequence_as_bind() -> i32
+    let p = fresh()
+    if p.alloc_handle(0) != 1
+        return 1
+    if bound_handle(p.bind(0, 5000)) != 2
+        return 2
+    if p.alloc_handle(0) != 3
+        return 3
+    # Another attachment's sequence is its own.
+    if p.alloc_handle(1) != 1
+        return 4
+    0
+
+[[test]]
+fn test_connect_request_decodes_its_peer() -> i32
+    var c = req(APP_CONNECT, 10, 0, 40000, 0)
+    c.family = APP_ADDR_V4
+    c.addr[0] = 10
+    c.addr[2] = 2
+    c.addr[3] = 2
+    match app_request(c)
+        AppReq.Connect(id) =>
+            if id != 10
+                return 1
+        _ => return 2
+    # No peer, no port, a handle or bytes: Inval, still answered.
+    var bad = c
+    bad.family = APP_ADDR_NONE
+    match app_request(bad)
+        AppReq.Inval(_) => pass
+        _ => return 3
+    bad = c
+    bad.port = 0
+    match app_request(bad)
+        AppReq.Inval(_) => pass
+        _ => return 4
+    bad = c
+    bad.handle = 1
+    match app_request(bad)
+        AppReq.Inval(_) => pass
+        _ => return 5
+    bad = c
+    bad.length = 4
+    match app_request(bad)
+        AppReq.Inval(_) => pass
+        _ => return 6
+    0
+
+[[test]]
+fn test_write_request_needs_a_handle_and_fits_a_slot() -> i32
+    match app_request(req(APP_WRITE, 11, 4, 0, 16))
+        AppReq.Write(id, handle) =>
+            if id != 11 or handle != 4
+                return 1
+        _ => return 2
+    # No handle, or bytes past one arena slot: Inval.
+    match app_request(req(APP_WRITE, 11, 0, 0, 16))
+        AppReq.Inval(_) => pass
+        _ => return 3
+    match app_request(req(APP_WRITE, 11, 4, 0, (APP_SLOT + 1) as u32))
+        AppReq.Inval(_) => pass
+        _ => return 4
+    # A peer on a write is not its form.
+    var d = req(APP_WRITE, 11, 4, 7, 16)
+    match app_request(d)
+        AppReq.Inval(_) => pass
+        _ => return 5
+    0
+
+[[test]]
+fn test_listen_accept_and_shutdown_decode() -> i32
+    # A listen may ask for port 0.
+    match app_request(req(APP_LISTEN, 12, 0, 0, 0))
+        AppReq.Listen(id, port) =>
+            if id != 12 or port != 0
+                return 1
+        _ => return 2
+    match app_request(req(APP_LISTEN, 12, 0, 8080, 0))
+        AppReq.Listen(_, port) =>
+            if port != 8080
+                return 3
+        _ => return 4
+    # A listener handle and no bytes; the accept names the listener.
+    match app_request(req(APP_ACCEPT, 13, 5, 0, 0))
+        AppReq.Accept(id, handle) =>
+            if id != 13 or handle != 5
+                return 5
+        _ => return 6
+    match app_request(req(APP_ACCEPT, 13, 0, 0, 0))
+        AppReq.Inval(_) => pass
+        _ => return 7
+    match app_request(req(APP_SHUTDOWN, 14, 5, 0, 0))
+        AppReq.Shutdown(id, handle) =>
+            if id != 14 or handle != 5
+                return 8
+        _ => return 9
+    match app_request(req(APP_SHUTDOWN, 14, 0, 0, 0))
+        AppReq.Inval(_) => pass
+        _ => return 10
+    # Every stream kind still needs an id to answer.
+    if not is_bad(app_request(req(APP_CONNECT, 0, 0, 80, 0)))
+        return 11
+    0
+
+[[test]]
+fn test_an_unknown_kind_is_not_dispatched() -> i32
+    # Kind 11 is no request, even with an id.
+    if not is_bad(app_request(req(11, 15, 0, 0, 0)))
+        return 1
     0
 
 # ---------------------------------------------------------------------------

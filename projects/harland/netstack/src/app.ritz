@@ -14,7 +14,11 @@
 # The status values are the negative Errno numbers RING2_NET.md names;
 # this package imports no ritzlib, so they are constants here.
 
-import net_abi.app { AppDesc, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE, APP_CONNECT, APP_WRITE, APP_ADDR_NONE, MAX_ENDPOINTS }
+import net_abi.app {
+    AppDesc, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE,
+    APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN,
+    APP_ADDR_NONE, APP_SLOT, MAX_ENDPOINTS,
+}
 import netstack.ipv4 { DHCP_SERVER_PORT, DHCP_CLIENT_PORT }
 
 # AppDesc.status values of an EV_ERROR.
@@ -95,6 +99,14 @@ impl AppPorts
                 n += 1
         n
 
+    # The next handle of attachment `att`. Handles start at 1 and are never
+    # reused within an attachment, so a stream and a datagram endpoint of
+    # the same attachment can sit in one client-side table without colliding.
+    pub fn alloc_handle(self: @&AppPorts, att: i64) -> u32
+        let h = self.next_handle[att]
+        self.next_handle[att] = h + 1
+        h
+
     # Bind `port` (0: an ephemeral one) for `att`. A failure allocates no
     # handle.
     pub fn bind(self: @&AppPorts, att: i64, port: u16) -> Result<AppBound, BindError>
@@ -111,8 +123,7 @@ impl AppPorts
                 None => return Err(BindError.Exist)
         for i in 0..APP_ENDPOINT_CAP
             if not self.eps[i].live
-                let h = self.next_handle[att]
-                self.next_handle[att] = h + 1
+                let h = self.alloc_handle(att)
                 self.eps[i] = AppEndpoint { live: true, att: att, handle: h, port: want }
                 return Ok(AppBound { handle: h, port: want })
         # Unreachable: APP_ENDPOINT_CAP covers MAX_ENDPOINTS per attachment.
@@ -188,7 +199,16 @@ pub enum AppReq
     SendTo
     # APP_PING: the desc's addr is the peer, its payload the echo bytes.
     Ping(u32)                        # id
-    NoSys(u32)                       # id: a reserved stream kind
+    # APP_CONNECT: the desc's addr and port are the peer.
+    Connect(u32)                     # id
+    # APP_WRITE: the desc's handle, its bytes the payload.
+    Write(u32, u32)                  # id, handle
+    # APP_LISTEN: bind and listen on the desc's port (0: assign).
+    Listen(u32, u16)                 # id, port
+    # APP_ACCEPT: the next completed connection of a listener handle.
+    Accept(u32, u32)                 # id, listener handle
+    # APP_SHUTDOWN: half-close the stream handle, emit FIN.
+    Shutdown(u32, u32)               # id, handle
     Inval(u32)                       # id: a reply kind whose fields are wrong
     BadF(u32)                        # id: a close of handle 0
     Bad                              # not dispatched: no kind, no id, or a status
@@ -200,20 +220,42 @@ pub fn app_request(d: AppDesc) -> AppReq
         return AppReq.Bad
     if d.kind == APP_SEND_TO
         return AppReq.SendTo
-    let reply_kind = d.kind == APP_BIND or d.kind == APP_CLOSE or d.kind == APP_PING or d.kind == APP_CONNECT or d.kind == APP_WRITE
-    if not reply_kind or d.id == 0
+    # Every other kind is answered, so it needs an id.
+    if d.id == 0
         return AppReq.Bad
-    if d.kind == APP_BIND
-        if d.handle != 0 or d.length != 0
-            return AppReq.Inval(d.id)
-        return AppReq.Bind(d.id, d.port)
-    if d.kind == APP_CLOSE
-        if d.handle == 0
-            return AppReq.BadF(d.id)
-        return AppReq.Close(d.id, d.handle)
-    if d.kind == APP_PING
-        let no_peer = d.family == APP_ADDR_NONE
-        if d.handle != 0 or d.port != 0 or no_peer
-            return AppReq.Inval(d.id)
-        return AppReq.Ping(d.id)
-    AppReq.NoSys(d.id)
+    match d.kind
+        APP_BIND =>
+            if d.handle != 0 or d.length != 0
+                return AppReq.Inval(d.id)
+            AppReq.Bind(d.id, d.port)
+        APP_CLOSE =>
+            if d.handle == 0
+                return AppReq.BadF(d.id)
+            AppReq.Close(d.id, d.handle)
+        APP_PING =>
+            if d.handle != 0 or d.port != 0 or d.family == APP_ADDR_NONE
+                return AppReq.Inval(d.id)
+            AppReq.Ping(d.id)
+        APP_CONNECT =>
+            # No handle known yet (the reply names it), no payload, a peer.
+            if d.handle != 0 or d.length != 0 or d.family == APP_ADDR_NONE or d.port == 0
+                return AppReq.Inval(d.id)
+            AppReq.Connect(d.id)
+        APP_WRITE =>
+            let bad_len = d.length > APP_SLOT as u32
+            if d.handle == 0 or bad_len or d.family != APP_ADDR_NONE or d.port != 0
+                return AppReq.Inval(d.id)
+            AppReq.Write(d.id, d.handle)
+        APP_LISTEN =>
+            if d.handle != 0 or d.length != 0
+                return AppReq.Inval(d.id)
+            AppReq.Listen(d.id, d.port)
+        APP_ACCEPT =>
+            if d.handle == 0 or d.length != 0 or d.port != 0 or d.family != APP_ADDR_NONE
+                return AppReq.Inval(d.id)
+            AppReq.Accept(d.id, d.handle)
+        APP_SHUTDOWN =>
+            if d.handle == 0 or d.length != 0 or d.port != 0 or d.family != APP_ADDR_NONE
+                return AppReq.Inval(d.id)
+            AppReq.Shutdown(d.id, d.handle)
+        _ => AppReq.Bad

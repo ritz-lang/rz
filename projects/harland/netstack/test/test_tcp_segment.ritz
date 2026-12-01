@@ -9,8 +9,11 @@
 import netstack.tcp.segment {
     Segment, SegError, SackBlock,
     TCP_FIN, TCP_SYN, TCP_RST, TCP_PSH, TCP_ACK, TCP_ECE, TCP_CWR,
-    parse, seq_lt, seq_le, seq_gt, seq_ge, seq_between, seq_add, seq_diff
+    parse, seq_lt, seq_le, seq_gt, seq_ge, seq_between, seq_add, seq_diff,
+    tcp_frame_write,
 }
+import netstack.ethernet { MacAddr, ETH_PAYLOAD_OFF }
+import driver_abi.link { NetInfo }
 
 const OUR_IP: u32 = 0x0A00020F       # 10.0.2.15
 const PEER_IP: u32 = 0x0A000202      # 10.0.2.2
@@ -451,6 +454,55 @@ fn test_sequence_arithmetic_wraps() -> i32
     assert seq_between(0xFFFFFFFF, 0xFFFFFFFE, 1), "inside across the wrap"
     assert seq_between(0, 0xFFFFFFFE, 1), "the far side of the wrap"
     assert not seq_between(1, 0xFFFFFFFE, 1), "the end is exclusive across the wrap"
+    0
+
+# The service's frame writer: Ethernet and IPv4 headers around the segment,
+# the checksum over the real addresses, and nothing written past the MTU.
+[[test]]
+fn test_frame_writer_wraps_a_segment_in_ipv4() -> i32
+    let empty: [0]u8 = []
+    var seg = Segment.new(44000, 80, 0x1234, 0x5678, TCP_SYN, 4096, empty)
+    match seg.add_mss(1460)
+        Ok(_) => pass
+        Err(_) => return 1
+    let frame: [u8] = @g_out
+    let link = NetInfo { mac: [1, 2, 3, 4, 5, 6], link_up: 1, device_type: 1, mtu: 1500 }
+    let dst_mac: MacAddr = [9, 9, 9, 9, 9, 9]
+    let n = match tcp_frame_write(frame, link, dst_mac, OUR_IP, PEER_IP, @seg)
+        Ok(n) => n
+        Err(_) => return 2
+    if n != ETH_PAYLOAD_OFF + 20 + seg.header_len()
+        return 3
+    if frame[12] != 0x08 or frame[13] != 0x00
+        return 4
+    let ip: [u8] = frame[ETH_PAYLOAD_OFF..n]
+    if ip[9] != 6 or ip[0] != 0x45
+        return 5
+    let body: [u8] = ip[20..ip.len]
+    match parse(body, OUR_IP, PEER_IP)
+        Ok(s) =>
+            if s.src_port != 44000 or s.dst_port != 80 or s.seq != 0x1234
+                return 6
+            if not s.has(TCP_SYN) or s.has(TCP_ACK)
+                return 7
+            match s.mss()
+                Some(m) =>
+                    if m != 1460
+                        return 8
+                None => return 9
+        Err(_) => return 10
+    # A segment the link MTU cannot carry is refused and writes nothing.
+    var small = link
+    small.mtu = 100
+    let big: [u8] = @g_out
+    frame[0] = 0xEE
+    let payload: [80]u8 = [7; 80]
+    let wide = Segment.new(1, 2, 0, 0, TCP_ACK, 0, payload)
+    match tcp_frame_write(big, small, dst_mac, OUR_IP, PEER_IP, @wide)
+        Ok(_) => return 11
+        Err(_) => pass
+    if big[0] != 0xEE
+        return 12
     0
 
 [[test]]

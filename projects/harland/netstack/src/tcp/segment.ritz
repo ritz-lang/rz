@@ -20,7 +20,9 @@
 
 import netstack.bytes { be16_get, be16_put, be32_get, be32_put }
 import netstack.checksum { inet_sum, inet_sum_word, inet_fold }
-import netstack.ipv4 { IPPROTO_TCP, IPV4_TOTAL_MAX }
+import netstack.ethernet { MacAddr, SendError, ETH_PAYLOAD_OFF }
+import netstack.ipv4 { IPPROTO_TCP, IPV4_HEADER_MIN, IPV4_TOTAL_MAX, IpProto, ipv4_frame_write }
+import driver_abi.link { NetInfo }
 
 pub const TCP_HEADER_MIN: i64 = 20
 pub const TCP_OPTIONS_MAX: i64 = 40
@@ -38,13 +40,13 @@ pub const TCP_ECE: u8 = 0x40
 pub const TCP_CWR: u8 = 0x80
 
 # Option kinds (RFC 9293 section 3.1).
-const OPT_END: u8 = 0
-const OPT_NOP: u8 = 1
-const OPT_MSS: u8 = 2
-const OPT_WINDOW_SCALE: u8 = 3
-const OPT_SACK_PERMITTED: u8 = 4
-const OPT_SACK: u8 = 5
-const OPT_TIMESTAMPS: u8 = 8
+const TCP_OPT_END: u8 = 0
+const TCP_OPT_NOP: u8 = 1
+const TCP_OPT_MSS: u8 = 2
+const TCP_OPT_WINDOW_SCALE: u8 = 3
+const TCP_OPT_SACK_PERMITTED: u8 = 4
+const TCP_OPT_SACK: u8 = 5
+const TCP_OPT_TIMESTAMPS: u8 = 8
 
 # A SACK option is its kind and length byte, then eight bytes per block.
 const SACK_OPTION_FIXED: i64 = 2
@@ -155,7 +157,7 @@ impl Segment
 
     # The negotiated MSS, when the peer sent a well-formed one.
     pub fn mss(self: @Segment) -> Option<u16>
-        let slot = match option_at(self, OPT_MSS)
+        let slot = match option_at(self, TCP_OPT_MSS)
             Some(o) => o
             None => return None
         if slot.len != 4
@@ -166,7 +168,7 @@ impl Segment
     # The window-scale shift, when the peer sent one. A legal value is
     # 0..=14 (RFC 7323); the shift is the caller's to clamp.
     pub fn window_scale(self: @Segment) -> Option<u8>
-        let slot = match option_at(self, OPT_WINDOW_SCALE)
+        let slot = match option_at(self, TCP_OPT_WINDOW_SCALE)
             Some(o) => o
             None => return None
         if slot.len != 3
@@ -176,13 +178,13 @@ impl Segment
 
     # True when the peer's SYN carried SACK-permitted.
     pub fn sack_permitted(self: @Segment) -> bool
-        match option_at(self, OPT_SACK_PERMITTED)
+        match option_at(self, TCP_OPT_SACK_PERMITTED)
             Some(o) => o.len == 2
             None => false
 
     # The timestamps option's values, when the peer sent a well-formed one.
     pub fn timestamps(self: @Segment) -> Option<Timestamps>
-        let slot = match option_at(self, OPT_TIMESTAMPS)
+        let slot = match option_at(self, TCP_OPT_TIMESTAMPS)
             Some(o) => o
             None => return None
         if slot.len != 10
@@ -197,12 +199,12 @@ impl Segment
         var i: i64 = 0
         while i < self.options_len
             let kind = opts[i]
-            if kind == OPT_END
+            if kind == TCP_OPT_END
                 return count
             let step = match option_step(opts, i, self.options_len)
                 Some(n) => n
                 None => return count
-            if kind == OPT_SACK and step >= SACK_OPTION_FIXED + SACK_BLOCK_BYTES
+            if kind == TCP_OPT_SACK and step >= SACK_OPTION_FIXED + SACK_BLOCK_BYTES
                 count += (step - SACK_OPTION_FIXED) / SACK_BLOCK_BYTES
             i += step
         count
@@ -216,12 +218,12 @@ impl Segment
         var i: i64 = 0
         while i < self.options_len
             let kind = opts[i]
-            if kind == OPT_END
+            if kind == TCP_OPT_END
                 return None
             let step = match option_step(opts, i, self.options_len)
                 Some(n) => n
                 None => return None
-            if kind == OPT_SACK
+            if kind == TCP_OPT_SACK
                 let blocks: i64 = (step - SACK_OPTION_FIXED) / SACK_BLOCK_BYTES
                 if index < seen + blocks
                     let at = i + SACK_OPTION_FIXED + (index - seen) * SACK_BLOCK_BYTES
@@ -235,7 +237,7 @@ impl Segment
     # Append an MSS option: kind 2, length 4.
     pub fn add_mss(self: @&Segment, mss: u16) -> Result<(), SegError>
         let at = self.reserve(4)?
-        self.options[at] = OPT_MSS
+        self.options[at] = TCP_OPT_MSS
         self.options[at + 1] = 4
         be16_put(@self.options, at + 2, mss)
         Ok(())
@@ -243,7 +245,7 @@ impl Segment
     # Append a window-scale option: kind 3, length 3.
     pub fn add_window_scale(self: @&Segment, shift: u8) -> Result<(), SegError>
         let at = self.reserve(3)?
-        self.options[at] = OPT_WINDOW_SCALE
+        self.options[at] = TCP_OPT_WINDOW_SCALE
         self.options[at + 1] = 3
         self.options[at + 2] = shift
         Ok(())
@@ -251,14 +253,14 @@ impl Segment
     # Append a SACK-permitted option: kind 4, length 2.
     pub fn add_sack_permitted(self: @&Segment) -> Result<(), SegError>
         let at = self.reserve(2)?
-        self.options[at] = OPT_SACK_PERMITTED
+        self.options[at] = TCP_OPT_SACK_PERMITTED
         self.options[at + 1] = 2
         Ok(())
 
     # Append a timestamps option: kind 8, length 10, TSval then TSecr.
     pub fn add_timestamps(self: @&Segment, val: u32, ecr: u32) -> Result<(), SegError>
         let at = self.reserve(10)?
-        self.options[at] = OPT_TIMESTAMPS
+        self.options[at] = TCP_OPT_TIMESTAMPS
         self.options[at + 1] = 10
         be32_put(@self.options, at + 2, val)
         be32_put(@self.options, at + 6, ecr)
@@ -271,7 +273,7 @@ impl Segment
             return Err(SegError.BlockCount)
         let len = SACK_OPTION_FIXED + blocks.len * SACK_BLOCK_BYTES
         let at = self.reserve(len)?
-        self.options[at] = OPT_SACK
+        self.options[at] = TCP_OPT_SACK
         self.options[at + 1] = len as u8
         for i in 0..blocks.len
             let block = at + SACK_OPTION_FIXED + i * SACK_BLOCK_BYTES
@@ -282,13 +284,13 @@ impl Segment
     # Append a no-op: one byte, kind 1.
     pub fn add_nop(self: @&Segment) -> Result<(), SegError>
         let at = self.reserve(1)?
-        self.options[at] = OPT_NOP
+        self.options[at] = TCP_OPT_NOP
         Ok(())
 
     # Append an end-of-list byte: one byte, kind 0. Parsers stop here.
     pub fn add_eol(self: @&Segment) -> Result<(), SegError>
         let at = self.reserve(1)?
-        self.options[at] = OPT_END
+        self.options[at] = TCP_OPT_END
         Ok(())
 
     # Reserve `n` option bytes at the end of the area and return where
@@ -334,6 +336,25 @@ pub fn parse(bytes: [u8], src: u32, dst: u32) -> Result<Segment, SegError>
         segment.options[i] = bytes[TCP_HEADER_MIN + i]
     Ok(segment)
 
+# Build one Ethernet frame carrying `seg` from `src` to `dst`, sent to
+# `dst_mac` (the next hop's, from ARP). The segment is serialised after the
+# IPv4 header; the size limit is the link snapshot's MTU and the frame
+# buffer. Nothing is written when it does not fit. Ok is the frame length.
+pub fn tcp_frame_write(
+    frame: [u8], link: NetInfo, dst_mac: MacAddr,
+    src: u32, dst: u32, seg: @Segment
+) -> Result<i64, SendError>
+    let tcp_at = ETH_PAYLOAD_OFF + IPV4_HEADER_MIN
+    if frame.len <= tcp_at
+        return Err(SendError.TooBig)
+    let out = frame[tcp_at..frame.len]
+    let n = match seg.write_to(out, src, dst)
+        Ok(n) => n
+        Err(_) => return Err(SendError.TooBig)
+    if IPV4_HEADER_MIN + n > link.mtu as i64
+        return Err(SendError.TooBig)
+    ipv4_frame_write(frame, link, dst_mac, IpProto.Tcp, src, dst, n)
+
 # The one's-complement sum of the pseudo-header and `segment`, its
 # checksum field as it stands, before the final fold.
 fn tcp_sum(src: u32, dst: u32, segment: [u8]) -> u32
@@ -351,7 +372,7 @@ fn validate_options(opts: [u8]) -> Result<(), SegError>
     var i: i64 = 0
     while i < opts.len
         let kind = opts[i]
-        if kind == OPT_END
+        if kind == TCP_OPT_END
             return Ok(())
         let step = match option_step(opts, i, opts.len)
             Some(n) => n
@@ -366,7 +387,7 @@ fn option_step(opts: [u8], i: i64, len: i64) -> Option<i64>
     if i >= len
         return None
     let kind = opts[i]
-    if kind == OPT_NOP
+    if kind == TCP_OPT_NOP
         return Some(1)
     if i + 1 >= len
         return None
@@ -381,7 +402,7 @@ fn option_at(s: @Segment, kind: u8) -> Option<OptAt>
     var i: i64 = 0
     while i < s.options_len
         let here = opts[i]
-        if here == OPT_END
+        if here == TCP_OPT_END
             return None
         let step = match option_step(opts, i, s.options_len)
             Some(n) => n
