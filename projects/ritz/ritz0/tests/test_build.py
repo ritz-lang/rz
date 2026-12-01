@@ -586,6 +586,20 @@ a = { path = "../a" }
 # Cache Compiler Hash Tests
 # =============================================================================
 
+def _rewrite_compiler_file(path: Path, text: str) -> None:
+    """Rewrite a compiler file so its fingerprint stamp certainly changes.
+
+    ``cache._compiler_stamp`` trusts ``(path, mtime_ns, size)``. A filesystem
+    that records mtimes at coarse clock ticks gives two writes in the same
+    tick the same stamp, so a same-length rewrite would leave the cached
+    compiler hash valid; a real edit is not so constrained, but the test must
+    not depend on the host's timestamp resolution to notice it.
+    """
+    path.write_text(text)
+    stat = path.stat()
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+
+
 class TestCacheCompilerHash:
     """Test compiler hash for cache invalidation."""
 
@@ -635,7 +649,7 @@ class TestCacheCompilerHash:
         assert BuildCache(project_root=tmp_path).invalidate_if_compiler_changed() is True
         assert BuildCache(project_root=tmp_path).invalidate_if_compiler_changed() is False
 
-        emitter.write_text("# version 2")
+        _rewrite_compiler_file(emitter, "# version 2")
         assert BuildCache(project_root=tmp_path).invalidate_if_compiler_changed() is True
 
 
@@ -678,7 +692,7 @@ class TestCacheWholesaleInvalidation:
         from cache import BuildCache
 
         cache = self._seeded(tmp_path)
-        (tmp_path / "ritz0" / "emitter_llvmlite.py").write_text("# v2")
+        _rewrite_compiler_file(tmp_path / "ritz0" / "emitter_llvmlite.py", "# v2")
         fresh = BuildCache(project_root=tmp_path)
         assert fresh.invalidate_if_compiler_changed() is True
         left = sorted(p.name for p in cache.cache_dir.iterdir())
