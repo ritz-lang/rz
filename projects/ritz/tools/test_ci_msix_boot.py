@@ -147,6 +147,18 @@ def run(cmd):
             "1 packets transmitted, 1 received, 0% packet loss",
             "rtt min/avg/max = 0.512/0.512/0.512 ms",
         ], 0
+    if argv == ["ping", "-6", "-c", "3", "fec0::2"]:
+        fake = os.environ.get("FAKE_PING6")
+        if fake:
+            return [fake], 0
+        rx[0] += 3
+        return [
+            "8 bytes from fec0::2: icmp_seq=1 time=0.512 ms",
+            "8 bytes from fec0::2: icmp_seq=2 time=0.613 ms",
+            "8 bytes from fec0::2: icmp_seq=3 time=0.714 ms",
+            "3 packets transmitted, 3 received, 0% packet loss",
+            "rtt min/avg/max = 0.512/0.613/0.714 ms",
+        ], 0
     # /sys/net, served by netd through the kernel's service mount (#5097).
     if argv == ["cat", "/sys/net/eth0/rx_packets"]:
         return [str(rx[0])], 0
@@ -1290,6 +1302,7 @@ def test_vtd_shell_net_session_passes(tree):
     assert r.returncode == 0, r.stdout + r.stderr
     shell = r.stdout.split("===== msix boot (vtd-shell): ring-3 networking =====")[1].split("=====")[0]
     assert "PASS: `ping -c 3 10.0.2.2`" in shell
+    assert "PASS: `ping -6 -c 3 fec0::2`" in shell
     assert "PASS: the host listener on" in shell and "got one datagram `hello`" in shell
     assert "a second bind of live port" in shell and "FAIL" not in shell
     assert shell.count("from a new process rebinds the port") == 6
@@ -1303,13 +1316,14 @@ def test_vtd_shell_net_session_passes(tree):
     "env, want",
     [
         ({"FAKE_PING": "ping: timeout"}, "FAIL: `ping -c 3 10.0.2.2`"),
+        ({"FAKE_PING6": "ping: timeout"}, "FAIL: `ping -6 -c 3 fec0::2`"),
         ({"FAKE_EXIST": "udp-recv: net_bind: Errno.Io (-5)"},
          "answered Errno.Exist"),
         ({"FAKE_SHELL_BANNER": SHELL_OK.replace("[net] seat -> netd pid 2\r\n", "")},
          "FAIL: the kernel did not hand the frame seat to /bin/netd"),
         ({"FAKE_SHELL_BANNER": ""}, "FAIL: netd logged no lease"),
     ],
-    ids=["no-ping-reply", "second-bind-not-exist", "no-seat-handoff", "no-netd-lease"],
+    ids=["no-ping-reply", "no-ping6-reply", "second-bind-not-exist", "no-seat-handoff", "no-netd-lease"],
 )
 def test_vtd_shell_check_fails(tree, env, want):
     r = _run(tree, PASSED, env_extra=env, boots="vtd-shell")

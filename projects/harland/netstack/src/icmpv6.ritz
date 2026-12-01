@@ -13,6 +13,9 @@
 
 import netstack.bytes { be16_get, be16_put, be32_get, be32_put }
 import netstack.checksum { inet_v6_pseudo_sum, inet_sum, inet_fold }
+import netstack.ethernet { MacAddr, EtherType, SendError, ETH_PAYLOAD_OFF, eth_header_write }
+import netstack.ipv6 { NextHeader, IPV6_HEADER_LEN, IPV6_DEFAULT_HOP_LIMIT, ipv6_header_write }
+import driver_abi.link { NetInfo }
 import ritzlib.net_addr { Ipv6Addr }
 import ritzlib.option { Option }
 
@@ -276,6 +279,38 @@ pub fn icmpv6_echo_respond(
                 Ok(len) => EchoRespond.Reply(len)
                 Err(_) => EchoRespond.TooBig
         None => EchoRespond.Ignore
+
+# Build one Ethernet frame from `src` to `dst` carrying `message`, a whole
+# ICMPv6 message. The checksum field is rebuilt over the real pseudo-header,
+# so a caller that shaped the message without knowing the source (netd's
+# APP_PING over IPv6) gets wire bytes the receiver verifies. Ok is the frame
+# length; nothing is written when the message is too short to hold the
+# ICMPv6 header, or does not fit the link MTU or the buffer.
+pub fn icmpv6_message_frame_write(
+    frame: [u8],
+    link: NetInfo,
+    dst_mac: MacAddr,
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    message: [u8]
+) -> Result<i64, SendError>
+    if message.len < ICMPV6_MIN_MSG
+        return Err(SendError.TooBig)
+    let msg_at = ETH_PAYLOAD_OFF + IPV6_HEADER_LEN
+    let total = IPV6_HEADER_LEN + message.len
+    if total > link.mtu as i64 or msg_at + message.len > frame.len
+        return Err(SendError.TooBig)
+    for i in 0..message.len
+        frame[msg_at + i] = message[i]
+    be16_put(frame, msg_at + 2, 0)
+    be16_put(frame, msg_at + 2, icmpv6_checksum(@src, @dst, frame[msg_at..msg_at + message.len]))
+    let packet = frame[ETH_PAYLOAD_OFF..frame.len]
+    let next = NextHeader.Icmpv6
+    match ipv6_header_write(packet, src, dst, next, IPV6_DEFAULT_HOP_LIMIT, message.len)
+        Ok(_) => pass
+        Err(_) => return Err(SendError.TooBig)
+    eth_header_write(frame, dst_mac, link.mac, EtherType.Ipv6)?
+    Ok(ETH_PAYLOAD_OFF + total)
 
 # Write a Destination Unreachable for `invoking`.
 pub fn icmpv6_destination_unreachable_write(

@@ -7,12 +7,18 @@
 # anything that is not an echo request is left alone.
 
 import netstack.bytes { be16_get }
+import netstack.ethernet { MacAddr, EtherType, SendError, ETH_PAYLOAD_OFF, eth_demux }
+import netstack.ipv6 { Ipv6Chain, NextHeader, IPV6_HEADER_LEN, ipv6_chain }
 import netstack.icmpv6 {
     ICMPV6_MIN_MSG, Icmpv6Message, Icmpv6Drop, Icmpv6WriteError, EchoRespond,
     icmpv6_parse, icmpv6_echo_request_write, icmpv6_echo_reply_write,
     icmpv6_packet_too_big_write, icmpv6_echo_respond, icmpv6_checksum_valid,
+    icmpv6_message_frame_write,
 }
+import driver_abi.link { NetInfo }
 import ritzlib.net_addr { Ipv6Addr }
+
+var g_frame: [2048]u8
 
 const ECHO_ID: u16 = 0x1234
 const ECHO_SEQ: u16 = 7
@@ -217,4 +223,103 @@ fn test_bare_header_fits_the_minimum_buffer() -> i32
     let d = responder()
     match icmpv6_echo_respond(out, @s, @d, request_message(n))
         EchoRespond.Reply(len) => if len == ICMPV6_MIN_MSG then 0 else 1
+        _ => 1
+
+# ============================================================================
+# The whole-frame build: IPv6 and Ethernet around a caller's message
+# ============================================================================
+
+fn our_mac() -> MacAddr
+    [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
+
+fn peer_mac() -> MacAddr
+    [0x52, 0x54, 0x00, 0xAA, 0xBB, 0xCC]
+
+fn link() -> NetInfo
+    NetInfo { mac: our_mac(), link_up: 1, device_type: 1, mtu: 1500 }
+
+# The host the app shaped its message with; it is not the sender on the wire.
+fn placeholder() -> Ipv6Addr
+    Ipv6Addr.from_segments([0xFE80, 0, 0, 0, 0, 0, 0, 3])
+
+# Build a frame for `message` sent from responder() to requester().
+fn frame_of(message: [u8]) -> i64
+    let frame: [u8] = @g_frame
+    let s = responder()
+    let d = requester()
+    match icmpv6_message_frame_write(frame, link(), peer_mac(), s, d, message)
+        Ok(n) => n
+        Err(_) => 0
+
+# The frame is IPv6, the header names the real sender, and its ICMPv6
+# checksum is over that sender -- not the placeholder the message was
+# shaped with.
+[[test]]
+fn test_message_frame_stamps_the_real_pseudo_header() -> i32
+    let out: [u8] = @g_request
+    let fake_s = placeholder()
+    let fake_d = requester()
+    let n = wrote(icmpv6_echo_request_write(out, @fake_s, @fake_d, ECHO_ID, ECHO_SEQ, "abcdefgh"))
+    let frame: [u8] = @g_frame
+    let len = frame_of(request_slice(n))
+    if len == 0
+        return 1
+    let eth = match eth_demux(frame[0..len], peer_mac())
+        Ok(e) => e
+        Err(_) => return 2
+    if eth.ethertype != EtherType.Ipv6
+        return 3
+    let pkt = match ipv6_chain(eth.payload)
+        Ok(p) => p
+        Err(_) => return 4
+    let real_s = responder()
+    let real_d = requester()
+    if not pkt.src.equals(@real_s) or not pkt.dst.equals(@real_d)
+        return 5
+    match pkt.chain
+        Ipv6Chain.Upper(next, upper) =>
+            if next != NextHeader.Icmpv6
+                return 6
+            if not icmpv6_checksum_valid(@real_s, @real_d, upper)
+                return 7
+            if icmpv6_checksum_valid(@fake_s, @fake_d, upper)
+                return 8
+            match icmpv6_parse(@real_s, @real_d, upper)
+                Ok(m) =>
+                    match m
+                        Icmpv6Message.EchoRequest { id, seq, data } =>
+                            let ok = id == ECHO_ID and seq == ECHO_SEQ
+                            if ok and data.len == 8 and data[0] == 'a' as u8
+                                0
+                            else
+                                9
+                        _ => 10
+                Err(_) => 11
+        _ => 12
+
+# The frame's length is the Ethernet header plus the IPv6 header plus the
+# message.
+[[test]]
+fn test_message_frame_length() -> i32
+    let out: [u8] = @g_request
+    let s = responder()
+    let d = requester()
+    let n = wrote(icmpv6_echo_request_write(out, @s, @d, ECHO_ID, ECHO_SEQ, "12345678"))
+    let len = frame_of(request_slice(n))
+    if len != ETH_PAYLOAD_OFF + IPV6_HEADER_LEN + n
+        return 1
+    0
+
+# A message shorter than the ICMPv6 header is refused without writing.
+[[test]]
+fn test_message_frame_refuses_a_short_message() -> i32
+    match frame_of(request_slice(4))
+        0 => 0
+        _ => 1
+
+# A message that would push the packet past the link MTU is refused.
+[[test]]
+fn test_message_frame_refuses_an_oversize_packet() -> i32
+    match frame_of(request_slice(1500))
+        0 => 0
         _ => 1

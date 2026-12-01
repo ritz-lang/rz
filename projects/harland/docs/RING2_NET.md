@@ -393,10 +393,10 @@ The service stores only the options the ACK contains. A missing router leaves th
 
 An `0x86DD` frame goes to `netstack/src/ipv6.ritz`'s `ipv6_chain`, which
 walks past the extension headers and hands on the upper layer by next
-header. UDP (17) goes to `udp6_parse`; ICMPv6 (58) is parsed by
-`ndp_parse` and a Neighbor or Router Advertisement is fed to the
-neighbour cache. Any other upper layer, a fragment, and an ESP payload
-are dropped and counted.
+header. UDP (17) goes to `udp6_parse`. ICMPv6 (58) is first tried as
+Neighbor/Router Discovery (`ndp_parse`) and fed to the neighbour cache;
+an echo request or reply then goes to `icmpv6_parse`. Any other upper
+layer, a fragment, and an ESP payload are dropped and counted.
 
 The IPv6 UDP checksum is mandatory (RFC 8200 section 8.1): it covers a
 pseudo-header of the source and destination addresses, the payload
@@ -420,6 +420,25 @@ MAC, so an unresolved destination goes to
 cache miss is the remaining NDP work. The QEMU fixture puts the guest at
 `fec0::15`, the gateway at `fec0::2` and the DNS server at `fec0::3` on
 the `fec0::/64` link; SLAAC (#5373) will replace that static source.
+
+## ICMPv6 echo over the app exchange
+
+`ping -6` uses the same one-in-flight `APP_PING` as IPv4, but the
+exchange carries what the app built. The request payload is a whole ICMPv6
+echo request (`indium/user/ping_cli.ritz` `build_echo_request`); netd
+stamps this host's IPv6 source, rebuilds the pseudo-header checksum
+(`netstack/src/icmpv6.ritz` `icmpv6_message_frame_write`), and sends it to
+the peer's neighbour-cache MAC, falling back to slirp's host MAC. The
+identifier and sequence in that message are what the reply must echo.
+
+`EV_PING_REPLY` carries the whole received IPv6 packet. The app parses the
+fixed header for the pseudo-header addresses and applies
+`match_reply`'s source/identifier/sequence/checksum rule through
+`match_packet_reply`, so a stray, late or duplicate reply is dropped. An
+inbound ICMPv6 echo request addressed to this host is answered with
+`icmpv6_echo_respond` (the addresses swapped, the checksum over the
+reply's pseudo-header). The deadline, the one terminal event and the
+`Errno.Io` timeout are the IPv4 path's.
 
 ## Wall clock (SNTP)
 
@@ -741,7 +760,7 @@ The first cutover runs four ring-3 programs. They are distribution apps in `proj
 
 `udp-recv` binds the local port it was given. It waits for one `EV_DATAGRAM` on that handle, prints the payload and the peer address and port from that descriptor, then `net_close`.
 
-`ping [-c N] <address>` sends one `APP_PING` a second and prints each reply's payload length, peer, sequence and round-trip time (`N bytes from A: icmp_seq=S time=T ms`). A probe with no reply by its deadline prints `no reply for icmp_seq=S`. `-c N` stops after N probes and ends with the transmitted/received/loss line and the rtt min/avg/max line; with no `-c` it runs until Ctrl-C, which the console delivers to the foreground tool as status 130. Exit status is 0 if any reply arrived, 1 if none, and an attach failure exits its errno (NoDev is 19). Time is `CLOCK_MONOTONIC` (`ritzlib.timer`), not a count of poll rounds, and the tool parks in `ShmWait` between replies. Each probe is a separate `APP_PING`, and netd's fresh ICMP identifier per echo plus libnet's request id match a reply to its own probe, so a late reply to the previous probe is dropped rather than taken for the next one's.
+`ping [-6] [-c N] <address>` sends one `APP_PING` a second and prints each reply's payload length, peer, sequence and round-trip time (`N bytes from A: icmp_seq=S time=T ms`). An IPv6 literal (or `-6`) pings over ICMPv6, whose request message the tool builds and netd frames. A probe with no reply by its deadline prints `no reply for icmp_seq=S`. `-c N` stops after N probes and ends with the transmitted/received/loss line and the rtt min/avg/max line; with no `-c` it runs until Ctrl-C, which the console delivers to the foreground tool as status 130. Exit status is 0 if any reply arrived, 1 if none, and an attach failure exits its errno (NoDev is 19). Time is `CLOCK_MONOTONIC` (`ritzlib.timer`), not a count of poll rounds, and the tool parks in `ShmWait` between replies. Each probe is a separate `APP_PING`, and netd's fresh ICMP identifier per echo plus libnet's request id match a reply to its own probe, so a late reply to the previous probe is dropped rather than taken for the next one's.
 
 `udp-echo` binds the port it was given, or 7 with no argument, and sends every datagram it receives back to its sender's address and port. It runs until it is killed. It is the app end of the UDP round trip in Rollout: the kernel spawns it with no argument. While it waits for a datagram or a bind reply it parks in one `ShmWait` (229) on its exchange (`net_attach.ritz` `wait_data`), not a yield loop, and it prints nothing per datagram, so a round trip costs only the path's switches and syscalls.
 
