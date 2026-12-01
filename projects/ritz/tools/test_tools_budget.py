@@ -107,9 +107,12 @@ MEASURED_SUITE_CPU_S = 1537.6
 # builder packages, the compiler-name guard and ritz-sec among the cars.  The
 # cap moved to 4,000 (+4.9%) to match the reading; the CPU cap is unchanged.
 MEASURED_TESTS = 3813
-# The costliest file is test_cas_harness_and_inprocess_units.py, an in-process
-# compile cost of 153.5 raw / 0.487 = 315.2 normalised CPU-s.  The default
-# must clear it; test_ci_msix_boot.py, the file #5059 cut, reads 55.6.
+# The costliest file is test_cas_harness_and_inprocess_units.py: the default
+# was sized from its #5059 reading of 153.5 raw / 0.487 = 315.2 normalised.
+# By 2026-12-01 the trains' ritz0 compile-cost growth took it to 179.5 raw /
+# the pinned 0.497 = 361.2, over the default; tools_budget.toml carries an
+# override for it until #5422 sizes it back under the default.  This reading
+# still guards the default; test_ci_msix_boot.py, the file #5059 cut, is 55.6.
 MEASURED_HOT_FILE_CPU_S = 315.2
 
 
@@ -140,8 +143,12 @@ def test_real_budget_default_clears_the_hottest_file():
 
 def _suite_report(total: float, files: int = 20) -> dict:
     """A whole suite costing `total` CPU-s, spread so no file trips the
-    per-file cap."""
-    return report({f"test_planted_{i}.py": total / files for i in range(files)})
+    per-file cap.  A whole report carries every budgeted file, overrides
+    included: the checker rejects an override whose file is missing."""
+    costs = {f"test_planted_{i}.py": total / files for i in range(files)}
+    for name in ctb.load_budget(BUDGET)["file"].get("override", {}):
+        costs[name] = 0.0
+    return report(costs)
 
 
 @pytest.mark.unit
