@@ -1,0 +1,512 @@
+# lib/resolve_toml.ritz - /etc/resolve.toml: the resolver's configuration file
+#
+# `resolvd` reads one TOML file at start and on `resolvctl reload`.  It names
+# the default servers (or `"dhcp"` for the lease), the per-attempt deadline
+# and tries, split-DNS rules, client profiles and an optional hosts file.
+# The file is parsed with ritzlib.toml and validated here; nothing unknown is
+# ignored.  A missing file is the DHCP default with no rules, not an error.
+#
+# Schema:
+#     [default]              servers = ["10.0.0.53"] or "dhcp"
+#                            timeout = 2000        milliseconds
+#                            tries = 3
+#     [[rule]]               suffix = "corp.example.com"
+#                            servers = ["10.0.0.53"]
+#     [[profile]]            name = "corp"
+#                            rules = ["corp.example.com"]   suffixes it allows
+#                            servers = ["10.0.0.53"]        optional override
+#     [hosts]                path = "/etc/hosts"
+#     hosts_path = "/etc/hosts"    the same, without the table
+#
+# An address is an IP literal (a port may follow as `ip:port`); a bare
+# address answers on port 53.  Errors carry the source line they came from.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { IpAddr, SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.toml {
+    TomlDocument, TomlEntry, TomlError, TomlValue, toml_parse,
+}
+
+import lib.name { canonical_name }
+import lib.policy { ClientProfile, Policy, client_profile, policy_new }
+import lib.resolver {
+    ResolveConfig, resolve_config_default, resolve_config_with,
+}
+import lib.toml_positions {
+    Block, block_at, block_or, line_of_key, line_of_text, line_of_top_key,
+}
+
+# Where the resolver looks for its file.
+pub const CONFIG_PATH: StrView = "/etc/resolve.toml"
+
+# The port a bare address in the file answers on.
+const DNS_PORT: u16 = 53
+
+# Why a configuration file was rejected.  Every variant but `Unreadable` and
+# `Syntax` names the line the offending text is on.
+pub enum ResolveFileError
+    Unreadable(Errno)                 # the file exists but could not be read
+    Syntax(TomlError)                 # the TOML parser rejected the text
+    UnknownKey(i64, String)           # line, the key
+    MissingKey(i64, String)           # line, the key
+    BadValue(i64, String)             # line, the key
+    BadAddress(i64, String)           # line, the text
+    DuplicateSuffix(i64, String)      # line, the suffix
+    DuplicateProfile(i64, String)     # line, the name
+    DuplicateHosts(i64)               # line of the second spelling
+
+impl ResolveFileError
+    # The failure as one line, naming the file line when there is one.
+    pub fn describe(self: ResolveFileError) -> String
+        match self
+            Unreadable(e) =>
+                var out: String = string_new()
+                let why: StrView = e.message()
+                format_into(@&out, "cannot read config: {why}")
+                out
+            Syntax(e) =>
+                var out: String = string_new()
+                let line: i64 = e.line
+                let why: StrView = e.message()
+                format_into(@&out, "config line {line}: {why}")
+                out
+            UnknownKey(line, key) =>
+                var out: String = string_new()
+                format_into(@&out, "config line {line}: unknown key '{key.as_view()}'")
+                out
+            MissingKey(line, key) =>
+                var out: String = string_new()
+                format_into(@&out, "config line {line}: missing key '{key.as_view()}'")
+                out
+            BadValue(line, key) =>
+                var out: String = string_new()
+                format_into(@&out, "config line {line}: bad value for '{key.as_view()}'")
+                out
+            BadAddress(line, text) =>
+                var out: String = string_new()
+                format_into(@&out, "config line {line}: '{text.as_view()}' is not an IP address")
+                out
+            DuplicateSuffix(line, suffix) =>
+                var out: String = string_new()
+                format_into(@&out, "config line {line}: duplicate suffix '{suffix.as_view()}'")
+                out
+            DuplicateProfile(line, name) =>
+                var out: String = string_new()
+                format_into(@&out, "config line {line}: duplicate profile '{name.as_view()}'")
+                out
+            DuplicateHosts(line) =>
+                var out: String = string_new()
+                format_into(@&out, "config line {line}: hosts path given twice")
+                out
+
+# The parsed file, and the D6 values a service installs from it.
+pub struct ResolveFile
+    policy: Policy
+    timeout_ms: u64
+    tries: i64
+    hosts_path: Option<String>
+    dhcp: bool                  # the default server set comes from the lease
+
+# The default a missing file names: the DHCP lease, no rules, no profiles.
+pub fn resolve_file_default() -> ResolveFile
+    let defaults: ResolveConfig = resolve_config_default()
+    ResolveFile {
+        policy: policy_new(),
+        timeout_ms: defaults.timeout_ms,
+        tries: defaults.tries,
+        hosts_path: None,
+        dhcp: true,
+    }
+
+# Read `path` and parse it.  A missing file is the DHCP default, not an error.
+pub fn load_resolve_file(path: StrView) -> Result<ResolveFile, ResolveFileError>
+    match read_file(path)
+        Ok(text) => parse_resolve_file(text.as_view())
+        Err(e) =>
+            match e
+                Errno.NoEnt => Ok(resolve_file_default())
+                _ => Err(ResolveFileError.Unreadable(e))
+
+# Parse the file's text into the policy and knobs a resolver uses.
+pub fn parse_resolve_file(text: StrView) -> Result<ResolveFile, ResolveFileError>
+    let doc: TomlDocument = match toml_parse(text)
+        Ok(d) => d
+        Err(e) => return Err(ResolveFileError.Syntax(e))
+    var file: ResolveFile = resolve_file_default()
+    let top: Span<TomlEntry> = doc.entries()
+    for i in 0..top.len
+        let entry: *TomlEntry = top.get_ptr(i)
+        let key: StrView = entry.key.as_view()
+        let value: @TomlValue = @entry.value
+        if key.eq("default")
+            parse_default(value, text, @&file)?
+        else if key.eq("rule")
+            parse_rules(value, text, @&file)?
+        else if key.eq("profile")
+            parse_profiles(value, text, @&file)?
+        else if key.eq("hosts")
+            parse_hosts_section(value, text, @&file)?
+        else if key.eq("hosts_path")
+            parse_hosts_path(value, text, @&file)?
+        else
+            let line: i64 = line_of_top_key(text, key)
+            return Err(ResolveFileError.UnknownKey(line, string_from(key)))
+    Ok(file)
+
+impl ResolveFile
+    # The name policy the file describes.
+    pub fn policy(self: @ResolveFile) -> @Policy
+        @self.policy
+
+    # The per-attempt deadline in milliseconds.
+    pub fn timeout_ms(self: @ResolveFile) -> u64
+        self.timeout_ms
+
+    # The attempts allowed per server.
+    pub fn tries(self: @ResolveFile) -> i64
+        self.tries
+
+    # The D6 config carrying the file's deadline and tries.
+    pub fn config(self: @ResolveFile) -> ResolveConfig
+        resolve_config_with(self.timeout_ms, self.tries)
+
+    # The hosts file the file names, if any.
+    pub fn hosts_path(self: @ResolveFile) -> Option<StrView>
+        match self.hosts_path
+            Some(path) => Some(path.as_view())
+            None => None
+
+    # True when the default servers come from the DHCP lease.
+    pub fn uses_dhcp(self: @ResolveFile) -> bool
+        self.dhcp
+
+# =============================================================================
+# Sections
+# =============================================================================
+
+fn parse_default(value: @TomlValue, text: StrView,
+                 file: @&ResolveFile) -> Result<(), ResolveFileError>
+    let block: Block = match block_at(text, "default", false, 0)
+        Some(b) => b
+        None => Block {
+            header_line: line_of_top_key(text, "default"),
+            body_start: 0,
+            body_end: 0,
+        }
+    if not value.is_table()
+        return Err(ResolveFileError.BadValue(block.header_line, string_from("default")))
+    let fields: Span<TomlEntry> = value.fields()
+    for i in 0..fields.len
+        let entry: *TomlEntry = fields.get_ptr(i)
+        let key: StrView = entry.key.as_view()
+        let line: i64 = line_of_key(text, block, key)
+        let field: @TomlValue = @entry.value
+        if key.eq("servers")
+            parse_default_servers(field, text, block, file)?
+        else if key.eq("timeout")
+            let n: i64 = positive_integer(field, line, "timeout")?
+            file.timeout_ms = n as u64
+        else if key.eq("tries")
+            file.tries = positive_integer(field, line, "tries")?
+        else
+            return Err(ResolveFileError.UnknownKey(line, string_from(key)))
+    Ok(())
+
+fn parse_default_servers(value: @TomlValue, text: StrView, block: Block,
+                         file: @&ResolveFile) -> Result<(), ResolveFileError>
+    let line: i64 = line_of_key(text, block, "servers")
+    match value.get_string()
+        Some(s) =>
+            if not s.eq("dhcp")
+                return Err(ResolveFileError.BadValue(line, string_from("servers")))
+            Ok(())
+        None =>
+            install_default_servers(value, text, block, file)
+
+fn install_default_servers(value: @TomlValue, text: StrView, block: Block,
+                           file: @&ResolveFile) -> Result<(), ResolveFileError>
+    let servers: Vec<SocketAddr> = server_list(value, text, block, "servers")?
+    # DNS.md: an empty list means the servers the DHCP lease names.
+    if servers.len == 0
+        return Ok(())
+    file.dhcp = false
+    file.policy.set_lease_servers(servers)
+    Ok(())
+
+# The fields one `[[rule]]` declares, before they are validated.
+struct RuleSpec
+    suffix: Option<String>
+    servers: Option<Vec<SocketAddr>>
+
+fn rule_spec(item: @TomlValue, text: StrView, block: Block) -> Result<RuleSpec, ResolveFileError>
+    var suffix: Option<String> = None
+    var servers: Option<Vec<SocketAddr>> = None
+    let fields: Span<TomlEntry> = item.fields()
+    for j in 0..fields.len
+        let entry: *TomlEntry = fields.get_ptr(j)
+        let key: StrView = entry.key.as_view()
+        let line: i64 = line_of_key(text, block, key)
+        let field: @TomlValue = @entry.value
+        if key.eq("suffix")
+            match field.get_string()
+                Some(s) => suffix = Some(string_from(s))
+                None => return Err(ResolveFileError.BadValue(line, string_from("suffix")))
+        else if key.eq("servers")
+            let list: Vec<SocketAddr> = server_list(field, text, block, "servers")?
+            servers = Some(list)
+        else
+            return Err(ResolveFileError.UnknownKey(line, string_from(key)))
+    Ok(RuleSpec { suffix: suffix, servers: servers })
+
+fn parse_rules(value: @TomlValue, text: StrView,
+               file: @&ResolveFile) -> Result<(), ResolveFileError>
+    if not is_array(value)
+        let line: i64 = line_of_top_key(text, "rule")
+        return Err(ResolveFileError.BadValue(line, string_from("rule")))
+    var seen: Vec<String> = vec_new<String>()
+    let count: i64 = value.array_len()
+    for i in 0..count
+        let block: Block = block_or(
+            block_at(text, "rule", true, i), line_of_top_key(text, "rule"))
+        let item: @TomlValue = match value.get_index(i)
+            Some(x) => x
+            None => return Ok(())
+        if not item.is_table()
+            return Err(ResolveFileError.BadValue(block.header_line, string_from("rule")))
+        let spec: RuleSpec = rule_spec(item, text, block)?
+        let suffix_opt: Option<String> = spec.suffix
+        let servers_opt: Option<Vec<SocketAddr>> = spec.servers
+        let suffix_text: String = match suffix_opt
+            Some(s) => s
+            None => return Err(ResolveFileError.MissingKey(
+                block.header_line, string_from("suffix")))
+        let server_set: Vec<SocketAddr> = match servers_opt
+            Some(s) => s
+            None => return Err(ResolveFileError.MissingKey(
+                block.header_line, string_from("servers")))
+        let canonical: String = canonical_name(suffix_text.as_view())
+        if has_string(@seen, canonical.as_view())
+            let line: i64 = line_of_key(text, block, "suffix")
+            return Err(ResolveFileError.DuplicateSuffix(
+                line, string_from(canonical.as_view())))
+        seen.push(canonical)
+        file.policy.add_rule(suffix_text.as_view(), server_set)
+    Ok(())
+
+# The fields one `[[profile]]` declares, before they are validated.
+struct ProfileSpec
+    name: Option<String>
+    name_line: i64
+    rules: Option<Vec<String>>
+    servers: Option<Vec<SocketAddr>>
+
+fn profile_spec(item: @TomlValue, text: StrView,
+                block: Block) -> Result<ProfileSpec, ResolveFileError>
+    var name: Option<String> = None
+    var name_line: i64 = block.header_line
+    var rules: Option<Vec<String>> = None
+    var servers: Option<Vec<SocketAddr>> = None
+    let fields: Span<TomlEntry> = item.fields()
+    for j in 0..fields.len
+        let entry: *TomlEntry = fields.get_ptr(j)
+        let key: StrView = entry.key.as_view()
+        let line: i64 = line_of_key(text, block, key)
+        let field: @TomlValue = @entry.value
+        if key.eq("name")
+            match field.get_string()
+                Some(s) =>
+                    name = Some(string_from(s))
+                    name_line = line
+                None => return Err(ResolveFileError.BadValue(line, string_from("name")))
+        else if key.eq("rules")
+            let list: Vec<String> = string_list(field, text, block, "rules")?
+            rules = Some(list)
+        else if key.eq("servers")
+            let list: Vec<SocketAddr> = server_list(field, text, block, "servers")?
+            servers = Some(list)
+        else
+            return Err(ResolveFileError.UnknownKey(line, string_from(key)))
+    Ok(ProfileSpec {
+        name: name,
+        name_line: name_line,
+        rules: rules,
+        servers: servers,
+    })
+
+fn parse_profiles(value: @TomlValue, text: StrView,
+                  file: @&ResolveFile) -> Result<(), ResolveFileError>
+    if not is_array(value)
+        let line: i64 = line_of_top_key(text, "profile")
+        return Err(ResolveFileError.BadValue(line, string_from("profile")))
+    var seen: Vec<String> = vec_new<String>()
+    let count: i64 = value.array_len()
+    for i in 0..count
+        let block: Block = block_or(
+            block_at(text, "profile", true, i), line_of_top_key(text, "profile"))
+        let item: @TomlValue = match value.get_index(i)
+            Some(x) => x
+            None => return Ok(())
+        if not item.is_table()
+            return Err(ResolveFileError.BadValue(block.header_line, string_from("profile")))
+        let spec: ProfileSpec = profile_spec(item, text, block)?
+        let name_opt: Option<String> = spec.name
+        let rules_opt: Option<Vec<String>> = spec.rules
+        let servers_opt: Option<Vec<SocketAddr>> = spec.servers
+        let name_text: String = match name_opt
+            Some(s) => s
+            None => return Err(ResolveFileError.MissingKey(
+                block.header_line, string_from("name")))
+        let suffixes: Vec<String> = match rules_opt
+            Some(s) => s
+            None => return Err(ResolveFileError.MissingKey(
+                block.header_line, string_from("rules")))
+        let canonical: String = canonical_name(name_text.as_view())
+        if has_string(@seen, canonical.as_view())
+            return Err(ResolveFileError.DuplicateProfile(
+                spec.name_line, string_from(name_text.as_view())))
+        seen.push(canonical)
+        var profile: ClientProfile = client_profile(name_text.as_view())
+        for k in 0..suffixes.len
+            profile.allow(suffixes[k].as_view())
+        match servers_opt
+            Some(servers_list) =>
+                for k in 0..suffixes.len
+                    profile.add_rule(suffixes[k].as_view(), servers_list.clone())
+            None =>
+                pass
+        file.policy.add_profile(profile)
+    Ok(())
+
+fn parse_hosts_section(value: @TomlValue, text: StrView,
+                       file: @&ResolveFile) -> Result<(), ResolveFileError>
+    let block: Block = match block_at(text, "hosts", false, 0)
+        Some(b) => b
+        None => Block {
+            header_line: line_of_top_key(text, "hosts"),
+            body_start: 0,
+            body_end: 0,
+        }
+    if not value.is_table()
+        return Err(ResolveFileError.BadValue(block.header_line, string_from("hosts")))
+    let fields: Span<TomlEntry> = value.fields()
+    for i in 0..fields.len
+        let entry: *TomlEntry = fields.get_ptr(i)
+        let key: StrView = entry.key.as_view()
+        let line: i64 = line_of_key(text, block, key)
+        let field: @TomlValue = @entry.value
+        if key.eq("path")
+            match field.get_string()
+                Some(s) => set_hosts_path(file, string_from(s), line)?
+                None => return Err(ResolveFileError.BadValue(line, string_from("path")))
+        else
+            return Err(ResolveFileError.UnknownKey(line, string_from(key)))
+    Ok(())
+
+fn parse_hosts_path(value: @TomlValue, text: StrView,
+                    file: @&ResolveFile) -> Result<(), ResolveFileError>
+    let line: i64 = line_of_top_key(text, "hosts_path")
+    match value.get_string()
+        Some(s) => set_hosts_path(file, string_from(s), line)
+        None => Err(ResolveFileError.BadValue(line, string_from("hosts_path")))
+
+fn set_hosts_path(file: @&ResolveFile, path: String, line: i64) -> Result<(), ResolveFileError>
+    match @file.hosts_path
+        Some(_) => return Err(ResolveFileError.DuplicateHosts(line))
+        None => pass
+    file.hosts_path = Some(path)
+    Ok(())
+
+# =============================================================================
+# Field helpers
+# =============================================================================
+
+fn is_array(value: @TomlValue) -> bool
+    match *value
+        Array(_) => true
+        _ => false
+
+fn positive_integer(value: @TomlValue, line: i64,
+                    key: StrView) -> Result<i64, ResolveFileError>
+    let n: i64 = match value.get_integer()
+        Some(x) => x
+        None => return Err(ResolveFileError.BadValue(line, string_from(key)))
+    if n < 1
+        return Err(ResolveFileError.BadValue(line, string_from(key)))
+    Ok(n)
+
+fn has_string(seen: @Vec<String>, want: StrView) -> bool
+    for i in 0..seen.len
+        if seen[i].eq(want)
+            return true
+    false
+
+# `text` as one server address: a bare IP literal on port 53, or `ip:port`.
+fn parse_server(text: StrView) -> Option<SocketAddr>
+    match IpAddr.parse(text)
+        Ok(ip) => Some(SocketAddr.new(ip, DNS_PORT))
+        Err(_) =>
+            match SocketAddr.parse(text)
+                Ok(addr) => Some(addr)
+                Err(_) => None
+
+# One element of a `servers` array.
+fn server_item(item: @TomlValue, text: StrView, block: Block,
+               key: StrView) -> Result<SocketAddr, ResolveFileError>
+    match item.get_string()
+        Some(s) =>
+            match parse_server(s)
+                Some(addr) => Ok(addr)
+                None =>
+                    let line: i64 = line_of_text(text, block, s)
+                    Err(ResolveFileError.BadAddress(line, string_from(s)))
+        None =>
+            let line: i64 = line_of_key(text, block, key)
+            Err(ResolveFileError.BadValue(line, string_from(key)))
+
+# One element of a `rules` array, copied out of the document.
+fn string_item(item: @TomlValue, text: StrView, block: Block,
+               key: StrView) -> Result<String, ResolveFileError>
+    match item.get_string()
+        Some(s) => Ok(string_from(s))
+        None =>
+            let line: i64 = line_of_key(text, block, key)
+            Err(ResolveFileError.BadValue(line, string_from(key)))
+
+# The `servers = [...]` array of `block`.
+fn server_list(value: @TomlValue, text: StrView, block: Block,
+               key: StrView) -> Result<Vec<SocketAddr>, ResolveFileError>
+    let key_line: i64 = line_of_key(text, block, key)
+    if not is_array(value)
+        return Err(ResolveFileError.BadValue(key_line, string_from(key)))
+    var out: Vec<SocketAddr> = vec_new<SocketAddr>()
+    let count: i64 = value.array_len()
+    for i in 0..count
+        match value.get_index(i)
+            Some(item) =>
+                out.push(server_item(item, text, block, key)?)
+            None =>
+                return Err(ResolveFileError.BadValue(key_line, string_from(key)))
+    Ok(out)
+
+# A `[...]` array of strings, copied out of the document.
+fn string_list(value: @TomlValue, text: StrView, block: Block,
+               key: StrView) -> Result<Vec<String>, ResolveFileError>
+    let key_line: i64 = line_of_key(text, block, key)
+    if not is_array(value)
+        return Err(ResolveFileError.BadValue(key_line, string_from(key)))
+    var out: Vec<String> = vec_new<String>()
+    let count: i64 = value.array_len()
+    for i in 0..count
+        match value.get_index(i)
+            Some(item) =>
+                out.push(string_item(item, text, block, key)?)
+            None =>
+                return Err(ResolveFileError.BadValue(key_line, string_from(key)))
+    Ok(out)
