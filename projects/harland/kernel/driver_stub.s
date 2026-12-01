@@ -127,10 +127,11 @@
 #                   7  ShmWait, no source       -> 2: one ATTACH record
 #                   8  NetPublish(exchange)     -> Errno.Perm
 #                   9  seq 3, the lease: address, gateway, netmask, two
-#                      DNS servers, search "a", configured 1, a stray _pad
-#                      byte, fence, seq 4, NetPublish -> 0
+#                      DNS servers, two NTP servers, search "a", configured
+#                      1, a stray _tail byte, fence, seq 4, NetPublish -> 0
 #                   10 NetAddr                  -> 0: the lease, both DNS
-#                      servers, the search list, _pad zero, generation 4
+#                      and NTP servers, the search list, _tail zero,
+#                      generation 4
 #                   11 NetAddr(kernel pointer)  -> Errno.Fault
 #   modes 30-32 (#4731, postinit.ritz frame-ring): the ring-1 driver on
 #                   the frame object ring_seat_open made, RETIRE_H (its
@@ -324,29 +325,34 @@
 .equ DRV_RING_BASE,   0x7D8000000000
 # Mode 15 (postinit.ritz ADDR_TEST_*; driver_abi/src/link.ritz NetAddr and
 # ADDR_SEQ_OFF / ADDR_RECORD_OFF). The record follows the seqlock word;
-# NetAddr is 296 bytes: two DNS servers and the search name "a" are the
-# lease the stub publishes, so the kernel's snapshot is checked to carry
-# them, not just the first address.
+# NetAddr is 312 bytes: two DNS servers, two NTP servers and the search name
+# "a" are the lease the stub publishes, so the kernel's snapshot is checked
+# to carry them, not just the first address.
 .equ ADDR_SEQ_OFF,    0x20
 .equ ADDR_RECORD_OFF, 0x28
 .equ NA_DNS_COUNT,    12
-.equ NA_CONFIGURED,   13
-.equ NA_SEARCH_LEN,   14
-.equ NA_PAD,          15
+.equ NA_NTP_COUNT,    13
+.equ NA_CONFIGURED,   14
+.equ NA_SEARCH_LEN,   15
 .equ NA_DNS,          16
-.equ NA_GENERATION,   32
-.equ NA_SEARCH,       40
-.equ NA_TAIL,         295         # the record's last byte: a zero pad
+.equ NA_NTP,          32
+.equ NA_GENERATION,   48
+.equ NA_SEARCH,       56
+.equ NA_TAIL,         311         # the record's last byte: a zero pad
+.equ ADDR_SIZE_QWORDS, 39         # 312-byte NetAddr, for the 0xEE fill
 .equ ADDR_ADDR,       0x0F02000A   # 10.0.2.15, wire order
 .equ ADDR_GW,         0x0202000A   # 10.0.2.2
 .equ ADDR_NETMASK,    0x00FFFFFF   # 255.255.255.0
 .equ ADDR_DNS1,       0x0302000A   # 10.0.2.3
 .equ ADDR_DNS2,       0x0402000A   # 10.0.2.4
+.equ ADDR_NTP1,       0x0502000A   # 10.0.2.5
+.equ ADDR_NTP2,       0x0602000A   # 10.0.2.6
 # Bytes 0..8 and 8..16 of the published lease as one comparison each:
-# address|gateway, then netmask|dns_count 2|configured 1|search_len 3|pad 0.
+# address|gateway, then netmask|dns_count 2|ntp_count 2|configured 1|search_len 3.
 .equ ADDR_LEASE_LO,   0x0202000A0F02000A
-.equ ADDR_LEASE_NM,   0x0003010200FFFFFF
+.equ ADDR_LEASE_NM,   0x0301020200FFFFFF
 .equ ADDR_DNS_PAIR,   0x0402000A0302000A
+.equ ADDR_NTP_PAIR,   0x0602000A0502000A
 .equ ADDR_BUF,        192         # the NetAddr buffer, after the records
 .equ ADDR_FRAME,      512         # r14's area: records, out slots, NetAddr
 # Modes 30-32 (postinit.ritz RING_*; driver_abi/src/frame_ring.ritz)
@@ -1175,9 +1181,11 @@ driver_stub_start:
     jne .Laddr_fail
     cmpq $0, ADDR_BUF(%r14)
     jne .Laddr_fail
-    cmpq $0, ADDR_BUF+8(%r14)            # netmask, counts and _pad
+    cmpq $0, ADDR_BUF+8(%r14)            # netmask, counts and search_len
     jne .Laddr_fail
     cmpq $0, ADDR_BUF+NA_DNS(%r14)
+    jne .Laddr_fail
+    cmpq $0, ADDR_BUF+NA_NTP(%r14)
     jne .Laddr_fail
     cmpq $0, ADDR_BUF+NA_SEARCH(%r14)
     jne .Laddr_fail
@@ -1214,12 +1222,14 @@ driver_stub_start:
     movl $ADDR_GW, ADDR_RECORD_OFF+4(%r12)
     movl $ADDR_NETMASK, ADDR_RECORD_OFF+8(%r12)
     movb $2, ADDR_RECORD_OFF+NA_DNS_COUNT(%r12)
+    movb $2, ADDR_RECORD_OFF+NA_NTP_COUNT(%r12)
     movb $1, ADDR_RECORD_OFF+NA_CONFIGURED(%r12)
     movb $3, ADDR_RECORD_OFF+NA_SEARCH_LEN(%r12)
-    movb $0xAA, ADDR_RECORD_OFF+NA_PAD(%r12)    # the kernel zeroes _pad
-    movb $0xAA, ADDR_RECORD_OFF+NA_TAIL(%r12)   # ... and _tail
+    movb $0xAA, ADDR_RECORD_OFF+NA_TAIL(%r12)   # the kernel zeroes _tail
     movl $ADDR_DNS1, ADDR_RECORD_OFF+NA_DNS+0(%r12)
     movl $ADDR_DNS2, ADDR_RECORD_OFF+NA_DNS+4(%r12)
+    movl $ADDR_NTP1, ADDR_RECORD_OFF+NA_NTP+0(%r12)
+    movl $ADDR_NTP2, ADDR_RECORD_OFF+NA_NTP+4(%r12)
     movb $1, ADDR_RECORD_OFF+NA_SEARCH+0(%r12)
     movb $0x61, ADDR_RECORD_OFF+NA_SEARCH+1(%r12)
     movb $0, ADDR_RECORD_OFF+NA_SEARCH+2(%r12)
@@ -1240,6 +1250,9 @@ driver_stub_start:
     jne .Laddr_fail
     movabsq $ADDR_DNS_PAIR, %rax
     cmpq %rax, ADDR_BUF+NA_DNS(%r14)
+    jne .Laddr_fail
+    movabsq $ADDR_NTP_PAIR, %rax
+    cmpq %rax, ADDR_BUF+NA_NTP(%r14)
     jne .Laddr_fail
     movl ADDR_BUF+NA_SEARCH(%r14), %eax
     cmpl $0x006101, %eax
@@ -1276,12 +1289,13 @@ driver_stub_start:
 # skips shows. RAX = the result.
 .Laddr_read:
     movabsq $0xEEEEEEEEEEEEEEEE, %rax
-    movq %rax, ADDR_BUF(%r14)
-    movq %rax, ADDR_BUF+8(%r14)
-    movq %rax, ADDR_BUF+16(%r14)
-    movq %rax, ADDR_BUF+24(%r14)
-    movq %rax, ADDR_BUF+32(%r14)
-    movq %rax, ADDR_BUF+40(%r14)
+    leaq ADDR_BUF(%r14), %rdi
+    movl $ADDR_SIZE_QWORDS, %ecx
+1:
+    movq %rax, (%rdi)
+    addq $8, %rdi
+    decl %ecx
+    jnz 1b
     movl $SYS_NET_ADDR, %eax
     leaq ADDR_BUF(%r14), %rdi
     syscall
