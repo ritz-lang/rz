@@ -1,0 +1,508 @@
+# cmd_config: `deckard config` — read and edit git configuration files.
+#
+# Parse argv, pick the files a scope names, and render each result as git
+# does. The include-expanded view a read works on is config_read's; the edit
+# of one file is config_write's; the vocabulary and git messages they share
+# are config_types'. The command decides everything and returns its streams
+# and status; the one place that writes them and exits is src/main.ritz.
+
+import ritzlib.fs { path_join, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.int_ops { checked_add, checked_mul, checked_neg }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get_or }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.config { global_config_paths, system_config_path }
+import lib.repo { discover_git_dir_here }
+
+pub import config_types {
+    Action,
+    ConfigFail,
+    ConfigRun,
+    ConfigSources,
+    ConfigType,
+    IntegerProblem,
+    Scope,
+    eq_ignore_case,
+    expand_tilde,
+    hex_value,
+    is_digit,
+    is_hex_digit,
+}
+import config_read { Match, Name, parse_name, resolve_config }
+import config_write { write_action }
+
+const CONFIG_FILE: StrView = "config"
+const HEAD_FILE: StrView = "HEAD"
+const HEAD_REF_PREFIX: StrView = "ref: refs/heads/"
+
+const BOOL_TRUE_WORDS: [4]StrView = ["yes", "on", "true", "1"]
+const BOOL_FALSE_WORDS: [4]StrView = ["no", "off", "false", "0"]
+
+const TRUE_TEXT: StrView = "true"
+const FALSE_TEXT: StrView = "false"
+
+# The action's name, before its arguments are attached.
+enum ActionKind
+    Get
+    GetAll
+    Set
+    Add
+    Unset
+    UnsetAll
+    List
+    RemoveSection
+    RenameSection
+
+# One parsed invocation.
+struct Options
+    scope: Scope
+    kind: ConfigType
+    includes: Option<bool>
+    action: Action
+
+# ============================================================================
+# Entry point
+# ============================================================================
+
+# The `config` command's streams and status, with sources from the process.
+pub fn run_config(args: Span<StrView>) -> ConfigRun
+    let sources: ConfigSources = config_sources_from_env()
+    run_config_with(args, @sources)
+
+# The `config` command over explicit sources, so a test can name every path.
+# `args` is argv after the `config` word.
+pub fn run_config_with(args: Span<StrView>, sources: @ConfigSources) -> ConfigRun
+    match execute(args, sources)
+        Ok(out) =>
+            ConfigRun { out: out, err: string_new(), code: 0 }
+        Err(fail) =>
+            let code: i32 = fail.exit_code()
+            let err: String = fail.render()
+            ConfigRun { out: string_new(), err: err, code: code }
+
+fn execute(args: Span<StrView>, sources: @ConfigSources) -> Result<String, ConfigFail>
+    let opts: Options = parse_options(args)?
+    let scope: Scope = opts.scope
+    let value_type: ConfigType = opts.kind
+    let includes: Option<bool> = opts.includes
+    let follow: bool = follow_includes(includes, scope)
+    match opts.action
+        Get(name) =>
+            read_get(scope, value_type, follow, sources, name)
+        GetAll(name) =>
+            read_get_all(scope, value_type, follow, sources, name)
+        List =>
+            read_list(scope, follow, sources)
+        Set(name, value) =>
+            write_action(Action.Set(name, value), scope, sources)
+        Add(name, value) =>
+            write_action(Action.Add(name, value), scope, sources)
+        Unset(name) =>
+            write_action(Action.Unset(name), scope, sources)
+        UnsetAll(name) =>
+            write_action(Action.UnsetAll(name), scope, sources)
+        RemoveSection(name) =>
+            write_action(Action.RemoveSection(name), scope, sources)
+        RenameSection(old, new) =>
+            write_action(Action.RenameSection(old, new), scope, sources)
+
+# Whether a read follows includes. A named file level is opt-in, as git's is;
+# the all-levels read follows them by default.
+fn follow_includes(includes: Option<bool>, scope: Scope) -> bool
+    match includes
+        Some(flag) =>
+            flag
+        None =>
+            match scope
+                Scope.All =>
+                    true
+                _ =>
+                    false
+
+# ============================================================================
+# argv
+# ============================================================================
+
+fn parse_options(args: Span<StrView>) -> Result<Options, ConfigFail>
+    var scope: Scope = Scope.All
+    var has_scope: bool = false
+    var value_type: ConfigType = ConfigType.Plain
+    var includes: Option<bool> = None
+    var kind: Option<ActionKind> = None
+    var positionals: Vec<StrView> = vec_new<StrView>()
+    var at: i64 = 0
+    # A scanner, not a range: an option with a value moves `at` by two.
+    while at < args.len
+        let arg: StrView = args.get(at)
+        if arg.eq("--file") or arg.eq("-f")
+            if at + 1 >= args.len or has_scope
+                return Err(ConfigFail.Usage)
+            scope = Scope.File(args.get(at + 1))
+            has_scope = true
+            at += 2
+            continue
+        if arg.starts_with("--file=")
+            if has_scope
+                return Err(ConfigFail.Usage)
+            scope = Scope.File(arg.skip(7))
+            has_scope = true
+            at += 1
+            continue
+        if arg.eq("--local") or arg.eq("--global") or arg.eq("--system")
+            if has_scope
+                return Err(ConfigFail.Usage)
+            if arg.eq("--local")
+                scope = Scope.Local
+            else if arg.eq("--global")
+                scope = Scope.Global
+            else
+                scope = Scope.System
+            has_scope = true
+            at += 1
+            continue
+        if arg.eq("--includes")
+            includes = Some(true)
+            at += 1
+            continue
+        if arg.eq("--no-includes")
+            includes = Some(false)
+            at += 1
+            continue
+        if arg.starts_with("--type=")
+            value_type = parse_type(arg.skip(7))?
+            at += 1
+            continue
+        if arg.eq("--type") or arg.eq("-t")
+            if at + 1 >= args.len
+                return Err(ConfigFail.Usage)
+            value_type = parse_type(args.get(at + 1))?
+            at += 2
+            continue
+        match action_kind_of(arg)
+            Some(found) =>
+                match kind
+                    Some(_) =>
+                        return Err(ConfigFail.Usage)
+                    None =>
+                        kind = Some(found)
+                at += 1
+                continue
+            None =>
+                pass
+        if arg.starts_with("-")
+            return Err(ConfigFail.Usage)
+        positionals.push(arg)
+        at += 1
+
+    let chosen: ActionKind = match kind
+        Some(found) =>
+            found
+        None =>
+            return Err(ConfigFail.Usage)
+    let action: Action = match chosen
+        Get =>
+            if positionals.len() != 1
+                return Err(ConfigFail.Usage)
+            Action.Get(positionals.get(0))
+        GetAll =>
+            if positionals.len() != 1
+                return Err(ConfigFail.Usage)
+            Action.GetAll(positionals.get(0))
+        Set =>
+            if positionals.len() != 2
+                return Err(ConfigFail.Usage)
+            Action.Set(positionals.get(0), positionals.get(1))
+        Add =>
+            if positionals.len() != 2
+                return Err(ConfigFail.Usage)
+            Action.Add(positionals.get(0), positionals.get(1))
+        Unset =>
+            if positionals.len() != 1
+                return Err(ConfigFail.Usage)
+            Action.Unset(positionals.get(0))
+        UnsetAll =>
+            if positionals.len() != 1
+                return Err(ConfigFail.Usage)
+            Action.UnsetAll(positionals.get(0))
+        List =>
+            if positionals.len() != 0
+                return Err(ConfigFail.Usage)
+            Action.List
+        RemoveSection =>
+            if positionals.len() != 1
+                return Err(ConfigFail.Usage)
+            Action.RemoveSection(positionals.get(0))
+        RenameSection =>
+            if positionals.len() != 2
+                return Err(ConfigFail.Usage)
+            Action.RenameSection(positionals.get(0), positionals.get(1))
+    Ok(Options { scope: scope, kind: value_type, includes: includes, action: action })
+
+# The action flag an argument names, or None when it is not one.
+fn action_kind_of(arg: StrView) -> Option<ActionKind>
+    if arg.eq("--get")
+        return Some(ActionKind.Get)
+    if arg.eq("--get-all")
+        return Some(ActionKind.GetAll)
+    if arg.eq("--set")
+        return Some(ActionKind.Set)
+    if arg.eq("--add")
+        return Some(ActionKind.Add)
+    if arg.eq("--unset")
+        return Some(ActionKind.Unset)
+    if arg.eq("--unset-all")
+        return Some(ActionKind.UnsetAll)
+    if arg.eq("--list") or arg.eq("-l")
+        return Some(ActionKind.List)
+    if arg.eq("--remove-section")
+        return Some(ActionKind.RemoveSection)
+    if arg.eq("--rename-section")
+        return Some(ActionKind.RenameSection)
+    None
+
+fn parse_type(text: StrView) -> Result<ConfigType, ConfigFail>
+    if text.eq("bool")
+        return Ok(ConfigType.Bool)
+    if text.eq("int")
+        return Ok(ConfigType.Int)
+    if text.eq("path")
+        return Ok(ConfigType.Path)
+    Err(ConfigFail.BadType(text))
+
+# ============================================================================
+# Reads
+# ============================================================================
+
+fn read_get(
+    scope: Scope,
+    value_type: ConfigType,
+    follow: bool,
+    sources: @ConfigSources,
+    name: StrView
+) -> Result<String, ConfigFail>
+    let parsed: Name = parse_name(name)?
+    let res: Resolved = resolve_config(scope, follow, sources)?
+    match res.find_last(@parsed)
+        Some(found) =>
+            var out: String = string_new()
+            append_value(
+                @&out, found.value, found.has_value, name, found.file, value_type, sources
+            )?
+            out.push('\n')
+            Ok(out)
+        None =>
+            Err(ConfigFail.GetMissing)
+
+fn read_get_all(
+    scope: Scope,
+    value_type: ConfigType,
+    follow: bool,
+    sources: @ConfigSources,
+    name: StrView
+) -> Result<String, ConfigFail>
+    let parsed: Name = parse_name(name)?
+    let res: Resolved = resolve_config(scope, follow, sources)?
+    let found: Vec<Match> = res.collect_all(@parsed)
+    if found.len() == 0
+        return Err(ConfigFail.GetMissing)
+    var out: String = string_new()
+    for i in 0..found.len()
+        let item = @found[i]
+        append_value(@&out, item.value, item.has_value, name, item.file, value_type, sources)?
+        out.push('\n')
+    Ok(out)
+
+fn read_list(scope: Scope, follow: bool, sources: @ConfigSources) -> Result<String, ConfigFail>
+    let res: Resolved = resolve_config(scope, follow, sources)?
+    var out: String = string_new()
+    res.list_into(@&out)
+    Ok(out)
+
+# Append one matched value's rendering under `--type`; the caller adds the
+# newline, so `--get-all` writes every value into one buffer.
+fn append_value(
+    out: @&String,
+    value: StrView,
+    has_value: bool,
+    name: StrView,
+    file: StrView,
+    value_type: ConfigType,
+    sources: @ConfigSources
+) -> Result<(), ConfigFail>
+    match value_type
+        Plain =>
+            out.push_str(value)
+            Ok(())
+        Bool =>
+            append_bool(out, value, has_value, name)
+        Int =>
+            match parse_int_value(value)
+                Ok(n) =>
+                    out.push_i64(n)
+                    Ok(())
+                Err(why) =>
+                    Err(ConfigFail.BadInt(string_from(value), name, string_from(file), why))
+        Path =>
+            let expanded: String = expand_tilde(value, sources.home_view())
+            out.push_str(expanded.as_view())
+            Ok(())
+
+fn append_bool(
+    out: @&String,
+    value: StrView,
+    has_value: bool,
+    name: StrView
+) -> Result<(), ConfigFail>
+    if not has_value
+        out.push_str(TRUE_TEXT)
+        return Ok(())
+    if value.len == 0
+        out.push_str(FALSE_TEXT)
+        return Ok(())
+    for word in BOOL_TRUE_WORDS
+        if eq_ignore_case(value, word)
+            out.push_str(TRUE_TEXT)
+            return Ok(())
+    for word in BOOL_FALSE_WORDS
+        if eq_ignore_case(value, word)
+            out.push_str(FALSE_TEXT)
+            return Ok(())
+    match value.parse_i64()
+        Some(n) =>
+            if n != 0
+                out.push_str(TRUE_TEXT)
+            else
+                out.push_str(FALSE_TEXT)
+            Ok(())
+        None =>
+            Err(ConfigFail.BadBool(string_from(value), name))
+
+# ============================================================================
+# Integers, for --type=int
+# ============================================================================
+
+# Decimal, `0x` hex or leading-zero octal, with an optional k/m/g suffix and
+# a checked at every step, as lib.config parses it.
+fn parse_int_value(text: StrView) -> Result<i64, IntegerProblem>
+    if text.len == 0
+        return Err(IntegerProblem.InvalidUnit)
+    var i: i64 = 0
+    var negative: bool = false
+    let first: u8 = text.get(0)
+    if first == '-' or first == '+'
+        negative = first == '-'
+        i = 1
+    if i >= text.len
+        return Err(IntegerProblem.InvalidUnit)
+    var value: i64 = 0
+    var hex_prefix: bool = false
+    if text.get(i) == '0' and i + 1 < text.len
+        let marker: u8 = text.get(i + 1)
+        hex_prefix = marker == 'x' or marker == 'X'
+    if hex_prefix
+        i += 2
+        if i >= text.len or not is_hex_digit(text.get(i))
+            return Err(IntegerProblem.InvalidUnit)
+        while i < text.len and is_hex_digit(text.get(i))
+            value = add_checked(mul_checked(value, 16)?, hex_value(text.get(i)) as i64)?
+            i += 1
+    else if text.get(i) == '0'
+        i += 1
+        while i < text.len and is_digit(text.get(i))
+            let digit: i64 = (text.get(i) - '0') as i64
+            if digit >= 8
+                return Err(IntegerProblem.InvalidUnit)
+            value = add_checked(mul_checked(value, 8)?, digit)?
+            i += 1
+    else
+        if not is_digit(text.get(i))
+            return Err(IntegerProblem.InvalidUnit)
+        while i < text.len and is_digit(text.get(i))
+            let digit: i64 = (text.get(i) - '0') as i64
+            value = add_checked(mul_checked(value, 10)?, digit)?
+            i += 1
+    var multiplier: i64 = 1
+    if i < text.len
+        let suffix: u8 = text.get(i)
+        if suffix == 'k' or suffix == 'K'
+            multiplier = 1024
+            i += 1
+        else if suffix == 'm' or suffix == 'M'
+            multiplier = 1048576
+            i += 1
+        else if suffix == 'g' or suffix == 'G'
+            multiplier = 1073741824
+            i += 1
+    if i != text.len
+        return Err(IntegerProblem.InvalidUnit)
+    let scaled: i64 = mul_checked(value, multiplier)?
+    if negative
+        match checked_neg(scaled)
+            Some(n) =>
+                return Ok(n)
+            None =>
+                return Err(IntegerProblem.OutOfRange)
+    Ok(scaled)
+
+fn mul_checked(a: i64, b: i64) -> Result<i64, IntegerProblem>
+    match checked_mul(a, b)
+        Some(product) =>
+            Ok(product)
+        None =>
+            Err(IntegerProblem.OutOfRange)
+
+fn add_checked(a: i64, b: i64) -> Result<i64, IntegerProblem>
+    match checked_add(a, b)
+        Some(sum) =>
+            Ok(sum)
+        None =>
+            Err(IntegerProblem.OutOfRange)
+
+# ============================================================================
+# Sources and messages
+# ============================================================================
+
+# The paths a command reads from here, from the environment and the
+# repository containing the current directory.
+pub fn config_sources_from_env() -> ConfigSources
+    let globals: Vec<String> = global_config_paths()
+    var local: Option<String> = None
+    var git_dir: Option<String> = None
+    var branch: Option<String> = None
+    match discover_git_dir_here()
+        Ok(dir) =>
+            local = Some(path_join(dir.as_view(), CONFIG_FILE))
+            branch = read_branch(dir.as_view())
+            git_dir = Some(dir)
+        Err(_) =>
+            pass
+    let home_text: StrView = env_get_or("HOME", "")
+    var home: Option<String> = None
+    if home_text.len > 0
+        home = Some(string_from(home_text))
+    ConfigSources {
+        system: system_config_path(),
+        global: globals,
+        local: local,
+        git_dir: git_dir,
+        branch: branch,
+        home: home
+    }
+
+# The short branch name HEAD records, or None when detached or unreadable.
+fn read_branch(git_dir: StrView) -> Option<String>
+    let path: String = path_join(git_dir, HEAD_FILE)
+    match read_file(path.as_view())
+        Ok(text) =>
+            let line: StrView = text.as_view().trim_end()
+            if line.starts_with(HEAD_REF_PREFIX)
+                Some(string_from(line.skip(HEAD_REF_PREFIX.len)))
+            else
+                None
+        Err(_) =>
+            None
