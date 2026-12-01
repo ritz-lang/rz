@@ -8,11 +8,15 @@
 
 import ritzlib.fs { read_file }
 import ritzlib.gvec { Vec, vec_new }
-import ritzlib.span { Bytes, span_from_strview }
+import ritzlib.span { Bytes, span_from_strview, span_from_vec }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 
-import ssh.keys_encrypted { MAX_BCRYPT_ROUNDS, PrivateKeyError, decrypt_private_key }
+import ssh.keys_encrypted {
+    KeyContainer, MAX_BCRYPT_ROUNDS, PrivateKeyError, PrivateKeySection,
+    decrypt_private_key, encrypt_private_key, parse_container, write_unencrypted
+}
+import ssh.wire { Reader }
 
 const PASS_A: StrView = "ritz-test-pass-a"
 const PASS_B: StrView = "ritz-test-pass-b"
@@ -272,4 +276,123 @@ fn test_foreign_bytes_are_not_an_openssh_key() -> i32
 fn test_describe_names_what_was_refused() -> i32
     let error: PrivateKeyError = PrivateKeyError.WrongPassphrase
     assert error.describe().as_view().eq("wrong passphrase or corrupt key"), "the message"
+    0
+
+# The container fixture `name` parses and writes back to the same bytes.
+[[test_helper]]
+fn assert_container_round_trips(name: StrView)
+    var path: String = string_new()
+    format_into(@&path, "test/fixtures/keys/{name}.bin")
+    let original: String = read_fixture(path.as_view())
+    let bytes: [u8] = span_from_strview(original.as_view())
+    match parse_container(bytes)
+        Ok(container) =>
+            match container.write()
+                Ok(written) =>
+                    let got: StrView = span_from_vec<u8>(@written).as_strview()
+                    assert got.eq(original.as_view()), "the bytes ssh-keygen wrote"
+                Err(_) =>
+                    assert false, "the container writes"
+        Err(error) =>
+            print("{name}: {error.describe().as_view()}\n")
+            assert false, "the fixture parses"
+
+[[test]]
+fn test_parsed_container_names_its_fields() -> i32
+    let plain: String = read_fixture("test/fixtures/keys/ed25519_none.bin")
+    let plain_bytes: [u8] = span_from_strview(plain.as_view())
+    match parse_container(plain_bytes)
+        Ok(container) =>
+            assert container.cipher().eq("none"), "the unencrypted cipher"
+            assert container.kdf().eq("none"), "the unencrypted kdf"
+            assert container.key_count() == 1, "one key"
+            assert container.private_section().len > 0, "the section is present"
+        Err(_) =>
+            assert false, "the plain fixture parses"
+    let secret: String = read_fixture("test/fixtures/keys/ed25519_pass_a.bin")
+    let secret_bytes: [u8] = span_from_strview(secret.as_view())
+    match parse_container(secret_bytes)
+        Ok(container) =>
+            assert container.cipher().eq("aes256-ctr"), "the encrypted cipher"
+            assert container.kdf().eq("bcrypt"), "the encrypted kdf"
+        Err(_) =>
+            assert false, "the encrypted fixture parses"
+    0
+
+[[test]]
+fn test_openssh_containers_round_trip() -> i32
+    assert_container_round_trips("ed25519_none")
+    assert_container_round_trips("ed25519_pass_a")
+    assert_container_round_trips("ed25519_pass_b")
+    0
+
+[[test]]
+fn test_unencrypted_key_rebuilds_its_container() -> i32
+    let original: String = read_fixture("test/fixtures/keys/ed25519_none.bin")
+    let bytes: [u8] = span_from_strview(original.as_view())
+    let parsed: KeyContainer = match parse_container(bytes)
+        Ok(container) => container
+        Err(_) =>
+            assert false, "the fixture parses"
+            return 1
+    let section: PrivateKeySection = match decrypt_private_key(bytes, "")
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the fixture decrypts"
+            return 1
+    match write_unencrypted(section.bytes(), parsed.public_key())
+        Ok(rebuilt) =>
+            let got: StrView = span_from_vec<u8>(@rebuilt).as_strview()
+            assert got.eq(original.as_view()), "the bytes ssh-keygen wrote"
+        Err(_) =>
+            assert false, "the key writes"
+    0
+
+[[test]]
+fn test_encrypted_key_rebuilds_its_container() -> i32
+    let original: String = read_fixture("test/fixtures/keys/ed25519_pass_a.bin")
+    let bytes: [u8] = span_from_strview(original.as_view())
+    let parsed: KeyContainer = match parse_container(bytes)
+        Ok(container) => container
+        Err(_) =>
+            assert false, "the fixture parses"
+            return 1
+    var options = Reader.new(parsed.kdf_options())
+    let salt: [u8] = match options.read_string()
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the salt parses"
+            return 1
+    let rounds: u32 = match options.read_u32()
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the rounds parse"
+            return 1
+    let section: PrivateKeySection = match decrypt_private_key(bytes, PASS_A)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the fixture decrypts"
+            return 1
+    match encrypt_private_key(section.bytes(), parsed.public_key(), PASS_A, salt, rounds)
+        Ok(rebuilt) =>
+            let got: StrView = span_from_vec<u8>(@rebuilt).as_strview()
+            assert got.eq(original.as_view()), "the bytes ssh-keygen wrote"
+        Err(error) =>
+            print("{error.describe().as_view()}\n")
+            assert false, "the key encrypts"
+    0
+
+[[test]]
+fn test_encrypt_refuses_an_unaligned_section() -> i32
+    let section: [9]u8 = [0; 9]
+    let empty: [u8] = span_from_strview("")
+    var salt: [16]u8 = [0; 16]
+    match encrypt_private_key(@section, empty, PASS_A, @salt, 16)
+        Err(error) =>
+            match error
+                PrivateKeyError.BadPadding => pass
+                _ =>
+                    assert false, "BadPadding"
+        Ok(_) =>
+            assert false, "a misaligned section is refused"
     0

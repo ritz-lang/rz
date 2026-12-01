@@ -7,15 +7,18 @@
 # 32-byte AES key and a 16-byte IV from the passphrase, the KDF's salt and
 # its round count; "aes256-ctr" then decrypts the section.
 #
-# This module parses the container and returns the private-key section. The
-# section's own fields - two check integers, the key-type-specific key and
-# the 1,2,3... padding - are parsed by the caller, which alone knows where
-# the key fields end. Here we verify the two check integers match (a wrong
-# passphrase and a corrupt section are caught there) and that the section
-# length suits its cipher's block. The key material is wiped on drop.
+# This module parses and writes the container and, on the read side, returns
+# the decrypted private-key section. The section's own fields - two check
+# integers, the key-type-specific key and the 1,2,3... padding - are parsed by
+# the caller, which alone knows where the key fields end. Here we verify the
+# two check integers match (a wrong passphrase and a corrupt section are
+# caught there) and that the section length suits its cipher's block. The key
+# material is wiped on drop.
 #
-# Armor and base64 (-----BEGIN OPENSSH PRIVATE KEY-----) are the caller's;
-# this module takes the decoded container.
+# `parse_container` and `write_container` handle every cipher the file may
+# name; `encrypt_private_key` and `write_unencrypted` build the two OpenSSH
+# writes. PEM armor and base64 (-----BEGIN OPENSSH PRIVATE KEY-----) live in
+# ssh.armor; this module takes and returns the decoded container.
 
 import ritzlib.endian { endian_read_u32_be }
 import ritzlib.gvec { Vec, vec_with_cap, vec_zeroed }
@@ -26,6 +29,8 @@ import ritzlib.strview { StrView }
 import cryptosec.aes_ctr { Aes256Ctr }
 import cryptosec.bcrypt_pbkdf { bcrypt_pbkdf }
 import cryptosec.crypto_error { CryptoError }
+
+import ssh.wire { Writer, WireError }
 
 # The container's first bytes, NUL included (PROTOCOL.key).
 const MAGIC: StrView = "openssh-key-v1\0"
@@ -65,6 +70,7 @@ pub enum PrivateKeyError
     BadPadding                       # the section length does not suit its block
     Crypto(CryptoError)              # a primitive refused
     AllocationFailed                 # the decrypted section could not be buffered
+    TooLarge                         # a field is larger than a uint32
 
 impl PrivateKeyError
     # A message for a tool's stderr. Never includes key material.
@@ -83,6 +89,7 @@ impl PrivateKeyError
             BadPadding => format_into(@&out, "private-key padding is not block aligned")
             Crypto(error) => format_into(@&out, "crypto: {error.message()}")
             AllocationFailed => format_into(@&out, "out of memory for the decrypted key")
+            TooLarge => format_into(@&out, "key container field overflows uint32")
         out
 
 # The decrypted private-key section, owned and wiped on drop. It is the
@@ -105,16 +112,16 @@ impl PrivateKeySection
 # Reads SSH length-prefixed strings and uint32s from a container. `buf` is a
 # view of the caller's bytes, so the strings this returns view them too and
 # live as long as the container does.
-struct Reader
+struct ContainerReader
     buf: [u8]
     at: i64
 
-impl Reader
-    fn at_end(self: @Reader) -> bool
+impl ContainerReader
+    fn at_end(self: @ContainerReader) -> bool
         self.at == self.buf.len
 
     # The next big-endian uint32.
-    fn read_u32(self: @&Reader) -> Result<u32, PrivateKeyError>
+    fn read_u32(self: @&ContainerReader) -> Result<u32, PrivateKeyError>
         if self.buf.len - self.at < 4
             return Err(PrivateKeyError.Truncated)
         let value: u32 = endian_read_u32_be(self.buf, self.at)
@@ -122,7 +129,7 @@ impl Reader
         Ok(value)
 
     # The next string's bytes, not including its length.
-    fn read_string(self: @&Reader) -> Result<[u8], PrivateKeyError>
+    fn read_string(self: @&ContainerReader) -> Result<[u8], PrivateKeyError>
         let declared: u32 = self.read_u32()?
         let length: i64 = declared as i64
         if length > self.buf.len - self.at
@@ -161,41 +168,61 @@ fn owned_section(bytes: [u8]) -> Result<Vec<u8>, PrivateKeyError>
         return Err(PrivateKeyError.AllocationFailed)
     Ok(out)
 
-# Decrypt the section under bcrypt's salt and rounds. `kdf_options` is the
-# container's kdfoptions field: a salt string then a uint32 round count.
-fn decrypt_with_bcrypt(
-    encrypted: [u8],
-    kdf_options: [u8],
-    passphrase: StrView
-) -> Result<Vec<u8>, PrivateKeyError>
-    var options = Reader { buf: kdf_options, at: 0 }
-    let salt: [u8] = options.read_string()?
-    let rounds: u32 = options.read_u32()?
-    if not options.at_end()
-        return Err(PrivateKeyError.TrailingBytes)
+# The 48 bytes bcrypt derives: a 32-byte AES key then a 16-byte IV.
+fn derive_aes_key_iv(
+    passphrase: StrView,
+    salt: [u8],
+    rounds: u32
+) -> Result<[DERIVED_BYTES]u8, PrivateKeyError>
     if rounds == 0 or rounds > MAX_BCRYPT_ROUNDS
         return Err(PrivateKeyError.BadRounds(rounds))
-
     var derived: [DERIVED_BYTES]u8 = [0; DERIVED_BYTES]
     match bcrypt_pbkdf(span_from_strview(passphrase), salt, rounds, @derived)
-        Ok(_) => pass
+        Ok(_) => Ok(derived)
         Err(error) =>
             span_of_bytes<[DERIVED_BYTES]u8>(@&derived).secure_zero()
-            return Err(PrivateKeyError.Crypto(error))
+            Err(PrivateKeyError.Crypto(error))
 
+# An AES-256-CTR cipher under the derived key and IV. CTR is its own inverse,
+# so this both encrypts and decrypts.
+fn aes_cipher(passphrase: StrView, salt: [u8], rounds: u32) -> Result<Aes256Ctr, PrivateKeyError>
+    var derived: [DERIVED_BYTES]u8 = derive_aes_key_iv(passphrase, salt, rounds)?
     var key: [AES256_KEY_BYTES]u8
     var iv: [AES_IV_BYTES]u8
     for i in 0..AES256_KEY_BYTES
         key[i] = derived[i]
     for i in 0..AES_IV_BYTES
         iv[i] = derived[AES256_KEY_BYTES + i]
-
     var cipher = Aes256Ctr.new(key)
     cipher.set_counter(iv)
     span_of_bytes<[DERIVED_BYTES]u8>(@&derived).secure_zero()
     span_of_bytes<[AES256_KEY_BYTES]u8>(@&key).secure_zero()
     span_of_bytes<[AES_IV_BYTES]u8>(@&iv).secure_zero()
+    Ok(cipher)
 
+# The bcrypt kdfoptions: the salt and the round count.
+struct BcryptOptions
+    salt: [u8]
+    rounds: u32
+
+# The salt and round count in a bcrypt kdfoptions field: a salt string then a
+# uint32 round count, with nothing after it.
+fn bcrypt_options(kdf_options: [u8]) -> Result<BcryptOptions, PrivateKeyError>
+    var options = ContainerReader { buf: kdf_options, at: 0 }
+    let salt: [u8] = options.read_string()?
+    let rounds: u32 = options.read_u32()?
+    if not options.at_end()
+        return Err(PrivateKeyError.TrailingBytes)
+    Ok(BcryptOptions { salt: salt, rounds: rounds })
+
+# Decrypt the section under bcrypt's salt and rounds.
+fn decrypt_with_bcrypt(
+    encrypted: [u8],
+    kdf_options: [u8],
+    passphrase: StrView
+) -> Result<Vec<u8>, PrivateKeyError>
+    let options: BcryptOptions = bcrypt_options(kdf_options)?
+    var cipher = aes_cipher(passphrase, options.salt, options.rounds)?
     var plain: Vec<u8> = vec_zeroed<u8>(encrypted.len)
     if plain.len() != encrypted.len()
         return Err(PrivateKeyError.AllocationFailed)
@@ -207,6 +234,80 @@ fn decrypt_with_bcrypt(
             return Err(PrivateKeyError.Crypto(error))
     Ok(plain)
 
+# A parsed openssh-key-v1 container. Every field views the bytes
+# `parse_container` was given, which must outlive this value. The private
+# section is still encrypted unless the cipher is "none".
+pub struct KeyContainer
+    cipher: StrView
+    kdf: StrView
+    kdf_options: [u8]
+    key_count: u32
+    public_key: [u8]
+    private_section: [u8]
+
+impl KeyContainer
+    # The cipher name: "none" or "aes256-ctr".
+    pub fn cipher(self: @KeyContainer) -> StrView
+        self.cipher
+
+    # The key-derivation name: "none" or "bcrypt".
+    pub fn kdf(self: @KeyContainer) -> StrView
+        self.kdf
+
+    # The kdfoptions field, still in its wire form.
+    pub fn kdf_options(self: @KeyContainer) -> [u8]
+        self.kdf_options
+
+    # The number of keys in the file. OpenSSH writes one.
+    pub fn key_count(self: @KeyContainer) -> u32
+        self.key_count
+
+    # The public key blob.
+    pub fn public_key(self: @KeyContainer) -> [u8]
+        self.public_key
+
+    # The private-key section as stored, still encrypted unless the cipher is
+    # "none".
+    pub fn private_section(self: @KeyContainer) -> [u8]
+        self.private_section
+
+    # The container as bytes. The fields are written as parsed, so parsing and
+    # writing an ssh-keygen file reproduces it byte for byte.
+    pub fn write(self: @KeyContainer) -> Result<Vec<u8>, PrivateKeyError>
+        serialize_container(
+            self.cipher,
+            self.kdf,
+            self.kdf_options,
+            self.public_key,
+            self.private_section,
+        )
+
+# Parse a container into its fields. Only the one-key layout OpenSSH writes is
+# accepted; every other count is refused. Errors that name a field view
+# `container`, which the caller owns.
+pub fn parse_container(container: [u8]) -> Result<KeyContainer, PrivateKeyError>
+    if not has_magic(container)
+        return Err(PrivateKeyError.NotOpenSshKey)
+    var reader = ContainerReader { buf: container, at: MAGIC.len }
+    let cipher = reader.read_string()?
+    let kdf = reader.read_string()?
+    let kdf_options = reader.read_string()?
+    let key_count = reader.read_u32()?
+    if key_count != SUPPORTED_KEYS
+        return Err(PrivateKeyError.UnsupportedKeyCount(key_count))
+    let public_key = reader.read_string()?
+    let private_section = reader.read_string()?
+    if not reader.at_end()
+        return Err(PrivateKeyError.TrailingBytes)
+    Ok(KeyContainer {
+        cipher: cipher.as_strview(),
+        kdf: kdf.as_strview(),
+        kdf_options: kdf_options,
+        key_count: key_count,
+        public_key: public_key,
+        private_section: private_section,
+    })
+
 # The private-key section of an openssh-key-v1 container, decrypted when the
 # cipher is not "none". `passphrase` is read, never retained or printed; it
 # is ignored for an unencrypted key (pass "").
@@ -217,35 +318,123 @@ pub fn decrypt_private_key(
     container: [u8],
     passphrase: StrView
 ) -> Result<PrivateKeySection, PrivateKeyError>
-    if not has_magic(container)
-        return Err(PrivateKeyError.NotOpenSshKey)
-
-    var reader = Reader { buf: container, at: MAGIC.len }
-    let cipher = reader.read_string()?
-    let kdf = reader.read_string()?
-    let kdf_options = reader.read_string()?
-    let key_count = reader.read_u32()?
-    if key_count != SUPPORTED_KEYS
-        return Err(PrivateKeyError.UnsupportedKeyCount(key_count))
-    let _public_key = reader.read_string()?
-    let encrypted = reader.read_string()?
-    if not reader.at_end()
-        return Err(PrivateKeyError.TrailingBytes)
-
-    let cipher_name: StrView = cipher.as_strview()
-    let kdf_name: StrView = kdf.as_strview()
-    if cipher_name.eq(CIPHER_NONE)
-        if not kdf_name.eq(KDF_NONE)
-            return Err(PrivateKeyError.UnknownKdf(kdf_name))
-        let section = PrivateKeySection { bytes: owned_section(encrypted)? }
+    let parsed: KeyContainer = parse_container(container)?
+    if parsed.cipher.eq(CIPHER_NONE)
+        if not parsed.kdf.eq(KDF_NONE)
+            return Err(PrivateKeyError.UnknownKdf(parsed.kdf))
+        let section = PrivateKeySection { bytes: owned_section(parsed.private_section)? }
         verify_section(section.bytes(), NONE_BLOCK_BYTES)?
         return Ok(section)
-    if cipher_name.eq(CIPHER_AES256_CTR)
-        if not kdf_name.eq(KDF_BCRYPT)
-            return Err(PrivateKeyError.UnknownKdf(kdf_name))
+    if parsed.cipher.eq(CIPHER_AES256_CTR)
+        if not parsed.kdf.eq(KDF_BCRYPT)
+            return Err(PrivateKeyError.UnknownKdf(parsed.kdf))
         let section = PrivateKeySection {
-            bytes: decrypt_with_bcrypt(encrypted, kdf_options, passphrase)?
+            bytes: decrypt_with_bcrypt(parsed.private_section, parsed.kdf_options, passphrase)?
         }
         verify_section(section.bytes(), AES_BLOCK_BYTES)?
         return Ok(section)
-    Err(PrivateKeyError.UnknownCipher(cipher_name))
+    Err(PrivateKeyError.UnknownCipher(parsed.cipher))
+
+# The wire writer reports allocation failure and a length past uint32; both
+# become the container's own errors so callers see one error type. The
+# reader-only variants cannot arise while writing.
+fn write_error(error: WireError) -> PrivateKeyError
+    match error
+        WireError.AllocationFailed => PrivateKeyError.AllocationFailed
+        WireError.Overflow => PrivateKeyError.TooLarge
+        WireError.Truncated => PrivateKeyError.Truncated
+        WireError.InvalidUtf8 => PrivateKeyError.Truncated
+
+fn push_raw(writer: @&Writer, data: [u8]) -> Result<(), PrivateKeyError>
+    for byte in data
+        match writer.write_byte(byte)
+            Ok(_) => pass
+            Err(error) => return Err(write_error(error))
+    Ok(())
+
+fn push_string(writer: @&Writer, data: [u8]) -> Result<(), PrivateKeyError>
+    match writer.write_string(data)
+        Ok(_) => Ok(())
+        Err(error) => Err(write_error(error))
+
+fn push_u32(writer: @&Writer, value: u32) -> Result<(), PrivateKeyError>
+    match writer.write_u32(value)
+        Ok(_) => Ok(())
+        Err(error) => Err(write_error(error))
+
+# A container from its fields: magic, cipher, kdf, kdfoptions, the key count,
+# and the one public key and private section.
+fn serialize_container(
+    cipher: StrView,
+    kdf: StrView,
+    kdf_options: [u8],
+    public_key: [u8],
+    private_section: [u8]
+) -> Result<Vec<u8>, PrivateKeyError>
+    var writer: Writer = Writer.with_capacity(
+        MAGIC.len + cipher.len + kdf.len + kdf_options.len + public_key.len
+        + private_section.len + 7 * 4
+    )
+    push_raw(@&writer, span_from_strview(MAGIC))?
+    push_string(@&writer, span_from_strview(cipher))?
+    push_string(@&writer, span_from_strview(kdf))?
+    push_string(@&writer, kdf_options)?
+    push_u32(@&writer, SUPPORTED_KEYS)?
+    push_string(@&writer, public_key)?
+    push_string(@&writer, private_section)?
+    Ok(writer.into_vec())
+
+# The kdfoptions field for bcrypt: the salt string then the round count.
+fn encode_kdf_options(salt: [u8], rounds: u32) -> Result<Vec<u8>, PrivateKeyError>
+    var writer: Writer = Writer.with_capacity(salt.len + 4)
+    push_string(@&writer, salt)?
+    push_u32(@&writer, rounds)?
+    Ok(writer.into_vec())
+
+# An unencrypted container from an already-padded private-key section and the
+# public key blob. The section's check integers must agree and its length must
+# suit the "none" cipher's eight-byte block.
+pub fn write_unencrypted(
+    section: [u8],
+    public_key: [u8]
+) -> Result<Vec<u8>, PrivateKeyError>
+    verify_section(section, NONE_BLOCK_BYTES)?
+    serialize_container(
+        CIPHER_NONE,
+        KDF_NONE,
+        span_from_strview(""),
+        public_key,
+        section,
+    )
+
+# An encrypted container from an already-padded private-key section, the
+# public key blob, the passphrase `salt` and bcrypt round count. The section
+# is AES-256-CTR encrypted; a caller rebuilding a file uses the salt and
+# rounds it read from that file. The section's check integers must agree and
+# its length must suit the cipher's sixteen-byte block.
+pub fn encrypt_private_key(
+    section: [u8],
+    public_key: [u8],
+    passphrase: StrView,
+    salt: [u8],
+    rounds: u32
+) -> Result<Vec<u8>, PrivateKeyError>
+    verify_section(section, AES_BLOCK_BYTES)?
+    var cipher = aes_cipher(passphrase, salt, rounds)?
+    var encrypted: Vec<u8> = vec_zeroed<u8>(section.len)
+    if encrypted.len() != section.len()
+        return Err(PrivateKeyError.AllocationFailed)
+    let out: [u8] = span_from_vec<u8>(@encrypted)
+    match cipher.apply(section, out)
+        Ok(_) => pass
+        Err(error) =>
+            out.secure_zero()
+            return Err(PrivateKeyError.Crypto(error))
+    let options: Vec<u8> = encode_kdf_options(salt, rounds)?
+    serialize_container(
+        CIPHER_AES256_CTR,
+        KDF_BCRYPT,
+        span_from_vec<u8>(@options),
+        public_key,
+        span_from_vec<u8>(@encrypted),
+    )

@@ -1,0 +1,89 @@
+# projects/ssh/lib/armor.ritz - PEM armor for the openssh-key-v1 container
+#
+# OpenSSH writes a private key as `-----BEGIN OPENSSH PRIVATE KEY-----`, the
+# container in standard base64 wrapped at 70 columns, and
+# `-----END OPENSSH PRIVATE KEY-----`. `decode` recovers the container from
+# that text; `encode` reproduces ssh-keygen's file byte for byte. The
+# container itself is parsed by keys_encrypted.
+
+import ritzlib.base64 { Alphabet, Base64Error, base64_decode_lenient, base64_encode }
+import ritzlib.gvec { Vec }
+import ritzlib.string { String, string_with_cap }
+import ritzlib.strview { StrView }
+
+pub const BEGIN_MARKER: StrView = "-----BEGIN OPENSSH PRIVATE KEY-----"
+pub const END_MARKER: StrView = "-----END OPENSSH PRIVATE KEY-----"
+# ssh-keygen wraps the base64 body at 70 columns.
+pub const LINE_COLUMNS: i64 = 70
+
+# Why armored text did not decode.
+pub enum ArmorError
+    MissingBegin               # no BEGIN line, or the first line is not the marker
+    MissingEnd                 # no END line after the body
+    BadBase64(Base64Error)     # the body is not standard base64
+    TrailingText               # bytes after the END line
+
+impl ArmorError
+    # A message for a tool's stderr. Never includes key material.
+    pub fn describe(self: ArmorError) -> String
+        var out: String = string_with_cap(56)
+        match self
+            MissingBegin =>
+                out.push_str("missing BEGIN OPENSSH PRIVATE KEY line")
+                pass
+            MissingEnd =>
+                out.push_str("missing END OPENSSH PRIVATE KEY line")
+                pass
+            BadBase64(error) =>
+                out.push_string(@error.describe())
+                pass
+            TrailingText =>
+                out.push_str("text after the END OPENSSH PRIVATE KEY line")
+                pass
+        out
+
+# The container `text` carries, decoded. Surrounding whitespace is ignored,
+# as are the line breaks inside the body; the marker lines must be exact.
+pub fn decode(text: StrView) -> Result<Vec<u8>, ArmorError>
+    let trimmed: StrView = text.trim()
+    if not trimmed.starts_with(BEGIN_MARKER)
+        return Err(ArmorError.MissingBegin)
+    let first_end: i64 = trimmed.find_byte('\n')
+    if first_end >= trimmed.len
+        return Err(ArmorError.MissingEnd)
+    if not trimmed.take(first_end).trim_end().eq(BEGIN_MARKER)
+        return Err(ArmorError.MissingBegin)
+    let rest: StrView = trimmed.skip(first_end + 1)
+    let end_at: i64 = rest.find(END_MARKER)
+    if end_at >= rest.len
+        return Err(ArmorError.MissingEnd)
+    if end_at > 0 and rest.get(end_at - 1) != '\n'
+        return Err(ArmorError.MissingEnd)
+    if not rest.skip(end_at + END_MARKER.len).trim().is_empty()
+        return Err(ArmorError.TrailingText)
+    let body: StrView = rest.take(end_at)
+    match base64_decode_lenient(body, Alphabet.Standard)
+        Ok(container) => Ok(container)
+        Err(error) => Err(ArmorError.BadBase64(error))
+
+# `container` as ssh-keygen writes it: a BEGIN line, the standard base64 body
+# wrapped at `LINE_COLUMNS`, and an END line, each newline-terminated.
+pub fn encode(container: [u8]) -> String
+    let encoded: String = base64_encode(container, Alphabet.Standard)
+    let body: StrView = encoded.as_view()
+    var out: String = string_with_cap(
+        BEGIN_MARKER.len + END_MARKER.len + body.len + 2 * (body.len / LINE_COLUMNS + 2)
+    )
+    out.push_str(BEGIN_MARKER)
+    out.push('\n')
+    var at: i64 = 0
+    while at < body.len
+        var width: i64 = LINE_COLUMNS
+        if body.len - at < LINE_COLUMNS
+            width = body.len - at
+        out.push_str(body.slice(at, at + width))
+        out.push('\n')
+        at += width
+    out.push_str(END_MARKER)
+    out.push('\n')
+    out
