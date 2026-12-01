@@ -15,8 +15,10 @@ to MATRIX_PACKAGES alone.
 
 `MATRIX_EPICS` maps each matrix package to the AGAST epic its failures are
 tagged with. The three skeleton packages are non-blocking: after each merge
-the matrix builds and tests them, and a failure prints a ready-to-file AGAST
-task (`.github/scripts/report_builder_failure.py`) instead of gating.
+the matrix builds and tests them, and a failure is filed as an AGAST task
+under that epic (`.github/scripts/report_builder_failure.py --file`) instead
+of gating. Filing needs AGAST_TOKEN, a CI secret on GitHub and Woodpecker
+(never in the repo); the generated pipeline hands it to each package step.
 
 A package is eligible (`eligible_packages()`) if either:
 
@@ -192,8 +194,9 @@ _WOODPECKER_HEADER = """\
 # from `builder_matrix.py matrix`, the package list main.yml's builder-matrix
 # runs; do not edit (projects/ritz/tools/test_woodpecker_builder.py checks it).
 # That list is MATRIX_PACKAGES: buddhafinger, deckard, rythoz and z8 (AGAST
-# #4846, #5194). A failed run is non-blocking and prints the ready-to-file
-# AGAST task named by MATRIX_EPICS.
+# #4846, #5194). A failed run is non-blocking and files the AGAST task named
+# by MATRIX_EPICS; the step's AGAST_TOKEN secret is the reporter's token
+# (AGAST #5235, Aaron adds it in Woodpecker).
 #
 # AGAST #4846: the builder matrix on huburght's Woodpecker
 # (https://ci.fucken.ninja, kubernetes backend). Each package step is a pod
@@ -209,11 +212,13 @@ _WOODPECKER_HEADER = """\
 #
 # `pool: rz-builder` routes the workflow to the agent carrying that label: for
 # now one of adele's shared agents, steps in `woodpecker-steps`, no rz quota
-# (projects/builder/README.md, "CI on huburght's Woodpecker"). No privilege,
-# services or secrets; one volume, the PVC rz-builder-cas at /cache on the
-# package steps: the entrypoint's CAS, kept between runs (AGAST #4857). It
-# needs the repo trusted for volumes, and every PR approved before it runs
-# (Aaron approved both, 2026-11-27).
+# (projects/builder/README.md, "CI on huburght's Woodpecker"). No privilege
+# and no services; one volume, the PVC rz-builder-cas at /cache on the
+# package steps: the entrypoint's CAS, kept between runs (AGAST #4857); and
+# one secret, AGAST_TOKEN, on the package steps alone: the failure
+# reporter's Bearer token (AGAST #5235). It needs the repo trusted for
+# volumes and secrets, and every PR approved before it runs (Aaron approved
+# both, 2026-11-27).
 # uid 1000, never root; no CPU request or
 # limit (adele's no-CPU-limits rule, and the smallest CPU weight on the box);
 # 8Gi memory. No seccomp profile: ritzlib's io_uring tests (should the list
@@ -257,6 +262,8 @@ def woodpecker_pipeline(entries: list[dict]) -> str:
                   f"      - bash .github/scripts/woodpecker_builder_step.sh{flag} {e['path']}",
                   "    environment:",
                   "      RZ_BUILDER_CACHE: /cache",
+                  "      AGAST_TOKEN:",
+                  "        from_secret: AGAST_TOKEN",
                   "    volumes:",
                   "      - rz-builder-cas:/cache",
                   "    when:",
