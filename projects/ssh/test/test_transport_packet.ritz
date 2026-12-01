@@ -1,0 +1,147 @@
+# projects/ssh/test/test_transport_packet.ritz - RFC 4253 §6 framing
+#
+# Padding rounds a record to its block size and never goes below four bytes;
+# a record round-trips through encode and decode; a short buffer is NeedMore;
+# each malformed length or padding reaches its error; and the sequence number
+# wraps. The recorded OpenSSH KEXINIT and KEX frames decode through the same
+# code.
+
+import ritzlib.diff { split_lines }
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.hex { hex_decode }
+import ritzlib.span { span_from_vec, span_of_bytes }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import ssh.transport.packet {
+    DEFAULT_BLOCK_SIZE, MAX_PACKET_LENGTH, DecodeOutcome, PacketError, Sequence,
+    decode, encode, padding_len
+}
+
+# One line of a fixture file, decoded.
+[[test_helper]]
+fn fixture_line(path: StrView, line: i64) -> Vec<u8>
+    let text: String = match read_file(path)
+        Ok(t) => t
+        Err(_) =>
+            assert false, "the fixture is readable"
+            string_new()
+    let lines: Vec<StrView> = split_lines(text.as_view())
+    if line >= lines.len()
+        assert false, "the fixture has that line"
+        return vec_new<u8>()
+    let one: StrView = lines.get(line)
+    match hex_decode(one.trim())
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the fixture line is hex"
+            vec_new<u8>()
+
+[[test]]
+fn test_packet_padding_rounds_to_a_block_and_stays_minimum() -> i32
+    assert padding_len(0, DEFAULT_BLOCK_SIZE) == 11, "zero payload rounds up to 16"
+    assert padding_len(3, DEFAULT_BLOCK_SIZE) == 8, "three bytes leaves a whole block"
+    assert padding_len(4, DEFAULT_BLOCK_SIZE) == 7, "four bytes leaves seven"
+    assert padding_len(20, DEFAULT_BLOCK_SIZE) == 7, "twenty bytes leaves seven"
+    0
+
+[[test]]
+fn test_packet_round_trips_a_payload() -> i32
+    let payload: [u8] = "hello, packet".as_bytes()
+    let pad_len: i64 = padding_len(payload.len, DEFAULT_BLOCK_SIZE)
+    let padding: Vec<u8> = vec_zeroed<u8>(pad_len)
+    let framed: Vec<u8> = match encode(payload, span_from_vec<u8>(@padding), DEFAULT_BLOCK_SIZE)
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "a small payload frames"
+            vec_new<u8>()
+    assert framed.len() % DEFAULT_BLOCK_SIZE == 0, "the record ends on a block"
+    match decode(span_from_vec<u8>(@framed), DEFAULT_BLOCK_SIZE)
+        Ok(outcome) =>
+            match outcome
+                DecodeOutcome.Ready(packet) =>
+                    assert packet.payload().as_strview().eq("hello, packet"), "payload"
+                    assert packet.consumed() == framed.len(), "consumed the whole record"
+                DecodeOutcome.NeedMore =>
+                    assert false, "the whole record is present"
+        Err(_) =>
+            assert false, "a framed record decodes"
+    0
+
+[[test]]
+fn test_packet_decodes_a_recorded_kexinit() -> i32
+    let raw: Vec<u8> = fixture_line("test/fixtures/transcripts/pty/kexinit.s2c.hex", 0)
+    match decode(span_from_vec<u8>(@raw), DEFAULT_BLOCK_SIZE)
+        Ok(outcome) =>
+            match outcome
+                DecodeOutcome.Ready(packet) =>
+                    assert packet.consumed() == raw.len(), "the whole record"
+                    assert packet.payload().len >= 16, "a KEXINIT payload"
+                    assert packet.payload()[0] == 20, "message type KEXINIT"
+                DecodeOutcome.NeedMore =>
+                    assert false, "the fixture is a complete record"
+        Err(error) =>
+            assert false, "the recorded record decodes"
+    0
+
+[[test]]
+fn test_packet_needs_more_for_a_truncated_record() -> i32
+    let raw: Vec<u8> = fixture_line("test/fixtures/transcripts/pty/kexinit.s2c.hex", 0)
+    let short: [u8] = span_from_vec<u8>(@raw).slice(0, raw.len() - 1)
+    match decode(short, DEFAULT_BLOCK_SIZE)
+        Ok(outcome) =>
+            match outcome
+                DecodeOutcome.NeedMore => pass
+                DecodeOutcome.Ready(_) =>
+                    assert false, "one byte short is not ready"
+        Err(_) =>
+            assert false, "a short record is not an error"
+    0
+
+[[test]]
+fn test_packet_refuses_an_overlarge_length() -> i32
+    var raw: [8]u8 = [0; 8]
+    raw[0] = 0x00
+    raw[1] = 0x01
+    raw[2] = 0x00
+    raw[3] = 0x00     # 65536, over the cap
+    match decode(span_of_bytes<[8]u8>(@&raw), DEFAULT_BLOCK_SIZE)
+        Ok(_) =>
+            assert false, "65536 exceeds MAX_PACKET_LENGTH"
+        Err(error) =>
+            assert error == PacketError.TooLarge, "TooLarge"
+    0
+
+[[test]]
+fn test_packet_refuses_a_short_length() -> i32
+    var raw: [8]u8 = [0; 8]
+    raw[3] = 4        # packet_length 4 cannot hold the padding-length byte and padding
+    match decode(span_of_bytes<[8]u8>(@&raw), DEFAULT_BLOCK_SIZE)
+        Ok(_) =>
+            assert false, "packet_length four is too short"
+        Err(error) =>
+            assert error == PacketError.BadLength, "BadLength"
+    0
+
+[[test]]
+fn test_packet_refuses_padding_under_four() -> i32
+    var raw: [16]u8 = [0; 16]
+    raw[3] = 12       # packet_length
+    raw[4] = 3        # padding_length below the minimum
+    match decode(span_of_bytes<[16]u8>(@&raw), DEFAULT_BLOCK_SIZE)
+        Ok(_) =>
+            assert false, "three bytes of padding is illegal"
+        Err(error) =>
+            assert error == PacketError.BadPadding, "BadPadding"
+    0
+
+[[test]]
+fn test_sequence_wraps_at_sixty_four_bits() -> i32
+    var seq: Sequence = Sequence.from(0xFFFF_FFFF_FFFF_FFFF)
+    assert seq.take() == 0xFFFF_FFFF_FFFF_FFFF, "the last number"
+    assert seq.take() == 0, "wraps to zero"
+    seq.reset()
+    assert seq.peek() == 0, "reset returns to zero"
+    assert seq.take() == 0, "and is handed out"
+    0

@@ -1,0 +1,296 @@
+# projects/ssh/lib/transport/kexinit.ritz - algorithm negotiation (RFC 4253 §7)
+#
+# KEXINIT carries ten comma-separated name-lists in preference order, a
+# 16-byte cookie, a guess flag and a reserved word. The client's list names
+# only what this tree implements; `negotiate` picks, per category, the first
+# client name the server also offers. Strict KEX is required: a server that
+# does not offer kex-strict-s-v00@openssh.com is refused.
+
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_of_bytes }
+import ritzlib.strview { StrView }
+
+import ssh.wire { Reader, WireError, Writer }
+
+# Our offerings, best first.
+pub const CLIENT_KEX_ALGORITHMS: StrView = "curve25519-sha256,curve25519-sha256@libssh.org,ext-info-c,kex-strict-c-v00@openssh.com"
+pub const CLIENT_HOST_KEY_ALGORITHMS: StrView = "ssh-ed25519,rsa-sha2-512,rsa-sha2-256"
+pub const CLIENT_CIPHERS: StrView = "chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com"
+pub const CLIENT_MACS: StrView = "hmac-sha2-256,hmac-sha2-512"
+pub const CLIENT_COMPRESSION: StrView = "none"
+
+pub const STRICT_KEX_CLIENT: StrView = "kex-strict-c-v00@openssh.com"
+pub const STRICT_KEX_SERVER: StrView = "kex-strict-s-v00@openssh.com"
+pub const EXT_INFO_CLIENT: StrView = "ext-info-c"
+
+# The KEXINIT message number and its fixed cookie length.
+pub const KEXINIT_TYPE: u8 = 20
+pub const COOKIE_BYTES: i64 = 16
+
+# Why a KEXINIT did not parse or the two lists do not agree.
+pub enum KexInitError
+    WrongType                   # the payload is another message
+    Truncated                   # a field runs past the payload
+    AllocationFailed            # an encoding buffer could not grow
+    StrictKexUnavailable        # the server omitted the strict-KEX marker
+    NoCommonKex                 # no usable key-exchange method
+    NoCommonHostKey             # no common host-key algorithm
+    NoCommonCipher              # no common cipher for a direction
+    NoCommonMac                 # no common MAC
+    NoCommonCompression         # no common compression
+
+impl KexInitError
+    # A short message for a protocol error.
+    pub fn describe(self: KexInitError) -> StrView
+        match self
+            WrongType => "KEXINIT has the wrong message type"
+            Truncated => "KEXINIT is truncated"
+            AllocationFailed => "out of memory for a KEXINIT"
+            StrictKexUnavailable => "server does not offer strict KEX"
+            NoCommonKex => "no common key-exchange algorithm"
+            NoCommonHostKey => "no common host-key algorithm"
+            NoCommonCipher => "no common cipher"
+            NoCommonMac => "no common MAC"
+            NoCommonCompression => "no common compression"
+
+# One KEXINIT. Every field and every name-list views the parsed payload.
+pub struct KexInit
+    cookie: [u8]
+    kex_algorithms: StrView
+    host_key_algorithms: StrView
+    encryption_c2s: StrView
+    encryption_s2c: StrView
+    mac_c2s: StrView
+    mac_s2c: StrView
+    compression_c2s: StrView
+    compression_s2c: StrView
+    languages_c2s: StrView
+    languages_s2c: StrView
+    first_kex_packet_follows: bool
+    reserved: u32
+
+impl KexInit
+    pub fn kex_algorithms(self: @KexInit) -> StrView
+        self.kex_algorithms
+
+    pub fn host_key_algorithms(self: @KexInit) -> StrView
+        self.host_key_algorithms
+
+    pub fn encryption_c2s(self: @KexInit) -> StrView
+        self.encryption_c2s
+
+    pub fn encryption_s2c(self: @KexInit) -> StrView
+        self.encryption_s2c
+
+    pub fn mac_c2s(self: @KexInit) -> StrView
+        self.mac_c2s
+
+    pub fn mac_s2c(self: @KexInit) -> StrView
+        self.mac_s2c
+
+    pub fn compression_c2s(self: @KexInit) -> StrView
+        self.compression_c2s
+
+    pub fn compression_s2c(self: @KexInit) -> StrView
+        self.compression_s2c
+
+    pub fn first_kex_packet_follows(self: @KexInit) -> bool
+        self.first_kex_packet_follows
+
+    # Parse a packet payload whose first byte is SSH_MSG_KEXINIT.
+    pub fn parse(payload: [u8]) -> Result<KexInit, KexInitError>
+        var reader: Reader = Reader.new(payload)
+        let kind: u8 = kexinit_read_byte(@&reader)?
+        if kind != KEXINIT_TYPE
+            return Err(KexInitError.WrongType)
+        Ok(KexInit {
+            cookie: kexinit_read_raw(@&reader, COOKIE_BYTES)?,
+            kex_algorithms: kexinit_read_name_list(@&reader)?,
+            host_key_algorithms: kexinit_read_name_list(@&reader)?,
+            encryption_c2s: kexinit_read_name_list(@&reader)?,
+            encryption_s2c: kexinit_read_name_list(@&reader)?,
+            mac_c2s: kexinit_read_name_list(@&reader)?,
+            mac_s2c: kexinit_read_name_list(@&reader)?,
+            compression_c2s: kexinit_read_name_list(@&reader)?,
+            compression_s2c: kexinit_read_name_list(@&reader)?,
+            languages_c2s: kexinit_read_name_list(@&reader)?,
+            languages_s2c: kexinit_read_name_list(@&reader)?,
+            first_kex_packet_follows: kexinit_read_bool(@&reader)?,
+            reserved: kexinit_read_u32(@&reader)?
+        })
+
+    # Our KEXINIT as a packet payload, message type and cookie included.
+    pub fn encode_client(cookie: [16]u8) -> Result<Vec<u8>, KexInitError>
+        var writer: Writer = Writer.new()
+        kexinit_write(writer.write_byte(KEXINIT_TYPE))?
+        kexinit_write(writer.write_raw(span_of_bytes<[16]u8>(@&cookie)))?
+        kexinit_write(writer.write_name_list(CLIENT_KEX_ALGORITHMS))?
+        kexinit_write(writer.write_name_list(CLIENT_HOST_KEY_ALGORITHMS))?
+        kexinit_write(writer.write_name_list(CLIENT_CIPHERS))?
+        kexinit_write(writer.write_name_list(CLIENT_CIPHERS))?
+        kexinit_write(writer.write_name_list(CLIENT_MACS))?
+        kexinit_write(writer.write_name_list(CLIENT_MACS))?
+        kexinit_write(writer.write_name_list(CLIENT_COMPRESSION))?
+        kexinit_write(writer.write_name_list(CLIENT_COMPRESSION))?
+        kexinit_write(writer.write_name_list(""))?
+        kexinit_write(writer.write_name_list(""))?
+        kexinit_write(writer.write_bool(false))?
+        kexinit_write(writer.write_u32(0))?
+        Ok(writer.into_vec())
+
+# What the two KEXINITs agreed on. Every name views the list it was chosen
+# from; the client's lists are constants and the server's view its payload.
+pub struct Negotiated
+    kex: StrView
+    host_key: StrView
+    cipher_c2s: StrView
+    cipher_s2c: StrView
+    mac_c2s: StrView
+    mac_s2c: StrView
+    compression: StrView
+    ignore_next_packet: bool
+
+impl Negotiated
+    pub fn kex(self: @Negotiated) -> StrView
+        self.kex
+
+    pub fn host_key(self: @Negotiated) -> StrView
+        self.host_key
+
+    pub fn cipher_c2s(self: @Negotiated) -> StrView
+        self.cipher_c2s
+
+    pub fn cipher_s2c(self: @Negotiated) -> StrView
+        self.cipher_s2c
+
+    pub fn mac_c2s(self: @Negotiated) -> StrView
+        self.mac_c2s
+
+    pub fn mac_s2c(self: @Negotiated) -> StrView
+        self.mac_s2c
+
+    pub fn compression(self: @Negotiated) -> StrView
+        self.compression
+
+    # True when the peer guessed an algorithm that was not chosen and the
+    # next packet must be ignored (RFC 4253 §7.1).
+    pub fn ignore_next_packet(self: @Negotiated) -> bool
+        self.ignore_next_packet
+
+# Negotiate against the peer's KEXINIT. Strict KEX is mandatory; each other
+# category must have at least one name in common.
+pub fn negotiate(client: @KexInit, server: @KexInit) -> Result<Negotiated, KexInitError>
+    if not contains_name(server.kex_algorithms, STRICT_KEX_SERVER)
+        return Err(KexInitError.StrictKexUnavailable)
+    let kex: StrView = first_common_kex(client.kex_algorithms, server.kex_algorithms)?
+    let host_key: StrView = first_common(client.host_key_algorithms,
+                                         server.host_key_algorithms,
+                                         KexInitError.NoCommonHostKey)?
+    let cipher_c2s: StrView = first_common(client.encryption_c2s,
+                                           server.encryption_c2s,
+                                           KexInitError.NoCommonCipher)?
+    let cipher_s2c: StrView = first_common(client.encryption_s2c,
+                                           server.encryption_s2c,
+                                           KexInitError.NoCommonCipher)?
+    let mac_c2s: StrView = first_common(client.mac_c2s, server.mac_c2s, KexInitError.NoCommonMac)?
+    let mac_s2c: StrView = first_common(client.mac_s2c, server.mac_s2c, KexInitError.NoCommonMac)?
+    let compression: StrView = first_common(client.compression_c2s,
+                                            server.compression_c2s,
+                                            KexInitError.NoCommonCompression)?
+    var ignore_next: bool = false
+    if server.first_kex_packet_follows
+        let guessed_kex: StrView = first_name(server.kex_algorithms)
+        let guessed_host_key: StrView = first_name(server.host_key_algorithms)
+        if not guessed_kex.eq(kex) or not guessed_host_key.eq(host_key)
+            ignore_next = true
+    Ok(Negotiated {
+        kex: kex,
+        host_key: host_key,
+        cipher_c2s: cipher_c2s,
+        cipher_s2c: cipher_s2c,
+        mac_c2s: mac_c2s,
+        mac_s2c: mac_s2c,
+        compression: compression,
+        ignore_next_packet: ignore_next
+    })
+
+# The first name in `client_list` that `server_list` also offers, skipping
+# the KEX pseudo-methods.
+fn first_common_kex(client_list: StrView, server_list: StrView) -> Result<StrView, KexInitError>
+    var pos: i64 = 0
+    while pos < client_list.len
+        let name: StrView = next_name(client_list, @&pos)
+        if name.eq(EXT_INFO_CLIENT) or name.eq(STRICT_KEX_CLIENT)
+            continue
+        if contains_name(server_list, name)
+            return Ok(name)
+    Err(KexInitError.NoCommonKex)
+
+# The first name in `client_list` that `server_list` also offers, or the
+# `missing` error when they share none.
+fn first_common(client_list: StrView, server_list: StrView,
+                missing: KexInitError) -> Result<StrView, KexInitError>
+    var pos: i64 = 0
+    while pos < client_list.len
+        let name: StrView = next_name(client_list, @&pos)
+        if contains_name(server_list, name)
+            return Ok(name)
+    Err(missing)
+
+# The first comma-separated name of `list`, or the empty view.
+fn first_name(list: StrView) -> StrView
+    var pos: i64 = 0
+    if pos >= list.len
+        return ""
+    next_name(list, @&pos)
+
+# True when the comma-separated `list` holds `name` exactly.
+fn contains_name(list: StrView, name: StrView) -> bool
+    var pos: i64 = 0
+    while pos < list.len
+        let candidate: StrView = next_name(list, @&pos)
+        if candidate.eq(name)
+            return true
+    false
+
+# The next comma-separated name of `list`, advancing `pos`.
+fn next_name(list: StrView, pos: @&i64) -> StrView
+    let rest: StrView = list.skip(*pos)
+    let comma: i64 = rest.find_byte(',')
+    if comma >= rest.len
+        *pos = list.len
+        return rest
+    *pos = *pos + comma + 1
+    rest.take(comma)
+
+fn kexinit_read_byte(reader: @&Reader) -> Result<u8, KexInitError>
+    match reader.read_byte()
+        Ok(value) => Ok(value)
+        Err(_) => Err(KexInitError.Truncated)
+
+fn kexinit_read_bool(reader: @&Reader) -> Result<bool, KexInitError>
+    match reader.read_bool()
+        Ok(value) => Ok(value)
+        Err(_) => Err(KexInitError.Truncated)
+
+fn kexinit_read_u32(reader: @&Reader) -> Result<u32, KexInitError>
+    match reader.read_u32()
+        Ok(value) => Ok(value)
+        Err(_) => Err(KexInitError.Truncated)
+
+fn kexinit_read_raw(reader: @&Reader, length: i64) -> Result<[u8], KexInitError>
+    match reader.read_raw(length)
+        Ok(value) => Ok(value)
+        Err(_) => Err(KexInitError.Truncated)
+
+fn kexinit_read_name_list(reader: @&Reader) -> Result<StrView, KexInitError>
+    match reader.read_name_list()
+        Ok(value) => Ok(value)
+        Err(_) => Err(KexInitError.Truncated)
+
+fn kexinit_write(result: Result<(), WireError>) -> Result<(), KexInitError>
+    match result
+        Ok(_) => Ok(())
+        Err(_) => Err(KexInitError.AllocationFailed)

@@ -1,0 +1,202 @@
+# projects/ssh/test/test_transport_sshd.ritz - a real kex against local sshd
+#
+# A throwaway OpenSSH sshd listens on 127.0.0.1 with a generated ed25519 host
+# key, and the transport completes version exchange, KEXINIT, curve25519,
+# host-key signature verification and NEWKEYS against it. Nothing leaves the
+# host. When sshd or ssh-keygen is missing the test says so and does not pass
+# silently; if the tools exist the handshake must complete.
+
+import cryptosec.crypto_error { CryptoError }
+import cryptosec.random { random_bytes }
+import ritzlib.command { find_command }
+import ritzlib.fs { is_file, mkdir, remove_dir_all, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_empty, span_from_strview, span_from_vec }
+import ritzlib.string { String, string_from, string_with_cap }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { exec_capture, sandbox_path }
+import ritzlib.timer { now_nanos }
+
+import ritzlib.net { Socket, socket_tcp }
+
+import ssh.transport { HostPolicy, Rng, Transport, TransportError, start }
+
+# 0700: the sandbox belongs to this run only.
+const PRIVATE_DIR_MODE: i32 = 448
+
+# The system CSPRNG, for a real connection.
+struct SystemRng
+
+impl Rng for SystemRng
+    fn fill(self: @&SystemRng, buf: [u8]) -> Result<(), CryptoError>
+        if random_bytes(buf.ptr, buf.len as u64) == 0
+            return Ok(())
+        Err(CryptoError.RandomFailed)
+
+# Wait `ms` milliseconds on the monotonic clock. ritzlib.time would bring its
+# fmt.Writer into this file, whose `len` collides with ssh.wire.Writer's.
+fn pause_ms(ms: i64)
+    let start: i64 = now_nanos()
+    let span: i64 = ms * 1_000_000
+    while now_nanos() - start < span
+        pass
+
+# Run a shell command; true when it exits zero.
+[[test_helper]]
+fn shell(command: StrView) -> bool
+    let args: [2]StrView = ["-c", command]
+    match exec_capture("/bin/sh", @args, span_empty<StrView>(), "")
+        Ok(captured) => captured.status.exit_code == 0
+        Err(_) => false
+
+# An executable if it is installed.
+fn find_tool(name: StrView, absolute: StrView) -> Option<String>
+    if is_file(absolute)
+        return Some(string_from(absolute))
+    find_command(name)
+
+fn missing(tool: StrView) -> i32
+    eprint("SKIP: {tool} is not installed\n")
+    0
+
+# sha256 of nothing, only to keep the imports honest is not needed; this is a
+# plain test driver.
+[[test]]
+fn test_transport_completes_kex_against_a_local_sshd() -> i32
+    let sshd: String = match find_tool("sshd", "/usr/sbin/sshd")
+        Some(path) => path
+        None => return missing("sshd")
+    let keygen: String = match find_tool("ssh-keygen", "/usr/bin/ssh-keygen")
+        Some(path) => path
+        None => return missing("ssh-keygen")
+
+    let dir: String = sandbox_path("rz_ssh_sshd", "")
+    match mkdir(dir.as_view(), PRIVATE_DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sandbox directory is creatable"
+            return 1
+    defer remove_dir_all(dir.as_view())
+
+    var key_path: String = string_with_cap(dir.len() + 32)
+    format_into(@&key_path, "{dir.as_view()}/host_ed25519")
+    let key_args: [7]StrView = ["-q", "-t", "ed25519", "-N", "", "-f", key_path.as_view()]
+    match exec_capture(keygen.as_view(), @key_args, span_empty<StrView>(), "")
+        Ok(captured) =>
+            if captured.status.exit_code != 0
+                assert false, "ssh-keygen writes the host key"
+                return 1
+        Err(_) =>
+            assert false, "ssh-keygen runs"
+            return 1
+
+    # Ask the kernel for a free loopback port, then hand it to sshd.
+    let port: i32 = match socket_tcp()
+        Ok(probe) =>
+            var socket: Socket = probe
+            defer socket.close()
+            match socket.bind("127.0.0.1", 0)
+                Ok(_) => pass
+                Err(_) =>
+                    assert false, "the probe socket binds"
+                    return 1
+            match socket.local_port()
+                Ok(value) => value
+                Err(_) =>
+                    assert false, "the probe socket has a port"
+                    return 1
+        Err(_) =>
+            assert false, "a TCP socket opens"
+            return 1
+
+    var config_path: String = string_with_cap(dir.len() + 32)
+    format_into(@&config_path, "{dir.as_view()}/sshd_config")
+    var pid_path: String = string_with_cap(dir.len() + 32)
+    format_into(@&pid_path, "{dir.as_view()}/sshd.pid")
+    var config: String = string_with_cap(512)
+    format_into(@&config, "ListenAddress 127.0.0.1\nPort {port}\nHostKey {key_path.as_view()}\nUsePAM no\nStrictModes no\nUseDNS no\nPasswordAuthentication no\nPubkeyAuthentication no\nPermitRootLogin no\nKexAlgorithms curve25519-sha256\nHostKeyAlgorithms ssh-ed25519\nCiphers aes128-gcm@openssh.com\nLogLevel ERROR\n")
+    match write_file(config_path.as_view(), config.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sshd config is writable"
+            return 1
+
+    # `-D` keeps sshd in the foreground, so it writes no PidFile; take the
+    # backgrounded PID from the shell instead.
+    var start_script: String = string_with_cap(256)
+    format_into(@&start_script, "{sshd.as_view()} -D -e -f {config_path.as_view()} >/dev/null 2>&1 & echo $! > {pid_path.as_view()}")
+    if not shell(start_script.as_view())
+        assert false, "sshd starts"
+        return 1
+    var kill_script: String = string_with_cap(128)
+    format_into(@&kill_script, "kill $(cat {pid_path.as_view()}) 2>/dev/null")
+    defer shell(kill_script.as_view())
+
+    # Connect once sshd listens; a fresh socket per attempt.
+    var connection: Option<Socket> = None
+    for attempt in 0..100
+        match socket_tcp()
+            Ok(probe) =>
+                var candidate: Socket = probe
+                match candidate.connect("127.0.0.1", port)
+                    Ok(_) =>
+                        connection = Some(candidate)
+                        break
+                    Err(_) =>
+                        candidate.close()
+                        pause_ms(50)
+            Err(_) =>
+                pause_ms(50)
+    var socket: Socket = match connection
+        Some(value) => value
+        None =>
+            assert false, "sshd accepts a loopback connection"
+            return 1
+    defer socket.close()
+    match socket.set_io_timeout(5000)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the connection has a receive timeout"
+            return 1
+
+    var transport: Transport<SystemRng> = start(SystemRng {}, HostPolicy.AcceptAny, 0).unwrap()
+    var rounds: i64 = 0
+    while rounds < 40 and not transport.established()
+        rounds += 1
+        let out: Vec<u8> = transport.take_output()
+        if out.len() > 0
+            match socket.send_all(span_from_vec<u8>(@out))
+                Ok(_) => pass
+                Err(_) =>
+                    assert false, "the client's bytes are sent"
+                    return 1
+        var buf: Vec<u8> = vec_new<u8>()
+        match socket.recv_into(@&buf, 4096)
+            Ok(read) =>
+                if read == 0
+                    assert false, "sshd keeps the connection open through kex"
+                    return 1
+            Err(_) =>
+                assert false, "sshd answers the key exchange"
+                return 1
+        transport.feed(span_from_vec<u8>(@buf))
+        match transport.advance(0)
+            Ok(_) => pass
+            Err(error) =>
+                match error
+                    TransportError.Kex(kex_error) =>
+                        eprint("transport kex failed: {kex_error.describe()}\n")
+                    TransportError.KexInit(kexinit_error) =>
+                        eprint("transport kexinit failed: {kexinit_error.describe()}\n")
+                    _ =>
+                        eprint("transport failed: {error.describe()}\n")
+                assert false, "the transport accepts sshd's key exchange"
+                return 1
+    assert transport.established(), "the key exchange with sshd completes"
+    # The final client NEWKEYS must still be sent for sshd to finish.
+    let tail: Vec<u8> = transport.take_output()
+    if tail.len() > 0
+        socket.send_all(span_from_vec<u8>(@tail)).unwrap_or(0)
+    0

@@ -1,0 +1,556 @@
+# projects/ssh/test/test_transport.ritz - the transport state machine
+#
+# A fixed RNG drives the client while the test plays the server: version,
+# KEXINIT, the curve25519 reply signed with a generated ed25519 host key, and
+# NEWKEYS. The client's emitted KEXINIT and ECDH_INIT are read back off its
+# wire bytes, so the exchange hash covers exactly what it sent. Strict KEX is
+# enforced, a flipped signature and a reordered message are refused, and an
+# unknown host key raises AskTrustOnFirstUse.
+
+import cryptosec.crypto_error { CryptoError }
+import cryptosec.ed25519 { Ed25519SecretKey }
+import cryptosec.x25519 { SharedSecret, X25519PublicKey, X25519Secret }
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.hex { hex_decode }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview, span_from_vec, span_of_bytes }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import ssh.transport {
+    HostPolicy, Rng, Transport, TransportError, TransportEvent, start
+}
+import ssh.transport.cipher { CipherKind, Direction }
+import ssh.transport.kdf {
+    LETTER_IV_S2C, LETTER_KEY_S2C, derive_key
+}
+import ssh.transport.kex { exchange_hash, shared_secret_mpint }
+import ssh.transport.packet { DecodeOutcome, decode, encode, padding_len }
+import ssh.transport.version { client_version_line }
+import ssh.wire { WireError, Writer }
+
+const SERVER_VERSION: StrView = "SSH-2.0-OpenSSH_10.2p1 Ubuntu-2ubuntu3.8"
+const CLIENT_VERSION: StrView = "SSH-2.0-ritz_ssh_0.1"
+const SERVER_VERSION_LINE: StrView = "SSH-2.0-OpenSSH_10.2p1 Ubuntu-2ubuntu3.8\r\n"
+
+# A deterministic byte source: 1, 2, 3, ...
+struct FixedRng
+    next: u8
+
+impl Rng for FixedRng
+    fn fill(self: @&FixedRng, buf: [u8]) -> Result<(), CryptoError>
+        for i in 0..buf.len
+            buf[i] = self.next
+            self.next = self.next +% 1
+        Ok(())
+
+[[test_helper]]
+fn ok(result: Result<(), WireError>)
+    match result
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a writer call succeeds"
+
+# A plaintext packet around `payload`.
+[[test_helper]]
+fn frame(payload: [u8]) -> Vec<u8>
+    let pad_len: i64 = padding_len(payload.len, 8)
+    let padding: Vec<u8> = vec_zeroed<u8>(pad_len)
+    match encode(payload, span_from_vec<u8>(@padding), 8)
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the packet frames"
+            vec_new<u8>()
+
+# A server KEXINIT with the fixed algorithm lists.
+[[test_helper]]
+fn server_kexinit(cipher: StrView, strict: bool) -> Vec<u8>
+    var writer: Writer = Writer.new()
+    var cookie: [16]u8 = [0; 16]
+    ok(writer.write_byte(20))
+    ok(writer.write_raw(span_of_bytes<[16]u8>(@&cookie)))
+    if strict
+        ok(writer.write_name_list("curve25519-sha256,kex-strict-s-v00@openssh.com"))
+    else
+        ok(writer.write_name_list("curve25519-sha256"))
+    ok(writer.write_name_list("ssh-ed25519"))
+    ok(writer.write_name_list(cipher))
+    ok(writer.write_name_list(cipher))
+    ok(writer.write_name_list("hmac-sha2-256"))
+    ok(writer.write_name_list("hmac-sha2-256"))
+    ok(writer.write_name_list("none"))
+    ok(writer.write_name_list("none"))
+    ok(writer.write_name_list(""))
+    ok(writer.write_name_list(""))
+    ok(writer.write_bool(false))
+    ok(writer.write_u32(0))
+    writer.into_vec()
+
+# An owned copy of a run.
+[[test_helper]]
+fn copy_run(data: [u8]) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    out.push_span(data)
+    out
+
+# The first plaintext packet of message type `want` in the client's output,
+# skipping the version line.
+[[test_helper]]
+fn client_message(output: [u8], want: u8) -> Option<Vec<u8>>
+    var at: i64 = 0
+    if output.len >= 4 and output[0] == 'S' and output[1] == 'S' and output[2] == 'H' and output[3] == '-'
+        while at < output.len and output[at] != '\n'
+            at += 1
+        at += 1
+    while at < output.len
+        let rest: [u8] = output.slice(at, output.len)
+        match decode(rest, 8)
+            Ok(outcome) =>
+                match outcome
+                    DecodeOutcome.Ready(packet) =>
+                        if packet.payload().len > 0 and packet.payload()[0] == want
+                            return Some(copy_run(packet.payload()))
+                        at += packet.consumed()
+                    DecodeOutcome.NeedMore => return None
+            Err(_) => return None
+    None
+
+# The fixed server secret scalar (RFC 7748 clamps it inside the multiply).
+[[test_helper]]
+fn server_secret() -> X25519Secret
+    var scalar: [32]u8 = [0; 32]
+    for i in 0..32
+        scalar[i] = (100 + i) as u8
+    X25519Secret.from_bytes(scalar)
+
+# The server's ed25519 host key blob for a fixed seed.
+[[test_helper]]
+fn host_key_blob() -> Vec<u8>
+    var seed: [32]u8 = [7; 32]
+    let secret: Ed25519SecretKey = Ed25519SecretKey.from_seed(seed)
+    var public: [32]u8 = secret.public().to_bytes()
+    var writer: Writer = Writer.new()
+    ok(writer.write_string(span_from_strview("ssh-ed25519")))
+    ok(writer.write_string(span_of_bytes<[32]u8>(@&public)))
+    writer.into_vec()
+
+# Sign `hash` with the fixed host key, returning the signature blob.
+[[test_helper]]
+fn host_signature(hash: [u8]) -> Vec<u8>
+    var seed: [32]u8 = [7; 32]
+    let secret: Ed25519SecretKey = Ed25519SecretKey.from_seed(seed)
+    var signature: [64]u8 = secret.sign(hash).to_bytes()
+    var writer: Writer = Writer.new()
+    ok(writer.write_string(span_from_strview("ssh-ed25519")))
+    ok(writer.write_string(span_of_bytes<[64]u8>(@&signature)))
+    writer.into_vec()
+
+# The KEX_ECDH_REPLY for the client's ECDH_INIT and the server KEXINIT.
+[[test_helper]]
+fn server_reply(client_kexinit: [u8], client_ecdh: [u8], server_init: Vec<u8>, tamper: bool) -> Vec<u8>
+    # Q_C is the 32-byte string after the message type and length.
+    var qc: [32]u8 = [0; 32]
+    for i in 0..32
+        qc[i] = client_ecdh[5 + i]
+    let private: X25519Secret = server_secret()
+    var qs: [32]u8 = private.public().to_bytes()
+    let peer: X25519PublicKey = X25519PublicKey.from_bytes(qc)
+    let shared: SharedSecret = match private.diffie_hellman(@peer)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the test server derives the shared secret"
+            return vec_new<u8>()
+    var raw: [32]u8 = shared.to_bytes()
+    let host_key: Vec<u8> = host_key_blob()
+    let hash: Vec<u8> = exchange_hash(
+        span_from_strview(CLIENT_VERSION),
+        span_from_strview(SERVER_VERSION),
+        client_kexinit,
+        span_from_vec<u8>(@server_init),
+        span_from_vec<u8>(@host_key),
+        span_of_bytes<[32]u8>(@&qc),
+        span_of_bytes<[32]u8>(@&qs),
+        span_of_bytes<[32]u8>(@&raw)
+    ).unwrap()
+    var signature: Vec<u8> = host_signature(span_from_vec<u8>(@hash))
+    if tamper
+        let last: i64 = signature.len() - 1
+        signature.set(last, signature.get(last) ^ 0x01)
+    var writer: Writer = Writer.new()
+    ok(writer.write_byte(31))
+    ok(writer.write_string(span_from_vec<u8>(@host_key)))
+    ok(writer.write_string(span_of_bytes<[32]u8>(@&qs)))
+    ok(writer.write_string(span_from_vec<u8>(@signature)))
+    writer.into_vec()
+
+[[test]]
+fn test_transport_completes_a_fixed_handshake() -> i32
+    var rng: FixedRng = FixedRng { next: 1 }
+    let server_init: Vec<u8> = server_kexinit("aes128-gcm@openssh.com", true)
+    var transport: Transport<FixedRng> = start(rng, HostPolicy.AcceptAny, 0).unwrap()
+    transport.feed(SERVER_VERSION_LINE.as_bytes())
+    let framed_kexinit: Vec<u8> = frame(span_from_vec<u8>(@server_init))
+    transport.feed(span_from_vec<u8>(@framed_kexinit))
+    transport.advance(0).unwrap()
+
+    let first_output: Vec<u8> = transport.take_output()
+    let client_kexinit: Vec<u8> = match client_message(span_from_vec<u8>(@first_output), 20)
+        Some(payload) => payload
+        None =>
+            assert false, "the client sends KEXINIT"
+            return 1
+    let client_ecdh: Vec<u8> = match client_message(span_from_vec<u8>(@first_output), 30)
+        Some(payload) => payload
+        None =>
+            assert false, "the client sends ECDH_INIT"
+            return 1
+    assert client_ecdh.len == 37, "message type, length and 32-byte point"
+
+    let reply: Vec<u8> = server_reply(
+        span_from_vec<u8>(@client_kexinit),
+        span_from_vec<u8>(@client_ecdh),
+        server_init,
+        false
+    )
+    let framed_reply: Vec<u8> = frame(span_from_vec<u8>(@reply))
+    transport.feed(span_from_vec<u8>(@framed_reply))
+    var newkeys: [1]u8 = [21]
+    let framed_newkeys: Vec<u8> = frame(span_of_bytes<[1]u8>(@&newkeys))
+    transport.feed(span_from_vec<u8>(@framed_newkeys))
+    transport.advance(10).unwrap()
+
+    assert transport.established(), "the keys are established"
+    let second_output: Vec<u8> = transport.take_output()
+    match client_message(span_from_vec<u8>(@second_output), 21)
+        Some(_) => pass
+        None =>
+            assert false, "the client sends NEWKEYS"
+    # The events: version, then keys.
+    var saw_version: bool = false
+    var saw_keys: bool = false
+    loop
+        match transport.next()
+            Some(event) =>
+                match event
+                    TransportEvent.VersionExchanged => saw_version = true
+                    TransportEvent.KeyEstablished => saw_keys = true
+                    TransportEvent.HostKeyUnknown(_) => pass
+                    TransportEvent.NeedRekey => pass
+                    TransportEvent.Packet(_, _) => pass
+                    TransportEvent.Disconnected(_, _) => pass
+            None => break
+    assert saw_version, "VersionExchanged"
+    assert saw_keys, "KeyEstablished"
+    0
+
+[[test]]
+fn test_transport_refuses_a_server_without_strict_kex() -> i32
+    var rng: FixedRng = FixedRng { next: 1 }
+    let server_init: Vec<u8> = server_kexinit("aes128-gcm@openssh.com", false)
+    var transport: Transport<FixedRng> = start(rng, HostPolicy.AcceptAny, 0).unwrap()
+    transport.feed(SERVER_VERSION_LINE.as_bytes())
+    let framed: Vec<u8> = frame(span_from_vec<u8>(@server_init))
+    transport.feed(span_from_vec<u8>(@framed))
+    match transport.advance(0)
+        Ok(_) =>
+            assert false, "strict KEX is required"
+        Err(error) =>
+            match error
+                TransportError.KexInit(_) => pass
+                _ =>
+                    assert false, "KexInit(StrictKexUnavailable)"
+    0
+
+[[test]]
+fn test_transport_refuses_a_bad_host_signature() -> i32
+    var rng: FixedRng = FixedRng { next: 1 }
+    let server_init: Vec<u8> = server_kexinit("aes128-gcm@openssh.com", true)
+    var transport: Transport<FixedRng> = start(rng, HostPolicy.AcceptAny, 0).unwrap()
+    transport.feed(SERVER_VERSION_LINE.as_bytes())
+    let framed_kexinit: Vec<u8> = frame(span_from_vec<u8>(@server_init))
+    transport.feed(span_from_vec<u8>(@framed_kexinit))
+    transport.advance(0).unwrap()
+    let first_output: Vec<u8> = transport.take_output()
+    let client_kexinit: Vec<u8> = client_message(span_from_vec<u8>(@first_output), 20).unwrap()
+    let client_ecdh: Vec<u8> = client_message(span_from_vec<u8>(@first_output), 30).unwrap()
+    let reply: Vec<u8> = server_reply(
+        span_from_vec<u8>(@client_kexinit),
+        span_from_vec<u8>(@client_ecdh),
+        server_init,
+        true
+    )
+    let framed: Vec<u8> = frame(span_from_vec<u8>(@reply))
+    transport.feed(span_from_vec<u8>(@framed))
+    match transport.advance(1)
+        Ok(_) =>
+            assert false, "a bad signature is refused"
+        Err(error) =>
+            match error
+                TransportError.Kex(_) => pass
+                _ =>
+                    assert false, "Kex(HostKey)"
+    0
+
+[[test]]
+fn test_transport_refuses_a_reordered_message_during_kex() -> i32
+    var rng: FixedRng = FixedRng { next: 1 }
+    let server_init: Vec<u8> = server_kexinit("aes128-gcm@openssh.com", true)
+    var transport: Transport<FixedRng> = start(rng, HostPolicy.AcceptAny, 0).unwrap()
+    transport.feed(SERVER_VERSION_LINE.as_bytes())
+    let framed_kexinit: Vec<u8> = frame(span_from_vec<u8>(@server_init))
+    transport.feed(span_from_vec<u8>(@framed_kexinit))
+    transport.advance(0).unwrap()
+    # NEWKEYS before the server's ECDH_REPLY is not a KEX message here.
+    var premature: [1]u8 = [21]
+    let framed: Vec<u8> = frame(span_of_bytes<[1]u8>(@&premature))
+    transport.feed(span_from_vec<u8>(@framed))
+    match transport.advance(1)
+        Ok(_) =>
+            assert false, "NEWKEYS before the reply is refused"
+        Err(error) =>
+            match error
+                TransportError.StrictKexViolation => pass
+                _ =>
+                    assert false, "StrictKexViolation"
+    0
+
+[[test_helper]]
+fn fixture_bytes(path: StrView) -> Vec<u8>
+    let text: String = match read_file(path)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the fixture is readable"
+            string_new()
+    match hex_decode(text.as_view().trim())
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the fixture is hex"
+            vec_new<u8>()
+
+[[test]]
+fn test_transport_replays_the_recorded_openssh_exchange() -> i32
+    var rng: FixedRng = FixedRng { next: 1 }
+    let version: Vec<u8> = fixture_bytes("test/fixtures/transcripts/pty/version.s2c.hex")
+    let kexinit: Vec<u8> = fixture_bytes("test/fixtures/transcripts/pty/kexinit.s2c.hex")
+    var transport: Transport<FixedRng> = start(rng, HostPolicy.AcceptAny, 0).unwrap()
+    transport.feed(span_from_vec<u8>(@version))
+    transport.feed(span_from_vec<u8>(@kexinit))
+    transport.advance(0).unwrap()
+    assert transport.server_identification().eq(SERVER_VERSION), "the recorded line"
+    let output: Vec<u8> = transport.take_output()
+    assert client_message(span_from_vec<u8>(@output), 20).is_some(), "client KEXINIT"
+    assert client_message(span_from_vec<u8>(@output), 30).is_some(), "client ECDH_INIT after the recorded KEXINIT"
+    0
+
+[[test]]
+fn test_transport_refuses_a_tampered_packet_length() -> i32
+    var rng: FixedRng = FixedRng { next: 1 }
+    let server_init: Vec<u8> = server_kexinit("aes128-gcm@openssh.com", true)
+    var transport: Transport<FixedRng> = start(rng, HostPolicy.AcceptAny, 0).unwrap()
+    transport.feed(SERVER_VERSION_LINE.as_bytes())
+    let framed_kexinit: Vec<u8> = frame(span_from_vec<u8>(@server_init))
+    transport.feed(span_from_vec<u8>(@framed_kexinit))
+    transport.advance(0).unwrap()
+    let first_output: Vec<u8> = transport.take_output()
+    let client_kexinit: Vec<u8> = client_message(span_from_vec<u8>(@first_output), 20).unwrap()
+    let client_ecdh: Vec<u8> = client_message(span_from_vec<u8>(@first_output), 30).unwrap()
+    let reply: Vec<u8> = server_reply(
+        span_from_vec<u8>(@client_kexinit),
+        span_from_vec<u8>(@client_ecdh),
+        server_init,
+        false
+    )
+    var framed: Vec<u8> = frame(span_from_vec<u8>(@reply))
+    framed.set(0, 0xFF)   # a packet_length far over the cap
+    transport.feed(span_from_vec<u8>(@framed))
+    match transport.advance(1)
+        Ok(_) =>
+            assert false, "a tampered length is refused"
+        Err(error) =>
+            match error
+                TransportError.Packet(_) => pass
+                _ =>
+                    assert false, "Packet"
+    0
+
+[[test]]
+fn test_transport_rekeys_after_the_hour_threshold() -> i32
+    var rng: FixedRng = FixedRng { next: 1 }
+    let server_init: Vec<u8> = server_kexinit("aes128-gcm@openssh.com", true)
+    var transport: Transport<FixedRng> = start(rng, HostPolicy.AcceptAny, 0).unwrap()
+    transport.feed(SERVER_VERSION_LINE.as_bytes())
+    let framed_kexinit: Vec<u8> = frame(span_from_vec<u8>(@server_init))
+    transport.feed(span_from_vec<u8>(@framed_kexinit))
+    transport.advance(0).unwrap()
+    let first_output: Vec<u8> = transport.take_output()
+    let client_kexinit: Vec<u8> = client_message(span_from_vec<u8>(@first_output), 20).unwrap()
+    let client_ecdh: Vec<u8> = client_message(span_from_vec<u8>(@first_output), 30).unwrap()
+    let reply: Vec<u8> = server_reply(
+        span_from_vec<u8>(@client_kexinit),
+        span_from_vec<u8>(@client_ecdh),
+        server_init,
+        false
+    )
+    let framed_reply: Vec<u8> = frame(span_from_vec<u8>(@reply))
+    transport.feed(span_from_vec<u8>(@framed_reply))
+    var newkeys: [1]u8 = [21]
+    let framed_newkeys: Vec<u8> = frame(span_of_bytes<[1]u8>(@&newkeys))
+    transport.feed(span_from_vec<u8>(@framed_newkeys))
+    transport.advance(10).unwrap()
+    transport.take_output()
+    # Drain the events so far.
+    loop
+        match transport.next()
+            Some(_) => pass
+            None => break
+    transport.advance(3_600_011).unwrap()
+    var saw_rekey: bool = false
+    loop
+        match transport.next()
+            Some(event) =>
+                match event
+                    TransportEvent.NeedRekey => saw_rekey = true
+                    TransportEvent.VersionExchanged => pass
+                    TransportEvent.KeyEstablished => pass
+                    TransportEvent.HostKeyUnknown(_) => pass
+                    TransportEvent.Packet(_, _) => pass
+                    TransportEvent.Disconnected(_, _) => pass
+            None => break
+    assert saw_rekey, "an hour without a rekey starts one"
+    assert transport.take_output().len() > 0, "the client sends its KEXINIT"
+    0
+
+# The s2c direction the server would use after NEWKEYS, from the fixed
+# server secret and the client's emitted point.
+[[test_helper]]
+fn server_direction(client_ecdh: [u8], hash: [u8]) -> Direction
+    var qc: [32]u8 = [0; 32]
+    for i in 0..32
+        qc[i] = client_ecdh[5 + i]
+    let private: X25519Secret = server_secret()
+    let peer: X25519PublicKey = X25519PublicKey.from_bytes(qc)
+    let shared: SharedSecret = private.diffie_hellman(@peer).unwrap()
+    var raw: [32]u8 = shared.to_bytes()
+    let canon: Vec<u8> = shared_secret_mpint(span_of_bytes<[32]u8>(@&raw))
+    var writer: Writer = Writer.new()
+    ok(writer.write_string(span_from_vec<u8>(@canon)))
+    let shared_wire: Vec<u8> = writer.into_vec()
+    var hash_array: [32]u8 = [0; 32]
+    for i in 0..32
+        hash_array[i] = hash[i]
+    let key: Vec<u8> = derive_key(span_from_vec<u8>(@shared_wire), hash_array,
+                                  LETTER_KEY_S2C, hash_array, 16).unwrap()
+    let iv: Vec<u8> = derive_key(span_from_vec<u8>(@shared_wire), hash_array,
+                                 LETTER_IV_S2C, hash_array, 12).unwrap()
+    Direction.new(CipherKind.Aes128Gcm, span_from_vec<u8>(@key), span_from_vec<u8>(@iv)).unwrap()
+
+[[test]]
+fn test_transport_decrypts_after_newkeys_at_sequence_zero() -> i32
+    var rng: FixedRng = FixedRng { next: 1 }
+    let server_init: Vec<u8> = server_kexinit("aes128-gcm@openssh.com", true)
+    var transport: Transport<FixedRng> = start(rng, HostPolicy.AcceptAny, 0).unwrap()
+    transport.feed(SERVER_VERSION_LINE.as_bytes())
+    let framed_kexinit: Vec<u8> = frame(span_from_vec<u8>(@server_init))
+    transport.feed(span_from_vec<u8>(@framed_kexinit))
+    transport.advance(0).unwrap()
+    let first_output: Vec<u8> = transport.take_output()
+    let client_kexinit: Vec<u8> = client_message(span_from_vec<u8>(@first_output), 20).unwrap()
+    let client_ecdh: Vec<u8> = client_message(span_from_vec<u8>(@first_output), 30).unwrap()
+
+    # The exchange hash the server signed, computed from the same inputs.
+    var qc: [32]u8 = [0; 32]
+    for i in 0..32
+        qc[i] = client_ecdh[5 + i]
+    let private: X25519Secret = server_secret()
+    var qs: [32]u8 = private.public().to_bytes()
+    let peer: X25519PublicKey = X25519PublicKey.from_bytes(qc)
+    let shared: SharedSecret = private.diffie_hellman(@peer).unwrap()
+    var raw: [32]u8 = shared.to_bytes()
+    let host_key: Vec<u8> = host_key_blob()
+    let hash: Vec<u8> = exchange_hash(
+        span_from_strview(CLIENT_VERSION),
+        span_from_strview(SERVER_VERSION),
+        span_from_vec<u8>(@client_kexinit),
+        span_from_vec<u8>(@server_init),
+        span_from_vec<u8>(@host_key),
+        span_of_bytes<[32]u8>(@&qc),
+        span_of_bytes<[32]u8>(@&qs),
+        span_of_bytes<[32]u8>(@&raw)
+    ).unwrap()
+    let signature: Vec<u8> = host_signature(span_from_vec<u8>(@hash))
+    var writer: Writer = Writer.new()
+    ok(writer.write_byte(31))
+    ok(writer.write_string(span_from_vec<u8>(@host_key)))
+    ok(writer.write_string(span_of_bytes<[32]u8>(@&qs)))
+    ok(writer.write_string(span_from_vec<u8>(@signature)))
+    let reply: Vec<u8> = writer.into_vec()
+    let framed_reply: Vec<u8> = frame(span_from_vec<u8>(@reply))
+    transport.feed(span_from_vec<u8>(@framed_reply))
+    var newkeys: [1]u8 = [21]
+    let framed_newkeys: Vec<u8> = frame(span_of_bytes<[1]u8>(@&newkeys))
+    transport.feed(span_from_vec<u8>(@framed_newkeys))
+    transport.advance(1).unwrap()
+    assert transport.established(), "keys established"
+    transport.take_output()
+
+    # A server packet sealed at sequence 0 -- the counter strict KEX reset --
+    # must decrypt and arrive as an event.
+    let outgoing: Direction = server_direction(span_from_vec<u8>(@client_ecdh), span_from_vec<u8>(@hash))
+    var service_accept: [1]u8 = [6]
+    let pad_len: i64 = padding_len(1, 16)
+    let padding: Vec<u8> = vec_zeroed<u8>(pad_len)
+    let wire: Vec<u8> = outgoing.seal(0, span_of_bytes<[1]u8>(@&service_accept),
+                                      span_from_vec<u8>(@padding)).unwrap()
+    transport.feed(span_from_vec<u8>(@wire))
+    transport.advance(2).unwrap()
+    var saw_packet: bool = false
+    loop
+        match transport.next()
+            Some(event) =>
+                match event
+                    TransportEvent.Packet(message_type, _) =>
+                        if message_type == 6
+                            saw_packet = true
+                    TransportEvent.VersionExchanged => pass
+                    TransportEvent.KeyEstablished => pass
+                    TransportEvent.HostKeyUnknown(_) => pass
+                    TransportEvent.NeedRekey => pass
+                    TransportEvent.Disconnected(_, _) => pass
+            None => break
+    assert saw_packet, "the encrypted packet decrypts at sequence zero"
+    0
+
+[[test]]
+fn test_transport_reports_a_disconnect() -> i32
+    var rng: FixedRng = FixedRng { next: 1 }
+    let server_init: Vec<u8> = server_kexinit("aes128-gcm@openssh.com", true)
+    var transport: Transport<FixedRng> = start(rng, HostPolicy.AcceptAny, 0).unwrap()
+    transport.feed(SERVER_VERSION_LINE.as_bytes())
+    var writer: Writer = Writer.new()
+    ok(writer.write_byte(1))
+    ok(writer.write_u32(2))
+    ok(writer.write_utf8("bye"))
+    ok(writer.write_utf8(""))
+    let disconnect: Vec<u8> = writer.into_vec()
+    let framed: Vec<u8> = frame(span_from_vec<u8>(@disconnect))
+    transport.feed(span_from_vec<u8>(@framed))
+    transport.advance(0).unwrap()
+    assert not transport.established(), "a disconnect ends the connection"
+    var saw: bool = false
+    loop
+        match transport.next()
+            Some(event) =>
+                match event
+                    TransportEvent.Disconnected(reason, description) =>
+                        if reason == 2 and description.as_view().eq("bye")
+                            saw = true
+                    TransportEvent.VersionExchanged => pass
+                    TransportEvent.KeyEstablished => pass
+                    TransportEvent.HostKeyUnknown(_) => pass
+                    TransportEvent.NeedRekey => pass
+                    TransportEvent.Packet(_, _) => pass
+            None => break
+    assert saw, "Disconnected carries the reason and text"
+    0

@@ -1,0 +1,226 @@
+# projects/ssh/lib/transport/hostkey.ritz - host-key signature verification
+#
+# The server proves its identity by signing the exchange hash H with its
+# private host key, and sends the public key as the K_S blob: a key type
+# string followed by the type's fields (RFC 4253 §6.6). `verify` checks the
+# ssh-ed25519 signature (RFC 8709) and, for an RSA host key, the rsa-sha2-512
+# or rsa-sha2-256 signature (RFC 8332) over H. An algorithm the client did
+# not negotiate, or a signature that does not verify, is refused.
+
+import cryptosec.crypto_error { CryptoError }
+import cryptosec.ed25519 { Ed25519PublicKey, Ed25519Signature }
+import cryptosec.rsa {
+    RsaPublicKey, rsa_parse_public_key, rsa_verify_pkcs1_sha256,
+    rsa_verify_pkcs1_sha512
+}
+import ritzlib.result { Result }
+import ritzlib.span { span_of_bytes }
+import ritzlib.strview { StrView }
+
+import ssh.wire { Mpint, Reader }
+
+# The signature algorithms a host key may use.
+pub const ED25519_KEY: StrView = "ssh-ed25519"
+pub const RSA_KEY: StrView = "ssh-rsa"
+pub const RSA_SHA2_512: StrView = "rsa-sha2-512"
+pub const RSA_SHA2_256: StrView = "rsa-sha2-256"
+
+const ED25519_KEY_BYTES: i64 = 32
+const ED25519_SIGNATURE_BYTES: i64 = 64
+# A 4096-bit RSA key and its DER envelope; the transport refuses anything
+# larger (SSH's own modulus cap).
+const DER_CAPACITY: i64 = 600
+
+# Why a host key or its signature was refused.
+pub enum HostKeyError
+    BadKey                   # K_S is not a well-formed key blob
+    BadSignature             # the signature blob does not parse
+    UnsupportedAlgorithm     # neither key nor signature type is implemented
+    AlgorithmMismatch        # the signature type does not suit the key
+    InvalidKey               # the public key bytes are not a valid point
+    InvalidSignature         # the signature does not verify over H
+    Crypto(CryptoError)      # a primitive refused the operation
+
+impl HostKeyError
+    # A short message a caller can print or put in a DISCONNECT.
+    pub fn describe(self: HostKeyError) -> StrView
+        match self
+            BadKey => "host key blob is malformed"
+            BadSignature => "host key signature blob is malformed"
+            UnsupportedAlgorithm => "host key algorithm is not supported"
+            AlgorithmMismatch => "signature algorithm does not match the key"
+            InvalidKey => "host public key is invalid"
+            InvalidSignature => "host key signature does not verify"
+            Crypto(_) => "host key cryptography failed"
+
+# The key type named at the front of a K_S blob.
+pub fn key_algorithm(key_blob: [u8]) -> Result<StrView, HostKeyError>
+    var reader: Reader = Reader.new(key_blob)
+    let raw: [u8] = hostkey_read_string(@&reader, HostKeyError.BadKey)?
+    let algorithm: StrView = raw.as_strview()
+    if algorithm.eq(ED25519_KEY) or algorithm.eq(RSA_KEY)
+        return Ok(algorithm)
+    Err(HostKeyError.UnsupportedAlgorithm)
+
+# Ok when `signature_blob` is the server's signature over `exchange_hash`
+# under the host key in `key_blob`.
+pub fn verify(key_blob: [u8], signature_blob: [u8], exchange_hash: [u8]) -> Result<(), HostKeyError>
+    if exchange_hash.len != 32
+        return Err(HostKeyError.BadSignature)
+    var key_reader: Reader = Reader.new(key_blob)
+    let raw_key: [u8] = hostkey_read_string(@&key_reader, HostKeyError.BadKey)?
+    let algorithm: StrView = raw_key.as_strview()
+    match algorithm
+        "ssh-ed25519" => verify_ed25519(@&key_reader, signature_blob, exchange_hash)
+        "ssh-rsa" => verify_rsa(@&key_reader, signature_blob, exchange_hash)
+        _ => Err(HostKeyError.UnsupportedAlgorithm)
+
+fn verify_ed25519(key_reader: @&Reader, signature_blob: [u8],
+                  exchange_hash: [u8]) -> Result<(), HostKeyError>
+    let key_bytes: [u8] = hostkey_read_string(key_reader, HostKeyError.BadKey)?
+    if key_bytes.len != ED25519_KEY_BYTES
+        return Err(HostKeyError.InvalidKey)
+    var key_array: [32]u8 = [0; 32]
+    for i in 0..32
+        key_array[i] = key_bytes[i]
+    let public_key: Ed25519PublicKey = match Ed25519PublicKey.from_bytes(key_array)
+        Ok(value) => value
+        Err(error) => return Err(HostKeyError.Crypto(error))
+
+    var sig_reader: Reader = Reader.new(signature_blob)
+    let raw_sig: [u8] = hostkey_read_string(@&sig_reader, HostKeyError.BadSignature)?
+    let sig_algorithm: StrView = raw_sig.as_strview()
+    if not sig_algorithm.eq(ED25519_KEY)
+        return Err(HostKeyError.AlgorithmMismatch)
+    let sig_bytes: [u8] = hostkey_read_string(@&sig_reader, HostKeyError.BadSignature)?
+    if sig_bytes.len != ED25519_SIGNATURE_BYTES
+        return Err(HostKeyError.InvalidSignature)
+    var sig_array: [64]u8 = [0; 64]
+    for i in 0..64
+        sig_array[i] = sig_bytes[i]
+    let signature: Ed25519Signature = Ed25519Signature.from_bytes(sig_array)
+    match public_key.verify(exchange_hash, @signature)
+        Ok(_) => Ok(())
+        Err(_) => Err(HostKeyError.InvalidSignature)
+
+fn verify_rsa(key_reader: @&Reader, signature_blob: [u8],
+              exchange_hash: [u8]) -> Result<(), HostKeyError>
+    let exponent: Mpint = hostkey_read_mpint(key_reader, HostKeyError.BadKey)?
+    let modulus: Mpint = hostkey_read_mpint(key_reader, HostKeyError.BadKey)?
+    var sig_reader: Reader = Reader.new(signature_blob)
+    let raw_sig: [u8] = hostkey_read_string(@&sig_reader, HostKeyError.BadSignature)?
+    let sig_algorithm: StrView = raw_sig.as_strview()
+    let sig_bytes: [u8] = hostkey_read_string(@&sig_reader, HostKeyError.BadSignature)?
+    if sig_bytes.len == 0
+        return Err(HostKeyError.InvalidSignature)
+    let modulus_bytes: [u8] = modulus.bytes()
+    let exponent_bytes: [u8] = exponent.bytes()
+    if modulus_bytes.len < 128 or modulus_bytes.len > 512
+        return Err(HostKeyError.BadKey)
+    if exponent_bytes.len == 0 or exponent_bytes.len > 4
+        return Err(HostKeyError.BadKey)
+
+    var der: [600]u8 = [0; 600]
+    let der_len: i64 = rsa_der(span_of_bytes<[600]u8>(@&der), exponent_bytes, modulus_bytes)?
+    var key: RsaPublicKey
+    if rsa_parse_public_key(@der[0], der_len as i32, @key) != 0
+        return Err(HostKeyError.InvalidKey)
+    let sig_len: i32 = sig_bytes.len as i32
+    let verified: i32 = match sig_algorithm
+        "rsa-sha2-512" =>
+            rsa_verify_pkcs1_sha512(@key, exchange_hash.ptr, exchange_hash.len,
+                                    @sig_bytes[0], sig_len)
+        "rsa-sha2-256" =>
+            rsa_verify_pkcs1_sha256(@key, exchange_hash.ptr, exchange_hash.len,
+                                    @sig_bytes[0], sig_len)
+        _ => return Err(HostKeyError.AlgorithmMismatch)
+    if verified == 1
+        Ok(())
+    else
+        Err(HostKeyError.InvalidSignature)
+
+# DER-encode RSAPublicKey ::= SEQUENCE { INTEGER n, INTEGER e } into `out`.
+# SSH writes e before n; DER wants n first, then e. Returns the length.
+fn rsa_der(out: [u8], exponent: [u8], modulus: [u8]) -> Result<i64, HostKeyError>
+    let n_body: i64 = integer_body_len(modulus)
+    let e_body: i64 = integer_body_len(exponent)
+    let body: i64 = integer_total(n_body) + integer_total(e_body)
+    var at: i64 = 0
+    out[at] = 0x30
+    at += 1
+    at += put_der_length(out, at, body)
+    at += put_der_integer(out, at, modulus)
+    at += put_der_integer(out, at, exponent)
+    if at > DER_CAPACITY
+        return Err(HostKeyError.BadKey)
+    Ok(at)
+
+# The INTEGER's content length: its significant bytes plus, when the top bit
+# is set, the leading zero that keeps it positive.
+fn integer_body_len(value: [u8]) -> i64
+    let start: i64 = significant_start(value)
+    var body: i64 = value.len - start
+    if (value[start] & 0x80) != 0
+        body += 1
+    body
+
+fn integer_total(body: i64) -> i64
+    1 + der_length_len(body) + body
+
+# The first byte that is not a redundant leading zero.
+fn significant_start(value: [u8]) -> i64
+    var start: i64 = 0
+    while start + 1 < value.len and value[start] == 0
+        start += 1
+    start
+
+fn der_length_len(length: i64) -> i64
+    if length < 128
+        return 1
+    if length < 256
+        return 2
+    3
+
+# Write a DER length at `at`; returns how many bytes it took.
+fn put_der_length(out: [u8], at: i64, length: i64) -> i64
+    if length < 128
+        out[at] = length as u8
+        return 1
+    if length < 256
+        out[at] = 0x81
+        out[at + 1] = length as u8
+        return 2
+    out[at] = 0x82
+    out[at + 1] = (length >> 8) as u8
+    out[at + 2] = (length & 0xFF) as u8
+    3
+
+# Write one DER INTEGER at `at`; returns how many bytes it took.
+fn put_der_integer(out: [u8], at: i64, value: [u8]) -> i64
+    let start: i64 = significant_start(value)
+    let high: bool = (value[start] & 0x80) != 0
+    var body: i64 = value.len - start
+    if high
+        body += 1
+    var cursor: i64 = at
+    out[cursor] = 0x02
+    cursor += 1
+    cursor += put_der_length(out, cursor, body)
+    if high
+        out[cursor] = 0
+        cursor += 1
+    for i in start..value.len
+        out[cursor] = value[i]
+        cursor += 1
+    cursor - at
+
+# Read a length-prefixed string, naming `failure` when it is cut short.
+fn hostkey_read_string(reader: @&Reader, failure: HostKeyError) -> Result<[u8], HostKeyError>
+    match reader.read_string()
+        Ok(value) => Ok(value)
+        Err(_) => Err(failure)
+
+fn hostkey_read_mpint(reader: @&Reader, failure: HostKeyError) -> Result<Mpint, HostKeyError>
+    match reader.read_mpint()
+        Ok(value) => Ok(value)
+        Err(_) => Err(failure)

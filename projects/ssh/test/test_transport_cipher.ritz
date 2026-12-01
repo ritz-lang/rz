@@ -1,0 +1,172 @@
+# projects/ssh/test/test_transport_cipher.ritz - AEAD packet records
+#
+# Each negotiated cipher seals a payload and opens it back at the same
+# sequence number; a flipped tag byte is refused; AES-GCM leaves the length
+# clear and chacha encrypts it; and a truncated record asks for more.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_strview, span_from_vec, span_of_bytes }
+import ritzlib.strview { StrView }
+
+import ssh.transport.cipher {
+    CipherError, CipherKind, Direction, OpenOutcome
+}
+import ssh.transport.packet { padding_len }
+
+const PAYLOAD: StrView = "the quick brown fox"
+
+[[test_helper]]
+fn direction(kind: CipherKind) -> Direction
+    let key: Vec<u8> = vec_zeroed<u8>(kind.key_len())
+    let iv: Vec<u8> = vec_zeroed<u8>(kind.iv_len())
+    match Direction.new(kind, span_from_vec<u8>(@key), span_from_vec<u8>(@iv))
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the direction builds"
+            Direction.new(CipherKind.Aes128Gcm, span_from_strview("0123456789abcdef"), span_from_strview("012345678901")).unwrap()
+
+[[test_helper]]
+fn padding_for(kind: CipherKind, payload_len: i64) -> Vec<u8>
+    let block: i64 = match kind
+        Aes128Gcm => 16
+        Aes256Gcm => 16
+        ChaCha20Poly1305 => 8
+    vec_zeroed<u8>(padding_len(payload_len, block))
+
+[[test_helper]]
+fn round_trip(kind: CipherKind) -> i32
+    let cipher: Direction = direction(kind)
+    let payload: [u8] = PAYLOAD.as_bytes()
+    let padding: Vec<u8> = padding_for(kind, payload.len)
+    let wire: Vec<u8> = match cipher.seal(0, payload, span_from_vec<u8>(@padding))
+        Ok(bytes) => bytes
+        Err(error) =>
+            eprint("seal failed: {error.describe()}\\n")
+            assert false, "the record seals"
+            vec_new<u8>()
+    match cipher.open(0, span_from_vec<u8>(@wire))
+        Ok(outcome) =>
+            match outcome
+                OpenOutcome.Packet(opened, _) =>
+                    assert span_from_vec<u8>(@opened).as_strview().eq(PAYLOAD), "payload survives"
+                OpenOutcome.NeedMore =>
+                    assert false, "the whole record is present"
+        Err(error) =>
+            eprint("open failed: {error.describe()}\\n")
+            assert false, "the record opens"
+    0
+
+[[test]]
+fn test_aes128_gcm_round_trips() -> i32
+    round_trip(CipherKind.Aes128Gcm)
+
+[[test]]
+fn test_aes256_gcm_round_trips() -> i32
+    round_trip(CipherKind.Aes256Gcm)
+
+[[test]]
+fn test_chacha20_poly1305_round_trips() -> i32
+    round_trip(CipherKind.ChaCha20Poly1305)
+
+[[test]]
+fn test_aes_gcm_leaves_the_length_clear() -> i32
+    let cipher: Direction = direction(CipherKind.Aes128Gcm)
+    let payload: [u8] = PAYLOAD.as_bytes()
+    let padding: Vec<u8> = padding_for(CipherKind.Aes128Gcm, payload.len)
+    let wire: Vec<u8> = cipher.seal(0, payload, span_from_vec<u8>(@padding)).unwrap()
+    let packet_length: i64 = (wire.get(0) as i64) * 16_777_216 + (wire.get(1) as i64) * 65_536 + (wire.get(2) as i64) * 256 + (wire.get(3) as i64)
+    assert wire.len() == 4 + packet_length + 16, "length field plus ciphertext plus tag"
+    assert packet_length == 1 + payload.len + padding.len(), "packet_length counts the body"
+    0
+
+[[test]]
+fn test_cipher_refuses_a_flipped_tag() -> i32
+    let cipher: Direction = direction(CipherKind.Aes128Gcm)
+    let payload: [u8] = PAYLOAD.as_bytes()
+    let padding: Vec<u8> = padding_for(CipherKind.Aes128Gcm, payload.len)
+    var wire: Vec<u8> = cipher.seal(0, payload, span_from_vec<u8>(@padding)).unwrap()
+    let last: i64 = wire.len() - 1
+    wire.set(last, wire.get(last) ^ 0x01)
+    match cipher.open(0, span_from_vec<u8>(@wire))
+        Ok(_) =>
+            assert false, "a flipped tag is refused"
+        Err(error) =>
+            match error
+                CipherError.Crypto(_) => pass
+                _ =>
+                    assert false, "authentication failure"
+    0
+
+[[test]]
+fn test_cipher_needs_more_for_a_truncated_record() -> i32
+    let cipher: Direction = direction(CipherKind.ChaCha20Poly1305)
+    let payload: [u8] = PAYLOAD.as_bytes()
+    let padding: Vec<u8> = padding_for(CipherKind.ChaCha20Poly1305, payload.len)
+    let wire: Vec<u8> = cipher.seal(0, payload, span_from_vec<u8>(@padding)).unwrap()
+    let short: [u8] = span_from_vec<u8>(@wire).slice(0, wire.len() - 1)
+    match cipher.open(0, short)
+        Ok(outcome) =>
+            match outcome
+                OpenOutcome.NeedMore => pass
+                OpenOutcome.Packet(_, _) =>
+                    assert false, "one byte short is not a record"
+        Err(_) =>
+            assert false, "a short record is not an error"
+    0
+
+[[test]]
+fn test_cipher_names_and_lengths() -> i32
+    assert CipherKind.by_name("aes128-gcm@openssh.com").unwrap_or(CipherKind.Aes256Gcm) == CipherKind.Aes128Gcm, "aes128"
+    assert CipherKind.by_name("aes256-gcm@openssh.com").unwrap_or(CipherKind.Aes128Gcm) == CipherKind.Aes256Gcm, "aes256"
+    assert CipherKind.by_name("chacha20-poly1305@openssh.com").unwrap_or(CipherKind.Aes128Gcm) == CipherKind.ChaCha20Poly1305, "chacha"
+    assert CipherKind.by_name("aes128-cbc").is_none(), "unknown"
+    assert CipherKind.Aes128Gcm.key_len() == 16, "aes128 key"
+    assert CipherKind.Aes256Gcm.key_len() == 32, "aes256 key"
+    assert CipherKind.ChaCha20Poly1305.key_len() == 64, "chacha key"
+    assert CipherKind.ChaCha20Poly1305.iv_len() == 0, "chacha IV"
+    0
+
+[[test]]
+fn test_direction_refuses_a_wrong_key_length() -> i32
+    let key: Vec<u8> = vec_zeroed<u8>(15)
+    let iv: Vec<u8> = vec_zeroed<u8>(12)
+    match Direction.new(CipherKind.Aes128Gcm, span_from_vec<u8>(@key), span_from_vec<u8>(@iv))
+        Ok(_) =>
+            assert false, "fifteen bytes is not an AES-128 key"
+        Err(error) =>
+            match error
+                CipherError.BadKeyLength => pass
+                _ =>
+                    assert false, "BadKeyLength"
+    0
+
+# Byte equality of two runs.
+[[test_helper]]
+fn same(a: [u8], b: [u8]) -> bool
+    if a.len != b.len
+        return false
+    for i in 0..a.len
+        if a[i] != b[i]
+            return false
+    true
+
+[[test]]
+fn test_direction_wipe_removes_the_key_copy() -> i32
+    var key: [16]u8 = [0; 16]
+    for i in 0..16
+        key[i] = (i + 1) as u8
+    var iv: [12]u8 = [0; 12]
+    var original: Direction = Direction.new(CipherKind.Aes128Gcm,
+                                            span_of_bytes<[16]u8>(@&key),
+                                            span_of_bytes<[12]u8>(@&iv)).unwrap()
+    let blank: Direction = original.wiped()
+    let payload: [u8] = "x".as_bytes()
+    let padding: Vec<u8> = padding_for(CipherKind.Aes128Gcm, 1)
+    let sealed: Vec<u8> = original.seal(0, payload, span_from_vec<u8>(@padding)).unwrap()
+    let zeroed: Vec<u8> = blank.seal(0, payload, span_from_vec<u8>(@padding)).unwrap()
+    assert not same(span_from_vec<u8>(@sealed), span_from_vec<u8>(@zeroed)), "a wiped key is a different key"
+    original.wipe()
+    let after: Vec<u8> = original.seal(0, payload, span_from_vec<u8>(@padding)).unwrap()
+    assert not same(span_from_vec<u8>(@sealed), span_from_vec<u8>(@after)), "wipe zeroes the stored key"
+    0

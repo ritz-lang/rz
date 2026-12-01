@@ -1,0 +1,132 @@
+# projects/ssh/lib/transport/version.ritz - the identification exchange
+#
+# RFC 4253 §4.2 opens an SSH connection with one identification line from each
+# side, "SSH-<protoversion>-<softwareversion>". A server may emit other lines
+# first; they are skipped up to a count and a length, so a peer cannot make
+# the client buffer forever. `parse_identification` scans a buffer the caller
+# retains and either reports the peer's line (and how many bytes it consumed)
+# or that more bytes are needed.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span
+import ritzlib.strview { StrView }
+
+import ssh.ident { client_identification }
+
+# RFC 4253 §4.2 caps the identification line at 255 bytes, and OpenSSH
+# allows up to 1024 pre-banner lines. A pre-banner line may be longer than
+# the identification line but is still bounded.
+pub const MAX_IDENTIFICATION_BYTES: i64 = 255
+pub const MAX_PRE_BANNER_LINES: i64 = 1024
+pub const MAX_PRE_BANNER_BYTES: i64 = 8192
+
+pub const IDENT_PREFIX: StrView = "SSH-"
+pub const PROTOCOL_PREFIX: StrView = "SSH-2.0-"
+
+# Why the peer's version exchange cannot continue.
+pub enum VersionError
+    LineTooLong                 # a line exceeds its cap
+    TooManyPreBannerLines       # more non-SSH lines than MAX_PRE_BANNER_LINES
+    UnsupportedProtocol         # an SSH- line that is not SSH-2.0-
+
+impl VersionError
+    # A short message for a protocol error.
+    pub fn describe(self: VersionError) -> StrView
+        match self
+            LineTooLong => "peer identification line is too long"
+            TooManyPreBannerLines => "peer sent too many pre-banner lines"
+            UnsupportedProtocol => "peer does not speak SSH-2.0"
+
+# The peer's identification, as views into the buffer `parse_identification`
+# was given, and the bytes consumed through its newline.
+pub struct RemoteVersion
+    identification: StrView     # views the parsed buffer
+    software: StrView           # the softwareversion part, same view
+    consumed: i64
+
+impl RemoteVersion
+    # The whole line, without CR or LF.
+    pub fn identification(self: @RemoteVersion) -> StrView
+        self.identification
+
+    # The software version after "SSH-2.0-".
+    pub fn software(self: @RemoteVersion) -> StrView
+        self.software
+
+    # Bytes of the input the line occupied, including its line ending.
+    pub fn consumed(self: @RemoteVersion) -> i64
+        self.consumed
+
+# What scanning a buffer found.
+pub enum VersionOutcome
+    NeedMore
+    Done(RemoteVersion)
+
+# The client's identification line with its CR LF.
+pub fn client_version_line() -> StrView
+    "SSH-2.0-ritz_ssh_0.1\r\n"
+
+# Scan `buf` for the peer's identification. Pre-banner lines are skipped
+# against their caps; an SSH- line must be "SSH-2.0-" and is returned with
+# the count of bytes it and everything before it occupied.
+pub fn parse_identification(buf: [u8]) -> Result<VersionOutcome, VersionError>
+    var start: i64 = 0
+    var pre_banner: i64 = 0
+    loop
+        let newline: i64 = find_newline(buf, start)
+        if newline < 0
+            return pending_length(buf, start)
+        var end: i64 = newline
+        if end > start and buf[end - 1] == '\r'
+            end -= 1
+        let ssh_line: bool = starts_with_at(buf, start, end, IDENT_PREFIX)
+        var cap: i64 = MAX_PRE_BANNER_BYTES
+        if ssh_line
+            cap = MAX_IDENTIFICATION_BYTES
+        if end - start > cap
+            return Err(VersionError.LineTooLong)
+        if ssh_line
+            if not starts_with_at(buf, start, end, PROTOCOL_PREFIX)
+                return Err(VersionError.UnsupportedProtocol)
+            let identification: StrView = buf.slice(start, end).as_strview()
+            let software: StrView = identification.skip(PROTOCOL_PREFIX.len)
+            return Ok(VersionOutcome.Done(RemoteVersion {
+                identification: identification,
+                software: software,
+                consumed: newline + 1
+            }))
+        pre_banner += 1
+        if pre_banner > MAX_PRE_BANNER_LINES
+            return Err(VersionError.TooManyPreBannerLines)
+        start = newline + 1
+
+# With no complete line, the bytes still pending must fit their cap: an
+# unfinished SSH- line is bound by the identification cap, anything else by
+# the pre-banner cap.
+fn pending_length(buf: [u8], start: i64) -> Result<VersionOutcome, VersionError>
+    let pending: i64 = buf.len - start
+    var cap: i64 = MAX_PRE_BANNER_BYTES
+    if starts_with_at(buf, start, buf.len, IDENT_PREFIX)
+        cap = MAX_IDENTIFICATION_BYTES
+    if pending > cap
+        return Err(VersionError.LineTooLong)
+    Ok(VersionOutcome.NeedMore)
+
+# The index of the next '\n' at or after `start`, or -1.
+fn find_newline(buf: [u8], start: i64) -> i64
+    var i: i64 = start
+    while i < buf.len
+        if buf[i] == '\n'
+            return i
+        i += 1
+    -1
+
+# True when `buf[start..end)` begins with `prefix`.
+fn starts_with_at(buf: [u8], start: i64, end: i64, prefix: StrView) -> bool
+    if end - start < prefix.len
+        return false
+    for i in 0..prefix.len
+        if buf[start + i] != prefix.get(i)
+            return false
+    true
