@@ -18,7 +18,7 @@ import backend.scanout { Scanout }
 import input.keyboard { ScrollKey, SequenceMatch, scroll_sequence }
 import session.font { FONT_W, FONT_H, glyph_on }
 import session.heading { HEAD_W, HEAD_H, head_on }
-import session.tile { TILE_BG, inner_rect, tile_colour }
+import session.tile { CANVAS, TILE_BG, TILE_BORDER, Tile, inner_rect }
 import term.cell { ATTR_BOLD, ATTR_REVERSE, ATTR_UNDERLINE, Cell }
 import term.screen { Cells, RowRange }
 
@@ -50,6 +50,9 @@ const DENIED_ROW: i64 = 4
 const KEY_SEQ_MAX: i64 = 8
 # The escape byte that starts a key sequence from the tty.
 const KEY_ESC: u8 = 0x1B
+# The bytes a terminal's backspace key sends.
+const KEY_BS: u8 = 0x08
+const KEY_DEL: u8 = 0x7F
 
 # The screen that is up.
 pub enum Phase
@@ -68,6 +71,13 @@ impl Secret
             return
         self.bytes[self.len] = b
         self.len += 1
+
+    # Drop the last byte; false when there is none.
+    fn pop(self: @&Secret) -> bool
+        if self.len == 0
+            return false
+        self.len -= 1
+        true
 
     # Whether the typed bytes are `want`, in constant time.
     fn matches(self: @Secret, want: StrView) -> bool
@@ -183,15 +193,39 @@ impl Session
             return
         match self.phase
             Splash => pass
-            Login => self.pass.push(b)
+            Login => self.login_byte(b)
             Terminal =>
                 if b == KEY_ESC or self.key_len > 0
                     self.key_byte(b)
                 else
                     self.terminal_byte(b)
 
-    # A byte of the line being typed: echoed and kept for `enter`.
+    # A password byte: backspace rubs out the last one, and each other
+    # visible byte is masked with a `*` on the password row.
+    fn login_byte(self: @&Session, b: u8)
+        if b == KEY_BS or b == KEY_DEL
+            if self.pass.pop()
+                self.cells.write_byte(KEY_BS)
+                self.cells.write_byte(' ')
+                self.cells.write_byte(KEY_BS)
+            return
+        if b < 32
+            return
+        self.pass.push(b)
+        self.cells.write_byte('*')
+
+    # A byte of the line being typed: echoed and kept for `enter`. Raw input
+    # delivers control bytes too; the only one a line takes is backspace.
     fn terminal_byte(self: @&Session, b: u8)
+        if b == KEY_BS or b == KEY_DEL
+            if self.line.len() > 0
+                let _dropped: u8 = self.line.pop()
+                self.cells.write_byte(KEY_BS)
+                self.cells.write_byte(' ')
+                self.cells.write_byte(KEY_BS)
+            return
+        if b < 32
+            return
         if self.line.len() >= LINE_MAX
             return
         let _pushed: bool = self.line.push(b)
@@ -272,9 +306,7 @@ fn clamp(n: i64, lo: i64, hi: i64) -> i64
     n
 
 fn fill_rows<S: Scanout>(out: @&S, y0: i64, y1: i64, rgb: u32)
-    for y in y0..y1
-        for x in 0..out.width()
-            out.put(x, y, rgb)
+    out.fill_rect(0, y0, out.width(), y1 - y0, rgb)
 
 # One glyph pixel as a scale-by-scale block at screen (x, y).
 fn put_block<S: Scanout>(out: @&S, x: i64, y: i64, scale: i64, rgb: u32)
@@ -308,11 +340,35 @@ fn paint_cells<S: Scanout>(s: @&Session, out: @&S)
         for col in 0..s.cells.cols()
             paint_cell(s, out, row, col)
 
-# The canvas, the tile's fill and its rounded rim, screen pixel by pixel.
+# The canvas, the tile's fill and its rounded rim. Away from the corners the
+# tile is a plain 1px ring around a fill, so those are three rect fills and
+# only the four corner squares are decided pixel by pixel.
 fn paint_tile<S: Scanout>(s: @&Session, out: @&S)
-    for y in 0..s.height
-        for x in 0..s.width
-            out.put(x, y, tile_colour(s.width, s.height, x, y))
+    let tile: Tile = Tile.new(s.width, s.height)
+    out.fill_rect(0, 0, s.width, s.height, CANVAS)
+    out.fill_rect(tile.left(), tile.top(), tile.width(), tile.height(), TILE_BORDER)
+    out.fill_rect(tile.left() + 1, tile.top() + 1, tile.width() - 2, tile.height() - 2, TILE_BG)
+    paint_corners(@tile, out)
+
+# The four corner squares, the only place the ring and fill are rounded.
+fn paint_corners<S: Scanout>(tile: @Tile, out: @&S)
+    let r: i64 = tile.radius()
+    if r <= 0
+        return
+    let x_left: i64 = tile.left()
+    let x_right: i64 = tile.left() + tile.width() - r
+    let y_top: i64 = tile.top()
+    let y_bottom: i64 = tile.top() + tile.height() - r
+    for cy in 0..r
+        for cx in 0..r
+            let xl: i64 = x_left + cx
+            let xr: i64 = x_right + cx
+            let yt: i64 = y_top + cy
+            let yb: i64 = y_bottom + cy
+            out.put(xl, yt, tile.colour(xl, yt))
+            out.put(xr, yt, tile.colour(xr, yt))
+            out.put(xl, yb, tile.colour(xl, yb))
+            out.put(xr, yb, tile.colour(xr, yb))
 
 fn paint_cell<S: Scanout>(s: @Session, out: @&S, row: i64, col: i64)
     let cell: Cell = s.cells.cell_at(row, col)
@@ -325,10 +381,12 @@ fn paint_cell<S: Scanout>(s: @Session, out: @&S, row: i64, col: i64)
         bg = swap
     let x0: i64 = s.inner_x + col * FONT_W * s.scale
     let y0: i64 = s.inner_y + row * FONT_H * s.scale
+    # The cell is its background, then only the glyph's ink pixels.
+    out.fill_rect(x0, y0, FONT_W * s.scale, FONT_H * s.scale, bg)
     for gy in 0..FONT_H
         for gx in 0..FONT_W
-            let rgb: u32 = if glyph_on(cell.ch, gx, gy) then fg else bg
-            put_block(out, x0 + gx * s.scale, y0 + gy * s.scale, s.scale, rgb)
+            if glyph_on(cell.ch, gx, gy)
+                put_block(out, x0 + gx * s.scale, y0 + gy * s.scale, s.scale, fg)
     if (cell.attrs & ATTR_UNDERLINE) != 0
         for gx in 0..FONT_W
             put_block(out, x0 + gx * s.scale, y0 + (FONT_H - 1) * s.scale, s.scale, fg)

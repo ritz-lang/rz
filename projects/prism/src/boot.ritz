@@ -8,16 +8,18 @@
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, Pipe, fd_stdin, pipe }
+import ritzlib.instant { Instant }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
+import ritzlib.termsession { TermSession, term_enter_raw }
 import ritzlib.time { sleep_ms }
 
 import backend.gop { Gop }
 import backend.harland_fb { OpenError, gop_open }
-import session.desk { LINE_MAX, Session, session_paint }
+import session.desk { Session, session_paint }
 
 # How long the splash stays up, so a poller sees it before the login.
 const SPLASH_HOLD_MS: i64 = 5000
@@ -25,6 +27,9 @@ const SPLASH_HOLD_MS: i64 = 5000
 const IDLE_MS: i64 = 1000
 const READ_CHUNK: i64 = 256
 const RZSH: StrView = "/bin/rzsh"
+# A frame slower than this is logged: a full repaint is the session's largest
+# step, and a measured line shows a slow framebuffer on the serial transcript.
+const SLOW_FRAME_MS: i64 = 50
 
 # Why a terminal line produced no rzsh output.
 enum ShellError
@@ -65,10 +70,17 @@ fn run_rzsh(line: StrView) -> Result<String, ShellError>
         Ok(_) => Ok(text)
         Err(e) => Err(ShellError.Read(e))
 
-# Type `line` into the session, press enter, and run what it hands back.
-fn apply_line(s: @&Session, line: StrView)
-    for b in line
-        s.type_byte(b)
+# Paint the session and log the frame when it took long enough to notice.
+fn paint(s: @&Session, gop: @&Gop)
+    let start: Instant = Instant.now()
+    session_paint(s, gop)
+    let took: i64 = start.elapsed().as_millis()
+    if took >= SLOW_FRAME_MS
+        print("prism: frame {took}ms\n")
+
+# Enter: run what the session hands back as a shell line, and show what it
+# printed. The login answers None; a keystroke elsewhere never gets here.
+fn apply_enter(s: @&Session)
     match s.enter()
         Some(entered) =>
             match run_rzsh(entered.as_view())
@@ -76,26 +88,32 @@ fn apply_line(s: @&Session, line: StrView)
                 Err(e) => s.show_output(e.describe().as_view())
         None => pass
 
-# Read standard input until it ends, one line at a time into the session.
-# A line split across reads is joined first; past LINE_MAX bytes the rest
-# of it is dropped, as the session drops it.
-fn run_lines(s: @&Session, gop: @&Gop) -> Result<(), Errno>
+# Read standard input a byte at a time, echoing each into the session and
+# painting it, and run the line when Enter lands. The line discipline is in
+# raw mode, so a keystroke arrives (and shows) without waiting for Enter.
+# A CRLF pair is one Enter.
+fn run_keys(s: @&Session, gop: @&Gop) -> Result<(), Errno>
     let input: Fd = fd_stdin()
     var buf: [READ_CHUNK]u8
     let chunk: Span<u8> = @buf
-    var pending: String = string_new()
+    var skip_lf: bool = false
     loop
         let n: i64 = input.read(chunk)?
         if n == 0
             return Ok(())
         for b in chunk.slice(0, n)
-            if b == '\n' or b == '\r'
-                if pending.len() > 0
-                    apply_line(s, pending.as_view())
-                    session_paint(s, gop)
-                    pending.clear()
-            else if pending.len() < LINE_MAX
-                let _pushed: bool = pending.push(b)
+            if b == '\r'
+                apply_enter(s)
+                skip_lf = true
+            else if b == '\n'
+                if skip_lf
+                    skip_lf = false
+                else
+                    apply_enter(s)
+            else
+                s.type_byte(b)
+                skip_lf = false
+            paint(s, gop)
 
 [[target_os = "harland"]]
 pub fn main() -> i32
@@ -105,17 +123,23 @@ pub fn main() -> i32
             print("prism: {e.describe().as_view()}\n")
             return 1
     var session: Session = Session.new(gop.mode.width, gop.mode.height)
-    session_paint(@&session, @&gop)
+    paint(@&session, @&gop)
     sleep_ms(SPLASH_HOLD_MS)
     session.finish_startup()
-    session_paint(@&session, @&gop)
-    match run_lines(@&session, @&gop)
+    paint(@&session, @&gop)
+    # Raw input: no line discipline editing or echo, so each keystroke comes
+    # back at once for the session to show. The session lives to the end of
+    # main, and its drop restores the console.
+    let raw: Result<TermSession, Errno> = term_enter_raw(fd_stdin().raw())
+    if raw.is_err()
+        print("prism: stdin is not a terminal; input stays line-buffered\n")
+    match run_keys(@&session, @&gop)
         Ok(_) => pass
         Err(e) =>
             var why: String = string_new()
             format_into(@&why, "prism: standard input failed: {e.message()}\n")
             session.show_output(why.as_view())
-            session_paint(@&session, @&gop)
+            paint(@&session, @&gop)
     # Exiting would hand the frame back to the kernel console.
     loop
         sleep_ms(IDLE_MS)
