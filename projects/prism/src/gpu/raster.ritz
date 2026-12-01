@@ -1,0 +1,169 @@
+# raster: the host CPU rasterizer behind prism_vk. It draws the cube's
+# triangle list into a read-back frame and a D32 depth buffer, honoring the
+# pipeline's viewport transform, less-than depth test and flat face colors.
+# No device.
+
+import gpu.cube { GpuVertex, VERTEX_COUNT }
+import gpu.frame { BYTES_PER_PIXEL, FRAME_HEIGHT, FRAME_PIXELS, FRAME_WIDTH, Frame }
+import gpu.pipeline { Pipeline }
+import gpu.vk_enums { VkCompareOp }
+
+# Opaque black, the render pass's clear color, and the far plane its depth
+# attachment clears to.
+const CLEAR_ALPHA: u8 = 255
+const FAR_DEPTH: f32 = 1.0
+# A triangle with no area (an edge-on face) covers no pixel.
+const DEGENERATE_AREA: f32 = 0.000001
+
+# A D32 depth buffer for the color target: one f32 per pixel, rows top to
+# bottom, holding the nearest fragment's window depth.
+pub struct DepthBuffer
+    level: [FRAME_PIXELS]f32
+
+# A depth buffer cleared to the far plane.
+pub fn depth_new() -> DepthBuffer
+    DepthBuffer { level: [FAR_DEPTH; FRAME_PIXELS] }
+
+impl DepthBuffer
+    # Clear every pixel to the far plane.
+    pub fn clear(self: @&DepthBuffer)
+        for p in 0..FRAME_PIXELS
+            self.level[p] = FAR_DEPTH
+
+# Clear `frame` to the render pass's clear color.
+fn clear_color(frame: @&Frame)
+    for p in 0..FRAME_PIXELS
+        let at: i64 = p * BYTES_PER_PIXEL
+        frame.pixels[at] = 0
+        frame.pixels[at + 1] = 0
+        frame.pixels[at + 2] = 0
+        frame.pixels[at + 3] = CLEAR_ALPHA
+
+# A vertex after the vertex shader: frame-space position and color.
+struct Shaded
+    x: f32
+    y: f32
+    z: f32
+    r: f32
+    g: f32
+    b: f32
+
+# A triangle in frame space.
+struct Triangle
+    a: Shaded
+    b: Shaded
+    c: Shaded
+
+# The vertex shader: a column-major MVP on (x, y, z, 1), then the viewport
+# transform from normalized device coordinates to frame pixels. The viewport
+# is the whole frame with y increasing down, as Vulkan's positive height is.
+fn shade(mvp: [16]f32, v: GpuVertex) -> Shaded
+    let cx: f32 = mvp[0] * v.x + mvp[4] * v.y + mvp[8] * v.z + mvp[12]
+    let cy: f32 = mvp[1] * v.x + mvp[5] * v.y + mvp[9] * v.z + mvp[13]
+    let cz: f32 = mvp[2] * v.x + mvp[6] * v.y + mvp[10] * v.z + mvp[14]
+    let cw: f32 = mvp[3] * v.x + mvp[7] * v.y + mvp[11] * v.z + mvp[15]
+    let inv_w: f32 = 1.0 / cw
+    Shaded {
+        x: (cx * inv_w * 0.5 + 0.5) * (FRAME_WIDTH as f32),
+        y: (cy * inv_w * 0.5 + 0.5) * (FRAME_HEIGHT as f32),
+        z: cz * inv_w,
+        r: v.r,
+        g: v.g,
+        b: v.b,
+    }
+
+# Twice the signed area of the triangle (a, b, p).
+fn edge(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32
+    (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+
+fn min_axis(a: f32, b: f32) -> f32
+    if a < b then a else b
+
+fn max_axis(a: f32, b: f32) -> f32
+    if a > b then a else b
+
+# Does a fragment at window depth `z` pass against the depth `stored`?
+fn depth_passes(pipeline: Pipeline, stored: f32, z: f32) -> bool
+    if not pipeline.depth_test
+        return true
+    match pipeline.depth_compare
+        Never => false
+        Less => z < stored
+
+# An interpolated color channel as an 8-bit value; the vertices carry 0 or 1.
+fn channel_byte(channel: f32) -> u8
+    if channel >= 0.5 then 255 else 0
+
+# One triangle, pixel-center sampled: a fragment inside all three edges,
+# within the depth range, and passing the depth test writes its color and
+# depth. The color is flat per face; interpolating it leaves it unchanged.
+fn triangle(frame: @&Frame, depth: @&DepthBuffer, tri: Triangle, pipeline: Pipeline)
+    let a: Shaded = tri.a
+    let b: Shaded = tri.b
+    let c: Shaded = tri.c
+    let area: f32 = edge(a.x, a.y, b.x, b.y, c.x, c.y)
+    if area <= DEGENERATE_AREA and area >= -DEGENERATE_AREA
+        return
+    let side: f32 = if area > 0.0 then 1.0 else -1.0
+    # The three unnormalized barycentric weights sum to the signed area, so
+    # one reciprocal normalizes every fragment.
+    let inv_area: f32 = side / area
+    let left: f32 = min_axis(min_axis(a.x, b.x), c.x)
+    let right: f32 = max_axis(max_axis(a.x, b.x), c.x)
+    let top: f32 = min_axis(min_axis(a.y, b.y), c.y)
+    let bottom: f32 = max_axis(max_axis(a.y, b.y), c.y)
+
+    var min_x: i64 = (left as i64) - 1
+    if min_x < 0
+        min_x = 0
+    var max_x: i64 = (right as i64) + 1
+    if max_x >= FRAME_WIDTH
+        max_x = FRAME_WIDTH - 1
+    var min_y: i64 = (top as i64) - 1
+    if min_y < 0
+        min_y = 0
+    var max_y: i64 = (bottom as i64) + 1
+    if max_y >= FRAME_HEIGHT
+        max_y = FRAME_HEIGHT - 1
+
+    var y: i64 = min_y
+    while y <= max_y
+        var x: i64 = min_x
+        while x <= max_x
+            let px: f32 = (x as f32) + 0.5
+            let py: f32 = (y as f32) + 0.5
+            let w0: f32 = side * edge(b.x, b.y, c.x, c.y, px, py)
+            let w1: f32 = side * edge(c.x, c.y, a.x, a.y, px, py)
+            let w2: f32 = side * edge(a.x, a.y, b.x, b.y, px, py)
+            if w0 >= 0.0 and w1 >= 0.0 and w2 >= 0.0
+                let z: f32 = (w0 * a.z + w1 * b.z + w2 * c.z) * inv_area
+                let at: i64 = y * FRAME_WIDTH + x
+                let stored: f32 = depth.level[at]
+                if z >= 0.0 and z <= 1.0 and depth_passes(pipeline, stored, z)
+                    depth.level[at] = z
+                    let red: f32 = (w0 * a.r + w1 * b.r + w2 * c.r) * inv_area
+                    let green: f32 = (w0 * a.g + w1 * b.g + w2 * c.g) * inv_area
+                    let blue: f32 = (w0 * a.b + w1 * b.b + w2 * c.b) * inv_area
+                    let pixel: i64 = at * BYTES_PER_PIXEL
+                    frame.pixels[pixel] = channel_byte(red)
+                    frame.pixels[pixel + 1] = channel_byte(green)
+                    frame.pixels[pixel + 2] = channel_byte(blue)
+                    frame.pixels[pixel + 3] = CLEAR_ALPHA
+            x += 1
+        y += 1
+
+# Draw `verts` as a triangle list into `frame` and `depth`, starting from the
+# pass's clear color and far depth.
+pub fn rasterize(frame: @&Frame, depth: @&DepthBuffer, mvp: [16]f32,
+        verts: @[VERTEX_COUNT]GpuVertex, pipeline: Pipeline)
+    clear_color(frame)
+    depth.clear()
+    var first: i64 = 0
+    while first + 2 < VERTEX_COUNT
+        let tri = Triangle {
+            a: shade(mvp, verts[first]),
+            b: shade(mvp, verts[first + 1]),
+            c: shade(mvp, verts[first + 2]),
+        }
+        triangle(frame, depth, tri, pipeline)
+        first += 3

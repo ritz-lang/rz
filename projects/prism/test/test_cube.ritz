@@ -1,10 +1,24 @@
-# The cube mesh, its yaw, its shaders, and the Vulkan ABI the device code
-# passes through. No device: these call the shipped mesh and struct layouts.
+# The cube mesh, its yaw, its shaders, the Vulkan ABI the device code passes
+# through, and the software device's frames and report against the
+# libvulkan-built goldens.
+
+import ritzlib.fs { path_join, read_file }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_strview, span_of_bytes }
+import ritzlib.string { String, string_new }
+import ritzlib.testlib { buf_eq }
+import ritzlib.strview { StrView }
 
 import gpu.cube {
     FACE_COLORS, FACE_COUNT, Face, FaceColor, GpuVertex, Rgb, VERTEX_COUNT, Vec3,
     cube_faces, cube_gpu_vertices, cube_mvp,
 }
+import gpu.frame { FRAME_BYTES, QUARTER_TURN, Frame, frame_new }
+import gpu.instance { instance_new }
+import gpu.pipeline { pipeline_new }
+import gpu.raster { depth_new, rasterize }
+import gpu.renderer { Gpu, gpu_open }
+import gpu.report { report_header, report_line }
 import gpu.shaders { FRAGMENT_SPIRV, VERTEX_SPIRV }
 import gpu.vk_types {
     VkApplicationInfo, VkAttachmentDescription, VkAttachmentReference,
@@ -329,4 +343,95 @@ fn test_vulkan_struct_sizes_match_the_c_abi() -> i32
     assert sizeof(VkSubmitInfo) == 72, "VkSubmitInfo"
     assert sizeof(VkFenceCreateInfo) == 24, "VkFenceCreateInfo"
     assert sizeof(GpuVertex) == 24, "GpuVertex: two vec3s"
+    0
+
+const GOLDEN_DIR: StrView = "test/golden"
+
+# A checked-in golden fixture, as its raw bytes. The fixture is the oracle:
+# libvulkan built prism_vk and wrote it before the software device replaced
+# the driver.
+[[test_helper]]
+fn golden(name: StrView) -> String
+    let path: String = path_join(GOLDEN_DIR, name)
+    match read_file(path.as_view())
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the golden fixture is checked in"
+            string_new()
+
+fn frame_bytes(frame: @&Frame) -> Span<u8>
+    span_of_bytes<[FRAME_BYTES]u8>(@&frame.pixels)
+
+# The frame's pixels are exactly `name`'s.
+[[test_helper]]
+fn assert_matches_golden(frame: @&Frame, name: StrView)
+    let want: String = golden(name)
+    let got: Span<u8> = frame_bytes(frame)
+    let expected: Span<u8> = span_from_strview(want.as_view())
+    assert buf_eq(got, expected), "the frame is byte-identical to its libvulkan golden"
+
+# The software device, or None when it does not open.
+fn opened_gpu() -> Option<Gpu>
+    let instance = match instance_new()
+        Ok(opened) => opened
+        Err(_) => return None
+    match gpu_open(@instance)
+        Ok(gpu) => Some(gpu)
+        Err(_) => None
+
+[[test]]
+fn test_software_rasterizer_draws_the_golden_frames() -> i32
+    let pipeline = pipeline_new()
+    let verts = cube_gpu_vertices()
+    var frame = frame_new()
+    var depth = depth_new()
+    rasterize(@&frame, @&depth, cube_mvp(0.0), @verts, pipeline)
+    assert_matches_golden(@&frame, "frame0.rgba")
+    rasterize(@&frame, @&depth, cube_mvp(QUARTER_TURN), @verts, pipeline)
+    assert_matches_golden(@&frame, "frame1.rgba")
+    0
+
+[[test]]
+fn test_software_device_frames_match_the_libvulkan_goldens() -> i32
+    let gpu = match opened_gpu()
+        Some(opened) => opened
+        None =>
+            assert false, "the software device opens"
+            return 1
+    var frame = frame_new()
+    match gpu.draw(0.0, @&frame)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the software device draws"
+            return 1
+    assert_matches_golden(@&frame, "frame0.rgba")
+    match gpu.draw(QUARTER_TURN, @&frame)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the software device draws a quarter turn"
+            return 1
+    assert_matches_golden(@&frame, "frame1.rgba")
+    0
+
+[[test]]
+fn test_software_device_report_matches_the_libvulkan_golden() -> i32
+    let gpu = match opened_gpu()
+        Some(opened) => opened
+        None =>
+            assert false, "the software device opens"
+            return 1
+    var report: String = string_new()
+    report_header(@&report, @gpu.device.info)
+    var frame = frame_new()
+    let angles: [2]f64 = [0.0, QUARTER_TURN]
+    for i in 0..2
+        match gpu.draw(angles[i], @&frame)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "the software device draws"
+                return 1
+        let tally = frame.tally()
+        report_line(@&report, angles[i], @tally)
+    let want: String = golden("report.txt")
+    assert report.eq(want.as_view()), "the report is byte-identical to its libvulkan golden"
     0
