@@ -6,8 +6,9 @@
 # This is required for boot - if the initramfs cannot be loaded, the kernel panics.
 #
 # A boot image is walked where it lies: headers and file bytes are views into
-# the bootloader's memory, never read a sector at a time. A disk image is read
-# in sectors as before.
+# the bootloader's memory, never read a sector at a time. A disk image's files
+# are read whole into heap buffers, then adopted like the boot image's: the
+# runtime tree is RAM-only, so nothing hashes or recopies them.
 #
 # The TAR archive contains:
 #   /bin/init        - First userspace process (ELF)
@@ -18,7 +19,7 @@
 import klog { klog, klog_dec }
 import serial { StrView }
 import io { halt_loop }
-import fs.kfs { KFS_OK, kfs_get, kfs_mkdir, kfs_write, kfs_write_borrowed }
+import fs.kfs { KFS_OK, kfs_get, kfs_mkdir, kfs_write_borrowed }
 import goliath.namespace { Namespace }
 import syscall.errno { Errno }
 import ritzlib.strview { strview_from_ptr }
@@ -37,9 +38,10 @@ import mm.heap { kalloc, kfree }
 # so.
 const MAX_FILE_SIZE: u64 = 67108864   # 64 MiB
 
-# Disk read buffer, and the sectors each read asks for (a multiple of 512)
-const READ_BUFFER_SECTORS: u32 = 7
-const READ_BUFFER_SIZE: u64 = 3584   # 7 * 512
+# The TAR header's read buffer: one sector. A file's data is one request;
+# virtio_blk_rw splits it into the device's DMA window.
+const READ_BUFFER_SECTORS: u32 = 1
+const READ_BUFFER_SIZE: u64 = 512
 
 # Attempts per virtio read before the load gives up (transient errors)
 const READ_ATTEMPTS: i32 = 3
@@ -132,7 +134,7 @@ fn load_image_entry(ns: *Namespace, entry: *TarEntry) -> i32
         log_oversize(entry)
         return 0
     let data: *u8 = g_boot_image + (*entry).data_offset as i64
-    if store_file(ns, entry, data, FileSource.AdoptBootImage) == KFS_OK
+    if store_file(ns, entry, data) == KFS_OK
         return 1
     return 0
 
@@ -147,7 +149,7 @@ fn load_from_disk(ns: *Namespace, dev: *VirtioBlkDevice) -> i32
     var entries_loaded: i32 = 0
     var empty_blocks: i32 = 0
     while empty_blocks < 2
-        let result: i32 = read_with_retry(dev, sector, 1, read_buf)
+        let result: i32 = read_with_retry(dev, sector, READ_BUFFER_SECTORS, read_buf)
         if result != 0
             klog("[initramfs] Read error at sector " as StrView)
             klog_dec(sector)
@@ -222,15 +224,11 @@ fn tar_to_absolute_path(tar_path: *StrView, out_buf: *u8, max_len: i64) -> i64
 
     i + 1
 
-# Where a file's bytes come from: a buffer another reader owns and may reuse,
-# or the boot image, which is adopted in place.
-enum FileSource
-    Copy               # copied into the namespace now
-    AdoptBootImage     # stored where it lies; must outlive the file
-
 # Store one entry's `size` bytes from `data`: convert its TAR path, then write
-# it into the namespace. 0 or an Errno.
-fn store_file(ns: *Namespace, entry: *TarEntry, data: *u8, source: FileSource) -> i32
+# it into the namespace, which adopts the bytes where they lie. The runtime
+# tree is RAM-only (a boot image, or the loader's file buffers), so nothing
+# hashes or copies them: `data` must outlive the file. 0 or an Errno.
+fn store_file(ns: *Namespace, entry: *TarEntry, data: *u8) -> i32
     var abs_path_buf: [256]u8
     let tar_path: StrView = (*entry).path()
     let abs_len: i64 = tar_to_absolute_path(@tar_path, @abs_path_buf[0], 256)
@@ -242,10 +240,10 @@ fn store_file(ns: *Namespace, entry: *TarEntry, data: *u8, source: FileSource) -
 
     # A TAR may list a file before its directory, or never list the directory:
     # create the parents and retry once.
-    var write_result: i32 = write_entry(ns, abs_path, entry, data, source)
+    var write_result: i32 = write_entry(ns, abs_path, entry, data)
     if write_result == Errno.NoEnt as i32
         ensure_parent_dirs(ns, abs_path)
-        write_result = write_entry(ns, abs_path, entry, data, source)
+        write_result = write_entry(ns, abs_path, entry, data)
 
     if write_result != KFS_OK
         klog("[initramfs] kfs_write failed for " as StrView)
@@ -256,17 +254,15 @@ fn store_file(ns: *Namespace, entry: *TarEntry, data: *u8, source: FileSource) -
 
     write_result
 
-# Write `entry`'s bytes at `path` from `data`, copying or adopting them.
-fn write_entry(ns: *Namespace, path: StrView, entry: *TarEntry, data: *u8, source: FileSource) -> i32
-    match source
-        Copy => kfs_write(ns, path, data, (*entry).size)
-        AdoptBootImage => kfs_write_borrowed(ns, path, data, (*entry).size)
+# Write `entry`'s bytes at `path`, adopting `data`.
+fn write_entry(ns: *Namespace, path: StrView, entry: *TarEntry, data: *u8) -> i32
+    kfs_write_borrowed(ns, path, data, (*entry).size)
 
-# Read a file's data from the disk TAR into a buffer, then store it.
+# Read a file's data from the disk TAR into a buffer the namespace adopts.
 fn load_file_from_disk(dev: *VirtioBlkDevice, ns: *Namespace, entry: *TarEntry, data_sector: u64) -> i32
     let size: u64 = (*entry).size
     if size == 0
-        return store_file(ns, entry, 0 as *u8, FileSource.Copy)
+        return store_file(ns, entry, 0 as *u8)
 
     # Round up to a sector boundary: virtio_blk_read copies whole sectors.
     var alloc_size: u64 = ((size + 511) / 512) * 512
@@ -280,31 +276,24 @@ fn load_file_from_disk(dev: *VirtioBlkDevice, ns: *Namespace, entry: *TarEntry, 
         klog("\n" as StrView)
         return Errno.NoSpc as i32
 
-    var bytes_read: u64 = 0
-    var current_sector: u64 = data_sector
-    while bytes_read < size
-        let remaining: u64 = size - bytes_read
-        var sectors_to_read: u32 = READ_BUFFER_SECTORS
-        if remaining < READ_BUFFER_SIZE
-            sectors_to_read = ((remaining + 511) / 512) as u32
-            if sectors_to_read == 0
-                sectors_to_read = 1
+    # One request for the whole file; the block layer splits it into the
+    # device's transfer window. alloc_size rounds the last sector whole.
+    let sectors: u32 = ((size + 511) / 512) as u32
+    let result: i32 = read_with_retry(dev, data_sector, sectors, file_buf)
+    if result != 0
+        klog("[initramfs] VirtIO read error at sector " as StrView)
+        klog_dec(data_sector)
+        klog(" result=" as StrView)
+        klog_dec(result as i64)
+        klog("\n" as StrView)
+        kfree(file_buf)
+        return Errno.Io as i32
 
-        let result: i32 = read_with_retry(dev, current_sector, sectors_to_read, file_buf + bytes_read as i64)
-        if result != 0
-            klog("[initramfs] VirtIO read error at sector " as StrView)
-            klog_dec(current_sector)
-            klog(" result=" as StrView)
-            klog_dec(result as i64)
-            klog("\n" as StrView)
-            kfree(file_buf)
-            return Errno.Io as i32
-
-        bytes_read = bytes_read + (sectors_to_read as u64 * 512)
-        current_sector = current_sector + sectors_to_read as u64
-
-    let write_result: i32 = store_file(ns, entry, file_buf, FileSource.Copy)
-    kfree(file_buf)
+    # On success the namespace adopts `file_buf` (it is the file's bytes, and
+    # must outlive it); on failure nothing holds it, so free it.
+    let write_result: i32 = store_file(ns, entry, file_buf)
+    if write_result != KFS_OK
+        kfree(file_buf)
     write_result
 
 # Process a directory entry

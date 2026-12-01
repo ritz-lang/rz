@@ -18,6 +18,12 @@
 # log's last lines. klog holds the console as a function so it links without
 # the display driver: every host test that logs links klog alone.
 #
+# A line can carry its uptime: once the boot registers a clock
+# (klog_clock, arch/x86_64/tsc.ritz time_ns), each non-blank line starts with
+# "[<seconds>.<microseconds>] ". The clock is a function for the same leaf
+# reason, and lines logged before it exists are bare. The stamp is part of
+# the message, so serial, the console and the crash ring agree on it.
+#
 # klog_lock (AGAST #4879, docs/SMP_USER.md §2 "The leaf locks"): the log is
 # the one piece of kernel state every CPU writes, so it has a leaf lock
 # rather than an owner. One klog call is atomic: its bytes reach COM1, the
@@ -50,6 +56,10 @@ var klog_next: u32 = 0
 var klog_serving: u32 = 0
 var klog_save_if: bool = false
 var klog_unlocked: bool = false
+
+# Whether the next byte logged begins a line (so it takes the uptime stamp).
+# A trailing '\n' starts the next line; a blank line is not stamped.
+var klog_line_start: bool = true
 
 # Whether klog_lock saves and clears IF (kernel_main: on; a hosted test
 # leaves it off).
@@ -103,12 +113,12 @@ pub fn klog_test_release(h: LogHold)
 # ============================================================================
 #
 # Statically allocated (BSS), usable before the heap exists. Overwrites the
-# oldest bytes when full. 16 KiB holds a whole QEMU boot log (~7 KiB up to
-# init) with room for what follows.
+# oldest bytes when full. 48 KiB holds a whole QEMU boot log up to the crash
+# dump (~23 KiB with every line stamped) with room for what follows.
 
-pub const RING_BUFFER_SIZE: u64 = 16384
+pub const RING_BUFFER_SIZE: u64 = 49152
 
-var ring_buffer: [16384]u8
+var ring_buffer: [49152]u8
 var ring_head: u64 = 0         # Next write position
 var ring_wrapped: bool = false # Has the buffer wrapped around?
 var ring_total: u64 = 0        # Bytes ever written (klog_mark)
@@ -126,6 +136,7 @@ pub fn ring_clear()
     ring_head = 0
     ring_wrapped = false
     ring_total = 0
+    klog_line_start = true
 
 # Valid bytes in the ring.
 fn ring_len() -> u64
@@ -235,6 +246,25 @@ var klog_to_serial: bool = true
 pub fn klog_serial(on: bool)
     klog_to_serial = on
 
+# The uptime each line is stamped with: a function returning nanoseconds
+# since boot, registered once the TSC is calibrated
+# (arch/x86_64/tsc.ritz time_ns). It is a function, like the console sink,
+# so klog stays a leaf: the host tests that log link klog, serial and io
+# alone. Unregistered, a line has no stamp: early boot, before the clock
+# exists, logs bare.
+var klog_clock_on: bool = false
+var klog_clock_src: fn() -> u64
+
+# Stamp every further line with `src`'s nanoseconds. `src` must not log:
+# klog holds its lock across the call.
+pub fn klog_clock(src: fn() -> u64)
+    klog_clock_src = src
+    klog_clock_on = true
+
+# Stop stamping, for a host test that reads the ring back byte for byte.
+pub fn klog_clock_off()
+    klog_clock_on = false
+
 # Every kernel message ends here: serial, the screen, then the ring, all
 # under klog_lock.
 fn klog_bytes(ptr: *u8, len: i64)
@@ -242,9 +272,8 @@ fn klog_bytes(ptr: *u8, len: i64)
     klog_bytes_locked(StrView { ptr: ptr, len: len })
     klog_give(h)
 
-fn klog_bytes_locked(text: StrView)
-    let ptr: *u8 = text.ptr
-    let len: i64 = text.len
+# Write `len` bytes to every sink (serial, the console, the ring).
+fn klog_write_locked(ptr: *u8, len: i64)
     if klog_to_serial
         serial_out(StrView { ptr: ptr, len: len })
     if klog_console_on
@@ -254,6 +283,68 @@ fn klog_bytes_locked(text: StrView)
     while i < len
         ring_write_byte(*(ptr + i))
         i = i + 1
+
+# `ns` as "[<seconds>.<microseconds>] " into `out` (room for 40 bytes), the
+# seconds right-aligned in five columns and the microseconds zero-padded to
+# six: 1.234567 is "[    1.234567] ". A boot past 99999 s just widens the
+# seconds field. Returns the bytes written.
+fn klog_stamp_into(out: *u8, ns: u64) -> i64
+    let secs: u64 = ns / 1000000000
+    let usec: u64 = (ns % 1000000000) / 1000
+    var i: i64 = 0
+    *(out + i) = 91   # '['
+    i = i + 1
+    var digits: [20]u8
+    let ds: StrView = fmt_u64_into(@digits, secs)
+    var pad: i64 = 5 - ds.len
+    while pad > 0
+        *(out + i) = 32   # ' '
+        i = i + 1
+        pad = pad - 1
+    for k in 0..ds.len
+        *(out + i) = *(ds.ptr + k)
+        i = i + 1
+    *(out + i) = 46   # '.'
+    i = i + 1
+    var usec_digits: [20]u8
+    let us: StrView = fmt_u64_into(@usec_digits, usec)
+    var upad: i64 = 6 - us.len
+    while upad > 0
+        *(out + i) = 48   # '0'
+        i = i + 1
+        upad = upad - 1
+    for k in 0..us.len
+        *(out + i) = *(us.ptr + k)
+        i = i + 1
+    *(out + i) = 93   # ']'
+    i = i + 1
+    *(out + i) = 32   # ' '
+    i + 1
+
+# The message, with a stamp at the start of each non-blank line. Text spans
+# calls (klog("a"), klog_dec(1), klog("\n") is one line), so the line state
+# outlives a call; a call may also hold several lines.
+fn klog_bytes_locked(text: StrView)
+    let ptr: *u8 = text.ptr
+    let len: i64 = text.len
+    var at: i64 = 0
+    while at < len
+        if klog_line_start and klog_clock_on and *(ptr + at) != 10
+            let clock: fn() -> u64 = klog_clock_src
+            var stamp: [40]u8
+            let sn: i64 = klog_stamp_into(@stamp[0], clock())
+            klog_write_locked(@stamp[0], sn)
+        klog_line_start = false
+        var nl: i64 = at
+        while nl < len and *(ptr + nl) != 10
+            nl = nl + 1
+        if nl < len
+            klog_write_locked(ptr + at, nl - at + 1)
+            klog_line_start = true
+            at = nl + 1
+        else
+            klog_write_locked(ptr + at, len - at)
+            at = len
 
 # One sys_write's bytes onto COM1's output ring (AGAST #5053). A write the
 # ring can hold goes on in one take of klog_lock, once the ring has room for

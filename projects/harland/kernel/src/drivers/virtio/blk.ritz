@@ -30,7 +30,7 @@ import drivers.ahci.ahci { AhciDisk, ahci_probe, ahci_get_disk, ahci_disk_rw }
 import drivers.ahci.fis { AhciDir, AHCI_SECTOR_BYTES }
 import mm.heap { kalloc, kfree }
 import mm.vmm { phys_to_virt }
-import mm.pmm { pmm_alloc_page, PAGE_SIZE }
+import mm.pmm { pmm_alloc_page, pmm_alloc_contig, PAGE_SIZE }
 import io { rdtsc, interrupts_enabled }
 import syscall.errno { Errno }
 import ritzlib.span { span_from_ptr }
@@ -121,9 +121,17 @@ var blk_device_count: i32 = 0
 var blk_device: *VirtioBlkDevice = 0 as *VirtioBlkDevice
 
 # Per-device DMA buffers
-# Each device needs its own DMA buffer for concurrent I/O
+# Each device needs its own DMA buffer for concurrent I/O. The request header
+# and status sit in the first bytes, then the data window; a transfer longer
+# than the window is split (virtio_blk_rw). The window is 16 pages (64 KiB),
+# so one request moves up to 127 sectors.
 var dma_buffer_phys: [4]u64
 var dma_buffer_virt: [4]*u8
+var dma_capacity_sectors: [4]u32
+
+const DMA_REGION_PAGES: u64 = 16
+# [0-15] request header, [16] status, [32-] data
+const DMA_DATA_OFFSET: u64 = 32
 
 # A request whose wait timed out still belongs to the device: it may yet read
 # the header and data from the DMA buffer, write its status and data there, and
@@ -207,20 +215,30 @@ pub fn virtio_blk_init_nth(n: i32) -> *VirtioBlkDevice
         kfree(dev as *u8)
         return 0 as *VirtioBlkDevice
 
-    # Allocate DMA buffer for this device (one physical page). The device is
-    # given the physical address; the CPU reaches it through the physmap.
-    dma_buffer_phys[n] = pmm_alloc_page()
+    # Allocate the DMA window for this device. The device addresses it by
+    # physical address, so it must be one contiguous run; falling back to one
+    # page still works, just at 7 sectors a request.
+    var pages: u64 = DMA_REGION_PAGES
+    dma_buffer_phys[n] = pmm_alloc_contig(pages)
+    if dma_buffer_phys[n] == 0
+        pages = 1
+        dma_buffer_phys[n] = pmm_alloc_page()
     if dma_buffer_phys[n] == 0
         klog("[virtio-blk] Failed to allocate DMA buffer\n")
         kfree(dev as *u8)
         return 0 as *VirtioBlkDevice
     dma_buffer_virt[n] = phys_to_virt(dma_buffer_phys[n]) as *u8
+    let region_bytes: u64 = pages * PAGE_SIZE
+    dma_capacity_sectors[n] = ((region_bytes - DMA_DATA_OFFSET) / 512) as u32
 
-    # Zero the DMA buffer
-    var i: u64 = 0
-    while i < PAGE_SIZE
+    # Zero the DMA window
+    for i in 0..region_bytes
         *(dma_buffer_virt[n] + i as i64) = 0
-        i = i + 1
+
+    # Say the transfer window once: how many sectors one request moves.
+    klog("[virtio-blk] window " as StrView)
+    klog_dec(dma_capacity_sectors[n] as i64)
+    klog(" sectors\n" as StrView)
 
     # Mark device as ready
     if vio_device_ready(vdev) != 0
@@ -417,10 +435,10 @@ fn blk_ahci_rw(disk: *AhciDisk, sector: u64, count: u32, buf: *u8, write: bool) 
         Ok(_) => 0
         Err(_) => Errno.Io as i32
 
-# Read (write=false) or write (write=true) `count` sectors at `sector`
-# through the device's one DMA page, bouncing through it to/from `buf`
-# (max 7 sectors = 3584 bytes; the page also holds the header and status).
-# Returns: 0 on success, negative on error
+# Read or write `count` sectors at `sector`. AHCI and NVMe split a long
+# transfer themselves; a virtio device moves at most its DMA data window per
+# request, so a longer transfer is split here, bouncing through the window.
+# Returns 0, or a negative error from the failing request.
 pub fn virtio_blk_rw(dev: *VirtioBlkDevice, sector: u64, count: u32, buf: *u8, write: bool) -> i32
     if dev == 0 as *VirtioBlkDevice
         return -1
@@ -430,7 +448,25 @@ pub fn virtio_blk_rw(dev: *VirtioBlkDevice, sector: u64, count: u32, buf: *u8, w
         if write
             return nvme_ns_write((*dev).nvme, sector, count, buf)
         return nvme_ns_read((*dev).nvme, sector, count, buf)
+    let dev_idx: i32 = get_device_index(dev)
+    let max: u32 = dma_capacity_sectors[dev_idx]
+    if max == 0
+        return -1
+    var done: u32 = 0
+    while done < count
+        var n: u32 = count - done
+        if n > max
+            n = max
+        let rc: i32 = virtio_blk_rw_once(dev, sector + done as u64, n,
+                                         buf + (done as i64) * 512, write)
+        if rc != 0
+            return rc
+        done = done + n
+    0
 
+# One virtio request, at most the DMA data window, bouncing through it
+# to/from `buf`. Returns 0, or a negative error.
+fn virtio_blk_rw_once(dev: *VirtioBlkDevice, sector: u64, count: u32, buf: *u8, write: bool) -> i32
     let dev_idx: i32 = get_device_index(dev)
     let dev_dma_phys: u64 = dma_buffer_phys[dev_idx]
     let dev_dma_virt: *u8 = dma_buffer_virt[dev_idx]
@@ -440,13 +476,14 @@ pub fn virtio_blk_rw(dev: *VirtioBlkDevice, sector: u64, count: u32, buf: *u8, w
         return -1
 
     # DMA buffer layout:
-    # [0-15]   : VirtioBlkReqHdr (16 bytes)
-    # [16]     : status byte
-    # [32-4095]: data (up to 4064 bytes = 7 sectors + some)
+    # [0-15]         : VirtioBlkReqHdr (16 bytes)
+    # [16]           : status byte
+    # [32-...]       : data (the rest of the window: 7 sectors in the one-page
+    #                  fallback, 127 with the usual 16-page window)
     let header_phys: u64 = dev_dma_phys
     let status_phys: u64 = dev_dma_phys + 16
-    let data_phys: u64 = dev_dma_phys + 32
-    let data_virt: *u8 = (dev_dma_virt + 32 as i64)
+    let data_phys: u64 = dev_dma_phys + DMA_DATA_OFFSET
+    let data_virt: *u8 = (dev_dma_virt + DMA_DATA_OFFSET as i64)
     let bytes: u32 = count * 512
     var op: StrView = "Read"
     if write

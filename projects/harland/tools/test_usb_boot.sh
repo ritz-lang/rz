@@ -277,8 +277,16 @@ done
 kill "$pid" 2>/dev/null
 wait "$pid" 2>/dev/null
 
+# Once the clock is calibrated the kernel prefixes every log line with its
+# uptime, "[    7.037082] ". Match against a copy without the stamp so an
+# expectation anchors to the line's own text ("^\[usb\] hc0 port ...");
+# $SERIAL stays raw for the excerpt below and for KEEP_WORK's usb.log.
+SERIAL_RAW="$SERIAL"
+SERIAL="$WORK/usb-match"
+sed -E 's/^\[[ 0-9]+\.[0-9]{6}\] //' "$SERIAL_RAW" > "$SERIAL"
+
 echo "----- usb boot: xHCI and USB lines -----"
-grep -aE "\[xhci\]|\[usb\]|USB \(|fault-usb|KERNEL PANIC" "$SERIAL" | head -80
+grep -aE "\[xhci\]|\[usb\]|USB \(|fault-usb|KERNEL PANIC" "$SERIAL_RAW" | head -80
 echo "----------------------------------------"
 
 rc=0
@@ -293,8 +301,8 @@ need() {
 }
 
 if grep -aqE "EXCEPTION|KERNEL PANIC" "$SERIAL"; then
-    sed -n '/EXCEPTION/,/CR2/p' "$SERIAL" | head -20
-    grep -aA4 "KERNEL PANIC" "$SERIAL" | head -6
+    sed -n '/EXCEPTION/,/CR2/p' "$SERIAL_RAW" | head -20
+    grep -aA4 "KERNEL PANIC" "$SERIAL_RAW" | head -6
     echo "FAIL: kernel panic or exception during boot"
     rc=1
 fi
@@ -349,7 +357,7 @@ else
     rc=1
 fi
 if grep -aqE '^\[usb\] hc[0-9] port [0-9]+: .*device left unconfigured' "$SERIAL"; then
-    grep -aE 'device left unconfigured' "$SERIAL"
+    grep -aE 'device left unconfigured' "$SERIAL_RAW"
     echo "FAIL: a device's enumeration failed"
     rc=1
 fi

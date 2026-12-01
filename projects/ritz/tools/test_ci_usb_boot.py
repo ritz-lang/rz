@@ -165,8 +165,16 @@ RECOVERY = [HC1_KEYBOARD, HC1_READY, FAULT, HC1_ERROR, HC1_RESET, HC1_KEYBOARD, 
 PASSED_LINES = [CONTROLLER_0, RUNNING, CONTROLLER_1, RUNNING_1, *ENUMERATION, OK_LINE, *RECOVERY, SUITE_PASSED]
 
 
+# The uptime stamp the kernel prefixes on every log line once its clock is
+# calibrated; the boot script strips it before matching.
+STAMP = r"[    1.000000] "
+
+
 def log(lines: list[str]) -> str:
-    return "".join(lines)
+    """The lines as the kernel writes them: each line begins with its uptime."""
+    return "".join(
+        STAMP + line for line in "".join(lines).splitlines(keepends=True)
+    )
 
 
 def without(line: str) -> str:

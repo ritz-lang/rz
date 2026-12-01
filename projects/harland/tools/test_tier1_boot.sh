@@ -955,7 +955,7 @@ smp_user() {
 # fixup covers and TCG never takes (AGAST #4612).
 sysret_ring0() {
     local line
-    line="$(grep -a '^\[sysret\] SYSRETQ fast path OK' "$WORK/$1.log" | head -1 | tr -d '\r')"
+    line="$(grep -a '\[sysret\] SYSRETQ fast path OK' "$WORK/$1.log" | head -1 | tr -d '\r')"
     if printf '%s\n' "$line" | grep -qE ' CS 8$'; then
         echo "PASS ($1): the non-canonical syscall return faulted in ring 0 and was the user's: $line"
     else

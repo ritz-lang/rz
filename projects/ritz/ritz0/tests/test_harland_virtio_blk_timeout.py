@@ -208,18 +208,19 @@ pub fn ahci_disk_rw(disk: *AhciDisk, lba: u64, buf: [u8], dir: AhciDir) -> Resul
 
 # Physical == virtual, as in the kernel's identity map: pages come from a
 # page-aligned slice of .bss, single pages and pmm_alloc_contig's runs (the
-# rings, common.ritz) handed out upwards.
+# device's 16-page DMA window, then the rings) handed out upwards. 64 pages
+# leave room for the window and both queues' rings.
 PMM_STUB = """\
 pub const PAGE_SIZE: u64 = 4096
 
-var g_mem: [65536]u8
+var g_mem: [262144]u8
 var g_next: u64 = 0
 
 pub fn pmm_alloc_page() -> u64
     let base: u64 = @g_mem[0] as u64
     if g_next == 0
         g_next = (base + 4095) & (0xFFFFFFFFFFFFFFFF ^ 4095)
-    if g_next + 4096 > base + 65536
+    if g_next + 4096 > base + 262144
         return 0
     let p: u64 = g_next
     g_next = g_next + 4096
