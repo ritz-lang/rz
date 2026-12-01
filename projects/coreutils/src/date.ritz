@@ -1,0 +1,302 @@
+# date: the current date and time, in the local zone or UTC, and a strftime
+# subset.
+#
+# The default output is GNU date's C-locale form
+# `Www Mmm D HH:MM:SS ZZZ YYYY` with the day space-padded. `-u` (also
+# `--utc`, `--universal`) reads UTC whatever the machine's zone is, and a
+# `+FORMAT` operand prints the strftime directives below instead.
+#
+# The zone and the instant are inputs to `format_date` and `date_at`, so a
+# fixture pins both; `date_run` reads CLOCK_REALTIME and `$TZ`.
+#
+# %a %A weekday (short, long)     %d day        %e day, space-padded
+# %j day of year                  %m month      %Y year   %y year, two digits
+# %H hour 24                      %I hour 12    %M minute %S second
+# %p AM or PM                     %Z zone name  %z UTC offset as +hhmm
+# %s seconds since the epoch      %n newline    %t tab    %% literal %
+#
+# Any other directive is refused before anything is printed.
+
+import ritzlib.datetime { UnixTime, UtcDateTime, Weekday, is_leap_year }
+import ritzlib.fmt.digits { fmt_i64_into }
+import ritzlib.int_ops { checked_add }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+import ritzlib.time { now }
+import ritzlib.tz { Offset, TimeZone, TzError }
+
+import coreutils.tool { EXIT_FAIL, EXIT_OK, EXIT_USAGE, ToolOutput, help_output, wants_help }
+
+# GNU date's default, the C-locale date form.
+pub const DEFAULT_FORMAT: StrView = "%a %b %e %H:%M:%S %Z %Y"
+
+const USAGE: StrView = "date: print the current date and time\nusage: date [-u] [+FORMAT]\n"
+
+const PROG: StrView = "date"
+
+const DATE_SECS_PER_MINUTE: i64 = 60
+const DATE_SECS_PER_HOUR: i64 = 3600
+
+# The initial output capacity beyond the format's own length; a directive
+# can expand past its two characters, so this is a head start, not a bound.
+const FORMAT_SLACK: i64 = 32
+
+const MONTH_LONG_NAMES: [12]StrView = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December"
+]
+
+const DATE_MONTH_LENGTHS: [12]i64 = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+
+# Why a date could not be formatted.
+pub enum DateError
+    BadFormat(StrView)   # the unsupported `%x`, or a trailing `%`
+    OutOfRange           # the instant is outside the calendar's span
+
+impl DateError
+    # One line for stderr, naming the program `which` and the directive that
+    # did not expand.
+    pub fn describe(self: DateError, which: StrView) -> String
+        var out: String = string_new()
+        match self
+            BadFormat(tok) =>
+                format_into(@&out, "{which}: invalid format `{tok}`\n")
+            OutOfRange =>
+                format_into(@&out, "{which}: the instant is outside the supported range\n")
+        out
+
+# The options a command line asked for; `format` is the text after `+`.
+struct DateArgs
+    utc: bool
+    format: Option<StrView>
+
+# The civil fields of one instant, plus its zone metadata, that the
+# directives read.
+struct Formatting
+    date: UtcDateTime
+    weekday: Weekday
+    day_of_year: i64
+    epoch: i64
+    offset_seconds: i64
+    abbr: StrView          # views the zone `format_date` was given
+
+# Why a command line did not parse.
+enum DateArgError
+    Flag(StrView)
+    ExtraOperand(StrView)
+
+impl DateArgError
+    # The error and the usage line for the program named `which`.
+    fn describe(self: DateArgError, which: StrView) -> String
+        var out: String = string_new()
+        match self
+            Flag(tok) =>
+                format_into(@&out, "{which}: unknown flag {tok}\n")
+            ExtraOperand(tok) =>
+                format_into(@&out, "{which}: extra operand {tok}\n")
+        format_into(@&out, "usage: {which} [-u] [+FORMAT]\n")
+        out
+
+# The month's full name, then its first three letters.
+fn date_month_long_name(month: i64) -> StrView
+    MONTH_LONG_NAMES[month - 1]
+
+fn date_month_short_name(month: i64) -> StrView
+    date_month_long_name(month).take(3)
+
+fn date_days_in_month(year: i64, month: i64) -> i64
+    if month == 2 and is_leap_year(year)
+        return 29
+    DATE_MONTH_LENGTHS[month - 1]
+
+# The 1-based day of the year of a civil date.
+fn date_day_of_year(date: @UtcDateTime) -> i64
+    var total: i64 = date.day
+    for m in 1..date.month
+        total += date_days_in_month(date.year, m)
+    total
+
+# The hour on a 12-hour clock: midnight and noon are both 12.
+fn hour12(hour: i64) -> i64
+    let on_dial: i64 = hour % 12
+    if on_dial == 0
+        return 12
+    on_dial
+
+# `n` in decimal, left-padded with `pad` to `width` characters. `n` is an
+# unsigned date field or a magnitude.
+fn date_push_padded(out: @&String, n: i64, width: i64, pad: u8)
+    var buf: [24]u8
+    let digits: StrView = fmt_i64_into(@buf, n)
+    var remaining: i64 = width - digits.len
+    while remaining > 0
+        out.push(pad)
+        remaining -= 1
+    out.push_str(digits)
+
+# `+hhmm` / `-hhmm`, how `%z` writes an offset.
+fn push_offset(out: @&String, seconds: i64)
+    var sign: u8 = '+'
+    var magnitude: i64 = seconds
+    if seconds < 0
+        sign = '-'
+        magnitude = 0 - seconds
+    out.push(sign)
+    date_push_padded(out, magnitude / DATE_SECS_PER_HOUR, 2, '0')
+    date_push_padded(out, (magnitude % DATE_SECS_PER_HOUR) / DATE_SECS_PER_MINUTE, 2, '0')
+
+# Expand the one directive at `format[at + 1]` into `out`. An unsupported
+# directive is refused with its two-character text.
+fn push_directive(
+    out: @&String, spec: u8, format: StrView, at: i64, context: @Formatting
+) -> Result<(), DateError>
+    match spec
+        '%' => out.push('%')
+        'n' => out.push('\n')
+        't' => out.push('\t')
+        'a' => out.push_str(context.weekday.short_name())
+        'A' => out.push_str(context.weekday.long_name())
+        'b' => out.push_str(date_month_short_name(context.date.month))
+        'B' => out.push_str(date_month_long_name(context.date.month))
+        'd' => date_push_padded(out, context.date.day, 2, '0')
+        'e' => date_push_padded(out, context.date.day, 2, ' ')
+        'H' => date_push_padded(out, context.date.hour, 2, '0')
+        'I' => date_push_padded(out, hour12(context.date.hour), 2, '0')
+        'j' => date_push_padded(out, context.day_of_year, 3, '0')
+        'm' => date_push_padded(out, context.date.month, 2, '0')
+        'M' => date_push_padded(out, context.date.minute, 2, '0')
+        'p' => out.push_str(if context.date.hour < 12 then "AM" else "PM")
+        's' => out.push_i64(context.epoch)
+        'S' => date_push_padded(out, context.date.second, 2, '0')
+        'Y' => date_push_padded(out, context.date.year, 4, '0')
+        'y' => date_push_padded(out, context.date.year % 100, 2, '0')
+        'Z' => out.push_str(context.abbr)
+        'z' => push_offset(out, context.offset_seconds)
+        _ => return Err(DateError.BadFormat(format.slice(at, at + 2)))
+    Ok(())
+
+# Add `tok` as the `+FORMAT` operand, or refuse it as a second operand.
+fn take_format(current: Option<StrView>, tok: StrView) -> Result<Option<StrView>, DateArgError>
+    match current
+        Some(_) => Err(DateArgError.ExtraOperand(tok))
+        None =>
+            if tok.starts_with("+")
+                Ok(Some(tok.skip(1)))
+            else
+                Err(DateArgError.ExtraOperand(tok))
+
+# The command line: `-u` / `--utc` / `--universal`, `--`, and one `+FORMAT`.
+fn parse_date_args(args: Span<StrView>) -> Result<DateArgs, DateArgError>
+    var utc: bool = false
+    var format: Option<StrView> = None
+    var options_done: bool = false
+    for i in 1..args.len
+        let tok: StrView = args[i]
+        if not options_done and tok.eq("--")
+            options_done = true
+            continue
+        if not options_done and (tok.eq("-u") or tok.eq("--utc") or tok.eq("--universal"))
+            utc = true
+            continue
+        if not options_done and tok.starts_with("-") and tok.len > 1
+            return Err(DateArgError.Flag(tok))
+        format = take_format(format, tok)?
+    Ok(DateArgs { utc: utc, format: format })
+
+# The wall clock as Unix seconds and nanoseconds.
+fn now_unix() -> UnixTime
+    let tv = now()
+    UnixTime { seconds: tv.tv_sec, nanos: tv.tv_usec * 1000 }
+
+fn usage_error(e: DateArgError) -> ToolOutput
+    ToolOutput {
+        status: EXIT_USAGE,
+        out: string_new(),
+        err: e.describe(PROG)
+    }
+
+fn timezone_error(e: TzError) -> ToolOutput
+    let why: String = e.describe()
+    let why_view: StrView = why.as_view()
+    var err: String = string_new()
+    format_into(@&err, "date: {why_view}\n")
+    ToolOutput { status: EXIT_FAIL, out: string_new(), err: err }
+
+fn render(parsed: @DateArgs, when: UnixTime, zone: TimeZone) -> ToolOutput
+    let format: StrView = match parsed.format
+        Some(f) => f
+        None => DEFAULT_FORMAT
+    match format_date(when, @zone, format)
+        Ok(text) =>
+            var out: String = text
+            out.push('\n')
+            ToolOutput { status: EXIT_OK, out: out, err: string_new() }
+        Err(e) =>
+            ToolOutput { status: EXIT_USAGE, out: string_new(), err: e.describe(PROG) }
+
+# The output for `args` at `when`, in `local_zone` unless `-u` is given.
+# This is the seam a fixture pins both the instant and the zone through.
+pub fn date_at(args: Span<StrView>, when: UnixTime, local_zone: TimeZone) -> ToolOutput
+    if wants_help(args)
+        return help_output(USAGE)
+    let parsed: DateArgs = match parse_date_args(args)
+        Ok(p) => p
+        Err(e) => return usage_error(e)
+    if parsed.utc
+        return render(@parsed, when, TimeZone.utc())
+    render(@parsed, when, local_zone)
+
+# The output for `args` at the wall clock now, in the machine's zone unless
+# `-u` is given. A zone that cannot be read is a failure, not a UTC fallback.
+pub fn date_run(args: Span<StrView>) -> ToolOutput
+    if wants_help(args)
+        return help_output(USAGE)
+    let parsed: DateArgs = match parse_date_args(args)
+        Ok(p) => p
+        Err(e) => return usage_error(e)
+    if parsed.utc
+        return render(@parsed, now_unix(), TimeZone.utc())
+    match TimeZone.local()
+        Ok(zone) => render(@parsed, now_unix(), zone)
+        Err(e) => timezone_error(e)
+
+# `when` in `zone`, expanded through `format`. The result has no trailing
+# newline; a caller printing it adds one. `Err(BadFormat)` names an
+# unsupported directive, `Err(OutOfRange)` an instant the calendar cannot
+# name.
+pub fn format_date(when: UnixTime, zone: @TimeZone, format: StrView) -> Result<String, DateError>
+    let offset: Offset = zone.offset_at(when)
+    let shifted_seconds: i64 = match checked_add(when.seconds, offset.as_seconds())
+        Some(seconds) => seconds
+        None => return Err(DateError.OutOfRange)
+    let shifted: UnixTime = UnixTime { seconds: shifted_seconds, nanos: when.nanos }
+    let local: UtcDateTime = match UtcDateTime.from_unix(shifted)
+        Ok(date) => date
+        Err(_) => return Err(DateError.OutOfRange)
+    let weekday: Weekday = match local.weekday()
+        Ok(day) => day
+        Err(_) => return Err(DateError.OutOfRange)
+    let context: Formatting = Formatting {
+        date: local,
+        weekday: weekday,
+        day_of_year: date_day_of_year(@local),
+        epoch: when.seconds,
+        offset_seconds: offset.as_seconds(),
+        abbr: offset.abbreviation()
+    }
+    var out: String = string_with_cap(format.len + FORMAT_SLACK)
+    var i: i64 = 0
+    while i < format.len
+        let c: u8 = format.get(i)
+        if c != '%'
+            out.push(c)
+            i += 1
+            continue
+        if i + 1 >= format.len
+            return Err(DateError.BadFormat(format.slice(i, i + 1)))
+        push_directive(@&out, format.get(i + 1), format, i, @context)?
+        i += 2
+    Ok(out)
