@@ -1,6 +1,8 @@
 # Acer Aspire 3 A315-24PT: hardware inventory
 
-An AMD laptop that runs Windows, inventoried with the stick (#3406, #4300).
+An AMD laptop that runs Ubuntu, inventoried with the stick (#3406, #4300). It
+ran Windows when inventoried; the MSDM key in the dump is factory data from
+that install.
 
 | | |
 |---|---|
@@ -175,7 +177,7 @@ any panic screen. Record these lines from the log:
 
 ### 5. Restore
 
-Power off (hold the button if needed), remove the stick, boot Windows, and
+Power off (hold the button if needed), remove the stick, boot Ubuntu, and
 un-PAUSE chungus's rooms. Report pass or fail with the photo.
 
 ## Scrubbing
@@ -187,8 +189,9 @@ report:
   and the system UUID (zeroed). The chassis serial and asset tags are vendor
   placeholders ("Chassis Serial Number", "Type2 - Board Asset Tag"), and the
   DIMM serials are `00000000`, so they were kept.
-- `acpi/MSDM`: the embedded Windows product key is overwritten with `X`s and
-  the table's checksum is fixed.
+- `acpi/MSDM`: the embedded Windows product key (factory data from the Windows
+  install the machine shipped with) is overwritten with `X`s and the table's
+  checksum is fixed.
 - No PCI function has a Device Serial Number, and the EDID has no serial
   number.
 
