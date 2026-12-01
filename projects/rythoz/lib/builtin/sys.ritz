@@ -1,0 +1,180 @@
+# builtin/sys.ritz - the `sys` surface and the text-output seam.
+#
+# `sys` is the interpreter's own state: its argument vector, module search
+# path, executable and the two text streams Python's `sys.stdout` and
+# `sys.stderr` name. The streams are reached through `TextOutput`, so the
+# builtin `print` and a program's output go to a real file descriptor in the
+# interpreter and to a `BufferOutput` in a test, with no test touching an fd.
+#
+# `sys.exit` does not end the process here: it returns an `ExitRequest` the
+# entry point turns into a status, so a library never calls the syscall.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { prints, eprints }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.span { Span }
+
+import lib.builtin.exceptions { PyError, memory_error }
+
+# Where builtin text output goes. The interpreter's streams write an fd; a
+# test's buffer keeps the bytes. A write that fails is an OSError, as it is
+# in CPython.
+pub trait TextOutput
+    fn write(self: @&Self, text: StrView) -> Result<(), PyError>
+
+# The interpreter's standard output.
+pub struct Stdout
+    unused: i32
+
+# The interpreter's standard error.
+pub struct Stderr
+    unused: i32
+
+pub fn stdout() -> Stdout
+    Stdout { unused: 0 }
+
+pub fn stderr() -> Stderr
+    Stderr { unused: 0 }
+
+impl TextOutput for Stdout
+    fn write(self: @&Stdout, text: StrView) -> Result<(), PyError>
+        prints(text)
+        Ok(())
+
+impl TextOutput for Stderr
+    fn write(self: @&Stderr, text: StrView) -> Result<(), PyError>
+        eprints(text)
+        Ok(())
+
+# Output kept in memory: what a test inspects instead of an fd.
+pub struct BufferOutput
+    text: String
+
+pub fn buffer_output() -> BufferOutput
+    BufferOutput { text: String.new() }
+
+impl BufferOutput
+    # Everything written so far.
+    pub fn view(self: @BufferOutput) -> StrView
+        self.text.as_view()
+
+    # Discard what was written.
+    pub fn clear(self: @&BufferOutput)
+        self.text.clear()
+
+impl TextOutput for BufferOutput
+    fn write(self: @&BufferOutput, text: StrView) -> Result<(), PyError>
+        if self.text.push_str(text)
+            return Ok(())
+        Err(memory_error())
+
+# `sys.exit`'s argument, kept as the state the entry point acts on.
+pub enum ExitStatus
+    Success                 # sys.exit() or sys.exit(None)
+    Code(i32)               # sys.exit(n)
+    Text(String)            # sys.exit("message"): stderr and status 1
+
+# What the VM raised when `sys.exit` ran.
+pub struct ExitRequest
+    status: ExitStatus
+
+# sys.exit().
+pub fn exit_request() -> ExitRequest
+    ExitRequest { status: ExitStatus.Success }
+
+# sys.exit(code).
+pub fn exit_code(code: i32) -> ExitRequest
+    ExitRequest { status: ExitStatus.Code(code) }
+
+# sys.exit("message").
+pub fn exit_text(message: StrView) -> ExitRequest
+    ExitRequest { status: ExitStatus.Text(string_from(message)) }
+
+impl ExitRequest
+    # The process status CPython would exit with: 0, the code, or 1.
+    pub fn code(self: @ExitRequest) -> i32
+        match self.status
+            Success => 0
+            Code(n) => n
+            Text(_) => 1
+
+    # The message to print to stderr, for a Text exit.
+    pub fn message(self: @ExitRequest) -> Option<StrView>
+        match self.status
+            Text(text) => Some(text.as_view())
+            Code(_) => None
+            Success => None
+
+# Copy `args` into owned strings, as sys.argv is built.
+pub fn strings_from(args: Span<StrView>) -> Vec<String>
+    var out: Vec<String> = vec_new<String>()
+    for arg in args
+        let copied: bool = out.push(string_from(arg))
+    out
+
+# The `sys` state one interpreter run owns. Its `Vec<String>` fields drop
+# their strings with the Vec.
+pub struct Sys<Out, ErrOut>
+    argv: Vec<String>
+    path: Vec<String>
+    executable: String
+    stdout: Out
+    stderr: ErrOut
+
+# A Sys with the given streams and no argv/path entries yet.
+pub fn sys_new<Out, ErrOut>(out: Out, err: ErrOut) -> Sys<Out, ErrOut>
+    Sys {
+        argv: vec_new<String>(),
+        path: vec_new<String>(),
+        executable: String.new(),
+        stdout: out,
+        stderr: err,
+    }
+
+impl<Out, ErrOut> Sys<Out, ErrOut>
+    # Replace argv with copies of `args`.
+    pub fn set_argv(self: @&Sys<Out, ErrOut>, args: Span<StrView>)
+        self.argv = strings_from(args)
+
+    # Append one search-path entry.
+    pub fn add_path(self: @&Sys<Out, ErrOut>, entry: StrView)
+        let added: bool = self.path.push(string_from(entry))
+
+    # Set the executable path.
+    pub fn set_executable(self: @&Sys<Out, ErrOut>, path: StrView)
+        self.executable = string_from(path)
+
+    # How many argument strings sys.argv holds.
+    pub fn argv_len(self: @Sys<Out, ErrOut>) -> i64
+        self.argv.len
+
+    # sys.argv[i], or None past the end.
+    pub fn argv_at(self: @Sys<Out, ErrOut>, i: i64) -> Option<StrView>
+        if i < 0 or i >= self.argv.len
+            return None
+        Some(self.argv[i].as_view())
+
+    # How many entries sys.path holds.
+    pub fn path_len(self: @Sys<Out, ErrOut>) -> i64
+        self.path.len
+
+    # sys.path[i], or None past the end.
+    pub fn path_at(self: @Sys<Out, ErrOut>, i: i64) -> Option<StrView>
+        if i < 0 or i >= self.path.len
+            return None
+        Some(self.path[i].as_view())
+
+    # sys.executable.
+    pub fn executable(self: @Sys<Out, ErrOut>) -> StrView
+        self.executable.as_view()
+
+    # sys.stdout, lent for writing.
+    pub fn stdout(self: @&Sys<Out, ErrOut>) -> @&Out
+        @&self.stdout
+
+    # sys.stderr, lent for writing.
+    pub fn stderr(self: @&Sys<Out, ErrOut>) -> @&ErrOut
+        @&self.stderr

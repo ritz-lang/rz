@@ -1,0 +1,265 @@
+# builtin.ritz - Python's builtin namespace over the value model.
+#
+# The VM finds a builtin by name (`builtin_from_name`), then calls the Ritz
+# entry point for it: the scalar constructors in `builtin/scalars.ritz`, the
+# container constructors here, `print` and `__build_class__` here, the type
+# operations through `builtin/type.ritz`, and iteration through
+# `builtin/iter.ritz`. `Builtin` is the registered set of names, so a name
+# the VM does not know is one this module does not declare; every exception
+# class is registered too.
+#
+# CPython's argument-count errors and conversion messages are reproduced for
+# the covered subset; the differential fixture compares both the result and
+# the exception line.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.value { DictEntry, Value, ValueHeap }
+import lib.builtin.arity { too_many }
+import lib.builtin.exceptions {
+    ExceptionKind, PyError, exception_from_name, type_error, value_error,
+}
+import lib.builtin.iter { Caller, IterArena, IterHandle, collect, is_iterable }
+import lib.builtin.object { allocated, value_str }
+import lib.builtin.sys { TextOutput }
+import lib.builtin.handle { TypeId }
+import lib.builtin.type { NamedValue, TypeTable }
+
+# Every name the VM may look up in the builtin namespace.
+pub enum Builtin
+    Object
+    TypeClass
+    Super
+    Getattr
+    Setattr
+    Hasattr
+    Iter
+    Next
+    Len
+    Repr
+    Str
+    IsInstance
+    IsSubclass
+    Print
+    Range
+    Enumerate
+    Zip
+    Map
+    Filter
+    Int
+    Float
+    Bool
+    List
+    Dict
+    Tuple
+    Set
+    BuildClass
+    Exception(ExceptionKind)
+    Exit
+
+impl Builtin
+    # The Python name of the builtin.
+    pub fn name(self: Builtin) -> StrView
+        match self
+            Object => "object"
+            TypeClass => "type"
+            Super => "super"
+            Getattr => "getattr"
+            Setattr => "setattr"
+            Hasattr => "hasattr"
+            Iter => "iter"
+            Next => "next"
+            Len => "len"
+            Repr => "repr"
+            Str => "str"
+            IsInstance => "isinstance"
+            IsSubclass => "issubclass"
+            Print => "print"
+            Range => "range"
+            Enumerate => "enumerate"
+            Zip => "zip"
+            Map => "map"
+            Filter => "filter"
+            Int => "int"
+            Float => "float"
+            Bool => "bool"
+            List => "list"
+            Dict => "dict"
+            Tuple => "tuple"
+            Set => "set"
+            BuildClass => "__build_class__"
+            Exception(kind) => kind.name()
+            Exit => "exit"
+
+# The builtin with this name, or None when the name is not one.
+pub fn builtin_from_name(name: StrView) -> Option<Builtin>
+    match name
+        "object" => Some(Builtin.Object)
+        "type" => Some(Builtin.TypeClass)
+        "super" => Some(Builtin.Super)
+        "getattr" => Some(Builtin.Getattr)
+        "setattr" => Some(Builtin.Setattr)
+        "hasattr" => Some(Builtin.Hasattr)
+        "iter" => Some(Builtin.Iter)
+        "next" => Some(Builtin.Next)
+        "len" => Some(Builtin.Len)
+        "repr" => Some(Builtin.Repr)
+        "str" => Some(Builtin.Str)
+        "isinstance" => Some(Builtin.IsInstance)
+        "issubclass" => Some(Builtin.IsSubclass)
+        "print" => Some(Builtin.Print)
+        "range" => Some(Builtin.Range)
+        "enumerate" => Some(Builtin.Enumerate)
+        "zip" => Some(Builtin.Zip)
+        "map" => Some(Builtin.Map)
+        "filter" => Some(Builtin.Filter)
+        "int" => Some(Builtin.Int)
+        "float" => Some(Builtin.Float)
+        "bool" => Some(Builtin.Bool)
+        "list" => Some(Builtin.List)
+        "dict" => Some(Builtin.Dict)
+        "tuple" => Some(Builtin.Tuple)
+        "set" => Some(Builtin.Set)
+        "__build_class__" => Some(Builtin.BuildClass)
+        "exit" => Some(Builtin.Exit)
+        _ =>
+            match exception_from_name(name)
+                Some(kind) => Some(Builtin.Exception(kind))
+                None => None
+
+# The number of names in the builtin namespace, before the exception classes.
+pub const BUILTIN_COUNT: i64 = 28
+
+# Every non-exception builtin name, in the order `Builtin` lists them. Each
+# exception class is a builtin too, resolved through `exception_from_name`.
+pub const BUILTIN_NAMES: [BUILTIN_COUNT]StrView = [
+    "object", "type", "super", "getattr", "setattr", "hasattr", "iter", "next",
+    "len", "repr", "str", "isinstance", "issubclass", "print", "range",
+    "enumerate", "zip", "map", "filter", "int", "float", "bool", "list",
+    "dict", "tuple", "set", "__build_class__", "exit",
+]
+
+# The items of `value` as a vector, for list/tuple/set/dict.
+fn items_of<C: Caller>(
+    arena: @&IterArena, h: @&ValueHeap, caller: @&C, value: Value,
+) -> Result<Vec<Value>, PyError>
+    let handle: IterHandle = arena.iter_of(h, value)?
+    let items: Result<Vec<Value>, PyError> = collect(arena, handle, h, caller)
+    arena.release(handle)?
+    items
+
+# list(), list(iterable).
+pub fn builtin_list<C: Caller>(
+    arena: @&IterArena, h: @&ValueHeap, caller: @&C, args: @Vec<Value>,
+) -> Result<Value, PyError>
+    let count: i64 = args.len
+    if count > 1
+        return Err(too_many("list", 1, count))
+    if count == 0
+        return allocated(h.list(vec_new<Value>()))
+    let items: Vec<Value> = items_of(arena, h, caller, args.get(0))?
+    allocated(h.list(items))
+
+# tuple(), tuple(iterable).
+pub fn builtin_tuple<C: Caller>(
+    arena: @&IterArena, h: @&ValueHeap, caller: @&C, args: @Vec<Value>,
+) -> Result<Value, PyError>
+    let count: i64 = args.len
+    if count > 1
+        return Err(too_many("tuple", 1, count))
+    if count == 0
+        return allocated(h.tuple(vec_new<Value>()))
+    let items: Vec<Value> = items_of(arena, h, caller, args.get(0))?
+    allocated(h.tuple(items))
+
+# set(), set(iterable).
+pub fn builtin_set<C: Caller>(
+    arena: @&IterArena, h: @&ValueHeap, caller: @&C, args: @Vec<Value>,
+) -> Result<Value, PyError>
+    let count: i64 = args.len
+    if count > 1
+        return Err(too_many("set", 1, count))
+    if count == 0
+        return allocated(h.set(vec_new<Value>()))
+    let items: Vec<Value> = items_of(arena, h, caller, args.get(0))?
+    allocated(h.set(items))
+
+# dict(), dict(mapping) or dict(iterable of pairs). A later pair's value
+# replaces an earlier one's for an equal key.
+pub fn builtin_dict<C: Caller>(
+    arena: @&IterArena, h: @&ValueHeap, caller: @&C, args: @Vec<Value>,
+) -> Result<Value, PyError>
+    let count: i64 = args.len
+    if count > 1
+        return Err(too_many("dict", 1, count))
+    if count == 0
+        return allocated(h.dict(vec_new<DictEntry>()))
+    let source: Value = args.get(0)
+    match h.deref(source)
+        Some(object) =>
+            match *object
+                Dict(source_entries) =>
+                    var copied: Vec<DictEntry> = vec_new<DictEntry>()
+                    for i in 0..source_entries.len
+                        let copied_stored: bool = copied.push(source_entries.get(i))
+                    return allocated(h.dict(copied))
+                _ => pass
+        None => pass
+    let items: Vec<Value> = items_of(arena, h, caller, source)?
+    var entries: Vec<DictEntry> = vec_new<DictEntry>()
+    for i in 0..items.len
+        let entry: DictEntry = dict_pair(arena, h, caller, items.get(i), i)?
+        let stored: bool = entries.push(entry)
+    allocated(h.dict(entries))
+
+# The key and value of dict()'s update element `index`, with CPython's two
+# errors: an element that is not iterable, which CPython reports without
+# naming its type, and one not of length two.
+fn dict_pair<C: Caller>(
+    arena: @&IterArena, h: @&ValueHeap, caller: @&C, element: Value, index: i64,
+) -> Result<DictEntry, PyError>
+    if not is_iterable(h, element)?
+        return Err(type_error("object is not iterable"))
+    let parts: Vec<Value> = items_of(arena, h, caller, element)?
+    if parts.len != 2
+        var message: String = string_new()
+        format_into(@&message, "dictionary update sequence element #{index} ")
+        format_into(@&message, "has length {parts.len}; 2 is required")
+        return Err(value_error(message.as_view()))
+    Ok(DictEntry { key: parts.get(0), value: parts.get(1) })
+
+# The text between and after print's values: CPython's `sep` and `end`.
+pub struct PrintOptions
+    sep: StrView
+    end: StrView
+
+# print(*values, sep, end), through the caller's text sink.
+pub fn print_values<Out: TextOutput>(
+    out: @&Out,
+    h: @&ValueHeap,
+    args: @Vec<Value>,
+    options: PrintOptions
+) -> Result<(), PyError>
+    for i in 0..args.len
+        if i > 0
+            out.write(options.sep)?
+        let text: String = value_str(h, args.get(i))?
+        out.write(text.as_view())?
+    out.write(options.end)?
+    Ok(())
+
+# What `__build_class__` makes once the class body has run: its name, the
+# module it belongs to, its bases, and the namespace the body filled.
+pub struct ClassSpec
+    name: StrView
+    module: StrView
+    bases: [TypeId]
+    namespace: [NamedValue]
+
+# `__build_class__`'s work: the class `spec` names, added to `table`.
+pub fn builtin_build_class(table: @&TypeTable, spec: @ClassSpec) -> Result<TypeId, PyError>
+    table.build_class(spec.name, spec.module, spec.bases, spec.namespace)

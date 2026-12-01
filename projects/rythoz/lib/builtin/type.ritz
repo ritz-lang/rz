@@ -1,0 +1,260 @@
+# builtin/type.ritz - Python's instances and attribute lookup.
+#
+# The type table owns the class table (`builtin/classes.ritz`), every
+# instance and every attribute of one run. It answers `type`, `getattr`,
+# `setattr`, `hasattr`, `isinstance`, `super` and the body-complete step of
+# `__build_class__`, reading each class's stored MRO. Each class and instance
+# keeps its own chain of attributes (`builtin/attrs.ritz`). An instance handle
+# the table did not hand out is a bug in the VM, so it is a SystemError.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.value { ObjKind, ValueHeap }
+import lib.builtin.attrs { AttrId, AttrStore }
+import lib.builtin.classes { ClassTable, class_table_new, position }
+import lib.builtin.exceptions {
+    ExceptionKind, PyError, attribute_error, memory_error, system_error, type_error,
+}
+import lib.builtin.handle { InstanceId, PyObject, TypeId }
+import lib.builtin.object { allocated, no_attribute, value_type_name }
+
+# A name/value pair a class body produced.
+pub struct NamedValue
+    name: StrView
+    value: PyObject
+
+# The pair `name = value`, as a class body binds it.
+pub fn named(name: StrView, value: PyObject) -> NamedValue
+    NamedValue { name: name, value: value }
+
+# `super(type, obj)`: lookup continues after `start_after` in the MRO of
+# `receiver`, an instance or a class.
+pub struct SuperView
+    start_after: TypeId
+    receiver: PyObject
+
+# The view `super(start_after, receiver)` makes.
+pub fn super_of(start_after: TypeId, receiver: PyObject) -> SuperView
+    SuperView { start_after: start_after, receiver: receiver }
+
+# One instance: its class and the head of its own attribute chain.
+struct PyInstance
+    class: TypeId
+    attrs: Option<AttrId>
+
+# Owns every class, instance and attribute of one interpreter run.
+pub struct TypeTable
+    classes: ClassTable
+    instances: Vec<PyInstance>
+    attrs: AttrStore
+
+# A table with every builtin class and exception registered, or MemoryError.
+pub fn type_table_new() -> Result<TypeTable, PyError>
+    Ok(TypeTable {
+        classes: class_table_new()?,
+        instances: vec_new<PyInstance>(),
+        attrs: AttrStore.new(),
+    })
+
+impl TypeTable
+    # The class hierarchy: bases, MROs, subclass questions, the builtin
+    # classes by kind. Lent from the table.
+    pub fn classes(self: @TypeTable) -> @ClassTable
+        @self.classes
+
+    # The class of an object, `type(obj)`.
+    pub fn type_of(self: @TypeTable, obj: PyObject) -> Result<TypeId, PyError>
+        match obj
+            OfValue(value) =>
+                match value.as_obj_id()
+                    Some(id) => Ok(self.classes.kind_class(id.kind()))
+                    None => Ok(self.classes.kind_class(ObjKind.Int))     # a fixnum
+            OfType(_) => Ok(self.classes.type_class())
+            OfInstance(handle) =>
+                let instance: PyInstance = self.instance(handle)?
+                Ok(instance.class)
+
+    # `type(obj)` as an object.
+    pub fn type_object(self: @TypeTable, obj: PyObject) -> Result<PyObject, PyError>
+        Ok(PyObject.OfType(self.type_of(obj)?))
+
+    # `isinstance(obj, cls)`.
+    pub fn isinstance(self: @TypeTable, obj: PyObject, cls: TypeId) -> Result<bool, PyError>
+        self.classes.issubclass(self.type_of(obj)?, cls)
+
+    # `getattr(obj, name)`, with CPython's AttributeError text when absent.
+    pub fn getattr(
+        self: @TypeTable,
+        h: @&ValueHeap,
+        target: PyObject,
+        name: StrView
+    ) -> Result<PyObject, PyError>
+        if name.eq("__class__")
+            return self.type_object(target)
+        match target
+            OfValue(value) =>
+                Err(no_attribute(value_type_name(value), name))
+            OfType(id) =>
+                let class_name: StrView = self.classes.type_name(id)?
+                if name.eq("__name__") or name.eq("__qualname__")
+                    return Ok(PyObject.OfValue(allocated(h.string(class_name))?))
+                match self.class_attr(id, name)?
+                    Some(found) => Ok(found)
+                    None =>
+                        var message: String = string_new()
+                        format_into(@&message, "type object '{class_name}' ")
+                        format_into(@&message, "has no attribute '{name}'")
+                        Err(attribute_error(message.as_view()))
+            OfInstance(handle) =>
+                let instance: PyInstance = self.instance(handle)?
+                match self.attrs.find(instance.attrs, name)
+                    Some(own) => return Ok(own)
+                    None => pass
+                match self.class_attr(instance.class, name)?
+                    Some(inherited) => Ok(inherited)
+                    None => Err(no_attribute(self.classes.type_name(instance.class)?, name))
+
+    # `setattr(obj, name, value)`. A value and an instance of a builtin class
+    # have no `__dict__`; a builtin class is immutable.
+    pub fn setattr(
+        self: @&TypeTable,
+        target: PyObject,
+        name: StrView,
+        value: PyObject
+    ) -> Result<(), PyError>
+        match target
+            OfValue(found) =>
+                Err(no_dict(value_type_name(found), name))
+            OfInstance(handle) =>
+                let instance: PyInstance = self.instance(handle)?
+                if self.classes.is_builtin_type(instance.class)?
+                    return Err(no_dict(self.classes.type_name(instance.class)?, name))
+                let head: AttrId = self.attrs.bind(instance.attrs, name, value)?
+                self.instances[handle.index].attrs = Some(head)
+                Ok(())
+            OfType(id) =>
+                if self.classes.is_builtin_type(id)?
+                    var message: String = string_new()
+                    format_into(@&message, "cannot set '{name}' attribute of immutable ")
+                    format_into(@&message, "type '{self.classes.type_name(id)?}'")
+                    return Err(type_error(message.as_view()))
+                let head: AttrId = self.attrs.bind(self.classes.attrs_of(id)?, name, value)?
+                self.classes.set_attrs(id, head)
+
+    # `hasattr(obj, name)`: False when getattr raises AttributeError (or a
+    # subclass of it); any other error propagates, as in CPython.
+    pub fn hasattr(
+        self: @TypeTable,
+        h: @&ValueHeap,
+        target: PyObject,
+        name: StrView
+    ) -> Result<bool, PyError>
+        match self.getattr(h, target, name)
+            Ok(_) => Ok(true)
+            Err(error) =>
+                let missing: TypeId = self.classes.exception_class(ExceptionKind.AttributeError)
+                if self.classes.error_matches(@error, missing)?
+                    return Ok(false)
+                Err(error)
+
+    # A new instance of `class`, with no attributes of its own.
+    pub fn new_instance(self: @&TypeTable, class: TypeId) -> Result<InstanceId, PyError>
+        self.classes.type_name(class)?                  # SystemError for a stale class
+        let id: InstanceId = InstanceId { index: self.instances.len }
+        if not self.instances.push(PyInstance { class: class, attrs: None })
+            return Err(memory_error())
+        Ok(id)
+
+    # `object()`: a new instance of `object`.
+    pub fn object_new(self: @&TypeTable) -> Result<InstanceId, PyError>
+        self.new_instance(self.classes.object_class())
+
+    # The body-complete step of `__build_class__`: class `name` of `module`,
+    # deriving from `bases` (`object` when empty), with the namespace its body
+    # filled. TypeError for a repeated base or a hierarchy C3 cannot order;
+    # then nothing is stored.
+    pub fn build_class(
+        self: @&TypeTable,
+        name: StrView,
+        module: StrView,
+        bases: [TypeId],
+        namespace: [NamedValue]
+    ) -> Result<TypeId, PyError>
+        let mark: i64 = self.attrs.len()
+        var head: Option<AttrId> = None
+        for item in namespace
+            match self.attrs.bind(head, item.name, item.value)
+                Ok(at) => head = Some(at)
+                Err(error) =>
+                    self.attrs.truncate(mark)
+                    return Err(error)
+        match self.classes.add(name, module, bases, head)
+            Ok(id) => Ok(id)
+            Err(error) =>
+                self.attrs.truncate(mark)
+                Err(error)
+
+    # The attribute `name` the first class after `view.start_after` in the
+    # receiver's MRO defines, or CPython's AttributeError.
+    pub fn super_getattr(
+        self: @TypeTable,
+        view: @SuperView,
+        name: StrView
+    ) -> Result<PyObject, PyError>
+        let receiver_class: TypeId = match view.receiver
+            OfType(id) => id
+            OfInstance | OfValue => self.type_of(view.receiver)?
+        let line: Span<TypeId> = self.classes.mro(receiver_class)?
+        let start: i64 = match position(line, view.start_after)
+            Some(at) => at
+            None => return Err(self.super_mismatch(view, receiver_class)?)
+        for i in start + 1..line.len
+            match self.attrs.find(self.classes.attrs_of(line[i])?, name)
+                Some(found) => return Ok(found)
+                None => pass
+        var message: String = string_new()
+        format_into(@&message, "'super' object has no attribute '{name}'")
+        Err(attribute_error(message.as_view()))
+
+    # One instance, or SystemError for a handle the table never made.
+    fn instance(self: @TypeTable, id: InstanceId) -> Result<PyInstance, PyError>
+        if id.index < 0 or id.index >= self.instances.len
+            return Err(system_error("invalid instance handle"))
+        Ok(self.instances[id.index])
+
+    # A class attribute, searched along the class's MRO.
+    fn class_attr(self: @TypeTable, id: TypeId, name: StrView) -> Result<Option<PyObject>, PyError>
+        for cls in self.classes.mro(id)?
+            match self.attrs.find(self.classes.attrs_of(cls)?, name)
+                Some(found) => return Ok(Some(found))
+                None => pass
+        Ok(None)
+
+    # CPython's TypeError when `view.start_after` is not in the receiver's MRO.
+    fn super_mismatch(
+        self: @TypeTable,
+        view: @SuperView,
+        receiver_class: TypeId
+    ) -> Result<PyError, PyError>
+        let wanted: StrView = self.classes.type_name(view.start_after)?
+        let got: StrView = self.classes.type_name(receiver_class)?
+        let what: StrView = match view.receiver
+            OfType(_) => "type"
+            OfInstance | OfValue => "instance of"
+        var message: String = string_new()
+        format_into(@&message, "super(type, obj): obj ({what} {got}) is not an instance ")
+        format_into(@&message, "or subtype of type ({wanted}).")
+        Ok(type_error(message.as_view()))
+
+# CPython's AttributeError for setting an attribute on an object without a
+# `__dict__`.
+fn no_dict(type_name: StrView, name: StrView) -> PyError
+    var message: String = string_new()
+    format_into(@&message, "'{type_name}' object has no attribute '{name}' ")
+    format_into(@&message, "and no __dict__ for setting new attributes")
+    attribute_error(message.as_view())
