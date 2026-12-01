@@ -24,7 +24,7 @@ import drivers.ahci.ahci { ahci_enable_msi, ahci_msi_read_check, ahci_irq_count,
 import drivers.nvme.nvme { nvme_enable_msix, nvme_msix_read_check, nvme_irq_count, nvme_irq_wait_count, nvme_irq_missed_count, nvme_irq_halt_count, nvme_irq_idle_probe }
 import io { enable_interrupts, disable_interrupts, halt_loop, rdtsc }
 import tty.console { tty_console_input, tty_console_get_flags, tty_console_set_flags, tty_console_ldisc }
-import arch.x86_64.tsc { delay_us, deadline_after_us, deadline_passed, tsc_hz }
+import arch.x86_64.tsc { delay_us, deadline_after_us, deadline_passed, tsc_hz, time_ns }
 import drivers.rtc { realtime_ns_now, set_realtime }
 import arch.x86_64.random { random_self_test }
 import arch.x86_64.apcall { ap_run_nvme_probe }
@@ -32,9 +32,14 @@ import drivers.virtio.blk { VirtioBlkDevice, virtio_blk_get_device, virtio_blk_t
 import net.ring { RxWait, SeatOpen, ring_seat_open, ring_driver_gone, take_rx, ring_seat_object, ring_driver_registered, ring_rx_rejects, ring_tx_full_yields, ring_endpoint_fails }
 import driver_abi.spsc { FrameBytes }
 import net.stack { net_ring_select, net_send, net_is_ready, net_stack_init, net_poll, net_wait_rx, net_configure_dhcp, net_is_configured, net_device_type, net_on_ring }
+import net.stack { net_link_up }
 import net.ip { ip_get_gateway, ip_get_our_addr, ip_print_config }
 import net.latency { LatencyMark, NET_LATENCY_WINDOW_US, latency_open, latency_close }
 import net.icmp { icmp_ping, icmp_distinct_reply_count, icmp_echo_request_count, icmp_echo_reply_sent_count, icmp_set_echo_log }
+import net.dhcp { dhcp_awaiting_offer, dhcp_retransmit_discover }
+import net.dhcp_window { DHCP_LINK_POLL_US, DHCP_LINK_WAIT_US, DHCP_PING_AFTER_US }
+import net.dhcp_window { DHCP_PING_RETRY_US, DHCP_WINDOW_US, link_wait_over }
+import net.dhcp_window { retry_at_us, retry_due, window_over }
 import net.arp { arp_cache_lookup, arp_send_request }
 import drivers.netdev { NETDEV_TYPE_ENA }
 import loader.elf { test_elf_loader }
@@ -2292,10 +2297,87 @@ fn burst_poll(ring: bool)
 # meet a quiet RX path, and a peer that answers ends the wait immediately.
 const NET_PEER_PING_WINDOW_US: u64 = 240000000   # 240 seconds
 
-# The DHCP window: 2 s, as its old 1000 polls 2 ms apart took. The gateway
-# ping goes out once configured, but not before 200 ms in (the old 100th poll).
-const NET_DHCP_WINDOW_US: u64 = 2000000
-const NET_DHCP_PING_AFTER_US: u64 = 200000
+const NS_PER_US: u64 = 1000
+
+# Microseconds since `start_ns`, from the TSC's nanosecond counter.
+fn us_since(start_ns: u64) -> u64
+    (time_ns() - start_ns) / NS_PER_US
+
+# Wait (bounded) for the ring NIC's published link before any DHCP: the
+# driver publishes its link before the PHY is linked, and the I218-V
+# autonegotiates in 2-5 s, so a DISCOVER at t=0 is gone before it.
+fn wait_for_link()
+    if not net_on_ring()
+        return
+    let start_ns: u64 = time_ns()
+    while not link_wait_over(us_since(start_ns), net_link_up())
+        match net_wait_rx(deadline_after_us(DHCP_LINK_POLL_US))
+            RxWait.NoDriver => break
+            _ => pass
+    if not net_link_up()
+        klog("  Link still down after ")
+        klog_dec(DHCP_LINK_WAIT_US as i64)
+        klog(" us; trying DHCP anyway\n")
+
+# Poll for the DHCP window: retransmit DISCOVER with backoff while selecting
+# a server, then ping the gateway once the lease is bound. A boot whose link
+# was up at once ends it as soon as both are done, so the wider bound costs
+# a healthy boot nothing.
+fn run_dhcp_window()
+    let start_ns: u64 = time_ns()
+    let window_end: u64 = deadline_after_us(DHCP_WINDOW_US)
+    let ping_after: u64 = deadline_after_us(DHCP_PING_AFTER_US)
+    var ping_sent: u8 = 0
+    var arp_pending: u8 = 0
+    var retries: i64 = 0
+    var retry_armed: bool = true
+    while not window_over(us_since(start_ns), net_is_configured(), ping_sent == 1)
+        # Retransmit DISCOVER with backoff while still selecting a server:
+        # one sent before the link was up must not cost the boot its lease.
+        if retry_armed and retry_due(retries, us_since(start_ns))
+            dhcp_retransmit_discover()
+            retries = retries + 1
+
+        net_poll()
+        # An OFFER started the REQUEST; no more DISCOVERs after it.
+        if not dhcp_awaiting_offer()
+            retry_armed = false
+
+        # The sooner of the window's end, the deferred gateway ping and the
+        # next retransmission: a quiet link still reaches all three.
+        var wait_until: u64 = window_end
+        if ping_sent == 0
+            if not deadline_passed(ping_after)
+                if ping_after < wait_until
+                    wait_until = ping_after
+            else if net_is_configured() and arp_pending == 1
+                let ping_retry: u64 = deadline_after_us(DHCP_PING_RETRY_US)
+                if ping_retry < wait_until
+                    wait_until = ping_retry
+        if retry_armed
+            let now_us: u64 = us_since(start_ns)
+            let next_retry_us: u64 = retry_at_us(retries)
+            if now_us < next_retry_us
+                let retry_at: u64 = deadline_after_us(next_retry_us - now_us)
+                if retry_at < wait_until
+                    wait_until = retry_at
+        match net_wait_rx(wait_until)
+            RxWait.NoDriver => break
+            _ => pass
+
+        # Once configured, ping the gateway; a lease the gateway answers for
+        # is the self-test's proof and ends the window.
+        if net_is_configured() and ping_sent == 0 and deadline_passed(ping_after)
+            if arp_pending == 0
+                klog("\n  Got IP! Pinging gateway...\n")
+            let gateway: *u8 = ip_get_gateway()
+            let ping_result: i32 = icmp_ping(gateway)
+            if ping_result < 0
+                # ARP lookup needed, wait for ARP reply
+                arp_pending = 1
+            else
+                ping_sent = 1
+                klog("  ICMP echo request sent!\n")
 
 # Only called when the boot option asked for it (AGAST #4335): this probes
 # every NIC driver, so on hardware whose driver is broken it can panic.
@@ -2306,45 +2388,16 @@ fn network_dhcp_ping(run_net_responder: bool)
     if net_result == 0
         klog("  Network stack ready!\n")
 
-        # Start DHCP configuration
-        klog("  Starting DHCP...\n")
-        net_configure_dhcp()
-
-        # Poll for packets for the DHCP window. Interrupts are on for this
-        # window only (the kernel otherwise boots with IF=0), so the NIC's
-        # MSI-X interrupts are delivered and counted (#1852). Between polls
-        # the CPU sleeps on the NIC's RX vector (#3631); a NIC that can't
-        # (ENA, no MSI-X) waits 2 ms instead, as every NIC used to. The
-        # window is timed, so frames that end a wait early don't shorten it.
+        # Interrupts are on for the self-test window only (the kernel
+        # otherwise boots with IF=0), so the NIC's MSI-X interrupts are
+        # delivered and counted. Each wait sleeps on the NIC's RX vector
+        # where it can, else for a fixed 2 ms.
         klog("  Polling for network packets...\n")
         enable_interrupts()
-        let window_end: u64 = deadline_after_us(NET_DHCP_WINDOW_US)
-        let ping_after: u64 = deadline_after_us(NET_DHCP_PING_AFTER_US)
-        var ping_sent: u8 = 0
-        var arp_pending: u8 = 0
-        while not deadline_passed(window_end)
-            net_poll()
-            # The sooner of the window's end and the deferred ping, until
-            # that ping is due: a quiet ring link still reaches both.
-            var wait_until: u64 = window_end
-            if ping_sent == 0 and ping_after < window_end and not deadline_passed(ping_after)
-                wait_until = ping_after
-            match net_wait_rx(wait_until)
-                RxWait.NoDriver => break
-                _ => pass
-
-            # If we got configured, try a ping
-            if net_is_configured() and ping_sent == 0 and deadline_passed(ping_after)
-                if arp_pending == 0
-                    klog("\n  Got IP! Pinging gateway...\n")
-                let gateway: *u8 = ip_get_gateway()
-                let ping_result: i32 = icmp_ping(gateway)
-                if ping_result < 0
-                    # ARP lookup needed, wait for ARP reply
-                    arp_pending = 1
-                else
-                    ping_sent = 1
-                    klog("  ICMP echo request sent!\n")
+        wait_for_link()
+        klog("  Starting DHCP...\n")
+        net_configure_dhcp()
+        run_dhcp_window()
         disable_interrupts()
 
         if net_on_ring()
