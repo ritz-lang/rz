@@ -79,6 +79,17 @@ pub const TLS_STATE_ERROR: i32 = -1
 # tls_client_read: the server's close_notify arrived. A clean end of stream.
 pub const TLS_READ_CLOSED: i64 = -2
 
+# Why server certificate verification failed. Meaningful once
+# tls_client_error is TLS_ERR_CERTIFICATE_INVALID: it says which check
+# refused the chain, so a caller can report expired, mismatched or untrusted
+# as the distinct failures they are.
+pub enum TlsVerifyFailure
+    NoFailure
+    UnknownIssuer
+    HostnameMismatch
+    Expired
+    CertificateInvalid
+
 # Maximum sizes
 const MAX_RECORD_SIZE: i64 = 16384          # TLSPlaintext.fragment, 2^14
 const MAX_CIPHERTEXT_SIZE: i64 = 16640      # TLSCiphertext.fragment, 2^14 + 256
@@ -109,6 +120,10 @@ pub struct TlsConfig
 
     # Unix time to validate certificates at; 0 means the system clock.
     verify_time: i64
+
+    # 1 skips certificate and hostname verification. Only for tests: it
+    # admits any server that proves possession of its leaf key.
+    insecure_skip_verify: i32
 
     # Preferred cipher suites (in order of preference)
     cipher_suites: [4]u16
@@ -166,6 +181,13 @@ pub fn tls_config_set_ca_store(cfg: *TlsConfig, store: *CaStore) -> i32
 pub fn tls_config_set_verify_time(cfg: *TlsConfig, unix_time: i64)
     cfg.verify_time = unix_time
 
+# Skip certificate and hostname verification. Named for what it costs: the
+# server is authenticated only by its leaf key, not by any anchor or name.
+# Only a test should call this; a client that trusts every server is no
+# client at all.
+pub fn tls_config_set_insecure_skip_verify(cfg: *TlsConfig)
+    cfg.insecure_skip_verify = 1
+
 # ============================================================================
 # TLS Client State
 # ============================================================================
@@ -174,6 +196,7 @@ pub struct TlsClient
     # Connection state
     state: i32
     last_error: i32
+    verify_failure: TlsVerifyFailure
 
     # Configuration
     config: TlsConfig
@@ -249,6 +272,7 @@ pub fn tls_client_init(client: *TlsClient, config: *TlsConfig) -> i32
 
     # Copy config
     mem_copy(@client.config as *u8, config as *u8, sizeof(TlsConfig))
+    client.verify_failure = TlsVerifyFailure.NoFailure
 
     # Initialize transcript
     transcript_init(@client.transcript)
@@ -739,24 +763,32 @@ fn client_verify_time(cfg: *TlsConfig) -> i64
 # Returns 0 if trusted, -1 otherwise.
 fn verify_server_certificate(client: *TlsClient, leaf: *X509Certificate) -> i32
     let cfg: *TlsConfig = @client.config
+    if cfg.insecure_skip_verify != 0
+        return 0
     if cfg.hostname_len <= 0
+        client.verify_failure = TlsVerifyFailure.HostnameMismatch
         return -1
 
     # Pinned leaf: exact bytes, then hostname.
     if cfg.pinned_cert_len > 0
         if client.server_certs.cert_lens[0] != cfg.pinned_cert_len
+            client.verify_failure = TlsVerifyFailure.CertificateInvalid
             return -1
         if mem_eq(client.server_certs.cert_data[0], @cfg.pinned_cert[0], cfg.pinned_cert_len as u64) != 1
+            client.verify_failure = TlsVerifyFailure.CertificateInvalid
             return -1
         if x509_verify_hostname(leaf, @cfg.hostname[0], cfg.hostname_len) != 1
+            client.verify_failure = TlsVerifyFailure.HostnameMismatch
             return -1
         return 0
 
     # CA store: the chain the server sent, leaf first, up to an anchor.
     if cfg.ca_store == null
+        client.verify_failure = TlsVerifyFailure.UnknownIssuer
         return -1  # no trust anchor at all
     let now: i64 = client_verify_time(cfg)
     if now <= 0
+        client.verify_failure = TlsVerifyFailure.CertificateInvalid
         return -1
 
     var certs: [10]X509Certificate
@@ -784,8 +816,24 @@ fn verify_server_certificate(client: *TlsClient, leaf: *X509Certificate) -> i32
                 root_len = (i + 1) as i32
             None => break
 
+    # Name the failing check: the checks below are the same ones
+    # x509_verify_server_cert runs, ordered so the caller learns which.
+    if x509_verify_chain(@chain[0], n, @roots[0], root_len) != 1
+        client.verify_failure = TlsVerifyFailure.UnknownIssuer
+        return -1
+    for check in 0..n
+        if x509_is_valid_time(chain[check], now) != 1
+            client.verify_failure = TlsVerifyFailure.Expired
+            return -1
+    if x509_verify_hostname(leaf, @cfg.hostname[0], cfg.hostname_len) != 1
+        client.verify_failure = TlsVerifyFailure.HostnameMismatch
+        return -1
+    if x509_leaf_ok_for_tls_server(leaf) != 1
+        client.verify_failure = TlsVerifyFailure.CertificateInvalid
+        return -1
     if x509_verify_server_cert(@chain[0], n, @cfg.hostname[0], cfg.hostname_len, now,
             @roots[0], root_len) != 1
+        client.verify_failure = TlsVerifyFailure.CertificateInvalid
         return -1
     return 0
 
@@ -1313,6 +1361,11 @@ pub fn tls_client_error(client: *TlsClient) -> i32
 # behind TLS_ERR_PEER_ALERT. 0 (close_notify) if none was received.
 pub fn tls_client_peer_alert(client: *TlsClient) -> i32
     return client.peer_alert
+
+# Which certificate check refused the server, once the handshake has failed
+# with TLS_ERR_CERTIFICATE_INVALID.
+pub fn tls_client_verify_failure(client: *TlsClient) -> TlsVerifyFailure
+    return client.verify_failure
 
 # Check if handshake is complete
 pub fn tls_client_is_connected(client: *TlsClient) -> i32
