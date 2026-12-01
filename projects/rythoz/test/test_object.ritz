@@ -1,0 +1,178 @@
+# rythoz: the operations every value shares.
+#
+# repr of containers that hold themselves, hash, id, len of a stale handle and
+# the mapping of `lib.value` failures to Python exceptions. Every expected
+# text was printed by CPython.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import lib.value { DictEntry, ObjKind, Value, ValueError, ValueHeap, obj_id }
+import lib.builtin.exceptions { ExceptionKind, PyError }
+import lib.builtin.object {
+    MAX_REPR_DEPTH, not_callable, py_error, value_hash, value_id, value_len, value_repr,
+}
+
+import test.support.builtin_values { heap_value, render }
+
+# The error `result` failed with.
+[[test_helper]]
+fn failure<T>(result: Result<T, PyError>) -> PyError
+    match result
+        Ok(_) =>
+            assert false, "the call fails"
+            PyError.new(ExceptionKind.Exception, "")
+        Err(e) => e
+
+# id(value).
+[[test_helper]]
+fn id_of(value: Value) -> i64
+    match value_id(value)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "the value has an id"
+            0
+
+# The slot the heap's next object takes: the one after the newest. The heap
+# has no `append`, so a container that holds itself is built holding the
+# handle of the slot it is about to take.
+fn next_slot(h: @&ValueHeap) -> u32
+    let newest: Value = heap_value(h.nothing())
+    (id_of(newest) + 1) as u32
+
+fn one_item(item: Value) -> Vec<Value>
+    var items: Vec<Value> = vec_new<Value>()
+    let stored: bool = items.push(item)
+    items
+
+# `l = []; l.append(l)`.
+[[test_helper]]
+fn self_holding_list(h: @&ValueHeap) -> Value
+    let itself: Value = Value.handle(obj_id(next_slot(h), ObjKind.List))
+    let made: Value = heap_value(h.list(one_item(itself)))
+    assert id_of(made) == id_of(itself), "the list took the slot it holds"
+    made
+
+# A list of lists `depth` deep around an empty one.
+fn nested_lists(h: @&ValueHeap, depth: i64) -> Value
+    var inner: Value = heap_value(h.list(vec_new<Value>()))
+    for level in 0..depth
+        inner = heap_value(h.list(one_item(inner)))
+    inner
+
+[[test]]
+fn test_repr_of_a_list_holding_itself_is_elided() -> i32
+    var store: ValueHeap = ValueHeap.new()
+    let list: Value = self_holding_list(@&store)
+    assert render(@store, list).eq("[[...]]"), "CPython's repr of l after l.append(l)"
+    0
+
+[[test]]
+fn test_repr_of_a_dict_holding_itself_is_elided() -> i32
+    var store: ValueHeap = ValueHeap.new()
+    let key: Value = heap_value(store.int(1))
+    let itself: Value = Value.handle(obj_id(next_slot(@&store), ObjKind.Dict))
+    var entries: Vec<DictEntry> = vec_new<DictEntry>()
+    let stored: bool = entries.push(DictEntry { key: key, value: itself })
+    let mapping: Value = heap_value(store.dict(entries))
+    assert id_of(mapping) == id_of(itself), "the dict took the slot it holds"
+    assert render(@store, mapping).eq("{1: {...}}"), "CPython's repr of d after d[1] = d"
+    0
+
+[[test]]
+fn test_repr_of_a_cycle_through_a_tuple_elides_where_it_closes() -> i32
+    var store: ValueHeap = ValueHeap.new()
+    let tuple_slot: u32 = next_slot(@&store)
+    let list_ahead: Value = Value.handle(obj_id(tuple_slot + 1, ObjKind.List))
+    let tuple: Value = heap_value(store.tuple(one_item(list_ahead)))
+    let list: Value = heap_value(store.list(one_item(tuple)))
+    assert id_of(list) == id_of(list_ahead), "the list took the slot the tuple holds"
+    assert render(@store, tuple).eq("([(...)],)"), "CPython's repr of t = (l,) after l.append(t)"
+    assert render(@store, list).eq("[([...],)]"), "and of l"
+    0
+
+[[test]]
+fn test_repr_of_one_list_twice_is_not_a_cycle() -> i32
+    var store: ValueHeap = ValueHeap.new()
+    let inner: Value = heap_value(store.list(one_item(heap_value(store.int(1)))))
+    var items: Vec<Value> = one_item(inner)
+    let again: bool = items.push(inner)
+    let outer: Value = heap_value(store.list(items))
+    assert render(@store, outer).eq("[[1], [1]]"), "a sibling is not inside itself"
+    0
+
+[[test]]
+fn test_repr_deeper_than_the_limit_is_a_recursion_error() -> i32
+    var store: ValueHeap = ValueHeap.new()
+    let deepest: Value = nested_lists(@&store, MAX_REPR_DEPTH - 1)
+    let text: String = render(@store, deepest)
+    assert text.len() == 2 * MAX_REPR_DEPTH, "the limit itself renders"
+    let too_deep: Value = heap_value(store.list(one_item(deepest)))
+    let refused: PyError = failure(value_repr(@store, too_deep))
+    assert refused.is_kind(ExceptionKind.RecursionError), "one level more is refused"
+    let want: StrView = "maximum recursion depth exceeded while getting the repr of an object"
+    assert refused.text().eq(want), "the RecursionError text"
+    0
+
+[[test]]
+fn test_a_stale_handle_is_a_system_error() -> i32
+    var store: ValueHeap = ValueHeap.new()
+    let list: Value = heap_value(store.list(vec_new<Value>()))
+    assert store.free(list), "the list is freed"
+    assert failure(value_repr(@store, list)).is_kind(ExceptionKind.SystemError), "repr"
+    assert failure(value_len(@store, list)).is_kind(ExceptionKind.SystemError), "len"
+    0
+
+[[test]]
+fn test_value_hash_is_cpythons_and_refuses_containers() -> i32
+    var store: ValueHeap = ValueHeap.new()
+    let five: Value = heap_value(store.int(5))
+    match value_hash(@store, five)
+        Ok(n) =>
+            assert n == 5, "hash(5)"
+        Err(_) =>
+            assert false, "an int hashes"
+    let list: Value = heap_value(store.list(vec_new<Value>()))
+    let refused: PyError = failure(value_hash(@store, list))
+    assert refused.is_kind(ExceptionKind.TypeError), "a list is unhashable"
+    assert refused.text().eq("unhashable type: 'list'"), "the TypeError text"
+    0
+
+[[test]]
+fn test_value_id_is_stable_and_distinct() -> i32
+    var store: ValueHeap = ValueHeap.new()
+    let first: Value = heap_value(store.list(vec_new<Value>()))
+    let second: Value = heap_value(store.list(vec_new<Value>()))
+    assert id_of(first) == id_of(first), "one value keeps one id"
+    assert id_of(first) != id_of(second), "two lists, two ids"
+    assert id_of(heap_value(store.int(7))) == 7, "a fixnum is its own id"
+    0
+
+[[test]]
+fn test_not_callable_names_the_type() -> i32
+    let refused: PyError = not_callable("int")
+    assert refused.is_kind(ExceptionKind.TypeError), "a TypeError"
+    assert refused.text().eq("'int' object is not callable"), "CPython's text for 1()"
+    0
+
+[[test]]
+fn test_py_error_maps_each_value_failure() -> i32
+    var store: ValueHeap = ValueHeap.new()
+    let mapping: Value = heap_value(store.dict(vec_new<DictEntry>()))
+    let unhashable: PyError = py_error(ValueError.Unhashable, mapping)
+    assert unhashable.text().eq("unhashable type: 'dict'"), "names the subject's type"
+    let overflow: PyError = py_error(ValueError.Overflow, mapping)
+    assert overflow.is_kind(ExceptionKind.OverflowError), "Overflow"
+    assert overflow.text().eq("int too large to convert to float"), "float(10**400)'s text"
+    let zero: PyError = py_error(ValueError.DivideByZero, mapping)
+    assert zero.is_kind(ExceptionKind.ZeroDivisionError), "DivideByZero"
+    assert zero.text().eq("division by zero"), "1 // 0's text"
+    let memory: PyError = py_error(ValueError.OutOfMemory, mapping)
+    assert memory.is_kind(ExceptionKind.MemoryError), "OutOfMemory"
+    let stale: PyError = py_error(ValueError.TypeError, mapping)
+    assert stale.is_kind(ExceptionKind.SystemError), "a one-operand TypeError is a stale handle"
+    let scalar: PyError = py_error(ValueError.NotScalar, mapping)
+    assert scalar.is_kind(ExceptionKind.SystemError), "a container rendered as a scalar"
+    0

@@ -1,0 +1,581 @@
+# rythoz: iteration - `iter`, `next`, `range`, `enumerate`, `zip`, `map`,
+# `filter` and `iter(callable, sentinel)` over the iterator arena.
+#
+# Every expected item list and error text here was printed by CPython. The
+# function calls go through the fake `Arithmetic` caller.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.value { DictEntry, Value, ValueHeap }
+import lib.builtin.exceptions { ExceptionKind, PyError }
+import lib.builtin.iter {
+    IterArena, IterHandle, IterState, LengthRule, Members, Predicate, collect, is_iterable,
+    iter_next, next_or,
+}
+
+import test.support.builtin_values { heap_string, heap_value, render }
+import test.support.callers { Arithmetic }
+
+const I64_MAX: i64 = 9223372036854775807
+const I64_MIN: i64 = 0 - 9223372036854775807 - 1
+
+# --------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------
+
+[[test_helper]]
+fn must_handle(result: Result<IterHandle, PyError>) -> IterHandle
+    match result
+        Ok(handle) => handle
+        Err(_) =>
+            assert false, "the iterator is built"
+            IterHandle { index: 0, generation: 0 }
+
+[[test_helper]]
+fn must_fail<T>(result: Result<T, PyError>) -> PyError
+    match result
+        Ok(_) =>
+            assert false, "the call fails"
+            PyError.new(ExceptionKind.TypeError, "")
+        Err(reason) => reason
+
+# Every item `handle` produces, rendered as "a, b, c".
+[[test_helper]]
+fn drained(
+    arena: @&IterArena, h: @&ValueHeap, caller: @&Arithmetic, handle: IterHandle,
+) -> String
+    let items: Vec<Value> = match collect(arena, handle, h, caller)
+        Ok(found) => found
+        Err(reason) =>
+            print("iteration failed: {reason.text()}\n")
+            assert false, "the iterator runs to its end"
+            vec_new<Value>()
+    var out: String = string_new()
+    for i in 0..items.len
+        if i > 0
+            out.push_str(", ")
+        let item: String = render(h, items.get(i))
+        out.push_str(item.as_view())
+    out
+
+# The error the next step of `handle` raises.
+[[test_helper]]
+fn step_error(
+    arena: @&IterArena, h: @&ValueHeap, caller: @&Arithmetic, handle: IterHandle,
+) -> PyError
+    must_fail(iter_next(arena, handle, h, caller))
+
+# A list of the small ints `numbers`.
+[[test_helper]]
+fn int_list(h: @&ValueHeap, numbers: [i64]) -> Value
+    var items: Vec<Value> = vec_new<Value>()
+    for n in numbers
+        items.push(heap_value(h.int(n)))
+    heap_value(h.list(items))
+
+# A run of handles, for zip and map.
+fn handles(first: IterHandle, second: IterHandle) -> Vec<IterHandle>
+    var out: Vec<IterHandle> = vec_new<IterHandle>()
+    out.push(first)
+    out.push(second)
+    out
+
+# --------------------------------------------------------------------------
+# range
+# --------------------------------------------------------------------------
+
+[[test]]
+fn test_range_matches_cpython_in_both_directions() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    var arena: IterArena = IterArena.new()
+    var caller: Arithmetic = Arithmetic.new()
+    let up: IterHandle = must_handle(arena.range(0, 3, 1))
+    assert drained(@&arena, @&h, @&caller, up).eq("0, 1, 2"), "range(3)"
+    let down: IterHandle = must_handle(arena.range(10, 0, 0 - 3))
+    assert drained(@&arena, @&h, @&caller, down).eq("10, 7, 4, 1"), "range(10, 0, -3)"
+    let odd: IterHandle = must_handle(arena.range(0 - 3, 3, 2))
+    assert drained(@&arena, @&h, @&caller, odd).eq("-3, -1, 1"), "range(-3, 3, 2)"
+    let backwards: IterHandle = must_handle(arena.range(5, 1, 1))
+    assert drained(@&arena, @&h, @&caller, backwards).eq(""), "range(5, 1) is empty"
+    let wrong_way: IterHandle = must_handle(arena.range(1, 5, 0 - 1))
+    assert drained(@&arena, @&h, @&caller, wrong_way).eq(""), "range(1, 5, -1) is empty"
+    0
+
+[[test]]
+fn test_range_ends_where_the_next_step_would_overflow() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    var arena: IterArena = IterArena.new()
+    var caller: Arithmetic = Arithmetic.new()
+    let top: IterHandle = must_handle(arena.range(I64_MAX - 1, I64_MAX, 5))
+    assert drained(@&arena, @&h, @&caller, top).eq("9223372036854775806"), "one item"
+    let bottom: IterHandle = must_handle(arena.range(I64_MIN + 1, I64_MIN, 0 - 5))
+    assert drained(@&arena, @&h, @&caller, bottom).eq("-9223372036854775807"), "one item"
+    0
+
+[[test]]
+fn test_range_refuses_a_zero_step() -> i32
+    var arena: IterArena = IterArena.new()
+    let zero: PyError = must_fail(arena.range(0, 3, 0))
+    assert zero.is_kind(ExceptionKind.ValueError), "a ValueError"
+    assert zero.text().eq("range() arg 3 must not be zero"), "CPython's text"
+    0
+
+# --------------------------------------------------------------------------
+# iter over containers
+# --------------------------------------------------------------------------
+
+[[test]]
+fn test_iter_of_walks_every_container_kind() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    var arena: IterArena = IterArena.new()
+    var caller: Arithmetic = Arithmetic.new()
+    let numbers: [3]i64 = [1, 2, 3]
+    let list_value: Value = int_list(@&h, @numbers)
+    let list: IterHandle = must_handle(arena.iter_of(@h, list_value))
+    assert drained(@&arena, @&h, @&caller, list).eq("1, 2, 3"), "a list"
+    var tuple_items: Vec<Value> = vec_new<Value>()
+    tuple_items.push(heap_string(@&h, "a"))
+    let tuple: Value = heap_value(h.tuple(tuple_items))
+    let tupled: IterHandle = must_handle(arena.iter_of(@h, tuple))
+    assert drained(@&arena, @&h, @&caller, tupled).eq("'a'"), "a tuple"
+    let text_value: Value = heap_string(@&h, "hé!")
+    let text: IterHandle = must_handle(arena.iter_of(@h, text_value))
+    assert drained(@&arena, @&h, @&caller, text).eq("'h', 'é', '!'"), "str by code point"
+    var data: Vec<u8> = vec_new<u8>()
+    data.push(104)
+    data.push(255)
+    let bytes_value: Value = heap_value(h.bytes(data))
+    let bytes: IterHandle = must_handle(arena.iter_of(@h, bytes_value))
+    assert drained(@&arena, @&h, @&caller, bytes).eq("104, 255"), "bytes as ints"
+    let twos: [3]i64 = [2, 1, 2]
+    var set_items: Vec<Value> = vec_new<Value>()
+    for n in twos
+        set_items.push(heap_value(h.int(n)))
+    let set_value: Value = heap_value(h.set(set_items))
+    let set: IterHandle = must_handle(arena.iter_of(@h, set_value))
+    assert drained(@&arena, @&h, @&caller, set).eq("2, 1"), "a set's distinct items"
+    var entries: Vec<DictEntry> = vec_new<DictEntry>()
+    entries.push(DictEntry { key: heap_string(@&h, "k"), value: heap_value(h.int(1)) })
+    let dict_value: Value = heap_value(h.dict(entries))
+    let dict: IterHandle = must_handle(arena.iter_of(@h, dict_value))
+    assert drained(@&arena, @&h, @&caller, dict).eq("'k'"), "a dict's keys"
+    0
+
+[[test]]
+fn test_iter_of_refuses_values_that_are_not_iterable() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    var arena: IterArena = IterArena.new()
+    let small_value: Value = heap_value(h.int(5))
+    let small: PyError = must_fail(arena.iter_of(@h, small_value))
+    assert small.is_kind(ExceptionKind.TypeError), "iter(5) is a TypeError"
+    assert small.text().eq("'int' object is not iterable"), "iter(5)"
+    let float_value: Value = heap_value(h.float(1.5))
+    let float: PyError = must_fail(arena.iter_of(@h, float_value))
+    assert float.text().eq("'float' object is not iterable"), "iter(1.5)"
+    let none_value: Value = heap_value(h.nothing())
+    let none: PyError = must_fail(arena.iter_of(@h, none_value))
+    assert none.text().eq("'NoneType' object is not iterable"), "iter(None)"
+    let flag_value: Value = heap_value(h.boolean(true))
+    let flag: PyError = must_fail(arena.iter_of(@h, flag_value))
+    assert flag.text().eq("'bool' object is not iterable"), "iter(True)"
+    0
+
+[[test]]
+fn test_is_iterable_agrees_with_iter_of() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    let text: Value = heap_string(@&h, "ab")
+    let number: Value = heap_value(h.int(5))
+    match is_iterable(@h, text)
+        Ok(answer) =>
+            assert answer, "a str is iterable"
+        Err(_) =>
+            assert false, "a live str is classified"
+    match is_iterable(@h, number)
+        Ok(answer) =>
+            assert not answer, "an int is not"
+        Err(_) =>
+            assert false, "an int is classified"
+    0
+
+[[test]]
+fn test_a_freed_value_is_a_system_error() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    var arena: IterArena = IterArena.new()
+    var caller: Arithmetic = Arithmetic.new()
+    let numbers: [2]i64 = [1, 2]
+    let list: Value = int_list(@&h, @numbers)
+    let handle: IterHandle = must_handle(arena.iter_of(@h, list))
+    assert h.free(list), "the list is freed"
+    let mid_walk: PyError = step_error(@&arena, @&h, @&caller, handle)
+    assert mid_walk.is_kind(ExceptionKind.SystemError), "a freed source is the VM's bug"
+    let fresh: PyError = must_fail(arena.iter_of(@h, list))
+    assert fresh.is_kind(ExceptionKind.SystemError), "iter() of a freed value"
+    let asked: PyError = must_fail(is_iterable(@h, list))
+    assert asked.is_kind(ExceptionKind.SystemError), "is_iterable of a freed value"
+    0
+
+# The heap offers no way to grow a dict or set in place, so these build the
+# iterator state by hand, with a recorded size the container does not have.
+[[test]]
+fn test_a_container_that_changed_size_is_a_runtime_error() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    var arena: IterArena = IterArena.new()
+    var caller: Arithmetic = Arithmetic.new()
+    var entries: Vec<DictEntry> = vec_new<DictEntry>()
+    entries.push(DictEntry { key: heap_value(h.int(1)), value: heap_value(h.int(2)) })
+    let dict: Value = heap_value(h.dict(entries))
+    let keys: IterHandle = must_handle(arena.add(IterState.DictKeys {
+        source: dict, next: 0, size: 2
+    }))
+    let grown: PyError = step_error(@&arena, @&h, @&caller, keys)
+    assert grown.is_kind(ExceptionKind.RuntimeError), "a RuntimeError"
+    assert grown.text().eq("dictionary changed size during iteration"), "CPython's dict text"
+    let again: PyError = step_error(@&arena, @&h, @&caller, keys)
+    assert again.text().eq("dictionary changed size during iteration"), "the error sticks"
+    var items: Vec<Value> = vec_new<Value>()
+    items.push(heap_value(h.int(1)))
+    let set: Value = heap_value(h.set(items))
+    let members: IterHandle = must_handle(arena.add(IterState.SetItems {
+        source: set, next: 0, size: 3
+    }))
+    let changed: PyError = step_error(@&arena, @&h, @&caller, members)
+    assert changed.is_kind(ExceptionKind.RuntimeError), "a RuntimeError"
+    assert changed.text().eq("Set changed size during iteration"), "CPython's set text"
+    0
+
+[[test]]
+fn test_an_exhausted_container_iterator_stays_exhausted() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    var arena: IterArena = IterArena.new()
+    var caller: Arithmetic = Arithmetic.new()
+    let one: [1]i64 = [7]
+    let handle_value: Value = int_list(@&h, @one)
+    let handle: IterHandle = must_handle(arena.iter_of(@h, handle_value))
+    assert drained(@&arena, @&h, @&caller, handle).eq("7"), "one item"
+    match iter_next(@&arena, handle, @&h, @&caller)
+        Ok(item) =>
+            assert item.is_none(), "still exhausted"
+        Err(_) =>
+            assert false, "an exhausted iterator is not an error"
+    0
+
+# --------------------------------------------------------------------------
+# next
+# --------------------------------------------------------------------------
+
+[[test]]
+fn test_next_or_gives_the_default_or_raises_stop_iteration() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    var arena: IterArena = IterArena.new()
+    var caller: Arithmetic = Arithmetic.new()
+    let single: IterHandle = must_handle(arena.range(4, 5, 1))
+    match next_or(@&arena, single, @&h, @&caller, None)
+        Ok(item) =>
+            assert render(@h, item).eq("4"), "next(it) is the item"
+        Err(_) =>
+            assert false, "an item is there"
+    let fallback: Value = heap_string(@&h, "end")
+    match next_or(@&arena, single, @&h, @&caller, Some(fallback))
+        Ok(item) =>
+            assert render(@h, item).eq("'end'"), "next(it, 'end') at the end"
+        Err(_) =>
+            assert false, "the default stands in"
+    let stopped: PyError = must_fail(next_or(@&arena, single, @&h, @&caller, None))
+    assert stopped.is_kind(ExceptionKind.StopIteration), "next(it) at the end"
+    assert stopped.text().eq(""), "StopIteration carries no text"
+    0
+
+# --------------------------------------------------------------------------
+# enumerate, zip, map, filter, iter(callable, sentinel)
+# --------------------------------------------------------------------------
+
+[[test]]
+fn test_enumerate_pairs_each_item_with_a_count_from_start() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    var arena: IterArena = IterArena.new()
+    var caller: Arithmetic = Arithmetic.new()
+    let letters_value: Value = heap_string(@&h, "ab")
+    let letters: IterHandle = must_handle(arena.iter_of(@h, letters_value))
+    let minus_five: Value = heap_value(h.int(0 - 5))
+    let counted: IterHandle = must_handle(arena.enumerate(@&h, letters, minus_five))
+    let want: StrView = "(-5, 'a'), (-4, 'b')"
+    assert drained(@&arena, @&h, @&caller, counted).eq(want), "enumerate('ab', -5)"
+    let more_value: Value = heap_string(@&h, "c")
+    let more: IterHandle = must_handle(arena.iter_of(@h, more_value))
+    let zero: Value = heap_value(h.int(0))
+    let plain: IterHandle = must_handle(arena.enumerate(@&h, more, zero))
+    assert drained(@&arena, @&h, @&caller, plain).eq("(0, 'c')"), "enumerate('c')"
+    0
+
+[[test]]
+fn test_enumerate_counts_past_64_bits_and_reads_a_bool_start() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    var arena: IterArena = IterArena.new()
+    var caller: Arithmetic = Arithmetic.new()
+    let pair_value: Value = heap_string(@&h, "ab")
+    let pair: IterHandle = must_handle(arena.iter_of(@h, pair_value))
+    let top: Value = heap_value(h.int(I64_MAX))
+    let counted: IterHandle = must_handle(arena.enumerate(@&h, pair, top))
+    let want: StrView = "(9223372036854775807, 'a'), (9223372036854775808, 'b')"
+    assert drained(@&arena, @&h, @&caller, counted).eq(want), "enumerate('ab', 2**63-1)"
+    let again_value: Value = heap_string(@&h, "ab")
+    let again: IterHandle = must_handle(arena.iter_of(@h, again_value))
+    let flag: Value = heap_value(h.boolean(true))
+    let from_true: IterHandle = must_handle(arena.enumerate(@&h, again, flag))
+    let from_one: StrView = "(1, 'a'), (2, 'b')"
+    assert drained(@&arena, @&h, @&caller, from_true).eq(from_one), "enumerate('ab', True)"
+    0
+
+[[test]]
+fn test_enumerate_refuses_a_start_that_is_not_an_int() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    var arena: IterArena = IterArena.new()
+    let inner: IterHandle = must_handle(arena.range(0, 1, 1))
+    let text: Value = heap_string(@&h, "x")
+    let refused: PyError = must_fail(arena.enumerate(@&h, inner, text))
+    assert refused.is_kind(ExceptionKind.TypeError), "a TypeError"
+    assert refused.text().eq("'str' object cannot be interpreted as an integer"), "CPython's text"
+    let none: Value = heap_value(h.nothing())
+    let nothing: PyError = must_fail(arena.enumerate(@&h, inner, none))
+    assert nothing.text().eq("'NoneType' object cannot be interpreted as an integer"), "None"
+    0
+
+[[test]]
+fn test_zip_stops_at_the_shortest_as_cpython_consumes() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    var arena: IterArena = IterArena.new()
+    var caller: Arithmetic = Arithmetic.new()
+    let numbers: IterHandle = must_handle(arena.range(0, 3, 1))
+    let letters_value: Value = heap_string(@&h, "ab")
+    let letters: IterHandle = must_handle(arena.iter_of(@h, letters_value))
+    let pair: Vec<IterHandle> = handles(numbers, letters)
+    let zipped: IterHandle = must_handle(arena.zip(@pair, LengthRule.Shortest))
+    let want: StrView = "(0, 'a'), (1, 'b')"
+    assert drained(@&arena, @&h, @&caller, zipped).eq(want), "zip(range(3), 'ab')"
+    let source: IterHandle = must_handle(arena.range(1, 4, 1))
+    let empty: IterHandle = must_handle(arena.range(0, 0, 1))
+    let lopsided: Vec<IterHandle> = handles(source, empty)
+    let short: IterHandle = must_handle(arena.zip(@lopsided, LengthRule.Shortest))
+    assert drained(@&arena, @&h, @&caller, short).eq(""), "list(zip(it, []))"
+    assert drained(@&arena, @&h, @&caller, short).eq(""), "a second pass is empty too"
+    assert drained(@&arena, @&h, @&caller, source).eq("3"), "each pass took one item from it"
+    let none: Vec<IterHandle> = vec_new<IterHandle>()
+    let nothing: IterHandle = must_handle(arena.zip(@none, LengthRule.Shortest))
+    assert drained(@&arena, @&h, @&caller, nothing).eq(""), "zip() is empty"
+    0
+
+# zip(*parts, strict=True) over runs of the given lengths: its error text.
+[[test_helper]]
+fn strict_zip_error(lengths: [i64]) -> String
+    var h: ValueHeap = ValueHeap.new()
+    var arena: IterArena = IterArena.new()
+    var caller: Arithmetic = Arithmetic.new()
+    var parts: Vec<IterHandle> = vec_new<IterHandle>()
+    for n in lengths
+        parts.push(must_handle(arena.range(0, n, 1)))
+    let zipped: IterHandle = must_handle(arena.zip(@parts, LengthRule.Strict))
+    let failed: PyError = must_fail(collect(@&arena, zipped, @&h, @&caller))
+    assert failed.is_kind(ExceptionKind.ValueError), "an uneven strict zip"
+    string_from(failed.text())
+
+[[test]]
+fn test_strict_zip_names_the_argument_that_ends_unevenly() -> i32
+    let short: [2]i64 = [2, 1]
+    let shorter: String = strict_zip_error(@short)
+    assert shorter.eq("zip() argument 2 is shorter than argument 1"), "zip([1,2],[3])"
+    let long: [2]i64 = [1, 2]
+    let longer: String = strict_zip_error(@long)
+    assert longer.eq("zip() argument 2 is longer than argument 1"), "zip([1],[2,3])"
+    let third: [3]i64 = [1, 1, 2]
+    let third_text: String = strict_zip_error(@third)
+    assert third_text.eq("zip() argument 3 is longer than arguments 1-2"), "third longer"
+    let late: [3]i64 = [2, 2, 1]
+    let late_text: String = strict_zip_error(@late)
+    assert late_text.eq("zip() argument 3 is shorter than arguments 1-2"), "third shorter"
+    let even: [2]i64 = [2, 2]
+    var h: ValueHeap = ValueHeap.new()
+    var arena: IterArena = IterArena.new()
+    var caller: Arithmetic = Arithmetic.new()
+    var parts: Vec<IterHandle> = vec_new<IterHandle>()
+    for n in even
+        parts.push(must_handle(arena.range(0, n, 1)))
+    let zipped: IterHandle = must_handle(arena.zip(@parts, LengthRule.Strict))
+    assert drained(@&arena, @&h, @&caller, zipped).eq("(0, 0), (1, 1)"), "even lengths"
+    0
+
+[[test]]
+fn test_map_calls_the_function_with_one_item_per_iterable() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    var arena: IterArena = IterArena.new()
+    var caller: Arithmetic = Arithmetic.new()
+    var one: Vec<IterHandle> = vec_new<IterHandle>()
+    one.push(must_handle(arena.range(0, 3, 1)))
+    let plus_ten: Value = heap_value(h.int(10))
+    let single: IterHandle = must_handle(arena.map(plus_ten, @one, LengthRule.Shortest))
+    assert drained(@&arena, @&h, @&caller, single).eq("10, 11, 12"), "map(f, range(3))"
+    assert caller.calls == 3, "one call per item"
+    let left: IterHandle = must_handle(arena.range(0, 3, 1))
+    let right: IterHandle = must_handle(arena.range(100, 102, 1))
+    let both: Vec<IterHandle> = handles(left, right)
+    let sum: Value = heap_value(h.int(0))
+    let paired: IterHandle = must_handle(arena.map(sum, @both, LengthRule.Shortest))
+    assert drained(@&arena, @&h, @&caller, paired).eq("100, 102"), "stops at the shorter"
+    0
+
+[[test]]
+fn test_strict_map_names_the_short_argument() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    var arena: IterArena = IterArena.new()
+    var caller: Arithmetic = Arithmetic.new()
+    let left: IterHandle = must_handle(arena.range(0, 2, 1))
+    let right: IterHandle = must_handle(arena.range(0, 1, 1))
+    let both: Vec<IterHandle> = handles(left, right)
+    let sum: Value = heap_value(h.int(0))
+    let mapped: IterHandle = must_handle(arena.map(sum, @both, LengthRule.Strict))
+    let failed: PyError = must_fail(collect(@&arena, mapped, @&h, @&caller))
+    assert failed.is_kind(ExceptionKind.ValueError), "a ValueError"
+    assert failed.text().eq("map() argument 2 is shorter than argument 1"), "CPython's text"
+    0
+
+[[test]]
+fn test_map_needs_an_iterable_and_passes_the_callers_error_on() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    var arena: IterArena = IterArena.new()
+    var caller: Arithmetic = Arithmetic.new()
+    let none: Vec<IterHandle> = vec_new<IterHandle>()
+    let func: Value = heap_value(h.int(0))
+    let bare: PyError = must_fail(arena.map(func, @none, LengthRule.Shortest))
+    assert bare.is_kind(ExceptionKind.TypeError), "map(f) is a TypeError"
+    assert bare.text().eq("map() must have at least two arguments."), "CPython's text"
+    var one: Vec<IterHandle> = vec_new<IterHandle>()
+    one.push(must_handle(arena.range(0, 3, 1)))
+    let text: Value = heap_string(@&h, "f")
+    let mapped: IterHandle = must_handle(arena.map(text, @one, LengthRule.Shortest))
+    let refused: PyError = step_error(@&arena, @&h, @&caller, mapped)
+    assert refused.is_kind(ExceptionKind.TypeError), "the caller's TypeError"
+    assert refused.text().eq("'str' object is not callable"), "the caller's text"
+    0
+
+[[test]]
+fn test_filter_none_keeps_truthy_items_without_a_call() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    var arena: IterArena = IterArena.new()
+    var caller: Arithmetic = Arithmetic.new()
+    var items: Vec<Value> = vec_new<Value>()
+    items.push(heap_value(h.int(0)))
+    items.push(heap_value(h.int(1)))
+    items.push(heap_string(@&h, ""))
+    items.push(heap_string(@&h, "a"))
+    let source_value: Value = heap_value(h.list(items))
+    let source: IterHandle = must_handle(arena.iter_of(@h, source_value))
+    let kept: IterHandle = must_handle(arena.filter(Predicate.Truthy, source))
+    assert drained(@&arena, @&h, @&caller, kept).eq("1, 'a'"), "filter(None, [0, 1, '', 'a'])"
+    assert caller.calls == 0, "filter(None, ..) calls nothing"
+    0
+
+[[test]]
+fn test_filter_keeps_items_whose_call_is_truthy() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    var arena: IterArena = IterArena.new()
+    var caller: Arithmetic = Arithmetic.new()
+    let source: IterHandle = must_handle(arena.range(0, 3, 1))
+    let minus_one: Value = heap_value(h.int(0 - 1))
+    let kept: IterHandle = must_handle(arena.filter(Predicate.Call(minus_one), source))
+    assert drained(@&arena, @&h, @&caller, kept).eq("0, 2"), "filter(lambda x: x - 1, ..)"
+    assert caller.calls == 3, "one call per item"
+    0
+
+[[test]]
+fn test_call_until_stops_at_the_sentinel_for_good() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    var arena: IterArena = IterArena.new()
+    var caller: Arithmetic = Arithmetic.new()
+    let counter: Value = heap_value(h.int(0))
+    let three: Value = heap_value(h.int(3))
+    let counted: IterHandle = must_handle(arena.call_until(counter, three))
+    assert drained(@&arena, @&h, @&caller, counted).eq("0, 1, 2"), "iter(f, 3)"
+    assert caller.calls == 4, "the call that met the sentinel counts"
+    assert drained(@&arena, @&h, @&caller, counted).eq(""), "exhausted"
+    assert caller.calls == 4, "an exhausted iterator calls nothing"
+    0
+
+# --------------------------------------------------------------------------
+# Handles and release
+# --------------------------------------------------------------------------
+
+[[test]]
+fn test_release_reuses_the_slot_and_stales_the_old_handle() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    var arena: IterArena = IterArena.new()
+    var caller: Arithmetic = Arithmetic.new()
+    let first: IterHandle = must_handle(arena.range(0, 1, 1))
+    match arena.release(first)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a live iterator releases"
+    let second: IterHandle = must_handle(arena.range(5, 6, 1))
+    assert second.index == first.index, "the freed slot is reused"
+    assert not second.same(first), "a reused slot is a new handle"
+    assert second.same(second), "a handle is itself"
+    let stale: PyError = step_error(@&arena, @&h, @&caller, first)
+    assert stale.is_kind(ExceptionKind.SystemError), "a released handle is the VM's bug"
+    let twice: PyError = must_fail(arena.release(first))
+    assert twice.is_kind(ExceptionKind.SystemError), "releasing twice"
+    assert drained(@&arena, @&h, @&caller, second).eq("5"), "the new iterator works"
+    0
+
+[[test]]
+fn test_release_reuses_a_combinators_member_run() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    var arena: IterArena = IterArena.new()
+    var caller: Arithmetic = Arithmetic.new()
+    let a: IterHandle = must_handle(arena.range(0, 2, 1))
+    let b: IterHandle = must_handle(arena.range(0, 2, 1))
+    let pair: Vec<IterHandle> = handles(a, b)
+    let first: IterHandle = must_handle(arena.zip(@pair, LengthRule.Shortest))
+    let used: i64 = arena.member_slots()
+    match arena.release(first)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the zip releases"
+    let second: IterHandle = must_handle(arena.zip(@pair, LengthRule.Shortest))
+    assert arena.member_slots() == used, "the run is reused"
+    assert drained(@&arena, @&h, @&caller, second).eq("(0, 0), (1, 1)"), "the new zip works"
+    0
+
+[[test]]
+fn test_a_state_the_arena_did_not_make_is_a_system_error() -> i32
+    var h: ValueHeap = ValueHeap.new()
+    var arena: IterArena = IterArena.new()
+    var caller: Arithmetic = Arithmetic.new()
+    let inner: IterHandle = must_handle(arena.range(0, 1, 1))
+    match arena.release(inner)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the range releases"
+    let zero: Value = heap_value(h.int(0))
+    let counted: PyError = must_fail(arena.enumerate(@&h, inner, zero))
+    assert counted.is_kind(ExceptionKind.SystemError), "enumerate of a released handle"
+    let kept: PyError = must_fail(arena.filter(Predicate.Truthy, inner))
+    assert kept.is_kind(ExceptionKind.SystemError), "filter of a released handle"
+    var one: Vec<IterHandle> = vec_new<IterHandle>()
+    one.push(inner)
+    let zipped: PyError = must_fail(arena.zip(@one, LengthRule.Shortest))
+    assert zipped.is_kind(ExceptionKind.SystemError), "zip of a released handle"
+    let text: Value = heap_string(@&h, "ab")
+    let behind: IterHandle = must_handle(arena.add(IterState.Items { source: text, next: 0 - 1 }))
+    let negative: PyError = step_error(@&arena, @&h, @&caller, behind)
+    assert negative.is_kind(ExceptionKind.SystemError), "a negative position"
+    let bogus: Members = Members { start: 50, len: 2 }
+    let foreign: IterHandle = must_handle(arena.add(IterState.Zip {
+        members: bogus, rule: LengthRule.Shortest
+    }))
+    let unowned: PyError = step_error(@&arena, @&h, @&caller, foreign)
+    assert unowned.is_kind(ExceptionKind.SystemError), "a member run the arena never made"
+    let unknown: IterHandle = IterHandle { index: 99, generation: 0 }
+    let missing: PyError = must_fail(arena.release(unknown))
+    assert missing.is_kind(ExceptionKind.SystemError), "a slot the arena never made"
+    0

@@ -1,0 +1,355 @@
+# rythoz: instances, attribute lookup, `super` and the object protocol.
+#
+# Every expected text here was printed by CPython: the type table must agree
+# with the reference interpreter on each attribute error and each repr.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import lib.value { ObjKind, Value, ValueHeap }
+import lib.builtin.exceptions { ExceptionKind, PyError }
+import lib.builtin.handle { InstanceId, PyObject, TypeId }
+import lib.builtin.protocol {
+    object_equal, object_hash, object_id, object_len, object_repr, object_str, object_truthy,
+}
+import lib.builtin.classes { BUILTINS_MODULE }
+import lib.builtin.type { NamedValue, SuperView, TypeTable, named, super_of }
+
+import test.support.builtin_values { heap_string, heap_value }
+import test.support.type_checks {
+    MAIN, must_bool, must_instance, must_object, must_text, must_type, name_of, new_table,
+    object_failure, spells, subclass, value_text,
+}
+
+const STALE: i64 = 100000                   # an index no table in these tests reaches
+const NO_DICT: StrView = " and no __dict__ for setting new attributes"
+const SUPER_REFUSED: StrView = " is not an instance or subtype of type (U)."
+
+# id(obj).
+[[test_helper]]
+fn id_of(obj: PyObject) -> i64
+    match object_id(obj)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "every object has an id"
+            0
+
+[[test]]
+fn test_type_of_reads_values_types_and_instances() -> i32
+    var table: TypeTable = new_table()
+    var store: ValueHeap = ValueHeap.new()
+    let small: Value = match Value.small_int(5)
+        Some(value) => value
+        None =>
+            assert false, "5 is a fixnum"
+            heap_value(store.int(5))
+    let int_id: TypeId = table.classes().kind_class(ObjKind.Int)
+    match table.type_of(PyObject.OfValue(small))
+        Ok(found) =>
+            assert found.same(int_id), "type(5) is int"
+        Err(_) =>
+            assert false, "a value has a class"
+    let text: Value = heap_string(@&store, "x")
+    match table.type_object(PyObject.OfValue(text))
+        Ok(found) =>
+            match found
+                OfType(id) =>
+                    assert name_of(@table, id).eq("str"), "type('x') is str"
+                OfValue | OfInstance =>
+                    assert false, "type() gives a class"
+        Err(_) =>
+            assert false, "a value has a class"
+    match table.type_of(PyObject.OfType(int_id))
+        Ok(found) =>
+            assert found.same(table.classes().type_class()), "type(int) is type"
+        Err(_) =>
+            assert false, "a class has a class"
+    let object_id: TypeId = table.classes().object_class()
+    let c: TypeId = subclass(@&table, "C", object_id)
+    let instance: InstanceId = must_instance(table.new_instance(c))
+    match table.type_of(PyObject.OfInstance(instance))
+        Ok(found) =>
+            assert found.same(c), "type(C()) is C"
+        Err(_) =>
+            assert false, "an instance has a class"
+    0
+
+[[test]]
+fn test_a_user_class_named_int_does_not_change_type_of() -> i32
+    var table: TypeTable = new_table()
+    var store: ValueHeap = ValueHeap.new()
+    let user_int: TypeId = subclass(@&table, "int", table.classes().object_class())
+    let five: Value = heap_value(store.int(5))
+    match table.type_of(PyObject.OfValue(five))
+        Ok(found) =>
+            assert found.same(table.classes().kind_class(ObjKind.Int)), "still the builtin int"
+            assert not found.same(user_int), "not the user's class"
+        Err(_) =>
+            assert false, "a value has a class"
+    0
+
+[[test]]
+fn test_isinstance_reads_values_types_and_instances() -> i32
+    var table: TypeTable = new_table()
+    var store: ValueHeap = ValueHeap.new()
+    let int_id: TypeId = table.classes().kind_class(ObjKind.Int)
+    let bool_id: TypeId = table.classes().kind_class(ObjKind.Bool)
+    let three: Value = heap_value(store.int(3))
+    let yes: Value = heap_value(store.boolean(true))
+    let text: Value = heap_string(@&store, "x")
+    assert must_bool(table.isinstance(PyObject.OfValue(three), int_id)), "3 is an int"
+    assert must_bool(table.isinstance(PyObject.OfValue(yes), int_id)), "True is an int"
+    assert must_bool(table.isinstance(PyObject.OfValue(yes), bool_id)), "True is a bool"
+    assert not must_bool(table.isinstance(PyObject.OfValue(text), int_id)), "a str is no int"
+    let type_id: TypeId = table.classes().type_class()
+    assert must_bool(table.isinstance(PyObject.OfType(int_id), type_id)), "int is a type"
+    let object_id: TypeId = table.classes().object_class()
+    assert must_bool(table.isinstance(PyObject.OfValue(text), object_id)), "all are objects"
+    0
+
+[[test]]
+fn test_stale_handles_are_system_errors() -> i32
+    var table: TypeTable = new_table()
+    var store: ValueHeap = ValueHeap.new()
+    let stale_type: TypeId = TypeId { index: STALE }
+    match table.classes().type_name(stale_type)
+        Ok(_) =>
+            assert false, "no such class"
+        Err(reason) =>
+            assert reason.is_kind(ExceptionKind.SystemError), "a VM bug, not a Python error"
+    match table.classes().issubclass(stale_type, table.classes().object_class())
+        Ok(_) =>
+            assert false, "no such class"
+        Err(reason) =>
+            assert reason.is_kind(ExceptionKind.SystemError), "issubclass"
+    match table.new_instance(stale_type)
+        Ok(_) =>
+            assert false, "no such class"
+        Err(reason) =>
+            assert reason.is_kind(ExceptionKind.SystemError), "new_instance"
+    let stale: PyObject = PyObject.OfInstance(InstanceId { index: STALE })
+    let failed: PyError = object_failure(table.getattr(@&store, stale, "x"))
+    assert failed.is_kind(ExceptionKind.SystemError), "getattr"
+    0
+
+# --------------------------------------------------------------------------
+# Attributes
+# --------------------------------------------------------------------------
+
+[[test]]
+fn test_getattr_and_setattr_on_instances_and_classes() -> i32
+    var table: TypeTable = new_table()
+    var store: ValueHeap = ValueHeap.new()
+    let base: [1]TypeId = [table.classes().object_class()]
+    var namespace: Vec<NamedValue> = vec_new<NamedValue>()
+    let answer: Value = heap_value(store.int(42))
+    namespace.push(named("answer", PyObject.OfValue(answer)))
+    let class_id: TypeId = must_type(table.build_class("C", MAIN, @base, @namespace))
+    let target: PyObject = PyObject.OfInstance(must_instance(table.new_instance(class_id)))
+
+    let inherited: PyObject = must_object(table.getattr(@&store, target, "answer"))
+    assert value_text(@store, inherited).eq("42"), "an instance sees its class attribute"
+    assert must_bool(table.hasattr(@&store, target, "answer")), "hasattr finds it"
+    assert not must_bool(table.hasattr(@&store, target, "missing")), "hasattr misses"
+
+    let shadow: Value = heap_value(store.int(7))
+    match table.setattr(target, "answer", PyObject.OfValue(shadow))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "an instance attribute is settable"
+    let changed: PyObject = must_object(table.getattr(@&store, target, "answer"))
+    assert value_text(@store, changed).eq("7"), "the instance attribute shadows the class"
+    let second: PyObject = PyObject.OfInstance(must_instance(table.new_instance(class_id)))
+    let unchanged: PyObject = must_object(table.getattr(@&store, second, "answer"))
+    assert value_text(@store, unchanged).eq("42"), "the class attribute is unshadowed"
+
+    let missing: PyError = object_failure(table.getattr(@&store, target, "nope"))
+    assert missing.is_kind(ExceptionKind.AttributeError), "a missing attribute"
+    assert missing.text().eq("'C' object has no attribute 'nope'"), "the attribute text"
+    let class_obj: PyObject = must_object(table.getattr(@&store, target, "__class__"))
+    match class_obj
+        OfType(id) =>
+            assert id.same(class_id), "__class__"
+        OfValue | OfInstance =>
+            assert false, "__class__ is a class"
+    0
+
+[[test]]
+fn test_hasattr_propagates_errors_other_than_attribute_error() -> i32
+    var table: TypeTable = new_table()
+    var store: ValueHeap = ValueHeap.new()
+    let stale: PyObject = PyObject.OfInstance(InstanceId { index: STALE })
+    match table.hasattr(@&store, stale, "x")
+        Ok(_) =>
+            assert false, "the SystemError propagates"
+        Err(reason) =>
+            assert reason.is_kind(ExceptionKind.SystemError), "not swallowed"
+    let five: Value = heap_value(store.int(5))
+    assert not must_bool(table.hasattr(@&store, PyObject.OfValue(five), "x")), "int has no x"
+    0
+
+[[test]]
+fn test_class_attributes_and_immutable_builtin_classes() -> i32
+    var table: TypeTable = new_table()
+    var store: ValueHeap = ValueHeap.new()
+    let class_id: TypeId = subclass(@&table, "C", table.classes().object_class())
+    let class_obj: PyObject = PyObject.OfType(class_id)
+    let name_attr: PyObject = must_object(table.getattr(@&store, class_obj, "__name__"))
+    assert value_text(@store, name_attr).eq("'C'"), "a class reports its __name__ as a str"
+    let missing: PyError = object_failure(table.getattr(@&store, PyObject.OfType(class_id), "nope"))
+    assert missing.is_kind(ExceptionKind.AttributeError), "a missing class attribute"
+    assert missing.text().eq("type object 'C' has no attribute 'nope'"), "the class text"
+    let one: Value = heap_value(store.int(1))
+    match table.setattr(PyObject.OfType(class_id), "x", PyObject.OfValue(one))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a user class takes a new attribute"
+    let x: PyObject = must_object(table.getattr(@&store, PyObject.OfType(class_id), "x"))
+    assert value_text(@store, x).eq("1"), "the class attribute"
+    let int_id: TypeId = table.classes().kind_class(ObjKind.Int)
+    match table.setattr(PyObject.OfType(int_id), "x", PyObject.OfValue(one))
+        Ok(_) =>
+            assert false, "a builtin class rejects a new attribute"
+        Err(reason) =>
+            assert reason.is_kind(ExceptionKind.TypeError), "the builtin class is immutable"
+            let want: StrView = "cannot set 'x' attribute of immutable type 'int'"
+            assert reason.text().eq(want), "the immutable text"
+    0
+
+[[test]]
+fn test_setattr_on_an_object_without_a_dict() -> i32
+    var table: TypeTable = new_table()
+    var store: ValueHeap = ValueHeap.new()
+    let one: Value = heap_value(store.int(1))
+    match table.setattr(PyObject.OfValue(one), "x", PyObject.OfValue(one))
+        Ok(_) =>
+            assert false, "an int has no __dict__"
+        Err(reason) =>
+            assert reason.is_kind(ExceptionKind.AttributeError), "an AttributeError"
+            assert spells(reason.text(), "'int' object has no attribute 'x'", NO_DICT), "int"
+    let plain: InstanceId = must_instance(table.object_new())
+    match table.setattr(PyObject.OfInstance(plain), "x", PyObject.OfValue(one))
+        Ok(_) =>
+            assert false, "object() has no __dict__"
+        Err(reason) =>
+            let head: StrView = "'object' object has no attribute 'x'"
+            assert spells(reason.text(), head, NO_DICT), "the object text"
+    0
+
+
+[[test]]
+fn test_super_starts_after_its_class() -> i32
+    var table: TypeTable = new_table()
+    var store: ValueHeap = ValueHeap.new()
+    let one: Value = heap_value(store.int(1))
+    let two: Value = heap_value(store.int(2))
+    var a_namespace: Vec<NamedValue> = vec_new<NamedValue>()
+    a_namespace.push(named("x", PyObject.OfValue(one)))
+    let a_bases: [1]TypeId = [table.classes().object_class()]
+    let a: TypeId = must_type(table.build_class("A", MAIN, @a_bases, @a_namespace))
+    var b_namespace: Vec<NamedValue> = vec_new<NamedValue>()
+    b_namespace.push(named("x", PyObject.OfValue(two)))
+    let b_bases: [1]TypeId = [a]
+    let b: TypeId = must_type(table.build_class("B", MAIN, @b_bases, @b_namespace))
+    let instance: InstanceId = must_instance(table.new_instance(b))
+    let view: SuperView = super_of(b, PyObject.OfInstance(instance))
+    let found: PyObject = must_object(table.super_getattr(@view, "x"))
+    assert value_text(@store, found).eq("1"), "super skips B's own x"
+    let missing: PyError = object_failure(table.super_getattr(@view, "y"))
+    assert missing.is_kind(ExceptionKind.AttributeError), "a missing super attribute"
+    assert missing.text().eq("'super' object has no attribute 'y'"), "the super text"
+    let unrelated: TypeId = subclass(@&table, "U", table.classes().object_class())
+    let outside: SuperView = super_of(unrelated, PyObject.OfInstance(instance))
+    let refused: PyError = object_failure(table.super_getattr(@outside, "x"))
+    let instance_head: StrView = "super(type, obj): obj (instance of B)"
+    assert spells(refused.text(), instance_head, SUPER_REFUSED), "the instance text"
+    let on_type: SuperView = super_of(unrelated, PyObject.OfType(b))
+    let on_type_error: PyError = object_failure(table.super_getattr(@on_type, "x"))
+    let type_head: StrView = "super(type, obj): obj (type B)"
+    assert spells(on_type_error.text(), type_head, SUPER_REFUSED), "the type text"
+    0
+
+# --------------------------------------------------------------------------
+# The object protocol
+# --------------------------------------------------------------------------
+
+[[test]]
+fn test_repr_and_str_of_classes_and_instances() -> i32
+    var table: TypeTable = new_table()
+    var store: ValueHeap = ValueHeap.new()
+    let int_class: PyObject = PyObject.OfType(table.classes().kind_class(ObjKind.Int))
+    assert must_text(object_repr(@table, @store, int_class)).eq("<class 'int'>"), "int"
+    let value_err_class: TypeId = table.classes().exception_class(ExceptionKind.ValueError)
+    let value_err: PyObject = PyObject.OfType(value_err_class)
+    let err_text: String = must_text(object_repr(@table, @store, value_err))
+    assert err_text.eq("<class 'ValueError'>"), "a builtin exception"
+    let c: TypeId = subclass(@&table, "C", table.classes().object_class())
+    let user: String = must_text(object_repr(@table, @store, PyObject.OfType(c)))
+    assert user.eq("<class '__main__.C'>"), "a user class names its module"
+    let instance: PyObject = PyObject.OfInstance(must_instance(table.new_instance(c)))
+    let shown: String = must_text(object_repr(@table, @store, instance))
+    assert shown.as_view().starts_with("<__main__.C object at 0x"), "an instance"
+    let plain: PyObject = PyObject.OfInstance(must_instance(table.object_new()))
+    let plain_text: String = must_text(object_str(@table, @store, plain))
+    assert plain_text.as_view().starts_with("<object object at 0x"), "object()"
+    let text: Value = heap_string(@&store, "a")
+    assert must_text(object_str(@table, @store, PyObject.OfValue(text))).eq("a"), "str('a')"
+    assert must_text(object_repr(@table, @store, PyObject.OfValue(text))).eq("'a'"), "repr"
+    assert BUILTINS_MODULE.eq("builtins"), "CPython's module for builtins"
+    0
+
+[[test]]
+fn test_len_of_classes_and_instances_is_a_type_error() -> i32
+    var table: TypeTable = new_table()
+    var store: ValueHeap = ValueHeap.new()
+    let c: TypeId = subclass(@&table, "A", table.classes().object_class())
+    match object_len(@table, @store, PyObject.OfType(c))
+        Ok(_) =>
+            assert false, "a class has no len"
+        Err(reason) =>
+            assert reason.text().eq("object of type 'type' has no len()"), "class text"
+    let instance: PyObject = PyObject.OfInstance(must_instance(table.new_instance(c)))
+    match object_len(@table, @store, instance)
+        Ok(_) =>
+            assert false, "an instance has no len"
+        Err(reason) =>
+            assert reason.text().eq("object of type 'A' has no len()"), "instance text"
+    let text: Value = heap_string(@&store, "abc")
+    match object_len(@table, @store, PyObject.OfValue(text))
+        Ok(n) =>
+            assert n == 3, "len('abc')"
+        Err(_) =>
+            assert false, "a str has a len"
+    0
+
+[[test]]
+fn test_truth_hash_id_and_equality_across_objects() -> i32
+    var table: TypeTable = new_table()
+    var store: ValueHeap = ValueHeap.new()
+    let zero: Value = heap_value(store.int(0))
+    let other_zero: Value = heap_value(store.int(0))
+    let c: TypeId = subclass(@&table, "C", table.classes().object_class())
+    let class_obj: PyObject = PyObject.OfType(c)
+    let first: PyObject = PyObject.OfInstance(must_instance(table.new_instance(c)))
+    let second: PyObject = PyObject.OfInstance(must_instance(table.new_instance(c)))
+    assert not object_truthy(@store, PyObject.OfValue(zero)), "0 is false"
+    assert object_truthy(@store, class_obj), "a class is true"
+    assert object_truthy(@store, first), "an instance is true"
+    assert object_equal(@store, PyObject.OfValue(zero), PyObject.OfValue(other_zero)), "0 == 0"
+    assert object_equal(@store, first, first), "an instance equals itself"
+    assert not object_equal(@store, first, second), "two instances differ"
+    assert not object_equal(@store, class_obj, PyObject.OfValue(zero)), "a class is no int"
+    assert id_of(first) == id_of(first), "id is stable"
+    assert id_of(first) != id_of(second), "two instances, two ids"
+    match object_hash(@store, PyObject.OfValue(zero))
+        Ok(n) =>
+            assert n == 0, "hash(0)"
+        Err(_) =>
+            assert false, "an int hashes"
+    match object_hash(@store, first)
+        Ok(n) =>
+            assert n == id_of(first), "an instance hashes by identity"
+        Err(_) =>
+            assert false, "an instance hashes"
+    0
