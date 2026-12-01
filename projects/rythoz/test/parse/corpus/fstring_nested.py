@@ -1,0 +1,8 @@
+a = f"{f"{x}"}"
+b = f"{x!a}" f"{y!s:{w}.{p}}"
+c = f"{'a' if x else 'b'}"
+d = f"{x:{'>'}10}"
+e = f"{(lambda: 1)()}"
+f = rf"\\d{x}"
+g = f"{x}{y}"
+h = f"{{}}"

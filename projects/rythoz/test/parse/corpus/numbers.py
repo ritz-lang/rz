@@ -1,0 +1,14 @@
+a = 0
+b = 00
+c = 0_0
+d = 1e-5
+e = 0.0001
+f = 1e16
+g = 1e17
+h = 123.456e-10
+i = 1e400
+j = 0j
+k = 0xFFFFFFFFFFFFFFFFFFFF
+l = 1E5J
+m = 0.1 + 0.2
+n = 5e-324
