@@ -8,7 +8,7 @@
 
 import ritzlib.sys {
     # Linux-specific (only used when target_os=linux)
-    sys_open, sys_open3, sys_close, sys_getdents64, sys_fork, sys_execve, sys_wait4, sys_exit,
+    sys_open, sys_getdents64, sys_fork, sys_execve, sys_wait4, sys_exit,
     sys_pipe, sys_dup, sys_dup2, sys_chdir, sys_getcwd,
     O_RDONLY, O_DIRECTORY, STDIN, STDOUT,
     # Harland-specific (only used when target_os=harland)
@@ -27,6 +27,8 @@ import ritzlib.span { Span }
 import ritzlib.os.env { env_iter }
 import ritzlib.string
 import ritzlib.strview { StrView }
+import ritzlib.fd { Fd, fd_adopt, fd_borrow, fd_open, O_WRONLY, O_CREAT, O_TRUNC, O_APPEND }
+import ritzlib.command { Command, command }
 
 # ============================================================================
 # Directory listing
@@ -261,12 +263,52 @@ pub fn os_spawn_start(args: Span<StrView>, search: StrView, envp: **u8, backgrou
         return Err(SpawnError.NotFound)
     return Ok(pid as i32)
 
+# Harland: start `args` (args[0] names it, found on `search`) with the
+# child's fds 0-2 taken from the caller's `stdin_fd`, `stdout_fd` and
+# `stderr_fd` (spawn_io). A pipeline names pipe ends here; a
+# name that isn't found is reported and Err(NotFound).
+[[target_os = "harland"]]
+pub fn os_spawn_io(args: Span<StrView>, search: StrView, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) -> Result<i32, SpawnError>
+    let cmd: StrView = args[0]
+    var path: String = string_new()
+    var pid: i32 = -1
+    if has_slash(cmd)
+        path.push_str(cmd)
+        pid = spawn_io_path(path.as_view(), args, stdin_fd, stdout_fd, stderr_fd)
+    else
+        var pos: i64 = 0
+        while pos >= 0 and pid < 0
+            pos = next_candidate(search, pos, cmd, @&path)
+            if pos >= 0
+                pid = spawn_io_path(path.as_view(), args, stdin_fd, stdout_fd, stderr_fd)
+    if pid < 0
+        not_found(cmd)
+        return Err(SpawnError.NotFound)
+    return Ok(pid)
+
+# The spawn_io call a resolved `path` makes, or -1.
+[[target_os = "harland"]]
+fn spawn_io_path(path: StrView, args: Span<StrView>, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) -> i32
+    var absolute: String = match path_absolute(path)
+        Ok(resolved) => resolved
+        Err(_) => return -1
+    var cmd: Command = command(absolute.as_view(), args)
+    let fi: Fd = fd_borrow(stdin_fd)
+    let fo: Fd = fd_borrow(stdout_fd)
+    let fe: Fd = fd_borrow(stderr_fd)
+    cmd.stdin_from(@fi)
+    cmd.stdout_to(@fo)
+    cmd.stderr_to(@fe)
+    match cmd.spawn()
+        Ok(child) => child.pid()
+        Err(_) => -1
+
 # ============================================================================
 # Process and file-descriptor control (pipes, redirection)
 # ============================================================================
-# Linux has fork/pipe/dup2, so `|`, `>`, `>>` and `<` work. Harland has none
-# of these syscalls yet: os_has_fd_control() is false there and the shell
-# reports those operators as unsupported instead of calling the stubs below.
+# Linux has fork/pipe/dup2, so a pipeline forks a stage per command. Harland
+# has none of these: a pipeline is pipes between spawn_io children, named
+# with os_spawn_io below.
 
 # Waits for `pid`; its exit code, or 128+signal when a signal killed it.
 [[target_os = "linux"]]
@@ -277,10 +319,6 @@ pub fn os_wait(pid: i32) -> i32
     if (status & 127) != 0
         return 128 + (status & 127)
     return (status >> 8) & 255
-
-[[target_os = "linux"]]
-pub fn os_has_fd_control() -> bool
-    return true
 
 [[target_os = "linux"]]
 pub fn os_fork() -> i32
@@ -298,31 +336,30 @@ pub fn os_dup(fd: i32) -> i32
 pub fn os_dup2(oldfd: i32, newfd: i32) -> i32
     return sys_dup2(oldfd, newfd)
 
-[[target_os = "linux"]]
-pub fn os_close(fd: i32) -> i32
-    return sys_close(fd)
+pub fn os_close(fd: i32)
+    var f: Fd = fd_adopt(fd)
+    let _ = f.close()
 
-# O_WRONLY|O_CREAT|O_TRUNC = 577, O_WRONLY|O_CREAT|O_APPEND = 1089, mode 0644
-# (ritzlib.sys keeps those O_* private).
+# A relative path resolves against the cwd; both platforms' fd_open differ
+# only in how they name the path to the kernel.
 [[target_os = "linux"]]
-pub fn os_open_write(path: StrView, append: bool) -> i32
-    var cpath: String = string_from(path)
+pub fn os_open_write(path: StrView, append: bool) -> Option<i32>
+    var flags: i32 = O_WRONLY | O_CREAT | O_TRUNC
     if append
-        return sys_open3(cpath.as_ptr(), 1089, 420)
-    return sys_open3(cpath.as_ptr(), 577, 420)
+        flags = O_WRONLY | O_CREAT | O_APPEND
+    match fd_open(path, flags, 420)
+        Ok(fd) => Some(fd.raw())
+        Err(_) => None
 
 [[target_os = "linux"]]
-pub fn os_open_read(path: StrView) -> i32
-    var cpath: String = string_from(path)
-    return sys_open(cpath.as_ptr(), O_RDONLY)
+pub fn os_open_read(path: StrView) -> Option<i32>
+    match fd_open(path, O_RDONLY, 0)
+        Ok(fd) => Some(fd.raw())
+        Err(_) => None
 
 [[target_os = "harland"]]
 pub fn os_wait(pid: i32) -> i32
     return sys_wait(pid) as i32
-
-[[target_os = "harland"]]
-pub fn os_has_fd_control() -> bool
-    return false
 
 [[target_os = "harland"]]
 pub fn os_fork() -> i32
@@ -340,17 +377,28 @@ pub fn os_dup(fd: i32) -> i32
 pub fn os_dup2(oldfd: i32, newfd: i32) -> i32
     return -1
 
+# Harland's kernel takes absolute paths only, so a relative redirection
+# target is resolved against the cwd first (as os_readdir does).
 [[target_os = "harland"]]
-pub fn os_close(fd: i32) -> i32
-    return -1
+pub fn os_open_write(path: StrView, append: bool) -> Option<i32>
+    var absolute: String = match path_absolute(path)
+        Ok(resolved) => resolved
+        Err(_) => return None
+    var flags: i32 = O_WRONLY | O_CREAT | O_TRUNC
+    if append
+        flags = O_WRONLY | O_CREAT | O_APPEND
+    return match fd_open(absolute.as_view(), flags, 420)
+        Ok(fd) => Some(fd.raw())
+        Err(_) => None
 
 [[target_os = "harland"]]
-pub fn os_open_write(path: StrView, append: bool) -> i32
-    return -1
-
-[[target_os = "harland"]]
-pub fn os_open_read(path: StrView) -> i32
-    return -1
+pub fn os_open_read(path: StrView) -> Option<i32>
+    var absolute: String = match path_absolute(path)
+        Ok(resolved) => resolved
+        Err(_) => return None
+    return match fd_open(absolute.as_view(), O_RDONLY, 0)
+        Ok(fd) => Some(fd.raw())
+        Err(_) => None
 
 # ============================================================================
 # Working directory
