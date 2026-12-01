@@ -52,6 +52,8 @@ ping 10.0.2.2
 
 prints one reply (`reply from 10.0.2.2: 9 bytes: ritz ping`). `/bin/netd` owns the NIC and drives it from userspace; without the IOMMU the kernel keeps the in-kernel stack and `ping` answers `NetAttach: Errno.NoDev (no network service) (-19)`, so the legacy-BIOS `run-iso` and `debug` targets say out loud that ring-3 networking needs `run-uefi` or `shell` (`make help`, AGAST #5086). Use `10.0.2.2`, the QEMU guest gateway, as the first acceptance target.
 
+The shell's ping is outbound only. Slirp gives the guest its private `10.0.2.15`, and its `hostfwd` carries TCP, UDP and unix sockets but not ICMP, so the host cannot ping the guest (`../harland/docs/RING2_NET.md`, "Reaching the guest from the host"). To reach a guest service from the host, give `NETDEV` a forward, e.g. `make -C projects/indium shell NETDEV=user,id=net0,hostfwd=udp:127.0.0.1:10000-:10000` for `udp-recv 10000`; for ICMP, boot with a tap or a hub wire instead of the user network.
+
 The toolchain milestone starts with a stable Ritz 1 baseline that rebuilds the system. Use that compiler to bootstrap a Ritz 1.1 development tree. The native toolchain work should produce a Ritz-written LLVM IR assembler and ELF linker that run on both Harland and Linux. A first acceptance test should build and run the same small Ritz program on both hosts using those tools. A later gate can rebuild the system with the native toolchain.
 
 ## Installation

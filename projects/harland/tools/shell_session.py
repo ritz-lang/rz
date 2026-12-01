@@ -54,6 +54,11 @@ gateway 10.0.2.2 is the host:
                               attachments and the free process slots), each
                               gets its datagram and none sees Errno.Exist.
 
+This is the supported inbound path (RING2_NET.md "Reaching the guest from
+the host"): slirp's hostfwd carries TCP, UDP and unix sockets, not ICMP, so
+the host cannot ping the guest. udp-recv checks that the forward is
+installed and reaches the guest.
+
 Then `exit` as above.
 """
 
@@ -634,9 +639,13 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
     want = _from_line(host.send_port, b"datagram-1")
     con.type_line(f"udp-recv {port} ; echo $?")
     out = _feed_until(con, host, b"datagram-1", timeout)
+    # The supported inbound path: slirp binds the hostfwd's host port and
+    # re-originates the datagram in the guest. ICMP has no hostfwd, so the
+    # host pinged nothing in (RING2_NET.md "Reaching the guest from the
+    # host"); this UDP delivery is the check.
     fails += _ok(out is not None and _listing(_lines(out[: -len(PROMPT)])) == [want.decode(), "0"],
                  f"`udp-recv {port}` prints the host's datagram through hostfwd=udp "
-                 f"(`{want.decode()}`) and exits 0", out)
+                 f"(`{want.decode()}`) and exits 0: the supported inbound path", out)
 
     # Two live binds of one port. The job and the next command race to bind
     # it, so neither is assumed first: the second one exits 17 with

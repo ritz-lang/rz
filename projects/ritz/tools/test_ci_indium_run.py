@@ -23,11 +23,17 @@ These tests pin the Makefile's expanded QEMU command lines:
   * the Makefile's NET_DEV and test_msix_boot.sh's NIC line are one device:
     the pin fails if either drifts;
   * README and `make help` say `make -C projects/indium shell`, then
-    `ping 10.0.2.2`.
+    `ping 10.0.2.2`;
+  * inbound reachability (AGAST #5447): the shell's documented forward is
+    `hostfwd=udp`, and a real QEMU accepts the TCP and UDP rules but refuses
+    an ICMP one. Slirp cannot carry inbound ICMP, so the host pings nothing
+    in by design; `RING2_NET.md` and the README say so.
 
 The targets are expanded with `make -n` (a dry run): the printed recipes are
 exactly what make would run, with no QEMU, OVMF, kernel or userspace build
-needed.
+needed. The inbound-hostfwd measurement is the exception: it starts the real
+QEMU with `-machine none` and no guest to show which `hostfwd` protocols
+slirp accepts, and skips when `qemu-system-x86_64` is not installed.
 
 Run with:
     python3 -m pytest projects/ritz/tools/test_ci_indium_run.py -q
@@ -36,6 +42,8 @@ Run with:
 from __future__ import annotations
 
 import re
+import shutil
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -51,7 +59,15 @@ REPO = ci_local.REPO_ROOT
 INDIUM = REPO / "projects" / "indium"
 MAKEFILE = INDIUM / "Makefile"
 MSIX_SCRIPT = REPO / "projects" / "harland" / "tools" / "test_msix_boot.sh"
+RING2_NET = REPO / "projects" / "harland" / "docs" / "RING2_NET.md"
 README = INDIUM / "README.md"
+
+# The shell machine's documented inbound forward (RING2_NET.md "Reaching the
+# guest from the host"): slirp's hostfwd carries TCP, UDP and unix sockets,
+# not ICMP, so the reachability check is UDP. shell_session.py --net fills
+# @PORT@ in and holds the port.
+SHELL_NETDEV = "user,id=net0,hostfwd=udp:127.0.0.1:@PORT@-:@PORT@"
+QEMU = shutil.which("qemu-system-x86_64")
 
 # The device line, in one place: the Makefile's NET_DEV. test_msix_boot.sh's
 # virtio NIC is pinned to it below, so the vtd-shell gate boot and a hand-run
@@ -65,14 +81,17 @@ UEFI_TARGETS = ("run", "run-uefi", "shell", "debug-uefi")
 BIOS_TARGETS = ("run-iso", "debug")
 
 
-def _make(target: str, *, dry_run: bool = True) -> subprocess.CompletedProcess:
+def _make(target: str, *, dry_run: bool = True,
+          variables: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     """Expand (or run) one indium target. OVMF_CODE is pinned so the
     Makefile's firmware search never runs; QEMU_DISPLAY is empty so the
-    shell target needs no display."""
+    shell target needs no display. `variables` are make command-line
+    overrides, one `NAME=value` each."""
     cmd = ["make", "--no-print-directory", "-C", str(INDIUM)]
     if dry_run:
         cmd.append("-n")
     cmd += [target, "OVMF_CODE=/x/OVMF_CODE.fd", "QEMU_DISPLAY="]
+    cmd += [f"{name}={value}" for name, value in (variables or {}).items()]
     return subprocess.run(cmd, capture_output=True, text=True, timeout=120)
 
 
@@ -162,3 +181,89 @@ def test_help_says_how_to_ping():
     help_out = _make("help", dry_run=False)
     assert help_out.returncode == 0, help_out.stderr
     assert "shell" in help_out.stdout and "10.0.2.2" in help_out.stdout
+
+
+# --------------------------------------------------------------------------
+# Inbound reachability (AGAST #5447). Outbound ping works because slirp
+# proxies a guest-initiated echo; inbound needs a forward, and slirp's is
+# hostfwd, TCP/UDP/unix only. The supported path is that forward, and these
+# pin it: the shell machine's argv carries the UDP rule, and the real QEMU
+# refuses an ICMP one. The guest-delivery half runs as shell_session.py
+# --net in the vtd-shell boot (RING2_NET.md "Reaching the guest from the
+# host").
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_readme_says_inbound_is_hostfwd_not_icmp():
+    """A host ping to the guest is not a bug to chase: slirp has no ICMP
+    forward, so the README names the supported path instead."""
+    readme = README.read_text()
+    assert "hostfwd" in readme
+    assert "ICMP" in readme
+
+
+@pytest.mark.integration
+def test_shell_hostfwd_is_the_udp_reachability_check():
+    """The shell machine's documented forward is UDP, on the translating
+    machine the guest's netd needs, and no ICMP rule sneaks in."""
+    r = _make("print-shell-qemu", dry_run=False, variables={"NETDEV": SHELL_NETDEV})
+    assert r.returncode == 0, r.stderr
+    argv = r.stdout.split()
+    qemu = " ".join(argv)
+    assert f"-device {NET_DEV}" in qemu, qemu
+    assert MACHINE in qemu and IOMMU in qemu, qemu
+    assert argv.count("-netdev") == 1, argv
+    assert SHELL_NETDEV in argv, argv
+    assert not any("hostfwd=icmp" in arg for arg in argv), argv
+
+
+def _free_port(kind: int) -> int:
+    """A host port free for `kind` right now. The probe is released before
+    QEMU binds it, the same small race shell_session.claim_fwd_port avoids
+    with a lock; here the rule only has to parse, not hold the port long."""
+    with socket.socket(socket.AF_INET, kind) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def _qemu_hostfwd(rule: str, timeout: float) -> tuple[int | None, str]:
+    """Start QEMU with one user-net hostfwd and nothing to boot. Returns
+    (exit status, stderr); status None means QEMU accepted the rule and
+    kept running until it was killed."""
+    p = subprocess.Popen(
+        [QEMU, "-machine", "none", "-display", "none",
+         "-netdev", f"user,id=n0,hostfwd={rule}"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        _, err = p.communicate(timeout=timeout)
+        return p.returncode, err
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.communicate()
+        return None, ""
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(QEMU is None, reason="qemu-system-x86_64 is not installed")
+def test_slirp_hostfwd_accepts_tcp_and_udp_but_not_icmp():
+    """AGAST #5447, measured on QEMU 10.2.1 / libslirp 4.9.1: slirp's
+    hostfwd grammar is tcp, udp and unix. An ICMP forward is a startup
+    error, which is why the host cannot ping the guest on a user network;
+    fixing it is not a netd change."""
+    rc, err = _qemu_hostfwd(f"icmp:127.0.0.1:{_free_port(socket.SOCK_DGRAM)}-:9", 15)
+    assert rc not in (None, 0), "QEMU accepted an ICMP hostfwd"
+    assert "host forwarding rule" in err.lower(), err
+    for proto, kind in (("udp", socket.SOCK_DGRAM), ("tcp", socket.SOCK_STREAM)):
+        port = _free_port(kind)
+        rc, err = _qemu_hostfwd(f"{proto}:127.0.0.1:{port}-:{port}", 1.5)
+        assert rc is None, f"QEMU refused a {proto} hostfwd: {err}"
+
+
+@pytest.mark.unit
+def test_ring2_net_documents_the_inbound_path():
+    doc = RING2_NET.read_text()
+    assert "Reaching the guest from the host" in doc
+    assert "Bad protocol name" in doc
+    assert "hostfwd" in doc and "ICMP" in doc

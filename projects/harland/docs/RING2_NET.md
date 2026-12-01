@@ -773,6 +773,17 @@ The first cutover runs four ring-3 programs. They are distribution apps in `proj
 
 A second bind of a port that is already live fails inside the service with `Errno.Exist` (-17). The program exits non-zero and holds no new handle.
 
+### Reaching the guest from the host
+
+Outbound works because the guest starts it: an echo to the gateway or an internet host is proxied by slirp, which answers as if the guest sat behind NAT. Inbound does not, and the difference is in QEMU, not netd. The guest's `10.0.2.15` is slirp's private address inside the QEMU process and no host interface is on `10.0.2.0/24`, so a host packet to it follows the host's own route and never enters QEMU. Inbound traffic needs an explicit forward, and slirp's `hostfwd` grammar is `[tcp|udp|unix]:...-...` only; `guestfwd` is TCP only. Measured on QEMU 10.2.1 / libslirp 4.9.1 (2026-12-01), `-netdev user,hostfwd=icmp:...` stops QEMU at startup with `Invalid host forwarding rule ... (Bad protocol name)`. There is no ICMP forward, so a host `ping` to the guest cannot work on a QEMU user network. That is the harness, not the guest: `NetSvc.on_icmp` answers an echo request with an echo reply (`system/src/netsvc.ritz`), and the wire in "Rollout" pings it.
+
+The supported inbound paths are:
+
+- **UDP or TCP `hostfwd`** to a guest service: a datagram or connection the host sends to `127.0.0.1:PORT` is re-originated in the guest as `10.0.2.15:PORT`. `shell_session.py --net` (`test_msix_boot.sh`'s vtd-shell boot) is the reachability check: the host sends through `hostfwd=udp`, slirp binds the host port, and the guest's `udp-recv` prints the datagram. TCP is in QEMU's grammar, but no guest service listens until netd's TCP milestone, so the check is UDP until then.
+- **A Layer-2 peer** for ICMP and any other protocol: put the NIC on a QEMU hub with a `-netdev dgram` or `socket` peer (the Rollout wire: `tools/net_latency_wire.py` ARPs for `10.0.2.200` and sends echo requests), or a tap/bridge. These inject frames, so every protocol works, but the peer is host-local and they are not hostfwd rules.
+
+A container adds a hop, not a protocol: publish the same `hostfwd` port from the container, and the container-to-guest hop is still slirp's `hostfwd`. An EC2/ENA boot is different: the guest holds a real VPC address and a peer pings it directly (`boot-logs/README.md`).
+
 ## Rollout
 
 The performance gate in `RING1_DRIVER.md` Rollout measures this service against the in-kernel stack before it builds further. `projects/harland/tools/net_latency.sh` runs it (`make -C projects/harland net-latency`; the script's header lists the knobs). It is local only and is not a CI step. Each run records its own date, host, and accelerator.

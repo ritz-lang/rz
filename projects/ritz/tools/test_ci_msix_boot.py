@@ -1308,6 +1308,11 @@ def test_vtd_shell_net_session_passes(tree):
     assert "PASS: `ping -c 3 10.0.2.2`" in shell
     assert "PASS: `ping -6 -c 3 fec0::2`" in shell
     assert "PASS: the host listener on" in shell and "got one datagram `hello`" in shell
+    # The supported inbound path (AGAST #5447): the host's datagram crosses
+    # the hostfwd into the guest. Slirp has no ICMP forward, so this UDP
+    # delivery is the inbound reachability check.
+    assert "prints the host's datagram through hostfwd=udp" in shell
+    assert "the supported inbound path" in shell
     assert "a second bind of live port" in shell and "FAIL" not in shell
     assert shell.count("from a new process rebinds the port") == 6
     assert "PASS: the kernel handed the frame seat to /bin/netd (pid 2)" in shell
