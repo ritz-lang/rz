@@ -1,0 +1,255 @@
+# tr: translate, delete, or squeeze characters from standard input.
+#
+# SET1 and SET2 are expanded before use: `a-z` is a range, `[:alpha:]` and
+# friends are character classes, and `\n`, `\t`, `\r`, `\\` and `\0` are
+# escapes. With two sets the characters of SET1 are translated to the
+# characters of SET2 at the same position; when SET2 is shorter its last
+# character is repeated. `-d` deletes the characters of SET1. `-s` squeezes
+# runs of repeated characters: of SET2 when translating, of SET1 otherwise.
+# `-d -s SET1 SET2` deletes SET1 and then squeezes SET2. `--` ends flags.
+
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import coreutils.tool {
+    EXIT_FAIL, EXIT_OK, EXIT_USAGE, ToolOutput,
+    help_output, read_input, report_read_error, wants_help
+}
+
+const USAGE: StrView = "tr: translate, delete, or squeeze\nusage: tr [-d] [-s] SET1 [SET2]\n"
+
+const TABLE_LEN: i64 = 256
+
+fn is_alpha(b: u8) -> bool
+    (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z')
+
+fn is_digit(b: u8) -> bool
+    b >= '0' and b <= '9'
+
+fn is_space(b: u8) -> bool
+    b == ' ' or (b >= '\t' and b <= '\r')
+
+fn class_contains(name: StrView, b: u8) -> bool
+    if name.eq("alpha")
+        return is_alpha(b)
+    if name.eq("digit")
+        return is_digit(b)
+    if name.eq("alnum")
+        return is_alpha(b) or is_digit(b)
+    if name.eq("upper")
+        return b >= 'A' and b <= 'Z'
+    if name.eq("lower")
+        return b >= 'a' and b <= 'z'
+    if name.eq("space")
+        return is_space(b)
+    if name.eq("blank")
+        return b == ' ' or b == '\t'
+    if name.eq("punct")
+        return b > ' ' and b < 127 and not is_alpha(b) and not is_digit(b)
+    if name.eq("xdigit")
+        return is_digit(b) or (b >= 'a' and b <= 'f') or (b >= 'A' and b <= 'F')
+    if name.eq("cntrl")
+        return b < 32 or b == 127
+    if name.eq("print")
+        return b >= 32 and b < 127
+    if name.eq("graph")
+        return b > 32 and b < 127
+    false
+
+# The index of the `:` that closes a `[:name:]`, or -1.
+fn class_end(set: StrView, from: i64) -> i64
+    var i: i64 = from
+    while i + 1 < set.len
+        if set.get(i) == ':' and set.get(i + 1) == ']'
+            return i
+        i += 1
+    -1
+
+fn escape_byte(c: u8) -> Option<u8>
+    if c == 'n'
+        return Some('\n')
+    if c == 't'
+        return Some('\t')
+    if c == 'r'
+        return Some('\r')
+    if c == '\\'
+        return Some('\\')
+    if c == '0'
+        return Some(0)
+    None
+
+# `name` expanded: every byte the class holds, in ascending order.
+fn append_class(seq: @&Vec<u8>, name: StrView)
+    var b: i64 = 0
+    while b < TABLE_LEN
+        if class_contains(name, b as u8)
+            seq.push(b as u8)
+        b += 1
+
+# The bytes of a set, in the order tr maps them. Duplicates are kept so a
+# later translation of the same character wins.
+fn expand_set(set: StrView) -> Vec<u8>
+    var seq: Vec<u8> = vec_new<u8>()
+    var i: i64 = 0
+    while i < set.len
+        let c: u8 = set.get(i)
+        if c == '[' and i + 1 < set.len and set.get(i + 1) == ':'
+            let close: i64 = class_end(set, i + 2)
+            if close >= 0
+                append_class(@&seq, set.slice(i + 2, close))
+                i = close + 2
+                continue
+        if c == '\\' and i + 1 < set.len
+            match escape_byte(set.get(i + 1))
+                Some(b) => seq.push(b)
+                None => seq.push(set.get(i + 1))
+            i += 2
+            continue
+        if i + 2 < set.len and set.get(i + 1) == '-'
+            var lo: i64 = c as i64
+            var hi: i64 = set.get(i + 2) as i64
+            if lo > hi
+                let swap: i64 = lo
+                lo = hi
+                hi = swap
+            var b: i64 = lo
+            while b <= hi
+                seq.push(b as u8)
+                b += 1
+            i += 3
+            continue
+        seq.push(c)
+        i += 1
+    seq
+
+fn zero_table() -> Vec<u8>
+    var t: Vec<u8> = vec_with_cap<u8>(TABLE_LEN)
+    var i: i64 = 0
+    while i < TABLE_LEN
+        t.push(0)
+        i += 1
+    t
+
+fn identity_map() -> Vec<u8>
+    var t: Vec<u8> = vec_with_cap<u8>(TABLE_LEN)
+    var i: i64 = 0
+    while i < TABLE_LEN
+        t.push(i as u8)
+        i += 1
+    t
+
+fn member_of(seq: @Vec<u8>) -> Vec<u8>
+    var m: Vec<u8> = zero_table()
+    var i: i64 = 0
+    while i < seq.len()
+        m.set(seq.get(i) as i64, 1)
+        i += 1
+    m
+
+# Map each byte of `from` to the byte of `to` at the same position; when
+# `to` runs out, repeat its last byte.
+fn fill_map(map: @&Vec<u8>, from: @Vec<u8>, to: @Vec<u8>)
+    if to.is_empty()
+        return
+    let last: i64 = to.len() - 1
+    var i: i64 = 0
+    while i < from.len()
+        let target: u8 = to.get(if i < to.len() then i else last)
+        map.set(from.get(i) as i64, target)
+        i += 1
+
+fn transform(
+    input: StrView,
+    map: @Vec<u8>,
+    deleting: bool,
+    del: @Vec<u8>,
+    squeezing: bool,
+    squeeze: @Vec<u8>
+) -> String
+    var out: String = string_new()
+    var prev: i64 = -1
+    var i: i64 = 0
+    while i < input.len
+        let raw: u8 = input.get(i)
+        i += 1
+        if deleting and del.get(raw as i64) != 0
+            continue
+        let b: u8 = map.get(raw as i64)
+        if squeezing and squeeze.get(b as i64) != 0 and prev == b as i64
+            continue
+        out.push(b)
+        prev = b as i64
+    out
+
+fn usage() -> ToolOutput
+    var err: String = string_new()
+    err.push_str("usage: tr [-d] [-s] SET1 [SET2]\n")
+    ToolOutput { status: EXIT_USAGE, out: string_new(), err: err }
+
+# `tr` over an explicit input, for callers that already have the bytes.
+pub fn tr_run_with(args: Span<StrView>, input: StrView) -> ToolOutput
+    if wants_help(args)
+        return help_output(USAGE)
+    var deleting: bool = false
+    var squeezing: bool = false
+    var first: i64 = 1
+    while first < args.len
+        let tok: StrView = args[first]
+        if tok.eq("--")
+            first += 1
+            break
+        if not tok.starts_with("-") or tok.eq("-")
+            break
+        var j: i64 = 1
+        while j < tok.len
+            let c: u8 = tok.get(j)
+            if c == 'd'
+                deleting = true
+            else if c == 's'
+                squeezing = true
+            else
+                return usage()
+            j += 1
+        first += 1
+    if first >= args.len
+        return usage()
+    let set1: StrView = args[first]
+    let has_two: bool = first + 1 < args.len
+    let set2: StrView = if has_two then args[first + 1] else ""
+    if first + 2 < args.len
+        return usage()
+    let seq1: Vec<u8> = expand_set(set1)
+    if deleting and has_two and not squeezing
+        return usage()
+    let translating: bool = has_two and not deleting
+    var map: Vec<u8> = identity_map()
+    var seq2: Vec<u8> = vec_new<u8>()
+    if has_two
+        seq2 = expand_set(set2)
+    if translating
+        fill_map(@&map, @seq1, @seq2)
+    var del: Vec<u8> = zero_table()
+    if deleting
+        del = member_of(@seq1)
+    var squeeze: Vec<u8> = zero_table()
+    if squeezing
+        if has_two
+            squeeze = member_of(@seq2)
+        else
+            squeeze = member_of(@seq1)
+    let out: String = transform(input, @&map, deleting, @&del, squeezing, @&squeeze)
+    ToolOutput { status: EXIT_OK, out: out, err: string_new() }
+
+# `tr`'s output for `args` (argv, including the program name).
+pub fn tr_run(args: Span<StrView>) -> ToolOutput
+    if wants_help(args)
+        return help_output(USAGE)
+    match read_input("-")
+        Ok(text) => tr_run_with(args, text.as_view())
+        Err(e) =>
+            var err: String = string_new()
+            report_read_error(@&err, "tr", "-", e)
+            ToolOutput { status: EXIT_FAIL, out: string_new(), err: err }
