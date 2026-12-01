@@ -15,6 +15,7 @@ import os
 import re
 import sys
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import ClassVar, Dict, Optional, Tuple, List, Union, Set, Iterator
 from llvmlite import ir
 import ritz_ast as rast
@@ -923,6 +924,13 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self._current_source_file: Optional[str] = None  # Set in emit_module
         # Fns whose cached IR emit() splices in: no body emitted (per-fn cache).
         self._cached_fn_names: Set[str] = set()
+        # Free fns a monomorphised instance calls but this file does not
+        # define, by name.  A standalone runtime-linked object defines each
+        # one itself, its body from the callee's source, so the .ll links.
+        self._instance_callees: Dict[str, rast.FnDef] = {}
+        self._emitting_instance: bool = False
+        # Callee source file -> its parsed module, for the bodies above.
+        self._callee_sources: Dict[str, rast.Module] = {}
 
         # Struct layout registry (computed field offsets with proper alignment)
         self.struct_registry = StructRegistry()
@@ -2902,6 +2910,11 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 or getattr(self, 'bench_mode', False)) \
                 and not getattr(self, 'no_runtime', False):
             self._emit_start_function()
+
+        # The free fns the instances emitted above called, each defined here
+        # from its own module's source, so this object links without those
+        # modules' objects.
+        self._emit_instance_callees()
 
         # Emit memset if we used the llvm.memset intrinsic (needed for -nostdlib
         # linking).  --no-runtime too (AGAST #1326): build.py compiles every
@@ -5549,6 +5562,103 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         fn = self._emit_function_body(fn_def)
         fn.linkage = 'available_externally'
 
+    def _note_instance_callee(self, fn_def: object) -> None:
+        """A monomorphised instance calls free `fn_def`; this object defines
+        it.
+
+        An instance is emitted in the file that instantiates it, and its
+        free calls name what its *defining* module imports -- which the
+        consumer need not import, and whose object the consumer's link need
+        not contain.  A generic that copies bytes calls `ritzlib.str`'s
+        `memcpy`, and the file that instantiates it need not import
+        `ritzlib.str`.  So a callee whose body is self-contained
+        (module_interface.body_is_self_contained) is defined here too,
+        `linkonce_odr` (the defining object's strong copy wins when it is
+        linked; a lone .ll still links).  A callee that calls or reads its
+        own module's names stays external: its module's object must be
+        linked, as for any import.
+
+        Only a standalone runtime-linked compile does this.  A
+        `--no-runtime` object and a test, fuzz or bench harness are linked
+        with every import's object, so their IR stays lean.
+        """
+        if (not self._emitting_instance or self.no_runtime
+                or self._current_source_file is None
+                or self.test_mode or self.fuzz_mode or self.bench_mode
+                or not isinstance(fn_def, rast.FnDef)):
+            return
+        if (getattr(fn_def, 'is_decl', False)
+                or getattr(fn_def, 'is_monomorphized', False)
+                or getattr(fn_def, 'generated', False)
+                or getattr(fn_def, 'is_extern', False)
+                or getattr(fn_def, 'is_async', False)
+                or fn_def.name.endswith('$poll')):
+            return
+        source = getattr(fn_def, 'source_file', None)
+        if (not source or source.startswith('<')
+                or self._same_file(source, self._current_source_file)):
+            return
+        # An [[inline]] import already has a body here, available_externally.
+        if self._inline_import(fn_def) or fn_def.name in self._cached_fn_names:
+            return
+        self._instance_callees.setdefault(fn_def.name, fn_def)
+
+    @staticmethod
+    def _same_file(a: Optional[str], b: Optional[str]) -> bool:
+        if not a or not b:
+            return False
+        return os.path.realpath(a) == os.path.realpath(b)
+
+    def _callee_with_body(self, fn_def: rast.FnDef) -> Optional[rast.FnDef]:
+        """`fn_def` with its body, parsed from its source when the interface
+        cache stripped it.
+
+        A non-generic, non-inline import arrives as a declaration: its body
+        is not in the importer's IR (module_interface).  Whether an entry
+        was stripped depends on the interface-cache state, so the callee's
+        own source is the one body that is always available.
+        """
+        body = getattr(fn_def, 'body', None)
+        if body is not None and (body.stmts or body.expr is not None):
+            return fn_def
+        source = getattr(fn_def, 'source_file', None)
+        if not source:
+            return None
+        module = self._callee_sources.get(source)
+        if module is None:
+            try:
+                module = module_interface.parse_source(
+                    Path(source).read_text(), source)
+            except OSError:
+                return None   # gone since the import resolved; the link says so
+            self._callee_sources[source] = module
+        for item in module.items:
+            if not (isinstance(item, rast.FnDef) and item.name == fn_def.name):
+                continue
+            if getattr(item, 'is_async', False):
+                continue   # a state machine, transformed elsewhere
+            # Another OS's variant of the same name (import_resolver.target_key
+            # keeps one per target; the source parse has them all).
+            if (item.get_attr_value('target_os'), item.get_attr_value('target_arch')) \
+                    != (fn_def.get_attr_value('target_os'), fn_def.get_attr_value('target_arch')):
+                continue
+            return item
+        return None
+
+    def _emit_instance_callees(self) -> None:
+        """Define the free fns recorded by `_note_instance_callee`."""
+        was_instance = self._emitting_instance
+        self._emitting_instance = False
+        try:
+            for fn_def in self._instance_callees.values():
+                full = self._callee_with_body(fn_def)
+                if full is None or not module_interface.body_is_self_contained(full):
+                    continue
+                fn = self._emit_function_body(full)
+                fn.linkage = 'linkonce_odr'
+        finally:
+            self._emitting_instance = was_instance
+
     def _should_emit_body(self, item: rast.Item) -> bool:
         """Does this module emit `item`'s body (defines_body)?  Not a fn
         whose cached IR is spliced in afterwards (_cached_fn_names)."""
@@ -5770,6 +5880,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         test, `let metrics = font.glyph_metrics(0)` in the next).
         """
         saved_ritz_types = dict(self.ritz_types)
+        saved_instance = self._emitting_instance
         self._emit_span = getattr(fn_def, 'span', None)
         try:
             fn = self._emit_function_body_inner(fn_def)
@@ -5778,6 +5889,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             raise add_notes(error, fn_def)
         finally:
             self.ritz_types = saved_ritz_types
+            self._emitting_instance = saved_instance
             self._emit_span = None
         err = frame_too_large(display_name(fn_def.name), fn)
         if err is not None:
@@ -5805,6 +5917,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             fn.linkage = 'internal'
 
         self.current_fn = fn
+        self._emitting_instance = bool(getattr(fn_def, 'is_monomorphized', False))
 
         # Set current debug scope
         if self.emit_debug and fn_def.name in self.di_subprograms:
