@@ -1,0 +1,237 @@
+# test/test_status_cmd.ritz - `deckard status` against real git.
+#
+# The short form is porcelain v1, so it must equal `git status --porcelain`
+# byte for byte on a mixed tree. The long form is checked for the parts a
+# script or a reader depends on: the branch line, the unborn hint, the three
+# sections, tab-indented entries and collapsed untracked directories. Status
+# exits 0 whenever the repository can be read.
+
+import ritzlib.fs {
+    mkdir,
+    path_join,
+    remove_dir_all,
+    unlink,
+    write_file,
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.process { ProcessResult }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, buf_contains, buf_eq, exec_capture, sandbox_path }
+
+const GIT: StrView = "/usr/bin/git"
+const DIR_MODE: i32 = 493          # 0755
+
+fn test_env() -> [9]StrView
+    [
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "LC_ALL=C",
+        "GIT_AUTHOR_NAME=A U Thor",
+        "GIT_AUTHOR_EMAIL=author@example.com",
+        "GIT_COMMITTER_NAME=C O Mitter",
+        "GIT_COMMITTER_EMAIL=committer@example.com",
+        "GIT_AUTHOR_DATE=1700000000 +0000",
+        "GIT_COMMITTER_DATE=1700000100 +0000"
+    ]
+
+fn empty_capture() -> Captured
+    let status: ProcessResult = ProcessResult { exit_code: -1, signaled: 0, signal: 0 }
+    Captured { status: status, out: vec_new<u8>(), err: vec_new<u8>() }
+
+[[test_helper]]
+fn run(bin: StrView, args: Span<StrView>, env: Span<StrView>) -> Captured
+    match exec_capture(bin, args, env, "")
+        Ok(c) => c
+        Err(_) =>
+            assert false, "the child process spawns"
+            empty_capture()
+
+# True when the captured output contains `needle`.
+[[test_helper]]
+fn has(out: Span<u8>, needle: StrView) -> bool
+    buf_contains(out, needle.as_bytes())
+
+[[test_helper]]
+fn run_ok(bin: StrView, args: Span<StrView>, env: Span<StrView>) -> Captured
+    let c: Captured = run(bin, args, env)
+    if c.status.exit_code != 0
+        assert false, "the child process exits 0"
+    c
+
+# A fresh sandbox directory holding an initialised repository.
+[[test_helper]]
+fn fresh_repo(suffix: StrView) -> String
+    let root: String = sandbox_path("5414status", suffix)
+    match remove_dir_all(root.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    match mkdir(root.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sandbox root is created"
+            return root
+    let env: [9]StrView = test_env()
+    let args: [6]StrView = ["-C", root.as_view(), "init", "-q", "-b", "main"]
+    run_ok(GIT, @args, @env)
+    root
+
+[[test_helper]]
+fn put(root: StrView, rel: StrView, text: StrView)
+    let path: String = path_join(root, rel)
+    match write_file(path.as_view(), text)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch file writes"
+
+[[test_helper]]
+fn make_dir(root: StrView, rel: StrView)
+    let path: String = path_join(root, rel)
+    match mkdir(path.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch directory is created"
+
+[[test_helper]]
+fn remove(root: StrView, rel: StrView)
+    let path: String = path_join(root, rel)
+    match unlink(path.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch file is removed"
+
+# `git -C root <args...>`.
+[[test_helper]]
+fn git_run(root: StrView, args: Span<StrView>, env: Span<StrView>) -> Captured
+    var full: Vec<StrView> = vec_new<StrView>()
+    full.push("-C")
+    full.push(root)
+    for i in 0..args.len
+        full.push(args.get(i))
+    run_ok(GIT, span_from_vec<StrView>(@full), env)
+
+# `./deckard -C root <args...>`.
+[[test_helper]]
+fn deckard_ok(root: StrView, args: Span<StrView>, env: Span<StrView>) -> Captured
+    var full: Vec<StrView> = vec_new<StrView>()
+    full.push("-C")
+    full.push(root)
+    for i in 0..args.len
+        full.push(args.get(i))
+    run_ok("./deckard", span_from_vec<StrView>(@full), env)
+
+# The scratch repository the mixed-state tests start from: two tracked files
+# committed, one modified and one deleted in the worktree, one staged change
+# and two kinds of untracked path.
+[[test_helper]]
+fn mixed_repo(suffix: StrView) -> String
+    let root: String = fresh_repo(suffix)
+    let env: [9]StrView = test_env()
+    put(root.as_view(), "a.txt", "a\n")
+    put(root.as_view(), "b.txt", "b\n")
+    put(root.as_view(), "c.txt", "c\n")
+    let add: [4]StrView = ["add", "a.txt", "b.txt", "c.txt"]
+    git_run(root.as_view(), @add, @env)
+    let commit: [4]StrView = ["commit", "-q", "-m", "base"]
+    git_run(root.as_view(), @commit, @env)
+    put(root.as_view(), "a.txt", "a changed\n")
+    remove(root.as_view(), "b.txt")
+    put(root.as_view(), "c.txt", "c staged\n")
+    let stage: [2]StrView = ["add", "c.txt"]
+    git_run(root.as_view(), @stage, @env)
+    put(root.as_view(), "d.txt", "d\n")
+    make_dir(root.as_view(), "untracked_dir")
+    put(root.as_view(), "untracked_dir/x.txt", "x\n")
+    root
+
+[[test]]
+fn test_status_short_equals_git_porcelain_on_a_mixed_tree() -> i32
+    let root: String = mixed_repo("mixed")
+    let env: [9]StrView = test_env()
+    let short: [2]StrView = ["status", "--short"]
+    let ours: Captured = deckard_ok(root.as_view(), @short, @env)
+    let porcelain: [2]StrView = ["status", "--porcelain"]
+    let oracle: Captured = git_run(root.as_view(), @porcelain, @env)
+    assert buf_eq(ours.output(), oracle.output()), "porcelain matches git"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_status_short_collapses_an_untracked_directory() -> i32
+    let root: String = fresh_repo("collapsed")
+    let env: [9]StrView = test_env()
+    make_dir(root.as_view(), "d")
+    put(root.as_view(), "d/x.txt", "x\n")
+    put(root.as_view(), "d/y.txt", "y\n")
+    make_dir(root.as_view(), "d/sub")
+    put(root.as_view(), "d/sub/z.txt", "z\n")
+    let short: [2]StrView = ["status", "--short"]
+    let ours: Captured = deckard_ok(root.as_view(), @short, @env)
+    assert buf_eq(ours.output(), "?? d/\n".as_bytes()), "one line names the directory"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_status_is_empty_and_exits_zero_on_a_clean_tree() -> i32
+    let root: String = fresh_repo("clean")
+    let env: [9]StrView = test_env()
+    put(root.as_view(), "a.txt", "a\n")
+    let add: [2]StrView = ["add", "a.txt"]
+    git_run(root.as_view(), @add, @env)
+    let commit: [4]StrView = ["commit", "-q", "-m", "base"]
+    git_run(root.as_view(), @commit, @env)
+    let short: [2]StrView = ["status", "--short"]
+    let ours: Captured = deckard_ok(root.as_view(), @short, @env)
+    assert ours.output().len == 0, "a clean tree prints nothing in short form"
+    let long: [1]StrView = ["status"]
+    let shown: Captured = deckard_ok(root.as_view(), @long, @env)
+    assert buf_contains(shown.output(), "On branch main\n".as_bytes()), "the branch is named"
+    assert has(shown.output(), "nothing to commit, working tree clean\n"), "the tree is clean"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_status_long_names_an_unborn_branch() -> i32
+    let root: String = fresh_repo("unborn")
+    let env: [9]StrView = test_env()
+    let long: [1]StrView = ["status"]
+    let shown: Captured = deckard_ok(root.as_view(), @long, @env)
+    assert buf_contains(shown.output(), "On branch main\n".as_bytes()), "the branch is named"
+    assert buf_contains(shown.output(), "No commits yet\n".as_bytes()), "nothing is committed yet"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_status_short_hides_ignored_files() -> i32
+    let root: String = fresh_repo("ignored")
+    let env: [9]StrView = test_env()
+    put(root.as_view(), ".gitignore", "*.log\n")
+    put(root.as_view(), "keep.txt", "keep\n")
+    put(root.as_view(), "skip.log", "skip\n")
+    let short: [2]StrView = ["status", "--short"]
+    let ours: Captured = deckard_ok(root.as_view(), @short, @env)
+    let porcelain: [2]StrView = ["status", "--porcelain"]
+    let oracle: Captured = git_run(root.as_view(), @porcelain, @env)
+    assert buf_eq(ours.output(), oracle.output()), "ignored paths stay hidden"
+    assert not buf_contains(ours.output(), "skip.log".as_bytes()), "the ignored file is absent"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_status_long_groups_the_three_change_kinds() -> i32
+    let root: String = mixed_repo("sections")
+    let env: [9]StrView = test_env()
+    let long: [1]StrView = ["status"]
+    let shown: Captured = deckard_ok(root.as_view(), @long, @env)
+    assert buf_contains(shown.output(), "Changes to be committed:\n".as_bytes()), "staged group"
+    assert buf_contains(shown.output(), "\tmodified:   c.txt\n".as_bytes()), "a staged modification"
+    assert has(shown.output(), "Changes not staged for commit:\n"), "unstaged group"
+    assert has(shown.output(), "git add/rm <file>"), "a deletion changes the advice"
+    assert has(shown.output(), "\tmodified:   a.txt\n"), "an unstaged modification"
+    assert buf_contains(shown.output(), "\tdeleted:    b.txt\n".as_bytes()), "an unstaged deletion"
+    assert buf_contains(shown.output(), "Untracked files:\n".as_bytes()), "untracked group"
+    assert buf_contains(shown.output(), "\td.txt\n".as_bytes()), "a tab-indented untracked file"
+    assert has(shown.output(), "\tuntracked_dir/\n"), "a collapsed untracked directory"
+    remove_dir_all(root.as_view())
+    0

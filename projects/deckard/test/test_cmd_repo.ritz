@@ -1,0 +1,212 @@
+# test/test_cmd_repo.ritz - the repository seams the commands share.
+#
+# `open_context` finds the `.git` above the current directory, `load_index`
+# and `save_index` round-trip `.git/index`, `cwd_relative` names the current
+# directory below the worktree, and the two abbreviation helpers render what
+# `git log` and a branch line show.
+
+import ritzlib.fs {
+    chdir,
+    cwd,
+    mkdir,
+    path_join,
+    remove_dir_all,
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.process { ProcessResult }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, exec_capture, sandbox_path }
+
+import lib.config { ConfigSet, config_set_new }
+import lib.index { Index, index_entry_new, index_new }
+import lib.object.id { HashKind, ObjectId }
+import src.cmd_repo {
+    RepoContext,
+    abbreviate,
+    cwd_relative,
+    load_user_config,
+    open_context,
+    short_ref_name,
+}
+
+const GIT: StrView = "/usr/bin/git"
+const DIR_MODE: i32 = 493          # 0755
+const REPO_FILE_MODE: u32 = 0x81A4      # 100644
+
+fn git_env() -> [3]StrView
+    ["GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "LC_ALL=C"]
+
+fn empty_capture() -> Captured
+    let status: ProcessResult = ProcessResult { exit_code: -1, signaled: 0, signal: 0 }
+    Captured { status: status, out: vec_new<u8>(), err: vec_new<u8>() }
+
+[[test_helper]]
+fn run_ok(bin: StrView, args: Span<StrView>, env: Span<StrView>) -> Captured
+    match exec_capture(bin, args, env, "")
+        Ok(c) =>
+            if c.status.exit_code != 0
+                assert false, "the child process exits 0"
+            c
+        Err(_) =>
+            assert false, "the child process spawns"
+            empty_capture()
+
+# A fresh sandbox directory holding an initialised repository, and the
+# process moved into it.
+[[test_helper]]
+fn enter_repo(suffix: StrView) -> String
+    let root: String = sandbox_path("5414repo", suffix)
+    match remove_dir_all(root.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    match mkdir(root.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sandbox root is created"
+            return root
+    let env: [3]StrView = git_env()
+    let args: [6]StrView = ["-C", root.as_view(), "init", "-q", "-b", "main"]
+    run_ok(GIT, @args, @env)
+    match chdir(root.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the process enters the repository"
+    # getcwd resolves the tmp path, so the commands see the same root.
+    var here: String = root
+    match cwd()
+        Ok(value) => here = value
+        Err(_) =>
+            assert false, "the current directory reads"
+    here
+
+[[test_helper]]
+fn context() -> RepoContext
+    match open_context()
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the repository opens"
+            return RepoContext { git_dir: string_new(), worktree: string_new(),
+                                  kind: HashKind.Sha1, config: config_set_new() }
+
+[[test]]
+fn test_short_ref_name_strips_only_the_heads_prefix() -> i32
+    assert short_ref_name("refs/heads/main").eq("main"), "a branch keeps its name"
+    assert short_ref_name("refs/tags/v1").eq("refs/tags/v1"), "a tag keeps its full name"
+    0
+
+[[test]]
+fn test_abbreviate_takes_the_first_hex_digits() -> i32
+    let id: ObjectId = match ObjectId.parse("ce013625030ba8dba906f756967f9e9ca394464a")
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the object id parses"
+            return 1
+    assert abbreviate(id, 7).as_view().eq("ce01362"), "git's seven-digit abbreviation"
+    0
+
+[[test]]
+fn test_open_context_finds_the_repository_above_the_cwd() -> i32
+    let root: String = enter_repo("open")
+    let ctx: RepoContext = context()
+    assert ctx.git_dir().ends_with("/.git"), "the git directory is named"
+    assert ctx.worktree().eq(root.as_view()), "the worktree is the root above it"
+    assert ctx.kind() == HashKind.Sha1, "the repository is SHA-1"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_load_and_save_index_round_trip() -> i32
+    let root: String = enter_repo("index")
+    let ctx: RepoContext = context()
+    let empty: Index = match ctx.load_index()
+        Ok(value) => value
+        Err(_) =>
+            assert false, "an absent index reads as empty"
+            return 1
+    assert empty.entry_count() == 0, "a repository before `add` has no entries"
+    let id: ObjectId = match ObjectId.parse("ce013625030ba8dba906f756967f9e9ca394464a")
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the object id parses"
+            return 1
+    var next: Index = index_new(2, ctx.kind())
+    next.add(index_entry_new("a.txt", id, REPO_FILE_MODE))
+    match ctx.save_index(@next)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the index is written"
+            return 1
+    let back: Index = match ctx.load_index()
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the written index reads back"
+            return 1
+    assert back.entry_count() == 1, "one entry round-trips"
+    match back.entry(0)
+        Some(entry) =>
+            assert entry.path.as_view().eq("a.txt"), "the path round-trips"
+            assert entry.id.same(id), "the object id round-trips"
+        None =>
+            assert false, "the entry is present"
+    remove_dir_all(root.as_view())
+    0
+
+# `git -C root config <key> <value>`.
+[[test_helper]]
+fn git_config(root: StrView, key: StrView, value: StrView)
+    var args: Vec<StrView> = vec_new<StrView>()
+    args.push("-C")
+    args.push(root)
+    args.push("config")
+    args.push(key)
+    args.push(value)
+    let env: [3]StrView = git_env()
+    run_ok(GIT, span_from_vec<StrView>(@args), @env)
+
+[[test]]
+fn test_load_user_config_reads_the_repository_file() -> i32
+    let root: String = enter_repo("config")
+    let ctx: RepoContext = context()
+    git_config(root.as_view(), "user.name", "Config Person")
+    git_config(root.as_view(), "user.email", "config@example.com")
+
+    let set: ConfigSet = match load_user_config(ctx.git_dir())
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the config loads"
+            return 1
+    match set.get_string("user.name")
+        Some(value) =>
+            assert value.eq("Config Person"), "the repository name is read"
+        None =>
+            assert false, "user.name is present"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_cwd_relative_is_empty_at_the_root_and_names_a_subdirectory() -> i32
+    let root: String = enter_repo("cwd")
+    let ctx: RepoContext = context()
+    match cwd_relative(ctx.worktree())
+        Some(rel) =>
+            assert rel.len() == 0, "the root is the empty path"
+        None =>
+            assert false, "the root is inside the worktree"
+    let sub: String = path_join(root.as_view(), "sub")
+    match mkdir(sub.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the subdirectory is created"
+    match chdir(sub.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the process enters the subdirectory"
+    match cwd_relative(ctx.worktree())
+        Some(rel) =>
+            assert rel.as_view().eq("sub"), "the subdirectory is named"
+        None =>
+            assert false, "the subdirectory is inside the worktree"
+    remove_dir_all(root.as_view())
+    0

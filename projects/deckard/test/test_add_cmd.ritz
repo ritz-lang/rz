@@ -1,0 +1,256 @@
+# test/test_add_cmd.ritz - `deckard add`, checked against real git.
+#
+# Each test builds a scratch repository, stages through `./deckard`, and
+# reads the resulting index with `git ls-files -s`: the blob IDs, modes and
+# paths must be what git would have written. Ignore rules, modifications and
+# a vanished tracked path are covered, and the unresolved-path failure.
+
+import ritzlib.fs {
+    mkdir,
+    path_join,
+    remove_dir_all,
+    symlink,
+    unlink,
+    write_file,
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.process { ProcessResult }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, buf_contains, buf_eq, exec_capture, sandbox_path }
+
+const GIT: StrView = "/usr/bin/git"
+const DECKARD: StrView = "./deckard"
+const DIR_MODE: i32 = 493          # 0755
+
+# The blob line git records for `hello\n` at mode 100644.
+const HELLO_LINE: StrView = "100644 ce013625030ba8dba906f756967f9e9ca394464a 0\ta.txt\n"
+
+fn git_env() -> [9]StrView
+    [
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "LC_ALL=C",
+        "GIT_AUTHOR_NAME=A U Thor",
+        "GIT_AUTHOR_EMAIL=author@example.com",
+        "GIT_COMMITTER_NAME=C O Mitter",
+        "GIT_COMMITTER_EMAIL=committer@example.com",
+        "GIT_AUTHOR_DATE=1700000000 +0000",
+        "GIT_COMMITTER_DATE=1700000100 +0000"
+    ]
+
+fn empty_capture() -> Captured
+    let status: ProcessResult = ProcessResult { exit_code: -1, signaled: 0, signal: 0 }
+    Captured { status: status, out: vec_new<u8>(), err: vec_new<u8>() }
+
+# Run `bin` and return its capture whatever the exit status.
+[[test_helper]]
+fn run(bin: StrView, args: Span<StrView>, env: Span<StrView>) -> Captured
+    match exec_capture(bin, args, env, "")
+        Ok(c) => c
+        Err(_) =>
+            assert false, "the child process spawns"
+            empty_capture()
+
+# Run `bin` and require exit 0; fails the calling test otherwise.
+[[test_helper]]
+fn run_ok(bin: StrView, args: Span<StrView>, env: Span<StrView>) -> Captured
+    let c: Captured = run(bin, args, env)
+    if c.status.exit_code != 0
+        assert false, "the child process exits 0"
+    c
+
+# A fresh sandbox directory holding an initialised repository.
+[[test_helper]]
+fn fresh_repo(suffix: StrView) -> String
+    let root: String = sandbox_path("5414add", suffix)
+    match remove_dir_all(root.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    match mkdir(root.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sandbox root is created"
+            return root
+    let env: [9]StrView = git_env()
+    let args: [6]StrView = ["-C", root.as_view(), "init", "-q", "-b", "main"]
+    run_ok(GIT, @args, @env)
+    root
+
+# Write `text` to `root/rel`.
+[[test_helper]]
+fn put(root: StrView, rel: StrView, text: StrView)
+    let path: String = path_join(root, rel)
+    match write_file(path.as_view(), text)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch file writes"
+
+# `./deckard -C root <args...>`.
+[[test_helper]]
+fn deckard_run(root: StrView, args: Span<StrView>, env: Span<StrView>) -> Captured
+    var full: Vec<StrView> = vec_new<StrView>()
+    full.push("-C")
+    full.push(root)
+    for i in 0..args.len
+        full.push(args.get(i))
+    run(DECKARD, span_from_vec<StrView>(@full), env)
+
+# `git -C root <args...>`.
+[[test_helper]]
+fn git_run(root: StrView, args: Span<StrView>, env: Span<StrView>) -> Captured
+    var full: Vec<StrView> = vec_new<StrView>()
+    full.push("-C")
+    full.push(root)
+    for i in 0..args.len
+        full.push(args.get(i))
+    run(GIT, span_from_vec<StrView>(@full), env)
+
+[[test]]
+fn test_add_stages_a_new_file_at_gits_blob_id() -> i32
+    let root: String = fresh_repo("new")
+    let env: [9]StrView = git_env()
+    put(root.as_view(), "a.txt", "hello\n")
+    let add: [2]StrView = ["add", "a.txt"]
+    deckard_run(root.as_view(), @add, @env)
+    let listed: [3]StrView = ["ls-files", "-s", "a.txt"]
+    let out: Captured = git_run(root.as_view(), @listed, @env)
+    assert buf_eq(out.output(), HELLO_LINE.as_bytes()), "git's mode, blob and path"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_add_rehashes_a_modified_file() -> i32
+    let root: String = fresh_repo("modified")
+    let env: [9]StrView = git_env()
+    put(root.as_view(), "a.txt", "hello\n")
+    let add: [2]StrView = ["add", "a.txt"]
+    deckard_run(root.as_view(), @add, @env)
+    put(root.as_view(), "a.txt", "hello again\n")
+    deckard_run(root.as_view(), @add, @env)
+    let hashed: [2]StrView = ["hash-object", "a.txt"]
+    let blob: Captured = git_run(root.as_view(), @hashed, @env)
+    var expected: String = string_new()
+    expected.push_str("100644 ")
+    expected.push_str(blob.output().as_strview().trim())
+    expected.push_str(" 0\ta.txt\n")
+    let listed: [3]StrView = ["ls-files", "-s", "a.txt"]
+    let out: Captured = git_run(root.as_view(), @listed, @env)
+    assert buf_eq(out.output(), expected.as_view().as_bytes()), "the new blob is staged"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_add_stages_the_removal_of_a_vanished_tracked_file() -> i32
+    let root: String = fresh_repo("removed")
+    let env: [9]StrView = git_env()
+    put(root.as_view(), "a.txt", "a\n")
+    put(root.as_view(), "b.txt", "b\n")
+    let add_both: [3]StrView = ["add", "a.txt", "b.txt"]
+    deckard_run(root.as_view(), @add_both, @env)
+    let base: [3]StrView = ["commit", "-m", "base"]
+    let made: Captured = deckard_run(root.as_view(), @base, @env)
+    assert made.status.exit_code == 0, "the base commit is made"
+    let gone: String = path_join(root.as_view(), "b.txt")
+    match unlink(gone.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the tracked file is removed"
+    let add_gone: [2]StrView = ["add", "b.txt"]
+    deckard_run(root.as_view(), @add_gone, @env)
+    let listed: [1]StrView = ["ls-files"]
+    let out: Captured = git_run(root.as_view(), @listed, @env)
+    assert buf_eq(out.output(), "a.txt\n".as_bytes()), "only a.txt remains tracked"
+    let status: [2]StrView = ["status", "--short"]
+    let shown: Captured = deckard_run(root.as_view(), @status, @env)
+    assert buf_contains(shown.output(), "D  b.txt".as_bytes()), "the removal is staged"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_add_skips_ignored_files_under_a_directory() -> i32
+    let root: String = fresh_repo("ignored")
+    let env: [9]StrView = git_env()
+    put(root.as_view(), ".gitignore", "*.log\nbuild/\n")
+    put(root.as_view(), "keep.txt", "keep\n")
+    put(root.as_view(), "skip.log", "skip\n")
+    let build: String = path_join(root.as_view(), "build")
+    match mkdir(build.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the ignored directory is created"
+    put(root.as_view(), "build/out.o", "object\n")
+    let add_all: [2]StrView = ["add", "."]
+    deckard_run(root.as_view(), @add_all, @env)
+    let listed: [1]StrView = ["ls-files"]
+    let out: Captured = git_run(root.as_view(), @listed, @env)
+    assert buf_eq(out.output(), ".gitignore\nkeep.txt\n".as_bytes()), "ignored paths stay out"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_add_stages_a_symlink_with_gits_mode() -> i32
+    let root: String = fresh_repo("symlink")
+    let env: [9]StrView = git_env()
+    put(root.as_view(), "target.txt", "hello\n")
+    let link: String = path_join(root.as_view(), "link")
+    match symlink("target.txt", link.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch symlink is created"
+    let add: [2]StrView = ["add", "link"]
+    deckard_run(root.as_view(), @add, @env)
+    let listed: [3]StrView = ["ls-files", "-s", "link"]
+    let out: Captured = git_run(root.as_view(), @listed, @env)
+    assert buf_contains(out.output(), "120000 ".as_bytes()), "a symlink is mode 120000"
+    assert buf_contains(out.output(), "\tlink\n".as_bytes()), "the link is staged"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_add_reports_a_path_that_matches_nothing() -> i32
+    let root: String = fresh_repo("missing")
+    let env: [9]StrView = git_env()
+    let add: [2]StrView = ["add", "missing.txt"]
+    let out: Captured = deckard_run(root.as_view(), @add, @env)
+    assert out.status.exit_code == 128, "an unmatched path is a fatal error"
+    assert buf_contains(out.output(), "did not match any files".as_bytes()), "the reason is named"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_add_from_a_subdirectory_resolves_against_it() -> i32
+    let root: String = fresh_repo("subdir")
+    let env: [9]StrView = git_env()
+    let sub: String = path_join(root.as_view(), "sub")
+    match mkdir(sub.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch subdirectory is created"
+    put(root.as_view(), "top.txt", "top\n")
+    put(root.as_view(), "sub/in.txt", "in\n")
+    let add_here: [2]StrView = ["add", "."]
+    deckard_run(sub.as_view(), @add_here, @env)
+    let add_parent: [2]StrView = ["add", "../top.txt"]
+    deckard_run(sub.as_view(), @add_parent, @env)
+    let listed: [1]StrView = ["ls-files"]
+    let out: Captured = git_run(root.as_view(), @listed, @env)
+    assert buf_eq(out.output(), "sub/in.txt\ntop.txt\n".as_bytes()), "paths are worktree-relative"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_add_refuses_a_path_outside_the_worktree() -> i32
+    let root: String = fresh_repo("outside")
+    let env: [9]StrView = git_env()
+    put(root.as_view(), "a.txt", "a\n")
+    let escape: [2]StrView = ["add", "../outside.txt"]
+    let out: Captured = deckard_run(root.as_view(), @escape, @env)
+    assert out.status.exit_code == 128, "an escaping path is fatal"
+    assert buf_contains(out.output(), "outside the worktree".as_bytes()), "the reason is named"
+    let absolute: [2]StrView = ["add", "/etc/passwd"]
+    let out2: Captured = deckard_run(root.as_view(), @absolute, @env)
+    assert out2.status.exit_code == 128, "an absolute path is fatal"
+    remove_dir_all(root.as_view())
+    0

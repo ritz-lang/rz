@@ -1,0 +1,232 @@
+# cmd_repo: the repository facts a command opens once and shares.
+#
+# `add`, `status` and `commit` all need the same four things: the `.git`
+# directory, the worktree root above it, the object hash kind and the
+# repository config. They also need the one read and the one atomic write of
+# `.git/index`. This module owns those seams so no command grows a private
+# copy of them.
+#
+# Config is read the way git reads it for an identity: system unless
+# `GIT_CONFIG_NOSYSTEM` is set, the files `GIT_CONFIG_GLOBAL` names (or the
+# user's own), then the repository's. The repository file alone decides the
+# object format.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, O_CREAT, O_TRUNC, O_WRONLY, fd_open }
+import ritzlib.fs {
+    cwd,
+    path_dirname,
+    path_join,
+    read_file,
+    rename,
+    unlink,
+}
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.config {
+    ConfigError,
+    ConfigLevel,
+    ConfigSet,
+    config_set_new,
+    global_config_paths,
+    system_config_path,
+}
+import lib.index { Index, index_new }
+import lib.index_io { IndexError }
+import lib.object.id { HashKind, ObjectId }
+import lib.repo { RepoError, discover_git_dir_here }
+
+const CONFIG_FILE: StrView = "config"
+const INDEX_FILE: StrView = "index"
+const LOCK_SUFFIX: StrView = ".lock"
+const FILE_MODE: i32 = 420        # 0644
+const SLASH: u8 = 47
+
+# Why a repository could not be opened for a command.
+pub enum CtxError
+    Repo(RepoError)                 # no `.git` from here to the root
+    Io(Errno)                       # a file or directory could not be read
+    Config(ConfigError)             # `.git/config` is malformed
+    BadIndex(IndexError)            # `.git/index` is malformed
+    UnknownObjectFormat(String)     # `extensions.objectFormat` is not ours
+
+impl CtxError
+    # One sentence naming the failure, for a command's fatal message.
+    pub fn describe(self: CtxError) -> String
+        var out: String = string_new()
+        match self
+            Repo(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            Io(e) =>
+                format_into(@&out, "{e.message()}")
+            Config(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            BadIndex(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            UnknownObjectFormat(kind) =>
+                format_into(@&out, "unsupported object format `{kind.as_view()}`")
+        out
+
+# The repository and config a command works on once. The config owns its
+# text, so every `StrView` it hands out lives while the context does.
+pub struct RepoContext
+    git_dir: String
+    worktree: String
+    kind: HashKind
+    config: ConfigSet
+
+impl RepoContext
+    # The `.git` directory.
+    pub fn git_dir(self: @RepoContext) -> StrView
+        self.git_dir.as_view()
+
+    # The worktree root: the directory `.git` sits under.
+    pub fn worktree(self: @RepoContext) -> StrView
+        self.worktree.as_view()
+
+    # The object hash kind the repository records.
+    pub fn kind(self: @RepoContext) -> HashKind
+        self.kind
+
+    # The repository config, lowest precedence first.
+    pub fn config(self: @RepoContext) -> @ConfigSet
+        @self.config
+
+    # The index `.git/index` holds, or an empty version 2 index when the file
+    # is absent (a repository before its first `add`).
+    pub fn load_index(self: @RepoContext) -> Result<Index, CtxError>
+        let path: String = path_join(self.git_dir(), INDEX_FILE)
+        var text: String = string_new()
+        match read_file(path.as_view())
+            Ok(value) => text = value
+            Err(e) =>
+                match e
+                    Errno.NoEnt => return Ok(index_new(2, self.kind()))
+                    _ => return Err(CtxError.Io(e))
+        match Index.parse(span_from_strview(text.as_view()), self.kind())
+            Ok(index) => Ok(index)
+            Err(e) => Err(CtxError.BadIndex(e))
+
+    # Write the index atomically: `<index>.lock` is fsynced and renamed over
+    # the file, so a reader never sees a partial index and two writers do not
+    # interleave.
+    pub fn save_index(self: @RepoContext, index: @Index) -> Result<(), CtxError>
+        let bytes: Vec<u8> = match index.to_bytes()
+            Ok(value) => value
+            Err(e) => return Err(CtxError.BadIndex(e))
+        let path: String = path_join(self.git_dir(), INDEX_FILE)
+        var lock: String = string_from(path.as_view())
+        lock.push_str(LOCK_SUFFIX)
+        match write_synced(lock.as_view(), bytes.as_view().as_bytes())
+            Ok(_) => pass
+            Err(e) =>
+                remove_temp(lock.as_view())
+                return Err(CtxError.Io(e))
+        match rename(lock.as_view(), path.as_view())
+            Ok(_) => Ok(())
+            Err(e) =>
+                remove_temp(lock.as_view())
+                Err(CtxError.Io(e))
+
+# Open the repository containing the current directory. The hash kind comes
+# from the repository's own config; the object format is not a user setting.
+pub fn open_context() -> Result<RepoContext, CtxError>
+    var git_dir: String = string_new()
+    match discover_git_dir_here()
+        Ok(value) => git_dir = value
+        Err(e) => return Err(CtxError.Repo(e))
+    let worktree: String = string_from(path_dirname(git_dir.as_view()))
+    var config: ConfigSet = config_set_new()
+    let path: String = path_join(git_dir.as_view(), CONFIG_FILE)
+    match config.load_optional(ConfigLevel.Repo, path.as_view())
+        Ok(_) => pass
+        Err(e) => return Err(CtxError.Config(e))
+    let kind: HashKind = read_hash_kind(@config)?
+    Ok(RepoContext {
+        git_dir: git_dir,
+        worktree: worktree,
+        kind: kind,
+        config: config,
+    })
+
+# The hash kind `extensions.objectFormat` names; SHA-1 when it is absent.
+fn read_hash_kind(config: @ConfigSet) -> Result<HashKind, CtxError>
+    match config.get_string("extensions.objectFormat")
+        Some(value) =>
+            if value.eq("sha256")
+                Ok(HashKind.Sha256)
+            else if value.eq("sha1")
+                Ok(HashKind.Sha1)
+            else
+                Err(CtxError.UnknownObjectFormat(string_from(value)))
+        None => Ok(HashKind.Sha1)
+
+# The config an identity lookup sees: system, global, then repository, as git
+# layers them. `GIT_CONFIG_NOSYSTEM` disables the system file and
+# `GIT_CONFIG_GLOBAL` replaces the user's global files.
+pub fn load_user_config(git_dir: StrView) -> Result<ConfigSet, ConfigError>
+    var set: ConfigSet = config_set_new()
+    match env_get("GIT_CONFIG_NOSYSTEM")
+        Some(_) => pass
+        None =>
+            let system: String = system_config_path()
+            if system.len() > 0
+                set.load_optional(ConfigLevel.System, system.as_view())?
+    match env_get("GIT_CONFIG_GLOBAL")
+        Some(path) =>
+            if path.len > 0
+                set.load_optional(ConfigLevel.Global, path)?
+        None =>
+            let globals: Vec<String> = global_config_paths()
+            for i in 0..globals.len()
+                set.load_optional(ConfigLevel.Global, globals[i].as_view())?
+    let repo: String = path_join(git_dir, CONFIG_FILE)
+    set.load_optional(ConfigLevel.Repo, repo.as_view())?
+    Ok(set)
+
+# The current directory's path below the worktree root, "" at the root, or
+# None when the command is running outside it.
+pub fn cwd_relative(worktree: StrView) -> Option<String>
+    var here: String = string_new()
+    match cwd()
+        Ok(value) => here = value
+        Err(_) => return None
+    if here.as_view().eq(worktree)
+        return Some(string_new())
+    if not here.starts_with(worktree)
+        return None
+    if here.len() <= worktree.len or here.get(worktree.len) != SLASH
+        return None
+    Some(string_from(here.as_view().skip(worktree.len + 1)))
+
+# Delete a temporary file, ignoring a failure (it may already be renamed).
+fn remove_temp(path: StrView)
+    match unlink(path)
+        Ok(_) => pass
+        Err(_) => pass
+
+fn write_synced(path: StrView, bytes: [u8]) -> Result<(), Errno>
+    var file: Fd = fd_open(path, O_WRONLY | O_CREAT | O_TRUNC, FILE_MODE)?
+    defer file.close()
+    file.write_all(bytes)?
+    file.fsync()
+
+# The first `n` hex digits of `id`, as `git log --abbrev` prints them.
+pub fn abbreviate(id: ObjectId, n: i64) -> String
+    let hex: String = id.to_hex()
+    string_from(hex.as_view().take(n))
+
+# The branch name a symbolic ref names, with `refs/heads/` removed.
+pub fn short_ref_name(name: StrView) -> StrView
+    if name.starts_with("refs/heads/")
+        return name.skip(11)
+    name

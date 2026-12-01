@@ -1,0 +1,397 @@
+# test/test_commit_cmd.ritz - `deckard commit` checked against real git.
+#
+# With one identity and one date, deckard's commit must be the same object
+# git writes: the same SHA, the same `cat-file -p` body and the same tree.
+# The refusal paths (unchanged tree, empty message), the `-F -` message, an
+# ISO 8601 date, an identity from the repository config and `--amend` are
+# each compared with a git control repository.
+
+import ritzlib.fs {
+    mkdir,
+    path_join,
+    remove_dir_all,
+    write_file,
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.process { ProcessResult }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, buf_contains, buf_eq, exec_capture, sandbox_path }
+
+const GIT: StrView = "/usr/bin/git"
+const DIR_MODE: i32 = 493          # 0755
+
+# Identity and both dates fixed, so a commit is deterministic.
+fn test_env() -> [9]StrView
+    [
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "LC_ALL=C",
+        "GIT_AUTHOR_NAME=A U Thor",
+        "GIT_AUTHOR_EMAIL=author@example.com",
+        "GIT_COMMITTER_NAME=C O Mitter",
+        "GIT_COMMITTER_EMAIL=committer@example.com",
+        "GIT_AUTHOR_DATE=1700000000 +0000",
+        "GIT_COMMITTER_DATE=1700000100 +0000"
+    ]
+
+# The same instant in ISO 8601, in place of the raw form.
+fn iso_env() -> [9]StrView
+    [
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "LC_ALL=C",
+        "GIT_AUTHOR_NAME=A U Thor",
+        "GIT_AUTHOR_EMAIL=author@example.com",
+        "GIT_COMMITTER_NAME=C O Mitter",
+        "GIT_COMMITTER_EMAIL=committer@example.com",
+        "GIT_AUTHOR_DATE=2023-11-14T22:13:20+00:00",
+        "GIT_COMMITTER_DATE=2023-11-14T22:13:20+00:00"
+    ]
+
+# Only the dates: the identity comes from the repository config.
+fn date_env() -> [5]StrView
+    [
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "LC_ALL=C",
+        "GIT_AUTHOR_DATE=1700000000 +0000",
+        "GIT_COMMITTER_DATE=1700000100 +0000"
+    ]
+
+fn empty_capture() -> Captured
+    let status: ProcessResult = ProcessResult { exit_code: -1, signaled: 0, signal: 0 }
+    Captured { status: status, out: vec_new<u8>(), err: vec_new<u8>() }
+
+[[test_helper]]
+fn run(bin: StrView, args: Span<StrView>, env: Span<StrView>, stdin: Span<u8>) -> Captured
+    match exec_capture(bin, args, env, stdin)
+        Ok(c) => c
+        Err(_) =>
+            assert false, "the child process spawns"
+            empty_capture()
+
+[[test_helper]]
+fn run_ok(bin: StrView, args: Span<StrView>, env: Span<StrView>, stdin: Span<u8>) -> Captured
+    let c: Captured = run(bin, args, env, stdin)
+    if c.status.exit_code != 0
+        assert false, "the child process exits 0"
+    c
+
+# A fresh sandbox directory holding an initialised repository.
+[[test_helper]]
+fn fresh_repo(suffix: StrView) -> String
+    let root: String = sandbox_path("5414commit", suffix)
+    match remove_dir_all(root.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    match mkdir(root.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sandbox root is created"
+            return root
+    let env: [9]StrView = test_env()
+    let args: [6]StrView = ["-C", root.as_view(), "init", "-q", "-b", "main"]
+    run_ok(GIT, @args, @env, "")
+    root
+
+[[test_helper]]
+fn put(root: StrView, rel: StrView, text: StrView)
+    let path: String = path_join(root, rel)
+    match write_file(path.as_view(), text)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch file writes"
+
+[[test_helper]]
+fn make_dir(root: StrView, rel: StrView)
+    let path: String = path_join(root, rel)
+    match mkdir(path.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch directory is created"
+
+# `git -C root <args...>` with stdin.
+[[test_helper]]
+fn git_run(root: StrView, args: Span<StrView>, env: Span<StrView>,
+           stdin: Span<u8>) -> Captured
+    var full: Vec<StrView> = vec_new<StrView>()
+    full.push("-C")
+    full.push(root)
+    for i in 0..args.len
+        full.push(args.get(i))
+    run(GIT, span_from_vec<StrView>(@full), env, stdin)
+
+# `git -C root <args...>`, whatever the exit status.
+[[test_helper]]
+fn git_try(root: StrView, args: Span<StrView>, env: Span<StrView>) -> Captured
+    git_run(root, args, env, "")
+
+# `git -C root <args...>`, requiring exit 0.
+[[test_helper]]
+fn git_ok(root: StrView, args: Span<StrView>, env: Span<StrView>) -> Captured
+    var full: Vec<StrView> = vec_new<StrView>()
+    full.push("-C")
+    full.push(root)
+    for i in 0..args.len
+        full.push(args.get(i))
+    let c: Captured = run(GIT, span_from_vec<StrView>(@full), env, "")
+    if c.status.exit_code != 0
+        assert false, "git exits 0"
+    c
+
+# `./deckard -C root <args...>` with stdin, whatever the exit status.
+[[test_helper]]
+fn deckard_run(root: StrView, args: Span<StrView>, env: Span<StrView>,
+               stdin: Span<u8>) -> Captured
+    var full: Vec<StrView> = vec_new<StrView>()
+    full.push("-C")
+    full.push(root)
+    for i in 0..args.len
+        full.push(args.get(i))
+    run("./deckard", span_from_vec<StrView>(@full), env, stdin)
+
+# `./deckard -C root <args...>`, requiring exit 0.
+[[test_helper]]
+fn deckard_ok(root: StrView, args: Span<StrView>, env: Span<StrView>) -> Captured
+    let c: Captured = deckard_run(root, args, env, "")
+    if c.status.exit_code != 0
+        assert false, "deckard exits 0"
+    c
+
+# True when two repositories hold the same value for the git query in `args`.
+[[test_helper]]
+fn same_git_output(left: StrView, right: StrView, args: Span<StrView>,
+                   env: Span<StrView>) -> bool
+    let a: Captured = git_ok(left, args, env)
+    let b: Captured = git_ok(right, args, env)
+    buf_eq(a.output(), b.output())
+
+[[test_helper]]
+fn same_head(left: StrView, right: StrView, env: Span<StrView>) -> bool
+    let args: [2]StrView = ["rev-parse", "HEAD"]
+    same_git_output(left, right, @args, env)
+
+[[test_helper]]
+fn same_body(left: StrView, right: StrView, env: Span<StrView>) -> bool
+    let args: [3]StrView = ["cat-file", "-p", "HEAD"]
+    same_git_output(left, right, @args, env)
+
+[[test_helper]]
+fn same_trees(left: StrView, right: StrView, env: Span<StrView>) -> bool
+    let args: [2]StrView = ["log", "--format=%T"]
+    same_git_output(left, right, @args, env)
+
+[[test]]
+fn test_commit_is_byte_identical_to_git() -> i32
+    let env: [9]StrView = test_env()
+    let ours: String = fresh_repo("bytes-d")
+    let theirs: String = fresh_repo("bytes-g")
+    put(ours.as_view(), "a.txt", "hello\n")
+    put(theirs.as_view(), "a.txt", "hello\n")
+    make_dir(ours.as_view(), "sub")
+    make_dir(theirs.as_view(), "sub")
+    put(ours.as_view(), "sub/b.txt", "world\n")
+    put(theirs.as_view(), "sub/b.txt", "world\n")
+
+    let add: [3]StrView = ["add", "a.txt", "sub/b.txt"]
+    deckard_ok(ours.as_view(), @add, @env)
+    git_ok(theirs.as_view(), @add, @env)
+    let commit: [3]StrView = ["commit", "-m", "initial commit"]
+    deckard_ok(ours.as_view(), @commit, @env)
+    let git_commit: [4]StrView = ["commit", "-q", "-m", "initial commit"]
+    git_ok(theirs.as_view(), @git_commit, @env)
+
+    assert same_head(ours.as_view(), theirs.as_view(), @env), "the commit has git's object ID"
+    assert same_body(ours.as_view(), theirs.as_view(), @env), "the commit body is byte-identical"
+    assert same_trees(ours.as_view(), theirs.as_view(), @env), "the tree IDs match git's"
+    let fsck: [2]StrView = ["fsck", "--strict"]
+    git_ok(ours.as_view(), @fsck, @env)
+    remove_dir_all(ours.as_view())
+    remove_dir_all(theirs.as_view())
+    0
+
+[[test]]
+fn test_commit_chains_onto_its_parent() -> i32
+    let root: String = fresh_repo("chain")
+    let env: [9]StrView = test_env()
+    put(root.as_view(), "a.txt", "a\n")
+    let add: [2]StrView = ["add", "a.txt"]
+    deckard_ok(root.as_view(), @add, @env)
+    let first_msg: [3]StrView = ["commit", "-m", "first"]
+    deckard_ok(root.as_view(), @first_msg, @env)
+    let head: [2]StrView = ["rev-parse", "HEAD"]
+    let first: Captured = git_ok(root.as_view(), @head, @env)
+
+    put(root.as_view(), "a.txt", "a changed\n")
+    put(root.as_view(), "c.txt", "c\n")
+    let add_two: [3]StrView = ["add", "a.txt", "c.txt"]
+    deckard_ok(root.as_view(), @add_two, @env)
+    let second_msg: [3]StrView = ["commit", "-m", "second"]
+    deckard_ok(root.as_view(), @second_msg, @env)
+    let parents: [3]StrView = ["log", "--format=%P", "-1"]
+    let shown: Captured = git_ok(root.as_view(), @parents, @env)
+    assert buf_eq(shown.output(), first.output()), "the first commit is the parent"
+    let fsck: [2]StrView = ["fsck", "--strict"]
+    git_ok(root.as_view(), @fsck, @env)
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_commit_refuses_an_unchanged_tree() -> i32
+    let root: String = fresh_repo("unchanged")
+    let env: [9]StrView = test_env()
+    put(root.as_view(), "a.txt", "a\n")
+    let add: [2]StrView = ["add", "a.txt"]
+    deckard_ok(root.as_view(), @add, @env)
+    let base_msg: [3]StrView = ["commit", "-m", "base"]
+    deckard_ok(root.as_view(), @base_msg, @env)
+    let head: [2]StrView = ["rev-parse", "HEAD"]
+    let before: Captured = git_ok(root.as_view(), @head, @env)
+
+    let again: [3]StrView = ["commit", "-m", "again"]
+    let refused: Captured = deckard_run(root.as_view(), @again, @env, "")
+    assert refused.status.exit_code == 1, "an unchanged tree exits 1"
+    assert buf_contains(refused.output(), "nothing to commit".as_bytes()), "the reason is named"
+    let after: Captured = git_ok(root.as_view(), @head, @env)
+    assert buf_eq(after.output(), before.output()), "HEAD did not move"
+
+    let empty: [4]StrView = ["commit", "--allow-empty", "-m", "empty"]
+    deckard_ok(root.as_view(), @empty, @env)
+    let moved: Captured = git_ok(root.as_view(), @head, @env)
+    assert not buf_eq(moved.output(), before.output()), "--allow-empty moves HEAD"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_commit_reads_a_multiline_message_from_stdin() -> i32
+    let env: [9]StrView = test_env()
+    let ours: String = fresh_repo("stdin-d")
+    let theirs: String = fresh_repo("stdin-g")
+    put(ours.as_view(), "a.txt", "a\n")
+    put(theirs.as_view(), "a.txt", "a\n")
+    let add: [2]StrView = ["add", "a.txt"]
+    deckard_ok(ours.as_view(), @add, @env)
+    git_ok(theirs.as_view(), @add, @env)
+
+    let message: StrView = "subject line\n\nbody paragraph\n"
+    let args: [3]StrView = ["commit", "-F", "-"]
+    let sent: Captured = deckard_run(ours.as_view(), @args, @env, message.as_bytes())
+    assert sent.status.exit_code == 0, "the message is read from stdin"
+    let git_args: [4]StrView = ["commit", "-q", "-F", "-"]
+    let control: Captured = git_run(theirs.as_view(), @git_args, @env, message.as_bytes())
+    assert control.status.exit_code == 0, "git reads the control message"
+    assert same_head(ours.as_view(), theirs.as_view(), @env), "stdin and its cleanup match git"
+    remove_dir_all(ours.as_view())
+    remove_dir_all(theirs.as_view())
+    0
+
+[[test]]
+fn test_commit_accepts_an_iso_8601_date() -> i32
+    let env: [9]StrView = iso_env()
+    let ours: String = fresh_repo("iso-d")
+    let theirs: String = fresh_repo("iso-g")
+    put(ours.as_view(), "a.txt", "a\n")
+    put(theirs.as_view(), "a.txt", "a\n")
+    let add: [2]StrView = ["add", "a.txt"]
+    deckard_ok(ours.as_view(), @add, @env)
+    git_ok(theirs.as_view(), @add, @env)
+    let commit: [3]StrView = ["commit", "-m", "dated"]
+    deckard_ok(ours.as_view(), @commit, @env)
+    let git_commit: [4]StrView = ["commit", "-q", "-m", "dated"]
+    git_ok(theirs.as_view(), @git_commit, @env)
+    assert same_head(ours.as_view(), theirs.as_view(), @env), "an ISO 8601 date matches git"
+    remove_dir_all(ours.as_view())
+    remove_dir_all(theirs.as_view())
+    0
+
+[[test]]
+fn test_commit_reads_identity_from_the_repository_config() -> i32
+    let env: [5]StrView = date_env()
+    let ours: String = fresh_repo("config-d")
+    let theirs: String = fresh_repo("config-g")
+    let name_key: [3]StrView = ["config", "user.name", "Config Person"]
+    let email_key: [3]StrView = ["config", "user.email", "config@example.com"]
+    git_ok(ours.as_view(), @name_key, @env)
+    git_ok(ours.as_view(), @email_key, @env)
+    git_ok(theirs.as_view(), @name_key, @env)
+    git_ok(theirs.as_view(), @email_key, @env)
+    put(ours.as_view(), "a.txt", "a\n")
+    put(theirs.as_view(), "a.txt", "a\n")
+    let add: [2]StrView = ["add", "a.txt"]
+    deckard_ok(ours.as_view(), @add, @env)
+    git_ok(theirs.as_view(), @add, @env)
+    let commit: [3]StrView = ["commit", "-m", "configured"]
+    deckard_ok(ours.as_view(), @commit, @env)
+    let git_commit: [4]StrView = ["commit", "-q", "-m", "configured"]
+    git_ok(theirs.as_view(), @git_commit, @env)
+    assert same_head(ours.as_view(), theirs.as_view(), @env), "identity comes from the repo config"
+    remove_dir_all(ours.as_view())
+    remove_dir_all(theirs.as_view())
+    0
+
+[[test]]
+fn test_commit_refuses_an_empty_message() -> i32
+    let root: String = fresh_repo("empty-message")
+    let env: [9]StrView = test_env()
+    put(root.as_view(), "a.txt", "a\n")
+    let add: [2]StrView = ["add", "a.txt"]
+    deckard_ok(root.as_view(), @add, @env)
+    let blank: [3]StrView = ["commit", "-m", ""]
+    let refused: Captured = deckard_run(root.as_view(), @blank, @env, "")
+    assert refused.status.exit_code == 1, "an empty message exits 1"
+    assert buf_contains(refused.output(), "empty commit message".as_bytes()), "the reason is named"
+    let verify: [3]StrView = ["rev-parse", "--verify", "HEAD"]
+    let head: Captured = git_try(root.as_view(), @verify, @env)
+    assert head.status.exit_code != 0, "no commit was made"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_amend_replaces_the_commit_and_keeps_its_parent() -> i32
+    let env: [9]StrView = test_env()
+    let ours: String = fresh_repo("amend-d")
+    let theirs: String = fresh_repo("amend-g")
+    put(ours.as_view(), "a.txt", "a\n")
+    put(theirs.as_view(), "a.txt", "a\n")
+    let add: [2]StrView = ["add", "a.txt"]
+    deckard_ok(ours.as_view(), @add, @env)
+    git_ok(theirs.as_view(), @add, @env)
+    let base: [3]StrView = ["commit", "-m", "base"]
+    deckard_ok(ours.as_view(), @base, @env)
+    let git_base: [4]StrView = ["commit", "-q", "-m", "base"]
+    git_ok(theirs.as_view(), @git_base, @env)
+    let head: [2]StrView = ["rev-parse", "HEAD"]
+    let base_id: Captured = git_ok(ours.as_view(), @head, @env)
+
+    put(ours.as_view(), "b.txt", "b\n")
+    put(theirs.as_view(), "b.txt", "b\n")
+    let add_b: [2]StrView = ["add", "b.txt"]
+    deckard_ok(ours.as_view(), @add_b, @env)
+    git_ok(theirs.as_view(), @add_b, @env)
+    let second: [3]StrView = ["commit", "-m", "second"]
+    deckard_ok(ours.as_view(), @second, @env)
+    let git_second: [4]StrView = ["commit", "-q", "-m", "second"]
+    git_ok(theirs.as_view(), @git_second, @env)
+
+    put(ours.as_view(), "c.txt", "c\n")
+    put(theirs.as_view(), "c.txt", "c\n")
+    let add_c: [2]StrView = ["add", "c.txt"]
+    deckard_ok(ours.as_view(), @add_c, @env)
+    git_ok(theirs.as_view(), @add_c, @env)
+    let amend: [4]StrView = ["commit", "--amend", "-m", "amended"]
+    deckard_ok(ours.as_view(), @amend, @env)
+    let git_amend: [5]StrView = ["commit", "-q", "--amend", "-m", "amended"]
+    git_ok(theirs.as_view(), @git_amend, @env)
+
+    assert same_head(ours.as_view(), theirs.as_view(), @env), "the amended commit matches git"
+    assert same_body(ours.as_view(), theirs.as_view(), @env), "author kept, message replaced"
+    let parents: [3]StrView = ["log", "--format=%P", "-1"]
+    let shown: Captured = git_ok(ours.as_view(), @parents, @env)
+    assert buf_eq(shown.output(), base_id.output()), "the base commit is still the parent"
+    let fsck: [2]StrView = ["fsck", "--strict"]
+    git_ok(ours.as_view(), @fsck, @env)
+    remove_dir_all(ours.as_view())
+    remove_dir_all(theirs.as_view())
+    0

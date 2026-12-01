@@ -1,0 +1,520 @@
+# cmd_add: `deckard add <path>...` stages working-tree changes in the index.
+#
+# Each argument is resolved against the current directory (which may be below
+# the worktree root), normalised to a worktree-relative path, and then either
+# a file is hashed into the loose store and its index entry replaced, or a
+# directory is walked and every non-ignored file below it is staged. A
+# tracked path that no longer exists on disk is removed from the index.
+#
+# Ignore rules are layered as git layers them: `.git/info/exclude` and
+# `core.excludesFile` first, then each ancestor's `.gitignore`. A tracked
+# path is staged even when a pattern would ignore it, since ignore rules
+# never apply to a path already in the index.
+#
+# The index keeps its version and every extension except the tree cache,
+# which no longer describes the entries. It is written through `<index>.lock`
+# and renamed, so a reader never sees a partial file.
+
+import ritzlib.cmp { Ordering, cmp_i64 }
+import ritzlib.errno { Errno }
+import ritzlib.fs {
+    lstat,
+    mode_is_dir,
+    mode_is_file,
+    mode_is_link,
+    path_join,
+    read_file,
+    read_link,
+}
+import ritzlib.fs.walk { FileType, Walk, WalkError }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.os.env { env_get_or }
+import ritzlib.result { Result }
+import ritzlib.sort { sort_by }
+import ritzlib.span { span_from_strview }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { S_IXUSR }
+
+import lib.ignore { Ignore, IgnoreOrigin, IgnoreSource, ignore_new }
+import lib.index { Index, IndexEntry, index_entry_new, index_new }
+import lib.index_io { IndexError, TREE_SIGNATURE, signature_is }
+import lib.index_path { validate_path }
+import lib.object.id { ObjectId }
+import lib.object.object { ObjectKind }
+import lib.odb.loose { LooseStore }
+import lib.odb.store { OdbError }
+import lib.worktree_stat { FileStat, file_stat }
+
+import src.cmd_repo {
+    CtxError,
+    RepoContext,
+    cwd_relative,
+    open_context,
+}
+
+const ADD_SLASH: u8 = 47
+const ADD_DOT_GIT: StrView = ".git"
+const ADD_GITIGNORE: StrView = ".gitignore"
+const ADD_INFO_EXCLUDE: StrView = "info/exclude"
+
+const ADD_MODE_FILE: u32 = 0x81A4
+const ADD_MODE_EXEC: u32 = 0x81ED
+const ADD_MODE_LINK: u32 = 0xA000
+
+# Why `add` could not stage what it was asked to.
+pub enum AddError
+    Ctx(CtxError)                   # the repository could not be opened
+    Index(IndexError)               # the index could not be serialised
+    Odb(OdbError)                   # a blob could not be stored
+    Io(Errno)                       # a file or directory could not be read
+    Walk(WalkError)                 # the working tree could not be walked
+    OutsideWorktree                 # the path leaves the worktree
+    UnsafePath(String)              # not a legal index path
+    NoMatch(String)                 # a pathspec matched nothing
+    Ignored(String)                 # an explicit path matches an ignore rule
+    NotRegular(String)              # not a file or symlink
+    NoPaths                         # no path was given
+
+impl AddError
+    # One sentence naming the failure, for a command's fatal message.
+    pub fn describe(self: AddError) -> String
+        var out: String = string_new()
+        match self
+            Ctx(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            Index(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            Odb(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            Io(e) =>
+                format_into(@&out, "{e.message()}")
+            Walk(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            OutsideWorktree =>
+                format_into(@&out, "the path is outside the worktree")
+            UnsafePath(path) =>
+                format_into(@&out, "`{path.as_view()}` is not a safe worktree path")
+            NoMatch(path) =>
+                format_into(@&out, "pathspec `{path.as_view()}` did not match any files")
+            Ignored(path) =>
+                format_into(@&out, "`{path.as_view()}` is ignored by a .gitignore file")
+            NotRegular(path) =>
+                format_into(@&out, "`{path.as_view()}` is not a regular file or symlink")
+            NoPaths =>
+                format_into(@&out, "no paths given to add")
+        out
+
+# A copy of one parsed index entry that owns its path.
+fn copy_entry(entry: @IndexEntry) -> IndexEntry
+    var out: IndexEntry = index_entry_new(entry.path.as_view(), entry.id, entry.stat.mode)
+    out.stat = entry.stat
+    out.stage = entry.stage
+    out.assume_valid = entry.assume_valid
+    out.skip_worktree = entry.skip_worktree
+    out.intent_to_add = entry.intent_to_add
+    out
+
+# `dir` and `name` joined with exactly one '/'; "" is the worktree root.
+fn join_rel(dir: StrView, name: StrView) -> String
+    if dir.len == 0
+        return string_from(name)
+    var out: String = string_from(dir)
+    out.push('/' as u8)
+    out.push_str(name)
+    out
+
+# True when `path` is `base` itself or lies below it.
+fn under(path: StrView, base: StrView) -> bool
+    if base.len == 0
+        return true
+    if not path.starts_with(base)
+        return false
+    if path.len == base.len
+        return true
+    path.get(base.len) == ADD_SLASH
+
+# True when the last component of `path` is `.git`.
+fn names_dot_git(path: StrView) -> bool
+    let slash: i64 = path.rfind("/")
+    let name: StrView = if slash < path.len then path.skip(slash + 1) else path
+    name.eq(ADD_DOT_GIT)
+
+# The components of `path` below `worktree`, with "." dropped and ".."
+# resolved. An absolute path, or a ".." that leaves the worktree, is refused.
+# "" names the worktree root.
+fn normalize_relative(worktree: StrView, cwd_rel: StrView, arg: StrView) -> Result<String, AddError>
+    if arg.len > 0 and arg.get(0) == ADD_SLASH
+        return Err(AddError.OutsideWorktree)
+    var parts: Vec<String> = vec_new<String>()
+    let combined: String = if cwd_rel.len == 0 then string_from(arg) else join_rel(cwd_rel, arg)
+    var rest: StrView = combined.as_view()
+    while rest.len > 0
+        let slash: i64 = rest.find_byte('/')
+        let component: StrView = rest.take(slash)
+        if component.len > 0 and not component.eq(".")
+            if component.eq("..")
+                if parts.len() == 0
+                    return Err(AddError.OutsideWorktree)
+                parts.remove_at(parts.len() - 1)
+            else
+                parts.push(string_from(component))
+        if slash >= rest.len
+            break
+        rest = rest.skip(slash + 1)
+    var out: String = string_new()
+    for i in 0..parts.len()
+        if i > 0
+            out.push('/' as u8)
+        out.push_str(parts[i].as_view())
+    if out.len() > 0 and not validate_path(out.as_view())
+        return Err(AddError.UnsafePath(string_from(out.as_view())))
+    Ok(out)
+
+# The size git records: one that truncates to zero but is not zero becomes
+# 0x80000000, so a 4 GiB file is not a racy zero-size entry.
+fn index_size(size: i64) -> u32
+    let low: u32 = size as u32
+    if low == 0 and size != 0
+        return 0x80000000
+    low
+
+# The mode a staged file records: executable, regular or symlink.
+fn file_mode(st: FileStat) -> u32
+    if mode_is_link(st.mode)
+        return ADD_MODE_LINK
+    if ((st.mode as u32) & (S_IXUSR as u32)) != 0
+        return ADD_MODE_EXEC
+    ADD_MODE_FILE
+
+# The bytes a blob records: a symlink's target or a regular file's body.
+fn file_content(st: FileStat, abs: StrView) -> Result<String, AddError>
+    if mode_is_link(st.mode)
+        match read_link(abs)
+            Ok(text) => Ok(text)
+            Err(e) => Err(AddError.Io(e))
+    else if mode_is_file(st.mode)
+        match read_file(abs)
+            Ok(text) => Ok(text)
+            Err(e) => Err(AddError.Io(e))
+    else
+        Err(AddError.NotRegular(string_from(abs)))
+
+# Replace the stage 0 entry for `path`, or append it when the path is new.
+fn put_entry(entries: @&Vec<IndexEntry>, entry: IndexEntry)
+    let path: StrView = entry.path.as_view()
+    for i in 0..entries.len()
+        if entries[i].path.as_view().eq(path) and entries[i].stage == 0
+            entries.set(i, entry)
+            return
+    entries.push(entry)
+
+# Drop every entry named `path`, every stage included.
+fn remove_path(entries: @&Vec<IndexEntry>, path: StrView)
+    var i: i64 = 0
+    while i < entries.len()
+        if entries[i].path.as_view().eq(path)
+            entries.remove_at(i)
+        else
+            i += 1
+
+# Hash `abs` as a blob and stage it under `rel`.
+fn stage_file(
+    entries: @&Vec<IndexEntry>,
+    store: @LooseStore,
+    rel: StrView,
+    abs: StrView
+) -> Result<(), AddError>
+    let st: FileStat = match file_stat(abs)
+        Ok(value) => value
+        Err(e) => return Err(AddError.Io(e))
+    let content: String = file_content(st, abs)?
+    let id: ObjectId = match store.write(ObjectKind.Blob, content.as_view().as_bytes())
+        Ok(value) => value
+        Err(e) => return Err(AddError.Odb(e))
+    let mode: u32 = file_mode(st)
+    var entry: IndexEntry = index_entry_new(rel, id, mode)
+    entry.stat.ctime_s = st.ctime_s
+    entry.stat.ctime_ns = st.ctime_ns
+    entry.stat.mtime_s = st.mtime_s
+    entry.stat.mtime_ns = st.mtime_ns
+    entry.stat.dev = st.dev
+    entry.stat.ino = st.ino
+    entry.stat.mode = mode
+    entry.stat.uid = st.uid
+    entry.stat.gid = st.gid
+    entry.stat.size = index_size(st.size)
+    put_entry(entries, entry)
+    Ok(())
+
+# The pattern files an add consults, and the text they view. Sources are
+# copied in, so the Ignore's views stay valid for the whole run.
+struct IgnoreState
+    ignore: Ignore
+    texts: Vec<String>
+    bases: Vec<String>
+
+fn ignore_state_new() -> IgnoreState
+    IgnoreState {
+        ignore: ignore_new(),
+        texts: vec_new<String>(),
+        bases: vec_new<String>(),
+    }
+
+fn ignore_add_source(state: @&IgnoreState, origin: IgnoreOrigin, base: StrView, text: StrView)
+    state.texts.push(string_from(text))
+    state.bases.push(string_from(base))
+    let ti: i64 = state.texts.len() - 1
+    let bi: i64 = state.bases.len() - 1
+    let text_owner: @String = @state.texts[ti]
+    let base_owner: @String = @state.bases[bi]
+    state.ignore.add_source(IgnoreSource {
+        origin: origin,
+        base: base_owner.as_view(),
+        text: text_owner.as_view(),
+    })
+
+# Read `path` as a pattern file; a missing file is not an error.
+fn ignore_load_file(
+    state: @&IgnoreState,
+    path: StrView,
+    origin: IgnoreOrigin,
+    base: StrView
+) -> Result<(), AddError>
+    match read_file(path)
+        Ok(text) => ignore_add_source(state, origin, base, text.as_view())
+        Err(e) =>
+            match e
+                Errno.NoEnt => pass
+                _ => return Err(AddError.Io(e))
+    Ok(())
+
+fn ignore_load_gitignore(
+    state: @&IgnoreState,
+    worktree: StrView,
+    rel: StrView
+) -> Result<(), AddError>
+    let dir: String = path_join(worktree, rel)
+    let path: String = path_join(dir.as_view(), ADD_GITIGNORE)
+    ignore_load_file(state, path.as_view(), IgnoreOrigin.Directory, rel)
+
+# Load `rel`'s own `.gitignore` and every ancestor's, shallowest first.
+fn ignore_load_chain(
+    state: @&IgnoreState,
+    worktree: StrView,
+    rel: StrView
+) -> Result<(), AddError>
+    ignore_load_gitignore(state, worktree, "")?
+    var i: i64 = 0
+    while i < rel.len
+        if rel.get(i) == ADD_SLASH
+            ignore_load_gitignore(state, worktree, rel.take(i))?
+        i += 1
+    if rel.len > 0
+        ignore_load_gitignore(state, worktree, rel)?
+    Ok(())
+
+# Load the excludes files git consults before any `.gitignore`.
+fn ignore_load_excludes(
+    state: @&IgnoreState,
+    ctx: @RepoContext
+) -> Result<(), AddError>
+    match ctx.config().get_string("core.excludesFile")
+        Some(value) =>
+            let path: String = expand_home(value)
+            ignore_load_file(state, path.as_view(), IgnoreOrigin.Global, "")?
+        None => pass
+    let info: String = path_join(ctx.git_dir(), ADD_INFO_EXCLUDE)
+    ignore_load_file(state, info.as_view(), IgnoreOrigin.Info, "")
+
+fn expand_home(path: StrView) -> String
+    if path.starts_with("~/")
+        let home: StrView = env_get_or("HOME", "")
+        if home.len > 0
+            return join_rel(home, path.skip(2))
+    string_from(path)
+
+# True when the loaded index holds a stage 0 entry named exactly `path`.
+fn tracked_exact(stage0: @Vec<StrView>, path: StrView) -> bool
+    for i in 0..stage0.len()
+        if stage0[i].eq(path)
+            return true
+    false
+
+# True when the loaded index holds a stage 0 entry at or below `base`.
+fn tracked_under(stage0: @Vec<StrView>, base: StrView) -> bool
+    for i in 0..stage0.len()
+        if under(stage0[i], base)
+            return true
+    false
+
+# Stage every non-ignored file below the directory `rel_base`.
+fn add_directory(
+    ctx: @RepoContext,
+    entries: @&Vec<IndexEntry>,
+    store: @LooseStore,
+    stage0: @Vec<StrView>,
+    state: @&IgnoreState,
+    rel_base: StrView
+) -> Result<(), AddError>
+    ignore_load_chain(state, ctx.worktree(), rel_base)?
+    let abs_base: String = path_join(ctx.worktree(), rel_base)
+    var walk: Walk = Walk.new(abs_base.as_view())
+    loop
+        match walk.next()
+            Some(result) =>
+                match result
+                    Ok(entry) =>
+                        let rel_full: String = join_rel(rel_base, entry.rel_path.as_view())
+                        match entry.kind
+                            FileType.Dir =>
+                                if names_dot_git(rel_full.as_view())
+                                    walk.skip_current_dir()
+                                    continue
+                                ignore_load_gitignore(state, ctx.worktree(), rel_full.as_view())?
+                                if state.ignore.is_ignored(rel_full.as_view(), true)
+                                    if not tracked_under(stage0, rel_full.as_view())
+                                        walk.skip_current_dir()
+                                        continue
+                            FileType.File =>
+                                if names_dot_git(rel_full.as_view())
+                                    continue
+                                if state.ignore.is_ignored(rel_full.as_view(), false)
+                                    if not tracked_exact(stage0, rel_full.as_view())
+                                        continue
+                                stage_file(entries, store, rel_full.as_view(),
+                                           entry.path.as_view())?
+                            FileType.Link =>
+                                if state.ignore.is_ignored(rel_full.as_view(), false)
+                                    if not tracked_exact(stage0, rel_full.as_view())
+                                        continue
+                                stage_file(entries, store, rel_full.as_view(),
+                                           entry.path.as_view())?
+                            FileType.Other =>
+                                pass
+                    Err(e) => return Err(AddError.Walk(e))
+            None => break
+
+    # A tracked path below the directory that is gone from disk is a removal.
+    for i in 0..stage0.len()
+        let path: StrView = stage0[i]
+        if under(path, rel_base)
+            let abs: String = path_join(ctx.worktree(), path)
+            match lstat(abs.as_view())
+                Ok(_) => pass
+                Err(e) =>
+                    match e
+                        Errno.NoEnt => remove_path(entries, path)
+                        _ => return Err(AddError.Io(e))
+    Ok(())
+
+# Stage one explicit path: a file, or a tracked file that is gone.
+fn add_file(
+    ctx: @RepoContext,
+    entries: @&Vec<IndexEntry>,
+    store: @LooseStore,
+    stage0: @Vec<StrView>,
+    state: @&IgnoreState,
+    rel: StrView
+) -> Result<(), AddError>
+    let abs: String = path_join(ctx.worktree(), rel)
+    match lstat(abs.as_view())
+        Ok(st) =>
+            if mode_is_dir(st.st_mode)
+                return add_directory(ctx, entries, store, stage0, state, rel)
+            let parent: StrView = if rel.rfind("/") < rel.len then rel.take(rel.rfind("/")) else ""
+            ignore_load_chain(state, ctx.worktree(), parent)?
+            if state.ignore.is_ignored(rel, false)
+                if not tracked_exact(stage0, rel)
+                    return Err(AddError.Ignored(string_from(rel)))
+            stage_file(entries, store, rel, abs.as_view())
+        Err(e) =>
+            match e
+                Errno.NoEnt =>
+                    if tracked_exact(stage0, rel)
+                        remove_path(entries, rel)
+                        return Ok(())
+                    return Err(AddError.NoMatch(string_from(rel)))
+                _ => return Err(AddError.Io(e))
+    Ok(())
+
+struct EntryOrder
+    entries: @Vec<IndexEntry>
+
+fn entry_compare(context: @&EntryOrder, a: @i64, b: @i64) -> Ordering
+    let left: @IndexEntry = @context.entries[*a]
+    let right: @IndexEntry = @context.entries[*b]
+    let by_path: Ordering = left.path.as_view().cmp(right.path.as_view())
+    match by_path
+        Ordering.Equal => cmp_i64(left.stage as i64, right.stage as i64)
+        _ => by_path
+
+# Serialise the new index: the entries sorted, the version kept, and every
+# extension the old index held except the now-stale tree cache.
+fn write_index(
+    ctx: @RepoContext,
+    old: @Index,
+    entries: @Vec<IndexEntry>
+) -> Result<(), AddError>
+    var indices: Vec<i64> = vec_new<i64>()
+    for i in 0..entries.len()
+        indices.push(i)
+    var order: EntryOrder = EntryOrder { entries: entries }
+    sort_by<i64, EntryOrder>(@&indices, @&order, entry_compare)
+    var next: Index = index_new(old.version(), ctx.kind())
+    for i in 0..indices.len()
+        next.add(copy_entry(@entries[indices[i]]))
+    for i in 0..old.extension_count()
+        match old.extension(i)
+            Some(ext) =>
+                if not signature_is(ext.signature, TREE_SIGNATURE)
+                    next.add_extension(ext.signature, span_from_strview(ext.data.as_view()))
+            None => pass
+    match ctx.save_index(@next)
+        Ok(_) => Ok(())
+        Err(e) =>
+            match e
+                CtxError.BadIndex(inner) => Err(AddError.Index(inner))
+                other => Err(AddError.Ctx(other))
+
+# Stage every path in `paths`.
+pub fn run_add(paths: [StrView]) -> Result<(), AddError>
+    if paths.len == 0
+        return Err(AddError.NoPaths)
+    let ctx: RepoContext = match open_context()
+        Ok(value) => value
+        Err(e) => return Err(AddError.Ctx(e))
+    let cwd_rel: String = match cwd_relative(ctx.worktree())
+        Some(value) => value
+        None => return Err(AddError.OutsideWorktree)
+    let old: Index = match ctx.load_index()
+        Ok(value) => value
+        Err(e) => return Err(AddError.Ctx(e))
+    let store: LooseStore = match LooseStore.open(ctx.git_dir(), ctx.kind())
+        Ok(value) => value
+        Err(e) => return Err(AddError.Odb(e))
+
+    var entries: Vec<IndexEntry> = vec_new<IndexEntry>()
+    var stage0: Vec<StrView> = vec_new<StrView>()
+    for i in 0..old.entry_count()
+        match old.entry(i)
+            Some(entry) =>
+                entries.push(copy_entry(entry))
+                if entry.stage == 0
+                    stage0.push(entry.path.as_view())
+            None => break
+
+    var state: IgnoreState = ignore_state_new()
+    ignore_load_excludes(@&state, @ctx)?
+
+    for i in 0..paths.len
+        let rel: String = normalize_relative(ctx.worktree(), cwd_rel.as_view(), paths.get(i))?
+        if rel.len() == 0
+            add_directory(@ctx, @&entries, @store, @stage0, @&state, rel.as_view())?
+        else
+            add_file(@ctx, @&entries, @store, @stage0, @&state, rel.as_view())?
+    write_index(@ctx, @old, @entries)

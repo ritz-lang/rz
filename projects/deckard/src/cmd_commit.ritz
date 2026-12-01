@@ -1,0 +1,486 @@
+# cmd_commit: `deckard commit -m <msg> | -F <file>|- [--allow-empty] [--amend]`.
+#
+# The index becomes a tree through tree_build, the tree becomes a commit with
+# the author and committer git resolved (environment first, then config), and
+# the branch HEAD names is moved through the refs store's lockfile and
+# compare-and-swap path. A root commit has no parent; `--amend` replaces the
+# current commit, keeping its parents and author.
+#
+# A commit whose tree equals its parent's is refused unless `--allow-empty`,
+# and an empty message is refused, as git does. Dates honour
+# `GIT_AUTHOR_DATE` / `GIT_COMMITTER_DATE` in git's raw, ISO 8601, RFC 2822
+# and default spellings.
+
+import ritzlib.datetime { GitDate, UnixTime, UtcOffset, parse_git_date }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_stdin }
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_strview, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { Timeval }
+import ritzlib.time { now }
+
+import lib.config { ConfigError, ConfigSet }
+import lib.datefmt { DateFormat }
+import lib.index { Index }
+import lib.object.commit { CommitFields, CommitObject, SignatureInput, parse_commit }
+import lib.object.headers { Signature }
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { Object, ObjectError, ObjectKind }
+import lib.odb.loose { LooseStore }
+import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
+import lib.refs { HeadValue, RefStore, ReflogEntry }
+import lib.refs.error { RefError }
+import lib.tree_build { CommitIds, TreeError, TreeIds, build_tree, create_commit }
+
+import src.cmd_repo {
+    CtxError,
+    RepoContext,
+    abbreviate,
+    load_user_config,
+    open_context,
+    short_ref_name,
+}
+
+const HEAD_NAME: StrView = "HEAD"
+const DASH: StrView = "-"
+const NEWLINE: u8 = 10
+const SUBJECT_ABBREV: i64 = 7
+
+# Why `commit` could not answer.
+pub enum CommitCmdError
+    Ctx(CtxError)               # the repository could not be opened
+    Config(ConfigError)         # the identity config could not be read
+    Odb(OdbError)               # an object could not be read or written
+    Io(Errno)                   # a file could not be read
+    Object(ObjectError)         # an object did not parse
+    Ref(RefError)               # the ref could not be resolved or moved
+    Tree(TreeError)             # the index could not become a tree or commit
+    NotCommit                  # HEAD names something other than a commit
+    Identity                    # no `user.name` or `user.email`
+    BadDate(String)             # an environment date did not parse
+    Detached                    # committing on a detached HEAD
+    EmptyMessage                # the cleaned message has no text
+    NothingToCommit             # the tree is the parent's
+
+impl CommitCmdError
+    # One sentence naming the failure, for a command's fatal message.
+    pub fn describe(self: CommitCmdError) -> String
+        var out: String = string_new()
+        match self
+            Ctx(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            Config(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            Odb(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            Io(e) =>
+                format_into(@&out, "{e.message()}")
+            Object(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            Ref(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            Tree(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            NotCommit =>
+                format_into(@&out, "HEAD does not name a commit")
+            Identity =>
+                format_into(@&out, "author identity unknown; set user.name and user.email")
+            BadDate(text) =>
+                format_into(@&out, "cannot parse date `{text.as_view()}`")
+            Detached =>
+                format_into(@&out, "committing on a detached HEAD is not supported yet")
+            EmptyMessage =>
+                format_into(@&out, "aborting commit due to empty commit message")
+            NothingToCommit =>
+                format_into(@&out, "nothing to commit, working tree clean")
+        out
+
+# What the command line asked `commit` to do. The views borrow argv, which
+# outlives the command.
+pub struct CommitRequest
+    messages: Vec<StrView>      # raw `-m` values, in order
+    file: Option<StrView>       # `-F`; "-" reads stdin
+    allow_empty: bool
+    amend: bool
+
+# Who writes the commit and when.
+struct Identity
+    name: String
+    email: String
+    date: GitDate
+
+# What one commit produced.
+pub struct CommitOutcome
+    commit: ObjectId
+    tree: ObjectId
+    line: String                # git's `[branch sha] subject` line
+
+impl CommitOutcome
+    # The summary line a caller prints.
+    pub fn line(self: @CommitOutcome) -> StrView
+        self.line.as_view()
+
+# The wall-clock instant as a git date in UTC.
+fn now_date() -> GitDate
+    let tv: Timeval = now()
+    GitDate {
+        time: UnixTime { seconds: tv.tv_sec, nanos: 0 },
+        offset: UtcOffset.zero(),
+    }
+
+# A date environment variable in any git spelling this command accepts.
+fn env_date(name: StrView) -> Result<GitDate, CommitCmdError>
+    match env_get(name)
+        Some(text) =>
+            let raw0: StrView = text.trim()
+            if raw0.eq("now")
+                return Ok(now_date())
+            var raw: StrView = raw0
+            if raw.starts_with("@")
+                raw = raw.skip(1)
+            match DateFormat.Raw.parse(raw)
+                Ok(date) => return Ok(date)
+                Err(_) => pass
+            match DateFormat.Iso.parse(raw)
+                Ok(date) => return Ok(date)
+                Err(_) => pass
+            match DateFormat.Rfc.parse(raw)
+                Ok(date) => return Ok(date)
+                Err(_) => pass
+            match parse_git_date(raw)
+                Ok(date) => Ok(date)
+                Err(_) => Err(CommitCmdError.BadDate(string_from(raw0)))
+        None => Ok(now_date())
+
+# The name and address an identity variable or config key supplies.
+fn identity_part(config: @ConfigSet, env_name: StrView, key: StrView) -> Option<String>
+    match env_get(env_name)
+        Some(value) =>
+            if value.len > 0
+                return Some(string_from(value))
+        None => pass
+    match config.get_string(key)
+        Some(value) => Some(string_from(value))
+        None => None
+
+# The author or committer git records: environment, then config; the date
+# from its environment variable, else now.
+fn resolve_identity(
+    config: @ConfigSet,
+    name_env: StrView,
+    email_env: StrView,
+    date_env: StrView
+) -> Result<Identity, CommitCmdError>
+    let name: String = match identity_part(config, name_env, "user.name")
+        Some(value) => value
+        None => return Err(CommitCmdError.Identity)
+    let email: String = match identity_part(config, email_env, "user.email")
+        Some(value) => value
+        None => return Err(CommitCmdError.Identity)
+    let date: GitDate = env_date(date_env)?
+    Ok(Identity { name: name, email: email, date: date })
+
+# What the cleaned message has written so far.
+struct CleanState
+    any: bool                   # at least one non-blank line
+    pending_blank: bool         # a blank line waits for the next text line
+
+fn push_clean_line(out: @&String, state: @&CleanState, line: StrView)
+    if line.len == 0
+        if state.any
+            state.pending_blank = true
+    else
+        if state.any
+            out.push(NEWLINE)
+            if state.pending_blank
+                out.push(NEWLINE)
+        out.push_str(line)
+        state.any = true
+        state.pending_blank = false
+
+# git's whitespace cleanup: strip trailing spaces, drop leading and trailing
+# blank lines, collapse runs of blank lines to one, and end with one newline.
+fn cleanup_message(text: StrView) -> String
+    var out: String = string_new()
+    var state: CleanState = CleanState { any: false, pending_blank: false }
+    var start: i64 = 0
+    var i: i64 = 0
+    while i <= text.len
+        if i == text.len or text.get(i) == NEWLINE
+            push_clean_line(@&out, @&state, text.slice(start, i).trim_end())
+            start = i + 1
+        i += 1
+    if state.any
+        out.push(NEWLINE)
+    out
+
+# Read all of stdin into the returned String.
+fn read_stdin() -> Result<String, CommitCmdError>
+    let fd: Fd = fd_stdin()
+    var text: String = string_new()
+    match fd.read_to_end(@&text)
+        Ok(_) => Ok(text)
+        Err(e) => Err(CommitCmdError.Io(e))
+
+# The message the request carries, before cleanup. `fallback` is the original
+# message of an amended commit, used when the command line names none.
+fn gather_message(request: @CommitRequest, fallback: StrView) -> Result<String, CommitCmdError>
+    match request.file
+        Some(path) =>
+            if path.eq(DASH)
+                return read_stdin()
+            match read_file(path)
+                Ok(text) => return Ok(text)
+                Err(e) => return Err(CommitCmdError.Io(e))
+        None => pass
+    if request.messages.len() > 0
+        var out: String = string_new()
+        for i in 0..request.messages.len()
+            if i > 0
+                out.push(NEWLINE)
+                out.push(NEWLINE)
+            out.push_str(request.messages.get(i))
+        return Ok(out)
+    Ok(string_from(fallback))
+
+# The first line of a message.
+fn first_line(text: StrView) -> StrView
+    let nl: i64 = text.find_byte(NEWLINE)
+    text.take(nl)
+
+# The git date a parsed signature recorded.
+fn signature_date(sig: Signature) -> Result<GitDate, CommitCmdError>
+    var text: String = string_new()
+    format_into(@&text, "{sig.time()} {sig.timezone()}")
+    match DateFormat.Raw.parse(text.as_view())
+        Ok(date) => Ok(date)
+        Err(_) => Err(CommitCmdError.BadDate(text))
+
+# Move `branch` and `HEAD` to `commit`, writing both reflogs.
+fn move_branch(
+    refs: @RefStore,
+    branch: StrView,
+    commit: ObjectId,
+    old: Option<ObjectId>,
+    ident: StrView,
+    date: GitDate,
+    message: StrView
+) -> Result<(), CommitCmdError>
+    let entry: ReflogEntry = ReflogEntry {
+        ident: ident,
+        date: date,
+        message: message,
+    }
+    match refs.update(branch, commit, old, Some(entry))
+        Ok(_) => pass
+        Err(e) => return Err(CommitCmdError.Ref(e))
+    let head_entry: ReflogEntry = ReflogEntry {
+        ident: ident,
+        date: date,
+        message: message,
+    }
+    match refs.append_reflog(HEAD_NAME, old, commit, @head_entry)
+        Ok(_) => Ok(())
+        Err(e) => Err(CommitCmdError.Ref(e))
+
+# The branch HEAD names and the commit it currently resolves to.
+struct HeadTarget
+    name: String
+    label: String
+    parent: Option<ObjectId>
+
+fn head_target(refs: @RefStore) -> Result<HeadTarget, CommitCmdError>
+    let head: HeadValue = match refs.read_head()
+        Ok(value) => value
+        Err(e) => return Err(CommitCmdError.Ref(e))
+    match head
+        HeadValue.Symbolic(target) =>
+            let parent: Option<ObjectId> = match refs.resolve(target.as_view())
+                Ok(found) => found
+                Err(e) => return Err(CommitCmdError.Ref(e))
+            Ok(HeadTarget {
+                name: string_from(target.as_view()),
+                label: string_from(short_ref_name(target.as_view())),
+                parent: parent,
+            })
+        HeadValue.Detached(_) =>
+            Err(CommitCmdError.Detached)
+
+# What the parent commit supplies: its tree and, when amending, the fields
+# the new commit keeps from it.
+struct Previous
+    tree: Option<ObjectId>
+    parents: Vec<ObjectId>
+    name: String
+    email: String
+    date: GitDate
+    message: String
+
+fn previous_state(
+    store: @LooseStore,
+    kind: HashKind,
+    parent: Option<ObjectId>,
+    amend: bool,
+    buf: @&ObjectBuf
+) -> Result<Previous, CommitCmdError>
+    var state: Previous = Previous {
+        tree: None,
+        parents: vec_new<ObjectId>(),
+        name: string_new(),
+        email: string_new(),
+        date: now_date(),
+        message: string_new(),
+    }
+    match parent
+        Some(id) =>
+            let object: Object = match store.read(id, buf)
+                Ok(value) => value
+                Err(e) => return Err(CommitCmdError.Odb(e))
+            if object.kind() != ObjectKind.Commit
+                return Err(CommitCmdError.NotCommit)
+            let parsed: CommitObject = match parse_commit(object.body(), kind)
+                Ok(value) => value
+                Err(e) => return Err(CommitCmdError.Object(e))
+            state.tree = Some(parsed.tree())
+            if amend
+                let parents: @Vec<ObjectId> = parsed.parents()
+                for i in 0..parents.len()
+                    state.parents.push(parents.get(i))
+                state.name = string_from(parsed.author().name())
+                state.email = string_from(parsed.author().email())
+                state.date = signature_date(parsed.author())?
+                state.message = string_from(parsed.message())
+        None => pass
+    Ok(state)
+
+# Everything a commit opens once: the repository, the index, the object
+# stores, the branch HEAD names and the parent commit it builds on.
+struct Setup
+    ctx: RepoContext
+    index: Index
+    store: LooseStore
+    refs: RefStore
+    target: HeadTarget
+    previous: Previous
+
+fn open_repository(request: @CommitRequest) -> Result<Setup, CommitCmdError>
+    let ctx: RepoContext = match open_context()
+        Ok(value) => value
+        Err(e) => return Err(CommitCmdError.Ctx(e))
+    let index: Index = match ctx.load_index()
+        Ok(value) => value
+        Err(e) => return Err(CommitCmdError.Ctx(e))
+    let store: LooseStore = match LooseStore.open(ctx.git_dir(), ctx.kind())
+        Ok(value) => value
+        Err(e) => return Err(CommitCmdError.Odb(e))
+    let refs: RefStore = RefStore.open(ctx.git_dir(), ctx.kind())
+    let target: HeadTarget = head_target(@refs)?
+    var buf: ObjectBuf = ObjectBuf.new()
+    let previous: Previous = previous_state(
+        @store, ctx.kind(), target.parent, request.amend, @&buf)?
+    Ok(Setup {
+        ctx: ctx,
+        index: index,
+        store: store,
+        refs: refs,
+        target: target,
+        previous: previous,
+    })
+
+impl CommitRequest
+    # Build the tree, commit object and ref move this request describes.
+    pub fn run(self: @CommitRequest) -> Result<CommitOutcome, CommitCmdError>
+        commit_request(self)
+
+# Build the tree, commit object and ref move the request describes.
+fn commit_request(request: @CommitRequest) -> Result<CommitOutcome, CommitCmdError>
+    let setup: Setup = open_repository(request)?
+    let trees: TreeIds = match build_tree(@setup.index, @setup.store)
+        Ok(value) => value
+        Err(e) => return Err(CommitCmdError.Tree(e))
+    let tree_id: ObjectId = trees.root()
+
+    if not request.allow_empty and not request.amend
+        match setup.previous.tree
+            Some(old_tree) =>
+                if old_tree.same(tree_id)
+                    return Err(CommitCmdError.NothingToCommit)
+            None =>
+                if setup.index.entry_count() == 0
+                    return Err(CommitCmdError.NothingToCommit)
+
+    let user_config: ConfigSet = match load_user_config(setup.ctx.git_dir())
+        Ok(value) => value
+        Err(e) => return Err(CommitCmdError.Config(e))
+    let fallback: StrView = setup.previous.message.as_view()
+    let raw_message: String = gather_message(request, fallback)?
+    let message: String = cleanup_message(raw_message.as_view())
+    if message.len() == 0 and not request.amend
+        return Err(CommitCmdError.EmptyMessage)
+
+    var parents: Vec<ObjectId> = vec_new<ObjectId>()
+    if request.amend
+        for i in 0..setup.previous.parents.len()
+            parents.push(setup.previous.parents.get(i))
+    else
+        match setup.target.parent
+            Some(id) => parents.push(id)
+            None => pass
+
+    var author: Identity = Identity {
+        name: setup.previous.name,
+        email: setup.previous.email,
+        date: setup.previous.date,
+    }
+    if not request.amend
+        author = resolve_identity(
+            @user_config, "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE")?
+    let committer: Identity = resolve_identity(
+        @user_config, "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE")?
+
+    let parent_span: [ObjectId] = span_from_vec<ObjectId>(@parents)
+    let fields: CommitFields = CommitFields.new(
+        parent_span,
+        SignatureInput.new(author.name.as_view(), author.email.as_view(), author.date),
+        SignatureInput.new(committer.name.as_view(), committer.email.as_view(), committer.date),
+        message.as_view().as_bytes())
+    let ids: CommitIds = match create_commit(@setup.index, @setup.store, @fields)
+        Ok(value) => value
+        Err(e) => return Err(CommitCmdError.Tree(e))
+
+    let commit_id: ObjectId = ids.commit()
+    let subject: StrView = first_line(message.as_view())
+    var ident: String = string_new()
+    format_into(@&ident, "{author.name.as_view()} <{author.email.as_view()}>")
+    var reflog: String = string_new()
+    if request.amend
+        format_into(@&reflog, "commit (amend): {subject}")
+    else if parents.len() == 0
+        format_into(@&reflog, "commit (initial): {subject}")
+    else
+        format_into(@&reflog, "commit: {subject}")
+    move_branch(@setup.refs, setup.target.name.as_view(), commit_id,
+                setup.target.parent, ident.as_view(), committer.date,
+                reflog.as_view())?
+
+    var line: String = string_new()
+    let short: String = abbreviate(commit_id, SUBJECT_ABBREV)
+    if not request.amend and parents.len() == 0
+        format_into(@&line,
+            "[{setup.target.label.as_view()} (root-commit) {short.as_view()}] {subject}\n")
+    else
+        format_into(@&line,
+            "[{setup.target.label.as_view()} {short.as_view()}] {subject}\n")
+    Ok(CommitOutcome { commit: commit_id, tree: tree_id, line: line })

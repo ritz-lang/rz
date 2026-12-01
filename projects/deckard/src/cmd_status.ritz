@@ -1,0 +1,292 @@
+# cmd_status: `deckard status [--short]`.
+#
+# The scan is lib.status's; this file only decides what git prints. The long
+# form names the branch and groups entries into staged, unstaged and
+# untracked; `--short` is porcelain v1, one `XY path` line per entry, with
+# untracked directories collapsed and a rename written `R  old -> new`.
+#
+# Status always succeeds when it can read the repository (exit 0); a
+# malformed index or a missing object is a fatal error.
+
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.object.id { ObjectId }
+import lib.refs { HeadValue, RefStore }
+import lib.refs.error { RefError }
+import lib.status {
+    Change,
+    StatusError,
+    StatusOptions,
+    StatusReport,
+    scan,
+}
+
+import src.cmd_repo {
+    CtxError,
+    RepoContext,
+    abbreviate,
+    open_context,
+    short_ref_name,
+}
+
+# Why `status` could not report.
+pub enum StatusCmdError
+    Ctx(CtxError)               # the repository could not be opened
+    Scan(StatusError)           # the working tree could not be scanned
+    Ref(RefError)               # HEAD or the branch could not be resolved
+
+impl StatusCmdError
+    # One sentence naming the failure, for a command's fatal message.
+    pub fn describe(self: StatusCmdError) -> String
+        var out: String = string_new()
+        match self
+            Ctx(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            Scan(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            Ref(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+        out
+
+# The two-letter code for one side of an entry; a space is "unchanged".
+fn change_char(change: Change) -> u8
+    match change
+        Change.Added => 'A' as u8
+        Change.Modified => 'M' as u8
+        Change.Deleted => 'D' as u8
+        Change.Renamed => 'R' as u8
+        Change.TypeChanged => 'T' as u8
+        Change.Unmodified => ' ' as u8
+        Change.Untracked => '?' as u8
+        Change.Ignored => '!' as u8
+
+fn is_untracked(change: Change) -> bool
+    match change
+        Change.Untracked => true
+        _ => false
+
+fn is_ignored(change: Change) -> bool
+    match change
+        Change.Ignored => true
+        _ => false
+
+# One long-form label: `new file:`, `modified:` and friends.
+fn change_label(change: Change) -> StrView
+    match change
+        Change.Added => "new file:"
+        Change.Modified => "modified:"
+        Change.Deleted => "deleted:"
+        Change.Renamed => "renamed:"
+        Change.TypeChanged => "typechange:"
+        Change.Unmodified => "unmodified:"
+        Change.Untracked => "untracked:"
+        Change.Ignored => "ignored:"
+
+# Append `\t<label padded to 12><path>\n`, git's long-form entry line.
+fn push_labeled(out: @&String, label: StrView, entry: @StatusEntry)
+    format_into(out, "\t{label}")
+    var pad: i64 = 12 - label.len
+    while pad > 0
+        out.push(' ' as u8)
+        pad -= 1
+    push_path(out, entry, true)
+    out.push('\n' as u8)
+
+# The path a long-form or short-form line names: a directory keeps its
+# trailing slash, and a renamed path names both sides.
+fn push_path(out: @&String, entry: @StatusEntry, with_rename: bool)
+    match entry.rename_from()
+        Some(old) =>
+            if with_rename
+                format_into(out, "{old} -> ")
+        None => pass
+    format_into(out, "{entry.path()}")
+    if entry.is_directory()
+        out.push('/' as u8)
+
+# Append the one porcelain line `entry` contributes, if it has a change.
+fn push_short_entry(out: @&String, entry: @StatusEntry)
+    let index_change: Change = entry.index_status()
+    let worktree_change: Change = entry.worktree_status()
+    if is_untracked(index_change)
+        out.push_str("?? ")
+        push_path(out, entry, false)
+        out.push('\n' as u8)
+    else if is_ignored(index_change)
+        out.push_str("!! ")
+        push_path(out, entry, false)
+        out.push('\n' as u8)
+    else
+        let x: u8 = change_char(index_change)
+        let y: u8 = change_char(worktree_change)
+        if x != ' ' as u8 or y != ' ' as u8
+            out.push(x)
+            out.push(y)
+            out.push(' ' as u8)
+            push_path(out, entry, true)
+            out.push('\n' as u8)
+
+# porcelain v1: one `XY path` line per entry, nothing when the tree is clean.
+fn format_short(report: @StatusReport) -> String
+    var out: String = string_new()
+    for i in 0..report.len()
+        match report.entry(i)
+            Some(entry) => push_short_entry(@&out, entry)
+            None => break
+    out
+
+# What the long form needs besides the entries.
+struct Sections
+    staged: String
+    unstaged: String
+    untracked: String
+    has_staged: bool
+    has_unstaged: bool
+    has_untracked: bool
+    has_unstaged_delete: bool
+
+# Add `entry`'s changes to the staged, unstaged or untracked group.
+fn scan_entry(sections: @&Sections, entry: @StatusEntry)
+    let index_change: Change = entry.index_status()
+    let worktree_change: Change = entry.worktree_status()
+    if is_untracked(index_change)
+        sections.untracked.push('\t' as u8)
+        push_path(@&sections.untracked, entry, false)
+        sections.untracked.push('\n' as u8)
+        sections.has_untracked = true
+    else if is_ignored(index_change)
+        pass
+    else
+        if index_change != Change.Unmodified
+            push_labeled(@&sections.staged, change_label(index_change), entry)
+            sections.has_staged = true
+        if worktree_change != Change.Unmodified
+            push_labeled(@&sections.unstaged, change_label(worktree_change), entry)
+            sections.has_unstaged = true
+            if worktree_change == Change.Deleted
+                sections.has_unstaged_delete = true
+
+fn sections_scan(report: @StatusReport) -> Sections
+    var sections: Sections = Sections {
+        staged: string_new(),
+        unstaged: string_new(),
+        untracked: string_new(),
+        has_staged: false,
+        has_unstaged: false,
+        has_untracked: false,
+        has_unstaged_delete: false,
+    }
+    for i in 0..report.len()
+        match report.entry(i)
+            Some(entry) => scan_entry(@&sections, entry)
+            None => break
+    sections
+
+# The branch line, and whether HEAD is an unborn branch.
+fn push_branch(out: @&String, ctx_branch: StrView, unborn: bool)
+    if unborn
+        format_into(out, "On branch {ctx_branch}\n\nNo commits yet\n")
+    else if ctx_branch.len > 0
+        format_into(out, "On branch {ctx_branch}\n")
+    else
+        pass
+
+# What the branch line needs: the name HEAD names, whether the branch is
+# unborn, and whether HEAD is detached.
+struct HeadState
+    branch: String
+    unborn: bool
+    detached: bool
+
+fn head_state(refs: @RefStore) -> Result<HeadState, StatusCmdError>
+    let head: HeadValue = match refs.read_head()
+        Ok(value) => value
+        Err(e) => return Err(StatusCmdError.Ref(e))
+    match head
+        HeadValue.Symbolic(target) =>
+            let name: String = string_from(short_ref_name(target.as_view()))
+            let found: Option<ObjectId> = match refs.resolve(target.as_view())
+                Ok(value) => value
+                Err(e) => return Err(StatusCmdError.Ref(e))
+            Ok(HeadState { branch: name, unborn: found.is_none(), detached: false })
+        HeadValue.Detached(id) =>
+            Ok(HeadState { branch: abbreviate(id, 7), unborn: false, detached: true })
+
+# git's long form: branch, then each nonempty group, then a summary.
+fn format_long(report: @StatusReport, refs: @RefStore) -> Result<String, StatusCmdError>
+    var out: String = string_new()
+    let state: HeadState = head_state(refs)?
+    if state.detached
+        format_into(@&out, "HEAD detached at {state.branch.as_view()}\n")
+    else
+        push_branch(@&out, state.branch.as_view(), state.unborn)
+        if state.unborn
+            format_into(@&out, "\n")
+
+    let sections: Sections = sections_scan(report)
+    if not sections.has_staged and not sections.has_unstaged and not sections.has_untracked
+        if state.unborn
+            format_into(@&out,
+                "nothing to commit (create/copy files and use \"git add\" to track)\n")
+        else
+            format_into(@&out, "nothing to commit, working tree clean\n")
+        return Ok(out)
+
+    var first: bool = true
+    if sections.has_staged
+        format_into(@&out, "Changes to be committed:\n")
+        if state.unborn
+            format_into(@&out, "  (use \"git rm --cached <file>...\" to unstage)\n")
+        else
+            format_into(@&out, "  (use \"git restore --staged <file>...\" to unstage)\n")
+        out.push_string(@sections.staged)
+        first = false
+    if sections.has_unstaged
+        if not first
+            format_into(@&out, "\n")
+        format_into(@&out, "Changes not staged for commit:\n")
+        if sections.has_unstaged_delete
+            format_into(@&out,
+                "  (use \"git add/rm <file>...\" to update what will be committed)\n")
+        else
+            format_into(@&out,
+                "  (use \"git add <file>...\" to update what will be committed)\n")
+        format_into(@&out,
+            "  (use \"git restore <file>...\" to discard changes in working directory)\n")
+        out.push_string(@sections.unstaged)
+        first = false
+    if sections.has_untracked
+        if not first
+            format_into(@&out, "\n")
+        format_into(@&out, "Untracked files:\n")
+        format_into(@&out, "  (use \"git add <file>...\" to include in what will be committed)\n")
+        out.push_string(@sections.untracked)
+
+    if not sections.has_staged
+        if sections.has_unstaged
+            format_into(@&out,
+                "\nno changes added to commit (use \"git add\" and/or \"git commit -a\")\n")
+        else if sections.has_untracked
+            format_into(@&out,
+              "\nnothing added to commit but untracked files present (use \"git add\" to track)\n")
+    else
+        format_into(@&out, "\n")
+    Ok(out)
+
+# Report the repository's status. `short` selects porcelain v1.
+pub fn run_status(short: bool) -> Result<String, StatusCmdError>
+    let ctx: RepoContext = match open_context()
+        Ok(value) => value
+        Err(e) => return Err(StatusCmdError.Ctx(e))
+    let report: StatusReport = match scan(ctx.git_dir(), ctx.worktree(), StatusOptions.new())
+        Ok(value) => value
+        Err(e) => return Err(StatusCmdError.Scan(e))
+    if short
+        return Ok(format_short(@report))
+    let refs: RefStore = RefStore.open(ctx.git_dir(), ctx.kind())
+    format_long(@report, @refs)
