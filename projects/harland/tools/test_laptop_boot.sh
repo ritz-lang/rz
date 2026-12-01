@@ -22,7 +22,15 @@
 #     on), the kernel read 8 CPUs from the MADT and timed on the PIT, and
 #     AMD-Vi remaps IRQs;
 #   - rzsh's prompt appears, and `ls /` lists bin, `echo hi` prints hi;
-#   - no KERNEL PANIC or EXCEPTION is on screen.
+#   - no KERNEL PANIC or EXCEPTION is on screen;
+#   - the loader's \harland-boot.log on the stick holds the full boot ladder,
+#     and a second, deliberately-failed boot (a \harland\fault-kernel-reserve
+#     marker) leaves a log naming the reserve step and nothing past it
+#     (AGAST #5452: the Acer shows no console, so the stick is the record).
+#
+# The stick is written with cache=writethrough: the framebuffer harness kills
+# QEMU, so the loader's flushed log must already be in the host image when it
+# is read back with inventory/esp_image.py.
 #
 # Usage: tools/test_laptop_boot.sh
 #        SKIP_BUILD=1   consume an existing out/ OS layer read-only
@@ -86,10 +94,102 @@ if [ -n "$OVMF_VARS" ]; then
     vars=(-drive "if=pflash,format=raw,file=$WORK/vars.fd")
 fi
 
+# ---------------------------------------------------------------------------
+# \harland-boot.log on the stick (AGAST #5452): the Acer shows no console, so
+# the loader mirrors its ladder and fatal codes onto the boot ESP.
+# ---------------------------------------------------------------------------
+
+# read_boot_log IMG: the loader's log from an image's ESP, to stdout.
+read_boot_log() {
+    python3 "$HARLAND_DIR/inventory/esp_image.py" read "$1" harland-boot.log
+}
+
+# check_good_boot_log IMG: a boot that reached rzsh left the whole ladder.
+check_good_boot_log() {
+    local log="$WORK/good-boot.log" r=0 line
+    if ! read_boot_log "$1" > "$log" 2>/dev/null; then
+        echo "FAIL: the good boot left no \\harland-boot.log on the ESP"
+        return 1
+    fi
+    grep -qF '=== harland loader boot @' "$log" \
+        || { echo "FAIL: the good boot log has no per-boot header"; r=1; }
+    for line in 'loader start' 'GOP ready' 'kernel.elf and initramfs read' \
+                'kernel ELF loaded' 'page tables ready' 'boot info ready' \
+                'exiting boot services'; do
+        grep -qF "[stage] $line" "$log" \
+            || { echo "FAIL: the good boot log is missing '$line'"; r=1; }
+    done
+    [ "$r" = 0 ] && echo "PASS: the good boot left the full loader ladder in \\harland-boot.log"
+    return "$r"
+}
+
+# check_failed_boot SRC_IMG: a fresh image plus \harland\fault-kernel-reserve
+# stops at the reserve step. Its log must name that step, with the EFI status,
+# and nothing past it.
+check_failed_boot() {
+    local src="$1" img="$WORK/fail.img" serial="$WORK/fail-serial.log" log="$WORK/fail-boot.log" r=0
+    local mib=$(( $(stat -c %s "$src") / (1024 * 1024) ))
+    SKIP_BUILD=1 bash "$HARLAND_DIR/tools/build_laptop_image.sh" "$img" "$mib" >/dev/null \
+        || { echo "FAIL: cannot build the failing image"; return 1; }
+    : > "$WORK/empty"
+    python3 "$HARLAND_DIR/inventory/esp_image.py" put "$img" harland/fault-kernel-reserve "$WORK/empty" \
+        || { echo "FAIL: cannot add the fault marker to the failing image"; return 1; }
+
+    local fvars=()
+    if [ -n "$OVMF_VARS" ]; then
+        cp "$OVMF_VARS" "$WORK/fail-vars.fd"
+        fvars=(-drive "if=pflash,format=raw,file=$WORK/fail-vars.fd")
+    fi
+    : > "$serial"
+    # The serial log is only the test's stop signal (watch for the loader's
+    # FATAL); the evidence is the file it leaves on the stick.
+    timeout "$TIMEOUT" qemu-system-x86_64 \
+        -machine q35,i8042=off -cpu "$CPU" -smp 8 -m 4G \
+        "${iommu[@]}" \
+        -display none -vga std -no-reboot -monitor none \
+        -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${fvars[@]}" \
+        -device qemu-xhci,id=xhci0 \
+        -drive if=none,id=stick,format=raw,file="$img",cache=writethrough \
+        -device usb-storage,bus=xhci0.0,drive=stick,removable=on \
+        -serial "file:$serial" >/dev/null 2>&1 &
+    local pid=$! seen=0
+    for _ in $(seq 1 "$TIMEOUT"); do
+        sleep 1
+        if grep -aqE "cannot reserve the kernel's physical range" "$serial"; then
+            sleep 1; seen=1; break
+        fi
+        kill -0 "$pid" 2>/dev/null || break
+    done
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    if [ "$seen" -ne 1 ]; then
+        echo "FAIL: the failing boot never reached the reserve step within ${TIMEOUT}s"
+        tail -20 "$serial" 2>/dev/null
+        return 1
+    fi
+    if ! read_boot_log "$img" > "$log" 2>/dev/null; then
+        echo "FAIL: the failing boot left no \\harland-boot.log on the ESP"
+        return 1
+    fi
+    [ -n "${KEEP_WORK:-}" ] && cp "$log" "$KEEP_WORK/fail-boot.log" 2>/dev/null
+    grep -qF '[stage] loader start' "$log" \
+        || { echo "FAIL: the failing log has no ladder"; r=1; }
+    grep -qF "cannot reserve the kernel's physical range" "$log" \
+        || { echo "FAIL: the failing log does not name the reserve step"; r=1; }
+    grep -qE 'EFI status 0x' "$log" \
+        || { echo "FAIL: the failing log has no EFI status code"; r=1; }
+    if grep -qF '[stage] page tables ready' "$log" || grep -qF '[stage] exiting boot services' "$log"; then
+        echo "FAIL: the failing log went past the reserve step"
+        r=1
+    fi
+    [ "$r" = 0 ] && echo "PASS: the failed boot left \\harland-boot.log naming the reserve step"
+    return "$r"
+}
+
 # The IOMMU first: it must exist before the PCI devices it remaps (as
 # tools/test_irq_dest_boot.sh's amdvi boot does).
 python3 "$SCRIPT_DIR/fbcon_screen.py" watch --qmp "$WORK/qmp.sock" --shots "$WORK" \
-    --timeout "$TIMEOUT" \
+    --timeout "$TIMEOUT" --poll 0.35 \
     --expect 'Hello from Harland!' \
     --expect 'No COM1 \(serial probe\)' \
     --expect 'Console: framebuffer text console on' \
@@ -108,7 +208,7 @@ python3 "$SCRIPT_DIR/fbcon_screen.py" watch --qmp "$WORK/qmp.sock" --shots "$WOR
         -display none -vga std -serial none -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
         -device qemu-xhci,id=xhci0 \
-        -drive if=none,id=stick,format=raw,file="$IMAGE" \
+        -drive if=none,id=stick,format=raw,file="$IMAGE",cache=writethrough \
         -device usb-storage,bus=xhci0.0,drive=stick,removable=on \
         -device qemu-xhci,id=xhci1 \
         -device usb-kbd,bus=xhci1.0
@@ -118,7 +218,12 @@ if [ "$rc" -ne 0 ]; then
     echo "----- laptop boot: last screen -----"
     cat "$WORK/screen.txt" 2>/dev/null
     echo "------------------------------------"
-else
-    echo "PASS: the laptop stick booted to rzsh on the framebuffer; ls / and echo hi ran"
+    exit "$rc"
 fi
-exit "$rc"
+echo "PASS: the laptop stick booted to rzsh on the framebuffer; ls / and echo hi ran"
+
+status=0
+check_good_boot_log "$IMAGE" || status=1
+check_failed_boot "$IMAGE" || status=1
+[ "$status" = 0 ] && echo "PASS: \\harland-boot.log records the good boot and the failed one"
+exit "$status"
