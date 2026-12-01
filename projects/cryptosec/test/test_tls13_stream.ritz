@@ -1,0 +1,662 @@
+# test/test_tls13_stream.ritz - TlsStream over a byte stream
+#
+# The record layer and the handshake are driven through TlsStream against a
+# local OpenSSL s_server whose CA is thrown away after the test. Every case
+# that needs openssl skips, naming why, when it is not on PATH; it never
+# passes silently.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_borrow }
+import ritzlib.fs { write_file_bytes }
+import ritzlib.io
+import ritzlib.net { Socket, socket_tcp }
+import ritzlib.process { Process, find_command, spawn }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_empty, span_from_ptr }
+import ritzlib.string { String, string_from, string_from_i64 }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { exec_capture, sandbox_path }
+import ritzlib.time { sleep_ms }
+
+import cryptosec.ca_store { CaStore }
+import cryptosec.mem { mem_copy, mem_eq }
+import cryptosec.tls13_stream
+
+# The retry budget for a server that has just forked, and the piece sizes.
+const CONNECT_ATTEMPTS: i64 = 250
+const CONNECT_POLL_MS: i64 = 20
+const READ_PIECE: i64 = 4096
+const PAYLOAD_LEN: i64 = 100000
+
+# ============================================================================
+# A stream with no peer: it fails the way the test asks.
+# ============================================================================
+
+enum FakeMode
+    Eof
+    Fail
+
+struct FakeStream
+    mode: FakeMode
+
+impl Read for FakeStream
+    fn read(self: @&FakeStream, buf: [u8]) -> Result<i64, Errno>
+        match self.mode
+            Eof => Ok(0)
+            Fail => Err(Errno.ConnReset)
+
+impl Write for FakeStream
+    fn write_all(self: @&FakeStream, data: [u8]) -> Result<(), Errno>
+        Ok(())
+
+# ============================================================================
+# A TCP connection as a byte stream, owned by the test
+# ============================================================================
+
+struct TcpConnection
+    sock: Socket
+    fd: Fd
+
+impl TcpConnection
+    fn open(port: i32) -> Result<TcpConnection, Errno>
+        var sock: Socket = socket_tcp()?
+        match sock.connect_timeout("127.0.0.1", port, 1000)
+            Ok(_) => pass
+            Err(e) =>
+                sock.close()
+                return Err(e)
+        let fd: Fd = fd_borrow(sock.raw())
+        Ok(TcpConnection { sock: sock, fd: fd })
+
+impl Read for TcpConnection
+    fn read(self: @&TcpConnection, buf: [u8]) -> Result<i64, Errno>
+        self.fd.read(buf)
+
+impl Write for TcpConnection
+    fn write_all(self: @&TcpConnection, data: [u8]) -> Result<(), Errno>
+        self.fd.write_all(data)
+
+impl Drop for TcpConnection
+    fn drop(self: @&TcpConnection)
+        self.sock.close()
+
+# ============================================================================
+# Unit cases: no openssl needed
+# ============================================================================
+
+[[test]]
+fn test_tls_stream_refuses_an_empty_server_name() -> i32
+    match tls_stream_connect(FakeStream { mode: FakeMode.Eof }, "", CaStore.new())
+        Ok(_) =>
+            assert false, "an empty server name is refused"
+            return 1
+        Err(e) =>
+            match e
+                HostnameMismatch => pass
+                _ =>
+                    assert false, "the failure is HostnameMismatch"
+                    return 1
+    0
+
+[[test]]
+fn test_tls_stream_refuses_an_empty_ca_store() -> i32
+    match tls_stream_connect(FakeStream { mode: FakeMode.Eof }, "example.com", CaStore.new())
+        Ok(_) =>
+            assert false, "a store with no anchor is refused"
+            return 1
+        Err(e) =>
+            match e
+                BadCertificate(_) => pass
+                _ =>
+                    assert false, "the failure is BadCertificate"
+                    return 1
+    0
+
+[[test]]
+fn test_tls_stream_refuses_an_overlong_server_name() -> i32
+    var name: [254]u8
+    for i in 0..254
+        name[i] = 97  # 'a'
+    let name_view: StrView = StrView { ptr: @name[0], len: 254 }
+    match tls_stream_connect(FakeStream { mode: FakeMode.Eof }, name_view, CaStore.new())
+        Ok(_) =>
+            assert false, "a 254-byte name is refused"
+            return 1
+        Err(e) =>
+            match e
+                HostnameMismatch => pass
+                _ =>
+                    assert false, "the failure is HostnameMismatch"
+                    return 1
+    0
+
+[[test]]
+fn test_tls_stream_connect_reports_a_truncated_handshake() -> i32
+    match tls_stream_connect_insecure(FakeStream { mode: FakeMode.Eof }, "example.com")
+        Ok(_) =>
+            assert false, "a stream that ends before the handshake fails"
+            return 1
+        Err(e) =>
+            match e
+                Protocol => pass
+                _ =>
+                    assert false, "a bare end of stream is a protocol failure"
+                    return 1
+    0
+
+[[test]]
+fn test_tls_stream_connect_reports_an_io_error() -> i32
+    match tls_stream_connect_insecure(FakeStream { mode: FakeMode.Fail }, "example.com")
+        Ok(_) =>
+            assert false, "a stream that refuses the read fails"
+            return 1
+        Err(e) =>
+            match e
+                Io(err) =>
+                    match err
+                        ConnReset => pass
+                        _ =>
+                            assert false, "the errno is kept"
+                            return 1
+                _ =>
+                    assert false, "a stream error is Io"
+                    return 1
+    0
+
+[[test]]
+fn test_tls_error_describe_names_each_failure() -> i32
+    assert TlsError.Alert(42).describe().as_view().eq("tls alert 42"), "alert"
+    assert TlsError.BadCertificate("unknown issuer").describe().as_view().eq(
+        "bad certificate: unknown issuer"), "bad certificate"
+    assert TlsError.HostnameMismatch.describe().as_view().eq(
+        "certificate does not match the hostname"), "hostname"
+    assert TlsError.Expired.describe().as_view().eq("certificate has expired"), "expired"
+    assert TlsError.Protocol.describe().as_view().eq("tls protocol error"), "protocol"
+    assert TlsError.Io(Errno.ConnReset).describe().as_view().eq(
+        "i/o error: Connection reset by peer"), "io"
+    0
+
+# ============================================================================
+# openssl harness
+# ============================================================================
+
+# The openssl binary, or None after printing the reason this case skips.
+fn openssl_or_skip(case: StrView) -> Option<String>
+    match find_command("openssl")
+        Some(path) => Some(path)
+        None =>
+            println("SKIP: {case}: openssl is not on PATH")
+            None
+
+[[test_helper]]
+fn run_openssl(bin: StrView, args: [StrView])
+    match exec_capture(bin, args, span_empty<StrView>(), span_empty<u8>())
+        Ok(c) =>
+            let ok: bool = c.status.success()
+            if not ok
+                eprintln("openssl {args[0]} exited {c.status.exit_code}")
+            assert ok, "the openssl command succeeds"
+        Err(_) =>
+            assert false, "openssl runs"
+
+struct CertificateAuthority
+    key: String
+    pem: String
+
+fn generate_ca(bin: StrView, prefix: StrView) -> CertificateAuthority
+    let key: String = sandbox_path(prefix, "ca.key")
+    let pem: String = sandbox_path(prefix, "ca.pem")
+    let genkey_args: [5]StrView = ["genpkey", "-algorithm", "ed25519", "-out", key.as_view()]
+    run_openssl(bin, @genkey_args)
+    let ca_args: [11]StrView = [
+        "req", "-new", "-x509", "-key", key.as_view(), "-out", pem.as_view(),
+        "-days", "2", "-subj", "/CN=Ritz TLS Test CA",
+    ]
+    run_openssl(bin, @ca_args)
+    CertificateAuthority { key: key, pem: pem }
+
+struct ServerCertificate
+    key: String
+    pem: String
+
+# A leaf for "localhost", signed by `ca`, valid for two days or already
+# expired.
+fn generate_server_cert(
+    bin: StrView, prefix: StrView, ca: @CertificateAuthority, expired: bool
+) -> ServerCertificate
+    let key: String = sandbox_path(prefix, "server.key")
+    let csr: String = sandbox_path(prefix, "server.csr")
+    let pem: String = sandbox_path(prefix, "server.pem")
+    let genkey_args: [5]StrView = ["genpkey", "-algorithm", "ed25519", "-out", key.as_view()]
+    run_openssl(bin, @genkey_args)
+    let csr_args: [8]StrView = [
+        "req", "-new", "-key", key.as_view(), "-out", csr.as_view(),
+        "-subj", "/CN=localhost",
+    ]
+    run_openssl(bin, @csr_args)
+    if expired
+        let expired_args: [15]StrView = [
+            "x509", "-req", "-in", csr.as_view(), "-CA", ca.pem.as_view(),
+            "-CAkey", ca.key.as_view(), "-CAcreateserial", "-out", pem.as_view(),
+            "-not_before", "20200101000000Z", "-not_after", "20200102000000Z",
+        ]
+        run_openssl(bin, @expired_args)
+    else
+        let valid_args: [13]StrView = [
+            "x509", "-req", "-in", csr.as_view(), "-CA", ca.pem.as_view(),
+            "-CAkey", ca.key.as_view(), "-CAcreateserial", "-out", pem.as_view(),
+            "-days", "2",
+        ]
+        run_openssl(bin, @valid_args)
+    ServerCertificate { key: key, pem: pem }
+
+# A port no listener holds: bind an ephemeral one and give it back.
+fn free_port() -> i32
+    var sock: Socket = match socket_tcp()
+        Ok(s) => s
+        Err(_) => return 0
+    match sock.bind("127.0.0.1", 0)
+        Ok(_) => pass
+        Err(_) =>
+            sock.close()
+            return 0
+    let port: i32 = match sock.local_port()
+        Ok(p) => p
+        Err(_) => 0
+    sock.close()
+    port
+
+struct TestServer
+    proc: Process
+    port: i32
+
+# An impossible server, for a builder that has already failed its assert.
+fn no_server() -> TestServer
+    TestServer {
+        proc: Process { pid: -1, stdin_fd: -1, stdout_fd: -1, stderr_fd: -1, waited: 1 },
+        port: 0,
+    }
+
+impl Drop for TestServer
+    fn drop(self: @&TestServer)
+        self.proc.cleanup()
+
+# An openssl s_server on the loopback, serving `payload` from stdin. `extra`
+# selects the mode ("-rev", "-www"), empty for plain.
+[[test_helper]]
+fn start_server(
+    bin: StrView, cert: @ServerCertificate, payload: StrView, extra: StrView
+) -> TestServer
+    let port: i32 = free_port()
+    assert port > 0, "a free loopback port was chosen"
+
+    var addr: String = string_from("127.0.0.1:")
+    addr.push_string(@string_from_i64(port as i64))
+
+    # sh execs openssl with stdin at the payload file, so the server sends it
+    # and then close_notify; spawn (not spawn_env_stdin) keeps the test out of
+    # the raw fd API the callers ratchet counts.
+    var args: [16]StrView
+    var n: i64 = 0
+    args[n] = "-c"
+    n += 1
+    args[n] = "p=\"$0\"; exec \"$@\" < \"$p\""
+    n += 1
+    args[n] = payload
+    n += 1
+    args[n] = bin
+    n += 1
+    args[n] = "s_server"
+    n += 1
+    args[n] = "-accept"
+    n += 1
+    args[n] = addr.as_view()
+    n += 1
+    args[n] = "-cert"
+    n += 1
+    args[n] = cert.pem.as_view()
+    n += 1
+    args[n] = "-key"
+    n += 1
+    args[n] = cert.key.as_view()
+    n += 1
+    args[n] = "-quiet"
+    n += 1
+    args[n] = "-naccept"
+    n += 1
+    args[n] = "1"
+    n += 1
+    let plain: bool = extra.is_empty()
+    if not plain
+        args[n] = extra
+        n += 1
+
+    let argv: Span<StrView> = span_from_ptr<StrView>(@args[0], n)
+    let proc: Process = match spawn("sh", argv)
+        Ok(p) => p
+        Err(_) =>
+            assert false, "openssl s_server starts"
+            return no_server()
+    TestServer { proc: proc, port: port }
+
+# Connect to a server that has just been started, retrying until it listens.
+fn connect_to(port: i32) -> Result<TcpConnection, Errno>
+    var attempt: i64 = 0
+    loop
+        match TcpConnection.open(port)
+            Ok(c) => return Ok(c)
+            Err(e) =>
+                attempt += 1
+                if attempt >= CONNECT_ATTEMPTS
+                    return Err(e)
+        sleep_ms(CONNECT_POLL_MS)
+
+[[test_helper]]
+fn load_roots(path: StrView) -> CaStore
+    var store: CaStore = CaStore.new()
+    match store.load_pem_file(path)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the throwaway CA loads"
+    store
+
+# Read until the clean end of stream, into `out` in pieces no larger than a
+# caller's buffer. Returns the byte count.
+[[test_helper]]
+fn read_to_close<S: Read + Write>(stream: @&TlsStream<S>, out: [u8]) -> i64
+    var total: i64 = 0
+    loop
+        var room: i64 = out.len - total
+        if room <= 0
+            break
+        if room > READ_PIECE
+            room = READ_PIECE
+        let n: i64 = match stream.read(span_from_ptr<u8>(out.ptr + total, room))
+            Ok(n) => n
+            Err(_) =>
+                assert false, "the read succeeds"
+                -1
+        if n == 0
+            break
+        total += n
+    total
+
+# ============================================================================
+# openssl cases: verification on, handshake and data
+# ============================================================================
+
+[[test]]
+fn test_tls_stream_good_chain_reads_the_payload() -> i32
+    let bin: String = match openssl_or_skip("good chain")
+        Some(b) => b
+        None => return 0
+    let ca: CertificateAuthority = generate_ca(bin.as_view(), "tls13stream_good")
+    let cert: ServerCertificate = generate_server_cert(
+        bin.as_view(), "tls13stream_good", @ca, false)
+    let payload_path: String = sandbox_path("tls13stream_good", "payload")
+    var payload: [12]u8 = [104, 101, 108, 108, 111, 32, 116, 108, 115, 33, 10, 10]
+    write_file_bytes(payload_path.as_view(), @payload)
+
+    let server: TestServer = start_server(bin.as_view(), @cert, payload_path.as_view(), "")
+    let conn: TcpConnection = match connect_to(server.port)
+        Ok(c) => c
+        Err(_) =>
+            assert false, "the s_server listens"
+            return 1
+    var stream = match tls_stream_connect(conn, "localhost", load_roots(ca.pem.as_view()))
+        Ok(s) => s
+        Err(_) =>
+            assert false, "a trusted chain connects"
+            return 1
+
+    var got: [12]u8
+    let n: i64 = read_to_close<TcpConnection>(@&stream, @got)
+    assert n == 12, "the whole payload arrives"
+    assert got[0] == 104 and got[4] == 111, "the payload's first bytes"
+    assert got[10] == 10 and got[11] == 10, "the payload's last bytes"
+    0
+
+[[test]]
+fn test_tls_stream_refuses_a_wrong_hostname() -> i32
+    let bin: String = match openssl_or_skip("wrong hostname")
+        Some(b) => b
+        None => return 0
+    let ca: CertificateAuthority = generate_ca(bin.as_view(), "tls13stream_name")
+    let cert: ServerCertificate = generate_server_cert(
+        bin.as_view(), "tls13stream_name", @ca, false)
+    let payload_path: String = sandbox_path("tls13stream_name", "payload")
+    write_file_bytes(payload_path.as_view(), span_empty<u8>())
+
+    let server: TestServer = start_server(bin.as_view(), @cert, payload_path.as_view(), "")
+    let conn: TcpConnection = match connect_to(server.port)
+        Ok(c) => c
+        Err(_) =>
+            assert false, "the s_server listens"
+            return 1
+    match tls_stream_connect(conn, "wrong.example", load_roots(ca.pem.as_view()))
+        Ok(_) =>
+            assert false, "a name the leaf does not carry is refused"
+            return 1
+        Err(e) =>
+            match e
+                HostnameMismatch => pass
+                _ =>
+                    assert false, "the failure is HostnameMismatch"
+                    return 1
+    0
+
+[[test]]
+fn test_tls_stream_refuses_an_expired_certificate() -> i32
+    let bin: String = match openssl_or_skip("expired certificate")
+        Some(b) => b
+        None => return 0
+    let ca: CertificateAuthority = generate_ca(bin.as_view(), "tls13stream_expired")
+    let cert: ServerCertificate = generate_server_cert(
+        bin.as_view(), "tls13stream_expired", @ca, true)
+    let payload_path: String = sandbox_path("tls13stream_expired", "payload")
+    write_file_bytes(payload_path.as_view(), span_empty<u8>())
+
+    let server: TestServer = start_server(bin.as_view(), @cert, payload_path.as_view(), "")
+    let conn: TcpConnection = match connect_to(server.port)
+        Ok(c) => c
+        Err(_) =>
+            assert false, "the s_server listens"
+            return 1
+    match tls_stream_connect(conn, "localhost", load_roots(ca.pem.as_view()))
+        Ok(_) =>
+            assert false, "an expired certificate is refused"
+            return 1
+        Err(e) =>
+            match e
+                Expired => pass
+                _ =>
+                    assert false, "the failure is Expired"
+                    return 1
+    0
+
+[[test]]
+fn test_tls_stream_refuses_an_unknown_ca() -> i32
+    let bin: String = match openssl_or_skip("unknown CA")
+        Some(b) => b
+        None => return 0
+    let ca: CertificateAuthority = generate_ca(bin.as_view(), "tls13stream_unknown")
+    let cert: ServerCertificate = generate_server_cert(
+        bin.as_view(), "tls13stream_unknown", @ca, false)
+    let other: CertificateAuthority = generate_ca(bin.as_view(), "tls13stream_other")
+    let payload_path: String = sandbox_path("tls13stream_unknown", "payload")
+    write_file_bytes(payload_path.as_view(), span_empty<u8>())
+
+    let server: TestServer = start_server(bin.as_view(), @cert, payload_path.as_view(), "")
+    let conn: TcpConnection = match connect_to(server.port)
+        Ok(c) => c
+        Err(_) =>
+            assert false, "the s_server listens"
+            return 1
+    match tls_stream_connect(conn, "localhost", load_roots(other.pem.as_view()))
+        Ok(_) =>
+            assert false, "a chain to another CA is refused"
+            return 1
+        Err(e) =>
+            match e
+                BadCertificate(_) => pass
+                _ =>
+                    assert false, "the failure is BadCertificate"
+                    return 1
+    0
+
+[[test]]
+fn test_tls_stream_reads_close_notify_as_clean_eof() -> i32
+    let bin: String = match openssl_or_skip("peer close_notify")
+        Some(b) => b
+        None => return 0
+    let ca: CertificateAuthority = generate_ca(bin.as_view(), "tls13stream_close")
+    let cert: ServerCertificate = generate_server_cert(
+        bin.as_view(), "tls13stream_close", @ca, false)
+    let payload_path: String = sandbox_path("tls13stream_close", "payload")
+    write_file_bytes(payload_path.as_view(), span_empty<u8>())
+
+    let server: TestServer = start_server(bin.as_view(), @cert, payload_path.as_view(), "")
+    let conn: TcpConnection = match connect_to(server.port)
+        Ok(c) => c
+        Err(_) =>
+            assert false, "the s_server listens"
+            return 1
+    var stream = match tls_stream_connect(conn, "localhost", load_roots(ca.pem.as_view()))
+        Ok(s) => s
+        Err(_) =>
+            assert false, "a trusted chain connects"
+            return 1
+
+    var got: [16]u8
+    let n: i64 = match stream.read(@got)
+        Ok(n) => n
+        Err(e) =>
+            assert false, "close_notify is not an error"
+            return 1
+    assert n == 0, "the server's close_notify is a clean end of stream"
+    # A later read is still the end of stream, not a truncated record.
+    let again: i64 = match stream.read(@got)
+        Ok(m) => m
+        Err(_) =>
+            assert false, "a read after close_notify stays closed"
+            return 1
+    assert again == 0, "the stream stays closed"
+    0
+
+[[test]]
+fn test_tls_stream_reads_a_large_transfer_across_records() -> i32
+    let bin: String = match openssl_or_skip("large transfer")
+        Some(b) => b
+        None => return 0
+    let ca: CertificateAuthority = generate_ca(bin.as_view(), "tls13stream_large")
+    let cert: ServerCertificate = generate_server_cert(
+        bin.as_view(), "tls13stream_large", @ca, false)
+    let payload_path: String = sandbox_path("tls13stream_large", "payload")
+
+    # A 16-byte period, doubled into place: a literal 100000-iteration fill
+    # makes clang unroll it into 100000 bodies at -O2 and the test never
+    # finishes compiling.
+    var payload: [PAYLOAD_LEN]u8
+    for i in 0..16
+        payload[i] = (i * 31 + 7) as u8
+    var filled: i64 = 16
+    while filled < PAYLOAD_LEN
+        var n: i64 = filled
+        if filled + n > PAYLOAD_LEN
+            n = PAYLOAD_LEN - filled
+        mem_copy(@payload[filled], @payload[0], n)
+        filled += n
+    write_file_bytes(payload_path.as_view(), @payload)
+
+    let server: TestServer = start_server(bin.as_view(), @cert, payload_path.as_view(), "")
+    let conn: TcpConnection = match connect_to(server.port)
+        Ok(c) => c
+        Err(_) =>
+            assert false, "the s_server listens"
+            return 1
+    var stream = match tls_stream_connect(conn, "localhost", load_roots(ca.pem.as_view()))
+        Ok(s) => s
+        Err(_) =>
+            assert false, "a trusted chain connects"
+            return 1
+
+    var got: [PAYLOAD_LEN]u8
+    let n: i64 = read_to_close<TcpConnection>(@&stream, @got)
+    assert n == PAYLOAD_LEN, "every byte of the payload arrives"
+    assert mem_eq(@got[0], @payload[0], PAYLOAD_LEN) == 1, "the payload is intact across records"
+    0
+
+[[test]]
+fn test_tls_stream_writes_a_request_and_reads_the_reply() -> i32
+    let bin: String = match openssl_or_skip("write")
+        Some(b) => b
+        None => return 0
+    let ca: CertificateAuthority = generate_ca(bin.as_view(), "tls13stream_write")
+    let cert: ServerCertificate = generate_server_cert(
+        bin.as_view(), "tls13stream_write", @ca, false)
+    let payload_path: String = sandbox_path("tls13stream_write", "payload")
+    write_file_bytes(payload_path.as_view(), span_empty<u8>())
+
+    let server: TestServer = start_server(bin.as_view(), @cert, payload_path.as_view(), "-www")
+    let conn: TcpConnection = match connect_to(server.port)
+        Ok(c) => c
+        Err(_) =>
+            assert false, "the s_server listens"
+            return 1
+    var stream = match tls_stream_connect(conn, "localhost", load_roots(ca.pem.as_view()))
+        Ok(s) => s
+        Err(_) =>
+            assert false, "a trusted chain connects"
+            return 1
+
+    match stream.write("GET / HTTP/1.0\r\n\r\n".as_bytes())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the request is written"
+            return 1
+
+    var got: [READ_PIECE]u8
+    let n: i64 = read_to_close<TcpConnection>(@&stream, @got)
+    assert n > 0, "the server answers"
+    let prefix: [u8] = span_from_ptr<u8>(@got[0], 16)
+    assert prefix_eq_status_line(prefix), "the reply is an HTTP status line"
+    0
+
+fn prefix_eq_status_line(buf: [u8]) -> bool
+    let expected: StrView = "HTTP/1.0 200 ok"
+    if buf.len < expected.len
+        return false
+    for i in 0..expected.len
+        if buf[i] != expected.get(i)
+            return false
+    true
+
+[[test]]
+fn test_tls_stream_insecure_connect_skips_verification() -> i32
+    let bin: String = match openssl_or_skip("insecure skip verify")
+        Some(b) => b
+        None => return 0
+    let ca: CertificateAuthority = generate_ca(bin.as_view(), "tls13stream_insecure")
+    let cert: ServerCertificate = generate_server_cert(
+        bin.as_view(), "tls13stream_insecure", @ca, false)
+    let payload_path: String = sandbox_path("tls13stream_insecure", "payload")
+    var payload: [5]u8 = [104, 101, 108, 108, 111]
+    write_file_bytes(payload_path.as_view(), @payload)
+
+    let server: TestServer = start_server(bin.as_view(), @cert, payload_path.as_view(), "")
+    let conn: TcpConnection = match connect_to(server.port)
+        Ok(c) => c
+        Err(_) =>
+            assert false, "the s_server listens"
+            return 1
+    var stream = match tls_stream_connect_insecure(conn, "some.other.name")
+        Ok(s) => s
+        Err(_) =>
+            assert false, "an insecure connection needs no anchor"
+            return 1
+
+    var got: [5]u8
+    let n: i64 = read_to_close<TcpConnection>(@&stream, @got)
+    assert n == 5, "the payload arrives over the unverified connection"
+    assert got[0] == 104, "the first payload byte"
+    0

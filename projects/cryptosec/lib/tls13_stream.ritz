@@ -1,0 +1,347 @@
+# tls13_stream: a TLS 1.3 client over any byte stream.
+#
+# `TlsStream<S>` drives the sans-IO tls13_client over a stream of bytes:
+# `tls_stream_connect` performs the handshake and verifies the server's
+# certificate and hostname, then `write` and `read` carry application data
+# and `close` sends close_notify. Dropping the stream sends close_notify
+# best-effort and zeroes the key material.
+#
+# Verification is on by default: `tls_stream_connect` takes the trusted roots
+# and the name the server must present. The only way to skip it is
+# `tls_stream_connect_insecure`, whose name says what it costs, and which
+# exists so a test can reach the record layer without a PKI.
+#
+# The byte stream implements `Read` and `Write`; a socket, a test's canned
+# bytes and an in-memory pipe all qualify.
+
+import ritzlib.box { Box, box_new, box_empty }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.errno { Errno }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_ptr }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import ca_store { CaStore }
+import tls13_client
+import tls13_record
+
+# The largest TLSPlaintext.fragment (RFC 8446 5.1).
+const MAX_PLAINTEXT: i64 = 16384
+
+# The largest TLSCiphertext.fragment: the plaintext plus type byte, tag and
+# padding allowance.
+const MAX_CIPHERTEXT: i64 = 16640
+
+# One whole record, header included.
+const RECV_CAP: i64 = 5 + MAX_CIPHERTEXT
+
+# One write can emit our KeyUpdate record and then a data record.
+const WRITE_OUT_CAP: i64 = 2 * RECV_CAP
+
+# A TLS record header is content type (1), version (2), length (2).
+const RECORD_HEADER_LEN: i64 = 5
+
+# A DNS name is at most 253 bytes (RFC 1035 2.3.4).
+const MAX_SERVER_NAME: i64 = 253
+
+# Where the bytes of the TLS stream come from. Ok(0) is the peer's end of
+# stream; a short read is not an error.
+pub trait Read
+    fn read(self: @&Self, buf: [u8]) -> Result<i64, Errno>
+
+# Where the TLS stream's bytes go. Every byte of `data` is written, or the
+# failure that stopped the write is returned.
+pub trait Write
+    fn write_all(self: @&Self, data: [u8]) -> Result<(), Errno>
+
+# Why a TLS connection failed. Each variant names a failure the caller may
+# report or handle differently.
+pub enum TlsError
+    Alert(u8)                   # the description of the alert the peer sent
+    BadCertificate(StrView)     # static reason the chain was refused
+    HostnameMismatch            # the leaf does not name the server asked for
+    Expired                     # a certificate is outside its validity period
+    Protocol                    # a TLS message, record or state was wrong
+    Io(Errno)                   # the byte stream refused the read or write
+
+impl TlsError
+    # The failure as one line, for a log or a diagnostic.
+    pub fn describe(self: TlsError) -> String
+        var out: String = string_new()
+        match self
+            Alert(desc) => format_into(@&out, "tls alert {desc}")
+            BadCertificate(reason) => format_into(@&out, "bad certificate: {reason}")
+            HostnameMismatch => format_into(@&out, "certificate does not match the hostname")
+            Expired => format_into(@&out, "certificate has expired")
+            Protocol => format_into(@&out, "tls protocol error")
+            Io(e) => format_into(@&out, "i/o error: {e.message()}")
+        out
+
+# A TLS 1.3 client connection over `S`. The stream is owned; the client
+# (~100 KB) and the plaintext buffer live on the heap, because returning a
+# Result that carries them by value is more aggregate than clang will select.
+pub struct TlsStream<S: Read + Write>
+    stream: S
+    client: Box<TlsClient>
+
+    # The trusted roots at one address, which the client's config points at.
+    roots: Box<CaStore>
+
+    # Decrypted application data not yet handed to the caller.
+    plain: Vec<u8>
+    plain_len: i64
+    plain_off: i64
+
+    # The server's close_notify arrived; every later read is Ok(0) without
+    # touching the stream.
+    peer_closed: bool
+
+impl<S: Read + Write> TlsStream<S>
+    # Write every byte of `data`, in as many records as it takes.
+    pub fn write(self: @&TlsStream<S>, data: [u8]) -> Result<(), TlsError>
+        var out: [WRITE_OUT_CAP]u8
+        var off: i64 = 0
+        while off < data.len
+            var chunk: i64 = data.len - off
+            if chunk > MAX_PLAINTEXT
+                chunk = MAX_PLAINTEXT
+            let n: i64 = tls_client_write(self.client.as_ptr(), data.ptr + off, chunk,
+                @out[0], WRITE_OUT_CAP)
+            if n <= 0
+                return Err(client_error(self.client.as_ptr()))
+            write_record<S>(@&self.stream, span_from_ptr<u8>(@out[0], n))?
+            off += chunk
+        Ok(())
+
+    # Read up to `buf.len` bytes of application data. Ok(0) means the server
+    # sent close_notify: a clean end of stream. A truncated stream, or one
+    # that fails, is Err.
+    pub fn read(self: @&TlsStream<S>, buf: [u8]) -> Result<i64, TlsError>
+        if buf.len <= 0 or self.peer_closed
+            return Ok(0)
+        if self.plain_off < self.plain_len
+            return Ok(self.take_plain(buf))
+        loop
+            let n: i64 = self.record_once()?
+            if n == TLS_READ_CLOSED
+                self.peer_closed = true
+                return Ok(0)
+            if n < 0
+                return Err(client_error(self.client.as_ptr()))
+            if n > 0
+                self.plain_len = n
+                self.plain_off = 0
+                return Ok(self.take_plain(buf))
+            # A record that carried no application data (NewSessionTicket,
+            # KeyUpdate): read the next one.
+
+    # Send close_notify. Ok also when the connection was already closing.
+    pub fn close(self: @&TlsStream<S>) -> Result<(), TlsError>
+        var out: [RECV_CAP]u8
+        let n: i64 = tls_client_close(self.client.as_ptr(), @out[0], RECV_CAP)
+        if n <= 0
+            return Ok(())
+        write_record<S>(@&self.stream, span_from_ptr<u8>(@out[0], n))
+
+    # Read one whole record and decrypt it into the plaintext buffer: n > 0
+    # bytes of plaintext, 0 for a record that carried none, or
+    # TLS_READ_CLOSED for the peer's close_notify.
+    fn record_once(self: @&TlsStream<S>) -> Result<i64, TlsError>
+        var record: [RECV_CAP]u8
+        read_fully<S>(@&self.stream, span_from_ptr<u8>(@record[0], RECORD_HEADER_LEN))?
+        let record_len: i64 = ((record[3] as i64) << 8) | (record[4] as i64)
+        let whole: i64 = RECORD_HEADER_LEN + record_len
+        if whole > RECV_CAP
+            return Err(TlsError.Protocol)
+        read_fully<S>(@&self.stream, span_from_ptr<u8>(@record[RECORD_HEADER_LEN], record_len))?
+        let n: i64 = tls_client_read(self.client.as_ptr(), @record[0], whole,
+            self.plain.as_ptr(), MAX_PLAINTEXT)
+        if n < 0 and n != TLS_READ_CLOSED
+            return Err(client_error(self.client.as_ptr()))
+        Ok(n)
+
+    # Copy application data out of the plaintext buffer, up to buf's length.
+    fn take_plain(self: @&TlsStream<S>, buf: [u8]) -> i64
+        var n: i64 = self.plain_len - self.plain_off
+        if n > buf.len
+            n = buf.len
+        for i in 0..n
+            buf[i] = self.plain[self.plain_off + i]
+        self.plain_off += n
+        n
+
+impl<S: Read + Write> Drop for TlsStream<S>
+    fn drop(self: @&TlsStream<S>)
+        var out: [RECV_CAP]u8
+        let n: i64 = tls_client_close(self.client.as_ptr(), @out[0], RECV_CAP)
+        if n > 0
+            # Best effort: a peer that has gone cannot be told we are going.
+            match self.stream.write_all(span_from_ptr<u8>(@out[0], n))
+                Ok(_) => pass
+                Err(_) => pass
+        let plain_view: [u8] = span_from_ptr<u8>(self.plain.as_ptr(), MAX_PLAINTEXT)
+        plain_view.secure_zero()
+        tls_client_free(self.client.as_ptr())
+
+# A verified TLS 1.3 connection to `server_name`, trusting `roots`. The
+# server's chain must lead to a root in `roots`, every certificate must be
+# valid now, and the leaf must name `server_name`. The stream moves in and is
+# owned by the connection; `roots` moves in with it.
+#
+# A free constructor, as ritzlib's vec_new and http's client_new are: the
+# instance of a generic type is inferred from a plain generic function's
+# arguments, not from `Type.method`.
+pub fn tls_stream_connect<S: Read + Write>(
+    stream: S, server_name: StrView, roots: CaStore
+) -> Result<TlsStream<S>, TlsError>
+    let name_ok: bool = server_name_ok(server_name)
+    if not name_ok
+        return Err(TlsError.HostnameMismatch)
+    let roots_ok: bool = roots.is_valid()
+    if not roots_ok
+        return Err(TlsError.Io(Errno.NoMem))
+    connect_with(stream, server_name, box_new<CaStore>(roots), Verification.Verified)
+
+# An unverified TLS 1.3 connection. The server proves possession of its leaf
+# key and is trusted for nothing else: no chain, no hostname, no date. Only a
+# test should call this.
+pub fn tls_stream_connect_insecure<S: Read + Write>(
+    stream: S, server_name: StrView
+) -> Result<TlsStream<S>, TlsError>
+    let name_ok: bool = server_name_ok(server_name)
+    if not name_ok
+        return Err(TlsError.HostnameMismatch)
+    connect_with(stream, server_name, box_empty<CaStore>(), Verification.Insecure)
+
+# The handshake and every later failure, from the client's own error state.
+fn client_error(client: *TlsClient) -> TlsError
+    let err: i32 = tls_client_error(client)
+    if err == TLS_ERR_PEER_ALERT
+        return TlsError.Alert(tls_client_peer_alert(client) as u8)
+    if err == TLS_ERR_CERTIFICATE_INVALID
+        match tls_client_verify_failure(client)
+            UnknownIssuer => return TlsError.BadCertificate("unknown issuer")
+            HostnameMismatch => return TlsError.HostnameMismatch
+            Expired => return TlsError.Expired
+            NoFailure | CertificateInvalid =>
+                return TlsError.BadCertificate("unacceptable certificate")
+    if err == TLS_ERR_VERIFY_FAILED
+        return TlsError.BadCertificate("bad CertificateVerify")
+    TlsError.Protocol
+
+fn server_name_ok(name: StrView) -> bool
+    name.len > 0 and name.len <= MAX_SERVER_NAME
+
+fn write_record<S: Write>(stream: @&S, record: [u8]) -> Result<(), TlsError>
+    match stream.write_all(record)
+        Ok(_) => Ok(())
+        Err(e) => Err(TlsError.Io(e))
+
+# Fill `buf` from `stream`, looping over short reads. Ok(()) only when every
+# byte arrived; a peer that ends the stream first is a truncated record.
+fn read_fully<S: Read>(stream: @&S, buf: [u8]) -> Result<(), TlsError>
+    var done: i64 = 0
+    while done < buf.len
+        let n: i64 = match stream.read(span_from_ptr<u8>(buf.ptr + done, buf.len - done))
+            Ok(n) => n
+            Err(e) => return Err(TlsError.Io(e))
+        if n == 0
+            return Err(TlsError.Protocol)
+        done += n
+    Ok(())
+
+# Build the client, run the handshake, and own the stream on success. On
+# failure the local `TlsStream` drops: it sends the pending fatal alert
+# first, then close_notify (which the failed state refuses) and zeroes the
+# secrets.
+# How the server is authenticated.
+enum Verification
+    Verified
+    Insecure
+
+fn connect_with<S: Read + Write>(
+    stream: S, server_name: StrView, roots: Box<CaStore>, verification: Verification
+) -> Result<TlsStream<S>, TlsError>
+    var cfg: TlsConfig
+    tls_config_init(@cfg)
+    if tls_config_set_hostname(@cfg, server_name.ptr, server_name.len as i32) != 0
+        return Err(TlsError.HostnameMismatch)
+    match verification
+        Insecure => tls_config_set_insecure_skip_verify(@cfg)
+        Verified =>
+            if tls_config_set_ca_store(@cfg, roots.as_ptr()) != 0
+                return Err(TlsError.BadCertificate("no trust anchor"))
+
+    var client: TlsClient
+    if tls_client_init(@client, @cfg) != 0
+        return Err(TlsError.Protocol)
+
+    var s: TlsStream<S> = TlsStream {
+        stream: stream,
+        client: box_new<TlsClient>(client),
+        roots: roots,
+        plain: vec_zeroed<u8>(MAX_PLAINTEXT),
+        plain_len: 0,
+        plain_off: 0,
+        peer_closed: false,
+    }
+    let boxed: bool = s.client.valid()
+    if not boxed
+        return Err(TlsError.Io(Errno.NoMem))
+    match handshake(@&s)
+        Ok(_) => Ok(s)
+        Err(e) =>
+            send_pending_alert(@&s)
+            Err(e)
+
+fn send_pending_alert<S: Read + Write>(s: @&TlsStream<S>)
+    var out: [RECV_CAP]u8
+    let n: i64 = tls_client_pending_alert(s.client.as_ptr(), @out[0], RECV_CAP)
+    if n <= 0
+        return
+    match s.stream.write_all(span_from_ptr<u8>(@out[0], n))
+        Ok(_) => pass
+        Err(_) => pass
+
+# Drive the handshake one whole record at a time. Before each read, let the
+# client finish whatever it already holds with no new bytes: the server's
+# Finished moves the client to CONNECTED, and the next record (application
+# data, or a NewSessionTicket) must not be swallowed unprocessed behind it.
+fn handshake<S: Read + Write>(s: @&TlsStream<S>) -> Result<(), TlsError>
+    var out: [RECV_CAP]u8
+    let hello: i64 = tls_client_start(s.client.as_ptr(), @out[0], RECV_CAP)
+    if hello <= 0
+        return Err(client_error(s.client.as_ptr()))
+    write_record<S>(@&s.stream, span_from_ptr<u8>(@out[0], hello))?
+
+    var nothing: [1]u8
+    loop
+        var out_len: i64 = 0
+        let drained: i32 = tls_client_process(s.client.as_ptr(), @nothing[0], 0,
+            @out[0], RECV_CAP, @out_len)
+        if out_len > 0
+            write_record<S>(@&s.stream, span_from_ptr<u8>(@out[0], out_len))?
+        if drained == TLS_RESULT_ERROR
+            return Err(client_error(s.client.as_ptr()))
+        if drained == TLS_RESULT_COMPLETE
+            return Ok(())
+        if drained == TLS_RESULT_HAVE_OUTPUT
+            continue
+
+        var record: [RECV_CAP]u8
+        read_fully<S>(@&s.stream, span_from_ptr<u8>(@record[0], RECORD_HEADER_LEN))?
+        let record_len: i64 = ((record[3] as i64) << 8) | (record[4] as i64)
+        let whole: i64 = RECORD_HEADER_LEN + record_len
+        if whole > RECV_CAP
+            return Err(TlsError.Protocol)
+        read_fully<S>(@&s.stream, span_from_ptr<u8>(@record[RECORD_HEADER_LEN], record_len))?
+        out_len = 0
+        let fed: i32 = tls_client_process(s.client.as_ptr(), @record[0], whole,
+            @out[0], RECV_CAP, @out_len)
+        if out_len > 0
+            write_record<S>(@&s.stream, span_from_ptr<u8>(@out[0], out_len))?
+        if fed == TLS_RESULT_ERROR
+            return Err(client_error(s.client.as_ptr()))
+        if fed == TLS_RESULT_COMPLETE
+            return Ok(())
