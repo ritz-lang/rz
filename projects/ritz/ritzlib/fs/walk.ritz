@@ -94,13 +94,7 @@ impl WalkError
                 out.push_str(err.message())
         out
 
-# A name inside a directory's `storage`, at `offset`, `len` bytes long. Plain
-# data, so the sort copies it and the frame owns the bytes separately.
-struct NameRef
-    offset: i64
-    len: i64
-
-# The text a sort comparison reads: the frame's concatenated names.
+# The text a sort comparison reads: the frame's NUL-separated names.
 struct NameStore
     text: StrView
 
@@ -124,8 +118,10 @@ struct WalkFrame
     dir_path: String
     rel_path: String
     depth: i64
-    storage: String      # every name, concatenated
-    names: Vec<NameRef>  # offsets into storage, in yield order
+    dev: i64             # the directory's identity, for link-loop detection
+    ino: i64
+    storage: String      # every name, NUL-terminated
+    names: Vec<i64>      # each name's offset into storage, in yield order
     next: i64            # the next name to yield
 
 # A root being walked. Build it with Walk.new, adjust with the builder
@@ -134,7 +130,6 @@ pub struct Walk
     root: String
     root_dev: i64
     stack: Vec<WalkFrame>
-    ancestors: Vec<DirId>       # one per stack frame, same order
     pending: PendingDir
     has_pending: bool
     prune: bool
@@ -153,7 +148,6 @@ impl Walk
             root: string_from(root),
             root_dev: -1,
             stack: vec_new<WalkFrame>(),
-            ancestors: vec_new<DirId>(),
             pending: empty_pending(),
             has_pending: false,
             prune: false,
@@ -200,7 +194,11 @@ impl Walk
             self.started = true
             match self.open_root()
                 Ok(_) => pass
-                Err(e) => return Some(Err(e))
+                Err(e) =>
+                    return Some(Err(WalkError.Unreadable {
+                        path: string_from(self.root.as_view()),
+                        err: e,
+                    }))
 
         # After a directory was yielded, enter it now unless the consumer
         # pruned it. An unreadable one is one error entry, then the walk
@@ -210,18 +208,8 @@ impl Walk
             let descend: bool = not self.prune
             self.prune = false
             if descend
-                var opened: Result<WalkFrame, Errno> = read_dir_frame(
-                    self.pending.dir_path.as_view(),
-                    self.pending.rel_path.as_view(),
-                    self.pending.depth,
-                    self.sort_entries)
-                match opened
-                    Ok(frame) =>
-                        let dev: i64 = self.pending.dev
-                        let ino: i64 = self.pending.ino
-                        self.pending = empty_pending()
-                        self.stack.push(frame)
-                        self.ancestors.push(DirId { dev: dev, ino: ino })
+                match self.enter_dir(@self.pending)
+                    Ok(_) => self.pending = empty_pending()
                     Err(e) =>
                         let path: String = string_from(self.pending.dir_path.as_view())
                         self.pending = empty_pending()
@@ -234,8 +222,7 @@ impl Walk
                 return None
             var frame: WalkFrame = self.stack.pop()
             if frame.next >= frame.names.len()
-                # This directory is done: drop its frame and its ancestry.
-                self.ancestors.pop()
+                # This directory is done; its frame held its ancestry.
                 continue
 
             let idx: i64 = frame.next
@@ -282,7 +269,7 @@ impl Walk
         true
 
     # Open the root and stack it. The root is its own first ancestor.
-    fn open_root(self: @&Walk) -> Result<(), WalkError>
+    fn open_root(self: @&Walk) -> Result<(), Errno>
         var dev: i64 = -1
         var ino: i64 = -1
         match stat(self.root.as_view())
@@ -291,19 +278,20 @@ impl Walk
                 ino = st.st_ino
                 self.root_dev = st.st_dev
             Err(_) => self.root_dev = -1
-        match read_dir_frame(self.root.as_view(), "", 0, self.sort_entries)
-            Ok(frame) =>
-                self.stack.push(frame)
-                self.ancestors.push(DirId { dev: dev, ino: ino })
-            Err(e) =>
-                return Err(WalkError.Unreadable { path: string_from(self.root.as_view()), err: e })
-        Ok(())
+        let root: PendingDir = PendingDir {
+            dir_path: string_from(self.root.as_view()),
+            rel_path: string_new(),
+            depth: 0,
+            dev: dev,
+            ino: ino,
+        }
+        self.enter_dir(@root)
 
     # Whether `(dev, ino)` is a directory already on the current path.
     fn is_ancestor(self: @&Walk, dev: i64, ino: i64) -> bool
-        for i in 0..self.ancestors.len()
-            let d: DirId = self.ancestors.get(i)
-            if d.dev == dev and d.ino == ino
+        for i in 0..self.stack.len()
+            let frame: @&WalkFrame = @&*self.stack.get_ptr(i)
+            if frame.dev == dev and frame.ino == ino
                 return true
         false
 
@@ -347,56 +335,58 @@ impl Walk
                     Err(_) => None
             _ => None
 
+    # Read directory `dir`'s names and stack its frame. The descriptor is
+    # closed before returning: the names are copied, so nothing borrows the
+    # getdents buffer across a yield.
+    fn enter_dir(self: @&Walk, dir: @PendingDir) -> Result<(), Errno>
+        var it: DirIter = dir_open(dir.dir_path.as_view())?
+        var storage: String = string_new()
+        var names: Vec<i64> = vec_new<i64>()
+        loop
+            match it.next_entry()
+                Some(e) =>
+                    if not e.name.eq(".") and not e.name.eq("..")
+                        add_name(@&storage, @&names, e.name)?
+                None => break
+        it.close()
+        if self.sort_entries and names.len() > 1
+            var store: NameStore = NameStore { text: storage.as_view() }
+            sort_by<i64, NameStore>(@&names, @&store, cmp_name_offsets)
+        self.stack.push(WalkFrame {
+            dir_path: string_from(dir.dir_path.as_view()),
+            rel_path: string_from(dir.rel_path.as_view()),
+            depth: dir.depth,
+            dev: dir.dev,
+            ino: dir.ino,
+            storage: storage,
+            names: names,
+            next: 0,
+        })
+        Ok(())
+
 impl WalkFrame
     # The `i`th name, a view into the frame's storage.
     fn name_at(self: @&WalkFrame, i: i64) -> StrView
-        let r: NameRef = self.names.get(i)
-        self.storage.as_view().skip(r.offset).take(r.len)
+        name_in(self.storage.as_view(), self.names.get(i))
 
-# Read a directory's names into a frame. The descriptor is closed before
-# returning: the names are copied, so nothing borrows the getdents buffer
-# across a yield.
-fn read_dir_frame(
-    dir_path: StrView,
-    rel_path: StrView,
-    depth: i64,
-    sort_entries: bool
-) -> Result<WalkFrame, Errno>
-    var dir: DirIter = dir_open(dir_path)?
-    var storage: String = string_new()
-    var names: Vec<NameRef> = vec_new<NameRef>()
-    loop
-        match dir.next_entry()
-            Some(e) =>
-                if not e.name.eq(".") and not e.name.eq("..")
-                    add_name(@&storage, @&names, e.name)?
-            None => break
-    dir.close()
-    if sort_entries and names.len() > 1
-        var store: NameStore = NameStore { text: storage.as_view() }
-        sort_by<NameRef, NameStore>(@&names, @&store, cmp_name_refs)
-    Ok(WalkFrame {
-        dir_path: string_from(dir_path),
-        rel_path: string_from(rel_path),
-        depth: depth,
-        storage: storage,
-        names: names,
-        next: 0,
-    })
+# The name that starts at `offset` in a NUL-separated run of names.
+fn name_in(text: StrView, offset: i64) -> StrView
+    let tail: StrView = text.skip(offset)
+    tail.take(tail.find_byte(0))
 
-# Append `name` to a frame's storage and record where it landed.
-fn add_name(storage: @&String, names: @&Vec<NameRef>, name: StrView) -> Result<(), Errno>
+# Append `name` to a frame's storage and record where it starts.
+fn add_name(storage: @&String, names: @&Vec<i64>, name: StrView) -> Result<(), Errno>
     let offset: i64 = storage.len()
     if not storage.push_str(name)
         return Err(Errno.NoMem)
-    if not names.push(NameRef { offset: offset, len: name.len })
+    if not storage.push(0)
+        return Err(Errno.NoMem)
+    if not names.push(offset)
         return Err(Errno.NoMem)
     Ok(())
 
-fn cmp_name_refs(store: @&NameStore, a: @NameRef, b: @NameRef) -> Ordering
-    let x: StrView = store.text.skip(a.offset).take(a.len)
-    let y: StrView = store.text.skip(b.offset).take(b.len)
-    x.cmp(y)
+fn cmp_name_offsets(store: @&NameStore, a: @i64, b: @i64) -> Ordering
+    name_in(store.text, *a).cmp(name_in(store.text, *b))
 
 # `rel` and `name` joined, with no leading separator at the root ("" + "a" is
 # "a", not "/a").

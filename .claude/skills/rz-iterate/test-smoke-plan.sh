@@ -97,6 +97,7 @@ git reset -q --hard "$mark"   # keep later ranges ($toml^..HEAD) as they were
 change projects/ritz/ritz1/test/test_v.ritz >/dev/null
 eq "$(targets)" "smoke tools-ratchets suite-count ritz1-bootstrap unit ritz1-unit matrix" "ritz1/test runs ritz1's unit suites (no package sweep: no compiler change)"
 has "$(bash "$SP" plan)" "^ritz1-unit	make -C projects/ritz ritz1-unit$" "ritz1-unit runs the Makefile's ritz1 unit suites"
+has "$(bash "$SP" plan +ritz1-tools-unit)" "^ritz1-tools-unit	make -C projects/ritz ritz1-tools-unit$" "the monomorphisation baseline is available as a room extra"
 change projects/ritz/ritz1/src/n.ritz >/dev/null
 has "$(bash "$SP" plan)" "^build-all-ritz1	make -C projects/ritz build-all-ritz1$" "build-all-ritz1 builds every package under ritz1_bootstrap and ritz1"
 change projects/ritz/docs/LANGUAGE_SPEC.md >/dev/null

@@ -582,6 +582,10 @@ def files_picker(con: Console, timeout: float) -> int:
     ed.keys(b"l")
     fails += _ok(seek_tree(ed, "buddhafinger"), "`:Files` from / lists bin/buddhafinger",
                  repr([tree_label(ed, r) for r in range(ed.scr.rows - 2)]).encode())
+    # The walk is sorted depth first, so bin's whole subtree comes before var.
+    # Collapse bin again: left open, it pushes var past seek_tree's reach.
+    ed.keys(b"h")
+    ed.keys(b"h")
     fails += _ok(seek_tree(ed, "var"), "`:Files` from / lists var", b"")
     ed.keys(b"l")
     fails += _ok(seek_tree(ed, "notes.txt"), "`:Files` from / lists var/notes.txt",

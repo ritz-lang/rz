@@ -201,8 +201,9 @@ the monorepo's `ritz1`, else the one on `$PATH`.
   `save` (`LinuxFiles`, the Linux `core/files` `FileStore`: temp file, fsync,
   rename, directory fsync, permissions kept, external-change check against
   what each file's own last load or save saw),
-  `walk` (the file picker's list: the working directory's tree breadth
-  first, `.git` and `build` skipped, bounded in files and directories),
+  `walk` (the file picker's list: the working directory's tree through
+  ritzlib's sorted walker, `.git` and `build` skipped, symlinks not entered,
+  bounded in files and depth),
   `lsp` (ritz-lsp on nonblocking pipes in the same poll, a bounded amount of
   pipe work per loop turn, a bounded stderr log, EOF and EPIPE ending the
   session),

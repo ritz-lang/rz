@@ -182,6 +182,9 @@ cmd_of() {
         ritz-tests)       echo "make -C projects/ritz ritz" ;;
         examples)         echo "make -C projects/ritz examples" ;;
         ritz1-unit)       echo "make -C projects/ritz ritz1-unit" ;;
+        # The monomorphisation baseline (#5382), which ritz1-unit includes
+        # but a package or ritzlib diff does not plan on its own.
+        ritz1-tools-unit) echo "make -C projects/ritz ritz1-tools-unit" ;;
         ritzlib-ritz1)    echo "make -C projects/ritz ritzlib-tests-ritz1" ;;
         build-all)        echo "./rz build --all" ;;
         build-all-ritz1)  echo "make -C projects/ritz build-all-ritz1" ;;
