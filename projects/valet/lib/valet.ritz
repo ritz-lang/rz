@@ -21,6 +21,7 @@ import ritzlib.result
 import ritzlib.errno
 import ritzlib.span
 import ritzlib.strview { StrView, strview_empty }
+import ritzlib.fs { read_file }
 import ritzlib.uring
 import ritzlib.async_net
 import ritzlib.async.tasks
@@ -173,70 +174,46 @@ pub fn valet_workers(app: *Valet, n: i32)
 # TLS Configuration
 # ============================================================================
 
-# Enable TLS and load certificate and key from PEM file contents
-# Returns 0 on success, negative error code on failure
-pub fn valet_tls(app: *Valet, cert_pem: *u8, cert_pem_len: i64, key_pem: *u8, key_pem_len: i64) -> i32
+# Enable TLS and load certificate and key from PEM text.
+# Returns the loader's typed reason on failure; the caller supplies the file
+# context in its message.
+pub fn valet_tls(app: *Valet, cert_pem: StrView, key_pem: StrView) -> Result<(), TlsError>
     # Load certificate
-    let cert_ret: i32 = tls_server_config_load_cert(@app.tls_config, cert_pem, cert_pem_len, @app.tls_cert_der[0], 8192)
-    if cert_ret < 0
-        prints("Error: Failed to load TLS certificate\n")
-        return -1
+    let der_buf: [u8] = span_from_ptr<u8>(@app.tls_cert_der[0], 8192)
+    tls_server_config_load_cert(@app.tls_config, cert_pem, der_buf)?
 
     # Try loading private key - first try ECDSA P-256, then Ed25519
-    var key_ret: i32 = tls_server_config_load_ecdsa_p256_key(@app.tls_config, key_pem, key_pem_len)
-    if key_ret == 0
-        prints("Loaded ECDSA P-256 private key\n")
-    else
-        # Fall back to Ed25519
-        key_ret = tls_server_config_load_ed25519_key(@app.tls_config, key_pem, key_pem_len)
-        if key_ret == 0
+    match tls_server_config_load_ecdsa_p256_key(@app.tls_config, key_pem)
+        Ok(_) => prints("Loaded ECDSA P-256 private key\n")
+        Err(_) =>
+            # Fall back to Ed25519
+            tls_server_config_load_ed25519_key(@app.tls_config, key_pem)?
             prints("Loaded Ed25519 private key\n")
-        else
-            prints("Error: Failed to load TLS private key (tried ECDSA P-256 and Ed25519)\n")
-            return -2
 
     app.tls_enabled = 1
-    return 0
+    Ok(())
 
 
 # Load TLS certificate and key from file paths
-# Returns 0 on success, negative error code on failure
+# Returns 0 on success, or -1 with the failing file's path and reason printed.
 pub fn valet_tls_files(app: *Valet, cert_path: StrView, key_path: StrView) -> i32
-    # Read certificate file
-    var cert_buf: [8192]u8
-    var cert_file: Fd = match fd_open(cert_path, O_RDONLY, 0)
-        Ok(f) => f
+    let cert_pem = match read_file(cert_path)
+        Ok(s) => s
         Err(_) =>
-            print("Error: Failed to open certificate file: {cert_path}\n")
+            print("Error: Failed to read certificate file: {cert_path}\n")
             return -1
 
-    var cert_len: i64 = -1
-    match cert_file.read(@cert_buf)
-        Ok(n) => cert_len = n
-        Err(_) => pass
-    cert_file.close()
-    if cert_len <= 0
-        prints("Error: Failed to read certificate file\n")
-        return -2
-
-    # Read key file
-    var key_buf: [4096]u8
-    var key_file: Fd = match fd_open(key_path, O_RDONLY, 0)
-        Ok(f) => f
+    let key_pem = match read_file(key_path)
+        Ok(s) => s
         Err(_) =>
-            print("Error: Failed to open key file: {key_path}\n")
-            return -3
+            print("Error: Failed to read key file: {key_path}\n")
+            return -1
 
-    var key_len: i64 = -1
-    match key_file.read(@key_buf)
-        Ok(n) => key_len = n
-        Err(_) => pass
-    key_file.close()
-    if key_len <= 0
-        prints("Error: Failed to read key file\n")
-        return -4
-
-    return valet_tls(app, @cert_buf[0], cert_len, @key_buf[0], key_len)
+    match valet_tls(app, cert_pem.as_view(), key_pem.as_view())
+        Ok(_) => 0
+        Err(e) =>
+            print("Error: TLS setup failed for {cert_path} and {key_path}: {e.message()}\n")
+            -1
 
 
 pub fn valet_multishot(app: *Valet, enabled: i32)
