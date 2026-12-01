@@ -8,7 +8,7 @@ import grammar { Grammar, GrammarAlt, GrammarRule, GrammarSymbol, RecoveryRule }
 import gen_common {
     TokenSet, alt_first, alt_nullable, append_indented, build_first,
     build_nullable, emit, first_of, grammar_id, is_public_rule, is_transparent,
-    lookahead_test, nullable_of, push_bits, set_empty, symbol_nullable,
+    lookahead_test, nullable_of, push_bits, push_num, set_empty, symbol_nullable,
 }
 import gen_alt { default_return, emit_guard_else, generate_alternative, return_type_of }
 
@@ -32,6 +32,8 @@ fn alt_dispatch(g: @Grammar, nullable: @Vec<bool>, first: @Vec<TokenSet>,
             Optional => return None
             Star => return None
             Plus => return None
+            Lookahead => pass
+            NotLookahead => pass
         k += 1
     let firsts: TokenSet = alt_first(g, nullable, first, alt)
     if firsts.is_empty()
@@ -58,6 +60,9 @@ fn alt_second(g: @Grammar, nullable: @Vec<bool>, first: @Vec<TokenSet>,
                 second = second.union(first_of(g, first, sym.name))
                 if not symbol_nullable(g, nullable, sym)
                     return Some(second)
+            Lookahead | NotLookahead =>
+                if not seen_first
+                    return None
     None
 
 fn alt_second_dispatch(g: @Grammar, nullable: @Vec<bool>, first: @Vec<TokenSet>,
@@ -206,12 +211,13 @@ fn emit_recovery(out: @&String, g: @Grammar, rule: @GrammarRule, rt: StrView,
             out.push('\n')
         None => pass
 
-fn emit_rule_head(out: @&String, rule: @GrammarRule, rt: StrView,
-                  default_ret: StrView)
-    if is_public_rule(rule.name)
+fn emit_rule_head(out: @&String, name: StrView, suffix: StrView, public: bool,
+                  rt: StrView, default_ret: StrView)
+    if public
         out.push_str("pub ")
     out.push_str("fn parse_")
-    out.push_str(rule.name)
+    out.push_str(name)
+    out.push_str(suffix)
     out.push_str("(p: *Parser) -> ")
     out.push_str(rt)
     out.push('\n')
@@ -221,12 +227,14 @@ fn emit_rule_head(out: @&String, rule: @GrammarRule, rt: StrView,
     out.push('\n')
     emit(out, "    let start_pos: i32 = p.pos")
 
-pub fn generate_parse_function(out: @&String, g: @Grammar, nullable: @Vec<bool>,
-                           first: @Vec<TokenSet>, ri: i64)
+# The `fn parse_<rule>` the wrapper calls: the rule's alternatives and action.
+fn generate_rule_body(out: @&String, g: @Grammar, nullable: @Vec<bool>,
+                      first: @Vec<TokenSet>, ri: i64, name: StrView,
+                      suffix: StrView, public: bool)
     let rule: GrammarRule = g.rules.get(ri)
     let rt: StrView = return_type_of(@rule)
     let default_ret: StrView = default_return(rt)
-    emit_rule_head(out, @rule, rt, default_ret)
+    emit_rule_head(out, name, suffix, public, rt, default_ret)
 
     let n: i64 = rule.alt_count
     let dispatch: Vec<Option<TokenSet>> = build_dispatch(g, nullable, first, ri, n)
@@ -245,7 +253,64 @@ pub fn generate_parse_function(out: @&String, g: @Grammar, nullable: @Vec<bool>,
     out.push_str(default_ret)
     out.push('\n')
 
-fn generate_parser_init(out: @&String)
+# A value is in the memo table when it fits one i64: i32, or a pointer.
+# (memo_unsupported refuses anything else.) The cell is state|end<<2, so 0 is
+# "not computed", 1 a failure and 2|end<<2 a success; the neighbouring cell
+# holds the value.
+fn generate_memo_wrapper(out: @&String, rule: @GrammarRule, slot: i64)
+    let rt: StrView = return_type_of(rule)
+    let default_ret: StrView = default_return(rt)
+    if is_public_rule(rule.name)
+        out.push_str("pub ")
+    out.push_str("fn parse_")
+    out.push_str(rule.name)
+    out.push_str("(p: *Parser) -> ")
+    out.push_str(rt)
+    out.push('\n')
+    emit(out, "    if p.error != 0")
+    out.push_str("        return ")
+    out.push_str(default_ret)
+    out.push('\n')
+    emit(out, "    let memo_at: i32 = p.pos")
+    out.push_str("    let memo_off: i64 = ((memo_at as i64) * MEMO_RULES + ")
+    push_num(out, slot)
+    out.push_str(") * 2\n")
+    emit(out, "    let memo_cell: i64 = p_memo_get(p, memo_off)")
+    emit(out, "    if memo_cell != 0")
+    emit(out, "        p.pos = (memo_cell >> 2) as i32")
+    emit(out, "        if (memo_cell & 3) == 2")
+    out.push_str("            return p_memo_get(p, memo_off + 1) as ")
+    out.push_str(rt)
+    out.push('\n')
+    emit(out, "        p.error = 1")
+    out.push_str("        return ")
+    out.push_str(default_ret)
+    out.push('\n')
+    out.push_str("    let memo_result: ")
+    out.push_str(rt)
+    out.push_str(" = parse_")
+    out.push_str(rule.name)
+    out.push_str("_inner(p)\n")
+    emit(out, "    if p.error == 0")
+    emit(out, "        p_memo_set(p, memo_off, (2 as i64) | ((p.pos as i64) << 2))")
+    emit(out, "        p_memo_set(p, memo_off + 1, memo_result as i64)")
+    emit(out, "    else")
+    emit(out, "        p_memo_set(p, memo_off, (1 as i64) | ((p.pos as i64) << 2))")
+    emit(out, "    memo_result")
+
+pub fn generate_parse_function(out: @&String, g: @Grammar, nullable: @Vec<bool>,
+                           first: @Vec<TokenSet>, ri: i64)
+    let rule: GrammarRule = g.rules.get(ri)
+    match g.memo_index(rule.name)
+        Some(slot) =>
+            generate_memo_wrapper(out, @rule, slot)
+            emit(out, "")
+            generate_rule_body(out, g, nullable, first, ri, rule.name, "_inner", false)
+        None =>
+            generate_rule_body(out, g, nullable, first, ri, rule.name, "",
+                               is_public_rule(rule.name))
+
+fn generate_parser_init(out: @&String, has_memo: bool)
     out.push_str("pub fn parser_init(p: *Parser, ctx: *ParseCtx,")
     out.push_str(" tokens: *Token, count: i32, arena: Arena)\n")
     emit(out, "    p.ctx = ctx")
@@ -273,8 +338,11 @@ fn generate_parser_init(out: @&String)
     emit(out, "    p.fail_b0 = 0 as u64")
     emit(out, "    p.fail_b1 = 0 as u64")
     emit(out, "    p.fail_b2 = 0 as u64")
+    if has_memo
+        emit(out, "    p.memo = vec_zeroed<i64>((count as i64) * MEMO_RULES * 2)")
 
-fn generate_parser_helpers(out: @&String)
+fn generate_parser_helpers(out: @&String, has_soft: bool, soft_base: StrView,
+                           has_memo: bool)
     emit(out, "pub fn p_peek(p: *Parser) -> i32")
     emit(out, "    if p.pos >= p.token_count")
     emit(out, "        return TOK_EOF")
@@ -330,6 +398,8 @@ fn generate_parser_helpers(out: @&String)
     emit(out, "        return eof")
     emit(out, "    return *(p.tokens + p.pos)")
     emit(out, "")
+    if has_soft
+        emit_soft_helpers(out, soft_base)
     emit(out, "fn p_first_has(kind: i32, b0: u64, b1: u64, b2: u64) -> i32")
     emit(out, "    if kind < 0")
     emit(out, "        return 0")
@@ -361,6 +431,63 @@ fn generate_parser_helpers(out: @&String)
     emit(out, "        p.max_pos = p.pos")
     emit(out, "    p_record_first(p, b0, b1, b2)")
     emit(out, "    p.pos = save")
+    if has_memo
+        emit_memo_helpers(out, false)
+
+# The soft-keyword helpers: a token of the `%soft` base's kind whose text is
+# the soft keyword matches. The lexer never gives a soft keyword its own kind.
+pub fn emit_soft_helpers(out: @&String, base: StrView)
+    emit(out, "fn p_is_soft(p: *Parser, word: StrView) -> bool")
+    out.push_str("    if p_peek(p) != TOK_")
+    out.push_str(base)
+    out.push('\n')
+    emit(out, "        return false")
+    emit(out, "    p_current_token(p).text.eq(word)")
+    emit(out, "")
+    emit(out, "fn p_take_soft(p: *Parser, word: StrView) -> Token")
+    emit(out, "    let t: Token = p_current_token(p)")
+    emit(out, "    if p.error != 0")
+    emit(out, "        return t")
+    emit(out, "    if p_is_soft(p, word)")
+    emit(out, "        p_advance(p)")
+    emit(out, "        return t")
+    out.push_str("    p_record_fail(p, TOK_")
+    out.push_str(base)
+    out.push_str(")\n")
+    emit(out, "    p.error = 1")
+    emit(out, "    return t")
+    emit(out, "")
+    emit(out, "fn p_expect_soft(p: *Parser, word: StrView) -> bool")
+    emit(out, "    if p.error != 0")
+    emit(out, "        return false")
+    emit(out, "    if p_is_soft(p, word)")
+    emit(out, "        p_advance(p)")
+    emit(out, "        return true")
+    out.push_str("    p_record_fail(p, TOK_")
+    out.push_str(base)
+    out.push_str(")\n")
+    emit(out, "    p.error = 1")
+    emit(out, "    return false")
+    emit(out, "")
+
+# The packrat memo table: a pair of i64 cells (state|end<<2, value) per
+# position per marked rule. The host Parser owns the `memo: Vec<i64>` field.
+# `with_open` emits the growth helper a lazy parser calls per token.
+pub fn emit_memo_helpers(out: @&String, with_open: bool)
+    emit(out, "fn p_memo_get(p: *Parser, off: i64) -> i64")
+    emit(out, "    if off < 0 or off >= p.memo.len")
+    emit(out, "        return 0")
+    emit(out, "    p.memo.get(off)")
+    emit(out, "")
+    emit(out, "fn p_memo_set(p: *Parser, off: i64, v: i64)")
+    emit(out, "    if off < 0 or off >= p.memo.len")
+    emit(out, "        return")
+    emit(out, "    p.memo.set(off, v)")
+    emit(out, "")
+    if with_open
+        emit(out, "fn p_memo_open(p: *Parser)")
+        emit(out, "    for i in 0..MEMO_RULES * 2")
+        emit(out, "        p.memo.push(0)")
 
 # parser.ritz: the recursive-descent parser and its helpers.
 pub fn generate_parser(g: @Grammar) -> String
@@ -375,12 +502,22 @@ pub fn generate_parser(g: @Grammar) -> String
     emit(@&out, "import tokens_gen")
     emit(@&out, "import ritzlib.strview")
     emit(@&out, "import ritzlib.memory")
+    let has_memo: bool = g.memo.len > 0
+    let has_soft: bool = g.soft.len > 0
+    if has_memo
+        emit(@&out, "import ritzlib.gvec { vec_zeroed }")
     emit(@&out, "")
+    if has_memo
+        emit(@&out, "# One memo slot per marked rule, indexed position-major.")
+        out.push_str("const MEMO_RULES: i64 = ")
+        push_num(@&out, g.memo.len)
+        out.push('\n')
+        emit(@&out, "")
     emit(@&out, "# Parser helper functions")
     emit(@&out, "")
-    generate_parser_init(@&out)
+    generate_parser_init(@&out, has_memo)
     emit(@&out, "")
-    generate_parser_helpers(@&out)
+    generate_parser_helpers(@&out, has_soft, g.soft_base(), has_memo)
     emit(@&out, "")
 
     let nullable: Vec<bool> = build_nullable(g)
