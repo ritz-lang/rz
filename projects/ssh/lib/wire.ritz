@@ -1,0 +1,265 @@
+# projects/ssh/lib/wire.ritz - SSH wire encoding (RFC 4251 §5)
+#
+# Every SSH message is a sequence of primitive types: a byte, a bool, a
+# uint32, a uint64, a length-prefixed string, a UTF-8 string, an mpint and a
+# comma-separated name-list. `Reader` decodes them from the caller's bytes
+# with a bounds check on every field and a `WireError` naming the reason it
+# refused. `Writer` appends them to an owned buffer.
+#
+# A read string views the reader's buffer, so it lives as long as that
+# buffer; an mpint owns its canonical bytes.
+
+import ritzlib.endian { endian_read_u32_be, endian_read_u64_be, endian_write_u32_be, endian_write_u64_be }
+import ritzlib.gvec { Vec, vec_with_cap }
+import ritzlib.span { Bytes, span_from_strview, span_from_vec }
+import ritzlib.strview { StrView }
+import ritzlib.utf8 { utf8_unit_at }
+
+const U32_BYTES: i64 = 4
+const U64_BYTES: i64 = 8
+# A string's length is a uint32; the input may not claim more than that.
+const MAX_STRING_BYTES: i64 = 4_294_967_295
+const BYTE_HIGH_BIT: u8 = 0x80
+const BYTE_MAX: u8 = 0xFF
+const BYTE_SIGN_EXTEND: u8 = 0xFF
+
+# Why a wire field could not be read or written.
+pub enum WireError
+    Truncated          # a field runs past the end of the buffer
+    Overflow           # a length is larger than a uint32 can carry
+    InvalidUtf8        # a UTF-8 string is not well-formed (RFC 3629)
+    AllocationFailed   # a writer could not grow its buffer
+
+impl WireError
+    # A short message for a protocol error, never including field contents.
+    pub fn describe(self: WireError) -> StrView
+        match self
+            Truncated => "truncated wire field"
+            Overflow => "wire length overflows uint32"
+            InvalidUtf8 => "wire string is not valid UTF-8"
+            AllocationFailed => "out of memory for a wire buffer"
+
+# True when `bytes` is well-formed UTF-8: no overlong forms, no surrogates
+# and nothing above U+10FFFF. ritzlib.utf8 decodes a malformed byte as a lone
+# surrogate, so any surrogate code point here is a bad byte.
+pub fn is_valid_utf8(bytes: [u8]) -> bool
+    var i: i64 = 0
+    while i < bytes.len
+        let unit = utf8_unit_at(bytes, i)
+        if unit.cp >= 0xD800 and unit.cp <= 0xDFFF
+            return false
+        i += unit.len
+    true
+
+# An SSH mpint (RFC 4251 §5): a signed big-endian integer in two's
+# complement, stored minimally. An empty `bytes` is zero; otherwise the
+# first byte's high bit is the sign and there is no redundant leading 0x00
+# (positive) or 0xFF (negative).
+pub struct Mpint
+    bytes: Vec<u8>
+
+impl Mpint
+    # Zero.
+    pub fn zero() -> Mpint
+        Mpint { bytes: vec_with_cap<u8>(0) }
+
+    # The canonical minimal two's-complement form of `raw`, copied out of the
+    # caller's bytes. An empty input is zero.
+    pub fn from_bytes(raw: [u8]) -> Result<Mpint, WireError>
+        var start: i64 = 0
+        while raw.len - start > 1
+            let first: u8 = raw[start]
+            let second: u8 = raw[start + 1]
+            if first == 0x00 and (second & BYTE_HIGH_BIT) == 0
+                start += 1
+            else if first == BYTE_SIGN_EXTEND and (second & BYTE_HIGH_BIT) != 0
+                start += 1
+            else
+                break
+        let length: i64 = raw.len - start
+        var bytes: Vec<u8> = vec_with_cap<u8>(length)
+        if bytes.cap() < length
+            return Err(WireError.AllocationFailed)
+        var i: i64 = start
+        while i < raw.len
+            if not bytes.push(raw[i])
+                return Err(WireError.AllocationFailed)
+            i += 1
+        Ok(Mpint { bytes: bytes })
+
+    # The canonical bytes, owned by the mpint.
+    pub fn bytes(self: @Mpint) -> [u8]
+        span_from_vec<u8>(@self.bytes)
+
+    # True when the value is zero.
+    pub fn is_zero(self: @Mpint) -> bool
+        self.bytes.len() == 0
+
+    # True when the value is negative.
+    pub fn is_negative(self: @Mpint) -> bool
+        self.bytes.len() > 0 and (self.bytes.get(0) & BYTE_HIGH_BIT) != 0
+
+    # True when both are the same canonical value.
+    pub fn eq(self: @Mpint, other: @Mpint) -> bool
+        if self.bytes.len() != other.bytes.len()
+            return false
+        var i: i64 = 0
+        while i < self.bytes.len()
+            if self.bytes.get(i) != other.bytes.get(i)
+                return false
+            i += 1
+        true
+
+# A cursor over an SSH byte stream. Each `read_*` must be given `@&`.
+pub struct Reader
+    buf: [u8]
+    at: i64
+
+impl Reader
+    # A reader positioned at the start of `buf`.
+    pub fn new(buf: [u8]) -> Reader
+        Reader { buf: buf, at: 0 }
+
+    # Bytes consumed so far.
+    pub fn position(self: @Reader) -> i64
+        self.at
+
+    # Bytes left to read.
+    pub fn remaining(self: @Reader) -> i64
+        self.buf.len - self.at
+
+    # True when every byte has been consumed.
+    pub fn at_end(self: @Reader) -> bool
+        self.at == self.buf.len
+
+    # One byte.
+    pub fn read_byte(self: @&Reader) -> Result<u8, WireError>
+        if self.remaining() < 1
+            return Err(WireError.Truncated)
+        let value: u8 = self.buf[self.at]
+        self.at += 1
+        Ok(value)
+
+    # A bool: RFC 4251 writes it as one byte, 0 or 1.
+    pub fn read_bool(self: @&Reader) -> Result<bool, WireError>
+        Ok(self.read_byte()? != 0)
+
+    # A big-endian uint32.
+    pub fn read_u32(self: @&Reader) -> Result<u32, WireError>
+        if self.remaining() < U32_BYTES
+            return Err(WireError.Truncated)
+        let value: u32 = endian_read_u32_be(self.buf, self.at)
+        self.at += U32_BYTES
+        Ok(value)
+
+    # A big-endian uint64.
+    pub fn read_u64(self: @&Reader) -> Result<u64, WireError>
+        if self.remaining() < U64_BYTES
+            return Err(WireError.Truncated)
+        let value: u64 = endian_read_u64_be(self.buf, self.at)
+        self.at += U64_BYTES
+        Ok(value)
+
+    # A length-prefixed string, as bytes that view `buf`.
+    pub fn read_string(self: @&Reader) -> Result<[u8], WireError>
+        let declared: u32 = self.read_u32()?
+        let length: i64 = declared as i64
+        if length > self.remaining()
+            return Err(WireError.Truncated)
+        let value: [u8] = self.buf.slice(self.at, self.at + length)
+        self.at += length
+        Ok(value)
+
+    # A length-prefixed UTF-8 string, validated and viewed in `buf`.
+    pub fn read_utf8(self: @&Reader) -> Result<StrView, WireError>
+        let value: [u8] = self.read_string()?
+        if not is_valid_utf8(value)
+            return Err(WireError.InvalidUtf8)
+        Ok(value.as_strview())
+
+    # A length-prefixed mpint, canonically owned.
+    pub fn read_mpint(self: @&Reader) -> Result<Mpint, WireError>
+        let value: [u8] = self.read_string()?
+        Mpint.from_bytes(value)
+
+    # A name-list (RFC 4251): a UTF-8 string of comma-separated names.
+    pub fn read_name_list(self: @&Reader) -> Result<StrView, WireError>
+        self.read_utf8()
+
+# An owned SSH byte stream under construction.
+pub struct Writer
+    out: Vec<u8>
+
+impl Writer
+    # An empty writer.
+    pub fn new() -> Writer
+        Writer { out: vec_with_cap<u8>(64) }
+
+    # An empty writer with room for `capacity` bytes.
+    pub fn with_capacity(capacity: i64) -> Writer
+        Writer { out: vec_with_cap<u8>(capacity) }
+
+    # The bytes written so far, as a view of the writer's buffer.
+    pub fn bytes(self: @Writer) -> [u8]
+        span_from_vec<u8>(@self.out)
+
+    # How many bytes have been written.
+    pub fn len(self: @Writer) -> i64
+        self.out.len()
+
+    # The buffer, moved out; the writer must not be used after.
+    pub fn into_vec(self: Writer) -> Vec<u8>
+        self.out
+
+    # One byte.
+    pub fn write_byte(self: @&Writer, value: u8) -> Result<(), WireError>
+        if not self.out.push(value)
+            return Err(WireError.AllocationFailed)
+        Ok(())
+
+    # A bool as one byte, 0 or 1.
+    pub fn write_bool(self: @&Writer, value: bool) -> Result<(), WireError>
+        if value
+            self.write_byte(1)
+        else
+            self.write_byte(0)
+
+    # A big-endian uint32.
+    pub fn write_u32(self: @&Writer, value: u32) -> Result<(), WireError>
+        var i: i64 = U32_BYTES
+        while i > 0
+            i -= 1
+            if not self.out.push((value >> (i * 8)) as u8)
+                return Err(WireError.AllocationFailed)
+        Ok(())
+
+    # A big-endian uint64.
+    pub fn write_u64(self: @&Writer, value: u64) -> Result<(), WireError>
+        var i: i64 = U64_BYTES
+        while i > 0
+            i -= 1
+            if not self.out.push((value >> (i * 8)) as u8)
+                return Err(WireError.AllocationFailed)
+        Ok(())
+
+    # A length-prefixed string.
+    pub fn write_string(self: @&Writer, data: [u8]) -> Result<(), WireError>
+        if data.len > MAX_STRING_BYTES
+            return Err(WireError.Overflow)
+        self.write_u32(data.len as u32)?
+        for byte in data
+            if not self.out.push(byte)
+                return Err(WireError.AllocationFailed)
+        Ok(())
+
+    # A length-prefixed UTF-8 string.
+    pub fn write_utf8(self: @&Writer, text: StrView) -> Result<(), WireError>
+        self.write_string(span_from_strview(text))
+
+    # A length-prefixed mpint in its canonical form.
+    pub fn write_mpint(self: @&Writer, value: @Mpint) -> Result<(), WireError>
+        self.write_string(value.bytes())
+
+    # A name-list written from its comma-separated form.
+    pub fn write_name_list(self: @&Writer, names: StrView) -> Result<(), WireError>
+        self.write_utf8(names)
