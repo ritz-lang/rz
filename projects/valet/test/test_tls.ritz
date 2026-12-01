@@ -3,11 +3,12 @@
 import ritzlib.sys
 import ritzlib.io
 import ritzlib.strview
+import ritzlib.result
 
 import cryptosec.mem
-import cryptosec.random
-import cryptosec.ed25519
+import cryptosec.ed25519 { Ed25519SecretKey }
 import lib.tls
+import lib.valet { Valet, valet_init, valet_tls }
 import cryptosec.tls13_handshake
 import cryptosec.tls13_kdf
 import cryptosec.tls13_record
@@ -360,9 +361,9 @@ fn test_tls_server_init_fails_on_rng_failure() -> i32
     tls_server_config_init(@cfg)
     var server: TlsServer
     fill_aa(@server.x25519_private[0], 32)
-    random_test_force_failure(1)
+    tls_server_test_force_rng_failure(1)
     let result: i32 = tls_server_init(@server, @cfg)
-    random_test_force_failure(0)
+    tls_server_test_force_rng_failure(0)
     if result != -1
         return 1
     if mem_is_zero(@server.x25519_private[0], 32) != 1
@@ -380,9 +381,9 @@ fn test_serialize_server_hello_fails_on_rng_failure() -> i32
     if tls_server_init(@server, @cfg) != 0
         return 1
     var out: [256]u8
-    random_test_force_failure(1)
+    tls_server_test_force_rng_failure(1)
     let n: i64 = serialize_server_hello(@server, @out[0], 256)
-    random_test_force_failure(0)
+    tls_server_test_force_rng_failure(0)
     tls_server_free(@server)
     if n != -1
         return 2
@@ -443,9 +444,10 @@ fn test_tls_server_config_init_zeroes_whole_struct() -> i32
 # ============================================================================
 # Ed25519 PKCS#8 private keys (AGAST #2111)
 # ============================================================================
-# The loader handed the PKCS#8 header (30 2e 02 01 00 30 05 ...) to
-# ed25519_keygen as the seed, so the server signed with a key unrelated to
-# its certificate. Fixture: `openssl genpkey -algorithm ed25519`, test-only.
+# The loader must take the seed from the inner OCTET STRING, never from the
+# PKCS#8 header: a server signing with the header would use a key unrelated
+# to its certificate. Fixture: `openssl genpkey -algorithm ed25519`,
+# test-only.
 
 # Copy the fixture's 32-byte seed / public key to `out`.
 fn ed_seed(out: *u8)
@@ -471,53 +473,52 @@ fn ed_der(out: *u8)
     for i in 48..51
         *(out + i) = 0
 
-# ed25519_seed_from_pkcs8 on `der` with byte `at` replaced by `v`.
-fn seed_verdict(at: i64, v: u8, len: i64) -> i32
+# ed25519_seed_from_pkcs8 on `der[0..len]` with byte `at` replaced by `v`.
+fn seed_verdict(at: i64, v: u8, len: i64) -> Result<[32]u8, TlsError>
     var der: [51]u8
     ed_der(@der[0])
     if at >= 0
         der[at] = v
-    var seed: [32]u8
-    return ed25519_seed_from_pkcs8(@der[0], len, @seed[0])
+    let full: [u8] = @der
+    return ed25519_seed_from_pkcs8(full.slice(0, len))
 
 [[test]]
 fn test_ed25519_pkcs8_seed_is_the_inner_octet_string() -> i32
     var der: [51]u8
     ed_der(@der[0])
-    var seed: [32]u8
-    if ed25519_seed_from_pkcs8(@der[0], 48, @seed[0]) != 0
-        return 1
+    let full: [u8] = @der
+    let seed: [32]u8 = match ed25519_seed_from_pkcs8(full.slice(0, 48))
+        Ok(s) => s
+        Err(_) => return 1
     var want: [32]u8
     ed_seed(@want[0])
     if mem_eq(@seed[0], @want[0], 32) != 1
         return 2
     return 0
 
+# True when ed25519_seed_from_pkcs8 derives a seed but `der` should be
+# refused with `want`.
+fn seed_rejected(at: i64, v: u8, len: i64, want: TlsError) -> bool
+    match seed_verdict(at, v, len)
+        Err(e) => e == want
+        Ok(_) => false
+
 [[test]]
 fn test_ed25519_pkcs8_rejects_other_algorithms() -> i32
-    if seed_verdict(11, 0x6e, 48) != -1   # X25519, 1.3.101.110
-        return 1
-    if seed_verdict(9, 0x2a, 48) != -1    # OID arc 1.2 instead of 1.3
-        return 2
-    if seed_verdict(4, 0x02, 48) != -1    # version 2
-        return 3
-    return 0
+    assert seed_rejected(11, 0x6e, 48, TlsError.WrongKeyAlgorithm), "X25519, 1.3.101.110"
+    assert seed_rejected(9, 0x2a, 48, TlsError.WrongKeyAlgorithm), "OID arc 1.2 instead of 1.3"
+    assert seed_rejected(4, 0x02, 48, TlsError.Pkcs8Format), "version 2"
+    0
 
 [[test]]
 fn test_ed25519_pkcs8_rejects_bad_lengths() -> i32
-    if seed_verdict(-1, 0, 47) != -1      # truncated
-        return 1
-    if seed_verdict(-1, 0, 49) != -1      # trailing byte outside the SEQUENCE
-        return 2
-    if seed_verdict(15, 0x1f, 48) != -1   # 31-byte seed
-        return 3
-    if seed_verdict(13, 0x21, 48) != -1   # outer OCTET STRING too short
-        return 4
-    if seed_verdict(6, 0x07, 48) != -1    # AlgorithmIdentifier with parameters
-        return 5
-    if seed_verdict(1, 0x2f, 48) != -1    # SEQUENCE claims a byte it lacks
-        return 6
-    return 0
+    assert seed_rejected(-1, 0, 47, TlsError.Pkcs8Format), "truncated"
+    assert seed_rejected(-1, 0, 49, TlsError.Pkcs8Format), "trailing byte outside the SEQUENCE"
+    assert seed_rejected(15, 0x1f, 48, TlsError.Pkcs8Format), "31-byte seed"
+    assert seed_rejected(13, 0x21, 48, TlsError.Pkcs8Format), "outer OCTET STRING too short"
+    assert seed_rejected(6, 0x07, 48, TlsError.Pkcs8Format), "AlgorithmIdentifier with parameters"
+    assert seed_rejected(1, 0x2f, 48, TlsError.Pkcs8Format), "SEQUENCE claims a byte it lacks"
+    0
 
 [[test]]
 fn test_ed25519_pkcs8_accepts_trailing_public_key() -> i32
@@ -529,9 +530,10 @@ fn test_ed25519_pkcs8_accepts_trailing_public_key() -> i32
     der[4] = 0x01
     der[48] = 0x81
     der[49] = 0x01
-    var seed: [32]u8
-    if ed25519_seed_from_pkcs8(@der[0], 51, @seed[0]) != 0
-        return 1
+    let full: [u8] = @der
+    let seed: [32]u8 = match ed25519_seed_from_pkcs8(full.slice(0, 51))
+        Ok(s) => s
+        Err(_) => return 1
     var want: [32]u8
     ed_seed(@want[0])
     if mem_eq(@seed[0], @want[0], 32) != 1
@@ -543,8 +545,9 @@ fn test_load_ed25519_key_expands_the_real_seed() -> i32
     var cfg: TlsServerConfig
     tls_server_config_init(@cfg)
     let pem: StrView = ed_key_pem()
-    if tls_server_config_load_ed25519_key(@cfg, pem.ptr, pem.len) != 0
-        return 1
+    match tls_server_config_load_ed25519_key(@cfg, pem)
+        Ok(_) => pass
+        Err(_) => return 1
     if cfg.key_type != TLS_KEY_TYPE_ED25519
         return 2
     var want: [32]u8
@@ -552,9 +555,7 @@ fn test_load_ed25519_key_expands_the_real_seed() -> i32
     if mem_eq(@cfg.ed25519_private[0], @want[0], 32) != 1
         return 3
     # The key the server signs with must match the certificate's public key.
-    var derived_pub: [32]u8
-    var scratch: [64]u8
-    ed25519_keygen(@derived_pub[0], @scratch[0], @cfg.ed25519_private[0])
+    let derived_pub: [32]u8 = Ed25519SecretKey.from_seed(cfg.ed25519_private).public().to_bytes()
     ed_pub(@want[0])
     if mem_eq(@derived_pub[0], @want[0], 32) != 1
         return 4
@@ -565,8 +566,33 @@ fn test_load_ed25519_key_rejects_x25519_key() -> i32
     var cfg: TlsServerConfig
     tls_server_config_init(@cfg)
     let pem: StrView = x25519_key_pem()
-    if tls_server_config_load_ed25519_key(@cfg, pem.ptr, pem.len) != -1
-        return 1
+    match tls_server_config_load_ed25519_key(@cfg, pem)
+        Err(e) =>
+            if e != TlsError.WrongKeyAlgorithm
+                return 1
+        Ok(_) => return 1
+    return 0
+
+[[test]]
+fn test_load_ed25519_key_rejects_malformed_pem() -> i32
+    var cfg: TlsServerConfig
+    tls_server_config_init(@cfg)
+    match tls_server_config_load_ed25519_key(@cfg, "not a PEM block")
+        Err(e) =>
+            if e != TlsError.PemFormat
+                return 1
+        Ok(_) => return 1
+    return 0
+
+[[test]]
+fn test_valet_tls_reports_a_typed_certificate_error() -> i32
+    var app: Valet
+    valet_init(@app, 0)
+    match valet_tls(@app, "not a PEM block", "not a key either")
+        Err(e) =>
+            if e != TlsError.WrongPemType
+                return 1
+        Ok(_) => return 1
     return 0
 
 # ============================================================================

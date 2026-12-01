@@ -3008,6 +3008,7 @@ fn read_seed() -> i32
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `getrandom` | `fn(buf: Span<u8>) -> Result<u64, Errno>` | Fill `buf` from the OS CSPRNG; `Ok(bytes)`, or `Err(errno)`. Harland's `Again` means the CPU has no RDSEED/RDRAND: the kernel refuses weak bytes. A Linux short read is possible; Harland fills all of `buf` |
+| `random_fill` | `fn(buf: Span<u8>) -> Result<(), Errno>` | Fill all of `buf`, finishing a short read from the next call; `Ok(())` means every byte was written, `Err(errno)` the call that failed. Use this when a partial fill is useless, as for a key |
 
 ---
 
