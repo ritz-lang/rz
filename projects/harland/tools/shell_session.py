@@ -85,6 +85,9 @@ NETD_CONFIGURED = b"[netd] configured "
 # What the ring-3 net tools print (indium user/ping.ritz, udp_recv.ritz,
 # net_tool.ritz fail()).
 PING_REPLY_RE = re.compile(r"^9 bytes from 10\.0\.2\.2: icmp_seq=[1-3] time=\d+\.\d{3} ms$")
+# ping -6: the request carries an 8-byte timestamp, and slirp's gateway is
+# fec0::2 on its fec0::/64 user-mode network.
+PING6_REPLY_RE = re.compile(r"^8 bytes from fec0::2: icmp_seq=[1-3] time=\d+\.\d{3} ms$")
 PING_LOSS = "3 packets transmitted, 3 received, 0% packet loss"
 PING_RTT_RE = re.compile(r"^rtt min/avg/max = \d+\.\d{3}/\d+\.\d{3}/\d+\.\d{3} ms$")
 # A MAC as /sys/net/eth0/mac prints it.
@@ -543,6 +546,19 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
                  and pinged[-1:] == ["0"],
                  "`ping -c 3 10.0.2.2`: three echoes through netd, the "
                  "3/3/0%-loss and rtt lines, and exit 0", out)
+
+    # IPv6: the same path over ICMPv6 to slirp's gateway fec0::2 (AGAST
+    # #5392). netd stamps the source address (fec0::15) and answers.
+    con.type_line("ping -6 -c 3 fec0::2 ; echo $?")
+    out = con.expect(PROMPT, timeout)
+    pinged6 = _listing(_lines(out[: -len(PROMPT)])) if out is not None else []
+    fails += _ok(out is not None
+                 and sum(1 for line in pinged6 if PING6_REPLY_RE.match(line)) == 3
+                 and PING_LOSS in pinged6
+                 and any(PING_RTT_RE.match(line) for line in pinged6)
+                 and pinged6[-1:] == ["0"],
+                 "`ping -6 -c 3 fec0::2`: three ICMPv6 echoes through netd, "
+                 "the 3/3/0%-loss and rtt lines, and exit 0", out)
 
     # /sys/net is netd's prefix, served through the kernel's service mount
     # (AGAST #5097): each cat is one forwarded read, and a ping moves the

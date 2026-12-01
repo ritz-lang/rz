@@ -21,13 +21,17 @@ import netstack.ethernet { MacAddr, EtherType, ETH_PAYLOAD_OFF, mac_eq, mac_is_b
 import netstack.ipv4 { IPV4_HEADER_MIN, IPV4_BROADCAST }
 import netstack.udp { UDP_HEADER_LEN, udp_frame_write, udp6_frame_write, udp6_header_write, udp6_parse }
 import netstack.icmp { icmp_echo_request_write, icmp_echo_reply_write }
+import netstack.icmpv6 {
+    ICMPV6_MIN_MSG, Icmpv6Kind, Icmpv6Message, icmpv6_echo_request_write,
+    icmpv6_echo_reply_write, icmpv6_parse, icmpv6_checksum_valid,
+}
 import netstack.ipv4 { IpProto, ipv4_frame_write }
-import netstack.ipv6 { Ipv6Chain, NextHeader, ipv6_header_write, ipv6_chain }
+import netstack.ipv6 { Ipv6Chain, NextHeader, IPV6_HEADER_LEN, ipv6_header_write, ipv6_chain }
 import ritzlib.net_addr { Ipv6Addr }
 import netstack.arp { ARP_RETRY_INTERVAL_MS, ARP_RETRY_LIMIT }
 import netstack.dhcp { DHCP_MAGIC, DhcpState }
 import system.netsvc { NetSvc, Sent, SysLookup, PENDING_TX_CAP, WAIT_IDLE_MS, RX_BUDGET, RX_FLUSHES, OWED_RETRY_MS, addr_record }
-import net_abi.app { AppDesc, AppAddr, app_addr_none, app_addr_v4, APP_ADDR_V4, APP_ADDR_V6, APP_DEPTH, APP_REQ_DESC_OFF, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE, APP_CONNECT, APP_WRITE, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, PING_DEADLINE_MS }
+import net_abi.app { AppDesc, AppAddr, app_addr_none, app_addr_v4, app_addr_v6, APP_ADDR_V4, APP_ADDR_V6, APP_DEPTH, APP_REQ_DESC_OFF, APP_BIND, APP_SEND_TO, APP_PING, APP_CLOSE, APP_CONNECT, APP_WRITE, EV_DATAGRAM, EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, PING_DEADLINE_MS }
 import libnet.ring { AppProducer, AppConsumer, AppPublish, AppPoll, AppTake, AppBytes, app_req_ring, app_ev_ring }
 import ritzlib.strview { StrView }
 
@@ -2131,4 +2135,198 @@ fn test_send_to_v6_builds_ipv6_udp() -> i32
                         Err(_) => return 9
                 _ => return 10
         Err(_) => return 11
+    0
+
+# ---------------------------------------------------------------------------
+# ICMPv6 echo over the app exchange
+#
+# An IPv6 APP_PING carries a whole ICMPv6 echo request; netd stamps this
+# host's source, rebuilds the checksum, and returns the received IPv6
+# packet as the EV_PING_REPLY payload. An inbound echo request is answered.
+# ---------------------------------------------------------------------------
+
+# The identifier every ping probe carries (ping_cli ECHO_IDENTIFIER).
+const ECHO_ID: u16 = 0x525A
+
+var g_msg6: [2048]u8
+
+# The ICMPv6 echo request an app publishes for `seq`. The source passed to
+# the writer is a placeholder: netd stamps the real one.
+fn v6_echo_request(seq: u16, data: [u8]) -> [u8]
+    let out: [u8] = @g_msg6
+    let s = peer_v6()
+    let d = peer_v6()
+    match icmpv6_echo_request_write(out, @s, @d, ECHO_ID, seq, data)
+        Ok(n) => out[0..n]
+        Err(_) => out[0..0]
+
+fn app_ping_v6(id: u32, seq: u16, data: [u8]) -> bool
+    let peer = app_addr_v6(peer_v6().to_bytes(), 0)
+    app_req(APP_PING, id, 0, 0, peer, v6_echo_request(seq, data))
+
+# An ICMPv6 echo request or reply from peer_v6() to us on the RX ring.
+fn drv_icmpv6_echo(request: bool, id: u16, seq: u16, data: [u8]) -> bool
+    let f: [u8] = @g_frame
+    let msg_at = ETH_PAYLOAD_OFF + IPV6_HEADER_LEN
+    let s = peer_v6()
+    let d = our_v6()
+    var len: i64 = 0
+    if request
+        len = match icmpv6_echo_request_write(f[msg_at..f.len], @s, @d, id, seq, data)
+            Ok(m) => m
+            Err(_) => return false
+    else
+        len = match icmpv6_echo_reply_write(f[msg_at..f.len], @s, @d, id, seq, data)
+            Ok(m) => m
+            Err(_) => return false
+    match ipv6_header_write(f[ETH_PAYLOAD_OFF..f.len], s, d, NextHeader.Icmpv6, 64, len)
+        Ok(_) => pass
+        Err(_) => return false
+    match eth_header_write(f, our_mac(), peer_mac(), EtherType.Ipv6)
+        Ok(_) => pass
+        Err(_) => return false
+    drv_publish(f[0..ETH_PAYLOAD_OFF + IPV6_HEADER_LEN + len])
+
+fn drv_echo_reply_v6(id: u16, seq: u16, data: [u8]) -> bool
+    drv_icmpv6_echo(false, id, seq, data)
+
+fn drv_echo_request_v6(id: u16, seq: u16, data: [u8]) -> bool
+    drv_icmpv6_echo(true, id, seq, data)
+
+# The IPv6 packet in `packet` at `n` bytes, or a loaded pkt; a test frees
+# the `match` into return codes.
+[[test]]
+fn test_ping_v6_sends_echo_request_and_reports_the_reply() -> i32
+    let svc = bound(0)
+    app_attach(svc)
+    let ours = our_v6()
+    let peer = peer_v6()
+    app_ping_v6(1, 7, "stamp123")
+    svc.service(100)
+    let n = drv_take()
+    if n == 0
+        return 1
+    let g = got()
+    if be16_get(g, 12) != 0x86DD
+        return 2
+    let pkt = match ipv6_chain(g[ETH_PAYLOAD_OFF..n])
+        Ok(p) => p
+        Err(_) => return 3
+    if not pkt.src.equals(@ours) or not pkt.dst.equals(@peer)
+        return 4
+    match pkt.chain
+        Ipv6Chain.Upper(next, upper) =>
+            if next != NextHeader.Icmpv6
+                return 5
+            if not icmpv6_checksum_valid(@ours, @peer, upper)
+                return 6
+            match icmpv6_parse(@ours, @peer, upper)
+                Ok(m) =>
+                    match m
+                        Icmpv6Message.EchoRequest(id, seq, data) =>
+                            if id != ECHO_ID or seq != 7 or data.len != 8
+                                return 7
+                        _ => return 8
+                Err(_) => return 9
+        _ => return 10
+    if svc.deadline(100) != PING_DEADLINE_MS
+        return 11
+    if not drv_echo_reply_v6(ECHO_ID, 7, "stamp123")
+        return 12
+    svc.service(200)
+    if not app_event()
+        return 13
+    if not ev_is(EV_PING_REPLY, 1, 0)
+        return 14
+    # The event carries the whole IPv6 packet, so the app can verify it.
+    let evp: [u8] = @g_evbuf
+    let evn = g_evd.length as i64
+    if evn == 0
+        return 15
+    let epkt = match ipv6_chain(evp[0..evn])
+        Ok(p) => p
+        Err(_) => return 16
+    if not epkt.src.equals(@peer) or not epkt.dst.equals(@ours)
+        return 17
+    match epkt.chain
+        Ipv6Chain.Upper(next, upper) =>
+            if next != NextHeader.Icmpv6
+                return 18
+            match icmpv6_parse(@peer, @ours, upper)
+                Ok(m) =>
+                    match m
+                        Icmpv6Message.EchoReply(id, seq, data) =>
+                            if id != ECHO_ID or seq != 7 or data.len != 8 or data[0] != 's' as u8
+                                return 19
+                        _ => return 20
+                Err(_) => return 21
+        _ => return 22
+    0
+
+[[test]]
+fn test_ping_v6_deadline_is_one_eio() -> i32
+    let svc = bound(0)
+    app_attach(svc)
+    app_ping_v6(1, 7, "stamp123")
+    svc.service(100)
+    if drv_take() == 0
+        return 1
+    if app_event()
+        return 2
+    svc.service(100 + PING_DEADLINE_MS - 1)
+    if app_event()
+        return 3
+    svc.service(100 + PING_DEADLINE_MS)
+    if not app_event() or not ev_is(EV_ERROR, 1, -5) or app_event()
+        return 4
+    0
+
+[[test]]
+fn test_ping_v6_reply_for_another_sequence_is_dropped() -> i32
+    let svc = bound(0)
+    app_attach(svc)
+    app_ping_v6(1, 7, "stamp123")
+    svc.service(100)
+    drv_take_all()
+    drv_echo_reply_v6(ECHO_ID, 6, "stamp123")
+    svc.service(200)
+    if app_event()
+        return 1
+    0
+
+[[test]]
+fn test_inbound_icmpv6_echo_request_is_answered() -> i32
+    let svc = bound(0)
+    drv_take_all()
+    let ours = our_v6()
+    let peer = peer_v6()
+    if not drv_echo_request_v6(0x77, 3, "pong")
+        return 1
+    svc.service(10)
+    let n = drv_take()
+    if n == 0
+        return 2
+    let g = got()
+    if be16_get(g, 12) != 0x86DD
+        return 3
+    let pkt = match ipv6_chain(g[ETH_PAYLOAD_OFF..n])
+        Ok(p) => p
+        Err(_) => return 4
+    if not pkt.src.equals(@ours) or not pkt.dst.equals(@peer)
+        return 5
+    match pkt.chain
+        Ipv6Chain.Upper(next, upper) =>
+            if next != NextHeader.Icmpv6
+                return 6
+            if not icmpv6_checksum_valid(@ours, @peer, upper)
+                return 7
+            match icmpv6_parse(@ours, @peer, upper)
+                Ok(m) =>
+                    match m
+                        Icmpv6Message.EchoReply(id, seq, data) =>
+                            if id != 0x77 or seq != 3 or data.len != 4 or data[0] != 'p' as u8
+                                return 8
+                        _ => return 9
+                Err(_) => return 10
+        _ => return 11
     0

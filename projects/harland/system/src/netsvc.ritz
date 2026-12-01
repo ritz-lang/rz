@@ -74,17 +74,28 @@ import driver_abi.link { NetInfo, NetAddr, addr_publish }
 import driver_abi.spsc { FrameBytes }
 import driver_abi.wait { WaitEvent, WaitSource, EVENT_DATA, EVENT_SPACE, EVENT_PEER_CLOSE, EVENT_DRIVER_GONE }
 import nic.nic { Nic, IrqOn, RxFrame, TxFrame }
-import netstack.ethernet { MacAddr, EtherType, EthRx, SendError, ETH_PAYLOAD_OFF, eth_demux }
+import netstack.bytes { be16_get }
+import netstack.ethernet {
+    MacAddr, EtherType, EthRx, SendError, ETH_PAYLOAD_OFF, eth_demux,
+    eth_header_write,
+}
 import netstack.arp {
     ArpOp, ArpRx, ArpLearn, ArpSend, ArpEvent, ArpTable, ArpEntryView,
     ARP_HOP_CAP, ARP_BROADCAST_MAC,
     arp_parse, arp_request_write, arp_reply_write, arp_should_reply,
 }
 import netstack.ipv4 { Ipv4Config, Ipv4Rx, IpProto, IPV4_HEADER_MIN, IPV4_BROADCAST, DHCP_SERVER_PORT, DHCP_CLIENT_PORT, ipv4_parse, ipv4_next_hop }
-import netstack.ipv6 { Ipv6Chain, NextHeader, ipv6_chain }
+import netstack.ipv6 {
+    Ipv6Chain, NextHeader, IPV6_HEADER_LEN, IPV6_DEFAULT_HOP_LIMIT,
+    ipv6_chain, ipv6_header_write,
+}
 import netstack.neighbor { NeighborTable, NeighborObserved, neighbor_table_new, REACHABLE_TIME_MS, RETRANS_TIMER_MS }
 import netstack.ndp { NdpMessage, ndp_parse }
 import netstack.icmp { IcmpRx, IcmpType, icmp_parse, icmp_should_reply, icmp_reply_next_hop, icmp_echo_reply_frame_write, icmp_echo_request_frame_write }
+import netstack.icmpv6 {
+    ICMPV6_MIN_MSG, Icmpv6Kind, Icmpv6Message, EchoRespond,
+    icmpv6_parse, icmpv6_echo_respond, icmpv6_message_frame_write,
+}
 import netstack.udp { UdpRx, UDP_HEADER_LEN, udp_parse, udp_frame_write, udp6_parse, udp6_frame_write }
 import netstack.dhcp { DhcpClient, DhcpStep, DhcpSend, DhcpRecord, DhcpTx, DhcpLease, ADDR_LIST_MAX }
 import netstack.sntp { SntpClient, SntpSample, SntpAction, Clock, Rng, SNTP_PORT, SNTP_CLIENT_PORT, SNTP_PACKET_LEN, sntp_start, sntp_receive }
@@ -238,12 +249,14 @@ pub struct AppAttach
     taken: u32                       # requests consumed since the last notify
     posted: u32                      # events posted since the last notify
     counters: AppCounters
-    # The one APP_PING: its request id, peer, ICMP identifier, and the
+    # The one APP_PING: its request id, the peer it was sent to (either
+    # family), the ICMP/ICMPv6 identifier and sequence it carries, and the
     # deadline while Echo.
     ping: PingState
     ping_id: u32
-    ping_dst: u32
+    ping_peer: AppAddr
     ping_ident: u16
+    ping_seq: u16
     ping_deadline: u64
     ping_len: u32                    # the echoed bytes in ping_bufs while Replied
 
@@ -260,6 +273,11 @@ fn ip_of(b: [4]u8) -> u32
 # The IPv4 address `ip` (a.b.c.d as a << 24 | ...) in wire order.
 fn ip_bytes(ip: u32) -> [4]u8
     [(ip >> 24) as u8, ((ip >> 16) & 0xFF) as u8, ((ip >> 8) & 0xFF) as u8, (ip & 0xFF) as u8]
+
+# True when wire-order `b` is the IPv4 address `ip`.
+fn v4_bytes_are(b: [4]u8, ip: u32) -> bool
+    b[0] == (ip >> 24) as u8 and b[1] == ((ip >> 16) & 0xFF) as u8 and
+        b[2] == ((ip >> 8) & 0xFF) as u8 and b[3] == (ip & 0xFF) as u8
 
 fn opt_ip_bytes(ip: Option<u32>) -> [4]u8
     match ip
@@ -980,9 +998,9 @@ impl<N: Nic> NetSvc<N>
                 self.counters.rx_drops += 1
 
     # An IPv6 packet: walk its extension chain and hand each upper layer
-    # on. UDP is served; an ICMPv6 Neighbor or Router Advertisement feeds
-    # the neighbour cache; every other upper layer and a fragmented
-    # datagram are dropped and counted.
+    # on. UDP is served; ICMPv6 covers Neighbor/Router Discovery and echo
+    # (a request is answered, a reply completes an APP_PING); every other
+    # upper layer and a fragmented datagram are dropped and counted.
     fn on_ipv6(self: @&NetSvc<N>, eth: EthRx, now: u64)
         let pkt = match ipv6_chain(eth.payload)
             Ok(p) => p
@@ -993,25 +1011,140 @@ impl<N: Nic> NetSvc<N>
             Ipv6Chain.Upper(next, upper) =>
                 match next
                     NextHeader.Udp => self.on_udp6(pkt.src, pkt.dst, upper)
-                    NextHeader.Icmpv6 => self.on_ndp(pkt.hop_limit, pkt.src, pkt.dst, upper, now)
+                    NextHeader.Icmpv6 =>
+                        # The fixed header's declared payload bounds the
+                        # packet, not the frame's Ethernet padding.
+                        let plen: i64 = be16_get(eth.payload, 4) as i64
+                        let packet: [u8] = eth.payload[0..IPV6_HEADER_LEN + plen]
+                        self.on_icmpv6(pkt.hop_limit, pkt.src, pkt.dst, upper, packet, now)
                     _ =>
                         self.counters.rx_drops += 1
             _ =>
                 self.counters.rx_drops += 1
 
-    # Feed a parsed Neighbor Discovery message into the neighbour cache.
-    # An advertisement populates it; a solicitation (which a responder
-    # would answer) is not served yet and counts as a drop.
-    fn on_ndp(self: @&NetSvc<N>, hop_limit: u8, src: Ipv6Addr, dst: Ipv6Addr, message: [u8], now: u64)
-        let msg: NdpMessage = match ndp_parse(hop_limit, @src, @dst, message)
+    # One ICMPv6 message: Neighbor/Router Discovery feeds the neighbour
+    # cache, an echo request addressed to us is answered, an echo reply is
+    # matched to an APP_PING. `packet` is the whole received IPv6 packet
+    # (header included), which a matched echo reply returns to its app.
+    fn on_icmpv6(
+        self: @&NetSvc<N>,
+        hop_limit: u8,
+        src: Ipv6Addr,
+        dst: Ipv6Addr,
+        message: [u8],
+        packet: [u8],
+        now: u64
+    )
+        let ndp: NdpMessage = match ndp_parse(hop_limit, @src, @dst, message)
+            Ok(m) => m
+            Err(_) =>
+                self.on_icmpv6_echo(src, dst, message, packet, now)
+                return
+        match self.neighbors.observe(ndp, src, now)
+            NeighborObserved.Ignored =>
+                self.counters.rx_drops += 1
+            _ => pass
+
+    # An ICMPv6 echo request or reply (RFC 4443 section 4.2). A request
+    # addressed to this host is answered from that address; a reply
+    # completes the APP_PING whose peer, identifier and sequence it echoes.
+    fn on_icmpv6_echo(
+        self: @&NetSvc<N>,
+        src: Ipv6Addr,
+        dst: Ipv6Addr,
+        message: [u8],
+        packet: [u8],
+        now: u64
+    )
+        let msg = match icmpv6_parse(@src, @dst, message)
             Ok(m) => m
             Err(_) =>
                 self.counters.rx_drops += 1
                 return
-        match self.neighbors.observe(msg, src, now)
-            NeighborObserved.Ignored =>
+        match msg
+            Icmpv6Message.EchoRequest(_, _, _) =>
+                let ours: Ipv6Addr = slirp_v6_addr()
+                if not dst.equals(@ours)
+                    self.counters.rx_drops += 1
+                    return
+                self.reply_echo_v6(src, dst, msg)
+            Icmpv6Message.EchoReply(id, seq, _) =>
+                self.on_echo_reply_v6(src, id, seq, packet, now)
+            _ =>
                 self.counters.rx_drops += 1
-            _ => pass
+
+    # Answer one echo request: the reply is written by icmpv6_echo_respond
+    # (addresses swapped, checksum over the reply's pseudo-header), then
+    # wrapped in its IPv6 and Ethernet headers and sent to the requester's
+    # next hop.
+    fn reply_echo_v6(self: @&NetSvc<N>, src: Ipv6Addr, dst: Ipv6Addr, request: Icmpv6Message)
+        if dst.is_multicast()
+            self.counters.rx_drops += 1
+            return
+        let out: [u8] = self.out_buf()
+        let msg_at = ETH_PAYLOAD_OFF + IPV6_HEADER_LEN
+        let n = match icmpv6_echo_respond(out[msg_at..out.len], @src, @dst, request)
+            EchoRespond.Reply(n) => n
+            _ =>
+                self.counters.rx_drops += 1
+                return
+        let packet: [u8] = out[ETH_PAYLOAD_OFF..out.len]
+        match ipv6_header_write(packet, dst, src, NextHeader.Icmpv6, IPV6_DEFAULT_HOP_LIMIT, n)
+            Ok(_) => pass
+            Err(_) =>
+                self.counters.send_fails += 1
+                return
+        match eth_header_write(out, self.next_hop_mac(src), self.link.mac, EtherType.Ipv6)
+            Ok(_) => pass
+            Err(_) =>
+                self.counters.send_fails += 1
+                return
+        self.send_frame(out[0..ETH_PAYLOAD_OFF + IPV6_HEADER_LEN + n])
+
+    # An ICMPv6 echo reply from `src`: the EV_PING_REPLY of the attachment
+    # whose echo it answers, before that echo's deadline. The event's
+    # payload is the whole received IPv6 packet, so the app can rebuild the
+    # reply's pseudo-header and verify the checksum itself (ping_cli's
+    # match_packet_reply). A late, duplicate or foreign reply is dropped.
+    fn on_echo_reply_v6(self: @&NetSvc<N>, src: Ipv6Addr, id: u16, seq: u16, packet: [u8], now: u64)
+        for a in 0..APP_ATTACH_CAP
+            if self.ping_answers_v6(a, src, id, seq, now)
+                var n = packet.len
+                if n > APP_SLOT as i64
+                    n = APP_SLOT as i64
+                for i in 0..n
+                    self.ping_bufs[a][i] = packet[i]
+                self.apps[a].ping_len = n as u32
+                let peer = app_addr_v6(src.to_bytes(), 0)
+                self.owe_at(a, EV_PING_REPLY, self.apps[a].ping_id, 0, 0, 0, peer)
+                self.apps[a].ping = PingState.Replied
+                return
+        self.counters.rx_drops += 1
+
+    # Whether `id`/`seq` from `src` at `now` answers attachment `a`'s
+    # IPv6 echo: that peer, identifier and sequence, before the deadline.
+    fn ping_answers_v6(
+        self: @&NetSvc<N>,
+        a: i64,
+        src: Ipv6Addr,
+        id: u16,
+        seq: u16,
+        now: u64
+    ) -> bool
+        if not self.apps[a].live or self.apps[a].ping != PingState.Echo
+            return false
+        if not self.apps[a].ping_peer.is_v6()
+            return false
+        if self.apps[a].ping_ident != id or self.apps[a].ping_seq != seq
+            return false
+        if now >= self.apps[a].ping_deadline
+            return false
+        let peer: [16]u8 = self.apps[a].ping_peer.bytes
+        let want: [16]u8 = src.to_bytes()
+        for i in 0..16
+            if peer[i] != want[i]
+                return false
+        true
 
     # The next hop's MAC for `dst`: its resolved neighbour entry, or the
     # slirp gateway when no advertisement has reached us.
@@ -1074,11 +1207,19 @@ impl<N: Nic> NetSvc<N>
         self.counters.rx_drops += 1
 
     # Whether `msg` from `src` at `now` answers attachment `a`'s echo:
-    # that peer, that identifier and PING_SEQ, before the deadline.
+    # that peer (the IPv4 family), that identifier and sequence, before
+    # the deadline.
     fn ping_answers(self: @NetSvc<N>, a: i64, src: u32, msg: IcmpRx, now: u64) -> bool
         if not self.apps[a].live or self.apps[a].ping != PingState.Echo
             return false
-        self.apps[a].ping_dst == src and self.apps[a].ping_ident == msg.id and msg.seq == PING_SEQ and now < self.apps[a].ping_deadline
+        if not self.apps[a].ping_peer.is_v4()
+            return false
+        let peer: [4]u8 = self.apps[a].ping_peer.v4_octets()
+        if not v4_bytes_are(peer, src)
+            return false
+        if self.apps[a].ping_ident != msg.id or msg.seq != self.apps[a].ping_seq
+            return false
+        now < self.apps[a].ping_deadline
 
     # ------------------------------------------------------------------
     # The app exchanges
@@ -1265,25 +1406,29 @@ impl<N: Nic> NetSvc<N>
         self.apps[a].owed[slot] = Owed { kind: kind, id: id, handle: handle, port: port, status: status, addr: addr }
         self.apps[a].owed_count += 1
 
-    # Attachment `a`'s APP_PING `id` to d.addr, its echo bytes
-    # req_buf[0..len]. A second one while one is not Idle is Inval (the
-    # library keeps one reply outstanding); no address or no route is Io,
-    # and bytes past the link MTU are Inval.
+    # Attachment `a`'s APP_PING `id`, by the family in d.addr. A second one
+    # while one is not Idle is Inval (the library keeps one reply
+    # outstanding); an unknown family is Inval.
     fn ping_start(self: @&NetSvc<N>, a: i64, id: u32, d: AppDesc, len: u32, now: u64)
         if self.apps[a].ping != PingState.Idle
             self.owe(a, EV_ERROR, id, 0, 0, APP_EINVAL)
             return
+        match d.family
+            APP_ADDR_V4 => self.ping_start_v4(a, id, d, len, now)
+            APP_ADDR_V6 => self.ping_start_v6(a, id, d, len, now)
+            _ => self.owe(a, EV_ERROR, id, 0, 0, APP_EINVAL)
+
+    # An IPv4 APP_PING: its payload is the echo data, the service builds
+    # the ICMP message with a fresh identifier and PING_SEQ, and ARP
+    # resolves the next hop before the echo is published.
+    fn ping_start_v4(self: @&NetSvc<N>, a: i64, id: u32, d: AppDesc, len: u32, now: u64)
         let cfg = self.dhcp.config()
         let src = match cfg.addr
             Some(s) => s
             None =>
                 self.owe(a, EV_ERROR, id, 0, 0, APP_EIO)
                 return
-        let dst = match d.family
-            APP_ADDR_V4 => ip_of(desc_v4(d))
-            _ =>
-                self.owe(a, EV_ERROR, id, 0, 0, APP_EIO)
-                return
+        let dst = ip_of(desc_v4(d))
         let hop = match ipv4_next_hop(cfg, dst)
             Ok(h) => h
             Err(_) =>
@@ -1300,14 +1445,45 @@ impl<N: Nic> NetSvc<N>
                 self.owe(a, EV_ERROR, id, 0, 0, APP_EINVAL)
                 return
         self.apps[a].ping_id = id
-        self.apps[a].ping_dst = dst
+        self.apps[a].ping_peer = app_addr_v4(desc_v4(d))
         self.apps[a].ping_ident = self.ping_ident
+        self.apps[a].ping_seq = PING_SEQ
         self.apps[a].ping = PingState.Arp
         self.out_app = Some(a)
         self.out_ping = true
         let sent = self.send_ip(hop, n, now)
         self.out_app = None
         self.out_ping = false
+        self.ping_sent(a, sent, now)
+
+    # An IPv6 APP_PING: its payload is a whole ICMPv6 echo request
+    # (ping_cli's build_echo_request). The service stamps this host's IPv6
+    # source and rebuilds the checksum, then sends it to the peer's next
+    # hop without ARP (the neighbour cache, or slirp's one host MAC). The
+    # identifier and sequence it carries are what the reply must echo.
+    fn ping_start_v6(self: @&NetSvc<N>, a: i64, id: u32, d: AppDesc, len: u32, now: u64)
+        let buf: [u8] = @self.req_buf
+        let message: [u8] = buf[0..len as i64]
+        if message.len < ICMPV6_MIN_MSG
+            self.owe(a, EV_ERROR, id, 0, 0, APP_EINVAL)
+            return
+        if message[0] != Icmpv6Kind.EchoRequest as u8 or message[1] != 0
+            self.owe(a, EV_ERROR, id, 0, 0, APP_EINVAL)
+            return
+        let src: Ipv6Addr = slirp_v6_addr()
+        let dst: Ipv6Addr = Ipv6Addr.from_bytes(d.addr)
+        let out: [u8] = self.out_buf()
+        let mac: MacAddr = self.next_hop_mac(dst)
+        let n = match icmpv6_message_frame_write(out, self.link, mac, src, dst, message)
+            Ok(n) => n
+            Err(_) =>
+                self.owe(a, EV_ERROR, id, 0, 0, APP_EINVAL)
+                return
+        self.apps[a].ping_id = id
+        self.apps[a].ping_peer = app_addr_v6(d.addr, d.scope_id)
+        self.apps[a].ping_ident = be16_get(message, 4)
+        self.apps[a].ping_seq = be16_get(message, 6)
+        let sent = self.send_out(n)
         self.ping_sent(a, sent, now)
 
     # Where attachment `a`'s echo went at `now`: out (the deadline starts,
