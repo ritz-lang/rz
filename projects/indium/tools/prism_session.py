@@ -11,9 +11,12 @@ Polls screendumps and, in order, requires a filled splash, a login naming
 harland, a wrong password that stays on that login, the password harland,
 then a terminal, then `echo hi` showing a line `hi` and a prompt, then
 `/bin/prism_demo` owning the frame: its triangle must stay untouched until
-the next key, when the session restores the terminal, then
-/test/numbered printing `line 1` to `line 200`, then Shift+PgUp, typed as
-the tty's escape sequence, showing an earlier line and not the last.
+the next key, when the session restores the terminal, then buddhafinger
+drawing its NORMAL status line (a full-screen program, which works only
+because the line runs on a pseudo-terminal) and `:q` returning to the
+prompt, then /test/numbered printing `line 1` to `line 200`, then
+Shift+PgUp, typed as the tty's escape sequence, showing an earlier line and
+not the last.
 Prints `FRAME <seconds>` when the splash is first seen, and `PASS` when the
 scrollback has shown the earlier line. Exit 0 pass; 1 a phase failed; 3 QEMU could not
 be started.
@@ -64,6 +67,11 @@ NESTED_HOLD_S = 2.0
 # The console tty is cooked: a line reaches the session at Enter. An empty
 # line has no command, so it only makes the session restore the terminal.
 RESTORE = "ret"
+# The editor in the terminal: its status line (insert NORMAL) must show, and
+# `:q` must return to the prompt. A full-screen program works only because
+# the session runs a terminal line on a pseudo-terminal.
+EDITOR = "slash b i n slash b u d d h a f i n g e r ret"
+EDITOR_QUIT = "shift-semicolon q ret"
 NUMBERED_COUNT = 200
 NUMBERED = "slash t e s t slash n u m b e r e d spc 2 0 0 ret"
 # Shift+PgUp as the tty sends it, ESC [ 5 ; 2 ~, then the line end that
@@ -168,11 +176,20 @@ def decode(
         for col in range(cols):
             x0, y0 = ox + col * cw, oy + row * ch
             packed = bytearray(font_h * stride)
+            inv = bytearray(font_h * stride)
+            lit = 0
             for gy in range(font_h):
                 for gx in range(font_w):
                     if on(x0 + gx * scale, y0 + gy * scale):
                         packed[gy * stride + gx // 8] |= 0x80 >> (gx % 8)
-            chars.append(glyphs.get(bytes(packed), "?"))
+                        lit += 1
+                    else:
+                        inv[gy * stride + gx // 8] |= 0x80 >> (gx % 8)
+            # A reverse-video cell (a status line, the editor's mode bar)
+            # fills the cell with the light colour and draws the glyph in the
+            # dark one: its glyph is the dark pixels, not the light.
+            bits = bytes(inv) if lit * 2 > font_h * font_w else bytes(packed)
+            chars.append(glyphs.get(bits, "?"))
         lines.append("".join(chars).rstrip())
     return lines
 
@@ -206,6 +223,12 @@ def echo_done(lines: list[str]) -> bool:
     return has_line(lines, "hi") and any(
         line == "rzsh>" or line.startswith("rzsh>") for line in lines
     )
+
+
+def editor_ready(lines: list[str]) -> bool:
+    """The editor's reverse-video status line is on the screen: its mode
+    label NORMAL, read out of the cell fill."""
+    return any("NORMAL" in line for line in lines)
 
 
 def numbered_lines(lines: list[str]) -> list[int]:
@@ -379,6 +402,22 @@ def watch(args: argparse.Namespace) -> int:
                         line.startswith("[prism_demo]") for line in lines):
                     save(shots, "nested-restore", shot, text)
                     print("NESTED restored")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(EDITOR))
+                    phase = "editor"
+                time.sleep(0.1)
+                continue
+            if phase == "editor":
+                if editor_ready(lines):
+                    save(shots, "editor", shot, text)
+                    print("EDITOR")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(EDITOR_QUIT))
+                    phase = "editor-quit"
+                time.sleep(0.1)
+                continue
+            if phase == "editor-quit":
+                if lines_end_at_prompt(lines):
+                    save(shots, "editor-quit", shot, text)
+                    print("EDITOR QUIT")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(NUMBERED))
                     phase = "numbered"
                 time.sleep(0.1)

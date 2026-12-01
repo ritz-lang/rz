@@ -4556,6 +4556,7 @@ session (AGAST #5299) is its first user.
 | `pty.open_slave()` | `fn() -> Result<Fd, Errno>` | Linux: open `/dev/pts/<number>` (not the controlling terminal), owned by the caller |
 | `pty.slave_path()` | `fn() -> String` | Linux: `/dev/pts/<number>` |
 | `pty.close()` | `fn() -> Result<(), Errno>` | Close both ends this Pty owns (Ok if already closed) |
+| `pty.close_slave()` | `fn() -> Result<(), Errno>` | Close only the slave end (Ok if already closed). A spawn that gives the slave to its child's 0-2 takes its own references, so dropping this one lets the master see the child's end of input |
 
 ```ritz
 import ritzlib.term

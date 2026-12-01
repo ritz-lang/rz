@@ -1,0 +1,130 @@
+# test/test_harland_pty.ritz - the Harland console session through a pty.
+#
+# platform/harland's run_harland_editor is portable code: it opens files,
+# sets raw mode and writes through ritzlib, so on Linux a pty can stand in
+# for Harland's serial console. The pty here answers the size query the way
+# a terminal does (CSI 18 t -> CSI 8 ; rows ; cols t), which the raw QEMU
+# harness cannot, and checks that the editor paints its status line.
+
+import ritzlib.fd { Fd, PollFd, POLLIN, poll }
+import ritzlib.option { Option }
+import ritzlib.process { ForkResult, fork, kill, new_session, try_wait_pid }
+import ritzlib.span { Span, span_from_ptr }
+import ritzlib.string
+import ritzlib.strview { StrView }
+import ritzlib.sys { SIGKILL, sys_exit }
+import ritzlib.term { Pty, Winsize, make_controlling_tty, pty_open, set_winsize }
+import ritzlib.time { sleep_ms }
+import ritzlib.timer { now_millis }
+
+import platform.harland { HarlandArgs, run_harland_editor }
+import platform.harland_save { SavePause }
+
+const WAIT_MS: i64 = 5000
+const SIZE_QUERY: StrView = "\e[18t"
+
+struct Child
+    pid: i32
+    pty: Pty
+    seen: String        # everything the editor has written so far
+
+# The Harland session on a `rows` x `cols` pty, or None where the system
+# has no pty or can't fork (the caller skips).
+fn spawn_harland(rows: u16, cols: u16) -> Option<Child>
+    var pty: Pty = match pty_open()
+        Ok(p) => p
+        Err(_) => return None
+    let ws = Winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 }
+    let sized = set_winsize(pty.master.raw(), @ws)
+    match fork()
+        Ok(f) => match f
+            ForkResult.Child =>
+                sys_exit(harland_child(@&pty))
+                None
+            ForkResult.Parent(pid) =>
+                Some(Child { pid: pid, pty: pty, seen: string_new() })
+        Err(_) => None
+
+# The child: a session of its own on the slave, then the editor. 120 and up:
+# the terminal could not be set up.
+fn harland_child(pty: @&Pty) -> i32
+    let closed = pty.master.close()
+    match new_session()
+        Ok(_) => pass
+        Err(_) => return 120
+    var tty: Fd = match pty.open_slave()
+        Ok(s) => s
+        Err(_) => return 121
+    match make_controlling_tty(tty.raw())
+        Ok(_) => pass
+        Err(_) => return 122
+    var args = HarlandArgs { path: "", rows: None, cols: None, pause: SavePause.Never }
+    run_harland_editor(tty.raw(), @args)
+
+impl Child
+    # Read what the editor wrote, waiting up to `ms`. False once it has
+    # exited and closed the terminal.
+    fn pump(self: @&Child, ms: i64) -> bool
+        var fds: [1]PollFd
+        fds[0] = PollFd { fd: self.pty.master.raw(), events: POLLIN, revents: 0 }
+        match poll(span_from_ptr<PollFd>(@fds[0], 1), ms as i32)
+            Ok(n) =>
+                if n == 0
+                    return true
+            Err(_) => return true
+        var buf: [4096]u8
+        match self.pty.master.read(Span<u8> { ptr: @buf[0], len: 4096 })
+            Ok(n) =>
+                if n <= 0
+                    return false
+                self.seen.push_span(Span<u8> { ptr: @buf[0], len: n })
+                true
+            Err(_) => false
+
+    # True once `needle` has been written, waiting up to WAIT_MS.
+    fn appears(self: @&Child, needle: StrView) -> bool
+        let deadline = now_millis() + WAIT_MS
+        loop
+            if self.seen.as_view().find(needle) < self.seen.len()
+                return true
+            let left = deadline - now_millis()
+            if left <= 0
+                return false
+            if not self.pump(left)
+                return false
+
+    fn send(self: @&Child, keys: StrView) -> bool
+        match self.pty.master.write_str(keys)
+            Ok(_) => true
+            Err(_) => false
+
+    # Whether the editor exits within WAIT_MS (it is killed otherwise).
+    fn wait_exit(self: @&Child) -> bool
+        let deadline = now_millis() + WAIT_MS
+        while now_millis() < deadline
+            match try_wait_pid(self.pid)
+                Ok(r) => match r
+                    Some(_) => return true
+                    None => pass
+                Err(_) => return false
+            if not self.pump(10)
+                sleep_ms(10)
+        let killed = kill(self.pid, SIGKILL)
+        false
+
+    fn close(self: @&Child)
+        let closed = self.pty.master.close()
+
+[[test]]
+fn test_harland_editor_paints_when_the_terminal_answers_the_size_query() -> i32
+    var child: Child = match spawn_harland(24, 80)
+        Some(c) => c
+        None => return 0        # no pty on this system
+    # A terminal answers CSI 18 t with CSI 8 ; rows ; cols t.
+    assert child.appears(SIZE_QUERY), "the editor asks for the size"
+    assert child.send("\e[8;24;80t"), "the answer goes back"
+    assert child.appears("NORMAL"), "the status line is painted"
+    assert child.send(":q\r"), "the quit key goes back"
+    assert child.wait_exit(), "the editor quits"
+    child.close()
+    0
