@@ -440,6 +440,14 @@ outstanding. The transmit timestamp's low 16 fraction bits are random
 (RFC 5905 section 9), so an off-path guess at the nonce is hard and the send
 instant moves by under 16 us.
 
+netd reads CLOCK_REALTIME only when a query is due, never while one is
+outstanding: on its AP that read is a forwarded `gettime` syscall, and the
+poll path must not need the BSP ("Polling on a dedicated core"). The reading
+is kept as an anchor with the monotonic instant it was taken at, and a reply
+is dated at anchor + (TSC now - anchor TSC). That is exact, because the
+kernel's wall clock is its RTC base plus the same TSC, so the time between a
+query and its reply costs no syscall.
+
 netd hands the resulting Unix instant to `clock_settime` (95), which needs
 `CAP_TYPE_CLOCK`; the kernel grants that to netd alone. The wall clock is
 stepped when it has never been set, or when the offset exceeds 128 ms.

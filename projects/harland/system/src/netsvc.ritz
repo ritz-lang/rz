@@ -317,6 +317,12 @@ impl Clock for SvcClock
     fn mono_ns(self: @SvcClock) -> u64
         self.mono
 
+# A wall-clock reading and the monotonic instant it was taken at: the
+# service dates a reply from the pair rather than reading the clock again.
+struct WallAnchor
+    wall_ns: u64
+    mono_ns: u64
+
 # The entropy SNTP stamps the transmit timestamp's low bits from: two draws
 # of the service's own xorshift, advanced by the caller so this borrows
 # nothing.
@@ -349,10 +355,12 @@ pub struct NetSvc<N: Nic>
     sntp_at: Option<u64>
     sntp_timeout: Option<u64>
     clock_step: Option<u64>
-    # The local clock, set by netd each pass: monotonic ns and the wall
-    # clock (None until the RTC or a step has set it).
+    # The local clock, set by netd each pass: monotonic ns, and the last
+    # wall-clock reading (None until the RTC or a step has set it) as an
+    # anchor, so a later pass derives the wall clock from the TSC instead of
+    # asking the kernel again.
     now_ns: u64
-    wall_ns: Option<u64>
+    wall_anchor: Option<WallAnchor>
     # The server a lease's option 42 does not override.
     configured_ntp: Option<u32>
     arp: ArpTable
@@ -423,7 +431,7 @@ impl<N: Nic> NetSvc<N>
         self.sntp_timeout = None
         self.clock_step = None
         self.now_ns = 0
-        self.wall_ns = None
+        self.wall_anchor = None
         self.configured_ntp = None
         self.arp.init()
         self.neighbors = neighbor_table_new(SplitMix64.new(seed as u64), REACHABLE_TIME_MS, RETRANS_TIMER_MS)
@@ -489,12 +497,24 @@ impl<N: Nic> NetSvc<N>
             Some(l) => Some(l.addr)
             None => None
 
-    # The local clock for the next pass: monotonic nanoseconds and the wall
-    # clock (None until the kernel's RTC read or a step has set it). netd
-    # calls this before service or poll.
+    # The local clock for the next pass: monotonic nanoseconds and, when
+    # this pass read it, the wall clock (None until the kernel's RTC read or
+    # a step has set it). A pass with no reading keeps the last one as an
+    # anchor; `wall_at` derives the wall clock from it. netd calls this
+    # before service or poll.
     pub fn set_now(self: @&NetSvc<N>, mono_ns: u64, wall_ns: Option<u64>)
         self.now_ns = mono_ns
-        self.wall_ns = wall_ns
+        match wall_ns
+            Some(w) => self.wall_anchor = Some(WallAnchor { wall_ns: w, mono_ns: mono_ns })
+            None => pass
+
+    # The wall clock at monotonic `mono_ns`, from the anchor and the elapsed
+    # monotonic time. The kernel's wall clock is its RTC base plus the same
+    # TSC, so this is exact and needs no forwarded gettime syscall.
+    fn wall_at(self: @NetSvc<N>, mono_ns: u64) -> Option<u64>
+        match self.wall_anchor
+            Some(a) => Some(a.wall_ns + (mono_ns - a.mono_ns))
+            None => None
 
     # The instant netd must set CLOCK_REALTIME to, once; None when the last
     # sample was within the step threshold.
@@ -503,12 +523,11 @@ impl<N: Nic> NetSvc<N>
         self.clock_step = None
         step
 
-    # Whether this pass needs the wall clock: a query is due or its reply is
-    # outstanding. netd reads CLOCK_REALTIME only then, so an idle service's
-    # pass stays free of the forwarded gettime syscall.
+    # Whether this pass needs the wall clock: a query is due. An outstanding
+    # reply does not, because `wall_at` dates it from the query's anchor.
+    # netd reads CLOCK_REALTIME only when this is true, so every pass between
+    # a query and its reply stays free of the forwarded gettime syscall.
     pub fn clock_due(self: @NetSvc<N>, now: u64) -> bool
-        if self.sntp.outstanding()
-            return true
         if self.dhcp.config().addr.is_none()
             return false
         match self.sntp_at
@@ -1520,7 +1539,7 @@ impl<N: Nic> NetSvc<N>
             Err(_) =>
                 self.counters.send_fails += 1
                 return Sent.Failed
-        let clock = SvcClock { wall: self.wall_ns, mono: self.now_ns }
+        let clock = SvcClock { wall: self.wall_at(self.now_ns), mono: self.now_ns }
         var rng = OneShotRng { value: self.next_rand64() }
         var request: [SNTP_PACKET_LEN]u8
         let payload: [u8] = @request
@@ -1545,12 +1564,13 @@ impl<N: Nic> NetSvc<N>
         if src != server
             self.counters.rx_drops += 1
             return
-        let clock = SvcClock { wall: self.wall_ns, mono: self.now_ns }
+        let wall = self.wall_at(self.now_ns)
+        let clock = SvcClock { wall: wall, mono: self.now_ns }
         match sntp_receive(@&self.sntp, payload, @clock)
             Ok(sample) =>
                 self.sntp_timeout = None
                 self.sntp_at = Some(now + SNTP_POLL_MS)
-                match sample.action(self.wall_ns)
+                match sample.action(wall)
                     SntpAction.Step(unix_ns) => self.clock_step = Some(unix_ns)
                     SntpAction.Keep => pass
             Err(_) =>
