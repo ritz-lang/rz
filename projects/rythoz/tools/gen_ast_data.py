@@ -170,6 +170,10 @@ BINARY = {"Add": "BinaryOp.Add", "Sub": "BinaryOp.Sub", "Mult": "BinaryOp.Mult",
 
 BOOL = {"And": "BoolOp.And", "Or": "BoolOp.Or"}
 
+# CPython stores a replacement field's conversion as -1 or a character code.
+CONVERSION = {-1: "Conversion.Plain", 115: "Conversion.Str",
+              114: "Conversion.Repr", 97: "Conversion.Ascii"}
+
 COMPARE = {"Eq": "CompareOp.Eq", "NotEq": "CompareOp.NotEq", "Lt": "CompareOp.Lt",
            "LtE": "CompareOp.LtE", "Gt": "CompareOp.Gt", "GtE": "CompareOp.GtE",
            "In": "CompareOp.In", "NotIn": "CompareOp.NotIn", "Is": "CompareOp.Is",
@@ -309,7 +313,7 @@ class Emitter:
         orelse = self.seq([self.emit(s) for s in node.orelse])
         finalbody = self.seq([self.emit(s) for s in node.finalbody])
         return self.node(
-            f"Node.Try {{ body: {body}, handlers: {handlers}, orelse: {orelse}, finalbody: {finalbody} }}")
+            f"Node.Try {{ body: {body}, handlers: {handlers}, orelse: {orelse}, finalbody: {finalbody}, is_star: false }}")
 
     def check_plain_arguments(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         if node.returns is not None:
@@ -326,8 +330,9 @@ class Emitter:
         args = self.emit(node.args)
         body = self.seq([self.emit(s) for s in node.body])
         decorators = self.seq([self.emit(d) for d in node.decorator_list])
+        returns = self.maybe_seq(None if node.returns is None else self.emit(node.returns))
         return self.node(
-            f"Node.FunctionDef {{ name: {name}, args: {args}, body: {body}, decorators: {decorators}, is_async: false }}")
+            f"Node.FunctionDef {{ name: {name}, args: {args}, body: {body}, decorators: {decorators}, is_async: false, returns: {returns} }}")
 
     def emit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> str:
         self.check_plain_arguments(node)
@@ -335,8 +340,9 @@ class Emitter:
         args = self.emit(node.args)
         body = self.seq([self.emit(s) for s in node.body])
         decorators = self.seq([self.emit(d) for d in node.decorator_list])
+        returns = self.maybe_seq(None if node.returns is None else self.emit(node.returns))
         return self.node(
-            f"Node.FunctionDef {{ name: {name}, args: {args}, body: {body}, decorators: {decorators}, is_async: true }}")
+            f"Node.FunctionDef {{ name: {name}, args: {args}, body: {body}, decorators: {decorators}, is_async: true, returns: {returns} }}")
 
     def emit_ClassDef(self, node: ast.ClassDef) -> str:
         if getattr(node, "type_params", []):
@@ -426,8 +432,9 @@ class Emitter:
     def emit_FormattedValue(self, node: ast.FormattedValue) -> str:
         value = self.emit(node.value)
         spec = self.maybe_seq(None if node.format_spec is None else self.emit(node.format_spec))
+        conversion = CONVERSION[node.conversion]
         return self.node(
-            f"Node.FormattedValue {{ value: {value}, conversion: {node.conversion}, format_spec: {spec} }}")
+            f"Node.FormattedValue {{ value: {value}, conversion: {conversion}, format_spec: {spec} }}")
 
     def emit_Name(self, node: ast.Name) -> str:
         return self.node(f"Node.Name {{ id: {self.text(node.id)}, ctx: {CTX[type(node.ctx).__name__]} }}")
@@ -566,7 +573,8 @@ class Emitter:
             f"Node.Arguments {{ posonlyargs: {posonly}, args: {plain}, vararg: {vararg}, kwonlyargs: {kwonly}, kw_defaults: {kw_defaults}, kwarg: {kwarg}, defaults: {defaults} }}")
 
     def emit_arg(self, node: ast.arg) -> str:
-        return self.node(f"Node.Arg {{ name: {self.text(node.arg)} }}")
+        annotation = self.maybe_seq(None if node.annotation is None else self.emit(node.annotation))
+        return self.node(f"Node.Arg {{ name: {self.text(node.arg)}, annotation: {annotation} }}")
 
     def emit_alias(self, node: ast.alias) -> str:
         asname = self.maybe_text_seq(node.asname)
@@ -590,8 +598,8 @@ IMPORTS = """
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.strview { StrView }
 
-import lib.ast { Ast, BinaryOp, BoolOp, CompareOp, ExprCtx, Literal, Node,
-                 NodeId, TextId, UnaryOp }
+import lib.ast { Ast, BinaryOp, BoolOp, CompareOp, Conversion, ExprCtx, Literal,
+                 Node, NodeId, TextId, UnaryOp }
 """
 
 HEADER = """# test/support/ast_fixtures.ritz - AST builders generated from Python sources.

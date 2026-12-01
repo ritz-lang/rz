@@ -1,0 +1,1270 @@
+# rythoz/expr.ritz - the YM1 expression parser over a token buffer.
+#
+# ExprParser owns the token buffer, its cursor and the tree being built. It
+# parses expressions, assignment targets, parameter lists, comprehensions and
+# f-strings, one function per rule of grammars/python.grammar (DESIGN.md
+# §2.1), so a generated parser can replace it rule for rule. lib.parse drives
+# it for statements.
+#
+# Recursion is bounded by MAX_PARSE_DEPTH: a hostile source is a SyntaxError,
+# never a stack overflow.
+
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.ast { Ast, AstError, BinaryOp, BoolOp, CompareOp, Conversion, ExprCtx, Literal,
+                 MAX_NEST_DEPTH, Node, NodeId, Seq, TextId, TextSeq, UnaryOp }
+import lib.literal { Escapes, LiteralKind, NumberText, append_decoded, decode_string_into,
+                     number_text, string_prefix }
+import lib.parse_error { ParseError, syntax_fault_at }
+import lib.token { Pos, Token, TokenKind }
+import lib.tokenize { Tokenizer }
+
+# The deepest a source may nest (DESIGN.md §2.3): suites, brackets, and the
+# operands of lambda, `if`-`else`, `not`, unary operators and `**`. Deeper
+# input is a SyntaxError naming this limit.
+pub const MAX_PARSE_DEPTH: i64 = MAX_NEST_DEPTH
+
+
+const FSTRING_BARE_LAMBDA: StrView = "f-string: a lambda in a field needs parentheses"
+const FSTRING_BAD_CONVERSION: StrView = "f-string: the conversion must be 's', 'r' or 'a'"
+
+const POSITIONAL_AFTER_KEYWORD: StrView = "positional argument follows keyword argument"
+const POSITIONAL_AFTER_KWARGS: StrView = "positional argument follows keyword argument unpacking"
+const UNPACK_AFTER_KWARGS: StrView = "iterable unpacking follows keyword argument unpacking"
+
+const UTF8_CONTINUATION_MASK: u8 = 0xC0
+const UTF8_CONTINUATION: u8 = 0x80
+
+# The byte index in `src` of a 1-based line and 0-based code-point column.
+fn byte_offset(src: StrView, at: Pos) -> i64
+    var i: i64 = 0
+    var line: i64 = 1
+    while line < at.line and i < src.len
+        if src.get(i) == '\n'
+            line += 1
+        i += 1
+    var col: i64 = 0
+    while col < at.col and i < src.len
+        i += 1
+        while i < src.len and (src.get(i) & UTF8_CONTINUATION_MASK) == UTF8_CONTINUATION
+            i += 1
+        col += 1
+    i
+
+# Whose parameter list is being parsed: a `def`'s, in parentheses, or a
+# lambda's, which ends at `:` and takes no annotations.
+pub enum ParamList
+    Def
+    Lambda
+
+# How far a parameter list has got: each marker may appear once, in order.
+enum ParamPhase
+    Positional                   # before `/` and `*`
+    PastSlash                    # after `/`: positional-or-keyword
+    KeywordOnly                  # after `*` or `*args`
+    Closed                       # after `**kwargs`: nothing may follow
+
+# How far a call's argument list has got: positional arguments come first.
+enum ArgPhase
+    Positional
+    Keywords                     # after a `name=value`
+    Unpacked                     # after a `**mapping`
+
+# Where one parameter sits, which decides the annotation it may carry.
+enum ParamPlace
+    Def                          # `name: expression`
+    DefVararg                    # `*args: *Ts`: the annotation may be starred
+    Lambda                       # no annotation
+
+# True for a word Python reserves everywhere (`keyword.kwlist`); the soft
+# keywords `match`, `case`, `type` and `_` are names.
+fn is_hard_keyword(word: StrView) -> bool
+    match word
+        "False" => true
+        "None" => true
+        "True" => true
+        "and" => true
+        "as" => true
+        "assert" => true
+        "async" => true
+        "await" => true
+        "break" => true
+        "class" => true
+        "continue" => true
+        "def" => true
+        "del" => true
+        "elif" => true
+        "else" => true
+        "except" => true
+        "finally" => true
+        "for" => true
+        "from" => true
+        "global" => true
+        "if" => true
+        "import" => true
+        "in" => true
+        "is" => true
+        "lambda" => true
+        "nonlocal" => true
+        "not" => true
+        "or" => true
+        "pass" => true
+        "raise" => true
+        "return" => true
+        "try" => true
+        "while" => true
+        "with" => true
+        "yield" => true
+        _ => false
+
+# One call or class argument list, split as CPython's AST splits it.
+pub struct CallArguments
+    positional: Vec<NodeId>
+    keywords: Vec<NodeId>
+
+# What a node must become when it is used as an assignment target.
+enum TargetForm
+    Name(TextId)
+    Attribute(NodeId, TextId)
+    Subscript(NodeId, NodeId)
+    Starred(NodeId)
+    ListElts(Seq)
+    TupleElts(Seq)
+    Invalid
+
+fn target_form(ast: @Ast, at: NodeId) -> TargetForm
+    match ast.get(at)
+        Some(node) =>
+            match node
+                Name { id, ctx } => TargetForm.Name(id)
+                Attribute { value, attr, ctx } => TargetForm.Attribute(value, attr)
+                Subscript { value, slice, ctx } => TargetForm.Subscript(value, slice)
+                Starred { value, ctx } => TargetForm.Starred(value)
+                List { elts, ctx } => TargetForm.ListElts(elts)
+                Tuple { elts, ctx } => TargetForm.TupleElts(elts)
+                _ => TargetForm.Invalid
+        None => TargetForm.Invalid
+
+# The expression parser's state. `owner` owns the decoded source every
+# token's text views; `tokens` lives no longer than it.
+pub struct ExprParser
+    tokens: Vec<Token>
+    owner: Tokenizer
+    at: i64
+    depth: i64
+    ast: Ast
+
+impl ExprParser
+    # The token at the cursor, or the EndMarker once it is past the end.
+    pub fn peek(self: @&ExprParser) -> Token
+        let last: i64 = self.tokens.len - 1
+        if self.at >= last
+            return *self.tokens.get_ptr(last)
+        *self.tokens.get_ptr(self.at)
+
+    # The token `ahead` positions after the cursor, clamped to the EndMarker.
+    # The token before the cursor, or the first token at the start.
+    fn previous(self: @&ExprParser) -> Token
+        if self.at == 0
+            return *self.tokens.get_ptr(0)
+        *self.tokens.get_ptr(self.at - 1)
+
+    pub fn peek_at(self: @&ExprParser, ahead: i64) -> Token
+        let last: i64 = self.tokens.len - 1
+        let at: i64 = self.at + ahead
+        if at >= last
+            return *self.tokens.get_ptr(last)
+        *self.tokens.get_ptr(at)
+
+    # Move past one token, stopping on the EndMarker.
+    pub fn advance(self: @&ExprParser)
+        if self.at < self.tokens.len - 1
+            self.at += 1
+
+    pub fn kind(self: @&ExprParser) -> TokenKind
+        self.peek().kind
+
+    pub fn text(self: @&ExprParser) -> StrView
+        self.peek().text
+
+    # True when the cursor is on `op`.
+    pub fn is_op(self: @&ExprParser, op: StrView) -> bool
+        let tok: Token = self.peek()
+        tok.kind == TokenKind.Op and tok.text.eq(op)
+
+    # True when the token `ahead` after the cursor is `op`.
+    pub fn is_op_at(self: @&ExprParser, ahead: i64, op: StrView) -> bool
+        let tok: Token = self.peek_at(ahead)
+        tok.kind == TokenKind.Op and tok.text.eq(op)
+
+    # True when the cursor is on the identifier `word`.
+    pub fn is_name(self: @&ExprParser, word: StrView) -> bool
+        let tok: Token = self.peek()
+        tok.kind == TokenKind.Name and tok.text.eq(word)
+
+    pub fn eat_op(self: @&ExprParser, op: StrView) -> bool
+        if self.is_op(op)
+            self.advance()
+            return true
+        false
+
+    pub fn expect_op(self: @&ExprParser, op: StrView) -> Result<(), ParseError>
+        if self.eat_op(op)
+            return Ok(())
+        Err(self.unexpected(op))
+
+    # The identifier at the cursor, consumed; `what` names it in the error
+    # when the cursor holds anything else, a hard keyword included.
+    pub fn identifier(self: @&ExprParser, what: StrView) -> Result<StrView, ParseError>
+        let tok: Token = self.peek()
+        if tok.kind != TokenKind.Name or is_hard_keyword(tok.text)
+            return Err(self.unexpected(what))
+        self.advance()
+        Ok(tok.text)
+
+    # `identifier`, interned.
+    pub fn name_id(self: @&ExprParser, what: StrView) -> Result<TextId, ParseError>
+        let text: StrView = self.identifier(what)?
+        Ok(self.intern(text))
+
+    pub fn eat_name(self: @&ExprParser, word: StrView) -> bool
+        if self.is_name(word)
+            self.advance()
+            return true
+        false
+
+    pub fn expect_name(self: @&ExprParser, word: StrView) -> Result<(), ParseError>
+        if self.is_name(word)
+            self.advance()
+            return Ok(())
+        Err(self.unexpected(word))
+
+    # A failure at the cursor naming what was expected there.
+    pub fn unexpected(self: @&ExprParser, expected: StrView) -> ParseError
+        let tok: Token = self.peek()
+        var message: String = string_new()
+        format_into(@&message, "expected {expected}, found {tok.kind.name()} `{tok.text}`")
+        syntax_fault_at(tok.start, message)
+
+    # A failure with `message` at the cursor.
+    pub fn fault(self: @&ExprParser, message: StrView) -> ParseError
+        self.fault_at(self.peek().start, message)
+
+    # A failure with `message` at `at`.
+    pub fn fault_at(self: @&ExprParser, at: Pos, message: StrView) -> ParseError
+        syntax_fault_at(at, string_from(message))
+
+    fn too_deep(self: @&ExprParser) -> ParseError
+        self.too_deep_at(self.peek().start)
+
+    pub fn too_deep_at(self: @&ExprParser, at: Pos) -> ParseError
+        var message: String = string_new()
+        format_into(@&message, "nesting exceeds {MAX_PARSE_DEPTH} levels")
+        syntax_fault_at(at, message)
+
+    # A node in the tree.
+    pub fn add(self: @&ExprParser, node: Node) -> NodeId
+        self.ast.add(node)
+
+    # Interned text, viewed from the tree.
+    pub fn intern(self: @&ExprParser, text: StrView) -> TextId
+        self.ast.intern(text)
+
+    fn seq_of(self: @&ExprParser, items: [NodeId]) -> Seq
+        self.ast.seq(items)
+
+    pub fn seq_one(self: @&ExprParser, id: NodeId) -> Seq
+        let items: [1]NodeId = [id]
+        self.ast.seq(@items)
+
+    pub fn seq_empty(self: @&ExprParser) -> Seq
+        var items: Vec<NodeId> = vec_new<NodeId>()
+        self.ast.seq(@items)
+
+    pub fn text_seq_one(self: @&ExprParser, id: TextId) -> TextSeq
+        let items: [1]TextId = [id]
+        self.ast.text_seq(@items)
+
+    pub fn text_seq_empty(self: @&ExprParser) -> TextSeq
+        var items: Vec<TextId> = vec_new<TextId>()
+        self.ast.text_seq(@items)
+
+    fn text_seq_of(self: @&ExprParser, items: [TextId]) -> TextSeq
+        self.ast.text_seq(items)
+
+    # True at the token that ends a simple statement.
+    pub fn at_statement_end(self: @&ExprParser) -> bool
+        let k: TokenKind = self.kind()
+        k == TokenKind.Newline or k == TokenKind.Dedent or k == TokenKind.EndMarker or
+            self.is_op(";")
+
+    # True at a token that can start an expression.
+    fn starts_expression(self: @&ExprParser) -> bool
+        let tok: Token = self.peek()
+        match tok.kind
+            Name => true
+            Number => true
+            StringLit => true
+            FStringStart => true
+            TStringStart => true
+            Op =>
+                tok.text.eq("(") or tok.text.eq("[") or tok.text.eq("{") or
+                    tok.text.eq("...") or tok.text.eq("*") or tok.text.eq("+") or
+                    tok.text.eq("-") or tok.text.eq("~")
+            _ => false
+
+
+    # One parameter's name and, inside a `def`'s parentheses, its annotation.
+    # `*args: *Ts` is the one place an annotation may be starred.
+    fn parse_param(self: @&ExprParser, place: ParamPlace) -> Result<NodeId, ParseError>
+        let name: TextId = self.name_id("a parameter name")?
+        var annotation: Seq = self.seq_empty()
+        if place != ParamPlace.Lambda and self.eat_op(":")
+            if place == ParamPlace.DefVararg
+                annotation = self.seq_one(self.parse_star_expression()?)
+            else
+                annotation = self.seq_one(self.parse_expression()?)
+        Ok(self.add(Node.Arg { name: name, annotation: annotation }))
+
+    # A parameter list ending at `)` (or `:` for a lambda, whose parameters
+    # take no annotations).
+    pub fn parse_parameters(self: @&ExprParser, list: ParamList) -> Result<NodeId, ParseError>
+        var posonly: Vec<NodeId> = vec_new<NodeId>()
+        var plain: Vec<NodeId> = vec_new<NodeId>()
+        var kwonly: Vec<NodeId> = vec_new<NodeId>()
+        var defaults: Vec<NodeId> = vec_new<NodeId>()
+        var kw_defaults: Vec<NodeId> = vec_new<NodeId>()
+        var vararg: Seq = self.seq_empty()
+        var kwarg: Seq = self.seq_empty()
+        var phase: ParamPhase = ParamPhase.Positional
+        var seen_default: bool = false
+        let stop: StrView = match list
+            Def => ")"
+            Lambda => ":"
+        let place: ParamPlace = match list
+            Def => ParamPlace.Def
+            Lambda => ParamPlace.Lambda
+        let vararg_place: ParamPlace = match list
+            Def => ParamPlace.DefVararg
+            Lambda => ParamPlace.Lambda
+        loop
+            if self.is_op(stop)
+                break
+            if phase == ParamPhase.Closed
+                return Err(self.fault("parameters cannot follow var-keyword parameter"))
+            if self.is_op("**")
+                self.advance()
+                kwarg = self.seq_one(self.parse_param(place)?)
+                phase = ParamPhase.Closed
+            else if self.is_op("*")
+                if phase == ParamPhase.KeywordOnly
+                    return Err(self.fault("* may appear only once"))
+                self.advance()
+                phase = ParamPhase.KeywordOnly
+                if self.kind() == TokenKind.Name
+                    vararg = self.seq_one(self.parse_param(vararg_place)?)
+            else if self.is_op("/")
+                match phase
+                    Positional =>
+                        if plain.len == 0
+                            return Err(self.fault("at least one parameter must precede /"))
+                    PastSlash => return Err(self.fault("/ may appear only once"))
+                    KeywordOnly => return Err(self.fault("/ must be ahead of *"))
+                    Closed => pass
+                self.advance()
+                phase = ParamPhase.PastSlash
+                for item in @plain
+                    posonly.push(item)
+                plain.clear()
+            else
+                let in_kwonly: bool = phase == ParamPhase.KeywordOnly
+                let arg: NodeId = self.parse_param(place)?
+                var has_default: bool = false
+                if self.is_op("=")
+                    self.advance()
+                    let default: NodeId = self.parse_expression()?
+                    if in_kwonly
+                        kw_defaults.push(self.add(Node.Default { value: self.seq_one(default) }))
+                    else
+                        defaults.push(default)
+                    has_default = true
+                if in_kwonly
+                    kwonly.push(arg)
+                    if not has_default
+                        kw_defaults.push(self.add(Node.Default { value: self.seq_empty() }))
+                else
+                    plain.push(arg)
+                    if has_default
+                        seen_default = true
+                    else if seen_default
+                        return Err(self.fault("a non-default argument follows a default argument"))
+            if not self.is_op(",")
+                break
+            self.advance()
+        if phase == ParamPhase.KeywordOnly and kwonly.len == 0 and self.seq_is_empty(vararg)
+            return Err(self.fault("a bare `*` needs a keyword-only argument"))
+        Ok(self.add(Node.Arguments {
+            posonlyargs: self.ast.seq(@posonly),
+            args: self.ast.seq(@plain),
+            vararg: vararg,
+            kwonlyargs: self.ast.seq(@kwonly),
+            kw_defaults: self.ast.seq(@kw_defaults),
+            kwarg: kwarg,
+            defaults: self.ast.seq(@defaults)
+        }))
+
+    fn seq_is_empty(self: @&ExprParser, seq: Seq) -> bool
+        match self.ast.seq_items(seq)
+            Some(items) => items.len == 0
+            None => true
+
+    # Become an assignment target in `want` context, rebuilding the node so
+    # the arena's handles keep their one-way shape.
+    # `at` rebuilt with context `want`, or a SyntaxError at `start`, where the
+    # target expression began (the tree keeps no positions of its own).
+    pub fn as_target(self: @&ExprParser, at: NodeId, want: ExprCtx,
+                     start: Pos) -> Result<NodeId, ParseError>
+        match target_form(@self.ast, at)
+            TargetForm.Name(id) =>
+                Ok(self.add(Node.Name { id: id, ctx: want }))
+            TargetForm.Attribute(value, attr) =>
+                Ok(self.add(Node.Attribute { value: value, attr: attr, ctx: want }))
+            TargetForm.Subscript(value, slice) =>
+                Ok(self.add(Node.Subscript { value: value, slice: slice, ctx: want }))
+            TargetForm.Starred(value) =>
+                let inner: NodeId = self.as_target(value, want, start)?
+                Ok(self.add(Node.Starred { value: inner, ctx: want }))
+            TargetForm.ListElts(elts) =>
+                let rebuilt: Seq = self.targets_at(elts, want, start)?
+                Ok(self.add(Node.List { elts: rebuilt, ctx: want }))
+            TargetForm.TupleElts(elts) =>
+                let rebuilt: Seq = self.targets_at(elts, want, start)?
+                Ok(self.add(Node.Tuple { elts: rebuilt, ctx: want }))
+            TargetForm.Invalid =>
+                if want == ExprCtx.Del
+                    return Err(self.fault_at(start, "cannot delete this expression"))
+                Err(self.fault_at(start, "cannot assign to this expression"))
+
+    fn targets_at(self: @&ExprParser, seq: Seq, want: ExprCtx,
+                  start: Pos) -> Result<Seq, ParseError>
+        match self.ast.seq_items(seq)
+            Some(items) =>
+                var out: Vec<NodeId> = vec_with_cap<NodeId>(items.len)
+                for i in 0..items.len
+                    out.push(self.as_target(items[i], want, start)?)
+                Ok(self.ast.seq(@out))
+            None => Err(ParseError.Tree(AstError.Malformed))
+
+    # True when `at` is a bare name, the one target `simple=1` describes.
+    pub fn is_name_form(self: @&ExprParser, at: NodeId) -> bool
+        match target_form(@self.ast, at)
+            TargetForm.Name(_) => true
+            _ => false
+
+    pub fn is_simple_target(self: @&ExprParser, at: NodeId) -> bool
+        match target_form(@self.ast, at)
+            TargetForm.Name(_) => true
+            TargetForm.Attribute(_, _) => true
+            TargetForm.Subscript(_, _) => true
+            _ => false
+
+    # ---- expressions -----------------------------------------------------
+
+    # One level deeper into the source's nesting, refused past the cap. A
+    # failed parse abandons the parser, so only success paths `leave`.
+    pub fn enter(self: @&ExprParser) -> Result<(), ParseError>
+        if self.depth >= MAX_PARSE_DEPTH
+            return Err(self.too_deep())
+        self.depth += 1
+        Ok(())
+
+    pub fn leave(self: @&ExprParser)
+        self.depth -= 1
+
+    pub fn parse_expression(self: @&ExprParser) -> Result<NodeId, ParseError>
+        self.enter()?
+        let expression: NodeId = self.parse_namedexpr()?
+        self.leave()
+        Ok(expression)
+
+    fn parse_namedexpr(self: @&ExprParser) -> Result<NodeId, ParseError>
+        if self.is_name("yield")
+            return self.parse_yield()
+        if self.is_name("await")
+            return Err(self.fault("await expressions are not part of YM1"))
+        let first_start: Pos = self.peek().start
+        let first: NodeId = self.parse_ternary()?
+        if not self.is_op(":=")
+            return Ok(first)
+        if not self.is_name_form(first)
+            return Err(self.fault_at(first_start, "an assignment expression assigns only a name"))
+        self.advance()
+        let value: NodeId = self.parse_expression()?
+        let target: NodeId = self.as_target(first, ExprCtx.Store, first_start)?
+        Ok(self.add(Node.NamedExpr { target: target, value: value }))
+
+    fn parse_ternary(self: @&ExprParser) -> Result<NodeId, ParseError>
+        if self.is_name("lambda")
+            return self.parse_lambda()
+        let body: NodeId = self.parse_or()?
+        if not self.is_name("if")
+            return Ok(body)
+        self.advance()
+        let test: NodeId = self.parse_or()?
+        self.expect_name("else")?
+        self.enter()?
+        let orelse: NodeId = self.parse_ternary()?
+        self.leave()
+        Ok(self.add(Node.IfExp { test: test, body: body, orelse: orelse }))
+
+    fn parse_lambda(self: @&ExprParser) -> Result<NodeId, ParseError>
+        self.expect_name("lambda")?
+        let args: NodeId = self.parse_parameters(ParamList.Lambda)?
+        self.expect_op(":")?
+        self.enter()?
+        let body: NodeId = self.parse_ternary()?
+        self.leave()
+        Ok(self.add(Node.Lambda { args: args, body: body }))
+
+    fn parse_or(self: @&ExprParser) -> Result<NodeId, ParseError>
+        var values: Vec<NodeId> = vec_new<NodeId>()
+        values.push(self.parse_and()?)
+        while self.is_name("or")
+            self.advance()
+            values.push(self.parse_and()?)
+        if values.len == 1
+            return Ok(values.pop())
+        Ok(self.add(Node.Bool { op: BoolOp.Or, values: self.ast.seq(@values) }))
+
+    fn parse_and(self: @&ExprParser) -> Result<NodeId, ParseError>
+        var values: Vec<NodeId> = vec_new<NodeId>()
+        values.push(self.parse_not()?)
+        while self.is_name("and")
+            self.advance()
+            values.push(self.parse_not()?)
+        if values.len == 1
+            return Ok(values.pop())
+        Ok(self.add(Node.Bool { op: BoolOp.And, values: self.ast.seq(@values) }))
+
+    fn parse_not(self: @&ExprParser) -> Result<NodeId, ParseError>
+        if self.is_name("not")
+            self.advance()
+            self.enter()?
+            let operand: NodeId = self.parse_not()?
+            self.leave()
+            return Ok(self.add(Node.Unary { op: UnaryOp.Not, operand: operand }))
+        self.parse_comparison()
+
+    # The comparison operator at the cursor, consuming it, or None.
+    fn take_compare_op(self: @&ExprParser) -> Option<CompareOp>
+        if self.is_op("<")
+            self.advance()
+            return Some(CompareOp.Lt)
+        if self.is_op(">")
+            self.advance()
+            return Some(CompareOp.Gt)
+        if self.is_op("<=")
+            self.advance()
+            return Some(CompareOp.LtE)
+        if self.is_op(">=")
+            self.advance()
+            return Some(CompareOp.GtE)
+        if self.is_op("==")
+            self.advance()
+            return Some(CompareOp.Eq)
+        if self.is_op("!=")
+            self.advance()
+            return Some(CompareOp.NotEq)
+        if self.is_name("in")
+            self.advance()
+            return Some(CompareOp.In)
+        if self.is_name("is")
+            self.advance()
+            if self.is_name("not")
+                self.advance()
+                return Some(CompareOp.IsNot)
+            return Some(CompareOp.Is)
+        if self.is_name("not") and self.peek_at(1).kind == TokenKind.Name and
+                self.peek_at(1).text.eq("in")
+            self.advance()
+            self.advance()
+            return Some(CompareOp.NotIn)
+        None
+
+    fn parse_comparison(self: @&ExprParser) -> Result<NodeId, ParseError>
+        let left: NodeId = self.parse_bit_or()?
+        var ops: Vec<CompareOp> = vec_new<CompareOp>()
+        var comparators: Vec<NodeId> = vec_new<NodeId>()
+        loop
+            let next: Option<CompareOp> = self.take_compare_op()
+            match next
+                Some(op) =>
+                    ops.push(op)
+                    comparators.push(self.parse_bit_or()?)
+                None => break
+        if ops.len == 0
+            return Ok(left)
+        Ok(self.add(Node.Compare {
+            left: left,
+            ops: self.ast.op_seq(@ops),
+            comparators: self.ast.seq(@comparators)
+        }))
+
+    pub fn parse_bit_or(self: @&ExprParser) -> Result<NodeId, ParseError>
+        var left: NodeId = self.parse_bit_xor()?
+        while self.is_op("|")
+            self.advance()
+            let right: NodeId = self.parse_bit_xor()?
+            left = self.add(Node.Binary { op: BinaryOp.BitOr, left: left, right: right })
+        Ok(left)
+
+    fn parse_bit_xor(self: @&ExprParser) -> Result<NodeId, ParseError>
+        var left: NodeId = self.parse_bit_and()?
+        while self.is_op("^")
+            self.advance()
+            let right: NodeId = self.parse_bit_and()?
+            left = self.add(Node.Binary { op: BinaryOp.BitXor, left: left, right: right })
+        Ok(left)
+
+    fn parse_bit_and(self: @&ExprParser) -> Result<NodeId, ParseError>
+        var left: NodeId = self.parse_shift()?
+        while self.is_op("&")
+            self.advance()
+            let right: NodeId = self.parse_shift()?
+            left = self.add(Node.Binary { op: BinaryOp.BitAnd, left: left, right: right })
+        Ok(left)
+
+    fn parse_shift(self: @&ExprParser) -> Result<NodeId, ParseError>
+        var left: NodeId = self.parse_arith()?
+        loop
+            if self.is_op("<<")
+                self.advance()
+                let right: NodeId = self.parse_arith()?
+                left = self.add(Node.Binary { op: BinaryOp.LShift, left: left, right: right })
+                continue
+            if self.is_op(">>")
+                self.advance()
+                let right: NodeId = self.parse_arith()?
+                left = self.add(Node.Binary { op: BinaryOp.RShift, left: left, right: right })
+                continue
+            break
+        Ok(left)
+
+    fn parse_arith(self: @&ExprParser) -> Result<NodeId, ParseError>
+        var left: NodeId = self.parse_term()?
+        loop
+            if self.is_op("+")
+                self.advance()
+                let right: NodeId = self.parse_term()?
+                left = self.add(Node.Binary { op: BinaryOp.Add, left: left, right: right })
+                continue
+            if self.is_op("-")
+                self.advance()
+                let right: NodeId = self.parse_term()?
+                left = self.add(Node.Binary { op: BinaryOp.Sub, left: left, right: right })
+                continue
+            break
+        Ok(left)
+
+    fn parse_term(self: @&ExprParser) -> Result<NodeId, ParseError>
+        var left: NodeId = self.parse_factor()?
+        loop
+            var op: Option<BinaryOp> = None
+            if self.is_op("*")
+                op = Some(BinaryOp.Mult)
+            else if self.is_op("@")
+                op = Some(BinaryOp.MatMult)
+            else if self.is_op("/")
+                op = Some(BinaryOp.Div)
+            else if self.is_op("//")
+                op = Some(BinaryOp.FloorDiv)
+            else if self.is_op("%")
+                op = Some(BinaryOp.Mod)
+            match op
+                Some(chosen) =>
+                    self.advance()
+                    let right: NodeId = self.parse_factor()?
+                    left = self.add(Node.Binary { op: chosen, left: left, right: right })
+                None => break
+        Ok(left)
+
+    fn parse_factor(self: @&ExprParser) -> Result<NodeId, ParseError>
+        if self.is_op("+")
+            self.advance()
+            self.enter()?
+            let operand: NodeId = self.parse_factor()?
+            self.leave()
+            return Ok(self.add(Node.Unary { op: UnaryOp.UAdd, operand: operand }))
+        if self.is_op("-")
+            self.advance()
+            self.enter()?
+            let operand: NodeId = self.parse_factor()?
+            self.leave()
+            return Ok(self.add(Node.Unary { op: UnaryOp.USub, operand: operand }))
+        if self.is_op("~")
+            self.advance()
+            self.enter()?
+            let operand: NodeId = self.parse_factor()?
+            self.leave()
+            return Ok(self.add(Node.Unary { op: UnaryOp.Invert, operand: operand }))
+        self.parse_power()
+
+    fn parse_power(self: @&ExprParser) -> Result<NodeId, ParseError>
+        let base: NodeId = self.parse_primary()?
+        if not self.is_op("**")
+            return Ok(base)
+        self.advance()
+        self.enter()?
+        let exponent: NodeId = self.parse_factor()?
+        self.leave()
+        Ok(self.add(Node.Binary { op: BinaryOp.Pow, left: base, right: exponent }))
+
+    pub fn parse_primary(self: @&ExprParser) -> Result<NodeId, ParseError>
+        var node: NodeId = self.parse_atom()?
+        loop
+            if self.is_op("(")
+                node = self.parse_call(node)?
+            else if self.is_op("[")
+                node = self.parse_subscript(node)?
+            else if self.is_op(".")
+                self.advance()
+                let attr: TextId = self.name_id("an attribute name")?
+                node = self.add(Node.Attribute { value: node, attr: attr, ctx: ExprCtx.Load })
+            else
+                break
+        Ok(node)
+
+    # ---- atoms and trailers ---------------------------------------------
+
+    fn parse_atom(self: @&ExprParser) -> Result<NodeId, ParseError>
+        let tok: Token = self.peek()
+        match tok.kind
+            Number =>
+                self.advance()
+                match self.number_literal(tok.text)
+                    Some(lit) => Ok(self.add(Node.Constant(lit)))
+                    None => Err(self.fault("invalid numeric literal"))
+            StringLit =>
+                self.parse_strings()
+            FStringStart =>
+                self.parse_strings()
+            TStringStart =>
+                Err(self.fault("t-strings are not part of YM1"))
+            Name =>
+                if tok.text.eq("True")
+                    self.advance()
+                    Ok(self.add(Node.Constant(Literal.Bool(true))))
+                else if tok.text.eq("False")
+                    self.advance()
+                    Ok(self.add(Node.Constant(Literal.Bool(false))))
+                else if tok.text.eq("None")
+                    self.advance()
+                    Ok(self.add(Node.Constant(Literal.NoneLit)))
+                else if is_hard_keyword(tok.text)
+                    Err(self.unexpected("an expression"))
+                else
+                    self.advance()
+                    let id: TextId = self.intern(tok.text)
+                    Ok(self.add(Node.Name { id: id, ctx: ExprCtx.Load }))
+            Op =>
+                if tok.text.eq("...")
+                    self.advance()
+                    Ok(self.add(Node.Constant(Literal.Ellipsis)))
+                else if tok.text.eq("(")
+                    self.parse_paren()
+                else if tok.text.eq("[")
+                    self.parse_list_display()
+                else if tok.text.eq("{")
+                    self.parse_brace()
+                else
+                    Err(self.unexpected("an expression"))
+            _ =>
+                Err(self.unexpected("an expression"))
+
+    # Adjacent string tokens are one value, as Python concatenates them.
+    # A run of adjacent string literals, concatenated. Plain pieces make a
+    # Constant; any f-string makes the whole run one JoinedStr, its literal
+    # text merged across the pieces as CPython merges it.
+    fn parse_strings(self: @&ExprParser) -> Result<NodeId, ParseError>
+        var parts: Vec<NodeId> = vec_new<NodeId>()
+        var literal: String = string_new()
+        var run_kind: Option<LiteralKind> = None
+        var has_fstring: bool = false
+        loop
+            let tok: Token = self.peek()
+            var piece_kind: LiteralKind = LiteralKind.Text
+            if tok.kind == TokenKind.StringLit
+                piece_kind = match decode_string_into(@&literal, tok.text)
+                    Ok(kind) => kind
+                    Err(e) => return Err(self.fault(e.describe().as_view()))
+            else if tok.kind != TokenKind.FStringStart
+                break
+            match run_kind
+                Some(kind) =>
+                    if kind != piece_kind
+                        return Err(self.fault("cannot mix bytes and nonbytes literals"))
+                None => run_kind = Some(piece_kind)
+            if tok.kind == TokenKind.FStringStart
+                has_fstring = true
+                self.parse_fstring_into(tok.text, @&parts, @&literal)?
+            else
+                self.advance()
+        if has_fstring
+            self.flush_fstring(@&parts, @&literal)?
+            return Ok(self.add(Node.JoinedStr { values: self.ast.seq(@parts) }))
+        let id: TextId = self.intern(literal.as_view())
+        if run_kind.unwrap_or(LiteralKind.Text) == LiteralKind.Bytes
+            return Ok(self.add(Node.Constant(Literal.Bytes(id))))
+        Ok(self.add(Node.Constant(Literal.Str(id))))
+
+    fn parse_paren(self: @&ExprParser) -> Result<NodeId, ParseError>
+        self.expect_op("(")?
+        if self.is_op(")")
+            self.advance()
+            return Ok(self.add(Node.Tuple {
+                elts: self.seq_empty(), ctx: ExprCtx.Load
+            }))
+        let first: NodeId = self.parse_star_expression()?
+        if self.is_comprehension_start()
+            let gens: Vec<NodeId> = self.parse_generators()?
+            self.expect_op(")")?
+            return Ok(self.add(Node.GeneratorExp {
+                elt: first, generators: self.ast.seq(@gens)
+            }))
+        if not self.is_op(",")
+            self.expect_op(")")?
+            return Ok(first)
+        var elts: Vec<NodeId> = vec_new<NodeId>()
+        elts.push(first)
+        loop
+            if not self.is_op(",")
+                break
+            self.advance()
+            if self.is_op(")")
+                break
+            elts.push(self.parse_star_expression()?)
+        self.expect_op(")")?
+        Ok(self.add(Node.Tuple { elts: self.ast.seq(@elts), ctx: ExprCtx.Load }))
+
+    fn parse_list_display(self: @&ExprParser) -> Result<NodeId, ParseError>
+        self.expect_op("[")?
+        if self.is_op("]")
+            self.advance()
+            return Ok(self.add(Node.List {
+                elts: self.seq_empty(), ctx: ExprCtx.Load
+            }))
+        let first: NodeId = self.parse_star_expression()?
+        if self.is_comprehension_start()
+            let gens: Vec<NodeId> = self.parse_generators()?
+            self.expect_op("]")?
+            return Ok(self.add(Node.ListComp {
+                elt: first, generators: self.ast.seq(@gens)
+            }))
+        var elts: Vec<NodeId> = vec_new<NodeId>()
+        elts.push(first)
+        loop
+            if not self.is_op(",")
+                break
+            self.advance()
+            if self.is_op("]")
+                break
+            elts.push(self.parse_star_expression()?)
+        self.expect_op("]")?
+        Ok(self.add(Node.List { elts: self.ast.seq(@elts), ctx: ExprCtx.Load }))
+
+    fn parse_brace(self: @&ExprParser) -> Result<NodeId, ParseError>
+        self.expect_op("{")?
+        if self.is_op("}")
+            self.advance()
+            return Ok(self.add(Node.Dict { items: self.seq_empty() }))
+        if self.is_op("**")
+            var unpacked: Vec<NodeId> = vec_new<NodeId>()
+            unpacked.push(self.parse_dict_entry()?)
+            return self.parse_dict_entries(@&unpacked)
+        let first: NodeId = self.parse_star_expression()?
+        if self.is_op(":")
+            self.advance()
+            let value: NodeId = self.parse_expression()?
+            if self.is_comprehension_start()
+                let gens: Vec<NodeId> = self.parse_generators()?
+                self.expect_op("}")?
+                return Ok(self.add(Node.DictComp {
+                    key: first, value: value, generators: self.ast.seq(@gens)
+                }))
+            var items: Vec<NodeId> = vec_new<NodeId>()
+            items.push(self.add(Node.DictEntry {
+                key: self.seq_one(first), value: value
+            }))
+            return self.parse_dict_entries(@&items)
+        if self.is_comprehension_start()
+            let gens: Vec<NodeId> = self.parse_generators()?
+            self.expect_op("}")?
+            return Ok(self.add(Node.SetComp {
+                elt: first, generators: self.ast.seq(@gens)
+            }))
+        var elts: Vec<NodeId> = vec_new<NodeId>()
+        elts.push(first)
+        loop
+            if not self.is_op(",")
+                break
+            self.advance()
+            if self.is_op("}")
+                break
+            elts.push(self.parse_star_expression()?)
+        self.expect_op("}")?
+        Ok(self.add(Node.Set { elts: self.ast.seq(@elts) }))
+
+    # One dict display entry: `**mapping` (an empty key range) or `key: value`.
+    fn parse_dict_entry(self: @&ExprParser) -> Result<NodeId, ParseError>
+        if self.eat_op("**")
+            let mapping: NodeId = self.parse_bit_or()?
+            return Ok(self.add(Node.DictEntry { key: self.seq_empty(), value: mapping }))
+        let key: NodeId = self.parse_expression()?
+        self.expect_op(":")?
+        let value: NodeId = self.parse_expression()?
+        Ok(self.add(Node.DictEntry { key: self.seq_one(key), value: value }))
+
+    # The entries after the first, through the closing brace.
+    fn parse_dict_entries(self: @&ExprParser, items: @&Vec<NodeId>) -> Result<NodeId, ParseError>
+        loop
+            if not self.is_op(",")
+                break
+            self.advance()
+            if self.is_op("}")
+                break
+            items.push(self.parse_dict_entry()?)
+        self.expect_op("}")?
+        Ok(self.add(Node.Dict { items: self.ast.seq(items) }))
+
+    fn parse_call(self: @&ExprParser, func: NodeId) -> Result<NodeId, ParseError>
+        self.expect_op("(")?
+        let args: CallArguments = self.parse_arguments(true)?
+        self.expect_op(")")?
+        Ok(self.add(Node.Call {
+            func: func,
+            args: self.ast.seq(@args.positional),
+            keywords: self.ast.seq(@args.keywords)
+        }))
+
+    pub fn parse_arguments(self: @&ExprParser,
+                           allow_genexp: bool) -> Result<CallArguments, ParseError>
+        var positional: Vec<NodeId> = vec_new<NodeId>()
+        var keywords: Vec<NodeId> = vec_new<NodeId>()
+        if self.is_op(")")
+            return Ok(CallArguments { positional: positional, keywords: keywords })
+        var phase: ArgPhase = ArgPhase.Positional
+        loop
+            if self.is_op("*")
+                if phase == ArgPhase.Unpacked
+                    let comma: Pos = self.previous().start
+                    return Err(self.fault_at(comma, UNPACK_AFTER_KWARGS))
+                self.advance()
+                let value: NodeId = self.parse_expression()?
+                positional.push(self.add(Node.Starred { value: value, ctx: ExprCtx.Load }))
+            else if self.is_op("**")
+                self.advance()
+                phase = ArgPhase.Unpacked
+                let value: NodeId = self.parse_expression()?
+                keywords.push(self.add(Node.Keyword {
+                    arg: self.text_seq_empty(), value: value
+                }))
+            else if self.keyword_start()
+                let name: TextId = self.intern(self.text())
+                self.advance()
+                self.advance()
+                if phase == ArgPhase.Positional
+                    phase = ArgPhase.Keywords
+                let value: NodeId = self.parse_expression()?
+                keywords.push(self.add(Node.Keyword {
+                    arg: self.text_seq_one(name), value: value
+                }))
+            else
+                let value: NodeId = self.parse_expression()?
+                # CPython points just past the misplaced argument.
+                let end: Pos = self.previous().end
+                match phase
+                    Positional => pass
+                    Keywords => return Err(self.fault_at(end, POSITIONAL_AFTER_KEYWORD))
+                    Unpacked => return Err(self.fault_at(end, POSITIONAL_AFTER_KWARGS))
+                if allow_genexp and positional.len == 0 and keywords.len == 0 and
+                        self.is_comprehension_start()
+                    let gens: Vec<NodeId> = self.parse_generators()?
+                    positional.push(self.add(Node.GeneratorExp {
+                        elt: value, generators: self.ast.seq(@gens)
+                    }))
+                    return Ok(CallArguments { positional: positional, keywords: keywords })
+                positional.push(value)
+            if not self.is_op(",")
+                break
+            self.advance()
+            if self.is_op(")")
+                break
+        Ok(CallArguments { positional: positional, keywords: keywords })
+
+    fn keyword_start(self: @&ExprParser) -> bool
+        self.kind() == TokenKind.Name and not is_hard_keyword(self.text()) and self.is_op_at(1, "=")
+
+    fn parse_subscript(self: @&ExprParser, value: NodeId) -> Result<NodeId, ParseError>
+        self.expect_op("[")?
+        if self.is_op("]")
+            return Err(self.fault("an empty subscript"))
+        # `a[*b]` is a one-element tuple, like `a[*b,]`.
+        let starred: bool = self.is_op("*")
+        let item: NodeId = self.parse_subscript_item()?
+        if self.is_op(",") or starred
+            var items: Vec<NodeId> = vec_new<NodeId>()
+            items.push(item)
+            loop
+                if not self.is_op(",")
+                    break
+                self.advance()
+                if self.is_op("]")
+                    break
+                items.push(self.parse_subscript_item()?)
+            self.expect_op("]")?
+            let tuple: NodeId = self.add(Node.Tuple {
+                elts: self.ast.seq(@items), ctx: ExprCtx.Load
+            })
+            return Ok(self.add(Node.Subscript {
+                value: value, slice: tuple, ctx: ExprCtx.Load
+            }))
+        self.expect_op("]")?
+        Ok(self.add(Node.Subscript {
+            value: value, slice: item, ctx: ExprCtx.Load
+        }))
+
+    fn parse_subscript_item(self: @&ExprParser) -> Result<NodeId, ParseError>
+        if self.eat_op("*")
+            let value: NodeId = self.parse_bit_or()?
+            return Ok(self.add(Node.Starred { value: value, ctx: ExprCtx.Load }))
+        var lower: Seq = self.seq_empty()
+        if not self.is_op(":")
+            let item: NodeId = self.parse_expression()?
+            if not self.is_op(":")
+                return Ok(item)
+            lower = self.seq_one(item)
+        self.expect_op(":")?
+        var upper: Seq = self.seq_empty()
+        if not self.at_slice_boundary()
+            upper = self.seq_one(self.parse_expression()?)
+        var step: Seq = self.seq_empty()
+        if self.is_op(":")
+            self.advance()
+            if not self.at_slice_boundary()
+                step = self.seq_one(self.parse_expression()?)
+        Ok(self.add(Node.Slice { lower: lower, upper: upper, step: step }))
+
+    fn at_slice_boundary(self: @&ExprParser) -> bool
+        self.is_op("]") or self.is_op(",") or self.is_op(":")
+
+    # ---- comprehension and target clauses -------------------------------
+
+    fn is_comprehension_start(self: @&ExprParser) -> bool
+        if self.is_name("for")
+            return true
+        self.is_name("async") and self.peek_at(1).kind == TokenKind.Name and
+            self.peek_at(1).text.eq("for")
+
+    fn parse_generators(self: @&ExprParser) -> Result<Vec<NodeId>, ParseError>
+        var gens: Vec<NodeId> = vec_new<NodeId>()
+        loop
+            var is_async: bool = false
+            if self.is_name("async") and self.peek_at(1).kind == TokenKind.Name and
+                    self.peek_at(1).text.eq("for")
+                self.advance()
+                is_async = true
+            if not self.is_name("for")
+                break
+            self.advance()
+            let target_start: Pos = self.peek().start
+            let target_list: NodeId = self.parse_target_list()?
+            let target: NodeId = self.as_target(target_list, ExprCtx.Store, target_start)?
+            self.expect_name("in")?
+            let iter: NodeId = self.parse_or()?
+            var ifs: Vec<NodeId> = vec_new<NodeId>()
+            while self.is_name("if")
+                self.advance()
+                ifs.push(self.parse_or()?)
+            gens.push(self.add(Node.Generator {
+                target: target, iter: iter, ifs: self.ast.seq(@ifs), is_async: is_async
+            }))
+        if gens.len == 0
+            return Err(self.fault("expected a comprehension clause"))
+        Ok(gens)
+
+    pub fn parse_target_list(self: @&ExprParser) -> Result<NodeId, ParseError>
+        let first: NodeId = self.parse_star_target()?
+        if not self.is_op(",")
+            return Ok(first)
+        var items: Vec<NodeId> = vec_new<NodeId>()
+        items.push(first)
+        loop
+            if not self.is_op(",")
+                break
+            self.advance()
+            if self.is_name("in")
+                break
+            items.push(self.parse_star_target()?)
+        Ok(self.add(Node.Tuple { elts: self.ast.seq(@items), ctx: ExprCtx.Load }))
+
+    fn parse_star_target(self: @&ExprParser) -> Result<NodeId, ParseError>
+        if self.is_op("*")
+            self.advance()
+            let value: NodeId = self.parse_primary()?
+            return Ok(self.add(Node.Starred { value: value, ctx: ExprCtx.Load }))
+        self.parse_primary()
+
+    # A comma list of star-expressions, wrapped in a Tuple when it has one.
+    pub fn parse_testlist_star(self: @&ExprParser) -> Result<NodeId, ParseError>
+        let first: NodeId = self.parse_star_expression()?
+        if not self.is_op(",")
+            return Ok(first)
+        var items: Vec<NodeId> = vec_new<NodeId>()
+        items.push(first)
+        loop
+            if not self.is_op(",")
+                break
+            self.advance()
+            if not self.starts_expression()
+                break
+            items.push(self.parse_star_expression()?)
+        Ok(self.add(Node.Tuple { elts: self.ast.seq(@items), ctx: ExprCtx.Load }))
+
+    fn parse_star_expression(self: @&ExprParser) -> Result<NodeId, ParseError>
+        if self.is_op("*")
+            self.advance()
+            let value: NodeId = self.parse_expression()?
+            return Ok(self.add(Node.Starred { value: value, ctx: ExprCtx.Load }))
+        self.parse_expression()
+
+    # ---- yield -----------------------------------------------------------
+
+    pub fn parse_yield(self: @&ExprParser) -> Result<NodeId, ParseError>
+        self.expect_name("yield")?
+        if self.is_name("from")
+            self.advance()
+            let value: NodeId = self.parse_expression()?
+            return Ok(self.add(Node.YieldFrom { value: value }))
+        if self.at_yield_end()
+            return Ok(self.add(Node.Yield { value: self.seq_empty() }))
+        let value: NodeId = self.parse_testlist_star()?
+        Ok(self.add(Node.Yield { value: self.seq_one(value) }))
+
+    fn at_yield_end(self: @&ExprParser) -> bool
+        let kind: TokenKind = self.kind()
+        if kind == TokenKind.Newline or kind == TokenKind.Dedent or
+                kind == TokenKind.EndMarker
+            return true
+        self.is_op(";") or self.is_op(")") or self.is_op("]") or self.is_op("}") or
+            self.is_op(",") or self.is_op(":")
+
+    # ---- f-strings -------------------------------------------------------
+
+    # One f-string, from FSTRING_START through FSTRING_END, appended to the
+    # run's `parts` and pending `literal`.
+    fn parse_fstring_into(self: @&ExprParser, start_text: StrView, parts: @&Vec<NodeId>,
+                          literal: @&String) -> Result<(), ParseError>
+        let escapes: Escapes = string_prefix(start_text).escapes
+        self.advance()
+        loop
+            let kind: TokenKind = self.kind()
+            if kind == TokenKind.FStringMiddle
+                match append_decoded(literal, self.text(), escapes, LiteralKind.Text)
+                    Ok(_) => self.advance()
+                    Err(e) => return Err(self.fault(e.describe().as_view()))
+                continue
+            if self.is_op("{")
+                self.advance()
+                self.parse_fstring_field(escapes, parts, literal)?
+                continue
+            if kind == TokenKind.FStringEnd
+                self.advance()
+                break
+            return Err(self.unexpected("f-string text"))
+        Ok(())
+
+    fn flush_fstring(self: @&ExprParser, parts: @&Vec<NodeId>,
+                     literal: @&String) -> Result<(), ParseError>
+        if literal.len() > 0
+            let id: TextId = self.intern(literal.as_view())
+            parts.push(self.add(Node.Constant(Literal.Str(id))))
+            literal.clear()
+        Ok(())
+
+    # One `{...}` replacement field, the cursor just past its `{`. `literal`
+    # holds the text before it: a `{x=}` field adds its own source text there
+    # before the literal is flushed into `parts`, then the field follows.
+    fn parse_fstring_field(self: @&ExprParser, escapes: Escapes, parts: @&Vec<NodeId>,
+                           literal: @&String) -> Result<(), ParseError>
+        if self.is_op("}")
+            return Err(self.fault("an empty f-string field"))
+        if self.is_name("lambda")
+            return Err(self.fault(FSTRING_BARE_LAMBDA))
+        let expression_start: Pos = self.peek().start
+        let value: NodeId = self.parse_expression()?
+        let debug: bool = self.eat_op("=")
+        if debug
+            literal.push_str(self.source_between(expression_start, self.peek().start))
+        self.flush_fstring(parts, literal)?
+        var conversion: Conversion = Conversion.Plain
+        if self.eat_op("!")
+            if self.kind() != TokenKind.Name
+                return Err(self.unexpected("s, r or a"))
+            conversion = match self.text()
+                "s" => Conversion.Str
+                "r" => Conversion.Repr
+                "a" => Conversion.Ascii
+                _ => return Err(self.fault(FSTRING_BAD_CONVERSION))
+            self.advance()
+        var format_spec: Seq = self.seq_empty()
+        if self.eat_op(":")
+            format_spec = self.seq_one(self.parse_format_spec(escapes)?)
+        else if debug and conversion == Conversion.Plain
+            conversion = Conversion.Repr
+        self.expect_op("}")?
+        parts.push(self.add(Node.FormattedValue {
+            value: value, conversion: conversion, format_spec: format_spec
+        }))
+        Ok(())
+
+    # The source text from `start` up to `end`. Columns count code points,
+    # so the walk steps over UTF-8 continuation bytes.
+    fn source_between(self: @&ExprParser, start: Pos, end: Pos) -> StrView
+        let src: StrView = self.owner.src.as_view()
+        src.slice(byte_offset(src, start), byte_offset(src, end))
+
+    fn parse_format_spec(self: @&ExprParser, escapes: Escapes) -> Result<NodeId, ParseError>
+        var parts: Vec<NodeId> = vec_new<NodeId>()
+        var literal: String = string_new()
+        loop
+            let kind: TokenKind = self.kind()
+            if kind == TokenKind.FStringMiddle
+                match append_decoded(@&literal, self.text(), escapes, LiteralKind.Text)
+                    Ok(_) => self.advance()
+                    Err(e) => return Err(self.fault(e.describe().as_view()))
+                continue
+            if self.is_op("{")
+                self.advance()
+                self.parse_fstring_field(escapes, @&parts, @&literal)?
+                continue
+            if self.is_op("}")
+                break
+            return Err(self.unexpected("end of format spec"))
+        self.flush_fstring(@&parts, @&literal)?
+        Ok(self.add(Node.JoinedStr { values: self.ast.seq(@parts) }))
+
+    # ---- simple statements ----------------------------------------------
+
+    # The atom of a NUMBER token.
+    fn number_literal(self: @&ExprParser, raw: StrView) -> Option<Literal>
+        match number_text(raw)
+            Some(number) =>
+                match number
+                    Int(text) => Some(Literal.Int(self.intern(text.as_view())))
+                    Float(text) => Some(Literal.Float(self.intern(text.as_view())))
+                    Imag(text) => Some(Literal.Imag(self.intern(text.as_view())))
+            None => None

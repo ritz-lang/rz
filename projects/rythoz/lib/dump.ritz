@@ -1,0 +1,1063 @@
+# rythoz/dump.ritz - a tree as CPython's `ast.dump` prints it.
+#
+# The text is CPython 3.15.2's `ast.dump(tree)` with its defaults: fields in
+# declaration order, an empty list or a missing optional field left out, and
+# `ctx=Load()` omitted. The golden corpus compares this text byte for byte.
+
+import ritzlib.gvec { Vec }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.ast { Ast, AstError, BinaryOp, BoolOp, CompareOp, Conversion, ExprCtx, Literal, Node,
+                 NodeId, OpSeq, Seq, TextId, TextSeq, UnaryOp }
+
+# The `ast.dump` text of the tree under `root`.
+pub fn dump(ast: @Ast, root: NodeId) -> Result<String, AstError>
+    var out: String = string_new()
+    render_node(ast, root, @&out)?
+    Ok(out)
+
+# The dumper's writes return nothing, so every match arm yields unit and the
+# arms of one match stay one type.
+fn put_char(out: @&String, b: u8)
+    out.push(b)
+
+fn put_text(out: @&String, s: StrView)
+    out.push_str(s)
+
+fn put_int(out: @&String, n: i64)
+    out.push_i64(n)
+
+# Append Python's repr of `text`, quoted with `'` unless only `"` can quote
+# it. Bytes escape every non-ASCII byte; a str keeps its printable UTF-8.
+fn append_repr(out: @&String, text: StrView, bytes: bool)
+    var has_single: bool = false
+    var has_double: bool = false
+    for b in text
+        if b == '\''
+            has_single = true
+        if b == '"'
+            has_double = true
+    var quote: u8 = '\''
+    if has_single and not has_double
+        quote = '"'
+    if bytes
+        put_char(out, 'b')
+    put_char(out, quote)
+    for b in text
+        if b == '\\'
+            put_text(out, "\\\\")
+        else if b == quote
+            put_char(out, '\\')
+            put_char(out, b)
+        else if b == '\n'
+            put_text(out, "\\n")
+        else if b == '\r'
+            put_text(out, "\\r")
+        else if b == '\t'
+            put_text(out, "\\t")
+        else if b < 0x20 or b == 0x7F or (bytes and b >= 0x80)
+            put_text(out, "\\x")
+            append_hex_byte(out, b)
+        else
+            put_char(out, b)
+    put_char(out, quote)
+
+fn append_hex_byte(out: @&String, b: u8)
+    let high: u8 = b >> 4
+    let low: u8 = b & 0x0F
+    put_char(out, hex_char(high))
+    put_char(out, hex_char(low))
+
+fn hex_char(n: u8) -> u8
+    if n < 10
+        return '0' + n
+    'a' + (n - 10)
+
+fn binary_name(op: BinaryOp) -> StrView
+    match op
+        Add => "Add"
+        Sub => "Sub"
+        Mult => "Mult"
+        MatMult => "MatMult"
+        Div => "Div"
+        Mod => "Mod"
+        Pow => "Pow"
+        LShift => "LShift"
+        RShift => "RShift"
+        BitOr => "BitOr"
+        BitXor => "BitXor"
+        BitAnd => "BitAnd"
+        FloorDiv => "FloorDiv"
+
+fn unary_name(op: UnaryOp) -> StrView
+    match op
+        Invert => "Invert"
+        Not => "Not"
+        UAdd => "UAdd"
+        USub => "USub"
+
+fn bool_name(op: BoolOp) -> StrView
+    match op
+        And => "And"
+        Or => "Or"
+
+fn compare_name(op: CompareOp) -> StrView
+    match op
+        Eq => "Eq"
+        NotEq => "NotEq"
+        Lt => "Lt"
+        LtE => "LtE"
+        Gt => "Gt"
+        GtE => "GtE"
+        In => "In"
+        NotIn => "NotIn"
+        Is => "Is"
+        IsNot => "IsNot"
+
+fn ctx_name(ctx: ExprCtx) -> StrView
+    match ctx
+        Load => "Load"
+        Store => "Store"
+        Del => "Del"
+
+fn append_operator(out: @&String, name: StrView)
+    put_text(out, name)
+    put_text(out, "()")
+
+# `, ` before a field that is not the first.
+fn field(out: @&String, first: @&bool, name: StrView)
+    if not *first
+        put_text(out, ", ")
+    *first = false
+    put_text(out, name)
+    put_char(out, '=')
+
+fn render_node(ast: @Ast, id: NodeId, out: @&String) -> Result<(), AstError>
+    match ast.get(id)
+        Some(node) => render(ast, node, out)
+        None => Err(AstError.Malformed)
+
+fn render_seq(ast: @Ast, seq: Seq, out: @&String) -> Result<(), AstError>
+    match ast.seq_items(seq)
+        Some(items) =>
+            put_char(out, '[')
+            for i in 0..items.len
+                if i > 0
+                    put_text(out, ", ")
+                render_node(ast, items[i], out)?
+            put_char(out, ']')
+            Ok(())
+        None => Err(AstError.Malformed)
+
+fn append_text(ast: @Ast, id: TextId, out: @&String) -> Result<(), AstError>
+    match ast.text(id)
+        Some(text) =>
+            append_repr(out, text, false)
+            Ok(())
+        None => Err(AstError.Malformed)
+
+fn render_text_seq(ast: @Ast, seq: TextSeq, out: @&String) -> Result<(), AstError>
+    match ast.text_items(seq)
+        Some(items) =>
+            put_char(out, '[')
+            for i in 0..items.len
+                if i > 0
+                    put_text(out, ", ")
+                append_text(ast, items[i], out)?
+            put_char(out, ']')
+            Ok(())
+        None => Err(AstError.Malformed)
+
+# A number literal's text, already in CPython's repr form, written bare.
+fn append_number(ast: @Ast, id: TextId, out: @&String) -> Result<(), AstError>
+    match ast.text(id)
+        Some(text) =>
+            put_text(out, text)
+            Ok(())
+        None => Err(AstError.Malformed)
+
+fn append_repr_text(ast: @Ast, id: TextId, bytes: bool, out: @&String) -> Result<(), AstError>
+    match ast.text(id)
+        Some(text) =>
+            append_repr(out, text, bytes)
+            Ok(())
+        None => Err(AstError.Malformed)
+
+fn render_literal(ast: @Ast, lit: Literal, out: @&String) -> Result<(), AstError>
+    match lit
+        NoneLit => put_text(out, "None")
+        Bool(value) =>
+            if value
+                put_text(out, "True")
+            else
+                put_text(out, "False")
+        Ellipsis => put_text(out, "Ellipsis")
+        Int(id) => append_number(ast, id, out)?
+        Float(id) => append_number(ast, id, out)?
+        Imag(id) => append_number(ast, id, out)?
+        Str(id) => append_repr_text(ast, id, false, out)?
+        Bytes(id) => append_repr_text(ast, id, true, out)?
+    Ok(())
+
+# Render the `ctx=` field of a context-bearing node, omitting Load.
+fn render_ctx_field(out: @&String, first: @&bool, ctx: ExprCtx)
+    if ctx != ExprCtx.Load
+        field(out, first, "ctx")
+        append_operator(out, ctx_name(ctx))
+
+# The two fields of a Dict's entry node, copied out of the arena.
+fn dict_entry(ast: @Ast, id: NodeId) -> Result<(Seq, NodeId), AstError>
+    match ast.get(id)
+        Some(node) =>
+            match node
+                DictEntry { key, value } => Ok((key, value))
+                _ => Err(AstError.Malformed)
+        None => Err(AstError.Malformed)
+
+# A keyword-only parameter's `Default` slot: CPython's `None` when the
+# parameter is required, or the default expression.
+fn render_default_value(ast: @Ast, value: Seq, out: @&String) -> Result<(), AstError>
+    match ast.seq_items(value)
+        Some(items) =>
+            if items.len == 0
+                put_text(out, "None")
+                return Ok(())
+            if items.len != 1
+                return Err(AstError.Malformed)
+            render_node(ast, items[0], out)
+        None => Err(AstError.Malformed)
+
+fn render_kw_defaults(ast: @Ast, seq: Seq, out: @&String) -> Result<(), AstError>
+    match ast.seq_items(seq)
+        Some(items) =>
+            put_char(out, '[')
+            for i in 0..items.len
+                if i > 0
+                    put_text(out, ", ")
+                match ast.get(items[i])
+                    Some(node) =>
+                        match node
+                            Default { value } => render_default_value(ast, value, out)?
+                            _ => return Err(AstError.Malformed)
+                    None => return Err(AstError.Malformed)
+            put_char(out, ']')
+            Ok(())
+        None => Err(AstError.Malformed)
+
+# How many children a range holds; a range that is not inside the tree is
+# malformed, so every field goes through a length check.
+fn seq_len(ast: @Ast, seq: Seq) -> Result<i64, AstError>
+    match ast.seq_items(seq)
+        Some(items) => Ok(items.len)
+        None => Err(AstError.Malformed)
+
+fn text_seq_len(ast: @Ast, seq: TextSeq) -> Result<i64, AstError>
+    match ast.text_items(seq)
+        Some(items) => Ok(items.len)
+        None => Err(AstError.Malformed)
+
+fn append_text_first(ast: @Ast, seq: TextSeq, out: @&String) -> Result<(), AstError>
+    match ast.text_items(seq)
+        Some(items) =>
+            if items.len == 0
+                return Err(AstError.Malformed)
+            append_text(ast, items[0], out)
+        None => Err(AstError.Malformed)
+
+# The `ast.dump` text of one node. Each kind with more than a field or two
+# has its own function below, named for the node.
+fn render(ast: @Ast, node: @Node, out: @&String) -> Result<(), AstError>
+    match node
+        Module(body) =>
+            put_text(out, "Module(body=")
+            render_seq(ast, body, out)?
+            put_char(out, ')')
+        ExprStmt(value) =>
+            put_text(out, "Expr(value=")
+            render_node(ast, value, out)?
+            put_char(out, ')')
+        Assign { targets, value } =>
+            render_assign(ast, targets, value, out)?
+        AugAssign { target, op, value } =>
+            render_aug_assign(ast, target, op, value, out)?
+        AnnAssign { target, annotation, value, simple } =>
+            render_ann_assign(ast, target, annotation, value, simple, out)?
+        If { test, body, orelse } =>
+            render_if(ast, test, body, orelse, out)?
+        While { test, body, orelse } =>
+            render_while(ast, test, body, orelse, out)?
+        For { target, iter, body, orelse, is_async } =>
+            render_for(ast, target, iter, body, orelse, is_async, out)?
+        With { items, body, is_async } =>
+            render_with(ast, items, body, is_async, out)?
+        Try { body, handlers, orelse, finalbody, is_star } =>
+            render_try(ast, body, handlers, orelse, finalbody, is_star, out)?
+        FunctionDef { name, args, body, decorators, is_async, returns } =>
+            render_function_def(ast, name, args, body, decorators, is_async, returns, out)?
+        ClassDef { name, bases, keywords, body, decorators } =>
+            render_class_def(ast, name, bases, keywords, body, decorators, out)?
+        Return { value } =>
+            render_return(ast, value, out)?
+        Raise { exc, cause } =>
+            render_raise(ast, exc, cause, out)?
+        Yield { value } =>
+            render_yield(ast, value, out)?
+        YieldFrom { value } =>
+            put_text(out, "YieldFrom(value=")
+            render_node(ast, value, out)?
+            put_char(out, ')')
+        Assert { test, msg } =>
+            render_assert(ast, test, msg, out)?
+        Import { names } =>
+            render_import(ast, names, out)?
+        ImportFrom { module, names, level } =>
+            render_import_from(ast, module, names, level, out)?
+        Global { names } =>
+            render_global(ast, names, out)?
+        Nonlocal { names } =>
+            render_nonlocal(ast, names, out)?
+        Pass => put_text(out, "Pass()")
+        Break => put_text(out, "Break()")
+        Continue => put_text(out, "Continue()")
+        Delete { targets } =>
+            render_delete(ast, targets, out)?
+        Constant(lit) =>
+            put_text(out, "Constant(value=")
+            render_literal(ast, lit, out)?
+            put_char(out, ')')
+        JoinedStr { values } =>
+            render_joined_str(ast, values, out)?
+        FormattedValue { value, conversion, format_spec } =>
+            render_formatted_value(ast, value, conversion, format_spec, out)?
+        Name { id, ctx } =>
+            render_name(ast, id, ctx, out)?
+        Unary { op, operand } =>
+            render_unary(ast, op, operand, out)?
+        Binary { op, left, right } =>
+            render_binary(ast, op, left, right, out)?
+        Bool { op, values } =>
+            render_bool(ast, op, values, out)?
+        Compare { left, ops, comparators } =>
+            render_compare(ast, left, ops, comparators, out)?
+        Call { func, args, keywords } =>
+            render_call(ast, func, args, keywords, out)?
+        Attribute { value, attr, ctx } =>
+            render_attribute(ast, value, attr, ctx, out)?
+        Subscript { value, slice, ctx } =>
+            render_subscript(ast, value, slice, ctx, out)?
+        Slice { lower, upper, step } =>
+            render_slice(ast, lower, upper, step, out)?
+        Starred { value, ctx } =>
+            render_starred(ast, value, ctx, out)?
+        List { elts, ctx } =>
+            render_list(ast, elts, ctx, out)?
+        Tuple { elts, ctx } =>
+            render_tuple(ast, elts, ctx, out)?
+        Set { elts } =>
+            render_set(ast, elts, out)?
+        Dict { items } =>
+            render_dict(ast, items, out)?
+        DictEntry { key, value } =>
+            render_dict_entry(ast, key, value, out)?
+        IfExp { test, body, orelse } =>
+            render_if_exp(ast, test, body, orelse, out)?
+        ListComp { elt, generators } =>
+            render_list_comp(ast, elt, generators, out)?
+        SetComp { elt, generators } =>
+            render_set_comp(ast, elt, generators, out)?
+        DictComp { key, value, generators } =>
+            render_dict_comp(ast, key, value, generators, out)?
+        GeneratorExp { elt, generators } =>
+            render_generator_exp(ast, elt, generators, out)?
+        Generator { target, iter, ifs, is_async } =>
+            render_generator(ast, target, iter, ifs, is_async, out)?
+        Lambda { args, body } =>
+            render_lambda(ast, args, body, out)?
+        NamedExpr { target, value } =>
+            render_named_expr(ast, target, value, out)?
+        Arguments { posonlyargs, args, vararg, kwonlyargs, kw_defaults, kwarg, defaults } =>
+            render_arguments(ast, posonlyargs, args, vararg, kwonlyargs, kw_defaults, kwarg,
+                             defaults, out)?
+        Arg { name, annotation } =>
+            render_arg(ast, name, annotation, out)?
+        Default { value } => render_default_value(ast, value, out)?
+        Keyword { arg, value } =>
+            render_keyword(ast, arg, value, out)?
+        Alias { name, asname } =>
+            render_alias(ast, name, asname, out)?
+        WithItem { context_expr, optional_vars } =>
+            render_with_item(ast, context_expr, optional_vars, out)?
+        ExceptHandler { exc_type, name, body } =>
+            render_except_handler(ast, exc_type, name, body, out)?
+    Ok(())
+
+fn render_assign(ast: @Ast, targets: Seq, value: NodeId, out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "Assign(")
+    field(out, @&first, "targets")
+    render_seq(ast, targets, out)?
+    field(out, @&first, "value")
+    render_node(ast, value, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_aug_assign(ast: @Ast, target: NodeId, op: BinaryOp, value: NodeId,
+                     out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "AugAssign(")
+    field(out, @&first, "target")
+    render_node(ast, target, out)?
+    field(out, @&first, "op")
+    append_operator(out, binary_name(op))
+    field(out, @&first, "value")
+    render_node(ast, value, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_ann_assign(ast: @Ast, target: NodeId, annotation: NodeId, value: Seq, simple: bool,
+                     out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "AnnAssign(")
+    field(out, @&first, "target")
+    render_node(ast, target, out)?
+    field(out, @&first, "annotation")
+    render_node(ast, annotation, out)?
+    if seq_len(ast, value)? > 0
+        field(out, @&first, "value")
+        render_seq_only(ast, value, out)?
+    field(out, @&first, "simple")
+    if simple
+        put_int(out, 1)
+    else
+        put_int(out, 0)
+    put_char(out, ')')
+    Ok(())
+
+fn render_if(ast: @Ast, test: NodeId, body: Seq, orelse: Seq, out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "If(")
+    field(out, @&first, "test")
+    render_node(ast, test, out)?
+    field(out, @&first, "body")
+    render_seq(ast, body, out)?
+    if seq_len(ast, orelse)? > 0
+        field(out, @&first, "orelse")
+        render_seq(ast, orelse, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_while(ast: @Ast, test: NodeId, body: Seq, orelse: Seq,
+                out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "While(")
+    field(out, @&first, "test")
+    render_node(ast, test, out)?
+    field(out, @&first, "body")
+    render_seq(ast, body, out)?
+    if seq_len(ast, orelse)? > 0
+        field(out, @&first, "orelse")
+        render_seq(ast, orelse, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_for(ast: @Ast, target: NodeId, iter: NodeId, body: Seq, orelse: Seq, is_async: bool,
+              out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    if is_async
+        put_text(out, "AsyncFor(")
+    else
+        put_text(out, "For(")
+    field(out, @&first, "target")
+    render_node(ast, target, out)?
+    field(out, @&first, "iter")
+    render_node(ast, iter, out)?
+    field(out, @&first, "body")
+    render_seq(ast, body, out)?
+    if seq_len(ast, orelse)? > 0
+        field(out, @&first, "orelse")
+        render_seq(ast, orelse, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_with(ast: @Ast, items: Seq, body: Seq, is_async: bool,
+               out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    if is_async
+        put_text(out, "AsyncWith(")
+    else
+        put_text(out, "With(")
+    field(out, @&first, "items")
+    render_seq(ast, items, out)?
+    field(out, @&first, "body")
+    render_seq(ast, body, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_try(ast: @Ast, body: Seq, handlers: Seq, orelse: Seq, finalbody: Seq, is_star: bool,
+              out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    if is_star
+        put_text(out, "TryStar(")
+    else
+        put_text(out, "Try(")
+    field(out, @&first, "body")
+    render_seq(ast, body, out)?
+    if seq_len(ast, handlers)? > 0
+        field(out, @&first, "handlers")
+        render_seq(ast, handlers, out)?
+    if seq_len(ast, orelse)? > 0
+        field(out, @&first, "orelse")
+        render_seq(ast, orelse, out)?
+    if seq_len(ast, finalbody)? > 0
+        field(out, @&first, "finalbody")
+        render_seq(ast, finalbody, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_function_def(ast: @Ast, name: TextId, args: NodeId, body: Seq, decorators: Seq,
+                       is_async: bool, returns: Seq, out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    if is_async
+        put_text(out, "AsyncFunctionDef(")
+    else
+        put_text(out, "FunctionDef(")
+    field(out, @&first, "name")
+    append_text(ast, name, out)?
+    field(out, @&first, "args")
+    render_node(ast, args, out)?
+    field(out, @&first, "body")
+    render_seq(ast, body, out)?
+    if seq_len(ast, decorators)? > 0
+        field(out, @&first, "decorator_list")
+        render_seq(ast, decorators, out)?
+    if seq_len(ast, returns)? > 0
+        field(out, @&first, "returns")
+        render_seq_only(ast, returns, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_class_def(ast: @Ast, name: TextId, bases: Seq, keywords: Seq, body: Seq, decorators: Seq,
+                    out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "ClassDef(")
+    field(out, @&first, "name")
+    append_text(ast, name, out)?
+    if seq_len(ast, bases)? > 0
+        field(out, @&first, "bases")
+        render_seq(ast, bases, out)?
+    if seq_len(ast, keywords)? > 0
+        field(out, @&first, "keywords")
+        render_seq(ast, keywords, out)?
+    field(out, @&first, "body")
+    render_seq(ast, body, out)?
+    if seq_len(ast, decorators)? > 0
+        field(out, @&first, "decorator_list")
+        render_seq(ast, decorators, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_return(ast: @Ast, value: Seq, out: @&String) -> Result<(), AstError>
+    put_text(out, "Return(")
+    if seq_len(ast, value)? > 0
+        put_text(out, "value=")
+        render_seq_only(ast, value, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_raise(ast: @Ast, exc: Seq, cause: Seq, out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "Raise(")
+    if seq_len(ast, exc)? > 0
+        field(out, @&first, "exc")
+        render_seq_only(ast, exc, out)?
+    if seq_len(ast, cause)? > 0
+        field(out, @&first, "cause")
+        render_seq_only(ast, cause, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_yield(ast: @Ast, value: Seq, out: @&String) -> Result<(), AstError>
+    put_text(out, "Yield(")
+    if seq_len(ast, value)? > 0
+        put_text(out, "value=")
+        render_seq_only(ast, value, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_assert(ast: @Ast, test: NodeId, msg: Seq, out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "Assert(")
+    field(out, @&first, "test")
+    render_node(ast, test, out)?
+    if seq_len(ast, msg)? > 0
+        field(out, @&first, "msg")
+        render_seq_only(ast, msg, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_import(ast: @Ast, names: Seq, out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "Import(")
+    field(out, @&first, "names")
+    render_seq(ast, names, out)?
+    put_text(out, ", is_lazy=0)")
+    Ok(())
+
+fn render_import_from(ast: @Ast, module: TextSeq, names: Seq, level: i64,
+                      out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "ImportFrom(")
+    if text_seq_len(ast, module)? > 0
+        field(out, @&first, "module")
+        append_text_first(ast, module, out)?
+    field(out, @&first, "names")
+    render_seq(ast, names, out)?
+    put_text(out, ", level=")
+    put_int(out, level)
+    put_text(out, ", is_lazy=0)")
+    Ok(())
+
+fn render_global(ast: @Ast, names: TextSeq, out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "Global(")
+    field(out, @&first, "names")
+    render_text_seq(ast, names, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_nonlocal(ast: @Ast, names: TextSeq, out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "Nonlocal(")
+    field(out, @&first, "names")
+    render_text_seq(ast, names, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_delete(ast: @Ast, targets: Seq, out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "Delete(")
+    field(out, @&first, "targets")
+    render_seq(ast, targets, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_joined_str(ast: @Ast, values: Seq, out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "JoinedStr(")
+    field(out, @&first, "values")
+    render_seq(ast, values, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_formatted_value(ast: @Ast, value: NodeId, conversion: Conversion, format_spec: Seq,
+                          out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "FormattedValue(")
+    field(out, @&first, "value")
+    render_node(ast, value, out)?
+    field(out, @&first, "conversion")
+    put_int(out, conversion.code())
+    if seq_len(ast, format_spec)? > 0
+        field(out, @&first, "format_spec")
+        render_seq_only(ast, format_spec, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_name(ast: @Ast, id: TextId, ctx: ExprCtx, out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "Name(")
+    field(out, @&first, "id")
+    append_text(ast, id, out)?
+    render_ctx_field(out, @&first, ctx)
+    put_char(out, ')')
+    Ok(())
+
+fn render_unary(ast: @Ast, op: UnaryOp, operand: NodeId, out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "UnaryOp(")
+    field(out, @&first, "op")
+    append_operator(out, unary_name(op))
+    field(out, @&first, "operand")
+    render_node(ast, operand, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_binary(ast: @Ast, op: BinaryOp, left: NodeId, right: NodeId,
+                 out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "BinOp(")
+    field(out, @&first, "left")
+    render_node(ast, left, out)?
+    field(out, @&first, "op")
+    append_operator(out, binary_name(op))
+    field(out, @&first, "right")
+    render_node(ast, right, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_bool(ast: @Ast, op: BoolOp, values: Seq, out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "BoolOp(")
+    field(out, @&first, "op")
+    append_operator(out, bool_name(op))
+    field(out, @&first, "values")
+    render_seq(ast, values, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_compare(ast: @Ast, left: NodeId, ops: OpSeq, comparators: Seq,
+                  out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "Compare(")
+    field(out, @&first, "left")
+    render_node(ast, left, out)?
+    field(out, @&first, "ops")
+    match ast.op_items(ops)
+        Some(found) =>
+            put_char(out, '[')
+            for i in 0..found.len
+                if i > 0
+                    put_text(out, ", ")
+                append_operator(out, compare_name(found[i]))
+            put_char(out, ']')
+        None => return Err(AstError.Malformed)
+    field(out, @&first, "comparators")
+    render_seq(ast, comparators, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_call(ast: @Ast, func: NodeId, args: Seq, keywords: Seq,
+               out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "Call(")
+    field(out, @&first, "func")
+    render_node(ast, func, out)?
+    if seq_len(ast, args)? > 0
+        field(out, @&first, "args")
+        render_seq(ast, args, out)?
+    if seq_len(ast, keywords)? > 0
+        field(out, @&first, "keywords")
+        render_seq(ast, keywords, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_attribute(ast: @Ast, value: NodeId, attr: TextId, ctx: ExprCtx,
+                    out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "Attribute(")
+    field(out, @&first, "value")
+    render_node(ast, value, out)?
+    field(out, @&first, "attr")
+    append_text(ast, attr, out)?
+    render_ctx_field(out, @&first, ctx)
+    put_char(out, ')')
+    Ok(())
+
+fn render_subscript(ast: @Ast, value: NodeId, slice: NodeId, ctx: ExprCtx,
+                    out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "Subscript(")
+    field(out, @&first, "value")
+    render_node(ast, value, out)?
+    field(out, @&first, "slice")
+    render_node(ast, slice, out)?
+    render_ctx_field(out, @&first, ctx)
+    put_char(out, ')')
+    Ok(())
+
+fn render_slice(ast: @Ast, lower: Seq, upper: Seq, step: Seq, out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "Slice(")
+    if seq_len(ast, lower)? > 0
+        field(out, @&first, "lower")
+        render_seq_only(ast, lower, out)?
+    if seq_len(ast, upper)? > 0
+        field(out, @&first, "upper")
+        render_seq_only(ast, upper, out)?
+    if seq_len(ast, step)? > 0
+        field(out, @&first, "step")
+        render_seq_only(ast, step, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_starred(ast: @Ast, value: NodeId, ctx: ExprCtx, out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "Starred(")
+    field(out, @&first, "value")
+    render_node(ast, value, out)?
+    render_ctx_field(out, @&first, ctx)
+    put_char(out, ')')
+    Ok(())
+
+fn render_list(ast: @Ast, elts: Seq, ctx: ExprCtx, out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "List(")
+    if seq_len(ast, elts)? > 0
+        field(out, @&first, "elts")
+        render_seq(ast, elts, out)?
+    render_ctx_field(out, @&first, ctx)
+    put_char(out, ')')
+    Ok(())
+
+fn render_tuple(ast: @Ast, elts: Seq, ctx: ExprCtx, out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "Tuple(")
+    if seq_len(ast, elts)? > 0
+        field(out, @&first, "elts")
+        render_seq(ast, elts, out)?
+    render_ctx_field(out, @&first, ctx)
+    put_char(out, ')')
+    Ok(())
+
+fn render_set(ast: @Ast, elts: Seq, out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "Set(")
+    if seq_len(ast, elts)? > 0
+        field(out, @&first, "elts")
+        render_seq(ast, elts, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_dict(ast: @Ast, items: Seq, out: @&String) -> Result<(), AstError>
+    match ast.seq_items(items)
+        Some(entries) =>
+            if entries.len > 0
+                put_text(out, "Dict(keys=[")
+                for i in 0..entries.len
+                    if i > 0
+                        put_text(out, ", ")
+                    let (key, _) = dict_entry(ast, entries[i])?
+                    match ast.seq_items(key)
+                        Some(keys) =>
+                            if keys.len > 0
+                                render_node(ast, keys[0], out)?
+                                pass
+                            else
+                                put_text(out, "None")
+                                pass
+                        None => return Err(AstError.Malformed)
+                put_text(out, "], values=[")
+                for i in 0..entries.len
+                    if i > 0
+                        put_text(out, ", ")
+                    let (_, value) = dict_entry(ast, entries[i])?
+                    render_node(ast, value, out)?
+                put_text(out, "])")
+            else
+                put_text(out, "Dict()")
+        None => return Err(AstError.Malformed)
+    Ok(())
+
+fn render_dict_entry(ast: @Ast, key: Seq, value: NodeId, out: @&String) -> Result<(), AstError>
+    put_text(out, "DictEntry(key=")
+    render_seq(ast, key, out)?
+    put_text(out, ", value=")
+    render_node(ast, value, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_if_exp(ast: @Ast, test: NodeId, body: NodeId, orelse: NodeId,
+                 out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "IfExp(")
+    field(out, @&first, "test")
+    render_node(ast, test, out)?
+    field(out, @&first, "body")
+    render_node(ast, body, out)?
+    field(out, @&first, "orelse")
+    render_node(ast, orelse, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_list_comp(ast: @Ast, elt: NodeId, generators: Seq, out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "ListComp(")
+    field(out, @&first, "elt")
+    render_node(ast, elt, out)?
+    field(out, @&first, "generators")
+    render_seq(ast, generators, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_set_comp(ast: @Ast, elt: NodeId, generators: Seq, out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "SetComp(")
+    field(out, @&first, "elt")
+    render_node(ast, elt, out)?
+    field(out, @&first, "generators")
+    render_seq(ast, generators, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_dict_comp(ast: @Ast, key: NodeId, value: NodeId, generators: Seq,
+                    out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "DictComp(")
+    field(out, @&first, "key")
+    render_node(ast, key, out)?
+    field(out, @&first, "value")
+    render_node(ast, value, out)?
+    field(out, @&first, "generators")
+    render_seq(ast, generators, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_generator_exp(ast: @Ast, elt: NodeId, generators: Seq,
+                        out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "GeneratorExp(")
+    field(out, @&first, "elt")
+    render_node(ast, elt, out)?
+    field(out, @&first, "generators")
+    render_seq(ast, generators, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_generator(ast: @Ast, target: NodeId, iter: NodeId, ifs: Seq, is_async: bool,
+                    out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "comprehension(")
+    field(out, @&first, "target")
+    render_node(ast, target, out)?
+    field(out, @&first, "iter")
+    render_node(ast, iter, out)?
+    if seq_len(ast, ifs)? > 0
+        field(out, @&first, "ifs")
+        render_seq(ast, ifs, out)?
+    put_text(out, ", is_async=")
+    if is_async
+        put_int(out, 1)
+    else
+        put_int(out, 0)
+    put_char(out, ')')
+    Ok(())
+
+fn render_lambda(ast: @Ast, args: NodeId, body: NodeId, out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "Lambda(")
+    field(out, @&first, "args")
+    render_node(ast, args, out)?
+    field(out, @&first, "body")
+    render_node(ast, body, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_named_expr(ast: @Ast, target: NodeId, value: NodeId,
+                     out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "NamedExpr(")
+    field(out, @&first, "target")
+    render_node(ast, target, out)?
+    field(out, @&first, "value")
+    render_node(ast, value, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_arguments(ast: @Ast, posonlyargs: Seq, args: Seq, vararg: Seq, kwonlyargs: Seq,
+                    kw_defaults: Seq, kwarg: Seq, defaults: Seq,
+                    out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "arguments(")
+    if seq_len(ast, posonlyargs)? > 0
+        field(out, @&first, "posonlyargs")
+        render_seq(ast, posonlyargs, out)?
+    if seq_len(ast, args)? > 0
+        field(out, @&first, "args")
+        render_seq(ast, args, out)?
+    if seq_len(ast, vararg)? > 0
+        field(out, @&first, "vararg")
+        render_seq_only(ast, vararg, out)?
+    if seq_len(ast, kwonlyargs)? > 0
+        field(out, @&first, "kwonlyargs")
+        render_seq(ast, kwonlyargs, out)?
+    if seq_len(ast, kw_defaults)? > 0
+        field(out, @&first, "kw_defaults")
+        render_kw_defaults(ast, kw_defaults, out)?
+    if seq_len(ast, kwarg)? > 0
+        field(out, @&first, "kwarg")
+        render_seq_only(ast, kwarg, out)?
+    if seq_len(ast, defaults)? > 0
+        field(out, @&first, "defaults")
+        render_seq(ast, defaults, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_arg(ast: @Ast, name: TextId, annotation: Seq, out: @&String) -> Result<(), AstError>
+    put_text(out, "arg(arg=")
+    append_text(ast, name, out)?
+    if seq_len(ast, annotation)? > 0
+        put_text(out, ", annotation=")
+        render_seq_only(ast, annotation, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_keyword(ast: @Ast, arg: TextSeq, value: NodeId, out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "keyword(")
+    if text_seq_len(ast, arg)? > 0
+        field(out, @&first, "arg")
+        append_text_first(ast, arg, out)?
+    field(out, @&first, "value")
+    render_node(ast, value, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_alias(ast: @Ast, name: TextId, asname: TextSeq, out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "alias(")
+    field(out, @&first, "name")
+    append_text(ast, name, out)?
+    if text_seq_len(ast, asname)? > 0
+        field(out, @&first, "asname")
+        append_text_first(ast, asname, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_with_item(ast: @Ast, context_expr: NodeId, optional_vars: Seq,
+                    out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "withitem(")
+    field(out, @&first, "context_expr")
+    render_node(ast, context_expr, out)?
+    if seq_len(ast, optional_vars)? > 0
+        field(out, @&first, "optional_vars")
+        render_seq_only(ast, optional_vars, out)?
+    put_char(out, ')')
+    Ok(())
+
+fn render_except_handler(ast: @Ast, exc_type: Seq, name: TextSeq, body: Seq,
+                         out: @&String) -> Result<(), AstError>
+    var first: bool = true
+    put_text(out, "ExceptHandler(")
+    if seq_len(ast, exc_type)? > 0
+        field(out, @&first, "type")
+        render_seq_only(ast, exc_type, out)?
+    if text_seq_len(ast, name)? > 0
+        field(out, @&first, "name")
+        append_text_first(ast, name, out)?
+    field(out, @&first, "body")
+    render_seq(ast, body, out)?
+    put_char(out, ')')
+    Ok(())
+
+# Render the elements of a non-empty range without its brackets.
+fn render_seq_items(ast: @Ast, seq: Seq, out: @&String) -> Result<(), AstError>
+    match ast.seq_items(seq)
+        Some(items) =>
+            for i in 0..items.len
+                if i > 0
+                    put_text(out, ", ")
+                render_node(ast, items[i], out)?
+            Ok(())
+        None => Err(AstError.Malformed)
+
+# Render the one node of an optional range, after its field name was written.
+fn render_seq_only(ast: @Ast, seq: Seq, out: @&String) -> Result<(), AstError>
+    match ast.seq_items(seq)
+        Some(items) =>
+            if items.len == 0
+                return Err(AstError.Malformed)
+            render_node(ast, items[0], out)
+        None => Err(AstError.Malformed)
