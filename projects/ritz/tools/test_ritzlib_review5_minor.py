@@ -7,12 +7,10 @@
   (one fractional digit) and net.ritz (ms to us), which format nothing, so
   the check wants `% 10` with no digit after it.
 - F3: ptr.ritz claimed "container code" reads elements with ptr_read, but no
-  ritzlib container imports it; and it copied byte by byte instead of memcpy.
-  The claim is still checked below. The memcpy is reverted (AGAST #5423):
-  ptr_read is generic, and an instance is emitted in the consumer's file,
-  which need not import ritzlib.str (`Vec<u8>` dropping imports io, not str),
-  so the call did not link. It copies `sizeof(T)` bytes itself until the
-  compiler resolves the defining module's imports for an instance (#5423).
+  ritzlib container imports it. Its generic body copies `sizeof(T)` bytes
+  itself rather than calling ritzlib.str's memcpy: a lone ritz1 .ll does not
+  carry an imported generic's callee, so the call would not link there.
+  The claim is still checked below.
 - F4: the constant-time compare took two (*u8, len) pairs; it is now
   `ct_eq(a: StrView, b: StrView) -> bool`, and `ct_bytes_eq` is gone.
 
@@ -69,14 +67,14 @@ def test_ptr_header_makes_no_container_claim_unless_true():
 
 
 def test_ptr_read_is_a_self_contained_whole_copy():
-    """The raw read copies `sizeof(T)` bytes and needs no import: its
-    generic body is instantiated in the file that uses it, which need not
-    import ritzlib.str (AGAST #5423). It is not a per-element `*p` read:
+    """The raw read copies `sizeof(T)` bytes itself, with no import: a lone
+    ritz1 .ll does not carry the callee of an imported generic, so the body
+    may not call ritzlib.str's memcpy. It is not a per-element `*p` read:
     the move checker refuses that for a move-only T."""
     text = (RITZLIB / "ptr.ritz").read_text()
     assert not re.search(r"^\s*import\b", text, re.M), (
-        "ptr_read may not call an imported free fn: a consumer need not "
-        "import its module (#5423)")
+        "ptr_read may not call an imported free fn: a ritz1 consumer need "
+        "not import its module")
     assert "sizeof(T)" in text, "one whole copy of sizeof(T) bytes"
 
 

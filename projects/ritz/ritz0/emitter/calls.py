@@ -353,6 +353,7 @@ class CallEmitter:
     def _emit_user_call(self, call: rast.Call, fname: str) -> ir.Value:
         """Emit a call to a user-defined fn."""
         fn, fn_def = self.functions[fname]
+        self._note_instance_callee(fn_def)
         self._check_private_call(fn_def, fname, call.func.span)
         if self._is_procedure(fn_def):
             self._resolved_to_procedure(call, fname.partition('$')[0])
