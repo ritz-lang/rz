@@ -1,0 +1,169 @@
+# projects/ssh/test/test_transport_kexinit.ritz - RFC 4253 §7 negotiation
+#
+# The recorded OpenSSH KEXINIT parses; our encoded KEXINIT carries the strict
+# KEX and ext-info pseudo-methods in preference order; and negotiation picks
+# the client's order, refuses a server without strict KEX and refuses a
+# category with nothing in common.
+
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hex { hex_decode }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec, span_of_bytes }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import ssh.transport.kexinit {
+    CLIENT_CIPHERS, EXT_INFO_CLIENT, STRICT_KEX_CLIENT, STRICT_KEX_SERVER,
+    KexInit, KexInitError, negotiate
+}
+import ssh.transport.packet { DecodeOutcome, Packet, decode }
+import ssh.wire { WireError, Writer }
+
+# A writer call in a builder asserts instead of silently dropping its error.
+[[test_helper]]
+fn ok(result: Result<(), WireError>)
+    match result
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a writer call succeeds"
+
+# A server KEXINIT payload with the given lists and a zero cookie.
+[[test_helper]]
+fn server_kexinit(kex: StrView, host: StrView, cipher: StrView) -> Vec<u8>
+    var writer: Writer = Writer.new()
+    var cookie: [16]u8 = [0; 16]
+    ok(writer.write_byte(20))
+    ok(writer.write_raw(span_of_bytes<[16]u8>(@&cookie)))
+    ok(writer.write_name_list(kex))
+    ok(writer.write_name_list(host))
+    ok(writer.write_name_list(cipher))
+    ok(writer.write_name_list(cipher))
+    ok(writer.write_name_list("hmac-sha2-256"))
+    ok(writer.write_name_list("hmac-sha2-256"))
+    ok(writer.write_name_list("none"))
+    ok(writer.write_name_list("none"))
+    ok(writer.write_name_list(""))
+    ok(writer.write_name_list(""))
+    ok(writer.write_bool(false))
+    ok(writer.write_u32(0))
+    writer.into_vec()
+
+# Our client KEXINIT wire payload.
+[[test_helper]]
+fn client_kexinit() -> Vec<u8>
+    match KexInit.encode_client([0; 16])
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the client KEXINIT encodes"
+            vec_new<u8>()
+
+# The first (only) line of a fixture, decoded.
+[[test_helper]]
+fn fixture_line(path: StrView) -> Vec<u8>
+    let text: String = match read_file(path)
+        Ok(t) => t
+        Err(_) =>
+            assert false, "the fixture is readable"
+            string_new()
+    match hex_decode(text.as_view().trim())
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the fixture is hex"
+            vec_new<u8>()
+
+[[test]]
+fn test_kexinit_parses_the_recorded_server_message() -> i32
+    let record: Vec<u8> = fixture_line("test/fixtures/transcripts/pty/kexinit.s2c.hex")
+    let packet: Packet = match decode(span_from_vec<u8>(@record), 8)
+        Ok(outcome) =>
+            match outcome
+                DecodeOutcome.Ready(found) => found
+                DecodeOutcome.NeedMore =>
+                    assert false, "the fixture is complete"
+                    return 1
+        Err(_) =>
+            assert false, "the recorded record decodes"
+            return 1
+    let server: KexInit = KexInit.parse(packet.payload()).unwrap()
+    let kex: StrView = server.kex_algorithms()
+    let host: StrView = server.host_key_algorithms()
+    let cipher: StrView = server.encryption_c2s()
+    assert kex.starts_with("curve25519-sha256"), "curve25519 first"
+    assert kex.contains(STRICT_KEX_SERVER), "strict KEX offered"
+    assert host.eq("ssh-ed25519"), "ed25519 host key"
+    assert cipher.eq("aes128-gcm@openssh.com"), "recorded cipher"
+    assert not server.first_kex_packet_follows(), "no guess"
+    0
+
+[[test]]
+fn test_kexinit_client_offers_strict_kex_and_ext_info() -> i32
+    let wire: Vec<u8> = client_kexinit()
+    let client: KexInit = KexInit.parse(span_from_vec<u8>(@wire)).unwrap()
+    let kex: StrView = client.kex_algorithms()
+    let host: StrView = client.host_key_algorithms()
+    let cipher: StrView = client.encryption_c2s()
+    let compression: StrView = client.compression_c2s()
+    assert kex.starts_with("curve25519-sha256"), "curve25519 preferred"
+    assert kex.contains(STRICT_KEX_CLIENT), "strict KEX pseudo-method"
+    assert kex.contains(EXT_INFO_CLIENT), "ext-info pseudo-method"
+    assert host.starts_with("ssh-ed25519"), "ed25519 host key first"
+    assert cipher.eq(CLIENT_CIPHERS), "our cipher list"
+    assert compression.eq("none"), "compression none only"
+    0
+
+[[test]]
+fn test_negotiate_picks_the_client_preference() -> i32
+    let client_wire: Vec<u8> = client_kexinit()
+    let server_wire: Vec<u8> = server_kexinit(
+        "curve25519-sha256,kex-strict-s-v00@openssh.com",
+        "ssh-ed25519",
+        "aes128-gcm@openssh.com,chacha20-poly1305@openssh.com"
+    )
+    let client: KexInit = KexInit.parse(span_from_vec<u8>(@client_wire)).unwrap()
+    let server: KexInit = KexInit.parse(span_from_vec<u8>(@server_wire)).unwrap()
+    match negotiate(@client, @server)
+        Ok(agreed) =>
+            assert agreed.kex().eq("curve25519-sha256"), "curve25519"
+            assert agreed.host_key().eq("ssh-ed25519"), "ed25519"
+            assert agreed.cipher_c2s().eq("chacha20-poly1305@openssh.com"), "client preference wins"
+            assert agreed.compression().eq("none"), "compression"
+            assert agreed.mac_c2s().eq("hmac-sha2-256"), "MAC"
+            assert not agreed.ignore_next_packet(), "the server did not guess"
+        Err(_) =>
+            assert false, "the lists agree"
+    0
+
+[[test]]
+fn test_negotiate_refuses_a_server_without_strict_kex() -> i32
+    let client_wire: Vec<u8> = client_kexinit()
+    let server_wire: Vec<u8> = server_kexinit(
+        "curve25519-sha256",
+        "ssh-ed25519",
+        "aes128-gcm@openssh.com"
+    )
+    let client: KexInit = KexInit.parse(span_from_vec<u8>(@client_wire)).unwrap()
+    let server: KexInit = KexInit.parse(span_from_vec<u8>(@server_wire)).unwrap()
+    match negotiate(@client, @server)
+        Ok(_) =>
+            assert false, "a server without strict KEX is refused"
+        Err(error) =>
+            assert error == KexInitError.StrictKexUnavailable, "StrictKexUnavailable"
+    0
+
+[[test]]
+fn test_negotiate_refuses_no_common_cipher() -> i32
+    let client_wire: Vec<u8> = client_kexinit()
+    let server_wire: Vec<u8> = server_kexinit(
+        "curve25519-sha256,kex-strict-s-v00@openssh.com",
+        "ssh-ed25519",
+        "aes128-cbc"
+    )
+    let client: KexInit = KexInit.parse(span_from_vec<u8>(@client_wire)).unwrap()
+    let server: KexInit = KexInit.parse(span_from_vec<u8>(@server_wire)).unwrap()
+    match negotiate(@client, @server)
+        Ok(_) =>
+            assert false, "no shared cipher is refused"
+        Err(error) =>
+            assert error == KexInitError.NoCommonCipher, "NoCommonCipher"
+    0

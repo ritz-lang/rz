@@ -1,0 +1,152 @@
+# projects/ssh/test/test_transport_messages.ritz - RFC 4253 §11 messages
+#
+# Each generic message round-trips through its wire encoding, every reason
+# code maps both ways (an unknown number becomes ProtocolError), a message of
+# another type is refused, and a truncated field reaches Truncated.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec, span_of_bytes }
+import ritzlib.strview { StrView }
+
+import ssh.transport.messages {
+    DebugMessage, DisconnectMessage, DisconnectReason, IgnoreMessage,
+    MessageError, MessageType, TransportMessage, UnimplementedMessage,
+    parse_message
+}
+
+# The bytes of an encoded message.
+[[test_helper]]
+fn bytes_view(bytes: @Vec<u8>) -> [u8]
+    span_from_vec<u8>(bytes)
+
+[[test]]
+fn test_message_type_maps_numbers() -> i32
+    assert MessageType.from(20).unwrap_or(MessageType.Ignore).number() == 20, "KEXINIT"
+    assert MessageType.from(31).unwrap_or(MessageType.Ignore).number() == 31, "KEX reply"
+    assert MessageType.from(99).is_none(), "unassigned"
+    assert MessageType.NewKeys.number() == 21, "NEWKEYS number"
+    assert DisconnectReason.KeyExchangeFailed.name().eq("key exchange failed"), "reason name"
+    0
+
+[[test]]
+fn test_disconnect_round_trips_with_its_reason() -> i32
+    let message: DisconnectMessage = DisconnectMessage {
+        reason: DisconnectReason.KeyExchangeFailed,
+        description: "host key mismatch",
+        language: "en"
+    }
+    let wire: Vec<u8> = match message.encode()
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "DISCONNECT encodes"
+            vec_new<u8>()
+    let parsed: DisconnectMessage = match DisconnectMessage.parse(bytes_view(@wire))
+        Ok(value) => value
+        Err(_) =>
+            assert false, "DISCONNECT parses"
+            message
+    let reason_number: u32 = parsed.reason().number()
+    assert reason_number == 3, "reason"
+    let description: StrView = parsed.description()
+    let language: StrView = parsed.language()
+    assert description.eq("host key mismatch"), "description"
+    assert language.eq("en"), "language"
+    0
+
+[[test]]
+fn test_disconnect_unknown_reason_is_protocol_error() -> i32
+    # SSH_MSG_DISCONNECT, reason 250 (unassigned), empty strings.
+    var raw: [13]u8 = [1, 0, 0, 0, 250, 0, 0, 0, 0, 0, 0, 0, 0]
+    match DisconnectMessage.parse(span_of_bytes<[13]u8>(@&raw))
+        Ok(message) =>
+            assert message.reason().number() == 2, "unknown reason falls back"
+        Err(_) =>
+            assert false, "the payload is well formed"
+    0
+
+[[test]]
+fn test_ignore_and_unimplemented_round_trip() -> i32
+    let ignore: IgnoreMessage = IgnoreMessage { data: "keepalive".as_bytes() }
+    let ignore_wire: Vec<u8> = match ignore.encode()
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "IGNORE encodes"
+            vec_new<u8>()
+    match IgnoreMessage.parse(bytes_view(@ignore_wire))
+        Ok(parsed) =>
+            assert parsed.data().as_strview().eq("keepalive"), "IGNORE data"
+        Err(_) =>
+            assert false, "IGNORE parses"
+
+    let unimplemented: UnimplementedMessage = UnimplementedMessage { sequence_number: 7 }
+    let unimplemented_wire: Vec<u8> = match unimplemented.encode()
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "UNIMPLEMENTED encodes"
+            vec_new<u8>()
+    match UnimplementedMessage.parse(bytes_view(@unimplemented_wire))
+        Ok(parsed) =>
+            assert parsed.sequence_number() == 7, "sequence number"
+        Err(_) =>
+            assert false, "UNIMPLEMENTED parses"
+    0
+
+[[test]]
+fn test_debug_round_trips() -> i32
+    let message: DebugMessage = DebugMessage {
+        always_display: true,
+        message: "hello",
+        language: ""
+    }
+    let wire: Vec<u8> = match message.encode()
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "DEBUG encodes"
+            vec_new<u8>()
+    match DebugMessage.parse(bytes_view(@wire))
+        Ok(parsed) =>
+            assert parsed.always_display(), "always display"
+            assert parsed.message().eq("hello"), "message"
+        Err(_) =>
+            assert false, "DEBUG parses"
+    0
+
+[[test]]
+fn test_parse_message_dispatches_and_refuses_others() -> i32
+    let ignore: IgnoreMessage = IgnoreMessage { data: "x".as_bytes() }
+    let wire: Vec<u8> = match ignore.encode()
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "IGNORE encodes"
+            vec_new<u8>()
+    match parse_message(bytes_view(@wire))
+        Ok(message) =>
+            match message
+                TransportMessage.Ignore(_) => pass
+                TransportMessage.Disconnect(_) =>
+                    assert false, "not a DISCONNECT"
+                TransportMessage.Unimplemented(_) =>
+                    assert false, "not an UNIMPLEMENTED"
+                TransportMessage.Debug(_) =>
+                    assert false, "not a DEBUG"
+        Err(_) =>
+            assert false, "IGNORE dispatches"
+
+    var kexinit: [2]u8 = [20, 0]
+    match parse_message(span_of_bytes<[2]u8>(@&kexinit))
+        Ok(_) =>
+            assert false, "KEXINIT is another layer's"
+        Err(error) =>
+            assert error == MessageError.WrongType, "WrongType"
+    0
+
+[[test]]
+fn test_truncated_disconnect_is_refused() -> i32
+    var raw: [3]u8 = [1, 0, 0]
+    match DisconnectMessage.parse(span_of_bytes<[3]u8>(@&raw))
+        Ok(_) =>
+            assert false, "a three-byte DISCONNECT is truncated"
+        Err(error) =>
+            assert error == MessageError.Truncated, "Truncated"
+    0

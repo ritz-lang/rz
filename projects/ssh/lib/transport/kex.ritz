@@ -1,0 +1,226 @@
+# projects/ssh/lib/transport/kex.ritz - curve25519-sha256 (RFC 8731)
+#
+# The client sends KEX_ECDH_INIT with its ephemeral curve point Q_C; the
+# server answers with KEX_ECDH_REPLY carrying its host key K_S, point Q_S and
+# the signature over the exchange hash H. `exchange_hash` builds H exactly as
+# RFC 8731 §3.1 defines it -- a SHA-256 over the two identification lines,
+# the two KEXINIT payloads, K_S, Q_C, Q_S and the shared secret as an mpint.
+# `complete` derives the shared secret, computes H and verifies the host key
+# signature over it.
+
+import cryptosec.crypto_error { CryptoError }
+import cryptosec.sha256 { Sha256 }
+import cryptosec.x25519 { SharedSecret, X25519PublicKey, X25519Secret }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec, span_of_bytes }
+import ritzlib.strview { StrView }
+
+import ssh.transport.hostkey { HostKeyError, verify }
+import ssh.wire { Reader, WireError, Writer }
+
+pub const KEX_ECDH_INIT: u8 = 30
+pub const KEX_ECDH_REPLY: u8 = 31
+pub const NEWKEYS: u8 = 21
+
+const POINT_BYTES: i64 = 32
+
+# Why a key exchange could not proceed.
+pub enum KexError
+    WrongType                  # the payload is another message
+    Truncated                  # a field runs past the payload
+    BadPoint                   # Q_C or Q_S is not a curve point
+    AllocationFailed           # a buffer could not grow
+    Crypto(CryptoError)        # a curve operation failed
+    HostKey(HostKeyError)      # the server's host key or signature failed
+
+impl KexError
+    # A short message for a protocol error.
+    pub fn describe(self: KexError) -> StrView
+        match self
+            WrongType => "key exchange message has the wrong type"
+            Truncated => "key exchange message is truncated"
+            BadPoint => "key exchange point is invalid"
+            AllocationFailed => "out of memory for a key exchange"
+            Crypto(_) => "curve25519 operation failed"
+            HostKey(_) => "host key signature failed"
+
+# The server's KEX_ECDH_REPLY. Every field views the parsed payload.
+pub struct EcdhReply
+    host_key: [u8]
+    server_public: [u8]
+    signature: [u8]
+
+impl EcdhReply
+    pub fn host_key(self: @EcdhReply) -> [u8]
+        self.host_key
+
+    pub fn server_public(self: @EcdhReply) -> [u8]
+        self.server_public
+
+    pub fn signature(self: @EcdhReply) -> [u8]
+        self.signature
+
+    # Parse a packet payload whose first byte is KEX_ECDH_REPLY.
+    pub fn parse(payload: [u8]) -> Result<EcdhReply, KexError>
+        var reader: Reader = Reader.new(payload)
+        let kind: u8 = kex_read_byte(@&reader)?
+        if kind != KEX_ECDH_REPLY
+            return Err(KexError.WrongType)
+        let host_key: [u8] = kex_read_string(@&reader)?
+        let server_public: [u8] = kex_read_string(@&reader)?
+        if server_public.len != POINT_BYTES
+            return Err(KexError.BadPoint)
+        let signature: [u8] = kex_read_string(@&reader)?
+        Ok(EcdhReply {
+            host_key: host_key,
+            server_public: server_public,
+            signature: signature
+        })
+
+# KEX_ECDH_INIT carrying our 32-byte public point.
+pub fn encode_ecdh_init(client_public: [32]u8) -> Result<Vec<u8>, KexError>
+    var writer: Writer = Writer.new()
+    kex_write(writer.write_byte(KEX_ECDH_INIT))?
+    kex_write(writer.write_string(span_of_bytes<[32]u8>(@&client_public)))?
+    Ok(writer.into_vec())
+
+# The one-byte NEWKEYS payload.
+pub fn encode_newkeys() -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    out.push(NEWKEYS)
+    out
+
+# SHA-256 of the exchange hash's fields, in RFC 8731 §3.1 order. The
+# identification lines carry no CR LF. `shared_raw` is the raw X25519
+# result, encoded here as the mpint the hash calls for.
+pub fn exchange_hash(
+    client_version: [u8],
+    server_version: [u8],
+    client_kexinit: [u8],
+    server_kexinit: [u8],
+    host_key: [u8],
+    client_public: [u8],
+    server_public: [u8],
+    shared_raw: [u8]
+) -> Result<Vec<u8>, KexError>
+    var writer: Writer = Writer.new()
+    kex_write(writer.write_string(client_version))?
+    kex_write(writer.write_string(server_version))?
+    kex_write(writer.write_string(client_kexinit))?
+    kex_write(writer.write_string(server_kexinit))?
+    kex_write(writer.write_string(host_key))?
+    kex_write(writer.write_string(client_public))?
+    kex_write(writer.write_string(server_public))?
+    # RFC 8731's K is a positive mpint: a leading 0x00 keeps a high-bit
+    # secret positive, exactly as OpenSSH's bignum encoding writes it.
+    let shared: Vec<u8> = shared_secret_mpint(shared_raw)
+    kex_write(writer.write_string(span_from_vec<u8>(@shared)))?
+    let preimage: [u8] = writer.bytes()
+    var digest: Sha256 = Sha256.new()
+    digest.update(preimage)
+    var hash: [32]u8 = digest.finish()
+    var out: Vec<u8> = vec_new<u8>()
+    if not out.push_span(span_of_bytes<[32]u8>(@&hash))
+        return Err(KexError.AllocationFailed)
+    Ok(out)
+
+# A completed exchange: the hash that keys are derived from and the raw
+# shared secret. The secret is wiped when this drops.
+pub struct Finished
+    hash: Vec<u8>
+    shared_raw: [32]u8
+
+impl Drop for Finished
+    fn drop(self: @&Finished)
+        let view: [u8] = @self.shared_raw
+        view.secure_zero()
+
+impl Finished
+    # The exchange hash H, as 32 bytes.
+    pub fn hash(self: @Finished) -> [u8]
+        span_from_vec<u8>(@self.hash)
+
+    # K's mpint wire encoding, as key derivation reads it. The caller should
+    # wipe the returned buffer once the keys are derived.
+    pub fn shared_wire(self: @Finished) -> Vec<u8>
+        var writer: Writer = Writer.new()
+        let raw: [u8] = @self.shared_raw
+        let shared: Vec<u8> = shared_secret_mpint(raw)
+        match writer.write_string(span_from_vec<u8>(@shared))
+            Ok(_) => pass
+            Err(_) => return vec_new<u8>()
+        writer.into_vec()
+
+# The context the exchange hash covers: both version lines and both
+# KEXINIT payloads, each a view the caller owns.
+pub struct KexContext
+    client_version: [u8]
+    server_version: [u8]
+    client_kexinit: [u8]
+    server_kexinit: [u8]
+
+# Complete the exchange: derive the shared secret from `secret` and the
+# server's point, compute H, and verify the reply's host-key signature.
+pub fn complete(secret: @X25519Secret, client_public: [32]u8,
+                reply: @EcdhReply, context: @KexContext) -> Result<Finished, KexError>
+    let peer_bytes: [u8] = reply.server_public
+    var point: [32]u8 = [0; 32]
+    for i in 0..POINT_BYTES
+        point[i] = peer_bytes[i]
+    let peer: X25519PublicKey = X25519PublicKey.from_bytes(point)
+    let shared: SharedSecret = match secret.diffie_hellman(@peer)
+        Ok(value) => value
+        Err(error) => return Err(KexError.Crypto(error))
+    let raw: [32]u8 = shared.to_bytes()
+    let hash: Vec<u8> = exchange_hash(
+        context.client_version,
+        context.server_version,
+        context.client_kexinit,
+        context.server_kexinit,
+        reply.host_key,
+        @client_public,
+        reply.server_public,
+        @raw
+    )?
+    let signature: [u8] = reply.signature
+    let key_blob: [u8] = reply.host_key
+    match verify(key_blob, signature, span_from_vec<u8>(@hash))
+        Ok(_) => pass
+        Err(error) => return Err(KexError.HostKey(error))
+    Ok(Finished { hash: hash, shared_raw: raw })
+
+# The canonical positive mpint bytes of a shared secret: redundant leading
+# zeros are stripped and a high bit gets the sign byte that keeps the value
+# positive, as OpenSSH's bignum encoding does.
+pub fn shared_secret_mpint(raw: [u8]) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    if raw.len == 0
+        return out
+    var start: i64 = 0
+    while start + 1 < raw.len and raw[start] == 0
+        start += 1
+    if (raw[start] & 0x80) != 0
+        out.push(0)
+    for i in start..raw.len
+        out.push(raw[i])
+    out
+
+# Our public point for `secret`.
+pub fn client_point(secret: @X25519Secret) -> [32]u8
+    secret.public().to_bytes()
+
+fn kex_read_byte(reader: @&Reader) -> Result<u8, KexError>
+    match reader.read_byte()
+        Ok(value) => Ok(value)
+        Err(_) => Err(KexError.Truncated)
+
+fn kex_read_string(reader: @&Reader) -> Result<[u8], KexError>
+    match reader.read_string()
+        Ok(value) => Ok(value)
+        Err(_) => Err(KexError.Truncated)
+
+fn kex_write(result: Result<(), WireError>) -> Result<(), KexError>
+    match result
+        Ok(_) => Ok(())
+        Err(_) => Err(KexError.AllocationFailed)

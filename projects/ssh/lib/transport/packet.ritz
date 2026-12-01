@@ -1,0 +1,153 @@
+# projects/ssh/lib/transport/packet.ritz - the SSH binary packet protocol
+#
+# RFC 4253 §6 frames every message as a uint32 `packet_length`, a byte
+# `padding_length`, the payload, and at least four bytes of padding. Before
+# keys are exchanged the block size is 8; the padding rounds the whole record
+# up to it. `decode` views the payload in the caller's buffer and reports how
+# many bytes the record spans, or that more bytes are needed. `Sequence`
+# holds the per-direction packet sequence number, which wraps at 64 bits.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+# The client refuses a packet longer than this before allocating for it.
+pub const MAX_PACKET_LENGTH: i64 = 35000
+# A packet_length counts everything after the four-byte length field.
+pub const LENGTH_FIELD: i64 = 4
+# Padding is at least four bytes and never more than four plus one block.
+pub const MIN_PADDING: i64 = 4
+pub const DEFAULT_BLOCK_SIZE: i64 = 8
+# The shortest legal packet_length: the padding-length byte and four bytes.
+pub const MIN_PACKET_LENGTH: i64 = 1 + MIN_PADDING
+
+# Why a packet cannot be framed or read.
+pub enum PacketError
+    TooLarge              # packet_length over MAX_PACKET_LENGTH
+    BadLength             # packet_length too short to hold its own fields
+    BadPadding            # padding_length outside four..packet_length-1
+    AllocationFailed      # a Vec could not grow
+
+impl PacketError
+    # A short message for a protocol error.
+    pub fn describe(self: PacketError) -> StrView
+        match self
+            TooLarge => "packet length exceeds the 35000-byte cap"
+            BadLength => "packet length is too short for its fields"
+            BadPadding => "packet padding length is out of range"
+            AllocationFailed => "out of memory for a packet buffer"
+
+# A decoded packet: `payload` views the buffer `decode` was given.
+pub struct Packet
+    payload: [u8]
+    consumed: i64
+
+impl Packet
+    # The message bytes, without the length, padding-length byte or padding.
+    pub fn payload(self: @Packet) -> [u8]
+        self.payload
+
+    # The record's length on the wire, length field included.
+    pub fn consumed(self: @Packet) -> i64
+        self.consumed
+
+# What scanning a buffer found.
+pub enum DecodeOutcome
+    NeedMore
+    Ready(Packet)
+
+# The padding needed so that the length field, padding-length byte, payload
+# and padding are a whole number of `block_size` blocks, never under four.
+pub fn padding_len(payload_len: i64, block_size: i64) -> i64
+    let used: i64 = LENGTH_FIELD + 1 + payload_len
+    var pad: i64 = (block_size - (used % block_size)) % block_size
+    if pad < MIN_PADDING
+        pad += block_size
+    pad
+
+# `payload` as one packet. `padding` must be exactly `padding_len` bytes; the
+# caller supplies it so this layer owns no random source.
+pub fn encode(payload: [u8], padding: [u8], block_size: i64) -> Result<Vec<u8>, PacketError>
+    let pad_len: i64 = padding_len(payload.len, block_size)
+    if padding.len != pad_len
+        return Err(PacketError.BadPadding)
+    let packet_length: i64 = 1 + payload.len + pad_len
+    if packet_length > MAX_PACKET_LENGTH
+        return Err(PacketError.TooLarge)
+    var out: Vec<u8> = vec_new<u8>()
+    if not out.ensure_cap(LENGTH_FIELD + packet_length)
+        return Err(PacketError.AllocationFailed)
+    write_u32(@&out, packet_length)
+    out.push(pad_len as u8)
+    for byte in payload
+        out.push(byte)
+    for byte in padding
+        out.push(byte)
+    Ok(out)
+
+# Read the packet at the front of `buf`. A record longer than the buffer is
+# NeedMore, not an error, so a stream can be fed in arbitrary chunks.
+pub fn decode(buf: [u8], block_size: i64) -> Result<DecodeOutcome, PacketError>
+    if buf.len < LENGTH_FIELD
+        return Ok(DecodeOutcome.NeedMore)
+    let packet_length: i64 = read_u32(buf, 0)
+    if packet_length > MAX_PACKET_LENGTH
+        return Err(PacketError.TooLarge)
+    if packet_length < MIN_PACKET_LENGTH
+        return Err(PacketError.BadLength)
+    let total: i64 = LENGTH_FIELD + packet_length
+    if buf.len < total
+        return Ok(DecodeOutcome.NeedMore)
+    let pad_len: i64 = buf[LENGTH_FIELD] as i64
+    if pad_len < MIN_PADDING or pad_len > packet_length - 1
+        return Err(PacketError.BadPadding)
+    let payload_len: i64 = packet_length - 1 - pad_len
+    if payload_len < 0
+        return Err(PacketError.BadPadding)
+    if block_size > 0 and (total % block_size) != 0
+        return Err(PacketError.BadLength)
+    let payload_start: i64 = LENGTH_FIELD + 1
+    Ok(DecodeOutcome.Ready(Packet {
+        payload: buf.slice(payload_start, payload_start + payload_len),
+        consumed: total
+    }))
+
+fn read_u32(buf: [u8], at: i64) -> i64
+    var value: i64 = 0
+    for i in 0..LENGTH_FIELD
+        value = (value << 8) | (buf[at + i] as i64)
+    value
+
+fn write_u32(out: @&Vec<u8>, value: i64)
+    var shift: i64 = 8 * (LENGTH_FIELD - 1)
+    while shift >= 0
+        out.push(((value >> shift) & 0xFF) as u8)
+        shift -= 8
+
+# One direction's packet sequence number (RFC 4253 §6.4). It is part of the
+# MAC input and the AEAD nonce, and wraps after 2^64-1 packets.
+pub struct Sequence
+    next: u64
+
+impl Sequence
+    # A sequence at zero, as every direction starts and as strict KEX resets.
+    pub fn new() -> Sequence
+        Sequence { next: 0 }
+
+    # A sequence at `value`; a test starts near the wrap.
+    pub fn from(value: u64) -> Sequence
+        Sequence { next: value }
+
+    # The current number; advances, wrapping on purpose.
+    pub fn take(self: @&Sequence) -> u64
+        let value: u64 = self.next
+        self.next = self.next +% 1
+        value
+
+    # The number the next packet will use.
+    pub fn peek(self: @Sequence) -> u64
+        self.next
+
+    # Strict KEX resets the counter at each NEWKEYS.
+    pub fn reset(self: @&Sequence)
+        self.next = 0

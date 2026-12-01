@@ -1,0 +1,110 @@
+# projects/ssh/lib/transport/kdf.ritz - session keys (RFC 4253 §7.2)
+#
+# Each session key is a run of SHA-256 blocks seeded with the encoded shared
+# secret K, the exchange hash H, a one-byte letter naming the direction and
+# use, and the session identifier:
+#
+#   K1 = HASH(K || H || X || session_id)
+#   K2 = HASH(K || H || K1)
+#   K3 = HASH(K || H || K1 || K2)
+#
+# with the key taken from the beginning of K1 || K2 || K3. K is its mpint
+# wire encoding (the four-byte length and the canonical bytes), not the raw
+# shared secret.
+
+import cryptosec.sha256 { Sha256 }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
+
+# The one-byte letter of each derived value (RFC 4253 §7.2).
+pub const LETTER_IV_C2S: u8 = 'A'
+pub const LETTER_IV_S2C: u8 = 'B'
+pub const LETTER_KEY_C2S: u8 = 'C'
+pub const LETTER_KEY_S2C: u8 = 'D'
+pub const LETTER_MAC_C2S: u8 = 'E'
+pub const LETTER_MAC_S2C: u8 = 'F'
+
+# Why key derivation could not finish.
+pub enum KdfError
+    NegativeLength           # a caller asked for fewer than zero bytes
+    AllocationFailed         # a Vec could not grow
+
+impl KdfError
+    # A short message for a protocol error.
+    pub fn describe(self: KdfError) -> StrView
+        match self
+            NegativeLength => "key length is negative"
+            AllocationFailed => "out of memory for key material"
+
+# The six derived values for one set of algorithms.
+pub struct SessionKeys
+    iv_c2s: Vec<u8>
+    iv_s2c: Vec<u8>
+    key_c2s: Vec<u8>
+    key_s2c: Vec<u8>
+    mac_c2s: Vec<u8>
+    mac_s2c: Vec<u8>
+
+impl SessionKeys
+    pub fn iv_c2s(self: @SessionKeys) -> [u8]
+        span_from_vec<u8>(@self.iv_c2s)
+
+    pub fn iv_s2c(self: @SessionKeys) -> [u8]
+        span_from_vec<u8>(@self.iv_s2c)
+
+    pub fn key_c2s(self: @SessionKeys) -> [u8]
+        span_from_vec<u8>(@self.key_c2s)
+
+    pub fn key_s2c(self: @SessionKeys) -> [u8]
+        span_from_vec<u8>(@self.key_s2c)
+
+    pub fn mac_c2s(self: @SessionKeys) -> [u8]
+        span_from_vec<u8>(@self.mac_c2s)
+
+    pub fn mac_s2c(self: @SessionKeys) -> [u8]
+        span_from_vec<u8>(@self.mac_s2c)
+
+# `needed` bytes derived under `letter`. `shared` is K's mpint wire encoding
+# and `session_id` is the first exchange hash.
+pub fn derive_key(shared: [u8], hash: [32]u8, letter: u8, session_id: [32]u8,
+                  needed: i64) -> Result<Vec<u8>, KdfError>
+    if needed < 0
+        return Err(KdfError.NegativeLength)
+    var out: Vec<u8> = vec_new<u8>()
+    if needed == 0
+        return Ok(out)
+    let hash_bytes: [u8] = @hash
+    let session_bytes: [u8] = @session_id
+    var first: Sha256 = Sha256.new()
+    first.update(shared)
+    first.update(hash_bytes)
+    let letter_byte: [1]u8 = [letter]
+    first.update(@letter_byte)
+    first.update(session_bytes)
+    let initial: [32]u8 = first.finish()
+    if not out.push_span(@initial)
+        return Err(KdfError.AllocationFailed)
+    while out.len() < needed
+        var next: Sha256 = Sha256.new()
+        next.update(shared)
+        next.update(hash_bytes)
+        next.update(span_from_vec<u8>(@out))
+        let digest: [32]u8 = next.finish()
+        if not out.push_span(@digest)
+            return Err(KdfError.AllocationFailed)
+    out.truncate(needed)
+    Ok(out)
+
+# The six values for a cipher with the given IV, key and MAC lengths.
+pub fn derive_session_keys(shared: [u8], hash: [32]u8, session_id: [32]u8,
+                           iv_len: i64, key_len: i64, mac_len: i64) -> Result<SessionKeys, KdfError>
+    Ok(SessionKeys {
+        iv_c2s: derive_key(shared, hash, LETTER_IV_C2S, session_id, iv_len)?,
+        iv_s2c: derive_key(shared, hash, LETTER_IV_S2C, session_id, iv_len)?,
+        key_c2s: derive_key(shared, hash, LETTER_KEY_C2S, session_id, key_len)?,
+        key_s2c: derive_key(shared, hash, LETTER_KEY_S2C, session_id, key_len)?,
+        mac_c2s: derive_key(shared, hash, LETTER_MAC_C2S, session_id, mac_len)?,
+        mac_s2c: derive_key(shared, hash, LETTER_MAC_S2C, session_id, mac_len)?
+    })

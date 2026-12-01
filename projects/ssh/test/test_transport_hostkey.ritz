@@ -1,0 +1,167 @@
+# projects/ssh/test/test_transport_hostkey.ritz - host-key signatures
+#
+# An ed25519 host key signs the exchange hash and verifies; one flipped
+# signature byte is refused; an RSA host key's rsa-sha2-512 signature over a
+# fixed exchange hash verifies (its DER envelope is built from the SSH
+# mpints); and an unknown key type is refused.
+
+import cryptosec.ed25519 { Ed25519SecretKey, Ed25519Signature }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hex { hex_decode }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview, span_from_vec, span_of_bytes }
+import ritzlib.strview { StrView }
+
+import ssh.transport.hostkey { HostKeyError, key_algorithm, verify }
+import ssh.wire { WireError, Writer }
+
+const RSA_K_S: StrView = "000000077373682d727361000000030100010000010100ac56dcae983ab43788a8e4994bd7fee38f3594c457057d0c4845eb88e5fbb3310c567c579aa180fd732cb46145186076b1a5e1e0c444fff840d70d60f484723a4e90b06da3982e5bc9f671c66842fd907d1158d6561ac39e2c4f10f5825d4cf8858d69fb5e9f6e62998e79febf5439942d4941fca2745f4a8511a5f0ac9b8c599b035fbe5d64c1ced15157626df1d435e88e95973fd91968b28327d840afefad370751ef25a89d1add7ba60ed939de6a4ec00f40bb8edf78a1f1708c87c156a35cc0d8c15d17d78aea49c0b0cb08011187d96198d29d846f846756a40d551decad8f12bf3998bedb0656e2e30d68662ab2348a652d98fab6994cac89809a2a1d"
+const RSA_SIGBLOB: StrView = "0000000c7273612d736861322d3531320000010059f7f3e846ee5c8d157cd5f93368b4ddb12016319ae7a9199cfcb8a2e9b9ca813437d3b56988741d91691ff3ee3af77033ab7cb2ba1133072e791f3221c6da90ad009f7d29e05d1446489b6e7cab4984faa9281e06cec2ed75eaa0e2b60a128c6adbf5690279ffb18ffeadb1f4b085280e8836f8da51247db4817e4d92696b66f13990beff279853b127518dd0fbe384f3cb2fc877495ae633e5a24ac486d233bff0fa1d07237286876b3bdf7bda5ef55640a1e18ef252f178f3398368dbc56d313ade51c077981ab54532e7908a7beea15c38605264e95cadbedf7932b6a109ede3e544cb26caddf26a9af020f09f8b5fc504a931bab11098f7cbc98d170a1b"
+const RSA_HASH: StrView = "df71a71210f7c9017e5373062d5756c958db835febbb3e8faadcf621dd888170"
+
+[[test_helper]]
+fn ok(result: Result<(), WireError>)
+    match result
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a writer call succeeds"
+
+[[test_helper]]
+fn hex_bytes(text: StrView) -> Vec<u8>
+    match hex_decode(text)
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the vector is hex"
+            vec_new<u8>()
+
+[[test_helper]]
+fn hash_bytes(text: StrView) -> [32]u8
+    let bytes: Vec<u8> = hex_bytes(text)
+    var out: [32]u8 = [0; 32]
+    for i in 0..32
+        out[i] = bytes.get(i)
+    out
+
+# K_S for an ed25519 public key.
+[[test_helper]]
+fn ed25519_key_blob(public: [32]u8) -> Vec<u8>
+    var writer: Writer = Writer.new()
+    ok(writer.write_string(span_from_strview("ssh-ed25519")))
+    ok(writer.write_string(span_of_bytes<[32]u8>(@&public)))
+    writer.into_vec()
+
+# The signature blob for a 64-byte signature.
+[[test_helper]]
+fn ed25519_signature_blob(signature: [64]u8) -> Vec<u8>
+    var writer: Writer = Writer.new()
+    ok(writer.write_string(span_from_strview("ssh-ed25519")))
+    ok(writer.write_string(span_of_bytes<[64]u8>(@&signature)))
+    writer.into_vec()
+
+[[test]]
+fn test_ed25519_host_key_verifies_over_the_exchange_hash() -> i32
+    let seed: [32]u8 = [7; 32]
+    let secret: Ed25519SecretKey = Ed25519SecretKey.from_seed(seed)
+    let public = secret.public()
+    let key_blob: Vec<u8> = ed25519_key_blob(public.to_bytes())
+    var hash: [32]u8 = [9; 32]
+    let signature = secret.sign(@hash)
+    let sig_blob: Vec<u8> = ed25519_signature_blob(signature.to_bytes())
+    match key_algorithm(span_from_vec<u8>(@key_blob))
+        Ok(algorithm) =>
+            assert algorithm.eq("ssh-ed25519"), "key algorithm"
+        Err(_) =>
+            assert false, "the ed25519 key parses"
+    match verify(span_from_vec<u8>(@key_blob), span_from_vec<u8>(@sig_blob), @hash)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the ed25519 signature verifies"
+    0
+
+[[test]]
+fn test_ed25519_host_key_refuses_a_flipped_signature() -> i32
+    let seed: [32]u8 = [7; 32]
+    let secret: Ed25519SecretKey = Ed25519SecretKey.from_seed(seed)
+    let public = secret.public()
+    let key_blob: Vec<u8> = ed25519_key_blob(public.to_bytes())
+    var hash: [32]u8 = [9; 32]
+    var signature: [64]u8 = secret.sign(@hash).to_bytes()
+    signature[0] = signature[0] ^ 0x01
+    let sig_blob: Vec<u8> = ed25519_signature_blob(signature)
+    match verify(span_from_vec<u8>(@key_blob), span_from_vec<u8>(@sig_blob), @hash)
+        Ok(_) =>
+            assert false, "a flipped signature byte is refused"
+        Err(error) =>
+            match error
+                HostKeyError.InvalidSignature => pass
+                _ =>
+                    assert false, "InvalidSignature"
+    0
+
+[[test]]
+fn test_ed25519_host_key_refuses_a_changed_hash() -> i32
+    let seed: [32]u8 = [7; 32]
+    let secret: Ed25519SecretKey = Ed25519SecretKey.from_seed(seed)
+    let public = secret.public()
+    let key_blob: Vec<u8> = ed25519_key_blob(public.to_bytes())
+    var signed_hash: [32]u8 = [9; 32]
+    let sig_blob: Vec<u8> = ed25519_signature_blob(secret.sign(@signed_hash).to_bytes())
+    var other_hash: [32]u8 = [10; 32]
+    match verify(span_from_vec<u8>(@key_blob), span_from_vec<u8>(@sig_blob), @other_hash)
+        Ok(_) =>
+            assert false, "a signature over another hash is refused"
+        Err(error) =>
+            match error
+                HostKeyError.InvalidSignature => pass
+                _ =>
+                    assert false, "InvalidSignature"
+    0
+
+[[test]]
+fn test_rsa_host_key_verifies_rsa_sha2_512() -> i32
+    let key_blob: Vec<u8> = hex_bytes(RSA_K_S)
+    let sig_blob: Vec<u8> = hex_bytes(RSA_SIGBLOB)
+    let hash: [32]u8 = hash_bytes(RSA_HASH)
+    match key_algorithm(span_from_vec<u8>(@key_blob))
+        Ok(algorithm) =>
+            assert algorithm.eq("ssh-rsa"), "RSA key algorithm"
+        Err(_) =>
+            assert false, "the RSA key parses"
+    match verify(span_from_vec<u8>(@key_blob), span_from_vec<u8>(@sig_blob), @hash)
+        Ok(_) => pass
+        Err(error) =>
+            eprint("rsa verify failed: {error.describe()}\n")
+            assert false, "the rsa-sha2-512 signature verifies"
+    0
+
+[[test]]
+fn test_rsa_host_key_refuses_a_flipped_signature() -> i32
+    let key_blob: Vec<u8> = hex_bytes(RSA_K_S)
+    var sig_blob: Vec<u8> = hex_bytes(RSA_SIGBLOB)
+    let last: i64 = sig_blob.len() - 1
+    sig_blob.set(last, sig_blob.get(last) ^ 0x01)
+    let hash: [32]u8 = hash_bytes(RSA_HASH)
+    match verify(span_from_vec<u8>(@key_blob), span_from_vec<u8>(@sig_blob), @hash)
+        Ok(_) =>
+            assert false, "a flipped RSA signature is refused"
+        Err(error) =>
+            match error
+                HostKeyError.InvalidSignature => pass
+                _ =>
+                    assert false, "InvalidSignature"
+    0
+
+[[test]]
+fn test_unknown_host_key_algorithm_is_refused() -> i32
+    var writer: Writer = Writer.new()
+    ok(writer.write_string(span_from_strview("ssh-bogus")))
+    let unknown: Vec<u8> = writer.into_vec()
+    match key_algorithm(span_from_vec<u8>(@unknown))
+        Ok(_) =>
+            assert false, "an unknown key type is refused"
+        Err(error) =>
+            match error
+                HostKeyError.UnsupportedAlgorithm => pass
+                _ =>
+                    assert false, "UnsupportedAlgorithm"
+    0

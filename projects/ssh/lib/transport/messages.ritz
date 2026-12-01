@@ -1,0 +1,289 @@
+# projects/ssh/lib/transport/messages.ritz - the transport's generic messages
+#
+# RFC 4253 §11 defines DISCONNECT, IGNORE, UNIMPLEMENTED and DEBUG, the
+# messages that are not tied to a service. Each is parsed from a packet
+# payload, message-type byte included, and encoded back to one. A reason code
+# is an enum so an unknown one on the wire is a handled case, not a default.
+
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import ssh.wire { Reader, WireError, Writer }
+
+# The transport-level message numbers (RFC 4250 §4.1.2).
+pub enum MessageType: u8
+    Disconnect = 1
+    Ignore = 2
+    Unimplemented = 3
+    Debug = 4
+    ServiceRequest = 5
+    ServiceAccept = 6
+    ExtInfo = 7
+    KexInit = 20
+    NewKeys = 21
+    KexEcdhInit = 30
+    KexEcdhReply = 31
+
+impl MessageType
+    # The message an on-wire number names, or None for one outside this set.
+    pub fn from(value: u8) -> Option<MessageType>
+        match value
+            1 => Some(MessageType.Disconnect)
+            2 => Some(MessageType.Ignore)
+            3 => Some(MessageType.Unimplemented)
+            4 => Some(MessageType.Debug)
+            5 => Some(MessageType.ServiceRequest)
+            6 => Some(MessageType.ServiceAccept)
+            7 => Some(MessageType.ExtInfo)
+            20 => Some(MessageType.KexInit)
+            21 => Some(MessageType.NewKeys)
+            30 => Some(MessageType.KexEcdhInit)
+            31 => Some(MessageType.KexEcdhReply)
+            _ => None
+
+    # The on-wire number.
+    pub fn number(self: MessageType) -> u8
+        self as u8
+
+# The DISCONNECT reason codes (RFC 4253 §11.1).
+pub enum DisconnectReason: u32
+    HostNotAllowedToConnect = 1
+    ProtocolError = 2
+    KeyExchangeFailed = 3
+    Reserved = 4
+    MacError = 5
+    CompressionError = 6
+    ServiceNotAvailable = 7
+    ProtocolVersionNotSupported = 8
+    HostKeyNotVerifiable = 9
+    ConnectionLost = 10
+    ByApplication = 11
+    TooManyConnections = 12
+    AuthCancelledByUser = 13
+    NoMoreAuthMethodsAvailable = 14
+    IllegalUserName = 15
+
+impl DisconnectReason
+    # The reason an on-wire number names, or None for an unassigned one.
+    pub fn from(value: u32) -> Option<DisconnectReason>
+        match value
+            1 => Some(DisconnectReason.HostNotAllowedToConnect)
+            2 => Some(DisconnectReason.ProtocolError)
+            3 => Some(DisconnectReason.KeyExchangeFailed)
+            4 => Some(DisconnectReason.Reserved)
+            5 => Some(DisconnectReason.MacError)
+            6 => Some(DisconnectReason.CompressionError)
+            7 => Some(DisconnectReason.ServiceNotAvailable)
+            8 => Some(DisconnectReason.ProtocolVersionNotSupported)
+            9 => Some(DisconnectReason.HostKeyNotVerifiable)
+            10 => Some(DisconnectReason.ConnectionLost)
+            11 => Some(DisconnectReason.ByApplication)
+            12 => Some(DisconnectReason.TooManyConnections)
+            13 => Some(DisconnectReason.AuthCancelledByUser)
+            14 => Some(DisconnectReason.NoMoreAuthMethodsAvailable)
+            15 => Some(DisconnectReason.IllegalUserName)
+            _ => None
+
+    # The on-wire number.
+    pub fn number(self: DisconnectReason) -> u32
+        self as u32
+
+    # The RFC's name for the reason.
+    pub fn name(self: DisconnectReason) -> StrView
+        match self
+            HostNotAllowedToConnect => "host not allowed to connect"
+            ProtocolError => "protocol error"
+            KeyExchangeFailed => "key exchange failed"
+            MacError => "MAC error"
+            CompressionError => "compression error"
+            ServiceNotAvailable => "service not available"
+            ProtocolVersionNotSupported => "protocol version not supported"
+            HostKeyNotVerifiable => "host key not verifiable"
+            ConnectionLost => "connection lost"
+            ByApplication => "disconnected by application"
+            TooManyConnections => "too many connections"
+            AuthCancelledByUser => "authentication cancelled by user"
+            NoMoreAuthMethodsAvailable => "no more authentication methods"
+            IllegalUserName => "illegal user name"
+            Reserved => "reserved reason"
+
+# Why a transport message did not parse or encode.
+pub enum MessageError
+    WrongType                # the payload's first byte is another message
+    Truncated                # a field runs past the payload
+    AllocationFailed         # an encoding buffer could not grow
+
+impl MessageError
+    # A short message for a protocol error.
+    pub fn describe(self: MessageError) -> StrView
+        match self
+            WrongType => "message has the wrong type"
+            Truncated => "message is truncated"
+            AllocationFailed => "out of memory for a message buffer"
+
+# A DISCONNECT: a reason code, a printable description and a language tag.
+pub struct DisconnectMessage
+    reason: DisconnectReason
+    description: StrView        # views the parsed payload
+    language: StrView           # views the parsed payload
+
+impl DisconnectMessage
+    pub fn reason(self: @DisconnectMessage) -> DisconnectReason
+        self.reason
+
+    pub fn description(self: @DisconnectMessage) -> StrView
+        self.description
+
+    pub fn language(self: @DisconnectMessage) -> StrView
+        self.language
+
+    # Parse a payload whose first byte is SSH_MSG_DISCONNECT. An unknown
+    # reason number is described as ProtocolError rather than dropped.
+    pub fn parse(payload: [u8]) -> Result<DisconnectMessage, MessageError>
+        var reader: Reader = Reader.new(payload)
+        check_type(@&reader, MessageType.Disconnect)?
+        let number: u32 = msg_read_u32(@&reader)?
+        let reason: DisconnectReason = match DisconnectReason.from(number)
+            Some(value) => value
+            None => DisconnectReason.ProtocolError
+        Ok(DisconnectMessage {
+            reason: reason,
+            description: msg_read_utf8(@&reader)?,
+            language: msg_read_utf8(@&reader)?
+        })
+
+    # The wire payload, message type included.
+    pub fn encode(self: @DisconnectMessage) -> Result<Vec<u8>, MessageError>
+        var writer: Writer = Writer.new()
+        msg_write(writer.write_byte(MessageType.Disconnect.number()))?
+        msg_write(writer.write_u32(self.reason.number()))?
+        msg_write(writer.write_utf8(self.description))?
+        msg_write(writer.write_utf8(self.language))?
+        Ok(writer.into_vec())
+
+# An IGNORE: an uninterpreted byte string a peer may send between messages.
+pub struct IgnoreMessage
+    data: [u8]                  # views the parsed payload
+
+impl IgnoreMessage
+    pub fn data(self: @IgnoreMessage) -> [u8]
+        self.data
+
+    pub fn parse(payload: [u8]) -> Result<IgnoreMessage, MessageError>
+        var reader: Reader = Reader.new(payload)
+        check_type(@&reader, MessageType.Ignore)?
+        Ok(IgnoreMessage { data: msg_read_string(@&reader)? })
+
+    pub fn encode(self: @IgnoreMessage) -> Result<Vec<u8>, MessageError>
+        var writer: Writer = Writer.new()
+        msg_write(writer.write_byte(MessageType.Ignore.number()))?
+        msg_write(writer.write_string(self.data))?
+        Ok(writer.into_vec())
+
+# An UNIMPLEMENTED: the sequence number of the packet that could not be
+# handled.
+pub struct UnimplementedMessage
+    sequence_number: u32
+
+impl UnimplementedMessage
+    pub fn sequence_number(self: @UnimplementedMessage) -> u32
+        self.sequence_number
+
+    pub fn parse(payload: [u8]) -> Result<UnimplementedMessage, MessageError>
+        var reader: Reader = Reader.new(payload)
+        check_type(@&reader, MessageType.Unimplemented)?
+        Ok(UnimplementedMessage { sequence_number: msg_read_u32(@&reader)? })
+
+    pub fn encode(self: @UnimplementedMessage) -> Result<Vec<u8>, MessageError>
+        var writer: Writer = Writer.new()
+        msg_write(writer.write_byte(MessageType.Unimplemented.number()))?
+        msg_write(writer.write_u32(self.sequence_number))?
+        Ok(writer.into_vec())
+
+# A DEBUG: whether it must be displayed, the message, and its language.
+pub struct DebugMessage
+    always_display: bool
+    message: StrView            # views the parsed payload
+    language: StrView           # views the parsed payload
+
+impl DebugMessage
+    pub fn always_display(self: @DebugMessage) -> bool
+        self.always_display
+
+    pub fn message(self: @DebugMessage) -> StrView
+        self.message
+
+    pub fn parse(payload: [u8]) -> Result<DebugMessage, MessageError>
+        var reader: Reader = Reader.new(payload)
+        check_type(@&reader, MessageType.Debug)?
+        Ok(DebugMessage {
+            always_display: msg_read_bool(@&reader)?,
+            message: msg_read_utf8(@&reader)?,
+            language: msg_read_utf8(@&reader)?
+        })
+
+    pub fn encode(self: @DebugMessage) -> Result<Vec<u8>, MessageError>
+        var writer: Writer = Writer.new()
+        msg_write(writer.write_byte(MessageType.Debug.number()))?
+        msg_write(writer.write_bool(self.always_display))?
+        msg_write(writer.write_utf8(self.message))?
+        msg_write(writer.write_utf8(self.language))?
+        Ok(writer.into_vec())
+
+# One of the four generic transport messages.
+pub enum TransportMessage
+    Disconnect(DisconnectMessage)
+    Ignore(IgnoreMessage)
+    Unimplemented(UnimplementedMessage)
+    Debug(DebugMessage)
+
+# Parse any packet payload whose message type is one of the four, or
+# WrongType for a message another layer handles.
+pub fn parse_message(payload: [u8]) -> Result<TransportMessage, MessageError>
+    if payload.len == 0
+        return Err(MessageError.Truncated)
+    match payload[0]
+        1 => Ok(TransportMessage.Disconnect(DisconnectMessage.parse(payload)?))
+        2 => Ok(TransportMessage.Ignore(IgnoreMessage.parse(payload)?))
+        3 => Ok(TransportMessage.Unimplemented(UnimplementedMessage.parse(payload)?))
+        4 => Ok(TransportMessage.Debug(DebugMessage.parse(payload)?))
+        _ => Err(MessageError.WrongType)
+
+# Read the message-type byte and refuse any other message.
+fn check_type(reader: @&Reader, want: MessageType) -> Result<(), MessageError>
+    let kind: u8 = msg_read_byte(reader)?
+    if kind != want.number()
+        return Err(MessageError.WrongType)
+    Ok(())
+
+fn msg_read_byte(reader: @&Reader) -> Result<u8, MessageError>
+    match reader.read_byte()
+        Ok(value) => Ok(value)
+        Err(_) => Err(MessageError.Truncated)
+
+fn msg_read_bool(reader: @&Reader) -> Result<bool, MessageError>
+    match reader.read_bool()
+        Ok(value) => Ok(value)
+        Err(_) => Err(MessageError.Truncated)
+
+fn msg_read_u32(reader: @&Reader) -> Result<u32, MessageError>
+    match reader.read_u32()
+        Ok(value) => Ok(value)
+        Err(_) => Err(MessageError.Truncated)
+
+fn msg_read_string(reader: @&Reader) -> Result<[u8], MessageError>
+    match reader.read_string()
+        Ok(value) => Ok(value)
+        Err(_) => Err(MessageError.Truncated)
+
+fn msg_read_utf8(reader: @&Reader) -> Result<StrView, MessageError>
+    match reader.read_utf8()
+        Ok(value) => Ok(value)
+        Err(_) => Err(MessageError.Truncated)
+
+fn msg_write(result: Result<(), WireError>) -> Result<(), MessageError>
+    match result
+        Ok(_) => Ok(())
+        Err(_) => Err(MessageError.AllocationFailed)

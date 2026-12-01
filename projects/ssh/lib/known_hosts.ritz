@@ -52,15 +52,29 @@ pub enum HostSet
     Hashed(HashedHost)
 
 # One usable line. `host`, `key_type` and `comment` view the text `parse` was
-# given; `key` is the decoded public-key blob, owned by the entry.
+# given; `key` is the decoded public-key blob, owned by the entry. `line` is
+# the one-based line it came from, so a diagnostic can name it.
 pub struct Entry
     marker: Marker
     host: HostSet
     key_type: StrView
     key: Vec<u8>
     comment: StrView
+    line: i64
 
 impl Entry
+    # The one-based line number in the file `parse` was given.
+    pub fn line(self: @Entry) -> i64
+        self.line
+
+    # The marker before the host field.
+    pub fn marker(self: @Entry) -> Marker
+        self.marker
+
+    # The decoded public-key blob, owned by this entry.
+    pub fn key_blob(self: @Entry) -> [u8]
+        span_from_vec<u8>(@self.key)
+
     # True when this entry's host field selects `host`, which is in OpenSSH's
     # lookup form: the bare host name, or `[host]:port` for another port.
     # Patterns are matched case-insensitively; a hash is compared by
@@ -117,7 +131,7 @@ pub fn parse(text: StrView) -> ParseResult
         let head: StrView = line.trim_start()
         if head.is_empty() or head.starts_with("#")
             continue
-        match parse_line(line)
+        match parse_line(line, line_no)
             Ok(entry) => entries.push(entry)
             Err(reason) => skipped.push(SkippedLine { line: line_no, reason: reason })
     ParseResult { entries: entries, skipped: skipped }
@@ -131,6 +145,49 @@ pub fn lookup(entries: @Vec<Entry>, host: StrView, port: i64) -> Option<@Entry>
     var name: String = string_with_cap(host.len + BRACKETED_PORT_EXTRA)
     format_into(@&name, "[{host}]:{port}")
     find_entry(entries, name.as_view())
+
+# What the file says about the key a server presented.
+pub enum HostKeyVerdict
+    Unknown                     # no entry selects this host
+    Match                       # an entry selects the host and holds this key
+    Mismatch                    # an entry selects the host but holds another
+        line: i64               # the one-based line of the first such entry
+    Revoked                     # a @revoked entry holds this exact key
+        line: i64
+
+# Compare `blob` with every entry selecting `host` for `port`. A revoked
+# entry holding the key wins; otherwise a plain entry holding it is a Match,
+# an entry selecting the host with another key is a Mismatch naming its line,
+# and no entry at all is Unknown. A @cert-authority entry is not a host key
+# and never decides the verdict.
+pub fn check(entries: @Vec<Entry>, host: StrView, port: i64, blob: [u8]) -> HostKeyVerdict
+    var name: StrView = host
+    var owned: String = string_new()
+    if port != DEFAULT_PORT
+        format_into(@&owned, "[{host}]:{port}")
+        name = owned.as_view()
+    var matched: i64 = -1
+    var mismatch: i64 = -1
+    for i in 0..entries.len()
+        let entry: @Entry = @entries[i]
+        if not entry.matches(name)
+            continue
+        match entry.marker
+            Revoked =>
+                if entry.key_matches(blob)
+                    return HostKeyVerdict.Revoked { line: entry.line }
+            CertAuthority =>
+                continue
+            Plain =>
+                if entry.key_matches(blob)
+                    matched = entry.line
+                else if mismatch < 0
+                    mismatch = entry.line
+    if matched >= 0
+        return HostKeyVerdict.Match
+    if mismatch >= 0
+        return HostKeyVerdict.Mismatch { line: mismatch }
+    HostKeyVerdict.Unknown
 
 # The OpenSSH hashed host field for `host` under `salt`, without the key and
 # comment. The caller supplies a fresh random salt; the result is a `String`
@@ -179,7 +236,7 @@ fn is_space(b: u8) -> bool
     b == ' ' or b == '\t' or b == '\r'
 
 # One line to an entry, or the reason it cannot be used.
-fn parse_line(line: StrView) -> Result<Entry, SkipReason>
+fn parse_line(line: StrView, line_no: i64) -> Result<Entry, SkipReason>
     var pos: i64 = 0
     let first_field: StrView = match next_field(line, @&pos)
         Some(field) => field
@@ -212,7 +269,8 @@ fn parse_line(line: StrView) -> Result<Entry, SkipReason>
         host: host,
         key_type: key_type,
         key: key,
-        comment: comment
+        comment: comment,
+        line: line_no
     })
 
 # The host field: a pattern list, or a `|1|` hash with a 20-byte salt.

@@ -1,0 +1,326 @@
+# projects/ssh/lib/transport/cipher.ritz - encrypted packets after NEWKEYS
+#
+# OpenSSH's two AEAD ciphers frame a packet differently:
+#
+#   aes{128,256}-gcm@openssh.com   the four-byte length stays clear and is the
+#     AAD; the rest is encrypted; a 16-byte tag follows. The nonce is the
+#     four-byte IV and the 64-bit sequence number.
+#   chacha20-poly1305@openssh.com  the length is encrypted with the header key
+#     and the body with the main key; the tag covers both. The nonce is the
+#     sequence number.
+#
+# `Direction` holds one direction's key and IV and seals or opens whole
+# records. Padding is the binary packet protocol's: eight bytes for chacha,
+# sixteen for AES-GCM, never below four.
+
+import cryptosec.aes_gcm { Aes128Gcm, Aes256Gcm }
+import cryptosec.chacha20_poly1305_openssh { ChaCha20Poly1305Openssh }
+import cryptosec.crypto_error { CryptoError }
+import ritzlib.endian { endian_write_u64_be }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec, span_of_bytes }
+import ritzlib.strview { StrView }
+
+import ssh.transport.packet {
+    LENGTH_FIELD, MAX_PACKET_LENGTH, MIN_PADDING, padding_len
+}
+
+const TAG_BYTES: i64 = 16
+const AES_IV_BYTES: i64 = 12
+const AES128_KEY_BYTES: i64 = 16
+const AES256_KEY_BYTES: i64 = 32
+const CHACHA_KEY_BYTES: i64 = 64
+const CHACHA_BLOCK: i64 = 8
+const AES_BLOCK: i64 = 16
+
+# The AEADs the client negotiates.
+pub enum CipherKind
+    Aes128Gcm
+    Aes256Gcm
+    ChaCha20Poly1305
+
+impl CipherKind
+    # The cipher a negotiated name names, or None if it is not one of ours.
+    pub fn by_name(name: StrView) -> Option<CipherKind>
+        match name
+            "aes128-gcm@openssh.com" => Some(CipherKind.Aes128Gcm)
+            "aes256-gcm@openssh.com" => Some(CipherKind.Aes256Gcm)
+            "chacha20-poly1305@openssh.com" => Some(CipherKind.ChaCha20Poly1305)
+            _ => None
+
+    # The key length in bytes.
+    pub fn key_len(self: CipherKind) -> i64
+        match self
+            Aes128Gcm => AES128_KEY_BYTES
+            Aes256Gcm => AES256_KEY_BYTES
+            ChaCha20Poly1305 => CHACHA_KEY_BYTES
+
+    # The IV length in bytes (chacha's nonce is the sequence number).
+    pub fn iv_len(self: CipherKind) -> i64
+        match self
+            Aes128Gcm => AES_IV_BYTES
+            Aes256Gcm => AES_IV_BYTES
+            ChaCha20Poly1305 => 0
+
+    # The block the padding rounds the record up to.
+    fn block_size(self: CipherKind) -> i64
+        match self
+            Aes128Gcm => AES_BLOCK
+            Aes256Gcm => AES_BLOCK
+            ChaCha20Poly1305 => CHACHA_BLOCK
+
+# Why a record could not be sealed or opened.
+pub enum CipherError
+    Unsupported                  # the negotiated name is not implemented
+    BadKeyLength                 # the key is not the cipher's length
+    BadIvLength                  # the IV is not the cipher's length
+    Truncated                    # the record is shorter than its framing
+    BadPadding                   # the padding length is outside its range
+    TooLarge                     # packet_length exceeds the cap
+    AuthenticationFailed         # the AEAD tag did not verify
+    AllocationFailed             # a buffer could not grow
+    Crypto(CryptoError)          # a primitive refused the operation
+
+impl CipherError
+    # A short message for a protocol error.
+    pub fn describe(self: CipherError) -> StrView
+        match self
+            Unsupported => "cipher is not supported"
+            BadKeyLength => "session key has the wrong length"
+            BadIvLength => "session IV has the wrong length"
+            Truncated => "encrypted record is truncated"
+            BadPadding => "encrypted record has bad padding"
+            TooLarge => "encrypted record exceeds the packet cap"
+            AuthenticationFailed => "encrypted record failed authentication"
+            AllocationFailed => "out of memory for an encrypted record"
+            Crypto(_) => "cipher primitive failed"
+
+# What opening a buffer found.
+pub enum OpenOutcome
+    NeedMore
+    Packet
+        payload: Vec<u8>
+        consumed: i64
+
+# One direction's cipher state: the kind, its key and its IV.
+pub struct Direction
+    kind: CipherKind
+    key: [64]u8
+    iv: [12]u8
+
+impl Direction
+    # A direction under `key` (key_len bytes) and `iv` (iv_len bytes).
+    pub fn new(kind: CipherKind, key: [u8], iv: [u8]) -> Result<Direction, CipherError>
+        if key.len != kind.key_len()
+            return Err(CipherError.BadKeyLength)
+        if iv.len != kind.iv_len()
+            return Err(CipherError.BadIvLength)
+        var direction: Direction = Direction { kind: kind, key: [0; 64], iv: [0; 12] }
+        for i in 0..key.len
+            direction.key[i] = key[i]
+        for i in 0..iv.len
+            direction.iv[i] = iv[i]
+        Ok(direction)
+
+    # The block its padding rounds a record up to.
+    pub fn block_size(self: @Direction) -> i64
+        self.kind.block_size()
+
+    # Zero the key in this copy. A caller that matched a direction out of a
+    # field got a copy; wiping it keeps no key on the stack after the packet.
+    pub fn wipe(self: @&Direction)
+        let view: [u8] = @self.key
+        view.secure_zero()
+
+    # A copy whose key is zeroed, to overwrite a stored direction.
+    pub fn wiped(self: @Direction) -> Direction
+        Direction { kind: self.kind, key: [0; 64], iv: [0; 12] }
+
+    # Seal one packet. `padding` must be exactly `padding_len` bytes for the
+    # cipher's block size. Returns the bytes on the wire.
+    pub fn seal(self: @Direction, seq: u64, payload: [u8],
+                padding: [u8]) -> Result<Vec<u8>, CipherError>
+        let pad_len: i64 = padding_len(payload.len, self.kind.block_size())
+        if padding.len != pad_len
+            return Err(CipherError.BadPadding)
+        let packet_length: i64 = 1 + payload.len + pad_len
+        if packet_length > MAX_PACKET_LENGTH
+            return Err(CipherError.TooLarge)
+        match self.kind
+            Aes128Gcm => self.seal_aes(seq, payload, padding, pad_len, packet_length, true)
+            Aes256Gcm => self.seal_aes(seq, payload, padding, pad_len, packet_length, false)
+            ChaCha20Poly1305 => self.seal_chacha(seq, payload, padding, pad_len, packet_length)
+
+    # Open one wire record. NeedMore when the whole record has not arrived.
+    pub fn open(self: @Direction, seq: u64, wire: [u8]) -> Result<OpenOutcome, CipherError>
+        match self.kind
+            Aes128Gcm => self.open_aes(seq, wire, true)
+            Aes256Gcm => self.open_aes(seq, wire, false)
+            ChaCha20Poly1305 => self.open_chacha(seq, wire)
+
+    fn seal_aes(self: @Direction, seq: u64, payload: [u8], padding: [u8],
+                pad_len: i64, packet_length: i64, aes128: bool) -> Result<Vec<u8>, CipherError>
+        var inner: Vec<u8> = vec_new<u8>()
+        if not inner.ensure_cap(packet_length)
+            return Err(CipherError.AllocationFailed)
+        inner.push(pad_len as u8)
+        inner.push_span(payload)
+        inner.push_span(padding)
+        var length_bytes: [4]u8 = [0; 4]
+        write_length(@&length_bytes, packet_length)
+        let nonce: [12]u8 = self.nonce(seq)
+        var ciphertext: Vec<u8> = vec_zeroed<u8>(packet_length)
+        var tag: [16]u8 = [0; 16]
+        if aes128
+            let cipher: Aes128Gcm = Aes128Gcm.new(self.key16())
+            tag = match cipher.seal(nonce, span_of_bytes<[4]u8>(@&length_bytes),
+                                    span_from_vec<u8>(@inner), span_from_vec<u8>(@ciphertext))
+                Ok(value) => value
+                Err(error) => return Err(CipherError.Crypto(error))
+        else
+            let cipher: Aes256Gcm = Aes256Gcm.new(self.key32())
+            tag = match cipher.seal(nonce, span_of_bytes<[4]u8>(@&length_bytes),
+                                    span_from_vec<u8>(@inner), span_from_vec<u8>(@ciphertext))
+                Ok(value) => value
+                Err(error) => return Err(CipherError.Crypto(error))
+        var wire: Vec<u8> = vec_new<u8>()
+        if not wire.ensure_cap(LENGTH_FIELD + packet_length + TAG_BYTES)
+            return Err(CipherError.AllocationFailed)
+        wire.push_span(span_of_bytes<[4]u8>(@&length_bytes))
+        wire.push_span(span_from_vec<u8>(@ciphertext))
+        wire.push_span(span_of_bytes<[16]u8>(@&tag))
+        Ok(wire)
+
+    fn open_aes(self: @Direction, seq: u64, wire: [u8],
+                aes128: bool) -> Result<OpenOutcome, CipherError>
+        if wire.len < LENGTH_FIELD + TAG_BYTES
+            return Ok(OpenOutcome.NeedMore)
+        let packet_length: i64 = record_length(wire)
+        if packet_length > MAX_PACKET_LENGTH
+            return Err(CipherError.TooLarge)
+        if packet_length < MIN_PADDING + 1
+            return Err(CipherError.BadPadding)
+        let total: i64 = LENGTH_FIELD + packet_length + TAG_BYTES
+        if wire.len < total
+            return Ok(OpenOutcome.NeedMore)
+        let aad: [u8] = wire.slice(0, LENGTH_FIELD)
+        let ciphertext: [u8] = wire.slice(LENGTH_FIELD, LENGTH_FIELD + packet_length)
+        let tag_slice: [u8] = wire.slice(LENGTH_FIELD + packet_length, total)
+        var tag: [16]u8 = [0; 16]
+        for i in 0..TAG_BYTES
+            tag[i] = tag_slice[i]
+        let nonce: [12]u8 = self.nonce(seq)
+        var plaintext: Vec<u8> = vec_zeroed<u8>(packet_length)
+        if aes128
+            let cipher: Aes128Gcm = Aes128Gcm.new(self.key16())
+            match cipher.open(nonce, aad, ciphertext, tag, span_from_vec<u8>(@plaintext))
+                Ok(_) => pass
+                Err(error) => return Err(CipherError.Crypto(error))
+        else
+            let cipher: Aes256Gcm = Aes256Gcm.new(self.key32())
+            match cipher.open(nonce, aad, ciphertext, tag, span_from_vec<u8>(@plaintext))
+                Ok(_) => pass
+                Err(error) => return Err(CipherError.Crypto(error))
+        let pad_len: i64 = plaintext.get(0) as i64
+        let payload_len: i64 = packet_length - 1 - pad_len
+        if pad_len < MIN_PADDING or payload_len < 0
+            return Err(CipherError.BadPadding)
+        let payload: Vec<u8> = plaintext.slice(1, 1 + payload_len)
+        Ok(OpenOutcome.Packet { payload: payload, consumed: total })
+
+    fn seal_chacha(self: @Direction, seq: u64, payload: [u8], padding: [u8],
+                   pad_len: i64, packet_length: i64) -> Result<Vec<u8>, CipherError>
+        let plain_len: i64 = LENGTH_FIELD + packet_length
+        var plaintext: Vec<u8> = vec_new<u8>()
+        if not plaintext.ensure_cap(plain_len)
+            return Err(CipherError.AllocationFailed)
+        var length_bytes: [4]u8 = [0; 4]
+        write_length(@&length_bytes, packet_length)
+        plaintext.push_span(span_of_bytes<[4]u8>(@&length_bytes))
+        plaintext.push(pad_len as u8)
+        plaintext.push_span(payload)
+        plaintext.push_span(padding)
+        var ciphertext: Vec<u8> = vec_zeroed<u8>(plain_len)
+        let cipher: ChaCha20Poly1305Openssh = ChaCha20Poly1305Openssh.new(self.key64())
+        var tag: [16]u8 = match cipher.seal(seq, span_from_vec<u8>(@plaintext),
+                                            span_from_vec<u8>(@ciphertext))
+            Ok(value) => value
+            Err(error) => return Err(CipherError.Crypto(error))
+        var wire: Vec<u8> = vec_new<u8>()
+        if not wire.ensure_cap(plain_len + TAG_BYTES)
+            return Err(CipherError.AllocationFailed)
+        wire.push_span(span_from_vec<u8>(@ciphertext))
+        wire.push_span(span_of_bytes<[16]u8>(@&tag))
+        Ok(wire)
+
+    fn open_chacha(self: @Direction, seq: u64, wire: [u8]) -> Result<OpenOutcome, CipherError>
+        if wire.len < LENGTH_FIELD + TAG_BYTES
+            return Ok(OpenOutcome.NeedMore)
+        var enc_len: [4]u8 = [0; 4]
+        for i in 0..4
+            enc_len[i] = wire[i]
+        let cipher: ChaCha20Poly1305Openssh = ChaCha20Poly1305Openssh.new(self.key64())
+        let packet_length: i64 = cipher.open_length(seq, enc_len) as i64
+        if packet_length > MAX_PACKET_LENGTH
+            return Err(CipherError.TooLarge)
+        if packet_length < MIN_PADDING + 1
+            return Err(CipherError.BadPadding)
+        let plain_len: i64 = LENGTH_FIELD + packet_length
+        let total: i64 = plain_len + TAG_BYTES
+        if wire.len < total
+            return Ok(OpenOutcome.NeedMore)
+        let ciphertext: [u8] = wire.slice(0, plain_len)
+        let tag_slice: [u8] = wire.slice(plain_len, total)
+        var tag: [16]u8 = [0; 16]
+        for i in 0..TAG_BYTES
+            tag[i] = tag_slice[i]
+        var plaintext: Vec<u8> = vec_zeroed<u8>(plain_len)
+        match cipher.open(seq, ciphertext, tag, span_from_vec<u8>(@plaintext))
+            Ok(_) => pass
+            Err(error) => return Err(CipherError.Crypto(error))
+        let pad_len: i64 = plaintext.get(LENGTH_FIELD) as i64
+        let payload_len: i64 = packet_length - 1 - pad_len
+        if pad_len < MIN_PADDING or payload_len < 0
+            return Err(CipherError.BadPadding)
+        let payload: Vec<u8> = plaintext.slice(LENGTH_FIELD + 1, LENGTH_FIELD + 1 + payload_len)
+        Ok(OpenOutcome.Packet { payload: payload, consumed: total })
+
+    # The AES-GCM nonce: the four-byte IV and the big-endian sequence number.
+    fn nonce(self: @Direction, seq: u64) -> [12]u8
+        var out: [12]u8 = [0; 12]
+        for i in 0..4
+            out[i] = self.iv[i]
+        endian_write_u64_be(@out, 4, seq)
+        out
+
+    fn key16(self: @Direction) -> [16]u8
+        var out: [16]u8 = [0; 16]
+        for i in 0..16
+            out[i] = self.key[i]
+        out
+
+    fn key32(self: @Direction) -> [32]u8
+        var out: [32]u8 = [0; 32]
+        for i in 0..32
+            out[i] = self.key[i]
+        out
+
+    fn key64(self: @Direction) -> [64]u8
+        var out: [64]u8 = [0; 64]
+        for i in 0..64
+            out[i] = self.key[i]
+        out
+
+fn write_length(out: @&[4]u8, value: i64)
+    out[0] = (value >> 24) as u8
+    out[1] = (value >> 16) as u8
+    out[2] = (value >> 8) as u8
+    out[3] = value as u8
+
+fn record_length(wire: [u8]) -> i64
+    var value: i64 = 0
+    for i in 0..4
+        value = (value << 8) | (wire[i] as i64)
+    value

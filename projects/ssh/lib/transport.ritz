@@ -1,0 +1,549 @@
+# projects/ssh/lib/transport.ritz - the sans-IO SSH transport state machine
+#
+# One client connection, fed bytes and returning bytes plus events. It owns no
+# socket, clock or random source: `feed` appends what arrived, `advance` takes
+# the current time and an `Rng` and moves as far as whole messages allow, and
+# `take_output` drains what should be sent. The sequence is:
+#
+#   version exchange -> KEXINIT -> curve25519 exchange -> NEWKEYS
+#
+# with strict KEX (CVE-2023-48795, "Terrapin") required: a non-KEX message
+# during a key exchange aborts, sequence numbers reset at NEWKEYS, and a server
+# without the kex-strict-s marker is refused. After the keys exist, packets are
+# sealed with the negotiated AEAD. A rekey starts after 1 GiB or one hour from
+# either side.
+#
+# The host key is verified over the exchange hash before NEWKEYS; an unknown
+# key raises AskTrustOnFirstUse with its fingerprint, and a key known for the
+# host but different is a hard HostKeyMismatch naming the known_hosts line.
+
+import cryptosec.x25519 { X25519Secret }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview, span_from_vec, span_of_bytes }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import ssh.ident { client_identification }
+import ssh.known_hosts { Entry, HostKeyVerdict, check }
+import ssh.transport.cipher { CipherError, CipherKind, Direction, OpenOutcome }
+import ssh.transport.kdf {
+    KdfError, LETTER_IV_C2S, LETTER_IV_S2C, LETTER_KEY_C2S, LETTER_KEY_S2C, derive_key
+}
+import ssh.transport.kex {
+    EcdhReply, Finished, KexContext, KexError, client_point, complete,
+    encode_ecdh_init, encode_newkeys
+}
+import ssh.transport.kexinit { KexInit, KexInitError, Negotiated, negotiate }
+import ssh.transport.messages { DisconnectMessage, MessageError, MessageType }
+import ssh.transport.packet {
+    DecodeOutcome, PacketError, Sequence, decode, encode, padding_len
+}
+import ssh.transport.state {
+    Directions, Incoming, IncomingPacket, Phase, tr_copy, tr_fingerprint,
+    tr_random
+}
+import ssh.transport.version { VersionOutcome, parse_identification }
+
+pub import ssh.transport.events { HostPolicy, Rng, TransportError, TransportEvent }
+
+# Rekey when either threshold has passed since the last NEWKEYS.
+pub const REKEY_BYTES: i64 = 1_073_741_824
+pub const REKEY_MS: i64 = 3_600_000
+# The block size before a cipher is negotiated (RFC 4253 §6).
+const CLEAR_BLOCK: i64 = 8
+const COOKIE_BYTES: i64 = 16
+const HASH_BYTES: i64 = 32
+
+# Where random bytes come from; the binary uses the system CSPRNG, a test a
+# fixed sequence.
+pub struct Transport<R: Rng>
+    rng: R
+    phase: Phase
+    inbound: Vec<u8>
+    outbound: Vec<u8>
+    events: Vec<TransportEvent>
+    policy: HostPolicy
+    client_version: Vec<u8>
+    server_version: Vec<u8>
+    client_kexinit: Vec<u8>
+    server_kexinit: Vec<u8>
+    secret_bytes: [32]u8
+    client_public: [32]u8
+    session_id: [32]u8
+    session_id_set: bool
+    ignore_next_kex_packet: bool
+    send_seq: Sequence
+    recv_seq: Sequence
+    send_direction: Option<Direction>
+    recv_direction: Option<Direction>
+    pending_recv_direction: Option<Direction>
+    cipher_c2s: CipherKind
+    cipher_s2c: CipherKind
+    last_kex_ms: i64
+    bytes_since_kex: i64
+
+# Start a connection: queue the client identification line and our KEXINIT.
+# `policy` decides host-key checking; `now_ms` starts the rekey clock.
+pub fn start<R: Rng>(rng: R, policy: HostPolicy,
+                     now_ms: i64) -> Result<Transport<R>, TransportError>
+    var cookie: [16]u8 = [0; 16]
+    match rng.fill(span_of_bytes<[16]u8>(@&cookie))
+        Ok(_) => pass
+        Err(error) => return Err(TransportError.Rng(error))
+    let kexinit: Vec<u8> = match KexInit.encode_client(cookie)
+        Ok(bytes) => bytes
+        Err(error) => return Err(TransportError.KexInit(error))
+    var client_version: Vec<u8> = vec_new<u8>()
+    client_version.push_span(client_identification().as_bytes())
+    var transport: Transport<R> = Transport {
+        rng: rng,
+        phase: Phase.Version,
+        inbound: vec_new<u8>(),
+        outbound: vec_new<u8>(),
+        events: vec_new<TransportEvent>(),
+        policy: policy,
+        client_version: client_version,
+        server_version: vec_new<u8>(),
+        client_kexinit: kexinit,
+        server_kexinit: vec_new<u8>(),
+        secret_bytes: [0; 32],
+        client_public: [0; 32],
+        session_id: [0; 32],
+        session_id_set: false,
+        ignore_next_kex_packet: false,
+        send_seq: Sequence.new(),
+        recv_seq: Sequence.new(),
+        send_direction: None,
+        recv_direction: None,
+        pending_recv_direction: None,
+        cipher_c2s: CipherKind.Aes128Gcm,
+        cipher_s2c: CipherKind.Aes128Gcm,
+        last_kex_ms: now_ms,
+        bytes_since_kex: 0
+    }
+    transport.outbound.push_span(span_from_strview("SSH-2.0-ritz_ssh_0.1\r\n"))
+    let first_kexinit: Vec<u8> = transport.client_kexinit.slice(0, transport.client_kexinit.len())
+    transport.queue_packet(span_from_vec<u8>(@first_kexinit))?
+    Ok(transport)
+
+impl<R: Rng> Transport<R>
+    # Append bytes that arrived from the socket.
+    pub fn feed(self: @&Transport<R>, input: [u8])
+        self.inbound.push_span(input)
+
+    # Bytes to send, moved out of the transport.
+    pub fn take_output(self: @&Transport<R>) -> Vec<u8>
+        let out: Vec<u8> = self.outbound.slice(0, self.outbound.len())
+        self.outbound.clear()
+        out
+
+    # The next completed event, or None.
+    pub fn next(self: @&Transport<R>) -> Option<TransportEvent>
+        if self.events.is_empty()
+            return None
+        Some(self.events.remove(0))
+
+    # True once a key exchange has completed.
+    pub fn established(self: @Transport<R>) -> bool
+        match self.phase
+            Established => true
+            Version | WaitKexInit | WaitReply | WaitNewKeys | Closed => false
+
+    # The server's identification line, without CR LF.
+    pub fn server_identification(self: @Transport<R>) -> StrView
+        let bytes: [u8] = span_from_vec<u8>(@self.server_version)
+        bytes.as_strview()
+
+    # Advance as far as the buffered bytes allow. `now_ms` drives rekeying.
+    pub fn advance(self: @&Transport<R>, now_ms: i64) -> Result<(), TransportError>
+        loop
+            match self.phase
+                Closed => return Ok(())
+                Version =>
+                    if not self.advance_version()?
+                        return Ok(())
+                WaitKexInit =>
+                    if not self.advance_kexinit(now_ms)?
+                        return Ok(())
+                WaitReply =>
+                    if not self.advance_reply(now_ms)?
+                        return Ok(())
+                WaitNewKeys =>
+                    if not self.advance_newkeys(now_ms)?
+                        return Ok(())
+                Established =>
+                    if not self.advance_established(now_ms)?
+                        return Ok(())
+
+    # One packet that is whole in the inbound buffer, plaintext or decrypted.
+    fn next_packet(self: @&Transport<R>) -> Result<Incoming, TransportError>
+        match self.recv_direction
+            Some(stored) =>
+                var direction: Direction = stored
+                match direction.open(self.recv_seq.peek(), span_from_vec<u8>(@self.inbound))
+                    Ok(outcome) =>
+                        match outcome
+                            OpenOutcome.NeedMore => Ok(Incoming.NeedMore)
+                            OpenOutcome.Packet(payload, consumed) =>
+                                direction.wipe()
+                                let packet: IncomingPacket = IncomingPacket {
+                                    payload: payload, consumed: consumed
+                                }
+                                Ok(Incoming.Packet(packet))
+                    Err(error) =>
+                        direction.wipe()
+                        Err(TransportError.Cipher(error))
+            None =>
+                match decode(span_from_vec<u8>(@self.inbound), CLEAR_BLOCK)
+                    Ok(outcome) =>
+                        match outcome
+                            DecodeOutcome.NeedMore => Ok(Incoming.NeedMore)
+                            DecodeOutcome.Ready(packet) =>
+                                Ok(Incoming.Packet(IncomingPacket {
+                                    payload: tr_copy(packet.payload()),
+                                    consumed: packet.consumed()
+                                }))
+                    Err(error) => Err(TransportError.Packet(error))
+
+    # Drop the front `consumed` bytes, advance the sequence and the rekey
+    # byte count.
+    fn consume_incoming(self: @&Transport<R>, consumed: i64)
+        if consumed >= self.inbound.len()
+            self.inbound.clear()
+        else
+            let rest: Vec<u8> = self.inbound.slice(consumed, self.inbound.len())
+            self.inbound = rest
+        self.recv_seq.take()
+        self.bytes_since_kex += consumed
+
+    fn advance_version(self: @&Transport<R>) -> Result<bool, TransportError>
+        let outcome: VersionOutcome = match parse_identification(span_from_vec<u8>(@self.inbound))
+            Ok(value) => value
+            Err(error) => return Err(TransportError.Version(error))
+        match outcome
+            VersionOutcome.NeedMore => Ok(false)
+            VersionOutcome.Done(remote) =>
+                let identification: [u8] = remote.identification().as_bytes()
+                let server_version: Vec<u8> = tr_copy(identification)
+                let consumed: i64 = remote.consumed()
+                self.server_version = server_version
+                self.remove_front(consumed)
+                self.phase = Phase.WaitKexInit
+                self.events.push(TransportEvent.VersionExchanged)
+                Ok(true)
+
+    fn advance_kexinit(self: @&Transport<R>, now_ms: i64) -> Result<bool, TransportError>
+        let incoming: IncomingPacket = match self.next_packet()?
+            Incoming.NeedMore => return Ok(false)
+            Incoming.Packet(packet) => packet
+        if incoming.payload.len == 0
+            return Err(TransportError.UnexpectedMessage(0))
+        let kind: u8 = incoming.payload[0]
+        self.consume_incoming(incoming.consumed)
+        if kind == MessageType.Disconnect.number()
+            return self.handle_disconnect(incoming.payload)
+        if kind != MessageType.KexInit.number()
+            return Err(TransportError.StrictKexViolation)
+        self.begin_kex_init(incoming.payload, now_ms)?
+        Ok(true)
+
+    fn begin_kex_init(self: @&Transport<R>,
+                              server_payload: Vec<u8>, now_ms: i64) -> Result<(), TransportError>
+        let client: KexInit = match KexInit.parse(span_from_vec<u8>(@self.client_kexinit))
+            Ok(value) => value
+            Err(error) => return Err(TransportError.KexInit(error))
+        let server: KexInit = match KexInit.parse(span_from_vec<u8>(@server_payload))
+            Ok(value) => value
+            Err(error) => return Err(TransportError.KexInit(error))
+        let agreed: Negotiated = match negotiate(@client, @server)
+            Ok(value) => value
+            Err(error) => return Err(TransportError.KexInit(error))
+        self.cipher_c2s = match CipherKind.by_name(agreed.cipher_c2s())
+            Some(kind) => kind
+            None => return Err(TransportError.KexInit(KexInitError.NoCommonCipher))
+        self.cipher_s2c = match CipherKind.by_name(agreed.cipher_s2c())
+            Some(kind) => kind
+            None => return Err(TransportError.KexInit(KexInitError.NoCommonCipher))
+        self.ignore_next_kex_packet = agreed.ignore_next_packet()
+        self.server_kexinit = server_payload
+        var seed: [32]u8 = [0; 32]
+        match self.rng.fill(span_of_bytes<[32]u8>(@&seed))
+            Ok(_) => pass
+            Err(error) => return Err(TransportError.Rng(error))
+        for i in 0..HASH_BYTES
+            self.secret_bytes[i] = seed[i]
+        let secret: X25519Secret = X25519Secret.from_bytes(seed)
+        let point: [32]u8 = client_point(@secret)
+        for i in 0..HASH_BYTES
+            self.client_public[i] = point[i]
+        let init_payload: Vec<u8> = match encode_ecdh_init(point)
+            Ok(value) => value
+            Err(error) => return Err(TransportError.Kex(error))
+        self.queue_packet(span_from_vec<u8>(@init_payload))?
+        self.phase = Phase.WaitReply
+        Ok(())
+
+    fn advance_reply(self: @&Transport<R>, now_ms: i64) -> Result<bool, TransportError>
+        let incoming: IncomingPacket = match self.next_packet()?
+            Incoming.NeedMore => return Ok(false)
+            Incoming.Packet(packet) => packet
+        if incoming.payload.len == 0
+            return Err(TransportError.UnexpectedMessage(0))
+        let kind: u8 = incoming.payload[0]
+        self.consume_incoming(incoming.consumed)
+        if kind == MessageType.Disconnect.number()
+            return self.handle_disconnect(incoming.payload)
+        if self.ignore_next_kex_packet
+            self.ignore_next_kex_packet = false
+            return Ok(true)
+        if kind != MessageType.KexEcdhReply.number()
+            return Err(TransportError.StrictKexViolation)
+        self.finish_kex(incoming.payload, now_ms)?
+        Ok(true)
+
+    fn finish_kex(self: @&Transport<R>,
+                          reply_payload: Vec<u8>, now_ms: i64) -> Result<(), TransportError>
+        let reply: EcdhReply = match EcdhReply.parse(span_from_vec<u8>(@reply_payload))
+            Ok(value) => value
+            Err(error) => return Err(TransportError.Kex(error))
+        let context: KexContext = KexContext {
+            client_version: span_from_vec<u8>(@self.client_version),
+            server_version: span_from_vec<u8>(@self.server_version),
+            client_kexinit: span_from_vec<u8>(@self.client_kexinit),
+            server_kexinit: span_from_vec<u8>(@self.server_kexinit)
+        }
+        let secret: X25519Secret = X25519Secret.from_bytes(self.secret_bytes)
+        let finished: Finished = match complete(@secret, self.client_public, @reply, @context)
+            Ok(value) => value
+            Err(error) => return Err(TransportError.Kex(error))
+        # RFC 4253 7.2: the session identifier is the FIRST exchange hash and
+        # stays fixed across rekeys, while H itself changes each time.
+        if not self.session_id_set
+            let first_hash: [u8] = finished.hash()
+            for i in 0..HASH_BYTES
+                self.session_id[i] = first_hash[i]
+            self.session_id_set = true
+        self.wipe_secret()
+        self.host_key_ok(reply.host_key)?
+        let directions: Directions = self.derive_directions(@finished)?
+        let newkeys: Vec<u8> = encode_newkeys()
+        self.queue_packet(span_from_vec<u8>(@newkeys))?
+        self.send_seq.reset()
+        self.send_direction = Some(directions.send)
+        self.pending_recv_direction = Some(directions.recv)
+        self.phase = Phase.WaitNewKeys
+        Ok(())
+
+    fn advance_newkeys(self: @&Transport<R>, now_ms: i64) -> Result<bool, TransportError>
+        let incoming: IncomingPacket = match self.next_packet()?
+            Incoming.NeedMore => return Ok(false)
+            Incoming.Packet(packet) => packet
+        if incoming.payload.len == 0
+            return Err(TransportError.UnexpectedMessage(0))
+        let kind: u8 = incoming.payload[0]
+        self.consume_incoming(incoming.consumed)
+        if kind == MessageType.Disconnect.number()
+            return self.handle_disconnect(incoming.payload)
+        if kind != MessageType.NewKeys.number()
+            return Err(TransportError.StrictKexViolation)
+        self.recv_seq.reset()
+        self.recv_direction = self.pending_recv_direction
+        self.pending_recv_direction = None
+        self.phase = Phase.Established
+        self.last_kex_ms = now_ms
+        self.bytes_since_kex = 0
+        self.events.push(TransportEvent.KeyEstablished)
+        Ok(false)
+
+    fn advance_established(self: @&Transport<R>, now_ms: i64) -> Result<bool, TransportError>
+        if self.rekey_due(now_ms)
+            self.begin_rekey()?
+            return Ok(true)
+        let incoming: IncomingPacket = match self.next_packet()?
+            Incoming.NeedMore => return Ok(false)
+            Incoming.Packet(packet) => packet
+        if incoming.payload.len == 0
+            return Err(TransportError.UnexpectedMessage(0))
+        let kind: u8 = incoming.payload[0]
+        self.consume_incoming(incoming.consumed)
+        match kind
+            1 =>
+                self.handle_disconnect(incoming.payload)
+            2 => Ok(true)   # IGNORE
+            4 => Ok(true)   # DEBUG
+            3 => Ok(true)   # UNIMPLEMENTED
+            20 =>
+                self.begin_rekey_from_peer(incoming.payload, now_ms)?
+                Ok(true)
+            21 =>
+                Err(TransportError.UnexpectedMessage(21))
+            _ =>
+                let message_type: u8 = kind
+                self.events.push(TransportEvent.Packet {
+                    message_type: message_type,
+                    payload: incoming.payload
+                })
+                Ok(true)
+
+    # Start a rekey because a threshold passed: send our KEXINIT.
+    fn begin_rekey(self: @&Transport<R>) -> Result<(), TransportError>
+        self.bytes_since_kex = 0
+        let kexinit: Vec<u8> = self.new_kexinit()?
+        self.client_kexinit = kexinit
+        let ours: Vec<u8> = self.client_kexinit.slice(0, self.client_kexinit.len())
+        self.queue_packet(span_from_vec<u8>(@ours))?
+        self.phase = Phase.WaitKexInit
+        self.events.push(TransportEvent.NeedRekey)
+        Ok(())
+
+    # The peer sent KEXINIT: answer with ours, then start the exchange.
+    fn begin_rekey_from_peer(self: @&Transport<R>, server_payload: Vec<u8>,
+                             now_ms: i64) -> Result<(), TransportError>
+        let kexinit: Vec<u8> = self.new_kexinit()?
+        self.client_kexinit = kexinit
+        let ours: Vec<u8> = self.client_kexinit.slice(0, self.client_kexinit.len())
+        self.queue_packet(span_from_vec<u8>(@ours))?
+        self.begin_kex_init(server_payload, now_ms)
+
+    fn new_kexinit(self: @&Transport<R>) -> Result<Vec<u8>, TransportError>
+        var cookie: [16]u8 = [0; 16]
+        match self.rng.fill(span_of_bytes<[16]u8>(@&cookie))
+            Ok(_) => pass
+            Err(error) => return Err(TransportError.Rng(error))
+        match KexInit.encode_client(cookie)
+            Ok(bytes) => Ok(bytes)
+            Err(error) => Err(TransportError.KexInit(error))
+
+    # Move `consumed` bytes off the front of the inbound buffer.
+    fn remove_front(self: @&Transport<R>, consumed: i64)
+        if consumed >= self.inbound.len()
+            self.inbound.clear()
+        else
+            let rest: Vec<u8> = self.inbound.slice(consumed, self.inbound.len())
+            self.inbound = rest
+
+    fn handle_disconnect(self: @&Transport<R>, payload: Vec<u8>) -> Result<bool, TransportError>
+        let message: DisconnectMessage = match DisconnectMessage.parse(span_from_vec<u8>(@payload))
+            Ok(value) => value
+            Err(error) => return Err(TransportError.Message(error))
+        let reason: u32 = message.reason().number()
+        let description: String = string_from(message.description())
+        self.events.push(TransportEvent.Disconnected {
+            reason: reason,
+            description: description
+        })
+        self.phase = Phase.Closed
+        Ok(false)
+
+    # Apply the host policy to the server's key and record a first contact.
+    fn host_key_ok(self: @&Transport<R>, host_key: [u8]) -> Result<(), TransportError>
+        match self.policy
+            AcceptAny => Ok(())
+            Pinned { host, port, entries } =>
+                match check(entries, host, port, host_key)
+                    HostKeyVerdict.Match => Ok(())
+                    HostKeyVerdict.Unknown =>
+                        self.events.push(TransportEvent.HostKeyUnknown(tr_fingerprint(host_key)))
+                        Ok(())
+                    HostKeyVerdict.Mismatch(line) =>
+                        Err(TransportError.HostKeyMismatch { line: line })
+                    HostKeyVerdict.Revoked(line) =>
+                        Err(TransportError.HostKeyRevoked { line: line })
+
+    # Derive one direction's key and IV under its own lengths.
+    fn direction_for(self: @&Transport<R>, kind: CipherKind, shared: [u8],
+                     hash: [32]u8, session_id: [32]u8, key_letter: u8,
+                     iv_letter: u8) -> Result<Direction, TransportError>
+        let key: Vec<u8> = match derive_key(shared, hash, key_letter,
+                                            session_id, kind.key_len())
+            Ok(value) => value
+            Err(error) => return Err(TransportError.Kdf(error))
+        let iv: Vec<u8> = match derive_key(shared, hash, iv_letter,
+                                           session_id, kind.iv_len())
+            Ok(value) => value
+            Err(error) => return Err(TransportError.Kdf(error))
+        let direction: Direction = match Direction.new(kind,
+                                                       span_from_vec<u8>(@key),
+                                                       span_from_vec<u8>(@iv))
+            Ok(value) => value
+            Err(error) => return Err(TransportError.Cipher(error))
+        let key_view: [u8] = span_from_vec<u8>(@key)
+        key_view.secure_zero()
+        Ok(direction)
+
+    # Derive both directions from the finished exchange.
+    fn derive_directions(self: @&Transport<R>,
+                         finished: @Finished) -> Result<Directions, TransportError>
+        let hash_view: [u8] = finished.hash()
+        var hash: [32]u8 = [0; 32]
+        for i in 0..HASH_BYTES
+            hash[i] = hash_view[i]
+        let session: [32]u8 = self.session_id
+        let shared_wire: Vec<u8> = finished.shared_wire()
+        let shared: [u8] = span_from_vec<u8>(@shared_wire)
+        let send: Direction = self.direction_for(self.cipher_c2s, shared, hash,
+                                                 session, LETTER_KEY_C2S,
+                                                 LETTER_IV_C2S)?
+        let recv: Direction = self.direction_for(self.cipher_s2c, shared, hash,
+                                                 session, LETTER_KEY_S2C,
+                                                 LETTER_IV_S2C)?
+        let shared_view: [u8] = span_from_vec<u8>(@shared_wire)
+        shared_view.secure_zero()
+        Ok(Directions { send: send, recv: recv })
+
+    fn wipe_secret(self: @&Transport<R>)
+        let view: [u8] = @self.secret_bytes
+        view.secure_zero()
+
+    fn wipe_directions(self: @&Transport<R>)
+        match self.send_direction
+            Some(direction) => self.send_direction = Some(direction.wiped())
+            None => pass
+        match self.recv_direction
+            Some(direction) => self.recv_direction = Some(direction.wiped())
+            None => pass
+        match self.pending_recv_direction
+            Some(direction) => self.pending_recv_direction = Some(direction.wiped())
+            None => pass
+
+    fn rekey_due(self: @Transport<R>, now_ms: i64) -> bool
+        if self.bytes_since_kex >= REKEY_BYTES
+            return true
+        now_ms - self.last_kex_ms >= REKEY_MS
+
+    # Queue one message, sealed if a cipher is active. The sequence advances
+    # and the record counts toward the rekey threshold.
+    fn queue_packet(self: @&Transport<R>, payload: [u8]) -> Result<(), TransportError>
+        let seq: u64 = self.send_seq.peek()
+        var wire: Vec<u8> = vec_new<u8>()
+        match self.send_direction
+            Some(stored) =>
+                var direction: Direction = stored
+                let block: i64 = direction.block_size()
+                let pad_len: i64 = padding_len(payload.len, block)
+                let padding: Vec<u8> = tr_random(@&self.rng, pad_len)?
+                wire = match direction.seal(seq, payload, span_from_vec<u8>(@padding))
+                    Ok(bytes) =>
+                        direction.wipe()
+                        bytes
+                    Err(error) =>
+                        direction.wipe()
+                        return Err(TransportError.Cipher(error))
+            None =>
+                let pad_len: i64 = padding_len(payload.len, CLEAR_BLOCK)
+                let padding: Vec<u8> = tr_random(@&self.rng, pad_len)?
+                wire = match encode(payload, span_from_vec<u8>(@padding), CLEAR_BLOCK)
+                    Ok(bytes) => bytes
+                    Err(error) => return Err(TransportError.Packet(error))
+        self.send_seq.take()
+        self.bytes_since_kex += wire.len()
+        self.outbound.push_span(span_from_vec<u8>(@wire))
+        Ok(())
+
+impl<R: Rng> Drop for Transport<R>
+    fn drop(self: @&Transport<R>)
+        self.wipe_secret()
+        self.wipe_directions()
+
