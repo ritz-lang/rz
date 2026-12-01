@@ -33,6 +33,7 @@ import boot_abi.handoff {
 }
 import boot_abi.elf64 { Elf64Ehdr, Elf64Phdr, Elf64Shdr, Elf64Sym, ELF_MAGIC, ELF64_EHDR_SIZE, ELF64_PHDR_SIZE, PT_LOAD, SHT_SYMTAB }
 import boot_abi.load_range { LoadRange, load_range_empty }
+import boot_abi.file_read { ReadError, read_exactly }
 import ritzlib.option
 import ritzlib.result
 import boot_abi.serial { serial_init, serial_print_sv, print_hex_prefix, serial_print_udec }
@@ -316,7 +317,6 @@ const PTE_GLOBAL: u64 = 256
 const PTE_NO_EXECUTE: u64 = 0x8000000000000000
 
 const KERNEL_VIRT_BASE: u64 = 0xFFFFFFFF80000000
-const KERNEL_PHYS_BASE: u64 = 0x100000
 
 # ============================================================================
 # UEFI Service Calls
@@ -359,6 +359,50 @@ fn efi_exit_boot_services(map_key: u64) -> u64
 
 fn efi_allocate_pages(alloc_type: u32, mem_type: u32, pages: u64, addr: *u64) -> u64
     return (g_boot_services.allocate_pages as EfiFn4)(alloc_type as u64, mem_type as u64, pages, addr as u64)
+
+# ============================================================================
+# The loader's visible ladder
+#
+# The gradient init_graphics draws is the loader's last visible act on a machine
+# with no COM1 (the Acer): firmware's text console is the only channel until
+# the kernel's framebuffer console starts, so every stage and every fatal return
+# is mirrored to it. ConOut is firmware's and dies with ExitBootServices; that
+# one success is paint_kernel_jump_marker's framebuffer square instead.
+# ============================================================================
+
+var g_console_ok: bool = true
+var g_console_buf: [192]u16
+
+fn conout_say(s: StrView)
+    if not g_console_ok or s.len + 1 > 192
+        return
+    let st: *EfiSystemTable = g_system_table
+    if st == 0 as *EfiSystemTable or st.con_out == 0 as *EfiSimpleTextOutput
+        return
+    ascii_to_ucs2(s, @g_console_buf[0])
+    (st.con_out.output_string as EfiFn2)(st.con_out as u64, @g_console_buf[0] as u64)
+
+# Report the boot's next visible stage: the serial log and the firmware console.
+fn stage(what: StrView)
+    serial_print_sv("  [stage] ")
+    serial_print_sv(what)
+    serial_print_sv("\n")
+    conout_say("harland loader: ")
+    conout_say(what)
+    conout_say("\n")
+
+# The loader's final rung, painted on the GOP framebuffer: a white 48x48 square
+# at (16,16), white in both pixel formats. Called after ExitBootServices (ConOut
+# is gone) and before load_page_tables (the loader's own tables, unlike
+# firmware's, do not map the framebuffer).
+fn paint_kernel_jump_marker()
+    if fb_addr == 0
+        return
+    let fb: *u32 = fb_addr as *u32
+    let stride: u64 = (fb_pitch / 4) as u64
+    for y in 16..64
+        for x in 16..64
+            *(fb + (y as u64) * stride + (x as u64)) = 0xFFFFFF
 
 # ============================================================================
 # Page Table Setup
@@ -853,8 +897,14 @@ var file_info_buffer: [256]u8
 # What load_kernel_from_fs found.
 enum KernelLoad
     Loaded      # kernel_buffer holds the file; its physical range is ours
-    Absent      # no readable kernel: the loader runs alone (test mode)
-    Refused     # the kernel's physical range could not be claimed: stop
+    Absent      # no volume holds the kernel: stop, never jump blind
+    Refused     # the kernel is here but this boot cannot use it: stop
+
+# What one volume had.
+enum KernelOnVolume
+    Loaded      # kernel_buffer and initramfs hold this volume's files
+    NoKernel    # no \harland\kernel.elf on it: try the next volume
+    Refused     # the kernel is here but unusable: stop
 
 # ----------------------------------------------------------------------------
 # The kernel's physical range (AGAST #5009)
@@ -874,6 +924,9 @@ enum KernelLoad
 
 # The first page of the kernel file: its ELF header and program header table.
 const KERNEL_HEADER_MAX: u64 = 4096
+# A file size past this is a corrupt FileInfo, not the 3 MiB kernel or the
+# ~31 MiB initramfs: page-rounding it could wrap before the allocation.
+const BOOT_FILE_MAX: u64 = 0x40000000
 var kernel_header: [4096]u8
 var kernel_range: LoadRange = LoadRange { lo: 0xFFFFFFFFFFFFFFFF, hi: 0 }
 
@@ -964,11 +1017,26 @@ fn fault_kernel_reserve(root_file: u64, r: @LoadRange)
     print_hex_prefix(status)
     serial_print_sv("\n")
 
+# Load the kernel and initramfs from the volume the loader itself came from,
+# or, failing that, from any volume that holds \harland\kernel.elf. Firmware
+# reports every SimpleFileSystem volume, and a laptop's internal ESP sits
+# beside the boot stick and may come first: a volume without the kernel is
+# skipped, never taken as "no kernel".
 fn load_kernel_from_fs() -> KernelLoad
     serial_print_sv("  Loading kernel from filesystem...\n")
     init_kernel_path()
 
-    # Find filesystem handles using LocateHandleBuffer
+    let own: u64 = boot_volume()
+    if own != 0
+        serial_print_sv("    Trying the boot volume at ")
+        print_hex_prefix(own)
+        serial_print_sv("\n")
+        match load_kernel_from_volume(own)
+            KernelOnVolume.Loaded => return KernelLoad.Loaded
+            KernelOnVolume.Refused => return KernelLoad.Refused
+            KernelOnVolume.NoKernel => pass
+
+    # Locate every SimpleFileSystem volume, for the ones beside the boot device.
     var num_handles: u64 = 0
     var handle_buffer: u64 = 0
     let lhb_status: u64 = efi_locate_handle_buffer(@fs_guid, @num_handles, @handle_buffer)
@@ -982,53 +1050,56 @@ fn load_kernel_from_fs() -> KernelLoad
     serial_print_udec(num_handles)
     serial_print_sv(" filesystem handle(s)\n")
 
-    if num_handles == 0
-        serial_print_sv("    ERROR: No filesystems found\n")
-        return KernelLoad.Absent
-
-    # Try each filesystem handle to find our kernel
     var handles: *u64 = handle_buffer as *u64
-    var fs_protocol: u64 = 0
-    var found_fs: i32 = 0
-
-    var i: u64 = 0
-    while i < num_handles && found_fs == 0
+    for i in 0..num_handles
         let handle: u64 = *(handles + i)
-        serial_print_sv("    Trying handle ")
-        serial_print_udec(i)
-        serial_print_sv(": ")
-        print_hex_prefix(handle)
-
-        # Get filesystem protocol from this handle
         var fs_iface: u64 = 0
-        let fs_status: u64 = efi_handle_protocol(handle, @fs_guid, @fs_iface)
-        if fs_status == EFI_SUCCESS
-            fs_protocol = fs_iface
-            found_fs = 1
-            serial_print_sv(" OK\n")
-        else
-            serial_print_sv(" FAIL\n")
+        if efi_handle_protocol(handle, @fs_guid, @fs_iface) == EFI_SUCCESS and fs_iface != own
+            serial_print_sv("    Trying volume ")
+            print_hex_prefix(handle)
+            serial_print_sv("\n")
+            match load_kernel_from_volume(fs_iface)
+                KernelOnVolume.Loaded => return KernelLoad.Loaded
+                KernelOnVolume.Refused => return KernelLoad.Refused
+                KernelOnVolume.NoKernel => pass
 
-        i = i + 1
+    serial_print_sv("    ERROR: no volume holds \\harland\\kernel.elf\n")
+    return KernelLoad.Absent
 
-    if found_fs == 0
-        serial_print_sv("    ERROR: Could not get filesystem protocol from any handle\n")
-        return KernelLoad.Absent
+# The SimpleFileSystem protocol of the volume BOOTX64.EFI was loaded from, or
+# 0 when firmware names no device for the LoadedImage handle.
+fn boot_volume() -> u64
+    var image: u64 = 0
+    if efi_handle_protocol(g_image_handle, @loaded_image_guid, @image) != EFI_SUCCESS
+        return 0
+    let loaded: *EfiLoadedImage = image as *EfiLoadedImage
+    var fs: u64 = 0
+    if efi_handle_protocol(loaded.device_handle, @fs_guid, @fs) != EFI_SUCCESS
+        return 0
+    return fs
 
-    serial_print_sv("    Got filesystem protocol at ")
-    print_hex_prefix(fs_protocol)
-    serial_print_sv("\n")
+# One EFI_FILE_PROTOCOL.Read through the file handle's own vtable. It uses the
+# default calling convention, not the win64 one the firmware pointer carries,
+# so boot_abi.file_read's loop is host-tested with a fake read.
+# standard-exempt: raw-ptr-param: EFI_FILE_PROTOCOL.Read's BufferSize out-param
+fn file_read_one(file: u64, size: *u64, buf: u64) -> u64
+    let f: *EfiFile = file as *EfiFile
+    return (f.read as EfiFn3)(file, size as u64, buf)
 
+# The kernel and initramfs on one volume: Loaded, NoKernel when the volume has
+# no \harland\kernel.elf (try the next volume), or Refused when the kernel is
+# here but this boot cannot use it (stop).
+fn load_kernel_from_volume(fs_protocol: u64) -> KernelOnVolume
     let fs: *EfiSimpleFileSystem = fs_protocol as *EfiSimpleFileSystem
 
     # Open the root volume
     var root_file: u64 = 0
     let status2: u64 = (fs.open_volume as EfiFn2)(fs_protocol, @root_file as u64)
     if status2 != EFI_SUCCESS
-        serial_print_sv("    ERROR: Failed to open root volume: ")
+        serial_print_sv("    volume: cannot open root: ")
         print_hex_prefix(status2)
         serial_print_sv("\n")
-        return KernelLoad.Absent
+        return KernelOnVolume.NoKernel
 
     serial_print_sv("    Opened root volume\n")
 
@@ -1041,28 +1112,25 @@ fn load_kernel_from_fs() -> KernelLoad
     let kfile_ptr: u64 = @kernel_file as u64
     let status3: u64 = (root.open as EfiFn5)(root_file, kfile_ptr, kpath_ptr, EFI_FILE_MODE_READ, 0)
     if status3 != EFI_SUCCESS
-        serial_print_sv("    ERROR: Failed to open \\harland\\kernel.elf: ")
+        serial_print_sv("    volume: no \\harland\\kernel.elf: ")
         print_hex_prefix(status3)
         serial_print_sv("\n")
-        return KernelLoad.Absent
+        (root.close as EfiFn1)(root_file)
+        return KernelOnVolume.NoKernel
 
     serial_print_sv("    Opened kernel file: \\harland\\kernel.elf\n")
 
     let kfile: *EfiFile = kernel_file as *EfiFile
 
-    # Get file size using GetInfo
-    # We need EFI_FILE_INFO_GUID and call GetInfo
-    # For simplicity, let's read in chunks and track size
-    # Or we can use SetPosition to end and GetPosition
-
-    # Seek to end to get file size
-    # SetPosition to 0xFFFFFFFFFFFFFFFF means end of file
+    # Seek to the end to learn the size: SetPosition(-1) means end of file.
     let status4: u64 = (kfile.set_position as EfiFn2)(kernel_file, 0xFFFFFFFFFFFFFFFF)
     if status4 != EFI_SUCCESS
         serial_print_sv("    ERROR: Failed to seek to end: ")
         print_hex_prefix(status4)
         serial_print_sv("\n")
-        return KernelLoad.Absent
+        (kfile.close as EfiFn1)(kernel_file)
+        (root.close as EfiFn1)(root_file)
+        return KernelOnVolume.Refused
 
     var file_size: u64 = 0
     let status5: u64 = (kfile.get_position as EfiFn2)(kernel_file, @file_size as u64)
@@ -1070,11 +1138,22 @@ fn load_kernel_from_fs() -> KernelLoad
         serial_print_sv("    ERROR: Failed to get file size: ")
         print_hex_prefix(status5)
         serial_print_sv("\n")
-        return KernelLoad.Absent
+        (kfile.close as EfiFn1)(kernel_file)
+        (root.close as EfiFn1)(root_file)
+        return KernelOnVolume.Refused
 
     serial_print_sv("    Kernel file size: ")
     serial_print_udec(file_size)
     serial_print_sv(" bytes\n")
+
+    if file_size < ELF64_EHDR_SIZE as u64 or file_size > BOOT_FILE_MAX
+        serial_print_sv("FATAL: kernel.elf is not a kernel image: ")
+        serial_print_udec(file_size)
+        serial_print_sv(" bytes\n")
+        conout_say("harland loader FATAL: kernel.elf is not a kernel image\n")
+        (kfile.close as EfiFn1)(kernel_file)
+        (root.close as EfiFn1)(root_file)
+        return KernelOnVolume.Refused
 
     kernel_size = file_size
 
@@ -1084,27 +1163,32 @@ fn load_kernel_from_fs() -> KernelLoad
         serial_print_sv("    ERROR: Failed to seek to start: ")
         print_hex_prefix(status6)
         serial_print_sv("\n")
-        return KernelLoad.Absent
+        (kfile.close as EfiFn1)(kernel_file)
+        (root.close as EfiFn1)(root_file)
+        return KernelOnVolume.Refused
 
     # Claim the kernel's physical range before any buffer of our own (#5009).
     var header_len: u64 = file_size
     if header_len > KERNEL_HEADER_MAX
         header_len = KERNEL_HEADER_MAX
-    let st_header: u64 = (kfile.read as EfiFn3)(kernel_file, @header_len as u64, @kernel_header[0] as u64)
-    if st_header != EFI_SUCCESS
-        serial_print_sv("    ERROR: Failed to read the kernel's headers: ")
-        print_hex_prefix(st_header)
-        serial_print_sv("\n")
-        return KernelLoad.Absent
+    match read_exactly(file_read_one, kernel_file, @kernel_header[0] as u64, header_len)
+        Ok(_) => pass
+        Err(_) =>
+            serial_print_sv("    ERROR: Failed to read the kernel's headers\n")
+            conout_say("harland loader FATAL: cannot read the kernel's headers\n")
+            (kfile.close as EfiFn1)(kernel_file)
+            (root.close as EfiFn1)(root_file)
+            return KernelOnVolume.Refused
     match kernel_header_range(header_len)
         Some(r) => kernel_range = r
         None =>
             serial_print_sv("FATAL: \\harland\\kernel.elf has no loadable ELF64 segments in its first ")
             serial_print_udec(header_len)
             serial_print_sv(" bytes\n")
+            conout_say("harland loader FATAL: kernel.elf has no loadable ELF64 segments\n")
             (kfile.close as EfiFn1)(kernel_file)
             (root.close as EfiFn1)(root_file)
-            return KernelLoad.Refused
+            return KernelOnVolume.Refused
     fault_kernel_reserve(root_file, @kernel_range)
     match reserve_kernel_range(@kernel_range)
         Ok(_) => pass
@@ -1114,10 +1198,11 @@ fn load_kernel_from_fs() -> KernelLoad
             serial_print_sv(": EFI status ")
             print_hex_prefix(status)
             serial_print_sv("\n")
+            conout_say("harland loader FATAL: cannot reserve the kernel's physical range\n")
             print_range_owners(@kernel_range)
             (kfile.close as EfiFn1)(kernel_file)
             (root.close as EfiFn1)(root_file)
-            return KernelLoad.Refused
+            return KernelOnVolume.Refused
     serial_print_sv("    Reserved kernel range ")
     print_range(@kernel_range)
     serial_print_sv("\n")
@@ -1126,7 +1211,9 @@ fn load_kernel_from_fs() -> KernelLoad
         serial_print_sv("    ERROR: Failed to seek to start: ")
         print_hex_prefix(st_rewind)
         serial_print_sv("\n")
-        return KernelLoad.Absent
+        (kfile.close as EfiFn1)(kernel_file)
+        (root.close as EfiFn1)(root_file)
+        return KernelOnVolume.Refused
 
     # Allocate memory for kernel (round up to pages)
     let pages_needed: u64 = (file_size + 4095) / 4096
@@ -1136,7 +1223,10 @@ fn load_kernel_from_fs() -> KernelLoad
         serial_print_sv("    ERROR: Failed to allocate kernel buffer: ")
         print_hex_prefix(status7)
         serial_print_sv("\n")
-        return KernelLoad.Absent
+        conout_say("harland loader FATAL: cannot allocate the kernel buffer\n")
+        (kfile.close as EfiFn1)(kernel_file)
+        (root.close as EfiFn1)(root_file)
+        return KernelOnVolume.Refused
 
     kernel_buffer = kernel_addr as *u8
     serial_print_sv("    Allocated ")
@@ -1145,18 +1235,28 @@ fn load_kernel_from_fs() -> KernelLoad
     print_hex_prefix(kernel_addr)
     serial_print_sv("\n")
 
-    # Read the kernel file
-    var bytes_to_read: u64 = file_size
-    let status8: u64 = (kfile.read as EfiFn3)(kernel_file, @bytes_to_read as u64, kernel_addr)
-    if status8 != EFI_SUCCESS
-        serial_print_sv("    ERROR: Failed to read kernel: ")
-        print_hex_prefix(status8)
-        serial_print_sv("\n")
-        return KernelLoad.Absent
-
-    serial_print_sv("    Read ")
-    serial_print_udec(bytes_to_read)
-    serial_print_sv(" bytes\n")
+    # Read the whole file, looping over a firmware read that stops short. A
+    # partially read ELF has a valid header and a garbage symbol table, so the
+    # boot would stop at "kernel_main not found".
+    match read_exactly(file_read_one, kernel_file, kernel_addr, file_size)
+        Ok(n) =>
+            serial_print_sv("    Read ")
+            serial_print_udec(n)
+            serial_print_sv(" bytes\n")
+        Err(e) =>
+            match e
+                ReadError.Short =>
+                    serial_print_sv("    ERROR: kernel.elf ended before ")
+                    serial_print_udec(file_size)
+                    serial_print_sv(" bytes\n")
+                ReadError.Failed(st) =>
+                    serial_print_sv("    ERROR: Failed to read kernel: ")
+                    print_hex_prefix(st)
+                    serial_print_sv("\n")
+            conout_say("harland loader FATAL: cannot read the whole kernel.elf\n")
+            (kfile.close as EfiFn1)(kernel_file)
+            (root.close as EfiFn1)(root_file)
+            return KernelOnVolume.Refused
 
     # Close kernel file
     (kfile.close as EfiFn1)(kernel_file)
@@ -1174,7 +1274,7 @@ fn load_kernel_from_fs() -> KernelLoad
     (root.close as EfiFn1)(root_file)
 
     serial_print_sv("    Kernel loaded successfully!\n")
-    return KernelLoad.Loaded
+    return KernelOnVolume.Loaded
 
 # ============================================================================
 # Initramfs from the boot volume (AGAST #4253)
@@ -1200,14 +1300,14 @@ fn ascii_to_ucs2(s: StrView, out: *u16)
 # EfiLoaderData pages, and record where in initramfs_addr / initramfs_size.
 # A missing file is not an error (returns 1): the kernel falls back to a
 # virtio-blk disk. Returns 0 when loaded, -1 on a read error.
-fn load_initramfs_from_fs(root_file: u64) -> i32
+fn load_initramfs_from_fs(root_file: u64)
     ascii_to_ucs2("\\harland\\initramfs.tar", @initramfs_path[0])
     let root: *EfiFile = root_file as *EfiFile
     var file: u64 = 0
     let st_open: u64 = (root.open as EfiFn5)(root_file, @file as u64, @initramfs_path[0] as u64, EFI_FILE_MODE_READ, 0)
     if st_open != EFI_SUCCESS
         serial_print_sv("    No \\harland\\initramfs.tar on the boot volume (kernel will try virtio-blk)\n")
-        return 1
+        return
     let f: *EfiFile = file as *EfiFile
 
     # Size: seek to the end (all ones) and read the position back
@@ -1217,12 +1317,12 @@ fn load_initramfs_from_fs(root_file: u64) -> i32
         status = (f.get_position as EfiFn2)(file, @size as u64)
     if status == EFI_SUCCESS
         status = (f.set_position as EfiFn2)(file, 0)
-    if status != EFI_SUCCESS or size == 0
+    if status != EFI_SUCCESS or size == 0 or size > BOOT_FILE_MAX
         serial_print_sv("    ERROR: Cannot size initramfs.tar: ")
         print_hex_prefix(status)
         serial_print_sv("\n")
         (f.close as EfiFn1)(file)
-        return -1
+        return
 
     var addr: u64 = 0
     status = efi_allocate_pages(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, (size + 4095) / 4096, @addr)
@@ -1231,20 +1331,21 @@ fn load_initramfs_from_fs(root_file: u64) -> i32
         print_hex_prefix(status)
         serial_print_sv("\n")
         (f.close as EfiFn1)(file)
-        return -1
+        return
 
-    var got: u64 = size
-    status = (f.read as EfiFn3)(file, @got as u64, addr)
+    match read_exactly(file_read_one, file, addr, size)
+        Ok(_) => pass
+        Err(e) =>
+            (f.close as EfiFn1)(file)
+            match e
+                ReadError.Short =>
+                    serial_print_sv("    ERROR: initramfs.tar ended early\n")
+                ReadError.Failed(st) =>
+                    serial_print_sv("    ERROR: Cannot read initramfs.tar: ")
+                    print_hex_prefix(st)
+                    serial_print_sv("\n")
+            return
     (f.close as EfiFn1)(file)
-    if status != EFI_SUCCESS or got != size
-        serial_print_sv("    ERROR: Cannot read initramfs.tar: ")
-        print_hex_prefix(status)
-        serial_print_sv(", ")
-        serial_print_udec(got)
-        serial_print_sv(" of ")
-        serial_print_udec(size)
-        serial_print_sv(" bytes\n")
-        return -1
 
     initramfs_addr = addr
     initramfs_size = size
@@ -1253,7 +1354,6 @@ fn load_initramfs_from_fs(root_file: u64) -> i32
     serial_print_sv(" bytes at ")
     print_hex_prefix(addr)
     serial_print_sv("\n")
-    return 0
 
 # ============================================================================
 # Boot options from the boot volume (AGAST #4335)
@@ -1535,12 +1635,8 @@ fn jump_to_kernel()
     serial_print_sv("  Jumping to kernel at higher-half!\n")
     serial_print_sv("========================================\n\n")
 
-    # Use ELF entry point if kernel was loaded from filesystem
-    # Otherwise fall back to default (for testing bootloader alone)
+    # The kernel was loaded and parsed: kernel_entry is its kernel_main address.
     var kernel_virt: u64 = kernel_entry
-    if kernel_virt == 0
-        # No kernel loaded - use default fallback at higher-half
-        kernel_virt = KERNEL_VIRT_BASE + 0x101000
 
     # Check if this is already a higher-half address (true higher-half kernel)
     # or a physical address (flat/legacy kernel that needs translation)
@@ -1611,57 +1707,81 @@ pub fn efi_main(image_handle: u64, system_table: *EfiSystemTable) -> u64
     print_hex_prefix(g_boot_services as u64)
     serial_print_sv("\n\n")
     serial_print_sv("Initialization:\n")
+    stage("loader start")
 
     # Find ACPI RSDP from UEFI configuration table (must happen before ExitBootServices)
     find_rsdp_from_uefi()
 
     # Initialize graphics (must happen before ExitBootServices)
     # This is optional - system will work in headless mode without GOP
-    init_graphics()
+    if init_graphics() == 0
+        stage("GOP ready")
+    else
+        stage("no GOP (headless)")
 
     # Load kernel from filesystem (must happen before ExitBootServices)
     match load_kernel_from_fs()
         KernelLoad.Absent =>
-            serial_print_sv("  WARNING: Kernel not found on filesystem\n")
-            serial_print_sv("  (Bootloader test mode - no kernel to load)\n")
+            conout_say("harland loader FATAL: no \\harland\\kernel.elf on any volume\n")
+            serial_print_sv("FATAL: no \\harland\\kernel.elf on any volume\n")
+            return 1
         KernelLoad.Refused =>
             return 1
         KernelLoad.Loaded =>
+            stage("kernel.elf and initramfs read")
             if parse_and_load_elf() != 0
+                conout_say("harland loader FATAL: the kernel ELF could not be loaded\n")
                 serial_print_sv("FATAL: Failed to parse/load kernel ELF\n")
                 return 1
+            stage("kernel ELF loaded")
 
     if get_memory_map() != 0
+        conout_say("harland loader FATAL: GetMemoryMap failed\n")
         serial_print_sv("FATAL: Failed to get memory map\n")
         return 1
     if allocate_page_tables() != 0
+        conout_say("harland loader FATAL: page tables could not be allocated\n")
         serial_print_sv("FATAL: Failed to allocate page tables\n")
         return 1
     setup_page_tables()
+    stage("page tables ready")
 
     # Get final memory map (needed for ExitBootServices and HarlandBootInfo)
     if get_memory_map() != 0
+        conout_say("harland loader FATAL: the final GetMemoryMap failed\n")
         serial_print_sv("FATAL: Failed to get final memory map\n")
         return 1
 
     # Build HarlandBootInfo structure with memory map and RSDP
     build_boot_info()
+    stage("boot info ready")
 
     serial_print_sv("\n  Exiting boot services...\n")
-    let status: u64 = efi_exit_boot_services(memory_map_key)
-    if status != EFI_SUCCESS
-        serial_print_sv("    WARNING: ExitBootServices failed, retrying...\n")
-        memory_map_size = 16384
-        let map_ptr2: *u8 = @memory_map_buffer[0]
-        let s2: u64 = efi_get_memory_map(@memory_map_size, map_ptr2, @memory_map_key, @memory_map_desc_size, @memory_map_desc_version)
-        if s2 == EFI_SUCCESS
-            # Rebuild HarlandBootInfo with updated memory map
-            build_boot_info()
-            let s3: u64 = efi_exit_boot_services(memory_map_key)
-            if s3 != EFI_SUCCESS
-                serial_print_sv("    FATAL: ExitBootServices failed twice!\n")
+    stage("exiting boot services")
+    var exited: bool = false
+    var attempt: u32 = 0
+    while attempt < 3 and not exited
+        let status: u64 = efi_exit_boot_services(memory_map_key)
+        if status == EFI_SUCCESS
+            exited = true
+        else
+            serial_print_sv("    ExitBootServices attempt ")
+            serial_print_udec(attempt as u64 + 1)
+            serial_print_sv(" failed, refreshing the memory map\n")
+            if get_memory_map() != 0
+                conout_say("harland loader FATAL: memory map refresh failed\n")
+                serial_print_sv("FATAL: memory map refresh failed\n")
                 return 1
+            build_boot_info()
+        attempt = attempt + 1
+    if not exited
+        conout_say("harland loader FATAL: ExitBootServices failed three times\n")
+        serial_print_sv("FATAL: ExitBootServices failed three times\n")
+        return 1
     serial_print_sv("    Boot services exited successfully\n")
+    # Firmware's console is gone from here on: the marker is this stage.
+    g_console_ok = false
+    paint_kernel_jump_marker()
     load_page_tables()
     jump_to_kernel()
     return 0

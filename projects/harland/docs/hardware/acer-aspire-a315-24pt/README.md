@@ -173,6 +173,23 @@ any panic screen. Record these lines from the log:
 - A panic screen: photograph it whole (vector, RIP, recent log) and file it
   named after what the screen says.
 
+**The loader's stage ladder.** With no serial port, the UEFI loader draws its
+gradient and then mirrors each stage to firmware's text console, as a line
+beginning `harland loader:` (the same lines go to COM1 on a machine that has
+one). After ExitBootServices the firmware console is gone, so the loader paints
+a white 48x48 square at the top left of the framebuffer before it jumps: the
+one rung that says the loader reached the kernel. The last visible line or the
+square names where a boot stopped:
+
+| Last visible | Meaning |
+|---|---|
+| the gradient only | the loader stopped between drawing the gradient and its next stage: the kernel file read, the ELF load or the range claim (the loader's earlier start line is painted over by the gradient) |
+| `harland loader: GOP ready` | the kernel file was not found or read; the next line says why (`no volume holds \harland\kernel.elf`, `cannot read the whole kernel.elf`, …) |
+| `… kernel ELF loaded` | the loader stopped in the memory map, the page tables or the final map |
+| `… page tables ready` / `… boot info ready` | the loader stopped in the remaining setup or in ExitBootServices |
+| the white square, no kernel banner | the loader jumped; the kernel's early init (PMM, VMM, the framebuffer map) stopped before `init_display` |
+| the kernel banner | the kernel's framebuffer console took over |
+
 ### 5. Restore
 
 Power off (hold the button if needed), remove the stick, boot Windows, and
