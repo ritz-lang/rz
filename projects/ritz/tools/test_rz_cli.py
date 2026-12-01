@@ -345,4 +345,4 @@ class TestBuildFlags:
         args = rz.build_parser().parse_args(["build", "p", "-g", "--no-cache"])
         assert rz.cmd_build(args) == 0
         assert seen["projects"] == ["p"]
-        assert seen["extra"] == ["--compiler", "ritz0", "--debug", "--no-cache"]
+        assert seen["extra"] == ["--compiler", "ritz1", "--debug", "--no-cache"]

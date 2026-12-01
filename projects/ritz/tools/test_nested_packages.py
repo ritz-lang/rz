@@ -343,9 +343,14 @@ class TestResolveProject:
 
 @pytest.mark.integration
 def test_cli_tests_inventory_by_path(tmp_path):
-    """The exact command from the ticket, which printed "Project not found"."""
+    """The ticket's command, which printed "Project not found".
+
+    The compiler is named because the tools job builds none (AGAST #5069
+    made ritz1 the default); this case is about resolving a package path.
+    """
     r = subprocess.run(
-        [str(RZ_PATH), "test", "projects/ritzunit/inventory"],
+        [str(RZ_PATH), "test", "--compiler", "ritz0",
+         "projects/ritzunit/inventory"],
         cwd=WORKSPACE, capture_output=True, text=True, timeout=600)
     assert "not found" not in r.stderr
     assert r.returncode == 0, r.stdout + r.stderr
