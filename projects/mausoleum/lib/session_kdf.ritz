@@ -8,46 +8,111 @@
 # Used by encrypted_channel.ritz (derive_keys) and server_async.ritz
 # (cipher_derive_session_keys), so the two cannot drift apart.
 
+import cryptosec.chacha20_poly1305
 import cryptosec.crypto_error
 import cryptosec.hkdf
+import cryptosec.mem
 import ritzlib.span
+import ritzlib.strview { StrView }
 
 # Bytes of OKM a session needs: send key + recv key.
-pub const SESSION_KDF_OKM_LEN: u64 = 64
+pub const SESSION_KDF_OKM_LEN: i64 = 64
 
-# Derive okm_len bytes of session keying material from a 32-byte shared
-# secret into okm.
+# One direction key's length.
+const SESSION_KEY_LEN: i64 = 32
+
+# The HKDF info string that names this protocol.
+const SESSION_KDF_INFO: StrView = "mausoleum-v1"
+
+# Which end of the connection the keys are oriented for.  The KDF's first 32
+# bytes are the server's send key and the second its recv key; a client uses
+# them mirrored.
+pub enum SessionRole
+    Server
+    Client
+
+# The two directions of one session, wiped on drop.
+pub struct SessionKeys
+    send_key: [32]u8
+    recv_key: [32]u8
+
+impl Drop for SessionKeys
+    fn drop(self: @&SessionKeys)
+        let send: [u8] = @self.send_key
+        send.secure_zero()
+        let recv: [u8] = @self.recv_key
+        recv.secure_zero()
+
+impl SessionKeys
+    # No session yet: both keys zero.  Sealing or opening under them is a
+    # protocol error the state machine never reaches.
+    pub fn empty() -> SessionKeys
+        SessionKeys { send_key: [0; 32], recv_key: [0; 32] }
+
+    # Seal `pt` into `ct` under this side's sending key.
+    pub fn seal(
+        self: @SessionKeys,
+        nonce: [12]u8,
+        aad: [u8],
+        pt: [u8],
+        ct: [u8]
+    ) -> Result<[16]u8, CryptoError>
+        let cipher: ChaCha20Poly1305 = ChaCha20Poly1305.new(self.send_key)
+        cipher.seal(nonce, aad, pt, ct)
+
+    # Open `ct` into `pt` under this side's receiving key.
+    pub fn open(
+        self: @SessionKeys,
+        nonce: [12]u8,
+        aad: [u8],
+        ct: [u8],
+        tag: [16]u8,
+        pt: [u8]
+    ) -> Result<(), CryptoError>
+        let cipher: ChaCha20Poly1305 = ChaCha20Poly1305.new(self.recv_key)
+        cipher.open(nonce, aad, ct, tag, pt)
+
+    # Copy each direction's key into `send` and `recv` (32 bytes each).  For
+    # a caller that cannot own a Drop value, such as the module-level async
+    # session table; that caller must wipe the copies.  Err(InvalidLength)
+    # when either buffer is not 32 bytes; nothing is written then.
+    pub fn copy_to(self: @SessionKeys, send: [u8], recv: [u8]) -> Result<(), CryptoError>
+        if send.len != SESSION_KEY_LEN or recv.len != SESSION_KEY_LEN
+            return Err(CryptoError.InvalidLength)
+        mem_copy(send.ptr, @self.send_key[0], SESSION_KEY_LEN)
+        mem_copy(recv.ptr, @self.recv_key[0], SESSION_KEY_LEN)
+        Ok(())
+
+# Derive the session keys from a 32-byte x25519 shared secret.
 #
-# Returns 0, or -1 when hkdf_expand refuses okm_len (#2763): okm is then
-# left untouched, and the caller must not use it.
+# Ok(SessionKeys) on success.  Err(InvalidLength) when `shared` is not 32
+# bytes; Err from HKDF-Expand (AllocationFailed) when it cannot allocate.
+# No key is produced on Err.
 [[must_use]]
-pub fn session_kdf_derive(shared: *u8, okm: *u8, okm_len: u64) -> i32
-    var prk: [32]u8
-    var salt: [1]u8
-    salt[0] = 0
-    hkdf_extract(@salt[0], 0, shared, 32, @prk[0])
+pub fn session_kdf_derive(shared: [u8], role: SessionRole) -> Result<SessionKeys, CryptoError>
+    if shared.len != SESSION_KEY_LEN
+        return Err(CryptoError.InvalidLength)
 
-    var info: [12]u8
-    info[0] = 109   # 'm'
-    info[1] = 97    # 'a'
-    info[2] = 117   # 'u'
-    info[3] = 115   # 's'
-    info[4] = 111   # 'o'
-    info[5] = 108   # 'l'
-    info[6] = 101   # 'e'
-    info[7] = 117   # 'u'
-    info[8] = 109   # 'm'
-    info[9] = 45    # '-'
-    info[10] = 118  # 'v'
-    info[11] = 49   # '1'
+    # HKDF-Extract over a copy of the secret, wiped once the PRK is made.
+    var ikm: [32]u8
+    mem_copy(@ikm[0], shared.ptr, SESSION_KEY_LEN)
+    let prk: Prk = Hkdf.extract(span_from_strview(""), @ikm)
+    let ikm_view: [u8] = @ikm
+    ikm_view.secure_zero()
 
-    var rc: i32 = 0
-    match hkdf_expand(@prk[0], @info[0], 12, okm, okm_len)
-        Ok(_) => pass
-        Err(_) =>
-            rc = -1
+    let okm: Okm = prk.expand(span_from_strview(SESSION_KDF_INFO), SESSION_KDF_OKM_LEN)?
+    let okm_bytes: [u8] = okm.bytes()
+    var first: [32]u8
+    var second: [32]u8
+    mem_copy(@first[0], okm_bytes.ptr, SESSION_KEY_LEN)
+    mem_copy(@second[0], okm_bytes.ptr + SESSION_KEY_LEN, SESSION_KEY_LEN)
 
-    let prk_bytes: [u8] = @prk
+    let keys: SessionKeys = match role
+        SessionRole.Server => SessionKeys { send_key: first, recv_key: second }
+        SessionRole.Client => SessionKeys { send_key: second, recv_key: first }
 
-    prk_bytes.secure_zero()
-    return rc
+    let first_view: [u8] = @first
+    first_view.secure_zero()
+    let second_view: [u8] = @second
+    second_view.secure_zero()
+    Ok(keys)

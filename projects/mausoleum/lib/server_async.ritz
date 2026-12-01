@@ -61,9 +61,7 @@ import mausoleum.btree {
 # but driven by the io_uring state machine instead of blocking sockets.
 import cryptosec.x25519
 import cryptosec.chacha20_poly1305
-import cryptosec.crypto_error
 import mausoleum.session_kdf
-import cryptosec.random
 import cryptosec.mem
 import ritzlib.box
 import ritzlib.gvec
@@ -174,13 +172,12 @@ struct M7SPSession
     send_pos: i32
 
     # ─── Phase 6: encrypted-channel state (unused in plain mode) ───
-    # X25519 ephemeral keypair + peer pubkey.  After the handshake we
-    # derive a pair of ChaCha20-Poly1305 keys and incrementing nonces
-    # from the shared secret via HKDF-SHA256, matching the byte-for-byte
-    # protocol of `EncryptedChannel` in encrypted_channel.ritz.
-    cipher_private_key:   [32]u8
+    # The server's ephemeral public key, sent after the client's, and the
+    # send/recv AEAD keys derived from the shared secret.  A module-level
+    # session table cannot own a Drop value (LANGUAGE_SPEC §13.6), so the
+    # key bytes live here and m7sp_session_destroy wipes them; each
+    # operation wraps them in the S1 ChaCha20Poly1305 type.
     cipher_public_key:    [32]u8
-    cipher_peer_pubkey:   [32]u8
     cipher_send_key:      [32]u8
     cipher_recv_key:      [32]u8
     cipher_send_nonce:    u64
@@ -264,10 +261,8 @@ pub fn m7sp_session_destroy(idx: i32)
 
     # Zero key material before clearing the slot so it can never leak
     # into a subsequent session reusing the same index.
-    let private_key: [u8] = @g_sessions[idx].cipher_private_key
     let send_key: [u8] = @g_sessions[idx].cipher_send_key
     let recv_key: [u8] = @g_sessions[idx].cipher_recv_key
-    private_key.secure_zero()
     send_key.secure_zero()
     recv_key.secure_zero()
     g_sessions[idx].cipher_send_nonce = 0
@@ -289,9 +284,10 @@ pub fn m7sp_session_destroy(idx: i32)
 
 
 # Encrypted-mode session init.  Mirrors `m7sp_session_init` for parser
-# state, then generates the ephemeral X25519 keypair the server will
-# present in its handshake response.  The peer pubkey + symmetric keys
-# are filled in after we receive the client's first 32 bytes.
+# state and clears any key material a reused slot carried over.  The
+# server's ephemeral keypair is generated when the client's public key
+# arrives (m7sp_enc_accept_client_pubkey): the server sends its own key
+# only after receiving the client's, so nothing must persist before then.
 pub fn m7sp_session_init_encrypted(idx: i32)
     g_sessions[idx].in_use = 1
     g_sessions[idx].parse_state = PARSE_HANDSHAKE_RECV
@@ -308,55 +304,64 @@ pub fn m7sp_session_init_encrypted(idx: i32)
     g_sessions[idx].send_len = 0
     g_sessions[idx].send_pos = 0
 
-    # Generate an ephemeral X25519 keypair.
-    getrandom(@g_sessions[idx].cipher_private_key[0], 32, 0)
-    x25519_clamp(@g_sessions[idx].cipher_private_key[0])
-    x25519_pubkey(@g_sessions[idx].cipher_public_key[0], @g_sessions[idx].cipher_private_key[0])
-
+    # Start with no derived keys; a reused slot must not carry over the
+    # previous session's.
+    let send_key: [u8] = @g_sessions[idx].cipher_send_key
+    let recv_key: [u8] = @g_sessions[idx].cipher_recv_key
+    send_key.secure_zero()
+    recv_key.secure_zero()
     g_sessions[idx].cipher_send_nonce = 0
     g_sessions[idx].cipher_recv_nonce = 0
 
 
-# After the client's pubkey has been copied into `cipher_peer_pubkey`,
-# derive the server's send/recv keys.  Byte-for-byte compatible with
-# `derive_keys` in encrypted_channel.ritz: HKDF-SHA256(salt=0x00, IKM=
-# x25519(priv, peer_pub), info="mausoleum-v1") → 64 bytes; first 32 →
-# server.send (i.e. client.recv), second 32 → server.recv (client.send).
-# Returns 0, or -1 with nothing derived when x25519 refuses a small-order
-# peer key (all-zero secret, RFC 7748 §6.1; #2772) or the KDF refuses
-# (#2763).
-fn cipher_derive_session_keys(session: *M7SPSession) -> i32
-    var shared: [32]u8
-    match x25519(@shared[0], @session.cipher_private_key[0], @session.cipher_peer_pubkey[0])
-        Ok(_) => pass
-        Err(_) => return -1
+# Derive the server's send/recv keys from the client's public key.
+# Byte-for-byte compatible with `derive_keys` in encrypted_channel.ritz:
+# HKDF-SHA256(salt="", IKM=x25519(our secret, peer_pub),
+# info="mausoleum-v1") → 64 bytes; first 32 → server.send (client.recv),
+# second 32 → server.recv (client.send).  Our ephemeral public key is
+# stored for the reply.  False, with nothing derived, when X25519 refuses
+# a small-order peer key (all-zero secret, RFC 7748 §6.1) or the KDF
+# refuses.
+fn cipher_derive_session_keys(session: *M7SPSession, peer_pub: *u8) -> bool
+    var peer_bytes: [32]u8
+    mem_copy(@peer_bytes[0], peer_pub, 32)
+    let peer: X25519PublicKey = X25519PublicKey.from_bytes(peer_bytes)
+
+    let secret: X25519Secret = match X25519Secret.random()
+        Ok(s) => s
+        Err(_) => return false
+    let public: X25519PublicKey = secret.public()
+    let public_bytes: [32]u8 = public.to_bytes()
+    mem_copy(@session.cipher_public_key[0], @public_bytes[0], 32)
+
+    let shared: SharedSecret = match secret.diffie_hellman(@peer)
+        Ok(s) => s
+        Err(_) => return false
 
     # Shared with encrypted_channel's derive_keys; a refused KDF derives
-    # nothing and fails the handshake (#2763).
-    var okm: [64]u8
-    let rc: i32 = session_kdf_derive(@shared[0], @okm[0], SESSION_KDF_OKM_LEN)
-    let shared_s: [u8] = @shared
-    shared_s.secure_zero()
-    if rc != 0
-        return -1
+    # nothing and fails the handshake.
+    let shared_bytes: [32]u8 = shared.to_bytes()
+    let derived = session_kdf_derive(@shared_bytes, SessionRole.Server)
+    let shared_view: [u8] = @shared_bytes
+    shared_view.secure_zero()
+    let keys: SessionKeys = match derived
+        Ok(k) => k
+        Err(_) => return false
 
-    # Server side: send_key=okm[0..32], recv_key=okm[32..64].
-    # Client side mirrors this — see channel_init_client / derive_keys.
-    mem_copy(@session.cipher_send_key[0], @okm[0], 32)
-    mem_copy(@session.cipher_recv_key[0], @okm[32], 32)
-
-    let okm_s: [u8] = @okm
-    okm_s.secure_zero()
-    return 0
+    let send_view: [u8] = @session.cipher_send_key
+    let recv_view: [u8] = @session.cipher_recv_key
+    match keys.copy_to(send_view, recv_view)
+        Ok(_) => true
+        Err(_) => false
 
 
-# Encrypted handshake step: adopt the client's 32-byte pubkey and derive
-# the session keys.  Returns 0, or -1 with the session already destroyed
+# Encrypted handshake step: generate our ephemeral keypair, derive the
+# session keys from the client's 32-byte public key, and store our public
+# key for the reply.  Returns 0, or -1 with the session already destroyed
 # (keys wiped, slot freed) when the peer key is refused; the caller then
 # closes the connection.
 pub fn m7sp_enc_accept_client_pubkey(idx: i32, peer_pub: *u8) -> i32
-    mem_copy(@g_sessions[idx].cipher_peer_pubkey[0], peer_pub, 32)
-    if cipher_derive_session_keys(@g_sessions[idx]) < 0
+    if not cipher_derive_session_keys(@g_sessions[idx], peer_pub)
         m7sp_session_destroy(idx)
         return -1
     return 0
@@ -404,10 +409,15 @@ fn cipher_encrypt_msg(session: *M7SPSession, plaintext: *u8, plaintext_len: i32,
     mem_copy(wire_out + ENC_LEN_PREFIX_SIZE, @nonce[0], 12)
 
     let ciphertext: *u8 = wire_out + ENC_LEN_PREFIX_SIZE + ENC_NONCE_SIZE
-    let tag: *u8 = ciphertext + plaintext_len
-    match chacha20_poly1305_encrypt(@session.cipher_send_key[0], @nonce[0], null, 0, plaintext, plaintext_len as i64, ciphertext, tag)
-        Ok(_) => wire_len
-        Err(_) => -2
+    let plain: [u8] = span_from_ptr<u8>(plaintext, plaintext_len as i64)
+    let ct: [u8] = span_from_ptr<u8>(ciphertext, plaintext_len as i64)
+    let cipher: ChaCha20Poly1305 = ChaCha20Poly1305.new(session.cipher_send_key)
+    var tag: [16]u8 = [0; 16]
+    match cipher.seal(nonce, span_empty<u8>(), plain, ct)
+        Ok(t) => tag = t
+        Err(_) => return -2
+    mem_copy(ciphertext + (plaintext_len as i64), @tag[0], ENC_TAG_SIZE as i64)
+    wire_len
 
 
 # Decrypt one outer encrypted frame into plaintext.  `wire_in` points
@@ -445,11 +455,18 @@ fn cipher_decrypt_msg(session: *M7SPSession, wire_in: *u8, wire_len: i32, plaint
         return -4
     session.cipher_recv_nonce = recv_counter + 1
 
+    var nonce_arr: [12]u8
+    mem_copy(@nonce_arr[0], nonce, 12)
+
     let ciphertext: *u8 = wire_in + ENC_LEN_PREFIX_SIZE + ENC_NONCE_SIZE
-    let tag: *u8 = ciphertext + ct_len
+    var tag: [16]u8
+    mem_copy(@tag[0], ciphertext + (ct_len as i64), ENC_TAG_SIZE as i64)
     # Err: forged tag (AuthenticationFailed, plaintext_out untouched) or an
     # over-long message. Both are an AEAD failure for the caller.
-    match chacha20_poly1305_decrypt(@session.cipher_recv_key[0], nonce, null, 0, ciphertext, ct_len as i64, tag, plaintext_out)
+    let ct: [u8] = span_from_ptr<u8>(ciphertext, ct_len as i64)
+    let pt: [u8] = span_from_ptr<u8>(plaintext_out, ct_len as i64)
+    let cipher: ChaCha20Poly1305 = ChaCha20Poly1305.new(session.cipher_recv_key)
+    match cipher.open(nonce_arr, span_empty<u8>(), ct, tag, pt)
         Ok(_) => pass
         Err(_) => return -5
     return ct_len

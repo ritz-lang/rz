@@ -25,11 +25,8 @@ import ritzlib.gvec
 import ritzlib.span
 
 import cryptosec.x25519
-import cryptosec.chacha20_poly1305
 import cryptosec.crypto_error
 import mausoleum.session_kdf
-import cryptosec.sha256
-import cryptosec.random
 import cryptosec.mem
 
 # ============================================================================
@@ -66,16 +63,15 @@ pub struct EncryptedChannel
     state: i32
     last_error: i32
 
-    # Our ephemeral keypair
-    private_key: [32]u8
-    public_key: [32]u8
+    # Our ephemeral keypair, wiped on drop.
+    private_key: X25519Secret
+    public_key: X25519PublicKey
 
     # Peer's public key
-    peer_public_key: [32]u8
+    peer_public_key: X25519PublicKey
 
-    # Derived symmetric keys
-    send_key: [32]u8
-    recv_key: [32]u8
+    # Derived symmetric keys, wiped on drop
+    keys: SessionKeys
 
     # Nonces (incremented for each message)
     send_nonce: u64
@@ -124,11 +120,17 @@ fn recv_key(sock: @&Socket, key: *u8) -> bool
 # Channel Lifecycle
 # ============================================================================
 
-# Create an empty channel value, ready for channel_init_*.  The only part with
-# drop glue is the receive buffer, which starts empty (§13.6); channel_init_*
-# replaces it through a raw pointer, so the empty one is simply overwritten.
+# Create an empty channel value, ready for channel_init_*.  Its key material
+# and receive buffer start empty or zeroed and Drop releases them (§13.6);
+# channel_init_* replaces them through the raw pointer, dropping the old.
 pub fn channel_new() -> EncryptedChannel
-    return EncryptedChannel { recv_buf: vec_new<u8>() }
+    return EncryptedChannel {
+        recv_buf: vec_new<u8>(),
+        private_key: X25519Secret.from_bytes([0; 32]),
+        public_key: X25519PublicKey.from_bytes([0; 32]),
+        peer_public_key: X25519PublicKey.from_bytes([0; 32]),
+        keys: SessionKeys.empty()
+    }
 
 # Initialize a channel for client use
 pub fn channel_init_client(ch: *EncryptedChannel, sock: Socket) -> i32
@@ -140,9 +142,15 @@ pub fn channel_init_client(ch: *EncryptedChannel, sock: Socket) -> i32
     ch.recv_nonce = 0
 
     # Generate ephemeral keypair
-    getrandom(@ch.private_key[0], 32, 0)
-    x25519_clamp(@ch.private_key[0])
-    x25519_pubkey(@ch.public_key[0], @ch.private_key[0])
+    match X25519Secret.random()
+        Ok(secret) =>
+            let public = secret.public()
+            ch.public_key = public
+            ch.private_key = secret
+        Err(_) =>
+            ch.state = CHANNEL_STATE_ERROR
+            ch.last_error = CHANNEL_ERR_HANDSHAKE
+            return -1
 
     # Allocate receive buffer
     ch.recv_buf = vec_with_cap<u8>(CHANNEL_MAX_MSG_SIZE as i64)
@@ -165,9 +173,15 @@ pub fn channel_init_server(ch: *EncryptedChannel, sock: Socket) -> i32
     ch.recv_nonce = 0
 
     # Generate ephemeral keypair
-    getrandom(@ch.private_key[0], 32, 0)
-    x25519_clamp(@ch.private_key[0])
-    x25519_pubkey(@ch.public_key[0], @ch.private_key[0])
+    match X25519Secret.random()
+        Ok(secret) =>
+            let public = secret.public()
+            ch.public_key = public
+            ch.private_key = secret
+        Err(_) =>
+            ch.state = CHANNEL_STATE_ERROR
+            ch.last_error = CHANNEL_ERR_HANDSHAKE
+            return -1
 
     # Allocate receive buffer
     ch.recv_buf = vec_with_cap<u8>(CHANNEL_MAX_MSG_SIZE as i64)
@@ -180,18 +194,10 @@ pub fn channel_init_server(ch: *EncryptedChannel, sock: Socket) -> i32
     ch.recv_cap = CHANNEL_MAX_MSG_SIZE
     return 0
 
-# Free channel resources
+# Close the channel's socket.  Key material and the receive buffer are owned
+# by the channel and wiped or freed when it drops (§13.6), so this does not
+# release them by hand.
 pub fn channel_free(ch: *EncryptedChannel)
-    # Zero sensitive key material
-    let private_key_bytes: [u8] = @ch.private_key
-    private_key_bytes.secure_zero()
-    let send_key_bytes: [u8] = @ch.send_key
-    send_key_bytes.secure_zero()
-    let recv_key_bytes: [u8] = @ch.recv_key
-    recv_key_bytes.secure_zero()
-
-    ch.recv_buf.deinit()
-
     # Close socket
     if ch.sock.fd >= 0
         ch.sock.close()
@@ -208,26 +214,20 @@ pub fn channel_free(ch: *EncryptedChannel)
 # Key Derivation
 # ============================================================================
 
-# Derive send and receive keys from shared secret (HKDF-SHA256, salt="",
-# info="mausoleum-v1"; see session_kdf.ritz).
-# Returns 0, or -1 with no keys installed when the KDF refuses (#2763).
-fn derive_keys(ch: *EncryptedChannel, shared_secret: *u8) -> i32
-    var okm: [64]u8
-    if session_kdf_derive(shared_secret, @okm[0], SESSION_KDF_OKM_LEN) != 0
-        return -1
-
-    # Server and client use opposite keys for send/recv
-    if ch.is_server != 0
-        mem_copy(@ch.send_key[0], @okm[0], 32)
-        mem_copy(@ch.recv_key[0], @okm[32], 32)
-    else
-        mem_copy(@ch.recv_key[0], @okm[0], 32)
-        mem_copy(@ch.send_key[0], @okm[32], 32)
-
-    # Zero intermediate values
-    let okm_bytes: [u8] = @okm
-    okm_bytes.secure_zero()
-    return 0
+# Derive send and receive keys from the shared secret into `ch.keys`
+# (HKDF-SHA256, salt="", info="mausoleum-v1"; see session_kdf.ritz).
+# False, with no keys installed, when the KDF refuses.
+fn derive_keys(ch: *EncryptedChannel, shared: @SharedSecret) -> bool
+    let shared_bytes: [32]u8 = shared.to_bytes()
+    let role: SessionRole = if ch.is_server != 0 then SessionRole.Server else SessionRole.Client
+    let derived: Result<SessionKeys, CryptoError> = session_kdf_derive(@shared_bytes, role)
+    let shared_view: [u8] = @shared_bytes
+    shared_view.secure_zero()
+    match derived
+        Ok(keys) =>
+            ch.keys = keys
+            true
+        Err(_) => false
 
 # ============================================================================
 # Handshake
@@ -242,36 +242,33 @@ pub fn channel_handshake_client(ch: *EncryptedChannel) -> i32
     ch.state = CHANNEL_STATE_HANDSHAKE
 
     # Send our public key
-    if not send_bytes(@&ch.sock, @ch.public_key[0], 32)
+    let our_public: [32]u8 = ch.public_key.to_bytes()
+    if not send_bytes(@&ch.sock, @our_public[0], 32)
         ch.state = CHANNEL_STATE_ERROR
         ch.last_error = CHANNEL_ERR_IO
         return -2
 
     # Receive server's public key
-    if not recv_key(@&ch.sock, @ch.peer_public_key[0])
+    var peer_bytes: [32]u8
+    if not recv_key(@&ch.sock, @peer_bytes[0])
         ch.state = CHANNEL_STATE_ERROR
         ch.last_error = CHANNEL_ERR_IO
         return -3
+    ch.peer_public_key = X25519PublicKey.from_bytes(peer_bytes)
 
     # Compute shared secret.  A small-order peer key gives the all-zero
-    # secret (RFC 7748 §6.1): x25519 refuses it and writes nothing, so
-    # fail the handshake before any keys are derived (#2772).
-    var shared: [32]u8
-    match x25519(@shared[0], @ch.private_key[0], @ch.peer_public_key[0])
-        Ok(_) => pass
+    # secret (RFC 7748 §6.1): diffie_hellman refuses it and writes nothing,
+    # so fail the handshake before any keys are derived.
+    match ch.private_key.diffie_hellman(@ch.peer_public_key)
+        Ok(shared) =>
+            if not derive_keys(ch, @shared)
+                ch.state = CHANNEL_STATE_ERROR
+                ch.last_error = CHANNEL_ERR_HANDSHAKE
+                return -5
         Err(_) =>
             ch.state = CHANNEL_STATE_ERROR
             ch.last_error = CHANNEL_ERR_HANDSHAKE
             return -4
-
-    # Derive keys; a refused KDF fails the handshake (#2763)
-    let dk: i32 = derive_keys(ch, @shared[0])
-    let shared_bytes: [u8] = @shared
-    shared_bytes.secure_zero()
-    if dk != 0
-        ch.state = CHANNEL_STATE_ERROR
-        ch.last_error = CHANNEL_ERR_HANDSHAKE
-        return -5
 
     ch.state = CHANNEL_STATE_CONNECTED
     return 0
@@ -285,36 +282,33 @@ pub fn channel_handshake_server(ch: *EncryptedChannel) -> i32
     ch.state = CHANNEL_STATE_HANDSHAKE
 
     # Receive client's public key
-    if not recv_key(@&ch.sock, @ch.peer_public_key[0])
+    var peer_bytes: [32]u8
+    if not recv_key(@&ch.sock, @peer_bytes[0])
         ch.state = CHANNEL_STATE_ERROR
         ch.last_error = CHANNEL_ERR_IO
         return -2
+    ch.peer_public_key = X25519PublicKey.from_bytes(peer_bytes)
 
     # Send our public key
-    if not send_bytes(@&ch.sock, @ch.public_key[0], 32)
+    let our_public: [32]u8 = ch.public_key.to_bytes()
+    if not send_bytes(@&ch.sock, @our_public[0], 32)
         ch.state = CHANNEL_STATE_ERROR
         ch.last_error = CHANNEL_ERR_IO
         return -3
 
     # Compute shared secret.  A small-order peer key gives the all-zero
-    # secret (RFC 7748 §6.1): x25519 refuses it and writes nothing, so
-    # fail the handshake before any keys are derived (#2772).
-    var shared: [32]u8
-    match x25519(@shared[0], @ch.private_key[0], @ch.peer_public_key[0])
-        Ok(_) => pass
+    # secret (RFC 7748 §6.1): diffie_hellman refuses it and writes nothing,
+    # so fail the handshake before any keys are derived.
+    match ch.private_key.diffie_hellman(@ch.peer_public_key)
+        Ok(shared) =>
+            if not derive_keys(ch, @shared)
+                ch.state = CHANNEL_STATE_ERROR
+                ch.last_error = CHANNEL_ERR_HANDSHAKE
+                return -5
         Err(_) =>
             ch.state = CHANNEL_STATE_ERROR
             ch.last_error = CHANNEL_ERR_HANDSHAKE
             return -4
-
-    # Derive keys; a refused KDF fails the handshake (#2763)
-    let dk: i32 = derive_keys(ch, @shared[0])
-    let shared_bytes: [u8] = @shared
-    shared_bytes.secure_zero()
-    if dk != 0
-        ch.state = CHANNEL_STATE_ERROR
-        ch.last_error = CHANNEL_ERR_HANDSHAKE
-        return -5
 
     ch.state = CHANNEL_STATE_CONNECTED
     return 0
@@ -372,14 +366,16 @@ pub fn channel_send(ch: *EncryptedChannel, data: *u8, len: i32) -> i32
     mem_copy(msg + 4, @nonce[0], 12)
 
     # Encrypt with ChaCha20-Poly1305
-    var ciphertext: *u8 = msg + 4 + CHANNEL_NONCE_SIZE
-    var tag: *u8 = ciphertext + len
-    match chacha20_poly1305_encrypt(@ch.send_key[0], @nonce[0], null, 0, data, len as i64, ciphertext, tag)
-        Ok(_) => pass
+    let plaintext: [u8] = span_from_ptr<u8>(data, len as i64)
+    let ciphertext: [u8] = span_from_ptr<u8>(msg + 4 + CHANNEL_NONCE_SIZE, len as i64)
+    var tag: [16]u8 = [0; 16]
+    match ch.keys.seal(nonce, span_empty<u8>(), plaintext, ciphertext)
+        Ok(t) => tag = t
         Err(_) =>
             # Nothing was written; the nonce is burned, never reused.
             ch.last_error = CHANNEL_ERR_ENCRYPT
             return -5
+    mem_copy(msg + 4 + CHANNEL_NONCE_SIZE + (len as i64), @tag[0], CHANNEL_TAG_SIZE as i64)
 
     # Send message
     if not send_bytes(@&ch.sock, msg, msg_len as i64)
@@ -452,17 +448,21 @@ pub fn channel_recv(ch: *EncryptedChannel, data: *u8, cap: i32) -> i32
 
     # Extract ciphertext and tag
     let ct_len: i32 = payload_len - CHANNEL_NONCE_SIZE - CHANNEL_TAG_SIZE
-    var ciphertext: *u8 = ch.recv_buf.data + CHANNEL_NONCE_SIZE
-    var tag: *u8 = ciphertext + ct_len
+    let ciphertext: *u8 = ch.recv_buf.data + CHANNEL_NONCE_SIZE
 
     if ct_len > cap
         ch.last_error = CHANNEL_ERR_BUFFER
         return -7
 
+    var tag: [16]u8
+    mem_copy(@tag[0], ciphertext + (ct_len as i64), CHANNEL_TAG_SIZE as i64)
+
     # Decrypt with ChaCha20-Poly1305. Err covers a forged tag
     # (AuthenticationFailed: `data` is left untouched) and an over-long
     # message; either way the frame is rejected.
-    match chacha20_poly1305_decrypt(@ch.recv_key[0], @nonce[0], null, 0, ciphertext, ct_len as i64, tag, data)
+    let ct: [u8] = span_from_ptr<u8>(ciphertext, ct_len as i64)
+    let pt: [u8] = span_from_ptr<u8>(data, ct_len as i64)
+    match ch.keys.open(nonce, span_empty<u8>(), ct, tag, pt)
         Ok(_) => pass
         Err(_) =>
             ch.last_error = CHANNEL_ERR_DECRYPT

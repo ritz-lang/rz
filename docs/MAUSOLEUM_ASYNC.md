@@ -204,6 +204,40 @@ concurrent wiki-seed (~7 ms wall), and 30 background SCAN iters
 (15,000 doc reads) interleave with 10 ping-loops with `max=10ms` —
 indistinguishable from the no-contention baseline.
 
+## Phase 6 — Crypto on the cryptosec S1 API
+
+Both encrypted paths run the same key schedule and AEAD through
+`mausoleum/lib/session_kdf.ritz`, which now exposes the typed cryptosec
+surface instead of the pointer primitives:
+
+- `session_kdf_derive(shared: [u8], role: SessionRole) -> Result<SessionKeys, CryptoError>`
+  runs HKDF-SHA256 over the shared secret with an empty salt and
+  `info = "mausoleum-v1"`, then splits the 64-byte OKM.  It is built on
+  `Hkdf.extract`/`Prk.expand`; the shared secret, PRK and OKM are wiped on
+  drop, and a short shared secret is `CryptoError.InvalidLength`.
+- `SessionKeys` owns the two direction keys (wiped on drop) and offers
+  `seal`/`open` on slices.  The first 32 OKM bytes are the server's send
+  key and the second its recv key; `SessionRole.Client` mirrors them.
+
+`EncryptedChannel` stores `X25519Secret`, `X25519PublicKey` and a
+`SessionKeys`, so its key material is zeroed by `Drop`; `channel_free`
+only closes the socket.  The serial handshake computes the shared secret
+with `X25519Secret.diffie_hellman` and feeds `SharedSecret.to_bytes` to the
+KDF.  AEAD is `SessionKeys.seal`/`open`, and a changed tag is the typed
+`CryptoError.AuthenticationFailed` (the frame is rejected exactly as
+before).
+
+The async server's sessions live in a module-level `[256]M7SPSession`
+table, and a module-level value cannot own a `Drop` type
+(LANGUAGE_SPEC §13.6).  `M7SPSession` therefore keeps the two direction
+keys as byte arrays wiped by `m7sp_session_destroy`, and each encrypt or
+decrypt wraps them in a short-lived `ChaCha20Poly1305`.  `SessionKeys.copy_to`
+is the deliberate handoff into that table.  The ephemeral keypair is
+generated when the client's public key arrives (`m7sp_enc_accept_client_pubkey`),
+because the server sends its own key only after receiving the client's, so
+no secret has to persist between events.  The wire format, nonce
+construction and KDF inputs are unchanged.
+
 ## Phase 7 — Notes on flipping the default
 
 Phase 7 inverts the rollout flag.  Before this commit, `mausoleum

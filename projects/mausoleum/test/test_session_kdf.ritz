@@ -1,13 +1,15 @@
 # test/test_session_kdf.ritz - Shared mausoleum-v1 session-key HKDF
 #
-# #2763: encrypted_channel.ritz (derive_keys) and server_async.ritz
+# encrypted_channel.ritz (derive_keys) and server_async.ritz
 # (cipher_derive_session_keys) both derive their send/recv keys through
-# session_kdf_derive.  It must surface hkdf_expand's Err instead of
-# discarding it, and leave okm untouched when it refuses.
+# session_kdf_derive.  It must surface HKDF's Err, leave no secret behind,
+# and hand back the typed SessionKeys callers use to seal and open.
 
 import ritzlib.sys
+import ritzlib.span
 
 import lib.session_kdf
+import cryptosec.crypto_error
 import cryptosec.hkdf
 import cryptosec.mem
 
@@ -17,8 +19,8 @@ fn skdf_fill(p: *u8, n: i32, v: u8)
         p[i] = v
         i += 1
 
-# Ok path: 0, and the bytes are HKDF-SHA256(salt="", IKM=shared,
-# info="mausoleum-v1", 64) — the wire format both peers agree on.
+# Ok path: the two direction keys are HKDF-SHA256(salt="", IKM=shared,
+# info="mausoleum-v1", 64): server send = first 32, server recv = second 32.
 [[test]]
 fn test_session_kdf_derive_matches_hkdf() -> i32
     var shared: [32]u8
@@ -27,8 +29,15 @@ fn test_session_kdf_derive_matches_hkdf() -> i32
         shared[i] = (i * 7 + 3) as u8
         i += 1
 
-    var okm: [64]u8
-    assert session_kdf_derive(@shared[0], @okm[0], SESSION_KDF_OKM_LEN) == 0
+    let keys: SessionKeys = match session_kdf_derive(@shared, SessionRole.Server)
+        Ok(k) => k
+        Err(_) => return 1
+
+    var send: [32]u8
+    var recv: [32]u8
+    match keys.copy_to(@send, @recv)
+        Ok(_) => pass
+        Err(_) => return 2
 
     var info: [12]u8
     mem_copy(@info[0], "mausoleum-v1".ptr, 12)
@@ -37,22 +46,95 @@ fn test_session_kdf_derive_matches_hkdf() -> i32
     var want: [64]u8
     match hkdf_sha256(@salt[0], 0, @shared[0], 32, @info[0], 12, @want[0], 64)
         Ok(_) => pass
-        Err(_) => return 1
-    assert mem_eq(@okm[0], @want[0], 64) == 1
+        Err(_) => return 3
+    assert mem_eq(@send[0], @want[0], 32) == 1
+    assert mem_eq(@recv[0], @want[32], 32) == 1
     0
 
-# Err path: an over-long okm_len is refused with -1 and nothing written.
+# A client mirrors the server: its send key is the server's recv key and
+# vice versa.
 [[test]]
-fn test_session_kdf_derive_refuses_overlong_okm() -> i32
+fn test_session_kdf_client_mirrors_server() -> i32
     var shared: [32]u8
-    skdf_fill(@shared[0], 32, 0x42)
-    var okm: [64]u8
-    skdf_fill(@okm[0], 64, 0xA5)
+    skdf_fill(@shared[0], 32, 0x5A)
 
-    assert session_kdf_derive(@shared[0], @okm[0], HKDF_SHA256_MAX_OKM_LEN + 1) == -1
+    let server: SessionKeys = match session_kdf_derive(@shared, SessionRole.Server)
+        Ok(k) => k
+        Err(_) => return 1
+    let client: SessionKeys = match session_kdf_derive(@shared, SessionRole.Client)
+        Ok(k) => k
+        Err(_) => return 2
 
-    var i: i32 = 0
-    while i < 64
-        assert okm[i] == 0xA5
-        i += 1
+    var server_send: [32]u8
+    var server_recv: [32]u8
+    var client_send: [32]u8
+    var client_recv: [32]u8
+    match server.copy_to(@server_send, @server_recv)
+        Ok(_) => pass
+        Err(_) => return 3
+    match client.copy_to(@client_send, @client_recv)
+        Ok(_) => pass
+        Err(_) => return 4
+    assert mem_eq(@server_send[0], @client_recv[0], 32) == 1
+    assert mem_eq(@server_recv[0], @client_send[0], 32) == 1
     0
+
+# The empty session has zero keys; nothing has been derived yet.
+[[test]]
+fn test_session_keys_empty_is_zero() -> i32
+    let keys: SessionKeys = SessionKeys.empty()
+    var send: [32]u8
+    var recv: [32]u8
+    match keys.copy_to(@send, @recv)
+        Ok(_) => pass
+        Err(_) => return 1
+    assert mem_is_zero(@send[0], 32) == 1
+    assert mem_is_zero(@recv[0], 32) == 1
+    0
+
+# A shared secret that is not 32 bytes is refused with the typed error, and
+# no keys are produced.
+[[test]]
+fn test_session_kdf_refuses_a_short_shared_secret() -> i32
+    var short: [31]u8
+    skdf_fill(@short[0], 31, 0x42)
+    match session_kdf_derive(@short, SessionRole.Server)
+        Ok(_) => 1
+        Err(e) => if e == CryptoError.InvalidLength then 0 else 2
+
+# A frame sealed under the server's send key opens under the client's recv
+# key; a changed tag is refused with AuthenticationFailed.
+[[test]]
+fn test_session_keys_seal_open_and_reject_a_changed_tag() -> i32
+    var shared: [32]u8
+    skdf_fill(@shared[0], 32, 0x33)
+    let server: SessionKeys = match session_kdf_derive(@shared, SessionRole.Server)
+        Ok(k) => k
+        Err(_) => return 1
+    let client: SessionKeys = match session_kdf_derive(@shared, SessionRole.Client)
+        Ok(k) => k
+        Err(_) => return 2
+
+    var nonce: [12]u8 = [0; 12]
+    var plain: [16]u8
+    skdf_fill(@plain[0], 16, 0xC3)
+    let plain_view: [u8] = @plain
+    var cipher: [16]u8
+    let cipher_view: [u8] = @cipher
+
+    var tag: [16]u8 = match server.seal(nonce, span_empty<u8>(), plain_view, cipher_view)
+        Ok(t) => t
+        Err(_) => return 3
+
+    var out: [16]u8
+    let out_view: [u8] = @out
+    match client.open(nonce, span_empty<u8>(), cipher_view, tag, out_view)
+        Ok(_) => pass
+        Err(_) => return 4
+    assert mem_eq(@out[0], @plain[0], 16) == 1
+
+    var bad: [16]u8 = tag
+    bad[0] = bad[0] ^ 1
+    match client.open(nonce, span_empty<u8>(), cipher_view, bad, out_view)
+        Ok(_) => 5
+        Err(e) => if e == CryptoError.AuthenticationFailed then 0 else 6
