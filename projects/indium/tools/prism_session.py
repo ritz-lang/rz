@@ -10,6 +10,8 @@ scaled by 2 when the frame is at least 640 wide. This is not the kernel
 Polls screendumps and, in order, requires a filled splash, a login naming
 harland, a wrong password that stays on that login, the password harland,
 then a terminal, then `echo hi` showing a line `hi` and a prompt, then
+`/bin/prism_demo` owning the frame: its triangle must stay untouched until
+the next key, when the session restores the terminal, then
 /test/numbered printing `line 1` to `line 200`, then Shift+PgUp, typed as
 the tty's escape sequence, showing an earlier line and not the last.
 Prints `FRAME <seconds>` when the splash is first seen, and `PASS` when the
@@ -34,6 +36,7 @@ TILE_SRC = ROOT / "projects" / "prism" / "src" / "session" / "tile.ritz"
 sys.path.insert(0, str(FBCON_TOOLS))
 
 import fbcon_screen  # noqa: E402
+import prism_frame  # noqa: E402  (the demo's grey background and triangle)
 
 SPLASH = (0x1B, 0x3A, 0x4B)
 ACCENT = (0x7E, 0xC8, 0xE3)
@@ -51,6 +54,16 @@ EXIT_SETUP = 3
 WRONG = "n o p e ret"
 PASSWORD = "h a r l a n d ret"
 ECHO = "e c h o spc h i ret"
+# The graphics demo, run from the terminal. It maps the frame for itself,
+# so its triangle must stay until the next key restores the session
+# (AGAST #5444). `_` is shift-minus on the guest's keyboard.
+NESTED = "slash b i n slash p r i s m shift-minus d e m o ret"
+# How long the demo's frame must stay untouched before a key brings the
+# terminal back.
+NESTED_HOLD_S = 2.0
+# The console tty is cooked: a line reaches the session at Enter. An empty
+# line has no command, so it only makes the session restore the terminal.
+RESTORE = "ret"
 NUMBERED_COUNT = 200
 NUMBERED = "slash t e s t slash n u m b e r e d spc 2 0 0 ret"
 # Shift+PgUp as the tty sends it, ESC [ 5 ; 2 ~, then the line end that
@@ -229,6 +242,26 @@ def sample_text(width: int, height: int, rgb: bytes) -> str:
     return f"{width}x{height} corner={c[0]:02X}{c[1]:02X}{c[2]:02X} mid={m[0]:02X}{m[1]:02X}{m[2]:02X}"
 
 
+# The terminal's first text row sits inside the tile, at the top-left of
+# the screen. When a client has the frame, that area is the client's
+# background, not the session's text.
+DEMO_TOP_W = 200
+DEMO_TOP_H = 40
+DEMO_TOP_GREY_PERCENT = 95
+
+
+def top_is_the_client_background(width: int, height: int, rgb: bytes) -> bool:
+    """Whether the frame's top-left, where the session's first text row is,
+    is the demo's grey background: the session did not paint over it."""
+    total = grey = 0
+    for y in range(0, min(DEMO_TOP_H, height), 2):
+        for x in range(0, min(DEMO_TOP_W, width), 2):
+            total += 1
+            if pixel(rgb, width, x, y) == GREY:
+                grey += 1
+    return total > 0 and grey * 100 >= total * DEMO_TOP_GREY_PERCENT
+
+
 def save(shots: Path, name: str, shot: Path, text: str) -> None:
     dest = shots / f"{name}.ppm"
     dest.write_bytes(shot.read_bytes())
@@ -256,6 +289,7 @@ def watch(args: argparse.Namespace) -> int:
     deadline = start + args.timeout
     phase = "splash"
     lowest_live = 0
+    nested_at = 0.0
     why = "timeout"
     rc = EXIT_FAIL
     qmp = None
@@ -311,6 +345,40 @@ def watch(args: argparse.Namespace) -> int:
                 if echo_done(lines):
                     save(shots, "echo", shot, text)
                     print("ECHO")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(NESTED))
+                    phase = "nested"
+                time.sleep(0.1)
+                continue
+            if phase == "nested":
+                if prism_frame.prism_frame(width, height, rgb):
+                    save(shots, "nested-frame", shot, note)
+                    print("NESTED frame")
+                    nested_at = time.monotonic()
+                    phase = "nested-hold"
+                time.sleep(0.1)
+                continue
+            if phase == "nested-hold":
+                # A client owns the frame. The session must leave it alone
+                # until it has input; a repaint would put its text rows over
+                # the triangle (AGAST #5444).
+                if not top_is_the_client_background(width, height, rgb):
+                    why = "the session painted over the client's frame"
+                    break
+                if time.monotonic() - nested_at >= NESTED_HOLD_S:
+                    if not prism_frame.prism_frame(width, height, rgb):
+                        why = "the client's frame left the screen"
+                        break
+                    save(shots, "nested-held", shot, note)
+                    print("NESTED held")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(RESTORE))
+                    phase = "nested-restore"
+                time.sleep(0.1)
+                continue
+            if phase == "nested-restore":
+                if terminal_ready(lines) and any(
+                        line.startswith("[prism_demo]") for line in lines):
+                    save(shots, "nested-restore", shot, text)
+                    print("NESTED restored")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(NUMBERED))
                     phase = "numbered"
                 time.sleep(0.1)
