@@ -101,7 +101,9 @@ KERNEL_MAIN_SLOC_BEFORE = 402
 # acceptance bound is 80 SLOC.
 KERNEL_MAIN_SLOC_AFTER_MAX = 80
 MAIN_SLOC_BEFORE = 595
-MAIN_SLOC_AFTER_MAX = 380
+# #5265: the HDA driver adds its two lines (the import and the boot call);
+# the cap holds the rest of main.ritz at 379.
+MAIN_SLOC_AFTER_MAX = 381
 
 
 def _code(path):

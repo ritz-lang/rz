@@ -22,8 +22,9 @@ THE TESTS
 - REACH: one row per kind of binding the emitter typed and Sema types through
   its notes (a `:&` param, `self`, an inferred `let`, an element, a match
   payload, a free call lending `self`).  Each is refused at the same place,
-  in the same words.  OPEN: what holds a pointer borrows nothing, so those
-  stay accepted.
+  in the same words; a match binding is also immutable (§8.2), so its rows
+  report that refusal first too.  OPEN: what holds a pointer borrows nothing,
+  so those stay accepted.
 - The emitter tracks no loans: no RefLoan in ref_check, and ownership's
   blocks no longer end any.
 """
@@ -89,51 +90,58 @@ def _conflict(place, held, how="immutable", verb="borrow", mut=True):
     return f"cannot borrow `{place}` as {kind} - `{held}` is already borrowed as {how}"
 
 
-# name -> (the program after _C, the error's line:col counted from _L, its words)
+def _match_borrow(name):
+    return f"cannot borrow match binding `{name}` as mutable; move it into a `var` first"
+
+
+# name -> (the program after _C, [(the error's line:col counted from _L, its words), ...]).
+# A match binding is immutable (§8.2, test_match_binding_immutability.py), so a
+# mutable borrow through one is refused twice: by that rule, then by the loan
+# conflict. Every other kind reports the loan conflict alone.
 REACH = {
     # A `c:& C` param reads as a `C`: SemaVar.lent.
     "lent_param": ("fn f(c:& C) -> i32\n    let p = @c.x\n    bump(@&c.x)\n    *p\n\n"
                    "fn main() -> i32\n    var c: C = mk()\n    f(c)\n",
-                   "3:10", _conflict("c.x", "c.x")),
+                   [("3:10", _conflict("c.x", "c.x"))]),
     # A by-value `self` in an impl reads as the impl's struct.
     "self_by_value": ("impl C\n    fn get(self) -> i32\n        let p = @self.x\n"
                       "        bump(@&self.x)\n        *p\n\n"
                       "fn main() -> i32\n    var c: C = mk()\n    c.get()\n",
-                      "4:14", _conflict("self.x", "self.x")),
+                      [("4:14", _conflict("self.x", "self.x"))]),
     # A bare `self:&` likewise.
     "self_lent": ("impl C\n    fn get(self:&) -> i32\n        let p = @self.x\n"
                   "        bump(@&self.x)\n        *p\n\n"
                   "fn main() -> i32\n    var c: C = mk()\n    c.get()\n",
-                  "4:14", _conflict("self.x", "self.x")),
+                  [("4:14", _conflict("self.x", "self.x"))]),
     # An inferred `var` of a call's struct: let_check's note.
     "inferred_var": ("fn main() -> i32\n    var c = mk()\n    let p = @c.x\n    bump(@&c.x)\n    *p\n",
-                     "4:10", _conflict("c.x", "c.x")),
+                     [("4:10", _conflict("c.x", "c.x"))]),
     # Any two indexes are one place: an element of an array of structs.
     "array_element": ("fn main() -> i32\n    var cs: [2]C\n    cs[0] = mk()\n    let p = @cs[0].x\n"
                       "    bump(@&cs[1].x)\n    *p\n",
-                      "5:10", _conflict("cs[_].x", "cs[_].x")),
+                      [("5:10", _conflict("cs[_].x", "cs[_].x"))]),
     # A match payload binding: deref_field's note (SemaVar.recv).
     "match_payload": ("enum E\n    A(C)\n    B\n\n"
                       "fn main() -> i32\n    let e = E.A(mk())\n    match e\n        E.A(c) =>\n"
                       "            let p = @c.y\n            c.up()\n            *p\n        E.B => 0\n",
-                      "10:13", _conflict("c", "c.y")),
+                      [("10:13", _match_borrow("c")), ("10:13", _conflict("c", "c.y"))]),
     # A free call of a `self:& C` method lends its receiver (AGAST #3278).
     "free_call_lends_self": ("fn main() -> i32\n    var c: C = mk()\n    let p = @c\n"
                              "    C_lend_up(c)\n    (*p).x\n",
-                             "4:15", _conflict("c", "c")),
+                             [("4:15", _conflict("c", "c"))]),
     # A match arm's value: its call's arguments, with the arm's binding.
     "arm_value": ("enum E\n    A(C)\n    B\n\nfn both(a: @&i32, b: @i32) -> i32\n    *a + *b\n\n"
                   "fn main() -> i32\n    var e = E.A(mk())\n    let r: i32 = match e\n"
                   "        E.A(d) => both(@&d.x, @d.x)\n        E.B => 0\n    r\n",
-                  "11:31", _conflict("d.x", "d.x", how="mutable", mut=False)),
+                  [("11:24", _match_borrow("d")), ("11:31", _conflict("d.x", "d.x", how="mutable", mut=False))]),
     # A place passed bare into a `:&` param is lent until the call's
     # arguments are done.
     "bare_into_lent_then_borrow": ("fn g(a:& i32, b: @i32) -> i32\n    a + *b\n\n"
                                    "fn main() -> i32\n    var c: C = mk()\n    g(c.x, @c.x)\n",
-                                   "6:12", _conflict("c.x", "c.x", how="mutable", mut=False)),
+                                   [("6:12", _conflict("c.x", "c.x", how="mutable", mut=False))]),
     # A write into a place an `@&` holds.
     "write_member": ("fn main() -> i32\n    var c: C = mk()\n    let p = @&c.x\n    c.x = 3\n    *p\n",
-                     "4:5", _conflict("c.x", "c.x", how="mutable", verb="assign")),
+                     [("4:5", _conflict("c.x", "c.x", how="mutable", verb="assign"))]),
 }
 
 # name -> the program after _C: a pointer step, or `@x` held in a `*T`,
@@ -162,11 +170,11 @@ def test_loans_reach_each_binding_the_emitter_typed(request, tmp_path, compiler)
     # costs"): a failure still names its own row.
     request.getfixturevalue("ritz1_bin")
     bad = []
-    for name, (body, at, words) in sorted(REACH.items()):
+    for name, (body, errs) in sorted(REACH.items()):
         comp, ll, _ = _compile(compiler, tmp_path, name, _C + body)
         out = comp.stdout + comp.stderr
-        line, col = (int(n) for n in at.split(":"))
-        want = [(f"{_L + line - 1}:{col}", words)]
+        want = [(f"{_L + int(at.split(':')[0]) - 1}:{at.split(':')[1]}", words)
+                for at, words in errs]
         found = re.findall(r"main\.ritz:(\d+:\d+): (?:error: )?(.*)", out)
         if comp.returncode == 0 or found != want:
             bad.append(f"{name}: wanted {want}, got:\n{out}")
