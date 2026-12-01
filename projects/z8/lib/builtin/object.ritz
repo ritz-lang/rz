@@ -1,0 +1,255 @@
+# built-in Object: its constructor, statics and prototype (DESIGN.md §7).
+#
+# Object.keys/values/entries read the object store's own keys and attributes;
+# the rest are the definition and prototype operations the standard puts on
+# Object. Every operation takes or returns a Value, so a caller never sees a
+# store handle.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+
+import lib.builtin { BuiltinError, Intrinsics }
+import lib.shape { Attributes, PropertyKey, attributes_constant }
+import lib.value { Handle, Value, ValueTag }
+
+# The Object constructor and its prototype object.
+pub struct ObjectIntrinsics
+    constructor: Handle
+    prototype: Handle
+
+impl ObjectIntrinsics
+    # The Object constructor function.
+    pub fn constructor(self: @ObjectIntrinsics) -> Handle
+        self.constructor
+
+    # The Object.prototype object.
+    pub fn prototype(self: @ObjectIntrinsics) -> Handle
+        self.prototype
+
+# Define `name` on `target` as a non-constructable builtin method.
+fn define_method(i: @&Intrinsics, target: Handle, name: StrView,
+                 arity: i64) -> Result<(), BuiltinError>
+    let function: Handle = i.define_function(name, arity, false)?
+    i.define(target, name, Value.from_object(function))
+
+# Install Object on a realm whose base prototypes begin has recorded.
+pub fn install_object(i: @&Intrinsics) -> Result<ObjectIntrinsics, BuiltinError>
+    let prototype: Handle = match i.object_prototype()
+        Some(found) => found
+        None => return Err(BuiltinError.MissingPrototype)
+    let constructor: Handle = i.define_constructor("Object", 1, prototype)?
+    define_method(i, prototype, "hasOwnProperty", 1)?
+    define_method(i, prototype, "toString", 0)?
+    define_method(i, prototype, "valueOf", 0)?
+    define_method(i, constructor, "keys", 1)?
+    define_method(i, constructor, "values", 1)?
+    define_method(i, constructor, "entries", 1)?
+    define_method(i, constructor, "assign", 2)?
+    define_method(i, constructor, "is", 2)?
+    define_method(i, constructor, "freeze", 1)?
+    define_method(i, constructor, "isFrozen", 1)?
+    define_method(i, constructor, "create", 2)?
+    define_method(i, constructor, "defineProperty", 3)?
+    define_method(i, constructor, "getPrototypeOf", 1)?
+    Ok(ObjectIntrinsics { constructor: constructor, prototype: prototype })
+
+# The value `key` names in `source`: an element of a String primitive, or a
+# property of an object.
+fn own_value(i: @&Intrinsics, source: Value,
+             key: PropertyKey) -> Result<Value, BuiltinError>
+    if source.tag == ValueTag.String
+        if key.is_index()
+            return i.string_unit(source.payload, key.id())
+        return Ok(Value.from_undefined())
+    i.object_get(source.payload, key)
+
+# Object.keys(value): the own enumerable property names as an array.
+pub fn object_keys(i: @&Intrinsics, value: Value) -> Result<Handle, BuiltinError>
+    let keys: Vec<PropertyKey> = i.enumerable_keys(value)?
+    let out: Handle = i.new_array()?
+    for at in 0..keys.len
+        let name: Value = i.key_string(keys[at])?
+        i.object_set_element(out, at, name)?
+    Ok(out)
+
+# Object.values(value): the values of the own enumerable properties.
+pub fn object_values(i: @&Intrinsics, value: Value) -> Result<Handle, BuiltinError>
+    let keys: Vec<PropertyKey> = i.enumerable_keys(value)?
+    let out: Handle = i.new_array()?
+    for at in 0..keys.len
+        let item: Value = own_value(i, value, keys[at])?
+        i.object_set_element(out, at, item)?
+    Ok(out)
+
+# Object.entries(value): [key, value] pairs for the own enumerable properties.
+pub fn object_entries(i: @&Intrinsics, value: Value) -> Result<Handle, BuiltinError>
+    let keys: Vec<PropertyKey> = i.enumerable_keys(value)?
+    let out: Handle = i.new_array()?
+    for at in 0..keys.len
+        let pair: Handle = i.new_array()?
+        let name: Value = i.key_string(keys[at])?
+        let item: Value = own_value(i, value, keys[at])?
+        i.object_set_element(pair, 0, name)?
+        i.object_set_element(pair, 1, item)?
+        i.object_set_element(out, at, Value.from_object(pair))?
+    Ok(out)
+
+# Object.assign(target, ...sources): copy each source's own enumerable
+# properties onto `target` and return it.
+pub fn object_assign(i: @&Intrinsics, target: Value,
+                     sources: [Value]) -> Result<Value, BuiltinError>
+    if target.tag != ValueTag.Object
+        return Err(BuiltinError.NotObject)
+    let into: Handle = target.payload
+    for s in 0..sources.len
+        let source: Value = sources[s]
+        if source.tag != ValueTag.Object
+            continue
+        let keys: Vec<PropertyKey> = i.enumerable_keys(source)?
+        for k in 0..keys.len
+            let item: Value = i.object_get(source.payload, keys[k])?
+            i.object_set(into, keys[k], item)?
+    Ok(target)
+
+# Object.is(a, b): SameValue.
+pub fn object_is(i: @Intrinsics, a: Value, b: Value) -> bool
+    i.same_value(a, b)
+
+# Object.freeze(value): make every named property non-writable and stop the
+# object gaining properties. Element properties keep their attributes.
+pub fn object_freeze(i: @&Intrinsics, value: Value) -> Result<Value, BuiltinError>
+    if value.tag != ValueTag.Object
+        return Err(BuiltinError.NotObject)
+    let handle: Handle = value.payload
+    let keys: Vec<PropertyKey> = i.object_own_keys(handle)?
+    for at in 0..keys.len
+        if keys[at].is_index()
+            continue
+        let current: Value = i.object_get(handle, keys[at])?
+        let frozen: Attributes = attributes_constant()
+        i.object_define(handle, keys[at], current, frozen)?
+    i.object_set_extensible(handle, false)?
+    Ok(value)
+
+# Object.isFrozen(value): true when the object is non-extensible and every
+# named property is non-writable and non-configurable. An element stays
+# writable, so an array with an element is never frozen.
+pub fn object_is_frozen(i: @&Intrinsics, value: Value) -> Result<bool, BuiltinError>
+    if value.tag != ValueTag.Object
+        return Err(BuiltinError.NotObject)
+    let handle: Handle = value.payload
+    if i.object_is_extensible(handle)?
+        return Ok(false)
+    let keys: Vec<PropertyKey> = i.object_own_keys(handle)?
+    for at in 0..keys.len
+        if keys[at].is_index()
+            return Ok(false)
+        match i.object_attributes(handle, keys[at])?
+            Some(attributes) =>
+                if attributes.writable or attributes.configurable
+                    return Ok(false)
+            None => pass
+    Ok(true)
+
+# Object.create(prototype): a fresh object, or NotObject for a non-object
+# prototype (null means no prototype).
+pub fn object_create(i: @&Intrinsics, prototype: Value) -> Result<Handle, BuiltinError>
+    if prototype.tag == ValueTag.Null
+        return i.new_object_with(None)
+    if prototype.tag == ValueTag.Object
+        return i.new_object_with(Some(prototype.payload))
+    Err(BuiltinError.NotObject)
+
+# The own `field` of the descriptor object, or None when it is absent.
+fn descriptor_field(i: @&Intrinsics, descriptor: Handle,
+                    field: StrView) -> Result<Option<Value>, BuiltinError>
+    let id: i64 = i.name_id(field)?
+    let key: PropertyKey = PropertyKey.string(id)
+    if i.object_has_own(descriptor, key)?
+        return Ok(Some(i.object_get(descriptor, key)?))
+    Ok(None)
+
+# The boolean `field` of a descriptor, false when absent.
+fn descriptor_flag(i: @&Intrinsics, descriptor: Handle,
+                   field: StrView) -> Result<bool, BuiltinError>
+    match descriptor_field(i, descriptor, field)?
+        Some(found) => Ok(i.to_boolean(found))
+        None => Ok(false)
+
+# Object.defineProperty(target, key, descriptor): define one property with the
+# descriptor's attributes, defaulting each to false.
+pub fn object_define_property(i: @&Intrinsics, target: Value, key: Value,
+                              descriptor: Value) -> Result<Value, BuiltinError>
+    if target.tag != ValueTag.Object
+        return Err(BuiltinError.NotObject)
+    if descriptor.tag != ValueTag.Object
+        return Err(BuiltinError.BadDescriptor)
+    let property: PropertyKey = i.key_of(key)?
+    let value: Value = match descriptor_field(i, descriptor.payload, "value")?
+        Some(found) => found
+        None => Value.from_undefined()
+    let writable: bool = descriptor_flag(i, descriptor.payload, "writable")?
+    let enumerable: bool = descriptor_flag(i, descriptor.payload, "enumerable")?
+    let configurable: bool = descriptor_flag(i, descriptor.payload, "configurable")?
+    let attributes: Attributes = Attributes {
+        enumerable: enumerable,
+        writable: writable,
+        configurable: configurable
+    }
+    i.object_define(target.payload, property, value, attributes)?
+    Ok(target)
+
+# Object.getPrototypeOf(value): the prototype link, or null when there is
+# none. A nullish value has no object form and is refused.
+pub fn object_get_prototype_of(i: @&Intrinsics,
+                               value: Value) -> Result<Value, BuiltinError>
+    if value.tag == ValueTag.Undefined or value.tag == ValueTag.Null
+        return Err(BuiltinError.NotObject)
+    if value.tag == ValueTag.Object
+        match i.object_prototype_of(value.payload)?
+            Some(found) => return Ok(Value.from_object(found))
+            None => return Ok(Value.from_null())
+    match i.object_prototype()
+        Some(found) => Ok(Value.from_object(found))
+        None => Ok(Value.from_null())
+
+# Object.prototype.hasOwnProperty(key).
+pub fn object_proto_has_own_property(i: @&Intrinsics, receiver: Value,
+                                      key: Value) -> Result<bool, BuiltinError>
+    let property: PropertyKey = i.key_of(key)?
+    if receiver.tag == ValueTag.Object
+        return i.object_has_own(receiver.payload, property)
+    if receiver.tag == ValueTag.String
+        if property.is_index()
+            match i.strings().text(receiver.payload)
+                Some(stored) => return Ok(property.id() < stored.len())
+                None => return Ok(false)
+    Ok(false)
+
+# Object.prototype.toString(): the "[object Kind]" brand.
+pub fn object_proto_to_string(i: @&Intrinsics,
+                              receiver: Value) -> Result<Value, BuiltinError>
+    var tag: StrView = "Object"
+    match receiver.tag
+        ValueTag.Undefined => tag = "Undefined"
+        ValueTag.Null => tag = "Null"
+        ValueTag.Boolean => tag = "Boolean"
+        ValueTag.Number => tag = "Number"
+        ValueTag.String => tag = "String"
+        ValueTag.Symbol => tag = "Symbol"
+        ValueTag.BigInt => tag = "BigInt"
+        ValueTag.Object =>
+            if i.object_is_array(receiver.payload)?
+                tag = "Array"
+            else
+                tag = "Object"
+    var out: String = string_with_cap(16)
+    format_into(@&out, "[object {tag}]")
+    i.string_value(out.as_view())
+
+# Object.prototype.valueOf(): the receiver itself.
+pub fn object_proto_value_of(receiver: Value) -> Value
+    receiver

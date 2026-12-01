@@ -1,0 +1,198 @@
+# built-in console: the Host's console behind console.log and friends
+# (DESIGN.md §8.3).
+#
+# The rendering follows Node's inspector for the ZM1 value kinds: a string at
+# the top level is raw and one inside an array or object is single-quoted, an
+# array is "[ a, b ]", an object "{ k: v }" to two levels, and every argument
+# is separated by one space and the line ends in a newline. The bytes go to
+# the embedder's Host, never to stdout directly.
+
+import ritzlib.float { float_bits }
+import ritzlib.gvec { Vec }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_with_cap }
+import ritzlib.strview { StrView }
+
+import lib.builtin { BuiltinError, Intrinsics }
+import lib.host { Host }
+import lib.shape { PropertyKey }
+import lib.value { Handle, Value, ValueTag, number_to_string }
+
+const CONSOLE_FLOAT_SIGN_BIT: u64 = 0x8000000000000000
+const INSPECT_MAX_DEPTH: i64 = 2
+
+# The console object and its methods.
+pub struct ConsoleIntrinsics
+    object: Handle
+    log: Handle
+    error_method: Handle
+    warn: Handle
+    info: Handle
+
+impl ConsoleIntrinsics
+    # The console namespace object.
+    pub fn object(self: @ConsoleIntrinsics) -> Handle
+        self.object
+
+    # console.log.
+    pub fn log(self: @ConsoleIntrinsics) -> Handle
+        self.log
+
+    # console.error.
+    pub fn error_method(self: @ConsoleIntrinsics) -> Handle
+        self.error_method
+
+    # console.warn.
+    pub fn warn(self: @ConsoleIntrinsics) -> Handle
+        self.warn
+
+    # console.info.
+    pub fn info(self: @ConsoleIntrinsics) -> Handle
+        self.info
+
+# Define one console method and return its handle.
+fn console_define(i: @&Intrinsics, object: Handle, name: StrView,
+                  arity: i64) -> Result<Handle, BuiltinError>
+    let function: Handle = i.define_function(name, arity, false)?
+    i.define(object, name, Value.from_object(function))?
+    Ok(function)
+
+# Install console on a realm whose Object.prototype begin has recorded.
+pub fn install_console(i: @&Intrinsics) -> Result<ConsoleIntrinsics, BuiltinError>
+    let object_proto: Option<Handle> = i.object_prototype()
+    let object: Handle = i.new_object_with(object_proto)?
+    let log: Handle = console_define(i, object, "log", 0)?
+    let error_method: Handle = console_define(i, object, "error", 0)?
+    let warn: Handle = console_define(i, object, "warn", 0)?
+    let info: Handle = console_define(i, object, "info", 0)?
+    Ok(ConsoleIntrinsics {
+        object: object,
+        log: log,
+        error_method: error_method,
+        warn: warn,
+        info: info
+    })
+
+# console.log(...values): render the arguments and write one line. A store
+# fault keeps BuiltinError; the host's refusal keeps its HostError.
+pub fn console_log<H: Host>(i: @&Intrinsics, host: @&H,
+                            args: [Value]) -> Result<(), BuiltinError>
+    var out: String = string_with_cap(32)
+    for at in 0..args.len
+        if at > 0
+            out.push_str(" ")
+        inspect_into(i, @&out, args[at], 0)?
+    out.push_str("\n")
+    match host.write_console(out.as_view())
+        Ok(_) => Ok(())
+        Err(cause) => Err(BuiltinError.Host(cause))
+
+# Append Node's inspector rendering of `value` to `out`.
+fn inspect_put(out: @&String, text: StrView)
+    out.push_str(text)
+
+# Append one byte to the console line.
+fn inspect_byte(out: @&String, byte: u8)
+    out.push(byte)
+
+# Append Node's inspector rendering of `value` to `out`.
+fn inspect_into(i: @&Intrinsics, out: @&String, value: Value,
+                depth: i64) -> Result<(), BuiltinError>
+    match value.tag
+        ValueTag.Undefined =>
+            inspect_put(out, "undefined")
+        ValueTag.Null =>
+            inspect_put(out, "null")
+        ValueTag.Boolean =>
+            if value.number != 0.0
+                inspect_put(out, "true")
+            else
+                inspect_put(out, "false")
+        ValueTag.Number =>
+            if value.number == 0.0 and (float_bits(value.number) & CONSOLE_FLOAT_SIGN_BIT) != 0
+                inspect_put(out, "-0")
+            else
+                let text: String = number_to_string(value.number)
+                inspect_put(out, text.as_view())
+        ValueTag.String =>
+            match i.strings().text(value.payload)
+                Some(stored) =>
+                    let text: String = stored.to_utf8()
+                    if depth > 0
+                        inspect_byte(out, '\'')
+                        inspect_put(out, text.as_view())
+                        inspect_byte(out, '\'')
+                    else
+                        inspect_put(out, text.as_view())
+                None => return Err(BuiltinError.NotAString)
+        ValueTag.Symbol =>
+            inspect_put(out, "Symbol()")
+        ValueTag.BigInt =>
+            inspect_put(out, "[bigint]")
+        ValueTag.Object =>
+            if i.is_function_value(value)
+                return inspect_function(i, out, value)
+            let is_array: bool = i.object_is_array(value.payload)?
+            if is_array
+                return inspect_array(i, out, value.payload, depth)
+            return inspect_object(i, out, value.payload, depth)
+    Ok(())
+
+# Append "[Function: name]" for a builtin function value.
+fn inspect_function(i: @&Intrinsics, out: @&String,
+                    value: Value) -> Result<(), BuiltinError>
+    let name: String = match i.function_info(value)
+        Some(info) =>
+            match i.name_text(info.name)
+                Some(text) => text
+                None => string_from("")
+        None => string_from("")
+    if name.is_empty()
+        out.push_str("[Function (anonymous)]")
+        return Ok(())
+    out.push_str("[Function: ")
+    out.push_str(name.as_view())
+    out.push_str("]")
+    Ok(())
+
+# Append "[ a, b ]" for an array.
+fn inspect_array(i: @&Intrinsics, out: @&String, handle: Handle,
+                 depth: i64) -> Result<(), BuiltinError>
+    let length: i64 = i.object_array_length(handle)?
+    if length == 0
+        out.push_str("[]")
+        return Ok(())
+    if depth > INSPECT_MAX_DEPTH
+        out.push_str("[Array]")
+        return Ok(())
+    out.push_str("[ ")
+    for at in 0..length
+        if at > 0
+            out.push_str(", ")
+        let element: Value = i.object_get_element(handle, at)?
+        inspect_into(i, out, element, depth + 1)?
+    out.push_str(" ]")
+    Ok(())
+
+# Append "{ k: v }" for an ordinary object's own enumerable properties.
+fn inspect_object(i: @&Intrinsics, out: @&String, handle: Handle,
+                  depth: i64) -> Result<(), BuiltinError>
+    let found: Vec<PropertyKey> = i.enumerable_keys(Value.from_object(handle))?
+    if found.len == 0
+        out.push_str("{}")
+        return Ok(())
+    if depth > INSPECT_MAX_DEPTH
+        out.push_str("[Object]")
+        return Ok(())
+    out.push_str("{ ")
+    for at in 0..found.len
+        if at > 0
+            out.push_str(", ")
+        let name: Value = i.key_string(found[at])?
+        let text: String = i.display_string(name)?
+        out.push_str(text.as_view())
+        out.push_str(": ")
+        let item: Value = i.object_get(handle, found[at])?
+        inspect_into(i, out, item, depth + 1)?
+    out.push_str(" }")
+    Ok(())
