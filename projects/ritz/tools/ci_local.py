@@ -28,15 +28,17 @@ Usage
     python3 tools/ci_local.py --list              # what CI declares
     python3 tools/ci_local.py                     # run the `bootstrap` job
     python3 tools/ci_local.py --job build-all
-    python3 tools/ci_local.py --job build-all --job test-all --job bootstrap \
+    python3 tools/ci_local.py --job build-all --job test-all \
+        --job tools-tests --job bootstrap \
         --parallel                                # the room gate, concurrently
                                                   # (one checkout per job)
     python3 tools/ci_local.py --jobs              # every job
 
 `bootstrap` is the default because it is the compiler gate -- doc examples,
-tools tests, harness self-tests, ritz0 unit tests, the bootstrap chain, the
-regression matrix and the differential corpus. It is the job a compiler change
-must not break.
+harness self-tests, ritz0 unit tests, the bootstrap chain, the regression
+matrix and the differential corpus. It is the job a compiler change must not
+break. `tools-tests` is its own job because the tools/ suite is the bootstrap
+chain's largest step and depends on none of it (AGAST #5409).
 
 Environment-setup steps are skipped by default: they are the runner's job, and
 running them locally would rewrite the developer's machine or venv. Python,
@@ -69,7 +71,8 @@ works across groups: a failing step in one job's group SIGTERMs the others.
 Each job's output goes to its own log section (the `[<step>] END <iso> <secs>s`
 lines stay), and the run ends with the concurrent wall time. The caller is
 responsible for selecting independent jobs; the gate runner selects build-all,
-test-all and bootstrap.
+test-all, tools-tests and bootstrap (the tools/ suite is its own job so its
+~266 s is not a serial step of the bootstrap chain, AGAST #5409).
 
 `--skip <step name>` (repeatable, exact name) leaves a step out; the gate
 runner skips "Smoke" because it has just run `make smoke` itself (AGAST #1897).
@@ -85,7 +88,8 @@ a train gate still gets fast ritz0 feedback on the changed files. `release`
 runs every step, the exhaustive suite a tag or release requires.
 
 `--job` is repeatable; the selected jobs run in workflow order. The gate runner
-runs `--job build-all --job test-all --job bootstrap`. Bootstrap alone is the
+runs `--job build-all --job test-all --job tools-tests --job bootstrap`.
+Bootstrap alone is the
 compiler gate, but a compiler change can break an ecosystem package -- #2124
 broke angelo, gated green, and turned main's build-all red for nine runs
 (AGAST #2141). test-all (`./rz test --all`, one `PKG <VERDICT> <id>` line per

@@ -719,9 +719,9 @@ reap ritz-task-1450 1a2b3c4
 
 `.github/workflows/main.yml` is the compiler workflow, and it runs on push to
 `main`, i.e. **after** the merge. Before the merge, the only check is the gate:
-`make -C projects/ritz ci-local` over main.yml's `build-all`, `test-all` and
-`bootstrap` jobs (room gate and train gate, both through run-gate.sh's
-default command), at the `train` tier (AGAST #5061): it skips the
+`make -C projects/ritz ci-local` over main.yml's `build-all`, `test-all`,
+`tools-tests` and `bootstrap` jobs (room gate and train gate, both through
+run-gate.sh's default command), at the `train` tier (AGAST #5061): it skips the
 release-only steps — ritz0's Tier-1 boot and the full ritz0 unit suite (its
 likely-first pre-pass still runs). A tag or release runs the `release` tier
 (`--tier release`, or main.yml's tag trigger), which adds those two back. So:
@@ -730,6 +730,7 @@ likely-first pre-pass still runs). A tag or release runs the `release` tier
 |---|---|---|
 | `build-all` (`./rz build --all`) | yes (#2141) | yes |
 | `test-all` (`./rz test --all`) | yes (#3969, Aaron 2026-11-18) | yes |
+| `tools-tests` (the tools/ suite, own job) | yes (#5409: ~266 s leaves the bootstrap chain, so the gate's wall is the slowest job) | yes |
 | `bootstrap` (matrix-full, regression.sh, ...) | yes | yes |
 | `read-set-audit` (strace of the two scoped regression steps) | no (#4315: ~15 min traced; it checks the gate's own skip rule, not the change) | yes |
 | `gitea-push` (pushes main to `ritz-lang/rz` on git.fucken.ninja, whose webhook starts `.woodpecker/builder.yml`; secret `GITEA_PUSH_TOKEN`, a warning and no push without it) | no (#4846: a push to another forge, which only a push to main does) | yes, on a push to main |
@@ -770,6 +771,11 @@ Polling a gate in the foreground is a legitimate wait, not a wedged room.
 "Regression harness self-tests" and "Differential corpus regression" and
 fails on a read outside their read sets (`tools/ritz0_scope.py --trace`),
 so a scoped skip that should have run turns main red after the fact.
+
+`tools-tests` is main.yml's own job too (AGAST #5409): the tools/ suite
+depends on none of the bootstrap chain's compilers, and it was that chain's
+largest step (~266 s of ~875 s at p50). Running it beside the chain keeps the
+gate's wall the slowest job instead of the sum.
 
 `test-all` runs between build-all and bootstrap, in workflow order, on the
 CAS build-all just warmed. It's main.yml's own job, not a copy of its

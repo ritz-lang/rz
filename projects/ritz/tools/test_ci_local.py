@@ -378,25 +378,27 @@ def test_gate_runner_runs_build_all_test_all_and_bootstrap():
     turned main's build-all red. The gate runs both jobs. AGAST #3969
     (Aaron 2026-11-18): it runs main.yml's test-all job too, so a package
     test break fails the gate instead of CI after the push to main.
+    AGAST #5409: the tools/ suite runs as its own job beside them, so its
+    ~266 s leaves the bootstrap chain and the wall is the slowest job.
 
     AGAST #5072: with a published toolchain-<key> the bootstrap is redundant,
-    so the fetch path runs build-all and test-all only; the default (nothing
-    published) still runs all three."""
+    so the fetch path runs the rest; the default (nothing published) still
+    runs all four."""
     gate = ci_local.REPO_ROOT / ".claude/skills/rz-iterate/run-gate.sh"
     if not gate.is_file():
         pytest.skip("run-gate.sh is not part of this checkout")
     text = gate.read_text()
     cmd_line = next(line for line in text.splitlines() if line.startswith("CMD="))
     assert "${TOOLCHAIN_JOBS}" in cmd_line, cmd_line
-    # The default job list: all three, concurrently (AGAST #5057).
+    # The default job list: all four, concurrently (AGAST #5057, #5409).
     jobs_line = next(line for line in text.splitlines()
                      if line.startswith('TOOLCHAIN_JOBS="--job build-all'))
     jobs = re.findall(r"--job ([A-Za-z0-9-]+)", jobs_line)
-    assert set(jobs) == {"build-all", "test-all", "bootstrap"}, jobs_line
+    assert set(jobs) == {"build-all", "test-all", "bootstrap", "tools-tests"}, jobs_line
     fetch_line = next(line for line in text.splitlines()
                       if line.startswith('        TOOLCHAIN_JOBS="--job build-all'))
     fetch_jobs = re.findall(r"--job ([A-Za-z0-9-]+)", fetch_line)
-    assert set(fetch_jobs) == {"build-all", "test-all"}, fetch_line
+    assert set(fetch_jobs) == {"build-all", "test-all", "tools-tests"}, fetch_line
     assert "--parallel" in cmd_line, cmd_line
     # The gate runs the job CI runs, not a copy of its command.
     assert "test-all" in ci_local.jobs_in(ci_local.load_steps())
@@ -814,7 +816,8 @@ def _git(repo: Path, *args: str) -> str:
 
 @pytest.mark.integration
 def test_parallel_runs_each_job_in_its_own_checkout(tmp_path, monkeypatch, capsys):
-    # GitHub runs build-all, test-all and bootstrap on separate runners. In
+    # GitHub runs build-all, test-all, tools-tests and bootstrap on separate
+    # runners. In
     # one shared tree they race on build/: the b80146cd gate had build-all
     # rebuild harland.elf with ritz0 while bootstrap's boot asserted its
     # manifest named ritz1, a red step neither job produces alone (#5057).

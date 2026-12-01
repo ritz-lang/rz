@@ -1236,8 +1236,8 @@ def test_ci_traces_each_scoped_step_exactly_as_the_gate_runs_it(step):
 
 
 def test_the_audit_job_installs_strace_and_is_not_gated():
-    """The gate (run-gate.sh: build-all, test-all, bootstrap) must not run
-    a ~15-minute traced job; CI runs it on main."""
+    """The gate (run-gate.sh: build-all, test-all, tools-tests, bootstrap)
+    must not run a ~15-minute traced job; CI runs it on main."""
     steps = _job_steps("read-set-audit")
     runs = " ".join(s.get("run", "") for s in steps)
     assert "strace" in runs.split("--trace")[0], runs
