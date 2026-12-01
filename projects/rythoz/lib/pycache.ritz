@@ -1,0 +1,204 @@
+# rythoz/pycache.ritz - the `__pycache__` header and payload of compiled code.
+#
+# A cache file is a fixed header (the Rythoz magic, the cache format version,
+# compile flags, the source's mtime and size) followed by a `lib.marshal`
+# image of the code. The header ties a file to the exact source that produced
+# it: any disagreement is a miss, so a stale or corrupt cache costs one
+# recompile and is never read as code.
+#
+# This module owns the bytes only. `lib.importer` owns when a file is read or
+# written, through its `FileSystem` seam (DESIGN.md §6.4).
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import lib.bytecode { Code, code_new }
+import lib.compat { CACHE_TAG }
+import lib.marshal { FORMAT_VERSION, Image, MAGIC, MarshalError }
+import lib.marshal { code_image_new, decode, image_new }
+import ritzlib.fs { path_basename, path_dirname, path_join, path_stem }
+
+# The directory a cache file sits in beside its source.
+pub const CACHE_DIR: StrView = "__pycache__"
+
+# The extension every cache file has, after its cache tag.
+pub const CACHE_SUFFIX: StrView = ".pyc"
+
+# The header before the payload: four magic bytes, a u16 version, then u64s
+# for flags, source mtime and source size.
+const PYC_HEADER_SIZE: i64 = 4 + 2 + 8 + 8 + 8
+const PYC_VERSION_AT: i64 = 4
+const PYC_FLAGS_AT: i64 = 6
+const PYC_MTIME_AT: i64 = 14
+const PYC_SIZE_AT: i64 = 22
+
+# The compile flags this build writes. A file with other flags is a miss.
+const CACHE_FLAGS: i64 = 0
+
+# A code object decoded from a cache file, with the image that owns the text
+# its name and constant views point into. The code is only valid while the
+# `Cached` lives.
+pub struct Cached
+    image: Image
+    code: Code
+
+impl Cached
+    # The decoded code; the borrow lives as long as this `Cached`.
+    pub fn code(self: @Cached) -> @Code
+        @self.code
+
+# Why a cache file could not be decoded. Every variant is a miss, not an
+# error: the caller recompiles and writes a new file.
+pub enum PycacheError
+    Truncated                    # the header or the root code is missing
+    BadMagic                     # the first bytes are not the Rythoz magic
+    UnknownVersion(u16)          # a cache format this build does not read
+    Stale                        # flags, mtime or size name another source
+    Marshal(MarshalError)        # the payload is not a valid image
+
+# The file name of one cache entry: `stem.tag.pyc` for a cache format tag.
+pub fn pycache_name(stem: StrView, cache_tag: StrView) -> String
+    var name: String = String.from(stem)
+    name.push('.')
+    name.push_str(cache_tag)
+    name.push_str(CACHE_SUFFIX)
+    name
+
+# The cache file for `source`: `<dir>/__pycache__/<stem>.<tag>.pyc`, or
+# `<sys_prefix>/<dir>/<stem>.<tag>.pyc` when `sys_prefix` (CPython's
+# `sys.pycache_prefix`) names where caches go. A package's `__init__.py` is
+# cached as `__init__.pyc` beside it, as CPython does.
+pub fn pycache_path(source: StrView, sys_prefix: StrView) -> String
+    let stem: StrView = path_stem(path_basename(source))
+    let name: String = pycache_name(stem, CACHE_TAG)
+    if sys_prefix.is_empty()
+        var dir: StrView = ""
+        if source.find_byte('/') < source.len
+            dir = path_dirname(source)
+        let cache_dir: String = path_join(dir, CACHE_DIR)
+        return path_join(cache_dir.as_view(), name.as_view())
+
+    var relative: StrView = source
+    while relative.starts_with("/")
+        relative = relative.skip(1)
+    if relative.find_byte('/') >= relative.len
+        return path_join(sys_prefix, name.as_view())
+    let mirror: String = path_join(sys_prefix, path_dirname(relative))
+    path_join(mirror.as_view(), name.as_view())
+
+# True when `path` names this build's cache file, never a CPython `.pyc`: the
+# base name must end in `.<cache tag>.pyc`.
+pub fn is_our_cache_name(path: StrView) -> bool
+    var suffix: String = String.from(".")
+    suffix.push_str(CACHE_TAG)
+    suffix.push_str(CACHE_SUFFIX)
+    path_basename(path).ends_with(suffix.as_view())
+
+# Encode `code` for `source` with the given stat. The line table records one
+# line per code unit until the compiler tracks source lines.
+pub fn encode_pyc(code: @Code, mtime_ns: i64, size: i64) -> Result<Vec<u8>, PycacheError>
+    var image: Image = image_new(CACHE_FLAGS)
+    let copy: Code = copy_code(code)
+    let units: i64 = copy.len()
+    var lines: Vec<i64> = vec_new<i64>()
+    for _ in 0..units
+        lines.push(1)
+    image.add_code(code_image_new(copy, 1, lines))
+    let payload: Vec<u8> = match image.encode()
+        Ok(bytes) => bytes
+        Err(error) => return Err(PycacheError.Marshal(error))
+
+    var out: Vec<u8> = vec_new<u8>()
+    for b in MAGIC
+        out.push(b)
+    put_u16(@&out, FORMAT_VERSION)
+    put_u64(@&out, CACHE_FLAGS as u64)
+    put_u64(@&out, mtime_ns as u64)
+    put_u64(@&out, size as u64)
+    out.push_span(span_from_vec<u8>(@payload))
+    Ok(out)
+
+# Decode a cache file built from a source with this stat. Every check is a
+# named miss; a truncated, bit-flipped or foreign file never decodes to code.
+pub fn decode_pyc(bytes: [u8], mtime_ns: i64, size: i64) -> Result<Cached, PycacheError>
+    if bytes.len < PYC_HEADER_SIZE
+        return Err(PycacheError.Truncated)
+    for i in 0..4
+        if bytes.get(i) != MAGIC[i]
+            return Err(PycacheError.BadMagic)
+    let version: u16 = read_u16(bytes, PYC_VERSION_AT)
+    if version != FORMAT_VERSION
+        return Err(PycacheError.UnknownVersion(version))
+    let flags: i64 = read_u64(bytes, PYC_FLAGS_AT) as i64
+    if flags != CACHE_FLAGS
+        return Err(PycacheError.Stale)
+    let stored_mtime: i64 = read_u64(bytes, PYC_MTIME_AT) as i64
+    let stored_size: i64 = read_u64(bytes, PYC_SIZE_AT) as i64
+    if stored_mtime != mtime_ns or stored_size != size
+        return Err(PycacheError.Stale)
+
+    var image: Image = match decode(bytes[PYC_HEADER_SIZE..bytes.len])
+        Ok(decoded) => decoded
+        Err(error) => return Err(PycacheError.Marshal(error))
+    let code: Code = match code_from_image(@image)
+        Some(root) => root
+        None => return Err(PycacheError.Truncated)
+    Ok(Cached { image: image, code: code })
+
+# A deep copy of `source`'s arrays. The copy owns its buffers; its name and
+# text-constant views still point into whatever `source` viewed, which the
+# caller keeps alive.
+fn copy_code(source: @Code) -> Code
+    var out: Code = code_new()
+    for i in 0..source.code.len()
+        out.code.push(source.code.get(i))
+    for i in 0..source.constants.len()
+        out.constants.push(source.constants.get(i))
+    for i in 0..source.names.len()
+        out.names.push(source.names.get(i))
+    for i in 0..source.varnames.len()
+        out.varnames.push(source.varnames.get(i))
+    for i in 0..source.freevars.len()
+        out.freevars.push(source.freevars.get(i))
+    for i in 0..source.cellvars.len()
+        out.cellvars.push(source.cellvars.get(i))
+    for i in 0..source.exception_table.len()
+        out.exception_table.push(source.exception_table.get(i))
+    out
+
+# The module's root code from a decoded image, or None when it holds none.
+fn code_from_image(image: @Image) -> Option<Code>
+    match image.code_at(0)
+        Some(item) => Some(copy_code(@item.code))
+        None => None
+
+fn put_u16(out: @&Vec<u8>, value: u16)
+    out.push((value & 0xFF) as u8)
+    out.push((value >> 8) as u8)
+
+fn put_u32(out: @&Vec<u8>, value: u32)
+    out.push((value & 0xFF) as u8)
+    out.push(((value >> 8) & 0xFF) as u8)
+    out.push(((value >> 16) & 0xFF) as u8)
+    out.push(((value >> 24) & 0xFF) as u8)
+
+fn put_u64(out: @&Vec<u8>, value: u64)
+    put_u32(out, (value & 0xFFFFFFFF) as u32)
+    put_u32(out, (value >> 32) as u32)
+
+fn read_u16(bytes: [u8], at: i64) -> u16
+    (bytes.get(at) as u16) | ((bytes.get(at + 1) as u16) << 8)
+
+fn read_u32(bytes: [u8], at: i64) -> u32
+    var value: u32 = bytes.get(at) as u32
+    value = value | ((bytes.get(at + 1) as u32) << 8)
+    value = value | ((bytes.get(at + 2) as u32) << 16)
+    value = value | ((bytes.get(at + 3) as u32) << 24)
+    value
+
+fn read_u64(bytes: [u8], at: i64) -> u64
+    (read_u32(bytes, at) as u64) | ((read_u32(bytes, at + 4) as u64) << 32)

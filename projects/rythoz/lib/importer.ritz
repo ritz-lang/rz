@@ -3,23 +3,29 @@
 # A dotted name resolves across the ordered `sys.path` roots from
 # `lib.syspath`: `<root>/a/b.py`, or a package's `<root>/a/b/__init__.py`.
 # The source is read as bytes, decoded per PEP 263 by `lib.source`, parsed and
-# compiled through the `Compiler` the VM installs, and the code is cached
-# under `(path, mtime_ns, size)`; a changed file misses the cache and is
-# compiled again (DESIGN.md §6.4). File access goes through the `FileSystem`
-# trait, so the library never makes a syscall and a test can supply a tree.
+# compiled through the `Compiler` the VM installs, and the code is cached in
+# memory under `(path, mtime_ns, size)` and on disk as
+# `__pycache__/name.rythoz-315.pyc` (lib.pycache). A changed, missing or
+# corrupt cache file misses and is compiled again (DESIGN.md §6.4). File
+# access goes through the `FileSystem` trait, so the library never makes a
+# syscall and a test can supply a tree.
 #
 # Namespace packages, extension modules and zip imports are named refusals:
 # this stage loads plain source only. A name that could leave the roots is
 # refused before it becomes a path.
 
-import ritzlib.fs { path_join }
+import ritzlib.fs { path_dirname, path_join }
+import ritzlib.gvec { Vec }
 import ritzlib.indexmap { IndexMap, indexmap_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_from, string_with_cap }
 import ritzlib.strview { StrView }
 
 import lib.bytecode { Code }
+import lib.marshal { Image }
+import lib.pycache { Cached, decode_pyc, encode_pyc, is_our_cache_name, pycache_path }
 import lib.source { Decoded, source_decode }
 import lib.syspath { SysPath }
 import lib.token { TokenizeError }
@@ -65,6 +71,17 @@ pub trait FileSystem
     # Metadata for `path`, or the failure. A missing path is
     # `Err(FileError.NotFound)`.
     fn stat(self: @Self, path: StrView) -> Result<FileInfo, FileError>
+
+    # Write `bytes` to `path`, creating it or replacing what it held.
+    fn write(self: @&Self, path: StrView, bytes: [u8]) -> Result<(), FileError>
+
+    # Create directory `path` with the normal directory mode; Ok when it
+    # already exists.
+    fn make_dir(self: @&Self, path: StrView) -> Result<(), FileError>
+
+    # Replace `to` with `from` atomically: a reader sees the old file or the
+    # new one, never a partial write.
+    fn rename(self: @&Self, from: StrView, to: StrView) -> Result<(), FileError>
 
 # Why the parser or compiler could not produce code.
 pub enum CompileError
@@ -122,10 +139,13 @@ pub enum ImportError
         cause: CompileError
     OutOfMemory                 # the cache refused the compiled entry
 
-# One compiled module. `text` is kept because the code's names may view it.
+# One compiled module. `text` is kept because the code's names may view it;
+# `cached_image` is kept alive, never read, because a decoded code's names
+# and text constants view its pool.
 pub struct Compiled
     text: String
     code: Code
+    cached_image: Option<Image>
 
 impl Compiled
     # The decoded source the code was compiled from.
@@ -330,10 +350,50 @@ fn find_current(cache: @ImportCache, path: StrView, mtime_ns: i64, size: i64) ->
             None
         None => None
 
-# Load `name` from `path`: find it, compile it if the cache is missing or
-# stale, and lend the cached code. The `Compiler` and the search path are the
-# caller's; the cache and its metadata are this importer's.
-pub fn import_load<F: FileSystem, C: Compiler>(cache: @&ImportCache, fs: @F, compiler: @&C,
+# The cache file for `source`, when it matches `info` and decodes. Any miss
+# is None, so a stale, foreign or corrupt file costs a recompile.
+fn read_cache<F: FileSystem>(fs: @F, source: StrView, sys_prefix: StrView,
+        info: FileInfo) -> Option<Cached>
+    if info.kind != FileKind.File
+        return None
+    let path: String = pycache_path(source, sys_prefix)
+    if not is_our_cache_name(path.as_view())
+        return None
+    let raw: String = match fs.read(path.as_view())
+        Ok(bytes) => bytes
+        Err(_) => return None
+    let view: StrView = raw.as_view()
+    match decode_pyc(Span<u8> { ptr: view.ptr, len: view.len }, info.mtime_ns, info.size)
+        Ok(cached) => Some(cached)
+        Err(_) => None
+
+# Write the cache file for `code` through a temporary file and a rename, so a
+# reader never sees a partial file. Best effort: a read-only tree or a failed
+# encode leaves the import working without a cache.
+fn write_cache<F: FileSystem>(fs: @&F, source: StrView, sys_prefix: StrView,
+        info: FileInfo, code: @Code)
+    let bytes: Vec<u8> = match encode_pyc(code, info.mtime_ns, info.size)
+        Ok(encoded) => encoded
+        Err(_) => return
+    let path: String = pycache_path(source, sys_prefix)
+    match fs.make_dir(path_dirname(path.as_view()))
+        Ok(_) => pass
+        Err(_) => return
+    # One temp name is safe without a unique suffix: for one source stat the
+    # payload is deterministic, so two writers race only identical bytes, and
+    # the rename publishes one of them whole.
+    var temp: String = String.from(path.as_view())
+    temp.push_str(".tmp")
+    match fs.write(temp.as_view(), span_from_vec<u8>(@bytes))
+        Ok(_) => pass
+        Err(_) => return
+    let _ = fs.rename(temp.as_view(), path.as_view())
+
+# Load `name` from `path`: find it, take its cache file when it is current,
+# compile it otherwise, and lend the cached code. The `Compiler` and the
+# search path are the caller's; the cache and its metadata are this
+# importer's.
+pub fn import_load<F: FileSystem, C: Compiler>(cache: @&ImportCache, fs: @&F, compiler: @&C,
         name: StrView, path: @SysPath) -> Result<Loaded, ImportError>
     let found: FoundModule = find_module(fs, name, path)?
     let info: FileInfo = match fs.stat(found.path.as_view())
@@ -351,9 +411,23 @@ pub fn import_load<F: FileSystem, C: Compiler>(cache: @&ImportCache, fs: @F, com
     let decoded: Decoded = match source_decode(raw.as_view())
         Ok(d) => d
         Err(error) => return Err(ImportError.Decode { path: found.path, error: error })
-    let code: Code = match compiler.compile(decoded.text.as_view(), found.path.as_view())
-        Ok(c) => c
-        Err(cause) => return Err(ImportError.CompileFailed { path: found.path, cause: cause })
+
+    let compiled: Compiled = match read_cache(fs, found.path.as_view(), "", info)
+        Some(cached) =>
+            # The decoded code views the image's text pool, so the image moves
+            # into the entry beside it.
+            let image: Image = cached.image
+            let cached_code: Code = cached.code
+            Compiled { text: decoded.text, code: cached_code, cached_image: Some(image) }
+        None =>
+            let code: Code = match compiler.compile(decoded.text.as_view(), found.path.as_view())
+                Ok(c) => c
+                Err(cause) => return Err(ImportError.CompileFailed {
+                    path: found.path,
+                    cause: cause,
+                })
+            write_cache(fs, found.path.as_view(), "", info, @code)
+            Compiled { text: decoded.text, code: code, cached_image: None }
 
     let key: i64 = path_key(found.path.as_view())
     cache.entries.insert(key, Entry {
@@ -361,7 +435,7 @@ pub fn import_load<F: FileSystem, C: Compiler>(cache: @&ImportCache, fs: @F, com
         kind: found.kind,
         mtime_ns: info.mtime_ns,
         size: info.size,
-        compiled: Compiled { text: decoded.text, code: code },
+        compiled: compiled,
     })
     match cache.entries.get(key)
         Some(entry) => Ok(Loaded { name: String.from(name), entry: entry })

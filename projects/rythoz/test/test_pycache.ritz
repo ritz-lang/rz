@@ -1,0 +1,578 @@
+# test/test_pycache.ritz - the `__pycache__` header and importer integration,
+# over an in-memory file tree. No test touches a real file.
+
+import ritzlib.deque { VecDeque }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_from_bytes, string_new }
+import ritzlib.strview { StrView }
+
+import lib.bytecode { Code, Constant, ExceptionEntry, Opcode, code_new }
+import lib.compat { CACHE_TAG }
+import lib.importer { CompileError, Compiler, FileError, FileInfo, FileKind, FileSystem,
+                      import_cache_new, import_load }
+import lib.marshal { FORMAT_VERSION }
+import lib.pycache { PycacheError, decode_pyc, encode_pyc, is_our_cache_name,
+                     pycache_name, pycache_path }
+import lib.syspath { SysPath }
+
+# ============================================================================
+# Fake tree
+# ============================================================================
+
+struct FakeFile
+    path: String
+    data: String
+    mtime_ns: i64
+    size: i64
+    kind: FileKind
+    readable: bool
+
+struct FakeFs
+    files: VecDeque<FakeFile>
+    writable: bool
+    fail_rename: bool
+
+impl FakeFs
+    fn new() -> FakeFs
+        var files: VecDeque<FakeFile> = VecDeque.new()
+        FakeFs { files: files, writable: true, fail_rename: false }
+
+    fn add(self: @&FakeFs, path: StrView, data: StrView)
+        self.add_at(path, data, 1)
+
+    fn add_at(self: @&FakeFs, path: StrView, data: StrView, mtime_ns: i64)
+        self.files.push_back(FakeFile {
+            path: String.from(path),
+            data: String.from(data),
+            mtime_ns: mtime_ns,
+            size: data.len,
+            kind: FileKind.File,
+            readable: true,
+        })
+
+    fn find(self: @FakeFs, path: StrView) -> Option<@FakeFile>
+        var i: i64 = self.files.len()
+        while i > 0
+            i -= 1
+            match self.files.get(i)
+                Some(file) =>
+                    if file.path.eq(path)
+                        return Some(file)
+                None => pass
+        None
+
+impl FileSystem for FakeFs
+    fn read(self: @FakeFs, path: StrView) -> Result<String, FileError>
+        match self.find(path)
+            Some(file) =>
+                if file.kind != FileKind.File or not file.readable
+                    return Err(FileError.PermissionDenied)
+                Ok(String.from(file.data.as_view()))
+            None => Err(FileError.NotFound)
+
+    fn stat(self: @FakeFs, path: StrView) -> Result<FileInfo, FileError>
+        match self.find(path)
+            Some(file) => Ok(FileInfo { kind: file.kind, mtime_ns: file.mtime_ns, size: file.size })
+            None => Err(FileError.NotFound)
+
+    fn write(self: @&FakeFs, path: StrView, bytes: [u8]) -> Result<(), FileError>
+        if not self.writable
+            return Err(FileError.PermissionDenied)
+        self.files.push_back(FakeFile {
+            path: String.from(path),
+            data: string_from_bytes(bytes),
+            mtime_ns: 2,
+            size: bytes.len,
+            kind: FileKind.File,
+            readable: true,
+        })
+        Ok(())
+
+    fn make_dir(self: @&FakeFs, path: StrView) -> Result<(), FileError>
+        if not self.writable
+            return Err(FileError.PermissionDenied)
+        self.files.push_back(FakeFile {
+            path: String.from(path),
+            data: string_new(),
+            mtime_ns: 1,
+            size: 0,
+            kind: FileKind.Directory,
+            readable: false,
+        })
+        Ok(())
+
+    fn rename(self: @&FakeFs, from: StrView, to: StrView) -> Result<(), FileError>
+        if not self.writable or self.fail_rename
+            return Err(FileError.PermissionDenied)
+        match self.find(from)
+            Some(file) =>
+                self.files.push_back(FakeFile {
+                    path: String.from(to),
+                    data: String.from(file.data.as_view()),
+                    mtime_ns: file.mtime_ns,
+                    size: file.size,
+                    kind: file.kind,
+                    readable: file.readable,
+                })
+                # The old name is gone: a tombstone the newest-entry lookup
+                # sees first, so `read` reports it absent.
+                self.files.push_back(FakeFile {
+                    path: String.from(from),
+                    data: string_new(),
+                    mtime_ns: file.mtime_ns,
+                    size: 0,
+                    kind: FileKind.Other,
+                    readable: false,
+                })
+                Ok(())
+            None => Err(FileError.NotFound)
+
+# A compiler that counts its calls and records the code it produced, so a
+# cache hit can be told from a recompile.
+struct FakeCompiler
+    calls: i64
+    last: String
+
+impl FakeCompiler
+    fn new() -> FakeCompiler
+        FakeCompiler { calls: 0, last: string_new() }
+
+impl Compiler for FakeCompiler
+    fn compile(self: @&FakeCompiler, source: StrView,
+            filename: StrView) -> Result<Code, CompileError>
+        self.calls += 1
+        var code: Code = code_new()
+        let _ = code.add_constant(Constant.Int(42))
+        let _ = code.push(Opcode.LoadConst, 0)
+        let _ = code.push(Opcode.Return, 0)
+        self.last = code.disassemble()
+        Ok(code)
+
+# ============================================================================
+# Helpers
+# ============================================================================
+
+fn path_one(root: StrView) -> SysPath
+    var path: SysPath = SysPath.new()
+    path.push(root)
+    path
+
+# The fixed header before a cache file's payload.
+const PYC_HEADER: i64 = 30
+
+fn fs_with_module() -> FakeFs
+    var fs: FakeFs = FakeFs.new()
+    fs.add_at("lib/app.py", "x = 1\n", 1)
+    fs
+
+fn bytes_of(text: @String) -> [u8]
+    let view: StrView = text.as_view()
+    Span<u8> { ptr: view.ptr, len: view.len }
+
+# A copy of `bytes` with the byte at `at` replaced.
+fn replaced(bytes: @Vec<u8>, at: i64, value: u8) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    out.push_span(span_from_vec<u8>(bytes))
+    out.set(at, value)
+    out
+
+fn to_vec(text: @String) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    out.push_span(bytes_of(text))
+    out
+
+[[test_helper]]
+fn encoded_or_fail(code: @Code) -> Vec<u8>
+    match encode_pyc(code, 1, 100)
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the fixture encodes"
+            vec_new<u8>()
+
+# A code object that touches a constant, a name, a local and an exception
+# range, so a round trip exercises every table.
+fn sample_code() -> Code
+    var code: Code = code_new()
+    let _ = code.add_constant(Constant.Int(-7))
+    let _ = code.add_constant(Constant.Text("snowman"))
+    let _ = code.add_name("print")
+    let _ = code.add_varname("x")
+    let _ = code.push(Opcode.LoadConst, 0)
+    let _ = code.push(Opcode.LoadName, 0)
+    let _ = code.push(Opcode.Return, 0)
+    let entry: ExceptionEntry = ExceptionEntry {
+        start: 0,
+        end: 1,
+        target: 1,
+        depth: 0,
+        push_lasti: true,
+    }
+    let _ = code.add_exception(entry)
+    code
+
+# Overwrite a path's bytes, as an outside writer would.
+fn write_bytes(fs: @&FakeFs, path: StrView, bytes: [u8])
+    let data: String = string_from_bytes(bytes)
+    fs.add_at(path, data.as_view(), 2)
+
+# The bytes at `path`, or an empty buffer when it is absent.
+[[test_helper]]
+fn read_path(fs: @FakeFs, path: StrView) -> String
+    match fs.read(path)
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the path is readable"
+            string_new()
+
+# ============================================================================
+# Paths
+# ============================================================================
+
+[[test]]
+fn test_pycache_path_sits_beside_the_source() -> i32
+    assert pycache_path("lib/app.py", "").eq("lib/__pycache__/app.rythoz-315.pyc"), "a module"
+    let init: String = pycache_path("lib/pkg/__init__.py", "")
+    assert init.eq("lib/pkg/__pycache__/__init__.rythoz-315.pyc"), "a package init"
+    assert pycache_path("app.py", "").eq("__pycache__/app.rythoz-315.pyc"), "a top-level module"
+    0
+
+[[test]]
+fn test_pycache_path_honours_the_prefix() -> i32
+    assert pycache_path("lib/app.py", "/pc").eq("/pc/lib/app.rythoz-315.pyc"), "under the prefix"
+    assert pycache_path("app.py", "/pc").eq("/pc/app.rythoz-315.pyc"), "a top-level module"
+    0
+
+[[test]]
+fn test_pycache_path_follows_the_cache_format_tag() -> i32
+    let current: String = pycache_name("app", CACHE_TAG)
+    let bumped: String = pycache_name("app", "rythoz-316")
+    assert current.eq("app.rythoz-315.pyc"), "the current tag"
+    assert bumped.eq("app.rythoz-316.pyc"), "a bumped tag"
+    assert not current.eq(bumped.as_view()), "a format bump moves the cache file"
+    0
+
+[[test]]
+fn test_is_our_cache_name_ignores_cpython_files() -> i32
+    assert is_our_cache_name("lib/__pycache__/app.rythoz-315.pyc"), "our cache"
+    assert not is_our_cache_name("lib/__pycache__/app.cpython-315.pyc"), "a CPython pyc"
+    assert not is_our_cache_name("lib/__pycache__/app.rythoz-315.pyc.tmp"), "a temp file"
+    assert not is_our_cache_name("lib/__pycache__/app.rythoz-315.txt"), "not a pyc"
+    0
+
+# ============================================================================
+# Encode and decode
+# ============================================================================
+
+[[test]]
+fn test_encode_then_decode_round_trips_the_code() -> i32
+    let code: Code = sample_code()
+    let want: String = code.disassemble()
+    let bytes: Vec<u8> = encoded_or_fail(@code)
+    match decode_pyc(span_from_vec<u8>(@bytes), 1, 100)
+        Ok(cached) =>
+            assert cached.code().len() == code.len(), "the same code units"
+            assert cached.code().disassemble().eq(want.as_view()), "the same disassembly"
+        Err(_) =>
+            assert false, "the encoded bytes decode"
+    0
+
+[[test]]
+fn test_decode_refuses_a_stale_source() -> i32
+    let code: Code = sample_code()
+    let bytes: Vec<u8> = encoded_or_fail(@code)
+    let span: [u8] = span_from_vec<u8>(@bytes)
+    let mtime_differs: bool = match decode_pyc(span, 2, 100)
+        Ok(_) => false
+        Err(error) =>
+            match error
+                PycacheError.Stale => true
+                _ => false
+    assert mtime_differs, "a newer source is stale"
+    let size_differs: bool = match decode_pyc(span, 1, 101)
+        Ok(_) => false
+        Err(error) =>
+            match error
+                PycacheError.Stale => true
+                _ => false
+    assert size_differs, "a changed size is stale"
+    0
+
+[[test]]
+fn test_decode_refuses_foreign_magic() -> i32
+    let code: Code = sample_code()
+    let bytes: Vec<u8> = encoded_or_fail(@code)
+    let broken: Vec<u8> = replaced(@bytes, 0, 0)
+    let refused: bool = match decode_pyc(span_from_vec<u8>(@broken), 1, 100)
+        Ok(_) => false
+        Err(error) =>
+            match error
+                PycacheError.BadMagic => true
+                _ => false
+    assert refused, "a foreign file is not our magic"
+    0
+
+[[test]]
+fn test_decode_refuses_another_format_version() -> i32
+    let code: Code = sample_code()
+    let bytes: Vec<u8> = encoded_or_fail(@code)
+    let broken: Vec<u8> = replaced(@bytes, 4, 2)
+    let refused: bool = match decode_pyc(span_from_vec<u8>(@broken), 1, 100)
+        Ok(_) => false
+        Err(error) =>
+            match error
+                PycacheError.UnknownVersion(version) => version == 2
+                _ => false
+    assert refused, "the version is named"
+    0
+
+[[test]]
+fn test_decode_refuses_a_truncated_header() -> i32
+    let code: Code = sample_code()
+    let bytes: Vec<u8> = encoded_or_fail(@code)
+    let span: [u8] = span_from_vec<u8>(@bytes)
+    let refused: bool = match decode_pyc(span[0..10], 1, 100)
+        Ok(_) => false
+        Err(error) =>
+            match error
+                PycacheError.Truncated => true
+                _ => false
+    assert refused, "a short header is truncated"
+    0
+
+[[test]]
+fn test_decode_refuses_a_corrupt_payload() -> i32
+    let code: Code = sample_code()
+    let bytes: Vec<u8> = encoded_or_fail(@code)
+    let broken: Vec<u8> = replaced(@bytes, 30, 0)
+    let refused: bool = match decode_pyc(span_from_vec<u8>(@broken), 1, 100)
+        Ok(_) => false
+        Err(error) =>
+            match error
+                PycacheError.Marshal(_) => true
+                _ => false
+    assert refused, "a corrupt payload is a marshal failure"
+    0
+
+[[test]]
+fn test_decode_survives_bit_flips() -> i32
+    let code: Code = sample_code()
+    let bytes: Vec<u8> = encoded_or_fail(@code)
+    let base: [u8] = span_from_vec<u8>(@bytes)
+    var seed: u64 = 0x9E3779B97F4A7C15
+    for _ in 0..2000
+        seed = seed *% 6364136223846793005 +% 1442695040888963407
+        var trial: Vec<u8> = vec_new<u8>()
+        trial.push_span(base)
+        if trial.len() > 0
+            let at: i64 = (seed % (trial.len() as u64)) as i64
+            let mask: u8 = ((seed >> 24) & 0xFF) as u8
+            trial.set(at, trial.get(at) ^ (mask | 1))
+        match decode_pyc(span_from_vec<u8>(@trial), 1, 100)
+            Ok(_) => pass
+            Err(_) => pass
+    0
+
+[[test]]
+fn test_decode_survives_truncation() -> i32
+    let code: Code = sample_code()
+    let bytes: Vec<u8> = encoded_or_fail(@code)
+    let base: [u8] = span_from_vec<u8>(@bytes)
+    for cut in 0..base.len
+        match decode_pyc(base[0..cut], 1, 100)
+            Ok(_) => pass
+            Err(_) => pass
+    0
+
+# ============================================================================
+# The importer's use of the cache
+# ============================================================================
+
+[[test]]
+fn test_second_import_reads_the_cache_file() -> i32
+    var fs: FakeFs = fs_with_module()
+    var compiler = FakeCompiler.new()
+    let path = path_one("lib")
+    var first = import_cache_new()
+    match import_load(@&first, @&fs, @&compiler, "app", @path)
+        Ok(loaded) =>
+            assert loaded.compiled().code().len() > 0, "the compiled code"
+        Err(_) =>
+            assert false, "the first import loads"
+    assert compiler.calls == 1, "compiled once"
+    let pyc: String = read_path(@fs, "lib/__pycache__/app.rythoz-315.pyc")
+    assert pyc.as_view().len >= PYC_HEADER, "the cache file is written"
+
+    var second = import_cache_new()
+    match import_load(@&second, @&fs, @&compiler, "app", @path)
+        Ok(loaded) =>
+            assert compiler.calls == 1, "the cache file is used"
+            let got: String = loaded.compiled().code().disassemble()
+            assert got.eq(compiler.last.as_view()), "the cached code"
+        Err(_) =>
+            assert false, "the second import loads"
+    0
+
+[[test]]
+fn test_touched_source_recompiles() -> i32
+    var fs: FakeFs = fs_with_module()
+    var compiler = FakeCompiler.new()
+    let path = path_one("lib")
+    var first = import_cache_new()
+    match import_load(@&first, @&fs, @&compiler, "app", @path)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the first import loads"
+    fs.add_at("lib/app.py", "x = 2\n", 5)
+    var second = import_cache_new()
+    match import_load(@&second, @&fs, @&compiler, "app", @path)
+        Ok(loaded) =>
+            assert loaded.compiled().source().eq("x = 2\n"), "the newer source"
+        Err(_) =>
+            assert false, "the touched source loads"
+    assert compiler.calls == 2, "a touched source recompiles"
+    0
+
+[[test]]
+fn test_corrupt_cache_file_recompiles() -> i32
+    var fs: FakeFs = fs_with_module()
+    var compiler = FakeCompiler.new()
+    let path = path_one("lib")
+    var first = import_cache_new()
+    match import_load(@&first, @&fs, @&compiler, "app", @path)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the first import loads"
+    let pyc: String = read_path(@fs, "lib/__pycache__/app.rythoz-315.pyc")
+    let whole: Vec<u8> = to_vec(@pyc)
+    let broken: Vec<u8> = replaced(@whole, PYC_HEADER, 0)
+    write_bytes(@&fs, "lib/__pycache__/app.rythoz-315.pyc", span_from_vec<u8>(@broken))
+
+    var second = import_cache_new()
+    match import_load(@&second, @&fs, @&compiler, "app", @path)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a corrupt cache still imports"
+    assert compiler.calls == 2, "a corrupt cache recompiles"
+    0
+
+[[test]]
+fn test_truncated_cache_file_recompiles() -> i32
+    var fs: FakeFs = fs_with_module()
+    var compiler = FakeCompiler.new()
+    let path = path_one("lib")
+    var first = import_cache_new()
+    match import_load(@&first, @&fs, @&compiler, "app", @path)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the first import loads"
+    let pyc: String = read_path(@fs, "lib/__pycache__/app.rythoz-315.pyc")
+    let whole: Vec<u8> = to_vec(@pyc)
+    let base: [u8] = span_from_vec<u8>(@whole)
+    let short: [u8] = base[0..10]
+    write_bytes(@&fs, "lib/__pycache__/app.rythoz-315.pyc", short)
+
+    var second = import_cache_new()
+    match import_load(@&second, @&fs, @&compiler, "app", @path)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a truncated cache still imports"
+    assert compiler.calls == 2, "a truncated cache recompiles"
+    0
+
+[[test]]
+fn test_a_format_version_bump_recompiles() -> i32
+    var fs: FakeFs = fs_with_module()
+    var compiler = FakeCompiler.new()
+    let path = path_one("lib")
+    var first = import_cache_new()
+    match import_load(@&first, @&fs, @&compiler, "app", @path)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the first import loads"
+    let pyc: String = read_path(@fs, "lib/__pycache__/app.rythoz-315.pyc")
+    let whole: Vec<u8> = to_vec(@pyc)
+    let bumped: Vec<u8> = replaced(@whole, 4, (FORMAT_VERSION + 1) as u8)
+    write_bytes(@&fs, "lib/__pycache__/app.rythoz-315.pyc", span_from_vec<u8>(@bumped))
+
+    var second = import_cache_new()
+    match import_load(@&second, @&fs, @&compiler, "app", @path)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "another format version still imports"
+    assert compiler.calls == 2, "another format version recompiles"
+    0
+
+[[test]]
+fn test_a_read_only_tree_still_imports() -> i32
+    var fs: FakeFs = fs_with_module()
+    fs.writable = false
+    var compiler = FakeCompiler.new()
+    let path = path_one("lib")
+    var first = import_cache_new()
+    match import_load(@&first, @&fs, @&compiler, "app", @path)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a read-only tree imports"
+    let wrote: bool = match fs.read("lib/__pycache__/app.rythoz-315.pyc")
+        Ok(_) => true
+        Err(_) => false
+    assert not wrote, "no cache file is written"
+    var second = import_cache_new()
+    match import_load(@&second, @&fs, @&compiler, "app", @path)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a read-only tree imports again"
+    assert compiler.calls == 2, "without a cache each import compiles"
+    0
+
+[[test]]
+fn test_a_failed_rename_leaves_no_cache_file() -> i32
+    var fs: FakeFs = fs_with_module()
+    fs.fail_rename = true
+    var compiler = FakeCompiler.new()
+    let path = path_one("lib")
+    var first = import_cache_new()
+    match import_load(@&first, @&fs, @&compiler, "app", @path)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the import works without the rename"
+    let visible: bool = match fs.read("lib/__pycache__/app.rythoz-315.pyc")
+        Ok(_) => true
+        Err(_) => false
+    assert not visible, "no partial cache file is visible"
+    0
+
+[[test]]
+fn test_write_leaves_no_temp_file() -> i32
+    var fs: FakeFs = fs_with_module()
+    var compiler = FakeCompiler.new()
+    let path = path_one("lib")
+    var first = import_cache_new()
+    match import_load(@&first, @&fs, @&compiler, "app", @path)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the first import loads"
+    let temp_readable: bool = match fs.read("lib/__pycache__/app.rythoz-315.pyc.tmp")
+        Ok(_) => true
+        Err(_) => false
+    assert not temp_readable, "the temp name is gone after the rename"
+    0
+
+[[test]]
+fn test_a_cpython_cache_file_is_never_read() -> i32
+    var fs: FakeFs = fs_with_module()
+    fs.add("lib/__pycache__/app.cpython-315.pyc", "not ours\n")
+    var compiler = FakeCompiler.new()
+    let path = path_one("lib")
+    var first = import_cache_new()
+    match import_load(@&first, @&fs, @&compiler, "app", @path)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the import loads regardless"
+    assert compiler.calls == 1, "the CPython file is ignored"
+    let cpython: String = read_path(@fs, "lib/__pycache__/app.cpython-315.pyc")
+    assert cpython.eq("not ours\n"), "the CPython file is untouched"
+    0
