@@ -1,0 +1,119 @@
+# refs/name: git's `check-ref-format` rules.
+#
+# A ref name from a remote is untrusted, so it is checked against the rules
+# git itself applies before it may become a path under `.git`.
+
+import ritzlib.result { Result }
+import ritzlib.string { String, string_with_cap }
+import ritzlib.strview { StrView }
+
+# The most bytes a ref name may occupy (DESIGN.md §4).
+pub const MAX_REF_NAME: i64 = 1024
+
+# Why a ref name is not one git accepts. The name itself stays with the
+# caller; `describe` renders the rule that was broken.
+pub enum RefNameError
+    Empty
+    TooLong(i64)
+    OneLevel
+    LeadingSlash
+    TrailingSlash
+    DoubleSlash
+    LeadingDot
+    LockSuffix
+    DoubleDot
+    AtBrace
+    SingleAt
+    TrailingDot
+    ForbiddenByte(u8)
+
+impl RefNameError
+    # One sentence naming the rule the name broke.
+    pub fn describe(self: RefNameError) -> String
+        var out: String = string_with_cap(64)
+        match self
+            Empty => format_into(@&out, "a ref name cannot be empty")
+            TooLong(n) => format_into(@&out, "a ref name is at most {MAX_REF_NAME} bytes, not {n}")
+            OneLevel => format_into(@&out, "a ref name needs at least one '/'")
+            LeadingSlash => format_into(@&out, "a ref name cannot start with '/'")
+            TrailingSlash => format_into(@&out, "a ref name cannot end with '/'")
+            DoubleSlash => format_into(@&out, "a ref name cannot have an empty component")
+            LeadingDot => format_into(@&out, "a ref component cannot start with '.'")
+            LockSuffix => format_into(@&out, "a ref component cannot end with '.lock'")
+            DoubleDot => format_into(@&out, "a ref name cannot contain '..'")
+            AtBrace => format_into(@&out, "a ref name cannot contain '@{'")
+            SingleAt => format_into(@&out, "a ref name cannot be '@'")
+            TrailingDot => format_into(@&out, "a ref name cannot end with '.'")
+            ForbiddenByte(b) => format_into(@&out, "byte {b} is not allowed in a ref name")
+        out
+
+# True when `name` is what `git check-ref-format` accepts: at least two
+# components, none starting with '.' or ending with ".lock", no ".." or
+# "@{", no leading/trailing/doubled '/', no trailing '.', and none of the
+# control, space, DEL, `~ ^ : ? * [ \` bytes.
+pub fn check_ref_name(name: StrView) -> Result<(), RefNameError>
+    if name.is_empty()
+        return Err(RefNameError.Empty)
+    if name.len > MAX_REF_NAME
+        return Err(RefNameError.TooLong(name.len))
+    if name.eq("@")
+        return Err(RefNameError.SingleAt)
+    if name.get(0) == '/'
+        return Err(RefNameError.LeadingSlash)
+    if name.get(name.len - 1) == '/'
+        return Err(RefNameError.TrailingSlash)
+    if name.get(name.len - 1) == '.'
+        return Err(RefNameError.TrailingDot)
+    var components: i64 = 0
+    var start: i64 = 0
+    var i: i64 = 0
+    while i <= name.len
+        if i == name.len or name.get(i) == '/'
+            check_component(name.slice(start, i))?
+            components += 1
+            start = i + 1
+        i += 1
+    if components < 2
+        return Err(RefNameError.OneLevel)
+    Ok(())
+
+# True when `name` passes `check_ref_name`: a predicate for a name read
+# from the filesystem, where a refusal means "not a ref", not an error.
+pub fn is_valid_ref_name(name: StrView) -> bool
+    match check_ref_name(name)
+        Ok(_) => true
+        Err(_) => false
+
+# One `/`-free component of a ref name.
+fn check_component(component: StrView) -> Result<(), RefNameError>
+    if component.is_empty()
+        return Err(RefNameError.DoubleSlash)
+    if component.get(0) == '.'
+        return Err(RefNameError.LeadingDot)
+    if component.ends_with(".lock")
+        return Err(RefNameError.LockSuffix)
+    var previous: u8 = 0
+    for i in 0..component.len
+        let c: u8 = component.get(i)
+        if disallowed_ref_byte(c)
+            return Err(RefNameError.ForbiddenByte(c))
+        if c == '.' and previous == '.'
+            return Err(RefNameError.DoubleDot)
+        previous = c
+    if component.contains("@{")
+        return Err(RefNameError.AtBrace)
+    Ok(())
+
+# True for a byte git forbids anywhere in a ref name.
+fn disallowed_ref_byte(c: u8) -> bool
+    if c <= ' ' or c == 0x7f
+        return true
+    match c
+        '~' => true
+        '^' => true
+        ':' => true
+        '?' => true
+        '*' => true
+        '[' => true
+        '\\' => true
+        _ => false
