@@ -3,24 +3,22 @@
 # The target-neutral cases are platform/save_contract.ritz's (#4835), which
 # Harland runs too; the "Contract" section below runs each through
 # LinuxDisk, a ContractDisk over a /tmp fixture directory. The rest are
-# Linux-only: the temp file, the fsync/rename order, short writes and
-# faults through SaveIo, the directory fsync, `:w!`, and a file deleted
-# underneath (Harland has no unlink).
+# Linux-only: a held `.lock`, `:w!`, and a file deleted underneath (Harland
+# has no unlink).
 #
-# LinuxFiles.load_disk records the file's size and mtime; save writes a temp file in
-# the same directory, fsyncs it, gives it the target's permissions, renames
-# it over the target and fsyncs the directory
-# (docs/BUDDHAFINGER_PROPOSAL.md, "Saving files"). FaultIo stands in for the
-# disk through the SaveIo seam: short writes, ENOSPC after a byte budget, a
-# failing fsync or rename. Every case checks the dirty flag, the target's
-# bytes and that no temp file is left behind. `Ed` plays the editor: it
-# marks the buffer saved on Ok only, as the editor does.
+# LinuxFiles.load_disk records the file's size and mtime; save_disk streams
+# the buffer into `<path>.lock` and commits it over the target through
+# ritzlib.fs.atomic's LockFile (fsync, rename, fsync of the directory), so a
+# crash leaves the old file or the new, never a mix. Every case checks the
+# dirty flag and the target's bytes; a save leaves no lock behind. `Ed`
+# plays the editor: it marks the buffer saved on Ok only, as the editor does.
+# The atomic replacement's own faults (a failed write, fsync or rename, and
+# the mode and symlink it keeps) are ritzlib.fs.atomic's tests.
 #
 # Each test owns a directory under /tmp named by pid and test, so concurrent
 # runs (gate slots, compiler variants) stay apart.
 
 import ritzlib.errno
-import ritzlib.fd
 import ritzlib.fs
 import ritzlib.gvec
 import ritzlib.io { eprints }
@@ -33,7 +31,7 @@ import ritzlib.strview
 
 import core.buffer { Buffer, buffer_new, buffer_from_bytes, pos }
 import core.files { FileStore, JournalError, LoadError, SaveError }
-import platform.save { DiskCheck, DiskError, DiskLoadError, LinuxFiles, SaveIo, disk_temp_path, linux_files, linux_save_with }
+import platform.save { DiskError, DiskLoadError, LinuxFiles, linux_files }
 import platform.save_contract { ContractCase, ContractDisk, contract_cases, contract_fault_check, contract_fault_path, contract_fault_prepare, contract_failing_save, contract_run }
 
 # ============================================================================
@@ -75,7 +73,7 @@ fn mode_of(path: @String) -> i32
         Ok(st) => st.st_mode & 4095
         Err(_) => -1
 
-# How many entries `dir` holds besides . and ..: a leftover temp file
+# How many entries `dir` holds besides . and ..: a leftover lock file
 # makes it more than the files the test made.
 fn entries(dir: @String) -> i64
     var n: i64 = 0
@@ -114,14 +112,6 @@ fn open_ok(path: @String) -> Ed
                     assert false
     Ed { files: files, buffer: buf, path: string_from(path.as_view()) }
 
-# `:w` through `io`, marking the buffer saved on Ok. A free fn: a method
-# can't have its own type parameters yet.
-fn write_via<T: SaveIo>(o: @&Ed, check: DiskCheck, io: @&T) -> Result<(), DiskError>
-    let r = linux_save_with(@&o.files, o.path.as_view(), @o.buffer, check, io)
-    if r.is_ok()
-        o.buffer.mark_saved()
-    r
-
 impl Ed
     # `:w` on the real disk.
     fn write(self: @&Ed) -> Result<(), DiskError>
@@ -137,7 +127,7 @@ impl Ed
             self.buffer.mark_saved()
         r
 
-# "ok" for Ok, else the error's step ("changed", "write", ...).
+# "ok" for Ok, else the error's step ("changed", "locked", ...).
 fn step_of(r: Result<(), DiskError>) -> StrView
     match r
         Ok(_) => "ok"
@@ -155,48 +145,6 @@ fn errno_of(r: Result<(), DiskError>) -> StrView
 # Insert `text` at the start of the buffer.
 fn edit(o: @&Ed, text: StrView)
     let at = o.buffer.insert(pos(0, 0), span_from_strview(text))
-
-# ============================================================================
-# FaultIo: the disk, with faults
-# ============================================================================
-
-struct FaultIo
-    max_chunk: i64          # most bytes one write takes (0: no limit)
-    budget: i64             # bytes written before ENOSPC (-1: no limit)
-    fail_fsync: i64         # the n-th fsync (1-based) fails with EIO (0: none)
-    fail_rename: bool
-    fsyncs: i64
-    log: String             # W per write call, F per fsync, R per rename
-
-fn fault_io() -> FaultIo
-    FaultIo { max_chunk: 0, budget: -1, fail_fsync: 0, fail_rename: false, fsyncs: 0, log: string_new() }
-
-impl SaveIo for FaultIo
-    fn write(self: @&FaultIo, fd: @Fd, data: [u8]) -> Result<i64, Errno>
-        let w = self.log.push('W')
-        var n = data.len
-        if self.max_chunk > 0 and n > self.max_chunk
-            n = self.max_chunk
-        if self.budget >= 0
-            if self.budget == 0
-                return Err(Errno.NoSpc)
-            if n > self.budget
-                n = self.budget
-            self.budget -= n
-        fd.write(data[0..n])
-
-    fn fsync(self: @&FaultIo, fd: @Fd) -> Result<(), Errno>
-        let w = self.log.push('F')
-        self.fsyncs += 1
-        if self.fsyncs == self.fail_fsync
-            return Err(Errno.Io)
-        fd.fsync()
-
-    fn rename(self: @&FaultIo, from: StrView, to: StrView) -> Result<(), Errno>
-        let w = self.log.push('R')
-        if self.fail_rename
-            return Err(Errno.Acces)
-        rename(from, to)
 
 # ============================================================================
 # The contract (platform/save_contract.ritz)
@@ -232,34 +180,30 @@ impl ContractDisk for LinuxDisk
         let st = stat(path)?
         Ok(st.st_mode & 4095)
 
-# A LinuxFiles whose saves write through a FaultIo with `budget` bytes
-# before ENOSPC: the failing storage of the contract's fault case.
-struct FullDisk
+# A LinuxFiles over a store whose save fails: the contract's failing storage.
+# The atomic replacement's own faults are ritzlib.fs.atomic's; this proves
+# the FileStore contract holds when the save reports a failure.
+struct FailingDisk
     files: LinuxFiles
-    budget: i64
 
-impl FileStore for FullDisk
-    fn load(self: @&FullDisk, path: StrView) -> Result<Vec<u8>, LoadError>
+impl FileStore for FailingDisk
+    fn load(self: @&FailingDisk, path: StrView) -> Result<Vec<u8>, LoadError>
         self.files.load(path)
 
-    fn save(self: @&FullDisk, path: StrView, buf: @Buffer) -> Result<(), SaveError>
-        var io = fault_io()
-        io.budget = self.budget
-        match linux_save_with(@&self.files, path, buf, DiskCheck.Checked, @&io)
-            Ok(_) => Ok(())
-            Err(e) => Err(e.save_error())
+    fn save(self: @&FailingDisk, path: StrView, buf: @Buffer) -> Result<(), SaveError>
+        Err(SaveError.Failed(Errno.NoSpc))
 
-    fn journal_recover(self: @&FullDisk, path: StrView) -> Result<Vec<u8>, JournalError>
+    fn journal_recover(self: @&FailingDisk, path: StrView) -> Result<Vec<u8>, JournalError>
         self.files.journal_recover(path)
 
-    fn journal_write(self: @&FullDisk, path: StrView, data: [u8]) -> Result<(), JournalError>
+    fn journal_write(self: @&FailingDisk, path: StrView, data: [u8]) -> Result<(), JournalError>
         self.files.journal_write(path, data)
 
-    fn journal_remove(self: @&FullDisk, path: StrView) -> Result<(), JournalError>
+    fn journal_remove(self: @&FailingDisk, path: StrView) -> Result<(), JournalError>
         self.files.journal_remove(path)
 
-# Whether `dir` can be listed and holds no temp file (".bf~").
-fn no_temps(dir: @String) -> bool
+# Whether `dir` can be listed and holds no lock file (".lock").
+fn no_locks(dir: @String) -> bool
     match dir_open(dir.as_view())
         Ok(it) =>
             var d = it
@@ -267,7 +211,7 @@ fn no_temps(dir: @String) -> bool
             loop
                 match d.next_entry()
                     Some(e) =>
-                        if e.name.ends_with(".bf~")
+                        if e.name.ends_with(".lock")
                             clean = false
                     None => break
             d.close()
@@ -275,13 +219,13 @@ fn no_temps(dir: @String) -> bool
         Err(_) => false
 
 # Run `case` with a fresh LinuxFiles in its own fixture directory; the save
-# leaves no temp file behind. Prints why on a failure.
+# leaves no lock file behind. Prints why on a failure.
 [[test_helper]]
 fn contract_ok(case: ContractCase) -> bool
     var disk = LinuxDisk { dir: fixture_dir(case.name()) }
     var files = linux_files()
     let r = contract_run(case, @&disk, @&files)
-    let clean = no_temps(@disk.dir)
+    let clean = no_locks(@disk.dir)
     let gone = remove_dir_all(disk.dir.as_view())
     match r
         Ok(_) => clean
@@ -358,16 +302,16 @@ fn test_contract_lists_every_case_once() -> i32
 fn test_contract_failing_storage_keeps_the_old_file_and_the_buffer_dirty() -> i32
     var disk = LinuxDisk { dir: fixture_dir("contractfault") }
     assert contract_fault_prepare(@&disk).is_ok()
-    var full = FullDisk { files: linux_files(), budget: 5 }
-    let r = contract_failing_save(@&disk, @&full)
+    var failing = FailingDisk { files: linux_files() }
+    let r = contract_failing_save(@&disk, @&failing)
     assert r.is_ok()
     assert contract_fault_check(@&disk).is_ok()
-    assert no_temps(@disk.dir)
+    assert no_locks(@disk.dir)
     # The record is untouched: the same store on a working disk saves,
     # checked against the load the failed save made.
     let p = contract_fault_path(@&disk)
     let buf = buffer_from_bytes(span_from_strview("new old contents\n"))
-    assert full.files.save_disk(p.as_view(), @buf).is_ok()
+    assert failing.files.save_disk(p.as_view(), @buf).is_ok()
     assert holds(@p, "new old contents\n")
     # And the check would catch a file that changed.
     assert contract_fault_check(@&disk).is_err()
@@ -413,113 +357,36 @@ fn test_save_refuses_a_file_deleted_underneath() -> i32
     0
 
 # ============================================================================
-# Injected faults
+# A held lock
 # ============================================================================
 
 [[test]]
-fn test_short_writes_are_finished() -> i32
-    let d = fixture_dir("short")
+fn test_a_held_lock_refuses_the_save_and_names_it() -> i32
+    # Another writer holds <path>.lock. The save must say so and leave the
+    # target alone, not overwrite it silently.
+    let d = fixture_dir("held")
     let p = in_dir(@d, "f.txt")
-    put(@p, "alpha\nbeta\ngamma\n", 420)
+    put(@p, "old\n", 420)
     var o = open_ok(@p)
-    edit(@&o, ">")
-    var io = fault_io()
-    io.max_chunk = 3
-    assert step_of(write_via(@&o, DiskCheck.Checked, @&io)).eq("ok")
-    assert holds(@p, ">alpha\nbeta\ngamma\n")
-    assert not o.buffer.is_dirty()
-    assert entries(@d) == 1
-    let gone = remove_dir_all(d.as_view())
-    0
-
-[[test]]
-fn test_enospc_keeps_the_old_file_and_the_buffer_dirty() -> i32
-    let d = fixture_dir("enospc")
-    let p = in_dir(@d, "f.txt")
-    put(@p, "old contents\n", 420)
-    var o = open_ok(@p)
-    edit(@&o, "new ")
-    var io = fault_io()
-    io.budget = 5
-    let r = write_via(@&o, DiskCheck.Checked, @&io)
-    assert step_of(r).eq("write")
-    assert errno_of(r).eq("ENOSPC")
-    assert holds(@p, "old contents\n")
+    edit(@&o, "x")
+    var lock: String = string_from(p.as_view())
+    lock.push_str(".lock")
+    put(@lock, "another writer", 384)
+    let r = o.write()
+    assert step_of(r).eq("locked")
+    assert errno_of(r).eq("EEXIST")
+    assert holds(@p, "old\n")
     assert o.buffer.is_dirty()
-    assert entries(@d) == 1
-    # The record is untouched: a later save is not refused as a change.
+    assert entries(@d) == 2
+    # Through the FileStore, the editor gets SaveError.Locked.
+    assert store_write(@&o.files, p.as_view(), @&o.buffer).eq("locked")
+    assert holds(@lock, "another writer")
+    # The other writer's lock gone, the save goes ahead.
+    let u = unlink(lock.as_view())
     assert step_of(o.write()).eq("ok")
-    assert holds(@p, "new old contents\n")
-    let gone = remove_dir_all(d.as_view())
-    0
-
-[[test]]
-fn test_failed_fsync_keeps_the_old_file() -> i32
-    let d = fixture_dir("fsync")
-    let p = in_dir(@d, "f.txt")
-    put(@p, "old\n", 420)
-    var o = open_ok(@p)
-    edit(@&o, "x")
-    var io = fault_io()
-    io.fail_fsync = 1
-    let r = write_via(@&o, DiskCheck.Checked, @&io)
-    assert step_of(r).eq("sync")
-    assert errno_of(r).eq("EIO")
-    assert holds(@p, "old\n")
-    assert o.buffer.is_dirty()
-    assert entries(@d) == 1
-    let gone = remove_dir_all(d.as_view())
-    0
-
-[[test]]
-fn test_failed_rename_keeps_the_old_file() -> i32
-    let d = fixture_dir("rename")
-    let p = in_dir(@d, "f.txt")
-    put(@p, "old\n", 420)
-    var o = open_ok(@p)
-    edit(@&o, "x")
-    var io = fault_io()
-    io.fail_rename = true
-    let r = write_via(@&o, DiskCheck.Checked, @&io)
-    assert step_of(r).eq("rename")
-    assert holds(@p, "old\n")
-    assert o.buffer.is_dirty()
-    assert entries(@d) == 1
-    let gone = remove_dir_all(d.as_view())
-    0
-
-[[test]]
-fn test_failed_directory_fsync_reports_and_stays_dirty() -> i32
-    # The rename already replaced the file: the new bytes are there, but
-    # not known durable, so the buffer stays dirty. The record is the new
-    # file's, so saving again is not refused as a change.
-    let d = fixture_dir("dirsync")
-    let p = in_dir(@d, "f.txt")
-    put(@p, "old\n", 420)
-    var o = open_ok(@p)
-    edit(@&o, "x")
-    var io = fault_io()
-    io.fail_fsync = 2
-    let r = write_via(@&o, DiskCheck.Checked, @&io)
-    assert step_of(r).eq("sync-dir")
     assert holds(@p, "xold\n")
-    assert o.buffer.is_dirty()
-    assert entries(@d) == 1
-    assert step_of(o.write()).eq("ok")
     assert not o.buffer.is_dirty()
-    let gone = remove_dir_all(d.as_view())
-    0
-
-[[test]]
-fn test_save_order_is_write_fsync_rename_fsync_dir() -> i32
-    let d = fixture_dir("order")
-    let p = in_dir(@d, "f.txt")
-    put(@p, "a\n", 420)
-    var o = open_ok(@p)
-    edit(@&o, "b")
-    var io = fault_io()
-    assert step_of(write_via(@&o, DiskCheck.Checked, @&io)).eq("ok")
-    assert io.log.as_view().eq("WFRF")
+    assert entries(@d) == 1
     let gone = remove_dir_all(d.as_view())
     0
 
@@ -534,24 +401,6 @@ fn test_save_into_a_missing_directory_fails_at_create() -> i32
     assert step_of(r).eq("create")
     assert errno_of(r).eq("ENOENT")
     assert o.buffer.is_dirty()
-    0
-
-[[test]]
-fn test_a_stale_temp_file_is_stepped_around() -> i32
-    # A temp file left by a crash under this pid is neither reused nor
-    # removed: the save picks the next name.
-    let d = fixture_dir("stale")
-    let p = in_dir(@d, "f.txt")
-    put(@p, "a\n", 420)
-    let stale = disk_temp_path(p.as_view(), 0)
-    put(@stale, "crash leftovers", 420)
-    var o = open_ok(@p)
-    edit(@&o, "b")
-    assert step_of(o.write()).eq("ok")
-    assert holds(@p, "ba\n")
-    assert holds(@stale, "crash leftovers")
-    assert entries(@d) == 2
-    let gone = remove_dir_all(d.as_view())
     0
 
 # ============================================================================
@@ -593,12 +442,17 @@ fn test_describe_names_the_step_and_the_error() -> i32
     let c: DiskError = DiskError.Changed
     let changed: String = c.describe()
     assert changed.as_view().eq("file changed on disk since it was read (:w! overwrites)")
+    let l: DiskError = DiskError.Locked
+    let locked: String = l.describe()
+    assert locked.as_view().eq("another writer holds the file lock: not written")
     0
 
-# "changed", "failed" or "unpersisted": the SaveError a DiskError becomes.
+# "changed", "locked", "failed" or "unpersisted": the SaveError a DiskError
+# becomes.
 fn editor_kind(e: DiskError) -> StrView
     match e.save_error()
         Changed => "changed"
+        Locked => "locked"
         Failed(_) => "failed"
         Unpersisted(_) => "unpersisted"
 
@@ -609,6 +463,7 @@ fn test_a_failed_directory_fsync_is_unpersisted_to_the_editor() -> i32
     assert editor_kind(DiskError.SyncDir(Errno.Io)).eq("unpersisted")
     assert editor_kind(DiskError.Rename(Errno.Acces)).eq("failed")
     assert editor_kind(DiskError.Write(Errno.NoSpc)).eq("failed")
+    assert editor_kind(DiskError.Locked).eq("locked")
     assert editor_kind(DiskError.Changed).eq("changed")
     0
 
@@ -630,8 +485,8 @@ fn store_open<S: FileStore>(s: @&S, path: StrView) -> Buffer
                     assert false
     buf
 
-# `:w` through any FileStore: "ok", "changed" or the Failed errno's name.
-# Marks the buffer saved on Ok only, as the editor does.
+# `:w` through any FileStore: "ok", "changed", "locked" or the Failed
+# errno's name. Marks the buffer saved on Ok only, as the editor does.
 fn store_write<S: FileStore>(s: @&S, path: StrView, buf: @&Buffer) -> StrView
     let r = s.save(path, buf)
     match r
@@ -641,6 +496,7 @@ fn store_write<S: FileStore>(s: @&S, path: StrView, buf: @&Buffer) -> StrView
         Err(e) =>
             match e
                 Changed => "changed"
+                Locked => "locked"
                 Failed(n) => n.name()
                 Unpersisted(n) => n.name()
 

@@ -42,6 +42,24 @@ impl LockError
             Held => Errno.Exist
             Failed(e) => e
 
+# The step a commit failed at. Sync, Close and Rename leave the target as it
+# was; SyncDir comes after the rename, so the new file is in place but its
+# directory is not known durable.
+pub enum CommitError
+    Sync(Errno)         # fsync of the lock
+    Close(Errno)        # close of the lock
+    Rename(Errno)       # rename over the target
+    SyncDir(Errno)      # fsync of the target's directory
+
+impl CommitError
+    # The errno of the step that failed.
+    pub fn errno(self: CommitError) -> Errno
+        match self
+            Sync(e) => e
+            Close(e) => e
+            Rename(e) => e
+            SyncDir(e) => e
+
 # A byte sink a file is built in before it is committed: every byte written
 # reaches the target together, on commit, or none of them does.
 pub trait Write
@@ -100,14 +118,23 @@ impl LockFile
     # Make the bytes written to the lock the target's contents: fsync the
     # lock, rename it over the target, then fsync the target's directory, so
     # a crash after Ok leaves the new file, never a torn or missing one.
-    # Err(errno) from the step that failed; before the rename the target is
-    # untouched and drop unlinks the lock.
-    pub fn commit(self: LockFile) -> Result<(), Errno>
-        self.fd.fsync()?
-        self.fd.close()?
-        rename(self.lock.as_view(), self.target.as_view())?
+    # Err names the step: Sync, Close and Rename leave the target untouched
+    # and drop unlinks the lock; SyncDir means the rename happened but is not
+    # known durable.
+    pub fn commit(self: LockFile) -> Result<(), CommitError>
+        match self.fd.fsync()
+            Ok(_) => pass
+            Err(e) => return Err(CommitError.Sync(e))
+        match self.fd.close()
+            Ok(_) => pass
+            Err(e) => return Err(CommitError.Close(e))
+        match rename(self.lock.as_view(), self.target.as_view())
+            Ok(_) => pass
+            Err(e) => return Err(CommitError.Rename(e))
         self.committed = true
-        sync_parent(self.target.as_view())
+        match sync_parent(self.target.as_view())
+            Ok(_) => Ok(())
+            Err(e) => Err(CommitError.SyncDir(e))
 
 impl Write for LockFile
     fn write_all(self: @&LockFile, bytes: Span<u8>) -> Result<(), Errno>
@@ -132,7 +159,9 @@ pub fn write_atomic(path: StrView, bytes: Span<u8>) -> Result<(), Errno>
         Ok(l) => l
         Err(e) => return Err(e.errno())
     lock.write_all(bytes)?
-    lock.commit()
+    match lock.commit()
+        Ok(_) => Ok(())
+        Err(e) => Err(e.errno())
 
 # The LockError the open of a lock file failed with: Exist is another
 # writer's lock; anything else is the create's own failure.
