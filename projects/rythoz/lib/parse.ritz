@@ -1,0 +1,705 @@
+# rythoz/parse.ritz - the YM1 statement parser and the module entry point.
+#
+# Source goes through the tokenizer into a token buffer, so the parser can
+# look ahead and re-read without a pushback API. INDENT and DEDENT drive
+# suites; a soft keyword is an ordinary NAME except where a statement rule
+# says otherwise. Statements are parsed here and expressions by lib.expr,
+# one function per rule of grammars/python.grammar (DESIGN.md §2.1); the
+# tree is built in lib.ast's arena.
+
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.ast { Ast, AstError, BinaryOp, ExprCtx, Node, NodeId, Seq, TextId, TextSeq }
+import lib.dump { dump }
+import lib.expr { CallArguments, ExprParser, MAX_PARSE_DEPTH, ParamList }
+import lib.parse_error { ParseError, syntax_fault_at, tokenize_error }
+import lib.token { Pos, Token, TokenKind, TokenizeError, TokenizeErrorKind }
+import lib.tokenize { Tokenizer, tokenizer_new }
+
+const BARE_WALRUS: StrView = "an assignment expression needs parentheses here"
+const ELLIPSIS_LEVELS: i64 = 3
+const MIXED_EXCEPT_STAR: StrView = "cannot have both 'except' and 'except*' on the same 'try'"
+const AUGMENTED_TARGET: StrView = "an augmented assignment needs a name, attribute or subscript"
+
+# A top-level statement's depth in the tree: the Module is level 1.
+const MODULE_CHILD_DEPTH: i64 = 2
+
+# A parsed module: the arena that owns its nodes and the module handle.
+pub struct Parsed
+    ast: Ast
+    root: NodeId
+
+impl Parsed
+    # The tree's arena, lent for reading a node or its text.
+    pub fn ast(self: @Parsed) -> @Ast
+        @self.ast
+
+    # The module node's handle.
+    pub fn root(self: @Parsed) -> NodeId
+        self.root
+
+    # The module as CPython 3.15.2's `ast.dump` prints it, the form the
+    # golden corpus records.
+    pub fn dump(self: @Parsed) -> Result<String, AstError>
+        dump(@self.ast, self.root)
+
+# The statement parser: the expression parser, driven a statement at a time.
+struct Parser
+    expr: ExprParser
+
+# CPython's tokenize message for input that ends inside brackets; the
+# parser names the innermost unclosed bracket instead.
+const EOF_IN_STATEMENT: StrView = "unexpected EOF in multi-line statement"
+
+# The innermost `(`, `[` or `{` still open after `tokens`, f-string
+# replacement fields included, or None when every bracket closed.
+fn innermost_bracket(tokens: [Token]) -> Option<Token>
+    var opens: Vec<Token> = vec_new<Token>()
+    for tok in tokens
+        if tok.kind == TokenKind.Op
+            if tok.text.eq("(") or tok.text.eq("[") or tok.text.eq("{")
+                opens.push(tok)
+            else if tok.text.eq(")") or tok.text.eq("]") or tok.text.eq("}")
+                if opens.len > 0
+                    let _ = opens.pop()
+    if opens.len == 0
+        return None
+    Some(opens.last())
+
+# The tokenizer's failure as `ast.parse` reports it. The tokenizer follows
+# CPython's tokenize module, whose positions differ from the parser's in
+# three ways: a TokenError's column is CPython's 1-based offset, a TabError
+# is reported at the start of its line, and end of input inside brackets
+# names the innermost unclosed one.
+fn diagnose_tokenize_failure(tokens: [Token], e: TokenizeError) -> ParseError
+    match e.kind
+        TokenError =>
+            if e.message.as_view().eq(EOF_IN_STATEMENT)
+                match innermost_bracket(tokens)
+                    Some(open) =>
+                        var message: String = string_new()
+                        format_into(@&message, "'{open.text}' was never closed")
+                        return syntax_fault_at(open.start, message)
+                    None => pass
+            let column: i64 = if e.column > 0 then e.column - 1 else 0
+            syntax_fault_at(Pos { line: e.line, col: column }, e.message)
+        Tab => syntax_fault_at(Pos { line: e.line, col: 0 }, e.message)
+        Syntax => tokenize_error(e)
+        Indentation => tokenize_error(e)
+        Lookup => tokenize_error(e)
+
+# Every token of `source` but the ones a parser never sees, into a buffer.
+fn gather(source: StrView) -> Result<Parser, ParseError>
+    var tz: Tokenizer = match tokenizer_new(source)
+        Ok(t) => t
+        Err(e) => return Err(tokenize_error(e))
+    var tokens: Vec<Token> = vec_with_cap<Token>(source.len() / 2 + 8)
+    loop
+        let tok: Token = match tz.next()
+            Ok(t) => t
+            Err(e) => return Err(diagnose_tokenize_failure(@tokens, e))
+        let kind: TokenKind = tok.kind
+        if kind == TokenKind.Comment or kind == TokenKind.NL or kind == TokenKind.Encoding
+            continue
+        tokens.push(tok)
+        if kind == TokenKind.EndMarker
+            break
+    let ast: Ast = Ast.new()
+    let expr: ExprParser = ExprParser { tokens: tokens, owner: tz, at: 0, depth: 0, ast: ast }
+    Ok(Parser { expr: expr })
+
+# Parse a module. The tree owns every node and every interned name, so the
+# caller needs only `Parsed`.
+pub fn parse(source: StrView) -> Result<Parsed, ParseError>
+    var parser: Parser = gather(source)?
+    let root: NodeId = parser.parse_module()?
+    Ok(Parsed { ast: parser.expr.ast, root: root })
+
+impl Parser
+    fn parse_module(self: @&Parser) -> Result<NodeId, ParseError>
+        var body: Vec<NodeId> = vec_new<NodeId>()
+        loop
+            if self.expr.kind() == TokenKind.EndMarker
+                break
+            if self.expr.kind() == TokenKind.Newline
+                self.expr.advance()
+                continue
+            if self.expr.kind() == TokenKind.Dedent
+                return Err(self.expr.unexpected("a statement"))
+            let start: Pos = self.expr.peek().start
+            let first_new: i64 = body.len
+            self.append_statement_inner(@&body)?
+            for i in first_new..body.len
+                self.check_depth(body.get(i), start)?
+        Ok(self.expr.add(Node.Module(self.expr.ast.seq(@body))))
+
+    # One statement with the recursion cap applied (DESIGN.md §2.3).
+    fn append_statement(self: @&Parser, out: @&Vec<NodeId>) -> Result<(), ParseError>
+        self.expr.enter()?
+        self.append_statement_inner(out)?
+        self.expr.leave()
+        Ok(())
+
+    # A loop-built chain (`1+1+...`, `a.b.c...`) nests without recursing, so
+    # each finished top-level statement is measured as part of the module.
+    fn check_depth(self: @&Parser, statement: NodeId, start: Pos) -> Result<(), ParseError>
+        match self.expr.ast.validate_from(statement, MODULE_CHILD_DEPTH)
+            Ok(_) => Ok(())
+            Err(e) =>
+                match e
+                    DepthExceeded(_) => Err(self.expr.too_deep_at(start))
+                    DanglingNode(_) => Err(ParseError.Tree(e))
+                    Malformed => Err(ParseError.Tree(e))
+
+    fn append_statement_inner(self: @&Parser, out: @&Vec<NodeId>) -> Result<(), ParseError>
+        if self.expr.kind() == TokenKind.Indent
+            # CPython points at the indentation's last column.
+            let indent: Token = self.expr.peek()
+            let at: Pos = Pos { line: indent.end.line, col: indent.end.col - 1 }
+            return Err(self.expr.fault_at(at, "unexpected indent"))
+        if self.at_match_statement()
+            return Err(self.expr.fault("match statements are not part of YM1"))
+        if self.at_type_alias()
+            return Err(self.expr.fault("type alias statements are not part of YM1"))
+        if self.starts_compound()
+            let node: NodeId = self.parse_compound()?
+            out.push(node)
+            return Ok(())
+        self.parse_simple_line_into(out)
+
+    # `match` is a soft keyword: it opens a statement only on a line that
+    # ends in `:` and is followed by an indented `case`, else it is a name.
+    fn at_match_statement(self: @&Parser) -> bool
+        if not self.expr.is_name("match")
+            return false
+        var depth: i64 = 0
+        var ahead: i64 = 1
+        loop
+            let tok: Token = self.expr.peek_at(ahead)
+            match tok.kind
+                Newline =>
+                    return depth == 0 and self.expr.is_op_at(ahead - 1, ":") and
+                        self.expr.peek_at(ahead + 1).kind == TokenKind.Indent and
+                        self.expr.peek_at(ahead + 2).kind == TokenKind.Name and
+                        self.expr.peek_at(ahead + 2).text.eq("case")
+                EndMarker => return false
+                Op =>
+                    if tok.text.eq("(") or tok.text.eq("[") or tok.text.eq("{")
+                        depth += 1
+                    else if tok.text.eq(")") or tok.text.eq("]") or tok.text.eq("}")
+                        depth -= 1
+                _ => pass
+            ahead += 1
+
+    # `type` is a soft keyword: `type Name = ...` or `type Name[...] = ...`.
+    fn at_type_alias(self: @&Parser) -> bool
+        self.expr.is_name("type") and self.expr.peek_at(1).kind == TokenKind.Name and
+            (self.expr.is_op_at(2, "=") or self.expr.is_op_at(2, "["))
+
+    fn starts_compound(self: @&Parser) -> bool
+        let kind: TokenKind = self.expr.kind()
+        if kind == TokenKind.Op
+            return self.expr.is_op("@")
+        if kind != TokenKind.Name
+            return false
+        let word: StrView = self.expr.text()
+        word.eq("if") or word.eq("while") or word.eq("for") or word.eq("try") or
+            word.eq("with") or word.eq("def") or word.eq("class") or word.eq("async")
+
+    # Simple statements to the end of the logical line, separated by `;`.
+    fn parse_simple_line_into(self: @&Parser, out: @&Vec<NodeId>) -> Result<(), ParseError>
+        loop
+            out.push(self.parse_small_stmt()?)
+            if not self.expr.is_op(";")
+                break
+            self.expr.advance()
+            if self.expr.kind() == TokenKind.Newline
+                break
+        if self.expr.kind() != TokenKind.Newline
+            return Err(self.expr.unexpected("end of statement"))
+        self.expr.advance()
+        Ok(())
+
+    # A suite after `:`: an indented block, or one simple line.
+    fn parse_suite(self: @&Parser) -> Result<Seq, ParseError>
+        self.expr.expect_op(":")?
+        if self.expr.kind() == TokenKind.Newline
+            self.expr.advance()
+            if self.expr.kind() != TokenKind.Indent
+                return Err(self.expr.unexpected("an indented block"))
+            self.expr.advance()
+            var body: Vec<NodeId> = vec_new<NodeId>()
+            loop
+                if self.expr.kind() == TokenKind.Newline
+                    self.expr.advance()
+                    continue
+                if self.expr.kind() == TokenKind.Dedent
+                    self.expr.advance()
+                    break
+                if self.expr.kind() == TokenKind.EndMarker
+                    return Err(self.expr.unexpected("a dedent"))
+                self.append_statement(@&body)?
+            return Ok(self.expr.ast.seq(@body))
+        var inline: Vec<NodeId> = vec_new<NodeId>()
+        self.parse_simple_line_into(@&inline)?
+        Ok(self.expr.ast.seq(@inline))
+
+    fn parse_compound(self: @&Parser) -> Result<NodeId, ParseError>
+        var decorators: Vec<NodeId> = vec_new<NodeId>()
+        while self.expr.is_op("@")
+            self.expr.advance()
+            decorators.push(self.expr.parse_expression()?)
+            if self.expr.kind() != TokenKind.Newline
+                return Err(self.expr.unexpected("end of decorator"))
+            self.expr.advance()
+        var is_async: bool = false
+        if self.expr.is_name("async")
+            self.expr.advance()
+            is_async = true
+        if self.expr.is_name("def")
+            return self.parse_function(is_async, @&decorators)
+        if is_async
+            if decorators.len > 0
+                return Err(self.expr.fault("decorators precede only def or class"))
+            if self.expr.is_name("for")
+                return self.parse_for(true)
+            if self.expr.is_name("with")
+                return self.parse_with(true)
+            return Err(self.expr.unexpected("def, for or with"))
+        if self.expr.is_name("class")
+            return self.parse_class(@&decorators)
+        if decorators.len > 0
+            return Err(self.expr.fault("decorators precede only def or class"))
+        if self.expr.is_name("if")
+            return self.parse_if()
+        if self.expr.is_name("while")
+            return self.parse_while()
+        if self.expr.is_name("for")
+            return self.parse_for(false)
+        if self.expr.is_name("with")
+            return self.parse_with(false)
+        if self.expr.is_name("try")
+            return self.parse_try()
+        Err(self.expr.unexpected("a statement"))
+
+    fn parse_if(self: @&Parser) -> Result<NodeId, ParseError>
+        self.expr.expect_name("if")?
+        let test: NodeId = self.expr.parse_expression()?
+        let body: Seq = self.parse_suite()?
+        var orelse: Seq = self.expr.seq_empty()
+        if self.expr.is_name("elif")
+            orelse = self.expr.seq_one(self.parse_elif()?)
+        else if self.expr.is_name("else")
+            self.expr.advance()
+            orelse = self.parse_suite()?
+        Ok(self.expr.add(Node.If { test: test, body: body, orelse: orelse }))
+
+    fn parse_elif(self: @&Parser) -> Result<NodeId, ParseError>
+        self.expr.expect_name("elif")?
+        let test: NodeId = self.expr.parse_expression()?
+        let body: Seq = self.parse_suite()?
+        var orelse: Seq = self.expr.seq_empty()
+        if self.expr.is_name("elif")
+            orelse = self.expr.seq_one(self.parse_elif()?)
+        else if self.expr.is_name("else")
+            self.expr.advance()
+            orelse = self.parse_suite()?
+        Ok(self.expr.add(Node.If { test: test, body: body, orelse: orelse }))
+
+    fn parse_while(self: @&Parser) -> Result<NodeId, ParseError>
+        self.expr.expect_name("while")?
+        let test: NodeId = self.expr.parse_expression()?
+        let body: Seq = self.parse_suite()?
+        var orelse: Seq = self.expr.seq_empty()
+        if self.expr.is_name("else")
+            self.expr.advance()
+            orelse = self.parse_suite()?
+        Ok(self.expr.add(Node.While { test: test, body: body, orelse: orelse }))
+
+    fn parse_for(self: @&Parser, is_async: bool) -> Result<NodeId, ParseError>
+        self.expr.expect_name("for")?
+        let target_start: Pos = self.expr.peek().start
+        let target_list: NodeId = self.expr.parse_target_list()?
+        let target: NodeId = self.expr.as_target(target_list, ExprCtx.Store, target_start)?
+        self.expr.expect_name("in")?
+        let iter: NodeId = self.expr.parse_testlist_star()?
+        let body: Seq = self.parse_suite()?
+        var orelse: Seq = self.expr.seq_empty()
+        if self.expr.is_name("else")
+            self.expr.advance()
+            orelse = self.parse_suite()?
+        Ok(self.expr.add(Node.For { target: target, iter: iter, body: body,
+                                orelse: orelse, is_async: is_async }))
+
+    fn parse_with(self: @&Parser, is_async: bool) -> Result<NodeId, ParseError>
+        self.expr.expect_name("with")?
+        var items: Vec<NodeId> = vec_new<NodeId>()
+        if self.parenthesized_with_items()
+            self.expr.advance()
+            loop
+                items.push(self.parse_with_item()?)
+                if not self.expr.eat_op(",")
+                    break
+                if self.expr.is_op(")")
+                    break
+            self.expr.expect_op(")")?
+        else
+            loop
+                items.push(self.parse_with_item()?)
+                if not self.expr.eat_op(",")
+                    break
+        let body: Seq = self.parse_suite()?
+        Ok(self.expr.add(Node.With { items: self.expr.ast.seq(@items), body: body,
+                                is_async: is_async }))
+
+    # True at `(` whose matching `)` is followed by `:`: the parenthesized
+    # item list `with (a as b, c):`, which CPython's grammar tries first.
+    fn parenthesized_with_items(self: @&Parser) -> bool
+        if not self.expr.is_op("(")
+            return false
+        var depth: i64 = 0
+        var ahead: i64 = 0
+        loop
+            let tok: Token = self.expr.peek_at(ahead)
+            if tok.kind == TokenKind.EndMarker
+                return false
+            if tok.kind == TokenKind.Op
+                if tok.text.eq("(") or tok.text.eq("[") or tok.text.eq("{")
+                    depth += 1
+                else if tok.text.eq(")") or tok.text.eq("]") or tok.text.eq("}")
+                    depth -= 1
+                    if depth == 0
+                        return self.expr.is_op_at(ahead + 1, ":")
+            ahead += 1
+
+    fn parse_with_item(self: @&Parser) -> Result<NodeId, ParseError>
+        let context_expr: NodeId = self.expr.parse_expression()?
+        var optional_vars: Seq = self.expr.seq_empty()
+        if self.expr.eat_name("as")
+            let target_start: Pos = self.expr.peek().start
+            let bare: NodeId = self.expr.parse_primary()?
+            let target: NodeId = self.expr.as_target(bare, ExprCtx.Store, target_start)?
+            optional_vars = self.expr.seq_one(target)
+        let item: Node = Node.WithItem { context_expr: context_expr, optional_vars: optional_vars }
+        Ok(self.expr.add(item))
+
+    fn parse_try(self: @&Parser) -> Result<NodeId, ParseError>
+        self.expr.expect_name("try")?
+        let body: Seq = self.parse_suite()?
+        var handlers: Vec<NodeId> = vec_new<NodeId>()
+        var is_star: bool = false
+        while self.expr.is_name("except")
+            self.expr.advance()
+            let starred: bool = self.expr.eat_op("*")
+            if handlers.len == 0
+                is_star = starred
+            else if starred != is_star
+                return Err(self.expr.fault(MIXED_EXCEPT_STAR))
+            if starred and self.expr.is_op(":")
+                return Err(self.expr.fault("expected one or more exception types"))
+            var exc_type: Seq = self.expr.seq_empty()
+            var name: TextSeq = self.expr.text_seq_empty()
+            if not self.expr.is_op(":")
+                var types: Vec<NodeId> = vec_new<NodeId>()
+                types.push(self.expr.parse_expression()?)
+                while self.expr.is_op(",")
+                    self.expr.advance()
+                    types.push(self.expr.parse_expression()?)
+                if types.len == 1
+                    exc_type = self.expr.seq_one(types.pop())
+                else
+                    let tuple: NodeId = self.expr.add(Node.Tuple {
+                        elts: self.expr.ast.seq(@types),
+                        ctx: ExprCtx.Load
+                    })
+                    exc_type = self.expr.seq_one(tuple)
+                if self.expr.is_name("as")
+                    self.expr.advance()
+                    name = self.expr.text_seq_one(self.expr.name_id("an exception name")?)
+            let handler_body: Seq = self.parse_suite()?
+            handlers.push(self.expr.add(Node.ExceptHandler {
+                exc_type: exc_type, name: name, body: handler_body
+            }))
+        if handlers.len == 0 and not self.expr.is_name("finally")
+            return Err(self.expr.fault("expected 'except' or 'finally' block"))
+        var orelse: Seq = self.expr.seq_empty()
+        var finalbody: Seq = self.expr.seq_empty()
+        if self.expr.is_name("else")
+            self.expr.advance()
+            orelse = self.parse_suite()?
+        if self.expr.is_name("finally")
+            self.expr.advance()
+            finalbody = self.parse_suite()?
+        Ok(self.expr.add(Node.Try { body: body, handlers: self.expr.ast.seq(@handlers),
+                               orelse: orelse, finalbody: finalbody, is_star: is_star }))
+
+
+    fn parse_function(self: @&Parser, is_async: bool,
+                      decorators: @&Vec<NodeId>) -> Result<NodeId, ParseError>
+        self.expr.expect_name("def")?
+        let name: TextId = self.expr.name_id("a function name")?
+        self.expr.expect_op("(")?
+        let args: NodeId = self.expr.parse_parameters(ParamList.Def)?
+        self.expr.expect_op(")")?
+        var returns: Seq = self.expr.seq_empty()
+        if self.expr.eat_op("->")
+            returns = self.expr.seq_one(self.expr.parse_expression()?)
+        let body: Seq = self.parse_suite()?
+        Ok(self.expr.add(Node.FunctionDef {
+            name: name, args: args, body: body,
+            decorators: self.expr.ast.seq(decorators), is_async: is_async, returns: returns
+        }))
+
+    fn parse_class(self: @&Parser, decorators: @&Vec<NodeId>) -> Result<NodeId, ParseError>
+        self.expr.expect_name("class")?
+        let name: TextId = self.expr.name_id("a class name")?
+        var bases: Vec<NodeId> = vec_new<NodeId>()
+        var keywords: Vec<NodeId> = vec_new<NodeId>()
+        if self.expr.is_op("(")
+            self.expr.advance()
+            let args: CallArguments = self.expr.parse_arguments(false)?
+            bases = args.positional
+            keywords = args.keywords
+            self.expr.expect_op(")")?
+        let body: Seq = self.parse_suite()?
+        Ok(self.expr.add(Node.ClassDef {
+            name: name,
+            bases: self.expr.ast.seq(@bases),
+            keywords: self.expr.ast.seq(@keywords),
+            body: body,
+            decorators: self.expr.ast.seq(decorators)
+        }))
+
+    fn parse_small_stmt(self: @&Parser) -> Result<NodeId, ParseError>
+        if self.expr.kind() != TokenKind.Name
+            return self.parse_expression_statement()
+        let word: StrView = self.expr.text()
+        match word
+            "pass" =>
+                self.expr.advance()
+                Ok(self.expr.add(Node.Pass))
+            "break" =>
+                self.expr.advance()
+                Ok(self.expr.add(Node.Break))
+            "continue" =>
+                self.expr.advance()
+                Ok(self.expr.add(Node.Continue))
+            "return" =>
+                self.parse_return()
+            "raise" =>
+                self.parse_raise()
+            "import" =>
+                self.parse_import()
+            "from" =>
+                self.parse_import_from()
+            "global" =>
+                self.parse_global(false)
+            "nonlocal" =>
+                self.parse_global(true)
+            "del" =>
+                self.parse_del()
+            "assert" =>
+                self.parse_assert()
+            "yield" =>
+                let node: NodeId = self.expr.parse_yield()?
+                Ok(self.expr.add(Node.ExprStmt(node)))
+            _ =>
+                self.parse_expression_statement()
+
+    fn parse_return(self: @&Parser) -> Result<NodeId, ParseError>
+        self.expr.expect_name("return")?
+        if self.expr.at_statement_end()
+            return Ok(self.expr.add(Node.Return { value: self.expr.seq_empty() }))
+        let value: NodeId = self.expr.parse_testlist_star()?
+        Ok(self.expr.add(Node.Return { value: self.expr.seq_one(value) }))
+
+    fn parse_raise(self: @&Parser) -> Result<NodeId, ParseError>
+        self.expr.expect_name("raise")?
+        if self.expr.at_statement_end()
+            return Ok(self.expr.add(Node.Raise {
+                exc: self.expr.seq_empty(), cause: self.expr.seq_empty()
+            }))
+        let exc: NodeId = self.expr.parse_expression()?
+        var cause: Seq = self.expr.seq_empty()
+        if self.expr.is_name("from")
+            self.expr.advance()
+            cause = self.expr.seq_one(self.expr.parse_expression()?)
+        Ok(self.expr.add(Node.Raise { exc: self.expr.seq_one(exc), cause: cause }))
+
+    fn parse_import(self: @&Parser) -> Result<NodeId, ParseError>
+        self.expr.expect_name("import")?
+        var names: Vec<NodeId> = vec_new<NodeId>()
+        loop
+            let name: TextId = self.parse_dotted_name()?
+            var asname: TextSeq = self.expr.text_seq_empty()
+            if self.expr.is_name("as")
+                self.expr.advance()
+                asname = self.expr.text_seq_one(self.expr.name_id("an alias")?)
+            names.push(self.expr.add(Node.Alias { name: name, asname: asname }))
+            if not self.expr.is_op(",")
+                break
+            self.expr.advance()
+        Ok(self.expr.add(Node.Import { names: self.expr.ast.seq(@names) }))
+
+    fn parse_dotted_name(self: @&Parser) -> Result<TextId, ParseError>
+        var buf: String = string_new()
+        buf.push_str(self.expr.identifier("a module name")?)
+        while self.expr.eat_op(".")
+            buf.push('.')
+            buf.push_str(self.expr.identifier("a module name")?)
+        Ok(self.expr.intern(buf.as_view()))
+
+    fn parse_import_from(self: @&Parser) -> Result<NodeId, ParseError>
+        self.expr.expect_name("from")?
+        # `...` is one token, three levels.
+        var level: i64 = 0
+        loop
+            if self.expr.eat_op(".")
+                level += 1
+            else if self.expr.eat_op("...")
+                level += ELLIPSIS_LEVELS
+            else
+                break
+        var module: TextSeq = self.expr.text_seq_empty()
+        if level == 0 or not self.expr.is_name("import")
+            module = self.expr.text_seq_one(self.parse_dotted_name()?)
+        self.expr.expect_name("import")?
+        var names: Vec<NodeId> = vec_new<NodeId>()
+        if self.expr.is_op("*")
+            self.expr.advance()
+            names.push(self.expr.add(Node.Alias {
+                name: self.expr.intern("*"), asname: self.expr.text_seq_empty()
+            }))
+        else
+            var parenthesised: bool = false
+            if self.expr.is_op("(")
+                parenthesised = true
+                self.expr.advance()
+            loop
+                let name: TextId = self.expr.name_id("an imported name")?
+                var asname: TextSeq = self.expr.text_seq_empty()
+                if self.expr.is_name("as")
+                    self.expr.advance()
+                    asname = self.expr.text_seq_one(self.expr.name_id("an alias")?)
+                names.push(self.expr.add(Node.Alias { name: name, asname: asname }))
+                if not self.expr.is_op(",")
+                    break
+                self.expr.advance()
+                if parenthesised and self.expr.is_op(")")
+                    break
+            if parenthesised
+                self.expr.expect_op(")")?
+        Ok(self.expr.add(Node.ImportFrom {
+            module: module, names: self.expr.ast.seq(@names), level: level
+        }))
+
+    fn parse_global(self: @&Parser, nonlocal_names: bool) -> Result<NodeId, ParseError>
+        if nonlocal_names
+            self.expr.expect_name("nonlocal")?
+        else
+            self.expr.expect_name("global")?
+        var ids: Vec<TextId> = vec_new<TextId>()
+        loop
+            ids.push(self.expr.name_id("a name")?)
+            if not self.expr.is_op(",")
+                break
+            self.expr.advance()
+        if nonlocal_names
+            return Ok(self.expr.add(Node.Nonlocal { names: self.expr.ast.text_seq(@ids) }))
+        Ok(self.expr.add(Node.Global { names: self.expr.ast.text_seq(@ids) }))
+
+    fn parse_del(self: @&Parser) -> Result<NodeId, ParseError>
+        self.expr.expect_name("del")?
+        var targets: Vec<NodeId> = vec_new<NodeId>()
+        loop
+            let target_start: Pos = self.expr.peek().start
+            let expression: NodeId = self.expr.parse_bit_or()?
+            targets.push(self.expr.as_target(expression, ExprCtx.Del, target_start)?)
+            if not self.expr.eat_op(",")
+                break
+            if self.expr.at_statement_end()
+                break
+        Ok(self.expr.add(Node.Delete { targets: self.expr.ast.seq(@targets) }))
+
+    fn parse_assert(self: @&Parser) -> Result<NodeId, ParseError>
+        self.expr.expect_name("assert")?
+        let test: NodeId = self.expr.parse_expression()?
+        var msg: Seq = self.expr.seq_empty()
+        if self.expr.is_op(",")
+            self.expr.advance()
+            msg = self.expr.seq_one(self.expr.parse_expression()?)
+        Ok(self.expr.add(Node.Assert { test: test, msg: msg }))
+
+    fn aug_operator(self: @&Parser) -> Option<BinaryOp>
+        if self.expr.kind() != TokenKind.Op
+            return None
+        let text: StrView = self.expr.text()
+        match text
+            "+=" => Some(BinaryOp.Add)
+            "-=" => Some(BinaryOp.Sub)
+            "*=" => Some(BinaryOp.Mult)
+            "@=" => Some(BinaryOp.MatMult)
+            "/=" => Some(BinaryOp.Div)
+            "%=" => Some(BinaryOp.Mod)
+            "**=" => Some(BinaryOp.Pow)
+            "<<=" => Some(BinaryOp.LShift)
+            ">>=" => Some(BinaryOp.RShift)
+            "|=" => Some(BinaryOp.BitOr)
+            "^=" => Some(BinaryOp.BitXor)
+            "&=" => Some(BinaryOp.BitAnd)
+            "//=" => Some(BinaryOp.FloorDiv)
+            _ => None
+
+    fn parse_expression_statement(self: @&Parser) -> Result<NodeId, ParseError>
+        # `(x): int` annotates a parenthesized name, which is not `simple`.
+        let parenthesized: bool = self.expr.is_op("(")
+        let first_start: Pos = self.expr.peek().start
+        if self.expr.kind() == TokenKind.Name and self.expr.is_op_at(1, ":=")
+            let walrus: Pos = self.expr.peek_at(1).start
+            return Err(self.expr.fault_at(walrus, BARE_WALRUS))
+        let first: NodeId = self.expr.parse_testlist_star()?
+        if self.expr.is_op(":")
+            if not self.expr.is_simple_target(first)
+                return Err(self.expr.fault_at(first_start, "only a single target can be annotated"))
+            self.expr.advance()
+            let annotation: NodeId = self.expr.parse_expression()?
+            var value: Seq = self.expr.seq_empty()
+            if self.expr.is_op("=")
+                self.expr.advance()
+                value = self.expr.seq_one(self.expr.parse_testlist_star()?)
+            let target: NodeId = self.expr.as_target(first, ExprCtx.Store, first_start)?
+            return Ok(self.expr.add(Node.AnnAssign {
+                target: target,
+                annotation: annotation,
+                value: value,
+                simple: not parenthesized and self.expr.is_name_form(first)
+            }))
+        let aug: Option<BinaryOp> = self.aug_operator()
+        match aug
+            Some(op) =>
+                if not self.expr.is_simple_target(first)
+                    return Err(self.expr.fault(AUGMENTED_TARGET))
+                self.expr.advance()
+                let value: NodeId = self.expr.parse_testlist_star()?
+                let target: NodeId = self.expr.as_target(first, ExprCtx.Store, first_start)?
+                return Ok(self.expr.add(Node.AugAssign { target: target, op: op, value: value }))
+            None =>
+                pass
+        if self.expr.is_op("=")
+            var targets: Vec<NodeId> = vec_new<NodeId>()
+            targets.push(self.expr.as_target(first, ExprCtx.Store, first_start)?)
+            loop
+                self.expr.expect_op("=")?
+                let rhs_start: Pos = self.expr.peek().start
+                let rhs: NodeId = self.expr.parse_testlist_star()?
+                if self.expr.is_op("=")
+                    targets.push(self.expr.as_target(rhs, ExprCtx.Store, rhs_start)?)
+                    continue
+                return Ok(self.expr.add(Node.Assign {
+                    targets: self.expr.ast.seq(@targets), value: rhs
+                }))
+        Ok(self.expr.add(Node.ExprStmt(first)))

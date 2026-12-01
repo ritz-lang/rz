@@ -1,0 +1,338 @@
+# test/test_parse.ritz - the YM1 parser's contract.
+#
+# Unit tests pin the API and the failure positions; the golden corpus in
+# test/parse/ compares whole dumps with the pinned CPython 3.15.2.
+
+import ritzlib.fs { list_dir, path_join, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.expr { MAX_PARSE_DEPTH }
+import lib.parse { parse }
+import lib.token { Pos }
+
+import test.support.tokenize_canonical { data_lines }
+
+[[test_helper]]
+fn dump_of(source: StrView) -> String
+    let parsed = match parse(source)
+        Ok(p) => p
+        Err(e) =>
+            print("parse failed: {e.describe().as_view()}\n")
+            assert false, "the source parses"
+            return string_new()
+    match parsed.dump()
+        Ok(text) => text
+        Err(e) =>
+            print("dump failed: {e.describe().as_view()}\n")
+            assert false, "the tree dumps"
+            string_new()
+
+[[test_helper]]
+fn expect_dump(source: StrView, want: StrView)
+    let text: String = dump_of(source)
+    if not text.as_view().eq(want)
+        print("want: {want}\n")
+        print("got:  {text.as_view()}\n")
+        assert false, "the dump matches"
+
+[[test]]
+fn test_parse_assign_dumps_cpython_shape() -> i32
+    expect_dump("x = 1\n",
+        "Module(body=[Assign(targets=[Name(id='x', ctx=Store())], value=Constant(value=1))])")
+    0
+
+[[test]]
+fn test_parse_arithmetic_precedence() -> i32
+    expect_dump("x = 1 + 2 * 3\n",
+        "Module(body=[Assign(targets=[Name(id='x', ctx=Store())], value=BinOp(left=Constant(value=1), op=Add(), right=BinOp(left=Constant(value=2), op=Mult(), right=Constant(value=3))))])")
+    0
+
+[[test]]
+fn test_parse_call_and_keywords() -> i32
+    expect_dump("f(1, k=2)\n",
+        "Module(body=[Expr(value=Call(func=Name(id='f'), args=[Constant(value=1)], keywords=[keyword(arg='k', value=Constant(value=2))]))])")
+    0
+
+[[test]]
+fn test_parse_if_elif_else() -> i32
+    expect_dump("if a:\n    b\nelse:\n    c\n",
+        "Module(body=[If(test=Name(id='a'), body=[Expr(value=Name(id='b'))], orelse=[Expr(value=Name(id='c'))])])")
+    0
+
+[[test]]
+fn test_parse_tuples_lists_dicts() -> i32
+    expect_dump("x = (1, 2)\n",
+        "Module(body=[Assign(targets=[Name(id='x', ctx=Store())], value=Tuple(elts=[Constant(value=1), Constant(value=2)]))])")
+    expect_dump("x = [1, *a]\n",
+        "Module(body=[Assign(targets=[Name(id='x', ctx=Store())], value=List(elts=[Constant(value=1), Starred(value=Name(id='a'))]))])")
+    expect_dump("x = {**d}\n",
+        "Module(body=[Assign(targets=[Name(id='x', ctx=Store())], value=Dict(keys=[None], values=[Name(id='d')]))])")
+    0
+
+[[test]]
+fn test_parse_assignment_targets_get_store_context() -> i32
+    expect_dump("a, b = b, a\n",
+        "Module(body=[Assign(targets=[Tuple(elts=[Name(id='a', ctx=Store()), Name(id='b', ctx=Store())], ctx=Store())], value=Tuple(elts=[Name(id='b'), Name(id='a')]))])")
+    0
+
+[[test]]
+fn test_parse_fstring_builds_joined_str() -> i32
+    expect_dump("x = f'pre{a!s:>4}post'\n",
+        "Module(body=[Assign(targets=[Name(id='x', ctx=Store())], value=JoinedStr(values=[Constant(value='pre'), FormattedValue(value=Name(id='a'), conversion=115, format_spec=JoinedStr(values=[Constant(value='>4')])), Constant(value='post')]))])")
+    0
+
+[[test]]
+fn test_parse_yield_and_assert() -> i32
+    expect_dump("def f():\n    yield 1\n    assert x, 'bad'\n",
+        "Module(body=[FunctionDef(name='f', args=arguments(), body=[Expr(value=Yield(value=Constant(value=1))), Assert(test=Name(id='x'), msg=Constant(value='bad'))])])")
+    0
+
+[[test]]
+fn test_parse_annotated_assignment() -> i32
+    expect_dump("x: int = 1\n",
+        "Module(body=[AnnAssign(target=Name(id='x', ctx=Store()), annotation=Name(id='int'), value=Constant(value=1), simple=1)])")
+    0
+
+[[test]]
+fn test_recursion_cap_is_a_named_limit() -> i32
+    assert MAX_PARSE_DEPTH == 200, "the design cap"
+    0
+
+# ============================================================================
+# The golden corpus: test/parse/corpus/NAME.py against NAME.ast, written by
+# tools/gen_parse_goldens.py under the pinned CPython.
+# ============================================================================
+
+const CORPUS_DIR: StrView = "test/parse/corpus"
+
+# A minimum count, so a listing that finds nothing cannot pass.
+const CORPUS_FLOOR: i64 = 25
+
+const FIELD_SEPARATOR: u8 = '\t'
+
+# The part of a golden record the parser must match: an `A` dump whole, an
+# `E` record up to its message (its kind, line and column). Rythoz words its
+# messages itself; CPython's wording is kept in the golden for the reader.
+[[test_helper]]
+fn comparable(record: StrView) -> StrView
+    if record.len() == 0 or record.get(0) != 'E'
+        return record
+    var tabs: i64 = 0
+    for i in 0..record.len()
+        if record.get(i) == FIELD_SEPARATOR
+            tabs += 1
+            if tabs == 3
+                return record.take(i)
+    record
+
+const CONTEXT_BYTES: i64 = 60
+
+# The index of the first byte where `a` and `b` differ (the shorter length
+# when one is a prefix of the other).
+[[test_helper]]
+fn first_difference(a: StrView, b: StrView) -> i64
+    var i: i64 = 0
+    while i < a.len() and i < b.len() and a.get(i) == b.get(i)
+        i += 1
+    i
+
+# The bytes of `text` around `at`, so a mismatch in a long dump is readable.
+[[test_helper]]
+fn window(text: StrView, at: i64) -> StrView
+    var start: i64 = at - CONTEXT_BYTES
+    if start < 0
+        start = 0
+    var end: i64 = at + CONTEXT_BYTES
+    if end > text.len()
+        end = text.len()
+    if start > end
+        start = end
+    text.slice(start, end)
+
+# The record Rythoz produces for `source`, in the golden's form.
+[[test_helper]]
+fn record_of(source: StrView) -> String
+    var out: String = string_new()
+    match parse(source)
+        Ok(parsed) =>
+            match parsed.dump()
+                Ok(text) => format_into(@&out, "A\t{text.as_view()}")
+                Err(e) => format_into(@&out, "dump failed: {e.describe().as_view()}")
+        Err(e) =>
+            let at: Pos = e.position().unwrap_or(Pos { line: 0, col: 0 })
+            format_into(@&out, "E\t{at.line}\t{at.col}\t{e.describe().as_view()}")
+    out
+
+[[test_helper]]
+fn read_or_fail(path: StrView) -> String
+    match read_file(path)
+        Ok(text) => text
+        Err(_) =>
+            print("cannot read {path}\n")
+            assert false, "a corpus file is readable"
+            string_new()
+
+# Compare one corpus source with its golden; true when they match.
+[[test_helper]]
+fn corpus_file_matches(name: StrView) -> bool
+    let source: String = read_or_fail(path_join(CORPUS_DIR, name).as_view())
+    var golden_name: String = string_new()
+    format_into(@&golden_name, "{name.take(name.len() - 3)}.ast")
+    let golden: String = read_or_fail(path_join(CORPUS_DIR, golden_name.as_view()).as_view())
+    let data: String = data_lines(golden.as_view())
+    let want_line: StrView = data.as_view().trim_end()
+    let got: String = record_of(source.as_view())
+    if comparable(got.as_view()).eq(comparable(want_line))
+        return true
+    let want_cmp: StrView = comparable(want_line)
+    let got_cmp: StrView = comparable(got.as_view())
+    let at: i64 = first_difference(want_cmp, got_cmp)
+    print("parse corpus mismatch: {name} at byte {at}\n")
+    print("  want: ...{window(want_cmp, at)}\n  got:  ...{window(got_cmp, at)}\n")
+    if got.as_view().get(0) == 'E'
+        print("  error: {got.as_view()}\n")
+    false
+
+[[test]]
+fn test_corpus_matches_cpython_ast_dump() -> i32
+    var names: Vec<String> = vec_new<String>()
+    match list_dir(CORPUS_DIR)
+        Ok(found) => names = found
+        Err(_) =>
+            print("cannot list {CORPUS_DIR}\n")
+            assert false, "the corpus directory is readable"
+    var checked: i64 = 0
+    var failed: i64 = 0
+    for i in 0..names.len()
+        let name: StrView = names.get_ptr(i).as_view()
+        if name.ends_with(".py")
+            checked += 1
+            if not corpus_file_matches(name)
+                failed += 1
+    print("parse corpus: {checked - failed} of {checked} match\n")
+    assert checked >= CORPUS_FLOOR, "the corpus is not empty"
+    assert failed == 0, "every corpus file matches CPython"
+    0
+
+# ============================================================================
+# Hostile nesting: the cap is a SyntaxError, never a stack overflow
+# ============================================================================
+
+const HOSTILE_REPEAT: i64 = 100000
+
+# `prefix` repeated HOSTILE_REPEAT times, then `tail` and a newline.
+[[test_helper]]
+fn repeated(prefix: StrView, tail: StrView) -> String
+    var out: String = string_new()
+    out.push_str("x = ")
+    for _ in 0..HOSTILE_REPEAT
+        out.push_str(prefix)
+    out.push_str(tail)
+    out.push('\n')
+    out
+
+[[test_helper]]
+fn expect_depth_error(source: StrView)
+    match parse(source)
+        Ok(_) =>
+            assert false, "a hostile nest is refused"
+        Err(e) =>
+            assert e.describe().as_view().contains("nesting exceeds"), "the error names the cap"
+
+[[test]]
+fn test_unary_chain_hits_the_cap() -> i32
+    expect_depth_error(repeated("-", "1").as_view())
+    0
+
+[[test]]
+fn test_not_chain_hits_the_cap() -> i32
+    expect_depth_error(repeated("not ", "a").as_view())
+    0
+
+[[test]]
+fn test_power_chain_hits_the_cap() -> i32
+    expect_depth_error(repeated("a ** ", "b").as_view())
+    0
+
+[[test]]
+fn test_lambda_chain_hits_the_cap() -> i32
+    expect_depth_error(repeated("lambda: ", "0").as_view())
+    0
+
+[[test]]
+fn test_conditional_chain_hits_the_cap() -> i32
+    expect_depth_error(repeated("a if b else ", "c").as_view())
+    0
+
+[[test]]
+fn test_paren_nest_cpython_accepts_parses() -> i32
+    let opening: String = repeated_n("(", 199)
+    let closing: String = repeated_n(")", 199)
+    var src: String = string_new()
+    format_into(@&src, "x = {opening.as_view()}1{closing.as_view()}\n")
+    match parse(src.as_view())
+        Ok(_) => pass
+        Err(e) =>
+            print("{e.describe().as_view()}\n")
+            assert false, "199 nested parentheses parse, as in CPython"
+    0
+
+[[test]]
+fn test_operator_chain_hits_the_cap() -> i32
+    expect_depth_error(repeated("1 + ", "1").as_view())
+    0
+
+[[test]]
+fn test_attribute_chain_hits_the_cap() -> i32
+    let chain: String = repeated_n(".b", HOSTILE_REPEAT)
+    var src: String = string_new()
+    format_into(@&src, "x = a{chain.as_view()}\n")
+    expect_depth_error(src.as_view())
+    0
+
+[[test_helper]]
+fn repeated_n(text: StrView, count: i64) -> String
+    var out: String = string_new()
+    for _ in 0..count
+        out.push_str(text)
+    out
+
+# ============================================================================
+# Refusals: syntax beyond YM1 is a SyntaxError that says what it is, where
+# ============================================================================
+
+[[test_helper]]
+fn expect_refusal(source: StrView, line: i64, column: i64, says: StrView)
+    match parse(source)
+        Ok(_) =>
+            assert false, "the source is refused"
+        Err(e) =>
+            let text: String = e.describe()
+            let at: Pos = e.position().unwrap_or(Pos { line: 0, col: 0 })
+            if at.line != line or at.col != column or not text.as_view().contains(says)
+                print("want line {line}, column {column}, containing `{says}`\n")
+                print("got: {text.as_view()}\n")
+                assert false, "the refusal names the construct and its position"
+
+[[test]]
+fn test_match_statement_is_refused_by_name() -> i32
+    expect_refusal("match x:\n    case 1:\n        pass\n", 1, 0, "match statement")
+    0
+
+[[test]]
+fn test_type_alias_is_refused_by_name() -> i32
+    expect_refusal("type X = int\n", 1, 0, "type alias")
+    0
+
+[[test]]
+fn test_await_is_refused_by_name() -> i32
+    expect_refusal("async def f():\n    await g\n", 2, 4, "await")
+    0
+
+[[test]]
+fn test_named_unicode_escape_is_refused() -> i32
+    expect_refusal("x = '\\N{BULLET}'\n", 1, 4, "\\N{...}")
+    0
+

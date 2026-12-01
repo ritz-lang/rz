@@ -129,6 +129,13 @@ pub enum Literal
     Str(TextId)
     Bytes(TextId)
 
+# A replacement field's `!` conversion.
+pub enum Conversion
+    Plain                        # none
+    Str                          # !s
+    Repr                         # !r
+    Ascii                        # !a
+
 # One node of the tree. Field names follow CPython 3.15's `ast`. A list-typed
 # field is a `Seq` of child handles; an optional child or name is a run of
 # zero or one, so a node stays a plain copy type and a pass asks `seq_items`
@@ -144,6 +151,11 @@ pub enum Node
         target: NodeId
         op: BinaryOp
         value: NodeId
+    AnnAssign
+        target: NodeId
+        annotation: NodeId
+        value: Seq
+        simple: bool                 # a bare name target, not a parenthesised one
     If
         test: NodeId
         body: Seq
@@ -167,11 +179,13 @@ pub enum Node
         handlers: Seq
         orelse: Seq
         finalbody: Seq
+        is_star: bool                # `except*` handlers: CPython's TryStar
     FunctionDef
         name: TextId
         args: NodeId
         body: Seq
         decorators: Seq
+        returns: Seq                 # the `-> annotation`, when there is one
         is_async: bool
     ClassDef
         name: TextId
@@ -184,6 +198,13 @@ pub enum Node
     Raise
         exc: Seq
         cause: Seq
+    Yield
+        value: Seq
+    YieldFrom
+        value: NodeId
+    Assert
+        test: NodeId
+        msg: Seq
     Import
         names: Seq
     ImportFrom
@@ -200,6 +221,12 @@ pub enum Node
     Delete
         targets: Seq
     Constant(Literal)
+    JoinedStr
+        values: Seq
+    FormattedValue
+        value: NodeId
+        conversion: Conversion
+        format_spec: Seq
     Name
         id: TextId
         ctx: ExprCtx
@@ -293,6 +320,7 @@ pub enum Node
         value: Seq
     Arg
         name: TextId
+        annotation: Seq
     Keyword
         arg: TextSeq
         value: NodeId
@@ -467,8 +495,13 @@ impl Ast
     # MAX_NEST_DEPTH. The walk keeps its own stack, so a deep tree costs heap,
     # not the call stack.
     pub fn validate(self: @Ast, root: NodeId) -> Result<(), AstError>
+        self.validate_from(root, 1)
+
+    # `validate` for a subtree whose root sits at `depth` in a larger tree, so
+    # a part can be checked as it is built against the whole tree's limit.
+    pub fn validate_from(self: @Ast, root: NodeId, depth: i64) -> Result<(), AstError>
         var stack: Vec<Walk> = vec_new<Walk>()
-        stack.push(Walk { id: root, depth: 1 })
+        stack.push(Walk { id: root, depth: depth })
         while stack.len > 0
             let frame: Walk = stack.pop()
             if frame.depth > MAX_NEST_DEPTH
@@ -491,6 +524,10 @@ impl Ast
             AugAssign { target, op, value } =>
                 out.push(Walk { id: target, depth: depth })
                 out.push(Walk { id: value, depth: depth })
+            AnnAssign { target, annotation, value, simple } =>
+                out.push(Walk { id: target, depth: depth })
+                out.push(Walk { id: annotation, depth: depth })
+                self.walk_seq(value, out, depth)?
             If { test, body, orelse } =>
                 out.push(Walk { id: test, depth: depth })
                 self.walk_seq(body, out, depth)?
@@ -507,14 +544,15 @@ impl Ast
             With { items, body, is_async } =>
                 self.walk_seq(items, out, depth)?
                 self.walk_seq(body, out, depth)?
-            Try { body, handlers, orelse, finalbody } =>
+            Try { body, handlers, orelse, finalbody, is_star } =>
                 self.walk_seq(body, out, depth)?
                 self.walk_seq(handlers, out, depth)?
                 self.walk_seq(orelse, out, depth)?
                 self.walk_seq(finalbody, out, depth)?
-            FunctionDef { name, args, body, decorators, is_async } =>
+            FunctionDef { name, args, body, decorators, is_async, returns } =>
                 out.push(Walk { id: args, depth: depth })
                 self.walk_seq(decorators, out, depth)?
+                self.walk_seq(returns, out, depth)?
                 self.walk_seq(body, out, depth)?
             ClassDef { name, bases, keywords, body, decorators } =>
                 self.walk_seq(bases, out, depth)?
@@ -525,6 +563,11 @@ impl Ast
             Raise { exc, cause } =>
                 self.walk_seq(exc, out, depth)?
                 self.walk_seq(cause, out, depth)?
+            Yield { value } => self.walk_seq(value, out, depth)?
+            YieldFrom { value } => out.push(Walk { id: value, depth: depth })
+            Assert { test, msg } =>
+                out.push(Walk { id: test, depth: depth })
+                self.walk_seq(msg, out, depth)?
             Import { names } => self.walk_seq(names, out, depth)?
             ImportFrom { module, names, level } =>
                 let _ = self.text_items(module)
@@ -538,6 +581,10 @@ impl Ast
             Continue => pass
             Delete { targets } => self.walk_seq(targets, out, depth)?
             Constant(lit) => self.walk_literal(lit)?
+            JoinedStr { values } => self.walk_seq(values, out, depth)?
+            FormattedValue { value, conversion, format_spec } =>
+                out.push(Walk { id: value, depth: depth })
+                self.walk_seq(format_spec, out, depth)?
             Name { id, ctx } => pass
             Unary { op, operand } => out.push(Walk { id: operand, depth: depth })
             Binary { op, left, right } =>
@@ -605,7 +652,7 @@ impl Ast
                 self.walk_seq(kwarg, out, depth)?
                 self.walk_seq(defaults, out, depth)?
             Default { value } => self.walk_seq(value, out, depth)?
-            Arg { name } => pass
+            Arg { name, annotation } => self.walk_seq(annotation, out, depth)?
             Keyword { arg, value } =>
                 let _ = self.text_items(arg)
                 out.push(Walk { id: value, depth: depth })
