@@ -1,20 +1,27 @@
 # Harland entry for the Prism session.
 #
 # Maps the GOP frame (the kernel console stops drawing on it), paints the
-# splash, then the login, then feeds each line of standard input through
-# the session, running terminal lines as `/bin/rzsh -c`. init stays PID 1
-# and waits on this process; if it exits, the console takes the frame back.
+# splash, then the login, then reads standard input a byte at a time and
+# runs each entered line as `/bin/rzsh -c`. A line runs on its own
+# pseudo-terminal: the program's output is drawn into the session as a
+# terminal draws it, and keys typed while it runs go to it, so an
+# interactive full-screen program (buddhafinger) works. A command that maps
+# the display itself (a client) owns the frame until the session next has
+# input. init stays PID 1 and waits on this process; if it exits, the
+# console takes the frame back.
 
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
-import ritzlib.fd { Fd, Pipe, fd_stdin, pipe }
+import ritzlib.fd { Fd, fd_stdin }
 import ritzlib.instant { Instant }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
+import ritzlib.term { Pty, Winsize, pty_open, set_winsize }
 import ritzlib.termsession { TermSession, term_enter_raw }
+import ritzlib.timedread { wait_readable }
 import ritzlib.time { sleep_ms }
 
 import backend.gop { Gop }
@@ -30,54 +37,22 @@ const RZSH: StrView = "/bin/rzsh"
 # A frame slower than this is logged: a full repaint is the session's largest
 # step, and a measured line shows a slow framebuffer on the serial transcript.
 const SLOW_FRAME_MS: i64 = 50
+# How long a running program's terminal is polled for output before the
+# keys typed into it are looked at again.
+const PUMP_MS: i32 = 20
 
-# Why a terminal line produced no rzsh output.
+# Why a terminal line could not run.
 enum ShellError
-    Pipe(Errno)
-    Spawn(Errno)
-    Read(Errno)
+    Terminal(Errno)     # no pseudo-terminal for it
+    Spawn(Errno)        # rzsh could not start it
 
 impl ShellError
     fn describe(self: ShellError) -> String
         var out: String = string_new()
         match self
-            Pipe(e) => format_into(@&out, "rzsh: no pipe: {e.message()}\n")
+            Terminal(e) => format_into(@&out, "rzsh: no terminal: {e.message()}\n")
             Spawn(e) => format_into(@&out, "rzsh: could not start: {e.message()}\n")
-            Read(e) => format_into(@&out, "rzsh: lost its output: {e.message()}\n")
         out
-
-# `/bin/rzsh -c line`, what it wrote to stdout and stderr, and whether it
-# took the frame: a command that maps the display (a client) owns it until
-# the session next has input.
-struct Ran
-    output: String
-    drew: bool
-
-fn run_rzsh(line: StrView) -> Result<Ran, ShellError>
-    let argv: [3]StrView = ["rzsh", "-c", line]
-    var out: Pipe = match pipe()
-        Ok(p) => p
-        Err(e) => return Err(ShellError.Pipe(e))
-    defer out.read.close()
-    var cmd: Command = command(RZSH, @argv)
-    cmd.stdout_to(@out.write)
-    cmd.stderr_to(@out.write)
-    # Before the spawn: a client that maps the frame during the line rises it.
-    let epoch: u64 = fb_epoch()
-    let spawned: Result<Child, Errno> = cmd.spawn()
-    # Our copy of the write end closes before the read, or it never sees EOF.
-    let _closed: Result<(), Errno> = out.write.close()
-    var child: Child = match spawned
-        Ok(c) => c
-        Err(e) => return Err(ShellError.Spawn(e))
-    var text: String = string_new()
-    let got: Result<i64, Errno> = out.read.read_to_end(@&text)
-    # rzsh's own failures are in its output; its exit status adds nothing.
-    let _status: Result<i32, Errno> = child.wait()
-    let drew: bool = fb_epoch() != epoch
-    match got
-        Ok(_) => Ok(Ran { output: text, drew: drew })
-        Err(e) => Err(ShellError.Read(e))
 
 # Paint the session and log the frame when it took long enough to notice.
 fn paint(s: @&Session, gop: @&Gop)
@@ -87,16 +62,113 @@ fn paint(s: @&Session, gop: @&Gop)
     if took >= SLOW_FRAME_MS
         print("prism: frame {took}ms\n")
 
-# Enter: run what the session hands back as a shell line, and show what it
-# printed. True when the command took the frame for itself. The login
-# answers None; a keystroke elsewhere never gets here.
-fn apply_enter(s: @&Session) -> bool
+# `/bin/rzsh -c line` on a pseudo-terminal, its output drawn into the
+# session and the keys typed while it runs handed to it, until it exits.
+# True when the command took the frame for itself: a client that mapped the
+# display owns it until the session next has input.
+fn run_command(s: @&Session, gop: @&Gop, line: StrView) -> Result<bool, ShellError>
+    var pty: Pty = match pty_open()
+        Ok(p) => p
+        Err(e) => return Err(ShellError.Terminal(e))
+    # The program lays itself out on this grid, whether it asks the terminal
+    # for its size or reads the window size.
+    let rows: u16 = s.rows() as u16
+    let cols: u16 = s.cols() as u16
+    let size: Winsize = Winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 }
+    let _sized: Result<(), Errno> = set_winsize(pty.master_fd().raw(), @size)
+    let argv: [3]StrView = ["rzsh", "-c", line]
+    var cmd: Command = command(RZSH, @argv)
+    cmd.stdin_from(pty.slave_fd())
+    cmd.stdout_to(pty.slave_fd())
+    cmd.stderr_to(pty.slave_fd())
+    # Before the spawn: a client that maps the frame during the line rises it.
+    let epoch: u64 = fb_epoch()
+    var child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(e) =>
+            let _closed: Result<(), Errno> = pty.close()
+            return Err(ShellError.Spawn(e))
+    # The child has the slave on 0-2 now; keeping Prism's copy open would
+    # hide the master's end of input when the child exits.
+    let _closed_slave: Result<(), Errno> = pty.close_slave()
+    let pumped: Result<(), ShellError> = pump(s, @&pty, gop, epoch)
+    # The program is gone; reap it and release the terminal either way.
+    let _status: Result<i32, Errno> = child.wait()
+    let _closed: Result<(), Errno> = pty.close()
+    pumped?
+    let drew: bool = fb_epoch() != epoch
+    s.show_prompt()
+    Ok(drew)
+
+# What one look at a running program's terminal found.
+enum Output
+    Bytes(i64)      # this many bytes are ready to draw from the buffer
+    Idle            # nothing yet
+    Ended           # the program closed the terminal
+
+# The program's output this turn, waiting at most PUMP_MS for it.
+fn read_output(master: @Fd, chunk: Span<u8>) -> Output
+    match wait_readable(master.raw(), PUMP_MS)
+        Ok(ready) =>
+            if not ready
+                return Output.Idle
+            match master.read(chunk)
+                Ok(n) => if n <= 0 then Output.Ended else Output.Bytes(n)
+                Err(_) => Output.Ended     # the slave closed: EIO
+        Err(_) => Output.Ended
+
+# Hand what the console has typed to the program's terminal. False once the
+# console's input has ended, so there is nothing more to forward.
+fn forward_input(input: @Fd, master: @Fd, chunk: Span<u8>) -> bool
+    match wait_readable(input.raw(), 0)
+        Ok(ready) =>
+            if not ready
+                return true
+            match input.read(chunk)
+                Ok(n) => if n <= 0 then false else master_accept(master, chunk.slice(0, n))
+                Err(_) => false
+        Err(_) => false
+
+# Whether `bytes` went to the program's terminal (false: it is gone).
+fn master_accept(master: @Fd, bytes: Span<u8>) -> bool
+    match master.write_all(bytes)
+        Ok(_) => true
+        Err(_) => false
+
+# Move a running program's output from its terminal into the session and
+# the keys typed into it, painting each change, until it closes the
+# terminal. Its query replies (the size report it may ask for) go back.
+# Once a client maps the frame (`epoch` rises) its pixels stay: the
+# session keeps the output but paints nothing over it.
+fn pump(s: @&Session, pty: @&Pty, gop: @&Gop, epoch: u64) -> Result<(), ShellError>
+    let input: Fd = fd_stdin()
+    let master: @Fd = pty.master_fd()
+    var buf: [READ_CHUNK]u8
+    let chunk: Span<u8> = @buf
+    var input_open: bool = true
+    loop
+        if input_open
+            input_open = forward_input(@input, master, chunk)
+        match read_output(master, chunk)
+            Output.Bytes(n) => s.show_stream(StrView { ptr: chunk.ptr, len: n })
+            Output.Idle => pass
+            Output.Ended => return Ok(())
+        let reply: String = s.take_reply()
+        if not reply.is_empty()
+            match master.write_str(reply.as_view())
+                Ok(_) => pass
+                Err(_) => pass
+        if fb_epoch() == epoch
+            session_paint(s, gop)
+
+# Enter: run what the session hands back as a shell line. True when the
+# command took the frame for itself. The login answers None; a keystroke
+# elsewhere never gets here.
+fn apply_enter(s: @&Session, gop: @&Gop) -> bool
     match s.enter()
         Some(entered) =>
-            match run_rzsh(entered.as_view())
-                Ok(ran) =>
-                    s.show_output(ran.output.as_view())
-                    ran.drew
+            match run_command(s, gop, entered.as_view())
+                Ok(drew) => drew
                 Err(e) =>
                     s.show_output(e.describe().as_view())
                     false
@@ -105,7 +177,7 @@ fn apply_enter(s: @&Session) -> bool
 # Enter, run the line, and paint the session. A command that took the frame
 # keeps it until the session has input again.
 fn run_line(s: @&Session, gop: @&Gop)
-    if apply_enter(s)
+    if apply_enter(s, gop)
         s.invalidate()
     else
         paint(s, gop)
