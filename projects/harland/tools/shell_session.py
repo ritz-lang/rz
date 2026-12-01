@@ -598,6 +598,14 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
     entries = _entries(_listing(_lines(out[: -len(PROMPT)]))) if out is not None else set()
     fails += _ok(entries == {"addr", "mac", "rx_packets", "tx_packets", "rx_bytes", "tx_bytes", "drops"},
                  "`ls -1 /sys/net/eth0` lists the interface's files", out)
+    # The parent lists the service's prefix (AGAST #5439): /sys/net is a
+    # child of /sys that opens, so a listing of /sys must name it, and only
+    # children that open. The listing and the lookup read one mount registry.
+    con.type_line("ls -1 /sys")
+    out = con.expect(PROMPT, timeout)
+    entries = _entries(_listing(_lines(out[: -len(PROMPT)]))) if out is not None else set()
+    fails += _ok(entries == {"klog", "proc", "cpu", "mem", "pci", "irq", "net"},
+                 "`ls -1 /sys` lists every child, net included", out)
 
     con.type_line(f"udp-send 10.0.2.2 {host.listen_port} hello ; echo $?")
     out = con.expect(PROMPT, timeout)
