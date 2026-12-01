@@ -1,0 +1,455 @@
+# cmd_gc: `deckard gc` packs the loose objects reachable from the refs.
+#
+# Reachability starts at the ref tips (HEAD, refs/heads, refs/tags and
+# packed-refs) and walks the loose store through commits, trees and tags.
+# Only reachable loose objects are packed; a loose object nothing reaches is
+# reported and left alone, never deleted. The pack and index are written to
+# temporary files, fsynced, and renamed in this order:
+#
+#   1. pack.tmp  -> pack    (a complete pack with no index is ignored)
+#   2. idx.tmp   -> idx     (readers now find a complete pack beside it)
+#
+# So a reader that finds the index always finds the pack, and until the index
+# appears the loose objects it replaces are still there. Loose files are
+# removed only after both renames, so an interrupted gc leaves every object
+# reachable through at least one store.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, O_CREAT, O_TRUNC, O_WRONLY, fd_open }
+import ritzlib.fs { is_dir, list_dir, path_join, read_file, rename, unlink }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+
+import lib.object.commit { parse_commit }
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { Object, ObjectKind }
+import lib.object.tag { parse_tag }
+import lib.object.tree { parse_tree }
+import lib.odb.loose { LooseStore }
+import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
+import lib.pack.writer { PackObject, WriteError, write_pack }
+import lib.repo { RepoError, discover_git_dir_here }
+
+const GC_OBJECTS_DIR: StrView = "objects"
+const GC_PACK_DIR: StrView = "pack"
+const GC_PACK_SUFFIX: StrView = ".pack"
+const GC_IDX_SUFFIX: StrView = ".idx"
+const GC_TEMP_SUFFIX: StrView = ".tmp"
+
+const GC_HEAD_FILE: StrView = "HEAD"
+const GC_REFS_HEADS: StrView = "refs/heads"
+const GC_REFS_TAGS: StrView = "refs/tags"
+const GC_PACKED_REFS: StrView = "packed-refs"
+const GC_REF_PREFIX: StrView = "ref: "
+const GC_MAX_SYMREF_DEPTH: i64 = 5
+
+const GC_HEX_FANOUT: i64 = 2
+const GC_DIR_MODE: i32 = 493        # 0755
+const GC_FILE_MODE: i32 = 420       # 0644
+
+const GC_LF: u8 = 10
+const GC_SPACE: u8 = 32
+const GC_HASH_MARK: u8 = 35
+const GC_PEEL_MARK: u8 = 94
+
+# Why `gc` could not finish.
+pub enum GcError
+    Repo(RepoError)             # no repository, or an unreadable one
+    Odb(OdbError)               # a loose object could not be read
+    Io(Errno)                   # listing, writing or renaming failed
+    Write(WriteError)           # the pack writer refused the objects
+    BadPack                     # the writer produced a pack with no checksum
+
+impl GcError
+    # One sentence naming what was wrong, for a command's fatal message.
+    pub fn describe(self: GcError) -> String
+        var out: String = string_new()
+        match self
+            Repo(e) =>
+                let inner: String = e.describe()
+                let text: StrView = inner.as_view()
+                format_into(@&out, "{text}")
+            Odb(e) =>
+                let inner: String = e.describe()
+                let text: StrView = inner.as_view()
+                format_into(@&out, "{text}")
+            Io(e) =>
+                let text: StrView = e.message()
+                format_into(@&out, "{text}")
+            Write(e) =>
+                let inner: String = e.describe()
+                let text: StrView = inner.as_view()
+                format_into(@&out, "{text}")
+            BadPack =>
+                format_into(@&out, "the pack has no checksum")
+        out
+
+# What one `gc` run found and did.
+pub struct GcReport
+    loose_objects: i64
+    packed_objects: i64
+    unreachable: Vec<ObjectId>
+
+impl GcReport
+    # An empty report.
+    fn new() -> GcReport
+        GcReport {
+            loose_objects: 0,
+            packed_objects: 0,
+            unreachable: vec_new<ObjectId>(),
+        }
+
+    # How many loose objects were in the store when gc started.
+    pub fn loose_objects(self: @GcReport) -> i64
+        self.loose_objects
+
+    # How many objects went into the new pack.
+    pub fn packed_objects(self: @GcReport) -> i64
+        self.packed_objects
+
+    # The loose objects nothing reachable refers to; they stay where they are.
+    pub fn unreachable(self: @GcReport) -> [ObjectId]
+        span_from_vec<ObjectId>(@self.unreachable)
+
+# True when `text` is all hex digits (the empty string counts).
+fn gc_is_hex(text: StrView) -> bool
+    for i in 0..text.len
+        let c: u8 = text.get(i)
+        let digit: bool = c >= 48 and c <= 57
+        let lower: bool = c >= 97 and c <= 102
+        let upper: bool = c >= 65 and c <= 70
+        if not digit and not lower and not upper
+            return false
+    true
+
+# Every loose object ID under `git_dir`, in the order the directory lists it.
+# Names that are not `xx/yyyy…` (pack, info, stray temporaries) are skipped.
+fn gc_enumerate_loose(git_dir: StrView, kind: HashKind) -> Result<Vec<ObjectId>, GcError>
+    let objects: String = path_join(git_dir, GC_OBJECTS_DIR)
+    let fanouts: Vec<String> = match list_dir(objects.as_view())
+        Ok(value) => value
+        Err(e) => return Err(GcError.Io(e))
+
+    var ids: Vec<ObjectId> = vec_new<ObjectId>()
+    let tail_len: i64 = kind.hex_len() - GC_HEX_FANOUT
+    for i in 0..fanouts.len
+        let fanout: StrView = fanouts[i].as_view()
+        if fanout.len != GC_HEX_FANOUT or not gc_is_hex(fanout)
+            continue
+        let dir: String = path_join(objects.as_view(), fanout)
+        let files: Vec<String> = match list_dir(dir.as_view())
+            Ok(value) => value
+            Err(_) => continue        # a directory removed under us is skipped
+        for j in 0..files.len
+            let name: StrView = files[j].as_view()
+            if name.len != tail_len or not gc_is_hex(name)
+                continue
+            var hex: String = string_with_cap(kind.hex_len())
+            hex.push_str(fanout)
+            hex.push_str(name)
+            match ObjectId.parse(hex.as_view())
+                Ok(id) => ids.push(id)
+                Err(_) => pass
+    Ok(ids)
+
+# True when `ids` already holds `id`.
+fn gc_contains_id(ids: @Vec<ObjectId>, id: ObjectId) -> bool
+    for i in 0..ids.len
+        if ids.get(i).same(id)
+            return true
+    false
+
+# Push `id` onto the frontier when the loose store holds it.
+fn gc_push_present(store: @LooseStore, stack: @&Vec<ObjectId>, id: ObjectId)
+    match store.contains(id)
+        Ok(present) =>
+            if present
+                stack.push(id)
+        Err(_) => pass
+
+# Queue every object a tree names.
+fn gc_push_tree_children(
+    store: @LooseStore,
+    stack: @&Vec<ObjectId>,
+    body: [u8],
+    kind: HashKind
+)
+    match parse_tree(body, kind)
+        Ok(tree) =>
+            for i in 0..tree.count()
+                match tree.get(i)
+                    Some(entry) => gc_push_present(store, stack, entry.id())
+                    None => pass
+        Err(_) => pass
+
+# Queue a commit's tree and parents.
+fn gc_push_commit_children(
+    store: @LooseStore,
+    stack: @&Vec<ObjectId>,
+    body: [u8],
+    kind: HashKind
+)
+    match parse_commit(body, kind)
+        Ok(commit) =>
+            gc_push_present(store, stack, commit.tree())
+            let parents: @Vec<ObjectId> = commit.parents()
+            for i in 0..parents.len
+                gc_push_present(store, stack, parents.get(i))
+        Err(_) => pass
+
+# Queue the object an annotated tag names.
+fn gc_push_tag_target(
+    store: @LooseStore,
+    stack: @&Vec<ObjectId>,
+    body: [u8],
+    kind: HashKind
+)
+    match parse_tag(body, kind)
+        Ok(tag) => gc_push_present(store, stack, tag.object())
+        Err(_) => pass
+
+# The loose objects reachable from `tips`. A tip or reference the loose store
+# cannot read is not followed, and a packed object is opaque here, so objects
+# reachable only through one stay loose and unreported. Both choices keep gc
+# conservative: it never removes what it could not pack.
+fn gc_walk_loose(store: @LooseStore, kind: HashKind, tips: Span<ObjectId>) -> Vec<ObjectId>
+    var visited: Vec<ObjectId> = vec_new<ObjectId>()
+    var stack: Vec<ObjectId> = vec_new<ObjectId>()
+    for i in 0..tips.len
+        gc_push_present(store, @&stack, tips[i])
+
+    var buf: ObjectBuf = ObjectBuf.new()
+    while stack.len > 0
+        let id: ObjectId = stack.pop()
+        if gc_contains_id(@visited, id)
+            continue
+        visited.push(id)
+        let obj: Object = match store.read(id, @&buf)
+            Ok(value) => value
+            Err(_) => continue
+        match obj.kind()
+            ObjectKind.Blob => pass
+            ObjectKind.Tree => gc_push_tree_children(store, @&stack, obj.body(), kind)
+            ObjectKind.Commit => gc_push_commit_children(store, @&stack, obj.body(), kind)
+            ObjectKind.Tag => gc_push_tag_target(store, @&stack, obj.body(), kind)
+    visited
+
+# Copy `body` into a vector the caller owns, for a PackObject.
+fn gc_owned(body: [u8]) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    out.push_span(body)
+    out
+
+# The file name git gives a pack: `pack-<hex>` where the hex is the pack's
+# trailing checksum, which is the hash of every byte before it.
+pub fn pack_file_name(kind: HashKind, pack: [u8]) -> Result<String, GcError>
+    let raw_len: i64 = kind.raw_len()
+    if pack.len < raw_len
+        return Err(GcError.BadPack)
+    let raw: [u8] = pack.slice(pack.len - raw_len, pack.len)
+    match ObjectId.from_raw(kind, raw)
+        Ok(id) =>
+            var name: String = string_from("pack-")
+            let hex: String = id.to_hex()
+            name.push_str(hex.as_view())
+            Ok(name)
+        Err(_) => Err(GcError.BadPack)
+
+# Write `bytes` to `path`, fsync it, and return Ok; the caller renames it.
+fn gc_write_synced(path: StrView, bytes: [u8]) -> Result<(), GcError>
+    var file: Fd = match fd_open(path, O_WRONLY | O_CREAT | O_TRUNC, GC_FILE_MODE)
+        Ok(value) => value
+        Err(e) => return Err(GcError.Io(e))
+    defer file.close()
+    match file.write_all(bytes)
+        Ok(_) => pass
+        Err(e) => return Err(GcError.Io(e))
+    match file.fsync()
+        Ok(_) => pass
+        Err(e) => return Err(GcError.Io(e))
+    Ok(())
+
+# Delete a temporary file, ignoring a failure (it may already be renamed away).
+fn gc_remove_temp(path: StrView)
+    match unlink(path)
+        Ok(_) => pass
+        Err(_) => pass
+
+# Which half of a pack pair a path names.
+enum PackHalf
+    Pack
+    Index
+
+# The full path of one half of a pack pair: `<pack_dir>/<name><suffix>`.
+fn gc_pack_path(pack_dir: StrView, name: StrView, half: PackHalf) -> String
+    var path: String = path_join(pack_dir, name)
+    match half
+        Pack => path.push_str(GC_PACK_SUFFIX)
+        Index => path.push_str(GC_IDX_SUFFIX)
+    path
+
+# Write `final` through a fsynced temporary and rename it into place.
+fn gc_install_file(final: StrView, bytes: [u8]) -> Result<(), GcError>
+    var tmp: String = string_from(final)
+    tmp.push_str(GC_TEMP_SUFFIX)
+    defer gc_remove_temp(tmp.as_view())
+    gc_write_synced(tmp.as_view(), bytes)?
+    match rename(tmp.as_view(), final)
+        Ok(_) => Ok(())
+        Err(e) => Err(GcError.Io(e))
+
+# Publish the pack before its index: a pack without an index is ignored, and
+# the loose copies are still present until both are in place.
+pub fn install_pack(pack_dir: StrView, name: StrView, bytes: [u8]) -> Result<(), GcError>
+    let final: String = gc_pack_path(pack_dir, name, PackHalf.Pack)
+    gc_install_file(final.as_view(), bytes)
+
+# Publish the index after the pack it describes.
+pub fn install_index(pack_dir: StrView, name: StrView, bytes: [u8]) -> Result<(), GcError>
+    let final: String = gc_pack_path(pack_dir, name, PackHalf.Index)
+    gc_install_file(final.as_view(), bytes)
+
+# Pack the loose objects reachable from `tips`, install the pack and its index,
+# then remove the loose copies the pack now holds. Unreachable loose objects
+# are reported and kept.
+pub fn gc_repository(
+    git_dir: StrView,
+    kind: HashKind,
+    tips: Span<ObjectId>
+) -> Result<GcReport, GcError>
+    let store: LooseStore = match LooseStore.open(git_dir, kind)
+        Ok(value) => value
+        Err(e) => return Err(GcError.Odb(e))
+
+    let loose: Vec<ObjectId> = gc_enumerate_loose(git_dir, kind)?
+    let visited: Vec<ObjectId> = gc_walk_loose(@store, kind, tips)
+
+    var report: GcReport = GcReport.new()
+    report.loose_objects = loose.len
+    for i in 0..loose.len
+        if not gc_contains_id(@visited, loose.get(i))
+            report.unreachable.push(loose.get(i))
+    if visited.len == 0
+        return Ok(report)
+
+    var objects: Vec<PackObject> = vec_new<PackObject>()
+    var packed: Vec<ObjectId> = vec_new<ObjectId>()
+    var buf: ObjectBuf = ObjectBuf.new()
+    for i in 0..visited.len
+        let id: ObjectId = visited.get(i)
+        let obj: Object = match store.read(id, @&buf)
+            Ok(value) => value
+            Err(_) => continue
+        objects.push(PackObject.new(id, obj.kind(), gc_owned(obj.body())))
+        packed.push(id)
+    report.packed_objects = packed.len
+    if objects.len == 0
+        return Ok(report)
+
+    let written = match write_pack(@&objects, kind)
+        Ok(value) => value
+        Err(e) => return Err(GcError.Write(e))
+    let name: String = pack_file_name(kind, written.pack())?
+    let objects_dir: String = path_join(git_dir, GC_OBJECTS_DIR)
+    let pack_dir: String = path_join(objects_dir.as_view(), GC_PACK_DIR)
+
+    install_pack(pack_dir.as_view(), name.as_view(), written.pack())?
+    install_index(pack_dir.as_view(), name.as_view(), written.index())?
+
+    for i in 0..packed.len
+        let path: String = store.path_for(packed.get(i))
+        match unlink(path.as_view())
+            Ok(_) => pass
+            Err(e) =>
+                match e
+                    Errno.NoEnt => pass
+                    _ => return Err(GcError.Io(e))
+    Ok(report)
+
+# The object a ref file names, following a `ref: ` symref up to the depth cap.
+fn gc_ref_file_tip(git_dir: StrView, path: StrView, depth: i64) -> Option<ObjectId>
+    if depth > GC_MAX_SYMREF_DEPTH
+        return None
+    let text: String = match read_file(path)
+        Ok(value) => value
+        Err(_) => return None
+    let line: StrView = text.as_view().trim()
+    if line.starts_with(GC_REF_PREFIX)
+        let name: StrView = line.skip(GC_REF_PREFIX.len).trim()
+        return gc_resolve_ref_name(git_dir, name, depth + 1)
+    match ObjectId.parse(line)
+        Ok(id) => Some(id)
+        Err(_) => None
+
+# The object the ref `name` (relative to `git_dir`) resolves to.
+fn gc_resolve_ref_name(git_dir: StrView, name: StrView, depth: i64) -> Option<ObjectId>
+    if depth > GC_MAX_SYMREF_DEPTH
+        return None
+    let path: String = path_join(git_dir, name)
+    gc_ref_file_tip(git_dir, path.as_view(), depth)
+
+# Add every ref file under `dir`, descending into branch/tag subdirectories.
+fn gc_collect_ref_dir(git_dir: StrView, dir: StrView, ids: @&Vec<ObjectId>)
+    let names: Vec<String> = match list_dir(dir)
+        Ok(value) => value
+        Err(_) => return
+    for i in 0..names.len
+        let name: StrView = names[i].as_view()
+        let full: String = path_join(dir, name)
+        if is_dir(full.as_view())
+            gc_collect_ref_dir(git_dir, full.as_view(), ids)
+        else
+            match gc_ref_file_tip(git_dir, full.as_view(), 0)
+                Some(id) => ids.push(id)
+                None => pass
+
+# Add the refs `packed-refs` records; a peeled line names an object the tag
+# already reaches, so it is skipped.
+fn gc_collect_packed_refs(git_dir: StrView, ids: @&Vec<ObjectId>)
+    let path: String = path_join(git_dir, GC_PACKED_REFS)
+    let text: String = match read_file(path.as_view())
+        Ok(value) => value
+        Err(_) => return
+    var rest: StrView = text.as_view()
+    while rest.len > 0
+        let at: i64 = rest.find_byte(GC_LF)
+        let line: StrView = if at < rest.len then rest.take(at) else rest
+        rest = if at < rest.len then rest.skip(at + 1) else ""
+        let trimmed: StrView = line.trim()
+        if trimmed.len == 0
+            continue
+        if trimmed.get(0) == GC_HASH_MARK or trimmed.get(0) == GC_PEEL_MARK
+            continue
+        let space: i64 = trimmed.find_byte(GC_SPACE)
+        let token: StrView = if space < trimmed.len then trimmed.take(space) else trimmed
+        match ObjectId.parse(token)
+            Ok(id) => ids.push(id)
+            Err(_) => pass
+
+# Every object a ref in the repository names: HEAD, loose refs under
+# `refs/heads` and `refs/tags`, and `packed-refs`.
+pub fn collect_ref_tips(git_dir: StrView) -> Result<Vec<ObjectId>, GcError>
+    var ids: Vec<ObjectId> = vec_new<ObjectId>()
+    let head_path: String = path_join(git_dir, GC_HEAD_FILE)
+    match gc_ref_file_tip(git_dir, head_path.as_view(), 0)
+        Some(id) => ids.push(id)
+        None => pass
+    let heads: String = path_join(git_dir, GC_REFS_HEADS)
+    gc_collect_ref_dir(git_dir, heads.as_view(), @&ids)
+    let tags: String = path_join(git_dir, GC_REFS_TAGS)
+    gc_collect_ref_dir(git_dir, tags.as_view(), @&ids)
+    gc_collect_packed_refs(git_dir, @&ids)
+    Ok(ids)
+
+# `deckard gc` in the current repository. The format version is 0, whose hash
+# is SHA-1; a SHA-256 repository is a later card.
+pub fn run_gc() -> Result<GcReport, GcError>
+    let git_dir: String = match discover_git_dir_here()
+        Ok(value) => value
+        Err(e) => return Err(GcError.Repo(e))
+    let tips: Vec<ObjectId> = collect_ref_tips(git_dir.as_view())?
+    gc_repository(git_dir.as_view(), HashKind.Sha1, span_from_vec<ObjectId>(@tips))

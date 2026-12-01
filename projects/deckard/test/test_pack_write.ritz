@@ -1,0 +1,301 @@
+# test/test_pack_write.ritz - the pack and idx writers (lib/pack/writer,
+# lib/pack/idx_write).
+#
+# A pack we write is opened by our own reader, which hashes every body against
+# the id the index names; the idx bytes are checked against the v2 layout git
+# documents (magic, fanout, sorted ids, CRCs, offsets, both checksums), and
+# the 64-bit offset table is exercised with offsets no file here is that big.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.process { ProcessResult }
+import ritzlib.result { Result }
+import ritzlib.sort { sort_by }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, exec_capture, sandbox_path }
+import ritzlib.fs { unlink, write_file_bytes }
+
+import cryptosec.sha1 { sha1_plain }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { Object, ObjectKind, decode_object, hash_object }
+import lib.odb.store { ObjectBuf }
+import lib.pack.idx_write { IdxEntry, build_index, compare_ids }
+import lib.pack.reader { PackEntry, PackFile }
+import lib.pack.writer { PackObject, WrittenPack, write_pack }
+
+const TEST_SHA1_LEN: i64 = 20
+const IDX_FANOUT_BYTES: i64 = 1024
+const IDX_HEADER_BYTES: i64 = 8
+const TEST_LARGE_OFFSET_FLAG: u32 = 0x80000000
+
+# A body that repeats, so the delta encoder finds copies.
+const BODY_A: StrView = "line one\nline two\nline three\nline four\nline five\nline six\n"
+const BODY_B: StrView = "line one\nline two\nline three\nline four\nline five\nline six changed\n"
+
+fn u32_be(bytes: [u8], at: i64) -> u32
+    ((bytes[at] as u32) << 24) | ((bytes[at + 1] as u32) << 16) | ((bytes[at + 2] as u32) << 8) | (bytes[at + 3] as u32)
+
+[[test_helper]]
+fn blob_object(body: StrView) -> PackObject
+    let id: ObjectId = match hash_object(HashKind.Sha1, ObjectKind.Blob, body.as_bytes())
+        Ok(value) => value
+        Err(_) =>
+            assert false, "SHA-1 does not collide"
+            return PackObject.new(ObjectId.Sha1([0; 20]), ObjectKind.Blob, vec_new<u8>())
+    var owned: Vec<u8> = vec_new<u8>()
+    owned.push_view(body)
+    PackObject.new(id, ObjectKind.Blob, owned)
+
+# Sort the written rows as the reader's index table expects.
+struct RowOrder
+
+fn compare_rows(_ctx: @RowOrder, a: @PackEntry, b: @PackEntry) -> Ordering
+    compare_ids(a.id(), b.id())
+
+[[test_helper]]
+fn read_sorted(rows: [IdxEntry]) -> Vec<PackEntry>
+    var entries: Vec<PackEntry> = vec_new<PackEntry>()
+    for i in 0..rows.len
+        entries.push(PackEntry.new(rows.get(i).id(), rows.get(i).offset()))
+    var context: RowOrder = RowOrder {}
+    sort_by<PackEntry, RowOrder>(@&entries, @&context, compare_rows)
+    entries
+
+[[test]]
+fn test_write_pack_reader_reads_own_pack_back() -> i32
+    var objects: Vec<PackObject> = vec_new<PackObject>()
+    objects.push(blob_object(BODY_A))
+    objects.push(blob_object(BODY_B))
+    objects.push(blob_object("a third, unrelated body\n"))
+    let written: WrittenPack = match write_pack(@&objects, HashKind.Sha1)
+        Ok(value) => value
+        Err(e) =>
+            let why: String = e.describe()
+            let text: StrView = why.as_view()
+            assert false, "write_pack succeeds"
+            return 1
+
+    let pack_bytes: [u8] = written.pack()
+    assert pack_bytes[0] == 'P', "the PACK magic"
+    assert pack_bytes[1] == 'A', "the PACK magic"
+    assert pack_bytes[2] == 'C', "the PACK magic"
+    assert pack_bytes[3] == 'K', "the PACK magic"
+    assert u32_be(pack_bytes, 4) == 2, "pack version 2"
+    assert u32_be(pack_bytes, 8) == 3, "three objects"
+
+    let path: String = sandbox_path("pack", "written")
+    assert write_file_bytes(path.as_view(), pack_bytes).is_ok(), "the pack is writable"
+    let rows: [IdxEntry] = written.entries()
+    let entries: Vec<PackEntry> = read_sorted(rows)
+    var pack: PackFile = match PackFile.open(path.as_view(), HashKind.Sha1, entries)
+        Ok(value) => value
+        Err(e) =>
+            let why: String = e.describe()
+            let text: StrView = why.as_view()
+            assert false, "our pack opens"
+            let ignored: StrView = text
+            return 1
+    assert pack.count() == 3, "the reader sees three objects"
+    var buf: ObjectBuf = ObjectBuf.new()
+    for i in 0..objects.len()
+        let object: @PackObject = @*objects.get_ptr(i)
+        let body: [u8] = object.body()
+        assert pack.get(object.id(), @&buf).is_ok(), "every id reads back"
+        let decoded: Object = match decode_object(buf.view())
+            Ok(value) => value
+            Err(_) =>
+                assert false, "the read object decodes"
+                return 1
+        assert decoded.body().len == body.len, "the body length"
+        for j in 0..body.len
+            assert decoded.body()[j] == body[j], "the body bytes"
+    assert unlink(path.as_view()).is_ok(), "the scratch pack is removed"
+    0
+
+[[test]]
+fn test_write_pack_empty_has_header_and_trailer() -> i32
+    var objects: Vec<PackObject> = vec_new<PackObject>()
+    let written: WrittenPack = match write_pack(@&objects, HashKind.Sha1)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "an empty pack writes"
+            return 1
+    let bytes: [u8] = written.pack()
+    assert bytes.len == 12 + TEST_SHA1_LEN, "header and trailer"
+    assert u32_be(bytes, 8) == 0, "no objects"
+    let prefix: [u8] = bytes.slice(0, 12)
+    let digest: [20]u8 = sha1_plain(prefix)
+    for i in 0..TEST_SHA1_LEN
+        assert bytes[12 + i] == digest[i], "the trailer is the content hash"
+    0
+
+[[test]]
+fn test_idx_v2_layout_and_large_offset_table() -> i32
+    let kind: HashKind = HashKind.Sha1
+    var rows: Vec<IdxEntry> = vec_new<IdxEntry>()
+    let small: ObjectId = match hash_object(kind, ObjectKind.Blob, "small\n".as_bytes())
+        Ok(value) => value
+        Err(_) => return 1
+    let large: ObjectId = match hash_object(kind, ObjectKind.Blob, "large\n".as_bytes())
+        Ok(value) => value
+        Err(_) => return 1
+    rows.push(IdxEntry.new(large, 0x11111111, 0x100000000))
+    rows.push(IdxEntry.new(small, 0x22222222, 0x80000000))
+
+    var pack_sum: Vec<u8> = vec_new<u8>()
+    for i in 0..TEST_SHA1_LEN
+        pack_sum.push((i + 1) as u8)
+    let idx: Vec<u8> = match build_index(kind, @&rows, pack_sum.as_view().as_bytes())
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the index builds"
+            return 1
+    let bytes: [u8] = idx.as_view().as_bytes()
+    assert bytes[0] == 0xff, "the idx magic"
+    assert bytes[1] == 't', "the idx magic"
+    assert bytes[2] == 'O', "the idx magic"
+    assert bytes[3] == 'c', "the idx magic"
+    assert u32_be(bytes, 4) == 2, "idx version 2"
+    let fanout_at: i64 = IDX_HEADER_BYTES
+    assert u32_be(bytes, fanout_at + 255 * 4) == 2, "the fanout's last count"
+    let ids_at: i64 = fanout_at + IDX_FANOUT_BYTES
+    let crcs_at: i64 = ids_at + 2 * TEST_SHA1_LEN
+    let offsets_at: i64 = crcs_at + 8
+    let large_at: i64 = offsets_at + 8
+    assert (u32_be(bytes, offsets_at) & TEST_LARGE_OFFSET_FLAG) != 0, "the large offset uses the table"
+    let first_hi: u32 = u32_be(bytes, large_at)
+    let first_lo: u32 = u32_be(bytes, large_at + 4)
+    let second_hi: u32 = u32_be(bytes, large_at + 8)
+    let second_lo: u32 = u32_be(bytes, large_at + 12)
+    let saw_big: bool = first_hi == 1 or second_hi == 1
+    let saw_edge: bool = (first_hi == 0 and first_lo == TEST_LARGE_OFFSET_FLAG) or (second_hi == 0 and second_lo == TEST_LARGE_OFFSET_FLAG)
+    assert saw_big, "0x100000000 is in the 64-bit table"
+    assert saw_edge, "0x80000000 is in the 64-bit table"
+    let total: i64 = large_at + 16 + TEST_SHA1_LEN * 2
+    assert bytes.len == total, "the index is exactly its documented size"
+    0
+
+const GIT: StrView = "/usr/bin/git"
+
+# A pair of large bodies that differ in one line, so the delta is far smaller
+# than the object and OFS_DELTA is chosen.
+const BIG_A: StrView = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu\nrepeated line of text that gives the delta matcher something to copy\nrepeated line of text that gives the delta matcher something to copy\nrepeated line of text that gives the delta matcher something to copy\nrepeated line of text that gives the delta matcher something to copy\nrepeated line of text that gives the delta matcher something to copy\nrepeated line of text that gives the delta matcher something to copy\nend\n"
+const BIG_B: StrView = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu\nrepeated line of text that gives the delta matcher something to copy\nrepeated line of text that gives the delta matcher something to copy\nrepeated line of text that gives the delta matcher something to copy\nrepeated line of text that gives the delta matcher something to copy\nrepeated line of text that gives the delta matcher something to copy\nrepeated line of text that gives the delta matcher something to copy\nchanged end\n"
+
+fn git_env() -> [2]StrView
+    ["GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"]
+
+fn empty_capture() -> Captured
+    let status: ProcessResult = ProcessResult { exit_code: -1, signaled: 0, signal: 0 }
+    Captured { status: status, out: vec_new<u8>(), err: vec_new<u8>() }
+
+[[test_helper]]
+fn capture_ok(bin: StrView, args: Span<StrView>, env: Span<StrView>) -> Captured
+    match exec_capture(bin, args, env, "")
+        Ok(c) =>
+            if c.status.exit_code != 0
+                let err: StrView = c.err.as_view()
+                let text: String = string_from(err)
+                let shown: StrView = text.as_view()
+                assert false, "git accepts our pack"
+                let ignored: StrView = shown
+            c
+        Err(_) =>
+            assert false, "git spawns"
+            empty_capture()
+
+fn contains(haystack: [u8], needle: StrView) -> bool
+    let want: [u8] = needle.as_bytes()
+    if haystack.len < want.len
+        return false
+    for i in 0..(haystack.len - want.len + 1)
+        var same: bool = true
+        for j in 0..want.len
+            if haystack[i + j] != want[j]
+                same = false
+        if same
+            return true
+    false
+
+[[test]]
+fn test_git_index_pack_and_verify_pack_accept_our_pack() -> i32
+    var objects: Vec<PackObject> = vec_new<PackObject>()
+    objects.push(blob_object(BIG_A))
+    objects.push(blob_object(BIG_B))
+    let written: WrittenPack = match write_pack(@&objects, HashKind.Sha1)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the pack writes"
+            return 1
+    let bytes: [u8] = written.pack()
+    let path: String = sandbox_path("pack", "interop.pack")
+    assert write_file_bytes(path.as_view(), bytes).is_ok(), "the pack is writable"
+
+    let env: [2]StrView = git_env()
+    let index_args: [3]StrView = ["index-pack", "-v", path.as_view()]
+    let indexed: Captured = capture_ok(GIT, @index_args, @env)
+    let index_ok: bool = indexed.status.exit_code == 0
+    assert index_ok, "index-pack accepts the pack"
+    assert write_file_bytes(path.as_view(), bytes).is_ok(), "the pack is still there"
+
+    let verify_args: [3]StrView = ["verify-pack", "-v", path.as_view()]
+    let verified: Captured = capture_ok(GIT, @verify_args, @env)
+    let report: StrView = verified.out.as_view()
+    assert contains(report.as_bytes(), "chain length = 1"), "one of the objects is a delta"
+    assert unlink(path.as_view()).is_ok(), "the scratch pack is removed"
+    0
+
+[[test]]
+fn test_write_pack_with_many_deltas_round_trips_and_git_accepts() -> i32
+    var objects: Vec<PackObject> = vec_new<PackObject>()
+    for i in 0..30
+        var body: String = string_new()
+        format_into(@&body, "common header line\nitem {i}\ncommon trailer line\n")
+        objects.push(blob_object(body.as_view()))
+    let written: WrittenPack = match write_pack(@&objects, HashKind.Sha1)
+        Ok(value) => value
+        Err(e) =>
+            let why: String = e.describe()
+            let text: StrView = why.as_view()
+            assert false, "the many-object pack writes"
+            let ignored: StrView = text
+            return 1
+
+    let path: String = sandbox_path("pack", "many.pack")
+    assert write_file_bytes(path.as_view(), written.pack()).is_ok(), "the pack is writable"
+    let env: [2]StrView = git_env()
+    let index_args: [3]StrView = ["index-pack", "-v", path.as_view()]
+    let indexed: Captured = capture_ok(GIT, @index_args, @env)
+    let index_ok: bool = indexed.status.exit_code == 0
+    assert index_ok, "index-pack accepts a pack with deltas"
+    let verify_args: [3]StrView = ["verify-pack", "-v", path.as_view()]
+    let verified: Captured = capture_ok(GIT, @verify_args, @env)
+    let report: [u8] = verified.out.as_view().as_bytes()
+    assert contains(report, "chain length = 1"), "the pack carries delta chains"
+
+    let rows: [IdxEntry] = written.entries()
+    let entries: Vec<PackEntry> = read_sorted(rows)
+    var pack: PackFile = match PackFile.open(path.as_view(), HashKind.Sha1, entries)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "our reader opens the many-object pack"
+            return 1
+    assert pack.count() == 30, "the reader sees every object"
+    var buf: ObjectBuf = ObjectBuf.new()
+    for i in 0..objects.len()
+        let object: @PackObject = @*objects.get_ptr(i)
+        let body: [u8] = object.body()
+        assert pack.get(object.id(), @&buf).is_ok(), "every id reads back"
+        let decoded: Object = match decode_object(buf.view())
+            Ok(value) => value
+            Err(_) =>
+                assert false, "the read object decodes"
+                return 1
+        for j in 0..body.len
+            assert decoded.body()[j] == body[j], "the body bytes survive a delta"
+    assert unlink(path.as_view()).is_ok(), "the scratch pack is removed"
+    0

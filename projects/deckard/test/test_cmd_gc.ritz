@@ -1,0 +1,438 @@
+# test/test_cmd_gc.ritz - `deckard gc` and the ref-tip collector.
+#
+# A pack gc writes must pass git, the loose copies it replaces must be gone,
+# and an object no ref reaches must stay loose and be reported. The crash
+# test stops between the pack and index renames and proves the repository is
+# still readable through the loose store.
+
+import ritzlib.fs {
+    is_file,
+    list_dir,
+    mkdir,
+    path_join,
+    remove_dir_all,
+    write_file,
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.process { ProcessResult }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, buf_eq, exec_capture, sandbox_path }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { ObjectKind }
+import lib.object.tree { FileMode, TreeEntry, encode_tree }
+import lib.odb.loose { LooseStore }
+import lib.odb.store { ObjectBuf, ObjectStore }
+import lib.pack.writer { PackObject, WrittenPack, write_pack }
+import lib.repo { init_repository }
+import src.cmd_gc {
+    GcReport,
+    collect_ref_tips,
+    gc_repository,
+    install_index,
+    install_pack,
+    pack_file_name,
+}
+
+const GC_GIT: StrView = "/usr/bin/git"
+const GC_DECKARD: StrView = "./deckard"
+const GC_DIR_MODE: i32 = 493
+
+# Bodies long enough that a delta is worth emitting.
+const GC_BODY_A: StrView = "line one\nline two\nline three\nline four\nline five\nline six\n"
+const GC_BODY_B: StrView = "line one\nline two\nline three\nline four\nline five\nsix changed\n"
+
+# The environment git runs with: no host or system configuration.
+fn git_env() -> [2]StrView
+    ["GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"]
+
+# A value to hand back after a failed assertion, so the arm still has a type.
+fn empty_capture() -> Captured
+    let status: ProcessResult = ProcessResult { exit_code: -1, signaled: 0, signal: 0 }
+    Captured { status: status, out: vec_new<u8>(), err: vec_new<u8>() }
+
+# Run `bin` and require exit 0; fails the calling test otherwise.
+[[test_helper]]
+fn capture_ok(bin: StrView, args: Span<StrView>, env: Span<StrView>) -> Captured
+    match exec_capture(bin, args, env, "")
+        Ok(c) =>
+            if c.status.exit_code != 0
+                assert false, "the child process exits 0"
+            c
+        Err(_) =>
+            assert false, "the child process spawns"
+            empty_capture()
+
+# A fresh sandbox directory holding an initialised repository.
+[[test_helper]]
+fn fresh_gc_repo(suffix: StrView) -> String
+    let root: String = sandbox_path("5412", suffix)
+    match remove_dir_all(root.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    match mkdir(root.as_view(), GC_DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sandbox root is created"
+    match init_repository(root.as_view(), "main")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the repository initialises"
+    root
+
+# Point `refs/<name>` under `git_dir` at `id`, as git writes it.
+[[test_helper]]
+fn write_ref(git_dir: StrView, name: StrView, id: ObjectId)
+    var text: String = id.to_hex()
+    text.push('\n')
+    let path: String = path_join(git_dir, name)
+    match write_file(path.as_view(), text.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the ref writes"
+
+# True when `ids` holds `id`.
+fn has_id(ids: [ObjectId], id: ObjectId) -> bool
+    for i in 0..ids.len
+        if ids.get(i).same(id)
+            return true
+    false
+
+# How many of `names` end with `suffix`.
+fn count_suffix(names: @Vec<String>, suffix: StrView) -> i64
+    var count: i64 = 0
+    for i in 0..names.len
+        if names[i].as_view().ends_with(suffix)
+            count += 1
+    count
+
+# A vector the caller owns, copied from `body`.
+fn bytes_of(body: [u8]) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    out.push_span(body)
+    out
+
+# The full path of the one file under `dir` ending with `suffix`, or "".
+fn only_path_with_suffix(dir: StrView, suffix: StrView) -> String
+    let names: Vec<String> = match list_dir(dir)
+        Ok(value) => value
+        Err(_) => return string_from("")
+    var found: String = string_from("")
+    for i in 0..names.len
+        let name: StrView = names[i].as_view()
+        if name.ends_with(suffix)
+            found = path_join(dir, name)
+    found
+
+[[test]]
+fn test_gc_packs_reachable_objects_and_removes_their_loose_copies() -> i32
+    let root: String = fresh_gc_repo("gc-pack")
+    let git_dir: String = path_join(root.as_view(), ".git")
+    let store: LooseStore = match LooseStore.open(git_dir.as_view(), HashKind.Sha1)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the loose store opens"
+            return 1
+    let live: ObjectId = match store.write(ObjectKind.Blob, GC_BODY_A.as_bytes())
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the reachable blob writes"
+            return 1
+    let dead: ObjectId = match store.write(ObjectKind.Blob, "nothing refers here\n".as_bytes())
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the unreachable blob writes"
+            return 1
+    write_ref(git_dir.as_view(), "refs/heads/main", live)
+
+    var tips: Vec<ObjectId> = vec_new<ObjectId>()
+    tips.push(live)
+    let report: GcReport = match gc_repository(
+        git_dir.as_view(), HashKind.Sha1, span_from_vec<ObjectId>(@tips)
+    )
+        Ok(value) => value
+        Err(e) =>
+            let why: String = e.describe()
+            let text: StrView = why.as_view()
+            assert false, "gc succeeds"
+            let ignored: StrView = text
+            return 1
+
+    assert report.loose_objects() == 2, "both loose objects were seen"
+    assert report.packed_objects() == 1, "only the referenced blob is packed"
+    let unreachable: [ObjectId] = report.unreachable()
+    assert unreachable.len == 1, "one unreachable object"
+    assert unreachable.get(0).same(dead), "the unreferenced blob"
+    assert not is_file(store.path_for(live).as_view()), "the packed copy is gone"
+    assert is_file(store.path_for(dead).as_view()), "the unreachable copy stays"
+
+    let pack_dir: String = path_join(git_dir.as_view(), "objects/pack")
+    let names: Vec<String> = match list_dir(pack_dir.as_view())
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the pack directory lists"
+            return 1
+    assert count_suffix(@names, ".pack") == 1, "one pack is written"
+    assert count_suffix(@names, ".idx") == 1, "one index is written"
+    let pack_path: String = only_path_with_suffix(pack_dir.as_view(), ".pack")
+    let env: [2]StrView = git_env()
+    let args: [3]StrView = ["verify-pack", "-v", pack_path.as_view()]
+    let verified: Captured = capture_ok(GC_GIT, @args, @env)
+    assert verified.status.exit_code == 0, "git verify-pack accepts the gc pack"
+
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_gc_reports_nothing_for_an_empty_repository() -> i32
+    let root: String = fresh_gc_repo("gc-empty")
+    let git_dir: String = path_join(root.as_view(), ".git")
+    var tips: Vec<ObjectId> = vec_new<ObjectId>()
+    let report: GcReport = match gc_repository(
+        git_dir.as_view(), HashKind.Sha1, span_from_vec<ObjectId>(@tips)
+    )
+        Ok(value) => value
+        Err(_) =>
+            assert false, "gc on an empty repository succeeds"
+            return 1
+    assert report.loose_objects() == 0, "no loose objects"
+    assert report.packed_objects() == 0, "nothing is packed"
+    assert report.unreachable().len == 0, "nothing is unreachable"
+    let pack_dir: String = path_join(git_dir.as_view(), "objects/pack")
+    let names: Vec<String> = match list_dir(pack_dir.as_view())
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the pack directory lists"
+            return 1
+    assert names.len == 0, "an empty repository gets no pack"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_gc_single_reachable_object() -> i32
+    let root: String = fresh_gc_repo("gc-single")
+    let git_dir: String = path_join(root.as_view(), ".git")
+    let store: LooseStore = match LooseStore.open(git_dir.as_view(), HashKind.Sha1)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the loose store opens"
+            return 1
+    let only: ObjectId = match store.write(ObjectKind.Blob, GC_BODY_B.as_bytes())
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the blob writes"
+            return 1
+    write_ref(git_dir.as_view(), "refs/heads/main", only)
+    var tips: Vec<ObjectId> = vec_new<ObjectId>()
+    tips.push(only)
+    let report: GcReport = match gc_repository(
+        git_dir.as_view(), HashKind.Sha1, span_from_vec<ObjectId>(@tips)
+    )
+        Ok(value) => value
+        Err(_) =>
+            assert false, "gc packs the single object"
+            return 1
+    assert report.loose_objects() == 1, "one loose object"
+    assert report.packed_objects() == 1, "it is packed"
+    assert report.unreachable().len == 0, "it is reachable"
+    assert not is_file(store.path_for(only).as_view()), "its loose copy is removed"
+    let pack_dir: String = path_join(git_dir.as_view(), "objects/pack")
+    let pack_path: String = only_path_with_suffix(pack_dir.as_view(), ".pack")
+    let env: [2]StrView = git_env()
+    let args: [3]StrView = ["verify-pack", "-v", pack_path.as_view()]
+    let verified: Captured = capture_ok(GC_GIT, @args, @env)
+    assert verified.status.exit_code == 0, "git accepts the one-object pack"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_gc_crash_between_the_two_renames_leaves_repository_readable() -> i32
+    let root: String = fresh_gc_repo("gc-crash")
+    let git_dir: String = path_join(root.as_view(), ".git")
+    let store: LooseStore = match LooseStore.open(git_dir.as_view(), HashKind.Sha1)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the loose store opens"
+            return 1
+    let id: ObjectId = match store.write(ObjectKind.Blob, GC_BODY_B.as_bytes())
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the blob writes"
+            return 1
+
+    var objects: Vec<PackObject> = vec_new<PackObject>()
+    objects.push(PackObject.new(id, ObjectKind.Blob, bytes_of(GC_BODY_B.as_bytes())))
+    let written: WrittenPack = match write_pack(@&objects, HashKind.Sha1)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the pack writes"
+            return 1
+    let name: String = match pack_file_name(HashKind.Sha1, written.pack())
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the pack has a name"
+            return 1
+
+    let pack_dir: String = path_join(git_dir.as_view(), "objects/pack")
+    match install_pack(pack_dir.as_view(), name.as_view(), written.pack())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the pack is installed"
+            return 1
+
+    var pack_file: String = string_from(name.as_view())
+    pack_file.push_str(".pack")
+    let pack_path: String = path_join(pack_dir.as_view(), pack_file.as_view())
+    var idx_file: String = string_from(name.as_view())
+    idx_file.push_str(".idx")
+    let idx_path: String = path_join(pack_dir.as_view(), idx_file.as_view())
+    assert is_file(pack_path.as_view()), "the pack is renamed into place first"
+    assert not is_file(idx_path.as_view()), "the index is not there yet"
+
+    # Between the renames the loose object is all a reader needs; it is intact.
+    var buf: ObjectBuf = ObjectBuf.new()
+    assert store.read(id, @&buf).is_ok(), "the loose object still reads"
+
+    match install_index(pack_dir.as_view(), name.as_view(), written.index())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the index is installed"
+            return 1
+    assert is_file(idx_path.as_view()), "the index follows the pack"
+
+    let env: [2]StrView = git_env()
+    let args: [3]StrView = ["verify-pack", "-v", pack_path.as_view()]
+    let verified: Captured = capture_ok(GC_GIT, @args, @env)
+    assert verified.status.exit_code == 0, "git accepts the pack after both renames"
+
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_collect_ref_tips_reads_head_loose_and_packed_refs() -> i32
+    let root: String = fresh_gc_repo("gc-refs")
+    let git_dir: String = path_join(root.as_view(), ".git")
+    let store: LooseStore = match LooseStore.open(git_dir.as_view(), HashKind.Sha1)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the loose store opens"
+            return 1
+    let head: ObjectId = match store.write(ObjectKind.Blob, "head\n".as_bytes())
+        Ok(value) => value
+        Err(_) => return 1
+    let tag: ObjectId = match store.write(ObjectKind.Blob, "tag\n".as_bytes())
+        Ok(value) => value
+        Err(_) => return 1
+    let packed: ObjectId = match store.write(ObjectKind.Blob, "packed\n".as_bytes())
+        Ok(value) => value
+        Err(_) => return 1
+
+    # HEAD already names refs/heads/main; that file names `head`.
+    write_ref(git_dir.as_view(), "refs/heads/main", head)
+    write_ref(git_dir.as_view(), "refs/tags/v1", tag)
+    var packed_text: String = packed.to_hex()
+    packed_text.push_str(" refs/heads/other\n")
+    packed_text.push_str("# pack-refs with: peeled fully-peeled sorted\n")
+    let packed_path: String = path_join(git_dir.as_view(), "packed-refs")
+    match write_file(packed_path.as_view(), packed_text.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "packed-refs writes"
+            return 1
+
+    let tips: Vec<ObjectId> = match collect_ref_tips(git_dir.as_view())
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the ref tips collect"
+            return 1
+    let all: [ObjectId] = span_from_vec<ObjectId>(@tips)
+    assert has_id(all, head), "HEAD through refs/heads/main"
+    assert has_id(all, tag), "a tag ref"
+    assert has_id(all, packed), "a packed ref"
+    remove_dir_all(root.as_view())
+    0
+
+# DONE WHEN: after gc, git sees every object with byte-identical content and
+# `git fsck --strict` is clean.
+[[test]]
+fn test_gc_repository_is_unchanged_for_git() -> i32
+    let env: [2]StrView = git_env()
+    let dir: String = sandbox_path("5412", "gc-git")
+    match remove_dir_all(dir.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    match mkdir(dir.as_view(), GC_DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sandbox root is created"
+            return 1
+    let init_args: [3]StrView = ["init", "-q", dir.as_view()]
+    let init_cap: Captured = capture_ok(GC_GIT, @init_args, @env)
+    let name_args: [5]StrView = ["-C", dir.as_view(), "config", "user.name", "A U Thor"]
+    let name_cap: Captured = capture_ok(GC_GIT, @name_args, @env)
+    let email_args: [5]StrView = ["-C", dir.as_view(), "config", "user.email", "a@example.com"]
+    let email_cap: Captured = capture_ok(GC_GIT, @email_args, @env)
+
+    let git_dir: String = path_join(dir.as_view(), ".git")
+    let store: LooseStore = match LooseStore.open(git_dir.as_view(), HashKind.Sha1)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the loose store opens"
+            return 1
+    let blob_id: ObjectId = match store.write(ObjectKind.Blob, "garbage collected\n".as_bytes())
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the blob writes"
+            return 1
+    let dead: ObjectId = match store.write(ObjectKind.Blob, "no ref reaches this\n".as_bytes())
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the unreachable blob writes"
+            return 1
+
+    var entries: Vec<TreeEntry> = vec_new<TreeEntry>()
+    entries.push(TreeEntry { mode: FileMode.Regular, name: "a.txt", id: blob_id })
+    let tree_body: Vec<u8> = encode_tree(@entries)
+    let tree_id: ObjectId = match store.write(ObjectKind.Tree, tree_body.as_view().as_bytes())
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the tree writes"
+            return 1
+    var commit_body: String = string_new()
+    commit_body.push_str("tree ")
+    let tree_hex: String = tree_id.to_hex()
+    commit_body.push_str(tree_hex.as_view())
+    commit_body.push_str("\nauthor A U Thor <a@example.com> 1 +0000\n")
+    commit_body.push_str("committer C O Mitter <c@example.com> 2 +0000\n\n")
+    commit_body.push_str("written by deckard\n")
+    let commit_id: ObjectId = match store.write(ObjectKind.Commit, commit_body.as_view().as_bytes())
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the commit writes"
+            return 1
+    write_ref(git_dir.as_view(), "refs/heads/main", commit_id)
+
+    let all_args: [5]StrView = ["-C", dir.as_view(), "cat-file", "--batch-all-objects", "--batch"]
+    let before: Captured = capture_ok(GC_GIT, @all_args, @env)
+
+    let gc_args: [3]StrView = ["-C", dir.as_view(), "gc"]
+    let gc_cap: Captured = capture_ok(GC_DECKARD, @gc_args, @env)
+
+    let fsck_args: [4]StrView = ["-C", dir.as_view(), "fsck", "--strict"]
+    let fsck_cap: Captured = capture_ok(GC_GIT, @fsck_args, @env)
+
+    let after: Captured = capture_ok(GC_GIT, @all_args, @env)
+    assert buf_eq(before.output(), after.output()), "every object's content is unchanged"
+    assert not is_file(store.path_for(commit_id).as_view()), "the commit is packed"
+    assert not is_file(store.path_for(tree_id).as_view()), "the tree is packed"
+    assert not is_file(store.path_for(blob_id).as_view()), "the blob is packed"
+    assert is_file(store.path_for(dead).as_view()), "the unreachable blob stays loose"
+    let pack_dir: String = path_join(git_dir.as_view(), "objects/pack")
+    let pack_path: String = only_path_with_suffix(pack_dir.as_view(), ".pack")
+    assert not pack_path.is_empty(), "gc wrote a pack"
+
+    remove_dir_all(dir.as_view())
+    0

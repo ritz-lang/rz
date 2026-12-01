@@ -1,0 +1,275 @@
+# pack/writer: write a `.pack` v2 and its `.idx` v2 from loose objects.
+#
+# Objects are written in the order given. Each entry is a plain object or an
+# OFS_DELTA against a same-kind entry at most `DELTA_WINDOW` entries earlier in
+# the pack and at most `MAX_DELTA_DEPTH` deep; a delta is used only when it is
+# smaller than the object's body. The compressed bytes are zlib through
+# squeeze, the per-entry CRC is over the entry's compressed bytes, and the
+# trailer and index checksums use the repository's hash.
+#
+# Entries always sit after their base, so OFS_DELTA's positive distance back
+# is well defined; REF_DELTA is left to a caller that needs it (a pack whose
+# base is in another pack), and this writer never emits one.
+
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import squeeze.compress { Level, zlib_encode }
+import squeeze.decompress { SqueezeError }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { MAX_OBJECT_BYTES, ObjectKind }
+import lib.pack.delta { DeltaError, create }
+import lib.pack.idx_write { IdxEntry, IdxError, build_index, entry_crc, hash_bytes }
+import lib.pack.reader { MAX_DELTA_DEPTH }
+
+# How many earlier entries of the same kind a delta may search.
+pub const DELTA_WINDOW: i64 = 10
+
+# Git's repack depth and the reader's cap are one value; the reader owns it.
+
+const PACK_MAGIC: StrView = "PACK"
+const WRITER_PACK_VERSION: u32 = 2
+const WRITER_PACK_HEADER_LEN: i64 = 12
+const WRITER_MAX_OBJECTS: i64 = 0xffffffff
+
+const WRITE_TYPE_COMMIT: i64 = 1
+const WRITE_TYPE_TREE: i64 = 2
+const WRITE_TYPE_BLOB: i64 = 3
+const WRITE_TYPE_TAG: i64 = 4
+const WRITE_TYPE_OFS_DELTA: i64 = 6
+
+const WRITE_FIRST_SIZE_BITS: i64 = 4
+const WRITE_SIZE_LOW_MASK: i64 = 0x0f
+const WRITE_VARINT_CHUNK_MASK: i64 = 0x7f
+const WRITE_VARINT_SHIFT_STEP: i64 = 7
+const WRITE_CONTINUATION_BIT: u8 = 0x80
+
+# Why a pack could not be written.
+pub enum WriteError
+    TooManyObjects(i64)            # more than a 32-bit header count holds
+    ObjectTooLarge(i64)            # a body above MAX_OBJECT_BYTES
+    PackTooLarge                   # the pack outgrew an i64 byte count
+    Compress(SqueezeError)         # zlib refused a body
+    Delta(DeltaError)              # the delta encoder refused two bodies
+    Index(IdxError)                # the .idx table could not be built
+
+impl WriteError
+    # One sentence naming what was wrong, for a command's fatal message.
+    pub fn describe(self: WriteError) -> String
+        var out: String = string_new()
+        match self
+            TooManyObjects(count) =>
+                format_into(@&out, "the pack cannot hold {count} objects")
+            ObjectTooLarge(size) =>
+                format_into(@&out, "object of {size} bytes is too large")
+            PackTooLarge =>
+                format_into(@&out, "the pack is too large")
+            Compress(why) =>
+                let text: StrView = why.describe()
+                format_into(@&out, "compression failed: {text}")
+            Delta(why) =>
+                let inner: String = why.describe()
+                let text: StrView = inner.as_view()
+                format_into(@&out, "delta failed: {text}")
+            Index(why) =>
+                let inner: String = why.describe()
+                let text: StrView = inner.as_view()
+                format_into(@&out, "index failed: {text}")
+        out
+
+# One object to write: its id, kind and raw body. The writer owns the body.
+pub struct PackObject
+    id: ObjectId
+    kind: ObjectKind
+    body: Vec<u8>
+
+impl PackObject
+    pub fn new(id: ObjectId, kind: ObjectKind, body: Vec<u8>) -> PackObject
+        PackObject { id: id, kind: kind, body: body }
+
+    pub fn id(self: @PackObject) -> ObjectId
+        self.id
+
+    pub fn kind(self: @PackObject) -> ObjectKind
+        self.kind
+
+    # standard-exempt: raw-alloc: PackObject owns the Vec and is its only source
+    pub fn body(self: @PackObject) -> [u8]
+        self.body.as_view().as_bytes()
+
+# A written pack, its index and the index rows (in pack order).
+pub struct WrittenPack
+    pack: Vec<u8>
+    index: Vec<u8>
+    entries: Vec<IdxEntry>
+
+impl WrittenPack
+    # The `.pack` file's bytes, trailer included.
+    pub fn pack(self: @WrittenPack) -> [u8]
+        self.pack.as_view().as_bytes()
+
+    # The `.idx` file's bytes.
+    pub fn index(self: @WrittenPack) -> [u8]
+        self.index.as_view().as_bytes()
+
+    # One row per object, in the order the objects were written.
+    pub fn entries(self: @WrittenPack) -> [IdxEntry]
+        span_from_vec<IdxEntry>(@self.entries)
+
+# One entry already in the pack, for the delta search.
+struct WrittenEntry
+    kind: ObjectKind
+    offset: i64
+    depth: i64
+    object_index: i64
+
+fn type_code(kind: ObjectKind) -> i64
+    match kind
+        Commit => WRITE_TYPE_COMMIT
+        Tree => WRITE_TYPE_TREE
+        Blob => WRITE_TYPE_BLOB
+        Tag => WRITE_TYPE_TAG
+
+fn push_u32_be(out: @&Vec<u8>, v: u32)
+    out.push(((v >> 24) & 0xff) as u8)
+    out.push(((v >> 16) & 0xff) as u8)
+    out.push(((v >> 8) & 0xff) as u8)
+    out.push((v & 0xff) as u8)
+
+# The object header: 3-bit type, 4-bit size, then 7-bit size chunks.
+fn append_entry_header(out: @&Vec<u8>, kind: i64, size: i64)
+    var remaining: i64 = size
+    var first: u8 = ((kind << 4) | (remaining & WRITE_SIZE_LOW_MASK)) as u8
+    remaining = remaining >> WRITE_FIRST_SIZE_BITS
+    if remaining > 0
+        first = first | WRITE_CONTINUATION_BIT
+    out.push(first)
+    while remaining > 0
+        var chunk: u8 = (remaining & WRITE_VARINT_CHUNK_MASK) as u8
+        remaining = remaining >> WRITE_VARINT_SHIFT_STEP
+        if remaining > 0
+            chunk = chunk | WRITE_CONTINUATION_BIT
+        out.push(chunk)
+
+# The distance back to an earlier entry, in OFS_DELTA's big-endian form: the
+# low 7 bits first (in the output order of the loop), then each higher 7-bit
+# group biased by one.
+fn append_ofs_distance(out: @&Vec<u8>, distance: i64)
+    var stack: [16]u8
+    var count: i64 = 0
+    var remaining: i64 = distance
+    stack[count] = (remaining & WRITE_VARINT_CHUNK_MASK) as u8
+    remaining = remaining >> WRITE_VARINT_SHIFT_STEP
+    count += 1
+    while remaining > 0
+        remaining -= 1
+        stack[count] = (WRITE_CONTINUATION_BIT | ((remaining & WRITE_VARINT_CHUNK_MASK) as u8))
+        remaining = remaining >> WRITE_VARINT_SHIFT_STEP
+        count += 1
+    while count > 0
+        count -= 1
+        out.push(stack[count])
+
+# Find the smallest delta against a same-kind entry at most `DELTA_WINDOW`
+# entries back and at most `MAX_DELTA_DEPTH` deep. The chosen delta's bytes are
+# copied into `out`, which the caller owns and reuses, and the base's index in
+# `written` is returned; None means no delta shrank the object. A smaller delta
+# wins, and a tie keeps the nearer base.
+fn choose_delta(
+    objects: @&Vec<PackObject>,
+    written: @&Vec<WrittenEntry>,
+    target_index: i64,
+    out: @&Vec<u8>
+) -> Result<Option<i64>, WriteError>
+    out.clear()
+    let target_object: @PackObject = @*objects.get_ptr(target_index)
+    let target: [u8] = target_object.body()
+    let target_kind: ObjectKind = target_object.kind()
+    var best_base: i64 = -1
+    var best_len: i64 = 0
+    var at: i64 = written.len() - 1
+    var seen: i64 = 0
+    while at >= 0 and seen < DELTA_WINDOW
+        let prior: WrittenEntry = written.get(at)
+        if prior.kind == target_kind and prior.depth < MAX_DELTA_DEPTH
+            let base_object: @PackObject = @*objects.get_ptr(prior.object_index)
+            let base: [u8] = base_object.body()
+            let delta: Vec<u8> = match create(base, target)
+                Ok(value) => value
+                Err(why) => return Err(WriteError.Delta(why))
+            if delta.len < target.len and (best_base < 0 or delta.len < best_len)
+                best_base = at
+                best_len = delta.len
+                out.clear()
+                out.push_span(delta.as_view().as_bytes())
+        at -= 1
+        seen += 1
+    if best_base < 0
+        return Ok(None)
+    Ok(Some(best_base))
+
+# Write one pack and its index from `objects`, in the order given. The
+# returned index is built over the entries the pack actually holds; each
+# entry's CRC covers its compressed bytes.
+pub fn write_pack(objects: @&Vec<PackObject>, kind: HashKind) -> Result<WrittenPack, WriteError>
+    if objects.len > WRITER_MAX_OBJECTS
+        return Err(WriteError.TooManyObjects(objects.len))
+
+    var pack: Vec<u8> = vec_with_cap<u8>(WRITER_PACK_HEADER_LEN + objects.len * 64)
+    pack.push_view(PACK_MAGIC)
+    push_u32_be(@&pack, WRITER_PACK_VERSION)
+    push_u32_be(@&pack, objects.len as u32)
+
+    var written: Vec<WrittenEntry> = vec_new<WrittenEntry>()
+    var entries: Vec<IdxEntry> = vec_new<IdxEntry>()
+    var delta_buf: Vec<u8> = vec_new<u8>()
+
+    for i in 0..objects.len()
+        let object: @PackObject = @*objects.get_ptr(i)
+        let body: [u8] = object.body()
+        if body.len > MAX_OBJECT_BYTES
+            return Err(WriteError.ObjectTooLarge(body.len))
+
+        let entry_start: i64 = pack.len
+        let pick: Option<i64> = choose_delta(objects, @&written, i, @&delta_buf)?
+        var depth: i64 = 0
+        match pick
+            Some(base) =>
+                append_entry_header(@&pack, WRITE_TYPE_OFS_DELTA, delta_buf.len)
+                append_ofs_distance(@&pack, entry_start - written.get(base).offset)
+                let compressed: Vec<u8> = match zlib_encode(
+                    delta_buf.as_view().as_bytes(), Level.Default
+                )
+                    Ok(value) => value
+                    Err(why) => return Err(WriteError.Compress(why))
+                pack.push_span(compressed.as_view().as_bytes())
+                depth = written.get(base).depth + 1
+            None =>
+                append_entry_header(@&pack, type_code(object.kind), body.len)
+                let compressed: Vec<u8> = match zlib_encode(body, Level.Default)
+                    Ok(value) => value
+                    Err(why) => return Err(WriteError.Compress(why))
+                pack.push_span(compressed.as_view().as_bytes())
+
+        let entry_bytes: [u8] = pack.as_view().as_bytes().slice(entry_start, pack.len)
+        let crc: u32 = entry_crc(entry_bytes)
+        entries.push(IdxEntry.new(object.id, crc, entry_start))
+        written.push(WrittenEntry {
+            kind: object.kind(),
+            offset: entry_start,
+            depth: depth,
+            object_index: i
+        })
+
+    let checksum: Vec<u8> = hash_bytes(kind, pack.as_view().as_bytes())
+    pack.push_span(checksum.as_view().as_bytes())
+
+    let index: Vec<u8> = match build_index(kind, @&entries, checksum.as_view().as_bytes())
+        Ok(value) => value
+        Err(why) => return Err(WriteError.Index(why))
+    Ok(WrittenPack { pack: pack, index: index, entries: entries })
