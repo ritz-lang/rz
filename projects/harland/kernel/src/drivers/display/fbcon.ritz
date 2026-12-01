@@ -42,8 +42,12 @@ pub const FBCON_MAX_CELLS: u32 = 32768
 # the next flush redraws a cell marked with it.
 const SHOWN_UNKNOWN: u8 = 0
 
-# g_fbcon_owner's "the kernel draws": no process has pid 0.
+# The owner stack's "nobody": no process has pid 0.
 const NO_OWNER: u64 = 0
+# Processes that can hold the frame at once. One slot per process, and the
+# nest is a session, a client it runs, and what that client runs; a bound
+# far above that keeps the array static.
+const MAX_OWNERS: i32 = 16
 
 # Cursor: an underline over the glyph's bottom rows.
 const CURSOR_ROWS: u32 = 2
@@ -85,9 +89,15 @@ var g_fbcon_cursor_col: u32 = 0
 var g_fbcon_cursor_shown: bool = false
 
 var g_fbcon_panic: bool = false
-# The process that mapped the frame and owns its pixels, or NO_OWNER while
-# the kernel draws. Read and written under g_fbcon_lock.
-var g_fbcon_owner: u64 = 0
+# The processes that have mapped the frame, oldest first: the last one
+# owns the pixels, and the kernel draws only while this is empty. Read and
+# written under g_fbcon_lock.
+var g_fbcon_owners: [16]u64
+var g_fbcon_owner_len: i32 = 0
+# Maps of the frame since boot. A session samples it around a command to
+# learn whether a client it ran took the frame, so it can leave that
+# client's last frame on screen instead of painting over it.
+var g_fbcon_epoch: u64 = 0
 var g_fbcon_lock: u32 = 0
 var g_fbcon_irqsave: bool = true
 
@@ -225,7 +235,7 @@ pub fn fbcon_init(base: u64, width: u32, height: u32, pitch: u32, bpp: u8, forma
     g_fbcon_fg = pack(format, FG_R, FG_G, FG_B)
     g_fbcon_bg = pack(format, BG_R, BG_G, BG_B)
     g_fbcon_panic = false
-    g_fbcon_owner = NO_OWNER
+    g_fbcon_owner_len = 0
     grid_init(@g_fbcon_grid, @g_fbcon_cells[0], geom.cols, geom.rows)
     g_fbcon_base = base
     reset_screen()
@@ -235,26 +245,65 @@ pub fn fbcon_init(base: u64, width: u32, height: u32, pitch: u32, bpp: u8, forma
 # Stop drawing (the screen keeps what it shows).
 pub fn fbcon_stop()
     g_fbcon_base = 0
-    g_fbcon_owner = NO_OWNER
+    g_fbcon_owner_len = 0
 
-# Process `pid` has mapped the frame and owns its pixels. Console text
-# still reaches the grid but is not drawn until fbcon_reclaim(pid); a panic
-# draws regardless.
+# Where `pid` sits in the owner stack, or -1.
+fn owner_index(pid: u64) -> i32
+    for i in 0..g_fbcon_owner_len
+        if g_fbcon_owners[i] == pid
+            return i
+    -1
+
+# `pid` has mapped the frame. It owns the pixels over any owner below it,
+# and one slot per process means a second map adds none.
+fn owner_push(pid: u64)
+    if owner_index(pid) >= 0 or g_fbcon_owner_len >= MAX_OWNERS
+        return
+    g_fbcon_owners[g_fbcon_owner_len] = pid
+    g_fbcon_owner_len += 1
+
+# Take `pid` out of the stack; the owner below it takes the frame back.
+# True when it was there.
+fn owner_remove(pid: u64) -> bool
+    let k: i32 = owner_index(pid)
+    if k < 0
+        return false
+    var i: i32 = k
+    while i + 1 < g_fbcon_owner_len
+        g_fbcon_owners[i] = g_fbcon_owners[i + 1]
+        i += 1
+    g_fbcon_owner_len -= 1
+    g_fbcon_owners[g_fbcon_owner_len] = NO_OWNER
+    true
+
+# Process `pid` has mapped the frame and owns its pixels over any owner
+# below it. Console text still reaches the grid but is not drawn until
+# fbcon_reclaim(pid); a panic draws regardless.
 pub fn fbcon_yield(pid: u64)
     if g_fbcon_base == 0
         return
     let was_on: bool = lock_irqsave()
-    g_fbcon_owner = pid
+    owner_push(pid)
+    # A counter: it wraps, and only a change between two samples matters.
+    g_fbcon_epoch = g_fbcon_epoch +% 1
     unlock_irqrestore(was_on)
 
-# Process `pid` is gone. If it owned the frame, the console takes it back
-# and redraws every cell, including the text logged while it was away.
+# Maps of the frame so far, rising on every fbcon_yield.
+pub fn fbcon_epoch() -> u64
+    let was_on: bool = lock_irqsave()
+    let epoch: u64 = g_fbcon_epoch
+    unlock_irqrestore(was_on)
+    epoch
+
+# Process `pid` is gone. The frame goes to the owner below it, which keeps
+# the console off, or back to the console when no one is left: then it
+# redraws every cell, including the text logged while the frame was out.
 pub fn fbcon_reclaim(pid: u64)
     if g_fbcon_base == 0 or pid == NO_OWNER
         return
     let was_on: bool = lock_irqsave()
-    if g_fbcon_owner == pid
-        g_fbcon_owner = NO_OWNER
+    let removed: bool = owner_remove(pid)
+    if removed and g_fbcon_owner_len == 0
         repaint()
     unlock_irqrestore(was_on)
 
@@ -309,7 +358,7 @@ pub fn fbcon_write(s: StrView)
         fbcon_draw(s)
         return
     let was_on: bool = lock_irqsave()
-    if g_fbcon_owner == NO_OWNER
+    if g_fbcon_owner_len == 0
         fbcon_draw(s)
     else
         record(s)

@@ -16,7 +16,7 @@ import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 
 import backend.gop { Gop }
-import backend.harland_fb { OpenError, gop_open }
+import backend.harland_fb { OpenError, fb_epoch, gop_open }
 import session.desk { LINE_MAX, Session, session_paint }
 
 # How long the splash stays up, so a poller sees it before the login.
@@ -41,8 +41,14 @@ impl ShellError
             Read(e) => format_into(@&out, "rzsh: lost its output: {e.message()}\n")
         out
 
-# `/bin/rzsh -c line`, and what it wrote to stdout and stderr.
-fn run_rzsh(line: StrView) -> Result<String, ShellError>
+# `/bin/rzsh -c line`, what it wrote to stdout and stderr, and whether it
+# took the frame: a command that maps the display (a client) owns it until
+# the session next has input.
+struct Ran
+    output: String
+    drew: bool
+
+fn run_rzsh(line: StrView) -> Result<Ran, ShellError>
     let argv: [3]StrView = ["rzsh", "-c", line]
     var out: Pipe = match pipe()
         Ok(p) => p
@@ -51,6 +57,8 @@ fn run_rzsh(line: StrView) -> Result<String, ShellError>
     var cmd: Command = command(RZSH, @argv)
     cmd.stdout_to(@out.write)
     cmd.stderr_to(@out.write)
+    # Before the spawn: a client that maps the frame during the line rises it.
+    let epoch: u64 = fb_epoch()
     let spawned: Result<Child, Errno> = cmd.spawn()
     # Our copy of the write end closes before the read, or it never sees EOF.
     let _closed: Result<(), Errno> = out.write.close()
@@ -61,20 +69,35 @@ fn run_rzsh(line: StrView) -> Result<String, ShellError>
     let got: Result<i64, Errno> = out.read.read_to_end(@&text)
     # rzsh's own failures are in its output; its exit status adds nothing.
     let _status: Result<i32, Errno> = child.wait()
+    let drew: bool = fb_epoch() != epoch
     match got
-        Ok(_) => Ok(text)
+        Ok(_) => Ok(Ran { output: text, drew: drew })
         Err(e) => Err(ShellError.Read(e))
 
 # Type `line` into the session, press enter, and run what it hands back.
-fn apply_line(s: @&Session, line: StrView)
+# True when the command took the frame for itself.
+fn apply_line(s: @&Session, line: StrView) -> bool
     for b in line
         s.type_byte(b)
     match s.enter()
         Some(entered) =>
             match run_rzsh(entered.as_view())
-                Ok(output) => s.show_output(output.as_view())
-                Err(e) => s.show_output(e.describe().as_view())
-        None => pass
+                Ok(ran) =>
+                    s.show_output(ran.output.as_view())
+                    ran.drew
+                Err(e) =>
+                    s.show_output(e.describe().as_view())
+                    false
+        None => false
+
+# Run the pending line and bring the screen up to date, or leave a client
+# that took the frame alone until the session has input again.
+fn run_pending(s: @&Session, gop: @&Gop, pending: @&String)
+    if apply_line(s, pending.as_view())
+        s.invalidate()
+    else
+        session_paint(s, gop)
+    pending.clear()
 
 # Read standard input until it ends, one line at a time into the session.
 # A line split across reads is joined first; past LINE_MAX bytes the rest
@@ -88,14 +111,17 @@ fn run_lines(s: @&Session, gop: @&Gop) -> Result<(), Errno>
         let n: i64 = input.read(chunk)?
         if n == 0
             return Ok(())
+        var ran_command: bool = false
         for b in chunk.slice(0, n)
             if b == '\n' or b == '\r'
                 if pending.len() > 0
-                    apply_line(s, pending.as_view())
-                    session_paint(s, gop)
-                    pending.clear()
+                    run_pending(s, gop, @&pending)
+                    ran_command = true
             else if pending.len() < LINE_MAX
                 let _pushed: bool = pending.push(b)
+        # A client's frame stays until the session has input again.
+        if s.needs_paint() and not ran_command
+            session_paint(s, gop)
 
 [[target_os = "harland"]]
 pub fn main() -> i32

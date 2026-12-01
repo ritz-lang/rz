@@ -18,9 +18,10 @@ What the ticket asks for, and what these pin:
   * projects/indium/tools/test_prism_boot.sh boots the image headless and
     reads the session back from QMP screendumps
     (projects/indium/tools/prism_session.py): splash, login for harland,
-    then a terminal that runs echo. Its serial-file boot also carries
-    `/bin/rz --version`, which init_prism runs before the session's first
-    frame (AGAST #5126): the log must contain `rz 0.1.0`.
+    then a terminal that runs echo, then /bin/prism_demo, whose frame owns
+    the screen until the next key (AGAST #5444). Its serial-file boot also
+    carries `/bin/rz --version`, which init_prism runs before the session's
+    first frame (AGAST #5126): the log must contain `rz 0.1.0`.
   * the gate runs that boot, with a timeout, consuming the one OS build in
     out/<compiler>/<profile>/ (AGAST #5062) and uploading its screenshot.
 
@@ -313,6 +314,22 @@ def test_boot_driver_reads_an_earlier_line_only_once_scrolled_back():
     page_up = [f"line {n}" for n in range(155, 179)]
     assert ps.scrolled_back(page_up, lowest) == 155
     assert ps.scrolled_back(page_up + ["line 200"], lowest) is None
+
+
+@pytest.mark.unit
+def test_boot_driver_tells_a_client_frame_from_the_session_terminal():
+    """The nested demo owns the frame: its grey covers the session's first
+    text row. The driver fails if the session painted over it (#5444)."""
+    ps = _prism_session()
+    w, h = 40, 20
+    grey = bytes((0x80, 0x80, 0x80)) * (w * h)
+    assert ps.top_is_the_client_background(w, h, grey)
+    painted = bytearray(grey)
+    for y in range(0, h, 2):
+        for x in range(0, w, 2):
+            i = (y * w + x) * 3
+            painted[i:i + 3] = b"\x10\x20\x40"
+    assert not ps.top_is_the_client_background(w, h, bytes(painted))
 
 
 @pytest.mark.unit

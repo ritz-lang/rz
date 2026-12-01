@@ -85,7 +85,7 @@ AREAS = {
     ],
     "cwd": ["sys_getcwd_impl", "sys_chdir_impl", "sys_getcwd_handler", "sys_chdir_handler"],
     "input": ["sys_input_poll_impl", "sys_input_read_impl", "sys_input_poll_handler", "sys_input_read_handler"],
-    "framebuffer": ["sys_fb_info_impl", "sys_fb_map_impl", "sys_fb_info_handler", "sys_fb_map_handler"],
+    "framebuffer": ["sys_fb_info_impl", "sys_fb_map_impl", "sys_fb_info_handler", "sys_fb_map_handler", "sys_fb_epoch_handler"],
     # DrvIrqWait (220), #4719
     "driver": ["drv_irq_wait_park_count", "sys_drv_irq_wait_handler",
                # DrvMmioMap (221) #4720, DrvDmaAlloc (222) #4721
@@ -276,8 +276,8 @@ def test_table_registers_handlers_imported_from_their_area():
     # 68 with SysfsRegister (233, the /sys service mount); 69 with PcmPlay
     # (234, the HD Audio output); 70 with ClockSettime (95, the wall-clock
     # service); 73 with PtyOpen (96), TtyGetwinsize (97) and TtySetwinsize
-    # (98, #5300).
-    assert len(regs) == 73, regs
+    # (98, #5300); 74 with FbEpoch (212, #5444).
+    assert len(regs) == 74, regs
     for _, handler in regs:
         owner = [a for a, fns in AREAS.items() if handler in fns]
         assert len(owner) == 1, f"{handler} is defined in no area module"
