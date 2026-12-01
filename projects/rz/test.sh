@@ -224,6 +224,95 @@ if inws test nope 2>&1 </dev/null | grep -q '^ARGV:'; then
     echo "FAIL: test-unknown: delegated to ./rz0"; fails=$((fails+1))
 fi
 
+# --- concurrent runs must not share one outcome file (AGAST #5432) ----------
+# Every file run writes its verdict to $TMPDIR/rz-test/unit-result*.json, and
+# ci-local's parallel jobs share one TMPDIR. A fixed path let one `rz test`
+# unlink/read/write another's file: a passing run spuriously failed, and the
+# reverse read a peer's PASS and masked a failure. Drive two processes
+# through a fake build.py that records the result path each was handed, and
+# stagger them (the failing child lingers after writing FAIL) so the mask
+# happens every time unless the paths differ.
+RACE=$TMP/race
+mkdir -p "$RACE/projects/ritz" "$RACE/projects/failpkg/test" \
+         "$RACE/projects/passpkg/test" "$RACE/tmp"
+cp "$BIN" "$RACE/bin-rz"
+cat >"$RACE/projects/ritz/build.py" <<'PY'
+#!/usr/bin/env python3
+"""Fake build.py for the concurrent-run regression: `rz test` hands each file
+run a --unit-result path. Record it and write the verdict, so the test can
+see whether two concurrent runs share one file."""
+import json, os, sys, time
+
+argv = sys.argv
+
+def flag(name):
+    return argv[argv.index(name) + 1]
+
+if len(argv) > 1 and argv[1] == "test" and "--unit-file" in argv:
+    tfile = flag("--unit-file")
+    result = flag("--unit-result")
+    log = os.environ.get("RACE_RESULT_LOG")
+    if log:
+        with open(log, "a") as f:
+            f.write(result + "\n")
+    if "fail" in tfile:
+        with open(result, "w") as f:
+            f.write(json.dumps({"status": "fail", "passed": 0, "failed": 1,
+                                "skipped": 0, "wall_ms": 1}))
+        marker = os.environ.get("RACE_FAIL_WRITTEN")
+        if marker:
+            open(marker, "w").close()
+        # Linger after writing: under a shared path the peer's PASS lands
+        # here before this run is read, masking the failure.
+        time.sleep(2)
+        sys.exit(1)
+    marker = os.environ.get("RACE_FAIL_WRITTEN")
+    if marker:
+        deadline = time.time() + 5
+        while not os.path.exists(marker) and time.time() < deadline:
+            time.sleep(0.01)
+    with open(result, "w") as f:
+        f.write(json.dumps({"status": "pass", "passed": 1, "failed": 0,
+                            "skipped": 0, "wall_ms": 1}))
+    sys.exit(0)
+sys.exit(0)
+PY
+for p in failpkg passpkg; do
+    printf '%s\n' '[package]' "name = \"$p\"" 'version = "0.1.0"' \
+        >"$RACE/projects/$p/ritz.toml"
+done
+printf '%s\n' '[[test]]' 'fn t() -> i32' '    0' \
+    >"$RACE/projects/failpkg/test/test_fail.ritz"
+printf '%s\n' '[[test]]' 'fn t() -> i32' '    0' \
+    >"$RACE/projects/passpkg/test/test_pass.ritz"
+: >"$RACE/results.txt"
+export RACE_RESULT_LOG=$RACE/results.txt RACE_FAIL_WRITTEN=$RACE/fail-written
+( cd "$RACE" && TMPDIR=$RACE/tmp "$RACE/bin-rz" test failpkg >"$RACE/fail.out" 2>&1 ) &
+fail_pid=$!
+# Start the passing run only after the failing child wrote FAIL, so the two
+# process lifetimes overlap deterministically rather than by luck.
+for _ in $(seq 200); do [ -e "$RACE/fail-written" ] && break; sleep 0.01; done
+( cd "$RACE" && TMPDIR=$RACE/tmp "$RACE/bin-rz" test passpkg >"$RACE/pass.out" 2>&1 ) &
+pass_pid=$!
+wait "$fail_pid"; fail_rc=$?
+wait "$pass_pid"; pass_rc=$?
+if [ ! -e "$RACE/fail-written" ]; then
+    echo "FAIL: test-concurrent-no-mask: failing child never ran: $(tail -3 "$RACE/fail.out")"
+    fails=$((fails+1))
+elif [ "$fail_rc" -eq 0 ]; then
+    echo "FAIL: test-concurrent-no-mask: failing run reported success (masked): $(tail -4 "$RACE/fail.out")"
+    fails=$((fails+1))
+elif [ "$pass_rc" -ne 0 ]; then
+    echo "FAIL: test-concurrent-no-mask: passing run reported failure: $(tail -4 "$RACE/pass.out")"
+    fails=$((fails+1))
+elif [ "$(sort -u "$RACE/results.txt" | wc -l)" -ne 2 ]; then
+    echo "FAIL: test-concurrent-unique-path: concurrent runs shared a result file: $(cat "$RACE/results.txt")"
+    fails=$((fails+1))
+else
+    echo "ok: test-concurrent-runs"
+fi
+unset RACE_RESULT_LOG RACE_FAIL_WRITTEN
+
 # No ./rz0 to delegate to: an error, not a silent success.
 mkdir -p "$TMP/empty"
 expect no-rz nonzero '' -- bash -c 'cd "$1" && exec "$2" run p' _ "$TMP/empty" "$BIN"
