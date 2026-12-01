@@ -1,0 +1,409 @@
+# config_read: the include-expanded view a config read works on.
+#
+# Parse every file a scope names, append its entries in order, and follow an
+# `include.path` or matching `includeIf.*` at the point it appears. A read
+# then asks this view for the last match, every match, or git's `--list`
+# rendering. lib.config parses one file and deliberately does not follow
+# includes; this is the caller-level policy its header names.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { path_dirname, path_join, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.config { ConfigFile, ConfigLevel, config_parse }
+
+import config_types {
+    ConfigFail,
+    ConfigSources,
+    MAX_INCLUDE_DEPTH,
+    byte_eq,
+    eq_ignore_case,
+    expand_tilde,
+    is_alpha,
+    is_key_char,
+    is_section_char,
+    lower_string,
+}
+
+# One expanded config entry, by the file it came from and its index there.
+struct EntryLoc
+    file: i64
+    index: i64
+
+# The include-expanded files and the order their entries appear in.
+pub struct Resolved
+    files: Vec<ConfigFile>
+    entries: Vec<EntryLoc>
+
+# An entry a read matched, viewing the parsed file that owns it.
+pub struct Match
+    value: StrView
+    file: StrView
+    has_value: bool
+
+# A full name split the way git splits it.
+pub struct Name
+    section: StrView
+    subsection: StrView
+    key: StrView
+    has_subsection: bool
+
+# A section name, for remove-section and rename-section.
+pub struct SectionName
+    section: StrView
+    subsection: StrView
+    has_subsection: bool
+
+# One directive that names another file to read.
+struct IncludeDirective
+    has_condition: bool
+    condition: String
+    path: String
+
+# ============================================================================
+# Building the include-expanded view a read works on
+# ============================================================================
+
+pub fn resolve_config(
+    scope: Scope,
+    follow: bool,
+    sources: @ConfigSources
+) -> Result<Resolved, ConfigFail>
+    var res: Resolved = Resolved { files: vec_new<ConfigFile>(), entries: vec_new<EntryLoc>() }
+    match scope
+        Scope.All =>
+            res.add_source(sources, ConfigLevel.System, sources.system.as_view(), 0, follow)?
+            for i in 0..sources.global.len()
+                let path = @sources.global[i]
+                res.add_source(sources, ConfigLevel.Global, path.as_view(), 0, follow)?
+            match sources.local
+                Some(local) =>
+                    res.add_source(sources, ConfigLevel.Repo, local.as_view(), 0, follow)?
+                None =>
+                    pass
+        Scope.System =>
+            res.add_source(sources, ConfigLevel.System, sources.system.as_view(), 0, follow)?
+        Scope.Global =>
+            for i in 0..sources.global.len()
+                let path = @sources.global[i]
+                res.add_source(sources, ConfigLevel.Global, path.as_view(), 0, follow)?
+        Scope.Local =>
+            match sources.local
+                Some(local) =>
+                    res.add_source(sources, ConfigLevel.Repo, local.as_view(), 0, follow)?
+                None =>
+                    return Err(ConfigFail.NoLocalRepository)
+        Scope.File(path) =>
+            res.add_source(sources, ConfigLevel.Repo, path, 0, follow)?
+    Ok(res)
+
+impl Resolved
+    # Parse `path` and append its entries, following an include at the point
+    # it appears. A missing file contributes nothing; an include cycle fails
+    # at depth 11 with git's message.
+    fn add_source(
+        self: @&Resolved,
+        sources: @ConfigSources,
+        level: ConfigLevel,
+        path: StrView,
+        depth: i64,
+        follow: bool
+    ) -> Result<(), ConfigFail>
+        let text: String = match read_file(path)
+            Ok(found) =>
+                found
+            Err(e) =>
+                match e
+                    NoEnt =>
+                        return Ok(())
+                    _ =>
+                        return Err(ConfigFail.ReadFile(string_from(path), e))
+        let parsed: ConfigFile = match config_parse(level, path, text.as_view())
+            Ok(file) =>
+                file
+            Err(e) =>
+                let described: String = e.describe()
+                return Err(ConfigFail.ParseFile(described))
+        let file: i64 = self.files.len()
+        self.files.push(parsed)
+        var index: i64 = 0
+        while index < self.files[file].entries.len()
+            self.entries.push(EntryLoc { file: file, index: index })
+            if follow
+                match self.include_at(file, index)
+                    Some(directive) =>
+                        let wanted: bool = not directive.has_condition or condition_matches(
+                            directive.condition.as_view(), sources
+                        )
+                        if wanted
+                            let child: String = resolve_include_path(
+                                path, directive.path.as_view(), sources.home_view()
+                            )
+                            if depth >= MAX_INCLUDE_DEPTH
+                                return Err(ConfigFail.IncludeDepth(child, string_from(path)))
+                            self.add_source(sources, level, child.as_view(), depth + 1, follow)?
+                    None =>
+                        pass
+            index += 1
+        Ok(())
+
+    # The include directive entry `index` of file `file` names, if it is one.
+    fn include_at(self: @&Resolved, file: i64, index: i64) -> Option<IncludeDirective>
+        let owner = @self.files[file]
+        let entry = @owner.entries[index]
+        if not entry.key.as_view().eq("path")
+            return None
+        let section: StrView = entry.section.as_view()
+        if section.eq("include") and not entry.has_subsection
+            return Some(IncludeDirective {
+                has_condition: false,
+                condition: string_new(),
+                path: string_from(entry.value.as_view())
+            })
+        if section.eq("includeif") and entry.has_subsection
+            return Some(IncludeDirective {
+                has_condition: true,
+                condition: string_from(entry.subsection.as_view()),
+                path: string_from(entry.value.as_view())
+            })
+        None
+
+    # The last entry matching `name`, or None.
+    pub fn find_last(self: @Resolved, name: @Name) -> Option<Match>
+        var found: bool = false
+        var result: Match = Match { value: "", file: "", has_value: false }
+        for fi in 0..self.files.len()
+            let file = @self.files[fi]
+            for ei in 0..file.entries.len()
+                let entry = @file.entries[ei]
+                if entry_matches(
+                    name,
+                    entry.section.as_view(),
+                    entry.has_subsection,
+                    entry.subsection.as_view(),
+                    entry.key.as_view()
+                )
+                    result = Match {
+                        value: entry.value.as_view(),
+                        file: file.path.as_view(),
+                        has_value: entry.has_value
+                    }
+                    found = true
+        if found then Some(result) else None
+
+    # Every entry matching `name`, in include-expanded file order.
+    pub fn collect_all(self: @Resolved, name: @Name) -> Vec<Match>
+        var out: Vec<Match> = vec_new<Match>()
+        for fi in 0..self.files.len()
+            let file = @self.files[fi]
+            for ei in 0..file.entries.len()
+                let entry = @file.entries[ei]
+                if entry_matches(
+                    name,
+                    entry.section.as_view(),
+                    entry.has_subsection,
+                    entry.subsection.as_view(),
+                    entry.key.as_view()
+                )
+                    out.push(Match {
+                        value: entry.value.as_view(),
+                        file: file.path.as_view(),
+                        has_value: entry.has_value
+                    })
+        out
+
+    # git's `--list` rendering of every expanded entry.
+    pub fn list_into(self: @Resolved, out: @&String)
+        for i in 0..self.entries.len()
+            let loc = @self.entries[i]
+            let file = @self.files[loc.file]
+            let entry = @file.entries[loc.index]
+            out.push_str(entry.section.as_view())
+            if entry.has_subsection
+                out.push('.')
+                out.push_str(entry.subsection.as_view())
+            out.push('.')
+            out.push_str(entry.key.as_view())
+            if entry.has_value
+                out.push('=')
+                out.push_str(entry.value.as_view())
+            out.push('\n')
+
+# ============================================================================
+# includeIf conditions
+# ============================================================================
+
+fn condition_matches(condition: StrView, sources: @ConfigSources) -> bool
+    let colon: i64 = condition.find_byte(':')
+    if colon >= condition.len
+        return false
+    let kind: StrView = condition.take(colon)
+    let pattern: StrView = condition.skip(colon + 1)
+    if kind.eq("gitdir") or kind.eq("gitdir/i")
+        let insensitive: bool = kind.eq("gitdir/i")
+        match sources.git_dir
+            Some(git_dir) =>
+                return gitdir_match(pattern, git_dir.as_view(), insensitive, sources.home_view())
+            None =>
+                return false
+    if kind.eq("onbranch")
+        match sources.branch
+            Some(branch) =>
+                return glob_match(pattern, branch.as_view(), false)
+            None =>
+                return false
+    false
+
+# git matches `gitdir:` against the `.git` path: `~/` expands, a trailing `/`
+# appends `**`, and a relative pattern matches in any directory.
+fn gitdir_match(
+    pattern: StrView,
+    git_dir: StrView,
+    insensitive: bool,
+    home: Option<StrView>
+) -> bool
+    var expanded: String = expand_tilde(pattern, home)
+    if expanded.as_view().ends_with("/")
+        expanded.push_str("**")
+    let full: StrView = expanded.as_view()
+    if full.len > 0 and full.get(0) == '/'
+        return glob_match(full, git_dir, insensitive)
+    var anywhere: String = string_new()
+    anywhere.push_str("**/")
+    anywhere.push_str(full)
+    if glob_match(anywhere.as_view(), git_dir, insensitive)
+        return true
+    glob_match(full, git_dir, insensitive)
+
+# fnmatch(3) with FNM_PATHNAME, plus `**` for a run that may cross `/`.
+fn glob_match(pattern: StrView, text: StrView, insensitive: bool) -> bool
+    glob_at(pattern, text, 0, 0, insensitive)
+
+fn glob_at(pattern: StrView, text: StrView, pi: i64, ti: i64, insensitive: bool) -> bool
+    if pi >= pattern.len
+        return ti >= text.len
+    let c: u8 = pattern.get(pi)
+    if c == '*'
+        var double: bool = false
+        var next: i64 = pi + 1
+        if pi + 1 < pattern.len and pattern.get(pi + 1) == '*'
+            double = true
+            next = pi + 2
+        var k: i64 = ti
+        loop
+            if glob_at(pattern, text, next, k, insensitive)
+                return true
+            if k >= text.len
+                return false
+            if not double and text.get(k) == '/'
+                return false
+            k += 1
+    if ti >= text.len
+        return false
+    if c == '?'
+        return text.get(ti) != '/' and glob_at(pattern, text, pi + 1, ti + 1, insensitive)
+    if byte_eq(c, text.get(ti), insensitive)
+        return glob_at(pattern, text, pi + 1, ti + 1, insensitive)
+    false
+
+# `~` and `~/` expanded against `home`; any other text unchanged.
+
+fn resolve_include_path(from_path: StrView, value: StrView, home: Option<StrView>) -> String
+    let expanded: String = expand_tilde(value, home)
+    if expanded.as_view().starts_with("/")
+        return expanded
+    let dir: StrView = path_dirname(from_path)
+    if dir.eq(".") or dir.len == 0
+        return expanded
+    path_join(dir, expanded.as_view())
+
+
+# ============================================================================
+# Names
+# ============================================================================
+
+pub fn parse_name(name: StrView) -> Result<Name, ConfigFail>
+    let first: i64 = name.find_byte('.')
+    if first >= name.len
+        return Err(ConfigFail.BadKey(name))
+    let section: StrView = name.take(first)
+    if section.len == 0
+        return Err(ConfigFail.BadKey(name))
+    let last: i64 = name.rfind(".")
+    let key: StrView = name.skip(last + 1)
+    if key.len == 0
+        return Err(ConfigFail.BadVariable(name))
+    if not valid_name_part(section) or not valid_key(key)
+        return Err(ConfigFail.InvalidKey(name))
+    if first == last
+        return Ok(Name {
+            section: section,
+            subsection: "",
+            key: key,
+            has_subsection: false
+        })
+    Ok(Name {
+        section: section,
+        subsection: name.slice(first + 1, last),
+        key: key,
+        has_subsection: true
+    })
+
+pub fn parse_section_name(name: StrView) -> SectionName
+    let first: i64 = name.find_byte('.')
+    if first >= name.len
+        return SectionName { section: name, subsection: "", has_subsection: false }
+    SectionName {
+        section: name.take(first),
+        subsection: name.skip(first + 1),
+        has_subsection: true
+    }
+
+impl SectionName
+    # True when every byte of the section part is one git allows.
+    pub fn is_valid(self: @SectionName) -> bool
+        if self.section.len == 0
+            return false
+        for c in self.section
+            if not is_section_char(c)
+                return false
+        true
+
+fn entry_matches(
+    name: @Name,
+    section: StrView,
+    has_subsection: bool,
+    subsection: StrView,
+    key: StrView
+) -> bool
+    if not eq_ignore_case(section, name.section)
+        return false
+    if not eq_ignore_case(key, name.key)
+        return false
+    if has_subsection != name.has_subsection
+        return false
+    if name.has_subsection and not subsection.eq(name.subsection)
+        return false
+    true
+
+fn valid_name_part(text: StrView) -> bool
+    if text.len == 0
+        return false
+    for c in text
+        if not is_section_char(c)
+            return false
+    true
+
+fn valid_key(text: StrView) -> bool
+    if text.len == 0
+        return false
+    if not is_alpha(text.get(0))
+        return false
+    for c in text
+        if not is_key_char(c)
+            return false
+    true

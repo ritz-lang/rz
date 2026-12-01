@@ -1,0 +1,676 @@
+# test/test_cmd_config.ritz - the `config` command against real git.
+#
+# Every test compares the command's streams and exit status with the git
+# 2.53.0 binary on the same fixture, or states the expected message from
+# what git printed. A git child runs with no host configuration, and a scope
+# it needs comes from a sandbox path in its environment.
+
+import ritzlib.fs {
+    mkdir,
+    path_basename,
+    path_join,
+    read_file,
+    remove_dir_all,
+    unlink,
+    write_file,
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { buf_eq, exec_capture, sandbox_path }
+
+import src.cmd_config {
+    ConfigRun,
+    ConfigSources,
+    config_sources_from_env,
+    run_config,
+    run_config_with,
+}
+
+const GIT: StrView = "/usr/bin/git"
+const DIR_MODE: i32 = 493
+
+# ============================================================================
+# Helpers
+# ============================================================================
+
+# git run with no host or system configuration of its own.
+fn clean_env() -> [2]StrView
+    ["GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"]
+
+# Sources in which nothing exists; a --file test names its own file.
+fn no_sources() -> ConfigSources
+    ConfigSources {
+        system: string_from("/nonexistent/ritz-deckard-gitconfig"),
+        global: vec_new<String>(),
+        local: None,
+        git_dir: None,
+        branch: None,
+        home: None
+    }
+
+# Run the command with no ambient sources; --file supplies everything.
+fn run(args: Span<StrView>) -> ConfigRun
+    let sources: ConfigSources = no_sources()
+    run_config_with(args, @sources)
+
+[[test_helper]]
+fn put(path: StrView, text: StrView)
+    match write_file(path, text)
+        Ok(_) =>
+            pass
+        Err(_) =>
+            assert false, "the fixture is writable"
+
+fn slurp(path: StrView) -> String
+    match read_file(path)
+        Ok(text) =>
+            text
+        Err(_) =>
+            string_new()
+
+fn remove_scratch(path: StrView)
+    match unlink(path)
+        Ok(_) =>
+            pass
+        Err(_) =>
+            pass
+
+# Join fixture pieces, one per logical line, so a long fixture stays readable.
+fn concat(parts: [StrView]) -> String
+    var out: String = string_new()
+    for part in parts
+        out.push_str(part)
+    out
+
+[[test_helper]]
+fn expect_ok(outcome: @ConfigRun, want: StrView)
+    assert outcome.status() == 0, "exit 0"
+    assert outcome.error().len == 0, "success writes no stderr"
+    assert outcome.output().eq(want), "stdout"
+
+[[test_helper]]
+fn expect_err(outcome: @ConfigRun, want_code: i32, want: StrView)
+    assert outcome.status() == want_code, "the exit status"
+    assert outcome.output().len == 0, "a failure writes no stdout"
+    assert outcome.error().eq(want), "stderr"
+
+[[test_helper]]
+fn expect_silent(outcome: @ConfigRun, want_code: i32)
+    assert outcome.status() == want_code, "the exit status"
+    assert outcome.output().len == 0, "no stdout"
+    assert outcome.error().len == 0, "no stderr"
+
+# git's exit status and combined output must match ours.
+[[test_helper]]
+fn git_matches(args: Span<StrView>, want_code: i32, want: StrView)
+    let env = clean_env()
+    git_matches_env(args, @env, want_code, want)
+
+[[test_helper]]
+fn git_matches_env(args: Span<StrView>, env: Span<StrView>, want_code: i32, want: StrView)
+    match exec_capture(GIT, args, env, "")
+        Ok(captured) =>
+            assert captured.status.exit_code == want_code, "git's exit status"
+            assert buf_eq(captured.output(), want.as_bytes()), "git's output"
+        Err(_) =>
+            assert false, "git runs"
+
+[[test_helper]]
+fn same_files(left: StrView, right: StrView)
+    let a: String = slurp(left)
+    let b: String = slurp(right)
+    assert a.as_view().eq(b.as_view()), "the written files match"
+
+# ============================================================================
+# Reads: get, get-all, list
+# ============================================================================
+
+[[test]]
+fn test_get_returns_the_last_value() -> i32
+    let path: String = sandbox_path("cfgcli_get", "cfg")
+    put(path.as_view(), "[f]\n\tk = one\n\tk = two\n")
+    let args: [4]StrView = ["--file", path.as_view(), "--get", "f.k"]
+    let ours: ConfigRun = run(@args)
+    expect_ok(@ours, "two\n")
+    let gargs: [5]StrView = ["config", "--file", path.as_view(), "--get", "f.k"]
+    git_matches(@gargs, 0, "two\n")
+    remove_scratch(path.as_view())
+    0
+
+[[test]]
+fn test_get_all_lists_every_value_in_order() -> i32
+    let path: String = sandbox_path("cfgcli_getall", "cfg")
+    put(path.as_view(), "[f]\n\tk = one\n\tk = two\n")
+    let args: [4]StrView = ["--file", path.as_view(), "--get-all", "f.k"]
+    let ours: ConfigRun = run(@args)
+    expect_ok(@ours, "one\ntwo\n")
+    let gargs: [5]StrView = ["config", "--file", path.as_view(), "--get-all", "f.k"]
+    git_matches(@gargs, 0, "one\ntwo\n")
+    remove_scratch(path.as_view())
+    0
+
+[[test]]
+fn test_missing_keys_are_status_one_silently() -> i32
+    let path: String = sandbox_path("cfgcli_missing", "cfg")
+    put(path.as_view(), "[f]\n\tk = one\n")
+    let get_args: [4]StrView = ["--file", path.as_view(), "--get", "f.nope"]
+    expect_silent(@run(@get_args), 1)
+    let all_args: [4]StrView = ["--file", path.as_view(), "--get-all", "f.nope"]
+    expect_silent(@run(@all_args), 1)
+    let gargs: [5]StrView = ["config", "--file", path.as_view(), "--get", "f.nope"]
+    git_matches(@gargs, 1, "")
+    remove_scratch(path.as_view())
+    0
+
+[[test]]
+fn test_list_matches_git_on_quoted_bare_and_escaped_values() -> i32
+    let path: String = sandbox_path("cfgcli_list", "cfg")
+    let fixture_parts: [7]StrView = [
+        "# comment\n[f]\n",
+        "\tq = \"a # b\"\n",
+        "\tn = a\\tb\n",
+        "\tbare\n",
+        "\tempty =\n",
+        "[Branch.Main]\n",
+        "\tmerge = refs/heads/main\n"
+    ]
+    let fixture: String = concat(@fixture_parts)
+    put(path.as_view(), fixture.as_view())
+    let args: [4]StrView = ["--file", path.as_view(), "--list", "--includes"]
+    let ours: ConfigRun = run(@args)
+    let gargs: [5]StrView = ["config", "--file", path.as_view(), "--includes", "--list"]
+    let env = clean_env()
+    match exec_capture(GIT, @gargs, @env, "")
+        Ok(captured) =>
+            assert ours.status() == 0, "exit 0"
+            assert ours.error().len == 0, "no stderr"
+            assert buf_eq(captured.output(), ours.output().as_bytes()), "the same list"
+        Err(_) =>
+            assert false, "git runs"
+    remove_scratch(path.as_view())
+    0
+
+# ============================================================================
+# Typed reads
+# ============================================================================
+
+[[test]]
+fn test_type_bool_matches_git() -> i32
+    let path: String = sandbox_path("cfgcli_bool", "cfg")
+    put(path.as_view(), "[b]\n\tbare\n\tempty =\n\tyes = YES\n\tno = off\n\tnumber = 2\n")
+    let bare: [5]StrView = ["--file", path.as_view(), "--type=bool", "--get", "b.bare"]
+    expect_ok(@run(@bare), "true\n")
+    let empty: [5]StrView = ["--file", path.as_view(), "--type=bool", "--get", "b.empty"]
+    expect_ok(@run(@empty), "false\n")
+    let number: [5]StrView = ["--file", path.as_view(), "--type=bool", "--get", "b.number"]
+    expect_ok(@run(@number), "true\n")
+    let gargs: [6]StrView = ["config", "--file", path.as_view(), "--type=bool", "--get", "b.number"]
+    git_matches(@gargs, 0, "true\n")
+    remove_scratch(path.as_view())
+    0
+
+[[test]]
+fn test_type_int_matches_git() -> i32
+    let path: String = sandbox_path("cfgcli_int", "cfg")
+    put(path.as_view(), "[i]\n\tv = 1k\n\tneg = -1g\n\thex = 0x10\n")
+    let kilo: [5]StrView = ["--file", path.as_view(), "--type=int", "--get", "i.v"]
+    expect_ok(@run(@kilo), "1024\n")
+    let negative: [5]StrView = ["--file", path.as_view(), "--type=int", "--get", "i.neg"]
+    expect_ok(@run(@negative), "-1073741824\n")
+    let gargs: [6]StrView = ["config", "--file", path.as_view(), "--type=int", "--get", "i.v"]
+    git_matches(@gargs, 0, "1024\n")
+    remove_scratch(path.as_view())
+    0
+
+[[test]]
+fn test_type_path_expands_home_and_matches_git() -> i32
+    let path: String = sandbox_path("cfgcli_path", "cfg")
+    put(path.as_view(), "[p]\n\tv = ~/foo\n\trel = a/b\n")
+    var sources: ConfigSources = no_sources()
+    sources.home = Some(string_from("/home/tester"))
+    let args: [5]StrView = ["--file", path.as_view(), "--type=path", "--get", "p.v"]
+    expect_ok(@run_config_with(@args, @sources), "/home/tester/foo\n")
+    let relative: [5]StrView = ["--file", path.as_view(), "--type=path", "--get", "p.rel"]
+    expect_ok(@run_config_with(@relative, @sources), "a/b\n")
+    let env: [3]StrView = [
+        "HOME=/home/tester",
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null"
+    ]
+    let gargs: [6]StrView = ["config", "--file", path.as_view(), "--type=path", "--get", "p.v"]
+    git_matches_env(@gargs, @env, 0, "/home/tester/foo\n")
+    remove_scratch(path.as_view())
+    0
+
+[[test]]
+fn test_bad_bool_matches_git() -> i32
+    let path: String = sandbox_path("cfgcli_badbool", "cfg")
+    put(path.as_view(), "[b]\n\tv = maybe\n")
+    let expected: StrView = "fatal: bad boolean config value 'maybe' for 'b.v'\n"
+    let args: [5]StrView = ["--file", path.as_view(), "--type=bool", "--get", "b.v"]
+    expect_err(@run(@args), 128, expected)
+    let gargs: [6]StrView = ["config", "--file", path.as_view(), "--type=bool", "--get", "b.v"]
+    git_matches(@gargs, 128, expected)
+    remove_scratch(path.as_view())
+    0
+
+[[test]]
+fn test_bad_int_matches_git() -> i32
+    let path: String = sandbox_path("cfgcli_badint", "cfg")
+    put(path.as_view(), "[i]\n\tv = 1kb\n")
+    var expected: String = string_new()
+    format_into(@&expected, "fatal: bad numeric config value '1kb' for 'i.v'")
+    format_into(@&expected, " in file {path.as_view()}: invalid unit\n")
+    let want: StrView = expected.as_view()
+    let args: [5]StrView = ["--file", path.as_view(), "--type=int", "--get", "i.v"]
+    expect_err(@run(@args), 128, want)
+    let gargs: [6]StrView = ["config", "--file", path.as_view(), "--type=int", "--get", "i.v"]
+    git_matches(@gargs, 128, want)
+    remove_scratch(path.as_view())
+    0
+
+# ============================================================================
+# Writes
+# ============================================================================
+
+# A fixture git re-serialises to the same bytes K6's in-place edit leaves.
+fn edit_fixture() -> StrView
+    "[core]\n\teditor = vim\n\tname = x\n[other]\n\ta = 1\n\tb = 2\n"
+
+[[test]]
+fn test_set_replaces_one_value_and_matches_git() -> i32
+    let ours_path: String = sandbox_path("cfgcli_set", "ours")
+    let git_path: String = sandbox_path("cfgcli_set", "git")
+    put(ours_path.as_view(), edit_fixture())
+    put(git_path.as_view(), edit_fixture())
+    let args: [5]StrView = ["--file", ours_path.as_view(), "--set", "core.editor", "nano"]
+    expect_ok(@run(@args), "")
+    let gargs: [5]StrView = ["config", "--file", git_path.as_view(), "core.editor", "nano"]
+    git_matches(@gargs, 0, "")
+    same_files(ours_path.as_view(), git_path.as_view())
+    remove_scratch(ours_path.as_view())
+    remove_scratch(git_path.as_view())
+    0
+
+[[test]]
+fn test_set_creates_a_missing_file() -> i32
+    let ours_path: String = sandbox_path("cfgcli_create", "ours")
+    let git_path: String = sandbox_path("cfgcli_create", "git")
+    remove_scratch(ours_path.as_view())
+    remove_scratch(git_path.as_view())
+    let args: [5]StrView = ["--file", ours_path.as_view(), "--set", "f.k", "v"]
+    expect_ok(@run(@args), "")
+    let gargs: [5]StrView = ["config", "--file", git_path.as_view(), "f.k", "v"]
+    git_matches(@gargs, 0, "")
+    same_files(ours_path.as_view(), git_path.as_view())
+    remove_scratch(ours_path.as_view())
+    remove_scratch(git_path.as_view())
+    0
+
+[[test]]
+fn test_set_on_multiple_values_fails_like_git() -> i32
+    let path: String = sandbox_path("cfgcli_multiset", "cfg")
+    put(path.as_view(), "[m]\n\tk = one\n\tk = two\n")
+    let expected_parts: [3]StrView = [
+        "warning: m.k has multiple values\n",
+        "error: cannot overwrite multiple values with a single value\n",
+        "       Use a regexp, --add or --replace-all to change m.k.\n"
+    ]
+    let expected_text: String = concat(@expected_parts)
+    let expected: StrView = expected_text.as_view()
+    let args: [5]StrView = ["--file", path.as_view(), "--set", "m.k", "three"]
+    expect_err(@run(@args), 5, expected)
+    let gargs: [5]StrView = ["config", "--file", path.as_view(), "m.k", "three"]
+    git_matches(@gargs, 5, expected)
+    remove_scratch(path.as_view())
+    0
+
+[[test]]
+fn test_add_appends_and_matches_git() -> i32
+    let ours_path: String = sandbox_path("cfgcli_add", "ours")
+    let git_path: String = sandbox_path("cfgcli_add", "git")
+    put(ours_path.as_view(), edit_fixture())
+    put(git_path.as_view(), edit_fixture())
+    let args: [5]StrView = ["--file", ours_path.as_view(), "--add", "core.z", "9"]
+    expect_ok(@run(@args), "")
+    let gargs: [6]StrView = ["config", "--file", git_path.as_view(), "--add", "core.z", "9"]
+    git_matches(@gargs, 0, "")
+    same_files(ours_path.as_view(), git_path.as_view())
+    remove_scratch(ours_path.as_view())
+    remove_scratch(git_path.as_view())
+    0
+
+[[test]]
+fn test_unset_removes_one_line_and_matches_git() -> i32
+    let ours_path: String = sandbox_path("cfgcli_unset", "ours")
+    let git_path: String = sandbox_path("cfgcli_unset", "git")
+    put(ours_path.as_view(), edit_fixture())
+    put(git_path.as_view(), edit_fixture())
+    let args: [4]StrView = ["--file", ours_path.as_view(), "--unset", "core.editor"]
+    expect_ok(@run(@args), "")
+    let gargs: [5]StrView = ["config", "--file", git_path.as_view(), "--unset", "core.editor"]
+    git_matches(@gargs, 0, "")
+    same_files(ours_path.as_view(), git_path.as_view())
+    remove_scratch(ours_path.as_view())
+    remove_scratch(git_path.as_view())
+    0
+
+[[test]]
+fn test_unset_missing_is_status_five_silently() -> i32
+    let path: String = sandbox_path("cfgcli_unsetmissing", "cfg")
+    put(path.as_view(), edit_fixture())
+    let args: [4]StrView = ["--file", path.as_view(), "--unset", "core.nope"]
+    expect_silent(@run(@args), 5)
+    let gargs: [5]StrView = ["config", "--file", path.as_view(), "--unset", "core.nope"]
+    git_matches(@gargs, 5, "")
+    remove_scratch(path.as_view())
+    0
+
+[[test]]
+fn test_unset_on_multiple_values_warns_and_fails() -> i32
+    let path: String = sandbox_path("cfgcli_unsetmulti", "cfg")
+    put(path.as_view(), "[m]\n\tk = one\n\tk = two\n")
+    let expected: StrView = "warning: m.k has multiple values\n"
+    let args: [4]StrView = ["--file", path.as_view(), "--unset", "m.k"]
+    expect_err(@run(@args), 5, expected)
+    let gargs: [5]StrView = ["config", "--file", path.as_view(), "--unset", "m.k"]
+    git_matches(@gargs, 5, expected)
+    remove_scratch(path.as_view())
+    0
+
+[[test]]
+fn test_unset_all_removes_every_value_and_matches_git() -> i32
+    let ours_path: String = sandbox_path("cfgcli_unsetall", "ours")
+    let git_path: String = sandbox_path("cfgcli_unsetall", "git")
+    put(ours_path.as_view(), "[o]\n\ta = 1\n\tb = 2\n")
+    put(git_path.as_view(), "[o]\n\ta = 1\n\tb = 2\n")
+    let args: [4]StrView = ["--file", ours_path.as_view(), "--unset-all", "o.a"]
+    expect_ok(@run(@args), "")
+    let gargs: [5]StrView = ["config", "--file", git_path.as_view(), "--unset-all", "o.a"]
+    git_matches(@gargs, 0, "")
+    same_files(ours_path.as_view(), git_path.as_view())
+    remove_scratch(ours_path.as_view())
+    remove_scratch(git_path.as_view())
+    0
+
+# ============================================================================
+# Section removal and renaming
+# ============================================================================
+
+[[test]]
+fn test_remove_section_matches_git() -> i32
+    let ours_path: String = sandbox_path("cfgcli_rmsect", "ours")
+    let git_path: String = sandbox_path("cfgcli_rmsect", "git")
+    put(ours_path.as_view(), edit_fixture())
+    put(git_path.as_view(), edit_fixture())
+    let args: [4]StrView = ["--file", ours_path.as_view(), "--remove-section", "other"]
+    expect_ok(@run(@args), "")
+    let gargs: [5]StrView = ["config", "--file", git_path.as_view(), "--remove-section", "other"]
+    git_matches(@gargs, 0, "")
+    same_files(ours_path.as_view(), git_path.as_view())
+    remove_scratch(ours_path.as_view())
+    remove_scratch(git_path.as_view())
+    0
+
+[[test]]
+fn test_remove_missing_section_is_fatal() -> i32
+    let path: String = sandbox_path("cfgcli_rmsectmissing", "cfg")
+    put(path.as_view(), edit_fixture())
+    let expected: StrView = "fatal: no such section: nope\n"
+    let args: [4]StrView = ["--file", path.as_view(), "--remove-section", "nope"]
+    expect_err(@run(@args), 128, expected)
+    let gargs: [5]StrView = ["config", "--file", path.as_view(), "--remove-section", "nope"]
+    git_matches(@gargs, 128, expected)
+    remove_scratch(path.as_view())
+    0
+
+[[test]]
+fn test_rename_section_matches_git() -> i32
+    let ours_path: String = sandbox_path("cfgcli_rnsect", "ours")
+    let git_path: String = sandbox_path("cfgcli_rnsect", "git")
+    put(ours_path.as_view(), edit_fixture())
+    put(git_path.as_view(), edit_fixture())
+    let args: [5]StrView = ["--file", ours_path.as_view(), "--rename-section", "core", "b.c"]
+    expect_ok(@run(@args), "")
+    let gargs: [6]StrView = [
+        "config", "--file", git_path.as_view(), "--rename-section", "core", "b.c"
+    ]
+    git_matches(@gargs, 0, "")
+    same_files(ours_path.as_view(), git_path.as_view())
+    remove_scratch(ours_path.as_view())
+    remove_scratch(git_path.as_view())
+    0
+
+[[test]]
+fn test_rename_to_an_invalid_section_name_fails() -> i32
+    let path: String = sandbox_path("cfgcli_rnbad", "cfg")
+    put(path.as_view(), edit_fixture())
+    let expected: StrView = "error: invalid section name: b c\n"
+    let args: [5]StrView = ["--file", path.as_view(), "--rename-section", "core", "b c"]
+    expect_err(@run(@args), 255, expected)
+    let gargs: [6]StrView = ["config", "--file", path.as_view(), "--rename-section", "core", "b c"]
+    git_matches(@gargs, 255, expected)
+    remove_scratch(path.as_view())
+    0
+
+# ============================================================================
+# Includes
+# ============================================================================
+
+[[test]]
+fn test_includes_expand_in_the_order_git_uses() -> i32
+    let main_path: String = sandbox_path("cfgcli_inc", "main")
+    let child_path: String = sandbox_path("cfgcli_inc", "child")
+    let child_name: StrView = path_basename(child_path.as_view())
+    put(child_path.as_view(), "[inc]\n\tv = child\n")
+    var text: String = string_new()
+    format_into(
+        @&text,
+        "[core]\n\ta = main1\n[include]\n\tpath = {child_name}\n[core]\n\tb = main2\n"
+    )
+    put(main_path.as_view(), text.as_view())
+    let args: [4]StrView = ["--file", main_path.as_view(), "--includes", "--list"]
+    let ours: ConfigRun = run(@args)
+    let gargs: [5]StrView = ["config", "--file", main_path.as_view(), "--includes", "--list"]
+    let env = clean_env()
+    match exec_capture(GIT, @gargs, @env, "")
+        Ok(captured) =>
+            assert ours.status() == 0, "exit 0"
+            assert ours.error().len == 0, "no stderr"
+            assert buf_eq(captured.output(), ours.output().as_bytes()), "the same expanded list"
+        Err(_) =>
+            assert false, "git runs"
+    let got_args: [5]StrView = ["--file", main_path.as_view(), "--includes", "--get", "inc.v"]
+    let got_run: ConfigRun = run(@got_args)
+    let got: StrView = got_run.output()
+    assert got.eq("child\n"), "the included value wins the lookup"
+    remove_scratch(main_path.as_view())
+    remove_scratch(child_path.as_view())
+    0
+
+[[test]]
+fn test_include_cycle_is_fatal_with_gits_message() -> i32
+    # A two-file cycle: at depth 10 the command is reading `a` and tries `b`.
+    # The pair in the message therefore pins the limit; an off-by-one swaps it.
+    let a_path: String = sandbox_path("cfgcli_cycle", "a")
+    let b_path: String = sandbox_path("cfgcli_cycle", "b")
+    var a_text: String = string_new()
+    format_into(@&a_text, "[include]\n\tpath = {path_basename(b_path.as_view())}\n")
+    var b_text: String = string_new()
+    format_into(@&b_text, "[include]\n\tpath = {path_basename(a_path.as_view())}\n")
+    put(a_path.as_view(), a_text.as_view())
+    put(b_path.as_view(), b_text.as_view())
+    var expected: String = string_new()
+    format_into(@&expected, "fatal: exceeded maximum include depth (10) while including\n")
+    format_into(@&expected, "\t{b_path.as_view()}\nfrom\n\t{a_path.as_view()}\n")
+    expected.push_str("This might be due to circular includes.\n")
+    let want: StrView = expected.as_view()
+    let args: [5]StrView = ["--file", a_path.as_view(), "--includes", "--get", "x.y"]
+    expect_err(@run(@args), 128, want)
+    let gargs: [6]StrView = ["config", "--file", a_path.as_view(), "--includes", "--get", "x.y"]
+    git_matches(@gargs, 128, want)
+    remove_scratch(a_path.as_view())
+    remove_scratch(b_path.as_view())
+    0
+
+[[test]]
+fn test_include_if_gitdir_selects_by_the_repository() -> i32
+    let config_path: String = sandbox_path("cfgcli_ifgit", "config")
+    let child_path: String = sandbox_path("cfgcli_ifgit", "child")
+    let git_dir: String = sandbox_path("cfgcli_ifgit", "gitdir")
+    let child_name: StrView = path_basename(child_path.as_view())
+    put(child_path.as_view(), "[inc]\n\tv = matched\n")
+    var text: String = string_new()
+    format_into(
+        @&text,
+        "[includeIf \"gitdir:{git_dir.as_view()}\"]\n\tpath = {child_name}\n"
+    )
+    put(config_path.as_view(), text.as_view())
+    let args: [5]StrView = ["--file", config_path.as_view(), "--includes", "--get", "inc.v"]
+    var matched: ConfigSources = no_sources()
+    matched.git_dir = Some(git_dir)
+    expect_ok(@run_config_with(@args, @matched), "matched\n")
+    var unmatched: ConfigSources = no_sources()
+    unmatched.git_dir = Some(string_from("/somewhere/else/.git"))
+    expect_silent(@run_config_with(@args, @unmatched), 1)
+    remove_scratch(config_path.as_view())
+    remove_scratch(child_path.as_view())
+    0
+
+[[test]]
+fn test_include_if_onbranch_selects_by_the_branch() -> i32
+    let config_path: String = sandbox_path("cfgcli_ifbranch", "config")
+    let child_path: String = sandbox_path("cfgcli_ifbranch", "child")
+    let child_name: StrView = path_basename(child_path.as_view())
+    put(child_path.as_view(), "[inc]\n\tv = onbranch\n")
+    var text: String = string_new()
+    format_into(@&text, "[includeIf \"onbranch:master\"]\n\tpath = {child_name}\n")
+    put(config_path.as_view(), text.as_view())
+    let args: [5]StrView = ["--file", config_path.as_view(), "--includes", "--get", "inc.v"]
+    var master: ConfigSources = no_sources()
+    master.branch = Some(string_from("master"))
+    expect_ok(@run_config_with(@args, @master), "onbranch\n")
+    var feature: ConfigSources = no_sources()
+    feature.branch = Some(string_from("feature"))
+    expect_silent(@run_config_with(@args, @feature), 1)
+    remove_scratch(config_path.as_view())
+    remove_scratch(child_path.as_view())
+    0
+
+# ============================================================================
+# Scopes: local, global, system
+# ============================================================================
+
+[[test]]
+fn test_local_scope_reads_the_repository_config() -> i32
+    let repo: String = sandbox_path("cfgcli_local", "repo")
+    match mkdir(repo.as_view(), DIR_MODE)
+        Ok(_) =>
+            pass
+        Err(_) =>
+            assert false, "the repository directory is creatable"
+    let init_args: [3]StrView = ["init", "-q", repo.as_view()]
+    git_matches(@init_args, 0, "")
+    let config_path: String = path_join(repo.as_view(), ".git/config")
+    put(config_path.as_view(), "[core]\n\trepositoryformatversion = 0\n[loc]\n\tv = local\n")
+    var sources: ConfigSources = no_sources()
+    sources.local = Some(config_path.clone())
+    sources.git_dir = Some(path_join(repo.as_view(), ".git"))
+    let args: [3]StrView = ["--local", "--get", "loc.v"]
+    expect_ok(@run_config_with(@args, @sources), "local\n")
+    let gargs: [6]StrView = ["-C", repo.as_view(), "config", "--local", "--get", "loc.v"]
+    git_matches(@gargs, 0, "local\n")
+    let write_args: [4]StrView = ["--local", "--set", "loc.v", "changed"]
+    expect_ok(@run_config_with(@write_args, @sources), "")
+    let after: String = slurp(config_path.as_view())
+    assert after.as_view().contains("\tv = changed\n"), "the local write lands"
+    match remove_dir_all(repo.as_view())
+        Ok(_) =>
+            pass
+        Err(_) =>
+            pass
+    0
+
+[[test]]
+fn test_local_scope_outside_a_repository_is_fatal() -> i32
+    let expected: StrView = "fatal: --local can only be used inside a git repository\n"
+    let args: [3]StrView = ["--local", "--get", "x.y"]
+    expect_err(@run(@args), 128, expected)
+    0
+
+[[test]]
+fn test_global_scope_matches_git_for_read_and_write() -> i32
+    let ours_path: String = sandbox_path("cfgcli_global", "ours")
+    let git_path: String = sandbox_path("cfgcli_global", "git")
+    put(ours_path.as_view(), "[g]\n\ta = 1\n\tb = 2\n")
+    put(git_path.as_view(), "[g]\n\ta = 1\n\tb = 2\n")
+    var sources: ConfigSources = no_sources()
+    var globals: Vec<String> = vec_new<String>()
+    globals.push(ours_path.clone())
+    sources.global = globals
+    var global_env: String = string_new()
+    format_into(@&global_env, "GIT_CONFIG_GLOBAL={git_path.as_view()}")
+    let env: [2]StrView = ["GIT_CONFIG_NOSYSTEM=1", global_env.as_view()]
+    let read_args: [3]StrView = ["--global", "--get", "g.a"]
+    expect_ok(@run_config_with(@read_args, @sources), "1\n")
+    let gread: [4]StrView = ["config", "--global", "--get", "g.a"]
+    git_matches_env(@gread, @env, 0, "1\n")
+    let write_args: [4]StrView = ["--global", "--set", "g.a", "2"]
+    expect_ok(@run_config_with(@write_args, @sources), "")
+    let gwrite: [4]StrView = ["config", "--global", "g.a", "2"]
+    git_matches_env(@gwrite, @env, 0, "")
+    same_files(ours_path.as_view(), git_path.as_view())
+    remove_scratch(ours_path.as_view())
+    remove_scratch(git_path.as_view())
+    0
+
+[[test]]
+fn test_system_scope_reads_the_system_file() -> i32
+    let path: String = sandbox_path("cfgcli_system", "cfg")
+    put(path.as_view(), "[s]\n\ta = 7\n")
+    var sources: ConfigSources = no_sources()
+    sources.system = path.clone()
+    let args: [3]StrView = ["--system", "--get", "s.a"]
+    expect_ok(@run_config_with(@args, @sources), "7\n")
+    var system_env: String = string_new()
+    format_into(@&system_env, "GIT_CONFIG_SYSTEM={path.as_view()}")
+    let env: [2]StrView = ["GIT_CONFIG_NOSYSTEM=1", system_env.as_view()]
+    let gargs: [4]StrView = ["config", "--system", "--get", "s.a"]
+    git_matches_env(@gargs, @env, 0, "7\n")
+    remove_scratch(path.as_view())
+    0
+
+# ============================================================================
+# Names and environment
+# ============================================================================
+
+[[test]]
+fn test_bad_names_report_gits_messages() -> i32
+    let no_dot: [2]StrView = ["--get", "nosection"]
+    expect_err(@run(@no_dot), 1, "error: key does not contain a section: nosection\n")
+    let no_key: [2]StrView = ["--get", "f."]
+    expect_err(@run(@no_key), 1, "error: key does not contain variable name: f.\n")
+    let bad_key: [2]StrView = ["--get", "f.bad key"]
+    expect_err(@run(@bad_key), 1, "error: invalid key: f.bad key\n")
+    0
+
+[[test]]
+fn test_sources_from_env_names_a_system_path() -> i32
+    let sources: ConfigSources = config_sources_from_env()
+    assert sources.system.len() > 0, "there is always a system config path"
+    0
+
+[[test]]
+fn test_run_config_uses_the_process_sources() -> i32
+    # The env-driven entry point still honours an explicit --file, so the test
+    # needs no host configuration.
+    let path: String = sandbox_path("cfgcli_entry", "cfg")
+    put(path.as_view(), "[f]\n\tk = v\n")
+    let args: [4]StrView = ["--file", path.as_view(), "--get", "f.k"]
+    let outcome: ConfigRun = run_config(@args)
+    expect_ok(@outcome, "v\n")
+    remove_scratch(path.as_view())
+    0
