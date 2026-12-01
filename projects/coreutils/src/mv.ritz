@@ -1,0 +1,141 @@
+# mv: move a file or directory, across filesystems when needed.
+#
+# A same-filesystem move is rename(2). When the kernel refuses with EXDEV the
+# entry is copied and the source removed; a copy that fails part-way removes
+# the partial destination. An existing destination is refused unless -f is
+# given. Links move as links.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs {
+    is_dir, lstat, mode_is_dir, path_basename, path_join,
+    remove_dir_all, rename, unlink
+}
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import coreutils.cp { CpError, copy_path }
+import coreutils.tool { EXIT_FAIL, EXIT_OK, EXIT_USAGE, ToolOutput, help_output, wants_help }
+
+const MV_USAGE: StrView = "mv: move files and directories\nusage: mv [-f] SOURCE... DEST\n"
+const EXDEV: i32 = 18
+
+# Why one move failed.
+pub enum MvError
+    Missing(StrView)            # the source is absent
+    Exists(StrView)             # the destination is there and -f was not given
+    Copy(String)                # the cross-filesystem copy failed; the reason
+    Io(StrView, Errno)          # the kernel refused rename or unlink
+
+impl MvError
+    # The message for `err`, ending in a newline.
+    pub fn describe(self: MvError) -> String
+        var out: String = string_new()
+        match self
+            Missing(path) => format_into(@&out, "mv: {path}: No such file or directory\n")
+            Exists(path) => format_into(@&out, "mv: {path}: File exists\n")
+            Copy(why) =>
+                out.push_str(why.as_view())
+                pass
+            Io(path, e) =>
+                let why: StrView = e.message()
+                format_into(@&out, "mv: {path}: {why}\n")
+        out
+
+fn target_exists(path: StrView) -> bool
+    match lstat(path)
+        Ok(_) => true
+        Err(_) => false
+
+# Remove `path` after a successful copy: a tree with remove_dir_all, anything
+# else (a link included) with unlink.
+fn remove_source(path: StrView, is_tree: bool) -> Result<(), Errno>
+    if is_tree
+        return remove_dir_all(path)
+    unlink(path)?
+    Ok(())
+
+# Undo a partial cross-filesystem copy. Best effort: the copy's own error is
+# what the caller reports.
+fn rollback(path: StrView, is_tree: bool)
+    if is_tree
+        match remove_dir_all(path)
+            Ok(_) => pass
+            Err(_) => pass
+    else
+        match unlink(path)
+            Ok(_) => pass
+            Err(_) => pass
+
+# Move `src` to `dest`; into `dest` when it is a directory. `force` replaces
+# an existing destination.
+fn move_one(src: StrView, dest: StrView, force: bool) -> Result<(), MvError>
+    let st = match lstat(src)
+        Ok(s) => s
+        Err(e) =>
+            if e.code() == Errno.NoEnt.code()
+                return Err(MvError.Missing(src))
+            return Err(MvError.Io(src, e))
+    let is_tree: bool = mode_is_dir(st.st_mode)
+    var target: StrView = dest
+    var joined: String = string_new()
+    if is_dir(dest)
+        joined = path_join(dest, path_basename(src))
+        target = joined.as_view()
+    if not force and target_exists(target)
+        return Err(MvError.Exists(target))
+    match rename(src, target)
+        Ok(_) => return Ok(())
+        Err(e) =>
+            if e.code() != EXDEV
+                return Err(MvError.Io(target, e))
+    match copy_path(src, target, true)
+        Ok(_) => pass
+        Err(ce) =>
+            let why: String = ce.describe()
+            rollback(target, is_tree)
+            return Err(MvError.Copy(why))
+    match remove_source(src, is_tree)
+        Ok(_) => Ok(())
+        Err(e) => Err(MvError.Io(src, e))
+
+# `mv`'s output for `args` (argv, including the program name).
+pub fn mv_collect(args: Span<StrView>) -> ToolOutput
+    if wants_help(args)
+        return help_output(MV_USAGE)
+    var force: bool = false
+    var first: i64 = 1
+    while first < args.len
+        let tok: StrView = args[first]
+        if not tok.starts_with("-") or tok.eq("-")
+            break
+        if tok.eq("--")
+            first += 1
+            break
+        if tok.eq("-f")
+            force = true
+            first += 1
+            continue
+        var err: String = string_new()
+        format_into(@&err, "mv: unknown flag {tok}\n")
+        err.push_str(MV_USAGE)
+        return ToolOutput { status: EXIT_USAGE, out: string_new(), err: err }
+    if args.len - first < 2
+        var err: String = string_new()
+        err.push_str("mv: missing destination\n")
+        err.push_str(MV_USAGE)
+        return ToolOutput { status: EXIT_USAGE, out: string_new(), err: err }
+    let dest: StrView = args[args.len - 1]
+    if args.len - first > 2 and not is_dir(dest)
+        let why: String = MvError.Exists(dest).describe()
+        return ToolOutput { status: EXIT_FAIL, out: string_new(), err: why }
+    var err: String = string_new()
+    var status: i32 = EXIT_OK
+    for i in first..args.len - 1
+        match move_one(args[i], dest, force)
+            Ok(_) => pass
+            Err(e) =>
+                let why: String = e.describe()
+                err.push_str(why.as_view())
+                status = EXIT_FAIL
+    ToolOutput { status: status, out: string_new(), err: err }
