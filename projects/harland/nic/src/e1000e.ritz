@@ -459,6 +459,184 @@ pub fn up_error_name(e: UpError) -> StrView
         UpError.Phy(p) => phy_error_name(p)
 
 # ============================================================================
+# The PCH register sequence, over any `Regs`
+# ============================================================================
+#
+# The I218-V's MAC reset is a sequence of polled handshakes around SWFLAG,
+# CTRL.RST/PHY_RST and the PHY. netd runs it in bring-up and the kernel runs
+# it on the same window when it probes the NIC or quiesces it after netd's
+# death, so it is one free function over `trait Regs` (E1000E.md "Reset",
+# "Kernel side") rather than a method only the driver can reach.
+
+# How a PCH MAC reset ended: one variant per watchpoint, so each caller
+# reports the wait that ran out.
+pub enum PchReset
+    Done
+    Phy(PhyError)                    # SWFLAG around the reset, or the PHY-accessible check, failed
+    Reset                            # CTRL.RST never self-cleared
+    LanInit                          # STATUS.LAN_INIT_DONE never set after a PHY reset
+    PhyAccess                        # the PHY never answered after the reset
+
+# Whether `bit` of `off` read clear within `polls` reads.
+fn poll_clear<R: Regs>(regs: @&R, off: u32, bit: u32, polls: u32) -> bool
+    for i in 0..polls
+        if (regs.rd(off) & bit) == 0
+            return true
+    false
+
+# Whether `bit` of `off` read set within `polls` reads.
+fn poll_set<R: Regs>(regs: @&R, off: u32, bit: u32, polls: u32) -> bool
+    for i in 0..polls
+        if (regs.rd(off) & bit) != 0
+            return true
+    false
+
+fn bits_set<R: Regs>(regs: @&R, off: u32, bits: u32)
+    regs.wr(off, regs.rd(off) | bits)
+
+fn bits_clear<R: Regs>(regs: @&R, off: u32, bits: u32)
+    regs.wr(off, regs.rd(off) & (0xFFFFFFFF ^ bits))
+
+# A fixed wait of `ms` milliseconds: STATUS read READS_PER_MS times a
+# millisecond (netd has no clock in bring-up).
+fn reads_delay<R: Regs>(regs: @&R, ms: u32)
+    for i in 0..ms * READS_PER_MS
+        regs.rd(REG_STATUS)
+
+# One MDIC operation `cmd`: write it, wait for ready, check the error bit.
+# Returns the MDIC value it completed with.
+fn mdic_op<R: Regs>(regs: @&R, cmd: u32) -> Result<u32, PhyError>
+    regs.wr(REG_MDIC, cmd)
+    for i in 0..MDIC_POLLS
+        let v: u32 = regs.rd(REG_MDIC)
+        if (v & MDIC_READY) != 0
+            if (v & MDIC_ERROR) != 0
+                return Err(PhyError.Device)
+            return Ok(v)
+    Err(PhyError.Timeout)
+
+# The MDIC PHY address of `page` on the PCH: 2 for page 0 and 1 for pages
+# 768 and up, but page 800 (Linux e1000_get_phy_addr_for_hv_page).
+fn pch_phy_addr(page: u16) -> Option<u32>
+    if page == 0
+        return Some(PCH_PHY_ADDR)
+    if page >= HV_INTC_FC_PAGE_START and page != BM_WUC_PAGE
+        return Some(PHY_ADDR)
+    None
+
+# One PHY access with SWFLAG held: register 31 at address 1 takes the page
+# first when `reg` is past the shared MII set (Linux
+# __e1000_read_phy_reg_hv), then MDIC at the page's address.
+fn pch_phy_locked<R: Regs>(regs: @&R, page: u16, reg: u32, op: u32, v: u16) -> Result<u16, PhyError>
+    let addr: u32 = match pch_phy_addr(page)
+        Some(a) => a
+        None => return Err(PhyError.Page)
+    if reg > MAX_PHY_MULTI_PAGE_REG
+        mdic_op(regs, MDIC_OP_WRITE | (PHY_PAGE_SELECT << MDIC_REG_SHIFT) | (PHY_ADDR << MDIC_PHY_SHIFT) | ((page as u32) << PHY_PAGE_SHIFT))?
+    let got: u32 = mdic_op(regs, op | (reg << MDIC_REG_SHIFT) | (addr << MDIC_PHY_SHIFT) | (v as u32))?
+    Ok((got & 0xFFFF) as u16)
+
+# Take the PCH's SWFLAG, which the ME shares (Linux
+# e1000_acquire_swflag_ich8lan): wait up to 100 ms for whoever holds it to
+# let go, set it once, and wait up to 1 s for it to read back; when it never
+# does, clear it again.
+fn pch_swflag_acquire<R: Regs>(regs: @&R) -> Result<(), PhyError>
+    if not poll_clear(regs, REG_EXTCNF_CTRL, EXTCNF_SWFLAG, READS_PER_MS * SWFLAG_FREE_MS)
+        return Err(PhyError.Busy)
+    bits_set(regs, REG_EXTCNF_CTRL, EXTCNF_SWFLAG)
+    if poll_set(regs, REG_EXTCNF_CTRL, EXTCNF_SWFLAG, READS_PER_MS * SWFLAG_MS)
+        return Ok(())
+    pch_swflag_release(regs)
+    Err(PhyError.Ownership)
+
+# Let go of the flag: the same bit on both parts.
+fn pch_swflag_release<R: Regs>(regs: @&R)
+    bits_clear(regs, REG_EXTCNF_CTRL, EXTCNF_MDIO_SW_OWNERSHIP)
+
+# Whether the ME blocks a PHY reset: FWSM.RSPCIPHY still clear after
+# FWSM_TRIES reads 10 ms apart (Linux e1000_check_reset_block_ich8lan).
+fn pch_reset_blocked<R: Regs>(regs: @&R) -> bool
+    for i in 0..FWSM_TRIES
+        if (regs.rd(REG_FWSM) & FWSM_RSPCIPHY) != 0
+            return false
+        if i + 1 < FWSM_TRIES
+            reads_delay(regs, FWSM_RETRY_MS)
+    true
+
+# Whether the PCH PHY answers, SWFLAG held (Linux
+# e1000_phy_is_accessible_pchlan): PHYSID1 and PHYSID2 read without an error
+# and not all ones, in one of two tries. When it does and no ME runs
+# (FWSM.FW_VALID clear), SMBus is unforced in the PHY (CV_SMB_CTRL) and then
+# in the MAC (CTRL_EXT.FORCE_SMBUS); a PHY that can't take that write does
+# not count as answering.
+fn pch_phy_accessible<R: Regs>(regs: @&R) -> bool
+    var answers: bool = false
+    for i in 0..2
+        if pch_phy_id_reads(regs)
+            answers = true
+            break
+    if not answers
+        return false
+    if (regs.rd(REG_FWSM) & FWSM_FW_VALID) != 0
+        return true
+    let smb: u16 = match pch_phy_locked(regs, CV_SMB_CTRL_PAGE, CV_SMB_CTRL_REG, MDIC_OP_READ, 0)
+        Ok(v) => v
+        Err(_) => return false
+    match pch_phy_locked(regs, CV_SMB_CTRL_PAGE, CV_SMB_CTRL_REG, MDIC_OP_WRITE, smb & (0xFFFF ^ CV_SMB_CTRL_FORCE_SMBUS))
+        Ok(_) => pass
+        Err(_) => return false
+    bits_clear(regs, REG_CTRL_EXT, CTRL_EXT_FORCE_SMBUS)
+    true
+
+fn pch_phy_id_reads<R: Regs>(regs: @&R) -> bool
+    let id1: u16 = match pch_phy_locked(regs, 0, MII_PHYSID1, MDIC_OP_READ, 0)
+        Ok(v) => v
+        Err(_) => return false
+    if id1 == 0xFFFF
+        return false
+    let id2: u16 = match pch_phy_locked(regs, 0, MII_PHYSID2, MDIC_OP_READ, 0)
+        Ok(v) => v
+        Err(_) => return false
+    id2 != 0xFFFF
+
+# The PCH MAC reset (Linux e1000_reset_hw_ich8lan): CTRL.PHY_RST goes with
+# CTRL.RST unless the ME blocks a PHY reset (FWSM.RSPCIPHY clear), and the
+# reset is made holding SWFLAG, which the hardware releases. 20 ms,
+# CTRL.RST clear, then after a PHY reset (e1000_get_cfg_done_ich8lan)
+# LAN_INIT_DONE set and cleared, PHYRA cleared, and the PHY answering again
+# (what e1000_post_phy_reset_ich8lan reduces to for a pch_lpt part with
+# default NVM settings, E1000E.md section 3). Linux logs a missing
+# LAN_INIT_DONE and goes on; harland refuses the NIC, because a PHY that
+# never finished its init is not one to run on.
+pub fn pch_reset<R: Regs>(regs: @&R) -> PchReset
+    let phy_rst: bool = not pch_reset_blocked(regs)
+    var ctrl: u32 = regs.rd(REG_CTRL) | CTRL_RST
+    if phy_rst
+        ctrl = ctrl | CTRL_PHY_RST
+    match pch_swflag_acquire(regs)
+        Ok(_) => pass
+        Err(e) => return PchReset.Phy(e)
+    regs.wr(REG_CTRL, ctrl)
+    reads_delay(regs, RESET_SETTLE_MS)
+    if not poll_clear(regs, REG_CTRL, CTRL_RST, RESET_POLLS)
+        return PchReset.Reset
+    if not phy_rst
+        return PchReset.Done
+    if not poll_set(regs, REG_STATUS, STATUS_LAN_INIT_DONE, READS_PER_MS * LAN_INIT_MS)
+        return PchReset.LanInit
+    bits_clear(regs, REG_STATUS, STATUS_LAN_INIT_DONE)
+    if (regs.rd(REG_STATUS) & STATUS_PHYRA) != 0
+        bits_clear(regs, REG_STATUS, STATUS_PHYRA)
+    match pch_swflag_acquire(regs)
+        Ok(_) => pass
+        Err(e) => return PchReset.Phy(e)
+    let answers: bool = pch_phy_accessible(regs)
+    pch_swflag_release(regs)
+    if not answers
+        return PchReset.PhyAccess
+    PchReset.Done
+
+# ============================================================================
 # The NIC
 # ============================================================================
 
@@ -579,52 +757,19 @@ impl<R: Regs> E1000eNic<R>
             self.set_bits(REG_KABGTXD, KABGTXD_BGSQLBIAS)
         Ok(())
 
-    # The PCH MAC reset (Linux e1000_reset_hw_ich8lan): CTRL.PHY_RST goes
-    # with CTRL.RST unless the ME blocks a PHY reset (FWSM.RSPCIPHY clear),
-    # and the reset is made holding SWFLAG, which the hardware releases.
-    # 20 ms, CTRL.RST clear, then after a PHY reset (e1000_get_cfg_done_
-    # ich8lan) LAN_INIT_DONE set and cleared, PHYRA cleared, and the PHY
-    # answering again (what e1000_post_phy_reset_ich8lan reduces to for a
-    # pch_lpt part with default NVM settings, E1000E.md section 3). Linux
-    # logs a missing LAN_INIT_DONE and goes on; harland refuses the NIC,
-    # because a PHY that never finished its init is not one to run on.
+    # The PCH MAC reset, as `pch_reset` (above) runs it for the kernel too.
     fn reset_pch(self: @&E1000eNic<R>) -> Result<(), UpError>
-        let phy_rst: bool = not self.reset_blocked()
-        var ctrl: u32 = self.regs.rd(REG_CTRL) | CTRL_RST
-        if phy_rst
-            ctrl = ctrl | CTRL_PHY_RST
-        match self.swflag_acquire()
-            Ok(_) => pass
-            Err(e) => return Err(UpError.Phy(e))
-        self.regs.wr(REG_CTRL, ctrl)
-        self.delay_ms(RESET_SETTLE_MS)
-        if not self.wait_clear(REG_CTRL, CTRL_RST, RESET_POLLS)
-            return Err(UpError.Reset)
-        if not phy_rst
-            return Ok(())
-        if not self.wait_set(REG_STATUS, STATUS_LAN_INIT_DONE, READS_PER_MS * LAN_INIT_MS)
-            return Err(UpError.LanInit)
-        self.clear_bits(REG_STATUS, STATUS_LAN_INIT_DONE)
-        if (self.regs.rd(REG_STATUS) & STATUS_PHYRA) != 0
-            self.clear_bits(REG_STATUS, STATUS_PHYRA)
-        match self.swflag_acquire()
-            Ok(_) => pass
-            Err(e) => return Err(UpError.Phy(e))
-        let answers: bool = self.phy_accessible()
-        self.phy_release()
-        if not answers
-            return Err(UpError.PhyAccess)
-        Ok(())
+        match pch_reset(@&self.regs)
+            PchReset.Done => Ok(())
+            PchReset.Phy(e) => Err(UpError.Phy(e))
+            PchReset.Reset => Err(UpError.Reset)
+            PchReset.LanInit => Err(UpError.LanInit)
+            PchReset.PhyAccess => Err(UpError.PhyAccess)
 
     # Whether the ME blocks a PHY reset: FWSM.RSPCIPHY still clear after
     # FWSM_TRIES reads 10 ms apart (Linux e1000_check_reset_block_ich8lan).
     fn reset_blocked(self: @&E1000eNic<R>) -> bool
-        for i in 0..FWSM_TRIES
-            if (self.regs.rd(REG_FWSM) & FWSM_RSPCIPHY) != 0
-                return false
-            if i + 1 < FWSM_TRIES
-                self.delay_ms(FWSM_RETRY_MS)
-        true
+        pch_reset_blocked(@&self.regs)
 
     # Make the PCH PHY reachable before the reset (Linux
     # e1000_init_phy_workarounds_pchlan, its e1000_pch_lpt case), holding
@@ -675,41 +820,10 @@ impl<R: Regs> E1000eNic<R>
         self.wait_set(REG_CTRL_EXT, CTRL_EXT_LPCD, READS_PER_MS * LPCD_MS)
         self.delay_ms(LANPHYPC_SETTLE_MS)
 
-    # Whether the PCH PHY answers, SWFLAG held (Linux
-    # e1000_phy_is_accessible_pchlan): PHYSID1 and PHYSID2 read without an
-    # error and not all ones, in one of two tries. When it does and no ME
-    # runs (FWSM.FW_VALID clear), SMBus is unforced in the PHY
-    # (CV_SMB_CTRL) and then in the MAC (CTRL_EXT.FORCE_SMBUS); a PHY that
-    # can't take that write does not count as answering.
+    # Whether the PCH PHY answers, as `pch_phy_accessible` (above) checks
+    # it for the kernel too.
     fn phy_accessible(self: @&E1000eNic<R>) -> bool
-        var answers: bool = false
-        for i in 0..2
-            if self.phy_id_reads()
-                answers = true
-                break
-        if not answers
-            return false
-        if (self.regs.rd(REG_FWSM) & FWSM_FW_VALID) != 0
-            return true
-        let smb: u16 = match self.phy_locked(CV_SMB_CTRL_PAGE, CV_SMB_CTRL_REG, MDIC_OP_READ, 0)
-            Ok(v) => v
-            Err(_) => return false
-        match self.phy_locked(CV_SMB_CTRL_PAGE, CV_SMB_CTRL_REG, MDIC_OP_WRITE, smb & (0xFFFF ^ CV_SMB_CTRL_FORCE_SMBUS))
-            Ok(_) => pass
-            Err(_) => return false
-        self.clear_bits(REG_CTRL_EXT, CTRL_EXT_FORCE_SMBUS)
-        true
-
-    fn phy_id_reads(self: @&E1000eNic<R>) -> bool
-        let id1: u16 = match self.phy_locked(0, MII_PHYSID1, MDIC_OP_READ, 0)
-            Ok(v) => v
-            Err(_) => return false
-        if id1 == 0xFFFF
-            return false
-        let id2: u16 = match self.phy_locked(0, MII_PHYSID2, MDIC_OP_READ, 0)
-            Ok(v) => v
-            Err(_) => return false
-        id2 != 0xFFFF
+        pch_phy_accessible(@&self.regs)
 
     # The PCH errata and settings Linux sets on every PCH part, copied as
     # they are. Undocumented bits are named by number, as in Linux.
@@ -754,10 +868,10 @@ impl<R: Regs> E1000eNic<R>
         self.regs.wr(off, txdctl)
 
     fn set_bits(self: @&E1000eNic<R>, off: u32, bits: u32)
-        self.regs.wr(off, self.regs.rd(off) | bits)
+        bits_set(@&self.regs, off, bits)
 
     fn clear_bits(self: @&E1000eNic<R>, off: u32, bits: u32)
-        self.regs.wr(off, self.regs.rd(off) & (0xFFFFFFFF ^ bits))
+        bits_clear(@&self.regs, off, bits)
 
     # The address the NVM loaded into RAL0/RAH0, or None when RAH0.AV is
     # clear.
@@ -802,9 +916,9 @@ impl<R: Regs> E1000eNic<R>
     # set (Linux __e1000_read_phy_reg_hv), then MDIC at the page's address.
     # Returns the MDIC data (a read's value; a write's own `v`).
     fn phy_locked(self: @&E1000eNic<R>, page: u16, reg: u32, op: u32, v: u16) -> Result<u16, PhyError>
+        if self.is_pch()
+            return pch_phy_locked(@&self.regs, page, reg, op, v)
         let addr: u32 = self.phy_addr(page)?
-        if self.is_pch() and reg > MAX_PHY_MULTI_PAGE_REG
-            self.mdic(MDIC_OP_WRITE | (PHY_PAGE_SELECT << MDIC_REG_SHIFT) | (PHY_ADDR << MDIC_PHY_SHIFT) | ((page as u32) << PHY_PAGE_SHIFT))?
         let got: u32 = self.mdic(op | (reg << MDIC_REG_SHIFT) | (addr << MDIC_PHY_SHIFT) | (v as u32))?
         Ok((got & 0xFFFF) as u16)
 
@@ -818,31 +932,22 @@ impl<R: Regs> E1000eNic<R>
                     return Ok(PHY_ADDR)
                 Err(PhyError.Page)
             E1000ePart.PchLpt =>
-                if page == 0
-                    return Ok(PCH_PHY_ADDR)
-                if page >= HV_INTC_FC_PAGE_START and page != BM_WUC_PAGE
-                    return Ok(PHY_ADDR)
-                Err(PhyError.Page)
+                match pch_phy_addr(page)
+                    Some(a) => Ok(a)
+                    None => Err(PhyError.Page)
 
     # Whether `bit` of `off` read clear within `polls` reads.
-    fn wait_clear(self: @E1000eNic<R>, off: u32, bit: u32, polls: u32) -> bool
-        for i in 0..polls
-            if (self.regs.rd(off) & bit) == 0
-                return true
-        false
+    fn wait_clear(self: @&E1000eNic<R>, off: u32, bit: u32, polls: u32) -> bool
+        poll_clear(@&self.regs, off, bit, polls)
 
     # Whether `bit` of `off` read set within `polls` reads.
-    fn wait_set(self: @E1000eNic<R>, off: u32, bit: u32, polls: u32) -> bool
-        for i in 0..polls
-            if (self.regs.rd(off) & bit) != 0
-                return true
-        false
+    fn wait_set(self: @&E1000eNic<R>, off: u32, bit: u32, polls: u32) -> bool
+        poll_set(@&self.regs, off, bit, polls)
 
     # A fixed wait of `ms` milliseconds: STATUS read READS_PER_MS times a
     # millisecond (above; netd has no clock in bring-up).
-    fn delay_ms(self: @E1000eNic<R>, ms: u32)
-        for i in 0..ms * READS_PER_MS
-            self.regs.rd(REG_STATUS)
+    fn delay_ms(self: @&E1000eNic<R>, ms: u32)
+        reads_delay(@&self.regs, ms)
 
     # On the 82574L ICR is write-1-to-clear, and a read alone clears it
     # only with IMS 0 or IAME set (QEMU e1000e_mac_icr_read), so the value
@@ -868,34 +973,18 @@ impl<R: Regs> E1000eNic<R>
                 return Ok(())
         Err(PhyError.Ownership)
 
-    # Take the PCH's SWFLAG, which the ME shares (Linux
-    # e1000_acquire_swflag_ich8lan): wait up to 100 ms for whoever holds it
-    # to let go, set it once, and wait up to 1 s for it to read back; when
-    # it never does, clear it again.
+    # Take the PCH's SWFLAG, as `pch_swflag_acquire` (above) does for the
+    # kernel too.
     fn swflag_acquire(self: @&E1000eNic<R>) -> Result<(), PhyError>
-        if not self.wait_clear(REG_EXTCNF_CTRL, EXTCNF_SWFLAG, READS_PER_MS * SWFLAG_FREE_MS)
-            return Err(PhyError.Busy)
-        self.set_bits(REG_EXTCNF_CTRL, EXTCNF_SWFLAG)
-        if self.wait_set(REG_EXTCNF_CTRL, EXTCNF_SWFLAG, READS_PER_MS * SWFLAG_MS)
-            return Ok(())
-        self.phy_release()
-        Err(PhyError.Ownership)
+        pch_swflag_acquire(@&self.regs)
 
     # Let go of the flag: the same bit on both parts.
     fn phy_release(self: @&E1000eNic<R>)
-        self.clear_bits(REG_EXTCNF_CTRL, EXTCNF_MDIO_SW_OWNERSHIP)
+        pch_swflag_release(@&self.regs)
 
-    # One MDIC operation `cmd`: write it, wait for ready, check the error
-    # bit. Returns the MDIC value it completed with.
+    # One MDIC operation `cmd`, as `mdic_op` (above) runs it.
     fn mdic(self: @&E1000eNic<R>, cmd: u32) -> Result<u32, PhyError>
-        self.regs.wr(REG_MDIC, cmd)
-        for i in 0..MDIC_POLLS
-            let v: u32 = self.regs.rd(REG_MDIC)
-            if (v & MDIC_READY) != 0
-                if (v & MDIC_ERROR) != 0
-                    return Err(PhyError.Device)
-                return Ok(v)
-        Err(PhyError.Timeout)
+        mdic_op(@&self.regs, cmd)
 
     # The rings over the runs, every buffer free, then RX posted into every
     # slot the ring holds. The runs are zeroed memory (a DrvDmaAlloc run is).

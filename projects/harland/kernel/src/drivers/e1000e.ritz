@@ -23,9 +23,12 @@
 #   e1000e_mask: IMC all ones, the quiesce's first step, before the MSI-X
 #     entries are masked or MSI is turned off.
 #   e1000e_reset: the quiesce on netd's death (syscall/runtime/driver.ritz
-#     quiesce_device): every cause masked, GIO master disabled and
-#     STATUS.GIO_MASTER_EN read clear (no DMA in flight), CTRL.RST set and
-#     read self-cleared. Only both waits make the reset complete.
+#     quiesce_device), and the reset after the fault probe: every cause
+#     masked, GIO master disabled and STATUS.GIO_MASTER_EN read clear (no
+#     DMA in flight), then the part's reset. The 82574L sets CTRL.RST and
+#     reads it self-cleared; the I218-V runs the PCH LPT sequence (SWFLAG,
+#     PHY_RST unless FWSM.RSPCIPHY blocks it, LAN_INIT_DONE) that netd's
+#     bring-up shares from nic.e1000e. Only every wait makes it complete.
 
 import klog { klog, klog_dec, klog_hex, klog_hex_width }
 import io { memory_barrier, cpu_pause }
@@ -34,7 +37,7 @@ import serial { StrView }
 import arch.x86_64.tsc { deadline_after_us, deadline_passed }
 import mm.vmm { vmm_map_mmio, phys_to_virt }
 import mm.dma { dma_alloc_zeroed, dma_free_pages, dma_quarantine }
-import drivers.pci { PciDevice, pci_find_e1000e, pci_disable_bus_master, pci_enable_memory, pci_dev_sid, pci_find_capability }
+import drivers.pci { PciDevice, pci_find_e1000e, pci_disable_bus_master, pci_enable_memory, pci_dev_sid, pci_find_capability, E1000E_DEVICE_I218V }
 import drivers.msix { MsixInfo, MsixRanges, Msi, msix_ranges, PCI_CAP_MSIX }
 import drivers.msi_cap { MsiPick, msi_pick, PCI_CAP_MSI }
 import drivers.virtio.window { phys_range, vio_window_add, vio_window_find, vio_window_guarded }
@@ -42,6 +45,7 @@ import drivers.iommu.vtd { VtdEnter }
 import drivers.iommu.ir { dma_translation_on, dma_domain_enter, dma_domain_leave, dma_domain_hole }
 import drivers.nic { NicGrant, NicReset, NicIrq, NIC_PROBE_LEN, NIC_MSIX_ENTRIES, klog_bdf, nic_ring1_refused, nic_private_domain, nic_ring1_allowed, nic_msix_bsp, nic_msi_bsp, nic_faults_drain, nic_fault_seen }
 import driver_abi.boot { NIC_KIND_E1000E, E1000E_WINDOW_BAR0, E1000E_BAR0_LEN }
+import nic.e1000e { Regs, PchReset, PhyError, phy_error_name, pch_reset }
 
 # The registers the kernel touches (82574 datasheet section 10, the same
 # offsets on the I218-V; nic/src/e1000e.ritz is the driver's full set).
@@ -83,13 +87,27 @@ struct ProbeTxDesc
     css: u8
     special: u16
 
-var e1000e_msix: MsixInfo
+# The probe's MSI-X table. `e1000e_msix` would collide with nic.e1000e's
+# function of that name: both are symbols in the one module linked here.
+var e1000e_msix_info: MsixInfo
 
 fn rd(regs: u64, off: u64) -> u32
     volatile_load((regs + off) as *u32)
 
 fn wr(regs: u64, off: u64, v: u32)
     volatile_store((regs + off) as *u32, v)
+
+# The kernel's BAR0 mapping behind the nic package's register trait, so the
+# I218-V's PCH reset runs here as it does in netd's bring-up.
+struct KernelRegs
+    base: u64
+
+impl Regs for KernelRegs
+    fn rd(self: @KernelRegs, off: u32) -> u32
+        rd(self.base, off as u64)
+
+    fn wr(self: @&KernelRegs, off: u32, v: u32)
+        wr(self.base, off as u64, v)
 
 # `bit` of register `off` read clear within `us` microseconds.
 fn wait_clear(regs: u64, off: u64, bit: u32, us: u64) -> bool
@@ -108,29 +126,47 @@ pub fn e1000e_mask(regs: u64)
 # How e1000e_reset ended. Not a Result: VtdDma, in this module's import
 # closure, declares `Ok` too (net/ring1.ritz).
 pub enum E1000eReset
-    Done                             # both waits succeeded
+    Done                             # the reset completed
     MasterStuck                      # STATUS.GIO_MASTER_EN never cleared: DMA may be in flight
     ResetStuck                       # CTRL.RST never self-cleared
+    LanInitStuck                     # I218-V: STATUS.LAN_INIT_DONE never set after the reset
+    PhyAccessStuck                   # I218-V: the PHY never answered after the reset
+    PhyStuck(PhyError)               # I218-V: the SWFLAG around the reset failed
 
 pub fn e1000e_reset_name(r: E1000eReset) -> StrView
     match r
         E1000eReset.Done => "reset"
         E1000eReset.MasterStuck => "GIO master enable never cleared"
         E1000eReset.ResetStuck => "CTRL.RST never cleared"
+        E1000eReset.LanInitStuck => "STATUS.LAN_INIT_DONE never set"
+        E1000eReset.PhyAccessStuck => "the PHY never answered after the reset"
+        E1000eReset.PhyStuck(e) => phy_error_name(e)
 
-# Reset the MAC whose BAR0 the kernel maps at `regs` (Linux
-# e1000_reset_hw_82571): mask every cause, stop bus mastering and wait for
-# no DMA in flight, then CTRL.RST and wait for it to self-clear, and mask
-# again (the reset unmasks nothing, but a cause latched before it is
-# cleared with it). Done only when both waits succeeded.
-pub fn e1000e_reset(regs: u64) -> E1000eReset
+# Reset the MAC whose BAR0 the kernel maps at `regs`: mask every cause,
+# stop bus mastering and wait for no DMA in flight, then the part's reset,
+# and mask again (the reset unmasks nothing, but a cause latched before it
+# is cleared with it). The 82574L sets CTRL.RST and waits for it to
+# self-clear (Linux e1000_reset_hw_82571); the I218-V runs the PCH LPT
+# sequence netd's bring-up shares (nic.e1000e pch_reset, Linux
+# e1000_reset_hw_ich8lan), which takes SWFLAG and resets the PHY with the
+# MAC. Done only when every wait succeeded.
+pub fn e1000e_reset(regs: u64, device_id: u16) -> E1000eReset
     e1000e_mask(regs)
     wr(regs, E1K_REG_CTRL, rd(regs, E1K_REG_CTRL) | E1K_CTRL_GIO_MASTER_DISABLE)
     if not wait_clear(regs, E1K_REG_STATUS, E1K_STATUS_GIO_MASTER_EN, E1K_MASTER_US)
         return E1000eReset.MasterStuck
-    wr(regs, E1K_REG_CTRL, rd(regs, E1K_REG_CTRL) | E1K_CTRL_RST)
-    if not wait_clear(regs, E1K_REG_CTRL, E1K_CTRL_RST, E1K_RESET_US)
-        return E1000eReset.ResetStuck
+    if device_id == E1000E_DEVICE_I218V
+        var hw: KernelRegs = KernelRegs { base: regs }
+        match pch_reset(@&hw)
+            PchReset.Done => pass
+            PchReset.Phy(e) => return E1000eReset.PhyStuck(e)
+            PchReset.Reset => return E1000eReset.ResetStuck
+            PchReset.LanInit => return E1000eReset.LanInitStuck
+            PchReset.PhyAccess => return E1000eReset.PhyAccessStuck
+    else
+        wr(regs, E1K_REG_CTRL, rd(regs, E1K_REG_CTRL) | E1K_CTRL_RST)
+        if not wait_clear(regs, E1K_REG_CTRL, E1K_CTRL_RST, E1K_RESET_US)
+            return E1000eReset.ResetStuck
     wr(regs, E1K_REG_IMC, E1K_IMC_ALL)
     E1000eReset.Done
 
@@ -140,7 +176,7 @@ pub fn e1000e_reset(regs: u64) -> E1000eReset
 # granted page, then faults on the buffer: the unit's record must name the
 # NIC's source ID `sid` and that IOVA. The ring leaves the domain after the
 # reset that follows. True if that record was found.
-fn e1000e_fault_probe(regs: u64, dom: u32, sid: u32) -> bool
+fn e1000e_fault_probe(regs: u64, dom: u32, sid: u32, device_id: u16) -> bool
     let hole: u64 = match dma_domain_hole(dom)
         Some(iova) => iova
         None => return false
@@ -166,7 +202,7 @@ fn e1000e_fault_probe(regs: u64, dom: u32, sid: u32) -> bool
     memory_barrier()
     wr(regs, E1K_REG_TDT, 1)
     let found: bool = nic_fault_seen(sid, hole)
-    let reset: bool = match e1000e_reset(regs)
+    let reset: bool = match e1000e_reset(regs, device_id)
         E1000eReset.Done => true
         _ => false
     # Only a NIC that reset no longer names the ring: else its page stays
@@ -193,8 +229,8 @@ fn e1000e_irq(dev: *PciDevice, prefer_msi: bool) -> Option<E1000eVector>
             return None
     match pick
         MsiPick.Msix =>
-            let vector: u8 = nic_msix_bsp(dev, @e1000e_msix, "e1000e", "rx, tx and other")?
-            Some(E1000eVector { vector: vector, irq: NicIrq.Msix(e1000e_msix.table_virt, NIC_MSIX_ENTRIES as u32) })
+            let vector: u8 = nic_msix_bsp(dev, @e1000e_msix_info, "e1000e", "rx, tx and other")?
+            Some(E1000eVector { vector: vector, irq: NicIrq.Msix(e1000e_msix_info.table_virt, NIC_MSIX_ENTRIES as u32) })
         MsiPick.Msi =>
             let m: Msi = nic_msi_bsp(dev, "e1000e", "rx, tx and link")?
             Some(E1000eVector { vector: m.vector, irq: NicIrq.Msi(m) })
@@ -227,9 +263,10 @@ pub fn e1000e_ring1_probe(prefer_msi: bool) -> Option<NicGrant>
         Some(d) => d
         None => return nic_ring1_refused("the NIC is not isolated")
     let sid: u32 = pci_dev_sid(dev)
-    if not e1000e_fault_probe(regs, dom, sid)
+    let device_id: u16 = dev.device_id
+    if not e1000e_fault_probe(regs, dom, sid, device_id)
         # A NIC that faulted elsewhere or did not reset is not handed out.
-        match e1000e_reset(regs)
+        match e1000e_reset(regs, device_id)
             E1000eReset.Done => pass
             r =>
                 klog("[e1000e] reset: ")
@@ -256,7 +293,7 @@ pub fn e1000e_ring1_probe(prefer_msi: bool) -> Option<NicGrant>
     klog_dec((E1000E_BAR0_LEN / 1024) as i64)
     klog(" KiB; the MSI-X table stays the kernel's\n")
     klog("[nic-dma] ring-1 owner allowed: translation on, remapping on, compatibility format blocked (read from the unit), NIC isolated; the owner is /bin/netd\n")
-    var grant: NicGrant = NicGrant { kind: NIC_KIND_E1000E, pci_device: (*dev).device_id, vector: on.vector, sid: sid, dom: dom, reset: NicReset.E1000e(regs), irq: on.irq, msix: @e1000e_msix, window_count: 1, window_ids: [0, 0, 0, 0, 0, 0, 0, 0], window_types: [0, 0, 0, 0, 0, 0, 0, 0] }
+    var grant: NicGrant = NicGrant { kind: NIC_KIND_E1000E, pci_device: device_id, vector: on.vector, sid: sid, dom: dom, reset: NicReset.E1000e(regs, device_id), irq: on.irq, msix: @e1000e_msix_info, window_count: 1, window_ids: [0, 0, 0, 0, 0, 0, 0, 0], window_types: [0, 0, 0, 0, 0, 0, 0, 0] }
     grant.window_ids[0] = window
     grant.window_types[0] = E1000E_WINDOW_BAR0
     Some(grant)
