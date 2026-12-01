@@ -1,22 +1,29 @@
 # builtin/object.ritz - the operations every Python value shares.
 #
-# `len`, `repr`, `str`, truthiness, equality, hashing and the type name of a
-# heap value, over the tags `lib.value` defines. A container's repr is built
-# from its elements' reprs, so `[1, 'a']` prints the way CPython prints it.
-# The failure of each is a `PyError` carrying CPython's message, which is what
-# the differential fixture compares.
+# `len`, `repr`, `str`, hashing, identity and the type name of a heap value,
+# over the tags `lib.value` defines. A container's repr is built from its
+# elements' reprs, so `[1, 'a']` prints the way CPython prints it, and a
+# container met again inside itself prints as CPython's `[...]`. The failure
+# of each is a `PyError` carrying CPython's message, which is what the
+# differential fixture compares.
 
 import ritzlib.gvec { Vec, vec_new }
-import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.string { String, string_from, string_from_i64, string_new }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 
 import lib.value { DictEntry, Object, ObjKind, Value, ValueHeap, ValueError }
 import lib.builtin.exceptions {
-    PyError, attribute_error, memory_error, overflow_error, system_error, type_error,
-    zero_division_error,
+    ExceptionKind, PyError, attribute_error, memory_error, overflow_error, system_error,
+    type_error, zero_division_error,
 }
+
+# The deepest container nesting repr renders. CPython stops where its C
+# stack runs out, some forty thousand levels down; this stops well before
+# Ritz's would.
+pub const MAX_REPR_DEPTH: i64 = 2000
+
+const TOO_DEEP: StrView = "maximum recursion depth exceeded while getting the repr of an object"
 
 # A heap allocation's value, or MemoryError when the heap refused it. The heap
 # fails an allocation only for want of memory, so any other reason is a
@@ -29,6 +36,20 @@ pub fn allocated(result: Result<Value, ValueError>) -> Result<Value, PyError>
                 OutOfMemory => Err(memory_error())
                 TypeError | DivideByZero | Overflow | Unhashable | NotScalar =>
                     Err(system_error("a heap allocation failed other than for memory"))
+
+# The Python exception for a `lib.value` operation on `subject` alone (its
+# hash, repr or str) that failed for `reason`. `lib.value` reports TypeError
+# for one operand only when its handle names no live object, and NotScalar
+# only when a container was asked for a scalar's repr: both are the
+# interpreter's own fault, so both are SystemError.
+pub fn py_error(reason: ValueError, subject: Value) -> PyError
+    match reason
+        Unhashable => unhashable(value_type_name(subject))
+        DivideByZero => zero_division_error("division by zero")
+        Overflow => overflow_error("int too large to convert to float")
+        OutOfMemory => memory_error()
+        TypeError => stale_value()
+        NotScalar => system_error("a container was rendered as a scalar")
 
 # The Python type name of a heap kind.
 pub fn kind_name(kind: ObjKind) -> StrView
@@ -101,167 +122,178 @@ pub fn utf8_advance(text: StrView, at: i64) -> i64
 pub fn utf8_codepoint(text: StrView, at: i64) -> StrView
     text.slice(at, utf8_advance(text, at))
 
-# The payload of `value`, or None for an immediate or a freed handle.
-pub fn payload(h: @ValueHeap, value: Value) -> Option<@Object>
-    h.deref(value)
-
-# len(value), or CPython's TypeError for a value without one.
+# len(value), or CPython's TypeError for a value without one. SystemError
+# for a handle that names no live object.
 pub fn value_len(h: @ValueHeap, value: Value) -> Result<i64, PyError>
     if value.is_small_int()
         return Err(no_len("int"))
     let object: @Object = match h.deref(value)
         Some(found) => found
-        None => return Err(no_len("object"))
+        None => return Err(stale_value())
     match *object
         Str(text) => Ok(utf8_len(text.as_view()))
         Bytes(data) => Ok(data.len)
         Tuple(items) => Ok(items.len)
         List(items) => Ok(items.len)
-        Dict(entries) => Ok(entries.len)
         Set(items) => Ok(items.len)
-        Int(_) => Err(no_len("int"))
-        Float(_) => Err(no_len("float"))
-        Bool(_) => Err(no_len("bool"))
-        NoneObject => Err(no_len("NoneType"))
-        Function => Err(no_len("function"))
-        Type => Err(no_len("type"))
-        Generator => Err(no_len("generator"))
+        Dict(entries) => Ok(entries.len)
+        Int | Float | Bool | NoneObject | Function | Type | Generator =>
+            Err(no_len(value_type_name(value)))
 
-# CPython's truthiness of a value.
-pub fn value_truthy(h: @ValueHeap, value: Value) -> bool
-    value.truthy(h)
-
-# CPython's `==` of two values.
-pub fn value_equal(h: @ValueHeap, left: Value, right: Value) -> bool
-    left.equal(h, right)
-
-# A stable identity for a value: the fixnum, or the heap slot index. CPython
-# uses the address, which this cannot reproduce; equal runs are all a test
-# may rely on.
-pub fn value_id(h: @ValueHeap, value: Value) -> i64
+# id(value): the fixnum itself, or the heap slot index. CPython uses the
+# address, which this cannot reproduce; that one value keeps one id is all a
+# program may rely on. SystemError for a word that is neither.
+pub fn value_id(value: Value) -> Result<i64, PyError>
     match value.as_small_int()
-        Some(n) => n
-        None => match value.as_obj_id()
-            Some(id) => id.index() as i64
-            None => 0
+        Some(n) => Ok(n)
+        None =>
+            match value.as_obj_id()
+                Some(id) => Ok(id.index() as i64)
+                None => Err(system_error("a value is neither a fixnum nor a heap handle"))
 
-# CPython's hash(value), or its unhashable-type TypeError.
+# CPython's hash(value), or its "unhashable type: 'X'" TypeError for a list,
+# dict or set.
 pub fn value_hash(h: @ValueHeap, value: Value) -> Result<i64, PyError>
     match value.hash(h)
         Ok(n) => Ok(n)
-        Err(reason) =>
-            match reason
-                TypeError => Err(type_error("unhashable type"))
-                Unhashable => Err(unhashable(value_type_name(value)))
-                DivideByZero => Err(zero_division_error("division by zero"))
-                Overflow => Err(overflow_error("integer too large to convert to float"))
-                OutOfMemory => Err(memory_error())
-                NotScalar => Err(type_error("value has no scalar representation"))
+        Err(reason) => Err(py_error(reason, value))
 
-# The repr of a run of values, comma-separated.
-fn items_repr(h: @ValueHeap, items: @Vec<Value>) -> Result<String, PyError>
-    var out: String = string_new()
-    for i in 0..items.len
-        if i > 0
-            let comma: bool = out.push_str(", ")
-        let item: Value = items.get(i)
-        let text: String = value_repr(h, item)?
-        let appended: bool = out.push_str(text.as_view())
-    Ok(out)
-
-# CPython's repr(value), containers included.
+# CPython's repr(value), containers included. A container inside itself
+# prints as `[...]`, `(...)`, `{...}` or `set(...)`; nesting deeper than
+# MAX_REPR_DEPTH is a RecursionError. SystemError for a stale handle.
 pub fn value_repr(h: @ValueHeap, value: Value) -> Result<String, PyError>
-    if value.is_small_int()
-        let immediate: i64 = value.as_small_int().unwrap_or(0)
-        return Ok(string_from_i64(immediate))
-    let object: @Object = match h.deref(value)
-        Some(found) => found
-        None => return Ok(string_from("<freed object>"))
-    match *object
-        Str(_) =>
-            match value.to_repr(h)
-                Ok(text) => Ok(text)
-                Err(reason) => Err(repr_error(reason))
-        Bytes(_) =>
-            match value.to_repr(h)
-                Ok(text) => Ok(text)
-                Err(reason) => Err(repr_error(reason))
-        Int(_) =>
-            match value.to_repr(h)
-                Ok(text) => Ok(text)
-                Err(reason) => Err(repr_error(reason))
-        Float(_) =>
-            match value.to_repr(h)
-                Ok(text) => Ok(text)
-                Err(reason) => Err(repr_error(reason))
-        Bool(_) =>
-            match value.to_repr(h)
-                Ok(text) => Ok(text)
-                Err(reason) => Err(repr_error(reason))
-        NoneObject =>
-            match value.to_repr(h)
-                Ok(text) => Ok(text)
-                Err(reason) => Err(repr_error(reason))
-        List(items) =>
-            var out: String = string_new()
-            let opened: bool = out.push_str("[")
-            let body: String = items_repr(h, @items)?
-            let appended: bool = out.push_str(body.as_view())
-            let closed: bool = out.push_str("]")
-            Ok(out)
-        Tuple(items) =>
-            var out: String = string_new()
-            let opened: bool = out.push_str("(")
-            let body: String = items_repr(h, @items)?
-            let appended: bool = out.push_str(body.as_view())
-            if items.len == 1
-                let comma: bool = out.push_str(",")
-            let closed: bool = out.push_str(")")
-            Ok(out)
-        Dict(entries) =>
-            var out: String = string_new()
-            let opened: bool = out.push_str("{")
-            for i in 0..entries.len
-                if i > 0
-                    let comma: bool = out.push_str(", ")
-                let entry: DictEntry = entries.get(i)
-                let key: String = value_repr(h, entry.key)?
-                let val: String = value_repr(h, entry.value)?
-                let k: bool = out.push_str(key.as_view())
-                let colon: bool = out.push_str(": ")
-                let v: bool = out.push_str(val.as_view())
-            let closed: bool = out.push_str("}")
-            Ok(out)
-        Set(items) =>
-            if items.len == 0
-                return Ok(string_from("set()"))
-            var out: String = string_new()
-            let opened: bool = out.push_str("{")
-            let body: String = items_repr(h, @items)?
-            let appended: bool = out.push_str(body.as_view())
-            let closed: bool = out.push_str("}")
-            Ok(out)
-        Function => Ok(string_from("<function>"))
-        Type => Ok(string_from("<class>"))
-        Generator => Ok(string_from("<generator object>"))
+    var out: String = string_new()
+    var open: Vec<Value> = vec_new<Value>()
+    repr_into(h, value, @&out, @&open)?
+    Ok(out)
 
 # CPython's str(value): a str's own text, everything else like repr.
 pub fn value_str(h: @ValueHeap, value: Value) -> Result<String, PyError>
     match value.as_obj_id()
         Some(id) =>
             if id.kind() == ObjKind.Str
-                match value.to_str(h)
-                    Ok(text) => return Ok(text)
-                    Err(reason) => return Err(repr_error(reason))
+                return match value.to_str(h)
+                    Ok(text) => Ok(text)
+                    Err(reason) => Err(py_error(reason, value))
         None => pass
     value_repr(h, value)
 
-# A `lib.value` failure as the Python exception CPython would raise.
-fn repr_error(reason: ValueError) -> PyError
-    match reason
-        TypeError => type_error("value has no representation")
-        DivideByZero => zero_division_error("division by zero")
-        Overflow => overflow_error("integer too large to convert to float")
-        OutOfMemory => memory_error()
-        Unhashable => type_error("unhashable type")
-        NotScalar => type_error("value has no scalar representation")
+# --------------------------------------------------------------------------
+# repr
+# --------------------------------------------------------------------------
+
+# Append repr(value) to `out`. `open` holds the containers whose reprs are
+# being built, outermost first: CPython's Py_ReprEnter list.
+fn repr_into(
+    h: @ValueHeap, value: Value, out: @&String, open: @&Vec<Value>,
+) -> Result<(), PyError>
+    match value.as_small_int()
+        Some(n) => return grown(out.push_i64(n))
+        None => pass
+    let object: @Object = match h.deref(value)
+        Some(found) => found
+        None => return Err(stale_value())
+    match *object
+        Str | Bytes | Int | Float | Bool | NoneObject =>
+            let text: String = match value.to_repr(h)
+                Ok(found) => found
+                Err(reason) => return Err(py_error(reason, value))
+            append(out, text.as_view())
+        List(items) =>
+            if enter(open, value, out, "[...]")?
+                append(out, "[")?
+                items_into(h, @items, out, open)?
+                append(out, "]")?
+                leave(open)
+            Ok(())
+        Tuple(items) =>
+            if enter(open, value, out, "(...)")?
+                append(out, "(")?
+                items_into(h, @items, out, open)?
+                if items.len == 1
+                    append(out, ",")?
+                append(out, ")")?
+                leave(open)
+            Ok(())
+        Set(items) =>
+            if items.len == 0
+                return append(out, "set()")
+            if enter(open, value, out, "set(...)")?
+                append(out, "{")?
+                items_into(h, @items, out, open)?
+                append(out, "}")?
+                leave(open)
+            Ok(())
+        Dict(entries) =>
+            if enter(open, value, out, "{...}")?
+                append(out, "{")?
+                entries_into(h, @entries, out, open)?
+                append(out, "}")?
+                leave(open)
+            Ok(())
+        Function => append(out, "<function>")
+        Type => append(out, "<class>")
+        Generator => append(out, "<generator object>")
+
+# Start rendering the container `value`. False, with `placeholder` written,
+# when it is already being rendered further out.
+fn enter(
+    open: @&Vec<Value>, value: Value, out: @&String, placeholder: StrView,
+) -> Result<bool, PyError>
+    for i in 0..open.len
+        if same_object(open.get(i), value)
+            append(out, placeholder)?
+            return Ok(false)
+    if open.len >= MAX_REPR_DEPTH
+        return Err(PyError.new(ExceptionKind.RecursionError, TOO_DEEP))
+    if not open.push(value)
+        return Err(memory_error())
+    Ok(true)
+
+# Finish rendering the innermost open container.
+fn leave(open: @&Vec<Value>)
+    let done: Value = open.pop()
+
+# The reprs of `items`, comma-separated.
+fn items_into(
+    h: @ValueHeap, items: @Vec<Value>, out: @&String, open: @&Vec<Value>,
+) -> Result<(), PyError>
+    for i in 0..items.len
+        if i > 0
+            append(out, ", ")?
+        repr_into(h, items.get(i), out, open)?
+    Ok(())
+
+# The `key: value` reprs of `entries`, comma-separated.
+fn entries_into(
+    h: @ValueHeap, entries: @Vec<DictEntry>, out: @&String, open: @&Vec<Value>,
+) -> Result<(), PyError>
+    for i in 0..entries.len
+        if i > 0
+            append(out, ", ")?
+        let entry: DictEntry = entries.get(i)
+        repr_into(h, entry.key, out, open)?
+        append(out, ": ")?
+        repr_into(h, entry.value, out, open)?
+    Ok(())
+
+# True when both name the same heap object: Python's `is`.
+fn same_object(a: Value, b: Value) -> bool
+    match a.as_obj_id()
+        Some(left) =>
+            match b.as_obj_id()
+                Some(right) => left.index() == right.index()
+                None => false
+        None => false
+
+fn append(out: @&String, text: StrView) -> Result<(), PyError>
+    grown(out.push_str(text))
+
+# MemoryError when a String refused to grow.
+fn grown(stored: bool) -> Result<(), PyError>
+    if not stored
+        return Err(memory_error())
+    Ok(())
+
+fn stale_value() -> PyError
+    system_error("a value's handle names no live object")
