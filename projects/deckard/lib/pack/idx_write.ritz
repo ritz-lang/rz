@@ -1,0 +1,213 @@
+# pack/idx_write: build a `.idx` v2 file for a pack Deckard wrote.
+#
+# The table is git's version 2 index: the magic, the version, a 256-entry
+# fanout of cumulative first-byte counts, the ids sorted by their raw bytes,
+# each entry's CRC-32 of its compressed pack bytes, 32-bit offsets with a
+# 64-bit table for offsets at or above 2^31, then the pack and index
+# checksums. The pack checksum is the pack's own trailer; the index checksum
+# covers every index byte before it, so a reader can verify the table.
+#
+# Entries arrive in any order and are sorted here; the caller keeps its own
+# pack order.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.result { Result }
+import ritzlib.sort { sort_by }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import squeeze.crc32 { crc32 }
+import cryptosec.sha1 { sha1_plain }
+import cryptosec.sha256 { Sha256 }
+
+import lib.object.id { HashKind, ObjectId }
+
+const IDX_MAGIC_0: u8 = 0xff
+const IDX_MAGIC_1: u8 = 0x74
+const IDX_MAGIC_2: u8 = 0x4f
+const IDX_MAGIC_3: u8 = 0x63
+const IDX_VERSION: u32 = 2
+const FANOUT_LEN: i64 = 256
+const FANOUT_BYTES: i64 = FANOUT_LEN * 4
+const MAX_ENTRIES: i64 = 0xffffffff
+
+# A 32-bit offset with this bit set selects a row of the 64-bit table, whose
+# index is the low 31 bits (git's pack-format document, "pack index").
+const LARGE_OFFSET_FLAG: u32 = 0x80000000
+const SMALL_OFFSET_LIMIT: i64 = 0x80000000
+
+# Why an index could not be built.
+pub enum IdxError
+    MixedHashKinds                 # entries name two different hashes
+    TooManyEntries(i64)            # more than a 32-bit fanout count holds
+
+impl IdxError
+    # One sentence naming what was wrong, for a command's fatal message.
+    pub fn describe(self: IdxError) -> String
+        var out: String = string_new()
+        match self
+            MixedHashKinds =>
+                format_into(@&out, "the index entries do not share one hash kind")
+            TooManyEntries(count) =>
+                format_into(@&out, "the index cannot hold {count} entries")
+        out
+
+# One object's row in the index: what it is, its compressed bytes' CRC, and
+# where its entry starts in the pack.
+pub struct IdxEntry
+    id: ObjectId
+    crc: u32
+    offset: i64
+
+impl IdxEntry
+    # A row for `id` whose compressed pack bytes had CRC `crc` at `offset`.
+    pub fn new(id: ObjectId, crc: u32, offset: i64) -> IdxEntry
+        IdxEntry { id: id, crc: crc, offset: offset }
+
+    pub fn id(self: @IdxEntry) -> ObjectId
+        self.id
+
+    pub fn crc(self: @IdxEntry) -> u32
+        self.crc
+
+    pub fn offset(self: @IdxEntry) -> i64
+        self.offset
+
+# The first byte of an id's raw digest, for the fanout.
+fn first_byte(id: ObjectId) -> u8
+    match id
+        Sha1(bytes) => bytes[0]
+        Sha256(bytes) => bytes[0]
+
+# Total order on ids by their raw bytes, the order the index stores.
+pub fn compare_ids(a: ObjectId, b: ObjectId) -> Ordering
+    match a
+        Sha1(x) =>
+            match b
+                Sha1(y) => compare_bytes(@x, @y)
+                Sha256(_) => Ordering.Less
+        Sha256(x) =>
+            match b
+                Sha1(_) => Ordering.Greater
+                Sha256(y) => compare_bytes(@x, @y)
+
+fn compare_bytes(a: [u8], b: [u8]) -> Ordering
+    var i: i64 = 0
+    while i < a.len and i < b.len
+        if a[i] < b[i]
+            return Ordering.Less
+        if a[i] > b[i]
+            return Ordering.Greater
+        i += 1
+    if a.len < b.len
+        return Ordering.Less
+    if a.len > b.len
+        return Ordering.Greater
+    Ordering.Equal
+
+struct IdxSort
+
+fn compare_entries(_ctx: @IdxSort, a: @IdxEntry, b: @IdxEntry) -> Ordering
+    compare_ids(a.id, b.id)
+
+fn push_u32_be(out: @&Vec<u8>, v: u32)
+    out.push(((v >> 24) & 0xff) as u8)
+    out.push(((v >> 16) & 0xff) as u8)
+    out.push(((v >> 8) & 0xff) as u8)
+    out.push((v & 0xff) as u8)
+
+fn push_u64_be(out: @&Vec<u8>, v: u64)
+    out.push(((v >> 56) & 0xff) as u8)
+    out.push(((v >> 48) & 0xff) as u8)
+    out.push(((v >> 40) & 0xff) as u8)
+    out.push(((v >> 32) & 0xff) as u8)
+    out.push(((v >> 24) & 0xff) as u8)
+    out.push(((v >> 16) & 0xff) as u8)
+    out.push(((v >> 8) & 0xff) as u8)
+    out.push((v & 0xff) as u8)
+
+# The raw digest `kind` hashes `data` to.
+pub fn hash_bytes(kind: HashKind, data: [u8]) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    match kind
+        Sha1 =>
+            let sum: [20]u8 = sha1_plain(data)
+            for b in sum
+                out.push(b)
+        Sha256 =>
+            var h: Sha256 = Sha256.new()
+            h.update(data)
+            let sum: [32]u8 = h.finish()
+            for b in sum
+                out.push(b)
+    out
+
+# Build the `.idx` v2 bytes for `entries`, whose pack's trailing checksum is
+# `pack_checksum`. `kind` is the repository's hash, which the empty table still
+# needs. The entries may come in any order and are sorted here; the returned
+# vector is the whole file, ready to write.
+pub fn build_index(
+    kind: HashKind,
+    entries: @&Vec<IdxEntry>,
+    pack_checksum: [u8]
+) -> Result<Vec<u8>, IdxError>
+    if entries.len > MAX_ENTRIES
+        return Err(IdxError.TooManyEntries(entries.len))
+    for i in 0..entries.len()
+        if entries.get(i).id.kind() != kind
+            return Err(IdxError.MixedHashKinds)
+
+    var sort_context: IdxSort = IdxSort {}
+    sort_by<IdxEntry, IdxSort>(entries, @&sort_context, compare_entries)
+
+    let raw_len: i64 = kind.raw_len()
+    var out: Vec<u8> = vec_with_cap<u8>(FANOUT_BYTES + entries.len() * (raw_len + 8) + pack_checksum.len * 2 + 8)
+    out.push(IDX_MAGIC_0)
+    out.push(IDX_MAGIC_1)
+    out.push(IDX_MAGIC_2)
+    out.push(IDX_MAGIC_3)
+    push_u32_be(@&out, IDX_VERSION)
+
+    var fanout: [256]u32
+    for i in 0..FANOUT_LEN
+        fanout[i] = 0
+    for i in 0..entries.len()
+        let first: u8 = first_byte(entries.get(i).id)
+        fanout[first as i64] += 1
+    var running: u32 = 0
+    for i in 0..FANOUT_LEN
+        running += fanout[i]
+        push_u32_be(@&out, running)
+
+    for i in 0..entries.len()
+        entries.get(i).id.write_raw(@&out)
+
+    for i in 0..entries.len()
+        push_u32_be(@&out, entries.get(i).crc)
+
+    var large: Vec<u64> = vec_new<u64>()
+    for i in 0..entries.len()
+        let offset: i64 = entries.get(i).offset
+        if offset < SMALL_OFFSET_LIMIT
+            push_u32_be(@&out, offset as u32)
+        else
+            let slot: u32 = large.len() as u32
+            push_u32_be(@&out, LARGE_OFFSET_FLAG | slot)
+            large.push(offset as u64)
+
+    for i in 0..large.len()
+        push_u64_be(@&out, large.get(i))
+
+    for b in pack_checksum
+        out.push(b)
+
+    let digest: Vec<u8> = hash_bytes(kind, out.as_view().as_bytes())
+    out.push_span(digest.as_view().as_bytes())
+    Ok(out)
+
+# The CRC-32 git records for an entry's bytes. squeeze's is the same zlib
+# CRC-32 the pack format names, and its raw form is the only one it exposes.
+# standard-exempt: raw-ptr-arg: squeeze.crc32's only entry point
+pub fn entry_crc(bytes: [u8]) -> u32
+    crc32(bytes.ptr, bytes.len)
