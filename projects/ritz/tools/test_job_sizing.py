@@ -37,11 +37,21 @@ sys.path.insert(0, str(HERE))
 import job_sizing as js
 
 GIB = 1024**3
-KNOBS = ("RZ_TEST_JOBS_NPROC", "RZ_TEST_JOBS_MEMORY_MAX", "RATCHETS_J", "PYTEST_J", "REGRESSION_JOBS")
+KNOBS = (
+    "RZ_TEST_JOBS_NPROC",
+    "RZ_TEST_JOBS_MEMORY_MAX",
+    "RZ_TEST_JOBS_MEMORY_HIGH",
+    "RATCHETS_J",
+    "PYTEST_J",
+    "REGRESSION_JOBS",
+)
 
 
 def _env(**extra: str) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k not in KNOBS}
+    # Hermetic: the host's real cgroup must not bound a test that fakes
+    # memory.max.  A test that wants memory.high passes it in `extra`.
+    env["RZ_TEST_JOBS_MEMORY_HIGH"] = ""
     env.update(extra)
     return env
 
@@ -106,6 +116,74 @@ def test_cgroup_path_without_a_v2_line_is_none(tmp_path):
     proc = tmp_path / "cgroup"
     proc.write_text("12:memory:/docker/abc\n1:cpu:/docker/abc\n")
     assert js.cgroup_memory_max_path(proc, tmp_path / "sys") is None
+
+
+# --- reading memory.high (the throttle) --------------------------------------
+
+
+def test_memory_high_reads_the_throttle(tmp_path):
+    path = tmp_path / "memory.high"
+    path.write_text(f"{3500 * 1024 * 1024}\n")
+    assert js.memory_high_bytes(path) == 3500 * 1024 * 1024
+
+
+def test_memory_high_max_is_unbounded(tmp_path):
+    path = tmp_path / "memory.high"
+    path.write_text("max\n")
+    assert js.memory_high_bytes(path) is None
+
+
+def test_cgroup_high_path_follows_proc_self_cgroup(tmp_path):
+    proc = tmp_path / "cgroup"
+    proc.write_text("0::/user.slice/session.scope\n")
+    root = tmp_path / "sys"
+    assert js.cgroup_memory_high_path(proc, root) == root / "user.slice/session.scope/memory.high"
+
+
+def test_memory_limit_takes_the_tighter_of_high_and_max(tmp_path, monkeypatch):
+    high = tmp_path / "memory.high"
+    high.write_text(str(3500 * 1024 * 1024))
+    maximum = tmp_path / "memory.max"
+    maximum.write_text(str(5 * GIB))
+
+    monkeypatch.setenv("RZ_TEST_JOBS_MEMORY_HIGH", str(high))
+    monkeypatch.setenv("RZ_TEST_JOBS_MEMORY_MAX", str(maximum))
+    assert js.memory_limit_bytes() == 3500 * 1024 * 1024
+
+
+def test_memory_limit_uses_max_when_it_is_tighter(tmp_path, monkeypatch):
+    high = tmp_path / "memory.high"
+    high.write_text(str(8 * GIB))
+    maximum = tmp_path / "memory.max"
+    maximum.write_text(str(3 * GIB))
+
+    monkeypatch.setenv("RZ_TEST_JOBS_MEMORY_HIGH", str(high))
+    monkeypatch.setenv("RZ_TEST_JOBS_MEMORY_MAX", str(maximum))
+    assert js.memory_limit_bytes() == 3 * GIB
+
+
+def test_memory_limit_with_only_high_set(tmp_path, monkeypatch):
+    high = tmp_path / "memory.high"
+    high.write_text(str(2 * GIB))
+    maximum = tmp_path / "memory.max"
+    maximum.write_text("max\n")
+
+    monkeypatch.setenv("RZ_TEST_JOBS_MEMORY_HIGH", str(high))
+    monkeypatch.setenv("RZ_TEST_JOBS_MEMORY_MAX", str(maximum))
+    assert js.memory_limit_bytes() == 2 * GIB
+
+
+def test_high_tightens_the_ratchets_pool_count(tmp_path, monkeypatch):
+    # skronk's 28-room layout: memory.high=3G under memory.max=5G.  Sizing off
+    # max gave 2 pools x 12 = 4.8 GiB into a 3 GiB throttle (AGAST #5529).
+    high = tmp_path / "memory.high"
+    high.write_text(str(3 * GIB))
+    maximum = tmp_path / "memory.max"
+    maximum.write_text(str(5 * GIB))
+    monkeypatch.setenv("RZ_TEST_JOBS_MEMORY_HIGH", str(high))
+    monkeypatch.setenv("RZ_TEST_JOBS_MEMORY_MAX", str(maximum))
+    assert js.ratchets_jobs(cpus=48) == 7  # 3 GiB / 200 MiB / 2 pools
+    assert js.pytest_jobs() == 8  # the CPU cap binds before 15 workers
 
 
 # --- the sizing rule ---------------------------------------------------------
