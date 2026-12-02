@@ -46,7 +46,7 @@ import ssh.transport.state {
 }
 import ssh.transport.version { VersionOutcome, parse_identification }
 
-pub import ssh.transport.events { HostPolicy, Rng, TransportError, TransportEvent }
+pub import ssh.transport.events { Algorithms, HostPolicy, Rng, TransportError, TransportEvent }
 
 # Rekey when either threshold has passed since the last NEWKEYS.
 pub const REKEY_BYTES: i64 = 1_073_741_824
@@ -81,6 +81,7 @@ pub struct Transport<R: Rng>
     pending_recv_direction: Option<Direction>
     cipher_c2s: CipherKind
     cipher_s2c: CipherKind
+    algorithms: Option<Algorithms>     # None until the first KEXINIT is negotiated
     last_kex_ms: i64
     bytes_since_kex: i64
 
@@ -120,6 +121,7 @@ pub fn start<R: Rng>(rng: R, policy: HostPolicy,
         pending_recv_direction: None,
         cipher_c2s: CipherKind.Aes128Gcm,
         cipher_s2c: CipherKind.Aes128Gcm,
+        algorithms: None,
         last_kex_ms: now_ms,
         bytes_since_kex: 0
     }
@@ -150,6 +152,13 @@ impl<R: Rng> Transport<R>
         match self.phase
             Established => true
             Version | WaitKexInit | WaitReply | WaitNewKeys | Closed => false
+
+    # The algorithms the last key exchange agreed on; None before the
+    # server's KEXINIT.
+    pub fn algorithms(self: @Transport<R>) -> Option<Algorithms>
+        match self.algorithms
+            Some(agreed) => Some(agreed.owned())
+            None => None
 
     # The server's identification line, without CR LF.
     pub fn server_identification(self: @Transport<R>) -> StrView
@@ -284,6 +293,12 @@ impl<R: Rng> Transport<R>
             Some(kind) => kind
             None => return Err(TransportError.KexInit(KexInitError.NoCommonCipher))
         self.ignore_next_kex_packet = agreed.ignore_next_packet()
+        self.algorithms = Some(Algorithms {
+            kex: string_from(agreed.kex()),
+            host_key: string_from(agreed.host_key()),
+            cipher_c2s: string_from(agreed.cipher_c2s()),
+            cipher_s2c: string_from(agreed.cipher_s2c())
+        })
         self.server_kexinit = server_payload
         var seed: [32]u8 = [0; 32]
         match self.rng.fill(span_of_bytes<[32]u8>(@&seed))
@@ -462,7 +477,10 @@ impl<R: Rng> Transport<R>
                 match check(entries, host, port, host_key)
                     HostKeyVerdict.Match => Ok(())
                     HostKeyVerdict.Unknown =>
-                        self.events.push(TransportEvent.HostKeyUnknown(tr_fingerprint(host_key)))
+                        self.events.push(TransportEvent.HostKeyUnknown {
+                            fingerprint: tr_fingerprint(host_key),
+                            key: tr_copy(host_key)
+                        })
                         Ok(())
                     HostKeyVerdict.Mismatch(line) =>
                         Err(TransportError.HostKeyMismatch { line: line })

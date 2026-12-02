@@ -28,7 +28,7 @@ $want_out"
     [[ "$err" == "$want_err" ]] || fail "argdemo $*: stderr '$err', want '$want_err'"
 }
 
-defaults='verbose: no
+defaults='verbose: 0
 quiet: no
 count given: no
 count: 10
@@ -43,7 +43,7 @@ items: 0" "" --
 # --- short switch, short value in next arg, long --opt=value, positionals ---
 expect 0 'args: 6
 first: -v
-verbose: yes
+verbose: 1
 quiet: no
 count given: yes
 count: 42
@@ -55,7 +55,7 @@ items: 2
 # --- bundled shorts, long value in next arg, -- ends options ---
 expect 0 'args: 5
 first: -vq
-verbose: yes
+verbose: 1
 quiet: yes
 count given: yes
 count: 7
@@ -66,7 +66,7 @@ items: 1
 # --- attached short value; last occurrence wins ---
 expect 0 'args: 3
 first: -n1
-verbose: no
+verbose: 0
 quiet: no
 count given: yes
 count: 3
@@ -125,9 +125,34 @@ expect 2 'args: 1
 first: --v=1' "argdemo: unknown option '--v'" -- --v=1
 expect 2 'args: 2
 first: -n
-verbose: no
+verbose: 0
 quiet: no
 count given: yes' "argdemo: invalid number 'abc'" -- -n abc
+
+# --- a repeated option: count and every value, in order ---
+expect 0 'args: 4
+first: -vvv
+verbose: 4
+quiet: no
+count given: no
+count: 10
+name: b
+  name: a
+  name: b
+items: 0' "" -- -vvv --name=a -v --name=b
+
+# --- a leading + stops the options at the first ITEM ---
+expect 0 'args: 5
+first: +
+verbose: 1
+quiet: no
+count given: no
+count: 10
+name: (none)
+items: 3
+  0: x
+  1: -q
+  2: --name=c' "" -- + -v x -q --name=c
 
 # --- help ---
 expect 0 'args: 1

@@ -12,10 +12,15 @@
 # accepts one or none is left. Banners and EXT_INFO `server-sig-algs` are
 # surfaced as events for the driver to print or act on; so are a password
 # request and a keyboard-interactive INFO_REQUEST, which the driver answers
-# through `answer_password`, `answer_info` or `decline`. Once authenticated
+# through `answer_password`, `answer_info` or `decline`. A host key
+# known_hosts does not hold is reported as HostKeyUnknown and stops the client
+# after the key exchange, before anything of userauth is built or sent, until
+# the driver calls `trust_host_key` or `reject_host_key`: no signature or
+# password reaches a server whose key the user has not accepted. Once authenticated
 # the client is in a session: the driver opens channels through `channels()`
 # and their events arrive as `ClientEvent.Channel`.
 
+import ritzlib.ct { ct_eq }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -24,10 +29,11 @@ import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
 import ssh.agent { Agent }
+import ssh.transport.state { tr_copy }
 import ssh.connection { ChannelEvent, Connection, ConnectionError }
 import ssh.secret { Secret }
 import ssh.transport {
-    HostPolicy, Rng, Transport, TransportError, TransportEvent, start
+    Algorithms, HostPolicy, Rng, Transport, TransportError, TransportEvent, start
 }
 import ssh.userauth {
     AuthClient, AuthEvent, AuthIdentity, AuthOptions, InfoRequest, SERVICE_CONNECTION,
@@ -36,7 +42,9 @@ import ssh.userauth {
 
 # What the client learns from the server that its driver reports.
 pub enum ClientEvent
-    HostKeyUnknown(String)       # first contact: the key's fingerprint
+    HostKeyUnknown               # first contact: trust it or reject it
+        fingerprint: String
+        key: Vec<u8>             # the server's public-key blob, to record
     Banner(String)               # SSH_MSG_USERAUTH_BANNER, print on stderr
     ServerSigAlgs(String)        # RFC 8308 server-sig-algs name-list
     PasswordNeeded               # ask, then answer_password or decline
@@ -57,6 +65,7 @@ pub enum ClientError
     Userauth(UserauthError)
     Connection(ConnectionError)
     NoSessionId                  # the transport finished KEX without one
+    RekeyHostKeyChanged          # a rekey presented another host key
 
 impl ClientError
     # A short message a caller can print, without key material.
@@ -69,13 +78,22 @@ impl ClientError
                 out.push_string(@message)
             Connection(error) => out.push_str(error.describe())
             NoSessionId => out.push_str("the key exchange produced no session id")
+            RekeyHostKeyChanged => out.push_str("the server's host key changed during a rekey")
         out
 
 enum ClientPhase
     Handshake
+    AwaitingTrust                # keys established, host key not yet trusted
     Auth
     Session                      # authenticated: the connection protocol runs
     Done
+
+# Whether the server's host key still needs the driver's decision.
+enum HostTrust
+    Known                        # known_hosts holds it, or the policy accepts any
+    Pending                      # reported unknown; the driver has not decided
+    Granted                      # the driver trusted it
+    Rejected                     # the driver refused it; the client is done
 
 # One client connection's protocol state.
 pub struct Client<R: Rng, A: Agent>
@@ -83,6 +101,8 @@ pub struct Client<R: Rng, A: Agent>
     auth: AuthClient<A>
     connection: Connection
     phase: ClientPhase
+    trust: HostTrust
+    trusted_key: Vec<u8>         # the first contact's key; empty when known
     events: Vec<ClientEvent>
 
 # Start a connection: queue the version line and KEXINIT, and prepare to
@@ -105,6 +125,8 @@ pub fn client_new<R: Rng, A: Agent>(
         auth: auth_new(agent, user, SERVICE_CONNECTION, identities, options),
         connection: Connection.new(),
         phase: ClientPhase.Handshake,
+        trust: HostTrust.Known,
+        trusted_key: vec_new<u8>(),
         events: vec_new<ClientEvent>()
     })
 
@@ -134,13 +156,39 @@ impl<R: Rng, A: Agent> Client<R, A>
     pub fn is_done(self: @Client<R, A>) -> bool
         match self.phase
             Done => true
-            Handshake | Auth | Session => false
+            Handshake | AwaitingTrust | Auth | Session => false
 
     # True once authenticated, until the server disconnects.
     pub fn in_session(self: @Client<R, A>) -> bool
         match self.phase
             Session => true
-            Handshake | Auth | Done => false
+            Handshake | AwaitingTrust | Auth | Done => false
+
+    # The algorithms the key exchange agreed on; None before the server's
+    # KEXINIT.
+    pub fn algorithms(self: @Client<R, A>) -> Option<Algorithms>
+        self.transport.algorithms()
+
+    # True while the client waits for `trust_host_key` or `reject_host_key`.
+    pub fn awaiting_trust(self: @Client<R, A>) -> bool
+        match self.trust
+            Pending => true
+            Known | Granted | Rejected => false
+
+    # Trust the host key the last HostKeyUnknown reported, and go on to
+    # authenticate. Before the key exchange ends this records the decision.
+    pub fn trust_host_key(self: @&Client<R, A>) -> Result<(), ClientError>
+        self.trust = HostTrust.Granted
+        match self.phase
+            AwaitingTrust =>
+                self.start_auth()?
+                self.pump_auth()
+            Handshake | Auth | Session | Done => Ok(())
+
+    # Refuse the host key: the client ends without authenticating.
+    pub fn reject_host_key(self: @&Client<R, A>)
+        self.trust = HostTrust.Rejected
+        self.phase = ClientPhase.Done
 
     # True when the server accepted an authentication request.
     pub fn authenticated(self: @Client<R, A>) -> bool
@@ -175,6 +223,7 @@ impl<R: Rng, A: Agent> Client<R, A>
     pub fn advance(self: @&Client<R, A>, now_ms: i64) -> Result<(), ClientError>
         match self.phase
             Done => return Ok(())
+            AwaitingTrust => return Ok(())
             Handshake | Auth | Session => pass
         match self.transport.advance(now_ms)
             Ok(_) => pass
@@ -183,6 +232,10 @@ impl<R: Rng, A: Agent> Client<R, A>
             match self.transport.next()
                 Some(event) => self.dispatch(event)?
                 None => break
+            # Later events wait in the transport until the driver decides.
+            match self.phase
+                AwaitingTrust => return Ok(())
+                Handshake | Auth | Session | Done => pass
         self.pump_auth()?
         self.pump_connection()
 
@@ -190,8 +243,14 @@ impl<R: Rng, A: Agent> Client<R, A>
         match event
             TransportEvent.KeyEstablished =>
                 match self.phase
-                    Handshake => self.start_auth()
-                    Auth | Session | Done => Ok(())
+                    Handshake =>
+                        match self.trust
+                            Pending =>
+                                self.phase = ClientPhase.AwaitingTrust
+                                Ok(())
+                            Known | Granted => self.start_auth()
+                            Rejected => Ok(())
+                    AwaitingTrust | Auth | Session | Done => Ok(())
             TransportEvent.Packet(message_type, payload) =>
                 match self.phase
                     Auth =>
@@ -206,10 +265,11 @@ impl<R: Rng, A: Agent> Client<R, A>
                             Ok(_) => pass
                             Err(error) => return Err(ClientError.Connection(error))
                         self.pump_connection()
-                    Handshake | Done => Ok(())
-            TransportEvent.HostKeyUnknown(fingerprint) =>
-                self.events.push(ClientEvent.HostKeyUnknown(fingerprint))
-                Ok(())
+                    Handshake | AwaitingTrust | Done => Ok(())
+            TransportEvent.HostKeyUnknown(fingerprint, key) =>
+                match self.phase
+                    Handshake => self.report_unknown_key(fingerprint, key)
+                    AwaitingTrust | Auth | Session | Done => self.check_rekey_key(key)
             TransportEvent.Disconnected(reason, description) =>
                 self.events.push(ClientEvent.Disconnected {
                     reason: reason,
@@ -219,6 +279,24 @@ impl<R: Rng, A: Agent> Client<R, A>
                 Ok(())
             TransportEvent.VersionExchanged => Ok(())
             TransportEvent.NeedRekey => Ok(())
+
+    # First contact with a key known_hosts does not hold: hold userauth back
+    # until the driver decides, and remember the key for later rekeys.
+    fn report_unknown_key(self: @&Client<R, A>, fingerprint: String,
+                          key: Vec<u8>) -> Result<(), ClientError>
+        self.trust = HostTrust.Pending
+        self.trusted_key = tr_copy(span_from_vec<u8>(@key))
+        self.events.push(ClientEvent.HostKeyUnknown { fingerprint: fingerprint, key: key })
+        Ok(())
+
+    # A rekey may only present the key trusted at first contact; a key
+    # known_hosts holds is never reported, so any other is a change.
+    fn check_rekey_key(self: @Client<R, A>, key: Vec<u8>) -> Result<(), ClientError>
+        let presented: [u8] = span_from_vec<u8>(@key)
+        let trusted: [u8] = span_from_vec<u8>(@self.trusted_key)
+        if ct_eq(presented.as_strview(), trusted.as_strview())
+            return Ok(())
+        Err(ClientError.RekeyHostKeyChanged)
 
     fn start_auth(self: @&Client<R, A>) -> Result<(), ClientError>
         if not self.transport.has_session()
@@ -267,7 +345,7 @@ impl<R: Rng, A: Agent> Client<R, A>
                     self.phase = ClientPhase.Session
                 else if self.auth.is_done()
                     self.phase = ClientPhase.Done
-            Handshake | Session | Done => pass
+            Handshake | AwaitingTrust | Session | Done => pass
         Ok(())
 
     # Move queued connection messages through the transport and surface the
@@ -276,7 +354,7 @@ impl<R: Rng, A: Agent> Client<R, A>
     fn pump_connection(self: @&Client<R, A>) -> Result<(), ClientError>
         match self.phase
             Session => pass
-            Handshake | Auth | Done => return Ok(())
+            Handshake | AwaitingTrust | Auth | Done => return Ok(())
         loop
             match self.connection.take_message()
                 Some(payload) =>

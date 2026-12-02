@@ -1,0 +1,210 @@
+# projects/ssh/test/support/kex_server.ritz - a scripted SSH server's key exchange
+#
+# Plays the server side of version exchange, KEXINIT, a curve25519 reply
+# signed with a fixed ed25519 host key, and NEWKEYS, against a client driven
+# by a fixed RNG. The client's KEXINIT and ECDH_INIT are read back off its
+# wire bytes, so the exchange hash covers exactly what it sent.
+
+import cryptosec.crypto_error { CryptoError }
+import cryptosec.ed25519 { Ed25519SecretKey }
+import cryptosec.x25519 { SharedSecret, X25519PublicKey, X25519Secret }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview, span_from_vec, span_of_bytes }
+import ritzlib.strview { StrView }
+
+import ssh.transport { Rng }
+import ssh.transport.kex { exchange_hash }
+import ssh.transport.packet { DecodeOutcome, decode, encode, padding_len }
+import ssh.wire { WireError, Writer }
+
+pub const SERVER_VERSION: StrView = "SSH-2.0-OpenSSH_10.2p1 Ubuntu-2ubuntu3.8"
+pub const CLIENT_VERSION: StrView = "SSH-2.0-ritz_ssh_0.1"
+pub const SERVER_VERSION_LINE: StrView = "SSH-2.0-OpenSSH_10.2p1 Ubuntu-2ubuntu3.8\r\n"
+
+# A deterministic byte source: 1, 2, 3, ...
+pub struct FixedRng
+    next: u8
+
+impl Rng for FixedRng
+    fn fill(self: @&FixedRng, buf: [u8]) -> Result<(), CryptoError>
+        for i in 0..buf.len
+            buf[i] = self.next
+            self.next = self.next +% 1
+        Ok(())
+
+[[test_helper]]
+pub fn ok(result: Result<(), WireError>)
+    match result
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a writer call succeeds"
+
+# A plaintext packet around `payload`.
+[[test_helper]]
+pub fn frame(payload: [u8]) -> Vec<u8>
+    let pad_len: i64 = padding_len(payload.len, 8)
+    let padding: Vec<u8> = vec_zeroed<u8>(pad_len)
+    match encode(payload, span_from_vec<u8>(@padding), 8)
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the packet frames"
+            vec_new<u8>()
+
+# A server KEXINIT with the fixed algorithm lists.
+[[test_helper]]
+pub fn server_kexinit(cipher: StrView, strict: bool) -> Vec<u8>
+    var writer: Writer = Writer.new()
+    var cookie: [16]u8 = [0; 16]
+    ok(writer.write_byte(20))
+    ok(writer.write_raw(span_of_bytes<[16]u8>(@&cookie)))
+    if strict
+        ok(writer.write_name_list("curve25519-sha256,kex-strict-s-v00@openssh.com"))
+    else
+        ok(writer.write_name_list("curve25519-sha256"))
+    ok(writer.write_name_list("ssh-ed25519"))
+    ok(writer.write_name_list(cipher))
+    ok(writer.write_name_list(cipher))
+    ok(writer.write_name_list("hmac-sha2-256"))
+    ok(writer.write_name_list("hmac-sha2-256"))
+    ok(writer.write_name_list("none"))
+    ok(writer.write_name_list("none"))
+    ok(writer.write_name_list(""))
+    ok(writer.write_name_list(""))
+    ok(writer.write_bool(false))
+    ok(writer.write_u32(0))
+    writer.into_vec()
+
+# An owned copy of a run.
+[[test_helper]]
+pub fn copy_run(data: [u8]) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    out.push_span(data)
+    out
+
+# The first plaintext packet of message type `want` in the client's output,
+# skipping the version line.
+[[test_helper]]
+pub fn client_message(output: [u8], want: u8) -> Option<Vec<u8>>
+    var at: i64 = 0
+    if output.len >= 4 and output[0] == 'S' and output[1] == 'S' and output[2] == 'H' and output[3] == '-'
+        while at < output.len and output[at] != '\n'
+            at += 1
+        at += 1
+    while at < output.len
+        let rest: [u8] = output.slice(at, output.len)
+        match decode(rest, 8)
+            Ok(outcome) =>
+                match outcome
+                    DecodeOutcome.Ready(packet) =>
+                        if packet.payload().len > 0 and packet.payload()[0] == want
+                            return Some(copy_run(packet.payload()))
+                        at += packet.consumed()
+                    DecodeOutcome.NeedMore => return None
+            Err(_) => return None
+    None
+
+# The fixed server secret scalar (RFC 7748 clamps it inside the multiply).
+[[test_helper]]
+pub fn server_secret() -> X25519Secret
+    var scalar: [32]u8 = [0; 32]
+    for i in 0..32
+        scalar[i] = (100 + i) as u8
+    X25519Secret.from_bytes(scalar)
+
+# The server's ed25519 host key blob for a fixed seed.
+[[test_helper]]
+pub fn host_key_blob() -> Vec<u8>
+    var seed: [32]u8 = [7; 32]
+    let secret: Ed25519SecretKey = Ed25519SecretKey.from_seed(seed)
+    var public: [32]u8 = secret.public().to_bytes()
+    var writer: Writer = Writer.new()
+    ok(writer.write_string(span_from_strview("ssh-ed25519")))
+    ok(writer.write_string(span_of_bytes<[32]u8>(@&public)))
+    writer.into_vec()
+
+# Sign `hash` with the fixed host key, returning the signature blob.
+[[test_helper]]
+pub fn host_signature(hash: [u8]) -> Vec<u8>
+    var seed: [32]u8 = [7; 32]
+    let secret: Ed25519SecretKey = Ed25519SecretKey.from_seed(seed)
+    var signature: [64]u8 = secret.sign(hash).to_bytes()
+    var writer: Writer = Writer.new()
+    ok(writer.write_string(span_from_strview("ssh-ed25519")))
+    ok(writer.write_string(span_of_bytes<[64]u8>(@&signature)))
+    writer.into_vec()
+
+# The KEX_ECDH_REPLY for the client's ECDH_INIT and the server KEXINIT.
+[[test_helper]]
+pub fn server_reply(client_kexinit: [u8], client_ecdh: [u8], server_init: Vec<u8>, tamper: bool) -> Vec<u8>
+    # Q_C is the 32-byte string after the message type and length.
+    var qc: [32]u8 = [0; 32]
+    for i in 0..32
+        qc[i] = client_ecdh[5 + i]
+    let private: X25519Secret = server_secret()
+    var qs: [32]u8 = private.public().to_bytes()
+    let peer: X25519PublicKey = X25519PublicKey.from_bytes(qc)
+    let shared: SharedSecret = match private.diffie_hellman(@peer)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the test server derives the shared secret"
+            return vec_new<u8>()
+    var raw: [32]u8 = shared.to_bytes()
+    let host_key: Vec<u8> = host_key_blob()
+    let hash: Vec<u8> = exchange_hash(
+        span_from_strview(CLIENT_VERSION),
+        span_from_strview(SERVER_VERSION),
+        client_kexinit,
+        span_from_vec<u8>(@server_init),
+        span_from_vec<u8>(@host_key),
+        span_of_bytes<[32]u8>(@&qc),
+        span_of_bytes<[32]u8>(@&qs),
+        span_of_bytes<[32]u8>(@&raw)
+    ).unwrap()
+    var signature: Vec<u8> = host_signature(span_from_vec<u8>(@hash))
+    if tamper
+        let last: i64 = signature.len() - 1
+        signature.set(last, signature.get(last) ^ 0x01)
+    var writer: Writer = Writer.new()
+    ok(writer.write_byte(31))
+    ok(writer.write_string(span_from_vec<u8>(@host_key)))
+    ok(writer.write_string(span_of_bytes<[32]u8>(@&qs)))
+    ok(writer.write_string(span_from_vec<u8>(@signature)))
+    writer.into_vec()
+
+# The server's opening bytes: its version line and KEXINIT `init`, framed.
+[[test_helper]]
+pub fn server_hello(init: @Vec<u8>) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    out.push_span(SERVER_VERSION_LINE.as_bytes())
+    let framed: Vec<u8> = frame(span_from_vec<u8>(init))
+    out.push_span(span_from_vec<u8>(@framed))
+    out
+
+# The server's ECDH reply and NEWKEYS, framed, for the client's first
+# output; None, having failed the calling test, when the client's KEXINIT or
+# ECDH_INIT is missing from it.
+[[test_helper]]
+pub fn server_finish(client_output: [u8], init: Vec<u8>) -> Option<Vec<u8>>
+    let client_kexinit: Vec<u8> = match client_message(client_output, 20)
+        Some(payload) => payload
+        None =>
+            assert false, "the client sends KEXINIT"
+            return None
+    let client_ecdh: Vec<u8> = match client_message(client_output, 30)
+        Some(payload) => payload
+        None =>
+            assert false, "the client sends ECDH_INIT"
+            return None
+    let reply: Vec<u8> = server_reply(
+        span_from_vec<u8>(@client_kexinit),
+        span_from_vec<u8>(@client_ecdh),
+        init,
+        false
+    )
+    var out: Vec<u8> = frame(span_from_vec<u8>(@reply))
+    var newkeys: [1]u8 = [21]
+    let framed_newkeys: Vec<u8> = frame(span_of_bytes<[1]u8>(@&newkeys))
+    out.push_span(span_from_vec<u8>(@framed_newkeys))
+    Some(out)

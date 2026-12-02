@@ -7,189 +7,39 @@
 # enforced, a flipped signature and a reordered message are refused, and an
 # unknown host key raises AskTrustOnFirstUse.
 
-import cryptosec.crypto_error { CryptoError }
-import cryptosec.ed25519 { Ed25519SecretKey }
 import cryptosec.x25519 { SharedSecret, X25519PublicKey, X25519Secret }
 import ritzlib.fs { read_file }
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.hex { hex_decode }
-import ritzlib.option { Option }
-import ritzlib.result { Result }
 import ritzlib.span { span_from_strview, span_from_vec, span_of_bytes }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
+import ritzlib.testlib { buf_eq }
 
+import ssh.known_hosts { Entry }
 import ssh.transport {
-    HostPolicy, Rng, Transport, TransportError, TransportEvent, start
+    HostPolicy, Transport, TransportError, TransportEvent, start
 }
 import ssh.transport.cipher { CipherKind, Direction }
 import ssh.transport.kdf {
     LETTER_IV_S2C, LETTER_KEY_S2C, derive_key
 }
 import ssh.transport.kex { exchange_hash, shared_secret_mpint }
-import ssh.transport.packet { DecodeOutcome, decode, encode, padding_len }
 import ssh.transport.version { client_version_line }
-import ssh.wire { WireError, Writer }
+import ssh.wire { Writer }
 
-const SERVER_VERSION: StrView = "SSH-2.0-OpenSSH_10.2p1 Ubuntu-2ubuntu3.8"
-const CLIENT_VERSION: StrView = "SSH-2.0-ritz_ssh_0.1"
-const SERVER_VERSION_LINE: StrView = "SSH-2.0-OpenSSH_10.2p1 Ubuntu-2ubuntu3.8\r\n"
+import test.support.kex_server {
+    CLIENT_VERSION, FixedRng, SERVER_VERSION, SERVER_VERSION_LINE, client_message,
+    frame, host_key_blob, host_signature, ok, server_kexinit,
+    server_reply, server_secret
+}
 
-# A deterministic byte source: 1, 2, 3, ...
-struct FixedRng
-    next: u8
-
-impl Rng for FixedRng
-    fn fill(self: @&FixedRng, buf: [u8]) -> Result<(), CryptoError>
-        for i in 0..buf.len
-            buf[i] = self.next
-            self.next = self.next +% 1
-        Ok(())
-
+# Play the server through a whole key exchange with `transport`. Returns
+# false, having failed the calling test, when the client's messages are
+# missing.
 [[test_helper]]
-fn ok(result: Result<(), WireError>)
-    match result
-        Ok(_) => pass
-        Err(_) =>
-            assert false, "a writer call succeeds"
-
-# A plaintext packet around `payload`.
-[[test_helper]]
-fn frame(payload: [u8]) -> Vec<u8>
-    let pad_len: i64 = padding_len(payload.len, 8)
-    let padding: Vec<u8> = vec_zeroed<u8>(pad_len)
-    match encode(payload, span_from_vec<u8>(@padding), 8)
-        Ok(bytes) => bytes
-        Err(_) =>
-            assert false, "the packet frames"
-            vec_new<u8>()
-
-# A server KEXINIT with the fixed algorithm lists.
-[[test_helper]]
-fn server_kexinit(cipher: StrView, strict: bool) -> Vec<u8>
-    var writer: Writer = Writer.new()
-    var cookie: [16]u8 = [0; 16]
-    ok(writer.write_byte(20))
-    ok(writer.write_raw(span_of_bytes<[16]u8>(@&cookie)))
-    if strict
-        ok(writer.write_name_list("curve25519-sha256,kex-strict-s-v00@openssh.com"))
-    else
-        ok(writer.write_name_list("curve25519-sha256"))
-    ok(writer.write_name_list("ssh-ed25519"))
-    ok(writer.write_name_list(cipher))
-    ok(writer.write_name_list(cipher))
-    ok(writer.write_name_list("hmac-sha2-256"))
-    ok(writer.write_name_list("hmac-sha2-256"))
-    ok(writer.write_name_list("none"))
-    ok(writer.write_name_list("none"))
-    ok(writer.write_name_list(""))
-    ok(writer.write_name_list(""))
-    ok(writer.write_bool(false))
-    ok(writer.write_u32(0))
-    writer.into_vec()
-
-# An owned copy of a run.
-[[test_helper]]
-fn copy_run(data: [u8]) -> Vec<u8>
-    var out: Vec<u8> = vec_new<u8>()
-    out.push_span(data)
-    out
-
-# The first plaintext packet of message type `want` in the client's output,
-# skipping the version line.
-[[test_helper]]
-fn client_message(output: [u8], want: u8) -> Option<Vec<u8>>
-    var at: i64 = 0
-    if output.len >= 4 and output[0] == 'S' and output[1] == 'S' and output[2] == 'H' and output[3] == '-'
-        while at < output.len and output[at] != '\n'
-            at += 1
-        at += 1
-    while at < output.len
-        let rest: [u8] = output.slice(at, output.len)
-        match decode(rest, 8)
-            Ok(outcome) =>
-                match outcome
-                    DecodeOutcome.Ready(packet) =>
-                        if packet.payload().len > 0 and packet.payload()[0] == want
-                            return Some(copy_run(packet.payload()))
-                        at += packet.consumed()
-                    DecodeOutcome.NeedMore => return None
-            Err(_) => return None
-    None
-
-# The fixed server secret scalar (RFC 7748 clamps it inside the multiply).
-[[test_helper]]
-fn server_secret() -> X25519Secret
-    var scalar: [32]u8 = [0; 32]
-    for i in 0..32
-        scalar[i] = (100 + i) as u8
-    X25519Secret.from_bytes(scalar)
-
-# The server's ed25519 host key blob for a fixed seed.
-[[test_helper]]
-fn host_key_blob() -> Vec<u8>
-    var seed: [32]u8 = [7; 32]
-    let secret: Ed25519SecretKey = Ed25519SecretKey.from_seed(seed)
-    var public: [32]u8 = secret.public().to_bytes()
-    var writer: Writer = Writer.new()
-    ok(writer.write_string(span_from_strview("ssh-ed25519")))
-    ok(writer.write_string(span_of_bytes<[32]u8>(@&public)))
-    writer.into_vec()
-
-# Sign `hash` with the fixed host key, returning the signature blob.
-[[test_helper]]
-fn host_signature(hash: [u8]) -> Vec<u8>
-    var seed: [32]u8 = [7; 32]
-    let secret: Ed25519SecretKey = Ed25519SecretKey.from_seed(seed)
-    var signature: [64]u8 = secret.sign(hash).to_bytes()
-    var writer: Writer = Writer.new()
-    ok(writer.write_string(span_from_strview("ssh-ed25519")))
-    ok(writer.write_string(span_of_bytes<[64]u8>(@&signature)))
-    writer.into_vec()
-
-# The KEX_ECDH_REPLY for the client's ECDH_INIT and the server KEXINIT.
-[[test_helper]]
-fn server_reply(client_kexinit: [u8], client_ecdh: [u8], server_init: Vec<u8>, tamper: bool) -> Vec<u8>
-    # Q_C is the 32-byte string after the message type and length.
-    var qc: [32]u8 = [0; 32]
-    for i in 0..32
-        qc[i] = client_ecdh[5 + i]
-    let private: X25519Secret = server_secret()
-    var qs: [32]u8 = private.public().to_bytes()
-    let peer: X25519PublicKey = X25519PublicKey.from_bytes(qc)
-    let shared: SharedSecret = match private.diffie_hellman(@peer)
-        Ok(value) => value
-        Err(_) =>
-            assert false, "the test server derives the shared secret"
-            return vec_new<u8>()
-    var raw: [32]u8 = shared.to_bytes()
-    let host_key: Vec<u8> = host_key_blob()
-    let hash: Vec<u8> = exchange_hash(
-        span_from_strview(CLIENT_VERSION),
-        span_from_strview(SERVER_VERSION),
-        client_kexinit,
-        span_from_vec<u8>(@server_init),
-        span_from_vec<u8>(@host_key),
-        span_of_bytes<[32]u8>(@&qc),
-        span_of_bytes<[32]u8>(@&qs),
-        span_of_bytes<[32]u8>(@&raw)
-    ).unwrap()
-    var signature: Vec<u8> = host_signature(span_from_vec<u8>(@hash))
-    if tamper
-        let last: i64 = signature.len() - 1
-        signature.set(last, signature.get(last) ^ 0x01)
-    var writer: Writer = Writer.new()
-    ok(writer.write_byte(31))
-    ok(writer.write_string(span_from_vec<u8>(@host_key)))
-    ok(writer.write_string(span_of_bytes<[32]u8>(@&qs)))
-    ok(writer.write_string(span_from_vec<u8>(@signature)))
-    writer.into_vec()
-
-[[test]]
-fn test_transport_completes_a_fixed_handshake() -> i32
-    var rng: FixedRng = FixedRng { next: 1 }
+fn play_handshake(transport: @&Transport<FixedRng>) -> bool
     let server_init: Vec<u8> = server_kexinit("aes128-gcm@openssh.com", true)
-    var transport: Transport<FixedRng> = start(rng, HostPolicy.AcceptAny, 0).unwrap()
     transport.feed(SERVER_VERSION_LINE.as_bytes())
     let framed_kexinit: Vec<u8> = frame(span_from_vec<u8>(@server_init))
     transport.feed(span_from_vec<u8>(@framed_kexinit))
@@ -200,12 +50,12 @@ fn test_transport_completes_a_fixed_handshake() -> i32
         Some(payload) => payload
         None =>
             assert false, "the client sends KEXINIT"
-            return 1
+            return false
     let client_ecdh: Vec<u8> = match client_message(span_from_vec<u8>(@first_output), 30)
         Some(payload) => payload
         None =>
             assert false, "the client sends ECDH_INIT"
-            return 1
+            return false
     assert client_ecdh.len == 37, "message type, length and 32-byte point"
 
     let reply: Vec<u8> = server_reply(
@@ -220,8 +70,24 @@ fn test_transport_completes_a_fixed_handshake() -> i32
     let framed_newkeys: Vec<u8> = frame(span_of_bytes<[1]u8>(@&newkeys))
     transport.feed(span_from_vec<u8>(@framed_newkeys))
     transport.advance(10).unwrap()
+    true
 
+[[test]]
+fn test_transport_completes_a_fixed_handshake() -> i32
+    var rng: FixedRng = FixedRng { next: 1 }
+    var transport: Transport<FixedRng> = start(rng, HostPolicy.AcceptAny, 0).unwrap()
+    assert transport.algorithms().is_none(), "nothing is negotiated before KEXINIT"
+    if not play_handshake(@&transport)
+        return 1
     assert transport.established(), "the keys are established"
+    match transport.algorithms()
+        Some(agreed) =>
+            assert agreed.kex.as_view().eq("curve25519-sha256"), "the kex"
+            assert agreed.host_key.as_view().eq("ssh-ed25519"), "the host key"
+            assert agreed.cipher_c2s.as_view().eq("aes128-gcm@openssh.com"), "client to server"
+            assert agreed.cipher_s2c.as_view().eq("aes128-gcm@openssh.com"), "server to client"
+        None =>
+            assert false, "the negotiated algorithms are kept"
     let second_output: Vec<u8> = transport.take_output()
     match client_message(span_from_vec<u8>(@second_output), 21)
         Some(_) => pass
@@ -236,13 +102,39 @@ fn test_transport_completes_a_fixed_handshake() -> i32
                 match event
                     TransportEvent.VersionExchanged => saw_version = true
                     TransportEvent.KeyEstablished => saw_keys = true
-                    TransportEvent.HostKeyUnknown(_) => pass
+                    TransportEvent.HostKeyUnknown(_, _) => pass
                     TransportEvent.NeedRekey => pass
                     TransportEvent.Packet(_, _) => pass
                     TransportEvent.Disconnected(_, _) => pass
             None => break
     assert saw_version, "VersionExchanged"
     assert saw_keys, "KeyEstablished"
+    0
+
+[[test]]
+fn test_transport_reports_an_unknown_host_key_with_its_blob() -> i32
+    let entries: Vec<Entry> = vec_new<Entry>()
+    let policy: HostPolicy = HostPolicy.Pinned { host: "new.example", port: 22, entries: @entries }
+    var transport: Transport<FixedRng> = start(FixedRng { next: 1 }, policy, 0).unwrap()
+    if not play_handshake(@&transport)
+        return 1
+    let expected: Vec<u8> = host_key_blob()
+    var reported: bool = false
+    loop
+        match transport.next()
+            Some(event) =>
+                match event
+                    TransportEvent.HostKeyUnknown(fingerprint, key) =>
+                        reported = true
+                        assert fingerprint.as_view().starts_with("SHA256:"), "the fingerprint"
+                        assert buf_eq(span_from_vec<u8>(@key), span_from_vec<u8>(@expected)), "the key blob"
+                    TransportEvent.VersionExchanged => pass
+                    TransportEvent.KeyEstablished => pass
+                    TransportEvent.NeedRekey => pass
+                    TransportEvent.Packet(_, _) => pass
+                    TransportEvent.Disconnected(_, _) => pass
+            None => break
+    assert reported, "an unknown key is reported"
     0
 
 [[test]]
@@ -414,7 +306,7 @@ fn test_transport_rekeys_after_the_hour_threshold() -> i32
                     TransportEvent.NeedRekey => saw_rekey = true
                     TransportEvent.VersionExchanged => pass
                     TransportEvent.KeyEstablished => pass
-                    TransportEvent.HostKeyUnknown(_) => pass
+                    TransportEvent.HostKeyUnknown(_, _) => pass
                     TransportEvent.Packet(_, _) => pass
                     TransportEvent.Disconnected(_, _) => pass
             None => break
@@ -515,7 +407,7 @@ fn test_transport_decrypts_after_newkeys_at_sequence_zero() -> i32
                             saw_packet = true
                     TransportEvent.VersionExchanged => pass
                     TransportEvent.KeyEstablished => pass
-                    TransportEvent.HostKeyUnknown(_) => pass
+                    TransportEvent.HostKeyUnknown(_, _) => pass
                     TransportEvent.NeedRekey => pass
                     TransportEvent.Disconnected(_, _) => pass
             None => break
@@ -548,7 +440,7 @@ fn test_transport_reports_a_disconnect() -> i32
                             saw = true
                     TransportEvent.VersionExchanged => pass
                     TransportEvent.KeyEstablished => pass
-                    TransportEvent.HostKeyUnknown(_) => pass
+                    TransportEvent.HostKeyUnknown(_, _) => pass
                     TransportEvent.NeedRekey => pass
                     TransportEvent.Packet(_, _) => pass
             None => break

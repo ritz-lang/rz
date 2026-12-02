@@ -1,0 +1,208 @@
+# test/test_system.ritz - the host lookup a client program calls
+#
+# The order is the C library's: an address literal needs no lookup, the
+# hosts file answers before DNS, and DNS asks A then AAAA, IPv4 first in the
+# result. DNS runs over the scripted transport; only `localhost` reads the
+# real /etc/hosts, and nothing here reaches the network.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { IpAddr, Ipv4Addr, Ipv6Addr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import dns.config { ResolvConf, parse_resolv_conf }
+import dns.hosts { Hosts, HostsError, parse_hosts }
+import dns.resolver { ResolveError, Resolver }
+import dns.system {
+    LookupError, SystemClock, SystemRandom, hosts_addresses,
+    lookup_host, resolve_addresses, system_resolver,
+}
+import dns.transport { Clock, Random }
+import dns.types { Ipv6 }
+
+import test.support.fake_dns {
+    FakeClock, FakeRandom, FakeTransport, Step, fake_clock, fake_random,
+    fake_transport, ip4,
+}
+
+const ONE_SERVER: StrView = "nameserver 10.0.0.53\n"
+
+# A resolver over `transport` with resolv.conf `conf_text`; fails the
+# calling test when it cannot be built.
+[[test_helper]]
+fn resolver_over(transport: FakeTransport, conf_text: StrView) -> Resolver<FakeTransport, FakeTransport, FakeClock, FakeRandom>
+    let conf: ResolvConf = parse_resolv_conf(conf_text)
+    system_resolver(transport, fake_transport(), fake_clock(10_000), fake_random(7), conf).unwrap()
+
+# True when `ip` is the IPv4 address a.b.c.d.
+fn is_v4(ip: IpAddr, a: u8, b: u8, c: u8, d: u8) -> bool
+    match ip
+        V4(v) =>
+            let want: Ipv4Addr = Ipv4Addr.from_octets([a, b, c, d])
+            v.equals(@want)
+        V6(_) => false
+
+# True when `ip` is the IPv6 loopback ::1.
+fn is_v6_loopback(ip: IpAddr) -> bool
+    match ip
+        V4(_) => false
+        V6(v) => v.is_loopback()
+
+# The IPv6 address ::1 in the codec's wire form.
+fn wire_v6_loopback() -> Ipv6
+    var bytes: [16]u8 = [0; 16]
+    bytes[15] = 1
+    Ipv6 { bytes: bytes }
+
+# The described error a lookup failed with; an empty String fails the test.
+[[test_helper]]
+fn failure_of(r: Result<Vec<IpAddr>, LookupError>) -> String
+    match r
+        Ok(_) =>
+            assert false, "the lookup fails"
+            String.new()
+        Err(e) => e.describe()
+
+[[test]]
+fn test_lookup_host_returns_an_ipv6_literal_as_is() -> i32
+    match lookup_host("::1")
+        Ok(ips) =>
+            assert ips.len == 1, "one address"
+            assert is_v6_loopback(ips[0]), "the literal itself"
+        Err(_) =>
+            assert false, "an IPv6 literal needs no lookup"
+    0
+
+[[test]]
+fn test_hosts_addresses_lists_ipv4_before_ipv6() -> i32
+    let hosts: Hosts = parse_hosts("::1 box\n10.1.2.3 box other\n").unwrap()
+    match hosts_addresses(@hosts, "BOX")
+        Some(addresses) =>
+            assert addresses.len == 2, "both families"
+            assert is_v4(addresses[0], 10, 1, 2, 3), "IPv4 first"
+            assert is_v6_loopback(addresses[1]), "then IPv6"
+        None =>
+            assert false, "the file names box"
+    assert hosts_addresses(@hosts, "missing").is_none(), "an unnamed host"
+    0
+
+[[test]]
+fn test_system_resolver_needs_a_nameserver() -> i32
+    let conf: ResolvConf = parse_resolv_conf("search example.com\n")
+    match system_resolver(fake_transport(), fake_transport(), fake_clock(10_000), fake_random(7), conf)
+        Ok(_) =>
+            assert false, "no server is an error"
+        Err(e) =>
+            assert e.describe().as_view().contains("nameserver"), "names what is missing"
+    0
+
+[[test]]
+fn test_resolve_addresses_asks_a_then_aaaa_and_lists_ipv4_first() -> i32
+    var transport: FakeTransport = fake_transport()
+    transport.push_step(Step.A(ip4(192, 0, 2, 10), 300))
+    transport.push_step(Step.Aaaa(wire_v6_loopback(), 300))
+    var resolver = resolver_over(transport, ONE_SERVER)
+    match resolve_addresses(@&resolver, "example.com")
+        Ok(addresses) =>
+            assert addresses.len == 2, "one of each"
+            assert is_v4(addresses[0], 192, 0, 2, 10), "IPv4 first"
+            assert is_v6_loopback(addresses[1]), "then IPv6"
+        Err(_) =>
+            assert false, "the name resolves"
+    0
+
+[[test]]
+fn test_resolve_addresses_takes_one_family_when_the_other_has_no_data() -> i32
+    var transport: FakeTransport = fake_transport()
+    transport.push_step(Step.A(ip4(192, 0, 2, 11), 300))
+    transport.push_step(Step.NoData(60))
+    var resolver = resolver_over(transport, ONE_SERVER)
+    match resolve_addresses(@&resolver, "example.com")
+        Ok(addresses) =>
+            assert addresses.len == 1, "only the A record"
+            assert is_v4(addresses[0], 192, 0, 2, 11), "its address"
+        Err(_) =>
+            assert false, "NODATA for AAAA is not a failure"
+    0
+
+[[test]]
+fn test_resolve_addresses_with_no_record_is_not_found() -> i32
+    var transport: FakeTransport = fake_transport()
+    transport.push_step(Step.NxDomain(60))
+    transport.push_step(Step.NxDomain(60))
+    var resolver = resolver_over(transport, ONE_SERVER)
+    let why: String = failure_of(resolve_addresses(@&resolver, "nowhere.example"))
+    assert why.as_view().contains("nowhere.example"), "names the host"
+    0
+
+[[test]]
+fn test_resolve_addresses_reports_a_server_failure() -> i32
+    # Every exchange times out: the scripted transport has no steps.
+    var resolver = resolver_over(fake_transport(), ONE_SERVER)
+    let why: String = failure_of(resolve_addresses(@&resolver, "example.com"))
+    assert why.as_view().contains("deadline"), "the resolver's timeout"
+    0
+
+[[test]]
+fn test_lookup_host_returns_a_literal_as_is() -> i32
+    match lookup_host("192.0.2.7")
+        Ok(addresses) =>
+            assert addresses.len == 1, "one address"
+            assert is_v4(addresses[0], 192, 0, 2, 7), "the literal"
+        Err(_) =>
+            assert false, "a literal needs no lookup"
+    0
+
+[[test]]
+fn test_lookup_host_finds_localhost_in_the_hosts_file() -> i32
+    match lookup_host("localhost")
+        Ok(addresses) =>
+            assert addresses.len > 0, "an address"
+            var loopback: bool = false
+            for i in 0..addresses.len
+                let ip: IpAddr = addresses[i]
+                if ip.is_loopback()
+                    loopback = true
+            assert loopback, "a loopback address"
+        Err(e) =>
+            eprint("{e.describe().as_view()}\n")
+            assert false, "localhost resolves"
+    0
+
+[[test]]
+fn test_lookup_error_describes_each_failure() -> i32
+    assert LookupError.NotFound("h.example").describe().as_view().contains("h.example"), "not found"
+    assert LookupError.Hosts(HostsError.BadLine(3)).describe().as_view().contains("/etc/hosts"), "hosts"
+    assert LookupError.NoServers.describe().as_view().contains("nameserver"), "no servers"
+    assert LookupError.ResolvConf(Errno.NoEnt).describe().as_view().contains("resolv.conf"), "resolv.conf"
+    assert LookupError.Random(Errno.Io).describe().as_view().contains("random"), "random"
+    assert LookupError.Resolve(ResolveError.ServFail).describe().as_view().contains("failed"), "resolver"
+    0
+
+[[test]]
+fn test_system_clock_does_not_go_backwards() -> i32
+    var clock: SystemClock = SystemClock {}
+    let first: u64 = clock.now_ms()
+    let second: u64 = clock.now_ms()
+    assert second >= first, "monotonic"
+    0
+
+[[test]]
+fn test_system_random_keeps_drawing_past_its_pool() -> i32
+    var random: SystemRandom = SystemRandom.new().unwrap()
+    var distinct: bool = false
+    let first: u16 = random.next_u16()
+    for i in 0..1000
+        if random.next_u16() != first
+            distinct = true
+    assert distinct, "the 16-bit draws vary"
+    let wide: u32 = random.next_u32()
+    var wide_distinct: bool = false
+    for i in 0..1000
+        if random.next_u32() != wide
+            wide_distinct = true
+    assert wide_distinct, "the 32-bit draws vary"
+    0

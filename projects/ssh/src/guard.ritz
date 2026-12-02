@@ -1,0 +1,56 @@
+# projects/ssh/src/guard.ritz - the terminal is restored however ssh ends
+#
+# A session in raw mode restores the terminal when its TermSession drops,
+# but a program that stops (an overflow, a failed unwrap) runs no drop. So
+# before such a session the client forks: the child runs ssh, and the
+# parent only waits, puts the terminal's saved attributes back whatever the
+# child's end, and exits with the child's status.
+
+import ritzlib.process { ForkResult, ProcessResult, fork, signal_ignore, wait_pid }
+import ritzlib.sys { SIGINT, SIGTSTP, Termios }
+import ritzlib.term { TcsetWhen, tcgetattr, tcsetattr }
+
+import ssh.cli { EXIT_CONNECTION_FAILED }
+
+const STDIN: i32 = 0
+
+# Where the client runs.
+pub enum Guarded
+    RunHere             # this process runs the client: the child, or no guard
+    Finished(i32)       # a child ran it and exited with this status
+
+# Fork a child to run the client, guarded by this process. RunHere in the
+# child, or unguarded when stdin is not a terminal or fork fails.
+pub fn guard_terminal() -> Guarded
+    let saved: Termios = match tcgetattr(STDIN)
+        Ok(attributes) => attributes
+        Err(_) => return Guarded.RunHere
+    match fork()
+        Err(_) => Guarded.RunHere
+        Ok(side) =>
+            match side
+                Child => Guarded.RunHere
+                Parent(pid) => Guarded.Finished(supervise(pid, @saved))
+
+# Wait for the client in `pid` and restore the terminal. The keys that
+# signal the foreground group are the child's to act on, not this waiter's.
+fn supervise(pid: i32, saved: @Termios) -> i32
+    match signal_ignore(SIGINT)
+        Ok(_) => pass
+        Err(_) => pass
+    match signal_ignore(SIGTSTP)
+        Ok(_) => pass
+        Err(_) => pass
+    let status: i32 = match wait_pid(pid)
+        Ok(result) => status_of(@result)
+        Err(_) => EXIT_CONNECTION_FAILED
+    match tcsetattr(STDIN, saved, TcsetWhen.Now)
+        Ok(_) => pass
+        Err(_) => pass
+    status
+
+# The child's exit code; EXIT_CONNECTION_FAILED when a signal killed it.
+fn status_of(result: @ProcessResult) -> i32
+    if result.signaled != 0
+        return EXIT_CONNECTION_FAILED
+    result.exit_code
