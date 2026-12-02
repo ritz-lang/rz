@@ -1,0 +1,255 @@
+# closure_cache.ritz - the import closures earlier builds discovered.
+#
+# A binary's closure is what `list_deps.py` answers for one query: the
+# entry, the package root, the dependency and source-root JSON and
+# RITZ_PATH, read by the resolver's own code. Asking costs a Python process
+# per target, the most of a build that compiles nothing. So the answer is
+# recorded under the sha256 of the query and the resolver, and recalled.
+#
+# The answer depends on more than the query: on the files' contents, on the
+# candidates the resolver probed and found absent (a new file there would
+# shadow the import it resolved), and on the ritz.toml files that registered
+# a namespace. A record keeps the last two, and is recalled only while every
+# probed candidate is still absent and every ritz.toml hashes the same. The
+# files' contents are the binary manifest's to check: a target is reused
+# only when the manifest rendered from the recalled files is the recorded
+# one, and anything else rediscovers.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.fs {
+    mkdir_all, path_exists, path_join, read_file, rename, unlink, write_file
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sha256 { sha256_hex }
+import ritzlib.sort { sort_by }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import src.build_ctx {
+    BuildContext, BuildFailure, error_is_setup, is_import_failure, private_path,
+    report_step_error
+}
+import src.build_prov { sha256_file }
+import src.build_step { Closure, StepError, module_list }
+import src.clock { print_stamped }
+
+const RITZ_PATH_ENTRY: StrView = "RITZ_PATH="
+const RESOLVER_FILES: [2]StrView = ["ritz0/list_deps.py", "ritz0/import_resolver.py"]
+const FILE_TAG: StrView = "file "
+const MISS_TAG: StrView = "miss "
+const CONFIG_TAG: StrView = "config "
+const SHA256_HEX_LEN: i64 = 64
+
+# One `list_deps.py` query: its arguments as module_list passes them.
+pub struct ClosureQuery
+    entry: StrView
+    project_root: StrView
+    deps_json: StrView
+    sources_json: StrView
+
+impl ClosureQuery
+    # The name this query's closure is recorded under: the sha256 of the
+    # query, RITZ_PATH and the resolver digest, each field ended by a NUL so
+    # no two queries run together into the same text.
+    pub fn key(self: @ClosureQuery, ritz_path: StrView, resolver: StrView) -> String
+        var buf: String = string_from("closure-v2")
+        buf.push(0)
+        for field in [self.entry, self.project_root, self.deps_json, self.sources_json,
+                      ritz_path, resolver]
+            buf.push_str(field)
+            buf.push(0)
+        sha256_hex(buf.as_view())
+
+# The RITZ_PATH entry of `env`, without its name; empty when unset.
+pub fn ritz_path_of(env: Span<StrView>) -> StrView
+    for i in 0..env.len
+        let entry: StrView = env[i]
+        if entry.starts_with(RITZ_PATH_ENTRY)
+            return entry.skip(RITZ_PATH_ENTRY.len)
+    ""
+
+# The sha256 of the resolver's code under compiler root `root`, or None when
+# a file of it cannot be read (then nothing is recalled or recorded).
+pub fn resolver_digest(root: StrView) -> Option<String>
+    var buf: String = string_new()
+    for rel in RESOLVER_FILES
+        let path: String = path_join(root, rel)
+        match read_file(path.as_view())
+            Ok(text) =>
+                buf.push_str(rel)
+                buf.push(0)
+                buf.push_str(sha256_hex(text.as_view()).as_view())
+                buf.push(0)
+            Err(_) => return None
+    Some(sha256_hex(buf.as_view()))
+
+# Where closures are recorded under compiler root `root`.
+fn closure_dir(root: StrView) -> String
+    path_join(root, ".ritz-cache/closures")
+
+# A record's text: one `file <path>` line per module in order, a
+# `miss <path>` line per probed candidate, and a `config <sha256> <path>`
+# line per ritz.toml as it reads now. None when a ritz.toml cannot be read.
+pub fn render_record(closure: @Closure) -> Option<String>
+    var text: String = string_new()
+    for i in 0..closure.files.len
+        format_into(@&text, "{FILE_TAG}{closure.files[i].as_view()}\n")
+    for i in 0..closure.misses.len
+        format_into(@&text, "{MISS_TAG}{closure.misses[i].as_view()}\n")
+    for i in 0..closure.configs.len
+        let path: StrView = closure.configs[i].as_view()
+        let digest: String = match sha256_file(path)
+            Ok(d) => d
+            Err(_) => return None
+        format_into(@&text, "{CONFIG_TAG}{digest.as_view()} {path}\n")
+    Some(text)
+
+# The modules a record lists, or None when it lists none, has a line it does
+# not know, or no longer holds: a probed candidate now exists, or a ritz.toml
+# now hashes otherwise.
+pub fn still_holds(text: StrView) -> Option<Vec<String>>
+    var files: Vec<String> = vec_new<String>()
+    var rest: StrView = text
+    while rest.len > 0
+        var line: StrView = rest
+        match rest.split_once('\n')
+            Some(pair) =>
+                line = pair.before
+                rest = pair.after
+            None => rest = rest.skip(rest.len)
+        if line.len == 0
+            continue
+        if line.starts_with(FILE_TAG)
+            files.push(string_from(line.skip(FILE_TAG.len)))
+        else if line.starts_with(MISS_TAG)
+            if path_exists(line.skip(MISS_TAG.len))
+                return None
+        else if line.starts_with(CONFIG_TAG)
+            if not config_unchanged(line.skip(CONFIG_TAG.len))
+                return None
+        else
+            return None
+    if files.len == 0
+        return None
+    Some(files)
+
+# True when `entry`, `<sha256> <path>`, names a file that hashes as recorded.
+fn config_unchanged(entry: StrView) -> bool
+    if entry.len <= SHA256_HEX_LEN or entry.get(SHA256_HEX_LEN) != ' '
+        return false
+    match sha256_file(entry.skip(SHA256_HEX_LEN + 1))
+        Ok(digest) => digest.eq(entry.take(SHA256_HEX_LEN))
+        Err(_) => false
+
+# The modules of the closure recorded under `key` in `dir`, or None when
+# there is no record or it no longer holds.
+pub fn recall_closure(dir: StrView, key: StrView) -> Option<Vec<String>>
+    let path: String = path_join(dir, key)
+    match read_file(path.as_view())
+        Ok(text) => still_holds(text.as_view())
+        Err(_) => None
+
+# Record `closure` under `key` in `dir`. Written to a private file and
+# renamed, so a concurrent build reads a whole record or none; a failed
+# write only costs the next build a discovery.
+pub fn record_closure(dir: StrView, key: StrView, closure: @Closure)
+    let text: String = match render_record(closure)
+        Some(t) => t
+        None => return
+    match mkdir_all(dir)
+        Ok(_) => pass
+        Err(_) => return
+    let tmp: String = private_path(dir, key)
+    match write_file(tmp.as_view(), text.as_view())
+        Ok(_) => pass
+        Err(_) => return
+    let path: String = path_join(dir, key)
+    match rename(tmp.as_view(), path.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            match unlink(tmp.as_view())
+                Ok(_) => pass
+                Err(_) => pass
+
+# The key `query` is recorded under in this build, or None when the
+# resolver's code cannot be read.
+fn key_for(ctx: @BuildContext, query: @ClosureQuery, env: Span<StrView>) -> Option<String>
+    match resolver_digest(ctx.root.as_view())
+        Some(resolver) => Some(query.key(ritz_path_of(env), resolver.as_view()))
+        None => None
+
+# The closure recorded for `query` while it still holds, unless this build
+# reuses nothing (--no-cache).
+pub fn recall(ctx: @BuildContext, query: @ClosureQuery, env: Span<StrView>) -> Option<Vec<String>>
+    if not ctx.use_cache
+        return None
+    let key: String = key_for(ctx, query, env)?
+    recall_closure(closure_dir(ctx.root.as_view()).as_view(), key.as_view())
+
+# The modules of the closure `query` asks for, discovered now and recorded
+# for the next build.
+pub fn discover_files(ctx: @BuildContext, query: @ClosureQuery,
+                      env: Span<StrView>) -> Result<Vec<String>, StepError>
+    let closure: Closure = module_list(ctx.python.as_view(), ctx.list_deps.as_view(),
+                                       query.entry, query.project_root, query.deps_json,
+                                       query.sources_json, env)?
+    if ctx.use_cache
+        match key_for(ctx, query, env)
+            Some(key) =>
+                let dir: String = closure_dir(ctx.root.as_view())
+                record_closure(dir.as_view(), key.as_view(), @closure)
+            None => pass
+    Ok(closure.files)
+
+# discover_files, reporting a resolution failure after the rebuild line
+# `hammer`, so the target is named even when discovery failed.
+pub fn discover_closure(ctx: @BuildContext, query: @ClosureQuery, hammer: StrView,
+                        env: Span<StrView>) -> Result<Vec<String>, BuildFailure>
+    match discover_files(ctx, query, env)
+        Ok(files) => Ok(files)
+        Err(e) =>
+            print_stamped(hammer)
+            report_step_error(@e)
+            Err(BuildFailure {
+                setup: error_is_setup(@e),
+                import_failed: is_import_failure(@e),
+            })
+
+# Every module the closures of `entries` hold, each once, sorted: what an
+# archive of `entries` is compiled from. Each closure is recalled, else
+# discovered. None when one cannot be discovered; the compile that follows
+# reports why.
+pub fn union_of_closures(ctx: @BuildContext, entries: @Vec<String>,
+                         query_base: @ClosureQuery, env: Span<StrView>) -> Option<Vec<String>>
+    var all: Vec<String> = vec_new<String>()
+    for i in 0..entries.len
+        let query: ClosureQuery = ClosureQuery {
+            entry: entries[i].as_view(),
+            project_root: query_base.project_root,
+            deps_json: query_base.deps_json,
+            sources_json: query_base.sources_json,
+        }
+        var files: Vec<String> = vec_new<String>()
+        match recall(ctx, @query, env)
+            Some(recalled) => files = recalled
+            None =>
+                match discover_files(ctx, @query, env)
+                    Ok(found) => files = found
+                    Err(_) => return None
+        for j in 0..files.len
+            all.push(string_from(files[j].as_view()))
+    var paths: Vec<StrView> = vec_new<StrView>()
+    for i in 0..all.len
+        paths.push(all[i].as_view())
+    var unit: u8 = 0
+    sort_by(@&paths, @&unit, by_path)
+    var out: Vec<String> = vec_new<String>()
+    for i in 0..paths.len
+        if out.len == 0 or not out[out.len - 1].eq(paths[i])
+            out.push(string_from(paths[i]))
+    Some(out)
+
+fn by_path(_: @&u8, a: @StrView, b: @StrView) -> Ordering
+    a.cmp(*b)

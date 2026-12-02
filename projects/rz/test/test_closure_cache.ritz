@@ -1,0 +1,232 @@
+# Tests for src/closure_cache.ritz: the key a discovered import closure is
+# recorded under, and recording and recalling it.
+
+import ritzlib.fs { mkdir_all, path_join, remove_dir_all, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import src.build_step { Closure }
+import src.closure_cache {
+    ClosureQuery, recall_closure, record_closure, resolver_digest, ritz_path_of,
+    still_holds
+}
+
+fn query() -> ClosureQuery
+    ClosureQuery {
+        entry: "/ws/projects/app/src/main.ritz",
+        project_root: "/ws/projects/app",
+        deps_json: "{}",
+        sources_json: "[\"src\"]",
+    }
+
+fn base_key() -> String
+    let q: ClosureQuery = query()
+    q.key("/ws/projects/ritz", "resolver")
+
+# A fresh, empty directory for one test.
+[[test_helper]]
+fn fresh_dir(tag: StrView) -> String
+    let dir: String = sandbox_path("closure_cache", tag)
+    match remove_dir_all(dir.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    var made: bool = false
+    match mkdir_all(dir.as_view())
+        Ok(_) => made = true
+        Err(_) => pass
+    assert made, "the sandbox directory"
+    dir
+
+[[test]]
+fn test_closure_key_is_stable_and_hex() -> i32
+    let a: String = base_key()
+    let b: String = base_key()
+    assert a.eq(b.as_view()), "the same query gives the same key"
+    assert a.len() == 64, "a sha256 in hex"
+    0
+
+[[test]]
+fn test_closure_key_changes_with_every_field() -> i32
+    let base: String = base_key()
+    var q: ClosureQuery = query()
+    q.entry = "/ws/projects/app/src/other.ritz"
+    assert not q.key("/ws/projects/ritz", "resolver").eq(base.as_view()), "entry"
+    q = query()
+    q.project_root = ""
+    assert not q.key("/ws/projects/ritz", "resolver").eq(base.as_view()), "root"
+    q = query()
+    q.deps_json = "{\"lib\": {}}"
+    assert not q.key("/ws/projects/ritz", "resolver").eq(base.as_view()), "deps"
+    q = query()
+    q.sources_json = "[\"src\", \"lib\"]"
+    assert not q.key("/ws/projects/ritz", "resolver").eq(base.as_view()), "sources"
+    q = query()
+    assert not q.key("/elsewhere", "resolver").eq(base.as_view()), "RITZ_PATH"
+    assert not q.key("/ws/projects/ritz", "newer").eq(base.as_view()), "resolver"
+    0
+
+[[test]]
+fn test_closure_key_keeps_fields_apart() -> i32
+    var q: ClosureQuery = query()
+    q.entry = "ab"
+    q.project_root = "c"
+    var r: ClosureQuery = query()
+    r.entry = "a"
+    r.project_root = "bc"
+    let k1: String = q.key("p", "x")
+    let k2: String = r.key("p", "x")
+    assert not k1.eq(k2.as_view()), "moving a byte between fields is a new key"
+    0
+
+[[test]]
+fn test_ritz_path_of_reads_only_the_ritz_path_entry() -> i32
+    var env: Vec<StrView> = vec_new<StrView>()
+    env.push("PATH=/usr/bin")
+    env.push("RITZ_PATHX=/no")
+    env.push("RITZ_PATH=/a:/b")
+    let found: StrView = ritz_path_of(span_from_vec<StrView>(@env))
+    assert found.eq("/a:/b"), "the value after RITZ_PATH="
+    var none: Vec<StrView> = vec_new<StrView>()
+    none.push("PATH=/usr/bin")
+    assert ritz_path_of(span_from_vec<StrView>(@none)).len == 0, "unset is empty"
+    0
+
+# A closure of `files`, with no probed candidates and no ritz.toml.
+fn closure_of(files: @Vec<StrView>) -> Closure
+    var out: Vec<String> = vec_new<String>()
+    for i in 0..files.len
+        out.push(string_from(files[i]))
+    Closure { files: out, misses: vec_new<String>(), configs: vec_new<String>() }
+
+[[test_helper]]
+fn write_text(path: StrView, text: StrView)
+    match write_file(path, text)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write the file"
+
+[[test]]
+fn test_record_then_recall_gives_the_modules_in_order() -> i32
+    let dir: String = fresh_dir("roundtrip")
+    var files: Vec<StrView> = vec_new<StrView>()
+    files.push("/ws/projects/app/src/m1.ritz")
+    files.push("/ws/projects/app/src/main.ritz")
+    let closure: Closure = closure_of(@files)
+    record_closure(dir.as_view(), "k", @closure)
+    match recall_closure(dir.as_view(), "k")
+        Some(got) =>
+            assert got.len == 2, "both modules"
+            assert got[0].eq("/ws/projects/app/src/m1.ritz"), "the import first"
+            assert got[1].eq("/ws/projects/app/src/main.ritz"), "then the entry"
+        None =>
+            assert false, "a recorded closure is recalled"
+    0
+
+[[test]]
+fn test_record_creates_the_directory() -> i32
+    let parent: String = fresh_dir("mkdir")
+    let dir: String = path_join(parent.as_view(), "closures/deep")
+    var files: Vec<StrView> = vec_new<StrView>()
+    files.push("/m.ritz")
+    let closure: Closure = closure_of(@files)
+    record_closure(dir.as_view(), "k", @closure)
+    assert recall_closure(dir.as_view(), "k").is_some(), "recorded under a new directory"
+    0
+
+[[test]]
+fn test_recall_refuses_once_a_probed_candidate_exists() -> i32
+    let dir: String = fresh_dir("shadow")
+    let shadow: String = path_join(dir.as_view(), "src-m1.ritz")
+    var files: Vec<StrView> = vec_new<StrView>()
+    files.push("/m.ritz")
+    var closure: Closure = closure_of(@files)
+    closure.misses.push(string_from(shadow.as_view()))
+    record_closure(dir.as_view(), "k", @closure)
+    assert recall_closure(dir.as_view(), "k").is_some(), "the candidate is still absent"
+    write_text(shadow.as_view(), "pub fn f1() -> i32\n    1\n")
+    assert recall_closure(dir.as_view(), "k").is_none(), "a new file shadows the import"
+    0
+
+[[test]]
+fn test_recall_refuses_once_a_config_changes() -> i32
+    let dir: String = fresh_dir("config")
+    let config: String = path_join(dir.as_view(), "ritz.toml")
+    write_text(config.as_view(), "[package]\nname = \"lib\"\n")
+    var files: Vec<StrView> = vec_new<StrView>()
+    files.push("/m.ritz")
+    var closure: Closure = closure_of(@files)
+    closure.configs.push(string_from(config.as_view()))
+    record_closure(dir.as_view(), "k", @closure)
+    assert recall_closure(dir.as_view(), "k").is_some(), "the ritz.toml reads the same"
+    write_text(config.as_view(), "[package]\nname = \"lib\"\nsources = [\"lib\"]\n")
+    assert recall_closure(dir.as_view(), "k").is_none(), "an edited ritz.toml"
+    0
+
+[[test]]
+fn test_record_skips_a_closure_whose_config_is_unreadable() -> i32
+    let dir: String = fresh_dir("noconfig")
+    var files: Vec<StrView> = vec_new<StrView>()
+    files.push("/m.ritz")
+    var closure: Closure = closure_of(@files)
+    closure.configs.push(path_join(dir.as_view(), "missing/ritz.toml"))
+    record_closure(dir.as_view(), "k", @closure)
+    assert recall_closure(dir.as_view(), "k").is_none(), "nothing recorded"
+    0
+
+[[test]]
+fn test_still_holds_refuses_a_record_it_cannot_read() -> i32
+    assert still_holds("").is_none(), "empty"
+    assert still_holds("miss /nowhere/at/all.ritz\n").is_none(), "no file"
+    assert still_holds("file /m.ritz\nwhat /x\n").is_none(), "an unknown line"
+    assert still_holds("file /m.ritz\nconfig abc /r/ritz.toml\n").is_none(), "a short digest"
+    match still_holds("file /a.ritz\n\nfile /b.ritz")
+        Some(files) =>
+            assert files.len == 2, "blank lines skipped, the last line unterminated"
+        None =>
+            assert false, "two files"
+    0
+
+[[test]]
+fn test_recall_refuses_a_missing_record() -> i32
+    let dir: String = fresh_dir("missing")
+    assert recall_closure(dir.as_view(), "absent").is_none(), "no record"
+    0
+
+[[test]]
+fn test_resolver_digest_needs_both_resolver_files() -> i32
+    let root: String = fresh_dir("resolver")
+    assert resolver_digest(root.as_view()).is_none(), "no resolver"
+    let ritz0: String = path_join(root.as_view(), "ritz0")
+    match mkdir_all(ritz0.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the ritz0 directory"
+    let list_deps: String = path_join(ritz0.as_view(), "list_deps.py")
+    let resolver: String = path_join(ritz0.as_view(), "import_resolver.py")
+    match write_file(list_deps.as_view(), "one")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write list_deps.py"
+    assert resolver_digest(root.as_view()).is_none(), "one file is not the resolver"
+    match write_file(resolver.as_view(), "two")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write import_resolver.py"
+    var first: String = string_from("")
+    match resolver_digest(root.as_view())
+        Some(d) => first = d
+        None =>
+            assert false, "both files give a digest"
+    match write_file(resolver.as_view(), "three")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "rewrite import_resolver.py"
+    match resolver_digest(root.as_view())
+        Some(d) =>
+            assert not d.eq(first.as_view()), "a resolver edit is a new digest"
+        None =>
+            assert false, "still a digest"
+    0
