@@ -61,6 +61,10 @@ class ConstMeta:
     name: str
     type: str
     value: Any  # Integer value, or list of integers for array constants
+    # A private const is not an export: the importer drops it (AGAST #5478).
+    # Older caches wrote every const here; they read back as `pub` so their
+    # public consts keep working, and the source's next edit refreshes them.
+    is_pub: bool = True
 
 
 @dataclass
@@ -265,7 +269,8 @@ def extract_metadata(module: rast.Module, source_path: str) -> ModuleMetadata:
             constants.append(ConstMeta(
                 name=item.name,
                 type=type_to_string(item.type),
-                value=const_value
+                value=const_value,
+                is_pub=item.is_pub
             ))
 
         elif isinstance(item, rast.TypeAlias):
