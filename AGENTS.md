@@ -130,7 +130,10 @@ import lib.gzip              # From projects/squeeze/lib/
 `projects/ritz/` is the compiler (ritz0 bootstrap, ritz1_bootstrap built by
 ritz0, and self-hosted ritz1; plus ritzlib); other projects (ritzunit, squeeze, cryptosec, valet, zeus,
 mausoleum, tome, spire, harland, ...) are built on it. `projects/larb/`
-holds ecosystem standards and design docs, not buildable code.
+holds ecosystem standards and design docs, not buildable code. Design notes
+for the compiler and ritzlib live under
+[`projects/ritz/docs/`](projects/ritz/docs/); the terminal-output layer is
+[`TTY_OUTPUT.md`](projects/ritz/docs/TTY_OUTPUT.md).
 
 ## Testing and validation
 
