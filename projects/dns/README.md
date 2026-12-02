@@ -16,7 +16,7 @@ rdata are bounds into it, and a failed parse frees everything it built.
 
 - `lib/types.ritz`: the message tree, per-type rdata, `DnsError`, and
   presentation type/class names.
-- `lib/wire.ritz`: `parse_message`, `encode_message`, and `build_query`.
+- `lib/wire.ritz`: `parse_dns_message`, `encode_message`, and `build_query`.
 - `lib/text.ritz`: RFC 1035 presentation text and RFC 3597 generic rdata.
 - `lib/tcp_frame.ritz`: RFC 1035 §4.2.1 two-byte length framing for DNS over
   a TCP byte stream, both the streaming reader and `write_frame`.
@@ -60,12 +60,12 @@ Any other type is kept as bytes and printed as `\# <len> <hex>`.
 ## Usage
 
 ```ritz
-import lib.types
-import lib.wire
+import dns.types
+import dns.wire
 
 match build_query(0x1234, "example.com", RecordType.A)
     Ok(packet) =>
-        match parse_message(@packet)
+        match parse_dns_message(@packet)
             Ok(message) => handle(message)
             Err(e) => report(e.describe())
     Err(e) =>
@@ -76,8 +76,8 @@ A resolver is built over the transport, clock and random seams and answers
 from the hosts file, the cache or the servers policy selects:
 
 ```ritz
-import lib.policy
-import lib.resolver
+import dns.policy
+import dns.resolver
 
 var resolver = resolver_new(transport, clock, random)
 resolver.set_policy(policy)

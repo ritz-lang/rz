@@ -3754,6 +3754,8 @@ struct Datagram
 |--------|-----------|-------------|
 | `s.connect(addr, port)` | `fn(addr: StrView, port: i32) -> Result<(), Errno>` | Connect; `Err(Inval)` for a bad address, else `Err(errno)` |
 | `s.connect_timeout(addr, port, timeout_ms)` | `fn(addr: StrView, port: i32, timeout_ms: i32) -> Result<(), Errno>` | Connect within `timeout_ms`; `Err(Inval)` bad address, `Err(TimedOut)`, else `Err(errno)` |
+| `s.connect_to(@to)` | `fn(to: @SocketAddr) -> Result<(), Errno>` | Connect to a typed address; `Err(Inval)` for IPv6 (the socket is AF_INET), else `Err(errno)` |
+| `s.connect_to_timeout(@to, timeout_ms)` | `fn(to: @SocketAddr, timeout_ms: i32) -> Result<(), Errno>` | `connect_to` within `timeout_ms`; `Err(Inval)` for IPv6, `Err(TimedOut)`, else `Err(errno)` |
 | `s.send_all(data)` | `fn(data: Span<u8>) -> Result<i64, Errno>` | Send every byte (retries short writes and EINTR) |
 | `s.send_str(s)` | `fn(s: StrView) -> Result<i64, Errno>` | `s.send_all` for text |
 | `s.recv_into(buf, max)` | `fn(buf: @&Vec<u8>, max: i64) -> Result<i64, Errno>` | Append up to `max` bytes; `Ok(0)` at EOF |
@@ -4684,6 +4686,7 @@ went with that shape of `main` (AGAST #204).
 | `spec.switch` | `fn(short: u8, long: StrView, help: StrView)` | Boolean option (`short` 0 / `long` `""` to omit a form) |
 | `spec.option` | `fn(short: u8, long: StrView, value_name: StrView, help: StrView, default: Option<StrView>)` | Option taking a value |
 | `spec.positionals` | `fn(name: StrView, help: StrView, min: i64, max: i64)` | Accept min..max positionals (`ARGS_UNLIMITED` = no max); none without this call |
+| `spec.stop_at_positional` | `fn()` | The first positional ends the options: it and everything after it (`-x`, `--` too) are positionals, for a command that runs another command (getopt's leading `+`) |
 | `spec.find` | `fn(name: StrView) -> Option<i64>` | Index of an option |
 | `spec.parse` | `fn(args: Span<StrView>) -> Result<ParsedArgs, ArgError>` | Parse |
 | `spec.print_help` | `fn()` | Usage, options and arguments on stdout |
@@ -4695,7 +4698,9 @@ went with that shape of `main` (AGAST #204).
 |--------|-----------|-------------|
 | `p.switch` | `fn(name: StrView) -> bool` | Switch given? (false for value options) |
 | `p.is_set` | `fn(name: StrView) -> bool` | Option given at all? |
-| `p.value` | `fn(name: StrView) -> Option<StrView>` | Given value, else default, else None |
+| `p.value` | `fn(name: StrView) -> Option<StrView>` | Given value (the last, when repeated), else default, else None |
+| `p.values` | `fn(name: StrView) -> Vec<StrView>` | Every value given for a repeatable option, in order; no default, empty for a switch or unknown name |
+| `p.count` | `fn(name: StrView) -> i64` | How many times the option was given (`-vvv` is 3); 0 for an unknown name |
 | `p.int` | `fn(name: StrView) -> Result<i64, ArgError>` | `p.value(name)` as an i64 |
 | `p.positional` | `fn(i: i64) -> Option<StrView>` | i-th positional |
 | `p.positionals` | `fn() -> Span<StrView>` | All positionals |

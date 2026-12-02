@@ -127,7 +127,7 @@ sequenceDiagram
         S-->>N: UDP datagram
         N-->>R: net_recv_from
         R->>R: check id, source address/port, question
-        R->>R: parse_message (bounds, pointers, names)
+        R->>R: parse_dns_message (bounds, pointers, names)
         alt TC bit set
             R-->>App: error TruncatedAnswer (report, no retry: #5153)
         else
