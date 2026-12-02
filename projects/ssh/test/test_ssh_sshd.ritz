@@ -8,20 +8,23 @@
 # policy, and an unreachable host or a bad option exits 255. Without sshd a
 # test reports SKIPPED with the reason, never a pass.
 
-import ritzlib.fs { path_exists, path_join, read_file, write_file }
+import ritzlib.fs { mkdir, path_exists, path_join, read_file, remove_dir_all, write_file }
+import ritzlib.os.env { env_get }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.process { ProcessResult }
 import ritzlib.span { Span, span_empty, span_from_strview, span_from_vec }
 import ritzlib.string { String, string_new, string_with_cap }
 import ritzlib.strview { StrView }
-import ritzlib.testlib { Captured, buf_contains, exec_capture }
+import ritzlib.testlib { Captured, buf_contains, exec_capture, sandbox_path }
 
 import test.support.sshd { Sshd, SshdError, start_sshd }
 
 # The runner reports a test's status 77 as SKIPPED.
 const SKIP_STATUS: i32 = 77
 const EXIT_CONNECTION_FAILED: i32 = 255
+# 0700: a scratch directory of this run's own.
+const PRIVATE_DIR_MODE: i32 = 448
 # An ed25519 key no sshd here holds.
 const OTHER_KEY: StrView = "AAAAC3NzaC1lZDI1NTE5AAAAIDXtX2Pl5SnKkcEFnNHvlssq6gO5iI5T5pz9R2/LQN1r"
 
@@ -33,10 +36,11 @@ fn empty_captured() -> Captured
     var status: ProcessResult
     Captured { status: status, out: vec_new<u8>(), err: vec_new<u8>() }
 
-# A running sshd, or None after saying why the test cannot run.
+# A running sshd with `auth` as its authentication config, or None after
+# saying why the test cannot run.
 [[test_helper]]
-fn sshd_or_skip(name: StrView) -> Option<Sshd>
-    match start_sshd(name, "PasswordAuthentication no\nPubkeyAuthentication no\n")
+fn sshd_with_or_skip(name: StrView, auth: StrView) -> Option<Sshd>
+    match start_sshd(name, auth)
         Ok(sshd) => Some(sshd)
         Err(e) =>
             match e
@@ -46,6 +50,11 @@ fn sshd_or_skip(name: StrView) -> Option<Sshd>
                     eprint("sshd fixture: could not {step}\n")
                     assert false, "the sshd fixture starts"
             None
+
+# A running sshd that authenticates no one, or None after saying why.
+[[test_helper]]
+fn sshd_or_skip(name: StrView) -> Option<Sshd>
+    sshd_with_or_skip(name, "PasswordAuthentication no\nPubkeyAuthentication no\n")
 
 # Run our ssh against `sshd` with `options` before the destination, HOME in
 # the sshd's directory. Output is stdout and stderr merged.
@@ -212,6 +221,59 @@ fn test_ssh_bad_usage_exits_255() -> i32
         Ok(run) =>
             assert run.status.exit_code == EXIT_CONNECTION_FAILED, "an unknown option"
             assert said(@run, "Bad configuration option: Bogus"), "OpenSSH's wording"
+        Err(_) =>
+            assert false, "our ssh runs"
+    0
+
+[[test]]
+fn test_ssh_logs_in_with_an_identity_file() -> i32
+    let user: StrView = match env_get("USER")
+        Some(name) => name
+        None =>
+            eprint("SKIP: USER is not set, so no login user is known\n")
+            return SKIP_STATUS
+    let scratch: String = sandbox_path("ssh_login_keys", "")
+    remove_dir_all(scratch.as_view())
+    assert mkdir(scratch.as_view(), PRIVATE_DIR_MODE).is_ok(), "the key directory"
+    defer remove_dir_all(scratch.as_view())
+    let key: String = path_join(scratch.as_view(), "id_ed25519")
+    let keygen_args: [7]StrView = ["-q", "-t", "ed25519", "-N", "", "-f", key.as_view()]
+    match exec_capture("/usr/bin/ssh-keygen", @keygen_args, span_empty<StrView>(), "")
+        Ok(made) =>
+            if made.status.exit_code != 0
+                eprint("SKIP: ssh-keygen could not make a client key\n")
+                return SKIP_STATUS
+        Err(_) =>
+            eprint("SKIP: ssh-keygen is not installed\n")
+            return SKIP_STATUS
+    var pub_path: String = string_new()
+    format_into(@&pub_path, "{key.as_view()}.pub")
+    var auth: String = string_new()
+    format_into(@&auth, "PasswordAuthentication no\nPubkeyAuthentication yes\nAuthorizedKeysFile {pub_path.as_view()}\nAllowUsers {user}\n")
+    let sshd: Sshd = match sshd_with_or_skip("ssh_login", auth.as_view())
+        Some(s) => s
+        None => return SKIP_STATUS
+    let kh: String = known_hosts_of(@sshd)
+    let kh_option: String = option_for("UserKnownHostsFile", kh.as_view())
+    var user_env: String = string_new()
+    format_into(@&user_env, "USER={user}")
+    var port: String = string_new()
+    format_into(@&port, "{sshd.port}")
+    var home: String = string_new()
+    format_into(@&home, "HOME={sshd.dir.as_view()}")
+    let env: [2]StrView = [home.as_view(), user_env.as_view()]
+    let args: [10]StrView = [
+        "-o", "StrictHostKeyChecking=accept-new", "-o", kh_option.as_view(),
+        "-i", key.as_view(), "-p", port.as_view(), "127.0.0.1", "true"
+    ]
+    match exec_capture(our_ssh(), @args, @env, "")
+        Ok(run) =>
+            if run.status.exit_code != 0
+                let output: [u8] = run.output()
+                eprint("{output.as_strview()}")
+            assert run.status.exit_code == 0, "the login succeeds"
+            assert said(@run, "Permanently added"), "the host key was recorded first"
+            assert not said(@run, "Permission denied"), "the key was accepted"
         Err(_) =>
             assert false, "our ssh runs"
     0
