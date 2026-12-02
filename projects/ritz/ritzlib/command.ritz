@@ -30,6 +30,10 @@
 #
 # memory_limit(bytes) caps the child's address space (RLIMIT_AS) before it
 # execs; it is Linux-only (Harland spawn is Err(Other(38)) with a limit set).
+# trace() starts the child under Harland's debug stub (spawn_traced, 99): it
+# stops before its first instruction for a debugger on COM2. It is
+# Harland-only (Linux spawn is Err(Other(38)) once traced), and Harland's
+# Err(Again) while another program is traced.
 #
 # The child gets exactly fds 0-2 as set, and no other fd of the caller's: on
 # Harland a spawned child has only those; on Linux ritzlib.fd's pipe() makes
@@ -77,6 +81,7 @@ pub struct Command
     args: Span<StrView>
     stdio: SpawnStdio
     memory_limit_bytes: i64    # 0: no limit (Linux only)
+    traced: bool               # under the debug stub (Harland only)
 
 # A started program: wait() collects its exit code, once.
 pub struct Child
@@ -91,6 +96,7 @@ pub fn command(path: StrView, args: Span<StrView>) -> Command
         args: args,
         stdio: SpawnStdio { stdin: 0, stdout: 1, stderr: 2 },
         memory_limit_bytes: 0,
+        traced: false,
     }
 
 # Methods (S-IMPL-1): a Command is the subject of its setup and its spawn.
@@ -114,6 +120,13 @@ impl Command
     pub fn memory_limit(self: @&Command, bytes: i64)
         self.memory_limit_bytes = bytes
 
+    # Start the child under Harland's debug stub: it stops before its first
+    # instruction until the debugger on COM2 continues it, and its exit is
+    # reported there. Harland only: spawn returns Err(Other(38)) on Linux,
+    # and Err(Again) on Harland while another program is traced.
+    pub fn trace(self: @&Command)
+        self.traced = true
+
     # Start the program; it runs alongside the caller. Ok(the Child), or the
     # Errno it could not start with (see the module header).
     pub fn spawn(self: @Command) -> Result<Child, Errno>
@@ -126,7 +139,7 @@ impl Command
         let pathp: *u8 = path.as_ptr()
         if pathp == null
             return Err(Errno.NoMem)
-        command_start(pathp, @&argv, self.args.len, self.stdio, self.memory_limit_bytes)
+        command_start(pathp, @&argv, self.args.len, self.stdio, self.memory_limit_bytes, self.traced)
 
 impl Child
     # The child's process id.
@@ -259,8 +272,11 @@ fn command_start(
     argv: @&CStrVec,
     argc: i64,
     stdio: SpawnStdio,
-    memory_limit_bytes: i64
+    memory_limit_bytes: i64,
+    traced: bool
 ) -> Result<Child, Errno>
+    if traced
+        return Err(Errno.Other(38))     # ENOSYS: no debug stub on Linux
     let acc: i32 = sys_access(path, X_OK)
     if acc < 0
         return Err(errno_from_raw(acc))
@@ -320,11 +336,12 @@ fn child_kill(pid: i32) -> Result<(), Errno>
     Ok(())
 
 # ============================================================================
-# Harland: spawn_io (90)
+# Harland: spawn_io (90), spawn_traced (99)
 # ============================================================================
 
 # Harland's spawn_io(path, argv, argc, *SpawnStdio): the child's pid, its
-# fds 0-2 from ours under `stdio` (AGAST #4955).
+# fds 0-2 from ours under `stdio` (AGAST #4955). Traced, spawn_traced: the
+# same arguments, the child held for the debug stub.
 #
 # standard-exempt: raw-ptr-param: harland spawn_io(2) syscall ABI: the path is a NUL-terminated C string
 [[target_os = "harland"]]
@@ -333,12 +350,14 @@ fn command_start(
     argv: @&CStrVec,
     argc: i64,
     stdio: SpawnStdio,
-    memory_limit_bytes: i64
+    memory_limit_bytes: i64,
+    traced: bool
 ) -> Result<Child, Errno>
     if memory_limit_bytes > 0
         return Err(Errno.Other(38))     # ENOSYS: no setrlimit on Harland
     var rec: SpawnStdio = stdio
-    let rc: i64 = syscall4(SYS_SPAWN_IO, path as i64, argv.ptrs.as_ptr() as i64, argc, @rec as i64)
+    let call: i64 = if traced then SYS_SPAWN_TRACED else SYS_SPAWN_IO
+    let rc: i64 = syscall4(call, path as i64, argv.ptrs.as_ptr() as i64, argc, @rec as i64)
     if rc < 0
         return Err(errno_from_raw(rc as i32))
     Ok(Child { pid: rc as i32, waited: false })

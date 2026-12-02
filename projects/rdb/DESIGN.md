@@ -1,0 +1,118 @@
+# rdb: the Ritz debugger
+
+rdb debugs a Ritz program running on Harland from a host. It is a
+GDB-class debugger: breakpoints by function or `file:line`, single steps by
+instruction or by source line, registers, memory, and where the program
+stopped as a function and a source line. buddhafinger drives the same
+session from its `:Rdb` commands.
+
+## The pieces
+
+```
+ host                                              guest (Harland under QEMU)
+ ┌───────────────────────────┐   COM2 (16550)     ┌───────────────────────────┐
+ │ rdb (src/main.ritz)       │  GDB remote serial │ kernel/src/debug/rdb.ritz │
+ │  or buddhafinger :Rdb     │◄──── protocol ────►│  Uart (Link), TrapTarget  │
+ │ rdb.session               │                    │ rdb_abi.stub (the engine) │
+ │  rdb.remote   rdb_abi     │                    │ rdb_abi.packet / command  │
+ │  rdb.symbols  rdb.lines   │                    │ the traced program        │
+ │  rdb.elf_image            │                    └───────────────────────────┘
+ └───────────────────────────┘
+```
+
+- **`projects/harland/rdb_abi`**: what both ends compile. `packet.ritz`
+  frames packets, `regs.ritz` is the x86-64 register set in GDB's `g`
+  order, `command.ritz` parses a request and `stub.ritz` is the stub's
+  engine. It uses ritzlib's heap-free core only, so the kernel links it.
+  The engine reaches the program through two traits, `Link` (bytes) and
+  `Target` (registers and memory), and its tests run it against fakes.
+- **`projects/harland/kernel/src/debug/rdb.ritz`**: the kernel's side. A
+  polled 16550 on COM2 is the `Link`; the trap frame and the current page
+  table are the `Target`.
+- **`projects/rdb/lib`**: the host's side, without I/O. `elf_image.ritz`
+  reads section headers, `symbols.ritz` the ELF symbol table, `lines.ritz`
+  DWARF's `.debug_line`, `remote.ritz` speaks the protocol over a
+  `Transport`, and `session.ritz` joins them: `break main`, `step`, `where`.
+- **`projects/rdb/src/main.ritz`**: the command line, interactive or from a
+  script (`--batch`).
+
+## Starting a traced program
+
+Harland's `spawn_traced` syscall (99) is `spawn_io` with one difference:
+the child is held while the stub writes a temporary breakpoint at its entry
+into its page table, and only then started. It stops before its first
+instruction and the stub reports the stop on COM2. One program is traced
+at a time; a second `spawn_traced` fails with `EAGAIN` until the first ends
+or is detached. In userspace it is ritzlib's `Command.trace()`, and Indium's
+`trace PROGRAM [ARGS...]` runs a program that way and waits for it.
+
+## The protocol
+
+GDB's remote serial protocol, the subset a stopped program needs. Packets
+are `$payload#cc`, acknowledged `+` or `-`. No run-length encoding, no
+no-ack mode, payloads up to 1024 bytes (`PacketSize=400`).
+
+| Request | Meaning | Reply |
+|---|---|---|
+| `?` | why did it stop | `S05` |
+| `g` | all registers, GDB's amd64 order | 24 registers, hex, little-endian |
+| `p n` / `P n=v` | one register | its value / `OK` |
+| `m addr,len` | read memory | hex bytes, at most 512; `E0e` unmapped |
+| `M addr,len:hex` | write memory | `OK`, `E0e` |
+| `Z0,addr,1` / `z0,addr,1` | software breakpoint | `OK`, `E02` full, `E0e` |
+| `s` | one instruction | (later) a stop reply |
+| `c` | continue | (later) a stop reply |
+| `D` | detach: run on, untraced | `OK` |
+| `k` | kill | none |
+| `qSupported` `qOffsets` `qAttached` | on connect | `PacketSize=400;swbreak+`, `Text=..`, `1` |
+
+A stop reply is `S05` (stopped by a breakpoint or a finished step) or
+`Wxx` (the program exited with code `xx`, hex). After `W` no program is
+traced: the debugger's next request goes unanswered.
+
+Breakpoints are INT3s written only while the program runs: each stop takes
+them all out, so the debugger reads the program's own bytes. Continuing from
+an address with a breakpoint first steps one instruction with them out.
+Writes reach read-only code pages through the kernel's direct map.
+
+`qOffsets` gives the program's load address: the ELF's link-time addresses
+plus it are the run-time ones. The session adds it to every address it gets
+from the ELF and takes it from every address the program reports.
+
+## The transport
+
+COM2 is a second `-serial` on QEMU's command line. `-serial pipe:BASE`
+gives two FIFOs: the guest reads `BASE.in` and writes `BASE.out`.
+`rdb --pipe BASE` opens them the other way round. The console and the
+kernel log stay on COM1.
+
+## The session
+
+| Command | Does |
+|---|---|
+| `break LOC` / `b` | `LOC` is a function (`main`), `file:line` or `*0xADDR` |
+| `delete LOC` | removes it |
+| `continue` / `c` | runs to the next stop or the exit |
+| `stepi` / `si` | one instruction |
+| `step` / `s` | instructions until the source line changes (into calls) |
+| `where` | address, function and `file:line` |
+| `regs` | the registers |
+| `x ADDR [LEN]` | memory as hex and text (`ADDR` a number, register or function) |
+| `list` | the source lines around the stop |
+| `kill`, `detach`, `quit` | end the session |
+
+A source line comes from `.debug_line`: the stop's address minus the load
+offset is looked up in the line table. A function name comes from the
+symbol table (`.symtab`, else `.dynsym`), with ritz1's file-hash suffix
+taken off.
+
+## Tests
+
+- `rdb_abi/test`: the codec and the engine against a fake link and target.
+- `rdb/test`: the ELF, symbol and line readers against built images, and
+  the remote client and session against a scripted fake stub.
+- `harland/test/test_uptr.ritz`: the user-range check the stub's memory
+  access leans on.
+- `harland/tools/test_rdb_boot.sh`: boots Harland, starts `trace
+  /bin/hello` from the shell and runs a `--batch` rdb session over COM2:
+  break at `main`, continue, step, registers, memory, source line, exit.

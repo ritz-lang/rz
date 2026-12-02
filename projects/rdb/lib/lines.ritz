@@ -1,0 +1,694 @@
+# lines: the DWARF line table of an ELF64 image (.debug_line, versions 4
+# and 5, DWARF 5 §6.2), and the two questions a debugger asks it: which
+# source line an address is in, and where a source line's code starts.
+# Every length, offset and count in the section is checked before it is
+# used, so a malformed table is a LineError, never a read out of bounds or
+# a trap. The table owns its file paths and keeps no view into the image.
+import ritzlib.cmp { Ord, Ordering }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.int_ops { checked_add, checked_mul }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sort { sort }
+import ritzlib.span { span_empty }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import rdb.elf_image
+
+const DWARF32_OFFSET_SIZE: i64 = 4
+const DWARF64_OFFSET_SIZE: i64 = 8
+# A unit_length of DWARF64_ESCAPE says the real length follows in 8 bytes;
+# the values from RESERVED_LENGTHS up to it mean nothing yet.
+const DWARF64_ESCAPE: u64 = 0xffffffff
+const RESERVED_LENGTHS: u64 = 0xfffffff0
+const ADDRESS_SIZE: i64 = 8
+const MD5_SIZE: i64 = 16
+# The highest opcode: DW_LNS_const_add_pc advances as this special opcode.
+const MAX_OPCODE: i64 = 255
+# A LEB128 number's last 7-bit group that still fits 64 bits starts here.
+const LAST_LEB_SHIFT: u64 = 63
+const ALL_ONES: u64 = 0xffffffffffffffff
+const LEB_TOO_WIDE: StrView = "a LEB128 number is wider than 64 bits"
+const ADDRESS_OVERFLOW: StrView = "an address passes 2^64"
+
+# Why an image's line table cannot be read.
+pub enum LineError
+    Elf(ElfError)               # the section table could not be read
+    NoDebugLine                 # the image has no .debug_line
+    Truncated(StrView)          # the structure that runs past its end
+    Malformed(StrView)          # what is inconsistent
+    Unsupported(StrView)        # the kind of table this is, which rdb does not read
+    UnsupportedVersion(u16)     # a unit's version, not 4 or 5
+    UnsupportedForm(u64)        # a DW_FORM a version-5 header uses that rdb does not read
+
+impl LineError
+    # One line saying what is wrong, for the user.
+    pub fn describe(self: LineError) -> String
+        var out: String = string_new()
+        match self
+            Elf(e) => return e.describe()
+            NoDebugLine => format_into(@&out, "no .debug_line")
+            Truncated(what) => format_into(@&out, "truncated: {what}")
+            Malformed(what) => format_into(@&out, "malformed: {what}")
+            Unsupported(what) => format_into(@&out, "unsupported: {what}")
+            UnsupportedVersion(v) => format_into(@&out, "unsupported .debug_line version {v}")
+            UnsupportedForm(f) =>
+                out.push_str("unsupported DWARF form ")
+                let hex: String = String.from_hex(f)
+                out.push_str(hex.as_view())
+        out
+
+# One row of the table: the state of the line machine when a program
+# appended it.
+pub struct LineRow
+    addr: u64
+    file: i64                   # an index for LineTable.file
+    line: i64                   # 1-based; 0 for code with no source line
+    column: u64                 # 1-based; 0 for the whole line
+    is_stmt: bool               # a place to stop for a breakpoint
+    end_sequence: bool          # the first address past a sequence, not code
+
+# Where an address is in the source.
+pub struct Location
+    file: StrView               # a view of the table's path: valid while it lives
+    line: i64
+    column: u64
+
+# A run of rows with increasing addresses, ended by an end_sequence row.
+struct Sequence
+    start: u64
+    end: u64                    # the end_sequence row's address: past the sequence
+    first: i64                  # its first row
+    last: i64                   # its end_sequence row
+
+impl Ord for Sequence
+    fn compare(self: @Sequence, other: @Sequence) -> Ordering
+        if self.start < other.start
+            return Ordering.Less
+        if self.start > other.start
+            return Ordering.Greater
+        Ordering.Equal
+
+pub struct LineTable
+    rows: Vec<LineRow>          # every unit's rows, in program order
+    files: Vec<String>          # every unit's files, each joined to its directory
+    sequences: Vec<Sequence>    # by start address; none empty
+    reach: Vec<u64>             # reach[i]: the highest end of sequences[0..=i]
+
+# The opcodes below a header's opcode_base (DWARF 5 §6.2.5.2).
+enum StandardOp: u8
+    Copy = 1
+    AdvancePc = 2
+    AdvanceLine = 3
+    SetFile = 4
+    SetColumn = 5
+    NegateStmt = 6
+    SetBasicBlock = 7
+    ConstAddPc = 8
+    FixedAdvancePc = 9
+    SetPrologueEnd = 10
+    SetEpilogueBegin = 11
+    SetIsa = 12
+
+# The extended opcodes (DWARF 5 §6.2.5.3, and DWARF 4's define_file).
+enum ExtendedOp: u8
+    EndSequence = 1
+    SetAddress = 2
+    DefineFile = 3
+    SetDiscriminator = 4
+
+# The forms a version-5 directory or file entry may use that rdb reads.
+enum Form: u64
+    Block = 0x09
+    Data1 = 0x0b
+    Data2 = 0x05
+    Data4 = 0x06
+    Data8 = 0x07
+    Data16 = 0x1e
+    InlineString = 0x08
+    LineStrp = 0x1f
+    Strp = 0x0e
+    Udata = 0x0f
+
+# The parts of a version-5 entry rdb uses (DW_LNCT_*).
+enum Content: u64
+    Path = 1
+    DirectoryIndex = 2
+
+# A form's value, as far as rdb needs it.
+enum FormValue
+    Text(StrView)               # a view into the image
+    Number(u64)
+    Skipped                     # a block or an MD5: nothing rdb uses
+
+# The string sections a version-5 header's paths may be in: views into the
+# image, empty when the image has none.
+struct Strings
+    line_str: [u8]
+    str: [u8]
+
+# A directory or file entry of a header.
+struct PathEntry
+    path: StrView               # a view into the image
+    dir: u64                    # for a file: its directory's index
+
+# A version-5 entry format: what one field of each entry is, and its form.
+struct EntryFormat
+    content: u64
+    form: u64
+
+# What the line program needs from its unit's header.
+struct Header
+    min_inst_length: u64
+    default_is_stmt: bool
+    line_base: i64
+    line_range: i64             # never 0
+    opcode_base: i64            # never 0
+    standard_lengths: [u8]      # operand counts of opcodes 1..opcode_base
+    first_file: u64             # the first file number: 1 in version 4, 0 in 5
+    file_count: i64
+    file_base: i64              # the table index of the unit's first file
+
+# A reader of a run of bytes from the image. Running off the end is
+# Truncated(what).
+struct Cursor
+    bytes: [u8]
+    at: i64
+    what: StrView
+
+impl Cursor
+    fn left(self: @Cursor) -> i64
+        self.bytes.len - self.at
+
+    # The next `n` bytes.
+    fn take(self: @&Cursor, n: u64) -> Result<[u8], LineError>
+        if n > self.left() as u64
+            return Err(LineError.Truncated(self.what))
+        let start: i64 = self.at
+        self.at += n as i64
+        Ok(self.bytes[start..self.at])
+
+    fn byte(self: @&Cursor) -> Result<u8, LineError>
+        if self.left() < 1
+            return Err(LineError.Truncated(self.what))
+        let b: u8 = self.bytes[self.at]
+        self.at += 1
+        Ok(b)
+
+    # An unsigned `width`-byte number (at most 8), least significant first.
+    fn le(self: @&Cursor, width: i64) -> Result<u64, LineError>
+        let bytes: [u8] = self.take(width as u64)?
+        var v: u64 = 0
+        for i in 0..width
+            v = v | ((bytes[i] as u64) << ((8 * i) as u64))
+        Ok(v)
+
+    fn uleb(self: @&Cursor) -> Result<u64, LineError>
+        var v: u64 = 0
+        var shift: u64 = 0
+        loop
+            let b: u8 = self.byte()?
+            let bits: u64 = (b & 0x7f) as u64
+            if shift == LAST_LEB_SHIFT and bits > 1
+                return Err(LineError.Malformed(LEB_TOO_WIDE))
+            v = v | (bits << shift)
+            if (b & 0x80) == 0
+                return Ok(v)
+            if shift == LAST_LEB_SHIFT
+                return Err(LineError.Malformed(LEB_TOO_WIDE))
+            shift += 7
+
+    fn sleb(self: @&Cursor) -> Result<i64, LineError>
+        var v: u64 = 0
+        var shift: u64 = 0
+        loop
+            let b: u8 = self.byte()?
+            let bits: u64 = (b & 0x7f) as u64
+            if shift == LAST_LEB_SHIFT
+                # Bit 63 and the sign bits above it: all clear or all set.
+                if bits != 0 and bits != 0x7f
+                    return Err(LineError.Malformed(LEB_TOO_WIDE))
+                v = v | ((bits & 1) << shift)
+            else
+                v = v | (bits << shift)
+            if (b & 0x80) == 0
+                if shift < LAST_LEB_SHIFT - 6 and (b & 0x40) != 0
+                    v = v | (ALL_ONES << (shift + 7))
+                return Ok(v as i64)
+            if shift == LAST_LEB_SHIFT
+                return Err(LineError.Malformed(LEB_TOO_WIDE))
+            shift += 7
+
+    fn skip_uleb(self: @&Cursor) -> Result<(), LineError>
+        self.uleb()?
+        Ok(())
+
+    # A NUL-terminated string, without its NUL.
+    fn cstr(self: @&Cursor) -> Result<StrView, LineError>
+        let rest: StrView = self.bytes[self.at..self.bytes.len].as_strview()
+        let end: i64 = rest.find_byte(0)
+        if end >= rest.len
+            return Err(LineError.Truncated(self.what))
+        self.at += end + 1
+        Ok(rest.take(end))
+
+fn is_absolute(path: StrView) -> bool
+    path.starts_with("/")
+
+# `part` added to `out` as its next path component.
+fn push_component(out: @&String, part: StrView)
+    if part.len == 0
+        return
+    let so_far: StrView = out.as_view()
+    if so_far.len > 0 and not so_far.ends_with("/")
+        out.push_str("/")
+    out.push_str(part)
+
+# A file's path: its name, joined to its directory unless it is absolute,
+# and a relative directory joined to the compilation directory, dirs[0].
+fn file_path(dirs: @Vec<StrView>, file: PathEntry) -> Result<String, LineError>
+    if file.dir >= dirs.len as u64
+        return Err(LineError.Malformed("a file names a directory the header does not list"))
+    var out: String = string_new()
+    if not is_absolute(file.path)
+        let dir: StrView = dirs[file.dir as i64]
+        if file.dir != 0 and not is_absolute(dir)
+            push_component(@&out, dirs[0])
+        push_component(@&out, dir)
+    push_component(@&out, file.path)
+    Ok(out)
+
+# Whether `path` ends with `wanted` at a component boundary: the whole
+# path, or a suffix that follows a `/`.
+fn names_file(path: StrView, wanted: StrView) -> bool
+    if path.eq(wanted)
+        return true
+    if wanted.len == 0 or is_absolute(wanted) or wanted.len >= path.len
+        return false
+    path.ends_with(wanted) and path.get(path.len - wanted.len - 1) == '/'
+
+# The value of one field of a version-5 entry, read in `form`.
+fn read_form(c: @&Cursor, form: u64, offset_size: i64, strings: @Strings) -> Result<FormValue, LineError>
+    let known: Form = match Form.from(form)
+        Some(f) => f
+        None => return Err(LineError.UnsupportedForm(form))
+    match known
+        InlineString => Ok(FormValue.Text(c.cstr()?))
+        LineStrp =>
+            match table_string(strings.line_str, c.le(offset_size)?)
+                Some(s) => Ok(FormValue.Text(s))
+                None => Err(LineError.Malformed("a path is outside .debug_line_str"))
+        Strp =>
+            match table_string(strings.str, c.le(offset_size)?)
+                Some(s) => Ok(FormValue.Text(s))
+                None => Err(LineError.Malformed("a path is outside .debug_str"))
+        Udata => Ok(FormValue.Number(c.uleb()?))
+        Data1 => Ok(FormValue.Number(c.le(1)?))
+        Data2 => Ok(FormValue.Number(c.le(2)?))
+        Data4 => Ok(FormValue.Number(c.le(4)?))
+        Data8 => Ok(FormValue.Number(c.le(8)?))
+        Data16 =>
+            c.take(MD5_SIZE as u64)?
+            Ok(FormValue.Skipped)
+        Block =>
+            let n: u64 = c.uleb()?
+            c.take(n)?
+            Ok(FormValue.Skipped)
+
+# A version-5 entry format list: its count, then (content, form) pairs.
+fn read_formats(c: @&Cursor) -> Result<Vec<EntryFormat>, LineError>
+    let count: u8 = c.byte()?
+    var formats: Vec<EntryFormat> = vec_new<EntryFormat>()
+    for _ in 0..count
+        let content: u64 = c.uleb()?
+        let form: u64 = c.uleb()?
+        formats.push(EntryFormat { content: content, form: form })
+    Ok(formats)
+
+# A version-5 directory or file list: its count, then each entry in
+# `formats`. Every entry must have a path; a file's directory is 0 when it
+# names none.
+fn read_entries(c: @&Cursor, formats: @Vec<EntryFormat>, offset_size: i64, strings: @Strings) -> Result<Vec<PathEntry>, LineError>
+    let count: u64 = c.uleb()?
+    if count > 0 and formats.len == 0
+        return Err(LineError.Malformed("entries with no format"))
+    # Every form takes at least a byte, so a count past the bytes left is cut.
+    if count > c.left() as u64
+        return Err(LineError.Truncated(c.what))
+    var entries: Vec<PathEntry> = vec_new<PathEntry>()
+    for _ in 0..(count as i64)
+        var path: Option<StrView> = None
+        var dir: u64 = 0
+        for format in formats
+            let value: FormValue = read_form(c, format.form, offset_size, strings)?
+            match Content.from(format.content)
+                Some(content) =>
+                    match content
+                        Path =>
+                            match value
+                                Text(s) => path = Some(s)
+                                Number(_) => return Err(LineError.Malformed("a path is not a string"))
+                                Skipped => return Err(LineError.Malformed("a path is not a string"))
+                        DirectoryIndex =>
+                            match value
+                                Number(n) => dir = n
+                                Text(_) => return Err(LineError.Malformed("a directory index is not a number"))
+                                Skipped => return Err(LineError.Malformed("a directory index is not a number"))
+                None => pass                # a timestamp, a size, an MD5: rdb has no use for them
+        match path
+            Some(p) => entries.push(PathEntry { path: p, dir: dir })
+            None => return Err(LineError.Malformed("an entry has no path"))
+    Ok(entries)
+
+# A version-4 header's include_directories and file_names. dirs[0] is the
+# compilation directory, which a version-4 header does not record.
+fn read_v4_paths(c: @&Cursor, dirs: @&Vec<StrView>, files: @&Vec<PathEntry>) -> Result<(), LineError>
+    dirs.push("")
+    loop
+        let dir: StrView = c.cstr()?
+        if dir.len == 0
+            break
+        dirs.push(dir)
+    loop
+        let name: StrView = c.cstr()?
+        if name.len == 0
+            break
+        let dir: u64 = c.uleb()?
+        c.skip_uleb()?                  # modification time
+        c.skip_uleb()?                  # length
+        files.push(PathEntry { path: name, dir: dir })
+    Ok(())
+
+# The registers of the line machine (DWARF 5 §6.2.2) that a row records,
+# and where the open sequence's rows start.
+struct Machine
+    addr: u64
+    file: u64
+    line: i64
+    column: u64
+    is_stmt: bool
+    first_row: i64
+
+fn machine_start(h: @Header, first_row: i64) -> Machine
+    Machine { addr: 0, file: 1, line: 1, column: 0, is_stmt: h.default_is_stmt, first_row: first_row }
+
+impl Machine
+    fn advance(self: @&Machine, by: u64) -> Result<(), LineError>
+        match checked_add(self.addr, by)
+            Some(a) => self.addr = a
+            None => return Err(LineError.Malformed(ADDRESS_OVERFLOW))
+        Ok(())
+
+    # Advance by `n` instructions of the header's minimum length.
+    fn advance_insns(self: @&Machine, h: @Header, n: u64) -> Result<(), LineError>
+        match checked_mul(n, h.min_inst_length)
+            Some(by) => self.advance(by)
+            None => Err(LineError.Malformed(ADDRESS_OVERFLOW))
+
+    fn advance_line(self: @&Machine, by: i64) -> Result<(), LineError>
+        match checked_add(self.line, by)
+            Some(l) =>
+                if l < 0
+                    return Err(LineError.Malformed("a line number goes below 0"))
+                self.line = l
+            None => return Err(LineError.Malformed("a line number passes 2^63"))
+        Ok(())
+
+    # DWARF 5 §6.2.5.1: a special opcode's address and line advance, then a row.
+    fn special(self: @&Machine, h: @Header, table: @&LineTable, op: u8) -> Result<(), LineError>
+        let adjusted: i64 = (op as i64) - h.opcode_base
+        self.advance_insns(h, (adjusted / h.line_range) as u64)?
+        self.advance_line(h.line_base + adjusted % h.line_range)?
+        table.append(h, self, false)
+
+impl LineTable
+    # A table with no rows and no files.
+    pub fn new() -> LineTable
+        LineTable { rows: vec_new<LineRow>(), files: vec_new<String>(), sequences: vec_new<Sequence>(), reach: vec_new<u64>() }
+
+    # The line table of every unit in the image's .debug_line, the paths of
+    # version-5 units read from .debug_line_str or .debug_str as their
+    # headers say. Err when the image's section table cannot be read, it has
+    # no .debug_line, or a unit is cut short, inconsistent, or of a kind rdb
+    # does not read: a version other than 4 or 5, a compressed section,
+    # addresses not 8 bytes wide, VLIW operations, a string form that needs
+    # .debug_str_offsets.
+    pub fn from_elf(image: [u8]) -> Result<LineTable, LineError>
+        let elf: ElfImage = match ElfImage.read(image)
+            Ok(e) => e
+            Err(e) => return Err(LineError.Elf(e))
+        let section: Section = match elf.section(".debug_line")
+            Some(s) => s
+            None => return Err(LineError.NoDebugLine)
+        if (section.flags & SHF_COMPRESSED) != 0
+            return Err(LineError.Unsupported("compressed .debug_line"))
+        let strings = Strings { line_str: string_section(@elf, ".debug_line_str")?, str: string_section(@elf, ".debug_str")? }
+        var table: LineTable = LineTable.new()
+        var c = Cursor { bytes: section.data, at: 0, what: ".debug_line unit" }
+        while c.left() > 0
+            table.read_unit(@&c, @strings)?
+        table.index_sequences()
+        Ok(table)
+
+    # Every row, in the order the programs appended them: a view of the
+    # table, valid while it lives.
+    pub fn rows(self: @LineTable) -> [LineRow]
+        @self.rows
+
+    # How many files the table has: every unit's, in unit order.
+    pub fn file_count(self: @LineTable) -> i64
+        self.files.len
+
+    # The path of file `index` (a LineRow's file), or None when there is no
+    # such file. A view of the table's path, valid while it lives.
+    pub fn file(self: @LineTable, index: i64) -> Option<StrView>
+        if index < 0 or index >= self.files.len
+            return None
+        let path: @String = @self.files[index]
+        Some(path.as_view())
+
+    # The source position of the code at `addr`: the row at or below it in
+    # the sequence whose [start, end) holds it. None when no sequence does,
+    # or the row's line is 0 (code no source line accounts for). Where
+    # sequences overlap, the one that starts last wins.
+    pub fn location_of(self: @LineTable, addr: u64) -> Option<Location>
+        # The first sequence that starts above addr, by binary search.
+        var lo: i64 = 0
+        var hi: i64 = self.sequences.len
+        while lo < hi
+            let mid: i64 = lo + (hi - lo) / 2
+            if self.sequences[mid].start <= addr
+                lo = mid + 1
+            else
+                hi = mid
+        var i: i64 = lo - 1
+        while i >= 0 and self.reach[i] > addr
+            let s: Sequence = self.sequences[i]
+            if addr < s.end
+                return self.location_in(s, addr)
+            i -= 1
+        None
+
+    # The lowest address of a statement on line `line` of a file whose path
+    # ends with `file` at a component boundary (`hello.ritz`,
+    # `app/hello.ritz`, or the whole path). When no statement is on that
+    # line, the next line in those files that has one. None when `file` is
+    # empty, names no file, or no line from `line` on has code.
+    pub fn address_of(self: @LineTable, file: StrView, line: i64) -> Option<u64>
+        if file.len == 0
+            return None
+        var wanted: Vec<bool> = vec_new<bool>()
+        for i in 0..self.files.len
+            let path: @String = @self.files[i]
+            wanted.push(names_file(path.as_view(), file))
+        var best: Option<LineRow> = None
+        for row in self.rows
+            if row.end_sequence or not row.is_stmt or row.line == 0 or row.line < line or not wanted[row.file]
+                continue
+            match best
+                Some(b) =>
+                    if row.line < b.line or (row.line == b.line and row.addr < b.addr)
+                        best = Some(row)
+                None => best = Some(row)
+        match best
+            Some(b) => Some(b.addr)
+            None => None
+
+    # The row at or below `addr` in `s`, which holds it, as a Location.
+    fn location_in(self: @LineTable, s: Sequence, addr: u64) -> Option<Location>
+        var lo: i64 = s.first
+        var hi: i64 = s.last
+        while lo < hi
+            let mid: i64 = lo + (hi - lo) / 2
+            if self.rows[mid].addr <= addr
+                lo = mid + 1
+            else
+                hi = mid
+        let row: LineRow = self.rows[lo - 1]
+        if row.line == 0
+            return None
+        let path: @String = @self.files[row.file]
+        Some(Location { file: path.as_view(), line: row.line, column: row.column })
+
+    # The unit at `c`: its header's files added to the table, its program's
+    # rows appended. Leaves `c` at the next unit.
+    fn read_unit(self: @&LineTable, c: @&Cursor, strings: @Strings) -> Result<(), LineError>
+        var offset_size: i64 = DWARF32_OFFSET_SIZE
+        var length: u64 = c.le(DWARF32_OFFSET_SIZE)?
+        if length == DWARF64_ESCAPE
+            offset_size = DWARF64_OFFSET_SIZE
+            length = c.le(DWARF64_OFFSET_SIZE)?
+        else if length >= RESERVED_LENGTHS
+            return Err(LineError.Malformed("a reserved unit_length"))
+        var unit = Cursor { bytes: c.take(length)?, at: 0, what: "line program header" }
+
+        let version: u16 = unit.le(2)? as u16
+        if version != 4 and version != 5
+            return Err(LineError.UnsupportedVersion(version))
+        if version == 5
+            if unit.byte()? as i64 != ADDRESS_SIZE
+                return Err(LineError.Unsupported("addresses that are not 8 bytes"))
+            if unit.byte()? != 0
+                return Err(LineError.Unsupported("segment selectors"))
+        let header_length: u64 = unit.le(offset_size)?
+        var hc = Cursor { bytes: unit.take(header_length)?, at: 0, what: "line program header" }
+        let program: [u8] = unit.bytes[unit.at..unit.bytes.len]
+
+        let min_inst_length: u64 = hc.byte()? as u64
+        if hc.byte()? != 1
+            return Err(LineError.Unsupported("more than one operation per instruction"))
+        let default_is_stmt: bool = hc.byte()? != 0
+        let line_base: i64 = (hc.byte()? as i8) as i64
+        let line_range: i64 = hc.byte()? as i64
+        if line_range == 0
+            return Err(LineError.Malformed("line_range is 0"))
+        let opcode_base: i64 = hc.byte()? as i64
+        if opcode_base == 0
+            return Err(LineError.Malformed("opcode_base is 0"))
+        let standard_lengths: [u8] = hc.take((opcode_base - 1) as u64)?
+
+        var dirs: Vec<StrView> = vec_new<StrView>()
+        var files: Vec<PathEntry> = vec_new<PathEntry>()
+        if version == 4
+            read_v4_paths(@&hc, @&dirs, @&files)?
+        else
+            let dir_formats: Vec<EntryFormat> = read_formats(@&hc)?
+            let dir_entries: Vec<PathEntry> = read_entries(@&hc, @dir_formats, offset_size, strings)?
+            for d in dir_entries
+                dirs.push(d.path)
+            let file_formats: Vec<EntryFormat> = read_formats(@&hc)?
+            files = read_entries(@&hc, @file_formats, offset_size, strings)?
+
+        let file_base: i64 = self.files.len
+        for f in files
+            self.files.push(file_path(@dirs, f)?)
+        let h = Header {
+            min_inst_length: min_inst_length,
+            default_is_stmt: default_is_stmt,
+            line_base: line_base,
+            line_range: line_range,
+            opcode_base: opcode_base,
+            standard_lengths: standard_lengths,
+            first_file: if version == 4 then 1 else 0,
+            file_count: files.len,
+            file_base: file_base
+        }
+        self.run(@h, program)
+
+    # Run a unit's line program, appending its rows (DWARF 5 §6.2.5).
+    fn run(self: @&LineTable, h: @Header, program: [u8]) -> Result<(), LineError>
+        var c = Cursor { bytes: program, at: 0, what: "line program" }
+        var m: Machine = machine_start(h, self.rows.len)
+        while c.left() > 0
+            let op: u8 = c.byte()?
+            if (op as i64) >= h.opcode_base
+                m.special(h, self, op)?
+            else if op == 0
+                let length: u64 = c.uleb()?
+                if length == 0
+                    return Err(LineError.Malformed("an extended opcode of length 0"))
+                var body = Cursor { bytes: c.take(length)?, at: 0, what: "line program" }
+                match ExtendedOp.from(body.byte()?)
+                    Some(ext) =>
+                        match ext
+                            EndSequence =>
+                                self.append(h, @m, true)?
+                                self.close_sequence(@m)
+                                m = machine_start(h, self.rows.len)
+                            SetAddress =>
+                                if body.left() != ADDRESS_SIZE
+                                    return Err(LineError.Unsupported("addresses that are not 8 bytes"))
+                                m.addr = body.le(ADDRESS_SIZE)?
+                            # A file defined in the program, and a block
+                            # number: rdb uses neither. A row that names
+                            # such a file is refused when it is appended.
+                            DefineFile => pass
+                            SetDiscriminator => pass
+                    None => pass                # a vendor's opcode: its length says what to skip
+            else
+                self.standard(h, @&c, @&m, op)?
+        if self.rows.len > m.first_row
+            return Err(LineError.Malformed("a sequence does not end"))
+        Ok(())
+
+    # One standard opcode, `op` (1 to opcode_base - 1), and its operands.
+    fn standard(self: @&LineTable, h: @Header, c: @&Cursor, m: @&Machine, op: u8) -> Result<(), LineError>
+        let known: StandardOp = match StandardOp.from(op)
+            Some(s) => s
+            None =>
+                # An opcode from a later standard: skip its ULEB128 operands.
+                for _ in 0..h.standard_lengths[(op as i64) - 1]
+                    c.skip_uleb()?
+                return Ok(())
+        match known
+            Copy => self.append(h, m, false)?
+            AdvancePc => m.advance_insns(h, c.uleb()?)?
+            AdvanceLine => m.advance_line(c.sleb()?)?
+            SetFile => m.file = c.uleb()?
+            SetColumn => m.column = c.uleb()?
+            NegateStmt => m.is_stmt = not m.is_stmt
+            ConstAddPc => m.advance_insns(h, ((MAX_OPCODE - h.opcode_base) / h.line_range) as u64)?
+            FixedAdvancePc => m.advance(c.le(2)?)?
+            SetIsa => c.skip_uleb()?
+            # Flags a row carries that rdb does not record.
+            SetBasicBlock => pass
+            SetPrologueEnd => pass
+            SetEpilogueBegin => pass
+        Ok(())
+
+    # Append the machine's state as a row. Err when its file is not one the
+    # unit lists, or its address is below the sequence's last row.
+    fn append(self: @&LineTable, h: @Header, m: @Machine, end_sequence: bool) -> Result<(), LineError>
+        if m.file < h.first_file or m.file - h.first_file >= h.file_count as u64
+            return Err(LineError.Malformed("a row names a file the header does not list"))
+        if self.rows.len > m.first_row and m.addr < self.rows[self.rows.len - 1].addr
+            return Err(LineError.Malformed("an address goes backwards in a sequence"))
+        let file: i64 = h.file_base + ((m.file - h.first_file) as i64)
+        self.rows.push(LineRow { addr: m.addr, file: file, line: m.line, column: m.column, is_stmt: m.is_stmt, end_sequence: end_sequence })
+        Ok(())
+
+    # Record the sequence the last row ended, unless it covers no address.
+    fn close_sequence(self: @&LineTable, m: @Machine)
+        let last: i64 = self.rows.len - 1
+        let start: u64 = self.rows[m.first_row].addr
+        if m.addr > start
+            self.sequences.push(Sequence { start: start, end: m.addr, first: m.first_row, last: last })
+
+    # Sort the sequences by start and compute each one's reach, for
+    # location_of's search.
+    fn index_sequences(self: @&LineTable)
+        sort<Sequence>(@&self.sequences)
+        var reach: u64 = 0
+        for s in self.sequences
+            if s.end > reach
+                reach = s.end
+            self.reach.push(reach)
+
+# The bytes of string section `name`, empty when the image has none.
+fn string_section(elf: @ElfImage, name: StrView) -> Result<[u8], LineError>
+    match elf.section(name)
+        Some(s) =>
+            if (s.flags & SHF_COMPRESSED) != 0
+                return Err(LineError.Unsupported("a compressed string section"))
+            Ok(s.data)
+        None => Ok(span_empty<u8>())
