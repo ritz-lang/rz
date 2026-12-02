@@ -1,0 +1,315 @@
+# rdb_abi.stub: the debug stub's engine.
+#
+# The kernel calls stub_trap when a traced program stops: an INT3 it
+# executed or a single step finished. The engine reports the stop to the
+# debugger on the link, serves its requests against the stopped program
+# until it says continue, step, detach or kill, and returns that decision
+# for the kernel to carry out (set or clear the trap flag, or end the
+# program). Memory and registers come through `Target`, bytes through
+# `Link`, so the host tests run it against fakes.
+#
+# Breakpoints are INT3 bytes written into the program only while it runs:
+# every stop takes them all out, so the debugger reads the program's own
+# bytes. Continuing from an address that has a breakpoint first steps one
+# instruction with the breakpoints out, then puts them back and runs on.
+# ../../../rdb/DESIGN.md has the whole protocol.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview }
+import ritzlib.strview { StrView }
+import rdb_abi.command { Command, parse_command }
+import rdb_abi.packet { Inbound, PacketReader, PacketWriter, PACKET_MAX }
+import rdb_abi.regs { Regs, push_regs, hex_le_value }
+
+# How many breakpoints one program may have at once.
+pub const BREAKPOINTS_MAX: i64 = 64
+# The most memory one `m` reply carries: two hex digits a byte.
+pub const MEMORY_CHUNK: i64 = PACKET_MAX / 2
+
+# The breakpoint instruction.
+pub const INT3: u8 = 0xcc
+# Replies. `S05`: stopped by SIGTRAP, the only signal a stop here has.
+const STOP_REPLY: StrView = "S05"
+const OK_REPLY: StrView = "OK"
+const ERROR_MALFORMED: StrView = "E01"
+const ERROR_FULL: StrView = "E02"
+const ERROR_FAULT: StrView = "E0e"            # EFAULT: an address the program has not mapped
+const SUPPORTED_REPLY: StrView = "PacketSize=400;swbreak+"
+const ATTACHED_REPLY: StrView = "1"           # attached to a running program: detach leaves it running
+const TAKEN: StrView = "+"
+const RESEND: StrView = "-"
+
+# The byte channel to the debugger.
+pub trait Link
+    # The next byte from the debugger; waits until one comes.
+    fn read_byte(self: @&Self) -> u8
+    # Send `bytes`, all of them, before returning.
+    fn write(self: @&Self, bytes: [u8])
+
+# Why a memory access failed.
+pub enum MemoryFault
+    Unmapped            # no page of the program's there, or not one it may use
+
+# The stopped program.
+pub trait Target
+    fn regs(self: @Self) -> Regs
+    fn set_regs(self: @&Self, regs: @Regs)
+    # Fill `out` from the program's memory at `addr`.
+    fn read_memory(self: @&Self, addr: u64, out: [u8]) -> Result<(), MemoryFault>
+    # Write `bytes` at `addr`, read-only code pages included.
+    fn write_memory(self: @&Self, addr: u64, bytes: [u8]) -> Result<(), MemoryFault>
+    # How far from its link-time addresses the program was loaded.
+    fn load_offset(self: @Self) -> u64
+
+# What stopped the program.
+pub enum Trap
+    Breakpoint          # it executed an INT3: rip is one past it
+    Step                # a single step finished
+
+# What the kernel does with the program next.
+pub enum Resume
+    Continue            # run it, trap flag clear
+    Step                # run one instruction, trap flag set
+    Detach              # run it untraced from now on
+    Kill                # end it
+
+# Why a breakpoint could not be added.
+pub enum BreakError
+    Full                # BREAKPOINTS_MAX are set
+
+struct Breakpoint
+    addr: u64
+    saved: u8           # the program's byte under the INT3, while inserted
+    temporary: bool     # removed when hit: the stop at a program's entry
+
+# One traced program's debug state. Its buffers are fixed: the kernel's
+# stub runs with interrupts off and allocates nothing.
+pub struct Stub
+    breaks: [BREAKPOINTS_MAX]Breakpoint
+    count: i64
+    inserted: bool              # the INT3s are in the program's memory
+    stepping_over: bool         # a continue is stepping off a breakpoint first
+    reader: PacketReader
+    writer: PacketWriter
+    last: [u8]                  # the last packet sent, for a `-`
+    memory: [MEMORY_CHUNK]u8
+
+impl Stub
+    pub fn new() -> Stub
+        Stub {
+            count: 0, inserted: false, stepping_over: false,
+            reader: PacketReader.new(), writer: PacketWriter.new()
+        }
+
+    # Add a breakpoint at `addr` (none is added twice). A temporary one is
+    # removed the first time it is hit. Err(Full) at BREAKPOINTS_MAX.
+    pub fn add_breakpoint(self: @&Stub, addr: u64, temporary: bool) -> Result<(), BreakError>
+        if self.index_of(addr).is_some()
+            return Ok(())
+        if self.count >= BREAKPOINTS_MAX
+            return Err(BreakError.Full)
+        self.breaks[self.count] = Breakpoint { addr: addr, saved: 0, temporary: temporary }
+        self.count += 1
+        Ok(())
+
+    # Remove the breakpoint at `addr`, if there is one.
+    pub fn remove_breakpoint(self: @&Stub, addr: u64)
+        match self.index_of(addr)
+            Some(i) =>
+                self.breaks[i] = self.breaks[self.count - 1]
+                self.count -= 1
+            None => pass
+
+    # How many breakpoints are set.
+    pub fn breakpoint_count(self: @Stub) -> i64
+        self.count
+
+    fn index_of(self: @Stub, addr: u64) -> Option<i64>
+        for i in 0..self.count
+            if self.breaks[i].addr == addr
+                return Some(i)
+        None
+
+    fn clear(self: @&Stub)
+        self.count = 0
+        self.stepping_over = false
+
+# Write every breakpoint's INT3 into the program, keeping the bytes under
+# them. One whose address faults is dropped: its page is gone. Call it on a
+# stub whose breakpoints are out (a new one, or after a stop).
+pub fn stub_insert<T: Target>(stub: @&Stub, target: @&T)
+    var i: i64 = 0
+    while i < stub.count
+        let addr: u64 = stub.breaks[i].addr
+        let all: [u8] = @stub.memory
+        let one: [u8] = all[0..1]
+        match target.read_memory(addr, one)
+            Ok(_) =>
+                stub.breaks[i].saved = one[0]
+                one[0] = INT3
+                match target.write_memory(addr, one)
+                    Ok(_) =>
+                        i += 1
+                    Err(_) => stub.remove_breakpoint(addr)
+            Err(_) => stub.remove_breakpoint(addr)
+    stub.inserted = true
+
+# Put back the bytes under every INT3.
+fn stub_withdraw<T: Target>(stub: @&Stub, target: @&T)
+    if not stub.inserted
+        return
+    for i in 0..stub.count
+        let all: [u8] = @stub.memory
+        let one: [u8] = all[0..1]
+        one[0] = stub.breaks[i].saved
+        match target.write_memory(stub.breaks[i].addr, one)
+            Ok(_) => pass
+            Err(_) => pass      # the page went away with its INT3
+    stub.inserted = false
+
+# The program stopped for `trap`. Take the breakpoints out, report the stop
+# and serve the debugger until it resumes the program; what to do next.
+# A stop on one of the stub's breakpoints moves rip back onto it.
+pub fn stub_trap<L: Link, T: Target>(stub: @&Stub, link: @&L, target: @&T, trap: Trap) -> Resume
+    stub_withdraw(stub, target)
+    match trap
+        Trap.Breakpoint => stub_back_onto(stub, target)
+        Trap.Step =>
+            if stub.stepping_over
+                stub.stepping_over = false
+                stub_insert(stub, target)
+                return Resume.Continue
+    stub.writer.push_text(STOP_REPLY)
+    stub_send(stub, link)
+    stub_serve(stub, link, target)
+
+fn stub_back_onto<T: Target>(stub: @&Stub, target: @&T)
+    var regs: Regs = target.regs()
+    if regs.rip == 0
+        return
+    let at: u64 = regs.rip - 1
+    match stub.index_of(at)
+        Some(i) =>
+            regs.rip = at
+            target.set_regs(@regs)
+            if stub.breaks[i].temporary
+                stub.remove_breakpoint(at)
+        None => pass            # an INT3 compiled into the program: step past it
+
+fn stub_serve<L: Link, T: Target>(stub: @&Stub, link: @&L, target: @&T) -> Resume
+    loop
+        match stub.reader.feed(link.read_byte())
+            Some(event) =>
+                match event
+                    Inbound.Packet =>
+                        link.write(span_from_strview(TAKEN))
+                        match stub_handle(stub, link, target)
+                            Some(resume) => return resume
+                            None => pass
+                    Inbound.BadChecksum | Inbound.Overflow => link.write(span_from_strview(RESEND))
+                    Inbound.Nack => link.write(stub.last)
+                    Inbound.Ack | Inbound.Interrupt => pass
+            None => pass
+
+# Serve the packet the reader holds. Some(resume) when it resumes the
+# program; None when it was answered and the stub keeps serving.
+fn stub_handle<L: Link, T: Target>(stub: @&Stub, link: @&L, target: @&T) -> Option<Resume>
+    var regs: Regs = target.regs()
+    match parse_command(stub.reader.payload())
+        Command.WhyStopped => stub.writer.push_text(STOP_REPLY)
+        Command.ReadRegisters => push_regs(@&stub.writer, @regs)
+        Command.ReadRegister(r) => stub.writer.push_hex_le(regs.get(r), r.width())
+        Command.WriteRegister(r, v) =>
+            regs.set(r, v)
+            target.set_regs(@regs)
+            stub.writer.push_text(OK_REPLY)
+        Command.ReadMemory(addr, len) => stub_read(stub, target, addr, len)
+        Command.WriteMemory(addr, digits) => stub_write(stub, target, addr, digits)
+        Command.InsertBreakpoint(addr) => stub_insert_one(stub, target, addr)
+        Command.RemoveBreakpoint(addr) =>
+            stub.remove_breakpoint(addr)
+            stub.writer.push_text(OK_REPLY)
+        Command.Step => return Some(Resume.Step)
+        Command.Continue => return Some(stub_continue(stub, target, regs.rip))
+        Command.Detach =>
+            stub.clear()
+            stub.writer.push_text(OK_REPLY)
+            stub_send(stub, link)
+            return Some(Resume.Detach)
+        Command.Kill =>
+            stub.clear()
+            return Some(Resume.Kill)
+        Command.Supported => stub.writer.push_text(SUPPORTED_REPLY)
+        Command.Offsets => stub_push_offsets(@&stub.writer, target.load_offset())
+        Command.Attached => stub.writer.push_text(ATTACHED_REPLY)
+        Command.Malformed => stub.writer.push_text(ERROR_MALFORMED)
+        Command.Unsupported => pass
+    stub_send(stub, link)
+    None
+
+# Continue from `rip`: off a breakpoint by one step first.
+fn stub_continue<T: Target>(stub: @&Stub, target: @&T, rip: u64) -> Resume
+    if stub.index_of(rip).is_some()
+        stub.stepping_over = true
+        return Resume.Step
+    stub_insert(stub, target)
+    Resume.Continue
+
+# Up to MEMORY_CHUNK bytes from `addr`: the protocol lets a reply be shorter
+# than asked, and the debugger asks again for the rest.
+fn stub_read<T: Target>(stub: @&Stub, target: @&T, addr: u64, len: i64)
+    let n: i64 = if len < MEMORY_CHUNK then len else MEMORY_CHUNK
+    let all: [u8] = @stub.memory
+    let bytes: [u8] = all[0..n]
+    match target.read_memory(addr, bytes)
+        Ok(_) =>
+            for b in bytes
+                stub.writer.push_hex_byte(b)
+        Err(_) => stub.writer.push_text(ERROR_FAULT)
+
+fn stub_write<T: Target>(stub: @&Stub, target: @&T, addr: u64, digits: StrView)
+    let n: i64 = digits.len / 2
+    if n > MEMORY_CHUNK
+        stub.writer.push_text(ERROR_MALFORMED)
+        return
+    let all: [u8] = @stub.memory
+    let bytes: [u8] = all[0..n]
+    for i in 0..n
+        match hex_le_value(digits.skip(i * 2), 1)
+            Some(v) => bytes[i] = v as u8
+            None =>
+                stub.writer.push_text(ERROR_MALFORMED)
+                return
+    match target.write_memory(addr, bytes)
+        Ok(_) => stub.writer.push_text(OK_REPLY)
+        Err(_) => stub.writer.push_text(ERROR_FAULT)
+
+# A breakpoint goes only where the program has memory to read.
+fn stub_insert_one<T: Target>(stub: @&Stub, target: @&T, addr: u64)
+    let all: [u8] = @stub.memory
+    match target.read_memory(addr, all[0..1])
+        Ok(_) =>
+            match stub.add_breakpoint(addr, false)
+                Ok(_) => stub.writer.push_text(OK_REPLY)
+                Err(_) => stub.writer.push_text(ERROR_FULL)
+        Err(_) => stub.writer.push_text(ERROR_FAULT)
+
+fn stub_push_offsets(w: @&PacketWriter, offset: u64)
+    w.push_text("Text=")
+    w.push_hex_u64(offset)
+    w.push_text(";Data=")
+    w.push_hex_u64(offset)
+    w.push_text(";Bss=")
+    w.push_hex_u64(offset)
+
+# Frame the writer's packet and send it. A payload past PACKET_MAX (no
+# reply here can make one) goes as the empty packet.
+fn stub_send<L: Link>(stub: @&Stub, link: @&L)
+    match stub.writer.finish()
+        Some(wire) =>
+            stub.last = wire
+            link.write(wire)
+        None =>
+            stub.writer.push_text("")
+            stub_send(stub, link)
