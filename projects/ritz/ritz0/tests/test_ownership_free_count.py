@@ -62,6 +62,8 @@ import fast_link
 from ref_rules import (ADDR_INTO_VALUE, MOVE_OUT_OF_REF, REF_INTO_VALUE, lent_temp_escapes,
                        move_out_of_global)
 from ritz0_inproc import run_ritz0
+import test_ritz1_for_header as for_header
+import test_table_rows as table_rows
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BUILD = RITZ_ROOT / "ritz1" / "build"
@@ -4134,52 +4136,20 @@ VEC_GAPS = {
 }
 
 
-def _build_pkg(compiler, tmp_path, name, program):
-    """Build `program` as a package via build.py, which compiles and links
-    every transitively imported module. Returns (CompletedProcess, exe)."""
-    pkg = tmp_path / f"{name}_{compiler}"
-    (pkg / "src").mkdir(parents=True)
-    (pkg / "src" / "main.ritz").write_text(program)
-    (pkg / "ritz.toml").write_text(
-        f'[package]\nname = "{name}"\nversion = "0.1.0"\n'
-    )
-    env = dict(os.environ, RITZ_PATH=str(RITZ_ROOT),
-               RITZ_BUILD_CACHE_DIR=str(pkg / ".build-cache"))
-    proc = subprocess.run(
-        ["python3", str(RITZ_ROOT / "build.py"), "build", str(pkg),
-         "--compiler", compiler],
-        cwd=RITZ_ROOT, env=env, capture_output=True, text=True, timeout=600,
-    )
-    return proc, pkg / "build" / "debug" / name
-
-
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_vec_string_free_count(request, tmp_path, compiler):
-    """Vec<T> and String free their buffer exactly once (AGAST #2159)."""
-    _ritz1(request, compiler)
-    gaps = {name: row[compiler] for name, row in VEC_GAPS.items()
-            if compiler in row}
-    failures = []
-    for name in sorted(VEC_CASES):
-        proc, exe = _build_pkg(compiler, tmp_path, name, VEC_CASES[name])
-        why = None
-        if proc.returncode != 0 or not exe.exists():
-            why = (f"failed to build:\n"
-                   f"{proc.stdout[-1500:]}\n{proc.stderr[-1500:]}")
-        else:
-            rc = subprocess.run([str(exe)], capture_output=True, timeout=60,
-                               check=False).returncode
-            if rc != 0:
-                why = (f"exit {rc} (1 wrong len, 2 alloc count, 3 free count, "
-                       f"4 bytes left live)")
-        if name in gaps:
-            if why is None:
-                failures.append(f"row {name}: XPASS(strict) AGAST #{gaps[name]}: "
-                                f"{compiler} passes it now; drop the gap")
-        elif why is not None:
-            failures.append(f"row {name}: {why}")
-    assert not failures, f"{compiler}: {len(failures)} row(s) failed:\n" + "\n".join(failures)
+    """Vec<T> and String free their buffer exactly once (AGAST #2159).
+
+    One table: the rows compile as one program, each runs in its own process,
+    and ritzlib links once per compiler and process (`ritzlib_build`).
+    Exit codes: 1 wrong len, 2 alloc count, 3 free count, 4 bytes left live.
+    """
+    ritz1_bin = request.getfixturevalue("ritz1_bin")
+    gaps = {name: row[compiler] for name, row in VEC_GAPS.items() if compiler in row}
+    table_rows.assert_runs(compiler, tmp_path, {name: (VEC_CASES[name], 0) for name in VEC_CASES},
+                           gaps, build=table_rows.ritzlib_build(ritz1_bin),
+                           compile=for_header.batch_compile(ritz1_bin))
 
 
 # A constructor is a static method, `Wrap.new(..)`: its receiver is the type
@@ -4296,17 +4266,15 @@ pub fn main() -> i32
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_constructor_moves_arguments(request, tmp_path, compiler):
-    """A static constructor's arguments move into its result (AGAST #5401)."""
-    _ritz1(request, compiler)
-    proc, exe = _build_pkg(compiler, tmp_path, "constructor_moves", CONSTRUCTOR_MOVES)
-    out = proc.stdout + proc.stderr
-    assert proc.returncode == 0 and exe.exists(), (
-        f"{compiler} failed to build:\n{out[-3000:]}")
-    rc = subprocess.run([str(exe)], capture_output=True, timeout=60,
-                        check=False).returncode
-    assert rc == 0, (
-        f"{compiler}: a constructor freed an argument it moved into its "
-        f"result (exit {rc}: 1 constructor, 2 literal, 4 plain)")
+    """A static constructor's arguments move into its result (AGAST #5401).
+
+    Exit 1: the constructor freed an argument it moved into its result;
+    2: the literal did; 4: the plain constructor did.
+    """
+    ritz1_bin = request.getfixturevalue("ritz1_bin")
+    table_rows.assert_runs(compiler, tmp_path, {"constructor_moves": (CONSTRUCTOR_MOVES, 0)},
+                           build=table_rows.ritzlib_build(ritz1_bin),
+                           compile=for_header.batch_compile(ritz1_bin))
 
 
 # The manual call that is now a use-after-move: `v` moved into `consume`, so
@@ -4329,11 +4297,11 @@ pub fn main() -> i32
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_manual_drop_after_move_refused(request, tmp_path, compiler):
     """A manual drop on a moved-from Vec is refused, not silently doubled."""
-    _ritz1(request, compiler)
-    proc, _ = _build_pkg(compiler, tmp_path, "move_then_manual_drop",
-                         MOVE_THEN_MANUAL_DROP)
-    out = proc.stdout + proc.stderr
-    assert proc.returncode != 0, f"{compiler} accepted a manual drop after a move:\n{out[-2000:]}"
+    ritz1_bin = request.getfixturevalue("ritz1_bin")
+    src = tmp_path / "main.ritz"
+    src.write_text(MOVE_THEN_MANUAL_DROP)
+    rc, out = for_header.batch_compile(ritz1_bin)(compiler, src, tmp_path)
+    assert rc != 0, f"{compiler} accepted a manual drop after a move:\n{out[-2000:]}"
     # `@&v` is a borrow of a moved value: ritz0 says "use of moved value",
     # ritz1 "cannot borrow ... value has been moved". Both name `v`.
     assert "moved" in out and "`v`" in out, out[-3000:]
