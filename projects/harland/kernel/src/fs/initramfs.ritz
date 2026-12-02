@@ -10,6 +10,9 @@
 # are read whole into heap buffers, then adopted like the boot image's: the
 # runtime tree is RAM-only, so nothing hashes or recopies them.
 #
+# Every entry goes into one goliath TreeBuild, committed when the archive
+# ends: each directory is stored once, not once per file below it.
+#
 # The TAR archive contains:
 #   /bin/init        - First userspace process (ELF)
 #   /etc/hostname    - System hostname
@@ -19,12 +22,20 @@
 import klog { klog, klog_dec }
 import serial { StrView }
 import io { halt_loop }
-import fs.kfs { KFS_OK, kfs_get, kfs_mkdir, kfs_write_borrowed }
+import fs.kfs { kfs_get }
+import fs.persist { persist_checked }
 import goliath.namespace { Namespace }
+import goliath.tree_build { TreeBuild, tree_build_new }
 import syscall.errno { Errno }
 import ritzlib.strview { strview_from_ptr }
-import ritzlib.span { Span, span_from_ptr }
-import fs.tar { TarEntry, TarWalker, TarImageError, TAR_TYPE_FILE, TAR_TYPE_FILE_ALT, TAR_TYPE_DIRECTORY, tar_parse_header, tar_data_blocks, tar_walker_new }
+import ritzlib.span { Span, span_empty, span_from_ptr }
+import ritzlib.result { Result }
+import ritzlib.option { Option }
+import fs.tar {
+    TarEntry, TarWalker, TarImageError, TAR_TYPE_FILE, TAR_TYPE_FILE_ALT,
+    TAR_TYPE_DIRECTORY, TAR_TYPE_HARDLINK, tar_parse_header, tar_data_blocks,
+    tar_walker_new,
+}
 import drivers.virtio.blk { VirtioBlkDevice, virtio_blk_get_device, virtio_blk_read }
 import mm.heap { kalloc, kfree }
 
@@ -62,88 +73,120 @@ pub fn initramfs_set_boot_image(image: u64, size: u64)
     g_boot_image = image as *u8
     g_boot_image_size = size
 
+# Why the initramfs did not load.
+enum LoadError
+    NoNamespace     # kfs has no runtime tree to load into
+    NoSource        # no boot image and no VirtIO disk
+    NoReadBuffer    # out of memory for the disk's header buffer
+    ReadFailed      # a disk read failed after its retries
+    BadArchive      # a malformed TAR header
+    NothingLoaded   # the archive held no file
+    NotStored       # out of memory storing the tree
+
+# What the panic message says for `e`.
+fn load_error_text(e: LoadError) -> StrView
+    match e
+        NoNamespace => "no runtime namespace"
+        NoSource => "no boot image and no VirtIO disk"
+        NoReadBuffer => "out of memory for the read buffer"
+        ReadFailed => "a disk read failed"
+        BadArchive => "a malformed TAR archive"
+        NothingLoaded => "the archive holds no file"
+        NotStored => "out of memory storing the tree"
+
 # Load the initramfs: from the boot image if initramfs_set_boot_image gave
-# one, else from the first VirtIO disk.
-# Panics if the initramfs cannot be loaded - this is a fatal boot error.
-pub fn initramfs_load() -> i32
-    let result: i32 = initramfs_load_tree()
-    if result != 0
-        klog("\n*** KERNEL PANIC: Failed to load initramfs ***\n" as StrView)
-        klog("    Error code: " as StrView)
-        klog_dec(result as i64)
-        klog("\n" as StrView)
-        klog("    Cannot continue without root filesystem.\n" as StrView)
-        klog("    Put harland/initramfs.tar on the ESP, load it with GRUB module2, or attach a VirtIO disk holding the TAR.\n\n" as StrView)
-        halt_loop()
-    result
+# one, else from the first VirtIO disk. Panics if it cannot: there is no
+# root filesystem without it.
+pub fn initramfs_load()
+    match initramfs_load_tree()
+        Ok(_) => pass
+        Err(e) =>
+            klog("\n*** KERNEL PANIC: Failed to load initramfs ***\n    " as StrView)
+            klog(load_error_text(e))
+            klog("\n    Cannot continue without root filesystem.\n" as StrView)
+            klog("    Put harland/initramfs.tar on the ESP, load it with GRUB module2,\n" as StrView)
+            klog("    or attach a VirtIO disk holding the TAR.\n\n" as StrView)
+            halt_loop()
 
 # ============================================================================
 # Load
 # ============================================================================
 
 # Load the initramfs from the boot image, else the first VirtIO block device.
-# Either holds a raw TAR archive (no partition table).
-fn initramfs_load_tree() -> i32
+# Either holds a raw TAR archive (no partition table). Every entry goes into
+# one TreeBuild, committed once the archive ends.
+fn initramfs_load_tree() -> Result<(), LoadError>
     let ns: *Namespace = kfs_get()
     if ns == 0 as *Namespace
         klog("[initramfs] No namespace\n" as StrView)
-        return -2
+        return Err(LoadError.NoNamespace)
 
-    if g_boot_image != 0 as *u8
+    var build: TreeBuild = tree_build_new(ns)
+    let from_memory: bool = g_boot_image != 0 as *u8
+    var loaded: i32 = 0
+    if from_memory
         klog("[initramfs] Loading from boot memory (" as StrView)
         klog_dec(g_boot_image_size)
         klog(" bytes)...\n" as StrView)
-        return load_from_image(ns)
-
-    let dev: *VirtioBlkDevice = virtio_blk_get_device()
-    if dev == 0 as *VirtioBlkDevice
-        klog("[initramfs] No boot image and no VirtIO block device\n" as StrView)
-        return -1
-    klog("[initramfs] Loading from VirtIO disk...\n" as StrView)
-    load_from_disk(ns, dev)
+        loaded = load_from_image(@&build)?
+    else
+        let dev: *VirtioBlkDevice = virtio_blk_get_device()
+        if dev == 0 as *VirtioBlkDevice
+            klog("[initramfs] No boot image and no VirtIO block device\n" as StrView)
+            return Err(LoadError.NoSource)
+        klog("[initramfs] Loading from VirtIO disk...\n" as StrView)
+        loaded = load_from_disk(@&build, dev)?
+    match build.commit()
+        Ok(_) => pass
+        Err(e) =>
+            klog("[initramfs] Could not store the tree, error=" as StrView)
+            klog_dec(e as i64)
+            klog("\n" as StrView)
+            return Err(LoadError.NotStored)
+    loaded_result(loaded, from_memory)
 
 # Walk the boot image's TAR in place. Each file's bytes are adopted where they
 # already are, never copied a sector at a time; the loader reserved the image
-# for the kernel's lifetime.
-fn load_from_image(ns: *Namespace) -> i32
+# for the kernel's lifetime. The number of files stored.
+fn load_from_image(build: @&TreeBuild) -> Result<i32, LoadError>
     let image: Span<u8> = span_from_ptr<u8>(g_boot_image, g_boot_image_size as i64)
     var walker: TarWalker = tar_walker_new(image)
     var entries_loaded: i32 = 0
     loop
-        match walker.next()
-            Ok(item) =>
-                match item
-                    Some(entry) =>
-                        entries_loaded = entries_loaded + load_image_entry(ns, @entry)
-                    None =>
-                        break
+        let item: Option<TarEntry> = match walker.next()
+            Ok(found) => found
             Err(err) =>
                 report_image_error(err)
-                return -5
-    loaded_result(entries_loaded, true)
+                return Err(LoadError.BadArchive)
+        match item
+            Some(entry) =>
+                entries_loaded += load_image_entry(build, @entry)
+            None => break
+    Ok(entries_loaded)
 
 # Load one entry of the boot image; 1 if it stored a file, else 0.
-fn load_image_entry(ns: *Namespace, entry: *TarEntry) -> i32
+fn load_image_entry(build: @&TreeBuild, entry: *TarEntry) -> i32
     if (*entry).entry_type == TAR_TYPE_DIRECTORY
         let path: StrView = (*entry).path()
-        process_directory(ns, @path)
+        process_directory(build, @path)
         return 0
+    if entry.entry_type == TAR_TYPE_HARDLINK
+        return stored_count(store_link(build, entry))
     if (*entry).entry_type != TAR_TYPE_FILE and (*entry).entry_type != TAR_TYPE_FILE_ALT
         return 0
     if (*entry).size > MAX_FILE_SIZE
         log_oversize(entry)
         return 0
     let data: *u8 = g_boot_image + (*entry).data_offset as i64
-    if store_file(ns, entry, data) == KFS_OK
-        return 1
-    return 0
+    stored_count(store_file(build, entry.path(), span_from_ptr<u8>(data, entry.size as i64)))
 
-# Walk a raw TAR on `dev`, reading headers and file data in sectors.
-fn load_from_disk(ns: *Namespace, dev: *VirtioBlkDevice) -> i32
+# Walk a raw TAR on `dev`, reading headers and file data in sectors. The
+# number of files stored.
+fn load_from_disk(build: @&TreeBuild, dev: *VirtioBlkDevice) -> Result<i32, LoadError>
     let read_buf: *u8 = kalloc(READ_BUFFER_SIZE) as *u8
     if read_buf == 0 as *u8
         klog("[initramfs] Failed to allocate read buffer\n" as StrView)
-        return -3
+        return Err(LoadError.NoReadBuffer)
 
     var sector: u64 = 0
     var entries_loaded: i32 = 0
@@ -155,7 +198,7 @@ fn load_from_disk(ns: *Namespace, dev: *VirtioBlkDevice) -> i32
             klog_dec(sector)
             klog("\n" as StrView)
             kfree(read_buf)
-            return -4
+            return Err(LoadError.ReadFailed)
 
         var entry: TarEntry
         let parse_result: i32 = tar_parse_header(read_buf, @entry)
@@ -169,7 +212,7 @@ fn load_from_disk(ns: *Namespace, dev: *VirtioBlkDevice) -> i32
             klog_dec(sector)
             klog("\n" as StrView)
             kfree(read_buf)
-            return -5
+            return Err(LoadError.BadArchive)
 
         empty_blocks = 0
         entry.data_offset = (sector + 1) * 512
@@ -177,18 +220,19 @@ fn load_from_disk(ns: *Namespace, dev: *VirtioBlkDevice) -> i32
 
         if entry.entry_type == TAR_TYPE_DIRECTORY
             let path: StrView = entry.path()
-            process_directory(ns, @path)
+            process_directory(build, @path)
         else if entry.entry_type == TAR_TYPE_FILE or entry.entry_type == TAR_TYPE_FILE_ALT
             if entry.size <= MAX_FILE_SIZE
-                if load_file_from_disk(dev, ns, @entry, sector + 1) == KFS_OK
-                    entries_loaded = entries_loaded + 1
+                entries_loaded += stored_count(load_file_from_disk(dev, build, @entry, sector + 1))
             else
                 log_oversize(@entry)
+        else if entry.entry_type == TAR_TYPE_HARDLINK
+            entries_loaded += stored_count(store_link(build, @entry))
 
         sector = sector + 1 + data_blocks
 
     kfree(read_buf)
-    loaded_result(entries_loaded, false)
+    Ok(entries_loaded)
 
 # ============================================================================
 # Internal Helpers
@@ -224,45 +268,58 @@ fn tar_to_absolute_path(tar_path: *StrView, out_buf: *u8, max_len: i64) -> i64
 
     i + 1
 
-# Store one entry's `size` bytes from `data`: convert its TAR path, then write
-# it into the namespace, which adopts the bytes where they lie. The runtime
-# tree is RAM-only (a boot image, or the loader's file buffers), so nothing
-# hashes or copies them: `data` must outlive the file. 0 or an Errno.
-fn store_file(ns: *Namespace, entry: *TarEntry, data: *u8) -> i32
+# 1 for an entry stored, 0 for one that was not (its failure is logged).
+fn stored_count(r: Result<(), Errno>) -> i32
+    match r
+        Ok(_) => 1
+        Err(_) => 0
+
+# Add the file at TAR path `tar_path` holding `bytes`, which the tree adopts
+# where they lie. The runtime tree is RAM-only (a boot image, or the loader's
+# file buffers), so nothing hashes or copies them: `bytes` must outlive the
+# file. Parents the TAR never lists are made on the way. A failure is logged
+# here.
+fn store_file(build: @&TreeBuild, tar_path: StrView, bytes: Span<u8>) -> Result<(), Errno>
     var abs_path_buf: [256]u8
-    let tar_path: StrView = (*entry).path()
     let abs_len: i64 = tar_to_absolute_path(@tar_path, @abs_path_buf[0], 256)
-
     if abs_len == 0
-        return KFS_OK  # Skip root entry
-
+        return Ok(())   # the root entry
     let abs_path: StrView = strview_from_ptr(@abs_path_buf[0], abs_len)
+    match build.add_file(abs_path, bytes)
+        Ok(_) => Ok(())
+        Err(e) =>
+            klog("[initramfs] not loaded: " as StrView)
+            klog(abs_path)
+            klog(" error=" as StrView)
+            klog_dec(e as i64)
+            klog("\n" as StrView)
+            persist_checked(e)
 
-    # A TAR may list a file before its directory, or never list the directory:
-    # create the parents and retry once.
-    var write_result: i32 = write_entry(ns, abs_path, entry, data)
-    if write_result == Errno.NoEnt as i32
-        ensure_parent_dirs(ns, abs_path)
-        write_result = write_entry(ns, abs_path, entry, data)
-
-    if write_result != KFS_OK
-        klog("[initramfs] kfs_write failed for " as StrView)
-        klog(abs_path)
-        klog(" error=" as StrView)
-        klog_dec(write_result as i64)
-        klog("\n" as StrView)
-
-    write_result
-
-# Write `entry`'s bytes at `path`, adopting `data`.
-fn write_entry(ns: *Namespace, path: StrView, entry: *TarEntry, data: *u8) -> i32
-    kfs_write_borrowed(ns, path, data, (*entry).size)
+# Store a hard-link entry: another name for the bytes an earlier entry of
+# the archive stored at its link path. Borrowed bytes are never freed, so
+# both names stay valid whichever is replaced later. Errno.NoEnt when the
+# target was not loaded: a link must follow the file it names.
+fn store_link(build: @&TreeBuild, entry: *TarEntry) -> Result<(), Errno>
+    var target_buf: [256]u8
+    let link: StrView = entry.link_path()
+    let target_len: i64 = tar_to_absolute_path(@link, @target_buf[0], 256)
+    let target_bytes: [u8] = @target_buf
+    let target: StrView = target_bytes[0..target_len].as_strview()
+    let bytes: Span<u8> = match build.file_bytes(target)
+        Some(found) => found
+        None =>
+            klog("[initramfs] hard link to a file not loaded: " as StrView)
+            klog(link)
+            klog("\n" as StrView)
+            return Err(Errno.NoEnt)
+    store_file(build, entry.path(), bytes)
 
 # Read a file's data from the disk TAR into a buffer the namespace adopts.
-fn load_file_from_disk(dev: *VirtioBlkDevice, ns: *Namespace, entry: *TarEntry, data_sector: u64) -> i32
+fn load_file_from_disk(dev: *VirtioBlkDevice, build: @&TreeBuild, entry: *TarEntry,
+                       data_sector: u64) -> Result<(), Errno>
     let size: u64 = (*entry).size
     if size == 0
-        return store_file(ns, entry, 0 as *u8)
+        return store_file(build, entry.path(), span_empty<u8>())
 
     # Round up to a sector boundary: virtio_blk_read copies whole sectors.
     var alloc_size: u64 = ((size + 511) / 512) * 512
@@ -274,7 +331,7 @@ fn load_file_from_disk(dev: *VirtioBlkDevice, ns: *Namespace, entry: *TarEntry, 
         klog("[initramfs] kalloc failed for size=" as StrView)
         klog_dec(alloc_size)
         klog("\n" as StrView)
-        return Errno.NoSpc as i32
+        return Err(Errno.NoSpc)
 
     # One request for the whole file; the block layer splits it into the
     # device's transfer window. alloc_size rounds the last sector whole.
@@ -287,26 +344,33 @@ fn load_file_from_disk(dev: *VirtioBlkDevice, ns: *Namespace, entry: *TarEntry, 
         klog_dec(result as i64)
         klog("\n" as StrView)
         kfree(file_buf)
-        return Errno.Io as i32
+        return Err(Errno.Io)
 
     # On success the namespace adopts `file_buf` (it is the file's bytes, and
     # must outlive it); on failure nothing holds it, so free it.
-    let write_result: i32 = store_file(ns, entry, file_buf)
-    if write_result != KFS_OK
-        kfree(file_buf)
-    write_result
+    let bytes: Span<u8> = span_from_ptr<u8>(file_buf, size as i64)
+    let stored: Result<(), Errno> = store_file(build, entry.path(), bytes)
+    match stored
+        Ok(_) => pass
+        Err(_) => kfree(file_buf)
+    stored
 
-# Process a directory entry
-# TAR paths are like "./var/log/" - we need to convert to "/var/log"
-fn process_directory(ns: *Namespace, path: *StrView) -> i32
+# Add a directory entry. TAR paths are like "./var/log/", the tree's
+# "/var/log". A failure (a file already at the path) is logged and skipped.
+fn process_directory(build: @&TreeBuild, path: *StrView)
     var abs_path_buf: [256]u8
     let abs_len: i64 = tar_to_absolute_path(path, @abs_path_buf[0], 256)
-
     if abs_len == 0
-        return 0  # Root directory, nothing to create
-
+        return   # the root
     let abs_path: StrView = strview_from_ptr(@abs_path_buf[0], abs_len)
-    kfs_mkdir(ns, abs_path)
+    match build.add_dir(abs_path)
+        Ok(_) => pass
+        Err(e) =>
+            klog("[initramfs] directory not loaded: " as StrView)
+            klog(abs_path)
+            klog(" error=" as StrView)
+            klog_dec(e as i64)
+            klog("\n" as StrView)
 
 # Read `count` sectors, retrying up to READ_ATTEMPTS times so one transient
 # virtio error doesn't fail the boot. Returns 0 or the last error.
@@ -320,29 +384,17 @@ fn read_with_retry(dev: *VirtioBlkDevice, sector: u64, count: u32, buf: *u8) -> 
         attempt = attempt + 1
     result
 
-# Create every missing ancestor directory of the absolute path `path`,
-# outermost first. Stops at the first mkdir that fails for a reason other
-# than the directory already existing.
-fn ensure_parent_dirs(ns: *Namespace, path: StrView)
-    var i: i64 = 1
-    while i < path.len
-        if path.get(i) == 47
-            let r: i32 = kfs_mkdir(ns, path.take(i))
-            if r != KFS_OK and r != Errno.Exist as i32
-                return
-        i = i + 1
-
-# Log how many entries loaded and the result a caller checks.
-fn loaded_result(entries_loaded: i32, from_memory: bool) -> i32
+# Log how many files loaded: Err(NothingLoaded) for none.
+fn loaded_result(entries_loaded: i32, from_memory: bool) -> Result<(), LoadError>
     klog("[initramfs] Loaded " as StrView)
     klog_dec(entries_loaded as i64)
     if from_memory
         klog(" files from boot memory\n" as StrView)
     else
         klog(" files from disk\n" as StrView)
-    if entries_loaded > 0
-        return 0
-    return -6  # No files loaded
+    if entries_loaded == 0
+        return Err(LoadError.NothingLoaded)
+    Ok(())
 
 # Say which malformed block stopped the walk.
 fn report_image_error(err: TarImageError)

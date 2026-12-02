@@ -2,12 +2,26 @@
 
 import ritzlib.strview { StrView, strview_empty }
 import ritzlib.span { Span, span_from_strview, span_from_ptr }
+import ritzlib.string { String, string_new }
 import goliath.blob_id { BlobId, blob_id_eq, blob_id_is_zero }
-import goliath.blob_store { MemoryBlobStore, memory_store_free, memory_store_count, memory_store_refs }
+import goliath.blob_store {
+    MemoryBlobStore, memory_store_free, memory_store_count, memory_store_refs,
+    memory_store_put_borrowed
+}
 import goliath.hosted { memory_store_new }
-import goliath.namespace { Namespace, namespace_new, namespace_root, namespace_exists, namespace_read, namespace_write, namespace_write_borrowed, namespace_mkdir, namespace_delete, namespace_list, namespace_file_size, namespace_fork, namespace_adopt, namespace_drop }
-import goliath.dir_entry { NsEntry, dir_entry_is_file, dir_entry_is_dir }
+import goliath.namespace {
+    Namespace, namespace_new, namespace_root, namespace_exists, namespace_read,
+    namespace_write, namespace_write_borrowed, namespace_mkdir, namespace_delete,
+    namespace_list, namespace_file_size, namespace_fork, namespace_adopt, namespace_drop,
+    namespace_resolve, namespace_dir_entry, namespace_put_dir, namespace_replace_root,
+    namespace_unhold,
+    MAX_DIR_ENTRIES
+}
+import goliath.dir_entry {
+    NsEntry, dir_entry_is_file, dir_entry_is_dir, dir_entry_file, dir_entry_dir
+}
 import goliath.error { ErrorCode }
+import ritzlib.option
 
 # Test: New namespace has non-zero root
 [[test]]
@@ -374,5 +388,58 @@ fn test_adopted_file_edits_leave_the_boot_image_alone() -> i32
     assert not namespace_exists(@ns, "/f")
     assert image[0] == 'a' and image[1] == 'b' and image[2] == 'c' and image[3] == 'd'
 
+    memory_store_free(@store)
+    0
+
+# A directory holds more than 256 entries: a source tree has directories
+# with hundreds of files (the dev-box image ships one with 814), and each
+# must be written, listed and read back.
+[[test]]
+fn test_namespace_directory_holds_hundreds_of_entries() -> i32
+    let n: i32 = 300
+    assert n <= MAX_DIR_ENTRIES
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir(@ns, "/d") == ErrorCode.Ok
+    var path: String = string_new()
+    for i in 0..n
+        path.clear()
+        format_into(@&path, "/d/f{i}")
+        assert put_text(@ns, path.as_view(), "x") == ErrorCode.Ok
+    assert reads(@ns, "/d/f299", "x")
+
+    var dir: BlobId = namespace_resolve(@ns, "/d")
+    let last: NsEntry = match namespace_dir_entry(@ns, @dir, n - 1)
+        Some(e) => e
+        None => return 1
+    assert dir_entry_is_file(@last)
+    assert namespace_dir_entry(@ns, @dir, n).is_none()
+    memory_store_free(@store)
+    0
+
+# A directory stored whole from its entries, made the root: its entries read
+# back, the tree it replaced is freed, and each entry's blob is held by the
+# directory alone.
+[[test]]
+fn test_namespace_put_dir_and_replace_root() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert put_text(@ns, "/old", "gone") == ErrorCode.Ok
+    var bytes: Span<u8> = span_from_strview("data")
+    var file: BlobId = memory_store_put_borrowed(@store, bytes.ptr, bytes.len as u64)
+    var empty: BlobId = namespace_put_dir(@&ns, span_from_ptr<NsEntry>(null, 0))
+    var entries: [2]NsEntry
+    entries[0] = dir_entry_file("f", @file, 4)
+    entries[1] = dir_entry_dir("d", @empty)
+    let root: BlobId = namespace_put_dir(@&ns, @entries)
+    assert not blob_id_is_zero(@root)
+    namespace_unhold(@ns, @file)
+    namespace_unhold(@ns, @empty)
+    assert memory_store_refs(@store, @file) == 1
+    namespace_replace_root(@&ns, root)
+    assert reads(@ns, "/f", "data")
+    assert namespace_exists(@ns, "/d")
+    assert not namespace_exists(@ns, "/old")
+    assert memory_store_count(@store) == 3, "the root, the empty directory and the file"
     memory_store_free(@store)
     0

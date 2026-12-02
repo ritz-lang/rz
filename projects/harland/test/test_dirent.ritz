@@ -16,7 +16,10 @@ import goliath.blob_store { MemoryBlobStore, memory_store_free }
 import goliath.namespace { Namespace, namespace_new, namespace_write, namespace_mkdir, namespace_resolve, namespace_hold, namespace_unhold }
 import goliath.error { ErrorCode }
 import syscall.errno { Errno }
-import fs.dirent { DirentFill, dirent_fill, dirent_reclen, DT_REG, DT_DIR, DIRENT_NAME_OFFSET }
+import fs.dirent {
+    DirentFill, dirent_fill, dirent_reclen, readdir_names, DT_REG, DT_DIR, DIRENT_NAME_OFFSET
+}
+import ritzlib.string { String, string_new }
 
 fn write_text(ns: *Namespace, path: StrView, text: StrView) -> ErrorCode
     let data: Span<u8> = span_from_strview(text)
@@ -130,5 +133,43 @@ fn test_fill_reads_the_held_directory() -> i32
     var sub: BlobId = namespace_resolve(@ns, "/d/sub")
     let empty: DirentFill = dirent_fill(@ns, @sub, 0, out).unwrap()
     assert empty.bytes == 0 and empty.next == 0
+    memory_store_free(@store)
+    0
+
+# The NULs in `out[0..n]`: the names a readdir fill wrote.
+fn names_in(out: Span<u8>, n: i64) -> i64
+    var count: i64 = 0
+    for i in 0..n
+        if out.get(i) == 0
+            count += 1
+    count
+
+# readdir's names: every entry of a directory larger than one heap batch,
+# each NUL-terminated, in order; a short buffer takes only whole names.
+[[test]]
+fn test_readdir_names_lists_every_entry() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir(@ns, "/big") == ErrorCode.Ok
+    var path: String = string_new()
+    for i in 0..100
+        path.clear()
+        format_into(@&path, "/big/f{i}")
+        assert write_text(@ns, path.as_view(), "x") == ErrorCode.Ok
+    var dir: BlobId = namespace_resolve(@ns, "/big")
+
+    var buf: [1024]u8
+    let out: Span<u8> = span_from_ptr<u8>(@buf[0], 1024)
+    let n: i64 = readdir_names(@ns, @dir, out)
+    assert names_in(out, n) == 100
+    assert out.slice(0, 2).as_strview().eq("f0") and out.get(2) == 0
+    assert out.slice(n - 4, n - 1).as_strview().eq("f99") and out.get(n - 1) == 0
+
+    # "f0\0f1\0" is 6 bytes. In 8 bytes "f2" fits and its NUL doesn't: two
+    # names, and nothing written past the buffer.
+    buf[8] = 0xAA
+    let short: Span<u8> = span_from_ptr<u8>(@buf[0], 8)
+    assert readdir_names(@ns, @dir, short) == 6
+    assert buf[8] == 0xAA
     memory_store_free(@store)
     0

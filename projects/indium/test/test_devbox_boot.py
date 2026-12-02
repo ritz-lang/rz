@@ -3,24 +3,25 @@
 
 `make -C projects/indium shell` boots the init_interactive image and, unlike
 the plain shell of #4252, carries what a person at the rzsh prompt needs to
-build on the guest: the Harland toolchain ELFs from initramfs.pkgs,
-their link inputs (`/bin/ritz_start.o`, `/bin/linker_pie.ld`,
-`/share/ritzlib`), the compiler sources at `/src/rz` (#5233), a scratch
-`/home`, and `/src/hello.ritz`. `/tmp` is the kernel's.
+build on the guest: the Harland toolchain ELFs from initramfs.pkgs, the
+link inputs that are build products under `/lib/ritz`, the whole monorepo
+at `/src/rz` with `/share/ritzlib` linked into it (tools/src_layer.py), and
+a scratch `/home`. `/tmp` is the kernel's.
 
 This test pins:
 
-  * the Makefile: `make -n shell-image` packs those paths into the shell
-    initramfs (the one list, DEVBOX_INITRAMFS), stages `/src/rz` through
-    tools/selfhost_src.py, and makes the `/home` directory;
+  * the Makefile: `make -n shell-image` packs those into the shell initramfs
+    (the one list, DEVBOX_INITRAMFS), stages the src layer, and makes the
+    `/home` directory;
   * tools/devbox_smoke.sh is the boot test and names the session it drives;
   * the fixture it compiles is a self-contained Hello, world!
-  * `/src/devbox-pkg` is a real package (ritz.toml + a ritzlib dependency)
-    the guest builds against `/share/ritzlib`, so a missing or stale copy
-    fails the build (AGAST #5258);
-  * (integration) the real boot: the smoke script boots the image, the guest
-    compiles and runs `/src/hello.ritz` with its own ritz1 -> rllvm -> rld,
-    then builds and runs `/src/devbox-pkg`, and the serial transcript shows
+  * the devbox-pkg fixture is a real package (ritz.toml + a ritzlib
+    dependency) the guest builds against `/share/ritzlib`, so a missing or
+    stale copy fails the build (AGAST #5258);
+  * (integration) the real boot: the smoke script boots the image, the
+    guest's `rz list` in `/src/rz` shows every project and src_check passes,
+    the guest compiles and runs the hello fixture with its own ritz1 -> rllvm
+    -> rld, then builds and runs devbox-pkg, and the serial transcript shows
     `ls /bin`, `rz --version`, `rz list`, `/home` and `/tmp` writes,
     `Hello, world!` and `package ok: 2 names, first ritz`.
 
@@ -59,22 +60,18 @@ def _make_n(*args: str) -> str:
 
 @pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
 def test_shell_image_packs_the_dev_box_inputs():
-    """The shell initramfs carries the link inputs, /src/rz, /home and the
-    hello fixture; the toolchain ELFs come from initramfs.pkgs."""
+    """The shell initramfs carries the link inputs, the src layer and /home;
+    the toolchain ELFs come from initramfs.pkgs."""
     out = _make_n("RITZ1_BIN=/nonexistent/ritz1")
     for want in (
-        "ritz_start.harland.x86_64.o:/bin/ritz_start.o",
-        "linker_pie.ld:/bin/linker_pie.ld",
-        "ritzlib:/share/ritzlib",
-        "devbox-src/rz:/src/rz",
+        "ritz_start.harland.x86_64.o:/lib/ritz/ritz_start.o",
+        "isr_stubs.linux.o:/lib/ritz/isr_stubs.linux.o",
         "devbox-home:/home",
-        "fixtures/hello.ritz:/src/hello.ritz",
-        "devbox-pkg:/src/devbox-pkg",
-        "harland-workspace:/test/rz-workspace",
+        "--layer build/src/src.tar",
     ):
         assert want in out, f"shell initramfs is missing {want}:\n{out}"
-    # /src/rz is the #5233 tree, staged by its one owner.
-    assert "selfhost_src.py stage" in out, out
+    # /src/rz and /share/ritzlib are the src layer, staged by its one owner.
+    assert "src_layer.py stage" in out, out
     # /home is a real directory in the image, so it is writable on the guest.
     assert "mkdir -p build/devbox-home" in out, out
 
@@ -89,13 +86,15 @@ def test_smoke_is_the_boot_test_and_drives_the_dev_box_session():
         "rz list",
         "rz build hello",
         "rz run hello",
-        "ritz1_bootstrap /src/hello.ritz",
+        "cd /src/rz",
+        "/test/src_check",
+        "fixtures/hello.ritz",
         "rllvm -c /tmp/hello.ll",
         "rld --pie --no-dynamic-linker",
         "/tmp/hello",
         "mkdir /home/devbox",
         "ls /share/ritzlib",
-        "/src/devbox-pkg/src/main.ritz",
+        "fixtures/devbox-pkg/src/main.ritz",
         "-I /share",
         "/tmp/pkg",
     ):
@@ -160,5 +159,7 @@ def test_devbox_boot_compiles_hello_on_the_guest(tmp_path):
     assert "Projects (3):" in log and "alpha" in log and "beta" in log
     assert "hello" in log, log[-2000:]
     assert "Hello, world!" in log, log[-2000:]
+    # The monorepo arrived whole: src_check hashed every file under /src/rz.
+    assert "[src_check] OK " in log, log[-2000:]
     # The guest built a real package against /share/ritzlib and ran it.
     assert "package ok: 2 names, first ritz" in log, log[-2000:]

@@ -212,8 +212,8 @@ they are re-measured for `rz` when the project is smoke-checked.
 `--version` natively, and `build`, `run` and `clean` through the guest's own
 toolchain (`src/build_harland.ritz`): `ritz1_bootstrap` emits the IR,
 `rllvm` makes the object and `rld` links it against the image's
-`/bin/ritz_start.o` and `/bin/linker_pie.ld`, with ritzlib's sources under
-`/share`. `rz build hello` and `rz run hello` work in the staged fixture
+`/lib/ritz/ritz_start.o` and `/src/rz/projects/indium/user/linker_pie.ld`,
+with ritzlib's sources under `/share` (a view of `/src/rz`'s copy). `rz build hello` and `rz run hello` work in the staged fixture
 workspace. `test` builds the package but cannot run its test files:
 ritzunit's runner needs Linux process APIs, so a package with tests reports
 a setup error rather than a pass. `new` needs a Linux process and says so.

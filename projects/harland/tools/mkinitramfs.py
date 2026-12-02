@@ -7,6 +7,8 @@ Creates a TAR archive containing:
 - /test/* - Test fixtures (AGAST #5092)
 - /etc/* - Configuration files
 - /usr/share/zoneinfo/* - the pinned IANA zone files, and /etc/localtime
+- each --layer: a prebuilt tar segment appended as is (the Indium image's
+  src layer, projects/indium/tools/src_layer.py)
 """
 
 import argparse
@@ -75,11 +77,48 @@ def _add_extra(tar: tarfile.TarFile, specs: list[str], added: set[str],
         added.add(arcname)
 
 
+def _layer_end(layer: Path) -> int:
+    """The byte offset just past `layer`'s last member: where its
+    end-of-archive blocks begin."""
+    try:
+        with tarfile.open(layer, "r:") as tar:
+            members = tar.getmembers()
+    except (OSError, tarfile.TarError) as exc:
+        raise SystemExit(f"mkinitramfs: --layer {layer}: not a tar archive ({exc})")
+    if not members:
+        return 0
+    last = members[-1]
+    return last.offset_data + -(-last.size // tarfile.BLOCKSIZE) * tarfile.BLOCKSIZE
+
+
+def _append_layers(tar_path: Path, body_end: int, layers: list[Path]) -> None:
+    """Rewrite the archive at `tar_path` as its members up to `body_end`, then
+    each layer's members, then one end-of-archive: a single archive the
+    kernel walks to its first zero block."""
+    with open(tar_path, "r+b") as out:
+        out.truncate(body_end)
+        out.seek(body_end)
+        for layer in layers:
+            end = _layer_end(layer)
+            with open(layer, "rb") as src:
+                remaining = end
+                while remaining > 0:
+                    chunk = src.read(min(remaining, 1 << 20))
+                    if not chunk:
+                        raise SystemExit(f"mkinitramfs: --layer {layer}: truncated")
+                    out.write(chunk)
+                    remaining -= len(chunk)
+        size = out.tell() + 2 * tarfile.BLOCKSIZE
+        size += -size % tarfile.RECORDSIZE
+        out.write(bytes(size - out.tell()))
+
+
 def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
                      init: str | None = None, test_dir: Path | None = None,
                      files: list[str] = (), dirs: list[str] = (),
                      zoneinfo: Path | None = None,
-                     localtime: str = "UTC"):
+                     localtime: str = "UTC",
+                     layers: list[Path] = ()):
     """Create an initramfs TAR archive.
 
     Args:
@@ -98,6 +137,9 @@ def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
                   means the harland project's pinned subset. A missing
                   directory adds nothing.
         localtime: The file under `zoneinfo` installed as /etc/localtime.
+        layers: Tar segments appended after everything above, in order. A
+                layer's directories come before its files, and a hard link
+                after the file it names.
     """
     search = (bin_dir,) if test_dir is None else (bin_dir, test_dir)
     init_elf = None
@@ -208,6 +250,13 @@ Goliath filesystem initialized.
                 print("  Adding toolchain files...")
                 _add_extra(tar, list(files), added, directory=False)
                 _add_extra(tar, list(dirs), added, directory=True)
+            body_end = tar.offset
+
+        if layers:
+            print("  Appending layers...")
+            for layer in layers:
+                print(f"    {layer}")
+            _append_layers(tar_path, body_end, list(layers))
 
         # Check output type
         if output.suffix == ".qcow2":
@@ -263,6 +312,10 @@ def main():
     parser.add_argument("--dir", action="append", default=[], metavar="SRC:DEST",
                         help="add a host directory tree at image path DEST "
                              "(repeatable)")
+    parser.add_argument("--layer", action="append", default=[], type=Path,
+                        metavar="TAR",
+                        help="append a prebuilt tar segment's entries "
+                             "(repeatable, in order)")
     parser.add_argument("--zoneinfo-dir", type=Path, metavar="SRC",
                         help="host tree installed at /usr/share/zoneinfo "
                              "(default: harland/zoneinfo)")
@@ -275,7 +328,8 @@ def main():
     create_initramfs(args.bin_dir, args.output, init=args.init,
                      test_dir=args.test_dir,
                      files=args.file, dirs=args.dir,
-                     zoneinfo=args.zoneinfo_dir, localtime=args.localtime)
+                     zoneinfo=args.zoneinfo_dir, localtime=args.localtime,
+                     layers=args.layer)
     return 0
 
 

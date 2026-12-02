@@ -1,0 +1,263 @@
+# Tests for TreeBuild: a tree collected in memory and stored bottom-up
+#
+# A build starts from the namespace's tree, takes directories and borrowed
+# files by path, and on commit stores each directory blob once and makes the
+# result the live tree. What it leaves must be what writing the same entries
+# one at a time leaves: the same names, bytes and blob count.
+
+import ritzlib.strview { StrView }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.string { String, string_new }
+import ritzlib.result
+import ritzlib.option
+import ritzlib.memory { Allocator }
+import goliath.alloc { allocator_alloc, allocator_free }
+import goliath.blob_id { BlobId, blob_id_eq }
+import goliath.blob_store {
+    MemoryBlobStore, memory_store_free, memory_store_count, memory_store_new_in
+}
+import goliath.hosted { memory_store_new, hosted_allocator }
+import goliath.namespace {
+    Namespace, namespace_new, namespace_exists, namespace_read, namespace_mkdir,
+    namespace_write, namespace_write_borrowed, namespace_write_mode, namespace_delete,
+    namespace_list, namespace_stat, namespace_root, NsStat
+}
+import goliath.dir_entry { NsEntry }
+import goliath.error { ErrorCode }
+import goliath.tree_build { TreeBuild, tree_build_new }
+
+fn reads(ns: @Namespace, path: StrView, want: StrView) -> bool
+    let got: Span<u8> = namespace_read(ns, path)
+    got.ptr != null and got.as_strview().eq(want)
+
+fn entries_in(ns: @Namespace, path: StrView) -> i32
+    var none: [1]NsEntry
+    namespace_list(ns, path, @none[0], 0)
+
+fn is_dir(ns: @Namespace, path: StrView) -> bool
+    match namespace_stat(ns, path)
+        Ok(st) => st.is_dir
+        Err(_) => false
+
+[[test]]
+fn test_commit_stores_files_and_their_parents() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    var build: TreeBuild = tree_build_new(@&ns)
+    assert build.add_dir("/etc").is_ok()
+    assert build.add_file("/etc/motd", span_from_strview("hello")).is_ok()
+    # No directory entry for /src or /src/rz: they are made on the way.
+    assert build.add_file("/src/rz/rz.toml", span_from_strview("[workspace]")).is_ok()
+    assert not namespace_exists(@ns, "/etc"), "nothing changes before commit"
+    assert build.commit().is_ok()
+    assert reads(@ns, "/etc/motd", "hello")
+    assert reads(@ns, "/src/rz/rz.toml", "[workspace]")
+    assert is_dir(@ns, "/src/rz")
+    assert entries_in(@ns, "/") == 2
+    memory_store_free(@store)
+    0
+
+# What the namespace held before the build stays, and a directory the build
+# writes into keeps its earlier entries.
+[[test]]
+fn test_commit_keeps_the_tree_it_started_from() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir(@ns, "/tmp") == ErrorCode.Ok
+    assert namespace_mkdir(@ns, "/etc") == ErrorCode.Ok
+    let old: Span<u8> = span_from_strview("old")
+    assert namespace_write(@ns, "/etc/a", @old) == ErrorCode.Ok
+    var build: TreeBuild = tree_build_new(@&ns)
+    assert build.add_file("/etc/b", span_from_strview("new")).is_ok()
+    assert build.add_dir("/tmp").is_ok()
+    assert build.commit().is_ok()
+    assert is_dir(@ns, "/tmp")
+    assert reads(@ns, "/etc/a", "old")
+    assert reads(@ns, "/etc/b", "new")
+    assert entries_in(@ns, "/etc") == 2
+    assert entries_in(@ns, "/") == 2
+    memory_store_free(@store)
+    0
+
+# A later entry at the same path replaces the earlier one, as a later write
+# would.
+[[test]]
+fn test_a_later_file_replaces_an_earlier_one() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    var build: TreeBuild = tree_build_new(@&ns)
+    assert build.add_file("/f", span_from_strview("one")).is_ok()
+    assert build.add_file("/f", span_from_strview("two")).is_ok()
+    assert build.commit().is_ok()
+    assert reads(@ns, "/f", "two")
+    assert entries_in(@ns, "/") == 1
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_a_file_and_a_directory_do_not_trade_places() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    var build: TreeBuild = tree_build_new(@&ns)
+    assert build.add_dir("/d").is_ok()
+    assert build.add_file("/f", span_from_strview("x")).is_ok()
+    match build.add_file("/d", span_from_strview("x"))
+        Ok(_) => return 1
+        Err(e) =>
+            assert e == ErrorCode.NotAFile
+    match build.add_file("/f/g", span_from_strview("x"))
+        Ok(_) => return 2
+        Err(e) =>
+            assert e == ErrorCode.NotADirectory
+    match build.add_dir("/f")
+        Ok(_) => return 3
+        Err(e) =>
+            assert e == ErrorCode.AlreadyExists
+    match build.add_file("relative", span_from_strview("x"))
+        Ok(_) => return 4
+        Err(e) =>
+            assert e == ErrorCode.InvalidPath
+    memory_store_free(@store)
+    0
+
+# A hard link names the bytes of a file already in the build, or in the tree
+# it started from.
+[[test]]
+fn test_file_bytes_finds_built_and_kept_files() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    let kept: Span<u8> = span_from_strview("kept")
+    assert namespace_write(@ns, "/k", @kept) == ErrorCode.Ok
+    var build: TreeBuild = tree_build_new(@&ns)
+    assert build.add_file("/a/b", span_from_strview("built")).is_ok()
+    match build.file_bytes("/a/b")
+        Some(b) =>
+            assert b.as_strview().eq("built")
+        None =>
+            assert false, "a built file has its bytes"
+    match build.file_bytes("/k")
+        Some(k) =>
+            assert k.as_strview().eq("kept")
+        None =>
+            assert false, "a kept file has its bytes"
+    assert build.file_bytes("/a").is_none(), "a directory has no bytes"
+    assert build.file_bytes("/missing").is_none()
+    memory_store_free(@store)
+    0
+
+# The same entries built, or written one at a time, leave the same tree and
+# the same blobs: nothing leaked, nothing freed that the tree still names.
+[[test]]
+fn test_commit_matches_writing_one_entry_at_a_time() -> i32
+    var built_store: MemoryBlobStore = memory_store_new()
+    var built: Namespace = namespace_new(@built_store)
+    var written_store: MemoryBlobStore = memory_store_new()
+    var written: Namespace = namespace_new(@written_store)
+    assert namespace_mkdir(@built, "/tmp") == ErrorCode.Ok
+    assert namespace_mkdir(@written, "/tmp") == ErrorCode.Ok
+
+    let data: Span<u8> = span_from_strview("x")
+    var build: TreeBuild = tree_build_new(@&built)
+    assert namespace_mkdir(@written, "/src") == ErrorCode.Ok
+    var path: String = string_new()
+    for d in 0..3
+        path.clear()
+        format_into(@&path, "/src/p{d}")
+        assert build.add_dir(path.as_view()).is_ok()
+        assert namespace_mkdir(@written, path.as_view()) == ErrorCode.Ok
+        for f in 0..300
+            path.clear()
+            format_into(@&path, "/src/p{d}/f{f}")
+            assert build.add_file(path.as_view(), data).is_ok()
+            assert namespace_write_borrowed(@written, path.as_view(), @data) == ErrorCode.Ok
+    assert build.commit().is_ok()
+
+    assert entries_in(@built, "/src/p2") == 300
+    assert reads(@built, "/src/p2/f299", "x")
+    assert is_dir(@built, "/tmp")
+    assert memory_store_count(@built_store) == memory_store_count(@written_store)
+    # A reference the build kept would hold a deleted file's blob in the store.
+    for f in 0..300
+        path.clear()
+        format_into(@&path, "/src/p1/f{f}")
+        assert namespace_delete(@built, path.as_view()) == ErrorCode.Ok
+        assert namespace_delete(@written, path.as_view()) == ErrorCode.Ok
+    assert memory_store_count(@built_store) == memory_store_count(@written_store)
+    memory_store_free(@built_store)
+    memory_store_free(@written_store)
+    0
+
+# A file the build replaces keeps its permission bits, as a write over it does.
+[[test]]
+fn test_a_replaced_file_keeps_its_mode() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    let old: Span<u8> = span_from_strview("old")
+    assert namespace_write_mode(@ns, "/run", @old, 493, 0) == ErrorCode.Ok
+    var build: TreeBuild = tree_build_new(@&ns)
+    assert build.add_file("/run", span_from_strview("new")).is_ok()
+    assert build.commit().is_ok()
+    assert reads(@ns, "/run", "new")
+    match namespace_stat(@ns, "/run")
+        Ok(st) =>
+            assert st.mode == 493
+        Err(_) =>
+            assert false, "the file is there"
+    memory_store_free(@store)
+    0
+
+var g_outstanding: i64 = 0
+var g_budget: i64 = 0
+var g_counted: Allocator
+
+fn counting_alloc(ctx: *u8, len: i64) -> *u8
+    if g_outstanding + len > g_budget
+        return null
+    g_outstanding = g_outstanding + len
+    allocator_alloc(@g_counted, len)
+
+fn counting_free(ctx: *u8, p: *u8, len: i64) -> i32
+    g_outstanding = g_outstanding - len
+    allocator_free(@g_counted, p, len)
+    0
+
+# A store whose allocator fails once g_budget bytes are out.
+fn budgeted_store() -> MemoryBlobStore
+    g_counted = hosted_allocator()
+    g_outstanding = 0
+    g_budget = 1 << 30
+    memory_store_new_in(Allocator { ctx: null, alloc: counting_alloc, free: counting_free })
+
+# Out of memory part way through a commit, whichever allocation fails: the
+# namespace keeps the tree it had and the store the blobs it had. A commit
+# that succeeds stores every entry.
+[[test]]
+fn test_commit_is_all_or_nothing_out_of_memory() -> i32
+    var failed: i32 = 0
+    for headroom in 0..64
+        var store: MemoryBlobStore = budgeted_store()
+        var ns: Namespace = namespace_new(@store)
+        assert namespace_mkdir(@ns, "/keep") == ErrorCode.Ok
+        var build: TreeBuild = tree_build_new(@&ns)
+        assert build.add_file("/a/x", span_from_strview("x")).is_ok()
+        assert build.add_file("/a/b/y", span_from_strview("y")).is_ok()
+        assert build.add_file("/c/z", span_from_strview("z")).is_ok()
+        let before: BlobId = namespace_root(@ns)
+        let blobs: i32 = memory_store_count(@store)
+        g_budget = g_outstanding + headroom * 256
+        match build.commit()
+            Ok(_) =>
+                assert reads(@ns, "/a/x", "x") and reads(@ns, "/a/b/y", "y")
+                assert reads(@ns, "/c/z", "z")
+                assert is_dir(@ns, "/keep")
+            Err(e) =>
+                failed += 1
+                assert e == ErrorCode.OutOfSpace
+                let after: BlobId = namespace_root(@ns)
+                assert blob_id_eq(@before, @after)
+                assert memory_store_count(@store) == blobs
+        g_budget = 1 << 30
+        memory_store_free(@store)
+    assert failed > 0, "some budget is too small to commit"
+    assert failed < 64, "some budget is enough"
+    0

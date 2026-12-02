@@ -1,23 +1,25 @@
 #!/usr/bin/env bash
 # Boot the dev-box shell image and prove, from the serial log, that it is a
 # working /bin (AGAST #5384): /bin holds the toolchain and rzsh/rz, `rz`
-# answers, and the guest compiles and runs /src/hello.ritz with its own
-# ritz1 -> rllvm -> rld. It is the `make shell` image (Makefile: SHELL_TAR
-# carries DEVBOX_INITRAMFS), so the checks run against exactly what a person
-# boots.
+# answers, the monorepo at /src/rz is whole, and the guest compiles and runs
+# programs from it with its own ritz1 -> rllvm -> rld. It is the `make shell`
+# image (Makefile: SHELL_TAR carries DEVBOX_INITRAMFS), so the checks run
+# against exactly what a person boots.
 #
 # tools/shell_session.py drives RZSH over COM1; this script's session types
 #   ls /bin                       -> ls, ritz1_bootstrap, rllvm, razm, rld, rz, rzsh
 #   rz --version                  -> rz 0.1.0
-#   cd /test/rz-workspace; rz list -> Projects (3): alpha, beta, hello
+#   cd /src/rz; rz list           -> Projects (N): every project the host lists
+#   /test/src_check               -> every file matches MANIFEST.sha256
+#   cd $FIXTURES/harland-workspace; rz list -> Projects (3): alpha, beta, hello
 #   rz build hello; rz run hello -> the guest builds and runs the fixture
 #   mkdir /home/devbox; ls /home  -> /home is writable and persists for the session
-#   ritz1_bootstrap /src/hello.ritz ... ; echo $? -> 0
+#   ritz1_bootstrap $INDIUM/test/fixtures/hello.ritz ... ; echo $? -> 0
 #   rllvm -c /tmp/hello.ll ... ; echo $?          -> 0
-#   rld ... /bin/ritz_start.o /tmp/hello.o ; echo $? -> 0
+#   rld ... /lib/ritz/ritz_start.o /tmp/hello.o ; echo $? -> 0
 #   /tmp/hello                    -> Hello, world!
-#   ls /share/ritzlib             -> ships ritzlib's sources
-#   ritz1_bootstrap /src/devbox-pkg/src/main.ritz ... -I /share ; echo $? -> 0
+#   ls /share/ritzlib             -> ritzlib's sources, linked into /src/rz
+#   ritz1_bootstrap $INDIUM/test/fixtures/devbox-pkg/src/main.ritz ... -I /share
 #   rllvm, rld and the run of /tmp/pkg
 #                                 -> package ok: 2 names, first ritz
 # then `exit`, which returns to init_interactive and powers the machine off.
@@ -113,11 +115,22 @@ LOG="$WORK/devbox.log"
 ARGV_FILE="$WORK/qemu.argv"
 printf '%s\n' "${QEMU_ARGV[@]}" > "$ARGV_FILE"
 
+# What the guest's `rz list` must count in /src/rz: what the host's rz0
+# counts for this checkout (src_layer.py refuses a layer whose staged tree
+# lists anything else).
+REPO_ROOT="$(dirname "$PROJECTS_DIR")"
+SRC_TAR="$INDIUM_DIR/build/src/src.tar"
+PROJECTS="$(RZ_ROOT="$REPO_ROOT" python3 "$REPO_ROOT/rz0" list \
+    | sed -n 's/^Projects (\([0-9]*\)):.*/\1/p')"
+[ -n "$PROJECTS" ] || { echo "FAIL: rz0 list on $REPO_ROOT printed no project count"; exit 1; }
+
 echo "--- boot: dev-box shell (timeout ${TIMEOUT}s per prompt)"
-SHELL_TYPE_DELAY="${SHELL_TYPE_DELAY:-0.01}" python3 - "$LOG" "$TIMEOUT" "$ARGV_FILE" "$HARLAND_TOOLS" <<'PY'
+SHELL_TYPE_DELAY="${SHELL_TYPE_DELAY:-0.01}" python3 - "$LOG" "$TIMEOUT" "$ARGV_FILE" "$HARLAND_TOOLS" "$PROJECTS" <<'PY'
+import re
 import sys
 
 log, timeout, argv_file, tools_dir = sys.argv[1], float(sys.argv[2]), sys.argv[3], sys.argv[4]
+projects = int(sys.argv[5])
 sys.path.insert(0, tools_dir)
 import shell_session as ss
 
@@ -129,12 +142,16 @@ BIN_TOOLS = ("ls", "ritz1_bootstrap", "rllvm", "razm", "rld", "rz", "rzsh")
 FIXTURES = ("args_test", "fault_child", "cat_motd", "spin", "sys_test", "hello_tier1")
 
 
+# ls colours its names (SGR escapes) and marks a directory with a trailing /
+ANSI_SGR = re.compile(r"\x1b\[[0-9;]*m")
+
+
 def nonempty(lines):
-    return [line for line in lines if line]
+    return [plain for plain in (ANSI_SGR.sub("", line) for line in lines) if plain]
 
 
 def words(lines):
-    return " ".join(nonempty(lines)).split()
+    return [w.rstrip("/") for w in " ".join(nonempty(lines)).split()]
 
 
 def ls_bin(ls):
@@ -154,12 +171,26 @@ def contains(want):
     return lambda ls: any(want in line for line in nonempty(ls))
 
 
+INDIUM = "/src/rz/projects/indium"
+LINK = ("rld --pie --no-dynamic-linker -T /src/rz/projects/indium/user/linker_pie.ld "
+        "-o /tmp/{0} /lib/ritz/ritz_start.o /tmp/{0}.o")
+RZ_FIXTURE = "/src/rz/projects/rz/testdata/fixtures/harland-workspace"
+
 DEVBOX_SESSION = [
     ("ls /bin", "lists the toolchain, rzsh and rz and no Tier-1 fixture", ls_bin),
     ("cat /sys/mem/free_bytes", "the guest reports its free RAM",
      lambda ls: any(line.strip().isdigit() for line in nonempty(ls))),
     ("rz --version", "the Harland rz prints its version", only("rz 0.1.0")),
-    ("cd /test/rz-workspace", "enters the staged rz fixture workspace", no_error("cd:")),
+    ("cat /src/rz/SOURCE_COMMIT", "the image names the commit its sources came from",
+     lambda ls: any(line.startswith("commit ") for line in ls)),
+    ("cd /src/rz", "enters the monorepo", no_error("cd:")),
+    ("rz list", "the Harland rz lists every project of the monorepo",
+     contains(f"Projects ({projects}):")),
+    ("/test/src_check", "every file under /src/rz matches its MANIFEST.sha256",
+     contains("[src_check] OK ")),
+    ("echo $?", "src_check exits 0", only("0")),
+    (f"cd {RZ_FIXTURE}", "enters the rz fixture workspace inside /src/rz",
+     no_error("cd:")),
     ("rz list", "the Harland rz lists the fixture's three projects",
      lambda ls: "Projects (3):" in ls
      and any(line.startswith("alpha") for line in ls)
@@ -177,15 +208,15 @@ DEVBOX_SESSION = [
     ("mkdir /tmp/devbox", "/tmp is writable", no_error("mkdir:")),
     ("ls /home", "the directory survives to the next command",
      lambda ls: "devbox" in words(ls)),
-    ("ritz1_bootstrap /src/hello.ritz -o /tmp/hello.ll --target x86_64-unknown-none "
-     "--target-os harland -I /share", "the shipped compiler compiles hello.ritz",
+    (f"ritz1_bootstrap {INDIUM}/test/fixtures/hello.ritz -o /tmp/hello.ll "
+     "--target x86_64-unknown-none --target-os harland -I /share",
+     "the shipped compiler compiles hello.ritz",
      lambda ls: not any("error:" in line for line in ls)),
     ("echo $?", "the compile exits 0", only("0")),
     ("rllvm -c /tmp/hello.ll -o /tmp/hello.o", "rllvm turns the .ll into an object",
      lambda ls: not any("error" in line.lower() for line in ls)),
     ("echo $?", "rllvm exits 0", only("0")),
-    ("rld --pie --no-dynamic-linker -T /bin/linker_pie.ld -o /tmp/hello "
-     "/bin/ritz_start.o /tmp/hello.o", "rld links it against the image's shim",
+    (LINK.format("hello"), "rld links it against the image's shim",
      lambda ls: not any("error" in line.lower() for line in ls)),
     ("echo $?", "rld exits 0", only("0")),
     ("/tmp/hello", "the linked program runs and prints", contains("Hello, world!")),
@@ -194,7 +225,7 @@ DEVBOX_SESSION = [
     # ritzlib fails the compile, and the run pins what it built.
     ("ls /share/ritzlib", "the image ships ritzlib's sources",
      lambda ls: "gvec.ritz" in words(ls) and "strview.ritz" in words(ls)),
-    ("ritz1_bootstrap /src/devbox-pkg/src/main.ritz -o /tmp/pkg.ll "
+    (f"ritz1_bootstrap {INDIUM}/test/fixtures/devbox-pkg/src/main.ritz -o /tmp/pkg.ll "
      "--target x86_64-unknown-none --target-os harland -I /share",
      "the guest compiles a package against /share/ritzlib",
      lambda ls: not any("error:" in line for line in ls)),
@@ -203,8 +234,7 @@ DEVBOX_SESSION = [
      "rllvm turns the package .ll into an object",
      lambda ls: not any("error" in line.lower() for line in ls)),
     ("echo $?", "rllvm exits 0", only("0")),
-    ("rld --pie --no-dynamic-linker -T /bin/linker_pie.ld -o /tmp/pkg "
-     "/bin/ritz_start.o /tmp/pkg.o", "rld links the package against the shim",
+    (LINK.format("pkg"), "rld links the package against the shim",
      lambda ls: not any("error" in line.lower() for line in ls)),
     ("echo $?", "rld exits 0", only("0")),
     ("/tmp/pkg", "the package runs and reports its collection",
@@ -229,8 +259,8 @@ fi
 if [ -f "$SHELL_TAR" ]; then
     echo "dev-box: initramfs $(stat -c %s "$SHELL_TAR") bytes"
 fi
-if [ -d "$INDIUM_DIR/build/devbox-src/rz" ]; then
-    echo "dev-box: /src/rz $(find "$INDIUM_DIR/build/devbox-src/rz" -type f | wc -l) files, $(du -sb "$INDIUM_DIR/build/devbox-src/rz" | cut -f1) bytes"
+if [ -f "$SRC_TAR" ]; then
+    echo "dev-box: /src/rz $(tar tvf "$SRC_TAR" ./src/rz | awk '$1 ~ /^-/ {n++; b += $3} END {print n " files, " b " bytes"}'); src layer $(stat -c %s "$SRC_TAR") bytes"
 fi
 # The guest's own headroom report, the #5233 measurement: free RAM after
 # boot, which is also /tmp's capacity (it is the RAM runtime tree).

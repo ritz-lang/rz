@@ -22,39 +22,30 @@ PRISM_TAR = $(BUILD_DIR)/prism-initramfs.tar
 
 # The dev-box shell image (AGAST #5384): `make shell` carries what a person
 # at the rzsh prompt needs to build and run a program on the guest. The
-# toolchain ELFs come from initramfs.pkgs; these extras are what a Harland
-# link reads at fixed paths, plus the compiler sources (#5233) and a scratch
-# /home. /tmp is the kernel's (fs/route.ritz) and already in every image.
+# toolchain ELFs come from initramfs.pkgs. The src layer is the whole
+# monorepo at /src/rz, with /share/ritzlib as hard links into it
+# (tools/src_layer.py, docs/DISTRIBUTION.md section 6): the linker script,
+# the kernel .s and every fixture the guest builds are read from there.
+# /lib/ritz holds the link inputs that are build products, and /home is a
+# scratch directory. /tmp is the kernel's (fs/route.ritz), in every image.
 REPO_ROOT = $(abspath $(HARLAND_DIR)/../..)
-DEVBOX_SRC = $(BUILD_DIR)/devbox-src
+SRC_LAYER_DIR = $(BUILD_DIR)/src
+SRC_LAYER_TAR = $(SRC_LAYER_DIR)/src.tar
 DEVBOX_HOME = $(BUILD_DIR)/devbox-home
 RUNTIME_SHIM = $(HARLAND_DIR)/../ritz/runtime/ritz_start.harland.x86_64.o
-LINKER_PIE = user/linker_pie.ld
-RITZLIB_SRC = $(HARLAND_DIR)/../ritz/ritzlib
-RZ_FIXTURE = $(REPO_ROOT)/projects/rz/testdata/fixtures/harland-workspace
-DEVBOX_HELLO = $(REPO_ROOT)/projects/indium/test/fixtures/hello.ritz
-# A real package (ritz.toml + a ritzlib dependency) the guest builds against
-# /share/ritzlib with its own toolchain (AGAST #5258).
-DEVBOX_PKG = $(REPO_ROOT)/projects/indium/test/fixtures/devbox-pkg
 # toolchain_check compares the guest razm's object with the host razm's
-# (#4788), so the dev-box image must carry both the kernel .s and that
-# reference object; the toolchain boot test stages them itself.
+# (#4788), so the dev-box image must carry that reference object beside the
+# kernel .s the src layer ships; the toolchain boot test stages them itself.
 HOST_RAZM = $(REPO_ROOT)/projects/razm/build/debug/razm
 KERNEL_S = $(REPO_ROOT)/projects/razm/tests/corpus/kernel/isr_stubs.s
 DEVBOX_ISR_O = $(BUILD_DIR)/isr_stubs.linux.o
 # mkinitramfs.py's dev-box extras. One list, so `make shell` and
 # tools/devbox_smoke.sh's build of it cannot drift.
 DEVBOX_INITRAMFS = \
-	--file $(RUNTIME_SHIM):/bin/ritz_start.o \
-	--file $(LINKER_PIE):/bin/linker_pie.ld \
-	--file $(KERNEL_S):/bin/isr_stubs.s \
-	--file $(DEVBOX_ISR_O):/bin/isr_stubs.linux.o \
-	--dir $(RITZLIB_SRC):/share/ritzlib \
-	--dir $(DEVBOX_SRC)/rz:/src/rz \
+	--file $(RUNTIME_SHIM):/lib/ritz/ritz_start.o \
+	--file $(DEVBOX_ISR_O):/lib/ritz/isr_stubs.linux.o \
 	--dir $(DEVBOX_HOME):/home \
-	--file $(DEVBOX_HELLO):/src/hello.ritz \
-	--dir $(DEVBOX_PKG):/src/devbox-pkg \
-	--dir $(RZ_FIXTURE):/test/rz-workspace
+	--layer $(SRC_LAYER_TAR)
 
 # The compiler, picked once for everything this Makefile builds (AGAST
 # #5039): ritz1_bootstrap when it is built, else ritz0. `make shell-image
@@ -343,12 +334,13 @@ $(DEVBOX_ISR_O): $(KERNEL_S) $(HOST_RAZM)
 
 # Build a UEFI disk with init_interactive as /bin/init. The loader reads
 # the initramfs from the boot disk and passes it to Harland in BootInfo.
-# The dev-box extras (DEVBOX_INITRAMFS) put the toolchain's link inputs, the
-# compiler sources and the hello fixture on the image, so the prompt can
-# compile and run a program (AGAST #5384).
-$(SHELL_TAR): initramfs-bin $(RUNTIME_SHIM) $(DEVBOX_HELLO) $(DEVBOX_PKG) $(DEVBOX_ISR_O)
-	@$(PHASE) "=== Staging the compiler sources for /src/rz ==="
-	python3 $(HARLAND_DIR)/tools/selfhost_src.py stage --root $(REPO_ROOT) --out $(DEVBOX_SRC)
+# The dev-box extras (DEVBOX_INITRAMFS) put the toolchain's link inputs and
+# the monorepo on the image, so the prompt can compile and run a program
+# (AGAST #5384). The src layer is keyed on its content: an unchanged tree
+# reuses build/src/src.tar.
+$(SHELL_TAR): initramfs-bin $(RUNTIME_SHIM) $(DEVBOX_ISR_O)
+	@$(PHASE) "=== Staging the monorepo for /src/rz ==="
+	python3 tools/src_layer.py stage --root $(REPO_ROOT) --out $(SRC_LAYER_DIR)
 	@mkdir -p $(DEVBOX_HOME)
 	python3 $(HARLAND_DIR)/tools/mkinitramfs.py --bin-dir $(INITRAMFS_BIN) \
 		--test-dir $(INITRAMFS_TEST) \
@@ -392,7 +384,8 @@ shell: shell-image
 
 # Boot the same image under a scripted session and check, from its serial
 # log, that /bin holds the tools, `rz` runs, and the guest compiles and runs
-# /src/hello.ritz with its own ritz1 -> rllvm -> rld (AGAST #5384).
+# the hello fixture under /src/rz with its own ritz1 -> rllvm -> rld (AGAST
+# #5384).
 devbox-smoke: shell-image
 	SKIP_BUILD=1 SHELL_DISK=$(abspath $(SHELL_DISK)) \
 		SHELL_STORAGE=$(abspath $(SHELL_STORAGE)) \

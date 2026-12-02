@@ -32,7 +32,9 @@ and exec call goliath's `namespace_*` through it.
    (`block_store_save`). The log says
    `[OK] Persistent storage (goliath image: boot N, M blobs)`.
 4. The initramfs loads on top, so the saved image holds what was written,
-   not the boot binaries.
+   not the boot binaries. The loader collects the whole archive in one
+   goliath `TreeBuild` and commits it once, so each directory is stored
+   once rather than once per file below it.
 
 `tools/test_tier1_boot.sh` boots the GRUB image twice on one blank qcow2
 storage disk and requires `boot 1`, then `boot 2`.

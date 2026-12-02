@@ -4,10 +4,12 @@
 Usage:
   mkuefi.py <image> <bootloader> <kernel> <startup_nsh> [<initramfs_tar>]
 
-The image is a 64 MiB FAT32 filesystem holding /EFI/BOOT/BOOTX64.EFI,
+The image is a FAT32 filesystem holding /EFI/BOOT/BOOTX64.EFI,
 /harland/kernel.elf and /startup.nsh, plus /harland/initramfs.tar when given:
 BOOTX64.EFI reads it and hands it to the kernel in BootInfo (AGAST #4253), so
-the disk boots without a virtio-blk initramfs disk. It is zero-filled with a sparse
+the disk boots without a virtio-blk initramfs disk. Its size follows its
+payload (volume_size_mib): 64 MiB, or more when the files need it. It is
+zero-filled with a sparse
 truncate, not `dd if=/dev/zero`, which hung the build (AGAST #2748).
 
 The image is built under a temporary name and renamed into place only when
@@ -58,6 +60,20 @@ def create_zero_image(image: Path, size_mib: int, trace: bool) -> None:
         fp.truncate(size_mib * 1024 * 1024)
     elapsed = int(time.time() - start)
     log(f"done: zero image ({elapsed}s)")
+
+
+# The smallest volume, and what a payload gets beyond its own bytes: FAT32's
+# two tables, its reserved sectors and per-file cluster slack.
+MIN_VOLUME_MIB = 64
+FAT_OVERHEAD_PERCENT = 10
+SLACK_MIB = 8
+MIB = 1024 * 1024
+
+
+def volume_size_mib(payload_bytes: int) -> int:
+    """The boot volume's size in MiB for files totalling `payload_bytes`."""
+    need = payload_bytes * (100 + FAT_OVERHEAD_PERCENT) // 100 + SLACK_MIB * MIB
+    return max(MIN_VOLUME_MIB, -(-need // MIB))
 
 
 def find_mkfs_vfat() -> str:
@@ -114,7 +130,10 @@ def build(
     mtools_env = os.environ.copy()
     mtools_env["MTOOLS_SKIP_CHECK"] = "1"
 
-    create_zero_image(image, 64, trace)
+    files = [bootloader, kernel, startup_nsh] + ([initramfs] if initramfs else [])
+    size_mib = volume_size_mib(sum(f.stat().st_size for f in files))
+    log(f"volume: {size_mib} MiB")
+    create_zero_image(image, size_mib, trace)
     run_step("mkfs vfat", [find_mkfs_vfat(), "-F", "32", "-I", str(image)], timeout_s, trace)
 
     run_step("mkdir EFI", ["mmd", "-i", str(image), "::/EFI"], timeout_s, trace, env=mtools_env)

@@ -6,7 +6,7 @@
 # indium/initramfs.pkgs, with init_interactive installed as /bin/init
 # (mkinitramfs.py --init), on a virtio-blk disk; harland's own BOOTX64.EFI
 # under OVMF. It also carries what a guest build reads at fixed paths
-# (AGAST #5094, #5110): /bin/ritz_start.o, /bin/linker_pie.ld and
+# (AGAST #5094, #5110): /lib/ritz/ritz_start.o, linker_pie.ld under /src/rz and
 # /share/ritzlib, so the session's `rz build hello` runs the guest's own
 # toolchain. tools/shell_session.py connects COM1 to a unix socket and plays:
 #
@@ -103,8 +103,8 @@ WORK="$(mktemp -d)"
 trap '[ -n "${KEEP_WORK:-}" ] && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/bin" "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" --init "$SHELL_INIT" \
-    --file "$SHIM:/bin/ritz_start.o" \
-    --file "$LINK_SCRIPT:/bin/linker_pie.ld" \
+    --file "$SHIM:/lib/ritz/ritz_start.o" \
+    --file "$LINK_SCRIPT:/src/rz/projects/indium/user/linker_pie.ld" \
     --dir "$RITZLIB:/share/ritzlib" \
     --dir "$ROOT_DIR/projects/rz/testdata/fixtures/harland-workspace:test/rz-workspace" \
     --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
