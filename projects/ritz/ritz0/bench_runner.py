@@ -12,6 +12,11 @@ the results as JSON under the package's `bench/`, and `--compare <name>
 --threshold 10%` fails the command when a bench's median got slower by more
 than the threshold. `./rz test` runs every bench once with `--smoke`, so a
 bench that no longer builds or traps fails the package without being timed.
+
+The bench file, its dependencies and ritzunit's driver are built by one
+compiler, `--compiler` (default ritz1, as `rz test`). ritz0's `--bench-table`
+and ritz1's emit the same table; a package that only ritz1 can compile
+(buddhafinger) therefore benchmarks under the compiler it already needs.
 """
 
 import json
@@ -31,6 +36,10 @@ BENCH_MAIN = test_runner.RITZUNIT_ROOT / "src" / "bench_main.ritz"
 
 SAVE_VERSION = 1
 DEFAULT_THRESHOLD = "10%"
+# The compiler that builds a bench binary. ritz1 is the workspace default
+# (`rz test`), and the only one that compiles every package; ritz0 remains
+# selectable for a package it alone can build.
+DEFAULT_COMPILER = "ritz1"
 
 
 # ---------------------------------------------------------------------------
@@ -63,8 +72,13 @@ def _bench_sources() -> List[str]:
 
 
 def _compile_bench(source_path: str, harness_path: str, harness_ll: str,
-                   project_root: Optional[Path], dependencies) -> Optional[str]:
+                   project_root: Optional[Path], dependencies,
+                   compiler: str = DEFAULT_COMPILER) -> Optional[str]:
     """Compile the file in bench mode (`--bench-table`); an error or None."""
+    if compiler != "ritz0":
+        return test_runner._ritz1_compile(compiler, harness_path, harness_ll,
+                                          project_root, dependencies,
+                                          "--bench-table")
     cmd = [sys.executable, str(RITZ0_PY), harness_path, "-o", harness_ll,
            "--bench-table"]
     if dependencies:
@@ -83,8 +97,14 @@ def _compile_bench(source_path: str, harness_path: str, harness_ll: str,
     return None
 
 
-def build_bench_binary(source_path: str, tmpdir: str) -> Tuple[Optional[str], Optional[str]]:
-    """Compile and link one file's bench binary in `tmpdir`: (exe, error)."""
+def build_bench_binary(source_path: str, tmpdir: str,
+                       compiler: str = DEFAULT_COMPILER
+                       ) -> Tuple[Optional[str], Optional[str]]:
+    """Compile and link one file's bench binary in `tmpdir`: (exe, error).
+
+    Every module -- the bench file, its package's sources and ritzunit's
+    driver -- is built by `compiler`, as `rz test` builds a test binary.
+    """
     project_root, dep_files, error, dependencies = test_runner.setup_test_environment(
         source_path, tmpdir)
     if error:
@@ -95,21 +115,22 @@ def build_bench_binary(source_path: str, tmpdir: str) -> Tuple[Optional[str], Op
         runner_sources = _bench_sources()
     except Exception as e:  # noqa: BLE001 -- reported as the file's failure
         return None, f"ritzunit import resolution failed: {e}"
-    test_plan = test_runner._package_plan(dep_files, dependencies, project_root, "ritz0")
+    test_plan = test_runner._package_plan(dep_files, dependencies, project_root,
+                                          compiler)
     runner_deps, _roots = test_runner._ritzunit_import_context()
     runner_plan = test_runner._package_plan(runner_sources, runner_deps,
-                                            test_runner.RITZUNIT_ROOT, "ritz0",
+                                            test_runner.RITZUNIT_ROOT, compiler,
                                             decided=test_plan.swaps)
 
     ll_cache = {}
     _compiled, error = test_runner.compile_dependencies(
         test_plan.compiled(dep_files), tmpdir, ll_cache,
-        dependencies=dependencies, project_root=project_root, compiler="ritz0")
+        dependencies=dependencies, project_root=project_root, compiler=compiler)
     if error:
         return None, error
 
     runner_objects, error = test_runner.build_runner_objects(
-        tmpdir, ll_cache, dep_files, "ritz0", plan=runner_plan,
+        tmpdir, ll_cache, dep_files, compiler, plan=runner_plan,
         sources=runner_sources, driver=BENCH_MAIN)
     if error:
         return None, error
@@ -123,7 +144,7 @@ def build_bench_binary(source_path: str, tmpdir: str) -> Tuple[Optional[str], Op
     Path(harness_path).write_text(
         test_runner.strip_main_from_source(Path(source_path).read_text()))
     error = _compile_bench(source_path, harness_path, harness_ll, project_root,
-                           dependencies)
+                           dependencies, compiler)
     if error:
         return None, error.replace(harness_path, str(source_path))
     harness_obj = os.path.join(tmpdir, "bench_target.rzu.o")
@@ -159,10 +180,12 @@ def parse_report(stdout: str) -> List[dict]:
 
 
 def run_file(source: Path, filter_expr: Optional[str], budget_ms: Optional[int],
-             smoke: bool = False) -> Tuple[List[dict], Optional[str]]:
+             smoke: bool = False,
+             compiler: str = DEFAULT_COMPILER
+             ) -> Tuple[List[dict], Optional[str]]:
     """Build `source` and run its bench binary; (results, error)."""
     with tempfile.TemporaryDirectory(prefix=f"rz-bench-{source.stem}-") as tmp:
-        exe, error = build_bench_binary(str(source), tmp)
+        exe, error = build_bench_binary(str(source), tmp, compiler)
         if error:
             return [], error
         args: List[str] = []
@@ -254,12 +277,15 @@ def write_results(path: Path, benches: Dict[str, dict]) -> None:
 # ---------------------------------------------------------------------------
 
 def collect(pkg_dir: Path, filter_expr: Optional[str] = None,
-            budget_ms: Optional[int] = None) -> Tuple[Dict[str, dict], List[str]]:
+            budget_ms: Optional[int] = None,
+            compiler: str = DEFAULT_COMPILER
+            ) -> Tuple[Dict[str, dict], List[str]]:
     """Run every bench file in `pkg_dir`; (keyed results, failures)."""
     results: Dict[str, dict] = {}
     failures: List[str] = []
     for source in discover_files(pkg_dir):
-        report, error = run_file(source, filter_expr, budget_ms)
+        report, error = run_file(source, filter_expr, budget_ms,
+                                 compiler=compiler)
         if error:
             failures.append(f"{source.stem}: {error}")
             continue
@@ -279,7 +305,8 @@ def print_result(key: str, row: dict) -> None:
 def bench_project(pkg_dir: Path, filter_expr: Optional[str] = None, *,
                   save: Optional[str] = None, compare: Optional[str] = None,
                   threshold: str = DEFAULT_THRESHOLD,
-                  budget_ms: Optional[int] = None) -> int:
+                  budget_ms: Optional[int] = None,
+                  compiler: str = DEFAULT_COMPILER) -> int:
     """Build and run `pkg_dir`'s benches; save and/or compare as asked."""
     pkg_dir = Path(pkg_dir)
     if not has_benches(pkg_dir):
@@ -291,7 +318,7 @@ def bench_project(pkg_dir: Path, filter_expr: Optional[str] = None, *,
         print(f"rz bench: {error}", file=sys.stderr)
         return 1
 
-    results, failures = collect(pkg_dir, filter_expr, budget_ms)
+    results, failures = collect(pkg_dir, filter_expr, budget_ms, compiler)
     for key in sorted(results):
         print_result(key, results[key])
     if failures:
@@ -338,17 +365,18 @@ def bench_project(pkg_dir: Path, filter_expr: Optional[str] = None, *,
     return status
 
 
-def smoke_package(pkg_dir: Path) -> Tuple[int, List[str]]:
+def smoke_package(pkg_dir: Path,
+                  compiler: str = DEFAULT_COMPILER) -> Tuple[int, List[str]]:
     """Run every bench once, untimed: (count, failures).
 
-    `./rz test` calls this so a bench that no longer builds or traps fails
-    the package. Bench mode is ritz0's, so this is independent of the
-    compiler a test run uses.
+    `./rz test` calls this with the compiler that test run uses, so a bench
+    that no longer builds or traps fails the package.
     """
     count = 0
     failures: List[str] = []
     for source in discover_files(pkg_dir):
-        report, error = run_file(source, None, None, smoke=True)
+        report, error = run_file(source, None, None, smoke=True,
+                                 compiler=compiler)
         if error:
             failures.append(f"{source.stem}: {error}")
             continue

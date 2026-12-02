@@ -1,76 +1,52 @@
 # Buddhafinger benchmarks
 
-The editor's performance workloads (AGAST #4821; docs/BUDDHAFINGER_PROPOSAL.md,
-"Buffer representation and performance" and "Performance tests"). They are
-kept apart from the functional tests: `make test` never runs them.
+The editor's performance workloads (AGAST #5276), run on ritzunit's BN1
+bench harness (AGAST #5249). They are kept apart from the functional tests:
+`make test` never times them, though `./rz test buddhafinger` smoke-runs each
+one once so a bench that stops compiling or traps fails the package.
 
 ```bash
-make -C projects/buddhafinger bench         # run every workload, print the results
-make -C projects/buddhafinger bench-check   # the same, held to limits.txt: exit 1 on a regression
+./rz bench buddhafinger                                  # run every bench
+make -C projects/buddhafinger bench                      # the same
+make -C projects/buddhafinger bench-check                # compare with baseline.json
+./rz bench buddhafinger --save baseline                  # re-record the baseline
 ```
 
-Both build `buddhafinger-bench` (`src/bench/`) with ritz1 in the
-release profile, then run each workload in its own process, so each peak
-memory figure is that workload's own. Scratch files go in `BENCH_DIR`
-(default `/tmp/buddhafinger-bench`). One workload by hand:
+`./rz bench` builds each `bench/*.ritz` file with ritz1 (the compiler the
+editor itself needs), links ritzunit's driver, and reports each bench's
+median, p95, minimum and MAD in nanoseconds per call. `--save NAME` writes
+`bench/NAME.json`; `--compare NAME` reports the difference against it and
+fails on a regression past `--threshold` (a percentage).
 
-```bash
-build/release/buddhafinger-bench long-hl /tmp/bf                     # one workload
-build/release/buddhafinger-bench src /tmp/bf path/to/file.ritz       # a source file
-build/release/buddhafinger-bench lines /tmp/bf --check bench/limits.txt
-```
+`bench-check` uses `--threshold 100%`: a median may be up to twice its
+baseline before the check fails. That budget covers a shared host's noise;
+re-record `baseline.json` on the machine you gate on rather than loosening
+the threshold one bench at a time. The baseline is a timing of the host it
+was recorded on and is not portable between machines.
 
-## Workloads
+## The benches
 
-| Workload | File | Colors |
-|---|---|---|
-| `lines` | 1,000,000 short Ritz-shaped lines (~37 MB), `.txt` | off |
-| `lines-hl` | the same, as `.ritz` | lexical |
-| `long` | one 8 MiB line, no terminator, `.txt` | off |
-| `long-hl` | the same, as `.ritz` | lexical |
-| `src:<name>` | an ordinary Ritz source, copied (the original is never written) | lexical |
+Each file loads its buffer and paints/positions it once in setup, outside
+the timed span, then `iter_state` times one operation on that same state:
 
-`make bench` runs two sources: `src/core/editor.ritz` (754 lines, a typical
-module) and `projects/ritz/ritz1/src/parser_gen.ritz` (6,137 lines, the
-largest Ritz file in the tree). The generated text is code-shaped, so with
-colors on the lexer sees keywords, names, numbers and punctuation, not one
-comment or string. The search target `needle_4821` is only at the very end.
-
-## What is measured
-
-**Edit-to-paint** is what one typed key costs the event loop: `handle_key`,
-then `Painter.compose` (`src/core/paint.ritz`, the code `platform/linux.ritz`
-paints with), then the flush. The flush goes to `/dev/null`, so the terminal
-emulator's own drawing is not included. The frame is 40 x 120. Each series
-reports `_p50_us`, `_p95_us` and `_max_us` (nearest-rank percentiles, in
-microseconds) and `_n`, the sample count.
-
-| Metric | What happens |
+| Key | What one timed call does |
 |---|---|
-| `file_bytes`, `lines` | the workload's size (`lines` counts the empty line after a final newline) |
-| `open_ms` | read the file and build the buffer, as `buddhafinger FILE` does |
-| `first_paint_us` | the first frame after open |
-| `open_rss_kb`, `peak_rss_kb` | peak resident memory (VmHWM) above the process baseline, after the first frame and at the end |
-| `type_start`, `type_middle`, `type_end` | 200 characters typed in one Insert session at the start of the file, the middle of the middle line, and the end of the file |
-| `split_middle`, `join_middle` | 100 Enters in the middle, then 100 Backspaces joining the lines back |
-| `delete_middle`, `undo_delete`, `redo_delete` | 100 `x` in Normal mode, then 100 `u`, then 100 Ctrl-R |
-| `undo_typing` | `u` undoing a 20-key Insert session, 20 times |
-| `search`, `search_next` | `/needle_4821` Enter from the top (the match is at the end), 20 times; then 20 `n`, each wrapping the whole file |
-| `search_back` | `?needle_4821` Enter from the last line's start, 20 times: back over the whole file (on one line, wrapping onto it) |
-| `search_regex` | `/\(\w*\)*_4821` Enter from the top, 5 times: nested repeats with no first byte to skip ahead to, so the regex VM steps through every byte (exponential for a backtracker) |
-| `page_down`, `line_down` | 200 Ctrl-F, then 500 `j`, from the top |
-| `word_right` | on the one-line workloads, 500 `w` from the start instead of `j` |
-| `jump_end`, `jump_start` | `G` and `gg` (or `$` and `0` on one line), 20 times each |
-| `resize` | the terminal size toggled between 40 x 120 and 50 x 200, 20 times: a full layout and repaint |
-| `save_ms` | `:w` through `LinuxFiles` (temp file, fsync, rename, directory fsync) |
+| `buffer/insert_char` | type one character in Insert mode, mid-buffer (100,000 lines) |
+| `buffer/delete_undo_char` | Normal-mode `x` then `u`: delete the character under the cursor and restore it |
+| `search/search_large_file` | reset to the top, then `n`: a search that scans a 200,000-line buffer (the needle is on the last line) |
+| `render/full_screen` | compose the whole 40 x 120 frame and flush it to `/dev/null`, as the event loop does after a key |
 
-Every run starts with `# kernel`, `# cpu` and `# memory` lines naming the
-machine. RESULTS.md has the recorded baselines, the representation decision
-and how limits.txt was set.
+The flush goes to `/dev/null`, so a call measures the editor's painting,
+not a terminal emulator's drawing. `src/bench/workloads.ritz` generates the
+code-shaped text, so with highlighting on the lexer sees keywords, names,
+numbers and punctuation rather than one comment or string.
 
-## Regression limits
+## Notes on the numbers
 
-`limits.txt` has one `<workload> <metric> <max>` per line. `--check` fails
-the run when a result is above its limit. The limits come from repeated
-runs on the RESULTS.md machine; on a slower host, re-baseline as RESULTS.md
-describes rather than loosening one line at a time.
+- These run a debug build (the bench binary is not `--release`), so the
+  absolute times are slower than a shipped editor's. They are comparable
+  across commits measured the same way, which is what a baseline is for.
+- `search/search_large_file` is a whole-file scan in nanoseconds, so its
+  `ops/s` figure is small by design; read its `median_ns`.
+- The buffers are generated in memory and never written to disk, so a run
+  needs no scratch directory and leaves nothing behind.

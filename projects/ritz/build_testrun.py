@@ -597,7 +597,7 @@ def run_tests(pkg_dir: Path, config: dict, compiler: str = "ritz0",
     # itself is `rz bench`'s.
     if has_bench_files(pkg_dir):
         tests_found = True
-        if not smoke_benches(pkg_dir):
+        if not smoke_benches(pkg_dir, compiler):
             all_passed = False
 
     # Run test.sh if it exists
@@ -662,13 +662,14 @@ def _bench_runner():
     return _BENCH_RUNNER
 
 
-def smoke_benches(pkg_dir: Path) -> bool:
+def smoke_benches(pkg_dir: Path, compiler: str = "ritz1") -> bool:
     """Run every bench once; print the run's verdict; True when all ran.
 
     The one set of lines both the serial test run and the `--unit-bench`
     worker print, so `rz test --all` reads like `rz test <package>`.
+    `compiler` builds each bench binary, as it builds the test binaries.
     """
-    count, failures = _bench_runner().smoke_package(pkg_dir)
+    count, failures = _bench_runner().smoke_package(pkg_dir, compiler)
     for failure in failures:
         print(f"    ✗ bench: {failure}")
     mark = "✓" if not failures else "✗"
@@ -772,8 +773,8 @@ def unit_fuzz(pkg_dir: Path, compiler: str = "ritz0") -> int:
     return 0 if replay_fuzz(pkg_dir, compiler) else 1
 
 
-def unit_bench(pkg_dir: Path) -> int:
+def unit_bench(pkg_dir: Path, compiler: str = "ritz1") -> int:
     """Run every bench once, untimed (the --unit-bench unit).
 
     Prints the same lines the serial `run_tests` prints (AGAST #5249)."""
-    return 0 if smoke_benches(pkg_dir) else 1
+    return 0 if smoke_benches(pkg_dir, compiler) else 1
