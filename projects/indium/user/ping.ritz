@@ -35,15 +35,14 @@ import ritzlib.strview { StrView }
 import ritzlib.timer { now_nanos, NANOS_PER_MILLI, NANOS_PER_MICRO }
 import ritzlib.time { sleep_ms }
 import ritzlib.option
-import ritzlib.net_addr { Ipv6Addr }
+import ritzlib.net_addr { IpAddr, Ipv4Addr, Ipv6Addr }
 import libnet.client { NetExchange, PingResult, ERRNO_INVAL }
 import libnet.ring { AppBytes, app_req_ring, app_ev_ring }
 import net_abi.app { AppAddr, app_addr_v6 }
-import net_addr { Ipv4 }
 import net_attach { wake_service, net_attach, wait_data, usage_error }
 import net_tool { fail, print_ping_reply, print_ping_summary, print_ping_timeout }
 import ping_cli {
-    PingCommand, PingOptions, PingTarget, USAGE, EXIT_NONE, parse_command,
+    HostTarget, PingCommand, PingOptions, PingTarget, ProbeSchedule, USAGE, EXIT_NONE, EXIT_USAGE, parse_command,
     stats_new, PingStats, exit_code, ReplyMatch, build_echo_request,
     match_packet_reply, echo_data_len,
 }
@@ -82,7 +81,7 @@ fn wait_probe(exchange: u64, sent_ns: i64, deadline_ns: i64)
 # deadline. An Errno.Inval from netd (it still holds the previous probe)
 # republishes this probe after BUSY_GRACE_MS; the probe's clock restarts
 # with each publish.
-fn probe(host: Ipv4, payload: StrView, exchange: u64, wait_ms: u64) -> Option<ProbeAnswer>
+fn probe(host: Ipv4Addr, payload: StrView, exchange: u64, wait_ms: u64) -> Option<ProbeAnswer>
     var reply: AppBytes = [0; 2048]      # APP_SLOT, written out as libnet does
     let deadline_ns: i64 = (wait_ms as i64) * NANOS_PER_MILLI
     let busy_since: i64 = now_nanos()
@@ -92,7 +91,7 @@ fn probe(host: Ipv4, payload: StrView, exchange: u64, wait_ms: u64) -> Option<Pr
         var answer: Option<ProbeAnswer> = None
         loop
             let now_ms: u64 = ((now_nanos() - sent_ns) / NANOS_PER_MILLI) as u64
-            let r = g_exchange.net_ping(host.octets, span_from_strview(payload), now_ms, @&reply)
+            let r = g_exchange.net_ping(host.octets(), span_from_strview(payload), now_ms, @&reply)
             wake_service(exchange, g_exchange.take_published())
             match r
                 PingResult.Reply(d) =>
@@ -119,21 +118,21 @@ fn probe(host: Ipv4, payload: StrView, exchange: u64, wait_ms: u64) -> Option<Pr
 # Probe `host` on the IPv4 exchange `count` times (0: until Ctrl-C), one
 # every `interval_ms` from the probe's start, and print each reply and the
 # final summary. Returns the run's exit status.
-fn run_v4(host: Ipv4, opts: PingOptions, exchange: u64) -> i32
+fn run_v4(host: Ipv4Addr, schedule: ProbeSchedule, exchange: u64) -> i32
     let payload: StrView = "ritz ping"
-    let interval_ns: i64 = (opts.interval_ms as i64) * NANOS_PER_MILLI
+    let interval_ns: i64 = (schedule.interval_ms as i64) * NANOS_PER_MILLI
     var stats: PingStats = stats_new()
     var seq: u64 = 1
     loop
         let started: i64 = now_nanos()
-        match probe(host, payload, exchange, opts.wait_ms)
+        match probe(host, payload, exchange, schedule.wait_ms)
             Some(answer) =>
                 stats.record_reply(answer.rtt_us)
                 print_ping_reply(answer.addr, answer.length, seq, answer.rtt_us)
             None =>
                 stats.record_timeout()
                 print_ping_timeout(seq)
-        if opts.count != 0 and stats.transmitted() >= opts.count
+        if schedule.count != 0 and stats.transmitted() >= schedule.count
             break
         # One probe an interval, counted from this probe's start: a reply
         # returns before the interval, a lost probe at its deadline.
@@ -221,20 +220,20 @@ fn probe_v6(host: Ipv6Addr, seq: u16, exchange: u64, wait_ms: u64) -> Option<Pro
 # Probe `host` over IPv6 `count` times (0: until Ctrl-C), one every
 # `interval_ms` from the probe's start, and print each reply and the final
 # summary. Returns the run's exit status.
-fn run_v6(host: Ipv6Addr, opts: PingOptions, exchange: u64) -> i32
-    let interval_ns: i64 = (opts.interval_ms as i64) * NANOS_PER_MILLI
+fn run_v6(host: Ipv6Addr, schedule: ProbeSchedule, exchange: u64) -> i32
+    let interval_ns: i64 = (schedule.interval_ms as i64) * NANOS_PER_MILLI
     var stats: PingStats = stats_new()
     var seq: u64 = 1
     loop
         let started: i64 = now_nanos()
-        match probe_v6(host, seq as u16, exchange, opts.wait_ms)
+        match probe_v6(host, seq as u16, exchange, schedule.wait_ms)
             Some(answer) =>
                 stats.record_reply(answer.rtt_us)
                 print_ping_reply(answer.addr, answer.length, seq, answer.rtt_us)
             None =>
                 stats.record_timeout()
                 print_ping_timeout(seq)
-        if opts.count != 0 and stats.transmitted() >= opts.count
+        if schedule.count != 0 and stats.transmitted() >= schedule.count
             break
         let elapsed: i64 = now_nanos() - started
         if elapsed < interval_ns
@@ -246,6 +245,11 @@ fn run_v6(host: Ipv6Addr, opts: PingOptions, exchange: u64) -> i32
     )
     exit_code(stats.received_count())
 
+# The exit for a name that resolves to no address, as Linux ping reports it.
+fn unknown_host(host: @HostTarget) -> i32
+    eprint("ping: {host.name.as_view()}: Name or service not known\n")
+    EXIT_USAGE
+
 pub fn main(args: Span<StrView>) -> i32
     let opts: PingOptions = match parse_command(args)
         PingCommand.Help =>
@@ -253,6 +257,11 @@ pub fn main(args: Span<StrView>) -> i32
             return 0
         PingCommand.Usage => return usage_error(USAGE)
         PingCommand.Run(o) => o
+    let schedule: ProbeSchedule = opts.schedule
+    let peer: IpAddr = match opts.target
+        PingTarget.V4(a) => IpAddr.V4(a)
+        PingTarget.V6(a) => IpAddr.V6(a)
+        PingTarget.Host(h) => return unknown_host(@h)
 
     var exchange: u64 = 0
     match net_attach()
@@ -261,6 +270,6 @@ pub fn main(args: Span<StrView>) -> i32
             exchange = a.handle
         Err(e) => return fail("ping", e.call, e.errno)
 
-    match opts.target
-        PingTarget.V4(host) => run_v4(host, opts, exchange)
-        PingTarget.V6(host) => run_v6(host, opts, exchange)
+    match peer
+        IpAddr.V4(host) => run_v4(host, schedule, exchange)
+        IpAddr.V6(host) => run_v6(host, schedule, exchange)
