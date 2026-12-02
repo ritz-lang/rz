@@ -17,14 +17,17 @@ import backend.scanout { Scanout }
 import input.focus { PaneFocus }
 import input.key_event { InputEvent, KeyBytes, KEY_REPEAT, key_bytes, keycode }
 import input.router { HotkeyAction, InputRouter }
+import pump { DRAIN_BUDGET, Drained, drain }
 import protocol.event { KeyCode }
 import session.desk { ACCENT, Session, paint_tile_at, session_paint_pane }
-import session.terminal { Terminal, TerminalRead, shell_start }
+import session.terminal { Terminal, shell_start }
 import session.tile { CANVAS, MAX_PANES, TILE_BORDER, Split, Tile, pane_rect }
 import types.rect { Rect }
 
 # What the last pane shows before its shell restarts.
 const SHELL_EXIT_NOTICE: StrView = "\n[prism] shell exited; starting a new one\n"
+# One read from a shell's terminal; a burst is several, up to DRAIN_BUDGET.
+const SHELL_READ_CHUNK: i64 = 4096
 
 # One terminal tile: its screen session and the index of its shell in the
 # workspace's list (-1 while the shell is being restarted).
@@ -176,22 +179,20 @@ impl Workspace
                     p.session.type_byte(b)
         self.dirty = true
 
-    # Read every running shell's output into its pane; answer a query it
-    # asked. True when any pane changed.
+    # Read every running shell's ready output into its pane, a burst at a
+    # time, and answer a query it asked. True when any pane changed.
     pub fn pump(self: @&Workspace) -> bool
         var changed: bool = false
-        var buf: [256]u8
+        var buf: [SHELL_READ_CHUNK]u8
         let chunk: Span<u8> = @buf
         for j in 0..self.terminals.len()
             let t: @&Terminal = @&*self.terminals.get_ptr(j)
             let owner: i64 = self.owners.get(j)
             let p: @&Pane = @&*self.panes.get_ptr(owner)
-            match t.read(chunk)
-                TerminalRead.Bytes(n) =>
-                    p.session.show_stream(StrView { ptr: chunk.ptr, len: n })
-                    changed = true
-                TerminalRead.Idle => pass
-                TerminalRead.Ended => pass
+            match drain(@&p.session, t, chunk, DRAIN_BUDGET)
+                Drained.Fed(_) => changed = true
+                Drained.Idle => pass
+                Drained.Ended => pass
             # A split or a swapped layout changed the terminal pane's grid;
             # the shell's pty follows it so it wraps at the size it draws into.
             t.resize(p.session.cols(), p.session.rows())
