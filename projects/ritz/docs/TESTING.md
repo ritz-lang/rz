@@ -299,6 +299,24 @@ mutants passed. ritz1's sigs record its binary's hash in the same way (#1279).
 See `docs/VALIDATION.md` for the full validation workflow (incremental
 vs. clean rebuilds, when matrix-full is needed, hard rules).
 
+### The Sema/emitter agreement probes
+
+`ritz1/src/sema_probe.ritz`, run by `tests/test_ritz1_sema_type.py` and
+`tests/test_ritz1_sema_slot_ty.py` with `RITZ1_SEMA_PROBE=1`, compiles every
+`ritz0/test/*.ritz` file and requires Sema's typed answer for each expression
+the emitter lowers to equal the emitter's own typer (`synth_slot_ty`,
+`bool_kind`) on the same node.  They guard the #1816 move of the checks off
+the emitter: anything the corpus exercises must type the same on both sides,
+and the corpus' bool-kind gap count is a ceiling a change may close but not
+open.  A new corpus file is a probe row, so a construct it adds has to agree
+on both sides too.  The two type the same program from different state — Sema
+from its typed scope before lowering, the emitter from its `LocalVar` scope
+mid-lowering — so a node whose type depends on how a binding was recorded has
+to be taught the same rule on both sides.  An impl receiver is the worked
+example: Sema types `self: @&T` as a MutRef, so the emitter binds that
+receiver as a MutRef too; `*self` is then the pointee on both sides, rather
+than its pointee on one and an i64 default on the other.
+
 ---
 
 ## What a ritz0 pytest case costs (read before adding a matrix)

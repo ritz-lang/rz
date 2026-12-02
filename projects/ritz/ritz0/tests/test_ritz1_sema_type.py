@@ -350,6 +350,62 @@ def test_sema_types_agree_with_the_emitter_on_the_matrix_corpus(request, tmp_pat
     assert bk_gaps <= BK_GAP_CEILING, f"{compiler}: {bk_gaps} bool-kind gaps, more than {BK_GAP_CEILING}"
 
 
+# AGAST #5502: an `@&` method's `match *self`, and a method call on a Vec
+# element.  Sema types the receiver as a MutRef, so the emitter must bind it as
+# one too or `*self` types as its pointee on one side and an i64 default on the
+# other.  The element call's `tag()` return must resolve through the Vec's
+# user-enum element, not fall to bool_kind's unsure.
+MUT_SELF = """\
+import ritzlib.gvec
+
+enum Mode
+    Script
+    Module
+
+impl Mode
+    fn tag(self: Mode) -> i32
+        match self
+            Script => 1
+            Module => 2
+
+    fn flip(self: @&Mode)
+        match *self
+            Script => *self = Mode.Module
+            Module => *self = Mode.Script
+
+fn modes() -> Vec<Mode>
+    var v: Vec<Mode> = vec_new<Mode>()
+    v.push(Mode.Script)
+    v
+
+[[test]]
+fn mut_self_match() -> i32
+    var v: Vec<Mode> = modes()
+    v[0].flip()
+    let t: i32 = v[0].tag()
+    assert v[0].tag() == 2, "element 0 flipped to Module"
+    t
+"""
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_a_mut_self_match_and_an_element_method_agree(request, tmp_path, compiler, monkeypatch):
+    request.getfixturevalue("ritz1_bin")
+    # A private cache: a shared one would skip the compile and print no summary.
+    monkeypatch.setenv("RITZ1_SEMA_PROBE", "1")
+    monkeypatch.setenv("RITZ_CACHE_DIR", str(tmp_path / "cache"))
+    comp, ll, _ = _compile(compiler, tmp_path, "mut_self_match", MUT_SELF)
+    out = comp.stdout + comp.stderr
+    assert comp.returncode == 0 and ll.exists(), f"{compiler} refused it:\n{out}"
+    bad = [ln for ln in out.splitlines()
+           if ln.startswith("sema-probe: mismatch") or ln.startswith("slot at ")]
+    assert not bad, f"{compiler}: Sema and the emitter disagree:\n" + "\n".join(bad)
+    summary = SUMMARY.search(out)
+    assert summary, f"{compiler}: no probe summary:\n{out}"
+    assert summary.group(2) == "0", f"{compiler}: {summary.group(0)}\n{out}"
+    assert summary.group(6) == "0", f"{compiler}: bool-kind gaps\n{out}"
+
+
 # AGAST #4428: the emitter's array views ported onto Sema -- the element
 # record (array_elem_pointee_kind), nd_index_shape, ptr_levels_of and
 # addr_of_elem_levels.  The rows that pinned them in
