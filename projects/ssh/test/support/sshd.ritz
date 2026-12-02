@@ -1,12 +1,16 @@
-# projects/ssh/test/support/sshd.ritz - a throwaway OpenSSH sshd for tests
+# projects/ssh/test/support/sshd.ritz - a throwaway OpenSSH sshd on loopback
 #
-# The helpers the sshd integration tests share: tool lookup with a stated
-# skip, a sandboxed sshd on a free loopback port that authorizes one key
-# file and is killed on drop, a connected socket with a receive timeout, and
-# an identity loaded from a private key file. Nothing leaves the host.
+# The integration tests start sshd in the foreground on a free 127.0.0.1
+# port with a generated host key, in a private sandbox directory, and kill it
+# when the fixture drops. The caller passes the authentication lines of the
+# config, so one fixture serves publickey, password and keyboard-interactive.
+# Also here: tool lookup with a stated skip, a connected socket with a
+# receive timeout, and an identity loaded from a private key file. Nothing
+# leaves the host; a test whose tool is missing says so.
 
 import ritzlib.command { find_command }
 import ritzlib.fs { is_file, read_file, write_file }
+import ritzlib.net { Socket, socket_tcp }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { span_empty }
@@ -15,8 +19,6 @@ import ritzlib.strview { StrView }
 import ritzlib.testlib { exec_capture }
 import ritzlib.timer { now_nanos }
 
-import ritzlib.net { Socket, socket_tcp }
-
 import cryptosec.crypto_error { CryptoError }
 import cryptosec.random { random_bytes }
 
@@ -24,12 +26,13 @@ import ssh.keyfile { Ed25519Key, parse_private }
 import ssh.transport { Rng }
 import ssh.userauth { AuthIdentity }
 
-# 0700: this run's sandbox.
+# 0700: a run's sandbox.
 pub const PRIVATE_DIR_MODE: i32 = 448
-# Socket reads, the receive timeout and the cap on driver rounds.
 pub const RECV_BYTES: i64 = 16384
-pub const RECV_TIMEOUT_MS: i32 = 10000
 pub const MAX_ROUNDS: i64 = 500
+const RECV_TIMEOUT_MS: i32 = 10000
+const CONNECT_ATTEMPTS: i64 = 100
+const CONNECT_RETRY_MS: i64 = 50
 
 # The system CSPRNG, for a real connection.
 pub struct SystemRng
@@ -40,31 +43,37 @@ impl Rng for SystemRng
             return Ok(())
         Err(CryptoError.RandomFailed)
 
-# Wait `ms` milliseconds on the monotonic clock.
+# Busy-wait `ms` milliseconds.
 pub fn sleep_ms(ms: i64)
     let start: i64 = now_nanos()
     let span: i64 = ms * 1_000_000
     while now_nanos() - start < span
         pass
 
-# Run a shell command; true when it exits zero.
-[[test_helper]]
+# Run `command` with /bin/sh; true when it exits 0.
 pub fn shell(command: StrView) -> bool
     let args: [2]StrView = ["-c", command]
     match exec_capture("/bin/sh", @args, span_empty<StrView>(), "")
         Ok(captured) => captured.status.exit_code == 0
         Err(_) => false
 
-# An executable: `absolute` if it is there, else the one on PATH.
+# `absolute` when it exists, else `name` from PATH.
 pub fn find_tool(name: StrView, absolute: StrView) -> Option<String>
     if is_file(absolute)
         return Some(string_from(absolute))
     find_command(name)
 
-# Report a missing tool as a skip, never a pass.
+# Report a missing tool. The test returns this, so it is skipped with the
+# reason, not counted as having exercised anything.
 pub fn missing(tool: StrView) -> i32
     eprint("SKIP: {tool} is not installed\n")
     0
+
+# `dir/name`.
+pub fn path_in(dir: StrView, name: StrView) -> String
+    var path: String = string_with_cap(dir.len + name.len + 2)
+    format_into(@&path, "{dir}/{name}")
+    path
 
 # A file's text; fails the calling test when it can't be read.
 [[test_helper]]
@@ -74,12 +83,6 @@ pub fn read_text(path: StrView) -> String
         Err(_) =>
             assert false, "the file is readable"
             string_new()
-
-# `name` inside `dir`.
-pub fn path_in(dir: StrView, name: StrView) -> String
-    var path: String = string_with_cap(dir.len + name.len + 2)
-    format_into(@&path, "{dir}/{name}")
-    path
 
 # Write `text` to `path`; true on success.
 pub fn write_text(path: StrView, text: StrView) -> bool
@@ -107,10 +110,11 @@ pub fn free_port() -> i32
             assert false, "the probe socket has a port"
             0
 
-# A running sshd on `port`, killed when this drops.
+# A running sshd, killed when this drops.
 pub struct Sshd
     port: i32
-    pid_path: String               # sshd's PID file; the drop kills it
+    dir: String                    # the sandbox holding its config and keys
+    pid_path: String
 
 impl Drop for Sshd
     fn drop(self: @&Sshd)
@@ -118,11 +122,26 @@ impl Drop for Sshd
         format_into(@&kill, "kill $(cat {self.pid_path.as_view()}) 2>/dev/null")
         shell(kill.as_view())
 
-# Generate a host key, write a config that authorizes `authorized`, and start
-# sshd in the foreground on a free loopback port.
+impl Sshd
+    # The loopback port sshd listens on.
+    pub fn port(self: @Sshd) -> i32
+        self.port
+
+    # The sandbox directory sshd runs from, for a test to plant files in.
+    pub fn dir(self: @Sshd) -> StrView
+        self.dir.as_view()
+
+# The sshd_config authentication lines: publickey only, from `authorized`.
+pub fn publickey_auth(authorized: StrView) -> String
+    var config: String = string_with_cap(authorized.len + 200)
+    config.push_str("UsePAM no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n")
+    format_into(@&config, "PubkeyAuthentication yes\nAuthorizedKeysFile {authorized}\n")
+    config
+
+# Generate a host key and start sshd in `dir` with `auth_config` (the
+# authentication lines of sshd_config) on a free loopback port.
 [[test_helper]]
-pub fn start_sshd(dir: StrView, sshd: StrView, keygen: StrView,
-              authorized: StrView) -> Sshd
+pub fn start_sshd(dir: StrView, sshd: StrView, keygen: StrView, auth_config: StrView) -> Sshd
     let host_key: String = path_in(dir, "host_ed25519")
     let key_args: [7]StrView = ["-q", "-t", "ed25519", "-N", "", "-f", host_key.as_view()]
     match exec_capture(keygen, @key_args, span_empty<StrView>(), "")
@@ -135,9 +154,13 @@ pub fn start_sshd(dir: StrView, sshd: StrView, keygen: StrView,
     let port: i32 = free_port()
     let config_path: String = path_in(dir, "sshd_config")
     let pid_path: String = path_in(dir, "sshd.pid")
-    var config: String = string_with_cap(600)
-    format_into(@&config,
-        "ListenAddress 127.0.0.1\nPort {port}\nHostKey {host_key.as_view()}\nUsePAM no\nStrictModes no\nUseDNS no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nChallengeResponseAuthentication no\nPubkeyAuthentication yes\nAuthorizedKeysFile {authorized}\nPermitRootLogin yes\nKexAlgorithms curve25519-sha256\nHostKeyAlgorithms ssh-ed25519\nCiphers aes128-gcm@openssh.com\nLogLevel ERROR\n")
+    var config: String = string_with_cap(600 + auth_config.len)
+    format_into(@&config, "ListenAddress 127.0.0.1\nPort {port}\n")
+    format_into(@&config, "HostKey {host_key.as_view()}\n")
+    config.push_str("StrictModes no\nUseDNS no\nPermitRootLogin yes\nLogLevel ERROR\n")
+    config.push_str("KexAlgorithms curve25519-sha256\nHostKeyAlgorithms ssh-ed25519\n")
+    config.push_str("Ciphers aes128-gcm@openssh.com\n")
+    config.push_str(auth_config)
     if not write_text(config_path.as_view(), config.as_view())
         assert false, "the sshd config is writable"
 
@@ -146,13 +169,20 @@ pub fn start_sshd(dir: StrView, sshd: StrView, keygen: StrView,
         "{sshd} -D -e -f {config_path.as_view()} >/dev/null 2>&1 & echo $! > {pid_path.as_view()}")
     if not shell(start_script.as_view())
         assert false, "sshd starts"
-    Sshd { port: port, pid_path: pid_path }
+    Sshd { port: port, dir: string_from(dir), pid_path: pid_path }
+
+# Start sshd in `dir`, accepting only the public key in `authorized`.
+[[test_helper]]
+pub fn start_publickey_sshd(dir: StrView, sshd: StrView, keygen: StrView,
+                            authorized: StrView) -> Sshd
+    let auth: String = publickey_auth(authorized)
+    start_sshd(dir, sshd, keygen, auth.as_view())
 
 # Connect to the loopback sshd once it listens; a fresh socket per attempt.
 [[test_helper]]
 pub fn connect(port: i32) -> Option<Socket>
     var connection: Option<Socket> = None
-    for _ in 0..100
+    for _ in 0..CONNECT_ATTEMPTS
         match socket_tcp()
             Ok(probe) =>
                 var candidate: Socket = probe
@@ -162,9 +192,9 @@ pub fn connect(port: i32) -> Option<Socket>
                         break
                     Err(_) =>
                         candidate.close()
-                        sleep_ms(50)
+                        sleep_ms(CONNECT_RETRY_MS)
             Err(_) =>
-                sleep_ms(50)
+                sleep_ms(CONNECT_RETRY_MS)
     match connection
         Some(socket) =>
             match socket.set_io_timeout(RECV_TIMEOUT_MS)

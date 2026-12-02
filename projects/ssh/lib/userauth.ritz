@@ -1,264 +1,68 @@
 # projects/ssh/lib/userauth.ritz - RFC 4252 user authentication
 #
 # The layer above the transport for the `ssh-userauth` service: the service
-# request, the `none` probe, and `publickey` authentication with an
-# ssh-ed25519 key (RFC 8709) held in a key file or by a local ssh-agent.
-# `AuthClient` is a sans-IO state machine: it is fed one server message at a
-# time and produces message payloads the transport sends. It owns no socket
-# and no key material it did not receive.
+# request, the `none` probe, `publickey` authentication with an ssh-ed25519
+# key (RFC 8709) held in a key file or by a local ssh-agent, RFC 4256
+# `keyboard-interactive` and RFC 4252 §8 `password`. `AuthClient` is a
+# sans-IO state machine: it is fed one server message at a time and produces
+# message payloads the transport sends. It owns no socket, no terminal and no
+# key material it did not receive: when a method needs the user, it raises
+# an event and waits for the driver's `answer_password` or `answer_info`.
 #
 # The signed data is the session identifier followed by the request fields
 # (RFC 4252 §7); a public-key request is first sent without a signature and
 # only signed after the server answers SSH_MSG_USERAUTH_PK_OK. RFC 8308
 # `server-sig-algs` from EXT_INFO is recorded so a caller can see which
 # public-key algorithms the server accepts.
+#
+# The parts live beside this file: requests.ritz encodes what the client
+# sends, messages.ritz parses what the server sends, identity.ritz holds the
+# keys publickey offers, and options.ritz the method order. This module is
+# the state machine and re-exports the layer's public surface.
+#
+# Methods are tried as OpenSSH's sshconnect2.c tries them: in the preferred
+# order, skipping those the server does not list; a method that has nothing
+# more to send is disabled, and a FAILURE with a different method list
+# starts the order again. Every queued payload is a Secret, because a
+# password or an answer travels in one.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { span_from_vec, span_of_bytes }
-import ritzlib.string { String, string_from, string_from_bytes, string_new }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
-import ssh.agent { Agent, AgentError, AgentSignature, ED25519_SIGN_FLAGS, Identities }
-import ssh.keyfile { Ed25519Key, KeyFileError }
-import ssh.wire { Reader, WireError, Writer }
+import ssh.agent { Agent }
+import ssh.secret { Secret }
 
-# Transport-level messages this layer exchanges (RFC 4253 §11, RFC 8308).
-const MSG_SERVICE_REQUEST: u8 = 5
-const MSG_SERVICE_ACCEPT: u8 = 6
-const MSG_EXT_INFO: u8 = 7
-# The userauth request type, used in both the message and its signed data.
-const MSG_USERAUTH_REQUEST: u8 = 50
-const MSG_FAILURE: u8 = 51
-const MSG_SUCCESS: u8 = 52
-const MSG_BANNER: u8 = 53
-const MSG_PK_OK: u8 = 60
-
-# The ssh-userauth names (RFC 4252 §5).
-pub const SERVICE_USERAUTH: StrView = "ssh-userauth"
-pub const SERVICE_CONNECTION: StrView = "ssh-connection"
-const METHOD_NONE: StrView = "none"
-const METHOD_PUBLICKEY: StrView = "publickey"
-
-# The ssh-ed25519 signature algorithm (RFC 8709) and its key name.
-pub const ALGORITHM_ED25519: StrView = "ssh-ed25519"
-
-# The most extensions one EXT_INFO may carry. A real server sends a handful;
-# a huge count is a malformed or hostile message, not a reason to loop.
-pub const MAX_EXTENSIONS: i64 = 64
-
-# The userauth messages (RFC 4252 §6, RFC 4256).
-pub enum UserauthMessage
-    Request
-    Failure
-    Success
-    Banner
-    PkOk
-
-impl UserauthMessage
-    # The message an on-wire number names, or None outside userauth's range.
-    pub fn from(value: u8) -> Option<UserauthMessage>
-        match value
-            MSG_USERAUTH_REQUEST => Some(UserauthMessage.Request)
-            MSG_FAILURE => Some(UserauthMessage.Failure)
-            MSG_SUCCESS => Some(UserauthMessage.Success)
-            MSG_BANNER => Some(UserauthMessage.Banner)
-            MSG_PK_OK => Some(UserauthMessage.PkOk)
-            _ => None
-
-    # The on-wire number.
-    pub fn number(self: UserauthMessage) -> u8
-        match self
-            Request => MSG_USERAUTH_REQUEST
-            Failure => MSG_FAILURE
-            Success => MSG_SUCCESS
-            Banner => MSG_BANNER
-            PkOk => MSG_PK_OK
-
-# Why a userauth message did not encode or parse.
-pub enum UserauthError
-    Wire(WireError)             # a field ran past the message
-    WrongType(u8)               # the payload's first byte is another message
-    Unexpected(u8)              # a message that cannot appear in this phase
-    Malformed                   # fields disagree with what was asked for
-    TooManyExtensions(i64)      # an EXT_INFO count over MAX_EXTENSIONS
-    Key(KeyFileError)           # a key file could not be read or signed with
-    Agent(AgentError)           # the agent refused or could not be reached
-
-impl UserauthError
-    # A short message a caller can print, without key material.
-    pub fn describe(self: UserauthError) -> String
-        var out: String = string_new()
-        match self
-            Wire(error) => out.push_str(error.describe())
-            WrongType(t) =>
-                format_into(@&out, "expected a userauth reply, got message {t}")
-                pass
-            Unexpected(t) =>
-                format_into(@&out, "userauth message {t} is out of sequence")
-                pass
-            Malformed => out.push_str("userauth reply has inconsistent fields")
-            TooManyExtensions(n) =>
-                format_into(@&out, "EXT_INFO carries {n} extensions")
-                pass
-            Key(error) =>
-                let message: String = error.describe()
-                out.push_string(@message)
-            Agent(error) =>
-                let message: String = error.describe()
-                out.push_string(@message)
-        out
-
-# A server banner (SSH_MSG_USERAUTH_BANNER): the message text and its
-# language tag. Owned by the value.
-pub struct Banner
-    message: String
-    language: String
-
-impl Banner
-    # The banner text, viewed from self.
-    pub fn message(self: @Banner) -> StrView
-        self.message.as_view()
-
-    # The RFC 3066 language tag, viewed from self.
-    pub fn language(self: @Banner) -> StrView
-        self.language.as_view()
-
-# SSH_MSG_USERAUTH_FAILURE: the methods that may still succeed and whether
-# an earlier method already authenticated part of the requirement.
-pub struct AuthFailure
-    methods: String
-    partial: bool
-
-impl AuthFailure
-    # The name-list of methods the server still accepts.
-    pub fn methods(self: @AuthFailure) -> StrView
-        self.methods.as_view()
-
-    # True when a method succeeded but more are required.
-    pub fn partial(self: @AuthFailure) -> bool
-        self.partial
-
-# SSH_MSG_USERAUTH_PK_OK: the algorithm and key blob of a query the server
-# will accept.
-pub struct PkOk
-    algorithm: String
-    key_blob: Vec<u8>
-
-impl PkOk
-    # The public-key algorithm the server echoed.
-    pub fn algorithm(self: @PkOk) -> StrView
-        self.algorithm.as_view()
-
-    # The public-key blob the server echoed.
-    pub fn key_blob(self: @PkOk) -> [u8]
-        span_from_vec<u8>(@self.key_blob)
-
-# The extensions one SSH_MSG_EXT_INFO carried (RFC 8308); only
-# `server-sig-algs` is interpreted.
-pub struct ExtInfo
-    server_sig_algs: Option<String>
-
-impl ExtInfo
-    # The comma-separated public-key algorithms the server accepts, or None
-    # when it sent no `server-sig-algs` extension. Consumes the ExtInfo so the
-    # text is handed to the caller.
-    pub fn take_server_sig_algs(self: ExtInfo) -> Option<String>
-        self.server_sig_algs
-
-# One identity the client may authenticate with: its algorithm and public
-# blob, plus either the key itself or the agent that holds it.
-pub struct AuthIdentity
-    algorithm: String        # the public-key algorithm name
-    blob: Vec<u8>            # the RFC 4253 public-key blob
-    key: Option<Ed25519Key>  # None: the private key lives in the agent
-
-impl AuthIdentity
-    # An identity backed by a local ed25519 key file.
-    pub fn from_key(key: Ed25519Key) -> Result<AuthIdentity, UserauthError>
-        let blob: Vec<u8> = match key.public_blob()
-            Ok(value) => value
-            Err(error) => return Err(UserauthError.Key(error))
-        Ok(AuthIdentity {
-            algorithm: string_from(ALGORITHM_ED25519),
-            blob: blob,
-            key: Some(key)
-        })
-
-    # An identity backed by the agent, from the public blob it offered.
-    pub fn from_agent(blob: [u8]) -> Result<AuthIdentity, UserauthError>
-        var reader: Reader = Reader.new(blob)
-        let algorithm: StrView = ua_take_utf8(@&reader)?
-        Ok(AuthIdentity {
-            algorithm: string_from(algorithm),
-            blob: ua_owned(blob),
-            key: None
-        })
-
-    # The public-key algorithm name.
-    pub fn algorithm(self: @AuthIdentity) -> StrView
-        self.algorithm.as_view()
-
-    # The RFC 4253 public-key blob.
-    pub fn blob(self: @AuthIdentity) -> [u8]
-        span_from_vec<u8>(@self.blob)
-
-    # True when the private key is held by the agent.
-    pub fn is_agent(self: @AuthIdentity) -> bool
-        self.key.is_none()
-
-# The agent's ssh-ed25519 identities, in the agent's order. Other algorithms
-# are skipped: this slice authenticates ed25519 only.
-pub fn agent_identities<A: Agent>(agent: @&A) -> Result<Vec<AuthIdentity>, UserauthError>
-    let found: Identities = match agent.identities()
-        Ok(value) => value
-        Err(error) => return Err(UserauthError.Agent(error))
-    var out: Vec<AuthIdentity> = vec_new<AuthIdentity>()
-    for i in 0..found.len()
-        match found.identity_at(i)
-            Some(identity) =>
-                match identity.ed25519_public()
-                    Some(_) => out.push(AuthIdentity.from_agent(identity.key_blob())?)
-                    None => pass
-            None => pass
-    Ok(out)
-
-# The identities to try, in OpenSSH's order: the agent's keys first, then the
-# key files (`-i` files followed by the default key). With `identities_only`
-# an agent key is kept only when a key file holds the same blob, so `-i` is
-# the whole set.
-pub fn merge_identities(
-    agent_keys: Vec<AuthIdentity>,
-    file_keys: Vec<AuthIdentity>,
-    identities_only: bool
-) -> Vec<AuthIdentity>
-    var out: Vec<AuthIdentity> = vec_new<AuthIdentity>()
-    var remaining_agent: i64 = agent_keys.len()
-    while remaining_agent > 0
-        let identity: AuthIdentity = agent_keys.remove(0)
-        var keep: bool = true
-        if identities_only
-            keep = ua_file_has_blob(@file_keys, identity.blob())
-        if keep
-            out.push(identity)
-        remaining_agent -= 1
-    var remaining_files: i64 = file_keys.len()
-    while remaining_files > 0
-        out.push(file_keys.remove(0))
-        remaining_files -= 1
-    out
-
-fn ua_file_has_blob(files: @Vec<AuthIdentity>, blob: [u8]) -> bool
-    for i in 0..files.len()
-        if ua_bytes_eq(files[i].blob(), blob)
-            return true
-    false
+pub import ssh.userauth.identity {
+    AuthIdentity, IdentitySignature, agent_identities, merge_identities, sign_identity
+}
+pub import ssh.userauth.messages {
+    ALGORITHM_ED25519, AuthFailure, Banner, ExtInfo, InfoRequest, MAX_EXTENSIONS,
+    MAX_INFO_PROMPTS, PkOk, UserauthError, UserauthMessage, parse_banner, parse_ext_info,
+    parse_failure, parse_info_request, parse_passwd_changereq, parse_pk_ok,
+    parse_service_accept, parse_success
+}
+pub import ssh.userauth.options { AuthMethod, AuthOptions, DEFAULT_PASSWORD_PROMPTS }
+pub import ssh.userauth.requests {
+    SERVICE_CONNECTION, SERVICE_USERAUTH, encode_info_response,
+    encode_keyboard_interactive, encode_none, encode_password, encode_publickey_query,
+    encode_publickey_signed, encode_service_request, signature_blob, signed_data
+}
+import ssh.userauth.messages {
+    MSG_BANNER, MSG_EXT_INFO, MSG_FAILURE, MSG_PK_OK, MSG_SERVICE_ACCEPT, MSG_SUCCESS
+}
+import ssh.userauth.options { METHOD_COUNT }
 
 # What the userauth layer reports to its driver.
 pub enum AuthEvent
     Banner(String)               # show on stderr (RFC 4252 §5.4)
     ServerSigAlgs(String)        # RFC 8308 server-sig-algs name-list
+    PasswordNeeded               # ask, then answer_password or decline
+        retry: bool              # the server refused the previous one
+    InfoRequest(InfoRequest)     # ask, then answer_info or decline
     Succeeded
     Failed
         methods: String          # what the server still offered
@@ -271,6 +75,10 @@ enum AuthPhase
     AwaitNone
     AwaitPkOk
     AwaitSigned
+    AwaitPassword                # the driver is asking for a password
+    AwaitPasswordReply
+    AwaitInfoAnswer              # the driver is answering an INFO_REQUEST
+    AwaitInfoReply               # an INFO_REQUEST, SUCCESS or FAILURE is next
     Done
 
 # The userauth state machine for one connection.
@@ -280,9 +88,16 @@ pub struct AuthClient<A: Agent>
     service: String
     session_id: [32]u8
     identities: Vec<AuthIdentity>
-    index: i64
+    index: i64                   # the identity in flight
+    next_identity: i64
+    options: AuthOptions
+    method_index: i64            # the method in options.methods being tried
+    disabled: [METHOD_COUNT]bool
+    password_tries: i64
+    info_tries: i64
+    info_prompts: i64            # answers the pending INFO_REQUEST needs
     phase: AuthPhase
-    output: Vec<Vec<u8>>
+    output: Vec<Secret>
     events: Vec<AuthEvent>
     methods: String
     partial: bool
@@ -295,7 +110,8 @@ pub fn auth_new<A: Agent>(
     agent: A,
     user: StrView,
     service: StrView,
-    identities: Vec<AuthIdentity>
+    identities: Vec<AuthIdentity>,
+    options: AuthOptions
 ) -> AuthClient<A>
     AuthClient {
         agent: agent,
@@ -304,8 +120,15 @@ pub fn auth_new<A: Agent>(
         session_id: [0; 32],
         identities: identities,
         index: 0,
+        next_identity: 0,
+        options: options,
+        method_index: 0,
+        disabled: [false; METHOD_COUNT],
+        password_tries: 0,
+        info_tries: 0,
+        info_prompts: 0,
         phase: AuthPhase.Idle,
-        output: vec_new<Vec<u8>>(),
+        output: vec_new<Secret>(),
         events: vec_new<AuthEvent>(),
         methods: string_new(),
         partial: false,
@@ -321,13 +144,13 @@ impl<A: Agent> AuthClient<A>
 
     # Queue the `ssh-userauth` service request.
     pub fn start(self: @&AuthClient<A>) -> Result<(), UserauthError>
-        let request: Vec<u8> = encode_service_request(SERVICE_USERAUTH)?
-        self.output.push(request)
+        self.queue(encode_service_request(SERVICE_USERAUTH)?)
         self.phase = AuthPhase.AwaitServiceAccept
         Ok(())
 
-    # Take one message payload to hand to the transport, or None.
-    pub fn take_output(self: @&AuthClient<A>) -> Option<Vec<u8>>
+    # Take one message payload to hand to the transport, or None. It may
+    # hold a password: send it and let it drop.
+    pub fn take_output(self: @&AuthClient<A>) -> Option<Secret>
         if self.output.is_empty()
             return None
         Some(self.output.remove(0))
@@ -342,7 +165,7 @@ impl<A: Agent> AuthClient<A>
     pub fn is_done(self: @AuthClient<A>) -> bool
         match self.phase
             Done => true
-            Idle | AwaitServiceAccept | AwaitNone | AwaitPkOk | AwaitSigned => false
+            _ => false
 
     # True when the server accepted an authentication request.
     pub fn succeeded(self: @AuthClient<A>) -> bool
@@ -354,6 +177,50 @@ impl<A: Agent> AuthClient<A>
             Some(text) => Some(text.as_view())
             None => None
 
+    # Send the password the driver asked for after PasswordNeeded. NotAsked
+    # when no password is pending. The Secret is wiped when this returns.
+    pub fn answer_password(self: @&AuthClient<A>,
+                           password: Secret) -> Result<(), UserauthError>
+        if self.phase != AuthPhase.AwaitPassword
+            return Err(UserauthError.NotAsked)
+        let request: Secret = encode_password(self.user.as_view(), self.service.as_view(),
+                                              password.expose())?
+        self.output.push(request)
+        self.phase = AuthPhase.AwaitPasswordReply
+        Ok(())
+
+    # Send one answer per prompt of the pending INFO_REQUEST, in order.
+    # NotAsked when none is pending; AnswerCount when the counts differ.
+    pub fn answer_info(self: @&AuthClient<A>,
+                       answers: Vec<Secret>) -> Result<(), UserauthError>
+        if self.phase != AuthPhase.AwaitInfoAnswer
+            return Err(UserauthError.NotAsked)
+        if answers.len() != self.info_prompts
+            return Err(UserauthError.AnswerCount {
+                expected: self.info_prompts,
+                given: answers.len()
+            })
+        self.output.push(encode_info_response(@answers)?)
+        self.phase = AuthPhase.AwaitInfoReply
+        Ok(())
+
+    # The driver could not ask: the terminal closed or the user gave up. A
+    # password prompt moves on to the next method. An INFO_REQUEST still
+    # needs its response (RFC 4256 §3.4), so it is answered with empty
+    # strings and keyboard-interactive is not tried again.
+    pub fn decline(self: @&AuthClient<A>) -> Result<(), UserauthError>
+        match self.phase
+            AwaitPassword =>
+                self.disable(AuthMethod.Password)
+                self.try_methods()
+            AwaitInfoAnswer =>
+                var blanks: Vec<Secret> = vec_new<Secret>()
+                for _ in 0..self.info_prompts
+                    blanks.push(Secret.with_capacity(0))
+                self.disable(AuthMethod.KeyboardInteractive)
+                self.answer_info(blanks)
+            _ => Err(UserauthError.NotAsked)
+
     # Handle one server message. `message_type` is the packet's first byte;
     # `payload` is the whole message, type byte included.
     pub fn receive(self: @&AuthClient<A>, message_type: u8,
@@ -364,8 +231,11 @@ impl<A: Agent> AuthClient<A>
             MSG_SERVICE_ACCEPT => self.on_service_accept(payload)
             MSG_FAILURE => self.on_failure(payload)
             MSG_SUCCESS => self.on_success(payload)
-            MSG_PK_OK => self.on_pk_ok(payload)
+            MSG_PK_OK => self.on_method_reply(payload)
             _ => Err(UserauthError.Unexpected(message_type))
+
+    fn queue(self: @&AuthClient<A>, payload: Vec<u8>)
+        self.output.push(Secret.from_vec(payload))
 
     fn on_banner(self: @&AuthClient<A>, payload: [u8]) -> Result<(), UserauthError>
         let banner: Banner = parse_banner(payload)?
@@ -385,64 +255,111 @@ impl<A: Agent> AuthClient<A>
 
     fn on_service_accept(self: @&AuthClient<A>, payload: [u8]) -> Result<(), UserauthError>
         let service: String = parse_service_accept(payload)?
-        match self.phase
-            AwaitServiceAccept =>
-                if not service.eq(SERVICE_USERAUTH)
-                    return Err(UserauthError.Malformed)
-                let probe: Vec<u8> = encode_none(self.user.as_view(),
-                                                 self.service.as_view())?
-                self.output.push(probe)
-                self.phase = AuthPhase.AwaitNone
-                Ok(())
-            Idle | AwaitNone | AwaitPkOk | AwaitSigned | Done =>
-                Err(UserauthError.Unexpected(MSG_SERVICE_ACCEPT))
+        if self.phase != AuthPhase.AwaitServiceAccept
+            return Err(UserauthError.Unexpected(MSG_SERVICE_ACCEPT))
+        if not service.eq(SERVICE_USERAUTH)
+            return Err(UserauthError.Malformed)
+        self.queue(encode_none(self.user.as_view(), self.service.as_view())?)
+        self.phase = AuthPhase.AwaitNone
+        Ok(())
 
     fn on_success(self: @&AuthClient<A>, payload: [u8]) -> Result<(), UserauthError>
         parse_success(payload)?
         match self.phase
-            AwaitNone | AwaitSigned =>
+            AwaitNone | AwaitSigned | AwaitPasswordReply | AwaitInfoReply =>
                 self.phase = AuthPhase.Done
                 self.succeeded = true
                 self.events.push(AuthEvent.Succeeded)
                 Ok(())
-            Idle | AwaitServiceAccept | AwaitPkOk | Done =>
+            Idle | AwaitServiceAccept | AwaitPkOk | AwaitPassword | AwaitInfoAnswer | Done =>
                 Err(UserauthError.Unexpected(MSG_SUCCESS))
 
     fn on_failure(self: @&AuthClient<A>, payload: [u8]) -> Result<(), UserauthError>
-        let failure: AuthFailure = parse_failure(payload)?
-        self.methods = string_from(failure.methods())
-        self.partial = failure.partial()
         match self.phase
-            AwaitNone => self.begin_identities()
-            AwaitPkOk => self.next_identity()
-            AwaitSigned => self.next_identity()
-            Idle | AwaitServiceAccept | Done =>
-                Err(UserauthError.Unexpected(MSG_FAILURE))
+            AwaitNone | AwaitPkOk | AwaitSigned | AwaitPasswordReply | AwaitInfoReply =>
+                pass
+            Idle | AwaitServiceAccept | AwaitPassword | AwaitInfoAnswer | Done =>
+                return Err(UserauthError.Unexpected(MSG_FAILURE))
+        let failure: AuthFailure = parse_failure(payload)?
+        if not self.methods.eq(failure.methods())
+            # A new list, after a partial success or the `none` probe, starts
+            # the preferred order again.
+            self.methods = string_from(failure.methods())
+            self.method_index = 0
+        self.partial = failure.partial()
+        self.try_methods()
+
+    # Message 60, read as the reply the method in flight expects.
+    fn on_method_reply(self: @&AuthClient<A>, payload: [u8]) -> Result<(), UserauthError>
+        match self.phase
+            AwaitPkOk => self.on_pk_ok(payload)
+            AwaitInfoReply => self.on_info_request(payload)
+            AwaitPasswordReply =>
+                parse_passwd_changereq(payload)?
+                Err(UserauthError.PasswordChangeRequested)
+            _ => Err(UserauthError.Unexpected(MSG_PK_OK))
 
     fn on_pk_ok(self: @&AuthClient<A>, payload: [u8]) -> Result<(), UserauthError>
-        match self.phase
-            AwaitPkOk => pass
-            Idle | AwaitServiceAccept | AwaitNone | AwaitSigned | Done =>
-                return Err(UserauthError.Unexpected(MSG_PK_OK))
         let ok: PkOk = parse_pk_ok(payload)?
         let identity: @AuthIdentity = @self.identities[self.index]
         if not ok.algorithm().eq(identity.algorithm())
             return Err(UserauthError.Malformed)
-        if not ua_bytes_eq(ok.key_blob(), identity.blob())
+        let echoed: [u8] = ok.key_blob()
+        if not echoed.eq(@identity.blob())
             return Err(UserauthError.Malformed)
         self.sign_and_send(self.index)
 
-    fn begin_identities(self: @&AuthClient<A>) -> Result<(), UserauthError>
-        self.index = 0
-        if self.identities.len() == 0
-            return self.fail()
-        self.send_query(0)
+    fn on_info_request(self: @&AuthClient<A>, payload: [u8]) -> Result<(), UserauthError>
+        let request: InfoRequest = parse_info_request(payload)?
+        self.info_prompts = request.prompt_count()
+        self.events.push(AuthEvent.InfoRequest(request))
+        self.phase = AuthPhase.AwaitInfoAnswer
+        Ok(())
 
-    fn next_identity(self: @&AuthClient<A>) -> Result<(), UserauthError>
-        self.index += 1
-        if self.index >= self.identities.len()
-            return self.fail()
-        self.send_query(self.index)
+    # Start the first method, from the current one on, that the server lists
+    # and that still has something to send. Done and Failed when none does.
+    fn try_methods(self: @&AuthClient<A>) -> Result<(), UserauthError>
+        loop
+            let method: AuthMethod = match self.options.method(self.method_index)
+                Some(value) => value
+                None => return self.fail()
+            if not self.disabled[method.slot()] and ua_list_has(self.methods.as_view(),
+                                                                 method.name())
+                if self.start_method(method)?
+                    return Ok(())
+                self.disable(method)
+            self.method_index += 1
+
+    fn disable(self: @&AuthClient<A>, method: AuthMethod)
+        self.disabled[method.slot()] = true
+
+    # Send `method`'s next request, or ask the driver for what it needs.
+    # False when the method has nothing more to try.
+    fn start_method(self: @&AuthClient<A>, method: AuthMethod) -> Result<bool, UserauthError>
+        match method
+            PublicKey =>
+                if self.next_identity >= self.identities.len()
+                    return Ok(false)
+                self.index = self.next_identity
+                self.next_identity += 1
+                self.send_query(self.index)?
+                Ok(true)
+            KeyboardInteractive =>
+                if self.options.batch_mode() or self.info_tries >= self.options.password_prompts()
+                    return Ok(false)
+                self.info_tries += 1
+                self.queue(encode_keyboard_interactive(self.user.as_view(),
+                                                       self.service.as_view())?)
+                self.phase = AuthPhase.AwaitInfoReply
+                Ok(true)
+            Password =>
+                let used_up: bool = self.password_tries >= self.options.password_prompts()
+                if self.options.batch_mode() or used_up
+                    return Ok(false)
+                self.events.push(AuthEvent.PasswordNeeded { retry: self.password_tries > 0 })
+                self.password_tries += 1
+                self.phase = AuthPhase.AwaitPassword
+                Ok(true)
 
     fn fail(self: @&AuthClient<A>) -> Result<(), UserauthError>
         self.phase = AuthPhase.Done
@@ -462,7 +379,7 @@ impl<A: Agent> AuthClient<A>
             self.service.as_view(),
             identity.algorithm(),
             identity.blob())?
-        self.output.push(query)
+        self.queue(query)
         self.phase = AuthPhase.AwaitPkOk
         Ok(())
 
@@ -475,8 +392,8 @@ impl<A: Agent> AuthClient<A>
             self.service.as_view(),
             identity.algorithm(),
             identity.blob())?
-        let signature: Signature = ua_sign_identity(identity, @&self.agent,
-                                                 span_from_vec<u8>(@data))?
+        let signature: IdentitySignature = sign_identity(identity, @&self.agent,
+                                                         span_from_vec<u8>(@data))?
         let signature_text: Vec<u8> = signature_blob(signature.algorithm(),
                                                      signature.bytes())?
         let request: Vec<u8> = encode_publickey_signed(
@@ -485,260 +402,24 @@ impl<A: Agent> AuthClient<A>
             identity.algorithm(),
             identity.blob(),
             span_from_vec<u8>(@signature_text))?
-        self.output.push(request)
+        self.queue(request)
         self.phase = AuthPhase.AwaitSigned
         Ok(())
 
-# ============================================================================
-# Message encoding
-# ============================================================================
-
-# SSH_MSG_SERVICE_REQUEST for `service`.
-pub fn encode_service_request(service: StrView) -> Result<Vec<u8>, UserauthError>
-    var writer: Writer = Writer.new()
-    ua_put(writer.write_byte(MSG_SERVICE_REQUEST))?
-    ua_put(writer.write_utf8(service))?
-    Ok(writer.into_vec())
-
-# The `none` probe: it has no fields beyond the method name.
-pub fn encode_none(user: StrView, service: StrView) -> Result<Vec<u8>, UserauthError>
-    let writer: Writer = ua_message_prefix(user, service, METHOD_NONE)?
-    Ok(writer.into_vec())
-
-# The unsigned publickey query: boolean FALSE, algorithm and key blob.
-pub fn encode_publickey_query(
-    user: StrView,
-    service: StrView,
-    algorithm: StrView,
-    key_blob: [u8]
-) -> Result<Vec<u8>, UserauthError>
-    var writer: Writer = ua_message_prefix(user, service, METHOD_PUBLICKEY)?
-    ua_put(writer.write_bool(false))?
-    ua_put(writer.write_utf8(algorithm))?
-    ua_put(writer.write_string(key_blob))?
-    Ok(writer.into_vec())
-
-# The signed publickey request: boolean TRUE, algorithm, key blob and the
-# signature as a nested SSH signature blob.
-pub fn encode_publickey_signed(
-    user: StrView,
-    service: StrView,
-    algorithm: StrView,
-    key_blob: [u8],
-    signature: [u8]
-) -> Result<Vec<u8>, UserauthError>
-    var writer: Writer = ua_message_prefix(user, service, METHOD_PUBLICKEY)?
-    ua_put(writer.write_bool(true))?
-    ua_put(writer.write_utf8(algorithm))?
-    ua_put(writer.write_string(key_blob))?
-    ua_put(writer.write_string(signature))?
-    Ok(writer.into_vec())
-
-# The nested signature blob of RFC 4252 §7: the algorithm name and its bytes.
-pub fn signature_blob(algorithm: StrView,
-                      signature: [u8]) -> Result<Vec<u8>, UserauthError>
-    var writer: Writer = Writer.new()
-    ua_put(writer.write_utf8(algorithm))?
-    ua_put(writer.write_string(signature))?
-    Ok(writer.into_vec())
-
-# The data a publickey request signs (RFC 4252 §7): the session identifier,
-# then the request fields, with the method name and boolean TRUE.
-pub fn signed_data(
-    session_id: [32]u8,
-    user: StrView,
-    service: StrView,
-    algorithm: StrView,
-    key_blob: [u8]
-) -> Result<Vec<u8>, UserauthError>
-    var writer: Writer = Writer.new()
-    ua_put(writer.write_string(span_of_bytes<[32]u8>(@&session_id)))?
-    ua_put(writer.write_byte(MSG_USERAUTH_REQUEST))?
-    ua_put(writer.write_utf8(user))?
-    ua_put(writer.write_utf8(service))?
-    ua_put(writer.write_utf8(METHOD_PUBLICKEY))?
-    ua_put(writer.write_bool(true))?
-    ua_put(writer.write_utf8(algorithm))?
-    ua_put(writer.write_string(key_blob))?
-    Ok(writer.into_vec())
-
-fn ua_message_prefix(user: StrView, service: StrView,
-                  method: StrView) -> Result<Writer, UserauthError>
-    var writer: Writer = Writer.new()
-    ua_put(writer.write_byte(MSG_USERAUTH_REQUEST))?
-    ua_put(writer.write_utf8(user))?
-    ua_put(writer.write_utf8(service))?
-    ua_put(writer.write_utf8(method))?
-    Ok(writer)
+# True when the comma-separated `list` holds `name` as a whole entry.
+fn ua_list_has(list: StrView, name: StrView) -> bool
+    var rest: StrView = list
+    loop
+        match rest.split_once(',')
+            Some(pair) =>
+                if pair.before.eq(name)
+                    return true
+                rest = pair.after
+            None => return rest.eq(name)
 
 # ============================================================================
-# Message parsing
+# Helpers
 # ============================================================================
-
-# The service name in SSH_MSG_SERVICE_ACCEPT.
-pub fn parse_service_accept(payload: [u8]) -> Result<String, UserauthError>
-    var reader: Reader = Reader.new(payload)
-    let kind: u8 = ua_take_byte(@&reader)?
-    if kind != MSG_SERVICE_ACCEPT
-        return Err(UserauthError.WrongType(kind))
-    let service: StrView = ua_take_utf8(@&reader)?
-    if not reader.at_end()
-        return Err(UserauthError.Malformed)
-    Ok(string_from(service))
-
-# SSH_MSG_USERAUTH_BANNER: message text and language tag.
-pub fn parse_banner(payload: [u8]) -> Result<Banner, UserauthError>
-    var reader: Reader = Reader.new(payload)
-    let kind: u8 = ua_take_byte(@&reader)?
-    if kind != UserauthMessage.Banner.number()
-        return Err(UserauthError.WrongType(kind))
-    let message: StrView = ua_take_utf8(@&reader)?
-    let language: StrView = ua_take_utf8(@&reader)?
-    if not reader.at_end()
-        return Err(UserauthError.Malformed)
-    Ok(Banner {
-        message: string_from(message),
-        language: string_from(language)
-    })
-
-# SSH_MSG_USERAUTH_SUCCESS carries no fields.
-pub fn parse_success(payload: [u8]) -> Result<(), UserauthError>
-    var reader: Reader = Reader.new(payload)
-    let kind: u8 = ua_take_byte(@&reader)?
-    if kind != UserauthMessage.Success.number()
-        return Err(UserauthError.WrongType(kind))
-    if not reader.at_end()
-        return Err(UserauthError.Malformed)
-    Ok(())
-
-# SSH_MSG_USERAUTH_FAILURE: the remaining methods and the partial flag.
-pub fn parse_failure(payload: [u8]) -> Result<AuthFailure, UserauthError>
-    var reader: Reader = Reader.new(payload)
-    let kind: u8 = ua_take_byte(@&reader)?
-    if kind != UserauthMessage.Failure.number()
-        return Err(UserauthError.WrongType(kind))
-    let methods: StrView = ua_take_utf8(@&reader)?
-    let partial: bool = ua_take_bool(@&reader)?
-    if not reader.at_end()
-        return Err(UserauthError.Malformed)
-    Ok(AuthFailure {
-        methods: string_from(methods),
-        partial: partial
-    })
-
-# SSH_MSG_USERAUTH_PK_OK: the algorithm and key blob echoed from the query.
-pub fn parse_pk_ok(payload: [u8]) -> Result<PkOk, UserauthError>
-    var reader: Reader = Reader.new(payload)
-    let kind: u8 = ua_take_byte(@&reader)?
-    if kind != UserauthMessage.PkOk.number()
-        return Err(UserauthError.WrongType(kind))
-    let algorithm: StrView = ua_take_utf8(@&reader)?
-    let blob: [u8] = ua_take_string(@&reader)?
-    if not reader.at_end()
-        return Err(UserauthError.Malformed)
-    Ok(PkOk {
-        algorithm: string_from(algorithm),
-        key_blob: ua_owned(blob)
-    })
-
-# SSH_MSG_EXT_INFO (RFC 8308): a count and that many name/value pairs. Only
-# `server-sig-algs` is interpreted; the rest are skipped.
-pub fn parse_ext_info(payload: [u8]) -> Result<ExtInfo, UserauthError>
-    var reader: Reader = Reader.new(payload)
-    let kind: u8 = ua_take_byte(@&reader)?
-    if kind != MSG_EXT_INFO
-        return Err(UserauthError.WrongType(kind))
-    let declared: u32 = ua_take_u32(@&reader)?
-    let count: i64 = declared as i64
-    if count > MAX_EXTENSIONS
-        return Err(UserauthError.TooManyExtensions(count))
-    var server_sig_algs: Option<String> = None
-    for _ in 0..count
-        let name: StrView = ua_take_utf8(@&reader)?
-        let value: [u8] = ua_take_string(@&reader)?
-        if name.eq("server-sig-algs")
-            server_sig_algs = Some(string_from_bytes(value))
-    if not reader.at_end()
-        return Err(UserauthError.Malformed)
-    Ok(ExtInfo { server_sig_algs: server_sig_algs })
-
-# ============================================================================
-# Signing
-# ============================================================================
-
-# The algorithm and raw bytes one identity produced over the signed data.
-struct Signature
-    algorithm: String
-    bytes: Vec<u8>
-
-impl Signature
-    fn algorithm(self: @Signature) -> StrView
-        self.algorithm.as_view()
-
-    fn bytes(self: @Signature) -> [u8]
-        span_from_vec<u8>(@self.bytes)
-
-# Sign `data` with the identity's key: locally, or through the agent.
-fn ua_sign_identity<A: Agent>(identity: @AuthIdentity, agent: @&A,
-                           data: [u8]) -> Result<Signature, UserauthError>
-    match @identity.key
-        Some(key) =>
-            var raw: [64]u8 = key.sign(data)
-            Ok(Signature {
-                algorithm: string_from(ALGORITHM_ED25519),
-                bytes: ua_owned(span_of_bytes<[64]u8>(@&raw))
-            })
-        None =>
-            let signed: AgentSignature = match agent.sign(identity.blob(), data,
-                                                          ED25519_SIGN_FLAGS)
-                Ok(value) => value
-                Err(error) => return Err(UserauthError.Agent(error))
-            Ok(Signature {
-                algorithm: string_from(signed.algorithm()),
-                bytes: ua_owned(signed.bytes())
-            })
-
-# ============================================================================
-# Wire helpers
-# ============================================================================
-
-fn ua_put(result: Result<(), WireError>) -> Result<(), UserauthError>
-    match result
-        Ok(_) => Ok(())
-        Err(error) => Err(UserauthError.Wire(error))
-
-fn ua_take_byte(reader: @&Reader) -> Result<u8, UserauthError>
-    match reader.read_byte()
-        Ok(value) => Ok(value)
-        Err(error) => Err(UserauthError.Wire(error))
-
-fn ua_take_bool(reader: @&Reader) -> Result<bool, UserauthError>
-    match reader.read_bool()
-        Ok(value) => Ok(value)
-        Err(error) => Err(UserauthError.Wire(error))
-
-fn ua_take_u32(reader: @&Reader) -> Result<u32, UserauthError>
-    match reader.read_u32()
-        Ok(value) => Ok(value)
-        Err(error) => Err(UserauthError.Wire(error))
-
-fn ua_take_utf8(reader: @&Reader) -> Result<StrView, UserauthError>
-    match reader.read_utf8()
-        Ok(value) => Ok(value)
-        Err(error) => Err(UserauthError.Wire(error))
-
-fn ua_take_string(reader: @&Reader) -> Result<[u8], UserauthError>
-    match reader.read_string()
-        Ok(value) => Ok(value)
-        Err(error) => Err(UserauthError.Wire(error))
-
-fn ua_bytes_eq(a: [u8], b: [u8]) -> bool
-    if a.len != b.len
-        return false
-    for i in 0..a.len
-        if a[i] != b[i]
-            return false
-    true
 
 fn ua_owned(bytes: [u8]) -> Vec<u8>
     var out: Vec<u8> = vec_new<u8>()

@@ -3,10 +3,11 @@
 #   ssh [-p PORT] [-i FILE] [-o OPTION] [-l USER] user@host [command]
 #
 # This is the platform wiring around the sans-IO stack (docs/DESIGN.md): a
-# TCP Socket, the system CSPRNG, the terminal for a passphrase, and the
-# ssh-agent at SSH_AUTH_SOCK. With a command it runs it on a session channel,
-# copies its stdout and stderr out, and exits with its exit code (128 + n for
-# a signal). Standard input is not forwarded: the channel gets EOF at once.
+# TCP Socket, the system CSPRNG, the terminal for a passphrase, a password or
+# a keyboard-interactive answer, and the ssh-agent at SSH_AUTH_SOCK. With a
+# command it runs it on a session channel, copies its stdout and stderr out,
+# and exits with its exit code (128 + n for a signal). Standard input is not
+# forwarded: the channel gets EOF at once.
 
 import ritzlib.errno { Errno }
 import ritzlib.fd { fd_stderr, fd_stdout }
@@ -33,11 +34,13 @@ import ssh.connection {
 }
 import ssh.config { Config, Resolved, UserSource, config_new }
 import ssh.keyfile { Ed25519Key, KeyFileError, parse_private }
+import ssh.secret { Secret }
+import ssh.terminal { TtyError, answer_info_request, ask_password }
 import ssh.transport { HostPolicy, Rng }
-import ssh.userauth { AuthIdentity, agent_identities, merge_identities }
+import ssh.userauth { AuthIdentity, AuthOptions, InfoRequest, agent_identities, merge_identities }
 
 import agent_socket { unix_agent_connect, UnixAgentSocket }
-import tty { read_passphrase }
+import tty { Terminal, read_passphrase }
 
 const EXIT_OK: i32 = 0
 const EXIT_USAGE: i32 = 2
@@ -204,6 +207,8 @@ fn connected_socket(host: StrView, port: i64) -> Option<Socket>
 # What the session loop has reached.
 enum Session
     Waiting                      # not yet authenticated, or the channel is open
+    PasswordNeeded(bool)         # ask the user; true when the last was refused
+    InfoNeeded(InfoRequest)      # ask the user each keyboard-interactive prompt
     Finished(i32)                # the process exit code
 
 # One remote command on a session channel, and what it has reported.
@@ -213,14 +218,17 @@ struct ExecSession
     methods: String              # what the server offered after a refusal
 
 impl ExecSession
-    # Act on one client event: report it, and open the session channel once
-    # authenticated. Finished once the channel has closed.
+    # Act on one client event: report it, hand a question for the user back
+    # to the loop, and open the session channel once authenticated. Finished
+    # once the channel has closed.
     fn on_event(self: @&ExecSession, channels: @&Connection, event: ClientEvent) -> Session
         match event
             ClientEvent.Banner(text) =>
                 eprint("{text.as_view()}\n")
                 Session.Waiting
             ClientEvent.ServerSigAlgs(_) => Session.Waiting
+            ClientEvent.PasswordNeeded(retry) => Session.PasswordNeeded(retry)
+            ClientEvent.InfoRequest(request) => Session.InfoNeeded(request)
             ClientEvent.HostKeyUnknown(fingerprint) =>
                 eprint("ssh: unknown host key {fingerprint.as_view()}\n")
                 Session.Waiting
@@ -286,14 +294,50 @@ fn copy_out(written: Result<(), Errno>) -> Session
         Ok(_) => Session.Waiting
         Err(_) => Session.Waiting
 
+# The authentication methods and prompting the resolved config allows.
+fn auth_options(resolved: @Resolved) -> AuthOptions
+    var options: AuthOptions = AuthOptions.new()
+    match resolved.preferred_authentications()
+        Some(names) => options.set_preferred(names)
+        None => pass
+    match resolved.batch_mode()
+        Some(on) => options.set_batch_mode(on)
+        None => pass
+    match resolved.number_of_password_prompts()
+        Some(count) => options.set_password_prompts(count)
+        None => pass
+    options
+
+# Ask the user for the password the server wants, or decline when they
+# cannot be asked.
+fn answer_password<A: Agent>(client: @&Client<SystemRng, A>, user: StrView, host: StrView,
+                             retry: bool) -> Result<(), ClientError>
+    var terminal: Terminal = Terminal {}
+    match ask_password(@&terminal, user, host, retry)
+        Ok(password) => client.answer_password(password)
+        Err(error) =>
+            eprint("ssh: {error.describe()}\n")
+            client.decline()
+
+# Ask the user each keyboard-interactive prompt, or decline when they cannot
+# be asked.
+fn answer_info<A: Agent>(client: @&Client<SystemRng, A>,
+                         request: @InfoRequest) -> Result<(), ClientError>
+    var terminal: Terminal = Terminal {}
+    match answer_info_request(@&terminal, request)
+        Ok(answers) => client.answer_info(answers)
+        Err(error) =>
+            eprint("ssh: {error.describe()}\n")
+            client.decline()
+
 # Run one connection to completion. Returns the process exit code.
 fn run_client<A: Agent>(socket: Socket, host: StrView, user: StrView,
                         command: StrView, identities: Vec<AuthIdentity>,
-                        agent: A) -> i32
+                        agent: A, options: AuthOptions) -> i32
     defer socket.close()
     var client: Client<SystemRng, A> = match client_new(
         SystemRng{}, HostPolicy.AcceptAny, now_nanos() / 1_000_000,
-        user, identities, agent)
+        user, identities, agent, options)
         Ok(value) => value
         Err(error) =>
             let text: String = error.describe()
@@ -337,12 +381,23 @@ fn run_client<A: Agent>(socket: Socket, host: StrView, user: StrView,
                 eprints("ssh: {text.as_view()}\n")
                 return EXIT_FAIL
         loop
+            var answered: Result<(), ClientError> = Ok(())
             match client.next_event()
                 Some(event) =>
                     match session.on_event(client.channels(), event)
                         Waiting => pass
+                        PasswordNeeded(retry) =>
+                            answered = answer_password(@&client, user, host, retry)
+                        InfoNeeded(request) =>
+                            answered = answer_info(@&client, @request)
                         Finished(code) => return code
                 None => break
+            match answered
+                Ok(_) => pass
+                Err(error) =>
+                    let text: String = error.describe()
+                    eprints("ssh: {text.as_view()}\n")
+                    return EXIT_FAIL
     if client.authenticated()
         eprints("ssh: the connection closed before the command finished\n")
         return EXIT_FAIL
@@ -400,6 +455,7 @@ pub fn main(args: Span<StrView>) -> i32
     let identities_only: bool = match resolved.identities_only()
         Some(value) => value
         None => false
+    let auth: AuthOptions = auth_options(@resolved)
 
     # Key files: -i in command-line order, then config IdentityFile, then
     # OpenSSH's default key. The agent's keys are merged ahead of these.
@@ -453,8 +509,8 @@ pub fn main(args: Span<StrView>) -> i32
         Some(agent) =>
             let identities: Vec<AuthIdentity> = merge_identities(agent_keys, file_keys,
                                                                  identities_only)
-            run_client(socket, host, user, command, identities, agent)
+            run_client(socket, host, user, command, identities, agent, auth)
         None =>
             let identities: Vec<AuthIdentity> = merge_identities(agent_keys, file_keys,
                                                                  identities_only)
-            run_client(socket, host, user, command, identities, NoAgent{})
+            run_client(socket, host, user, command, identities, NoAgent{}, auth)

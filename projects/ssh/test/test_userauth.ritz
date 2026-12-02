@@ -26,6 +26,7 @@ import ssh.userauth {
     AuthClient,
     AuthEvent,
     AuthIdentity,
+    AuthOptions,
     MAX_EXTENSIONS,
     SERVICE_CONNECTION,
     SERVICE_USERAUTH,
@@ -43,6 +44,7 @@ import ssh.userauth {
     parse_pk_ok,
     parse_service_accept,
     parse_success,
+    sign_identity,
     signature_blob,
     signed_data,
 }
@@ -173,11 +175,12 @@ fn push_agent_identity(identities: @&Vec<AuthIdentity>, blob: [u8])
 
 [[test_helper]]
 fn take_queued<T: Agent>(client: @&AuthClient<T>) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
     match client.take_output()
-        Some(payload) => payload
+        Some(payload) => out.push_span(payload.expose())
         None =>
             assert false, "a message was queued"
-            vec_new<u8>()
+    out
 
 # Queue the service request; a failure fails the calling test.
 [[test_helper]]
@@ -637,12 +640,13 @@ fn new_client(seed: [32]u8) -> AuthClient<NoAgent>
     var identities: Vec<AuthIdentity> = vec_new<AuthIdentity>()
     push_identity(@&identities, seed, "alice@test")
     let client: AuthClient<NoAgent> = auth_new(NoAgent {}, "alice", SERVICE_CONNECTION,
-                                               identities)
+                                               identities, AuthOptions.new())
     client
 
 # A client with no usable identity and no agent.
 fn empty_client() -> AuthClient<NoAgent>
-    auth_new(NoAgent {}, "alice", SERVICE_CONNECTION, vec_new<AuthIdentity>())
+    auth_new(NoAgent {}, "alice", SERVICE_CONNECTION, vec_new<AuthIdentity>(),
+             AuthOptions.new())
 
 # The first identity's public blob.
 fn first_blob(seed: [32]u8) -> Vec<u8>
@@ -731,7 +735,7 @@ fn test_a_rejected_query_tries_the_next_identity() -> i32
     push_identity(@&identities, first, "first")
     push_identity(@&identities, second, "second")
     var client: AuthClient<NoAgent> = auth_new(NoAgent {}, "alice", SERVICE_CONNECTION,
-                                               identities)
+                                               identities, AuthOptions.new())
     client.set_session_id(test_session())
     start_client(@&client)
     let service: Vec<u8> = take_queued(@&client)
@@ -760,7 +764,7 @@ fn test_exhausted_identities_report_the_offered_methods() -> i32
     let service: Vec<u8> = take_queued(@&client)
     accept_service(@&client)
     take_queued(@&client)
-    let failure: Vec<u8> = failure_payload("publickey,password", true)
+    let failure: Vec<u8> = failure_payload("publickey,hostbased", true)
     match client.receive(51, span_from_vec<u8>(@failure))
         Ok(_) => pass
         Err(_) =>
@@ -771,7 +775,7 @@ fn test_exhausted_identities_report_the_offered_methods() -> i32
     match client.next_event()
         Some(event) => match event
             AuthEvent.Failed(methods, partial) =>
-                assert methods.eq("publickey,password"), "the methods"
+                assert methods.eq("publickey,hostbased"), "the methods"
                 assert partial, "partial success is reported"
             _ =>
                 assert false, "the event is Failed"
@@ -833,4 +837,37 @@ fn test_banner_and_ext_info_become_events() -> i32
             assert algs.eq("ssh-ed25519"), "the stored name-list"
         None =>
             assert false, "server-sig-algs is recorded"
+    0
+
+[[test]]
+fn test_sign_identity_signs_with_the_key_file() -> i32
+    let seed: [32]u8 = test_seed(12)
+    var identities: Vec<AuthIdentity> = vec_new<AuthIdentity>()
+    push_identity(@&identities, seed, "signer")
+    var agent: NoAgent = NoAgent {}
+    let data: [u8] = span_from_strview("the data a request signs")
+    let blob: Vec<u8> = first_blob(seed)
+    let public: [32]u8 = match public_from_blob(span_from_vec<u8>(@blob))
+        Some(value) => value
+        None =>
+            assert false, "the identity's blob holds an ed25519 key"
+            return 1
+    match sign_identity(@identities[0], @&agent, data)
+        Ok(signature) =>
+            assert signature.algorithm().eq(ALGORITHM_ED25519), "an ssh-ed25519 signature"
+            let raw: [u8] = signature.bytes()
+            assert raw.len == 64
+            var bytes: [64]u8
+            for i in 0..64
+                bytes[i] = raw[i]
+            let parsed: Ed25519Signature = Ed25519Signature.from_bytes(bytes)
+            match Ed25519PublicKey.from_bytes(public)
+                Ok(key) => match key.verify(data, @parsed)
+                    Ok(_) => pass
+                    Err(_) =>
+                        assert false, "the signature verifies under the identity's key"
+                Err(_) =>
+                    assert false, "the public key parses"
+        Err(_) =>
+            assert false, "a key-file identity signs without the agent"
     0
