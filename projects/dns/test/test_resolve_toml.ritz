@@ -43,9 +43,11 @@ fn good_config() -> String
     out.push_str("servers = [\"10.0.0.54\"]\n")
     out.push_str("\n[[profile]]\n")
     out.push_str("name = \"unrestricted\"\n")
+    out.push_str("id = 1\n")
     out.push_str("rules = [\".\"]\n")
     out.push_str("\n[[profile]]\n")
     out.push_str("name = \"corp\"\n")
+    out.push_str("id = 2\n")
     out.push_str("rules = [\"corp.example.com\"]\n")
     out.push_str("servers = [\"10.0.0.55\"]\n")
     out.push_str("\n[hosts]\n")
@@ -62,15 +64,41 @@ fn duplicate_rule_config() -> String
     out.push_str("servers = [\"10.0.0.2\"]\n")
     out
 
-# Two profiles with the same name; the second name is on line 6.
+# Two profiles with the same name; the second name is on line 7.
 fn duplicate_profile_config() -> String
     var out: String = string_from("[[profile]]\n")
     out.push_str("name = \"corp\"\n")
+    out.push_str("id = 2\n")
     out.push_str("rules = [\"corp.example.com\"]\n")
     out.push_str("\n[[profile]]\n")
     out.push_str("name = \"corp\"\n")
+    out.push_str("id = 3\n")
     out.push_str("rules = [\"other.example.com\"]\n")
     out
+
+# One profile `name` with `id_line` as its id line (empty: no id); the
+# profile's header is line 1, its name line 2 and its id line 3.
+fn one_profile(name: StrView, id_line: StrView) -> String
+    var out: String = string_from("[[profile]]\n")
+    out.push_str("name = \"")
+    out.push_str(name)
+    out.push_str("\"\n")
+    out.push_str(id_line)
+    out.push_str("rules = [\"corp.example.com\"]\n")
+    out
+
+# The name profile `number` has in the policy `text` parses to, or "" when
+# none has it.
+[[test_helper]]
+fn profile_named(text: StrView, number: u32) -> String
+    match parse_resolve_file(text)
+        Ok(file) =>
+            match file.policy().profile_name(number)
+                Some(name) => string_from(name)
+                None => string_from("")
+        Err(e) =>
+            assert false, "expected the config to parse"
+            e.describe()
 
 [[test]]
 fn test_resolve_file_default_is_the_dhcp_lease() -> i32
@@ -91,7 +119,7 @@ fn test_missing_file_means_dhcp_with_no_rules() -> i32
             assert file.uses_dhcp(), "DHCP is the default"
             assert file.policy().default_servers().len == 0, "no static servers"
             let nobody = file.policy().servers_for("host.example.com", "nobody")
-            assert nobody.is_none(), "no profiles"
+            assert nobody.is_none(), "no profile of that name"
             assert file.hosts_path().is_none(), "no hosts file"
         Err(_) =>
             assert false, "a missing file is not an error"
@@ -241,7 +269,7 @@ fn test_rule_servers_must_be_an_array() -> i32
 [[test]]
 fn test_duplicate_profile_reports_the_second_name() -> i32
     let text: String = duplicate_profile_config()
-    let want: StrView = "config line 6: duplicate profile 'corp'"
+    let want: StrView = "config line 7: duplicate profile 'corp'"
     assert error_text(text.as_view()).eq(want), "the profile and line"
     0
 
@@ -271,4 +299,96 @@ fn test_hosts_path_given_twice_is_an_error() -> i32
     let text: StrView = "hosts_path = \"a\"\n[hosts]\npath = \"b\"\n"
     let want: StrView = "config line 3: hosts path given twice"
     assert error_text(text).eq(want), "the duplicate and line"
+    0
+
+# ============================================================================
+# Profile numbers: the grant word names a profile by its id
+# ============================================================================
+
+[[test]]
+fn test_profile_ids_select_the_named_profiles() -> i32
+    let text: String = good_config()
+    assert profile_named(text.as_view(), 1).as_view().eq("unrestricted"), "id 1"
+    assert profile_named(text.as_view(), 2).as_view().eq("corp"), "id 2"
+    assert profile_named(text.as_view(), 3).as_view().eq(""), "no profile has id 3"
+    0
+
+# Number 0, a process spawned with no profile, is the built-in default: it
+# may ask for any name, through the shared rules and the default servers.
+[[test]]
+fn test_profile_zero_is_the_built_in_default() -> i32
+    let text: String = good_config()
+    assert profile_named(text.as_view(), 0).as_view().eq("default"), "id 0"
+    assert profile_named("", 0).as_view().eq("default"), "an empty file has it too"
+    match parse_resolve_file(text.as_view())
+        Ok(file) =>
+            let fallback: SocketAddr = addr("10.0.0.53:53")
+            match file.policy().servers_for("other.net", "default")
+                Some(servers) =>
+                    assert servers.len == 1, "one default server"
+                    assert servers[0].equals(@fallback), "the static default"
+                None =>
+                    assert false, "the default profile may ask for any name"
+        Err(_) =>
+            assert false, "the good config parses"
+    let missing: String = sandbox_path("resolve_toml_5133", "toml")
+    match load_resolve_file(missing.as_view())
+        Ok(file) =>
+            match file.policy().profile_name(0)
+                Some(name) =>
+                    assert name.eq("default"), "a missing file has it"
+                None =>
+                    assert false, "a missing file has the default profile"
+        Err(_) =>
+            assert false, "a missing file is not an error"
+    0
+
+# A file may declare `default` itself, at id 0, to restrict what a process
+# spawned with no profile may ask for.
+[[test]]
+fn test_a_declared_default_profile_replaces_the_built_in() -> i32
+    let text: String = one_profile("default", "id = 0\n")
+    match parse_resolve_file(text.as_view())
+        Ok(file) =>
+            let policy: @Policy = file.policy()
+            assert policy.servers_for("other.net", "default").is_none(), "restricted"
+            assert not policy.servers_for("a.corp.example.com", "default").is_none(), "its rules"
+        Err(e) =>
+            assert false, "a declared default profile parses"
+    0
+
+[[test]]
+fn test_a_profile_without_an_id_is_rejected() -> i32
+    let text: String = one_profile("corp", "")
+    assert error_text(text.as_view()).eq("config line 1: missing key 'id'"), "the header line"
+    0
+
+# An id is a whole number from 1 to 65535, the grant word's 16 bits; 0 is
+# the default profile's alone, and only 0 is.
+[[test]]
+fn test_a_bad_profile_id_is_rejected() -> i32
+    let want: StrView = "config line 3: bad value for 'id'"
+    let zero: String = one_profile("corp", "id = 0\n")
+    assert error_text(zero.as_view()).eq(want), "0 is the default's"
+    let big: String = one_profile("corp", "id = 65536\n")
+    assert error_text(big.as_view()).eq(want), "over 16 bits"
+    let negative: String = one_profile("corp", "id = -1\n")
+    assert error_text(negative.as_view()).eq(want), "negative"
+    let word: String = one_profile("corp", "id = \"two\"\n")
+    assert error_text(word.as_view()).eq(want), "not a number"
+    let renumbered: String = one_profile("default", "id = 4\n")
+    assert error_text(renumbered.as_view()).eq(want), "default is id 0"
+    let largest: String = one_profile("corp", "id = 65535\n")
+    assert profile_named(largest.as_view(), 65535).as_view().eq("corp"), "65535 is allowed"
+    0
+
+[[test]]
+fn test_a_duplicate_profile_id_reports_the_second() -> i32
+    var text: String = one_profile("corp", "id = 2\n")
+    text.push_str("\n[[profile]]\n")
+    text.push_str("name = \"kids\"\n")
+    text.push_str("id = 2\n")
+    text.push_str("rules = [\".\"]\n")
+    let want: StrView = "config line 8: duplicate profile id 2"
+    assert error_text(text.as_view()).eq(want), "the id and its line"
     0
