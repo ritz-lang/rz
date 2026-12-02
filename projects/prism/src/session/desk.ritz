@@ -10,6 +10,7 @@
 # or echoes text itself.
 
 import ritzlib.ct { ct_eq }
+import ritzlib.gvec { Vec, vec_with_cap }
 import ritzlib.span { Span }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
@@ -96,6 +97,62 @@ impl Secret
         all.secure_zero()
         self.len = 0
 
+# What was last painted at one grid position: the cell and whether it held
+# the cursor. The next paint redraws a cell only when this differs, so a
+# program that rewrites an unchanged screen (dash clears and repaints every
+# interval) costs the pixels it changed, not a whole 1080p frame.
+struct Painted
+    cell: Cell
+    cursor: bool
+    valid: bool             # a paint has recorded this position
+
+impl Painted
+    # Whether this record and `other` paint the same pixels of a cell.
+    fn same_as(self: @Painted, other: Painted) -> bool
+        self.valid and other.valid and
+            self.cursor == other.cursor and
+            self.cell.ch == other.cell.ch and
+            self.cell.attrs == other.cell.attrs and
+            self.cell.fg.eq(other.cell.fg) and
+            self.cell.bg.eq(other.cell.bg)
+
+# A screen position no paint has filled yet.
+fn unpainted() -> Painted
+    Painted { cell: Cell.blank(), cursor: false, valid: false }
+
+fn blank_painted(cols: i64, rows: i64) -> Vec<Painted>
+    var painted: Vec<Painted> = vec_with_cap<Painted>(cols * rows)
+    for _ in 0..cols * rows
+        painted.push(unpainted())
+    painted
+
+# The grid index of (row, col).
+fn cell_index(cols: i64, row: i64, col: i64) -> i64
+    row * cols + col
+
+# Whether the pixels under a cell are already its surface colour. A whole
+# frame fills the surface first; an incremental paint fills each changed
+# cell's own background.
+enum Backdrop
+    Filled
+    PerCell
+
+# One cell to paint: where it is, what it holds, and what is under it.
+struct CellPaint
+    cell: Cell
+    cursor: bool
+    row: i64
+    col: i64
+    surface: u32
+    backdrop: Backdrop
+
+# Where a glyph goes, in screen pixels, and the colours it is drawn in.
+struct GlyphPaint
+    x: i64
+    y: i64
+    bg: u32
+    fg: u32
+
 # The session one screen shows.
 pub struct Session
     phase: Phase
@@ -105,10 +162,11 @@ pub struct Session
     grid_x: i64             # the text grid origin: tile inner rect, or the login form
     grid_y: i64
     cells: Cells
+    painted: Vec<Painted>   # what is on the frame now, one per grid cell
     pass: Secret
     key_buf: [8]u8          # a scroll sequence arriving from the tty
     key_len: i64
-    stale: bool             # the whole screen must be painted, not only dirty rows
+    stale: bool             # the whole screen must be painted, not only the cells that changed
 
 impl Session
     # A session for a width-by-height screen, showing the splash.
@@ -129,6 +187,7 @@ impl Session
             grid_x: inner.left() as i64,
             grid_y: inner.top() as i64,
             cells: Cells.new(cols, rows),
+            painted: blank_painted(cols, rows),
             pass: Secret { bytes: [0; PASS_MAX], len: 0 },
             key_buf: [0; 8],
             key_len: 0,
@@ -160,6 +219,7 @@ impl Session
         self.height = h
         self.face = face
         self.cells.resize(cols, rows)
+        self.painted = blank_painted(cols, rows)
         self.place_grid()
         self.stale = true
 
@@ -312,9 +372,24 @@ fn paint_login<S: Scanout>(s: @&Session, out: @&S)
         fill_rows(out, 0, out.height(), SPLASH)
         let word: Rect = login_word_origin(s.width, s.height)
         paint_heading_at(out, word.left() as i64, word.top() as i64)
+    # A stale login filled the whole surface with SPLASH, so a cell on that
+    # surface needs no fill of its own.
+    let backdrop: Backdrop = if s.stale then Backdrop.Filled else Backdrop.PerCell
+    let cols: i64 = s.cells.cols()
     for row in 0..LOGIN_ROWS
-        for col in 0..s.cells.cols()
-            paint_cell(s, out, row, col, SPLASH)
+        for col in 0..cols
+            let cell: Cell = s.cells.cell_at(row, col)
+            let cursor: bool = s.cells.is_cursor(row, col)
+            let idx: i64 = cell_index(cols, row, col)
+            let was: Painted = s.painted[idx]
+            let now: Painted = Painted { cell: cell, cursor: cursor, valid: true }
+            if s.stale or not was.same_as(now)
+                let paint = CellPaint {
+                    cell: cell, cursor: cursor, row: row, col: col,
+                    surface: SPLASH, backdrop: backdrop,
+                }
+                paint_cell(s, out, @paint)
+                s.painted.set(idx, now)
 
 # The product word at screen (x0, y0), one coverage pixel per screen pixel.
 fn paint_heading_at<S: Scanout>(out: @&S, x0: i64, y0: i64)
@@ -388,9 +463,23 @@ fn paint_cells<S: Scanout>(s: @&Session, out: @&S)
     if s.stale
         paint_tile(s, out)
         rows = RowRange { lo: 0, hi: s.cells.rows() }
+    # paint_tile filled the tile, grid included, with TILE_BG.
+    let backdrop: Backdrop = if s.stale then Backdrop.Filled else Backdrop.PerCell
+    let cols: i64 = s.cells.cols()
     for row in rows.lo..rows.hi
-        for col in 0..s.cells.cols()
-            paint_cell(s, out, row, col, TILE_BG)
+        for col in 0..cols
+            let cell: Cell = s.cells.cell_at(row, col)
+            let cursor: bool = s.cells.is_cursor(row, col)
+            let idx: i64 = cell_index(cols, row, col)
+            let was: Painted = s.painted[idx]
+            let now: Painted = Painted { cell: cell, cursor: cursor, valid: true }
+            if s.stale or not was.same_as(now)
+                let paint = CellPaint {
+                    cell: cell, cursor: cursor, row: row, col: col,
+                    surface: TILE_BG, backdrop: backdrop,
+                }
+                paint_cell(s, out, @paint)
+                s.painted.set(idx, now)
 
 # The canvas, the tile's fill and its rounded rim. Away from the corners the
 # tile is a plain 1px ring around a fill, so those are three rect fills and
@@ -422,33 +511,56 @@ fn paint_corners<S: Scanout>(tile: @Tile, out: @&S)
             out.put(xl, yb, tile.colour(xl, yb))
             out.put(xr, yb, tile.colour(xr, yb))
 
-fn paint_cell<S: Scanout>(s: @Session, out: @&S, row: i64, col: i64, surface: u32)
-    let cell: Cell = s.cells.cell_at(row, col)
+fn paint_cell<S: Scanout>(s: @Session, out: @&S, p: @CellPaint)
+    let cell: Cell = p.cell
     let bold: bool = (cell.attrs & ATTR_BOLD) != 0
     var fg: u32 = if cell.fg.is_default() then INK else cell.fg.value(bold)
-    var bg: u32 = if cell.bg.is_default() then surface else cell.bg.value(false)
+    var bg: u32 = if cell.bg.is_default() then p.surface else cell.bg.value(false)
     if (cell.attrs & ATTR_REVERSE) != 0
         let swap: u32 = fg
         fg = bg
         bg = swap
     # The cursor is the same cell with its colours swapped: a block on a
     # blank insert point, and the glyph carved out of it on a character.
-    if s.cells.is_cursor(row, col)
+    if p.cursor
         let swap: u32 = fg
         fg = bg
         bg = swap
     let cw: i64 = s.face.cell_w()
     let ch: i64 = s.face.cell_h()
-    let x0: i64 = s.grid_x + col * cw
-    let y0: i64 = s.grid_y + row * ch
+    let x0: i64 = s.grid_x + p.col * cw
+    let y0: i64 = s.grid_y + p.row * ch
     # The cell is its background, then the glyph's coverage over it, one
-    # screen pixel per coverage level.
-    out.fill_rect(x0, y0, cw, ch, bg)
-    for gy in 0..ch
-        for gx in 0..cw
-            let a: u8 = s.face.coverage(cell.ch, gx, gy)
-            if a != 0
-                out.put(x0 + gx, y0 + gy, blend(bg, fg, a))
+    # screen pixel per coverage level. A whole-frame paint already filled
+    # the grid with the surface, so only a cell that differs fills again.
+    if p.backdrop == Backdrop.PerCell or bg != p.surface
+        out.fill_rect(x0, y0, cw, ch, bg)
+    if cell.ch != ' '
+        let glyph = GlyphPaint { x: x0, y: y0, bg: bg, fg: fg }
+        paint_glyph(s.face, cell.ch, @glyph, out)
     if (cell.attrs & ATTR_UNDERLINE) != 0
         for gx in 0..cw
             out.put(x0 + gx, y0 + ch - 1, fg)
+
+# `c`'s ink over the glyph's background, one screen pixel per coverage
+# level. The packed table is scanned a byte at a time, so the hot path has
+# no per-pixel call and no division. `bytes` holds exactly this glyph's
+# pixels, so every index below is inside it.
+fn paint_glyph<S: Scanout>(face: Face, c: u8, p: @GlyphPaint, out: @&S)
+    let cw: i64 = face.cell_w()
+    let ch: i64 = face.cell_h()
+    let packed = face.glyph(c)
+    let bytes = packed.bytes()
+    if bytes.len == 0
+        return
+    let first: i64 = packed.first_pixel()
+    for gy in 0..ch
+        let base: i64 = first + gy * cw
+        for gx in 0..cw
+            let at: i64 = base + gx
+            let byte: u8 = bytes[at >> 1]
+            let level: u8 = if (at & 1) == 0 then byte >> 4 else byte & 0x0F
+            if level != 0
+                let a: u8 = level * 17
+                let pixel: u32 = if a == 255 then p.fg else blend(p.bg, p.fg, a)
+                out.put(p.x + gx, p.y + gy, pixel)
