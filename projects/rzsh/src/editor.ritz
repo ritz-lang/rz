@@ -15,6 +15,12 @@ import common {
 }
 
 import shell { run_line }
+import complete {
+    Candidate, Action,
+    complete_word, word_start, first_word, path_prefix_len
+}
+import os { os_directory_names, os_default_path }
+import parse { var_lookup }
 import ritzlib.io { println }
 
 import ritzlib.termsession { Key, TermOut, term_out }
@@ -22,7 +28,11 @@ import ritzlib.sys { STDOUT }
 
 import history { history_add, history_up, history_down }
 
+import ritzlib.fs { is_dir }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 
 # What the read loop does after a key.
@@ -203,6 +213,125 @@ fn on_history_down()
         None => line_clear()
 
 # ============================================================================
+# Tab completion
+# ============================================================================
+# The names one TAB can complete to. `storage` owns the bytes the Candidate
+# views point into; the two live and drop together.
+struct Candidates
+    storage: Vec<String>
+    names: Vec<Candidate>
+
+fn candidates_new() -> Candidates
+    Candidates { storage: vec_new<String>(), names: vec_new<Candidate>() }
+
+# True when `names` already holds `name`: a command on two $PATH entries is
+# one candidate.
+fn has_name(names: @Vec<Candidate>, name: StrView) -> bool
+    for c in names
+        if c.name.eq(name)
+            return true
+    false
+
+impl Candidates
+    # Append `dir`'s entries. With `with_types`, each entry is tested for
+    # being a directory: completing a directory ends in '/'.
+    fn add_dir(self: @&Candidates, dir: StrView, with_types: bool) -> bool
+        var storage: String = string_new()
+        var views: Vec<StrView> = vec_new<StrView>()
+        let lookup: StrView = if dir.len == 0 then "." else dir
+        if not os_directory_names(lookup, @&storage, @&views)
+            return false
+        if not self.storage.push(storage)
+            return false
+        for name in views
+            if not has_name(@self.names, name)
+                var is_directory: bool = false
+                if with_types
+                    var full: String = string_new()
+                    full.push_str(dir)
+                    full.push_str(name)
+                    is_directory = is_dir(full.as_view())
+                if not self.names.push(Candidate { name: name, is_dir: is_directory })
+                    return false
+        true
+
+# The commands on the ':'-separated search path, each name once.
+fn command_candidates(search: StrView) -> Candidates
+    var set: Candidates = candidates_new()
+    var pos: i64 = 0
+    while pos <= search.len
+        let rest: StrView = search.skip(pos)
+        let end: i64 = rest.find_byte(':')
+        set.add_dir(rest.take(end), false)
+        if end >= rest.len
+            break
+        pos = pos + end + 1
+    set
+
+# The entries of the directory the word names, or of the current one.
+fn path_candidates(word: StrView) -> Candidates
+    var set: Candidates = candidates_new()
+    set.add_dir(word.take(path_prefix_len(word)), true)
+    set
+
+# The line edit a completed word needs: replace [start, old_cur) with `text`
+# and redraw from `start`.
+fn apply_replace(start: i64, old_cur: i64, text: String)
+    move_left(old_cur - start)
+    if not line_replace_before_cursor(start, text.as_view())
+        return
+    puts(line_view().skip(start))
+    clear_to_eol()
+    move_left(line_length() - line_cursor_pos())
+    g_tab_armed = false
+
+# Append `suffix` at the cursor and redraw the tail; a second TAB then lists.
+fn apply_extend(old_cur: i64, suffix: String)
+    if not line_replace_before_cursor(old_cur, suffix.as_view())
+        return
+    puts(line_view().skip(old_cur))
+    clear_to_eol()
+    move_left(line_length() - line_cursor_pos())
+    g_tab_armed = true
+
+# Show the candidates on a line of their own, then the prompt and line again.
+fn show_candidates(names: String)
+    println("")
+    puts(names.as_view())
+    println("")
+    print_prompt()
+    puts(line_view())
+    move_left(line_length() - line_cursor_pos())
+
+# TAB state: the previous TAB paused on an ambiguous word, so this one lists.
+var g_tab_armed: bool = false
+
+# Complete the word before the cursor from $PATH (the command position) or
+# from the directory the word names.
+fn on_tab() -> i32
+    let line: StrView = line_view()
+    let cur: i64 = line_cursor_pos()
+    let start: i64 = word_start(line, cur)
+    let word: StrView = line.take(cur).skip(start)
+    var set: Candidates = if first_word(line, start) and path_prefix_len(word) == 0
+        command_candidates(var_lookup("PATH").unwrap_or(os_default_path()))
+    else
+        path_candidates(word)
+    let action: Action = complete_word(word, span_from_vec(@set.names), g_tab_armed)
+    match action
+        Action.Replace { text } =>
+            apply_replace(start, cur, text)
+        Action.Extend { suffix } =>
+            apply_extend(cur, suffix)
+        Action.List { names } =>
+            show_candidates(names)
+        Action.Pending =>
+            g_tab_armed = true
+        Action.NoMatch =>
+            g_tab_armed = false
+    EDIT_CONTINUE
+
+# ============================================================================
 # Dispatch
 # ============================================================================
 
@@ -243,9 +372,18 @@ fn motion_key(key: Key) -> bool
         _ => return false
     return true
 
-# Handle one decoded key. Unhandled keys (Tab, Ctrl-W, Escape, ...) are
-# ignored. The line holds bytes, so text past ASCII is ignored too.
+fn key_is_tab(key: Key) -> bool
+    match key
+        Key.Tab => true
+        _ => false
+
+# Handle one decoded key. A key other than Tab ends any completion pending a
+# second TAB. Unhandled keys (Ctrl-W, Escape, ...) are ignored, and the line
+# holds bytes, so text past ASCII is ignored too.
 pub fn editor_handle_key(key: Key) -> i32
+    if key_is_tab(key)
+        return on_tab()
+    g_tab_armed = false
     match key
         Key.Char(c) =>
             if c < 128

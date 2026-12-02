@@ -399,3 +399,21 @@ def test_prism_image_stages_the_numbered_fixture():
     bins = {b["name"] for b in tomllib.loads((INDIUM / "ritz.toml").read_text())["bin"]}
     assert "numbered" in bins
     assert _prism_session().NUMBERED.startswith("slash t e s t slash n u m b e r e d spc")
+
+
+@pytest.mark.unit
+def test_boot_driver_drives_tab_completion_in_an_interactive_rzsh():
+    """The session runs each entered line as `rzsh -c`, so `/bin/rzsh` on
+    that line's pseudo-terminal gives a real editor there; while it runs
+    boot.ritz forwards the keys, so TAB reaches rzsh (AGAST #5470)."""
+    ps = _prism_session()
+    assert ps.RZSH_INTERACTIVE == "slash b i n slash r z s h ret"
+    assert ps.TAB_COMMAND.endswith(" tab"), "the command completion ends in TAB"
+    assert ps.TAB_PATH.endswith(" tab"), "the path completion ends in TAB"
+    assert ps.TAB_COMMAND.startswith("e c "), "ec<TAB>"
+    assert ps.TAB_PATH.startswith("c a t spc slash e t "), "cat /et<TAB>"
+    assert ps.TAB_COMMAND_TEXT == "rzsh> echo"
+    assert ps.TAB_PATH_TEXT == "rzsh> cat /etc/"
+    source = (INDIUM / "tools" / "prism_session.py").read_text()
+    assert 'phase = "tab-command"' in source
+    assert 'phase = "tab-path"' in source

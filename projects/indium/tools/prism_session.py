@@ -9,7 +9,9 @@ scaled by 2 when the frame is at least 640 wide. This is not the kernel
 
 Polls screendumps and, in order, requires a filled splash, a login naming
 harland, a wrong password that stays on that login, the password harland,
-then a terminal, then `echo hi` showing a line `hi` and a prompt, then
+then a terminal, then an interactive rzsh on the line's pseudo-terminal
+completing `ec<TAB>` to `echo` and `cat /et<TAB>` to `/etc/`, then `echo hi`
+showing a line `hi` and a prompt, then
 `/bin/prism_demo` owning the frame: its triangle must stay untouched until
 the next key, when the session restores the terminal, then buddhafinger
 drawing its NORMAL status line (a full-screen program, which works only
@@ -66,6 +68,17 @@ EXIT_SETUP = 3
 WRONG = "n o p e ret"
 PASSWORD = "h a r l a n d ret"
 ECHO = "e c h o spc h i ret"
+# The session runs each entered line as `rzsh -c`. `/bin/rzsh` as a line
+# starts a real interactive editor on the line's pseudo-terminal, and while
+# it runs boot.ritz forwards the console's keys to that pty (AGAST #5470):
+# a TAB then reaches rzsh's editor, which completes a command from $PATH
+# (`ec` -> `echo`) and a path argument (`/et` -> `/etc/`).
+RZSH_INTERACTIVE = "slash b i n slash r z s h ret"
+TAB_COMMAND = "e c tab"
+TAB_COMMAND_TEXT = "rzsh> echo"
+TAB_PATH = "c a t spc slash e t tab"
+TAB_PATH_TEXT = "rzsh> cat /etc/"
+EXIT_SHELL = "e x i t ret"
 # The graphics demo, run from the terminal. It maps the frame for itself,
 # so its triangle must stay until the next key restores the session
 # (AGAST #5444). `_` is shift-minus on the guest's keyboard.
@@ -430,6 +443,54 @@ def watch(args: argparse.Namespace) -> int:
                 if terminal_ready(lines) and not has_line(lines, "hi"):
                     save(shots, "terminal", shot, text)
                     print("TERMINAL")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(RZSH_INTERACTIVE))
+                    phase = "shell"
+                time.sleep(0.1)
+                continue
+            if phase == "shell":
+                # The interactive rzsh is up once its own prompt is the last
+                # line and the line that started it is above (the desk's old
+                # prompt is not enough: keys sent too early would be typed
+                # into the desk, not forwarded to the pty).
+                if has_line(lines, "rzsh> /bin/rzsh") and last_line_is(lines, "rzsh>"):
+                    save(shots, "shell", shot, text)
+                    print("SHELL interactive rzsh")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(TAB_COMMAND))
+                    phase = "tab-command"
+                time.sleep(0.1)
+                continue
+            if phase == "tab-command":
+                if last_line_is(lines, TAB_COMMAND_TEXT):
+                    save(shots, "tab-command", shot, text)
+                    print("TAB completed a command")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(CTRL_C))
+                    phase = "tab-command-clear"
+                time.sleep(0.1)
+                continue
+            if phase == "tab-command-clear":
+                if last_line_is(lines, "rzsh>"):
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(TAB_PATH))
+                    phase = "tab-path"
+                time.sleep(0.1)
+                continue
+            if phase == "tab-path":
+                if last_line_is(lines, TAB_PATH_TEXT):
+                    save(shots, "tab-path", shot, text)
+                    print("TAB completed a path")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(CTRL_C))
+                    phase = "tab-path-clear"
+                time.sleep(0.1)
+                continue
+            if phase == "tab-path-clear":
+                if last_line_is(lines, "rzsh>"):
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(EXIT_SHELL))
+                    phase = "shell-exit"
+                time.sleep(0.1)
+                continue
+            if phase == "shell-exit":
+                if has_line(lines, "Goodbye!") and lines_end_at_prompt(lines):
+                    save(shots, "shell-exit", shot, text)
+                    print("SHELL exited")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ECHO))
                     phase = "echo"
                 time.sleep(0.1)

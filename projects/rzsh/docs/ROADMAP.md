@@ -16,6 +16,7 @@ This document outlines the feature roadmap for rzsh, covering terminal improveme
 | External commands | ✓ | ✓ | fork+execve / spawn_args |
 | Directory listing | ✓ | ✓ | getdents64 / sys_readdir |
 | Screen clear (ESC codes) | ✓ | ✓ | ANSI escape sequences |
+| Tab completion | ✓ | ✓ | $PATH and paths; a directory completes with '/' |
 
 ### What We're Missing
 
@@ -23,7 +24,6 @@ This document outlines the feature roadmap for rzsh, covering terminal improveme
 |---------|----------|------------------------|
 | Arrow key navigation | High | No (escape sequence parsing) |
 | Command history | High | No (userspace buffer) |
-| Tab completion | Medium | sys_stat or equivalent |
 | Raw mode terminal | High | sys_ioctl (Linux), sys_tty_* (Harland) |
 | Working directory (cd) | High | sys_chdir, sys_getcwd |
 | Environment variables | Medium | Userspace only |
@@ -31,6 +31,31 @@ This document outlines the feature roadmap for rzsh, covering terminal improveme
 | Redirection | Medium | sys_dup2, file I/O |
 | Job control (bg/fg) | Low | Signals, process groups |
 | Signal handling | Low | sys_rt_sigaction |
+
+---
+
+## Tab completion
+
+TAB completes the word before the cursor. At the command position (the first
+word) the candidates are the names on `$PATH`, so `ec<TAB>` becomes `echo `.
+Anywhere else, or when the word contains a `/`, they are the entries of the
+directory the word names (the current directory when it names none):
+`cat /et<TAB>` becomes `cat /etc/`. A directory completes with a trailing `/`;
+a file or command with a space.
+
+An ambiguous stem extends the word to the candidates' longest common prefix.
+A second TAB on a word that is still ambiguous lists the candidates. Any
+other key ends that pending second TAB.
+
+The matcher is pure (`src/complete.ritz`): it takes the candidate names and
+returns what to do, so the unit test in `test/test_complete.ritz` needs no
+kernel. The editor (`src/editor.ritz`) gathers the names with
+`os_directory_names`, and `ritzlib.fs.is_dir` decides the trailing slash. TAB
+arrives as `Key.Tab` from the tty's line discipline, the same path history
+keys take; no terminal query is needed. The Prism boot session proves it end
+to end: it starts an interactive `/bin/rzsh` on the line's pseudo-terminal,
+types `ec<TAB>` and `cat /et<TAB>`, and reads the completed lines back from
+the frame.
 
 ---
 
