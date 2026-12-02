@@ -56,6 +56,9 @@ replaced by a new one.
 `projects/indium/tools/test_prism_boot.sh` drives it in QEMU. These images
 need a booted Harland; they do not run on the host.
 
+The session's baked text face, its cell grid and how to change the size are
+in [docs/FONT.md](docs/FONT.md).
+
 The host binary `prism_vk` is the cube on Ritz's software Vulkan device
 (the mesh, an MVP, an offscreen readback). It is not the session.
 See [docs/VULKAN.md](docs/VULKAN.md).
