@@ -1,0 +1,128 @@
+# lib/jpeg_idct.ritz - the 8x8 inverse DCT of a baseline JPEG block.
+#
+# The slow-but-accurate integer IDCT of the Independent JPEG Group
+# (jidctint.c, the Loeffler-Ligtenberg-Moschytz algorithm with 13-bit
+# constants): libjpeg's default, so a decode is byte-for-byte what libjpeg and
+# libjpeg-turbo produce. Columns first, keeping PASS1_BITS of extra
+# precision, then rows, then a level shift of +128 and a clamp to 0..255.
+
+const DCT_SIZE: i64 = 8
+pub const BLOCK_LEN: i64 = 64
+
+const CONST_BITS: i64 = 13
+const PASS1_BITS: i64 = 2
+const CENTER_SAMPLE: i64 = 128
+# The 2-D transform leaves its output 8 times too large.
+const OUTPUT_SCALE_BITS: i64 = 3
+const MAX_SAMPLE: i64 = 255
+
+# A dequantized coefficient is clamped to this magnitude, far past any a real
+# 8-bit image has, so corrupt data cannot overflow the products below.
+const MAX_COEFFICIENT: i64 = 1048576
+
+# The constants of jidctint.c: FIX(x) = round(x * 2^13).
+const FIX_0_298631336: i64 = 2446
+const FIX_0_390180644: i64 = 3196
+const FIX_0_541196100: i64 = 4433
+const FIX_0_765366865: i64 = 6270
+const FIX_0_899976223: i64 = 7373
+const FIX_1_175875602: i64 = 9633
+const FIX_1_501321110: i64 = 12299
+const FIX_1_847759065: i64 = 15137
+const FIX_1_961570560: i64 = 16069
+const FIX_2_053119869: i64 = 16819
+const FIX_2_562915447: i64 = 20995
+const FIX_3_072711026: i64 = 25172
+
+
+# `x` divided by 2^n, rounded half up.
+fn descale(x: i64, n: i64) -> i64
+    (x + (1 << (n - 1))) >> n
+
+
+fn clamp_coefficient(v: i64) -> i64
+    if v > MAX_COEFFICIENT
+        return MAX_COEFFICIENT
+    if v < -MAX_COEFFICIENT
+        return -MAX_COEFFICIENT
+    v
+
+
+# The eight outputs of the 1-D IDCT of `x0..x7` scaled by 2^CONST_BITS,
+# before descaling, as jidctint.c's even and odd parts compute them.
+struct Butterfly
+    out: [8]i64
+
+
+fn idct_1d(x0: i64, x1: i64, x2: i64, x3: i64, x4: i64, x5: i64, x6: i64, x7: i64) -> Butterfly
+    let z1: i64 = (x2 + x6) * FIX_0_541196100
+    let even2: i64 = z1 - x6 * FIX_1_847759065
+    let even3: i64 = z1 + x2 * FIX_0_765366865
+    let even0: i64 = (x0 + x4) << CONST_BITS
+    let even1: i64 = (x0 - x4) << CONST_BITS
+    let t10: i64 = even0 + even3
+    let t13: i64 = even0 - even3
+    let t11: i64 = even1 + even2
+    let t12: i64 = even1 - even2
+
+    let o1: i64 = x7 + x1
+    let o2: i64 = x5 + x3
+    let o3: i64 = x7 + x3
+    let o4: i64 = x5 + x1
+    let z5: i64 = (o3 + o4) * FIX_1_175875602
+    let p1: i64 = -o1 * FIX_0_899976223
+    let p2: i64 = -o2 * FIX_2_562915447
+    let p3: i64 = -o3 * FIX_1_961570560 + z5
+    let p4: i64 = -o4 * FIX_0_390180644 + z5
+    let odd0: i64 = x7 * FIX_0_298631336 + p1 + p3
+    let odd1: i64 = x5 * FIX_2_053119869 + p2 + p4
+    let odd2: i64 = x3 * FIX_3_072711026 + p2 + p3
+    let odd3: i64 = x1 * FIX_1_501321110 + p1 + p4
+
+    Butterfly { out: [
+        t10 + odd3, t11 + odd2, t12 + odd1, t13 + odd0,
+        t13 - odd0, t12 - odd1, t11 - odd2, t10 - odd3,
+    ] }
+
+
+# Inverse-transforms `coefficients` (natural order, already dequantized) and
+# writes the 8x8 samples into `plane` at `origin`, rows `stride` apart. The
+# caller sizes `plane` to hold the whole block.
+pub fn idct_block(coefficients: @[64]i64, plane: [u8], origin: i64, stride: i64)
+    var work: [64]i64 = [0; 64]
+    for col in 0..DCT_SIZE
+        let c: @[64]i64 = coefficients
+        var ac_zero: bool = true
+        for row in 1..DCT_SIZE
+            if c[row * DCT_SIZE + col] != 0
+                ac_zero = false
+        if ac_zero
+            let dc: i64 = clamp_coefficient(c[col]) << PASS1_BITS
+            for row in 0..DCT_SIZE
+                work[row * DCT_SIZE + col] = dc
+        else
+            let b: Butterfly = idct_1d(
+                clamp_coefficient(c[col]), clamp_coefficient(c[DCT_SIZE + col]),
+                clamp_coefficient(c[2 * DCT_SIZE + col]), clamp_coefficient(c[3 * DCT_SIZE + col]),
+                clamp_coefficient(c[4 * DCT_SIZE + col]), clamp_coefficient(c[5 * DCT_SIZE + col]),
+                clamp_coefficient(c[6 * DCT_SIZE + col]), clamp_coefficient(c[7 * DCT_SIZE + col]))
+            for row in 0..DCT_SIZE
+                work[row * DCT_SIZE + col] = descale(b.out[row], CONST_BITS - PASS1_BITS)
+
+    for row in 0..DCT_SIZE
+        let w: i64 = row * DCT_SIZE
+        let b: Butterfly = idct_1d(
+            work[w], work[w + 1], work[w + 2], work[w + 3],
+            work[w + 4], work[w + 5], work[w + 6], work[w + 7])
+        let out: i64 = origin + row * stride
+        for col in 0..DCT_SIZE
+            let v: i64 = descale(b.out[col], CONST_BITS + PASS1_BITS + OUTPUT_SCALE_BITS)
+            plane[out + col] = clamp_sample(v + CENTER_SAMPLE)
+
+
+fn clamp_sample(v: i64) -> u8
+    if v < 0
+        return 0
+    if v > MAX_SAMPLE
+        return MAX_SAMPLE as u8
+    v as u8

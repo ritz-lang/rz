@@ -136,6 +136,7 @@ summary. Two directories under `projects/` are deliberately not among them:
 | **prism** | Display server — Wayland-inspired compositor, GPU framebuffer, window management |
 | **angelo** | Font rendering — TrueType/OpenType parsing, hinting, subpixel rendering |
 | **iris** | Rendering engine — layout, paint, hit testing, display lists |
+| **imaging** | Image codecs — PNG decode and encode, baseline JPEG decode, to RGBA8 |
 
 ### Browser Stack
 
@@ -185,7 +186,7 @@ AGAST #3609, lexis since #3689, re-checked 2026-11-18).
 │  cryptosec  │  squeeze  │  http  │  mausoleum  │  tome          │
 ├─────────────────────────────────────────────────────────────────┤
 │                     Graphics & Display                           │
-│  prism (compositor)  │  angelo (fonts)  │  iris (rendering)     │
+│  prism (compositor) │ angelo (fonts) │ iris (render) │ imaging  │
 ├─────────────────────────────────────────────────────────────────┤
 │                        OS / Kernel                               │
 │  harland (microkernel)  │  goliath (filesystem)  │  indium      │

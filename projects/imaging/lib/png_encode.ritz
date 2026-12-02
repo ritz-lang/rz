@@ -1,0 +1,82 @@
+# lib/png_encode.ritz - an RGBA8 Image to PNG bytes.
+#
+# Writes 8-bit RGB when every pixel is opaque and 8-bit RGBA otherwise,
+# sequential rows, each row with the filter png_filter judges cheapest, the
+# whole image data deflated by squeeze in one IDAT chunk. The output decodes
+# back to the same pixels.
+
+import ritzlib.gvec { Vec, vec_with_cap }
+import ritzlib.result { Result }
+import ritzlib.span { span_empty }
+
+import squeeze.compress { Level, zlib_encode }
+
+import image { Image, ImageError, RGBA_BYTES }
+import png_chunk { CHUNK_IDAT, CHUNK_IEND, CHUNK_IHDR, append_chunk, append_signature }
+import png_filter { Filter, choose_filter }
+import png_header { ColourType, IHDR_LEN, Interlace, PngHeader }
+
+const BIT_DEPTH_8: i64 = 8
+const RGB_BYTES: i64 = 3
+
+# Signature and the IHDR, IDAT and IEND chunks' fixed bytes, rounded up.
+const FILE_OVERHEAD: i64 = 64
+
+
+# `img` as a PNG file the caller owns. Compression when deflate fails,
+# OutOfMemory when the output cannot be allocated.
+pub fn png_encode(img: @Image) -> Result<Vec<u8>, ImageError>
+    let opaque: bool = img.is_opaque()
+    let colour: ColourType = if opaque then ColourType.Rgb else ColourType.RgbAlpha
+    let pixel_bytes: i64 = if opaque then RGB_BYTES else RGBA_BYTES
+    let row_len: i64 = img.width * pixel_bytes
+
+    var samples: Vec<u8> = vec_with_cap<u8>(img.height * row_len)
+    if not append_samples(@&samples, img, pixel_bytes)
+        return Err(ImageError.OutOfMemory)
+    let rows: [u8] = samples[0..samples.len()]
+
+    var raw: Vec<u8> = vec_with_cap<u8>(img.height * (row_len + 1))
+    for y in 0..img.height
+        let row: [u8] = rows[(y * row_len)..((y + 1) * row_len)]
+        let prior: [u8] = if y == 0 then rows[0..0] else rows[((y - 1) * row_len)..(y * row_len)]
+        let filter: Filter = choose_filter(row, prior, pixel_bytes)
+        if not filter.append_row(@&raw, row, prior, pixel_bytes)
+            return Err(ImageError.OutOfMemory)
+
+    let compressed: Vec<u8> = match zlib_encode(raw[0..raw.len()], Level.Default)
+        Ok(out) => out
+        Err(e) => return Err(ImageError.Compression(e))
+
+    var out: Vec<u8> = vec_with_cap<u8>(compressed.len() + FILE_OVERHEAD)
+    let header: PngHeader = PngHeader {
+        width: img.width,
+        height: img.height,
+        bit_depth: BIT_DEPTH_8,
+        colour: colour,
+        interlace: Interlace.Sequential,
+    }
+    let ihdr: [IHDR_LEN]u8 = header.ihdr_bytes()
+    let empty: [u8] = span_empty<u8>()
+    if not append_signature(@&out)
+        return Err(ImageError.OutOfMemory)
+    if not append_chunk(@&out, CHUNK_IHDR, @ihdr)
+        return Err(ImageError.OutOfMemory)
+    if not append_chunk(@&out, CHUNK_IDAT, compressed[0..compressed.len()])
+        return Err(ImageError.OutOfMemory)
+    if not append_chunk(@&out, CHUNK_IEND, empty)
+        return Err(ImageError.OutOfMemory)
+    Ok(out)
+
+
+# Appends every pixel of `img`, top row first: the first `pixel_bytes` of
+# its RGBA (RGB or RGBA). False when `out` cannot grow.
+fn append_samples(out: @&Vec<u8>, img: @Image, pixel_bytes: i64) -> bool
+    let pixels: [u8] = img.bytes()
+    var at: i64 = 0
+    while at < pixels.len
+        for i in 0..pixel_bytes
+            if not out.push(pixels[at + i])
+                return false
+        at += RGBA_BYTES
+    true

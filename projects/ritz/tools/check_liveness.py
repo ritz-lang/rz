@@ -98,10 +98,6 @@ RITZLIB_ALLOWLIST = {
     "fs/temp.ritz": "TempDir/TempFile scratch paths (AGAST #5242); its first "
                     "production importers are Deckard's checkout (epic #5181) "
                     "and squeeze, landing with them",
-    "crc32.ritz": "the shared CRC-32 and CRC-32C checksums for Deckard's pack "
-                  "index v2, gzip and zip (AGAST #5236); the callers migrate "
-                  "in follow-up cards, since squeeze and cryptosec have rooms "
-                  "running",
 }
 
 # A `.ritz` file with one of these as a directory component, or named test_*,

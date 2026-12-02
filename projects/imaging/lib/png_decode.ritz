@@ -1,0 +1,307 @@
+# lib/png_decode.ritz - PNG bytes to an RGBA8 Image.
+#
+# Reads the chunks (png_chunk), the header (png_header), the palette and its
+# transparency, inflates the joined IDAT data with squeeze, reverses each
+# row's filter (png_filter) and expands every pixel to RGBA8. All bit depths
+# and colour types of the PNG spec are read, sequential or Adam7-interlaced.
+# A 16-bit sample keeps its high byte; a 1, 2 or 4-bit grey is scaled to the
+# full 0..255 range. Ancillary chunks other than tRNS are skipped.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import squeeze.decompress { zlib_decode }
+
+import image { Image, ImageError, Rgba }
+import png_chunk { Chunk, ChunkReader, CHUNK_IDAT, CHUNK_IEND, CHUNK_IHDR, CHUNK_PLTE, CHUNK_TRNS }
+import png_filter { Filter }
+import png_header { ColourType, Interlace, PngHeader, parse_ihdr }
+
+const PALETTE_ENTRY_BYTES: i64 = 3
+const MAX_PALETTE_ENTRIES: i64 = 256
+const GREY_KEY_BYTES: i64 = 2
+const RGB_KEY_BYTES: i64 = 6
+const OPAQUE: u8 = 255
+const SIXTEEN_BITS: i64 = 16
+const EIGHT_BITS: i64 = 8
+const MAX_SAMPLE_8: i64 = 255
+
+
+# One pass over the image: every `dx`-th column from `x0`, every `dy`-th row
+# from `y0`. A sequential image is the single pass (0, 0, 1, 1).
+struct Pass
+    x0: i64
+    y0: i64
+    dx: i64
+    dy: i64
+
+
+impl Pass
+    # Columns this pass covers in an image `width` wide.
+    fn width(self: @Pass, width: i64) -> i64
+        if width <= self.x0 then 0 else (width - self.x0 + self.dx - 1) / self.dx
+
+    # Rows this pass covers in an image `height` high.
+    fn height(self: @Pass, height: i64) -> i64
+        if height <= self.y0 then 0 else (height - self.y0 + self.dy - 1) / self.dy
+
+
+const SEQUENTIAL: Pass = Pass { x0: 0, y0: 0, dx: 1, dy: 1 }
+
+# Adam7's seven passes (PNG spec, 8.2).
+const ADAM7: [7]Pass = [
+    Pass { x0: 0, y0: 0, dx: 8, dy: 8 },
+    Pass { x0: 4, y0: 0, dx: 8, dy: 8 },
+    Pass { x0: 0, y0: 4, dx: 4, dy: 8 },
+    Pass { x0: 2, y0: 0, dx: 4, dy: 4 },
+    Pass { x0: 0, y0: 2, dx: 2, dy: 4 },
+    Pass { x0: 1, y0: 0, dx: 2, dy: 2 },
+    Pass { x0: 0, y0: 1, dx: 1, dy: 2 },
+]
+
+
+# The colour a transparent grey or RGB pixel has, in raw sample values: a
+# pixel equal to it decodes with alpha 0. Grey uses `r` alone.
+struct ColourKey
+    r: i64
+    g: i64
+    b: i64
+
+
+# Everything besides the rows that turns samples into RGBA.
+struct PixelFormat
+    header: PngHeader
+    palette: Vec<Rgba>          # PLTE's colours, alpha from tRNS
+    key: Option<ColourKey>      # tRNS for grey or RGB
+
+
+# Decode the PNG in `bytes` to RGBA8. The image owns its pixels; `bytes` is
+# only borrowed.
+#
+# Errors: UnknownFormat without the PNG signature; Truncated when the file
+# ends before IEND; BadChecksum for a chunk whose CRC is wrong; BadHeader and
+# BadDimensions for an IHDR outside the spec or the limits; MissingChunk when
+# IHDR is not first, or IDAT or a needed PLTE is absent; Unsupported for an
+# unknown critical chunk; BadPalette for a malformed palette or an index past
+# it; BadFilter for an unknown row filter; Compression when the image data
+# does not inflate; BadImageData when it inflates to the wrong size.
+pub fn png_decode(bytes: [u8]) -> Result<Image, ImageError>
+    var reader: ChunkReader = ChunkReader.new(bytes)?
+    let first: Chunk = reader.next()?
+    if first.kind != CHUNK_IHDR
+        return Err(ImageError.MissingChunk("IHDR is not the first chunk"))
+    let header: PngHeader = parse_ihdr(first.data)?
+
+    var format: PixelFormat = PixelFormat { header: header, palette: vec_new<Rgba>(), key: None }
+    var idat: Vec<u8> = vec_new<u8>()
+    loop
+        let chunk: Chunk = reader.next()?
+        if chunk.kind == CHUNK_IEND
+            break
+        if chunk.kind == CHUNK_IDAT
+            if not idat.push_span(chunk.data)
+                return Err(ImageError.OutOfMemory)
+        else if chunk.kind == CHUNK_PLTE
+            format.palette = parse_palette(chunk.data)?
+        else if chunk.kind == CHUNK_TRNS
+            apply_transparency(@&format, chunk.data)?
+        else if chunk.kind == CHUNK_IHDR
+            return Err(ImageError.BadHeader)
+        else if not chunk.is_ancillary()
+            return Err(ImageError.Unsupported("an unknown critical PNG chunk"))
+
+    if idat.is_empty()
+        return Err(ImageError.MissingChunk("no IDAT chunk"))
+    if is_palette(header.colour) and format.palette.is_empty()
+        return Err(ImageError.MissingChunk("no PLTE chunk for a palette image"))
+
+    let raw_len: i64 = stored_len(@header)
+    var raw: Vec<u8> = match zlib_decode(idat[0..idat.len()], raw_len)
+        Ok(out) => out
+        Err(e) => return Err(ImageError.Compression(e))
+    if raw.len() != raw_len
+        return Err(ImageError.BadImageData)
+
+    var img: Image = Image.blank(header.width, header.height)?
+    let data: [u8] = raw[0..raw.len()]
+    match header.interlace
+        Interlace.Sequential =>
+            decode_pass(@format, SEQUENTIAL, data, @&img)?
+        Interlace.Adam7 =>
+            var at: i64 = 0
+            for pass in ADAM7
+                at += decode_pass(@format, pass, data[at..data.len], @&img)?
+    Ok(img)
+
+
+fn is_palette(colour: ColourType) -> bool
+    match colour
+        ColourType.Palette => true
+        _ => false
+
+
+# Bytes the inflated image data must hold: every pass's rows, each one filter
+# byte and its samples. An empty pass stores nothing, not even filter bytes.
+fn stored_len(header: @PngHeader) -> i64
+    match header.interlace
+        Interlace.Sequential => pass_len(header, SEQUENTIAL)
+        Interlace.Adam7 =>
+            var total: i64 = 0
+            for pass in ADAM7
+                total += pass_len(header, pass)
+            total
+
+
+fn pass_len(header: @PngHeader, pass: Pass) -> i64
+    let w: i64 = pass.width(header.width)
+    let h: i64 = pass.height(header.height)
+    if w == 0 or h == 0
+        return 0
+    h * (1 + header.row_bytes(w))
+
+
+# PLTE's entries, each opaque until tRNS says otherwise. BadPalette when its
+# length is not a whole number of entries between 1 and 256.
+fn parse_palette(data: [u8]) -> Result<Vec<Rgba>, ImageError>
+    let n: i64 = data.len / PALETTE_ENTRY_BYTES
+    if data.len % PALETTE_ENTRY_BYTES != 0 or n < 1 or n > MAX_PALETTE_ENTRIES
+        return Err(ImageError.BadPalette)
+    var palette: Vec<Rgba> = vec_new<Rgba>()
+    for i in 0..n
+        let at: i64 = i * PALETTE_ENTRY_BYTES
+        if not palette.push(Rgba { r: data[at], g: data[at + 1], b: data[at + 2], a: OPAQUE })
+            return Err(ImageError.OutOfMemory)
+    Ok(palette)
+
+
+# Applies tRNS: per-entry alpha for a palette image, a transparent colour key
+# for grey or RGB. BadPalette when it names more entries than PLTE has (or
+# comes before PLTE); BadHeader when a key has the wrong length. A colour type
+# that already has alpha ignores it.
+fn apply_transparency(format: @&PixelFormat, data: [u8]) -> Result<(), ImageError>
+    match format.header.colour
+        ColourType.Palette =>
+            if data.len > format.palette.len()
+                return Err(ImageError.BadPalette)
+            for i in 0..data.len
+                var entry: Rgba = format.palette[i]
+                entry.a = data[i]
+                format.palette[i] = entry
+        ColourType.Grey =>
+            if data.len != GREY_KEY_BYTES
+                return Err(ImageError.BadHeader)
+            let grey: i64 = read_u16(data, 0)
+            format.key = Some(ColourKey { r: grey, g: grey, b: grey })
+        ColourType.Rgb =>
+            if data.len != RGB_KEY_BYTES
+                return Err(ImageError.BadHeader)
+            let r: i64 = read_u16(data, 0)
+            let g: i64 = read_u16(data, 2)
+            let b: i64 = read_u16(data, 4)
+            format.key = Some(ColourKey { r: r, g: g, b: b })
+        ColourType.GreyAlpha => pass
+        ColourType.RgbAlpha => pass
+    Ok(())
+
+
+fn read_u16(data: [u8], at: i64) -> i64
+    ((data[at] as i64) << 8) | (data[at + 1] as i64)
+
+
+# Reverses the filters of one pass's rows, which start at `data[0]`, and
+# writes its pixels into `img`. Returns the bytes the pass took.
+fn decode_pass(
+    format: @PixelFormat,
+    pass: Pass,
+    data: [u8],
+    img: @&Image,
+) -> Result<i64, ImageError>
+    let header: @PngHeader = @format.header
+    let w: i64 = pass.width(header.width)
+    let h: i64 = pass.height(header.height)
+    if w == 0 or h == 0
+        return Ok(0)
+    let row_len: i64 = header.row_bytes(w)
+    let stride: i64 = header.filter_stride()
+    var prior: [u8] = data[0..0]
+    for r in 0..h
+        let at: i64 = r * (1 + row_len)
+        let filter: Filter = match Filter.from(data[at])
+            Some(f) => f
+            None => return Err(ImageError.BadFilter(data[at]))
+        let row: [u8] = data[(at + 1)..(at + 1 + row_len)]
+        filter.unfilter(row, prior, stride)
+        let y: i64 = pass.y0 + r * pass.dy
+        for c in 0..w
+            let x: i64 = pass.x0 + c * pass.dx
+            let p: Rgba = pixel_of(format, row, c)?
+            img.set_pixel(x, y, p)
+        prior = row
+    Ok(h * (1 + row_len))
+
+
+# Sample `k` of a reversed row, as its raw value (0..2^depth - 1).
+fn sample(row: [u8], k: i64, depth: i64) -> i64
+    if depth == SIXTEEN_BITS
+        return read_u16(row, k * 2)
+    if depth == EIGHT_BITS
+        return row[k] as i64
+    let bit: i64 = k * depth
+    let byte: i64 = row[bit / EIGHT_BITS] as i64
+    let shift: i64 = EIGHT_BITS - depth - bit % EIGHT_BITS
+    (byte >> shift) & ((1 << depth) - 1)
+
+
+# A raw sample value scaled to 0..255: the high byte of a 16-bit sample, a
+# 1, 2 or 4-bit sample stretched over the range.
+fn to_8bit(v: i64, depth: i64) -> u8
+    if depth == SIXTEEN_BITS
+        return (v >> 8) as u8
+    if depth == EIGHT_BITS
+        return v as u8
+    (v * MAX_SAMPLE_8 / ((1 << depth) - 1)) as u8
+
+
+# Pixel `c` of a reversed row as RGBA. BadPalette for an index past PLTE.
+fn pixel_of(format: @PixelFormat, row: [u8], c: i64) -> Result<Rgba, ImageError>
+    let depth: i64 = format.header.bit_depth
+    let first: i64 = c * format.header.colour.channels()
+    match format.header.colour
+        ColourType.Palette =>
+            let index: i64 = sample(row, first, depth)
+            if index >= format.palette.len()
+                return Err(ImageError.BadPalette)
+            Ok(format.palette[index])
+        ColourType.Grey =>
+            let v: i64 = sample(row, first, depth)
+            let g: u8 = to_8bit(v, depth)
+            Ok(Rgba { r: g, g: g, b: g, a: key_alpha(format, v, v, v) })
+        ColourType.GreyAlpha =>
+            let g: u8 = to_8bit(sample(row, first, depth), depth)
+            Ok(Rgba { r: g, g: g, b: g, a: to_8bit(sample(row, first + 1, depth), depth) })
+        ColourType.Rgb =>
+            let r: i64 = sample(row, first, depth)
+            let g: i64 = sample(row, first + 1, depth)
+            let b: i64 = sample(row, first + 2, depth)
+            Ok(Rgba {
+                r: to_8bit(r, depth),
+                g: to_8bit(g, depth),
+                b: to_8bit(b, depth),
+                a: key_alpha(format, r, g, b),
+            })
+        ColourType.RgbAlpha =>
+            Ok(Rgba {
+                r: to_8bit(sample(row, first, depth), depth),
+                g: to_8bit(sample(row, first + 1, depth), depth),
+                b: to_8bit(sample(row, first + 2, depth), depth),
+                a: to_8bit(sample(row, first + 3, depth), depth),
+            })
+
+
+# 0 when the raw samples equal tRNS's colour key, else opaque.
+fn key_alpha(format: @PixelFormat, r: i64, g: i64, b: i64) -> u8
+    match format.key
+        Some(k) => if k.r == r and k.g == g and k.b == b then 0 else OPAQUE
+        None => OPAQUE
