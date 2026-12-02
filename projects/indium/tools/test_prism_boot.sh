@@ -14,9 +14,11 @@
 # Intel IOMMU, the VirtIO NIC behind it, so netd starts) with `-display none
 # -serial none`: no COM1 is exactly what the target asks for, and the screen
 # is read back with QMP screendumps through tools/prism_session.py. The VGA
-# device advertises a 1600x900 EDID mode (GOP_WIDTH/GOP_HEIGHT), which OVMF
-# selects before the loader, so the session paints a 1600x900 grid; the
-# driver refuses a frame under 1400x900 (AGAST #5459). A second
+# device advertises a 1600x900 EDID mode (GOP_WIDTH/GOP_HEIGHT); the loader
+# walks the firmware's modes and sets the largest direct-colour one within
+# 1920x1080 (AGAST #5304), and the session draws its font 1:1 at whatever
+# size that is, so the grid is the frame's and not a doubled small grid.
+# The driver refuses a frame under 1400x900 (AGAST #5459). A second
 # boot attaches `-serial file:...`: init_prism runs `/bin/rz --version` there,
 # so that transcript is the Prism image's rz check (AGAST #5126), and both
 # boots print their time-to-first-frame, so the cost of driving COM1 is

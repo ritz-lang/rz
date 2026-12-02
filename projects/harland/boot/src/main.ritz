@@ -33,6 +33,7 @@ import boot_abi.handoff {
     HARLAND_BOOT_FLAG_CRASH_EXPORT
 }
 import boot_abi.elf64 { Elf64Ehdr, Elf64Phdr, Elf64Shdr, Elf64Sym, ELF_MAGIC, ELF64_EHDR_SIZE, ELF64_PHDR_SIZE, PT_LOAD, SHT_SYMTAB }
+import boot_abi.gop { ModeInfo, choose_mode }
 import boot_abi.load_range { LoadRange, load_range_empty }
 import boot_abi.file_read { ReadError, read_exactly }
 import ritzlib.option
@@ -240,6 +241,10 @@ const EFI_PIXEL_BGRX_8BIT: u32 = 1     # BlueGreenRedReserved 8bit per color
 const EFI_PIXEL_BITMASK: u32 = 2       # Use PixelInformation bitmask
 const EFI_PIXEL_BLT_ONLY: u32 = 3      # No direct framebuffer access
 
+# Modes the loader keeps from QueryMode. The firmware's list is small; past
+# this it chooses among the modes it has seen.
+const MODE_LIST_MAX: i64 = 64
+
 [[packed]]
 struct EfiPixelBitmask
     red_mask: u32
@@ -361,6 +366,19 @@ fn efi_exit_boot_services(map_key: u64) -> u64
 
 fn efi_allocate_pages(alloc_type: u32, mem_type: u32, pages: u64, addr: *u64) -> u64
     return (g_boot_services.allocate_pages as EfiFn4)(alloc_type as u64, mem_type as u64, pages, addr as u64)
+
+fn efi_free_pool(buffer: *u8) -> u64
+    return (g_boot_services.free_pool as EfiFn1)(buffer as u64)
+
+# QueryMode fills `info` with a firmware-allocated mode record the caller
+# frees with FreePool; SetMode makes a mode the current one.
+fn efi_gop_query_mode(
+    gop: *EfiGraphicsOutputProtocol, mode_number: u32, size: *u64, info: *u64
+) -> u64
+    return (gop.query_mode as EfiFn4)(gop as u64, mode_number as u64, size as u64, info as u64)
+
+fn efi_gop_set_mode(gop: *EfiGraphicsOutputProtocol, mode_number: u32) -> u64
+    return (gop.set_mode as EfiFn2)(gop as u64, mode_number as u64)
 
 # ============================================================================
 # The loader's visible ladder
@@ -797,7 +815,12 @@ var fb_pitch: u32 = 0
 var fb_bpp: u8 = 0
 var fb_format: u32 = 0
 
-fn init_graphics() -> i32
+# Why the loader has no framebuffer to hand the kernel.
+enum GraphicsError
+    NoGop
+    NoFramebuffer
+
+fn init_graphics() -> Result<(), GraphicsError>
     note("  Initializing graphics (UEFI GOP)...\n")
 
     # Locate GOP protocol
@@ -805,7 +828,7 @@ fn init_graphics() -> i32
     let status: u64 = efi_locate_protocol(@gop_guid, 0, @gop_ptr)
     if status != EFI_SUCCESS
         note("    WARNING: No GOP found (headless mode)\n")
-        return -1
+        return Err(GraphicsError.NoGop)
 
     let gop: *EfiGraphicsOutputProtocol = gop_ptr as *EfiGraphicsOutputProtocol
     let mode: *EfiGopMode = (*gop).mode
@@ -828,41 +851,89 @@ fn init_graphics() -> i32
     note_udec((*info).vertical_resolution as u64)
     note("\n")
 
-    note("    Pixels per scanline: ")
-    note_udec((*info).pixels_per_scan_line as u64)
+    # Walk the firmware's modes and set the best one it offers: the largest
+    # direct-colour mode within the session's cap, rather than whichever mode
+    # firmware happened to start in.
+    note("    Available modes:\n")
+    let no_mode: ModeInfo = ModeInfo { number: 0, width: 0, height: 0, pixel_format: 0 }
+    var modes: [MODE_LIST_MAX]ModeInfo = [no_mode; MODE_LIST_MAX]
+    var count: i64 = 0
+    var mode_number: u32 = 0
+    while mode_number < mode.max_mode and count < MODE_LIST_MAX
+        var info_ptr: u64 = 0
+        var info_size: u64 = 0
+        let query: u64 = efi_gop_query_mode(gop, mode_number, @info_size, @info_ptr)
+        if query == EFI_SUCCESS and info_ptr != 0
+            let mi: *EfiGopModeInfo = info_ptr as *EfiGopModeInfo
+            modes[count] = ModeInfo {
+                number: mode_number,
+                width: mi.horizontal_resolution,
+                height: mi.vertical_resolution,
+                pixel_format: mi.pixel_format
+            }
+            note("      ")
+            note_udec(mode_number as u64)
+            note(": ")
+            note_udec(mi.horizontal_resolution as u64)
+            note("x")
+            note_udec(mi.vertical_resolution as u64)
+            note(" format ")
+            note_udec(mi.pixel_format as u64)
+            note("\n")
+            let _freed: u64 = efi_free_pool(info_ptr as *u8)
+            count += 1
+        mode_number = mode_number + 1
+
+    match choose_mode(@modes)
+        Some(i) =>
+            let at: i64 = i as i64
+            let best: ModeInfo = modes[at]
+            note("    Setting mode ")
+            note_udec(best.number as u64)
+            note("\n")
+            let set_status: u64 = efi_gop_set_mode(gop, best.number)
+            if set_status != EFI_SUCCESS
+                note("    SetMode failed; keeping the current mode\n")
+        None =>
+            note("    No direct-colour mode within 1920x1080; keeping the current mode\n")
+
+    # SetMode updates the mode record; read it back rather than trusting the
+    # record the firmware started in.
+    let chosen_mode: *EfiGopMode = gop.mode
+    let chosen_info: *EfiGopModeInfo = chosen_mode.info
+    if chosen_info.pixel_format == EFI_PIXEL_BLT_ONLY
+        note("    BLT-only (no direct framebuffer!)\n")
+        return Err(GraphicsError.NoFramebuffer)
+
+    note("    Resolution: ")
+    note_udec(chosen_info.horizontal_resolution as u64)
+    note("x")
+    note_udec(chosen_info.vertical_resolution as u64)
     note("\n")
 
-    note("    Pixel format: ")
-    if (*info).pixel_format == EFI_PIXEL_RGBX_8BIT
-        note("RGBX\n")
-    else if (*info).pixel_format == EFI_PIXEL_BGRX_8BIT
-        note("BGRX\n")
-    else if (*info).pixel_format == EFI_PIXEL_BITMASK
-        note("Bitmask\n")
-    else if (*info).pixel_format == EFI_PIXEL_BLT_ONLY
-        note("BLT-only (no direct framebuffer!)\n")
-        return -1
-    else
-        note("Unknown\n")
+    note("    Pixels per scanline: ")
+    note_udec(chosen_info.pixels_per_scan_line as u64)
+    note("\n")
 
     note("    Framebuffer: ")
-    note_hex((*mode).frame_buffer_base)
+    note_hex(chosen_mode.frame_buffer_base)
     note(" (")
-    note_udec((*mode).frame_buffer_size / 1024)
+    note_udec(chosen_mode.frame_buffer_size / 1024)
     note(" KB)\n")
 
     # Store framebuffer info for HarlandBootInfo
-    fb_addr = (*mode).frame_buffer_base
-    fb_width = (*info).horizontal_resolution
-    fb_height = (*info).vertical_resolution
-    fb_pitch = (*info).pixels_per_scan_line * 4  # Assuming 32bpp
+    fb_addr = chosen_mode.frame_buffer_base
+    fb_width = chosen_info.horizontal_resolution
+    fb_height = chosen_info.vertical_resolution
+    fb_pitch = chosen_info.pixels_per_scan_line * 4  # Assuming 32bpp
     fb_bpp = 32
-    fb_format = (*info).pixel_format
+    fb_format = chosen_info.pixel_format
 
     # Quick visual test: fill framebuffer with a color
     # This happens before ExitBootServices, so we can access it directly
     note("    Drawing test pattern...\n")
     let fb: *u32 = fb_addr as *u32
+    let stride: u64 = chosen_info.pixels_per_scan_line as u64
     var y: u32 = 0
     while y < fb_height
         var x: u32 = 0
@@ -881,13 +952,13 @@ fn init_graphics() -> i32
                 # BGRX: B in low byte (default for most UEFI)
                 pixel = b | (g << 8) | (r << 16)
 
-            let offset: u64 = (y as u64) * ((*info).pixels_per_scan_line as u64) + (x as u64)
+            let offset: u64 = (y as u64) * stride + (x as u64)
             *(fb + offset) = pixel
             x = x + 1
         y = y + 1
 
     note("    Graphics initialized!\n")
-    return 0
+    Ok(())
 
 # ============================================================================
 # HarlandBootInfo Population
@@ -1842,10 +1913,11 @@ pub fn efi_main(image_handle: u64, system_table: *EfiSystemTable) -> u64
 
     # Initialize graphics (must happen before ExitBootServices)
     # This is optional - system will work in headless mode without GOP
-    if init_graphics() == 0
-        stage("GOP ready")
-    else
-        stage("no GOP (headless)")
+    match init_graphics()
+        Ok(_) =>
+            stage("GOP ready")
+        Err(_) =>
+            stage("no GOP (headless)")
 
     # Load kernel from filesystem (must happen before ExitBootServices)
     match load_kernel_from_fs()

@@ -73,9 +73,9 @@ IOMMU = "-device intel-iommu,intremap=on,eim=on"
 MACHINE = "-machine q35,kernel-irqchip=split"
 
 # The Prism boot's GOP mode (AGAST #5459): QEMU advertises it in the VGA
-# device's EDID and OVMF selects that preferred mode before the loader
-# runs. The firmware's own default is 1280x800, whose doubled glyphs leave
-# the terminal a 56x16 grid; the boot asks for 1600x900 and the driver
+# device's EDID. The loader walks the firmware's modes and sets the largest
+# direct-colour one within 1920x1080 (AGAST #5304), and the session draws
+# its font 1:1 at that size. The boot asks for 1600x900 and the driver
 # refuses anything under 1400x900.
 GOP_WIDTH = 1600
 GOP_HEIGHT = 900

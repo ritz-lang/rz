@@ -42,11 +42,13 @@ def constants(text):
     return found
 
 
-def font_coverage(text):
-    """The packed 16-level glyph coverage table from font_data.ritz."""
-    block = re.search(r"FONT_COVERAGE:\s*\[\d+\]u8\s*=\s*\[(.*?)\]", text, re.S)
+def font_coverage(text, size):
+    """The packed 16-level glyph coverage table for one baked `size`."""
+    block = re.search(
+        rf"FONT_COVERAGE_{size}:\s*\[\d+\]u8\s*=\s*\[(.*?)\]", text, re.S
+    )
     if not block:
-        raise SystemExit("font_data.ritz: no FONT_COVERAGE")
+        raise SystemExit(f"font_data.ritz: no FONT_COVERAGE_{size}")
     return bytes(int(b, 16) for b in re.findall(r"0x([0-9A-Fa-f]{2})", block.group(1)))
 
 
@@ -66,6 +68,7 @@ class Session:
         c = constants(tile)
         c.update(constants(desk))
         c.update({k: v for k, v in constants(font).items() if k.startswith("FONT_")})
+        c.update(constants(font_data))
 
         self.width = width
         self.height = height
@@ -83,13 +86,16 @@ class Session:
         self.inner = (margin + self.pad, margin + self.pad,
                       max(tw - 2 * self.pad, 0), max(th - 2 * self.pad, 0))
 
-        self.scale = 2 if width >= 640 else 1
-        self.font_w = c["FONT_W"] * self.scale
-        self.font_h = c["FONT_H"] * self.scale
+        # The face a screen width draws with, at 1:1: the same choice
+        # session/font.ritz makes.
+        self.large_at = int(re.search(r"pub const LARGE_AT: i64 = (\d+)", font).group(1))
+        self.face = "LARGE" if width > self.large_at else "SMALL"
+        self.font_w = c[f"FONT_CELL_W_{self.face}"]
+        self.font_h = c[f"FONT_CELL_H_{self.face}"]
         self.cols = max(self.inner[2] // self.font_w, 1)
         self.rows = max(self.inner[3] // self.font_h, 1)
-        self.font_size = c["FONT_W"], c["FONT_H"], c["FONT_FIRST"]
-        self.coverage = font_coverage(font_data)
+        self.font_size = self.font_w, self.font_h, c["FONT_FIRST"]
+        self.coverage = font_coverage(font_data, self.face)
 
     def glyph_coverage(self, ch, gx, gy):
         gw, gh, first = self.font_size
@@ -158,9 +164,7 @@ class Session:
                         rgb = tuple(
                             (f * a + b * (255 - a)) // 255 for f, b in zip(ink, bg)
                         )
-                        for sy in range(self.scale):
-                            for sx in range(self.scale):
-                                put(x0 + gx * self.scale + sx, y0 + gy * self.scale + sy, rgb)
+                        put(x0 + gx, y0 + gy, rgb)
         return pixels
 
 
@@ -207,7 +211,7 @@ def render_session(width, height):
     write_ppm(ppm, width, height, pixels)
     write_png(png, width, height, pixels)
     print(f"Session {width}x{height}, tile {s.tile[2]}x{s.tile[3]}, "
-          f"grid {s.cols}x{s.rows} at scale {s.scale}")
+          f"grid {s.cols}x{s.rows} at 1:1 ({s.face.lower()} face)")
     print(f"Saved {png}")
     print(f"Saved {ppm}")
     return png

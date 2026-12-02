@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Drive the Prism session through QMP screendumps.
 
-The session paints JetBrains Mono NL (projects/prism/src/session/font.ritz),
-scaled by 2 when the frame is at least 640 wide. This is not the kernel
-8x16 console: that decoder reads a Prism frame as blank.
+The session paints JetBrains Mono NL (projects/prism/src/session/font.ritz)
+at 1:1 with one of two baked faces, the larger above 1280 pixels wide. This
+is not the kernel 8x16 console: that decoder reads a Prism frame as blank.
 
   prism_session.py watch --qmp SOCK --shots DIR --timeout S -- QEMU ARGV...
 
@@ -21,8 +21,8 @@ recalling that line (ESC [ A reaches the session's editor), then
 /test/numbered printing `line 1` to `line 200`, then Shift+PgUp, typed as
 the tty's escape sequence, showing an earlier line and not the last.
 The splash's screendump also has to be at least 1400x900 (AGAST #5459):
-below that the frame is the firmware's small default mode, whose doubled
-glyphs leave the terminal a tiny grid. Prints `FRAME <seconds>` when the
+below that the frame is the firmware's small default mode, which the loader
+did not raise. Prints `FRAME <seconds>` when the
 splash is first seen, `RESOLUTION WxH` with it, and `PASS` when the
 scrollback has shown the earlier line. Exit 0 pass; 1 a phase failed; 3 QEMU
 could not be started.
@@ -52,8 +52,6 @@ SPLASH = (0x1B, 0x3A, 0x4B)
 ACCENT = (0x7E, 0xC8, 0xE3)
 FBCON_BG = (0x10, 0x20, 0x40)
 GREY = (0x80, 0x80, 0x80)
-FONT_FIRST = 32
-SCALE_AT = 640
 SAMPLE_STEP = 4
 SPLASH_MIN_PERCENT = 70
 # The smallest frame the boot accepts (AGAST #5459). Under it the screen is
@@ -112,40 +110,54 @@ CTRL_C_DELAY_S = 0.7
 NUMBERED_LINE = re.compile(r"line (\d+)")
 
 
-def load_font(
-    src: Path = FONT_SRC, data_src: Path = FONT_DATA_SRC
+def load_face(
+    size: str, first: int, data: str, data_src: Path
 ) -> tuple[int, int, dict[int, str]]:
-    """(cell width, cell height, glyph point mask -> character).
+    """(cell width, cell height, glyph point mask -> character) of a face.
 
-    The face's metrics are in `src`; the 16-level coverage, two pixels per
-    byte, is in `data_src`. A pixel is ink when more than half its block is
-    covered, the same threshold the painter's `glyph_on` uses.
+    The 16-level coverage, two pixels per byte, is in `data`. A pixel is ink
+    when more than half its block is covered, the same threshold the
+    painter's `Face.on` uses.
     """
-    text = src.read_text()
-    width = int(re.search(r"pub const FONT_W: i64 = (\d+)", text).group(1))
-    height = int(re.search(r"pub const FONT_H: i64 = (\d+)", text).group(1))
-    data = data_src.read_text()
+    width = int(re.search(rf"pub const FONT_CELL_W_{size}: i64 = (\d+)", data).group(1))
+    height = int(re.search(rf"pub const FONT_CELL_H_{size}: i64 = (\d+)", data).group(1))
     m = re.search(
-        r"^pub const FONT_COVERAGE: \[\d+\]u8 = \[(.*?)^\]",
+        rf"^pub const FONT_COVERAGE_{size}: \[\d+\]u8 = \[(.*?)^\]",
         data,
         re.DOTALL | re.MULTILINE,
     )
     if m is None:
-        raise ValueError(f"{data_src}: no FONT_COVERAGE table")
+        raise ValueError(f"{data_src}: no FONT_COVERAGE_{size} table")
     body = re.sub(r"#[^\n]*", "", m.group(1))
     packed = [int(v, 16) for v in re.findall(r"0x[0-9A-Fa-f]{2}", body)]
     coverage = [level for b in packed for level in (b >> 4, b & 0x0F)]
     cell = width * height
     if len(coverage) < cell:
-        raise ValueError(f"{src}: {len(coverage)} pixels, less than one cell")
+        raise ValueError(f"{data_src}: {len(coverage)} pixels, less than one cell")
     glyphs: dict[int, str] = {}
     for i in range(len(coverage) // cell):
         mask = 0
         for p, level in enumerate(coverage[i * cell : (i + 1) * cell]):
             if level > 7:
                 mask |= 1 << p
-        glyphs.setdefault(mask, chr(FONT_FIRST + i))
+        glyphs.setdefault(mask, chr(first + i))
     return width, height, glyphs
+
+
+def load_faces(
+    src: Path = FONT_SRC, data_src: Path = FONT_DATA_SRC
+) -> tuple[int, dict[str, tuple[int, int, dict[int, str]]]]:
+    """(width the large face starts above, each baked face).
+
+    The face metrics and glyph range are in `src`; the coverage tables are in
+    `data_src`; both are read so the decoder cannot drift from the painter.
+    """
+    text = src.read_text()
+    large_at = int(re.search(r"pub const LARGE_AT: i64 = (\d+)", text).group(1))
+    first = int(re.search(r"pub const FONT_FIRST: u8 = (\d+)", text).group(1))
+    data = data_src.read_text()
+    faces = {size: load_face(size, first, data, data_src) for size in ("SMALL", "LARGE")}
+    return large_at, faces
 
 
 def load_tile(src: Path = TILE_SRC) -> tuple[int, int]:
@@ -209,18 +221,17 @@ def decode(
     width: int,
     height: int,
     rgb: bytes,
-    face: tuple[int, int, dict[int, str]],
+    large_at: int,
+    faces: dict[str, tuple[int, int, dict[int, str]]],
 ) -> list[str]:
-    """Session text. Scale matches the painter: 2 at width >= 640. Each
-    glyph pixel is read at the top-left of its scaled block, where the
-    painter wrote its coverage. A cell's own light and dark extremes set the
-    threshold, so anti-aliased edges and reverse video both read cleanly.
-    The grid starts at the tile's inner origin, not the screen's."""
-    font_w, font_h, glyphs = face
-    scale = 2 if width >= SCALE_AT else 1
-    cw = font_w * scale
-    ch = font_h * scale
-    cols, rows = grid_size(width, height, cw, ch)
+    """Session text, one glyph pixel per screen pixel.
+
+    The face is the painter's choice for the width. A cell's own light and
+    dark extremes set the threshold, so anti-aliased edges and reverse video
+    both read cleanly. The grid starts at the tile's inner origin, not the
+    screen's."""
+    font_w, font_h, glyphs = faces["LARGE" if width > large_at else "SMALL"]
+    cols, rows = grid_size(width, height, font_w, font_h)
     ox, oy = tile_origin(width, height)
     area = font_w * font_h
     full = (1 << area) - 1
@@ -235,9 +246,9 @@ def decode(
     for row in range(rows):
         chars = []
         for col in range(cols):
-            x0, y0 = ox + col * cw, oy + row * ch
+            x0, y0 = ox + col * font_w, oy + row * font_h
             samples = [
-                luma(x0 + gx * scale, y0 + gy * scale)
+                luma(x0 + gx, y0 + gy)
                 for gy in range(font_h)
                 for gx in range(font_w)
             ]
@@ -370,7 +381,7 @@ def save(shots: Path, name: str, shot: Path, text: str) -> None:
 def watch(args: argparse.Namespace) -> int:
     shots = Path(args.shots)
     shots.mkdir(parents=True, exist_ok=True)
-    face = load_font()
+    large_at, faces = load_faces()
     argv = args.qemu + ["-qmp", f"unix:{args.qmp},server=on,wait=off"]
     start = time.monotonic()
     try:
@@ -421,7 +432,7 @@ def watch(args: argparse.Namespace) -> int:
                     phase = "login"
                 time.sleep(0.1)
                 continue
-            lines = decode(width, height, rgb, face)
+            lines = decode(width, height, rgb, large_at, faces)
             text = "\n".join(lines)
             if phase == "login":
                 if login_clean(lines):
@@ -615,7 +626,7 @@ def watch(args: argparse.Namespace) -> int:
         if rc != 0 and (shots / "shot.ppm").exists():
             last = shots / "shot.ppm"
             width, height, rgb = fbcon_screen.read_ppm(last.read_bytes())
-            lines = decode(width, height, rgb, face)
+            lines = decode(width, height, rgb, large_at, faces)
             save(shots, "last", last, sample_text(width, height, rgb) + "\n" + "\n".join(lines))
     except (OSError, ConnectionError, ValueError) as e:
         why = f"{type(e).__name__}: {e}"

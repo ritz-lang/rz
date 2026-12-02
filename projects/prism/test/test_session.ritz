@@ -11,7 +11,7 @@ import input.keyboard { ScrollKey }
 import session.desk {
     Phase, Session, session_paint, SPLASH, ACCENT, INK, LINE_HISTORY_MAX
 }
-import session.font { FONT_W, FONT_H, glyph_on }
+import session.font { Face, face_for }
 import session.heading { HEAD_W, HEAD_H, head_on }
 import session.tile { CANVAS, TILE_BG, TILE_BORDER, PAD, Tile, inner_rect, tile_rect }
 import term.screen { Cells, RowRange }
@@ -66,15 +66,16 @@ fn test_a_program_stream_is_drawn_and_the_prompt_follows() -> i32
 # 'h' is a stem and an arch, not a filled cell.
 [[test]]
 fn test_h_is_a_letter_not_a_filled_cell() -> i32
+    let face: Face = face_for(SCREEN_W)
     var ink: i64 = 0
-    for y in 0..FONT_H
-        for x in 0..FONT_W
-            if glyph_on('h', x, y)
+    for y in 0..face.cell_h()
+        for x in 0..face.cell_w()
+            if face.on('h', x, y)
                 ink += 1
     assert ink > 20, "h has a stem"
     assert ink < 80, "h is not a solid block"
-    assert glyph_on('h', 1, 5), "the stem of h is on the left"
-    assert not glyph_on('h', 8, 5), "that row is open on the right"
+    assert face.on('h', 1, 5), "the stem of h is on the left"
+    assert not face.on('h', 8, 5), "that row is open on the right"
     0
 
 # The row under the username must not paint over the bottom of its glyphs.
@@ -84,16 +85,50 @@ fn test_login_glyphs_keep_the_lower_half_of_the_cell() -> i32
     var s: Session = Session.new(SCREEN_W, SCREEN_H)
     s.finish_startup()
     session_paint(@&s, @&frame)
+    let face: Face = face_for(SCREEN_W)
     var found: bool = false
     let inner: Rect = inner_rect(SCREEN_W, SCREEN_H)
-    for y in FONT_W..FONT_H
-        for x in 0..FONT_W
-            if glyph_on('h', x, y)
+    for y in face.cell_h() / 2..face.cell_h()
+        for x in 0..face.cell_w()
+            if face.on('h', x, y)
                 let px: i64 = inner.left() as i64 + x
                 let py: i64 = inner.top() as i64 + y
                 assert frame.pixel(px, py) != TILE_BG, "the glyph keeps its lower pixels"
                 found = true
-    assert found, "h has ink below the cell width"
+    assert found, "h has ink below the middle of the cell"
+    0
+
+# Each coverage level lands on its own screen pixel: a 1 px coverage step is
+# a 1 px screen step. Were the glyph doubled, a blank pixel would repeat the
+# ink or blank of its 2x2 block and this would fail on the first mismatch.
+# The second glyph also proves the next column starts one cell along.
+[[test_helper]]
+fn assert_cell_is_1to1(frame: @RamFrame, face: Face, c: u8, x0: i64, y0: i64)
+    for gy in 0..face.cell_h()
+        for gx in 0..face.cell_w()
+            let a: u8 = face.coverage(c, gx, gy)
+            let p: u32 = frame.pixel(x0 + gx, y0 + gy)
+            if a == 0
+                assert p == TILE_BG, "a blank glyph pixel is the tile"
+            else if a == 255
+                assert p == INK, "solid coverage is ink"
+            else
+                assert p != TILE_BG and p != INK, "a soft pixel blends"
+
+[[test]]
+fn test_login_glyphs_are_drawn_one_pixel_per_pixel() -> i32
+    let w: i64 = 1600
+    let h: i64 = 900
+    var frame: RamFrame = RamFrame.new(w, h)
+    var s: Session = Session.new(w, h)
+    s.finish_startup()
+    session_paint(@&s, @&frame)
+    let face: Face = face_for(w)
+    let inner: Rect = inner_rect(w, h)
+    let ox: i64 = inner.left() as i64
+    let oy: i64 = inner.top() as i64
+    assert_cell_is_1to1(@frame, face, 'h', ox, oy)
+    assert_cell_is_1to1(@frame, face, 'a', ox + face.cell_w(), oy)
     0
 
 # A glyph's edge is a coverage-weighted blend of ink and tile, not one or
@@ -119,7 +154,7 @@ fn test_terminal_glyph_edges_are_antialiased() -> i32
     assert_soft_glyph_edges(SCREEN_W, SCREEN_H)
     0
 
-# The desktop frame is at scale 2, one blended colour per 2x2 glyph block.
+# A desktop frame draws the large face 1:1 and still blends its edges.
 [[test]]
 fn test_antialiased_text_at_a_desktop_resolution() -> i32
     assert_soft_glyph_edges(1400, 900)
@@ -404,9 +439,9 @@ fn test_terminal_is_a_tile_on_the_canvas() -> i32
 fn assert_grid_from_inner(w: i64, h: i64)
     var s: Session = Session.new(w, h)
     let inner: Rect = inner_rect(w, h)
-    let scale: i64 = if w >= 640 then 2 else 1
-    let want_cols: i64 = (inner.right() as i64 - inner.left() as i64) / (FONT_W * scale)
-    let want_rows: i64 = (inner.bottom() as i64 - inner.top() as i64) / (FONT_H * scale)
+    let face: Face = face_for(w)
+    let want_cols: i64 = (inner.right() as i64 - inner.left() as i64) / face.cell_w()
+    let want_rows: i64 = (inner.bottom() as i64 - inner.top() as i64) / face.cell_h()
     assert s.cols() == want_cols, "cols come from the inner rect"
     assert s.rows() == want_rows, "rows come from the inner rect"
 
@@ -418,20 +453,22 @@ fn test_grid_is_the_tile_inner_rect_at_each_screen_size() -> i32
     assert_grid_from_inner(1920, 1080)
     0
 
-# The Prism boot's GOP mode: the grid comes from the larger frame, so
-# booting at 1600x900 holds more cells than the firmware's 1280x800 default
-# instead of painting the same small grid larger.
+# The Prism boot's GOP mode: at 1600x900 the large face is drawn 1:1, so the
+# terminal holds more cells than the doubled 16px face did (70x18), with no
+# glyph block larger than the frame's own pixels.
 [[test]]
-fn test_grid_at_the_boot_mode_is_larger_than_the_firmware_default() -> i32
+fn test_grid_at_the_boot_mode_draws_1to1() -> i32
     let boot_w: i64 = 1600
     let boot_h: i64 = 900
     assert_grid_from_inner(boot_w, boot_h)
-    let small: Session = Session.new(1280, 800)
     let boot: Session = Session.new(boot_w, boot_h)
-    assert boot.cols() > small.cols(), "the boot mode holds more columns"
-    assert boot.rows() > small.rows(), "the boot mode holds more rows"
-    assert boot.cols() >= 70, "at least 70 columns on the boot mode"
-    assert boot.rows() >= 18, "at least 18 rows on the boot mode"
+    assert boot.cols() >= 100, "at least 100 columns at 1600x900"
+    assert boot.rows() >= 28, "at least 28 rows at 1600x900"
+    match face_for(boot_w)
+        Face.Large =>
+            pass
+        Face.Small =>
+            assert false, "1600 wide draws the large face"
     0
 
 # ============================================================================
