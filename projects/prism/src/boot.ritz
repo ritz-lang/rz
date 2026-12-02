@@ -1,58 +1,49 @@
 # Harland entry for the Prism session.
 #
 # Maps the GOP frame (the kernel console stops drawing on it), paints the
-# splash, then the login, then reads standard input a byte at a time and
-# runs each entered line as `/bin/rzsh -c`. A line runs on its own
-# pseudo-terminal: the program's output is drawn into the session as a
-# terminal draws it, and keys typed while it runs go to it, so an
-# interactive full-screen program (buddhafinger) works. A command that maps
-# the display itself (a client) owns the frame until the session next has
-# input. init stays PID 1 and waits on this process; if it exits, the
-# console takes the frame back.
+# splash, then the login, then a tiled desktop of terminal panes. The login
+# keeps its own handling; after it opens the terminal, each pane has a line
+# editor and, while a command runs, a program on its own pseudo-terminal so
+# an interactive full-screen program (buddhafinger) works. Super+Space adds
+# the second pane; Alt+Tab moves the keyboard between them. A client that
+# maps the display owns the frame until the session next has input. init
+# stays PID 1 and waits on this process; if it exits, the console takes the
+# frame back.
+#
+# Input has two sources. With an input device, key events carry the
+# modifiers the chords need, and they are the session's text too. Without
+# one (a serial console, or a bare machine), the console's byte stream is
+# read exactly as before.
 
-import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, fd_stdin }
 import ritzlib.instant { Instant }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
-import ritzlib.string { String, string_new }
-import ritzlib.strview { StrView }
-import ritzlib.term { Pty, Winsize, pty_open, set_winsize }
+import ritzlib.string { String }
 import ritzlib.termsession { TermSession, term_enter_raw }
 import ritzlib.timedread { wait_readable }
 import ritzlib.time { sleep_ms }
 
 import backend.gop { Gop }
-import backend.harland_fb { OpenError, fb_epoch, gop_open }
-import session.desk { Session, session_paint }
+import backend.harland_fb { fb_epoch, gop_open }
+import input.key_event {
+    InputEvent, InputPoll, KeyBytes, key_bytes, keycode,
+}
+import input.keyboard { KeyboardState }
+import ritzlib.input { input_poll }
+import session.desk { Phase, Session, session_paint }
+import session.workspace { Workspace, workspace_paint }
 
 # How long the splash stays up, so a poller sees it before the login.
 const SPLASH_HOLD_MS: i64 = 5000
-# The pause between checks once standard input has nothing more to give.
-const IDLE_MS: i64 = 1000
+# The pause between checks once there is nothing to do.
+const IDLE_MS: i64 = 10
 const READ_CHUNK: i64 = 256
-const RZSH: StrView = "/bin/rzsh"
 # A frame slower than this is logged: a full repaint is the session's largest
 # step, and a measured line shows a slow framebuffer on the serial transcript.
 const SLOW_FRAME_MS: i64 = 50
-# How long a running program's terminal is polled for output before the
-# keys typed into it are looked at again.
-const PUMP_MS: i32 = 20
-
-# Why a terminal line could not run.
-enum ShellError
-    Terminal(Errno)     # no pseudo-terminal for it
-    Spawn(Errno)        # rzsh could not start it
-
-impl ShellError
-    fn describe(self: ShellError) -> String
-        var out: String = string_new()
-        match self
-            Terminal(e) => format_into(@&out, "rzsh: no terminal: {e.message()}\n")
-            Spawn(e) => format_into(@&out, "rzsh: could not start: {e.message()}\n")
-        out
 
 # Paint the session and log the frame when it took long enough to notice.
 fn paint(s: @&Session, gop: @&Gop)
@@ -62,131 +53,59 @@ fn paint(s: @&Session, gop: @&Gop)
     if took >= SLOW_FRAME_MS
         print("prism: frame {took}ms\n")
 
-# `/bin/rzsh -c line` on a pseudo-terminal, its output drawn into the
-# session and the keys typed while it runs handed to it, until it exits.
-# True when the command took the frame for itself: a client that mapped the
-# display owns it until the session next has input.
-fn run_command(s: @&Session, gop: @&Gop, line: StrView) -> Result<bool, ShellError>
-    var pty: Pty = match pty_open()
-        Ok(p) => p
-        Err(e) => return Err(ShellError.Terminal(e))
-    # The program lays itself out on this grid, whether it asks the terminal
-    # for its size or reads the window size.
-    let rows: u16 = s.rows() as u16
-    let cols: u16 = s.cols() as u16
-    let size: Winsize = Winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 }
-    let _sized: Result<(), Errno> = set_winsize(pty.master_fd().raw(), @size)
-    let argv: [3]StrView = ["rzsh", "-c", line]
-    var cmd: Command = command(RZSH, @argv)
-    cmd.stdin_from(pty.slave_fd())
-    cmd.stdout_to(pty.slave_fd())
-    cmd.stderr_to(pty.slave_fd())
-    # Before the spawn: a client that maps the frame during the line rises it.
-    let epoch: u64 = fb_epoch()
-    var child: Child = match cmd.spawn()
-        Ok(c) => c
-        Err(e) =>
-            let _closed: Result<(), Errno> = pty.close()
-            return Err(ShellError.Spawn(e))
-    # The child has the slave on 0-2 now; keeping Prism's copy open would
-    # hide the master's end of input when the child exits.
-    let _closed_slave: Result<(), Errno> = pty.close_slave()
-    let pumped: Result<(), ShellError> = pump(s, @&pty, gop, epoch)
-    # The program is gone; reap it and release the terminal either way.
-    let _status: Result<i32, Errno> = child.wait()
-    let _closed: Result<(), Errno> = pty.close()
-    pumped?
-    let drew: bool = fb_epoch() != epoch
-    s.show_prompt()
-    Ok(drew)
+# Whether the input device can deliver key events. A device with nothing
+# queued answers Empty; no device answers NoDevice. Called before any typing,
+# so an Event here is not expected; one is still a device.
+fn keyboard_input() -> bool
+    match input_poll()
+        InputPoll.NoDevice => false
+        InputPoll.Empty => true
+        InputPoll.Event(_) => true
 
-# What one look at a running program's terminal found.
-enum Output
-    Bytes(i64)      # this many bytes are ready to draw from the buffer
-    Idle            # nothing yet
-    Ended           # the program closed the terminal
-
-# The program's output this turn, waiting at most PUMP_MS for it.
-fn read_output(master: @Fd, chunk: Span<u8>) -> Output
-    match wait_readable(master.raw(), PUMP_MS)
-        Ok(ready) =>
-            if not ready
-                return Output.Idle
-            match master.read(chunk)
-                Ok(n) => if n <= 0 then Output.Ended else Output.Bytes(n)
-                Err(_) => Output.Ended     # the slave closed: EIO
-        Err(_) => Output.Ended
-
-# Hand what the console has typed to the program's terminal. False once the
-# console's input has ended, so there is nothing more to forward.
-fn forward_input(input: @Fd, master: @Fd, chunk: Span<u8>) -> bool
-    match wait_readable(input.raw(), 0)
-        Ok(ready) =>
-            if not ready
-                return true
-            match input.read(chunk)
-                Ok(n) => if n <= 0 then false else master_accept(master, chunk.slice(0, n))
-                Err(_) => false
-        Err(_) => false
-
-# Whether `bytes` went to the program's terminal (false: it is gone).
-fn master_accept(master: @Fd, bytes: Span<u8>) -> bool
-    match master.write_all(bytes)
-        Ok(_) => true
-        Err(_) => false
-
-# Move a running program's output from its terminal into the session and
-# the keys typed into it, painting each change, until it closes the
-# terminal. Its query replies (the size report it may ask for) go back.
-# Once a client maps the frame (`epoch` rises) its pixels stay: the
-# session keeps the output but paints nothing over it.
-fn pump(s: @&Session, pty: @&Pty, gop: @&Gop, epoch: u64) -> Result<(), ShellError>
-    let input: Fd = fd_stdin()
-    let master: @Fd = pty.master_fd()
-    var buf: [READ_CHUNK]u8
-    let chunk: Span<u8> = @buf
-    var input_open: bool = true
-    loop
-        if input_open
-            input_open = forward_input(@input, master, chunk)
-        match read_output(master, chunk)
-            Output.Bytes(n) => s.show_stream(StrView { ptr: chunk.ptr, len: n })
-            Output.Idle => pass
-            Output.Ended => return Ok(())
-        let reply: String = s.take_reply()
-        if not reply.is_empty()
-            match master.write_str(reply.as_view())
-                Ok(_) => pass
-                Err(_) => pass
-        if fb_epoch() == epoch
-            session_paint(s, gop)
-
-# Enter: run what the session hands back as a shell line. True when the
-# command took the frame for itself. The login answers None; a keystroke
-# elsewhere never gets here.
-fn apply_enter(s: @&Session, gop: @&Gop) -> bool
-    match s.enter()
-        Some(entered) =>
-            match run_command(s, gop, entered.as_view())
-                Ok(drew) => drew
-                Err(e) =>
-                    s.show_output(e.describe().as_view())
-                    false
+# One key event at the login: text into the password, Enter to check it.
+# True once the login opened the terminal.
+fn login_key(s: @&Session, kbd: @&KeyboardState, event: InputEvent, gop: @&Gop) -> bool
+    if not event.is_key()
+        return false
+    match keycode(event.code)
+        Some(key) =>
+            if event.is_release()
+                kbd.key_up(key)
+                return false
+            kbd.key_down(key)
+            let bytes: KeyBytes = key_bytes(key, kbd.modifiers())
+            for k in 0..bytes.len
+                let b: u8 = bytes.bytes[k]
+                if b == '\r' or b == '\n'
+                    let _line: Option<String> = s.enter()
+                    if s.phase() == Phase.Terminal
+                        return true
+                else
+                    s.type_byte(b)
+            paint(s, gop)
+            false
         None => false
 
-# Enter, run the line, and paint the session. A command that took the frame
-# keeps it until the session has input again.
-fn run_line(s: @&Session, gop: @&Gop)
-    if apply_enter(s, gop)
-        s.invalidate()
-    else
-        paint(s, gop)
+# The login from key events. True once it opened the terminal.
+fn run_login_keys(s: @&Session, gop: @&Gop) -> bool
+    var kbd: KeyboardState = KeyboardState.new()
+    loop
+        var any: bool = false
+        loop
+            match input_poll()
+                InputPoll.Event(event) =>
+                    any = true
+                    if login_key(s, @&kbd, event, gop)
+                        return true
+                InputPoll.Empty => break
+                InputPoll.NoDevice => break
+        if not any
+            sleep_ms(IDLE_MS)
 
-# Read standard input a byte at a time, echoing each into the session and
-# painting it, and run the line when Enter lands. The line discipline is in
-# raw mode, so a keystroke arrives (and shows) without waiting for Enter.
-# A CRLF pair is one Enter.
-fn run_keys(s: @&Session, gop: @&Gop) -> Result<(), Errno>
+# The login from the console's byte stream (no input device). True when it
+# opened the terminal; false when input ended first. The line discipline is
+# in raw mode, so each byte arrives at once; a CRLF pair is one Enter.
+fn run_login_bytes(s: @&Session, gop: @&Gop) -> Result<bool, Errno>
     let input: Fd = fd_stdin()
     var buf: [READ_CHUNK]u8
     let chunk: Span<u8> = @buf
@@ -194,23 +113,82 @@ fn run_keys(s: @&Session, gop: @&Gop) -> Result<(), Errno>
     loop
         let n: i64 = input.read(chunk)?
         if n == 0
-            return Ok(())
+            return Ok(false)
         for b in chunk.slice(0, n)
             if b == '\n' and skip_lf
                 skip_lf = false
             else
-                # A client's frame stays until the session has input again.
-                if s.needs_paint()
+                if b == '\r' or b == '\n'
+                    let _line: Option<String> = s.enter()
+                    if b == '\r'
+                        skip_lf = true
+                    else
+                        skip_lf = false
                     paint(s, gop)
-                if b == '\r'
-                    run_line(s, gop)
-                    skip_lf = true
-                else if b == '\n'
-                    run_line(s, gop)
+                    if s.phase() == Phase.Terminal
+                        return Ok(true)
                 else
                     s.type_byte(b)
                     skip_lf = false
                     paint(s, gop)
+
+# The desktop loop: typed keys and chords go to the focused pane, every
+# pane's program is pumped and reaped, and the frame is repainted when
+# something changed. `epoch` is the frame's version before a command
+# started: a rise means the command owns the display, and it stays until
+# the session has input again.
+fn run_workspace(ws: @&Workspace, gop: @&Gop, keys: bool) -> Result<(), Errno>
+    let input: Fd = fd_stdin()
+    var buf: [READ_CHUNK]u8
+    let chunk: Span<u8> = @buf
+    var epoch: u64 = fb_epoch()
+    var frame_owned: bool = false
+    loop
+        var changed: bool = false
+        if keys
+            loop
+                match input_poll()
+                    InputPoll.Event(event) =>
+                        # A client's frame stays until the session has input
+                        # again, exactly as the console byte path above.
+                        if frame_owned
+                            frame_owned = false
+                            ws.invalidate()
+                        match ws.key_event(event)
+                            Some(_) => changed = true
+                            None => pass
+                    InputPoll.Empty => break
+                    InputPoll.NoDevice => break
+        else
+            match wait_readable(input.raw(), 0)
+                Ok(ready) =>
+                    if ready
+                        match input.read(chunk)
+                            Ok(n) =>
+                                if n <= 0
+                                    return Ok(())
+                                if frame_owned
+                                    frame_owned = false
+                                    ws.invalidate()
+                                for b in chunk.slice(0, n)
+                                    ws.key_byte(b)
+                                changed = true
+                            Err(_) => pass
+                Err(_) => pass
+        if ws.take_started()
+            epoch = fb_epoch()
+        if ws.pump()
+            changed = true
+        if ws.reap()
+            changed = true
+        if ws.needs_paint()
+            changed = true
+        if fb_epoch() != epoch
+            frame_owned = true
+        if changed and not frame_owned
+            workspace_paint(ws, gop)
+        if not changed
+            sleep_ms(IDLE_MS)
 
 [[target_os = "harland"]]
 pub fn main() -> i32
@@ -219,24 +197,33 @@ pub fn main() -> i32
         Err(e) =>
             print("prism: {e.describe().as_view()}\n")
             return 1
+    let keys: bool = keyboard_input()
     var session: Session = Session.new(gop.mode.width, gop.mode.height)
     paint(@&session, @&gop)
     sleep_ms(SPLASH_HOLD_MS)
     session.finish_startup()
     paint(@&session, @&gop)
     # Raw input: no line discipline editing or echo, so each keystroke comes
-    # back at once for the session to show. The session lives to the end of
-    # main, and its drop restores the console.
+    # back at once for the console's byte path. The session lives to the end
+    # of main, and its drop restores the console.
     let raw: Result<TermSession, Errno> = term_enter_raw(fd_stdin().raw())
     if raw.is_err()
         print("prism: stdin is not a terminal; input stays line-buffered\n")
-    match run_keys(@&session, @&gop)
-        Ok(_) => pass
-        Err(e) =>
-            var why: String = string_new()
-            format_into(@&why, "prism: standard input failed: {e.message()}\n")
-            session.show_output(why.as_view())
-            paint(@&session, @&gop)
+    var logged_in: bool = false
+    if keys
+        logged_in = run_login_keys(@&session, @&gop)
+    else
+        match run_login_bytes(@&session, @&gop)
+            Ok(opened) =>
+                logged_in = opened
+            Err(e) =>
+                print("prism: standard input failed: {e.message()}\n")
+    if logged_in
+        var ws: Workspace = Workspace.single(session, gop.mode.width, gop.mode.height)
+        match run_workspace(@&ws, @&gop, keys)
+            Ok(_) => pass
+            Err(e) =>
+                print("prism: standard input failed: {e.message()}\n")
     # Exiting would hand the frame back to the kernel console.
     loop
-        sleep_ms(IDLE_MS)
+        sleep_ms(1000)

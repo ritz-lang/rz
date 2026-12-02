@@ -48,6 +48,11 @@ import prism_frame  # noqa: E402  (the demo's grey background and triangle)
 
 SPLASH = (0x1B, 0x3A, 0x4B)
 ACCENT = (0x7E, 0xC8, 0xE3)
+# The desktop fill outside the tiles.
+CANVAS = (0x55, 0x55, 0x55)
+# Super+Space opens the second pane; Alt+Tab moves focus (AGAST #5305).
+SUPER_SPACE = "meta_l-spc"
+ALT_TAB = "alt-tab"
 FBCON_BG = (0x10, 0x20, 0x40)
 GREY = (0x80, 0x80, 0x80)
 FONT_FIRST = 32
@@ -66,6 +71,9 @@ EXIT_SETUP = 3
 WRONG = "n o p e ret"
 PASSWORD = "h a r l a n d ret"
 ECHO = "e c h o spc h i ret"
+ECHO_ONE = "e c h o spc o n e ret"
+ECHO_TWO = "e c h o spc t w o ret"
+EXIT = "e x i t ret"
 # The graphics demo, run from the terminal. It maps the frame for itself,
 # so its triangle must stay until the next key restores the session
 # (AGAST #5444). `_` is shift-minus on the guest's keyboard.
@@ -135,15 +143,16 @@ def load_font(
     return width, height, glyphs
 
 
-def load_tile(src: Path = TILE_SRC) -> tuple[int, int]:
-    """(MARGIN, PAD) of the terminal tile, in screen pixels."""
+def load_tile(src: Path = TILE_SRC) -> tuple[int, int, int]:
+    """(MARGIN, PAD, GAP) of the terminal tile, in screen pixels."""
     text = src.read_text()
     margin = int(re.search(r"pub const MARGIN: i64 = (\d+)", text).group(1))
     pad = int(re.search(r"pub const PAD: i64 = (\d+)", text).group(1))
-    return margin, pad
+    gap = int(re.search(r"pub const GAP: i64 = (\d+)", text).group(1))
+    return margin, pad, gap
 
 
-MARGIN, PAD = load_tile()
+MARGIN, PAD, GAP = load_tile()
 
 
 def tile_origin(width: int, height: int) -> tuple[int, int]:
@@ -203,12 +212,30 @@ def decode(
     painter wrote its coverage. A cell's own light and dark extremes set the
     threshold, so anti-aliased edges and reverse video both read cleanly.
     The grid starts at the tile's inner origin, not the screen's."""
-    font_w, font_h, glyphs = face
+    font_w, font_h, _glyphs = face
     scale = 2 if width >= SCALE_AT else 1
     cw = font_w * scale
     ch = font_h * scale
     cols, rows = grid_size(width, height, cw, ch)
     ox, oy = tile_origin(width, height)
+    return _grid_text(width, height, rgb, face, ox, oy, cols, rows, scale)
+
+
+def _grid_text(
+    width: int,
+    height: int,
+    rgb: bytes,
+    face: tuple[int, int, dict[int, str]],
+    ox: int,
+    oy: int,
+    cols: int,
+    rows: int,
+    scale: int,
+) -> list[str]:
+    """Read a cols-by-rows grid whose first cell starts at (ox, oy)."""
+    font_w, font_h, glyphs = face
+    cw = font_w * scale
+    ch = font_h * scale
     area = font_w * font_h
     full = (1 << area) - 1
 
@@ -245,6 +272,59 @@ def decode(
             chars.append(glyphs.get(mask, "?"))
         lines.append("".join(chars).rstrip())
     return lines
+
+
+def pane_rect(index: int, count: int, width: int, height: int) -> tuple[int, int, int, int]:
+    """The index-th of count panes: the painter's `pane_rect`, mirrored."""
+    n = max(1, min(count, 2))
+    i = max(0, min(index, n - 1))
+    margin = min(MARGIN, min(width, height) // 4)
+    total_w = max(width - 2 * margin, 1)
+    h = max(height - 2 * margin, 1)
+    gaps = n - 1
+    gap = 0 if gaps == 0 else min(GAP, max(total_w - n, 0) // gaps)
+    avail = max(total_w - gaps * gap, n)
+    base = avail // n
+    extra = avail - base * n
+    x = margin
+    for k in range(i):
+        x += base + (1 if k < extra else 0) + gap
+    w = base + (1 if i < extra else 0)
+    return x, margin, w, h
+
+
+def decode_pane(
+    width: int,
+    height: int,
+    rgb: bytes,
+    face: tuple[int, int, dict[int, str]],
+    rect: tuple[int, int, int, int],
+) -> list[str]:
+    """One pane's text, with the pane's own origin, cell size and scale.
+    The pane rect is the tile's outer edge; the grid is inset by PAD only."""
+    font_w, font_h, _glyphs = face
+    px, py, pw, ph = rect
+    scale = 2 if pw >= SCALE_AT else 1
+    cw, ch = font_w * scale, font_h * scale
+    ox = px + PAD
+    oy = py + PAD
+    cols = max((pw - 2 * PAD) // cw, 1)
+    rows = max((ph - 2 * PAD) // ch, 1)
+    return _grid_text(width, height, rgb, face, ox, oy, cols, rows, scale)
+
+
+def two_panes(width: int, height: int, rgb: bytes) -> bool:
+    """Whether the frame is split: the canvas shows in the gap between the
+    two panes, at mid-height."""
+    left = pane_rect(0, 2, width, height)
+    gap_x = left[0] + left[2] + GAP // 2
+    return pixel(rgb, width, gap_x, height // 2) == CANVAS
+
+
+def pane_rim_is_accent(width: int, height: int, rgb: bytes, index: int) -> bool:
+    """Whether the pane `index`'s top rim is the focused tile's accent."""
+    px, py, pw, _ph = pane_rect(index, 2, width, height)
+    return pixel(rgb, width, px + pw // 2, py) == ACCENT
 
 
 def has_line(lines: list[str], want: str) -> bool:
@@ -430,6 +510,56 @@ def watch(args: argparse.Namespace) -> int:
                 if terminal_ready(lines) and not has_line(lines, "hi"):
                     save(shots, "terminal", shot, text)
                     print("TERMINAL")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(SUPER_SPACE))
+                    phase = "tiling-open"
+                time.sleep(0.1)
+                continue
+            if phase == "tiling-open":
+                right = decode_pane(width, height, rgb, face, pane_rect(1, 2, width, height))
+                if two_panes(width, height, rgb) and terminal_ready(right):
+                    save(shots, "tiling-open", shot, text)
+                    print("TILING two panes")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ECHO_ONE))
+                    phase = "tiling-right"
+                time.sleep(0.1)
+                continue
+            if phase == "tiling-right":
+                right = decode_pane(width, height, rgb, face, pane_rect(1, 2, width, height))
+                if has_line(right, "one") and terminal_ready(right):
+                    save(shots, "tiling-right", shot, text)
+                    print("TILING right typed")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_TAB))
+                    phase = "tiling-switch"
+                time.sleep(0.1)
+                continue
+            if phase == "tiling-switch":
+                left = decode_pane(width, height, rgb, face, pane_rect(0, 2, width, height))
+                if pane_rim_is_accent(width, height, rgb, 0) and terminal_ready(left):
+                    print("TILING focus left")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ECHO_TWO))
+                    phase = "tiling-left"
+                time.sleep(0.1)
+                continue
+            if phase == "tiling-left":
+                left = decode_pane(width, height, rgb, face, pane_rect(0, 2, width, height))
+                right = decode_pane(width, height, rgb, face, pane_rect(1, 2, width, height))
+                if has_line(left, "two") and has_line(right, "one") and terminal_ready(left):
+                    save(shots, "tiling-left", shot, text)
+                    print("TILING both tiles")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_TAB))
+                    phase = "tiling-back"
+                time.sleep(0.1)
+                continue
+            if phase == "tiling-back":
+                if pane_rim_is_accent(width, height, rgb, 1):
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(EXIT))
+                    phase = "tiling-close"
+                time.sleep(0.1)
+                continue
+            if phase == "tiling-close":
+                if not two_panes(width, height, rgb) and terminal_ready(lines):
+                    save(shots, "tiling-close", shot, text)
+                    print("TILING closed, one pane fills the screen")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ECHO))
                     phase = "echo"
                 time.sleep(0.1)

@@ -1,0 +1,345 @@
+# The tiled desktop: one or two terminal panes side by side.
+#
+# Each pane is a session of its own (its prompt, line editor and scrollback)
+# plus, while a command runs, a program on its own pty. The workspace pumps
+# every pane's pty every turn, so both keep running; only the focused pane's
+# keys are edited or forwarded. Super+Space opens the second pane (a third
+# is refused: the layout has two), and Alt+Tab moves focus. When a pane's
+# program exits its pty, the pane returns to its prompt; an `exit` line
+# closes the pane, and the survivor fills the screen.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import backend.scanout { Scanout }
+import input.focus { PaneFocus }
+import input.key_event { InputEvent, KeyBytes, KEY_REPEAT, key_bytes, keycode }
+import input.router { HotkeyAction, InputRouter }
+import protocol.event { Modifiers }
+import session.desk { ACCENT, Session, paint_tile_at, session_paint_pane }
+import session.terminal {
+    Terminal, TerminalError, TerminalRead, terminal_start
+}
+import session.tile { CANVAS, MAX_PANES, TILE_BORDER, Tile, pane_rect }
+import types.rect { Rect }
+
+# One terminal tile: its screen session and, while a command runs, the
+# index of its terminal in the workspace's list (-1 while editing).
+struct Pane
+    session: Session
+    terminal: i64
+
+pub struct Workspace
+    width: i64
+    height: i64
+    panes: Vec<Pane>
+    terminals: Vec<Terminal>
+    owners: Vec<i64>        # the pane index of each terminal
+    focus: PaneFocus
+    router: InputRouter
+    skip_lf: bool           # the LF after a CR is one Enter
+    chrome_stale: bool      # the canvas, tiles and rims must be repainted
+    dirty: bool
+    started: bool           # a command started since take_started
+
+impl Workspace
+    # A workspace whose first pane is `session`, already at its prompt.
+    pub fn single(session: Session, width: i64, height: i64) -> Workspace
+        var panes: Vec<Pane> = vec_new<Pane>()
+        panes.push(Pane { session: session, terminal: -1 })
+        Workspace {
+            width: width,
+            height: height,
+            panes: panes,
+            terminals: vec_new<Terminal>(),
+            owners: vec_new<i64>(),
+            focus: PaneFocus.new(1),
+            router: InputRouter.new(),
+            skip_lf: false,
+            chrome_stale: true,
+            dirty: true,
+            started: false
+        }
+
+    # How many panes are open.
+    pub fn pane_count(self: @Workspace) -> i64
+        self.panes.len()
+
+    # Super+Space: open a second pane on the right and focus it. False when
+    # the layout is already full (a third press does nothing).
+    pub fn open_terminal(self: @&Workspace) -> bool
+        if self.panes.len() >= MAX_PANES
+            return false
+        let count: i64 = self.panes.len() + 1
+        for i in 0..self.panes.len()
+            let p: @&Pane = @&*self.panes.get_ptr(i)
+            p.session.relayout(pane_rect(i, count, self.width, self.height))
+            self.resize_terminal(i)
+        let slot: i64 = self.panes.len()
+        let s: Session = Session.pane(pane_rect(slot, count, self.width, self.height))
+        self.panes.push(Pane { session: s, terminal: -1 })
+        self.focus.set_count(count)
+        self.focus.focus(slot)
+        self.chrome_stale = true
+        self.dirty = true
+        true
+
+    # Alt+Tab: the other pane takes the keyboard.
+    pub fn cycle_focus(self: @&Workspace)
+        self.focus.cycle()
+        self.chrome_stale = true
+        self.dirty = true
+
+    # The focused pane's index.
+    pub fn focused(self: @Workspace) -> i64
+        self.focus.focused()
+
+    # One key byte from the console. Typed into the focused pane's line
+    # editor, or handed to its running program.
+    pub fn key_byte(self: @&Workspace, b: u8)
+        let i: i64 = self.focus.focused()
+        let p: @&Pane = @&*self.panes.get_ptr(i)
+        if p.terminal >= 0
+            let t: @Terminal = @*self.terminals.get_ptr(p.terminal)
+            var one: [1]u8 = [b]
+            let _ok: bool = t.write(@one)
+            return
+        if b == '\n' and self.skip_lf
+            self.skip_lf = false
+            return
+        if b == '\r' or b == '\n'
+            if b == '\r'
+                self.skip_lf = true
+            else
+                self.skip_lf = false
+            let _started: bool = self.enter_focused(i)
+            return
+        p.session.type_byte(b)
+        self.dirty = true
+
+    # Whether a command started since the last call. The caller notes the
+    # frame epoch so a client's frame stays until the session has input.
+    pub fn take_started(self: @&Workspace) -> bool
+        let started: bool = self.started
+        self.started = false
+        started
+
+    # One key event from the input device: a window chord, or text for the
+    # focused pane. The device carries modifiers the console bytes drop.
+    pub fn key_event(self: @&Workspace, event: InputEvent) -> Option<HotkeyAction>
+        if not event.is_key()
+            return None
+        match keycode(event.code)
+            Some(key) =>
+                if event.is_release()
+                    self.router.handle_key_up(key)
+                    return None
+                let repeat: bool = event.value == KEY_REPEAT
+                let action: Option<HotkeyAction> = self.router.handle_key_down(key)
+                match action
+                    Some(a) =>
+                        # A held chord repeats the chord; it must not also
+                        # type the key into the pane.
+                        if not repeat
+                            self.apply_hotkey(a)
+                        Some(a)
+                    None =>
+                        self.type_key(key)
+                        None
+            None => None
+
+    # The bytes `key` types, into the focused pane: its program if one runs,
+    # else its line editor (a scroll key moves the viewport instead).
+    fn type_key(self: @&Workspace, key: KeyCode)
+        let i: i64 = self.focus.focused()
+        let p: @&Pane = @&*self.panes.get_ptr(i)
+        let bytes: KeyBytes = key_bytes(key, self.router.current_modifiers())
+        if p.terminal >= 0
+            self.send_terminal_bytes(p.terminal, bytes)
+            self.dirty = true
+            return
+        match self.router.take_scroll_request()
+            Some(request) =>
+                p.session.scroll(request)
+                self.dirty = true
+                return
+            None => pass
+        for k in 0..bytes.len
+            self.key_byte(bytes.bytes[k])
+
+    fn send_terminal_bytes(self: @&Workspace, idx: i64, bytes: KeyBytes)
+        if bytes.len == 0
+            return
+        let t: @Terminal = @*self.terminals.get_ptr(idx)
+        let span: Span<u8> = Span { ptr: @bytes.bytes[0], len: bytes.len }
+        let _ok: bool = t.write(span)
+
+    # Read every running program's output into its pane; answer a query it
+    # asked. True when any pane changed.
+    pub fn pump(self: @&Workspace) -> bool
+        var changed: bool = false
+        var buf: [256]u8
+        let chunk: Span<u8> = @buf
+        for j in 0..self.terminals.len()
+            let t: @&Terminal = @&*self.terminals.get_ptr(j)
+            let owner: i64 = self.owners.get(j)
+            let p: @&Pane = @&*self.panes.get_ptr(owner)
+            match t.read(chunk)
+                TerminalRead.Bytes(n) =>
+                    p.session.show_stream(StrView { ptr: chunk.ptr, len: n })
+                    changed = true
+                TerminalRead.Idle => pass
+                TerminalRead.Ended => pass
+            let reply: String = p.session.take_reply()
+            if not reply.is_empty()
+                let _sent: bool = t.write_str(reply.as_view())
+        if changed
+            self.dirty = true
+        changed
+
+impl Workspace
+    # Close every program that has exited and return its pane to its prompt.
+    pub fn reap(self: @&Workspace) -> bool
+        var reaped: bool = false
+        var j: i64 = 0
+        while j < self.terminals.len()
+            if terminal_exited(self, j)
+                let owner: i64 = self.owners.get(j)
+                var gone: Terminal = self.terminals.remove(j)
+                gone.close()
+                let _owner: i64 = self.owners.remove(j)
+                renumber_terminals(self, j)
+                let p: @&Pane = @&*self.panes.get_ptr(owner)
+                p.terminal = -1
+                p.session.show_prompt()
+                reaped = true
+            else
+                j += 1
+        if reaped
+            self.dirty = true
+        reaped
+
+    # Whether the frame must be repainted.
+    pub fn needs_paint(self: @Workspace) -> bool
+        self.dirty or self.chrome_stale
+
+    # Repaint everything once (the frame a client owned is the session's again).
+    pub fn invalidate(self: @&Workspace)
+        for i in 0..self.panes.len()
+            let p: @&Pane = @&*self.panes.get_ptr(i)
+            p.session.invalidate()
+        self.chrome_stale = true
+        self.dirty = true
+
+# Whether the terminal at `j` has exited and every byte it wrote is read.
+# Requiring the drain keeps the last output of a fast program. In its own
+# function so the borrow of the list ends before `reap` removes from it.
+fn terminal_exited(w: @&Workspace, j: i64) -> bool
+    let t: @&Terminal = @&*w.terminals.get_ptr(j)
+    t.ended() and t.exited()
+
+# Point the panes that owned a terminal after `gone` one index lower.
+fn renumber_terminals(w: @&Workspace, gone: i64)
+    for k in 0..w.panes.len()
+        let pk: @&Pane = @&*w.panes.get_ptr(k)
+        if pk.terminal > gone
+            pk.terminal = pk.terminal - 1
+
+# Repaint the canvas, the tiles and their rims, then each pane's grid. The
+# painter is generic over Scanout, and the compiler has no method generics,
+# so it is a free function.
+pub fn workspace_paint<S: Scanout>(w: @&Workspace, out: @&S)
+    if w.chrome_stale
+        out.fill_rect(0, 0, w.width, w.height, CANVAS)
+        for i in 0..w.panes.len()
+            let rect: Rect = pane_rect(i, w.panes.len(), w.width, w.height)
+            let tile: Tile = Tile.from_rect(rect)
+            let rim: u32 = if i == w.focus.focused() then ACCENT else TILE_BORDER
+            paint_tile_at(@tile, out, rim)
+            let p: @&Pane = @&*w.panes.get_ptr(i)
+            p.session.invalidate()
+        w.chrome_stale = false
+    for j in 0..w.panes.len()
+        let p: @&Pane = @&*w.panes.get_ptr(j)
+        session_paint_pane(@&p.session, out)
+    w.dirty = false
+
+impl Workspace
+    # Enter in the focused pane: run the line it hands back on a new pty.
+    # True when a program started.
+    fn enter_focused(self: @&Workspace, i: i64) -> bool
+        let p: @&Pane = @&*self.panes.get_ptr(i)
+        match p.session.enter()
+            Some(line) =>
+                if line.as_view().eq("exit")
+                    self.close_pane(i)
+                    false
+                else
+                    self.start_program(i, line.as_view())
+            None =>
+                self.dirty = true
+                false
+
+    # `exit` at a pane's prompt closes it: the other fills the screen. The
+    # last pane stays (a blank desktop is not useful).
+    fn close_pane(self: @&Workspace, i: i64)
+        if self.panes.len() <= 1
+            return
+        let closing: @&Pane = @&*self.panes.get_ptr(i)
+        if closing.terminal >= 0
+            return
+        let _gone: Pane = self.panes.remove(i)
+        self.renumber_owners(i)
+        let count: i64 = self.panes.len()
+        for k in 0..count
+            let p: @&Pane = @&*self.panes.get_ptr(k)
+            p.session.relayout(pane_rect(k, count, self.width, self.height))
+            self.resize_terminal(k)
+        self.focus.set_count(count)
+        self.focus.focus(0)
+        self.chrome_stale = true
+        self.dirty = true
+
+    # After pane `gone` closed, the terminals its right-hand neighbours own
+    # are one index lower in the workspace's list.
+    fn renumber_owners(self: @&Workspace, gone: i64)
+        for k in 0..self.owners.len()
+            let owner: i64 = self.owners.get(k)
+            if owner > gone
+                self.owners.set(k, owner - 1)
+
+    fn start_program(self: @&Workspace, i: i64, line: StrView) -> bool
+        let p: @&Pane = @&*self.panes.get_ptr(i)
+        match terminal_start(line, p.session.cols(), p.session.rows())
+            Ok(t) =>
+                let idx: i64 = self.terminals.len()
+                self.terminals.push(t)
+                self.owners.push(i)
+                p.terminal = idx
+                self.dirty = true
+                self.started = true
+                true
+            Err(e) =>
+                p.session.show_output(e.describe().as_view())
+                self.dirty = true
+                false
+
+    # A running program in pane `i` takes the pane's new grid size.
+    fn resize_terminal(self: @&Workspace, i: i64)
+        let p: @&Pane = @&*self.panes.get_ptr(i)
+        if p.terminal >= 0
+            let t: @Terminal = @*self.terminals.get_ptr(p.terminal)
+            t.resize(p.session.cols(), p.session.rows())
+
+    fn apply_hotkey(self: @&Workspace, action: HotkeyAction)
+        match action
+            HotkeyAction.OpenTerminal =>
+                let _opened: bool = self.open_terminal()
+            HotkeyAction.CycleWindows => self.cycle_focus()
+            HotkeyAction.OpenCommandPrompt => pass
+            HotkeyAction.SplayWindows => pass
+            HotkeyAction.CloseWindow => pass
+            HotkeyAction.Custom(_) => pass

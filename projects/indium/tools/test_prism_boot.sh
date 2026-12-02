@@ -131,6 +131,7 @@ boot() {
         -device intel-iommu,intremap=on,eim=on \
         -device "$NIC_DEV" -netdev user,id=net0 \
         -device "VGA,edid=on,xres=$GOP_WIDTH,yres=$GOP_HEIGHT" \
+        -device "virtio-keyboard-pci,romfile=" \
         -serial "$serial" -display none -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
         -drive "format=raw,file=fat:rw:$WORK/esp"

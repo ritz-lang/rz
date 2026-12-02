@@ -134,6 +134,7 @@ itself.
    - [term](#term) - Terminal attributes and size
    - [termsession](#termsession) - Raw mode, keys and escape output
    - [timedread](#timedread) - A read that gives up after a timeout
+   - [input](#input) - Input device records (Harland)
    - [argspec](#argspec) - Argument parsing
    - [os.env](#osenv) - Environment variables
    - [os.user](#osuser) - The user id (Linux and Harland)
@@ -4528,6 +4529,30 @@ fn test_tty_example() -> i32
     assert pipe.use_colour(ColorChoice.Always), "always is the user's call"
     0
 ```
+
+---
+
+### input
+
+**Module**: `ritzlib.input` (Harland)
+
+One record from the kernel's input device, in Linux's evdev encoding: a
+`u16` type, a `u16` code and an `i32` value, eight bytes. `InputPoll`
+separates "an event", "nothing waiting" and "no device", so a session reads
+key events when the machine has a keyboard device and the console's byte
+stream when it does not. A key code's meaning is the caller's; this module
+carries the record and nothing above it.
+
+| Item | Signature | Description |
+|------|-----------|-------------|
+| `InputEvent` | struct | `kind`, `code` and `value` of one record |
+| `EV_KEY` / `KEY_PRESS` / `KEY_RELEASE` / `KEY_REPEAT` | constants | The key record type and its states |
+| `InputPoll` | enum | `Event(InputEvent)`, `Empty`, or `NoDevice` |
+| `input_poll` | `fn() -> InputPoll` | The next record the device has |
+| `InputEvent.from_bytes` | `fn(raw: [8]u8) -> InputEvent` | Decode the device's little-endian record |
+| `InputEvent.is_key` | `fn(self: @InputEvent) -> bool` | A key record (not an axis or a sync) |
+| `InputEvent.is_press` | `fn(self: @InputEvent) -> bool` | A key that went down for the first time |
+| `InputEvent.is_release` | `fn(self: @InputEvent) -> bool` | A key that went up |
 
 ---
 
