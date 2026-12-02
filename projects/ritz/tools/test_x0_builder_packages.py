@@ -69,7 +69,8 @@ def test_each_package_is_a_bin_with_a_library_and_a_test(name, epic):
     makefile = (pkg / "Makefile").read_text()
     assert ".PHONY: build test" in makefile, (
         "the room smoke plan runs `make -C projects/<pkg> test`")
-    assert f"../../rz test {name}" in makefile, makefile
+    assert (f"../../rz test {name}" in makefile
+            or ("RZ := ../../rz" in makefile and f"$(RZ) test {name}" in makefile)), makefile
 
     readme = (pkg / "README.md").read_text()
     assert f"AGAST #{epic}" in readme, "the README names the package's epic"

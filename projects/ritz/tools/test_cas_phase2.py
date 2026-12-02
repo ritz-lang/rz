@@ -236,7 +236,8 @@ def test_ritz1_makefile_takes_ritzlib_objects_from_the_store(tmp_path):
     """The ritz1 build shares ritzlib objects with the gate: its ritzlib rule
     is the store shim, not its own ritz0 + clang pair."""
     out = tmp_path / "b"
-    r = subprocess.run(["make", "-n", "-C", str(PKG_DIR / "ritz1"), f"BUILD_DIR={out}",
+    r = subprocess.run(["make", "-n", "-C", str(PKG_DIR / "ritz1"), "SEED=ritz0",
+                        f"BUILD_DIR={out}",
                         f"{out}/ritzlib_sys.o", f"{out}/ritzlib_os_env.o"],
                        capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr
