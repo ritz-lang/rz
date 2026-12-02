@@ -3,9 +3,11 @@
 # hermetic DNS fixture (AGAST #5123).
 #
 # The fixture (projects/dns's `fixture`, built Ritz) listens on the host's
-# 127.0.0.1:PORT and answers a canned example.test zone: A, MX, PTR,
-# NXDOMAIN and a truncated answer. QEMU's user network maps the guest's
-# 10.0.2.2 to the host's loopback, so no internet is needed. The guest runs:
+# 127.0.0.1:PORT over UDP and TCP and answers a canned example.test zone:
+# A, MX, PTR, NXDOMAIN, a truncated answer, and big.example.test, whose 40 A
+# records come truncated over UDP and whole over TCP. QEMU's user network
+# maps the guest's 10.0.2.2 to the host's loopback, so no internet is
+# needed. The guest runs:
 #
 #   dig @10.0.2.2 -p PORT example.test A
 #   dig @10.0.2.2 -p PORT example.test MX
@@ -13,9 +15,13 @@
 #   dig @10.0.2.2 -p PORT +short example.test A
 #   dig @10.0.2.2 -p PORT nxdomain.test A
 #   dig @10.0.2.2 -p PORT truncated.test A
+#   dig @10.0.2.2 -p PORT big.example.test A
+#   dig @10.0.2.2 -p PORT +ignore big.example.test A
+#   dig @10.0.2.2 -p PORT +tcp example.test A
 #
 # and tools/dig_session.py checks each section, +short's one-line form, the
-# NXDOMAIN status and the TC exit 9. `dig @10.0.2.3 localhost` asks slirp's
+# NXDOMAIN status, the TC exit 9, the TCP retry of a truncated answer,
+# +ignore keeping it, and +tcp. `dig @10.0.2.3 localhost` asks slirp's
 # own forwarder; its answer is logged but not required (it needs the host's
 # resolver).
 #
@@ -86,14 +92,26 @@ if [ -n "$OVMF_VARS" ]; then
     vars=(-drive "if=pflash,format=raw,file=$WORK/vars.fd")
 fi
 
-# A free host UDP port for the fixture; slirp keeps the same port on the
-# guest's 10.0.2.2.
+# A host port free for both UDP and TCP, since the fixture listens on both;
+# slirp keeps the same port on the guest's 10.0.2.2.
 free_port() {
     python3 -I -c 'import socket
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-s.bind(("127.0.0.1", 0))
-print(s.getsockname()[1])
-s.close()'
+for _ in range(100):
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    u.bind(("127.0.0.1", 0))
+    port = u.getsockname()[1]
+    t = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        t.bind(("127.0.0.1", port))
+    except OSError:
+        continue
+    finally:
+        t.close()
+        u.close()
+    print(port)
+    break
+else:
+    raise SystemExit(1)'
 }
 
 run_nic() {
@@ -144,7 +162,10 @@ run_nic() {
     grep -aq "KERNEL PANIC\|EXCEPTION" "$serial" && ok=0
     for want in "example.test type 1 -> A" "example.test type 15 -> MX" \
                 "in-addr.arpa type 12 -> PTR" "nxdomain.test type 1 -> NXDOMAIN" \
-                "truncated.test type 1 -> TC"; do
+                "truncated.test type 1 -> TC" \
+                "query big.example.test type 1 -> TC" \
+                "tcp query big.example.test type 1 -> BIG" \
+                "tcp query example.test type 1 -> A"; do
         grep -aqF "$want" "$fixture_log" || { echo "FAIL ($name): fixture saw no '$want'"; ok=0; }
     done
     if [ "$ok" -eq 0 ]; then
@@ -154,7 +175,7 @@ run_nic() {
         cat "$fixture_log" 2>/dev/null
         return 1
     fi
-    echo "PASS ($name): dig A/MX/PTR/+short/NXDOMAIN/TC through slirp"
+    echo "PASS ($name): dig A/MX/PTR/+short/NXDOMAIN/TC/TCP through slirp"
     return 0
 }
 
@@ -165,5 +186,5 @@ fi
 if [ "$NIC" = both ] || [ "$NIC" = e1000e ]; then
     run_nic e1000e "e1000e,netdev=net0,romfile=" || rc=1
 fi
-[ "$rc" -eq 0 ] && echo "PASS: /bin/dig answers A, MX, PTR, +short, NXDOMAIN and TC on every NIC"
+[ "$rc" -eq 0 ] && echo "PASS: /bin/dig answers A, MX, PTR, +short, NXDOMAIN, TC and TCP on every NIC"
 exit "$rc"

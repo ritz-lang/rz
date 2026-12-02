@@ -1,26 +1,38 @@
 # src/fixture/main.ritz - a hermetic DNS server for a boot test
 #
-# Binds 127.0.0.1:<port> and answers every query until killed, so a guest
-# under QEMU's user network can reach it at 10.0.2.2:<port> without the
-# internet. The canned zone is example.test:
+# Binds 127.0.0.1:<port> over UDP and TCP and answers every query until
+# killed, so a guest under QEMU's user network can reach it at
+# 10.0.2.2:<port> without the internet, and a Linux test can reach it on
+# loopback. The canned zone is example.test:
 #
 #   example.test A          93.184.216.34
 #   example.test MX         10 mail.example.test
 #   <reverse>.in-addr.arpa   PTR host.example.test
+#   big.example.test A      10.0.0.1 .. 10.0.0.40 over TCP; TC over UDP
 #   nxdomain.test           NXDOMAIN
-#   truncated.test          TC set, no answer
+#   truncated.test          TC set, no answer, over either carrier
 #
+# A TCP query is one length-prefixed message per connection (RFC 7766).
+# Three names misbehave over TCP, for the transport's tests:
+#
+#   stray.example.test      a reply under another ID first, then the A
+#                           answer, its frame split across two writes
+#   hangup.example.test     the connection closes without a reply
+#   silent.example.test     the connection stays open, silent, for 500 ms
 # Each query and the answer it got is printed, one line each, for the boot
-# script's log.
+# script's log; a TCP query's line says `tcp query`.
 
 import ritzlib.gvec { Vec, vec_new, vec_with_cap }
-import ritzlib.net { Socket, socket_udp }
+import ritzlib.net { Socket, socket_tcp, socket_udp }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
 
 import lib.build { out_text_name }
+import lib.tcp_frame { FrameRead, framer_new, write_frame }
 import lib.text { name_text }
 import lib.types {
     CLASS_IN, DnsError, Message, Question, TYPE_A, TYPE_MX, TYPE_PTR,
@@ -38,6 +50,10 @@ const FIXTURE_A: [4]u8 = [93, 184, 216, 34]
 const ZONE: StrView = "example.test"
 const NXDOMAIN_NAME: StrView = "nxdomain.test"
 const TRUNCATED_NAME: StrView = "truncated.test"
+const BIG_NAME: StrView = "big.example.test"
+const STRAY_NAME: StrView = "stray.example.test"
+const HANGUP_NAME: StrView = "hangup.example.test"
+const SILENT_NAME: StrView = "silent.example.test"
 const MAIL_NAME: StrView = "mail.example.test"
 const HOST_NAME: StrView = "host.example.test"
 const REVERSE_SUFFIX: StrView = "in-addr.arpa"
@@ -50,11 +66,39 @@ const TRUNCATED_FLAGS: u16 = 0x8380
 const TTL: u32 = 300
 const MX_PREFERENCE: u16 = 10
 
+# The big RRset: 10.0.0.1 through 10.0.0.BIG_COUNT, more than a classic
+# 512-byte datagram carries.
+const BIG_COUNT: u16 = 40
+
+# How long one UDP wait, and one wait for a TCP connection, lasts before the
+# loop turns to the other carrier; and how long a TCP client may take to
+# send its query.
+const UDP_POLL_MS: i32 = 50
+const ACCEPT_POLL_MS: i32 = 10
+const TCP_IO_MS: i32 = 2000
+const LISTEN_BACKLOG: i32 = 8
+const SILENCE_MS: i64 = 500
+const SPLIT_PAUSE_MS: i64 = 30
+const MAX_MESSAGE: i64 = 4096
+
+# What a TCP connection does with its query.
+enum StreamPlay
+    Reply                   # one framed reply
+    StrayFirst              # a reply under another ID, then the reply in two writes
+    HangUp                  # close without a reply
+    Silence                 # say nothing for SILENCE_MS, then close
+
+# Which carrier a query came over.
+enum Carrier
+    Udp
+    Tcp
+
 # What to answer for one question.
 enum Answer
     A
     Mx
     Ptr
+    Big
     NxDomain
     Truncated
     NoData
@@ -67,8 +111,14 @@ fn put_u32(out: @&Vec<u8>, v: u32)
     put_u16(out, (v >> 16) as u16)
     put_u16(out, (v & 0xFFFF) as u16)
 
-# The answer `name` and `qtype` ask for.
-fn answer_for(name: StrView, qtype: u16) -> Answer
+# The answer `name` and `qtype` ask for over `carrier`.
+fn answer_for(name: StrView, qtype: u16, carrier: Carrier) -> Answer
+    if name.eq(BIG_NAME) and qtype == TYPE_A
+        match carrier
+            Udp => return Answer.Truncated
+            Tcp => return Answer.Big
+    if name.eq(STRAY_NAME)
+        return Answer.A
     if name.eq(NXDOMAIN_NAME)
         return Answer.NxDomain
     if name.eq(TRUNCATED_NAME)
@@ -132,6 +182,7 @@ fn response(query: [u8], kind: Answer) -> Vec<u8>
         _ => ANSWER_FLAGS
     var ancount: u16 = 1
     match kind
+        Answer.Big => ancount = BIG_COUNT
         Answer.NxDomain => ancount = 0
         Answer.Truncated => ancount = 0
         Answer.NoData => ancount = 0
@@ -164,6 +215,12 @@ fn response(query: [u8], kind: Answer) -> Vec<u8>
             match put_answer(@&out, name.as_view(), TYPE_PTR, span_from_vec<u8>(@rdata))
                 Ok(_) => pass
                 Err(_) => return vec_new<u8>()
+        Answer.Big =>
+            for i in 1..(BIG_COUNT as i64 + 1)
+                let a: [4]u8 = [10, 0, 0, i as u8]
+                match put_answer(@&out, name.as_view(), TYPE_A, @a)
+                    Ok(_) => pass
+                    Err(_) => return vec_new<u8>()
         _ =>
             pass
     out
@@ -174,6 +231,7 @@ fn kind_text(kind: Answer) -> StrView
         Answer.A => "A"
         Answer.Mx => "MX"
         Answer.Ptr => "PTR"
+        Answer.Big => "BIG"
         Answer.NxDomain => "NXDOMAIN"
         Answer.Truncated => "TC"
         Answer.NoData => "NODATA"
@@ -190,39 +248,179 @@ fn port_of(args: Span<StrView>) -> i64
             port
         None => DEFAULT_PORT
 
-# The server's entry point: bind and answer until killed.
-pub fn main(args: Span<StrView>) -> i32
-    let port: i64 = port_of(args)
-    var sock: Socket = match socket_udp()
-        Ok(s) => s
-        Err(_) => return 1
-    match sock.bind("127.0.0.1", port as i32)
+# The reply to one `query` that arrived over `carrier`, logged; an empty
+# Vec when the query does not parse or carries other than one question.
+fn answer_query(query: [u8], carrier: Carrier) -> Vec<u8>
+    let msg: Message = match parse_message(query)
+        Ok(m) => m
+        Err(_) =>
+            print("fixture: malformed query\n")
+            return vec_new<u8>()
+    if msg.questions.len != 1
+        print("fixture: query without one question\n")
+        return vec_new<u8>()
+    let name: String = name_text(@msg, msg.questions[0].name)
+    let qtype: u16 = msg.questions[0].qtype.value()
+    let kind: Answer = answer_for(name.as_view(), qtype, carrier)
+    let label: StrView = match carrier
+        Udp => "query"
+        Tcp => "tcp query"
+    print("fixture: {label} {name.as_view()} type {qtype} -> {kind_text(kind)}\n")
+    response(query, kind)
+
+# Wait up to UDP_POLL_MS for one datagram and answer it.
+fn serve_udp(sock: @&Socket)
+    var buf: Vec<u8> = vec_new<u8>()
+    let datagram = match sock.recv_from(@&buf, MAX_MESSAGE)
+        Ok(d) => d
+        Err(_) => return
+    let all: [u8] = span_from_vec<u8>(@buf)
+    let reply: Vec<u8> = answer_query(all[0..datagram.len()], Carrier.Udp)
+    if reply.len == 0
+        return
+    match sock.send_to(span_from_vec<u8>(@reply), @datagram.from())
         Ok(_) => pass
-        Err(_) => return 1
-    print("fixture: listening on 127.0.0.1:{port}\n")
+        Err(_) => pass
+
+# The first whole frame `conn` sends, or None when it hangs up first.
+fn read_frame(conn: @&Socket) -> Option<Vec<u8>>
+    var framer = framer_new()
+    var chunk: Vec<u8> = vec_new<u8>()
     loop
-        var buf: Vec<u8> = vec_new<u8>()
-        let datagram = match sock.recv_from(@&buf, 4096)
-            Ok(d) => d
-            Err(_) => break
-        let all: [u8] = span_from_vec<u8>(@buf)
-        let query: [u8] = all[0..datagram.len()]
-        let msg: Message = match parse_message(query)
-            Ok(m) => m
+        chunk.clear()
+        match conn.recv_into(@&chunk, MAX_MESSAGE)
+            Ok(n) =>
+                if n == 0
+                    return None
             Err(_) =>
-                print("fixture: malformed query\n")
-                continue
-        if msg.questions.len != 1
-            print("fixture: query without one question\n")
-            continue
-        let name: String = name_text(@msg, msg.questions[0].name)
-        let qtype: u16 = msg.questions[0].qtype.value()
-        let kind: Answer = answer_for(name.as_view(), qtype)
-        print("fixture: query {name.as_view()} type {qtype} -> {kind_text(kind)}\n")
-        let reply: Vec<u8> = response(query, kind)
-        if reply.len == 0
-            continue
-        match sock.send_to(span_from_vec<u8>(@reply), @datagram.from())
+                return None
+        framer.push(span_from_vec<u8>(@chunk))
+        let read: FrameRead = match framer.next()
+            Ok(r) => r
+            Err(_) => return None
+        match read
+            Frame(payload) =>
+                var out: Vec<u8> = vec_new<u8>()
+                out.push_span(payload)
+                return Some(out)
+            NeedMore =>
+                pass
+
+# Answer the one query of a TCP connection that arrives within
+# ACCEPT_POLL_MS, if one does.
+fn serve_tcp(listener: @&Socket)
+    var conn: Socket = match listener.accept()
+        Ok(c) => c
+        Err(_) => return
+    defer conn.close()
+    match conn.set_io_timeout(TCP_IO_MS)
+        Ok(_) => pass
+        Err(_) => return
+    let query: Vec<u8> = match read_frame(@&conn)
+        Some(q) => q
+        None => return
+    let reply: Vec<u8> = answer_query(span_from_vec<u8>(@query), Carrier.Tcp)
+    match stream_play(span_from_vec<u8>(@query))
+        Reply =>
+            send_frame(@&conn, span_from_vec<u8>(@reply), false)
+        StrayFirst =>
+            var stray: Vec<u8> = reply.clone()
+            if stray.len > 1
+                stray.set(1, stray[1] +% 1)
+            send_frame(@&conn, span_from_vec<u8>(@stray), false)
+            send_frame(@&conn, span_from_vec<u8>(@reply), true)
+        HangUp =>
+            pass
+        Silence =>
+            sleep_ms(SILENCE_MS)
+
+# What the TCP connection that sent `query` does with it.
+fn stream_play(query: [u8]) -> StreamPlay
+    let msg: Message = match parse_message(query)
+        Ok(m) => m
+        Err(_) => return StreamPlay.Reply
+    if msg.questions.len != 1
+        return StreamPlay.Reply
+    let name: String = name_text(@msg, msg.questions[0].name)
+    if name.eq(STRAY_NAME)
+        return StreamPlay.StrayFirst
+    if name.eq(HANGUP_NAME)
+        return StreamPlay.HangUp
+    if name.eq(SILENT_NAME)
+        return StreamPlay.Silence
+    StreamPlay.Reply
+
+# Write `message` as one frame; `split` sends its first byte alone, then
+# the rest after a pause, so the reader must reassemble it.
+fn send_frame(conn: @&Socket, message: [u8], split: bool)
+    var frame: Vec<u8> = vec_new<u8>()
+    match write_frame(@&frame, message)
+        Ok(_) => pass
+        Err(_) => return
+    let bytes: [u8] = span_from_vec<u8>(@frame)
+    if split
+        match conn.send_all(bytes.slice(0, 1))
+            Ok(_) => pass
+            Err(_) => return
+        sleep_ms(SPLIT_PAUSE_MS)
+        match conn.send_all(bytes.slice(1, bytes.len))
             Ok(_) => pass
             Err(_) => pass
-    0
+        return
+    match conn.send_all(bytes)
+        Ok(_) => pass
+        Err(_) => pass
+
+# A UDP socket bound to 127.0.0.1:`port`, waking every UDP_POLL_MS.
+fn bind_udp(port: i64) -> Option<Socket>
+    var sock: Socket = match socket_udp()
+        Ok(s) => s
+        Err(_) => return None
+    match sock.bind("127.0.0.1", port as i32)
+        Ok(_) => pass
+        Err(_) =>
+            sock.close()
+            return None
+    match sock.set_io_timeout(UDP_POLL_MS)
+        Ok(_) => Some(sock)
+        Err(_) =>
+            sock.close()
+            None
+
+# A TCP listener on 127.0.0.1:`port`; its receive timeout bounds accept(2).
+fn bind_tcp(port: i64) -> Option<Socket>
+    var sock: Socket = match socket_tcp()
+        Ok(s) => s
+        Err(_) => return None
+    match sock.set_reuseaddr()
+        Ok(_) => pass
+        Err(_) => pass
+    match sock.bind("127.0.0.1", port as i32)
+        Ok(_) => pass
+        Err(_) =>
+            sock.close()
+            return None
+    match sock.listen(LISTEN_BACKLOG)
+        Ok(_) => pass
+        Err(_) =>
+            sock.close()
+            return None
+    match sock.set_io_timeout(ACCEPT_POLL_MS)
+        Ok(_) => Some(sock)
+        Err(_) =>
+            sock.close()
+            None
+
+# The server's entry point: bind both carriers and answer until killed.
+pub fn main(args: Span<StrView>) -> i32
+    let port: i64 = port_of(args)
+    var udp: Socket = match bind_udp(port)
+        Some(s) => s
+        None => return 1
+    var tcp: Socket = match bind_tcp(port)
+        Some(s) => s
+        None => return 1
+    print("fixture: listening on 127.0.0.1:{port}\n")
+    loop
+        serve_udp(@&udp)
+        serve_tcp(@&tcp)

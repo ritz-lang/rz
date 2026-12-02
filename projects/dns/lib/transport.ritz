@@ -6,11 +6,12 @@
 # platform random source) and a test supplies scripted ones, so the whole
 # decision path runs on a host with no network.
 #
-# An exchange returns the first datagram that answers the query.  Matching is
-# a security rule, not a convenience: a datagram is accepted only when its
-# source address and port equal the server's, its ID equals the query's, and
-# its question's name (ASCII case-insensitively), type and class equal the
-# query's (RFC 5452).  Everything else is dropped and the wait continues.
+# An exchange returns the first message that answers the query, over a
+# datagram or a stream carrier.  Matching is a security rule, not a
+# convenience: a message is accepted only when its source address and port
+# equal the server's, its ID equals the query's, and its question's name
+# (ASCII case-insensitively), type and class equal the query's (RFC 5452).
+# Everything else is dropped and the wait continues.
 
 import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec }
@@ -19,6 +20,8 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String }
+import ritzlib.timer { now_millis }
+import lib.tcp_frame { FrameError }
 import lib.types
 import lib.wire
 import lib.text
@@ -28,6 +31,8 @@ pub enum TransportError
     Timeout                 # no matching datagram arrived before the deadline
     Refused                 # the server's port is unreachable (ICMP)
     BadAddress              # this transport cannot reach the server address
+    Closed                  # the server closed the stream before it answered
+    BadFrame(FrameError)    # the stream is not length-prefixed DNS messages
     Io(Errno)               # any other kernel failure
 
 impl TransportError
@@ -37,7 +42,22 @@ impl TransportError
             Timeout => String.from("timed out")
             Refused => String.from("connection refused")
             BadAddress => String.from("unsupported server address")
+            Closed => String.from("the server closed the connection")
+            BadFrame(e) => e.describe()
             Io(e) => String.from(e.message())
+
+    # The failure a socket call's errno names: a receive timeout is Timeout,
+    # an unreachable port Refused, an address the socket cannot use
+    # BadAddress, and a reset stream Closed.
+    pub fn from_errno(e: Errno) -> TransportError
+        match e
+            TimedOut => TransportError.Timeout
+            Again => TransportError.Timeout
+            ConnRefused => TransportError.Refused
+            Inval => TransportError.BadAddress
+            ConnReset => TransportError.Closed
+            Pipe => TransportError.Closed
+            _ => TransportError.Io(e)
 
 # One received DNS message and the server it came from.
 pub struct Reply
@@ -61,6 +81,20 @@ pub trait DnsTransport
     fn exchange(
         self: @&Self, query: [u8], server: SocketAddr, deadline: u64
     ) -> Result<Reply, TransportError>
+
+# The largest socket timeout a deadline turns into.
+const MAX_TIMEOUT_MS: i64 = 2147483647
+
+# The whole milliseconds left before a monotonic `deadline`, never below 1,
+# since a zero socket timeout means "wait forever".
+pub fn millis_until(deadline: u64) -> i64
+    let now: u64 = now_millis() as u64
+    if now >= deadline
+        return 1
+    let ms: u64 = deadline - now
+    if ms > MAX_TIMEOUT_MS as u64
+        return MAX_TIMEOUT_MS
+    ms as i64
 
 # Monotonic time in milliseconds.  It never goes backwards, so a deadline is
 # an addition and cache ages are a subtraction.

@@ -1,0 +1,88 @@
+# lib/tcp.ritz - the Linux TCP transport (RFC 1035 §4.2.2, RFC 7766)
+#
+# One exchange connects to the server, writes the query as one
+# length-prefixed frame, and reads until a frame answers it or the deadline
+# passes.  A frame whose ID or question does not match is dropped and the
+# read continues.  A truncated UDP answer is retried here, and `dig +tcp`
+# starts here.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net { Socket, socket_tcp }
+import ritzlib.net_addr { SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.timer { now_millis }
+import lib.stream { next_reply, query_frame }
+import lib.tcp_frame { Framer, framer_new }
+import lib.transport { DnsTransport, Reply, TransportError, millis_until }
+
+# The most bytes one read takes from the stream.
+const READ_CHUNK: i64 = 4096
+
+# The Linux TCP transport.  It holds nothing: every exchange opens and closes
+# its own connection.
+pub struct TcpTransport
+
+impl TcpTransport
+    # A transport with no state.
+    pub fn new() -> TcpTransport
+        TcpTransport {}
+
+# A connection to `server`, made before the monotonic `deadline`.
+fn connect(server: @SocketAddr, deadline: u64) -> Result<Socket, TransportError>
+    var sock: Socket = match socket_tcp()
+        Ok(s) => s
+        Err(e) => return Err(TransportError.Io(e))
+    match sock.connect_to(server, millis_until(deadline) as i32)
+        Ok(_) =>
+            Ok(sock)
+        Err(e) =>
+            sock.close()
+            Err(TransportError.from_errno(e))
+
+# Bound the next socket call by what is left of `deadline`.
+fn arm_timeout(sock: @&Socket, deadline: u64) -> Result<(), TransportError>
+    if now_millis() as u64 >= deadline
+        return Err(TransportError.Timeout)
+    match sock.set_io_timeout(millis_until(deadline) as i32)
+        Ok(_) => Ok(())
+        Err(e) => Err(TransportError.Io(e))
+
+# Write the framed `query` whole.
+fn send_query(sock: @&Socket, query: [u8], deadline: u64) -> Result<(), TransportError>
+    let frame: Vec<u8> = query_frame(query)?
+    arm_timeout(sock, deadline)?
+    match sock.send_all(span_from_vec<u8>(@frame))
+        Ok(_) => Ok(())
+        Err(e) => Err(TransportError.from_errno(e))
+
+# Read until a frame answers `query`, the server closes, or `deadline` passes.
+fn read_reply(
+    sock: @&Socket, query: [u8], server: @SocketAddr, deadline: u64
+) -> Result<Reply, TransportError>
+    var framer: Framer = framer_new()
+    var chunk: Vec<u8> = vec_new<u8>()
+    loop
+        arm_timeout(sock, deadline)?
+        chunk.clear()
+        match sock.recv_into(@&chunk, READ_CHUNK)
+            Ok(n) =>
+                if n == 0
+                    return Err(TransportError.Closed)
+            Err(e) =>
+                return Err(TransportError.from_errno(e))
+        framer.push(span_from_vec<u8>(@chunk))
+        match next_reply(@&framer, query, server)?
+            Some(reply) => return Ok(reply)
+            None => pass
+
+impl DnsTransport for TcpTransport
+    fn exchange(
+        self: @&TcpTransport, query: [u8],
+        server: SocketAddr, deadline: u64) -> Result<Reply, TransportError>
+        var sock: Socket = connect(@server, deadline)?
+        defer sock.close()
+        send_query(@&sock, query, deadline)?
+        read_reply(@&sock, query, @server, deadline)

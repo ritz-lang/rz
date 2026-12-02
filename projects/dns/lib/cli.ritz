@@ -1,9 +1,10 @@
 # lib/cli.ritz - dig's command line, parsed with ritzlib.argspec
 #
 # `dig [@server] [-p port] [-x addr] [+short] [+norecurse] [+timeout=N]
-# [+tries=N] name [type] [class]`.  `-p` and `-x` are ordinary options; the
-# dig-style `@server` and `+flag` tokens are positionals this module reads in
-# order, so any of them may precede the name.
+# [+tries=N] [+tcp] [+ignore] name [type] [class]`.  `-p` and `-x` are
+# ordinary options; the dig-style `@server` and `+flag` tokens are
+# positionals this module reads in order, so any of them may precede the
+# name.
 
 import ritzlib.argspec {
     ARGS_UNLIMITED, ArgError, ArgSpec, ParsedArgs, argspec_new,
@@ -14,6 +15,7 @@ import ritzlib.result { Result }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
 import lib.types
+import lib.resolve { Carrier, QueryPlan }
 import lib.reverse { reverse_name }
 
 # The default DNS port.
@@ -35,8 +37,7 @@ pub struct Options
     port: i64
     short: bool                 # +short
     recurse: bool               # RD; +norecurse clears it
-    timeout_ms: i64             # per attempt
-    tries: i64
+    plan: QueryPlan             # +timeout, +tries, +tcp and +ignore
     name: String                # presentation name, or the -x reverse name
     qtype: RecordType
     qclass: u16
@@ -98,6 +99,8 @@ struct DigFlags
     recurse: bool
     timeout_ms: i64
     tries: i64
+    tcp: bool                   # +tcp / +vc: start on TCP
+    ignore_tc: bool             # +ignore: keep a truncated UDP answer
 
 fn default_flags() -> DigFlags
     DigFlags {
@@ -105,6 +108,8 @@ fn default_flags() -> DigFlags
         recurse: true,
         timeout_ms: DEFAULT_TIMEOUT_MS,
         tries: DEFAULT_TRIES,
+        tcp: false,
+        ignore_tc: false,
     }
 
 # The name, type and class still to be read from the positionals.
@@ -150,6 +155,18 @@ impl DigFlags
         if token.eq("+norecurse")
             self.recurse = false
             return Ok(())
+        if token.eq("+tcp") or token.eq("+vc")
+            self.tcp = true
+            return Ok(())
+        if token.eq("+notcp") or token.eq("+novc")
+            self.tcp = false
+            return Ok(())
+        if token.eq("+ignore")
+            self.ignore_tc = true
+            return Ok(())
+        if token.eq("+noignore")
+            self.ignore_tc = false
+            return Ok(())
         if token.starts_with("+timeout=")
             return self.apply_timeout(token.skip(9))
         if token.starts_with("+tries=")
@@ -177,6 +194,19 @@ impl DigFlags
                 Ok(())
             None =>
                 Err(CliError.BadTries(value))
+
+    # The retry budget and carrier the flags choose.
+    fn plan(self: @DigFlags) -> QueryPlan
+        QueryPlan { timeout_ms: self.timeout_ms, tries: self.tries, carrier: self.carrier() }
+
+    # The carrier the flags choose: +tcp wins, then +ignore, else UDP with a
+    # TCP retry of a truncated answer.
+    fn carrier(self: @DigFlags) -> Carrier
+        if self.tcp
+            return Carrier.TcpOnly
+        if self.ignore_tc
+            return Carrier.UdpOnly
+        Carrier.UdpThenTcp
 
 # Everything the positional tokens name.
 struct Scan
@@ -229,8 +259,7 @@ fn options_of(
         port: port,
         short: found.flags.short,
         recurse: found.flags.recurse,
-        timeout_ms: found.flags.timeout_ms,
-        tries: found.flags.tries,
+        plan: found.flags.plan(),
         name: name,
         qtype: qtype,
         qclass: qclass,

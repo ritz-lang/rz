@@ -1,27 +1,38 @@
-# dig's DnsTransport over libnet
+# dig's DnsTransports over libnet: UDP, and TCP (RFC 7766)
 #
-# One exchange binds an ephemeral UDP port (net_bind 0), sends the query to
+# A UDP exchange binds an ephemeral UDP port (net_bind 0), sends the query to
 # the server (net_send_to), parks in ShmWait until the service posts, and
 # drains replies with net_recv_from until the clock deadline. A datagram is
 # accepted only when reply_matches says its source, ID and question are the
 # query's; anything else is dropped. The endpoint is closed on the way out.
 #
+# A TCP exchange connects a libnet TcpStream to the server, writes the query
+# as one length-prefixed frame, and feeds what it reads to a Framer until a
+# frame answers the query (dns.stream's next_reply), the server closes, or
+# the deadline passes. A truncated UDP answer is asked again this way, and
+# `dig +tcp` starts here. The stream closes when it is dropped.
+#
 # libnet makes no syscalls, so every call that published a request is
 # followed by wake_service, and a Pending call yields or parks and retries.
 
-import ritzlib.errno { errno_from_raw }
+import ritzlib.errno { Errno, errno_from_raw }
 import ritzlib.gvec { Vec, vec_new, vec_with_cap }
 import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
 import ritzlib.timer { now_millis }
 
 import libnet.client {
     BindResult, CloseResult, Datagram, NetExchange, RecvResult, SendResult,
     ERRNO_BADF,
 }
+import libnet.error { NetError, ERRNO_NODEV, ERRNO_UNREACHABLE }
 import libnet.ring { AppBytes, app_ev_ring, app_req_ring }
+import libnet.tcp { TcpStream }
 import net_attach { wait_data, wait_round, wake_service }
+import dns.stream { next_reply, query_frame }
+import dns.tcp_frame { Framer, framer_new }
 import dns.transport { DnsTransport, Reply, TransportError, reply_matches }
 
 # The attachment: a global, since NetExchange is over 1 MiB (libnet's
@@ -132,3 +143,101 @@ fn packet_of(bytes: [u8]) -> Vec<u8>
     if not out.push_span(bytes)
         return vec_new<u8>()
     out
+
+# The TCP transport one dig run asks a truncated answer again with.
+pub struct HarlandTcpTransport
+    exchange: u64               # the NetAttach handle to wake
+
+impl HarlandTcpTransport
+    # A transport on `exchange`.
+    pub fn new(exchange: u64) -> HarlandTcpTransport
+        HarlandTcpTransport { exchange: exchange }
+
+    # Wake netd for whatever the last call published.
+    fn wake(self: @&HarlandTcpTransport)
+        wake_service(self.exchange, g_exchange.take_published())
+
+    # Park until the service posts or the monotonic `deadline` (ms) comes;
+    # Err(Timeout) once it has passed.
+    fn park(self: @&HarlandTcpTransport, deadline: u64) -> Result<(), TransportError>
+        let now: u64 = now_millis() as u64
+        if now >= deadline
+            return Err(TransportError.Timeout)
+        wait_data(self.exchange, deadline - now)
+        Ok(())
+
+    # A stream to `server` once the handshake completes, before `deadline`.
+    fn connect(
+        self: @&HarlandTcpTransport, server: SocketAddr, deadline: u64
+    ) -> Result<TcpStream, TransportError>
+        loop
+            let pending: Option<TcpStream> = match TcpStream.connect(@&g_exchange, server)
+                Ok(v) => v
+                Err(e) => return Err(stream_error(e))
+            self.wake()
+            match pending
+                Some(stream) => return Ok(stream)
+                None => self.park(deadline)?
+
+    # Queue every byte of `frame`, parking while the request ring is full.
+    fn send(
+        self: @&HarlandTcpTransport, stream: @TcpStream, frame: [u8], deadline: u64
+    ) -> Result<(), TransportError>
+        var sent: i64 = 0
+        while sent < frame.len
+            let n: i64 = match stream.write_all(frame[sent..frame.len])
+                Ok(k) => k
+                Err(e) => return Err(stream_error(e))
+            self.wake()
+            if n > 0
+                sent += n
+            else
+                self.park(deadline)?
+        Ok(())
+
+    # Read until a frame answers `query`, the server closes, or `deadline`
+    # passes.
+    fn receive(
+        self: @&HarlandTcpTransport, stream: @TcpStream,
+        query: [u8], server: @SocketAddr, deadline: u64
+    ) -> Result<Reply, TransportError>
+        var framer: Framer = framer_new()
+        var chunk: AppBytes = [0; 2048]     # APP_SLOT, the most one read returns
+        let buf: [u8] = @chunk
+        loop
+            if now_millis() as u64 >= deadline
+                return Err(TransportError.Timeout)
+            let got: Option<i64> = match stream.read(buf)
+                Ok(v) => v
+                Err(e) => return Err(stream_error(e))
+            match got
+                Some(n) =>
+                    if n == 0
+                        return Err(TransportError.Closed)
+                    framer.push(buf[0..n])
+                    match next_reply(@&framer, query, server)?
+                        Some(reply) => return Ok(reply)
+                        None => pass
+                None =>
+                    self.park(deadline)?
+
+impl DnsTransport for HarlandTcpTransport
+    fn exchange(
+        self: @&HarlandTcpTransport, query: [u8], server: SocketAddr, deadline: u64
+    ) -> Result<Reply, TransportError>
+        let frame: Vec<u8> = query_frame(query)?
+        let stream: TcpStream = self.connect(server, deadline)?
+        self.send(@stream, span_from_vec<u8>(@frame), deadline)?
+        self.receive(@stream, query, @server, deadline)
+
+# The TransportError a stream failure is: a RST to the SYN is Refused, a
+# handshake that gave up is Timeout, and a reset or closed stream is Closed.
+fn stream_error(e: NetError) -> TransportError
+    match e
+        Refused => TransportError.Refused
+        TimedOut => TransportError.Timeout
+        Reset => TransportError.Closed
+        Closed => TransportError.Closed
+        Unreachable => TransportError.Io(errno_from_raw(ERRNO_UNREACHABLE))
+        NoDev => TransportError.Io(errno_from_raw(ERRNO_NODEV))
+        Io => TransportError.Io(Errno.Io)

@@ -129,7 +129,13 @@ sequenceDiagram
         R->>R: check id, source address/port, question
         R->>R: parse_message (bounds, pointers, names)
         alt TC bit set
-            R-->>App: error TruncatedAnswer (report, no retry: #5153)
+            R->>N: TCP connect, length-prefixed query (RFC 7766)
+            N->>S: TCP stream
+            S-->>N: length-prefixed answer
+            N-->>R: tcp_read
+            R->>R: check id and question, parse_message
+            R->>R: cache with TTL
+            R-->>App: answer (TCP failure: try the next server)
         else
             R->>R: cache with TTL
             R-->>App: answer
@@ -178,8 +184,9 @@ Everything a server sends is untrusted input:
 - **Failure.** A malformed message is a `Result` error from the codec. It
   never stops the process, hangs it or reads past the buffer. The parser also
   rejects bytes after the last counted record.
-- **Truncation.** A UDP answer with TC set is reported to the caller, never
-  silently cached and never retried here.
+- **Truncation.** A UDP answer with TC set is asked again over TCP
+  (RFC 7766 framing: a two-byte length before each message). A TCP answer
+  that is still truncated is reported to the caller and never cached.
 
 ## Configuration: `/etc/resolve.toml`
 
@@ -236,8 +243,11 @@ whether the lease has a server at all. No query or answer content is exposed.
 
 ## Non-goals and gaps
 
-- **No TCP retry.** netd has no TCP yet (#5147). A truncated (TC) UDP answer
-  is reported to the caller. Retrying over TCP is D13 (#5153).
+- **TCP only after TC.** A query starts on UDP; a truncated (TC) answer is
+  asked again over TCP with its own deadline, and a server whose TCP fails
+  is followed by the next. `dig +tcp` starts on TCP and `dig +ignore` keeps
+  the truncated answer. Nothing keeps a TCP connection open between queries
+  (no RFC 7766 pipelining).
 - **No DoT, DoH or DNSSEC.** DNS is plain UDP. DNSSEC validation, DNS over TLS
   and DNS over HTTPS are out of scope for this design.
 - **No mDNS or LLMNR.**

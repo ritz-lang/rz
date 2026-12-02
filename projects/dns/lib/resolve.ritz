@@ -1,9 +1,10 @@
-# lib/resolve.ritz - run one query with retries over a DnsTransport
+# lib/resolve.ritz - run one query with retries over a datagram and a stream
 #
 # Each attempt gets its own deadline of `timeout_ms`; the transport keeps
 # waiting within it for a reply that matches the query.  A timeout or refusal
-# is retried, `tries` times in all.  A truncated (TC) answer is not retried
-# over TCP: it is returned, and the caller reports it and exits non-zero.
+# is retried, `tries` times in all.  A truncated (TC) UDP answer is asked
+# again over TCP, as dig does, with the same budget of attempts, unless the
+# plan says to keep it (`+ignore`) or to start on TCP (`+tcp`).
 
 import ritzlib.net_addr { SocketAddr }
 import ritzlib.result { Result }
@@ -28,12 +29,32 @@ impl ResolveError
             Transport(e) => e.describe()
             Parse(e) => e.describe()
 
+# Which carrier a query starts on, and what a truncated answer does.
+pub enum Carrier
+    UdpThenTcp              # UDP; a truncated answer is asked again over TCP
+    UdpOnly                 # UDP; a truncated answer is the answer (+ignore)
+    TcpOnly                 # TCP from the start (+tcp)
+
+# How the answer arrived.
+pub enum Delivery
+    Udp
+    Tcp                     # the plan started on TCP
+    TcpAfterTruncation      # UDP said TC, and TCP carried the whole answer
+
+# One lookup's retry budget: each attempt's deadline, the attempts per
+# carrier, and the carrier.
+pub struct QueryPlan
+    timeout_ms: i64
+    tries: i64
+    carrier: Carrier
+
 # One answer: the parsed reply and what producing it cost.
 pub struct Answer
     message: Message
     server: SocketAddr
     query_time_ms: i64
     rcvd_bytes: i64
+    delivery: Delivery
 
 impl Answer
     # The parsed reply: header, question and the three RR sections.
@@ -48,13 +69,19 @@ impl Answer
     pub fn query_time_ms(self: @Answer) -> i64
         self.query_time_ms
 
-    # The size of the reply datagram.
+    # The size of the reply message.
     pub fn rcvd_bytes(self: @Answer) -> i64
         self.rcvd_bytes
 
-# The parsed answer to a matching `reply`, stamped with `server` and how
-# long the exchange took.
-fn answer_of(reply: Reply, server: @SocketAddr, elapsed: i64) -> Result<Answer, ResolveError>
+    # Which carrier brought the answer.
+    pub fn delivery(self: @Answer) -> Delivery
+        self.delivery
+
+# The parsed answer to a matching `reply`, stamped with `server`, how long
+# the exchange took and how it arrived.
+fn answer_of(
+    reply: Reply, server: @SocketAddr,
+    elapsed: i64, delivery: Delivery) -> Result<Answer, ResolveError>
     let bytes: Span<u8> = reply.view()
     let message: Message = match parse_message(bytes)
         Ok(m) => m
@@ -63,7 +90,8 @@ fn answer_of(reply: Reply, server: @SocketAddr, elapsed: i64) -> Result<Answer, 
         message: message,
         server: *server,
         query_time_ms: elapsed,
-        rcvd_bytes: bytes.len
+        rcvd_bytes: bytes.len,
+        delivery: delivery,
     })
 
 # True when `e` is worth another attempt.
@@ -86,37 +114,55 @@ fn attempt<T: DnsTransport>(
                 _ =>
                     Err(ResolveError.NoReply)
 
-# Send `query` to `server` and return the first matching reply, retrying a
-# timeout or refusal up to `tries` times (at least once).  `timeout_ms` bounds
-# each attempt.
-pub fn resolve<T: DnsTransport>(
+# The first matching reply from `server` over `transport`, retrying a
+# timeout or refusal up to `plan.tries` times (at least once), each attempt
+# bounded by `plan.timeout_ms`; the answer is stamped with `delivery`.
+fn ask<T: DnsTransport>(
     transport: @&T, query: Span<u8>, server: SocketAddr,
-    timeout_ms: i64, tries: i64) -> Result<Answer, ResolveError>
+    plan: @QueryPlan, delivery: Delivery) -> Result<Answer, ResolveError>
     let start: i64 = now_millis()
-    var attempts: i64 = tries
+    var attempts: i64 = plan.tries
     if attempts < 1
         attempts = 1
-    let budget: u64 = timeout_ms as u64
+    let budget: u64 = plan.timeout_ms as u64
     for _ in 0..attempts
         let deadline: u64 = (now_millis() as u64) + budget
         match attempt(transport, query, server, deadline)
             Ok(reply) =>
                 let elapsed: i64 = now_millis() - start
-                return answer_of(reply, @server, elapsed)
+                return answer_of(reply, @server, elapsed, delivery)
             Err(e) =>
                 if not retryable(@e)
                     return Err(e)
     Err(ResolveError.NoReply)
 
+# Send `query` to `server` as `plan` says: over `udp`, then over `tcp` when
+# the UDP answer is truncated and the plan retries it, or over `tcp` alone.
+# A TCP failure after a truncated answer is the lookup's failure: the
+# truncated answer is not a substitute for the whole one.
+pub fn resolve<U: DnsTransport, S: DnsTransport>(
+    udp: @&U, tcp: @&S, query: Span<u8>, server: SocketAddr,
+    plan: @QueryPlan) -> Result<Answer, ResolveError>
+    match plan.carrier
+        TcpOnly =>
+            ask(tcp, query, server, plan, Delivery.Tcp)
+        UdpOnly =>
+            ask(udp, query, server, plan, Delivery.Udp)
+        UdpThenTcp =>
+            let answer: Answer = ask(udp, query, server, plan, Delivery.Udp)?
+            if not answer.message.header.truncated
+                return Ok(answer)
+            ask(tcp, query, server, plan, Delivery.TcpAfterTruncation)
+
 # Send `query` to `servers` in order, returning the first answer.  Each
-# server gets `tries` attempts of `timeout_ms`; a server that fails is
-# followed by the next, and the last failure is returned when none answers.
-pub fn resolve_servers<T: DnsTransport>(
-    transport: @&T, query: [u8], servers: [SocketAddr],
-    timeout_ms: i64, tries: i64) -> Result<Answer, ResolveError>
+# server gets the whole plan; a server that fails is followed by the next,
+# and the last failure is returned when none answers.
+pub fn resolve_servers<U: DnsTransport, S: DnsTransport>(
+    udp: @&U, tcp: @&S, query: [u8], servers: [SocketAddr],
+    plan: @QueryPlan) -> Result<Answer, ResolveError>
     var last: ResolveError = ResolveError.NoReply
     for i in 0..servers.len
-        match resolve(transport, query, servers.get(i), timeout_ms, tries)
+        match resolve(udp, tcp, query, servers.get(i), plan)
             Ok(answer) =>
                 return Ok(answer)
             Err(e) =>

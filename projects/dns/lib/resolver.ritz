@@ -1,11 +1,14 @@
 # lib/resolver.ritz - the pure DNS resolver core
 #
 # One lookup runs policy, the hosts file, the cache, then the upstream servers
-# in preference order, following CNAME chains within a depth bound.  It owns
-# no socket, clock or random source: DnsTransport, Clock and Random supply
-# those, so the whole decision path is host-tested.  Responses are untrusted;
-# a reply is used only when its ID, source and question match the query, and
-# a name or count that does not fit is a Malformed error.
+# in preference order, following CNAME chains within a depth bound.  A
+# truncated datagram answer is asked again over the stream transport (TCP,
+# RFC 7766), with a deadline of its own; when the stream fails the lookup
+# moves on to the next server.  It owns no socket, clock or random source:
+# two DnsTransports, a Clock and a Random supply those, so the whole decision
+# path is host-tested.  Responses are untrusted: a reply is used only when
+# its ID, source and question match the query (lib/reply.ritz), and a name or
+# count that does not fit is a Malformed error.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.net_addr { SocketAddr }
@@ -20,12 +23,15 @@ import lib.drain { drain_move }
 import lib.hosts { Hosts, hosts_new }
 import lib.name { canonical_name }
 import lib.policy { Policy, policy_new }
+import lib.reply {
+    ReplyClass, answer_ttl, classify_reply, cname_target, has_record, negative_ttl,
+}
 import lib.search { SearchList, search_list_new }
 import lib.text { name_text }
 import lib.transport { Clock, DnsTransport, Random, Reply, TransportError }
 import lib.types {
     CLASS_IN, Header, Message, Name, Opcode, Question, RCode, RData,
-    Record, RecordType, TYPE_A, TYPE_AAAA, TYPE_CNAME,
+    Record, RecordType, TYPE_A, TYPE_AAAA,
 }
 import lib.wire { parse_message }
 
@@ -45,7 +51,7 @@ pub enum ResolveError
     Timeout                 # no server answered before its deadline
     ServFail                # every server failed or was unreachable
     Refused                 # policy refused, or every server said REFUSED
-    Truncated               # the answer was cut short; no TCP retry here
+    Truncated               # the answer was cut short, over the stream too
     Malformed               # a reply or a CNAME chain that does not make sense
 
 impl ResolveError
@@ -97,14 +103,6 @@ struct Health
     server: SocketAddr
     penalty: i64
 
-# What one server's reply means to the failover loop.
-enum ReplyClass
-    Answer                  # NoError or NXDOMAIN; the message is usable
-    Truncated               # the TC bit: report it, do not retry
-    ServFail                # the server failed; try the next one
-    Refused                 # the server refused; try the next one
-    BadReply                # unusable for this query; retry this server
-
 # What one reply does to a CNAME chain.
 enum ChainOutcome
     Answered                # a record of the requested type is present
@@ -131,9 +129,11 @@ pub struct Resolved
     message: Message
     candidate: String
 
-# The resolver itself.
-pub struct Resolver<T: DnsTransport, C: Clock, R: Random>
+# The resolver itself.  `transport` carries datagrams, `stream` the TCP
+# retry of a truncated answer.
+pub struct Resolver<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>
     transport: T
+    stream: S
     clock: C
     random: R
     cache: Cache
@@ -143,17 +143,20 @@ pub struct Resolver<T: DnsTransport, C: Clock, R: Random>
     health: Vec<Health>
     config: ResolveConfig
 
-# A resolver over `transport`, `clock` and `random` with the default config.
-pub fn resolver_new<T: DnsTransport, C: Clock, R: Random>(
-    transport: T, clock: C, random: R) -> Resolver<T, C, R>
-    resolver_with_config(transport, clock, random, resolve_config_default())
+# A resolver over the datagram `transport`, the `stream` transport, `clock`
+# and `random`, with the default config.
+pub fn resolver_new<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
+    transport: T, stream: S, clock: C, random: R) -> Resolver<T, S, C, R>
+    resolver_with_config(transport, stream, clock, random, resolve_config_default())
 
 # The same, with an explicit config.  The cache starts at its capacity.
-pub fn resolver_with_config<T: DnsTransport, C: Clock, R: Random>(
-    transport: T, clock: C, random: R, config: ResolveConfig) -> Resolver<T, C, R>
+pub fn resolver_with_config<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
+    transport: T, stream: S, clock: C, random: R,
+    config: ResolveConfig) -> Resolver<T, S, C, R>
     let capacity: i64 = config.cache_capacity
     Resolver {
         transport: transport,
+        stream: stream,
         clock: clock,
         random: random,
         cache: cache_new(capacity),
@@ -170,71 +173,6 @@ fn name_seen(seen: @Vec<String>, name: StrView) -> bool
         if seen[i].eq(name)
             return true
     false
-
-# The smallest answer TTL in `msg`, or None when it has no answers.
-fn answer_ttl(msg: @Message) -> Option<u32>
-    if msg.answers.len == 0
-        return None
-    var ttl: u32 = MAX_TTL
-    for i in 0..msg.answers.len
-        if msg.answers[i].ttl < ttl
-            ttl = msg.answers[i].ttl
-    Some(ttl)
-
-# The negative-cache lifetime of `msg`: the SOA in authority, capped by its
-# own TTL (RFC 2308).  None when the reply carries no SOA.
-fn negative_ttl(msg: @Message) -> Option<u32>
-    for i in 0..msg.authorities.len
-        let record: Record = msg.authorities[i]
-        match record.rdata
-            Soa(_, _, _, _, _, _, minimum) =>
-                var ttl: u32 = record.ttl
-                if minimum < ttl
-                    ttl = minimum
-                return Some(ttl)
-            _ =>
-                pass
-    None
-
-# True when `msg` answers `name` for `qtype`.
-fn has_record(msg: @Message, name: StrView, qtype: RecordType) -> bool
-    for i in 0..msg.answers.len
-        let record: Record = msg.answers[i]
-        if record.rtype.value() == qtype.value() and msg.name_eq_text(record.name, name)
-            return true
-    false
-
-# The CNAME target of `name` in `msg`, or None.
-fn cname_target(msg: @Message, name: StrView) -> Option<Name>
-    for i in 0..msg.answers.len
-        let record: Record = msg.answers[i]
-        if record.rtype.value() == TYPE_CNAME and msg.name_eq_text(record.name, name)
-            match record.rdata
-                Cname(target) => return Some(target)
-                _ => pass
-    None
-
-# True when `msg` is the reply to `id`'s query for (name, qtype): the source is
-# checked by the caller, and the question and ID must match what was sent.
-fn message_answers_query(msg: @Message, id: u16, name: StrView, qtype: RecordType) -> bool
-    if not msg.header.response or msg.header.id != id or msg.questions.len != 1
-        return false
-    let question: Question = msg.questions[0]
-    question.qclass == CLASS_IN and question.qtype.value() == qtype.value() and
-        msg.name_eq_text(question.name, name)
-
-# What `msg` tells the failover loop to do.
-fn classify(msg: @Message) -> ReplyClass
-    if msg.header.truncated
-        return ReplyClass.Truncated
-    match msg.header.rcode
-        NoError => ReplyClass.Answer
-        NameError => ReplyClass.Answer
-        ServerFailure => ReplyClass.ServFail
-        Refused => ReplyClass.Refused
-        FormatError => ReplyClass.BadReply
-        NotImplemented => ReplyClass.BadReply
-        Other(_) => ReplyClass.BadReply
 
 # What `msg` does to the chain looking for `current`.
 fn chain_outcome(msg: @Message, current: StrView, qtype: RecordType) -> ChainOutcome
@@ -307,48 +245,52 @@ fn hosts_message(
         arena: arena,
     })
 
-impl<T: DnsTransport, C: Clock, R: Random> Resolver<T, C, R>
-    # The transport, borrowed for inspection.
-    pub fn transport(self: @Resolver<T, C, R>) -> @T
+impl<T: DnsTransport, S: DnsTransport, C: Clock, R: Random> Resolver<T, S, C, R>
+    # The datagram transport, borrowed for inspection.
+    pub fn transport(self: @Resolver<T, S, C, R>) -> @T
         @self.transport
 
+    # The stream transport, borrowed for inspection.
+    pub fn stream(self: @Resolver<T, S, C, R>) -> @S
+        @self.stream
+
     # The clock, borrowed so a caller (usually a test) can move it.
-    pub fn clock(self: @&Resolver<T, C, R>) -> @&C
+    pub fn clock(self: @&Resolver<T, S, C, R>) -> @&C
         @&self.clock
 
     # The policy in force, borrowed.
-    pub fn policy(self: @Resolver<T, C, R>) -> @Policy
+    pub fn policy(self: @Resolver<T, S, C, R>) -> @Policy
         @self.policy
 
     # Replace the policy; its predecessor is released here.
-    pub fn set_policy(self: @&Resolver<T, C, R>, policy: Policy)
+    pub fn set_policy(self: @&Resolver<T, S, C, R>, policy: Policy)
         self.policy = policy
 
     # The search list in force, borrowed.
-    pub fn search(self: @Resolver<T, C, R>) -> @SearchList
+    pub fn search(self: @Resolver<T, S, C, R>) -> @SearchList
         @self.search
 
     # Replace the search list.
-    pub fn set_search(self: @&Resolver<T, C, R>, search: SearchList)
+    pub fn set_search(self: @&Resolver<T, S, C, R>, search: SearchList)
         self.search = search
 
     # Replace the hosts file.
-    pub fn set_hosts(self: @&Resolver<T, C, R>, hosts: Hosts)
+    pub fn set_hosts(self: @&Resolver<T, S, C, R>, hosts: Hosts)
         self.hosts = hosts
 
     # Replace the DHCP lease's server set.
-    pub fn set_lease_servers(self: @&Resolver<T, C, R>, servers: Vec<SocketAddr>)
+    pub fn set_lease_servers(self: @&Resolver<T, S, C, R>, servers: Vec<SocketAddr>)
         self.policy.set_lease_servers(servers)
 
     # The number of cache entries held.
-    pub fn cache_len(self: @Resolver<T, C, R>) -> i64
+    pub fn cache_len(self: @Resolver<T, S, C, R>) -> i64
         self.cache.len()
 
     # Resolve `name` of `qtype` for the capability holding `profile`.  The
     # returned message is owned by the caller.  An answer comes from the hosts
     # file, the cache, or the servers `profile` allows, in that order.
     pub fn resolve(
-        self: @&Resolver<T, C, R>, name: StrView, qtype: RecordType, profile: StrView
+        self: @&Resolver<T, S, C, R>, name: StrView, qtype: RecordType, profile: StrView
     ) -> Result<Message, ResolveError>
         let key: String = canonical_name(name)
         match self.policy.servers_for(key.as_view(), profile)
@@ -369,7 +311,7 @@ impl<T: DnsTransport, C: Clock, R: Random> Resolver<T, C, R>
     # first that is not NXDOMAIN wins.  NODATA from any candidate outranks
     # NXDOMAIN from the rest (RFC 2308); any other failure stops the search.
     pub fn resolve_name(
-        self: @&Resolver<T, C, R>, name: StrView, qtype: RecordType, profile: StrView
+        self: @&Resolver<T, S, C, R>, name: StrView, qtype: RecordType, profile: StrView
     ) -> Result<Resolved, ResolveError>
         var candidates: Vec<String> = self.search.candidates(name)
         var nodata: bool = false
@@ -390,7 +332,7 @@ impl<T: DnsTransport, C: Clock, R: Random> Resolver<T, C, R>
     # Follow the CNAME chain for `key`, caching the outcome under the original
     # query.  `key` is canonical and owns the original name.
     fn resolve_chain(
-        self: @&Resolver<T, C, R>, key: String, qtype: RecordType, profile: StrView
+        self: @&Resolver<T, S, C, R>, key: String, qtype: RecordType, profile: StrView
     ) -> Result<Message, ResolveError>
         var current: String = key.clone()
         var visited: Vec<String> = vec_new<String>()
@@ -406,7 +348,7 @@ impl<T: DnsTransport, C: Clock, R: Random> Resolver<T, C, R>
             let servers: Vec<SocketAddr> = match self.policy.servers_for(current.as_view(), profile)
                 Some(selected) => selected
                 None => return Err(ResolveError.Refused)
-            let outcome: Attempted = exchange<T, C, R>(self, servers, current.as_view(), qtype)
+            let outcome: Attempted = exchange<T, S, C, R>(self, servers, current.as_view(), qtype)
             match outcome.status
                 Ok => pass
                 Truncated => return Err(ResolveError.Truncated)
@@ -436,7 +378,7 @@ impl<T: DnsTransport, C: Clock, R: Random> Resolver<T, C, R>
 
     # Cache a negative outcome (NXDOMAIN or NODATA) under the original query
     # when the reply carries an SOA minimum.
-    fn cache_failure(self: @&Resolver<T, C, R>, key: StrView, qtype: RecordType,
+    fn cache_failure(self: @&Resolver<T, S, C, R>, key: StrView, qtype: RecordType,
                      error: ResolveError, msg: @Message)
         let kind: CachedKind = match error
             NxDomain => CachedKind.NxDomain
@@ -449,7 +391,7 @@ impl<T: DnsTransport, C: Clock, R: Random> Resolver<T, C, R>
     # The hosts file's answer for an authorized name, or NoData when it has no
     # record of the type.
     fn hosts_answer(
-        self: @Resolver<T, C, R>, name: StrView, qtype: RecordType
+        self: @Resolver<T, S, C, R>, name: StrView, qtype: RecordType
     ) -> Result<Message, ResolveError>
         var datas: Vec<RData> = vec_new<RData>()
         if qtype.value() == TYPE_A
@@ -470,7 +412,7 @@ impl<T: DnsTransport, C: Clock, R: Random> Resolver<T, C, R>
 
     # `servers` in stable order by health penalty: a server that just failed
     # goes behind one that did not.
-    fn order_servers(self: @Resolver<T, C, R>, servers: Vec<SocketAddr>) -> Vec<SocketAddr>
+    fn order_servers(self: @Resolver<T, S, C, R>, servers: Vec<SocketAddr>) -> Vec<SocketAddr>
         var ordered: Vec<SocketAddr> = servers
         for i in 1..ordered.len
             let item: SocketAddr = ordered[i]
@@ -483,7 +425,7 @@ impl<T: DnsTransport, C: Clock, R: Random> Resolver<T, C, R>
         ordered
 
     # The penalty recorded for `server`, zero when it has none.
-    fn penalty_of(self: @Resolver<T, C, R>, server: SocketAddr) -> i64
+    fn penalty_of(self: @Resolver<T, S, C, R>, server: SocketAddr) -> i64
         for i in 0..self.health.len
             if self.health[i].server.equals(@server)
                 return self.health[i].penalty
@@ -491,7 +433,7 @@ impl<T: DnsTransport, C: Clock, R: Random> Resolver<T, C, R>
 
     # Count one failure against `server`, capped so a stale penalty still
     # recovers once the server answers again.
-    fn penalize(self: @&Resolver<T, C, R>, server: SocketAddr)
+    fn penalize(self: @&Resolver<T, S, C, R>, server: SocketAddr)
         for i in 0..self.health.len
             if self.health[i].server.equals(@server)
                 if self.health[i].penalty < MAX_SERVER_PENALTY
@@ -500,7 +442,7 @@ impl<T: DnsTransport, C: Clock, R: Random> Resolver<T, C, R>
         self.health.push(Health { server: server, penalty: 1 })
 
     # Forget `server`'s failures after a usable answer.
-    fn clear_penalty(self: @&Resolver<T, C, R>, server: SocketAddr)
+    fn clear_penalty(self: @&Resolver<T, S, C, R>, server: SocketAddr)
         for i in 0..self.health.len
             if self.health[i].server.equals(@server)
                 self.health[i].penalty = 0
@@ -508,7 +450,7 @@ impl<T: DnsTransport, C: Clock, R: Random> Resolver<T, C, R>
 
     # Cache `msg` under the query that started the chain.  A zero lifetime
     # stores nothing; an answer parsed from the wire always re-encodes.
-    fn store(self: @&Resolver<T, C, R>, key: StrView, qtype: RecordType,
+    fn store(self: @&Resolver<T, S, C, R>, key: StrView, qtype: RecordType,
              seconds: u32, kind: CachedKind, msg: @Message)
         if seconds == 0
             return
@@ -519,28 +461,14 @@ impl<T: DnsTransport, C: Clock, R: Random> Resolver<T, C, R>
         self.cache.store(key, qtype.value(), CLASS_IN, self.clock.now_ms(),
                          ttl_ms, kind, packet)
 
-# The class of `reply` for this query: its source, parse, ID and question are
-# checked before the RCODE decides.
-fn classify_reply(reply: @Reply, server: SocketAddr, id: u16, name: StrView,
-                  qtype: RecordType) -> ReplyClass
-    if not reply.source.equals(@server)
-        return ReplyClass.BadReply
-    match parse_message(reply.packet.as_view().as_bytes())
-        Ok(msg) =>
-            if not message_answers_query(@msg, id, name, qtype)
-                return ReplyClass.BadReply
-            return classify(@msg)
-        Err(_) =>
-            return ReplyClass.BadReply
-
 # An empty outcome with `status`.
 fn failed(status: AttemptStatus) -> Attempted
     Attempted { status: status, packet: vec_new<u8>() }
 
 # One exchange with the servers, in health order, applying retries and
 # failover.  Returns the validated reply packet; the caller parses it.
-fn exchange<T: DnsTransport, C: Clock, R: Random>(
-    resolver: @&Resolver<T, C, R>, servers: Vec<SocketAddr>, name: StrView, qtype: RecordType
+fn exchange<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
+    resolver: @&Resolver<T, S, C, R>, servers: Vec<SocketAddr>, name: StrView, qtype: RecordType
 ) -> Attempted
     let ordered: Vec<SocketAddr> = resolver.order_servers(servers)
     if ordered.len == 0
@@ -556,7 +484,7 @@ fn exchange<T: DnsTransport, C: Clock, R: Random>(
         var next_server: bool = false
         while attempt_no < resolver.config.tries and not next_server and not done
             attempt_no += 1
-            let outcome: Attempted = attempt<T, C, R>(resolver, server, name, qtype)
+            let outcome: Attempted = attempt<T, S, C, R>(resolver, server, name, qtype)
             match outcome.status
                 Ok =>
                     resolver.clear_penalty(server)
@@ -578,20 +506,49 @@ fn exchange<T: DnsTransport, C: Clock, R: Random>(
                     next_server = true
     Attempted { status: status, packet: packet }
 
-# One attempt against `server`: build the query, send it, then validate and
-# classify the reply.  A failure the server caused counts against its health.
-# The returned bytes are the reply the caller parses.
-fn attempt<T: DnsTransport, C: Clock, R: Random>(
-    resolver: @&Resolver<T, C, R>, server: SocketAddr, name: StrView, qtype: RecordType
+# One attempt against `server`: build the query, send it over the datagram
+# transport, then validate and classify the reply.  A truncated reply is
+# asked again over the stream.  A failure the server caused counts against
+# its health.  The returned bytes are the reply the caller parses.
+fn attempt<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
+    resolver: @&Resolver<T, S, C, R>, server: SocketAddr, name: StrView, qtype: RecordType
 ) -> Attempted
     let id: u16 = resolver.random.next_u16()
     let query: Vec<u8> = match build_query(id, name, qtype)
         Ok(packet) => packet
         Err(_) => return failed(AttemptStatus.Malformed)
     let deadline: u64 = resolver.clock.now_ms() + resolver.config.timeout_ms
+    let sent = resolver.transport.exchange(query.as_view().as_bytes(), server, deadline)
+    let outcome: Attempted = judge(resolver, sent, server, id, name, qtype)
+    match outcome.status
+        Truncated =>
+            stream_attempt(resolver, query, server, id, name, qtype)
+        _ =>
+            outcome
+
+# The truncated query asked again over the stream, with a deadline of its
+# own.  A stream that times out is a server failure, so the exchange moves
+# on to the next server instead of asking this one the same datagram again.
+fn stream_attempt<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
+    resolver: @&Resolver<T, S, C, R>, query: Vec<u8>, server: SocketAddr,
+    id: u16, name: StrView, qtype: RecordType
+) -> Attempted
+    let deadline: u64 = resolver.clock.now_ms() + resolver.config.timeout_ms
+    let sent = resolver.stream.exchange(query.as_view().as_bytes(), server, deadline)
+    let outcome: Attempted = judge(resolver, sent, server, id, name, qtype)
+    match outcome.status
+        Timeout => failed(AttemptStatus.ServFail)
+        _ => outcome
+
+# What one exchange's result means: the validated reply and its class, or
+# the transport failure, counted against `server` when it caused it.
+fn judge<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
+    resolver: @&Resolver<T, S, C, R>, sent: Result<Reply, TransportError>,
+    server: SocketAddr, id: u16, name: StrView, qtype: RecordType
+) -> Attempted
     var status: AttemptStatus = AttemptStatus.Malformed
     var packet: Vec<u8> = vec_new<u8>()
-    match resolver.transport.exchange(query.as_view().as_bytes(), server, deadline)
+    match sent
         Ok(reply) =>
             match classify_reply(@reply, server, id, name, qtype)
                 Answer =>
@@ -610,17 +567,12 @@ fn attempt<T: DnsTransport, C: Clock, R: Random>(
                     resolver.penalize(server)
                     status = AttemptStatus.Malformed
         Err(error) =>
+            resolver.penalize(server)
             match error
-                Timeout =>
-                    resolver.penalize(server)
-                    status = AttemptStatus.Timeout
-                Refused =>
-                    resolver.penalize(server)
-                    status = AttemptStatus.ServFail
-                BadAddress =>
-                    resolver.penalize(server)
-                    status = AttemptStatus.ServFail
-                Io(_) =>
-                    resolver.penalize(server)
-                    status = AttemptStatus.ServFail
+                Timeout => status = AttemptStatus.Timeout
+                Refused => status = AttemptStatus.ServFail
+                BadAddress => status = AttemptStatus.ServFail
+                Closed => status = AttemptStatus.ServFail
+                BadFrame(_) => status = AttemptStatus.ServFail
+                Io(_) => status = AttemptStatus.ServFail
     Attempted { status: status, packet: packet }

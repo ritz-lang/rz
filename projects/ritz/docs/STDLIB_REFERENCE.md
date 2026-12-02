@@ -3754,6 +3754,7 @@ struct Datagram
 |--------|-----------|-------------|
 | `s.connect(addr, port)` | `fn(addr: StrView, port: i32) -> Result<(), Errno>` | Connect; `Err(Inval)` for a bad address, else `Err(errno)` |
 | `s.connect_timeout(addr, port, timeout_ms)` | `fn(addr: StrView, port: i32, timeout_ms: i32) -> Result<(), Errno>` | Connect within `timeout_ms`; `Err(Inval)` bad address, `Err(TimedOut)`, else `Err(errno)` |
+| `s.connect_to(@to, timeout_ms)` | `fn(to: @SocketAddr, timeout_ms: i32) -> Result<(), Errno>` | Connect to a `SocketAddr` within `timeout_ms`; `Err(Inval)` for IPv6, `Err(TimedOut)`, else `Err(errno)` |
 | `s.send_all(data)` | `fn(data: Span<u8>) -> Result<i64, Errno>` | Send every byte (retries short writes and EINTR) |
 | `s.send_str(s)` | `fn(s: StrView) -> Result<i64, Errno>` | `s.send_all` for text |
 | `s.recv_into(buf, max)` | `fn(buf: @&Vec<u8>, max: i64) -> Result<i64, Errno>` | Append up to `max` bytes; `Ok(0)` at EOF |

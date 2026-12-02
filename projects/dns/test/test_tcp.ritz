@@ -1,0 +1,136 @@
+# test/test_tcp.ritz - TcpTransport over a real loopback connection
+#
+# The fixture server (src/fixture/main.ritz) plays each case over TCP: a
+# stray reply before the answer, whose frame arrives in two pieces; a
+# hang-up; and silence.  A port nothing listens on gives a refusal.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net { Socket, socket_tcp }
+import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
+import ritzlib.timer { now_millis }
+import lib.build { build_query }
+import lib.tcp { TcpTransport }
+import lib.transport { DnsTransport, Reply, TransportError }
+import lib.types
+import lib.wire { parse_message }
+import test.support.fixture_server { FixtureServer, start_fixture }
+
+const QUERY_ID: u16 = 0x2345
+const DEADLINE_MS: u64 = 2000
+
+# 127.0.0.1:`port`.
+fn loopback(port: i32) -> SocketAddr
+    SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets([127, 0, 0, 1])), port as u16)
+
+# One exchange asking `name` A of 127.0.0.1:`port`, with `budget_ms` to finish.
+fn exchange_with(port: i32, name: StrView, budget_ms: u64) -> Result<Reply, TransportError>
+    let query: Vec<u8> = match build_query(QUERY_ID, name, RecordType.A)
+        Ok(q) => q
+        Err(_) => vec_new<u8>()
+    var transport: TcpTransport = TcpTransport.new()
+    let deadline: u64 = (now_millis() as u64) + budget_ms
+    transport.exchange(span_from_vec<u8>(@query), loopback(port), deadline)
+
+# A loopback TCP port nothing listens on: the kernel's pick for a listener
+# bound to port 0, closed again.
+fn closed_port() -> Option<i32>
+    var sock: Socket = match socket_tcp()
+        Ok(s) => s
+        Err(_) => return None
+    defer sock.close()
+    match sock.bind("127.0.0.1", 0)
+        Ok(_) => pass
+        Err(_) => return None
+    match sock.local_port()
+        Ok(p) => Some(p)
+        Err(_) => None
+
+[[test]]
+fn test_tcp_transport_drops_a_stray_frame_and_reassembles_the_answer() -> i32
+    var server: FixtureServer = match start_fixture()
+        Some(s) => s
+        None =>
+            assert false, "start the fixture server"
+            return 1
+    let got: Result<Reply, TransportError> = exchange_with(
+        server.port(), "stray.example.test", DEADLINE_MS)
+    server.stop()
+    match got
+        Ok(reply) =>
+            match parse_message(reply.view())
+                Ok(msg) =>
+                    assert msg.header.id == QUERY_ID, "the matching ID, not the stray one"
+                    assert msg.answers.len == 1, "one answer"
+                Err(_) =>
+                    assert false, "the reply parses"
+            assert reply.from().equals(@loopback(server.port())), "from the server"
+        Err(_) =>
+            assert false, "the exchange answers"
+    0
+
+[[test]]
+fn test_tcp_transport_reports_a_hang_up_as_closed() -> i32
+    var server: FixtureServer = match start_fixture()
+        Some(s) => s
+        None =>
+            assert false, "start the fixture server"
+            return 1
+    let got: Result<Reply, TransportError> = exchange_with(
+        server.port(), "hangup.example.test", DEADLINE_MS)
+    server.stop()
+    match got
+        Ok(_) =>
+            assert false, "nothing answered"
+        Err(e) =>
+            match e
+                Closed =>
+                    pass
+                _ =>
+                    assert false, "Closed"
+    0
+
+[[test]]
+fn test_tcp_transport_times_out_when_the_server_is_silent() -> i32
+    var server: FixtureServer = match start_fixture()
+        Some(s) => s
+        None =>
+            assert false, "start the fixture server"
+            return 1
+    let started: i64 = now_millis()
+    let got: Result<Reply, TransportError> = exchange_with(
+        server.port(), "silent.example.test", 100)
+    let waited: i64 = now_millis() - started
+    server.stop()
+    match got
+        Ok(_) =>
+            assert false, "nothing answered"
+        Err(e) =>
+            match e
+                Timeout =>
+                    pass
+                _ =>
+                    assert false, "Timeout"
+    assert waited < 450, "the deadline, not the server, ended the wait"
+    0
+
+[[test]]
+fn test_tcp_transport_reports_a_closed_port_as_refused() -> i32
+    let port: i32 = match closed_port()
+        Some(p) => p
+        None =>
+            assert false, "find a free port"
+            return 1
+    match exchange_with(port, "example.test", DEADLINE_MS)
+        Ok(_) =>
+            assert false, "nothing listens"
+        Err(e) =>
+            match e
+                Refused =>
+                    pass
+                _ =>
+                    assert false, "Refused"
+    0

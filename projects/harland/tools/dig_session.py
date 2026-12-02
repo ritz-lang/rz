@@ -11,7 +11,11 @@ DHCP lease, then types the DNS lookups the hermetic fixture answers:
   dig @10.0.2.2 -p DNS_PORT -x 10.0.2.2        PTR host.example.test
   dig @10.0.2.2 -p DNS_PORT +short example.test A   93.184.216.34 only
   dig @10.0.2.2 -p DNS_PORT nxdomain.test A    status: NXDOMAIN, exit 0
-  dig @10.0.2.2 -p DNS_PORT truncated.test A   ;; Truncated, exit 9
+  dig @10.0.2.2 -p DNS_PORT truncated.test A   TC on UDP and TCP: ;; Truncated, exit 9
+  dig @10.0.2.2 -p DNS_PORT big.example.test A          TC on UDP, retried over
+                                               TCP: 40 A records, (TCP), exit 0
+  dig @10.0.2.2 -p DNS_PORT +ignore big.example.test A  ;; Truncated, exit 9
+  dig @10.0.2.2 -p DNS_PORT +tcp example.test A         93.184.216.34, (TCP)
 
 Slirp maps the guest's 10.0.2.2 to the host's loopback, so the Ritz fixture
 (projects/dns's `fixture`) can listen on 127.0.0.1:DNS_PORT with no internet.
@@ -126,8 +130,26 @@ def main(argv: list[str]) -> int:
                 "dig NXDOMAIN: status: NXDOMAIN, exit 0",
                 lambda ls: (_has(ls, "status: NXDOMAIN") and _last(ls, "0")))
             run(f"dig {base} truncated.test A ; echo $?",
-                "dig TC: prints ;; Truncated and exits 9",
+                "dig TC: still truncated over TCP, prints ;; Truncated and exits 9",
                 lambda ls: (_has(ls, ";; Truncated") and _last(ls, "9")))
+            run(f"dig {base} big.example.test A ; echo $?",
+                "dig TC retry: the truncated UDP answer is asked again over TCP",
+                lambda ls: (_has(ls, ";; Truncated, retrying in TCP mode.")
+                            and _has(ls, "10.0.0.1")
+                            and _has(ls, "10.0.0.40")
+                            and _has(ls, "(TCP)")
+                            and _last(ls, "0")))
+            run(f"dig {base} +ignore big.example.test A ; echo $?",
+                "dig +ignore: the truncated UDP answer is kept, exit 9",
+                lambda ls: (_has(ls, ";; Truncated")
+                            and not _has(ls, "retrying in TCP mode")
+                            and not _has(ls, "10.0.0.40")
+                            and _last(ls, "9")))
+            run(f"dig {base} +tcp example.test A ; echo $?",
+                "dig +tcp: example.test answers 93.184.216.34 over TCP",
+                lambda ls: (_has(ls, "93.184.216.34")
+                            and _has(ls, "(TCP)")
+                            and _last(ls, "0")))
 
             # Optional: slirp's own forwarder. It needs the host's resolver,
             # so its answer is logged, never required.

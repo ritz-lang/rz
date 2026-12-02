@@ -18,7 +18,8 @@ import lib.wire { parse_message }
 
 import test.support.fake_dns { Step, addr, fake_transport, ip4 }
 import test.support.resolver_fixtures {
-    config, make_resolver, make_resolver_with, one_server, unrestricted_over,
+    config, make_resolver, make_resolver_over, make_resolver_with, one_server,
+    unrestricted_over,
 }
 
 # Two lease servers, in preference order.
@@ -214,21 +215,79 @@ fn test_resolve_reports_timeout_when_no_server_answers() -> i32
     0
 
 [[test]]
-fn test_resolve_reports_truncation_and_does_not_cache_it() -> i32
-    var transport = fake_transport()
-    transport.push_step(Step.Truncated)
-    var resolver = make_resolver_with(transport, config(2000, 1, 8, 16))
+fn test_resolve_asks_a_truncated_answer_again_over_the_stream() -> i32
+    var udp = fake_transport()
+    udp.push_step(Step.Truncated)
+    var tcp = fake_transport()
+    tcp.push_step(Step.A(ip4(10, 0, 0, 40), 300))
+    var resolver = make_resolver_over(udp, tcp, config(2000, 3, 8, 16))
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    match resolver.resolve("example.com", RecordType.A, "unrestricted")
+        Ok(msg) =>
+            assert not msg.header.truncated, "the stream's answer is whole"
+            assert_answer_a(@msg, 0, 10, 0, 0, 40)
+        Err(_) =>
+            assert false, "the stream answers"
+    assert resolver.transport().contact_count() == 1, "one datagram exchange"
+    assert resolver.stream().contact_count() == 1, "one stream exchange"
+    assert resolver.stream().server_at(0).equals(@addr("10.0.0.53:53")), "the same server"
+    assert resolver.cache_len() == 1, "the whole answer is cached"
+    0
+
+[[test]]
+fn test_resolve_gives_the_stream_its_own_deadline() -> i32
+    var udp = fake_transport()
+    udp.push_step(Step.Truncated)
+    var tcp = fake_transport()
+    tcp.push_step(Step.A(ip4(10, 0, 0, 40), 300))
+    var resolver = make_resolver_over(udp, tcp, config(2000, 1, 8, 16))
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    match resolver.resolve("example.com", RecordType.A, "unrestricted")
+        Ok(_) =>
+            pass
+        Err(_) =>
+            assert false, "the stream answers"
+    assert resolver.stream().deadline_at(0) == 12_000, "now plus the timeout"
+    0
+
+[[test]]
+fn test_resolve_fails_over_when_the_stream_cannot_carry_the_answer() -> i32
+    var udp = fake_transport()
+    udp.push_step(Step.Truncated)
+    udp.push_step(Step.A(ip4(10, 0, 0, 54), 300))
+    var tcp = fake_transport()
+    tcp.push_step(Step.Timeout)
+    var resolver = make_resolver_over(udp, tcp, config(2000, 3, 8, 16))
+    resolver.set_policy(unrestricted_over(two_servers("10.0.0.53:53", "10.0.0.54:53")))
+    match resolver.resolve("example.com", RecordType.A, "unrestricted")
+        Ok(msg) =>
+            assert_answer_a(@msg, 0, 10, 0, 0, 54)
+        Err(_) =>
+            assert false, "the second server answers"
+    assert resolver.stream().contact_count() == 1, "the stream is tried once per server"
+    assert resolver.transport().contact_count() == 2, "then the next server, not a retry"
+    assert resolver.transport().server_at(1).equals(@addr("10.0.0.54:53")), "the next server"
+    0
+
+[[test]]
+fn test_resolve_reports_a_stream_answer_that_is_truncated_too() -> i32
+    var udp = fake_transport()
+    udp.push_step(Step.Truncated)
+    var tcp = fake_transport()
+    tcp.push_step(Step.Truncated)
+    var resolver = make_resolver_over(udp, tcp, config(2000, 3, 8, 16))
     resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
     match resolver.resolve("example.com", RecordType.A, "unrestricted")
         Ok(_) =>
             assert false, "a truncated answer is not an answer"
         Err(error) =>
             match error
-                Truncated => pass
+                Truncated =>
+                    pass
                 _ =>
                     assert false, "the truncation is reported"
     assert resolver.cache_len() == 0, "a truncated answer is never cached"
-    assert resolver.transport().contact_count() == 1, "and never retried here"
+    assert resolver.transport().contact_count() == 1, "the datagram is not retried"
     0
 
 [[test]]

@@ -1,0 +1,83 @@
+# test/test_reply.ritz - what one upstream reply says to the resolver
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
+import lib.reply {
+    ReplyClass, answer_ttl, classify, classify_reply, cname_target, has_record,
+    message_answers_query, negative_ttl,
+}
+import lib.transport { Reply }
+import lib.types
+import lib.wire { parse_message }
+import test.support.fixture { ANSWER_FLAGS, FIXTURE_A, simple_response }
+
+const ID: u16 = 0x4321
+const RCODE_SERVFAIL: u16 = 2
+
+# The parsed fixture A answer for example.com under `id` and `flags`.
+fn a_message(id: u16, flags: u16) -> Message
+    let bytes: Vec<u8> = simple_response(
+        id, flags, "example.com", TYPE_A, CLASS_IN, TYPE_A, @FIXTURE_A)
+    match parse_message(span_from_vec<u8>(@bytes))
+        Ok(m) => m
+        Err(_) => Message {}
+
+# A name for a class, to compare in an assert.
+fn class_name(c: ReplyClass) -> StrView
+    match c
+        Answer => "answer"
+        Truncated => "truncated"
+        ServFail => "servfail"
+        Refused => "refused"
+        BadReply => "bad reply"
+
+# 127.0.0.1:`port`.
+fn loopback(port: u16) -> SocketAddr
+    SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets([127, 0, 0, 1])), port)
+
+[[test]]
+fn test_classify_reads_tc_before_the_rcode() -> i32
+    let whole: Message = a_message(ID, ANSWER_FLAGS)
+    assert class_name(classify(@whole)).eq("answer"), "NOERROR"
+    let cut: Message = a_message(ID, ANSWER_FLAGS | FLAG_TRUNCATED)
+    assert class_name(classify(@cut)).eq("truncated"), "TC"
+    let failed: Message = a_message(ID, ANSWER_FLAGS | RCODE_SERVFAIL)
+    assert class_name(classify(@failed)).eq("servfail"), "SERVFAIL"
+    0
+
+[[test]]
+fn test_message_answers_query_checks_the_id_and_question() -> i32
+    let msg: Message = a_message(ID, ANSWER_FLAGS)
+    assert message_answers_query(@msg, ID, "example.com", RecordType.A), "its query"
+    assert message_answers_query(@msg, ID, "EXAMPLE.com", RecordType.A), "case-insensitive"
+    assert not message_answers_query(@msg, ID +% 1, "example.com", RecordType.A), "another ID"
+    assert not message_answers_query(@msg, ID, "example.org", RecordType.A), "another name"
+    assert not message_answers_query(@msg, ID, "example.com", RecordType.Aaaa), "another type"
+    0
+
+[[test]]
+fn test_classify_reply_refuses_another_source() -> i32
+    let bytes: Vec<u8> = simple_response(
+        ID, ANSWER_FLAGS, "example.com", TYPE_A, CLASS_IN, TYPE_A, @FIXTURE_A)
+    let reply: Reply = Reply { source: loopback(5353), packet: bytes }
+    let from_server = classify_reply(@reply, loopback(5353), ID, "example.com", RecordType.A)
+    assert class_name(from_server).eq("answer"), "from the server"
+    let elsewhere = classify_reply(@reply, loopback(53), ID, "example.com", RecordType.A)
+    assert class_name(elsewhere).eq("bad reply"), "from another port"
+    0
+
+[[test]]
+fn test_answer_records_and_ttls() -> i32
+    let msg: Message = a_message(ID, ANSWER_FLAGS)
+    assert has_record(@msg, "example.com", RecordType.A), "the A record"
+    assert not has_record(@msg, "example.com", RecordType.Mx), "no MX"
+    assert cname_target(@msg, "example.com").is_none(), "no CNAME"
+    match answer_ttl(@msg)
+        Some(ttl) =>
+            assert ttl == 300, "the fixture's TTL"
+        None =>
+            assert false, "an answer has a TTL"
+    assert negative_ttl(@msg).is_none(), "no SOA, no negative TTL"
+    0

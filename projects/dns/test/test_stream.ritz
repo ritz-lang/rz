@@ -1,0 +1,130 @@
+# test/test_stream.ritz - the query frame and picking a reply out of frames
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
+import ritzlib.span { span_empty, span_from_vec }
+import lib.build { build_query }
+import lib.stream { next_reply, query_frame }
+import lib.tcp_frame { framer_new, write_frame }
+import lib.types
+import test.support.fixture { ANSWER_FLAGS, FIXTURE_A, echo_response }
+
+const QUERY_ID: u16 = 0x3456
+
+# 127.0.0.1:53.
+fn server() -> SocketAddr
+    SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets([127, 0, 0, 1])), 53)
+
+# The query this file tests with.
+fn test_query() -> Vec<u8>
+    match build_query(QUERY_ID, "example.com", RecordType.A)
+        Ok(q) => q
+        Err(_) => vec_new<u8>()
+
+# `message` with its length prefix.
+fn framed(message: [u8]) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    match write_frame(@&out, message)
+        Ok(_) => out
+        Err(_) => vec_new<u8>()
+
+# The fixture's answer to `query`.
+fn answer_to(query: @Vec<u8>) -> Vec<u8>
+    echo_response(span_from_vec<u8>(query), ANSWER_FLAGS, TYPE_A, @FIXTURE_A)
+
+[[test]]
+fn test_query_frame_prefixes_the_length() -> i32
+    let query: Vec<u8> = test_query()
+    match query_frame(span_from_vec<u8>(@query))
+        Ok(frame) =>
+            assert frame.len == query.len + 2, "two bytes of length"
+            assert frame[0] as i64 == query.len >> 8, "high byte"
+            assert frame[1] as i64 == (query.len & 0xFF), "low byte"
+            assert frame[2] == query[0], "then the message"
+        Err(_) =>
+            assert false, "a query frames"
+    0
+
+[[test]]
+fn test_query_frame_refuses_an_empty_query() -> i32
+    match query_frame(span_empty<u8>())
+        Ok(_) =>
+            assert false, "an empty message is no frame"
+        Err(e) =>
+            match e
+                BadFrame(_) =>
+                    pass
+                _ =>
+                    assert false, "BadFrame"
+    0
+
+[[test]]
+fn test_next_reply_waits_for_a_whole_frame() -> i32
+    let query: Vec<u8> = test_query()
+    let answer: Vec<u8> = answer_to(@query)
+    let frame: Vec<u8> = framed(span_from_vec<u8>(@answer))
+    var framer = framer_new()
+    let whole = span_from_vec<u8>(@frame)
+    framer.push(whole.slice(0, 5))
+    let at: SocketAddr = server()
+    match next_reply(@&framer, span_from_vec<u8>(@query), @at)
+        Ok(found) =>
+            assert found.is_none(), "five bytes are not a reply"
+        Err(_) =>
+            assert false, "a partial frame is not an error"
+    framer.push(whole.slice(5, whole.len))
+    match next_reply(@&framer, span_from_vec<u8>(@query), @at)
+        Ok(found) =>
+            match found
+                Some(reply) =>
+                    assert reply.view().len == answer.len, "the whole answer"
+                    assert reply.from().equals(@at), "from the connection's server"
+                None =>
+                    assert false, "the frame is whole"
+        Err(_) =>
+            assert false, "the frame parses"
+    0
+
+[[test]]
+fn test_next_reply_drops_a_frame_for_another_query() -> i32
+    let query: Vec<u8> = test_query()
+    let other: Vec<u8> = match build_query(QUERY_ID +% 1, "example.com", RecordType.A)
+        Ok(q) => q
+        Err(_) => vec_new<u8>()
+    let stray: Vec<u8> = answer_to(@other)
+    let answer: Vec<u8> = answer_to(@query)
+    var framer = framer_new()
+    let stray_frame: Vec<u8> = framed(span_from_vec<u8>(@stray))
+    framer.push(span_from_vec<u8>(@stray_frame))
+    let at: SocketAddr = server()
+    match next_reply(@&framer, span_from_vec<u8>(@query), @at)
+        Ok(found) =>
+            assert found.is_none(), "the stray frame is dropped"
+        Err(_) =>
+            assert false, "a stray frame is not an error"
+    let answer_frame: Vec<u8> = framed(span_from_vec<u8>(@answer))
+    framer.push(span_from_vec<u8>(@answer_frame))
+    match next_reply(@&framer, span_from_vec<u8>(@query), @at)
+        Ok(found) =>
+            assert found.is_some(), "the matching frame is the reply"
+        Err(_) =>
+            assert false, "the frame parses"
+    0
+
+[[test]]
+fn test_next_reply_reports_a_zero_length_frame() -> i32
+    let query: Vec<u8> = test_query()
+    var framer = framer_new()
+    let zero: [2]u8 = [0, 0]
+    framer.push(@zero)
+    let at: SocketAddr = server()
+    match next_reply(@&framer, span_from_vec<u8>(@query), @at)
+        Ok(_) =>
+            assert false, "a zero-length frame desynchronises the stream"
+        Err(e) =>
+            match e
+                BadFrame(_) =>
+                    pass
+                _ =>
+                    assert false, "BadFrame"
+    0

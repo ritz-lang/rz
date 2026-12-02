@@ -1,0 +1,105 @@
+# lib/reply.ritz - what one upstream reply says to the resolver
+#
+# Pure reads of a parsed reply: whether it answers the query that was sent,
+# what its class means to the failover loop, its positive and negative TTLs,
+# and the records and CNAME target it carries for a name.  No I/O and no
+# resolver state, so each rule is tested on a message alone.
+
+import ritzlib.net_addr { SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+import lib.transport { Reply }
+import lib.types {
+    CLASS_IN, Message, Name, Question, RData, Record, RecordType, TYPE_CNAME,
+}
+import lib.wire { parse_message }
+
+const MAX_TTL: u32 = 0xFFFFFFFF
+
+# What one server's reply means to the failover loop.
+pub enum ReplyClass
+    Answer                  # NoError or NXDOMAIN; the message is usable
+    Truncated               # the TC bit: ask again over the stream
+    ServFail                # the server failed; try the next one
+    Refused                 # the server refused; try the next one
+    BadReply                # unusable for this query; retry this server
+
+# The smallest answer TTL in `msg`, or None when it has no answers.
+pub fn answer_ttl(msg: @Message) -> Option<u32>
+    if msg.answers.len == 0
+        return None
+    var ttl: u32 = MAX_TTL
+    for i in 0..msg.answers.len
+        if msg.answers[i].ttl < ttl
+            ttl = msg.answers[i].ttl
+    Some(ttl)
+
+# The negative-cache lifetime of `msg`: the SOA in authority, capped by its
+# own TTL (RFC 2308).  None when the reply carries no SOA.
+pub fn negative_ttl(msg: @Message) -> Option<u32>
+    for i in 0..msg.authorities.len
+        let record: Record = msg.authorities[i]
+        match record.rdata
+            Soa(_, _, _, _, _, _, minimum) =>
+                var ttl: u32 = record.ttl
+                if minimum < ttl
+                    ttl = minimum
+                return Some(ttl)
+            _ =>
+                pass
+    None
+
+# True when `msg` answers `name` for `qtype`.
+pub fn has_record(msg: @Message, name: StrView, qtype: RecordType) -> bool
+    for i in 0..msg.answers.len
+        let record: Record = msg.answers[i]
+        if record.rtype.value() == qtype.value() and msg.name_eq_text(record.name, name)
+            return true
+    false
+
+# The CNAME target of `name` in `msg`, or None.
+pub fn cname_target(msg: @Message, name: StrView) -> Option<Name>
+    for i in 0..msg.answers.len
+        let record: Record = msg.answers[i]
+        if record.rtype.value() == TYPE_CNAME and msg.name_eq_text(record.name, name)
+            match record.rdata
+                Cname(target) => return Some(target)
+                _ => pass
+    None
+
+# True when `msg` is the reply to `id`'s query for (name, qtype): the source is
+# checked by the caller, and the question and ID must match what was sent.
+pub fn message_answers_query(msg: @Message, id: u16, name: StrView, qtype: RecordType) -> bool
+    if not msg.header.response or msg.header.id != id or msg.questions.len != 1
+        return false
+    let question: Question = msg.questions[0]
+    question.qclass == CLASS_IN and question.qtype.value() == qtype.value() and
+        msg.name_eq_text(question.name, name)
+
+# What `msg` tells the failover loop to do.
+pub fn classify(msg: @Message) -> ReplyClass
+    if msg.header.truncated
+        return ReplyClass.Truncated
+    match msg.header.rcode
+        NoError => ReplyClass.Answer
+        NameError => ReplyClass.Answer
+        ServerFailure => ReplyClass.ServFail
+        Refused => ReplyClass.Refused
+        FormatError => ReplyClass.BadReply
+        NotImplemented => ReplyClass.BadReply
+        Other(_) => ReplyClass.BadReply
+
+# The class of `reply` for this query: its source, parse, ID and question are
+# checked before the RCODE decides.
+pub fn classify_reply(reply: @Reply, server: SocketAddr, id: u16, name: StrView,
+                  qtype: RecordType) -> ReplyClass
+    if not reply.source.equals(@server)
+        return ReplyClass.BadReply
+    match parse_message(reply.packet.as_view().as_bytes())
+        Ok(msg) =>
+            if not message_answers_query(@msg, id, name, qtype)
+                return ReplyClass.BadReply
+            return classify(@msg)
+        Err(_) =>
+            return ReplyClass.BadReply

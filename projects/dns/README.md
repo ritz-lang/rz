@@ -20,25 +20,30 @@ rdata are bounds into it, and a failed parse frees everything it built.
 - `lib/text.ritz`: RFC 1035 presentation text and RFC 3597 generic rdata.
 - `lib/tcp_frame.ritz`: RFC 1035 §4.2.1 two-byte length framing for DNS over
   a TCP byte stream, both the streaming reader and `write_frame`.
+- `lib/stream.ritz`: the platform-free half of a TCP exchange: the query's
+  frame, and the first received frame that answers the query.
 - `lib/name.ritz`: canonical names and suffix matching for policy and cache.
 - `lib/transport.ritz`: the `DnsTransport`, `Clock` and `Random` seams.
 - `lib/cache.ritz`: the TTL-bounded answer cache, negative entries included.
 - `lib/policy.ritz`: split-DNS suffix rules, client profiles and the lease.
 - `lib/hosts.ritz`: the hosts file, answered before the cache.
-- `lib/resolver.ritz`: the resolver core over those pieces.
+- `lib/resolver.ritz`: the resolver core over those pieces, with a datagram
+  and a stream transport: a truncated answer is asked again over the stream.
 - `lib/drain.ritz`: releasing a `Vec`'s owning elements from an owner's `Drop`.
 - `lib/reverse.ritz`: the `in-addr.arpa` / `ip6.arpa` name for `dig -x`.
 
-The lookup half is Linux userspace, over ritzlib's UDP socket:
+The lookup half is Linux userspace, over ritzlib's UDP and TCP sockets:
 
 - `lib/transport.ritz`: the `DnsTransport` trait (carry a query to a server,
   return the first matching reply), `Reply`, and `reply_matches`, which drops
   a datagram whose source address/port, ID or question does not match.
 - `lib/udp.ritz`: `UdpTransport`, one exchange per socket, with the query ID
   from `getrandom(2)`.
-- `lib/resolve.ritz`: retries with a per-attempt deadline, no TCP retry on a
-  truncated (TC) answer, and `resolve_servers`, which tries a list in order,
-  the lease's DNS servers as dig uses them.
+- `lib/tcp.ritz`: `TcpTransport`, one connection per exchange.
+- `lib/resolve.ritz`: retries with a per-attempt deadline; a truncated (TC)
+  UDP answer is asked again over TCP unless the `QueryPlan` keeps it
+  (`+ignore`) or starts on TCP (`+tcp`); and `resolve_servers`, which tries a
+  list in order, the lease's DNS servers as dig uses them.
 - `lib/config.ritz`: the default server, the first `nameserver` in
   `/etc/resolv.conf`.
 - `lib/output.ritz`: dig's header and QUESTION/ANSWER/AUTHORITY/ADDITIONAL
@@ -47,18 +52,24 @@ The lookup half is Linux userspace, over ritzlib's UDP socket:
 `src/dig/main.ritz` is the `dig` binary:
 
 ```bash
-dig [@server] [-p port] [-x addr] [+short] [+norecurse] [+timeout=N] [+tries=N] name [type] [class]
+dig [@server] [-p port] [-x addr] [+short] [+norecurse] [+timeout=N] [+tries=N]
+    [+tcp | +vc] [+notcp | +novc] [+ignore | +noignore] name [type] [class]
 ```
 
-It exits 0 when a reply arrived (any RCODE), 9 when there was no reply or the
-answer was truncated, and 10 for an internal error — dig's codes. Servers are
-IPv4 addresses: ritzlib's UDP socket is `AF_INET` (an IPv6 `@server` or
-nameserver is reported as an internal error).
+As dig does, a truncated UDP answer is asked again over TCP and printed after
+`;; Truncated, retrying in TCP mode.`; `+tcp` starts on TCP and `+ignore`
+prints the truncated answer instead. It exits 0 when a reply arrived (any
+RCODE), 9 when there was no reply or the answer it prints is truncated, and
+10 for an internal error — dig's codes. Servers are IPv4 addresses:
+ritzlib's sockets are `AF_INET` (an IPv6 `@server` or nameserver is reported
+as an internal error).
 
-`src/fixture/main.ritz` is `fixture`, a canned UDP server (A, MX, PTR,
-NXDOMAIN, TC for example.test) that the Harland dig boot
-(`projects/harland/tools/test_dig_boot.sh`) runs on the host, reached from
-the guest through QEMU's user network at `10.0.2.2`.
+`src/fixture/main.ritz` is `fixture`, a canned UDP and TCP server (A, MX,
+PTR, NXDOMAIN, TC for example.test, and a 40-record `big.example.test` that
+is truncated over UDP and whole over TCP). The Harland dig boot
+(`projects/harland/tools/test_dig_boot.sh`) runs it on the host, reached from
+the guest through QEMU's user network at `10.0.2.2`; `test/test_dig_tc.ritz`
+and `test/test_parity.ritz` run it on loopback.
 
 Supported rdata: A, AAAA, NS, CNAME, PTR, MX, TXT, SOA, SRV, and OPT (EDNS0).
 Any other type is kept as bytes and printed as `\# <len> <hex>`.

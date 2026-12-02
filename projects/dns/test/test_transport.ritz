@@ -10,10 +10,12 @@ import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_vec }
 import ritzlib.strview { StrView }
+import ritzlib.timer { now_millis }
 import lib.build { build_query }
-import lib.resolve { ResolveError, resolve }
+import lib.resolve { Carrier, Delivery, QueryPlan, ResolveError, resolve }
+import lib.tcp_frame { FrameError }
 import lib.transport {
-    DnsTransport, Reply, TransportError, reply_matches,
+    DnsTransport, Reply, TransportError, millis_until, reply_matches,
 }
 import lib.types
 import test.support.fixture { ANSWER_FLAGS, FIXTURE_A, simple_response }
@@ -48,6 +50,24 @@ impl DnsTransport for FakeTransport
             Bad =>
                 Err(TransportError.BadAddress)
 
+# A transport that is never expected to answer: it times out.
+fn silent(server: SocketAddr) -> FakeTransport
+    FakeTransport { mode: FakeMode.TimedOut, reply: vec_new<u8>(), from: server, calls: 0 }
+
+# A transport that answers with `reply` from `server`.
+fn answering(reply: Vec<u8>, server: SocketAddr) -> FakeTransport
+    FakeTransport { mode: FakeMode.HasReply, reply: reply, from: server, calls: 0 }
+
+# A retry budget with each knob named at the call site.
+fn plan(timeout_ms: i64, tries: i64, carrier: Carrier) -> QueryPlan
+    QueryPlan { timeout_ms: timeout_ms, tries: tries, carrier: carrier }
+
+# The fixture's A answer with the TC bit set.
+fn truncated_response() -> Vec<u8>
+    simple_response(
+        QUERY_ID, ANSWER_FLAGS | FLAG_TRUNCATED, "example.com", TYPE_A, CLASS_IN,
+        TYPE_A, @FIXTURE_A)
+
 # 127.0.0.1:`port`.
 fn loopback(port: u16) -> SocketAddr
     SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets([127, 0, 0, 1])), port)
@@ -65,6 +85,23 @@ fn a_response(id: u16, name: StrView, qtype: u16, qclass: u16) -> Vec<u8>
 # True when `reply` answers `query`, both borrowed from their Vecs.
 fn matches(query: @Vec<u8>, reply: @Vec<u8>, from: @SocketAddr, to: @SocketAddr) -> bool
     reply_matches(span_from_vec<u8>(query), span_from_vec<u8>(reply), from, to)
+
+fn is_timeout(e: TransportError) -> bool
+    match e
+        Timeout => true
+        _ => false
+
+fn is_closed(e: TransportError) -> bool
+    match e
+        Closed => true
+        _ => false
+
+# A name for how an answer arrived, to compare in an assert.
+fn delivery_name(d: Delivery) -> StrView
+    match d
+        Udp => "udp"
+        Tcp => "tcp"
+        TcpAfterTruncation => "tcp after tc"
 
 fn is_no_reply(e: ResolveError) -> bool
     match e
@@ -170,7 +207,9 @@ fn test_resolve_returns_the_parsed_answer_once() -> i32
         from: server,
         calls: 0,
     }
-    match resolve(@&transport, span_from_vec<u8>(@query), server, 1000, 3)
+    var tcp: FakeTransport = silent(server)
+    let budget: QueryPlan = plan(1000, 3, Carrier.UdpThenTcp)
+    match resolve(@&transport, @&tcp, span_from_vec<u8>(@query), server, @budget)
         Ok(answer) =>
             assert transport.calls == 1, "one exchange when it answers"
             assert answer.rcvd_bytes() == expected, "the reply size"
@@ -211,7 +250,9 @@ fn test_resolve_retries_a_timeout_and_then_gives_up() -> i32
         from: server,
         calls: 0,
     }
-    match resolve(@&transport, span_from_vec<u8>(@query), server, 10, 3)
+    var tcp: FakeTransport = silent(server)
+    let budget: QueryPlan = plan(10, 3, Carrier.UdpThenTcp)
+    match resolve(@&transport, @&tcp, span_from_vec<u8>(@query), server, @budget)
         Ok(_) =>
             assert false, "no reply is no answer"
         Err(e) =>
@@ -229,7 +270,9 @@ fn test_resolve_turns_a_bad_address_into_an_error_at_once() -> i32
         from: server,
         calls: 0,
     }
-    match resolve(@&transport, span_from_vec<u8>(@query), server, 10, 3)
+    var tcp: FakeTransport = silent(server)
+    let budget: QueryPlan = plan(10, 3, Carrier.UdpThenTcp)
+    match resolve(@&transport, @&tcp, span_from_vec<u8>(@query), server, @budget)
         Ok(_) =>
             assert false, "a bad address is an error"
         Err(e) =>
@@ -238,23 +281,104 @@ fn test_resolve_turns_a_bad_address_into_an_error_at_once() -> i32
     0
 
 [[test]]
-fn test_resolve_reports_a_truncated_answer_without_retrying() -> i32
+fn test_resolve_keeps_a_truncated_answer_when_the_plan_says_so() -> i32
     let query: Vec<u8> = test_query()
     let server: SocketAddr = loopback(53)
-    let truncated_flags: u16 = ANSWER_FLAGS | FLAG_TRUNCATED
-    let reply: Vec<u8> = simple_response(
-        QUERY_ID, truncated_flags, "example.com", TYPE_A, CLASS_IN,
-        TYPE_A, @FIXTURE_A)
-    var transport = FakeTransport {
-        mode: FakeMode.HasReply,
-        reply: reply,
-        from: server,
-        calls: 0,
-    }
-    match resolve(@&transport, span_from_vec<u8>(@query), server, 1000, 3)
+    var udp: FakeTransport = answering(truncated_response(), server)
+    var tcp: FakeTransport = silent(server)
+    let budget: QueryPlan = plan(1000, 3, Carrier.UdpOnly)
+    match resolve(@&udp, @&tcp, span_from_vec<u8>(@query), server, @budget)
         Ok(answer) =>
             assert answer.message().header.truncated, "TC survives"
-            assert transport.calls == 1, "TC is not retried"
+            assert delivery_name(answer.delivery()).eq("udp"), "over UDP"
         Err(_) =>
             assert false, "a truncated answer still parses"
+    assert udp.calls == 1, "TC is not retried over UDP"
+    assert tcp.calls == 0, "+ignore does not ask TCP"
+    0
+
+[[test]]
+fn test_resolve_asks_a_truncated_answer_again_over_tcp() -> i32
+    let query: Vec<u8> = test_query()
+    let server: SocketAddr = loopback(53)
+    var udp: FakeTransport = answering(truncated_response(), server)
+    let whole: Vec<u8> = a_response(QUERY_ID, "example.com", TYPE_A, CLASS_IN)
+    var tcp: FakeTransport = answering(whole, server)
+    let budget: QueryPlan = plan(1000, 3, Carrier.UdpThenTcp)
+    match resolve(@&udp, @&tcp, span_from_vec<u8>(@query), server, @budget)
+        Ok(answer) =>
+            assert not answer.message().header.truncated, "the TCP answer is whole"
+            assert answer.message().answers.len == 1, "its answer"
+            assert delivery_name(answer.delivery()).eq("tcp after tc"), "after TC"
+        Err(_) =>
+            assert false, "TCP answers"
+    assert udp.calls == 1, "one UDP exchange"
+    assert tcp.calls == 1, "one TCP exchange"
+    0
+
+[[test]]
+fn test_resolve_starts_on_tcp_when_the_plan_says_so() -> i32
+    let query: Vec<u8> = test_query()
+    let server: SocketAddr = loopback(53)
+    var udp: FakeTransport = silent(server)
+    let whole: Vec<u8> = a_response(QUERY_ID, "example.com", TYPE_A, CLASS_IN)
+    var tcp: FakeTransport = answering(whole, server)
+    let budget: QueryPlan = plan(1000, 3, Carrier.TcpOnly)
+    match resolve(@&udp, @&tcp, span_from_vec<u8>(@query), server, @budget)
+        Ok(answer) =>
+            assert delivery_name(answer.delivery()).eq("tcp"), "over TCP"
+        Err(_) =>
+            assert false, "TCP answers"
+    assert udp.calls == 0, "+tcp sends no datagram"
+    assert tcp.calls == 1, "one TCP exchange"
+    0
+
+[[test]]
+fn test_resolve_fails_when_tcp_cannot_carry_a_truncated_answer() -> i32
+    let query: Vec<u8> = test_query()
+    let server: SocketAddr = loopback(53)
+    var udp: FakeTransport = answering(truncated_response(), server)
+    var tcp: FakeTransport = silent(server)
+    let budget: QueryPlan = plan(10, 2, Carrier.UdpThenTcp)
+    match resolve(@&udp, @&tcp, span_from_vec<u8>(@query), server, @budget)
+        Ok(_) =>
+            assert false, "a truncated answer is not a substitute for the whole one"
+        Err(e) =>
+            assert is_no_reply(e), "NoReply"
+    assert tcp.calls == 2, "TCP gets the plan's tries"
+    0
+
+[[test]]
+fn test_stream_errors_describe_themselves() -> i32
+    let closed: TransportError = TransportError.Closed
+    assert closed.describe().eq("the server closed the connection"), "closed"
+    let bad: TransportError = TransportError.BadFrame(FrameError.ZeroLength)
+    assert bad.describe().eq("zero-length frame"), "the frame error"
+    0
+
+[[test]]
+fn test_transport_error_from_errno_names_each_failure() -> i32
+    assert is_timeout(TransportError.from_errno(Errno.Again)), "a receive timeout"
+    assert is_timeout(TransportError.from_errno(Errno.TimedOut)), "a connect timeout"
+    assert is_closed(TransportError.from_errno(Errno.ConnReset)), "a reset"
+    assert is_closed(TransportError.from_errno(Errno.Pipe)), "a broken pipe"
+    match TransportError.from_errno(Errno.ConnRefused)
+        Refused =>
+            pass
+        _ =>
+            assert false, "refused"
+    match TransportError.from_errno(Errno.NoMem)
+        Io(_) =>
+            pass
+        _ =>
+            assert false, "anything else is Io"
+    0
+
+[[test]]
+fn test_millis_until_counts_down_to_the_deadline() -> i32
+    let now: u64 = now_millis() as u64
+    let left: i64 = millis_until(now + 5000)
+    assert left > 4000 and left <= 5000, "the time left"
+    assert millis_until(now - 1) == 1, "a passed deadline is never zero"
+    assert millis_until(now + 0x7FFF_FFFF_FFFF) == 2147483647, "capped at a socket timeout"
     0

@@ -7,7 +7,7 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.net_addr { SocketAddr }
 import ritzlib.span { span_empty, span_from_vec }
 import lib.build { build_query }
-import lib.resolve { resolve_servers }
+import lib.resolve { Carrier, QueryPlan, resolve_servers }
 import lib.types { RecordType }
 import test.support.fake_dns { Step, addr, fake_transport, ip4 }
 
@@ -19,6 +19,10 @@ fn query() -> Vec<u8>
     match build_query(QUERY_ID, "example.com", RecordType.A)
         Ok(q) => q
         Err(_) => vec_new<u8>()
+
+# The plan these tests run: one attempt per server, UDP then TCP on TC.
+fn one_try() -> QueryPlan
+    QueryPlan { timeout_ms: TIMEOUT_MS, tries: 1, carrier: Carrier.UdpThenTcp }
 
 # True when both addresses are the same address and port.
 fn same(a: SocketAddr, b: SocketAddr) -> bool
@@ -38,9 +42,11 @@ fn test_resolve_servers_moves_on_to_the_next_server() -> i32
     transport.push_step(Step.A(ip4(93, 184, 216, 34), 300))
     let servers: Vec<SocketAddr> = two_servers()
     let wire: Vec<u8> = query()
+    var tcp = fake_transport()
+    let plan: QueryPlan = one_try()
     match resolve_servers(
-        @&transport, span_from_vec<u8>(@wire), span_from_vec<SocketAddr>(@servers),
-        TIMEOUT_MS, 1
+        @&transport, @&tcp, span_from_vec<u8>(@wire), span_from_vec<SocketAddr>(@servers),
+        @plan
     )
         Ok(answer) =>
             assert same(answer.server(), addr("10.0.0.54:53")), "the second server answered"
@@ -59,9 +65,11 @@ fn test_resolve_servers_reports_no_reply_when_none_answers() -> i32
     transport.push_step(Step.Timeout)
     let servers: Vec<SocketAddr> = two_servers()
     let wire: Vec<u8> = query()
+    var tcp = fake_transport()
+    let plan: QueryPlan = one_try()
     match resolve_servers(
-        @&transport, span_from_vec<u8>(@wire), span_from_vec<SocketAddr>(@servers),
-        TIMEOUT_MS, 1
+        @&transport, @&tcp, span_from_vec<u8>(@wire), span_from_vec<SocketAddr>(@servers),
+        @plan
     )
         Ok(_) =>
             assert false, "no server answers"
@@ -75,12 +83,36 @@ fn test_resolve_servers_with_no_servers_is_no_reply() -> i32
     var transport = fake_transport()
     let wire: Vec<u8> = query()
     let servers: Vec<SocketAddr> = vec_new<SocketAddr>()
+    var tcp = fake_transport()
+    let plan: QueryPlan = one_try()
     match resolve_servers(
-        @&transport, span_from_vec<u8>(@wire), span_empty<SocketAddr>(), TIMEOUT_MS, 1
+        @&transport, @&tcp, span_from_vec<u8>(@wire), span_empty<SocketAddr>(), @plan
     )
         Ok(_) =>
             assert false, "no server can answer"
         Err(e) =>
             assert e.describe().eq("no reply from the server"), "no server is no reply"
     assert transport.contact_count() == 0, "nothing was contacted"
+    0
+
+[[test]]
+fn test_resolve_servers_moves_on_when_tcp_cannot_carry_a_truncated_answer() -> i32
+    var udp = fake_transport()
+    udp.push_step(Step.Truncated)
+    udp.push_step(Step.A(ip4(93, 184, 216, 34), 300))
+    var tcp = fake_transport()
+    tcp.push_step(Step.Timeout)
+    let plan: QueryPlan = one_try()
+    let servers: Vec<SocketAddr> = two_servers()
+    let wire: Vec<u8> = query()
+    match resolve_servers(
+        @&udp, @&tcp, span_from_vec<u8>(@wire), span_from_vec<SocketAddr>(@servers),
+        @plan
+    )
+        Ok(answer) =>
+            assert same(answer.server(), addr("10.0.0.54:53")), "the second server answered"
+        Err(_) =>
+            assert false, "the second server answers"
+    assert tcp.contact_count() == 1, "TCP was asked once, of the first server"
+    assert same(tcp.server_at(0), addr("10.0.0.53:53")), "the server that said TC"
     0
