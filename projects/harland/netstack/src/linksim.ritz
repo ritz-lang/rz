@@ -1,0 +1,193 @@
+# Harland netstack: a seeded lossy link (docs/TCP.md section 9)
+#
+# One direction of a simulated wire for testing the stack: a frame handed to
+# send() comes out of receive() after the link's delay, unless the link's
+# faults drop it, flip one of its bits, send it twice or hold it back so a
+# later frame overtakes it. Every choice is drawn from a SplitMix64 seeded by
+# the caller, and nothing reads a clock, so a run replays exactly from its
+# seed and its inputs.
+#
+# The link is a fixed pool of LINK_SLOTS frames of at most LINK_FRAME_MAX
+# bytes. A send that finds the pool full is a tail drop, counted apart from
+# the configured loss, as a router's full queue would be.
+
+import ritzlib.option { Option }
+import ritzlib.rand { SplitMix64 }
+import ritzlib.result { Result }
+
+pub const LINK_SLOTS: i64 = 256
+pub const LINK_FRAME_MAX: i64 = 1600
+pub const PPM: u64 = 1000000             # rates are parts per million
+
+# What the link does to the frames it carries. A rate is in parts per
+# million of frames sent; delays are in milliseconds.
+pub struct LinkFaults
+    loss_ppm: u64                        # dropped outright
+    corrupt_ppm: u64                     # one bit flipped
+    dup_ppm: u64                         # delivered twice
+    reorder_ppm: u64                     # held back by reorder_ms
+    delay_ms: u64                        # every frame's one-way delay
+    jitter_ms: u64                       # plus 0..=jitter_ms, drawn per frame
+    reorder_ms: u64
+
+impl LinkFaults
+    # A perfect wire with a fixed one-way delay.
+    pub fn clean(delay_ms: u64) -> LinkFaults
+        LinkFaults {
+            loss_ppm: 0,
+            corrupt_ppm: 0,
+            dup_ppm: 0,
+            reorder_ppm: 0,
+            delay_ms: delay_ms,
+            jitter_ms: 0,
+            reorder_ms: 0,
+        }
+
+# What the link has done since it was made.
+pub struct LinkCounters
+    sent: u64                            # frames handed to send()
+    delivered: u64                       # frames receive() has returned
+    lost: u64
+    corrupted: u64
+    duplicated: u64
+    reordered: u64
+    overflowed: u64                      # tail drops: the pool was full
+
+# Why send() refused a frame.
+pub enum LinkError
+    TooBig                               # over LINK_FRAME_MAX bytes
+
+struct InFlight
+    used: bool
+    due_ms: u64
+    order: u64                           # send order, so equal due times stay FIFO
+    len: i64
+    bytes: [LINK_FRAME_MAX]u8
+
+pub struct Link
+    faults: LinkFaults
+    rng: SplitMix64
+    slots: [LINK_SLOTS]InFlight
+    next_order: u64
+    counters: LinkCounters
+
+impl Link
+    # An empty link with `faults`, drawing every fault from `seed`.
+    pub fn new(faults: LinkFaults, seed: u64) -> Link
+        var link = Link {
+            faults: faults,
+            rng: SplitMix64.new(seed),
+            next_order: 0,
+            counters: LinkCounters {
+                sent: 0,
+                delivered: 0,
+                lost: 0,
+                corrupted: 0,
+                duplicated: 0,
+                reordered: 0,
+                overflowed: 0,
+            },
+        }
+        for i in 0..LINK_SLOTS
+            link.slots[i].used = false
+        link
+
+    # Put `frame` on the wire at `now_ms`. The faults are drawn here: the
+    # frame may be lost, corrupted, duplicated or held back. Ok even when
+    # the frame was dropped; only a frame the pool can never hold is Err.
+    pub fn send(self: @&Link, frame: [u8], now_ms: u64) -> Result<(), LinkError>
+        if frame.len > LINK_FRAME_MAX
+            return Err(LinkError.TooBig)
+        self.counters.sent += 1
+        if self.roll(self.faults.loss_ppm)
+            self.counters.lost += 1
+            return Ok(())
+        var flip_bit: Option<i64> = None
+        if frame.len > 0 and self.roll(self.faults.corrupt_ppm)
+            self.counters.corrupted += 1
+            flip_bit = Some(self.rng.range(0, (frame.len * 8) as u64) as i64)
+        let copies: i64 = if self.roll(self.faults.dup_ppm) then 2 else 1
+        if copies == 2
+            self.counters.duplicated += 1
+        for _ in 0..copies
+            var due = now_ms + self.faults.delay_ms + self.draw_jitter()
+            if self.roll(self.faults.reorder_ppm)
+                self.counters.reordered += 1
+                due += self.faults.reorder_ms
+            self.enqueue(frame, flip_bit, due)
+        Ok(())
+
+    # The earliest time a frame is due out, or None when the wire is empty.
+    pub fn next_due(self: @Link) -> Option<u64>
+        match self.earliest()
+            Some(i) => Some(self.slots[i].due_ms)
+            None => None
+
+    # The earliest frame due by `now_ms`, copied into the front of `into`
+    # and returned as that prefix, or None when none is due yet. A frame
+    # longer than `into` is cut to fit.
+    pub fn receive(self: @&Link, now_ms: u64, into: [u8]) -> Option<[u8]>
+        let i = match self.earliest()
+            Some(at) => at
+            None => return None
+        if self.slots[i].due_ms > now_ms
+            return None
+        var n = self.slots[i].len
+        if n > into.len
+            n = into.len
+        for k in 0..n
+            into[k] = self.slots[i].bytes[k]
+        self.slots[i].used = false
+        self.counters.delivered += 1
+        Some(into[0..n])
+
+    # True with probability ppm / PPM.
+    fn roll(self: @&Link, ppm: u64) -> bool
+        if ppm == 0
+            return false
+        self.rng.range(0, PPM) < ppm
+
+    fn draw_jitter(self: @&Link) -> u64
+        if self.faults.jitter_ms == 0
+            return 0
+        self.rng.range(0, self.faults.jitter_ms + 1)
+
+    fn enqueue(self: @&Link, frame: [u8], flip_bit: Option<i64>, due_ms: u64)
+        var free: i64 = -1
+        for i in 0..LINK_SLOTS
+            if not self.slots[i].used
+                free = i
+                break
+        if free < 0
+            self.counters.overflowed += 1
+            return
+        for k in 0..frame.len
+            self.slots[free].bytes[k] = frame[k]
+        match flip_bit
+            Some(bit) =>
+                let at = bit / 8
+                let mask: u8 = (1 as u8) << ((bit % 8) as u8)
+                self.slots[free].bytes[at] = self.slots[free].bytes[at] ^ mask
+            None => pass
+        self.slots[free].used = true
+        self.slots[free].due_ms = due_ms
+        self.slots[free].order = self.next_order
+        self.slots[free].len = frame.len
+        self.next_order += 1
+
+    # The slot due first; of equal due times, the one sent first.
+    fn earliest(self: @Link) -> Option<i64>
+        var best: i64 = -1
+        for i in 0..LINK_SLOTS
+            if not self.slots[i].used
+                continue
+            if best < 0
+                best = i
+                continue
+            let s = @self.slots[i]
+            let b = @self.slots[best]
+            if s.due_ms < b.due_ms or (s.due_ms == b.due_ms and s.order < b.order)
+                best = i
+        if best < 0
+            return None
+        Some(best)

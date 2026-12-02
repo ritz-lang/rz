@@ -1,0 +1,236 @@
+# Harland netstack: the seeded lossy link (docs/TCP.md section 9). Each
+# fault on its own at a known rate, the delay and the FIFO order of a clean
+# wire, the full pool's tail drop, and the replay from a seed that every
+# fault-injection run depends on.
+
+import ritzlib.option { Option }
+import netstack.linksim { Link, LinkFaults, LinkError, LINK_SLOTS, LINK_FRAME_MAX, PPM }
+
+const SEED: u64 = 5152
+const FRAMES: i64 = 10000
+const FRAME_LEN: i64 = 64
+const DELAY_MS: u64 = 10
+
+var g_frame: [LINK_FRAME_MAX]u8
+var g_out: [LINK_FRAME_MAX]u8
+
+# A frame whose first eight bytes are `n`, little-endian, and the rest a
+# pattern of `n`, so a receiver can name which frame it got.
+fn frame(n: i64) -> [u8]
+    for i in 0..FRAME_LEN
+        g_frame[i] = ((n >> ((i % 8) * 8)) & 0xFF) as u8
+    let all: [u8] = @g_frame
+    all[0..FRAME_LEN]
+
+fn frame_number(f: [u8]) -> i64
+    var n: i64 = 0
+    for i in 0..8
+        n = n | ((f[i] as i64) << (i * 8))
+    n
+
+# Every frame due by `now`, counted.
+fn drain(link: @&Link, now: u64) -> i64
+    var got: i64 = 0
+    let out: [u8] = @g_out
+    loop
+        match link.receive(now, out)
+            Some(_) =>
+                got += 1
+            None => break
+    got
+
+fn faults_with_loss(ppm: u64) -> LinkFaults
+    var f = LinkFaults.clean(DELAY_MS)
+    f.loss_ppm = ppm
+    f
+
+# Send FRAMES frames, one per millisecond, draining as we go, and return
+# the link for its counters.
+fn run_link(faults: LinkFaults, seed: u64) -> Link
+    var link = Link.new(faults, seed)
+    for n in 0..FRAMES
+        match link.send(frame(n), n as u64)
+            Ok(_) => pass
+            Err(_) => pass
+        drain(@&link, n as u64)
+    drain(@&link, (FRAMES as u64) + 1000)
+    link
+
+[[test]]
+fn test_linksim_clean_link_delivers_in_order_after_the_delay() -> i32
+    var link = Link.new(LinkFaults.clean(DELAY_MS), SEED)
+    for n in 0..5
+        match link.send(frame(n), 0)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "a short frame is sent"
+    let out: [u8] = @g_out
+    assert link.receive(DELAY_MS - 1, out).is_none(), "nothing before the delay"
+    match link.next_due()
+        Some(t) =>
+            assert t == DELAY_MS, "due after exactly the delay"
+        None =>
+            assert false, "five frames in flight"
+    for n in 0..5
+        match link.receive(DELAY_MS, out)
+            Some(f) =>
+                assert f.len == FRAME_LEN, "whole frame"
+                assert frame_number(f) == n, "sent order kept"
+            None =>
+                assert false, "every frame is due"
+    assert link.receive(DELAY_MS, out).is_none(), "wire empty"
+    assert link.next_due().is_none(), "nothing due on an empty wire"
+    0
+
+[[test]]
+fn test_linksim_loss_rate_matches_its_ppm() -> i32
+    let link = run_link(faults_with_loss(PPM / 10), SEED)
+    assert link.counters.sent == FRAMES as u64, "every frame offered"
+    # 10% of 10000 is 1000; three standard deviations is 90.
+    assert link.counters.lost > 910, "near 10% lost"
+    assert link.counters.lost < 1090, "near 10% lost"
+    assert link.counters.delivered + link.counters.lost == FRAMES as u64, "the rest arrive"
+    0
+
+[[test]]
+fn test_linksim_full_loss_delivers_nothing() -> i32
+    let link = run_link(faults_with_loss(PPM), SEED)
+    assert link.counters.lost == FRAMES as u64, "all lost"
+    assert link.counters.delivered == 0, "none delivered"
+    0
+
+[[test]]
+fn test_linksim_corruption_flips_exactly_one_bit() -> i32
+    var faults = LinkFaults.clean(DELAY_MS)
+    faults.corrupt_ppm = PPM
+    var link = Link.new(faults, SEED)
+    let out: [u8] = @g_out
+    for n in 0..200
+        match link.send(frame(n), 0)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "sent"
+        let sent = frame(n)
+        match link.receive(DELAY_MS, out)
+            Some(f) =>
+                var flipped: i64 = 0
+                for i in 0..FRAME_LEN
+                    var diff = f[i] ^ sent[i]
+                    while diff != 0
+                        flipped += (diff & 1) as i64
+                        diff = diff >> 1
+                assert flipped == 1, "one bit"
+            None =>
+                assert false, "a corrupt frame still arrives"
+    assert link.counters.corrupted == 200, "each counted"
+    0
+
+[[test]]
+fn test_linksim_duplication_delivers_twice() -> i32
+    var faults = LinkFaults.clean(DELAY_MS)
+    faults.dup_ppm = PPM
+    var link = Link.new(faults, SEED)
+    for n in 0..10
+        match link.send(frame(n), 0)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "sent"
+    assert drain(@&link, DELAY_MS) == 20, "two of each"
+    assert link.counters.duplicated == 10, "each counted"
+    0
+
+[[test]]
+fn test_linksim_reordering_lets_a_later_frame_overtake() -> i32
+    var faults = LinkFaults.clean(DELAY_MS)
+    faults.reorder_ppm = PPM / 4
+    faults.reorder_ms = 5
+    var link = Link.new(faults, SEED)
+    let out: [u8] = @g_out
+    var overtaken: i64 = 0
+    var last: i64 = -1
+    var got: i64 = 0
+    for n in 0..1000
+        match link.send(frame(n), n as u64)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "sent"
+        loop
+            match link.receive(n as u64, out)
+                Some(f) =>
+                    let k = frame_number(f)
+                    if k < last
+                        overtaken += 1
+                    last = k
+                    got += 1
+                None => break
+    got += drain(@&link, 2000)
+    assert got == 1000, "reordering loses nothing"
+    assert overtaken > 100, "held frames arrive after later ones"
+    assert link.counters.reordered > 200, "about a quarter held"
+    0
+
+[[test]]
+fn test_linksim_jitter_stays_within_its_bound() -> i32
+    var faults = LinkFaults.clean(DELAY_MS)
+    faults.jitter_ms = 4
+    var link = Link.new(faults, SEED)
+    for n in 0..100
+        match link.send(frame(n), 0)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "sent"
+    assert drain(@&link, DELAY_MS - 1) == 0, "none early"
+    let at_once = drain(@&link, DELAY_MS)
+    assert at_once > 0, "some on time"
+    assert at_once < 100, "some later"
+    assert drain(@&link, DELAY_MS + 4) == 100 - at_once, "all by delay + jitter"
+    0
+
+[[test]]
+fn test_linksim_same_seed_replays_the_same_faults() -> i32
+    var faults = faults_with_loss(PPM / 20)
+    faults.corrupt_ppm = PPM / 50
+    faults.dup_ppm = PPM / 50
+    faults.reorder_ppm = PPM / 50
+    faults.reorder_ms = 3
+    faults.jitter_ms = 2
+    let a = run_link(faults, SEED)
+    let b = run_link(faults, SEED)
+    let c = run_link(faults, SEED + 1)
+    assert a.counters.lost == b.counters.lost, "lost"
+    assert a.counters.corrupted == b.counters.corrupted, "corrupted"
+    assert a.counters.duplicated == b.counters.duplicated, "duplicated"
+    assert a.counters.reordered == b.counters.reordered, "reordered"
+    assert a.counters.lost != c.counters.lost, "another seed, another run"
+    0
+
+[[test]]
+fn test_linksim_refuses_a_frame_over_the_maximum() -> i32
+    var link = Link.new(LinkFaults.clean(DELAY_MS), SEED)
+    let big: [u8] = @g_out
+    match link.send(big, 0)
+        Ok(_) =>
+            assert true, "a maximal frame fits"
+        Err(_) =>
+            assert false, "LINK_FRAME_MAX itself is accepted"
+    let wide: [LINK_FRAME_MAX + 1]u8 = [0; LINK_FRAME_MAX + 1]
+    match link.send(@wide, 0)
+        Ok(_) =>
+            assert false, "one byte over is refused"
+        Err(e) =>
+            match e
+                LinkError.TooBig => pass
+    assert link.counters.sent == 1, "a refused frame is not counted as sent"
+    0
+
+[[test]]
+fn test_linksim_full_pool_tail_drops() -> i32
+    var link = Link.new(LinkFaults.clean(DELAY_MS), SEED)
+    for n in 0..LINK_SLOTS + 3
+        match link.send(frame(n), 0)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "sent"
+    assert link.counters.overflowed == 3, "the three past the pool"
+    assert drain(@&link, DELAY_MS) == LINK_SLOTS, "the pool's worth arrives"
+    0

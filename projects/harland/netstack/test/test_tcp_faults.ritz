@@ -1,0 +1,132 @@
+# Harland netstack: TCP under a lossy link (docs/TCP.md section 9). Two
+# cores stream 16 MiB each way at once over seeded links that lose,
+# reorder, duplicate and corrupt frames, and every byte must arrive in
+# order, once, unaltered. The same seed must replay the same run.
+
+import ritzlib.result { Result }
+import netstack.linksim { LinkFaults, LinkCounters, PPM }
+import netstack.tcp.bulk { BulkError }
+import test.support.transfer { Transfer, TransferError, Report, run_transfer, state_name }
+
+const MIB: i64 = 1048576
+const BULK: i64 = 16 * MIB
+const DELAY_MS: u64 = 10
+const SEED: u64 = 5152
+
+# How long each 16 MiB run may take to deliver both streams, in simulated
+# ms: the baseline docs/TCP.md section 9 records, plus a quarter. A change
+# that slows the core past one fails here; one that speeds it up lowers it.
+const CLEAN_CEILING_MS: u64 = 13000
+const LOSS_1PCT_CEILING_MS: u64 = 163000
+const LOSS_5PCT_CEILING_MS: u64 = 676425
+const MIXED_CEILING_MS: u64 = 487676
+
+fn faults(loss_ppm: u64) -> LinkFaults
+    var f = LinkFaults.clean(DELAY_MS)
+    f.loss_ppm = loss_ppm
+    f
+
+# Every fault at once: loss, corruption, duplication, reordering past the
+# jitter, and jitter of its own.
+fn mixed() -> LinkFaults
+    var f = faults(PPM / 100)
+    f.corrupt_ppm = PPM / 200
+    f.dup_ppm = PPM / 100
+    f.reorder_ppm = PPM / 50
+    f.reorder_ms = 15
+    f.jitter_ms = 5
+    f
+
+fn report_peer(e: BulkError)
+    match e
+        Mismatch(at) => print("wrong byte at {at}\n")
+        Overrun(at) => print("bytes past the total, to {at}\n")
+        ShortEof(at) => print("EOF after {at} bytes\n")
+        ConnError(status) => print("EV_ERROR {status}\n")
+        Serialise(_) => print("a segment would not serialise\n")
+        Header(_) => print("a packet would not fit the MTU\n")
+        Refused(_) => print("the link refused a packet\n")
+
+# The finished run's report. Fails the calling test, naming why, otherwise.
+[[test_helper]]
+fn finished(t: Transfer) -> Report
+    match run_transfer(@t)
+        Ok(r) =>
+            assert r.client_rx == t.bytes, "client got every byte"
+            assert r.server_rx == t.bytes, "server got every byte"
+            print("[tcp-faults] {t.bytes} B each way, loss {t.faults.loss_ppm} ppm: ")
+            print("sim {r.delivered_ms} ms, goodput {r.goodput_bps()} B/s, ")
+            print("lost {r.c2s.lost}+{r.s2c.lost}, corrupt {r.c2s.corrupted}+{r.s2c.corrupted}, ")
+            print("dup {r.c2s.duplicated}+{r.s2c.duplicated}, ")
+            print("reordered {r.c2s.reordered}+{r.s2c.reordered}\n")
+            r
+        Err(e) =>
+            match e
+                Client(why) =>
+                    print("client: ")
+                    report_peer(why)
+                    assert false, "the client's stream went wrong"
+                Server(why) =>
+                    print("server: ")
+                    report_peer(why)
+                    assert false, "the server's stream went wrong"
+                Stalled(st) =>
+                    let cs = state_name(st.client)
+                    let ss = state_name(st.server)
+                    print("stalled at {st.at_ms} ms: client {cs}, server {ss}\n")
+                    assert false, "nothing in flight and nothing timed"
+                Spinning(at) =>
+                    print("spinning at {at} ms\n")
+                    assert false, "no progress at one instant"
+                TimedOut =>
+                    assert false, "the run outlived SIM_LIMIT_MS"
+            Report { sim_ms: 0, delivered_ms: 0, client_rx: 0, server_rx: 0, dropped: 0 }
+
+[[test]]
+fn test_tcp_faults_16mib_both_ways_on_a_clean_link() -> i32
+    let r = finished(Transfer { bytes: BULK, faults: faults(0), seed: SEED })
+    assert r.dropped == 0, "a clean wire flips no bits"
+    assert r.c2s.lost + r.s2c.lost == 0, "a clean wire loses nothing"
+    assert r.delivered_ms <= CLEAN_CEILING_MS, "within the clean baseline"
+    0
+
+[[test]]
+fn test_tcp_faults_16mib_both_ways_at_1pct_loss() -> i32
+    let r = finished(Transfer { bytes: BULK, faults: faults(PPM / 100), seed: SEED })
+    assert r.c2s.lost > 0 and r.s2c.lost > 0, "both directions lost frames"
+    assert r.delivered_ms <= LOSS_1PCT_CEILING_MS, "within the 1% baseline"
+    0
+
+[[test]]
+fn test_tcp_faults_16mib_both_ways_at_5pct_loss() -> i32
+    let r = finished(Transfer { bytes: BULK, faults: faults(PPM / 20), seed: SEED })
+    assert r.c2s.lost > 0 and r.s2c.lost > 0, "both directions lost frames"
+    assert r.delivered_ms <= LOSS_5PCT_CEILING_MS, "within the 5% baseline"
+    0
+
+[[test]]
+fn test_tcp_faults_16mib_both_ways_through_every_fault() -> i32
+    let r = finished(Transfer { bytes: BULK, faults: mixed(), seed: SEED })
+    assert r.dropped > 0, "flipped bits reach the parser and are refused"
+    assert r.c2s.duplicated > 0 and r.c2s.reordered > 0, "duplicates and reordering happened"
+    assert r.delivered_ms <= MIXED_CEILING_MS, "within the mixed baseline"
+    0
+
+fn same_link(a: @LinkCounters, b: @LinkCounters) -> bool
+    let faults_same = a.lost == b.lost and a.corrupted == b.corrupted
+    let copies_same = a.duplicated == b.duplicated and a.reordered == b.reordered
+    a.sent == b.sent and faults_same and copies_same
+
+fn same_run(a: @Report, b: @Report) -> bool
+    let links_same = same_link(@a.c2s, @b.c2s) and same_link(@a.s2c, @b.s2c)
+    let clock_same = a.sim_ms == b.sim_ms and a.delivered_ms == b.delivered_ms
+    links_same and clock_same and a.dropped == b.dropped
+
+[[test]]
+fn test_tcp_faults_a_seed_replays_its_run_exactly() -> i32
+    let first = finished(Transfer { bytes: MIB, faults: mixed(), seed: SEED })
+    let again = finished(Transfer { bytes: MIB, faults: mixed(), seed: SEED })
+    let other = finished(Transfer { bytes: MIB, faults: mixed(), seed: SEED + 1 })
+    assert same_run(@first, @again), "the same seed, the same frames, the same clock"
+    assert not same_run(@first, @other), "another seed, another run"
+    0

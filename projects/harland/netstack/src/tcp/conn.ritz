@@ -14,6 +14,7 @@
 #                               zero-window probe, keepalive, TIME_WAIT
 #   on_app(cmd, now_ms)         one decoded app request
 #   on_frag_needed(mtu, now_ms) an ICMP Fragmentation Needed for our path
+#   on_consumed(n, now_ms)      the app read n posted bytes
 #
 # Actions is a fixed-capacity value: MAX_REPLIES outgoing segments and
 # MAX_EVENTS app events, each with a count. A Reply names the send-buffer
@@ -56,10 +57,10 @@ pub const OOO_MAX: i64 = 4               # bounded out-of-order queue
 pub const MAX_SEG: i64 = 1460            # the most one queued segment holds
 pub const RCV_ARENA: i64 = MAX_SEG * (OOO_MAX + 1)
 pub const MAX_REPLIES: i64 = 4
-# One call can post the in-order segment, the whole out-of-order queue it
-# releases (OOO_MAX), the peer's FIN and a window update. Every one of
-# those bytes is acknowledged, so the array must hold them all; a short
-# budget would drop an event while rcv_nxt still advanced past it.
+# One call posts at most a delivered run (a gap fill and the queue it
+# releases are one event), the peer's FIN, a writable and an error. Every
+# delivered byte is acknowledged, so a short budget would drop an event
+# while rcv_nxt still advanced past it; the margin costs a few slots.
 pub const MAX_EVENTS: i64 = OOO_MAX + 4
 
 pub const OUR_MSS: u16 = 1460            # what we advertise in a SYN
@@ -418,33 +419,42 @@ impl RecvBuf
         self.arena_len += data.len
         at
 
-    # Copy a queued out-of-order segment, from its byte `skip` on, into the
-    # staging arena, and return where it starts.
+    # Copy a queued out-of-order segment, from its byte `skip` on, into
+    # the staging arena. Returns how many bytes were staged.
     fn stage_ooo(self: @&RecvBuf, idx: i64, skip: i64) -> i64
         let at = self.arena_len
         let n = self.ooo[idx].len - skip
         for i in 0..n
             self.arena[at + i] = self.ooo[idx].data[skip + i]
         self.arena_len += n
-        at
+        n
 
     # Queue a segment that starts past the next in-order byte. Returns
     # false when the queue is full, which drops it (the peer retransmits).
     # At most MAX_SEG bytes are kept; a longer segment's tail comes back in
-    # a retransmission. A segment already queued at `seq` is kept once.
+    # a retransmission. A segment queued again at the same sequence (a
+    # duplicate, or a retransmission) reuses its slot, keeping the longer.
     fn queue(self: @&RecvBuf, seq: u32, data: [u8]) -> bool
         self.last_seq = seq
-        var free: i64 = -1
-        for i in 0..OOO_MAX
-            if self.ooo[i].used and self.ooo[i].seq == seq and self.ooo[i].len >= data.len
-                return true
-            if free < 0 and not self.ooo[i].used
-                free = i
-        if free < 0
-            return false
         var n = data.len
         if n > MAX_SEG
             n = MAX_SEG
+        var free: i64 = -1
+        for i in 0..OOO_MAX
+            if self.ooo[i].used and self.ooo[i].seq == seq
+                if self.ooo[i].len >= n
+                    return true
+                free = i
+                self.ooo[i].used = false
+                self.ooo_count -= 1
+                break
+        if free < 0
+            for i in 0..OOO_MAX
+                if not self.ooo[i].used
+                    free = i
+                    break
+        if free < 0
+            return false
         self.ooo[free].used = true
         self.ooo[free].seq = seq
         self.ooo[free].len = n
@@ -532,6 +542,7 @@ pub struct Conn
     sacked: SeqRanges                # the scoreboard: peer-SACKed bytes above snd_una
     recovery_point: Option<u32>      # snd_max when SACK loss recovery began
     high_rxt: u32                    # the end of the last hole resent in recovery
+    rcv_unread: i64                  # posted in EV_STREAM, not yet consumed
 
     send: SendBuf
     recv: RecvBuf
@@ -583,6 +594,7 @@ impl Conn
             mss: DEFAULT_PEER_MSS,
             rcv_nxt: 0,
             rcv_cap: RCV_CAP,
+            rcv_unread: 0,
             offer: TcpOffer.all(),
             rcv_wscale: wscale_for(RCV_CAP),
             scaling: None,
@@ -734,13 +746,14 @@ impl Conn
         not self.fin_sent and open
 
     # The receive window in bytes: the cap less what the out-of-order
-    # queue holds, and no more than the app's event ring can still take.
-    # This is also the bound on acceptable incoming data, so it is the
-    # physical space and never held at zero: a passive connection whose
-    # app has not accepted still lets its peer's retransmissions in, and
-    # the service decides what to do with them.
+    # queue holds and what has been posted to the app but not consumed,
+    # and no more than the app's event ring can still take. This is also
+    # the bound on acceptable incoming data, so it is the physical space
+    # and never held at zero: a passive connection whose app has not
+    # accepted still lets its peer's retransmissions in, and the service
+    # decides what to do with them.
     fn rcv_window(self: @Conn) -> u32
-        var free = self.rcv_cap - self.recv.ooo_bytes()
+        var free = self.rcv_cap - self.recv.ooo_bytes() - self.rcv_unread
         if free <= 0
             return 0
         if free > self.rx_window_cap
@@ -776,14 +789,19 @@ impl Conn
 
     # Bound the advertised window by the bytes the app's event ring can
     # still accept; the service recomputes it from ring free space. The
-    # default, RCV_CAP_MAX, leaves the connection's own cap in charge.
-    pub fn set_rx_window_cap(self: @&Conn, cap: i64)
+    # default, RCV_CAP_MAX, leaves the connection's own cap in charge. A
+    # cap that reopens a shut window returns the ACK announcing it.
+    pub fn set_rx_window_cap(self: @&Conn, cap: i64, now_ms: u64) -> Actions
+        var a = no_actions()
+        let before = self.rcv_window() as i64
         var c = cap
         if c < 0
             c = 0
         if c > RCV_CAP_MAX
             c = RCV_CAP_MAX
         self.rx_window_cap = c
+        self.announce_reopened(before, now_ms, @&a)
+        a
 
     fn push_event(self: @Conn, kind: u16, a: @&Actions)
         a.push_event(Event.new(kind, self.handle))
@@ -793,33 +811,30 @@ impl Conn
         e.status = status
         a.push_event(e)
 
-    # Stage `data` for the app as one EV_STREAM event.
+    # Deliver `data`, the bytes at rcv_nxt, and every queued segment they
+    # make contiguous, as one EV_STREAM event: the staged run is one span
+    # of the arena.
     fn deliver(self: @&Conn, data: [u8], a: @&Actions)
         if data.len == 0
             return
         let at = self.recv.stage(data)
+        self.rcv_nxt = seq_add(self.rcv_nxt, data.len as u32)
+        self.drain_ooo()
+        let run = self.recv.arena_len - at
         var e = Event.new(EV_STREAM, self.handle)
         e.arena_off = at as u32
-        e.length = data.len as u32
+        e.length = run as u32
         a.push_event(e)
+        self.rcv_unread += run
 
-    # Deliver every queued segment that now begins at rcv_nxt. Stop at the
-    # event budget: a segment left queued keeps its bytes below rcv_nxt, so
-    # the ACK does not cover what was never delivered and the peer resends.
-    fn drain_ooo(self: @&Conn, a: @&Actions)
+    # Stage every queued segment that continues the stream at rcv_nxt.
+    fn drain_ooo(self: @&Conn)
         loop
-            if a.event_count >= MAX_EVENTS
-                return
             let idx = match self.recv.take_ready(self.rcv_nxt)
                 Some(i) => i
                 None => break
             let skip = seq_diff(self.rcv_nxt, self.recv.ooo[idx].seq) as i64
-            let at = self.recv.stage_ooo(idx, skip)
-            let n = self.recv.ooo[idx].len - skip
-            var e = Event.new(EV_STREAM, self.handle)
-            e.arena_off = at as u32
-            e.length = n as u32
-            a.push_event(e)
+            let n = self.recv.stage_ooo(idx, skip)
             self.rcv_nxt = seq_add(self.rcv_nxt, n as u32)
             self.recv.take(idx)
 
@@ -894,6 +909,35 @@ impl Conn
             self.retx_at = Some(now_ms + self.rto.rto_ms())
         self.add_options(@&a, now_ms)
         a
+
+    # The app consumed `n` bytes of the EV_STREAM events posted to it, so
+    # their space returns to the window. When that lifts the window from
+    # under a segment to at least one, a bare ACK announces it (RFC 1122
+    # section 4.2.3.3), since a peer facing a shut window sends nothing.
+    pub fn on_consumed(self: @&Conn, n: i64, now_ms: u64) -> Actions
+        var a = no_actions()
+        self.recv.arena_len = 0
+        if n <= 0
+            return a
+        let before = self.rcv_window() as i64
+        self.rcv_unread -= if n > self.rcv_unread then self.rcv_unread else n
+        self.announce_reopened(before, now_ms, @&a)
+        a
+
+    # A window that was under a segment (`before`) and now holds at least
+    # one is announced with a bare ACK (RFC 1122 section 4.2.3.3), since a
+    # peer facing a shut window sends nothing. Not before the handshake,
+    # nor while the window is held until accept.
+    fn announce_reopened(self: @&Conn, before: i64, now_ms: u64, a: @&Actions)
+        let seg = self.mss as i64
+        let synced = match self.state
+            Closed | Listen | SynSent | SynReceived | TimeWait => false
+            _ => true
+        if synced and not self.rx_hold and before < seg and self.rcv_window() as i64 >= seg
+            self.delayed_ack_at = None
+            self.full_segs_since_ack = 0
+            self.emit_ack(a)
+            self.add_options(a, now_ms)
 
     # One decoded app command.
     pub fn on_app(self: @&Conn, cmd: AppCommand, now_ms: u64) -> Actions
@@ -1483,10 +1527,8 @@ impl Conn
             if n <= 0
                 return true
             let data = seg.payload[skip..skip + n]
-            self.deliver(data, a)
-            self.rcv_nxt = seq_add(self.rcv_nxt, n as u32)
             let queued = self.recv.ooo_count
-            self.drain_ooo(a)
+            self.deliver(data, a)
             # A segment that fills a gap is ACKed at once (RFC 5681 4.2).
             if queued > 0
                 return true
@@ -1521,11 +1563,13 @@ impl Conn
                 self.state = TcpState.CloseWait
                 self.push_event(EV_EOF, a)
             FinWait1 =>
+                self.push_event(EV_EOF, a)
                 if self.fin_acked
                     self.enter_timewait(now_ms)
                 else
                     self.state = TcpState.Closing
             FinWait2 =>
+                self.push_event(EV_EOF, a)
                 self.enter_timewait(now_ms)
             Closing =>
                 if self.fin_acked
@@ -1758,8 +1802,8 @@ fn wscale_for(cap: i64) -> u8
         shift += 1
     shift
 
-# The earlier of two optional deadlines.
-fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64>
+# The earlier of two optional deadlines; None when neither is set.
+pub fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64>
     match a
         Some(x) =>
             match b
