@@ -99,6 +99,9 @@ ABI = {
     # PtyOpen (96), TtyGetwinsize (97), TtySetwinsize (98): a pty pair and its
     # window (#5300).
     "PtyOpen": 96, "TtyGetwinsize": 97, "TtySetwinsize": 98,
+    # TtyAttach (99): a session claims the console's input; until then the
+    # device bytes are dropped, not queued.
+    "TtyAttach": 99,
     # Rename (82, Linux's number): ritz1's atomic cache writes (#4959).
     "Rename": 82,
     "IpcSend": 30, "IpcRecv": 31, "IpcClose": 33,
@@ -188,6 +191,7 @@ DISPATCHED = {
     "ShmWait", "ShmNotify", "NetPublish", "DrvNotifyWait",
     "Stat", "Fstat", "SmpUser", "SmpUserLocal", "Getdents64",
     "Rmdir", "Unlink", "Pipe", "SpawnIo", "PtyOpen", "TtyGetwinsize", "TtySetwinsize",
+    "TtyAttach",
     "WaitNohang", "Kill", "Nanosleep", "ClockGettime", "ClockSettime", "Rename",
     "GetRandom", "Openat", "Mkdirat", "SysfsRegister",
     "PcmPlay", "ResolverServe", "ResolverAttach", "ResolverNarrow",
