@@ -2137,14 +2137,23 @@ def normalize_triple(triple: str) -> str:
     return "-".join(parts)
 
 
-def freestanding_target(bin_config: BinaryConfig) -> Target:
-    """The Target a freestanding [[bin]] compiles its modules for.
+# The opt-levels a profile may ask for (manifest.py's `opt-level`).
+OPT_LEVELS = range(0, 4)
 
-    Its object flags are its own (no -O2, a --target triple), so its objects
-    never share a store entry with a hosted build of the same source. The
+
+def freestanding_target(bin_config: BinaryConfig, opt_level: int = 0) -> Target:
+    """The Target a freestanding [[bin]] compiles its modules for at the
+    profile's `opt_level`.
+
+    Its object flags are its own (a --target triple, and `-O<n>` only above
+    0, so an unoptimized build keeps its store keys), so its objects never
+    share a store entry with a hosted build of the same source. The
     compiler's --target and clang's are one triple (AGAST #4978), the one
-    the module then declares: any other and clang overrides it.
+    the module then declares: any other and clang overrides it. Raises
+    ValueError for a level outside OPT_LEVELS.
     """
+    if opt_level not in OPT_LEVELS:
+        raise ValueError(f"opt-level {opt_level!r} is not one of 0-3")
     target = bin_config.target or "x86_64-none-elf"
     if "uefi" in target.lower():
         target = UEFI_TRIPLE
@@ -2188,6 +2197,8 @@ def freestanding_target(bin_config: BinaryConfig) -> Target:
             clang_flags.append(f"-mcmodel={bin_config.code_model}")
         if bin_config.no_red_zone:
             clang_flags.append("-mno-red-zone")
+    if opt_level > 0:
+        clang_flags.append(f"-O{opt_level}")
     return Target(freestanding=True, clang_flags=tuple(clang_flags),
                   target_os=bin_config.target_os or "",
                   stack_protector=bool(bin_config.stack_protector),
@@ -2360,13 +2371,14 @@ def _file_record(path: Path) -> list:
 
 
 def freestanding_provenance(bin_config: BinaryConfig, sources: list[Path], compiler: str,
-                            compiler_hash: str, pkg_dir: Path) -> dict:
+                            compiler_hash: str, pkg_dir: Path, opt_level: int = 0) -> dict:
     """What a freestanding binary linked now would be built from (AGAST #3632).
 
     binary_provenance's record for its Ritz sources, plus what decides a
     freestanding binary's bytes and not a hosted one's: its target's object
-    flags and link choices, each .s file with what it .incbin's (a missing
-    one is skipped by the build, so its absence is recorded too), the linker
+    flags at `opt_level` and link choices, each .s file with what it
+    .incbin's (a missing one is skipped by the build, so its absence is
+    recorded too), the linker
     script, the runtime shim and, for an ELF bin, the linker (AGAST #4812;
     UEFI is lld-link's). Raises OSError if a source is unreadable, or
     producers.ProducerError.
@@ -2378,7 +2390,7 @@ def freestanding_provenance(bin_config: BinaryConfig, sources: list[Path], compi
         runtime = [freestanding_runtime_path(bin_config).with_suffix(".ll")]
     record = binary_provenance(sources, compiler, compiler_hash, {},
                                runtime=[r for r in runtime if r.exists()])
-    del record["profile"]   # unused: the bin's own flags decide
+    del record["profile"]   # its opt-level is in the target's object flags
     asm = []
     asm_id = producers.asm_identity() if bin_config.asm_files else None
     for asm_file in bin_config.asm_files or []:
@@ -2391,7 +2403,8 @@ def freestanding_provenance(bin_config: BinaryConfig, sources: list[Path], compi
         # rebuilt razm (or the switch to `as`) relinks.
         asm.append(_file_record(asm_file) + [incbins, asm_id])
     script = bin_config.linker_script
-    target_flags = {"objects": freestanding_target(bin_config).key_flags, "uefi": is_uefi,
+    objects = freestanding_target(bin_config, opt_level)
+    target_flags = {"objects": objects.key_flags, "uefi": is_uefi,
                     "pic": bin_config.pic, "link_runtime": bin_config.link_runtime}
     if is_uefi:
         # The manifest's entry function half is the PE entry symbol (AGAST
@@ -2400,7 +2413,7 @@ def freestanding_provenance(bin_config: BinaryConfig, sources: list[Path], compi
     record.update(
         target=target_flags,
         asm=asm,
-        producer=producers.obj_identity(freestanding_target(bin_config).obj_flags),
+        producer=producers.obj_identity(objects.obj_flags),
         linker_script=_file_record(script) if script else None,
     )
     if not is_uefi:
@@ -2427,6 +2440,25 @@ def _link_freestanding(bin_config: BinaryConfig, bin_path: Path, is_uefi: bool,
         return ok
     finally:
         linked.unlink(missing_ok=True)
+
+
+def _add_freestanding_objects(bin_config: BinaryConfig, pkg_dir: Path, artifact_dir: Path,
+                              is_uefi: bool, object_files: list) -> bool:
+    """Add a freestanding bin's assembled .s objects to `object_files`, and
+    its runtime object first in the link when it asks for one (never for
+    UEFI). False, having printed why, if either fails to build.
+    """
+    if bin_config.asm_files:
+        asm_objects = assemble_objects(bin_config.asm_files, pkg_dir, artifact_dir)
+        if asm_objects is None:
+            return False
+        object_files.extend(asm_objects)
+    if bin_config.link_runtime and not is_uefi:
+        runtime_path = freestanding_runtime_object(bin_config)
+        if runtime_path is None:
+            return False
+        object_files.insert(0, runtime_path)
+    return True
 
 
 def compile_freestanding_binary(
@@ -2457,7 +2489,7 @@ def compile_freestanding_binary(
         pkg_dir: Package directory
         keep_artifacts: Keep .ll, .o files
         use_cache: Use build cache
-        profile: Build profile (unused: the bin's own flags decide)
+        profile: Build profile: its opt_level is the objects' -O level
         dependencies: RFC #109 dependencies
         source_roots: List of source directories to search for imports
         compiler: "ritz0", "ritz1_bootstrap" or "ritz1". Never silently
@@ -2496,7 +2528,12 @@ def compile_freestanding_binary(
         dependencies={n: (s.path, s.sources) for n, s in (dependencies or {}).items()},
         source_roots=source_roots,
     )
-    target = freestanding_target(bin_config)
+    opt_level = (profile or {}).get("opt_level", 0)
+    try:
+        target = freestanding_target(bin_config, opt_level)
+    except ValueError as e:
+        print(f"  ✗ {name}: {e}", file=sys.stderr)
+        return None
     packages_plan = plan_packages(all_sources, cache, compiler, key_flags=target.key_flags,
                                   use_cache=use_cache, dependencies=dependencies)
 
@@ -2504,7 +2541,8 @@ def compile_freestanding_binary(
     # record of everything that decides a freestanding binary's bytes.
     try:
         provenance = freestanding_provenance(bin_config, all_sources, compiler,
-                                             cache._get_current_compiler_hash(), pkg_dir)
+                                             cache._get_current_compiler_hash(), pkg_dir,
+                                             opt_level)
         if packages_plan.swaps:
             provenance["archives"] = packages_plan.records()
     except (OSError, producers.ProducerError):
@@ -2543,19 +2581,10 @@ def compile_freestanding_binary(
         if object_files is None:
             return None
 
-        # Step 3: Assemble .s files
-        if bin_config.asm_files:
-            asm_objects = assemble_objects(bin_config.asm_files, pkg_dir, artifact_dir)
-            if asm_objects is None:
-                return None
-            object_files.extend(asm_objects)
-
-        # Step 3.5: Add runtime object file if requested (first in the link)
-        if bin_config.link_runtime and not is_uefi:
-            runtime_path = freestanding_runtime_object(bin_config)
-            if runtime_path is None:
-                return None
-            object_files.insert(0, runtime_path)
+        # Step 3: the assembled .s files and the runtime shim
+        if not _add_freestanding_objects(bin_config, pkg_dir, artifact_dir, is_uefi,
+                                         object_files):
+            return None
 
         # Step 4: Link
         if not _link_freestanding(bin_config, bin_path, is_uefi, object_files, provenance,

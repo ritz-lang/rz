@@ -43,7 +43,7 @@ Build settings. `opt-level`, `debug` and `lto` are the base every [profile.*] ov
 | Key | Type | Default | Read by | Description |
 |---|---|---|---|---|
 | `test_only` | bool | `false` | `projects/ritz/manifest.py plan_binaries`<br>`projects/ritz/manifest.py discover_test_files` | The package has tests and no binaries or libraries: `build` skips it, `test` runs it. |
-| `opt-level` | integer | `0` | `projects/ritz/manifest.py get_build_profile` | LLVM optimisation level, 0-3. |
+| `opt-level` | integer | `0` | `projects/ritz/manifest.py get_build_profile` | LLVM optimisation level, 0-3: the link's, and a freestanding [[bin]]'s object compile's. |
 | `debug` | bool | `true` | `projects/ritz/manifest.py get_build_profile` | Emit debug info. |
 | `lto` | bool | `false` | `projects/ritz/manifest.py get_build_profile` | Link-time optimisation. |
 
@@ -57,7 +57,7 @@ The default profile.
 
 | Key | Type | Default | Read by | Description |
 |---|---|---|---|---|
-| `opt-level` | integer | `0` | `projects/ritz/manifest.py get_build_profile` | LLVM optimisation level, 0-3. |
+| `opt-level` | integer | `0` | `projects/ritz/manifest.py get_build_profile` | LLVM optimisation level, 0-3: the link's, and a freestanding [[bin]]'s object compile's. |
 | `debug` | bool | `true` | `projects/ritz/manifest.py get_build_profile` | Emit debug info. |
 | `lto` | bool | `false` | `projects/ritz/manifest.py get_build_profile` | Link-time optimisation. |
 
@@ -67,7 +67,7 @@ The default profile.
 
 | Key | Type | Default | Read by | Description |
 |---|---|---|---|---|
-| `opt-level` | integer | `0` | `projects/ritz/manifest.py get_build_profile` | LLVM optimisation level, 0-3. |
+| `opt-level` | integer | `2` | `projects/ritz/manifest.py get_build_profile` | LLVM optimisation level, 0-3: the link's, and a freestanding [[bin]]'s object compile's. |
 | `debug` | bool | `true` | `projects/ritz/manifest.py get_build_profile` | Emit debug info. |
 | `lto` | bool | `false` | `projects/ritz/manifest.py get_build_profile` | Link-time optimisation. |
 
