@@ -501,7 +501,7 @@ class TestRitz1Compiler:
         _ritz1(lib, tmp_path / "lib.ll")
         ir = (tmp_path / "lib.ll").read_text()
         assert re.search(r"^define .*@plain\(", ir, re.M)
-        assert re.search(r"^define .*@Pair_sum\(", ir, re.M)
+        assert re.search(r"^define .*@Pair_sum__[0-9a-f]{16}\(", ir, re.M)
         assert re.search(r"^define .*@ident\$i32\(", ir, re.M)
 
     def test_import_struct_field_types_declared(self, store, tmp_path):

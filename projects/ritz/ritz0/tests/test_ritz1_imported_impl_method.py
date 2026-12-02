@@ -24,6 +24,7 @@ bool, void, a struct returned by value, a >256-byte struct returned via sret and
 """
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -290,9 +291,11 @@ def test_local_impl_method_is_not_also_declared(ritz1_bin, tmp_path):
     )
     assert comp.returncode == 0, comp.stderr[-2000:]
     ir = ll.read_text()
-    assert "@Sq_area(" in ir
+    # The method's symbol carries its type declaration's key.
+    sym = re.compile(r"@Sq_area__[0-9a-f]{16}\(")
+    assert sym.search(ir)
     assert not any(
-        line.startswith("declare") and "@Sq_area(" in line for line in ir.splitlines()
+        line.startswith("declare") and sym.search(line) for line in ir.splitlines()
     ), "local impl method was also declared"
 
 
@@ -317,7 +320,7 @@ def test_imported_method_declare_matches_signature(ritz1_bin, tmp_path):
     )
     assert comp.returncode == 0, comp.stderr[-2000:]
     declares = {
-        line.split("@", 1)[1].split("(", 1)[0]: line
+        re.search(r"@(Pt_[A-Za-z0-9_]+?)__[0-9a-f]{16}\(", line).group(1): line
         for line in ll.read_text().splitlines()
         if line.startswith("declare") and "@Pt_" in line
     }
@@ -334,10 +337,10 @@ def test_imported_method_declare_matches_signature(ritz1_bin, tmp_path):
             "weigh",
         )
     )
-    assert declares["Pt_huge"].startswith("declare void @Pt_huge(")
-    assert declares["Pt_weigh"] == (
-        "declare i64 @Pt_weigh(ptr, ptr byval(%Huge) align 8) \"no-builtins\""
-    )
-    assert declares["Pt_narrow"].startswith("declare i32 @Pt_narrow(")
-    assert declares["Pt_swapped"].startswith("declare %Pt @Pt_swapped(")
-    assert declares["Pt_bump"].startswith("declare void @Pt_bump(")
+    assert declares["Pt_huge"].startswith("declare void @Pt_huge__")
+    assert re.fullmatch(
+        r'declare i64 @Pt_weigh__[0-9a-f]{16}\(ptr, ptr byval\(%Huge\) align 8\) "no-builtins"',
+        declares["Pt_weigh"])
+    assert declares["Pt_narrow"].startswith("declare i32 @Pt_narrow__")
+    assert declares["Pt_swapped"].startswith("declare %Pt @Pt_swapped__")
+    assert declares["Pt_bump"].startswith("declare void @Pt_bump__")

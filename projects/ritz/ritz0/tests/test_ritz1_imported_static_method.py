@@ -23,6 +23,7 @@ main.ll, the uncalled one isn't, and pt.ll keeps a single `define` with no
 """
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -160,12 +161,19 @@ def _ritz1_ll(ritz1_bin, tmp_path: Path, src_name: str) -> list[str]:
     return ll.read_text().splitlines()
 
 
+def _method_sym(sym: str) -> re.Pattern:
+    """`@<Type>_<method>__<16-hex type key>(`: a method's emitted symbol."""
+    return re.compile(rf"@{re.escape(sym)}__[0-9a-f]{{16}}\(")
+
+
 def _declared(lines: list[str], sym: str) -> list[str]:
-    return [ln for ln in lines if ln.startswith("declare") and f"@{sym}(" in ln]
+    pat = _method_sym(sym)
+    return [ln for ln in lines if ln.startswith("declare") and pat.search(ln)]
 
 
 def _defined(lines: list[str], sym: str) -> list[str]:
-    return [ln for ln in lines if ln.startswith("define") and f"@{sym}(" in ln]
+    pat = _method_sym(sym)
+    return [ln for ln in lines if ln.startswith("define") and pat.search(ln)]
 
 
 @pytest.mark.integration
@@ -181,10 +189,10 @@ def test_importer_declares_each_called_static_method_once(
     for sym in ("P_new", "P_seven", "P_half", "P_huge", "P_get"):
         assert len(_declared(lines, sym)) == 1, f"{sym}: {_declared(lines, sym)}"
         assert not _defined(lines, sym), f"{sym} defined in the importer"
-    assert _declared(lines, "P_new")[0].startswith("declare %P @P_new(")
-    assert _declared(lines, "P_seven")[0].startswith("declare i64 @P_seven(")
-    assert _declared(lines, "P_half")[0].startswith("declare i32 @P_half(")
-    assert _declared(lines, "P_huge")[0].startswith("declare void @P_huge(")
+    assert _declared(lines, "P_new")[0].startswith("declare %P @P_new__")
+    assert _declared(lines, "P_seven")[0].startswith("declare i64 @P_seven__")
+    assert _declared(lines, "P_half")[0].startswith("declare i32 @P_half__")
+    assert _declared(lines, "P_huge")[0].startswith("declare void @P_huge__")
     assert not _declared(lines, "P_unused"), "an uncalled static method was declared"
 
 

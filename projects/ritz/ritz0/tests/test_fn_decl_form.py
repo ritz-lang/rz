@@ -123,7 +123,7 @@ def _declares(ll: Path) -> dict:
         if not line.startswith("declare"):
             continue
         for sym in SYMBOLS:
-            if re.search(rf"@\"?{sym}\"?\(", line):
+            if re.search(rf"@\"?{sym}(?:__[0-9a-f]{{16}})?\"?\(", line):
                 assert sym not in found, f"{sym} declared twice in {ll.name}"
                 found[sym] = line
     return found
@@ -147,7 +147,7 @@ def test_decl_defines_nothing(compiler, tmp_path):
     ll = _compile_ok(compiler, tmp_path, {"main_decl": MAIN_DECL}, "main_decl")
     ir = ll.read_text()
     for sym in SYMBOLS:
-        assert not re.search(rf"^define .*@\"?{sym}\"?\(", ir, re.M), \
+        assert not re.search(rf"^define .*@\"?{sym}(?:__[0-9a-f]{{16}})?\"?\(", ir, re.M), \
             f"{compiler} defined {sym}:\n{ir}"
 
 
