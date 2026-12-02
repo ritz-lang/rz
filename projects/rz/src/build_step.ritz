@@ -6,13 +6,14 @@
 # one process (src/build_proc) and returns why it failed; the caller prints
 # the diagnostic in the shape the reference build prints it.
 #
-# No cache: every step runs every build (#5107 adds the cache). The
-# intermediate names are the reference's, because a [[lib]] archive's member
-# names are those object names.
+# No object cache: a target that rebuilds runs every step for every module.
+# The intermediate names are the reference's, because a [[lib]] archive's
+# member names are those object names.
 
 import ritzlib.fs { is_file, path_basename, path_dirname, path_exists, path_join,
                     path_stem, read_file, unlink }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json, json_parse }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
@@ -200,13 +201,20 @@ pub fn artifact_paths(artifact_dir: StrView, src: StrView) -> Artifacts
 # Import scan
 # =============================================================================
 
-# The modules `src` imports, transitively, imports first and `src` last, as
-# the reference build discovers them: ritz0/list_deps.py, the same resolver
-# ritz0 compiles against. `deps_json` and `sources_json` are the `--deps` and
-# `--sources` arguments the manifest implies.
+# What one import scan found: the closure, and what it depends on besides
+# its files' contents (import_resolver.collect_closure).
+pub struct Closure
+    files: Vec<String>       # the modules, imports first and the entry last
+    misses: Vec<String>      # candidates probed and absent before a hit
+    configs: Vec<String>     # the ritz.toml files that registered a namespace
+
+# The closure of `src`, as the reference build discovers it:
+# ritz0/list_deps.py, the same resolver ritz0 compiles against. `deps_json`
+# and `sources_json` are the `--deps` and `--sources` arguments the manifest
+# implies.
 pub fn module_list(python: StrView, list_deps: StrView, src: StrView,
                    pkg_dir: StrView, deps_json: StrView,
-                   sources_json: StrView, env: Span<StrView>) -> Result<Vec<String>, StepError>
+                   sources_json: StrView, env: Span<StrView>) -> Result<Closure, StepError>
     var args: Vec<StrView> = vec_new<StrView>()
     args.push(list_deps)
     args.push(src)
@@ -218,29 +226,44 @@ pub fn module_list(python: StrView, list_deps: StrView, src: StrView,
     if sources_json.len > 0
         args.push("--sources")
         args.push(sources_json)
+    args.push("--record")
     let result: Output = match run_split(python, span_from_vec<StrView>(@args), env)
         Ok(o) => o
         Err(e) => return Err(StepError.Proc(e))
     if result.code != 0
         return Err(StepError.Import(string_from(result.err.as_view())))
-    Ok(parse_module_lines(result.out.as_view()))
+    match parse_closure_record(result.out.as_view())
+        Some(closure) => Ok(closure)
+        None => Err(StepError.Import(string_from("list_deps.py printed no closure record")))
 
-# One absolute module path per non-empty line.
-fn parse_module_lines(text: StrView) -> Vec<String>
+# The `--record` JSON `{"files": [...], "misses": [...], "configs": [...]}`,
+# or None unless each holds only text and `files` names at least the entry.
+pub fn parse_closure_record(text: StrView) -> Option<Closure>
+    let doc: Json = match json_parse(text)
+        Ok(j) => j
+        Err(_) => return None
+    let files: Vec<String> = text_array(@doc, "files")?
+    let misses: Vec<String> = text_array(@doc, "misses")?
+    let configs: Vec<String> = text_array(@doc, "configs")?
+    if files.len == 0
+        return None
+    Some(Closure { files: files, misses: misses, configs: configs })
+
+# The array of text at `doc.field`, or None when it is absent or holds
+# anything else.
+fn text_array(doc: @Json, field: StrView) -> Option<Vec<String>>
+    let array: @Json = match doc.get_field(field)
+        Some(a) => a
+        None => return None
     var out: Vec<String> = vec_new<String>()
-    var rest: StrView = text
-    loop
-        let at: i64 = rest.find_byte(10)
-        var line: StrView = rest
-        if at < rest.len
-            line = rest.take(at)
-        line = line.trim()
-        if line.len > 0
-            out.push(string_from(line))
-        if at >= rest.len
-            break
-        rest = rest.skip(at + 1)
-    out
+    for i in 0..array.array_len()
+        let item: @Json = match array.get_index(i)
+            Some(v) => v
+            None => return None
+        match item.get_string()
+            Some(t) => out.push(string_from(t))
+            None => return None
+    Some(out)
 
 # =============================================================================
 # Compile one module

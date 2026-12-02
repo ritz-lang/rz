@@ -5,8 +5,9 @@
 # [[lib]] targets, and builds each through src/build_exec (hosted) or
 # src/build_free (freestanding), writing the same binary, archive and
 # provenance as rz0 and printing the same lines. Modules compile on at most
-# `jobs` workers (src/build_compile). Everything is rebuilt every time: the
-# build cache comes later.
+# `jobs` workers (src/build_compile). A target whose manifest proves it
+# current is reused and says `= <name> up to date`; a target that rebuilds
+# compiles every module of its closure, as there is no object cache yet.
 #
 # The compiler is chosen by the caller (`--compiler`); with no flag the
 # self-hosted ritz1 builds the package. ritz0 and ritz1_bootstrap run only
@@ -26,6 +27,7 @@ import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import src.build_ctx { BuildContext, BuildSpec, Tally, display_path }
 import src.build_exec { build_bin, build_lib, link_convenience }
+import src.build_prov { ProvMemo }
 import src.clock { print_stamped }
 import src.deps {
     Dependencies, dependency_order, import_namespaces, package_sources, parse_dependencies
@@ -66,6 +68,7 @@ pub struct BuildRequest
     release: bool          # the release profile instead of debug
     compiler: Compiler
     jobs: i64              # ceiling on concurrent module compiles, >= 1
+    use_cache: bool        # false for --no-cache: rebuild every target
 
 # Exit code for "every failure was a missing toolchain binary"
 # (build_pipeline.EXIT_SETUP): neither a pass nor the code's fault.
@@ -171,6 +174,7 @@ pub fn build_one(req: BuildRequest) -> i32
         sources: sources,
         out_dir: out_dir,
         jobs: req.jobs,
+        use_cache: req.use_cache,
     }
     let ctx: BuildContext = match BuildContext.from_spec(spec)
         Ok(c) => c
@@ -198,17 +202,22 @@ fn run_targets(ctx: @BuildContext, plan: @BinaryPlan, tally: @&Tally)
         let skipped: @Skipped = span_at<Skipped>(@skipped_list, i)
         print("  ⏭ {skipped.name()} skipped: {skipped.reason()}\n")
 
+    var memo: ProvMemo = ProvMemo.new()
     let bins: Span<BinaryTarget> = plan.buildable()
     for i in 0..bins.len
         let bin: @BinaryTarget = span_at<BinaryTarget>(@bins, i)
         let began: Instant = Instant.now()
-        match build_bin(ctx, bin)
-            Ok(path) =>
-                tally.done(bin.name(), display_path(path.as_view()), began.elapsed())
+        match build_bin(ctx, bin, @&memo)
+            Ok(built) =>
+                let shown: StrView = display_path(built.path.as_view())
+                if built.reused
+                    tally.reused(bin.name(), shown, began.elapsed())
+                else
+                    tally.done(bin.name(), shown, began.elapsed())
                 # A freestanding binary never runs on the host, so it gets no
                 # `<pkg>/<name>` link (manifest.wants_convenience_link).
                 if not bin.freestanding()
-                    link_convenience(ctx.pkg_dir.as_view(), bin.name(), path.as_view())
+                    link_convenience(ctx.pkg_dir.as_view(), bin.name(), built.path.as_view())
             Err(e) =>
                 if e.setup
                     tally.setup_failed.push(string_from(bin.name()))
@@ -222,8 +231,13 @@ fn run_targets(ctx: @BuildContext, plan: @BinaryPlan, tally: @&Tally)
         var target: String = string_from("lib")
         target.push_str(lib.name())
         let began: Instant = Instant.now()
-        match build_lib(ctx, lib)
-            Ok(path) => tally.done(target.as_view(), display_path(path.as_view()), began.elapsed())
+        match build_lib(ctx, lib, @&memo)
+            Ok(built) =>
+                let shown: StrView = display_path(built.path.as_view())
+                if built.reused
+                    tally.reused(target.as_view(), shown, began.elapsed())
+                else
+                    tally.done(target.as_view(), shown, began.elapsed())
             Err(e) =>
                 if e.setup
                     tally.setup_failed.push(string_from(target.as_view()))
