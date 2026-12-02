@@ -11,8 +11,10 @@ Polls screendumps and, in order, requires a filled splash, a login naming
 harland, a wrong password that stays on that login, the password harland,
 then a terminal: the interactive rzsh on its pty completes `ec<TAB>` to
 `echo` and `cat /et<TAB>` to `/etc/`, echoes `echo` before Enter is typed
-(live echo), a completed `echo hi` shows a line `hi` and a prompt, and
-`clear` leaves the screen blank but for the prompt. Then `/bin/prism_demo`
+(live echo), a completed `echo hi` shows a line `hi` and a prompt, `echo xyz`
+with two Lefts and an inserted `a` runs as `echo xayz` (the editor edits at
+the caret, not only at the end), and `clear` leaves the screen blank but for
+the prompt. Then `/bin/prism_demo`
 owns the frame: its triangle must stay untouched until the next key, when
 the session restores the terminal, then buddhafinger drawing its NORMAL
 status line (a full-screen program, which works only because the shell runs
@@ -77,6 +79,10 @@ TAB_PATH_TEXT = "rzsh> cat /etc/"
 # typed, the shell echoing each key through the pty as it arrives.
 ECHO_PREFIX = "e c h o"
 ECHO_REST = "spc h i ret"
+# The line editor edits at the caret, not only at the end: `echo xyz`, two
+# Lefts, then an `a` between x and y, which runs as `echo xayz`.
+MIDLINE = "e c h o spc x y z left left a ret"
+MIDLINE_OUTPUT = "xayz"
 # `clear` must blank the screen but for a fresh prompt.
 CLEAR = "c l e a r ret"
 # The graphics demo, run from the terminal. It maps the frame for itself,
@@ -514,6 +520,14 @@ def watch(args: argparse.Namespace) -> int:
                 if echo_done(lines):
                     save(shots, "echo", shot, text)
                     print("ECHO")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(MIDLINE))
+                    phase = "midline"
+                time.sleep(0.1)
+                continue
+            if phase == "midline":
+                if has_line(lines, MIDLINE_OUTPUT) and terminal_ready(lines):
+                    save(shots, "midline", shot, text)
+                    print("MIDLINE insert at the caret")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(CLEAR))
                     phase = "clear"
                 time.sleep(0.1)
