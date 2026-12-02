@@ -1,0 +1,107 @@
+# Harland netstack: the TCP retransmission timeout (RFC 6298; docs/TCP.md
+# section 4)
+#
+# RtoEstimator turns round-trip samples into the timeout a connection arms
+# for its oldest unacknowledged segment: SRTT and RTTVAR by RFC 6298's
+# smoothing (alpha 1/8, beta 1/4), RTO = SRTT + max(G, 4 * RTTVAR), held
+# between a configurable floor and MAX_RTO_MS. A timeout doubles the RTO,
+# and only a fresh sample brings it back down: under Karn's rule the
+# connection never times a retransmitted segment, so a backed-off RTO
+# stays until a segment sent once is acknowledged.
+#
+# The estimator owns no clock. The connection times one segment at a time
+# and hands over the round trip in milliseconds. SRTT and RTTVAR are kept
+# in microseconds so the 1/8 and 1/4 fractions survive a millisecond
+# clock; the RTO is whole milliseconds, rounded up.
+
+pub const INITIAL_RTO_MS: u64 = 1000     # RFC 6298 2.1, before any sample
+pub const MAX_RTO_MS: u64 = 60000        # RFC 6298 2.5's cap
+pub const RFC_MIN_RTO_MS: u64 = 1000     # RFC 6298 2.4's floor, the default
+pub const SYN_LOSS_RTO_MS: u64 = 3000    # RFC 6298 5.7, after a lost SYN
+
+const US_PER_MS: u64 = 1000
+const CLOCK_GRANULARITY_US: u64 = 1000   # G: the caller's clock ticks in ms
+const RTTVAR_WEIGHT: u64 = 4             # K in RTO = SRTT + K * RTTVAR
+
+# How the three-way handshake went: a SYN or SYN-ACK resent means the
+# path lost a segment before any data flowed (RFC 6298 5.7, RFC 6928 2).
+pub enum Handshake
+    Clean
+    Retransmitted
+
+# One connection's smoothed round trip and the RTO it gives.
+pub struct RtoEstimator
+    srtt_us: Option<u64>             # None until the first sample
+    rttvar_us: u64
+    rto_ms: u64
+    min_rto_ms: u64
+
+impl RtoEstimator
+    # An estimator with no samples, whose RTO never drops below
+    # `min_rto_ms` (clamped to 1 ms..MAX_RTO_MS). RFC 6298 asks for
+    # RFC_MIN_RTO_MS; Linux uses 200 ms.
+    pub fn new(min_rto_ms: u64) -> RtoEstimator
+        var floor = min_rto_ms
+        if floor == 0
+            floor = 1
+        if floor > MAX_RTO_MS
+            floor = MAX_RTO_MS
+        var e = RtoEstimator { srtt_us: None, rttvar_us: 0, rto_ms: 0, min_rto_ms: floor }
+        e.restart()
+        e
+
+    # The timeout to arm now, in milliseconds.
+    pub fn rto_ms(self: @RtoEstimator) -> u64
+        self.rto_ms
+
+    # Forget every sample: the connection is starting a new handshake.
+    pub fn restart(self: @&RtoEstimator)
+        self.srtt_us = None
+        self.rttvar_us = 0
+        self.rto_ms = self.bounded(INITIAL_RTO_MS)
+
+    # One round trip, measured on a segment that was sent exactly once.
+    # A sample beyond MAX_RTO_MS counts as MAX_RTO_MS: it can't raise the
+    # RTO past the cap, and it keeps the arithmetic far from overflow.
+    pub fn sample(self: @&RtoEstimator, rtt_ms: u64)
+        let capped = if rtt_ms > MAX_RTO_MS then MAX_RTO_MS else rtt_ms
+        let r = capped * US_PER_MS
+        let srtt = match self.srtt_us
+            None =>
+                self.rttvar_us = r / 2
+                r
+            Some(old) =>
+                # RTTVAR first: it reads the SRTT from before this sample.
+                let err = if old > r then old - r else r - old
+                self.rttvar_us = (3 * self.rttvar_us + err) / 4
+                (7 * old + r) / 8
+        self.srtt_us = Some(srtt)
+        var spread = RTTVAR_WEIGHT * self.rttvar_us
+        if spread < CLOCK_GRANULARITY_US
+            spread = CLOCK_GRANULARITY_US
+        let rto_us = srtt + spread
+        self.rto_ms = self.bounded((rto_us + US_PER_MS - 1) / US_PER_MS)
+
+    # The retransmission timer expired: double the RTO, up to MAX_RTO_MS.
+    pub fn backoff(self: @&RtoEstimator)
+        if self.rto_ms >= MAX_RTO_MS / 2
+            self.rto_ms = MAX_RTO_MS
+        else
+            self.rto_ms = self.rto_ms * 2
+
+    # The handshake completed. If a SYN was lost and nothing was timed,
+    # RFC 6298 5.7 starts the data phase at SYN_LOSS_RTO_MS rather than
+    # the backed-off handshake RTO.
+    pub fn handshake_done(self: @&RtoEstimator, how: Handshake)
+        match how
+            Clean => pass
+            Retransmitted =>
+                if self.srtt_us.is_none()
+                    self.rto_ms = self.bounded(SYN_LOSS_RTO_MS)
+
+    fn bounded(self: @RtoEstimator, ms: u64) -> u64
+        if ms < self.min_rto_ms
+            return self.min_rto_ms
+        if ms > MAX_RTO_MS
+            return MAX_RTO_MS
+        ms

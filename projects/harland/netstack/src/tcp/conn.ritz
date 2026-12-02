@@ -33,6 +33,8 @@ import netstack.tcp.segment {
     seq_lt, seq_le, seq_gt, seq_ge, seq_add, seq_diff, seq_between
 }
 import netstack.ipv4 { IPV4_HEADER_MIN }
+import netstack.tcp.rto { RtoEstimator, Handshake, RFC_MIN_RTO_MS }
+import netstack.tcp.congestion { Congestion, NewReno, SendState, LossAction, Timeout }
 
 # ---------------------------------------------------------------------------
 # Capacities and tunables
@@ -49,8 +51,6 @@ pub const OUR_MSS: u16 = 1460            # what we advertise in a SYN
 pub const DEFAULT_PEER_MSS: u16 = 536    # RFC 9293 default when none arrives
 pub const RCV_WINDOW_MAX: u16 = 65535
 
-pub const INITIAL_RTO_MS: u64 = 1000     # RFC 6298 initial RTO
-pub const MAX_RTO_MS: u64 = 60000
 pub const MAX_SYN_RETRIES: i64 = 5
 pub const MAX_DATA_RETRIES: i64 = 5
 pub const DELAYED_ACK_MS: u64 = 200      # at most; or every second full segment
@@ -358,6 +358,11 @@ impl RecvBuf
 # ---------------------------------------------------------------------------
 # One connection.
 
+# A segment sent once, being timed for the RTO: its ACK reaches `ends_at`.
+struct RttProbe
+    ends_at: u32
+    sent_ms: u64
+
 pub struct Conn
     state: TcpState
     handle: u32
@@ -382,10 +387,11 @@ pub struct Conn
     send: SendBuf
     recv: RecvBuf
 
-    rto_ms: u64
+    rto: RtoEstimator
+    rtt_probe: Option<RttProbe>      # the one segment being timed
+    cc: NewReno                      # reached only through Congestion
     retries: i64
     retx_at: Option<u64>
-    retransmitted: bool              # Karn: the last loss recovery resent data
     persist_at: Option<u64>
     persist_rto: u64
     delayed_ack_at: Option<u64>
@@ -425,10 +431,11 @@ impl Conn
             snd_wl2: 0,
             mss: DEFAULT_PEER_MSS,
             rcv_nxt: 0,
-            rto_ms: INITIAL_RTO_MS,
+            rto: RtoEstimator.new(RFC_MIN_RTO_MS),
+            rtt_probe: None,
+            cc: NewReno.new(DEFAULT_PEER_MSS as u32),
             retries: 0,
             retx_at: None,
-            retransmitted: false,
             persist_at: None,
             persist_rto: PERSIST_BASE_MS,
             delayed_ack_at: None,
@@ -457,6 +464,11 @@ impl Conn
         c.state = TcpState.Listen
         c.passive = true
         c
+
+    # The floor under this connection's RTO, in milliseconds: RFC 6298's
+    # RFC_MIN_RTO_MS by default. Forgets any RTT samples taken so far.
+    pub fn set_min_rto(self: @&Conn, ms: u64)
+        self.rto = RtoEstimator.new(ms)
 
     # Turn Nagle's algorithm off (or on) for this connection.
     pub fn set_nagle(self: @&Conn, on: bool)
@@ -610,9 +622,10 @@ impl Conn
         if fit >= self.mss as u32
             return a                     # the peer already asked for less
         self.mss = fit as u16
+        self.cc.set_mss(fit)
         if self.send.len > 0
             self.resend_oldest(@&a)
-            self.retx_at = Some(now_ms + self.rto_ms)
+            self.retx_at = Some(now_ms + self.rto.rto_ms())
         a
 
     # One decoded app command.
@@ -637,9 +650,10 @@ impl Conn
         self.snd_max = self.snd_nxt
         self.state = TcpState.SynSent
         self.retries = 0
-        self.rto_ms = INITIAL_RTO_MS
-        self.retx_at = Some(now_ms + self.rto_ms)
+        self.rto.restart()
+        self.retx_at = Some(now_ms + self.rto.rto_ms())
         self.send_syn(a)
+        self.rtt_probe = Some(RttProbe { ends_at: self.snd_nxt, sent_ms: now_ms })
 
     fn app_write(self: @&Conn, bytes: [u8], now_ms: u64, a: @&Actions)
         if not self.data_sendable()
@@ -693,7 +707,14 @@ impl Conn
             return
         a.push_reply(reply(TCP_ACK, self.snd_nxt, self.rcv_nxt, self.window()))
 
-    # Send buffered data allowed by the peer's window, the MSS and Nagle.
+    # The bytes we may have in flight: the peer's window or the congestion
+    # window, whichever is smaller.
+    fn send_window(self: @Conn) -> i64
+        let cwnd = self.cc.cwnd()
+        let limit = if cwnd < self.snd_wnd then cwnd else self.snd_wnd
+        limit as i64
+
+    # Send buffered data allowed by the send window, the MSS and Nagle.
     fn flush_send(self: @&Conn, now_ms: u64, a: @&Actions)
         if not self.data_sendable()
             return
@@ -701,17 +722,18 @@ impl Conn
             if self.unsent() > 0
                 self.arm_persist(now_ms)
             return
+        let limit = self.send_window()
         var in_flight = seq_diff(self.snd_nxt, self.snd_una) as i64
         while a.reply_count < MAX_REPLIES
             let buffered = self.send.len - in_flight
             if buffered <= 0
                 break
-            if in_flight >= self.snd_wnd as i64
+            if in_flight >= limit
                 break
             var n = self.mss as i64
             if n > buffered
                 n = buffered
-            let window_left = self.snd_wnd as i64 - in_flight
+            let window_left = limit - in_flight
             if n > window_left
                 n = window_left
             # Nagle: a short segment waits while earlier bytes are unacked.
@@ -731,12 +753,40 @@ impl Conn
         r.off = self.send.at(at)
         r.len = n
         a.push_reply(r)
-        self.snd_nxt = seq_add(self.snd_nxt, n as u32)
+        let end = seq_add(self.snd_nxt, n as u32)
+        self.time_send(self.snd_nxt, end, now_ms)
+        self.snd_nxt = end
         if seq_lt(self.snd_max, self.snd_nxt)
             self.snd_max = self.snd_nxt
         if self.retx_at.is_none()
-            self.retx_at = Some(now_ms + self.rto_ms)
+            self.retx_at = Some(now_ms + self.rto.rto_ms())
         self.touch_keepalive(now_ms)
+
+    # Karn's rule at the sender: time the segment start..end when it is
+    # new and nothing else is being timed; a resend from below SND.MAX
+    # makes any ACK ambiguous, so it cancels the timing instead.
+    fn time_send(self: @&Conn, start: u32, end: u32, now_ms: u64)
+        if seq_lt(start, self.snd_max)
+            self.rtt_probe = None
+        else if self.rtt_probe.is_none()
+            self.rtt_probe = Some(RttProbe { ends_at: end, sent_ms: now_ms })
+
+    # An ACK reaching the timed segment's end is a round-trip sample.
+    fn time_ack(self: @&Conn, ack: u32, now_ms: u64)
+        match self.rtt_probe
+            Some(p) =>
+                if seq_ge(ack, p.ends_at)
+                    self.rtt_probe = None
+                    if now_ms >= p.sent_ms
+                        self.rto.sample(now_ms - p.sent_ms)
+            None => pass
+
+    # The handshake completed: start the data phase's RTO and window.
+    fn handshake_done(self: @&Conn, ack: u32, now_ms: u64)
+        self.time_ack(ack, now_ms)
+        let how = if self.retries > 0 then Handshake.Retransmitted else Handshake.Clean
+        self.rto.handshake_done(how)
+        self.cc.start(self.mss as u32, how)
 
     # Emit the FIN once every queued byte has been handed to the wire.
     fn maybe_send_fin(self: @&Conn, now_ms: u64, a: @&Actions)
@@ -751,6 +801,7 @@ impl Conn
         self.fin_sent = true
         self.fin_seq = fin
         self.snd_nxt = seq_add(fin, 1)
+        self.time_send(fin, self.snd_nxt, now_ms)
         if seq_lt(self.snd_max, self.snd_nxt)
             self.snd_max = self.snd_nxt
         match self.state
@@ -758,7 +809,7 @@ impl Conn
             CloseWait => self.state = TcpState.LastAck
             _ => pass
         if self.retx_at.is_none()
-            self.retx_at = Some(now_ms + self.rto_ms)
+            self.retx_at = Some(now_ms + self.rto.rto_ms())
 
     # -----------------------------------------------------------------------
     # States
@@ -778,9 +829,10 @@ impl Conn
         self.snd_max = self.snd_nxt
         self.state = TcpState.SynReceived
         self.retries = 0
-        self.rto_ms = INITIAL_RTO_MS
+        self.rto.restart()
         self.send_synack(a)
-        self.retx_at = Some(now_ms + self.rto_ms)
+        self.rtt_probe = Some(RttProbe { ends_at: self.snd_nxt, sent_ms: now_ms })
+        self.retx_at = Some(now_ms + self.rto.rto_ms())
 
     fn on_syn_sent(self: @&Conn, seg: @Segment, now_ms: u64, a: @&Actions)
         if seg.has(TCP_ACK)
@@ -796,8 +848,8 @@ impl Conn
             self.learn_peer(seg)
             self.state = TcpState.Established
             self.retx_at = None
+            self.handshake_done(seg.ack, now_ms)
             self.retries = 0
-            self.rto_ms = INITIAL_RTO_MS
             self.touch_keepalive(now_ms)
             self.push_event(EV_CONNECTED, a)
             self.emit_ack(a)
@@ -808,14 +860,16 @@ impl Conn
             self.learn_peer(seg)
             self.state = TcpState.SynReceived
             self.retries = 0
-            self.rto_ms = INITIAL_RTO_MS
+            self.rto.restart()
+            self.rtt_probe = None            # the SYN-ACK resends our SYN
             self.send_synack(a)
-            self.retx_at = Some(now_ms + self.rto_ms)
+            self.retx_at = Some(now_ms + self.rto.rto_ms())
 
     fn on_syn_received(self: @&Conn, seg: @Segment, now_ms: u64, a: @&Actions)
         if not seg.has(TCP_ACK)
             if seg.has(TCP_SYN)
-                self.send_synack(a)      # a duplicate SYN: resend the SYN-ACK
+                self.rtt_probe = None    # a duplicate SYN: resend the SYN-ACK
+                self.send_synack(a)
             return
         if seg.ack != seq_add(self.iss, 1)
             a.push_reply(reply(TCP_RST, seg.ack, 0, 0))
@@ -825,8 +879,8 @@ impl Conn
             self.snd_nxt = self.snd_una
         self.state = TcpState.Established
         self.retx_at = None
+        self.handshake_done(seg.ack, now_ms)
         self.retries = 0
-        self.rto_ms = INITIAL_RTO_MS
         self.touch_keepalive(now_ms)
         self.push_event(EV_CONNECTED, a)
         self.emit_ack(a)
@@ -846,6 +900,10 @@ impl Conn
             self.advance_ack(seg.ack, now_ms, a)
             if self.state == TcpState.Closed
                 return
+        else if self.is_dup_ack(seg)
+            match self.cc.on_dup_ack(@self.send_state())
+                ResendOldest => self.fast_retransmit(a)
+                Nothing => pass
         let window_open = self.update_window(seg)
         var ack_now = false
         if seg.has(TCP_SYN)
@@ -863,6 +921,23 @@ impl Conn
         if ack_now and a.reply_count == 0
             self.emit_ack(a)
 
+    # RFC 5681's duplicate ACK: data is outstanding and this ACK carries
+    # nothing new, no data, no SYN or FIN, and the window we already had.
+    # A zero window is excluded: its probe's answers repeat by design.
+    fn is_dup_ack(self: @Conn, seg: @Segment) -> bool
+        if self.snd_una == self.snd_max or self.snd_wnd == 0
+            return false
+        if seg.payload.len != 0 or seg.has(TCP_SYN) or seg.has(TCP_FIN)
+            return false
+        seg.ack == self.snd_una and seg.window as u32 == self.snd_wnd
+
+    fn send_state(self: @Conn) -> SendState
+        SendState {
+            una: self.snd_una,
+            flight: seq_diff(self.snd_nxt, self.snd_una),
+            snd_max: self.snd_max,
+        }
+
     # An acceptable ACK advances snd_una; free the send ring and the timer.
     fn advance_ack(self: @&Conn, ack: u32, now_ms: u64, a: @&Actions)
         let n = seq_diff(ack, self.snd_una) as i64
@@ -873,17 +948,14 @@ impl Conn
         if self.fin_sent and seq_gt(ack, self.fin_seq)
             self.fin_acked = true
         self.retries = 0
-        # Karn: an ACK that may belong to a retransmission says nothing
-        # about the round trip, so keep the backed-off RTO instead of
-        # collapsing it to the initial value.
-        if self.retransmitted
-            self.retransmitted = false
-        else
-            self.rto_ms = INITIAL_RTO_MS
+        self.time_ack(ack, now_ms)
+        match self.cc.on_ack(@self.send_state(), n as u32)
+            ResendOldest => self.fast_retransmit(a)
+            Nothing => pass
         if self.snd_una == self.snd_max
             self.retx_at = None
         else
-            self.retx_at = Some(now_ms + self.rto_ms)
+            self.retx_at = Some(now_ms + self.rto.rto_ms())
         match self.state
             FinWait1 =>
                 if self.fin_acked
@@ -1010,7 +1082,7 @@ impl Conn
             SynReceived =>
                 if self.passive
                     self.state = TcpState.Listen
-                    self.rto_ms = INITIAL_RTO_MS
+                    self.rto.restart()
                     self.retries = 0
                 else
                     self.state = TcpState.Closed
@@ -1087,55 +1159,71 @@ impl Conn
                 if self.retries > MAX_SYN_RETRIES
                     self.fail(APP_ETIMEDOUT, a)
                 else
-                    self.backoff()
+                    self.rto.backoff()
+                    self.rtt_probe = None
                     self.send_syn(a)
-                    self.retx_at = Some(now_ms + self.rto_ms)
+                    self.retx_at = Some(now_ms + self.rto.rto_ms())
             SynReceived =>
                 self.retries += 1
                 if self.retries > MAX_SYN_RETRIES
                     self.fail(APP_ETIMEDOUT, a)
                 else
-                    self.backoff()
+                    self.rto.backoff()
+                    self.rtt_probe = None
                     self.send_synack(a)
-                    self.retx_at = Some(now_ms + self.rto_ms)
+                    self.retx_at = Some(now_ms + self.rto.rto_ms())
             Established | FinWait1 | FinWait2 | CloseWait | Closing | LastAck =>
                 self.retries += 1
                 if self.retries > MAX_DATA_RETRIES
                     self.fail(APP_ETIMEDOUT, a)
                 else
-                    self.backoff()
+                    self.rto.backoff()
+                    let which = if self.retries == 1 then Timeout.First else Timeout.Repeat
+                    self.cc.on_timeout(@self.send_state(), which)
                     self.resend_oldest(a)
-                    self.retx_at = Some(now_ms + self.rto_ms)
+                    self.retx_at = Some(now_ms + self.rto.rto_ms())
             _ => pass
 
-    # Retransmit the oldest unacknowledged byte: the FIN when it is the only
-    # thing outstanding, else one data segment from snd_una.
-    fn resend_oldest(self: @&Conn, a: @&Actions)
-        if a.reply_count >= MAX_REPLIES
-            return
-        self.retransmitted = true
+    # The segment at SND.UNA: the FIN when it is all that is outstanding,
+    # else up to one MSS of data. None when nothing is outstanding.
+    fn oldest_segment(self: @Conn) -> Option<Reply>
         if self.fin_sent and self.snd_una == self.fin_seq
-            a.push_reply(reply(TCP_FIN | TCP_ACK, self.fin_seq, self.rcv_nxt, self.window()))
-            return
+            return Some(reply(TCP_FIN | TCP_ACK, self.fin_seq, self.rcv_nxt, self.window()))
         if self.send.len <= 0
-            return
-        self.snd_nxt = self.snd_una
+            return None
         var n = self.mss as i64
         if n > self.send.len
             n = self.send.len
         var r = reply(TCP_ACK | TCP_PSH, self.snd_una, self.rcv_nxt, self.window())
         r.off = self.send.at(0)
         r.len = n
-        a.push_reply(r)
-        if seq_lt(self.snd_max, seq_add(self.snd_una, n as u32))
-            self.snd_max = seq_add(self.snd_una, n as u32)
-        self.snd_nxt = seq_add(self.snd_una, n as u32)
+        Some(r)
 
-    fn backoff(self: @&Conn)
-        if self.rto_ms >= MAX_RTO_MS / 2
-            self.rto_ms = MAX_RTO_MS
-        else
-            self.rto_ms = self.rto_ms * 2
+    # A timeout or a smaller path MTU: resend the oldest segment and go
+    # back to sending from just after it.
+    fn resend_oldest(self: @&Conn, a: @&Actions)
+        if a.reply_count >= MAX_REPLIES
+            return
+        self.rtt_probe = None
+        match self.oldest_segment()
+            Some(r) =>
+                a.push_reply(r)
+                if r.len > 0
+                    let end = seq_add(self.snd_una, r.len as u32)
+                    if seq_lt(self.snd_max, end)
+                        self.snd_max = end
+                    self.snd_nxt = end
+            None => pass
+
+    # Fast retransmit: resend the oldest segment and leave SND.NXT where
+    # it is, so the data after the hole keeps flowing.
+    fn fast_retransmit(self: @&Conn, a: @&Actions)
+        if a.reply_count >= MAX_REPLIES
+            return
+        self.rtt_probe = None
+        match self.oldest_segment()
+            Some(r) => a.push_reply(r)
+            None => pass
 
     # Restart keepalive's idle clock after activity in either direction.
     fn touch_keepalive(self: @&Conn, now_ms: u64)

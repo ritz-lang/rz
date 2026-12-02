@@ -30,6 +30,8 @@ imports).
 |---|---|---|
 | `netstack/src/tcp/segment.ritz` | The segment codec: header, options, the IPv4 pseudo-header checksum, sequence arithmetic | #5144 (T1) |
 | `netstack/src/tcp/conn.ritz` | One connection's RFC 9293 state machine, and `on_segment` / `on_timer` / `on_app` | T2 |
+| `netstack/src/tcp/rto.ritz` | The RFC 6298 RTO estimator (section 4) | T7 |
+| `netstack/src/tcp/congestion.ritz` | The `Congestion` trait and NewReno (section 7) | T7 |
 | `netstack/src/tcp/table.ritz` | The connection table: 4-tuple lookup, the RST for no connection, listeners, ephemeral-port assignment | T2 (T3 adds accept) |
 | `net_abi/src/app.ritz` | The stream request and event kinds (section 2) | T3 |
 | `libnet/src/tcp.ritz` | `TcpStream` and `TcpListener` over the app exchange (section 6) | T3 |
@@ -198,6 +200,25 @@ The timers, each rescheduled by the state machine:
 - **Keepalive.** Not in this milestone: an idle connection is left alone
   until the service loop adds the probe.
 
+**The RTO estimator** is `RtoEstimator` (`netstack/src/tcp/rto.ritz`),
+RFC 6298 as written: the first sample sets SRTT = R and RTTVAR = R/2,
+later ones smooth with alpha 1/8 and beta 1/4, and RTO = SRTT + max(G,
+4 * RTTVAR) with G one millisecond, the clock's tick. SRTT and RTTVAR are
+kept in microseconds so the fractions survive a millisecond clock. The
+connection times one segment at a time, the SYN or SYN-ACK first, and
+never one that went out below SND.MAX (Karn), so a backed-off RTO stays
+until a segment sent once is acknowledged. A SYN that had to be resent
+leaves no sample, and the data phase starts at 3 s (RFC 6298 5.7).
+
+**The minimum RTO is 1 s**, RFC 6298 2.4's value, and
+`Conn.set_min_rto` lowers it per connection. Linux uses 200 ms, which
+recovers a lost segment faster on a LAN; the cost is spurious
+retransmits wherever the peer delays its ACK by up to 200 ms (RFC 1122
+allows 500), each one halving the congestion window for nothing. netd
+has no RTT measurements yet to justify the lower floor, and the
+retransmit counters in `/sys/net/tcp` will show whether a LAN workload
+needs it; until then the conservative RFC value stands.
+
 netd converts a wake into `now_ms` and calls `on_timer`; every action it
 returns is sent before the next sleep, so a timer never waits for traffic.
 
@@ -302,10 +323,25 @@ No HTTP, TLS or DNS is defined here. DNS stays an application on UDP, as
 ## 7. Out of scope
 
 IPv6, TCP Fast Open, ECN negotiation and marking (ECE/CWR are carried as
-header bits and otherwise ignored), and BBR are later work. Congestion
-control in this milestone is RFC 5681 (slow start, congestion avoidance,
-fast recovery) with NewReno's fast-retransmit heuristic; SACK is used for
-retransmission hints, not for a SACK loss-recovery algorithm.
+header bits and otherwise ignored), CUBIC and BBR are later work. SACK is
+used for retransmission hints, not for a SACK loss-recovery algorithm.
+
+**Congestion control** is NewReno (`netstack/src/tcp/congestion.ritz`):
+RFC 6928's initial window (ten segments, at most 14600 bytes; one segment
+after a lost SYN), RFC 5681 slow start and congestion avoidance with byte
+counting, fast retransmit on the third duplicate ACK, and RFC 6582 fast
+recovery: duplicates inflate the window, a partial ACK resends the next
+hole and deflates it, and the ACK that covers `recover` exits at
+min(ssthresh, FlightSize + MSS). A timeout drops the window to one
+segment and halves ssthresh the first time. The connection sends no more
+than the smaller of the peer's window and cwnd.
+
+The connection reaches the algorithm only through the `Congestion`
+trait: it reports each new ACK, each duplicate and each timeout, and is
+told when to resend the oldest segment. A second algorithm is a new
+`impl Congestion` and a type parameter on `Conn` in place of its `NewReno`
+field; netd has no allocator, so the choice is static, not a trait
+object.
 
 ## 8. Counters
 

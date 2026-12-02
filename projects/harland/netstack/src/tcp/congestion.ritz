@@ -1,0 +1,200 @@
+# Harland netstack: TCP congestion control (RFC 5681, RFC 6582, RFC 6928;
+# docs/TCP.md section 7)
+#
+# The connection asks a Congestion how many bytes it may have in flight,
+# and tells it what each ACK and each timeout said. Congestion is the seam
+# a later CUBIC or BBR plugs into; NewReno is the algorithm this milestone
+# ships:
+#
+#   - an initial window of 10 segments, at most 14600 bytes (RFC 6928),
+#     or one segment when the handshake lost a SYN;
+#   - slow start below ssthresh, one MSS per ACK at most, and congestion
+#     avoidance above it, one MSS per window of acknowledged bytes
+#     (RFC 5681 3.1, byte counting);
+#   - fast retransmit on the third duplicate ACK, then NewReno fast
+#     recovery: every further duplicate inflates the window by one MSS, a
+#     partial ACK resends the next hole and deflates by what it
+#     acknowledged, and the ACK that covers `recover` ends it (RFC 6582
+#     3.2, the "slow-but-steady" timer: the connection restarts its RTO
+#     on every ACK of new data);
+#   - a timeout collapses the window to one segment and halves ssthresh,
+#     the first time only (RFC 5681 3.1, equation 4).
+#
+# Every window is in bytes and capped at CWND_MAX, so no stream of ACKs
+# can overflow it.
+
+import netstack.tcp.segment { seq_gt, seq_ge }
+import netstack.tcp.rto { Handshake }
+
+pub const INITIAL_WINDOW_SEGS: u32 = 10      # RFC 6928
+pub const INITIAL_WINDOW_MAX: u32 = 14600    # RFC 6928's byte ceiling
+pub const DUPACK_THRESHOLD: i64 = 3          # RFC 5681 3.2
+pub const CWND_MAX: u32 = 0x4000_0000
+
+# What the sender's sequence space looks like when an ACK or a timeout
+# arrives, after the ACK has moved SND.UNA.
+pub struct SendState
+    una: u32                         # SND.UNA
+    flight: u32                      # bytes sent and not yet acknowledged
+    snd_max: u32                     # one past the highest sequence ever sent
+
+# What an ACK asks of the connection.
+pub enum LossAction
+    Nothing
+    ResendOldest                     # resend the segment at SND.UNA now
+
+# Which retransmission timeout this is for the oldest segment.
+pub enum Timeout
+    First
+    Repeat
+
+# A congestion-control algorithm. The connection calls start() once the
+# handshake is done, then one of on_ack / on_dup_ack / on_timeout per event.
+pub trait Congestion
+    # Bytes the sender may have unacknowledged.
+    fn cwnd(self: @Self) -> u32
+    # The handshake is done and `mss` is the segment size.
+    fn start(self: @&Self, mss: u32, how: Handshake)
+    # The path's segment size changed (PMTU discovery).
+    fn set_mss(self: @&Self, mss: u32)
+    # An ACK acknowledged `acked` new bytes.
+    fn on_ack(self: @&Self, s: @SendState, acked: u32) -> LossAction
+    # An ACK that acknowledged nothing new (RFC 5681 section 2).
+    fn on_dup_ack(self: @&Self, s: @SendState) -> LossAction
+    # The retransmission timer fired; the connection resends SND.UNA.
+    fn on_timeout(self: @&Self, s: @SendState, which: Timeout)
+
+# RFC 6928's initial window for a segment size.
+pub fn initial_window(mss: u32) -> u32
+    let ten = INITIAL_WINDOW_SEGS * mss
+    let two = 2 * mss
+    let ceiling = if two > INITIAL_WINDOW_MAX then two else INITIAL_WINDOW_MAX
+    if ten < ceiling then ten else ceiling
+
+# Where NewReno is: growing the window, or recovering from a loss.
+pub enum Phase
+    Open                             # slow start or congestion avoidance
+    FastRecovery
+
+# RFC 5681 congestion control with RFC 6582's NewReno fast recovery.
+pub struct NewReno
+    mss: u32
+    cwnd: u32
+    ssthresh: u32
+    phase: Phase
+    dupacks: i64
+    recover: Option<u32>             # SND.MAX when the last recovery began
+    acked_in_window: u32             # congestion avoidance's byte count
+
+impl NewReno
+    # A sender of `mss`-byte segments, at the initial window, with an
+    # ssthresh as large as any window (RFC 5681 3.1).
+    pub fn new(mss: u32) -> NewReno
+        NewReno {
+            mss: mss,
+            cwnd: initial_window(mss),
+            ssthresh: CWND_MAX,
+            phase: Phase.Open,
+            dupacks: 0,
+            recover: None,
+            acked_in_window: 0,
+        }
+
+    fn grow(self: @&NewReno, by: u32)
+        if self.cwnd >= CWND_MAX - by
+            self.cwnd = CWND_MAX
+        else
+            self.cwnd = self.cwnd + by
+
+    # Half the flight, at least two segments (RFC 5681 equation 4).
+    fn halved(self: @NewReno, flight: u32) -> u32
+        let half = flight / 2
+        let floor = 2 * self.mss
+        if half > floor then half else floor
+
+    # RFC 6582: fast retransmit only when this ACK is past the point the
+    # last recovery or timeout had sent, so one loss event halves once.
+    fn past_recover(self: @NewReno, una: u32) -> bool
+        match self.recover
+            Some(r) => seq_gt(una, r)
+            None => true
+
+impl Congestion for NewReno
+    fn cwnd(self: @NewReno) -> u32
+        self.cwnd
+
+    fn start(self: @&NewReno, mss: u32, how: Handshake)
+        self.mss = mss
+        self.cwnd = match how
+            Clean => initial_window(mss)
+            Retransmitted => mss
+        self.ssthresh = CWND_MAX
+        self.phase = Phase.Open
+        self.dupacks = 0
+        self.recover = None
+        self.acked_in_window = 0
+
+    fn set_mss(self: @&NewReno, mss: u32)
+        self.mss = mss
+
+    fn on_ack(self: @&NewReno, s: @SendState, acked: u32) -> LossAction
+        self.dupacks = 0
+        match self.phase
+            FastRecovery =>
+                let full = match self.recover
+                    Some(r) => seq_ge(s.una, r)
+                    None => true
+                if full
+                    # RFC 6582 3.2 step 3, option 1: no burst on exit.
+                    let floor = if s.flight > self.mss then s.flight else self.mss
+                    let resume = floor + self.mss
+                    self.cwnd = if resume < self.ssthresh then resume else self.ssthresh
+                    self.phase = Phase.Open
+                    self.acked_in_window = 0
+                    return LossAction.Nothing
+                # A partial ACK: deflate by what it acknowledged, give one
+                # MSS back when that was a full segment, resend the hole.
+                if acked >= self.cwnd
+                    self.cwnd = self.mss
+                else
+                    self.cwnd = self.cwnd - acked
+                if acked >= self.mss
+                    self.grow(self.mss)
+                LossAction.ResendOldest
+            Open =>
+                if self.cwnd < self.ssthresh
+                    self.grow(if acked < self.mss then acked else self.mss)
+                else
+                    self.acked_in_window = self.acked_in_window + acked
+                    if self.acked_in_window >= self.cwnd
+                        self.acked_in_window = self.acked_in_window - self.cwnd
+                        self.grow(self.mss)
+                LossAction.Nothing
+
+    fn on_dup_ack(self: @&NewReno, s: @SendState) -> LossAction
+        match self.phase
+            FastRecovery =>
+                self.grow(self.mss)
+                LossAction.Nothing
+            Open =>
+                self.dupacks += 1
+                if self.dupacks != DUPACK_THRESHOLD
+                    return LossAction.Nothing
+                if not self.past_recover(s.una)
+                    return LossAction.Nothing
+                self.ssthresh = self.halved(s.flight)
+                self.cwnd = self.ssthresh
+                self.grow(3 * self.mss)
+                self.recover = Some(s.snd_max)
+                self.phase = Phase.FastRecovery
+                LossAction.ResendOldest
+
+    fn on_timeout(self: @&NewReno, s: @SendState, which: Timeout)
+        match which
+            First => self.ssthresh = self.halved(s.flight)
+            Repeat => pass
+        self.cwnd = self.mss
+        self.phase = Phase.Open
+        self.dupacks = 0
+        self.recover = Some(s.snd_max)
+        self.acked_in_window = 0

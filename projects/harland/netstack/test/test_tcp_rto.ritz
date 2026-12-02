@@ -1,0 +1,235 @@
+# Harland netstack: the RFC 6298 retransmission timeout, alone and inside
+# a connection on a simulated clock. The estimator's SRTT, RTTVAR and RTO
+# after each sample, the floor and the cap, backoff and the fresh sample
+# that ends it, RFC 6298 5.7 after a lost SYN, and Karn's rule in Conn.
+
+import netstack.tcp.segment { TCP_ACK, seq_add }
+import netstack.tcp.rto {
+    RtoEstimator, Handshake,
+    INITIAL_RTO_MS, MAX_RTO_MS, RFC_MIN_RTO_MS, SYN_LOSS_RTO_MS,
+}
+import netstack.tcp.conn { AppCommand, OUR_MSS }
+import test.support.tcp {
+    PEER_WINDOW,
+    new_client, new_server, handshake, wire_seg, recv, force_established,
+}
+
+const LINUX_MIN_RTO_MS: u64 = 200
+
+# One sample and the estimator's state after it.
+struct RttStep
+    rtt_ms: u64
+    srtt_us: u64
+    rttvar_us: u64
+    rto_ms: u64
+
+# RFC 6298 2.2 and 2.3 by hand, with a 200 ms floor so the RTO is the
+# formula's: SRTT + max(G, 4 * RTTVAR), rounded up to the millisecond.
+const RFC6298_TRACE: [5]RttStep = [
+    RttStep { rtt_ms: 100, srtt_us: 100000, rttvar_us: 50000, rto_ms: 300 },
+    RttStep { rtt_ms: 200, srtt_us: 112500, rttvar_us: 62500, rto_ms: 363 },
+    RttStep { rtt_ms: 150, srtt_us: 117187, rttvar_us: 56250, rto_ms: 343 },
+    RttStep { rtt_ms: 150, srtt_us: 121288, rttvar_us: 50390, rto_ms: 323 },
+    RttStep { rtt_ms: 400, srtt_us: 156127, rttvar_us: 107470, rto_ms: 587 }
+]
+
+# The SRTT an estimator has, failing the calling test when it has none.
+[[test_helper]]
+fn srtt_of(e: @RtoEstimator) -> u64
+    match e.srtt_us
+        Some(s) => s
+        None =>
+            assert false, "the estimator has a sample"
+            0
+
+# ---------------------------------------------------------------------------
+# The estimator
+
+[[test]]
+fn test_rto_starts_at_one_second_with_no_sample() -> i32
+    let e = RtoEstimator.new(RFC_MIN_RTO_MS)
+    assert e.rto_ms() == INITIAL_RTO_MS, "RFC 6298 2.1"
+    assert e.srtt_us.is_none(), "no SRTT yet"
+    0
+
+[[test]]
+fn test_rto_follows_the_rfc6298_smoothing() -> i32
+    var e = RtoEstimator.new(LINUX_MIN_RTO_MS)
+    for step in RFC6298_TRACE
+        e.sample(step.rtt_ms)
+        assert srtt_of(@e) == step.srtt_us, "SRTT"
+        assert e.rttvar_us == step.rttvar_us, "RTTVAR"
+        assert e.rto_ms() == step.rto_ms, "RTO"
+    0
+
+[[test]]
+fn test_rto_never_drops_below_the_floor() -> i32
+    var rfc = RtoEstimator.new(RFC_MIN_RTO_MS)
+    rfc.sample(100)
+    assert rfc.rto_ms() == RFC_MIN_RTO_MS, "300 ms rounds up to RFC 6298's 1 s"
+    var linux = RtoEstimator.new(LINUX_MIN_RTO_MS)
+    linux.sample(10)
+    assert linux.rto_ms() == LINUX_MIN_RTO_MS, "30 ms rounds up to Linux's 200 ms"
+    0
+
+[[test]]
+fn test_rto_floor_is_clamped_to_a_usable_range() -> i32
+    var zero = RtoEstimator.new(0)
+    zero.sample(0)
+    assert zero.rto_ms() == 1, "a zero RTT still waits G: one clock tick"
+    let huge = RtoEstimator.new(MAX_RTO_MS * 2)
+    assert huge.rto_ms() == MAX_RTO_MS, "a floor above the cap is the cap"
+    0
+
+[[test]]
+fn test_rto_is_capped_at_sixty_seconds() -> i32
+    var e = RtoEstimator.new(RFC_MIN_RTO_MS)
+    e.sample(100000)
+    assert e.rto_ms() == MAX_RTO_MS, "RFC 6298 2.5"
+    0
+
+[[test]]
+fn test_rto_backoff_doubles_to_the_cap() -> i32
+    var e = RtoEstimator.new(RFC_MIN_RTO_MS)
+    e.backoff()
+    assert e.rto_ms() == 2000, "doubled"
+    e.backoff()
+    assert e.rto_ms() == 4000, "doubled again"
+    for _ in 0..10
+        e.backoff()
+    assert e.rto_ms() == MAX_RTO_MS, "held at the cap"
+    0
+
+[[test]]
+fn test_rto_fresh_sample_ends_the_backoff() -> i32
+    var e = RtoEstimator.new(LINUX_MIN_RTO_MS)
+    e.sample(100)
+    e.backoff()
+    e.backoff()
+    assert e.rto_ms() == 1200, "backed off from 300 ms"
+    e.sample(100)
+    assert e.rto_ms() == 250, "100 ms + 4 * 37.5 ms"
+    0
+
+[[test]]
+fn test_rto_after_a_lost_syn_starts_data_at_three_seconds() -> i32
+    var lost = RtoEstimator.new(RFC_MIN_RTO_MS)
+    lost.backoff()
+    lost.handshake_done(Handshake.Retransmitted)
+    assert lost.rto_ms() == SYN_LOSS_RTO_MS, "RFC 6298 5.7"
+    var clean = RtoEstimator.new(RFC_MIN_RTO_MS)
+    clean.handshake_done(Handshake.Clean)
+    assert clean.rto_ms() == INITIAL_RTO_MS, "a clean handshake keeps the initial RTO"
+    var timed = RtoEstimator.new(LINUX_MIN_RTO_MS)
+    timed.sample(100)
+    timed.handshake_done(Handshake.Retransmitted)
+    assert timed.rto_ms() == 300, "a sample outranks the 3 s rule"
+    0
+
+[[test]]
+fn test_rto_restart_forgets_the_samples() -> i32
+    var e = RtoEstimator.new(LINUX_MIN_RTO_MS)
+    e.sample(100)
+    e.backoff()
+    e.restart()
+    assert e.srtt_us.is_none(), "no SRTT"
+    assert e.rto_ms() == INITIAL_RTO_MS, "the initial RTO"
+    0
+
+# ---------------------------------------------------------------------------
+# Inside a connection
+
+[[test]]
+fn test_conn_times_the_handshake() -> i32
+    var c = new_client()
+    var s = new_server()
+    c.set_min_rto(LINUX_MIN_RTO_MS)
+    let ca = c.on_app(AppCommand.Connect, 1000)
+    let syn = wire_seg(@c, @ca.replies[0])
+    let sa = s.on_segment(@syn, 1040)
+    let synack = wire_seg(@s, @sa.replies[0])
+    c.on_segment(@synack, 1080)
+    assert srtt_of(@c.rto) == 80000, "the SYN's round trip is the first sample"
+    assert c.rto.rto_ms() == 240, "80 ms + 4 * 40 ms"
+    0
+
+[[test]]
+fn test_conn_times_data_and_restarts_the_timer_at_the_new_rto() -> i32
+    var c = new_client()
+    force_established(@&c)
+    c.set_min_rto(LINUX_MIN_RTO_MS)
+    var d: [100]u8 = [0; 100]
+    let v_d: [u8] = @d
+    c.on_app(AppCommand.Write(v_d), 100)
+    recv(@&c, c.rcv_nxt, c.snd_nxt, TCP_ACK, PEER_WINDOW, 150)
+    assert srtt_of(@c.rto) == 50000, "a 50 ms round trip"
+    c.on_app(AppCommand.Write(v_d), 200)
+    let at = match c.retx_at
+        Some(t) => t
+        None => return 1
+    assert at == 200 + c.rto.rto_ms(), "the next segment waits the measured RTO"
+    0
+
+[[test]]
+fn test_conn_karn_ignores_the_ack_of_a_retransmission() -> i32
+    var c = new_client()
+    force_established(@&c)
+    c.set_min_rto(LINUX_MIN_RTO_MS)
+    var d: [100]u8 = [0; 100]
+    let v_d: [u8] = @d
+    c.on_app(AppCommand.Write(v_d), 100)
+    assert c.rtt_probe.is_some(), "the first send is timed"
+    let t = match c.next_deadline()
+        Some(t) => t
+        None => return 1
+    let retx = c.on_timer(t)
+    assert retx.reply_count == 1 and retx.replies[0].len == 100, "the segment is resent"
+    assert c.rtt_probe.is_none(), "a retransmission is never timed"
+    assert c.rto.rto_ms() == INITIAL_RTO_MS * 2, "backed off"
+    recv(@&c, c.rcv_nxt, c.snd_nxt, TCP_ACK, PEER_WINDOW, t + 10)
+    assert c.rto.srtt_us.is_none(), "the ambiguous ACK is not a sample"
+    assert c.rto.rto_ms() == INITIAL_RTO_MS * 2, "the backed-off RTO stays"
+    # A segment sent once is timed, and its ACK ends the backoff.
+    c.on_app(AppCommand.Write(v_d), t + 20)
+    recv(@&c, c.rcv_nxt, c.snd_nxt, TCP_ACK, PEER_WINDOW, t + 70)
+    assert srtt_of(@c.rto) == 50000, "the fresh sample"
+    assert c.rto.rto_ms() == LINUX_MIN_RTO_MS, "50 ms + 100 ms, at the floor"
+    0
+
+[[test]]
+fn test_conn_lost_syn_starts_data_at_three_seconds() -> i32
+    var c = new_client()
+    var s = new_server()
+    c.on_app(AppCommand.Connect, 0)
+    let t = match c.next_deadline()
+        Some(t) => t
+        None => return 1
+    let again = c.on_timer(t)
+    assert again.reply_count == 1, "the SYN is resent"
+    let syn = wire_seg(@c, @again.replies[0])
+    let sa = s.on_segment(@syn, t + 50)
+    let synack = wire_seg(@s, @sa.replies[0])
+    c.on_segment(@synack, t + 100)
+    assert c.rto.srtt_us.is_none(), "Karn: the resent SYN is not timed"
+    assert c.rto.rto_ms() == SYN_LOSS_RTO_MS, "RFC 6298 5.7"
+    0
+
+[[test]]
+fn test_conn_karn_does_not_time_go_back_n_resends() -> i32
+    var c = new_client()
+    force_established(@&c)
+    c.set_nagle(false)
+    var d: [4000]u8 = [0; 4000]
+    let v_d: [u8] = @d
+    let w = c.on_app(AppCommand.Write(v_d), 100)
+    assert w.reply_count == 3, "three segments go"
+    let t = match c.next_deadline()
+        Some(t) => t
+        None => return 1
+    c.on_timer(t)
+    let first_end = seq_add(c.snd_una, OUR_MSS as u32)
+    let a = recv(@&c, c.rcv_nxt, first_end, TCP_ACK, PEER_WINDOW, t + 10)
+    assert a.reply_count == 2, "slow start resends the other two"
+    assert a.replies[0].seq == first_end, "from where the timeout went back to"
+    assert c.rtt_probe.is_none(), "a resend below SND.MAX is never timed"
+    0

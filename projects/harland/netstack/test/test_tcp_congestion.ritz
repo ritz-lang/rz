@@ -1,0 +1,297 @@
+# Harland netstack: congestion control (RFC 5681, RFC 6582, RFC 6928).
+# NewReno replays a golden cwnd trace under scripted loss through the
+# Congestion trait, then a connection on a simulated clock shows the
+# initial window, fast retransmit, a partial ACK, recovery's end and a
+# timeout on the wire.
+
+import netstack.tcp.segment { TCP_ACK, seq_add, seq_diff }
+import netstack.tcp.rto { Handshake }
+import netstack.tcp.congestion {
+    Congestion, NewReno, SendState, LossAction, Timeout, Phase,
+    initial_window, CWND_MAX,
+}
+import netstack.tcp.conn { AppCommand, Actions, Conn, OUR_MSS }
+import test.support.tcp { new_client, new_server, wire_seg, recv, force_established }
+
+const MSS: u32 = 1000
+const WIDE_WINDOW: u16 = 65535
+
+var g_data: [8192]u8
+
+# One scripted event for a congestion controller.
+enum Ev
+    Ack                              # `acked` new bytes
+    Dup
+    TimeoutFirst
+    TimeoutRepeat
+
+# An event, the sender's state with it, and the cwnd and action expected.
+struct Step
+    ev: Ev
+    acked: u32
+    una: u32
+    flight: u32
+    max: u32
+    cwnd: u32
+    resend: bool
+
+# MSS 1000 from a clean handshake, so the initial window is 10000 bytes.
+# Slow start, a loss with three duplicates, recovery with inflation, two
+# partial ACKs, the full ACK, congestion avoidance, two timeouts, slow
+# start again, duplicates that RFC 6582 refuses (they are below
+# `recover`), then a second loss that it accepts.
+const NEWRENO_TRACE: [31]Step = [
+    Step { ev: Ev.Ack, acked: 1000, una: 1000, flight: 9000, max: 10000,
+           cwnd: 11000, resend: false },
+    Step { ev: Ev.Ack, acked: 1000, una: 2000, flight: 10000, max: 12000,
+           cwnd: 12000, resend: false },
+    Step { ev: Ev.Dup, acked: 0, una: 2000, flight: 12000, max: 14000,
+           cwnd: 12000, resend: false },
+    Step { ev: Ev.Dup, acked: 0, una: 2000, flight: 12000, max: 14000,
+           cwnd: 12000, resend: false },
+    Step { ev: Ev.Dup, acked: 0, una: 2000, flight: 12000, max: 14000,
+           cwnd: 9000, resend: true },
+    Step { ev: Ev.Dup, acked: 0, una: 2000, flight: 12000, max: 14000,
+           cwnd: 10000, resend: false },
+    Step { ev: Ev.Dup, acked: 0, una: 2000, flight: 12000, max: 14000,
+           cwnd: 11000, resend: false },
+    Step { ev: Ev.Ack, acked: 3000, una: 5000, flight: 9000, max: 14000,
+           cwnd: 9000, resend: true },
+    Step { ev: Ev.Ack, acked: 500, una: 5500, flight: 8500, max: 14000,
+           cwnd: 8500, resend: true },
+    Step { ev: Ev.Dup, acked: 0, una: 5500, flight: 8500, max: 14000,
+           cwnd: 9500, resend: false },
+    Step { ev: Ev.Ack, acked: 8500, una: 14000, flight: 4000, max: 18000,
+           cwnd: 5000, resend: false },
+    Step { ev: Ev.Ack, acked: 1000, una: 15000, flight: 3000, max: 18000,
+           cwnd: 6000, resend: false },
+    Step { ev: Ev.Ack, acked: 1000, una: 16000, flight: 5000, max: 21000,
+           cwnd: 6000, resend: false },
+    Step { ev: Ev.Ack, acked: 1000, una: 17000, flight: 5000, max: 22000,
+           cwnd: 6000, resend: false },
+    Step { ev: Ev.Ack, acked: 1000, una: 18000, flight: 5000, max: 23000,
+           cwnd: 6000, resend: false },
+    Step { ev: Ev.Ack, acked: 1000, una: 19000, flight: 5000, max: 24000,
+           cwnd: 6000, resend: false },
+    Step { ev: Ev.Ack, acked: 1000, una: 20000, flight: 5000, max: 25000,
+           cwnd: 6000, resend: false },
+    Step { ev: Ev.Ack, acked: 1000, una: 21000, flight: 5000, max: 26000,
+           cwnd: 7000, resend: false },
+    Step { ev: Ev.TimeoutFirst, acked: 0, una: 21000, flight: 7000, max: 28000,
+           cwnd: 1000, resend: false },
+    Step { ev: Ev.TimeoutRepeat, acked: 0, una: 21000, flight: 1000, max: 28000,
+           cwnd: 1000, resend: false },
+    Step { ev: Ev.Ack, acked: 1000, una: 22000, flight: 1000, max: 28000,
+           cwnd: 2000, resend: false },
+    Step { ev: Ev.Ack, acked: 1000, una: 23000, flight: 2000, max: 28000,
+           cwnd: 3000, resend: false },
+    Step { ev: Ev.Ack, acked: 1000, una: 24000, flight: 3000, max: 28000,
+           cwnd: 4000, resend: false },
+    Step { ev: Ev.Dup, acked: 0, una: 24000, flight: 4000, max: 28000,
+           cwnd: 4000, resend: false },
+    Step { ev: Ev.Dup, acked: 0, una: 24000, flight: 4000, max: 28000,
+           cwnd: 4000, resend: false },
+    Step { ev: Ev.Dup, acked: 0, una: 24000, flight: 4000, max: 28000,
+           cwnd: 4000, resend: false },
+    Step { ev: Ev.Ack, acked: 4000, una: 28000, flight: 0, max: 28000,
+           cwnd: 5000, resend: false },
+    Step { ev: Ev.Ack, acked: 1000, una: 29000, flight: 4000, max: 33000,
+           cwnd: 5000, resend: false },
+    Step { ev: Ev.Dup, acked: 0, una: 29000, flight: 4000, max: 33000,
+           cwnd: 5000, resend: false },
+    Step { ev: Ev.Dup, acked: 0, una: 29000, flight: 4000, max: 33000,
+           cwnd: 5000, resend: false },
+    Step { ev: Ev.Dup, acked: 0, una: 29000, flight: 4000, max: 33000,
+           cwnd: 5000, resend: true }
+]
+
+# Feed `steps` to any controller and check its cwnd and action after each.
+[[test_helper]]
+fn replay<C: Congestion>(cc: @&C, steps: [Step])
+    for step in steps
+        let s = SendState { una: step.una, flight: step.flight, snd_max: step.max }
+        var action = LossAction.Nothing
+        match step.ev
+            Ack => action = cc.on_ack(@s, step.acked)
+            Dup => action = cc.on_dup_ack(@s)
+            TimeoutFirst => cc.on_timeout(@s, Timeout.First)
+            TimeoutRepeat => cc.on_timeout(@s, Timeout.Repeat)
+        assert cc.cwnd() == step.cwnd, "cwnd follows the golden trace"
+        let resent = match action
+            ResendOldest => true
+            Nothing => false
+        assert resent == step.resend, "the resend follows the golden trace"
+
+# ---------------------------------------------------------------------------
+# NewReno on its own
+
+[[test]]
+fn test_initial_window_follows_rfc6928() -> i32
+    assert initial_window(1460) == 14600, "ten 1460-byte segments"
+    assert initial_window(536) == 5360, "ten small segments"
+    assert initial_window(4000) == 14600, "the 14600-byte ceiling"
+    assert initial_window(9000) == 18000, "never below two segments"
+    0
+
+[[test]]
+fn test_newreno_replays_the_golden_trace() -> i32
+    var cc = NewReno.new(MSS)
+    cc.start(MSS, Handshake.Clean)
+    replay(@&cc, @NEWRENO_TRACE)
+    assert cc.ssthresh == 2000, "the second loss halves 4000 bytes to the two-segment floor"
+    0
+
+[[test]]
+fn test_newreno_fast_retransmit_halves_the_flight() -> i32
+    var cc = NewReno.new(MSS)
+    cc.start(MSS, Handshake.Clean)
+    let s = SendState { una: 0, flight: 12000, snd_max: 12000 }
+    cc.on_dup_ack(@s)
+    cc.on_dup_ack(@s)
+    cc.on_dup_ack(@s)
+    assert cc.ssthresh == 6000, "FlightSize / 2"
+    assert cc.cwnd() == 9000, "ssthresh + 3 MSS"
+    assert cc.phase == Phase.FastRecovery, "in recovery"
+    match cc.recover
+        Some(r) =>
+            assert r == 12000, "recover is SND.MAX"
+        None =>
+            assert false, "recover is set"
+    0
+
+[[test]]
+fn test_newreno_timeout_halves_only_once() -> i32
+    var cc = NewReno.new(MSS)
+    cc.start(MSS, Handshake.Clean)
+    let s = SendState { una: 0, flight: 10000, snd_max: 10000 }
+    cc.on_timeout(@s, Timeout.First)
+    assert cc.ssthresh == 5000, "the first timeout halves"
+    assert cc.cwnd() == MSS, "the loss window is one segment"
+    let again = SendState { una: 0, flight: 1000, snd_max: 10000 }
+    cc.on_timeout(@again, Timeout.Repeat)
+    assert cc.ssthresh == 5000, "a repeat keeps ssthresh"
+    0
+
+[[test]]
+fn test_newreno_lost_syn_starts_at_one_segment() -> i32
+    var cc = NewReno.new(MSS)
+    cc.start(MSS, Handshake.Retransmitted)
+    assert cc.cwnd() == MSS, "RFC 6928 section 2"
+    0
+
+[[test]]
+fn test_newreno_cwnd_saturates_at_the_cap() -> i32
+    var cc = NewReno.new(MSS)
+    cc.cwnd = CWND_MAX - 10
+    let s = SendState { una: 1000, flight: 0, snd_max: 1000 }
+    cc.on_ack(@s, MSS)
+    assert cc.cwnd() == CWND_MAX, "slow start stops at the cap"
+    cc.phase = Phase.FastRecovery
+    cc.on_dup_ack(@s)
+    assert cc.cwnd() == CWND_MAX, "so does recovery's inflation"
+    0
+
+# ---------------------------------------------------------------------------
+# Inside a connection
+
+# A client with OUR_MSS segments, a wide peer window and Nagle off.
+fn wide_client() -> Conn
+    var c = new_client()
+    force_established(@&c)
+    c.snd_wnd = WIDE_WINDOW as u32
+    c.set_nagle(false)
+    c
+
+# Write `rounds` full buffers; each call flushes what the windows allow.
+fn write_rounds(c: @&Conn, rounds: i64, now: u64)
+    let big: [u8] = @g_data
+    for _ in 0..rounds
+        c.on_app(AppCommand.Write(big), now)
+
+fn in_flight(c: @Conn) -> u32
+    seq_diff(c.snd_nxt, c.snd_una)
+
+# A duplicate ACK from the peer: no data, the same ACK, the same window.
+fn dup_ack(c: @&Conn, now: u64) -> Actions
+    recv(c, c.rcv_nxt, c.snd_una, TCP_ACK, WIDE_WINDOW, now)
+
+[[test]]
+fn test_conn_initial_window_is_ten_segments() -> i32
+    var c = wide_client()
+    write_rounds(@&c, 4, 100)
+    assert in_flight(@c) == 14600, "ten 1460-byte segments, then cwnd stops"
+    0
+
+[[test]]
+fn test_conn_third_dup_ack_fast_retransmits() -> i32
+    var c = wide_client()
+    write_rounds(@&c, 4, 100)
+    let nxt = c.snd_nxt
+    let first = dup_ack(@&c, 110)
+    let second = dup_ack(@&c, 111)
+    assert first.reply_count == 0 and second.reply_count == 0, "two duplicates wait"
+    let third = dup_ack(@&c, 112)
+    assert third.reply_count >= 1, "the third resends"
+    assert third.replies[0].seq == c.snd_una, "the oldest segment"
+    assert third.replies[0].len == OUR_MSS as i64, "one full segment"
+    assert c.snd_nxt == nxt, "fast retransmit does not rewind SND.NXT"
+    assert c.cc.ssthresh == 7300, "half of 14600"
+    assert c.rtt_probe.is_none(), "Karn: nothing in flight is timed now"
+    0
+
+[[test]]
+fn test_conn_partial_ack_resends_the_next_hole_and_full_ack_ends_recovery() -> i32
+    var c = wide_client()
+    write_rounds(@&c, 4, 100)
+    let una = c.snd_una
+    let top = c.snd_max
+    for i in 0..3
+        dup_ack(@&c, 110 + i as u64)
+    let partial_ack = seq_add(una, 2 * OUR_MSS as u32)
+    let p = recv(@&c, c.rcv_nxt, partial_ack, TCP_ACK, WIDE_WINDOW, 120)
+    assert p.reply_count >= 1, "a partial ACK resends"
+    assert p.replies[0].seq == partial_ack, "the next hole"
+    assert c.snd_nxt == top, "a partial ACK does not rewind SND.NXT"
+    assert c.cc.phase == Phase.FastRecovery, "still recovering"
+    recv(@&c, c.rcv_nxt, top, TCP_ACK, WIDE_WINDOW, 130)
+    assert c.cc.phase == Phase.Open, "the ACK that covers recover ends it"
+    assert c.cc.cwnd() <= c.cc.ssthresh, "no larger than ssthresh on exit"
+    0
+
+[[test]]
+fn test_conn_timeout_collapses_the_window() -> i32
+    var c = wide_client()
+    write_rounds(@&c, 4, 100)
+    let t = match c.next_deadline()
+        Some(t) => t
+        None => return 1
+    let retx = c.on_timer(t)
+    assert retx.reply_count == 1, "one segment resent"
+    assert c.cc.cwnd() == OUR_MSS as u32, "the loss window"
+    assert c.cc.ssthresh == 7300, "half the flight"
+    0
+
+[[test]]
+fn test_conn_slow_start_opens_the_window_per_ack() -> i32
+    var c = wide_client()
+    write_rounds(@&c, 4, 100)
+    let start = c.cc.cwnd()
+    recv(@&c, c.rcv_nxt, seq_add(c.snd_una, OUR_MSS as u32), TCP_ACK, WIDE_WINDOW, 150)
+    assert c.cc.cwnd() == start + OUR_MSS as u32, "one MSS per ACK in slow start"
+    0
+
+[[test]]
+fn test_conn_lost_syn_starts_with_one_segment() -> i32
+    var c = new_client()
+    var s = new_server()
+    c.on_app(AppCommand.Connect, 0)
+    let t = match c.next_deadline()
+        Some(t) => t
+        None => return 1
+    let again = c.on_timer(t)
+    let syn = wire_seg(@c, @again.replies[0])
+    let sa = s.on_segment(@syn, t + 50)
+    let synack = wire_seg(@s, @sa.replies[0])
+    c.on_segment(@synack, t + 100)
+    assert c.cc.cwnd() == c.mss as u32, "RFC 6928: one segment after a lost SYN"
+    0
