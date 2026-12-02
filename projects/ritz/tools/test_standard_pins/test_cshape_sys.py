@@ -31,7 +31,10 @@ RITZ_ROOT = Path(__file__).resolve().parent.parent.parent
 # hashmap's seeded constructors call; it fills a raw range or returns -errno.
 # sys_setrlimit (#5221) is the kernel's raw 0-or--errno result; a harness
 # applies it to a forked child before exec, through ritzlib.process.
-PINS = {"out-param": (0, 10), "status-return": (0, 79)}  # #5300: pty/winsize syscall wrappers
+# tty_attach (sys_tty_attach, 99) is one more raw 0-or--errno wrapper: the
+# session's input attachment, which ritzlib.termsession sets on entering raw
+# mode.
+PINS = {"out-param": (0, 10), "status-return": (0, 80)}
 
 
 def test_sys_c_shapes_only_go_down():

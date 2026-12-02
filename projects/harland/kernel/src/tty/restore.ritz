@@ -6,9 +6,14 @@
 # An editor killed in raw mode left the console raw for the shell after it,
 # and a program that named itself the foreground left it on a dead pid.
 #
-# So the kernel keeps, for each of the two settings, the value each writer
+# The input attachment is saved the same way: a session that claims
+# the console with tty_attach gives it back when it dies, so the terminal is
+# left with no owner and device bytes are dropped until the next session.
+#
+# So the kernel keeps, for each of the three settings, the value each writer
 # replaced: a LIFO of (pid, saved value) records, the newest write on top.
-# A write by pid P (tty_restore_set_attrs, tty_restore_set_fg):
+# A write by pid P (tty_restore_set_attrs, tty_restore_set_fg,
+# tty_restore_set_attach):
 #   * P on top already: nothing to save, unless P wrote back the value it
 #     saved (the setter restored itself): its record goes, so its death
 #     restores nothing and no later writer is overwritten;
@@ -111,15 +116,21 @@ impl<T> SaveStack<T>
 
 var g_attr_writers: SaveStack<u32>
 var g_fg_writers: SaveStack<TtyFg>
+# The input attachment is a third setting: a session claims the
+# console with tty_attach, and its death gives the terminal back with no
+# owner, so device bytes are dropped again until the next session attaches.
+var g_attach_writers: SaveStack<bool>
 # The line discipline the attrs were last written through: the console
 # (tty/console.ritz keeps one), remembered so exit can put its flags back
 # without the process layer naming a terminal.
 var g_attrs_ldisc: *Ldisc = 0 as *Ldisc
+var g_attach_ldisc: *Ldisc = 0 as *Ldisc
 
 # Nothing saved (boot; the host test).
 pub fn tty_restore_reset()
     g_attr_writers.clear()
     g_fg_writers.clear()
+    g_attach_writers.clear()
 
 # tty_setattr for the running process: `ld`'s flags.
 pub fn tty_restore_set_attrs(ld: *Ldisc, flags: u32)
@@ -145,6 +156,17 @@ pub fn tty_restore_set_fg(mode: u64, pid: u64) -> Result<(), Errno>
     g_fg_writers.note(me, old, saved.same(now), not old.same(now))
     Ok(())
 
+# tty_attach for the running process: whether `ld` has an input owner.
+pub fn tty_restore_set_attach(ld: *Ldisc, on: bool)
+    g_attach_ldisc = ld
+    let me: u64 = proc_current_pid()
+    let old: bool = ld.is_attached()
+    ld.set_attached(on)
+    if me == 0
+        return
+    let saved: bool = g_attach_writers.top_was().unwrap_or(old)
+    g_attach_writers.note(me, old, saved == on, old != on)
+
 # pid has died: each setting it made last goes back to what it replaced.
 pub fn tty_restore_exit(pid: u64)
     match g_attr_writers.forget(pid)
@@ -155,7 +177,12 @@ pub fn tty_restore_exit(pid: u64)
     match g_fg_writers.forget(pid)
         Some(fg) => tty_fg_put(fg)
         None => pass
+    match g_attach_writers.forget(pid)
+        Some(on) =>
+            if g_attach_ldisc != 0 as *Ldisc
+                g_attach_ldisc.set_attached(on)
+        None => pass
 
-# Records held, for the host test: attrs writers, fg writers.
+# Records held, for the host test: attrs, fg and attach writers.
 pub fn tty_restore_depth() -> i32
-    g_attr_writers.len + g_fg_writers.len
+    g_attr_writers.len + g_fg_writers.len + g_attach_writers.len

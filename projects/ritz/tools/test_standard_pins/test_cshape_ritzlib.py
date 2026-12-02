@@ -35,7 +35,8 @@ RITZ_ROOT = Path(__file__).resolve().parent.parent.parent
 # #5122 adds sys_sendto and sys_recvfrom, the same count-or--errno pair.
 # #5300 adds sys_pty_open (one out-param i32) and the pty/winsize syscall
 # wrappers, which are three raw status returns.
-PINS = {"out-param": (0, 14), "status-return": (0, 96)}
+# tty_attach (sys_tty_attach, 99) is the same raw 0-or--errno from the kernel.
+PINS = {"out-param": (0, 14), "status-return": (0, 97)}
 
 
 def test_ritzlib_c_shapes_only_go_down():
