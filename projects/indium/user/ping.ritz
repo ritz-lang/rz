@@ -2,17 +2,23 @@
 #
 # harland docs/RING2_NET.md "Ring-3 tools": NetAttach, ShmMap and NetAddr
 # (net_attach) once, then one libnet net_ping per probe. `ping [-6] [-c N]
-# [-i secs] [-W secs] <address>` sends one probe an interval until N have
-# gone; with no -c it runs until Ctrl-C, which its terminal (the console,
-# or Prism's pty) delivers to the foreground rzsh named (TTY_FG_CHILDREN) as
-# status 130. With no network service NetAttach answers Errno.NoDev and ping
-# exits 19 before publishing.
+# [-i secs] [-W secs] <address|host>` sends one probe an interval until N
+# have gone; with no -c it runs until Ctrl-C, which its terminal (the
+# console, or Prism's pty) delivers to the foreground rzsh named
+# (TTY_FG_CHILDREN) as status 130. With no network service NetAttach answers
+# Errno.NoDev and ping exits 19 before publishing.
+#
+# A host is resolved before attaching, through the process's resolver
+# capability (resolve_client.ritz), so a confined ping asks its profile's
+# servers; ping_cli's address_in picks the address. A name with no address
+# prints `ping: NAME: Name or service not known`, or the failure's other
+# gai_strerror words, as Linux ping does.
 #
 # A reply prints `N bytes from A: icmp_seq=S time=T ms`, a probe with no
 # reply by its deadline prints `no reply for icmp_seq=S`, and -c N ends with
 # the transmitted/received/loss line and the rtt min/avg/max line. Exit 0 if
-# any reply arrived, 1 if none did, 2 for a bad command line; an attach
-# failure exits its errno.
+# any reply arrived, 1 if none did, 2 for a bad command line or a host with
+# no address; an attach failure exits its errno.
 #
 # Each probe is its own APP_PING, and libnet's request id and netd's fresh
 # ICMP identifier per echo match a reply to its own probe (net_abi,
@@ -35,15 +41,19 @@ import ritzlib.strview { StrView }
 import ritzlib.timer { now_nanos, NANOS_PER_MILLI, NANOS_PER_MICRO }
 import ritzlib.time { sleep_ms }
 import ritzlib.option
+import ritzlib.result { Result }
+import ritzlib.gvec { Vec }
 import ritzlib.net_addr { IpAddr, Ipv4Addr, Ipv6Addr }
 import libnet.client { NetExchange, PingResult, ERRNO_INVAL }
 import libnet.ring { AppBytes, app_req_ring, app_ev_ring }
 import net_abi.app { AppAddr, app_addr_v6 }
+import dns.resolver { ResolveError }
+import resolve_client { resolve }
 import net_attach { wake_service, net_attach, wait_data, usage_error }
 import net_tool { fail, print_ping_reply, print_ping_summary, print_ping_timeout }
 import ping_cli {
     HostTarget, PingCommand, PingOptions, PingTarget, ProbeSchedule,
-    USAGE, EXIT_NONE, EXIT_USAGE, parse_command,
+    USAGE, EXIT_NONE, EXIT_USAGE, parse_command, resolve_failure,
     stats_new, PingStats, exit_code, ReplyMatch, build_echo_request,
     match_packet_reply, echo_data_len,
 }
@@ -246,10 +256,13 @@ fn run_v6(host: Ipv6Addr, schedule: ProbeSchedule, exchange: u64) -> i32
     )
     exit_code(stats.received_count())
 
-# The exit for a name that resolves to no address, as Linux ping reports it.
-fn unknown_host(host: @HostTarget) -> i32
-    eprint("ping: {host.name.as_view()}: Name or service not known\n")
-    EXIT_USAGE
+# The address `host` resolves to through this process's resolver
+# capability. Err(NoData) when it has none of the family ping wants.
+fn resolve_host(host: @HostTarget) -> Result<IpAddr, ResolveError>
+    let addrs: Vec<IpAddr> = resolve(host.name.as_view())?
+    match host.address_in(@addrs)
+        Some(ip) => Ok(ip)
+        None => Err(ResolveError.NoData)
 
 pub fn main(args: Span<StrView>) -> i32
     let opts: PingOptions = match parse_command(args)
@@ -262,7 +275,12 @@ pub fn main(args: Span<StrView>) -> i32
     let peer: IpAddr = match opts.target
         PingTarget.V4(a) => IpAddr.V4(a)
         PingTarget.V6(a) => IpAddr.V6(a)
-        PingTarget.Host(h) => return unknown_host(@h)
+        PingTarget.Host(h) =>
+            match resolve_host(@h)
+                Ok(ip) => ip
+                Err(e) =>
+                    eprint("ping: {h.name.as_view()}: {resolve_failure(e)}\n")
+                    return EXIT_USAGE
 
     var exchange: u64 = 0
     match net_attach()

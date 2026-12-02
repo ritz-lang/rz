@@ -10,8 +10,10 @@
 import ritzlib.span { Span, span_from_ptr }
 import ritzlib.strview { StrView }
 import ritzlib.option
-import ritzlib.net_addr { Ipv4Addr, Ipv6Addr }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { IpAddr, Ipv4Addr, Ipv6Addr }
 import ritzlib.string { string_from }
+import dns.resolver { ResolveError }
 import dns.types { RecordType }
 import netstack.bytes { be16_get, be16_put }
 import netstack.ipv6 { NextHeader, IPV6_HEADER_LEN, ipv6_header_write }
@@ -25,7 +27,7 @@ import ping_cli {
     HostTarget, PingCommand, PingOptions, PingTarget, PingStats, ProbeFault, ReplyMatch,
     ECHO_IDENTIFIER, ECHO_TIMESTAMP_LEN,
     parse_command, stats_new, build_echo_request, match_reply, exit_code,
-    match_packet_reply, echo_data_len,
+    match_packet_reply, echo_data_len, resolve_failure,
     EXIT_REPLIES, EXIT_NONE,
 }
 
@@ -669,4 +671,95 @@ fn test_stats_zero_rtt_reply() -> i32
     assert s.min_rtt_us() == 0
     assert s.max_rtt_us() == 0
     assert s.loss_percent() == 0
+    0
+
+# ============================================================================
+# A resolved host
+# ============================================================================
+
+# A host target for `name` asking for `qtype`.
+fn target(name: StrView, qtype: RecordType) -> HostTarget
+    HostTarget { name: string_from(name), qtype: qtype }
+
+# resolve()'s answer shape: every A, then every AAAA.
+fn mixed_answer() -> Vec<IpAddr>
+    var addrs: Vec<IpAddr> = vec_new<IpAddr>()
+    addrs.push(IpAddr.V4(Ipv4Addr.from_octets([10, 0, 2, 7])))
+    addrs.push(IpAddr.V4(Ipv4Addr.from_octets([10, 0, 2, 8])))
+    addrs.push(IpAddr.V6(Ipv6Addr.from_segments([0xfd00, 0, 0, 0, 0, 0, 0, 7])))
+    addrs
+
+# Without -6 ping takes the first IPv4 address.
+[[test]]
+fn test_host_takes_first_ipv4() -> i32
+    let addrs: Vec<IpAddr> = mixed_answer()
+    match target("corp.test", RecordType.A).address_in(@addrs)
+        Some(ip) => if ip.equals(@IpAddr.V4(Ipv4Addr.from_octets([10, 0, 2, 7]))) then 0 else 1
+        None => 1
+
+# Under -6 ping takes the first IPv6 address, never an IPv4 one.
+[[test]]
+fn test_dash_six_host_takes_first_ipv6() -> i32
+    let addrs: Vec<IpAddr> = mixed_answer()
+    match target("corp.test", RecordType.Aaaa).address_in(@addrs)
+        Some(ip) =>
+            let wanted: IpAddr = IpAddr.V6(Ipv6Addr.from_segments([0xfd00, 0, 0, 0, 0, 0, 0, 7]))
+            if ip.equals(@wanted) then 0 else 1
+        None => 1
+
+# A name with only an AAAA record is still pingable without -6, over IPv6.
+[[test]]
+fn test_host_without_ipv4_falls_back_to_ipv6() -> i32
+    let only: IpAddr = IpAddr.V6(Ipv6Addr.from_segments([0xfd00, 0, 0, 0, 0, 0, 0, 9]))
+    var addrs: Vec<IpAddr> = vec_new<IpAddr>()
+    addrs.push(only)
+    match target("v6only.test", RecordType.A).address_in(@addrs)
+        Some(ip) => if ip.equals(@only) then 0 else 1
+        None => 1
+
+# Under -6 a name with only A records has no address to ping.
+[[test]]
+fn test_dash_six_host_without_ipv6_has_none() -> i32
+    var addrs: Vec<IpAddr> = vec_new<IpAddr>()
+    addrs.push(IpAddr.V4(Ipv4Addr.from_octets([10, 0, 2, 7])))
+    match target("v4only.test", RecordType.Aaaa).address_in(@addrs)
+        Some(_) => 1
+        None => 0
+
+# No answers at all: nothing to ping.
+[[test]]
+fn test_host_with_no_answers_has_none() -> i32
+    let addrs: Vec<IpAddr> = vec_new<IpAddr>()
+    match target("gone.test", RecordType.A).address_in(@addrs)
+        Some(_) => 1
+        None => 0
+
+# A name that does not exist, or has no address, reads as Linux ping's
+# "Name or service not known".
+[[test]]
+fn test_missing_name_is_not_known() -> i32
+    assert resolve_failure(ResolveError.NxDomain).eq("Name or service not known")
+    assert resolve_failure(ResolveError.NoData).eq("Name or service not known")
+    0
+
+# A failure that may pass reads as a temporary one.
+[[test]]
+fn test_transient_failure_is_temporary() -> i32
+    assert resolve_failure(ResolveError.Timeout).eq("Temporary failure in name resolution")
+    assert resolve_failure(ResolveError.ServFail).eq("Temporary failure in name resolution")
+    assert resolve_failure(ResolveError.Unavailable).eq("Temporary failure in name resolution")
+    0
+
+# A refusal or a broken answer will not pass on a retry.
+[[test]]
+fn test_hard_failure_is_non_recoverable() -> i32
+    assert resolve_failure(ResolveError.Refused).eq("Non-recoverable failure in name resolution")
+    assert resolve_failure(ResolveError.Truncated).eq("Non-recoverable failure in name resolution")
+    assert resolve_failure(ResolveError.Malformed).eq("Non-recoverable failure in name resolution")
+    0
+
+# A process confined to no resolver is told so, not that the name is unknown.
+[[test]]
+fn test_no_resolver_says_so() -> i32
+    assert resolve_failure(ResolveError.NoResolver).eq("no resolver capability")
     0
