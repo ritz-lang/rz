@@ -219,6 +219,11 @@ def grid_size(width: int, height: int, cw: int, ch: int) -> tuple[int, int]:
     return max(inner_w // cw, 1), max(inner_h // ch, 1)
 
 
+def luma(rgb: bytes, width: int, x: int, y: int) -> int:
+    r, g, b = pixel(rgb, width, x, y)
+    return (299 * r + 587 * g + 114 * b) // 1000
+
+
 def pixel(rgb: bytes, width: int, x: int, y: int) -> tuple[int, int, int]:
     i = (y * width + x) * 3
     return rgb[i], rgb[i + 1], rgb[i + 2]
@@ -278,6 +283,18 @@ class Art:
         stage = self.stage(width, height, face)
         return (self.art_shown(width, height, rgb, stage, [stage.bar])
                 and self.bar_problem(width, height, rgb, stage, False) is None)
+
+    def bar_partly_filled(self, width: int, height: int, rgb: bytes, face) -> bool:
+        """The splash with its bar part way: the left end filled, the right
+        end still track."""
+        k = self.k
+        stage = self.stage(width, height, face)
+        bx, by, bw, _ = stage.bar
+        left, right = bx, bx + bw - 1
+        under_l = stage.cover.sample(self.splash, left, by)
+        under_r = stage.cover.sample(self.splash, right, by)
+        return (pixel(rgb, width, left, by) == prism_art.mix(under_l, k.accent, k.bar_alpha)
+                and pixel(rgb, width, right, by) == prism_art.mix(under_r, k.track, k.track_alpha))
 
     def login_frame(self, width: int, height: int, rgb: bytes, face) -> bool:
         """The login surface: the art, the full bar, and one field."""
@@ -530,6 +547,7 @@ def watch(args: argparse.Namespace) -> int:
 
     deadline = start + args.timeout
     phase = "splash"
+    progress_saved = False
     lowest_live = 0
     nested_at = 0.0
     prompt_base = 0
@@ -566,6 +584,11 @@ def watch(args: argparse.Namespace) -> int:
                 time.sleep(0.1)
                 continue
             if phase == "login":
+                # The bar filling, kept as a screenshot of the progress.
+                if not progress_saved and art.bar_partly_filled(width, height, rgb, face) \
+                        and art.splash_frame(width, height, rgb, face):
+                    save(shots, "splash-progress", shot, note)
+                    progress_saved = True
                 field = art.field_line(width, height, rgb, face)
                 if field == art.k.placeholder:
                     if not art.login_frame(width, height, rgb, face):
