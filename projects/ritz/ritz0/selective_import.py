@@ -59,11 +59,14 @@ class _Definitions:
         for item in module.items:
             if not isinstance(item, _DECLARATIONS):
                 continue
+            # A private const is renamed for its own file (AGAST #5478); R54
+            # counts it under the name its file wrote.
+            name = getattr(item, 'original_name', item.name)
             # [[target_os]] variants share a name: a `pub` one wins, so the
             # private-fn error needs every variant private.
-            seen = names.get(item.name)
+            seen = names.get(name)
             if seen is None or (not _is_pub(seen[0]) and _is_pub(item)):
-                names[item.name] = (item, path)
+                names[name] = (item, path)
         for item in module.items:
             if not (isinstance(item, rast.Import) and item.is_pub):
                 continue

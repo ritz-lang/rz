@@ -24,6 +24,7 @@ test_local_takes_module_name.py and test_local_reuses_a_name.py hold the three
 compilers to one table.
 """
 
+import re
 from dataclasses import fields, is_dataclass
 from typing import Dict, Iterator, List, Optional
 
@@ -50,18 +51,35 @@ def module_values(module: rast.Module) -> Dict[str, str]:
     return found
 
 
+_PRIVATE_CONST = re.compile(r"__priv_[0-9a-f]{8}_(.+)")
+
+
+def private_const_name(digest: str, name: str) -> str:
+    """The name an imported file's private const `name` takes in this
+    compile: one per file, so it can't reach or clash with another file's."""
+    return f"__priv_{digest}_{name}"
+
+
+def written_name(name: str) -> str:
+    """The name the source wrote, for a message: a private const's per-file
+    name shown as its file spelled it."""
+    found = _PRIVATE_CONST.fullmatch(name)
+    return found.group(1) if found else name
+
+
 def refusal(kind: str, name: str) -> str:
-    return f"a local can't take the name of a {kind}: '{name}' — rename the local"
+    return (f"a local can't take the name of a {kind}: '{written_name(name)}'"
+            f" — rename the local")
 
 
 def call_refusal(name: str) -> str:
-    return f"'{name}' is a local, not a fn: it can't be called"
+    return f"'{written_name(name)}' is a local, not a fn: it can't be called"
 
 
 def reuse_refusal(name: str, earlier: Optional[rast.Span]) -> str:
     at = f" (at {earlier.line}:{earlier.column})" if earlier else ""
-    return (f"a local can't reuse a name bound earlier in its fn: '{name}'{at}"
-            f" — rename the local")
+    return (f"a local can't reuse a name bound earlier in its fn:"
+            f" '{written_name(name)}'{at} — rename the local")
 
 
 class _Judge:

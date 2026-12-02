@@ -339,13 +339,13 @@ struct SymTab
     # `fn_map`     : fnv1a(name)  -> *FnDef         (first-occurrence wins to
     #                preserve linked-list head-first semantics).
     # `struct_map` : fnv1a(name)  -> *StructDef     (first-occurrence wins).
-    # `const_map`  : fnv1a(name)  -> *ConstEntry    (first-occurrence wins).
-    # All five maps replace linear-scan symbol lookups that made ritz1 5.7×
-    # slower than ritz0 cold-builds on valet (67 .ritz files, 11.5k LoC).
+    # The maps replace linear-scan symbol lookups that made ritz1 5.7× slower
+    # than ritz0 cold-builds on valet (67 .ritz files, 11.5k LoC).  Constants
+    # have no map: one name may have several consts (a private const per
+    # file) and find_const_entry picks by the using fn's file.
     global_map: HashMapI64
     fn_map: HashMapI64
     struct_map: HashMapI64
-    const_map: HashMapI64
 
 # AGAST #4697 — what the emitter has reported (EmitterState.diag).
 struct Diag
@@ -2130,24 +2130,34 @@ pub fn find_const(s: *EmitterState, name_sv: StrView) -> i64
 # Look up a ConstEntry by name (returns null if not found).  Distinct from
 # find_const above which only returns the scalar value — this caller-side
 # helper is needed when const-array iter wants the array_size /
-# array_elem_type metadata to drive iteration codegen.  Same null-as-miss
-# single-probe optimization as find_global.
+# array_elem_type metadata to drive iteration codegen.
+#
+# One name may have several consts, one private const per file
+# (LANGUAGE_SPEC §15.2).  A fn's body reads its own file's, then a `pub`
+# one, then the first of the name.
 pub fn find_const_entry(s: *EmitterState, name_sv: StrView) -> *ConstEntry
-    let key: i64 = fnv1a_str(name_sv.as_bytes()) as i64
-    let ce: *ConstEntry = s.sym.const_map.get(key).unwrap_or(0) as *ConstEntry
-    if ce == null
-        return null
-    if ce.name.eq(name_sv)
-        return ce
-    # AGAST #1813: the map is keyed by the 64-bit hash alone, so a hit with
-    # another name is a collision, not a miss.  Scan the list (first
-    # occurrence wins, as in build_symbol_maps).
-    var cur: *ConstEntry = s.sym.module.constants
-    while cur != null
-        if cur.name.eq(name_sv)
-            return cur
-        cur = cur.next
-    return null
+    var first: *ConstEntry = null
+    var public: *ConstEntry = null
+    var own: *ConstEntry = null
+    var file: StrView = strview_empty()
+    let f: *FnDef = emitter_current_fn()
+    if f != null
+        file = fn_source_file(f)
+    var c: *ConstEntry = s.sym.module.constants
+    while c != null
+        if c.name.eq(name_sv)
+            if first == null
+                first = c
+            if c.is_pub and public == null
+                public = c
+            if own == null and file.len > 0 and c.def_file.eq(file)
+                own = c
+        c = c.next
+    if own != null
+        return own
+    if public != null
+        return public
+    first
 
 # AGAST #2155: the folded integer when `ce` is a float const (its
 # `const_type` F32 / F64) whose initializer is a constant integer expression
@@ -2195,7 +2205,6 @@ pub fn init_emitter_maps(s: *EmitterState)
     s.sym.global_map = hashmap_i64_with_cap(256)
     s.sym.fn_map = hashmap_i64_with_cap(8192)
     s.sym.struct_map = hashmap_i64_with_cap(2048)
-    s.sym.const_map = hashmap_i64_with_cap(256)
 
 # ritz-task-193 — populate per-module symbol tables from the AST after
 # monomorphization.  emit_module calls this once; the maps stay valid for
@@ -2225,13 +2234,6 @@ pub fn build_symbol_maps(s: *EmitterState)
         if not s.sym.struct_map.contains(ks)
             s.sym.struct_map.insert(ks, st as i64)
         st = st.next
-
-    var ce: *ConstEntry = s.sym.module.constants
-    while ce != null
-        let kc: i64 = fnv1a_str(Span<u8> { ptr: ce.name.ptr, len: ce.name.len }) as i64
-        if not s.sym.const_map.contains(kc)
-            s.sym.const_map.insert(kc, ce as i64)
-        ce = ce.next
 
 # AGAST #1509: times a multi-dimensional array's TypeKind.Array element reached
 # a 1-D element-type helper (elem_mem_llvm), i.e. an N-D array use ritz1 does
