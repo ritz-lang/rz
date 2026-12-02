@@ -105,6 +105,20 @@ SHARED_COMMANDS = ("build", "test", "run", "list", "clean")
 TIME_RE = re.compile(
     r"\b\d+(?:\.\d+)?\s*(?:ns|us|µs|ms|s|sec|secs|second|seconds)\b")
 
+# The native build's timing (src/clock.ritz), which rz0 does not print: the
+# `[+S.mmms] ` stamp wherever a line or a link note starts, the duration a
+# ✓ line ends with, and the `⏱` summary lines.
+STAMP_RE = re.compile(r"\[\+\d+\.\d{3}s\] ")
+TOOK_RE = re.compile(r"^(\s*✓ .*) \(\d+\.\d{3}s\)$", re.M)
+SUMMARY_TIME_RE = re.compile(r"^⏱ .*\n?", re.M)
+
+
+def strip_timing(text: str) -> str:
+    text = STAMP_RE.sub("", text)
+    text = TOOK_RE.sub(r"\1", text)
+    return SUMMARY_TIME_RE.sub("", text)
+
+
 # The lines a `test` run's verdict is read from: discovery, each file's
 # verdict, the Σ line, the known-failures `PKG` lines and advisories, and the
 # final passed/failed line. Build chatter and timings are deliberately left
@@ -284,7 +298,7 @@ def normalise(text: str, root: Path, repo: Path, impls: list[Path]) -> str:
             {str(i) for i in impls} | {os.path.realpath(i) for i in impls},
             key=len, reverse=True):
         text = text.replace(p, "<IMPL>")
-    return TIME_RE.sub("<TIME>", text)
+    return TIME_RE.sub("<TIME>", strip_timing(text))
 
 
 def run_impl(cmd: list[str], root: Path, timeout: float,

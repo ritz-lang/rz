@@ -56,7 +56,9 @@
 # rz's default); RZ_CLI (default <repo>/rz) and PKGS_ROOT (default
 # <repo>/projects), which tools/test_harland_userland.py points at fakes;
 # RITZ1_MAKE (default `make -C <repo>/projects/ritz ritz1_bootstrap`), the
-# command that brings ritz1_bootstrap up to date.
+# command that brings ritz1_bootstrap up to date; RZ_TIMING_ORIGIN and
+# RZ_TIMING, the build timeline tools/phase.py stamps the `===` lines on and
+# exports to each `rz build` (RZ_TIMING=0: no stamps, no summary).
 #
 # Exit: 0 staged; 1 a build failed (ritz1_bootstrap's included), a package built no
 # ELF, a named bin is missing, a manifest names the wrong compiler, or a bad
@@ -137,10 +139,16 @@ for e in "${ENTRIES[@]}"; do
     PKG+=("$pkg") PIN+=("$pin") BINS+=("$bins") TESTS+=("$tests")
 done
 
+PHASE=(python3 "$SCRIPT_DIR/phase.py")
 if [ "$build" -eq 1 ]; then
+    RZ_TIMING_ORIGIN="$("${PHASE[@]}" origin)"
+    export RZ_TIMING_ORIGIN
+    # Each package's build time, and every rz line, for the closing summary.
+    timing_dir="$(mktemp -d)" || { echo "FAIL: no scratch directory for build times"; exit 1; }
+    trap 'rm -rf "$timing_dir"' EXIT
     case " ${PIN[*]} ${COMPILER:-} " in
         *" ritz1_bootstrap "*)
-            echo "=== Bringing ritz1_bootstrap up to date ==="
+            "${PHASE[@]}" say "=== Bringing ritz1_bootstrap up to date ==="
             ${RITZ1_MAKE:-make -C "$PROJECTS_DIR/ritz" ritz1_bootstrap} || { echo "FAIL: ritz1_bootstrap did not build"; exit 1; } ;;
     esac
 fi
@@ -196,9 +204,11 @@ for i in "${!PKG[@]}"; do
 
     debug_dir="$PKGS_ROOT/$pkg/build/debug"
     if [ "$build" -eq 1 ]; then
-        echo "=== Building $pkg${compiler:+ with $compiler} ==="
-        "$RZ_CLI" build "$pkg" ${compiler:+--compiler "$compiler"}
-        brc=$?
+        "${PHASE[@]}" say "=== Building $pkg${compiler:+ with $compiler} ==="
+        began="$("${PHASE[@]}" now)"
+        "$RZ_CLI" build "$pkg" ${compiler:+--compiler "$compiler"} | tee -a "$timing_dir/build.log"
+        brc=${PIPESTATUS[0]}
+        "${PHASE[@]}" took "$pkg" "$began" >> "$timing_dir/packages"
         [ "$brc" -eq "$EXIT_SETUP" ] && { echo "SETUP ERROR: build of $pkg: a toolchain binary is missing" >&2; exit "$EXIT_SETUP"; }
         [ "$brc" -eq 0 ] || { echo "FAIL: build of $pkg failed"; exit 1; }
     fi
@@ -243,4 +253,5 @@ for i in "${!PKG[@]}"; do
         [ "$nrc" -eq 1 ] && rc=1
     fi
 done
+[ "$build" -eq 1 ] && "${PHASE[@]}" summary initramfs "$timing_dir/packages" "$timing_dir/build.log"
 exit "$rc"

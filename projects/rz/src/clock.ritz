@@ -1,0 +1,188 @@
+# clock.ritz - the build's one timeline: the `[+S.mmms] ` stamp on each line,
+# each target's duration and the slowest-targets summary.
+#
+# The origin is RZ_TIMING_ORIGIN, a CLOCK_MONOTONIC reading in nanoseconds,
+# when a parent (make, the stager) exported it, and this process's first
+# reading otherwise. CLOCK_MONOTONIC is one clock for the whole machine, so
+# make, the stager and every `rz build` stamp against the same zero; a
+# forked worker inherits the origin with the rest of its memory.
+#
+# Timing is on by default; RZ_TIMING=0 turns off the stamps, the durations
+# and the summary, leaving the lines exactly as they were.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
+import ritzlib.io { prints }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { Duration, duration_ns }
+
+const NANOS_PER_MILLI: i64 = 1000000
+const MILLIS_PER_SEC: i64 = 1000
+# How many targets the closing summary names.
+pub const SLOWEST_SHOWN: i64 = 10
+
+var g_clock_read: bool = false
+var g_timing_on: bool = true
+var g_origin_nanos: i64 = 0
+
+# Whether RZ_TIMING's value asks for timing: anything but `0` does.
+pub fn timing_wanted(value: Option<StrView>) -> bool
+    match value
+        Some(text) => not text.eq("0")
+        None => true
+
+# The origin RZ_TIMING_ORIGIN names, or None when it is not a reading of
+# this clock: not a number, negative, or later than `now`.
+pub fn parse_origin(text: StrView, now: Instant) -> Option<Instant>
+    match text.parse_i64()
+        Some(nanos) =>
+            if nanos < 0 or nanos > now.nanos
+                return None
+            Some(Instant { nanos: nanos })
+        None => None
+
+# Read the switch and the origin, once. `main` calls it first, so forked
+# workers inherit the parent's origin; any later call does nothing.
+pub fn start_clock()
+    if g_clock_read
+        return
+    g_clock_read = true
+    g_timing_on = timing_wanted(env_get("RZ_TIMING"))
+    let now: Instant = Instant.now()
+    g_origin_nanos = now.nanos
+    match env_get("RZ_TIMING_ORIGIN")
+        Some(text) =>
+            match parse_origin(text, now)
+                Some(origin) => g_origin_nanos = origin.nanos
+                None => pass
+        None => pass
+
+# True unless RZ_TIMING=0.
+pub fn timing_on() -> bool
+    start_clock()
+    g_timing_on
+
+# The time since the build's origin.
+pub fn since_origin() -> Duration
+    start_clock()
+    duration_ns(Instant.now().nanos - g_origin_nanos)
+
+# `d` as seconds to the millisecond: `1.204`, `0.007`, `75.000`.
+pub fn push_seconds(out: @&String, d: Duration)
+    let millis: i64 = d.as_nanos() / NANOS_PER_MILLI
+    let whole: i64 = millis / MILLIS_PER_SEC
+    let frac: i64 = millis % MILLIS_PER_SEC
+    format_into(out, "{whole}.")
+    if frac < 100
+        out.push('0')
+    if frac < 10
+        out.push('0')
+    format_into(out, "{frac}")
+
+# The stamp for a line printed `d` after the origin: `[+1.204s] `.
+pub fn stamp_at(d: Duration) -> String
+    var out: String = string_from("[+")
+    push_seconds(@&out, d)
+    out.push_str("s] ")
+    out
+
+# The stamp for a line printed now, or "" with timing off.
+pub fn stamp() -> String
+    if not timing_on()
+        return string_new()
+    stamp_at(since_origin())
+
+# ` (1.102s)`, the duration a completion line ends with, or "" with timing
+# off.
+pub fn took(d: Duration) -> String
+    if not timing_on()
+        return string_new()
+    var out: String = string_from(" (")
+    push_seconds(@&out, d)
+    out.push_str("s)")
+    out
+
+# One target's build time, for the closing summary.
+pub struct TargetTime
+    name: String
+    took: Duration
+    reused: bool          # its output came from the cache, not a compile
+
+# Every target one `rz build` finished, in the order they finished.
+pub struct TargetTimes
+    targets: Vec<TargetTime>
+
+impl TargetTimes
+    pub fn new() -> TargetTimes
+        TargetTimes { targets: vec_new<TargetTime>() }
+
+    pub fn record(self: @&TargetTimes, name: StrView, d: Duration, reused: bool)
+        self.targets.push(TargetTime { name: string_from(name), took: d, reused: reused })
+
+    # The sum of every target's duration.
+    pub fn total(self: @TargetTimes) -> Duration
+        var nanos: i64 = 0
+        for i in 0..self.targets.len
+            nanos += self.targets[i].took.as_nanos()
+        duration_ns(nanos)
+
+    pub fn reused(self: @TargetTimes) -> i64
+        var n: i64 = 0
+        for i in 0..self.targets.len
+            if self.targets[i].reused
+                n += 1
+        n
+
+    # The indexes of the `limit` slowest targets, slowest first; ties keep
+    # the order they finished in.
+    pub fn slowest(self: @TargetTimes, limit: i64) -> Vec<i64>
+        var order: Vec<i64> = vec_new<i64>()
+        for i in 0..self.targets.len
+            var at: i64 = order.len
+            while at > 0 and self.slower(i, order[at - 1])
+                at -= 1
+            # A failed insert (out of memory) only shortens the summary.
+            if at < limit and order.insert(at, i)
+                order.truncate(limit)
+        order
+
+    fn slower(self: @TargetTimes, a: i64, b: i64) -> bool
+        self.targets[a].took.as_nanos() > self.targets[b].took.as_nanos()
+
+    # The summary lines, unstamped and without their newlines:
+    #   ⏱ rzsh: 3 targets, 0 reused, 3 rebuilt in 4.120s
+    #   ⏱ slowest: rzsh 1.102s, ls 0.140s, cat 0.110s
+    # The second is absent when nothing was built.
+    pub fn summary(self: @TargetTimes, package: StrView) -> Vec<String>
+        let n: i64 = self.targets.len
+        let reused: i64 = self.reused()
+        let plural: StrView = if n == 1 then "target" else "targets"
+        var lines: Vec<String> = vec_new<String>()
+        var counts: String = string_new()
+        let rebuilt: i64 = n - reused
+        format_into(@&counts, "⏱ {package}: {n} {plural}, {reused} reused, {rebuilt} rebuilt in ")
+        push_seconds(@&counts, self.total())
+        counts.push('s')
+        lines.push(counts)
+        if n == 0
+            return lines
+        var slow: String = string_from("⏱ slowest: ")
+        let order: Vec<i64> = self.slowest(SLOWEST_SHOWN)
+        for k in 0..order.len
+            if k > 0
+                slow.push_str(", ")
+            let t: @TargetTime = @self.targets[order[k]]
+            format_into(@&slow, "{t.name.as_view()} ")
+            push_seconds(@&slow, t.took)
+            slow.push('s')
+        lines.push(slow)
+        lines
+
+# Print `text` after the stamp for now; `text` brings its own newline, if any.
+pub fn print_stamped(text: StrView)
+    let st: String = stamp()
+    prints(st.as_view())
+    prints(text)

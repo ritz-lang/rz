@@ -1,0 +1,157 @@
+# Tests for src/clock.ritz: the stamp's shape, the switch, the origin a
+# parent exports, and the slowest-targets summary.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec }
+import ritzlib.instant { Instant }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, capture }
+import ritzlib.time { Duration, duration_ms, duration_ns }
+import src.build_ctx { Tally }
+import src.clock {
+    TargetTimes, parse_origin, print_stamped, push_seconds, since_origin, stamp_at,
+    start_clock, timing_on, timing_wanted
+}
+
+[[test]]
+fn test_stamp_has_three_decimals() -> i32
+    assert stamp_at(duration_ms(0)).eq("[+0.000s] "), "the origin"
+    assert stamp_at(duration_ms(7)).eq("[+0.007s] "), "pads to three places"
+    assert stamp_at(duration_ms(1204)).eq("[+1.204s] "), "seconds and millis"
+    assert stamp_at(duration_ms(75000)).eq("[+75.000s] "), "whole seconds"
+    assert stamp_at(duration_ns(1999999)).eq("[+0.001s] "), "truncates below a milli"
+    0
+
+[[test]]
+fn test_seconds_pad_tens() -> i32
+    var out: String = string_new()
+    push_seconds(@&out, duration_ms(2050))
+    assert out.eq("2.050"), "a leading zero in the tenths"
+    0
+
+[[test]]
+fn test_timing_is_on_unless_zero() -> i32
+    assert timing_wanted(None), "unset is on"
+    assert timing_wanted(Some("1")), "1 is on"
+    assert timing_wanted(Some("")), "empty is on"
+    assert not timing_wanted(Some("0")), "0 is off"
+    0
+
+[[test]]
+fn test_origin_must_be_an_earlier_reading() -> i32
+    let now: Instant = Instant { nanos: 5000 }
+    match parse_origin("1200", now)
+        Some(origin) =>
+            assert origin.nanos == 1200, "the exported reading"
+        None =>
+            assert false, "a past reading is an origin"
+    match parse_origin("9000", now)
+        Some(_) =>
+            assert false, "a future reading is not"
+        None => pass
+    match parse_origin("-3", now)
+        Some(_) =>
+            assert false, "a negative reading is not"
+        None => pass
+    match parse_origin("soon", now)
+        Some(_) =>
+            assert false, "text is not"
+        None => pass
+    0
+
+[[test]]
+fn test_slowest_orders_and_limits() -> i32
+    var times: TargetTimes = TargetTimes.new()
+    times.record("a", duration_ms(10), false)
+    times.record("b", duration_ms(300), false)
+    times.record("cat", duration_ms(20), true)
+    times.record("d", duration_ms(300), false)
+    let top: Vec<i64> = times.slowest(3)
+    assert top.len == 3, "the limit"
+    assert top[0] == 1, "b first: ties keep finishing order"
+    assert top[1] == 3, "then d"
+    assert top[2] == 2, "then cat"
+    assert times.total().as_millis() == 630, "the sum"
+    assert times.reused() == 1, "one reused"
+    0
+
+[[test]]
+fn test_summary_lines() -> i32
+    var times: TargetTimes = TargetTimes.new()
+    times.record("rzsh", duration_ms(1102), false)
+    times.record("ls", duration_ms(140), false)
+    let lines: Vec<String> = times.summary("indium")
+    assert lines.len == 2, "count line and slowest line"
+    assert lines[0].eq("⏱ indium: 2 targets, 0 reused, 2 rebuilt in 1.242s"), "the counts"
+    assert lines[1].eq("⏱ slowest: rzsh 1.102s, ls 0.140s"), "slowest first"
+    0
+
+[[test]]
+fn test_summary_of_nothing_built() -> i32
+    let times: TargetTimes = TargetTimes.new()
+    let lines: Vec<String> = times.summary("p")
+    assert lines.len == 1, "no slowest line"
+    assert lines[0].eq("⏱ p: 0 targets, 0 reused, 0 rebuilt in 0.000s"), "the counts"
+    0
+
+[[test]]
+fn test_timeline_never_runs_backwards() -> i32
+    start_clock()
+    let first: Duration = since_origin()
+    let second: Duration = since_origin()
+    assert first.as_nanos() >= 0, "after the origin"
+    assert second.as_nanos() >= first.as_nanos(), "monotonic"
+    assert timing_on() == timing_wanted(env_get("RZ_TIMING")), "the switch is RZ_TIMING"
+    0
+
+# What `body` printed on stdout. Fails the calling test if it could not run.
+[[test_helper]]
+fn printed(body: fn() -> i32) -> String
+    let run: Result<Captured, Errno> = capture(body)
+    match run
+        Ok(c) =>
+            assert c.status.success(), "the body ran"
+            let out: Span<u8> = c.output()
+            string_from(out.as_strview())
+        Err(_) =>
+            assert false, "the body could not be captured"
+            string_new()
+
+# True when `line` is `[+S.mmms] ` and then `rest`, or just `rest` with
+# timing off.
+fn stamped_as(line: StrView, rest: StrView) -> bool
+    if not timing_on()
+        return line.eq(rest)
+    let close: i64 = line.find("s] ")
+    line.starts_with("[+") and close > 2 and line.skip(close + 3).eq(rest)
+
+fn emit_stamped() -> i32
+    print_stamped("  🔨 x <- src/main.ritz\n")
+    0
+
+[[test]]
+fn test_print_stamped_puts_the_stamp_first() -> i32
+    let out: String = printed(emit_stamped)
+    assert stamped_as(out.as_view(), "  🔨 x <- src/main.ritz\n"), "stamp, then the line"
+    0
+
+fn emit_tally() -> i32
+    var tally: Tally = Tally.new()
+    tally.times.record("rzsh", duration_ms(1102), false)
+    tally.print_times("indium")
+    0
+
+[[test]]
+fn test_print_times_stamps_each_summary_line() -> i32
+    let out: String = printed(emit_tally)
+    if not timing_on()
+        assert out.as_view().len == 0, "no summary with timing off"
+        return 0
+    assert out.contains("] ⏱ indium: 1 target, 0 reused, 1 rebuilt in 1.102s\n"), "the counts"
+    assert out.contains("] ⏱ slowest: rzsh 1.102s\n"), "the slowest"
+    0
