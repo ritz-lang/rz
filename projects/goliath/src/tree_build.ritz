@@ -1,0 +1,301 @@
+# tree_build: a directory tree collected in memory, then stored bottom-up.
+#
+# Writing files one at a time rewrites every directory on each file's path,
+# so N files copy and hash O(N x directory size) bytes. A TreeBuild collects
+# the entries first and, on commit, stores each directory blob once,
+# children before parents, then makes the result the namespace's live tree.
+# The kernel's initramfs loader builds the boot tree this way.
+#
+# A build starts from the namespace's tree as it is. A directory of that tree
+# is copied into the build only when the build adds something below it; every
+# other entry is kept as the blob it already is.
+
+import ritzlib.strview { StrView, strview_empty }
+import ritzlib.span { Span, span_empty, span_from_ptr }
+import ritzlib.memory { Allocator }
+import ritzlib.result
+import ritzlib.option
+import goliath.alloc { allocator_alloc, allocator_free }
+import goliath.blob_id { BlobId, blob_id_zero, blob_id_is_zero }
+import goliath.blob_store {
+    MemoryBlobStore, memory_store_allocator, memory_store_put_borrowed, memory_store_retain,
+    memory_store_get_span
+}
+import goliath.namespace {
+    Namespace, namespace_root, namespace_store, namespace_dir_entry, namespace_put_dir,
+    namespace_replace_root, namespace_unhold, namespace_stat, namespace_read
+}
+import goliath.dir_entry {
+    NsEntry, dir_entry_file, dir_entry_dir, dir_entry_is_dir, dir_entry_name_eq
+}
+import goliath.path { path_validate, PathIter, path_iter_new, path_iter_next }
+import goliath.error { ErrorCode }
+
+const ROOT: i32 = 0
+const NONE: i32 = -1
+const INITIAL_NODES: i32 = 64
+
+# Where a node's content comes from.
+enum Source
+    Built   # added by this build: a directory of child nodes, or a file of borrowed bytes
+    Kept    # an entry of the tree the build started from: its blob is reused as it is
+
+struct BuildNode
+    entry: NsEntry      # name, kind and metadata; the blob, for a Kept node
+    bytes: Span<u8>     # a Built file's bytes, borrowed from the caller
+    source: Source
+    first_child: i32    # a Built directory's children, in entry order, linked by `next`
+    last_child: i32
+    next: i32
+
+# The directory that takes a path's last component, and that component.
+struct Leaf
+    dir: i32
+    name: StrView       # a view into the caller's path
+
+# A tree being built for one namespace. Commit it, or drop it to change nothing.
+pub struct TreeBuild
+    ns: *Namespace      # the namespace it was started from: must outlive the build
+    alloc: Allocator    # the store's, for the node array
+    nodes: *BuildNode   # nodes[ROOT] is the root
+    len: i32
+    cap: i32
+    failed: bool        # out of memory reading the starting tree: commit refuses
+
+# A build over `ns`'s tree as it is now. `ns` must outlive it.
+pub fn tree_build_new(ns: @&Namespace) -> TreeBuild
+    let store: *MemoryBlobStore = namespace_store(ns)
+    var build: TreeBuild = TreeBuild {
+        ns: ns, alloc: *memory_store_allocator(store), nodes: null, len: 0, cap: 0, failed: false
+    }
+    var root: BlobId = namespace_root(ns)
+    let entry: NsEntry = dir_entry_dir("", @root)
+    match build.add_child(NONE, @entry, span_empty<u8>(), Source.Kept)
+        Ok(_) => build.failed = build.open_dir(ROOT).is_err()
+        Err(_) => build.failed = true
+    build
+
+impl TreeBuild
+    # Add directory `path`, and any parent it lacks. Ok if it is there
+    # already; Err(AlreadyExists) if a file is, Err(NotADirectory) if a
+    # parent is a file, Err(InvalidPath) for a relative path or the root.
+    pub fn add_dir(self: @&TreeBuild, path: StrView) -> Result<(), ErrorCode>
+        let leaf: Leaf = self.parent_of(path)?
+        match self.find_child(leaf.dir, leaf.name)
+            Some(c) =>
+                if dir_entry_is_dir(@(self.nodes + c).entry)
+                    return Ok(())
+                Err(ErrorCode.AlreadyExists)
+            None =>
+                var none: BlobId = blob_id_zero()
+                let entry: NsEntry = dir_entry_dir(leaf.name, @none)
+                self.add_child(leaf.dir, @entry, span_empty<u8>(), Source.Built)?
+                Ok(())
+
+    # Add file `path` holding `bytes`, and any parent it lacks. The bytes are
+    # borrowed: they must outlive the namespace's tree, as
+    # namespace_write_borrowed's do. A file already there is replaced and
+    # keeps its mode; Err(NotAFile) for a directory, Err(NotADirectory) if a
+    # parent is a file, Err(InvalidPath) for a relative path or the root.
+    pub fn add_file(self: @&TreeBuild, path: StrView, bytes: Span<u8>) -> Result<(), ErrorCode>
+        let leaf: Leaf = self.parent_of(path)?
+        var none: BlobId = blob_id_zero()
+        var entry: NsEntry = dir_entry_file(leaf.name, @none, bytes.len as u64)
+        match self.find_child(leaf.dir, leaf.name)
+            Some(c) =>
+                let node: *BuildNode = self.nodes + c
+                if dir_entry_is_dir(@node.entry)
+                    return Err(ErrorCode.NotAFile)
+                entry.metadata.mode = node.entry.metadata.mode
+                node.entry = entry
+                node.bytes = bytes
+                node.source = Source.Built
+                Ok(())
+            None =>
+                self.add_child(leaf.dir, @entry, bytes, Source.Built)?
+                Ok(())
+
+    # The bytes of file `path` as the build has it: an added file's, or a
+    # kept one's as stored. None for a directory or a path not there.
+    pub fn file_bytes(self: @TreeBuild, path: StrView) -> Option<Span<u8>>
+        if not path_validate(path)
+            return None
+        var iter: PathIter = path_iter_new(path)
+        var name: StrView = strview_empty()
+        var at: i32 = ROOT
+        while path_iter_next(@iter, @name)
+            match (self.nodes + at).source
+                # Below a kept directory the build and the live tree agree.
+                Kept => return self.kept_file(path)
+                Built => pass
+            at = match self.find_child(at, name)
+                Some(c) => c
+                None => return None
+        let found: *BuildNode = self.nodes + at
+        if dir_entry_is_dir(@found.entry)
+            return None
+        match found.source
+            Built => Some(found.bytes)
+            Kept => Some(memory_store_get_span(namespace_store(self.ns), @found.entry.blob_id))
+
+    # Store the tree, each directory once and children first, and make it the
+    # namespace's live tree. Err(OutOfSpace) leaves the namespace as it was.
+    pub fn commit(self: @&TreeBuild) -> Result<(), ErrorCode>
+        if self.failed
+            return Err(ErrorCode.OutOfSpace)
+        let root: BlobId = self.store_node(ROOT)
+        if blob_id_is_zero(@root)
+            return Err(ErrorCode.OutOfSpace)
+        namespace_replace_root(self.ns, root)
+        Ok(())
+
+    # The directory node that takes `path`'s last component, made and opened
+    # on the way, and that component.
+    fn parent_of(self: @&TreeBuild, path: StrView) -> Result<Leaf, ErrorCode>
+        if self.failed
+            return Err(ErrorCode.OutOfSpace)
+        if not path_validate(path)
+            return Err(ErrorCode.InvalidPath)
+        var iter: PathIter = path_iter_new(path)
+        var name: StrView = strview_empty()
+        if not path_iter_next(@iter, @name)
+            return Err(ErrorCode.InvalidPath)
+        var dir: i32 = ROOT
+        var next: StrView = strview_empty()
+        while path_iter_next(@iter, @next)
+            dir = self.subdir(dir, name)?
+            name = next
+        Ok(Leaf { dir: dir, name: name })
+
+    # Child directory `name` of `dir`, made if missing, opened to take entries.
+    fn subdir(self: @&TreeBuild, dir: i32, name: StrView) -> Result<i32, ErrorCode>
+        let child: i32 = match self.find_child(dir, name)
+            Some(c) => c
+            None =>
+                var none: BlobId = blob_id_zero()
+                let entry: NsEntry = dir_entry_dir(name, @none)
+                self.add_child(dir, @entry, span_empty<u8>(), Source.Built)?
+        self.open_dir(child)?
+        Ok(child)
+
+    # Make directory node `dir` take entries: a kept directory's own entries
+    # become its children first. Err(NotADirectory) for a file.
+    fn open_dir(self: @&TreeBuild, dir: i32) -> Result<(), ErrorCode>
+        let node: *BuildNode = self.nodes + dir
+        if not dir_entry_is_dir(@node.entry)
+            return Err(ErrorCode.NotADirectory)
+        match node.source
+            Built => return Ok(())
+            Kept => pass
+        node.source = Source.Built
+        var blob: BlobId = node.entry.blob_id
+        var i: i32 = 0
+        loop
+            let kept: NsEntry = match namespace_dir_entry(self.ns, @blob, i)
+                Some(e) => e
+                None => break
+            self.add_child(dir, @kept, span_empty<u8>(), Source.Kept)?
+            i = i + 1
+        Ok(())
+
+    # The child of directory node `dir` called `name`
+    fn find_child(self: @TreeBuild, dir: i32, name: StrView) -> Option<i32>
+        var child: i32 = (self.nodes + dir).first_child
+        while child != NONE
+            if dir_entry_name_eq(@(self.nodes + child).entry, name)
+                return Some(child)
+            child = (self.nodes + child).next
+        None
+
+    # A new node for `entry`, the last child of `parent` (NONE for the root).
+    # It may move the node array: hold indexes across it, not pointers.
+    fn add_child(self: @&TreeBuild, parent: i32, entry: @NsEntry, bytes: Span<u8>,
+                 source: Source) -> Result<i32, ErrorCode>
+        if self.len == self.cap and not self.grow()
+            return Err(ErrorCode.OutOfSpace)
+        let index: i32 = self.len
+        *(self.nodes + index) = BuildNode {
+            entry: *entry, bytes: bytes, source: source,
+            first_child: NONE, last_child: NONE, next: NONE
+        }
+        self.len = index + 1
+        if parent != NONE
+            let p: *BuildNode = self.nodes + parent
+            if p.last_child == NONE
+                p.first_child = index
+            else
+                (self.nodes + p.last_child).next = index
+            p.last_child = index
+        Ok(index)
+
+    # Double the node array; false out of memory.
+    fn grow(self: @&TreeBuild) -> bool
+        var cap: i32 = self.cap * 2
+        if cap == 0
+            cap = INITIAL_NODES
+        let size: i64 = cap as i64 * sizeof(BuildNode)
+        let nodes: *BuildNode = allocator_alloc(@self.alloc, size) as *BuildNode
+        if nodes == null
+            return false
+        for i in 0..self.len
+            *(nodes + i) = *(self.nodes + i)
+        allocator_free(@self.alloc, self.nodes as *u8, self.cap as i64 * sizeof(BuildNode))
+        self.nodes = nodes
+        self.cap = cap
+        true
+
+    # Node `index` stored: its blob, with one reference for the caller; zero
+    # out of memory.
+    fn store_node(self: @&TreeBuild, index: i32) -> BlobId
+        let node: *BuildNode = self.nodes + index
+        let store: *MemoryBlobStore = namespace_store(self.ns)
+        match node.source
+            Kept =>
+                memory_store_retain(store, @node.entry.blob_id)
+                return node.entry.blob_id
+            Built => pass
+        if not dir_entry_is_dir(@node.entry)
+            return memory_store_put_borrowed(store, node.bytes.ptr, node.bytes.len as u64)
+        self.store_dir(index)
+
+    # Directory node `dir` stored after its children; see store_node.
+    fn store_dir(self: @&TreeBuild, dir: i32) -> BlobId
+        var count: i64 = 0
+        var child: i32 = (self.nodes + dir).first_child
+        while child != NONE
+            count += 1
+            child = (self.nodes + child).next
+        let size: i64 = count * sizeof(NsEntry)
+        let entries: *NsEntry = allocator_alloc(@self.alloc, size) as *NsEntry
+        if count > 0 and entries == null
+            return blob_id_zero()
+
+        var stored: i64 = 0
+        child = (self.nodes + dir).first_child
+        while child != NONE
+            let id: BlobId = self.store_node(child)
+            if blob_id_is_zero(@id)
+                break
+            *(entries + stored) = (self.nodes + child).entry
+            (entries + stored).blob_id = id
+            stored += 1
+            child = (self.nodes + child).next
+
+        var id: BlobId = blob_id_zero()
+        if stored == count
+            id = namespace_put_dir(self.ns, span_from_ptr<NsEntry>(entries, count))
+        # The directory holds its own reference to each child now
+        for i in 0..stored
+            namespace_unhold(self.ns, @(entries + i).blob_id)
+        allocator_free(@self.alloc, entries as *u8, size)
+        id
+
+    # File `path` of the live tree: what a kept directory holds below it
+    fn kept_file(self: @TreeBuild, path: StrView) -> Option<Span<u8>>
+        match namespace_stat(self.ns, path)
+            Ok(st) => if st.is_dir then None else Some(namespace_read(self.ns, path))
+            Err(_) => None
+
+impl Drop for TreeBuild
+    fn drop(self: @&TreeBuild)
+        allocator_free(@self.alloc, self.nodes as *u8, self.cap as i64 * sizeof(BuildNode))

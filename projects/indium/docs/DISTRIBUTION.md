@@ -833,7 +833,8 @@ ritz1 4.6 MB, ritzlib 4.1 MB), and 13.9 MB of the tree is Python the guest
 cannot run yet. A ustar archive adds a header and padding per file: about
 5 MB for the full set.
 
-Recommended default: the second row.
+Recommended default: the second row. Aaron chose the first, everything
+tracked, and `src.exclude` ships empty (section 6.5).
 
 ### 6.3 What it supersedes
 
@@ -842,8 +843,7 @@ Recommended default: the second row.
 | `selfhost_src.py stage` into `build/devbox-src` (`Makefile:341`) | the `src` layer; the subset remains as a named profile for `build_selfhost_image.sh`, and `selfhost_src.py check` is unchanged |
 | `/share/ritzlib`, 4.26 MB, byte-identical to the copy under `/src` | a view of `/src/rz/projects/ritz/ritzlib`: tar hard-link entries to the same bytes, or the guest toolchain's default path moved there |
 | `/src/hello.ritz`, `/src/devbox-pkg`, `/test/rz-workspace` | their paths inside `/src/rz` |
-| `/lib/linker_pie.ld`, `/lib/isr_stubs.s` | read from `/src/rz`; `/lib` holds build products only |
-| `/lib/ritz_start.o`, `/lib/isr_stubs.linux.o` | build products, still shipped by the `devbox` layer, under `/lib/ritz/` |
+| `/lib/ritz_start.o`, `/lib/linker_pie.ld`, `/lib/isr_stubs.s`, `/lib/isr_stubs.linux.o` | unchanged: what a tool reads at a fixed path stays in `/lib`, where the guest's `rz build` links with it |
 
 The image carries 11.94 MB of source this way today (`/src` 7.68 MB and
 `/share` 4.26 MB). The net growth is about 41 MB uncompressed for the
@@ -871,6 +871,49 @@ The loader reads the whole tar into memory, so the layer costs its size in
 RAM at every boot. Moving it to a separate read-only volume mounted at
 `/src` is the alternative if that cost is too high; it needs kernel work
 the layer does not.
+
+### 6.5 As built
+
+Aaron chose everything tracked. `projects/indium/tools/src_layer.py` stages
+it and `mkinitramfs.py --layer` appends it to the Indium image, which
+every mode boots (section 7). Measured on the dev box:
+
+| | Before | After |
+|---|---:|---:|
+| `/src/rz` | the self-host subset | 6,900 files, 69.6 MB |
+| `src.tar` (the layer) | | 77.0 MB; 12.2 MB under `zstd -19` |
+| `indium-initramfs.tar` | 60.3 MB | 130.0 MB |
+| initramfs load (7,402 files) | | 0.74 s |
+| guest RAM free after boot (2 GiB machine) | | 1.92 GB |
+
+Staging hashes the tracked files and packs in about 1.1 s; while the
+layer's key holds, `stage` reuses the tar in about 0.3 s.
+
+Two things C5 was to bring landed here, because the layer needs them:
+hard-link entries (the kernel's loader accepts them: `/share/ritzlib` is
+394 links into `/src/rz/projects/ritz/ritzlib`, and a tracked symlink to a
+file becomes a link) and a `mkuefi.py` disk sized from what it holds (the
+shell and prism boot volumes are vvfat directories, section 7, and need no
+size). The compressed container did not: the image carries the layer
+uncompressed, and every mode boots the one image, so prism as well as the
+shell pays its size in guest RAM at every boot until C5 lands it.
+
+The whole tree exposed two limits of goliath, the guest's filesystem:
+
+- **A directory held at most 256 entries**, and the loader dropped the
+  rest. The tracked tree has directories of 814 (`ritz0/tests`), 369 and
+  282 entries. The limit is now 4096 (`MAX_DIR_ENTRIES`), and the stager
+  refuses a tree with a directory past it, so outgrowing it fails on the
+  host, not on the guest.
+- **Loading rewrote every directory on each file's path.** With the source
+  tree that is 405 MB of directory blobs copied and hashed per boot, and the
+  load took 114 s. The loader now collects the archive in a goliath
+  `TreeBuild` and stores each directory once, children first: 0.74 s.
+
+`devbox-smoke` checks the result on the guest: `rz list` in `/src/rz` shows
+every project the host shows, `/test/src_check` verifies every file against
+`MANIFEST.sha256`, and the guest builds and runs the `rz` fixture workspace
+under `/src/rz` with its own toolchain.
 
 ## 7. One image, boot parameters (C6)
 
@@ -997,7 +1040,7 @@ Examples:
 -- mode=shell                                  # make shell
 boot-test klog-dump smp-user -- mode=test suite=tier1
 -- run=/test/tcp_test
--- run=/bin/ritz1_bootstrap /src/hello.ritz -o /tmp/hello.ll
+-- run=/bin/ritz1_bootstrap /src/rz/projects/indium/test/fixtures/hello.ritz -o /tmp/hello.ll
 ```
 
 `run=` replaces every image whose only difference is its init: `--init`
@@ -1055,7 +1098,7 @@ same dependency C4 has.
 | M7 | C6 | `indium-test`: every boot script boots it with a command line and packs nothing | no `mkinitramfs.py` call outside the image build; every boot test green; marker files retired | M6 |
 | M8 | C3 | The convention: schema keys, the planner, the rewritten guard test; `initramfs.pkgs` and `stage_initramfs.sh` deleted | the plan reproduces today's image; adding a Harland `[[bin]]` ships it with no other edit; both drift directions fail the test | M2, M3 |
 | M9 | C3 | The moves of section 5.4, one destination per change | names unchanged but for the noted exceptions; every boot test green; `projects/indium/ritz.toml` declares one binary | M8, M6 |
-| M10 | C5 | `-Os` for freestanding targets (#5515); a compressed initramfs container; hard-link entries; deduplicated ritzlib text; per-layer size budgets enforced by a test | the budgets in `IMAGE_SIZE.md`; the build log reports each layer; #5515 shows as one full miss, then reuse | M1, M3 |
+| M10 | C5 | `-Os` for freestanding targets (#5515); a compressed initramfs container; hard-link entries (landed with M11); deduplicated ritzlib text; per-layer size budgets enforced by a test | the budgets in `IMAGE_SIZE.md`; the build log reports each layer; #5515 shows as one full miss, then reuse | M1, M3 |
 | M11 | C4 | The `src` layer: staging from tracked files, the exclude file, the real `rz.toml`, `/share/ritzlib` as a view, the superseded dev-box extras removed | on the guest: `rz list` shows every project, `src_check` passes, a package under `/src/rz` builds with the guest toolchain; the measured size delta is recorded | M3, M10 |
 
 M1 and M2 are independent and can run side by side after M0. M5 can start

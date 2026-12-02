@@ -29,22 +29,19 @@ CMDLINE_prism ?= -- mode=prism
 
 # The dev-box layer (AGAST #5384): what a person at the rzsh prompt needs to
 # build and run a program on the guest. The toolchain ELFs come from
-# initramfs.pkgs and are the only things in /bin; these extras are what a
-# Harland link reads at fixed paths under /lib (the runtime's start object
-# and linker script, which the guest's `rz build` links with), plus the
-# compiler sources (#5233) and a scratch /home. /tmp is the kernel's
-# (fs/route.ritz) and already in every image.
+# initramfs.pkgs and are the only things in /bin. What a Harland link reads
+# at fixed paths is under /lib (the runtime's start object and linker script,
+# which the guest's `rz build` links with). The src layer is the whole
+# monorepo at /src/rz, with /share/ritzlib as hard links into it
+# (tools/src_layer.py, docs/DISTRIBUTION.md section 6): every fixture the
+# guest builds is read from there. /home is a scratch directory; /tmp is the
+# kernel's (fs/route.ritz) and already in every image.
 REPO_ROOT = $(abspath $(HARLAND_DIR)/../..)
-DEVBOX_SRC = $(BUILD_DIR)/devbox-src
+SRC_LAYER_DIR = $(BUILD_DIR)/src
+SRC_LAYER_TAR = $(SRC_LAYER_DIR)/src.tar
 DEVBOX_HOME = $(BUILD_DIR)/devbox-home
 RUNTIME_SHIM = $(HARLAND_DIR)/../ritz/runtime/ritz_start.harland.x86_64.o
 LINKER_PIE = user/linker_pie.ld
-RITZLIB_SRC = $(HARLAND_DIR)/../ritz/ritzlib
-RZ_FIXTURE = $(REPO_ROOT)/projects/rz/testdata/fixtures/harland-workspace
-DEVBOX_HELLO = $(REPO_ROOT)/projects/indium/test/fixtures/hello.ritz
-# A real package (ritz.toml + a ritzlib dependency) the guest builds against
-# /share/ritzlib with its own toolchain (AGAST #5258).
-DEVBOX_PKG = $(REPO_ROOT)/projects/indium/test/fixtures/devbox-pkg
 # toolchain_check compares the guest razm's object with the host razm's
 # (#4788), so the dev-box image must carry both the kernel .s and that
 # reference object, in /lib with the other inputs a tool reads; the
@@ -59,12 +56,8 @@ DEVBOX_INITRAMFS = \
 	--file $(LINKER_PIE):/lib/linker_pie.ld \
 	--file $(KERNEL_S):/lib/isr_stubs.s \
 	--file $(DEVBOX_ISR_O):/lib/isr_stubs.linux.o \
-	--dir $(RITZLIB_SRC):/share/ritzlib \
-	--dir $(DEVBOX_SRC)/rz:/src/rz \
 	--dir $(DEVBOX_HOME):/home \
-	--file $(DEVBOX_HELLO):/src/hello.ritz \
-	--dir $(DEVBOX_PKG):/src/devbox-pkg \
-	--dir $(RZ_FIXTURE):/test/rz-workspace
+	--layer $(SRC_LAYER_TAR)
 
 # The compiler, picked once for everything this Makefile builds (AGAST
 # #5039): ritz1_bootstrap when it is built, else ritz0. `make shell-image
@@ -342,14 +335,15 @@ $(DEVBOX_ISR_O): $(KERNEL_S) $(HOST_RAZM)
 	$(HOST_RAZM) --64 -o $@ $<
 
 # The Indium image: every staged binary and fixture, indium's /bin/init, and
-# the dev-box layer (DEVBOX_INITRAMFS) that puts the toolchain's link inputs,
-# the compiler sources and the hello fixture on it, so the shell can compile
-# and run a program (AGAST #5384). Packed to a scratch file and moved in only
+# the dev-box layer (DEVBOX_INITRAMFS) that puts the toolchain's link inputs
+# and the monorepo on it, so the shell can compile and run a program (AGAST
+# #5384). The src layer is keyed on its content: an unchanged tree reuses
+# build/src/src.tar. The image is packed to a scratch file and moved in only
 # when its bytes changed (mkinitramfs.py packs reproducibly), so a mode that
 # finds the image current replaces nothing.
-$(INDIUM_TAR): initramfs-bin $(RUNTIME_SHIM) $(DEVBOX_HELLO) $(DEVBOX_PKG) $(DEVBOX_ISR_O)
-	@$(PHASE) "=== Staging the compiler sources for /src/rz ==="
-	python3 $(HARLAND_DIR)/tools/selfhost_src.py stage --root $(REPO_ROOT) --out $(DEVBOX_SRC)
+$(INDIUM_TAR): initramfs-bin $(RUNTIME_SHIM) $(DEVBOX_ISR_O)
+	@$(PHASE) "=== Staging the monorepo for /src/rz ==="
+	python3 tools/src_layer.py stage --root $(REPO_ROOT) --out $(SRC_LAYER_DIR)
 	@mkdir -p $(DEVBOX_HOME)
 	@$(PHASE) "=== Packing the Indium image ==="
 	python3 $(HARLAND_DIR)/tools/mkinitramfs.py --bin-dir $(INITRAMFS_BIN) \
@@ -404,9 +398,10 @@ shell: shell-image
 	$(SHELL_QEMU) $(SERIAL_MON) $(QEMU_DISPLAY) -no-reboot
 
 # Boot the same image under a scripted session and check, from its serial
-# log, that /bin holds the tools, `rz` runs, the guest compiles and runs
-# /src/hello.ritz with its own ritz1 -> rllvm -> rld (AGAST #5384), and
-# `rz new`, `rz build` and `rz run` scaffold, build and run a package.
+# log, that /bin holds the tools and /lib the link inputs, `rz` runs, the
+# guest compiles and runs the hello fixture under /src/rz with its own ritz1
+# -> rllvm -> rld (AGAST #5384), and `rz new`, `rz build` and `rz run`
+# scaffold, build and run a package.
 devbox-smoke: shell-image
 	SKIP_BUILD=1 SHELL_BOOT=$(abspath $(SHELL_BOOT)) \
 		SHELL_STORAGE=$(abspath $(SHELL_STORAGE)) \

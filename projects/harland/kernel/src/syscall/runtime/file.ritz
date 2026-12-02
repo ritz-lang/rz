@@ -12,12 +12,13 @@ import serial { StrView }
 import drivers.display.fbcon { fbcon_write }
 import tty.console { tty_console_read, tty_console_get_flags, tty_console_set_flags, tty_console_set_fg, tty_console_overruns }
 import mm.uptr { uptr_validate_string, uptr_check_read, uptr_check_write }
-import fs.kfs { kfs_ns_for, kfs_local, kfs_list, kfs_errno }
+import fs.kfs { kfs_ns_for, kfs_local, kfs_errno }
 import fs.vfs { O_CREAT }
 import fs.route { route_is_sys }
 import fs.sysdata { sys_stat_of, sys_readdir_names }
-import goliath.namespace { Namespace }
-import goliath.dir_entry { NsEntry }
+import goliath.namespace { Namespace, namespace_stat, namespace_resolve }
+import goliath.blob_id { BlobId }
+import fs.dirent { readdir_names }
 import fs.syscall {
     sys_close, sys_fs_read, sys_fs_write, sys_fstat, sys_lseek, sys_mkdir,
     sys_mkdir_at, sys_open_at, fs_dir_abs_path, sys_unlink, sys_rmdir,
@@ -39,17 +40,24 @@ import syscall.runtime.process { current_pid }
 import proc.table { proc_cwd }
 import cap.table { cap_process_has, cap_process_has_any }
 import cap.types { CAP_TYPE_NAMESPACE, CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_CREATE, CAP_RIGHT_DELETE, CAP_RIGHT_LIST }
-import mm.heap { kalloc, kfree }
 
-# Most entries one readdir returns.
-const READDIR_MAX: i32 = 64
+# The blob of directory `path`: Errno.NotDir for a file, Errno.NoEnt when
+# nothing is there.
+fn dir_blob(ns: @Namespace, path: StrView) -> Result<BlobId, Errno>
+    match namespace_stat(ns, path)
+        Ok(st) =>
+            if not st.is_dir
+                return Err(Errno.NotDir)
+            Ok(namespace_resolve(ns, path))
+        Err(_) => Err(Errno.NoEnt)
 
-# sys_readdir: List directory contents
-# Returns bytes written to buffer as null-terminated strings
+# sys_readdir: the directory's names into `buf`, each NUL-terminated, as many
+# as fit: the bytes written, or an Errno.
 fn sys_readdir_impl(path_view: StrView, buf: *u8, buf_size: i64) -> i64
+    let out: Span<u8> = span_from_ptr<u8>(buf, buf_size)
     # /sys lists its live objects, not a namespace blob (#5096).
     if route_is_sys(path_view)
-        return match sys_readdir_names(current_pid() as u64, path_view, span_from_ptr<u8>(buf, buf_size))
+        return match sys_readdir_names(current_pid() as u64, path_view, out)
             Ok(n) => n
             Err(e) => e as i64
     # /var and below are listed from the persistent subtree's namespace
@@ -57,52 +65,10 @@ fn sys_readdir_impl(path_view: StrView, buf: *u8, buf_size: i64) -> i64
     let ns: *Namespace = kfs_ns_for(path_view)
     if ns == 0 as *Namespace
         return Errno.NoDev as i64
-    let local: StrView = kfs_local(path_view)
-
-    # The entries go on the heap: 64 of them are ~21 KiB, which on the
-    # syscall stack once overran it (AGAST #1877).
-    let entries: *NsEntry = kalloc(sizeof(NsEntry) as u64 * READDIR_MAX as u64) as *NsEntry
-    if entries == 0 as *NsEntry
-        return Errno.NoMem as i64
-    let count: i32 = kfs_list(ns, local, entries, READDIR_MAX)
-
-    if count < 0
-        kfree(entries as *u8)
-        return count as i64  # an Errno: NoEnt or NotDir
-
-    # Copy names to buffer as null-terminated strings
-    var bytes_written: i64 = 0
-    var i: i32 = 0
-
-    while i < count
-        let entry: *NsEntry = entries + i as i64
-
-        # Find name length
-        var name_len: i32 = (*entry).name_len as i32
-        if name_len == 0
-            # Fallback: count until null
-            while name_len < 255 and (*entry).name[name_len] != 0
-                name_len = name_len + 1
-
-        # Check buffer space
-        if bytes_written + name_len as i64 + 1 > buf_size
-            break
-
-        # Copy name
-        var j: i32 = 0
-        while j < name_len
-            *(buf + bytes_written) = (*entry).name[j]
-            bytes_written = bytes_written + 1
-            j = j + 1
-
-        # Null terminator
-        *(buf + bytes_written) = 0
-        bytes_written = bytes_written + 1
-
-        i = i + 1
-
-    kfree(entries as *u8)
-    return bytes_written
+    let dir: BlobId = match dir_blob(ns, kfs_local(path_view))
+        Ok(id) => id
+        Err(e) => return e as i64
+    readdir_names(ns, @dir, out)
 
 # ============================================================================
 # File syscall handlers

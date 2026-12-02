@@ -235,9 +235,10 @@ one (an `rz.toml` in the working directory) it writes `projects/<name>`.
 named. The build (`src/guest_build.ritz`) uses the image's tools in `/bin`,
 the runtime's start object and linker script in `/lib`
 (`/lib/ritz_start.o`, `/lib/linker_pie.ld`) and ritzlib's sources under
-`/share`; a `[[lib]]` builds an object per module. `build`, `test` and
-`clean` also take `--all`. The guest builds the debug profile only, so
-`--release` is refused. `clean` removes `build/`. `test` builds the package
+`/share`, hard links into the monorepo the image ships at `/src/rz`; a
+`[[lib]]` builds an object per module. `build`, `test` and `clean` also take
+`--all`. The guest builds the debug profile only, so `--release` is refused.
+`clean` removes `build/`. `test` builds the package
 but cannot run its test files: ritzunit's runner needs Linux process APIs,
 so a package with tests reports a setup error (exit 3) rather than a pass.
 There is no silent fallback and no hang, and the routing is in the binary.

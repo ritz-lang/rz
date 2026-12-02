@@ -70,8 +70,8 @@ root. It is read whole and written back whole (to `<store>.tmp.<pid>`, then
 renamed over the store). `put` holds an exclusive `flock` on `<store>.lock`
 from load to save, so concurrent `put`s queue up rather than lose each other's
 updates (#3882). A file that isn't a complete, intact store is refused, never
-half-read. Each blob is checked against its id on load. Limits for now: the
-root directory holds 256 entries; every `put` keeps the superseded root
+half-read. Each blob is checked against its id on load. Limits for now: a
+directory holds 4096 entries; every `put` keeps the superseded root
 directory blob, so the store grows until garbage collection lands (#1881).
 
 ### Library
@@ -118,7 +118,10 @@ and `test.sh`, which drives the CLI end to end against a temp store and
 checks the core stays freestanding. Run it to get today's numbers.
 
 Implemented: the blob store with reference counting, namespaces (nested
-write/mkdir/delete), the image format on a host file or block device.
+write/mkdir/delete), the image format on a host file or block device, and
+`TreeBuild` (`src/tree_build.ritz`), which stores a whole tree at once, each
+directory once: writing N files one at a time rewrites every directory on
+each file's path. Harland's initramfs loader builds the boot tree with it.
 Snapshots are still planned. The CLI has no `mkdir` yet, so `put` only fills
 `/`.
 

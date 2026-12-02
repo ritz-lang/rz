@@ -11449,6 +11449,14 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             if isinstance(val.type, ir.PointerType):
                 return val
             raise self._err(f"Cannot get address of a cast to {val.type}")
+        elif isinstance(expr, rast.BinOp):
+            # `(p + i).x`: pointer arithmetic is the address of the element
+            # it lands on, as a pointer cast's is. Any other arithmetic is
+            # a value with no place.
+            val = self._emit_expr(expr)
+            if isinstance(val.type, ir.PointerType):
+                return val
+            raise self._err(f"Cannot get address of arithmetic yielding {val.type}")
         else:
             raise self._err(f"Cannot get address of: {type(expr)}")
 

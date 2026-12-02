@@ -67,11 +67,17 @@ pub fn klog_hex_prefix(n: u64) -> i32
     return 0
 """
 
-# initramfs_load "panics" through halt_loop; here it returns so the test sees
-# the error code.
+# initramfs_load "panics" through halt_loop; here it returns and counts the
+# call, so the test sees that the load failed.
 IO_STUB = """\
+var g_halts: i32 = 0
+
 pub fn halt_loop() -> i32
-    return 0
+    g_halts = g_halts + 1
+    0
+
+pub fn halt_count() -> i32
+    g_halts
 
 pub fn disable_interrupts()
     return
@@ -256,6 +262,7 @@ import serial {{ StrView }}
 import drivers.virtio.blk {{ VirtioBlkDevice, blk_stub_set, blk_stub_injected }}
 import fs.kfs {{ kfs_init, kfs_get, kfs_read, kfs_blob_count }}
 import fs.initramfs {{ initramfs_load }}
+import io {{ halt_count }}
 
 var g_image: [4194304]u8
 
@@ -288,7 +295,8 @@ fn main() -> i32
     # No storage device: an empty namespace
     if kfs_init(0 as *VirtioBlkDevice, false) != 0
         return 91
-    if initramfs_load() != 0
+    initramfs_load()
+    if halt_count() != 0
         return 1
     if blk_stub_injected() == 0
         return 93
