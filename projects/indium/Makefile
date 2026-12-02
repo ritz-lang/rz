@@ -36,11 +36,19 @@ DEVBOX_HELLO = $(REPO_ROOT)/projects/indium/test/fixtures/hello.ritz
 # A real package (ritz.toml + a ritzlib dependency) the guest builds against
 # /share/ritzlib with its own toolchain (AGAST #5258).
 DEVBOX_PKG = $(REPO_ROOT)/projects/indium/test/fixtures/devbox-pkg
+# toolchain_check compares the guest razm's object with the host razm's
+# (#4788), so the dev-box image must carry both the kernel .s and that
+# reference object; the toolchain boot test stages them itself.
+HOST_RAZM = $(REPO_ROOT)/projects/razm/build/debug/razm
+KERNEL_S = $(REPO_ROOT)/projects/razm/tests/corpus/kernel/isr_stubs.s
+DEVBOX_ISR_O = $(BUILD_DIR)/isr_stubs.linux.o
 # mkinitramfs.py's dev-box extras. One list, so `make shell` and
 # tools/devbox_smoke.sh's build of it cannot drift.
 DEVBOX_INITRAMFS = \
 	--file $(RUNTIME_SHIM):/bin/ritz_start.o \
 	--file $(LINKER_PIE):/bin/linker_pie.ld \
+	--file $(KERNEL_S):/bin/isr_stubs.s \
+	--file $(DEVBOX_ISR_O):/bin/isr_stubs.linux.o \
 	--dir $(RITZLIB_SRC):/share/ritzlib \
 	--dir $(DEVBOX_SRC)/rz:/src/rz \
 	--dir $(DEVBOX_HOME):/home \
@@ -312,12 +320,23 @@ run-uefi: $(UEFI_DISK) $(INITRAMFS) $(STORAGE)
 $(RUNTIME_SHIM):
 	$(MAKE) -C $(HARLAND_DIR)/../ritz/runtime
 
+# The Linux-built kernel object toolchain_check's guest razm must reproduce
+# byte for byte (#4788). The stager builds the razm package (its Linux and
+# Harland [[bin]]s) when initramfs-bin runs, so the reference assembler is
+# already there: this consumer builds nothing itself (AGAST #5104).
+$(HOST_RAZM): initramfs-bin
+	@test -x $@ || { echo "error: $@ was not built by the stager" >&2; exit 1; }
+
+$(DEVBOX_ISR_O): $(KERNEL_S) $(HOST_RAZM)
+	@mkdir -p $(BUILD_DIR)
+	$(HOST_RAZM) --64 -o $@ $<
+
 # Build a UEFI disk with init_interactive as /bin/init. The loader reads
 # the initramfs from the boot disk and passes it to Harland in BootInfo.
 # The dev-box extras (DEVBOX_INITRAMFS) put the toolchain's link inputs, the
 # compiler sources and the hello fixture on the image, so the prompt can
 # compile and run a program (AGAST #5384).
-$(SHELL_TAR): initramfs-bin $(RUNTIME_SHIM) $(DEVBOX_HELLO) $(DEVBOX_PKG)
+$(SHELL_TAR): initramfs-bin $(RUNTIME_SHIM) $(DEVBOX_HELLO) $(DEVBOX_PKG) $(DEVBOX_ISR_O)
 	@echo "=== Staging the compiler sources for /src/rz ==="
 	python3 $(HARLAND_DIR)/tools/selfhost_src.py stage --root $(REPO_ROOT) --out $(DEVBOX_SRC)
 	@mkdir -p $(DEVBOX_HOME)
