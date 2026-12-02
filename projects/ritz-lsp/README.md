@@ -146,8 +146,9 @@ compiles in turn; only the latest of a burst would be enough (#3902). Positions 
 
 ### On Harland
 
-ritz-lsp and ritz1 run on Harland too (AGAST #4959): indium's
-`initramfs.pkgs` packs `build/debug/ritz-lsp.harland.elf` as `/bin/ritz-lsp`
+ritz-lsp and ritz1 run on Harland too (AGAST #4959): Indium ships every
+Harland `[[bin]]` by rule (`projects/indium/tools/indium_build.py`), so
+`build/debug/ritz-lsp.harland.elf` is `/bin/ritz-lsp`
 and ritz1's Harland ELF as `/bin/ritz1_bootstrap`, which ritz-lsp finds on its own
 (no `$RITZ1`, `$PATH` or `/proc` there: `/bin` is in `find_command`'s
 default list). Its scratch copies go under the kernel's RAM-only `/tmp`.

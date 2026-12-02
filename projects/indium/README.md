@@ -31,7 +31,7 @@ Named after Indium, a soft malleable metal - the distribution that wraps around 
 
 `make shell` and `make prism` boot the same image (`docs/DISTRIBUTION.md` section 7). Each mode's boot volume is a directory QEMU serves as a FAT disk: links to the loader, the kernel and the one image, and a `harland/cmdline` text file the loader hands the kernel. The words after `--` choose what `/bin/init` becomes: `-- mode=shell` (rzsh on the console), `-- mode=prism` (the Prism session), `-- mode=test` or no mode (the Tier-1 suite, then power off), or `-- run=/path/to/program ARG...` (one program, then power off). Before `--` are the kernel's words: the boot flags (`boot-test`, `klog-dump`, ...) and `init=PATH`. Boot another line with `make shell CMDLINE_shell="klog-dump -- mode=shell"`; the guest reads its line at `/sys/boot/cmdline`.
 
-Both build the kernel and every package with one compiler, printed once at the start (`=== indium: building with ritz1 ... ===`): ritz1 when `projects/ritz/ritz1/build/ritz1_bootstrap` is built (`make -C projects/ritz ritz1_bootstrap`; brought up to date before it builds anything), else ritz0. Override it with `COMPILER`, as in `make -C projects/indium shell-image COMPILER=ritz0`. Buddhafinger always builds with ritz1 (its `initramfs.pkgs` entry pins it). `ritz1` builds no image: it is the bootstrap's fixed-point check (AGAST #5039).
+Both build the kernel and every package with one compiler, printed once at the start (`=== indium: building with ritz1 ... ===`): ritz1 when `projects/ritz/ritz1/build/ritz1_bootstrap` is built (`make -C projects/ritz ritz1_bootstrap`; brought up to date before it builds anything), else ritz0. Override it with `COMPILER`, as in `make -C projects/indium shell-image COMPILER=ritz0`. Buddhafinger always builds with ritz1 (its ritz.toml's `[indium] compiler` pins it). `ritz1` builds no image: it is the bootstrap's fixed-point check (AGAST #5039).
 
 At the prompt, try `ls /bin` and `cat /etc/motd`. To test Goliath persistence, run:
 
@@ -189,36 +189,51 @@ table listing them here:
 | `prism_demo` | `projects/prism` → `build/debug/prism_demo.elf` |
 | `hello_gfx` | `projects/prism` → `build/debug/hello_gfx.elf` |
 
-The initramfs packs every package listed in `initramfs.pkgs` (indium, rzsh,
-prism, harland/system, buddhafinger). That file is the one list, and
-`tools/stage_initramfs.sh` its one reader: the Makefile's
-`build/initramfs.tar` and `run-uefi`, `tools/mkiso.sh`, harland's boot tests
-and Buddhafinger's console acceptance test all stage through it (AGAST
-#2759, #4834).
+The initramfs ships every Harland `[[bin]]` of the workspace by rule
+(`tools/indium_build.py`; `docs/DISTRIBUTION.md` section 5): a `[[bin]]`
+with `target_os = "harland"` in a package the workspace `rz.toml`'s
+`members` match ships at `/bin/<name>`, its name minus a trailing
+`.harland`. Adding such a bin puts it in the next image; there is no list
+to edit. The Makefile's `build/initramfs.tar` and `run-uefi`,
+`tools/mkiso.sh`, harland's boot tests and Buddhafinger's console
+acceptance test all stage through it. `python3 tools/indium_build.py plan`
+prints each image path and the package and bin behind it.
 
-An entry may name the compiler and the ELFs. Buddhafinger builds with a
-ritz1 compiler only (#4813), so its entry is
+Exceptions sit in the package's own `ritz.toml`:
 
-    buddhafinger  compiler=ritz1_bootstrap  bin=buddhafinger.harland:buddhafinger  bin=buddhafinger.harland:bf  bin=bf-save-contract.harland:bf-save-contract
+    [indium]                        # package level
+    dir = "/test"                   # default directory for its bins
+    compiler = "ritz1_bootstrap"    # needs a ritz1 compiler
 
-`compiler=ritz1_bootstrap` builds the package with ritz1_bootstrap whatever
-`COMPILER` says, on this host like every other entry (AGAST #5039; until
-then the builder image's `ritz1`, through docker). The stager
-brings ritz1_bootstrap up to date first (`make -C projects/ritz
-ritz1_bootstrap`, a no-op when it is current), and the staged ELFs'
-manifests must name `ritz1_bootstrap`. `bin=` stages only the Harland
-ELFs, the editor as `/bin/buddhafinger` and `/bin/bf`, and its save
-contract (#4835) as `/bin/bf-save-contract`, not the Linux editor or bench.
+    [bin.NAME.indium]               # per bin
+    install = "/bin/other"          # an image path other than the default
+    aliases = ["x"]                 # more names for the same ELF
+    ship = false                    # not packaged; `reason` is then required
+    reason = "why"
+
+A package under `[workspace.exclude]` is scanned only if it has an
+`[indium]` table (ritz/ritz1, which ships as `/bin/ritz1_bootstrap`).
+
+Buddhafinger builds with a ritz1 compiler only (#4813): its
+`[indium] compiler = "ritz1_bootstrap"` builds it with ritz1_bootstrap
+when `COMPILER` is ritz0 or unset, on this host like every other package
+(AGAST #5039); any ritz1 compiler builds it as itself. The stager brings
+ritz1_bootstrap up to date first (`make -C projects/ritz ritz1_bootstrap`,
+a no-op when it is current), and the staged ELFs' manifests must name the
+compiler that built them. Only its Harland bins ship: the editor as
+`/bin/buddhafinger` and `/bin/bf`, and its save contract (#4835) as
+`/bin/bf-save-contract`.
 
 The stager fills two directories (AGAST #5092): `<bin-dir>` is the image's
 `/bin`, the programs a person runs (the coreutils, the net tools, `init`),
 and `<test-dir>` its `/test`, the fixtures init's Tier-1 suite and the boot
-scripts spawn. `test=SRC[:DEST]` names a fixture; a package without `bin=`
-keeps every other ELF in `/bin`, so a new tool ships without a declaration.
-`init` spawns its suite from `/test` (for example `/test/hello`,
-`/test/fd_table_test`), and `make shell`'s `ls /bin` no longer lists them.
-`projects/ritz/tools/test_indium_initramfs_pkgs.py` fails if init spawns a
-`/test/NAME` nothing stages there, or if a fixture is staged in `/bin`.
+scripts spawn. A fixture says `install = "/test/NAME"`, or its package
+`dir = "/test"` (indium's own, whose programs then say
+`install = "/bin/NAME"`). `init` spawns its suite from `/test` (for example
+`/test/hello`, `/test/fd_table_test`), and `make shell`'s `ls /bin` does
+not list them. `projects/ritz/tools/test_indium_initramfs_pkgs.py` fails
+if init spawns a `/test/NAME` nothing stages there, or if a fixture is
+staged in `/bin`.
 
 ## Dependencies
 

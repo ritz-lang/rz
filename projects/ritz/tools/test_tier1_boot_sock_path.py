@@ -124,7 +124,9 @@ def _tree(root: Path) -> Path:
     shutil.copy(REPO / "projects/indium/tools/os_build.py",
                 root / "projects/indium/tools/os_build.py")
     _plant_image(root)
-    (root / "projects" / "indium" / "initramfs.pkgs").write_text("indium\n")
+    (root / "rz.toml").write_text('[workspace]\nmembers = ["projects/*"]\n')
+    (root / "projects/indium/ritz.toml").write_text(
+        '[package]\nname = "indium"\n\n[[bin]]\nname = "init"\ntarget_os = "harland"\n')
     return tools / TIER1_SH.name
 
 

@@ -1,7 +1,7 @@
 #!/bin/bash
 # ritz1_bootstrap and ritz-lsp run on Harland (AGAST #4959, Buddhafinger M7.5): one
 # boot of the Harland kernel with the packaged /bin/ritz1_bootstrap and /bin/ritz-lsp
-# (indium/initramfs.pkgs), where indium's /bin/init runs the /test/ritz_check
+# (indium/tools/indium_build.py), where indium's /bin/init runs the /test/ritz_check
 # fixture as the boot's one job: the ESP's harland/cmdline is
 # `-- run=/test/ritz_check` (projects/indium/docs/DISTRIBUTION.md section 7.4).
 #
@@ -78,7 +78,7 @@ fi
 # The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
 # compiler per gate by indium/tools/build_os.sh and consumed read-only here.
 # Its staged initramfs holds indium (ritz_check), ritz1_bootstrap's and ritz-lsp's
-# Harland ELFs among every initramfs.pkgs entry.
+# Harland ELFs among every Harland bin the image ships.
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
 

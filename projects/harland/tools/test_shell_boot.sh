@@ -2,8 +2,8 @@
 # Boot an interactive initramfs and drive a scripted rzsh session over its
 # serial console (AGAST #4252): the first interactive Indium prompt.
 #
-# This uses the same userspace as `make -C projects/indium shell`: every package in
-# indium/initramfs.pkgs with indium's /bin/init, on a virtio-blk disk, and
+# This uses the same userspace as `make -C projects/indium shell`: every Harland
+# [[bin]] (indium/tools/indium_build.py) with indium's /bin/init, on a virtio-blk disk, and
 # `make shell`'s command line, `-- mode=shell`, in the ESP's harland/cmdline:
 # init reads it at /sys/boot/cmdline and starts rzsh. harland's own
 # BOOTX64.EFI under OVMF. It also carries what a guest build reads at fixed paths

@@ -334,13 +334,17 @@ def tree(tmp_path):
     shutil.copy(REPO / SHELL_SCRIPT, tools / "test_shell_boot.sh")
     shutil.copy(REPO / "projects/harland/tools/shell_session.py", tools / "shell_session.py")
     (tools / "mkinitramfs.py").write_text(MKINITRAMFS_STUB)
-    pkgs = root / "projects" / "indium" / "initramfs.pkgs"
-    pkgs.parent.mkdir(parents=True)
-    pkgs.write_text("indium\nrzsh\n")
-    # ...and stages its packages through indium's stager (AGAST #4834).
+    # ...and stages the image through indium's planner, which ships every
+    # Harland [[bin]] of the workspace.
     (root / "projects/indium/tools").mkdir(parents=True, exist_ok=True)
-    shutil.copy(REPO / "projects/indium/tools/stage_initramfs.sh",
-                root / "projects/indium/tools/stage_initramfs.sh")
+    for name in ("indium_build.py", "phase.py"):
+        shutil.copy(REPO / "projects/indium/tools" / name, root / "projects/indium/tools" / name)
+    (root / "rz.toml").write_text('[workspace]\nmembers = ["projects/*"]\n')
+    (root / "projects/indium/ritz.toml").write_text(
+        '[package]\nname = "indium"\n\n[[bin]]\nname = "init"\ntarget_os = "harland"\n')
+    (root / "projects/rzsh").mkdir(parents=True)
+    (root / "projects/rzsh/ritz.toml").write_text(
+        '[package]\nname = "rzsh"\n\n[[bin]]\nname = "rzsh"\ntarget_os = "harland"\n')
     shutil.copy(REPO / "projects/harland/tools/os_out.sh", tools / "os_out.sh")
     (root / "projects/indium/tools").mkdir(parents=True, exist_ok=True)
     shutil.copy(REPO / "projects/indium/tools/os_build.py",

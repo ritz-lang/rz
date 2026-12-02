@@ -9,7 +9,7 @@
 #   ./tools/mkiso.sh              # Create ISO
 #   ./tools/mkiso.sh --clean      # Remove ISO build files
 #
-# Every package in initramfs.pkgs must build and produce an ELF: a missing
+# Every Harland [[bin]] the Indium plan ships must build: a missing
 # binary (rzsh, say) fails the build instead of leaving a thinner image
 # (AGAST #1871). RZ_CLI, PKGS_ROOT, KERNEL_ELF and BUILD_DIR may be set in the
 # environment; projects/ritz/tools/test_harland_userland.py uses them to run
@@ -62,13 +62,13 @@ mkdir -p "$BUILD_DIR"
 # Build userspace programs
 # ============================================================================
 
-# The packages in initramfs.pkgs, the one list, staged by
-# tools/stage_initramfs.sh as the Makefile and harland's boot scripts stage
-# them (AGAST #2759, #4834). Staged apart from indium's own build/debug so
+# Every Harland [[bin]] of the workspace, by rule (tools/indium_build.py;
+# docs/DISTRIBUTION.md section 5), staged as the Makefile and harland's boot
+# scripts stage them. Staged apart from indium's own build/debug so
 # another package's ELFs never land in it. RZ_CLI and PKGS_ROOT pass through.
 INITRAMFS_BIN="$BUILD_DIR/initramfs-bin"
 INITRAMFS_TEST="$BUILD_DIR/initramfs-test"
-RZ_CLI="$RZ_CLI" PKGS_ROOT="$PKGS_ROOT" bash "$SCRIPT_DIR/stage_initramfs.sh" \
+RZ_CLI="$RZ_CLI" PKGS_ROOT="$PKGS_ROOT" python3 "$SCRIPT_DIR/indium_build.py" stage \
     "$INITRAMFS_BIN" "$INITRAMFS_TEST" \
     || { echo "Error: staging the initramfs packages failed"; exit 1; }
 

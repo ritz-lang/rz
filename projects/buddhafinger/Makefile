@@ -39,9 +39,9 @@ suite: build
 	$(RZ) test buddhafinger --compiler $(COMPILER)
 
 # tools/test_harland_console.sh boots the packaged Indium image (AGAST
-# #4834): it builds the kernel, then indium's initramfs.pkgs through
-# indium/tools/stage_initramfs.sh, whose buddhafinger entry builds the editor
-# in the builder image with that image's $(COMPILER). It checks the staged
+# #4834): it builds the kernel, then every Harland [[bin]] through
+# indium/tools/indium_build.py, which builds the editor in the builder
+# image with that image's $(COMPILER). It checks the staged
 # editor's manifest names $(COMPILER).
 harland-test:
 	bash tools/test_harland_console.sh

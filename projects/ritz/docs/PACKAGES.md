@@ -398,9 +398,9 @@ covers.
   variables and builds its own (`entrypoint.sh`).
   buddhafinger's build and tests in the image (its two Harland ELFs
   included) compile only buddhafinger (§6, "Measured in the image").
-- **Indium staging** (`projects/indium/initramfs.pkgs`, staged by
-  `projects/indium/tools/stage_initramfs.sh`). In the builder image
-  (buddhafinger's entry, AGAST #4834) the Harland ELFs link ritzlib's
+- **Indium staging** (every Harland `[[bin]]`, by rule, staged by
+  `projects/indium/tools/indium_build.py`). In the builder image
+  (buddhafinger, AGAST #4834) the Harland ELFs link ritzlib's
   `harland-user` archive. In a dev checkout they compile ritzlib from
   source: the checkout's ritzlib has no marker, and by §2 an in-tree build
   is exactly today's. A pack there would also go stale at every driver

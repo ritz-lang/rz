@@ -2,7 +2,7 @@
 """The build timeline's stamp for make and the stager: projects/indium/tools/phase.py.
 
 `rz build` stamps its lines `[+S.mmms] ` (projects/rz/src/clock.ritz);
-phase.py gives indium's Makefile `===` phases and stage_initramfs.sh the
+phase.py gives indium's Makefile `===` phases and indium_build.py's the
 same stamp against the same RZ_TIMING_ORIGIN, and sums the run. These tests
 pin the format, the origin rules, the RZ_TIMING=0 switch and the summary,
 and that every `===` line in the Makefile and the stager goes through it.
@@ -123,8 +123,8 @@ def test_every_makefile_phase_line_is_stamped():
 
 @pytest.mark.unit
 def test_every_stager_phase_line_is_stamped():
-    text = (INDIUM / "tools" / "stage_initramfs.sh").read_text()
-    assert not re.search(r'echo "===', text)
-    assert 'say "=== Building $pkg' in text
-    assert "export RZ_TIMING_ORIGIN" in text
+    text = (INDIUM / "tools" / "indium_build.py").read_text()
+    assert not re.search(r'print\(f?"===', text)
+    assert 'self.say(f"=== Building {pkg.name}' in text
+    assert 'self.env["RZ_TIMING_ORIGIN"]' in text
 

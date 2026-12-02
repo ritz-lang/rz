@@ -1,7 +1,7 @@
 #!/bin/bash
 # The Harland toolchain builds a program on the guest (AGAST #5094): one
 # boot of the Harland kernel with the packaged /bin/ritz1_bootstrap, /bin/rllvm,
-# /bin/razm and /bin/rld (indium/initramfs.pkgs) and indium's toolchain_check
+# /bin/razm and /bin/rld (indium/tools/indium_build.py) and indium's toolchain_check
 # as /bin/init.
 #
 # toolchain_check (projects/indium/user/toolchain_check.ritz) writes a
@@ -87,7 +87,7 @@ fi
 # The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
 # compiler per gate by indium/tools/build_os.sh and consumed read-only here.
 # Its staged initramfs holds /bin/ritz1_bootstrap, rllvm, razm and rld among every
-# initramfs.pkgs entry.
+# Harland bin the image ships.
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
 

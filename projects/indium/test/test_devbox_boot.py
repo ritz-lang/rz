@@ -3,7 +3,7 @@
 
 `make -C projects/indium shell` boots the one Indium image in shell mode and,
 unlike the plain shell of #4252, carries what a person at the rzsh prompt needs to
-build on the guest: the Harland toolchain ELFs from initramfs.pkgs,
+build on the guest: the Harland toolchain ELFs the Indium plan ships,
 their link inputs under `/lib` (`/lib/ritz_start.o`, `/lib/linker_pie.ld`),
 the whole monorepo at `/src/rz` with `/share/ritzlib` linked into it
 (tools/src_layer.py), and a scratch `/home`. `/tmp` is the kernel's.
@@ -64,7 +64,7 @@ def _make_n(*args: str) -> str:
 @pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
 def test_shell_image_packs_the_dev_box_inputs():
     """The Indium image carries the link inputs, the src layer and /home;
-    the toolchain ELFs come from initramfs.pkgs."""
+    the toolchain ELFs come from the Indium plan."""
     out = _make_n("RITZ1_BIN=/nonexistent/ritz1")
     for want in (
         "ritz_start.harland.x86_64.o:/lib/ritz_start.o",

@@ -20,7 +20,7 @@
 # guest.
 #
 # The default image and its boot are unchanged: nothing here is in the
-# default Makefile targets or initramfs.pkgs' default /bin set; src_check
+# default Makefile targets or the Indium plan's /bin; src_check
 # stages in /test and is only this image's /bin/init.
 #
 # Environment: COMPILER (the OS build's compiler, default ritz0),

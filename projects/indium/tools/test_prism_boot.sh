@@ -4,7 +4,7 @@
 # for harland, then an interactive shell on a pseudo-terminal (AGAST #5115,
 # #5303). There is no serial console.
 #
-# The image is the real one: every package in indium/initramfs.pkgs with
+# The image is the real one: every Harland [[bin]] (tools/indium_build.py) with
 # indium's /bin/init, packed on the ESP as harland/initramfs.tar so
 # BOOTX64.EFI hands it to the kernel in BootInfo (AGAST #4253). The ESP's
 # harland/cmdline is `make prism`'s, `-- mode=prism`: the loader passes it in

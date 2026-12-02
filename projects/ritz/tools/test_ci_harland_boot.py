@@ -344,12 +344,13 @@ def tree(tmp_path):
                 root / "projects/indium/tools/os_build.py")
     shutil.copy(REPO / "projects/indium/tools/build_os.sh",
                 root / "projects/indium/tools/build_os.sh")
-    shutil.copy(REPO / "projects/indium/tools/stage_initramfs.sh",
-                root / "projects/indium/tools/stage_initramfs.sh")
-    # The script reads its package list from here (AGAST #2759).
-    shutil.copy(
-        REPO / "projects/indium/initramfs.pkgs", root / "projects/indium/initramfs.pkgs"
-    )
+    for name in ("indium_build.py", "phase.py"):
+        shutil.copy(REPO / "projects/indium/tools" / name, root / "projects/indium/tools" / name)
+    # The workspace the planner scans: indium's init is the image.
+    (root / "rz.toml").write_text('[workspace]\nmembers = ["projects/*"]\n')
+    (root / "projects/indium/ritz.toml").write_text(
+        '[package]\nname = "indium"\n\n'
+        '[[bin]]\nname = "init"\ntarget_os = "harland"\n')
     _plant_image(root, "ritz0")
     stubs = tmp_path / "stubs"
     stubs.mkdir()
