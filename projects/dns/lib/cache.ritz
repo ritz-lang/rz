@@ -28,6 +28,14 @@ pub struct Cached
     packet: @Vec<u8>
     kind: CachedKind
 
+# One fresh entry as a status listing shows it.
+pub struct CacheLine
+    name: String            # canonical
+    qtype: u16
+    qclass: u16
+    kind: CachedKind
+    ttl_left_ms: u64        # how long it stays fresh from the snapshot
+
 # One cached response.
 struct CacheEntry
     view: String            # the client profile it was resolved under
@@ -45,10 +53,18 @@ pub struct Cache
     entries: Vec<CacheEntry>
     capacity: i64
     tick: u64               # monotonic access counter for LRU
+    hits: u64               # lookups a fresh entry answered
+    misses: u64             # lookups with no entry, or an expired one
 
 # An empty cache holding at most `capacity` entries.
 pub fn cache_new(capacity: i64) -> Cache
-    Cache { entries: vec_new<CacheEntry>(), capacity: capacity, tick: 0 }
+    Cache {
+        entries: vec_new<CacheEntry>(),
+        capacity: capacity,
+        tick: 0,
+        hits: 0,
+        misses: 0,
+    }
 
 impl Drop for Cache
     fn drop(self: @&Cache)
@@ -63,6 +79,14 @@ impl Cache
     pub fn capacity(self: @Cache) -> i64
         self.capacity
 
+    # The number of lookups a fresh entry answered.
+    pub fn hits(self: @Cache) -> u64
+        self.hits
+
+    # The number of lookups that found no entry or an expired one.
+    pub fn misses(self: @Cache) -> u64
+        self.misses
+
     # The fresh entry for the key in `view`, or None.  An expired entry is
     # removed as it is found, so it never outlives its TTL.
     pub fn lookup(
@@ -73,7 +97,9 @@ impl Cache
             if self.matches(i, view, key.as_view(), qtype, qclass)
                 if now_ms >= self.entries[i].stored_at + self.entries[i].ttl_ms
                     let expired: CacheEntry = self.entries.remove(i)
+                    self.misses += 1
                     return None
+                self.hits += 1
                 self.tick += 1
                 self.entries[i].last_used = self.tick
                 let entry: @CacheEntry = @self.entries[i]
@@ -81,6 +107,7 @@ impl Cache
                     packet: @entry.packet,
                     kind: entry.kind,
                 })
+        self.misses += 1
         None
 
     # Store a response for the key in `view`, replacing an entry the key
@@ -113,6 +140,42 @@ impl Cache
     pub fn clear(self: @&Cache)
         while self.entries.len > 0
             let gone: CacheEntry = self.entries.remove(0)
+
+    # Drop every entry; the number dropped.
+    pub fn flush_all(self: @&Cache) -> i64
+        let count: i64 = self.entries.len
+        self.clear()
+        count
+
+    # Drop every entry for `name`, of any type and class; the number dropped.
+    pub fn flush_name(self: @&Cache, name: StrView) -> i64
+        let key: String = canonical_name(name)
+        var count: i64 = 0
+        var i: i64 = 0
+        while i < self.entries.len
+            if self.entries[i].name.eq(key.as_view())
+                let gone: CacheEntry = self.entries.remove(i)
+                count += 1
+            else
+                i += 1
+        count
+
+    # The entries still fresh at `now_ms`, in storage order.  Expired entries
+    # are left for lookup to remove.
+    pub fn snapshot(self: @Cache, now_ms: u64) -> Vec<CacheLine>
+        var out: Vec<CacheLine> = vec_new<CacheLine>()
+        for i in 0..self.entries.len
+            let entry: @CacheEntry = @self.entries[i]
+            let expires: u64 = entry.stored_at + entry.ttl_ms
+            if now_ms < expires
+                out.push(CacheLine {
+                    name: entry.name.clone(),
+                    qtype: entry.qtype,
+                    qclass: entry.qclass,
+                    kind: entry.kind,
+                    ttl_left_ms: expires - now_ms,
+                })
+        out
 
     # True when entry `i` is the key in `view`.
     fn matches(self: @Cache, i: i64, view: StrView, name: StrView, qtype: u16, qclass: u16) -> bool

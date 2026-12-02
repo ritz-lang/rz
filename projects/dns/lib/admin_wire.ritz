@@ -1,0 +1,378 @@
+# lib/admin_wire.ritz - the admin codec's fields, limits and sizes
+#
+# lib/admin's messages are built from the fields here.  Integers are
+# big-endian; a text is a u16 length and its bytes; a server is a family byte
+# (4 or 6), the address, a v6 scope id, and a u16 port; a list is a count
+# and its items.  The reader checks every length and count against its limit
+# and against what is left of the message before anything is read; the
+# writer refuses what the reader would refuse.  The size functions say what a
+# reply costs on the wire, so resolvd can fill one exchange slot and no more.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.build { out_text_name }
+import lib.cache { CacheLine }
+
+# The codec's version; a message of any other version is refused.
+pub const ADMIN_VERSION: u8 = 1
+
+# The largest message either side sends or accepts: the body of one slot of
+# the resolver exchange (harland driver_abi resolver.ritz SLOT_BODY_MAX).  A
+# status that would not fit lists what fits and says how much it left out; a
+# cache listing comes a page at a time.
+pub const MAX_ADMIN_MESSAGE: i64 = 4080
+
+# The most servers one rule or server list carries.
+pub const MAX_SERVERS: i64 = 8
+
+# The longest name or suffix text, in bytes.
+pub const MAX_TEXT: i64 = 255
+
+# The longest refusal reason, in bytes.
+pub const MAX_REASON: i64 = 1024
+
+# The most rules, profiles, suffixes per profile and cache lines a reply
+# carries.
+pub const MAX_RULES: i64 = 1024
+pub const MAX_PROFILES: i64 = 256
+pub const MAX_SUFFIXES: i64 = 256
+pub const MAX_CACHE_LINES: i64 = 65536
+
+const MAX_U32: i64 = 4294967295
+
+# Field widths, in bytes.
+pub const U8_LEN: i64 = 1
+pub const U16_LEN: i64 = 2
+pub const U32_LEN: i64 = 4
+pub const U64_LEN: i64 = 8
+const V4_ADDR_LEN: i64 = 4
+const V6_ADDR_LEN: i64 = 16
+
+# A server's family byte.
+enum AddrFamily: u8
+    V4 = 4
+    V6 = 6
+
+# An optional field's presence byte.
+enum Presence: u8
+    Absent = 0
+    Present = 1
+
+# Why a message could not be encoded or decoded.
+pub enum AdminCodecError
+    Truncated               # the message ends inside a field
+    TrailingBytes(i64)      # bytes after the last field: how many
+    BadVersion(u8)
+    UnknownOp(u8)
+    UnknownReply(u8)
+    UnknownRefusal(u8)
+    UnknownKind(u8)         # a cache line's kind byte
+    BadFamily(u8)           # a server's family byte
+    BadFlag(u8)             # a presence byte that is neither 0 nor 1
+    TextTooLong(i64)        # the text's length
+    TooMany(i64)            # a count over its limit
+    TooLong(i64)            # a message over MAX_ADMIN_MESSAGE: its length
+    OutOfRange(i64)         # a number the wire field cannot hold
+    NoServers               # a rule with no server
+    BadName                 # a name or suffix that is not a DNS name
+    Oom
+
+impl AdminCodecError
+    # The failure as one line, for a diagnostic.
+    pub fn describe(self: AdminCodecError) -> String
+        var out: String = string_new()
+        match self
+            Truncated => format_into(@&out, "the message is cut short")
+            TrailingBytes(n) => format_into(@&out, "{n} bytes after the message")
+            BadVersion(v) => format_into(@&out, "admin protocol version {v} is not {ADMIN_VERSION}")
+            UnknownOp(v) => format_into(@&out, "unknown request {v}")
+            UnknownReply(v) => format_into(@&out, "unknown reply {v}")
+            UnknownRefusal(v) => format_into(@&out, "unknown refusal {v}")
+            UnknownKind(v) => format_into(@&out, "unknown cache entry kind {v}")
+            BadFamily(v) => format_into(@&out, "unknown address family {v}")
+            BadFlag(v) => format_into(@&out, "presence flag {v} is not 0 or 1")
+            TextTooLong(n) => format_into(@&out, "a {n}-byte text is over its limit")
+            TooMany(n) => format_into(@&out, "{n} items is more than the message allows")
+            TooLong(n) => format_into(@&out, "a {n}-byte message is over {MAX_ADMIN_MESSAGE} bytes")
+            OutOfRange(n) => format_into(@&out, "{n} does not fit its field")
+            NoServers => format_into(@&out, "a rule needs at least one server")
+            BadName => format_into(@&out, "not a DNS name")
+            Oom => format_into(@&out, "out of memory")
+        out
+
+# True when `text` is a DNS name the query builder would accept.
+pub fn is_dns_name(text: StrView) -> bool
+    var scratch: Vec<u8> = vec_new<u8>()
+    match out_text_name(@&scratch, text)
+        Ok(_) => true
+        Err(_) => false
+
+# =============================================================================
+# Sizes
+# =============================================================================
+
+const HEADER_BYTES: i64 = U8_LEN + U8_LEN       # version and tag
+
+# The encoded bytes of a text.
+fn text_bytes(text: StrView) -> i64
+    U16_LEN + text.len
+
+# The encoded bytes of a server list.
+pub fn servers_wire_len(servers: [SocketAddr]) -> i64
+    var n: i64 = U8_LEN
+    for i in 0..servers.len
+        match servers[i].ip()
+            V4(_) =>
+                n += U8_LEN + V4_ADDR_LEN + U16_LEN
+            V6(_) =>
+                n += U8_LEN + V6_ADDR_LEN + U32_LEN + U16_LEN
+    n
+
+# The encoded bytes of a status reply with `default_servers` and no rule or
+# profile listed: the servers, the lease generation, the two totals and two
+# counts, the cache's size and capacity, and its hits and misses.
+pub fn status_fixed_len(default_servers: [SocketAddr]) -> i64
+    HEADER_BYTES + servers_wire_len(default_servers) + U64_LEN + U32_LEN * 4 +
+    U32_LEN * 2 + U64_LEN * 2
+
+# The encoded bytes one listed rule adds to a status reply.
+pub fn rule_wire_len(suffix: StrView, servers: [SocketAddr]) -> i64
+    text_bytes(suffix) + servers_wire_len(servers)
+
+# The encoded bytes one listed profile adds to a status reply: its name, id,
+# suffix count and suffixes.
+pub fn profile_wire_len(name: StrView, suffixes: [String]) -> i64
+    var n: i64 = text_bytes(name) + U32_LEN + U32_LEN
+    for i in 0..suffixes.len
+        n += text_bytes(suffixes[i].as_view())
+    n
+
+# The encoded bytes of a cache reply listing no line: the total, the start
+# and the count.
+pub fn cache_fixed_len() -> i64
+    HEADER_BYTES + U32_LEN * 3
+
+# The encoded bytes one listed cache line adds to a cache reply: the name,
+# type, class, kind and time left.
+pub fn cache_line_wire_len(line: @CacheLine) -> i64
+    text_bytes(line.name.as_view()) + U16_LEN + U16_LEN + U8_LEN + U64_LEN
+
+# =============================================================================
+# Writing
+# =============================================================================
+
+# One message being built.
+pub struct AdminWriter
+    out: Vec<u8>
+
+# A message that starts with the version and `tag`.
+pub fn admin_writer(tag: u8) -> Result<AdminWriter, AdminCodecError>
+    var w: AdminWriter = AdminWriter { out: vec_new<u8>() }
+    w.put_u8(ADMIN_VERSION)?
+    w.put_u8(tag)?
+    Ok(w)
+
+impl AdminWriter
+    # The message, refused over MAX_ADMIN_MESSAGE.
+    pub fn finish(self: AdminWriter) -> Result<Vec<u8>, AdminCodecError>
+        if self.out.len > MAX_ADMIN_MESSAGE
+            return Err(AdminCodecError.TooLong(self.out.len))
+        Ok(self.out)
+
+    pub fn put_u8(self: @&AdminWriter, v: u8) -> Result<(), AdminCodecError>
+        if not self.out.push(v)
+            return Err(AdminCodecError.Oom)
+        Ok(())
+
+    pub fn put_u16(self: @&AdminWriter, v: u16) -> Result<(), AdminCodecError>
+        self.put_u8((v >> 8) as u8)?
+        self.put_u8((v & 0xFF) as u8)
+
+    pub fn put_u32(self: @&AdminWriter, v: u32) -> Result<(), AdminCodecError>
+        self.put_u16((v >> 16) as u16)?
+        self.put_u16((v & 0xFFFF) as u16)
+
+    pub fn put_u64(self: @&AdminWriter, v: u64) -> Result<(), AdminCodecError>
+        self.put_u32((v >> 32) as u32)?
+        self.put_u32((v & 0xFFFFFFFF) as u32)
+
+    # `n` as a u32, refused when it is negative or does not fit.
+    pub fn put_u32_of(self: @&AdminWriter, n: i64) -> Result<(), AdminCodecError>
+        if n < 0 or n > MAX_U32
+            return Err(AdminCodecError.OutOfRange(n))
+        self.put_u32(n as u32)
+
+    # A list's length, refused over `limit`.
+    pub fn count(self: @&AdminWriter, n: i64, limit: i64) -> Result<(), AdminCodecError>
+        if n > limit
+            return Err(AdminCodecError.TooMany(n))
+        self.put_u32_of(n)
+
+    # An optional field's presence byte.
+    pub fn presence(self: @&AdminWriter, present: bool) -> Result<(), AdminCodecError>
+        let flag: Presence = if present then Presence.Present else Presence.Absent
+        self.put_u8(flag as u8)
+
+    # A text of at most `limit` bytes.
+    pub fn text(self: @&AdminWriter, text: StrView, limit: i64) -> Result<(), AdminCodecError>
+        if text.len > limit
+            return Err(AdminCodecError.TextTooLong(text.len))
+        self.put_u16(text.len as u16)?
+        if not self.out.push_span(span_from_strview(text))
+            return Err(AdminCodecError.Oom)
+        Ok(())
+
+    # A text that must be a DNS name.
+    pub fn name(self: @&AdminWriter, text: StrView) -> Result<(), AdminCodecError>
+        if not is_dns_name(text)
+            return Err(AdminCodecError.BadName)
+        self.text(text, MAX_TEXT)
+
+    fn server(self: @&AdminWriter, server: SocketAddr) -> Result<(), AdminCodecError>
+        match server.ip()
+            V4(ip) =>
+                self.put_u8(AddrFamily.V4 as u8)?
+                let octets: [4]u8 = ip.octets()
+                for i in 0..V4_ADDR_LEN
+                    self.put_u8(octets[i])?
+            V6(ip) =>
+                self.put_u8(AddrFamily.V6 as u8)?
+                let bytes: [16]u8 = ip.to_bytes()
+                for i in 0..V6_ADDR_LEN
+                    self.put_u8(bytes[i])?
+                self.put_u32(server.scope_id())?
+        self.put_u16(server.port())
+
+    # A count byte and the servers, at most MAX_SERVERS.
+    pub fn servers(self: @&AdminWriter, servers: [SocketAddr]) -> Result<(), AdminCodecError>
+        if servers.len > MAX_SERVERS
+            return Err(AdminCodecError.TooMany(servers.len))
+        self.put_u8(servers.len as u8)?
+        for i in 0..servers.len
+            self.server(servers[i])?
+        Ok(())
+
+# =============================================================================
+# Reading
+# =============================================================================
+
+# A cursor over one received message.  Texts it returns view the message.
+pub struct AdminReader
+    buf: Span<u8>           # the caller's message, which outlives the reader
+    pos: i64
+
+# A reader over `message`, past its version byte; refused when the message
+# is over MAX_ADMIN_MESSAGE or of another version.
+pub fn admin_reader(message: [u8]) -> Result<AdminReader, AdminCodecError>
+    if message.len > MAX_ADMIN_MESSAGE
+        return Err(AdminCodecError.TooLong(message.len))
+    var r: AdminReader = AdminReader { buf: message, pos: 0 }
+    let v: u8 = r.read_u8()?
+    if v != ADMIN_VERSION
+        return Err(AdminCodecError.BadVersion(v))
+    Ok(r)
+
+impl AdminReader
+    fn take(self: @&AdminReader, n: i64) -> Result<Span<u8>, AdminCodecError>
+        if n < 0 or n > self.buf.len - self.pos
+            return Err(AdminCodecError.Truncated)
+        let part: Span<u8> = self.buf.slice(self.pos, self.pos + n)
+        self.pos += n
+        Ok(part)
+
+    pub fn read_u8(self: @&AdminReader) -> Result<u8, AdminCodecError>
+        let part: Span<u8> = self.take(U8_LEN)?
+        Ok(part[0])
+
+    pub fn read_u16(self: @&AdminReader) -> Result<u16, AdminCodecError>
+        let part: Span<u8> = self.take(U16_LEN)?
+        Ok(((part[0] as u16) << 8) | (part[1] as u16))
+
+    pub fn read_u32(self: @&AdminReader) -> Result<u32, AdminCodecError>
+        let hi: u32 = self.read_u16()? as u32
+        let lo: u32 = self.read_u16()? as u32
+        Ok((hi << 16) | lo)
+
+    pub fn read_u64(self: @&AdminReader) -> Result<u64, AdminCodecError>
+        let hi: u64 = self.read_u32()? as u64
+        let lo: u64 = self.read_u32()? as u64
+        Ok((hi << 32) | lo)
+
+    # An optional field's presence byte: true for present.
+    pub fn present(self: @&AdminReader) -> Result<bool, AdminCodecError>
+        let flag: u8 = self.read_u8()?
+        let presence: Presence = match Presence.from(flag)
+            Some(p) => p
+            None => return Err(AdminCodecError.BadFlag(flag))
+        match presence
+            Present => Ok(true)
+            Absent => Ok(false)
+
+    # A list's length, refused over `limit`.
+    pub fn count(self: @&AdminReader, limit: i64) -> Result<i64, AdminCodecError>
+        let n: i64 = self.read_u32()? as i64
+        if n > limit
+            return Err(AdminCodecError.TooMany(n))
+        Ok(n)
+
+    # A text of at most `limit` bytes, viewing the message.
+    pub fn text(self: @&AdminReader, limit: i64) -> Result<StrView, AdminCodecError>
+        let len: i64 = self.read_u16()? as i64
+        if len > limit
+            return Err(AdminCodecError.TextTooLong(len))
+        let bytes: Span<u8> = self.take(len)?
+        Ok(bytes.as_strview())
+
+    # A text of at most `limit` bytes, copied out of the message.
+    pub fn owned_text(self: @&AdminReader, limit: i64) -> Result<String, AdminCodecError>
+        let view: StrView = self.text(limit)?
+        Ok(string_from(view))
+
+    # A text that must be a DNS name, viewing the message.
+    pub fn name(self: @&AdminReader) -> Result<StrView, AdminCodecError>
+        let text: StrView = self.text(MAX_TEXT)?
+        if not is_dns_name(text)
+            return Err(AdminCodecError.BadName)
+        Ok(text)
+
+    fn server(self: @&AdminReader) -> Result<SocketAddr, AdminCodecError>
+        let byte: u8 = self.read_u8()?
+        let family: AddrFamily = match AddrFamily.from(byte)
+            Some(f) => f
+            None => return Err(AdminCodecError.BadFamily(byte))
+        match family
+            V4 =>
+                let b: Span<u8> = self.take(V4_ADDR_LEN)?
+                let ip: IpAddr = IpAddr.V4(Ipv4Addr.from_octets([b[0], b[1], b[2], b[3]]))
+                Ok(SocketAddr.new(ip, self.read_u16()?))
+            V6 =>
+                let b: Span<u8> = self.take(V6_ADDR_LEN)?
+                var bytes: [16]u8 = [0; 16]
+                for i in 0..V6_ADDR_LEN
+                    bytes[i] = b[i]
+                let scope: u32 = self.read_u32()?
+                let ip: IpAddr = IpAddr.V6(Ipv6Addr.from_bytes(bytes))
+                Ok(SocketAddr.with_scope(ip, self.read_u16()?, scope))
+
+    # A count byte and that many servers, at most MAX_SERVERS.
+    pub fn servers(self: @&AdminReader) -> Result<Vec<SocketAddr>, AdminCodecError>
+        let n: i64 = self.read_u8()? as i64
+        if n > MAX_SERVERS
+            return Err(AdminCodecError.TooMany(n))
+        var out: Vec<SocketAddr> = vec_new<SocketAddr>()
+        for i in 0..n
+            out.push(self.server()?)
+        Ok(out)
+
+    # Refuse bytes after the last field.
+    pub fn finish(self: @&AdminReader) -> Result<(), AdminCodecError>
+        let left: i64 = self.buf.len - self.pos
+        if left != 0
+            return Err(AdminCodecError.TrailingBytes(left))
+        Ok(())

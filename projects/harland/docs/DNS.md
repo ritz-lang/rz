@@ -228,17 +228,33 @@ n is the `[[profile]]` whose `id` is n; a number no profile has is refused.
 Number 0 is `default`, which may ask for any name unless the file declares
 its own `default` with `id = 0`.
 
-`resolvctl` uses the admin right on the resolver capability for changes:
+`/bin/resolvctl` shows and changes resolvd's live state over the admin
+channel:
 
 ```text
-resolvctl status
-resolvctl reload                 # re-read /etc/resolve.toml
-resolvctl servers add 192.0.2.53
-resolvctl split add corp.example.com 10.0.0.53
+resolvctl status                          # servers, lease generation, rules, profiles, cache
+resolvctl rule add corp.example.com 10.0.0.53 10.0.0.54:5353
+resolvctl rule del corp.example.com
+resolvctl flush [www.example.com]         # one name's cached answers, or all
+resolvctl cache                           # the fresh cached answers
+resolvctl reload                          # re-read /etc/resolve.toml
 ```
 
-`resolvctl` writes `/etc/resolve.toml` through its filesystem capability and
-asks `resolvd` to reload; without the admin right the request is refused.
+Rule changes and flushes are in-memory and last until the next `reload`; the
+file is never written. `reload` installs the file as start does (rules,
+profiles, knobs, hosts file), keeps the DHCP lease's servers when the file
+defers to the lease, and changes nothing when the file or its hosts file
+does not load: resolvctl prints the error with its line and exits 1.
+
+The admin channel is a `ResolverAttach(admin=1)` exchange, which needs WRITE
+on the caller's resolver capability. A process narrowed by `confine` holds a
+READ-only capability, so the kernel refuses the attach and resolvctl prints a
+permission error and exits 1. The messages are `projects/dns` `lib/admin.ritz`
+(a version byte, a tag, typed fields, each reply at most one exchange slot:
+a status lists the rules and profiles that fit and counts the rest, the
+cache comes a page at a time); `lib/admin_serve.ritz` is what resolvd does
+with each; `lib/ctl.ritz` is resolvctl's command line and output. Exit
+statuses: 0 done, 1 refused, 2 usage, 3 resolvd unavailable.
 
 ## The resolver channel
 

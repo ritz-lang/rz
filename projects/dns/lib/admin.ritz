@@ -1,0 +1,412 @@
+# lib/admin.ritz - the resolvd admin channel: typed requests and replies
+#
+# `resolvctl` asks `resolvd` to show or change its live state over the admin
+# channel (projects/harland/docs/DNS.md).  This module is the messages both
+# ends share, their encoding, and the channel trait the client runs over;
+# the fields they are built from are lib/admin_wire, and what a request does
+# to the resolver is lib/admin_serve.
+#
+# A message is a version byte, a tag byte and the tag's fields, and must end
+# where its last field ends.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.admin_wire {
+    AdminCodecError, AdminReader, AdminWriter, MAX_CACHE_LINES, MAX_PROFILES,
+    MAX_REASON, MAX_RULES, MAX_SUFFIXES, MAX_TEXT, admin_reader, admin_writer,
+}
+import lib.cache { CacheLine, CachedKind }
+
+# A request's tag byte.
+enum Op: u8
+    Status = 1
+    RuleAdd = 2
+    RuleDel = 3
+    Flush = 4
+    Cache = 5
+    Reload = 6
+
+# A reply's tag byte.
+enum ReplyTag: u8
+    Done = 1
+    Flushed = 2
+    Status = 3
+    Cache = 4
+    Refused = 5
+
+# A refusal's code byte.
+enum Refusal: u8
+    NotAdmin = 1
+    BadRequest = 2
+    NoSuchRule = 3
+    BadConfig = 4
+
+# A cache line's kind byte.
+enum KindByte: u8
+    Answer = 1
+    NxDomain = 2
+    NoData = 3
+
+# One thing resolvctl asks resolvd to do.  Texts view the caller's argv or
+# the received message, which must outlive the request.
+pub enum AdminRequest
+    Status                              # report the live state
+    RuleAdd(StrView, Vec<SocketAddr>)   # suffix, servers in preference order
+    RuleDel(StrView)                    # suffix
+    Flush(Option<StrView>)              # one name's entries, or every entry
+    Cache(i64)                          # list fresh cache entries from this index
+    Reload                              # re-read /etc/resolve.toml
+
+# Why resolvd refused a request.
+pub enum AdminError
+    NotAdmin                # the channel carries no admin right
+    BadRequest              # the request did not decode
+    NoSuchRule(String)      # rule del of a suffix with no rule
+    BadConfig(String)       # reload found the file unusable: the reason
+
+# One shared split-DNS rule as status reports it.
+pub struct RuleReport
+    suffix: String          # canonical
+    servers: Vec<SocketAddr>
+
+# One client profile as status reports it.
+pub struct ProfileReport
+    name: String
+    number: u32             # the id a process is spawned with
+    suffixes: Vec<String>   # canonical
+
+# resolvd's live state: the servers, the rules and profiles, the cache.
+pub struct StatusReport
+    default_servers: Vec<SocketAddr>    # the lease's, or the config's
+    lease_generation: u64
+    rules: Vec<RuleReport>              # the first rules that fit
+    rules_total: i64                    # every rule, listed or not
+    profiles: Vec<ProfileReport>        # the first profiles that fit
+    profiles_total: i64
+    cache_entries: i64
+    cache_capacity: i64
+    hits: u64
+    misses: u64
+
+# One page of the cache entries still fresh when resolvd answered.
+pub struct CacheDump
+    total: i64              # the fresh entries at the time of the answer
+    start: i64              # the index of `lines[0]` among them
+    lines: Vec<CacheLine>
+
+# resolvd's answer to one request.
+pub enum AdminReply
+    Done                    # rule add, rule del, reload
+    Flushed(i64)            # the entries dropped
+    Status(StatusReport)
+    Cache(CacheDump)
+    Refused(AdminError)
+
+impl AdminError
+    # The refusal as one line, for resolvctl's diagnostic.
+    pub fn describe(self: AdminError) -> String
+        match self
+            NotAdmin =>
+                String.from("permission denied: this process holds no resolver admin right")
+            BadRequest =>
+                String.from("resolvd could not read the request")
+            NoSuchRule(suffix) =>
+                var out: String = string_new()
+                format_into(@&out, "no rule for '{suffix.as_view()}'")
+                out
+            BadConfig(why) =>
+                why
+
+# The channel resolvctl sends a request over: one encoded request in, the
+# encoded reply out.  resolvd's admin channel is the real one; a test
+# supplies a fake.
+pub trait AdminChannel
+    fn call(self: @&Self, request: [u8]) -> Result<Vec<u8>, AdminCallError>
+
+# Why a call over the admin channel produced no reply.
+pub enum AdminCallError
+    NotPermitted            # this process holds no resolver admin right
+    Unavailable             # resolvd is not running, or exited mid-call
+    Busy                    # resolvd took no new client just now
+    Timeout                 # resolvd did not answer in time
+    Io(Errno)               # the channel's calls failed
+    Codec(AdminCodecError)  # a request or reply that does not encode or decode
+
+impl AdminCallError
+    # The failure as one line, for resolvctl's diagnostic.
+    pub fn describe(self: AdminCallError) -> String
+        var out: String = string_new()
+        match self
+            NotPermitted =>
+                format_into(@&out, "permission denied: this process holds no resolver admin right")
+            Unavailable =>
+                format_into(@&out, "resolvd is not running")
+            Busy =>
+                format_into(@&out, "resolvd is busy; try again")
+            Timeout =>
+                format_into(@&out, "resolvd did not answer")
+            Io(e) =>
+                format_into(@&out, "the admin channel failed: {e.message()}")
+            Codec(e) =>
+                let why: String = e.describe()
+                format_into(@&out, "bad admin message: {why.as_view()}")
+        out
+
+# Send `request` over `channel` and decode resolvd's reply.
+pub fn admin_call<C: AdminChannel>(
+    channel: @&C, request: @AdminRequest
+) -> Result<AdminReply, AdminCallError>
+    let wire: Vec<u8> = match request.encode()
+        Ok(bytes) => bytes
+        Err(e) => return Err(AdminCallError.Codec(e))
+    let answer: Vec<u8> = channel.call(span_from_vec<u8>(@wire))?
+    match AdminReply.decode(span_from_vec<u8>(@answer))
+        Ok(reply) => Ok(reply)
+        Err(e) => Err(AdminCallError.Codec(e))
+
+# =============================================================================
+# Requests
+# =============================================================================
+
+impl AdminRequest
+    # The request as one message.
+    pub fn encode(self: @AdminRequest) -> Result<Vec<u8>, AdminCodecError>
+        match *self
+            Status =>
+                let w: AdminWriter = admin_writer(Op.Status as u8)?
+                w.finish()
+            RuleAdd(suffix, servers) =>
+                var w: AdminWriter = admin_writer(Op.RuleAdd as u8)?
+                w.name(suffix)?
+                if servers.len == 0
+                    return Err(AdminCodecError.NoServers)
+                w.servers(span_from_vec<SocketAddr>(@servers))?
+                w.finish()
+            RuleDel(suffix) =>
+                var w: AdminWriter = admin_writer(Op.RuleDel as u8)?
+                w.name(suffix)?
+                w.finish()
+            Flush(name) =>
+                var w: AdminWriter = admin_writer(Op.Flush as u8)?
+                match name
+                    Some(text) =>
+                        w.presence(true)?
+                        w.name(text)?
+                    None =>
+                        w.presence(false)?
+                w.finish()
+            Cache(start) =>
+                var w: AdminWriter = admin_writer(Op.Cache as u8)?
+                w.put_u32_of(start)?
+                w.finish()
+            Reload =>
+                let w: AdminWriter = admin_writer(Op.Reload as u8)?
+                w.finish()
+
+    # The request in `message`.  Its texts view `message`.
+    pub fn decode(message: [u8]) -> Result<AdminRequest, AdminCodecError>
+        var r: AdminReader = admin_reader(message)?
+        let byte: u8 = r.read_u8()?
+        let op: Op = match Op.from(byte)
+            Some(o) => o
+            None => return Err(AdminCodecError.UnknownOp(byte))
+        let request: AdminRequest = match op
+            Status => AdminRequest.Status
+            RuleAdd =>
+                let suffix: StrView = r.name()?
+                let servers: Vec<SocketAddr> = r.servers()?
+                if servers.len == 0
+                    return Err(AdminCodecError.NoServers)
+                AdminRequest.RuleAdd(suffix, servers)
+            RuleDel => AdminRequest.RuleDel(r.name()?)
+            Flush =>
+                if r.present()?
+                    AdminRequest.Flush(Some(r.name()?))
+                else
+                    AdminRequest.Flush(None)
+            Cache => AdminRequest.Cache(r.read_u32()? as i64)
+            Reload => AdminRequest.Reload
+        r.finish()?
+        Ok(request)
+
+# =============================================================================
+# Replies
+# =============================================================================
+
+impl AdminReply
+    # The reply as one message.
+    pub fn encode(self: @AdminReply) -> Result<Vec<u8>, AdminCodecError>
+        match *self
+            Done =>
+                let w: AdminWriter = admin_writer(ReplyTag.Done as u8)?
+                w.finish()
+            Flushed(count) =>
+                var w: AdminWriter = admin_writer(ReplyTag.Flushed as u8)?
+                w.put_u32_of(count)?
+                w.finish()
+            Status(report) =>
+                var w: AdminWriter = admin_writer(ReplyTag.Status as u8)?
+                write_status(@&w, @report)?
+                w.finish()
+            Cache(dump) =>
+                var w: AdminWriter = admin_writer(ReplyTag.Cache as u8)?
+                write_cache(@&w, @dump)?
+                w.finish()
+            Refused(error) =>
+                var w: AdminWriter = admin_writer(ReplyTag.Refused as u8)?
+                write_refusal(@&w, @error)?
+                w.finish()
+
+    # The reply in `message`, owning everything it carries.
+    pub fn decode(message: [u8]) -> Result<AdminReply, AdminCodecError>
+        var r: AdminReader = admin_reader(message)?
+        let byte: u8 = r.read_u8()?
+        let tag: ReplyTag = match ReplyTag.from(byte)
+            Some(t) => t
+            None => return Err(AdminCodecError.UnknownReply(byte))
+        let reply: AdminReply = match tag
+            Done => AdminReply.Done
+            Flushed => AdminReply.Flushed(r.read_u32()? as i64)
+            Status => AdminReply.Status(read_status(@&r)?)
+            Cache => AdminReply.Cache(read_cache(@&r)?)
+            Refused => AdminReply.Refused(read_refusal(@&r)?)
+        r.finish()?
+        Ok(reply)
+
+fn write_status(w: @&AdminWriter, report: @StatusReport) -> Result<(), AdminCodecError>
+    w.servers(span_from_vec<SocketAddr>(@report.default_servers))?
+    w.put_u64(report.lease_generation)?
+    w.put_u32_of(report.rules_total)?
+    w.put_u32_of(report.profiles_total)?
+    w.count(report.rules.len, MAX_RULES)?
+    for i in 0..report.rules.len
+        w.text(report.rules[i].suffix.as_view(), MAX_TEXT)?
+        w.servers(span_from_vec<SocketAddr>(@report.rules[i].servers))?
+    w.count(report.profiles.len, MAX_PROFILES)?
+    for i in 0..report.profiles.len
+        let profile: @ProfileReport = @report.profiles[i]
+        w.text(profile.name.as_view(), MAX_TEXT)?
+        w.put_u32(profile.number)?
+        w.count(profile.suffixes.len, MAX_SUFFIXES)?
+        for j in 0..profile.suffixes.len
+            w.text(profile.suffixes[j].as_view(), MAX_TEXT)?
+    w.put_u32_of(report.cache_entries)?
+    w.put_u32_of(report.cache_capacity)?
+    w.put_u64(report.hits)?
+    w.put_u64(report.misses)
+
+fn read_status(r: @&AdminReader) -> Result<StatusReport, AdminCodecError>
+    var report: StatusReport = StatusReport {
+        default_servers: r.servers()?,
+        lease_generation: r.read_u64()?,
+        rules: vec_new<RuleReport>(),
+        rules_total: r.read_u32()? as i64,
+        profiles: vec_new<ProfileReport>(),
+        profiles_total: r.read_u32()? as i64,
+        cache_entries: 0,
+        cache_capacity: 0,
+        hits: 0,
+        misses: 0,
+    }
+    let rule_count: i64 = r.count(MAX_RULES)?
+    for i in 0..rule_count
+        let suffix: String = r.owned_text(MAX_TEXT)?
+        let servers: Vec<SocketAddr> = r.servers()?
+        report.rules.push(RuleReport { suffix: suffix, servers: servers })
+    let profile_count: i64 = r.count(MAX_PROFILES)?
+    for i in 0..profile_count
+        var profile: ProfileReport = ProfileReport {
+            name: r.owned_text(MAX_TEXT)?,
+            number: r.read_u32()?,
+            suffixes: vec_new<String>(),
+        }
+        let suffix_count: i64 = r.count(MAX_SUFFIXES)?
+        for j in 0..suffix_count
+            profile.suffixes.push(r.owned_text(MAX_TEXT)?)
+        report.profiles.push(profile)
+    report.cache_entries = r.read_u32()? as i64
+    report.cache_capacity = r.read_u32()? as i64
+    report.hits = r.read_u64()?
+    report.misses = r.read_u64()?
+    Ok(report)
+
+fn write_cache(w: @&AdminWriter, dump: @CacheDump) -> Result<(), AdminCodecError>
+    w.put_u32_of(dump.total)?
+    w.put_u32_of(dump.start)?
+    w.count(dump.lines.len, MAX_CACHE_LINES)?
+    for i in 0..dump.lines.len
+        let line: @CacheLine = @dump.lines[i]
+        w.text(line.name.as_view(), MAX_TEXT)?
+        w.put_u16(line.qtype)?
+        w.put_u16(line.qclass)?
+        w.put_u8(kind_byte(line.kind) as u8)?
+        w.put_u64(line.ttl_left_ms)?
+    Ok(())
+
+fn read_cache(r: @&AdminReader) -> Result<CacheDump, AdminCodecError>
+    var dump: CacheDump = CacheDump {
+        total: r.read_u32()? as i64,
+        start: r.read_u32()? as i64,
+        lines: vec_new<CacheLine>(),
+    }
+    let count: i64 = r.count(MAX_CACHE_LINES)?
+    for i in 0..count
+        let name: String = r.owned_text(MAX_TEXT)?
+        let qtype: u16 = r.read_u16()?
+        let qclass: u16 = r.read_u16()?
+        let kind: CachedKind = kind_of(r.read_u8()?)?
+        let ttl_left_ms: u64 = r.read_u64()?
+        dump.lines.push(CacheLine {
+            name: name,
+            qtype: qtype,
+            qclass: qclass,
+            kind: kind,
+            ttl_left_ms: ttl_left_ms,
+        })
+    Ok(dump)
+
+fn kind_byte(kind: CachedKind) -> KindByte
+    match kind
+        Answer => KindByte.Answer
+        NxDomain => KindByte.NxDomain
+        NoData => KindByte.NoData
+
+fn kind_of(byte: u8) -> Result<CachedKind, AdminCodecError>
+    let kind: KindByte = match KindByte.from(byte)
+        Some(k) => k
+        None => return Err(AdminCodecError.UnknownKind(byte))
+    match kind
+        Answer => Ok(CachedKind.Answer)
+        NxDomain => Ok(CachedKind.NxDomain)
+        NoData => Ok(CachedKind.NoData)
+
+fn write_refusal(w: @&AdminWriter, error: @AdminError) -> Result<(), AdminCodecError>
+    match *error
+        NotAdmin =>
+            w.put_u8(Refusal.NotAdmin as u8)
+        BadRequest =>
+            w.put_u8(Refusal.BadRequest as u8)
+        NoSuchRule(suffix) =>
+            w.put_u8(Refusal.NoSuchRule as u8)?
+            w.text(suffix.as_view(), MAX_TEXT)
+        BadConfig(why) =>
+            w.put_u8(Refusal.BadConfig as u8)?
+            w.text(why.as_view(), MAX_REASON)
+
+fn read_refusal(r: @&AdminReader) -> Result<AdminError, AdminCodecError>
+    let byte: u8 = r.read_u8()?
+    let code: Refusal = match Refusal.from(byte)
+        Some(c) => c
+        None => return Err(AdminCodecError.UnknownRefusal(byte))
+    match code
+        NotAdmin => Ok(AdminError.NotAdmin)
+        BadRequest => Ok(AdminError.BadRequest)
+        NoSuchRule => Ok(AdminError.NoSuchRule(r.owned_text(MAX_TEXT)?))
+        BadConfig => Ok(AdminError.BadConfig(r.owned_text(MAX_REASON)?))

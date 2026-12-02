@@ -31,6 +31,12 @@ rdata are bounds into it, and a failed parse frees everything it built.
   and a stream transport: a truncated answer is asked again over the stream.
 - `lib/drain.ritz`: releasing a `Vec`'s owning elements from an owner's `Drop`.
 - `lib/reverse.ritz`: the `in-addr.arpa` / `ip6.arpa` name for `dig -x`.
+- `lib/admin.ritz`, `lib/admin_wire.ritz`: resolvd's admin channel messages
+  (status, rule add/del, flush, cache, reload) and the fields, limits and
+  wire sizes they are built from.
+- `lib/admin_serve.ritz`: what resolvd does with each admin request.
+- `lib/ctl.ritz`: `resolvctl`'s command line, output and exit statuses; the
+  Harland binary is `projects/indium/user/resolvctl.ritz`.
 
 The lookup half is Linux userspace, over ritzlib's UDP and TCP sockets:
 
