@@ -91,7 +91,7 @@ SEMA_TYPE = SRC / "sema_type.ritz"
 # #5054 added one: ir.line_helpers_used flags a buffered fd print's
 # @__ritz_fmt_line_push / @__ritz_fmt_line_flush helpers, which emit_module
 # defines once when a print lowered to them.  Lowering state, reset per module.
-MEASURED_FIELDS = 83
+MEASURED_FIELDS = 82
 
 # AGAST #4697: EmitterState is these four parts (field -> struct), the
 # dispatch seam and the hooks.  Each part is a struct in emitter_core.ritz.
