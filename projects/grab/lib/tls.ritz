@@ -1,0 +1,105 @@
+# lib/tls.ritz - grab's HTTPS transport.
+#
+# `TlsConn` is a verified TLS 1.3 session over the connected socket, as an
+# http.stream.Stream; grab's HTTP client runs over it unchanged. Roots come
+# from `--cacert`, or the system bundle when there is none; `-k` is the one
+# explicitly named way to skip verification.
+
+import ritzlib.errno { Errno }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import http.stream { Stream, StreamError, TcpStream }
+import cryptosec.ca_store { CaStore }
+import cryptosec.tls13_stream
+
+# A TCP socket seen as the byte stream cryptosec's TlsStream reads and writes.
+struct TcpBytes
+    inner: TcpStream
+
+impl Read for TcpBytes
+    fn read(self: @&TcpBytes, buf: [u8]) -> Result<i64, Errno>
+        match self.inner.read(buf)
+            Ok(n) => Ok(n)
+            Err(why) =>
+                match why
+                    Failed(e) => Err(e)
+                    Closed => Ok(0)
+
+impl Write for TcpBytes
+    fn write_all(self: @&TcpBytes, data: [u8]) -> Result<(), Errno>
+        match self.inner.write_all(data)
+            Ok(_) => Ok(())
+            Err(why) =>
+                match why
+                    Failed(e) => Err(e)
+                    Closed => Err(Errno.ConnReset)
+
+# A TLS session as http.stream.Stream. An alert after the handshake ends the
+# connection, which is what the HTTP client sees as a closed stream.
+pub struct TlsConn
+    inner: TlsStream<TcpBytes>
+
+impl Stream for TlsConn
+    fn read(self: @&TlsConn, buf: [u8]) -> Result<i64, StreamError>
+        match self.inner.read(buf)
+            Ok(n) => Ok(n)
+            Err(e) => Err(stream_error(e))
+
+    fn write_all(self: @&TlsConn, data: [u8]) -> Result<(), StreamError>
+        match self.inner.write(data)
+            Ok(_) => Ok(())
+            Err(e) => Err(stream_error(e))
+
+fn stream_error(e: TlsError) -> StreamError
+    match e
+        Io(err) => StreamError.Failed(err)
+        _ => StreamError.Closed
+
+# Why setting up the TLS half of a connection failed.
+pub enum TlsSetupError
+    CertificateStore(String)   # --cacert or the system bundle could not load
+    Handshake(TlsError)        # the handshake or verification failed
+
+# How the server's certificate is checked. `-k` and `--cacert` are exclusive,
+# so the type cannot hold both.
+pub enum Trust
+    System                     # the system trust store
+    Bundle(StrView)            # --cacert FILE, in place of the system store
+    Insecure                   # no chain, hostname or date check
+
+# Wrap a connected socket in a TLS session. The socket moves into the
+# session; a verified session also owns the roots it loaded.
+pub fn secure_conn(
+    stream: TcpStream, server_name: StrView, trust: Trust
+) -> Result<TlsConn, TlsSetupError>
+    match trust
+        Insecure =>
+            let bytes: TcpBytes = TcpBytes { inner: stream }
+            match tls_stream_connect_insecure(bytes, server_name)
+                Ok(inner) => Ok(TlsConn { inner: inner })
+                Err(e) => Err(TlsSetupError.Handshake(e))
+        System =>
+            let roots: CaStore = match CaStore.load_system()
+                Ok(store) => store
+                Err(e) => return Err(TlsSetupError.CertificateStore(e.describe()))
+            verified(stream, server_name, roots)
+        Bundle(path) =>
+            var store: CaStore = CaStore.new()
+            match store.load_pem_file(path)
+                Ok(_) => verified(stream, server_name, store)
+                Err(e) => Err(TlsSetupError.CertificateStore(e.describe()))
+
+fn verified(
+    stream: TcpStream, server_name: StrView, roots: CaStore
+) -> Result<TlsConn, TlsSetupError>
+    let bytes: TcpBytes = TcpBytes { inner: stream }
+    match tls_stream_connect(bytes, server_name, roots)
+        Ok(inner) => Ok(TlsConn { inner: inner })
+        Err(e) => Err(TlsSetupError.Handshake(e))
+
+# The warning to print when -k turns verification off, even when the fetch
+# succeeds: the option is for tests, and the caller should know it ran.
+pub fn insecure_warning() -> StrView
+    "grab: WARNING: TLS certificate verification is disabled (--insecure)\n"

@@ -5,11 +5,12 @@
 # Wire names the method, body and range that request carries; a 206 is held
 # to its Content-Range and a 416 is its own failure. `fetch` is the redirect
 # loop: it reads a -T upload, plans a -C continuation from the local file,
-# resolves the URL, opens a TCP connection, exchanges one message, and
-# either follows a Location on a fresh connection or returns the decoded
-# body. Resolution is getaddrinfo-free: an IP-literal host is used as it is;
-# a reg-name has no resolver on Linux yet, so it is a clean Resolve error,
-# never a crash.
+# resolves the URL, opens a TCP connection (TLS over it for https),
+# exchanges one message, and either follows a Location on a fresh connection
+# or returns the decoded body. An https -> http redirect is refused unless
+# --allow-downgrade names it. Resolution is getaddrinfo-free: an IP-literal
+# host is used as it is; a reg-name has no resolver on Linux yet, so it is a
+# clean Resolve error, never a crash.
 
 import ritzlib.errno { Errno }
 import ritzlib.fd { fd_stderr }
@@ -31,6 +32,8 @@ import http.limits { H1_MAX_DECOMPRESSED_BODY }
 import http.message { HttpError, Method, Request, Response }
 import http.stream { Stream, StreamError, TcpStream }
 
+import cryptosec.tls13_stream { TlsError }
+
 import lib.exit { ExitCode }
 import lib.options { BodyKind, Header, Options }
 import lib.output { meter_enabled, render_progress }
@@ -41,6 +44,7 @@ import lib.protocol {
     request_target,
 }
 import lib.resume { Plan, plan }
+import lib.tls { TlsConn, TlsSetupError, Trust, secure_conn }
 
 # How often the meter redraws while a body downloads, in milliseconds.
 const PROGRESS_INTERVAL_MS: i64 = 200
@@ -50,8 +54,7 @@ const PROGRESS_INTERVAL_MS: i64 = 200
 pub enum FetchError
     BadUrl(String)                 # Url.parse refused the text; describes why
     BadRedirect(String)            # a Location that would not join; the Location
-    UnsupportedScheme(String)      # not http (https gets its own variant)
-    HttpsUnsupported               # G7 (#5297) has not landed yet
+    UnsupportedScheme(String)      # not http or https
     NoAuthority                    # a relative reference, or an empty host
     Unresolved(String)             # a reg-name: Linux has no resolver wired yet
     UnsupportedAddress             # an IPv6 literal: ritzlib net is IPv4-only
@@ -64,6 +67,9 @@ pub enum FetchError
     BadContentRange(String)        # a 206 whose Content-Range is not what we asked
     RangeNotSatisfiable            # 416: the server cannot give that range
     LocalFile(String)              # -T or -C could not read the local file
+    CertStore(String)              # --cacert or the system roots did not load
+    Tls(TlsError)                  # the handshake or verification failed
+    DowngradeRefused               # an https -> http redirect without the opt-in
 
 impl FetchError
     # One line for stderr.
@@ -81,10 +87,8 @@ impl FetchError
             UnsupportedScheme(scheme) =>
                 var out: String = string_from("unsupported URL scheme '")
                 out.push_str(scheme.as_view())
-                out.push_str("' (only http; HTTPS lands in G7)")
+                out.push_str("' (only http and https)")
                 out
-            HttpsUnsupported =>
-                string_from("HTTPS not yet supported (G7)")
             NoAuthority =>
                 string_from("the URL has no host")
             Unresolved(host) =>
@@ -137,6 +141,18 @@ impl FetchError
                 var out: String = string_from("local file: ")
                 out.push_str(why.as_view())
                 out
+            CertStore(why) =>
+                var out: String = string_from("cannot load trusted certificates: ")
+                out.push_str(why.as_view())
+                out
+            Tls(why) =>
+                var out: String = string_from("TLS: ")
+                out.push_str(why.describe().as_view())
+                out
+            DowngradeRefused =>
+                string_from(
+                    "refusing to redirect from https to http (pass --allow-downgrade to permit it)"
+                )
 
     # The exit code this failure maps to. A read or connect cut short by
     # --max-time is TimedOut: a blocking socket read stopped by SO_RCVTIMEO
@@ -145,7 +161,6 @@ impl FetchError
         match self
             BadUrl(_) => ExitCode.Usage
             UnsupportedScheme(_) => ExitCode.Usage
-            HttpsUnsupported => ExitCode.Usage
             NoAuthority => ExitCode.Usage
             BadRedirect(_) => ExitCode.Protocol
             Unresolved(_) => ExitCode.Resolve
@@ -161,11 +176,16 @@ impl FetchError
             BadContentRange(_) => ExitCode.Protocol
             RangeNotSatisfiable => ExitCode.Protocol
             LocalFile(_) => ExitCode.Usage
+            CertStore(_) => ExitCode.Tls
+            Tls(why) =>
+                if tls_timed_out(why) then ExitCode.TimedOut else ExitCode.Tls
+            DowngradeRefused => ExitCode.Protocol
 
-# Where to connect: an IPv4 literal and a port.
+# Where to connect: an IPv4 literal, a port, and whether the scheme is TLS.
 struct ResolvedAddr
     host: String
     port: i32
+    tls: bool
 
 # One request's method, body and range. The body borrows the caller's bytes,
 # so the same Wire can be rebuilt for each redirect hop at no copy.
@@ -405,7 +425,6 @@ pub fn fetch(url_text: StrView, opts: @Options) -> Result<Fetched, FetchError>
                     Ok(_) => pass
                     Err(why) => return Err(FetchError.Connect(why))
             None => pass
-        var client: Client<TcpStream> = client_new(stream)
         let wire: Wire = Wire {
             method: method,
             body: payload,
@@ -413,7 +432,7 @@ pub fn fetch(url_text: StrView, opts: @Options) -> Result<Fetched, FetchError>
             range: range,
             if_range: if_range,
         }
-        let result: Exchange = exchange(@&client, @url, wire, opts)?
+        let result: Exchange = hop_exchange(stream, @target, @url, wire, opts)?
         match result
             Exchange.Redirect { status, location } =>
                 redirects += 1
@@ -422,6 +441,8 @@ pub fn fetch(url_text: StrView, opts: @Options) -> Result<Fetched, FetchError>
                 let next: Url = match url.join(location.as_view())
                     Ok(joined) => joined.normalise()
                     Err(_) => return Err(FetchError.BadRedirect(location))
+                if is_https(@url) and not is_https(@next) and not opts.allow_downgrade
+                    return Err(FetchError.DowngradeRefused)
                 url = next
                 let after: Method = redirect_method(status, method)
                 if after.code() != method.code()
@@ -445,30 +466,68 @@ pub fn fetch(url_text: StrView, opts: @Options) -> Result<Fetched, FetchError>
 # The connect address for `url`: an IPv4 literal, or the error that says why
 # there is none. Runs before any socket is opened.
 fn resolve_host(url: @Url) -> Result<ResolvedAddr, FetchError>
-    match url.scheme()
+    let tls: bool = match url.scheme()
         Some(scheme) =>
             if scheme.eq("http")
-                pass
+                false
             else if scheme.eq("https")
-                return Err(FetchError.HttpsUnsupported)
+                true
             else
                 return Err(FetchError.UnsupportedScheme(String.from(scheme)))
         None => return Err(FetchError.NoAuthority)
     if not url.has_authority()
         return Err(FetchError.NoAuthority)
-    let port_value: u16 = url.port().unwrap_or(80)
+    let default_port: u16 = if tls then 443 else 80
+    let port_value: u16 = url.port().unwrap_or(default_port)
     let port: i32 = port_value as i32
     match url.host_addr()
         Some(ip) =>
             match ip
                 IpAddr.V4(v4) =>
                     let host: String = v4.to_string()
-                    Ok(ResolvedAddr { host: host, port: port })
+                    Ok(ResolvedAddr { host: host, port: port, tls: tls })
                 IpAddr.V6(_) => Err(FetchError.UnsupportedAddress)
         None =>
             match url.host_name()
                 Some(name) => Err(FetchError.Unresolved(String.from(name)))
                 None => Err(FetchError.NoAuthority)
+
+# Why setting up the TLS half of a connection failed, as a fetch failure.
+fn tls_setup_error(why: TlsSetupError) -> FetchError
+    match why
+        CertificateStore(reason) => FetchError.CertStore(reason)
+        Handshake(reason) => FetchError.Tls(reason)
+
+# The stream for one hop and the exchange over it. TLS wraps the socket for
+# https; otherwise the socket is the stream.
+fn hop_exchange(
+    stream: TcpStream, target: @ResolvedAddr, url: @Url, wire: Wire, opts: @Options
+) -> Result<Exchange, FetchError>
+    if not target.tls
+        var client: Client<TcpStream> = client_new(stream)
+        return exchange(@&client, url, wire, opts)
+    let conn: TlsConn = match secure_conn(
+        stream, target.host.as_view(), trust_of(opts)
+    )
+        Ok(value) => value
+        Err(why) => return Err(tls_setup_error(why))
+    var client: Client<TlsConn> = client_new(conn)
+    exchange(@&client, url, wire, opts)
+
+# How the server's certificate is checked, from -k and --cacert. -k wins:
+# the option that disables checking needs no roots.
+fn trust_of(opts: @Options) -> Trust
+    if opts.insecure
+        return Trust.Insecure
+    match opts.cacert
+        Some(path) => Trust.Bundle(path)
+        None => Trust.System
+
+# Whether `url` names https.
+fn is_https(url: @Url) -> bool
+    match url.scheme()
+        Some(scheme) => scheme.eq("https")
+        None => false
 
 # Open a TCP connection, bounded by --max-time when one is set.
 fn connect_stream(target: @ResolvedAddr, opts: @Options) -> Result<TcpStream, FetchError>
@@ -553,6 +612,12 @@ fn lower(c: u8) -> u8
     if c >= 'A' and c <= 'Z'
         return c + 32
     c
+
+# Whether a TLS failure is a --max-time expiry.
+fn tls_timed_out(e: TlsError) -> bool
+    match e
+        Io(err) => errno_timed_out(err)
+        _ => false
 
 # Whether a stream failure is a --max-time expiry.
 fn stream_timed_out(e: StreamError) -> bool
