@@ -13,6 +13,7 @@ with a MANIFEST, and every boot step consumes it read-only. These tests pin:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -116,6 +117,69 @@ def test_check_with_no_manifest_fails(tmp_path):
     assert "no MANIFEST" in r.stderr
 
 
+def test_write_records_the_compiler_binary_sha256(tmp_path):
+    """The MANIFEST names the compiler by its bytes, not only its name: the
+    builder image's ritz1 and a host's are both `ritz1` (AGAST #5070)."""
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "harland.elf").write_bytes(b"\x7fELF")
+    compiler = tmp_path / "ritz1"
+    compiler.write_bytes(b"the compiler")
+    r = _run_py(["write", str(out), "--compiler", "ritz1", "--profile", "debug",
+                 "--tree", "abc123", "--compiler-bin", str(compiler),
+                 str(out / "harland.elf")], cwd=tmp_path)
+    assert r.returncode == 0, r.stdout + r.stderr
+    record = json.loads((out / "MANIFEST").read_text())
+    assert record["compiler_sha256"] == hashlib.sha256(b"the compiler").hexdigest()
+
+
+def _out_dir(tmp_path, name, *, elf: bytes, provenance: str,
+             extra: str | None = None) -> Path:
+    out = tmp_path / name
+    (out / "initramfs").mkdir(parents=True)
+    files = [out / "harland.elf", out / "initramfs/init.elf",
+             out / "initramfs/init.elf.manifest.json"]
+    files[0].write_bytes(b"kernel")
+    files[1].write_bytes(elf)
+    files[2].write_text(provenance)
+    if extra:
+        files.append(out / extra)
+        files[-1].write_bytes(b"x")
+    r = _run_py(["write", str(out), "--compiler", "ritz1", "--profile", "debug",
+                 "--tree", "abc123", *map(str, files)], cwd=tmp_path)
+    assert r.returncode == 0, r.stderr
+    return out
+
+
+@pytest.mark.parametrize(
+    "elf, extra, same",
+    [(b"init", None, True), (b"init-other", None, False), (b"init", "initramfs/x.elf", False)],
+    ids=["same-bytes", "an-elf-differs", "a-file-only-in-one"],
+)
+def test_same_compares_the_payload_and_not_the_provenance(tmp_path, elf, extra, same):
+    """An image build equals a host build when every kernel, loader and
+    initramfs byte matches. Each ELF's .manifest.json records where and with
+    which clang build it was made, so it always differs and is not compared."""
+    host = _out_dir(tmp_path, "host", elf=b"init", provenance='{"clang": "host"}')
+    image = _out_dir(tmp_path, "image", elf=elf, provenance='{"clang": "image"}', extra=extra)
+    r = _run_py(["same", str(host), str(image)], cwd=tmp_path)
+    assert (r.returncode == 0) == same, r.stdout + r.stderr
+
+
+def test_check_refuses_a_manifest_that_names_no_tree(tmp_path):
+    """An out/ written without a source-tree key (a build where git could not
+    name the tree) can't be matched to a checkout, so a boot refuses it."""
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "harland.elf").write_bytes(b"\x7fELF")
+    _run_py(["write", str(out), "--compiler", "ritz1", "--profile", "debug",
+             "--tree", "", str(out / "harland.elf")], cwd=tmp_path)
+    r = _run_py(["check", str(out), "--tree", "abc123", "--compiler", "ritz1"],
+                cwd=tmp_path)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "names no source tree" in r.stderr
+
+
 # --------------------------------------------------------------------------
 # build_os.sh: A -> B -> A relinks nothing on the third build
 # --------------------------------------------------------------------------
@@ -204,6 +268,35 @@ def test_compiler_a_then_b_then_a_relinks_nothing_on_the_third_build(os_tree):
     assert len(rz_log.read_text().splitlines()) == before, (
         f"the third build relinked (rz build ran again):\n{rz_log.read_text()}"
     )
+
+
+def test_build_os_takes_the_tree_key_from_os_tree_without_git(os_tree):
+    """The builder image has no git and its mounted checkout's .git may point
+    outside the mount, so `rz-builder os` hands the key in as OS_TREE."""
+    root, tmp, rz_log, stage_log = (os_tree["root"], os_tree["tmp"],
+                                    os_tree["rz_log"], os_tree["stage_log"])
+    shutil.rmtree(root / ".git")
+    key = "f" * 40
+    env = dict(os.environ, RZ_LOG=str(rz_log), STAGE_LOG=str(stage_log),
+               REPO=str(root), COMPILER="ritz0", OS_TREE=key)
+    r = subprocess.run(["/bin/bash", str(root / BUILD_OS), "ritz0"],
+                       capture_output=True, text=True, cwd=root, env=env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    record = json.loads((root / "out/ritz0/debug/MANIFEST").read_text())
+    assert record["source_tree"] == key
+
+
+def test_build_os_records_the_ritz1_binary_it_built_with(os_tree):
+    root, tmp, rz_log, stage_log = (os_tree["root"], os_tree["tmp"],
+                                    os_tree["rz_log"], os_tree["stage_log"])
+    ritz1 = root / "projects/ritz/ritz1/build/ritz1"
+    ritz1.parent.mkdir(parents=True)
+    ritz1.write_bytes(b"ritz1 bytes")
+    r = _build_os(root, tmp, rz_log, stage_log, "ritz1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    record = json.loads((root / "out/ritz1/debug/MANIFEST").read_text())
+    assert record["compiler"] == "ritz1"
+    assert record["compiler_sha256"] == hashlib.sha256(b"ritz1 bytes").hexdigest()
 
 
 @pytest.mark.integration

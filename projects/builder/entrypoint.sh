@@ -45,12 +45,31 @@
 #
 # prints the key and exits: ritz1-<first 16 of ritz1's sha256,
 # the image's dev.ritz.ritz1.sha256 label>-clang-<version>.
+#
+#   docker run --rm --network=none --security-opt seccomp=unconfined \
+#     -e RZ_ROOT=/ws -v "$PWD:/ws:ro" -v "$PWD/out:/out" \
+#     rz-builder:<tag> os --tree "$(git rev-parse HEAD)"
+#
+# builds the OS layer of the mounted checkout (AGAST #5070): its
+# projects/indium/tools/build_os.sh, with the image's ritz1 and nothing else,
+# into /out/ritz1/debug/ and its MANIFEST, which names the image's ritz1 by
+# sha256 and the tree by --tree (the image has no git). That is the host's
+# out/ritz1/debug/: a host boot consumes it as if the host had built it. The
+# checkout is copied into the private workspace (build products, .git and
+# out/ left behind) and never written. The CAS is as above; the build's log
+# is /out/os-build.log.
 set -euo pipefail
 
 RZ_ROOT=${RZ_ROOT:-/rz}
 OUT=${RZ_OUT:-/out}
 BUILD_ONLY=0
 CACHE_KEY_ONLY=0
+MODE=package
+TREE=
+if [[ ${1:-} == os ]]; then
+    MODE=os
+    shift
+fi
 
 usage() {
     sed -n '2,/^set -euo/p' "$0" | sed 's/^# \{0,1\}//; $d'
@@ -60,6 +79,7 @@ usage() {
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --build-only) BUILD_ONLY=1; shift ;;
+        --tree) [[ $MODE == os && $# -ge 2 ]] || usage; TREE=$2; shift 2 ;;
         --cache-key) CACHE_KEY_ONLY=1; shift ;;
         -h|--help) usage ;;
         --) shift; break ;;
@@ -67,7 +87,16 @@ while [[ $# -gt 0 ]]; do
         *) break ;;
     esac
 done
-[[ $# -eq $((1 - CACHE_KEY_ONLY)) ]] || usage
+if [[ $MODE == os ]]; then
+    [[ $# -eq 0 && $BUILD_ONLY -eq 0 && $CACHE_KEY_ONLY -eq 0 ]] || usage
+    # The tree key a boot checks the MANIFEST against: a git object name.
+    if [[ ! $TREE =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+        echo "rz-builder: os needs --tree <the checkout's git HEAD>, got '$TREE'" >&2
+        exit 2
+    fi
+else
+    [[ $# -eq $((1 - CACHE_KEY_ONLY)) ]] || usage
+fi
 PKG_ARG=${1:-}
 
 # summary.py sits beside this script in the repo and under /usr/local/lib
@@ -117,7 +146,10 @@ if [[ $RZ_ROOT != /rz ]]; then
     unset RITZ_RLLVM RITZ_RAZM RITZ_RLD
 fi
 
-if [[ $PKG_ARG == /* ]]; then
+if [[ $MODE == os ]]; then
+    [[ -f $RZ_ROOT/projects/indium/tools/build_os.sh ]] \
+        || { echo "rz-builder: $RZ_ROOT has no projects/indium/tools/build_os.sh to build" >&2; exit 2; }
+elif [[ $PKG_ARG == /* ]]; then
     SRC=$PKG_ARG
 else
     # An in-tree path names its own place in the workspace, under projects/
@@ -129,8 +161,6 @@ else
     fi
     SRC=$RZ_ROOT/$IN_TREE
 fi
-[[ -f $SRC/ritz.toml ]] || { echo "rz-builder: no ritz.toml in $SRC" >&2; exit 2; }
-
 # Where the package sits in the workspace. A path that contains a projects/
 # component keeps it (projects/sage, projects/ritz/ritzlib/tests), so path
 # dependencies land on the image's copies. Anything else is projects/<name>.
@@ -152,10 +182,13 @@ rel_of() {
     done
     printf 'projects/%s\n' "$(basename "$src")"
 }
-if [[ -n ${IN_TREE:-} ]]; then
-    REL=$IN_TREE
-else
-    REL=$(rel_of "$SRC")
+if [[ $MODE == package ]]; then
+    [[ -f $SRC/ritz.toml ]] || { echo "rz-builder: no ritz.toml in $SRC" >&2; exit 2; }
+    if [[ -n ${IN_TREE:-} ]]; then
+        REL=$IN_TREE
+    else
+        REL=$(rel_of "$SRC")
+    fi
 fi
 
 if ! mkdir -p "$OUT" || ! touch "$OUT/.write-test"; then
@@ -163,8 +196,14 @@ if ! mkdir -p "$OUT" || ! touch "$OUT/.write-test"; then
     exit 2
 fi
 rm -f "$OUT/.write-test"
-rm -rf "${OUT:?}/bin" "$OUT/obj" "$OUT/build" "$OUT/summary.json" \
-    "$OUT/build.log" "$OUT/test.log" "$OUT/cas-stats.jsonl"
+OS_COMPILER=ritz1
+OS_PROFILE=debug
+if [[ $MODE == os ]]; then
+    rm -rf "${OUT:?}/$OS_COMPILER/$OS_PROFILE" "$OUT/os-build.log"
+else
+    rm -rf "${OUT:?}/bin" "$OUT/obj" "$OUT/build" "$OUT/summary.json" \
+        "$OUT/build.log" "$OUT/test.log" "$OUT/cas-stats.jsonl"
+fi
 
 # One fixed path, not mktemp's (AGAST #4857): the workspace has no checkout
 # or package marker, so a CAS key names the package's own modules by their
@@ -179,15 +218,6 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
-
-# rz0's WORKSPACE_ROOT is the script's own directory after symlinks, so the
-# script is a real file in the workspace, not a link back to the image.
-cp -aL "$RZ_ROOT/rz0" "$WS/rz0"
-chmod +x "$WS/rz0"
-ln -s "$RZ_ROOT/rz.toml" "$WS/rz.toml"
-if [[ -d $RZ_ROOT/known-failures ]]; then
-    ln -s "$RZ_ROOT/known-failures" "$WS/known-failures"
-fi
 
 # One entry of a source directory, placed in the workspace: a Python file is
 # copied, anything else linked. Python resolves a script's symlink, so a
@@ -263,16 +293,33 @@ materialize() {
         -cf - . | tar -C "$dest" -xf -
 }
 
-materialize "$REL" "$SRC"
-# A package outside projects/ (bench/...) has no projects/ of its own:
-# materialize only fills its own parents. Link the workspace's, then make it
-# a real directory like the rest.
-if [[ ! -e $WS/projects ]]; then
-    ln -s "$RZ_ROOT/projects" "$WS/projects"
+if [[ $MODE == os ]]; then
+    # The whole checkout, copied: the OS build writes a build/ into every
+    # package it stages. Ritz sources are copies too, never links back, so
+    # each module has one real path.
+    tar -C "$RZ_ROOT" --exclude=./.git --exclude=./out --exclude=build \
+        --exclude='.ritz-cache*' --exclude=__pycache__ -cf - . | tar -C "$WS" -xf -
+else
+    # rz0's WORKSPACE_ROOT is the script's own directory after symlinks, so the
+    # script is a real file in the workspace, not a link back to the image.
+    cp -aL "$RZ_ROOT/rz0" "$WS/rz0"
+    chmod +x "$WS/rz0"
+    ln -s "$RZ_ROOT/rz.toml" "$WS/rz.toml"
+    if [[ -d $RZ_ROOT/known-failures ]]; then
+        ln -s "$RZ_ROOT/known-failures" "$WS/known-failures"
+    fi
+
+    materialize "$REL" "$SRC"
+    # A package outside projects/ (bench/...) has no projects/ of its own:
+    # materialize only fills its own parents. Link the workspace's, then make it
+    # a real directory like the rest.
+    if [[ ! -e $WS/projects ]]; then
+        ln -s "$RZ_ROOT/projects" "$WS/projects"
+    fi
+    explode "$WS/projects"
+    explode "$WS/projects/ritz"
+    explode "$WS/projects/ritz/runtime"
 fi
-explode "$WS/projects"
-explode "$WS/projects/ritz"
-explode "$WS/projects/ritz/runtime"
 
 # A mounted workspace's compiler is the image's (header): link it where the
 # pipeline looks, unless the workspace's own path already is $RITZ1.
@@ -371,34 +418,45 @@ unset RZ_ROOT
 
 cd "$WS"
 set +e
-./rz0 build "$REL" --compiler ritz1 2>&1 | tee "$OUT/build.log"
-build_rc=${PIPESTATUS[0]}
-test_rc=0
-if [[ $BUILD_ONLY -eq 0 && $build_rc -eq 0 ]]; then
-    ./rz0 test "$REL" --compiler ritz1 2>&1 | tee "$OUT/test.log"
-    test_rc=${PIPESTATUS[0]}
+if [[ $MODE == os ]]; then
+    # rz0 for every `./rz` command: the native rz would first be built, and
+    # the parity harness holds the two to the same output.
+    RZ_IMPL=rz0 OS_TREE=$TREE PROFILE=$OS_PROFILE \
+        bash projects/indium/tools/build_os.sh "$OS_COMPILER" 2>&1 | tee "$OUT/os-build.log"
+    verdict=${PIPESTATUS[0]}
+    if [[ $verdict -eq 0 ]]; then
+        mkdir -p "$OUT/$OS_COMPILER" \
+            && cp -a "out/$OS_COMPILER/$OS_PROFILE" "$OUT/$OS_COMPILER/$OS_PROFILE" \
+            || verdict=1
+    fi
 else
-    : > "$OUT/test.log"
-fi
-set -e
+    ./rz0 build "$REL" --compiler ritz1 2>&1 | tee "$OUT/build.log"
+    build_rc=${PIPESTATUS[0]}
+    test_rc=0
+    if [[ $BUILD_ONLY -eq 0 && $build_rc -eq 0 ]]; then
+        ./rz0 test "$REL" --compiler ritz1 2>&1 | tee "$OUT/test.log"
+        test_rc=${PIPESTATUS[0]}
+    else
+        : > "$OUT/test.log"
+    fi
 
-set +e
-python3 "$SUMMARY" finish \
-    --out "$OUT" \
-    --build-log "$OUT/build.log" \
-    --build-rc "$build_rc" \
-    --test-log "$OUT/test.log" \
-    --test-rc "$test_rc" \
-    --build-only "$BUILD_ONLY" \
-    --package-build "$WS/$REL/build" \
-    --cas "$RITZ_CACHE_DIR" \
-    --since "$WS/run-start" \
-    --cas-stats "$RITZ_CAS_STATS_LOG" \
-    --source "$PKG_ARG" \
-    --manifest "$WS/$REL/ritz.toml" \
-    --ritz1 "$RITZ1"
-verdict=$?
-cp "$RITZ_CAS_STATS_LOG" "$OUT/cas-stats.jsonl" 2>/dev/null || true
+    python3 "$SUMMARY" finish \
+        --out "$OUT" \
+        --build-log "$OUT/build.log" \
+        --build-rc "$build_rc" \
+        --test-log "$OUT/test.log" \
+        --test-rc "$test_rc" \
+        --build-only "$BUILD_ONLY" \
+        --package-build "$WS/$REL/build" \
+        --cas "$RITZ_CACHE_DIR" \
+        --since "$WS/run-start" \
+        --cas-stats "$RITZ_CAS_STATS_LOG" \
+        --source "$PKG_ARG" \
+        --manifest "$WS/$REL/ritz.toml" \
+        --ritz1 "$RITZ1"
+    verdict=$?
+    cp "$RITZ_CAS_STATS_LOG" "$OUT/cas-stats.jsonl" 2>/dev/null || true
+fi
 if [[ -n $CACHE_ROOT ]]; then
     python3 "$WS/projects/ritz/cas.py" gc --max-bytes "${RZ_BUILDER_CACHE_MAX_BYTES:-1536MiB}" \
         | tail -1 || echo "rz-builder: trimming $RITZ_CACHE_DIR failed; the verdict stands" >&2

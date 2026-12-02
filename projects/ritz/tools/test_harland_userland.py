@@ -293,3 +293,55 @@ def test_mkiso_fails_when_rzsh_builds_no_elf(fake_world):
     assert "build rzsh" in fake_world["log"].read_text()
     assert not (fake_world["build"] / "indium.iso").exists()
 
+
+
+# --------------------------------------------------------------------------
+# A compiler= pin overrides only ritz0 (AGAST #5070)
+# --------------------------------------------------------------------------
+
+STAGER = INDIUM / "tools" / "stage_initramfs.sh"
+
+
+def _stage(world, compiler: str, *args: str) -> subprocess.CompletedProcess:
+    env = dict(world["env"], COMPILER=compiler)
+    return subprocess.run(["bash", str(STAGER), *args], env=env,
+                          capture_output=True, text=True, timeout=120)
+
+
+def _pinned_builds(world) -> list[str]:
+    return [ln for ln in world["log"].read_text().splitlines()
+            if ln.startswith("build buddhafinger")]
+
+
+def test_a_pinned_entry_builds_with_ritz1_bootstrap_under_ritz0(fake_world):
+    """ritz0 can't build Buddhafinger (#4813): its pin stands in for it."""
+    r = _stage(fake_world, "ritz0", "--build-only")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _pinned_builds(fake_world) == ["build buddhafinger --compiler ritz1_bootstrap"]
+    assert "make ritz1_bootstrap" in fake_world["log"].read_text()
+
+
+def test_a_pinned_entry_builds_with_ritz1_as_itself(fake_world):
+    """The builder image ships ritz1 alone: an OS built with it must not need
+    ritz1_bootstrap, so the pin yields to any ritz1 compiler."""
+    r = _stage(fake_world, "ritz1", "--build-only")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _pinned_builds(fake_world) == ["build buddhafinger --compiler ritz1"]
+    assert "make ritz1_bootstrap" not in fake_world["log"].read_text()
+
+
+def test_staging_under_ritz1_wants_a_pinned_entry_built_by_ritz1(fake_world, tmp_path):
+    """--check-compiler ritz1 holds the pinned entry to ritz1 too: a stale
+    ritz1_bootstrap build of it never ships in ritz1's image."""
+    bf = fake_world["pkgs_root"] / "buddhafinger" / "build" / "debug"
+    for m in fake_world["pkgs_root"].rglob("*.manifest.json"):
+        m.write_text(json.dumps({"compiler": "ritz1"}))
+    out = (tmp_path / "bin", tmp_path / "test")
+    r = _stage(fake_world, "ritz1", "--no-build", "--check-compiler", "ritz1", *map(str, out))
+    assert r.returncode == 0, r.stdout + r.stderr
+
+    for m in bf.glob("*.manifest.json"):
+        m.write_text(json.dumps({"compiler": "ritz1_bootstrap"}))
+    r = _stage(fake_world, "ritz1", "--no-build", "--check-compiler", "ritz1", *map(str, out))
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "was built by ritz1_bootstrap, not ritz1" in r.stdout

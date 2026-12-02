@@ -21,7 +21,8 @@
 # rebuilt. Compilers never overwrite each other: each has its own out/ dir.
 #
 # Environment: COMPILER (default ritz0; overridden by the first argument),
-# PROFILE (default debug). Exit 0 built or already up to date; 1 a build
+# PROFILE (default debug), OS_TREE (the source-tree key; default the git HEAD.
+# The builder image has no git, so `rz-builder os` passes it in). Exit 0 built or already up to date; 1 a build
 # failed; 3 a toolchain binary is missing (rz's EXIT_SETUP, AGAST #1845).
 
 set -u
@@ -41,7 +42,14 @@ esac
 PROFILE="${PROFILE:-debug}"
 OUT_DIR="$ROOT_DIR/out/$COMPILER/$PROFILE"
 
-TREE="$(python3 "$OS_BUILD_PY" tree "$ROOT_DIR")"
+TREE="${OS_TREE:-$(python3 "$OS_BUILD_PY" tree "$ROOT_DIR")}"
+# The compiler's binary, which the MANIFEST names by sha256. ritz0 is Python
+# and has none.
+case "$COMPILER" in
+    ritz0) COMPILER_BIN="" ;;
+    *) COMPILER_BIN="$PROJECTS_DIR/ritz/ritz1/build/$COMPILER"
+       [ -f "$COMPILER_BIN" ] || COMPILER_BIN="" ;;
+esac
 
 # A build with nothing to do: one summary line, no relinks. os_build.py check
 # verifies the MANIFEST names this tree and every file still hashes to its
@@ -90,6 +98,6 @@ COMPILER="$COMPILER" bash "$SCRIPT_DIR/stage_initramfs.sh" --no-build \
     cd "$OUT_DIR" || exit 1
     mapfile -t OS_FILES < <(find . -type f ! -name MANIFEST | sed 's|^\./||' | sort)
     python3 "$OS_BUILD_PY" write "$OUT_DIR" --compiler "$COMPILER" --profile "$PROFILE" \
-        --tree "$TREE" "${OS_FILES[@]}" || exit 1
+        --tree "$TREE" --compiler-bin "$COMPILER_BIN" "${OS_FILES[@]}" || exit 1
     echo "OS build complete: $COMPILER (out/$COMPILER/$PROFILE, ${#OS_FILES[@]} files)"
 )

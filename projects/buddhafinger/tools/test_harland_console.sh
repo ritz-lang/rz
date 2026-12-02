@@ -99,10 +99,11 @@ CONTRACT_ELF="$INITRAMFS_BIN/bf-save-contract.elf"
 for f in "$EDITOR_ELF" "$CONTRACT_ELF" "$INITRAMFS_BIN/rzsh.elf" "$INITRAMFS_BIN/init_interactive.elf"; do
     [ -f "$f" ] || { echo "FAIL: not in the packaged image: /bin/$(basename "$f" .elf)"; exit 1; }
 done
-# The stager already refuses a compiler= entry built by anything else; this
-# says so in the log, and fails if initramfs.pkgs ever drops the pin.
+# ritz0 can't build the editor (#4813): the stager hands it to ritz1_bootstrap
+# under ritz0, and a ritz1 compiler builds it as itself. This says so in the
+# log, and fails if initramfs.pkgs ever drops the pin.
 for f in "$EDITOR_ELF" "$CONTRACT_ELF"; do
-    grep -q '"compiler": *"ritz1_bootstrap"' "$f.manifest.json" \
+    grep -Eq '"compiler": *"ritz1(_bootstrap)?"' "$f.manifest.json" \
         || { echo "FAIL: the packaged /bin/$(basename "$f" .elf) was not built by ritz1"; exit 1; }
 done
 echo "packaged: /bin/buddhafinger and /bin/bf-save-contract built by ritz1"

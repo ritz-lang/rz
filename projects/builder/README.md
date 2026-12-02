@@ -75,6 +75,40 @@ the build linked each package, `prebuilt` or `source` with the reason, and
 (the store's per-process record, `cas.py summary` reads it). When the
 container is root, those files are given to the user who owns the mount.
 
+### The OS layer (`rz-builder os`)
+
+`rz-builder os` builds a mounted checkout's OS layer with the image's
+toolchain alone (AGAST #5070): `projects/indium/tools/build_os.sh ritz1`,
+which writes harland.elf, BOOTX64.EFI, HWINV.EFI, the staged initramfs and
+the `MANIFEST` (G6, #5062). The result lands in `/out/ritz1/debug/`, so with
+the checkout's `out/` mounted there it is the host's `out/ritz1/debug/`, and
+the host's boots (QEMU and OVMF stay on the host) consume it as their own:
+
+```bash
+docker run --rm --network=none --security-opt seccomp=unconfined \
+    -e RZ_ROOT=/ws -v "$PWD:/ws:ro" -v "$PWD/out:/out" \
+    rz-builder:<tag> os --tree "$(git rev-parse HEAD)"
+COMPILER=ritz1 SKIP_BUILD=1 bash projects/harland/tools/test_tier1_boot.sh
+```
+
+The image has no git, and a worktree's `.git` points outside the mount, so
+`--tree` names the commit; a boot refuses a `MANIFEST` for any other one, or
+for none. The MANIFEST's `compiler_sha256` is the image's ritz1 (its
+`dev.ritz.ritz1.sha256` label). The checkout is copied into the private
+workspace without `.git`, `out/` or any `build/`, and is never written.
+Every `./rz` command runs on rz0. Nothing needs ritz0 or ritz1_bootstrap:
+Buddhafinger's `compiler=ritz1_bootstrap` pin in `initramfs.pkgs` stands in
+only for ritz0. `RZ_BUILDER_CACHE` keeps the CAS as for a package. The log is
+`/out/os-build.log`.
+
+Measured on skronk-2 on 2026-12-02 at 8f11d575: 3m15s cold in the image,
+1m40s on the host. The image's ritz1 is not the host's (another clang
+build), yet every one of the 86 kernel, loader and initramfs files was byte
+for byte the host's (`os_build.py same <host out> <image out>`); only each
+ELF's `.manifest.json` differs, since it names the build's paths and clang.
+The image's `out/` passed `test_tier1_boot.sh` and Buddhafinger's
+`test_harland_console.sh` with `COMPILER=ritz1`.
+
 ### A persistent CAS (`RZ_BUILDER_CACHE`)
 
 By default the CAS (the compiled modules: the package's own, ritzlib's,
@@ -389,7 +423,7 @@ on it. The dedicated agent below is the plan if that changes:
 | `pack_tree.py` | Packs the staged ritzlib and ritzunit in place; builds the image's rllvm and razm |
 | `collect_toolchain.sh` | Copies the native tools and their `ldd` closure |
 | `test.sh` | Builds the image from `git archive` and tests it by running it |
-| `entrypoint.sh` | Image entrypoint: one package, `ritz1`, artifacts in `/out` |
+| `entrypoint.sh` | Image entrypoint: one package, `ritz1`, artifacts in `/out`; `os`: the OS layer into `/out/ritz1/debug` |
 | `summary.py` | Writes `summary.json` and copies bins and `.o` files into `/out` |
 | `accept.sh` | Host `./rz` versus the container, on the packages #4823 names |
 | `resolve_image.sh` | A local `rz-builder:src-<key>` for a commit: local, pulled or built. Then prunes the others |
