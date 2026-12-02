@@ -29,7 +29,12 @@ extern fn cpu_index() -> i32
 # its last handle (#4733). Declared, not imported: driver.ritz imports this
 # module.
 extern fn driver_quiesce_object(pid: u32, object_id: u64)
-import cap.types { CapHandle, CapEntry, CapInfo, CAP_TYPE_NONE, CAP_TYPE_IRQ, CAP_TYPE_SHM, CAP_TYPE_POWER, CAP_TYPE_DISPLAY, CAP_TYPE_CHANNEL, CAP_TYPE_NAMESPACE, CAP_TYPE_RESOLVER, CAP_RIGHT_ALL, cap_entry_init, cap_handle_init, cap_handle_invalid, cap_type_is_device, cap_type_is_kernel_granted }
+import cap.types {
+    CapHandle, CapEntry, CapInfo, CAP_TYPE_NONE, CAP_TYPE_IRQ, CAP_TYPE_SHM, CAP_TYPE_POWER,
+    CAP_TYPE_DISPLAY, CAP_TYPE_CHANNEL, CAP_TYPE_NAMESPACE, CAP_TYPE_RESOLVER, CAP_RIGHT_ALL,
+    CAP_RIGHT_GRANT, CAP_RIGHT_READ, cap_entry_init, cap_handle_init, cap_handle_invalid,
+    cap_type_is_device, cap_type_is_kernel_granted,
+}
 
 # ============================================================================
 # Constants
@@ -430,6 +435,51 @@ pub fn cap_process_object(pid: u32, cap_type: u8, right: u32) -> Option<u64>
             return Some((*entry).object_id)
         i = i + 1
     None
+
+# Why ResolverNarrow (239) left a process's resolver capability alone.
+pub enum NarrowError
+    NoCapability                # the process holds no resolver capability
+    Widening                    # a narrowed capability may only be kept or dropped
+    TableFull                   # no entry was free for the narrowed capability
+
+# Replace every resolver capability process `pid` holds with one READ-only
+# capability for `profile`, or with none when `profile` is None.  A holder
+# without GRANT was narrowed already: it may keep its profile or drop the
+# capability, never take another.  The new capability has READ alone, so
+# its holder cannot serve resolvd, ask for the admin right or choose a
+# different profile, and a child it spawns inherits the same.
+pub fn cap_resolver_narrow(pid: u32, profile: Option<u32>) -> Result<(), NarrowError>
+    let table: *CapTable = cap_table_get(pid)
+    if table == 0 as *CapTable
+        return Err(NarrowError.NoCapability)
+    var held: bool = false
+    var may_choose: bool = false
+    var current: u64 = 0
+    for i in 0..CAP_TABLE_SIZE as i64
+        let entry: *CapEntry = @table.entries[i]
+        if entry.cap_type == CAP_TYPE_RESOLVER
+            held = true
+            current = entry.object_id
+            if (entry.rights & CAP_RIGHT_GRANT) != 0
+                may_choose = true
+    if not held
+        return Err(NarrowError.NoCapability)
+    match profile
+        Some(p) =>
+            if not may_choose and p as u64 != current
+                return Err(NarrowError.Widening)
+        None => pass
+    for i in 0..CAP_TABLE_SIZE as i64
+        let entry: *CapEntry = @table.entries[i]
+        if entry.cap_type == CAP_TYPE_RESOLVER
+            cap_revoke(table, cap_handle_init(i as u32, entry.generation))
+    match profile
+        Some(p) =>
+            let narrowed: CapHandle = cap_table_insert(table, CAP_TYPE_RESOLVER, CAP_RIGHT_READ, p as u64)
+            if narrowed.index == 0xFFFFFFFF
+                return Err(NarrowError.TableFull)
+        None => pass
+    Ok(())
 
 # True if process `pid` holds a capability of `cap_type` with at least one
 # of `rights`. Used where several rights are interchangeable at the

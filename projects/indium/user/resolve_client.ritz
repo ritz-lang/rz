@@ -1,0 +1,83 @@
+# resolve(name) and query(name, type) on Harland
+#
+# Every process is spawned with a resolver capability (or a narrower one,
+# or none, when its parent used confine). This module is that capability as
+# projects/dns's ResolverChannel: a lookup attaches to resolvd over it
+# (resolver_channel.ritz), sends one Resolve request and reads the reply.
+# The profile resolvd applies is the capability's; nothing here can name
+# it. Design: projects/harland/docs/DNS.md.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { IpAddr }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { string_from }
+import ritzlib.strview { StrView }
+
+import dns.client { ResolverChannel, literal_address, reply_result, resolve_over }
+import dns.protocol { Request, encode_request }
+import dns.resolver { ResolveError }
+import dns.types { Message, RecordType }
+import resolver_channel { ChannelError, ResolverExchange, resolver_attach }
+
+# How long one lookup may take: resolvd bounds its own by its servers'
+# deadlines and tries, well under this.
+const CALL_TIMEOUT_MS: u64 = 15000
+
+# This process's channel to resolvd, open until it is dropped.
+pub struct ProcessResolver
+    exchange: ResolverExchange
+
+impl Drop for ProcessResolver
+    fn drop(self: @&ProcessResolver)
+        self.exchange.close()
+
+# The ResolveError a failed exchange with resolvd is.
+fn channel_failure(e: ChannelError) -> ResolveError
+    match e
+        NoResolver => ResolveError.NoResolver
+        TooLong => ResolveError.Malformed
+        NoService => ResolveError.Unavailable
+        Busy => ResolveError.Unavailable
+        Closed => ResolveError.Unavailable
+        Timeout => ResolveError.Unavailable
+        Sys(_) => ResolveError.Unavailable
+
+# Open this process's channel to resolvd. Err(NoResolver) when the process
+# holds no resolver capability, Err(Unavailable) when resolvd is not there.
+pub fn attach_resolver() -> Result<ProcessResolver, ResolveError>
+    match resolver_attach(false)
+        Ok(exchange) => Ok(ProcessResolver { exchange: exchange })
+        Err(e) => Err(channel_failure(e))
+
+impl ResolverChannel for ProcessResolver
+    fn query(
+        self: @&ProcessResolver, name: StrView, qtype: RecordType
+    ) -> Result<Message, ResolveError>
+        let request: Request = Request.Resolve { name: string_from(name), qtype: qtype }
+        let body = match encode_request(@request)
+            Ok(b) => b
+            Err(_) => return Err(ResolveError.Malformed)
+        match self.exchange.call(body.as_view().as_bytes(), CALL_TIMEOUT_MS)
+            Ok(reply) => reply_result(span_from_vec<u8>(@reply))
+            Err(e) => Err(channel_failure(e))
+
+# The addresses `name` resolves to through resolvd: every A answer, then
+# every AAAA (dns.client resolve_over). A literal address is returned as
+# itself without a resolver capability. Err(NoResolver) for a name when the
+# process has no capability.
+pub fn resolve(name: StrView) -> Result<Vec<IpAddr>, ResolveError>
+    match literal_address(name)
+        Some(ip) =>
+            var one: Vec<IpAddr> = vec_new<IpAddr>()
+            one.push(ip)
+            return Ok(one)
+        None => pass
+    var resolver: ProcessResolver = attach_resolver()?
+    resolve_over(@&resolver, name)
+
+# resolvd's answer to `name` of `qtype`, owned by the caller.
+# Err(NoResolver) when the process has no capability.
+pub fn query(name: StrView, qtype: RecordType) -> Result<Message, ResolveError>
+    var resolver: ProcessResolver = attach_resolver()?
+    resolver.query(name, qtype)

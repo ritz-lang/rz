@@ -261,11 +261,29 @@ client.
   (`driver_abi/src/resolver.ritz`). The body is `projects/dns`'s
   `lib/protocol.ritz`: `Resolve(name, type)` is answered with `Answer(DNS
   message)`, `Failed(ResolveError)`, `Denied` or `BadRequest`.
+- **Narrowing.** A parent that wants a child to resolve under another
+  profile, or not at all, narrows its own capability with `ResolverNarrow`
+  (239) and then spawns: `confine --resolver corp -- CMD` or `confine
+  --no-resolver -- CMD`. The narrowed capability is READ alone and can only
+  be kept or dropped after that, so nothing below it widens it again.
 - **Failure.** `/bin/resolvd` supervises `/bin/resolvd --serve` and starts
   it again after a failure, up to three times with a doubling pause. When
   the service exits, each client's handle sees `PEER_CLOSE`, so a call in
   flight fails with `Closed` instead of hanging, and the client attaches
   again.
+
+## The client
+
+An application resolves with `resolve(name) -> Result<Vec<IpAddr>,
+ResolveError>` (`indium/user/resolve_client.ritz`): every A answer, then
+every AAAA, asked of resolvd over the process's capability.
+`query(name, type)` returns resolvd's whole answer. A literal address
+(`"10.0.2.2"`, `"fe80::1"`) is its own answer and never reaches resolvd, so
+it resolves even without a capability. A name with no capability is
+`ResolveError.NoResolver`; resolvd gone or silent is `Unavailable`. The
+platform-free half (`projects/dns/lib/client.ritz`) is `resolve_over`, over
+any `ResolverChannel`, which is how it is tested on a host. `/bin/resolve
+NAME` prints the addresses, one per line.
 
 ## Status: `/sys/net/dns`
 

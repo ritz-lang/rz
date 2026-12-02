@@ -492,6 +492,21 @@ resolver_attach(admin: 0 | 1) -> shm handle | -errno
   kernel writes it.
 - NoDev with no live resolvd, Again while its inbox is full.
 
+#### SYS_RESOLVER_NARROW (239)
+
+```
+resolver_narrow(profile: 0..=0xFFFF | 0xFFFFFFFF) -> 0 | -errno
+```
+
+- Replaces every `CAP_TYPE_RESOLVER` the caller holds with one READ-only
+  capability for `profile`, or removes them all for 0xFFFFFFFF. A child
+  spawned afterwards inherits what is left (`/bin/confine`).
+- A capability without GRANT was narrowed already: it may keep its profile
+  or be dropped, never take another (Perm). The new one has READ alone, so
+  its holder cannot serve, attach with admin or narrow to another profile.
+- Perm without a resolver capability, Inval for a profile over 0xFFFF,
+  NoMem when the table is full.
+
 ### Service Registration
 
 #### SYS_SERVICE_REGISTER (70)
