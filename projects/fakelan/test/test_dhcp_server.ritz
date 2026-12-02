@@ -1,0 +1,235 @@
+# test_dhcp_server.ritz - the fake LAN's DHCP server codec
+#
+# A request is what netstack's DhcpClient writes, so these build requests
+# with that client and check what dhcp_request_parse makes of them; a reply
+# is checked by handing it back to the client's own dhcp_parse. Hand-built
+# bytes cover only what the client never sends: a broken layout or option.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import netstack.bytes { be32_put }
+import netstack.dhcp { DhcpClient, DhcpKind, DhcpMsg, DhcpSend, DHCP_MAGIC, dhcp_parse }
+import netstack.ethernet { MacAddr }
+
+import lib.dhcp_server {
+    DhcpRequest, LeaseTerms, ReplyKind, RequestDrop, RequestKind,
+    dhcp_reply_write, dhcp_request_parse,
+}
+
+const GUEST_ADDR: u32 = 0x0A00020F
+const SERVER_ADDR: u32 = 0x0A000202
+const NETMASK: u32 = 0xFFFFFF00
+const DNS_ADDR: u32 = 0x0A000203
+const XID: u32 = 0x5A5A0001
+
+var g_request: [576]u8
+var g_reply: [576]u8
+
+fn guest_mac() -> MacAddr
+    [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
+
+fn terms() -> LeaseTerms
+    LeaseTerms {
+        addr: GUEST_ADDR, server: SERVER_ADDR, netmask: NETMASK,
+        router: SERVER_ADDR, dns: DNS_ADDR, lease_secs: 20,
+    }
+
+# The bytes `client` writes for `send`, in g_request.
+fn client_bytes(client: @DhcpClient, send: DhcpSend) -> [u8]
+    let out: [u8] = @g_request
+    match client.payload_write(out, send)
+        Ok(tx) => out[0..tx.len]
+        Err(_) => out[0..0]
+
+# The request a fresh client's discover parses to. Fails the test otherwise.
+[[test_helper]]
+fn parsed(bytes: [u8]) -> DhcpRequest
+    match dhcp_request_parse(bytes)
+        Ok(r) => r
+        Err(_) =>
+            assert false, "expected the request to parse"
+            DhcpRequest {
+                kind: RequestKind.Discover, xid: 0, flags: 0, ciaddr: 0,
+                chaddr: [0, 0, 0, 0, 0, 0], requested: None, server: None,
+            }
+
+# The drop `bytes` parse to. Fails the test when they parse.
+[[test_helper]]
+fn dropped(bytes: [u8]) -> RequestDrop
+    match dhcp_request_parse(bytes)
+        Ok(_) =>
+            assert false, "expected the request to be dropped"
+            RequestDrop.Short
+        Err(e) => e
+
+[[test]]
+fn test_a_discover_parses_with_its_xid_and_hardware_address() -> i32
+    let client = DhcpClient.new(guest_mac(), XID)
+    let request: DhcpRequest = parsed(client_bytes(@client, DhcpSend.Discover))
+    match request.kind
+        RequestKind.Discover => pass
+        RequestKind.Request =>
+            assert false, "a discover"
+    assert request.xid == XID
+    assert request.chaddr[0] == 0x52 and request.chaddr[5] == 0x56, "the guest's MAC"
+    assert request.ciaddr == 0, "no address yet"
+    0
+
+[[test]]
+fn test_a_reply_is_what_the_client_accepts() -> i32
+    let client = DhcpClient.new(guest_mac(), XID)
+    let request: DhcpRequest = parsed(client_bytes(@client, DhcpSend.Discover))
+    let out: [u8] = @g_reply
+    let len: i64 = match dhcp_reply_write(out, @request, ReplyKind.Ack, @terms())
+        Ok(n) => n
+        Err(_) => return 1
+    match dhcp_parse(out[0..len], XID, guest_mac())
+        Ok(msg) =>
+            match msg.kind
+                DhcpKind.Ack => pass
+                _ =>
+                    assert false, "an ACK"
+            assert msg.yiaddr == GUEST_ADDR
+            assert msg.dns.count == 1
+            assert msg.dns.addrs[0] == DNS_ADDR
+            match msg.lease_secs
+                Some(s) =>
+                    assert s == 20
+                None =>
+                    assert false, "a lease time"
+            match msg.server
+                Some(s) =>
+                    assert s == SERVER_ADDR
+                None =>
+                    assert false, "a server id"
+        Err(_) =>
+            assert false, "the client parses the reply"
+    0
+
+[[test]]
+fn test_an_offer_carries_message_type_two() -> i32
+    let client = DhcpClient.new(guest_mac(), XID)
+    let request: DhcpRequest = parsed(client_bytes(@client, DhcpSend.Discover))
+    let out: [u8] = @g_reply
+    match dhcp_reply_write(out, @request, ReplyKind.Offer, @terms())
+        Ok(n) =>
+            match dhcp_parse(out[0..n], XID, guest_mac())
+                Ok(msg) =>
+                    match msg.kind
+                        DhcpKind.Offer => pass
+                        _ =>
+                            assert false, "an OFFER"
+                Err(_) =>
+                    assert false, "the client parses the offer"
+        Err(_) =>
+            assert false, "the offer fits"
+    0
+
+[[test]]
+fn test_a_reply_that_does_not_fit_is_refused() -> i32
+    let client = DhcpClient.new(guest_mac(), XID)
+    let request: DhcpRequest = parsed(client_bytes(@client, DhcpSend.Discover))
+    let out: [u8] = @g_reply
+    assert dhcp_reply_write(out[0..100], @request, ReplyKind.Ack, @terms()).is_err()
+    0
+
+[[test]]
+fn test_a_short_request_is_dropped() -> i32
+    let client = DhcpClient.new(guest_mac(), XID)
+    let bytes: [u8] = client_bytes(@client, DhcpSend.Discover)
+    match dropped(bytes[0..239])
+        RequestDrop.Short => 0
+        _ => 1
+
+[[test]]
+fn test_a_reply_or_a_bad_cookie_is_dropped() -> i32
+    let client = DhcpClient.new(guest_mac(), XID)
+    let bytes: [u8] = client_bytes(@client, DhcpSend.Discover)
+    bytes[0] = 2
+    match dropped(bytes)
+        RequestDrop.Layout => pass
+        _ =>
+            assert false, "a BOOTREPLY is no request"
+    bytes[0] = 1
+    be32_put(bytes, 236, DHCP_MAGIC + 1)
+    match dropped(bytes)
+        RequestDrop.Layout => 0
+        _ => 1
+
+# An option whose length runs past the packet is dropped, not read past.
+[[test]]
+fn test_an_option_running_past_the_packet_is_dropped() -> i32
+    let client = DhcpClient.new(guest_mac(), XID)
+    let bytes: [u8] = client_bytes(@client, DhcpSend.Discover)
+    bytes[241] = 200
+    match dropped(bytes)
+        RequestDrop.Option => pass
+        _ =>
+            assert false, "option 53's length runs past the end"
+    let params: [u8] = client_bytes(@client, DhcpSend.Discover)
+    params[244] = 200
+    match dropped(params)
+        RequestDrop.Option => pass
+        _ =>
+            assert false, "option 55's length runs past the end"
+    let cut: [u8] = client_bytes(@client, DhcpSend.Discover)
+    match dropped(cut[0..241])
+        RequestDrop.Option => 0
+        _ => 1
+
+[[test]]
+fn test_a_request_without_a_message_type_is_dropped() -> i32
+    let client = DhcpClient.new(guest_mac(), XID)
+    let bytes: [u8] = client_bytes(@client, DhcpSend.Discover)
+    bytes[240] = 255
+    match dropped(bytes)
+        RequestDrop.Kind => pass
+        _ =>
+            assert false, "no option 53"
+    let release: [u8] = client_bytes(@client, DhcpSend.Discover)
+    release[242] = 7
+    match dropped(release)
+        RequestDrop.Kind => 0
+        _ => 1
+
+# A renewal carries the client's address in ciaddr and no option 54.
+[[test]]
+fn test_a_renewal_names_the_clients_address() -> i32
+    var client = DhcpClient.new(guest_mac(), XID)
+    client.start(0, 7)
+    let offer_req: DhcpRequest = parsed(client_bytes(@client, DhcpSend.Discover))
+    let out: [u8] = @g_reply
+    let offer_len: i64 = match dhcp_reply_write(out, @offer_req, ReplyKind.Offer, @terms())
+        Ok(n) => n
+        Err(_) => return 1
+    match client.receive(out[0..offer_len], 1, 7)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the client takes the offer"
+    let select: DhcpRequest = parsed(client_bytes(@client, DhcpSend.Request))
+    match select.kind
+        RequestKind.Request => pass
+        RequestKind.Discover =>
+            assert false, "a request"
+    match select.server
+        Some(s) =>
+            assert s == SERVER_ADDR, "option 54"
+        None =>
+            assert false, "the selecting request names its server"
+    match select.requested
+        Some(a) =>
+            assert a == GUEST_ADDR, "option 50"
+        None =>
+            assert false, "the selecting request names its address"
+    let ack_len: i64 = match dhcp_reply_write(out, @select, ReplyKind.Ack, @terms())
+        Ok(n) => n
+        Err(_) => return 1
+    match client.receive(out[0..ack_len], 2, 7)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the client takes the ACK"
+    let renew: DhcpRequest = parsed(client_bytes(@client, DhcpSend.Renew))
+    assert renew.ciaddr == GUEST_ADDR
+    assert renew.server.is_none(), "a renewal names no server"
+    0
