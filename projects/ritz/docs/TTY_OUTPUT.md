@@ -29,6 +29,9 @@ reduces that flag to a bool; `ls` needs only the terminal answer today.
 - `projects/ls/src/main.ritz` dropped its two per-target `stdout_is_terminal`
   functions and passes `Stdout.new().is_terminal()` to `ls_main`. The Linux arm
   was already correct; the Harland arm's `true` was the redirect bug.
+- `projects/rzsh/src/os.ritz` replaced its per-target `os_stdout_is_terminal`
+  with `Stdout.new().is_terminal()`, so the `ls` builtin's layout and colour
+  follow the redirect on Harland too.
 - `ritzlib/ls.ritz` is unchanged: it still takes the terminal answer as
   `default_columns`, which its tests and `rzsh` drive directly.
 - `projects/coreutils` has no ANSI output today (`ritzgrep` does not colour),
@@ -51,13 +54,9 @@ The hardcoded `true` skipped that check; calling `is_terminal` restores it.
 - `projects/ls/test/test_ls_bin.ritz` runs the built Linux binary with its
   stdout on a pipe: `--color=auto` carries no ESC byte, `--color=always`
   does, so the check can see an escape when one is written.
+- `projects/rzsh/test/test_os_terminal.ritz` runs the built Linux shell the
+  same way, through the `ls` builtin's `os_stdout_is_terminal` decision.
 - A pty that yields colour is the composition of the two: `is_terminal` is
   true on a pty, and `ls` colours when `default_columns` is true. The Harland
   ELF cannot run on this host, so its proof is the kernel handler above plus a
   clean Harland build on all three compilers, not a guest run.
-
-## Follow-up
-
-`projects/rzsh/src/os.ritz` still has its own `os_stdout_is_terminal`, with the
-same Harland `true`. `projects/rzsh` is another room's territory in this change,
-so it was left alone; it should move to `Stdout` when that room is free.
