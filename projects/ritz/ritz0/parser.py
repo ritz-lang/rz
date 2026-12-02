@@ -105,6 +105,13 @@ ATTRS = {
     "must_use": (False, ("fn",)),
 }
 
+# Fn attributes a method does not take: a test, fuzz target or benchmark is
+# found by name among the free fns, a naked body or a calling convention is
+# an ABI of its own, which a method call does not follow, and a discarded
+# method call is not checked for `must_use` (AGAST #5504).  ritz1 keeps the
+# same set (ast_helpers.ritz attr_flag, attr_kv).
+FREE_FN_ATTRS = ("test", "fuzz", "bench", "naked", "callconv", "must_use")
+
 # `[[callconv = "<name>"]]` values. "c" is the default, written out.
 CALLCONVS = ("c", "win64")
 
@@ -3020,8 +3027,12 @@ class Parser:
 
         methods = []
         while not self._at(TokenType.DEDENT, TokenType.EOF):
-            # Parse any attributes on the method
             attrs = self.parse_attrs()
+            for attr in attrs:
+                if attr.name in FREE_FN_ATTRS:
+                    raise ParseError(
+                        f"attribute '{attr.name}' applies to free fns only, not methods",
+                        attr.span)
             # Check for pub fn in impl block
             method_start = self._current().span
             method_is_pub = False

@@ -213,6 +213,18 @@ fn main() -> i32
     0
 """
 
+def _on_method(attr):
+    return struct_s + f"""\
+impl S
+    [[{attr}]]
+    fn get(self: S) -> u8
+        self.a
+
+fn main() -> i32
+    0
+"""
+
+
 ERRORS = {
     # name: (source, line, col, needles)
     "unknown_bare": (UNKNOWN_BARE, 4, 3, ["unknown attribute", "frobnicate"]),
@@ -229,6 +241,12 @@ ERRORS = {
     "unknown_in_list": (UNKNOWN_IN_LIST, 1, 9, ["unknown attribute", "frobnicate"]),
     "inline_on_impl": (INLINE_ON_IMPL, 4, 3, ["inline", "fn"]),
     "packed_on_method": (PACKED_ON_METHOD, 5, 7, ["packed", "struct"]),
+    "test_on_method": (_on_method("test"), 5, 7, ["test", "free fns only"]),
+    "fuzz_on_method": (_on_method("fuzz"), 5, 7, ["fuzz", "free fns only"]),
+    "bench_on_method": (_on_method("bench"), 5, 7, ["bench", "free fns only"]),
+    "naked_on_method": (_on_method("naked"), 5, 7, ["naked", "free fns only"]),
+    "callconv_on_method": (_on_method('callconv = "win64"'), 5, 7, ["callconv", "free fns only"]),
+    "must_use_on_method": (_on_method("must_use"), 5, 7, ["must_use", "free fns only"]),
 }
 
 

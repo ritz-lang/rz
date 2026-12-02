@@ -216,6 +216,7 @@ pub fn test_fns_reset(ctx: *ParseCtx)
     ctx.attr_bits = 0
     ctx.attr_target_os = 0
     ctx.attr_target_arch = 0
+    ctx.impl_skip = 0
     # The re-parse allocates new items, possibly at a freed item's address.
     ctx.fn_attrs.clear()
     ctx.struct_attrs.clear()
@@ -276,15 +277,47 @@ pub fn item_dispatch_fn(p: *Parser, fn_def: *FnDef) -> i32
             if fn_is_decl(p.ctx, fn_def)
                 decl_refused(p.ctx, tok_span_of(p, fn_def.name, fn_def.line), "[[bench]] fn", fn_def.name, strview_empty(), "a benchmark needs its body")
             bench_fn_record(p.ctx, fn_def)
-        if (p.ctx.attr_bits & ATTR_NAKED) != 0
-            # A declaration-only naked fn is legal (an interface-text import
-            # or FFI declares a naked fn defined elsewhere); only a body that
-            # was written must be asm. ritz0 accepts the declaration form.
-            if not fn_is_decl(p.ctx, fn_def)
-                asm_check_naked(p.ctx, fn_def)
-        let fn_bits: i32 = p.ctx.attr_bits & (ATTR_INLINE | ATTR_ALWAYS_INLINE | ATTR_NOINLINE | ATTR_WIN64 | ATTR_TEST_HELPER | ATTR_MUST_USE | ATTR_NAKED)
-        if fn_bits != 0
-            fn_attr_record(p.ctx, fn_def, fn_bits)
+        fn_attrs_apply(p, fn_def)
+    p.skip_item = 0
+    p.ctx.attr_bits = 0
+    p.ctx.attr_target_os = 0
+    p.ctx.attr_target_arch = 0
+    return 1
+
+# The attributes a free fn and a method share: `[[naked]]`'s body check and
+# the bits the emitter reads.
+fn fn_attrs_apply(p: *Parser, fn_def: *FnDef)
+    if (p.ctx.attr_bits & ATTR_NAKED) != 0
+        # A declaration-only naked fn is legal (an interface-text import
+        # or FFI declares a naked fn defined elsewhere); only a body that
+        # was written must be asm. ritz0 accepts the declaration form.
+        if not fn_is_decl(p.ctx, fn_def)
+            asm_check_naked(p.ctx, fn_def)
+    let fn_bits: i32 = p.ctx.attr_bits & (ATTR_INLINE | ATTR_ALWAYS_INLINE | ATTR_NOINLINE | ATTR_WIN64 | ATTR_TEST_HELPER | ATTR_MUST_USE | ATTR_NAKED)
+    if fn_bits != 0
+        fn_attr_record(p.ctx, fn_def, fn_bits)
+
+# Grammar action for one method of an impl block: `method`, or null when
+# its own gate or its block's names another target.  The next method
+# starts from the block's gate.
+pub fn impl_method_dispatch(p: *Parser, method: *FnDef) -> *FnDef
+    let kept: bool = p.skip_item == 0
+    if kept
+        fn_attrs_apply(p, method)
+    p.skip_item = p.ctx.impl_skip
+    p.ctx.attr_bits = 0
+    p.ctx.attr_target_os = 0
+    p.ctx.attr_target_arch = 0
+    if kept
+        return method
+    null
+
+# Grammar action for an impl block: added to the module unless its gate
+# names another target.
+pub fn item_dispatch_impl(p: *Parser, ib: *ImplBlock) -> i32
+    if p.ctx.impl_skip == 0
+        module_add_impl(p.module, ib)
+    p.ctx.impl_skip = 0
     p.skip_item = 0
     p.ctx.attr_bits = 0
     p.ctx.attr_target_os = 0
@@ -519,6 +552,8 @@ const ATTR_ITEM_STRUCT: i32 = 2
 const ATTR_ITEM_CONST: i32 = 3
 const ATTR_ITEM_EXTERN_FN: i32 = 4
 const ATTR_ITEM_FN_ALIAS: i32 = 5    # `type X = fn(..) ..`
+const ATTR_ITEM_IMPL: i32 = 6
+const ATTR_ITEM_METHOD: i32 = 7      # a fn inside an impl block
 
 # State: ParseCtx.attr_bits
 # The [[target_os]] / [[target_arch]] value hashes, read only while their
@@ -536,15 +571,19 @@ fn attr_target_key(ctx: *ParseCtx) -> u64
 # State: ParseCtx.fn_attrs, .struct_attrs
 
 # The kind of item the attribute list at p.pos is attached to: skip the rest
-# of the attribute lines and a `pub`, then look at the keyword.  The grammar
+# of the attribute lines and a `pub`, then look at the keyword.  A fn whose
+# line is indented is a method: items start in column 1.  The grammar
 # runs each entry's action mid-line, just after the entry (`,` or `]]` is at
 # p.pos, AGAST #1919), so the current line is skipped first.
 fn attr_item_kind(p: *Parser) -> i32
     var i: i32 = p.pos
     while i < p.token_count and (p.tokens + i).kind != TOK_NEWLINE
         i = i + 1
+    var line_col: i32 = 0
     while i < p.token_count
         let tok: *Token = p.tokens + i
+        if line_col == 0 and tok.kind != TOK_NEWLINE and tok.kind != TOK_LBRACKET2
+            line_col = tok.col
         if tok.kind == TOK_LBRACKET2
             var at_eol: i32 = 0
             while at_eol == 0 and i < p.token_count
@@ -556,7 +595,11 @@ fn attr_item_kind(p: *Parser) -> i32
         else if tok.kind == TOK_PUB or tok.kind == TOK_ASYNC or tok.kind == TOK_NEWLINE
             i = i + 1
         else if tok.kind == TOK_FN
+            if line_col > 1
+                return ATTR_ITEM_METHOD
             return ATTR_ITEM_FN
+        else if tok.kind == TOK_IMPL
+            return ATTR_ITEM_IMPL
         else if tok.kind == TOK_STRUCT
             return ATTR_ITEM_STRUCT
         else if tok.kind == TOK_CONST
@@ -643,7 +686,14 @@ pub fn attr_flag(p: *Parser, name_sv: StrView, line: i32, col: i32) -> i32
     else
         attr_unknown(p.ctx, name_sv, line, col)
         return 0
-    if attr_item_kind(p) != applies_to
+    let kind: i32 = attr_item_kind(p)
+    # ritz0's FREE_FN_ATTRS: callconv is refused in attr_kv.
+    let free_fn_only: bool = bit == ATTR_TEST or bit == ATTR_FUZZ or bit == ATTR_BENCH or bit == ATTR_NAKED or bit == ATTR_MUST_USE
+    if kind == ATTR_ITEM_METHOD and applies_to == ATTR_ITEM_FN
+        if free_fn_only
+            attr_error(p.ctx, name_sv, line, col, "applies to free fns only, not methods")
+            return 0
+    else if kind != applies_to
         if applies_to == ATTR_ITEM_STRUCT
             attr_error(p.ctx, name_sv, line, col, "applies to struct items only")
         else
@@ -652,12 +702,28 @@ pub fn attr_flag(p: *Parser, name_sv: StrView, line: i32, col: i32) -> i32
     p.ctx.attr_bits = p.ctx.attr_bits | bit
     0
 
+# True for the item kinds a `[[target_os]]` / `[[target_arch]]` gates one by
+# one; an impl block is gated whole (attr_gate_impl).
+fn attr_gates_item(kind: i32) -> bool
+    kind == ATTR_ITEM_FN or kind == ATTR_ITEM_METHOD or kind == ATTR_ITEM_STRUCT or kind == ATTR_ITEM_CONST
+
+# A target gate on an impl block: when it names another target, every
+# method is parsed as gated out and the block never reaches the module.
+# Kept apart from ctx.attr_bits, which each method's own attributes reset.
+fn attr_gate_impl(p: *Parser, name_sv: StrView, str_val_sv: StrView)
+    check_target_os_filter(p, name_sv, str_val_sv)
+    if p.skip_item != 0
+        p.ctx.impl_skip = 1
+
 # Grammar action for `[[name = "value"]]`.
 pub fn attr_kv(p: *Parser, name_sv: StrView, line: i32, col: i32, str_val_sv: StrView) -> i32
     if name_sv.eq("target_os")
         let tk: i32 = attr_item_kind(p)
-        if tk != ATTR_ITEM_FN and tk != ATTR_ITEM_STRUCT and tk != ATTR_ITEM_CONST
-            attr_error(p.ctx, name_sv, line, col, "applies to fn, struct or const items only")
+        if tk == ATTR_ITEM_IMPL
+            attr_gate_impl(p, name_sv, str_val_sv)
+            return 0
+        if not attr_gates_item(tk)
+            attr_error(p.ctx, name_sv, line, col, "applies to fn, struct, const or impl items only")
             return 0
         p.ctx.attr_bits = p.ctx.attr_bits | ATTR_TARGET_OS
         p.ctx.attr_target_os = struct_variant_target_hash("target_os", str_val_sv)   # AGAST #4111
@@ -665,8 +731,11 @@ pub fn attr_kv(p: *Parser, name_sv: StrView, line: i32, col: i32, str_val_sv: St
         return 0
     if name_sv.eq("target_arch")
         let ak: i32 = attr_item_kind(p)
-        if ak != ATTR_ITEM_FN and ak != ATTR_ITEM_STRUCT and ak != ATTR_ITEM_CONST
-            attr_error(p.ctx, name_sv, line, col, "applies to fn, struct or const items only")
+        if ak == ATTR_ITEM_IMPL
+            attr_gate_impl(p, name_sv, str_val_sv)
+            return 0
+        if not attr_gates_item(ak)
+            attr_error(p.ctx, name_sv, line, col, "applies to fn, struct, const or impl items only")
             return 0
         p.ctx.attr_bits = p.ctx.attr_bits | ATTR_TARGET_ARCH
         p.ctx.attr_target_arch = struct_variant_target_hash("target_arch", str_val_sv)
@@ -675,6 +744,9 @@ pub fn attr_kv(p: *Parser, name_sv: StrView, line: i32, col: i32, str_val_sv: St
     if name_sv.eq("callconv")
         # LANGUAGE_SPEC §17.7 (AGAST #1879).
         let ck: i32 = attr_item_kind(p)
+        if ck == ATTR_ITEM_METHOD
+            attr_error(p.ctx, name_sv, line, col, "applies to free fns only, not methods")
+            return 0
         if ck != ATTR_ITEM_FN and ck != ATTR_ITEM_EXTERN_FN and ck != ATTR_ITEM_FN_ALIAS
             attr_error(p.ctx, name_sv, line, col, "applies to fn, extern fn or fn-type alias items only")
             return 0
