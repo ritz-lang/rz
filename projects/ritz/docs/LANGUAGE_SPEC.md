@@ -7937,8 +7937,8 @@ signal, a deadline overrun or the memory cap as a finding.
 **Benchmarks and the bench table.** A function carrying `[[bench]]` is a
 benchmark (AGAST #5249). It takes exactly one parameter, `b: @&Bencher`, and
 returns an integer type or nothing; the integer is ignored. In bench mode
-(ritz0 `--bench-table`) the compiler omits the file's `main`, and emits the
-file's bench table in source order:
+(`--bench-table`, both ritz0 and ritz1) the compiler omits the file's `main`,
+and emits the file's bench table in source order:
 
 | Symbol | Type | Meaning |
 |---|---|---|
@@ -7950,8 +7950,7 @@ The driver gives each entry a fresh `Bencher` (ritzunit.bench), timing the
 routines the bench hands it. A bench file lives in its package's `bench/`
 directory; `rz bench <package>` times them, and `rz test` runs each once,
 untimed, so a bench that no longer builds or traps fails the package. Outside
-bench mode a `[[bench]]` function is an ordinary function: ritz1 has no bench
-mode and compiles it as one.
+bench mode a `[[bench]]` function is an ordinary function.
 
 **Edge counters.** A fuzz build also counts coverage (AGAST #5256): with
 `--fuzz-counters`, each basic block increments one cell of a fixed 65536-cell

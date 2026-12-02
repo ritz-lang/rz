@@ -2052,6 +2052,10 @@ fn emit_enum_fallback_types(s: *EmitterState)
 
 var g_emit_test_table: i32 = 0
 
+# `--bench-table`: emit the [[bench]] table and no source `main`, for
+# ritzunit's bench driver (AGAST #5249).
+var g_emit_bench_table: i32 = 0
+
 # `--fuzz-table`: emit the [[fuzz]] table and the edge-counter
 # slots the ritzunit fuzz driver installs, and no source `main`.
 var g_emit_fuzz_table: i32 = 0
@@ -2118,6 +2122,11 @@ fn emit_fn_attrs(s: *EmitterState)
 pub fn emitter_set_test_mode(on: i32)
     g_emit_test_table = on
 
+# Compile as the root of a bench binary: the [[bench]] table and no source
+# `main` (AGAST #5249).
+pub fn emitter_set_bench_mode(on: i32)
+    g_emit_bench_table = on
+
 # Compile as the root of a fuzz binary: the [[fuzz]] table, the edge-counter
 # slots, and no source `main`.
 pub fn emitter_set_fuzz_mode(on: i32)
@@ -2130,7 +2139,7 @@ pub fn emitter_set_fuzz_counters(on: i32)
 # True when this file is the root of a harness binary (test or fuzz): the
 # driver supplies `main` and the platform hooks, as a test binary does.
 fn harness_root() -> bool
-    g_emit_test_table == 1 or g_emit_fuzz_table == 1
+    g_emit_test_table == 1 or g_emit_fuzz_table == 1 or g_emit_bench_table == 1
 
 # Bit width of a [[test]] fn's result: 0 for none, 1..64 for an integer,
 # -1 for anything else (rejected).
@@ -2174,6 +2183,16 @@ fn test_ret_bits(f: *FnDef) -> Option<i32>
 fn test_fn_error(s: *EmitterState, f: *FnDef, what: StrView)
     diag_error_at(emitter_source_file(), diag_span(f.line, 1))
     eprints("[[test]] function '")
+    for i in 0..(f.name.len as i32)
+        eprint_char(*(f.name.ptr + i))
+    eprints("' ")
+    eprints(what)
+    eprints("\n")
+    s.diag.error_count = s.diag.error_count + 1
+
+fn bench_fn_error(s: *EmitterState, f: *FnDef, what: StrView)
+    diag_error_at(emitter_source_file(), diag_span(f.line, 1))
+    eprints("[[bench]] function '")
     for i in 0..(f.name.len as i32)
         eprint_char(*(f.name.ptr + i))
     eprints("' ")
@@ -2351,9 +2370,92 @@ fn emit_test_table(s: *EmitterState)
 
     emit_harness_start(s)
 
-# The harness binary's entry shim, for both --test-table and --fuzz-table:
-# the driver object supplies `main`, and `_start` calls the C entry.  Same
-# shim as runtime/ritz_start.x86_64.ll.
+# The `[[bench]]` table (AGAST #5249): ritzunit's bench driver, linked in as
+# `main`, iterates it and gives each bench a fresh Bencher.  Same shape as
+# the test table, with `run` a `void (Bencher*)`:
+#
+#   @__ritz_benches       = constant [N x { { ptr, i64 }, ptr }]
+#   @__ritz_benches_count = constant i64 N
+#   define ptr @__ritz_bench_table(ptr %count)
+#
+# Only this file's benchmarks (is_local) count, in source order.  A bench
+# takes exactly one `b: @&Bencher`; its result is ignored, so an integer one
+# goes through an internal void wrapper (`__ritz_bench_run.N`), as a wide
+# test gets one.
+fn emit_bench_table(s: *EmitterState)
+    var n: i64 = 0
+    var k: i64 = 0
+    let total: i64 = bench_fn_count(s.sym.mono.pctx)
+    var idx: *i64 = malloc((total + 1) * 8) as *i64
+    while k < total
+        let f: *FnDef = bench_fn_at(s.sym.mono.pctx, k)
+        k = k + 1
+        if f.is_local != 1 or f.body == null
+            continue
+        if f.params == null or f.params.next != null
+            bench_fn_error(s, f, "must take exactly one parameter, `b: @&Bencher`")
+            continue
+        let p: *Param = f.params
+        if p.param_type != TypeKind.MutRef or p.is_borrow != 0 or not p.param_type_name.eq("Bencher")
+            bench_fn_error(s, f, "must take `b: @&Bencher`")
+            continue
+        if test_ret_bits(f).unwrap_or(-1) < 0
+            bench_fn_error(s, f, "must return an integer or nothing")
+            continue
+        *(idx + n) = f as i64
+        n = n + 1
+
+    format_into(s, "\n; [[bench]] table (AGAST #5249)\n")
+    # A bench may declare an integer result, which the driver ignores; the
+    # table's run is always void, so such a bench goes through a wrapper.
+    var i: i64 = 0
+    while i < n
+        let f: *FnDef = *(idx + i) as *FnDef
+        let fname_ir: String = ir_name(f.name)
+        format_into(s, "@__ritz_bench_name.{i} = private constant [{((f.name.len as i32) + 1) as i64} x i8] c\"{fname_ir.as_view()}\\00\"\n")
+        let bits: i32 = test_ret_bits(f).unwrap_or(-1)
+        if bits != 0
+            let sym: StrView = fn_symbol(f)
+            let sym_ir: String = ir_name(sym)
+            format_into(s, "define internal void @__ritz_bench_run.{i}(ptr %b)")
+            emit_no_red_zone_attr(s)
+            format_into(s, " {{\nentry:\n  %r = call ")
+            emit_test_bits_type(s, bits)
+            format_into(s, " @{sym_ir.as_view()}(ptr %b)\n  ret void\n}}\n")
+        i = i + 1
+    format_into(s, "@__ritz_benches = constant [{n} x ")
+    emit_test_entry_type(s)
+    format_into(s, "] ")
+    if n == 0
+        format_into(s, "zeroinitializer\n")
+    else
+        format_into(s, "[")
+        i = 0
+        while i < n
+            let f: *FnDef = *(idx + i) as *FnDef
+            if i > 0
+                format_into(s, ", ")
+            emit_test_entry_type(s)
+            format_into(s, " {{ {{ ptr, i64 }} {{ ptr @__ritz_bench_name.{i}, i64 {f.name.len as i64} }}, ptr @")
+            if test_ret_bits(f).unwrap_or(-1) == 0
+                let sym: StrView = fn_symbol(f)
+                let sym_ir: String = ir_name(sym)
+                format_into(s, "{sym_ir.as_view()}")
+            else
+                format_into(s, "__ritz_bench_run.{i}")
+            format_into(s, " }")
+            i = i + 1
+        format_into(s, "]\n")
+    format_into(s, "@__ritz_benches_count = constant i64 {n}\n")
+    format_into(s, "define ptr @__ritz_bench_table(ptr %count) {{\nentry:\n  store i64 {n}, ptr %count\n")
+    format_into(s, "  ret ptr @__ritz_benches\n}}\n")
+    free(idx as *u8)
+
+    emit_harness_start(s)
+
+# The harness binary's entry shim, for --test-table, --fuzz-table and
+# --bench-table: the driver object supplies `main`, and `_start` calls the C
+# entry.  Same shim as runtime/ritz_start.x86_64.ll.
 fn emit_harness_start(s: *EmitterState)
     format_into(s, "declare i32 @main(i32, ptr)")
     emit_declare_attrs_nl(s)
@@ -2750,6 +2852,8 @@ pub fn emit_module(m: *Module, out: *String, alloc: *Allocator, mono: *MonoCtx, 
 
     if g_emit_test_table == 1
         emit_test_table(@s)
+    if g_emit_bench_table == 1
+        emit_bench_table(@s)
     if g_emit_fuzz_table == 1
         emit_fuzz_table(@s)
         emit_edge_table(@s)

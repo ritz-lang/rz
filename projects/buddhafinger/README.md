@@ -223,10 +223,12 @@ the monorepo's `ritz1`, else the one on `$PATH`.
   (`build/debug/buddhafinger.harland.elf`), `platform/harland` only.
   `src/main_save_contract.ritz`: `bf-save-contract`, the save contract on
   Harland (`run`, `prepare`, `fault`, `check` TAG, on `/var/contract-TAG-*`).
-- `src/bench/`: `buddhafinger-bench`, the performance workloads (a million
-  short lines, one 8 MiB line, ordinary Ritz sources). `bench/` holds their
-  regression limits and the recorded results; `bench/README.md` says how to
-  run them.
+- `bench/`: the performance benchmarks (AGAST #5276), on ritzunit's BN1
+  harness: buffer insert/delete, a whole-file search, and a full-screen
+  render. `src/bench/workloads.ritz` generates the buffer they edit;
+  `bench/baseline.json` is the checked-in reference. Run them with
+  `./rz bench buddhafinger` or `make -C projects/buddhafinger bench-check`;
+  `bench/README.md` says how.
 - `test/`: the ritzunit suites. `test_buffer_fuzz.ritz` runs seeded random
   edits against a reference buffer; a failure prints its seed, and
   `BF_FUZZ_SEED=<seed> make -C projects/buddhafinger test` replays it alone.
@@ -274,9 +276,9 @@ this Makefile entry, and that matrix entry.
 ## Benchmarks
 
 ```bash
-make -C projects/buddhafinger bench         # the workloads, results printed
-make -C projects/buddhafinger bench-check   # held to bench/limits.txt
+./rz bench buddhafinger                       # the benches, results printed
+make -C projects/buddhafinger bench-check     # compared with bench/baseline.json
 ```
 
-`bench/README.md` describes the workloads and metrics; `bench/RESULTS.md`
-has the baselines and the line representation decision they support.
+`bench/README.md` describes the benches and their metrics;
+`bench/baseline.json` is the checked-in reference.

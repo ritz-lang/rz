@@ -323,9 +323,11 @@ def test_buddhafinger_is_built_by_ritz1_and_stages_its_harland_elf():
     for name in ("buddhafinger.harland", "bf-save-contract.harland"):
         (harland,) = [b for b in manifest_bins("buddhafinger") if b["name"] == name]
         assert harland.get("target_os") == "harland", harland
-    # The Linux editor and bench exist, and are exactly what bin= keeps out.
+    # The Linux editor is exactly what bin= keeps out. The benchmarks are
+    # `bench/*.ritz` files on ritzunit's harness (AGAST #5276), not a
+    # package binary.
     linux = {b["name"] for b in manifest_bins("buddhafinger") if b.get("target_os") == "linux"}
-    assert {"buddhafinger", "buddhafinger-bench"} <= linux, linux
+    assert linux == {"buddhafinger"}, linux
 
 
 def test_harland_compiler_is_staged_as_the_bootstrap():

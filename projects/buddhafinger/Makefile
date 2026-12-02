@@ -14,7 +14,7 @@
 COMPILER := ritz1
 RZ := ../../rz
 
-.PHONY: suite all build test harland-test bench-build bench bench-check
+.PHONY: suite all build test harland-test bench bench-check
 all: build
 
 # ritz1-bootstrap builds ritz1_bootstrap + ritz1; a no-op when both are
@@ -46,26 +46,22 @@ suite: build
 harland-test:
 	bash tools/test_harland_console.sh
 
-# The benchmark workloads (AGAST #4821; bench/README.md): a release build of
-# buddhafinger-bench, then each workload in its own process, so each peak
-# memory is its own. bench-check also holds every result to its limit in
-# bench/limits.txt and fails on any over. Kept out of `test`: timings are
-# not functional results.
-BENCH := build/release/buddhafinger-bench
-BENCH_DIR ?= /tmp/buddhafinger-bench
-BENCH_WORKLOADS := lines lines-hl long long-hl
-BENCH_SOURCES := src/core/editor.ritz ../ritz/ritz1/src/parser_gen.ritz
+# The benchmarks (AGAST #5276; bench/README.md) live in bench/*.ritz and run
+# on ritzunit's harness (BN1, #5249): `./rz bench` builds each file with
+# ritz1 and reports median/p95/min/MAD. bench-check compares each median
+# with the checked-in bench/baseline.json. Kept out of `test`: timings are
+# not functional results, though `rz test` smoke-runs every bench once.
+#
+# The threshold is a percentage: 100% fails only when a median is more than
+# twice its baseline, which is the noise budget of a shared host. Re-record
+# the baseline on the machine you gate on (bench/README.md), never loosen
+# the threshold line by line.
+BENCH_THRESHOLD := 100%
 
-bench-build:
+bench:
 	$(MAKE) -C ../ritz ritz1-bootstrap
-	$(RZ) build buddhafinger --release --compiler $(COMPILER)
+	$(RZ) bench buddhafinger
 
-bench: bench-build
-	mkdir -p $(BENCH_DIR)
-	set -e; for w in $(BENCH_WORKLOADS); do $(BENCH) $$w $(BENCH_DIR); done; \
-	for f in $(BENCH_SOURCES); do $(BENCH) src $(BENCH_DIR) $$f; done
-
-bench-check: bench-build
-	mkdir -p $(BENCH_DIR)
-	set -e; for w in $(BENCH_WORKLOADS); do $(BENCH) $$w $(BENCH_DIR) --check bench/limits.txt; done; \
-	for f in $(BENCH_SOURCES); do $(BENCH) src $(BENCH_DIR) $$f --check bench/limits.txt; done
+bench-check:
+	$(MAKE) -C ../ritz ritz1-bootstrap
+	$(RZ) bench buddhafinger --compare baseline --threshold $(BENCH_THRESHOLD)
