@@ -1,0 +1,118 @@
+# lib/dns_server.ritz - the fake LAN's DNS answers
+#
+# One query in, one response out, through projects/dns's codec: an A
+# question gets the one address the caller names, `nxdomain.test` does not
+# exist, and any other type exists with no data. Which address a server
+# answers with is the LAN's choice (lib/lan.ritz), so a test can tell from
+# the answer which server it reached.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import dns.build { encode_message, out_text_name }
+import dns.name { canonical_name }
+import dns.text { name_text }
+import dns.types {
+    CLASS_IN, Header, Ipv4, Message, Name, Opcode, Question, RCode, RData,
+    Record, RecordType,
+}
+import dns.wire { parse_message }
+
+# The one name that does not exist.
+pub const NXDOMAIN_NAME: StrView = "nxdomain.test"
+
+# Every answer is short-lived, so a test that changes servers sees it soon.
+pub const ANSWER_TTL: u32 = 5
+
+# What a response told the asker.
+pub enum DnsOutcome
+    Address(u32)                # one A record
+    NxDomain
+    NoData                      # the name exists; not with this type
+
+# One response and what it says, for the LAN's log.
+pub struct DnsReply
+    bytes: Vec<u8>
+    name: String                # the question's name, canonical
+    outcome: DnsOutcome
+
+# The response to `query` answering an A question with `address`, or None
+# when the query is not one question we can answer.
+pub fn dns_reply(query: [u8], address: u32) -> Option<DnsReply>
+    let asked: Message = match parse_message(query)
+        Ok(m) => m
+        Err(_) => return None
+    if asked.header.response or asked.questions.len != 1
+        return None
+    let question: Question = asked.questions[0]
+    let name: String = canonical_name(name_text(@asked, question.name).as_view())
+    let outcome: DnsOutcome = outcome_for(name.as_view(), question.qtype, address)
+    var arena: Vec<u8> = vec_new<u8>()
+    let qname: Name = match add_name(@&arena, name.as_view())
+        Some(n) => n
+        None => return None
+    var answers: Vec<Record> = vec_new<Record>()
+    var rcode: RCode = RCode.NoError
+    match outcome
+        DnsOutcome.Address(a) =>
+            answers.push(Record {
+                name: qname, rtype: RecordType.A, class: CLASS_IN, ttl: ANSWER_TTL,
+                rdata: RData.A(ipv4_of(a)),
+            })
+        DnsOutcome.NxDomain =>
+            rcode = RCode.NameError
+        DnsOutcome.NoData =>
+            pass
+    var questions: Vec<Question> = vec_new<Question>()
+    questions.push(Question { name: qname, qtype: question.qtype, qclass: question.qclass })
+    let response: Message = Message {
+        header: Header {
+            id: asked.header.id,
+            response: true,
+            opcode: Opcode.Query,
+            authoritative: true,
+            truncated: false,
+            recursion_desired: asked.header.recursion_desired,
+            recursion_available: true,
+            reserved: 0,
+            rcode: rcode,
+            question_count: 1,
+            answer_count: answers.len,
+            authority_count: 0,
+            additional_count: 0,
+        },
+        questions: questions,
+        answers: answers,
+        authorities: vec_new<Record>(),
+        additionals: vec_new<Record>(),
+        arena: arena,
+    }
+    match encode_message(@response)
+        Ok(bytes) => Some(DnsReply { bytes: bytes, name: name, outcome: outcome })
+        Err(_) => None
+
+# What the server says about canonical `name` of `qtype`.
+fn outcome_for(name: StrView, qtype: RecordType, address: u32) -> DnsOutcome
+    if name.eq(NXDOMAIN_NAME)
+        return DnsOutcome.NxDomain
+    match qtype
+        RecordType.A => DnsOutcome.Address(address)
+        _ => DnsOutcome.NoData
+
+# Append `text` to `arena` as a wire name and return where it is.
+fn add_name(arena: @&Vec<u8>, text: StrView) -> Option<Name>
+    let at: i64 = arena.len
+    match out_text_name(arena, text)
+        Ok(_) => Some(Name { at: at, len: arena.len - at })
+        Err(_) => None
+
+# `address` as the codec's A record value.
+fn ipv4_of(address: u32) -> Ipv4
+    Ipv4 {
+        a: (address >> 24) as u8,
+        b: (address >> 16) as u8,
+        c: (address >> 8) as u8,
+        d: address as u8,
+    }

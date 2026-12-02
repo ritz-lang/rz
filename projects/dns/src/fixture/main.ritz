@@ -1,11 +1,12 @@
 # src/fixture/main.ritz - a hermetic DNS server for a boot test
 #
-# Binds 127.0.0.1:<port> over UDP and TCP and answers every query until
-# killed, so a guest under QEMU's user network can reach it at
-# 10.0.2.2:<port> without the internet, and a Linux test can reach it on
-# loopback. The canned zone is example.test:
+# `fixture [port] [address]` binds 127.0.0.1:<port> over UDP and TCP and
+# answers every query until killed, so a guest under QEMU's user network can
+# reach it at 10.0.2.2:<port> without the internet, and a Linux test can
+# reach it on loopback. The canned zones are example.test and corp.test:
 #
-#   example.test A          93.184.216.34
+#   example.test A          <address>, 93.184.216.34 when absent
+#   *.corp.test A           <address>
 #   example.test MX         10 mail.example.test
 #   <reverse>.in-addr.arpa   PTR host.example.test
 #   big.example.test A      10.0.0.1 .. 10.0.0.40 over TCP; TC over UDP
@@ -20,10 +21,13 @@
 #   hangup.example.test     the connection closes without a reply
 #   silent.example.test     the connection stays open, silent, for 500 ms
 # Each query and the answer it got is printed, one line each, for the boot
-# script's log; a TCP query's line says `tcp query`.
+# script's log; a TCP query's line says `tcp query`. Several fixtures on
+# several ports, each with its own address, let a test tell which server a
+# resolver asked: the default, a split-DNS server or a filtering profile's.
 
 import ritzlib.gvec { Vec, vec_new, vec_with_cap }
 import ritzlib.net { Socket, socket_tcp, socket_udp }
+import ritzlib.net_addr { Ipv4Addr }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
@@ -32,6 +36,7 @@ import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 
 import lib.build { out_text_name }
+import lib.name { in_zone }
 import lib.tcp_frame { FrameRead, framer_new, write_frame }
 import lib.text { name_text }
 import lib.types {
@@ -39,15 +44,18 @@ import lib.types {
 }
 import lib.wire { parse_message }
 
+const USAGE: StrView = "Usage: fixture [port] [address]\n"
+
 # The port used when the argument is absent, and the largest UDP port.
 const DEFAULT_PORT: i64 = 5353
 const MAX_UDP_PORT: i64 = 65535
 
-# The A record the fixture answers with.
+# The A record the fixture answers with when no address is given.
 const FIXTURE_A: [4]u8 = [93, 184, 216, 34]
 
 # The zone's names.
 const ZONE: StrView = "example.test"
+const CORP_ZONE: StrView = "corp.test"
 const NXDOMAIN_NAME: StrView = "nxdomain.test"
 const TRUNCATED_NAME: StrView = "truncated.test"
 const BIG_NAME: StrView = "big.example.test"
@@ -127,7 +135,7 @@ fn answer_for(name: StrView, qtype: u16, carrier: Carrier) -> Answer
         if qtype == TYPE_PTR
             return Answer.Ptr
         return Answer.NoData
-    if name.eq(ZONE)
+    if name.eq(ZONE) or in_zone(name, CORP_ZONE)
         if qtype == TYPE_A
             return Answer.A
         if qtype == TYPE_MX
@@ -165,8 +173,9 @@ fn put_answer(
         return Err(DnsError.Oom)
     Ok(())
 
-# The whole response to `query`, or an empty Vec when it does not parse.
-fn response(query: [u8], kind: Answer) -> Vec<u8>
+# The whole response to `query`, answering A with `address`, or an empty
+# Vec when it does not parse.
+fn response(query: [u8], kind: Answer, address: Ipv4Addr) -> Vec<u8>
     let msg: Message = match parse_message(query)
         Ok(m) => m
         Err(_) => return vec_new<u8>()
@@ -201,8 +210,8 @@ fn response(query: [u8], kind: Answer) -> Vec<u8>
     put_u16(@&out, qclass)
     match kind
         Answer.A =>
-            let a: [u8] = @FIXTURE_A
-            match put_answer(@&out, name.as_view(), TYPE_A, a)
+            let octets: [4]u8 = address.octets()
+            match put_answer(@&out, name.as_view(), TYPE_A, @octets)
                 Ok(_) => pass
                 Err(_) => return vec_new<u8>()
         Answer.Mx =>
@@ -248,9 +257,10 @@ fn port_of(args: Span<StrView>) -> i64
             port
         None => DEFAULT_PORT
 
-# The reply to one `query` that arrived over `carrier`, logged; an empty
-# Vec when the query does not parse or carries other than one question.
-fn answer_query(query: [u8], carrier: Carrier) -> Vec<u8>
+# The reply to one `query` that arrived over `carrier`, answering A with
+# `address`, logged; an empty Vec when the query does not parse or carries
+# other than one question.
+fn answer_query(query: [u8], carrier: Carrier, address: Ipv4Addr) -> Vec<u8>
     let msg: Message = match parse_message(query)
         Ok(m) => m
         Err(_) =>
@@ -266,16 +276,16 @@ fn answer_query(query: [u8], carrier: Carrier) -> Vec<u8>
         Udp => "query"
         Tcp => "tcp query"
     print("fixture: {label} {name.as_view()} type {qtype} -> {kind_text(kind)}\n")
-    response(query, kind)
+    response(query, kind, address)
 
 # Wait up to UDP_POLL_MS for one datagram and answer it.
-fn serve_udp(sock: @&Socket)
+fn serve_udp(sock: @&Socket, address: Ipv4Addr)
     var buf: Vec<u8> = vec_new<u8>()
     let datagram = match sock.recv_from(@&buf, MAX_MESSAGE)
         Ok(d) => d
         Err(_) => return
     let all: [u8] = span_from_vec<u8>(@buf)
-    let reply: Vec<u8> = answer_query(all[0..datagram.len()], Carrier.Udp)
+    let reply: Vec<u8> = answer_query(all[0..datagram.len()], Carrier.Udp, address)
     if reply.len == 0
         return
     match sock.send_to(span_from_vec<u8>(@reply), @datagram.from())
@@ -308,7 +318,7 @@ fn read_frame(conn: @&Socket) -> Option<Vec<u8>>
 
 # Answer the one query of a TCP connection that arrives within
 # ACCEPT_POLL_MS, if one does.
-fn serve_tcp(listener: @&Socket)
+fn serve_tcp(listener: @&Socket, address: Ipv4Addr)
     var conn: Socket = match listener.accept()
         Ok(c) => c
         Err(_) => return
@@ -319,7 +329,7 @@ fn serve_tcp(listener: @&Socket)
     let query: Vec<u8> = match read_frame(@&conn)
         Some(q) => q
         None => return
-    let reply: Vec<u8> = answer_query(span_from_vec<u8>(@query), Carrier.Tcp)
+    let reply: Vec<u8> = answer_query(span_from_vec<u8>(@query), Carrier.Tcp, address)
     match stream_play(span_from_vec<u8>(@query))
         Reply =>
             send_frame(@&conn, span_from_vec<u8>(@reply), false)
@@ -411,19 +421,34 @@ fn bind_tcp(port: i64) -> Option<Socket>
             sock.close()
             None
 
+# The A address from `args`, FIXTURE_A when absent, or None when the
+# argument is not a dotted quad.
+fn address_of(args: Span<StrView>) -> Option<Ipv4Addr>
+    if args.len < 3
+        return Some(Ipv4Addr.from_octets(FIXTURE_A))
+    match Ipv4Addr.parse(args[2])
+        Ok(a) => Some(a)
+        Err(_) => None
+
 # The server's entry point: bind both carriers and answer until killed.
 pub fn main(args: Span<StrView>) -> i32
     if args.len > 1 and (args[1].eq("--help") or args[1].eq("-h"))
-        print("usage: fixture [PORT]\n")
+        print("{USAGE}")
         return 0
     let port: i64 = port_of(args)
+    let address: Ipv4Addr = match address_of(args)
+        Some(a) => a
+        None =>
+            eprint("{USAGE}")
+            return 2
     var udp: Socket = match bind_udp(port)
         Some(s) => s
         None => return 1
     var tcp: Socket = match bind_tcp(port)
         Some(s) => s
         None => return 1
-    print("fixture: listening on 127.0.0.1:{port}\n")
+    let address_text: String = address.to_string()
+    print("fixture: listening on 127.0.0.1:{port}, answering {address_text.as_view()}\n")
     loop
-        serve_udp(@&udp)
-        serve_tcp(@&tcp)
+        serve_udp(@&udp, address)
+        serve_tcp(@&tcp, address)

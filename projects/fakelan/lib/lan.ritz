@@ -1,0 +1,262 @@
+# lib/lan.ritz - a hermetic IPv4 LAN for a Harland boot test
+#
+# QEMU's dgram netdev hands each Ethernet frame the guest sends to one host
+# process; Lan.handle turns it into the frame to send back, if any. The LAN
+# is 10.0.2.0/24 and every address on it but the guest's answers from one
+# MAC:
+#
+#   10.0.2.2         gateway and DHCP server: 10.0.2.15 for a 20 s lease
+#   10.0.2.3 - .6    DNS servers; each answers an A query with its own
+#                    address plus 100 (.3 -> 10.0.2.103), so a test can
+#                    tell which server it reached
+#   any other        ARP and ICMP echo, so `ping` reaches what DNS named
+#
+# The lease names 10.0.2.3 as its DNS server until a query for
+# `renew.lease.test` reaches any of them; every offer and ack after that
+# names 10.0.2.4, so the guest's next renewal publishes a new lease through
+# its real DHCP client.
+#
+# Every frame comes from the guest and is checked by netstack's parsers
+# before anything in it is read; one that does not parse is dropped.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { Ipv4Addr }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import driver_abi.link { NetInfo }
+import netstack.arp { ArpOp, ArpRx, arp_parse, arp_reply_write }
+import netstack.bytes { be32_get }
+import netstack.ethernet { EthRx, EtherType, MacAddr, SendError, eth_demux }
+import netstack.icmp { IcmpRx, IcmpType, icmp_echo_reply_frame_write, icmp_parse }
+import netstack.ipv4 {
+    DHCP_CLIENT_PORT, DHCP_SERVER_PORT, IPV4_BROADCAST, IPV4_HEADER_MIN,
+    IpProto, Ipv4Config, Ipv4Rx, ipv4_parse,
+}
+import netstack.udp { UdpRx, udp_frame_write, udp_parse }
+
+import lib.dhcp_server {
+    DhcpRequest, LeaseTerms, ReplyKind, RequestKind, dhcp_reply_write,
+    dhcp_request_parse,
+}
+import lib.dns_server { DnsOutcome, DnsReply, dns_reply }
+
+# The LAN's addresses.
+pub const LAN_PREFIX: u32 = 0x0A000200        # 10.0.2.0
+pub const LAN_NETMASK: u32 = 0xFFFFFF00       # /24
+pub const GATEWAY_ADDR: u32 = 0x0A000202      # 10.0.2.2, the DHCP server too
+pub const GUEST_ADDR: u32 = 0x0A00020F        # 10.0.2.15, the one lease
+pub const FIRST_DNS: u32 = 0x0A000203         # 10.0.2.3, the lease's at first
+pub const RENEWED_DNS: u32 = 0x0A000204       # 10.0.2.4, after the trigger
+pub const LAST_DNS: u32 = 0x0A000206          # 10.0.2.6
+
+# What a DNS server adds to its own address's last octet to answer.
+pub const ANSWER_OFFSET: u32 = 100
+
+# The lease, short enough that a renewal (at half of it) comes in seconds.
+pub const LEASE_SECS: u32 = 20
+
+# The query that moves the lease's DNS server to RENEWED_DNS.
+pub const RENEW_TRIGGER: StrView = "renew.lease.test"
+
+# The MAC every LAN address answers from: locally administered.
+pub const LAN_MAC: MacAddr = [0x52, 0x55, 0x0A, 0x00, 0x02, 0x02]
+
+const LAN_MTU: u32 = 1500
+const LAN_DNS_PORT: u16 = 53
+const LAN_BROADCAST_MAC: MacAddr = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+
+# A reply frame is at most the MTU and its Ethernet header; one under the
+# Ethernet minimum is padded to it.
+const LAN_FRAME_MAX: i64 = 1514
+const LAN_FRAME_MIN: i64 = 60
+const LAN_DHCP_REPLY_MAX: i64 = 576
+
+# One frame to send back and the line the LAN logs for it.
+pub struct Exchange
+    frame: Vec<u8>
+    log: String
+
+# The LAN's state: which DNS server the lease names.
+pub struct Lan
+    lease_dns: u32
+
+# A LAN whose lease names FIRST_DNS.
+pub fn lan_new() -> Lan
+    Lan { lease_dns: FIRST_DNS }
+
+# True when `addr` is on the LAN and names a host: not the network or its
+# broadcast.
+pub fn on_lan(addr: u32) -> bool
+    let host: u32 = addr & (LAN_NETMASK ^ IPV4_BROADCAST)
+    (addr & LAN_NETMASK) == LAN_PREFIX and host != 0 and host != (LAN_NETMASK ^ IPV4_BROADCAST)
+
+# True when `addr` is one of the LAN's DNS servers.
+fn is_dns_server(addr: u32) -> bool
+    addr >= FIRST_DNS and addr <= LAST_DNS
+
+impl Lan
+    # The DNS server the next offer or ack names.
+    pub fn lease_dns(self: @Lan) -> u32
+        self.lease_dns
+
+    # The frame to send back for one frame from the guest, or None when it
+    # needs no answer or does not parse.
+    pub fn handle(self: @&Lan, frame: [u8]) -> Option<Exchange>
+        let eth: EthRx = match eth_demux(frame, LAN_MAC)
+            Ok(e) => e
+            Err(_) => return None
+        match eth.ethertype
+            EtherType.Arp => arp_answer(eth.payload)
+            EtherType.Ipv4 => self.ipv4_answer(@eth)
+            EtherType.Ipv6 => None
+
+    fn ipv4_answer(self: @&Lan, eth: @EthRx) -> Option<Exchange>
+        let packet: [u8] = eth.payload
+        if packet.len < IPV4_HEADER_MIN
+            return None
+        # ipv4_parse admits only its config's own address; every LAN host
+        # is this process, so the packet's destination is "ours" here and
+        # the LAN check below does the filtering.
+        let dst: u32 = be32_get(packet, 16)
+        let cfg = Ipv4Config { addr: Some(dst), netmask: Some(LAN_NETMASK), gateway: None }
+        let ip: Ipv4Rx = match ipv4_parse(packet, cfg)
+            Ok(rx) => rx
+            Err(_) => return None
+        if not on_lan(ip.dst) and ip.dst != IPV4_BROADCAST
+            return None
+        match ip.protocol
+            IpProto.Udp => self.udp_answer(eth.src, @ip)
+            IpProto.Icmp => echo_answer(eth.src, @ip)
+            IpProto.Tcp => None
+
+    fn udp_answer(self: @&Lan, from_mac: MacAddr, ip: @Ipv4Rx) -> Option<Exchange>
+        let udp: UdpRx = match udp_parse(ip.body, ip.src, ip.dst)
+            Ok(rx) => rx
+            Err(_) => return None
+        if udp.dst_port == DHCP_SERVER_PORT and udp.src_port == DHCP_CLIENT_PORT
+            return self.dhcp_answer(udp.payload)
+        if udp.dst_port == LAN_DNS_PORT and is_dns_server(ip.dst)
+            return self.dns_answer(from_mac, ip, @udp)
+        None
+
+    fn dhcp_answer(self: @Lan, payload: [u8]) -> Option<Exchange>
+        let request: DhcpRequest = match dhcp_request_parse(payload)
+            Ok(r) => r
+            Err(_) => return None
+        let kind: ReplyKind = match request.kind
+            RequestKind.Discover => ReplyKind.Offer
+            RequestKind.Request => ReplyKind.Ack
+        match request.server
+            Some(s) =>
+                if s != GATEWAY_ADDR
+                    return None         # the client chose another server
+            None => pass
+        let terms = LeaseTerms {
+            addr: GUEST_ADDR, server: GATEWAY_ADDR, netmask: LAN_NETMASK,
+            router: GATEWAY_ADDR, dns: self.lease_dns, lease_secs: LEASE_SECS,
+        }
+        var body: [LAN_DHCP_REPLY_MAX]u8 = [0; LAN_DHCP_REPLY_MAX]
+        let out: [u8] = @body
+        let len: i64 = match dhcp_reply_write(out, @request, kind, @terms)
+            Ok(n) => n
+            Err(_) => return None
+        var buf: [LAN_FRAME_MAX]u8 = [0; LAN_FRAME_MAX]
+        let frame: [u8] = @buf
+        let written: Result<i64, SendError> = udp_frame_write(
+            frame, lan_link(), LAN_BROADCAST_MAC, GATEWAY_ADDR, IPV4_BROADCAST,
+            DHCP_SERVER_PORT, DHCP_CLIENT_PORT, out[0..len])
+        let kind_text: StrView = match kind
+            ReplyKind.Offer => "OFFER"
+            ReplyKind.Ack => "ACK"
+        var log: String = string_new()
+        let addr_text: String = Ipv4Addr.from_u32(GUEST_ADDR).to_string()
+        let dns_text: String = Ipv4Addr.from_u32(self.lease_dns).to_string()
+        format_into(@&log, "dhcp {kind_text} {addr_text.as_view()} dns {dns_text.as_view()}")
+        exchange(frame, written, log)
+
+    fn dns_answer(self: @&Lan, to_mac: MacAddr, ip: @Ipv4Rx, udp: @UdpRx) -> Option<Exchange>
+        let answer: u32 = ip.dst + ANSWER_OFFSET
+        let reply: DnsReply = match dns_reply(udp.payload, answer)
+            Some(r) => r
+            None => return None
+        var log: String = string_new()
+        let server_text: String = Ipv4Addr.from_u32(ip.dst).to_string()
+        let said: String = outcome_text(reply.outcome)
+        format_into(@&log, "dns {server_text.as_view()} {reply.name.as_view()} -> {said.as_view()}")
+        if reply.name.as_view().eq(RENEW_TRIGGER)
+            self.lease_dns = RENEWED_DNS
+            let renewed: String = Ipv4Addr.from_u32(RENEWED_DNS).to_string()
+            format_into(@&log, " (lease dns now {renewed.as_view()})")
+        var buf: [LAN_FRAME_MAX]u8 = [0; LAN_FRAME_MAX]
+        let frame: [u8] = @buf
+        let written: Result<i64, SendError> = udp_frame_write(
+            frame, lan_link(), to_mac, ip.dst, ip.src, LAN_DNS_PORT, udp.src_port,
+            span_from_vec<u8>(@reply.bytes))
+        exchange(frame, written, log)
+
+# The ARP reply for a request naming a LAN host other than the guest.
+fn arp_answer(payload: [u8]) -> Option<Exchange>
+    let rx: ArpRx = match arp_parse(payload)
+        Ok(r) => r
+        Err(_) => return None
+    match rx.op
+        ArpOp.Request => pass
+        ArpOp.Reply => return None
+    if not on_lan(rx.target_ip) or rx.target_ip == GUEST_ADDR
+        return None
+    var buf: [LAN_FRAME_MAX]u8 = [0; LAN_FRAME_MAX]
+    let frame: [u8] = @buf
+    let written: Result<i64, SendError> = arp_reply_write(
+        frame, lan_link(), rx.target_ip, rx.sender_mac, rx.sender_ip)
+    var log: String = string_new()
+    let target_text: String = Ipv4Addr.from_u32(rx.target_ip).to_string()
+    format_into(@&log, "arp {target_text.as_view()}")
+    exchange(frame, written, log)
+
+# The echo reply to an echo request for a LAN host.
+fn echo_answer(to_mac: MacAddr, ip: @Ipv4Rx) -> Option<Exchange>
+    if not on_lan(ip.dst)
+        return None
+    let echo: IcmpRx = match icmp_parse(ip.body)
+        Ok(rx) => rx
+        Err(_) => return None
+    match echo.kind
+        IcmpType.EchoRequest => pass
+        IcmpType.EchoReply => return None
+    var buf: [LAN_FRAME_MAX]u8 = [0; LAN_FRAME_MAX]
+    let frame: [u8] = @buf
+    let written: Result<i64, SendError> = icmp_echo_reply_frame_write(
+        frame, lan_link(), to_mac, ip.dst, ip.src, echo.id, echo.seq, echo.body)
+    var log: String = string_new()
+    let host_text: String = Ipv4Addr.from_u32(ip.dst).to_string()
+    let seq: u16 = echo.seq
+    format_into(@&log, "icmp echo {host_text.as_view()} seq {seq}")
+    exchange(frame, written, log)
+
+# The LAN's side of the link, as netstack's frame writers take it.
+fn lan_link() -> NetInfo
+    NetInfo { mac: LAN_MAC, link_up: 1, device_type: 0, mtu: LAN_MTU }
+
+# The Exchange for a frame `written` built in `frame`, padded to the
+# Ethernet minimum; None when it did not build.
+fn exchange(frame: [u8], written: Result<i64, SendError>, log: String) -> Option<Exchange>
+    let len: i64 = match written
+        Ok(n) => n
+        Err(_) => return None
+    var bytes: Vec<u8> = vec_new<u8>()
+    if not bytes.push_span(frame[0..len])
+        return None
+    while bytes.len < LAN_FRAME_MIN
+        bytes.push(0)
+    Some(Exchange { frame: bytes, log: log })
+
+# A DNS outcome as the log shows it.
+fn outcome_text(outcome: DnsOutcome) -> String
+    match outcome
+        DnsOutcome.Address(a) => Ipv4Addr.from_u32(a).to_string()
+        DnsOutcome.NxDomain => string_from("NXDOMAIN")
+        DnsOutcome.NoData => string_from("NODATA")

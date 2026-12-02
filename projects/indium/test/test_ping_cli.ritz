@@ -10,7 +10,9 @@
 import ritzlib.span { Span, span_from_ptr }
 import ritzlib.strview { StrView }
 import ritzlib.option
-import ritzlib.net_addr { Ipv6Addr }
+import ritzlib.net_addr { Ipv4Addr, Ipv6Addr }
+import ritzlib.string { string_from }
+import dns.types { RecordType }
 import netstack.bytes { be16_get, be16_put }
 import netstack.ipv6 { NextHeader, IPV6_HEADER_LEN, ipv6_header_write }
 import netstack.icmpv6 {
@@ -20,7 +22,7 @@ import netstack.icmpv6 {
     icmpv6_time_exceeded_write, icmpv6_checksum_valid,
 }
 import ping_cli {
-    PingCommand, PingOptions, PingTarget, PingStats, ProbeFault, ReplyMatch,
+    HostTarget, PingCommand, PingOptions, PingTarget, PingStats, ProbeFault, ReplyMatch,
     ECHO_IDENTIFIER, ECHO_TIMESTAMP_LEN,
     parse_command, stats_new, build_echo_request, match_reply, exit_code,
     match_packet_reply, echo_data_len,
@@ -53,14 +55,14 @@ fn test_no_count_runs_until_interrupt() -> i32
     var a: [10]StrView = ["ping", "10.0.2.2", "", "", "", "", "", "", "", ""]
     match options_of(@&a, 2)
         Some(o) =>
-            assert o.count == 0
-            assert o.interval_ms == 1000 and o.wait_ms == 1000, "the defaults"
+            assert o.schedule.count == 0
+            assert o.schedule.interval_ms == 1000 and o.schedule.wait_ms == 1000, "the defaults"
             match o.target
                 PingTarget.V4(h) =>
-                    assert h.octets[0] == 10 and h.octets[1] == 0
-                    assert h.octets[2] == 2 and h.octets[3] == 2
+                    assert h.equals(@Ipv4Addr.from_octets([10, 0, 2, 2])), "10.0.2.2"
                     0
                 PingTarget.V6(_) => 1
+                PingTarget.Host(_) => 1
         None => 1
 
 # -c N: exactly N probes.
@@ -69,10 +71,11 @@ fn test_count_is_parsed() -> i32
     var a: [10]StrView = ["ping", "-c", "3", "10.0.2.2", "", "", "", "", "", ""]
     match options_of(@&a, 4)
         Some(o) =>
-            assert o.count == 3
+            assert o.schedule.count == 3
             match o.target
-                PingTarget.V4(h) => if h.octets[3] == 2 then 0 else 1
+                PingTarget.V4(h) => if h.equals(@Ipv4Addr.from_octets([10, 0, 2, 2])) then 0 else 1
                 PingTarget.V6(_) => 1
+                PingTarget.Host(_) => 1
         None => 1
 
 # An IPv6 literal is IPv6.
@@ -86,6 +89,7 @@ fn test_ipv6_literal_is_inferred() -> i32
                     assert h.equals(@Ipv6Addr.from_segments([0xFEC0, 0, 0, 0, 0, 0, 0, 2]))
                     0
                 PingTarget.V4(_) => 1
+                PingTarget.Host(_) => 1
         None => 1
 
 # -6 forces IPv6 and accepts an IPv6 literal.
@@ -97,6 +101,7 @@ fn test_force_v6_accepts_ipv6() -> i32
             match o.target
                 PingTarget.V6(_) => 0
                 PingTarget.V4(_) => 1
+                PingTarget.Host(_) => 1
         None => 1
 
 # -6 rejects a dotted quad.
@@ -112,9 +117,9 @@ fn test_interval_and_wait_are_parsed() -> i32
     var a: [10]StrView = ["ping", "-W", "5", "-6", "-i", "2", "-c", "4", "fec0::2", ""]
     match options_of(@&a, 9)
         Some(o) =>
-            assert o.count == 4
-            assert o.interval_ms == 2000, "2 seconds"
-            assert o.wait_ms == 5000, "5 seconds"
+            assert o.schedule.count == 4
+            assert o.schedule.interval_ms == 2000, "2 seconds"
+            assert o.schedule.wait_ms == 5000, "5 seconds"
             0
         None => 1
 
@@ -180,10 +185,92 @@ fn test_bad_address_is_usage() -> i32
     assert is_usage(@&a, 4)
     0
 
-# A name is not a literal: indium has no resolver, so it is usage.
+# The host target `a[0..n]` names. Fails the calling test otherwise.
+[[test_helper]]
+fn host_of(a: @&[10]StrView, n: i64) -> HostTarget
+    match options_of(a, n)
+        Some(o) =>
+            match o.target
+                PingTarget.Host(h) => h
+                _ =>
+                    assert false, "expected a host target"
+                    HostTarget { name: string_from(""), qtype: RecordType.A }
+        None =>
+            assert false, "expected a run"
+            HostTarget { name: string_from(""), qtype: RecordType.A }
+
+# A name that is not a literal is a host to resolve, for its A record.
 [[test]]
-fn test_a_hostname_is_usage() -> i32
+fn test_a_hostname_is_a_host_target() -> i32
     var a: [10]StrView = ["ping", "example.test", "", "", "", "", "", "", "", ""]
+    let host: HostTarget = host_of(@&a, 2)
+    assert host.name.as_view().eq("example.test")
+    match host.qtype
+        RecordType.A => 0
+        _ => 1
+
+# Options apply to a host target as to a literal.
+[[test]]
+fn test_a_hostname_keeps_its_options() -> i32
+    var a: [10]StrView = ["ping", "-c", "3", "-W", "2", "example.test", "", "", "", ""]
+    match options_of(@&a, 6)
+        Some(o) =>
+            assert o.schedule.count == 3
+            assert o.schedule.wait_ms == 2000
+            match o.target
+                PingTarget.Host(_) => 0
+                _ => 1
+        None => 1
+
+# -6 asks the resolver for the name's AAAA record.
+[[test]]
+fn test_dash_six_hostname_asks_for_aaaa() -> i32
+    var a: [10]StrView = ["ping", "-6", "example.test", "", "", "", "", "", "", ""]
+    match host_of(@&a, 3).qtype
+        RecordType.Aaaa => 0
+        _ => 1
+
+# The name is canonical: lowercased, its trailing dot gone.
+[[test]]
+fn test_a_hostname_is_canonical() -> i32
+    var a: [10]StrView = ["ping", "Example.TEST.", "", "", "", "", "", "", "", ""]
+    assert host_of(@&a, 2).name.as_view().eq("example.test")
+    0
+
+# A name with an empty label is no name to query.
+[[test]]
+fn test_an_empty_label_is_usage() -> i32
+    var a: [10]StrView = ["ping", "bad..test", "", "", "", "", "", "", "", ""]
+    assert is_usage(@&a, 2)
+    var b: [10]StrView = ["ping", ".test", "", "", "", "", "", "", "", ""]
+    assert is_usage(@&b, 2)
+    0
+
+# A label over 63 bytes cannot go on the wire.
+[[test]]
+fn test_a_long_label_is_usage() -> i32
+    var a: [10]StrView = [
+        "ping", "a234567890123456789012345678901234567890123456789012345678901234.test",
+        "", "", "", "", "", "", "", "",
+    ]
+    assert is_usage(@&a, 2)
+    0
+
+# A name whose last label is all digits is a mistyped address, not a host.
+[[test]]
+fn test_a_numeric_last_label_is_usage() -> i32
+    var a: [10]StrView = ["ping", "host.123", "", "", "", "", "", "", "", ""]
+    assert is_usage(@&a, 2)
+    var b: [10]StrView = ["ping", "10.0.2", "", "", "", "", "", "", "", ""]
+    assert is_usage(@&b, 2)
+    var c: [10]StrView = ["ping", "123.example", "", "", "", "", "", "", "", ""]
+    assert not is_usage(@&c, 2)
+    0
+
+# The root names no host.
+[[test]]
+fn test_the_root_is_usage() -> i32
+    var a: [10]StrView = ["ping", ".", "", "", "", "", "", "", "", ""]
     assert is_usage(@&a, 2)
     0
 
