@@ -3,8 +3,10 @@
 # harland docs/RING2_NET.md "Ring-3 tools": ping, udp-send and udp-recv
 # each call NetAttach (228), ShmMap (227) and NetAddr (225), then harland's
 # libnet calls on the mapped exchange. NetAttach or NetAddr answering
-# Errno.NoDev ends the program before it publishes a request. This module
-# is those three calls and NetInfo's MTU; net_tool.ritz is the reporting
+# Errno.NoDev ends the program before it publishes a request. NetAttach,
+# ShmMap, the wake and the park are libnet.session's; this module adds the
+# NetAddr lease, NetInfo's MTU and the tools' shape of each (a handle, a
+# negative errno). net_tool.ritz is the reporting
 # and net_addr.ritz the address and port parsing (host-compilable, unlike
 # this module: its syscall numbers are Harland's). The net_* calls are
 # libnet's and are not wrapped again.
@@ -29,12 +31,13 @@
 # posts DATA on its exchange (wake_service). netd parks on that bit; a
 # request without it sat on the ring until netd's 60 s idle deadline.
 
-import ritzlib.sys { syscall0, syscall1, syscall2, sys_yield, SYS_NET_ATTACH, SYS_SHM_MAP, SYS_SHM_NOTIFY, SYS_SHM_WAIT, SYS_NET_ADDR, SYS_NET_INFO }
+import ritzlib.sys { syscall1, sys_yield, SYS_NET_ADDR, SYS_NET_INFO }
 import ritzlib.option
 import ritzlib.result
 import ritzlib.strview { StrView }
 import driver_abi.link { NetInfo, NetAddr }
-import driver_abi.wait { EVENT_ATTACH, EVENT_DATA, EVENT_SYS, WaitSource, WaitEvent, WaitRequest }
+import driver_abi.wait { WaitEvent }
+import libnet.session { attach_exchange, wake_exchange, park_exchange }
 
 # A usage error's exit status. A failed call exits with its errno's
 # magnitude instead (net_tool.fail).
@@ -59,17 +62,19 @@ pub struct Attached
 # been published either way. The caller resets its NetExchange onto the
 # region (libnet.ring's app_req_ring / app_ev_ring).
 pub fn net_attach() -> Result<Attached, AttachError>
-    let handle: i64 = syscall0(SYS_NET_ATTACH)
-    if handle < 0
-        return Err(AttachError { call: "NetAttach", errno: handle as i32 })
-    let region: i64 = syscall1(SYS_SHM_MAP, handle)
-    if region < 0
-        return Err(AttachError { call: "ShmMap", errno: region as i32 })
+    let session = match attach_exchange()
+        Ok(s) => s
+        Err(e) =>
+            match e
+                NetAttach(errno) =>
+                    return Err(AttachError { call: "NetAttach", errno: -errno.code() })
+                ShmMap(errno) =>
+                    return Err(AttachError { call: "ShmMap", errno: -errno.code() })
     var lease: NetAddr
     let rc: i64 = syscall1(SYS_NET_ADDR, @&lease as i64)
     if rc < 0
         return Err(AttachError { call: "NetAddr", errno: rc as i32 })
-    Ok(Attached { handle: handle as u64, region: region as u64, lease: lease })
+    Ok(Attached { handle: session.handle, region: session.region, lease: lease })
 
 # The link record NetInfo (224) copies, or None while no driver has
 # published one (Errno.NoDev).
@@ -109,8 +114,7 @@ pub fn link_mtu() -> Option<u32>
 # notify (the service is gone) needs no handling here: the next libnet
 # call sees the peer close.
 pub fn wake_service(handle: u64, published: u32)
-    if published > 0
-        syscall2(SYS_SHM_NOTIFY, handle as i64, EVENT_DATA as i64)
+    wake_exchange(handle, published)
 
 # One wait for a Pending call: yield the CPU, then the caller calls again.
 pub fn wait_round()
@@ -128,15 +132,9 @@ pub fn wait_round()
 # waits on netd; the record is kept for take_pending_inbox, so no client's
 # attach and no reader's request is lost.
 pub fn wait_data(handle: u64, deadline_ms: u64)
-    var source: WaitSource = WaitSource { handle: handle, mask: EVENT_DATA, _pad: 0 }
-    var event: WaitEvent = WaitEvent { handle: 0, bits: 0, grant: 0 }
-    var req: WaitRequest = WaitRequest {
-        sources: @source, source_count: 1, out_cap: 1, out: @event,
-        deadline: deadline_ms, out_count: 0, _pad: 0
-    }
-    let r: i64 = syscall1(SYS_SHM_WAIT, @&req as i64)
-    if r == 2 and req.out_count == 1 and (event.bits & (EVENT_ATTACH | EVENT_SYS)) != 0
-        keep_inbox(event)
+    match park_exchange(handle, deadline_ms)
+        Some(record) => keep_inbox(record)
+        None => pass
 
 # The inbox's capacity (harland INBOX_CAP): at most this many inbox
 # records can be outstanding, so the pending list never fills.

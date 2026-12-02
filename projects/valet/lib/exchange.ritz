@@ -1,0 +1,162 @@
+# exchange: one HTTP/1.1 request and its response, over bytes a transport
+# hands in.
+#
+# Sans-I/O: the transport owns the connection and its buffers; this reads the
+# request bytes buffered so far and writes the response bytes into the
+# transport's output buffer. Framing and parsing are valet's own
+# (request_frame, request_parse), and so is the response builder, so a
+# transport that cannot run the io_uring task loop (the Harland guest's
+# libnet streams) still answers exactly as valet does. What it serves is a
+# fixed set of in-memory pages.
+
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+import http.h1_framing { H1Frame, H1F_INCOMPLETE, h1_frame_status }
+import request { Request, request_init, request_parse, request_frame }
+import response {
+    Response, response_init, response_status, response_header,
+    response_content_length, response_end_headers, response_body
+}
+
+# The largest request body accepted; the pages take none.
+const MAX_BODY: i64 = 4096
+
+const STATUS_OK: i32 = 200
+const STATUS_NOT_FOUND: i32 = 404
+const STATUS_METHOD_NOT_ALLOWED: i32 = 405
+const STATUS_TOO_LARGE: i32 = 413
+const STATUS_SERVER_ERROR: i32 = 500
+
+# Room for the status line and the headers this module writes.
+const HEADER_ROOM: i64 = 256
+
+const TEXT_PLAIN: StrView = "text/plain"
+
+# One page: the request path it answers and the representation it sends.
+pub struct Page
+    path: StrView
+    content_type: StrView
+    body: StrView
+
+# A response written into the transport's output buffer.
+pub struct Reply
+    consumed: i64                    # request bytes it answers; drop them from the input
+    len: i64                         # response bytes at the front of the output
+    close: bool                      # close the connection once they are sent
+
+impl Reply
+    # A refusal ends the connection, so the whole input is consumed with it.
+    fn refusal(input: [u8], len: i64) -> Reply
+        Reply { consumed: input.len, len: len, close: true }
+
+# What a response's headers say.
+struct Head
+    status: i32
+    content_type: StrView
+    close: bool
+
+# Whether the body follows the headers: HEAD sends the headers alone.
+enum Body
+    Send
+    Omit
+
+# The path without its query string.
+fn path_of(target: StrView) -> StrView
+    target.take(target.find_byte('?'))
+
+# The page answering `path`, or None.
+pub fn find_page(pages: [Page], path: StrView) -> Option<Page>
+    for page in pages
+        if page.path.eq(path)
+            return Some(page)
+    None
+
+fn connection_value(close: bool) -> StrView
+    if close then "close" else "keep-alive"
+
+# The text/plain body of an error status.
+fn error_text(status: i32) -> StrView
+    match status
+        404 => "Not Found\n"
+        405 => "Method Not Allowed\n"
+        413 => "Payload Too Large\n"
+        501 => "Not Implemented\n"
+        500 => "Response Too Large\n"
+        400 => "Bad Request\n"
+        _ => ""
+
+# Status line, headers and (with Body.Send) `body` into `out`. None when
+# they do not fit.
+fn write_response(out: [u8], head: Head, body: StrView, mode: Body) -> Option<i64>
+    if HEADER_ROOM + head.content_type.len + body.len > out.len
+        return None
+    var res: Response
+    response_init(@res, out.ptr, out.len as i32)
+    response_status(@res, head.status)
+    response_header(@res, "Server", "valet")
+    response_header(@res, "Content-Type", head.content_type)
+    response_content_length(@res, body.len)
+    response_header(@res, "Connection", connection_value(head.close))
+    response_end_headers(@res)
+    match mode
+        Send => response_body(@res, body.as_bytes())
+        Omit => pass
+    Some(res.len as i64)
+
+# An error status's text/plain answer that ends the connection.
+fn refuse(input: [u8], out: [u8], status: i32) -> Option<Reply>
+    let head = Head { status: status, content_type: TEXT_PLAIN, close: true }
+    match write_response(out, head, error_text(status), Body.Send)
+        Some(n) => Some(Reply.refusal(input, n))
+        None => None
+
+# The answer to the request at the front of `input`, written into `out`, or
+# None while the request is not all here yet. A transport whose input buffer
+# is full with no answer calls `refuse_too_large`. A framing error is
+# answered with its status and closes the connection; so does a page too
+# big for `out` (500).
+pub fn respond(pages: [Page], input: [u8], out: [u8]) -> Option<Reply>
+    var frame: H1Frame
+    let total: i64 = request_frame(input, MAX_BODY, @frame)
+    if total == H1F_INCOMPLETE
+        return None
+    if total < 0
+        return refuse(input, out, h1_frame_status(total))
+
+    # request_frame parsed these same bytes, so this parse succeeds.
+    var req: Request
+    request_init(@req)
+    request_parse(@req, input[0..total])
+    let close: bool = req.keep_alive == 0
+    var mode: Body = Body.Send
+    if req.method.eq("HEAD")
+        mode = Body.Omit
+    else if not req.method.eq("GET")
+        let status: i32 = STATUS_METHOD_NOT_ALLOWED
+        let head = Head { status: status, content_type: TEXT_PLAIN, close: close }
+        let text: StrView = error_text(status)
+        return answered(input, out, total, close, write_response(out, head, text, mode))
+
+    let written: Option<i64> = match find_page(pages, path_of(req.path))
+        Some(page) =>
+            let head = Head { status: STATUS_OK, content_type: page.content_type, close: close }
+            write_response(out, head, page.body, mode)
+        None =>
+            let head = Head { status: STATUS_NOT_FOUND, content_type: TEXT_PLAIN, close: close }
+            write_response(out, head, error_text(STATUS_NOT_FOUND), mode)
+    answered(input, out, total, close, written)
+
+# The Reply for a response of `written` bytes answering the first
+# `consumed` bytes of `input`, or a 500 when it did not fit `out`.
+fn answered(
+    input: [u8], out: [u8], consumed: i64, close: bool, written: Option<i64>
+) -> Option<Reply>
+    match written
+        Some(n) => Some(Reply { consumed: consumed, len: n, close: close })
+        None => refuse(input, out, STATUS_SERVER_ERROR)
+
+# 413 for a request that has filled the transport's input buffer without
+# framing; the connection closes.
+pub fn refuse_too_large(input: [u8], out: [u8]) -> Option<Reply>
+    refuse(input, out, STATUS_TOO_LARGE)

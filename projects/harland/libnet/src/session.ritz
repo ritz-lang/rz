@@ -1,0 +1,94 @@
+# session: a ring-3 app's attachment to the network service
+# (docs/RING2_NET.md "Ring-3 tools").
+#
+# NetAttach (228) opens the app's exchange and ShmMap (227) maps it; the
+# caller then lays its NetExchange over the region with libnet.ring's
+# app_req_ring / app_ev_ring. libnet's calls never make a syscall, so the
+# app wakes the service after it publishes (wake) and parks on the exchange
+# when a call answers Pending (park). Harland only: the syscall numbers are
+# Harland's.
+
+import ritzlib.errno { Errno, errno_from_raw }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import ritzlib.sys {
+    syscall0, syscall1, syscall2,
+    SYS_NET_ATTACH, SYS_SHM_MAP, SYS_SHM_NOTIFY, SYS_SHM_WAIT
+}
+
+import driver_abi.wait { EVENT_ATTACH, EVENT_DATA, EVENT_SYS, WaitSource, WaitEvent, WaitRequest }
+
+# ShmWait's answer when it copied records out (1 is the deadline, 0 an IRQ).
+const WAIT_COLLECTED: i64 = 2
+
+# The inbox records a wait hands back to its caller rather than lose.
+const INBOX_EVENTS: u32 = EVENT_ATTACH | EVENT_SYS
+
+# Which attach step failed, and why.
+pub enum SessionError
+    NetAttach(Errno)                 # no service, or no exchange left
+    ShmMap(Errno)                    # the exchange could not be mapped
+
+impl SessionError
+    # The failed step's errno, as a phrase.
+    pub fn message(self: SessionError) -> StrView
+        match self
+            NetAttach(e) => e.message()
+            ShmMap(e) => e.message()
+
+# An attached exchange: the handle the service is woken through and the
+# address of the mapped region (APP_REGION_SIZE bytes).
+pub struct Session
+    handle: u64
+    region: u64
+
+# NetAttach then ShmMap. Nothing is published either way.
+[[target_os = "harland"]]
+pub fn attach_exchange() -> Result<Session, SessionError>
+    let handle: i64 = syscall0(SYS_NET_ATTACH)
+    if handle < 0
+        return Err(SessionError.NetAttach(errno_from_raw(handle as i32)))
+    let region: i64 = syscall1(SYS_SHM_MAP, handle)
+    if region < 0
+        return Err(SessionError.ShmMap(errno_from_raw(region as i32)))
+    Ok(Session { handle: handle as u64, region: region as u64 })
+
+# Post DATA on exchange `handle` (a Session's) for `published` new
+# requests (NetExchange.take_published); nothing when there are none. A
+# refused notify needs no handling: the next libnet call sees the
+# service's close.
+[[target_os = "harland"]]
+pub fn wake_exchange(handle: u64, published: u32)
+    if published > 0
+        syscall2(SYS_SHM_NOTIFY, handle as i64, EVENT_DATA as i64)
+
+# Sleep until the service posts DATA on exchange `handle` (a Session's)
+# or `deadline_ms` passes. A post that came before the call is latched,
+# so an event that arrived after the caller's last look still ends the
+# wait at once.
+#
+# The kernel also hands a wait the process's inbox records, listed source
+# or not. An ATTACH (a client attaching to a service this process serves)
+# or a SYS (a /sys request to it) is copied out once and never again, so
+# it is returned rather than lost; a process that serves nothing gets None.
+[[target_os = "harland"]]
+pub fn park_exchange(handle: u64, deadline_ms: u64) -> Option<WaitEvent>
+    var source = WaitSource { handle: handle, mask: EVENT_DATA, _pad: 0 }
+    var event = WaitEvent { handle: 0, bits: 0, grant: 0 }
+    var req = WaitRequest {
+        sources: @source, source_count: 1, out_cap: 1, out: @event,
+        deadline: deadline_ms, out_count: 0, _pad: 0
+    }
+    # Sound: the kernel reads `source` and writes `event`, both outliving the call.
+    let r: i64 = syscall1(SYS_SHM_WAIT, @&req as i64)
+    inbox_record(r, req.out_count, event)
+
+# The inbox record a one-slot ShmWait copied out: `event` when the wait
+# answered `r` = WAIT_COLLECTED with `out_count` 1 and the record is an
+# ATTACH or a /sys request (SYS); None for a DATA post, a deadline or an
+# errno.
+pub fn inbox_record(r: i64, out_count: u32, event: WaitEvent) -> Option<WaitEvent>
+    if r == WAIT_COLLECTED and out_count == 1 and (event.bits & INBOX_EVENTS) != 0
+        return Some(event)
+    None

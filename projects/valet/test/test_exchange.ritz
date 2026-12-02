@@ -1,0 +1,152 @@
+# The transport-neutral HTTP exchange: framing, routing to pages, status,
+# headers, keep-alive and the refusals, as the bytes a transport sends.
+
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+
+import lib.exchange { Page, Reply, respond, refuse_too_large, find_page }
+
+const OUT_CAP: i64 = 4096
+
+fn pages() -> [2]Page
+    [
+        Page { path: "/", content_type: "text/html", body: "<p>hi</p>\n" },
+        Page { path: "/about", content_type: "text/plain", body: "valet\n" }
+    ]
+
+# The reply to `request`, failing the test when there is none.
+[[test_helper]]
+fn reply_to(request: StrView, out: [u8]) -> Reply
+    let table = pages()
+    match respond(@table, request.as_bytes(), out)
+        Some(r) => r
+        None =>
+            assert false, "a whole request is answered"
+            Reply { consumed: 0, len: 0, close: true }
+
+fn text_of(out: [u8], r: Reply) -> StrView
+    out.slice(0, r.len).as_strview()
+
+[[test]]
+fn test_respond_serves_a_page_with_status_headers_and_body() -> i32
+    var buf: [OUT_CAP]u8
+    let request: StrView = "GET / HTTP/1.1\r\nHost: guest\r\n\r\n"
+    let r = reply_to(request, @buf)
+    let want: StrView = "HTTP/1.1 200 OK\r\nServer: valet\r\nContent-Type: text/html\r\nContent-Length: 10\r\nConnection: keep-alive\r\n\r\n<p>hi</p>\n"
+    assert text_of(@buf, r).eq(want), "the whole 200 response"
+    assert r.consumed == request.len, "the request is consumed"
+    assert not r.close, "HTTP/1.1 keeps the connection"
+    0
+
+[[test]]
+fn test_respond_ignores_the_query_string() -> i32
+    var buf: [OUT_CAP]u8
+    let r = reply_to("GET /about?x=1 HTTP/1.1\r\n\r\n", @buf)
+    assert text_of(@buf, r).starts_with("HTTP/1.1 200 OK\r\n"), "200 for /about?x=1"
+    assert text_of(@buf, r).ends_with("\r\n\r\nvalet\n"), "the /about body"
+    0
+
+[[test]]
+fn test_respond_head_sends_headers_without_the_body() -> i32
+    var buf: [OUT_CAP]u8
+    let r = reply_to("HEAD / HTTP/1.1\r\n\r\n", @buf)
+    assert text_of(@buf, r).ends_with("Content-Length: 10\r\nConnection: keep-alive\r\n\r\n"), "headers say the GET length; no body"
+    0
+
+[[test]]
+fn test_respond_unknown_path_is_404() -> i32
+    var buf: [OUT_CAP]u8
+    let r = reply_to("GET /missing HTTP/1.1\r\n\r\n", @buf)
+    assert text_of(@buf, r).starts_with("HTTP/1.1 404 Not Found\r\n"), "404 status line"
+    assert text_of(@buf, r).ends_with("\r\n\r\nNot Found\n"), "404 body"
+    assert not r.close, "a 404 keeps the connection"
+    0
+
+[[test]]
+fn test_respond_other_methods_are_405() -> i32
+    var buf: [OUT_CAP]u8
+    let r = reply_to("DELETE / HTTP/1.1\r\n\r\n", @buf)
+    assert text_of(@buf, r).starts_with("HTTP/1.1 405 \r\n"), "405 status line"
+    0
+
+[[test]]
+fn test_respond_honours_connection_close_and_http10() -> i32
+    var buf: [OUT_CAP]u8
+    let a = reply_to("GET / HTTP/1.1\r\nConnection: close\r\n\r\n", @buf)
+    assert a.close, "Connection: close closes"
+    assert text_of(@buf, a).contains("\r\nConnection: close\r\n"), "and says so"
+    let b = reply_to("GET / HTTP/1.0\r\n\r\n", @buf)
+    assert b.close, "HTTP/1.0 without keep-alive closes"
+    0
+
+[[test]]
+fn test_respond_waits_for_the_rest_of_a_request() -> i32
+    var buf: [OUT_CAP]u8
+    let table = pages()
+    let partial: StrView = "GET / HTTP/1.1\r\nHost: gu"
+    assert respond(@table, partial.as_bytes(), @buf).is_none(), "no answer before the empty line"
+    0
+
+[[test]]
+fn test_respond_answers_only_the_first_of_pipelined_requests() -> i32
+    var buf: [OUT_CAP]u8
+    let first: StrView = "GET /about HTTP/1.1\r\n\r\n"
+    let both: StrView = "GET /about HTTP/1.1\r\n\r\nGET / HTTP/1.1\r\n\r\n"
+    let r = reply_to(both, @buf)
+    assert r.consumed == first.len, "the second request stays buffered"
+    assert text_of(@buf, r).ends_with("valet\n"), "the first request's body"
+    0
+
+[[test]]
+fn test_respond_malformed_request_is_400_and_closes() -> i32
+    var buf: [OUT_CAP]u8
+    let request: StrView = "GARBAGE\r\nHost: guest\r\n\r\n"
+    let r = reply_to(request, @buf)
+    assert text_of(@buf, r).starts_with("HTTP/1.1 400 Bad Request\r\n"), "400 status line"
+    assert r.close, "a framing error closes"
+    assert r.consumed == request.len, "and drops the input"
+    0
+
+[[test]]
+fn test_respond_page_too_big_for_the_output_is_500() -> i32
+    var small: [300]u8
+    let big: [1]Page = [Page { path: "/", content_type: "text/plain", body: "0123456789012345678901234567890123456789012345678901234567890123456789" }]
+    let request: StrView = "GET / HTTP/1.1\r\n\r\n"
+    match respond(@big, request.as_bytes(), @small)
+        Some(r) =>
+            assert text_of(@small, r).starts_with("HTTP/1.1 500 Internal Server Error\r\n"), "500 when the page does not fit"
+            assert r.close, "and closes"
+        None =>
+            assert false, "a whole request is answered"
+    0
+
+[[test]]
+fn test_refuse_too_large_is_413_and_closes() -> i32
+    var buf: [OUT_CAP]u8
+    let stuck: StrView = "GET / HTTP/1.1\r\nX-Long: aaaa"
+    match refuse_too_large(stuck.as_bytes(), @buf)
+        Some(r) =>
+            assert text_of(@buf, r).starts_with("HTTP/1.1 413 \r\n"), "413 status line"
+            assert r.close, "closes"
+            assert r.consumed == stuck.len, "drops the input"
+        None =>
+            assert false, "a 413 fits"
+    0
+
+[[test]]
+fn test_find_page_matches_the_whole_path() -> i32
+    let table = pages()
+    assert find_page(@table, "/about").is_some(), "/about"
+    assert find_page(@table, "/abou").is_none(), "a prefix is not a match"
+    assert find_page(@table, "").is_none(), "the empty path"
+    0
+
+[[test]]
+fn test_respond_framing_error_body_names_its_status() -> i32
+    var buf: [OUT_CAP]u8
+    let r = reply_to("POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n", @buf)
+    assert text_of(@buf, r).starts_with("HTTP/1.1 501 \r\n"), "an unknown coding is 501"
+    assert text_of(@buf, r).ends_with("\r\n\r\nNot Implemented\n"), "with its own body"
+    assert r.close, "and closes"
+    0

@@ -72,6 +72,7 @@ Paths relative to `projects/valet/`:
 
 ```
 src/main.ritz           Entry point, CLI parsing, route registration
+src/harland.ritz        valet.harland: the Harland guest transport (libnet TCP)
 lib/valet.ritz          High-level Valet API, connection handler, global context
 lib/router.ritz         URL routing (exact, prefix, parameter patterns)
 lib/request.ritz        Zero-copy HTTP request parser
@@ -83,10 +84,27 @@ lib/log.ritz            Request logging
 lib/pool.ritz           Connection/buffer pooling
 lib/json_builder.ritz   JSON response construction
 lib/tls.ritz            TLS 1.3 termination (via cryptosec)
+lib/exchange.ritz       Sans-I/O request -> response over in-memory pages
 ```
 
-`src/` holds only `main.ritz` — the earlier claim that `src/compress.ritz` and
-`src/handler.ritz` exist was wrong; both live (or lived) under `lib/`.
+### Harland build
+
+`./rz build valet` also builds `build/debug/valet.harland.elf`, which
+indium's initramfs stages as `/bin/valet`. A Harland guest has no io_uring,
+so `src/harland.ritz` drives `lib/exchange.ritz` (valet's own
+`request_frame`, `request_parse` and response builder) from libnet's
+non-blocking `TcpListener`/`TcpStream`, one loop over at most eight streams
+(netd's per-port backlog). It serves fixed in-memory pages on port 80; no
+router handlers, static files, TLS or proxy yet.
+
+```bash
+bash projects/harland/tools/test_valet_boot.sh      # boots it, host curl via hostfwd
+```
+
+It checks GET/HEAD/404, 50 parallel curls, and prints `valet rps <nic> <n>`.
+
+`src/` holds the two entry points, `main.ritz` and `harland.ritz`;
+compression and handlers live under `lib/`.
 
 ### Dependencies (from ritzlib)
 

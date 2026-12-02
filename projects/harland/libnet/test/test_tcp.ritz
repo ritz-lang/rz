@@ -457,3 +457,108 @@ fn test_close_on_drop() -> i32
     if d.kind != APP_CLOSE or d.handle != 12 or d.id != 2
         return 1
     0
+
+# The bytes `s` has queued, read into `buf`; 0 when none are.
+fn read_now(s: @TcpStream, buf: [u8]) -> i64
+    match s.read(buf)
+        Result.Ok(o) => o.unwrap_or(0)
+        Result.Err(_) => 0
+
+# A peer that sends as soon as the handshake completes (an HTTP client)
+# gets its bytes onto the ring right behind EV_ACCEPTED, before the app
+# takes the accept: the drain that finds the reply must not drop them.
+[[test]]
+fn test_accept_keeps_bytes_that_follow_the_accept() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let empty: [0]u8 = []
+    TcpListener.bind(@&g_exchange, sa(0, 0, 0, 0, 80))
+    take_req(@&req)
+    assert svc_publish(@&svc, EV_BOUND, 1, 3, 80, 0, no_addr(), @empty), "bound"
+    let listener = match TcpListener.bind(@&g_exchange, sa(0, 0, 0, 0, 80))
+        Result.Ok(o) =>
+            match o
+                Some(l) => l
+                None =>
+                    assert false, "the listener is bound"
+                    return 1
+        Result.Err(_) =>
+            assert false, "bind succeeds"
+            return 1
+    listener.accept()
+    let a = take_req(@&req)
+    assert a.kind == APP_ACCEPT, "the accept went out"
+    let request: [u8] = "GET / HTTP/1.1\r\n\r\n"
+    let peer = app_addr_v4(addr(10, 0, 2, 2))
+    assert svc_publish(@&svc, EV_ACCEPTED, a.id, 9, 5555, 0, peer, @empty), "accepted"
+    assert svc_publish(@&svc, EV_STREAM, 0, 9, 0, 0, no_addr(), request), "the request behind it"
+    let stream = match listener.accept()
+        Result.Ok(o) =>
+            match o
+                Some(s) => s
+                None =>
+                    assert false, "the accept is answered"
+                    return 1
+        Result.Err(_) =>
+            assert false, "accept succeeds"
+            return 1
+    var buf: [64]u8
+    assert read_now(@stream, @buf) == request.len, "the request was queued, not dropped"
+    0
+
+# The same for an active open: a server that speaks first (a banner).
+[[test]]
+fn test_connect_keeps_bytes_that_follow_the_handshake() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let empty: [0]u8 = []
+    let peer = sa(10, 0, 2, 2, 25)
+    TcpStream.connect(@&g_exchange, peer)
+    let d = take_req(@&req)
+    assert d.kind == APP_CONNECT, "the connect went out"
+    let banner: [u8] = "220 ready\r\n"
+    assert svc_publish(@&svc, EV_CONNECTED, d.id, 4, 0, 0, no_addr(), @empty), "connected"
+    assert svc_publish(@&svc, EV_STREAM, 0, 4, 0, 0, no_addr(), banner), "the banner behind it"
+    let stream = match TcpStream.connect(@&g_exchange, peer)
+        Result.Ok(o) =>
+            match o
+                Some(s) => s
+                None =>
+                    assert false, "the connect is answered"
+                    return 1
+        Result.Err(_) =>
+            assert false, "connect succeeds"
+            return 1
+    var buf: [64]u8
+    assert read_now(@stream, @buf) == banner.len, "the banner was queued, not dropped"
+    0
+
+# Any call drains every event, so one stream's read can take another's
+# bytes; the count is how a caller knows a pass saw something new.
+[[test]]
+fn test_events_taken_counts_every_routed_event() -> i32
+    let region = reset()
+    var svc = fake_service(region)
+    var req = AppConsumer.new(app_req_ring(region))
+    let first = match establish(@&svc, @&req, sa(10, 0, 2, 2, 80), 4)
+        Result.Ok(s) => s
+        Result.Err(_) =>
+            assert false, "the first stream connects"
+            return 1
+    let second = match establish(@&svc, @&req, sa(10, 0, 2, 2, 81), 5)
+        Result.Ok(s) => s
+        Result.Err(_) =>
+            assert false, "the second stream connects"
+            return 1
+    let before: u64 = g_exchange.events_taken()
+    let bytes: [u8] = "abc"
+    assert svc_publish(@&svc, EV_STREAM, 0, 4, 0, 0, no_addr(), bytes), "bytes for the first"
+    var buf: [8]u8
+    assert read_now(@second, @buf) == 0, "the second stream has nothing"
+    assert g_exchange.events_taken() == before + 1, "but its read took the first stream's event"
+    assert read_now(@second, @buf) == 0, "nothing new"
+    assert g_exchange.events_taken() == before + 1, "an empty drain takes nothing"
+    assert read_now(@first, @buf) == 3, "the first stream's bytes were queued"
+    0

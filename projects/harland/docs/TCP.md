@@ -361,8 +361,19 @@ remote end. Dropping a stream or a listener publishes `APP_CLOSE` for its
 handle, best effort: a drop cannot wait on a full request ring, and the
 service reaps every handle when the attachment detaches.
 
+An app reaches its exchange through `libnet.session`: `attach_exchange()`
+is NetAttach then ShmMap and returns a `Session` (the exchange handle and
+the mapped region); `wake_exchange(handle, published)` posts `DATA` after
+the app published requests, and `park_exchange(handle, ms)` waits for the
+service's `DATA`. These are Harland's syscalls, so the module is Harland
+only; the calls above stay host-testable against a fake ring.
+
 No HTTP, TLS or DNS is defined here. DNS stays an application on UDP, as
-`RING2_NET.md` already says.
+`RING2_NET.md` already says. HTTP is valet's: its Harland build
+(`projects/valet/src/harland.ritz`) serves valet's request exchange on a
+`TcpListener`, one loop over at most eight streams, and
+`tools/test_valet_boot.sh` boots it as `/bin/init` and fetches its page
+with host `curl` through QEMU's `hostfwd`, 50 requests at a time.
 
 ## 7. Out of scope
 
