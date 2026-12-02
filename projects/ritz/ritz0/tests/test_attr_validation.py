@@ -186,6 +186,33 @@ fn main() -> i32
     0
 """
 
+struct_s = """\
+struct S
+    a: u8
+
+"""
+
+# An `impl` takes only the target gates; anything else names what it applies to.
+INLINE_ON_IMPL = struct_s + """\
+[[inline]]
+impl S
+    fn get(self: S) -> u8
+        self.a
+
+fn main() -> i32
+    0
+"""
+
+PACKED_ON_METHOD = struct_s + """\
+impl S
+    [[packed]]
+    fn get(self: S) -> u8
+        self.a
+
+fn main() -> i32
+    0
+"""
+
 ERRORS = {
     # name: (source, line, col, needles)
     "unknown_bare": (UNKNOWN_BARE, 4, 3, ["unknown attribute", "frobnicate"]),
@@ -200,6 +227,8 @@ ERRORS = {
     "test_helper_with_value": (TEST_HELPER_WITH_VALUE, 1, 3, ["test_helper", "value"]),
     # Each name in a comma list is judged, and located, on its own (#1919).
     "unknown_in_list": (UNKNOWN_IN_LIST, 1, 9, ["unknown attribute", "frobnicate"]),
+    "inline_on_impl": (INLINE_ON_IMPL, 4, 3, ["inline", "fn"]),
+    "packed_on_method": (PACKED_ON_METHOD, 5, 7, ["packed", "struct"]),
 }
 
 
@@ -309,6 +338,47 @@ def test_inline_family_reaches_the_ir(request, tmp_path, compiler):
     assert re.search(r"\balwaysinline\b", attrs_of("b")), defs["b"]
     assert re.search(r"\bnoinline\b", attrs_of("c")), defs["c"]
     assert not re.search(r"inline", attrs_of("main")), defs["main"]
+
+
+# A method's attribute is a fn's (LANGUAGE_SPEC §17): the inline family
+# reaches its definition as it does a free fn's.
+METHOD_INLINE = """\
+struct S
+    a: i32
+
+impl S
+    [[always_inline]]
+    fn always(self: S) -> i32
+        self.a
+
+    [[noinline]]
+    fn never(self: S) -> i32
+        self.a + 1
+
+fn main() -> i32
+    let s = S { a: 20 }
+    s.always() + s.never() + 1
+"""
+
+
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1"])
+def test_method_inline_family_reaches_the_ir(request, tmp_path, compiler):
+    _need(compiler, request)
+    ir = _ir(compiler, tmp_path, METHOD_INLINE)
+
+    def attrs_of(method):
+        lines = [m.group(0) for m in re.finditer(
+            rf'^define [^@]*@"?\w*S\w*{method}\b[^(]*\(.*$', ir, re.M)]
+        assert len(lines) == 1, f"{compiler}: definitions of {method}: {lines}"
+        text = lines[0]
+        for g in re.findall(r"#(\d+)", lines[0]):
+            m = re.search(rf"^attributes #{g} = \{{(.*)\}}", ir, re.M)
+            text += " " + (m.group(1) if m else "")
+        return text
+
+    assert re.search(r"\balwaysinline\b", attrs_of("always")), attrs_of("always")
+    assert re.search(r"\bnoinline\b", attrs_of("never")), attrs_of("never")
+    assert _run(compiler, tmp_path, METHOD_INLINE) == 42
 
 
 # AGAST #1961: a generic fn's inline-family attribute reaches each of its

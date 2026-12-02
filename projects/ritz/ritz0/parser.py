@@ -89,9 +89,9 @@ ATTRS = {
     # LANGUAGE_SPEC §17.1 (AGAST #1869): a fn that may `assert`, reporting
     # the calling [[test]] fn's location.
     "test_helper": (False, ("fn",)),
-    "target_os": (True, ("fn", "struct", "const")),
+    "target_os": (True, ("fn", "struct", "const", "impl")),
     # LANGUAGE_SPEC §17.2 (AGAST #4117): the item exists only for one arch.
-    "target_arch": (True, ("fn", "struct", "const")),
+    "target_arch": (True, ("fn", "struct", "const", "impl")),
     "packed": (False, ("struct",)),
     "naked": (False, ("fn",)),
     "inline": (False, ("fn",)),
@@ -3150,11 +3150,12 @@ class Parser:
                 raise ParseError("Attributes not allowed on traits (yet)", self._current().span)
             return self.parse_trait(is_pub=is_pub)
         if self._at(TokenType.IMPL):
-            if attrs:
-                raise ParseError("Attributes not allowed on impl blocks (yet)", self._current().span)
+            self._check_attrs_apply(attrs, "impl")
             if is_pub:
                 raise ParseError("'pub' not allowed on impl blocks (use 'pub' on individual methods)", self._current().span)
-            return self.parse_impl()
+            block = self.parse_impl()
+            block.attrs = attrs
+            return block
         if self._at(TokenType.STATIC_ASSERT):
             if attrs:
                 raise ParseError("Attributes not allowed on static_assert", self._current().span)

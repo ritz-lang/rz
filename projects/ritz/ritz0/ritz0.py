@@ -18,6 +18,7 @@ Compilation Model:
 import os
 import sys
 import argparse
+import copy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Set
@@ -122,39 +123,44 @@ def _compile_mode(no_runtime, check_names, check_ownership,
     }
 
 
+def _selected(item, target_os: str, target_arch: Optional[str]) -> bool:
+    """Is `item` compiled for this target: its `[[target_os]]` names
+    `target_os` and its `[[target_arch]]` names `target_arch`, each when
+    written (LANGUAGE_SPEC §17.2).  A None `target_arch` keeps every
+    arch-gated item."""
+    if not hasattr(item, 'get_attr_value'):
+        return True
+    item_os = item.get_attr_value('target_os')
+    if item_os is not None and item_os != target_os:
+        return False
+    item_arch = item.get_attr_value('target_arch')
+    if target_arch is not None and item_arch is not None and item_arch != target_arch:
+        return False
+    return True
+
+
 def _filter_by_target_os(module: rast.Module, target_os: str,
                          target_arch: str = None) -> rast.Module:
-    """Filter out items that don't match the target OS (and arch).
+    """The module without the items gated to another target.
 
-    Items with [[target_os = "..."]] are only included if the attribute
-    value matches the current target_os; the same goes for [[target_arch]]
-    against target_arch.  An item carrying both must satisfy both
-    (LANGUAGE_SPEC §17.2, AGAST #4117).  Items without an attribute are
-    always included.
-
-    Args:
-        module: The module to filter
-        target_os: The target OS to match (e.g., "linux", "harland")
-        target_arch: The target arch to match (e.g., "x86_64"); None keeps
-            every arch-gated item, as before this parameter existed.
+    An item carrying both `[[target_os]]` and `[[target_arch]]` must match
+    both (AGAST #4117).  A gate on an `impl` drops the whole block; a gate
+    on one of its methods drops that method.
 
     Returns:
         A new module with only matching items
     """
     filtered_items = []
     for item in module.items:
-        # Check if item has a target attribute via get_attr_value method
-        if hasattr(item, 'get_attr_value'):
-            item_target_os = item.get_attr_value('target_os')
-            if item_target_os is not None and item_target_os != target_os:
-                continue
-            item_target_arch = item.get_attr_value('target_arch')
-            if (target_arch is not None and item_target_arch is not None
-                    and item_target_arch != target_arch):
-                continue
+        if not _selected(item, target_os, target_arch):
+            continue
+        if isinstance(item, rast.ImplBlock):
+            methods = [m for m in item.methods if _selected(m, target_os, target_arch)]
+            if len(methods) != len(item.methods):
+                item = copy.copy(item)
+                item.methods = methods
         filtered_items.append(item)
 
-    # Create new module with filtered items
     return rast.Module(module.span, filtered_items)
 
 

@@ -15361,40 +15361,6 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         return None
 
 
-def filter_by_target_os(module: rast.Module, target_os: str) -> rast.Module:
-    """Filter out items that don't match the target OS.
-
-    Items with [[target_os = "..."]] attribute are only included if the
-    attribute value matches the current target_os. Items without the
-    attribute are always included.
-
-    Args:
-        module: The module to filter
-        target_os: The target OS to match (e.g., "linux", "harland")
-
-    Returns:
-        A new module with only matching items
-    """
-    filtered_items = []
-    for item in module.items:
-        # Check if item has target_os attribute
-        if hasattr(item, 'get_attr_value'):
-            item_target_os = item.get_attr_value('target_os')
-            if item_target_os is not None and item_target_os != target_os:
-                # Skip items that don't match target_os
-                continue
-        elif hasattr(item, 'attrs'):
-            # Fallback for items that have attrs but not get_attr_value
-            for attr in item.attrs:
-                if attr.name == 'target_os' and attr.value is not None:
-                    if attr.value != target_os:
-                        continue
-        filtered_items.append(item)
-
-    # Create new module with filtered items
-    return rast.Module(module.span, filtered_items)
-
-
 def _extract_fn_ir_blocks(ir_str: str) -> Dict[str, str]:
     """Extract per-function 'define' blocks from LLVM IR text.
 
