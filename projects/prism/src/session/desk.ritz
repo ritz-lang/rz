@@ -1,25 +1,22 @@
 # The Prism session: splash, then a login, then a terminal.
 #
 # A phase machine over a screen of text cells, painted onto any Scanout. It
-# does no I/O: boot.ritz feeds it keys, runs the line `enter` hands back,
-# and gives the output to `show_output`.
+# does no I/O: boot.ritz feeds it login keys and the terminal on the pty,
+# which `show_stream` draws and the screen's scroll keys move.
 #
 # The login is a placeholder until Harland has accounts: one account,
-# `harland`, whose password is its name.
+# `harland`, whose password is its name. Once it opens, the shell on the
+# pty owns the line: the session draws what the shell sends and never edits
+# or echoes text itself.
 
 import ritzlib.ct { ct_eq }
-import ritzlib.gvec { Vec, vec_new }
-import ritzlib.option { Option }
-import ritzlib.span { Span, Bytes }
-import ritzlib.string { String, string_from, string_new }
+import ritzlib.span { Span }
+import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
 import types.rect { Rect }
 import backend.scanout { Scanout }
-import input.keyboard {
-    HistoryDir, HistoryMatch, ScrollKey, SequenceMatch,
-    history_sequence, scroll_sequence
-}
+import input.keyboard { ScrollKey, SequenceMatch, scroll_sequence }
 import session.font { Face, face_for }
 import session.heading { HEAD_W, HEAD_H, head_coverage }
 import session.tile { CANVAS, TILE_BG, TILE_BORDER, Tile, inner_rect }
@@ -37,15 +34,12 @@ const MAX_EDGE: i64 = 8192
 const MAX_COLS: i64 = 240
 const MAX_ROWS: i64 = 120
 const PASS_MAX: i64 = 32
-# The longest terminal line, in bytes; the rest of a longer one is dropped.
-pub const LINE_MAX: i64 = 120
 const BAR_H: i64 = 4
 const WORD_GAP: i64 = 8         # between the splash word and the bar, unscaled
 
 const ACCOUNT: StrView = "harland"
 const PASSWORD_LABEL: StrView = "password"
 const DENIED: StrView = "denied"
-const PROMPT: StrView = "rzsh> "
 const PASSWORD_ROW: i64 = 2
 const DENIED_ROW: i64 = 4
 # The longest scroll sequence the input parser waits on.
@@ -55,16 +49,19 @@ const KEY_ESC: u8 = 0x1B
 # The bytes a terminal's backspace key sends.
 const KEY_BS: u8 = 0x08
 const KEY_DEL: u8 = 0x7F
-# Ctrl-C at the prompt abandons the line being typed.
-const KEY_INTR: u8 = 0x03
-# Lines the terminal remembers for Up and Down. The oldest fall off.
-pub const LINE_HISTORY_MAX: i64 = 64
 
 # The screen that is up.
 pub enum Phase
     Splash
     Login
     Terminal
+
+# What `enter` did at the login. The terminal has no line of its own: the
+# shell on the pty owns it.
+pub enum LoginOutcome
+    Ignored     # the splash ignores Enter
+    Denied      # wrong password: the login stays up
+    Opened      # the password matched: the terminal is up
 
 # The password as it is typed. Wiped as soon as it is checked.
 struct Secret
@@ -105,10 +102,7 @@ pub struct Session
     inner_y: i64
     cells: Cells
     pass: Secret
-    line: String            # the terminal line being typed
-    line_history: Vec<String>    # entered lines, oldest first
-    line_history_at: i64         # the history line Up/Down shows; len at the live line
-    key_buf: [8]u8          # a scroll or history sequence arriving from the tty
+    key_buf: [8]u8          # a scroll sequence arriving from the tty
     key_len: i64
     stale: bool             # the whole screen must be painted, not only dirty rows
 
@@ -132,9 +126,6 @@ impl Session
             inner_y: inner.top() as i64,
             cells: Cells.new(cols, rows),
             pass: Secret { bytes: [0; PASS_MAX], len: 0 },
-            line: string_new(),
-            line_history: vec_new<String>(),
-            line_history_at: 0,
             key_buf: [0; 8],
             key_len: 0,
             stale: true
@@ -171,11 +162,6 @@ impl Session
     pub fn history_len(self: @Session) -> i64
         self.cells.history_len()
 
-    # The entered lines Up and Down move through. The oldest fall off at
-    # LINE_HISTORY_MAX.
-    pub fn line_history_len(self: @Session) -> i64
-        self.line_history.len()
-
     # How many lines the terminal is scrolled up from the live bottom.
     pub fn view_offset(self: @Session) -> i64
         self.cells.view_offset()
@@ -202,12 +188,11 @@ impl Session
             Login => pass
             Terminal => pass
 
-    # One byte from the keyboard: part of the password on the login, echoed
-    # on the terminal. Line ends are for `enter`; the splash ignores keys.
-    # A key sequence is the terminal's in every phase, never text: an arrow
-    # at the login must not put its `[` and `A` in the password. On the
-    # terminal a history key recalls a line and a shift-page or home/end
-    # sequence moves the viewport instead of being typed.
+    # One byte from the keyboard. On the login it is a password byte; on the
+    # terminal the shell owns the text, so only a scroll sequence (a
+    # shift-page or home/end key) is read, and it moves the viewport. A key
+    # sequence is never text: an arrow at the login must not put its `[`
+    # and `A` in the password.
     pub fn type_byte(self: @&Session, b: u8)
         if b == '\n' or b == '\r'
             return
@@ -217,7 +202,7 @@ impl Session
         match self.phase
             Splash => pass
             Login => self.login_byte(b)
-            Terminal => self.terminal_byte(b)
+            Terminal => pass
 
     # A password byte: backspace rubs out the last one, and each other
     # visible byte is masked with a `*` on the password row.
@@ -233,85 +218,14 @@ impl Session
         self.pass.push(b)
         self.cells.write_byte('*')
 
-    # A byte of the line being typed: echoed and kept for `enter`. Raw input
-    # delivers control bytes too; backspace rubs out and Ctrl-C abandons the
-    # line, as a terminal does.
-    fn terminal_byte(self: @&Session, b: u8)
-        if b == KEY_BS or b == KEY_DEL
-            if self.line.len() > 0
-                let _dropped: u8 = self.line.pop()
-                self.cells.write_byte(KEY_BS)
-                self.cells.write_byte(' ')
-                self.cells.write_byte(KEY_BS)
-            return
-        if b == KEY_INTR
-            self.show_line("")
-            return
-        if b < 32
-            return
-        if self.line.len() >= LINE_MAX
-            return
-        let _pushed: bool = self.line.push(b)
-        self.cells.write_byte(b)
-
-    # Show `text` as the line being typed, rubbing out what was there.
-    fn show_line(self: @&Session, text: StrView)
-        while self.line.len() > 0
-            let _dropped: u8 = self.line.pop()
-            self.cells.write_byte(KEY_BS)
-            self.cells.write_byte(' ')
-            self.cells.write_byte(KEY_BS)
-        for b in text
-            if self.line.len() >= LINE_MAX
-                return
-            let _pushed: bool = self.line.push(b)
-            self.cells.write_byte(b)
-
-    # Keep an entered line for Up. The oldest falls off when the history is
-    # full, so a long session's memory stays bounded.
-    fn line_history_add(self: @&Session, text: StrView)
-        if self.line_history.len() >= LINE_HISTORY_MAX
-            let _old: String = self.line_history.remove(0)
-        let _pushed: bool = self.line_history.push(string_from(text))
-
-    # Up and Down move through the entered lines; Down past the newest
-    # returns to an empty line.
-    fn line_history_move(self: @&Session, dir: HistoryDir)
-        let count: i64 = self.line_history.len()
-        match dir
-            HistoryDir.Up =>
-                if count == 0 or self.line_history_at == 0
-                    return
-                self.line_history_at -= 1
-                let recalled: @String = @*self.line_history.get_ptr(self.line_history_at)
-                self.show_line(recalled.as_view())
-            HistoryDir.Down =>
-                if self.line_history_at >= count
-                    return
-                self.line_history_at += 1
-                if self.line_history_at == count
-                    self.show_line("")
-                else
-                    let recalled: @String = @*self.line_history.get_ptr(self.line_history_at)
-                    self.show_line(recalled.as_view())
-
-    # A byte that may be part of a key sequence. A history key recalls a
-    # line; a complete scroll sequence moves the viewport; neither is typed.
-    # A run that is no sequence is dropped.
+    # A byte that may be part of a scroll sequence. A complete one moves the
+    # viewport; a run that is no sequence is dropped. The shell still gets
+    # every byte; this only reads the sequence for the emulator.
     fn key_byte(self: @&Session, b: u8)
         if self.key_len >= KEY_SEQ_MAX
             self.key_len = 0
         self.key_buf[self.key_len] = b
         self.key_len += 1
-        match history_sequence(@self.key_buf, self.key_len)
-            HistoryMatch.Move(dir) =>
-                self.line_history_move(dir)
-                self.key_len = 0
-                return
-            HistoryMatch.More =>
-                return
-            HistoryMatch.NotAHistoryKey =>
-                pass
         let matched: SequenceMatch = scroll_sequence(@self.key_buf, self.key_len)
         match matched
             SequenceMatch.Scroll(key) =>
@@ -321,38 +235,27 @@ impl Session
             SequenceMatch.NotASequence =>
                 self.key_len = 0
 
-    # Enter. On the login it checks the password: the terminal opens, or
-    # the login says `denied`. On the terminal it hands back the line to
-    # run, and the caller passes what it printed to `show_output`.
-    pub fn enter(self: @&Session) -> Option<String>
+    # Enter. On the login it checks the password and opens the terminal or
+    # says `denied`; the terminal itself has no line, so Enter there does
+    # nothing. A successful login clears the screen: the shell's own banner
+    # and prompt paint from the top.
+    pub fn enter(self: @&Session) -> LoginOutcome
         match self.phase
-            Splash => None
+            Splash => LoginOutcome.Ignored
             Login =>
                 let ok: bool = self.pass.matches(ACCOUNT)
                 self.pass.wipe()
                 if ok
                     self.phase = Phase.Terminal
-                    self.layout_prompt()
-                else
-                    self.layout_login(true)
-                None
-            Terminal =>
-                let entered: String = string_from(self.line.as_view())
-                if entered.len() > 0
-                    self.line_history_add(entered.as_view())
-                self.line.clear()
-                self.line_history_at = self.line_history.len()
-                self.cells.write_byte('\n')
-                Some(entered)
-
-    # What the entered line printed, then a fresh prompt.
-    pub fn show_output(self: @&Session, output: StrView)
-        self.cells.write(output)
-        self.cells.write(PROMPT)
+                    self.cells.clear()
+                    self.stale = true
+                    return LoginOutcome.Opened
+                self.layout_login(true)
+                LoginOutcome.Denied
+            Terminal => LoginOutcome.Ignored
 
     # The whole screen must be painted again, not only the rows the text
-    # grid marks dirty: a program the session ran may have drawn on the
-    # frame.
+    # grid marks dirty: a client that mapped the frame may have drawn on it.
     pub fn invalidate(self: @&Session)
         self.stale = true
 
@@ -360,15 +263,10 @@ impl Session
     pub fn needs_paint(self: @Session) -> bool
         self.stale
 
-    # Raw bytes from a program running on the terminal: drawn as a terminal
-    # draws them, escape sequences and all, with no prompt of its own. The
-    # caller paints; the program sends the prompt it shows.
+    # Raw bytes from the shell on the pty: drawn as a terminal draws them,
+    # escape sequences and all. The caller paints.
     pub fn show_stream(self: @&Session, output: StrView)
         self.cells.write(output)
-
-    # A fresh prompt after a program on the terminal exits.
-    pub fn show_prompt(self: @&Session)
-        self.cells.write(PROMPT)
 
     fn layout_login(self: @&Session, denied: bool)
         self.cells.clear()
@@ -378,11 +276,6 @@ impl Session
         if denied
             self.cells.go_to_row(DENIED_ROW)
             self.cells.write(DENIED)
-        self.stale = true
-
-    fn layout_prompt(self: @&Session)
-        self.cells.clear()
-        self.cells.write(PROMPT)
         self.stale = true
 
 # Bring `out` up to date with the session: the whole screen after a phase

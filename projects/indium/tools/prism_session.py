@@ -9,17 +9,18 @@ is not the kernel 8x16 console: that decoder reads a Prism frame as blank.
 
 Polls screendumps and, in order, requires a filled splash, a login naming
 harland, a wrong password that stays on that login, the password harland,
-then a terminal, then an interactive rzsh on the line's pseudo-terminal
-completing `ec<TAB>` to `echo` and `cat /et<TAB>` to `/etc/`, then `echo hi`
-showing a line `hi` and a prompt, then
-`/bin/prism_demo` owning the frame: its triangle must stay untouched until
-the next key, when the session restores the terminal, then buddhafinger
-drawing its NORMAL status line (a full-screen program, which works only
-because the line runs on a pseudo-terminal) and `:q` returning to the
-prompt, then `sleep 100` stopped by Ctrl-C (0x03 reaches rzsh's pty) and Up
-recalling that line (ESC [ A reaches the session's editor), then
-/test/numbered printing `line 1` to `line 200`, then Shift+PgUp, typed as
-the tty's escape sequence, showing an earlier line and not the last.
+then a terminal: the interactive rzsh on its pty completes `ec<TAB>` to
+`echo` and `cat /et<TAB>` to `/etc/`, echoes `echo` before Enter is typed
+(live echo), a completed `echo hi` shows a line `hi` and a prompt, and
+`clear` leaves the screen blank but for the prompt. Then `/bin/prism_demo`
+owns the frame: its triangle must stay untouched until the next key, when
+the session restores the terminal, then buddhafinger drawing its NORMAL
+status line (a full-screen program, which works only because the shell runs
+on a pseudo-terminal) and `:q` returning to the prompt, then `sleep 100`
+stopped by Ctrl-C (0x03 reaches the command's pty) and Up recalling that
+line (ESC [ A reaches the shell's editor), then /test/numbered printing
+`line 1` to `line 200`, then Shift+PgUp, typed as the tty's escape
+sequence, showing an earlier line and not the last.
 The splash's screendump also has to be at least 1400x900 (AGAST #5459):
 below that the frame is the firmware's small default mode, which the loader
 did not raise. Prints `FRAME <seconds>` when the
@@ -65,18 +66,19 @@ EXIT_SETUP = 3
 
 WRONG = "n o p e ret"
 PASSWORD = "h a r l a n d ret"
-ECHO = "e c h o spc h i ret"
-# The session runs each entered line as `rzsh -c`. `/bin/rzsh` as a line
-# starts a real interactive editor on the line's pseudo-terminal, and while
-# it runs boot.ritz forwards the console's keys to that pty (AGAST #5470):
-# a TAB then reaches rzsh's editor, which completes a command from $PATH
-# (`ec` -> `echo`) and a path argument (`/et` -> `/etc/`).
-RZSH_INTERACTIVE = "slash b i n slash r z s h ret"
+# The shell on the pty is already interactive at login, so a TAB reaches its
+# editor directly, which completes a command from $PATH (`ec` -> `echo`) and
+# a path argument (`/et` -> `/etc/`) (AGAST #5470).
 TAB_COMMAND = "e c tab"
 TAB_COMMAND_TEXT = "rzsh> echo"
 TAB_PATH = "c a t spc slash e t tab"
 TAB_PATH_TEXT = "rzsh> cat /etc/"
-EXIT_SHELL = "e x i t ret"
+# `echo` and then ` hi` as two halves: the first must show before Enter is
+# typed, the shell echoing each key through the pty as it arrives.
+ECHO_PREFIX = "e c h o"
+ECHO_REST = "spc h i ret"
+# `clear` must blank the screen but for a fresh prompt.
+CLEAR = "c l e a r ret"
 # The graphics demo, run from the terminal. It maps the frame for itself,
 # so its triangle must stay until the next key restores the session
 # (AGAST #5444). `_` is shift-minus on the guest's keyboard.
@@ -84,28 +86,28 @@ NESTED = "slash b i n slash p r i s m shift-minus d e m o ret"
 # How long the demo's frame must stay untouched before a key brings the
 # terminal back.
 NESTED_HOLD_S = 2.0
-# The console tty is cooked: a line reaches the session at Enter. An empty
-# line has no command, so it only makes the session restore the terminal.
+# Any key takes the frame back from a client: an empty line is enough, and
+# the shell on the pty answers it with a fresh prompt.
 RESTORE = "ret"
 # The editor in the terminal: its status line (insert NORMAL) must show, and
 # `:q` must return to the prompt. A full-screen program works only because
-# the session runs a terminal line on a pseudo-terminal.
+# the shell runs on a pseudo-terminal.
 EDITOR = "slash b i n slash b u d d h a f i n g e r ret"
 EDITOR_QUIT = "shift-semicolon q ret"
 NUMBERED_COUNT = 200
 NUMBERED = "slash t e s t slash n u m b e r e d spc 2 0 0 ret"
-# Shift+PgUp as the tty sends it, ESC [ 5 ; 2 ~, then the line end that
-# hands the line to the session.
-SCROLL_UP = "esc bracket_left 5 semicolon 2 shift-grave_accent ret"
+# Shift+PgUp as the tty sends it, ESC [ 5 ; 2 ~. The console is raw, so the
+# bytes reach the session at once; it scrolls, and the shell ignores the key.
+SCROLL_UP = "esc bracket_left 5 semicolon 2 shift-grave_accent"
 # A command that keeps running until Ctrl-C reaches it (#5458), and the two
-# keys that must travel the same byte path: Ctrl-C (0x03) to the pty master,
-# Up (ESC [ A) to the session's line editor.
+# keys that must travel the same byte path: Ctrl-C (0x03) to the command's
+# pty master, Up (ESC [ A) to the shell's line editor.
 SLEEP_LINE = "s l e e p spc 1 0 0"
 SLEEP_TEXT = "rzsh> sleep 100"
 CTRL_C = "ctrl-c"
 UP = "up"
 # How long to wait after Enter before the first Ctrl-C, so the command is
-# running on its pty rather than still queued for the session's reader.
+# running on its pty rather than still queued for the shell.
 CTRL_C_DELAY_S = 0.7
 NUMBERED_LINE = re.compile(r"line (\d+)")
 
@@ -296,10 +298,22 @@ def terminal_ready(lines: list[str]) -> bool:
     return any(line == "rzsh>" or line.startswith("rzsh>") for line in lines)
 
 
+def echo_started(lines: list[str]) -> bool:
+    """`echo` is on the prompt line before Enter: the shell on the pty
+    echoes each key as it arrives."""
+    return has_line(lines, "rzsh> echo")
+
+
 def echo_done(lines: list[str]) -> bool:
     return has_line(lines, "hi") and any(
         line == "rzsh>" or line.startswith("rzsh>") for line in lines
     )
+
+
+def cleared(lines: list[str]) -> bool:
+    """The screen is blank but for one fresh prompt: `clear` ran."""
+    shown = [line for line in lines if line]
+    return len(shown) == 1 and shown[0].startswith("rzsh>")
 
 
 def editor_ready(lines: list[str]) -> bool:
@@ -454,18 +468,6 @@ def watch(args: argparse.Namespace) -> int:
                 if terminal_ready(lines) and not has_line(lines, "hi"):
                     save(shots, "terminal", shot, text)
                     print("TERMINAL")
-                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(RZSH_INTERACTIVE))
-                    phase = "shell"
-                time.sleep(0.1)
-                continue
-            if phase == "shell":
-                # The interactive rzsh is up once its own prompt is the last
-                # line and the line that started it is above (the desk's old
-                # prompt is not enough: keys sent too early would be typed
-                # into the desk, not forwarded to the pty).
-                if has_line(lines, "rzsh> /bin/rzsh") and last_line_is(lines, "rzsh>"):
-                    save(shots, "shell", shot, text)
-                    print("SHELL interactive rzsh")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(TAB_COMMAND))
                     phase = "tab-command"
                 time.sleep(0.1)
@@ -494,15 +496,17 @@ def watch(args: argparse.Namespace) -> int:
                 continue
             if phase == "tab-path-clear":
                 if last_line_is(lines, "rzsh>"):
-                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(EXIT_SHELL))
-                    phase = "shell-exit"
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ECHO_PREFIX))
+                    phase = "echo-prefix"
                 time.sleep(0.1)
                 continue
-            if phase == "shell-exit":
-                if has_line(lines, "Goodbye!") and lines_end_at_prompt(lines):
-                    save(shots, "shell-exit", shot, text)
-                    print("SHELL exited")
-                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ECHO))
+            if phase == "echo-prefix":
+                # The keys show before Enter: the shell's echo comes back
+                # through the pty, not from the console's line discipline.
+                if echo_started(lines):
+                    save(shots, "echo-prefix", shot, text)
+                    print("ECHO before Enter")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ECHO_REST))
                     phase = "echo"
                 time.sleep(0.1)
                 continue
@@ -510,6 +514,14 @@ def watch(args: argparse.Namespace) -> int:
                 if echo_done(lines):
                     save(shots, "echo", shot, text)
                     print("ECHO")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(CLEAR))
+                    phase = "clear"
+                time.sleep(0.1)
+                continue
+            if phase == "clear":
+                if cleared(lines):
+                    save(shots, "clear", shot, text)
+                    print("CLEAR")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(NESTED))
                     phase = "nested"
                 time.sleep(0.1)
