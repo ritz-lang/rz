@@ -1,0 +1,74 @@
+# net/crash_export.ritz — carry the crash ring off the machine before a halt.
+#
+# The panic path's last act sends the newest ring bytes as broadcast UDP to
+# CRASH_EXPORT_PORT, newest chunk first; the receiver orders them by the
+# header in net/crash_export_frame.ritz. docs/CRASH_EXPORT.md records the
+# choice of sink and the window this does not cover. Only a NIC the kernel
+# owns can send: on the frame-ring seat the driver is a process that will
+# not run again, and after the seat handoff the stack is released. The
+# boot USB-stick sink is the follow-up for that window (AGAST #5468).
+
+import klog { ring_copy, klog_crash_sink }
+import io { cpu_pause }
+import net.stack { net_is_ready, net_on_ring, net_poll }
+import net.udp { udp_send_broadcast }
+import net.crash_export_frame {
+    CRASH_EXPORT_HEADER, CRASH_EXPORT_CHUNK, CRASH_EXPORT_BYTES,
+    crash_export_count, crash_export_len, crash_export_header
+}
+
+# The UDP port the receiver listens on (docs/CRASH_EXPORT.md).
+const CRASH_EXPORT_PORT: u16 = 7004
+
+# Datagrams retried while the TX ring is full; each try polls the NIC so
+# its completions can free a slot. Bounded: nothing resumes after a panic.
+const CRASH_EXPORT_TRIES: i32 = 1000
+
+# One header plus one full chunk in a datagram.
+const CRASH_EXPORT_PKT: i64 = CRASH_EXPORT_HEADER + CRASH_EXPORT_CHUNK
+
+# Static (BSS): the panic path cannot allocate. The newest
+# CRASH_EXPORT_BYTES of the ring are snapshotted once so the export does
+# not change what it reads.
+var export_ring: [CRASH_EXPORT_BYTES]u8
+var export_pkt: [CRASH_EXPORT_PKT]u8
+
+# Send chunk `seq` (0 = oldest) of `total` ring bytes. A datagram the NIC
+# refuses is retried on the next poll.
+fn send_chunk(total: i64, seq: i64, count: i64)
+    let off: i64 = seq * CRASH_EXPORT_CHUNK
+    let len: i64 = crash_export_len(total, seq)
+    let header: [CRASH_EXPORT_HEADER]u8 = crash_export_header(seq, count)
+    for i in 0..CRASH_EXPORT_HEADER
+        export_pkt[i] = header[i]
+    for i in 0..len
+        export_pkt[CRASH_EXPORT_HEADER + i] = export_ring[off + i]
+    let payload: u32 = (CRASH_EXPORT_HEADER + len) as u32
+    var tries: i32 = 0
+    while tries < CRASH_EXPORT_TRIES
+        if udp_send_broadcast(CRASH_EXPORT_PORT, CRASH_EXPORT_PORT, @export_pkt[0], payload) >= 0
+            return
+        net_poll()
+        cpu_pause()
+        tries += 1
+
+# Send the ring, newest chunk first: a link that drops partway still
+# delivers the halt banner, and the receiver orders the rest by index.
+# No-op unless the kernel itself owns a ready NIC: on the frame-ring seat
+# the driver is a process that will not run again, and after the handoff
+# the stack is released (docs/CRASH_EXPORT.md).
+fn crash_export_ring()
+    if not net_is_ready() or net_on_ring()
+        return
+    let total: i64 = ring_copy(@export_ring[0], CRASH_EXPORT_BYTES)
+    if total <= 0
+        return
+    let count: i64 = crash_export_count(total)
+    var seq: i64 = count - 1
+    while seq >= 0
+        send_chunk(total, seq, count)
+        seq = seq - 1
+
+# Register crash_export_ring as klog's panic sink.
+pub fn crash_export_install()
+    klog_crash_sink(crash_export_ring)

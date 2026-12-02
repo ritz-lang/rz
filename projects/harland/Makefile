@@ -21,7 +21,7 @@ ISO = $(BUILD_DIR)/harland.iso
 # Phony targets
 # ============================================================================
 
-.PHONY: all build clean test test-smp test-tier1 test-usb test-usb-kbd test-usb-msi test-usb-poll test-usb-hub test-hda net-latency kernel iso help inventory-img test-inventory image-selfhost test-selfhost laptop-img test-laptop
+.PHONY: all build clean test test-smp test-tier1 test-usb test-usb-kbd test-usb-msi test-usb-poll test-usb-hub test-hda test-crash-export net-latency kernel iso help inventory-img test-inventory image-selfhost test-selfhost laptop-img test-laptop
 
 all: kernel
 
@@ -91,6 +91,12 @@ test-usb:
 # whose peak is the 1 kHz tone (docs/HDA.md).
 test-hda:
 	./tools/test_hda_boot.sh msi
+
+# The panic path exports the crash ring off the machine (docs/CRASH_EXPORT.md):
+# a boot with a NIC raises a #UD once the stack is up, and a host fixture
+# receives the ring as broadcast UDP and matches its tail against serial.
+test-crash-export:
+	./tools/test_crash_export_boot.sh
 
 # The USB keyboard types into rzsh: no COM1, the screen read over QMP (#4888);
 # it is on the second of two controllers, and is unplugged and replugged
@@ -194,6 +200,7 @@ help:
 	@echo "  test-usb     - Boot with qemu-xhci + usb-kbd, check enumeration (#4887)"
 	@echo "  test-usb-kbd - Type into rzsh on a usb-kbd, no COM1 (#4888)"
 	@echo "  test-usb-hub - Type into rzsh on a usb-kbd behind a usb-hub (#4890)"
+	@echo "  test-crash-export - Panic with a NIC up; receive the exported ring (docs/CRASH_EXPORT.md)"
 	@echo "  inventory-img  - Build the hardware-inventory USB stick image (build/hwinv.img)"
 	@echo "  test-inventory - Boot the inventory stick in QEMU and check its dump"
 	@echo "  laptop-img   - Build the Acer laptop boot stick image (build/laptop.img, #5294)"
