@@ -1,0 +1,311 @@
+# test_guest_build.ritz - the Harland dev box's own build: the steps a
+# scaffolded package plans, the packages it refuses, and how a plan runs.
+#
+# The packages are scaffolded by src.new into a sandbox, so the plan is the
+# one a person at the dev-box prompt gets from `rz new` then `rz build`.
+
+import ritzlib.fs { is_dir, mkdir, path_join, remove_dir_all, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { Span, span_empty }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import lib.manifest { manifest_load }
+import lib.manifest_types { string_at }
+import src.guest_build {
+    Plan, RunError, Step, Toolchain, harland_toolchain, plan_build,
+    run_program
+}
+import src.new { Host, Kind, Layout, NewRequest }
+
+# The argv of `step` as one space-separated line.
+fn argv_line(step: @Step) -> String
+    var out: String = string_new()
+    for i in 0..step.argv.len
+        if i > 0
+            out.push(' ')
+        out.push_str(string_at(@step.argv, i))
+    out
+
+# `root/<name>`, scaffolded for the dev box.
+fn scaffold(root: StrView, name: StrView, kind: Kind) -> String
+    let req: NewRequest = NewRequest {
+        root: root, name: name, kind: kind, layout: Layout.Standalone, host: Host.Harland,
+    }
+    match req.create()
+        Ok(_) => pass
+        Err(_) => pass
+    path_join(root, name)
+
+# A fresh sandbox directory.
+fn fresh_root(suffix: StrView) -> String
+    let root: String = sandbox_path("guest_build", suffix)
+    remove_dir_all(root.as_view())
+    mkdir(root.as_view(), 493)
+    root
+
+# The image's toolchain with ritzlib at `ritz_path`.
+fn toolchain_at(ritz_path: StrView) -> Toolchain
+    let image: Toolchain = harland_toolchain()
+    Toolchain {
+        compiler: image.compiler, assembler: image.assembler, linker: image.linker,
+        start_object: image.start_object, linker_script: image.linker_script,
+        ritz_path: ritz_path,
+    }
+
+# The steps a package plans with `tools`, as argv lines, or the error's message.
+fn planned(dir: StrView, tools: @Toolchain) -> Vec<String>
+    var lines: Vec<String> = vec_new<String>()
+    match manifest_load(dir)
+        Ok(m) =>
+            match plan_build(m.package(), tools)
+                Ok(plan) =>
+                    for i in 0..plan.steps.len
+                        lines.push(argv_line(@plan.steps[i]))
+                    for i in 0..plan.programs.len
+                        var line: String = string_from("program ")
+                        line.push_str(plan.programs[i].as_view())
+                        lines.push(line)
+                Err(e) => lines.push(e.message())
+        Err(e) => lines.push(string_from(e.message()))
+    lines
+
+# The PlanError's message for the package at `dir`, or "" when it plans.
+fn plan_error(dir: StrView) -> String
+    let tools: Toolchain = harland_toolchain()
+    match manifest_load(dir)
+        Ok(m) =>
+            match plan_build(m.package(), @tools)
+                Ok(_) => string_new()
+                Err(e) => e.message()
+        Err(e) => string_from(e.message())
+
+fn expect(dir: StrView, tail: StrView) -> String
+    var out: String = string_from(dir)
+    out.push_str(tail)
+    out
+
+# `<dir>/build/debug/<file>`.
+fn out(dir: StrView, file: StrView) -> String
+    let debug: String = expect(dir, "/build/debug")
+    path_join(debug.as_view(), file)
+
+# The compile line for `source` into `<stem>.ll`, against `ritz_path`.
+fn compile_line(source: StrView, dir: StrView, stem: StrView, ritz_path: StrView) -> String
+    var ll: String = string_from(stem)
+    ll.push_str(".ll")
+    var line: String = string_from("/bin/ritz1_bootstrap ")
+    line.push_str(source)
+    line.push_str(" -o ")
+    line.push_str(out(dir, ll.as_view()).as_view())
+    line.push_str(" --target x86_64-unknown-none --target-os harland -I ")
+    line.push_str(ritz_path)
+    line
+
+[[test]]
+fn test_plan_build_compiles_each_module_of_a_new_bin_and_links_them() -> i32
+    let root: String = fresh_root("bin")
+    let share: String = path_join(root.as_view(), "share")
+    let ritzlib_dir: String = path_join(share.as_view(), "ritzlib")
+    mkdir(share.as_view(), 493)
+    mkdir(ritzlib_dir.as_view(), 493)
+    write_file(path_join(ritzlib_dir.as_view(), "fmt.ritz").as_view(), "# fmt\n")
+    write_file(path_join(ritzlib_dir.as_view(), "span.ritz").as_view(), "# span\n")
+    write_file(path_join(ritzlib_dir.as_view(), "strview.ritz").as_view(), "# strview\n")
+    let dir: String = scaffold(root.as_view(), "hello", Kind.Bin)
+    let tools: Toolchain = toolchain_at(share.as_view())
+    let lines: Vec<String> = planned(dir.as_view(), @tools)
+    remove_dir_all(root.as_view())
+
+    let d: StrView = dir.as_view()
+    let s: StrView = share.as_view()
+    assert lines.len == 12, "five modules compiled and assembled, one link, the program"
+    let main_src: String = expect(d, "/src/main.ritz")
+    let main_line: String = compile_line(main_src.as_view(), d, "src.main", s)
+    assert lines[0].as_view().eq(main_line.as_view()), "the entry first, for Harland"
+    var want_asm: String = string_from("/bin/rllvm -c ")
+    want_asm.push_str(out(d, "src.main.ll").as_view())
+    want_asm.push_str(" -o ")
+    want_asm.push_str(out(d, "src.main.o").as_view())
+    assert lines[1].as_view().eq(want_asm.as_view()), "rllvm makes its object"
+    let fmt_src: String = path_join(ritzlib_dir.as_view(), "fmt.ritz")
+    let fmt_line: String = compile_line(fmt_src.as_view(), d, "ritzlib.fmt", s)
+    assert lines[2].as_view().eq(fmt_line.as_view()), "a ritzlib module is compiled too"
+    let greeting_src: String = expect(d, "/src/greeting.ritz")
+    let greeting_line: String = compile_line(greeting_src.as_view(), d, "src.greeting", s)
+    assert lines[8].as_view().eq(greeting_line.as_view()), "the package's helper module"
+
+    var want_link: String = string_from("/bin/rld --pie --no-dynamic-linker")
+    want_link.push_str(" -T /lib/linker_pie.ld -o ")
+    want_link.push_str(out(d, "hello").as_view())
+    want_link.push_str(" /lib/ritz_start.o")
+    let objects: [5]StrView = [
+        "src.main.o", "ritzlib.fmt.o", "ritzlib.span.o", "ritzlib.strview.o", "src.greeting.o",
+    ]
+    for i in 0..5
+        want_link.push(' ')
+        want_link.push_str(out(d, objects[i]).as_view())
+    assert lines[10].as_view().eq(want_link.as_view()), "every object, after the start object"
+    var want_program: String = string_from("program ")
+    want_program.push_str(out(d, "hello").as_view())
+    assert lines[11].as_view().eq(want_program.as_view()), "the program rz run starts"
+    0
+
+[[test]]
+fn test_plan_build_compiles_each_lib_module_to_its_own_object() -> i32
+    let root: String = fresh_root("lib")
+    let dir: String = scaffold(root.as_view(), "greet", Kind.Lib)
+    let tools: Toolchain = harland_toolchain()
+    let lines: Vec<String> = planned(dir.as_view(), @tools)
+    remove_dir_all(root.as_view())
+
+    let d: StrView = dir.as_view()
+    assert lines.len == 2, "compile and assemble, nothing linked"
+    let lib_src: String = expect(d, "/lib/greet.ritz")
+    let want_compile: String = compile_line(lib_src.as_view(), d, "lib.greet", "/share")
+    assert lines[0].as_view().eq(want_compile.as_view()), "the module, named by its path"
+    var want_asm: String = string_from("/bin/rllvm -c ")
+    want_asm.push_str(expect(d, "/build/debug/lib.greet.ll -o ").as_view())
+    want_asm.push_str(expect(d, "/build/debug/lib.greet.o").as_view())
+    assert lines[1].as_view().eq(want_asm.as_view()), "its object"
+    0
+
+# `lines`, each ended by a newline: a manifest a test writes.
+fn text_of(lines: Span<StrView>) -> String
+    var out: String = string_new()
+    for i in 0..lines.len
+        out.push_str(lines[i])
+        out.push('\n')
+    out
+
+# `<root>/<name>/ritz.toml` holding `lines`. Returns the package directory.
+fn package_with(root: StrView, name: StrView, lines: Span<StrView>) -> String
+    let dir: String = path_join(root, name)
+    mkdir(dir.as_view(), 493)
+    write_file(path_join(dir.as_view(), "ritz.toml").as_view(), text_of(lines).as_view())
+    dir
+
+[[test]]
+fn test_plan_build_refuses_a_linux_bin_a_missing_entry_and_no_targets() -> i32
+    let root: String = fresh_root("refuse")
+    let linux_toml: [7]StrView = [
+        "[package]", "name = \"linux\"", "sources = [\"src\"]",
+        "[[bin]]", "name = \"linux\"", "entry = \"main::main\"", "target_os = \"linux\"",
+    ]
+    let linux_dir: String = package_with(root.as_view(), "linux", @linux_toml)
+    let src_dir: String = path_join(linux_dir.as_view(), "src")
+    mkdir(src_dir.as_view(), 493)
+    write_file(path_join(src_dir.as_view(), "main.ritz").as_view(), "fn main() -> i32\n    0\n")
+    let linux: String = plan_error(linux_dir.as_view())
+
+    let noentry_toml: [8]StrView = [
+        "[package]", "name = \"noentry\"", "sources = [\"src\"]",
+        "[[bin]]", "name = \"noentry\"", "entry = \"app::main\"",
+        "target_os = \"harland\"", "freestanding = true",
+    ]
+    let noentry_dir: String = package_with(root.as_view(), "noentry", @noentry_toml)
+    let noentry: String = plan_error(noentry_dir.as_view())
+
+    let empty_toml: [2]StrView = ["[package]", "name = \"empty\""]
+    let empty_dir: String = package_with(root.as_view(), "empty", @empty_toml)
+    let empty: String = plan_error(empty_dir.as_view())
+    remove_dir_all(root.as_view())
+
+    let not_harland: StrView = "[[bin]] linux is not built for Harland (target_os = \"harland\")"
+    assert linux.as_view().eq(not_harland), "a Linux bin"
+    let no_entry: StrView = "[[bin]] noentry: its entry names no source file"
+    assert noentry.as_view().eq(no_entry), "a missing entry module"
+    assert empty.as_view().eq("the package has no [[bin]] or [[lib]] to build"), "nothing to build"
+    0
+
+[[test]]
+fn test_plan_build_compiles_a_module_two_bins_share_once() -> i32
+    let root: String = fresh_root("shared")
+    let toml: [12]StrView = [
+        "[package]", "name = \"two\"", "sources = [\"src\"]",
+        "[[bin]]", "name = \"one\"", "entry = \"one::main\"", "target_os = \"harland\"",
+        "[[bin]]", "name = \"two\"", "entry = \"two::main\"", "target_os = \"harland\"",
+        "",
+    ]
+    let dir: String = package_with(root.as_view(), "two", @toml)
+    let src_dir: String = path_join(dir.as_view(), "src")
+    mkdir(src_dir.as_view(), 493)
+    write_file(path_join(src_dir.as_view(), "one.ritz").as_view(), "import src.common\n")
+    write_file(path_join(src_dir.as_view(), "two.ritz").as_view(), "import src.common\n")
+    write_file(path_join(src_dir.as_view(), "common.ritz").as_view(), "# shared\n")
+    let tools: Toolchain = harland_toolchain()
+    let lines: Vec<String> = planned(dir.as_view(), @tools)
+    remove_dir_all(root.as_view())
+
+    # one, common, link one; two, link two; and the two programs.
+    assert lines.len == 10, "src.common is compiled and assembled once"
+    let common_obj: String = out(dir.as_view(), "src.common.o")
+    assert lines[7].as_view().ends_with(common_obj.as_view()), "the second link still takes it"
+    0
+
+# A plan whose steps run `programs`, each with no arguments, into `out_dir`.
+fn plan_of(out_dir: StrView, programs: Span<StrView>) -> Plan
+    var plan: Plan = Plan {
+        out_dir: string_from(out_dir), steps: vec_new<Step>(), programs: vec_new<String>(),
+    }
+    for i in 0..programs.len
+        var argv: Vec<String> = vec_new<String>()
+        argv.push(string_from(programs[i]))
+        plan.steps.push(Step { label: string_from(programs[i]), argv: argv })
+    plan
+
+[[test]]
+fn test_plan_run_makes_the_output_dir_and_stops_at_the_first_failure() -> i32
+    let root: String = fresh_root("run")
+    let out_dir: String = path_join(root.as_view(), "build/debug")
+    let programs: [3]StrView = ["/bin/true", "/bin/false", "/nonexistent/never-run"]
+    let plan: Plan = plan_of(out_dir.as_view(), @programs)
+    let result = plan.run()
+    let made: bool = is_dir(out_dir.as_view())
+    remove_dir_all(root.as_view())
+
+    assert made, "build/debug is created"
+    match result
+        Ok(_) =>
+            assert false, "/bin/false fails the build"
+        Err(e) =>
+            match e
+                RunError.Failed(program, code) =>
+                    assert program.eq("/bin/false"), "the failing step, not the one after it"
+                    assert code == 1
+                _ =>
+                    assert false, "Err(Failed)"
+    0
+
+[[test]]
+fn test_plan_run_reports_a_tool_that_cannot_start() -> i32
+    let root: String = fresh_root("nostart")
+    let programs: [1]StrView = ["/nonexistent/ritz1_bootstrap"]
+    let plan: Plan = plan_of(root.as_view(), @programs)
+    let result = plan.run()
+    remove_dir_all(root.as_view())
+    match result
+        Ok(_) =>
+            assert false, "a missing tool fails the build"
+        Err(e) =>
+            match e
+                RunError.CannotStart(program, _) =>
+                    assert program.eq("/nonexistent/ritz1_bootstrap"), "names the tool"
+                _ =>
+                    assert false, "Err(CannotStart)"
+    0
+
+[[test]]
+fn test_run_program_passes_its_arguments_and_returns_the_exit_code() -> i32
+    let args: [2]StrView = ["-c", "exit 7"]
+    match run_program("/bin/sh", @args)
+        Ok(code) =>
+            assert code == 7, "sh ran `exit 7`: the arguments arrived"
+        Err(_) =>
+            assert false, "/bin/sh runs"
+    match run_program("/bin/true", span_empty<StrView>())
+        Ok(code) =>
+            assert code == 0
+        Err(_) =>
+            assert false, "/bin/true runs"
+    0

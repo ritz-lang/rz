@@ -1,28 +1,35 @@
 #!/usr/bin/env bash
 # Boot the dev-box shell image and prove, from the serial log, that it is a
-# working /bin (AGAST #5384): /bin holds the toolchain and rzsh/rz, `rz`
-# answers, and the guest compiles and runs /src/hello.ritz with its own
-# ritz1 -> rllvm -> rld. It is the `make shell` image (Makefile: SHELL_TAR
+# working /bin (AGAST #5384): /bin holds the toolchain and rzsh/rz and /lib
+# the link inputs, `rz` answers, the guest compiles and runs /src/hello.ritz
+# with its own ritz1 -> rllvm -> rld, and `rz new`, `rz build` and `rz run`
+# take a fresh package from scaffold to output. It is the `make shell` image (Makefile: SHELL_TAR
 # carries DEVBOX_INITRAMFS), so the checks run against exactly what a person
 # boots.
 #
 # tools/shell_session.py drives RZSH over COM1; this script's session types
-#   ls /bin                       -> ls, ritz1_bootstrap, rllvm, razm, rld, rz, rzsh
+#   ls /bin                       -> ls, ritz1_bootstrap, rllvm, razm, rld, rz, rzsh;
+#                                    no link input
+#   ls /lib                       -> ritz_start.o, linker_pie.ld, isr_stubs.s, isr_stubs.linux.o
 #   rz --version                  -> rz 0.1.0
 #   cd /test/rz-workspace; rz list -> Projects (2): alpha, beta
 #   mkdir /home/devbox; ls /home  -> /home is writable and persists for the session
 #   ritz1_bootstrap /src/hello.ritz ... ; echo $? -> 0
 #   rllvm -c /tmp/hello.ll ... ; echo $?          -> 0
-#   rld ... /bin/ritz_start.o /tmp/hello.o ; echo $? -> 0
+#   rld ... /lib/ritz_start.o /tmp/hello.o ; echo $? -> 0
 #   /tmp/hello                    -> Hello, world!
 #   ls /share/ritzlib             -> ships ritzlib's sources
-#   ritz1_bootstrap /src/devbox-pkg/src/main.ritz ... -I /share ; echo $? -> 0
-#   rllvm, rld and the run of /tmp/pkg
-#                                 -> package ok: 2 names, first ritz
+#   rz run /src/devbox-pkg        -> package ok: 2 names, first ritz
+#   cd /home; rz new hello; cd hello; rz build; rz run; rz run -- ritz
+#                                 -> Created hello (bin), Built .../hello,
+#                                    Hello, world!, Hello, ritz!
+#   cd /home; rz new greet --lib; cd greet; rz build
+#                                 -> Created greet (lib), Built greet
 # then `exit`, which returns to init_interactive and powers the machine off.
 # Nothing is compiled on the host: the guest's own toolchain does the work.
 # The package build (AGAST #5258) is a real ritz.toml package with a ritzlib
-# dependency, so it fails if /share/ritzlib is missing or too old.
+# dependency, built by the guest's rz, so it fails if /share/ritzlib is
+# missing or too old.
 #
 # Usage: tools/devbox_smoke.sh
 #        SKIP_BUILD=1      consume build/uefi-shell.img and its storage disk
@@ -114,6 +121,7 @@ printf '%s\n' "${QEMU_ARGV[@]}" > "$ARGV_FILE"
 
 echo "--- boot: dev-box shell (timeout ${TIMEOUT}s per prompt)"
 SHELL_TYPE_DELAY="${SHELL_TYPE_DELAY:-0.01}" python3 - "$LOG" "$TIMEOUT" "$ARGV_FILE" "$HARLAND_TOOLS" <<'PY'
+import re
 import sys
 
 log, timeout, argv_file, tools_dir = sys.argv[1], float(sys.argv[2]), sys.argv[3], sys.argv[4]
@@ -123,13 +131,19 @@ import shell_session as ss
 qemu = open(argv_file).read().splitlines()
 
 BIN_TOOLS = ("ls", "ritz1_bootstrap", "rllvm", "razm", "rld", "rz", "rzsh")
+# What a tool reads at a fixed path: /lib's, never /bin's.
+LIB_INPUTS = ("ritz_start.o", "linker_pie.ld", "isr_stubs.s", "isr_stubs.linux.o")
 # Programs that belong to init's Tier-1 suite or the shell's tty checks: a
 # clean /bin must not list any of them (AGAST #5092).
 FIXTURES = ("args_test", "fault_child", "cat_motd", "spin", "sys_test", "hello_tier1")
 
 
+# ls colours its names on a terminal, and COM1 is one: compare the text.
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
 def nonempty(lines):
-    return [line for line in lines if line]
+    return [ANSI.sub("", line) for line in lines if line]
 
 
 def words(lines):
@@ -138,7 +152,13 @@ def words(lines):
 
 def ls_bin(ls):
     names = set(words(ls))
-    return all(t in names for t in BIN_TOOLS) and not any(f in names for f in FIXTURES)
+    return (all(t in names for t in BIN_TOOLS)
+            and not any(f in names for f in FIXTURES + LIB_INPUTS))
+
+
+def ls_lib(ls):
+    names = set(words(ls))
+    return all(f in names for f in LIB_INPUTS)
 
 
 def only(want):
@@ -154,7 +174,8 @@ def contains(want):
 
 
 DEVBOX_SESSION = [
-    ("ls /bin", "lists the toolchain, rzsh and rz and no Tier-1 fixture", ls_bin),
+    ("ls /bin", "lists the toolchain, rzsh and rz, no Tier-1 fixture and no link input", ls_bin),
+    ("ls /lib", "holds the start object, the linker script and the razm reference", ls_lib),
     ("cat /sys/mem/free_bytes", "the guest reports its free RAM",
      lambda ls: any(line.strip().isdigit() for line in nonempty(ls))),
     ("rz --version", "the Harland rz prints its version", only("rz 0.1.0")),
@@ -167,7 +188,7 @@ DEVBOX_SESSION = [
     ("mkdir /home/devbox", "/home is writable", no_error("mkdir:")),
     ("mkdir /tmp/devbox", "/tmp is writable", no_error("mkdir:")),
     ("ls /home", "the directory survives to the next command",
-     lambda ls: "devbox" in words(ls)),
+     lambda ls: "devbox/" in words(ls) or "devbox" in words(ls)),
     ("ritz1_bootstrap /src/hello.ritz -o /tmp/hello.ll --target x86_64-unknown-none "
      "--target-os harland -I /share", "the shipped compiler compiles hello.ritz",
      lambda ls: not any("error:" in line for line in ls)),
@@ -175,33 +196,38 @@ DEVBOX_SESSION = [
     ("rllvm -c /tmp/hello.ll -o /tmp/hello.o", "rllvm turns the .ll into an object",
      lambda ls: not any("error" in line.lower() for line in ls)),
     ("echo $?", "rllvm exits 0", only("0")),
-    ("rld --pie --no-dynamic-linker -T /bin/linker_pie.ld -o /tmp/hello "
-     "/bin/ritz_start.o /tmp/hello.o", "rld links it against the image's shim",
+    ("rld --pie --no-dynamic-linker -T /lib/linker_pie.ld -o /tmp/hello "
+     "/lib/ritz_start.o /tmp/hello.o", "rld links it against the image's shim",
      lambda ls: not any("error" in line.lower() for line in ls)),
     ("echo $?", "rld exits 0", only("0")),
     ("/tmp/hello", "the linked program runs and prints", contains("Hello, world!")),
-    # A real package (AGAST #5258): the guest compiles its ritz.toml entry
-    # against the image's /share/ritzlib with -I /share. A missing or stale
-    # ritzlib fails the compile, and the run pins what it built.
+    # A real package (AGAST #5258): rz builds its ritz.toml [[bin]] and every
+    # module it imports from the image's /share/ritzlib, so a missing or
+    # stale ritzlib fails the build, and the run pins what it built.
     ("ls /share/ritzlib", "the image ships ritzlib's sources",
      lambda ls: "gvec.ritz" in words(ls) and "strview.ritz" in words(ls)),
-    ("ritz1_bootstrap /src/devbox-pkg/src/main.ritz -o /tmp/pkg.ll "
-     "--target x86_64-unknown-none --target-os harland -I /share",
-     "the guest compiles a package against /share/ritzlib",
-     lambda ls: not any("error:" in line for line in ls)),
-    ("echo $?", "the package compile exits 0", only("0")),
-    ("rllvm -c /tmp/pkg.ll -o /tmp/pkg.o",
-     "rllvm turns the package .ll into an object",
-     lambda ls: not any("error" in line.lower() for line in ls)),
-    ("echo $?", "rllvm exits 0", only("0")),
-    ("rld --pie --no-dynamic-linker -T /bin/linker_pie.ld -o /tmp/pkg "
-     "/bin/ritz_start.o /tmp/pkg.o", "rld links the package against the shim",
-     lambda ls: not any("error" in line.lower() for line in ls)),
-    ("echo $?", "rld exits 0", only("0")),
-    ("/tmp/pkg", "the package runs and reports its collection",
+    ("rz run /src/devbox-pkg", "rz builds the package against /share/ritzlib and runs it",
      contains("package ok: 2 names, first ritz")),
+    ("echo $?", "the package exits 0", only("0")),
     ("ls /home", "the session's /home directory is still there after the build",
-     lambda ls: "devbox" in words(ls)),
+     lambda ls: "devbox/" in words(ls) or "devbox" in words(ls)),
+    # rz end to end (AGAST #5488): a fresh package scaffolded, built with the
+    # image's toolchain and run, by rz alone.
+    ("cd /home", "enters /home", no_error("cd:")),
+    ("rz new hello", "rz new scaffolds ./hello", contains("Created hello (bin)")),
+    ("cd hello", "enters the new package", no_error("cd:")),
+    ("rz build", "rz build compiles, assembles and links it",
+     contains("Built /home/hello/build/debug/hello")),
+    ("echo $?", "rz build exits 0", only("0")),
+    ("rz run", "rz run builds and runs it", contains("Hello, world!")),
+    ("rz run -- ritz", "rz run passes the arguments after --", contains("Hello, ritz!")),
+    ("cd /home", "returns to /home", no_error("cd:")),
+    ("rz new greet --lib", "rz new --lib scaffolds a library", contains("Created greet (lib)")),
+    ("cd greet", "enters the library", no_error("cd:")),
+    ("rz build", "rz build compiles the library's module",
+     contains("Built greet: its objects are in /home/greet/build/debug")),
+    ("echo $?", "rz build exits 0", only("0")),
+    ("cd /", "returns to the root directory", no_error("cd:")),
 ]
 
 # The dev-box checks replace the shell boot's session; the tty and paste

@@ -208,11 +208,35 @@ they are re-measured for `rz` when the project is smoke-checked.
 
 `rz` also ships as `/bin/rz` in the indium shell and Prism images (the one
 `/bin` declaration is `projects/indium/initramfs.pkgs`). The Harland build
-(`rz.harland`, entry `main_harland::main`) runs `list`, `--help` and
-`--version` natively. A command that needs Linux (`build`, `test`, `run`,
-`clean`) prints `rz: '<cmd>' is not available on Harland yet (#5110)`
-and exits 2; there is no silent fallback and no hang, and the routing is in
-the binary.
+(`rz.harland`, entry `main_harland::main`) runs `list`, `--help`,
+`--version`, `new`, `build` and `run` natively. On the dev box
+(`make -C projects/indium shell`):
+
+```
+rzsh> cd /home
+rzsh> rz new hello              # ./hello for Harland; --lib for a library
+Created hello (bin)
+rzsh> cd hello
+rzsh> rz build                  # ritz1_bootstrap -> rllvm -> rld
+Building hello
+  compile /home/hello/src/main.ritz
+  assemble /home/hello/build/debug/hello.o
+  link hello
+Built /home/hello/build/debug/hello
+rzsh> rz run -- ritz
+...
+Hello, ritz!
+```
+
+Outside a workspace `rz new` writes `./<name>`, a package of its own; inside
+one (an `rz.toml` in the working directory) it writes `projects/<name>`.
+`build` and `run` take the package in the working directory, or the one
+named. The build (`src/guest_build.ritz`) uses the image's tools in `/bin`,
+the runtime's start object and linker script in `/lib`
+(`/lib/ritz_start.o`, `/lib/linker_pie.ld`) and ritzlib's sources under
+`/share`; a `[[lib]]` builds an object per module. `test` and `clean` print
+`rz: '<cmd>' is not available on Harland yet (#5110)` and exit 2; there is
+no silent fallback and no hang, and the routing is in the binary.
 
 ## Usage
 

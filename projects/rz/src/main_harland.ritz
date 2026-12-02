@@ -1,24 +1,158 @@
 # main_harland.ritz - the Harland entry point of `rz`.
 #
-# Harland's userspace has no Python rz0, so only the natively implemented
-# commands run there: list, --help and --version. build, test, run and clean
-# say they are not available yet and exit 2; the routing is here, in rz, not
-# a shell script (AGAST #5110). The shared commands live in cli.ritz.
+# On the dev box rz scaffolds, builds and runs a package with the image's own
+# toolchain (src.guest_build):
+#
+#     rz new hello [--lib]      ./hello, or projects/hello inside a workspace
+#     cd hello
+#     rz build                  build/debug/hello
+#     rz run [-- ARGS]          builds, then runs it
+#
+# build and run take the package in the working directory, or the one named
+# (a directory, or a workspace project). list, --help and --version are the
+# shared commands of cli.ritz; test and clean say they are not available
+# yet and exit 2.
 
 import ritzlib.fmt
-import ritzlib.span { Span }
+import ritzlib.fs { cwd, is_file, path_join }
+import ritzlib.option { Option }
+import ritzlib.path { path_absolute }
+import ritzlib.span { Span, span_empty }
+import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
+import lib.manifest { manifest_load }
 import src.args {
-    Args, CMD_BUILD, CMD_CLEAN, CMD_HELP, CMD_LIST, CMD_NONE, CMD_RUN,
+    Args, CMD_BUILD, CMD_CLEAN, CMD_HELP, CMD_LIST, CMD_NEW, CMD_NONE, CMD_RUN,
     CMD_TEST, CMD_VERSION, parse_args,
 }
 import src.cli { cmd_list, not_available, print_help, print_version }
+import src.guest_build { Plan, Toolchain, harland_toolchain, plan_build, run_program }
+import src.new { Host, Kind, Layout, NewRequest }
 
 # The word after `rz`, which names the command in the "not available" line.
 fn command_word(all: Span<StrView>) -> StrView
     if all.len > 1
         return all[1]
     return ""
+
+# `new <name> [--lib]`: a workspace project when the working directory holds
+# rz.toml, else ./<name>, both for Harland.
+fn cmd_new(args: Args) -> i32
+    let name: StrView = match args.project
+        Some(n) => n
+        None =>
+            eprint("Error: Specify a project name\n")
+            return 1
+    let kind: Kind = if args.lib_mode then Kind.Lib else Kind.Bin
+    let root: String = match cwd()
+        Ok(c) => c
+        Err(_) => string_from(".")
+    let in_workspace: bool = is_file(path_join(root.as_view(), "rz.toml").as_view())
+    let layout: Layout = if in_workspace then Layout.Workspace else Layout.Standalone
+    let req: NewRequest = NewRequest {
+        root: root.as_view(), name: name, kind: kind, layout: layout, host: Host.Harland,
+    }
+    match req.create()
+        Ok(dir) =>
+            let shape: StrView = match kind
+                Kind.Bin => "bin"
+                Kind.Lib => "lib"
+            print("Created {dir.as_view()} ({shape})\n")
+            0
+        Err(e) =>
+            eprint("Error: {e.message(layout).as_view()}\n")
+            1
+
+# The absolute directory of the package `arg` names: the working directory
+# when there is none, else `arg` itself, else the workspace's
+# projects/<arg>. None when that directory has no ritz.toml.
+fn package_dir(arg: Option<StrView>) -> Option<String>
+    let name: StrView = match arg
+        Some(a) => a
+        None => "."
+    match manifest_dir(name)
+        Some(found) => return Some(found)
+        None => pass
+    if arg.is_none()
+        return None
+    manifest_dir(path_join("projects", name).as_view())
+
+# `path` made absolute, when it holds a ritz.toml.
+fn manifest_dir(path: StrView) -> Option<String>
+    let dir: String = match path_absolute(path)
+        Ok(d) => d
+        Err(_) => return None
+    if is_file(path_join(dir.as_view(), "ritz.toml").as_view())
+        return Some(dir)
+    None
+
+# The package for build and run, or the error printed and None.
+fn chosen_package(args: @Args) -> Option<String>
+    match package_dir(args.project)
+        Some(dir) => Some(dir)
+        None =>
+            match args.project
+                Some(p) => eprint("Error: Project '{p}' not found (no ritz.toml there)\n")
+                None => eprint("Error: no ritz.toml here: cd into a package, or name one\n")
+            None
+
+# Build the package at `dir` and return its plan, whose programs now exist.
+# None, with the reason printed, when it does not build.
+fn build_package(dir: StrView) -> Option<Plan>
+    let manifest = match manifest_load(dir)
+        Ok(m) => m
+        Err(e) =>
+            let where: String = path_join(dir, "ritz.toml")
+            eprint("Error: {e.render(where.as_view()).as_view()}\n")
+            return None
+    let tools: Toolchain = harland_toolchain()
+    let plan: Plan = match plan_build(manifest.package(), @tools)
+        Ok(p) => p
+        Err(e) =>
+            eprint("Error: {e.message().as_view()}\n")
+            return None
+    let name: StrView = manifest.package().name()
+    print("Building {name}\n")
+    match plan.run()
+        Ok(_) => pass
+        Err(e) =>
+            eprint("Error: {e.message().as_view()}\n")
+            return None
+    for i in 0..plan.programs.len
+        print("Built {plan.programs[i].as_view()}\n")
+    if plan.programs.len == 0
+        print("Built {name}: its objects are in {plan.out_dir.as_view()}\n")
+    Some(plan)
+
+# `build [PROJECT]`.
+fn cmd_build(args: Args) -> i32
+    let dir: String = match chosen_package(@args)
+        Some(d) => d
+        None => return 1
+    match build_package(dir.as_view())
+        Some(_) => 0
+        None => 1
+
+# `run [PROJECT] [-- ARGS]`: build, then run the first [[bin]] with ARGS and
+# exit with its code.
+fn cmd_run(args: Args, all: Span<StrView>) -> i32
+    let dir: String = match chosen_package(@args)
+        Some(d) => d
+        None => return 1
+    let plan: Plan = match build_package(dir.as_view())
+        Some(p) => p
+        None => return 1
+    if plan.programs.len == 0
+        eprint("Error: the package has no [[bin]] to run\n")
+        return 1
+    var rest: Span<StrView> = span_empty<StrView>()
+    if args.rest_index != 0
+        rest = all[args.rest_index as i64..all.len]
+    match run_program(plan.programs[0].as_view(), rest)
+        Ok(code) => code
+        Err(e) =>
+            eprint("Error: {e.message().as_view()}\n")
+            1
 
 pub fn main(all: Span<StrView>) -> i32
     let parsed: Args = parse_args(all)
@@ -31,11 +165,13 @@ pub fn main(all: Span<StrView>) -> i32
         return 0
     if parsed.command == CMD_LIST
         return cmd_list()
+    if parsed.command == CMD_NEW
+        return cmd_new(parsed)
     if parsed.command == CMD_BUILD
-        return not_available(command_word(all))
-    if parsed.command == CMD_TEST
-        return not_available(command_word(all))
+        return cmd_build(parsed)
     if parsed.command == CMD_RUN
+        return cmd_run(parsed, all)
+    if parsed.command == CMD_TEST
         return not_available(command_word(all))
     if parsed.command == CMD_CLEAN
         return not_available(command_word(all))
