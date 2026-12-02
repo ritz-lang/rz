@@ -1,19 +1,27 @@
-# lib/config.ritz - the server dig uses when none is named
+# lib/config.ritz - /etc/resolv.conf: dig's default server and the system
+# resolver's servers and search list
 #
 # No `@server` on Linux means the first `nameserver` in /etc/resolv.conf,
-# the same default dig uses.  The parser is separate from the read so its
-# rules are tested without the host's file.
+# the same default dig uses.  A host lookup reads the whole file the way
+# resolv.conf(5) describes it.  The parsers are separate from the read so
+# their rules are tested without the host's file.
 
 import ritzlib.errno { Errno }
 import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.net_addr { IpAddr, SocketAddr }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
+import dns.search { SearchList, search_list_new }
 
 # The DNS port a nameserver line omits.
 pub const DNS_PORT: u16 = 53
+
+# resolv.conf(5): the C library reads at most three nameservers.
+const MAX_NAMESERVERS: i64 = 3
+const NDOTS_OPTION: StrView = "ndots:"
 
 # Why no default server could be found.
 pub enum ConfigError
@@ -69,3 +77,81 @@ pub fn default_server() -> Result<SocketAddr, ConfigError>
     match first_nameserver(text.as_view())
         Some(server) => Ok(server)
         None => Err(ConfigError.NoNameserver)
+
+# What a host lookup takes from resolv.conf: the servers, in order, and the
+# search list with its ndots threshold.
+pub struct ResolvConf
+    servers: Vec<SocketAddr>
+    search: SearchList
+
+# resolv.conf `text` as resolv.conf(5) reads it: up to three `nameserver`
+# lines in order, the last `search` or `domain` line, and `options ndots:N`.
+# A line it cannot use is skipped, as the C library skips it.
+pub fn parse_resolv_conf(text: StrView) -> ResolvConf
+    var servers: Vec<SocketAddr> = vec_new<SocketAddr>()
+    var search: SearchList = search_list_new()
+    var ndots: Option<i64> = None
+    var rest: StrView = text
+    loop
+        let end: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(end).trim()
+        let first: WordSplit = next_word(line)
+        if first.word.eq("nameserver")
+            if servers.len < MAX_NAMESERVERS
+                match nameserver_line(line)
+                    Some(server) => servers.push(server)
+                    None => pass
+        else if first.word.eq("search") or first.word.eq("domain")
+            search = search_list_from(first.rest)
+        else if first.word.eq("options")
+            match ndots_option(first.rest)
+                Some(n) => ndots = Some(n)
+                None => pass
+        if end >= rest.len
+            break
+        rest = rest.skip(end + 1)
+    match ndots
+        Some(n) => search.set_ndots(n)
+        None => pass
+    ResolvConf { servers: servers, search: search }
+
+# A line's first word and the text after it.
+struct WordSplit
+    word: StrView
+    rest: StrView
+
+fn is_blank(c: u8) -> bool
+    c == ' ' or c == '\t'
+
+# The first blank-separated word of `text` and what follows it.
+fn next_word(text: StrView) -> WordSplit
+    var start: i64 = 0
+    while start < text.len and is_blank(text.get(start))
+        start += 1
+    var end: i64 = start
+    while end < text.len and not is_blank(text.get(end))
+        end += 1
+    WordSplit { word: text.slice(start, end), rest: text.skip(end) }
+
+# The domains on a `search` or `domain` line; an invalid one is skipped.
+fn search_list_from(domains: StrView) -> SearchList
+    var list: SearchList = search_list_new()
+    var split: WordSplit = next_word(domains)
+    while split.word.len > 0
+        match list.add(split.word)
+            Ok(_) => pass
+            Err(_) => pass
+        split = next_word(split.rest)
+    list
+
+# The N of an `ndots:N` among an options line's words, or None.
+fn ndots_option(options: StrView) -> Option<i64>
+    var found: Option<i64> = None
+    var split: WordSplit = next_word(options)
+    while split.word.len > 0
+        if split.word.starts_with(NDOTS_OPTION)
+            match split.word.skip(NDOTS_OPTION.len).parse_i64()
+                Some(n) => found = Some(n)
+                None => pass
+        split = next_word(split.rest)
+    found

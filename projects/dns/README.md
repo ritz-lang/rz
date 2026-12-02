@@ -60,8 +60,8 @@ Any other type is kept as bytes and printed as `\# <len> <hex>`.
 ## Usage
 
 ```ritz
-import lib.types
-import lib.wire
+import dns.types
+import dns.wire
 
 match build_query(0x1234, "example.com", RecordType.A)
     Ok(packet) =>
@@ -76,8 +76,8 @@ A resolver is built over the transport, clock and random seams and answers
 from the hosts file, the cache or the servers policy selects:
 
 ```ritz
-import lib.policy
-import lib.resolver
+import dns.policy
+import dns.resolver
 
 var resolver = resolver_new(transport, clock, random)
 resolver.set_policy(policy)

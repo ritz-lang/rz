@@ -391,6 +391,59 @@ fn sockaddr_in_for(to: @SocketAddr) -> Option<SockAddrIn>
         V6(_) =>
             None
 
+# connect(2) of `fd` to `sa` (blocking).
+fn connect_in(fd: i32, sa: SockAddrIn) -> Result<(), Errno>
+    var addr: SockAddrIn = sa
+    unit_result(sys_connect(fd, @addr as *u8, 16))
+
+# connect(2) of `fd` to `sa` within `timeout_ms`, by the recipe connect_timeout
+# describes: non-blocking connect, poll for writable, read SO_ERROR.
+fn connect_in_timeout(fd: i32, sa: SockAddrIn, timeout_ms: i32) -> Result<(), Errno>
+    var addr: SockAddrIn = sa
+    # 1. Save current flags and switch to non-blocking
+    let orig_flags: i32 = sys_fcntl_get(fd)
+    if orig_flags < 0
+        return Err(errno_from_raw(orig_flags))
+
+    let set_rc: i32 = sys_fcntl_set(fd, orig_flags | O_NONBLOCK_FLAG)
+    if set_rc < 0
+        return Err(errno_from_raw(set_rc))
+
+    # 2. Issue connect.  Expected to return -EINPROGRESS for TCP; 0 is the
+    # loopback fast path, anything else a hard failure.
+    let rc: i32 = sys_connect(fd, @addr as *u8, 16)
+    if rc != (0 - E_INPROGRESS)
+        sys_fcntl_set(fd, orig_flags)
+        return unit_result(rc)
+
+    # 3. Wait for the socket to become writable, with timeout.
+    var pfd: PollFd
+    pfd.fd = fd
+    pfd.events = POLLOUT
+    pfd.revents = 0
+
+    let poll_rc: i32 = sys_poll(@pfd, 1, timeout_ms)
+
+    # Restore blocking mode regardless of outcome.  We're either going to
+    # use the socket synchronously after this (caller expects blocking
+    # I/O) or close it on error.
+    sys_fcntl_set(fd, orig_flags)
+
+    if poll_rc == 0
+        return Err(Errno.TimedOut)
+    if poll_rc < 0
+        return Err(errno_from_raw(poll_rc))
+
+    # 4. The connect's outcome, POLLERR included, is in SO_ERROR.
+    var so_error: i32 = 0
+    var optlen: i32 = 4
+    let err_rc: i32 = sys_getsockopt(fd, SOL_SOCKET, SO_ERROR, @so_error as *u8, @optlen)
+    if err_rc < 0
+        return Err(errno_from_raw(err_rc))
+    if so_error != 0
+        return Err(errno_from_raw(so_error))
+    Ok(())
+
 # An accept(2)/accept4(2) return as Ok(the connected Socket) or Err(errno).
 fn accepted(fd: i32) -> Result<Socket, Errno>
     if fd < 0
@@ -615,12 +668,24 @@ impl Socket
     # isn't a dotted quad; otherwise Err(errno) from connect(2), e.g.
     # ConnRefused.
     pub fn connect(self: @&Socket, addr: StrView, port: i32) -> Result<(), Errno>
-        var ip: u32 = 0
         match parse_ipv4(addr)
-            Some(a) => ip = a
-            None => return Err(Errno.Inval)
-        var sa: SockAddrIn = sockaddr_in(ip, port)
-        unit_result(sys_connect(self.fd, @sa as *u8, 16))
+            Some(ip) => connect_in(self.fd, sockaddr_in(ip, port))
+            None => Err(Errno.Inval)
+
+    # Connect to `to` (blocking).  Err(Inval) for an IPv6 address, which this
+    # AF_INET socket cannot reach; otherwise Err(errno) from connect(2).
+    pub fn connect_to(self: @&Socket, to: @SocketAddr) -> Result<(), Errno>
+        match sockaddr_in_for(to)
+            Some(sa) => connect_in(self.fd, sa)
+            None => Err(Errno.Inval)
+
+    # connect_to with a wall-clock timeout in milliseconds, as connect_timeout:
+    # Err(TimedOut) when the connect has not resolved in `timeout_ms`, and
+    # the socket is blocking again afterwards.  Err(Inval) for IPv6.
+    pub fn connect_to_timeout(self: @&Socket, to: @SocketAddr, timeout_ms: i32) -> Result<(), Errno>
+        match sockaddr_in_for(to)
+            Some(sa) => connect_in_timeout(self.fd, sa, timeout_ms)
+            None => Err(Errno.Inval)
 
     # Connect to a server with a wall-clock timeout in milliseconds.
     #
@@ -643,55 +708,9 @@ impl Socket
     # regular connect() blocks for the kernel's TCP retry timeout (~75s)"
     # failure mode that bit nexus during the G-wedge testing.
     pub fn connect_timeout(self: @&Socket, addr: StrView, port: i32, timeout_ms: i32) -> Result<(), Errno>
-        var ip: u32 = 0
         match parse_ipv4(addr)
-            Some(a) => ip = a
-            None => return Err(Errno.Inval)
-        var sa: SockAddrIn = sockaddr_in(ip, port)
-
-        # 1. Save current flags and switch to non-blocking
-        let orig_flags: i32 = sys_fcntl_get(self.fd)
-        if orig_flags < 0
-            return Err(errno_from_raw(orig_flags))
-
-        let set_rc: i32 = sys_fcntl_set(self.fd, orig_flags | O_NONBLOCK_FLAG)
-        if set_rc < 0
-            return Err(errno_from_raw(set_rc))
-
-        # 2. Issue connect.  Expected to return -EINPROGRESS for TCP; 0 is the
-        # loopback fast path, anything else a hard failure.
-        let rc: i32 = sys_connect(self.fd, @sa as *u8, 16)
-        if rc != (0 - E_INPROGRESS)
-            sys_fcntl_set(self.fd, orig_flags)
-            return unit_result(rc)
-
-        # 3. Wait for the socket to become writable, with timeout.
-        var pfd: PollFd
-        pfd.fd = self.fd
-        pfd.events = POLLOUT
-        pfd.revents = 0
-
-        let poll_rc: i32 = sys_poll(@pfd, 1, timeout_ms)
-
-        # Restore blocking mode regardless of outcome.  We're either going to
-        # use the socket synchronously after this (caller expects blocking
-        # I/O) or close it on error.
-        sys_fcntl_set(self.fd, orig_flags)
-
-        if poll_rc == 0
-            return Err(Errno.TimedOut)
-        if poll_rc < 0
-            return Err(errno_from_raw(poll_rc))
-
-        # 4. The connect's outcome, POLLERR included, is in SO_ERROR.
-        var so_error: i32 = 0
-        var optlen: i32 = 4
-        let err_rc: i32 = sys_getsockopt(self.fd, SOL_SOCKET, SO_ERROR, @so_error as *u8, @optlen)
-        if err_rc < 0
-            return Err(errno_from_raw(err_rc))
-        if so_error != 0
-            return Err(errno_from_raw(so_error))
-        Ok(())
+            Some(ip) => connect_in_timeout(self.fd, sockaddr_in(ip, port), timeout_ms)
+            None => Err(Errno.Inval)
 
     # Send every byte of `data`, writing again after a short write or EINTR.
     # Ok(data.len), or Err(errno) from the first write that fails (bytes
