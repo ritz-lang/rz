@@ -74,6 +74,12 @@ def _text_path(store: Path, source_bytes: bytes) -> Path:
     return store / "objects" / k[:2] / f"{k}.{mi.TEXT_EXT}"
 
 
+def _hash_path(store: Path, source_bytes: bytes) -> Path:
+    """The language-neutral record of a module's interface hash (AGAST #5282)."""
+    k = mi.text_key(source_bytes)
+    return store / "objects" / k[:2] / f"{k}.{mi.HASH_EXT}"
+
+
 # ---------------------------------------------------------------------------
 # The text
 # ---------------------------------------------------------------------------
@@ -270,6 +276,22 @@ class TestStore:
             (tmp_path / d / "lib.ritz").write_text(LIB)
             mi.interface_hash(str(tmp_path / d / "lib.ritz"))
         assert len(list(store.rglob(f"*.{mi.TEXT_EXT}"))) == 1
+
+    def test_interface_hash_recorded_beside_the_text(self, proj, store):
+        """A front end without ritz0's parser finds the digest here."""
+        lib = proj / "lib.ritz"
+        digest = mi.interface_hash(str(lib))
+        assert _hash_path(store, lib.read_bytes()).read_text() == digest
+
+    def test_warm_hit_fills_a_missing_record(self, proj, store):
+        """Stores from before the record gain it on the next lookup."""
+        lib = proj / "lib.ritz"
+        digest = mi.interface_hash(str(lib))
+        record = _hash_path(store, lib.read_bytes())
+        record.unlink()
+        mi._HASH_MEMO.clear()
+        assert mi.interface_hash(str(lib)) == digest
+        assert record.read_text() == digest
 
     def test_store_without_text_is_completed(self, proj, store):
         """A store from before #1901 (pickle and hash, no text) gains it."""
