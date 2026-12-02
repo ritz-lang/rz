@@ -101,6 +101,14 @@ SERIAL_MON = -chardev stdio,mux=on,id=con,signal=off -mon chardev=con,mode=readl
 # chosen (mkinitramfs.py --init).
 PRISM_INIT ?= init_prism
 
+# The Prism screen's GOP mode (AGAST #5459). OVMF's std-VGA driver takes the
+# preferred mode from the EDID QEMU advertises, so the kernel inherits a
+# frame of at least 1400x900 instead of the firmware's 1280x800 default.
+# Raise it, for a larger host display, with GOP_WIDTH=1920 GOP_HEIGHT=1080.
+GOP_WIDTH ?= 1600
+GOP_HEIGHT ?= 900
+PRISM_VIDEO = -device VGA,edid=on,xres=$(GOP_WIDTH),yres=$(GOP_HEIGHT)
+
 # Find OVMF firmware
 OVMF_CODE := $(shell for p in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/x64/OVMF_CODE.4m.fd; do [ -f "$$p" ] && echo "$$p" && break; done)
 
@@ -362,7 +370,8 @@ devbox-smoke: shell-image
 		SHELL_TAR=$(abspath $(SHELL_TAR)) bash ./tools/devbox_smoke.sh
 
 # `make prism`: boot straight into Prism on a real QEMU display (gtk/sdl by
-# default; QEMU_DISPLAY overrides it), with NO serial console (AGAST #5115).
+# default; QEMU_DISPLAY overrides it), at a 1600x900 GOP mode (GOP_WIDTH /
+# GOP_HEIGHT), with NO serial console (AGAST #5115).
 # The session paints a splash, then a login, then a terminal. The translating
 # machine keeps netd running (#5086); with no COM1 the kernel takes its
 # framebuffer-console path until the session maps the frame, so there are no
@@ -370,6 +379,7 @@ devbox-smoke: shell-image
 # build/prism-serial.log for debugging, still not on this terminal. Close the
 # window to quit: without mon:stdio there is no Ctrl-A x.
 PRISM_QEMU = $(QEMU) $(QEMU_CPU) -smp 4 -m 2G $(QEMU_MACHINE) $(QEMU_IOMMU) \
+	$(PRISM_VIDEO) \
 	-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
 	-drive file=$(PRISM_DISK),format=raw,if=none,id=boot \
 	-device virtio-blk-pci,drive=boot,bootindex=1 \
@@ -476,7 +486,7 @@ help:
 	@echo "  run-uefi    - Boot in QEMU (UEFI, translating IOMMU); headless: QEMU_DISPLAY=\"-display none\""
 	@echo "  shell       - Boot to an rzsh prompt on this terminal (UEFI + IOMMU; Ctrl-A x quits); try ping 10.0.2.2"
 	@echo "  devbox-smoke - Boot the same image headless and check /bin, rz and a guest hello build"
-	@echo "  prism       - Boot straight into Prism on a display: splash, login, then a terminal; no serial console (close the window to quit); PRISM_LOG=1 keeps build/prism-serial.log"
+	@echo "  prism       - Boot straight into Prism on a display: splash, login, then a terminal; 1600x900 GOP (GOP_WIDTH/GOP_HEIGHT); no serial console (close the window to quit); PRISM_LOG=1 keeps build/prism-serial.log"
 	@echo "  debug       - Boot with GDB server on :1234 (BIOS; no ring-3 networking)"
 	@echo "  debug-uefi  - Boot with GDB server on :1234 (UEFI, translating IOMMU)"
 	@echo ""
