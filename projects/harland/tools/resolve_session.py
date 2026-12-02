@@ -80,6 +80,10 @@ def main(argv: list[str]) -> int:
             if con.expect(PROMPT, timeout) is None:
                 print(f"FAIL: no rzsh prompt within {timeout:.0f}s "
                       f"(guest stopped, panicked or hung up)")
+                if proc.poll() is not None:
+                    err = proc.stderr.read().decode(errors="replace").strip()
+                    if err:
+                        print(f"qemu exited {proc.returncode}: {err}")
                 return 1
             if NETD_CONFIGURED not in con.seen and con.expect(NETD_CONFIGURED, timeout) is None:
                 print(f"FAIL: netd logged no DHCP lease within {timeout:.0f}s")

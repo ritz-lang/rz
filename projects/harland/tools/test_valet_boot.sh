@@ -56,7 +56,8 @@ else
     [ -n "${OVMF_CODE:-}" ] || setup_error "OVMF firmware not found"
 fi
 if [ -z "${ACCEL:-}" ]; then
-    if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then ACCEL=kvm; else ACCEL=tcg; fi
+    . "$SCRIPT_DIR/accel.sh"
+    detect_accel
 fi
 NIC="${NIC:-both}"
 

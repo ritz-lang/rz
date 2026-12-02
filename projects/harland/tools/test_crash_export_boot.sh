@@ -40,7 +40,8 @@ else
 fi
 
 if [ -z "${ACCEL:-}" ]; then
-    if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then ACCEL=kvm; else ACCEL=tcg; fi
+    . "$SCRIPT_DIR/accel.sh"
+    detect_accel
 fi
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
