@@ -134,7 +134,8 @@ import ritzlib.strview { StrView }
 import ritzlib.fmt.digits { fmt_u64_into }
 import ritzlib.net_addr { Ipv6Addr }
 import ritzlib.rand { SplitMix64 }
-import sys_abi.sys { SysHeader, SYS_MAGIC, SYS_STATE_REQUEST, SYS_STATE_DONE, SYS_OP_OPEN, SYS_OP_STAT, SYS_OP_LIST, SYS_KIND_FILE, SYS_KIND_DIR, SYS_E_NOENT, SYS_E_NOTDIR, SYS_E_ISDIR, SYS_E_INVAL, SYS_REPLY_MAX, sys_header_at, sys_path_ptr, sys_reply_ptr }
+import sys_abi.sys { SYS_E_NOENT, SYS_E_NOTDIR, SYS_E_ISDIR, SYS_E_INVAL }
+import sys_abi.serve { SysAnswer, SysOp, SysPage, sys_reply, sys_reply_region, sys_request }
 
 # The pending-TX queue's depth: one virtio posted pool (RING2_NET.md
 # "Ethernet demux").
@@ -2595,69 +2596,38 @@ impl<N: Nic> NetSvc<N>
         at
 
     # Answer one forwarded /sys/net request, the page mapped at `page`
-    # (sys_abi.sys): read the path and operation, write the
-    # reply in the same page, and mark it DONE. The kernel copies the reply
-    # out and revokes the page, so netd does not.
+    # (sys_abi.serve): the reply goes in the same page, which the kernel
+    # copies out and revokes, so netd does not.
     pub fn sys_serve(self: @&NetSvc<N>, page: u64, now: u64)
-        let hdr: *SysHeader = sys_header_at(page)
-        if hdr.magic != SYS_MAGIC
-            return
-        if atomic_load(@hdr.state) != SYS_STATE_REQUEST
-            return
-        fence()
-        let path: StrView = StrView { ptr: sys_path_ptr(page), len: hdr.path_len as i64 }
-        let out: [u8] = span_from_ptr<u8>(sys_reply_ptr(page), SYS_REPLY_MAX as i64)
-        let ans: SysAnswer = self.sys_answer(hdr.op, path, out, now)
-        hdr.status = ans.status
-        hdr.kind = ans.kind
-        hdr.reply_len = ans.reply_len as u32
-        hdr.file_size = ans.file_size as u32
-        # The reply is complete before the state word says so.
-        fence()
-        atomic_store(@hdr.state, SYS_STATE_DONE)
+        match sys_request(page)
+            SysPage.Request(req) =>
+                sys_reply(page, self.sys_answer(req.op, req.path, sys_reply_region(page), now))
+            SysPage.Malformed => sys_reply(page, SysAnswer.failed(SYS_E_INVAL))
+            SysPage.Idle => pass
 
-    fn sys_answer(self: @&NetSvc<N>, op: u32, path: StrView, out: [u8], now: u64) -> SysAnswer
-        var a: SysAnswer = SysAnswer { status: SYS_E_INVAL, kind: 0, reply_len: 0, file_size: 0 }
-        if op == SYS_OP_OPEN
-            match self.sys_get(path, out, now)
-                SysLookup.File(n) =>
-                    a.status = 0
-                    a.kind = SYS_KIND_FILE
-                    a.reply_len = n
-                    a.file_size = n as u64
-                SysLookup.Dir => a.status = SYS_E_ISDIR
-                SysLookup.Missing => a.status = SYS_E_NOENT
-                SysLookup.Listing(_) => pass
-                SysLookup.NotDir => a.status = SYS_E_NOTDIR
-        else if op == SYS_OP_STAT
-            match self.sys_get(path, out, now)
-                SysLookup.File(n) =>
-                    a.status = 0
-                    a.kind = SYS_KIND_FILE
-                    a.file_size = n as u64
-                SysLookup.Dir =>
-                    a.status = 0
-                    a.kind = SYS_KIND_DIR
-                SysLookup.Missing => a.status = SYS_E_NOENT
-                SysLookup.Listing(_) => pass
-                SysLookup.NotDir => a.status = SYS_E_NOTDIR
-        else if op == SYS_OP_LIST
-            match self.sys_list(path, out, now)
-                SysLookup.Listing(n) =>
-                    a.status = 0
-                    a.reply_len = n
-                SysLookup.NotDir => a.status = SYS_E_NOTDIR
-                SysLookup.Missing => a.status = SYS_E_NOENT
-                SysLookup.Dir => pass
-                SysLookup.File(_) => pass
-        a
-
-# What a forwarded request answers: the status word, the kind and sizes.
-struct SysAnswer
-    status: i32
-    kind: u32
-    reply_len: i64
-    file_size: u64
+    fn sys_answer(self: @&NetSvc<N>, op: SysOp, path: StrView, out: [u8], now: u64) -> SysAnswer
+        match op
+            SysOp.Open =>
+                match self.sys_get(path, out, now)
+                    SysLookup.File(n) => SysAnswer.file(n)
+                    SysLookup.Dir => SysAnswer.failed(SYS_E_ISDIR)
+                    SysLookup.Missing => SysAnswer.failed(SYS_E_NOENT)
+                    SysLookup.NotDir => SysAnswer.failed(SYS_E_NOTDIR)
+                    SysLookup.Listing(_) => SysAnswer.failed(SYS_E_INVAL)
+            SysOp.Stat =>
+                match self.sys_get(path, out, now)
+                    SysLookup.File(n) => SysAnswer.file_stat(n)
+                    SysLookup.Dir => SysAnswer.dir()
+                    SysLookup.Missing => SysAnswer.failed(SYS_E_NOENT)
+                    SysLookup.NotDir => SysAnswer.failed(SYS_E_NOTDIR)
+                    SysLookup.Listing(_) => SysAnswer.failed(SYS_E_INVAL)
+            SysOp.List =>
+                match self.sys_list(path, out, now)
+                    SysLookup.Listing(n) => SysAnswer.listing(n)
+                    SysLookup.NotDir => SysAnswer.failed(SYS_E_NOTDIR)
+                    SysLookup.Missing => SysAnswer.failed(SYS_E_NOENT)
+                    SysLookup.Dir => SysAnswer.failed(SYS_E_INVAL)
+                    SysLookup.File(_) => SysAnswer.failed(SYS_E_INVAL)
 
 # What a /sys/net path names.
 enum SysNode

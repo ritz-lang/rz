@@ -1,0 +1,216 @@
+# lib/status.ritz - the resolver's read-only status, as the /sys/net/dns tree
+#
+# resolvd serves /sys/net/dns through Harland's /sys service mount
+# (projects/harland/docs/DNS.md, "Status"). This is the pure half: a path
+# below the mount names a file or a directory, and a file's text is made from
+# the policy and cache counters in force. One value per file, sysfs style; a
+# list is one item per line; every line ends in '\n'. No query or answer
+# content is exposed.
+#
+#   upstreams                the default servers (lease or config), in order
+#   lease_generation         how many times those servers were replaced
+#   cache_entries            entries held
+#   hits, misses             cache lookups answered and not
+#   rules/<n>/suffix         split-DNS rule n (from 0): its canonical suffix
+#   rules/<n>/servers        its servers, in order
+#   profiles/<name>/rules    the suffixes client profile <name> may ask for
+
+import ritzlib.gvec { Vec }
+import ritzlib.net_addr { SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.cache { Cache }
+import lib.policy { ClientProfile, Policy, Rule }
+
+# The mount's own children, in the order a listing gives them.
+const ROOT_LISTING: StrView = "upstreams\nlease_generation\ncache_entries\nhits\nmisses\nrules/\nprofiles/\n"
+
+# Why a status path has no answer.
+pub enum StatusError
+    NotFound                # the path names nothing
+    IsDir                   # a read of a directory
+    NotDir                  # a listing of a file
+
+# The cache's counters at one moment.
+pub struct CacheStats
+    entries: i64            # entries held
+    hits: u64               # lookups a fresh entry answered
+    misses: u64             # lookups with no entry, or an expired one
+
+# The status in force: the resolver's policy, borrowed, and its cache
+# counters. The Policy must outlive the DnsStatus.
+pub struct DnsStatus
+    policy: @Policy
+    cache: CacheStats
+
+# The status of `policy` and `cache` as they are now.
+pub fn dns_status(policy: @Policy, cache: @Cache) -> DnsStatus
+    DnsStatus {
+        policy: policy,
+        cache: CacheStats { entries: cache.len(), hits: cache.hits(), misses: cache.misses() },
+    }
+
+# What a status path names. A rule is its index; a profile, its index in the
+# policy's profile list.
+enum StatusNode
+    Root
+    Upstreams
+    LeaseGeneration
+    CacheEntries
+    Hits
+    Misses
+    Rules
+    RuleDir(i64)
+    RuleSuffix(i64)
+    RuleServers(i64)
+    Profiles
+    ProfileDir(i64)
+    ProfileRules(i64)
+
+impl DnsStatus
+    # The text of the file `path` names, relative to the mount ("" is the
+    # mount itself, "rules/0/suffix" a rule's suffix). The caller owns the
+    # String. Err(IsDir) for a directory, Err(NotFound) for anything else
+    # the tree does not name.
+    pub fn read(self: @DnsStatus, path: StrView) -> Result<String, StatusError>
+        let node: StatusNode = self.node(path)?
+        var out: String = string_new()
+        match node
+            Upstreams =>
+                let servers: Vec<SocketAddr> = self.policy.default_servers()
+                put_servers(@&out, span_from_vec<SocketAddr>(@servers))
+            LeaseGeneration => format_into(@&out, "{self.policy.lease_generation()}\n")
+            CacheEntries => format_into(@&out, "{self.cache.entries}\n")
+            Hits => format_into(@&out, "{self.cache.hits}\n")
+            Misses => format_into(@&out, "{self.cache.misses}\n")
+            RuleSuffix(n) =>
+                let rules: Span<Rule> = self.policy.rules()
+                format_into(@&out, "{rules[n].suffix()}\n")
+            RuleServers(n) =>
+                let rules: Span<Rule> = self.policy.rules()
+                let servers: Span<SocketAddr> = rules[n].servers()
+                put_servers(@&out, servers)
+            ProfileRules(n) =>
+                let profiles: Span<ClientProfile> = self.policy.profiles()
+                let suffixes: Span<String> = profiles[n].suffixes()
+                for i in 0..suffixes.len
+                    format_into(@&out, "{suffixes[i].as_view()}\n")
+            Root => return Err(StatusError.IsDir)
+            Rules => return Err(StatusError.IsDir)
+            RuleDir(_) => return Err(StatusError.IsDir)
+            Profiles => return Err(StatusError.IsDir)
+            ProfileDir(_) => return Err(StatusError.IsDir)
+        Ok(out)
+
+    # The children of the directory `path` names, one per line, a child
+    # directory's name ending in '/'. The caller owns the String.
+    # Err(NotDir) for a file, Err(NotFound) for what the tree does not name.
+    pub fn list(self: @DnsStatus, path: StrView) -> Result<String, StatusError>
+        let node: StatusNode = self.node(path)?
+        var out: String = string_new()
+        match node
+            Root => out.push_str(ROOT_LISTING)
+            Rules =>
+                for i in 0..self.policy.rules().len
+                    format_into(@&out, "{i}/\n")
+            RuleDir(_) => out.push_str("suffix\nservers\n")
+            Profiles =>
+                let profiles: Span<ClientProfile> = self.policy.profiles()
+                for i in 0..profiles.len
+                    format_into(@&out, "{profiles[i].name()}/\n")
+            ProfileDir(_) => out.push_str("rules\n")
+            Upstreams => return Err(StatusError.NotDir)
+            LeaseGeneration => return Err(StatusError.NotDir)
+            CacheEntries => return Err(StatusError.NotDir)
+            Hits => return Err(StatusError.NotDir)
+            Misses => return Err(StatusError.NotDir)
+            RuleSuffix(_) => return Err(StatusError.NotDir)
+            RuleServers(_) => return Err(StatusError.NotDir)
+            ProfileRules(_) => return Err(StatusError.NotDir)
+        Ok(out)
+
+    # What `path` names, with every index checked against the policy.
+    fn node(self: @DnsStatus, path: StrView) -> Result<StatusNode, StatusError>
+        match path
+            "" => return Ok(StatusNode.Root)
+            "upstreams" => return Ok(StatusNode.Upstreams)
+            "lease_generation" => return Ok(StatusNode.LeaseGeneration)
+            "cache_entries" => return Ok(StatusNode.CacheEntries)
+            "hits" => return Ok(StatusNode.Hits)
+            "misses" => return Ok(StatusNode.Misses)
+            "rules" => return Ok(StatusNode.Rules)
+            "profiles" => return Ok(StatusNode.Profiles)
+            _ => pass
+        match path.split_once('/')
+            Some(p) =>
+                match p.before
+                    "rules" => self.rule_node(p.after)
+                    "profiles" => self.profile_node(p.after)
+                    _ => Err(StatusError.NotFound)
+            None => Err(StatusError.NotFound)
+
+    # "<n>", "<n>/suffix" or "<n>/servers" under rules/.
+    fn rule_node(self: @DnsStatus, rest: StrView) -> Result<StatusNode, StatusError>
+        let split: PathHead = path_head(rest)
+        let n: i64 = match rule_index(split.head, self.policy.rules().len)
+            Some(i) => i
+            None => return Err(StatusError.NotFound)
+        match split.tail
+            Some(field) =>
+                match field
+                    "suffix" => Ok(StatusNode.RuleSuffix(n))
+                    "servers" => Ok(StatusNode.RuleServers(n))
+                    _ => Err(StatusError.NotFound)
+            None => Ok(StatusNode.RuleDir(n))
+
+    # "<name>" or "<name>/rules" under profiles/.
+    fn profile_node(self: @DnsStatus, rest: StrView) -> Result<StatusNode, StatusError>
+        let split: PathHead = path_head(rest)
+        let n: i64 = match profile_index(self.policy.profiles(), split.head)
+            Some(i) => i
+            None => return Err(StatusError.NotFound)
+        match split.tail
+            Some(field) =>
+                match field
+                    "rules" => Ok(StatusNode.ProfileRules(n))
+                    _ => Err(StatusError.NotFound)
+            None => Ok(StatusNode.ProfileDir(n))
+
+# A path's first component and, when there is a '/', the rest.
+struct PathHead
+    head: StrView
+    tail: Option<StrView>
+
+fn path_head(path: StrView) -> PathHead
+    match path.split_once('/')
+        Some(p) => PathHead { head: p.before, tail: Some(p.after) }
+        None => PathHead { head: path, tail: None }
+
+# A rule index as the listing spells it: plain decimal, no sign, no leading
+# zero, below `count`.
+fn rule_index(text: StrView, count: i64) -> Option<i64>
+    if text.len == 0 or (text.len > 1 and text.get(0) == '0')
+        return None
+    for b in text
+        if b < '0' or b > '9'
+            return None
+    match text.parse_i64()
+        Some(n) => if n < count then Some(n) else None
+        None => None
+
+# The index of the profile named exactly `name`.
+fn profile_index(profiles: Span<ClientProfile>, name: StrView) -> Option<i64>
+    for i in 0..profiles.len
+        if profiles[i].name().eq(name)
+            return Some(i)
+    None
+
+# One server per line, in order.
+fn put_servers(out: @&String, servers: Span<SocketAddr>)
+    for i in 0..servers.len
+        servers[i].write_into(out)
+        out.push('\n')

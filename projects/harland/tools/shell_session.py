@@ -640,7 +640,9 @@ def net_session(con: "Console", host: HostUdp, timeout: float) -> int:
     con.type_line("ls -1 /sys/net")
     out = con.expect(PROMPT, timeout)
     entries = _entries(_listing(_lines(out[: -len(PROMPT)]))) if out is not None else set()
-    fails += _ok(entries == {"eth0", "arp", "sockets", "tcp"},
+    # resolvd's /sys/net/dns is a mount nested in netd's (AGAST #5134): it is
+    # listed once resolvd is up, and the resolvd boot checks it.
+    fails += _ok(entries - {"dns"} == {"eth0", "arp", "sockets", "tcp"},
                  "`ls -1 /sys/net` lists eth0, arp, sockets and tcp", out)
     con.type_line("ls -1 /sys/net/eth0")
     out = con.expect(PROMPT, timeout)

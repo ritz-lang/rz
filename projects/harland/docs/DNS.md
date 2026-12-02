@@ -303,10 +303,24 @@ NAME` prints the addresses, one per line.
 
 ## Status: `/sys/net/dns`
 
-`resolvd` serves a read-only status file through the `/sys` mechanism
-(#5097): the policy in force, the default and split servers with their source
-(DHCP lease or config), cache size and hit/miss counts, the last error, and
-whether the lease has a server at all. No query or answer content is exposed.
+`resolvd` serves read-only status files through the `/sys` mechanism
+(#5097), a mount nested inside netd's `/sys/net` ([`VFS.md`](VFS.md)). One
+value per file, sysfs style; a list is one item per line. No query or answer
+content is exposed.
+
+| File | Value |
+|---|---|
+| `upstreams` | the default servers (DHCP lease or config), one `addr:port` per line, in order; empty with none |
+| `lease_generation` | how many times the default servers were replaced |
+| `cache_entries` | answers the cache holds |
+| `hits`, `misses` | cache lookups a fresh entry answered, and the rest |
+| `rules/<n>/suffix` | split rule `n` (from 0, in config order): its canonical suffix |
+| `rules/<n>/servers` | its servers, one per line |
+| `profiles/<name>/rules` | the suffixes client profile `<name>` may ask for, one per line |
+
+The formatting is `projects/dns/lib/status.ritz` (host-tested); the request
+page is answered by `projects/indium/user/dns_sys.ritz`. While `resolvd` is
+not running a read is an `Errno`, never a hang, as for any `/sys` service.
 
 ## Non-goals and gaps
 

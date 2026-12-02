@@ -1,0 +1,202 @@
+# test/test_status.ritz - the /sys/net/dns files a resolver's status serves
+#
+# Each file's text is stated from DNS.md's layout, not from the formatter:
+# one value per file, one list item per line, every file ending in a newline.
+# The counters are driven through a real resolver over the fake transport, so
+# a hit and a miss are the cache's own.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { SocketAddr }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import lib.policy { Policy, client_profile, policy_new }
+import lib.status { CacheStats, DnsStatus, StatusError, dns_status }
+import lib.types { RecordType }
+
+import test.support.fake_dns { Step, addr, fake_transport, ip4 }
+import test.support.resolver_fixtures { make_resolver, one_server, unrestricted_over }
+
+# Two servers, in preference order.
+fn two_servers(first: StrView, second: StrView) -> Vec<SocketAddr>
+    var out: Vec<SocketAddr> = vec_new<SocketAddr>()
+    out.push(addr(first))
+    out.push(addr(second))
+    out
+
+# A policy with lease servers, two split rules and a restricted profile.
+fn split_policy() -> Policy
+    var policy = policy_new()
+    policy.set_lease_servers(two_servers("10.0.2.3:53", "10.0.2.4:53"))
+    policy.add_rule("Corp.Example.COM.", two_servers("10.0.0.53:53", "10.0.0.54:53"))
+    policy.add_rule("lab.test", one_server("192.0.2.53:53"))
+    var corp = client_profile(2, "corp")
+    corp.allow("corp.example.com")
+    corp.allow("lab.test")
+    policy.add_profile(corp)
+    var open = client_profile(1, "unrestricted")
+    open.allow(".")
+    policy.add_profile(open)
+    policy
+
+fn status_of(policy: @Policy) -> DnsStatus
+    DnsStatus { policy: policy, cache: CacheStats { entries: 3, hits: 5, misses: 2 } }
+
+# The text of the file `path` names. Fails the calling test otherwise.
+[[test_helper]]
+fn read_ok(status: @DnsStatus, path: StrView) -> String
+    match status.read(path)
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the file reads"
+            String.new()
+
+# The listing of the directory `path` names. Fails the calling test otherwise.
+[[test_helper]]
+fn list_ok(status: @DnsStatus, path: StrView) -> String
+    match status.list(path)
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the directory lists"
+            String.new()
+
+fn read_is(status: @DnsStatus, path: StrView, want: StatusError) -> bool
+    match status.read(path)
+        Ok(_) => false
+        Err(e) => same_error(e, want)
+
+fn list_is(status: @DnsStatus, path: StrView, want: StatusError) -> bool
+    match status.list(path)
+        Ok(_) => false
+        Err(e) => same_error(e, want)
+
+fn same_error(got: StatusError, want: StatusError) -> bool
+    match got
+        NotFound =>
+            match want
+                NotFound => true
+                _ => false
+        IsDir =>
+            match want
+                IsDir => true
+                _ => false
+        NotDir =>
+            match want
+                NotDir => true
+                _ => false
+
+[[test]]
+fn test_status_root_lists_every_file_and_directory() -> i32
+    let policy = split_policy()
+    let status = status_of(@policy)
+    let root = list_ok(@status, "")
+    let want: StrView = "upstreams\nlease_generation\ncache_entries\nhits\nmisses\nrules/\nprofiles/\n"
+    assert root.eq(want), "the root listing"
+    0
+
+[[test]]
+fn test_status_counters_are_one_decimal_line_each() -> i32
+    let policy = split_policy()
+    let status = status_of(@policy)
+    assert read_ok(@status, "cache_entries").eq("3\n"), "cache_entries"
+    assert read_ok(@status, "hits").eq("5\n"), "hits"
+    assert read_ok(@status, "misses").eq("2\n"), "misses"
+    assert read_ok(@status, "lease_generation").eq("1\n"), "one lease installed"
+    0
+
+[[test]]
+fn test_status_upstreams_lists_the_default_servers_in_order() -> i32
+    let policy = split_policy()
+    let status = status_of(@policy)
+    assert read_ok(@status, "upstreams").eq("10.0.2.3:53\n10.0.2.4:53\n"), "both lease servers"
+    let empty = policy_new()
+    let none = status_of(@empty)
+    assert read_ok(@none, "upstreams").eq(""), "no lease is an empty file"
+    assert read_ok(@none, "lease_generation").eq("0\n"), "no lease yet"
+    0
+
+[[test]]
+fn test_status_rules_are_numbered_from_zero() -> i32
+    let policy = split_policy()
+    let status = status_of(@policy)
+    assert list_ok(@status, "rules").eq("0/\n1/\n"), "two rules"
+    assert list_ok(@status, "rules/1").eq("suffix\nservers\n"), "a rule's files"
+    assert read_ok(@status, "rules/0/suffix").eq("corp.example.com\n"), "the canonical suffix"
+    assert read_ok(@status, "rules/0/servers").eq("10.0.0.53:53\n10.0.0.54:53\n"), "its servers"
+    assert read_ok(@status, "rules/1/suffix").eq("lab.test\n"), "the second rule"
+    assert read_ok(@status, "rules/1/servers").eq("192.0.2.53:53\n"), "its server"
+    0
+
+[[test]]
+fn test_status_rule_index_must_be_a_live_plain_decimal() -> i32
+    let policy = split_policy()
+    let status = status_of(@policy)
+    assert read_is(@status, "rules/2/suffix", StatusError.NotFound), "past the last rule"
+    assert read_is(@status, "rules/01/suffix", StatusError.NotFound), "a leading zero"
+    assert read_is(@status, "rules/-1/suffix", StatusError.NotFound), "a sign"
+    assert read_is(@status, "rules/+1/suffix", StatusError.NotFound), "a plus sign"
+    assert read_is(@status, "rules//suffix", StatusError.NotFound), "an empty index"
+    assert read_is(@status, "rules/0/", StatusError.NotFound), "a trailing slash"
+    assert read_is(@status, "rules/0/ttl", StatusError.NotFound), "no such field"
+    assert read_is(@status, "rules/99999999999999999999/suffix", StatusError.NotFound), "beyond i64"
+    0
+
+[[test]]
+fn test_status_profiles_list_their_names_and_rules() -> i32
+    let policy = split_policy()
+    let status = status_of(@policy)
+    assert list_ok(@status, "profiles").eq("corp/\nunrestricted/\n"), "both profiles"
+    assert list_ok(@status, "profiles/corp").eq("rules\n"), "a profile's files"
+    let corp = read_ok(@status, "profiles/corp/rules")
+    assert corp.eq("corp.example.com\nlab.test\n"), "corp's suffixes"
+    assert read_ok(@status, "profiles/unrestricted/rules").eq(".\n"), "every name"
+    assert read_is(@status, "profiles/guest/rules", StatusError.NotFound), "no such profile"
+    assert read_is(@status, "profiles/corp/servers", StatusError.NotFound), "no such field"
+    0
+
+[[test]]
+fn test_status_reading_a_directory_is_isdir() -> i32
+    let policy = split_policy()
+    let status = status_of(@policy)
+    assert read_is(@status, "", StatusError.IsDir), "the root"
+    assert read_is(@status, "rules", StatusError.IsDir), "rules"
+    assert read_is(@status, "rules/0", StatusError.IsDir), "one rule"
+    assert read_is(@status, "profiles", StatusError.IsDir), "profiles"
+    assert read_is(@status, "profiles/corp", StatusError.IsDir), "one profile"
+    0
+
+[[test]]
+fn test_status_listing_a_file_is_notdir() -> i32
+    let policy = split_policy()
+    let status = status_of(@policy)
+    assert list_is(@status, "hits", StatusError.NotDir), "a counter"
+    assert list_is(@status, "rules/0/servers", StatusError.NotDir), "a rule file"
+    assert list_is(@status, "profiles/corp/rules", StatusError.NotDir), "a profile file"
+    0
+
+[[test]]
+fn test_status_unknown_paths_are_notfound() -> i32
+    let policy = split_policy()
+    let status = status_of(@policy)
+    assert read_is(@status, "answers", StatusError.NotFound), "no query content"
+    assert read_is(@status, "/hits", StatusError.NotFound), "a leading slash"
+    assert read_is(@status, "hits/", StatusError.NotFound), "a trailing slash"
+    assert list_is(@status, "nope", StatusError.NotFound), "listing nothing"
+    assert list_is(@status, "rules/5", StatusError.NotFound), "listing a dead rule"
+    0
+
+[[test]]
+fn test_status_counts_the_resolvers_cache_hits_and_misses() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.A(ip4(93, 184, 216, 34), 300))
+    var resolver = make_resolver(transport)
+    resolver.set_policy(unrestricted_over(one_server("10.0.2.3:53")))
+    let first = resolver.resolve("example.test", RecordType.A, "unrestricted")
+    let second = resolver.resolve("example.test", RecordType.A, "unrestricted")
+    assert first.is_ok() and second.is_ok(), "both lookups answer"
+    let status = dns_status(resolver.policy(), resolver.cache())
+    assert read_ok(@status, "cache_entries").eq("1\n"), "one entry cached"
+    assert read_ok(@status, "misses").eq("1\n"), "the first lookup missed"
+    assert read_ok(@status, "hits").eq("1\n"), "the second was a hit"
+    assert read_ok(@status, "upstreams").eq("10.0.2.3:53\n"), "the lease server"
+    0

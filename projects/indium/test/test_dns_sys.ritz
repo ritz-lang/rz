@@ -1,0 +1,168 @@
+# Host tests for resolvd's /sys/net/dns request pages
+#
+# dns_sys_answer is checked against sys_abi's contract (status, kind, sizes
+# and the reply bytes) for each operation, and dns_sys_serve on a page laid
+# out as the kernel lays one out (sys_abi.sys's offsets), so the bytes the
+# kernel copies back are the ones checked.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
+import ritzlib.strview { StrView }
+import sys_abi.sys {
+    SysHeader, SYS_MAGIC, SYS_STATE_REQUEST, SYS_STATE_DONE, SYS_OP_OPEN,
+    SYS_OP_LIST, SYS_KIND_FILE, SYS_KIND_DIR, SYS_E_NOENT, SYS_E_ISDIR,
+    SYS_E_NOTDIR, SYS_E_INVAL, SYS_E_NOMEM, sys_header_at, sys_path_ptr,
+    sys_reply_ptr,
+}
+import sys_abi.serve { SysAnswer, SysOp, sys_reply_region }
+import dns.policy { Policy, client_profile, policy_new }
+import dns.status { CacheStats, DnsStatus }
+import dns_sys { dns_sys_answer, dns_sys_serve }
+
+const ROOT_LISTING: StrView = "upstreams\nlease_generation\ncache_entries\nhits\nmisses\nrules/\nprofiles/\n"
+
+# One request page, u64-aligned as a mapped page is.
+var g_page: [512]u64
+
+fn page() -> u64
+    @g_page as u64
+
+# 10.0.2.<host>:53.
+fn server(host: u8) -> SocketAddr
+    SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets([10, 0, 2, host])), 53)
+
+# A policy with one lease server and one rule.
+fn small_policy() -> Policy
+    var policy = policy_new()
+    var lease: Vec<SocketAddr> = vec_new<SocketAddr>()
+    lease.push(server(3))
+    policy.set_lease_servers(lease)
+    var corp: Vec<SocketAddr> = vec_new<SocketAddr>()
+    corp.push(server(53))
+    policy.add_rule("corp.test", corp)
+    var open = client_profile(1, "unrestricted")
+    open.allow(".")
+    policy.add_profile(open)
+    policy
+
+fn status_of(policy: @Policy) -> DnsStatus
+    DnsStatus { policy: policy, cache: CacheStats { entries: 1, hits: 1, misses: 1 } }
+
+# The answer to `op` on `path`, written into the page's reply region.
+fn ask(op: SysOp, path: StrView, status: @DnsStatus) -> SysAnswer
+    dns_sys_answer(op, path, status, sys_reply_region(page()))
+
+# The reply region's first `n` bytes.
+fn reply_text(n: i64) -> StrView
+    StrView { ptr: sys_reply_ptr(page()), len: n }
+
+# Whether `a` is an open of exactly `text`.
+fn is_file(a: SysAnswer, text: StrView) -> bool
+    a.status == 0 and a.kind == SYS_KIND_FILE and a.reply_len == text.len and
+        a.file_size == text.len as u64 and reply_text(a.reply_len).eq(text)
+
+fn status_for(op: SysOp, path: StrView, status: @DnsStatus) -> i32
+    ask(op, path, status).status
+
+[[test]]
+fn test_dns_sys_open_reads_a_file_under_the_mount() -> i32
+    let policy = small_policy()
+    let status = status_of(@policy)
+    assert is_file(ask(SysOp.Open, "/sys/net/dns/hits", @status), "1\n"), "hits"
+    assert is_file(ask(SysOp.Open, "/sys/net/dns/upstreams", @status), "10.0.2.3:53\n"), "upstreams"
+    assert is_file(ask(SysOp.Open, "/sys/net/dns/rules/0/suffix", @status), "corp.test\n"), "a suffix"
+    0
+
+[[test]]
+fn test_dns_sys_open_maps_each_failure_to_its_errno() -> i32
+    let policy = small_policy()
+    let s = status_of(@policy)
+    assert status_for(SysOp.Open, "/sys/net/dns/rules", @s) == SYS_E_ISDIR, "a directory"
+    assert status_for(SysOp.Open, "/sys/net/dns", @s) == SYS_E_ISDIR, "the mount"
+    assert status_for(SysOp.Open, "/sys/net/dns/nope", @s) == SYS_E_NOENT, "nothing"
+    assert status_for(SysOp.Open, "/sys/net/dnsx/hits", @s) == SYS_E_NOENT, "a longer sibling"
+    assert status_for(SysOp.Open, "/sys/net/dnsxhits", @s) == SYS_E_NOENT, "no slash"
+    assert status_for(SysOp.Open, "/sys/net/hits", @s) == SYS_E_NOENT, "outside the mount"
+    assert status_for(SysOp.Open, "", @s) == SYS_E_NOENT, "an empty path"
+    0
+
+[[test]]
+fn test_dns_sys_stat_gives_kind_and_size_without_text() -> i32
+    let policy = small_policy()
+    let s = status_of(@policy)
+    let file = ask(SysOp.Stat, "/sys/net/dns/upstreams", @s)
+    assert file.status == 0 and file.kind == SYS_KIND_FILE, "a file"
+    assert file.file_size == 12 and file.reply_len == 0, "its size, no text"
+    let dir = ask(SysOp.Stat, "/sys/net/dns/rules/0", @s)
+    assert dir.status == 0 and dir.kind == SYS_KIND_DIR, "a directory"
+    let root = ask(SysOp.Stat, "/sys/net/dns/", @s)
+    assert root.status == 0 and root.kind == SYS_KIND_DIR, "the mount, trailing slash"
+    assert status_for(SysOp.Stat, "/sys/net/dns/rules/1", @s) == SYS_E_NOENT, "a dead rule"
+    0
+
+[[test]]
+fn test_dns_sys_list_names_children_and_refuses_a_file() -> i32
+    let policy = small_policy()
+    let s = status_of(@policy)
+    let root = ask(SysOp.List, "/sys/net/dns", @s)
+    assert root.status == 0 and reply_text(root.reply_len).eq(ROOT_LISTING), "the mount"
+    let rules = ask(SysOp.List, "/sys/net/dns/rules", @s)
+    assert rules.status == 0 and reply_text(rules.reply_len).eq("0/\n"), "one rule"
+    assert status_for(SysOp.List, "/sys/net/dns/hits", @s) == SYS_E_NOTDIR, "a file"
+    0
+
+[[test]]
+fn test_dns_sys_text_past_the_reply_region_is_nomem() -> i32
+    var policy = policy_new()
+    var lease: Vec<SocketAddr> = vec_new<SocketAddr>()
+    for i in 0..320
+        lease.push(server((i % 250) as u8))
+    policy.set_lease_servers(lease)
+    let s = status_of(@policy)
+    assert status_for(SysOp.Open, "/sys/net/dns/upstreams", @s) == SYS_E_NOMEM, "320 servers"
+    assert status_for(SysOp.Stat, "/sys/net/dns/upstreams", @s) == SYS_E_NOMEM, "a stat agrees"
+    0
+
+# Lay a request for `path` out in the page as the kernel does.
+fn post_request(op: u32, path: StrView)
+    for i in 0..512
+        g_page[i] = 0
+    let hdr: *SysHeader = sys_header_at(page())
+    hdr.magic = SYS_MAGIC
+    hdr.op = op
+    hdr.path_len = path.len as u32
+    let dst: *u8 = sys_path_ptr(page())
+    for i in 0..path.len
+        *(dst + i) = path.get(i)
+    hdr.state = SYS_STATE_REQUEST
+
+[[test]]
+fn test_dns_sys_serve_fills_the_page_and_marks_it_done() -> i32
+    let policy = small_policy()
+    let s = status_of(@policy)
+    post_request(SYS_OP_OPEN, "/sys/net/dns/rules/0/servers")
+    dns_sys_serve(page(), @s)
+    let hdr: *SysHeader = sys_header_at(page())
+    assert hdr.state == SYS_STATE_DONE, "the page is done"
+    assert hdr.status == 0 and hdr.kind == SYS_KIND_FILE, "a file"
+    assert hdr.reply_len == 13 and hdr.file_size == 13, "its size"
+    assert reply_text(13).eq("10.0.2.53:53\n"), "the reply bytes"
+    post_request(SYS_OP_LIST, "/sys/net/dns/hits")
+    dns_sys_serve(page(), @s)
+    assert hdr.state == SYS_STATE_DONE and hdr.status == SYS_E_NOTDIR, "an error is a done reply"
+    assert hdr.reply_len == 0, "with no bytes"
+    post_request(9, "/sys/net/dns/hits")
+    dns_sys_serve(page(), @s)
+    assert hdr.state == SYS_STATE_DONE and hdr.status == SYS_E_INVAL, "an unknown op is Inval"
+    0
+
+[[test]]
+fn test_dns_sys_serve_leaves_a_page_that_is_not_a_request() -> i32
+    let policy = small_policy()
+    let s = status_of(@policy)
+    post_request(SYS_OP_OPEN, "/sys/net/dns/hits")
+    let hdr: *SysHeader = sys_header_at(page())
+    hdr.magic = 0
+    dns_sys_serve(page(), @s)
+    assert hdr.state == SYS_STATE_REQUEST, "a bad magic is not answered"
+    0

@@ -26,8 +26,10 @@ A service calls `sysfs_register(prefix_ptr, prefix_len)` (syscall 233,
 * requires the prefix to be under `/sys`, not `/sys` itself, at most 64
   bytes, and not to end in `/`;
 * refuses a prefix that overlaps the kernel's own names (`/sys/klog`,
-  `/sys/proc`, `/sys/cpu`, `/sys/mem`, `/sys/pci`, `/sys/irq`) or another
-  service's (`Errno.Exist`): one owner per prefix, and no nested owners;
+  `/sys/proc`, `/sys/cpu`, `/sys/mem`, `/sys/pci`, `/sys/irq`) or is
+  already registered (`Errno.Exist`): one owner per prefix. Mounts nest:
+  resolvd's `/sys/net/dns` sits inside netd's `/sys/net`, and either may
+  register first;
 * records `{prefix, owner pid}` and inserts a `CAP_TYPE_SERVICE` handle into
   the caller's capability table. That handle, held by the service, is the
   authority the kernel checks before every forward: when it is gone (the
@@ -39,9 +41,11 @@ The registration is dropped when its owner exits (`sysfs_service_exited`, in
 ### A forwarded read
 
 `open`, `stat`, `getdents64` and `readdir` under a mount become a request to
-the owning process. There is no new file syscall: `fs/sysdata.ritz` asks
-`fs/sysservice.ritz` when a path is not in the kernel table and a mount owns
-it.
+the owning process: the one with the longest registered prefix the path is
+at or below (`fs/sys.ritz`'s `mount_serving`), so `/sys/net/dns/hits` goes
+to resolvd and `/sys/net/arp` to netd. There is no new file syscall:
+`fs/sysdata.ritz` asks `fs/sysservice.ritz` when a path is not in the
+kernel table and a mount owns it.
 
 The exchange is one page, `sys_abi.sys`:
 
@@ -68,7 +72,9 @@ Every failure is an `Errno`, never a hang:
 
 The reply is at most 3808 bytes. A directory listing is newline-separated
 child names, a directory's ending in `/`, so the reader learns the kind
-without a second request.
+without a second request. The kernel appends `name/` for each mount nested
+directly below the listed directory that the service's reply does not
+already name, so `ls /sys/net` shows `dns/` beside netd's own names.
 
 ### The limits of v1
 

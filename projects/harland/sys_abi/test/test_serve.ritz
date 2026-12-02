@@ -1,0 +1,151 @@
+# The service half of the /sys request page (src/serve.ritz)
+#
+# Each test lays a request out at sys.ritz's offsets, as the kernel does,
+# and checks what sys_request reads and what sys_reply leaves in the header
+# the kernel copies from.
+
+import ritzlib.strview { StrView }
+import sys_abi.sys {
+    SysHeader, SYS_MAGIC, SYS_STATE_EMPTY, SYS_STATE_REQUEST, SYS_STATE_DONE,
+    SYS_OP_OPEN, SYS_OP_STAT, SYS_OP_LIST, SYS_KIND_FILE, SYS_KIND_DIR,
+    SYS_E_NOTDIR, SYS_E_NOMEM, SYS_PATH_MAX, SYS_REPLY_MAX, sys_header_at,
+    sys_path_ptr, sys_reply_ptr,
+}
+import sys_abi.serve { SysAnswer, SysOp, SysPage, sys_reply, sys_reply_region, sys_request }
+
+# One request page, u64-aligned as a mapped page is.
+var g_page: [512]u64
+
+fn page() -> u64
+    @g_page as u64
+
+fn header() -> *SysHeader
+    sys_header_at(page())
+
+# A zeroed page holding a finished request for `op` on `path`.
+fn post(op: u32, path: StrView)
+    for i in 0..512
+        g_page[i] = 0
+    let hdr: *SysHeader = header()
+    hdr.magic = SYS_MAGIC
+    hdr.op = op
+    hdr.path_len = path.len as u32
+    let dst: *u8 = sys_path_ptr(page())
+    for i in 0..path.len
+        *(dst + i) = path.get(i)
+    hdr.state = SYS_STATE_REQUEST
+
+# Whether the page reads as a request for `op` on `path`.
+fn reads_as(op: SysOp, path: StrView) -> bool
+    match sys_request(page())
+        Request(r) => r.path.eq(path) and same_op(r.op, op)
+        Malformed => false
+        Idle => false
+
+fn same_op(a: SysOp, b: SysOp) -> bool
+    match a
+        Open =>
+            match b
+                Open => true
+                _ => false
+        Stat =>
+            match b
+                Stat => true
+                _ => false
+        List =>
+            match b
+                List => true
+                _ => false
+
+fn is_malformed() -> bool
+    match sys_request(page())
+        Malformed => true
+        _ => false
+
+fn is_idle() -> bool
+    match sys_request(page())
+        Idle => true
+        _ => false
+
+[[test]]
+fn test_sys_request_reads_each_op_and_the_path() -> i32
+    post(SYS_OP_OPEN, "/sys/net/dns/hits")
+    assert reads_as(SysOp.Open, "/sys/net/dns/hits"), "open"
+    post(SYS_OP_STAT, "/sys/net")
+    assert reads_as(SysOp.Stat, "/sys/net"), "stat"
+    post(SYS_OP_LIST, "/sys/net/dns/rules")
+    assert reads_as(SysOp.List, "/sys/net/dns/rules"), "list"
+    0
+
+[[test]]
+fn test_sys_request_refuses_an_unknown_op_and_an_oversized_path() -> i32
+    post(9, "/sys/net")
+    assert is_malformed(), "op 9"
+    post(SYS_OP_OPEN, "/sys/net")
+    header().path_len = (SYS_PATH_MAX + 1) as u32
+    assert is_malformed(), "a path past the path region"
+    post(SYS_OP_OPEN, "/sys/net")
+    header().path_len = SYS_PATH_MAX as u32
+    assert not is_malformed(), "a path filling the region is a request"
+    0
+
+[[test]]
+fn test_sys_request_leaves_a_page_that_is_not_a_request() -> i32
+    post(SYS_OP_OPEN, "/sys/net")
+    header().magic = 0
+    assert is_idle(), "another magic"
+    post(SYS_OP_OPEN, "/sys/net")
+    header().state = SYS_STATE_EMPTY
+    assert is_idle(), "an unfinished request"
+    post(SYS_OP_OPEN, "/sys/net")
+    header().state = SYS_STATE_DONE
+    assert is_idle(), "an answered request"
+    0
+
+[[test]]
+fn test_sys_reply_writes_the_header_and_marks_the_page_done() -> i32
+    post(SYS_OP_OPEN, "/sys/net/dns/hits")
+    let out = sys_reply_region(page())
+    assert out.len() == SYS_REPLY_MAX as i64, "the whole reply region"
+    *out.get_ptr(0) = '7'
+    *out.get_ptr(1) = '\n'
+    sys_reply(page(), SysAnswer.file(2))
+    let hdr: *SysHeader = header()
+    assert hdr.state == SYS_STATE_DONE, "done"
+    assert hdr.status == 0 and hdr.kind == SYS_KIND_FILE, "a file"
+    assert hdr.reply_len == 2 and hdr.file_size == 2, "two bytes"
+    assert *sys_reply_ptr(page()) == '7', "in the page's reply region"
+    0
+
+[[test]]
+fn test_sys_reply_carries_each_answer_kind() -> i32
+    post(SYS_OP_STAT, "/sys/net")
+    sys_reply(page(), SysAnswer.dir())
+    assert header().status == 0 and header().kind == SYS_KIND_DIR, "a directory"
+    post(SYS_OP_STAT, "/sys/net/arp")
+    sys_reply(page(), SysAnswer.file_stat(40))
+    assert header().kind == SYS_KIND_FILE and header().file_size == 40, "a stat's size"
+    assert header().reply_len == 0, "a stat has no reply bytes"
+    post(SYS_OP_LIST, "/sys/net")
+    sys_reply(page(), SysAnswer.listing(5))
+    assert header().status == 0 and header().reply_len == 5, "a listing"
+    post(SYS_OP_LIST, "/sys/net/arp")
+    sys_reply(page(), SysAnswer.failed(SYS_E_NOTDIR))
+    assert header().state == SYS_STATE_DONE and header().status == SYS_E_NOTDIR, "an error"
+    0
+
+[[test]]
+fn test_sys_reply_refuses_a_length_outside_the_region() -> i32
+    post(SYS_OP_OPEN, "/sys/net/arp")
+    sys_reply(page(), SysAnswer.file(-1))
+    assert header().status == SYS_E_NOMEM and header().reply_len == 0, "a formatter's overflow"
+    post(SYS_OP_OPEN, "/sys/net/arp")
+    sys_reply(page(), SysAnswer.file(SYS_REPLY_MAX as i64 + 1))
+    assert header().status == SYS_E_NOMEM, "one past the region"
+    post(SYS_OP_STAT, "/sys/net/arp")
+    sys_reply(page(), SysAnswer.file_stat(SYS_REPLY_MAX as i64 + 1))
+    assert header().status == SYS_E_NOMEM, "a stat agrees with the open"
+    post(SYS_OP_OPEN, "/sys/net/arp")
+    sys_reply(page(), SysAnswer.file(SYS_REPLY_MAX as i64))
+    assert header().status == 0, "the whole region fits"
+    0

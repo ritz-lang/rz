@@ -29,6 +29,7 @@
 
 import serial { StrView }
 import ritzlib.span { Span, span_from_strview }
+import ritzlib.option { Option }
 import syscall.errno { Errno }
 import mm.shm { shm_create, shm_destroy, shm_page, shm_map }
 import mm.vmm { phys_to_virt }
@@ -41,7 +42,7 @@ import arch.x86_64.tsc { deadline_after_us, deadline_passed }
 import io { cpu_pause }
 import driver_abi.wait { EVENT_SYS }
 import sys_abi.sys { SysHeader, SYS_MAGIC, SYS_STATE_REQUEST, SYS_STATE_DONE, SYS_OP_OPEN, SYS_OP_STAT, SYS_OP_LIST, SYS_KIND_DIR, SYS_PATH_MAX, SYS_REPLY_MAX, sys_header_at, sys_path_ptr, sys_reply_ptr }
-import fs.sys { mount_child_name }
+import fs.sys { mount_child_name, mount_serving, mount_taken, listing_names, path_under }
 
 # The scheduler and the current process are the process layer's (see the
 # header): fs/syscall.ritz, which this module is compiled below, is imported
@@ -88,34 +89,37 @@ pub struct MountStat
 # Registration
 # ============================================================================
 
-# `path` is `root` exactly or below it: "/sys/proc" and "/sys/proc/1", not
-# "/sys/procX".
-fn under(path: StrView, root: StrView) -> bool
-    if not path.starts_with(root)
-        return false
-    path.len == root.len or path.get(root.len) == '/'
-
 # Whether `prefix` names the kernel's own tree, which no service may claim.
 fn reserved(prefix: StrView) -> bool
-    if under(prefix, "/sys") and prefix.len == 4
+    if path_under(prefix, "/sys") and prefix.len == 4
         return true
-    under(prefix, "/sys/klog") or under(prefix, "/sys/proc") or under(prefix, "/sys/cpu") or under(prefix, "/sys/mem") or under(prefix, "/sys/pci") or under(prefix, "/sys/irq")
+    path_under(prefix, "/sys/klog") or path_under(prefix, "/sys/proc") or
+        path_under(prefix, "/sys/cpu") or path_under(prefix, "/sys/mem") or
+        path_under(prefix, "/sys/pci") or path_under(prefix, "/sys/irq")
 
 # The StrView a mount's stored prefix spells.
 fn mount_prefix(i: i32) -> StrView
     StrView { ptr: @mounts[i].prefix[0], len: mounts[i].prefix_len }
 
-# The mount that owns `path`, or -1.
-fn mount_for(path: StrView) -> i32
+# Every slot's prefix, "" for a free one, in slot order.
+fn mount_prefixes() -> [4]StrView           # MOUNT_MAX
+    var prefixes: [4]StrView
     for i in 0..MOUNT_MAX
-        if mounts[i].in_use and under(path, mount_prefix(i))
-            return i
-    -1
+        prefixes[i] = ""
+        if mounts[i].in_use
+            prefixes[i] = mount_prefix(i)
+    prefixes
+
+# The slot of the mount that serves `path` (the longest prefix it is
+# under), or None.
+fn mount_for(path: StrView) -> Option<i64>
+    let prefixes: [4]StrView = mount_prefixes()
+    mount_serving(path, @prefixes)
 
 # Whether a service owns a prefix that `path` is under: fs/sysdata.ritz sends
 # such a path here instead of to the kernel's table.
 pub fn sysfs_has_mount(path: StrView) -> bool
-    mount_for(path) >= 0
+    mount_for(path).is_some()
 
 # The name of the `index`th registered mount that is a direct child of
 # `dir`, written into `out` (the caller keeps the buffer), or 0 when there
@@ -124,12 +128,7 @@ pub fn sysfs_has_mount(path: StrView) -> bool
 pub fn sysfs_mount_child(dir: StrView, index: i32, out: Span<u8>) -> i64
     if index < 0
         return 0
-    var prefixes: [MOUNT_MAX]StrView
-    for i in 0..MOUNT_MAX
-        prefixes[i] = ""
-    for i in 0..MOUNT_MAX
-        if mounts[i].in_use
-            prefixes[i] = mount_prefix(i)
+    let prefixes: [4]StrView = mount_prefixes()
     match mount_child_name(dir, index, @prefixes)
         Some(name) => copy_name(out, name)
         None => 0
@@ -158,13 +157,14 @@ fn packed(h: CapHandle) -> u64
 #   Inval  the prefix is not under /sys, is "/sys" itself, ends in '/',
 #          or is longer than PREFIX_MAX
 #   Perm   the caller has no capability table
-#   Exist  the prefix, or one containing it, is the kernel's own or another
-#          service's
+#   Exist  the prefix is the kernel's own, or already registered. A prefix
+#          inside another mount, or containing one, is allowed: the
+#          longest prefix serves a path (mount_for)
 #   NoMem  no mount slot, or no room in the caller's table
 pub fn sysfs_register(pid: u32, prefix: StrView) -> Result<u64, Errno>
     if prefix.len <= 0 or prefix.len > PREFIX_MAX
         return Err(Errno.Inval)
-    if not under(prefix, "/sys") or prefix.len == 4
+    if not path_under(prefix, "/sys") or prefix.len == 4
         return Err(Errno.Inval)
     if prefix.get(prefix.len - 1) == '/'
         return Err(Errno.Inval)
@@ -173,9 +173,9 @@ pub fn sysfs_register(pid: u32, prefix: StrView) -> Result<u64, Errno>
     let table: *CapTable = cap_table_get(pid)
     if table == 0 as *CapTable
         return Err(Errno.Perm)
-    for i in 0..MOUNT_MAX
-        if mounts[i].in_use and (under(prefix, mount_prefix(i)) or under(mount_prefix(i), prefix))
-            return Err(Errno.Exist)
+    let prefixes: [4]StrView = mount_prefixes()
+    if mount_taken(prefix, @prefixes)
+        return Err(Errno.Exist)
     var slot: i32 = -1
     for i in 0..MOUNT_MAX
         if not mounts[i].in_use and slot < 0
@@ -237,9 +237,9 @@ fn status_errno(status: i32) -> Errno
 # every failure the page is already released; on success the caller must
 # release(f) after copying the reply.
 fn forward(reader: u64, path: StrView, op: u32) -> Result<Forward, Errno>
-    let idx: i32 = mount_for(path)
-    if idx < 0
-        return Err(Errno.NoEnt)
+    let idx: i64 = match mount_for(path)
+        Some(i) => i
+        None => return Err(Errno.NoEnt)
     let reg: Mount = mounts[idx]
     let service: u32 = reg.owner
     # The registration's capability is the authority: a dead owner (or a
@@ -363,8 +363,9 @@ pub fn sysfs_kind(reader: u64, path: StrView) -> Result<MountKind, Errno>
     Ok(st.kind)
 
 # The names in the directory `path` names, newline-separated, into `out`: the
-# bytes written. NotDir for a file, NoEnt for nothing, Range when `out` is too
-# small.
+# bytes written. A mount nested directly below `path` is listed after the
+# service's own names, as a directory, unless the service names it already.
+# NotDir for a file, NoEnt for nothing, Range when `out` is too small.
 pub fn sysfs_list(reader: u64, path: StrView, out: Span<u8>) -> Result<i64, Errno>
     let f: Forward = forward(reader, path, SYS_OP_LIST)?
     if f.status != 0
@@ -378,5 +379,27 @@ pub fn sysfs_list(reader: u64, path: StrView, out: Span<u8>) -> Result<i64, Errn
     for i in 0..n
         *out.get_ptr(i) = *(src + i)
     release(f)
-    Ok(n)
+    append_nested_mounts(path, out, n)
+
+# `out[0..n]` is a listing of `dir`; add "name/\n" for each mount directly
+# below `dir` it does not name. The bytes now written, or Range.
+fn append_nested_mounts(dir: StrView, out: Span<u8>, n: i64) -> Result<i64, Errno>
+    let prefixes: [4]StrView = mount_prefixes()
+    var at: i64 = n
+    var index: i32 = 0
+    loop
+        let name: StrView = match mount_child_name(dir, index, @prefixes)
+            Some(c) => c
+            None => break
+        index = index + 1
+        if listing_names(out.slice(0, at).as_strview(), name)
+            continue
+        if at + name.len + 2 > out.len()
+            return Err(Errno.Range)
+        out.slice(at, at + name.len).copy_from(span_from_strview(name))
+        at = at + name.len
+        *out.get_ptr(at) = '/'
+        *out.get_ptr(at + 1) = '\n'
+        at = at + 2
+    Ok(at)
 

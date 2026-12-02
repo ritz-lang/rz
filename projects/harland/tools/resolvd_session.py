@@ -6,7 +6,9 @@
 Starts QEMU with COM1 on a unix socket, waits for rzsh's prompt, netd's
 DHCP lease and resolvd's `[resolvd] serving`, then asks resolvd through the
 /test/resolvd_probe client; /etc/resolve.toml points resolvd at the Ritz
-fixture on 10.0.2.2:DNS_PORT:
+fixture on 10.0.2.2:DNS_PORT. First the /sys/net/dns phase
+(dns_sys_phase.py: the status files, and the counters across a miss, a hit
+and an NXDOMAIN), then:
 
   resolvd_probe example.test A      answer 93.184.216.34, twice
   resolvd_probe example.test MX     answer MX 10 mail.example.test
@@ -51,6 +53,7 @@ from shell_session import (  # noqa: E402
     Console, EXIT_MARKERS, NETD_CONFIGURED, PROMPT, _in_order, _lines,
     _listing, _ok,
 )
+from dns_sys_phase import dns_sys_phase  # noqa: E402
 
 
 RESOLVD_SERVING = b"[resolvd] serving"
@@ -76,7 +79,8 @@ def main(argv: list[str]) -> int:
               file=sys.stderr)
         return 2
     log_path, timeout = argv[0], float(argv[1])
-    split = f"10.0.2.2:{int(argv[3])}"
+    dns_port = int(argv[2])
+    split =f"10.0.2.2:{int(argv[3])}"
     qemu = argv[5:]
 
     # Under /tmp, not TMPDIR: a gate's TMPDIR can overrun sun_path.
@@ -116,6 +120,8 @@ def main(argv: list[str]) -> int:
                 print(f"FAIL: resolvd logged no `[resolvd] serving` within {timeout:.0f}s")
                 return 1
             time.sleep(1.0)          # let the service lines and the prompt redraw land
+            if dns_sys_phase(con, timeout, dns_port) != 0:
+                rc = 1
 
             def run(command: str, what: str, check) -> None:
                 nonlocal rc

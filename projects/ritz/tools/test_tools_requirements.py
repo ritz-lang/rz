@@ -106,6 +106,8 @@ LOCAL_MODULES = {
     "builder_src_key",  # tools/builder_src_key.py, the image's content key (AGAST #4903)
     "stage_tree",  # projects/builder/stage_tree.py, on sys.path by builder_src_key.py
     "fbcon_screen",  # projects/harland/tools/, the screendump decoder (AGAST #4868)
+    "dns_sys_phase",  # projects/harland/tools/, the /sys/net/dns boot phase (AGAST #5134)
+    "shell_session",  # projects/harland/tools/, the rzsh console driver it builds on
     "esp_image",  # projects/harland/inventory/, the ESP image tool (AGAST #5452)
     "prism_session",  # projects/indium/tools/, the Prism boot driver
 }

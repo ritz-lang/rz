@@ -1,0 +1,105 @@
+# serve: the service half of the /sys request page
+#
+# A service that owns a /sys prefix gets each forwarded read as a request
+# page (sys.ritz). sys_request reads the page once into a SysPage, and
+# sys_reply writes the answer and hands the page back to the kernel. Both
+# state-word fences are here, so no service writes its own. sys.ritz stays
+# free of ritzlib for the kernel; this module is the services' and uses
+# ritzlib's core.
+
+import ritzlib.span { span_from_ptr }
+import ritzlib.strview { StrView }
+import sys_abi.sys {
+    SysHeader, SYS_MAGIC, SYS_STATE_REQUEST, SYS_STATE_DONE, SYS_OP_OPEN,
+    SYS_OP_STAT, SYS_OP_LIST, SYS_KIND_FILE, SYS_KIND_DIR,
+    SYS_E_NOMEM, SYS_PATH_MAX, SYS_REPLY_MAX, sys_header_at, sys_path_ptr,
+    sys_reply_ptr,
+}
+
+# What the reader asked for.
+pub enum SysOp
+    Open                    # a file's whole text
+    Stat                    # kind and size only
+    List                    # a directory's children
+
+# One forwarded request.
+pub struct SysRequest
+    op: SysOp
+    path: StrView           # a view into the request page, valid until sys_reply
+
+# What a page holds when the service's wait hands it over.
+pub enum SysPage
+    Request(SysRequest)     # answer it with sys_reply
+    Malformed               # an op sys.ritz does not name, or a path past SYS_PATH_MAX
+    Idle                    # no finished request (another magic, or state not REQUEST)
+
+# The answer to one request, as SysHeader carries it.
+pub struct SysAnswer
+    status: i32             # 0, or the SYS_E_* the reader gets
+    kind: u32               # SYS_KIND_* on a successful open or stat, else 0
+    reply_len: i64          # bytes the service wrote to sys_reply_region
+    file_size: u64          # a file's size on a successful open or stat
+
+impl SysAnswer
+    # A failed request: the reader gets `errno` (a SYS_E_*).
+    pub fn failed(errno: i32) -> SysAnswer
+        SysAnswer { status: errno, kind: 0, reply_len: 0, file_size: 0 }
+
+    # An open of a file whose `size` bytes are in the reply region.
+    pub fn file(size: i64) -> SysAnswer
+        SysAnswer { status: 0, kind: SYS_KIND_FILE, reply_len: size, file_size: size as u64 }
+
+    # A stat of a file of `size` bytes; no reply bytes.
+    pub fn file_stat(size: i64) -> SysAnswer
+        SysAnswer { status: 0, kind: SYS_KIND_FILE, reply_len: 0, file_size: size as u64 }
+
+    # A stat of a directory.
+    pub fn dir() -> SysAnswer
+        SysAnswer { status: 0, kind: SYS_KIND_DIR, reply_len: 0, file_size: 0 }
+
+    # A listing whose `len` bytes are in the reply region.
+    pub fn listing(len: i64) -> SysAnswer
+        SysAnswer { status: 0, kind: 0, reply_len: len, file_size: 0 }
+
+# The request in the page mapped at `page`. Idle leaves the page to the
+# kernel untouched; Malformed and Request are answered with sys_reply.
+pub fn sys_request(page: u64) -> SysPage
+    let hdr: *SysHeader = sys_header_at(page)
+    if hdr.magic != SYS_MAGIC
+        return SysPage.Idle
+    if atomic_load(@hdr.state) != SYS_STATE_REQUEST
+        return SysPage.Idle
+    # The kernel wrote the request before the state word said so.
+    fence()
+    if hdr.path_len as u64 > SYS_PATH_MAX
+        return SysPage.Malformed
+    let path: StrView = StrView { ptr: sys_path_ptr(page), len: hdr.path_len as i64 }
+    let op: u32 = hdr.op
+    if op == SYS_OP_OPEN
+        return SysPage.Request(SysRequest { op: SysOp.Open, path: path })
+    if op == SYS_OP_STAT
+        return SysPage.Request(SysRequest { op: SysOp.Stat, path: path })
+    if op == SYS_OP_LIST
+        return SysPage.Request(SysRequest { op: SysOp.List, path: path })
+    SysPage.Malformed
+
+# The page's reply region, where a service writes an open's text or a
+# listing before sys_reply.
+pub fn sys_reply_region(page: u64) -> [u8]
+    span_from_ptr<u8>(sys_reply_ptr(page), SYS_REPLY_MAX as i64)
+
+# Write `answer` into the page's header and mark it DONE; the kernel copies
+# the reply out and revokes the page, so the service does not. A reply_len
+# outside the reply region is answered as SYS_E_NOMEM.
+pub fn sys_reply(page: u64, answer: SysAnswer)
+    var a: SysAnswer = answer
+    if a.reply_len < 0 or a.reply_len as u64 > SYS_REPLY_MAX or a.file_size > SYS_REPLY_MAX
+        a = SysAnswer.failed(SYS_E_NOMEM)
+    let hdr: *SysHeader = sys_header_at(page)
+    hdr.status = a.status
+    hdr.kind = a.kind
+    hdr.reply_len = a.reply_len as u32
+    hdr.file_size = a.file_size as u32
+    # The reply is complete before the state word says so.
+    fence()
+    atomic_store(@hdr.state, SYS_STATE_DONE)

@@ -125,3 +125,7 @@ are the table in [`VFS.md`](VFS.md). A registered prefix is a child of the
 directory above it, so `ls /sys` names `net` while netd serves it — the
 listing and the lookup read the same registry.
 
+resolvd owns `/sys/net/dns`, a mount nested in netd's: the longest prefix
+serves a path, and `ls /sys/net` shows `dns/`. Its files are the table in
+[`DNS.md`](DNS.md) ("Status").
+

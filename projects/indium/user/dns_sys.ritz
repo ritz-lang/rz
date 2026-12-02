@@ -1,0 +1,89 @@
+# dns_sys: resolvd's /sys/net/dns, served over the /sys request page
+#
+# resolvd mounts DNS_SYS_PREFIX (sys_mount) and the kernel forwards each
+# open, stat and list under it to resolvd's inbox as an EVENT_SYS request
+# page (sys_abi.serve, harland docs/VFS.md). dns_sys_answer decides the
+# reply from the resolver's status (dns.status names the files);
+# dns_sys_serve takes the request from the page and puts the reply back.
+
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import sys_abi.sys { SYS_E_NOENT, SYS_E_ISDIR, SYS_E_NOTDIR, SYS_E_INVAL, SYS_E_NOMEM }
+import sys_abi.serve { SysAnswer, SysOp, SysPage, sys_reply, sys_reply_region, sys_request }
+import dns.status { DnsStatus, StatusError }
+
+# The /sys prefix resolvd serves.
+pub const DNS_SYS_PREFIX: StrView = "/sys/net/dns"
+
+# The answer to `op` on `path`, a full /sys path the kernel forwarded; an
+# open's text or a listing is written to the front of `out`. A path outside
+# DNS_SYS_PREFIX is SYS_E_NOENT, and a text longer than `out` SYS_E_NOMEM
+# (for a stat too, so it agrees with the open).
+pub fn dns_sys_answer(op: SysOp, path: StrView, status: @DnsStatus, out: [u8]) -> SysAnswer
+    let rel: StrView = match mount_relative(path)
+        Some(r) => r
+        None => return SysAnswer.failed(SYS_E_NOENT)
+    match op
+        SysOp.Open =>
+            match status.read(rel)
+                Ok(text) =>
+                    match put(out, @text)
+                        Some(n) => SysAnswer.file(n)
+                        None => SysAnswer.failed(SYS_E_NOMEM)
+                Err(e) => SysAnswer.failed(status_errno(e))
+        SysOp.Stat =>
+            match status.read(rel)
+                Ok(text) =>
+                    if text.len() > out.len()
+                        SysAnswer.failed(SYS_E_NOMEM)
+                    else
+                        SysAnswer.file_stat(text.len())
+                Err(e) =>
+                    match e
+                        IsDir => SysAnswer.dir()
+                        NotFound => SysAnswer.failed(SYS_E_NOENT)
+                        NotDir => SysAnswer.failed(SYS_E_NOTDIR)
+        SysOp.List =>
+            match status.list(rel)
+                Ok(text) =>
+                    match put(out, @text)
+                        Some(n) => SysAnswer.listing(n)
+                        None => SysAnswer.failed(SYS_E_NOMEM)
+                Err(e) => SysAnswer.failed(status_errno(e))
+
+# Answer the request page mapped at `page` from `status`. A page that is
+# not a finished request is left as it is.
+pub fn dns_sys_serve(page: u64, status: @DnsStatus)
+    match sys_request(page)
+        SysPage.Request(req) =>
+            sys_reply(page, dns_sys_answer(req.op, req.path, status, sys_reply_region(page)))
+        SysPage.Malformed => sys_reply(page, SysAnswer.failed(SYS_E_INVAL))
+        SysPage.Idle => pass
+
+# `path` below DNS_SYS_PREFIX: "" for the mount itself (with or without a
+# trailing '/'), None for a path outside it.
+fn mount_relative(path: StrView) -> Option<StrView>
+    if not path.starts_with(DNS_SYS_PREFIX)
+        return None
+    let rest: StrView = path.skip(DNS_SYS_PREFIX.len)
+    if rest.len == 0
+        return Some(rest)
+    if rest.get(0) != '/'
+        return None
+    Some(rest.skip(1))
+
+# Copy `text` to the front of `out`: the bytes written, or None when it does
+# not fit.
+fn put(out: [u8], text: @String) -> Option<i64>
+    let bytes: [u8] = text.as_view().as_bytes()
+    if bytes.len > out.len()
+        return None
+    out.slice(0, bytes.len).copy_from(bytes)
+    Some(bytes.len)
+
+fn status_errno(e: StatusError) -> i32
+    match e
+        NotFound => SYS_E_NOENT
+        IsDir => SYS_E_ISDIR
+        NotDir => SYS_E_NOTDIR

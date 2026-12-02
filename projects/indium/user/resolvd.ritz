@@ -11,7 +11,9 @@
 #      resolver core over that transport, the monotonic clock and GetRandom;
 #   3. takes the resolver service (ResolverServe) and serves its clients'
 #      exchanges (resolver_channel.ritz) one request at a time;
-#   4. between requests, follows the DHCP lease: when the lease names other
+#   4. mounts /sys/net/dns and answers its reads (dns_sys.ritz) from the
+#      resolver's status, between client requests;
+#   5. between requests, follows the DHCP lease: when the lease names other
 #      DNS servers, they become the default servers, with no restart.
 #
 # A client's profile comes from the grant word the kernel stamped on its
@@ -36,8 +38,8 @@ import ritzlib.timer { now_millis }
 import driver_abi.link { NetAddr }
 import driver_abi.resolver { ResolverSlot, resolver_grant_admin, resolver_grant_profile }
 import driver_abi.wait {
-    EVENT_ATTACH, EVENT_DATA, EVENT_DRIVER_GONE, EVENT_PEER_CLOSE, WaitEvent,
-    WaitSource, WAIT_SOURCE_CAP,
+    EVENT_ATTACH, EVENT_DATA, EVENT_DRIVER_GONE, EVENT_PEER_CLOSE, EVENT_SYS,
+    WaitEvent, WaitSource, WAIT_SOURCE_CAP,
 }
 import dns.admin_serve { ConfigFile, serve_admin_message }
 import dns.config { DNS_PORT }
@@ -49,13 +51,16 @@ import dns.serve {
     LeaseWatch, denied_response, ensure_default_profile, lease_watch_new,
     profile_for, serve_request,
 }
+import dns.status { DnsStatus, dns_status }
 import dns.transport { Clock, Random }
-import net_attach { Attached, link_mtu, net_addr_snapshot, net_attach, take_pending_attach }
+import net_attach { Attached, link_mtu, net_addr_snapshot, net_attach, take_pending_inbox }
 import dig_transport { HarlandTcpTransport, HarlandTransport, init_exchange }
 import resolver_channel {
     notify_data, release, resolver_serve, shm_map, slot_copy,
     wait_events,
 }
+import dns_sys { DNS_SYS_PREFIX, dns_sys_serve }
+import sys_mount { sys_mount }
 
 # How often the service looks at the lease when no client is asking.
 const LEASE_POLL_MS: u64 = 1000
@@ -234,14 +239,29 @@ impl Resolvd
                 self.clients.remove(i)
                 return
 
-    # Take the records of one wait: new clients, closed ones.
+    # Take one record: a new client, a /sys read, a closed client.
+    fn take_event(self: @&Resolvd, event: WaitEvent)
+        if (event.bits & EVENT_ATTACH) != 0
+            self.attach(event)
+        else if (event.bits & EVENT_SYS) != 0
+            self.serve_sys(event.handle)
+        else if (event.bits & (EVENT_PEER_CLOSE | EVENT_DRIVER_GONE)) != 0
+            self.detach(event.handle)
+
+    # Take the records of one wait.
     fn take_events(self: @&Resolvd, events: [WaitEvent])
         for i in 0..events.len
-            let event: WaitEvent = events[i]
-            if (event.bits & EVENT_ATTACH) != 0
-                self.attach(event)
-            else if (event.bits & (EVENT_PEER_CLOSE | EVENT_DRIVER_GONE)) != 0
-                self.detach(event.handle)
+            self.take_event(events[i])
+
+    # One forwarded /sys/net/dns read (EVENT_SYS): map the request page and
+    # answer it from the resolver's status. The kernel revokes the handle,
+    # and the mapping with it, once it has copied the reply.
+    fn serve_sys(self: @Resolvd, handle: u64)
+        match shm_map(handle)
+            Ok(page) =>
+                let status: DnsStatus = dns_status(self.core.policy(), self.core.cache())
+                dns_sys_serve(page, @status)
+            Err(_) => pass
 
     # The wait sources for every client, into `sources`; their count.
     fn sources(self: @Resolvd, sources: @&[8]WaitSource) -> i64
@@ -298,8 +318,8 @@ impl Resolvd
                     print("[resolvd] ShmWait failed: {e.message()}\n")
                     return EXIT_NO_SERVICE
             loop
-                match take_pending_attach()
-                    Some(event) => self.attach(event)
+                match take_pending_inbox()
+                    Some(event) => self.take_event(event)
                     None => break
             for i in 0..self.clients.len
                 self.serve_client(i)
@@ -316,6 +336,9 @@ fn serve_main() -> i32
         Err(e) =>
             print("[resolvd] ResolverServe: {e.describe()}\n")
             return EXIT_NO_SERVICE
+    match sys_mount(DNS_SYS_PREFIX)
+        Ok(_) => print("[resolvd] {DNS_SYS_PREFIX} mounted\n")
+        Err(e) => print("[resolvd] {DNS_SYS_PREFIX} not mounted: {e.message()}\n")
     print("[resolvd] serving\n")
     service.run()
 
