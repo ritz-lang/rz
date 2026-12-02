@@ -53,6 +53,8 @@
 #   Indent        autoindent on Enter o O; >> << >{motion}, Visual > <;
 #                 :set ai sw= et ts= (core/options.ritz)
 #   Brackets      % (a motion, an operator's target, and {count}%)
+#   Debugger      :Rdb {target}  :Break [{file}:{line}]  :Clear [{file}:{line}]
+#                 :Step  :Continue  :Inspect  :Mem {expr} [{len}]  :RdbStop
 #
 # Buffers (AGAST #4912). Each file has one Buffer, kept in the list with its
 # name, its own undo history and a number (Vim's: 1 up, never used again).
@@ -71,6 +73,12 @@
 # one moves the other's cursor and top line through the buffer's change
 # notes (Buffer.changes), so they stay on the same text. The search pattern
 # is the editor's, shared by every window as Vim's last pattern is.
+#
+# The debugger (core/debug.ritz) works as the language server does: a
+# command queues a DebugAsk (take_debug_ask) and the event loop reports
+# rdb's answers with the debug_* methods. A stop shows the stop's file at
+# its line (debug_stopped), as `:e` would, and the inspect pane on the
+# right of the windows (inspect_cols).
 #
 # K, gd and Ctrl-N only raise a request (take_ask): the event loop asks the
 # language server and, for gd, calls jump_to with the answer. A completion
@@ -190,6 +198,7 @@ import core.brackets { bracket_from, find_match }
 import core.buffer { Buffer, Change, Pos, Term, buffer_new, buffer_from_bytes, pos, pos_before, term_text }
 import core.complete { Menu, Toward, completion_rest, menu_new }
 import core.commands { Address, Base, Command, Range, parse_command }
+import core.debug { DebugAsk, DebugCommand, Debugger, Location, StopAt, debugger_new }
 import core.files { FileStore, JournalError, LoadError, PathList, SaveError }
 import core.picker { Picker, PickerKind, picker_new }
 import core.quickfix { GrepArgs, MSG_QF_BAD_ARGS, MSG_QF_EMPTY, MSG_QF_NO_MORE, QfError, Quickfix, glob_word, parse_grep, parse_vimgrep, quickfix_new, word_count }
@@ -202,7 +211,7 @@ import core.normal { Action, Keymap, Motion, NormalCommand, NormalKeys, Operator
 import core.options { Options, options_new }
 import core.registers { REGISTER_ORDER, RegKind, Register, Registers, is_writable, register_of, registers_new }
 import core.substitute { MSG_INVALID_RANGE, MSG_MARK_NOT_SET, MSG_NO_PREVIOUS_RE, SubSpec, Substitution, expand_tilde, parse_substitute, substitution_new, substitution_over }
-import core.screen { BLOCK_EOL, ByteRange, LineSource, SelShape, Selection, Size, Status, byte_of_cell, bytes_over, cells_before, cells_in, cells_of, gutter_width, wrap_row_of, wrap_rows, wrap_starts }
+import core.screen { BLOCK_EOL, ByteRange, LineSource, SIGN_COLS, SelShape, Selection, Size, Status, byte_of_cell, bytes_over, cells_before, cells_in, cells_of, gutter_width, wrap_row_of, wrap_rows, wrap_starts }
 import core.theme { Theme, theme_by_name, theme_dark }
 import core.replace { Strokes, strokes_new }
 import core.tree { Tree, tree_new }
@@ -253,6 +262,20 @@ pub enum LangAsk
     Hover
     Definition
     Completion
+
+# How wide a pane beside the windows is on a terminal `cols` wide: a
+# third, at least 20, leaving the windows at least 8 columns; 0 when that
+# leaves none.
+fn side_pane_cols(cols: i64) -> i64
+    # A third: a depth-1 :Files row is two spaces plus a 21-character name,
+    # and a quarter of an 80-column terminal clipped the longest of them.
+    var w = cols / 3
+    if w < 20
+        w = 20
+    let limit = cols - 8
+    if w > limit
+        w = limit
+    if w < 1 then 0 else w
 
 # A selection as Visual mode left it, for gv: its ends and shape (and for
 # a block whether $ took it to each line's end).
@@ -425,6 +448,7 @@ pub struct Editor
     tree: Tree              # :Files, the left-hand tree
     strokes: Strokes        # this Replace session's overwrites, for Backspace
     replace_times: i64      # the count before R: how often the session types
+    dbg: Debugger           # the debugger's state and the requests the loop takes
 
 pub fn editor_new() -> Editor
     editor_with(string_new(), buffer_new())
@@ -503,6 +527,7 @@ fn editor_with(path: String, buf: Buffer) -> Editor
         tree: tree_new(),
         strokes: strokes_new(),
         replace_times: 1,
+        dbg: debugger_new(),
     }
 
 # ============================================================================
@@ -867,7 +892,7 @@ impl Editor
         let cols: i64 = match t.rect_of(self.wins[self.cur].id)
             Some(r) => r.cols
             None => self.size.cols as i64
-        let w = cols - gutter_width(self.shown(), cols)
+        let w = cols - self.sign_cols() - gutter_width(self.shown(), cols)
         if w > 0 then w else 1
 
     # One screen row down from `from`, keeping the visual column within the
@@ -2510,28 +2535,28 @@ impl Editor
     pub fn tree_cols(self: @Editor) -> i64
         if self.mode != Mode.Tree
             return 0
-        let cols = self.size.cols as i64
-        # A third: a depth-1 row is two spaces plus a 21-character name, and
-        # a quarter of an 80-column terminal clipped the longest of them.
-        var w = cols / 3
-        if w < 20
-            w = 20
-        let limit = cols - 8
-        if w > limit
-            w = limit
-        if w < 1 then 0 else w
+        side_pane_cols(self.size.cols as i64)
+
+    # How wide the debugger's inspect pane is, on the right: zero while it
+    # is hidden. It shares what the file tree leaves.
+    pub fn inspect_cols(self: @Editor) -> i64
+        if not self.dbg.pane_shown()
+            return 0
+        let tree = self.tree_cols()
+        let left = if tree > 0 then tree + 1 else 0
+        side_pane_cols(self.size.cols as i64 - left)
 
     # The area the windows share: all of the terminal but the command line,
-    # and but the file tree when :Files is open.
+    # but the file tree when :Files is open, and but the inspect pane.
     fn area(self: @Editor) -> Rect
         let rows = self.size.rows as i64 - 1
         let height = if rows > 0 then rows else 0
         let cols = self.size.cols as i64
-        let pane = self.tree_cols()
-        if pane > 0
-            let left = pane + 1
-            return rect(0, left, height, cols - left)
-        rect(0, 0, height, cols)
+        let tree = self.tree_cols()
+        let left = if tree > 0 then tree + 1 else 0
+        let inspect = self.inspect_cols()
+        let right = if inspect > 0 then inspect + 1 else 0
+        rect(0, left, height, cols - left - right)
 
     # Each window's rectangle (its status line its last row), in order,
     # and the separators.
@@ -2716,7 +2741,7 @@ impl Editor
             if down < 0
                 down = 0
             let s = self.buf().line(self.cursor.line)
-            var col = r.col + gutter_width(self.shown(), r.cols) + units_before(s, self.cursor.col)
+            var col = r.col + self.sign_cols() + gutter_width(self.shown(), r.cols) + units_before(s, self.cursor.col)
             if col > r.col + r.cols - 1
                 col = r.col + r.cols - 1
             match t.neighbour(id, dir, r.row + down, col)
@@ -3439,6 +3464,7 @@ fn run_command<F: FileStore>(ed: @&Editor, files: @&F, text: StrView)
             Command.Set(arg) => ed.set_options(arg)
             Command.Let(arg) => ed.let_variable(arg)
             Command.Colors(name) => ed.colorscheme(name)
+            Command.Debug(dc) => ed.debug_command(dc)
         None =>
             var msg = string_from("E492: Not an editor command: ")
             msg.push_str(text)
@@ -4011,6 +4037,80 @@ impl Editor
     pub fn name_buffer(self: @&Editor, path: StrView)
         self.bufs[self.at].path.clear()
         self.bufs[self.at].path.push_str(path)
+
+impl Editor
+    # ------------------------------------------------------------------
+    # The debugger (core/debug.ritz)
+    # ------------------------------------------------------------------
+
+    pub fn debugger(self: @Editor) -> @Debugger
+        @self.dbg
+
+    # A debugger command from the command line, at the cursor's line.
+    pub fn debug_command(self: @&Editor, cmd: DebugCommand)
+        let here = Location { path: self.path(), line: self.cursor.line + 1 }
+        match self.dbg.run(cmd, here)
+            Ok(said) => self.say(said.as_view())
+            Err(e) =>
+                let why = e.describe()
+                self.err(why.as_view())
+
+    # The oldest debugger request the loop has not taken, taken off.
+    pub fn take_debug_ask(self: @&Editor) -> Option<DebugAsk>
+        self.dbg.take()
+
+    # The width of the sign column the current window draws: SIGN_COLS
+    # while its file has a breakpoint or the stop point, else 0.
+    fn sign_cols(self: @Editor) -> i64
+        if self.dbg.marks_file(self.path()) then SIGN_COLS else 0
+
+    # rdb started the program.
+    pub fn debug_started(self: @&Editor)
+        self.dbg.started()
+        self.say("rdb: running")
+
+    # The program runs again after a step or a continue.
+    pub fn debug_running(self: @&Editor)
+        self.dbg.running()
+
+    # The program exited with `code`.
+    pub fn debug_exited(self: @&Editor, code: i64)
+        self.dbg.exited(code)
+        var said = string_new()
+        format_into(@&said, "rdb: the program exited with code {code}")
+        self.say(said.as_view())
+
+    # New text for the inspect pane (a memory dump, registers, a
+    # backtrace), lines broken by `\n`.
+    pub fn debug_inspect(self: @&Editor, text: StrView)
+        self.dbg.set_inspect(text)
+
+    # rdb refused a request: `message` on the message line; the session
+    # goes on.
+    pub fn debug_failed(self: @&Editor, message: StrView)
+        self.err(message)
+
+    # rdb went away (it could not start the program, or died): no session,
+    # and `message` says why.
+    pub fn debug_ended(self: @&Editor, message: StrView)
+        self.dbg.ended()
+        self.err(message)
+
+# The program stopped at `at`: the debugger notes it, `inspect` fills the
+# inspect pane (lines broken by `\n`), and the cursor goes to the stop's
+# line, in its file's buffer as `:e` shows it (read when it has none). A
+# file that can't be read is said on the message line, and the stop is
+# still noted. True when the cursor is there.
+pub fn debug_stopped<F: FileStore>(ed: @&Editor, files: @&F, at: StopAt, inspect: StrView) -> bool
+    ed.dbg.stopped(at, inspect)
+    if not ed.path().eq(at.path)
+        if not edit<F>(ed, files, at.path)
+            return false
+    ed.place_line(at.line - 1)
+    var said = string_new()
+    format_into(@&said, "rdb: stopped in {at.function} at {at.path}:{at.line}")
+    ed.say(said.as_view())
+    true
 
 # A jump taken off the stack (Editor.pop_jump).
 pub struct JumpBack

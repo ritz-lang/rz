@@ -1,0 +1,243 @@
+# Harland's debug stub: one traced program, served to rdb over COM2.
+#
+# A program started by the SpawnTraced syscall stops before its first
+# instruction, on a temporary breakpoint at its entry. Each later stop (an
+# INT3, a finished single step) comes here from the exception handler, and
+# rdb_abi's engine (stub.ritz) talks to the debugger on COM2, polled, with
+# interrupts off, until the debugger resumes the program. The protocol is
+# GDB's remote protocol; ../../../../rdb/DESIGN.md is the design.
+#
+# One program is traced at a time. The stub's state is a kernel global
+# because a trap arrives with nothing but the frame: the exception handler
+# has no caller to own it.
+
+import mm.uptr { USER_SPACE_END, uptr_validate_read }
+import mm.vmm { phys_to_virt, vmm_virt_to_phys }
+import arch.x86_64.exceptions { InterruptFrame }
+import boot_abi.portio { outb, inb, cpu_pause }
+import loader.elf { USER_IMAGE_BASE }
+import ritzlib.result { Result }
+import rdb_abi.regs { Regs }
+import rdb_abi.stub { Link, Target, MemoryFault, Trap, Resume, Stub, stub_trap, stub_insert }
+
+# COM2, the PC's second legacy 16550: the debugger's line, kept apart
+# from COM1's console and kernel log. Register offsets from its base.
+const COM2_BASE: u16 = 0x2F8
+const UART_DATA: u16 = 0               # the divisor's low byte under DLAB
+const UART_IER: u16 = 1                # interrupt enable; the divisor's high byte under DLAB
+const UART_FCR: u16 = 2                # FIFO control
+const UART_LCR: u16 = 3                # line control
+const UART_MCR: u16 = 4                # modem control
+const UART_LSR: u16 = 5                # line status
+const LCR_DLAB: u8 = 0x80              # the next two writes set the divisor
+const LCR_8N1: u8 = 0x03
+const FCR_ENABLE_CLEAR: u8 = 0xC7      # FIFOs on and cleared, 14-byte trigger
+const MCR_DTR_RTS: u8 = 0x03
+const LSR_DATA_READY: u8 = 0x01
+const LSR_THR_EMPTY: u8 = 0x20
+const DIVISOR_LOW: u8 = 0x01           # COM1's (boot_abi serial.ritz): a byte pipe under QEMU
+
+# The CPU exceptions a stop arrives as.
+const VECTOR_DEBUG: u64 = 1         # #DB: a single step finished
+const VECTOR_BREAKPOINT: u64 = 3    # #BP: an INT3
+
+# RFLAGS.TF: trap after the next instruction.
+const RFLAGS_TF: u64 = 0x100
+# The flags a debugger may change: CF PF AF ZF SF TF DF OF. IF, IOPL and
+# the rest stay the kernel's.
+const RFLAGS_USER_MASK: u64 = 0x0DD5
+
+const PAGE_SIZE: u64 = 4096
+const PAGE_MASK: u64 = 0xFFF
+
+# Why a program could not be traced.
+pub enum RdbError
+    Busy                # another program is traced
+
+var rdb_stub: Stub
+var rdb_traced_pid: u64 = 0         # 0: no program traced
+var rdb_line_ready: bool = false
+
+# A 16550 at `base`, polled.
+struct Uart
+    base: u16
+
+impl Uart
+    # 8N1, FIFOs on, no interrupts: the stub polls.
+    fn init(self: @Uart)
+        outb(self.base + UART_IER, 0x00)
+        outb(self.base + UART_LCR, LCR_DLAB)
+        outb(self.base + UART_DATA, DIVISOR_LOW)
+        outb(self.base + UART_IER, 0x00)
+        outb(self.base + UART_LCR, LCR_8N1)
+        outb(self.base + UART_FCR, FCR_ENABLE_CLEAR)
+        outb(self.base + UART_MCR, MCR_DTR_RTS)
+
+impl Link for Uart
+    fn read_byte(self: @&Uart) -> u8
+        while (inb(self.base + UART_LSR) & LSR_DATA_READY) == 0
+            cpu_pause()
+        inb(self.base + UART_DATA)
+
+    fn write(self: @&Uart, bytes: [u8])
+        for b in bytes
+            while (inb(self.base + UART_LSR) & LSR_THR_EMPTY) == 0
+                cpu_pause()
+            outb(self.base + UART_DATA, b)
+
+# The traced program, stopped: its registers are the trap frame, its memory
+# the current page table's user half.
+struct TrapTarget
+    frame: *InterruptFrame
+
+impl Target for TrapTarget
+    fn regs(self: @TrapTarget) -> Regs
+        let f: *InterruptFrame = self.frame
+        Regs {
+            rax: f.rax, rbx: f.rbx, rcx: f.rcx, rdx: f.rdx, rsi: f.rsi,
+            rdi: f.rdi, rbp: f.rbp, rsp: f.rsp, r8: f.r8, r9: f.r9,
+            r10: f.r10, r11: f.r11, r12: f.r12, r13: f.r13, r14: f.r14,
+            r15: f.r15, rip: f.rip, rflags: f.rflags, cs: f.cs, ss: f.ss
+        }
+
+    # CS and SS stay the program's, and rip and rsp stay in user space: an
+    # IRETQ to a kernel or non-canonical address faults in the kernel.
+    fn set_regs(self: @&TrapTarget, regs: @Regs)
+        let f: *InterruptFrame = self.frame
+        f.rax = regs.rax
+        f.rbx = regs.rbx
+        f.rcx = regs.rcx
+        f.rdx = regs.rdx
+        f.rsi = regs.rsi
+        f.rdi = regs.rdi
+        f.rbp = regs.rbp
+        f.r8 = regs.r8
+        f.r9 = regs.r9
+        f.r10 = regs.r10
+        f.r11 = regs.r11
+        f.r12 = regs.r12
+        f.r13 = regs.r13
+        f.r14 = regs.r14
+        f.r15 = regs.r15
+        if regs.rip <= USER_SPACE_END
+            f.rip = regs.rip
+        if regs.rsp <= USER_SPACE_END
+            f.rsp = regs.rsp
+        f.rflags = (f.rflags & ~RFLAGS_USER_MASK) | (regs.rflags & RFLAGS_USER_MASK)
+
+    fn read_memory(self: @&TrapTarget, addr: u64, out: [u8]) -> Result<(), MemoryFault>
+        user_copy(addr, out, Copy.Read)
+
+    fn write_memory(self: @&TrapTarget, addr: u64, bytes: [u8]) -> Result<(), MemoryFault>
+        user_copy(addr, bytes, Copy.Write)
+
+    fn load_offset(self: @TrapTarget) -> u64
+        USER_IMAGE_BASE
+
+# The program at spawn, before its first instruction: no frame yet, only
+# its memory (the caller has switched to its page table).
+struct NewProgram
+    entry: u64
+
+impl Target for NewProgram
+    fn regs(self: @NewProgram) -> Regs
+        Regs { rip: self.entry }
+
+    fn set_regs(self: @&NewProgram, regs: @Regs)
+        pass
+
+    fn read_memory(self: @&NewProgram, addr: u64, out: [u8]) -> Result<(), MemoryFault>
+        user_copy(addr, out, Copy.Read)
+
+    fn write_memory(self: @&NewProgram, addr: u64, bytes: [u8]) -> Result<(), MemoryFault>
+        user_copy(addr, bytes, Copy.Write)
+
+    fn load_offset(self: @NewProgram) -> u64
+        USER_IMAGE_BASE
+
+enum Copy
+    Read                # program memory into the buffer
+    Write               # the buffer into program memory
+
+# Copy between `bytes` and the current page table's user pages at `addr`.
+# Each page is reached through the kernel's direct map, so a breakpoint
+# lands in a read-only code page; a page that is not the program's
+# (unmapped, or kernel) is Unmapped, with nothing copied.
+fn user_copy(addr: u64, bytes: [u8], dir: Copy) -> Result<(), MemoryFault>
+    let len: u64 = bytes.len as u64
+    if len == 0
+        return Ok(())
+    if addr > USER_SPACE_END or len > USER_SPACE_END - addr
+        return Err(MemoryFault.Unmapped)
+    if uptr_validate_read(addr as *u8, len) != 0
+        return Err(MemoryFault.Unmapped)
+    var done: u64 = 0
+    while done < len
+        let at: u64 = addr + done
+        let in_page: u64 = PAGE_SIZE - (at & PAGE_MASK)
+        let n: u64 = if in_page < len - done then in_page else len - done
+        let phys: u64 = vmm_virt_to_phys(at & ~PAGE_MASK)
+        if phys == 0
+            return Err(MemoryFault.Unmapped)
+        let mapped: *u8 = phys_to_virt(phys + (at & PAGE_MASK)) as *u8
+        for i in 0..n as i64
+            match dir
+                Copy.Read => bytes[done as i64 + i] = *(mapped + i)
+                Copy.Write => *(mapped + i) = bytes[done as i64 + i]
+        done += n
+    Ok(())
+
+# Whether a program is traced now.
+pub fn rdb_tracing() -> bool
+    rdb_traced_pid != 0
+
+# Trace `pid`, a new program not yet run whose page table is the current
+# one: it stops at `entry` the first time it runs. Err(Busy) while another
+# program is traced.
+pub fn rdb_attach(pid: u64, entry: u64) -> Result<(), RdbError>
+    if rdb_traced_pid != 0
+        return Err(RdbError.Busy)
+    if not rdb_line_ready
+        let line = Uart { base: COM2_BASE }
+        line.init()
+        rdb_line_ready = true
+    rdb_stub = Stub.new()
+    var program = NewProgram { entry: entry }
+    match rdb_stub.add_breakpoint(entry, true)
+        Ok(_) => stub_insert(@&rdb_stub, @&program)
+        Err(_) => pass                  # a new stub has room for one
+    rdb_traced_pid = pid
+    Ok(())
+
+# The traced program `pid` ended: the stub is free for the next one.
+pub fn rdb_forget(pid: u64)
+    if pid != 0 and pid == rdb_traced_pid
+        rdb_traced_pid = 0
+
+# A CPU exception at CPL 3 in program `pid`. True when it was a stop of the
+# traced program, served: the frame then holds what the debugger left and
+# the trap flag it asked for. Resume.Kill is the caller's to carry out, so
+# it is reported as false: the handler kills the program as for any fault.
+pub fn rdb_trap(frame: *InterruptFrame, pid: u64) -> bool
+    if pid == 0 or pid != rdb_traced_pid
+        return false
+    let trap: Trap = match frame.vector
+        VECTOR_BREAKPOINT => Trap.Breakpoint
+        VECTOR_DEBUG => Trap.Step
+        _ => return false
+    var line = Uart { base: COM2_BASE }
+    var target = TrapTarget { frame: frame }
+    match stub_trap(@&rdb_stub, @&line, @&target, trap)
+        Resume.Continue =>
+            frame.rflags = frame.rflags & ~RFLAGS_TF
+            true
+        Resume.Step =>
+            frame.rflags = frame.rflags | RFLAGS_TF
+            true
+        Resume.Detach =>
+            frame.rflags = frame.rflags & ~RFLAGS_TF
+            rdb_traced_pid = 0
+            true
+        Resume.Kill =>
+            rdb_traced_pid = 0
+            false

@@ -1,0 +1,235 @@
+# symbols: the function symbols of an image, by address and by Ritz name.
+# The names follow what ritz0 and ritz1 link: a pub fn (and `main`) as
+# itself, a private fn as `name__<8 hex digits of its file's hash>`, a
+# method as `Type_method`.
+import ritzlib.endian { endian_read_u64_le }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.strview { StrView }
+import rdb.elf_image
+import rdb.symbols
+import test.support.elf_fixture
+
+const SYMTAB_ENTSIZE_AT: i64 = 56
+const SH_LINK_AT: i64 = 40
+const SH_SIZE_AT: i64 = 32
+const SHDR_BYTES: i64 = 64
+const E_SHOFF_AT: i64 = 40
+
+# main at 0x1260 (0x10 bytes), square__249e7722 at 0x1190 (0x40), and
+# Counter_get at 0x11d0 (0x20), out of address order; plus symbols that are
+# not functions with a body: data, a zero-size function and an import.
+fn program_symbols() -> SymbolTable
+    var t = SymbolTable.new()
+    t.func("main", 0x1260, 0x10)
+    t.func("square__249e7722", 0x1190, 0x40)
+    t.add("counter", (STB_GLOBAL << 4) | STT_OBJECT, TEXT_INDEX, 0x4000, 8)
+    t.func("Counter_get", 0x11d0, 0x20)
+    t.func("_start", 0x1000, 0)
+    t.add("puts", (STB_GLOBAL << 4) | STT_FUNC, 0, 0, 0x30)
+    t
+
+fn program_image() -> Vec<u8>
+    var elf = ElfFixture.new()
+    elf.add(".text", SHT_PROGBITS, "code")
+    let table = program_symbols()
+    elf.add_symbols(".symtab", ".strtab", SHT_SYMTAB, @table)
+    elf.image()
+
+[[test_helper]]
+fn symbols_err(image: [u8]) -> SymbolError
+    match Symbols.from_elf(image)
+        Ok(_) =>
+            assert false, "the image is refused"
+            SymbolError.NoSymbolTable
+        Err(e) => e
+
+# Where the .symtab header is in a program_image(): sections .text, .strtab,
+# .symtab, so index 3.
+fn symtab_header(image: @Vec<u8>) -> i64
+    (endian_read_u64_le(@*image, E_SHOFF_AT) as i64) + 3 * SHDR_BYTES
+
+[[test]]
+fn test_symbols_from_elf_keeps_functions_by_address() -> i32
+    let image = program_image()
+    let syms = match Symbols.from_elf(@image)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "the image reads"
+            return 1
+    let funcs: [Func] = syms.funcs()
+    assert funcs.len == 3, "data, a zero-size fn and an import are not functions"
+    assert funcs[0].name.eq("square__249e7722"), "lowest address first"
+    assert funcs[0].addr == 0x1190, "its address"
+    assert funcs[0].size == 0x40, "its size"
+    assert funcs[1].name.eq("Counter_get"), "then the method"
+    assert funcs[2].name.eq("main"), "main last"
+    0
+
+[[test]]
+fn test_symbols_function_at_covers_start_to_last_byte() -> i32
+    let image = program_image()
+    let syms = match Symbols.from_elf(@image)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "the image reads"
+            return 1
+    match syms.function_at(0x1190)
+        Some(hit) =>
+            assert hit.name.eq("square"), "the Ritz name, without the file hash"
+            assert hit.symbol.eq("square__249e7722"), "the symbol as linked"
+            assert hit.start == 0x1190, "the start"
+            assert hit.offset == 0, "at the start"
+        None =>
+            assert false, "the first byte is in square"
+    match syms.function_at(0x11cf)
+        Some(hit) =>
+            assert hit.offset == 0x3f, "the last byte"
+        None =>
+            assert false, "the last byte is in square"
+    match syms.function_at(0x1265)
+        Some(hit) =>
+            assert hit.name.eq("main"), "main"
+            assert hit.offset == 5, "five bytes in"
+        None =>
+            assert false, "inside main"
+    assert syms.function_at(0x11f0).is_none(), "one past Counter_get, before main"
+    assert syms.function_at(0x1270).is_none(), "one past main"
+    assert syms.function_at(0x1000).is_none(), "a zero-size symbol covers nothing"
+    assert syms.function_at(0).is_none(), "below every function"
+    assert syms.function_at(0xffffffffffffffff).is_none(), "the top of the address space"
+    0
+
+[[test]]
+fn test_symbols_address_of_finds_ritz_names() -> i32
+    let image = program_image()
+    let syms = match Symbols.from_elf(@image)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "the image reads"
+            return 1
+    assert syms.address_of("main").unwrap_or(0) == 0x1260, "a pub fn by its name"
+    assert syms.address_of("square").unwrap_or(0) == 0x1190, "a private fn without its hash"
+    assert syms.address_of("square__249e7722").unwrap_or(0) == 0x1190, "the symbol itself"
+    assert syms.address_of("Counter.get").unwrap_or(0) == 0x11d0, "a method as Ritz writes it"
+    assert syms.address_of("Counter_get").unwrap_or(0) == 0x11d0, "a method as linked"
+    assert syms.address_of("squar").is_none(), "a prefix is not the name"
+    assert syms.address_of("square__").is_none(), "nor a cut hash"
+    assert syms.address_of("counter").is_none(), "data is not a function"
+    assert syms.address_of("puts").is_none(), "an import has no body here"
+    assert syms.address_of("").is_none(), "the empty name"
+    0
+
+[[test]]
+fn test_ritz_name_strips_only_a_file_hash() -> i32
+    assert ritz_name("square__249e7722").eq("square"), "8 hex digits"
+    assert ritz_name("main").eq("main"), "a pub fn"
+    assert ritz_name("Vec$i64_push").eq("Vec$i64_push"), "a generic instance"
+    assert ritz_name("f__24ge7722").eq("f__24ge7722"), "g is not hex"
+    assert ritz_name("f__249e772").eq("f__249e772"), "7 digits is not a hash"
+    assert ritz_name("__249e7722").eq("__249e7722"), "a hash with no name"
+    0
+
+[[test]]
+fn test_symbols_fall_back_to_dynsym() -> i32
+    var elf = ElfFixture.new()
+    var dynamic = SymbolTable.new()
+    dynamic.func("exported", 0x2000, 0x10)
+    elf.add_symbols(".dynsym", ".dynstr", SHT_DYNSYM, @dynamic)
+    let image = elf.image()
+    match Symbols.from_elf(@image)
+        Ok(syms) =>
+            assert syms.address_of("exported").unwrap_or(0) == 0x2000, "from .dynsym"
+        Err(_) =>
+            assert false, "a stripped image still has .dynsym"
+    0
+
+[[test]]
+fn test_symbols_prefer_symtab_over_dynsym() -> i32
+    var elf = ElfFixture.new()
+    var dynamic = SymbolTable.new()
+    dynamic.func("exported", 0x2000, 0x10)
+    elf.add_symbols(".dynsym", ".dynstr", SHT_DYNSYM, @dynamic)
+    var full = SymbolTable.new()
+    full.func("exported", 0x2000, 0x10)
+    full.func("local__00000000", 0x2010, 0x10)
+    elf.add_symbols(".symtab", ".strtab", SHT_SYMTAB, @full)
+    let image = elf.image()
+    match Symbols.from_elf(@image)
+        Ok(syms) =>
+            assert syms.funcs().len == 2, "the full table"
+        Err(_) =>
+            assert false, "the image reads"
+    0
+
+[[test]]
+fn test_symbols_from_elf_passes_elf_errors_on() -> i32
+    match symbols_err("not an elf file at all, but long enough to be one if it were")
+        Elf(e) =>
+            match e
+                NotElf => pass
+                _ =>
+                    assert false, "the ELF layer's NotElf"
+        _ =>
+            assert false, "an ELF error is wrapped"
+    0
+
+[[test]]
+fn test_symbols_from_elf_needs_a_symbol_table() -> i32
+    var elf = ElfFixture.new()
+    elf.add(".text", SHT_PROGBITS, "code")
+    let image = elf.image()
+    match symbols_err(@image)
+        NoSymbolTable => pass
+        _ =>
+            assert false, "no .symtab and no .dynsym"
+    0
+
+[[test]]
+fn test_symbols_from_elf_refuses_a_bad_table() -> i32
+    var entsize = program_image()
+    patch_le(@&entsize, symtab_header(@entsize) + SYMTAB_ENTSIZE_AT, 16, 8)
+    match symbols_err(@entsize)
+        BadSymbolTable(what) =>
+            assert what.eq("symbol entry size is not 24"), "entsize"
+        _ =>
+            assert false, "a wrong entry size"
+    var link = program_image()
+    patch_le(@&link, symtab_header(@link) + SH_LINK_AT, 40, 4)
+    match symbols_err(@link)
+        BadSymbolTable(what) =>
+            assert what.eq("no string table"), "sh_link"
+        _ =>
+            assert false, "a link past the section table"
+    var size = program_image()
+    let at: i64 = symtab_header(@size) + SH_SIZE_AT
+    patch_le(@&size, at, 25, 8)
+    match symbols_err(@size)
+        BadSymbolTable(what) =>
+            assert what.eq("size is not a whole number of entries"), "sh_size"
+        _ =>
+            assert false, "a ragged table"
+    0
+
+[[test]]
+fn test_symbols_from_elf_refuses_a_name_outside_strtab() -> i32
+    var t = SymbolTable.new()
+    t.func("f", 0x1000, 4)
+    var elf = ElfFixture.new()
+    elf.add_symbols(".symtab", ".strtab", SHT_SYMTAB, @t)
+    var image = elf.image()
+    # Symbol 1's st_name, at the start of its entry: past the 3-byte table.
+    let symtab_data: i64 = 64 + 3
+    patch_le(@&image, symtab_data + 24, 200, 4)
+    match symbols_err(@image)
+        BadSymbolTable(what) =>
+            assert what.eq("a symbol name is outside its string table"), "st_name"
+        _ =>
+            assert false, "a name past the strings"
+    0
+
+[[test]]
+fn test_symbol_error_describe_says_what() -> i32
+    assert SymbolError.NoSymbolTable.describe().eq("no .symtab or .dynsym"), "NoSymbolTable"
+    assert SymbolError.BadSymbolTable("x").describe().eq("bad symbol table: x"), "BadSymbolTable"
+    assert SymbolError.Elf(ElfError.NotElf).describe().eq("not an ELF file"), "Elf"
+    0

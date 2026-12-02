@@ -32,6 +32,12 @@
 # above the last, over the windows, with PROMPT on the last row, as Vim's
 # does while it waits for a key.
 #
+# The debugger's marks (core/debug.ritz) come as Signs: while a window's
+# source has a breakpoint or the stop line, its gutter starts with a sign
+# column SIGN_COLS wide (`●` on a breakpoint's line, `▶` on the stop line,
+# which wins), and the stop line is drawn on the theme's stop background
+# across the window. With no marks there is no sign column.
+#
 # The picker (AGAST #4913) is an overlay: draw_overlay_row for each of its
 # rows over the windows, then draw_prompt for its query on the last row.
 #
@@ -80,6 +86,12 @@ pub const TAB_STOP: i64 = 8
 
 # The fewest digits the gutter holds, so it doesn't widen at line 10 and 100.
 pub const GUTTER_MIN_DIGITS: i64 = 3
+
+# The sign column's width: the sign and a blank.
+pub const SIGN_COLS: i64 = 2
+
+const BREAK_SIGN: u32 = 0x25CF      # ●
+const STOP_SIGN: u32 = 0x25B6       # ▶
 
 # ============================================================================
 # The text a renderer reads
@@ -842,6 +854,40 @@ pub struct View
 pub fn view_new() -> View
     View { top: 0, left: 0, cursor_line: 0, cursor_byte: 0, selection: None, source: 0, number: NumberMode.Absolute, wrap: false, linebreak: false, wrap_row: 0 }
 
+# The debugger's marks on a window's lines (0-based, as the source's).
+pub struct Signs
+    breaks: [i64]           # the lines with a breakpoint, in any order; views the caller's list
+    stop: Option<i64>       # the line the program stopped on
+
+# No marks: no sign column.
+pub fn no_signs() -> Signs
+    Signs { breaks: span_empty<i64>(), stop: None }
+
+# The sign a line shows.
+enum Sign
+    Blank
+    Break
+    Stop
+
+impl Signs
+    # The sign column's width: SIGN_COLS when there is any mark, else 0.
+    pub fn width(self: @Signs) -> i64
+        if self.breaks.len > 0 or self.stop.is_some() then SIGN_COLS else 0
+
+    # True for the line the program stopped on.
+    pub fn stops_on(self: @Signs, l: i64) -> bool
+        match self.stop
+            Some(s) => s == l
+            None => false
+
+    fn sign_of(self: @Signs, l: i64) -> Sign
+        if self.stops_on(l)
+            return Sign.Stop
+        for i in 0..self.breaks.len
+            if self.breaks[i] == l
+                return Sign.Break
+        Sign.Blank
+
 # What the status line shows besides the cursor position.
 pub struct Status
     name: StrView       # the file name; empty for a new buffer
@@ -982,6 +1028,12 @@ impl Screen
         out.bg = self.theme.match_bg
         out
 
+    # `base` on the debugger's stop line: the stop background.
+    pub fn stop_style(self: @Screen, base: Style) -> Style
+        var out = base
+        out.bg = self.theme.stop_bg
+        out
+
     # Source 0 changed at line l, byte `byte` (see Checkpoints.invalidate).
     pub fn text_changed(self: @&Screen, l: i64, byte: i64)
         self.marks.invalidate(l, byte)
@@ -1054,7 +1106,8 @@ pub fn render<L: LineSource>(scr: @&Screen, src: @L, view: @&View, status: Statu
 pub fn render_styled<L: LineSource, S: LineStyler>(scr: @&Screen, src: @L, view: @&View, styler: @&S, status: Status, message: StrView)
     begin_frame(scr)
     let rows = scr.back.rows - 1
-    draw_window(scr, rect(0, 0, if rows > 0 then rows else 0, scr.back.cols), src, view, styler, status, true)
+    let none = no_signs()
+    draw_window(scr, rect(0, 0, if rows > 0 then rows else 0, scr.back.cols), src, view, styler, @none, status, true)
     draw_message(scr, message)
 
 # A new frame: every cell blank, the cursor on the message line until the
@@ -1064,17 +1117,27 @@ pub fn begin_frame(scr: @&Screen)
     scr.cursor_row = if scr.back.rows > 0 then scr.back.rows - 1 else 0
     scr.cursor_col = 0
 
-# A window in rectangle `at`: its text rows, then its status line on the
-# last row. Scrolls `view` so its cursor is on screen; for the `current`
-# window the frame's cursor goes there and the status line names the mode.
-pub fn draw_window<L: LineSource, S: LineStyler>(scr: @&Screen, at: Rect, src: @L, view: @&View, styler: @&S, status: Status, current: bool)
+# The gutter of a window `cols` wide onto a source of `count` lines through
+# `view`: the sign column when `signs` has a mark, then the line numbers.
+pub fn window_gutter(count: i64, cols: i64, view: @View, signs: @Signs) -> i64
+    let sign = signs.width()
+    if sign >= cols
+        return 0
+    sign + gutter_width_for(count, cols - sign, view.cursor_line, view.number)
+
+# A window in rectangle `at`: its text rows, with `signs` in a sign column,
+# then its status line on the last row. Scrolls `view` so its cursor is on
+# screen; for the `current` window the frame's cursor goes there and the
+# status line names the mode.
+pub fn draw_window<L: LineSource, S: LineStyler>(scr: @&Screen, at: Rect, src: @L, view: @&View, styler: @&S, signs: @Signs, status: Status, current: bool)
     if view.wrap
-        draw_window_wrapped(scr, at, src, view, styler, status, current)
+        draw_window_wrapped(scr, at, src, view, styler, signs, status, current)
         return
     let rows: i64 = if at.rows > 1 then at.rows - 1 else 0
     let cols: i64 = at.cols
     let count: i64 = src.line_count()
-    let gutter: i64 = gutter_width_for(count, cols, view.cursor_line, view.number)
+    let gutter: i64 = window_gutter(count, cols, view, signs)
+    let sign: i64 = if gutter > 0 then signs.width() else 0
     let width: i64 = cols - gutter
 
     # The cursor: clamped to the source, then scrolled into view.
@@ -1104,9 +1167,12 @@ pub fn draw_window<L: LineSource, S: LineStyler>(scr: @&Screen, at: Rect, src: @
     for r in 0..rows
         let l = view.top + r
         if l < count
-            draw_number(@&scr.back, at.row + r, at.col, gutter, gutter_number(l, view.cursor_line, view.number), scr.gutter_style())
+            draw_sign(scr, at.row + r, at.col, sign, signs, l)
+            draw_number(@&scr.back, at.row + r, at.col + sign, gutter - sign, gutter_number(l, view.cursor_line, view.number), scr.gutter_style())
             let bytes = src.line(l)
             draw_line(scr, at, r, gutter, l, bytes, view.left, view.left + width, view.source, styler.runs(l, bytes), view.selection)
+            if signs.stops_on(l)
+                mark_stop_row(scr, at, at.row + r)
         else
             scr.back.set(at.row + r, at.col, Cell { ch: '~' as u32, style: scr.filler_style() })
 
@@ -1116,11 +1182,12 @@ pub fn draw_window<L: LineSource, S: LineStyler>(scr: @&Screen, at: Rect, src: @
 # A window in rectangle `at` with soft wrap: each long line takes several
 # screen rows. Scrolls `view` (its `top` line and `wrap_row`) so the cursor
 # is on screen; `left` stays 0 (there is no horizontal scroll).
-fn draw_window_wrapped<L: LineSource, S: LineStyler>(scr: @&Screen, at: Rect, src: @L, view: @&View, styler: @&S, status: Status, current: bool)
+fn draw_window_wrapped<L: LineSource, S: LineStyler>(scr: @&Screen, at: Rect, src: @L, view: @&View, styler: @&S, signs: @Signs, status: Status, current: bool)
     let rows: i64 = if at.rows > 1 then at.rows - 1 else 0
     let cols: i64 = at.cols
     let count: i64 = src.line_count()
-    let gutter: i64 = gutter_width_for(count, cols, view.cursor_line, view.number)
+    let gutter: i64 = window_gutter(count, cols, view, signs)
+    let sign: i64 = if gutter > 0 then signs.width() else 0
     let width: i64 = if cols - gutter > 0 then cols - gutter else 1
     let tab = scr.tab_stop()
     view.left = 0
@@ -1184,10 +1251,13 @@ fn draw_window_wrapped<L: LineSource, S: LineStyler>(scr: @&Screen, at: Rect, sr
                 scr.back.set(at.row + r, at.col, Cell { ch: '~' as u32, style: scr.filler_style() })
             else
                 if wr == 0
-                    draw_number(@&scr.back, at.row + r, at.col, gutter, gutter_number(l, view.cursor_line, view.number), scr.gutter_style())
+                    draw_sign(scr, at.row + r, at.col, sign, signs, l)
+                    draw_number(@&scr.back, at.row + r, at.col + sign, gutter - sign, gutter_number(l, view.cursor_line, view.number), scr.gutter_style())
                 let seg_start = starts.get(wr)
                 let seg_end = if wr + 1 < starts.len() then starts.get(wr + 1) else cells_in(bytes, tab)
                 draw_line(scr, at, r, gutter, l, bytes, seg_start, seg_end, view.source, styler.runs(l, bytes), view.selection)
+                if signs.stops_on(l)
+                    mark_stop_row(scr, at, at.row + r)
                 wr += 1
                 if wr >= starts.len()
                     l += 1
@@ -1259,12 +1329,16 @@ pub fn draw_message(scr: @&Screen, message: StrView)
 # Columns 0..cols of row r: `text` in `style`, the rest of that span blank.
 # The columns after `cols` are left as they were.
 pub fn draw_pane(scr: @&Screen, r: i64, cols: i64, text: StrView, style: Style)
-    if r < 0 or r >= scr.back.rows or cols <= 0
+    draw_pane_at(scr, r, 0, cols, text, style)
+
+# draw_pane from column `col`: columns col..col + cols of row r.
+pub fn draw_pane_at(scr: @&Screen, r: i64, col: i64, cols: i64, text: StrView, style: Style)
+    if r < 0 or r >= scr.back.rows or col < 0 or cols <= 0
         return
-    let n = if cols < scr.back.cols then cols else scr.back.cols
-    for c in 0..n
+    let end = if col + cols < scr.back.cols then col + cols else scr.back.cols
+    for c in col..end
         scr.back.set(r, c, Cell { ch: ' ' as u32, style: style })
-    scr.back.put(r, 0, n, span_from_strview(text), style)
+    scr.back.put(r, col, end, span_from_strview(text), style)
 
 # One column, rows 0..rows, the character `ch`.
 pub fn draw_bar(scr: @&Screen, col: i64, rows: i64, ch: u32, style: Style)
@@ -1304,6 +1378,24 @@ fn gutter_number(l: i64, cursor: i64, mode: NumberMode) -> i64
     if mode == NumberMode.Hybrid
         return if distance == 0 then l + 1 else distance
     0
+
+# Line l's sign in the `width` columns of the sign column from `col` on
+# row r (nothing when it is 0 wide).
+fn draw_sign(scr: @&Screen, r: i64, col: i64, width: i64, signs: @Signs, l: i64)
+    if width == 0
+        return
+    let cell = match signs.sign_of(l)
+        Sign.Blank => Cell { ch: ' ' as u32, style: style_plain() }
+        Sign.Break => Cell { ch: BREAK_SIGN, style: themed_style(scr.theme.break_sign) }
+        Sign.Stop => Cell { ch: STOP_SIGN, style: themed_style(scr.theme.stop_sign) }
+    scr.back.set(r, col, cell)
+
+# Row r of window `at` in the stop background, every column of it.
+fn mark_stop_row(scr: @&Screen, at: Rect, r: i64)
+    for c in at.col..at.col + at.cols
+        var got = scr.back.get(r, c)
+        got.style = scr.stop_style(got.style)
+        scr.back.set(r, c, got)
 
 # Line number n, right-aligned in the gutter's digits, at row r from
 # column `col`, in the gutter's `style`.
@@ -1395,13 +1487,12 @@ pub fn style_match(s: Style) -> Style
     out
 
 # The cell of byte `byte` of line l (its `bytes`), in window `at` drawn
-# through `view` over a source of `count` lines, restyled as a matching
-# bracket (AGAST #4975). Nothing when it is off the window.
-pub fn draw_bracket_match(scr: @&Screen, at: Rect, view: @View, count: i64, l: i64, bytes: [u8], byte: i64)
+# through `view` after a gutter `gutter` wide (window_gutter), restyled as
+# a matching bracket (AGAST #4975). Nothing when it is off the window.
+pub fn draw_bracket_match(scr: @&Screen, at: Rect, view: @View, gutter: i64, l: i64, bytes: [u8], byte: i64)
     let rows: i64 = if at.rows > 1 then at.rows - 1 else 0
     if l < view.top or l >= view.top + rows
         return
-    let gutter = gutter_width_for(count, at.cols, view.cursor_line, view.number)
     let cell = cell_of(@&scr.marks, view.source, l, bytes, byte)
     if cell < view.left or cell >= view.left + at.cols - gutter
         return
