@@ -58,7 +58,7 @@ LAYERS = {
     # row's kLOC stays comparable with reports before 2026-11-26.
     "1b · Native toolchain": ["razm", "rllvm", "rld"],
     "2 · Kernel": ["harland"],
-    "3 · OS / userland": ["indium", "rzsh", "ls"],
+    "3 · OS / userland": ["indium", "rzsh", "ls", "coreutils", "dash"],
     "4 · Desktop": ["prism", "angelo", "iris"],
     # buddhafinger: AGAST project 72 (epic #4782), the editor.
     # deckard: our git. rythoz (Python) and z8 (JavaScript): language runtimes,
@@ -68,7 +68,7 @@ LAYERS = {
     # builder: AGAST project 73 (epic #4783), the CI builder image (no .ritz).
     "Foundation · Server & infra": ["valet", "zeus", "spire", "http", "cryptosec",
                                     "squeeze", "mausoleum", "tome", "goliath",
-                                    "builder", "dns", "ssh"],
+                                    "builder", "dns", "ssh", "grab", "fakelan"],
     "Not a layer (reviews/docs)": ["larb"],
 }
 # Paths that are tracked but are not live code (rz.toml [workspace.exclude]).
