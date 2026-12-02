@@ -943,8 +943,7 @@ class PatternEmitter:
             # angelo loader/ttf.ritz). Reset per arm, recombined at merge.
             _saved_arm_returned = self.has_returned
             self.has_returned = False
-            arm_val = self._emit_expr_with_expected_enum(
-                arm.body, getattr(self, '_expected_enum_name', None))
+            arm_val = self._emit_arm_body(expr, arm.body)
             self.has_returned = _saved_arm_returned
             self._end_diverging_arm(arm.body)
             self._pin_arm_unsigned(arm_val)  # payload bindings still in scope
@@ -1402,8 +1401,7 @@ class PatternEmitter:
             # angelo loader/ttf.ritz). Reset per arm, recombined at merge.
             _saved_arm_returned = self.has_returned
             self.has_returned = False
-            arm_val = self._emit_expr_with_expected_enum(
-                arm.body, getattr(self, '_expected_enum_name', None))
+            arm_val = self._emit_arm_body(expr, arm.body)
             self.has_returned = _saved_arm_returned
             self._end_diverging_arm(arm.body)
             self._pin_arm_unsigned(arm_val)  # `n` still bound (AGAST #3344)

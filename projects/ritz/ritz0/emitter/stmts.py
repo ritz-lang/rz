@@ -705,9 +705,6 @@ class StmtEmitter:
         # A statement's value is discarded (AGAST #2137), and so are a
         # statement match/if's arm values (LARB R69, AGAST #3796).
         self._reject_discarded_tail(stmt.expr)
-        # Check if this is an If expression used as statement
-        if isinstance(stmt.expr, rast.If):
-            return self._emit_if(stmt.expr, discard=True)
         # A bare "{x}" statement is a plain StringLit, not a print
         # (AGAST #2102): only print / eprint interpolate.
-        return self._emit_expr(stmt.expr)
+        return self._emit_unread(stmt.expr)

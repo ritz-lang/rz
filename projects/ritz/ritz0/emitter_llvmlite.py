@@ -817,6 +817,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self._arm_unsigned: Dict[int, Tuple[ir.Value, bool]] = {}
         # Ids of the tails about to land in a `*u8` slot (#2341).
         self._ptr_tails: Set[int] = set()
+        # Ids of the matches being emitted whose value nothing reads: their
+        # `if` arm bodies join no phi (_emit_unread).
+        self._unread_matches: Set[int] = set()
         # AGAST #3225: id(arithmetic node) -> (bits, unsigned) of the integer
         # slot it lands in directly, or None (_register_slot_arith).
         self._slot_arith: Dict[int, Optional[Tuple[int, bool]]] = {}
@@ -8671,6 +8674,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if not self.builder.block.is_terminated and if_expr.then_block.expr:
             if isinstance(if_expr.then_block.expr, rast.If):
                 then_value = self._emit_if(if_expr.then_block.expr, discard)
+            elif discard:
+                then_value = self._emit_unread(if_expr.then_block.expr)
             else:
                 then_value = self._emit_expr_with_expected_enum(
                     if_expr.then_block.expr,
@@ -8700,6 +8705,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             if not self.builder.block.is_terminated and if_expr.else_block.expr:
                 if isinstance(if_expr.else_block.expr, rast.If):
                     else_value = self._emit_if(if_expr.else_block.expr, discard)
+                elif discard:
+                    else_value = self._emit_unread(if_expr.else_block.expr)
                 else:
                     else_value = self._emit_expr_with_expected_enum(
                         if_expr.else_block.expr,
@@ -8834,6 +8841,28 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         return None
 
+    def _emit_unread(self, expr: rast.Expr):
+        """Emit `expr`, whose value nothing reads.  An `if` in that place,
+        or one that is an arm body of a `match` there, joins no phi: its
+        arms needn't agree on a type."""
+        if isinstance(expr, rast.If):
+            return self._emit_if(expr, discard=True)
+        if not isinstance(expr, rast.Match):
+            return self._emit_expr(expr)
+        self._unread_matches.add(id(expr))
+        try:
+            return self._emit_expr(expr)
+        finally:
+            self._unread_matches.discard(id(expr))
+
+    def _emit_arm_body(self, match: rast.Match, body: rast.Expr):
+        """A match arm's value; no value when nothing reads the match's."""
+        if id(match) in self._unread_matches:
+            value = self._emit_unread(body)
+            return ir.Undefined if value is None else value
+        return self._emit_expr_with_expected_enum(
+            body, getattr(self, '_expected_enum_name', None))
+
     def _emit_discarded_tail(self, tail: rast.Expr | None) -> None:
         """A `while` / `for` / `unsafe` body's trailing expression, if the
         body reaches it.  Its value is discarded (AGAST #3749) and, like a
@@ -8845,12 +8874,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             return
         self._temp_frames.append([])
         try:
-            if isinstance(tail, rast.If):
-                # Its arms are not merged either: a unit arm beside a
-                # valued one made a phi of mismatched types (AGAST #4070).
-                self._emit_if(tail, discard=True)
-            else:
-                self._emit_expr(tail)
+            self._emit_unread(tail)
         finally:
             frame = self._temp_frames.pop()
         if frame and not self.builder.block.is_terminated:
