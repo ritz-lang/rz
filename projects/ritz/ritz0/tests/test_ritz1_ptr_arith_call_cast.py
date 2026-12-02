@@ -109,9 +109,10 @@ def test_the_load_is_the_element_width(compile_with, compiler, ty, shape):
     comp, ll, _ = compile_with(compiler, f"ld_{ty}_{shape}", prog)
     assert comp.returncode == 0, comp.stdout + comp.stderr
     body = ll.read_text().split("@main(", 1)[1].split("\n}", 1)[0]
-    # The deref loads through an `inttoptr` of the computed address; the
-    # `p` / `raw` locals are i64 slots and load i64 legitimately.
-    addrs = set(re.findall(r"(%\.\d+) = inttoptr i64 ", body))
+    # The deref loads through the computed address (a `getelementptr i8`,
+    # a `call ptr` or an `inttoptr` of a cast integer); the `p` / `raw`
+    # locals load from their own slots.
+    addrs = set(re.findall(r"(%\.\d+) = (?:inttoptr i64 |getelementptr i8, |call ptr )", body))
     loads = re.findall(r"= load (\S+), ptr (%\.\d+)", body)
     derefs = [t for t, a in loads if a in addrs]
     assert derefs == [LLVM[ty]], body

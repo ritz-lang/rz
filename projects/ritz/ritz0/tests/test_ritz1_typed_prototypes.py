@@ -5,13 +5,12 @@ and called it with i64 for each pointer (`call i32 @memcmp(i64, i64, i64)`).
 LLVM's TargetLibraryInfo matches a libc name only against its prototype, and
 argument attribute inference wants real `ptr` params. So a callee whose
 params and return are all pointers and sized ints is now declared with them
-(`declare i32 @memcmp(ptr, ptr, i64)`) and called the same way, the i64
-value model bridged at the call site by inttoptr / ptrtoint until #73 makes
-pointers native.
+(`declare i32 @memcmp(ptr, ptr, i64)`) and called the same way.  Since #73
+a pointer is a `ptr` value throughout, so the call passes and receives the
+`ptr`s it computes, with no cast on either side.
 
-What does not change: a callee this .ll defines (its `define` keeps ritz1's
-i64 signature, so the call must too); a callee with any other param or
-return kind (struct, bool, float, `@T`, `@&T`) keeps the `(...)` declare;
+What does not change: a callee with any other param or return kind
+(struct, bool, float, `@T`, `@&T`) keeps the `(...)` declare;
 every declare stays "no-builtins" (#1985), which
 test_ritz1_o2_libc_names.py's -O2 realloc check now exercises for real.
 """
@@ -175,15 +174,15 @@ def test_call_sites_pass_ptr_and_take_ptr_back(request, tmp_path, compiler):
             args = call[call.index(f"@{name}(") + len(name) + 2:].rstrip(")")
             kinds = [a.split(" ")[0] for a in args.split(", ")]
             assert kinds == params, call
-            # Each `ptr` operand is the inttoptr of an i64 value.
+            # No `ptr` operand is an integer cast back to an address.
             for arg in args.split(", "):
                 if arg.startswith("ptr "):
                     reg = re.escape(arg.split(" ")[1])
-                    assert re.search(rf"^\s*{reg} = inttoptr i64 ", ir, re.M), call
-    # A pointer result comes back into the i64 value model.
+                    assert not re.search(rf"^\s*{reg} = inttoptr ", ir, re.M), call
+    # A pointer result stays the `ptr` it is.
     m = re.search(r"^\s*(%\S+) = call ptr @malloc\(", ir, re.M)
     assert m, ir
-    assert re.search(rf"= ptrtoint ptr {re.escape(m.group(1))} to i64", ir), ir
+    assert not re.search(rf"= ptrtoint ptr {re.escape(m.group(1))} to i64", ir), ir
 
 
 @pytest.mark.parametrize("compiler", COMPILERS)
@@ -195,12 +194,12 @@ def test_other_param_kinds_keep_the_untyped_declare(request, tmp_path, compiler)
 
 
 @pytest.mark.parametrize("compiler", COMPILERS)
-def test_a_callee_this_file_defines_keeps_its_i64_signature(
+def test_a_callee_this_file_defines_takes_ptr(
         request, tmp_path, compiler):
     ir = _emit(request, compiler, tmp_path, name="r4853lib.ritz")
-    assert re.search(r"^define [^\n]*@lib_self_call\(i64 ", ir, re.M), ir
+    assert re.search(r"^define [^\n]*ptr @lib_self_call\(ptr ", ir, re.M), ir
     calls = _calls(ir, "lib_self_call")
-    assert calls and all("@lib_self_call(i64 " in c for c in calls), calls
+    assert calls and all("@lib_self_call(ptr " in c for c in calls), calls
     assert not re.search(r"^declare [^\n]*@lib_self_call\(", ir, re.M), ir
 
 

@@ -377,9 +377,9 @@ def test_ritz1_already_working_forms(ritz1_bin, tmp_path, name):
 
 @pytest.mark.integration
 def test_ritz1_ptr_param_from_addr_is_not_cast(ritz1_bin, tmp_path):
-    """`@x` is already i64: the `*T` coercion must not ptrtoint it again."""
+    """`@x` is the slot's `ptr`, which a `*T` param takes with no cast."""
     comp, ll = _compile("ritz1_bootstrap", tmp_path, "addr_ir", WORKING["addr_into_ptr_param"])
     assert comp.returncode == 0, comp.stdout[-2000:]
-    main_ir = ll.read_text().split("define i32 @main", 1)[1]
-    assert "ptrtoint ptr" in main_ir  # the `@x` itself
-    assert main_ir.count("ptrtoint ptr") == 1, main_ir
+    main_ir = ll.read_text().split("define i32 @main", 1)[1].split("\n}", 1)[0]
+    assert "ptrtoint" not in main_ir, main_ir
+    assert "inttoptr" not in main_ir, main_ir
