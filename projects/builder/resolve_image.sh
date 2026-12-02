@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Print a local builder image ref for a commit's compiler sources (AGAST
 # #4834), for a host step that wants the image's ritz1 rather
-# than one of its own: Indium's initramfs staging builds Buddhafinger with
-# it (projects/indium/tools/stage_initramfs.sh).
+# than one of its own: `rz-builder os` builds the OS layer with it
+# (README.md, "The OS layer").
 #
 #   resolve_image.sh [<commit>]       <commit> defaults to HEAD
 #

@@ -11,12 +11,13 @@
 # initramfs.pkgs: one package per line, `#` starts a comment, then optional
 # fields:
 #
-#   compiler=ritz1_bootstrap             build it with ritz1_bootstrap whatever COMPILER says:
-#                              the package builds with a ritz1_bootstrap compiler only
-#                              (Buddhafinger, #4813). Built on this host, as
-#                              every other entry is (AGAST #5039; until then
-#                              the builder image's ritz1, which is
-#                              now only the bootstrap's fixed-point check).
+#   compiler=ritz1_bootstrap   the package needs a ritz1 compiler (Buddhafinger,
+#                              #4813): when COMPILER is ritz0 or unset it is
+#                              built with ritz1_bootstrap instead. Any ritz1
+#                              compiler builds it as itself, so an OS built
+#                              with ritz1 (the builder image's, which ships
+#                              no other) needs neither ritz0 nor
+#                              ritz1_bootstrap.
 #   bin=SRC[:DEST]             stage SRC.elf as DEST.elf in <bin-dir>
 #                              (/bin/DEST); repeatable. Naming any bin= means
 #                              only the named ELFs are staged: Buddhafinger's
@@ -39,15 +40,15 @@
 #                    with a note instead of failing
 #   --check-compiler NAME
 #                    every staged ELF's manifest must name NAME, or its
-#                    entry's compiler= (test_tier1_boot.sh's COMPILER); a
-#                    compiler= entry's manifest is checked against it always
+#                    entry's compiler= where that applies (test_tier1_boot.sh's
+#                    COMPILER); an applied compiler= is checked always
 #   --build-only     build every package, stage nothing: a boot script
 #                    builds before its checks and stages (--no-build) into
 #                    its work dir later
 #   --list           print each entry's package name, one per line
 #
-# Whenever a build here uses ritz1 (a compiler=ritz1_bootstrap entry, or COMPILER=
-# ritz1_bootstrap), ritz1_bootstrap is brought up to date first, once:
+# Whenever a build here uses ritz1_bootstrap (an applied compiler= entry, or
+# COMPILER=ritz1_bootstrap), it is brought up to date first, once:
 # `make -C projects/ritz ritz1_bootstrap`, a no-op when it is current, so a
 # stale ritz1_bootstrap never builds the image.
 #
@@ -113,6 +114,12 @@ fi
 
 # Each entry's package, compiler pin and bin=/test= fields, checked before
 # any build: a bad entry fails before ritz1_bootstrap or anything else is built.
+# A pin stands in only for ritz0, which can't build a pinned package.
+case "${COMPILER:-ritz0}" in
+    ritz0) pins_apply=1 ;;
+    *) pins_apply=0 ;;
+esac
+
 PKG=() PIN=() BINS=() TESTS=()
 for e in "${ENTRIES[@]}"; do
     set -- $e
@@ -120,7 +127,7 @@ for e in "${ENTRIES[@]}"; do
     pin="" bins="" tests=""
     for f in "$@"; do
         case "$f" in
-            compiler=ritz1_bootstrap) pin=ritz1_bootstrap ;;
+            compiler=ritz1_bootstrap) [ "$pins_apply" -eq 1 ] && pin=ritz1_bootstrap ;;
             compiler=*) echo "FAIL: $pkg: $f: only compiler=ritz1_bootstrap can be pinned"; exit 1 ;;
             bin=?*) bins="$bins ${f#bin=}" ;;
             test=?*) tests="$tests ${f#test=}" ;;
@@ -182,8 +189,8 @@ for i in "${!PKG[@]}"; do
     pkg="${PKG[$i]}" pin="${PIN[$i]}"
     read -ra bins <<< "${BINS[$i]}"
     read -ra tests <<< "${TESTS[$i]}"
-    # A pinned entry's manifest must always name its pin: the stale
-    # build/debug of another compiler's build must never pass as it.
+    # An applied pin's manifest must always name it: the stale build/debug
+    # of another compiler's build must never pass as it.
     want="${pin:-$check}"
     compiler="${pin:-${COMPILER:-}}"
 

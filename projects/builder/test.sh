@@ -30,6 +30,10 @@
 #   - a package that does not compile exits non-zero, with summary.json ok false;
 #   - with the commit's tree mounted as RZ_ROOT, an in-tree package outside
 #     projects/ builds with the image's compiler and the mount is unchanged;
+#   - `rz-builder os --tree <commit>` on that mounted tree writes
+#     out/ritz1/debug/ with a MANIFEST naming the image's ritz1 sha256, the
+#     commit, the kernel, the loader and the initramfs; the mount is
+#     unchanged, and `os` without --tree exits 2;
 #   - no package argument exits 2;
 #   - `rz build --all --compiler ritz1` builds every package the
 #     image ships, so the shipped sources are complete;
@@ -386,6 +390,43 @@ else
     bad "mounted workspace rc=$ws_rc ritz1=$ws_ritz1 (want $sha) mount-unchanged=$([[ $ws_before == "$ws_after" ]] && echo yes || echo no)"
     sed 's/^/     | /' "$work/ws-entry.log" | tail -30
 fi
+
+# `rz-builder os` (AGAST #5070): the same mounted tree's OS layer, built
+# with the image's toolchain alone into /out/ritz1/debug/. Its MANIFEST
+# names the image's ritz1 by sha256, the tree by --tree, and the kernel,
+# the loader and the initramfs; the mount is still unchanged.
+mkdir -p "$work/os-out"
+set +e
+docker run --rm --network=none --security-opt seccomp=unconfined \
+    -e RZ_ROOT=/ws -v "$work/ws:/ws:ro" -v "$work/os-out:/out" \
+    "$tag" os --tree "$commit" >"$work/os-entry.log" 2>&1
+os_rc=$?
+set -e
+os_after=$(find "$work/ws" -type f -print0 | sort -z | xargs -0 sha256sum)
+os_manifest=$(python3 - "$work/os-out/ritz1/debug/MANIFEST" <<'PY' 2>/dev/null || echo missing
+import json, sys
+m = json.load(open(sys.argv[1]))
+files = m["files"]
+staged = any(f.startswith("initramfs/") for f in files)
+print(m["compiler"], m["compiler_sha256"], m["source_tree"],
+      "harland.elf" in files and "BOOTX64.EFI" in files and staged)
+PY
+)
+if [[ $os_rc -eq 0 && $os_manifest == "ritz1 $sha $commit True" && $ws_before == "$os_after" ]]; then
+    ok "rz-builder os: out/ritz1/debug/MANIFEST names the image's ritz1 and $commit, mount unchanged"
+else
+    bad "rz-builder os rc=$os_rc MANIFEST='$os_manifest' (want 'ritz1 $sha $commit True')" \
+        "mount-unchanged=$([[ $ws_before == "$os_after" ]] && echo yes || echo no)"
+    sed 's/^/     | /' "$work/os-entry.log" | tail -30
+fi
+set +e
+docker run --rm --network=none --security-opt seccomp=unconfined \
+    -e RZ_ROOT=/ws -v "$work/ws:/ws:ro" -v "$work/os-out:/out" \
+    "$tag" os >"$work/os-usage.log" 2>&1
+os_usage_rc=$?
+set -e
+[[ $os_usage_rc -eq 2 ]] && ok "rz-builder os without --tree exits 2" \
+    || bad "rz-builder os without --tree exited $os_usage_rc, want 2"
 
 set +e
 docker run --rm --network=none --security-opt seccomp=unconfined \
