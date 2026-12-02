@@ -233,7 +233,10 @@ run_serve_nic() {
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 s.bind(("127.0.0.1", 0))
 print(s.getsockname()[1])')
+        # The hostfwd accepts connects before the guest listens, and a SYN
+        # that beats the listener is answered with a RST: wait for it.
         python3 -I "$SCRIPT_DIR/tcp_clients.py" --port "$hport" \
+            --ready-log "$serial" --ready-line "[tcp_serve_test] listening" \
             >"$fixture_log" 2>&1 &
         tool_pid=$!
         netargs=(-netdev "user,id=nic0,hostfwd=tcp:127.0.0.1:$hport-:$SERVE_PORT" -device "$nic_dev")
@@ -288,6 +291,7 @@ print(*(x.getsockname()[1] for x in s))')
         [ "$trc" -eq 0 ] || fail "tcp_clients.py exited $trc"
         grep -aqF "[tcp-clients] 20/20 ok" "$fixture_log" || fail "not all 20 clients verified"
         grep -aqF "[tcp-clients] sentinel ok" "$fixture_log" || fail "no sentinel"
+        grep -aqF "[tcp_serve_test] drops_no_listener 0" "$serial" || fail "netd refused a client's SYN before the listener existed"
     else
         grep -aqF "syn flood sent 1000" "$fixture_log" || fail "the flood was not sent"
         grep -aqF "flood normal connect ok" "$fixture_log" || fail "the post-flood connect did not verify"

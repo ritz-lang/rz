@@ -8,7 +8,15 @@ A final sentinel connection sends `DONE`, the guest's stop signal, so the
 guest can then check netd's connection table is empty and report PASS.
 
     tcp_clients.py --port HOSTPORT [--clients 20] [--bytes 65536]
+                   [--ready-log SERIAL --ready-line TEXT]
                    [--connect-timeout 120] [--io-timeout 90]
+
+A hostfwd accepts the host's connect as soon as QEMU starts, long before
+the guest listens: the SYN slirp then sends the guest is refused with a
+RST, and slirp closes the host socket under the client's unread bytes,
+which the client sees as ECONNRESET after connect() succeeded. With
+--ready-log the clients start only once the guest's serial log holds
+--ready-line, its "listening" report.
 
 One `[tcp-clients] ... ok` line per milestone; exit 0 only when all the
 clients and the sentinel verified.
@@ -30,12 +38,27 @@ def pattern(n: int) -> bytes:
     return bytes(i & 0xFF for i in range(n))
 
 
-def connect_retry(port: int, deadline: float) -> socket.socket:
-    """A connection to the hostfwd, retried until the guest listens.
+def wait_ready(log: str, line: str, deadline: float) -> bool:
+    """True once `line` appears in the file `log`, False at the deadline."""
+    want = line.encode()
+    while time.monotonic() < deadline:
+        try:
+            with open(log, "rb") as f:
+                if want in f.read():
+                    return True
+        except FileNotFoundError:
+            pass
+        time.sleep(0.1)
+    return False
 
-    A connection refused means the guest is not listening yet; once it is,
-    a dropped SYN makes connect() block while the kernel retransmits, so
-    this loop does not spawn a new four-tuple for every retry.
+
+def connect_retry(port: int, deadline: float) -> socket.socket:
+    """A connection to the hostfwd, retried until QEMU accepts it.
+
+    A connection refused means QEMU has not opened the hostfwd yet. A
+    successful connect says nothing about the guest (see the module doc);
+    a dropped SYN after that makes connect() block while the kernel
+    retransmits, so this loop does not spawn a new four-tuple per retry.
     """
     while True:
         try:
@@ -118,11 +141,22 @@ def main() -> int:
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--clients", type=int, default=20)
     parser.add_argument("--bytes", type=int, default=65536)
+    parser.add_argument("--ready-log", help="the guest serial log to watch")
+    parser.add_argument("--ready-line", default="[tcp_serve_test] listening",
+                        help="the --ready-log text that means the guest listens")
+    parser.add_argument("--ready-timeout", type=float, default=240.0)
     parser.add_argument("--connect-timeout", type=float, default=120.0)
     parser.add_argument("--io-timeout", type=float, default=90.0)
     args = parser.parse_args()
 
     want = pattern(args.bytes)
+    if args.ready_log is not None:
+        ready_by = time.monotonic() + args.ready_timeout
+        if not wait_ready(args.ready_log, args.ready_line, ready_by):
+            print(f"[tcp-clients] guest never reported {args.ready_line!r}", flush=True)
+            print("[tcp-clients] FAILED", flush=True)
+            return 1
+        print("[tcp-clients] guest listening", flush=True)
     deadline = time.monotonic() + args.connect_timeout
     results: list[str | None] = [None] * args.clients
 
