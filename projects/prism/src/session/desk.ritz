@@ -8,6 +8,11 @@
 # `harland`, whose password is its name. Once it opens, the shell on the
 # pty owns the line: the session draws what the shell sends and never edits
 # or echoes text itself.
+#
+# The shell can also ask for a guest tile: a private OSC names the guest,
+# and the session splits the screen into the terminal and that guest's
+# surface. A layout change resizes the guest, as a window's resize event
+# does.
 
 import ritzlib.ct { ct_eq }
 import ritzlib.span { Span }
@@ -17,8 +22,11 @@ import ritzlib.strview { StrView }
 import types.rect { Rect }
 import backend.scanout { Scanout }
 import input.keyboard { ScrollKey, SequenceMatch, scroll_sequence }
+import session.cube_surface { CubeSurface, cube_paint }
 import session.font { Face, face_for }
+import session.guest_osc { GuestOsc }
 import session.heading { HEAD_W, HEAD_H, head_coverage }
+import session.layout { Layout, content_rect }
 import session.tile { CANVAS, TILE_BG, TILE_BORDER, Tile, inner_rect }
 import term.cell { ATTR_BOLD, ATTR_REVERSE, ATTR_UNDERLINE, Cell }
 import term.screen { Cells, RowRange }
@@ -53,6 +61,9 @@ const KEY_ESC: u8 = 0x1B
 # The bytes a terminal's backspace key sends.
 const KEY_BS: u8 = 0x08
 const KEY_DEL: u8 = 0x7F
+# Ctrl-T swaps the split's orientation while a guest tile is up. The
+# compositor reads it before the shell does (boot's forward_keys).
+const KEY_LAYOUT: u8 = 0x14
 
 # The screen that is up.
 pub enum Phase
@@ -109,31 +120,37 @@ pub struct Session
     key_buf: [8]u8          # a scroll sequence arriving from the tty
     key_len: i64
     stale: bool             # the whole screen must be painted, not only dirty rows
+    layout: Layout          # one tile, or the terminal and a guest split
+    guest: CubeSurface      # the cube tile's surface; idle until `guest_on`
+    guest_on: bool
+    guest_dirty: bool       # the guest tile must be painted again
+    osc: GuestOsc           # the shell's partial guest request, across reads
 
 impl Session
     # A session for a width-by-height screen, showing the splash.
     pub fn new(width: i64, height: i64) -> Session
         let w: i64 = clamp(width, 1, MAX_EDGE)
         let h: i64 = clamp(height, 1, MAX_EDGE)
-        let face: Face = face_for(w)
-        let inner: Rect = inner_rect(w, h)
-        let inner_w: i64 = inner.right() as i64 - inner.left() as i64
-        let inner_h: i64 = inner.bottom() as i64 - inner.top() as i64
-        let cols: i64 = clamp(inner_w / face.cell_w(), 1, MAX_COLS)
-        let rows: i64 = clamp(inner_h / face.cell_h(), 1, MAX_ROWS)
-        Session {
+        var s: Session = Session {
             phase: Phase.Splash,
             width: w,
             height: h,
-            face: face,
-            grid_x: inner.left() as i64,
-            grid_y: inner.top() as i64,
-            cells: Cells.new(cols, rows),
+            face: face_for(w),
+            grid_x: 0,
+            grid_y: 0,
+            cells: Cells.new(1, 1),
             pass: Secret { bytes: [0; PASS_MAX], len: 0 },
             key_buf: [0; 8],
             key_len: 0,
-            stale: true
+            stale: true,
+            layout: Layout.Single,
+            guest: CubeSurface.new(),
+            guest_on: false,
+            guest_dirty: false,
+            osc: GuestOsc.new()
         }
+        s.reflow()
+        s
 
     pub fn phase(self: @Session) -> Phase
         self.phase
@@ -148,30 +165,85 @@ impl Session
     # Resize the session to a width-by-height screen, keeping the terminal's
     # scrollback and repainting everything.
     pub fn resize(self: @&Session, width: i64, height: i64)
-        let w: i64 = clamp(width, 1, MAX_EDGE)
-        let h: i64 = clamp(height, 1, MAX_EDGE)
-        let face: Face = face_for(w)
-        let inner: Rect = inner_rect(w, h)
+        self.width = clamp(width, 1, MAX_EDGE)
+        self.height = clamp(height, 1, MAX_EDGE)
+        self.reflow()
+
+    # Lay the tiles out for the screen: the terminal's grid comes from its
+    # pane's content rect, and a guest tile gets a resize event with its own.
+    fn reflow(self: @&Session)
+        self.face = face_for(self.width)
+        let term: Rect = self.layout.pane(0, self.width, self.height)
+        let inner: Rect = content_rect(term)
         let inner_w: i64 = inner.right() as i64 - inner.left() as i64
         let inner_h: i64 = inner.bottom() as i64 - inner.top() as i64
-        let cols: i64 = clamp(inner_w / face.cell_w(), 1, MAX_COLS)
-        let rows: i64 = clamp(inner_h / face.cell_h(), 1, MAX_ROWS)
-        self.width = w
-        self.height = h
-        self.face = face
+        let cols: i64 = clamp(inner_w / self.face.cell_w(), 1, MAX_COLS)
+        let rows: i64 = clamp(inner_h / self.face.cell_h(), 1, MAX_ROWS)
         self.cells.resize(cols, rows)
+        if self.guest_on
+            let guest: Rect = content_rect(self.layout.pane(1, self.width, self.height))
+            self.guest.resize(guest.width as i64, guest.height as i64)
+            self.guest_dirty = true
         self.place_grid()
         self.stale = true
 
     # Point the text grid at this phase's surface: the login form under the
-    # product word, or the terminal tile's inner rect.
+    # product word, the terminal tile, or the terminal pane of a split.
     fn place_grid(self: @&Session)
         let origin: Rect = match self.phase
             Splash => inner_rect(self.width, self.height)
             Login => login_origin(self.width, self.height)
-            Terminal => inner_rect(self.width, self.height)
+            Terminal => self.terminal_origin()
         self.grid_x = origin.left() as i64
         self.grid_y = origin.top() as i64
+
+    # Where the terminal's text grid starts: a split gives it the first
+    # pane's content rect instead of the whole tile.
+    fn terminal_origin(self: @Session) -> Rect
+        if self.guest_on
+            return content_rect(self.layout.pane(0, self.width, self.height))
+        inner_rect(self.width, self.height)
+
+    # --- Guest tile ---
+
+    # Whether a guest tile shares the screen with the terminal.
+    pub fn has_guest(self: @Session) -> bool
+        self.guest_on
+
+    # The current tiling layout.
+    pub fn layout(self: @Session) -> Layout
+        self.layout
+
+    # The cube surface's raster square, for a caller that drives its angle.
+    pub fn guest_side(self: @Session) -> i64
+        self.guest.side()
+
+    # Split the layout: the terminal takes one pane and the cube the other.
+    # Does nothing when a guest is already up.
+    pub fn start_guest(self: @&Session)
+        if self.guest_on
+            return
+        self.guest_on = true
+        self.layout = Layout.Columns
+        self.guest.set_yaw(0.0)
+        self.reflow()
+
+    # The compositor's key while a guest tile is up: Ctrl-T swaps the split.
+    # True when consumed, so boot does not forward it to the shell.
+    pub fn guest_key(self: @&Session, b: u8) -> bool
+        if b == KEY_LAYOUT and self.guest_on
+            self.layout = self.layout.cycled()
+            self.reflow()
+            return true
+        false
+
+    # Turn the cube to `yaw` and draw it; the caller paints next.
+    pub fn spin_guest(self: @&Session, yaw: f64)
+        if not self.guest_on
+            return
+        self.guest.set_yaw(yaw)
+        self.guest.render()
+        self.guest_dirty = true
 
     # The number of lines in the terminal's scrollback.
     pub fn history_len(self: @Session) -> i64
@@ -279,10 +351,15 @@ impl Session
     pub fn needs_paint(self: @Session) -> bool
         self.stale
 
+
     # Raw bytes from the shell on the pty: drawn as a terminal draws them,
-    # escape sequences and all. The caller paints.
+    # escape sequences and all, except a guest request, which names a guest
+    # and is answered with a split tile. The caller paints.
     pub fn show_stream(self: @&Session, output: StrView)
-        self.cells.write(output)
+        for b in output
+            if self.osc.feed(@&self.cells, b)
+                if self.phase == Phase.Terminal
+                    self.start_guest()
 
     fn layout_login(self: @&Session, denied: bool)
         self.place_grid()
@@ -384,20 +461,58 @@ fn paint_word<S: Scanout>(s: @Session, out: @&S, bar_y: i64)
     paint_heading_at(out, x0, y0)
 
 fn paint_cells<S: Scanout>(s: @&Session, out: @&S)
+    if s.guest_on
+        paint_split(s, out)
+        return
     var rows: RowRange = s.cells.take_dirty()
     if s.stale
-        paint_tile(s, out)
+        paint_canvas_tile(s, out)
         rows = RowRange { lo: 0, hi: s.cells.rows() }
+    paint_rows(s, out, rows)
+
+# The terminal and a guest tile in their panes: the canvas and both tiles on a
+# full paint, otherwise only the terminal rows and the cube that changed.
+fn paint_split<S: Scanout>(s: @&Session, out: @&S)
+    let term: Rect = s.layout.pane(0, s.width, s.height)
+    let guest: Rect = s.layout.pane(1, s.width, s.height)
+    var rows: RowRange = s.cells.take_dirty()
+    if s.stale
+        out.fill_rect(0, 0, s.width, s.height, CANVAS)
+        paint_tile_rect(out, term)
+        paint_tile_rect(out, guest)
+        rows = RowRange { lo: 0, hi: s.cells.rows() }
+    paint_rows(s, out, rows)
+    if s.stale or s.guest_dirty
+        paint_guest(s, out, guest)
+        s.guest_dirty = false
+
+fn paint_rows<S: Scanout>(s: @&Session, out: @&S, rows: RowRange)
     for row in rows.lo..rows.hi
         for col in 0..s.cells.cols()
             paint_cell(s, out, row, col, TILE_BG)
 
-# The canvas, the tile's fill and its rounded rim. Away from the corners the
-# tile is a plain 1px ring around a fill, so those are three rect fills and
-# only the four corner squares are decided pixel by pixel.
-fn paint_tile<S: Scanout>(s: @&Session, out: @&S)
-    let tile: Tile = Tile.new(s.width, s.height)
+# The cube in its pane's content rect: the tile fill first, so the previous
+# frame's pixels do not show around the new one.
+fn paint_guest<S: Scanout>(s: @&Session, out: @&S, pane: Rect)
+    let content: Rect = content_rect(pane)
+    let x: i64 = content.left() as i64
+    let y: i64 = content.top() as i64
+    let w: i64 = content.width as i64
+    let h: i64 = content.height as i64
+    out.fill_rect(x, y, w, h, TILE_BG)
+    s.guest.render()
+    cube_paint(@s.guest, out, x, y, w, h)
+
+# The single-tile screen: the canvas and its one tile.
+fn paint_canvas_tile<S: Scanout>(s: @&Session, out: @&S)
     out.fill_rect(0, 0, s.width, s.height, CANVAS)
+    paint_tile_rect(out, s.layout.pane(0, s.width, s.height))
+
+# A pane's fill and its rounded rim. Away from the corners the tile is a plain
+# 1px ring around a fill, so those are three rect fills and only the four
+# corner squares are decided pixel by pixel.
+fn paint_tile_rect<S: Scanout>(out: @&S, rect: Rect)
+    let tile: Tile = Tile.from_rect(rect)
     out.fill_rect(tile.left(), tile.top(), tile.width(), tile.height(), TILE_BORDER)
     out.fill_rect(tile.left() + 1, tile.top() + 1, tile.width() - 2, tile.height() - 2, TILE_BG)
     paint_corners(@tile, out)

@@ -1,0 +1,145 @@
+# The shell's request for a guest tile, read off its terminal output.
+#
+# The request is a private OSC: ESC ] 5465 ; name, ended by BEL or by ST
+# (ESC backslash). It is how a command running on the shell's pty asks the
+# session for a tile beside the terminal; `vkcube` names the cube. Every
+# other byte, including another program's OSC, goes to the terminal in the
+# order it arrived.
+
+import ritzlib.strview { StrView }
+
+import term.screen { Cells }
+
+# The terminator bytes and the private number's prefix.
+const BEL: u8 = 0x07
+const ESC: u8 = 0x1B
+const OSC_PREFIX: StrView = "\e]5465;"
+const VKCUBE: StrView = "vkcube"
+# The longest guest name accepted; a longer payload is not a request.
+const NAME_MAX: i64 = 16
+
+# Where one stream's scan is.
+enum Scan
+    Plain       # no guest request in progress
+    Prefix      # matching ESC ] 5465 ;
+    Name        # collecting the guest name
+    NameEsc     # an ESC in the name: an ST's first byte, or not ours
+
+# How the request ended: BEL, or ST (ESC backslash).
+enum End
+    Bel
+    St
+
+# A stream's partial request, kept across reads because a pty chunk can end
+# anywhere inside one.
+pub struct GuestOsc
+    scan: Scan
+    buf: [NAME_MAX]u8       # the prefix matched, then the name
+    len: i64
+
+impl GuestOsc
+    pub fn new() -> GuestOsc
+        GuestOsc { scan: Scan.Plain, buf: [0; NAME_MAX], len: 0 }
+
+    # One byte of terminal output. Bytes that are not a request are written
+    # to `cells` in order; true when this byte completed a `vkcube` request,
+    # which the caller answers by giving the cube a tile.
+    pub fn feed(self: @&GuestOsc, cells: @&Cells, b: u8) -> bool
+        match self.scan
+            Plain => self.feed_plain(cells, b)
+            Prefix => self.feed_prefix(cells, b)
+            Name => self.feed_name(cells, b)
+            NameEsc => self.feed_name_esc(cells, b)
+
+    fn feed_plain(self: @&GuestOsc, cells: @&Cells, b: u8) -> bool
+        if b != ESC
+            cells.write_byte(b)
+            return false
+        self.buf[0] = b
+        self.len = 1
+        self.scan = Scan.Prefix
+        false
+
+    # A byte of the prefix. A mismatch hands the terminal the bytes before
+    # the longest suffix that could still start a request, so an unrelated
+    # escape sequence is neither eaten nor reordered.
+    fn feed_prefix(self: @&GuestOsc, cells: @&Cells, b: u8) -> bool
+        self.buf[self.len] = b
+        self.len += 1
+        loop
+            if self.prefix_matches()
+                if self.len == OSC_PREFIX.len
+                    self.scan = Scan.Name
+                    self.len = 0
+                return false
+            cells.write_byte(self.buf[0])
+            self.shift()
+            if self.len == 0
+                self.scan = Scan.Plain
+                return false
+
+    fn prefix_matches(self: @GuestOsc) -> bool
+        for i in 0..self.len
+            if self.buf[i] != OSC_PREFIX.get(i)
+                return false
+        true
+
+    fn shift(self: @&GuestOsc)
+        let last: i64 = self.len - 1
+        for i in 0..last
+            self.buf[i] = self.buf[i + 1]
+        self.len -= 1
+
+    fn feed_name(self: @&GuestOsc, cells: @&Cells, b: u8) -> bool
+        if b == BEL
+            return self.finish(cells, End.Bel)
+        if b == ESC
+            self.scan = Scan.NameEsc
+            return false
+        if self.len >= NAME_MAX
+            self.flush(cells)
+            return false
+        self.buf[self.len] = b
+        self.len += 1
+        false
+
+    fn feed_name_esc(self: @&GuestOsc, cells: @&Cells, b: u8) -> bool
+        if b == '\\'
+            return self.finish(cells, End.St)
+        # Not an ST: give the terminal the ESC too, then read this byte as
+        # ordinary output.
+        self.flush(cells)
+        cells.write_byte(ESC)
+        self.feed(cells, b)
+
+    # The name is complete. `vkcube` is the request answered; anything else
+    # is another program's use of the number and is left to the terminal.
+    fn finish(self: @&GuestOsc, cells: @&Cells, end: End) -> bool
+        if self.name_is(VKCUBE)
+            self.scan = Scan.Plain
+            self.len = 0
+            return true
+        self.flush(cells)
+        match end
+            Bel => cells.write_byte(BEL)
+            St =>
+                cells.write_byte(ESC)
+                cells.write_byte('\\')
+        false
+
+    fn name_is(self: @GuestOsc, want: StrView) -> bool
+        if self.len != want.len
+            return false
+        for i in 0..self.len
+            if self.buf[i] != want.get(i)
+                return false
+        true
+
+    # Hand the terminal the prefix and name it has not seen; the rest of the
+    # sequence (and its terminator) streams through normally.
+    fn flush(self: @&GuestOsc, cells: @&Cells)
+        cells.write(OSC_PREFIX)
+        for i in 0..self.len
+            cells.write_byte(self.buf[i])
+        self.scan = Scan.Plain
+        self.len = 0
