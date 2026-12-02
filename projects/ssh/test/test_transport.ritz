@@ -18,7 +18,9 @@ import ritzlib.result { Result }
 import ritzlib.span { span_from_strview, span_from_vec, span_of_bytes }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
+import ritzlib.testlib { buf_eq }
 
+import ssh.known_hosts { Entry }
 import ssh.transport {
     HostPolicy, Rng, Transport, TransportError, TransportEvent, start
 }
@@ -185,11 +187,12 @@ fn server_reply(client_kexinit: [u8], client_ecdh: [u8], server_init: Vec<u8>, t
     ok(writer.write_string(span_from_vec<u8>(@signature)))
     writer.into_vec()
 
-[[test]]
-fn test_transport_completes_a_fixed_handshake() -> i32
-    var rng: FixedRng = FixedRng { next: 1 }
+# Play the server through a whole key exchange with `transport`. Returns
+# false, having failed the calling test, when the client's messages are
+# missing.
+[[test_helper]]
+fn play_handshake(transport: @&Transport<FixedRng>) -> bool
     let server_init: Vec<u8> = server_kexinit("aes128-gcm@openssh.com", true)
-    var transport: Transport<FixedRng> = start(rng, HostPolicy.AcceptAny, 0).unwrap()
     transport.feed(SERVER_VERSION_LINE.as_bytes())
     let framed_kexinit: Vec<u8> = frame(span_from_vec<u8>(@server_init))
     transport.feed(span_from_vec<u8>(@framed_kexinit))
@@ -200,12 +203,12 @@ fn test_transport_completes_a_fixed_handshake() -> i32
         Some(payload) => payload
         None =>
             assert false, "the client sends KEXINIT"
-            return 1
+            return false
     let client_ecdh: Vec<u8> = match client_message(span_from_vec<u8>(@first_output), 30)
         Some(payload) => payload
         None =>
             assert false, "the client sends ECDH_INIT"
-            return 1
+            return false
     assert client_ecdh.len == 37, "message type, length and 32-byte point"
 
     let reply: Vec<u8> = server_reply(
@@ -220,7 +223,14 @@ fn test_transport_completes_a_fixed_handshake() -> i32
     let framed_newkeys: Vec<u8> = frame(span_of_bytes<[1]u8>(@&newkeys))
     transport.feed(span_from_vec<u8>(@framed_newkeys))
     transport.advance(10).unwrap()
+    true
 
+[[test]]
+fn test_transport_completes_a_fixed_handshake() -> i32
+    var rng: FixedRng = FixedRng { next: 1 }
+    var transport: Transport<FixedRng> = start(rng, HostPolicy.AcceptAny, 0).unwrap()
+    if not play_handshake(@&transport)
+        return 1
     assert transport.established(), "the keys are established"
     let second_output: Vec<u8> = transport.take_output()
     match client_message(span_from_vec<u8>(@second_output), 21)
@@ -236,13 +246,39 @@ fn test_transport_completes_a_fixed_handshake() -> i32
                 match event
                     TransportEvent.VersionExchanged => saw_version = true
                     TransportEvent.KeyEstablished => saw_keys = true
-                    TransportEvent.HostKeyUnknown(_) => pass
+                    TransportEvent.HostKeyUnknown(_, _) => pass
                     TransportEvent.NeedRekey => pass
                     TransportEvent.Packet(_, _) => pass
                     TransportEvent.Disconnected(_, _) => pass
             None => break
     assert saw_version, "VersionExchanged"
     assert saw_keys, "KeyEstablished"
+    0
+
+[[test]]
+fn test_transport_reports_an_unknown_host_key_with_its_blob() -> i32
+    let entries: Vec<Entry> = vec_new<Entry>()
+    let policy: HostPolicy = HostPolicy.Pinned { host: "new.example", port: 22, entries: @entries }
+    var transport: Transport<FixedRng> = start(FixedRng { next: 1 }, policy, 0).unwrap()
+    if not play_handshake(@&transport)
+        return 1
+    let expected: Vec<u8> = host_key_blob()
+    var reported: bool = false
+    loop
+        match transport.next()
+            Some(event) =>
+                match event
+                    TransportEvent.HostKeyUnknown(fingerprint, key) =>
+                        reported = true
+                        assert fingerprint.as_view().starts_with("SHA256:"), "the fingerprint"
+                        assert buf_eq(span_from_vec<u8>(@key), span_from_vec<u8>(@expected)), "the key blob"
+                    TransportEvent.VersionExchanged => pass
+                    TransportEvent.KeyEstablished => pass
+                    TransportEvent.NeedRekey => pass
+                    TransportEvent.Packet(_, _) => pass
+                    TransportEvent.Disconnected(_, _) => pass
+            None => break
+    assert reported, "an unknown key is reported"
     0
 
 [[test]]
@@ -414,7 +450,7 @@ fn test_transport_rekeys_after_the_hour_threshold() -> i32
                     TransportEvent.NeedRekey => saw_rekey = true
                     TransportEvent.VersionExchanged => pass
                     TransportEvent.KeyEstablished => pass
-                    TransportEvent.HostKeyUnknown(_) => pass
+                    TransportEvent.HostKeyUnknown(_, _) => pass
                     TransportEvent.Packet(_, _) => pass
                     TransportEvent.Disconnected(_, _) => pass
             None => break
@@ -515,7 +551,7 @@ fn test_transport_decrypts_after_newkeys_at_sequence_zero() -> i32
                             saw_packet = true
                     TransportEvent.VersionExchanged => pass
                     TransportEvent.KeyEstablished => pass
-                    TransportEvent.HostKeyUnknown(_) => pass
+                    TransportEvent.HostKeyUnknown(_, _) => pass
                     TransportEvent.NeedRekey => pass
                     TransportEvent.Disconnected(_, _) => pass
             None => break
@@ -548,7 +584,7 @@ fn test_transport_reports_a_disconnect() -> i32
                             saw = true
                     TransportEvent.VersionExchanged => pass
                     TransportEvent.KeyEstablished => pass
-                    TransportEvent.HostKeyUnknown(_) => pass
+                    TransportEvent.HostKeyUnknown(_, _) => pass
                     TransportEvent.NeedRekey => pass
                     TransportEvent.Packet(_, _) => pass
             None => break
