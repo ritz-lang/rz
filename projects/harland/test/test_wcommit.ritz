@@ -1,0 +1,134 @@
+# Harland - a write fd's close merges pending bytes into the file
+# (kernel/src/fs/wcommit.ritz)
+#
+# An O_APPEND open starts its pending run at the old size, so the close must
+# write old bytes then new rather than replace the file with the new run. A
+# plain writable open starts at its position and keeps the bytes outside the
+# run. These tests pin the merge both cases use.
+
+import ritzlib.span { Span, span_from_ptr, span_from_strview }
+import ritzlib.result
+import ritzlib.option
+import fs.wcommit { MergeError, commit_size, commit_merge }
+
+# The first `n` bytes of `out` are exactly `want`.
+fn bytes_are(out: Span<u8>, n: u64, want: Span<u8>) -> bool
+    if n != want.len as u64
+        return false
+    for i in 0..want.len
+        if out.get(i) != want.get(i)
+            return false
+    true
+
+# Merge `old` with `pending` written at `start`, into `out`.
+fn merge_into(old: StrView, start: u64, pending: StrView, out: Span<u8>) -> Result<u64, MergeError>
+    commit_merge(span_from_strview(old), start, span_from_strview(pending), out)
+
+# The merged size, failing the test when the merge is refused.
+[[test_helper]]
+fn merged(old: StrView, start: u64, pending: StrView, out: Span<u8>) -> u64
+    match merge_into(old, start, pending, out)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "the merge should succeed"
+            0
+
+# The committed size, failing the test when the range overflows.
+[[test_helper]]
+fn size_of(old_size: u64, start: u64, pending_len: u64) -> u64
+    match commit_size(old_size, start, pending_len)
+        Some(n) => n
+        None =>
+            assert false, "the range should fit"
+            0
+
+# An append (start = old size) keeps the old bytes and adds the new.
+[[test]]
+fn test_append_is_old_then_pending() -> i32
+    var buf: [64]u8
+    let out: Span<u8> = span_from_ptr<u8>(@buf[0], 64)
+    let n: u64 = merged("b\n", 2, "a\n", out)
+    assert n == 4, "old size plus new size"
+    assert bytes_are(out, n, span_from_strview("b\na\n")), "old line then new line"
+    0
+
+# A write inside the file replaces only its own bytes.
+[[test]]
+fn test_overwrite_keeps_the_tail() -> i32
+    var buf: [64]u8
+    let out: Span<u8> = span_from_ptr<u8>(@buf[0], 64)
+    let n: u64 = merged("abcdef", 2, "XY", out)
+    assert n == 6, "an in-range write does not change the size"
+    assert bytes_are(out, n, span_from_strview("abXYef")), "prefix, pending, tail"
+    0
+
+# A write past the old end extends the file.
+[[test]]
+fn test_write_past_the_end_extends() -> i32
+    var buf: [64]u8
+    let out: Span<u8> = span_from_ptr<u8>(@buf[0], 64)
+    let n: u64 = merged("abc", 2, "DEF", out)
+    assert n == 5, "the run's end is the new size"
+    assert bytes_are(out, n, span_from_strview("abDEF")), "prefix then pending"
+    0
+
+# A run past the old end with a gap fills the gap with zeros (lseek past EOF).
+[[test]]
+fn test_gap_past_eof_reads_as_zero() -> i32
+    var buf: [16]u8
+    let out: Span<u8> = span_from_ptr<u8>(@buf[0], 16)
+    let n: u64 = merged("abc", 5, "Z", out)
+    assert n == 6, "zeros then the byte"
+    var want: [6]u8
+    want[0] = 97
+    want[1] = 98
+    want[2] = 99
+    want[3] = 0
+    want[4] = 0
+    want[5] = 90
+    assert bytes_are(out, n, span_from_ptr<u8>(@want[0], 6)), "abc, two zeros, Z"
+    0
+
+# An empty pending run commits the old file unchanged (and sizes it so).
+[[test]]
+fn test_empty_pending_keeps_the_old_file() -> i32
+    var buf: [16]u8
+    let out: Span<u8> = span_from_ptr<u8>(@buf[0], 16)
+    let n: u64 = merged("abc", 3, "", out)
+    assert n == 3, "the old size"
+    assert bytes_are(out, n, span_from_strview("abc")), "the old bytes"
+    0
+
+# The commit size is the larger of the old size and the run's end.
+[[test]]
+fn test_commit_size_takes_the_larger_end() -> i32
+    assert size_of(10, 2, 3) == 10, "a run inside the file"
+    assert size_of(10, 8, 5) == 13, "a run past the end"
+    assert size_of(0, 0, 0) == 0, "an empty file"
+    0
+
+# A buffer that cannot hold the committed file is refused.
+[[test]]
+fn test_out_too_small_is_refused() -> i32
+    var buf: [3]u8
+    let out: Span<u8> = span_from_ptr<u8>(@buf[0], 3)
+    match merge_into("abcdef", 0, "x", out)
+        Err(e) =>
+            assert e == MergeError.TooSmall, "TooSmall"
+        Ok(_) =>
+            assert false, "a 3-byte buffer cannot hold 6 bytes"
+    0
+
+# A run whose end leaves u64 is refused rather than wrapped.
+[[test]]
+fn test_range_overflow_is_refused() -> i32
+    let last: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    assert commit_size(0, last, 2).is_none(), "start + len overflows"
+    var buf: [16]u8
+    let out: Span<u8> = span_from_ptr<u8>(@buf[0], 16)
+    match merge_into("", last, "ab", out)
+        Err(e) =>
+            assert e == MergeError.RangeOverflow, "RangeOverflow"
+        Ok(_) =>
+            assert false, "the run's end overflows"
+    0

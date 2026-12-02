@@ -470,7 +470,7 @@ STUBS = {
     "fs/dirent.ritz": DIRENT_STUB,
     "fs/sysdata.ritz": SYSDATA_STUB,
 }
-REAL = ["fs/fd.ritz", "fs/pipe.ritz", "fs/syscall.ritz", "fs/vfs.ritz", "fs/stat.ritz", "fs/open_plan.ritz", "fs/route.ritz", "syscall/errno.ritz", "tty/ldisc.ritz", "tty/pty.ritz"]
+REAL = ["fs/fd.ritz", "fs/pipe.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz", "fs/open_plan.ritz", "fs/route.ritz", "syscall/errno.ritz", "tty/ldisc.ritz", "tty/pty.ritz"]
 
 
 def _compile(compiler, tmp_path, path, name, extra=()):
@@ -511,7 +511,8 @@ def _run(compiler, tmp_path, src, modules):
 FD_MODULES = ["fs/fd.ritz", "syscall/errno.ritz"]
 FS_MODULES = ["serial.ritz", "klog.ritz", "mm/heap.ritz", "goliath/blob_id.ritz", "goliath/blob_store.ritz",
               "goliath/error.ritz", "goliath/namespace.ritz", "fs/kfs.ritz", "fs/dirent.ritz", "fs/fd.ritz",
-              "fs/pipe.ritz", "fs/syscall.ritz", "fs/vfs.ritz", "fs/stat.ritz", "fs/open_plan.ritz",
+              "fs/pipe.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz",
+              "fs/open_plan.ritz",
               "fs/route.ritz", "fs/sysdata.ritz", "syscall/errno.ritz",
               # fs/syscall.ritz binds pty ends (AGAST #5300).
               "tty/ldisc.ritz", "tty/pty.ritz",

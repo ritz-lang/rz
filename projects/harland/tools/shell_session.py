@@ -236,6 +236,16 @@ SESSION = [
      lambda ls: any(tok.rstrip("/") == "child" for tok in _listing(ls))),
     ("cd /", "returns to the root directory",
      lambda ls: not any(line.startswith("cd:") for line in ls)),
+    # `>>` appends (AGAST #5475): the append open keeps the file's old bytes
+    # and close writes old then new, rather than replacing the file with the
+    # appended run alone.
+    ("echo b > /tmp/append-check", "`>` writes a fresh file",
+     lambda ls: all(line.startswith(("[spawn]", "[spawn_args]")) for line in _listing(ls))),
+    ("echo a >> /tmp/append-check", "`>>` appends to it",
+     lambda ls: all(line.startswith(("[spawn]", "[spawn_args]")) for line in _listing(ls))),
+    ("cat /tmp/append-check", "cat reads the written line and the appended one",
+     lambda ls: [ln for ln in _listing(ls)
+                 if not ln.startswith(("[spawn]", "[spawn_args]"))] == ["b", "a"]),
 ] + PATH_SESSION + [
     # `rz` on Harland (AGAST #5126): list, --help and --version run
     # natively; build says it is not available yet and exits 2. The fixture

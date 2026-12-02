@@ -203,6 +203,12 @@ REPLIES = {
     # `rz` on Harland (AGAST #5126). The fixture workspace is staged by the
     # boot script; the cd into it needs no reply (an error would be `cd:`).
     "rz --version": "rz 0.1.0\n",
+    # `>` and `>>` print nothing; cat shows the written line then the appended
+    # one, which a close that replaced the file instead of appending would
+    # report as the appended line alone.
+    "echo b > /tmp/append-check": "",
+    "echo a >> /tmp/append-check": "",
+    "cat /tmp/append-check": "b\na\n",
     "rz --help": "Usage:\n",
     "rz list": "Workspace: harland-fixture 0.1.0\nProjects (2):\n\n"
                "alpha                0.1.0\nbeta                 0.1.0\n",

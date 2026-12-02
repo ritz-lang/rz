@@ -23,6 +23,7 @@ import ritzlib.span { Span }
 import syscall.errno { Errno }
 import fs.kfs { KFS_OK, kfs_get, kfs_ns_for, kfs_local, kfs_is_persist, kfs_is_durable, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_persist_mkdir_mode, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_save, kfs_save_later }
 import fs.open_plan { WriteMode, OpenPlan, open_plan }
+import fs.wcommit { commit_size, commit_merge }
 import fs.stat { Stat, stat_of_entry, stat_console, stat_pipe, stat_pty }
 import fs.dirent { dirent_fill }
 import fs.route { route, Tree, route_is_sys }
@@ -66,6 +67,7 @@ struct FsFile
     position: u64           # Current read/write position
     flags: i32              # Open flags
     wbuf: *u8               # Pending writes, flushed on close (null if none)
+    wbuf_pos: u64           # The file offset of wbuf[0]
     wbuf_size: u64
     wbuf_cap: u64
     path: *u8               # Heap copy of the path, for writable fds (null if none)
@@ -319,6 +321,7 @@ fn sys_open_sys(p: *FsProc, path: StrView, flags: i32) -> i64
     (*f).position = 0
     (*f).flags = flags
     (*f).wbuf = 0 as *u8
+    (*f).wbuf_pos = 0
     (*f).wbuf_size = 0
     (*f).wbuf_cap = 0
     (*f).create = WriteMode.Keep
@@ -447,6 +450,7 @@ fn sys_open_view(path: StrView, flags: i32, mode: u32) -> i64
     (*f).position = 0
     (*f).flags = flags
     (*f).wbuf = 0 as *u8
+    (*f).wbuf_pos = 0
     (*f).wbuf_size = 0
     (*f).wbuf_cap = 0
     (*f).path = 0 as *u8
@@ -467,9 +471,9 @@ fn sys_open_view(path: StrView, flags: i32, mode: u32) -> i64
         (*f).size = 0
         (*f).position = 0
 
-    # Handle O_APPEND - position at end
+    # Handle O_APPEND - position at end (after O_TRUNC has emptied it)
     if (flags & O_APPEND) != 0
-        (*f).position = size
+        (*f).position = (*f).size
 
     # Store path for write-back on close
     if (flags & O_WRONLY) != 0 or (flags & O_RDWR) != 0
@@ -529,6 +533,7 @@ fn fs_open_dir(p: *FsProc, ns: *Namespace, local: StrView, abs: StrView, flags: 
     (*f).position = 0
     (*f).flags = flags
     (*f).wbuf = 0 as *u8
+    (*f).wbuf_pos = 0
     (*f).wbuf_size = 0
     (*f).wbuf_cap = 0
     (*f).path = copy
@@ -728,6 +733,7 @@ fn fs_file_move(src: *FsFile, dst: *FsFile)
     (*dst).position = (*src).position
     (*dst).flags = (*src).flags
     (*dst).wbuf = (*src).wbuf
+    (*dst).wbuf_pos = (*src).wbuf_pos
     (*dst).wbuf_size = (*src).wbuf_size
     (*dst).wbuf_cap = (*src).wbuf_cap
     (*dst).path = (*src).path
@@ -821,12 +827,19 @@ pub fn sys_fs_write(fd: i32, buf: *u8, count: u64) -> i64
     let flags: i32 = (*f).flags
     if (flags & O_WRONLY) == 0 and (flags & O_RDWR) == 0
         return Errno.BadF as i64  # Read-only
+    if count == 0
+        return 0  # a zero-byte write changes nothing, not even the position
 
-    # Allocate write buffer if needed
+    # Allocate write buffer if needed, remembering where its run starts: at
+    # the end an append writes to, else at the fd's position. Close writes
+    # the run there, into the bytes the file had (fs/wcommit.ritz).
     if (*f).wbuf == 0 as *u8
         (*f).wbuf = kalloc(WRITE_BUFFER_INITIAL)
         if (*f).wbuf == 0 as *u8
             return Errno.NoMem as i64
+        (*f).wbuf_pos = (*f).position
+        if (flags & O_APPEND) != 0
+            (*f).wbuf_pos = (*f).size
         (*f).wbuf_cap = WRITE_BUFFER_INITIAL
         (*f).wbuf_size = 0
 
@@ -859,9 +872,10 @@ pub fn sys_fs_write(fd: i32, buf: *u8, count: u64) -> i64
 # What close commits (AGAST #4830)
 # ============================================================================
 #
-# A write fd's bytes go to a per-fd buffer, whatever the file position, and
-# the last close of the fd (sys_close, or fs_process_end at exit) replaces
-# the whole file with that buffer. Close commits the buffer when
+# A write fd's bytes go to a per-fd buffer, a run starting at the position of
+# its first write (the old size for O_APPEND), and the last close of the fd
+# (sys_close, or fs_process_end at exit) writes that run there, into the
+# bytes the file had at open (fs/wcommit.ritz). Close commits the buffer when
 #
 #   - any byte was written to the fd (on either path), or
 #   - the fd was opened writable (O_WRONLY or O_RDWR) with O_TRUNC and the
@@ -909,13 +923,56 @@ fn fs_close_commits(f: *FsFile, by: CloseBy) -> bool
         CloseBy.Close => fs_truncates((*f).flags) or fs_deferred(f)
         CloseBy.Exit => false
 
+# The bytes a close commits for f's pending run: `bytes` itself when the run
+# is the whole file (a truncate or create, or a run from 0 that covers it),
+# else a new buffer with the old file's bytes around the run, which `owned`
+# names and the caller frees.
+struct CommitBytes
+    bytes: Span<u8>
+    owned: *u8
+
+# Build the bytes a pending run commits into `old`. Err when the run's end
+# overflows or the merge buffer cannot be allocated.
+fn fs_commit_bytes(old: Span<u8>, pending: Span<u8>, wpos: u64) -> Result<CommitBytes, Errno>
+    let wsize: u64 = pending.len as u64
+    let size: u64 = match commit_size(old.len as u64, wpos, wsize)
+        Some(n) => n
+        None => return Err(Errno.Inval)
+    if wsize == 0 or (wpos == 0 and size == wsize)
+        return Ok(CommitBytes { bytes: pending, owned: 0 as *u8 })
+    let merged: *u8 = kalloc(size)
+    if merged == 0 as *u8
+        return Err(Errno.NoMem)
+    let out: Span<u8> = span_from_ptr<u8>(merged, size as i64)
+    match commit_merge(old, wpos, pending, out)
+        Ok(_) =>
+            Ok(CommitBytes { bytes: out, owned: merged })
+        Err(_) =>
+            kfree(merged)
+            Err(Errno.Io)
+
+# Write `bytes` back through the path routing: the runtime tree always, and
+# the persistent subtree too when the path is at or below /var (which is the
+# namespace the blob was held in). 0, or an Errno.
+fn fs_commit_to_path(f: *FsFile, bytes: Span<u8>) -> i32
+    let path: StrView = StrView { ptr: (*f).path, len: (*f).path_len as i64 }
+    if fs_is_sync((*f).flags)
+        let excl: bool = ((*f).flags & O_EXCL) != 0
+        match kfs_commit_durable(path, bytes, (*f).create, excl)
+            Ok(_) => 0
+            Err(e) => e as i32
+    else
+        kfs_persist_write(path, bytes.ptr, bytes.len as u64)
+
 # Commit f's write buffer to the namespace if fs_close_commits says so, and
 # free it: 0, or an Errno that sys_close returns.
 fn fs_flush_write_buffer(f: *FsFile, by: CloseBy) -> i32
     let commits: bool = fs_close_commits(f, by)
     let wbuf: *u8 = (*f).wbuf
+    let wpos: u64 = (*f).wbuf_pos
     let wsize: u64 = (*f).wbuf_size
     (*f).wbuf = 0 as *u8
+    (*f).wbuf_pos = 0
     (*f).wbuf_size = 0
     (*f).wbuf_cap = 0
 
@@ -923,22 +980,20 @@ fn fs_flush_write_buffer(f: *FsFile, by: CloseBy) -> i32
     if commits and (*f).path_len == 0
         result = Errno.Io as i32  # no path to write back to
     else if commits
-        # Write back through the path routing: the runtime tree always, and
-        # the persistent subtree too when the path is at or below /var (which
-        # is the namespace the blob was held in). An fd that wrote nothing
-        # has no buffer; its commit is the empty file.
-        let path: StrView = StrView { ptr: (*f).path, len: (*f).path_len as i64 }
-        var empty: u8 = 0
-        var bytes: *u8 = @empty
-        if wsize > 0
-            bytes = wbuf
-        if fs_is_sync((*f).flags)
-            let data: Span<u8> = span_from_ptr<u8>(bytes, wsize as i64)
-            result = match kfs_commit_durable(path, data, (*f).create, ((*f).flags & O_EXCL) != 0)
-                Ok(_) => 0
-                Err(e) => e as i32
-        else
-            result = kfs_persist_write(path, bytes, wsize)
+        let old: Span<u8> = span_from_ptr<u8>((*f).data_ptr, (*f).size as i64)
+        let pending: Span<u8> = span_from_ptr<u8>(wbuf, wsize as i64)
+        match fs_commit_bytes(old, pending, wpos)
+            Err(e) =>
+                result = e as i32
+            Ok(c) =>
+                # An fd that wrote nothing commits the empty file.
+                var empty: u8 = 0
+                var bytes: Span<u8> = c.bytes
+                if bytes.len == 0
+                    bytes = span_from_ptr<u8>(@empty, 0)
+                result = fs_commit_to_path(f, bytes)
+                if c.owned != 0 as *u8
+                    kfree(c.owned)
     if wbuf != 0 as *u8
         kfree(wbuf)
     result
