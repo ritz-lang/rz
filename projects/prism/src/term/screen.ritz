@@ -33,6 +33,13 @@ impl RowRange
         let hi: i64 = if row + 1 > self.hi then row + 1 else self.hi
         RowRange { lo: lo, hi: hi }
 
+# What one paint has to do: shift the framebuffer up `scroll` rows first,
+# then repaint rows lo..hi. A scroll of zero means no shift.
+pub struct PaintPlan
+    scroll: i64
+    lo: i64
+    hi: i64
+
 # A cols-by-rows screen with a cursor, a scroll region and the alternate
 # screen a full-screen program paints on.
 pub struct Cells
@@ -55,6 +62,7 @@ pub struct Cells
     parser: Parser
     reply: String           # query replies not yet taken
     dirty: RowRange
+    scrolled: i64           # full-screen rows the framebuffer can shift up
     view_top: i64           # absolute line shown at the viewport's top row
     drawn_row: i64          # cursor cell take_dirty last included; -1 for none
     drawn_col: i64
@@ -87,6 +95,7 @@ impl Cells
             parser: parser_new(),
             reply: string_new(),
             dirty: RowRange { lo: 0, hi: r },
+            scrolled: 0,
             view_top: 0,
             drawn_row: -1,
             drawn_col: -1
@@ -139,6 +148,7 @@ impl Cells
         else
             let oldest: i64 = self.screens.total() - self.screens.history_len()
             self.view_top = clamp_i64(self.view_top, oldest, self.screens.total())
+        self.scrolled = 0
         self.mark(0, r)
 
     # The cursor's row, 0-based.
@@ -227,6 +237,7 @@ impl Cells
         self.row = 0
         self.col = 0
         self.wrap_pending = false
+        self.scrolled = 0
         self.mark(0, self.rows)
 
     # Put the cursor at the start of `row`, clamped to the grid.
@@ -236,10 +247,49 @@ impl Cells
         self.wrap_pending = false
 
     # Write `text` at the cursor, interpreting control, escape, CSI and SGR
-    # sequences as a terminal does.
+    # sequences as a terminal does. A run of printable ASCII between
+    # sequences goes into the row in one pass.
     pub fn write(self: @&Cells, text: StrView)
-        for b in text
-            self.feed(b)
+        let n: i64 = text.len()
+        var i: i64 = 0
+        while i < n
+            let b: u8 = text.get(i)
+            if b >= 0x20 and b < 0x7F and self.parser.at_ground()
+                var end: i64 = i + 1
+                while end < n
+                    let e: u8 = text.get(end)
+                    if e < 0x20 or e >= 0x7F
+                        break
+                    end += 1
+                self.write_plain(text.slice(i, end))
+                i = end
+            else
+                self.feed(b)
+                i += 1
+
+    # Copy a printable run into the row at the cursor when it fits, or fall
+    # back to one character at a time when it wraps or a wrap is pending.
+    fn write_plain(self: @&Cells, run: StrView)
+        let n: i64 = run.len()
+        if self.wrap_pending or self.col + n > self.cols
+            for b in run
+                self.print_char(b)
+            return
+        let row: i64 = self.row
+        let col: i64 = self.col
+        let proto: Cell = Cell {
+            ch: ' ',
+            fg: self.pen.fg,
+            bg: self.pen.bg,
+            attrs: self.pen.attrs
+        }
+        self.screens.current_mut().write_text(row, col, run, proto)
+        if col + n >= self.cols
+            self.col = self.cols - 1
+            self.wrap_pending = self.autowrap
+        else
+            self.col = col + n
+        self.mark(row, row + 1)
 
     # Write one byte, as write does.
     pub fn write_byte(self: @&Cells, b: u8)
@@ -257,14 +307,33 @@ impl Cells
         self.reply.clear()
         text
 
-    # The rows changed since the last call, plus the row the cursor was last
-    # drawn on when it has moved; none are marked afterwards.
+    # The rows changed since the last call, plus the rows the cursor left
+    # and reached; none are marked afterwards. After a full-screen scroll,
+    # which this range cannot express as a shift, every row.
     pub fn take_dirty(self: @&Cells) -> RowRange
+        let plan: PaintPlan = self.take_paint()
+        if plan.scroll > 0
+            return RowRange { lo: 0, hi: self.rows }
+        RowRange { lo: plan.lo, hi: plan.hi }
+
+    # What the next paint must do, and none of it is pending afterwards: the
+    # rows to repaint, the full-screen rows the framebuffer may shift up
+    # first, and the caret's old block moved up with that shift so its row
+    # is repainted too.
+    pub fn take_paint(self: @&Cells) -> PaintPlan
+        let scroll: i64 = self.scrolled
         var d: RowRange = self.dirty
         self.dirty = RowRange { lo: 0, hi: 0 }
+        self.scrolled = 0
         let shown: bool = self.cursor_on_screen()
         let row: i64 = if shown then self.row else -1
         let col: i64 = if shown then self.col else -1
+        # The caret's pixels moved up with the frame, whichever row it now
+        # occupies; repaint where they landed so no old block is left.
+        if scroll > 0 and self.drawn_row >= 0
+            let moved: i64 = self.drawn_row - scroll
+            if moved >= 0 and moved < self.rows
+                d = d.with_row(moved)
         if row != self.drawn_row or col != self.drawn_col
             if self.drawn_row >= 0 and self.drawn_row < self.rows
                 d = d.with_row(self.drawn_row)
@@ -272,7 +341,7 @@ impl Cells
                 d = d.with_row(row)
             self.drawn_row = row
             self.drawn_col = col
-        d
+        PaintPlan { scroll: scroll, lo: d.lo, hi: d.hi }
 
     fn apply(self: @&Cells, action: Action)
         match action
@@ -407,6 +476,7 @@ impl Cells
         self.wrap_pending = false
         self.drawn_row = -1
         self.drawn_col = -1
+        self.scrolled = 0
         self.mark(0, self.rows)
 
     # --- CSI -------------------------------------------------------------
@@ -558,6 +628,7 @@ impl Cells
         let full: bool = self.scroll_top == 0 and self.scroll_bottom == self.rows - 1
         let pushed: bool = full and not self.screens.on_alt()
         let following: bool = self.view_top == self.screens.total()
+        let visible_shift: bool = full and following
         if pushed
             for k in 0..count
                 self.screens.push_history_row(k)
@@ -569,12 +640,32 @@ impl Cells
                     self.view_top = oldest
                     self.mark(0, self.rows)
         self.screens.current_mut().scroll_up(self.scroll_top, self.scroll_bottom, count)
-        self.mark(self.scroll_top, self.scroll_bottom + 1)
+        if visible_shift
+            # The framebuffer can be shifted up by the same rows, so only the
+            # rows written since the last paint and the exposed bottom rows
+            # need their cells drawn.
+            self.scrolled += count
+            if self.scrolled > self.rows
+                self.scrolled = self.rows
+            if self.dirty.lo < self.dirty.hi
+                let lo: i64 = self.dirty.lo - count
+                self.dirty.lo = if lo < 0 then 0 else lo
+                self.dirty.hi = self.rows
+            else
+                let lo: i64 = self.rows - count
+                self.dirty = RowRange {
+                    lo: if lo < 0 then 0 else lo,
+                    hi: self.rows
+                }
+        else
+            self.scrolled = 0
+            self.mark(self.scroll_top, self.scroll_bottom + 1)
 
     fn region_scroll_down(self: @&Cells, n: i64)
         let span: i64 = self.scroll_bottom - self.scroll_top + 1
         let count: i64 = clamp_i64(n, 0, span)
         self.screens.current_mut().scroll_down(self.scroll_top, self.scroll_bottom, count)
+        self.scrolled = 0
         self.mark(self.scroll_top, self.scroll_bottom + 1)
 
     # DECSTBM: 1-based top and bottom; the default bottom is the last row.
@@ -633,6 +724,7 @@ impl Cells
             return
         self.screens.show_alt()
         self.view_top = self.screens.total()
+        self.scrolled = 0
         self.mark(0, self.rows)
 
     fn alt_enter_clear(self: @&Cells)
@@ -641,6 +733,7 @@ impl Cells
         self.screens.blank_alt()
         self.screens.show_alt()
         self.view_top = self.screens.total()
+        self.scrolled = 0
         self.mark(0, self.rows)
 
     fn alt_leave(self: @&Cells)
@@ -648,6 +741,7 @@ impl Cells
             return
         self.screens.show_main()
         self.view_top = self.screens.total()
+        self.scrolled = 0
         self.mark(0, self.rows)
 
     fn alt_leave_clear(self: @&Cells)
@@ -656,6 +750,7 @@ impl Cells
         self.screens.show_main()
         self.screens.blank_alt()
         self.view_top = self.screens.total()
+        self.scrolled = 0
         self.mark(0, self.rows)
 
     fn alt_enter_saved(self: @&Cells)
@@ -669,6 +764,7 @@ impl Cells
         self.col = 0
         self.wrap_pending = false
         self.view_top = self.screens.total()
+        self.scrolled = 0
         self.mark(0, self.rows)
 
     fn alt_leave_saved(self: @&Cells)
@@ -679,6 +775,7 @@ impl Cells
         self.col = clamp_i64(self.alt_saved_col, 0, self.cols - 1)
         self.wrap_pending = false
         self.view_top = self.screens.total()
+        self.scrolled = 0
         self.mark(0, self.rows)
 
     # --- queries ---------------------------------------------------------
@@ -747,6 +844,7 @@ impl Cells
         let clamped: i64 = clamp_i64(top, oldest, total)
         if clamped != self.view_top
             self.view_top = clamped
+            self.scrolled = 0
             self.mark(0, self.rows)
 
     # The cell at visible (row, col), read from history while the viewport is
