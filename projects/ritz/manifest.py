@@ -110,8 +110,10 @@ RZ = "rz0"
 _MOVED_SOURCES = ("`sources` belongs in [package] (AGAST #3894): move it "
                   "under the [package] header")
 
+_OPT_LEVEL_DOC = ("LLVM optimisation level, 0-3: the link's, and a freestanding "
+                  "[[bin]]'s object compile's.")
 _PROFILE_KEYS = {
-    "opt-level": Value(INTEGER, "LLVM optimisation level, 0-3.",
+    "opt-level": Value(INTEGER, _OPT_LEVEL_DOC,
                        (f"{MANIFEST_PY}::get_build_profile",), default="0"),
     "debug": Value(BOOL, "Emit debug info.",
                    (f"{MANIFEST_PY}::get_build_profile",), default="true"),
@@ -165,7 +167,11 @@ PACKAGE_SCHEMA = Table(
                 "debug": Table("The default profile.", dict(_PROFILE_KEYS),
                                read_by=(f"{MANIFEST_PY}::get_build_profile",)),
                 "release": Table("`build` / `test --release`.",
-                                 dict(_PROFILE_KEYS),
+                                 {**_PROFILE_KEYS,
+                                  "opt-level": Value(
+                                      INTEGER, _OPT_LEVEL_DOC,
+                                      (f"{MANIFEST_PY}::get_build_profile",),
+                                      default="2")},
                                  read_by=(f"{CLI_PY}::cmd_build",
                                           f"{CLI_PY}::cmd_test")),
             },
@@ -779,6 +785,11 @@ def discover_sources(pkg_dir: Path, sources: list[str] | None) -> list[Path]:
     return result
 
 
+# The release profile's opt-level when neither [build] nor [profile.release]
+# declares one.
+RELEASE_OPT_LEVEL = 2
+
+
 def get_build_profile(config: dict, profile_name: str | None) -> dict:
     """Get build profile settings.
 
@@ -786,6 +797,7 @@ def get_build_profile(config: dict, profile_name: str | None) -> dict:
     - Profiles inherit from [build] section
     - Override with [profile.debug] or [profile.release]
     - Default profile is "debug"
+    - opt-level defaults to 0, or RELEASE_OPT_LEVEL for "release"
 
     Returns dict with:
         name: str - profile name
@@ -793,10 +805,10 @@ def get_build_profile(config: dict, profile_name: str | None) -> dict:
         debug: bool - include debug info
         lto: bool - link-time optimization
     """
-    # Defaults
+    # Defaults: --release optimizes unless a manifest names a level.
     result = {
         "name": profile_name or "debug",
-        "opt_level": 0,
+        "opt_level": RELEASE_OPT_LEVEL if profile_name == "release" else 0,
         "debug": True,
         "lto": False,
     }

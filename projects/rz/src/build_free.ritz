@@ -35,6 +35,13 @@ const UEFI_TRIPLE: StrView = "x86_64-unknown-windows-gnu"
 const LLVM_VERSIONS: [6]StrView = ["20", "19", "18", "17", "16", "15"]
 const DEFAULT_FREE_TARGET: StrView = "x86_64-none-elf"
 const HARLAND_MARCH: StrView = "x86-64-v2"
+# clang's flag for opt-level 1, 2 and 3; level 0 is clang's default.
+const OPTIMIZED_FLAGS: [3]StrView = ["-O1", "-O2", "-O3"]
+const MAX_OPT_LEVEL: i64 = 3
+
+# Why a profile's opt-level cannot be compiled at.
+pub enum OptLevelError
+    OutOfRange(i64)          # the level, outside 0-3
 
 fn is_vendor(part: StrView) -> bool
     for vendor in TRIPLE_VENDORS
@@ -74,7 +81,19 @@ pub fn free_is_uefi(bin: @BinaryTarget) -> bool
     let lowered: String = strview_to_lower(raw_target(bin))
     lowered.contains("uefi")
 
-pub fn free_target(bin: @BinaryTarget) -> FreeTarget
+# The clang flag for a profile's `level`: None at 0, which adds no flag so
+# an unoptimized build's objects are what they always were.
+pub fn opt_level_flag(level: i64) -> Result<Option<StrView>, OptLevelError>
+    if level < 0 or level > MAX_OPT_LEVEL
+        return Err(OptLevelError.OutOfRange(level))
+    if level == 0
+        return Ok(None)
+    Ok(Some(OPTIMIZED_FLAGS[level - 1]))
+
+# What `bin`'s modules compile for at the profile's `opt_level`
+# (build_pipeline.freestanding_target).
+pub fn free_target(bin: @BinaryTarget, opt_level: i64) -> Result<FreeTarget, OptLevelError>
+    let opt_flag: Option<StrView> = opt_level_flag(opt_level)?
     let uefi: bool = free_is_uefi(bin)
     let target_os: String = string_from(bin.target_os())
     var clang_flags: Vec<String> = vec_new<String>()
@@ -111,6 +130,9 @@ pub fn free_target(bin: @BinaryTarget) -> FreeTarget
             add_flag(@&clang_flags, model.as_view())
         if bin.no_red_zone()
             add_flag(@&clang_flags, "-mno-red-zone")
+    match opt_flag
+        Some(flag) => add_flag(@&clang_flags, flag)
+        None => pass
     if target_os.len() > 0
         compiler_args.push(string_from("--target-os"))
         compiler_args.push(string_from(target_os.as_view()))
@@ -124,7 +146,7 @@ pub fn free_target(bin: @BinaryTarget) -> FreeTarget
     match bin.linker_script()
         Some(s) => script = Some(string_from(s))
         None => pass
-    FreeTarget {
+    Ok(FreeTarget {
         uefi: uefi,
         target_os: target_os,
         triple: triple,
@@ -134,7 +156,7 @@ pub fn free_target(bin: @BinaryTarget) -> FreeTarget
         link_runtime: bin.link_runtime(),
         entry_fn: string_from(bin.entry_fn()),
         linker_script: script,
-    }
+    })
 
 
 fn add_flag(flags: @&Vec<String>, flag: StrView)
@@ -246,7 +268,14 @@ pub fn build_free_bin(ctx: @BuildContext, bin: @BinaryTarget,
     let env_views: Vec<StrView> = as_strings(env_owned)
     let env: Span<StrView> = span_from_vec<StrView>(@env_views)
 
-    let target: FreeTarget = free_target(bin)
+    let target: FreeTarget = match free_target(bin, ctx.profile.opt_level())
+        Ok(t) => t
+        Err(e) =>
+            print_stamped(hammer)
+            match e
+                OptLevelError.OutOfRange(level) =>
+                    eprint("  ✗ {bin.name()}: opt-level {level} is not one of 0-3\n")
+            return Err(BuildFailure { setup: false, import_failed: false })
     let abs_sources: String = free_sources_json(ctx)
     let modules: Vec<String> = match module_list(ctx.python.as_view(), ctx.list_deps.as_view(),
                                                 bin.src_path(), "", ctx.deps_json.as_view(),
