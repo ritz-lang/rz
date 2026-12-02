@@ -757,8 +757,11 @@ RITZUNIT_ROOT = Path(__file__).resolve().parent.parent.parent / "ritzunit"
 RITZUNIT_MAIN = RITZUNIT_ROOT / "src" / "bin_main.ritz"
 
 # Per-test timeout handed to ritzunit (-t). The Python harness this replaced
-# allowed each test 10 s.
-TEST_TIMEOUT_MS = 10000
+# allowed each test 10 s, which is sized for one CI runner: a gate host
+# running several gates can starve a crypto or ssh test past it, a wall-clock
+# flake rather than a regression.  `RITZ_TEST_CASE_TIMEOUT_MS` raises the
+# bound for such a host; unset keeps the 10 s default (CI unchanged).
+TEST_TIMEOUT_MS = int(os.environ.get("RITZ_TEST_CASE_TIMEOUT_MS", "10000"))
 
 # A test this long is named on the `rz test` file line. ritzunit already
 # records it; the listing was the only place it was dropped.

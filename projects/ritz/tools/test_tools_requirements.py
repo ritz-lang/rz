@@ -79,6 +79,7 @@ LOCAL_MODULES = {
     "likely_tests",
     "python_deps",  # AGAST #2300
     "ritz0_scope",  # tools/ritz0_scope.py, the gate's diff scope (AGAST #4027)
+    "compiler_scope",  # tools/compiler_scope.py, may a gate skip the bootstrap (AGAST #5476)
     "ritz1_arch",
     "ritz1_ratchet",  # tools/ritz1_ratchet.py, the M1.3 thresholds (AGAST #4433)
     "ritzlib_layers",

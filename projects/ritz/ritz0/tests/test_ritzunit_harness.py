@@ -13,6 +13,7 @@ the ritzunit defects the ticket names:
 """
 
 import json
+import os
 import subprocess
 import sys
 import textwrap
@@ -25,6 +26,26 @@ RITZ_DIR = RITZ0_DIR.parent
 sys.path.insert(0, str(RITZ0_DIR))
 
 import test_runner  # noqa: E402
+
+
+@pytest.mark.integration
+def test_case_timeout_is_configurable_from_the_environment():
+    """AGAST #5476: the 10 s per-test bound is sized for one CI runner; a
+    shared gate host raises it, and unset keeps the default."""
+    code = ("import sys; sys.path.insert(0, sys.argv[1]); "
+            "import test_runner; print(test_runner.TEST_TIMEOUT_MS)")
+    base = {k: v for k, v in os.environ.items()
+            if k != "RITZ_TEST_CASE_TIMEOUT_MS"}
+
+    def value(env):
+        r = subprocess.run([sys.executable, "-c", code, str(RITZ0_DIR)],
+                           capture_output=True, text=True, env=env)
+        assert r.returncode == 0, r.stderr
+        return int(r.stdout.strip())
+
+    assert value(base) == 10000
+    assert value({**base, "RITZ_TEST_CASE_TIMEOUT_MS": "30000"}) == 30000
+
 
 # Every test builds and runs a binary.
 

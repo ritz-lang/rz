@@ -318,6 +318,20 @@ if [[ -n "${RZ_GATE_JOBS+set}" || -n "$GATE_JOBS" ]]; then
 else
     GATE_JOBS_HDR="(defaults)"
 fi
+# The per-test wall bound for `rz test` (RITZ_TEST_CASE_TIMEOUT_MS).  The
+# suite's 10 s default is sized for one CI runner; a shared gate host can
+# starve a crypto/ssh test past it, a wall-clock flake rather than a
+# regression.  RZ_GATE_CASE_TIMEOUT_MS (this script's environment, per gate)
+# raises it; unset leaves the suite's default.  This relaxes a latency bound,
+# never a correctness one: a hung test still meets the file-level timeout.
+CASE_TIMEOUT_MS="${RZ_GATE_CASE_TIMEOUT_MS:-}"
+if [[ -n "$CASE_TIMEOUT_MS" ]]; then
+    if [[ ! "$CASE_TIMEOUT_MS" =~ ^[1-9][0-9]*$ ]]; then
+        echo "error: RZ_GATE_CASE_TIMEOUT_MS must be a whole number >= 1: '$CASE_TIMEOUT_MS'" >&2
+        exit 2
+    fi
+    JOBS_ENV+=(--setenv=RITZ_TEST_CASE_TIMEOUT_MS="$CASE_TIMEOUT_MS")
+fi
 # Wipe ritz1/build too: a gate is a verdict on the commit, not on whatever
 # objects an earlier base left behind.  Reusing it is how #1497 got 30 bogus
 # failures from stale struct layouts (AGAST #1659).
@@ -346,6 +360,15 @@ fi
 # SKIPPED ... (base <sha7>), never silently).  A train passes its BASE as
 # RZ_GATE_BASE; a room gate uses its merge-base with origin/main.  A base
 # that doesn't resolve is dropped, and no base means the step runs.
+#
+# The bootstrap job (AGAST #5476): it carries the self-host rebuild and the
+# three-way differential, which a userland-only diff cannot change.  When
+# tools/compiler_scope.py says no change since the base can reach the
+# compiler, the job is left out and the remaining jobs build against the
+# prebuilt/seed compiler (make's SEED=auto, #5073; a published exact
+# toolchain is still seeded first, #5072).  The classifier fails safe: any
+# doubt, no base, or an unknown path keeps the full bootstrap.  Set
+# RZ_GATE_ALWAYS_BOOTSTRAP=1 to force it (recovery, and the delta baseline).
 BASE="${RZ_GATE_BASE:-}"
 [[ -n "$BASE" ]] || BASE="$(git -C "$WT" merge-base origin/main HEAD 2>/dev/null)" || BASE=""
 BASE="$(git -C "$WT" rev-parse --verify --quiet "${BASE:-none}^{commit}" 2>/dev/null)" || BASE=""
@@ -360,7 +383,10 @@ SHA="$(git -C "$WT" rev-parse HEAD)"
 # commits after it (toolchain_gate.plan's bootstrap=False).  A stub tree, a
 # missing tool, or any error leaves the default, full command untouched.
 TOOLCHAIN_FETCH=0
-TOOLCHAIN_JOBS="--job build-all --job test-all --job tools-tests --job bootstrap"
+# The self-host rebuild and the differential live in `bootstrap`; the other
+# three jobs need a compiler but not this commit's bootstrap (AGAST #5476).
+COMPILER_JOBS="--job build-all --job test-all --job tools-tests"
+TOOLCHAIN_JOBS="$COMPILER_JOBS --job bootstrap"
 TOOLCHAIN_KEY=""
 TOOLCHAIN_CACHE=""
 if [[ -z "${RZ_GATE_CMD:-}" && -f "$WT/projects/ritz/tools/toolchain_gate.py" ]]; then
@@ -401,13 +427,38 @@ if [[ -z "${RZ_GATE_CMD:-}" && -f "$WT/projects/ritz/tools/toolchain_gate.py" ]]
     fi
     if [[ "$PLAN" == bootstrap=0* ]]; then
         TOOLCHAIN_FETCH=1
-        TOOLCHAIN_JOBS="--job build-all --job test-all --job tools-tests"
+        TOOLCHAIN_JOBS="$COMPILER_JOBS"
         # The unit's systemd environment does not inherit a custom
         # RZ_TOOLCHAIN_CACHE; name the one the plan just unpacked into.
         if [[ "$PLAN" == *" root="* ]]; then
             TOOLCHAIN_CACHE="$(dirname "${PLAN#* root=}")"
         fi
     fi
+fi
+# AGAST #5476: nothing published for this commit's key does not by itself
+# require a bootstrap -- a userland-only diff cannot change the compiler, so
+# the other jobs build against make's seed compiler (SEED=auto, #5073) and
+# the self-host rebuild + differential are left out.  The classifier fails
+# safe: an unknown path, no base or any error keeps the full job.  A
+# published exact toolchain (above) already seeded the bytes and needs no
+# classifier.  RZ_GATE_ALWAYS_BOOTSTRAP=1 forces the baseline.
+# COMPILER_NOTE is the classifier's own verdict, written to the log below
+# rather than the caller's stdout (which carries only the log path).
+COMPILER_SCOPE="unknown"
+COMPILER_NOTE=""
+if [[ "$TOOLCHAIN_FETCH" = 1 ]]; then
+    COMPILER_SCOPE="fetch"
+elif [[ -z "${RZ_GATE_CMD:-}" && -n "$BASE" \
+        && "${RZ_GATE_ALWAYS_BOOTSTRAP:-0}" != 1 \
+        && -f "$WT/projects/ritz/tools/compiler_scope.py" ]]; then
+    if COMPILER_NOTE="$(python3 "$WT/projects/ritz/tools/compiler_scope.py" "$BASE" 2>&1)"; then
+        COMPILER_SCOPE="userland"
+        TOOLCHAIN_JOBS="$COMPILER_JOBS"
+    else
+        COMPILER_SCOPE="changed"
+    fi
+elif [[ "${RZ_GATE_ALWAYS_BOOTSTRAP:-0}" = 1 ]]; then
+    COMPILER_SCOPE="forced"
 fi
 # The seed runs after the wipes below and before make: the checkout's
 # sources are its own, only the compiled bytes come from the artifact.
@@ -456,6 +507,10 @@ if [[ "$TOOLCHAIN_FETCH" = 1 ]]; then
 else
     printf 'TOOLCHAIN=bootstrap key=%s\n' "$TOOLCHAIN_KEY" >> "$LOG"
 fi
+# The jobs this gate runs and why the bootstrap job is in or out (AGAST
+# #5476); the classifier's reason lines follow.
+printf 'JOBS=%s\nCOMPILER=%s\n' "$TOOLCHAIN_JOBS" "$COMPILER_SCOPE" >> "$LOG"
+[[ -z "$COMPILER_NOTE" ]] || printf '%s\n' "$COMPILER_NOTE" >> "$LOG"
 
 # Source files the room's worktree has and the commit doesn't (AGAST #3559).
 # The gate can't see them (it runs on a checkout of the SHA), so a gate that

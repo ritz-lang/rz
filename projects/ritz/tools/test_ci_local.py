@@ -382,23 +382,35 @@ def test_gate_runner_runs_build_all_test_all_and_bootstrap():
     ~266 s leaves the bootstrap chain and the wall is the slowest job.
 
     AGAST #5072: with a published toolchain-<key> the bootstrap is redundant,
-    so the fetch path runs the rest; the default (nothing published) still
-    runs all four."""
+    so the fetch path runs the rest.  AGAST #5476: a userland-only diff
+    cannot change the compiler, so it runs the same three jobs against the
+    seed compiler; every other diff, and any doubt, runs all four."""
     gate = ci_local.REPO_ROOT / ".claude/skills/rz-iterate/run-gate.sh"
     if not gate.is_file():
         pytest.skip("run-gate.sh is not part of this checkout")
     text = gate.read_text()
     cmd_line = next(line for line in text.splitlines() if line.startswith("CMD="))
     assert "${TOOLCHAIN_JOBS}" in cmd_line, cmd_line
+    # The three jobs that need a compiler but not this commit's bootstrap.
+    compiler_line = next(line for line in text.splitlines()
+                         if line.startswith("COMPILER_JOBS="))
+    compiler_jobs = set(re.findall(r"--job ([A-Za-z0-9-]+)", compiler_line))
+    assert compiler_jobs == {"build-all", "test-all", "tools-tests"}, compiler_line
     # The default job list: all four, concurrently (AGAST #5057, #5409).
     jobs_line = next(line for line in text.splitlines()
-                     if line.startswith('TOOLCHAIN_JOBS="--job build-all'))
-    jobs = re.findall(r"--job ([A-Za-z0-9-]+)", jobs_line)
-    assert set(jobs) == {"build-all", "test-all", "bootstrap", "tools-tests"}, jobs_line
+                     if line.startswith("TOOLCHAIN_JOBS="))
+    jobs = set(re.findall(r"--job ([A-Za-z0-9-]+)", jobs_line))
+    assert compiler_jobs | jobs == {"build-all", "test-all", "bootstrap",
+                                    "tools-tests"}, jobs_line
     fetch_line = next(line for line in text.splitlines()
-                      if line.startswith('        TOOLCHAIN_JOBS="--job build-all'))
-    fetch_jobs = re.findall(r"--job ([A-Za-z0-9-]+)", fetch_line)
-    assert set(fetch_jobs) == {"build-all", "test-all", "tools-tests"}, fetch_line
+                      if line.strip().startswith('TOOLCHAIN_JOBS="$COMPILER_JOBS"'))
+    assert fetch_line, "the publish/scope paths must drop the bootstrap"
+    # The userland-only decision is the classifier's, and it is opt-out-able.
+    assert 'compiler_scope.py" "$BASE"' in text, text
+    assert "RZ_GATE_ALWAYS_BOOTSTRAP" in text, text
+    # A shared gate host may raise the suite's 10 s per-test bound (#5476).
+    assert "RZ_GATE_CASE_TIMEOUT_MS" in text, text
+    assert "RITZ_TEST_CASE_TIMEOUT_MS" in text, text
     assert "--parallel" in cmd_line, cmd_line
     # The gate runs the job CI runs, not a copy of its command.
     assert "test-all" in ci_local.jobs_in(ci_local.load_steps())

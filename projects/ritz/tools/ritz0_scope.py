@@ -589,10 +589,11 @@ def scope(repo: Path, files=None, step: Step = RITZ0) -> Scope:
     )
 
 
-def _changes(repo: Path, base: str) -> list[tuple[str, str]]:
+def changes(repo: Path, base: str) -> list[tuple[str, str]]:
     """(status, path) for every path that differs from `base` in the work
     tree: committed, uncommitted and untracked.  Renames are split into a
-    delete and an add, so both sides are judged."""
+    delete and an add, so both sides are judged.  Public so another agent
+    diff scope (compiler_scope.py, AGAST #5476) classifies the same diff."""
     seen: dict[str, str] = {}
     out = _git(repo, "diff", "-z", "--name-status", "--no-renames", base)
     parts = [x for x in out.split("\0") if x]
@@ -603,6 +604,12 @@ def _changes(repo: Path, base: str) -> list[tuple[str, str]]:
         if path:
             seen[path] = "A"
     return sorted((s, p) for p, s in seen.items())
+
+
+def resolve(repo: Path, base: str) -> str:
+    """`base` as a full commit sha; raises CalledProcessError if it does
+    not resolve (the caller runs the step)."""
+    return _git(repo, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}").strip()
 
 
 def _listing_changes(repo: Path, base: str, step: Step) -> frozenset[str]:
@@ -676,14 +683,14 @@ def decide_steps(repo: Path, base: str | None, steps=STEPS) -> dict[str, Decisio
     if not base:
         return every("no diff base given")
     try:
-        sha = _git(repo, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}").strip()
+        sha = resolve(repo, base)
     except (subprocess.CalledProcessError, OSError) as e:
         return every(f"base {base!r} does not resolve ({e})")
     try:
-        changes = _changes(repo, sha)
+        diff = changes(repo, sha)
     except (subprocess.CalledProcessError, OSError) as e:
         return every(f"could not diff against base {sha[:7]} ({e})")
-    if not changes:
+    if not diff:
         return every(f"nothing differs from base {sha[:7]} (a skip would prove nothing)")
     out = {}
     for step in steps:
@@ -694,7 +701,7 @@ def decide_steps(repo: Path, base: str | None, steps=STEPS) -> dict[str, Decisio
             why = f"running {step.name}: could not measure its scope ({e})"
             out[step.name] = Decision(False, [why])
             continue
-        out[step.name] = _verdict(step, sha, changes, sc, listing)
+        out[step.name] = _verdict(step, sha, diff, sc, listing)
     return out
 
 
