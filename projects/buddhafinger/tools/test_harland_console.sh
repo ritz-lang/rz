@@ -3,11 +3,11 @@
 # BUDDHAFINGER_PROPOSAL.md, "Harland acceptance"): the editor, built by
 # ritz1, run from rzsh on the serial console under QEMU.
 #
-# The image is the packaged Indium image (AGAST #4834): every package in
-# indium/initramfs.pkgs, built and staged by indium/tools/stage_initramfs.sh
+# The image is the packaged Indium image (AGAST #4834): every Harland
+# [[bin]] of the workspace, built and staged by indium/tools/indium_build.py
 # as indium's Makefile stages them, with init_interactive as /bin/init (the
-# interactive shell's, tools/test_shell_boot.sh in harland). The editor is
-# initramfs.pkgs' buddhafinger entry: ritz1 builds it (AGAST #5039), and its
+# interactive shell's, tools/test_shell_boot.sh in harland). Buddhafinger's
+# ritz.toml pins it to ritz1 (`[indium] compiler`, AGAST #5039), and its
 # Harland ELFs are /bin/buddhafinger and /bin/bf-save-contract
 # (the save contract, platform/save_contract.ritz). tools/harland_console.py plays
 # one session per boot; the storage disk (the second virtio-blk: /var's
@@ -84,7 +84,7 @@ fi
 # The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
 # compiler per gate by indium/tools/build_os.sh and consumed read-only here.
 # Its staged initramfs holds the editor (built by ritz1, #4813, #5039) and
-# the save contract among every initramfs.pkgs entry.
+# the save contract among every Harland bin the image ships.
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
 
@@ -101,7 +101,7 @@ for f in "$EDITOR_ELF" "$CONTRACT_ELF" "$INITRAMFS_BIN/rzsh.elf" "$INITRAMFS_BIN
 done
 # ritz0 can't build the editor (#4813): the stager hands it to ritz1_bootstrap
 # under ritz0, and a ritz1 compiler builds it as itself. This says so in the
-# log, and fails if initramfs.pkgs ever drops the pin.
+# log, and fails if buddhafinger's ritz.toml ever drops the pin.
 for f in "$EDITOR_ELF" "$CONTRACT_ELF"; do
     grep -Eq '"compiler": *"ritz1(_bootstrap)?"' "$f.manifest.json" \
         || { echo "FAIL: the packaged /bin/$(basename "$f" .elf) was not built by ritz1"; exit 1; }

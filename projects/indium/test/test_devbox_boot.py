@@ -3,7 +3,7 @@
 
 `make -C projects/indium shell` boots the init_interactive image and, unlike
 the plain shell of #4252, carries what a person at the rzsh prompt needs to
-build on the guest: the Harland toolchain ELFs from initramfs.pkgs,
+build on the guest: the Harland toolchain ELFs the Indium plan ships,
 their link inputs (`/bin/ritz_start.o`, `/bin/linker_pie.ld`,
 `/share/ritzlib`), the compiler sources at `/src/rz` (#5233), a scratch
 `/home`, and `/src/hello.ritz`. `/tmp` is the kernel's.
@@ -60,7 +60,7 @@ def _make_n(*args: str) -> str:
 @pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
 def test_shell_image_packs_the_dev_box_inputs():
     """The shell initramfs carries the link inputs, /src/rz, /home and the
-    hello fixture; the toolchain ELFs come from initramfs.pkgs."""
+    hello fixture; the toolchain ELFs come from the Indium plan."""
     out = _make_n("RITZ1_BIN=/nonexistent/ritz1")
     for want in (
         "ritz_start.harland.x86_64.o:/bin/ritz_start.o",

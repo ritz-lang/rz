@@ -111,6 +111,7 @@ LOCAL_MODULES = {
     "shell_session",  # projects/harland/tools/, the rzsh console driver it builds on
     "esp_image",  # projects/harland/inventory/, the ESP image tool (AGAST #5452)
     "prism_session",  # projects/indium/tools/, the Prism boot driver
+    "indium_build",  # projects/indium/tools/, the image planner and stager
 }
 
 # Packages under tools/ whose modules are scanned too. smoke_stack was one

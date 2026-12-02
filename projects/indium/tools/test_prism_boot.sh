@@ -4,7 +4,7 @@
 # for harland, then an interactive shell on a pseudo-terminal (AGAST #5115,
 # #5303). There is no serial console.
 #
-# The image is the real one: every package in indium/initramfs.pkgs, with
+# The image is the real one: every Harland [[bin]] (tools/indium_build.py), with
 # init_prism installed as /bin/init (mkinitramfs.py --init), packed on the
 # ESP as harland/initramfs.tar so BOOTX64.EFI hands it to the kernel in
 # BootInfo (AGAST #4253). init_prism starts /bin/prism_session and stays

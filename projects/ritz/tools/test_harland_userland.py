@@ -31,8 +31,9 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 
@@ -46,6 +47,9 @@ INDIUM = PROJECTS / "indium"
 RZSH = PROJECTS / "rzsh"
 SYS_RITZ = PROJECTS / "ritz" / "ritzlib" / "sys.ritz"
 MKISO = INDIUM / "tools" / "mkiso.sh"
+
+sys.path.insert(0, str(INDIUM / "tools"))
+import indium_build  # noqa: E402
 
 
 def git_grep(*args: str) -> list[str]:
@@ -178,45 +182,25 @@ def _exe(path: Path, body: str) -> None:
 
 @pytest.fixture
 def fake_world(tmp_path: Path):
-    """A packages root with one ELF per initramfs package, a fake `rz` that
+    """A packages root with each ELF the Indium plan stages, a fake `rz` that
     logs and fails for any package named in $FAIL_PKGS, and fake
     grub-mkrescue / qemu-img on PATH."""
     pkgs_root = tmp_path / "pkgs"
-    entries = [
-        ln.split("#", 1)[0].split()
-        for ln in (INDIUM / "initramfs.pkgs").read_text().splitlines()
-        if ln.split("#", 1)[0].split()
-    ]
-    pkgs = [e[0] for e in entries]
+    plan = indium_build.make_plan(REPO)
+    pkgs = [p.name for p in plan.packages]
     assert "rzsh" in pkgs, pkgs
+    # A pinned package (Buddhafinger, AGAST #4834) builds with ritz1
+    # (#5039), whatever COMPILER says.
+    pins = {p.name: p.compiler for p in plan.packages}
     staged = []
-    for pkg, *fields in entries:
-        # A compiler= entry (Buddhafinger, AGAST #4834) builds with ritz1
-        # (#5039), whatever COMPILER says; its bin=/test= fields name the
-        # ELFs and their /bin and /test names (AGAST #5092).
-        pinned = [f.split("=", 1)[1] for f in fields if f.startswith("compiler=")]
-        d = pkgs_root / pkg / "build" / "debug"
-        d.mkdir(parents=True)
-        def named(key: str) -> list[list[str]]:
-            out = []
-            for f in fields:
-                if f.startswith(key):
-                    src, _, dest = f[len(key):].partition(":")
-                    out.append([src, dest or src])
-            return out
-        bins = named("bin=")
-        tests = named("test=")
-        # A nested package (harland/system) builds into its own dir; its
-        # fake ELF takes the last path component. A test=-only entry keeps
-        # its unlisted ELFs in /bin, but here only the declared ones exist.
-        srcs = bins + tests or [[Path(pkg).name, Path(pkg).name]]
-        for src, dest in srcs:
-            (d / f"{src}.elf").write_bytes(b"\x7fELF fake")
-            Path(f"{d / src}.elf.manifest.json").write_text(
-                json.dumps({"compiler": pinned[0] if pinned else "ritz0"}))
-            if [src, dest] not in bins and tests:
-                continue  # a /test fixture, not /bin
-            staged.append(f"{dest}.elf")
+    for unit in plan.units:
+        d = pkgs_root / unit.package / "build" / "debug"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"{unit.bin}.elf").write_bytes(b"\x7fELF fake")
+        Path(f"{d / unit.bin}.elf.manifest.json").write_text(
+            json.dumps({"compiler": pins[unit.package] or "ritz0"}))
+        staged += [f"{PurePosixPath(p).name}.elf" for p in unit.paths()
+                   if p.startswith("/bin/")]
     bindir = tmp_path / "bin"
     bindir.mkdir()
     # The stager brings ritz1_bootstrap up to date for the ritz1 entry: logged, not run.
@@ -296,15 +280,15 @@ def test_mkiso_fails_when_rzsh_builds_no_elf(fake_world):
 
 
 # --------------------------------------------------------------------------
-# A compiler= pin overrides only ritz0 (AGAST #5070)
+# An [indium] compiler pin overrides only ritz0 (AGAST #5070)
 # --------------------------------------------------------------------------
 
-STAGER = INDIUM / "tools" / "stage_initramfs.sh"
+STAGER = INDIUM / "tools" / "indium_build.py"
 
 
 def _stage(world, compiler: str, *args: str) -> subprocess.CompletedProcess:
     env = dict(world["env"], COMPILER=compiler)
-    return subprocess.run(["bash", str(STAGER), *args], env=env,
+    return subprocess.run([sys.executable, str(STAGER), "stage", *args], env=env,
                           capture_output=True, text=True, timeout=120)
 
 

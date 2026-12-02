@@ -194,29 +194,33 @@ printf 'EFI-%s' "${@: -1}" > "$REPO/projects/harland/build/debug/BOOTX64.EFI"
 printf 'EFI-%s' "${@: -1}" > "$REPO/projects/harland/build/debug/HWINV.EFI"
 """
 
-# A stub stager that records its args and plants one initramfs ELF when asked
-# to stage, so the OS build has something to manifest.
-STAGE_STUB = """#!/usr/bin/env bash
-echo "$@" >> "$STAGE_LOG"
-if [ "$1" = "--build-only" ]; then exit 0; fi
-# <bin-dir> <test-dir> (AGAST #5092): init is a /bin program.
-test_dir="${@: -1}"; bin_dir="${@: -2:1}"
-mkdir -p "$bin_dir" "$test_dir"
-printf 'ELF-init' > "$bin_dir/init.elf"
-printf '{"compiler":"%s"}' "$COMPILER" > "$bin_dir/init.elf.manifest.json"
+# A stub of indium_build.py that records its args and plants one initramfs
+# ELF when asked to stage, so the OS build has something to manifest.
+STAGE_STUB = """import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+with open(os.environ["STAGE_LOG"], "a") as log:
+    log.write(" ".join(args) + "\\n")
+if "--build-only" in args:
+    sys.exit(0)
+# stage ... <bin-dir> <test-dir> (AGAST #5092): init is a /bin program.
+bin_dir, test_dir = Path(args[-2]), Path(args[-1])
+bin_dir.mkdir(parents=True, exist_ok=True)
+test_dir.mkdir(parents=True, exist_ok=True)
+(bin_dir / "init.elf").write_text("ELF-init")
+(bin_dir / "init.elf.manifest.json").write_text(
+    json.dumps({"compiler": os.environ.get("COMPILER", "")}))
 """
 
 
 @pytest.fixture
 def os_tree(tmp_path):
-    """A fake repo with build_os.sh and stubs for rz and the stager."""
+    """A fake repo with build_os.sh and stubs for rz and indium_build.py."""
     root = tmp_path / "repo"
     (root / "projects" / "indium" / "tools").mkdir(parents=True)
     (root / "projects" / "harland" / "tools").mkdir(parents=True)
     shutil.copy(REPO / OS_BUILD_PY, root / "projects/indium/tools/os_build.py")
     shutil.copy(REPO / BUILD_OS, root / "projects/indium/tools/build_os.sh")
-    shutil.copy(REPO / "projects/indium/tools/stage_initramfs.sh",
-                root / "projects/indium/tools/stage_initramfs.sh")
     # A git HEAD, so the source-tree key is non-empty.
     subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
     subprocess.run(["git", "-C", str(root), "-c", "user.email=t@t", "-c",
@@ -227,9 +231,7 @@ def os_tree(tmp_path):
     rz = root / "rz"
     rz.write_text(RZ_STUB)
     rz.chmod(0o755)
-    stage = root / "projects/indium/tools/stage_initramfs.sh"
-    stage.write_text(STAGE_STUB)
-    stage.chmod(0o755)
+    (root / "projects/indium/tools/indium_build.py").write_text(STAGE_STUB)
     return {"root": root, "rz_log": rz_log, "stage_log": stage_log,
             "tmp": tmp_path}
 
@@ -342,10 +344,11 @@ def boot_tree(tmp_path):
     (tools / "check_no_red_zone.py").write_text("import sys\nsys.exit(0)\n")
     (root / "projects/indium/tools").mkdir(parents=True)
     shutil.copy(REPO / OS_BUILD_PY, root / "projects/indium/tools/os_build.py")
-    shutil.copy(REPO / "projects/indium/initramfs.pkgs",
-                root / "projects/indium/initramfs.pkgs")
-    shutil.copy(REPO / "projects/indium/tools/stage_initramfs.sh",
-                root / "projects/indium/tools/stage_initramfs.sh")
+    for name in ("indium_build.py", "phase.py"):
+        shutil.copy(REPO / "projects/indium/tools" / name, root / "projects/indium/tools" / name)
+    (root / "rz.toml").write_text('[workspace]\nmembers = ["projects/*"]\n')
+    (root / "projects/indium/ritz.toml").write_text(
+        '[package]\nname = "indium"\n\n[[bin]]\nname = "init"\ntarget_os = "harland"\n')
     subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
     subprocess.run(["git", "-C", str(root), "-c", "user.email=t@t", "-c",
                     "user.name=t", "commit", "--allow-empty", "-q", "-m", "x"],
@@ -430,7 +433,7 @@ def test_each_boot_step_has_no_build_action():
                 continue
             if "SKIP_BUILD=1" not in run:
                 offenders.append(f"{job}/{s.get('name')}: missing SKIP_BUILD=1")
-            for banned in ("./rz build", "rz build", "stage_initramfs.sh --build-only",
+            for banned in ("./rz build", "rz build", "indium_build.py stage",
                            "build_os.sh"):
                 if banned in run:
                     offenders.append(f"{job}/{s.get('name')}: boots must not "

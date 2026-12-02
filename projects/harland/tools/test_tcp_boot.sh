@@ -78,11 +78,11 @@ BULK_DELAY_MS="${BULK_DELAY_MS:-1}"
 BULK_JITTER_MS="${BULK_JITTER_MS:-0}"
 BULK_SEED="${BULK_SEED:-5152}"
 
-STAGE="$PROJECTS_DIR/indium/tools/stage_initramfs.sh"
+STAGE="$PROJECTS_DIR/indium/tools/indium_build.py"
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
     (cd "$ROOT_DIR" && ./rz build harland) || { echo "FAIL: building harland"; exit 1; }
     (cd "$ROOT_DIR" && ./rz build projects/indium) || { echo "FAIL: building indium"; exit 1; }
-    bash "$STAGE" --build-only
+    python3 "$STAGE" stage --build-only
     brc=$?
     [ "$brc" -eq 3 ] && { echo "SETUP ERROR: a toolchain binary is missing" >&2; exit 3; }
     [ "$brc" -eq 0 ] || { echo "FAIL: building the initramfs packages failed"; exit 1; }
@@ -96,7 +96,7 @@ done
 WORK="$(mktemp -d)"
 trap '[ -n "${KEEP_WORK:-}" ] && cp "$WORK"/*.log "$WORK"/*.out "$WORK"/body-* "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/bin" "$WORK/test" "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
-bash "$STAGE" --no-build "$WORK/bin" "$WORK/test" || { echo "FAIL: staging failed"; exit 1; }
+python3 "$STAGE" stage --no-build "$WORK/bin" "$WORK/test" || { echo "FAIL: staging failed"; exit 1; }
 [ -f "$WORK/test/tcp_test.elf" ] || { echo "FAIL: tcp_test.elf was not staged"; exit 1; }
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$WORK/bin" --test-dir "$WORK/test" \
     --init tcp_test --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }

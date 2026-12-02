@@ -31,7 +31,7 @@ What the ticket asks for, and what these pin:
 
 The paths below are spelled out so smoke-plan.sh maps a diff that touches
 projects/indium/Makefile, projects/indium/user/init_prism.ritz,
-projects/indium/initramfs.pkgs, projects/indium/ritz.toml,
+projects/indium/tools/indium_build.py, projects/indium/ritz.toml,
 projects/indium/tools/test_prism_boot.sh,
 projects/indium/tools/prism_frame.py or
 projects/indium/tools/prism_session.py to ci:test_ci_indium_prism.py.
@@ -58,6 +58,9 @@ import ci_local  # noqa: E402
 REPO = ci_local.REPO_ROOT
 PROJECTS = REPO / "projects"
 INDIUM = PROJECTS / "indium"
+sys.path.insert(0, str(INDIUM / "tools"))
+import indium_build  # noqa: E402
+
 MAKEFILE = INDIUM / "Makefile"
 INIT = INDIUM / "user" / "init_prism.ritz"
 BOOT_SCRIPT = INDIUM / "tools" / "test_prism_boot.sh"
@@ -223,28 +226,26 @@ def test_init_prism_runs_bin_rz_version_before_starting_prism():
     assert "stay_alive" in source, source
 
 
+def _image() -> dict:
+    """The Indium plan's image: {path: Unit}."""
+    return indium_build.make_plan(REPO).by_path()
+
+
 @pytest.mark.unit
-def _prism_pkg_entry() -> list[str]:
-    """initramfs.pkgs' `prism` entry fields (`#` starts a comment)."""
-    for line in (INDIUM / "initramfs.pkgs").read_text().splitlines():
-        fields = line.split("#", 1)[0].split()
-        if fields and fields[0] == "prism":
-            return fields[1:]
-    raise AssertionError("prism is not in initramfs.pkgs")
-
-
 def test_init_prism_is_declared_and_prism_demo_is_a_bin_tool():
     bins = {b["name"] for b in tomllib.loads((INDIUM / "ritz.toml").read_text())["bin"]}
     assert "init_prism" in bins, sorted(bins)
     # prism_session is what init_prism runs. prism_demo and hello_gfx stay
-    # bins. The prism entry names hello_gfx a `test=` fixture and no `bin=`,
-    # so the Tier-1 fixture hello_gfx stays in /test (AGAST #5092).
+    # bins. The Tier-1 fixture hello_gfx ships in /test, not /bin
+    # (AGAST #5092).
     prism_bins = {b["name"] for b in
                   tomllib.loads((PROJECTS / "prism" / "ritz.toml").read_text())["bin"]}
     assert {"prism_demo", "hello_gfx", "prism_session"} <= prism_bins, prism_bins
-    entry = _prism_pkg_entry()
-    assert "test=hello_gfx:hello_gfx" in entry, entry
-    assert not any(f.startswith("bin=") for f in entry), entry
+    image = _image()
+    assert image["/test/hello_gfx"].package == "prism", image.get("/test/hello_gfx")
+    assert "/bin/hello_gfx" not in image
+    assert image["/bin/prism_demo"].package == "prism"
+    assert image["/bin/prism_session"].package == "prism"
 
 
 @pytest.mark.unit
@@ -471,8 +472,7 @@ def test_boot_script_requires_echo_before_enter_and_clear():
 @pytest.mark.unit
 def test_prism_image_stages_the_numbered_fixture():
     """The boot driver runs /test/numbered to fill the scrollback."""
-    pkgs = (INDIUM / "initramfs.pkgs").read_text()
-    assert "test=numbered" in pkgs
+    assert _image()["/test/numbered"].bin == "numbered"
     bins = {b["name"] for b in tomllib.loads((INDIUM / "ritz.toml").read_text())["bin"]}
     assert "numbered" in bins
     assert _prism_session().NUMBERED.startswith("slash t e s t slash n u m b e r e d spc")

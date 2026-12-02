@@ -524,11 +524,14 @@ def tree(tmp_path):
                 root / "projects/indium/tools/build_os.sh")
     _plant_image(root)
 
-    shutil.copy(REPO / "projects/indium/initramfs.pkgs", root / "projects/indium/initramfs.pkgs")
-    # ...and stages its packages through indium's stager (AGAST #4834).
+    # ...and stages the image through indium's planner, which ships every
+    # Harland [[bin]] of the workspace: here, indium's init.
     (root / "projects/indium/tools").mkdir(parents=True, exist_ok=True)
-    shutil.copy(REPO / "projects/indium/tools/stage_initramfs.sh",
-                root / "projects/indium/tools/stage_initramfs.sh")
+    for name in ("indium_build.py", "phase.py"):
+        shutil.copy(REPO / "projects/indium/tools" / name, root / "projects/indium/tools" / name)
+    (root / "rz.toml").write_text('[workspace]\nmembers = ["projects/*"]\n')
+    (root / "projects/indium/ritz.toml").write_text(
+        '[package]\nname = "indium"\n\n[[bin]]\nname = "init"\ntarget_os = "harland"\n')
     stubs = tmp_path / "stubs"
     stubs.mkdir()
     ovmf = tmp_path / "OVMF_CODE.fd"
@@ -1225,7 +1228,7 @@ def test_the_esp_asks_for_the_netd_restart_test():
 @pytest.mark.unit
 def test_the_boot_images_carry_the_driver():
     """/bin/netd, the NIC's owner and its driver (D9), is staged by
-    build_os.sh from initramfs.pkgs (harland/system); the boot consumes
+    build_os.sh by the Indium plan (harland/system); the boot consumes
     out/<compiler>/<profile>/ via os_out.sh instead of its own package list."""
     script = (REPO / MSIX_SCRIPT).read_text()
     assert "os_out.sh" in script

@@ -97,8 +97,8 @@ for none. The MANIFEST's `compiler_sha256` is the image's ritz1 (its
 `dev.ritz.ritz1.sha256` label). The checkout is copied into the private
 workspace without `.git`, `out/` or any `build/`, and is never written.
 Every `./rz` command runs on rz0. Nothing needs ritz0 or ritz1_bootstrap:
-Buddhafinger's `compiler=ritz1_bootstrap` pin in `initramfs.pkgs` stands in
-only for ritz0. `RZ_BUILDER_CACHE` keeps the CAS as for a package. The log is
+Buddhafinger's `[indium] compiler = "ritz1_bootstrap"` pin (its ritz.toml)
+stands in only for ritz0. `RZ_BUILDER_CACHE` keeps the CAS as for a package. The log is
 `/out/os-build.log`.
 
 Measured on skronk-2 on 2026-12-02 at 8f11d575: 3m15s cold in the image,

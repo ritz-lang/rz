@@ -2,8 +2,8 @@
 # Boot an interactive initramfs and drive a scripted rzsh session over its
 # serial console (AGAST #4252): the first interactive Indium prompt.
 #
-# This uses the same userspace as `make -C projects/indium shell`: every package in
-# indium/initramfs.pkgs, with init_interactive installed as /bin/init
+# This uses the same userspace as `make -C projects/indium shell`: every Harland
+# [[bin]] (indium/tools/indium_build.py), with init_interactive installed as /bin/init
 # (mkinitramfs.py --init), on a virtio-blk disk; harland's own BOOTX64.EFI
 # under OVMF. It also carries what a guest build reads at fixed paths
 # (AGAST #5094, #5110): /bin/ritz_start.o, /bin/linker_pie.ld and

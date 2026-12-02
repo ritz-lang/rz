@@ -22,7 +22,7 @@ PRISM_TAR = $(BUILD_DIR)/prism-initramfs.tar
 
 # The dev-box shell image (AGAST #5384): `make shell` carries what a person
 # at the rzsh prompt needs to build and run a program on the guest. The
-# toolchain ELFs come from initramfs.pkgs; these extras are what a Harland
+# toolchain ELFs ship by the Indium plan (tools/indium_build.py); these extras are what a Harland
 # link reads at fixed paths, plus the compiler sources (#5233) and a scratch
 # /home. /tmp is the kernel's (fs/route.ritz) and already in every image.
 REPO_ROOT = $(abspath $(HARLAND_DIR)/../..)
@@ -59,9 +59,9 @@ DEVBOX_INITRAMFS = \
 # The compiler, picked once for everything this Makefile builds (AGAST
 # #5039): ritz1_bootstrap when it is built, else ritz0. `make shell-image
 # COMPILER=ritz0` overrides it. Every build gets it as `--compiler`: the
-# kernel (harland's `kernel` target), indium's userspace and each
-# initramfs.pkgs entry (the stager's COMPILER). A compiler= entry keeps its
-# own (Buddhafinger: ritz1_bootstrap). ritz1 builds no image: it
+# kernel (harland's `kernel` target), indium's userspace and each package
+# with a Harland [[bin]] (the stager's COMPILER). An `[indium] compiler` pin
+# overrides ritz0 (Buddhafinger: ritz1_bootstrap). ritz1 builds no image: it
 # is the bootstrap's stage-2 == stage-3 check and CI's sweeps.
 RITZ1_BIN ?= ../ritz/ritz1/build/ritz1_bootstrap
 COMPILER ?= $(if $(wildcard $(RITZ1_BIN)),ritz1_bootstrap,ritz0)
@@ -120,9 +120,9 @@ PRISM_VIDEO = -device VGA,edid=on,xres=$(GOP_WIDTH),yres=$(GOP_HEIGHT)
 # Find OVMF firmware
 OVMF_CODE := $(shell for p in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/x64/OVMF_CODE.4m.fd; do [ -f "$$p" ] && echo "$$p" && break; done)
 
-# Packages in the initramfs: initramfs.pkgs, the one list, staged by
-# tools/stage_initramfs.sh for this Makefile, tools/mkiso.sh and harland's
-# boot scripts alike (AGAST #2759, #4834). Their ELFs are staged in
+# The initramfs ships every Harland [[bin]] of the workspace by rule
+# (tools/indium_build.py; docs/DISTRIBUTION.md section 5), staged for this
+# Makefile, tools/mkiso.sh and harland's boot scripts alike. Their ELFs are staged in
 # INITRAMFS_BIN (/bin) and INITRAMFS_TEST (/test): the tools a person runs
 # and the fixtures init's Tier-1 suite spawns, apart (AGAST #5092). Neither
 # is indium's own build/debug, which lacked prism's hello_gfx.
@@ -141,7 +141,7 @@ STORAGE = $(BUILD_DIR)/storage.qcow2
 # ============================================================================
 
 # Every `===` phase line is stamped `[+S.mmms] ` on one timeline shared with
-# tools/stage_initramfs.sh and each `rz build` (tools/phase.py): the origin
+# tools/indium_build.py and each `rz build` (tools/phase.py): the origin
 # is taken once, when make reads this file, unless a caller exported one.
 # RZ_TIMING=0 prints the lines unstamped.
 PHASE = python3 $(CURDIR)/tools/phase.py say
@@ -255,12 +255,12 @@ ec2-boot:
 # Run targets
 # ============================================================================
 
-# Build every package in initramfs.pkgs and stage its ELFs in INITRAMFS_BIN
-# and INITRAMFS_TEST, with COMPILER, or the compiler its entry names
-# (Buddhafinger: ritz1_bootstrap). A package that builds no ELF is an error, not a
+# Build every package with a Harland [[bin]] and stage its ELFs in
+# INITRAMFS_BIN and INITRAMFS_TEST, with COMPILER, or a package's
+# `[indium] compiler` pin under ritz0 (Buddhafinger: ritz1_bootstrap). A package that builds no ELF is an error, not a
 # silently thinner initramfs.
 initramfs-bin: compiler
-	COMPILER=$(COMPILER) bash ./tools/stage_initramfs.sh $(INITRAMFS_BIN) $(INITRAMFS_TEST)
+	COMPILER=$(COMPILER) python3 ./tools/indium_build.py stage $(INITRAMFS_BIN) $(INITRAMFS_TEST)
 
 # Create initramfs TAR from the staged packages
 $(BUILD_DIR)/initramfs.tar: initramfs-bin
@@ -502,7 +502,7 @@ help:
 	@echo "  all         - Build ISO (default)"
 	@echo "  kernel      - Build Harland kernel"
 	@echo "  userspace   - Build indium's own userspace programs"
-	@echo "  initramfs-bin - Build and stage every package in initramfs.pkgs"
+	@echo "  initramfs-bin - Build and stage every Harland [[bin]] (tools/indium_build.py)"
 	@echo "  iso         - Create bootable ISO with GRUB"
 	@echo "  shell-image - Build the UEFI shell image and create its Goliath disk"
 	@echo "  prism-image - Build the UEFI image whose init starts Prism (init_prism)"

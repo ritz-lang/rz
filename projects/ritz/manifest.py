@@ -105,6 +105,7 @@ PIPELINE_PY = "projects/ritz/build_pipeline.py"
 CLI_PY = "projects/ritz/build_cli.py"
 RESOLVE = "projects/ritz/resolve.py"
 RZ = "rz0"
+INDIUM = "projects/indium/tools/indium_build.py"
 
 # A retired `sources` spelling's error (PACKAGE_SCHEMA.moved_from).
 _MOVED_SOURCES = ("`sources` belongs in [package] (AGAST #3894): move it "
@@ -276,6 +277,26 @@ PACKAGE_SCHEMA = Table(
                                            "assemble and link in.",
                                            (f"{MANIFEST_PY}::plan_binaries",)),
                         }, read_by=(f"{MANIFEST_PY}::plan_binaries",)),
+                        "indium": Table(
+                            "How a Harland binary ships in the Indium image "
+                            "(projects/indium/docs/DISTRIBUTION.md section 5). "
+                            "Without this table it ships at "
+                            "`<[indium] dir>/<name>`, a trailing `.harland` "
+                            "stripped.", {
+                            "install": Value(STRING, "Its image path, in "
+                                             "`/bin` or `/test`.",
+                                             (f"{INDIUM}::plan_package",)),
+                            "aliases": Value(STRING_LIST, "More names for the "
+                                             "same ELF, in its directory.",
+                                             (f"{INDIUM}::plan_package",)),
+                            "ship": Value(BOOL, "`false`: not packaged; "
+                                          "`reason` is then required.",
+                                          (f"{INDIUM}::plan_package",),
+                                          default="true"),
+                            "reason": Value(STRING, "Why a `ship = false` "
+                                            "binary is not packaged.",
+                                            (f"{INDIUM}::plan_package",)),
+                        }, read_by=(f"{INDIUM}::bin_rule",)),
                         "flags": Table("Code generation.", {
                             "code-model": Value(STRING, "LLVM code model "
                                                 "(e.g. `kernel`).",
@@ -297,6 +318,21 @@ PACKAGE_SCHEMA = Table(
                         }, read_by=(f"{MANIFEST_PY}::plan_binaries",)),
                     })),
             (f"{MANIFEST_PY}::plan_binaries",)),
+        "indium": Table(
+            "This package's binaries in the Indium image. Every `[[bin]]` "
+            "with `target_os = \"harland\"` ships; a package under "
+            "[workspace.exclude] ships only if it has this table "
+            "(projects/indium/docs/DISTRIBUTION.md section 5).",
+            {
+                "dir": Value(STRING, "The image directory its binaries go "
+                             "in: `/bin` or `/test`.",
+                             (f"{INDIUM}::package_rule",), default='"/bin"'),
+                "compiler": Value(STRING, "`ritz1_bootstrap`: the package "
+                                  "needs a ritz1 compiler, so an image built "
+                                  "with ritz0 builds it with ritz1_bootstrap.",
+                                  (f"{INDIUM}::package_rule",)),
+            },
+            read_by=(f"{INDIUM}::package_rule", f"{INDIUM}::workspace_packages")),
         "test": Table(
             "Test discovery. `rz test` always runs test/*.ritz, the "
             "package's own test_*.ritz and test.sh, plus every module with a "

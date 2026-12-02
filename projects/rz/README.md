@@ -206,8 +206,9 @@ they are re-measured for `rz` when the project is smoke-checked.
 
 ## Harland
 
-`rz` also ships as `/bin/rz` in the indium shell and Prism images (the one
-`/bin` declaration is `projects/indium/initramfs.pkgs`). The Harland build
+`rz` also ships as `/bin/rz` in the indium shell and Prism images: Indium
+ships every Harland `[[bin]]` by rule (`projects/indium/tools/indium_build.py`;
+indium `docs/DISTRIBUTION.md` section 5). The Harland build
 (`rz.harland`, entry `main_harland::main`) runs `list`, `--help` and
 `--version` natively, and `build`, `run` and `clean` through the guest's own
 toolchain (`src/build_harland.ritz`): `ritz1_bootstrap` emits the IR,
