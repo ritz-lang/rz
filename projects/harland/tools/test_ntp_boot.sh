@@ -40,10 +40,10 @@ if [ -z "${ACCEL:-}" ]; then
     detect_accel
 fi
 
-STAGE="$PROJECTS_DIR/indium/tools/stage_initramfs.sh"
+STAGE="$PROJECTS_DIR/indium/tools/indium_build.py"
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
     (cd "$ROOT_DIR" && ./rz build harland) || { echo "FAIL: building harland"; exit 1; }
-    bash "$STAGE" --build-only
+    python3 "$STAGE" stage --build-only
     brc=$?
     [ "$brc" -eq 3 ] && { echo "SETUP ERROR: building the initramfs packages: a toolchain binary is missing" >&2; exit 3; }
     [ "$brc" -eq 0 ] || { echo "FAIL: building the initramfs packages failed"; exit 1; }
@@ -57,7 +57,7 @@ done
 WORK="$(mktemp -d)"
 trap '[ -n "${KEEP_WORK:-}" ] && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/bin" "$WORK/test" "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
-bash "$STAGE" --no-build "$WORK/bin" "$WORK/test" || { echo "FAIL: staging the initramfs packages failed"; exit 1; }
+python3 "$STAGE" stage --no-build "$WORK/bin" "$WORK/test" || { echo "FAIL: staging the initramfs packages failed"; exit 1; }
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$WORK/bin" --test-dir "$WORK/test" \
     --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"

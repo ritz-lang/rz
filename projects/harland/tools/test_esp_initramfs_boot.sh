@@ -78,8 +78,8 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     if [ -f "$p" ]; then OVMF_VARS="$p"; break; fi
 done
 
-# The initramfs packages: indium/initramfs.pkgs, the list test_tier1_boot.sh
-# and indium's Makefile share (AGAST #2759).
+# The initramfs ships every Harland [[bin]] by rule
+# (indium/tools/indium_build.py; indium docs/DISTRIBUTION.md section 5).
 # The OS image in out/<compiler>/<profile>/ (AGAST #5062), built once per
 # compiler per gate by indium/tools/build_os.sh and consumed read-only here.
 . "$HARLAND_DIR/tools/os_out.sh"

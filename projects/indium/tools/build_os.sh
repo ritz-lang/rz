@@ -61,16 +61,16 @@ if python3 "$OS_BUILD_PY" check "$OUT_DIR" --tree "$TREE" --compiler "$COMPILER"
 fi
 
 # Build the kernel + loader (harland.elf, BOOTX64.EFI, HWINV.EFI) and every
-# initramfs package. stage_initramfs.sh is initramfs.pkgs' one reader and
-# builds each package with the compiler its entry names (buddhafinger and
-# ritz/ritz1 keep their pins, AGAST #4834, #4959).
+# package with a Harland [[bin]]. indium_build.py plans the image and
+# builds each package with COMPILER; a package's `[indium] compiler` pin
+# overrides ritz0 (buddhafinger, AGAST #4834).
 echo "=== Building the OS layer with $COMPILER ==="
 (cd "$ROOT_DIR" && ./rz build harland --compiler "$COMPILER")
 brc=$?
 [ "$brc" -eq "$EXIT_SETUP" ] && { echo "SETUP ERROR: build of harland: a toolchain binary is missing" >&2; exit "$EXIT_SETUP"; }
 [ "$brc" -eq 0 ] || { echo "FAIL: build of harland failed"; exit 1; }
 
-COMPILER="$COMPILER" bash "$SCRIPT_DIR/stage_initramfs.sh" --build-only
+COMPILER="$COMPILER" python3 "$SCRIPT_DIR/indium_build.py" stage --build-only
 brc=$?
 [ "$brc" -eq "$EXIT_SETUP" ] && { echo "SETUP ERROR: building the initramfs packages: a toolchain binary is missing" >&2; exit "$EXIT_SETUP"; }
 [ "$brc" -eq 0 ] || { echo "FAIL: building the initramfs packages failed"; exit 1; }
@@ -81,7 +81,7 @@ mkdir -p "$OUT_DIR/initramfs" "$OUT_DIR/initramfs-test"
 cp "$PROJECTS_DIR/harland/build/debug/harland.elf" "$OUT_DIR/harland.elf" || exit 1
 cp "$PROJECTS_DIR/harland/build/debug/BOOTX64.EFI" "$OUT_DIR/BOOTX64.EFI" || exit 1
 cp "$PROJECTS_DIR/harland/build/debug/HWINV.EFI" "$OUT_DIR/HWINV.EFI" || exit 1
-COMPILER="$COMPILER" bash "$SCRIPT_DIR/stage_initramfs.sh" --no-build \
+COMPILER="$COMPILER" python3 "$SCRIPT_DIR/indium_build.py" stage --no-build \
     --check-compiler "$COMPILER" "$OUT_DIR/initramfs" "$OUT_DIR/initramfs-test" \
     || { echo "FAIL: staging the initramfs packages failed"; exit 1; }
 

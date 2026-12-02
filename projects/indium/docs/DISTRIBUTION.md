@@ -727,6 +727,10 @@ one that drifts (section 2.5). A per-bin opt-in key is still an edit someone
 forgets. A convention with declared exceptions makes the default the right
 outcome and puts every deviation next to the binary it concerns.
 
+`projects/indium/tools/indium_build.py` implements the rule: `plan`
+prints what ships and where, `stage` builds the planned packages and
+stages their ELFs into `/bin` and `/test`.
+
 ### 5.2 Details
 
 - **Scan.** Every package `rz.toml`'s `members` match. A package under
@@ -739,8 +743,9 @@ outcome and puts every deviation next to the binary it concerns.
 - **Init and image membership.** Not properties of a program. There is one
   `/bin/init`, indium's, and the boot parameters say what it starts.
 - **Names.** Two units that resolve to the same image path are an error at
-  plan time, not an overwrite in list order. An alias is a tar hard link to
-  the same bytes, not a second copy (`rg` and `bf` are copies today).
+  plan time, not an overwrite in list order. An alias is a name in the
+  same directory as its binary. It is meant to be a tar hard link to the
+  same bytes; until M10 adds hard-link entries the stager writes a copy.
 - **Compiler pin.** `[indium] compiler` keeps `compiler=`'s meaning: it
   applies only when the image compiler is ritz0. With `ritz1` as the one
   image compiler (section 4.3) nothing needs it, and it is removed.
@@ -1161,15 +1166,16 @@ flags and the timing prefix.
 4. **`rz` in the bootstrap set.** Now, built by `ritz1` and covered by the
    toolchain key, or later, leaving `./rz`'s own key logic in place for the
    moment (recommended: later; it is 4.4 s and has its own cache).
-5. **The rule's default.** Ship every `target_os = "harland"` binary unless
-   it says otherwise (recommended), or require an explicit opt-in per
-   binary.
+5. **The rule's default.** Decided: ship every `target_os = "harland"`
+   binary unless it says otherwise. The alternative was an explicit opt-in
+   per binary.
 6. **The Tier-1 suite's home.** `projects/harland/tier1` (recommended: it
    tests the kernel), or a test package inside indium.
 7. **Homes for the rest.** `projects/harland/nettools` for the net tools and
    `projects/jamz` for the demo, or other names.
-8. **`cat` and `mkdir`.** Coreutils' implementations take the names
-   (recommended), or indium's move into coreutils and replace them.
+8. **`cat` and `mkdir`.** Decided: coreutils' implementations take the
+   names. M9 deletes indium's and drops coreutils' `ship = false` once a
+   parity check passes. Filling coreutils' other gaps is #5522.
 9. **How much of the monorepo.** Everything tracked (64.6 MB), the
    recommended set (about 53 MB), or build inputs only (31.9 MB).
 10. **Test cases in the default image.** A separate `indium-test` superset

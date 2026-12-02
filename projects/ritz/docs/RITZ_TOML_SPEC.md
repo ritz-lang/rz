@@ -144,6 +144,17 @@ Assembly.
 |---|---|---|---|---|
 | `files` | string list |  | `projects/ritz/manifest.py plan_binaries` | Assembly files to assemble and link in. |
 
+### `[bin.NAME.indium]`
+
+How a Harland binary ships in the Indium image (projects/indium/docs/DISTRIBUTION.md section 5). Without this table it ships at `<[indium] dir>/<name>`, a trailing `.harland` stripped.
+
+| Key | Type | Default | Read by | Description |
+|---|---|---|---|---|
+| `install` | string |  | `projects/indium/tools/indium_build.py plan_package` | Its image path, in `/bin` or `/test`. |
+| `aliases` | string list |  | `projects/indium/tools/indium_build.py plan_package` | More names for the same ELF, in its directory. |
+| `ship` | bool | `true` | `projects/indium/tools/indium_build.py plan_package` | `false`: not packaged; `reason` is then required. |
+| `reason` | string |  | `projects/indium/tools/indium_build.py plan_package` | Why a `ship = false` binary is not packaged. |
+
 ### `[bin.NAME.flags]`
 
 Code generation.
@@ -154,6 +165,15 @@ Code generation.
 | `no-red-zone` | bool | `false` | `projects/ritz/manifest.py plan_binaries` | Disable the red zone. |
 | `stack-protector` | bool | `false` | `projects/ritz/manifest.py plan_binaries` | Pass the compiler `--stack-protector`: every function but a `[[naked]]` one gets LLVM `sspstrong`. The binary must define `__stack_chk_guard` and `__stack_chk_fail`. |
 | `pic` | bool | `false` | `projects/ritz/manifest.py plan_binaries` | Position-independent code. |
+
+### `[indium]`
+
+This package's binaries in the Indium image. Every `[[bin]]` with `target_os = "harland"` ships; a package under [workspace.exclude] ships only if it has this table (projects/indium/docs/DISTRIBUTION.md section 5).
+
+| Key | Type | Default | Read by | Description |
+|---|---|---|---|---|
+| `dir` | string | `"/bin"` | `projects/indium/tools/indium_build.py package_rule` | The image directory its binaries go in: `/bin` or `/test`. |
+| `compiler` | string |  | `projects/indium/tools/indium_build.py package_rule` | `ritz1_bootstrap`: the package needs a ritz1 compiler, so an image built with ritz0 builds it with ritz1_bootstrap. |
 
 ### `[test]`
 

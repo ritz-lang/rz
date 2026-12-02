@@ -3,7 +3,7 @@
 
 `rz build` starts each line with `[+S.mmms] `, the time since the build's
 origin. This helper gives the Makefile's `===` phase lines and
-stage_initramfs.sh's the same stamp against the same origin:
+indium_build.py's the same stamp against the same origin:
 
   phase.py origin        print the origin to export as RZ_TIMING_ORIGIN:
                          the inherited one, else CLOCK_MONOTONIC now (ns)
