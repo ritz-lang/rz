@@ -140,6 +140,16 @@ STORAGE = $(BUILD_DIR)/storage.qcow2
 # Phony targets
 # ============================================================================
 
+# Every `===` phase line is stamped `[+S.mmms] ` on one timeline shared with
+# tools/stage_initramfs.sh and each `rz build` (tools/phase.py): the origin
+# is taken once, when make reads this file, unless a caller exported one.
+# RZ_TIMING=0 prints the lines unstamped.
+PHASE = python3 $(CURDIR)/tools/phase.py say
+ifndef RZ_TIMING_ORIGIN
+RZ_TIMING_ORIGIN := $(shell python3 $(CURDIR)/tools/phase.py origin)
+endif
+export RZ_TIMING_ORIGIN
+
 .PHONY: all clean compiler kernel userspace initramfs-bin iso run run-iso run-uefi shell shell-image devbox-smoke prism prism-image debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu help
 
 all: iso
@@ -151,24 +161,24 @@ all: iso
 # Say which compiler builds the image, once, and bring ritz1 up to date
 # when it is the one.
 compiler:
-	@echo "=== indium: building with $(COMPILER) (override: COMPILER=ritz0|ritz1_bootstrap) ==="
+	@$(PHASE) "=== indium: building with $(COMPILER) (override: COMPILER=ritz0|ritz1_bootstrap) ==="
 ifeq ($(COMPILER),ritz1_bootstrap)
 	$(RITZ1_MAKE)
 endif
 
 # Build the Harland kernel (delegates to harland project)
 kernel: compiler
-	@echo "=== Building Harland Kernel ==="
+	@$(PHASE) "=== Building Harland Kernel ==="
 	$(MAKE) -C $(HARLAND_DIR) kernel COMPILER=$(COMPILER)
 
 # Build userspace programs
 userspace: compiler
-	@echo "=== Building Indium Userspace ==="
+	@$(PHASE) "=== Building Indium Userspace ==="
 	../../rz build indium --compiler $(COMPILER)
 
 # Build bootable ISO with kernel and userspace
 iso: kernel
-	@echo "=== Creating Indium ISO ==="
+	@$(PHASE) "=== Creating Indium ISO ==="
 	@mkdir -p $(BUILD_DIR)
 	COMPILER=$(COMPILER) ./tools/mkiso.sh
 
@@ -177,7 +187,7 @@ $(UEFI_DISK): BOOT_TAR = $(BUILD_DIR)/initramfs.tar
 $(SHELL_DISK): BOOT_TAR = $(SHELL_TAR)
 $(PRISM_DISK): BOOT_TAR = $(PRISM_TAR)
 $(UEFI_DISK) $(SHELL_DISK) $(PRISM_DISK): kernel
-	@echo "=== Creating UEFI Boot Disk ==="
+	@$(PHASE) "=== Creating UEFI Boot Disk ==="
 	@mkdir -p $(BUILD_DIR)
 	@# 64MB FAT32 image: BOOTX64.EFI, harland/kernel.elf, startup.nsh and
 	@# harland/initramfs.tar, which BOOTX64.EFI hands the kernel in BootInfo
@@ -230,7 +240,7 @@ $(EC2_RESPONDER_STAMP):
 	@touch $@
 
 $(EC2_DISK): kernel $(EC2_INITRAMFS) $(EC2_RESPONDER_STAMP)
-	@echo "=== Creating EC2 Boot Disk (GPT + ESP) ==="
+	@$(PHASE) "=== Creating EC2 Boot Disk (GPT + ESP) ==="
 	@mkdir -p $(BUILD_DIR)
 	python3 ./tools/mkec2disk.py $@ $(BOOTLOADER) $(KERNEL_ELF) $(EC2_INITRAMFS) $(EC2_DISK_ARGS)
 
@@ -254,7 +264,7 @@ initramfs-bin: compiler
 
 # Create initramfs TAR from the staged packages
 $(BUILD_DIR)/initramfs.tar: initramfs-bin
-	@echo "=== Creating Initramfs TAR ==="
+	@$(PHASE) "=== Creating Initramfs TAR ==="
 	python3 $(HARLAND_DIR)/tools/mkinitramfs.py \
 		--bin-dir $(INITRAMFS_BIN) \
 		--test-dir $(INITRAMFS_TEST) \
@@ -262,7 +272,7 @@ $(BUILD_DIR)/initramfs.tar: initramfs-bin
 
 # Create QCOW2 initramfs disk for QEMU
 $(INITRAMFS): $(BUILD_DIR)/initramfs.tar
-	@echo "=== Creating Initramfs QCOW2 ==="
+	@$(PHASE) "=== Creating Initramfs QCOW2 ==="
 	python3 $(HARLAND_DIR)/tools/mkinitramfs.py \
 		--bin-dir $(INITRAMFS_BIN) \
 		--test-dir $(INITRAMFS_TEST) \
@@ -337,7 +347,7 @@ $(DEVBOX_ISR_O): $(KERNEL_S) $(HOST_RAZM)
 # compiler sources and the hello fixture on the image, so the prompt can
 # compile and run a program (AGAST #5384).
 $(SHELL_TAR): initramfs-bin $(RUNTIME_SHIM) $(DEVBOX_HELLO) $(DEVBOX_PKG) $(DEVBOX_ISR_O)
-	@echo "=== Staging the compiler sources for /src/rz ==="
+	@$(PHASE) "=== Staging the compiler sources for /src/rz ==="
 	python3 $(HARLAND_DIR)/tools/selfhost_src.py stage --root $(REPO_ROOT) --out $(DEVBOX_SRC)
 	@mkdir -p $(DEVBOX_HOME)
 	python3 $(HARLAND_DIR)/tools/mkinitramfs.py --bin-dir $(INITRAMFS_BIN) \
@@ -377,7 +387,7 @@ SHELL_QEMU = $(QEMU) $(QEMU_CPU) -smp 4 -m 2G $(QEMU_MACHINE) $(QEMU_IOMMU) \
 shell: QEMU_DISPLAY = -display none
 shell: shell-image
 	@if [ -z "$(OVMF_CODE)" ]; then echo "ERROR: OVMF not found. Install ovmf package."; exit 1; fi
-	@echo "=== Booting to rzsh on this terminal (Ctrl-A x quits QEMU) ==="
+	@$(PHASE) "=== Booting to rzsh on this terminal (Ctrl-A x quits QEMU) ==="
 	$(SHELL_QEMU) $(SERIAL_MON) $(QEMU_DISPLAY) -no-reboot
 
 # Boot the same image under a scripted session and check, from its serial
@@ -407,7 +417,7 @@ PRISM_QEMU = $(QEMU) $(QEMU_CPU) -smp 4 -m 2G $(QEMU_MACHINE) $(QEMU_IOMMU) \
 
 prism: prism-image
 	@if [ -z "$(OVMF_CODE)" ]; then echo "ERROR: OVMF not found. Install ovmf package."; exit 1; fi
-	@echo "=== Booting straight into Prism (close the window to quit) ==="
+	@$(PHASE) "=== Booting straight into Prism (close the window to quit) ==="
 	$(PRISM_QEMU) -serial $(PRISM_SERIAL) $(QEMU_DISPLAY) -no-reboot
 
 # `mapfile -t qemu < <(make -s -C projects/indium print-shell-qemu ...)`
