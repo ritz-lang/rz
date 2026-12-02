@@ -1,11 +1,13 @@
 # fsck: verify a repository's objects, decode each body, and walk reachability.
 #
-# A repository is untrusted input. Loose objects are inflated, decoded and
-# hashed back; each tree, commit and tag body is parsed so a bad mode or a
-# malformed header is a named finding. Every packed store is checked against
-# its index: the pack and index trailers, then the per-object CRC-32.
+# A repository is untrusted input. Every packed store is checked against its
+# index: the pack and index trailers, then the per-object CRC-32. Every
+# object, loose or packed, is then read, hashed back and decoded, so a body
+# stored under the wrong ID, a bad mode or a malformed header is a named
+# finding. Packed bodies are read through the pack reader, deltas included.
 #
-# Reachability walks from a supplied set of ref tips. An object that is
+# Reachability walks from a supplied set of ref tips, through loose and
+# packed objects alike. An object that is
 # present but not reached is dangling; a reference to an object that is not
 # present is a broken link and a missing object. The CLI collects the tips
 # (HEAD, refs/heads, refs/tags) and prints the report; this library neither
@@ -16,6 +18,7 @@ import cryptosec.sha1 { sha1_plain }
 import cryptosec.sha256 { Sha256 }
 import ritzlib.endian { endian_read_u32_be }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMap, hashmap_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
@@ -31,6 +34,7 @@ import lib.object.tree { parse_tree }
 import lib.object.commit { parse_commit }
 import lib.object.tag { parse_tag }
 import lib.odb.loose { LooseStore }
+import lib.odb.packed { PackedStore }
 import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
 import lib.pack.idx { IndexError, PackEntry, PackIndex }
 
@@ -44,23 +48,25 @@ const PACK_VERSION_MIN: u32 = 2
 const PACK_VERSION_MAX: u32 = 3
 
 # Exit-status bits, matching the categories git's fsck reports: a parse or
-# hash error, a missing object, a pack that fails its index's CRC.
+# hash error, a missing object, a pack or a packed object that is corrupt.
 const STATUS_ERROR: i32 = 1
 const STATUS_MISSING: i32 = 2
-const STATUS_PACK_INDEX: i32 = 4
+const STATUS_PACK: i32 = 4
 
 # Why the store could not be opened at all.
 pub enum FsckError
     NotARepository
+    PackDirectory(OdbError)     # the pack directory cannot be listed, or holds too many packs
 
 impl FsckError
     # One sentence naming what went wrong, for a command's fatal message.
     pub fn describe(self: FsckError) -> String
         match self
             NotARepository => string_from("not a git repository")
+            PackDirectory(e) => e.describe()
 
-# Why a loose object file could not be trusted.
-pub enum LooseProblem
+# Why a stored object, loose or packed, could not be trusted.
+pub enum StoredProblem
     Unreadable          # inflate or header decode failed
     HashMismatch        # the content does not hash to the name it is stored under
 
@@ -109,7 +115,8 @@ pub enum PackProblem
 # One problem fsck found. An object is named by its ID; a pack by the order
 # its index appears in the object database's `pack` directory.
 pub enum Finding
-    CorruptLoose(ObjectId, LooseProblem)
+    CorruptLoose(ObjectId, StoredProblem)
+    CorruptPacked(ObjectId, StoredProblem)
     Missing(ObjectKind, ObjectId)
     BrokenLink(ObjectKind, ObjectId, ObjectKind, ObjectId)
     BadTreeMode(ObjectId)
@@ -125,6 +132,7 @@ impl Finding
     pub fn status_bit(self: Finding) -> i32
         match self
             CorruptLoose(_, _) => STATUS_ERROR
+            CorruptPacked(_, _) => STATUS_PACK
             Missing(_, _) => STATUS_MISSING
             BrokenLink(_, _, _, _) => STATUS_MISSING
             BadTreeMode(_) => STATUS_ERROR
@@ -132,10 +140,10 @@ impl Finding
             MalformedCommit(_, _) => STATUS_ERROR
             MalformedTag(_, _) => STATUS_ERROR
             Dangling(_, _) => 0
-            BadPackCrc(_, _) => STATUS_PACK_INDEX
+            BadPackCrc(_, _) => STATUS_PACK
             CorruptPack(_, problem) =>
                 match problem
-                    IndexChecksum => STATUS_PACK_INDEX
+                    IndexChecksum => STATUS_PACK
                     Unreadable => STATUS_ERROR
                     MissingPack => STATUS_ERROR
                     Header => STATUS_ERROR
@@ -160,6 +168,12 @@ impl Finding
                 match problem
                     Unreadable => out.push_str(": unable to unpack object")
                     HashMismatch => out.push_str(": object content does not match its ID")
+            CorruptPacked(id, problem) =>
+                out.push_str("error: packed ")
+                append_id(@&out, id)
+                match problem
+                    Unreadable => out.push_str(" is corrupt: unable to unpack object")
+                    HashMismatch => out.push_str(" is corrupt: object content does not match its ID")
             Missing(kind, id) =>
                 out.push_str("missing ")
                 out.push_str(kind.name())
@@ -231,6 +245,7 @@ fn append_pack(out: @&String, pack: i64)
 pub struct FsckReport
     findings: Vec<Finding>
     loose_objects: i64
+    packed_objects: i64
     reachable_objects: i64
     packs_checked: i64
 
@@ -240,6 +255,7 @@ impl FsckReport
         FsckReport {
             findings: vec_new<Finding>(),
             loose_objects: 0,
+            packed_objects: 0,
             reachable_objects: 0,
             packs_checked: 0,
         }
@@ -255,6 +271,11 @@ impl FsckReport
     # How many loose objects were decoded.
     pub fn loose_objects(self: @FsckReport) -> i64
         self.loose_objects
+
+    # How many distinct packed objects were decoded; one held by two packs
+    # counts once.
+    pub fn packed_objects(self: @FsckReport) -> i64
+        self.packed_objects
 
     # How many distinct objects reachability visited.
     pub fn reachable_objects(self: @FsckReport) -> i64
@@ -280,10 +301,39 @@ impl FsckReport
     fn add(self: @&FsckReport, finding: Finding)
         self.findings.push(finding)
 
-# One decoded loose object, kept so an unreachable one can be named dangling.
-struct LooseRecord
+# One stored object that decoded, kept so an unreachable one can be named
+# dangling.
+struct StoredRecord
     id: ObjectId
     kind: ObjectKind
+
+# Where a body was read from, which decides the finding a bad one gets.
+enum Origin
+    Loose
+    Packed
+
+# A set of object IDs. Keyed SipHash, so IDs an attacker chose cannot
+# degrade it, and constant time per lookup, so a walk over a large history
+# stays linear.
+struct IdSet
+    ids: HashMap<ObjectId, bool>
+
+impl IdSet
+    fn new() -> IdSet
+        IdSet { ids: hashmap_new<ObjectId, bool>() }
+
+    fn has(self: @IdSet, id: ObjectId) -> bool
+        self.ids.get(id).is_some()
+
+    # Add `id`; true when it was not already present.
+    fn add(self: @&IdSet, id: ObjectId) -> bool
+        if self.has(id)
+            return false
+        self.ids.insert(id, true)
+        true
+
+    fn len(self: @IdSet) -> i64
+        self.ids.len()
 
 # True when every byte of `a` and `b` is equal.
 fn bytes_equal(a: [u8], b: [u8]) -> bool
@@ -329,12 +379,11 @@ fn object_problem(err: ObjectError) -> ObjectProblem
         BadId(_) => ObjectProblem.BadId
         BadSignature(_) => ObjectProblem.BadSignature
 
-# True when `ids` holds `id`.
-fn ids_contain(ids: @Vec<ObjectId>, id: ObjectId) -> bool
-    for i in 0..ids.len
-        if ids.get(i).same(id)
-            return true
-    false
+# The finding for a stored object that cannot be trusted.
+fn corrupt(origin: Origin, id: ObjectId, problem: StoredProblem) -> Finding
+    match origin
+        Origin.Loose => Finding.CorruptLoose(id, problem)
+        Origin.Packed => Finding.CorruptPacked(id, problem)
 
 # The `objects` directory under `git_dir`.
 fn objects_dir(git_dir: StrView) -> String
@@ -352,31 +401,24 @@ fn loose_id(dir_name: StrView, file_name: StrView, kind: HashKind) -> Option<Obj
         Ok(id) => Some(id)
         Err(_) => None
 
-# Read one loose object, verify its ID and decode its body. Records the
-# header kind of everything that decodes, whether or not it is malformed.
-fn inspect_loose(store: @LooseStore, id: ObjectId,
-                 buf: @&ObjectBuf, report: @&FsckReport,
-                 records: @&Vec<LooseRecord>)
-    let kind: HashKind = store.hash_kind()
-    let obj = match store.read(id, buf)
-        Ok(value) => value
-        Err(e) =>
-            match e
-                OdbError.NotFound(_) => return
-                _ =>
-                    report.add(Finding.CorruptLoose(id, LooseProblem.Unreadable))
-                    return
-
+# Hash `obj` back to `id` and decode its body. Records the header kind of
+# everything that hashes true, whether or not its body is malformed, unless
+# `recorded` already holds it.
+fn check_object(kind: HashKind, id: ObjectId, obj: @Object, origin: Origin,
+                report: @&FsckReport, records: @&Vec<StoredRecord>,
+                recorded: @&IdSet)
     let actual = match hash_object(kind, obj.kind(), obj.body())
         Ok(value) => value
         Err(_) =>
-            report.add(Finding.CorruptLoose(id, LooseProblem.HashMismatch))
+            report.add(corrupt(origin, id, StoredProblem.HashMismatch))
             return
     if not actual.same(id)
-        report.add(Finding.CorruptLoose(id, LooseProblem.HashMismatch))
+        report.add(corrupt(origin, id, StoredProblem.HashMismatch))
         return
 
-    records.push(LooseRecord { id: id, kind: obj.kind() })
+    if not recorded.add(id)
+        return
+    records.push(StoredRecord { id: id, kind: obj.kind() })
     match obj.kind()
         ObjectKind.Blob => pass
         ObjectKind.Tree =>
@@ -395,9 +437,23 @@ fn inspect_loose(store: @LooseStore, id: ObjectId,
                 Ok(_) => pass
                 Err(e) => report.add(Finding.MalformedTag(id, object_problem(e)))
 
+# Read one loose object and check it.
+fn inspect_loose(store: @LooseStore, id: ObjectId,
+                 buf: @&ObjectBuf, report: @&FsckReport,
+                 records: @&Vec<StoredRecord>, recorded: @&IdSet)
+    let obj = match store.read(id, buf)
+        Ok(value) => value
+        Err(e) =>
+            match e
+                OdbError.NotFound(_) => return
+                _ =>
+                    report.add(Finding.CorruptLoose(id, StoredProblem.Unreadable))
+                    return
+    check_object(store.hash_kind(), id, @obj, Origin.Loose, report, records, recorded)
+
 # Walk every loose object under `objects/xx/`, decoding and hashing it.
-fn scan_loose(store: @LooseStore, git_dir: StrView,
-              report: @&FsckReport, records: @&Vec<LooseRecord>)
+fn scan_loose(store: @LooseStore, git_dir: StrView, report: @&FsckReport,
+              records: @&Vec<StoredRecord>, recorded: @&IdSet)
     let kind: HashKind = store.hash_kind()
     let root: String = objects_dir(git_dir)
     let dirs: Vec<String> = match list_dir(root.as_view())
@@ -418,7 +474,7 @@ fn scan_loose(store: @LooseStore, git_dir: StrView,
             match loose_id(dir_name, file_name, kind)
                 Some(id) =>
                     report.loose_objects = report.loose_objects + 1
-                    inspect_loose(store, id, @&buf, report, records)
+                    inspect_loose(store, id, @&buf, report, records, recorded)
                 None => pass
 
 
@@ -470,7 +526,7 @@ fn pack_path_for(index_path: StrView) -> String
 
 # Check one pack against its index and add its IDs to `packed`.
 fn check_pack(ordinal: i64, index_path: StrView, kind: HashKind,
-              report: @&FsckReport, packed: @&Vec<ObjectId>)
+              report: @&FsckReport, packed: @&IdSet)
     let pack_path: String = pack_path_for(index_path)
     let raw: i64 = kind.raw_len()
     let pack_text: String = match read_file(pack_path.as_view())
@@ -514,7 +570,7 @@ fn check_pack(ordinal: i64, index_path: StrView, kind: HashKind,
         report.add(Finding.CorruptPack(ordinal, PackProblem.IndexChecksum))
     let entries: Vec<PackEntry> = index.entries()
     for i in 0..entries.len
-        packed.push(entries.get(i).id())
+        packed.add(entries.get(i).id())
     if index.count() != pack_count
         report.add(Finding.CorruptPack(ordinal, PackProblem.CountMismatch))
         return
@@ -523,7 +579,7 @@ fn check_pack(ordinal: i64, index_path: StrView, kind: HashKind,
 
 # Check every `objects/pack/*.idx` and its pack.
 fn scan_packs(git_dir: StrView, kind: HashKind, report: @&FsckReport,
-              packed: @&Vec<ObjectId>)
+              packed: @&IdSet)
     let root: String = path_join(git_dir, OBJECTS_DIR)
     let pack_dir: String = path_join(root.as_view(), PACK_DIR)
     let names: Vec<String> = match list_dir(pack_dir.as_view())
@@ -540,32 +596,56 @@ fn scan_packs(git_dir: StrView, kind: HashKind, report: @&FsckReport,
         check_pack(ordinal, index_path.as_view(), kind, report, packed)
         ordinal = ordinal + 1
 
-# Reachability state: the store being walked, its packed IDs, the frontier,
-# the missing objects already named, and the report to append to.
+# Read and check every object in the packs that opened. One held by two
+# packs is checked once, through the pack that holds it first.
+fn scan_packed(packs: @PackedStore, kind: HashKind, report: @&FsckReport,
+               records: @&Vec<StoredRecord>, recorded: @&IdSet)
+    let ids: Vec<ObjectId> = packs.object_ids()
+    var checked: IdSet = IdSet.new()
+    var buf: ObjectBuf = ObjectBuf.new()
+    for i in 0..ids.len
+        let id: ObjectId = ids.get(i)
+        if not checked.add(id)
+            continue
+        match packs.read(id, @&buf)
+            Ok(obj) => check_object(kind, id, @obj, Origin.Packed, report, records, recorded)
+            Err(_) => report.add(Finding.CorruptPacked(id, StoredProblem.Unreadable))
+    report.packed_objects = checked.len()
+
+# Reachability state: the stores being walked, the IDs every pack index
+# names (readable or not), the frontier, what has been visited, the missing
+# objects already named, and the report to append to.
 struct Walk
-    store: @LooseStore
+    loose: @LooseStore
+    packs: @PackedStore
     kind: HashKind
-    packed: @Vec<ObjectId>
+    packed: @IdSet
     stack: Vec<ObjectId>
-    missing_seen: Vec<ObjectId>
+    visited: IdSet
+    missing_seen: IdSet
     report: @&FsckReport
 
 impl Walk
-    # True when either the loose store or a pack index holds `id`.
+    # True when the loose store or a pack index holds `id`.
     fn present(self: @Walk, id: ObjectId) -> bool
-        let has: bool = match self.store.contains(id)
+        let has: bool = match self.loose.contains(id)
             Ok(value) => value
             Err(_) => false
-        if has
-            return true
-        ids_contain(self.packed, id)
+        has or self.packed.has(id)
+
+    # Read `id`, loose first and then packed, the order git reads in.
+    fn read(self: @Walk, id: ObjectId, buf: @&ObjectBuf) -> Option<Object>
+        match self.loose.read(id, buf)
+            Ok(obj) => return Some(obj)
+            Err(_) => pass
+        match self.packs.read(id, buf)
+            Ok(obj) => Some(obj)
+            Err(_) => None
 
     # Name a missing object once, whatever references it.
     fn note_missing(self: @&Walk, kind: ObjectKind, id: ObjectId)
-        if ids_contain(@self.missing_seen, id)
-            return
-        self.missing_seen.push(id)
-        self.report.add(Finding.Missing(kind, id))
+        if self.missing_seen.add(id)
+            self.report.add(Finding.Missing(kind, id))
 
     # Note a reference from `from_kind`/`from_id` to `to_kind`/`to_id`:
     # enqueue it when present, else record the broken link and the missing
@@ -573,7 +653,8 @@ impl Walk
     fn note(self: @&Walk, to_kind: ObjectKind, to_id: ObjectId,
             from_kind: ObjectKind, from_id: ObjectId)
         if self.present(to_id)
-            self.stack.push(to_id)
+            if not self.visited.has(to_id)
+                self.stack.push(to_id)
             return
         self.report.add(Finding.BrokenLink(from_kind, from_id, to_kind, to_id))
         self.note_missing(to_kind, to_id)
@@ -607,20 +688,21 @@ impl Walk
                                          ObjectKind.Tag, id)
                     Err(_) => pass
 
-# Walk reachability from `tips`, recording broken links and missing objects.
-# A packed object is present but opaque here: its body is the pack reader's
-# to decode, and the CRC check above is this layer's integrity check.
-fn walk(store: @LooseStore, tips: Span<ObjectId>,
-        report: @&FsckReport, packed: @Vec<ObjectId>,
-        records: @Vec<LooseRecord>)
+# Walk reachability from `tips`, recording broken links and missing objects,
+# then name every recorded object the walk did not reach as dangling. An
+# object a pack index names but no open pack can read is present and not
+# walked past: its pack is already a finding.
+fn walk(loose: @LooseStore, packs: @PackedStore, tips: Span<ObjectId>,
+        report: @&FsckReport, packed: @IdSet, records: @Vec<StoredRecord>)
     var buf: ObjectBuf = ObjectBuf.new()
-    var visited: Vec<ObjectId> = vec_new<ObjectId>()
     var walker: Walk = Walk {
-        store: store,
-        kind: store.hash_kind(),
+        loose: loose,
+        packs: packs,
+        kind: loose.hash_kind(),
         packed: packed,
         stack: vec_new<ObjectId>(),
-        missing_seen: vec_new<ObjectId>(),
+        visited: IdSet.new(),
+        missing_seen: IdSet.new(),
         report: report,
     }
 
@@ -633,32 +715,36 @@ fn walk(store: @LooseStore, tips: Span<ObjectId>,
 
     while walker.stack.len > 0
         let id: ObjectId = walker.stack.pop()
-        if ids_contain(@visited, id)
+        if not walker.visited.add(id)
             continue
-        visited.push(id)
-        let obj = match store.read(id, @&buf)
-            Ok(value) => value
-            Err(_) => continue
-        walker.visit(id, @obj)
+        match walker.read(id, @&buf)
+            Some(obj) => walker.visit(id, @obj)
+            None => pass
 
-    report.reachable_objects = visited.len
+    walker.report.reachable_objects = walker.visited.len()
     for i in 0..records.len
-        let record: LooseRecord = records.get(i)
-        if not ids_contain(@visited, record.id)
-            report.add(Finding.Dangling(record.kind, record.id))
+        let record: StoredRecord = records.get(i)
+        if not walker.visited.has(record.id)
+            walker.report.add(Finding.Dangling(record.kind, record.id))
 
-# Check a repository opened at `git_dir`: every loose object, every packed
-# store, and reachability from `tips`. The caller supplies the ref tips; this
-# library does not read refs.
+# Check a repository opened at `git_dir`: every pack against its index, every
+# object loose and packed, and reachability from `tips`. The caller supplies
+# the ref tips; this library does not read refs. A pack that fails to open is
+# a finding, and the packs that open are still checked.
 pub fn fsck(git_dir: StrView, kind: HashKind, tips: Span<ObjectId>) -> Result<FsckReport, FsckError>
-    let store: LooseStore = match LooseStore.open(git_dir, kind)
+    let loose: LooseStore = match LooseStore.open(git_dir, kind)
         Ok(value) => value
         Err(_) => return Err(FsckError.NotARepository)
 
     var report: FsckReport = FsckReport.new()
-    var records: Vec<LooseRecord> = vec_new<LooseRecord>()
-    var packed: Vec<ObjectId> = vec_new<ObjectId>()
-    scan_loose(@store, git_dir, @&report, @&records)
+    var records: Vec<StoredRecord> = vec_new<StoredRecord>()
+    var recorded: IdSet = IdSet.new()
+    var packed: IdSet = IdSet.new()
     scan_packs(git_dir, kind, @&report, @&packed)
-    walk(@store, tips, @&report, @&packed, @&records)
+    let packs: PackedStore = match PackedStore.open_skipping_broken(git_dir, kind)
+        Ok(value) => value
+        Err(e) => return Err(FsckError.PackDirectory(e))
+    scan_loose(@loose, git_dir, @&report, @&records, @&recorded)
+    scan_packed(@packs, kind, @&report, @&records, @&recorded)
+    walk(@loose, @packs, tips, @&report, @packed, @records)
     Ok(report)
