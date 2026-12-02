@@ -25,10 +25,12 @@ line (ESC [ A reaches the shell's editor), then /test/numbered printing
 sequence, showing an earlier line and not the last.
 The splash's screendump also has to be at least 1400x900 (AGAST #5459):
 below that the frame is the firmware's small default mode, which the loader
-did not raise. Prints `FRAME <seconds>` when the
-splash is first seen, `RESOLUTION WxH` with it, and `PASS` when the
-scrollback has shown the earlier line. Exit 0 pass; 1 a phase failed; 3 QEMU
-could not be started.
+did not raise. The terminal's caret is checked on the screendump too: the
+cursor is a solid ink block one cell past the prompt, so a screen without it
+fails rather than passing on text alone. Prints `FRAME <seconds>` when the
+splash is first seen, `RESOLUTION WxH` with it, `CARET (row, col)` when
+checked, and `PASS` when the scrollback has shown the earlier line. Exit 0
+pass; 1 a phase failed; 3 QEMU could not be started.
 """
 
 from __future__ import annotations
@@ -55,6 +57,9 @@ SPLASH = (0x1B, 0x3A, 0x4B)
 ACCENT = (0x7E, 0xC8, 0xE3)
 FBCON_BG = (0x10, 0x20, 0x40)
 GREY = (0x80, 0x80, 0x80)
+# The painter's ink (session/desk.ritz INK): the cursor block is this colour.
+INK = (0xE8, 0xEE, 0xF2)
+PROMPT = "rzsh> "
 SAMPLE_STEP = 4
 SPLASH_MIN_PERCENT = 70
 # The smallest frame the boot accepts (AGAST #5459). Under it the screen is
@@ -279,6 +284,44 @@ def decode(
     return lines
 
 
+def caret_cells(
+    width: int,
+    height: int,
+    rgb: bytes,
+    face: tuple[int, int, dict[int, str]],
+) -> list[tuple[int, int]]:
+    """The grid cells the painter filled with the cursor block, in reading
+    order. The cursor is the cell with its colours swapped; at a blank insert
+    point that is a solid INK fill, so every sampled pixel matches INK."""
+    font_w, font_h, _ = face
+    cols, rows = grid_size(width, height, font_w, font_h)
+    ox, oy = tile_origin(width, height)
+    found: list[tuple[int, int]] = []
+    for row in range(rows):
+        for col in range(cols):
+            x0, y0 = ox + col * font_w, oy + row * font_h
+            if all(
+                pixel(rgb, width, x0 + gx, y0 + gy) == INK
+                for gy in range(font_h)
+                for gx in range(font_w)
+            ):
+                found.append((row, col))
+    return found
+
+
+def caret_problem(lines: list[str], cells: list[tuple[int, int]]) -> str | None:
+    """Why the screen does not show exactly one caret at the live prompt.
+    None when a single ink block sits one column past a `rzsh>` prompt."""
+    if len(cells) != 1:
+        return f"{len(cells)} caret cells, expected 1"
+    row, col = cells[0]
+    if row >= len(lines) or not lines[row].startswith(PROMPT.strip()):
+        return f"the caret is on row {row}, not on a prompt"
+    if col != len(PROMPT):
+        return f"the caret is at column {col}, not {len(PROMPT)}"
+    return None
+
+
 def has_line(lines: list[str], want: str) -> bool:
     return any(line == want for line in lines)
 
@@ -453,6 +496,7 @@ def watch(args: argparse.Namespace) -> int:
                 time.sleep(0.1)
                 continue
             lines = decode(width, height, rgb, large_at, faces)
+            face = faces["LARGE" if width > large_at else "SMALL"]
             text = "\n".join(lines)
             if phase == "login":
                 if login_clean(lines):
@@ -472,8 +516,13 @@ def watch(args: argparse.Namespace) -> int:
                 continue
             if phase == "terminal":
                 if terminal_ready(lines) and not has_line(lines, "hi"):
+                    caret = caret_cells(width, height, rgb, face)
+                    problem = caret_problem(lines, caret)
+                    if problem is not None:
+                        why = f"the terminal has no caret: {problem}"
+                        break
                     save(shots, "terminal", shot, text)
-                    print("TERMINAL")
+                    print(f"TERMINAL CARET ({caret[0][0]}, {caret[0][1]})")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(TAB_COMMAND))
                     phase = "tab-command"
                 time.sleep(0.1)
@@ -518,6 +567,10 @@ def watch(args: argparse.Namespace) -> int:
                 continue
             if phase == "echo":
                 if echo_done(lines):
+                    problem = caret_problem(lines, caret_cells(width, height, rgb, face))
+                    if problem is not None:
+                        why = f"the caret left the prompt: {problem}"
+                        break
                     save(shots, "echo", shot, text)
                     print("ECHO")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(MIDLINE))

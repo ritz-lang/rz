@@ -391,6 +391,44 @@ def test_boot_driver_tells_a_client_frame_from_the_session_terminal():
     assert not ps.top_is_the_client_background(w, h, bytes(painted))
 
 
+def _frame_with_block(w: int, h: int, row: int, col: int) -> bytes:
+    """A frame of the tile background with the cursor's solid ink block
+    painted at grid cell (row, col), as session/desk.ritz draws it."""
+    ps = _prism_session()
+    large_at, faces = ps.load_faces()
+    font_w, font_h, _ = faces["LARGE" if w > large_at else "SMALL"]
+    ox, oy = ps.tile_origin(w, h)
+    tile_bg = bytes((0x1E, 0x1F, 0x22))
+    ink = bytes(ps.INK)
+    pix = bytearray(tile_bg * (w * h))
+    for gy in range(font_h):
+        for gx in range(font_w):
+            x = ox + col * font_w + gx
+            y = oy + row * font_h + gy
+            i = (y * w + x) * 3
+            pix[i:i + 3] = ink
+    return bytes(pix)
+
+
+@pytest.mark.unit
+def test_boot_driver_finds_the_caret_block_at_the_prompt():
+    """The terminal cursor is a solid ink cell one column past the prompt;
+    the screendump reader must find it, or the boot fails on text alone."""
+    ps = _prism_session()
+    w, h = 640, 400
+    large_at, faces = ps.load_faces()
+    face = faces["LARGE" if w > large_at else "SMALL"]
+    rgb = _frame_with_block(w, h, 2, len(ps.PROMPT))
+    assert ps.caret_cells(w, h, rgb, face) == [(2, len(ps.PROMPT))]
+    lines = ["", "", "rzsh>"]
+    assert ps.caret_problem(lines, [(2, len(ps.PROMPT))]) is None
+    blank = bytes((0x1E, 0x1F, 0x22)) * (w * h)
+    assert ps.caret_cells(w, h, blank, face) == [], "a blank screen has no caret"
+    assert ps.caret_problem(lines, []) is not None, "no caret fails"
+    assert ps.caret_problem(lines, [(2, 5)]) is not None, "a caret in the wrong cell fails"
+    assert ps.caret_problem(lines, [(2, 6), (3, 6)]) is not None, "two blocks fail"
+
+
 @pytest.mark.unit
 def test_boot_driver_asserts_echo_before_enter_and_clear():
     """AGAST #5303: the shell on the pty echoes a key before Enter, and
