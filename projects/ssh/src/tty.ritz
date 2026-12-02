@@ -3,18 +3,27 @@
 # The one place the `ssh` and `ssh-keygen` binaries read a secret from the
 # user. `read_passphrase` turns echo off when stdin is a terminal, reads one
 # line, and restores the terminal; `read_line` is the plain line reader both
-# passphrases and yes/no answers use. A hidden passphrase is never echoed or
-# echoed back.
+# passphrases and yes/no answers use. `Terminal` is the Tty that password and
+# keyboard-interactive authentication ask through. A hidden answer is never
+# echoed or echoed back.
 
 import ritzlib.fd { Fd, fd_stdin }
 import ritzlib.io { eprints }
+import ritzlib.result { Result }
 import ritzlib.span { span_of_bytes }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.sys { ECHO, Termios }
 import ritzlib.term { TcsetWhen, tcgetattr, tcsetattr }
+import ritzlib.tty { is_terminal }
+
+import ssh.secret { Secret }
+import ssh.terminal { MAX_ANSWER_BYTES, Tty, TtyError }
 
 const NO_ECHO_MASK: u32 = 0xFFFFFFFF ^ ECHO
+const STDIN: i32 = 0
+const NEWLINE: u8 = 10
+const CARRIAGE_RETURN: u8 = 13
 
 # Append the bytes of `chunk` before the first newline to `out`; true when
 # the newline was in this chunk.
@@ -43,6 +52,59 @@ pub fn read_line() -> String
                 done = take_line(@chunk, count, @&out)
             Err(_) => break
     out
+
+# The process's terminal as the userauth layer's Tty: stderr to show, stdin
+# to read. It asks only when stdin is a terminal, as OpenSSH asks only on a
+# tty, so a piped stdin is never read as a password.
+pub struct Terminal
+
+impl Tty for Terminal
+    fn show(self: @&Terminal, text: StrView)
+        eprints(text)
+
+    fn read_line(self: @&Terminal, prompt: StrView, echo: bool) -> Result<Secret, TtyError>
+        if not is_terminal(STDIN)
+            return Err(TtyError.NotATerminal)
+        eprints(prompt)
+        let saved: Termios = match tcgetattr(STDIN)
+            Ok(value) => value
+            Err(_) => return Err(TtyError.NotATerminal)
+        if not echo
+            var quiet: Termios = saved
+            quiet.c_lflag = quiet.c_lflag & NO_ECHO_MASK
+            match tcsetattr(STDIN, @quiet, TcsetWhen.Now)
+                Ok(_) => pass
+                Err(_) => return Err(TtyError.NotATerminal)
+        let line: Result<Secret, TtyError> = read_secret_line()
+        if not echo
+            match tcsetattr(STDIN, @saved, TcsetWhen.Now)
+                Ok(_) => pass
+                Err(_) => pass
+            eprints("\n")
+        line
+
+# One line from stdin into a Secret, a byte at a time so nothing past the
+# newline is consumed. Closed when input ends before any byte.
+fn read_secret_line() -> Result<Secret, TtyError>
+    let stdin: Fd = fd_stdin()
+    var secret: Secret = Secret.with_capacity(MAX_ANSWER_BYTES)
+    var byte: [1]u8 = [0]
+    defer span_of_bytes<[1]u8>(@&byte).secure_zero()
+    let buffer: [u8] = span_of_bytes<[1]u8>(@&byte)
+    loop
+        match stdin.read(buffer)
+            Ok(count) =>
+                if count <= 0
+                    if secret.is_empty()
+                        return Err(TtyError.Closed)
+                    return Ok(secret)
+            Err(_) => return Err(TtyError.Closed)
+        if byte[0] == NEWLINE
+            return Ok(secret)
+        if byte[0] != CARRIAGE_RETURN
+            match secret.push(byte[0])
+                Ok(_) => pass
+                Err(_) => return Err(TtyError.TooLong)
 
 # Print `prompt`, read a line with echo off when stdin is a terminal, then
 # restore the terminal and end the line.

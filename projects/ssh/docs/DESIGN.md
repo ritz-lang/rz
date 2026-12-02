@@ -22,7 +22,7 @@ before anything is allocated or looped over.
 | Wire codec | `wire.ritz` | 4251 | bytes | typed values, `WireError` |
 | Key formats | `keys.ritz` | 4253 §6.6, 4251 §6.6 | OpenSSH key blobs | `PublicKey`, `PrivateKey`, fingerprints |
 | Transport | `transport.ritz` | 4253, 8731, 5656 | bytes, KEX messages | packets, `TransportEvent` |
-| Userauth | `auth.ritz` | 4252, 4256, 8332, 8709 | packets | `AuthEvent`, requests |
+| Userauth | `userauth.ritz`, `userauth/` | 4252, 4256, 8332, 8709 | packets | `AuthEvent`, requests |
 | Connection | `connection.ritz` | 4254 | packets | `ChannelEvent`, channel data |
 
 Each layer above the wire codec is a **state machine** with the same shape:
@@ -61,7 +61,12 @@ sequencing of RFC 4253 as amended by OpenSSH's `kex-strict-*-v00@openssh.com`
 (CVE-2023-48795, "Terrapin"). It produces `TransportEvent.KeyEstablished`,
 `.Packet`, `.Disconnect`, `.NeedRekey`.
 
-### Userauth (`auth.ritz`)
+### Userauth (`userauth.ritz`)
+
+The state machine is `userauth.ritz`; beside it, `userauth/requests.ritz`
+encodes what the client sends, `userauth/messages.ritz` parses what the
+server sends, `userauth/identity.ritz` holds the publickey identities and
+signs with them, and `userauth/options.ritz` the method order.
 
 RFC 4252 methods over the `ssh-userauth` service: `publickey` (signed by a
 local key or by the `Agent` trait), `password`, and RFC 4256
@@ -69,6 +74,19 @@ local key or by the `Agent` trait), `password`, and RFC 4256
 is used only to probe the server's method list. RFC 8332 (`rsa-sha2-256/512`)
 and RFC 8709 (`ssh-ed25519`) fix which signature algorithm may sign a
 public-key authentication request.
+
+Methods are tried as OpenSSH's client tries them: in the
+`PreferredAuthentications` order (default `publickey,keyboard-interactive,
+password`), skipping any the server's FAILURE does not list. A method with
+nothing left to send (no more identities, or `NumberOfPasswordPrompts` tries
+used) is disabled, and a FAILURE with a different method list, as after a
+partial success, starts the order again. `BatchMode` disables the two
+prompting methods. The layer never prompts itself: `password` raises
+`AuthEvent.PasswordNeeded` and `keyboard-interactive` raises
+`AuthEvent.InfoRequest`, and the driver answers through the `Tty` trait with
+`answer_password`, `answer_info` or `decline`. A `PASSWD_CHANGEREQ` ends
+authentication with `PasswordChangeRequested`; password change is not
+supported.
 
 ### Connection (`connection.ritz`)
 
@@ -110,10 +128,9 @@ platform it targets.
 trait Socket   fn read(self: @&Self, buf: [u8]) -> Result<i64, Errno>
                fn write(self: @&Self, data: [u8]) -> Result<i64, Errno>
                fn close(self: @&Self)
-trait Tty      fn is_terminal(self: @&Self) -> bool
-               fn size(self: @&Self) -> Option<TermSize>
-               fn raw(self: @&Self) -> Result<(), Errno>
-               fn restore(self: @&Self)
+trait Tty      fn show(self: @&Self, text: StrView)
+               fn read_line(self: @&Self, prompt: StrView, echo: bool) -> Result<Secret, TtyError>
+               (the interactive session adds size, raw and restore)
 trait Clock    fn monotonic_ms(self: @&Self) -> u64
 trait Rng      fn fill(self: @&Self, buf: [u8]) -> Result<(), CryptoError>
 trait KeyStore fn known_host(self: @&Self, host: StrView, port: i64) -> Option<PublicKey>
@@ -207,6 +224,13 @@ a malicious server. They are not assumed to control the client's machine.
 - **Secrets are zeroed on drop.** Keys and shared secrets are cryptosec
   `Ed25519SecretKey`, `X25519Secret`, `SharedSecret` and AEAD key types, whose
   `Drop` wipes them; session keys live in the same kinds of type.
+  A password or keyboard-interactive answer lives only in a `Secret`
+  (`lib/secret.ritz`): fixed capacity, so it is never reallocated into a
+  stale copy, wiped on drop, and with no way to print it. The request that
+  carries it is built to its exact size in a `Secret` too, and the cipher
+  wipes its plaintext staging buffer after sealing. Server text shown at a
+  prompt has its control bytes replaced, so a server cannot drive the
+  terminal.
 - **Tag and MAC checks are constant-time.** `open` returns `Result` and the
   tag comparison is constant-time inside cryptosec (`mem_eq`); a failed tag
   leaves the plaintext buffer untouched. Host-key fingerprints compare in

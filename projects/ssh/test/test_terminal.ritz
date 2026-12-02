@@ -1,0 +1,192 @@
+# projects/ssh/test/test_terminal.ritz - auth prompts through the Tty trait
+#
+# A scripted Tty records what it was shown and asked, with each prompt's echo
+# flag, and answers from a list. The keyboard-interactive requests are parsed
+# from wire payloads, as the userauth layer would hand them over.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import ssh.secret { Secret }
+import ssh.terminal { Tty, TtyError, answer_info_request, ask_password, printable }
+import ssh.userauth { InfoRequest, parse_info_request }
+import ssh.wire { WireError, Writer }
+
+# One question the fake was asked.
+struct Asked
+    prompt: String
+    echo: bool
+
+# A terminal that answers from a script and records everything.
+struct ScriptedTty
+    answers: Vec<StrView>
+    shown: String
+    asked: Vec<Asked>
+
+fn scripted(answers: Vec<StrView>) -> ScriptedTty
+    ScriptedTty { answers: answers, shown: string_new(), asked: vec_new<Asked>() }
+
+impl Tty for ScriptedTty
+    fn show(self: @&ScriptedTty, text: StrView)
+        self.shown.push_str(text)
+
+    fn read_line(self: @&ScriptedTty, prompt: StrView, echo: bool) -> Result<Secret, TtyError>
+        self.asked.push(Asked { prompt: string_from(prompt), echo: echo })
+        if self.answers.is_empty()
+            return Err(TtyError.Closed)
+        let answer: StrView = self.answers.remove(0)
+        Ok(Secret.from_bytes(span_from_strview(answer)))
+
+fn answers_of(texts: [StrView]) -> Vec<StrView>
+    var out: Vec<StrView> = vec_new<StrView>()
+    for text in texts
+        out.push(text)
+    out
+
+[[test_helper]]
+fn write_ok(result: Result<(), WireError>)
+    match result
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the writer accepts the field"
+
+# An INFO_REQUEST with `count` prompts taken from the front of the lists.
+fn info_request_payload(name: StrView, instruction: StrView, prompts: [StrView],
+                        echoes: [bool]) -> Vec<u8>
+    var w: Writer = Writer.new()
+    write_ok(w.write_byte(60))
+    write_ok(w.write_utf8(name))
+    write_ok(w.write_utf8(instruction))
+    write_ok(w.write_utf8(""))
+    write_ok(w.write_u32(prompts.len as u32))
+    for i in 0..prompts.len
+        write_ok(w.write_utf8(prompts[i]))
+        write_ok(w.write_bool(echoes[i]))
+    w.into_vec()
+
+[[test_helper]]
+fn parsed_request(payload: @Vec<u8>) -> InfoRequest
+    match parse_info_request(span_from_vec<u8>(payload))
+        Ok(request) => request
+        Err(_) =>
+            assert false, "the INFO_REQUEST parses"
+            parse_info_request(span_from_strview("")).unwrap()
+
+[[test]]
+fn test_ask_password_prompts_without_echo() -> i32
+    let script: [1]StrView = ["hunter2"]
+    var tty: ScriptedTty = scripted(answers_of(@script))
+    match ask_password(@&tty, "demo", "test.rebex.net", false)
+        Ok(secret) =>
+            assert secret.len() == 7, "the typed password"
+        Err(_) =>
+            assert false, "the password is read"
+    assert tty.asked.len() == 1
+    assert tty.asked[0].prompt.eq("demo@test.rebex.net's password: "), "OpenSSH's prompt"
+    assert not tty.asked[0].echo, "a password is not echoed"
+    assert tty.shown.is_empty(), "nothing else is shown on the first try"
+    0
+
+[[test]]
+fn test_ask_password_says_why_it_asks_again() -> i32
+    let script: [1]StrView = ["again"]
+    var tty: ScriptedTty = scripted(answers_of(@script))
+    match ask_password(@&tty, "demo", "host", true)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the retry is read"
+    assert tty.shown.eq("Permission denied, please try again.\n"), "OpenSSH's retry line"
+    0
+
+[[test]]
+fn test_ask_password_passes_on_a_closed_terminal() -> i32
+    var tty: ScriptedTty = scripted(vec_new<StrView>())
+    match ask_password(@&tty, "demo", "host", false)
+        Ok(_) =>
+            assert false, "no line, no password"
+        Err(error) => match error
+            TtyError.Closed => pass
+            _ =>
+                assert false, "Closed"
+    0
+
+[[test]]
+fn test_info_request_shows_name_and_instruction_then_asks_each_prompt() -> i32
+    let prompts: [2]StrView = ["Password: ", "Token: "]
+    let echoes: [2]bool = [false, true]
+    let payload: Vec<u8> = info_request_payload("Login", "Answer both.", @prompts, @echoes)
+    let request: InfoRequest = parsed_request(@payload)
+    let script: [2]StrView = ["pw", "123456"]
+    var tty: ScriptedTty = scripted(answers_of(@script))
+    match answer_info_request(@&tty, @request)
+        Ok(answers) =>
+            assert answers.len() == 2, "one answer per prompt"
+            assert answers[0].len() == 2, "the first answer"
+            assert answers[1].len() == 6, "the second answer"
+        Err(_) =>
+            assert false, "both prompts are answered"
+    assert tty.shown.eq("Login\nAnswer both.\n"), "name, then instruction"
+    assert tty.asked.len() == 2
+    assert tty.asked[0].prompt.eq("Password: "), "the first prompt"
+    assert not tty.asked[0].echo, "echo off as the server asked"
+    assert tty.asked[1].prompt.eq("Token: "), "the second prompt"
+    assert tty.asked[1].echo, "echo on as the server asked"
+    0
+
+[[test]]
+fn test_info_request_with_no_prompts_reads_nothing() -> i32
+    let prompts: [0]StrView = []
+    let echoes: [0]bool = []
+    let payload: Vec<u8> = info_request_payload("", "Welcome", @prompts, @echoes)
+    let request: InfoRequest = parsed_request(@payload)
+    var tty: ScriptedTty = scripted(vec_new<StrView>())
+    match answer_info_request(@&tty, @request)
+        Ok(answers) =>
+            assert answers.len() == 0, "no answers"
+        Err(_) =>
+            assert false, "a zero-prompt round needs no input"
+    assert tty.asked.len() == 0, "the terminal is not read"
+    assert tty.shown.eq("Welcome\n"), "the instruction alone"
+    0
+
+[[test]]
+fn test_info_request_stops_when_the_terminal_closes() -> i32
+    let prompts: [2]StrView = ["One: ", "Two: "]
+    let echoes: [2]bool = [false, false]
+    let payload: Vec<u8> = info_request_payload("", "", @prompts, @echoes)
+    let request: InfoRequest = parsed_request(@payload)
+    let script: [1]StrView = ["only"]
+    var tty: ScriptedTty = scripted(answers_of(@script))
+    match answer_info_request(@&tty, @request)
+        Ok(_) =>
+            assert false, "an unanswered prompt fails the round"
+        Err(error) => match error
+            TtyError.Closed => pass
+            _ =>
+                assert false, "Closed"
+    0
+
+[[test]]
+fn test_server_text_cannot_drive_the_terminal() -> i32
+    let shown: String = printable("ok\x1b[2J\tline\nnext\x07\x7f")
+    assert shown.eq("ok?[2J\tline\nnext??"), "control bytes become '?', tab and newline stay"
+    0
+
+[[test]]
+fn test_server_prompts_are_shown_printable() -> i32
+    let prompts: [1]StrView = ["Pass\x1b]0;pwned\x07word: "]
+    let echoes: [1]bool = [false]
+    let payload: Vec<u8> = info_request_payload("\x1b[31mred", "", @prompts, @echoes)
+    let request: InfoRequest = parsed_request(@payload)
+    let script: [1]StrView = ["x"]
+    var tty: ScriptedTty = scripted(answers_of(@script))
+    match answer_info_request(@&tty, @request)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the prompt is answered"
+    assert tty.shown.eq("?[31mred\n"), "the name is made printable"
+    assert tty.asked[0].prompt.eq("Pass?]0;pwned?word: "), "so is the prompt"
+    0

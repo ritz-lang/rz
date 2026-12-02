@@ -1,0 +1,152 @@
+# projects/ssh/lib/userauth/identity.ritz - the keys publickey offers
+#
+# An identity is a public key the client can authenticate with, backed by a
+# local ed25519 key file or by the ssh-agent that holds the private half.
+# Identities are offered in OpenSSH's order: the agent's, then the files'.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Bytes, span_from_vec, span_of_bytes }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import ssh.agent { Agent, AgentSignature, ED25519_SIGN_FLAGS, Identities }
+import ssh.keyfile { Ed25519Key }
+import ssh.userauth.messages { ALGORITHM_ED25519, UserauthError }
+import ssh.wire { Reader }
+
+# One identity the client may authenticate with: its algorithm and public
+# blob, plus either the key itself or the agent that holds it.
+pub struct AuthIdentity
+    algorithm: String        # the public-key algorithm name
+    blob: Vec<u8>            # the RFC 4253 public-key blob
+    key: Option<Ed25519Key>  # None: the private key lives in the agent
+
+impl AuthIdentity
+    # An identity backed by a local ed25519 key file.
+    pub fn from_key(key: Ed25519Key) -> Result<AuthIdentity, UserauthError>
+        let blob: Vec<u8> = match key.public_blob()
+            Ok(value) => value
+            Err(error) => return Err(UserauthError.Key(error))
+        Ok(AuthIdentity {
+            algorithm: string_from(ALGORITHM_ED25519),
+            blob: blob,
+            key: Some(key)
+        })
+
+    # An identity backed by the agent, from the public blob it offered.
+    pub fn from_agent(blob: [u8]) -> Result<AuthIdentity, UserauthError>
+        var reader: Reader = Reader.new(blob)
+        let algorithm: StrView = match reader.read_utf8()
+            Ok(value) => value
+            Err(error) => return Err(UserauthError.Wire(error))
+        Ok(AuthIdentity {
+            algorithm: string_from(algorithm),
+            blob: owned_blob(blob),
+            key: None
+        })
+
+    # The public-key algorithm name.
+    pub fn algorithm(self: @AuthIdentity) -> StrView
+        self.algorithm.as_view()
+
+    # The RFC 4253 public-key blob.
+    pub fn blob(self: @AuthIdentity) -> [u8]
+        span_from_vec<u8>(@self.blob)
+
+    # True when the private key is held by the agent.
+    pub fn is_agent(self: @AuthIdentity) -> bool
+        self.key.is_none()
+
+# The agent's ssh-ed25519 identities, in the agent's order. Other algorithms
+# are skipped: this slice authenticates ed25519 only.
+pub fn agent_identities<A: Agent>(agent: @&A) -> Result<Vec<AuthIdentity>, UserauthError>
+    let found: Identities = match agent.identities()
+        Ok(value) => value
+        Err(error) => return Err(UserauthError.Agent(error))
+    var out: Vec<AuthIdentity> = vec_new<AuthIdentity>()
+    for i in 0..found.len()
+        match found.identity_at(i)
+            Some(identity) =>
+                match identity.ed25519_public()
+                    Some(_) => out.push(AuthIdentity.from_agent(identity.key_blob())?)
+                    None => pass
+            None => pass
+    Ok(out)
+
+# The identities to try, in OpenSSH's order: the agent's keys first, then the
+# key files (`-i` files followed by the default key). With `identities_only`
+# an agent key is kept only when a key file holds the same blob, so `-i` is
+# the whole set.
+pub fn merge_identities(
+    agent_keys: Vec<AuthIdentity>,
+    file_keys: Vec<AuthIdentity>,
+    identities_only: bool
+) -> Vec<AuthIdentity>
+    var out: Vec<AuthIdentity> = vec_new<AuthIdentity>()
+    var remaining_agent: i64 = agent_keys.len()
+    while remaining_agent > 0
+        let identity: AuthIdentity = agent_keys.remove(0)
+        var keep: bool = true
+        if identities_only
+            keep = ua_file_has_blob(@file_keys, identity.blob())
+        if keep
+            out.push(identity)
+        remaining_agent -= 1
+    var remaining_files: i64 = file_keys.len()
+    while remaining_files > 0
+        out.push(file_keys.remove(0))
+        remaining_files -= 1
+    out
+
+fn ua_file_has_blob(files: @Vec<AuthIdentity>, blob: [u8]) -> bool
+    for i in 0..files.len()
+        let known: [u8] = files[i].blob()
+        if known.eq(@blob)
+            return true
+    false
+
+# ============================================================================
+# Signing
+# ============================================================================
+
+# The algorithm and raw bytes one identity produced over the signed data.
+pub struct IdentitySignature
+    algorithm: String
+    bytes: Vec<u8>
+
+impl IdentitySignature
+    # The signature algorithm's name.
+    pub fn algorithm(self: @IdentitySignature) -> StrView
+        self.algorithm.as_view()
+
+    # The raw signature bytes.
+    pub fn bytes(self: @IdentitySignature) -> [u8]
+        span_from_vec<u8>(@self.bytes)
+
+# Sign `data` with the identity's key: locally, or through the agent. A free
+# function, not a method, because it is generic over the agent.
+pub fn sign_identity<A: Agent>(identity: @AuthIdentity, agent: @&A,
+                               data: [u8]) -> Result<IdentitySignature, UserauthError>
+    match @identity.key
+        Some(key) =>
+            var raw: [64]u8 = key.sign(data)
+            Ok(IdentitySignature {
+                algorithm: string_from(ALGORITHM_ED25519),
+                bytes: owned_blob(span_of_bytes<[64]u8>(@&raw))
+            })
+        None =>
+            let signed: AgentSignature = match agent.sign(identity.blob(), data,
+                                                          ED25519_SIGN_FLAGS)
+                Ok(value) => value
+                Err(error) => return Err(UserauthError.Agent(error))
+            Ok(IdentitySignature {
+                algorithm: string_from(signed.algorithm()),
+                bytes: owned_blob(signed.bytes())
+            })
+
+fn owned_blob(bytes: [u8]) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    out.push_span(bytes)
+    out

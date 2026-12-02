@@ -8,11 +8,13 @@
 # state, so a test drives a whole login with scripted bytes.
 #
 # After the key exchange the client requests `ssh-userauth`, probes with
-# `none`, and tries the identities in order until the server accepts one or
-# they run out. Banners and EXT_INFO `server-sig-algs` are surfaced as events
-# for the driver to print or act on. Once authenticated the client is in a
-# session: the driver opens channels through `channels()` and their events
-# arrive as `ClientEvent.Channel`.
+# `none`, and tries the methods in the preferred order until the server
+# accepts one or none is left. Banners and EXT_INFO `server-sig-algs` are
+# surfaced as events for the driver to print or act on; so are a password
+# request and a keyboard-interactive INFO_REQUEST, which the driver answers
+# through `answer_password`, `answer_info` or `decline`. Once authenticated
+# the client is in a session: the driver opens channels through `channels()`
+# and their events arrive as `ClientEvent.Channel`.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
@@ -23,11 +25,13 @@ import ritzlib.strview { StrView }
 
 import ssh.agent { Agent }
 import ssh.connection { ChannelEvent, Connection, ConnectionError }
+import ssh.secret { Secret }
 import ssh.transport {
     HostPolicy, Rng, Transport, TransportError, TransportEvent, start
 }
 import ssh.userauth {
-    AuthClient, AuthEvent, AuthIdentity, SERVICE_CONNECTION, UserauthError, auth_new
+    AuthClient, AuthEvent, AuthIdentity, AuthOptions, InfoRequest, SERVICE_CONNECTION,
+    UserauthError, auth_new
 }
 
 # What the client learns from the server that its driver reports.
@@ -35,6 +39,9 @@ pub enum ClientEvent
     HostKeyUnknown(String)       # first contact: the key's fingerprint
     Banner(String)               # SSH_MSG_USERAUTH_BANNER, print on stderr
     ServerSigAlgs(String)        # RFC 8308 server-sig-algs name-list
+    PasswordNeeded               # ask, then answer_password or decline
+        retry: bool              # the server refused the previous one
+    InfoRequest(InfoRequest)     # ask, then answer_info or decline
     Authenticated
     Failed
         methods: String          # methods the server still offered
@@ -79,21 +86,23 @@ pub struct Client<R: Rng, A: Agent>
     events: Vec<ClientEvent>
 
 # Start a connection: queue the version line and KEXINIT, and prepare to
-# authenticate as `user` with `identities`, signing through `agent`.
+# authenticate as `user` with the methods `options` allows, offering
+# `identities` for publickey and signing through `agent`.
 pub fn client_new<R: Rng, A: Agent>(
     rng: R,
     policy: HostPolicy,
     now_ms: i64,
     user: StrView,
     identities: Vec<AuthIdentity>,
-    agent: A
+    agent: A,
+    options: AuthOptions
 ) -> Result<Client<R, A>, ClientError>
     let transport: Transport<R> = match start(rng, policy, now_ms)
         Ok(value) => value
         Err(error) => return Err(ClientError.Transport(error))
     Ok(Client {
         transport: transport,
-        auth: auth_new(agent, user, SERVICE_CONNECTION, identities),
+        auth: auth_new(agent, user, SERVICE_CONNECTION, identities, options),
         connection: Connection.new(),
         phase: ClientPhase.Handshake,
         events: vec_new<ClientEvent>()
@@ -140,6 +149,27 @@ impl<R: Rng, A: Agent> Client<R, A>
     # The server's `server-sig-algs`, once EXT_INFO has arrived.
     pub fn server_sig_algs(self: @Client<R, A>) -> Option<StrView>
         self.auth.server_sig_algs()
+
+    # Send the password asked for by PasswordNeeded; it is wiped once sent.
+    pub fn answer_password(self: @&Client<R, A>, password: Secret) -> Result<(), ClientError>
+        match self.auth.answer_password(password)
+            Ok(_) => pass
+            Err(error) => return Err(ClientError.Userauth(error))
+        self.pump_auth()
+
+    # Send the answers to an InfoRequest, one per prompt, in order.
+    pub fn answer_info(self: @&Client<R, A>, answers: Vec<Secret>) -> Result<(), ClientError>
+        match self.auth.answer_info(answers)
+            Ok(_) => pass
+            Err(error) => return Err(ClientError.Userauth(error))
+        self.pump_auth()
+
+    # Give up on the pending question: the user could not be asked.
+    pub fn decline(self: @&Client<R, A>) -> Result<(), ClientError>
+        match self.auth.decline()
+            Ok(_) => pass
+            Err(error) => return Err(ClientError.Userauth(error))
+        self.pump_auth()
 
     # Run as far as the buffered bytes allow.
     pub fn advance(self: @&Client<R, A>, now_ms: i64) -> Result<(), ClientError>
@@ -208,7 +238,7 @@ impl<R: Rng, A: Agent> Client<R, A>
         loop
             match self.auth.take_output()
                 Some(payload) =>
-                    match self.transport.send(span_from_vec<u8>(@payload))
+                    match self.transport.send(payload.expose())
                         Ok(_) => pass
                         Err(error) => return Err(ClientError.Transport(error))
                 None => break
@@ -219,6 +249,10 @@ impl<R: Rng, A: Agent> Client<R, A>
                         self.events.push(ClientEvent.Banner(text))
                     AuthEvent.ServerSigAlgs(text) =>
                         self.events.push(ClientEvent.ServerSigAlgs(text))
+                    AuthEvent.PasswordNeeded(retry) =>
+                        self.events.push(ClientEvent.PasswordNeeded { retry: retry })
+                    AuthEvent.InfoRequest(request) =>
+                        self.events.push(ClientEvent.InfoRequest(request))
                     AuthEvent.Succeeded =>
                         self.events.push(ClientEvent.Authenticated)
                     AuthEvent.Failed(methods, partial) =>

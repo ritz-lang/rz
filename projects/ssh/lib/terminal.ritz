@@ -1,0 +1,91 @@
+# projects/ssh/lib/terminal.ritz - the Tty trait and the authentication prompts
+#
+# Password and keyboard-interactive authentication ask the user through a
+# Tty (docs/DESIGN.md §2): the binary's is the real terminal, a test's is
+# scripted. Text that came from the server is shown with its control bytes
+# replaced, so a hostile server cannot move the cursor, retitle the window or
+# hide a prompt through what it asks.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_with_cap }
+import ritzlib.strview { StrView }
+
+import ssh.secret { Secret }
+import ssh.userauth { InfoRequest }
+
+# The longest answer a Tty keeps, as OpenSSH's read_passphrase buffer.
+pub const MAX_ANSWER_BYTES: i64 = 1024
+
+const BYTE_TAB: u8 = 9
+const BYTE_NEWLINE: u8 = 10
+const BYTE_SPACE: u8 = 32
+const BYTE_DELETE: u8 = 127
+const BYTE_REPLACEMENT: u8 = '?'
+
+# Why a prompt got no answer.
+pub enum TtyError
+    Closed                      # input ended before a whole line
+    TooLong                     # the line did not fit the answer buffer
+    NotATerminal                # there is no terminal to ask
+
+impl TtyError
+    # A short message a caller can print.
+    pub fn describe(self: TtyError) -> StrView
+        match self
+            Closed => "no answer: the input ended"
+            TooLong => "the answer is too long"
+            NotATerminal => "cannot ask for a password: no terminal"
+
+# The user's terminal, as authentication needs it.
+pub trait Tty
+    # Show `text` to the user (the real terminal writes stderr).
+    fn show(self: @&Self, text: StrView)
+
+    # Show `prompt` and read one line without its newline, echoing what is
+    # typed only when `echo` is true.
+    fn read_line(self: @&Self, prompt: StrView, echo: bool) -> Result<Secret, TtyError>
+
+# Ask for `user`'s password on `host` as OpenSSH does, with no echo. `retry`
+# says the server refused the previous one.
+pub fn ask_password<T: Tty>(tty: @&T, user: StrView, host: StrView,
+                            retry: bool) -> Result<Secret, TtyError>
+    if retry
+        tty.show("Permission denied, please try again.\n")
+    var prompt: String = string_with_cap(user.len + host.len + 16)
+    format_into(@&prompt, "{user}@{host}'s password: ")
+    tty.read_line(prompt.as_view(), false)
+
+# Answer one keyboard-interactive round (RFC 4256 §3.3): show the name and
+# the instruction when the server sent them, then ask each prompt with the
+# echo the server set. A round with no prompts reads nothing and answers
+# with none.
+pub fn answer_info_request<T: Tty>(tty: @&T,
+                                   request: @InfoRequest) -> Result<Vec<Secret>, TtyError>
+    show_line(tty, request.name())
+    show_line(tty, request.instruction())
+    var answers: Vec<Secret> = vec_new<Secret>()
+    for i in 0..request.prompt_count()
+        let shown: String = printable(request.prompt_text(i))
+        answers.push(tty.read_line(shown.as_view(), request.prompt_echo(i))?)
+    Ok(answers)
+
+fn show_line<T: Tty>(tty: @&T, text: StrView)
+    if text.is_empty()
+        return
+    let shown: String = printable(text)
+    tty.show(shown.as_view())
+    if not text.ends_with("\n")
+        tty.show("\n")
+
+# `text` with each control byte but tab and newline replaced by '?'.
+pub fn printable(text: StrView) -> String
+    var out: String = string_with_cap(text.len)
+    for byte in text
+        if byte == BYTE_TAB or byte == BYTE_NEWLINE
+            out.push(byte)
+        else if byte < BYTE_SPACE or byte == BYTE_DELETE
+            out.push(BYTE_REPLACEMENT)
+        else
+            out.push(byte)
+    out

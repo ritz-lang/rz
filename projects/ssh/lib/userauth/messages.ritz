@@ -1,0 +1,380 @@
+# projects/ssh/lib/userauth/messages.ritz - the server's userauth messages
+#
+# Parsers for the RFC 4252 and RFC 4256 messages, and the RFC 8308 EXT_INFO,
+# that a server sends during user authentication, and the error type the
+# layer reports. Each parser checks the type byte, reads every field against
+# the remaining bytes and refuses trailing data; a count read from the wire
+# is checked against its cap before it is looped over. What the client sends
+# is in requests.ritz.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_from_bytes, string_new }
+import ritzlib.strview { StrView }
+
+import ssh.agent { AgentError }
+import ssh.keyfile { KeyFileError }
+import ssh.wire { Reader, WireError }
+
+# The server messages this layer reads (RFC 4253 §11, RFC 8308).
+pub const MSG_SERVICE_ACCEPT: u8 = 6
+pub const MSG_EXT_INFO: u8 = 7
+# The userauth request type: the message the client sends, and the first
+# byte of the data a publickey request signs.
+pub const MSG_USERAUTH_REQUEST: u8 = 50
+pub const MSG_FAILURE: u8 = 51
+pub const MSG_SUCCESS: u8 = 52
+pub const MSG_BANNER: u8 = 53
+# Message 60 means one thing per method: PK_OK to a publickey query,
+# PASSWD_CHANGEREQ to a password, INFO_REQUEST in keyboard-interactive.
+pub const MSG_PK_OK: u8 = 60
+const MSG_PASSWD_CHANGEREQ: u8 = 60
+const MSG_INFO_REQUEST: u8 = 60
+
+# The most prompts one INFO_REQUEST may carry, as OpenSSH's client allows.
+pub const MAX_INFO_PROMPTS: i64 = 100
+
+
+# The ssh-ed25519 signature algorithm (RFC 8709) and its key name.
+pub const ALGORITHM_ED25519: StrView = "ssh-ed25519"
+
+# The most extensions one EXT_INFO may carry. A real server sends a handful;
+# a huge count is a malformed or hostile message, not a reason to loop.
+pub const MAX_EXTENSIONS: i64 = 64
+
+# The userauth messages (RFC 4252 §6, RFC 4256).
+pub enum UserauthMessage
+    Request
+    Failure
+    Success
+    Banner
+    PkOk
+
+impl UserauthMessage
+    # The message an on-wire number names, or None outside userauth's range.
+    pub fn from(value: u8) -> Option<UserauthMessage>
+        match value
+            MSG_USERAUTH_REQUEST => Some(UserauthMessage.Request)
+            MSG_FAILURE => Some(UserauthMessage.Failure)
+            MSG_SUCCESS => Some(UserauthMessage.Success)
+            MSG_BANNER => Some(UserauthMessage.Banner)
+            MSG_PK_OK => Some(UserauthMessage.PkOk)
+            _ => None
+
+    # The on-wire number.
+    pub fn number(self: UserauthMessage) -> u8
+        match self
+            Request => MSG_USERAUTH_REQUEST
+            Failure => MSG_FAILURE
+            Success => MSG_SUCCESS
+            Banner => MSG_BANNER
+            PkOk => MSG_PK_OK
+
+# Why a userauth message did not encode or parse.
+pub enum UserauthError
+    Wire(WireError)             # a field ran past the message
+    WrongType(u8)               # the payload's first byte is another message
+    Unexpected(u8)              # a message that cannot appear in this phase
+    Malformed                   # fields disagree with what was asked for
+    TooManyExtensions(i64)      # an EXT_INFO count over MAX_EXTENSIONS
+    Key(KeyFileError)           # a key file could not be read or signed with
+    Agent(AgentError)           # the agent refused or could not be reached
+    TooManyPrompts(i64)         # an INFO_REQUEST count over MAX_INFO_PROMPTS
+    PasswordChangeRequested     # the server answered a password with CHANGEREQ
+    NotAsked                    # an answer arrived with no question pending
+    AnswerCount                 # answers do not match the INFO_REQUEST's prompts
+        expected: i64
+        given: i64
+
+impl UserauthError
+    # A short message a caller can print, without key material.
+    pub fn describe(self: UserauthError) -> String
+        var out: String = string_new()
+        match self
+            Wire(error) => out.push_str(error.describe())
+            WrongType(t) =>
+                format_into(@&out, "expected a userauth reply, got message {t}")
+                pass
+            Unexpected(t) =>
+                format_into(@&out, "userauth message {t} is out of sequence")
+                pass
+            Malformed => out.push_str("userauth reply has inconsistent fields")
+            TooManyExtensions(n) =>
+                format_into(@&out, "EXT_INFO carries {n} extensions")
+                pass
+            Key(error) =>
+                let message: String = error.describe()
+                out.push_string(@message)
+            Agent(error) =>
+                let message: String = error.describe()
+                out.push_string(@message)
+            TooManyPrompts(n) =>
+                format_into(@&out, "INFO_REQUEST carries {n} prompts")
+                pass
+            PasswordChangeRequested =>
+                out.push_str("server wants a password change; not supported")
+            NotAsked => out.push_str("an answer was given with no question pending")
+            AnswerCount(expected, given) =>
+                format_into(@&out, "{given} answers to {expected} prompts")
+                pass
+        out
+
+# A server banner (SSH_MSG_USERAUTH_BANNER): the message text and its
+# language tag. Owned by the value.
+pub struct Banner
+    message: String
+    language: String
+
+impl Banner
+    # The banner text, viewed from self.
+    pub fn message(self: @Banner) -> StrView
+        self.message.as_view()
+
+    # The RFC 3066 language tag, viewed from self.
+    pub fn language(self: @Banner) -> StrView
+        self.language.as_view()
+
+# SSH_MSG_USERAUTH_FAILURE: the methods that may still succeed and whether
+# an earlier method already authenticated part of the requirement.
+pub struct AuthFailure
+    methods: String
+    partial: bool
+
+impl AuthFailure
+    # The name-list of methods the server still accepts.
+    pub fn methods(self: @AuthFailure) -> StrView
+        self.methods.as_view()
+
+    # True when a method succeeded but more are required.
+    pub fn partial(self: @AuthFailure) -> bool
+        self.partial
+
+# SSH_MSG_USERAUTH_PK_OK: the algorithm and key blob of a query the server
+# will accept.
+pub struct PkOk
+    algorithm: String
+    key_blob: Vec<u8>
+
+impl PkOk
+    # The public-key algorithm the server echoed.
+    pub fn algorithm(self: @PkOk) -> StrView
+        self.algorithm.as_view()
+
+    # The public-key blob the server echoed.
+    pub fn key_blob(self: @PkOk) -> [u8]
+        span_from_vec<u8>(@self.key_blob)
+
+# The extensions one SSH_MSG_EXT_INFO carried (RFC 8308); only
+# `server-sig-algs` is interpreted.
+pub struct ExtInfo
+    server_sig_algs: Option<String>
+
+impl ExtInfo
+    # The comma-separated public-key algorithms the server accepts, or None
+    # when it sent no `server-sig-algs` extension. Consumes the ExtInfo so the
+    # text is handed to the caller.
+    pub fn take_server_sig_algs(self: ExtInfo) -> Option<String>
+        self.server_sig_algs
+
+# One prompt of an INFO_REQUEST.
+struct InfoPrompt
+    text: String
+    echo: bool
+
+# SSH_MSG_USERAUTH_INFO_REQUEST (RFC 4256 §3.2): what to show and what to
+# ask. The text is the server's and may hold anything; show it printable.
+pub struct InfoRequest
+    name: String
+    instruction: String
+    prompts: Vec<InfoPrompt>
+
+impl InfoRequest
+    # The request's name, often empty.
+    pub fn name(self: @InfoRequest) -> StrView
+        self.name.as_view()
+
+    # The instruction to show before the prompts, often empty.
+    pub fn instruction(self: @InfoRequest) -> StrView
+        self.instruction.as_view()
+
+    # How many prompts need an answer; zero is a valid round.
+    pub fn prompt_count(self: @InfoRequest) -> i64
+        self.prompts.len()
+
+    # The text of prompt `index`, or "" past the end.
+    pub fn prompt_text(self: @InfoRequest, index: i64) -> StrView
+        if index < 0 or index >= self.prompts.len()
+            return ""
+        self.prompts[index].text.as_view()
+
+    # Whether prompt `index`'s answer may be echoed; false past the end.
+    pub fn prompt_echo(self: @InfoRequest, index: i64) -> bool
+        if index < 0 or index >= self.prompts.len()
+            return false
+        self.prompts[index].echo
+
+# ============================================================================
+# Message parsing
+# ============================================================================
+
+# The service name in SSH_MSG_SERVICE_ACCEPT.
+pub fn parse_service_accept(payload: [u8]) -> Result<String, UserauthError>
+    var reader: Reader = Reader.new(payload)
+    let kind: u8 = ua_take_byte(@&reader)?
+    if kind != MSG_SERVICE_ACCEPT
+        return Err(UserauthError.WrongType(kind))
+    let service: StrView = ua_take_utf8(@&reader)?
+    if not reader.at_end()
+        return Err(UserauthError.Malformed)
+    Ok(string_from(service))
+
+# SSH_MSG_USERAUTH_BANNER: message text and language tag.
+pub fn parse_banner(payload: [u8]) -> Result<Banner, UserauthError>
+    var reader: Reader = Reader.new(payload)
+    let kind: u8 = ua_take_byte(@&reader)?
+    if kind != UserauthMessage.Banner.number()
+        return Err(UserauthError.WrongType(kind))
+    let message: StrView = ua_take_utf8(@&reader)?
+    let language: StrView = ua_take_utf8(@&reader)?
+    if not reader.at_end()
+        return Err(UserauthError.Malformed)
+    Ok(Banner {
+        message: string_from(message),
+        language: string_from(language)
+    })
+
+# SSH_MSG_USERAUTH_SUCCESS carries no fields.
+pub fn parse_success(payload: [u8]) -> Result<(), UserauthError>
+    var reader: Reader = Reader.new(payload)
+    let kind: u8 = ua_take_byte(@&reader)?
+    if kind != UserauthMessage.Success.number()
+        return Err(UserauthError.WrongType(kind))
+    if not reader.at_end()
+        return Err(UserauthError.Malformed)
+    Ok(())
+
+# SSH_MSG_USERAUTH_FAILURE: the remaining methods and the partial flag.
+pub fn parse_failure(payload: [u8]) -> Result<AuthFailure, UserauthError>
+    var reader: Reader = Reader.new(payload)
+    let kind: u8 = ua_take_byte(@&reader)?
+    if kind != UserauthMessage.Failure.number()
+        return Err(UserauthError.WrongType(kind))
+    let methods: StrView = ua_take_utf8(@&reader)?
+    let partial: bool = ua_take_bool(@&reader)?
+    if not reader.at_end()
+        return Err(UserauthError.Malformed)
+    Ok(AuthFailure {
+        methods: string_from(methods),
+        partial: partial
+    })
+
+# SSH_MSG_USERAUTH_PK_OK: the algorithm and key blob echoed from the query.
+pub fn parse_pk_ok(payload: [u8]) -> Result<PkOk, UserauthError>
+    var reader: Reader = Reader.new(payload)
+    let kind: u8 = ua_take_byte(@&reader)?
+    if kind != UserauthMessage.PkOk.number()
+        return Err(UserauthError.WrongType(kind))
+    let algorithm: StrView = ua_take_utf8(@&reader)?
+    let blob: [u8] = ua_take_string(@&reader)?
+    if not reader.at_end()
+        return Err(UserauthError.Malformed)
+    Ok(PkOk {
+        algorithm: string_from(algorithm),
+        key_blob: ua_owned(blob)
+    })
+
+# SSH_MSG_USERAUTH_INFO_REQUEST (RFC 4256 §3.2): name, instruction, a
+# deprecated language tag, then the prompts with their echo flags. The count
+# is checked against MAX_INFO_PROMPTS before anything is read for it.
+pub fn parse_info_request(payload: [u8]) -> Result<InfoRequest, UserauthError>
+    var reader: Reader = Reader.new(payload)
+    let kind: u8 = ua_take_byte(@&reader)?
+    if kind != MSG_INFO_REQUEST
+        return Err(UserauthError.WrongType(kind))
+    let name: StrView = ua_take_utf8(@&reader)?
+    let instruction: StrView = ua_take_utf8(@&reader)?
+    ua_take_string(@&reader)?
+    let count: i64 = ua_take_u32(@&reader)? as i64
+    if count > MAX_INFO_PROMPTS
+        return Err(UserauthError.TooManyPrompts(count))
+    var prompts: Vec<InfoPrompt> = vec_new<InfoPrompt>()
+    for _ in 0..count
+        let text: StrView = ua_take_utf8(@&reader)?
+        let echo: bool = ua_take_bool(@&reader)?
+        prompts.push(InfoPrompt { text: string_from(text), echo: echo })
+    if not reader.at_end()
+        return Err(UserauthError.Malformed)
+    Ok(InfoRequest {
+        name: string_from(name),
+        instruction: string_from(instruction),
+        prompts: prompts
+    })
+
+# SSH_MSG_USERAUTH_PASSWD_CHANGEREQ (RFC 4252 §8): the server's prompt.
+pub fn parse_passwd_changereq(payload: [u8]) -> Result<String, UserauthError>
+    var reader: Reader = Reader.new(payload)
+    let kind: u8 = ua_take_byte(@&reader)?
+    if kind != MSG_PASSWD_CHANGEREQ
+        return Err(UserauthError.WrongType(kind))
+    let prompt: StrView = ua_take_utf8(@&reader)?
+    ua_take_utf8(@&reader)?
+    if not reader.at_end()
+        return Err(UserauthError.Malformed)
+    Ok(string_from(prompt))
+
+# SSH_MSG_EXT_INFO (RFC 8308): a count and that many name/value pairs. Only
+# `server-sig-algs` is interpreted; the rest are skipped.
+pub fn parse_ext_info(payload: [u8]) -> Result<ExtInfo, UserauthError>
+    var reader: Reader = Reader.new(payload)
+    let kind: u8 = ua_take_byte(@&reader)?
+    if kind != MSG_EXT_INFO
+        return Err(UserauthError.WrongType(kind))
+    let declared: u32 = ua_take_u32(@&reader)?
+    let count: i64 = declared as i64
+    if count > MAX_EXTENSIONS
+        return Err(UserauthError.TooManyExtensions(count))
+    var server_sig_algs: Option<String> = None
+    for _ in 0..count
+        let name: StrView = ua_take_utf8(@&reader)?
+        let value: [u8] = ua_take_string(@&reader)?
+        if name.eq("server-sig-algs")
+            server_sig_algs = Some(string_from_bytes(value))
+    if not reader.at_end()
+        return Err(UserauthError.Malformed)
+    Ok(ExtInfo { server_sig_algs: server_sig_algs })
+
+# ============================================================================
+# Wire helpers
+# ============================================================================
+
+fn ua_take_byte(reader: @&Reader) -> Result<u8, UserauthError>
+    match reader.read_byte()
+        Ok(value) => Ok(value)
+        Err(error) => Err(UserauthError.Wire(error))
+
+fn ua_take_bool(reader: @&Reader) -> Result<bool, UserauthError>
+    match reader.read_bool()
+        Ok(value) => Ok(value)
+        Err(error) => Err(UserauthError.Wire(error))
+
+fn ua_take_u32(reader: @&Reader) -> Result<u32, UserauthError>
+    match reader.read_u32()
+        Ok(value) => Ok(value)
+        Err(error) => Err(UserauthError.Wire(error))
+
+fn ua_take_utf8(reader: @&Reader) -> Result<StrView, UserauthError>
+    match reader.read_utf8()
+        Ok(value) => Ok(value)
+        Err(error) => Err(UserauthError.Wire(error))
+
+fn ua_take_string(reader: @&Reader) -> Result<[u8], UserauthError>
+    match reader.read_string()
+        Ok(value) => Ok(value)
+        Err(error) => Err(UserauthError.Wire(error))
+
+fn ua_owned(bytes: [u8]) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    out.push_span(bytes)
+    out

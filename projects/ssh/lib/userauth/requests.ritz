@@ -1,0 +1,174 @@
+# projects/ssh/lib/userauth/requests.ritz - the client's userauth messages
+#
+# Encoders for what the client sends during user authentication: the
+# service request, the RFC 4252 `none`, `publickey` and `password` requests,
+# the RFC 4256 `keyboard-interactive` request and INFO_RESPONSE, and the data
+# a publickey request signs. A message that carries a password or an answer
+# is built to its exact size in a Secret, so the bytes are never left in a
+# reallocated buffer.
+
+import ritzlib.gvec { Vec }
+import ritzlib.result { Result }
+import ritzlib.span { span_of_bytes }
+import ritzlib.strview { StrView }
+
+import ssh.secret { Secret }
+import ssh.userauth.messages { MSG_USERAUTH_REQUEST, UserauthError }
+import ssh.wire { WireError, Writer }
+
+const MSG_SERVICE_REQUEST: u8 = 5
+const MSG_INFO_RESPONSE: u8 = 61
+
+# The ssh-userauth names (RFC 4252 §5).
+pub const SERVICE_USERAUTH: StrView = "ssh-userauth"
+pub const SERVICE_CONNECTION: StrView = "ssh-connection"
+const METHOD_NONE: StrView = "none"
+pub const METHOD_PUBLICKEY: StrView = "publickey"
+pub const METHOD_PASSWORD: StrView = "password"
+pub const METHOD_KEYBOARD_INTERACTIVE: StrView = "keyboard-interactive"
+
+# Field sizes on the wire, to size a message that carries a secret.
+const BYTE_LEN: i64 = 1
+const U32_LEN: i64 = 4
+
+# ============================================================================
+# Message encoding
+# ============================================================================
+
+# SSH_MSG_SERVICE_REQUEST for `service`.
+pub fn encode_service_request(service: StrView) -> Result<Vec<u8>, UserauthError>
+    var writer: Writer = Writer.new()
+    ua_put(writer.write_byte(MSG_SERVICE_REQUEST))?
+    ua_put(writer.write_utf8(service))?
+    Ok(writer.into_vec())
+
+# The `none` probe: it has no fields beyond the method name.
+pub fn encode_none(user: StrView, service: StrView) -> Result<Vec<u8>, UserauthError>
+    let writer: Writer = ua_message_prefix(user, service, METHOD_NONE)?
+    Ok(writer.into_vec())
+
+# The unsigned publickey query: boolean FALSE, algorithm and key blob.
+pub fn encode_publickey_query(
+    user: StrView,
+    service: StrView,
+    algorithm: StrView,
+    key_blob: [u8]
+) -> Result<Vec<u8>, UserauthError>
+    var writer: Writer = ua_message_prefix(user, service, METHOD_PUBLICKEY)?
+    ua_put(writer.write_bool(false))?
+    ua_put(writer.write_utf8(algorithm))?
+    ua_put(writer.write_string(key_blob))?
+    Ok(writer.into_vec())
+
+# The signed publickey request: boolean TRUE, algorithm, key blob and the
+# signature as a nested SSH signature blob.
+pub fn encode_publickey_signed(
+    user: StrView,
+    service: StrView,
+    algorithm: StrView,
+    key_blob: [u8],
+    signature: [u8]
+) -> Result<Vec<u8>, UserauthError>
+    var writer: Writer = ua_message_prefix(user, service, METHOD_PUBLICKEY)?
+    ua_put(writer.write_bool(true))?
+    ua_put(writer.write_utf8(algorithm))?
+    ua_put(writer.write_string(key_blob))?
+    ua_put(writer.write_string(signature))?
+    Ok(writer.into_vec())
+
+# The `password` request (RFC 4252 §8): boolean FALSE, then the password.
+# Sized exactly, so the buffer holding the password is never reallocated.
+pub fn encode_password(user: StrView, service: StrView,
+                       password: [u8]) -> Result<Secret, UserauthError>
+    let prefix: i64 = BYTE_LEN + U32_LEN + user.len + U32_LEN + service.len
+    let size: i64 = prefix + U32_LEN + METHOD_PASSWORD.len + BYTE_LEN + U32_LEN + password.len
+    var writer: Writer = Writer.with_capacity(size)
+    ua_put(writer.write_byte(MSG_USERAUTH_REQUEST))?
+    ua_put(writer.write_utf8(user))?
+    ua_put(writer.write_utf8(service))?
+    ua_put(writer.write_utf8(METHOD_PASSWORD))?
+    ua_put(writer.write_bool(false))?
+    var request: Secret = Secret.from_vec(writer.into_vec())
+    ua_put_secret(@&request, password)?
+    Ok(request)
+
+# The `keyboard-interactive` request (RFC 4256 §3.1) with an empty language
+# tag and no submethods, so the server picks.
+pub fn encode_keyboard_interactive(user: StrView,
+                                   service: StrView) -> Result<Vec<u8>, UserauthError>
+    var writer: Writer = ua_message_prefix(user, service, METHOD_KEYBOARD_INTERACTIVE)?
+    ua_put(writer.write_utf8(""))?
+    ua_put(writer.write_utf8(""))?
+    Ok(writer.into_vec())
+
+# SSH_MSG_USERAUTH_INFO_RESPONSE (RFC 4256 §3.4): the count and each answer
+# in prompt order. Sized exactly, so no answer is left in a freed buffer.
+pub fn encode_info_response(answers: @Vec<Secret>) -> Result<Secret, UserauthError>
+    var size: i64 = BYTE_LEN + U32_LEN
+    for i in 0..answers.len()
+        size += U32_LEN + answers[i].len()
+    var writer: Writer = Writer.with_capacity(size)
+    ua_put(writer.write_byte(MSG_INFO_RESPONSE))?
+    ua_put(writer.write_u32(answers.len() as u32))?
+    var response: Secret = Secret.from_vec(writer.into_vec())
+    for i in 0..answers.len()
+        ua_put_secret(@&response, answers[i].expose())?
+    Ok(response)
+
+# Append `data` to `secret` as an SSH string, within its fixed capacity.
+fn ua_put_secret(secret: @&Secret, data: [u8]) -> Result<(), UserauthError>
+    let length: u32 = data.len as u32
+    var shift: i64 = 24
+    while shift >= 0
+        ua_push_secret(secret, (length >> shift) as u8)?
+        shift -= 8
+    for byte in data
+        ua_push_secret(secret, byte)?
+    Ok(())
+
+fn ua_push_secret(secret: @&Secret, byte: u8) -> Result<(), UserauthError>
+    match secret.push(byte)
+        Ok(_) => Ok(())
+        Err(_) => Err(UserauthError.Wire(WireError.AllocationFailed))
+
+# The nested signature blob of RFC 4252 §7: the algorithm name and its bytes.
+pub fn signature_blob(algorithm: StrView,
+                      signature: [u8]) -> Result<Vec<u8>, UserauthError>
+    var writer: Writer = Writer.new()
+    ua_put(writer.write_utf8(algorithm))?
+    ua_put(writer.write_string(signature))?
+    Ok(writer.into_vec())
+
+# The data a publickey request signs (RFC 4252 §7): the session identifier,
+# then the request fields, with the method name and boolean TRUE.
+pub fn signed_data(
+    session_id: [32]u8,
+    user: StrView,
+    service: StrView,
+    algorithm: StrView,
+    key_blob: [u8]
+) -> Result<Vec<u8>, UserauthError>
+    var writer: Writer = Writer.new()
+    ua_put(writer.write_string(span_of_bytes<[32]u8>(@&session_id)))?
+    ua_put(writer.write_byte(MSG_USERAUTH_REQUEST))?
+    ua_put(writer.write_utf8(user))?
+    ua_put(writer.write_utf8(service))?
+    ua_put(writer.write_utf8(METHOD_PUBLICKEY))?
+    ua_put(writer.write_bool(true))?
+    ua_put(writer.write_utf8(algorithm))?
+    ua_put(writer.write_string(key_blob))?
+    Ok(writer.into_vec())
+
+fn ua_message_prefix(user: StrView, service: StrView,
+                  method: StrView) -> Result<Writer, UserauthError>
+    var writer: Writer = Writer.new()
+    ua_put(writer.write_byte(MSG_USERAUTH_REQUEST))?
+    ua_put(writer.write_utf8(user))?
+    ua_put(writer.write_utf8(service))?
+    ua_put(writer.write_utf8(method))?
+    Ok(writer)
+
+fn ua_put(result: Result<(), WireError>) -> Result<(), UserauthError>
+    match result
+        Ok(_) => Ok(())
+        Err(error) => Err(UserauthError.Wire(error))
