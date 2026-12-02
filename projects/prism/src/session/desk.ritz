@@ -18,11 +18,11 @@ import ritzlib.span { Span }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
-import types.picture { Cover, Picture, cover_picture, mix }
+import types.picture { Picture, mix }
 import types.rect { Rect }
 import backend.scanout { Scanout }
 import input.keyboard { ScrollKey, SequenceMatch, scroll_sequence }
-import session.art { Art, FIELD_COLS, FIELD_PAD, Stage, stage_layout }
+import session.art { Art, FIELD_COLS, FIELD_PAD, Scenery, Stage, scenery_for }
 import session.font { Face, face_for }
 import session.tile { CANVAS, TILE_BG, TILE_BORDER, Tile, inner_rect }
 import term.cell { ATTR_BOLD, ATTR_REVERSE, ATTR_UNDERLINE, Cell }
@@ -46,6 +46,8 @@ const MAX_EDGE: i64 = 8192
 const MAX_COLS: i64 = 240
 const MAX_ROWS: i64 = 120
 const PASS_MAX: i64 = 32
+# The bar's progress is measured in ten-thousandths.
+const PROGRESS_FULL: i64 = 10000
 
 const ACCOUNT: StrView = "harland"
 # What the empty field says, dimmed, and what it says after a wrong password.
@@ -122,15 +124,10 @@ pub struct Session
     key_len: i64
     stale: bool             # the whole screen must be painted, not only dirty rows
     art: Art                # the pictures, at their own sizes
-    stage: Stage            # where the splash art, bar and field go on this screen
-    backdrop: Picture       # the splash art covering the screen
-    desktop: Picture        # the wallpaper covering the screen
+    scenery: Scenery        # the art fitted to this screen
     progress: i64           # the bar's filled share, out of PROGRESS_FULL
     bar_stale: bool         # the bar must be painted again
     field_note: bool        # the field shows the placeholder or the refusal, not stars
-
-# The bar's progress is measured in ten-thousandths.
-const PROGRESS_FULL: i64 = 10000
 
 impl Session
     # A session for a width-by-height screen, showing the splash, with plain
@@ -144,11 +141,7 @@ impl Session
         let h: i64 = clamp(height, 1, MAX_EDGE)
         let face: Face = face_for(w)
         let inner: Rect = inner_rect(w, h)
-        let stage: Stage = stage_layout(art.splash().width(), art.splash().height(), w, h)
-        let splash_cover: Cover = stage.cover()
-        let wall_cover: Cover = Cover.new(art.wallpaper().width(), art.wallpaper().height(), w, h)
-        let backdrop: Picture = cover_picture(art.splash(), @splash_cover)
-        let desktop: Picture = cover_picture(art.wallpaper(), @wall_cover)
+        let scenery: Scenery = scenery_for(@art, w, h)
         Session {
             phase: Phase.Splash,
             width: w,
@@ -162,9 +155,7 @@ impl Session
             key_len: 0,
             stale: true,
             art: art,
-            stage: stage,
-            backdrop: backdrop,
-            desktop: desktop,
+            scenery: scenery,
             progress: 0,
             bar_stale: false,
             field_note: true
@@ -172,20 +163,24 @@ impl Session
 
     # Where the splash art, the bar and the login field are on this screen.
     pub fn stage(self: @Session) -> Stage
-        self.stage
+        self.scenery.stage()
 
     # The splash art as it covers the screen.
     pub fn backdrop(self: @Session) -> @Picture
-        @self.backdrop
+        self.scenery.backdrop()
 
     # The wallpaper as it covers the screen.
     pub fn desktop(self: @Session) -> @Picture
-        @self.desktop
+        self.scenery.desktop()
 
     # Fill the splash's bar to `done` of `total`, clamped to empty and full.
     # The next paint draws only the bar.
     pub fn set_progress(self: @&Session, done: i64, total: i64)
-        let share: i64 = if total <= 0 then PROGRESS_FULL else clamp(done, 0, total) * PROGRESS_FULL / total
+        if total <= 0
+            self.progress = PROGRESS_FULL
+            self.bar_stale = true
+            return
+        let share: i64 = clamp(done, 0, total) * PROGRESS_FULL / total
         if share != self.progress
             self.progress = share
             self.bar_stale = true
@@ -213,11 +208,7 @@ impl Session
         self.width = w
         self.height = h
         self.face = face
-        self.stage = stage_layout(self.art.splash().width(), self.art.splash().height(), w, h)
-        let splash_cover: Cover = self.stage.cover()
-        let wall_cover: Cover = Cover.new(self.art.wallpaper().width(), self.art.wallpaper().height(), w, h)
-        self.backdrop = cover_picture(self.art.splash(), @splash_cover)
-        self.desktop = cover_picture(self.art.wallpaper(), @wall_cover)
+        self.scenery = scenery_for(@self.art, w, h)
         self.cells.resize(grid_cols(w, h, face), grid_rows(w, h, face))
         self.place_grid()
         self.stale = true
@@ -227,7 +218,7 @@ impl Session
     fn place_grid(self: @&Session)
         let origin: Rect = match self.phase
             Splash => inner_rect(self.width, self.height)
-            Login => field_text(@self.stage)
+            Login => field_text(@self.scenery.stage())
             Terminal => inner_rect(self.width, self.height)
         self.grid_x = origin.left() as i64
         self.grid_y = origin.top() as i64
@@ -376,7 +367,7 @@ pub fn session_paint<S: Scanout>(s: @&Session, out: @&S)
 # The art, and the bar over it. Between full paints only the bar changes.
 fn paint_splash<S: Scanout>(s: @Session, out: @&S)
     if s.stale
-        paint_picture(@s.backdrop, out)
+        paint_picture(s.backdrop(), out)
         paint_bar(s, out)
     else if s.bar_stale
         paint_bar(s, out)
@@ -385,7 +376,7 @@ fn paint_splash<S: Scanout>(s: @Session, out: @&S)
 # and its full bar, with the one field beneath and no tile.
 fn paint_login<S: Scanout>(s: @Session, out: @&S)
     if s.stale
-        paint_picture(@s.backdrop, out)
+        paint_picture(s.backdrop(), out)
         paint_bar(s, out)
         paint_field(s, out)
     let cols: i64 = if FIELD_COLS < s.cells.cols() then FIELD_COLS else s.cells.cols()
@@ -400,18 +391,20 @@ fn paint_picture<S: Scanout>(pic: @Picture, out: @&S)
 # The bar is translucent: its filled part tints the art with the accent and
 # the rest veils it lightly, so the art shows through all of it.
 fn paint_bar<S: Scanout>(s: @Session, out: @&S)
-    let bar: Rect = s.stage.bar()
+    let bar: Rect = s.stage().bar()
     let x0: i64 = bar.left() as i64
     let filled_to: i64 = x0 + s.bar_filled(bar.right() as i64 - x0)
     for y in bar.top()..bar.bottom()
         for x in bar.left()..bar.right()
-            let under: u32 = s.backdrop.pixel(x as i64, y as i64)
-            let rgb: u32 = if x < filled_to then mix(under, ACCENT, BAR_ALPHA) else mix(under, TRACK, TRACK_ALPHA)
-            out.put(x as i64, y as i64, rgb)
+            let under: u32 = s.backdrop().pixel(x as i64, y as i64)
+            let filled: bool = x < filled_to
+            let tint: u32 = if filled then ACCENT else TRACK
+            let alpha: u8 = if filled then BAR_ALPHA else TRACK_ALPHA
+            out.put(x as i64, y as i64, mix(under, tint, alpha))
 
 # The field's rim and fill. Its text is painted with the cells.
 fn paint_field<S: Scanout>(s: @Session, out: @&S)
-    let f: Rect = s.stage.field()
+    let f: Rect = s.stage().field()
     let x: i64 = f.left() as i64
     let y: i64 = f.top() as i64
     let w: i64 = f.right() as i64 - x
@@ -440,12 +433,6 @@ fn clamp(n: i64, lo: i64, hi: i64) -> i64
         return hi
     n
 
-# `fg` at coverage `a` (0 blank, 255 ink) over `bg`, both 0x00RRGGBB.
-fn blend(bg: u32, fg: u32, a: u8) -> u32
-    if a == 255
-        return fg
-    mix(bg, fg, a)
-
 fn paint_cells<S: Scanout>(s: @&Session, out: @&S)
     var rows: RowRange = s.cells.take_dirty()
     if s.stale
@@ -460,10 +447,10 @@ fn paint_cells<S: Scanout>(s: @&Session, out: @&S)
 # and only the four corner squares are decided pixel by pixel.
 fn paint_tile<S: Scanout>(s: @&Session, out: @&S)
     let tile: Tile = Tile.new(s.width, s.height)
-    paint_picture(@s.desktop, out)
+    paint_picture(s.desktop(), out)
     out.fill_rect(tile.left(), tile.top(), tile.width(), tile.height(), TILE_BORDER)
     out.fill_rect(tile.left() + 1, tile.top() + 1, tile.width() - 2, tile.height() - 2, TILE_BG)
-    paint_corners(@tile, @s.desktop, out)
+    paint_corners(@tile, s.desktop(), out)
 
 # The four corner squares, the only place the ring and fill are rounded.
 # Outside the rounding the wallpaper goes back over the rect fills.
@@ -518,7 +505,7 @@ fn paint_cell<S: Scanout>(s: @Session, out: @&S, row: i64, col: i64, surface: u3
         for gx in 0..cw
             let a: u8 = s.face.coverage(cell.ch, gx, gy)
             if a != 0
-                out.put(x0 + gx, y0 + gy, blend(bg, fg, a))
+                out.put(x0 + gx, y0 + gy, mix(bg, fg, a))
     if (cell.attrs & ATTR_UNDERLINE) != 0
         for gx in 0..cw
             out.put(x0 + gx, y0 + ch - 1, fg)
