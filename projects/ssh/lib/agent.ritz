@@ -64,6 +64,7 @@ pub enum AgentError
     Unexpected(u8)            # a message type the request did not expect
     Failure                   # the agent answered SSH_AGENT_FAILURE
     Trailing                  # bytes left after the answer's fields
+    Unavailable               # this platform has no agent to talk to
 
 impl AgentError
     # The error as one line for a caller that prints it.
@@ -78,6 +79,7 @@ impl AgentError
             AgentError.Unexpected(t) => format_into(@&out, "agent sent unexpected message type {t}")
             AgentError.Failure => format_into(@&out, "agent refused the request")
             AgentError.Trailing => format_into(@&out, "agent reply has trailing bytes")
+            AgentError.Unavailable => format_into(@&out, "no ssh-agent is available")
         out
 
 # One identity the agent holds: the public-key blob it signs with and the
@@ -99,7 +101,7 @@ impl Identity
     # The 32-byte ed25519 public key inside the blob, or None when the key is
     # another algorithm or the blob is malformed.
     pub fn ed25519_public(self: @Identity) -> Option<[32]u8>
-        var reader: Reader = reader_new(self.key_blob())
+        var reader: AgentReader = agent_reader_new(self.key_blob())
         let algorithm: [u8] = reader.take_string()?
         let key: [u8] = reader.take_string()?
         if not reader.at_end()
@@ -127,7 +129,8 @@ impl Identities
         self.entries.len() == 0
 
     # The identity at `index` (`0..len`), borrowed from self, or None when
-    # `index` is outside that range.
+    # `index` is outside that range. The bounds check is what makes the
+    # borrow sound: `get_ptr` never runs out of range.
     pub fn identity_at(self: @Identities, index: i64) -> Option<@Identity>
         if index < 0 or index >= self.entries.len()
             return None
@@ -150,25 +153,25 @@ impl AgentSignature
 
 # A reader over one message body.  `bytes` views the caller's buffer, which
 # must outlive the reader; every length is checked against what is left.
-struct Reader
+struct AgentReader
     bytes: [u8]
     at: i64
 
-fn reader_new(bytes: [u8]) -> Reader
-    Reader { bytes: bytes, at: 0 }
+fn agent_reader_new(bytes: [u8]) -> AgentReader
+    AgentReader { bytes: bytes, at: 0 }
 
-impl Reader
-    fn at_end(self: @Reader) -> bool
+impl AgentReader
+    fn at_end(self: @AgentReader) -> bool
         self.at == self.bytes.len
 
-    fn take_u32(self: @&Reader) -> Option<u32>
+    fn take_u32(self: @&AgentReader) -> Option<u32>
         if self.bytes.len - self.at < 4
             return None
         let value: u32 = endian_read_u32_be(self.bytes, self.at)
         self.at += 4
         Some(value)
 
-    fn take_string(self: @&Reader) -> Option<[u8]>
+    fn take_string(self: @&AgentReader) -> Option<[u8]>
         let n: i64 = match self.take_u32()
             Some(v) => v as i64
             None => return None
@@ -254,7 +257,7 @@ fn parse_identities_answer(answer: [u8]) -> Result<Identities, AgentError>
         None => Err(AgentError.Unexpected(answer[0]))
 
 fn parse_identities_body(body: [u8]) -> Result<Identities, AgentError>
-    var reader: Reader = reader_new(body)
+    var reader: AgentReader = agent_reader_new(body)
     let count: i64 = match reader.take_u32()
         Some(n) => n as i64
         None => return Err(AgentError.Truncated)
@@ -290,13 +293,13 @@ fn parse_sign_answer(answer: [u8]) -> Result<AgentSignature, AgentError>
         None => Err(AgentError.Unexpected(answer[0]))
 
 fn parse_sign_body(body: [u8]) -> Result<AgentSignature, AgentError>
-    var reader: Reader = reader_new(body)
+    var reader: AgentReader = agent_reader_new(body)
     let blob: [u8] = match reader.take_string()
         Some(s) => s
         None => return Err(AgentError.Truncated)
     if not reader.at_end()
         return Err(AgentError.Trailing)
-    var inner: Reader = reader_new(blob)
+    var inner: AgentReader = agent_reader_new(blob)
     let algorithm: [u8] = match inner.take_string()
         Some(s) => s
         None => return Err(AgentError.Truncated)
@@ -328,3 +331,56 @@ fn to_agent(result: Result<(), Errno>) -> Result<(), AgentError>
     match result
         Ok(_) => Ok(())
         Err(e) => Err(AgentError.Io(e))
+
+# A local authentication agent: the identities it holds, and signing with one
+# of them so the private key never enters this process (docs/DESIGN.md §2).
+pub trait Agent
+    # Every identity the agent holds.
+    fn identities(self: @&Self) -> Result<Identities, AgentError>
+
+    # Sign `data` with the key whose public blob is `key_blob`. `flags` is the
+    # algorithm's sign flags (`ED25519_SIGN_FLAGS` for ssh-ed25519).
+    fn sign(
+        self: @&Self,
+        key_blob: [u8],
+        data: [u8],
+        flags: u32
+    ) -> Result<AgentSignature, AgentError>
+
+# An `Agent` over a connected agent byte stream.
+pub struct StreamAgent<S: AgentStream>
+    stream: S
+
+impl<S: AgentStream> StreamAgent<S>
+    # An agent that speaks the agent protocol over `stream`.
+    pub fn new(stream: S) -> StreamAgent<S>
+        StreamAgent { stream: stream }
+
+impl<S: AgentStream> Agent for StreamAgent<S>
+    fn identities(self: @&StreamAgent<S>) -> Result<Identities, AgentError>
+        identities(@&self.stream)
+
+    fn sign(
+        self: @&StreamAgent<S>,
+        key_blob: [u8],
+        data: [u8],
+        flags: u32
+    ) -> Result<AgentSignature, AgentError>
+        sign(@&self.stream, key_blob, data, flags)
+
+# No agent on this platform (Harland, or `SSH_AUTH_SOCK` unset). Every request
+# is refused as unavailable, so the caller reports it instead of treating the
+# silence as an empty agent.
+pub struct NoAgent
+
+impl Agent for NoAgent
+    fn identities(self: @&NoAgent) -> Result<Identities, AgentError>
+        Err(AgentError.Unavailable)
+
+    fn sign(
+        self: @&NoAgent,
+        _key_blob: [u8],
+        _data: [u8],
+        _flags: u32
+    ) -> Result<AgentSignature, AgentError>
+        Err(AgentError.Unavailable)

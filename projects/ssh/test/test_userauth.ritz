@@ -1,0 +1,836 @@
+# projects/ssh/test/test_userauth.ritz - RFC 4252 userauth messages and flow
+#
+# The message encoders are checked field by field against RFC 4252's layout
+# with an independent reader, the parsers are fed hand-built payloads, and
+# the state machine is driven through a whole login: service accept, `none`
+# probe, publickey query, PK_OK and the signed request. The signature is
+# verified with cryptosec over the RFC 4252 §7 data, reconstructed here rather
+# than by the code under test.
+
+import ritzlib.endian { endian_write_u32_be }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview, span_from_vec, span_of_bytes }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { buf_eq }
+
+import cryptosec.ed25519 { Ed25519PublicKey, Ed25519Signature }
+
+import ssh.agent { Agent, AgentStream, StreamAgent }
+import ssh.keyfile { Ed25519Key }
+import ssh.userauth {
+    ALGORITHM_ED25519,
+    AuthClient,
+    AuthEvent,
+    AuthIdentity,
+    MAX_EXTENSIONS,
+    SERVICE_CONNECTION,
+    SERVICE_USERAUTH,
+    UserauthError,
+    agent_identities,
+    auth_new,
+    encode_none,
+    encode_publickey_query,
+    encode_publickey_signed,
+    encode_service_request,
+    merge_identities,
+    parse_banner,
+    parse_ext_info,
+    parse_failure,
+    parse_pk_ok,
+    parse_service_accept,
+    parse_success,
+    signature_blob,
+    signed_data,
+}
+import ssh.wire { Reader, WireError, Writer }
+
+# ============================================================================
+# Builders
+# ============================================================================
+
+fn bytes_of(text: StrView) -> [u8]
+    span_from_strview(text)
+
+fn push_u32(out: @&String, value: u32)
+    var bytes: [4]u8
+    endian_write_u32_be(@bytes, 0, value)
+    out.push_span(@bytes)
+
+fn push_text(out: @&String, text: StrView)
+    push_u32(out, text.len as u32)
+    out.push_span(bytes_of(text))
+
+fn push_bytes(out: @&String, data: [u8])
+    push_u32(out, data.len as u32)
+    out.push_span(data)
+
+# A framed agent reply: four-byte length and the body.
+fn frame(body: @String) -> String
+    var out: String = string_new()
+    push_u32(@&out, body.len() as u32)
+    out.push_span(bytes_of(body.as_view()))
+    out
+
+# A writer field; a failure fails the calling test.
+[[test_helper]]
+fn write_ok(result: Result<(), WireError>)
+    match result
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the writer accepts the field"
+
+fn ed25519_blob(public: [32]u8) -> String
+    var blob: String = string_new()
+    push_text(@&blob, ALGORITHM_ED25519)
+    push_bytes(@&blob, span_of_bytes<[32]u8>(@&public))
+    blob
+
+# ============================================================================
+# Payload builders for the state-machine tests
+# ============================================================================
+
+fn service_accept_payload(name: StrView) -> Vec<u8>
+    var w: Writer = Writer.new()
+    write_ok(w.write_byte(6))
+    write_ok(w.write_utf8(name))
+    w.into_vec()
+
+fn success_payload() -> Vec<u8>
+    var w: Writer = Writer.new()
+    write_ok(w.write_byte(52))
+    w.into_vec()
+
+fn failure_payload(methods: StrView, partial: bool) -> Vec<u8>
+    var w: Writer = Writer.new()
+    write_ok(w.write_byte(51))
+    write_ok(w.write_utf8(methods))
+    write_ok(w.write_bool(partial))
+    w.into_vec()
+
+fn pk_ok_payload(algorithm: StrView, blob: [u8]) -> Vec<u8>
+    var w: Writer = Writer.new()
+    write_ok(w.write_byte(60))
+    write_ok(w.write_utf8(algorithm))
+    write_ok(w.write_string(blob))
+    w.into_vec()
+
+fn banner_payload(text: StrView, language: StrView) -> Vec<u8>
+    var w: Writer = Writer.new()
+    write_ok(w.write_byte(53))
+    write_ok(w.write_utf8(text))
+    write_ok(w.write_utf8(language))
+    w.into_vec()
+
+fn ext_info_payload(name: StrView, value: [u8]) -> Vec<u8>
+    var w: Writer = Writer.new()
+    write_ok(w.write_byte(7))
+    write_ok(w.write_u32(1))
+    write_ok(w.write_utf8(name))
+    write_ok(w.write_string(value))
+    w.into_vec()
+
+fn test_seed(offset: u8) -> [32]u8
+    var seed: [32]u8
+    for i in 0..32
+        seed[i] = ((i as u8) + offset)
+    seed
+
+fn test_session() -> [32]u8
+    var id: [32]u8
+    for i in 0..32
+        id[i] = (200 - i) as u8
+    id
+
+# The public blob of `key`; a failure fails the calling test.
+[[test_helper]]
+fn key_blob(key: @Ed25519Key) -> Vec<u8>
+    match key.public_blob()
+        Ok(blob) => blob
+        Err(_) =>
+            assert false, "the key makes a public blob"
+            vec_new<u8>()
+
+# Append the identity backed by `seed`; a key that cannot be read fails the
+# calling test at its line, through the [[test_helper]].
+[[test_helper]]
+fn push_identity(identities: @&Vec<AuthIdentity>, seed: [32]u8, comment: StrView)
+    let key: Ed25519Key = Ed25519Key.from_seed(seed, comment)
+    match AuthIdentity.from_key(key)
+        Ok(identity) => identities.push(identity)
+        Err(_) =>
+            assert false, "a fresh ed25519 key makes an identity"
+
+[[test_helper]]
+fn push_agent_identity(identities: @&Vec<AuthIdentity>, blob: [u8])
+    match AuthIdentity.from_agent(blob)
+        Ok(identity) => identities.push(identity)
+        Err(_) =>
+            assert false, "the agent key blob is well formed"
+
+[[test_helper]]
+fn take_queued<T: Agent>(client: @&AuthClient<T>) -> Vec<u8>
+    match client.take_output()
+        Some(payload) => payload
+        None =>
+            assert false, "a message was queued"
+            vec_new<u8>()
+
+# Queue the service request; a failure fails the calling test.
+[[test_helper]]
+fn start_client<T: Agent>(client: @&AuthClient<T>)
+    match client.start()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "start queues the service request"
+
+# Hand one server message to the state machine; a refusal fails the test.
+[[test_helper]]
+fn receive_ok<T: Agent>(client: @&AuthClient<T>, kind: u8, payload: [u8])
+    match client.receive(kind, payload)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the server message is handled"
+
+# Accept the ssh-userauth service with a fresh payload.
+[[test_helper]]
+fn accept_service<T: Agent>(client: @&AuthClient<T>)
+    let accept: Vec<u8> = service_accept_payload("ssh-userauth")
+    match client.receive(6, span_from_vec<u8>(@accept))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the service accept is handled"
+
+# The 64-byte signature from a signed publickey request, or none when the
+# payload is not one. Rebuilds the RFC 4252 §7 data and verifies it.
+fn signed_request_signature(payload: [u8]) -> Option<[64]u8>
+    var reader: Reader = Reader.new(payload)
+    let kind: u8 = reader.read_byte().unwrap_or(0)
+    if kind != 50
+        return None
+    let user: [u8] = reader.read_string().unwrap_or(span_from_strview(""))
+    let service: [u8] = reader.read_string().unwrap_or(span_from_strview(""))
+    let method: StrView = reader.read_utf8().unwrap_or("")
+    let signed_flag: bool = reader.read_bool().unwrap_or(false)
+    let algorithm: [u8] = reader.read_string().unwrap_or(span_from_strview(""))
+    let blob: [u8] = reader.read_string().unwrap_or(span_from_strview(""))
+    let signature_blob_bytes: [u8] = reader.read_string().unwrap_or(span_from_strview(""))
+    if not reader.at_end()
+        return None
+    if not method.eq("publickey") or not signed_flag
+        return None
+    var inner: Reader = Reader.new(signature_blob_bytes)
+    let signature_algorithm: StrView = inner.read_utf8().unwrap_or("")
+    if not signature_algorithm.eq(ALGORITHM_ED25519)
+        return None
+    let signature: [u8] = inner.read_string().unwrap_or(span_from_strview(""))
+    if signature.len != 64 or not inner.at_end()
+        return None
+    # The signed data, built here from the RFC's field order.
+    var session: [32]u8 = test_session()
+    var data: Writer = Writer.new()
+    write_ok(data.write_string(span_of_bytes<[32]u8>(@&session)))
+    write_ok(data.write_byte(50))
+    write_ok(data.write_string(user))
+    write_ok(data.write_string(service))
+    write_ok(data.write_utf8("publickey"))
+    write_ok(data.write_bool(true))
+    write_ok(data.write_string(algorithm))
+    write_ok(data.write_string(blob))
+    let signed_bytes: [u8] = data.bytes()
+    var out: [64]u8
+    for i in 0..64
+        out[i] = signature[i]
+    let parsed: Ed25519Signature = Ed25519Signature.from_bytes(out)
+    let public: [32]u8 = match public_from_blob(blob)
+        Some(value) => value
+        None => [0; 32]
+    match Ed25519PublicKey.from_bytes(public)
+        Ok(key) => match key.verify(signed_bytes, @parsed)
+            Ok(_) => Some(out)
+            Err(_) => None
+        Err(_) => None
+
+# The 32-byte ed25519 key inside an RFC 4253 public-key blob.
+fn public_from_blob(blob: [u8]) -> Option<[32]u8>
+    var reader: Reader = Reader.new(blob)
+    let algorithm: StrView = reader.read_utf8().unwrap_or("")
+    if not algorithm.eq(ALGORITHM_ED25519)
+        return None
+    let key: [u8] = reader.read_string().unwrap_or(span_from_strview(""))
+    if key.len != 32 or not reader.at_end()
+        return None
+    var out: [32]u8
+    for i in 0..32
+        out[i] = key[i]
+    Some(out)
+
+# ============================================================================
+# Encoding
+# ============================================================================
+
+[[test]]
+fn test_service_request_is_the_service_message() -> i32
+    let payload: Vec<u8> = match encode_service_request(SERVICE_USERAUTH)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the service request encodes"
+            return 1
+    var reader: Reader = Reader.new(span_from_vec<u8>(@payload))
+    assert reader.read_byte().unwrap_or(0) == 5, "SSH_MSG_SERVICE_REQUEST is 5"
+    assert reader.read_utf8().unwrap_or("").eq("ssh-userauth"), "the service name"
+    assert reader.at_end(), "only the service name follows"
+    0
+
+[[test]]
+fn test_none_request_carries_user_service_and_method() -> i32
+    let payload: Vec<u8> = match encode_none("alice", SERVICE_CONNECTION)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the none probe encodes"
+            return 1
+    var reader: Reader = Reader.new(span_from_vec<u8>(@payload))
+    assert reader.read_byte().unwrap_or(0) == 50, "SSH_MSG_USERAUTH_REQUEST is 50"
+    assert reader.read_utf8().unwrap_or("").eq("alice"), "the user name"
+    assert reader.read_utf8().unwrap_or("").eq("ssh-connection"), "the service"
+    assert reader.read_utf8().unwrap_or("").eq("none"), "the none method"
+    assert reader.at_end(), "none has no method fields"
+    0
+
+[[test]]
+fn test_publickey_query_is_unsigned_and_names_the_algorithm_and_blob() -> i32
+    let key: Ed25519Key = Ed25519Key.from_seed(test_seed(1), "alice@host")
+    let blob: Vec<u8> = key_blob(@key)
+    let payload: Vec<u8> = match encode_publickey_query("alice", SERVICE_CONNECTION,
+                                                        ALGORITHM_ED25519,
+                                                        span_from_vec<u8>(@blob))
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the query encodes"
+            return 1
+    var reader: Reader = Reader.new(span_from_vec<u8>(@payload))
+    assert reader.read_byte().unwrap_or(0) == 50, "request"
+    assert reader.read_utf8().unwrap_or("").eq("alice"), "user"
+    assert reader.read_utf8().unwrap_or("").eq("ssh-connection"), "service"
+    assert reader.read_utf8().unwrap_or("").eq("publickey"), "method"
+    assert not reader.read_bool().unwrap_or(true), "the query is unsigned"
+    assert reader.read_utf8().unwrap_or("").eq("ssh-ed25519"), "algorithm"
+    let got_blob: [u8] = reader.read_string().unwrap_or(span_from_strview(""))
+    assert buf_eq(got_blob, span_from_vec<u8>(@blob)), "key blob"
+    assert reader.at_end(), "a query has no signature"
+    0
+
+[[test]]
+fn test_signature_blob_wraps_algorithm_and_bytes() -> i32
+    var sig: [64]u8
+    for i in 0..64
+        sig[i] = i as u8
+    let blob: Vec<u8> = match signature_blob(ALGORITHM_ED25519,
+                                             span_of_bytes<[64]u8>(@&sig))
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the signature blob encodes"
+            return 1
+    var reader: Reader = Reader.new(span_from_vec<u8>(@blob))
+    assert reader.read_utf8().unwrap_or("").eq("ssh-ed25519"), "algorithm"
+    let raw: [u8] = reader.read_string().unwrap_or(span_from_strview(""))
+    assert raw.len == 64, "64 signature bytes"
+    assert raw[0] == 0 and raw[63] == 63, "the bytes are preserved"
+    assert reader.at_end(), "nothing else"
+    0
+
+[[test]]
+fn test_signed_data_is_session_then_the_request_fields() -> i32
+    var session: [32]u8 = test_session()
+    let blob: [u8] = span_from_strview("blob-bytes")
+    let data: Vec<u8> = match signed_data(session, "alice", SERVICE_CONNECTION,
+                                          ALGORITHM_ED25519, blob)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the signed data encodes"
+            return 1
+    var reader: Reader = Reader.new(span_from_vec<u8>(@data))
+    let first: [u8] = reader.read_string().unwrap_or(span_from_strview(""))
+    let expected_session: [u8] = span_of_bytes<[32]u8>(@&session)
+    assert buf_eq(first, expected_session), "the session id is the first string"
+    assert reader.read_byte().unwrap_or(0) == 50, "then the request type"
+    assert reader.read_utf8().unwrap_or("").eq("alice"), "user"
+    assert reader.read_utf8().unwrap_or("").eq("ssh-connection"), "service"
+    assert reader.read_utf8().unwrap_or("").eq("publickey"), "method"
+    assert reader.read_bool().unwrap_or(false), "the signed flag is TRUE"
+    assert reader.read_utf8().unwrap_or("").eq("ssh-ed25519"), "algorithm"
+    let signed_blob: [u8] = reader.read_string().unwrap_or(span_from_strview(""))
+    assert buf_eq(signed_blob, blob), "key blob"
+    assert reader.at_end(), "the signature is not signed"
+    0
+
+[[test]]
+fn test_publickey_signed_request_appends_the_signature() -> i32
+    let blob: [u8] = span_from_strview("key-blob")
+    let signature: [u8] = span_from_strview("sig-blob")
+    let payload: Vec<u8> = match encode_publickey_signed("alice", SERVICE_CONNECTION,
+                                                          ALGORITHM_ED25519, blob,
+                                                          signature)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the signed request encodes"
+            return 1
+    var reader: Reader = Reader.new(span_from_vec<u8>(@payload))
+    assert reader.read_byte().unwrap_or(0) == 50, "request"
+    assert reader.read_utf8().unwrap_or("").eq("alice"), "user"
+    assert reader.read_utf8().unwrap_or("").eq("ssh-connection"), "service"
+    assert reader.read_utf8().unwrap_or("").eq("publickey"), "method"
+    assert reader.read_bool().unwrap_or(false), "the signed flag is TRUE"
+    assert reader.read_utf8().unwrap_or("").eq("ssh-ed25519"), "algorithm"
+    assert buf_eq(reader.read_string().unwrap_or(span_from_strview("")), blob), "blob"
+    let got_signature: [u8] = reader.read_string().unwrap_or(span_from_strview(""))
+    assert buf_eq(got_signature, signature), "the signature blob is the last field"
+    assert reader.at_end(), "nothing follows"
+    0
+
+# ============================================================================
+# Parsing
+# ============================================================================
+
+[[test]]
+fn test_service_accept_parses_the_service_name() -> i32
+    var w: Writer = Writer.new()
+    write_ok(w.write_byte(6))
+    write_ok(w.write_utf8("ssh-userauth"))
+    match parse_service_accept(w.bytes())
+        Ok(name) =>
+            assert name.eq("ssh-userauth"), "the accepted service"
+        Err(_) =>
+            assert false, "a service accept parses"
+            return 1
+    0
+
+[[test]]
+fn test_banner_parses_message_and_language() -> i32
+    let payload: Vec<u8> = banner_payload("Authorized use only", "en")
+    match parse_banner(span_from_vec<u8>(@payload))
+        Ok(banner) =>
+            assert banner.message().eq("Authorized use only"), "message"
+            assert banner.language().eq("en"), "language tag"
+        Err(_) =>
+            assert false, "a banner parses"
+            return 1
+    0
+
+[[test]]
+fn test_failure_parses_methods_and_partial() -> i32
+    let payload: Vec<u8> = failure_payload("publickey,password", true)
+    match parse_failure(span_from_vec<u8>(@payload))
+        Ok(failure) =>
+            assert failure.methods().eq("publickey,password"), "the methods"
+            assert failure.partial(), "partial success"
+        Err(_) =>
+            assert false, "a failure parses"
+            return 1
+    0
+
+[[test]]
+fn test_pk_ok_parses_the_echoed_algorithm_and_blob() -> i32
+    let blob: [u8] = span_from_strview("the-blob")
+    let payload: Vec<u8> = pk_ok_payload(ALGORITHM_ED25519, blob)
+    match parse_pk_ok(span_from_vec<u8>(@payload))
+        Ok(ok) =>
+            assert ok.algorithm().eq("ssh-ed25519"), "algorithm"
+            assert buf_eq(ok.key_blob(), blob), "blob"
+        Err(_) =>
+            assert false, "PK_OK parses"
+            return 1
+    0
+
+[[test]]
+fn test_ext_info_reads_server_sig_algs() -> i32
+    let value: [u8] = span_from_strview("ssh-ed25519,rsa-sha2-512")
+    let payload: Vec<u8> = ext_info_payload("server-sig-algs", value)
+    match parse_ext_info(span_from_vec<u8>(@payload))
+        Ok(info) => match info.take_server_sig_algs()
+            Some(algs) =>
+                assert algs.eq("ssh-ed25519,rsa-sha2-512"), "the name-list"
+            None =>
+                assert false, "server-sig-algs is present"
+        Err(_) =>
+            assert false, "EXT_INFO parses"
+            return 1
+    0
+
+[[test]]
+fn test_ext_info_without_server_sig_algs_is_none() -> i32
+    let value: [u8] = span_from_strview("x")
+    let payload: Vec<u8> = ext_info_payload("other-extension", value)
+    match parse_ext_info(span_from_vec<u8>(@payload))
+        Ok(info) =>
+            assert info.take_server_sig_algs().is_none(), "no server-sig-algs"
+        Err(_) =>
+            assert false, "EXT_INFO parses"
+            return 1
+    0
+
+[[test]]
+fn test_ext_info_with_too_many_extensions_is_refused() -> i32
+    var w: Writer = Writer.new()
+    write_ok(w.write_byte(7))
+    write_ok(w.write_u32((MAX_EXTENSIONS + 1) as u32))
+    match parse_ext_info(w.bytes())
+        Ok(_) =>
+            assert false, "an oversized EXT_INFO is refused"
+        Err(error) => match error
+            UserauthError.TooManyExtensions(n) =>
+                assert n == MAX_EXTENSIONS + 1, "the declared count"
+            _ =>
+                assert false, "TooManyExtensions"
+    0
+
+[[test]]
+fn test_parser_rejects_another_message_type() -> i32
+    var w: Writer = Writer.new()
+    write_ok(w.write_byte(51))
+    write_ok(w.write_utf8("publickey"))
+    write_ok(w.write_bool(false))
+    match parse_service_accept(w.bytes())
+        Ok(_) =>
+            assert false, "message 51 is not a service accept"
+        Err(error) => match error
+            UserauthError.WrongType(t) =>
+                assert t == 51, "the type byte"
+            _ =>
+                assert false, "WrongType"
+    0
+
+[[test]]
+fn test_success_with_trailing_bytes_is_malformed() -> i32
+    var w: Writer = Writer.new()
+    write_ok(w.write_byte(52))
+    write_ok(w.write_byte(9))
+    match parse_success(w.bytes())
+        Ok(_) =>
+            assert false, "success carries no fields"
+        Err(error) => match error
+            UserauthError.Malformed => pass
+            _ =>
+                assert false, "Malformed"
+    0
+
+[[test]]
+fn test_truncated_pk_ok_is_a_wire_error() -> i32
+    var w: Writer = Writer.new()
+    write_ok(w.write_byte(60))
+    write_ok(w.write_utf8("ssh-ed25519"))
+    # no key blob
+    match parse_pk_ok(w.bytes())
+        Ok(_) =>
+            assert false, "a PK_OK without a blob is truncated"
+        Err(error) => match error
+            UserauthError.Wire(inner) =>
+                match inner
+                    Truncated => pass
+                    _ =>
+                        assert false, "the wire error is Truncated"
+            _ =>
+                assert false, "Wire(Truncated)"
+    0
+
+# ============================================================================
+# AuthIdentity ordering
+# ============================================================================
+
+[[test]]
+fn test_merge_puts_agent_keys_before_files() -> i32
+    let agent_public: [32]u8 = test_seed(1)
+    var agent_blob: String = ed25519_blob(agent_public)
+    var agent_keys: Vec<AuthIdentity> = vec_new<AuthIdentity>()
+    push_agent_identity(@&agent_keys, bytes_of(agent_blob.as_view()))
+    var file_keys: Vec<AuthIdentity> = vec_new<AuthIdentity>()
+    push_identity(@&file_keys, test_seed(2), "file")
+    let merged: Vec<AuthIdentity> = merge_identities(agent_keys, file_keys, false)
+    assert merged.len() == 2, "both identities are kept"
+    assert merged[0].is_agent(), "the agent key comes first"
+    assert not merged[1].is_agent(), "the key file follows"
+    0
+
+[[test]]
+fn test_identities_only_drops_agent_keys_not_in_the_files() -> i32
+    let shared_seed: [32]u8 = test_seed(5)
+    let shared_key: Ed25519Key = Ed25519Key.from_seed(shared_seed, "shared")
+    let shared_blob: Vec<u8> = key_blob(@shared_key)
+    let other_seed: [32]u8 = test_seed(9)
+    let other_key: Ed25519Key = Ed25519Key.from_seed(other_seed, "other")
+    let other_blob: Vec<u8> = key_blob(@other_key)
+
+    var agent_keys: Vec<AuthIdentity> = vec_new<AuthIdentity>()
+    push_agent_identity(@&agent_keys, span_from_vec<u8>(@shared_blob))
+    push_agent_identity(@&agent_keys, span_from_vec<u8>(@other_blob))
+    var file_keys: Vec<AuthIdentity> = vec_new<AuthIdentity>()
+    push_identity(@&file_keys, shared_seed, "shared")
+
+    let merged: Vec<AuthIdentity> = merge_identities(agent_keys, file_keys, true)
+    assert merged.len() == 2, "the matching agent key and the file key"
+    assert merged[0].is_agent(), "the agent copy of the shared key is kept"
+    let kept_blob: [u8] = merged[0].blob()
+    assert buf_eq(kept_blob, span_from_vec<u8>(@shared_blob)), "and it is the shared key"
+    assert not merged[1].is_agent(), "the file key follows"
+    0
+
+# ============================================================================
+# Agent identity listing
+# ============================================================================
+
+struct StubStream
+    reply: String
+    at: i64
+
+impl AgentStream for StubStream
+    fn write_all(self: @&StubStream, bytes: [u8]) -> Result<(), Errno>
+        Ok(())
+
+    fn read_exact(self: @&StubStream, bytes: [u8]) -> Result<(), Errno>
+        let reply: StrView = self.reply.as_view()
+        if bytes.len > reply.len - self.at
+            return Err(Errno.Io)
+        for i in 0..bytes.len
+            bytes[i] = reply.get(self.at + i)
+        self.at += bytes.len
+        Ok(())
+
+fn identities_reply(blobs: [String], comments: [StrView]) -> String
+    var body: String = string_new()
+    body.push(12)  # SSH_AGENT_IDENTITIES_ANSWER
+    push_u32(@&body, blobs.len as u32)
+    for i in 0..blobs.len
+        push_bytes(@&body, bytes_of(blobs[i].as_view()))
+        push_text(@&body, comments[i])
+    frame(@body)
+
+[[test]]
+fn test_agent_identities_keep_only_ed25519() -> i32
+    let ed_public: [32]u8 = test_seed(1)
+    let ed_blob: String = ed25519_blob(ed_public)
+    var rsa_blob: String = string_new()
+    push_text(@&rsa_blob, "ssh-rsa")
+    var rsa_public: [32]u8 = [0; 32]
+    push_bytes(@&rsa_blob, span_of_bytes<[32]u8>(@&rsa_public))
+    var blobs: [2]String = [ed_blob, rsa_blob]
+    var comments: [2]StrView = ["ed", "rsa"]
+    var stub: StubStream = StubStream { reply: identities_reply(@blobs, @comments), at: 0 }
+    var agent: StreamAgent<StubStream> = StreamAgent.new(stub)
+    match agent_identities(@&agent)
+        Ok(found) =>
+            assert found.len() == 1, "only the ed25519 identity is kept"
+            assert found[0].is_agent(), "it is an agent identity"
+            assert found[0].algorithm().eq("ssh-ed25519"), "its algorithm"
+        Err(_) =>
+            assert false, "the agent answer parses"
+            return 1
+    0
+
+# ============================================================================
+# The state machine
+# ============================================================================
+
+fn new_client(seed: [32]u8) -> AuthClient<NoAgent>
+    var identities: Vec<AuthIdentity> = vec_new<AuthIdentity>()
+    push_identity(@&identities, seed, "alice@test")
+    let client: AuthClient<NoAgent> = auth_new(NoAgent {}, "alice", SERVICE_CONNECTION,
+                                               identities)
+    client
+
+# A client with no usable identity and no agent.
+fn empty_client() -> AuthClient<NoAgent>
+    auth_new(NoAgent {}, "alice", SERVICE_CONNECTION, vec_new<AuthIdentity>())
+
+# The first identity's public blob.
+fn first_blob(seed: [32]u8) -> Vec<u8>
+    let key: Ed25519Key = Ed25519Key.from_seed(seed, "alice@test")
+    key_blob(@key)
+
+[[test]]
+fn test_state_machine_logs_in_with_one_publickey() -> i32
+    let seed: [32]u8 = test_seed(3)
+    var client: AuthClient<NoAgent> = new_client(seed)
+    client.set_session_id(test_session())
+    match client.start()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "start queues the service request"
+            return 1
+    let service: Vec<u8> = take_queued(@&client)
+    assert service.len > 1 and service[0] == 5, "the service request is first"
+
+    accept_service(@&client)
+    let probe: Vec<u8> = take_queued(@&client)
+    assert probe[0] == 50, "the none probe follows"
+
+    let failure: Vec<u8> = failure_payload("publickey", false)
+    match client.receive(51, span_from_vec<u8>(@failure))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the none failure starts identities"
+            return 1
+    let query: Vec<u8> = take_queued(@&client)
+    assert query[0] == 50, "the query is a request"
+
+    let blob: Vec<u8> = first_blob(seed)
+    let ok: Vec<u8> = pk_ok_payload(ALGORITHM_ED25519, span_from_vec<u8>(@blob))
+    match client.receive(60, span_from_vec<u8>(@ok))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "PK_OK triggers the signature"
+            return 1
+    let signed: Vec<u8> = take_queued(@&client)
+    match signed_request_signature(span_from_vec<u8>(@signed))
+        Some(_) => pass
+        None =>
+            assert false, "the signed request verifies over the RFC 4252 data"
+            return 1
+
+    let success: Vec<u8> = success_payload()
+    match client.receive(52, span_from_vec<u8>(@success))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "success completes the login"
+            return 1
+    assert client.is_done(), "the machine is done"
+    assert client.succeeded(), "and authenticated"
+    match client.next_event()
+        Some(event) => match event
+            AuthEvent.Succeeded => pass
+            _ =>
+                assert false, "the event is Succeeded"
+        None =>
+            assert false, "an event was queued"
+    0
+
+[[test]]
+fn test_none_can_authenticate_directly() -> i32
+    var client: AuthClient<NoAgent> = new_client(test_seed(4))
+    client.set_session_id(test_session())
+    start_client(@&client)
+    let service: Vec<u8> = take_queued(@&client)
+    accept_service(@&client)
+    take_queued(@&client)
+    let success: Vec<u8> = success_payload()
+    match client.receive(52, span_from_vec<u8>(@success))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "success after the none probe"
+            return 1
+    assert client.succeeded(), "authenticated without an identity"
+    0
+
+[[test]]
+fn test_a_rejected_query_tries_the_next_identity() -> i32
+    let first: [32]u8 = test_seed(6)
+    let second: [32]u8 = test_seed(7)
+    var identities: Vec<AuthIdentity> = vec_new<AuthIdentity>()
+    push_identity(@&identities, first, "first")
+    push_identity(@&identities, second, "second")
+    var client: AuthClient<NoAgent> = auth_new(NoAgent {}, "alice", SERVICE_CONNECTION,
+                                               identities)
+    client.set_session_id(test_session())
+    start_client(@&client)
+    let service: Vec<u8> = take_queued(@&client)
+    accept_service(@&client)
+    take_queued(@&client)
+    let failure: Vec<u8> = failure_payload("publickey", false)
+    receive_ok(@&client, 51, span_from_vec<u8>(@failure))
+    take_queued(@&client)
+    # The server rejects the first query; the second identity is offered.
+    let rejected: Vec<u8> = failure_payload("publickey", false)
+    match client.receive(51, span_from_vec<u8>(@rejected))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a rejected query moves on"
+            return 1
+    assert not client.is_done(), "one identity remains"
+    let query: Vec<u8> = take_queued(@&client)
+    assert query[0] == 50, "another query is sent"
+    0
+
+[[test]]
+fn test_exhausted_identities_report_the_offered_methods() -> i32
+    var client: AuthClient<NoAgent> = empty_client()
+    client.set_session_id(test_session())
+    start_client(@&client)
+    let service: Vec<u8> = take_queued(@&client)
+    accept_service(@&client)
+    take_queued(@&client)
+    let failure: Vec<u8> = failure_payload("publickey,password", true)
+    match client.receive(51, span_from_vec<u8>(@failure))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the none failure is handled"
+            return 1
+    assert client.is_done(), "with no identities the exchange ends"
+    assert not client.succeeded(), "and failed"
+    match client.next_event()
+        Some(event) => match event
+            AuthEvent.Failed(methods, partial) =>
+                assert methods.eq("publickey,password"), "the methods"
+                assert partial, "partial success is reported"
+            _ =>
+                assert false, "the event is Failed"
+        None =>
+            assert false, "an event was queued"
+    0
+
+[[test]]
+fn test_a_wrong_pk_ok_blob_is_refused() -> i32
+    let seed: [32]u8 = test_seed(8)
+    var client: AuthClient<NoAgent> = new_client(seed)
+    client.set_session_id(test_session())
+    start_client(@&client)
+    let service: Vec<u8> = take_queued(@&client)
+    accept_service(@&client)
+    take_queued(@&client)
+    let failure: Vec<u8> = failure_payload("publickey", false)
+    receive_ok(@&client, 51, span_from_vec<u8>(@failure))
+    take_queued(@&client)
+    # PK_OK echoes a different key than the one queried.
+    let wrong: Vec<u8> = pk_ok_payload(ALGORITHM_ED25519, span_from_strview("not-the-key"))
+    match client.receive(60, span_from_vec<u8>(@wrong))
+        Ok(_) =>
+            assert false, "a mismatched PK_OK is refused"
+        Err(error) => match error
+            UserauthError.Malformed => pass
+            _ =>
+                assert false, "Malformed"
+    0
+
+[[test]]
+fn test_banner_and_ext_info_become_events() -> i32
+    var client: AuthClient<NoAgent> = new_client(test_seed(10))
+    client.set_session_id(test_session())
+    start_client(@&client)
+    let banner: Vec<u8> = banner_payload("hello", "en")
+    receive_ok(@&client, 53, span_from_vec<u8>(@banner))
+    let value: [u8] = span_from_strview("ssh-ed25519")
+    let ext: Vec<u8> = ext_info_payload("server-sig-algs", value)
+    receive_ok(@&client, 7, span_from_vec<u8>(@ext))
+    match client.next_event()
+        Some(event) => match event
+            AuthEvent.Banner(text) =>
+                assert text.eq("hello"), "the banner text"
+            _ =>
+                assert false, "the first event is the banner"
+        None =>
+            assert false, "a banner event was queued"
+    match client.next_event()
+        Some(event) => match event
+            AuthEvent.ServerSigAlgs(algs) =>
+                assert algs.eq("ssh-ed25519"), "server-sig-algs"
+            _ =>
+                assert false, "the second event is server-sig-algs"
+        None =>
+            assert false, "an EXT_INFO event was queued"
+    match client.server_sig_algs()
+        Some(algs) =>
+            assert algs.eq("ssh-ed25519"), "the stored name-list"
+        None =>
+            assert false, "server-sig-algs is recorded"
+    0

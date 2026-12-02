@@ -1,0 +1,57 @@
+# projects/ssh/src/agent_socket.ritz - the ssh-agent Unix-socket adapter
+#
+# The agent protocol in lib/agent.ritz is sans-IO and speaks over the
+# `AgentStream` trait. This is the Linux side of that pair: `unix_agent_connect`
+# connects to the local agent at `$SSH_AUTH_SOCK`, and the returned type reads
+# and writes the descriptor. It lives in src/ because a Unix socket is the
+# platform; the protocol knows nothing about it.
+
+import ritzlib.errno { Errno, errno_from_raw }
+import ritzlib.fd { Fd, fd_adopt }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import ritzlib.sys { SYS_CONNECT, SYS_SOCKET, syscall3 }
+
+import ssh.agent { AgentStream }
+
+const AF_UNIX: i32 = 1
+const SOCK_STREAM: i32 = 1
+# sun_path is 108 bytes, NUL included; a path that fills it has no terminator.
+const UNIX_PATH_MAX: i64 = 107
+const SOCKADDR_UN_BYTES: i64 = 110
+# sockaddr_un starts with a 16-bit address family.
+const FAMILY_OFFSET: i64 = 2
+
+# A connected ssh-agent socket. Closing it on drop releases the descriptor.
+pub struct UnixAgentSocket
+    fd: Fd
+
+impl Drop for UnixAgentSocket
+    fn drop(self: @&UnixAgentSocket)
+        self.fd.close()
+
+impl AgentStream for UnixAgentSocket
+    fn read_exact(self: @&UnixAgentSocket, bytes: [u8]) -> Result<(), Errno>
+        self.fd.read_exact(bytes)
+
+    fn write_all(self: @&UnixAgentSocket, bytes: [u8]) -> Result<(), Errno>
+        self.fd.write_all(bytes)
+
+# Connect to the agent listening at `path`, the value of SSH_AUTH_SOCK.
+# standard-exempt: raw-ptr-param: the socket(2)/connect(2) syscall ABI
+pub fn unix_agent_connect(path: StrView) -> Result<UnixAgentSocket, Errno>
+    if path.len > UNIX_PATH_MAX
+        return Err(Errno.NameTooLong)
+    let raw: i32 = syscall3(SYS_SOCKET, AF_UNIX as i64, SOCK_STREAM as i64, 0) as i32
+    if raw < 0
+        return Err(errno_from_raw(raw))
+    var socket: UnixAgentSocket = UnixAgentSocket { fd: fd_adopt(raw) }
+    var addr: [SOCKADDR_UN_BYTES]u8 = [0; SOCKADDR_UN_BYTES]
+    addr[0] = AF_UNIX as u8
+    for i in 0..path.len
+        addr[FAMILY_OFFSET + i] = path.get(i)
+    let addrlen: i64 = FAMILY_OFFSET + path.len + 1
+    let connected: i32 = syscall3(SYS_CONNECT, raw as i64, @addr[0] as i64, addrlen) as i32
+    if connected < 0
+        return Err(errno_from_raw(connected))
+    Ok(socket)
