@@ -16,7 +16,6 @@ import mm.pmm { PAGE_SIZE }
 import mm.vmm { phys_to_virt, vmm_virt_to_phys }
 import arch.x86_64.exceptions { InterruptFrame }
 import boot_abi.portio { outb, inb, cpu_pause }
-import loader.elf { USER_IMAGE_BASE }
 import ritzlib.result { Result }
 import rdb_abi.regs { Regs }
 import rdb_abi.stub { Link, Target, MemoryFault, Trap, Resume, Stub, stub_trap, stub_insert, stub_exited }
@@ -56,6 +55,7 @@ pub enum RdbError
 
 var rdb_stub: Stub
 var rdb_traced_pid: u64 = 0         # 0: no program traced
+var rdb_traced_bias: u64 = 0        # its image's load offset (qOffsets)
 var rdb_line_ready: bool = false
 
 # A 16550 at `base`, polled.
@@ -89,6 +89,7 @@ impl Link for Uart
 # the current page table's user half.
 struct TrapTarget
     frame: *InterruptFrame
+    bias: u64                   # the image's load offset
 
 impl Target for TrapTarget
     fn regs(self: @TrapTarget) -> Regs
@@ -132,12 +133,13 @@ impl Target for TrapTarget
         user_copy(addr, bytes, Copy.Write)
 
     fn load_offset(self: @TrapTarget) -> u64
-        USER_IMAGE_BASE
+        self.bias
 
 # The program at spawn, before its first instruction: no frame yet, only
 # its memory (the caller has switched to its page table).
 struct NewProgram
     entry: u64
+    bias: u64                   # the image's load offset
 
 impl Target for NewProgram
     fn regs(self: @NewProgram) -> Regs
@@ -153,7 +155,7 @@ impl Target for NewProgram
         user_copy(addr, bytes, Copy.Write)
 
     fn load_offset(self: @NewProgram) -> u64
-        USER_IMAGE_BASE
+        self.bias
 
 enum Copy
     Read                # program memory into the buffer
@@ -192,9 +194,10 @@ pub fn rdb_tracing() -> bool
     rdb_traced_pid != 0
 
 # Trace `pid`, a new program not yet run whose page table is the current
-# one: it stops at `entry` the first time it runs. Err(Busy) while another
+# one, loaded `bias` above its ELF's link-time addresses: it stops at
+# `entry` the first time it runs. Err(Busy) while another
 # program is traced.
-pub fn rdb_attach(pid: u64, entry: u64) -> Result<(), RdbError>
+pub fn rdb_attach(pid: u64, entry: u64, bias: u64) -> Result<(), RdbError>
     if rdb_traced_pid != 0
         return Err(RdbError.Busy)
     if not rdb_line_ready
@@ -202,11 +205,12 @@ pub fn rdb_attach(pid: u64, entry: u64) -> Result<(), RdbError>
         line.init()
         rdb_line_ready = true
     rdb_stub = Stub.new()
-    var program = NewProgram { entry: entry }
+    var program = NewProgram { entry: entry, bias: bias }
     match rdb_stub.add_breakpoint(entry, true)
         Ok(_) => stub_insert(@&rdb_stub, @&program)
         Err(_) => pass                  # a new stub has room for one
     rdb_traced_pid = pid
+    rdb_traced_bias = bias
     Ok(())
 
 # The traced program `pid` was never started (its spawn failed after
@@ -238,7 +242,7 @@ pub fn rdb_trap(frame: *InterruptFrame, pid: u64) -> bool
         VECTOR_DEBUG => Trap.Step
         _ => return false
     var line = Uart { base: COM2_BASE }
-    var target = TrapTarget { frame: frame }
+    var target = TrapTarget { frame: frame, bias: rdb_traced_bias }
     match stub_trap(@&rdb_stub, @&line, @&target, trap)
         Resume.Continue =>
             frame.rflags = frame.rflags & ~RFLAGS_TF
