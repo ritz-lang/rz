@@ -25,7 +25,7 @@
 # or panic and no process killed for a fault.
 #
 # The image carries what a Harland link needs at fixed paths: the runtime
-# shim object (/bin/ritz_start.o), the linker script (/bin/linker_pie.ld),
+# shim object (/lib/ritz_start.o), the linker script (/lib/linker_pie.ld),
 # the kernel .s and its Linux-built object, and ritzlib's sources
 # (/share/ritzlib, a program that imports ritzlib compiles against it).
 #
@@ -120,10 +120,10 @@ echo "packaged: /bin/ritz1_bootstrap ($(stat -c %s "$INITRAMFS_BIN/ritz1_bootstr
 echo "Linux-built isr_stubs.o: $(stat -c %s "$WORK/isr_stubs.linux.o") bytes"
 
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --init toolchain_check \
-    --file "$SHIM:/bin/ritz_start.o" \
-    --file "$LINK_SCRIPT:/bin/linker_pie.ld" \
-    --file "$KERNEL_S:/bin/isr_stubs.s" \
-    --file "$WORK/isr_stubs.linux.o:/bin/isr_stubs.linux.o" \
+    --file "$SHIM:/lib/ritz_start.o" \
+    --file "$LINK_SCRIPT:/lib/linker_pie.ld" \
+    --file "$KERNEL_S:/lib/isr_stubs.s" \
+    --file "$WORK/isr_stubs.linux.o:/lib/isr_stubs.linux.o" \
     --dir "$RITZLIB:/share/ritzlib" \
     --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 

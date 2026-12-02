@@ -198,15 +198,15 @@ the Linux one `X.linux` (coreutils, rzsh, ls); others do the reverse with
 | | default (`initramfs.tar`) | shell | prism |
 |---|---|---|---|
 | `/bin/init` | `init` (Tier-1 suite) | `init_interactive` | `init_prism` |
-| `/bin` | 45 programs | same, plus 4 link inputs | same |
+| `/bin` | 45 programs | same | same |
 | `/test` | 46 fixtures | same | same |
 | `/etc`, `/usr/share/zoneinfo`, `/tmp` | yes (`mkinitramfs.py:128-162`) | yes | yes |
 | dev-box extras (`Makefile:47-57`) | no | yes | no |
 | tar size | - | 51,179,520 B, 714 files | 38,983,680 B, 99 files |
 | disk | - | 67,108,864 B | 67,108,864 B |
 
-The dev-box extras are `/bin/ritz_start.o`, `/bin/linker_pie.ld`,
-`/bin/isr_stubs.s`, `/bin/isr_stubs.linux.o`, `/share/ritzlib` (4.26 MB),
+The dev-box extras are `/lib/ritz_start.o`, `/lib/linker_pie.ld`,
+`/lib/isr_stubs.s`, `/lib/isr_stubs.linux.o`, `/share/ritzlib` (4.26 MB),
 `/src/rz` (7.68 MB: the self-host subset,
 `projects/harland/tools/selfhost_src.py:43-60`), `/home`, `/src/hello.ritz`,
 `/src/devbox-pkg` and `/test/rz-workspace`. Everything else in the two tars
@@ -804,8 +804,8 @@ Recommended default: the second row.
 | `selfhost_src.py stage` into `build/devbox-src` (`Makefile:341`) | the `src` layer; the subset remains as a named profile for `build_selfhost_image.sh`, and `selfhost_src.py check` is unchanged |
 | `/share/ritzlib`, 4.26 MB, byte-identical to the copy under `/src` | a view of `/src/rz/projects/ritz/ritzlib`: tar hard-link entries to the same bytes, or the guest toolchain's default path moved there |
 | `/src/hello.ritz`, `/src/devbox-pkg`, `/test/rz-workspace` | their paths inside `/src/rz` |
-| `/bin/linker_pie.ld`, `/bin/isr_stubs.s` | read from `/src/rz`; `/bin` holds programs only |
-| `/bin/ritz_start.o`, `/bin/isr_stubs.linux.o` | build products, still shipped by the `devbox` layer, under `/lib/ritz/` |
+| `/lib/linker_pie.ld`, `/lib/isr_stubs.s` | read from `/src/rz`; `/lib` holds build products only |
+| `/lib/ritz_start.o`, `/lib/isr_stubs.linux.o` | build products, still shipped by the `devbox` layer, under `/lib/ritz/` |
 
 The image carries 11.94 MB of source this way today (`/src` 7.68 MB and
 `/share` 4.26 MB). The net growth is about 41 MB uncompressed for the

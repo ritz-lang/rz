@@ -4,7 +4,7 @@
 `make -C projects/indium shell` boots the init_interactive image and, unlike
 the plain shell of #4252, carries what a person at the rzsh prompt needs to
 build on the guest: the Harland toolchain ELFs from initramfs.pkgs,
-their link inputs (`/bin/ritz_start.o`, `/bin/linker_pie.ld`,
+their link inputs under `/lib` (`/lib/ritz_start.o`, `/lib/linker_pie.ld`,
 `/share/ritzlib`), the compiler sources at `/src/rz` (#5233), a scratch
 `/home`, and `/src/hello.ritz`. `/tmp` is the kernel's.
 
@@ -16,13 +16,16 @@ This test pins:
   * tools/devbox_smoke.sh is the boot test and names the session it drives;
   * the fixture it compiles is a self-contained Hello, world!
   * `/src/devbox-pkg` is a real package (ritz.toml + a ritzlib dependency)
-    the guest builds against `/share/ritzlib`, so a missing or stale copy
-    fails the build (AGAST #5258);
+    the guest's `rz run` builds against `/share/ritzlib`, so a missing or
+    stale copy fails the build (AGAST #5258);
   * (integration) the real boot: the smoke script boots the image, the guest
     compiles and runs `/src/hello.ritz` with its own ritz1 -> rllvm -> rld,
     then builds and runs `/src/devbox-pkg`, and the serial transcript shows
-    `ls /bin`, `rz --version`, `rz list`, `/home` and `/tmp` writes,
-    `Hello, world!` and `package ok: 2 names, first ritz`.
+    `ls /bin`, `ls /lib`, `rz --version`, `rz list`, `/home` and `/tmp`
+    writes, `Hello, world!` and `package ok: 2 names, first ritz`; then
+    `rz new hello`, `rz build` and `rz run` take a fresh package from
+    scaffold to `Hello, world!`, and `rz new greet --lib` builds a library
+    (AGAST #5488).
 
 Run the fast pins:
     python3 -m pytest projects/indium/test/test_devbox_boot.py -q -m "not integration"
@@ -63,8 +66,10 @@ def test_shell_image_packs_the_dev_box_inputs():
     hello fixture; the toolchain ELFs come from initramfs.pkgs."""
     out = _make_n("RITZ1_BIN=/nonexistent/ritz1")
     for want in (
-        "ritz_start.harland.x86_64.o:/bin/ritz_start.o",
-        "linker_pie.ld:/bin/linker_pie.ld",
+        "ritz_start.harland.x86_64.o:/lib/ritz_start.o",
+        "linker_pie.ld:/lib/linker_pie.ld",
+        "isr_stubs.s:/lib/isr_stubs.s",
+        "isr_stubs.linux.o:/lib/isr_stubs.linux.o",
         "ritzlib:/share/ritzlib",
         "devbox-src/rz:/src/rz",
         "devbox-home:/home",
@@ -73,6 +78,11 @@ def test_shell_image_packs_the_dev_box_inputs():
         "harland-workspace:/test/rz-workspace",
     ):
         assert want in out, f"shell initramfs is missing {want}:\n{out}"
+    # /bin holds programs only: the link inputs and razm's reference object
+    # are /lib's, where a person at the prompt does not mistake one for a
+    # tool or link the kernel's isr_stubs into a program (AGAST #5488).
+    for name in ("ritz_start.o", "linker_pie.ld", "isr_stubs.s", "isr_stubs.linux.o"):
+        assert f":/bin/{name}" not in out, f"{name} is staged in /bin:\n{out}"
     # /src/rz is the #5233 tree, staged by its one owner.
     assert "selfhost_src.py stage" in out, out
     # /home is a real directory in the image, so it is writable on the guest.
@@ -95,9 +105,12 @@ def test_smoke_is_the_boot_test_and_drives_the_dev_box_session():
         "/tmp/hello",
         "mkdir /home/devbox",
         "ls /share/ritzlib",
-        "/src/devbox-pkg/src/main.ritz",
-        "-I /share",
-        "/tmp/pkg",
+        "rz run /src/devbox-pkg",
+        "ls /lib",
+        "rz new hello",
+        "rz build",
+        "rz run -- ritz",
+        "rz new greet --lib",
     ):
         assert command in code, f"{SMOKE.name} does not drive `{command}`"
 

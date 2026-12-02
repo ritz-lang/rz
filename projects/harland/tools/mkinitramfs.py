@@ -58,11 +58,27 @@ def _add_parent_dirs(tar: tarfile.TarFile, added: set[str], dest: str) -> None:
         added.add(name)
 
 
+# A Ritz package's build output, which a host that built the package in
+# place has inside the tree --dir packs. It is not source, and ritzlib's
+# alone (libritzlib.a) does not fit the 64 MiB dev-box disk.
+BUILD_DIR_NAME = "build"
+
+
+def _without_build_output(root: str):
+    """A tarfile filter for the tree packed at `root`: it drops a build/
+    directory below `root`, and everything under it."""
+    def keep(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
+        below = info.name[len(root):].split("/")
+        return None if BUILD_DIR_NAME in below else info
+    return keep
+
+
 def _add_extra(tar: tarfile.TarFile, specs: list[str], added: set[str],
                directory: bool) -> None:
     """`--file SRC:DEST` / `--dir SRC:DEST`: one host file or a whole host
     directory tree at DEST in the image (the toolchain's runtime shim,
-    linker script and ritzlib sources, AGAST #5094)."""
+    linker script and ritzlib sources, AGAST #5094). A tree is packed
+    without its build/ output."""
     for spec in specs:
         src, dest = _split_spec(spec)
         if directory and not src.is_dir():
@@ -71,7 +87,8 @@ def _add_extra(tar: tarfile.TarFile, specs: list[str], added: set[str],
             raise SystemExit(f"mkinitramfs: --file {spec}: {src} is not a file")
         _add_parent_dirs(tar, added, dest)
         arcname = "./" + dest.strip("/")
-        tar.add(src, arcname=arcname, recursive=directory)
+        tar.add(src, arcname=arcname, recursive=directory,
+                filter=_without_build_output(arcname) if directory else None)
         added.add(arcname)
 
 

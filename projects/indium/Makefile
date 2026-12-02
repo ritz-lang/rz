@@ -22,9 +22,11 @@ PRISM_TAR = $(BUILD_DIR)/prism-initramfs.tar
 
 # The dev-box shell image (AGAST #5384): `make shell` carries what a person
 # at the rzsh prompt needs to build and run a program on the guest. The
-# toolchain ELFs come from initramfs.pkgs; these extras are what a Harland
-# link reads at fixed paths, plus the compiler sources (#5233) and a scratch
-# /home. /tmp is the kernel's (fs/route.ritz) and already in every image.
+# toolchain ELFs come from initramfs.pkgs and are the only things in /bin;
+# these extras are what a Harland link reads at fixed paths under /lib (the
+# runtime's start object and linker script, which the guest's `rz build`
+# links with), plus the compiler sources (#5233) and a scratch /home. /tmp
+# is the kernel's (fs/route.ritz) and already in every image.
 REPO_ROOT = $(abspath $(HARLAND_DIR)/../..)
 DEVBOX_SRC = $(BUILD_DIR)/devbox-src
 DEVBOX_HOME = $(BUILD_DIR)/devbox-home
@@ -38,17 +40,18 @@ DEVBOX_HELLO = $(REPO_ROOT)/projects/indium/test/fixtures/hello.ritz
 DEVBOX_PKG = $(REPO_ROOT)/projects/indium/test/fixtures/devbox-pkg
 # toolchain_check compares the guest razm's object with the host razm's
 # (#4788), so the dev-box image must carry both the kernel .s and that
-# reference object; the toolchain boot test stages them itself.
+# reference object, in /lib with the other inputs a tool reads; the
+# toolchain boot test stages them itself. Neither is a program's link input.
 HOST_RAZM = $(REPO_ROOT)/projects/razm/build/debug/razm
 KERNEL_S = $(REPO_ROOT)/projects/razm/tests/corpus/kernel/isr_stubs.s
 DEVBOX_ISR_O = $(BUILD_DIR)/isr_stubs.linux.o
 # mkinitramfs.py's dev-box extras. One list, so `make shell` and
 # tools/devbox_smoke.sh's build of it cannot drift.
 DEVBOX_INITRAMFS = \
-	--file $(RUNTIME_SHIM):/bin/ritz_start.o \
-	--file $(LINKER_PIE):/bin/linker_pie.ld \
-	--file $(KERNEL_S):/bin/isr_stubs.s \
-	--file $(DEVBOX_ISR_O):/bin/isr_stubs.linux.o \
+	--file $(RUNTIME_SHIM):/lib/ritz_start.o \
+	--file $(LINKER_PIE):/lib/linker_pie.ld \
+	--file $(KERNEL_S):/lib/isr_stubs.s \
+	--file $(DEVBOX_ISR_O):/lib/isr_stubs.linux.o \
 	--dir $(RITZLIB_SRC):/share/ritzlib \
 	--dir $(DEVBOX_SRC)/rz:/src/rz \
 	--dir $(DEVBOX_HOME):/home \
@@ -391,8 +394,9 @@ shell: shell-image
 	$(SHELL_QEMU) $(SERIAL_MON) $(QEMU_DISPLAY) -no-reboot
 
 # Boot the same image under a scripted session and check, from its serial
-# log, that /bin holds the tools, `rz` runs, and the guest compiles and runs
-# /src/hello.ritz with its own ritz1 -> rllvm -> rld (AGAST #5384).
+# log, that /bin holds the tools, `rz` runs, the guest compiles and runs
+# /src/hello.ritz with its own ritz1 -> rllvm -> rld (AGAST #5384), and
+# `rz new`, `rz build` and `rz run` scaffold, build and run a package.
 devbox-smoke: shell-image
 	SKIP_BUILD=1 SHELL_DISK=$(abspath $(SHELL_DISK)) \
 		SHELL_STORAGE=$(abspath $(SHELL_STORAGE)) \
@@ -514,7 +518,7 @@ help:
 	@echo "  run-iso     - Boot in QEMU (BIOS/GRUB; no IOMMU, so no ring-3 networking)"
 	@echo "  run-uefi    - Boot in QEMU (UEFI, translating IOMMU); headless: QEMU_DISPLAY=\"-display none\""
 	@echo "  shell       - Boot to an rzsh prompt on this terminal (UEFI + IOMMU; Ctrl-A x quits); try ping 10.0.2.2"
-	@echo "  devbox-smoke - Boot the same image headless and check /bin, rz and a guest hello build"
+	@echo "  devbox-smoke - Boot the same image headless and check /bin, rz, a guest hello build and rz new/build/run"
 	@echo "  prism       - Boot straight into Indium on a display: splash, compositor login, then a terminal; 1600x900 GOP (GOP_WIDTH/GOP_HEIGHT); no serial console (close the window to quit); PRISM_LOG=1 keeps build/prism-serial.log"
 	@echo "  debug       - Boot with GDB server on :1234 (BIOS; no ring-3 networking)"
 	@echo "  debug-uefi  - Boot with GDB server on :1234 (UEFI, translating IOMMU)"
