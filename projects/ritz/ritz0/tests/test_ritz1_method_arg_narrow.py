@@ -252,7 +252,7 @@ def test_void_method_called_as_void(ritz1_bin, tmp_path):
     _run("ritz1_bootstrap", tmp_path, "void_ir", VOID_I64_ONLY)
     ll = (tmp_path / "void_ir_ritz1_bootstrap.ll").read_text()
     for m in ("Box_nv", "Box_nn"):
-        calls = re.findall(rf"^\s*(.*\bcall\b.*@{m}\()", ll, re.M)
+        calls = re.findall(rf"^\s*(.*\bcall\b.*@{m}__[0-9a-f]{{16}}\()", ll, re.M)
         assert calls, f"no call to @{m} in ritz1 IR"
         for c in calls:
             assert re.match(r"call void @", c), f"@{m} called as non-void: {c}"

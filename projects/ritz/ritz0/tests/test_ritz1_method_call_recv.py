@@ -167,6 +167,6 @@ def test_ritz1_sret_receiver_is_the_sret_slot(ritz1_bin, tmp_path):
     )
     ir = ll.read_text()
     slot = re.search(rf"call void {test_ir.symbol('mk')}\(ptr sret\(%Big\) (%[\w.]+)", ir)
-    recv = re.search(r"call i64 @Big_ends\(ptr (%[\w.]+)\)", ir)
+    recv = re.search(r"call i64 @Big_ends__[0-9a-f]{16}\(ptr (%[\w.]+)\)", ir)
     assert slot and recv, ir
     assert recv.group(1) == slot.group(1), ir

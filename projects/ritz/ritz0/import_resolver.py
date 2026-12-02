@@ -1150,7 +1150,8 @@ class ImportResolver:
                 span=dummy_span,
                 name=struct_meta.name,
                 fields=fields,
-                type_params=struct_meta.type_params if struct_meta.is_generic else None
+                type_params=struct_meta.type_params if struct_meta.is_generic else None,
+                decl_key=struct_meta.decl_key
             )
             struct_def.source_file = source_file
             if struct_meta.name not in self.structs:
@@ -1170,7 +1171,8 @@ class ImportResolver:
                 span=dummy_span,
                 name=enum_meta.name,
                 variants=variants,
-                type_params=enum_meta.type_params or []
+                type_params=enum_meta.type_params or [],
+                decl_key=enum_meta.decl_key
             )
             enum_def.source_file = source_file
             if enum_meta.name not in self.enums:
@@ -1202,7 +1204,8 @@ class ImportResolver:
             type_alias = rast.TypeAlias(
                 span=dummy_span,
                 name=alias_meta.name,
-                target=parse_type_string(alias_meta.target)
+                target=parse_type_string(alias_meta.target),
+                decl_key=alias_meta.decl_key
             )
             type_alias.source_file = source_file
             if alias_meta.name not in self.type_aliases:

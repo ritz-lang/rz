@@ -519,7 +519,9 @@ def test_an_imported_method_is_declared_as_it_is_defined(compiler, tmp_path):
     assert link.returncode == 0, link.stderr
     assert subprocess.run([str(tmp_path / "m")]).returncode == 21
     # A `ptr` here links and runs too: the call's own attributes decide. It's still wrong.
-    assert re.search(r"declare i32 @L_w\(ptr byval\(%L\)", (tmp_path / "main.ll").read_text())
+    # The method's symbol carries its defining file's hash.
+    assert re.search(r"declare i32 @L_w__[0-9a-f]{16}\(ptr byval\(%L\)",
+                     (tmp_path / "main.ll").read_text())
 
 
 # `let p = C_mk(c, 4)` takes the method's struct type, as `let p = c.mk(4)` does (R10).

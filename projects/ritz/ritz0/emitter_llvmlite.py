@@ -792,6 +792,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self.struct_fields: Dict[str, List[Tuple[str, rast.Type]]] = {}  # name -> [(field_name, type)]
         # name -> defining file, for the types the compiler builds itself (AGAST #5484).
         self.struct_source: Dict[str, str] = {}
+        # name -> its declaration's token hash (ritz_ast decl_key).
+        self.type_decl_keys: Dict[str, int] = {}
         self._fmt_writer_type_name: Optional[str] = None
         self.ritz_types: Dict[str, rast.Type] = {}  # name -> Ritz AST type (for signedness)
 
@@ -3251,6 +3253,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # Store field info for later lookup (legacy - kept for compatibility)
         self.struct_fields[struct_def.name] = struct_def.fields
         self.struct_source[struct_def.name] = getattr(struct_def, 'source_file', None) or ''
+        self.type_decl_keys[struct_def.name] = struct_def.decl_key
 
         # [[packed]] attribute removes alignment padding between fields
         is_packed = struct_def.has_attr('packed')
@@ -3294,6 +3297,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         enum_type = self.module.context.get_identified_type(unique_name)
         # Store placeholder - will be defined in _define_enum
         self.enum_types[enum_def.name] = (enum_type, enum_def.variants)
+        self.type_decl_keys[enum_def.name] = enum_def.decl_key
         repr_ty = enum_def.repr
         if isinstance(repr_ty, rast.NamedType) and not repr_ty.args:
             self.enum_reprs[enum_def.name] = repr_ty.name
@@ -3863,6 +3867,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
     def _process_type_alias(self, type_alias: rast.TypeAlias):
         """Record a type alias: it names its target (LANGUAGE_SPEC §3.8)."""
         self.type_aliases[type_alias.name] = type_alias.target
+        self.type_decl_keys[type_alias.name] = type_alias.decl_key
 
     def _process_trait(self, trait_def: rast.TraitDef):
         """Process a trait definition.
@@ -3890,7 +3895,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self.impls[key].extend(impl_block.methods)
 
         for method in impl_block.methods:
-            # Mangle name: Type_method, with the defining file's hash so two
+            # Mangle name: Type_method, with the type declaration's key so two
             # unrelated types of one name keep distinct symbols (AGAST #5484).
             mangled_name = self._method_symbol(impl_block.type_name, method)
             # R36's revisit (#4294): `impl Display for Span<u8>` names one
@@ -3928,6 +3933,15 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             mangled_method.declared_method = method
             # Declare the mangled function
             self._declare_function(mangled_method)
+            # R10 (§5.4): a program may spell a method call as the free
+            # `Type_method(receiver, ..)`.  That written name is the method's
+            # source symbol; the IR symbol also carries its defining file, so
+            # resolve the written name to the same function.
+            if '$' not in mangled_name:
+                base = getattr(method, 'symbol_type', None) or impl_block.type_name
+                free_name = f"{base}_{method.name}"
+                if free_name != mangled_name:
+                    self.functions.setdefault(free_name, self.functions[mangled_name])
 
     def _emit_impl_methods(self):
         """Emit all method bodies from impl blocks.
@@ -5846,25 +5860,29 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             symbol_file_key(fn_def.source_file).encode()).hexdigest()[:8]
         return f"{fn_def.name}__{digest}"
 
-    @staticmethod
-    def _method_symbol(type_name: str, method: rast.FnDef) -> str:
-        """`Type_method`, with the defining file's hash when the type is not
-        a generic instance (AGAST #5484).
+    def _method_symbol(self, type_name: str, method: rast.FnDef) -> str:
+        """`Type_method`, with the type declaration's hash when the type is
+        not a generic instance (AGAST #5484).
 
         Separate objects of two modules may each define a type of one name
         with a method of one name -- ssh.wire.Writer and ritzlib.fmt.Writer
         both have `len` -- and the two methods are unrelated.  The hash
-        keeps their symbols apart, as a private fn's (#1858); a generic
-        instance's name already carries its type arguments and its symbol is
-        the one its own object defines.  `symbol_type` is the name a
-        renamed twin kept (import_resolver._rename_type, AGAST #4609)."""
+        keeps their symbols apart.  It is the type declaration's token hash
+        (`decl_key`), not its file's: a declaration-only `= extern` header
+        reproduces the declaration, so it names the defining module's symbol
+        without knowing where that module lives.  A generic instance's name
+        already carries its type arguments and its symbol is the one its own
+        object defines.  `symbol_type` is the name a renamed twin kept
+        (import_resolver._rename_type, AGAST #4609)."""
         base = getattr(method, 'symbol_type', None) or type_name
-        source_file = getattr(method, 'source_file', None) or ''
-        if '$' in base or source_file == '' or source_file.startswith('<'):
+        if '$' in base:
             return f"{base}_{method.name}"
-        digest = hashlib.sha256(
-            symbol_file_key(source_file).encode()).hexdigest()[:8]
-        return f"{base}_{method.name}__{digest}"
+        key = self.type_decl_keys.get(type_name)
+        if not key:
+            key = self.type_decl_keys.get(base)
+        if not key:
+            return f"{base}_{method.name}"
+        return f"{base}_{method.name}__{key:016x}"
 
     def _method_call_name(self, type_name: str, method_name: str) -> str:
         """The symbol a method call `type_name.method_name(..)` names, as
