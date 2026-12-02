@@ -1,0 +1,234 @@
+# lib/protocol.ritz - the resolvd request and response messages
+#
+# A client of resolvd and resolvd itself exchange these over a channel, one
+# message per send.  A message is a version byte, a tag byte and the tag's
+# fields; integers are big-endian and text and byte runs carry a u16 length.
+# Decoding checks every length against what is left and rejects bytes after
+# the last field, so a message from a client is untrusted input like a DNS
+# reply.  Design: projects/harland/docs/DNS.md.
+#
+# A resolver channel carries Request and is answered with a Response.  The
+# admin channel's messages are lib/admin.ritz's.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.resolver { ResolveError }
+import lib.types { RecordType, record_type_of }
+
+# The protocol revision a message's first byte names.
+pub const PROTOCOL_VERSION: u8 = 1
+
+# The largest encoded message either side sends or accepts.  An answer is a
+# DNS message of at most the app exchange's 2048-byte slot, so it fits with
+# room for the header.
+pub const MAX_MESSAGE: i64 = 4096
+
+# The longest name or suffix a request may carry, in text bytes: a 255-byte
+# wire name is at most 253 characters of text plus the root dot.
+pub const MAX_NAME_TEXT: i64 = 254
+
+# The second byte of a message: which message it is.
+enum Tag: u8
+    Resolve = 0x01
+    Answer = 0x81
+    Failed = 0x82
+    Denied = 0x83
+    BadRequest = 0x84
+
+# Why bytes are not a message.
+pub enum ProtocolError
+    Short                       # a field runs past the end
+    BadVersion(u8)              # not PROTOCOL_VERSION
+    BadTag(u8)                  # no message of this kind on this channel
+    BadResolveError(u8)         # a Failed code that names no ResolveError
+    TooLong(i64)                # a name or message over its cap
+    Trailing(i64)               # bytes after the last field
+
+impl ProtocolError
+    # The failure as one line, for a diagnostic.
+    pub fn describe(self: ProtocolError) -> String
+        var out: String = string_new()
+        match self
+            Short => format_into(@&out, "a field runs past the end of the message")
+            BadVersion(v) => format_into(@&out, "protocol version {v} is not {PROTOCOL_VERSION}")
+            BadTag(t) => format_into(@&out, "message tag {t} is not known here")
+            BadResolveError(c) => format_into(@&out, "resolve error code {c} is not known")
+            TooLong(n) => format_into(@&out, "a field of {n} is over its cap")
+            Trailing(n) => format_into(@&out, "{n} bytes after the last field")
+        out
+
+# What a resolver channel may ask.
+pub enum Request
+    Resolve
+        name: String            # as the application typed it; resolvd canonicalises
+        qtype: RecordType
+
+# The answer to a Request.
+pub enum Response
+    Answer(Vec<u8>)             # the DNS message, in wire form
+    Failed(ResolveError)        # the lookup has no answer
+    Denied                      # this channel may not make this request
+    BadRequest                  # the request did not decode
+
+# =============================================================================
+# Encoding
+# =============================================================================
+
+# Appends fields to a message under construction.
+struct MessageWriter
+    out: Vec<u8>
+
+impl MessageWriter
+    fn put_u8(self: @&MessageWriter, value: u8)
+        self.out.push(value)
+
+    fn put_u16(self: @&MessageWriter, value: u16)
+        self.out.push((value >> 8) as u8)
+        self.out.push((value & 0xFF) as u8)
+
+    fn put_bytes(self: @&MessageWriter, data: [u8])
+        self.put_u16(data.len as u16)
+        self.out.push_span(data)
+
+# A writer holding the header for `tag`.
+fn writer_for(tag: Tag) -> MessageWriter
+    var w = MessageWriter { out: vec_new<u8>() }
+    w.put_u8(PROTOCOL_VERSION)
+    w.put_u8(tag as u8)
+    w
+
+# The text `value`, or TooLong when it is over `cap` bytes.
+fn capped(value: StrView, cap: i64) -> Result<StrView, ProtocolError>
+    if value.len > cap
+        return Err(ProtocolError.TooLong(value.len))
+    Ok(value)
+
+# `w`'s message, or TooLong when it grew past MAX_MESSAGE.
+fn finish(w: MessageWriter) -> Result<Vec<u8>, ProtocolError>
+    if w.out.len > MAX_MESSAGE
+        return Err(ProtocolError.TooLong(w.out.len))
+    Ok(w.out)
+
+# `request` as bytes.  A name over MAX_NAME_TEXT is TooLong.
+pub fn encode_request(request: @Request) -> Result<Vec<u8>, ProtocolError>
+    match *request
+        Resolve(name, qtype) =>
+            let text: StrView = capped(name.as_view(), MAX_NAME_TEXT)?
+            var w = writer_for(Tag.Resolve)
+            w.put_bytes(text.as_bytes())
+            w.put_u16(qtype.value())
+            finish(w)
+
+# `response` as bytes.  An answer over MAX_MESSAGE is TooLong.
+pub fn encode_response(response: @Response) -> Result<Vec<u8>, ProtocolError>
+    match *response
+        Answer(packet) =>
+            var w = writer_for(Tag.Answer)
+            w.put_bytes(packet.as_view().as_bytes())
+            finish(w)
+        Failed(error) =>
+            var w = writer_for(Tag.Failed)
+            w.put_u8(error as u8)
+            finish(w)
+        Denied => finish(writer_for(Tag.Denied))
+        BadRequest => finish(writer_for(Tag.BadRequest))
+
+# =============================================================================
+# Decoding
+# =============================================================================
+
+# Reads fields from a received message, every length checked first.
+struct MessageReader
+    data: Span<u8>
+    at: i64
+
+impl MessageReader
+    fn take(self: @&MessageReader, n: i64) -> Result<Span<u8>, ProtocolError>
+        if n < 0 or n > self.data.len - self.at
+            return Err(ProtocolError.Short)
+        let out: Span<u8> = self.data[self.at..self.at + n]
+        self.at += n
+        Ok(out)
+
+    fn read_u8(self: @&MessageReader) -> Result<u8, ProtocolError>
+        let b: Span<u8> = self.take(1)?
+        Ok(b[0])
+
+    fn read_u16(self: @&MessageReader) -> Result<u16, ProtocolError>
+        let b: Span<u8> = self.take(2)?
+        Ok(((b[0] as u16) << 8) | (b[1] as u16))
+
+    fn read_bytes(self: @&MessageReader, cap: i64) -> Result<Span<u8>, ProtocolError>
+        let n: i64 = self.read_u16()? as i64
+        if n > cap
+            return Err(ProtocolError.TooLong(n))
+        self.take(n)
+
+    fn read_text(self: @&MessageReader, cap: i64) -> Result<String, ProtocolError>
+        let raw: Span<u8> = self.read_bytes(cap)?
+        Ok(String.from_bytes(raw))
+
+    # Ok when every byte has been read.
+    fn end(self: @MessageReader) -> Result<(), ProtocolError>
+        let left: i64 = self.data.len - self.at
+        if left != 0
+            return Err(ProtocolError.Trailing(left))
+        Ok(())
+
+# A reader past the version byte of `data`.
+fn open(data: [u8]) -> Result<MessageReader, ProtocolError>
+    if data.len > MAX_MESSAGE
+        return Err(ProtocolError.TooLong(data.len))
+    var r = MessageReader { data: data, at: 0 }
+    let version: u8 = r.read_u8()?
+    if version != PROTOCOL_VERSION
+        return Err(ProtocolError.BadVersion(version))
+    Ok(r)
+
+# The tag of the message `r` is reading, or BadTag for a byte that is none.
+fn read_tag(r: @&MessageReader) -> Result<Tag, ProtocolError>
+    let byte: u8 = r.read_u8()?
+    match Tag.from(byte)
+        Some(tag) => Ok(tag)
+        None => Err(ProtocolError.BadTag(byte))
+
+# The Request `data` holds.  A response tag is BadTag.
+pub fn decode_request(data: [u8]) -> Result<Request, ProtocolError>
+    var r: MessageReader = open(data)?
+    let tag: Tag = read_tag(@&r)?
+    match tag
+        Resolve =>
+            let name: String = r.read_text(MAX_NAME_TEXT)?
+            let qtype: RecordType = record_type_of(r.read_u16()?)
+            r.end()?
+            Ok(Request.Resolve { name: name, qtype: qtype })
+        _ =>
+            Err(ProtocolError.BadTag(tag as u8))
+
+# The Response `data` holds.  A request tag is BadTag.
+pub fn decode_response(data: [u8]) -> Result<Response, ProtocolError>
+    var r: MessageReader = open(data)?
+    let tag: Tag = read_tag(@&r)?
+    var response: Response = Response.BadRequest
+    match tag
+        Answer =>
+            let packet: Span<u8> = r.read_bytes(MAX_MESSAGE)?
+            var owned: Vec<u8> = vec_new<u8>()
+            owned.push_span(packet)
+            response = Response.Answer(owned)
+        Failed =>
+            let code: u8 = r.read_u8()?
+            match ResolveError.from(code)
+                Some(error) => response = Response.Failed(error)
+                None => return Err(ProtocolError.BadResolveError(code))
+        Denied => response = Response.Denied
+        BadRequest => response = Response.BadRequest
+        _ =>
+            return Err(ProtocolError.BadTag(tag as u8))
+    r.end()?
+    Ok(response)
