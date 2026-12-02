@@ -1,0 +1,196 @@
+# lib/dhcp_server.ritz - the fake LAN's DHCP server messages (RFC 2131)
+#
+# The other half of netstack's DHCP client: a BOOTREQUEST is read into a
+# DhcpRequest, and a BOOTREPLY is written from it and the lease's terms. The
+# server is the fake LAN's alone, so it hands every client the same terms
+# and carries only the options netd's client reads. A request comes from the
+# guest, so every option length is checked against the packet before its
+# data is read.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import netstack.bytes { be16_get, be16_put, be32_get, be32_put }
+import netstack.dhcp { DHCP_MAGIC, DHCP_OPTIONS_OFF }
+import netstack.ethernet { MacAddr, SendError }
+
+# The fixed BOOTP header (RFC 2131 section 2).
+const BOOTREQUEST: u8 = 1
+const BOOTREPLY: u8 = 2
+const HTYPE_ETHERNET: u8 = 1
+const HLEN_ETHERNET: u8 = 6
+const OFF_XID: i64 = 4
+const OFF_FLAGS: i64 = 10
+const OFF_CIADDR: i64 = 12
+const OFF_YIADDR: i64 = 16
+const OFF_SIADDR: i64 = 20
+const OFF_CHADDR: i64 = 28
+const OFF_MAGIC: i64 = 236
+const MAC_LEN: i64 = 6
+
+# The options read and written (RFC 2132).
+const OPT_PAD: u8 = 0
+const OPT_NETMASK: u8 = 1
+const OPT_ROUTER: u8 = 3
+const OPT_DNS: u8 = 6
+const OPT_REQUESTED_IP: u8 = 50
+const OPT_LEASE: u8 = 51
+const OPT_MSG_TYPE: u8 = 53
+const OPT_SERVER_ID: u8 = 54
+const OPT_END: u8 = 255
+const ADDR_LEN: u8 = 4
+
+# Option 53's values.
+const MSG_DISCOVER: u8 = 1
+const MSG_OFFER: u8 = 2
+const MSG_REQUEST: u8 = 3
+const MSG_ACK: u8 = 5
+
+# A reply's options: 53 (3 bytes), 54, 51, 1, 3 and 6 (6 each), the end (1).
+const REPLY_OPTS_LEN: i64 = 34
+
+# The requests the server answers.
+pub enum RequestKind
+    Discover
+    Request                     # selecting, renewing or rebinding
+
+# What the server reads from one BOOTREQUEST.
+pub struct DhcpRequest
+    kind: RequestKind
+    xid: u32
+    flags: u16
+    ciaddr: u32                 # the client's address when it has a lease
+    chaddr: MacAddr
+    requested: Option<u32>      # option 50
+    server: Option<u32>         # option 54: the server a selecting request chose
+
+# Why a request was dropped.
+pub enum RequestDrop
+    Short                       # under the fixed header and the magic cookie
+    Layout                      # not an Ethernet BOOTREQUEST with the cookie
+    Option                      # an option runs past the packet, or is malformed
+    Kind                        # no option 53, or a message the server ignores
+
+# The reply the server sends.
+pub enum ReplyKind
+    Offer
+    Ack
+
+# What every reply grants: one address and the servers around it.
+pub struct LeaseTerms
+    addr: u32
+    server: u32                 # option 54, and the reply's siaddr
+    netmask: u32
+    router: u32
+    dns: u32
+    lease_secs: u32
+
+# Read one UDP payload sent to port 67.
+pub fn dhcp_request_parse(payload: [u8]) -> Result<DhcpRequest, RequestDrop>
+    if payload.len < DHCP_OPTIONS_OFF
+        return Err(RequestDrop.Short)
+    if payload[0] != BOOTREQUEST or payload[1] != HTYPE_ETHERNET or payload[2] != HLEN_ETHERNET
+        return Err(RequestDrop.Layout)
+    if be32_get(payload, OFF_MAGIC) != DHCP_MAGIC
+        return Err(RequestDrop.Layout)
+    var chaddr: MacAddr = [0, 0, 0, 0, 0, 0]
+    for i in 0..MAC_LEN
+        chaddr[i] = payload[OFF_CHADDR + i]
+    var request = DhcpRequest {
+        kind: RequestKind.Discover,
+        xid: be32_get(payload, OFF_XID),
+        flags: be16_get(payload, OFF_FLAGS),
+        ciaddr: be32_get(payload, OFF_CIADDR),
+        chaddr: chaddr,
+        requested: None,
+        server: None,
+    }
+    request.kind = read_options(payload, @&request)?
+    Ok(request)
+
+# Read options 50, 53 and 54 into `request` and return the message's kind.
+fn read_options(payload: [u8], request: @&DhcpRequest) -> Result<RequestKind, RequestDrop>
+    var msg_type: Option<u8> = None
+    var at: i64 = DHCP_OPTIONS_OFF
+    while at < payload.len
+        let code: u8 = payload[at]
+        if code == OPT_END
+            break
+        if code == OPT_PAD
+            at += 1
+            continue
+        if at + 2 > payload.len
+            return Err(RequestDrop.Option)
+        let len: i64 = payload[at + 1] as i64
+        let data: i64 = at + 2
+        if data + len > payload.len
+            return Err(RequestDrop.Option)
+        if code == OPT_MSG_TYPE
+            if len != 1
+                return Err(RequestDrop.Option)
+            msg_type = Some(payload[data])
+        else if code == OPT_REQUESTED_IP
+            request.requested = Some(address_option(payload, data, len)?)
+        else if code == OPT_SERVER_ID
+            request.server = Some(address_option(payload, data, len)?)
+        at = data + len
+    match msg_type
+        Some(t) => request_kind(t)
+        None => Err(RequestDrop.Kind)
+
+# The one address an option of `len` bytes at `data` carries.
+fn address_option(payload: [u8], data: i64, len: i64) -> Result<u32, RequestDrop>
+    if len != ADDR_LEN as i64
+        return Err(RequestDrop.Option)
+    Ok(be32_get(payload, data))
+
+# The request option 53's value names; the server ignores every other.
+fn request_kind(t: u8) -> Result<RequestKind, RequestDrop>
+    if t == MSG_DISCOVER
+        return Ok(RequestKind.Discover)
+    if t == MSG_REQUEST
+        return Ok(RequestKind.Request)
+    Err(RequestDrop.Kind)
+
+# Write the `kind` reply to `request` granting `terms` into `out`. Ok is the
+# payload's length; nothing is written when it does not fit.
+pub fn dhcp_reply_write(
+    out: [u8], request: @DhcpRequest, kind: ReplyKind, terms: @LeaseTerms
+) -> Result<i64, SendError>
+    let len: i64 = DHCP_OPTIONS_OFF + REPLY_OPTS_LEN
+    if out.len < len
+        return Err(SendError.TooBig)
+    for i in 0..len
+        out[i] = 0
+    out[0] = BOOTREPLY
+    out[1] = HTYPE_ETHERNET
+    out[2] = HLEN_ETHERNET
+    be32_put(out, OFF_XID, request.xid)
+    be16_put(out, OFF_FLAGS, request.flags)
+    be32_put(out, OFF_CIADDR, request.ciaddr)
+    be32_put(out, OFF_YIADDR, terms.addr)
+    be32_put(out, OFF_SIADDR, terms.server)
+    for i in 0..MAC_LEN
+        out[OFF_CHADDR + i] = request.chaddr[i]
+    be32_put(out, OFF_MAGIC, DHCP_MAGIC)
+    var at: i64 = DHCP_OPTIONS_OFF
+    out[at] = OPT_MSG_TYPE
+    out[at + 1] = 1
+    out[at + 2] = match kind
+        ReplyKind.Offer => MSG_OFFER
+        ReplyKind.Ack => MSG_ACK
+    at += 3
+    at = put_word_option(out, at, OPT_SERVER_ID, terms.server)
+    at = put_word_option(out, at, OPT_LEASE, terms.lease_secs)
+    at = put_word_option(out, at, OPT_NETMASK, terms.netmask)
+    at = put_word_option(out, at, OPT_ROUTER, terms.router)
+    at = put_word_option(out, at, OPT_DNS, terms.dns)
+    out[at] = OPT_END
+    Ok(len)
+
+# One option of a four-byte value at `at`; returns where the next one goes.
+fn put_word_option(out: [u8], at: i64, code: u8, value: u32) -> i64
+    out[at] = code
+    out[at + 1] = ADDR_LEN
+    be32_put(out, at + 2, value)
+    at + 2 + ADDR_LEN as i64

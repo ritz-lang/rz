@@ -207,9 +207,11 @@ suffix = "corp.example.com"
 servers = ["10.0.0.53", "10.0.0.54"]
 
 # A client profile names the suffixes its resolver capability may ask for,
-# and may route them to its own servers.
+# and may route them to its own servers. `id` is the profile number a
+# capability carries: 1..=65535, unique.
 [[profile]]
 name = "corp"
+id = 1
 rules = ["corp.example.com"]
 servers = ["10.0.0.53"]
 
@@ -222,8 +224,9 @@ servers). The client key restricts what the process may ask: a request
 outside the profile's suffixes is refused even if a split rule would resolve
 it. A capability carries exactly one profile, chosen at spawn; there is no
 per-request override and no way for the process to widen it. Profile number
-0 is `default`, which may ask for any name unless the file defines its own
-`default`; number n is the file's nth `[[profile]]`.
+n is the `[[profile]]` whose `id` is n; a number no profile has is refused.
+Number 0 is `default`, which may ask for any name unless the file declares
+its own `default` with `id = 0`.
 
 `resolvctl` uses the admin right on the resolver capability for changes:
 
