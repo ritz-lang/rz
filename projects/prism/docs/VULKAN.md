@@ -1,9 +1,16 @@
 # Vulkan on Prism
 
 Prism the display server does not own a GPU. The Harland session
-(`prism_session`) paints through the GOP framebuffer and Scanout, and stays
-off Vulkan. This note is the host-side cube: what `prism_vk` draws, how
+(`prism_session`) paints through the GOP framebuffer and Scanout and opens no
+Vulkan device. This note is the host-side cube: what `prism_vk` draws, how
 Ritz's software device renders it, and how it is linked.
+
+The session's `vkcube` guest tile uses the same rasterizer, not a Vulkan
+device: `session/cube_surface.ritz` draws the cube into a caller-sized
+`gpu/raster.Target` (heap color and depth) and blits the result into its
+tile. A layout change is its resize event: the surface picks a new square
+viewport for the tile and re-renders. That is the same "rebuild the
+swapchain, set a new scissor" step a Vulkan app makes, without a device.
 
 ## What Prism owns
 

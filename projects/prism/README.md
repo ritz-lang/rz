@@ -53,6 +53,14 @@ the master's output is drawn as a terminal draws it. A program the shell
 runs gets the same terminal: an interactive full-screen program
 (buddhafinger) works, and Ctrl-C reaches the command. A shell that exits is
 replaced by a new one.
+
+The rzsh builtin `vkcube` asks the session for a guest tile: it writes an
+OSC request to its terminal, and the session splits the screen so the
+terminal keeps one tile and the spinning cube takes the other
+(`src/session/cube_surface.ritz`, drawn by the software device the host
+`prism_vk` uses). The cube's surface gets a resize event when the layout
+changes, so its viewport follows the tile. `Ctrl-T` swaps the split between
+side-by-side and stacked.
 `projects/indium/tools/test_prism_boot.sh` drives it in QEMU. These images
 need a booted Harland; they do not run on the host.
 

@@ -8,8 +8,10 @@
 # echoes it; the master's output is drawn through the terminal parser, and
 # the parser's query replies go back to the master. A program the shell runs
 # gets the same pty, so a full-screen program (buddhafinger) draws into the
-# session and Ctrl-C reaches its line discipline. init stays PID 1 and waits
-# on this process; if it exits, the console takes the frame back.
+# session and Ctrl-C reaches its line discipline. A shell command can ask
+# the session for a guest tile through a private OSC (`vkcube`): the screen
+# splits, the tile animates, and Ctrl-T swaps the split. init stays PID 1
+# and waits on this process; if it exits, the console takes the frame back.
 
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
@@ -44,6 +46,9 @@ const SLOW_FRAME_MS: i64 = 50
 # How long the shell's terminal is polled for output before the console's
 # keys are looked at again.
 const PUMP_MS: i32 = 20
+# How long between drawn cube frames, and how fast the cube turns.
+const GUEST_FRAME_MS: i64 = 200
+const GUEST_SPIN: f64 = 0.9
 
 # Why the shell could not be started.
 enum ShellError
@@ -76,11 +81,13 @@ struct Shell
     child: Child
 
 # Paint the session and log the frame when it took long enough to notice.
+# While the cube animates the split repaints several times a second, so its
+# frames are not logged; the line is for a slow full repaint.
 fn paint(s: @&Session, gop: @&Gop)
     let start: Instant = Instant.now()
     session_paint(s, gop)
     let took: i64 = start.elapsed().as_millis()
-    if took >= SLOW_FRAME_MS
+    if took >= SLOW_FRAME_MS and not s.has_guest()
         print("prism: frame {took}ms\n")
 
 # One look at `fd`, waiting at most `timeout_ms` for input.
@@ -128,14 +135,25 @@ fn spawn_shell(s: @&Session) -> Result<Shell, ShellError>
     Ok(Shell { pty: pty, child: child })
 
 # Give the console's keys to the shell's terminal as they arrive, and let
-# the session read the scroll sequences among them.
+# the session read the scroll sequences among them. A compositor key (Ctrl-T
+# over a guest tile) is consumed here and never reaches the shell.
 fn forward_keys(s: @&Session, input: @Fd, master: @Fd, chunk: Span<u8>) -> Keyed
     match read_ready(input, 0, chunk)
         Output.Bytes(n) =>
             let keys: Span<u8> = chunk.slice(0, n)
+            var out: [READ_CHUNK]u8
+            var out_len: i64 = 0
             for b in keys
-                s.type_byte(b)      # scroll sequences only
-            if master_accept(master, keys) then Keyed.Keys else Keyed.Ended
+                if not s.guest_key(b)
+                    s.type_byte(b)      # scroll sequences only
+                    out[out_len] = b
+                    out_len += 1
+            # A consumed key is still input: it takes the frame back from a
+            # client so the new layout shows.
+            if out_len == 0
+                return Keyed.Keys
+            let out_span: Span<u8> = @out
+            if master_accept(master, out_span.slice(0, out_len)) then Keyed.Keys else Keyed.Ended
         Output.Idle => Keyed.Idle
         Output.Ended => Keyed.Ended
 
@@ -161,6 +179,12 @@ fn pump_shell(s: @&Session, gop: @&Gop, shell: @&Shell)
     var input_open: bool = true
     var client_epoch: u64 = fb_epoch()
     var client_owns: bool = false
+    # The shell's pty follows the terminal grid: a split or a swapped layout
+    # changes it, so the shell wraps and redraws at the new size.
+    var last_cols: i64 = s.cols()
+    var last_rows: i64 = s.rows()
+    let started: Instant = Instant.now()
+    var frame_at: Instant = started
     loop
         if input_open
             match forward_keys(s, @input, master, chunk)
@@ -173,6 +197,12 @@ fn pump_shell(s: @&Session, gop: @&Gop, shell: @&Shell)
                 Keyed.Idle => pass
         if not drain_output(s, master, chunk)
             return
+        let cols: i64 = s.cols()
+        let rows: i64 = s.rows()
+        if cols != last_cols or rows != last_rows
+            last_cols = cols
+            last_rows = rows
+            set_shell_winsize(master, cols, rows)
         # A client that mapped the frame owns it. Sampled before painting,
         # and after the output that announced it.
         let epoch: u64 = fb_epoch()
@@ -183,7 +213,20 @@ fn pump_shell(s: @&Session, gop: @&Gop, shell: @&Shell)
         if not reply.is_empty()
             let _sent: Result<(), Errno> = master.write_str(reply.as_view())
         if not client_owns
+            if s.has_guest()
+                frame_at = animate_guest(s, started, frame_at)
             paint(s, gop)
+
+# Size the shell's pty to the session's grid after a split or a swap, so the
+# shell wraps and redraws at the size the tile gives it.
+fn set_shell_winsize(master: @Fd, cols: i64, rows: i64)
+    let size: Winsize = Winsize {
+        ws_row: rows as u16,
+        ws_col: cols as u16,
+        ws_xpixel: 0,
+        ws_ypixel: 0
+    }
+    let _sized: Result<(), Errno> = set_winsize(master.raw(), @size)
 
 # Whether `bytes` went to the shell's terminal (false: it is gone).
 fn master_accept(master: @Fd, bytes: Span<u8>) -> bool
@@ -220,6 +263,24 @@ fn run_login(s: @&Session, gop: @&Gop) -> Result<bool, Errno>
             else
                 s.type_byte(b)
                 paint(s, gop)
+
+# Turn the cube when a frame is due; returns the time of the frame just
+# drawn, or `frame_at` when none was. The caller paints.
+fn animate_guest(s: @&Session, started: Instant, frame_at: Instant) -> Instant
+    match Instant.now().duration_since(frame_at)
+        Some(waited) =>
+            if waited.as_millis() >= GUEST_FRAME_MS
+                s.spin_guest(seconds_since(started) * GUEST_SPIN)
+                Instant.now()
+            else
+                frame_at
+        None => frame_at
+
+# Seconds from `start` to now, for the cube's angle.
+fn seconds_since(start: Instant) -> f64
+    match Instant.now().duration_since(start)
+        Some(d) => d.as_millis() as f64 / 1000.0
+        None => 0.0
 
 [[target_os = "harland"]]
 pub fn main() -> i32

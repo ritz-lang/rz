@@ -2,9 +2,15 @@
 # triangle list into a read-back frame and a D32 depth buffer, honoring the
 # pipeline's viewport transform, less-than depth test and flat face colors.
 # No device.
+#
+# `rasterize` draws into the fixed 128x128 Frame the golden fixtures use.
+# `rasterize_into` draws into any caller-sized Target, which the session's
+# cube tile uses so a layout change resizes the cube's viewport.
+
+import ritzlib.span { Span, span_from_ptr }
 
 import gpu.cube { GpuVertex, VERTEX_COUNT }
-import gpu.frame { BYTES_PER_PIXEL, FRAME_HEIGHT, FRAME_PIXELS, FRAME_WIDTH, Frame }
+import gpu.frame { BYTES_PER_PIXEL, FRAME_BYTES, FRAME_HEIGHT, FRAME_PIXELS, FRAME_WIDTH, Frame }
 import gpu.pipeline { Pipeline }
 import gpu.vk_enums { VkCompareOp }
 
@@ -14,6 +20,19 @@ const CLEAR_ALPHA: u8 = 255
 const FAR_DEPTH: f32 = 1.0
 # A triangle with no area (an edge-on face) covers no pixel.
 const DEGENERATE_AREA: f32 = 0.000001
+
+# A color target of width-by-height R8G8B8A8 pixels and its D32 depth, both
+# caller-owned. The rasterizer writes them in place.
+pub struct Target
+    color: Span<u8>         # width*height*4 bytes, R8G8B8A8
+    depth: Span<f32>        # width*height f32s, the D32 attachment
+    width: i64
+    height: i64
+
+# A Target over the caller's color and depth memory: width*height*4 bytes of
+# color and width*height f32s of depth.
+pub fn target_new(color: Span<u8>, depth: Span<f32>, width: i64, height: i64) -> Target
+    Target { color: color, depth: depth, width: width, height: height }
 
 # A D32 depth buffer for the color target: one f32 per pixel, rows top to
 # bottom, holding the nearest fragment's window depth.
@@ -30,16 +49,18 @@ impl DepthBuffer
         for p in 0..FRAME_PIXELS
             self.level[p] = FAR_DEPTH
 
-# Clear `frame` to the render pass's clear color.
-fn clear_color(frame: @&Frame)
-    for p in 0..FRAME_PIXELS
+# Clear `t` to the render pass's clear color.
+fn clear_color(t: @Target)
+    let pixels: i64 = t.width * t.height
+    for p in 0..pixels
         let at: i64 = p * BYTES_PER_PIXEL
-        frame.pixels[at] = 0
-        frame.pixels[at + 1] = 0
-        frame.pixels[at + 2] = 0
-        frame.pixels[at + 3] = CLEAR_ALPHA
+        let dst: *u8 = t.color.get_ptr(at)
+        *dst = 0
+        *(dst + 1) = 0
+        *(dst + 2) = 0
+        *(dst + 3) = CLEAR_ALPHA
 
-# A vertex after the vertex shader: frame-space position and color.
+# A vertex after the vertex shader: target-space position and color.
 struct Shaded
     x: f32
     y: f32
@@ -48,24 +69,35 @@ struct Shaded
     g: f32
     b: f32
 
-# A triangle in frame space.
+# A triangle in target space.
 struct Triangle
     a: Shaded
     b: Shaded
     c: Shaded
 
+# Scale that keeps a square projection square in a non-square target.
+fn axis_scale(source: i64, other: i64) -> f32
+    if source > other
+        other as f32 / source as f32
+    else
+        1.0
+
 # The vertex shader: a column-major MVP on (x, y, z, 1), then the viewport
-# transform from normalized device coordinates to frame pixels. The viewport
-# is the whole frame with y increasing down, as Vulkan's positive height is.
-fn shade(mvp: [16]f32, v: GpuVertex) -> Shaded
+# transform from normalized device coordinates to target pixels. The viewport
+# is the whole target with y increasing down, as Vulkan's positive height is.
+fn shade(mvp: [16]f32, v: GpuVertex, width: i64, height: i64) -> Shaded
     let cx: f32 = mvp[0] * v.x + mvp[4] * v.y + mvp[8] * v.z + mvp[12]
     let cy: f32 = mvp[1] * v.x + mvp[5] * v.y + mvp[9] * v.z + mvp[13]
     let cz: f32 = mvp[2] * v.x + mvp[6] * v.y + mvp[10] * v.z + mvp[14]
     let cw: f32 = mvp[3] * v.x + mvp[7] * v.y + mvp[11] * v.z + mvp[15]
     let inv_w: f32 = 1.0 / cw
+    let x_scale: f32 = axis_scale(width, height)
+    let y_scale: f32 = axis_scale(height, width)
+    let ndc_x: f32 = cx * inv_w * x_scale
+    let ndc_y: f32 = cy * inv_w * y_scale
     Shaded {
-        x: (cx * inv_w * 0.5 + 0.5) * (FRAME_WIDTH as f32),
-        y: (cy * inv_w * 0.5 + 0.5) * (FRAME_HEIGHT as f32),
+        x: (ndc_x * 0.5 + 0.5) * (width as f32),
+        y: (ndc_y * 0.5 + 0.5) * (height as f32),
         z: cz * inv_w,
         r: v.r,
         g: v.g,
@@ -97,7 +129,7 @@ fn channel_byte(channel: f32) -> u8
 # One triangle, pixel-center sampled: a fragment inside all three edges,
 # within the depth range, and passing the depth test writes its color and
 # depth. The color is flat per face; interpolating it leaves it unchanged.
-fn triangle(frame: @&Frame, depth: @&DepthBuffer, tri: Triangle, pipeline: Pipeline)
+fn triangle(t: @Target, tri: Triangle, pipeline: Pipeline)
     let a: Shaded = tri.a
     let b: Shaded = tri.b
     let c: Shaded = tri.c
@@ -117,14 +149,14 @@ fn triangle(frame: @&Frame, depth: @&DepthBuffer, tri: Triangle, pipeline: Pipel
     if min_x < 0
         min_x = 0
     var max_x: i64 = (right as i64) + 1
-    if max_x >= FRAME_WIDTH
-        max_x = FRAME_WIDTH - 1
+    if max_x >= t.width
+        max_x = t.width - 1
     var min_y: i64 = (top as i64) - 1
     if min_y < 0
         min_y = 0
     var max_y: i64 = (bottom as i64) + 1
-    if max_y >= FRAME_HEIGHT
-        max_y = FRAME_HEIGHT - 1
+    if max_y >= t.height
+        max_y = t.height - 1
 
     var y: i64 = min_y
     while y <= max_y
@@ -137,33 +169,47 @@ fn triangle(frame: @&Frame, depth: @&DepthBuffer, tri: Triangle, pipeline: Pipel
             let w2: f32 = side * edge(a.x, a.y, b.x, b.y, px, py)
             if w0 >= 0.0 and w1 >= 0.0 and w2 >= 0.0
                 let z: f32 = (w0 * a.z + w1 * b.z + w2 * c.z) * inv_area
-                let at: i64 = y * FRAME_WIDTH + x
-                let stored: f32 = depth.level[at]
+                let at: i64 = y * t.width + x
+                let stored_ptr: *f32 = t.depth.get_ptr(at)
+                let stored: f32 = *stored_ptr
                 if z >= 0.0 and z <= 1.0 and depth_passes(pipeline, stored, z)
-                    depth.level[at] = z
+                    *stored_ptr = z
                     let red: f32 = (w0 * a.r + w1 * b.r + w2 * c.r) * inv_area
                     let green: f32 = (w0 * a.g + w1 * b.g + w2 * c.g) * inv_area
                     let blue: f32 = (w0 * a.b + w1 * b.b + w2 * c.b) * inv_area
                     let pixel: i64 = at * BYTES_PER_PIXEL
-                    frame.pixels[pixel] = channel_byte(red)
-                    frame.pixels[pixel + 1] = channel_byte(green)
-                    frame.pixels[pixel + 2] = channel_byte(blue)
-                    frame.pixels[pixel + 3] = CLEAR_ALPHA
+                    let dst: *u8 = t.color.get_ptr(pixel)
+                    *dst = channel_byte(red)
+                    *(dst + 1) = channel_byte(green)
+                    *(dst + 2) = channel_byte(blue)
+                    *(dst + 3) = CLEAR_ALPHA
             x += 1
         y += 1
 
-# Draw `verts` as a triangle list into `frame` and `depth`, starting from the
-# pass's clear color and far depth.
-pub fn rasterize(frame: @&Frame, depth: @&DepthBuffer, mvp: [16]f32,
-        verts: @[VERTEX_COUNT]GpuVertex, pipeline: Pipeline)
-    clear_color(frame)
-    depth.clear()
+# Draw `verts` as a triangle list into `t`, starting from the pass's clear
+# color and far depth. The depth target is cleared here.
+pub fn rasterize_into(t: Target, mvp: [16]f32, verts: @[VERTEX_COUNT]GpuVertex, pipeline: Pipeline)
+    clear_color(@t)
+    t.depth.fill(FAR_DEPTH)
     var first: i64 = 0
     while first + 2 < VERTEX_COUNT
         let tri = Triangle {
-            a: shade(mvp, verts[first]),
-            b: shade(mvp, verts[first + 1]),
-            c: shade(mvp, verts[first + 2]),
+            a: shade(mvp, verts[first], t.width, t.height),
+            b: shade(mvp, verts[first + 1], t.width, t.height),
+            c: shade(mvp, verts[first + 2], t.width, t.height),
         }
-        triangle(frame, depth, tri, pipeline)
+        triangle(@t, tri, pipeline)
         first += 3
+
+# Draw `verts` as a triangle list into the fixed 128x128 `frame` and `depth`.
+# The depth buffer is cleared here.
+pub fn rasterize(frame: @&Frame, depth: @&DepthBuffer, mvp: [16]f32,
+        verts: @[VERTEX_COUNT]GpuVertex, pipeline: Pipeline)
+    let color: Span<u8> = span_from_ptr<u8>(@frame.pixels[0], FRAME_BYTES)
+    let levels: Span<f32> = span_from_ptr<f32>(@depth.level[0], FRAME_PIXELS)
+    rasterize_into(
+        target_new(color, levels, FRAME_WIDTH, FRAME_HEIGHT),
+        mvp,
+        verts,
+        pipeline
+    )
