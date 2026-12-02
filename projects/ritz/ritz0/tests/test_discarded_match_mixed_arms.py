@@ -11,6 +11,11 @@ type is read by nothing: ritz1 now joins its arms with no phi, as it does
 for a void-call arm (AGAST #1654). So is the last statement of a loop's
 body: ssh's event loop ended a `for`/`loop` body in such a match.
 
+AGAST #5479: a match ending a construct that is itself discarded has no
+value either -- an arm of a statement `if`, or a block arm of a discarded
+match. ritz1 joined those arms (a `phi %P [ i64 ... ]`) until the discards
+propagated; ritz0 already did.
+
 Every row runs on ritz0, ritz1_bootstrap and ritz1.
 """
 
@@ -67,6 +72,18 @@ ROWS = {
         PRELUDE
         + "fn main() -> i32\n    var c: i32 = 0\n    while c < 2\n        c += 1\n"
         "        match c\n            1 => pair()\n            _ => num()\n    g as i32\n", 11),
+    # AGAST #5479: the last statement of a discarded statement `if`'s arm.
+    "if_arm_tail": (
+        PRELUDE
+        + "fn f(c: i32) -> i32\n    if c > 0\n        match c\n"
+        "            0 => pair()\n            _ => num()\n    7\n"
+        "fn main() -> i32\n    f(0) + f(1) + g as i32\n", 24),
+    # ...of a block arm of a match whose own value nothing reads.
+    "discarded_match_arm_tail": (
+        PRELUDE
+        + "fn f(c: i32) -> i32\n    match c\n        0 =>\n            match c\n"
+        "                0 => pair()\n                _ => num()\n        _ => pass\n    7\n"
+        "fn main() -> i32\n    f(0) + f(1) + g as i32\n", 15),
 }
 
 
