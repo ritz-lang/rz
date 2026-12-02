@@ -1,0 +1,171 @@
+# cmd_fsck: `deckard fsck`, the repository's integrity as `git fsck` reports it.
+#
+# The roots are git's: every ref, and for the main worktree and each linked
+# one its HEAD, every entry of its reflogs and every object its index names.
+# The objects are the shared directory's, so a linked worktree checks the
+# store it reads from. lib/fsck does the checking and prints nothing: this
+# command prints each finding in git's words, an `error:` line to stderr and
+# a missing, broken-link or dangling line to stdout, and exits with git's
+# status.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { is_dir, is_file, list_dir, path_join }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import lib.fsck { fsck }
+import lib.fsck.report { Finding, FsckError, FsckReport }
+import lib.index { Index }
+import lib.index_ext { CacheTree }
+import lib.object.id { HashKind, ObjectId }
+import lib.object.tree { FileMode }
+import lib.refs { HeadValue, RefStore }
+import lib.refs.packed { RefRecord }
+import lib.refs.error { RefError }
+import src.objects { DbError, Found, discover_here, load_index }
+
+const WORKTREES_DIR: StrView = "worktrees"
+const HEAD_FILE: StrView = "HEAD"
+
+# Why `fsck` could not run its check at all. A damaged repository is not an
+# error here: it is a report with findings.
+pub enum FsckCmdError
+    Repo(DbError)               # no repository, or its config is unreadable
+    Refs(RefError)              # a ref could not be read
+    Check(FsckError)            # the object store could not be opened
+
+impl FsckCmdError
+    # One sentence naming what went wrong, for a command's fatal message.
+    pub fn describe(self: FsckCmdError) -> String
+        match self
+            Repo(e) => e.describe()
+            Refs(e) => e.describe()
+            Check(e) => e.describe()
+
+# Whether unreachable objects are printed, as git's `--[no-]dangling`.
+pub enum DanglingLines
+    Show
+    Hide
+
+# The commit a HEAD file names, following a branch through `refs`; None for
+# an unborn branch.
+fn head_tip(head: @RefStore, refs: @RefStore) -> Result<Option<ObjectId>, FsckCmdError>
+    let value: HeadValue = match head.read_head()
+        Ok(v) => v
+        Err(e) => return Err(FsckCmdError.Refs(e))
+    match value
+        Detached(id) => Ok(Some(id))
+        Symbolic(name) =>
+            match refs.resolve(name.as_view())
+                Ok(found) => Ok(found)
+                Err(e) => Err(FsckCmdError.Refs(e))
+
+# True for an index entry that records a submodule's commit, not a blob.
+fn is_gitlink(mode: u32) -> bool
+    match FileMode.from(mode)
+        Some(kind) => kind == FileMode.Submodule
+        None => false
+
+# Every object the index at `git_dir` names: each entry's blob, a gitlink's
+# commit excepted, and each tree its cache-tree extension holds.
+fn index_roots(git_dir: StrView, kind: HashKind, tips: @&Vec<ObjectId>) -> Result<(), FsckCmdError>
+    let index: Index = match load_index(git_dir, kind)
+        Ok(value) => value
+        Err(e) => return Err(FsckCmdError.Repo(e))
+    for i in 0..index.entry_count()
+        match index.entry(i)
+            Some(entry) =>
+                if not is_gitlink(entry.stat.mode)
+                    tips.push(entry.id)
+            None => pass
+    match index.cache_tree()
+        Ok(cached) =>
+            match cached
+                Some(tree) => cache_tree_roots(@tree, tips)
+                None => pass
+        Err(e) => return Err(FsckCmdError.Repo(DbError.BadIndex(e.describe())))
+    Ok(())
+
+# The tree each valid cache-tree node names; an invalidated node names none.
+fn cache_tree_roots(tree: @CacheTree, tips: @&Vec<ObjectId>)
+    for i in 0..tree.count()
+        match tree.node(i)
+            Some(node) =>
+                match node.id
+                    Some(id) => tips.push(id)
+                    None => pass
+            None => pass
+
+# The roots one worktree's directory holds: its HEAD, its reflogs and its
+# index. Branches resolve through `shared`, the refs every worktree shares.
+fn worktree_roots(git_dir: StrView, shared: @RefStore, kind: HashKind,
+                  tips: @&Vec<ObjectId>) -> Result<(), FsckCmdError>
+    let own: RefStore = RefStore.open(git_dir, kind)
+    match head_tip(@own, shared)?
+        Some(id) => tips.push(id)
+        None => pass
+    let logged: Vec<ObjectId> = match own.reflog_ids()
+        Ok(value) => value
+        Err(e) => return Err(FsckCmdError.Refs(e))
+    for i in 0..logged.len()
+        tips.push(logged.get(i))
+    index_roots(git_dir, kind, tips)
+
+# Every root reachability starts from: every ref, and each worktree's HEAD,
+# reflogs and index. A linked worktree's directory with no HEAD is a
+# leftover git also passes over.
+fn collect_tips(found: @Found, kind: HashKind) -> Result<Vec<ObjectId>, FsckCmdError>
+    let shared: RefStore = RefStore.open(found.common(), kind)
+    var tips: Vec<ObjectId> = vec_new<ObjectId>()
+    worktree_roots(found.common(), @shared, kind, @&tips)?
+    let records: Vec<RefRecord> = match shared.list()
+        Ok(value) => value
+        Err(e) => return Err(FsckCmdError.Refs(e))
+    for i in 0..records.len()
+        tips.push(records[i].id)
+
+    let linked: String = path_join(found.common(), WORKTREES_DIR)
+    let names: Vec<String> = match list_dir(linked.as_view())
+        Ok(value) => value
+        Err(e) =>
+            match e
+                Errno.NoEnt => return Ok(tips)
+                _ => return Err(FsckCmdError.Repo(DbError.Io(e)))
+    for i in 0..names.len()
+        let dir: String = path_join(linked.as_view(), names[i].as_view())
+        let head: String = path_join(dir.as_view(), HEAD_FILE)
+        if is_dir(dir.as_view()) and is_file(head.as_view())
+            worktree_roots(dir.as_view(), @shared, kind, @&tips)?
+    Ok(tips)
+
+# Check the repository containing the current directory.
+pub fn check_here() -> Result<FsckReport, FsckCmdError>
+    let found: Found = match discover_here()
+        Ok(value) => value
+        Err(e) => return Err(FsckCmdError.Repo(e))
+    let kind: HashKind = match found.hash_kind()
+        Ok(value) => value
+        Err(e) => return Err(FsckCmdError.Repo(e))
+    let tips: Vec<ObjectId> = collect_tips(@found, kind)?
+    match fsck(found.common(), kind, span_from_vec<ObjectId>(@tips))
+        Ok(report) => Ok(report)
+        Err(e) => Err(FsckCmdError.Check(e))
+
+# Print every finding in git's words and return git's exit status.
+pub fn print_report(report: @FsckReport, dangling: DanglingLines) -> i32
+    let findings: @Vec<Finding> = report.findings()
+    for i in 0..findings.len
+        let finding: Finding = findings.get(i)
+        if finding.is_dangling() and dangling == DanglingLines.Hide
+            continue
+        let line: String = finding.describe()
+        let text: StrView = line.as_view()
+        if finding.is_error()
+            eprint("{text}\n")
+        else
+            print("{text}\n")
+    report.exit_status()

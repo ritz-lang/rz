@@ -1,5 +1,5 @@
 # test/test_packed_store.ritz - the packed object store over `objects/pack`,
-# and the repo's loose-then-packed object read (lib/odb/packed, lib/repo).
+# and the loose-then-packed object read (lib/odb/packed, lib/odb/db).
 #
 # The fixture pairs were written by git 2.53.0 beside a 73-object history.
 # `ofs.manifest` lists every object as `<id> <type> <offset> <size>` in id
@@ -27,7 +27,7 @@ import lib.object.object { ObjectKind }
 import lib.odb.loose { LooseStore }
 import lib.odb.packed { PackedStore }
 import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
-import lib.repo { ObjectReader }
+import lib.odb.db { ObjectDb }
 
 const FIXTURE_PACK: StrView = "test/fixtures/pack/ofs.pack"
 const FIXTURE_IDX: StrView = "test/fixtures/pack/ofs.idx"
@@ -42,12 +42,13 @@ const TRUNCATED_BYTES: i64 = 20  # a pack shorter than its header and trailer
 
 const MISSING_HEX: StrView = "0000000000000000000000000000000000000000"
 
-# One object as the fixture manifest lists it. The last column is the entry's
-# declared size, which for a delta is the delta stream's, so a resolved
-# object's size is not compared with it.
+# One object as the fixture manifest lists it, with the offset of its entry in
+# the pack. The last column is the entry's declared size, which for a delta is
+# the delta stream's, so a resolved object's size is not compared with it.
 struct Row
     id: ObjectId
     kind: ObjectKind
+    offset: i64
 
 # A sandbox holding `.git/objects/pack`, and the git directory path.
 [[test_helper]]
@@ -142,9 +143,11 @@ fn load_manifest(path: StrView) -> Vec<Row>
                 None =>
                     assert false, "the manifest names an object type"
                     ObjectKind.Blob
+            let offset: i64 = words.get(2).parse_i64().unwrap_or(0 - 1)
+            assert offset >= 0, "the manifest names an offset"
             let size: i64 = words.get(3).parse_i64().unwrap_or(0 - 1)
             assert size >= 0, "the manifest names a size"
-            rows.push(Row { id: id, kind: kind })
+            rows.push(Row { id: id, kind: kind, offset: offset })
     rows
 
 [[test]]
@@ -214,6 +217,34 @@ fn test_packed_store_opens_every_pack() -> i32
     remove_dir_all(root.as_view())
     0
 
+# The pack offset the manifest gives `id`.
+[[test_helper]]
+fn manifest_offset(rows: @Vec<Row>, id: ObjectId) -> i64
+    for i in 0..rows.len()
+        if rows.get(i).id.same(id)
+            return rows.get(i).offset
+    assert false, "the manifest names every listed id"
+    0
+
+[[test]]
+fn test_packed_store_lists_ids_in_pack_order() -> i32
+    let git: String = make_git_dir("packed-order")
+    let pack_dir: String = pack_dir_of(git.as_view())
+    install_pack(pack_dir.as_view(), "ofs", FIXTURE_PACK, FIXTURE_IDX)
+    let rows: Vec<Row> = load_manifest(FIXTURE_MANIFEST)
+    match PackedStore.open(git.as_view(), HashKind.Sha1)
+        Ok(store) =>
+            let ids: Vec<ObjectId> = store.object_ids()
+            assert ids.len() == rows.len(), "every id is listed"
+            for i in 1..ids.len()
+                let before: i64 = manifest_offset(@rows, ids.get(i - 1))
+                let after: i64 = manifest_offset(@rows, ids.get(i))
+                assert before < after, "each id is stored after the one before it"
+        Err(_) =>
+            assert false, "the pack opens"
+    let root: String = string_from(path_dirname(git.as_view()))
+    remove_dir_all(root.as_view())
+    0
 
 [[test]]
 fn test_packed_store_read_of_a_missing_id_is_not_found() -> i32
@@ -355,7 +386,29 @@ fn test_packed_store_names_a_stale_index() -> i32
     0
 
 [[test]]
-fn test_repo_reads_loose_then_packed() -> i32
+fn test_packed_store_skipping_broken_keeps_the_good_packs() -> i32
+    let git: String = make_git_dir("packed-skip-broken")
+    let pack_dir: String = pack_dir_of(git.as_view())
+    install_pack(pack_dir.as_view(), "good", OTHER_PACK, OTHER_IDX)
+    install_pack(pack_dir.as_view(), "stale", OTHER_PACK, FIXTURE_IDX)
+    match PackedStore.open(git.as_view(), HashKind.Sha1)
+        Ok(_) =>
+            assert false, "open refuses a directory with a broken pack"
+        Err(_) => pass
+    match PackedStore.open_skipping_broken(git.as_view(), HashKind.Sha1)
+        Ok(store) =>
+            assert store.pack_count() == 1, "only the good pack is open"
+            let rows: Vec<Row> = load_manifest(OTHER_MANIFEST)
+            let ids: Vec<ObjectId> = store.object_ids()
+            assert ids.len() == rows.len(), "the good pack contributes every id"
+        Err(_) =>
+            assert false, "a broken pack is skipped, not an error"
+    let root: String = string_from(path_dirname(git.as_view()))
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_object_db_reads_loose_then_packed() -> i32
     let git: String = make_git_dir("packed-repo")
     let pack_dir: String = pack_dir_of(git.as_view())
     install_pack(pack_dir.as_view(), "ofs", FIXTURE_PACK, FIXTURE_IDX)
@@ -373,7 +426,7 @@ fn test_repo_reads_loose_then_packed() -> i32
             assert false, "the loose store opens"
             packed_id
 
-    match ObjectReader.open(git.as_view(), HashKind.Sha1)
+    match ObjectDb.open(git.as_view(), HashKind.Sha1)
         Ok(repo) =>
             let packed: Vec<ObjectId> = repo.packed_ids()
             assert packed.len() == 73, "the pack names every object"

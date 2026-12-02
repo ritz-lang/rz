@@ -1,0 +1,88 @@
+# pack/base_cache: resolved delta bases kept while reading one pack, under a
+# byte limit.
+#
+# The bodies share one buffer in the order they were stored, so the cache is
+# one allocation and its size is that buffer's length. Offsets come from an
+# untrusted pack, so the map that finds a body is keyed SipHash. When a body
+# would pass the limit, the oldest bodies go and the newest half of the limit
+# stays: a pack read in offset order keeps the bases the next deltas name.
+
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+
+import lib.object.object { ObjectKind }
+
+# One cached body: its pack offset and kind, and where it sits in the buffer.
+pub struct CachedBase
+    offset: i64
+    kind: ObjectKind
+    start: i64
+    len: i64
+
+# The bodies resolved while reading one pack, at most `limit` bytes of them.
+pub struct BaseCache
+    limit: i64
+    bytes: Vec<u8>
+    bases: Vec<CachedBase>          # in the order stored, so in buffer order
+    by_offset: HashMap<i64, i64>    # pack offset to its position in `bases`
+
+impl BaseCache
+    # An empty cache that holds at most `limit` bytes of bodies.
+    pub fn with_limit(limit: i64) -> BaseCache
+        BaseCache {
+            limit: limit,
+            bytes: vec_new<u8>(),
+            bases: vec_new<CachedBase>(),
+            by_offset: hashmap_new<i64, i64>()
+        }
+
+    # The bytes the cached bodies take.
+    pub fn used(self: @BaseCache) -> i64
+        self.bytes.len
+
+    # The body cached for `offset`, if there is one.
+    pub fn lookup(self: @BaseCache, offset: i64) -> Option<CachedBase>
+        match self.by_offset.get(offset)
+            Some(at) => Some(self.bases.get(at))
+            None => None
+
+    # The bytes of `cached`, a view into this cache valid until the next store.
+    pub fn body(self: @BaseCache, cached: CachedBase) -> [u8]
+        span_from_vec<u8>(@self.bytes).slice(cached.start, cached.start + cached.len)
+
+    # Remember `body`, resolved at `offset`. A body over half the limit is not
+    # kept, so one eviction always makes room for the body that caused it.
+    pub fn store(self: @&BaseCache, offset: i64, kind: ObjectKind, body: [u8])
+        let keep: i64 = self.limit / 2
+        if body.len > keep
+            return
+        if self.bytes.len + body.len > self.limit
+            self.keep_newest(keep)
+        let start: i64 = self.bytes.len
+        self.bytes.push_span(body)
+        self.by_offset.insert(offset, self.bases.len)
+        self.bases.push(CachedBase { offset: offset, kind: kind, start: start, len: body.len })
+
+    # Drop the oldest bodies until those left take at most `budget` bytes,
+    # moving the survivors to the front of a new buffer.
+    fn keep_newest(self: @&BaseCache, budget: i64)
+        var first: i64 = self.bases.len
+        var kept: i64 = 0
+        while first > 0 and kept + self.bases.get(first - 1).len <= budget
+            first -= 1
+            kept += self.bases.get(first).len
+        let cut: i64 = self.bytes.len - kept
+
+        var bytes: Vec<u8> = vec_with_cap<u8>(self.bytes.cap())
+        bytes.push_span(span_from_vec<u8>(@self.bytes).slice(cut, self.bytes.len))
+        var bases: Vec<CachedBase> = vec_with_cap<CachedBase>(self.bases.len - first)
+        self.by_offset.clear()
+        for i in first..self.bases.len
+            var moved: CachedBase = self.bases.get(i)
+            moved.start -= cut
+            self.by_offset.insert(moved.offset, bases.len)
+            bases.push(moved)
+        self.bytes = bytes
+        self.bases = bases

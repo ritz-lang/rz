@@ -1,0 +1,287 @@
+# test/test_cmd_fsck.ritz - `deckard fsck` against `git fsck`, the oracle.
+#
+# Each repository is made by real git in a sandbox. The command must exit
+# with git's status on the same repository and print the lines git prints for
+# the same finding, from the main checkout and from a linked worktree.
+
+import ritzlib.fs { mkdir, path_join, remove_dir_all, unlink, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.process { ProcessResult }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, exec_capture, sandbox_path }
+
+import lib.object.id { ObjectId }
+
+const CF_GIT: StrView = "/usr/bin/git"
+const CF_DECKARD: StrView = "./deckard"
+const CF_DIR_MODE: i32 = 493
+const CF_EXIT_USAGE: i32 = 129
+
+# The environment git and deckard run with: no host or system configuration.
+fn cf_env() -> [2]StrView
+    ["GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"]
+
+# A value to hand back after a failed assertion, so the arm still has a type.
+fn cf_empty_capture() -> Captured
+    let status: ProcessResult = ProcessResult { exit_code: -1, signaled: 0, signal: 0 }
+    Captured { status: status, out: vec_new<u8>(), err: vec_new<u8>() }
+
+# Run `bin` with `args` and return what it did, whatever its exit status.
+[[test_helper]]
+fn cf_run(bin: StrView, args: Span<StrView>) -> Captured
+    let env = cf_env()
+    match exec_capture(bin, args, @env, "")
+        Ok(c) => c
+        Err(_) =>
+            assert false, "the child process spawns"
+            cf_empty_capture()
+
+# Run git with `args` and require exit 0.
+[[test_helper]]
+fn cf_git_ok(args: Span<StrView>) -> Captured
+    let c: Captured = cf_run(CF_GIT, args)
+    assert c.status.exit_code == 0, "git exits 0"
+    c
+
+# Run git with `args`, feeding `stdin`, and require exit 0.
+[[test_helper]]
+fn cf_git_stdin(args: Span<StrView>, stdin: StrView) -> Captured
+    let env = cf_env()
+    match exec_capture(CF_GIT, args, @env, stdin.as_bytes())
+        Ok(c) =>
+            assert c.status.exit_code == 0, "git exits 0"
+            c
+        Err(_) =>
+            assert false, "git spawns"
+            cf_empty_capture()
+
+# The ID git printed, trimmed and parsed.
+[[test_helper]]
+fn cf_id(c: @Captured) -> ObjectId
+    match ObjectId.parse(c.output().as_strview().trim())
+        Ok(id) => id
+        Err(_) =>
+            assert false, "git printed an object ID"
+            ObjectId.Sha1([0; 20])
+
+# A scratch repository with one commit of one file.
+[[test_helper]]
+fn cf_make_repo(suffix: StrView) -> String
+    let root: String = sandbox_path("5189", suffix)
+    match mkdir(root.as_view(), CF_DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sandbox directory is created"
+    let init: [3]StrView = ["init", "-q", root.as_view()]
+    let init_cap: Captured = cf_git_ok(@init)
+    let name: [5]StrView = ["-C", root.as_view(), "config", "user.name", "A U Thor"]
+    let name_cap: Captured = cf_git_ok(@name)
+    let email: [5]StrView = ["-C", root.as_view(), "config", "user.email", "a@example.com"]
+    let email_cap: Captured = cf_git_ok(@email)
+    let file: String = path_join(root.as_view(), "f.txt")
+    match write_file(file.as_view(), "hello\n")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the tracked file is written"
+    let add: [4]StrView = ["-C", root.as_view(), "add", "-A"]
+    let add_cap: Captured = cf_git_ok(@add)
+    let commit: [6]StrView = ["-C", root.as_view(), "commit", "-q", "-m", "first"]
+    let commit_cap: Captured = cf_git_ok(@commit)
+    root
+
+# `deckard -C <dir> fsck <flag>`; an empty flag passes none.
+fn cf_deckard_fsck(dir: StrView, flag: StrView) -> Captured
+    if flag.len == 0
+        let args: [3]StrView = ["-C", dir, "fsck"]
+        return cf_run(CF_DECKARD, @args)
+    let args: [4]StrView = ["-C", dir, "fsck", flag]
+    cf_run(CF_DECKARD, @args)
+
+# `git -C <dir> fsck <flag>`; an empty flag passes none.
+fn cf_git_fsck(dir: StrView, flag: StrView) -> Captured
+    if flag.len == 0
+        let args: [3]StrView = ["-C", dir, "fsck"]
+        return cf_run(CF_GIT, @args)
+    let args: [4]StrView = ["-C", dir, "fsck", flag]
+    cf_run(CF_GIT, @args)
+
+# True when `text` holds `line` as a whole line.
+fn cf_has_line(text: StrView, line: StrView) -> bool
+    var rest: StrView = text
+    while rest.len > 0
+        let end: i64 = rest.find_byte(10)
+        if rest.take(end).eq(line)
+            return true
+        if end >= rest.len
+            return false
+        rest = rest.skip(end + 1)
+    false
+
+# `<word> <hex of id>`, a line in git's fsck style.
+fn cf_line(word: StrView, id: ObjectId) -> String
+    let hex: String = id.to_hex()
+    var out: String = string_from(word)
+    out.push_str(" ")
+    out.push_str(hex.as_view())
+    out
+
+[[test]]
+fn test_cmd_fsck_clean_packed_and_loose_repo_exits_zero() -> i32
+    let root: String = cf_make_repo("cmd-fsck-clean")
+    let gc: [4]StrView = ["-C", root.as_view(), "gc", "-q"]
+    let gc_cap: Captured = cf_git_ok(@gc)
+    let file: String = path_join(root.as_view(), "g.txt")
+    match write_file(file.as_view(), "loose after the pack\n")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the second file is written"
+    let add: [4]StrView = ["-C", root.as_view(), "add", "-A"]
+    let add_cap: Captured = cf_git_ok(@add)
+    let commit: [6]StrView = ["-C", root.as_view(), "commit", "-q", "-m", "second"]
+    let commit_cap: Captured = cf_git_ok(@commit)
+
+    let ours: Captured = cf_deckard_fsck(root.as_view(), "--no-dangling")
+    let theirs: Captured = cf_git_fsck(root.as_view(), "--no-dangling")
+    assert ours.status.exit_code == theirs.status.exit_code, "the exit status matches git"
+    assert ours.status.exit_code == 0, "a clean repository exits 0"
+    assert ours.output().len == 0, "a clean repository prints nothing"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_cmd_fsck_prints_a_dangling_blob_unless_told_not_to() -> i32
+    let root: String = cf_make_repo("cmd-fsck-dangling")
+    let args: [5]StrView = ["-C", root.as_view(), "hash-object", "-w", "--stdin"]
+    let hashed: Captured = cf_git_stdin(@args, "nothing reaches this\n")
+    let blob: ObjectId = cf_id(@hashed)
+    let wanted: String = cf_line("dangling blob", blob)
+
+    let ours: Captured = cf_deckard_fsck(root.as_view(), "")
+    let theirs: Captured = cf_git_fsck(root.as_view(), "")
+    assert ours.status.exit_code == theirs.status.exit_code, "the exit status matches git"
+    assert ours.status.exit_code == 0, "dangling alone is not an error"
+    assert cf_has_line(theirs.output().as_strview(), wanted.as_view()), "git names it dangling"
+    assert cf_has_line(ours.output().as_strview(), wanted.as_view()), "we name it as git does"
+
+    let quiet: Captured = cf_deckard_fsck(root.as_view(), "--no-dangling")
+    assert quiet.status.exit_code == 0, "--no-dangling still exits 0"
+    assert quiet.output().len == 0, "--no-dangling prints no dangling line"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_cmd_fsck_reports_a_missing_tree_as_git_does() -> i32
+    let root: String = cf_make_repo("cmd-fsck-missing")
+    let rev: [4]StrView = ["-C", root.as_view(), "rev-parse", "HEAD^{tree}"]
+    let rev_cap: Captured = cf_git_ok(@rev)
+    let tree: ObjectId = cf_id(@rev_cap)
+    let git_dir: String = path_join(root.as_view(), ".git")
+    let index: String = path_join(git_dir.as_view(), "index")
+    match unlink(index.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the index is removed"
+    let hex: String = tree.to_hex()
+    let objects: String = path_join(git_dir.as_view(), "objects")
+    let fanout: String = path_join(objects.as_view(), hex.as_view().take(2))
+    let object: String = path_join(fanout.as_view(), hex.as_view().skip(2))
+    match unlink(object.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the tree object is removed"
+    let wanted: String = cf_line("missing tree", tree)
+
+    let ours: Captured = cf_deckard_fsck(root.as_view(), "--no-dangling")
+    let theirs: Captured = cf_git_fsck(root.as_view(), "--no-dangling")
+    assert ours.status.exit_code == theirs.status.exit_code, "the exit status matches git"
+    assert ours.status.exit_code == 2, "a missing object is exit 2"
+    assert cf_has_line(theirs.output().as_strview(), wanted.as_view()), "git names the missing tree"
+    assert cf_has_line(ours.output().as_strview(), wanted.as_view()), "we name it as git does"
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_cmd_fsck_runs_from_a_linked_worktree() -> i32
+    let root: String = cf_make_repo("cmd-fsck-worktree")
+    let gc: [4]StrView = ["-C", root.as_view(), "gc", "-q"]
+    let gc_cap: Captured = cf_git_ok(@gc)
+    let linked: String = path_join(root.as_view(), "linked")
+    let add: [6]StrView = ["-C", root.as_view(), "worktree", "add", "-q", linked.as_view()]
+    let add_cap: Captured = cf_git_ok(@add)
+
+    let ours: Captured = cf_deckard_fsck(linked.as_view(), "--no-dangling")
+    let theirs: Captured = cf_git_fsck(linked.as_view(), "--no-dangling")
+    assert ours.status.exit_code == theirs.status.exit_code, "the exit status matches git"
+    assert ours.status.exit_code == 0, "the shared objects are found and clean"
+    assert ours.output().len == 0, "nothing is reported"
+    remove_dir_all(root.as_view())
+    0
+
+# How many lines `text` holds.
+fn cf_line_count(text: StrView) -> i64
+    var count: i64 = 0
+    for i in 0..text.len
+        if text.get(i) == 10
+            count += 1
+    count
+
+# Write `text` to `name` under `dir`.
+[[test_helper]]
+fn cf_write(dir: StrView, name: StrView, text: StrView)
+    let path: String = path_join(dir, name)
+    match write_file(path.as_view(), text)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the file is written"
+
+[[test]]
+fn test_cmd_fsck_roots_are_gits_reflogs_indexes_and_worktree_heads() -> i32
+    let root: String = cf_make_repo("cmd-fsck-roots")
+    # Only the reflog still reaches the commit an amend replaced.
+    cf_write(root.as_view(), "f.txt", "amended\n")
+    let add: [4]StrView = ["-C", root.as_view(), "add", "-A"]
+    let add_cap: Captured = cf_git_ok(@add)
+    let amend: [7]StrView = ["-C", root.as_view(), "commit", "-q", "--amend", "-m", "amended"]
+    let amend_cap: Captured = cf_git_ok(@amend)
+    # Only the index reaches a staged blob.
+    cf_write(root.as_view(), "s.txt", "staged\n")
+    let stage: [4]StrView = ["-C", root.as_view(), "add", "s.txt"]
+    let stage_cap: Captured = cf_git_ok(@stage)
+    # Only a linked worktree's HEAD reaches its detached commit.
+    let linked: String = path_join(root.as_view(), "linked")
+    let wt: [7]StrView = ["-C", root.as_view(), "worktree", "add", "-q", "--detach",
+                          linked.as_view()]
+    let wt_cap: Captured = cf_git_ok(@wt)
+    cf_write(linked.as_view(), "w.txt", "in the worktree\n")
+    let wt_add: [4]StrView = ["-C", linked.as_view(), "add", "-A"]
+    let wt_add_cap: Captured = cf_git_ok(@wt_add)
+    let wt_commit: [6]StrView = ["-C", linked.as_view(), "commit", "-q", "-m", "detached"]
+    let wt_commit_cap: Captured = cf_git_ok(@wt_commit)
+    # And one object nothing reaches.
+    let hash: [5]StrView = ["-C", root.as_view(), "hash-object", "-w", "--stdin"]
+    let hashed: Captured = cf_git_stdin(@hash, "nothing reaches this\n")
+
+    let ours: Captured = cf_deckard_fsck(root.as_view(), "")
+    let theirs: Captured = cf_git_fsck(root.as_view(), "")
+    assert ours.status.exit_code == theirs.status.exit_code, "the exit status matches git"
+    let git_text: StrView = theirs.output().as_strview()
+    let our_text: StrView = ours.output().as_strview()
+    assert cf_line_count(git_text) >= 1, "git names the unreached blob"
+    assert cf_line_count(our_text) == cf_line_count(git_text), "as many lines as git"
+    var rest: StrView = git_text
+    while rest.len > 0
+        let end: i64 = rest.find_byte(10)
+        assert cf_has_line(our_text, rest.take(end)), "each line git prints"
+        rest = if end >= rest.len then "" else rest.skip(end + 1)
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_cmd_fsck_refuses_an_unknown_option() -> i32
+    let root: String = cf_make_repo("cmd-fsck-usage")
+    let ours: Captured = cf_deckard_fsck(root.as_view(), "--bogus")
+    assert ours.status.exit_code == CF_EXIT_USAGE, "an unknown option is a usage error"
+    remove_dir_all(root.as_view())
+    0

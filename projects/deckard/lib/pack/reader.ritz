@@ -30,6 +30,7 @@ import squeeze.decompress { SqueezeError, zlib_decode }
 import lib.object.id { HashKind, ObjectId }
 import lib.object.object { MAX_OBJECT_BYTES, Object, ObjectKind, decode_object, hash_object }
 import lib.odb.store { ObjectBuf }
+import lib.pack.base_cache { BaseCache }
 import lib.pack.delta { DeltaError, apply }
 import lib.pack.idx { PackEntry }
 import lib.pack.mapped { MapError, MappedFile }
@@ -50,8 +51,9 @@ pub const MAX_PACK_OBJECTS: i64 = 268435456
 # A delta chain deeper than git's repack depth is an error, not a loop.
 pub const MAX_DELTA_DEPTH: i64 = 50
 
-# Resolved bases kept while reading one pack; past this they are recomputed.
-pub const DELTA_CACHE_BYTES: i64 = 16777216
+# Resolved bases kept while reading one pack, git's default
+# `core.deltaBaseCacheLimit`; past it the oldest are recomputed when named.
+pub const DELTA_CACHE_BYTES: i64 = 100663296
 
 # Git's 3-bit object types; 5 is reserved, and a delta names its base below.
 const TYPE_COMMIT: i64 = 1
@@ -287,7 +289,7 @@ impl PackFile
             Err(_) => return Err(PackError.Collision)
         if not computed.same(expected)
             return Err(PackError.HashMismatch(expected, computed))
-        buf.set(resolved.kind.encode(body))
+        buf.fill(resolved.kind, body)
         match decode_object(buf.view())
             Ok(obj) => Ok(obj)
             Err(_) => Err(PackError.CorruptObject)
@@ -501,45 +503,6 @@ struct Resolved
     kind: ObjectKind
     body: Vec<u8>
 
-# A resolved entry kept for reuse while reading a pack: `start` and `len` view
-# `BaseCache.bytes` rather than pointing into it.
-struct CachedBase
-    offset: i64
-    kind: ObjectKind
-    start: i64
-    len: i64
-
-# Resolved bases, with one buffer so the whole cache is one allocation. Past
-# DELTA_CACHE_BYTES a body is not stored and is simply resolved again.
-struct BaseCache
-    bytes: Vec<u8>
-    bases: Vec<CachedBase>
-
-impl BaseCache
-    fn new() -> BaseCache
-        BaseCache { bytes: vec_new<u8>(), bases: vec_new<CachedBase>() }
-
-    # The cached entry at `offset`, if it fits.
-    fn lookup(self: @BaseCache, offset: i64) -> Option<CachedBase>
-        for i in 0..self.bases.len
-            let base: CachedBase = self.bases.get(i)
-            if base.offset == offset
-                return Some(base)
-        None
-
-    # The body `cached` names, a view into this cache.
-    fn body(self: @BaseCache, cached: CachedBase) -> [u8]
-        span_from_vec<u8>(@self.bytes).slice(cached.start, cached.start + cached.len)
-
-    # Remember the body resolved at `offset`, unless the cache would pass its
-    # byte cap.
-    fn store(self: @&BaseCache, offset: i64, kind: ObjectKind, body: [u8])
-        if self.bytes.len + body.len > DELTA_CACHE_BYTES
-            return
-        let start: i64 = self.bytes.len
-        self.bytes.push_span(body)
-        self.bases.push(CachedBase { offset: offset, kind: kind, start: start, len: body.len })
-
 # A mapping failure as the pack reader's error.
 fn pack_error_of(e: MapError) -> PackError
     match e
@@ -597,7 +560,7 @@ fn parse_pack(
         data_end: data_end,
         entries: entries,
         offsets: offsets,
-        cache: BaseCache.new()
+        cache: BaseCache.with_limit(DELTA_CACHE_BYTES)
     })
 
 # True when `map` starts with the pack signature.

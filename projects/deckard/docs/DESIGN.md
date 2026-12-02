@@ -21,8 +21,8 @@ and exit codes are under `src/`. A package that already does a job keeps it.
 | Layer | Files | Job | Depends on |
 |---|---|---|---|
 | object | `lib/object/id.ritz`, `tree.ritz`, `commit.ritz`, `tag.ritz` | `ObjectId`, the four kinds, byte-exact codecs | cryptosec (K1 #5184, SHA-256), `ritzlib` |
-| odb | `lib/odb/store.ritz`, `loose.ritz`, `packed.ritz` | one `ObjectStore` trait over loose and packed stores | `lib/object`, squeeze (G3 #5174) |
-| pack | `lib/pack/idx.ritz`, `reader.ritz`, `delta.ritz`, `writer.ritz` | idx v2 lookup, pack read, delta codec, pack writing | `lib/object`, `ritzlib.mapping` |
+| odb | `lib/odb/store.ritz`, `loose.ritz`, `packed.ritz`, `db.ritz` | one `ObjectStore` trait over loose and packed stores; `ObjectDb` reads loose, then packed | `lib/object`, squeeze (G3 #5174) |
+| pack | `lib/pack/idx.ritz`, `reader.ritz`, `base_cache.ritz`, `delta.ritz`, `writer.ritz` | idx v2 lookup, pack read, the bounded delta-base cache, delta codec, pack writing | `lib/object`, `ritzlib.mapping` |
 | index | `lib/index.ritz` | `.git/index` v2/v3/v4 read and write, extensions preserved | `lib/object` |
 | refs | `lib/refs.ritz` | loose refs, `packed-refs`, `HEAD`, reflogs, name validation | `lib/object` |
 | config | `lib/config.ritz` | `.git/config` and `~/.gitconfig`, includes, comments kept | `ritzlib` |
@@ -432,7 +432,7 @@ Named caps:
 | `MAX_OBJECT_BYTES` | 2147483647 | the most Deckard inflates or resolves for one object; a larger declared size is an error, not an allocation |
 | `MAX_PACK_OBJECTS` | 2^28 | the header count is a memory request |
 | `MAX_DELTA_DEPTH` | 50 | git's repack depth; a deeper chain is an error, not a loop |
-| `DELTA_CACHE_BYTES` | 16 MiB | bound on resolved bases kept while reading a pack |
+| `DELTA_CACHE_BYTES` | 96 MiB | bound on resolved bases kept while reading a pack, git's `core.deltaBaseCacheLimit`; when full the oldest go and the newest half stays |
 | `MAX_PKT_LEN` | 65520 | pkt-line's hard maximum, header included |
 | `MAX_REF_NAME` | 1024 | a ref name from a wire or a file |
 | `MAX_CONFIG_INCLUDE_DEPTH` | 10 | matches git's include limit |
