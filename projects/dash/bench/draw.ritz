@@ -1,0 +1,151 @@
+# bench/draw.ritz - the host draw path at a 1920x1080 terminal
+#
+# One timed call does what the loop does after each sample: render the View
+# into a Frame at the terminal's grid, then turn that Frame into the ANSI the
+# app writes. The View is built once in setup, outside the timed span, so the
+# bench measures drawing, not /proc.
+#
+# The grid is the Prism tile's at 1920x1080 (144 by 36 cells with the large
+# face), with a busy host's forty processes and a network pane.
+
+import ritzlib.fd { Fd, fd_open }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { Ipv4Addr }
+import ritzlib.option { Option }
+import ritzlib.string { string_from }
+import ritzlib.termsession { TermOut, term_out }
+
+import ritzunit.bench { Bencher, iter_state }
+
+import lib.counters { CpuLine, CpuTimes, Traffic }
+import lib.grid { Frame, Size }
+import lib.host { view_between }
+import lib.sample { LinkSnap, ProcSnap, Sample }
+import lib.screen { render }
+import lib.view { View }
+
+const COLS: i64 = 144
+const ROWS: i64 = 36
+
+# The number of CPUs the fixture host has: enough gauge rows to fill a
+# 1080p screen's left half the way a many-core machine does.
+const CPUS: i64 = 8
+
+# The process table's rows, so the table is full.
+const PROCS: i64 = 40
+
+# One reading of a many-core host: every CPU at `busy` jiffies, one link.
+fn sample_of(busy: i64) -> Sample
+    var cpus: Vec<CpuLine> = vec_new<CpuLine>()
+    var total: CpuTimes = CpuTimes.zero()
+    for i in 0..CPUS
+        let times = CpuTimes {
+            user: busy, nice: 0, system: busy, idle: 800, iowait: 0,
+            irq: 0, softirq: 0, steal: 0,
+        }
+        cpus.push(CpuLine { id: i, times: times })
+        total = total.plus(@times)
+    var links: Vec<LinkSnap> = vec_new<LinkSnap>()
+    links.push(LinkSnap {
+        name: string_from("eth0"),
+        addrs: vec_new<Ipv4Addr>(),
+        traffic: Traffic { rx_bytes: 120000, rx_packets: 400, tx_bytes: 240000, tx_packets: 800 },
+    })
+    Sample {
+        cpus: cpus,
+        total: total,
+        mem_total_kb: 16777216,
+        mem_used_kb: 8388608,
+        procs: vec_new<ProcSnap>(),
+        links: links,
+    }
+
+# A view of two readings of a many-core host: each CPU a different
+# busyness, forty processes of varied load, one link with an address.
+fn sample_view() -> View
+    var prev = sample_of(100)
+    var next = sample_of(150)
+    for i in 0..PROCS
+        prev.procs.push(fixture_proc(i, 100))
+        next.procs.push(fixture_proc(i, 100 + (i * 37) % 900))
+    prev.links[0].addrs.push(Ipv4Addr.from_octets([10, 0, 0, 5]))
+    next.links[0].addrs.push(Ipv4Addr.from_octets([10, 0, 0, 5]))
+    view_between(@prev, @next)
+
+fn fixture_proc(i: i64, cpu: i64) -> ProcSnap
+    var name = string_from("worker-")
+    name.push_i64(i)
+    ProcSnap { pid: 1000 + i, name: name, utime: cpu, stime: 0, rss_pages: 100 + i * 17 }
+
+# The screen under test: its View, the Frame an ANSI-only call writes, and
+# the output buffer and sink the app draws through.
+struct DrawState
+    view: View
+    frame: Frame
+    out: TermOut
+    sink: Fd
+
+fn draw_state_new() -> Option<DrawState>
+    let view = sample_view()
+    let frame = render(@view, Size { cols: COLS, rows: ROWS })
+    # /dev/null, so one timed call includes the app's single write per frame
+    # and leaves no output behind.
+    let sink: Fd = match fd_open("/dev/null", O_WRONLY + O_CLOEXEC, 0)
+        Ok(f) => f
+        Err(_) => return None
+    Some(DrawState { view: view, frame: frame, out: term_out(), sink: sink })
+
+# The screen from the View: geometry, per-cell writes and the blank fill.
+fn render_only(st: @&DrawState)
+    let frame = render(@st.view, Size { cols: COLS, rows: ROWS })
+    if frame.cols() == 0
+        pass
+
+# A Frame's ANSI: the per-row runs, SGR state and buffer copies.
+fn ansi_only(st: @&DrawState)
+    let text = st.frame.to_ansi()
+    if text.len() == 0
+        pass
+
+# The whole host draw path as the app runs it: one Frame built, its ANSI
+# written into the output buffer, and the buffer flushed once.
+fn draw_full(st: @&DrawState)
+    let frame = render(@st.view, Size { cols: COLS, rows: ROWS })
+    st.out.cursor_to(1, 1)
+    st.out.clear_screen()
+    frame.write_ansi(@&st.out)
+    match st.out.flush(st.sink.raw())
+        Ok(_) => pass
+        Err(_) => pass
+
+# An empty Frame at the terminal's size: one allocation and the blank fill.
+fn frame_new_only(st: @&DrawState)
+    let frame = Frame.new(Size { cols: COLS, rows: ROWS })
+    if frame.cols() == 0
+        pass
+
+# The state, or a message when /dev/null could not be opened. A run without
+# it reports no measurement rather than trapping.
+fn with_state(b: @&Bencher, routine: fn(@&DrawState))
+    match draw_state_new()
+        Some(st) =>
+            var state = st
+            iter_state<DrawState>(b, @&state, routine)
+        None =>
+            print("bench draw: cannot open /dev/null\n")
+
+[[bench]]
+fn render_screen(b: @&Bencher)
+    with_state(b, render_only)
+
+[[bench]]
+fn ansi_screen(b: @&Bencher)
+    with_state(b, ansi_only)
+
+[[bench]]
+fn draw_screen(b: @&Bencher)
+    with_state(b, draw_full)
+
+[[bench]]
+fn blank_frame(b: @&Bencher)
+    with_state(b, frame_new_only)
