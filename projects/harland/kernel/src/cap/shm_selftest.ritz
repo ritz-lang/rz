@@ -7,8 +7,10 @@
 # last handle unmaps that process only; when one process exits, the
 # other keeps its mapping and the pages stay allocated; retiring an object
 # nobody maps posts PEER_CLOSE to the holder and reclaims it at once
-# (#4729); and ShmMap of a retired object maps nothing and drops the
-# caller's handle (#4728).
+# (#4729); ShmMap of a retired object maps nothing and drops the
+# caller's handle (#4728); and a close-on-drop object (a resolver exchange)
+# is retired, with PEER_CLOSE to the other holder, when one holder revokes
+# its last handle.
 #
 # The two processes are what the kernel builds for a CPL-3 process (D8 =
 # (b)): a capability table and an isolated user PML4 each. The test drives
@@ -21,7 +23,7 @@
 import ritzlib.option
 import mm.pmm { PAGE_SIZE, pmm_get_free_pages, pmm_range_has_free }
 import mm.vmm { PTE_PRESENT, PTE_WRITABLE, PTE_USER, PTE_WRITE_THROUGH, PTE_CACHE_DISABLE, PTE_NO_EXECUTE, PTE_DEVICE, PTE_SHM, PTE_ADDR_MASK, DRV_RING_BASE, vmm_create_user_pml4, vmm_free_pml4, vmm_pte_in, vmm_nx_flag, phys_to_virt }
-import mm.shm { shm_create, shm_destroy, shm_page, shm_map_count, shm_retire, shm_exists }
+import mm.shm { shm_create, shm_destroy, shm_page, shm_map_count, shm_retire, shm_exists, shm_set_close_on_drop }
 import proc.waitset { shm_latch_bits }
 import driver_abi.wait { EVENT_PEER_CLOSE }
 import syscall.errno { Errno }
@@ -47,6 +49,7 @@ var g_pml4_a: u64 = 0
 var g_pml4_b: u64 = 0
 var g_obj: u64 = 0
 var g_obj2: u64 = 0
+var g_obj3: u64 = 0
 
 fn shm_pack(h: CapHandle) -> u64
     return (h.index as u64) | ((h.generation as u64) << 32)
@@ -174,6 +177,23 @@ fn shm_map_steps() -> i32
         return 29
     if sys_shm_map(SHM_PID_B, g_pml4_b, late) != Errno.Perm as i64
         return 30
+    # A close-on-drop object: A (a new process, the first having exited)
+    # revokes its last handle and B, which still holds one, sees
+    # PEER_CLOSE; the object is retired and, mapped by nobody, reclaimed
+    if cap_table_alloc(SHM_PID_A) == 0 as *CapTable
+        return 32
+    g_obj3 = shm_create(1).unwrap_or(0)
+    if g_obj3 == 0 or not shm_set_close_on_drop(g_obj3)
+        return 32
+    let a3: u64 = shm_granted(SHM_PID_A, g_obj3)
+    let b3: u64 = shm_granted(SHM_PID_B, g_obj3)
+    if shm_invalid(a3) or shm_invalid(b3) or sys_cap_revoke(SHM_PID_A, a3) != 0
+        return 33
+    if shm_exists(g_obj3) or shm_latch_bits(g_obj3, SHM_PID_B as u64) != EVENT_PEER_CLOSE
+        return 34
+    g_obj3 = 0
+    if sys_cap_revoke(SHM_PID_B, b3) != 0
+        return 35
     return 0
 
 # 0 on pass, else the number of the step that failed (an i32 for the boot
@@ -183,6 +203,7 @@ pub fn shm_map_selftest() -> i32
     let base: u64 = pmm_get_free_pages()
     g_obj = 0
     g_obj2 = 0
+    g_obj3 = 0
     if cap_table_alloc(SHM_PID_A) == 0 as *CapTable
         return 1
     if cap_table_alloc(SHM_PID_B) == 0 as *CapTable
@@ -206,7 +227,8 @@ pub fn shm_map_selftest() -> i32
     g_pml4_b = 0
     let freed: bool = g_obj == 0 or shm_destroy(g_obj)
     let freed2: bool = g_obj2 == 0 or shm_destroy(g_obj2)
-    if step == 0 and not (freed and freed2)
+    let freed3: bool = g_obj3 == 0 or shm_destroy(g_obj3)
+    if step == 0 and not (freed and freed2 and freed3)
         step = 27
     if step == 0 and pmm_get_free_pages() != base
         step = 28
