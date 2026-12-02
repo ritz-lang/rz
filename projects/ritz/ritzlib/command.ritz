@@ -30,6 +30,9 @@
 #
 # memory_limit(bytes) caps the child's address space (RLIMIT_AS) before it
 # execs; it is Linux-only (Harland spawn is Err(Other(38)) with a limit set).
+# controlling_terminal() starts the child in a session of its own with its
+# stdin, a terminal, as its controlling terminal, as a terminal emulator or
+# a test driving a program on a pty needs; also Linux-only.
 #
 # The child gets exactly fds 0-2 as set, and no other fd of the caller's: on
 # Harland a spawned child has only those; on Linux ritzlib.fd's pipe() makes
@@ -77,6 +80,7 @@ pub struct Command
     args: Span<StrView>
     stdio: SpawnStdio
     memory_limit_bytes: i64    # 0: no limit (Linux only)
+    own_terminal: bool         # stdin becomes the child's controlling terminal
 
 # A started program: wait() collects its exit code, once.
 pub struct Child
@@ -91,6 +95,7 @@ pub fn command(path: StrView, args: Span<StrView>) -> Command
         args: args,
         stdio: SpawnStdio { stdin: 0, stdout: 1, stderr: 2 },
         memory_limit_bytes: 0,
+        own_terminal: false,
     }
 
 # Methods (S-IMPL-1): a Command is the subject of its setup and its spawn.
@@ -114,6 +119,14 @@ impl Command
     pub fn memory_limit(self: @&Command, bytes: i64)
         self.memory_limit_bytes = bytes
 
+    # Start the child in a new session with its stdin, which must be a
+    # terminal (a pty's slave, say), as its controlling terminal: it then
+    # gets the terminal's signals, SIGWINCH and Ctrl-C among them. A stdin
+    # that is not a terminal makes the child exit 127 before it execs. Linux
+    # only: spawn returns Err(Other(38)) on Harland when this is set.
+    pub fn controlling_terminal(self: @&Command)
+        self.own_terminal = true
+
     # Start the program; it runs alongside the caller. Ok(the Child), or the
     # Errno it could not start with (see the module header).
     pub fn spawn(self: @Command) -> Result<Child, Errno>
@@ -126,7 +139,8 @@ impl Command
         let pathp: *u8 = path.as_ptr()
         if pathp == null
             return Err(Errno.NoMem)
-        command_start(pathp, @&argv, self.args.len, self.stdio, self.memory_limit_bytes)
+        command_start(pathp, @&argv, self.args.len, self.stdio, self.memory_limit_bytes,
+                      self.own_terminal)
 
 impl Child
     # The child's process id.
@@ -259,7 +273,8 @@ fn command_start(
     argv: @&CStrVec,
     argc: i64,
     stdio: SpawnStdio,
-    memory_limit_bytes: i64
+    memory_limit_bytes: i64,
+    own_terminal: bool
 ) -> Result<Child, Errno>
     let acc: i32 = sys_access(path, X_OK)
     if acc < 0
@@ -282,6 +297,11 @@ fn command_start(
             sys_dup2(stdio.stdout, 1)
         if stdio.stderr != 2
             sys_dup2(stdio.stderr, 2)
+        if own_terminal
+            if syscall0(SYS_SETSID) < 0
+                sys_exit(127)
+            if sys_ioctl(0, TIOCSCTTY, null) < 0
+                sys_exit(127)
         sys_execve(path, argv.ptrs.as_ptr(), envp.ptrs.as_ptr())
         sys_exit(127)
     Ok(Child { pid: pid, waited: false })
@@ -333,10 +353,11 @@ fn command_start(
     argv: @&CStrVec,
     argc: i64,
     stdio: SpawnStdio,
-    memory_limit_bytes: i64
+    memory_limit_bytes: i64,
+    own_terminal: bool
 ) -> Result<Child, Errno>
-    if memory_limit_bytes > 0
-        return Err(Errno.Other(38))     # ENOSYS: no setrlimit on Harland
+    if memory_limit_bytes > 0 or own_terminal
+        return Err(Errno.Other(38))     # ENOSYS: no setrlimit or TIOCSCTTY on Harland
     var rec: SpawnStdio = stdio
     let rc: i64 = syscall4(SYS_SPAWN_IO, path as i64, argv.ptrs.as_ptr() as i64, argc, @rec as i64)
     if rc < 0

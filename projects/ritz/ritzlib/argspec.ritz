@@ -82,12 +82,22 @@ pub struct ArgSpec
     pos_help: StrView
     pos_min: i64
     pos_max: i64            # ARGS_UNLIMITED: no upper bound
+    stop_at_positional: bool    # the first positional ends the options
 
 pub fn argspec_new(program: StrView, about: StrView) -> ArgSpec
     let flags = vec_new<ArgFlag>()
     let no_name = strview_empty()
     let no_help = strview_empty()
-    let spec = ArgSpec { program: program, about: about, flags: flags, pos_name: no_name, pos_help: no_help, pos_min: 0, pos_max: 0 }
+    let spec = ArgSpec {
+        program: program,
+        about: about,
+        flags: flags,
+        pos_name: no_name,
+        pos_help: no_help,
+        pos_min: 0,
+        pos_max: 0,
+        stop_at_positional: false
+    }
     spec
 
 fn argflag_new(short: u8, long: StrView, value_name: StrView, help: StrView, takes_value: bool, has_default: bool, default: StrView) -> ArgFlag
@@ -114,6 +124,13 @@ impl ArgSpec
         self.pos_help = help
         self.pos_min = min
         self.pos_max = max
+
+    # End option parsing at the first positional argument: it and every
+    # argument after it are positionals, `-x` and `--` included, as getopt
+    # does for a leading '+'.  For a command that runs another command
+    # (`remote HOST ls -l`).  Without this call options and positionals mix.
+    pub fn stop_at_positional(self: @&ArgSpec)
+        self.stop_at_positional = true
 
     # The compiler frees the Vec fields at scope end (AGAST #2159); this leaves
     # the spec empty, and is safe to call on any spec.  Not named `drop`:
@@ -209,12 +226,19 @@ pub struct ArgSlot
     present: bool
     value: StrView          # empty for a switch
 
+# One option as given on the command line: the spec option it names, and
+# its value (empty for a switch).
+pub struct ArgOccurrence
+    flag: i64               # index into ArgSpec.flags
+    value: StrView
+
 # The outcome of a successful ArgSpec.parse.  Borrows the spec (a raw
 # pointer, so the compiler doesn't drop the caller's flags), so the spec must
 # outlive it; its own Vecs are freed at scope end.
 pub struct ParsedArgs
     spec: *ArgSpec        # borrowed: the result shares the spec (no copy)
-    slots: Vec<ArgSlot>
+    slots: Vec<ArgSlot>   # the last occurrence of each option
+    given: Vec<ArgOccurrence>   # every occurrence, in command-line order
     positionals: Vec<StrView>
 
 fn argslot_new(present: bool, value: StrView) -> ArgSlot
@@ -227,12 +251,14 @@ fn parsed_new(spec: @ArgSpec) -> ParsedArgs
     while i < spec.flags.len
         slots.push(argslot_new(false, strview_empty()))
         i += 1
+    let given = vec_new<ArgOccurrence>()
     let positionals = vec_new<StrView>()
-    let p = ParsedArgs { spec: spec, slots: slots, positionals: positionals }
+    let p = ParsedArgs { spec: spec, slots: slots, given: given, positionals: positionals }
     p
 
 fn record(p: @&ParsedArgs, idx: i64, value: StrView)
     p.slots.set(idx, argslot_new(true, value))
+    p.given.push(ArgOccurrence { flag: idx, value: value })
 
 # `--name` or `--name=value` at args[i]; `--name VALUE` also reads args[i+1]
 # (the caller skips it — see long_takes_next).  Some(error) on failure.
@@ -319,6 +345,8 @@ fn parse_into(spec: @ArgSpec, args: Span<StrView>, p: @&ParsedArgs) -> Option<Ar
         let arg = args.get(i)
         if only_positionals or is_option(arg) == false
             p.positionals.push(arg)
+            if spec.stop_at_positional
+                only_positionals = true
             i += 1
         else if is_double_dash(arg)
             only_positionals = true
@@ -487,7 +515,36 @@ impl ParsedArgs
     # end; this leaves the result empty.  Not named `drop` (#4445).
     pub fn deinit(self: @&ParsedArgs)
         self.slots.len = 0
+        self.given.len = 0
         self.positionals.len = 0
+
+    # Every value given for the value option `name`, in command-line order,
+    # for an option that may repeat (`-o A -o B`).  A default is not a given
+    # value; empty for an unknown name, a switch, or an option not given.
+    # The views point into the parsed arguments; the Vec is the caller's.
+    pub fn values(self: @ParsedArgs, name: StrView) -> Vec<StrView>
+        var out = vec_new<StrView>()
+        let idx = find_index(@*self.spec, name)
+        if idx < 0 or not flag_takes_value(@*self.spec, idx)
+            return out
+        for i in 0..self.given.len
+            let g = self.given.get(i)
+            if g.flag == idx
+                out.push(g.value)
+        out
+
+    # How many times option `name` (a switch or a value option) was given:
+    # `-vvv` is 3, `-v --verbose` is 2.  0 for an unknown name.
+    pub fn count(self: @ParsedArgs, name: StrView) -> i64
+        let idx = find_index(@*self.spec, name)
+        if idx < 0
+            return 0
+        var n: i64 = 0
+        for i in 0..self.given.len
+            let g = self.given.get(i)
+            if g.flag == idx
+                n += 1
+        n
 
 # The dashes of the spec option `name` resolves to (see find_index): "-"
 # for a one-byte name that is not a long name (a short option), else "--".

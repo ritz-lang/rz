@@ -2,8 +2,8 @@
 #
 # A throwaway OpenSSH sshd on 127.0.0.1 authorizes a generated ed25519 key.
 # The client logs in, opens a session channel and runs a command: its stdout
-# and stderr come back on their own streams and its exit status (or 128 +
-# the signal that killed it) is the exit code. The same run through the
+# and stderr come back on their own streams and its exit status (or 255 for
+# a signal, as OpenSSH's ssh) is the exit code. The same run through the
 # `ssh` binary exits with the remote status. Nothing leaves the host; if
 # sshd or ssh-keygen is missing the test says so and does not pass silently.
 
@@ -26,7 +26,8 @@ import ssh.userauth { AuthIdentity, AuthOptions }
 
 import test.support.sshd {
     MAX_ROUNDS, PRIVATE_DIR_MODE, RECV_BYTES, Sshd, SystemRng, connect,
-    file_identity, find_tool, missing, path_in, start_publickey_sshd
+    file_identity, find_tool, missing, path_in, read_text, start_publickey_sshd,
+    write_text
 }
 
 # What one remote command produced.
@@ -135,7 +136,7 @@ fn run_exec(port: i32, user: StrView, key: StrView, command: StrView) -> Run
                         assert false, "a publickey login never asks for a password"
                     ClientEvent.InfoRequest(_) =>
                         assert false, "a publickey login never gets an INFO_REQUEST"
-                    ClientEvent.HostKeyUnknown(_) => pass
+                    ClientEvent.HostKeyUnknown(_, _) => pass
                     ClientEvent.Failed(_, _) =>
                         assert false, "the authorized key logs in"
                     ClientEvent.Disconnected(_, description) =>
@@ -217,7 +218,7 @@ fn test_exec_separates_stderr_and_reports_a_signal() -> i32
     assert run.closed, "the channel closes"
     assert bytes_equal(@run.stdout, "out"), "stdout"
     assert bytes_equal(@run.stderr, "err"), "stderr on its own stream"
-    assert run.exit_code == 143, "SIGTERM is 128 + 15"
+    assert run.exit_code == 255, "a killed command exits 255, as OpenSSH's ssh"
     0
 
 # The built `ssh` binary, by a path relative to the package.
@@ -257,8 +258,19 @@ fn test_ssh_binary_exits_with_the_remote_status() -> i32
     format_into(@&port, "{server.sshd.port}")
     var target: String = string_new()
     format_into(@&target, "{user}@127.0.0.1")
-    let args: [6]StrView = ["-p", port.as_view(), "-i", server.client_key.as_view(),
-                            target.as_view(), "printf x; exit 3"]
+    # Trust sshd's key up front: a first contact's notice would join the
+    # output, which exec_capture merges.
+    let host_pub: String = read_text(path_in(dir.as_view(), "host_ed25519.pub").as_view())
+    let known_hosts: String = path_in(dir.as_view(), "known_hosts")
+    var known_line: String = string_new()
+    format_into(@&known_line, "[127.0.0.1]:{server.sshd.port} {host_pub.as_view()}")
+    assert write_text(known_hosts.as_view(), known_line.as_view()), "known_hosts is planted"
+    var known_option: String = string_new()
+    format_into(@&known_option, "UserKnownHostsFile={known_hosts.as_view()}")
+    let args: [10]StrView = ["-p", port.as_view(), "-i", server.client_key.as_view(),
+                             "-o", "StrictHostKeyChecking=yes",
+                             "-o", known_option.as_view(),
+                             target.as_view(), "printf x; exit 3"]
     # A scratch HOME and no agent: the developer's keys and config stay out.
     let env: [1]StrView = ["HOME=/nonexistent"]
     match exec_capture(ssh_binary(), @args, @env, "")

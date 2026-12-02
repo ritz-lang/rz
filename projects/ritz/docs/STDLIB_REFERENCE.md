@@ -3755,6 +3755,7 @@ struct Datagram
 |--------|-----------|-------------|
 | `s.connect(addr, port)` | `fn(addr: StrView, port: i32) -> Result<(), Errno>` | Connect; `Err(Inval)` for a bad address, else `Err(errno)` |
 | `s.connect_timeout(addr, port, timeout_ms)` | `fn(addr: StrView, port: i32, timeout_ms: i32) -> Result<(), Errno>` | Connect within `timeout_ms`; `Err(Inval)` bad address, `Err(TimedOut)`, else `Err(errno)` |
+| `s.connect_to_blocking(@to)` | `fn(to: @SocketAddr) -> Result<(), Errno>` | Connect to a `SocketAddr`, as long as connect(2) waits; `Err(Inval)` for IPv6, else `Err(errno)` |
 | `s.connect_to(@to, timeout_ms)` | `fn(to: @SocketAddr, timeout_ms: i32) -> Result<(), Errno>` | Connect to a `SocketAddr` within `timeout_ms`; `Err(Inval)` for IPv6, `Err(TimedOut)`, else `Err(errno)` |
 | `s.send_all(data)` | `fn(data: Span<u8>) -> Result<i64, Errno>` | Send every byte (retries short writes and EINTR) |
 | `s.send_str(s)` | `fn(s: StrView) -> Result<i64, Errno>` | `s.send_all` for text |
@@ -4388,6 +4389,7 @@ close-on-exec. A file fd is a stream on Linux only (Harland: `Err(BadF)`).
 |--------|-----------|-------------|
 | `stdin_from` / `stdout_to` / `stderr_to` | `fn(self: @&Command, fd: @Fd)` | The child's fd 0, 1 or 2 is `fd` |
 | `memory_limit` | `fn(self: @&Command, bytes: i64)` | Cap the child's address space (RLIMIT_AS, soft and hard) before it execs; a child that reaches it fails its next allocation. Linux only: Harland's `spawn` is `Err(Other(38))` with a limit set, so a capped child never runs uncapped |
+| `controlling_terminal` | `fn(self: @&Command)` | Start the child in a session of its own with its stdin, which must be a terminal (a pty's slave), as its controlling terminal, so it gets the terminal's signals (SIGWINCH, Ctrl-C). A stdin that is not a terminal makes the child exit 127. Linux only: Harland's `spawn` is `Err(Other(38))` with it set |
 | `spawn` | `fn(self: @Command) -> Result<Child, Errno>` | Start it: `Err(NoEnt)`, `Err(Acces)` for a program that can't run (Linux checks before forking), `Err(BadF)` for a closed stream fd |
 | `pid` | `fn(self: @Child) -> i32` | The child's process id |
 | `wait` | `fn(self: @&Child) -> Result<i32, Errno>` | Sleep until it exits: its exit code, 128 + n if signal n killed it; `Err(Child)` the second time |
@@ -4721,6 +4723,7 @@ went with that shape of `main` (AGAST #204).
 | `spec.switch` | `fn(short: u8, long: StrView, help: StrView)` | Boolean option (`short` 0 / `long` `""` to omit a form) |
 | `spec.option` | `fn(short: u8, long: StrView, value_name: StrView, help: StrView, default: Option<StrView>)` | Option taking a value |
 | `spec.positionals` | `fn(name: StrView, help: StrView, min: i64, max: i64)` | Accept min..max positionals (`ARGS_UNLIMITED` = no max); none without this call |
+| `spec.stop_at_positional` | `fn()` | The first positional ends the options: it and everything after it (`-x`, `--` too) are positionals, for a command that runs another command (getopt's leading `+`) |
 | `spec.find` | `fn(name: StrView) -> Option<i64>` | Index of an option |
 | `spec.parse` | `fn(args: Span<StrView>) -> Result<ParsedArgs, ArgError>` | Parse |
 | `spec.print_help` | `fn()` | Usage, options and arguments on stdout |
@@ -4732,7 +4735,9 @@ went with that shape of `main` (AGAST #204).
 |--------|-----------|-------------|
 | `p.switch` | `fn(name: StrView) -> bool` | Switch given? (false for value options) |
 | `p.is_set` | `fn(name: StrView) -> bool` | Option given at all? |
-| `p.value` | `fn(name: StrView) -> Option<StrView>` | Given value, else default, else None |
+| `p.value` | `fn(name: StrView) -> Option<StrView>` | Given value (the last, when repeated), else default, else None |
+| `p.values` | `fn(name: StrView) -> Vec<StrView>` | Every value given for a repeatable option, in order; no default, empty for a switch or unknown name |
+| `p.count` | `fn(name: StrView) -> i64` | How many times the option was given (`-vvv` is 3); 0 for an unknown name |
 | `p.int` | `fn(name: StrView) -> Result<i64, ArgError>` | `p.value(name)` as an i64 |
 | `p.positional` | `fn(i: i64) -> Option<StrView>` | i-th positional |
 | `p.positionals` | `fn() -> Span<StrView>` | All positionals |

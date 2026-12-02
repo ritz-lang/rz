@@ -1,0 +1,225 @@
+# lib/system.ritz - the host lookup a client program calls: getaddrinfo(3)'s
+# order on Linux, over this package's resolver
+#
+# An address literal is its own answer. Otherwise /etc/hosts answers before
+# DNS, as nsswitch's `files dns` does, and DNS asks for A then AAAA records
+# through the resolv.conf servers and search list; IPv4 addresses come first
+# in the result. Each step takes its inputs, so the decisions are tested over
+# a scripted transport; lookup_host wires them to the real files, UDP, the
+# monotonic clock and the CSPRNG.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { IpAddr, Ipv4Addr, Ipv6Addr }
+import ritzlib.option { Option }
+import ritzlib.random { random_fill }
+import ritzlib.result { Result }
+import ritzlib.span { span_of_bytes }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.timer { now_millis }
+
+import dns.config { ResolvConf, parse_resolv_conf }
+import dns.hosts { Hosts, HostsError, hosts_new, parse_hosts }
+import dns.policy { DEFAULT_PROFILE, default_profile, policy_new }
+import dns.resolver { ResolveError, Resolver, resolver_new }
+import dns.transport { Clock, DnsTransport, Random }
+import dns.types { Ipv4, Ipv6, Message, RecordType }
+import dns.tcp { TcpTransport }
+import dns.udp { UdpTransport }
+
+const HOSTS_PATH: StrView = "/etc/hosts"
+const RESOLV_CONF_PATH: StrView = "/etc/resolv.conf"
+# Random bytes fetched per getrandom(2) call; two make one query ID.
+const POOL_BYTES: i64 = 256
+
+# Why a host has no address.
+pub enum LookupError
+    NotFound(StrView)       # no A or AAAA record names the host
+    Hosts(HostsError)       # /etc/hosts does not parse
+    ResolvConf(Errno)       # /etc/resolv.conf cannot be read
+    NoServers               # /etc/resolv.conf names no nameserver
+    Random(Errno)           # the CSPRNG cannot supply query IDs
+    Resolve(ResolveError)   # the servers did not answer: a timeout, SERVFAIL, ...
+
+impl LookupError
+    # The failure as one line, for a caller's diagnostic.
+    pub fn describe(self: LookupError) -> String
+        var out: String = string_new()
+        match self
+            NotFound(name) => format_into(@&out, "{name}: no address for this host")
+            Hosts(e) => format_into(@&out, "{HOSTS_PATH}: {e.describe().as_view()}")
+            ResolvConf(e) => format_into(@&out, "{RESOLV_CONF_PATH}: {e.message()}")
+            NoServers => format_into(@&out, "no nameserver in {RESOLV_CONF_PATH}")
+            Random(e) => format_into(@&out, "the random source failed: {e.message()}")
+            Resolve(e) => format_into(@&out, "{e.describe().as_view()}")
+        out
+
+# The addresses `hosts` gives `name`, IPv4 first, or None when it names no
+# address for it.
+pub fn hosts_addresses(hosts: @Hosts, name: StrView) -> Option<Vec<IpAddr>>
+    var out: Vec<IpAddr> = vec_new<IpAddr>()
+    match hosts.lookup_v4(name)
+        Some(v4) =>
+            for i in 0..v4.len
+                out.push(ip_of_v4(v4[i]))
+        None => return None
+    match hosts.lookup_v6(name)
+        Some(v6) =>
+            for i in 0..v6.len
+                out.push(ip_of_v6(v6[i]))
+        None => pass
+    if out.len == 0
+        return None
+    Some(out)
+
+# A resolver that asks `conf`'s servers through its search list, retrying a
+# truncated answer over `stream`, or
+# Err(NoServers) when it names none.
+pub fn system_resolver<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
+    transport: T, stream: S, clock: C, random: R, conf: ResolvConf
+) -> Result<Resolver<T, S, C, R>, LookupError>
+    if conf.servers.len == 0
+        return Err(LookupError.NoServers)
+    var resolver: Resolver<T, S, C, R> = resolver_new(transport, stream, clock, random)
+    var policy = policy_new()
+    policy.add_profile(default_profile())
+    policy.set_lease_servers(conf.servers)
+    resolver.set_policy(policy)
+    resolver.set_search(conf.search)
+    Ok(resolver)
+
+# The A then AAAA addresses DNS gives `name`, IPv4 first. Err(NotFound) when
+# neither family has a record; Err(Resolve) when a server failed and no
+# address came back.
+pub fn resolve_addresses<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
+    resolver: @&Resolver<T, S, C, R>, name: StrView
+) -> Result<Vec<IpAddr>, LookupError>
+    var out: Vec<IpAddr> = vec_new<IpAddr>()
+    let v4_failure: Option<ResolveError> = collect<T, S, C, R>(resolver, name, RecordType.A, @&out)
+    let v6_failure: Option<ResolveError> = collect<T, S, C, R>(resolver, name, RecordType.Aaaa, @&out)
+    if out.len > 0
+        return Ok(out)
+    match server_failure(v4_failure)
+        Some(e) => return Err(LookupError.Resolve(e))
+        None => pass
+    match server_failure(v6_failure)
+        Some(e) => return Err(LookupError.Resolve(e))
+        None => pass
+    Err(LookupError.NotFound(name))
+
+# Append the `qtype` addresses DNS gives `name` to `out`; the failure, if
+# the lookup failed.
+fn collect<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
+    resolver: @&Resolver<T, S, C, R>, name: StrView, qtype: RecordType, out: @&Vec<IpAddr>
+) -> Option<ResolveError>
+    match resolver.resolve_name(name, qtype, DEFAULT_PROFILE)
+        Ok(found) =>
+            push_answers(@found.message, out)
+            None
+        Err(e) => Some(e)
+
+# The failure that means the servers did not answer, or None for an answer
+# that the name has no such record.
+fn server_failure(failure: Option<ResolveError>) -> Option<ResolveError>
+    match failure
+        Some(e) =>
+            match e
+                NxDomain => None
+                NoData => None
+                _ => Some(e)
+        None => None
+
+# Each A and AAAA answer of `msg`, in order; a CNAME on the way is skipped.
+fn push_answers(msg: @Message, out: @&Vec<IpAddr>)
+    for i in 0..msg.answers.len
+        match msg.answers[i].rdata
+            A(ip) => out.push(ip_of_v4(ip))
+            Aaaa(ip) => out.push(ip_of_v6(ip))
+            _ => pass
+
+fn ip_of_v4(ip: Ipv4) -> IpAddr
+    IpAddr.V4(Ipv4Addr.from_octets([ip.a, ip.b, ip.c, ip.d]))
+
+fn ip_of_v6(ip: Ipv6) -> IpAddr
+    IpAddr.V6(Ipv6Addr.from_bytes(ip.bytes))
+
+# The monotonic clock, in the milliseconds UdpTransport measures its
+# deadlines in.
+pub struct SystemClock
+
+impl Clock for SystemClock
+    fn now_ms(self: @&SystemClock) -> u64
+        now_millis() as u64
+
+# Query IDs from the kernel CSPRNG, fetched POOL_BYTES at a time.
+pub struct SystemRandom
+    pool: [256]u8
+    next: i64
+
+impl SystemRandom
+    # A source with a full pool, or the errno getrandom(2) failed with.
+    pub fn new() -> Result<SystemRandom, Errno>
+        var random: SystemRandom = SystemRandom { pool: [0; 256], next: 0 }
+        random_fill(span_of_bytes<[256]u8>(@&random.pool))?
+        Ok(random)
+
+    # The next pool byte, refilling the pool when it is spent. The Random
+    # trait cannot fail, and getrandom(2) does not fail once it has
+    # succeeded, so a failed refill keeps the old pool rather than invent
+    # bytes.
+    fn next_byte(self: @&SystemRandom) -> u8
+        if self.next >= POOL_BYTES
+            match random_fill(span_of_bytes<[256]u8>(@&self.pool))
+                Ok(_) => pass
+                Err(_) => pass
+            self.next = 0
+        let b: u8 = self.pool[self.next]
+        self.next += 1
+        b
+
+impl Random for SystemRandom
+    fn next_u32(self: @&SystemRandom) -> u32
+        var value: u32 = 0
+        for i in 0..4
+            value = (value << 8) | (self.next_byte() as u32)
+        value
+
+    fn next_u16(self: @&SystemRandom) -> u16
+        let hi: u16 = (self.next_byte() as u16) << 8
+        hi | (self.next_byte() as u16)
+
+# The addresses of `name`, IPv4 first: the literal itself, else /etc/hosts,
+# else DNS through /etc/resolv.conf. The Err names why there is none; a
+# NotFound views `name`.
+pub fn lookup_host(name: StrView) -> Result<Vec<IpAddr>, LookupError>
+    match IpAddr.parse(name)
+        Ok(ip) =>
+            var one: Vec<IpAddr> = vec_new<IpAddr>()
+            one.push(ip)
+            return Ok(one)
+        Err(_) => pass
+    let hosts: Hosts = read_hosts()?
+    match hosts_addresses(@hosts, name)
+        Some(found) => return Ok(found)
+        None => pass
+    let text: String = match read_file(RESOLV_CONF_PATH)
+        Ok(t) => t
+        Err(e) => return Err(LookupError.ResolvConf(e))
+    let random: SystemRandom = match SystemRandom.new()
+        Ok(r) => r
+        Err(e) => return Err(LookupError.Random(e))
+    let conf: ResolvConf = parse_resolv_conf(text.as_view())
+    var resolver = system_resolver(UdpTransport.new(), TcpTransport.new(), SystemClock {}, random, conf)?
+    resolve_addresses<UdpTransport, TcpTransport, SystemClock, SystemRandom>(@&resolver, name)
+
+# /etc/hosts, or no entries when it cannot be read, as the C library reads
+# a missing hosts file.
+fn read_hosts() -> Result<Hosts, LookupError>
+    match read_file(HOSTS_PATH)
+        Ok(text) =>
+            match parse_hosts(text.as_view())
+                Ok(hosts) => Ok(hosts)
+                Err(e) => Err(LookupError.Hosts(e))
+        Err(_) => Ok(hosts_new())
