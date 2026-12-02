@@ -430,7 +430,11 @@ def test_run_gate_runs_smoke_before_ci_local():
     # Still a clean gate: the wipe comes before anything builds.
     assert cmd.index("rm -rf") < cmd.index("smoke")
     # AGAST #1897: ci-local must not run main.yml's Smoke step a second time.
-    assert re.search(r'ci-local ARGS="[^"]*--skip Smoke\b[^"]*"', cmd), cmd
+    # #5532: Smoke is a bootstrap step, so the flag is conditional on that job.
+    assert re.search(r'^SKIP_SMOKE="--skip Smoke"$', text, re.M)
+    assert 'SKIP_SMOKE=""' in text, "a userland scope must drop the flag with the job"
+    assert '"--job bootstrap"' in text
+    assert "${SKIP_SMOKE:+$SKIP_SMOKE }" in cmd, cmd
     assert "--fail-fast" in cmd[cmd.index("ci-local"):]
 
 
