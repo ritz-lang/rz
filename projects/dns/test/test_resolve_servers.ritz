@@ -1,0 +1,86 @@
+# test/test_resolve_servers.ritz - trying a list of servers in order
+#
+# dig with no @server queries the DHCP lease's DNS servers one after the
+# other: the first that answers wins, and each gets its own retry budget.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { SocketAddr }
+import ritzlib.span { span_empty, span_from_vec }
+import lib.build { build_query }
+import lib.resolve { resolve_servers }
+import lib.types { RecordType }
+import test.support.fake_dns { Step, addr, fake_transport, ip4 }
+
+const QUERY_ID: u16 = 0x4242
+const TIMEOUT_MS: i64 = 200
+
+# A built query for example.com A, or an empty one when building failed.
+fn query() -> Vec<u8>
+    match build_query(QUERY_ID, "example.com", RecordType.A)
+        Ok(q) => q
+        Err(_) => vec_new<u8>()
+
+# True when both addresses are the same address and port.
+fn same(a: SocketAddr, b: SocketAddr) -> bool
+    a.equals(@b)
+
+# Two servers in this order: the lease's order is the query order.
+fn two_servers() -> Vec<SocketAddr>
+    var out: Vec<SocketAddr> = vec_new<SocketAddr>()
+    out.push(addr("10.0.0.53:53"))
+    out.push(addr("10.0.0.54:53"))
+    out
+
+[[test]]
+fn test_resolve_servers_moves_on_to_the_next_server() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.Timeout)
+    transport.push_step(Step.A(ip4(93, 184, 216, 34), 300))
+    let servers: Vec<SocketAddr> = two_servers()
+    let wire: Vec<u8> = query()
+    match resolve_servers(
+        @&transport, span_from_vec<u8>(@wire), span_from_vec<SocketAddr>(@servers),
+        TIMEOUT_MS, 1
+    )
+        Ok(answer) =>
+            assert same(answer.server(), addr("10.0.0.54:53")), "the second server answered"
+            assert answer.message().header.id == QUERY_ID, "the query ID is kept"
+        Err(_) =>
+            assert false, "the second server answers"
+    assert transport.contact_count() == 2, "both servers were tried, in order"
+    assert same(transport.server_at(0), addr("10.0.0.53:53")), "the first is the lease's first"
+    assert same(transport.server_at(1), addr("10.0.0.54:53")), "the second follows it"
+    0
+
+[[test]]
+fn test_resolve_servers_reports_no_reply_when_none_answers() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.Timeout)
+    transport.push_step(Step.Timeout)
+    let servers: Vec<SocketAddr> = two_servers()
+    let wire: Vec<u8> = query()
+    match resolve_servers(
+        @&transport, span_from_vec<u8>(@wire), span_from_vec<SocketAddr>(@servers),
+        TIMEOUT_MS, 1
+    )
+        Ok(_) =>
+            assert false, "no server answers"
+        Err(e) =>
+            assert e.describe().eq("no reply from the server"), "every server timed out"
+    assert transport.contact_count() == 2, "every server was tried"
+    0
+
+[[test]]
+fn test_resolve_servers_with_no_servers_is_no_reply() -> i32
+    var transport = fake_transport()
+    let wire: Vec<u8> = query()
+    let servers: Vec<SocketAddr> = vec_new<SocketAddr>()
+    match resolve_servers(
+        @&transport, span_from_vec<u8>(@wire), span_empty<SocketAddr>(), TIMEOUT_MS, 1
+    )
+        Ok(_) =>
+            assert false, "no server can answer"
+        Err(e) =>
+            assert e.describe().eq("no reply from the server"), "no server is no reply"
+    assert transport.contact_count() == 0, "nothing was contacted"
+    0
