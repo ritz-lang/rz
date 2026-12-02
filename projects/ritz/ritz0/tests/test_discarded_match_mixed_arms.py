@@ -17,6 +17,10 @@ match. So is a statement before a block arm's detached value tail, whose
 `next` the detach cut: with the tail gone it read as a value tail. ritz1
 joined those arms (a `phi %P [ i64 ... ]`); ritz0 already did not.
 
+AGAST #5497: the same holds for an inline `if` expression whose value
+nothing reads -- a match arm's body, a loop body's last statement, a
+statement, the tail of a fn with no return type.
+
 Every row runs on ritz0, ritz1_bootstrap and ritz1.
 """
 
@@ -99,6 +103,39 @@ ROWS = {
         "            match d\n                0 => pair()\n                _ => num()\n"
         "            num()\n        _ => 5\n"
         "fn main() -> i32\n    f(0, 0) as i32 + g as i32\n", 14),
+    # AGAST #5497: an inline `if` expression whose value nothing reads
+    # joins its arms with no phi either -- as a match arm's body...
+    "if_expr_match_arm": (
+        PRELUDE
+        + "fn f(c: i32, d: bool) -> i32\n    match c\n"
+        "        0 => if d then pair() else num()\n        _ => pass\n    7\n"
+        "fn main() -> i32\n    f(0, true) + f(0, false) + f(1, true) + g as i32\n", 32),
+    # ...as the last statement of a loop's body...
+    "if_expr_for_body_tail": (
+        PRELUDE
+        + "fn main() -> i32\n    for c in 0..2\n"
+        "        if c > 0 then pair() else num()\n    g as i32\n", 11),
+    # ...as a statement before a fn's tail...
+    "if_expr_statement": (
+        PRELUDE
+        + "fn f(d: bool) -> i32\n    if d then pair() else num()\n    7\n"
+        "fn main() -> i32\n    f(true) + f(false) + g as i32\n", 25),
+    # ...and as the tail of a fn with no return type.
+    "if_expr_void_fn_tail": (
+        PRELUDE
+        + "fn f(d: bool)\n    if d then pair() else num()\n"
+        "fn main() -> i32\n    f(true)\n    f(false)\n    g as i32\n", 11),
+    # An arm of a match ending a statement `if`'s arm, or a loop's body.
+    "if_expr_arm_of_if_arm_tail": (
+        PRELUDE
+        + "fn f(c: i32, d: bool) -> i32\n    if c >= 0\n        match c\n"
+        "            0 => if d then pair() else num()\n            _ => pass\n    7\n"
+        "fn main() -> i32\n    f(0, true) + f(0, false) + f(1, true) + g as i32\n", 32),
+    "if_expr_arm_of_loop_tail": (
+        PRELUDE
+        + "fn main() -> i32\n    for c in 0..2\n        match c\n"
+        "            0 => if c > 0 then pair() else num()\n            _ => pass\n"
+        "    g as i32\n", 10),
 }
 
 
@@ -137,7 +174,10 @@ def test_a_discarded_match_needs_no_common_arm_type(request, tmp_path, compiler)
         link = ["clang", "-w", str(ll), "-o", str(exe), "-nostdlib"]
         if compiler != "ritz0":
             link.insert(3, str(RITZ_START))
-        fast_link.clang(link, check=True)
+        linked = fast_link.clang(link, capture_output=True, text=True)
+        if linked.returncode != 0:
+            failed.append(f"{name}: clang refused:\n{linked.stderr[-800:]}")
+            continue
         got = subprocess.run([str(exe)], timeout=60).returncode
         if got != code:
             failed.append(f"{name}: exit {got}, want {code}")
