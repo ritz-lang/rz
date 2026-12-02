@@ -13,6 +13,9 @@
 # the MANIFEST does not name this tree (os_build.py check, sourced through
 # harland/tools/os_out.sh).
 #
+# It also builds projects/dns's host-side `fixture`, the hermetic DNS server
+# the dig boot runs on the host (AGAST #5123).
+#
 # A build with nothing to do prints one summary line and exits 0: the MANIFEST
 # already names this tree and every file hashes as it records, so nothing is
 # rebuilt. Compilers never overwrite each other: each has its own out/ dir.
@@ -73,6 +76,12 @@ cp "$PROJECTS_DIR/harland/build/debug/HWINV.EFI" "$OUT_DIR/HWINV.EFI" || exit 1
 COMPILER="$COMPILER" bash "$SCRIPT_DIR/stage_initramfs.sh" --no-build \
     --check-compiler "$COMPILER" "$OUT_DIR/initramfs" "$OUT_DIR/initramfs-test" \
     || { echo "FAIL: staging the initramfs packages failed"; exit 1; }
+
+# The dig boot's hermetic DNS server is a host program, not part of the
+# image, but the boot consumes it, so the gate's one build produces it here
+# (AGAST #5123).
+(cd "$ROOT_DIR" && ./rz build dns --compiler ritz0) \
+    || { echo "FAIL: building the DNS fixture failed"; exit 1; }
 
 # The MANIFEST: compiler identity, object profile, source-tree key, and the
 # sha256 of every file in out/. Written from inside OUT_DIR so the file paths
