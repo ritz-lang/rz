@@ -13,7 +13,7 @@ import netstack.tcp.conn {
     Clock, Rng,
     EV_STREAM, EV_CONNECTED, EV_EOF, EV_WRITABLE, EV_ERROR, EV_CLOSED,
     APP_ECONNRESET, APP_ECONNREFUSED, APP_ETIMEDOUT,
-    OUR_MSS, MAX_SYN_RETRIES, DELAYED_ACK_MS, TIME_WAIT_MS,
+    OUR_MSS, OOO_MAX, MAX_SYN_RETRIES, DELAYED_ACK_MS, TIME_WAIT_MS,
     RCV_ARENA, no_actions, rst_for, rst_actions,
 }
 import netstack.tcp.rto { INITIAL_RTO_MS }
@@ -71,7 +71,9 @@ fn wire_seg(from: @Conn, r: @Reply) -> Segment
     Segment.new(from.local_port, from.remote_port, r.seq, r.ack, r.flags, r.window, view)
 
 # Client and server complete an active/passive handshake, exchanging the
-# SYN, SYN-ACK and final ACK exactly as a wire would.
+# SYN, SYN-ACK and final ACK exactly as a wire would. The listener's app
+# then accepts the connection; when the server was holding its window,
+# that acceptance opens it with a window update to the client.
 fn handshake(c: @&Conn, s: @&Conn, now: u64)
     let ca = c.on_app(AppCommand.Connect, now)
     let syn = wire_seg(c, @ca.replies[0])
@@ -80,6 +82,10 @@ fn handshake(c: @&Conn, s: @&Conn, now: u64)
     let cb = c.on_segment(@synack, now)
     let ack = wire_seg(c, @cb.replies[0])
     s.on_segment(@ack, now)
+    let opened = s.on_accept()
+    if opened.reply_count > 0
+        let update = wire_seg(s, @opened.replies[0])
+        c.on_segment(@update, now)
 
 fn bytes_eq(a: [u8], b: [u8]) -> bool
     if a.len != b.len
@@ -95,9 +101,11 @@ fn recv(to: @&Conn, seq: u32, ack: u32, flags: u8, window: u16, now: u64) -> Act
     let seg = Segment.new(1, 2, seq, ack, flags, window, @empty)
     to.on_segment(@seg, now)
 
-# Put a connection in a synchronized baseline for a scripted test.
+# Put a connection in a synchronized baseline for a scripted test: the
+# app already holds the stream, so the passive zero window is open.
 fn force_established(c: @&Conn)
     c.state = TcpState.Established
+    c.rx_hold = false
     c.snd_una = 2000
     c.snd_nxt = 2000
     c.snd_max = 2000
@@ -146,6 +154,46 @@ fn test_passive_open_answers_a_syn_with_a_syn_ack() -> i32
     assert a.replies[0].seq == SERVER_ISS, "our ISN"
     assert a.replies[0].ack == seq_add(CLIENT_ISS, 1), "the peer's SYN plus one"
     assert s.state == TcpState.SynReceived, "SYN-RECEIVED"
+    assert s.is_passive(), "spawned by a listener's SYN"
+    assert s.is_half_open(), "the handshake has not completed"
+    assert not s.is_synchronized(), "SYN-RECEIVED is not synchronized"
+    0
+
+[[test]]
+fn test_passive_syn_ack_holds_the_window_until_accept() -> i32
+    var s = new_server()
+    s.hold_window_until_accept()
+    let empty: [0]u8 = []
+    let syn = Segment.new(CLIENT_PORT, SERVER_PORT, CLIENT_ISS, 0, TCP_SYN, PEER_WINDOW, @empty)
+    let a = s.on_segment(@syn, 0)
+    assert a.replies[0].window == 0, "the app has not accepted it yet"
+    # Finish the handshake; the window is still held.
+    let ack = Segment.new(CLIENT_PORT, SERVER_PORT, seq_add(CLIENT_ISS, 1),
+                          seq_add(SERVER_ISS, 1), TCP_ACK, PEER_WINDOW, @empty)
+    let b = s.on_segment(@ack, 10)
+    assert s.state == TcpState.Established, "the handshake completed"
+    assert s.is_synchronized(), "an established connection is synchronized"
+    assert b.reply_count == 1 and b.replies[0].window == 0, "still a zero window"
+    # The app accepts: one window-update ACK opens it.
+    let open = s.on_accept()
+    assert open.reply_count == 1, "one window update"
+    assert open.replies[0].flags == TCP_ACK, "an ACK"
+    assert open.replies[0].window > 0, "the real receive window"
+    let again = s.on_accept()
+    assert again.reply_count == 0, "accepting twice sends nothing"
+    0
+
+[[test]]
+fn test_advertised_window_is_bounded_by_the_app_ring_cap() -> i32
+    var c = new_client()
+    force_established(@&c)
+    c.set_rx_window_cap(1000)
+    # A half-close emits a FIN whose window is the app ring's cap, not the
+    # larger free receive buffer.
+    let a = c.on_app(AppCommand.Shutdown, 0)
+    assert a.reply_count == 1, "one FIN"
+    assert a.replies[0].flags == (TCP_FIN | TCP_ACK), "a FIN"
+    assert a.replies[0].window == 1000, "the app ring's cap"
     0
 
 [[test]]
@@ -268,6 +316,63 @@ fn test_out_of_order_data_is_queued_then_delivered_in_order() -> i32
     assert bytes_eq(s.event_data(@fa.events[0]), @abc), "ABC first"
     assert bytes_eq(s.event_data(@fa.events[1]), @def), "then DEF"
     assert s.rcv_nxt == seq_add(r, 6), "six bytes consumed"
+    0
+
+# A gap fill can drain the whole out-of-order queue in one call: the
+# filling segment plus up to OOO_MAX queued ones. netd acknowledges every
+# one of those bytes, so each must get an EV_STREAM; an event the Actions
+# budget silently drops is data the peer believes delivered and the app
+# never sees.
+[[test]]
+fn test_a_gap_fill_delivers_every_queued_segment() -> i32
+    var c = new_client()
+    var s = new_server()
+    handshake(@&c, @&s, 0)
+    let r = s.rcv_nxt
+    s.set_nagle(false)
+    var data: [OOO_MAX * 4]u8
+    for i in 0..OOO_MAX * 4
+        data[i] = 'A' as u8 + (i as u8)
+    let view: [u8] = @data
+    # One contiguous four-byte segment per out-of-order slot, past a
+    # four-byte gap.
+    for i in 0..OOO_MAX
+        let off: u32 = 4 + (4 * i) as u32
+        let seg = Segment.new(1, 2, seq_add(r, off), s.snd_una, TCP_ACK, PEER_WINDOW,
+                              view[4 * i..4 * i + 4])
+        let qa = s.on_segment(@seg, 100 + i as u64)
+        assert qa.event_count == 0, "out of order: nothing delivered yet"
+    assert s.rcv_nxt == r, "the gap holds the stream"
+    # Filling the gap makes the whole queue contiguous.
+    var fill_bytes: [4]u8 = ['0' as u8, '1' as u8, '2' as u8, '3' as u8]
+    let fill = Segment.new(1, 2, r, s.snd_una, TCP_ACK, PEER_WINDOW, @fill_bytes)
+    let fa = s.on_segment(@fill, 200)
+    assert fa.event_count == 1 + OOO_MAX, "the fill and every queued segment"
+    var total: i64 = 0
+    for i in 0..fa.event_count
+        assert fa.events[i].kind == EV_STREAM, "each event is stream data"
+        total += s.event_data(@fa.events[i]).len
+    assert total == 4 + OOO_MAX * 4, "every acknowledged byte is delivered"
+    assert s.rcv_nxt == seq_add(r, 4 + OOO_MAX * 4), "the receive point covers it all"
+    0
+
+# A service with no pre-accept buffer holds a passive connection's window
+# at zero, so the SYN-ACK and every ACK before APP_ACCEPT say "send
+# nothing yet"; accepting opens it with one ACK carrying the real space.
+[[test]]
+fn test_hold_window_until_accept_zeroes_the_window_until_on_accept() -> i32
+    var c = new_client()
+    var s = new_server()
+    s.hold_window_until_accept()
+    let ca = c.on_app(AppCommand.Connect, 0)
+    let sa = s.on_segment(@wire_seg(@c, @ca.replies[0]), 0)
+    assert sa.reply_count == 1 and sa.replies[0].window == 0, "a held SYN-ACK advertises zero"
+    let cb = c.on_segment(@wire_seg(@s, @sa.replies[0]), 0)
+    s.on_segment(@wire_seg(@c, @cb.replies[0]), 0)
+    let opened = s.on_accept()
+    assert not s.rx_hold, "the hold is released"
+    assert opened.reply_count == 1, "accept sends a window update"
+    assert opened.replies[0].window == s.rcv_cap as u16, "the real receive space"
     0
 
 [[test]]
@@ -522,6 +627,48 @@ fn test_rst_in_listen_and_time_wait_is_ignored() -> i32
     let b = recv(@&c, 3000, 2000, TCP_RST | TCP_ACK, 0, 100)
     assert c.state == TcpState.TimeWait, "TIME-WAIT ignores a late RST"
     assert b.reply_count == 0, "and answers nothing"
+    0
+
+[[test]]
+fn test_syn_in_time_wait_gets_a_challenge_ack_and_leaves_the_state() -> i32
+    var c = new_client()
+    force_established(@&c)
+    c.state = TcpState.TimeWait
+    c.timewait_at = Some(TIME_WAIT_MS)
+    # A bare SYN for the same four-tuple, whatever its sequence: RFC 9293
+    # section 3.10.7.4 / RFC 5961 answer a challenge ACK.
+    let a = recv(@&c, 7000, 0, TCP_SYN, 4096, 100)
+    assert c.state == TcpState.TimeWait, "TIME-WAIT is not left"
+    assert a.reply_count == 1, "one reply"
+    assert a.replies[0].flags == TCP_ACK, "a challenge ACK"
+    assert a.replies[0].seq == c.snd_nxt, "SEQ = SND.NXT"
+    assert a.replies[0].ack == c.rcv_nxt, "ACK = RCV.NXT"
+    0
+
+[[test]]
+fn test_syn_in_an_established_state_also_gets_a_challenge_ack() -> i32
+    var c = new_client()
+    force_established(@&c)
+    let a = recv(@&c, 7000, 0, TCP_SYN, 4096, 100)
+    assert c.state == TcpState.Established, "still established"
+    assert a.reply_count == 1 and a.replies[0].flags == TCP_ACK, "a challenge ACK"
+    assert a.replies[0].seq == c.snd_nxt, "SEQ = SND.NXT"
+    assert a.replies[0].ack == c.rcv_nxt, "ACK = RCV.NXT"
+    0
+
+[[test]]
+fn test_rst_of_a_passive_half_open_frees_the_slot() -> i32
+    var s = new_server()
+    let empty: [0]u8 = []
+    let syn = Segment.new(CLIENT_PORT, SERVER_PORT, 1000, 0, TCP_SYN, 4096, @empty)
+    s.on_segment(@syn, 0)
+    assert s.state == TcpState.SynReceived, "the SYN opened it half-open"
+    assert s.is_half_open(), "counted as half-open"
+    let rst = Segment.new(CLIENT_PORT, SERVER_PORT, 1001, 0, TCP_RST, 0, @empty)
+    s.on_segment(@rst, 10)
+    assert s.state == TcpState.Closed, "the slot is free, not back in LISTEN"
+    assert s.is_closed(), "the table reaps it"
+    assert not s.is_half_open(), "no longer half-open"
     0
 
 # ---------------------------------------------------------------------------

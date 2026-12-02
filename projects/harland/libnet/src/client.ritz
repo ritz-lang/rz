@@ -51,6 +51,11 @@ const EP_UDP: u8 = 1
 const EP_STREAM: u8 = 2
 const EP_LISTENER: u8 = 3
 
+# The stream chunks drain() copies off the event ring into handle queues
+# before it stops. What is left stays in the ring, which the service reads
+# to size the peer's window; copying it all here would hide the backlog.
+const STREAM_QUEUE_LIMIT: u32 = 8
+
 # MAX_ENDPOINTS (16) * APP_DEPTH (32) rows of queue metadata, one per
 # (handle slot, queue slot) pair. A named const, not MAX_ENDPOINTS *
 # APP_DEPTH written inline, only because the two are different integer
@@ -383,16 +388,23 @@ impl NetExchange
                 if self.handles[idx as u64].kind == EP_STREAM
                     self.handles[idx as u64].writable = true
 
-    # Copy every event off the ring that is available right now. A
-    # datagram is routed to its handle's queue; a reply-producing event
-    # that matches the outstanding id is cached in `pending_reply` and
-    # stops the drain (there is at most one to find); anything else (no
+    # Copy available events off the ring, stopping after STREAM_QUEUE_LIMIT
+    # chunks are queued (a reply-producing call still drains). A datagram
+    # is routed to its handle's queue; a reply-producing event that
+    # matches the outstanding id is cached in `pending_reply` and stops
+    # the drain (there is at most one to find); anything else (no
     # outstanding call, or a stray id) is dropped. Returns true once
     # `pending_reply` holds the awaited reply, whether this call found it
     # or an earlier one did.
     fn drain(self: @&NetExchange) -> bool
         var dst: AppBytes = [0; 2048]       # APP_SLOT written out; see init()'s note
         loop
+            # Leave unread stream data in the event ring: the service sizes
+            # this connection's receive window from that ring's occupancy,
+            # so copying it all into private queues would tell the peer it
+            # may send more than the app has taken.
+            if self.outstanding_id == 0 and self.queued_count() >= STREAM_QUEUE_LIMIT
+                break
             match self.ev.poll()
                 AppPoll.Empty => break
                 AppPoll.Close(_) =>
@@ -402,6 +414,13 @@ impl NetExchange
                     if not self.take_event(desc, @&dst)
                         break
         self.pending_reply.is_some()
+
+    # The stream chunks copied into every handle queue but not yet read.
+    fn queued_count(self: @NetExchange) -> u32
+        var n: u32 = 0
+        for i in 0..MAX_ENDPOINTS as u64
+            n += self.handles[i].count
+        n
 
     # Take the polled descriptor into `dst` and route it. False when the
     # peer closed while taking, which ends the drain.
@@ -415,6 +434,15 @@ impl NetExchange
                 self.route_event(d, dst, len)
                 true
 
+    # Claim the handle of a stream whose EV_ACCEPTED or EV_CONNECTED is
+    # being routed. The peer's first bytes can follow it in the same drain,
+    # before tcp_accept or tcp_connect takes the reply, and route_stream
+    # drops bytes for a handle nobody holds.
+    fn claim_stream(self: @&NetExchange, d: AppDesc)
+        match self.claim_slot(d.handle, EP_STREAM, desc_addr(d).v4_octets(), d.port)
+            Some(_) => pass
+            None => pass
+
     # One validated event: queue its payload or record its stream signal,
     # and cache it when it is the reply the one outstanding call waits for.
     fn route_event(self: @&NetExchange, d: AppDesc, bytes: @AppBytes, len: u32)
@@ -424,6 +452,8 @@ impl NetExchange
         if self.outstanding_id != 0 and d.id == self.outstanding_id
             match self.pending_reply
                 None =>
+                    if d.kind == EV_ACCEPTED or d.kind == EV_CONNECTED
+                        self.claim_stream(d)
                     self.pending_reply = Some(ReplyEvent {
                         kind: d.kind, handle: d.handle, status: d.status,
                         addr: desc_addr(d), port: d.port, length: len, bytes: *bytes
@@ -673,9 +703,12 @@ impl NetExchange
         self.pending_reply = None
         self.outstanding_id = 0
         if ev.kind == EV_CONNECTED
-            match self.claim_slot(ev.handle, EP_STREAM, ip_v4_octets(peer.ip()), peer.port())
+            match self.find_handle(ev.handle)
                 None => return TcpConnectOutcome.Failed(NetError.Io)
-                Some(_) => return TcpConnectOutcome.Connected(ev.handle)
+                Some(idx) =>
+                    self.handles[idx as u64].peer = ip_v4_octets(peer.ip())
+                    self.handles[idx as u64].peer_port = peer.port()
+                    return TcpConnectOutcome.Connected(ev.handle)
         if ev.kind == EV_ERROR
             return TcpConnectOutcome.Failed(net_error(ev.status as i32))
         TcpConnectOutcome.Failed(NetError.Io)
@@ -743,7 +776,7 @@ impl NetExchange
         self.pending_reply = None
         self.outstanding_id = 0
         if ev.kind == EV_ACCEPTED
-            match self.claim_slot(ev.handle, EP_STREAM, ev.addr.v4_octets(), ev.port)
+            match self.find_handle(ev.handle)
                 None => return TcpAcceptOutcome.Failed(NetError.Io)
                 Some(_) =>
                     let peer = socket_of(ev.addr, ev.port)

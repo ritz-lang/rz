@@ -56,7 +56,11 @@ pub const OOO_MAX: i64 = 4               # bounded out-of-order queue
 pub const MAX_SEG: i64 = 1460            # the most one queued segment holds
 pub const RCV_ARENA: i64 = MAX_SEG * (OOO_MAX + 1)
 pub const MAX_REPLIES: i64 = 4
-pub const MAX_EVENTS: i64 = 4
+# One call can post the in-order segment, the whole out-of-order queue it
+# releases (OOO_MAX), the peer's FIN and a window update. Every one of
+# those bytes is acknowledged, so the array must hold them all; a short
+# budget would drop an event while rcv_nxt still advanced past it.
+pub const MAX_EVENTS: i64 = OOO_MAX + 4
 
 pub const OUR_MSS: u16 = 1460            # what we advertise in a SYN
 pub const DEFAULT_PEER_MSS: u16 = 536    # RFC 9293 default when none arrives
@@ -499,6 +503,8 @@ pub struct Conn
     state: TcpState
     handle: u32
     passive: bool                    # opened by a listener's SYN
+    rx_hold: bool                    # passive and not accepted yet: window 0
+    rx_window_cap: i64               # bytes the app's event ring can still take
 
     local_ip: u32
     local_port: u16
@@ -561,6 +567,8 @@ impl Conn
             state: TcpState.Closed,
             handle: handle,
             passive: false,
+            rx_hold: false,
+            rx_window_cap: RCV_CAP_MAX,
             local_ip: local_ip,
             local_port: local_port,
             remote_ip: remote_ip,
@@ -609,7 +617,9 @@ impl Conn
         c
 
     # A connection a listener spawns for a SYN from `remote`: it waits in
-    # Listen, and the SYN moves it to SynReceived.
+    # Listen, and the SYN moves it to SynReceived. The service may hold
+    # its window at zero until the app accepts (hold_window_until_accept);
+    # the core alone lets the peer send, as RFC 9293 expects.
     pub fn new_passive(
         local_ip: u32, local_port: u16,
         remote_ip: u32, remote_port: u16,
@@ -624,6 +634,23 @@ impl Conn
     # RFC_MIN_RTO_MS by default. Forgets any RTT samples taken so far.
     pub fn set_min_rto(self: @&Conn, ms: u64)
         self.rto = RtoEstimator.new(ms)
+
+    # Advertise a zero window from now until the app accepts this passive
+    # connection: no data arrives with no handle to deliver it under. A
+    # service with no pre-accept buffer calls this as soon as it creates
+    # the stream; on_accept then opens the window.
+    pub fn hold_window_until_accept(self: @&Conn)
+        self.rx_hold = true
+
+    # The app has accepted this passive connection's stream: open the
+    # window with the first ACK that advertises the real receive space.
+    pub fn on_accept(self: @&Conn) -> Actions
+        var a = no_actions()
+        if not self.rx_hold
+            return a
+        self.rx_hold = false
+        self.emit_ack(@&a)
+        a
 
     # Turn Nagle's algorithm off (or on) for this connection.
     pub fn set_nagle(self: @&Conn, on: bool)
@@ -651,6 +678,22 @@ impl Conn
     # True once the connection is gone and its slot can be reused.
     pub fn is_closed(self: @Conn) -> bool
         self.state == TcpState.Closed
+
+    # True when a listener spawned this connection for a peer's SYN.
+    pub fn is_passive(self: @Conn) -> bool
+        self.passive
+
+    # True from a SYN until the handshake completes: the entry a SYN flood
+    # fills, and what the table's global half-open cap bounds.
+    pub fn is_half_open(self: @Conn) -> bool
+        self.state == TcpState.SynReceived
+
+    # True once the handshake completed (RFC 9293 "synchronized"): a close
+    # queues a FIN behind the data rather than resetting the peer.
+    pub fn is_synchronized(self: @Conn) -> bool
+        match self.state
+            Established | FinWait1 | FinWait2 | CloseWait | Closing | LastAck | TimeWait => true
+            _ => false
 
     # The earliest time on_timer has work, or None when nothing is timed.
     pub fn next_deadline(self: @Conn) -> Option<u64>
@@ -691,23 +734,37 @@ impl Conn
         not self.fin_sent and open
 
     # The receive window in bytes: the cap less what the out-of-order
-    # queue holds.
+    # queue holds, and no more than the app's event ring can still take.
+    # This is also the bound on acceptable incoming data, so it is the
+    # physical space and never held at zero: a passive connection whose
+    # app has not accepted still lets its peer's retransmissions in, and
+    # the service decides what to do with them.
     fn rcv_window(self: @Conn) -> u32
-        let free = self.rcv_cap - self.recv.ooo_bytes()
+        var free = self.rcv_cap - self.recv.ooo_bytes()
         if free <= 0
             return 0
+        if free > self.rx_window_cap
+            free = self.rx_window_cap
         free as u32
 
     # The window field of a segment after the SYN: the receive window
-    # scaled by our shift when scaling is on, at most 16 bits.
+    # scaled by our shift when scaling is on, at most 16 bits. A passive
+    # connection the app has not accepted advertises zero, so the peer
+    # pauses until APP_ACCEPT opens it.
     fn window(self: @Conn) -> u16
+        if self.rx_hold
+            return 0
         let w = self.rcv_window()
         match self.scaling
             Some(ws) => window_field(w >> (ws.rcv as u32))
             None => window_field(w)
 
-    # A SYN's window field, which RFC 7323 never scales.
+    # A SYN's window field, which RFC 7323 never scales. Held at zero for
+    # a passive connection until the app accepts, so no data arrives with
+    # no handle to deliver it under.
     fn syn_window(self: @Conn) -> u16
+        if self.rx_hold
+            return 0
         window_field(self.rcv_window())
 
     # The peer's window in bytes, from a segment after its SYN.
@@ -716,6 +773,17 @@ impl Conn
         match self.scaling
             Some(ws) => w << (ws.snd as u32)
             None => w
+
+    # Bound the advertised window by the bytes the app's event ring can
+    # still accept; the service recomputes it from ring free space. The
+    # default, RCV_CAP_MAX, leaves the connection's own cap in charge.
+    pub fn set_rx_window_cap(self: @&Conn, cap: i64)
+        var c = cap
+        if c < 0
+            c = 0
+        if c > RCV_CAP_MAX
+            c = RCV_CAP_MAX
+        self.rx_window_cap = c
 
     fn push_event(self: @Conn, kind: u16, a: @&Actions)
         a.push_event(Event.new(kind, self.handle))
@@ -735,9 +803,13 @@ impl Conn
         e.length = data.len as u32
         a.push_event(e)
 
-    # Deliver every queued segment that now begins at rcv_nxt.
+    # Deliver every queued segment that now begins at rcv_nxt. Stop at the
+    # event budget: a segment left queued keeps its bytes below rcv_nxt, so
+    # the ACK does not cover what was never delivered and the peer resends.
     fn drain_ooo(self: @&Conn, a: @&Actions)
         loop
+            if a.event_count >= MAX_EVENTS
+                return
             let idx = match self.recv.take_ready(self.rcv_nxt)
                 Some(i) => i
                 None => break
@@ -1196,6 +1268,15 @@ impl Conn
         self.flush_send(now_ms, a)
 
     fn on_sync(self: @&Conn, seg: @Segment, now_ms: u64, a: @&Actions)
+        if seg.has(TCP_SYN)
+            # RFC 9293 section 3.10.7.4 (RFC 5961): a SYN in any
+            # synchronized state, TIME-WAIT included, gets a challenge ACK
+            # whatever its sequence number, and is dropped. A new
+            # incarnation therefore waits for TIME-WAIT to expire, which
+            # is the reuse rule this milestone implements (MAY-2's reopen
+            # and the timestamp option are not).
+            self.emit_ack(a)
+            return
         if not seg.has(TCP_ACK)
             return
         if self.paws_rejects(seg, now_ms)
@@ -1470,12 +1551,10 @@ impl Conn
                 if seg.has(TCP_ACK) and seg.ack == seq_add(self.iss, 1)
                     self.fail(APP_ECONNREFUSED, a)
             SynReceived =>
-                if self.passive
-                    self.state = TcpState.Listen
-                    self.rto.restart()
-                    self.retries = 0
-                else
-                    self.state = TcpState.Closed
+                # A half-open entry has no established state to return to;
+                # the listener is a separate table entry, so the slot is
+                # freed here whether or not this was a passive open.
+                self.close_quietly()
             TimeWait => pass                 # a late RST is ignored
             Established | FinWait1 | FinWait2 | CloseWait | Closing | LastAck =>
                 let lo = self.rcv_nxt
@@ -1485,6 +1564,17 @@ impl Conn
                 else if seq_between(seg.seq, lo, hi)
                     self.emit_ack(a)         # challenge ACK (RFC 5961)
                 # else: out of window, dropped silently
+
+    # A connection ends without an app event: every timer stops and the
+    # state is Closed, so the caller frees the slot.
+    fn close_quietly(self: @&Conn)
+        self.state = TcpState.Closed
+        self.retx_at = None
+        self.persist_at = None
+        self.delayed_ack_at = None
+        self.timewait_at = None
+        self.keepalive_at = None
+        self.keepalive_probes = 0
 
     fn fail(self: @&Conn, status: i16, a: @&Actions)
         self.push_error(status, a)
