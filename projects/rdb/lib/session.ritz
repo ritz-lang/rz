@@ -1,0 +1,244 @@
+# session: one program under the debugger. Joins what the image says
+# (symbols, source lines) to the stub that runs it (remote): break by
+# function or `file:line`, step by instruction or by line, and where the
+# program stopped.
+#
+# Every address the session takes or gives is a run-time one. The image's
+# are link-time; the load offset from the stub's qOffsets reply is the
+# difference (../DESIGN.md, "The protocol").
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import rdb_abi.packet { parse_hex_u64 }
+import rdb_abi.regs { Regs }
+import rdb.lines
+import rdb.remote
+import rdb.symbols
+
+# The most instructions one `step` runs looking for another source line.
+pub const STEP_LIMIT: i64 = 100000
+
+const ADDRESS_MARK: u8 = '*'
+const LINE_MARK: u8 = ':'
+const HEX_PREFIX: StrView = "0x"
+
+# Why an image can't be debugged.
+pub enum LoadError
+    Symbols(SymbolError)
+    Lines(LineError)
+
+impl LoadError
+    # One line for the user.
+    pub fn describe(self: LoadError) -> String
+        match self
+            Symbols(e) => e.describe()
+            Lines(e) => e.describe()
+
+# Why a session request failed.
+pub enum SessionError
+    Remote(RemoteError)     # the stub refused, or the line failed
+    BadLocation             # not a function, `file:line` or `*address`
+    NoFunction              # no function has that name
+    NoLine                  # no code is on that line or after it, in that file
+    NoBreakpoint            # none is set at that address
+    StepLimit               # STEP_LIMIT instructions ran on the same line
+
+impl SessionError
+    # One line for the user.
+    pub fn describe(self: SessionError) -> String
+        match self
+            Remote(e) => string_from(e.describe())
+            BadLocation => string_from("not a function, file:line or *address")
+            NoFunction => string_from("no function has that name")
+            NoLine => string_from("no code is on that line or after it")
+            NoBreakpoint => string_from("no breakpoint is set there")
+            StepLimit => string_from("the step did not reach another line")
+
+# A program's image and what rdb reads from it. `symbols` and `lines` view
+# the image's bytes, so the image lives exactly as long as they do.
+pub struct Program
+    image: Vec<u8>
+    symbols: Symbols
+    lines: LineTable
+
+impl Program
+    # Read the symbols and the line table of `image`, which the Program
+    # keeps. An image with no .debug_line has an empty line table: it is
+    # debugged by function and address only.
+    pub fn load(image: Vec<u8>) -> Result<Program, LoadError>
+        let symbols: Symbols = match Symbols.from_elf(@image)
+            Ok(s) => s
+            Err(e) => return Err(LoadError.Symbols(e))
+        let lines: LineTable = match LineTable.from_elf(@image)
+            Ok(t) => t
+            Err(e) =>
+                match e
+                    NoDebugLine => LineTable.new()
+                    _ => return Err(LoadError.Lines(e))
+        Ok(Program { image: image, symbols: symbols, lines: lines })
+
+# Where the program is stopped. `func` and `line` view the Program.
+pub struct Place
+    pc: u64                     # run-time
+    func: Option<FuncHit>       # its start is link-time; its offset holds either way
+    line: Option<Location>
+
+# One program, run by the stub at the other end of `remote`.
+pub struct Session<T: Transport>
+    remote: Remote<T>
+    program: Program
+    offset: u64                 # run-time address minus link-time address
+    breaks: Vec<u64>            # run-time addresses, in the order set
+
+# Open a session: the opening exchange with the stub, which gives the load
+# offset. The session owns `remote` and `program`.
+pub fn session_start<T: Transport>(remote: Remote<T>, program: Program) -> Result<Session<T>, SessionError>
+    var line = remote
+    let offset: u64 = via_stub(line.connect())?
+    Ok(Session<T> { remote: line, program: program, offset: offset, breaks: vec_new<u64>() })
+
+impl<T: Transport> Session<T>
+    # The run-time address `loc` names: a function (`main`, or a method as
+    # `Type.method`), `file:line` (the first statement on that line or the
+    # next one with code), or `*address` taken as it is.
+    pub fn resolve(self: @Session<T>, loc: StrView) -> Result<u64, SessionError>
+        if loc.is_empty()
+            return Err(SessionError.BadLocation)
+        if loc.get(0) == ADDRESS_MARK
+            return match parse_address(loc.skip(1))
+                Some(addr) => Ok(addr)
+                None => Err(SessionError.BadLocation)
+        match loc.split_once(LINE_MARK)
+            Some(pair) =>
+                let line: i64 = match pair.after.parse_i64()
+                    Some(n) => n
+                    None => return Err(SessionError.BadLocation)
+                if line < 1
+                    return Err(SessionError.BadLocation)
+                match self.program.lines.address_of(pair.before, line)
+                    Some(addr) => Ok(addr +% self.offset)
+                    None => Err(SessionError.NoLine)
+            None =>
+                match self.program.symbols.address_of(loc)
+                    Some(addr) => Ok(addr +% self.offset)
+                    None => Err(SessionError.NoFunction)
+
+    # Set a breakpoint at `loc`; its address. One already there is kept,
+    # and the stub is not asked again.
+    pub fn break_at(self: @&Session<T>, loc: StrView) -> Result<u64, SessionError>
+        let addr: u64 = self.resolve(loc)?
+        if self.break_index(addr).is_some()
+            return Ok(addr)
+        via_stub_done(self.remote.insert_breakpoint(addr))?
+        self.breaks.push(addr)
+        Ok(addr)
+
+    # Remove the breakpoint at `loc`; its address. NoBreakpoint when none
+    # is set there.
+    pub fn delete(self: @&Session<T>, loc: StrView) -> Result<u64, SessionError>
+        let addr: u64 = self.resolve(loc)?
+        let index: i64 = match self.break_index(addr)
+            Some(i) => i
+            None => return Err(SessionError.NoBreakpoint)
+        via_stub_done(self.remote.remove_breakpoint(addr))?
+        self.breaks.remove_at(index)
+        Ok(addr)
+
+    # The breakpoints set, as run-time addresses.
+    pub fn breakpoints(self: @Session<T>) -> [u64]
+        @self.breaks
+
+    # Run to the next breakpoint or the exit.
+    pub fn resume(self: @&Session<T>) -> Result<Stop, SessionError>
+        via_stub(self.remote.resume())
+
+    # Run one instruction.
+    pub fn stepi(self: @&Session<T>) -> Result<Stop, SessionError>
+        via_stub(self.remote.step())
+
+    # Run instructions until the source line changes, into calls. From
+    # code with no source line, until the first instruction that has one;
+    # through code with none, on to the next that has one.
+    pub fn step(self: @&Session<T>) -> Result<Stop, SessionError>
+        let from: Option<Location> = self.line_at(self.pc()?)
+        for i in 0..STEP_LIMIT
+            match self.stepi()?
+                Exited(code) => return Ok(Stop.Exited(code))
+                Trapped => pass
+            let here: Option<Location> = self.line_at(self.pc()?)
+            if left_line(from, here)
+                return Ok(Stop.Trapped)
+        Err(SessionError.StepLimit)
+
+    # Where the program is stopped: its pc, the function and the line.
+    pub fn place(self: @&Session<T>) -> Result<Place, SessionError>
+        let pc: u64 = self.pc()?
+        let link: u64 = pc -% self.offset
+        Ok(Place { pc: pc, func: self.program.symbols.function_at(link), line: self.program.lines.location_of(link) })
+
+    # Every register of the stopped program.
+    pub fn registers(self: @&Session<T>) -> Result<Regs, SessionError>
+        via_stub(self.remote.registers())
+
+    # `len` bytes of the program's memory from run-time `addr`.
+    pub fn memory(self: @&Session<T>, addr: u64, len: i64) -> Result<Vec<u8>, SessionError>
+        via_stub(self.remote.read_memory(addr, len))
+
+    # End the program.
+    pub fn kill(self: @&Session<T>) -> Result<(), SessionError>
+        via_stub_done(self.remote.kill())
+
+    # Let the program run on, untraced.
+    pub fn detach(self: @&Session<T>) -> Result<(), SessionError>
+        via_stub_done(self.remote.detach())
+
+    # True once the program exited, or was killed or detached.
+    pub fn ended(self: @Session<T>) -> bool
+        self.remote.exited()
+
+    fn pc(self: @&Session<T>) -> Result<u64, SessionError>
+        let regs: Regs = self.registers()?
+        Ok(regs.rip)
+
+    # The source line of run-time `pc`.
+    fn line_at(self: @Session<T>, pc: u64) -> Option<Location>
+        self.program.lines.location_of(pc -% self.offset)
+
+    fn break_index(self: @Session<T>, addr: u64) -> Option<i64>
+        for i in 0..self.breaks.len
+            if self.breaks[i] == addr
+                return Some(i)
+        None
+
+# A remote result as a session one.
+fn via_stub<V>(r: Result<V, RemoteError>) -> Result<V, SessionError>
+    match r
+        Ok(v) => Ok(v)
+        Err(e) => Err(SessionError.Remote(e))
+
+# A remote result with no value as a session one. via_stub can't take
+# V = () until ritz1 compiles it (AGAST #5524).
+fn via_stub_done(r: Result<(), RemoteError>) -> Result<(), SessionError>
+    match r
+        Ok(_) => Ok(())
+        Err(e) => Err(SessionError.Remote(e))
+
+# True when a step from `from` has reached another line at `here`. Code
+# with no line is never a place to stop.
+fn left_line(from: Option<Location>, here: Option<Location>) -> bool
+    match here
+        Some(to) =>
+            match from
+                Some(start) => to.line != start.line or not to.file.eq(start.file)
+                None => true
+        None => false
+
+# An address as the user types it: `0x` and hex digits, or decimal digits.
+pub fn parse_address(text: StrView) -> Option<u64>
+    if text.starts_with(HEX_PREFIX)
+        return parse_hex_u64(text.skip(HEX_PREFIX.len))
+    match text.parse_i64()
+        Some(n) => if n < 0 then None else Some(n as u64)
+        None => None

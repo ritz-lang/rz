@@ -1,0 +1,251 @@
+# console: rdb's command language. A line is parsed into a Request, which
+# runs against a Session and writes what the user sees into a String. No
+# I/O: src/main.ritz reads the lines and prints the text, and buddhafinger
+# can show the same text. The commands are DESIGN.md's "The session" table.
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import rdb_abi.regs { Reg, Regs, REG_COUNT, reg_named }
+import rdb.remote
+import rdb.session
+
+# The bytes `x ADDR` shows when no length is given.
+pub const EXAMINE_DEFAULT_LEN: i64 = 64
+# The most bytes one `x` shows.
+pub const EXAMINE_MAX_LEN: i64 = 4096
+# Bytes on one line of a memory dump.
+const DUMP_WIDTH: i64 = 16
+const HEX_DIGITS: StrView = "0123456789abcdef"
+const COMMENT_MARK: u8 = '#'
+const REGISTER_MARK: u8 = '$'
+const PRINTABLE_FIRST: u8 = 0x20
+const PRINTABLE_LAST: u8 = 0x7e
+
+# One command line, its arguments viewing the line.
+pub enum Request
+    Break(StrView)              # `break LOC`, `b LOC`
+    Delete(StrView)             # `delete LOC`
+    Continue                    # `continue`, `c`
+    StepInstruction             # `stepi`, `si`
+    Step                        # `step`, `s`
+    Where                       # `where`
+    Registers                   # `regs`
+    Examine(StrView, i64)       # `x ADDR [LEN]`: the address as typed, the length
+    List                        # `list`: the source around the stop
+    Kill                        # `kill`
+    Detach                      # `detach`
+    Quit                        # `quit`, `q`
+    Nothing                     # a blank line or a `#` comment
+
+# Why a line is not a command.
+pub enum ConsoleError
+    UnknownCommand              # the first word names no command
+    MissingArgument             # the command needs an argument
+    ExtraArgument               # the command takes none, or fewer
+    BadLength                   # `x`'s length is not 1 to EXAMINE_MAX_LEN
+
+impl ConsoleError
+    # One line for the user.
+    pub fn describe(self: ConsoleError) -> StrView
+        match self
+            UnknownCommand => "unknown command"
+            MissingArgument => "the command needs an argument"
+            ExtraArgument => "too many arguments"
+            BadLength => "the length is not 1 to 4096"
+
+# What became of a Request the session ran.
+pub enum Outcome
+    Done                        # its text is written
+    ShowSource(Location)        # `list`: the caller reads the file and shows the lines
+    NoSource                    # `list` where no source line is known
+    Finished                    # the session is over: quit, kill or detach
+
+# `line` as a Request.
+pub fn parse_request(line: StrView) -> Result<Request, ConsoleError>
+    let text: StrView = line.trim()
+    if text.is_empty() or text.get(0) == COMMENT_MARK
+        return Ok(Request.Nothing)
+    var verb: StrView = text
+    var rest: StrView = ""
+    match text.split_once(' ')
+        Some(pair) =>
+            verb = pair.before
+            rest = pair.after.trim()
+        None => pass
+    match verb
+        "break" | "b" => Ok(Request.Break(one_argument(rest)?))
+        "delete" => Ok(Request.Delete(one_argument(rest)?))
+        "continue" | "c" => no_argument(rest, Request.Continue)
+        "stepi" | "si" => no_argument(rest, Request.StepInstruction)
+        "step" | "s" => no_argument(rest, Request.Step)
+        "where" => no_argument(rest, Request.Where)
+        "regs" => no_argument(rest, Request.Registers)
+        "list" => no_argument(rest, Request.List)
+        "kill" => no_argument(rest, Request.Kill)
+        "detach" => no_argument(rest, Request.Detach)
+        "quit" | "q" => no_argument(rest, Request.Quit)
+        "x" => parse_examine(rest)
+        _ => Err(ConsoleError.UnknownCommand)
+
+fn one_argument(rest: StrView) -> Result<StrView, ConsoleError>
+    if rest.is_empty()
+        return Err(ConsoleError.MissingArgument)
+    if rest.find_byte(' ') < rest.len
+        return Err(ConsoleError.ExtraArgument)
+    Ok(rest)
+
+fn no_argument(rest: StrView, request: Request) -> Result<Request, ConsoleError>
+    if rest.is_empty() then Ok(request) else Err(ConsoleError.ExtraArgument)
+
+# `ADDR [LEN]`.
+fn parse_examine(rest: StrView) -> Result<Request, ConsoleError>
+    if rest.is_empty()
+        return Err(ConsoleError.MissingArgument)
+    match rest.split_once(' ')
+        Some(pair) =>
+            let len: i64 = match pair.after.trim().parse_i64()
+                Some(n) => n
+                None => return Err(ConsoleError.BadLength)
+            if len < 1 or len > EXAMINE_MAX_LEN
+                return Err(ConsoleError.BadLength)
+            Ok(Request.Examine(pair.before, len))
+        None => Ok(Request.Examine(rest, EXAMINE_DEFAULT_LEN))
+
+# Run `request` against `session`, writing its text into `out`, one line
+# per fact, each ending in a newline.
+pub fn run_request<T: Transport>(session: @&Session<T>, request: Request, out: @&String) -> Result<Outcome, SessionError>
+    match request
+        Break(loc) =>
+            let addr: u64 = session.break_at(loc)?
+            out.push_str("breakpoint at ")
+            push_address(out, addr)
+            out.push_str("\n")
+        Delete(loc) =>
+            let addr: u64 = session.delete(loc)?
+            out.push_str("deleted the breakpoint at ")
+            push_address(out, addr)
+            out.push_str("\n")
+        Continue =>
+            let stop: Stop = session.resume()?
+            report_stop(session, stop, out)?
+        StepInstruction =>
+            let stop: Stop = session.stepi()?
+            report_stop(session, stop, out)?
+        Step =>
+            let stop: Stop = session.step()?
+            report_stop(session, stop, out)?
+        Where =>
+            let place: Place = session.place()?
+            push_place(out, @place)
+            out.push_str("\n")
+        Registers =>
+            let regs: Regs = session.registers()?
+            push_registers(out, @regs)
+        Examine(what, len) =>
+            let addr: u64 = examine_address(session, what)?
+            let bytes: Vec<u8> = session.memory(addr, len)?
+            push_dump(out, addr, @bytes)
+        List =>
+            let place: Place = session.place()?
+            return match place.line
+                Some(l) => Ok(Outcome.ShowSource(l))
+                None => Ok(Outcome.NoSource)
+        Kill =>
+            session.kill()?
+            out.push_str("killed\n")
+            return Ok(Outcome.Finished)
+        Detach =>
+            session.detach()?
+            out.push_str("detached\n")
+            return Ok(Outcome.Finished)
+        Quit => return Ok(Outcome.Finished)
+        Nothing => pass
+    Ok(Outcome.Done)
+
+# `stopped at PLACE` for a trap, `exited with code N` for an exit.
+fn report_stop<T: Transport>(session: @&Session<T>, stop: Stop, out: @&String) -> Result<(), SessionError>
+    match stop
+        Trapped =>
+            let place: Place = session.place()?
+            out.push_str("stopped at ")
+            push_place(out, @place)
+            out.push_str("\n")
+        Exited(code) =>
+            out.push_str("exited with code ")
+            out.push_i64(code)
+            out.push_str("\n")
+    Ok(())
+
+# The address `x` reads: a number, a register (`rsp` or `$rsp`), or a
+# function or `file:line`.
+fn examine_address<T: Transport>(session: @&Session<T>, what: StrView) -> Result<u64, SessionError>
+    match parse_address(what)
+        Some(addr) => return Ok(addr)
+        None => pass
+    let name: StrView = if what.get(0) == REGISTER_MARK then what.skip(1) else what
+    match reg_named(name)
+        Some(r) =>
+            let regs: Regs = session.registers()?
+            Ok(regs.get(r))
+        None => session.resolve(what)
+
+# `0xADDR in FUNC+OFF at FILE:LINE`, each part present when known.
+pub fn push_place(out: @&String, place: @Place)
+    push_address(out, place.pc)
+    match place.func
+        Some(f) =>
+            out.push_str(" in ")
+            out.push_str(f.name)
+            if f.offset != 0
+                out.push_str("+")
+                out.push_i64(f.offset as i64)
+        None => pass
+    match place.line
+        Some(l) =>
+            out.push_str(" at ")
+            out.push_str(l.file)
+            out.push_str(":")
+            out.push_i64(l.line)
+        None => pass
+
+# Every register, one `name 0xVALUE` per line, in GDB's order.
+pub fn push_registers(out: @&String, regs: @Regs)
+    for n in 0..REG_COUNT
+        match Reg.from(n as u8)
+            Some(r) =>
+                out.push_str(r.name())
+                out.push_str(" ")
+                push_address(out, regs.get(r))
+                out.push_str("\n")
+            None => pass
+
+# `bytes`, read from `addr`, DUMP_WIDTH to a line: the address, the bytes
+# in hex, and the printable ones as text (`.` for the rest).
+pub fn push_dump(out: @&String, addr: u64, bytes: [u8])
+    var at: i64 = 0
+    while at < bytes.len
+        let end: i64 = if bytes.len - at < DUMP_WIDTH then bytes.len else at + DUMP_WIDTH
+        push_address(out, addr +% (at as u64))
+        out.push_str(":")
+        for i in at..end
+            out.push_str(" ")
+            push_hex_byte(out, bytes[i])
+        for i in end..(at + DUMP_WIDTH)
+            out.push_str("   ")
+        out.push_str("  ")
+        for i in at..end
+            let b: u8 = bytes[i]
+            out.push(if b >= PRINTABLE_FIRST and b <= PRINTABLE_LAST then b else '.')
+        out.push_str("\n")
+        at = end
+
+# `0x` and the lowercase hex digits of `addr`, without leading zeros.
+pub fn push_address(out: @&String, addr: u64)
+    let text: String = String.from_hex(addr)
+    out.push_str(text.as_view())
+
+fn push_hex_byte(out: @&String, b: u8)
+    out.push(HEX_DIGITS.get((b >> 4) as i64))
+    out.push(HEX_DIGITS.get((b & 0x0f) as i64))

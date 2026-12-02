@@ -1,0 +1,78 @@
+# support/program_fixture: a small program image with symbols and a line
+# table, and a session on it whose stub is scripted (support/fake_wire).
+# The program is loaded 0x400000 above its link-time addresses, so every
+# address the stub sees carries the offset.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import rdb.remote
+import rdb.session
+import rdb.symbols
+import test.support.elf_fixture
+import test.support.fake_wire
+
+pub const LOAD: u64 = 0x40_0000
+const OFFSETS_REPLY: StrView = "Text=400000;Data=400000;Bss=400000"
+
+# main at 0x1000 (0x20 bytes) and square at 0x1040 (0x10), in hello.ritz:
+#
+#   0x1000 line 3, 0x1004 line 4, 0x100a line 6, end at 0x1020
+#   0x1040 line 10, end at 0x1050
+pub fn program_image() -> Vec<u8>
+    var p: Vec<u8> = vec_new<u8>()
+    op_set_address(@&p, 0x1000)
+    op_advance_line(@&p, 2)
+    op_copy(@&p)
+    op_special(@&p, 4, 1)
+    op_special(@&p, 6, 2)
+    op_advance_pc(@&p, 0x16)
+    op_end_sequence(@&p)
+    op_set_address(@&p, 0x1040)
+    op_advance_line(@&p, 9)
+    op_copy(@&p)
+    op_advance_pc(@&p, 0x10)
+    op_end_sequence(@&p)
+    let dirs: [1]StrView = ["/src/app"]
+    let files: [1]FileEntry = [FileEntry { name: "hello.ritz", dir: 1 }]
+    let unit = unit_v4(@dirs, @files, @p)
+
+    var table = SymbolTable.new()
+    table.func("main", 0x1000, 0x20)
+    table.func("square__249e7722", 0x1040, 0x10)
+
+    var elf = ElfFixture.new()
+    elf.add(".text", SHT_PROGBITS, "code")
+    elf.add_symbols(".symtab", ".strtab", SHT_SYMTAB, @table)
+    elf.add(".debug_line", SHT_PROGBITS, @unit)
+    elf.image()
+
+[[test_helper]]
+pub fn program() -> Program
+    match Program.load(program_image())
+        Ok(p) => p
+        Err(_) =>
+            assert false, "the image loads"
+            Program.load(vec_new<u8>()).unwrap()
+
+# A session whose stub answers the opening exchange, then `replies`.
+[[test_helper]]
+pub fn session_answering(replies: [StrView]) -> Session<FakeWire>
+    var wire = FakeWire.new()
+    wire.answer("PacketSize=400;swbreak+")
+    wire.answer(OFFSETS_REPLY)
+    for r in replies
+        wire.answer(r)
+    let remote: Remote<FakeWire> = Remote.new(wire)
+    let started: Result<Session<FakeWire>, SessionError> = session_start(remote, program())
+    match started
+        Ok(s) => s
+        Err(_) =>
+            assert false, "the session starts"
+            Session<FakeWire> { remote: Remote.new(FakeWire.new()), program: program(), offset: 0, breaks: vec_new<u64>() }
+
+# What the session sent after the opening exchange.
+pub fn sent_after_connect(session: @Session<FakeWire>) -> StrView
+    let requests1: [2]StrView = ["qSupported:swbreak+", "qOffsets"]
+    let opening: String = requests_and_acks(@requests1)
+    session.remote.wire.sent.as_view().skip(opening.len())
