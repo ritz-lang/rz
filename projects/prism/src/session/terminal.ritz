@@ -1,0 +1,156 @@
+# One terminal pane's program on a pseudo-terminal.
+#
+# A pane's interactive `/bin/rzsh` runs here, on its own pty, with the
+# pane's grid as its window size: keys typed into the pane go to the shell,
+# its output (including the prompt and the shell's live echo) is drawn into
+# the pane, and it is resized when the tiling changes. `terminal_start` runs
+# a one-line command the same way, for tests. The other pane keeps running
+# while this one is unfocused.
+
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.term { Pty, Winsize, pty_open, set_winsize }
+import ritzlib.timedread { wait_readable }
+
+const RZSH: StrView = "/bin/rzsh"
+
+# Why a pane's program did not start.
+pub enum TerminalError
+    NoPty(Errno)        # the pty could not be opened
+    NoSpawn(Errno)      # rzsh could not be started on it
+
+impl TerminalError
+    # One line for the pane, naming the failure and its reason.
+    pub fn describe(self: TerminalError) -> String
+        var out: String = string_new()
+        match self
+            NoPty(e) => format_into(@&out, "rzsh: no terminal: {e.message()}")
+            NoSpawn(e) => format_into(@&out, "rzsh: could not start: {e.message()}")
+        out
+
+# What one non-blocking look at the program's terminal found.
+pub enum TerminalRead
+    Bytes(i64)          # this many bytes are ready to draw
+    Idle                # nothing yet
+    Ended               # the program closed its end
+
+# An interactive `/bin/rzsh` on a new pty sized to cols-by-rows.
+pub fn shell_start(cols: i64, rows: i64) -> Result<Terminal, TerminalError>
+    let argv: [1]StrView = ["rzsh"]
+    spawn_on_pty(RZSH, @argv, cols, rows)
+
+# `/bin/rzsh -c line` on a new pty sized to cols-by-rows.
+pub fn terminal_start(line: StrView, cols: i64, rows: i64) -> Result<Terminal, TerminalError>
+    let argv: [3]StrView = ["rzsh", "-c", line]
+    spawn_on_pty(RZSH, @argv, cols, rows)
+
+# `path` on a new pty, given `argv`, sized to cols-by-rows.
+fn spawn_on_pty(
+    path: StrView, argv: [StrView], cols: i64, rows: i64
+) -> Result<Terminal, TerminalError>
+    var pty: Pty = match pty_open()
+        Ok(p) => p
+        Err(e) => return Err(TerminalError.NoPty(e))
+    let _sized: Result<(), Errno> = set_winsize(pty.master_fd().raw(), @winsize(cols, rows))
+    var cmd: Command = command(path, argv)
+    cmd.stdin_from(pty.slave_fd())
+    cmd.stdout_to(pty.slave_fd())
+    cmd.stderr_to(pty.slave_fd())
+    var child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(e) =>
+            let _closed: Result<(), Errno> = pty.close()
+            return Err(TerminalError.NoSpawn(e))
+    # The child has the slave on 0-2; keeping this copy would hide its end
+    # of input when it exits.
+    let _closed: Result<(), Errno> = pty.close_slave()
+    Ok(Terminal { pty: pty, child: child, ended: false, cols: cols, rows: rows })
+
+pub struct Terminal
+    pty: Pty
+    child: Child
+    ended: bool         # the slave closed: no more output is coming
+    cols: i64           # the grid size the pty was last told
+    rows: i64
+
+impl Terminal
+    # Hand `bytes` to the program. False once its end is gone.
+    pub fn write(self: @Terminal, bytes: Span<u8>) -> bool
+        match self.pty.master_fd().write_all(bytes)
+            Ok(_) => true
+            Err(_) => false
+
+    # Hand `text` to the program (a terminal query's reply).
+    pub fn write_str(self: @Terminal, text: StrView) -> bool
+        match self.pty.master_fd().write_str(text)
+            Ok(_) => true
+            Err(_) => false
+
+    # The program's output waiting now, without blocking. Ended means the
+    # slave is closed: the caller drains until then before reaping, so the
+    # last bytes the program wrote are not lost.
+    pub fn read(self: @&Terminal, buf: Span<u8>) -> TerminalRead
+        match wait_readable(self.pty.master_fd().raw(), 0)
+            Ok(ready) =>
+                if not ready
+                    return TerminalRead.Idle
+                match self.pty.master_fd().read(buf)
+                    Ok(n) =>
+                        if n <= 0
+                            self.ended = true
+                            return TerminalRead.Ended
+                        TerminalRead.Bytes(n)
+                    Err(_) =>
+                        self.ended = true
+                        TerminalRead.Ended
+            Err(_) =>
+                self.ended = true
+                TerminalRead.Ended
+
+    # Whether the slave has closed and every byte has been read.
+    pub fn ended(self: @Terminal) -> bool
+        self.ended
+
+    # Tell the program its pane changed size. Harland's pty keeps the new
+    # size for a query (get_winsize); it has no SIGWINCH yet, so a program
+    # that redraws on the signal sees it at its next size query.
+    pub fn resize(self: @&Terminal, cols: i64, rows: i64)
+        if cols == self.cols and rows == self.rows
+            return
+        self.cols = cols
+        self.rows = rows
+        let master: i32 = self.pty.master_fd().raw()
+        let _sized: Result<(), Errno> = set_winsize(master, @winsize(cols, rows))
+
+    # True once the program has exited (and been reaped).
+    pub fn exited(self: @&Terminal) -> bool
+        match self.child.try_wait()
+            Ok(code) => match code
+                Some(_) => true
+                None => false
+            Err(_) => true
+
+    # Reap the program and release its terminal.
+    pub fn close(self: @&Terminal)
+        let _status: Result<i32, Errno> = self.child.wait()
+        let _closed: Result<(), Errno> = self.pty.close()
+
+fn winsize(cols: i64, rows: i64) -> Winsize
+    Winsize {
+        ws_row: clamp_u16(rows),
+        ws_col: clamp_u16(cols),
+        ws_xpixel: 0,
+        ws_ypixel: 0
+    }
+
+fn clamp_u16(n: i64) -> u16
+    if n < 0
+        return 0
+    if n > 65535
+        return 65535
+    n as u16

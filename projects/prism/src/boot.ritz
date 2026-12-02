@@ -1,252 +1,116 @@
 # Harland entry for the Prism session.
 #
 # Maps the GOP frame (the kernel console stops drawing on it), paints the
-# splash, then the login, then hands the screen to a shell. On a good login
-# the session opens a pseudo-terminal sized to the terminal grid and starts
-# one interactive `/bin/rzsh` on it. The console's stdin is raw, so every
-# key byte goes to the pty master at once and the shell's own line editor
-# echoes it; the master's output is drawn through the terminal parser, and
-# the parser's query replies go back to the master. A program the shell runs
-# gets the same pty, so a full-screen program (buddhafinger) draws into the
-# session and Ctrl-C reaches its line discipline. A shell command can ask
-# the session for a guest tile through a private OSC (`vkcube`): the screen
-# splits, the tile animates, and Ctrl-T swaps the split. init stays PID 1
-# and waits on this process; if it exits, the console takes the frame back.
+# splash, then the login, then a tiled desktop of terminal panes. After the
+# login opens, each pane runs an interactive `/bin/rzsh` on its own
+# pseudo-terminal sized to its grid; the shell's own line editor echoes the
+# keys and prints the prompt, and a program the shell runs gets the same pty,
+# so a full-screen program (buddhafinger) draws into the pane and Ctrl-C
+# reaches its line discipline. Super+Space adds the second pane; Alt+Tab
+# moves the keyboard between them. A command can also ask its pane for a guest
+# tile through a private OSC (`vkcube`): the pane splits into the terminal and
+# the guest, the guest animates, and Ctrl-T swaps the split's orientation. A
+# client that maps the display owns the frame until the session next has
+# input. init stays PID 1 and waits on this process; if it exits, the console
+# takes the frame back.
+#
+# Input has two sources. With an input device, key events carry the
+# modifiers the chords need, and they are typed into the focused pane too.
+# Without one (a serial console, or a bare machine), the console's byte
+# stream is forwarded exactly as before.
 
-import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, fd_stdin }
 import ritzlib.instant { Instant }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
-import ritzlib.string { String, string_new }
-import ritzlib.strview { StrView }
-import ritzlib.term { Pty, Winsize, pty_open, set_winsize }
 import ritzlib.termsession { TermSession, term_enter_raw }
 import ritzlib.timedread { wait_readable }
 import ritzlib.time { sleep_ms }
 
 import backend.gop { Gop }
-import backend.harland_fb { OpenError, fb_epoch, gop_open }
-import session.desk { LoginOutcome, Session, session_paint }
+import backend.harland_fb { fb_epoch, gop_open }
+import input.key_event {
+    InputEvent, InputPoll, KeyBytes, key_bytes, keycode,
+}
+import input.keyboard { KeyboardState }
+import ritzlib.input { input_poll }
+import session.desk { LoginOutcome, Phase, Session, session_paint }
+import session.workspace { Workspace, workspace_paint }
 
 # How long the splash stays up, so a poller sees it before the login.
 const SPLASH_HOLD_MS: i64 = 5000
-# The pause after a shell could not start, before trying again.
-const IDLE_MS: i64 = 1000
-# The pause after a shell exits, so a loop of failing shells stays readable.
-const RESTART_MS: i64 = 250
+# The pause between checks once there is nothing to do.
+const IDLE_MS: i64 = 10
 const READ_CHUNK: i64 = 256
-const RZSH: StrView = "/bin/rzsh"
-# What the session shows when the shell on its pty exits.
-const SHELL_EXIT_NOTICE: StrView = "\n[prism] shell exited; starting a new one\n"
 # A frame slower than this is logged: a full repaint is the session's largest
 # step, and a measured line shows a slow framebuffer on the serial transcript.
 const SLOW_FRAME_MS: i64 = 50
-# How long the shell's terminal is polled for output before the console's
-# keys are looked at again.
-const PUMP_MS: i32 = 20
-# How long between drawn cube frames, and how fast the cube turns.
+# How long between drawn guest frames, and how fast the cube turns.
 const GUEST_FRAME_MS: i64 = 200
 const GUEST_SPIN: f64 = 0.9
 
-# Why the shell could not be started.
-enum ShellError
-    Terminal(Errno)     # no pseudo-terminal for it
-    Spawn(Errno)        # rzsh could not start on it
-
-impl ShellError
-    fn describe(self: ShellError) -> String
-        var out: String = string_new()
-        match self
-            Terminal(e) => format_into(@&out, "prism: no terminal: {e.message()}\n")
-            Spawn(e) => format_into(@&out, "prism: could not start the shell: {e.message()}\n")
-        out
-
-# What one look at a terminal found.
-enum Output
-    Bytes(i64)      # this many bytes are ready in the buffer
-    Idle            # nothing yet
-    Ended           # the terminal closed
-
-# What one look at the console found.
-enum Keyed
-    Idle            # nothing typed
-    Keys            # bytes went to the shell's terminal
-    Ended           # the console's input ended
-
-# The shell on its pty: the terminal the session draws and the process on it.
-struct Shell
-    pty: Pty
-    child: Child
-
 # Paint the session and log the frame when it took long enough to notice.
-# While the cube animates the split repaints several times a second, so its
-# frames are not logged; the line is for a slow full repaint.
 fn paint(s: @&Session, gop: @&Gop)
     let start: Instant = Instant.now()
     session_paint(s, gop)
     let took: i64 = start.elapsed().as_millis()
-    if took >= SLOW_FRAME_MS and not s.has_guest()
+    if took >= SLOW_FRAME_MS
         print("prism: frame {took}ms\n")
 
-# One look at `fd`, waiting at most `timeout_ms` for input.
-fn read_ready(fd: @Fd, timeout_ms: i32, chunk: Span<u8>) -> Output
-    match wait_readable(fd.raw(), timeout_ms)
-        Ok(ready) =>
-            if not ready
-                return Output.Idle
-            match fd.read(chunk)
-                Ok(n) => if n <= 0 then Output.Ended else Output.Bytes(n)
-                Err(_) => Output.Ended     # the end closed: EIO
-        Err(_) => Output.Ended
+# Whether the input device can deliver key events. A device with nothing
+# queued answers Empty; no device answers NoDevice. Called before any typing,
+# so an Event here is not expected; one is still a device.
+fn keyboard_input() -> bool
+    match input_poll()
+        InputPoll.NoDevice => false
+        InputPoll.Empty => true
+        InputPoll.Event(_) => true
 
-# One interactive `/bin/rzsh` on a new pty sized to the session's grid. The
-# child takes the slave as its stdin, stdout and stderr; the session keeps
-# the master and writes keys to it.
-fn spawn_shell(s: @&Session) -> Result<Shell, ShellError>
-    var pty: Pty = match pty_open()
-        Ok(p) => p
-        Err(e) => return Err(ShellError.Terminal(e))
-    let size: Winsize = Winsize {
-        ws_row: s.rows() as u16,
-        ws_col: s.cols() as u16,
-        ws_xpixel: 0,
-        ws_ypixel: 0
-    }
-    match set_winsize(pty.master_fd().raw(), @size)
-        Ok(_) => pass
-        Err(e) =>
-            let _closed: Result<(), Errno> = pty.close()
-            return Err(ShellError.Terminal(e))
-    let argv: [1]StrView = ["rzsh"]
-    var cmd: Command = command(RZSH, @argv)
-    cmd.stdin_from(pty.slave_fd())
-    cmd.stdout_to(pty.slave_fd())
-    cmd.stderr_to(pty.slave_fd())
-    var child: Child = match cmd.spawn()
-        Ok(c) => c
-        Err(e) =>
-            let _closed: Result<(), Errno> = pty.close()
-            return Err(ShellError.Spawn(e))
-    # The child has the slave on 0-2 now; keeping the session's copy open
-    # would hide the master's end of input when the shell exits.
-    let _closed_slave: Result<(), Errno> = pty.close_slave()
-    Ok(Shell { pty: pty, child: child })
-
-# Give the console's keys to the shell's terminal as they arrive, and let
-# the session read the scroll sequences among them. A compositor key (Ctrl-T
-# over a guest tile) is consumed here and never reaches the shell.
-fn forward_keys(s: @&Session, input: @Fd, master: @Fd, chunk: Span<u8>) -> Keyed
-    match read_ready(input, 0, chunk)
-        Output.Bytes(n) =>
-            let keys: Span<u8> = chunk.slice(0, n)
-            var out: [READ_CHUNK]u8
-            var out_len: i64 = 0
-            for b in keys
-                if not s.guest_key(b)
-                    s.type_byte(b)      # scroll sequences only
-                    out[out_len] = b
-                    out_len += 1
-            # A consumed key is still input: it takes the frame back from a
-            # client so the new layout shows.
-            if out_len == 0
-                return Keyed.Keys
-            let out_span: Span<u8> = @out
-            if master_accept(master, out_span.slice(0, out_len)) then Keyed.Keys else Keyed.Ended
-        Output.Idle => Keyed.Idle
-        Output.Ended => Keyed.Ended
-
-# Draw the master's output, waiting at most PUMP_MS. False once the shell
-# has closed its terminal.
-fn drain_output(s: @&Session, master: @Fd, chunk: Span<u8>) -> bool
-    match read_ready(master, PUMP_MS, chunk)
-        Output.Bytes(n) =>
-            s.show_stream(StrView { ptr: chunk.ptr, len: n })
-            true
-        Output.Idle => true
-        Output.Ended => false
-
-# Move the master's output into the session and the console's keys into the
-# master, painting the changed rows, until the shell exits. A client that
-# maps the frame (`fb_epoch` rises) keeps its pixels: the session draws no
-# more until the console has input again.
-fn pump_shell(s: @&Session, gop: @&Gop, shell: @&Shell)
-    let input: Fd = fd_stdin()
-    let master: @Fd = shell.pty.master_fd()
-    var buf: [READ_CHUNK]u8
-    let chunk: Span<u8> = @buf
-    var input_open: bool = true
-    var client_epoch: u64 = fb_epoch()
-    var client_owns: bool = false
-    # The shell's pty follows the terminal grid: a split or a swapped layout
-    # changes it, so the shell wraps and redraws at the new size.
-    var last_cols: i64 = s.cols()
-    var last_rows: i64 = s.rows()
-    let started: Instant = Instant.now()
-    var frame_at: Instant = started
-    loop
-        if input_open
-            match forward_keys(s, @input, master, chunk)
-                Keyed.Keys =>
-                    # Input takes the frame back from a client.
-                    if client_owns
-                        client_owns = false
-                        s.invalidate()
-                Keyed.Ended => input_open = false
-                Keyed.Idle => pass
-        if not drain_output(s, master, chunk)
-            return
-        let cols: i64 = s.cols()
-        let rows: i64 = s.rows()
-        if cols != last_cols or rows != last_rows
-            last_cols = cols
-            last_rows = rows
-            set_shell_winsize(master, cols, rows)
-        # A client that mapped the frame owns it. Sampled before painting,
-        # and after the output that announced it.
-        let epoch: u64 = fb_epoch()
-        if epoch != client_epoch
-            client_epoch = epoch
-            client_owns = true
-        let reply: String = s.take_reply()
-        if not reply.is_empty()
-            let _sent: Result<(), Errno> = master.write_str(reply.as_view())
-        if not client_owns
-            if s.has_guest()
-                frame_at = animate_guest(s, started, frame_at)
+# One key event at the login: text into the password, Enter to check it.
+# True once the login opened the terminal.
+fn login_key(s: @&Session, kbd: @&KeyboardState, event: InputEvent, gop: @&Gop) -> bool
+    if not event.is_key()
+        return false
+    match keycode(event.code)
+        Some(key) =>
+            if event.is_release()
+                kbd.key_up(key)
+                return false
+            kbd.key_down(key)
+            let bytes: KeyBytes = key_bytes(key, kbd.modifiers())
+            for k in 0..bytes.len
+                let b: u8 = bytes.bytes[k]
+                if b == '\r' or b == '\n'
+                    let _outcome: LoginOutcome = s.enter()
+                    if s.phase() == Phase.Terminal
+                        return true
+                else
+                    s.type_byte(b)
             paint(s, gop)
+            false
+        None => false
 
-# Size the shell's pty to the session's grid after a split or a swap, so the
-# shell wraps and redraws at the size the tile gives it.
-fn set_shell_winsize(master: @Fd, cols: i64, rows: i64)
-    let size: Winsize = Winsize {
-        ws_row: rows as u16,
-        ws_col: cols as u16,
-        ws_xpixel: 0,
-        ws_ypixel: 0
-    }
-    let _sized: Result<(), Errno> = set_winsize(master.raw(), @size)
+# The login from key events. True once it opened the terminal.
+fn run_login_keys(s: @&Session, gop: @&Gop) -> bool
+    var kbd: KeyboardState = KeyboardState.new()
+    loop
+        var any: bool = false
+        loop
+            match input_poll()
+                InputPoll.Event(event) =>
+                    any = true
+                    if login_key(s, @&kbd, event, gop)
+                        return true
+                InputPoll.Empty => break
+                InputPoll.NoDevice => break
+        if not any
+            sleep_ms(IDLE_MS)
 
-# Whether `bytes` went to the shell's terminal (false: it is gone).
-fn master_accept(master: @Fd, bytes: Span<u8>) -> bool
-    match master.write_all(bytes)
-        Ok(_) => true
-        Err(_) => false
-
-# Run one shell to its exit, then reap it and tell the session.
-fn run_shell(s: @&Session, gop: @&Gop) -> Result<(), ShellError>
-    var shell: Shell = spawn_shell(s)?
-    pump_shell(s, gop, @&shell)
-    let _status: Result<i32, Errno> = shell.child.wait()
-    let _closed: Result<(), Errno> = shell.pty.close()
-    s.show_stream(SHELL_EXIT_NOTICE)
-    paint(s, gop)
-    Ok(())
-
-# Read the console a byte at a time until the login opens the terminal.
-# True once it has; false when standard input has ended.
-fn run_login(s: @&Session, gop: @&Gop) -> Result<bool, Errno>
+# The login from the console's byte stream (no input device). True when it
+# opened the terminal; false when input ended first. The line discipline is
+# in raw mode, so each byte arrives at once.
+fn run_login_bytes(s: @&Session, gop: @&Gop) -> Result<bool, Errno>
     let input: Fd = fd_stdin()
     var buf: [READ_CHUNK]u8
     let chunk: Span<u8> = @buf
@@ -264,19 +128,79 @@ fn run_login(s: @&Session, gop: @&Gop) -> Result<bool, Errno>
                 s.type_byte(b)
                 paint(s, gop)
 
-# Turn the cube when a frame is due; returns the time of the frame just
-# drawn, or `frame_at` when none was. The caller paints.
-fn animate_guest(s: @&Session, started: Instant, frame_at: Instant) -> Instant
-    match Instant.now().duration_since(frame_at)
-        Some(waited) =>
-            if waited.as_millis() >= GUEST_FRAME_MS
-                s.spin_guest(seconds_since(started) * GUEST_SPIN)
-                Instant.now()
-            else
-                frame_at
-        None => frame_at
+# The desktop loop: typed keys and chords go to the focused pane, every
+# pane's shell is pumped and reaped, a guest tile turns while it is up, and
+# the frame is repainted when something changed. `epoch` is the frame's
+# version; a rise means a client owns the display, and it stays until the
+# session has input again.
+fn run_workspace(ws: @&Workspace, gop: @&Gop, keys: bool) -> Result<(), Errno>
+    let input: Fd = fd_stdin()
+    var buf: [READ_CHUNK]u8
+    let chunk: Span<u8> = @buf
+    var epoch: u64 = fb_epoch()
+    var frame_owned: bool = false
+    let started: Instant = Instant.now()
+    var frame_at: Instant = started
+    loop
+        var changed: bool = false
+        if keys
+            loop
+                match input_poll()
+                    InputPoll.Event(event) =>
+                        # A client's frame stays until the session has input
+                        # again, exactly as the console byte path below.
+                        if frame_owned
+                            frame_owned = false
+                            ws.invalidate()
+                        match ws.key_event(event)
+                            Some(_) => changed = true
+                            None => pass
+                    InputPoll.Empty => break
+                    InputPoll.NoDevice => break
+        else
+            match wait_readable(input.raw(), 0)
+                Ok(ready) =>
+                    if ready
+                        match input.read(chunk)
+                            Ok(n) =>
+                                if n <= 0
+                                    return Ok(())
+                                if frame_owned
+                                    frame_owned = false
+                                    ws.invalidate()
+                                for b in chunk.slice(0, n)
+                                    ws.key_byte(b)
+                                changed = true
+                            Err(_) => pass
+                Err(_) => pass
+        if ws.pump()
+            changed = true
+        if ws.reap()
+            changed = true
+        if ws.needs_paint()
+            changed = true
+        # A guest tile turns at its own frame interval, whether or not the
+        # shell produced anything.
+        if ws.has_guest() and not frame_owned
+            match Instant.now().duration_since(frame_at)
+                Some(waited) =>
+                    if waited.as_millis() >= GUEST_FRAME_MS
+                        ws.spin_guests(seconds_since(started) * GUEST_SPIN)
+                        frame_at = Instant.now()
+                        changed = true
+                None => pass
+        # A client that mapped the frame owns it. Sampled after the output
+        # that announced it; input above has already taken it back.
+        let current: u64 = fb_epoch()
+        if current != epoch
+            epoch = current
+            frame_owned = true
+        if changed and not frame_owned
+            workspace_paint(ws, gop)
+        if not changed
+            sleep_ms(IDLE_MS)
 
-# Seconds from `start` to now, for the cube's angle.
+# Seconds from `start` to now, for the guest's angle.
 fn seconds_since(start: Instant) -> f64
     match Instant.now().duration_since(start)
         Some(d) => d.as_millis() as f64 / 1000.0
@@ -289,35 +213,34 @@ pub fn main() -> i32
         Err(e) =>
             print("prism: {e.describe().as_view()}\n")
             return 1
+    let keys: bool = keyboard_input()
     var session: Session = Session.new(gop.mode.width, gop.mode.height)
     paint(@&session, @&gop)
     sleep_ms(SPLASH_HOLD_MS)
     session.finish_startup()
     paint(@&session, @&gop)
-    # Raw input: no line discipline editing or echo, so each keystroke goes
-    # to the shell's terminal at once and its echo comes back through the
-    # pty. The session lives to the end of main, and its drop restores the
+    # Raw input: no line discipline editing or echo, so each keystroke reaches
+    # the shell's terminal at once and its echo comes back through the pty.
+    # The workspace lives to the end of main, and its drop restores the
     # console.
     let raw: Result<TermSession, Errno> = term_enter_raw(fd_stdin().raw())
     if raw.is_err()
         print("prism: stdin is not a terminal; input stays line-buffered\n")
-    let logged_in: bool = match run_login(@&session, @&gop)
-        Ok(opened) => opened
-        Err(e) =>
-            var why: String = string_new()
-            format_into(@&why, "prism: standard input failed: {e.message()}\n")
-            session.show_stream(why.as_view())
-            paint(@&session, @&gop)
-            false
+    var logged_in: bool = false
+    if keys
+        logged_in = run_login_keys(@&session, @&gop)
+    else
+        match run_login_bytes(@&session, @&gop)
+            Ok(opened) =>
+                logged_in = opened
+            Err(e) =>
+                print("prism: standard input failed: {e.message()}\n")
     if logged_in
-        paint(@&session, @&gop)
-        loop
-            match run_shell(@&session, @&gop)
-                Ok(_) => sleep_ms(RESTART_MS)
-                Err(e) =>
-                    session.show_stream(e.describe().as_view())
-                    paint(@&session, @&gop)
-                    sleep_ms(IDLE_MS)
+        var ws: Workspace = Workspace.single(session, gop.mode.width, gop.mode.height)
+        match run_workspace(@&ws, @&gop, keys)
+            Ok(_) => pass
+            Err(e) =>
+                print("prism: standard input failed: {e.message()}\n")
     # Exiting would hand the frame back to the kernel console.
     loop
-        sleep_ms(IDLE_MS)
+        sleep_ms(1000)
