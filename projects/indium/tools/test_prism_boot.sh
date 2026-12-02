@@ -1,8 +1,9 @@
 #!/bin/bash
 # Boot the `make -C projects/indium prism` image headless and prove the
-# Indium session: splash, a compositor-drawn login under the Indium wordmark
-# for harland, then an interactive shell on a pseudo-terminal (AGAST #5115,
-# #5303). There is no serial console.
+# Indium session: the splash art with its translucent progress bar, one
+# login field under the wordmark for harland, then an interactive shell on a
+# pseudo-terminal over the wallpaper (AGAST #5115, #5303, #5494). There is
+# no serial console.
 #
 # The image is the real one: every package in indium/initramfs.pkgs, with
 # init_prism installed as /bin/init (mkinitramfs.py --init), packed on the
@@ -105,8 +106,15 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
+# The session's art at /usr/share/indium, as the Makefile's prism image
+# ships it; prism_session.py reads the same files to know the screen.
+ART_DIR="$WORK/art"
+python3 "$SCRIPT_DIR/art_ppm.py" "$ART_DIR" \
+    "$INDIUM_DIR/assets/indium.png" "$INDIUM_DIR/assets/indium-wallpaper.png" \
+    || { echo "FAIL: the Indium art did not convert"; exit 1; }
 python3 "$PROJECTS_DIR/harland/tools/mkinitramfs.py" \
     --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
+    --dir "$ART_DIR:/usr/share/indium" \
     --init "$PRISM_INIT" --output "$WORK/initramfs.tar" >/dev/null \
     || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$WORK/initramfs.tar" "$WORK/esp/harland/initramfs.tar"
@@ -123,8 +131,8 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
 done
 
 # One boot: name, then the -serial argument. Prints prism_session.py's
-# `FRAME <seconds>` when the splash is up, `LOGIN compositor surface,
-# Indium wordmark` when the login is up, and PASS when the shell has echoed
+# `FRAME <seconds>` when the splash is up, `LOGIN one field under the
+# wordmark` when the login is up, `WALLPAPER` with the terminal, and PASS when the shell has echoed
 # `echo` before Enter, `clear` left only a prompt, /test/numbered filled the
 # screen, and Shift+PgUp shows an earlier line.
 boot() {
@@ -132,7 +140,7 @@ boot() {
     local dir="$WORK/$name"
     mkdir -p "$dir"
     python3 "$SCRIPT_DIR/prism_session.py" watch --qmp "$dir/qmp.sock" \
-        --shots "$dir" --timeout "$TIMEOUT" -- \
+        --shots "$dir" --timeout "$TIMEOUT" --art "$ART_DIR" -- \
         qemu-system-x86_64 -cpu Haswell-v1 -smp 4 -m 2G \
         -machine q35,kernel-irqchip=split \
         -device intel-iommu,intremap=on,eim=on \
@@ -199,7 +207,8 @@ fi
 
 if [ "$rc" -eq 0 ]; then
     echo "PASS: make prism boots the Indium session, no serial console"
-    echo "PASS: the login is compositor-drawn under the Indium wordmark, not a terminal tile"
+    echo "PASS: the splash is the Indium art with a translucent bar, the login one field under it"
+    echo "PASS: the terminal sits on the Indium wallpaper"
     echo "PASS: the shell echoed keys before Enter, the editor inserted at the caret, and clear left only a prompt"
     echo "PASS: /bin/rz --version ran in the Indium image (serial log)"
     echo "PASS: Indium renders at ${size_none} (min ${GOP_MIN_WIDTH}x${GOP_MIN_HEIGHT})"

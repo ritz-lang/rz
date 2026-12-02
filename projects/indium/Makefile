@@ -19,6 +19,8 @@ SHELL_STORAGE ?= $(BUILD_DIR)/shell-storage.qcow2
 # init_prism, and no serial console is wanted.
 PRISM_DISK = $(BUILD_DIR)/uefi-prism.img
 PRISM_TAR = $(BUILD_DIR)/prism-initramfs.tar
+PRISM_ART = $(BUILD_DIR)/art
+PRISM_ART_FILES = $(PRISM_ART)/indium.ppm $(PRISM_ART)/indium-wallpaper.ppm
 
 # The dev-box shell image (AGAST #5384): `make shell` carries what a person
 # at the rzsh prompt needs to build and run a program on the guest. The
@@ -349,10 +351,16 @@ shell-image: $(SHELL_DISK) $(SHELL_STORAGE)
 # Build a UEFI disk whose /bin/init is init_prism (AGAST #5115): init starts
 # /bin/prism_session and stays alive. The session is the splash, the login,
 # and the terminal.
-$(PRISM_TAR): initramfs-bin
+$(PRISM_TAR): initramfs-bin $(PRISM_ART_FILES)
 	python3 $(HARLAND_DIR)/tools/mkinitramfs.py --bin-dir $(INITRAMFS_BIN) \
 		--test-dir $(INITRAMFS_TEST) \
+		--dir $(PRISM_ART):/usr/share/indium \
 		--init $(PRISM_INIT) --output $@
+
+# The session's splash and wallpaper at /usr/share/indium: assets/*.png,
+# converted to the PPM the session reads.
+$(PRISM_ART_FILES): $(PRISM_ART)/%.ppm: assets/%.png tools/art_ppm.py
+	python3 ./tools/art_ppm.py $(PRISM_ART) $<
 
 prism-image: $(PRISM_DISK)
 

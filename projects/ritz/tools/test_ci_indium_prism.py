@@ -488,3 +488,81 @@ def test_boot_driver_drives_tab_completion_in_an_interactive_rzsh():
     source = (INDIUM / "tools" / "prism_session.py").read_text()
     assert 'phase = "tab-command"' in source
     assert 'phase = "tab-path"' in source
+
+
+# --------------------------------------------------------------------------
+# The Indium art (#5494): what the boot driver expects the session to draw
+# --------------------------------------------------------------------------
+
+
+def _prism_art():
+    sys.path.insert(0, str(INDIUM / "tools"))
+    import prism_art
+
+    return prism_art
+
+
+@pytest.mark.unit
+def test_art_stage_at_the_boot_mode_matches_the_session():
+    """The numbers prism/test/test_session.ritz pins for stage_layout at
+    1600x900: the driver's copy of the arithmetic gives the same."""
+    ps = _prism_session()
+    pa = _prism_art()
+    large_at, faces = ps.load_faces()
+    font_w, font_h, _ = faces["LARGE" if GOP_WIDTH > large_at else "SMALL"]
+    stage = pa.stage_layout(pa.load_consts(), 1254, 1254, GOP_WIDTH, GOP_HEIGHT, font_w, font_h)
+    assert stage.cover.off_y == 383
+    assert stage.bar == (400, 790, 800, 6)
+    assert stage.field == (634, 824, 332, 48)
+
+
+@pytest.mark.unit
+def test_art_cover_samples_as_the_session_scales():
+    """The doubling case prism/test/test_picture.ritz pins: black then red,
+    2x1 to 4x2, sampled at pixel centres."""
+    pa = _prism_art()
+    pic = pa.Picture(2, 1, bytes((0, 0, 0, 0xFF, 0, 0)))
+    cover = pa.Cover.new(2, 1, 4, 2)
+    assert [cover.sample(pic, x, 0)[0] for x in range(4)] == [0, 0x3F, 0xBF, 0xFF]
+    assert cover.sample(pic, 3, 1) == (0xFF, 0, 0)
+    square = pa.Cover.new(1254, 1254, 1600, 900)
+    assert (square.scaled_w(), square.scaled_h(), square.off_y) == (1600, 1600, 350)
+
+
+@pytest.mark.unit
+def test_art_mix_matches_the_session():
+    pa = _prism_art()
+    assert pa.mix((0x10, 0x20, 0x30), (0xFF, 0xFF, 0xFF), 0) == (0x10, 0x20, 0x30)
+    assert pa.mix((0x10, 0x20, 0x30), (0xFF, 0xFF, 0xFF), 255) == (0xFF, 0xFF, 0xFF)
+    assert pa.mix((0, 0, 0), (0xFF, 0, 0), 51) == (0x33, 0, 0)
+
+
+@pytest.mark.unit
+def test_art_ppm_decodes_a_filtered_png():
+    """art_ppm.py's decoder on a 2x2 RGB PNG whose rows use the Sub and
+    Paeth filters, and on its RGBA form."""
+    import struct
+    import zlib
+
+    sys.path.insert(0, str(INDIUM / "tools"))
+    import art_ppm
+
+    def chunk(kind: bytes, body: bytes) -> bytes:
+        return (struct.pack(">I", len(body)) + kind + body
+                + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF))
+
+    def png(colour: int, rows: bytes) -> bytes:
+        ihdr = struct.pack(">IIBBBBB", 2, 2, 8, colour, 0, 0, 0)
+        return (art_ppm.PNG_MAGIC + chunk(b"IHDR", ihdr)
+                + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+    # Row 0, Sub: (10,20,30) then (+5,+5,+5). Row 1, Paeth: the pixel above
+    # each, plus one.
+    rgb_rows = bytes([1, 10, 20, 30, 5, 5, 5, 4, 1, 1, 1, 1, 1, 1])
+    want = bytes([10, 20, 30, 15, 25, 35, 11, 21, 31, 16, 26, 36])
+    assert art_ppm.decode_png(png(2, rgb_rows)) == (2, 2, want)
+    rgba_rows = bytes([0, 10, 20, 30, 255, 15, 25, 35, 255,
+                       0, 11, 21, 31, 0, 16, 26, 36, 0])
+    assert art_ppm.decode_png(png(6, rgba_rows)) == (2, 2, want)
+    with pytest.raises(ValueError):
+        art_ppm.decode_png(b"GIF89a")
