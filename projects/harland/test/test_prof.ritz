@@ -1,0 +1,326 @@
+# Harland sampling profiler: the ABI layout, the per-CPU ring and the sampler
+#
+# The kernel samples on the scheduler tick into one ring per CPU; a reader
+# drains them with the Prof syscall. These tests pin the shared records
+# (prof_abi) and run the ring as an ordinary host program: FIFO order, the
+# full-ring drop, and the counters a reader trusts. The tick path itself is
+# exercised by the prof-sampling boot self-test (postinit.ritz).
+
+import prof_abi.prof {
+    ProfSample, ProfStatus, ProfOp, PROF_MAX_CPUS, PROF_RING_CAPACITY,
+    PROF_SAMPLE_USER, PROF_SAMPLE_KERNEL, PROF_DEFAULT_EVERY
+}
+import prof.ring { ProfRing }
+import prof.sampler {
+    prof_init, prof_enabled, prof_start, prof_stop, prof_reset, prof_tick,
+    prof_pop, prof_peek, prof_pending, prof_count_for_pid, prof_status
+}
+import arch.x86_64.cpu_map { MAX_CPUS }
+
+# One ring shared by the tests: test fns run one at a time, and each starts
+# with g_ring.init().
+var g_ring: ProfRing
+var g_sample: ProfSample
+var g_status: ProfStatus
+
+fn sample(rip: u64, pid: u32, cpu: u16) -> ProfSample
+    ProfSample { rip: rip, rbp: 0, pid: pid, cpu: cpu, flags: PROF_SAMPLE_USER }
+
+fn off(field: u64, base: u64) -> u64
+    field - base
+
+# --- the shared records -----------------------------------------------------
+
+[[test]]
+fn test_prof_sample_is_three_words() -> i32
+    assert sizeof(ProfSample) == 24
+    0
+
+[[test]]
+fn test_prof_sample_field_offsets() -> i32
+    let b: u64 = @g_sample as u64
+    assert off(@g_sample.rip as u64, b) == 0
+    assert off(@g_sample.rbp as u64, b) == 8
+    assert off(@g_sample.pid as u64, b) == 16
+    assert off(@g_sample.cpu as u64, b) == 20
+    assert off(@g_sample.flags as u64, b) == 22
+    0
+
+[[test]]
+fn test_prof_status_is_six_words() -> i32
+    assert sizeof(ProfStatus) == 48
+    0
+
+[[test]]
+fn test_prof_status_field_offsets() -> i32
+    let b: u64 = @g_status as u64
+    assert off(@g_status.enabled as u64, b) == 0
+    assert off(@g_status.every as u64, b) == 4
+    assert off(@g_status.tick_hz as u64, b) == 8
+    assert off(@g_status.capacity_per_cpu as u64, b) == 12
+    assert off(@g_status.produced as u64, b) == 16
+    assert off(@g_status.consumed as u64, b) == 24
+    assert off(@g_status.dropped as u64, b) == 32
+    assert off(@g_status.reserved as u64, b) == 40
+    0
+
+[[test]]
+fn test_prof_geometry_is_consistent() -> i32
+    # The sampler indexes its rings by cpu_index, so the ABI's CPU count is
+    # the kernel's.
+    assert PROF_MAX_CPUS == MAX_CPUS
+    assert PROF_MAX_CPUS == 64
+    assert PROF_RING_CAPACITY > 0
+    assert PROF_RING_CAPACITY <= PROF_MAX_CPUS * PROF_RING_CAPACITY
+    assert PROF_DEFAULT_EVERY == 1
+    assert PROF_SAMPLE_USER != PROF_SAMPLE_KERNEL
+    assert ProfOp.Start as u64 == 0
+    assert ProfOp.Stop as u64 == 1
+    assert ProfOp.Read as u64 == 2
+    assert ProfOp.Status as u64 == 3
+    assert ProfOp.Reset as u64 == 4
+    0
+
+# --- the ring ---------------------------------------------------------------
+
+[[test]]
+fn test_prof_ring_starts_empty() -> i32
+    g_ring.init()
+    assert g_ring.len() == 0
+    assert g_ring.dropped() == 0
+    assert g_ring.pop().is_none()
+    0
+
+[[test]]
+fn test_prof_ring_pops_in_push_order() -> i32
+    g_ring.init()
+    assert g_ring.push(sample(0x1000, 7, 0))
+    assert g_ring.push(sample(0x2000, 7, 0))
+    assert g_ring.push(sample(0x3000, 8, 1))
+    assert g_ring.len() == 3
+    match g_ring.pop()
+        Some(s) =>
+            assert s.rip == 0x1000 and s.pid == 7
+        None =>
+            assert false, "the first push comes out first"
+    match g_ring.pop()
+        Some(s) =>
+            assert s.rip == 0x2000
+        None =>
+            assert false, "the second push"
+    match g_ring.pop()
+        Some(s) =>
+            assert s.rip == 0x3000 and s.pid == 8 and s.cpu == 1 and s.flags == PROF_SAMPLE_USER
+        None =>
+            assert false, "the third push"
+    assert g_ring.len() == 0
+    0
+
+[[test]]
+fn test_prof_ring_peek_does_not_remove() -> i32
+    g_ring.init()
+    assert g_ring.push(sample(0xAAAA, 1, 0))
+    assert g_ring.push(sample(0xBBBB, 2, 0))
+    match g_ring.peek(0)
+        Some(s) =>
+            assert s.rip == 0xAAAA
+        None =>
+            assert false, "index 0 is the oldest"
+    match g_ring.peek(1)
+        Some(s) =>
+            assert s.rip == 0xBBBB
+        None =>
+            assert false, "index 1 is the newest"
+    assert g_ring.peek(2).is_none()
+    assert g_ring.len() == 2
+    0
+
+[[test]]
+fn test_prof_ring_drops_new_samples_when_full() -> i32
+    g_ring.init()
+    var i: u64 = 0
+    while i < PROF_RING_CAPACITY as u64
+        assert g_ring.push(sample(i, 1, 0))
+        i = i + 1
+    assert g_ring.len() == PROF_RING_CAPACITY as u64
+    assert g_ring.dropped() == 0
+    assert not g_ring.push(sample(0xDEAD, 1, 0))
+    assert g_ring.dropped() == 1
+    assert g_ring.len() == PROF_RING_CAPACITY as u64
+    # The oldest record survives, and the dropped one is not in the ring.
+    match g_ring.pop()
+        Some(s) =>
+            assert s.rip == 0
+        None =>
+            assert false, "the oldest record"
+    assert g_ring.push(sample(0xBEEF, 1, 0))
+    var last: u64 = 0
+    while not g_ring.pop().is_none()
+        last = last + 1
+    # One left, one pushed: the ring is full again for the fresh record.
+    assert last == PROF_RING_CAPACITY as u64
+    0
+
+[[test]]
+fn test_prof_ring_wraps_after_a_drain() -> i32
+    g_ring.init()
+    var i: u64 = 0
+    while i < PROF_RING_CAPACITY as u64
+        assert g_ring.push(sample(i, 1, 0))
+        i = i + 1
+    while not g_ring.pop().is_none()
+        pass
+    # Refilled, the ring serves the new run in order from the start.
+    for j in 0..10
+        assert g_ring.push(sample(0x9000 + j as u64, 1, 0))
+    match g_ring.pop()
+        Some(s) =>
+            assert s.rip == 0x9000
+        None =>
+            assert false, "the first record of the second run"
+    assert g_ring.len() == 9
+    0
+
+[[test]]
+fn test_prof_ring_counts_what_it_consumed() -> i32
+    g_ring.init()
+    assert g_ring.consumed_count() == 0
+    assert g_ring.push(sample(1, 1, 0))
+    assert g_ring.push(sample(2, 1, 0))
+    assert g_ring.pop().is_some()
+    assert g_ring.consumed_count() == 1
+    assert g_ring.len() == 1
+    g_ring.clear()
+    assert g_ring.consumed_count() == 0
+    0
+
+[[test]]
+fn test_prof_ring_clear_discards_records_and_drops() -> i32
+    g_ring.init()
+    assert g_ring.push(sample(1, 1, 0))
+    var i: u64 = 0
+    while i < PROF_RING_CAPACITY as u64
+        g_ring.push(sample(2, 1, 0))
+        i = i + 1
+    assert g_ring.dropped() > 0
+    g_ring.clear()
+    assert g_ring.len() == 0
+    assert g_ring.dropped() == 0
+    assert g_ring.pop().is_none()
+    0
+
+# --- the sampler ------------------------------------------------------------
+
+[[test]]
+fn test_prof_sampler_starts_disabled() -> i32
+    prof_init()
+    assert not prof_enabled()
+    assert prof_pending() == 0
+    assert prof_pop().is_none()
+    let st: ProfStatus = prof_status()
+    assert st.produced == 0 and st.consumed == 0 and st.dropped == 0
+    assert st.every == PROF_DEFAULT_EVERY and st.tick_hz == 0
+    assert st.capacity_per_cpu == PROF_RING_CAPACITY as u32
+    0
+
+[[test]]
+fn test_prof_sampler_records_a_tick_with_attribution() -> i32
+    prof_init()
+    prof_start(1, 100)
+    assert prof_enabled()
+    prof_tick(0xABC, 0xDEF, 7, 0, true)
+    assert prof_pending() == 1
+    match prof_peek(0, 0)
+        Some(s) =>
+            assert s.rip == 0xABC and s.rbp == 0xDEF
+            assert s.pid == 7 and s.cpu == 0
+            assert (s.flags & PROF_SAMPLE_USER) != 0
+        None =>
+            assert false, "the tick recorded a sample"
+    assert prof_count_for_pid(0, 7, true) == 1
+    assert prof_count_for_pid(0, 7, false) == 1
+    assert prof_count_for_pid(0, 8, false) == 0
+    prof_stop()
+    let st: ProfStatus = prof_status()
+    assert st.enabled == 0 and st.produced == 1 and st.consumed == 0
+    assert st.tick_hz == 100
+    0
+
+[[test]]
+fn test_prof_sampler_marks_kernel_and_ring_three_samples() -> i32
+    prof_init()
+    prof_start(1, 100)
+    prof_tick(0x1000, 0, 1, 0, false)
+    prof_tick(0x2000, 0, 2, 0, true)
+    assert prof_count_for_pid(0, 1, true) == 0
+    assert prof_count_for_pid(0, 1, false) == 1
+    assert prof_count_for_pid(0, 2, true) == 1
+    match prof_peek(0, 0)
+        Some(s) =>
+            assert s.flags == PROF_SAMPLE_KERNEL
+        None =>
+            assert false, "the kernel sample"
+    prof_stop()
+    0
+
+[[test]]
+fn test_prof_sampler_decimates_by_tick_count() -> i32
+    prof_init()
+    prof_start(2, 100)
+    prof_tick(1, 0, 1, 0, true)
+    assert prof_pending() == 0
+    prof_tick(2, 0, 1, 0, true)
+    assert prof_pending() == 1
+    prof_tick(3, 0, 1, 0, true)
+    assert prof_pending() == 1
+    prof_tick(4, 0, 1, 0, true)
+    assert prof_pending() == 2
+    prof_stop()
+    0
+
+[[test]]
+fn test_prof_sampler_pops_in_tick_order() -> i32
+    prof_init()
+    prof_start(1, 100)
+    prof_tick(0x11, 0, 1, 0, true)
+    prof_tick(0x22, 0, 2, 0, true)
+    match prof_pop()
+        Some(s) =>
+            assert s.rip == 0x11 and s.pid == 1
+        None =>
+            assert false, "the first tick"
+    match prof_pop()
+        Some(s) =>
+            assert s.rip == 0x22 and s.pid == 2
+        None =>
+            assert false, "the second tick"
+    assert prof_pop().is_none()
+    assert prof_status().consumed == 2
+    prof_stop()
+    0
+
+[[test]]
+fn test_prof_sampler_start_clears_and_reset_discards() -> i32
+    prof_init()
+    prof_start(1, 100)
+    prof_tick(0x11, 0, 1, 0, true)
+    assert prof_pending() == 1
+    prof_start(1, 100)
+    assert prof_pending() == 0
+    prof_tick(0x22, 0, 1, 0, true)
+    prof_reset()
+    assert not prof_enabled()
+    assert prof_pending() == 0
+    assert prof_status().produced == 0
+    0
+
+[[test]]
+fn test_prof_sampler_ignores_a_cpu_past_the_rings() -> i32
+    prof_init()
+    prof_start(1, 100)
+    prof_tick(0x11, 0, 1, PROF_MAX_CPUS as u32, true)
+    assert prof_pending() == 0
+    assert prof_peek(PROF_MAX_CPUS, 0).is_none()
+    assert prof_count_for_pid(-1, 1, false) == 0
+    prof_stop()
+    0

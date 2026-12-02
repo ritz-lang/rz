@@ -160,6 +160,9 @@ ABI = {
     "SysfsRegister": 233,
     # PcmPlay (234): one 48 kHz 16-bit stereo buffer on the HD Audio output.
     "PcmPlay": 234,
+    # Prof (235): the sampling profiler's control and record read
+    # (AGAST #5492, docs/PROFILING.md, prof_abi).
+    "Prof": 235,
     "Smp": 254,
     # The smp-user boot test (AGAST #4881): one forwarded, one SYS_LOCAL.
     "SmpUser": 253, "SmpUserLocal": 252,
@@ -183,7 +186,7 @@ DISPATCHED = {
     "Rmdir", "Unlink", "Pipe", "SpawnIo", "PtyOpen", "TtyGetwinsize", "TtySetwinsize",
     "WaitNohang", "Kill", "Nanosleep", "ClockGettime", "ClockSettime", "Rename",
     "GetRandom", "Openat", "Mkdirat", "SysfsRegister",
-    "PcmPlay",
+    "PcmPlay", "Prof",
 }
 
 

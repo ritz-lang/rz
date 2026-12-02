@@ -1,0 +1,151 @@
+# Harland sampling profiler
+#
+# The timer tick (arch/x86_64/exceptions.ritz irq_handler, vector 32) calls
+# prof_tick with the interrupted instruction, frame pointer, running pid,
+# CPU and CS; this module records into that CPU's ring. Start, stop, read
+# and status are the Prof syscall's (syscall/runtime/prof.ritz), and the
+# ABI is projects/harland/prof_abi. docs/PROFILING.md has the design and
+# what a QEMU boot cannot measure.
+#
+# Per CPU, not global: the tick is an interrupt on the CPU it lands on, so
+# each CPU writes only its own ring and no lock is needed. The reader
+# drains every ring.
+#
+# The counters here are plain except where another CPU reads them: an
+# enable flag a tick sees as 0 stops sampling (the tick that already passed
+# it still records, which is why start clears the rings first).
+
+import ritzlib.option
+import prof_abi.prof {
+    ProfSample, ProfStatus, PROF_MAX_CPUS, PROF_RING_CAPACITY,
+    PROF_SAMPLE_USER, PROF_SAMPLE_KERNEL, PROF_DEFAULT_EVERY
+}
+import prof.ring { ProfRing }
+
+# CPU c's ring. Literal length: PROF_MAX_CPUS.
+var g_rings: [PROF_MAX_CPUS]ProfRing
+# 1 while the tick records. Atomic: written on the BSP, read on every CPU.
+var g_enabled: u32 = 0
+# Ticks between records, and the tick's rate (the scheduler's SCHED_HZ).
+var g_every: u32 = PROF_DEFAULT_EVERY
+var g_tick_hz: u32 = 0
+# The ticks each CPU has taken since start, for the `every` decimation.
+var g_ticks: [PROF_MAX_CPUS]u64
+
+# Every ring at index 0, disabled. Called once at boot and by prof_reset.
+pub fn prof_init()
+    for cpu in 0..PROF_MAX_CPUS
+        let r: *ProfRing = @g_rings[cpu]
+        r.init()
+        g_ticks[cpu] = 0
+    g_enabled = 0
+    g_every = PROF_DEFAULT_EVERY
+    g_tick_hz = 0
+
+# True while the tick records.
+pub fn prof_enabled() -> bool
+    return atomic_load(@g_enabled) != 0
+
+# Start a capture: clear every ring, record every `every` ticks (0 is 1),
+# and say the tick runs at `tick_hz`. Only samples taken after this call
+# are in the rings.
+pub fn prof_start(every: u32, tick_hz: u32)
+    atomic_store(@g_enabled, 0)
+    for cpu in 0..PROF_MAX_CPUS
+        let r: *ProfRing = @g_rings[cpu]
+        r.clear()
+        g_ticks[cpu] = 0
+    atomic_store(@g_every, if every == 0 then PROF_DEFAULT_EVERY else every)
+    g_tick_hz = tick_hz
+    atomic_store(@g_enabled, 1)
+
+# Keep the records and stop adding to them.
+pub fn prof_stop()
+    atomic_store(@g_enabled, 0)
+
+# Stop and discard every record.
+pub fn prof_reset()
+    prof_stop()
+    for cpu in 0..PROF_MAX_CPUS
+        let r: *ProfRing = @g_rings[cpu]
+        r.clear()
+        g_ticks[cpu] = 0
+
+# The tick's one sample, when the capture is on and this tick is a
+# recorded one. `user` is whether the interrupted code was at CPL 3.
+pub fn prof_tick(rip: u64, rbp: u64, pid: u32, cpu: u32, user: bool)
+    if cpu >= PROF_MAX_CPUS as u32
+        return
+    if atomic_load(@g_enabled) == 0
+        return
+    let every: u32 = atomic_load(@g_every)
+    let c: i32 = cpu as i32
+    let tick: u64 = g_ticks[c] +% 1
+    g_ticks[c] = tick
+    if every == 0 or tick % every as u64 != 0
+        return
+    let flags: u16 = if user then PROF_SAMPLE_USER else PROF_SAMPLE_KERNEL
+    let r: *ProfRing = @g_rings[c]
+    r.push(ProfSample {
+        rip: rip, rbp: rbp, pid: pid, cpu: cpu as u16, flags: flags
+    })
+
+# Remove the oldest record from any CPU's ring, or None.
+pub fn prof_pop() -> Option<ProfSample>
+    for cpu in 0..PROF_MAX_CPUS
+        let r: *ProfRing = @g_rings[cpu]
+        match r.pop()
+            Some(sample) => return Some(sample)
+            None => pass
+    None
+
+# The oldest record still waiting in `cpu`'s ring (0 is the oldest), or
+# None. Does not remove it.
+pub fn prof_peek(cpu: i32, index: u64) -> Option<ProfSample>
+    if cpu < 0 or cpu >= PROF_MAX_CPUS
+        return None
+    let r: *ProfRing = @g_rings[cpu]
+    r.peek(index)
+
+# Records waiting across every CPU.
+pub fn prof_pending() -> u64
+    var total: u64 = 0
+    for cpu in 0..PROF_MAX_CPUS
+        let r: *ProfRing = @g_rings[cpu]
+        total = total + r.len()
+    total
+
+# Records in `cpu`'s ring that `pid` produced, all of them or only the
+# CPL-3 ones. For a test or a diagnosis of who a capture attributed to.
+pub fn prof_count_for_pid(cpu: i32, pid: u32, user_only: bool) -> u64
+    if cpu < 0 or cpu >= PROF_MAX_CPUS
+        return 0
+    let r: *ProfRing = @g_rings[cpu]
+    let n: u64 = r.len()
+    var count: u64 = 0
+    for i in 0..n
+        match r.peek(i)
+            Some(sample) =>
+                if sample.pid == pid and (not user_only or (sample.flags & PROF_SAMPLE_USER) != 0)
+                    count = count + 1
+            None => pass
+    count
+
+# The capture's counters, summed over the CPUs.
+pub fn prof_status() -> ProfStatus
+    var consumed: u64 = 0
+    var dropped: u64 = 0
+    for cpu in 0..PROF_MAX_CPUS
+        let r: *ProfRing = @g_rings[cpu]
+        consumed = consumed + r.consumed_count()
+        dropped = dropped + r.dropped()
+    ProfStatus {
+        enabled: if prof_enabled() then 1 else 0,
+        every: atomic_load(@g_every),
+        tick_hz: g_tick_hz,
+        capacity_per_cpu: PROF_RING_CAPACITY as u32,
+        produced: prof_pending() + consumed,
+        consumed: consumed,
+        dropped: dropped,
+        reserved: 0
+    }

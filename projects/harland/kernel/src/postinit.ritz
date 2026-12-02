@@ -9,7 +9,7 @@
 # since #4335: a misbehaving NIC made a real-hardware boot panic before
 # init ran.
 
-import klog { klog, klog_dec, klog_hex }
+import klog { klog, klog_dec, klog_udec, klog_hex }
 import serial { StrView }
 import mm.pmm { PAGE_SIZE, pmm_alloc_page, pmm_alloc_page_high, pmm_alloc_contig, pmm_free_page, pmm_get_free_pages, pmm_get_total_pages, pmm_range_has_free }
 import mm.vmm { PTE_PRESENT, PTE_ACCESSED, PTE_DIRTY, PTE_ADDR_MASK, PTE_WRITABLE, DRV_MMIO_BASE, DRV_DMA_BASE, vmm_map_page, vmm_unmap_page, vmm_virt_to_phys, phys_to_virt, vmm_create_user_pml4, vmm_free_pml4, vmm_pte_in }
@@ -58,7 +58,13 @@ import proc.table {
     proc_current, proc_current_pid, proc_current_slot, proc_is_init,
     proc_live_count, proc_reap_pending, MarkError
 }
-import proc.sched { sched_is_running, sched_start, sched_stop, sched_yield, sched_preemption_count }
+import proc.sched {
+    sched_is_running, sched_start, sched_stop, sched_yield,
+    sched_preemption_count
+}
+import prof_abi.prof { ProfStatus, ProfOp, PROF_MAX_CPUS }
+import prof.sampler { prof_reset, prof_status, prof_count_for_pid }
+import syscall.runtime.prof { prof_dump, sys_prof_handler }
 import fs.syscall { fs_process_pid }
 import syscall.stack { kstack_top }
 import syscall.runtime.process {
@@ -593,6 +599,47 @@ fn driver_preempt_self_test() -> bool
     klog_dec(preempted as i64)
     klog("\n")
     return ok and preempted > 0
+
+# prof-sampling (docs/PROFILING.md): a kernel-spawned stub spins at CPL 3
+# while the timer tick samples. The capture must hold
+# samples, attribute at least one to the stub in ring 3, and drop none in a
+# run this short. The dump lines are the format tools/prof_report.py reads.
+const PROF_TEST_SPIN_MS: u64 = 300
+
+fn prof_self_test() -> bool
+    klog("\nTesting the sampling profiler...\n")
+    prof_reset()
+    let cycles: u64 = tsc_hz() / 1000 * PROF_TEST_SPIN_MS
+    if cycles == 0
+        klog("  no TSC frequency\n")
+        return false
+    # Through the syscall handler, as a profiling tool does: this also
+    # proves pid 1 holds CAP_TYPE_PROFILE.
+    let started: bool = sys_prof_handler(ProfOp.Start as u64, 1, 0, 0) == 0
+    sched_start(proc_current_slot())
+    let pid: i64 = process_spawn_image(driver_stub(), DRIVER_STUB_SPIN, cycles)
+    var ok: bool = pid > 0
+    if ok
+        var code: i64 = 0
+        while proc_child_status(pid as u64, @code) == PROC_CHILD_LIVE
+            sched_yield()
+        ok = driver_check(pid, process_wait(pid as i32), cycles)
+    let stopped: bool = sys_prof_handler(ProfOp.Stop as u64, 0, 0, 0) == 0
+    sched_stop()
+    let st: ProfStatus = prof_status()
+    var user_samples: u64 = 0
+    for cpu in 0..PROF_MAX_CPUS
+        user_samples = user_samples + prof_count_for_pid(cpu, pid as u32, true)
+    klog("  samples ")
+    klog_udec(st.produced)
+    klog(" (ring 3 ")
+    klog_udec(user_samples)
+    klog("), dropped ")
+    klog_udec(st.dropped)
+    klog("\n")
+    prof_dump()
+    prof_reset()
+    return ok and started and stopped and st.produced > 0 and user_samples > 0 and st.dropped == 0
 
 # driver-reap (#4714, RING1_DRIVER.md Tests 4): pid 1 marks a spinning stub
 # with process_mark_exit. The stub never makes a syscall, so only the return
@@ -2162,6 +2209,7 @@ fn driver_process_tests()
     boot_test_result("driver-enter", driver_enter_self_test())
     boot_test_result("driver-fault", driver_fault_self_test())
     boot_test_result("driver-preempt", driver_preempt_self_test())
+    boot_test_result("prof-sampling", prof_self_test())
     boot_test_result("driver-reap", driver_reap_self_test())
     boot_test_result("drv-irq-wait", drv_irq_wait_self_test())
     boot_test_result("console-poll", console_poll_self_test())

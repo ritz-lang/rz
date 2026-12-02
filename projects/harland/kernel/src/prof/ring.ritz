@@ -1,0 +1,109 @@
+# Harland sampling profiler - per-CPU sample rings
+#
+# One ring per CPU, so the timer IRQ that records a sample is the ring's
+# only producer and needs no lock against another CPU: CPU c records into
+# g_rings[c] (prof/sampler.ritz). A reader is the only consumer and may run
+# on another CPU; head is published after the slot is written and tail
+# after the slot is read, both atomically, so the reader never sees a
+# half-written record and never overwrites one still to be read.
+#
+# The ring is bounded. A full ring drops the new sample and counts it, so a
+# capture that outruns its reader loses the tail, not the records already
+# there.
+#
+# The arithmetic is in this file alone, so test/test_prof.ritz runs it as an
+# ordinary host program.
+
+import prof_abi.prof { ProfSample, PROF_RING_CAPACITY }
+import ritzlib.option { Option }
+import io { compiler_barrier }
+
+# `capacity` samples, then the two shared indices and the drop count. A
+# global is zeroed by BSS, and init restates it. `head` and `tail` are
+# free-running totals, never reduced to a slot: the slot is the total
+# modulo the capacity, so their wrap is the ring's meaning, not a dodge.
+pub struct ProfRing
+    samples: [PROF_RING_CAPACITY]ProfSample
+    head: u64               # samples recorded: the next producer index
+    tail: u64               # samples taken: the next consumer index
+    dropped: u64            # full-ring drops (the producer's count)
+
+impl ProfRing
+    # A ring at index 0 with no records. Samples are not cleared: head and
+    # tail are what a reader obeys.
+    pub fn init(self: @&ProfRing)
+        atomic_store(@self.head, 0)
+        atomic_store(@self.tail, 0)
+        self.dropped = 0
+
+    # Record `sample`; false, counting a drop, when the ring is full. The
+    # slot is written before head publishes it, so a reader loading head
+    # sees only complete records. Only this CPU's producer calls it.
+    pub fn push(self: @&ProfRing, sample: ProfSample) -> bool
+        let head: u64 = atomic_load(@self.head)
+        let tail: u64 = atomic_load(@self.tail)
+        if head >= tail and head - tail >= PROF_RING_CAPACITY as u64
+            self.dropped = self.dropped +% 1
+            return false
+        let slot: i32 = (head % PROF_RING_CAPACITY as u64) as i32
+        self.samples[slot] = sample
+        compiler_barrier()
+        atomic_store(@self.head, head +% 1)
+        true
+
+    # The oldest record, or None; removes one. The slot is read before tail
+    # releases it, so the producer cannot overwrite it meanwhile.
+    pub fn pop(self: @&ProfRing) -> Option<ProfSample>
+        match self.oldest_index()
+            Some(tail) =>
+                let slot: i32 = (tail % PROF_RING_CAPACITY as u64) as i32
+                let sample: ProfSample = self.samples[slot]
+                compiler_barrier()
+                atomic_store(@self.tail, tail +% 1)
+                Some(sample)
+            None =>
+                None
+
+    # The record `index` places after tail (0 is the oldest), or None past
+    # the newest. A reader that does not remove; the sampler's counters use
+    # it.
+    pub fn peek(self: @ProfRing, index: u64) -> Option<ProfSample>
+        let head: u64 = atomic_load(@self.head)
+        let tail: u64 = atomic_load(@self.tail)
+        if head < tail
+            return None
+        if index >= head - tail
+            return None
+        let slot: i32 = ((tail +% index) % PROF_RING_CAPACITY as u64) as i32
+        Some(self.samples[slot])
+
+    # Records waiting for a reader.
+    pub fn len(self: @ProfRing) -> u64
+        let head: u64 = atomic_load(@self.head)
+        let tail: u64 = atomic_load(@self.tail)
+        if head < tail
+            return 0
+        head - tail
+
+    # Samples lost to a full ring.
+    pub fn dropped(self: @ProfRing) -> u64
+        self.dropped
+
+    # Records taken since the ring last started: the producer's whole run.
+    pub fn consumed_count(self: @ProfRing) -> u64
+        atomic_load(@self.tail)
+
+    # Drop every record and the drop count.
+    pub fn clear(self: @&ProfRing)
+        atomic_store(@self.head, 0)
+        atomic_store(@self.tail, 0)
+        self.dropped = 0
+
+    # tail, when a record is waiting. One load of head then tail: tail only
+    # advances, so a reader sees at least the records head published.
+    fn oldest_index(self: @ProfRing) -> Option<u64>
+        let head: u64 = atomic_load(@self.head)
+        let tail: u64 = atomic_load(@self.tail)
+        if head <= tail
+            return None
+        Some(tail)

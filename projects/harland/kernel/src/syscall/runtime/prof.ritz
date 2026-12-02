@@ -1,0 +1,136 @@
+# Harland Syscall Runtime - the sampling profiler
+#
+# The Prof syscall's control, read and status ops (prof_abi.prof ProfOp),
+# and the serial dump a boot test or a diagnosis reads. The capture itself
+# is prof/sampler.ritz, fed by the timer tick; docs/PROFILING.md has the
+# design, the text format this dump writes and a QEMU boot's limits.
+#
+# A caller needs CAP_TYPE_PROFILE: the records are every process's
+# instruction pointer. Init holds it at bootstrap; a profiling tool gets it
+# from init with CapGrant(GRANT), and no process inherits it.
+#
+# Read copies the oldest records out and removes them, up to the caller's
+# capacity. It never writes past what the caller offered: the count is
+# written only after the buffer check.
+
+import klog { klog, klog_udec, klog_hex_prefix }
+import syscall.errno { Errno }
+import mm.uptr { uptr_check_write }
+import cap.table { cap_process_has }
+import cap.types { CAP_TYPE_PROFILE, CAP_RIGHT_READ, CAP_RIGHT_WRITE }
+import proc.table { proc_current_pid }
+import proc.sched { SCHED_HZ }
+import prof_abi.prof {
+    ProfSample, ProfStatus, ProfOp, PROF_MAX_CPUS, PROF_RING_CAPACITY
+}
+import prof.sampler {
+    prof_start, prof_stop, prof_reset, prof_status, prof_pop, prof_peek
+}
+
+# The largest read a caller may ask for: every CPU's ring at once.
+const PROF_READ_MAX: u64 = PROF_RING_CAPACITY as u64 * PROF_MAX_CPUS as u64
+
+# The calling process may do `right` with the profiler.
+fn prof_allowed(right: u32) -> bool
+    cap_process_has(proc_current_pid() as u32, CAP_TYPE_PROFILE, right)
+
+# prof(op, a1, a2, a3): the ProfOp below, or Errno.Inval for an unknown op.
+pub fn sys_prof_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let op: ProfOp = match ProfOp.from(rdi)
+        Some(o) => o
+        None => return Errno.Inval as i64
+    match op
+        ProfOp.Start => prof_op_start(rsi)
+        ProfOp.Stop => prof_op_stop()
+        ProfOp.Reset => prof_op_reset()
+        ProfOp.Status => prof_op_status(rsi)
+        ProfOp.Read => prof_op_read(rsi, rdx, r10)
+
+fn prof_op_start(every: u64) -> i64
+    if not prof_allowed(CAP_RIGHT_WRITE)
+        return Errno.Perm as i64
+    if every > 0xFFFFFFFF
+        return Errno.Inval as i64
+    prof_start(every as u32, SCHED_HZ as u32)
+    0
+
+fn prof_op_stop() -> i64
+    if not prof_allowed(CAP_RIGHT_WRITE)
+        return Errno.Perm as i64
+    prof_stop()
+    0
+
+fn prof_op_reset() -> i64
+    if not prof_allowed(CAP_RIGHT_WRITE)
+        return Errno.Perm as i64
+    prof_reset()
+    0
+
+fn prof_op_status(out: u64) -> i64
+    if not prof_allowed(CAP_RIGHT_READ)
+        return Errno.Perm as i64
+    if uptr_check_write(out as *u8, sizeof(ProfStatus) as u64) != 0
+        return Errno.Fault as i64
+    *(out as *ProfStatus) = prof_status()
+    0
+
+fn prof_op_read(buf: u64, max: u64, out_count: u64) -> i64
+    if not prof_allowed(CAP_RIGHT_READ)
+        return Errno.Perm as i64
+    if out_count == 0 or max > PROF_READ_MAX
+        return Errno.Inval as i64
+    if uptr_check_write(out_count as *u8, 8) != 0
+        return Errno.Fault as i64
+    if max != 0 and uptr_check_write(buf as *u8, max * sizeof(ProfSample) as u64) != 0
+        return Errno.Fault as i64
+    let out: *ProfSample = buf as *ProfSample
+    var n: u64 = 0
+    while n < max
+        match prof_pop()
+            Some(sample) =>
+                *(out + n as i64) = sample
+                n = n + 1
+            None => break
+    *(out_count as *u64) = n
+    n as i64
+
+# Write the capture to the serial log: one status line, then one line per
+# record, oldest first and CPU by CPU. The records are not removed, so a
+# reader may collect them afterwards. tools/prof_report.py parses these.
+pub fn prof_dump()
+    let st: ProfStatus = prof_status()
+    klog("[prof] status enabled=")
+    klog_udec(st.enabled as u64)
+    klog(" every=")
+    klog_udec(st.every as u64)
+    klog(" tick_hz=")
+    klog_udec(st.tick_hz as u64)
+    klog(" capacity=")
+    klog_udec(st.capacity_per_cpu as u64)
+    klog(" produced=")
+    klog_udec(st.produced)
+    klog(" consumed=")
+    klog_udec(st.consumed)
+    klog(" dropped=")
+    klog_udec(st.dropped)
+    klog("\n")
+    for cpu in 0..PROF_MAX_CPUS
+        var i: u64 = 0
+        loop
+            match prof_peek(cpu, i)
+                Some(sample) => prof_log_sample(sample)
+                None => break
+            i = i + 1
+
+fn prof_log_sample(sample: ProfSample)
+    klog("[prof] sample rip=")
+    klog_hex_prefix(sample.rip)
+    klog(" rbp=")
+    klog_hex_prefix(sample.rbp)
+    klog(" pid=")
+    klog_udec(sample.pid as u64)
+    klog(" cpu=")
+    klog_udec(sample.cpu as u64)
+    klog(" flags=")
+    klog_udec(sample.flags as u64)
+    klog("\n")
