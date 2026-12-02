@@ -1,0 +1,367 @@
+# test/test_packed_store.ritz - the packed object store over `objects/pack`,
+# and the repo's loose-then-packed object read (lib/odb/packed, lib/repo).
+#
+# The fixture pairs were written by git 2.53.0 beside a 73-object history.
+# `ofs.manifest` lists every object as `<id> <type> <offset> <size>` in id
+# order; reading each id through PackedStore must reproduce the type and size
+# the pack holds. The failure tests pair a good index with the wrong pack, a
+# truncated pack, and an empty pack directory.
+
+import ritzlib.fs {
+    copy_file,
+    mkdir,
+    path_dirname,
+    path_join,
+    read_file,
+    remove_dir_all,
+    write_file_bytes,
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { ObjectKind }
+import lib.odb.loose { LooseStore }
+import lib.odb.packed { PackedStore }
+import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
+import lib.repo { Repo }
+
+const FIXTURE_PACK: StrView = "test/fixtures/pack/ofs.pack"
+const FIXTURE_IDX: StrView = "test/fixtures/pack/ofs.idx"
+const FIXTURE_MANIFEST: StrView = "test/fixtures/pack/ofs.manifest"
+const OTHER_PACK: StrView = "test/fixtures/pack/ref.pack"
+
+const DIR_MODE: i32 = 493        # 0755
+const FILE_MODE: i32 = 420       # 0644
+const TRUNCATED_BYTES: i64 = 20  # a pack shorter than its header and trailer
+
+const MISSING_HEX: StrView = "0000000000000000000000000000000000000000"
+
+# One object as the fixture manifest lists it. The last column is the entry's
+# declared size, which for a delta is the delta stream's, so a resolved
+# object's size is not compared with it.
+struct Row
+    id: ObjectId
+    kind: ObjectKind
+
+# A sandbox holding `.git/objects/pack`, and the git directory path.
+[[test_helper]]
+fn make_git_dir(suffix: StrView) -> String
+    let root: String = sandbox_path("5413", suffix)
+    match mkdir(root.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "sandbox root"
+    let git: String = path_join(root.as_view(), ".git")
+    let objects: String = path_join(git.as_view(), "objects")
+    let pack: String = path_join(objects.as_view(), "pack")
+    match mkdir(git.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "sandbox .git"
+    match mkdir(objects.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "sandbox objects"
+    match mkdir(pack.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "sandbox objects/pack"
+    git
+
+# The `.git/objects/pack` directory under `git`.
+[[test_helper]]
+fn pack_dir_of(git: StrView) -> String
+    let objects: String = path_join(git, "objects")
+    path_join(objects.as_view(), "pack")
+
+# Copy a fixture pair into `pack_dir` under `stem`.
+[[test_helper]]
+fn install_pack(pack_dir: StrView, stem: StrView, pack_src: StrView, idx_src: StrView)
+    var pack_name: String = string_from(stem)
+    pack_name.push_str(".pack")
+    var idx_name: String = string_from(stem)
+    idx_name.push_str(".idx")
+    let pack_dest: String = path_join(pack_dir, pack_name.as_view())
+    let idx_dest: String = path_join(pack_dir, idx_name.as_view())
+    match copy_file(pack_src, pack_dest.as_view(), FILE_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the fixture pack copies"
+    match copy_file(idx_src, idx_dest.as_view(), FILE_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the fixture index copies"
+
+# Split `line` on spaces into non-empty words.
+fn split_words(line: StrView, out: @&Vec<StrView>)
+    var rest: StrView = line.trim()
+    while not rest.is_empty()
+        match rest.split_once(' ')
+            Some(pair) =>
+                if not pair.before.is_empty()
+                    out.push(pair.before)
+                rest = pair.after.trim_start()
+            None =>
+                out.push(rest)
+                rest = ""
+
+# The rows `path` lists, in the manifest's id order.
+[[test_helper]]
+fn load_manifest(path: StrView) -> Vec<Row>
+    let text: String = match read_file(path)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the manifest is readable"
+            string_new()
+    var rows: Vec<Row> = vec_new<Row>()
+    var rest: StrView = text.as_view()
+    while not rest.trim().is_empty()
+        let pair = rest.split_once('\n')
+        let line: StrView = match pair
+            Some(p) => p.before
+            None => rest
+        rest = match pair
+            Some(p) => p.after
+            None => ""
+        var words: Vec<StrView> = vec_new<StrView>()
+        split_words(line, @&words)
+        if words.len >= 4
+            let id: ObjectId = match ObjectId.parse(words.get(0))
+                Ok(value) => value
+                Err(_) =>
+                    assert false, "the manifest names an object id"
+                    ObjectId.Sha1([0; 20])
+            let kind: ObjectKind = match ObjectKind.from_name(words.get(1))
+                Some(value) => value
+                None =>
+                    assert false, "the manifest names an object type"
+                    ObjectKind.Blob
+            let size: i64 = words.get(3).parse_i64().unwrap_or(0 - 1)
+            assert size >= 0, "the manifest names a size"
+            rows.push(Row { id: id, kind: kind })
+    rows
+
+[[test]]
+fn test_packed_store_reads_every_manifest_object() -> i32
+    let git: String = make_git_dir("packed-all")
+    let pack_dir: String = pack_dir_of(git.as_view())
+    install_pack(pack_dir.as_view(), "ofs", FIXTURE_PACK, FIXTURE_IDX)
+    match PackedStore.open(git.as_view(), HashKind.Sha1)
+        Ok(store) =>
+            let rows: Vec<Row> = load_manifest(FIXTURE_MANIFEST)
+            assert rows.len == 73, "the fixture lists 73 objects"
+            var buf: ObjectBuf = ObjectBuf.new()
+            for i in 0..rows.len
+                let row: Row = rows.get(i)
+                match store.contains(row.id)
+                    Ok(present) =>
+                        assert present, "the packed store holds every manifest id"
+                    Err(_) =>
+                        assert false, "contains succeeds"
+                match store.read(row.id, @&buf)
+                    Ok(obj) =>
+                        assert obj.kind() == row.kind, "the type the manifest lists"
+                    Err(_) =>
+                        assert false, "every object decodes and hashes"
+        Err(_) =>
+            assert false, "the packed store opens"
+    let root: String = string_from(path_dirname(git.as_view()))
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_packed_store_read_of_a_missing_id_is_not_found() -> i32
+    let git: String = make_git_dir("packed-missing")
+    let pack_dir: String = pack_dir_of(git.as_view())
+    install_pack(pack_dir.as_view(), "ofs", FIXTURE_PACK, FIXTURE_IDX)
+    match PackedStore.open(git.as_view(), HashKind.Sha1)
+        Ok(store) =>
+            let absent: ObjectId = match ObjectId.parse(MISSING_HEX)
+                Ok(value) => value
+                Err(_) =>
+                    assert false, "a valid id"
+                    ObjectId.Sha1([0; 20])
+            var buf: ObjectBuf = ObjectBuf.new()
+            match store.read(absent, @&buf)
+                Ok(_) =>
+                    assert false, "an absent object cannot be read"
+                Err(e) =>
+                    match e
+                        NotFound(id) =>
+                            assert id.same(absent), "names the missing id"
+                        _ =>
+                            assert false, "the reason is NotFound"
+            match store.contains(absent)
+                Ok(present) =>
+                    assert not present, "contains is false"
+                Err(_) =>
+                    assert false, "contains succeeds"
+        Err(_) =>
+            assert false, "the packed store opens"
+    let root: String = string_from(path_dirname(git.as_view()))
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_packed_store_opens_an_empty_pack_directory() -> i32
+    let git: String = make_git_dir("packed-empty")
+    match PackedStore.open(git.as_view(), HashKind.Sha1)
+        Ok(store) =>
+            assert store.pack_count() == 0, "no packs are open"
+            let absent: ObjectId = match ObjectId.parse(MISSING_HEX)
+                Ok(value) => value
+                Err(_) =>
+                    assert false, "a valid id"
+                    ObjectId.Sha1([0; 20])
+            match store.contains(absent)
+                Ok(present) =>
+                    assert not present, "nothing is present"
+                Err(_) =>
+                    assert false, "contains succeeds"
+        Err(_) =>
+            assert false, "a repository with no packs opens"
+    let root: String = string_from(path_dirname(git.as_view()))
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_packed_store_refresh_sees_a_pack_that_appears() -> i32
+    let git: String = make_git_dir("packed-refresh")
+    let pack_dir: String = pack_dir_of(git.as_view())
+    match PackedStore.open(git.as_view(), HashKind.Sha1)
+        Ok(opened) =>
+            var store: PackedStore = opened
+            let rows: Vec<Row> = load_manifest(FIXTURE_MANIFEST)
+            let id: ObjectId = rows.get(0).id
+            match store.contains(id)
+                Ok(present) =>
+                    assert not present, "the pack is not there yet"
+                Err(_) =>
+                    assert false, "contains succeeds"
+            install_pack(pack_dir.as_view(), "ofs", FIXTURE_PACK, FIXTURE_IDX)
+            match store.refresh()
+                Ok(_) => pass
+                Err(_) =>
+                    assert false, "refresh succeeds"
+            assert store.pack_count() == 1, "the new pack is open"
+            match store.contains(id)
+                Ok(present) =>
+                    assert present, "refresh sees the new pack"
+                Err(_) =>
+                    assert false, "contains succeeds"
+        Err(_) =>
+            assert false, "the packed store opens"
+    let root: String = string_from(path_dirname(git.as_view()))
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_packed_store_names_a_truncated_pack() -> i32
+    let git: String = make_git_dir("packed-truncated")
+    let pack_dir: String = pack_dir_of(git.as_view())
+    let whole: String = match read_file(FIXTURE_PACK)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the fixture pack is readable"
+            string_new()
+    let cut: [u8] = whole.as_view().as_bytes().slice(0, TRUNCATED_BYTES)
+    let pack_dest: String = path_join(pack_dir.as_view(), "ofs.pack")
+    let idx_dest: String = path_join(pack_dir.as_view(), "ofs.idx")
+    match write_file_bytes(pack_dest.as_view(), cut)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the truncated pack writes"
+    match copy_file(FIXTURE_IDX, idx_dest.as_view(), FILE_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the fixture index copies"
+    match PackedStore.open(git.as_view(), HashKind.Sha1)
+        Ok(_) =>
+            assert false, "a truncated pack does not open"
+        Err(e) =>
+            match e
+                PackCorrupt(reason) =>
+                    assert reason.contains("ofs"), "the error names the pack"
+                _ =>
+                    assert false, "the reason is PackCorrupt"
+    let root: String = string_from(path_dirname(git.as_view()))
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_packed_store_names_a_stale_index() -> i32
+    let git: String = make_git_dir("packed-stale")
+    let pack_dir: String = pack_dir_of(git.as_view())
+    # The ofs index paired with the ref pack: same object count, different
+    # bytes, so the index's pack checksum does not match the pack's trailer.
+    install_pack(pack_dir.as_view(), "ofs", OTHER_PACK, FIXTURE_IDX)
+    match PackedStore.open(git.as_view(), HashKind.Sha1)
+        Ok(_) =>
+            assert false, "a stale index does not open"
+        Err(e) =>
+            match e
+                PackCorrupt(reason) =>
+                    assert reason.contains("ofs"), "the error names the pack"
+                _ =>
+                    assert false, "the reason is PackCorrupt"
+    let root: String = string_from(path_dirname(git.as_view()))
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_repo_reads_loose_then_packed() -> i32
+    let git: String = make_git_dir("packed-repo")
+    let pack_dir: String = pack_dir_of(git.as_view())
+    install_pack(pack_dir.as_view(), "ofs", FIXTURE_PACK, FIXTURE_IDX)
+    let rows: Vec<Row> = load_manifest(FIXTURE_MANIFEST)
+    let packed_id: ObjectId = rows.get(0).id
+
+    let loose_id: ObjectId = match LooseStore.open(git.as_view(), HashKind.Sha1)
+        Ok(store) =>
+            match store.write(ObjectKind.Blob, "loose-then-packed\n".as_bytes())
+                Ok(value) => value
+                Err(_) =>
+                    assert false, "the loose write succeeds"
+                    packed_id
+        Err(_) =>
+            assert false, "the loose store opens"
+            packed_id
+
+    match Repo.open(git.as_view(), HashKind.Sha1)
+        Ok(repo) =>
+            let packed: Vec<ObjectId> = repo.packed_ids()
+            assert packed.len() == 73, "the pack names every object"
+            var buf: ObjectBuf = ObjectBuf.new()
+            match repo.read(loose_id, @&buf)
+                Ok(obj) =>
+                    assert obj.body().as_strview().eq("loose-then-packed\n"), "the loose object"
+                Err(_) =>
+                    assert false, "the loose object reads"
+            match repo.read(packed_id, @&buf)
+                Ok(obj) =>
+                    assert obj.kind() == rows.get(0).kind, "the packed object"
+                Err(_) =>
+                    assert false, "the packed object reads"
+            let absent: ObjectId = match ObjectId.parse(MISSING_HEX)
+                Ok(value) => value
+                Err(_) =>
+                    assert false, "a valid id"
+                    packed_id
+            match repo.read(absent, @&buf)
+                Ok(_) =>
+                    assert false, "an absent object cannot be read"
+                Err(e) =>
+                    match e
+                        NotFound(id) =>
+                            assert id.same(absent), "names the missing id"
+                        _ =>
+                            assert false, "the reason is NotFound"
+        Err(_) =>
+            assert false, "the repository opens"
+    let root: String = string_from(path_dirname(git.as_view()))
+    remove_dir_all(root.as_view())
+    0

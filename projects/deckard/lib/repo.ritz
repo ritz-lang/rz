@@ -12,10 +12,17 @@ import ritzlib.fs {
     rename,
     write_file,
 }
+import ritzlib.gvec { Vec }
 import ritzlib.process { process_id }
 import ritzlib.result { Result }
-import ritzlib.string { String, string_new }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { Object }
+import lib.odb.loose { LooseStore }
+import lib.odb.packed { PackedStore }
+import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
 
 const GIT_ENTRY: StrView = ".git"
 const DIR_MODE: i32 = 493        # 0755
@@ -213,3 +220,63 @@ pub fn init_repository(path: StrView, branch: StrView) -> Result<(), InitError>
     match rename(stage.as_view(), final_dir.as_view())
         Ok(_) => Ok(())
         Err(e) => Err(InitError.Io(e))
+
+# A repository's stores behind one object read: loose objects first, then the
+# packs, so a caller never chooses a store.
+pub struct Repo
+    git_dir: String             # owned; the `.git` directory
+    kind: HashKind
+    loose: LooseStore
+    packed: PackedStore
+
+impl Repo
+    # Open the stores under `git_dir`. Err when the loose objects directory is
+    # absent or a pack or index cannot be opened.
+    pub fn open(git_dir: StrView, kind: HashKind) -> Result<Repo, OdbError>
+        let loose: LooseStore = LooseStore.open(git_dir, kind)?
+        let packed: PackedStore = PackedStore.open(git_dir, kind)?
+        Ok(Repo {
+            git_dir: string_from(git_dir),
+            kind: kind,
+            loose: loose,
+            packed: packed
+        })
+
+    # The `.git` directory this repository reads.
+    pub fn git_dir(self: @Repo) -> StrView
+        self.git_dir.as_view()
+
+    # The hash kind its ids use.
+    pub fn hash_kind(self: @Repo) -> HashKind
+        self.kind
+
+    # Every id the open packs name.
+    pub fn packed_ids(self: @Repo) -> Vec<ObjectId>
+        self.packed.object_ids()
+
+    # Re-read the pack directory after a pack appears at runtime.
+    pub fn refresh(self: @&Repo) -> Result<(), OdbError>
+        self.packed.refresh()
+
+# True when a loose read found nothing, so the packs are worth trying.
+fn loose_missed(e: @OdbError) -> bool
+    match e
+        NotFound(_) => true
+        _ => false
+
+impl ObjectStore for Repo
+    fn read(self: @Repo, id: ObjectId, buf: @&ObjectBuf) -> Result<Object, OdbError>
+        match self.loose.read(id, buf)
+            Ok(obj) => Ok(obj)
+            Err(reason) =>
+                if loose_missed(@reason)
+                    self.packed.read(id, buf)
+                else
+                    Err(reason)
+
+    fn contains(self: @Repo, id: ObjectId) -> Result<bool, OdbError>
+        let present: bool = self.loose.contains(id)?
+        if present
+            Ok(true)
+        else
+            self.packed.contains(id)
