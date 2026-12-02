@@ -444,17 +444,21 @@ def test_boot_driver_asserts_echo_before_enter_and_clear():
 
 @pytest.mark.unit
 def test_prism_session_runs_one_interactive_shell_on_a_pty():
-    """AGAST #5303: boot.ritz starts `/bin/rzsh` with no `-c`, on a pty
+    """AGAST #5303: the session starts `/bin/rzsh` with no `-c`, on a pty
     sized to the grid, with the console raw and the master read without
-    blocking. It must not spawn a shell per line."""
-    src = (PROJECTS / "prism" / "src" / "boot.ritz").read_text()
-    assert 'const RZSH: StrView = "/bin/rzsh"' in src, src
-    assert '"-c"' not in src, "one interactive shell, not rzsh -c per line"
-    assert "pty_open()" in src and "close_slave()" in src, src
-    assert "term_enter_raw" in src, "the console's stdin is raw"
-    assert "wait_readable" in src, "the pty master is polled, not blocked on"
-    assert "fb_epoch" in src, "a client that maps the frame owns it"
-    assert "SHELL_EXIT_NOTICE" in src, "a shell that exits is replaced"
+    blocking. It must not spawn a shell per line. PT6 keeps the spawn in
+    session/terminal.ritz, one interactive shell per pane."""
+    boot = (PROJECTS / "prism" / "src" / "boot.ritz").read_text()
+    terminal = (PROJECTS / "prism" / "src" / "session" / "terminal.ritz").read_text()
+    workspace = (PROJECTS / "prism" / "src" / "session" / "workspace.ritz").read_text()
+    assert 'const RZSH: StrView = "/bin/rzsh"' in terminal, terminal
+    assert "shell_start" in terminal and "pty_open()" in terminal, terminal
+    assert "close_slave()" in terminal, terminal
+    assert '"-c"' not in boot, "the session's shell is interactive, not rzsh -c"
+    assert "term_enter_raw" in boot, "the console's stdin is raw"
+    assert "wait_readable" in boot, "the pty master is polled, not blocked on"
+    assert "fb_epoch" in boot, "a client that maps the frame owns it"
+    assert "SHELL_EXIT_NOTICE" in workspace, "a shell that exits is replaced"
 
 
 @pytest.mark.unit
@@ -497,7 +501,7 @@ def test_boot_driver_drives_tab_completion_in_an_interactive_rzsh():
 
 @pytest.mark.unit
 def test_boot_driver_splits_the_canvas_like_the_layout():
-    """The driver's pane geometry is session/layout.ritz's: two panes and
+    """The driver's pane geometry is session/tile.ritz's: two panes and
     the gap span the canvas, either way."""
     ps = _prism_session()
     w, h = 1600, 900

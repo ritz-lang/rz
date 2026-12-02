@@ -60,7 +60,6 @@ FONT_DATA_SRC = ROOT / "projects" / "prism" / "src" / "session" / "font_data.rit
 TILE_SRC = ROOT / "projects" / "prism" / "src" / "session" / "tile.ritz"
 DESK_SRC = ROOT / "projects" / "prism" / "src" / "session" / "desk.ritz"
 HEADING_SRC = ROOT / "projects" / "prism" / "src" / "session" / "heading.ritz"
-LAYOUT_SRC = ROOT / "projects" / "prism" / "src" / "session" / "layout.ritz"
 sys.path.insert(0, str(FBCON_TOOLS))
 
 import fbcon_screen  # noqa: E402
@@ -68,6 +67,11 @@ import prism_frame  # noqa: E402  (the demo's grey background and triangle)
 
 SPLASH = (0x1B, 0x3A, 0x4B)
 ACCENT = (0x7E, 0xC8, 0xE3)
+# The desktop fill outside the tiles.
+CANVAS = (0x55, 0x55, 0x55)
+# Super+Space opens the second pane; Alt+Tab moves focus (AGAST #5305).
+SUPER_SPACE = "meta_l-spc"
+ALT_TAB = "alt-tab"
 FBCON_BG = (0x10, 0x20, 0x40)
 GREY = (0x80, 0x80, 0x80)
 # The painter's ink (session/desk.ritz INK): the cursor block is this colour.
@@ -93,6 +97,13 @@ TAB_COMMAND = "e c tab"
 TAB_COMMAND_TEXT = "rzsh> echo"
 TAB_PATH = "c a t spc slash e t tab"
 TAB_PATH_TEXT = "rzsh> cat /etc/"
+# The tiled desktop (AGAST #5305): Super+Space opens a second pane with its
+# own shell, Alt+Tab moves focus, and each pane's `echo` output is read from
+# its own grid. `exit` in the focused pane closes it; the survivor fills the
+# screen and the single-pane gate below continues on it.
+ECHO_ONE = "e c h o spc o n e ret"
+ECHO_TWO = "e c h o spc t w o ret"
+EXIT = "e x i t ret"
 # `echo` and then ` hi` as two halves: the first must show before Enter is
 # typed, the shell echoing each key through the pty as it arrives.
 ECHO_PREFIX = "e c h o"
@@ -208,18 +219,19 @@ def _rgb(hex6: str) -> tuple[int, int, int]:
 
 def load_tile(
     src: Path = TILE_SRC,
-) -> tuple[int, int, tuple[int, int, int], tuple[int, int, int]]:
-    """The terminal tile's geometry and colours: (MARGIN, PAD, fill, rim)."""
+) -> tuple[int, int, int, tuple[int, int, int], tuple[int, int, int]]:
+    """The terminal tile's geometry and colours: (MARGIN, PAD, GAP, fill, rim)."""
     text = src.read_text()
     margin = int(re.search(r"pub const MARGIN: i64 = (\d+)", text).group(1))
     pad = int(re.search(r"pub const PAD: i64 = (\d+)", text).group(1))
+    gap = int(re.search(r"pub const GAP: i64 = (\d+)", text).group(1))
     tile_bg = _rgb(
         re.search(r"pub const TILE_BG: u32 = 0x00([0-9A-Fa-f]{6})", text).group(1)
     )
     border = _rgb(
         re.search(r"pub const TILE_BORDER: u32 = 0x00([0-9A-Fa-f]{6})", text).group(1)
     )
-    return margin, pad, tile_bg, border
+    return margin, pad, gap, tile_bg, border
 
 
 def load_desk(src: Path = DESK_SRC) -> tuple[int, int, int]:
@@ -247,16 +259,9 @@ def load_heading(src: Path = HEADING_SRC) -> tuple[int, int, list[int]]:
     return width, height, coverage
 
 
-def load_gap(src: Path = LAYOUT_SRC) -> int:
-    """The space the split leaves between two tiles, in screen pixels."""
-    text = src.read_text()
-    return int(re.search(r"pub const GAP: i64 = (\d+)", text).group(1))
-
-
-MARGIN, PAD, TILE_BG, TILE_BORDER = load_tile()
+MARGIN, PAD, GAP, TILE_BG, TILE_BORDER = load_tile()
 LOGIN_FORM_COLS, LOGIN_ROWS, WORD_GAP = load_desk()
 HEAD_W, HEAD_H, HEAD_COVERAGE = load_heading()
-GAP = load_gap()
 
 
 def tile_origin(width: int, height: int) -> tuple[int, int]:
@@ -346,7 +351,7 @@ def pixel(rgb: bytes, width: int, x: int, y: int) -> tuple[int, int, int]:
 
 
 def pane_rect(layout: str, index: int, width: int, height: int) -> tuple[int, int, int, int]:
-    """The outer rect of pane `index`, as session/layout.ritz computes it."""
+    """The outer rect of pane `index`, as session/tile.ritz computes it."""
     margin = min(MARGIN, min(width, height) // 4)
     x0, y0 = margin, margin
     area_w = max(width - 2 * margin, 1)
@@ -355,13 +360,14 @@ def pane_rect(layout: str, index: int, width: int, height: int) -> tuple[int, in
         return x0, y0, area_w, area_h
     if layout == "columns":
         usable = max(area_w - GAP, 1)
-        first = usable // 2
+        # The first pane takes an odd pixel, as split_rect gives it.
+        first = (usable + 1) // 2
         second = usable - first
         if index <= 0:
             return x0, y0, first, area_h
         return x0 + first + GAP, y0, second, area_h
     usable = max(area_h - GAP, 1)
-    first = usable // 2
+    first = (usable + 1) // 2
     second = usable - first
     if index <= 0:
         return x0, y0, area_w, first
@@ -369,7 +375,7 @@ def pane_rect(layout: str, index: int, width: int, height: int) -> tuple[int, in
 
 
 def content_rect(rect: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
-    """The pane inset by the tile's PAD, as session/layout.ritz does."""
+    """The pane inset by the tile's PAD, as session/tile.ritz does."""
     x, y, w, h = rect
     return x + PAD, y + PAD, max(w - 2 * PAD, 0), max(h - 2 * PAD, 0)
 
@@ -512,6 +518,46 @@ def caret_problem(lines: list[str], cells: list[tuple[int, int]]) -> str | None:
     if col != len(PROMPT):
         return f"the caret is at column {col}, not {len(PROMPT)}"
     return None
+
+
+def decode_pane(
+    width: int,
+    height: int,
+    rgb: bytes,
+    face: tuple[int, int, dict[int, str]],
+    rect: tuple[int, int, int, int],
+) -> list[str]:
+    """One pane's text: the pane's own origin, cell size and grid, inset by
+    PAD only (the canvas margin is outside the pane rect)."""
+    font_w, font_h, _glyphs = face
+    px, py, pw, ph = rect
+    ox = px + PAD
+    oy = py + PAD
+    cols = max((pw - 2 * PAD) // font_w, 1)
+    rows = max((ph - 2 * PAD) // font_h, 1)
+    return decode(width, height, rgb, face, origin=(ox, oy), cols=cols, rows=rows)
+
+
+def pane_face(
+    faces: dict[str, tuple[int, int, dict[int, str]]], large_at: int,
+    rect: tuple[int, int, int, int],
+) -> tuple[int, int, dict[int, str]]:
+    """The face the painter bakes for a pane of this width."""
+    return faces["LARGE" if rect[2] > large_at else "SMALL"]
+
+
+def two_panes(width: int, height: int, rgb: bytes) -> bool:
+    """Whether the frame is split: the canvas shows in the gap between the
+    two panes, at mid-height."""
+    left = pane_rect("columns", 0, width, height)
+    gap_x = left[0] + left[2] + GAP // 2
+    return pixel(rgb, width, gap_x, height // 2) == CANVAS
+
+
+def pane_rim_is_accent(width: int, height: int, rgb: bytes, index: int) -> bool:
+    """Whether the pane `index`'s top rim is the focused tile's accent."""
+    px, py, pw, _ph = pane_rect("columns", index, width, height)
+    return pixel(rgb, width, px + pw // 2, py) == ACCENT
 
 
 def has_line(lines: list[str], want: str) -> bool:
@@ -805,6 +851,61 @@ def watch(args: argparse.Namespace) -> int:
                         break
                     save(shots, "terminal", shot, text)
                     print(f"TERMINAL CARET ({caret[0][0]}, {caret[0][1]})")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(SUPER_SPACE))
+                    phase = "tiling-open"
+                time.sleep(0.1)
+                continue
+            if phase == "tiling-open":
+                rect = pane_rect("columns", 1, width, height)
+                right = decode_pane(width, height, rgb, pane_face(faces, large_at, rect), rect)
+                if two_panes(width, height, rgb) and terminal_ready(right):
+                    save(shots, "tiling-open", shot, text)
+                    print("TILING two panes")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ECHO_ONE))
+                    phase = "tiling-right"
+                time.sleep(0.1)
+                continue
+            if phase == "tiling-right":
+                rect = pane_rect("columns", 1, width, height)
+                right = decode_pane(width, height, rgb, pane_face(faces, large_at, rect), rect)
+                if has_line(right, "one") and terminal_ready(right):
+                    save(shots, "tiling-right", shot, text)
+                    print("TILING right typed")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_TAB))
+                    phase = "tiling-switch"
+                time.sleep(0.1)
+                continue
+            if phase == "tiling-switch":
+                rect = pane_rect("columns", 0, width, height)
+                left = decode_pane(width, height, rgb, pane_face(faces, large_at, rect), rect)
+                if pane_rim_is_accent(width, height, rgb, 0) and terminal_ready(left):
+                    print("TILING focus left")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ECHO_TWO))
+                    phase = "tiling-left"
+                time.sleep(0.1)
+                continue
+            if phase == "tiling-left":
+                left_rect = pane_rect("columns", 0, width, height)
+                right_rect = pane_rect("columns", 1, width, height)
+                left = decode_pane(width, height, rgb, pane_face(faces, large_at, left_rect), left_rect)
+                right = decode_pane(width, height, rgb, pane_face(faces, large_at, right_rect), right_rect)
+                if has_line(left, "two") and has_line(right, "one") and terminal_ready(left):
+                    save(shots, "tiling-left", shot, text)
+                    print("TILING both tiles")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_TAB))
+                    phase = "tiling-back"
+                time.sleep(0.1)
+                continue
+            if phase == "tiling-back":
+                if pane_rim_is_accent(width, height, rgb, 1):
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(EXIT))
+                    phase = "tiling-close"
+                time.sleep(0.1)
+                continue
+            if phase == "tiling-close":
+                if not two_panes(width, height, rgb) and terminal_ready(lines):
+                    save(shots, "tiling-close", shot, text)
+                    print("TILING closed, one pane fills the screen")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(TAB_COMMAND))
                     phase = "tab-command"
                 time.sleep(0.1)
