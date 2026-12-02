@@ -244,7 +244,7 @@ HARNESS = Step(
            "projects/ritz/ritz0/tests/test_implicit_narrowing_slots.py",
            "projects/ritz/ritz0/tests/test_ritz1_const_array_fold.py",
            "projects/ritz/ritz0/tests/test_unannotated_mixed_float_arms.py"),
-    lists=("projects/ritz", "projects/ritz/tools", "projects/ritz/ritz0",
+    lists=("projects/ritz", "projects/ritz/release", "projects/ritz/tools", "projects/ritz/ritz0",
            "projects/ritz/ritz0/tests", "projects/ritz/ritz0/harness",
            "projects/ritz/ritz0/emitter", "projects/ritz/ritz0/test",
            "projects/ritz/benchmarks", "projects/ritz/docs",

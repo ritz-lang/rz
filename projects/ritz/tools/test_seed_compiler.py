@@ -138,3 +138,46 @@ def test_the_makefile_runs_the_seed_not_the_python_compiler(tmp_path):
     assert result.returncode == 0, result.stderr
     assert str(fake) in result.stdout
     assert "ritz0.py" not in result.stdout
+
+
+# --- a release's pinned sha256 (AGAST #5074) ---------------------------------
+#
+# A release name resolves to a key *and* the sha256 the registry pins
+# (release/seeds).  RZ_TOOLCHAIN_PIN_SHA256 carries it here: an artifact or
+# a cached unpack whose sha256 is not the pin is never used, whatever the
+# mirror's descriptor says.
+
+
+def _published_sha(publish: Path, key: str) -> str:
+    import hashlib
+    return hashlib.sha256((publish / tt.tarball_name(key)).read_bytes()).hexdigest()
+
+
+def test_a_pinned_release_resolves_when_the_bytes_match(tmp_path):
+    publish, cache = tmp_path / "publish", tmp_path / "cache"
+    _pack(publish, KEY_A)
+    result = _run([KEY_A], RZ_TOOLCHAIN_PUBLISH_DIR=str(publish),
+                  RZ_TOOLCHAIN_CACHE=str(cache),
+                  RZ_TOOLCHAIN_PIN_SHA256=_published_sha(publish, KEY_A))
+    assert result.returncode == 0, result.stderr
+
+
+def test_a_mirror_whose_bytes_are_not_the_pin_is_refused(tmp_path):
+    publish, cache = tmp_path / "publish", tmp_path / "cache"
+    _pack(publish, KEY_A)
+    result = _run([KEY_A], RZ_TOOLCHAIN_PUBLISH_DIR=str(publish),
+                  RZ_TOOLCHAIN_CACHE=str(cache), RZ_TOOLCHAIN_PIN_SHA256="0" * 64)
+    assert result.returncode == 2
+    assert "pin" in result.stderr
+    assert not (cache / KEY_A).exists()
+
+
+def test_a_cached_unpack_that_is_not_the_pin_is_not_reused(tmp_path):
+    publish, cache = tmp_path / "publish", tmp_path / "cache"
+    _pack(publish, KEY_A)
+    env = dict(RZ_TOOLCHAIN_PUBLISH_DIR=str(publish), RZ_TOOLCHAIN_CACHE=str(cache))
+    assert _run([KEY_A], **env).returncode == 0
+    for path in publish.iterdir():
+        path.unlink()
+    result = _run([KEY_A], **env, RZ_TOOLCHAIN_PIN_SHA256="0" * 64)
+    assert result.returncode != 0

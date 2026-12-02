@@ -78,7 +78,7 @@ def test_no_job_or_step_is_continue_on_error():
 #: compiler; builder-fleet (AGAST #4846) only asks huburght's Woodpecker over
 #: HTTP whether it can run the matrix instead, builder-watch (#4846) only
 #: asks it whether it started this commit, and gitea-push (#4846) only runs
-#: git push.
+#: git push; release-seed (AGAST #5074) only uploads a published tarball.
 NO_SETUP_JOBS = {
     ("builder.yml", "builder"),
     ("main.yml", "gitea-push"),
@@ -87,6 +87,7 @@ NO_SETUP_JOBS = {
     ("main.yml", "builder-packages"),
     ("main.yml", "builder-image"),
     ("main.yml", "builder-matrix"),
+    ("main.yml", "release-seed"),
 }
 
 
@@ -165,8 +166,9 @@ def test_gate_coverage_is_documented_where_main_yml_points():
     # builder-fleet (AGAST #4846) only probes huburght's Woodpecker over the
     # network for builder-matrix, builder-watch (#4846) polls it for this
     # commit's pipeline, and gitea-push (#4846) pushes main to
-    # git.fucken.ninja, which only a push to main does.
-    not_gated = {"read-set-audit", "gitea-push", "builder-fleet", "builder-watch",
+    # git.fucken.ninja, which only a push to main does. release-seed (#5074)
+    # uploads a release's tarball, which only a `ritz1-v*` tag does.
+    not_gated = {"release-seed", "read-set-audit", "gitea-push", "builder-fleet", "builder-watch",
                  "builder-packages", "builder-image", "builder-matrix"}
     for job, row in rows.items():
         gated = row.split("|")[2].strip()

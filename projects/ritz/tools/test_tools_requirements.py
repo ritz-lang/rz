@@ -71,6 +71,7 @@ LOCAL_MODULES = {
     "job_sizing",  # tools/job_sizing.py, the cgroup memory job cap (AGAST #5076)
     "toolchain_tarball",  # tools/, the published toolchain artifact (AGAST #5071)
     "toolchain_gate",  # tools/, the gate's consumer of it (AGAST #5071)
+    "release_cut",  # tools/, the release-seed registry's writer (AGAST #5074)
     "repro_check",  # tools/repro_check.py, the reproducible-build gate (AGAST #5187)
     "known_failures",  # tools/known_failures.py, the known-failures schema (AGAST #1834)
     "compiler_names",  # projects/ritz/compiler_names.py, the --compiler names (#5068)

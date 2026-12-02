@@ -277,13 +277,15 @@ For significant changes, also run `make regression` (full 4-stage).
 ### Releasing (tags)
 
 The train gate runs the `train` tier: everything CI runs on a push to `main`,
-except ritz0's Tier-1 boot and the full ritz0 unit suite (ritz0 is the
+except ritz0's Tier-1 boot, the full ritz0 unit suite, the ritz0/key seed
+cross-check and the bootstrap from the tree's release seed (ritz0 is the
 bootstrap and the oracle now, not the compiler that ships — the bootstrap job
 already boots harland built by ritz1_bootstrap and ritz1, and the train gate
 still runs the ritz0 unit suite's likely-first pre-pass over the recently
-changed files).
+changed files; the release-seed bootstrap SKIPs on a tree whose default
+seed is not a release, as main's is not).
 
-A tag or release requires the `release` tier, which adds those two steps back.
+A tag or release requires the `release` tier, which adds those four steps back.
 On the tagged SHA, run it locally and require it green before publishing:
 
 ```bash
@@ -294,6 +296,10 @@ Pushing the tag runs the same tier in CI: `main.yml` gates the release-only
 steps (their `if:` names a tag or a release dispatch) and the workflow's
 `workflow_dispatch` accepts a `tier` of `release`. A green `release` run on the
 tagged SHA is a release gate, not the train gate.
+
+A compiler release (`ritz1-v1`, ...) is also a seed: the next release's tree
+builds from it with no ritz0. Cutting one, publishing its toolchain and
+pointing a release branch at it is [`docs/RELEASE.md`](docs/RELEASE.md).
 
 ---
 

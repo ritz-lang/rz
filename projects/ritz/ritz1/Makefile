@@ -193,20 +193,39 @@ export RITZ_PATH = $(shell cd .. && pwd)
 #               resolves the key to a binary without Python
 #   auto        the most recently published toolchain on this host, else
 #               ritz0 -- a checkout with nothing published must still build
+#   <release>   a release name (`ritz1-v1`): the toolchain it froze, fetched
+#               from its GitHub release and used only if its bytes hash to
+#               the sha256 ../release/seeds pins (AGAST #5074,
+#               docs/RELEASE.md)
+# No SEED is the tree's default from ../release/seeds: `auto` on main, the
+# seeding release on a release branch.
+SEED_COMPILER_SH ?= ../scripts/seed-compiler.sh
+RELEASE_SEED_SH = ../scripts/release-seed.sh
 ifeq ($(strip $(SEED)),)
-SEED := auto
+override SEED := $(shell $(RELEASE_SEED_SH) default 2>/dev/null)
+endif
+ifeq ($(strip $(SEED)),)
+override SEED := auto
+endif
+SEED_RELEASE := $(shell $(RELEASE_SEED_SH) is-release '$(SEED)' 2>/dev/null && echo '$(SEED)')
+SEED_ENV :=
+ifneq ($(SEED_RELEASE),)
+SEED_PIN := $(shell $(RELEASE_SEED_SH) pin $(SEED_RELEASE))
+override SEED := $(word 1,$(SEED_PIN))
+SEED_URL := $(or $(RZ_TOOLCHAIN_URL),$(shell $(RELEASE_SEED_SH) url $(SEED_RELEASE)))
+SEED_ENV := RZ_TOOLCHAIN_PIN_SHA256=$(word 2,$(SEED_PIN)) RZ_TOOLCHAIN_URL='$(SEED_URL)'
 endif
 SEED_MODE := ritz0
 SEED_COMPILER :=
 ifeq ($(SEED),auto)
-SEED_COMPILER := $(shell ../scripts/seed-compiler.sh --latest 2>/dev/null)
+SEED_COMPILER := $(shell $(SEED_COMPILER_SH) --latest 2>/dev/null)
 ifneq ($(strip $(SEED_COMPILER)),)
 SEED_MODE := seed
 endif
 else ifneq ($(SEED),ritz0)
-SEED_COMPILER := $(shell ../scripts/seed-compiler.sh $(SEED) 2>/dev/null)
+SEED_COMPILER := $(shell $(SEED_ENV) $(SEED_COMPILER_SH) $(SEED) 2>/dev/null)
 ifeq ($(strip $(SEED_COMPILER)),)
-$(error SEED=$(SEED): no published compiler for that toolchain key (see projects/ritz/docs/TOOLCHAIN.md; `SEED=ritz0` is the recovery path))
+$(error SEED=$(or $(SEED_RELEASE),$(SEED)): no published compiler for that toolchain key or release (see projects/ritz/docs/TOOLCHAIN.md and RELEASE.md; `SEED=ritz0` is the recovery path))
 endif
 SEED_MODE := seed
 endif

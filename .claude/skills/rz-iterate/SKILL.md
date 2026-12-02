@@ -722,9 +722,11 @@ reap ritz-task-1450 1a2b3c4
 `make -C projects/ritz ci-local` over main.yml's `build-all`, `test-all`,
 `tools-tests` and `bootstrap` jobs (room gate and train gate, both through
 run-gate.sh's default command), at the `train` tier (AGAST #5061): it skips the
-release-only steps — ritz0's Tier-1 boot and the full ritz0 unit suite (its
-likely-first pre-pass still runs). A tag or release runs the `release` tier
-(`--tier release`, or main.yml's tag trigger), which adds those two back. So:
+release-only steps — ritz0's Tier-1 boot, the full ritz0 unit suite (its
+likely-first pre-pass still runs), the ritz0/key seed cross-check (#5073)
+and the bootstrap from the tree's release seed (#5074). A tag or release runs
+the `release` tier (`--tier release`, or main.yml's tag trigger), which adds
+those four back. So:
 
 | main.yml job | before merge | after merge (CI) |
 |---|---|---|
@@ -738,6 +740,7 @@ likely-first pre-pass still runs). A tag or release runs the `release` tier
 | `builder-watch` (when `builder-fleet` said Woodpecker, polls `ci.fucken.ninja` until this commit's pipeline starts; still pending 10 min after creation, the hosted `builder-packages` / `builder-matrix` run, their log saying why) | no (#4846: HTTP polling of `ci.fucken.ninja`, as `builder-fleet`) | yes |
 | `builder-packages` (computes the builder-matrix package list) | no (#4825: needs no toolchain, but is read by `builder-matrix`, which does need network) | yes |
 | `builder-image` (builds and tests the builder image of the commit, `projects/builder/test.sh`, for `builder-matrix`; for a push to main, publishes it as `ghcr.io/ritz-lang/rz-builder:<commit>`, the image of every `.woodpecker/builder.yml` step, #4846) | no (#4847: Docker and apt's network; smoke-plan.sh's `builder` target runs the same test.sh before a merge that touches `projects/builder`) | yes |
+| `release-seed` (on a `ritz1-v*` tag, attaches the commit's `toolchain-<key>` tarball to its GitHub release, so `SEED=<release>` can fetch it after the Actions cache evicts it; `projects/ritz/docs/RELEASE.md`) | no (#5074: a release upload, which only a tag does) | yes, on a `ritz1-v*` tag |
 | `builder-matrix` (one run per package in `builder-image`'s image, the checkout mounted as its workspace; buddhafinger is #4826's first opt-in; hosted only when `builder-fleet` finds Woodpecker down or `builder-watch` sees it not start the commit, else `.woodpecker/builder.yml` runs the same list on huburght, #4846) | no (#4825, #4826, #4847: runs Docker, which the room gate's sandbox doesn't give it) | yes, on a push to main |
 
 The matrix's **gating** packages are the exception to that last row (#5340):

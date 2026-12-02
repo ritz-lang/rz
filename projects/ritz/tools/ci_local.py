@@ -82,8 +82,9 @@ steps are listed in the summary.
 
 `--tier {train,release}` (AGAST #5061) chooses the gate tier. `train`, the
 default, skips the release-only steps -- the ones whose `if:` condition runs
-them only on a tag (or a release dispatch): ritz0's Tier-1 boot and the full
-ritz0 unit suite. The ritz0 unit suite's likely-first pre-pass still runs, so
+them only on a tag (or a release dispatch): ritz0's Tier-1 boot, the full
+ritz0 unit suite, the ritz0/key seed cross-check (AGAST #5073) and the
+bootstrap from the tree's release seed (AGAST #5074). The ritz0 unit suite's likely-first pre-pass still runs, so
 a train gate still gets fast ritz0 feedback on the changed files. `release`
 runs every step, the exhaustive suite a tag or release requires.
 
@@ -191,9 +192,10 @@ SETUP_STEP_MARKERS = ("install toolchain", "install ritz0 dependencies", "instal
 DEFAULT_JOB = "bootstrap"
 
 # Tiers (AGAST #5061).  The train gate runs the `train` tier: fast iteration
-# that skips the release-only steps -- ritz0's Tier-1 boot and the full ritz0
-# unit suite (its likely-first pre-pass still runs).  `--tier release` runs
-# every step, the exhaustive suite a tag or release requires.
+# that skips the release-only steps -- ritz0's Tier-1 boot, the full ritz0
+# unit suite (its likely-first pre-pass still runs), the seed cross-check
+# (AGAST #5073) and the release-seeded bootstrap (AGAST #5074).
+# `--tier release` runs every step, the exhaustive suite a tag or release requires.
 TIERS = ("train", "release")
 DEFAULT_TIER = "train"
 

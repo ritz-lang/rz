@@ -18,6 +18,11 @@
 #      directly;
 #   5. $RZ_TOOLCHAIN_URL with {key}, fetched with curl when it is installed.
 #
+# $RZ_TOOLCHAIN_PIN_SHA256, set for a release seed (release-seed.sh pin,
+# AGAST #5074), is the sha256 the release registry pins: an artifact or a
+# cached unpack with any other sha256 is refused, whatever its descriptor
+# says.
+#
 # Exit 3 (SETUP) when nothing published for the key, so `auto` can fall
 # back to ritz0; a corrupt or mismatched artifact exits 2 and is never
 # unpacked.  This script deliberately uses no Python: the seeded bootstrap's
@@ -48,6 +53,8 @@ unpack() {
     sha=$(sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{64\}\)".*/\1/p' "$descriptor")
     name=$(sed -n 's/.*"tarball"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$descriptor")
     [[ -n "$sha" ]] || die "$descriptor: no sha256"
+    [[ -z "${RZ_TOOLCHAIN_PIN_SHA256:-}" || "$sha" == "$RZ_TOOLCHAIN_PIN_SHA256" ]] \
+        || die "$descriptor: sha256 $sha is not the release's pin $RZ_TOOLCHAIN_PIN_SHA256"
     [[ -n "$name" ]] || name=$(basename "$tarball")
     [[ "$(dirname "$descriptor")/$name" == "$tarball" || "$name" == "$(basename "$tarball")" ]] \
         || die "$descriptor names $name, not $(basename "$tarball")"
@@ -69,7 +76,9 @@ unpack() {
     fi
     trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
 
-    if [[ ! -f "$dest/.complete" ]]; then
+    # Unpack unless this exact artifact already is: a different one under
+    # the same key (one a release pin refused) is replaced.
+    if [[ "$(cat "$dest/.complete" 2>/dev/null)" != "$sha" ]]; then
         mkdir -p "$CACHE"
         tmp="$CACHE/.$key.tmp.$$"
         rm -rf "$tmp"
@@ -97,7 +106,10 @@ resolve() {
     fi
 
     local hit
-    hit=$(compiler_in "$CACHE/$key") && { printf '%s\n' "$hit"; return; }
+    if [[ -z "${RZ_TOOLCHAIN_PIN_SHA256:-}" \
+          || "$(cat "$CACHE/$key/.complete" 2>/dev/null)" == "$RZ_TOOLCHAIN_PIN_SHA256" ]]; then
+        hit=$(compiler_in "$CACHE/$key") && { printf '%s\n' "$hit"; return; }
+    fi
 
     local publish="${RZ_TOOLCHAIN_PUBLISH_DIR:-}"
     if [[ -n "$publish" && -f "$publish/toolchain-$key.json" ]]; then

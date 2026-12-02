@@ -219,8 +219,12 @@ stage 1:
 | `SEED` | stage 1 built by |
 |---|---|
 | `<toolchain key>` | the published compiler `toolchain-<key>` |
-| `auto` (default) | the most recently published toolchain this host can resolve, else ritz0 |
+| `<release>` (`ritz1-v1`) | the toolchain that release froze, only if its bytes hash to the sha256 `release/seeds` pins ([RELEASE.md](RELEASE.md)) |
+| `auto` | the most recently published toolchain this host can resolve, else ritz0 |
 | `ritz0` | the historical Python bootstrap (the recovery path) |
+
+With no `SEED`, the tree's default from `projects/ritz/release/seeds` applies:
+`auto` on main, the seeding release on a release branch.
 
 `projects/ritz/scripts/seed-compiler.sh` resolves a key to a binary without
 Python: `$RZ_SEED_COMPILER`, the cache `<key>/rz/projects/ritz/ritz1/build/ritz1`,
@@ -286,3 +290,9 @@ toolchain bytes as the image therefore write `out/<compiler>/<profile>/`
 and its MANIFEST with no container runtime (B2's hand-off, #5070). Today's
 runtime image ships only `ritz1`; B1 (#5069) makes that the
 compiler every gate builds with.
+
+## Releases
+
+A fixed compiler release (`ritz1-v1`) is a toolchain frozen under a name,
+which seeds the next release's tree with no ritz0: `SEED=ritz1-v1`. Cutting,
+publishing and seeding from one is [RELEASE.md](RELEASE.md).
