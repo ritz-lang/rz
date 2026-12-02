@@ -400,6 +400,20 @@ def test_a_scripted_session_passes(tree):
     assert "Welcome to Harland!" in transcript and "Goodbye!" in transcript
     argv = (tree["tmp"] / "stub.log").read_text()
     assert "baudbase=921600" in argv and "isa-serial" in argv and "-display none" in argv
+    assert "rdb" not in argv and "0x2f8" not in argv, "no COM2 unless RDB_PIPE asks"
+
+
+@pytest.mark.integration
+def test_rdb_pipe_adds_com2_on_two_fifos(tree):
+    """RDB_PIPE=BASE: COM2 (0x2f8) reads BASE.in and writes BASE.out (rdb's transport)."""
+    base = tree["tmp"] / "rdb"
+    r = _run(tree, env_extra={"RDB_PIPE": str(base)})
+    assert r.returncode == 0, r.stdout + r.stderr
+    argv = (tree["tmp"] / "stub.log").read_text()
+    assert f"-chardev pipe,id=rdb,path={base} " in argv
+    assert "-device isa-serial,chardev=rdb,iobase=0x2f8,irq=3" in argv
+    for end in ("rdb.in", "rdb.out"):
+        assert (tree["tmp"] / end).is_fifo(), end
 
 
 @pytest.mark.integration

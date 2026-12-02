@@ -1,0 +1,103 @@
+# trace.ritz - the `trace PROGRAM [ARGS...]` builtin
+#
+# Runs PROGRAM under Harland's debug stub (ritzlib Command.trace, the
+# kernel's spawn_traced): it stops before its first instruction until a
+# debugger on COM2 continues it, and the shell waits for it as for any
+# command. See projects/rdb/DESIGN.md, "Starting a traced program".
+
+import ritzlib.command { Child, Command, command, find_command_in }
+import ritzlib.errno { Errno }
+import ritzlib.option { Option }
+import ritzlib.path { path_absolute }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+# spawn_traced's error where the platform has no debug stub (Linux).
+const ENOSYS: i32 = 38
+
+# The statuses a failed start leaves in `$?`, as for any command.
+const STATUS_USAGE: i32 = 2
+const STATUS_NOT_STARTED: i32 = 126
+const STATUS_NOT_FOUND: i32 = 127
+
+# Why `trace` ran nothing.
+pub enum TraceError
+    NoProgram                   # `trace` with no program to run
+    NotFound(StrView)           # the program's name, as typed
+    Busy                        # another program is already being traced
+    Unsupported                 # this platform has no debug stub
+    NotStarted(Errno)           # any other reason the start failed
+    Lost(Errno)                 # started, but its exit could not be collected
+
+impl TraceError
+    # The one-line message the shell prints, "rzsh: trace: ..." and a newline.
+    pub fn describe(self: TraceError) -> String
+        var out: String = string_new()
+        match self
+            NoProgram =>
+                format_into(@&out, "rzsh: trace: usage: trace PROGRAM [ARGS...]\n")
+            NotFound(name) =>
+                format_into(@&out, "rzsh: trace: command not found: {name}\n")
+            Busy =>
+                format_into(@&out, "rzsh: trace: another program is already being traced\n")
+            Unsupported =>
+                format_into(@&out, "rzsh: trace: tracing is not supported on this platform\n")
+            NotStarted(e) =>
+                format_into(@&out, "rzsh: trace: cannot start the program: {e.message()}\n")
+            Lost(e) =>
+                format_into(@&out, "rzsh: trace: cannot wait for the program: {e.message()}\n")
+        out
+
+    # The shell status for this failure: 2 for a usage error, 127 for a
+    # program not found, 126 for one that did not start or was lost.
+    pub fn status(self: TraceError) -> i32
+        match self
+            NoProgram => STATUS_USAGE
+            NotFound(_) => STATUS_NOT_FOUND
+            Busy => STATUS_NOT_STARTED
+            Unsupported => STATUS_NOT_STARTED
+            NotStarted(_) => STATUS_NOT_STARTED
+            Lost(_) => STATUS_NOT_STARTED
+
+# The traced program's argv: the words after `trace` (args[0]).
+# Err(NoProgram) when there are none.
+pub fn trace_program(args: Span<StrView>) -> Result<Span<StrView>, TraceError>
+    if args.len < 2
+        return Err(TraceError.NoProgram)
+    Ok(args.from(1))
+
+# The TraceError for Command.spawn's `e`, starting the program `name`.
+pub fn trace_spawn_error(e: Errno, name: StrView) -> TraceError
+    match e
+        Again => TraceError.Busy
+        NoEnt => TraceError.NotFound(name)
+        Other(code) =>
+            if code == ENOSYS
+                return TraceError.Unsupported
+            TraceError.NotStarted(e)
+        _ => TraceError.NotStarted(e)
+
+# Runs `trace PROGRAM [ARGS...]` (`args`, args[0] being `trace`): PROGRAM is
+# found on `search` as any command is, started traced with the shell's own
+# stdin, stdout and stderr, and waited for. Its exit status, or why it did
+# not run.
+pub fn trace_run(args: Span<StrView>, search: StrView) -> Result<i32, TraceError>
+    let program: Span<StrView> = trace_program(args)?
+    let name: StrView = program[0]
+    let found: String = match find_command_in(name, search)
+        Some(path) => path
+        None => return Err(TraceError.NotFound(name))
+    # Harland's kernel takes absolute paths only.
+    let absolute: String = match path_absolute(found.as_view())
+        Ok(path) => path
+        Err(e) => return Err(TraceError.NotStarted(e))
+    var cmd: Command = command(absolute.as_view(), program)
+    cmd.trace()
+    var child: Child = match cmd.spawn()
+        Ok(started) => started
+        Err(e) => return Err(trace_spawn_error(e, name))
+    match child.wait()
+        Ok(code) => Ok(code)
+        Err(e) => Err(TraceError.Lost(e))

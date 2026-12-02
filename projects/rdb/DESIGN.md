@@ -32,9 +32,12 @@ session from its `:Rdb` commands.
 - **`projects/rdb/lib`**: the host's side, without I/O. `elf_image.ritz`
   reads section headers, `symbols.ritz` the ELF symbol table, `lines.ritz`
   DWARF's `.debug_line`, `remote.ritz` speaks the protocol over a
-  `Transport`, and `session.ritz` joins them: `break main`, `step`, `where`.
+  `Transport`, `session.ritz` joins them (`break main`, `step`, `where`),
+  and `console.ritz` parses a command line and runs it against a session,
+  writing the text the user sees.
 - **`projects/rdb/src/main.ritz`**: the command line, interactive or from a
-  script (`--batch`).
+  script (`--batch`), over the FIFO transport. It reads the source file for
+  `list`.
 
 ## Starting a traced program
 
@@ -97,9 +100,15 @@ kernel log stay on COM1.
 | `step` / `s` | instructions until the source line changes (into calls) |
 | `where` | address, function and `file:line` |
 | `regs` | the registers |
-| `x ADDR [LEN]` | memory as hex and text (`ADDR` a number, register or function) |
+| `x ADDR [LEN]` | memory as hex and text, 64 bytes unless `LEN` (at most 4096); `ADDR` a number, a register (`rsp`, `$rsp`), a function or `file:line` |
 | `list` | the source lines around the stop |
-| `kill`, `detach`, `quit` | end the session |
+| `kill`, `detach`, `quit` / `q` | end the session |
+
+A `break` at a function stops at its first instruction, before its
+prologue. A stop prints `stopped at 0xPC in FUNC+OFF at FILE:LINE`, an exit
+`exited with code N`. A blank line or a `#` comment does nothing, so a
+`--batch` file can be commented; a batch stops at the first command that
+fails, with exit status 1.
 
 A source line comes from `.debug_line`: the stop's address minus the load
 offset is looked up in the line table. A function name comes from the
@@ -110,7 +119,7 @@ taken off.
 
 - `rdb_abi/test`: the codec and the engine against a fake link and target.
 - `rdb/test`: the ELF, symbol and line readers against built images, and
-  the remote client and session against a scripted fake stub.
+  the remote client, session and console against a scripted fake stub.
 - `harland/test/test_uptr.ritz`: the user-range check the stub's memory
   access leans on.
 - `harland/tools/test_rdb_boot.sh`: boots Harland, starts `trace

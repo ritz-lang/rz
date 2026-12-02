@@ -105,6 +105,14 @@ PRISM_SERIAL ?= $(if $(filter 1,$(PRISM_LOG)),file:$(BUILD_DIR)/prism-serial.log
 # Prism stays on PRISM_SERIAL and does not use this. Words hold no spaces.
 COM1_BAUD := 921600
 SERIAL_MON = -chardev stdio,mux=on,id=con,signal=off -mon chardev=con,mode=readline -serial none -device isa-serial,chardev=con,iobase=0x3f8,irq=4,baudbase=$(COM1_BAUD)
+# `make shell RDB_PIPE=BASE` (or RDB_PIPE in the environment) adds COM2 for
+# rdb's debug stub (../rdb/DESIGN.md, "The transport"): the guest reads the
+# FIFO BASE.in and writes BASE.out, made when missing, and `rdb --pipe BASE`
+# opens them the other way round. Unset, the command line is unchanged.
+RDB_PIPE ?=
+RDB_SERIAL_ARGS = -chardev pipe,id=rdb,path=$(RDB_PIPE) -device isa-serial,chardev=rdb,iobase=0x2f8,irq=3
+RDB_SERIAL = $(if $(RDB_PIPE),$(empty) $(RDB_SERIAL_ARGS))
+RDB_FIFOS = $(if $(RDB_PIPE),for f in $(RDB_PIPE).in $(RDB_PIPE).out; do [ -p "$$f" ] || mkfifo "$$f" || exit 1; done)
 # The ELF installed as the prism image's /bin/init: the one place its init is
 # chosen (mkinitramfs.py --init).
 PRISM_INIT ?= init_prism
@@ -378,7 +386,8 @@ shell: QEMU_DISPLAY = -display none
 shell: shell-image
 	@if [ -z "$(OVMF_CODE)" ]; then echo "ERROR: OVMF not found. Install ovmf package."; exit 1; fi
 	@echo "=== Booting to rzsh on this terminal (Ctrl-A x quits QEMU) ==="
-	$(SHELL_QEMU) $(SERIAL_MON) $(QEMU_DISPLAY) -no-reboot
+	$(RDB_FIFOS)
+	$(SHELL_QEMU) $(SERIAL_MON)$(RDB_SERIAL) $(QEMU_DISPLAY) -no-reboot
 
 # Boot the same image under a scripted session and check, from its serial
 # log, that /bin holds the tools, `rz` runs, and the guest compiles and runs
