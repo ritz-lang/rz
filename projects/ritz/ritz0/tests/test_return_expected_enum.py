@@ -414,6 +414,69 @@ fn main() -> i32
     total as i32
 """
 
+# AGAST #5454: the slot bar of FIELD_SLOT_ARM, but over an Option scrutinee
+# whose arms feed non-enum fields.  The `return Err(..)` leaves the field's
+# type and lands in the function's declared `Result<(), LoadError>`, as in the
+# HD Audio driver's bring-up.  ritz0 is the oracle; the file also runs under
+# the regression matrix so the self-hosted ritz1 is covered.
+OPTION_FIELD_SLOT_ARM = """\
+import ritzlib.option
+import ritzlib.result
+
+enum LoadError
+    NoCodec
+    NoStream
+
+struct State
+    cad: u8
+    sd_index: i64
+
+fn first_codec(present: i64) -> Option<u8>
+    if present > 0
+        return Some(present as u8)
+    None
+
+fn first_output_stream(count: i64) -> Option<i64>
+    if count > 0
+        return Some(count)
+    None
+
+fn start(state: @&State, present: i64, count: i64) -> Result<(), LoadError>
+    state.cad = match first_codec(present)
+        Some(cad) => cad
+        None => return Err(LoadError.NoCodec)
+    state.sd_index = match first_output_stream(count)
+        Some(i) => i
+        None => return Err(LoadError.NoStream)
+    Ok(())
+
+fn describe(e: LoadError) -> i64
+    match e
+        NoCodec => 10
+        NoStream => 20
+
+fn main() -> i32
+    var state = State { cad: 0, sd_index: 0 }
+    match start(@&state, 3, 5)
+        Ok(_) => pass
+        Err(_) => return 1
+    if state.cad != 3
+        return 2
+    if state.sd_index != 5
+        return 3
+    match start(@&state, 0, 5)
+        Ok(_) => return 4
+        Err(e) =>
+            if describe(e) != 10
+                return 5
+    match start(@&state, 3, 0)
+        Ok(_) => return 6
+        Err(e) =>
+            if describe(e) != 20
+                return 7
+    42
+"""
+
 RITZ0_ONLY = {
     "call_arg_arm": (CALL_ARG_ARM, 12),
 }
@@ -424,6 +487,7 @@ WHOLE_PROGRAMS = {
     "method": (METHOD, 9),
     "generic_fn": (GENERIC_FN, 8),  # ritz1 since AGAST #2418 (was #2275)
     "field_slot_arm": (FIELD_SLOT_ARM, 17),
+    "option_field_slot_arm": (OPTION_FIELD_SLOT_ARM, 42),
 }
 
 # The second symptom's shape, in both orders. `ritzlib.result` is what routes
