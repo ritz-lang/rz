@@ -222,8 +222,9 @@ REPLIES = {
     "rz list": "Workspace: harland-fixture 0.1.0\nProjects (3):\n\n"
                "alpha                0.1.0\nbeta                 0.1.0\n"
                "hello                0.1.0\n",
-    "rz build hello": "📦 Building hello (debug)...\n\n"
-                      "  ✓ projects/hello/build/debug/hello.elf\n",
+    "rz build hello": "Building hello\n  compile src.main\n  assemble src.main\n"
+                      "  link hello\n"
+                      "Built /test/rz-workspace/projects/hello/build/debug/hello\n",
     "rz run hello": "Hello, world!\n",
 }
 # tty_session()'s commands (#4254), kept apart so the wrong-answer cases above
@@ -539,14 +540,14 @@ def test_mkinitramfs_file_and_dir_add_fixed_image_paths(tmp_path):
     (tree / "fmt").mkdir(parents=True)
     (tree / "sys.ritz").write_text("pub fn f()\n")
     (tree / "fmt" / "digits.ritz").write_text("pub fn g()\n")
-    r = _mkinitramfs(tmp_path, "--file", f"{src}:/bin/ritz_start.o",
+    r = _mkinitramfs(tmp_path, "--file", f"{src}:/lib/ritz_start.o",
                      "--dir", f"{tree}:/share/ritzlib")
     assert r.returncode == 0, r.stdout + r.stderr
     with tarfile.open(tmp_path / "i.tar") as t:
         names = t.getnames()
         assert "./share" in names, names
-        assert "./bin/ritz_start.o" in names
-        assert t.extractfile("./bin/ritz_start.o").read() == b"SHIM"
+        assert "./lib/ritz_start.o" in names
+        assert t.extractfile("./lib/ritz_start.o").read() == b"SHIM"
         assert t.extractfile("./share/ritzlib/sys.ritz").read() == b"pub fn f()\n"
         assert t.extractfile("./share/ritzlib/fmt/digits.ritz").read() == b"pub fn g()\n"
 

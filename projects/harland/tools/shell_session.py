@@ -281,7 +281,7 @@ SESSION = [
      and any(line.startswith("beta") for line in ls)
      and any(line.startswith("hello") for line in ls)),
     ("rz build hello", "the guest builds the hello package",
-     lambda ls: any("hello.elf" in line for line in ls)
+     lambda ls: "Built /test/rz-workspace/projects/hello/build/debug/hello" in ls
      and not any("Error:" in line or line.startswith("  ✗") for line in ls)),
     ("echo $?", "the guest build exits 0",
      lambda ls: "0" in ls),

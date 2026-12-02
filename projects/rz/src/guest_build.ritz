@@ -1,0 +1,299 @@
+# guest_build.ritz - build and run a package with the Harland dev box's own
+# toolchain.
+#
+# The dev-box image carries ritz1_bootstrap, rllvm and rld in /bin, the
+# runtime's start object and PIE linker script in /lib, and ritzlib's sources
+# under /share. A [[bin]] is linked from one object per module: each file of
+# its entry module's import closure (src.imports) is compiled to a .ll
+# (`ritzlib.x` against `-I /share`) and assembled by rllvm, and rld links the
+# objects with the start object. A [[lib]] compiles each of its modules to
+# an object, which is what the guest can make of a library.
+#
+# The plan is data (plan_build), so a host test pins every argv;
+# Plan.run starts each step with this process's stdio and stops at the
+# first that fails.
+
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fmt
+import ritzlib.fs { mkdir_all, path_basename, path_join }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import lib.manifest_sources { discover_sources, resolve_entry_point }
+import lib.manifest_types { Bin, Lib, Package, span_at, string_at }
+import src.imports { import_closure }
+
+const GUEST_TRIPLE: StrView = "x86_64-unknown-none"
+const GUEST_OS: StrView = "harland"
+
+# Where the tools and the link inputs a guest build runs are.
+pub struct Toolchain
+    compiler: StrView       # .ritz -> .ll
+    assembler: StrView      # .ll -> .o
+    linker: StrView
+    start_object: StrView   # the runtime's _start, linked first
+    linker_script: StrView
+    ritz_path: StrView      # the directory that holds ritzlib/
+
+# The dev-box image's toolchain.
+pub fn harland_toolchain() -> Toolchain
+    Toolchain {
+        compiler: "/bin/ritz1_bootstrap",
+        assembler: "/bin/rllvm",
+        linker: "/bin/rld",
+        start_object: "/lib/ritz_start.o",
+        linker_script: "/lib/linker_pie.ld",
+        ritz_path: "/share",
+    }
+
+# One program the build runs. argv[0] is its path.
+pub struct Step
+    label: String           # what it makes, for the progress line
+    argv: Vec<String>
+
+impl Step
+    # The program this step runs.
+    pub fn program(self: @Step) -> StrView
+        string_at(@self.argv, 0)
+
+# Everything a package's build runs, in order.
+pub struct Plan
+    out_dir: String         # <package>/build/debug, made before the first step
+    steps: Vec<Step>
+    programs: Vec<String>   # each [[bin]]'s linked program, in manifest order
+
+# Why a package has no guest build. Each variant views the package's text.
+pub enum PlanError
+    NoTargets               # neither a [[bin]] nor a [[lib]]
+    NoEntry(StrView)        # the [[bin]] whose entry names no source file
+    NotForHarland(StrView)  # the [[bin]] built for another system
+
+impl PlanError
+    # The failure as one line the caller prints.
+    pub fn message(self: @PlanError) -> String
+        var out: String = string_new()
+        match *self
+            NoTargets =>
+                format_into(@&out, "the package has no [[bin]] or [[lib]] to build")
+            NoEntry(name) =>
+                format_into(@&out, "[[bin]] {name}: its entry names no source file")
+            NotForHarland(name) =>
+                format_into(@&out, "[[bin]] {name} is not built for Harland")
+                out.push_str(" (target_os = \"harland\")")
+                pass
+        out
+
+# Why a planned build or a built program did not run to success. The program
+# and directory views point into the Plan or the caller's arguments.
+pub enum RunError
+    CreateFailed(StrView, Errno)    # the output directory
+    CannotStart(StrView, Errno)     # the program, and why it did not start
+    Failed(StrView, i32)            # the program, and its nonzero exit code
+    Lost(StrView, Errno)            # the program whose exit code was lost
+
+impl RunError
+    # The failure as one line the caller prints.
+    pub fn message(self: @RunError) -> String
+        var out: String = string_new()
+        match *self
+            CreateFailed(dir, error) =>
+                format_into(@&out, "cannot create {dir}: {error.message()}")
+            CannotStart(program, error) =>
+                format_into(@&out, "cannot run {program}: {error.message()}")
+            Failed(program, code) =>
+                format_into(@&out, "{program} exited with {code}")
+            Lost(program, error) =>
+                format_into(@&out, "lost {program}'s exit code: {error.message()}")
+        out
+
+# The steps that build `pkg` (loaded from its directory) with `tools`.
+pub fn plan_build(pkg: @Package, tools: @Toolchain) -> Result<Plan, PlanError>
+    let bins: Span<Bin> = pkg.bins()
+    let libs: Span<Lib> = pkg.libs()
+    if bins.len == 0 and libs.len == 0
+        return Err(PlanError.NoTargets)
+    let build_dir: String = path_join(pkg.dir(), "build")
+    var plan: Plan = Plan {
+        out_dir: path_join(build_dir.as_view(), "debug"),
+        steps: vec_new<Step>(),
+        programs: vec_new<String>(),
+    }
+    for i in 0..bins.len
+        plan_bin(@&plan, span_at<Bin>(@bins, i), pkg.dir(), tools)?
+    for i in 0..libs.len
+        plan_lib(@&plan, span_at<Lib>(@libs, i), pkg.dir(), tools)
+    Ok(plan)
+
+# Compile and assemble each module of one [[bin]]'s import closure, then
+# link the objects. A module another target already planned is not planned
+# twice.
+fn plan_bin(plan: @&Plan, bin: @Bin, pkg_dir: StrView, tools: @Toolchain) -> Result<(), PlanError>
+    let name: StrView = bin.name()
+    if not bin.target_os().eq(GUEST_OS)
+        return Err(PlanError.NotForHarland(name))
+    let source: String = match bin_source(bin, pkg_dir)
+        Some(path) => path
+        None => return Err(PlanError.NoEntry(name))
+    let modules: Vec<String> = import_closure(source.as_view(), tools.ritz_path)
+    var objects: Vec<String> = vec_new<String>()
+    for i in 0..modules.len
+        let module: StrView = modules[i].as_view()
+        let stem: String = object_stem(module, pkg_dir, tools.ritz_path)
+        objects.push(plan_module(plan, module, stem.as_view(), tools))
+
+    let program: String = out_path(plan, name, "")
+    var link: Vec<String> = vec_new<String>()
+    link.push(string_from(tools.linker))
+    link.push(string_from("--pie"))
+    link.push(string_from("--no-dynamic-linker"))
+    link.push(string_from("-T"))
+    link.push(string_from(tools.linker_script))
+    link.push(string_from("-o"))
+    link.push(string_from(program.as_view()))
+    link.push(string_from(tools.start_object))
+    for i in 0..objects.len
+        link.push(string_from(objects[i].as_view()))
+    plan.steps.push(Step { label: label("link", name), argv: link })
+    plan.programs.push(program)
+    Ok(())
+
+# Compile and assemble each module of one [[lib]].
+fn plan_lib(plan: @&Plan, lib: @Lib, pkg_dir: StrView, tools: @Toolchain)
+    let files: Vec<String> = discover_sources(pkg_dir, lib.sources())
+    for i in 0..files.len
+        let source: StrView = files[i].as_view()
+        let stem: String = object_stem(source, pkg_dir, tools.ritz_path)
+        plan_module(plan, source, stem.as_view(), tools)
+
+# The steps that make `source`'s object, `<out_dir>/<stem>.o`, unless they
+# are planned already. Returns the object's path.
+fn plan_module(plan: @&Plan, source: StrView, stem: StrView, tools: @Toolchain) -> String
+    let ll: String = out_path(plan, stem, ".ll")
+    let obj: String = out_path(plan, stem, ".o")
+    if not makes(plan, obj.as_view())
+        plan.steps.push(compile_step(source, ll.as_view(), stem, tools))
+        plan.steps.push(assemble_step(ll.as_view(), obj.as_view(), stem, tools))
+    obj
+
+# True when some step of `plan` already writes `out` (its last argument).
+fn makes(plan: @Plan, out: StrView) -> bool
+    for i in 0..plan.steps.len
+        let argv: @Vec<String> = @plan.steps[i].argv
+        if string_at(argv, argv.len - 1).eq(out)
+            return true
+    false
+
+# An object's name: the module's path below the package or the ritz path,
+# `src/a/b.ritz` -> `src.a.b`, `ritzlib/fmt.ritz` -> `ritzlib.fmt`, so two
+# modules never share one.
+fn object_stem(source: StrView, pkg_dir: StrView, ritz_path: StrView) -> String
+    match below(source, pkg_dir)
+        Some(rel) => return module_stem(rel)
+        None => pass
+    match below(source, ritz_path)
+        Some(rel) => module_stem(rel)
+        None => module_stem(path_basename(source))
+
+# `path` relative to `dir`, when it lies below it.
+fn below(path: StrView, dir: StrView) -> Option<StrView>
+    if path.len > dir.len + 1 and path.starts_with(dir) and path.get(dir.len) == ('/' as u8)
+        return Some(path.skip(dir.len + 1))
+    None
+
+# The [[bin]]'s source file: its `entry` module under its sources, else its
+# explicit `path`. None when neither names one.
+fn bin_source(bin: @Bin, pkg_dir: StrView) -> Option<String>
+    match bin.entry()
+        Some(entry) =>
+            match resolve_entry_point(entry, pkg_dir, bin.sources())
+                Some(ep) => Some(string_from(ep.path()))
+                None => None
+        None =>
+            match bin.path()
+                Some(rel) => Some(path_join(pkg_dir, rel))
+                None => None
+
+fn compile_step(source: StrView, ll: StrView, stem: StrView, tools: @Toolchain) -> Step
+    var argv: Vec<String> = vec_new<String>()
+    argv.push(string_from(tools.compiler))
+    argv.push(string_from(source))
+    argv.push(string_from("-o"))
+    argv.push(string_from(ll))
+    argv.push(string_from("--target"))
+    argv.push(string_from(GUEST_TRIPLE))
+    argv.push(string_from("--target-os"))
+    argv.push(string_from(GUEST_OS))
+    argv.push(string_from("-I"))
+    argv.push(string_from(tools.ritz_path))
+    Step { label: label("compile", stem), argv: argv }
+
+fn assemble_step(ll: StrView, obj: StrView, stem: StrView, tools: @Toolchain) -> Step
+    var argv: Vec<String> = vec_new<String>()
+    argv.push(string_from(tools.assembler))
+    argv.push(string_from("-c"))
+    argv.push(string_from(ll))
+    argv.push(string_from("-o"))
+    argv.push(string_from(obj))
+    Step { label: label("assemble", stem), argv: argv }
+
+# `<out_dir>/<stem><suffix>`.
+fn out_path(plan: @Plan, stem: StrView, suffix: StrView) -> String
+    var file: String = string_from(stem)
+    file.push_str(suffix)
+    path_join(plan.out_dir.as_view(), file.as_view())
+
+# `lib/a/b.ritz` -> `lib.a.b`.
+fn module_stem(rel: StrView) -> String
+    var out: String = string_new()
+    let base: StrView = if rel.ends_with(".ritz") then rel.take(rel.len - 5) else rel
+    for c in base
+        if c == ('/' as u8)
+            out.push('.')
+        else
+            out.push(c)
+    out
+
+fn label(verb: StrView, what: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "{verb} {what}")
+    out
+
+impl Plan
+    # Make the output directory, then run each step in order with this
+    # process's stdin, stdout and stderr. Stops at the first step that does
+    # not exit 0.
+    pub fn run(self: @Plan) -> Result<(), RunError>
+        match mkdir_all(self.out_dir.as_view())
+            Ok(_) => pass
+            Err(e) => return Err(RunError.CreateFailed(self.out_dir.as_view(), e))
+        for i in 0..self.steps.len
+            let step: @Step = @self.steps[i]
+            print("  {step.label.as_view()}\n")
+            var views: Vec<StrView> = vec_new<StrView>()
+            for j in 0..step.argv.len
+                views.push(step.argv[j].as_view())
+            let code: i32 = run_to_exit(step.program(), span_from_vec<StrView>(@views))?
+            if code != 0
+                return Err(RunError.Failed(step.program(), code))
+        Ok(())
+
+# Run `program` with `args` after its own name and this process's stdio, and
+# return its exit code.
+pub fn run_program(program: StrView, args: Span<StrView>) -> Result<i32, RunError>
+    var argv: Vec<StrView> = vec_new<StrView>()
+    argv.push(program)
+    argv.push_span(args)
+    run_to_exit(program, span_from_vec<StrView>(@argv))
+
+fn run_to_exit(program: StrView, argv: Span<StrView>) -> Result<i32, RunError>
+    let cmd: Command = command(program, argv)
+    var child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(e) => return Err(RunError.CannotStart(program, e))
+    match child.wait()
+        Ok(code) => Ok(code)
+        Err(e) => Err(RunError.Lost(program, e))

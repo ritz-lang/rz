@@ -1,27 +1,48 @@
-# new.ritz - `rz new <name> [--lib]`: scaffold a workspace project.
+# new.ritz - `rz new <name> [--lib]`: scaffold a package.
 #
-# The package is written under the caller's `projects/`, so the workspace's
-# member patterns reach it (the root `projects/**` does) and `rz build`,
-# `rz test` and `rz run` accept it at once. A workspace whose members are an
-# explicit list gets a literal `projects/<name>` entry.
+# In a workspace the package is written under the caller's `projects/`, so
+# the workspace's member patterns reach it (the root `projects/**` does) and
+# `rz build`, `rz test` and `rz run` accept it at once. A workspace whose
+# members are an explicit list gets a literal `projects/<name>` entry.
+# Standalone, it is `./<name>`, a package of its own: what the Harland dev
+# box makes, where `cd <name>; rz build` builds it with the image's toolchain.
 #
 # The source is the standard shape, not a copy of a neighbour that predates
 # it: a module header, StrView text and a one-line [[test]] under test/.
 
 import ritzlib.fmt
-import ritzlib.fs { is_dir, is_file, path_join, read_file, write_file }
+import ritzlib.fs { is_dir, is_file, mkdir_all, path_join, read_file, write_file }
 import ritzlib.glob { glob_match }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
-import src.build_proc { mkdir_all }
 import src.workspace { WorkspaceConfig, parse_workspace_config }
 
 # The package shape `rz new` writes.
 pub enum Kind
     Bin         # src/main.ritz and a [[bin]]
     Lib         # lib/<name>.ritz and a [[lib]]
+
+# The system the scaffolded program runs on: its [[bin]] target and where
+# its ritzlib dependency lives.
+pub enum Host
+    Linux       # a workspace's ../ritz/ritzlib
+    Harland     # the dev-box image's /share/ritzlib
+
+# Where the package goes.
+pub enum Layout
+    Workspace   # <root>/projects/<name>, a member of <root>/rz.toml
+    Standalone  # <root>/<name>, a package of its own
+
+# One `rz new`: what to write and where. `root` is the directory the
+# command runs in.
+pub struct NewRequest
+    root: StrView
+    name: StrView
+    kind: Kind
+    layout: Layout
+    host: Host
 
 # Why a project could not be scaffolded. Every variant views text the caller
 # owns (the name it passed), which outlives the error.
@@ -34,8 +55,9 @@ pub enum NewError
     NotAMember(StrView) # no member pattern reaches it and none can be added
 
 impl NewError
-    # The failure as one line the caller prints.
-    pub fn message(self: @NewError) -> String
+    # The failure as one line the caller prints, naming the package
+    # directory as `layout` places it.
+    pub fn message(self: @NewError, layout: Layout) -> String
         var out: String = string_new()
         match *self
             NotAWorkspace =>
@@ -43,14 +65,24 @@ impl NewError
             InvalidName(name) =>
                 format_into(@&out, "'{name}' is not a valid project name: use [a-z0-9_]")
             Exists(name) =>
-                format_into(@&out, "projects/{name} already exists")
+                let dir: String = package_rel(name, layout)
+                format_into(@&out, "{dir.as_view()} already exists")
             CreateFailed(name) =>
-                format_into(@&out, "cannot create projects/{name}")
+                let dir: String = package_rel(name, layout)
+                format_into(@&out, "cannot create {dir.as_view()}")
             WriteFailed(name) =>
-                format_into(@&out, "cannot write the files of projects/{name}")
+                let dir: String = package_rel(name, layout)
+                format_into(@&out, "cannot write the files of {dir.as_view()}")
             NotAMember(name) =>
                 format_into(@&out, "no workspace member pattern reaches projects/{name}")
         out
+
+# The package directory relative to the command's directory:
+# `projects/<name>` in a workspace, `<name>` standalone.
+fn package_rel(name: StrView, layout: Layout) -> String
+    match layout
+        Layout.Workspace => member_entry(name)
+        Layout.Standalone => string_from(name)
 
 # True when `name` is a lowercase Ritz identifier: a letter, then letters,
 # digits and underscores. The name is a directory and, for a library, a
@@ -74,8 +106,9 @@ fn is_name_byte(c: u8) -> bool
         return true
     c == ('_' as u8)
 
-# The package's ritz.toml: [package], the bin or lib target, and ritzlib.
-pub fn render_manifest(name: StrView, kind: Kind) -> String
+# The package's ritz.toml: [package], the bin or lib target for `host`, and
+# ritzlib.
+pub fn render_manifest(name: StrView, kind: Kind, host: Host) -> String
     let description: StrView = "A Ritz package created by rz new"
     var out: String = string_new()
     format_into(@&out, "# {name} - {description}.\n")
@@ -92,8 +125,16 @@ pub fn render_manifest(name: StrView, kind: Kind) -> String
             out.push_str("\n[[bin]]\n")
             format_into(@&out, "name = \"{name}\"\n")
             out.push_str("entry = \"main::main\"\n")
-            out.push_str("target = \"x86_64-unknown-linux-gnu\"\n")
-            out.push_str("target_os = \"linux\"\n")
+            match host
+                Host.Linux =>
+                    out.push_str("target = \"x86_64-unknown-linux-gnu\"\n")
+                    out.push_str("target_os = \"linux\"\n")
+                    pass
+                Host.Harland =>
+                    out.push_str("target = \"x86_64-unknown-none\"\n")
+                    out.push_str("target_os = \"harland\"\n")
+                    out.push_str("freestanding = true\n")
+                    pass
             out.push_str("link_runtime = true\n")
             pass
         Kind.Lib =>
@@ -104,7 +145,12 @@ pub fn render_manifest(name: StrView, kind: Kind) -> String
     # A literal brace in a push_str argument stays a brace; format_into would
     # read it as a placeholder.
     out.push_str("\n[dependencies]\n")
-    out.push_str("ritzlib = { path = \"../ritz/ritzlib\" }\n")
+    let ritzlib_dir: StrView = match host
+        Host.Linux => "../ritz/ritzlib"
+        Host.Harland => "/share/ritzlib"
+    out.push_str("ritzlib = { path = \"")
+    out.push_str(ritzlib_dir)
+    out.push_str("\" }\n")
     out.push_str("\n[test]\n")
     out.push_str("sources = [\"test\"]\n")
     out
@@ -266,41 +312,55 @@ fn member_entry(name: StrView) -> String
     out.push_str(name)
     out
 
-# Scaffold `root/projects/<name>` from the templates above. Returns the
-# project id (the name) on success. `root` is the workspace directory; its
-# `rz.toml` must exist and be the caller's workspace.
-pub fn create_project(root: StrView, name: StrView, kind: Kind) -> Result<String, NewError>
-    let toml_path: String = path_join(root, "rz.toml")
-    let workspace_text: String = match read_file(toml_path.as_view())
-        Ok(t) => t
-        Err(_) => return Err(NewError.NotAWorkspace)
-    if not valid_name(name)
-        return Err(NewError.InvalidName(name))
-    let projects_dir: String = path_join(root, "projects")
-    let project_dir: String = path_join(projects_dir.as_view(), name)
-    if is_dir(project_dir.as_view()) or is_file(project_dir.as_view())
-        return Err(NewError.Exists(name))
+impl NewRequest
+    # Scaffold the package this request names from the templates above.
+    # Returns its directory relative to `root`: `projects/<name>` or
+    # `<name>`. A workspace package needs `root/rz.toml`, and joins its
+    # members when no pattern reaches it.
+    pub fn create(self: @NewRequest) -> Result<String, NewError>
+        let name: StrView = self.name
+        var member_text: Option<String> = None
+        let toml_path: String = path_join(self.root, "rz.toml")
+        match self.layout
+            Layout.Workspace =>
+                let workspace_text: String = match read_file(toml_path.as_view())
+                    Ok(t) => t
+                    Err(_) => return Err(NewError.NotAWorkspace)
+                if not valid_name(name)
+                    return Err(NewError.InvalidName(name))
+                # The usual workspace reaches projects/<name> through a glob
+                # already; an explicit member list gets one more entry.
+                let rel: String = member_entry(name)
+                if not members_cover(workspace_text.as_view(), rel.as_view())
+                    member_text = match add_member(workspace_text.as_view(), name)
+                        Some(t) => Some(t)
+                        None => return Err(NewError.NotAMember(name))
+            Layout.Standalone =>
+                if not valid_name(name)
+                    return Err(NewError.InvalidName(name))
 
-    # The project must be a workspace member. The usual workspace reaches it
-    # through a glob already; an explicit member list gets one more entry.
-    let rel: String = member_entry(name)
-    var member_text: Option<String> = None
-    if not members_cover(workspace_text.as_view(), rel.as_view())
-        member_text = match add_member(workspace_text.as_view(), name)
-            Some(t) => Some(t)
-            None => return Err(NewError.NotAMember(name))
+        let rel_dir: String = package_rel(name, self.layout)
+        let project_dir: String = path_join(self.root, rel_dir.as_view())
+        if is_dir(project_dir.as_view()) or is_file(project_dir.as_view())
+            return Err(NewError.Exists(name))
+        write_package(project_dir.as_view(), self)?
 
-    let src_root: StrView = match kind
+        match member_text
+            Some(t) =>
+                match write_file(toml_path.as_view(), t.as_view())
+                    Ok(_) => pass
+                    Err(_) => return Err(NewError.WriteFailed(name))
+            None => pass
+        Ok(rel_dir)
+
+# Write the package's directories and files under `project_dir`.
+fn write_package(project_dir: StrView, req: @NewRequest) -> Result<(), NewError>
+    let name: StrView = req.name
+    let src_root: StrView = match req.kind
         Kind.Bin => "src"
         Kind.Lib => "lib"
-    let src_dir: String = path_join(project_dir.as_view(), src_root)
-    let test_dir: String = path_join(project_dir.as_view(), "test")
-    match mkdir_all(projects_dir.as_view())
-        Ok(_) => pass
-        Err(_) => return Err(NewError.CreateFailed(name))
-    match mkdir_all(project_dir.as_view())
-        Ok(_) => pass
-        Err(_) => return Err(NewError.CreateFailed(name))
+    let src_dir: String = path_join(project_dir, src_root)
+    let test_dir: String = path_join(project_dir, "test")
     match mkdir_all(src_dir.as_view())
         Ok(_) => pass
         Err(_) => return Err(NewError.CreateFailed(name))
@@ -308,10 +368,10 @@ pub fn create_project(root: StrView, name: StrView, kind: Kind) -> Result<String
         Ok(_) => pass
         Err(_) => return Err(NewError.CreateFailed(name))
 
-    let manifest: String = render_manifest(name, kind)
-    let manifest_path: String = path_join(project_dir.as_view(), "ritz.toml")
+    let manifest: String = render_manifest(name, req.kind, req.host)
+    let manifest_path: String = path_join(project_dir, "ritz.toml")
     write_project_file(manifest_path.as_view(), manifest.as_view(), name)?
-    match kind
+    match req.kind
         Kind.Bin =>
             let main_text: String = render_main(name)
             let main_path: String = path_join(src_dir.as_view(), "main.ritz")
@@ -323,17 +383,9 @@ pub fn create_project(root: StrView, name: StrView, kind: Kind) -> Result<String
             let lib_text: String = render_lib(name)
             let lib_path: String = path_join(src_dir.as_view(), lib_file_name(name).as_view())
             write_project_file(lib_path.as_view(), lib_text.as_view(), name)?
-    let test_text: String = render_test(name, kind)
+    let test_text: String = render_test(name, req.kind)
     let test_path: String = path_join(test_dir.as_view(), test_file_name(name).as_view())
-    write_project_file(test_path.as_view(), test_text.as_view(), name)?
-
-    match member_text
-        Some(t) =>
-            match write_file(toml_path.as_view(), t.as_view())
-                Ok(_) => pass
-                Err(_) => return Err(NewError.WriteFailed(name))
-        None => pass
-    Ok(string_from(name))
+    write_project_file(test_path.as_view(), test_text.as_view(), name)
 
 # `lib/<name>.ritz`.
 fn lib_file_name(name: StrView) -> String

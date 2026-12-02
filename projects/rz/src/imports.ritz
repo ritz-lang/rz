@@ -1,0 +1,134 @@
+# imports.ritz - the files a Ritz source file needs: its import closure.
+#
+# A program is linked from one object per module, so a build compiles every
+# file the entry module imports, transitively. On Linux ritz0's list_deps.py
+# lists them; the Harland dev box has no Python, so this scan finds the same
+# files by the rules ritz1 resolves an import with:
+#
+#   `ritzlib.a.b`  <ritz_path>/ritzlib/a/b.ritz
+#   `src.a`        <dir>/src/a.ritz in the importing file's directory or the
+#                  nearest parent that has it (the package root, for a
+#                  package's own modules), else <ritz_path>/src/a.ritz
+#
+# An import is a line that starts with `import ` or `pub import ` (imports
+# are top-level, so never indented); its name list, `{ ... }`, may run onto
+# later lines and is not read. A name that resolves nowhere is left out:
+# compiling the file that imports it reports the error.
+
+import ritzlib.fs { is_file, path_dirname, path_join, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+# How many parents above the importing file's directory are searched: a
+# package's modules sit at most a few levels below its root.
+const MAX_CLIMB: i64 = 8
+
+# Every file `entry` needs, `entry` first, then each import in the order it
+# is found, each file once.
+pub fn import_closure(entry: StrView, ritz_path: StrView) -> Vec<String>
+    var files: Vec<String> = vec_new<String>()
+    files.push(string_from(entry))
+    var next: i64 = 0
+    # `files` grows as it is walked, so the walk is by index.
+    while next < files.len
+        let path: String = string_from(files[next].as_view())
+        next += 1
+        add_imports(@&files, path.as_view(), ritz_path)
+    files
+
+# Append to `files` each module `path` imports that is not there yet. A file
+# that cannot be read adds nothing: compiling it reports why.
+fn add_imports(files: @&Vec<String>, path: StrView, ritz_path: StrView)
+    let text: String = match read_file(path)
+        Ok(t) => t
+        Err(_) => return
+    let names: Vec<StrView> = import_names(text.as_view())
+    let from_dir: StrView = path_dirname(path)
+    for i in 0..names.len
+        match resolve_import(names[i], from_dir, ritz_path)
+            Some(found) =>
+                if not contains(files, found.as_view())
+                    files.push(found)
+            None => pass
+
+# The module names `text` imports, in order: `a.b` for `import a.b { X }`.
+# Views into `text`.
+pub fn import_names(text: StrView) -> Vec<StrView>
+    var names: Vec<StrView> = vec_new<StrView>()
+    var start: i64 = 0
+    while start < text.len
+        var end: i64 = start
+        while end < text.len and text.get(end) != ('\n' as u8)
+            end += 1
+        match import_name(text.slice(start, end))
+            Some(name) => names.push(name)
+            None => pass
+        start = end + 1
+    names
+
+# The module an import line names, or None for any other line.
+fn import_name(line: StrView) -> Option<StrView>
+    var rest: StrView = line
+    if line.starts_with("import ")
+        rest = line.skip(7)
+    else if line.starts_with("pub import ")
+        rest = line.skip(11)
+    else
+        return None
+    let spec: StrView = rest.trim_start()
+    var end: i64 = 0
+    while end < spec.len and is_name_byte(spec.get(end))
+        end += 1
+    if end == 0
+        return None
+    Some(spec.take(end))
+
+fn is_name_byte(c: u8) -> bool
+    if c >= ('a' as u8) and c <= ('z' as u8)
+        return true
+    if c >= ('A' as u8) and c <= ('Z' as u8)
+        return true
+    if c >= ('0' as u8) and c <= ('9' as u8)
+        return true
+    c == ('_' as u8) or c == ('.' as u8)
+
+# The file module `name` is, imported from a file in `from_dir`, or None when
+# no file has it (see the module header for the search).
+pub fn resolve_import(name: StrView, from_dir: StrView, ritz_path: StrView) -> Option<String>
+    let rel: String = module_file(name)
+    if name.starts_with("ritzlib.")
+        return existing(path_join(ritz_path, rel.as_view()))
+    var dir: StrView = from_dir
+    for _ in 0..MAX_CLIMB
+        let candidate: String = path_join(dir, rel.as_view())
+        if is_file(candidate.as_view())
+            return Some(candidate)
+        let parent: StrView = path_dirname(dir)
+        if parent.eq(dir)
+            return existing(path_join(ritz_path, rel.as_view()))
+        dir = parent
+    existing(path_join(ritz_path, rel.as_view()))
+
+fn existing(path: String) -> Option<String>
+    if is_file(path.as_view())
+        return Some(path)
+    None
+
+# `a.b.c` -> `a/b/c.ritz`.
+fn module_file(name: StrView) -> String
+    var out: String = string_new()
+    for c in name
+        if c == ('.' as u8)
+            out.push('/')
+        else
+            out.push(c)
+    out.push_str(".ritz")
+    out
+
+fn contains(files: @Vec<String>, path: StrView) -> bool
+    for i in 0..files.len
+        if files[i].as_view().eq(path)
+            return true
+    false
