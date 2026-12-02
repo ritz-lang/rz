@@ -1,14 +1,16 @@
 #!/bin/bash
 # Boot the `make -C projects/indium prism` image headless and prove the
-# Prism session: splash, login as harland, then a terminal (AGAST #5115).
-# There is no serial console.
+# Prism session: splash, login as harland, then an interactive shell on a
+# pseudo-terminal (AGAST #5115, #5303). There is no serial console.
 #
 # The image is the real one: every package in indium/initramfs.pkgs, with
 # init_prism installed as /bin/init (mkinitramfs.py --init), packed on the
 # ESP as harland/initramfs.tar so BOOTX64.EFI hands it to the kernel in
 # BootInfo (AGAST #4253). init_prism starts /bin/prism_session and stays
-# alive. A terminal line the session runs gets its own pseudo-terminal, so
-# an interactive full-screen program (buddhafinger) draws into the session.
+# alive. The session starts one interactive /bin/rzsh on a pseudo-terminal:
+# each key is forwarded as it arrives, so the shell echoes it before Enter,
+# `clear` clears the screen, and a full-screen program (buddhafinger) draws
+# into the session.
 #
 # QEMU runs the translating machine of `make prism` / AGAST #5086 (q35, an
 # Intel IOMMU, the VirtIO NIC behind it, so netd starts) with `-display none
@@ -120,8 +122,9 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
 done
 
 # One boot: name, then the -serial argument. Prints prism_session.py's
-# `FRAME <seconds>` when the splash is up, and PASS when the terminal has
-# run `echo hi` and /test/numbered, and Shift+PgUp shows an earlier line.
+# `FRAME <seconds>` when the splash is up, and PASS when the shell has
+# echoed `echo` before Enter, `clear` left only a prompt, /test/numbered
+# filled the screen, and Shift+PgUp shows an earlier line.
 boot() {
     local name="$1" serial="$2"
     local dir="$WORK/$name"
@@ -153,6 +156,17 @@ out_file="$(boot serial "file:$WORK/serial.log")" || rc=1
 printf '%s\n' "$out_file"
 t_file="$(frame_time "$out_file")"
 
+# The shell on the pty must echo a key before Enter, and `clear` must leave
+# only a prompt: prism_session.py reports each phase on its stdout.
+if [ "$rc" -eq 0 ]; then
+    for marker in "ECHO before Enter" "CLEAR"; do
+        if ! printf '%s\n' "$out_none" | grep -qF "$marker"; then
+            echo "FAIL: the Prism terminal did not report '$marker' (AGAST #5303)" >&2
+            rc=1
+        fi
+    done
+fi
+
 if [ "$rc" -eq 0 ]; then
     if [ ! -f "$WORK/serial.log" ] || ! grep -q 'rz 0\.1\.0' "$WORK/serial.log"; then
         echo "FAIL: /bin/rz --version did not run in the Prism image: no 'rz 0.1.0' in the serial log" >&2
@@ -182,6 +196,7 @@ fi
 
 if [ "$rc" -eq 0 ]; then
     echo "PASS: make prism boots the Prism session, no serial console"
+    echo "PASS: the shell echoed keys before Enter and clear left only a prompt"
     echo "PASS: /bin/rz --version ran in the Prism image (serial log)"
     echo "PASS: Prism renders at ${size_none} (min ${GOP_MIN_WIDTH}x${GOP_MIN_HEIGHT})"
     echo "Prism first frame: no serial ${t_none}s; serial file ${t_file}s"
