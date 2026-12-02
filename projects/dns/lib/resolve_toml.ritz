@@ -13,6 +13,7 @@
 #     [[rule]]               suffix = "corp.example.com"
 #                            servers = ["10.0.0.53"]
 #     [[profile]]            name = "corp"
+#                            id = 2                         1..=65535
 #                            rules = ["corp.example.com"]   suffixes it allows
 #                            servers = ["10.0.0.53"]        optional override
 #     [hosts]                path = "/etc/hosts"
@@ -20,6 +21,13 @@
 #
 # An address is an IP literal (a port may follow as `ip:port`); a bare
 # address answers on port 53.  Errors carry the source line they came from.
+#
+# A profile's id is the number a resolver capability's grant word carries
+# for it, so a process is spawned with a profile by number.  Id 0 is the
+# `default` profile, which a process spawned with none gets; a file may
+# declare `name = "default"`, `id = 0` to restrict it, and resolvd adds an
+# unrestricted one otherwise (lib/serve.ritz).  No other profile may take
+# id 0, or the name `default`.
 
 import ritzlib.errno { Errno }
 import ritzlib.fs { read_file }
@@ -35,7 +43,9 @@ import ritzlib.toml {
 }
 
 import lib.name { canonical_name }
-import lib.policy { ClientProfile, Policy, client_profile, policy_new }
+import lib.policy {
+    ClientProfile, DEFAULT_PROFILE, DEFAULT_PROFILE_ID, Policy, client_profile, policy_new,
+}
 import lib.resolver {
     ResolveConfig, resolve_config_default, resolve_config_with,
 }
@@ -45,6 +55,9 @@ import lib.toml_positions {
 
 # Where the resolver looks for its file.
 pub const CONFIG_PATH: StrView = "/etc/resolve.toml"
+
+# The largest profile id: a resolver grant word carries 16 bits of profile.
+const MAX_PROFILE_ID: i64 = 65535
 
 # The port a bare address in the file answers on.
 const DNS_PORT: u16 = 53
@@ -60,6 +73,7 @@ pub enum ResolveFileError
     BadAddress(i64, String)           # line, the text
     DuplicateSuffix(i64, String)      # line, the suffix
     DuplicateProfile(i64, String)     # line, the name
+    DuplicateProfileId(i64, i64)      # line, the id
     DuplicateHosts(i64)               # line of the second spelling
 
 impl ResolveFileError
@@ -100,6 +114,10 @@ impl ResolveFileError
             DuplicateProfile(line, name) =>
                 var out: String = string_new()
                 format_into(@&out, "config line {line}: duplicate profile '{name.as_view()}'")
+                out
+            DuplicateProfileId(line, id) =>
+                var out: String = string_new()
+                format_into(@&out, "config line {line}: duplicate profile id {id}")
                 out
             DuplicateHosts(line) =>
                 var out: String = string_new()
@@ -308,6 +326,8 @@ fn parse_rules(value: @TomlValue, text: StrView,
 struct ProfileSpec
     name: Option<String>
     name_line: i64
+    id: Option<i64>
+    id_line: i64
     rules: Option<Vec<String>>
     servers: Option<Vec<SocketAddr>>
 
@@ -315,6 +335,8 @@ fn profile_spec(item: @TomlValue, text: StrView,
                 block: Block) -> Result<ProfileSpec, ResolveFileError>
     var name: Option<String> = None
     var name_line: i64 = block.header_line
+    var id: Option<i64> = None
+    var id_line: i64 = block.header_line
     var rules: Option<Vec<String>> = None
     var servers: Option<Vec<SocketAddr>> = None
     let fields: Span<TomlEntry> = item.fields()
@@ -329,6 +351,12 @@ fn profile_spec(item: @TomlValue, text: StrView,
                     name = Some(string_from(s))
                     name_line = line
                 None => return Err(ResolveFileError.BadValue(line, string_from("name")))
+        else if key.eq("id")
+            match field.get_integer()
+                Some(n) =>
+                    id = Some(n)
+                    id_line = line
+                None => return Err(ResolveFileError.BadValue(line, string_from("id")))
         else if key.eq("rules")
             let list: Vec<String> = string_list(field, text, block, "rules")?
             rules = Some(list)
@@ -340,6 +368,8 @@ fn profile_spec(item: @TomlValue, text: StrView,
     Ok(ProfileSpec {
         name: name,
         name_line: name_line,
+        id: id,
+        id_line: id_line,
         rules: rules,
         servers: servers,
     })
@@ -350,6 +380,7 @@ fn parse_profiles(value: @TomlValue, text: StrView,
         let line: i64 = line_of_top_key(text, "profile")
         return Err(ResolveFileError.BadValue(line, string_from("profile")))
     var seen: Vec<String> = vec_new<String>()
+    var seen_ids: Vec<i64> = vec_new<i64>()
     let count: i64 = value.array_len()
     for i in 0..count
         let block: Block = block_or(
@@ -367,6 +398,15 @@ fn parse_profiles(value: @TomlValue, text: StrView,
             Some(s) => s
             None => return Err(ResolveFileError.MissingKey(
                 block.header_line, string_from("name")))
+        let id: i64 = match spec.id
+            Some(n) => n
+            None => return Err(ResolveFileError.MissingKey(
+                block.header_line, string_from("id")))
+        if not profile_id_fits(id, name_text.as_view())
+            return Err(ResolveFileError.BadValue(spec.id_line, string_from("id")))
+        if has_id(@seen_ids, id)
+            return Err(ResolveFileError.DuplicateProfileId(spec.id_line, id))
+        seen_ids.push(id)
         let suffixes: Vec<String> = match rules_opt
             Some(s) => s
             None => return Err(ResolveFileError.MissingKey(
@@ -376,7 +416,7 @@ fn parse_profiles(value: @TomlValue, text: StrView,
             return Err(ResolveFileError.DuplicateProfile(
                 spec.name_line, string_from(name_text.as_view())))
         seen.push(canonical)
-        var profile: ClientProfile = client_profile(name_text.as_view())
+        var profile: ClientProfile = client_profile(id as u32, name_text.as_view())
         for k in 0..suffixes.len
             profile.allow(suffixes[k].as_view())
         match servers_opt
@@ -387,6 +427,13 @@ fn parse_profiles(value: @TomlValue, text: StrView,
                 pass
         file.policy.add_profile(profile)
     Ok(())
+
+# True when `id` may number the profile `name`: 0 for `default` and for
+# nothing else, otherwise 1..=MAX_PROFILE_ID.
+fn profile_id_fits(id: i64, name: StrView) -> bool
+    if name.eq(DEFAULT_PROFILE)
+        return id == DEFAULT_PROFILE_ID as i64
+    id >= 1 and id <= MAX_PROFILE_ID
 
 fn parse_hosts_section(value: @TomlValue, text: StrView,
                        file: @&ResolveFile) -> Result<(), ResolveFileError>
@@ -444,6 +491,12 @@ fn positive_integer(value: @TomlValue, line: i64,
     if n < 1
         return Err(ResolveFileError.BadValue(line, string_from(key)))
     Ok(n)
+
+fn has_id(seen: @Vec<i64>, want: i64) -> bool
+    for i in 0..seen.len
+        if seen[i] == want
+            return true
+    false
 
 fn has_string(seen: @Vec<String>, want: StrView) -> bool
     for i in 0..seen.len
