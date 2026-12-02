@@ -4482,17 +4482,25 @@ fn paged(text: StrView) -> Result<(), Errno>
 
 Whether a stream is a terminal, and the colour policy for one. `is_terminal`
 is ioctl TCGETS on Linux and `tty_getattr` on Harland; a pipe, file, socket or
-closed fd is false. `ColorChoice` is what a `--color` flag asks for, parsed by
-`ColorChoice.parse` ("auto", "always", "never", else `None`). `enabled` is
-git's decision per no-color.org: `Always` and `Never` win over the
-environment, and `Auto` colours a terminal unless `NO_COLOR` is set and not
-empty or `TERM` is `dumb`, and colours even a pipe when `CLICOLOR_FORCE` is
-set and not zero. `enabled_with` is the same decision with the `ColorEnv`
+closed fd is false. `Stdout` is the one output stream a program should ask:
+`Stdout.new()` caches the answer for fd 1 once, so layout and colour agree and
+a redirect (`ls > f`) gets neither; `use_colour` reduces a `ColorChoice` to
+whether colour belongs on it. `ColorChoice` is what a `--color` flag asks for,
+parsed by `ColorChoice.parse` ("auto", "always", "never", else `None`).
+`enabled` is git's decision per no-color.org: `Always` and `Never` win over
+the environment, and `Auto` colours a terminal unless `NO_COLOR` is set and
+not empty or `TERM` is `dumb`, and colours even a pipe when `CLICOLOR_FORCE`
+is set and not zero. `enabled_with` is the same decision with the `ColorEnv`
 switches passed in, so a test can state every row.
 
 | Item | Signature | Description |
 |------|-----------|-------------|
 | `is_terminal` | `fn(fd: i32) -> bool` | Is `fd` a terminal? |
+| `Stdout` | struct | Standard output with its terminal answer cached |
+| `Stdout.new` | `fn() -> Stdout` | stdout (fd 1), asking once whether it is a terminal |
+| `Stdout.with_terminal` | `fn(is_tty: bool) -> Stdout` | The stream whose terminal answer is given (a test states it) |
+| `Stdout.is_terminal` | `fn(self: @Stdout) -> bool` | Is stdout a terminal? |
+| `Stdout.use_colour` | `fn(self: @Stdout, choice: ColorChoice) -> bool` | The colour decision for stdout |
 | `ColorChoice` | enum | `Auto`, `Always`, `Never` |
 | `ColorChoice.parse` | `fn(text: StrView) -> Option<ColorChoice>` | The choice named by "auto", "always" or "never"; `None` otherwise |
 | `ColorChoice.enabled` | `fn(self: @ColorChoice, is_tty: bool) -> bool` | The decision reading `NO_COLOR`, `CLICOLOR_FORCE` and `TERM` |
@@ -4515,6 +4523,9 @@ fn test_tty_example() -> i32
     let auto: ColorChoice = ColorChoice.Auto
     assert not auto.enabled_with(@env, true)
     assert not is_terminal(-1)
+    let pipe: Stdout = Stdout.with_terminal(false)
+    assert not pipe.is_terminal(), "a pipe is not a terminal"
+    assert pipe.use_colour(ColorChoice.Always), "always is the user's call"
     0
 ```
 
