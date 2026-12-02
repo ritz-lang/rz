@@ -1,0 +1,147 @@
+# bench/present.ritz - presenting a full-screen program at 1920x1080
+#
+# One timed call is one Dash refresh as Prism draws it: the program's ANSI
+# stream enters the terminal grid, then the session paints every dirty cell
+# onto a 1920x1080 frame. The stream is a full-screen clear plus 36 rows of
+# coloured text, as dash writes each REFRESH_MS.
+#
+# The session is logged in and the frame allocated in setup, outside the
+# timed span, so a call measures parsing and painting, not start-up.
+
+import ritzlib.string { String, string_new }
+
+import ritzunit.bench { Bencher, iter_state }
+
+import backend.scanout { RamFrame }
+import session.desk { LoginOutcome, Session, session_paint }
+
+const W: i64 = 1920
+const H: i64 = 1080
+
+# The terminal grid's shortest line: a label and padding before the blanks.
+const MIN_INK: i64 = 24
+
+# A logged-in session: the terminal phase, sized to the 1920x1080 tile.
+fn logged_in() -> Session
+    var session = Session.new(W, H)
+    session.finish_startup()
+    for b in "harland"
+        session.type_byte(b)
+    let _opened: LoginOutcome = session.enter()
+    session
+
+# How many columns of `row` carry text; the rest is blank, as a dash pane's
+# short lines leave the right of a row empty.
+fn ink_columns(row: i64, cols: i64) -> i64
+    let span = cols - MIN_INK
+    if span <= 0
+        return cols
+    MIN_INK + (row * 17) % span
+
+# One row of the stream: an SGR colour, its text, the blanks out to the
+# terminal's width, and a reset.
+fn row_into(out: @&String, row: i64, cols: i64)
+    match row % 4
+        0 => out.push_str("\e[38;5;51m")
+        1 => out.push_str("\e[38;5;46m")
+        2 => out.push_str("\e[38;5;226m")
+        _ => out.push_str("\e[38;5;201m")
+    let ink = ink_columns(row, cols)
+    for c in 0..ink
+        out.push(if c % 9 == 0 then ' ' as u8 else ('a' as u8) + ((c + row) % 26) as u8)
+    for c in ink..cols
+        out.push(' ')
+    out.push_str("\e[0m")
+
+# A full-screen program's output: home, clear, then one line per row.
+fn screen_stream(s: @Session) -> String
+    var out = string_new()
+    out.push_str("\e[1;1H\e[2J")
+    let cols = s.cols()
+    let rows = s.rows()
+    for row in 0..rows
+        row_into(@&out, row, cols)
+        if row + 1 < rows
+            out.push_str("\r\n")
+    out.push_str("\e[0m")
+    out
+
+# The cells a dash refresh changes: its gauges' bars and percentages and its
+# process rows' numbers, cursor-positioned per row.
+const UPDATE_ROWS: i64 = 20
+const UPDATE_DIGITS: i64 = 8
+
+# A frame's changing numbers: each row positioned and eight digits written.
+fn update_into(out: @&String, tick: i64, cols: i64)
+    for row in 1..UPDATE_ROWS + 1
+        out.push_str("\e[")
+        out.push_i64(row)
+        out.push(';')
+        out.push_i64(2 + (row * 7) % (cols - UPDATE_DIGITS - 2))
+        out.push('H')
+        for d in 0..UPDATE_DIGITS
+            let digit: i64 = (tick + row + d) % 10
+            out.push((48 + digit) as u8)
+
+struct PresentState
+    frame: RamFrame
+    session: Session
+    stream: String
+    update: String
+    tick: i64
+
+fn present_state_new() -> PresentState
+    var session = logged_in()
+    let stream = screen_stream(@session)
+    PresentState {
+        frame: RamFrame.new(W, H),
+        session: session,
+        stream: stream,
+        update: string_new(),
+        tick: 0,
+    }
+
+# A Dash refresh: its bytes into the grid, the interval's changed numbers,
+# then the frame brought up to date.
+fn refresh_updates(st: @&PresentState)
+    st.session.show_stream(st.stream.as_view())
+    st.tick += 1
+    st.update.clear()
+    update_into(@&st.update, st.tick, st.session.cols())
+    st.session.show_stream(st.update.as_view())
+    session_paint(@&st.session, @&st.frame)
+
+# A refresh that changes nothing: the screen is rewritten but every cell is
+# the value already painted.
+fn refresh_same(st: @&PresentState)
+    st.session.show_stream(st.stream.as_view())
+    session_paint(@&st.session, @&st.frame)
+
+# The input half alone: parse a full-screen frame into the cell grid.
+fn parse_stream(st: @&PresentState)
+    st.session.show_stream(st.stream.as_view())
+
+# The output half alone, forced: repaint the whole frame from state.
+fn repaint(st: @&PresentState)
+    st.session.invalidate()
+    session_paint(@&st.session, @&st.frame)
+
+[[bench]]
+fn updates_frame(b: @&Bencher)
+    var st = present_state_new()
+    iter_state<PresentState>(b, @&st, refresh_updates)
+
+[[bench]]
+fn same_frame(b: @&Bencher)
+    var st = present_state_new()
+    iter_state<PresentState>(b, @&st, refresh_same)
+
+[[bench]]
+fn parse_only(b: @&Bencher)
+    var st = present_state_new()
+    iter_state<PresentState>(b, @&st, parse_stream)
+
+[[bench]]
+fn repaint_all(b: @&Bencher)
+    var st = present_state_new()
+    iter_state<PresentState>(b, @&st, repaint)
