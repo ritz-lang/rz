@@ -51,6 +51,16 @@ import pytest
 REPO = Path(__file__).resolve().parents[3]
 PROJECTS = REPO / "projects"
 INDIUM = PROJECTS / "indium"
+
+# coreutils' Harland tools (AGAST #5469).  coreutils builds a Harland ELF for
+# each, but indium's own cat and mkdir are /bin/cat and /bin/mkdir
+# (test_repo_cleanup.py pins indium's cat), so coreutils' copies stay out of
+# the image: one implementation per name.
+COREUTILS_HARLAND = {
+    "head", "tail", "wc", "ritzgrep", "find", "date",
+    "mkdir", "rm", "cp", "mv", "cat", "sort", "uniq", "tr", "tee",
+}
+COREUTILS_STAGED = COREUTILS_HARLAND - {"cat", "mkdir"}
 PKGS_FILE = INDIUM / "initramfs.pkgs"
 STAGER = INDIUM / "tools" / "stage_initramfs.sh"
 HARLAND_TOOLS = PROJECTS / "harland" / "tools"
@@ -225,6 +235,17 @@ def test_shell_session_fixtures_are_staged_in_test():
     assert not missing, f"shell_session.py spawns /test/{missing}, staged nowhere"
 
 
+def test_no_bin_name_is_staged_by_two_packages():
+    """One implementation per /bin name: an entry later in the list would
+    silently overwrite an earlier one (AGAST #5469)."""
+    staged_by: dict[str, list[str]] = {}
+    for pkg in read_pkgs():
+        for name in package_bin_names(pkg):
+            staged_by.setdefault(name, []).append(pkg)
+    twice = {name: pkgs for name, pkgs in staged_by.items() if len(pkgs) > 1}
+    assert not twice, f"/bin names staged by two packages: {twice}"
+
+
 def test_every_indium_binary_is_staged_somewhere():
     """indium's package entry never silently drops a [[bin]]: each is either
     a /bin tool or a /test fixture (the #2759 failure mode)."""
@@ -232,6 +253,24 @@ def test_every_indium_binary_is_staged_somewhere():
     all_bins = {b["name"] for b in manifest_bins("indium")}
     assert all_bins <= declared, sorted(all_bins - declared)
     assert package_test_names("indium"), "indium declares no /test fixtures"
+
+
+def test_coreutils_stages_every_harland_tool_it_should():
+    """AGAST #5469: coreutils builds a Harland ELF for fifteen tools, but the
+    image staged only seven of them.  The manifest's Harland set is pinned
+    here, every [[bin]] but cat and mkdir is declared bin=, and the Linux
+    bins (*.linux) never appear."""
+    harland = {b["name"] for b in manifest_bins("coreutils")
+               if b.get("target_os") == "harland"}
+    assert harland == COREUTILS_HARLAND, sorted(harland ^ COREUTILS_HARLAND)
+    # rg is the ritzgrep ELF under a second name.
+    assert package_bin_names("coreutils") == COREUTILS_STAGED | {"rg"}, (
+        sorted(package_bin_names("coreutils"))
+    )
+    fields = entry_fields("coreutils")
+    assert fields.get("bin"), "coreutils must name its bin= ELFs explicitly"
+    staged_srcs = {b.partition(":")[0] for b in fields["bin"]}
+    assert staged_srcs == COREUTILS_STAGED, sorted(staged_srcs ^ COREUTILS_STAGED)
 
 
 def _code(path: Path) -> str:

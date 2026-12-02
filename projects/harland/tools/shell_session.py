@@ -247,6 +247,23 @@ SESSION = [
      lambda ls: [ln for ln in _listing(ls)
                  if not ln.startswith(("[spawn]", "[spawn_args]"))] == ["b", "a"]),
 ] + PATH_SESSION + [
+    # The coreutils staged by AGAST #5469 do real work on the guest, not
+    # just appear in /bin: sort ranks redirected input, cp copies it, and rm
+    # removes the copy.
+    ("echo b > /tmp/sortb", "echo writes a line through a `>` redirect",
+     _no_error("rzsh:")),
+    ("cat /tmp/sortb", "the redirected write landed", _only("b")),
+    ("echo a > /tmp/sorta", "echo writes the second file",
+     _no_error("rzsh:")),
+    ("sort /tmp/sorta /tmp/sortb", "sort ranks both files' lines",
+     lambda ls: _listing(ls) == ["a", "b"]),
+    ("cp /tmp/sorta /tmp/sorted", "cp copies the file",
+     _no_error("cp:")),
+    ("cat /tmp/sorted", "the copy holds the same line", _only("a")),
+    ("rm /tmp/sorted /tmp/sorta /tmp/sortb", "rm removes the files",
+     _no_error("rm:")),
+    ("ls -1 /tmp", "the removed files are gone",
+     lambda ls: not ({"sorted", "sorta", "sortb"} & _entries(ls))),
     # `rz` on Harland (AGAST #5126): list, --help and --version run
     # natively; build says it is not available yet and exits 2. The fixture
     # workspace is staged at /test/rz-workspace by test_shell_boot.sh.

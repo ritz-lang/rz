@@ -200,6 +200,13 @@ REPLIES = {
     "ls ..": "bin  etc\n",
     "cd nowhere": "cd: nowhere: cannot change directory\n",
     "echo after-cat": "after-cat\n",
+    # The coreutils staged by AGAST #5469, exercised by SESSION on a real
+    # boot. Only the reads have a checked answer; the writes, cp and rm pass
+    # on the absence of an error, so they need no reply (a wrong one would
+    # still pass, and test_a_wrong_answer_fails needs each key to matter).
+    "cat /tmp/sortb": "b\n",
+    "sort /tmp/sorta /tmp/sortb": "a\nb\n",
+    "cat /tmp/sorted": "a\n",
     # `rz` on Harland (AGAST #5126). The fixture workspace is staged by the
     # boot script; the cd into it needs no reply (an error would be `cd:`).
     "rz --version": "rz 0.1.0\n",
