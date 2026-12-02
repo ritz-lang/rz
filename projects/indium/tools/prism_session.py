@@ -7,24 +7,25 @@ is not the kernel 8x16 console: that decoder reads a Prism frame as blank.
 
   prism_session.py watch --qmp SOCK --shots DIR --timeout S -- QEMU ARGV...
 
-Polls screendumps and, in order, requires a filled splash, a compositor
-login surface (not the terminal tile) carrying the Indium wordmark and
-naming harland, a wrong password that stays on that login, the password
-harland, then a terminal: the interactive rzsh on its pty completes
-`ec<TAB>` to `echo` and `cat /et<TAB>` to `/etc/`, echoes `echo` before
-Enter is typed (live echo), a completed `echo hi` shows a line `hi` and a
-prompt, `echo xyz` with two Lefts and an inserted `a` runs as `echo xayz`
-(the editor edits at the caret, not only at the end), and `clear` leaves
-the screen blank but for the prompt. Then `/bin/prism_demo`
-owns the frame: its triangle must stay untouched until the next key, when
-the session restores the terminal, then buddhafinger drawing its NORMAL
-status line (a full-screen program, which works only because the shell runs
-on a pseudo-terminal) and `:q` returning to the prompt, then `sleep 100`
-stopped by Ctrl-C (0x03 reaches the command's pty) and Up recalling that
-line (ESC [ A reaches the shell's editor), then `ping 1.1.1.1` stopped by
-one Ctrl-C once its first probe line shows (a program parked on the network
-service, not in a sleep, still dies), then /test/numbered printing
-`line 1` to `line 200`, then Shift+PgUp, typed as the tty's escape
+Polls screendumps and, in order, requires a filled splash (after typing keys
+into it: no session owns the console yet, so those bytes were dropped and the
+login that follows must be clean), a compositor login surface (not the
+terminal tile) carrying the Indium wordmark and naming harland, a wrong
+password that stays on that login, the password harland, then a terminal: the
+interactive rzsh on its pty completes `ec<TAB>` to `echo` and `cat /et<TAB>`
+to `/etc/`, echoes `echo` before Enter is typed (live echo), a completed
+`echo hi` shows a line `hi` and a prompt, `echo xyz` with two Lefts and an
+inserted `a` runs as `echo xayz` (the editor edits at the caret, not only at
+the end), and `clear` leaves the screen blank but for the prompt. Then
+`/bin/prism_demo` owns the frame: its triangle must stay untouched until the
+next key, when the session restores the terminal, then buddhafinger drawing
+its NORMAL status line (a full-screen program, which works only because the
+shell runs on a pseudo-terminal) and `:q` returning to the prompt, then
+`sleep 100` stopped by Ctrl-C (0x03 reaches the command's pty) and Up
+recalling that line (ESC [ A reaches the shell's editor), then `ping 1.1.1.1`
+stopped by one Ctrl-C once its first probe line shows (a program parked on
+the network service, not in a sleep, still dies), then /test/numbered
+printing `line 1` to `line 200`, then Shift+PgUp, typed as the tty's escape
 sequence, showing an earlier line and not the last.
 The splash's screendump also has to be at least 1400x900 (AGAST #5459):
 below that the frame is the firmware's small default mode, which the loader
@@ -86,6 +87,14 @@ EXIT_SETUP = 3
 
 WRONG = "n o p e ret"
 PASSWORD = "h a r l a n d ret"
+# Typed while the splash is up (AGAST #5463). No session owns the console
+# yet, so these bytes must be dropped: if they were buffered they would land
+# in the login's password field as `*` and the row "password" would no longer
+# decode whole.
+SPLASH_KEYS = "s p o i l"
+# How long the login must stay clean after it is first seen, so a leak that
+# renders just after the phase change is caught rather than raced past.
+LOGIN_SETTLE_S = 1.0
 # The shell on the pty is already interactive at login, so a TAB reaches its
 # editor directly, which completes a command from $PATH (`ec` -> `echo`) and
 # a path argument (`/et` -> `/etc/`) (AGAST #5470).
@@ -724,6 +733,7 @@ def watch(args: argparse.Namespace) -> int:
 
     deadline = start + args.timeout
     phase = "splash"
+    login_settle_at = 0.0
     lowest_live = 0
     nested_at = 0.0
     prompt_base = 0
@@ -759,6 +769,8 @@ def watch(args: argparse.Namespace) -> int:
                     print(f"FRAME {time.monotonic() - start:.2f}")
                     print(f"SPLASH {note}")
                     print(f"RESOLUTION {width}x{height}")
+                    # Type while nothing owns the console's input (#5463).
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(SPLASH_KEYS))
                     phase = "login"
                 time.sleep(0.1)
                 continue
@@ -770,8 +782,31 @@ def watch(args: argparse.Namespace) -> int:
                     and login_is_compositor_surface(width, height, rgb)
                     and word_is_drawn(width, height, rgb, face)
                 ):
+                    login_settle_at = time.monotonic() + LOGIN_SETTLE_S
+                    phase = "login-settle"
+                elif login_clean(login):
+                    why = "the login is not on the compositor surface or the product word is missing"
+                    break
+                time.sleep(0.1)
+                continue
+            if phase == "login-settle":
+                # Keys typed during the splash must never arrive here: a
+                # buffered one would fill the password field and the login
+                # row would no longer decode whole (AGAST #5463).
+                login = decode_login(width, height, rgb, face)
+                if not login_clean(login):
+                    why = "a keystroke typed during the splash reached the login"
+                    break
+                if time.monotonic() >= login_settle_at:
+                    if not (
+                        login_is_compositor_surface(width, height, rgb)
+                        and word_is_drawn(width, height, rgb, face)
+                    ):
+                        why = "the login is not on the compositor surface or the product word is missing"
+                        break
                     save(shots, "login", shot, "\n".join(login))
                     print("LOGIN compositor surface, Indium wordmark")
+                    print("SPLASH-DROPPED: every key typed during the splash")
                     if args.vkcube:
                         # The vkcube scenario skips the wrong-password proof.
                         fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
@@ -780,9 +815,6 @@ def watch(args: argparse.Namespace) -> int:
                         continue
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(WRONG))
                     phase = "denied"
-                elif login_clean(login):
-                    why = "the login is not on the compositor surface or the product word is missing"
-                    break
                 time.sleep(0.1)
                 continue
             if phase == "denied":

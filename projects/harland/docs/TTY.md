@@ -9,8 +9,12 @@ the arrows.
 ## The path
 
 ```
-PS/2 keyboard -> i8042 IRQ 1 -> drivers/i8042/decode.ritz -> tty_console_input
-    -> console Ldisc (raw while Prism runs) -> Prism stdin
+COM1 IRQ 4 ----------\
+PS/2 keyboard -> i8042 IRQ 1 -> decode --+-> tty_console_input
+xHCI keyboard -> HID reports ------------/        |
+                                       attached? | no -> drop (below)
+                                                 v
+                          console Ldisc (raw while Prism runs) -> Prism stdin
     -> pump_shell (keys forwarded byte for byte, while the session scrolls)
     -> pty master write -> slave Ldisc -> rzsh's stdin -> the program
 ```
@@ -21,6 +25,45 @@ each key byte is written to the master at once. The shell's own line
 editor echoes it, so the echo comes back through the master and Prism draws
 it before Enter. A program the shell runs inherits the same slave, so a
 full-screen program draws into the session.
+
+## Input attachment: who owns the console
+
+`tty_console_input` is the console's one input event source: COM1's
+receive interrupt, the PS/2 keyboard and the USB HID keyboard all hand their
+bytes to it. It feeds a line discipline whose input is delivered to a reader
+only while that terminal is **attached** to a session.
+
+The console starts **detached** (`tty_console_init` resets the discipline and
+detaches it). While detached, every byte that reaches the line discipline is
+dropped: it is not queued, not echoed and not counted as an overrun. Bytes
+typed during firmware, the kernel's own boot, the splash or the hand-off to a
+session are therefore gone when the next phase starts; they never wait in a
+queue to land in a login or a shell prompt.
+
+A session attaches with `tty_attach(fd, 1)` (syscall 99), and detaches with
+`tty_attach(fd, 0)`. `ritzlib.termsession` attaches when it enters raw mode
+(`term_enter_raw` / `term_state_raw` on Harland), which is the point at which
+a program takes the terminal for input. Prism calls it only after the splash
+has been replaced by the login, so the splash's keystrokes were already
+dropped at the source.
+
+The attachment belongs to the process that claims it and is released when
+that process dies. It is saved and unwound through the same LIFO stack as
+the terminal attributes and foreground (`tty/restore.ritz`), so `exit`, a
+Ctrl-C kill, a fault and the reaper all detach it; a refused or repeated
+attach changes nothing. Detaching (and attaching) clears the line
+discipline's queue, so a previous owner's unread bytes cannot leak to the
+next.
+
+A pseudo-terminal's slave is attached from creation: its input is the bytes
+its session writes to the master, which are deliberate, not device input that
+must be gated. Only the device-fed console starts detached.
+
+The rule follows from what the queue is for. It protects a paste from a
+reader that is momentarily busy; with no reader at all it only carries a
+keypress across a phase the user was not addressing. Dropping there is the
+safe default, and the reason a password typed at the UEFI rainbow cannot
+turn into a login ten seconds later.
 
 `make -C projects/indium prism` attaches no virtio keyboard: the machine's
 PS/2 keyboard is the console's input device. `drivers/virtio/input.ritz`
@@ -87,14 +130,21 @@ same terminal, so the program's own editor sees the keys.
   and typing, Backspace and Delete edit at it, including mid-line.
 - `projects/ritz/ritz0/tests/test_harland_pty.py`: a pty's foreground, and
   ISIG turning `0x03` into an interrupt (and echoing `^C`).
+- `projects/ritz/ritz0/tests/test_harland_tty.py`: the line discipline's
+  attachment — input typed while detached is dropped, attaching starts with
+  a clean queue, detaching drops unread bytes — and the source-level check
+  that COM1, PS/2 and xHCI all feed `tty_console_input`.
 - `projects/prism/test/test_term.ritz`: the terminal reads only the Shift
   scroll sequences, leaving plain Home/End to the program.
+- `projects/prism/test/test_session.ritz`: Up/Down recall and Ctrl-C
+  abandoning a line.
 - `projects/indium/tools/test_prism_boot.sh`: boots the real Prism image
-  and, in `prism_session.py`, types keys and requires them before Enter,
-  types `echo xyz`, presses Left twice, inserts an `a` and requires `xayz`,
-  runs `clear`, runs `sleep 100` then sends Ctrl-C and requires the prompt
-  back, then presses Up and requires the line recalled. It then runs
-  `ping 1.1.1.1` and, once a probe line shows, sends one Ctrl-C and
-  requires the prompt within five seconds: ping spends its time parked in
-  ShmWait on the network service, and a marked process stops that wait as
-  it stops a sleep.
+  and, in `prism_session.py`, types into the splash and requires a clean
+  login (nothing reached the password field), then types keys and requires
+  them before Enter, types `echo xyz`, presses Left twice, inserts an `a`
+  and requires `xayz`, runs `clear`, runs `sleep 100` then sends Ctrl-C and
+  requires the prompt back, then presses Up and requires the line recalled.
+  It then runs `ping 1.1.1.1` and, once a probe line shows, sends one
+  Ctrl-C and requires the prompt within five seconds: ping spends its time
+  parked in ShmWait on the network service, and a marked process stops that
+  wait as it stops a sleep.
