@@ -1,0 +1,181 @@
+# test/test_protocol.ritz - resolvd's request and response messages
+#
+# Every message round-trips through its encoder and decoder, and a message a
+# hostile client could send (short, oversized, a wrong version or tag, bytes
+# after the last field) is a ProtocolError, never a crash.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.protocol {
+    MAX_NAME_TEXT, PROTOCOL_VERSION, Request, Response,
+    decode_request, decode_response, encode_request, encode_response,
+}
+import lib.resolver { ResolveError }
+import lib.types { RecordType }
+
+# A Resolve request for `name` and `qtype`, encoded; empty when it does not
+# encode.
+fn resolve_bytes(name: StrView, qtype: RecordType) -> Vec<u8>
+    let request = Request.Resolve { name: string_from(name), qtype: qtype }
+    match encode_request(@request)
+        Ok(bytes) => bytes
+        Err(_) => vec_new<u8>()
+
+# `response` encoded then decoded again; BadRequest when either step fails.
+fn response_round_trip(response: Response) -> Response
+    let bytes: Vec<u8> = match encode_response(@response)
+        Ok(b) => b
+        Err(_) => return Response.BadRequest
+    match decode_response(span_from_vec<u8>(@bytes))
+        Ok(back) => back
+        Err(_) => Response.BadRequest
+
+[[test]]
+fn test_resolve_request_round_trips() -> i32
+    let bytes: Vec<u8> = resolve_bytes("www.example.test", RecordType.Aaaa)
+    assert bytes.len > 0, "encodes"
+    assert bytes[0] == PROTOCOL_VERSION, "version byte first"
+    match decode_request(span_from_vec<u8>(@bytes))
+        Ok(request) =>
+            match request
+                Resolve(name, qtype) =>
+                    assert name.eq("www.example.test"), "name"
+                    assert qtype.value() == 28, "qtype"
+        Err(_) =>
+            assert false, "decodes"
+    0
+
+[[test]]
+fn test_resolve_request_refuses_a_name_over_the_cap() -> i32
+    var long: String = string_from("")
+    for i in 0..MAX_NAME_TEXT + 1
+        long.push('a')
+    let request = Request.Resolve { name: long, qtype: RecordType.A }
+    match encode_request(@request)
+        Ok(_) =>
+            assert false, "an over-long name does not encode"
+        Err(e) =>
+            match e
+                TooLong(n) =>
+                    assert n == MAX_NAME_TEXT + 1, "the length is reported"
+                _ =>
+                    assert false, "TooLong"
+    0
+
+[[test]]
+fn test_a_request_channel_refuses_a_response_message() -> i32
+    let denied: Response = Response.Denied
+    let bytes: Vec<u8> = match encode_response(@denied)
+        Ok(b) => b
+        Err(_) => vec_new<u8>()
+    match decode_request(span_from_vec<u8>(@bytes))
+        Ok(_) =>
+            assert false, "Denied is not a request"
+        Err(e) =>
+            match e
+                BadTag(t) =>
+                    assert t == 0x83, "the tag is reported"
+                _ =>
+                    assert false, "BadTag"
+    0
+
+[[test]]
+fn test_answer_and_failure_responses_round_trip() -> i32
+    var packet: Vec<u8> = vec_new<u8>()
+    for i in 0..300
+        packet.push((i % 251) as u8)
+    match response_round_trip(Response.Answer(packet))
+        Answer(back) =>
+            assert back.len == 300, "every byte"
+            assert back[299] == (299 % 251) as u8, "in order"
+        _ =>
+            assert false, "Answer"
+    match response_round_trip(Response.Failed(ResolveError.NxDomain))
+        Failed(e) =>
+            match e
+                NxDomain => pass
+                _ =>
+                    assert false, "NxDomain"
+        _ =>
+            assert false, "Failed"
+    match response_round_trip(Response.Denied)
+        Denied => pass
+        _ =>
+            assert false, "Denied"
+    0
+
+[[test]]
+fn test_cut_and_padded_requests_are_errors() -> i32
+    let good: Vec<u8> = resolve_bytes("a.test", RecordType.A)
+    let whole: Span<u8> = span_from_vec<u8>(@good)
+    for cut in 0..whole.len
+        match decode_request(whole[0..cut])
+            Ok(_) =>
+                assert false, "a cut message does not decode"
+            Err(_) => pass
+    var trailing: Vec<u8> = good.clone()
+    trailing.push(0)
+    match decode_request(span_from_vec<u8>(@trailing))
+        Ok(_) =>
+            assert false, "a trailing byte is refused"
+        Err(e) =>
+            match e
+                Trailing(n) =>
+                    assert n == 1, "one byte"
+                _ =>
+                    assert false, "Trailing"
+    var lying: Vec<u8> = good.clone()
+    lying.set(2, 0xFF)
+    lying.set(3, 0xFF)
+    match decode_request(span_from_vec<u8>(@lying))
+        Ok(_) =>
+            assert false, "a length past the end is refused"
+        Err(e) =>
+            match e
+                TooLong(_) => pass
+                _ =>
+                    assert false, "TooLong"
+    0
+
+[[test]]
+fn test_wrong_version_codes_and_tags_are_errors() -> i32
+    var wrong_version: Vec<u8> = resolve_bytes("a.test", RecordType.A)
+    wrong_version.set(0, PROTOCOL_VERSION + 1)
+    match decode_request(span_from_vec<u8>(@wrong_version))
+        Ok(_) =>
+            assert false, "another version is refused"
+        Err(e) =>
+            match e
+                BadVersion(v) =>
+                    assert v == PROTOCOL_VERSION + 1, "the version is reported"
+                _ =>
+                    assert false, "BadVersion"
+    var bad_code: Vec<u8> = vec_new<u8>()
+    bad_code.push(PROTOCOL_VERSION)
+    bad_code.push(0x82)
+    bad_code.push(0xEE)
+    match decode_response(span_from_vec<u8>(@bad_code))
+        Ok(_) =>
+            assert false, "an unknown error code is refused"
+        Err(e) =>
+            match e
+                BadResolveError(c) =>
+                    assert c == 0xEE, "the code is reported"
+                _ =>
+                    assert false, "BadResolveError"
+    var bad_tag: Vec<u8> = vec_new<u8>()
+    bad_tag.push(PROTOCOL_VERSION)
+    bad_tag.push(0x7F)
+    match decode_response(span_from_vec<u8>(@bad_tag))
+        Ok(_) =>
+            assert false, "an unknown tag is refused"
+        Err(e) =>
+            match e
+                BadTag(t) =>
+                    assert t == 0x7F, "the tag is reported"
+                _ =>
+                    assert false, "BadTag"
+    0

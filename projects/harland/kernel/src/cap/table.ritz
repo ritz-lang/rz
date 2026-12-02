@@ -14,8 +14,9 @@
 # move meanwhile: a move to the BSP has to be run there, and a move off it
 # is the BSP's own, and it is busy waiting.
 
+import ritzlib.option { Option }
 import klog { klog, klog_dec }
-import mm.shm { shm_unmap, shm_forget_pid, shm_retire }
+import mm.shm { shm_unmap, shm_forget_pid, shm_retire, shm_closes_on_drop }
 import driver_abi.wait { EVENT_PEER_CLOSE, EVENT_DRIVER_GONE }
 import proc.waitset { shm_latch_create, shm_latch_drop, shm_latch_held, waitset_forget_pid }
 import proc.table { PROC_BSP_CPU, proc_on_cpu }
@@ -28,7 +29,7 @@ extern fn cpu_index() -> i32
 # its last handle (#4733). Declared, not imported: driver.ritz imports this
 # module.
 extern fn driver_quiesce_object(pid: u32, object_id: u64)
-import cap.types { CapHandle, CapEntry, CapInfo, CAP_TYPE_NONE, CAP_TYPE_IRQ, CAP_TYPE_SHM, CAP_TYPE_POWER, CAP_TYPE_DISPLAY, CAP_TYPE_CHANNEL, CAP_TYPE_NAMESPACE, CAP_RIGHT_ALL, cap_entry_init, cap_handle_init, cap_handle_invalid, cap_type_is_device, cap_type_is_kernel_granted }
+import cap.types { CapHandle, CapEntry, CapInfo, CAP_TYPE_NONE, CAP_TYPE_IRQ, CAP_TYPE_SHM, CAP_TYPE_POWER, CAP_TYPE_DISPLAY, CAP_TYPE_CHANNEL, CAP_TYPE_NAMESPACE, CAP_TYPE_RESOLVER, CAP_RIGHT_ALL, cap_entry_init, cap_handle_init, cap_handle_invalid, cap_type_is_device, cap_type_is_kernel_granted }
 
 # ============================================================================
 # Constants
@@ -416,6 +417,20 @@ pub fn cap_process_has(pid: u32, cap_type: u8, right: u32) -> bool
         i = i + 1
     return false
 
+# The object id of the first capability of `cap_type` process `pid` holds
+# with every one of `right`, or None.
+pub fn cap_process_object(pid: u32, cap_type: u8, right: u32) -> Option<u64>
+    let table: *CapTable = cap_table_get(pid)
+    if table == 0 as *CapTable
+        return None
+    var i: i32 = 0
+    while i < 64
+        let entry: *CapEntry = @(*table).entries[i]
+        if (*entry).cap_type == cap_type and ((*entry).rights & right) == right
+            return Some((*entry).object_id)
+        i = i + 1
+    None
+
 # True if process `pid` holds a capability of `cap_type` with at least one
 # of `rights`. Used where several rights are interchangeable at the
 # boundary: closing a channel needs SEND or RECV, and closing/seeking a
@@ -440,9 +455,10 @@ pub fn cap_table_free_pid(pid: u32) -> i32
     return cap_table_free(table)
 
 # Give init (pid 1) the capabilities the kernel reserves for the first
-# process: power off the machine, map the display, and use the ambient IPC
-# and filesystem facilities every process starts with. A spawned child
-# inherits the latter three (see cap_inherit_ambient); POWER is init's alone.
+# process: power off the machine, map the display, and use the ambient IPC,
+# filesystem and resolver facilities every process starts with. A spawned
+# child inherits the latter four (see cap_inherit_ambient); POWER is init's
+# alone.
 #
 # AGAST #1888 seeded POWER and DISPLAY; #4472 added CHANNEL and NAMESPACE
 # when the IPC and filesystem syscalls were gated.
@@ -458,6 +474,8 @@ pub fn cap_init_bootstrap() -> i32
         return -4
     if cap_table_insert(table, CAP_TYPE_NAMESPACE, CAP_RIGHT_ALL, 0).index == 0xFFFFFFFF
         return -5
+    if cap_table_insert(table, CAP_TYPE_RESOLVER, CAP_RIGHT_ALL, 0).index == 0xFFFFFFFF
+        return -6
     return 0
 
 # Copy every capability of `cap_type` from `from` to `to`, with the source
@@ -474,12 +492,14 @@ fn cap_inherit_type(from: *CapTable, to: *CapTable, cap_type: u8) -> i32
 
 # Give a new child the capabilities its parent passes on implicitly: DISPLAY
 # (a compositor's client runs with its parent's framebuffer access), CHANNEL
-# (IPC) and NAMESPACE (the filesystem). Rights are copied, never widened.
+# (IPC), NAMESPACE (the filesystem) and RESOLVER (name lookups through
+# resolvd, with the parent's profile). Rights are copied, never widened.
 # POWER is never inherited - only init has it, so no child can power the
 # machine off (AGAST #1888).
 #
 # The insertion order is part of the boot-gate contract: a child's inherited
-# handles are DISPLAY=index 0, CHANNEL=index 1, NAMESPACE=index 2 (each with
+# handles are DISPLAY=index 0, CHANNEL=index 1, NAMESPACE=index 2,
+# RESOLVER=index 3 (each with
 # generation i+1), which is how projects/indium/user/cap_*_child.ritz
 # revokes the capability it is testing. Explicitly granted capabilities are
 # the other route: SYS_CAP_GRANT copies an entry from a holder with
@@ -495,7 +515,10 @@ pub fn cap_inherit_ambient(parent_pid: u32, child_pid: u32) -> i32
     let channel: i32 = cap_inherit_type(from, to, CAP_TYPE_CHANNEL)
     if channel != 0
         return channel
-    return cap_inherit_type(from, to, CAP_TYPE_NAMESPACE)
+    let namespace: i32 = cap_inherit_type(from, to, CAP_TYPE_NAMESPACE)
+    if namespace != 0
+        return namespace
+    return cap_inherit_type(from, to, CAP_TYPE_RESOLVER)
 
 # ============================================================================
 # Device capabilities (AGAST #4716, docs/RING1_DRIVER.md "Grants")
@@ -632,6 +655,8 @@ fn cap_last_handle_dropped(table: *CapTable, cap_type: u8, object_id: u64)
         driver_quiesce_object((*table).pid, object_id)
         irq_owner_release(object_id, (*table).pid)
     else if cap_type == CAP_TYPE_SHM
+        if shm_closes_on_drop(object_id)
+            shm_retire(object_id, (*table).pid as u64, EVENT_PEER_CLOSE)
         shm_unmap((*table).pid, object_id)
         shm_latch_drop(object_id, (*table).pid as u64)
 
