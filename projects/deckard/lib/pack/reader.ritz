@@ -15,6 +15,7 @@ import ritzlib.cmp { Ordering }
 import ritzlib.endian { endian_read_u32_be }
 import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.hashmap { HashMap, hashmap_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.sort { sort }
@@ -509,35 +510,46 @@ struct CachedBase
     start: i64
     len: i64
 
-# Resolved bases, with one buffer so the whole cache is one allocation. Past
-# DELTA_CACHE_BYTES a body is not stored and is simply resolved again.
+# Resolved bases, with one buffer so the whole cache is one allocation, found
+# by offset in constant time. The offsets come from an untrusted pack, so the
+# map is keyed SipHash. A body that would pass DELTA_CACHE_BYTES empties the
+# cache first: the bytes stay bounded and the bases a read is resolving now
+# are cached again, rather than the first ones ever read.
 struct BaseCache
     bytes: Vec<u8>
     bases: Vec<CachedBase>
+    by_offset: HashMap<i64, i64>    # pack offset to its position in `bases`
 
 impl BaseCache
     fn new() -> BaseCache
-        BaseCache { bytes: vec_new<u8>(), bases: vec_new<CachedBase>() }
+        BaseCache {
+            bytes: vec_new<u8>(),
+            bases: vec_new<CachedBase>(),
+            by_offset: hashmap_new<i64, i64>()
+        }
 
-    # The cached entry at `offset`, if it fits.
+    # The cached entry at `offset`, if it is cached.
     fn lookup(self: @BaseCache, offset: i64) -> Option<CachedBase>
-        for i in 0..self.bases.len
-            let base: CachedBase = self.bases.get(i)
-            if base.offset == offset
-                return Some(base)
-        None
+        match self.by_offset.get(offset)
+            Some(at) => Some(self.bases.get(at))
+            None => None
 
     # The body `cached` names, a view into this cache.
     fn body(self: @BaseCache, cached: CachedBase) -> [u8]
         span_from_vec<u8>(@self.bytes).slice(cached.start, cached.start + cached.len)
 
-    # Remember the body resolved at `offset`, unless the cache would pass its
-    # byte cap.
+    # Remember the body resolved at `offset`. One larger than the whole cap is
+    # not stored.
     fn store(self: @&BaseCache, offset: i64, kind: ObjectKind, body: [u8])
-        if self.bytes.len + body.len > DELTA_CACHE_BYTES
+        if body.len > DELTA_CACHE_BYTES
             return
+        if self.bytes.len + body.len > DELTA_CACHE_BYTES
+            self.bytes.clear()
+            self.bases.clear()
+            self.by_offset.clear()
         let start: i64 = self.bytes.len
         self.bytes.push_span(body)
+        self.by_offset.insert(offset, self.bases.len)
         self.bases.push(CachedBase { offset: offset, kind: kind, start: start, len: body.len })
 
 # A mapping failure as the pack reader's error.
