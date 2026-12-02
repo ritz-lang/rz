@@ -45,11 +45,14 @@ projects/prism/build/debug/hello_gfx.elf
 ```
 
 `prism_session` is what `make -C projects/indium prism` boots into: it maps
-the GOP framebuffer (`src/backend/`), paints a splash, a login and a
-terminal that runs each line as `/bin/rzsh -c` (`src/session/`, `src/boot.ritz`).
-A line runs on its own pseudo-terminal, so its output is drawn as a
-terminal draws it and keys typed while it runs go to it: an interactive
-full-screen program (buddhafinger) works, not only a command that exits.
+the GOP framebuffer (`src/backend/`), paints a splash and a login, then runs
+one interactive `/bin/rzsh` on a pseudo-terminal (`src/session/`,
+`src/boot.ritz`). The console's stdin is raw, so every key goes to the pty
+master as it arrives and the shell's line editor echoes it through the pty;
+the master's output is drawn as a terminal draws it. A program the shell
+runs gets the same terminal: an interactive full-screen program
+(buddhafinger) works, and Ctrl-C reaches the command. A shell that exits is
+replaced by a new one.
 `projects/indium/tools/test_prism_boot.sh` drives it in QEMU. These images
 need a booted Harland; they do not run on the host.
 

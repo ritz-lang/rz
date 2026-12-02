@@ -392,6 +392,41 @@ def test_boot_driver_tells_a_client_frame_from_the_session_terminal():
 
 
 @pytest.mark.unit
+def test_boot_driver_asserts_echo_before_enter_and_clear():
+    """AGAST #5303: the shell on the pty echoes a key before Enter, and
+    `clear` leaves the screen blank but for a fresh prompt."""
+    ps = _prism_session()
+    assert f"{ps.ECHO_PREFIX} {ps.ECHO_REST}" == "e c h o spc h i ret"
+    assert ps.echo_started(["rzsh> echo"])
+    assert not ps.echo_started(["rzsh> "])
+    assert ps.echo_done(["hi", "rzsh>"])
+    assert ps.cleared(["rzsh>", "", ""])
+    assert not ps.cleared(["rzsh>", "hi"])
+
+
+@pytest.mark.unit
+def test_prism_session_runs_one_interactive_shell_on_a_pty():
+    """AGAST #5303: boot.ritz starts `/bin/rzsh` with no `-c`, on a pty
+    sized to the grid, with the console raw and the master read without
+    blocking. It must not spawn a shell per line."""
+    src = (PROJECTS / "prism" / "src" / "boot.ritz").read_text()
+    assert 'const RZSH: StrView = "/bin/rzsh"' in src, src
+    assert '"-c"' not in src, "one interactive shell, not rzsh -c per line"
+    assert "pty_open()" in src and "close_slave()" in src, src
+    assert "term_enter_raw" in src, "the console's stdin is raw"
+    assert "wait_readable" in src, "the pty master is polled, not blocked on"
+    assert "fb_epoch" in src, "a client that maps the frame owns it"
+    assert "SHELL_EXIT_NOTICE" in src, "a shell that exits is replaced"
+
+
+@pytest.mark.unit
+def test_boot_script_requires_echo_before_enter_and_clear():
+    text = BOOT_SCRIPT.read_text()
+    assert "ECHO before Enter" in text, text
+    assert "CLEAR" in text, text
+
+
+@pytest.mark.unit
 def test_prism_image_stages_the_numbered_fixture():
     """The boot driver runs /test/numbered to fill the scrollback."""
     pkgs = (INDIUM / "initramfs.pkgs").read_text()
@@ -403,11 +438,9 @@ def test_prism_image_stages_the_numbered_fixture():
 
 @pytest.mark.unit
 def test_boot_driver_drives_tab_completion_in_an_interactive_rzsh():
-    """The session runs each entered line as `rzsh -c`, so `/bin/rzsh` on
-    that line's pseudo-terminal gives a real editor there; while it runs
-    boot.ritz forwards the keys, so TAB reaches rzsh (AGAST #5470)."""
+    """The shell on the pty is interactive from login; boot.ritz forwards
+    the keys, so TAB reaches rzsh (AGAST #5470)."""
     ps = _prism_session()
-    assert ps.RZSH_INTERACTIVE == "slash b i n slash r z s h ret"
     assert ps.TAB_COMMAND.endswith(" tab"), "the command completion ends in TAB"
     assert ps.TAB_PATH.endswith(" tab"), "the path completion ends in TAB"
     assert ps.TAB_COMMAND.startswith("e c "), "ec<TAB>"
