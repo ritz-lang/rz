@@ -14,6 +14,7 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.net { Socket }
 import ritzlib.option { Option }
 import ritzlib.os.env { env_get }
+import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
@@ -81,27 +82,41 @@ fn run(spec: @ArgSpec, parsed: @ParsedArgs) -> i32
         Err(error) => return report(error)
     authenticate(socket, @target, @known, file_keys)
 
-# Run the client with the agent at SSH_AUTH_SOCK when one answers, else with
-# the key files alone.
+# The agent at SSH_AUTH_SOCK and the keys it holds.
+struct LocalAgent
+    agent: StreamAgent<UnixAgentSocket>
+    keys: Vec<AuthIdentity>
+
+# The local agent when one answers; None without SSH_AUTH_SOCK, when it
+# cannot be reached, or when it answers badly (said on stderr).
+fn local_agent() -> Option<LocalAgent>
+    let path: StrView = match env_get("SSH_AUTH_SOCK")
+        Some(value) => value
+        None => return None
+    let stream: UnixAgentSocket = match unix_agent_connect(path)
+        Ok(value) => value
+        Err(_) => return None
+    var agent: StreamAgent<UnixAgentSocket> = StreamAgent.new(stream)
+    match agent_identities(@&agent)
+        Ok(keys) => Some(LocalAgent { agent: agent, keys: keys })
+        Err(error) =>
+            eprint("ssh: {error.describe().as_view()}\n")
+            None
+
+# Run the client with the local agent's keys ahead of the key files, or
+# with the key files alone when there is no agent.
 fn authenticate(socket: Socket, target: @Target, known: @KnownHosts,
                 file_keys: Vec<AuthIdentity>) -> i32
-    match env_get("SSH_AUTH_SOCK")
-        Some(path) =>
-            match unix_agent_connect(path)
-                Ok(agent_socket) =>
-                    var agent: StreamAgent<UnixAgentSocket> = StreamAgent.new(agent_socket)
-                    match agent_identities(@&agent)
-                        Ok(agent_keys) =>
-                            let keys: Vec<AuthIdentity> = merge_identities(agent_keys, file_keys,
-                                                                           target.identities_only)
-                            return run_client(socket, target, known, keys, agent)
-                        Err(error) =>
-                            eprint("ssh: {error.describe().as_view()}\n")
-                Err(_) => pass
-        None => pass
-    let keys: Vec<AuthIdentity> = merge_identities(vec_new<AuthIdentity>(), file_keys,
-                                                   target.identities_only)
-    run_client(socket, target, known, keys, NoAgent {})
+    match local_agent()
+        Some(local) =>
+            let agent_keys: Vec<AuthIdentity> = local.keys
+            let keys: Vec<AuthIdentity> = merge_identities(agent_keys, file_keys,
+                                                           target.identities_only)
+            run_client(socket, target, known, keys, local.agent)
+        None =>
+            let keys: Vec<AuthIdentity> = merge_identities(vec_new<AuthIdentity>(), file_keys,
+                                                           target.identities_only)
+            run_client(socket, target, known, keys, NoAgent {})
 
 # Print a connection failure; the exit code it means.
 fn report(error: ConnectError) -> i32
@@ -118,39 +133,19 @@ fn run_client<A: Agent>(socket: Socket, target: @Target, known: @KnownHosts,
         port: target.port,
         entries: @known.parsed.entries
     }
-    var client: Client<SystemRng, A> = match client_new(SystemRng {}, policy, now_millis(),
-                                                         target.user, identities, agent)
+    let started: Result<Client<SystemRng, A>, ClientError> = client_new(
+        SystemRng {}, policy, now_millis(), target.user, identities, agent)
+    var client: Client<SystemRng, A> = match started
         Ok(value) => value
         Err(error) => return client_failed(error, target)
     var methods: String = string_new()
     while not client.is_done()
-        let out: Vec<u8> = client.take_output()
-        if out.len() > 0
-            match connection.send_all(span_from_vec<u8>(@out))
-                Ok(_) => pass
-                Err(_) =>
-                    eprint("ssh: the connection was lost\n")
-                    return EXIT_CONNECTION_FAILED
-        if client.is_done()
-            break
-        var buf: Vec<u8> = vec_new<u8>()
-        match connection.recv_into(@&buf, RECV_BYTES)
-            Ok(read) =>
-                if read == 0
-                    eprint("Connection closed by {target.host} port {target.port}\n")
-                    return EXIT_CONNECTION_FAILED
-            Err(_) =>
-                eprint("ssh: the connection was lost\n")
-                return EXIT_CONNECTION_FAILED
-        client.feed(span_from_vec<u8>(@buf))
-        match client.advance(now_millis())
-            Ok(_) => pass
-            Err(error) => return client_failed(error, target)
-        match drain_events(@&client, target, @&methods)
+        match step(@&connection, @&client, target, @&methods)
             Ok(_) => pass
             Err(code) => return code
     if client.authenticated()
-        eprint("Authenticated to {target.host} as {target.user}; session channels are not implemented yet\n")
+        eprint("Authenticated to {target.host} as {target.user}; ")
+        eprint("session channels are not implemented yet\n")
         return EXIT_OK
     if methods.len() > 0
         eprint("{target.user}@{target.host}: Permission denied ({methods.as_view()}).\n")
@@ -158,34 +153,78 @@ fn run_client<A: Agent>(socket: Socket, target: @Target, known: @KnownHosts,
         eprint("ssh: authentication did not complete\n")
     EXIT_CONNECTION_FAILED
 
+# One round: send what the client queued, read what the server sent, run
+# the client over it and act on its events. Err is the exit code to stop
+# with.
+fn step<A: Agent>(connection: @&Socket, client: @&Client<SystemRng, A>,
+                  target: @Target, methods: @&String) -> Result<(), i32>
+    send_pending(connection, client)?
+    if client.is_done()
+        return Ok(())
+    let received: Vec<u8> = receive(connection, target)?
+    client.feed(span_from_vec<u8>(@received))
+    match client.advance(now_millis())
+        Ok(_) => pass
+        Err(error) => return Err(client_failed(error, target))
+    drain_events(client, target, methods)
+
+fn send_pending<A: Agent>(connection: @&Socket, client: @&Client<SystemRng, A>) -> Result<(), i32>
+    let out: Vec<u8> = client.take_output()
+    if out.len() == 0
+        return Ok(())
+    match connection.send_all(span_from_vec<u8>(@out))
+        Ok(_) => Ok(())
+        Err(_) =>
+            eprint("ssh: the connection was lost\n")
+            Err(EXIT_CONNECTION_FAILED)
+
+fn receive(connection: @&Socket, target: @Target) -> Result<Vec<u8>, i32>
+    var buf: Vec<u8> = vec_new<u8>()
+    match connection.recv_into(@&buf, RECV_BYTES)
+        Ok(read) =>
+            if read == 0
+                eprint("Connection closed by {target.host} port {target.port}\n")
+                return Err(EXIT_CONNECTION_FAILED)
+            Ok(buf)
+        Err(_) =>
+            eprint("ssh: the connection was lost\n")
+            Err(EXIT_CONNECTION_FAILED)
+
 # Act on the client's events: settle an unknown host key, print banners,
 # keep the methods a failure offered. Err is the exit code to stop with.
 fn drain_events<A: Agent>(client: @&Client<SystemRng, A>, target: @Target,
                           methods: @&String) -> Result<(), i32>
     loop
-        match client.next_event()
-            Some(event) =>
-                match event
-                    ClientEvent.HostKeyUnknown(fingerprint, key) =>
-                        match settle_unknown_key(target, fingerprint.as_view(), span_from_vec<u8>(@key))
-                            Ok(_) =>
-                                match client.trust_host_key()
-                                    Ok(_) => pass
-                                    Err(error) => return Err(client_failed(error, target))
-                            Err(error) =>
-                                client.reject_host_key()
-                                return Err(report(error))
-                    ClientEvent.Banner(text) =>
-                        # A block arm: on one line this miscompiles (AGAST #5479).
-                        eprint("{text.as_view()}\n")
-                        pass
-                    ClientEvent.ServerSigAlgs(_) => pass
-                    ClientEvent.Authenticated => pass
-                    ClientEvent.Failed(offered, _) => *methods = offered
-                    ClientEvent.Disconnected(_, description) =>
-                        eprint("Received disconnect from {target.host} port {target.port}: {description.as_view()}\n")
-                        return Err(EXIT_CONNECTION_FAILED)
+        let event: ClientEvent = match client.next_event()
+            Some(value) => value
             None => return Ok(())
+        match event
+            ClientEvent.HostKeyUnknown(fingerprint, key) =>
+                settle(client, target, fingerprint.as_view(), span_from_vec<u8>(@key))?
+            ClientEvent.Banner(text) =>
+                # A block arm: on one line this miscompiles (AGAST #5479).
+                eprint("{text.as_view()}\n")
+                pass
+            ClientEvent.ServerSigAlgs(_) => pass
+            ClientEvent.Authenticated => pass
+            ClientEvent.Failed(offered, _) => *methods = offered
+            ClientEvent.Disconnected(_, description) =>
+                eprint("Received disconnect from {target.host} port {target.port}: ")
+                eprint("{description.as_view()}\n")
+                return Err(EXIT_CONNECTION_FAILED)
+
+# Trust or refuse a host key known_hosts does not hold, by the target's
+# policy; the client waits for this before it authenticates.
+fn settle<A: Agent>(client: @&Client<SystemRng, A>, target: @Target,
+                    fingerprint: StrView, key: [u8]) -> Result<(), i32>
+    match settle_unknown_key(target, fingerprint, key)
+        Ok(_) =>
+            match client.trust_host_key()
+                Ok(_) => Ok(())
+                Err(error) => Err(client_failed(error, target))
+        Err(error) =>
+            client.reject_host_key()
+            Err(report(error))
 
 fn client_failed(error: ClientError, target: @Target) -> i32
     match error
