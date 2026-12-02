@@ -1,0 +1,601 @@
+# Harland USB mass storage: the boot stick's crash file (docs/USB.md "Mass
+# storage", docs/CRASH_EXPORT.md "The boot stick")
+#
+# A configured device whose configuration has a Bulk-Only SCSI interface
+# (usb_abi.msc) is handed here by drivers/usb/usb.ritz, and every later
+# event for it comes here too. Bring-up, each step on its completion event:
+# Configure Endpoint for the bulk IN and OUT pair, TEST UNIT READY (a
+# failure, such as the UNIT ATTENTION a new medium reports, is answered
+# with REQUEST SENSE and asked again, a few times), READ CAPACITY (10),
+# then one READ (10) per sector fat_abi's locator asks for until it finds
+# \harland\crash.log on the stick's FAT32 volume. A stick with the file is
+# Ready: its sectors are known, and nothing else is read or written until
+# a panic.
+#
+# The panic path (drivers/usb/crash_usb.ritz) then writes the crash ring
+# over the file's sectors with msc_crash_write. It cannot wait for an
+# interrupt, so it polls: each WRITE (10) is queued as BOT's three stages
+# and the controller's event ring is read until the command's CSW lands,
+# under a TSC deadline. The file is never grown, moved or reallocated: the
+# FAT and the directory are not written, so a panic cannot leave the
+# stick's filesystem inconsistent.
+#
+# Each command is a CBW on the bulk OUT ring (with its data, for a write),
+# a read's data on the bulk IN ring, and then, once the data stage is done,
+# the CSW on the bulk IN ring; the CSW's TRB is the one whose event ends
+# the command.
+#
+# Ownership: BSP-owned with no lock, as the rest of drivers/usb (usb.ritz's
+# header). msc_crash_write is the exception: the panic path calls it with
+# interrupts off on the BSP, the one CPU that could otherwise be in the
+# driver (crash_usb.ritz checks it).
+
+import ritzlib.option
+import ritzlib.result
+import ritzlib.strview { StrView }
+import ritzlib.span { span_from_ptr }
+import klog { klog, klog_dec, klog_udec, klog_hex_width }
+import io { cpu_pause }
+import mm.vmm { phys_to_virt }
+import arch.x86_64.tsc { deadline_after_us, deadline_passed }
+import drivers.usb.xhci {
+    xhci_ctx64, xhci_doorbell, xhci_command, xhci_alloc_page, xhci_free_page, xhci_running,
+    xhci_next_event, xhci_events_done
+}
+import usb_abi.regs { UsbSpeed }
+import usb_abi.trb { Completion, completion_ok, Event, TransferEvent, trb_configure_endpoint, trb_normal }
+import usb_abi.ring { TrbPage, TrbRing, RingError, RING_TRBS }
+import usb_abi.context {
+    SlotPlace, InputContext, EpType, ADD_SLOT, input_control, slot_ctx, ep_ctx, add_flag, dci_of
+}
+import usb_abi.msc {
+    MscIface, ScsiCmd, Csw, CswStatus, Capacity, find_msc_iface, cbw_encode, csw_parse,
+    parse_capacity, scsi_test_unit_ready, scsi_request_sense, scsi_read_capacity, scsi_read10,
+    scsi_write10, CBW_LEN, CSW_LEN
+}
+import fat_abi.locate { FatLocate, FatFile, FatError, Extent, FAT_SECTOR_BYTES }
+
+# Sticks driven at once.
+const STICKS_MAX: u32 = 2
+# Where the crash file is on the stick's FAT32 volume, beside the kernel
+# (\harland\kernel.elf), where the loader's ESP reader finds it too.
+const CRASH_FILE_PATH: StrView = "harland/crash.log"
+# The largest crash file written: the ring's newest bytes, at most this
+# many, fill it.
+pub const CRASH_FILE_MAX: i64 = 65536
+# TEST UNIT READY tries before the stick is given up.
+const READY_TRIES: u32 = 5
+# The command page: the CBW at its start, the CSW the device returns here.
+const CSW_OFFSET: u64 = 64
+# The data page: one page of sectors per WRITE (10).
+const SECTORS_PER_PAGE: i64 = 8
+# How long the panic path waits for each WRITE (10)'s CSW.
+const CRASH_WRITE_US: u64 = 2000000
+const LBA10_MAX: u64 = 0xFFFFFFFF
+
+enum StickState
+    Free
+    Configuring             # Configure Endpoint queued
+    Testing                 # TEST UNIT READY
+    Sensing                 # REQUEST SENSE after a failed TEST UNIT READY
+    Sizing                  # READ CAPACITY (10)
+    Locating                # a READ (10) the locator asked for
+    Ready                   # the crash file found: the panic sink's
+    Idle                    # no crash file on it: not touched again
+    Failed                  # stopped; waits for a disconnect
+    Detached                # gone; pages wait for msc_free
+
+# Why the panic path's write did not reach the stick.
+pub enum MscError
+    NoStick                 # no stick holds a crash file
+    RingFull
+    Timeout                 # no CSW before the deadline
+    Transfer                # a bulk transfer completed with an error
+    BadCsw                  # the bulk IN bytes were not this command's CSW
+    Refused                 # the CSW said Failed or Phase Error
+
+# What usb.ritz hands over with a configured device.
+pub struct MscAttach
+    hc: u8
+    slot: u8
+    dev: u8                 # usb.ritz's device entry, the owner of its commands
+    speed: UsbSpeed
+    place: SlotPlace
+    in_ctx: u64             # the device's input context page (phys)
+
+struct Stick
+    state: StickState
+    hc: u8
+    slot: u8
+    dev: u8
+    speed: UsbSpeed
+    place: SlotPlace
+    in_ctx: u64
+    iface: MscIface
+    dci_in: u8
+    dci_out: u8
+    in_page: u64            # the bulk IN transfer ring (phys)
+    in_ring: TrbRing
+    out_page: u64           # the bulk OUT transfer ring (phys)
+    out_ring: TrbRing
+    cmd_page: u64           # CBW and CSW (phys)
+    data_page: u64          # one page of sectors (phys)
+    eps_on: bool            # the bulk pair is configured
+    tag: u32                # the newest CBW's tag
+    data_trb: u64           # its data stage's TRB, 0 for none
+    csw_trb: u64            # the TRB its CSW lands in, 0 until queued
+    tries: u32              # TEST UNIT READY tries so far
+    last_lba: u32           # READ CAPACITY (10)'s
+    locate: FatLocate
+    file: FatFile
+
+var sticks: [2]Stick
+
+fn log_slot(s: *Stick)
+    klog("[usb] hc")
+    klog_dec(s.hc as i64)
+    klog(" slot ")
+    klog_dec(s.slot as i64)
+
+fn fail(s: *Stick, what: StrView)
+    log_slot(s)
+    klog(": mass storage ")
+    klog(what)
+    klog("; stick stopped\n")
+    s.state = StickState.Failed
+
+fn zero_page(phys: u64)
+    let w: *u64 = phys_to_virt(phys) as *u64
+    for i in 0..512
+        *(w + i) = 0
+
+fn msc_error_name(e: MscError) -> StrView
+    match e
+        NoStick => "has no crash file"
+        RingFull => "bulk ring full"
+        Timeout => "command timed out"
+        Transfer => "bulk transfer failed"
+        BadCsw => "bad CSW"
+        Refused => "command refused"
+
+fn fat_error_name(e: FatError) -> StrView
+    match e
+        NoVolume => "no FAT volume"
+        NotFat32 => "the volume is not FAT32 with 512-byte sectors"
+        BadBpb => "a malformed boot sector"
+        NotFound => "no \\harland\\crash.log"
+        NotAFile => "\\harland\\crash.log is not a file"
+        BadChain => "a broken cluster chain"
+        TooFragmented => "\\harland\\crash.log is too fragmented"
+        Empty => "\\harland\\crash.log is empty"
+
+fn stick_of_slot(hc: u8, slot: u8) -> Option<*Stick>
+    for i in 0..STICKS_MAX
+        let s: *Stick = @sticks[i]
+        if s.state != StickState.Free and s.state != StickState.Detached and s.hc == hc and s.slot == slot
+            return Some(s)
+    None
+
+fn stick_of_dev(hc: u8, dev: u8) -> Option<*Stick>
+    for i in 0..STICKS_MAX
+        let s: *Stick = @sticks[i]
+        if s.state != StickState.Free and s.hc == hc and s.dev == dev
+            return Some(s)
+    None
+
+# Four DMA pages from controller `hc`, all or none.
+fn alloc_pages(hc: u8) -> Option<[4]u64>
+    var got: [4]u64 = [0, 0, 0, 0]
+    for j in 0..4
+        match xhci_alloc_page(hc)
+            Ok(p) =>
+                got[j] = p
+            Err(_) =>
+                for k in 0..4
+                    xhci_free_page(got[k])
+                return None
+    Some(got)
+
+# A free entry with its four pages from controller `hc`; msc_free gives
+# them back.
+fn stick_entry(hc: u8) -> Option<*Stick>
+    for i in 0..STICKS_MAX
+        let s: *Stick = @sticks[i]
+        if s.state == StickState.Free
+            let got: [4]u64 = alloc_pages(hc)?
+            s.in_page = got[0]
+            s.out_page = got[1]
+            s.cmd_page = got[2]
+            s.data_page = got[3]
+            return Some(s)
+    None
+
+# ============================================================================
+# Bulk-Only commands
+# ============================================================================
+
+# Queue `c`'s first stages: the CBW on the OUT ring, then its data on the
+# ring of its direction (a write's is already in the data page). The CSW
+# is queued once the data stage is done (`advance`), never behind it: a
+# device may not answer a CSW read that waits on the same ring as the
+# data it is still producing (QEMU's usb-storage does not).
+fn submit(s: *Stick, c: ScsiCmd) -> Result<(), RingError>
+    if s.out_ring.free() < 2 or s.in_ring.free() < 1
+        return Err(RingError.Full)
+    s.tag = s.tag +% 1
+    let cbw: [31]u8 = cbw_encode(s.tag, c)
+    let at: *u8 = phys_to_virt(s.cmd_page) as *u8
+    for i in 0..CBW_LEN
+        *(at + i) = cbw[i]
+    for i in 0..CSW_LEN
+        *(at + CSW_OFFSET as i64 + i) = 0
+    s.csw_trb = 0
+    s.data_trb = 0
+    s.out_ring.push(trb_normal(s.cmd_page, CBW_LEN as u32))?
+    if c.data != 0 and not c.dir_in
+        s.data_trb = s.out_ring.push(trb_normal(s.data_page, c.data))?
+    xhci_doorbell(s.hc, s.slot, s.dci_out)
+    if c.data == 0
+        return queue_csw(s)
+    if c.dir_in
+        s.data_trb = s.in_ring.push(trb_normal(s.data_page, c.data))?
+        xhci_doorbell(s.hc, s.slot, s.dci_in)
+    Ok(())
+
+fn queue_csw(s: *Stick) -> Result<(), RingError>
+    s.csw_trb = s.in_ring.push(trb_normal(s.cmd_page + CSW_OFFSET, CSW_LEN as u32))?
+    xhci_doorbell(s.hc, s.slot, s.dci_in)
+    Ok(())
+
+# Where the newest command is after a transfer event on the stick's slot.
+enum Bulk
+    Pending                 # more stages to come
+    Done(Csw)
+    Broken(MscError)
+
+# Move the newest command on by the transfer event `x`: retire its TRB,
+# and queue the CSW once the data stage is done.
+fn advance(s: *Stick, x: TransferEvent) -> Bulk
+    var ring: *TrbRing = @s.in_ring
+    if x.dci == s.dci_out
+        ring = @s.out_ring
+    else if x.dci != s.dci_in
+        return Bulk.Pending
+    let _ = ring.retire(x.trb)
+    if not completion_ok(x.code)
+        return Bulk.Broken(MscError.Transfer)
+    if x.trb == s.data_trb and s.data_trb != 0
+        if queue_csw(s).is_err()
+            return Bulk.Broken(MscError.RingFull)
+        return Bulk.Pending
+    if x.dci == s.dci_in and x.trb == s.csw_trb and s.csw_trb != 0
+        return match landed_csw(s)
+            Some(c) => Bulk.Done(c)
+            None => Bulk.Broken(MscError.BadCsw)
+    Bulk.Pending
+
+fn issue(s: *Stick, c: ScsiCmd, next: StickState)
+    match submit(s, c)
+        Ok(_) => s.state = next
+        Err(_) => fail(s, "bulk ring full")
+
+# The CSW the device wrote for the newest command.
+fn landed_csw(s: *Stick) -> Option<Csw>
+    let b: [u8] = span_from_ptr<u8>((phys_to_virt(s.cmd_page) + CSW_OFFSET) as *u8, CSW_LEN)
+    match csw_parse(b, s.tag)
+        Ok(c) => Some(c)
+        Err(_) => None
+
+fn data_bytes(s: *Stick, n: i64) -> [u8]
+    span_from_ptr<u8>(phys_to_virt(s.data_page) as *u8, n)
+
+# ============================================================================
+# Bring-up: the bulk pair, the medium, the crash file
+# ============================================================================
+
+fn configure_endpoints(s: *Stick)
+    zero_page(s.in_ctx)
+    zero_page(s.in_page)
+    zero_page(s.out_page)
+    s.in_ring = TrbRing.new(phys_to_virt(s.in_page) as *TrbPage, s.in_page, RING_TRBS)
+    s.out_ring = TrbRing.new(phys_to_virt(s.out_page) as *TrbPage, s.out_page, RING_TRBS)
+    let last: u8 = if s.dci_in > s.dci_out then s.dci_in else s.dci_out
+    let ic: InputContext = InputContext.over(phys_to_virt(s.in_ctx), xhci_ctx64(s.hc))
+    *ic.control() = input_control(0, ADD_SLOT | add_flag(s.dci_in) | add_flag(s.dci_out))
+    *ic.slot() = slot_ctx(s.speed, s.place, last)
+    *ic.ep(s.dci_in) = ep_ctx(EpType.BulkIn, s.iface.mps_in, 0, s.in_ring.dequeue_ptr())
+    *ic.ep(s.dci_out) = ep_ctx(EpType.BulkOut, s.iface.mps_out, 0, s.out_ring.dequeue_ptr())
+    match xhci_command(s.hc, trb_configure_endpoint(s.in_ctx, s.slot), s.dev)
+        Ok(_) => s.state = StickState.Configuring
+        Err(_) => fail(s, "command ring full")
+
+# The locator's next want: a sector to read, the file, or why there is
+# none. This chain runs on the controller's interrupt (a 4 KiB IST stack)
+# and logs through fbcon, so each step keeps its frame small: the
+# FatLocate and the FatFile stay in the Stick, never in a local.
+fn locate_next(s: *Stick)
+    match s.locate.step()
+        Read(lba) =>
+            if lba > s.last_lba as u64
+                fail(s, "locator read past the medium")
+                return
+            issue(s, scsi_read10(lba as u32, 1, FAT_SECTOR_BYTES as u32), StickState.Locating)
+        Found => found(s)
+        Failed(e) => not_crash_stick(s, fat_error_name(e))
+
+fn not_crash_stick(s: *Stick, why: StrView)
+    log_slot(s)
+    klog(": mass storage, ")
+    klog(why)
+    klog(": not a crash stick\n")
+    s.state = StickState.Idle
+
+# Copy the located file into the Stick; false if the locator has none.
+fn take_file(s: *Stick) -> bool
+    match s.locate.file()
+        Some(f) =>
+            s.file = f
+            true
+        None => false
+
+fn found(s: *Stick)
+    if not take_file(s)
+        fail(s, "locator lost its file")
+        return
+    if s.file.size as i64 > CRASH_FILE_MAX
+        not_crash_stick(s, "\\harland\\crash.log is over the crash file's 64 KiB")
+        return
+    s.state = StickState.Ready
+    log_slot(s)
+    klog(": crash file \\harland\\crash.log ready (")
+    klog_udec(s.file.size as u64)
+    klog(" bytes at LBA ")
+    klog_udec(s.file.extents[0].lba)
+    klog(", ")
+    klog_dec(s.file.count)
+    klog(" extent(s))\n")
+
+fn on_tested(s: *Stick, c: Csw)
+    if c.status == CswStatus.Passed
+        issue(s, scsi_read_capacity(), StickState.Sizing)
+        return
+    s.tries += 1
+    if s.tries >= READY_TRIES
+        fail(s, "medium never ready")
+    else
+        issue(s, scsi_request_sense(), StickState.Sensing)
+
+# READ CAPACITY's CSW: a 512-byte medium starts the locate.
+fn on_sized(s: *Stick, c: Csw)
+    if c.status != CswStatus.Passed
+        fail(s, "READ CAPACITY failed")
+        return
+    let cap: Capacity = match parse_capacity(data_bytes(s, 8))
+        Some(v) => v
+        None =>
+            fail(s, "READ CAPACITY short")
+            return
+    if cap.block_bytes != FAT_SECTOR_BYTES as u32
+        fail(s, "block size is not 512 bytes")
+        return
+    s.last_lba = cap.last_lba
+    log_slot(s)
+    klog(": mass storage, ")
+    klog_udec(cap.last_lba as u64 + 1)
+    klog(" blocks of 512 bytes\n")
+    start_locate(s)
+    locate_next(s)
+
+fn start_locate(s: *Stick)
+    s.locate = FatLocate.new(CRASH_FILE_PATH)
+
+fn on_located(s: *Stick, c: Csw)
+    if c.status != CswStatus.Passed
+        fail(s, "READ (10) failed")
+        return
+    s.locate.feed(data_bytes(s, FAT_SECTOR_BYTES))
+    locate_next(s)
+
+# A CSW landed for the command `s.state` names.
+fn on_csw(s: *Stick, c: Csw)
+    match s.state
+        Testing => on_tested(s, c)
+        Sensing => issue(s, scsi_test_unit_ready(), StickState.Testing)
+        Sizing => on_sized(s, c)
+        Locating => on_located(s, c)
+        _ => pass
+
+# A stick there is no entry or DMA page for: logged and left to usb.ritz.
+# False, msc_attach's answer.
+fn not_driven(a: MscAttach) -> bool
+    klog("[usb] hc")
+    klog_dec(a.hc as i64)
+    klog(" slot ")
+    klog_dec(a.slot as i64)
+    klog(": mass storage not driven (no free entry or DMA page)\n")
+    false
+
+# ============================================================================
+# What usb.ritz calls
+# ============================================================================
+
+# A configured device: take it if its configuration has a Bulk-Only SCSI
+# interface, and start its bring-up. False leaves the device to usb.ritz.
+pub fn msc_attach(a: MscAttach, config: [u8]) -> bool
+    let f: MscIface = match find_msc_iface(config)
+        Some(f) => f
+        None => return false
+    let s: *Stick = match stick_entry(a.hc)
+        Some(s) => s
+        None => return not_driven(a)
+    s.hc = a.hc
+    s.slot = a.slot
+    s.dev = a.dev
+    s.speed = a.speed
+    s.place = a.place
+    s.in_ctx = a.in_ctx
+    s.iface = f
+    s.dci_in = dci_of(f.bulk_in)
+    s.dci_out = dci_of(f.bulk_out)
+    s.eps_on = false
+    s.tag = 0
+    s.tries = 0
+    log_slot(s)
+    klog(": mass storage (Bulk-Only) on interface ")
+    klog_dec(f.number as i64)
+    klog(", endpoints 0x")
+    klog_hex_width(f.bulk_in as u64, 2)
+    klog(" and 0x")
+    klog_hex_width(f.bulk_out as u64, 2)
+    klog("\n")
+    configure_endpoints(s)
+    true
+
+# A command completed for the stick on device entry `dev` of controller
+# `hc`.
+pub fn msc_command(hc: u8, dev: u8, code: Completion)
+    let s: *Stick = match stick_of_dev(hc, dev)
+        Some(s) => s
+        None => return
+    if s.state != StickState.Configuring
+        return
+    if not completion_ok(code)
+        fail(s, "Configure Endpoint failed")
+        return
+    s.eps_on = true
+    issue(s, scsi_test_unit_ready(), StickState.Testing)
+
+# A transfer completed on one of a stick's endpoints.
+pub fn msc_transfer(hc: u8, x: TransferEvent)
+    let s: *Stick = match stick_of_slot(hc, x.slot)
+        Some(s) => s
+        None => return
+    match s.state
+        Testing | Sensing | Sizing | Locating => pass
+        _ => return
+    match advance(s, x)
+        Pending => pass
+        Done(c) => on_csw(s, c)
+        Broken(e) => fail(s, msc_error_name(e))
+
+# The stick on device entry `dev` of controller `hc` went away, or its
+# controller failed: stop driving it. Its bulk endpoints' DCIs if they were
+# configured (the endpoints the detach stops), else zeros. Its pages stay
+# until msc_free.
+pub fn msc_detach(hc: u8, dev: u8) -> [2]u8
+    let s: *Stick = match stick_of_dev(hc, dev)
+        Some(s) => s
+        None => return [0, 0]
+    if s.state == StickState.Detached
+        return [0, 0]
+    s.state = StickState.Detached
+    log_slot(s)
+    klog(": mass storage gone\n")
+    if s.eps_on then [s.dci_in, s.dci_out] else [0, 0]
+
+# The stick's slot is disabled or its controller reset: nothing can reach
+# its pages, so they are freed and its entry is free again.
+pub fn msc_free(hc: u8, dev: u8)
+    let s: *Stick = match stick_of_dev(hc, dev)
+        Some(s) => s
+        None => return
+    xhci_free_page(s.in_page)
+    xhci_free_page(s.out_page)
+    xhci_free_page(s.cmd_page)
+    xhci_free_page(s.data_page)
+    s.in_page = 0
+    s.out_page = 0
+    s.cmd_page = 0
+    s.data_page = 0
+    s.eps_on = false
+    s.state = StickState.Free
+
+# ============================================================================
+# The panic path
+# ============================================================================
+
+fn ready_stick() -> Option<*Stick>
+    for i in 0..STICKS_MAX
+        let s: *Stick = @sticks[i]
+        if s.state == StickState.Ready and xhci_running(s.hc)
+            return Some(s)
+    None
+
+# The size of the crash file a panic would write, if a stick has one.
+pub fn msc_crash_bytes() -> Option<i64>
+    match ready_stick()
+        Some(s) => Some(s.file.size as i64)
+        None => None
+
+# What a polled event does to the newest command: one for another slot,
+# or not a transfer, leaves it pending.
+fn polled(s: *Stick, ev: Event) -> Bulk
+    match ev
+        Transfer(x) =>
+            if x.slot != s.slot
+                return Bulk.Pending
+            advance(s, x)
+        _ => Bulk.Pending
+
+# Read the controller's events until the newest command's CSW lands, with
+# interrupts off and no driver running: every other event is consumed and
+# dropped, since nothing resumes after the panic.
+fn poll_csw(s: *Stick) -> Result<Csw, MscError>
+    let deadline: u64 = deadline_after_us(CRASH_WRITE_US)
+    while true
+        match xhci_next_event(s.hc)
+            Some(ev) =>
+                xhci_events_done(s.hc)
+                match polled(s, ev)
+                    Pending => pass
+                    Done(c) => return Ok(c)
+                    Broken(e) => return Err(e)
+            None =>
+                if deadline_passed(deadline)
+                    return Err(MscError.Timeout)
+                cpu_pause()
+
+# Write `n` sectors from LBA `lba`, their bytes from offset `at` of the
+# file: `ring` where it reaches, zeros past it.
+fn write_run(s: *Stick, lba: u64, n: i64, at: i64, ring: [u8]) -> Result<u32, MscError>
+    let page: *u8 = phys_to_virt(s.data_page) as *u8
+    let bytes: i64 = n * FAT_SECTOR_BYTES
+    for i in 0..bytes
+        let off: i64 = at + i
+        *(page + i) = if off < ring.len then ring[off] else 0
+    match submit(s, scsi_write10(lba as u32, n as u16, FAT_SECTOR_BYTES as u32))
+        Ok(_) => pass
+        Err(_) => return Err(MscError.RingFull)
+    let c: Csw = poll_csw(s)?
+    if c.status != CswStatus.Passed
+        return Err(MscError.Refused)
+    Ok(n as u32)
+
+# Overwrite the crash file on the stick with `ring` (at most its size;
+# the rest of the file is zeroed), polling the controller. The panic
+# path's, on the BSP with interrupts off. The sectors written, or why the
+# write stopped.
+pub fn msc_crash_write(ring: [u8]) -> Result<u32, MscError>
+    let s: *Stick = match ready_stick()
+        Some(s) => s
+        None => return Err(MscError.NoStick)
+    let f: FatFile = s.file
+    var left: i64 = (f.size as i64 + FAT_SECTOR_BYTES - 1) / FAT_SECTOR_BYTES
+    var at: i64 = 0
+    var written: u32 = 0
+    for e in 0..f.count
+        let ext: Extent = f.extents[e]
+        var lba: u64 = ext.lba
+        var run: i64 = ext.sectors as i64
+        while run > 0 and left > 0
+            var n: i64 = if run < SECTORS_PER_PAGE then run else SECTORS_PER_PAGE
+            if n > left
+                n = left
+            if lba + n as u64 - 1 > LBA10_MAX
+                return Err(MscError.Refused)
+            written += write_run(s, lba, n, at, ring)?
+            lba += n as u64
+            run -= n
+            left -= n
+            at += n * FAT_SECTOR_BYTES
+    Ok(written)

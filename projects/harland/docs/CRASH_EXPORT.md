@@ -2,9 +2,9 @@
 
 | | |
 |---|---|
-| Status | Decided (AGAST #5453) |
+| Status | Decided (AGAST #5453); the boot-stick sink built (AGAST #5468) |
 | Audience | Harland kernel, boot tests |
-| Seat | `net/crash_export.ritz` sends; `klog.ritz` owns the ring and the hook |
+| Seat | `net/crash_export.ritz` sends; `drivers/usb/crash_usb.ritz` writes the stick; `klog.ritz` owns the ring and the hooks |
 
 A panic ends the machine, but the crash ring — the log up to the halt
 banner — is the evidence the next boot needs. This document records which
@@ -31,9 +31,10 @@ The cheapest sink that meets the goal is the kernel's own UDP path. The
 kernel already has IPv4, ARP, DHCP and UDP (`net/`), and the panic path can
 call it directly. No new driver, no filesystem write, and no userspace:
 
-- `klog.ritz` gains a registered crash sink, a function like the console
+- `klog.ritz` holds registered crash sinks, functions like the console
   sink and the clock, so klog stays a leaf and a host test still links it
-  alone. `klog_crash_export()` invokes it.
+  alone. `klog_crash_export()` invokes each, in the order they registered:
+  this one, then the boot stick's.
 - `exceptions.ritz` calls it as the last act of the panic, after
   `klog("System halted.\n")` and before `halt_loop()`. The export therefore
   holds the same newest lines the serial log ends with, including the
@@ -67,12 +68,44 @@ buffers comfortable room.
 
 The export runs only while the kernel owns a ready NIC: the network
 self-test window and any panic before `net_seat_handoff`. After the handoff
-`net_stack_release` clears the stack, so a later panic exports nothing and
-falls back to the serial and framebuffer log.
+`net_stack_release` clears the stack, so `crash_export_ring` checks
+`net_is_ready()` and no-ops rather than fault. That window is the boot
+stick's.
 
-The durable answer for that window is the USB-stick sink (a), tracked as
-AGAST #5468. It is the follow-up this decision defers, not a silent gap:
-`crash_export_ring` checks `net_is_ready()` and no-ops rather than fault.
+## The boot stick
+
+The durable sink, option (a): the kernel writes the ring over a file on
+the USB stick it booted from. It covers every panic once the stick is
+found, the seat handoff included, and needs no network.
+
+- **The file is made with the image.** `indium/tools/mkuefi.py` reserves
+  `\harland\crash.log`, 32 KiB of zeros, beside `\harland\kernel.elf`,
+  where the loader's ESP reader finds it too. The kernel never creates,
+  grows or moves it, and never writes the FAT or a directory: a panic
+  overwrites the file's own sectors and nothing else, so it cannot leave
+  the stick's filesystem inconsistent.
+- **It is found at boot, not at the panic.** `drivers/usb/msc.ritz` takes
+  a Bulk-Only SCSI stick from enumeration (docs/USB.md "Mass storage"),
+  configures its bulk pair, waits for TEST UNIT READY, reads its capacity,
+  and feeds `fat_abi`'s locator one sector per READ (10), on events like
+  the rest of the driver. The locator (`fat_abi/src/locate.ritz`, a leaf
+  with host tests) takes a superfloppy volume, an MBR or a GPT partition,
+  walks FAT32 directories to the file and returns the sectors it occupies.
+  The log says `crash file \harland\crash.log ready (N bytes at LBA L, E
+  extent(s))`; a stick without it is left alone.
+- **The panic writes, polling.** `drivers/usb/crash_usb.ritz` is klog's
+  second sink. It snapshots the newest ring bytes, at most the file's size
+  (and at most 64 KiB), and `msc_crash_write` sends WRITE (10)s of up to
+  eight sectors: the CBW and the data on the bulk OUT ring, then, once the
+  data is sent, the CSW read on the bulk IN ring, reading the controller's
+  event ring until each stage lands, under a 2 s TSC deadline per command. The file holds the ring's newest bytes, oldest first, and zeros
+  after them. Like the network sink it logs nothing.
+- **Only on the BSP.** The USB driver is BSP-owned (docs/USB.md
+  "Concurrency"): a panic on an AP could have interrupted nothing, but the
+  BSP may be inside `xhci_irq` at that moment, so the sink writes only when
+  the BSP is the CPU that panicked. A panic inside the driver itself (the
+  BSP mid-event) is written on a best-effort basis: the rings may be
+  mid-update.
 
 ## Boot option
 
@@ -84,6 +117,11 @@ boot also carries `\harland\net-selftest`, so a NIC stack is up when the
 The sink also refuses the frame-ring seat (`net_on_ring`): there the
 kernel's I/O is a ring drained by a process, and a halted kernel will never
 run it.
+
+`\harland\crash-usb` (GRUB word `crash-usb`) raises the same #UD from
+`kernel_tail` right after `net_seat_handoff`, once a stick's crash file is
+found (or 10 s have passed). On a boot whose NIC went to netd, the
+network sink has nothing left to send it with.
 
 ## Tests
 
@@ -100,14 +138,27 @@ ARP peer and the export's receiver. The boot passes when:
 - the last 12 non-empty exported lines each appear in the serial log,
   byte for byte (uptime stamps included).
 
+`tools/test_crash_usb_boot.sh` (`make test-crash-usb`) boots the stick
+image `mkuefi.py` builds, on QEMU's `usb-storage` behind a `qemu-xhci`,
+with `\harland\crash-usb` on it, on q35 with `intel-iommu` so the
+virtio-net goes to netd and the seat handoff runs. After the halt it reads
+`\harland\crash.log` back from the image with mtools. The boot passes
+when the serial log shows the crash file found, the seat handed to netd
+and then the panic, and the file carries the panic banner, the exception
+report and the `[crash-usb]` trigger line, ends with `System halted.`,
+and its last 12 non-empty lines each appear in the serial log, byte for
+byte.
+
 The framing's chunk count, chunk length and header bytes are host tests:
-`test/test_crash_export_frame.ritz`. The klog hook is
-`test/test_klog.ritz`.
+`test/test_crash_export_frame.ritz`. The klog hooks (both sinks run, in
+order; a full table refuses) are `test/test_klog.ritz`. The BOT and SCSI
+encoding is `usb_abi/test/test_msc.ritz`; the FAT32 locator is
+`fat_abi/test/test_locate.ritz`.
 
 ## References
 
 - [`RING2_NET.md`](RING2_NET.md) — netd's placement and the frame-seat handoff
-- [`USB.md`](USB.md) — why mass storage is not yet a driver
+- [`USB.md`](USB.md) — the xHCI driver, and the stick under "Mass storage"
 - [`TCP.md`](TCP.md) — netd's TCP, unavailable to a halted kernel
 - `kernel/src/net/crash_export.ritz`, `crash_export_frame.ritz`, `klog.ritz`,
-  `arch/x86_64/exceptions.ritz`
+  `arch/x86_64/exceptions.ritz`, `drivers/usb/msc.ritz`, `drivers/usb/crash_usb.ritz`

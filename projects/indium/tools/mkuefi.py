@@ -7,9 +7,12 @@ Usage:
 The image is a FAT32 filesystem holding /EFI/BOOT/BOOTX64.EFI,
 /harland/kernel.elf and /startup.nsh, plus /harland/initramfs.tar when given:
 BOOTX64.EFI reads it and hands it to the kernel in BootInfo (AGAST #4253), so
-the disk boots without a virtio-blk initramfs disk. Its size follows its
-payload (volume_size_mib): 64 MiB, or more when the files need it. It is
-zero-filled with a sparse
+the disk boots without a virtio-blk initramfs disk. /harland/crash.log is
+CRASH_LOG_BYTES of zeros: the kernel writes its crash ring over that file's
+sectors when it panics (harland docs/CRASH_EXPORT.md "The boot stick"),
+so a stick dd'd from this image keeps the log of its last panic. Its size
+follows its payload (volume_size_mib): 64 MiB, or more when the files need
+it. It is zero-filled with a sparse
 truncate, not `dd if=/dev/zero`, which hung the build (AGAST #2748).
 
 The image is built under a temporary name and renamed into place only when
@@ -29,6 +32,11 @@ import sys
 import time
 from collections.abc import Mapping
 from pathlib import Path
+
+
+# The crash file the kernel overwrites on a panic: allocated here, never
+# grown by the kernel (drivers/usb/msc.ritz writes at most 64 KiB).
+CRASH_LOG_BYTES = 32768
 
 
 def log(msg: str) -> None:
@@ -161,6 +169,18 @@ def build(
         trace,
         env=mtools_env,
     )
+    crash_log = image.with_name(image.name + ".crash.log")
+    try:
+        crash_log.write_bytes(bytes(CRASH_LOG_BYTES))
+        run_step(
+            "reserve crash.log",
+            ["mcopy", "-i", str(image), str(crash_log), "::/harland/crash.log"],
+            timeout_s,
+            trace,
+            env=mtools_env,
+        )
+    finally:
+        crash_log.unlink(missing_ok=True)
     if initramfs is not None:
         run_step(
             "copy initramfs",

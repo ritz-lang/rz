@@ -1,0 +1,170 @@
+# Harland usb_abi mass-storage tests (docs/USB.md "Mass storage")
+#
+# What the kernel's Bulk-Only Transport driver sends and decodes: the
+# mass-storage interface a configuration offers, the 31-byte Command Block
+# Wrapper around each SCSI command, the 13-byte Command Status Wrapper
+# (good, short, foreign and failed), and READ CAPACITY (10)'s answer.
+
+import usb_abi.desc { SetupPacket }
+import usb_abi.msc {
+    MscIface, ScsiCmd, Csw, CswStatus, CswError, Capacity,
+    find_msc_iface, cbw_encode, csw_parse, parse_capacity,
+    scsi_test_unit_ready, scsi_request_sense, scsi_read_capacity, scsi_read10, scsi_write10,
+    CBW_LEN, CSW_LEN, SENSE_LEN, CAPACITY_LEN
+}
+
+# QEMU's usb-storage: config (9), interface 0 class 8/6/0x50 with two
+# endpoints (9), endpoint 0x81 bulk IN MPS 512 (7), endpoint 0x02 bulk OUT
+# MPS 512 (7). wTotalLength 32.
+var g_stick_cfg: [32]u8 = [9, 2, 32, 0, 1, 1, 0, 0xC0, 50, 9, 4, 0, 0, 2, 8, 6, 0x50, 0, 7, 5, 0x81, 2, 0x00, 0x02, 0, 7, 5, 0x02, 2, 0x00, 0x02, 0]
+
+# A UAS-only stick (protocol 0x62): not Bulk-Only, not driven.
+var g_uas_cfg: [32]u8 = [9, 2, 32, 0, 1, 1, 0, 0xC0, 50, 9, 4, 0, 0, 2, 8, 6, 0x62, 0, 7, 5, 0x81, 2, 0x00, 0x02, 0, 7, 5, 0x02, 2, 0x00, 0x02, 0]
+
+# A BOT interface with only its IN endpoint.
+var g_half_cfg: [25]u8 = [9, 2, 25, 0, 1, 1, 0, 0xC0, 50, 9, 4, 0, 0, 1, 8, 6, 0x50, 0, 7, 5, 0x81, 2, 0x00, 0x02, 0]
+
+fn le32_at(b: [u8], at: i64) -> u32
+    (b[at] as u32) | ((b[at + 1] as u32) << 8) | ((b[at + 2] as u32) << 16) | ((b[at + 3] as u32) << 24)
+
+fn be32_at(b: [u8], at: i64) -> u32
+    ((b[at] as u32) << 24) | ((b[at + 1] as u32) << 16) | ((b[at + 2] as u32) << 8) | (b[at + 3] as u32)
+
+# A CSW: "USBS", `tag`, `residue`, `status`.
+fn csw_bytes(sig: u32, tag: u32, residue: u32, status: u8) -> [13]u8
+    var b: [13]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..4
+        b[i] = ((sig >> (8 * i) as u32) & 0xFF) as u8
+        b[4 + i] = ((tag >> (8 * i) as u32) & 0xFF) as u8
+        b[8 + i] = ((residue >> (8 * i) as u32) & 0xFF) as u8
+    b[12] = status
+    b
+
+const CSW_SIG: u32 = 0x53425355
+
+[[test_helper]]
+fn csw_ok(b: [u8], tag: u32) -> Csw
+    match csw_parse(b, tag)
+        Ok(c) => c
+        Err(_) =>
+            assert false, "the CSW parses"
+            Csw { residue: 0, status: CswStatus.PhaseError }
+
+fn csw_fails_with(b: [u8], tag: u32, want: CswError) -> bool
+    match csw_parse(b, tag)
+        Ok(_) => false
+        Err(e) => e == want
+
+[[test]]
+fn test_find_msc_iface_takes_a_bot_interface_and_its_bulk_pair() -> i32
+    let cfg: [u8] = @g_stick_cfg
+    match find_msc_iface(cfg)
+        Some(f) =>
+            assert f.number == 0, "interface 0"
+            assert f.bulk_in == 0x81, "bulk IN 0x81"
+            assert f.bulk_out == 0x02, "bulk OUT 0x02"
+            assert f.mps_in == 512, "IN packet size"
+            assert f.mps_out == 512, "OUT packet size"
+        None =>
+            assert false, "the stick's interface is found"
+    0
+
+[[test]]
+fn test_find_msc_iface_refuses_uas_and_a_missing_endpoint() -> i32
+    let uas: [u8] = @g_uas_cfg
+    let half: [u8] = @g_half_cfg
+    assert find_msc_iface(uas).is_none(), "UAS is not Bulk-Only"
+    assert find_msc_iface(half).is_none(), "both bulk endpoints are needed"
+    let whole: [u8] = @g_stick_cfg
+    let short: [u8] = whole[0..20]
+    assert find_msc_iface(short).is_none(), "a truncated configuration"
+    0
+
+[[test]]
+fn test_cbw_wraps_read10_with_tag_length_and_direction() -> i32
+    let c: ScsiCmd = scsi_read10(0x01020304, 8, 512)
+    let w: [31]u8 = cbw_encode(0xCAFE, c)
+    let b: [u8] = @w
+    assert CBW_LEN == 31, "the CBW is 31 bytes"
+    assert le32_at(b, 0) == 0x43425355, "signature USBC"
+    assert le32_at(b, 4) == 0xCAFE, "tag"
+    assert le32_at(b, 8) == 4096, "8 blocks of 512"
+    assert b[12] == 0x80, "data IN"
+    assert b[13] == 0, "LUN 0"
+    assert b[14] == 10, "a 10-byte CDB"
+    assert b[15] == 0x28, "READ (10)"
+    assert be32_at(b, 17) == 0x01020304, "LBA big-endian"
+    assert b[22] == 0, "transfer length high byte"
+    assert b[23] == 8, "transfer length low byte"
+    assert b[30] == 0, "unused CDB bytes are zero"
+    0
+
+[[test]]
+fn test_cbw_write10_sends_data_out() -> i32
+    let w: [31]u8 = cbw_encode(7, scsi_write10(2048, 8, 512))
+    let b: [u8] = @w
+    assert b[12] == 0x00, "data OUT"
+    assert le32_at(b, 8) == 4096, "8 blocks of 512"
+    assert b[15] == 0x2A, "WRITE (10)"
+    assert be32_at(b, 17) == 2048, "LBA"
+    assert b[23] == 8, "8 blocks"
+    0
+
+[[test]]
+fn test_scsi_commands_without_and_with_data() -> i32
+    let tur: ScsiCmd = scsi_test_unit_ready()
+    assert tur.cdb[0] == 0x00, "TEST UNIT READY"
+    assert tur.data == 0, "no data stage"
+    assert tur.cdb_len == 6, "6-byte CDB"
+    let rs: ScsiCmd = scsi_request_sense()
+    assert rs.cdb[0] == 0x03, "REQUEST SENSE"
+    assert rs.cdb[4] == SENSE_LEN as u8, "allocation length"
+    assert rs.data == SENSE_LEN as u32, "sense bytes IN"
+    assert rs.dir_in, "sense comes IN"
+    let rc: ScsiCmd = scsi_read_capacity()
+    assert rc.cdb[0] == 0x25, "READ CAPACITY (10)"
+    assert rc.data == CAPACITY_LEN as u32, "8 bytes IN"
+    assert rc.cdb_len == 10, "10-byte CDB"
+    0
+
+[[test]]
+fn test_csw_parse_reads_status_and_residue() -> i32
+    let good: [13]u8 = csw_bytes(CSW_SIG, 9, 0, 0)
+    let c: Csw = csw_ok(@good, 9)
+    assert c.status == CswStatus.Passed, "passed"
+    assert c.residue == 0, "no residue"
+    let failed: [13]u8 = csw_bytes(CSW_SIG, 9, 512, 1)
+    let f: Csw = csw_ok(@failed, 9)
+    assert f.status == CswStatus.Failed, "command failed"
+    assert f.residue == 512, "residue"
+    let phase: [13]u8 = csw_bytes(CSW_SIG, 9, 0, 2)
+    assert csw_ok(@phase, 9).status == CswStatus.PhaseError, "phase error"
+    assert CSW_LEN == 13, "the CSW is 13 bytes"
+    0
+
+[[test]]
+fn test_csw_parse_refuses_short_foreign_and_stale() -> i32
+    let good: [13]u8 = csw_bytes(CSW_SIG, 9, 0, 0)
+    let good_s: [u8] = @good
+    let short: [u8] = good_s[0..12]
+    assert csw_fails_with(short, 9, CswError.Short), "12 bytes"
+    let bad_sig: [13]u8 = csw_bytes(0x43425355, 9, 0, 0)
+    assert csw_fails_with(@bad_sig, 9, CswError.BadSignature), "USBC is not a CSW"
+    assert csw_fails_with(@good, 10, CswError.TagMismatch), "another command's CSW"
+    let bad_status: [13]u8 = csw_bytes(CSW_SIG, 9, 0, 7)
+    assert csw_fails_with(@bad_status, 9, CswError.BadStatus), "status 7"
+    0
+
+[[test]]
+fn test_parse_capacity_reads_last_lba_and_block_size() -> i32
+    var b: [8]u8 = [0x00, 0x01, 0xFF, 0xFF, 0x00, 0x00, 0x02, 0x00]
+    match parse_capacity(@b)
+        Some(c) =>
+            assert c.last_lba == 0x0001FFFF, "last LBA big-endian"
+            assert c.block_bytes == 512, "block size"
+        None =>
+            assert false, "8 bytes parse"
+    let all: [u8] = @b
+    let short: [u8] = all[0..7]
+    assert parse_capacity(short).is_none(), "7 bytes do not"
+    0

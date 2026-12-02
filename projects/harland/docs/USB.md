@@ -14,9 +14,10 @@ keyboard that types into rzsh on the framebuffer console. Nothing else is
 needed for that bar. QEMU CI (`qemu-xhci` + `usb-kbd`) proves it first, then
 Aaron boots chungus (#4870).
 
-Out of scope: mass storage, audio, video, Thunderbolt, USB4, isochronous
-transfers, and EHCI (no target machine has a keyboard port that is
-EHCI-only).
+Out of scope: audio, video, Thunderbolt, USB4, isochronous transfers, UAS,
+and EHCI (no target machine has a keyboard port that is EHCI-only). Mass
+storage is driven for one purpose only, the boot stick's crash file (see
+"Mass storage").
 
 ## Target controllers
 
@@ -88,6 +89,10 @@ the kernel keeps `virtio_net_init` for boots without an IOMMU.
 | `kernel/src/drivers/usb/xhci.ritz` | The controllers, each with its own state: PCI probe, BIOS handoff, reset, DCBAA, scratchpad, command and event rings, interrupter 0 (`setup_vector`, the one place a controller's interrupt source is chosen), port handling, and the tick-driven recovery reset (`xhci_tick`). |
 | `kernel/src/drivers/usb/usb.ritz` | Device enumeration per controller and root port: slots, Address Device, control transfers, descriptors, Set Configuration; a configured device a class driver takes is `Bound` and its events go there. Detach and re-attach, a failed controller's devices, and the entry points `usb_irq` (a vector) and `usb_tick` (the BSP tick). |
 | `kernel/src/drivers/usb/hid_kbd.ritz` | The HID boot keyboard: Set Protocol (boot), Set Idle, Configure Endpoint for the interrupt-IN endpoint, a Normal TRB always queued, report to bytes into the console, the Caps Lock LED, typematic repeat on the BSP tick. |
+| `projects/harland/usb_abi/src/msc.ritz` | The Bulk-Only Transport: the mass-storage interface finder, the SCSI CDBs (TEST UNIT READY, REQUEST SENSE, READ CAPACITY (10), READ (10), WRITE (10)), the CBW encoder and the CSW decoder. |
+| `projects/harland/fat_abi/` | A leaf package with host tests: the FAT32 locator, a pull-style state machine that asks for one sector at a time and finds a file's sectors on a superfloppy, MBR or GPT volume. |
+| `kernel/src/drivers/usb/msc.ritz` | The stick driver: the bulk pair, the medium, the crash file found by the locator on events, and the polled write the panic path uses. |
+| `kernel/src/drivers/usb/crash_usb.ritz` | klog's boot-stick crash sink and the `crash-usb` boot test's trigger. |
 | `kernel/src/drivers/usb/hub.ritz` | The hub class driver (USB 2.0 hubs, and USB 3 hubs on their SuperSpeed side): bring-up, port power, debounce, reset and status changes on the hub's interrupt endpoint, and the controller's one default address (see "Hubs"). |
 
 ## Concurrency under SMP_USER.md
@@ -244,6 +249,27 @@ device whose configuration has a hub interface (class 9) is handed to
   disabled. When a device below a hub is freed, the hub looks at that port
   again.
 
+## Mass storage
+
+A Bulk-Only SCSI stick (class 8, subclass 6, protocol 0x50) is the boot
+stick's crash file and nothing more: no block device, no filesystem for
+processes. `usb.ritz` offers a configured device to the keyboard driver,
+then the hub driver, then `msc.ritz`, which brings it up on events: Configure
+Endpoint for the bulk IN and OUT pair, TEST UNIT READY (a failure gets
+REQUEST SENSE and another try, five in all), READ CAPACITY (10) (512-byte
+blocks only), then one READ (10) per sector `fat_abi`'s locator asks for
+until it finds `\harland\crash.log`. A stick with the file is Ready; one
+without is left alone. Each command is the CBW on the OUT ring (with a
+write's data), a read's data on the IN ring, and only once the data stage
+is done the CSW on the IN ring, whose event ends it: QEMU's usb-storage
+never answers a CSW read queued behind the data it is still producing. A failed bulk transfer stops the stick (no
+Reset Recovery: the sink is best-effort). Detach stops both bulk endpoints
+and frees its four pages as a keyboard's are.
+
+The panic path writes the crash ring over the file with `msc_crash_write`,
+polling the event ring; docs/CRASH_EXPORT.md "The boot stick" has the
+design.
+
 ## Hot-plug
 
 Port Status Change events drive attach and detach for every port, root or
@@ -292,6 +318,8 @@ How it is built (#4889):
 | Hub | `tools/test_usb_boot.sh keyboard-hub` (`make test-usb-hub`): the keyboard boot with QEMU's `usb-hub` on hc1 and `usb-kbd` on its port 1 | the hub is ready and the keyboard behind it addressed by route (`port 5.1`) and ready; `echo hi` types and Ctrl-C kills `spin`. QMP `device_del` of the hub detaches both (each slot disabled, keys released); `device_add` of both and `echo back` types |
 | Several controllers | the keyboard boot: two `qemu-xhci` devices, the keyboard on the second | the keyboard on any controller works, as on chungus |
 | MSI-only and polled | `tools/test_usb_boot.sh keyboard-msi` (`make test-usb-msi`) and `keyboard-poll` (`make test-usb-poll`): the keyboard boot with `\harland\usb-no-msix` (and `qemu-xhci,msi=on`: QEMU offers MSI only when asked) or `\harland\usb-poll` | hc1's keyboard-ready line on screen names its source (`MSI`, or `polled`; MSI-X boots say `MSI-X`) and no controller runs any other way; `echo hi` types and Ctrl-C kills `spin` (`$?` = 130) |
+| `usb_abi` mass storage | host, `usb_abi/test/test_msc.ritz` | the Bulk-Only interface (and UAS or a half pair refused), the CBW of READ (10) and WRITE (10), the CDBs, the CSW (passed, failed, phase error; short, foreign signature, other tag, bad status), READ CAPACITY |
+| Crash file on the stick | `tools/test_crash_usb_boot.sh` (`make test-crash-usb`) | docs/CRASH_EXPORT.md "Tests": the stick found, a panic after the seat handoff, the ring read back from the image |
 | Dead-vector watch | host, `test/test_usb_irq_mode.ritz` | which sources each boot option allows; a pending interrupt across two health checks with none delivered is a stall, one look or a delivered interrupt is not |
 
 The script joins the `test-tier1` family in `Makefile` as `test-usb`, and the
