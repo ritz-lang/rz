@@ -72,6 +72,12 @@ GLOBAL_TYPED = GLOBAL.replace("let t = g", "let t: *i64 = g")
 # A plane pointer, `@g[1]` of a `[2][2][3]i32`, is a `*[2][3]i32`.
 PLANE = (f"{HEADER}var g: [2][2][3]i32\n\npub fn main() -> i32\n    let a = @g[1]\n"
          "    let t = a[1][0..2] + 1\n    return 0\n")
+# A field read off the range, `.ptr` or `.len`, is the same refusal.  ritz1
+# lowered the member first and gave up on it as "unhandled EXPR_MEMBER".
+MEMBER_PTR = ARRAY_LOCAL.replace("let t = a[1..3]\n    return t[0]",
+                                 "let t = a[1..3].ptr\n    return 0")
+FIELD_LEN = FIELD.replace("let t = h.a[1..3]\n    return t[0]",
+                          "let t = h.a[1..3].len\n    return t as i32")
 
 CASES = {
     "array": (ARRAY_LOCAL, "an array can't be sliced"),
@@ -92,6 +98,8 @@ CASES = {
     "nd_field": (ND_FIELD, "an array can't be sliced"),
     "nd_inclusive": (ND_INCLUSIVE, "an array can't be sliced"),
     "plane": (PLANE, "an array can't be sliced"),
+    "member_ptr": (MEMBER_PTR, "an array can't be sliced"),
+    "field_member_len": (FIELD_LEN, "an array can't be sliced"),
 }
 
 
