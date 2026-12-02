@@ -7,14 +7,15 @@ is not the kernel 8x16 console: that decoder reads a Prism frame as blank.
 
   prism_session.py watch --qmp SOCK --shots DIR --timeout S -- QEMU ARGV...
 
-Polls screendumps and, in order, requires a filled splash, a login naming
-harland, a wrong password that stays on that login, the password harland,
-then a terminal: the interactive rzsh on its pty completes `ec<TAB>` to
-`echo` and `cat /et<TAB>` to `/etc/`, echoes `echo` before Enter is typed
-(live echo), a completed `echo hi` shows a line `hi` and a prompt, `echo xyz`
-with two Lefts and an inserted `a` runs as `echo xayz` (the editor edits at
-the caret, not only at the end), and `clear` leaves the screen blank but for
-the prompt. Then `/bin/prism_demo`
+Polls screendumps and, in order, requires a filled splash, a compositor
+login surface (not the terminal tile) carrying the Indium wordmark and
+naming harland, a wrong password that stays on that login, the password
+harland, then a terminal: the interactive rzsh on its pty completes
+`ec<TAB>` to `echo` and `cat /et<TAB>` to `/etc/`, echoes `echo` before
+Enter is typed (live echo), a completed `echo hi` shows a line `hi` and a
+prompt, `echo xyz` with two Lefts and an inserted `a` runs as `echo xayz`
+(the editor edits at the caret, not only at the end), and `clear` leaves
+the screen blank but for the prompt. Then `/bin/prism_demo`
 owns the frame: its triangle must stay untouched until the next key, when
 the session restores the terminal, then buddhafinger drawing its NORMAL
 status line (a full-screen program, which works only because the shell runs
@@ -48,6 +49,8 @@ FBCON_TOOLS = HERE.parents[1] / "harland" / "tools"
 FONT_SRC = ROOT / "projects" / "prism" / "src" / "session" / "font.ritz"
 FONT_DATA_SRC = ROOT / "projects" / "prism" / "src" / "session" / "font_data.ritz"
 TILE_SRC = ROOT / "projects" / "prism" / "src" / "session" / "tile.ritz"
+DESK_SRC = ROOT / "projects" / "prism" / "src" / "session" / "desk.ritz"
+HEADING_SRC = ROOT / "projects" / "prism" / "src" / "session" / "heading.ritz"
 sys.path.insert(0, str(FBCON_TOOLS))
 
 import fbcon_screen  # noqa: E402
@@ -173,15 +176,55 @@ def load_faces(
     return large_at, faces
 
 
-def load_tile(src: Path = TILE_SRC) -> tuple[int, int]:
-    """(MARGIN, PAD) of the terminal tile, in screen pixels."""
+def _rgb(hex6: str) -> tuple[int, int, int]:
+    v = int(hex6, 16)
+    return (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF
+
+
+def load_tile(
+    src: Path = TILE_SRC,
+) -> tuple[int, int, tuple[int, int, int], tuple[int, int, int]]:
+    """The terminal tile's geometry and colours: (MARGIN, PAD, fill, rim)."""
     text = src.read_text()
     margin = int(re.search(r"pub const MARGIN: i64 = (\d+)", text).group(1))
     pad = int(re.search(r"pub const PAD: i64 = (\d+)", text).group(1))
-    return margin, pad
+    tile_bg = _rgb(
+        re.search(r"pub const TILE_BG: u32 = 0x00([0-9A-Fa-f]{6})", text).group(1)
+    )
+    border = _rgb(
+        re.search(r"pub const TILE_BORDER: u32 = 0x00([0-9A-Fa-f]{6})", text).group(1)
+    )
+    return margin, pad, tile_bg, border
 
 
-MARGIN, PAD = load_tile()
+def load_desk(src: Path = DESK_SRC) -> tuple[int, int, int]:
+    """(LOGIN_FORM_COLS, LOGIN_ROWS, WORD_GAP) of the compositor login."""
+    text = src.read_text()
+    return tuple(
+        int(re.search(rf"const {name}: i64 = (\d+)", text).group(1))
+        for name in ("LOGIN_FORM_COLS", "LOGIN_ROWS", "WORD_GAP")
+    )
+
+
+def load_heading(src: Path = HEADING_SRC) -> tuple[int, int, list[int]]:
+    """(width, height, coverage[row-major]) of the product word."""
+    text = src.read_text()
+    width = int(re.search(r"HEAD_W: i64 = (\d+)", text).group(1))
+    height = int(re.search(r"HEAD_H: i64 = (\d+)", text).group(1))
+    m = re.search(r"HEAD_AA: \[\d+\]u8 = \[(.*?)^\]", text, re.DOTALL | re.MULTILINE)
+    if m is None:
+        raise ValueError(f"{src}: no HEAD_AA table")
+    body = re.sub(r"#[^\n]*", "", m.group(1))
+    packed = [int(v, 16) for v in re.findall(r"0x[0-9A-Fa-f]{2}", body)]
+    coverage = [level for b in packed for level in (b >> 4, b & 0x0F)]
+    if len(coverage) < width * height:
+        raise ValueError(f"{src}: {len(coverage)} pixels, less than one word")
+    return width, height, coverage
+
+
+MARGIN, PAD, TILE_BG, TILE_BORDER = load_tile()
+LOGIN_FORM_COLS, LOGIN_ROWS, WORD_GAP = load_desk()
+HEAD_W, HEAD_H, HEAD_COVERAGE = load_heading()
 
 
 def tile_origin(width: int, height: int) -> tuple[int, int]:
@@ -196,6 +239,73 @@ def grid_size(width: int, height: int, cw: int, ch: int) -> tuple[int, int]:
     inner_w = max(width - 2 * margin - 2 * PAD, 0)
     inner_h = max(height - 2 * margin - 2 * PAD, 0)
     return max(inner_w // cw, 1), max(inner_h // ch, 1)
+
+
+def login_origin(
+    width: int, height: int, font_w: int, font_h: int
+) -> tuple[int, int]:
+    """Where the compositor login's form grid starts, as the painter does.
+
+    The brand word and the form are one block centred vertically; the form
+    is a fixed width centred horizontally."""
+    cw, ch = font_w, font_h
+    form_w = LOGIN_FORM_COLS * cw
+    form_h = LOGIN_ROWS * ch
+    block_h = HEAD_H + WORD_GAP + form_h
+    top = max((height - block_h) // 2, 0)
+    x = max((width - form_w) // 2, 0)
+    y = top + HEAD_H + WORD_GAP
+    return x, y
+
+
+def login_word_origin(
+    width: int, height: int, font_w: int, font_h: int
+) -> tuple[int, int]:
+    """Where the product word's bitmap starts on the login surface."""
+    x = max((width - HEAD_W) // 2, 0)
+    _, form_y = login_origin(width, height, font_w, font_h)
+    return x, form_y - HEAD_H - WORD_GAP
+
+
+def luma(rgb: bytes, width: int, x: int, y: int) -> int:
+    r, g, b = pixel(rgb, width, x, y)
+    return (299 * r + 587 * g + 114 * b) // 1000
+
+
+def login_is_compositor_surface(width: int, height: int, rgb: bytes) -> bool:
+    """The login frame is the compositor's brand surface: the splash fill
+    at the corners and none of the terminal tile's fill or rim."""
+    if pixel(rgb, width, 0, 0) != SPLASH:
+        return False
+    if pixel(rgb, width, width - 1, height - 1) != SPLASH:
+        return False
+    for y in range(0, height, 4):
+        for x in range(0, width, 4):
+            p = pixel(rgb, width, x, y)
+            if p == TILE_BG or p == TILE_BORDER:
+                return False
+    return True
+
+
+def word_is_drawn(
+    width: int, height: int, rgb: bytes, face: tuple[int, int, dict[int, str]]
+) -> bool:
+    """The compositor login paints the baked product word above the form.
+
+    The word table is the label's source of truth: every pixel the table
+    calls ink must be lit on the frame."""
+    font_w, font_h, _ = face
+    ox, oy = login_word_origin(width, height, font_w, font_h)
+    want = lit = 0
+    for gy in range(HEAD_H):
+        for gx in range(HEAD_W):
+            if HEAD_COVERAGE[gy * HEAD_W + gx] < 8:
+                continue
+            want += 1
+            px, py = ox + gx, oy + gy
+            if 0 <= px < width and 0 <= py < height and luma(rgb, width, px, py) > 140:
+                lit += 1
+    return want > 0 and lit * 100 >= want * 95
 
 
 def pixel(rgb: bytes, width: int, x: int, y: int) -> tuple[int, int, int]:
@@ -234,26 +344,30 @@ def decode(
     width: int,
     height: int,
     rgb: bytes,
-    large_at: int,
-    faces: dict[str, tuple[int, int, dict[int, str]]],
+    face: tuple[int, int, dict[int, str]],
+    origin: tuple[int, int] | None = None,
+    cols: int | None = None,
+    rows: int | None = None,
 ) -> list[str]:
     """Session text, one glyph pixel per screen pixel.
 
-    The face is the painter's choice for the width. A cell's own light and
-    dark extremes set the threshold, so anti-aliased edges and reverse video
-    both read cleanly. The grid starts at the tile's inner origin, not the
-    screen's."""
-    font_w, font_h, glyphs = faces["LARGE" if width > large_at else "SMALL"]
-    cols, rows = grid_size(width, height, font_w, font_h)
-    ox, oy = tile_origin(width, height)
+    A cell's own light and dark extremes set the threshold, so anti-aliased
+    edges and reverse video both read cleanly. The grid starts at the
+    terminal tile's inner origin unless `origin`, `cols` or `rows` name
+    another surface, as the login form does."""
+    font_w, font_h, glyphs = face
+    if cols is None or rows is None:
+        grid_cols, grid_rows = grid_size(width, height, font_w, font_h)
+        cols = grid_cols if cols is None else cols
+        rows = grid_rows if rows is None else rows
+    ox, oy = tile_origin(width, height) if origin is None else origin
     area = font_w * font_h
     full = (1 << area) - 1
 
-    def luma(x: int, y: int) -> int:
+    def luma_at(x: int, y: int) -> int:
         if x < 0 or y < 0 or x >= width or y >= height:
             return 0
-        r, g, b = pixel(rgb, width, x, y)
-        return (299 * r + 587 * g + 114 * b) // 1000
+        return luma(rgb, width, x, y)
 
     lines = []
     for row in range(rows):
@@ -261,7 +375,7 @@ def decode(
         for col in range(cols):
             x0, y0 = ox + col * font_w, oy + row * font_h
             samples = [
-                luma(x0 + gx, y0 + gy)
+                luma_at(x0 + gx, y0 + gy)
                 for gy in range(font_h)
                 for gx in range(font_w)
             ]
@@ -324,6 +438,18 @@ def caret_problem(lines: list[str], cells: list[tuple[int, int]]) -> str | None:
 
 def has_line(lines: list[str], want: str) -> bool:
     return any(line == want for line in lines)
+
+
+def decode_login(
+    width: int, height: int, rgb: bytes, face: tuple[int, int, dict[int, str]]
+) -> list[str]:
+    """The compositor login's form: its own centred grid, not the tile's."""
+    font_w, font_h, _ = face
+    ox, oy = login_origin(width, height, font_w, font_h)
+    return decode(
+        width, height, rgb, face,
+        origin=(ox, oy), cols=LOGIN_FORM_COLS, rows=LOGIN_ROWS,
+    )
 
 
 def login_clean(lines: list[str]) -> bool:
@@ -495,25 +621,34 @@ def watch(args: argparse.Namespace) -> int:
                     phase = "login"
                 time.sleep(0.1)
                 continue
-            lines = decode(width, height, rgb, large_at, faces)
             face = faces["LARGE" if width > large_at else "SMALL"]
-            text = "\n".join(lines)
             if phase == "login":
-                if login_clean(lines):
-                    save(shots, "login", shot, text)
-                    print("LOGIN")
+                login = decode_login(width, height, rgb, face)
+                if (
+                    login_clean(login)
+                    and login_is_compositor_surface(width, height, rgb)
+                    and word_is_drawn(width, height, rgb, face)
+                ):
+                    save(shots, "login", shot, "\n".join(login))
+                    print("LOGIN compositor surface, Indium wordmark")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(WRONG))
                     phase = "denied"
+                elif login_clean(login):
+                    why = "the login is not on the compositor surface or the product word is missing"
+                    break
                 time.sleep(0.1)
                 continue
             if phase == "denied":
-                if login_denied(lines):
-                    save(shots, "denied", shot, text)
+                login = decode_login(width, height, rgb, face)
+                if login_denied(login):
+                    save(shots, "denied", shot, "\n".join(login))
                     print("DENIED")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
                     phase = "terminal"
                 time.sleep(0.1)
                 continue
+            lines = decode(width, height, rgb, face)
+            text = "\n".join(lines)
             if phase == "terminal":
                 if terminal_ready(lines) and not has_line(lines, "hi"):
                     caret = caret_cells(width, height, rgb, face)
@@ -705,7 +840,8 @@ def watch(args: argparse.Namespace) -> int:
         if rc != 0 and (shots / "shot.ppm").exists():
             last = shots / "shot.ppm"
             width, height, rgb = fbcon_screen.read_ppm(last.read_bytes())
-            lines = decode(width, height, rgb, large_at, faces)
+            face = faces["LARGE" if width > large_at else "SMALL"]
+            lines = decode(width, height, rgb, face)
             save(shots, "last", last, sample_text(width, height, rgb) + "\n" + "\n".join(lines))
     except (OSError, ConnectionError, ValueError) as e:
         why = f"{type(e).__name__}: {e}"
