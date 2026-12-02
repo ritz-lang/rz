@@ -1,0 +1,420 @@
+# test/test_tls.ritz - grab over HTTPS against a throwaway CA.
+#
+# test/tls_fixture_server.py serves the same endpoints over plain HTTP and
+# TLS. The test generates a CA and leaves with openssl, throws them away, and
+# fetches through cryptosec's TlsStream. Every case skips, naming why, when
+# openssl is not on PATH.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io
+import ritzlib.option { Option }
+import ritzlib.process { Process, find_command, spawn }
+import ritzlib.span { span_empty, span_from_ptr }
+import ritzlib.string { String, string_from, string_from_i64 }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { exec_capture, sandbox_path }
+
+import cryptosec.tls13_stream { TlsError }
+
+import http.stream { TcpStream }
+
+import lib.fetch { FetchError, fetch }
+import lib.options { BodyKind, Header, Options, Output }
+import lib.tls { Trust, insecure_warning, secure_conn }
+
+const GZIP_BODY: StrView = "gzipped body\n"
+
+[[test_helper]]
+fn default_opts() -> Options
+    Options {
+        url: "", output: Output.Stdout,
+        headers: vec_new<Header>(), head: false, silent: false,
+        verbose: false, compressed: false, fail_on_status: false,
+        max_time_ms: None, max_redirects: 10,
+        retry: 0, retry_delay_ms: None, retry_max_time_ms: None,
+        method: None, body: string_new(), body_kind: BodyKind.None,
+        upload: None, continue_at: None, range: None,
+        cacert: None, insecure: false, allow_downgrade: false,
+    }
+
+# ============================================================================
+# openssl harness: a CA and a leaf, both thrown away
+# ============================================================================
+
+fn openssl_or_skip(case: StrView) -> Option<String>
+    match find_command("openssl")
+        Some(path) => Some(path)
+        None =>
+            println("SKIP: {case}: openssl is not on PATH")
+            None
+
+[[test_helper]]
+fn run_openssl(bin: StrView, args: [StrView])
+    match exec_capture(bin, args, span_empty<StrView>(), span_empty<u8>())
+        Ok(c) =>
+            if not c.status.success()
+                eprintln("openssl {args[0]} exited {c.status.exit_code}")
+            assert c.status.success(), "the openssl command succeeds"
+        Err(_) =>
+            assert false, "openssl runs"
+
+struct Authority
+    key: String
+    pem: String
+
+[[test_helper]]
+fn generate_authority(bin: StrView, prefix: StrView) -> Authority
+    let key: String = sandbox_path(prefix, "ca.key")
+    let pem: String = sandbox_path(prefix, "ca.pem")
+    let key_args: [5]StrView = ["genpkey", "-algorithm", "ed25519", "-out", key.as_view()]
+    run_openssl(bin, @key_args)
+    let ca_args: [11]StrView = [
+        "req", "-new", "-x509", "-key", key.as_view(), "-out", pem.as_view(),
+        "-days", "2", "-subj", "/CN=Ritz Grab Test CA",
+    ]
+    run_openssl(bin, @ca_args)
+    Authority { key: key, pem: pem }
+
+struct Leaf
+    key: String
+    pem: String
+
+# A leaf key and certificate naming `name`, signed by `ca`.
+[[test_helper]]
+fn generate_leaf(
+    bin: StrView, prefix: StrView, ca: @Authority, name: StrView, serial: i64
+) -> Leaf
+    let key: String = sandbox_path(prefix, "leaf.key")
+    let csr: String = sandbox_path(prefix, "leaf.csr")
+    let pem: String = sandbox_path(prefix, "leaf.pem")
+    let key_args: [5]StrView = ["genpkey", "-algorithm", "ed25519", "-out", key.as_view()]
+    run_openssl(bin, @key_args)
+    var subject: String = string_from("/CN=")
+    subject.push_str(name)
+    let csr_args: [8]StrView = [
+        "req", "-new", "-key", key.as_view(), "-out", csr.as_view(),
+        "-subj", subject.as_view(),
+    ]
+    run_openssl(bin, @csr_args)
+    let serial_text: String = string_from_i64(serial)
+    let sign_args: [14]StrView = [
+        "x509", "-req", "-in", csr.as_view(), "-CA", ca.pem.as_view(),
+        "-CAkey", ca.key.as_view(), "-set_serial", serial_text.as_view(),
+        "-out", pem.as_view(), "-days", "2",
+    ]
+    run_openssl(bin, @sign_args)
+    Leaf { key: key, pem: pem }
+
+# ============================================================================
+# The fixture server
+# ============================================================================
+
+struct Fixture
+    proc: Process
+    http_port: i64
+    tls_port: i64
+
+impl Drop for Fixture
+    fn drop(self: @&Fixture)
+        self.proc.cleanup()
+
+fn no_fixture() -> Fixture
+    Fixture {
+        proc: Process { pid: -1, stdin_fd: -1, stdout_fd: -1, stderr_fd: -1, waited: 1 },
+        http_port: 0, tls_port: 0,
+    }
+
+[[test_helper]]
+fn start_fixture(cert: StrView, key: StrView) -> Fixture
+    let argv: [5]StrView = [
+        "test/tls_fixture_server.py", "--cert", cert, "--key", key,
+    ]
+    var child: Process = match spawn("python3", span_from_ptr<StrView>(@argv[0], 5))
+        Ok(p) => p
+        Err(_) =>
+            assert false, "python3 runs the TLS fixture"
+            return no_fixture()
+    let http_line: Vec<u8> = child.read_line()
+    let http_port: i64 = http_line.as_view().trim().parse_i64().unwrap_or(0)
+    let tls_line: Vec<u8> = child.read_line()
+    let tls_port: i64 = tls_line.as_view().trim().parse_i64().unwrap_or(0)
+    assert http_port > 0 and tls_port > 0, "the fixture prints both ports"
+    Fixture { proc: child, http_port: http_port, tls_port: tls_port }
+
+fn https_url(fx: @Fixture, path: StrView) -> String
+    var out: String = string_from("https://127.0.0.1:")
+    out.push_i64(fx.tls_port)
+    out.push_str(path)
+    out
+
+fn http_url(fx: @Fixture, path: StrView) -> String
+    var out: String = string_from("http://127.0.0.1:")
+    out.push_i64(fx.http_port)
+    out.push_str(path)
+    out
+
+# ============================================================================
+# A trusted chain carries a body, a gzip body and a redirect
+# ============================================================================
+
+[[test]]
+fn test_tls_reads_a_body_and_a_gzip_body() -> i32
+    let bin: String = match openssl_or_skip("good fetch")
+        Some(b) => b
+        None => return 0
+    let ca: Authority = generate_authority(bin.as_view(), "grab_tls_good")
+    let leaf: Leaf = generate_leaf(bin.as_view(), "grab_tls_good", @ca, "127.0.0.1", 1)
+    let fx: Fixture = start_fixture(leaf.pem.as_view(), leaf.key.as_view())
+    var opts = default_opts()
+    opts.cacert = Some(ca.pem.as_view())
+
+    let body_url: String = https_url(@fx, "/body")
+    match fetch(body_url.as_view(), @opts)
+        Ok(result) =>
+            assert result.status == 200, "200 status"
+            assert result.body.as_view().eq("hello grab\n"), "the body over TLS"
+        Err(_) =>
+            assert false, "a trusted chain fetches over TLS"
+            pass
+
+    let gzip_url: String = https_url(@fx, "/gzip")
+    match fetch(gzip_url.as_view(), @opts)
+        Ok(result) =>
+            assert result.body.as_view().eq(GZIP_BODY), "gzip over TLS is decoded"
+        Err(_) =>
+            assert false, "a gzip body decodes over TLS"
+            pass
+    0
+
+# ============================================================================
+# Verification failures
+# ============================================================================
+
+[[test]]
+fn test_tls_secure_conn_verifies_the_server() -> i32
+    let bin: String = match openssl_or_skip("secure_conn")
+        Some(b) => b
+        None => return 0
+    let ca: Authority = generate_authority(bin.as_view(), "grab_tls_direct")
+    let leaf: Leaf = generate_leaf(bin.as_view(), "grab_tls_direct", @ca, "127.0.0.1", 1)
+    let fx: Fixture = start_fixture(leaf.pem.as_view(), leaf.key.as_view())
+    let port: i32 = fx.tls_port as i32
+
+    let good: TcpStream = match TcpStream.connect("127.0.0.1", port)
+        Ok(stream) => stream
+        Err(_) =>
+            assert false, "the fixture accepts a socket"
+            return 1
+    match secure_conn(good, "127.0.0.1", Trust.Bundle(ca.pem.as_view()))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a trusted chain connects"
+            pass
+
+    let wrong: TcpStream = match TcpStream.connect("127.0.0.1", port)
+        Ok(stream) => stream
+        Err(_) =>
+            assert false, "the fixture accepts a second socket"
+            return 1
+    match secure_conn(wrong, "wrong.example", Trust.Bundle(ca.pem.as_view()))
+        Ok(_) =>
+            assert false, "a name the leaf does not carry is refused"
+            pass
+        Err(why) =>
+            match why
+                Handshake(e) =>
+                    match e
+                        HostnameMismatch => pass
+                        _ =>
+                            assert false, "the failure is a hostname mismatch"
+                            pass
+                _ =>
+                    assert false, "the failure is a handshake error"
+                    pass
+    0
+
+[[test]]
+fn test_tls_refuses_a_wrong_hostname() -> i32
+    let bin: String = match openssl_or_skip("wrong hostname")
+        Some(b) => b
+        None => return 0
+    let ca: Authority = generate_authority(bin.as_view(), "grab_tls_name")
+    let leaf: Leaf = generate_leaf(bin.as_view(), "grab_tls_name", @ca, "localhost", 1)
+    let fx: Fixture = start_fixture(leaf.pem.as_view(), leaf.key.as_view())
+    var opts = default_opts()
+    opts.cacert = Some(ca.pem.as_view())
+
+    let url: String = https_url(@fx, "/body")
+    match fetch(url.as_view(), @opts)
+        Ok(_) =>
+            assert false, "a name the leaf does not carry is refused"
+            pass
+        Err(why) =>
+            let code: i32 = why.exit_code().code()
+            match why
+                FetchError.Tls(e) =>
+                    match e
+                        HostnameMismatch => pass
+                        _ =>
+                            assert false, "the failure is a hostname mismatch"
+                            pass
+                _ =>
+                    assert false, "a hostname mismatch is a TLS failure"
+                    pass
+            assert code == 60, "a certificate failure is exit 60"
+    0
+
+[[test]]
+fn test_tls_refuses_an_unknown_ca_without_cacert() -> i32
+    let bin: String = match openssl_or_skip("unknown CA")
+        Some(b) => b
+        None => return 0
+    let ca: Authority = generate_authority(bin.as_view(), "grab_tls_unknown")
+    let leaf: Leaf = generate_leaf(bin.as_view(), "grab_tls_unknown", @ca, "127.0.0.1", 1)
+    let fx: Fixture = start_fixture(leaf.pem.as_view(), leaf.key.as_view())
+    # No --cacert: the throwaway CA is in the system store only by accident,
+    # which cannot happen. A host with no system bundle reports the store.
+    let opts = default_opts()
+    let url: String = https_url(@fx, "/body")
+    match fetch(url.as_view(), @opts)
+        Ok(_) =>
+            assert false, "a chain the system store cannot anchor is refused"
+            pass
+        Err(why) =>
+            let code: i32 = why.exit_code().code()
+            match why
+                FetchError.Tls(e) =>
+                    match e
+                        BadCertificate(_) => pass
+                        _ =>
+                            assert false, "the failure is a bad certificate"
+                            pass
+                FetchError.CertStore(_) => pass
+                _ =>
+                    assert false, "the failure is a TLS failure"
+                    pass
+            assert code == 60, "a certificate failure is exit 60"
+    0
+
+[[test]]
+fn test_tls_cacert_replaces_the_trusted_roots() -> i32
+    let bin: String = match openssl_or_skip("wrong CA")
+        Some(b) => b
+        None => return 0
+    let ca: Authority = generate_authority(bin.as_view(), "grab_tls_leaf")
+    let other: Authority = generate_authority(bin.as_view(), "grab_tls_other")
+    let leaf: Leaf = generate_leaf(bin.as_view(), "grab_tls_leaf", @ca, "127.0.0.1", 1)
+    let fx: Fixture = start_fixture(leaf.pem.as_view(), leaf.key.as_view())
+    var opts = default_opts()
+    opts.cacert = Some(other.pem.as_view())
+
+    let url: String = https_url(@fx, "/body")
+    match fetch(url.as_view(), @opts)
+        Ok(_) =>
+            assert false, "--cacert names the only trusted root"
+            pass
+        Err(why) =>
+            match why
+                FetchError.Tls(e) =>
+                    match e
+                        BadCertificate(_) => pass
+                        _ =>
+                            assert false, "the chain does not reach the named CA"
+                            pass
+                _ =>
+                    assert false, "the failure is a TLS failure"
+                    pass
+    0
+
+[[test]]
+fn test_tls_insecure_skips_verification() -> i32
+    let bin: String = match openssl_or_skip("insecure")
+        Some(b) => b
+        None => return 0
+    let ca: Authority = generate_authority(bin.as_view(), "grab_tls_insecure")
+    let leaf: Leaf = generate_leaf(bin.as_view(), "grab_tls_insecure", @ca, "localhost", 1)
+    let fx: Fixture = start_fixture(leaf.pem.as_view(), leaf.key.as_view())
+    var opts = default_opts()
+    opts.insecure = true
+
+    let url: String = https_url(@fx, "/body")
+    match fetch(url.as_view(), @opts)
+        Ok(result) =>
+            assert result.body.as_view().eq("hello grab\n"), "an insecure fetch succeeds"
+        Err(_) =>
+            assert false, "-k skips chain and hostname checks"
+            pass
+    0
+
+# ============================================================================
+# Redirects across the scheme boundary
+# ============================================================================
+
+[[test]]
+fn test_tls_follows_a_redirect_from_http_to_https() -> i32
+    let bin: String = match openssl_or_skip("http to https")
+        Some(b) => b
+        None => return 0
+    let ca: Authority = generate_authority(bin.as_view(), "grab_tls_up")
+    let leaf: Leaf = generate_leaf(bin.as_view(), "grab_tls_up", @ca, "127.0.0.1", 1)
+    let fx: Fixture = start_fixture(leaf.pem.as_view(), leaf.key.as_view())
+    var opts = default_opts()
+    opts.cacert = Some(ca.pem.as_view())
+
+    let url: String = http_url(@fx, "/to-tls")
+    match fetch(url.as_view(), @opts)
+        Ok(result) =>
+            assert result.body.as_view().eq("hello grab\n"), "the redirected body"
+            let final: String = result.final_url.to_string()
+            assert final.starts_with("https://"), "the final URL is https"
+        Err(_) =>
+            assert false, "http to https is followed"
+            pass
+    0
+
+[[test]]
+fn test_tls_refuses_an_https_to_http_downgrade() -> i32
+    let bin: String = match openssl_or_skip("https to http")
+        Some(b) => b
+        None => return 0
+    let ca: Authority = generate_authority(bin.as_view(), "grab_tls_down")
+    let leaf: Leaf = generate_leaf(bin.as_view(), "grab_tls_down", @ca, "127.0.0.1", 1)
+    let fx: Fixture = start_fixture(leaf.pem.as_view(), leaf.key.as_view())
+    var opts = default_opts()
+    opts.cacert = Some(ca.pem.as_view())
+
+    let url: String = https_url(@fx, "/to-http")
+    match fetch(url.as_view(), @opts)
+        Ok(_) =>
+            assert false, "a downgrade is refused without the opt-in"
+            pass
+        Err(why) =>
+            match why
+                FetchError.DowngradeRefused => pass
+                _ =>
+                    assert false, "the failure is a refused downgrade"
+                    pass
+
+    var allowed = default_opts()
+    allowed.cacert = Some(ca.pem.as_view())
+    allowed.allow_downgrade = true
+    match fetch(url.as_view(), @allowed)
+        Ok(result) =>
+            assert result.body.as_view().eq("hello grab\n"), "the opted-in downgrade follows"
+            let final: String = result.final_url.to_string()
+            assert final.starts_with("http://"), "the final URL is http"
+        Err(_) =>
+            assert false, "--allow-downgrade follows the redirect"
+            pass
+    0
+
+# ============================================================================
+# The insecure warning
+# ============================================================================
+
+[[test]]
+fn test_tls_insecure_warning_names_the_risk() -> i32
+    let text: StrView = insecure_warning()
+    assert text.contains("WARNING"), "the warning is printed"
+    assert text.contains("--insecure"), "it names the option that caused it"
+    0
