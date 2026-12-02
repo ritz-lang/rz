@@ -1,7 +1,8 @@
 #!/bin/bash
 # Boot the `make -C projects/indium prism` image headless and prove the
-# Prism session: splash, login as harland, then an interactive shell on a
-# pseudo-terminal (AGAST #5115, #5303). There is no serial console.
+# Indium session: splash, a compositor-drawn login under the Indium wordmark
+# for harland, then an interactive shell on a pseudo-terminal (AGAST #5115,
+# #5303). There is no serial console.
 #
 # The image is the real one: every package in indium/initramfs.pkgs, with
 # init_prism installed as /bin/init (mkinitramfs.py --init), packed on the
@@ -122,9 +123,10 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
 done
 
 # One boot: name, then the -serial argument. Prints prism_session.py's
-# `FRAME <seconds>` when the splash is up, and PASS when the shell has
-# echoed `echo` before Enter, `clear` left only a prompt, /test/numbered
-# filled the screen, and Shift+PgUp shows an earlier line.
+# `FRAME <seconds>` when the splash is up, `LOGIN compositor surface,
+# Indium wordmark` when the login is up, and PASS when the shell has echoed
+# `echo` before Enter, `clear` left only a prompt, /test/numbered filled the
+# screen, and Shift+PgUp shows an earlier line.
 boot() {
     local name="$1" serial="$2"
     local dir="$WORK/$name"
@@ -170,7 +172,7 @@ fi
 
 if [ "$rc" -eq 0 ]; then
     if [ ! -f "$WORK/serial.log" ] || ! grep -q 'rz 0\.1\.0' "$WORK/serial.log"; then
-        echo "FAIL: /bin/rz --version did not run in the Prism image: no 'rz 0.1.0' in the serial log" >&2
+        echo "FAIL: /bin/rz --version did not run in the Indium image: no 'rz 0.1.0' in the serial log" >&2
         if [ -f "$WORK/serial.log" ]; then
             sed 's/^/  serial: /' "$WORK/serial.log" >&2
         fi
@@ -196,10 +198,11 @@ if [ "$rc" -eq 0 ]; then
 fi
 
 if [ "$rc" -eq 0 ]; then
-    echo "PASS: make prism boots the Prism session, no serial console"
+    echo "PASS: make prism boots the Indium session, no serial console"
+    echo "PASS: the login is compositor-drawn under the Indium wordmark, not a terminal tile"
     echo "PASS: the shell echoed keys before Enter, the editor inserted at the caret, and clear left only a prompt"
-    echo "PASS: /bin/rz --version ran in the Prism image (serial log)"
-    echo "PASS: Prism renders at ${size_none} (min ${GOP_MIN_WIDTH}x${GOP_MIN_HEIGHT})"
-    echo "Prism first frame: no serial ${t_none}s; serial file ${t_file}s"
+    echo "PASS: /bin/rz --version ran in the Indium image (serial log)"
+    echo "PASS: Indium renders at ${size_none} (min ${GOP_MIN_WIDTH}x${GOP_MIN_HEIGHT})"
+    echo "Indium first frame: no serial ${t_none}s; serial file ${t_file}s"
 fi
 exit "$rc"
