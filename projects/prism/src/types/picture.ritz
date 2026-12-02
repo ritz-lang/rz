@@ -1,0 +1,201 @@
+# picture: an owned 0x00RRGGBB image, and the cover scaling that fits one to
+# a screen.
+#
+# A picture covers a screen the way a desktop wallpaper does: scaled until
+# it fills both edges, keeping its aspect, and cropped to the screen. The
+# scaled picture is sampled bilinearly in 8-bit fixed point, so the boot
+# harness (projects/indium/tools/prism_session.py) can compute the very
+# pixels the session draws.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+
+# The fixed-point fraction of a source coordinate: 8 bits.
+const FRAC_BITS: i64 = 8
+const FRAC_ONE: i64 = 256
+const FRAC_HALF: i64 = 128
+const FRAC_MASK: i64 = 255
+# A whole weight in the bilinear sum: two weights multiply to 16 bits.
+const WEIGHT_ONE: u32 = 256
+
+# An owned image, row-major, one 0x00RRGGBB word per pixel.
+pub struct Picture
+    width: i64
+    height: i64
+    pix: Vec<u32>
+
+impl Picture
+    # A width-by-height picture of one colour. A negative edge is empty.
+    pub fn solid(width: i64, height: i64, rgb: u32) -> Picture
+        let w: i64 = if width < 0 then 0 else width
+        let h: i64 = if height < 0 then 0 else height
+        var pix: Vec<u32> = vec_zeroed<u32>(w * h)
+        for i in 0..w * h
+            pix.set(i, rgb)
+        Picture { width: w, height: h, pix: pix }
+
+    # A picture over `pix`, which holds exactly width * height pixels: None
+    # when it does not, or an edge is negative.
+    pub fn from_pixels(width: i64, height: i64, pix: Vec<u32>) -> Option<Picture>
+        if width < 0 or height < 0 or pix.len() != width * height
+            return None
+        Some(Picture { width: width, height: height, pix: pix })
+
+    pub fn width(self: @Picture) -> i64
+        self.width
+
+    pub fn height(self: @Picture) -> i64
+        self.height
+
+    pub fn is_empty(self: @Picture) -> bool
+        self.width == 0 or self.height == 0
+
+    # The pixel at (x, y); 0 outside the picture.
+    pub fn pixel(self: @Picture, x: i64, y: i64) -> u32
+        if x < 0 or y < 0 or x >= self.width or y >= self.height
+            return 0
+        self.pix.get(y * self.width + x)
+
+    # Row `y`, a view into the picture; empty outside it.
+    pub fn row(self: @Picture, y: i64) -> [u32]
+        let all: [u32] = @self.pix
+        if y < 0 or y >= self.height
+            return all.slice(0, 0)
+        all.slice(y * self.width, (y + 1) * self.width)
+
+# How a src_w-by-src_h picture covers a width-by-height screen: scaled by
+# num/den, the smallest scale that fills both edges, and shifted by
+# (off_x, off_y) scaled pixels so the screen shows a window of it.
+pub struct Cover
+    src_w: i64
+    src_h: i64
+    width: i64
+    height: i64
+    num: i64
+    den: i64
+    off_x: i64
+    off_y: i64
+
+impl Cover
+    # The cover of a width-by-height screen, centred on the picture. An
+    # empty picture or screen covers nothing: every offset is 0.
+    pub fn new(src_w: i64, src_h: i64, width: i64, height: i64) -> Cover
+        let sw: i64 = if src_w < 1 then 1 else src_w
+        let sh: i64 = if src_h < 1 then 1 else src_h
+        let w: i64 = if width < 1 then 1 else width
+        let h: i64 = if height < 1 then 1 else height
+        # The edge whose ratio is larger decides: width/sw >= height/sh.
+        let by_width: bool = w * sh >= h * sw
+        let num: i64 = if by_width then w else h
+        let den: i64 = if by_width then sw else sh
+        var c: Cover = Cover {
+            src_w: sw, src_h: sh, width: w, height: h,
+            num: num, den: den, off_x: 0, off_y: 0
+        }
+        c.off_x = (c.scaled_w() - w) / 2
+        c.off_y = (c.scaled_h() - h) / 2
+        c
+
+    # The picture's edges at this scale. Each is at least the screen's.
+    pub fn scaled_w(self: @Cover) -> i64
+        clamp_at_least(self.src_w * self.num / self.den, self.width)
+
+    pub fn scaled_h(self: @Cover) -> i64
+        clamp_at_least(self.src_h * self.num / self.den, self.height)
+
+    # The same cover with the screen's top at scaled row `y`, kept inside
+    # the picture.
+    pub fn with_top(self: Cover, y: i64) -> Cover
+        var c: Cover = self
+        let last: i64 = c.scaled_h() - c.height
+        c.off_y = if y < 0 then 0 else if y > last then last else y
+        c
+
+    # The scaled row of source row `src_y`: where it lands before the crop.
+    pub fn scaled_y(self: @Cover, src_y: i64) -> i64
+        src_y * self.num / self.den
+
+    # The screen row source row `src_y` is drawn on (it may be off screen).
+    pub fn screen_y(self: @Cover, src_y: i64) -> i64
+        self.scaled_y(src_y) - self.off_y
+
+    pub fn off_y(self: @Cover) -> i64
+        self.off_y
+
+    # The source coordinate, in 8-bit fixed point, whose sample lands on the
+    # centre of screen column `x`.
+    fn src_x_fixed(self: @Cover, x: i64) -> i64
+        to_source(x + self.off_x, self.num, self.den)
+
+    fn src_y_fixed(self: @Cover, y: i64) -> i64
+        to_source(y + self.off_y, self.num, self.den)
+
+# `src` scaled and cropped as `cover` says: a picture the size of the screen.
+pub fn cover_picture(src: @Picture, cover: @Cover) -> Picture
+    let w: i64 = cover.width
+    let h: i64 = cover.height
+    if src.is_empty()
+        return Picture.solid(w, h, 0)
+    # Each column's two source columns and the weight of the right one.
+    var col_lo: Vec<i64> = vec_zeroed<i64>(w)
+    var col_hi: Vec<i64> = vec_zeroed<i64>(w)
+    var col_frac: Vec<u32> = vec_zeroed<u32>(w)
+    for x in 0..w
+        let fx: i64 = cover.src_x_fixed(x)
+        let lo: i64 = min_i64(fx >> FRAC_BITS, src.width - 1)
+        col_lo.set(x, lo)
+        col_hi.set(x, min_i64(lo + 1, src.width - 1))
+        col_frac.set(x, (fx & FRAC_MASK) as u32)
+    var pix: Vec<u32> = vec_zeroed<u32>(w * h)
+    for y in 0..h
+        let fy: i64 = cover.src_y_fixed(y)
+        let top_y: i64 = min_i64(fy >> FRAC_BITS, src.height - 1)
+        let top: [u32] = src.row(top_y)
+        let bottom: [u32] = src.row(min_i64(top_y + 1, src.height - 1))
+        let wy: u32 = (fy & FRAC_MASK) as u32
+        for x in 0..w
+            let lo: i64 = col_lo.get(x)
+            let hi: i64 = col_hi.get(x)
+            let wx: u32 = col_frac.get(x)
+            let p: u32 = bilinear(top[lo], top[hi], bottom[lo], bottom[hi], wx, wy)
+            pix.set(y * w + x, p)
+    Picture { width: w, height: h, pix: pix }
+
+# `fg` over `bg` at opacity `alpha` (0 clear, 255 opaque), both 0x00RRGGBB.
+pub fn mix(bg: u32, fg: u32, alpha: u8) -> u32
+    let a: u32 = alpha as u32
+    let ia: u32 = 255 - a
+    let r: u32 = (((fg >> 16) & 0xFF) * a + ((bg >> 16) & 0xFF) * ia) / 255
+    let g: u32 = (((fg >> 8) & 0xFF) * a + ((bg >> 8) & 0xFF) * ia) / 255
+    let b: u32 = ((fg & 0xFF) * a + (bg & 0xFF) * ia) / 255
+    (r << 16) | (g << 8) | b
+
+# The scaled coordinate `s` (a pixel index) as a source coordinate in fixed
+# point, sampling at pixel centres: (s + 1/2) * den / num - 1/2, never
+# negative.
+fn to_source(s: i64, num: i64, den: i64) -> i64
+    let fixed: i64 = ((2 * s + 1) * den * FRAC_ONE) / (2 * num) - FRAC_HALF
+    if fixed < 0 then 0 else fixed
+
+# The four neighbours weighted by the fractions toward the right (wx) and
+# the bottom (wy), each channel on its own.
+fn bilinear(tl: u32, tr: u32, bl: u32, br: u32, wx: u32, wy: u32) -> u32
+    let r: u32 = blend_channel(tl, tr, bl, br, wx, wy, 16)
+    let g: u32 = blend_channel(tl, tr, bl, br, wx, wy, 8)
+    let b: u32 = blend_channel(tl, tr, bl, br, wx, wy, 0)
+    (r << 16) | (g << 8) | b
+
+# One channel, at bit `shift`, of the bilinear sample: a value 0..255.
+fn blend_channel(tl: u32, tr: u32, bl: u32, br: u32, wx: u32, wy: u32, shift: u32) -> u32
+    let top: u32 = channel(tl, shift) * (WEIGHT_ONE - wx) + channel(tr, shift) * wx
+    let bottom: u32 = channel(bl, shift) * (WEIGHT_ONE - wx) + channel(br, shift) * wx
+    (top * (WEIGHT_ONE - wy) + bottom * wy) >> 16
+
+fn channel(rgb: u32, shift: u32) -> u32
+    (rgb >> shift) & 0xFF
+
+fn min_i64(a: i64, b: i64) -> i64
+    if a < b then a else b
+
+fn clamp_at_least(n: i64, lo: i64) -> i64
+    if n < lo then lo else n
