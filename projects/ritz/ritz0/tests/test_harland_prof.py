@@ -146,17 +146,15 @@ def test_cli_refuses_a_file_with_no_records(tmp_path, capsys):
     assert "No profile records" in capsys.readouterr().err
 
 
-def test_ritzlib_wraps_prof_with_the_kernel_number():
-    """The Harland-only wrapper is one syscall4 of SYS_PROF (Prof, 235)."""
+def test_ritzlib_carries_profs_kernel_number():
+    """The Harland-only number is Prof's 235; a client calls syscall4."""
     src = (RITZ_ROOT / "ritzlib" / "sys.ritz").read_text()
     assert re.search(
         r'\[\[target_os = "harland"\]\]\npub const SYS_PROF: i64 = 235', src
     ), "SYS_PROF is not Harland's 235"
-    assert re.search(
-        r"pub fn sys_prof\(op: i64, a1: i64, a2: i64, a3: i64\) -> i64\n"
-        r"    return syscall4\(SYS_PROF, op, a1, a2, a3\)",
-        src,
-    ), "sys_prof does not hand the four registers to SYS_PROF"
+    # The raw wrapper would raise the status-return pin; the number is the
+    # stable part, and rdb wraps it in a typed layer.
+    assert "pub fn sys_prof(" not in src
 
 
 def test_kernel_registers_and_handles_every_prof_op():

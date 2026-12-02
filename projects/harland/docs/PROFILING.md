@@ -120,7 +120,8 @@ a boot gate.
 
 ### From a process
 
-A tool calls `sys_prof` (`ritzlib/sys.ritz`), reads `ProfSample` records
+A tool calls `syscall4(SYS_PROF, ...)` (`ritzlib/sys.ritz` carries the
+number; rdb adds the typed wrapper), reads `ProfSample` records
 (`prof_abi.prof`) and writes them in the same text format, or passes them to
 the renderer directly:
 
