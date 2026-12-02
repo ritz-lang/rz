@@ -27,6 +27,7 @@ import os
 import sys
 import ritz_ast as rast
 import module_interface
+from binder_names import private_const_name
 from metadata import MetadataCache, extract_metadata, ModuleMetadata
 from emitter.fn_cache import read_current_sig, source_file_hash, check_source_hash
 
@@ -95,6 +96,38 @@ def _rename_uses(node, name: str, new: str, seen: Set[int]) -> None:
         if child is None or isinstance(child, (str, int, float, bool)):
             continue
         _rename_uses(child, name, new, seen)
+
+
+def _rename_const_uses(node, renamed: Dict[str, str], seen: Set[int]) -> None:
+    """Every use of a renamed const under `node` names its new form
+    (AGAST #5478): an `Ident` in a value, a const initializer or a type's
+    array length, and an `IdentPattern`, which names a const when it is a
+    match arm's constant pattern.  A file cannot name a local after one of
+    its consts, so a match is the const."""
+    if id(node) in seen:
+        return
+    seen.add(id(node))
+    if isinstance(node, (list, tuple)):
+        for child in node:
+            _rename_const_uses(child, renamed, seen)
+        return
+    if isinstance(node, dict):
+        for child in node.values():
+            _rename_const_uses(child, renamed, seen)
+        return
+    if not hasattr(node, '__dataclass_fields__'):
+        return
+    if isinstance(node, (rast.Ident, rast.IdentPattern)):
+        new = renamed.get(node.name)
+        if new is not None:
+            node.name = new
+    for attr in node.__dataclass_fields__:
+        if attr == 'span':
+            continue
+        child = getattr(node, attr, None)
+        if child is None or isinstance(child, (str, int, float, bool)):
+            continue
+        _rename_const_uses(child, renamed, seen)
 
 
 # The carriers' constructors that take a payload (LANGUAGE_SPEC §10).
@@ -887,18 +920,24 @@ class ImportResolver:
                 imported_module = module_interface.parse_source(source, import_path)
             self.loaded_modules[import_path] = imported_module
 
+            # Extract and cache metadata for this imported module, before its
+            # private consts are renamed, so a `.ritz-meta` keeps the names
+            # its file wrote.
+            if self.use_cache:
+                meta = extract_metadata(imported_module, import_path)
+                self.generated_metadata[import_path] = meta
+                self.metadata_cache.put(meta)
+
+            # A private const stays with its own file's generic bodies but
+            # never joins this compile's namespace (AGAST #5478).
+            self._mangle_private_consts(imported_module, import_path)
+
             # Process imports in the imported module
             for item in imported_module.items:
                 if isinstance(item, rast.Import):
                     self._process_import(item, import_path)
                 else:
                     self._register_item(item, import_path)
-
-            # Extract and cache metadata for this imported module
-            if self.use_cache:
-                meta = extract_metadata(imported_module, import_path)
-                self.generated_metadata[import_path] = meta
-                self.metadata_cache.put(meta)
 
         finally:
             self.processing_stack.pop()
@@ -1191,11 +1230,16 @@ class ImportResolver:
                 span=dummy_span,
                 name=const_meta.name,
                 type=parse_type_string(const_meta.type),
-                value=value_ast
+                value=value_ast,
+                is_pub=getattr(const_meta, 'is_pub', True)
             )
             const_def.source_file = source_file
-            if const_meta.name not in self.constants:
-                self.constants[const_meta.name] = [const_def]
+            # A metadata import has no generic bodies to keep, so its
+            # private consts need only the legacy visible view (AGAST #5478).
+            if const_def.is_pub:
+                self._register_const_definition(const_def)
+            else:
+                self._add_private_const_view(const_def, const_def.name)
 
         # Register type aliases
         for alias_meta in meta.type_aliases:
@@ -1289,6 +1333,39 @@ class ImportResolver:
                     and getattr(entry[0], 'is_pub', False)):
                 return True
         return False
+
+    def _mangle_private_consts(self, module: rast.Module,
+                               source_file: str) -> None:
+        """Give each private const of an imported module a name unique to its
+        file, and rewrite its uses there (AGAST #5478).
+
+        A private const is visible only in its own file (LANGUAGE_SPEC
+        §15.2), yet the importer instantiates that file's generic and async
+        bodies in its own object, and those must still reach the const.  A
+        per-file name keeps it reachable from its own bodies while leaving
+        the importer's namespace alone: the original name never enters it,
+        and another file's private const of the same name cannot clash."""
+        private = [item.name for item in module.items
+                   if isinstance(item, rast.ConstDef) and not item.is_pub]
+        if not private:
+            return
+        digest = file_digest(source_file)
+        renamed = {name: private_const_name(digest, name) for name in private}
+        for item in module.items:
+            if isinstance(item, rast.ConstDef) and item.name in renamed:
+                original = item.name
+                item.name = renamed[original]
+                # R54 still counts the const under the name its file wrote.
+                item.original_name = original
+            _rename_const_uses(item, renamed, set())
+
+    def _is_main_file(self, source_file: str) -> bool:
+        """True when `source_file` is the file this compile is building.
+
+        A private item belongs to its own file's namespace (LANGUAGE_SPEC
+        §15.3), so only the compiled file's private items are merged in."""
+        return self._main_source is not None and (
+            os.path.realpath(source_file) == self._main_source)
 
     def _fns_coexist(self, a: rast.FnDef, b: rast.FnDef) -> bool:
         """Can two ungated fns of one name both exist (AGAST #1858)?
@@ -1691,41 +1768,17 @@ class ImportResolver:
                 self.extern_fns[item.name] = item
 
         elif isinstance(item, rast.ConstDef):
-            # Constants with [[target_os]] / [[target_arch]] can have
-            # multiple definitions with the same name
-            # Add to list if it is target-gated, or if name doesn't exist
-            has_target = target_key(item) != (None, None)
-            if item.name in self.constants:
-                existing_list = self.constants[item.name]
-                # Check if any existing constant conflicts (same target pair
-                # or neither is gated)
-                for existing in existing_list:
-                    existing_has_target = target_key(existing) != (None, None)
-                    if has_target and existing_has_target:
-                        # Both gated - OK if different pairs
-                        if target_key(item) == target_key(existing):
-                            if not self._consts_equal(existing, item):
-                                raise ImportError(
-                                    f"Conflicting constant definition for '{item.name}': "
-                                    f"defined differently for same target_os"
-                                )
-                            # Same definition - skip adding duplicate
-                            break
-                    elif not has_target and not existing_has_target:
-                        # Neither is gated - must be identical
-                        if not self._consts_equal(existing, item):
-                            raise ImportError(
-                                f"Conflicting constant definition for '{item.name}': "
-                                f"defined differently in multiple files"
-                            )
-                        # Same definition - skip adding duplicate
-                        break
-                    # else: one gated and one not - this is OK, both should be kept
-                else:
-                    # No conflict found - add to list
-                    self.constants[item.name].append(item)
-            else:
-                self.constants[item.name] = [item]
+            aliased = getattr(item, 'original_name', None)
+            if aliased is not None:
+                # An imported private const arrives under a name unique to
+                # its file (_mangle_private_consts, AGAST #5478), so it
+                # never clashes.  Its file's generic bodies reach it there;
+                # other files keep the legacy view of a uniquely named
+                # private const (see _add_private_const_view).
+                self._register_const_definition(item)
+                self._add_private_const_view(item, aliased)
+                return
+            self._register_const_definition(item)
 
         elif isinstance(item, rast.VarDef):
             if item.name in self.variables:
@@ -1865,6 +1918,82 @@ class ImportResolver:
             if list(av.field_names) != list(bv.field_names):
                 return False
         return True
+
+    def _register_const_definition(self, item: rast.ConstDef) -> None:
+        """Add a declared const under its own name.
+
+        Constants with [[target_os]] / [[target_arch]] can have multiple
+        definitions with the same name, one per target pair, so the name
+        maps to a list.  A `pub` const takes the name from an imported
+        private const's legacy view (AGAST #5478); a private view does not
+        conflict with the compiled file's own private const of the name,
+        which the file reads (its list entry comes last)."""
+        if item.is_pub:
+            existing = self.constants.get(item.name)
+            if existing is not None:
+                existing[:] = [c for c in existing
+                               if not getattr(c, 'is_private_view', False)]
+                if not existing:
+                    del self.constants[item.name]
+        has_target = target_key(item) != (None, None)
+        if item.name in self.constants:
+            existing_list = self.constants[item.name]
+            # Check if any existing constant conflicts (same target pair
+            # or neither is gated)
+            for existing in existing_list:
+                if getattr(existing, 'is_private_view', False):
+                    continue
+                existing_has_target = target_key(existing) != (None, None)
+                if has_target and existing_has_target:
+                    # Both gated - OK if different pairs
+                    if target_key(item) == target_key(existing):
+                        if not self._consts_equal(existing, item):
+                            raise ImportError(
+                                f"Conflicting constant definition for '{item.name}': "
+                                f"defined differently for same target_os"
+                            )
+                        # Same definition - skip adding duplicate
+                        break
+                elif not has_target and not existing_has_target:
+                    # Neither is gated - must be identical
+                    if not self._consts_equal(existing, item):
+                        raise ImportError(
+                            f"Conflicting constant definition for '{item.name}': "
+                            f"defined differently in multiple files"
+                        )
+                    # Same definition - skip adding duplicate
+                    break
+                # else: one gated and one not - this is OK, both should be kept
+            else:
+                # No conflict found - add to list
+                self.constants[item.name].append(item)
+        else:
+            self.constants[item.name] = [item]
+
+    def _add_private_const_view(self, item: rast.ConstDef, name: str) -> None:
+        """Let a uniquely named private const keep its old visible name.
+
+        LANGUAGE_SPEC §15.3 notes that const privacy is not enforced, and
+        packages rely on it (`fs` reads `sys`'s `O_WRONLY`); the imported
+        const's own file reads the per-file name.  A `pub` const of the name
+        wins (the view is not added, or is dropped when the `pub` arrives),
+        and a second file's private const of the name is ambiguous: the
+        first view stays, and the later const is reachable only from its own
+        file, so no two private consts ever clash (AGAST #5478)."""
+        existing = self.constants.get(name)
+        if existing is not None:
+            key = target_key(item)
+            for c in existing:
+                if target_key(c) != key:
+                    continue
+                if (getattr(c, 'is_pub', False)
+                        or getattr(c, 'is_private_view', False)):
+                    return
+        view = rast.ConstDef(span=item.span, name=name, type=item.type,
+                             value=item.value, is_pub=False, attrs=item.attrs)
+        view.source_file = item.source_file
+        view.is_private_view = True
+        self.constants.setdefault(name, []).append(view)
 
     def _consts_equal(self, a: rast.ConstDef, b: rast.ConstDef) -> bool:
         """Check if two constant definitions are equivalent."""

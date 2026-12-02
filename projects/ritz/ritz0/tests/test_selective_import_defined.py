@@ -177,7 +177,9 @@ pub fn main() -> i32
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_every_kind_of_declaration_is_defined(tmp_path, compiler):
     """Private types and consts count; so do an enum, a type alias, a
-    trait, a global and an `extern fn`."""
+    trait, a global and an `extern fn`.  A type keeps its legacy visibility,
+    but a private const is listed for R54 while a read of it stays private
+    (LANGUAGE_SPEC §15.3, AGAST #5478)."""
     a = """\
 struct P
     v: i32
@@ -201,7 +203,7 @@ extern fn ext_sym() -> i32
 import a { P, K, E, Alias, Tr, G, ext_sym }
 
 pub fn main() -> i32
-    let p = P { v: K }
+    let p = P { v: 3 }
     p.v
 """
     _compiles(compiler, tmp_path, a, main)
