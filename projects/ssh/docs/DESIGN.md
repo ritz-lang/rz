@@ -53,6 +53,18 @@ OpenSSH private-key format. A host key is verified as bytes against
 `known_hosts` **before** it is parsed into a curve point, so a malformed key
 is rejected at the boundary.
 
+### Randomart (`randomart.ritz`)
+
+`ssh-keygen -l -v` draws the drunken-bishop picture: a 17×9 field walked by
+the two low bits of each SHA-256 byte of the key blob (bit 0 moves left or
+right, bit 1 up or down, clamped to the field), with the start cell marked
+`S` and the end cell `E`. The symbol table is `" .o+=*BOX@%&#/^SE"`: a visit
+count saturates at `^` (index 14), so a count never collides with the `S`/`E`
+slots, and `E` wins when the walk ends where it began. The output is
+byte-identical to OpenSSH's: `test/test_randomart.ritz` pins the two
+saturation boundaries and a returning walk with fixed key fixtures, and the
+random-key parity test in `test/test_ssh_keygen.ritz` covers the rest.
+
 ### Transport (`transport.ritz`)
 
 Version exchange (RFC 4253 §4.2), binary packet protocol (§6), algorithm
