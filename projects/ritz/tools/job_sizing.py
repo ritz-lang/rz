@@ -7,10 +7,14 @@ MemoryMax=5G, yet `make tools-ratchets` set RATCHETS_J to 24 and runs two
 pools at once, roughly 48 pytest workers at ~200 MB each -- ~10 GB -- and the
 kernel OOM-killed a room's CLI.  The defaults are now
 
-    min(cpu rule, memory.max / WORKER_BYTES / pools running at once)
+    min(cpu rule, memory limit / WORKER_BYTES / pools running at once)
 
-where memory.max is the calling process's cgroup v2 limit, resolved through
-/proc/self/cgroup and /sys/fs/cgroup.  "max", a missing file or an unreadable
+where the memory limit is the tighter of the calling process's cgroup v2
+memory.high and memory.max, resolved through /proc/self/cgroup and
+/sys/fs/cgroup.  memory.high is the point the kernel starts reclaiming, so a
+sizing that fits only memory.max still thrashes: skronk's rooms run at
+memory.high=3G under memory.max=5G, and 5 GiB / 200 MiB / 2 = 12 ran 4.8 GiB
+of pytest into a 3.5 GiB throttle.  "max", a missing file or an unreadable
 value means unbounded, so the CPU rule stands.  An explicit knob (the gate's
 RZ_GATE_JOBS mapping, a developer's RATCHETS_J=...) still wins: these are
 defaults only, expanded lazily by the Makefile's `?=`.
@@ -18,8 +22,9 @@ defaults only, expanded lazily by the Makefile's `?=`.
     python3 tools/job_sizing.py ratchets|pytest|regression
 
 prints the count for the Makefile and scripts/regression.sh.  Tests override
-the host with RZ_TEST_JOBS_NPROC (a CPU count) and RZ_TEST_JOBS_MEMORY_MAX (a
-fake memory.max path; the empty string means "no cgroup limit").
+the host with RZ_TEST_JOBS_NPROC (a CPU count), RZ_TEST_JOBS_MEMORY_MAX (a
+fake memory.max path) and RZ_TEST_JOBS_MEMORY_HIGH (a fake memory.high path);
+the empty string means "no cgroup limit" for either.
 """
 
 from __future__ import annotations
@@ -59,10 +64,10 @@ def nproc() -> int:
         return max(1, os.cpu_count() or 1)
 
 
-def cgroup_memory_max_path(
+def cgroup_dir(
     proc_cgroup: Path = PROC_SELF_CGROUP, root: Path = CGROUP_ROOT
 ) -> Path | None:
-    """The v2 memory.max for this process's cgroup, or None if not cgroup v2."""
+    """This process's cgroup v2 directory, or None if not cgroup v2."""
     try:
         lines = proc_cgroup.read_text().splitlines()
     except OSError:
@@ -72,18 +77,28 @@ def cgroup_memory_max_path(
         fields = line.split(":", 2)
         if len(fields) == 3 and fields[0] == "0" and fields[1] == "":
             rel = fields[2].lstrip("/")
-            return root / rel / "memory.max" if rel else root / "memory.max"
+            return root / rel if rel else root
     return None
 
 
-def memory_max_bytes(path: Path | None = None) -> int | None:
-    """The cgroup memory limit in bytes, or None when unbounded/unknown."""
-    if path is None:
-        forced = os.environ.get("RZ_TEST_JOBS_MEMORY_MAX")
-        if forced is not None:
-            path = Path(forced) if forced else None
-        else:
-            path = cgroup_memory_max_path()
+def cgroup_memory_max_path(
+    proc_cgroup: Path = PROC_SELF_CGROUP, root: Path = CGROUP_ROOT
+) -> Path | None:
+    """The v2 memory.max for this process's cgroup, or None if not cgroup v2."""
+    base = cgroup_dir(proc_cgroup, root)
+    return base / "memory.max" if base is not None else None
+
+
+def cgroup_memory_high_path(
+    proc_cgroup: Path = PROC_SELF_CGROUP, root: Path = CGROUP_ROOT
+) -> Path | None:
+    """The v2 memory.high for this process's cgroup, or None if not cgroup v2."""
+    base = cgroup_dir(proc_cgroup, root)
+    return base / "memory.high" if base is not None else None
+
+
+def _limit_bytes(path: Path | None) -> int | None:
+    """The limit in bytes, or None when unbounded/unknown."""
     if path is None:
         return None
     try:
@@ -99,14 +114,42 @@ def memory_max_bytes(path: Path | None = None) -> int | None:
     return value if value > 0 else None
 
 
+def memory_max_bytes(path: Path | None = None) -> int | None:
+    """The cgroup memory.max in bytes, or None when unbounded/unknown."""
+    if path is None:
+        forced = os.environ.get("RZ_TEST_JOBS_MEMORY_MAX")
+        if forced is not None:
+            path = Path(forced) if forced else None
+        else:
+            path = cgroup_memory_max_path()
+    return _limit_bytes(path)
+
+
+def memory_high_bytes(path: Path | None = None) -> int | None:
+    """The cgroup memory.high in bytes, or None when unbounded/unknown."""
+    if path is None:
+        forced = os.environ.get("RZ_TEST_JOBS_MEMORY_HIGH")
+        if forced is not None:
+            path = Path(forced) if forced else None
+        else:
+            path = cgroup_memory_high_path()
+    return _limit_bytes(path)
+
+
+def memory_limit_bytes() -> int | None:
+    """The tightest cgroup limit: memory.high throttles before memory.max."""
+    limits = [n for n in (memory_high_bytes(), memory_max_bytes()) if n is not None]
+    return min(limits) if limits else None
+
+
 def sized(cpu_jobs: int, pools: int = 1, floor: int = 1, limit: object = _UNSET) -> int:
-    """min(cpu_jobs, memory.max / WORKER_BYTES / pools), floored.
+    """min(cpu_jobs, memory limit / WORKER_BYTES / pools), floored.
 
     `limit=None` means unbounded; `limit` left unset reads the real cgroup.
     """
     jobs = max(1, cpu_jobs)
     if limit is _UNSET:
-        limit = memory_max_bytes()
+        limit = memory_limit_bytes()
     if limit is not None:
         jobs = min(jobs, int(limit) // WORKER_BYTES // max(1, pools))
     return max(floor, jobs)
