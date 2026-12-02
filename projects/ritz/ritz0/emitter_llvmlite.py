@@ -790,6 +790,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self._sret_results: Dict[int, tuple] = {}
         self.struct_types: Dict[str, ir.BaseStructType] = {}  # name -> LLVM struct type
         self.struct_fields: Dict[str, List[Tuple[str, rast.Type]]] = {}  # name -> [(field_name, type)]
+        # name -> defining file, for the types the compiler builds itself (AGAST #5484).
+        self.struct_source: Dict[str, str] = {}
+        self._fmt_writer_type_name: Optional[str] = None
         self.ritz_types: Dict[str, rast.Type] = {}  # name -> Ritz AST type (for signedness)
 
         self.string_counter = 0
@@ -3247,6 +3250,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         """
         # Store field info for later lookup (legacy - kept for compatibility)
         self.struct_fields[struct_def.name] = struct_def.fields
+        self.struct_source[struct_def.name] = getattr(struct_def, 'source_file', None) or ''
 
         # [[packed]] attribute removes alignment padding between fields
         is_packed = struct_def.has_attr('packed')
@@ -3886,8 +3890,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self.impls[key].extend(impl_block.methods)
 
         for method in impl_block.methods:
-            # Mangle name: Type_method
-            mangled_name = f"{impl_block.type_name}_{method.name}"
+            # Mangle name: Type_method, with the defining file's hash so two
+            # unrelated types of one name keep distinct symbols (AGAST #5484).
+            mangled_name = self._method_symbol(impl_block.type_name, method)
             # R36's revisit (#4294): `impl Display for Span<u8>` names one
             # instantiation.  A receiver of that type is spelled `Span$u8`
             # by inference, so register the method under both keys.  Its
@@ -3899,7 +3904,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             if (not impl_block.type_params
                     and isinstance(impl_type, rast.NamedType) and impl_type.args):
                 instance = mangle_generic_name(impl_type.name, impl_type.args)
-                mangled_name = f"{instance}_{method.name}"
+                mangled_name = self._method_symbol(instance, method)
                 self.method_lookup[(instance, method.name)] = mangled_name
             self.method_lookup[(impl_block.type_name, method.name)] = mangled_name
 
@@ -3939,7 +3944,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 # The name _register_impl declared (`Span$u8_eq` for a
                 # concrete instantiation's trait impl, #4684).
                 mangled_name = self.method_lookup.get(
-                    (type_name, method.name), f"{type_name}_{method.name}")
+                    (type_name, method.name),
+                    self._method_symbol(type_name, method))
                 # Create mangled method def for emission
                 mangled_method = rast.FnDef(
                     span=method.span,
@@ -5746,10 +5752,10 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # instance is emitted in the object of the file that instantiates it,
         # and its body may call its own module's private helper, which is in
         # that module's object (AGAST #3906).  Moving the symbol keeps the
-        # call resolvable.  Methods are not mangled: a trait impl's method is
-        # called from other objects without `pub` (Drop's drop at another
-        # file's scope end), and `T_m` cannot clash: two types of one name
-        # may not both define `m` (AGAST #4609, _refuse_shared_methods).
+        # call resolvable.  A method's symbol carries its defining file too
+        # (_method_symbol, AGAST #5484): two unrelated types of one name may
+        # both define `m`, and a trait impl's method is called from other
+        # objects without `pub` (Drop's drop at another file's scope end).
         is_pub = fn_def.is_pub or getattr(
             getattr(fn_def, 'declared_method', None), 'is_pub', False)
         #
@@ -5765,12 +5771,10 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             fn.linkage = 'internal'
         elif self._private_free(fn_def, is_pub):
             fn.name = self._symbol_name(fn_def)
-        # AGAST #4609: a twin type renamed in this module (`Box__<hash>`,
-        # import_resolver._settle_type_twins) keeps its methods' `Box_m`
-        # symbols, which its own object defines.
-        symbol_type = getattr(getattr(fn_def, 'declared_method', None), 'symbol_type', None)
-        if symbol_type is not None:
-            fn.name = f"{symbol_type}_{fn_def.declared_method.name}"
+        # A twin type renamed in this module (`Box__<hash>`,
+        # import_resolver._settle_type_twins) keeps its methods' original
+        # type name in the symbol; `_process_impl` built it with
+        # _method_symbol, which reads `declared_method.symbol_type`.
 
         # Create DISubprogram for debug info (only for functions we'll define, not declarations)
         if self.emit_debug and self.di_file and self._should_emit_body(fn_def):
@@ -5841,6 +5845,32 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         digest = hashlib.sha256(
             symbol_file_key(fn_def.source_file).encode()).hexdigest()[:8]
         return f"{fn_def.name}__{digest}"
+
+    @staticmethod
+    def _method_symbol(type_name: str, method: rast.FnDef) -> str:
+        """`Type_method`, with the defining file's hash when the type is not
+        a generic instance (AGAST #5484).
+
+        Separate objects of two modules may each define a type of one name
+        with a method of one name -- ssh.wire.Writer and ritzlib.fmt.Writer
+        both have `len` -- and the two methods are unrelated.  The hash
+        keeps their symbols apart, as a private fn's (#1858); a generic
+        instance's name already carries its type arguments and its symbol is
+        the one its own object defines.  `symbol_type` is the name a
+        renamed twin kept (import_resolver._rename_type, AGAST #4609)."""
+        base = getattr(method, 'symbol_type', None) or type_name
+        source_file = getattr(method, 'source_file', None) or ''
+        if '$' in base or source_file == '' or source_file.startswith('<'):
+            return f"{base}_{method.name}"
+        digest = hashlib.sha256(
+            symbol_file_key(source_file).encode()).hexdigest()[:8]
+        return f"{base}_{method.name}__{digest}"
+
+    def _method_call_name(self, type_name: str, method_name: str) -> str:
+        """The symbol a method call `type_name.method_name(..)` names, as
+        _process_impl registered it."""
+        return self.method_lookup.get(
+            (type_name, method_name), f"{type_name}_{method_name}")
 
     def _set_debug_loc(self, node) -> None:
         """Set debug location on current builder position from AST node.
@@ -8030,10 +8060,38 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
     # Sinks: a file descriptor (an implicit print) or the program's Writer.
     # ------------------------------------------------------------------
 
+    FMT_WRITER_FIELDS = ('sink', 'state', 'fd', 'cap', 'len')
+
+    def _fmt_writer_name(self) -> str:
+        """The name in this module of ritzlib.fmt.Writer, the type the print
+        builtins build (AGAST #5484).
+
+        Another module may bring a type of the same name into the program
+        (ssh.wire.Writer), and the twin settler renames one of them; the
+        builtin means ritzlib.fmt's, so pick it by its defining file and its
+        five fields rather than by the bare name."""
+        if self._fmt_writer_type_name is not None:
+            return self._fmt_writer_type_name
+        want = set(self.FMT_WRITER_FIELDS)
+        candidates = [n for n, fields in self.struct_fields.items()
+                      if (n == 'Writer' or n.startswith('Writer__'))
+                      and len(fields) == 5
+                      and {f for f, _ in fields} == want]
+
+        def is_fmt(n: str) -> bool:
+            src = self.struct_source.get(n, '').replace('\\', '/')
+            return src.endswith('ritzlib/fmt/writer.ritz')
+
+        chosen = next((n for n in candidates if is_fmt(n)), None)
+        if chosen is None and candidates:
+            chosen = candidates[0]
+        self._fmt_writer_type_name = chosen or 'Writer'
+        return self._fmt_writer_type_name
+
     def _fmt_explicit_sink(self, writer_expr: rast.Expr, span):
         """Evaluate write/writeln's Writer expression once."""
         ptr = self._emit_expr(writer_expr)
-        wty = self.struct_types.get('Writer')
+        wty = self.struct_types.get(self._fmt_writer_name())
         if not (isinstance(ptr.type, ir.PointerType) and ptr.type.pointee == wty):
             raise EmitError(
                 "write/writeln needs a Writer as its first argument "
@@ -8074,8 +8132,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         sink appends to `line` (AGAST #5054), the buffer a single write
         flushes.
         """
-        wty = self.struct_types.get('Writer')
-        fields = self.struct_fields.get('Writer')
+        writer_name = self._fmt_writer_name()
+        wty = self.struct_types.get(writer_name)
+        fields = self.struct_fields.get(writer_name)
         if wty is None or fields is None:
             raise EmitError(
                 "printing needs the Writer struct in scope "
@@ -8113,7 +8172,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         name = "__ritz_fmt_line_sink"
         if name in self.module.globals:
             return self.module.globals[name]
-        wty = self.struct_types['Writer']
+        writer_name = self._fmt_writer_name()
+        wty = self.struct_types[writer_name]
         fn = ir.Function(self.module,
                          ir.FunctionType(self.i64, [wty.as_pointer(),
                                                     self.i8.as_pointer(), self.i64]),
@@ -8122,8 +8182,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         entry = fn.append_basic_block("entry")
         b = ir.IRBuilder(entry)
         st_ty = self._fmt_line_state_type()
-        idx_state = self._get_struct_field_index('Writer', 'state')
-        idx_fd = self._get_struct_field_index('Writer', 'fd')
+        idx_state = self._get_struct_field_index(writer_name, 'state')
+        idx_fd = self._get_struct_field_index(writer_name, 'fd')
         w, data, length = fn.args
         stt = b.bitcast(
             b.load(b.gep(w, [ir.Constant(self.i32, 0), ir.Constant(self.i32, idx_state)])),
@@ -8267,7 +8327,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # The Writer's own sink, and the `len` accounting `Writer.write`
         # does (`w.len()` / `w.view()` read it), without needing the import.
         idx = {n: i for i, n in enumerate(
-            name for name, _ in self.struct_fields['Writer'])}
+            name for name, _ in self.struct_fields[self._fmt_writer_name()])}
         sink_ptr = self.builder.load(self.builder.gep(
             wptr, [ir.Constant(self.i32, 0), ir.Constant(self.i32, idx['sink'])]))
         got = self.builder.call(sink_ptr, [wptr, ptr, length])
@@ -9716,7 +9776,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             recv = base
         else:
             recv = rast.UnaryOp(span, '@' if method == 'index' else '@&', base)
-        return rast.Call(span, rast.Ident(span, f"{name}_{method}"),
+        return rast.Call(span, rast.Ident(span, self._method_call_name(name, method)),
                          [recv, expr.index] + list(extra or []))
 
     def _struct_index(self, expr: rast.Index, use: str) -> Optional[rast.UnaryOp]:
@@ -9913,7 +9973,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         method = 'deref_mut' if mutable else 'deref'
         span = expr.span
         recv = base if through else rast.UnaryOp(span, '@&' if mutable else '@', base)
-        call = rast.Call(span, rast.Ident(span, f"{name}_{method}"), [recv])
+        call = rast.Call(span, rast.Ident(span, self._method_call_name(name, method)), [recv])
         inner = rast.UnaryOp(span, '*', call)
         if isinstance(expr, rast.Field):
             return rast.Field(span, inner, expr.field, expr.name_span)

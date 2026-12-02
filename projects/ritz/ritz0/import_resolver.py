@@ -1437,8 +1437,10 @@ class ImportResolver:
         none sees two, the definition this file sees keeps its name; every
         other is renamed `Name__<file hash>` (_symbol_name's hash) in the
         items of the files that see it, so one merged module holds both.
-        Its methods keep their `Name_m` symbols (`symbol_type`), which
-        its own object defines."""
+        Its methods keep the original type name in their symbol
+        (`symbol_type`), which its own object defines; the symbol also
+        carries the defining file (AGAST #5484), so the two twins' methods
+        of one name stay two symbols."""
         for name, held in list(self._type_twins.items()):
             # Each definition, as the files declaring it.
             kept = self.structs.get(name) or [self.enums.get(name) or self.type_aliases.get(name)]
@@ -1458,7 +1460,6 @@ class ImportResolver:
                     raise ImportError(
                         f"Conflicting {kind} definition for '{name}': "
                         f"defined in both {seen[0]} and {seen[1]}{where}")
-            self._refuse_shared_methods(name, files_of)
             own = next((f for f in groups if self._type_sees(source_path, name, files_of[f])), None)
             for f, items in groups.items():
                 if f != own:
@@ -1542,26 +1543,6 @@ class ImportResolver:
                 unit = {v for v, e in owner.items() if (e, v) in units}
                 _qualify_variants(by_file.get(path, []), owner, unit, set())
 
-    def _refuse_shared_methods(self, name: str, files_of: Dict[str, Set[str]]) -> None:
-        """A method is the symbol `T_m` (§9.4), so two twins `T` may not
-        both have a method `m`: that is two definitions of one symbol, as
-        two `pub fn`s of one name are (§15.3).  Each twin's methods are the
-        impls of `T` its own file sees."""
-        owner: Dict[str, str] = {}
-        for f, files in files_of.items():
-            for impl in self.impls:
-                if impl.type_name != name or impl.type_params:
-                    continue
-                if not self._type_sees(impl.source_file, name, files):
-                    continue
-                for method in impl.methods:
-                    other = owner.setdefault(method.name, f)
-                    if other != f:
-                        raise ImportError(
-                            f"Conflicting method symbol '{name}_{method.name}': "
-                            f"'{name}' of {other} and '{name}' of {f} both "
-                            f"define '{method.name}'")
-
     def _file_type(self, item: rast.Item) -> None:
         """Register a settled twin under the name it now has."""
         if isinstance(item, rast.StructDef):
@@ -1579,7 +1560,9 @@ class ImportResolver:
         definition itself, its generated `E.from`, its impls, and every use
         (AGAST #4609).  A use is a type (`NamedType`), a struct literal or
         pattern, an impl's type, a `T.V` / `T.m()` qualifier or a pattern's.
-        A pub method keeps `name_m` as its symbol (`symbol_type`)."""
+        A method keeps `name` as the type part of its symbol
+        (`symbol_type`), so its own object's definition is the one a caller
+        reaches."""
         from_old, from_new = enum_from_name(name), enum_from_name(new)
         items = self._all_items()
         seen: Set[int] = set()

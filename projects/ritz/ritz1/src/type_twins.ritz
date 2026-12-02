@@ -20,9 +20,10 @@
 #     driver parses everything again (main.ritz, as for #1475's aliases),
 #     and load_and_parse renames the tokens (twin_rename_tokens).  One
 #     merged module then holds both, as ritz0's does.
-#   - A method is the symbol `T_m`, so twins may not both have a method of
-#     one name (as two `pub fn`s of one name may not).  A renamed twin's
-#     methods keep the `T_m` its own object defines (twin_fix_ir_symbols).
+#   - A method's symbol carries its defining file (`T_m__<hash>`), so twins
+#     may both have a method of one name without clashing.  A renamed
+#     twin's methods keep the symbol its own object defines
+#     (twin_fix_ir_symbols).
 #   - Bare-variant ambiguity is judged over the enums a file sees
 #     (twin_variant_views; ast_helpers enum_of_variant_unique).
 #
@@ -140,67 +141,6 @@ fn tt_report(kind: i32, name_sv: StrView, a: StrView, b: StrView, seer: *VisMod)
         msg.push_str(" sees both")
     eprintln_string(@msg)
 
-fn tt_impl_of(ib: *ImplBlock, name_sv: StrView) -> bool
-    ib.type_params == null and ib.type_name.eq(name_sv)
-
-# The group an impl of `name` belongs to: the one its file sees, or None.
-fn tt_impl_group(ts: *TwinSet, ib: *ImplBlock, name_sv: StrView, main_path: StrView) -> Option<i32>
-    var file: StrView = ib.def_file
-    if file.len == 0
-        file = main_path
-    tt_seen_group(ts, tt_mod(file), name_sv)
-
-# Another group than `g` whose impls of `name` define a method named as
-# `meth`, or None.
-fn tt_method_owner(ts: *TwinSet, m: *Module, name_sv: StrView, meth: *FnDef, g: i32, main_path: StrView) -> Option<i32>
-    let mname: StrView = meth.name
-    var ib: *ImplBlock = m.impls
-    while ib != null
-        if tt_impl_of(ib, name_sv)
-            let h: i32 = tt_impl_group(ts, ib, name_sv, main_path).unwrap_or(-1)
-            if h >= 0 and h != g
-                var other: *FnDef = ib.methods
-                while other != null
-                    if other.name.eq(mname)
-                        return Some(h)
-                    other = other.next
-        ib = ib.next
-    None
-
-# A method of `name` that two groups' impls both define: ritz0's
-# `_refuse_shared_methods`.  true once reported.
-fn tt_refuse_shared_methods(ts: *TwinSet, m: *Module, name_sv: StrView, main_path: StrView) -> bool
-    var ib: *ImplBlock = m.impls
-    while ib != null
-        if tt_impl_of(ib, name_sv)
-            let g: i32 = tt_impl_group(ts, ib, name_sv, main_path).unwrap_or(-1)
-            if g >= 0
-                var meth: *FnDef = ib.methods
-                while meth != null
-                    let h: i32 = tt_method_owner(ts, m, name_sv, meth, g, main_path).unwrap_or(-1)
-                    if h >= 0
-                        let mname: StrView = meth.name
-                        var msg: String = string_from("Error: Conflicting method symbol '")
-                        msg.push_str(name_sv)
-                        msg.push('_')
-                        msg.push_str(mname)
-                        msg.push_str("': '")
-                        msg.push_str(name_sv)
-                        msg.push_str("' of ")
-                        msg.push_str(tt_group_file(ts, h))
-                        msg.push_str(" and '")
-                        msg.push_str(name_sv)
-                        msg.push_str("' of ")
-                        msg.push_str(tt_group_file(ts, g))
-                        msg.push_str(" both define '")
-                        msg.push_str(mname)
-                        msg.push_str("'")
-                        eprintln_string(@msg)
-                        return true
-                    meth = meth.next
-        ib = ib.next
-    false
-
 # `name` renamed for group `g`: `Name__<hash of its file's canonical path>`.
 fn tt_new_name(ts: *TwinSet, name_sv: StrView, g: i32) -> StrView
     var key: String = tt_key(tt_group_file(ts, g))
@@ -268,9 +208,6 @@ fn tt_settle_name(ctx: *ParseCtx, m: *Module, i: i64, main_path: StrView) -> boo
                 seen_a = g2
             g2 = g2 + 1
         vm = vm.next
-    if a.kind == TYPE_NOTE_STRUCT or a.kind == TYPE_NOTE_ENUM
-        if tt_refuse_shared_methods(@ts, m, name_sv, main_path)
-            return true
     # The input's keeps its name; each other is renamed where it is seen.
     let own: i32 = tt_seen_group(@ts, tt_mod(main_path), name_sv).unwrap_or(-1)
     var g3: i32 = 0
@@ -366,16 +303,21 @@ fn tt_method_at(m: *Module, r: *TwinRename, ir: StrView, at: i64) -> bool
             while meth != null
                 let end: i64 = at + (meth.name.len)
                 if end <= ir.len and ir.slice(at, end).eq(meth.name)
-                    if end == ir.len or ir.get(end) == '(' or ir.get(end) == '"' or ir.get(end) == ' '
+                    # '(' / '"' / ' ' end the name directly; '_' begins the
+                    # defining file's `__<hash>` suffix.
+                    if end == ir.len
+                        return true
+                    let c: u8 = ir.get(end)
+                    if c == '(' or c == '"' or c == ' ' or c == '_'
                         return true
                 meth = meth.next
         ib = ib.next
     false
 
-# The IR with a renamed twin's methods under the `T_m` symbols its own
-# object defines (`@Box__<hash>_get` -> `@Box_get`, quoted or not), as
-# ritz0's `symbol_type`.  Its methods are never defined here: they are its
-# own file's, where it keeps its name.
+# The IR with a renamed twin's methods under the symbols its own object
+# defines (`@Box__<hash>_get__<file hash>` -> `@Box_get__<file hash>`,
+# quoted or not), as ritz0's `symbol_type`.  Its methods are never defined
+# here: they are its own file's, where it keeps its name.
 pub fn twin_fix_ir_symbols(ctx: *ParseCtx, m: *Module, ir: StrView) -> String
     var out: String = string_new()
     var i: i64 = 0
