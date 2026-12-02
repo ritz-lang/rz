@@ -26,6 +26,7 @@ import ritzlib.time { sleep_ms }
 
 import backend.gop { Gop }
 import backend.harland_fb { OpenError, fb_epoch, gop_open }
+import pump { DRAIN_BUDGET, Drained, drain }
 import session.desk { LoginOutcome, Session, session_paint }
 
 # How long the splash stays up, so a poller sees it before the login.
@@ -34,7 +35,7 @@ const SPLASH_HOLD_MS: i64 = 5000
 const IDLE_MS: i64 = 1000
 # The pause after a shell exits, so a loop of failing shells stays readable.
 const RESTART_MS: i64 = 250
-const READ_CHUNK: i64 = 256
+const READ_CHUNK: i64 = 4096
 const RZSH: StrView = "/bin/rzsh"
 # What the session shows when the shell on its pty exits.
 const SHELL_EXIT_NOTICE: StrView = "\n[prism] shell exited; starting a new one\n"
@@ -44,6 +45,10 @@ const SLOW_FRAME_MS: i64 = 50
 # How long the shell's terminal is polled for output before the console's
 # keys are looked at again.
 const PUMP_MS: i32 = 20
+# The fastest the session repaints while output is streaming. The pump keeps
+# draining between paints, so a fast producer costs one frame, not one frame
+# per read burst.
+const FRAME_MS: i64 = 16
 
 # Why the shell could not be started.
 enum ShellError
@@ -139,15 +144,11 @@ fn forward_keys(s: @&Session, input: @Fd, master: @Fd, chunk: Span<u8>) -> Keyed
         Output.Idle => Keyed.Idle
         Output.Ended => Keyed.Ended
 
-# Draw the master's output, waiting at most PUMP_MS. False once the shell
-# has closed its terminal.
-fn drain_output(s: @&Session, master: @Fd, chunk: Span<u8>) -> bool
-    match read_ready(master, PUMP_MS, chunk)
-        Output.Bytes(n) =>
-            s.show_stream(StrView { ptr: chunk.ptr, len: n })
-            true
-        Output.Idle => true
-        Output.Ended => false
+# Draw the master's output: wait at most PUMP_MS for it to start, then take
+# everything that is ready. Drained.Ended once the shell has closed its
+# terminal.
+fn drain_output(s: @&Session, master: @Fd, chunk: Span<u8>) -> Drained
+    drain(s, master, chunk, PUMP_MS, DRAIN_BUDGET)
 
 # Move the master's output into the session and the console's keys into the
 # master, painting the changed rows, until the shell exits. A client that
@@ -161,6 +162,7 @@ fn pump_shell(s: @&Session, gop: @&Gop, shell: @&Shell)
     var input_open: bool = true
     var client_epoch: u64 = fb_epoch()
     var client_owns: bool = false
+    var last_paint: Instant = Instant.now()
     loop
         if input_open
             match forward_keys(s, @input, master, chunk)
@@ -171,8 +173,14 @@ fn pump_shell(s: @&Session, gop: @&Gop, shell: @&Shell)
                         s.invalidate()
                 Keyed.Ended => input_open = false
                 Keyed.Idle => pass
-        if not drain_output(s, master, chunk)
-            return
+        var paint_now: bool = true
+        match drain_output(s, master, chunk)
+            Drained.Ended => return
+            Drained.Idle => pass
+            Drained.Fed(_) =>
+                # Output is still arriving: keep draining and paint at the
+                # frame rate, so a large listing costs frames, not reads.
+                paint_now = last_paint.elapsed().as_millis() >= FRAME_MS
         # A client that mapped the frame owns it. Sampled before painting,
         # and after the output that announced it.
         let epoch: u64 = fb_epoch()
@@ -182,8 +190,9 @@ fn pump_shell(s: @&Session, gop: @&Gop, shell: @&Shell)
         let reply: String = s.take_reply()
         if not reply.is_empty()
             let _sent: Result<(), Errno> = master.write_str(reply.as_view())
-        if not client_owns
+        if not client_owns and paint_now
             paint(s, gop)
+            last_paint = Instant.now()
 
 # Whether `bytes` went to the shell's terminal (false: it is gone).
 fn master_accept(master: @Fd, bytes: Span<u8>) -> bool

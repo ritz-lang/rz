@@ -1,0 +1,71 @@
+# Feeding the session from the shell's terminal.
+#
+# A shell writes in bursts. Reading one small block and painting after it
+# spends a whole frame on a few lines of the burst; drain takes everything
+# the terminal has ready, up to a budget, so one paint covers the burst.
+
+import ritzlib.fd { Fd }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+import ritzlib.timedread { wait_readable }
+
+import session.desk { Session }
+
+# How much one drain call ingests before returning to the caller to paint.
+pub const DRAIN_BUDGET: i64 = 65536
+
+# What one drain call found.
+pub enum Drained
+    Fed(i64)    # this many bytes went to the session
+    Idle        # nothing was ready
+    Ended       # the terminal closed
+
+# One look at the terminal.
+enum Ready
+    Got(i64)
+    Idle
+    Ended
+
+# Wait up to `timeout` for a readable byte, then read whatever is there.
+fn read_once(master: @Fd, buf: Span<u8>, timeout: i32) -> Ready
+    match wait_readable(master.raw(), timeout)
+        Ok(ready) =>
+            if not ready
+                return Ready.Idle
+            match master.read(buf)
+                Ok(n) => if n <= 0 then Ready.Ended else Ready.Got(n)
+                Err(_) => Ready.Ended
+        Err(_) => Ready.Ended
+
+# Read what `master` has ready into `s`, waiting `wait_ms` for the first
+# byte and not at all after it, until nothing more is ready or `budget`
+# bytes have been fed. The caller paints once afterwards.
+pub fn drain(s: @&Session, master: @Fd, buf: Span<u8>, wait_ms: i32,
+             budget: i64) -> Drained
+    if buf.len() == 0
+        return Drained.Idle
+    var total: i64 = 0
+    var timeout: i32 = wait_ms
+    loop
+        match read_once(master, buf, timeout)
+            Ready.Got(n) =>
+                s.show_stream(StrView { ptr: buf.ptr, len: n })
+                total += n
+                timeout = 0
+            Ready.Idle => return fed_or_idle(total)
+            Ready.Ended => return ended_or_fed(total)
+        if total >= budget
+            return Drained.Fed(total)
+
+# `total` bytes fed: Fed when any, Idle when none.
+fn fed_or_idle(total: i64) -> Drained
+    if total == 0
+        return Drained.Idle
+    Drained.Fed(total)
+
+# The end of the terminal after `total` bytes fed: Ended when none, so the
+# caller paints the last burst before the next call reports the close.
+fn ended_or_fed(total: i64) -> Drained
+    if total == 0
+        return Drained.Ended
+    Drained.Fed(total)

@@ -1,0 +1,159 @@
+# Terminal output performance: a large output at 1920x1080.
+#
+# The session's ingest (ANSI parse, cell write, scroll, scrollback) and its
+# paint are timed together the way the boot pump drives them: a block of the
+# shell's bytes, then one paint. The scroll test also counts the rows a
+# paint touches, so a full redraw per linefeed cannot pass unnoticed.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Pipe, pipe }
+import ritzlib.instant { Instant }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import backend.scanout { RamFrame, Scanout }
+import pump { DRAIN_BUDGET, Drained, drain }
+import session.desk { LoginOutcome, Session, session_paint }
+
+const SCREEN_W: i64 = 1920
+const SCREEN_H: i64 = 1080
+const LINES: i64 = 200000
+
+fn logged_in() -> Session
+    var s: Session = Session.new(SCREEN_W, SCREEN_H)
+    s.finish_startup()
+    for b in "harland"
+        s.type_byte(b)
+    let _opened: LoginOutcome = s.enter()
+    s.show_stream("\e[2J\e[1;1H")
+    s
+
+# A root-filesystem listing: about as many bytes per line as `find /` gives.
+fn listing(lines: i64) -> String
+    var out: String = string_new()
+    for i in 0..lines
+        format_into(@&out, "/usr/src/rustc-1.75.0/src/tools/rustdoc/src/librustdoc/item-{i}.rs\n")
+    out
+
+fn pump(s: @&Session, frame: @&RamFrame, data: StrView, chunk: i64) -> i64
+    let start: Instant = Instant.now()
+    var at: i64 = 0
+    while at < data.len()
+        let end: i64 = if at + chunk > data.len() then data.len() else at + chunk
+        s.show_stream(data.slice(at, end))
+        session_paint(s, frame)
+        at = end
+    start.elapsed().as_millis()
+
+# The boot pump drains everything the pty has ready before painting. A burst
+# of 45 KiB must reach the session in one call, not one small read per paint.
+[[test]]
+fn test_drain_takes_the_whole_ready_burst_in_one_call() -> i32
+    var s: Session = Session.new(320, 200)
+    s.finish_startup()
+    for b in "harland"
+        s.type_byte(b)
+    let _opened: LoginOutcome = s.enter()
+    var ends: Pipe = match pipe()
+        Ok(p) => p
+        Err(_) =>
+            assert false, "a pipe"
+            return 1
+    let data: String = listing(700)
+    let written: Result<(), Errno> = ends.write.write_all(span_from_strview(data.as_view()))
+    assert written.is_ok(), "the burst fits a pipe"
+    var buf: [4096]u8
+    let chunk: Span<u8> = @buf
+    match drain(@&s, @ends.read, chunk, 0, DRAIN_BUDGET)
+        Drained.Fed(n) =>
+            assert n == data.len(), "one call took the whole burst"
+        Drained.Idle =>
+            assert false, "bytes were ready"
+        Drained.Ended =>
+            assert false, "the pipe is open"
+    match drain(@&s, @ends.read, chunk, 0, DRAIN_BUDGET)
+        Drained.Fed(_) =>
+            assert false, "the burst is consumed"
+        Drained.Idle => pass
+        Drained.Ended =>
+            assert false, "the write end is still open"
+    let _closed: Result<(), Errno> = ends.close()
+    0
+
+# A scanout that counts the work a paint asks of it, so a scroll can be
+# checked for repainting one row instead of the whole grid.
+struct CountScanout
+    width: i64
+    height: i64
+    fills: i64
+    moves: i64
+
+impl Scanout for CountScanout
+    fn width(self: @CountScanout) -> i64
+        self.width
+
+    fn height(self: @CountScanout) -> i64
+        self.height
+
+    fn put(self: @&CountScanout, _x: i64, _y: i64, _rgb: u32)
+        pass
+
+    fn fill_rect(self: @&CountScanout, _x: i64, _y: i64, _w: i64, _h: i64, _rgb: u32)
+        self.fills += 1
+
+    fn move_rows(self: @&CountScanout, _dst_y: i64, _src_y: i64, _x: i64,
+                 _w: i64, _h: i64)
+        self.moves += 1
+
+# Lines arriving slowly must shift the frame and repaint the exposed row,
+# not draw every row of the grid again.
+[[test]]
+fn test_a_linefeed_repaints_one_row_not_the_grid() -> i32
+    var s: Session = Session.new(320, 200)
+    s.finish_startup()
+    for b in "harland"
+        s.type_byte(b)
+    let _opened: LoginOutcome = s.enter()
+    var out: CountScanout = CountScanout {
+        width: 320, height: 200, fills: 0, moves: 0
+    }
+    s.show_stream("\e[2J\e[1;1H")
+    session_paint(@&s, @&out)
+    out.fills = 0
+    out.moves = 0
+    let cols: i64 = s.cols()
+    for i in 0..20
+        var line: String = string_new()
+        format_into(@&line, "line {i}\n")
+        s.show_stream(line.as_view())
+        session_paint(@&s, @&out)
+    assert out.moves > 0, "a linefeed shifted the frame"
+    assert out.fills < 20 * 3 * cols, "a linefeed repaints about one row"
+    0
+
+# The interactive budget: a saturated producer at 1920x1080. The check is
+# generous (a loaded gate box is slower than a dev box); the scroll and
+# per-row tests above pin the shape of the work.
+[[test]]
+fn test_a_large_output_drains_interactively() -> i32
+    let data: String = listing(LINES)
+    var s: Session = logged_in()
+    var frame: RamFrame = RamFrame.new(SCREEN_W, SCREEN_H)
+    session_paint(@&s, @&frame)
+    let ms: i64 = pump(@&s, @&frame, data.as_view(), 65536)
+    assert ms < 6000, "200000 lines at 1920x1080 inside the frame budget"
+    0
+
+# A trickle of output: a block every few lines. It must stay interactive,
+# which is what the frame shift buys over redrawing every row.
+[[test]]
+fn test_a_trickling_output_paints_without_a_full_redraw() -> i32
+    let data: String = listing(2000)
+    var s: Session = logged_in()
+    var frame: RamFrame = RamFrame.new(SCREEN_W, SCREEN_H)
+    session_paint(@&s, @&frame)
+    let ms: i64 = pump(@&s, @&frame, data.as_view(), 256)
+    assert ms < 4500, "2000 lines from a slow producer stay interactive"
+    0

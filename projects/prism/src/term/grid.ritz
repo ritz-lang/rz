@@ -16,11 +16,14 @@ import term.cell { Cell }
 # what it uses. The alternate screen has no history.
 pub const HISTORY_CAP: i64 = 1000
 
-# cols by rows cells, row-major, every one blank.
+# cols by rows cells, every one blank. Rows form a ring: `top` is the
+# physical row logical row 0 currently maps to. A full-screen scroll moves
+# `top` instead of copying every cell, so a linefeed costs one row of cells.
 pub struct Grid
     cols: i64
     rows: i64
     cells: Vec<Cell>
+    top: i64
 
 impl Grid
     # A cols-by-rows grid of blank cells.
@@ -30,7 +33,19 @@ impl Grid
         var cells: Vec<Cell> = vec_zeroed<Cell>(c * r)
         for i in 0..c * r
             cells.set(i, Cell.blank())
-        Grid { cols: c, rows: r, cells: cells }
+        Grid { cols: c, rows: r, cells: cells, top: 0 }
+
+    # The physical row logical row `row` maps to. Both addends are less than
+    # rows, so one conditional subtract replaces a division.
+    fn phys(self: @Grid, row: i64) -> i64
+        let at: i64 = self.top + row
+        if at >= self.rows then at - self.rows else at
+
+    # The first cell of logical row `row`, unchecked. The callers have
+    # checked the row, and Grid owns the cells, so the raw pointer stays
+    # inside its owner.
+    fn row_cells(self: @&Grid, row: i64) -> *Cell
+        self.cells.get_ptr(self.phys(row) * self.cols)
 
     # The grid's width in columns.
     pub fn cols(self: @Grid) -> i64
@@ -44,18 +59,34 @@ impl Grid
     pub fn get(self: @Grid, row: i64, col: i64) -> Cell
         if row < 0 or col < 0 or row >= self.rows or col >= self.cols
             return Cell.blank()
-        self.cells.get(row * self.cols + col)
+        self.cells.get(self.phys(row) * self.cols + col)
 
     # Store `cell` at (row, col); outside the grid does nothing.
     pub fn set(self: @&Grid, row: i64, col: i64, cell: Cell)
         if row < 0 or col < 0 or row >= self.rows or col >= self.cols
             return
-        self.cells.set(row * self.cols + col, cell)
+        *(self.row_cells(row) + col) = cell
+
+    # Write `text` across `row` from `col`, every cell taking `proto`'s
+    # colours and attributes. Outside the row does nothing.
+    pub fn write_text(self: @&Grid, row: i64, col: i64, text: StrView, proto: Cell)
+        if row < 0 or row >= self.rows or col < 0 or col + text.len() > self.cols
+            return
+        let cells: *Cell = self.row_cells(row)
+        var i: i64 = 0
+        for b in text
+            *(cells + col + i) = Cell {
+                ch: b,
+                fg: proto.fg,
+                bg: proto.bg,
+                attrs: proto.attrs
+            }
+            i += 1
 
     # Blank every cell.
     pub fn blank(self: @&Grid)
         for i in 0..self.cells.len()
-            self.cells.set(i, Cell.blank())
+            *(self.cells.get_ptr(i)) = Cell.blank()
 
     # True when `row`, trailing blanks removed, is exactly `want`.
     pub fn row_eq(self: @Grid, row: i64, want: StrView) -> bool
@@ -79,15 +110,18 @@ impl Grid
             return
         let first: i64 = if lo < 0 then 0 else lo
         let last: i64 = if hi > self.cols then self.cols else hi
+        let cells: *Cell = self.row_cells(row)
         for c in first..last
-            self.cells.set(row * self.cols + c, Cell.blank())
+            *(cells + c) = Cell.blank()
 
     # Copy every cell of row `src` into row `dst`.
     pub fn copy_row(self: @&Grid, dst: i64, src: i64)
         if dst < 0 or dst >= self.rows or src < 0 or src >= self.rows
             return
+        let to: *Cell = self.row_cells(dst)
+        let from: *Cell = self.row_cells(src)
         for col in 0..self.cols
-            self.cells.set(dst * self.cols + col, self.get(src, col))
+            *(to + col) = *(from + col)
 
     # Open `count` blank rows at `row`, pushing rows down to `bottom`.
     pub fn insert_lines(self: @&Grid, row: i64, bottom: i64, count: i64)
@@ -113,23 +147,25 @@ impl Grid
     pub fn insert_chars(self: @&Grid, row: i64, col: i64, count: i64)
         if count <= 0 or row < 0 or row >= self.rows or col < 0 or col >= self.cols
             return
+        let cells: *Cell = self.row_cells(row)
         var at: i64 = self.cols - 1
         while at >= col + count
-            self.cells.set(row * self.cols + at, self.get(row, at - count))
+            *(cells + at) = *(cells + at - count)
             at -= 1
         for c in col..col + count
-            self.set(row, c, Cell.blank())
+            *(cells + c) = Cell.blank()
 
     # Remove `count` columns at `col` of `row`, pulling cells left.
     pub fn delete_chars(self: @&Grid, row: i64, col: i64, count: i64)
         if count <= 0 or row < 0 or row >= self.rows or col < 0 or col >= self.cols
             return
+        let cells: *Cell = self.row_cells(row)
         var at: i64 = col
         while at < self.cols - count
-            self.cells.set(row * self.cols + at, self.get(row, at + count))
+            *(cells + at) = *(cells + at + count)
             at += 1
         for c in self.cols - count..self.cols
-            self.set(row, c, Cell.blank())
+            *(cells + c) = Cell.blank()
 
     # Blank `count` columns at `col` of `row`, leaving the rest in place.
     pub fn erase_chars(self: @&Grid, row: i64, col: i64, count: i64)
@@ -137,24 +173,42 @@ impl Grid
             return
         self.erase(row, col, col + count)
 
-    # Scroll rows top..bottom up by `count`, blanking at the bottom.
+    # Scroll rows top..bottom up by `count`, blanking at the bottom. A
+    # full-screen scroll advances the row ring, so it costs `count` rows of
+    # cells rather than every row of the grid.
     pub fn scroll_up(self: @&Grid, top: i64, bottom: i64, count: i64)
         if count <= 0 or top < 0 or bottom >= self.rows or top > bottom
             return
-        for r in top..bottom - count + 1
-            self.copy_row(r, r + count)
-        for r in bottom - count + 1..bottom + 1
+        let span: i64 = bottom - top + 1
+        let n: i64 = if count > span then span else count
+        if top == 0 and bottom == self.rows - 1
+            let at: i64 = self.top + n
+            self.top = if at >= self.rows then at - self.rows else at
+            for r in self.rows - n..self.rows
+                self.erase(r, 0, self.cols)
+            return
+        for r in top..bottom - n + 1
+            self.copy_row(r, r + n)
+        for r in bottom - n + 1..bottom + 1
             self.erase(r, 0, self.cols)
 
     # Scroll rows top..bottom down by `count`, blanking at the top.
     pub fn scroll_down(self: @&Grid, top: i64, bottom: i64, count: i64)
         if count <= 0 or top < 0 or bottom >= self.rows or top > bottom
             return
+        let span: i64 = bottom - top + 1
+        let n: i64 = if count > span then span else count
+        if top == 0 and bottom == self.rows - 1
+            let shift: i64 = n % self.rows
+            self.top = (self.top - shift + self.rows) % self.rows
+            for r in 0..n
+                self.erase(r, 0, self.cols)
+            return
         var at: i64 = bottom
-        while at >= top + count
-            self.copy_row(at, at - count)
+        while at >= top + n
+            self.copy_row(at, at - n)
             at -= 1
-        for r in top..top + count
+        for r in top..top + n
             self.erase(r, 0, self.cols)
 
     # A cols-by-rows copy of this grid, taking row 0 from `src_top`; rows
@@ -203,13 +257,15 @@ impl History
 
     # Push row `row` of `grid` as the newest line, evicting the oldest when
     # the ring is full.
-    fn push_row(self: @&History, grid: @Grid, row: i64)
+    fn push_row(self: @&History, grid: @&Grid, row: i64)
         if self.cap <= 0
             return
         let base: i64 = (self.total % self.cap) * self.cols
         reserve_cells(@&self.cells, base + self.cols)
+        let from: *Cell = grid.row_cells(row)
+        let to: *Cell = self.cells.get_ptr(base)
         for col in 0..self.cols
-            self.cells.set(base + col, grid.get(row, col))
+            *(to + col) = *(from + col)
         self.total += 1
         if self.len < self.cap
             self.len += 1
@@ -327,7 +383,7 @@ impl Screens
 
     # Push row `row` of the primary screen onto the scrollback.
     pub fn push_history_row(self: @&Screens, row: i64)
-        self.history.push_row(@self.primary, row)
+        self.history.push_row(@&self.primary, row)
 
     # Forget the scrollback.
     pub fn clear_history(self: @&Screens)
