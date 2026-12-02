@@ -5602,8 +5602,8 @@ newline), a backslash outside quotes, and runs of space, tab, CR and LF.
 `split_with_comments` also drops a `#` comment to end of line. Nothing is
 expanded: `$x`, `` `cmd` `` and `*` come back as written. An unterminated
 quote or a trailing backslash is a `ShlexError`, whose `describe()` names
-the byte offset. `quote` makes one word safe to paste into `sh`; `join`
-does that for an argv, so `split(join(words))` returns `words`.
+the byte offset. `quote` makes one word safe to paste into `sh`; `shlex_join`
+does that for an argv, so `split(shlex_join(words))` returns `words`.
 
 ```ritz
 import ritzlib.gvec
@@ -5621,7 +5621,7 @@ fn test_shlex_example() -> i32
             assert false, "a quoted line splits"
     assert quote("a b").eq("'a b'")
     var argv: [2]StrView = ["a b", "c"]
-    assert join(@argv).eq("'a b' c")
+    assert shlex_join(@argv).eq("'a b' c")
     0
 ```
 
@@ -5630,7 +5630,7 @@ fn test_shlex_example() -> i32
 | `split` | `fn(s: StrView) -> Result<Vec<String>, ShlexError>` | POSIX words, no comments |
 | `split_with_comments` | `fn(s: StrView) -> Result<Vec<String>, ShlexError>` | As `split`, `#` to newline is a comment |
 | `quote` | `fn(s: StrView) -> String` | One word, escaped for `sh` |
-| `join` | `fn(words: [StrView]) -> String` | An argv as one shell-safe line |
+| `shlex_join` | `fn(words: [StrView]) -> String` | An argv as one shell-safe line |
 
 **Methods** (`impl ShlexError`):
 

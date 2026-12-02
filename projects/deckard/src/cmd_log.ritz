@@ -1,0 +1,238 @@
+# cmd_log: `deckard log [--oneline] [--max-count=N] [<rev>] [-- <path>]`.
+#
+# The walk follows parents from the revision, newest first (git's order on a
+# linear history), decoding one commit into a reused buffer. A path filter
+# compares the tree entry at that path between a commit and each parent, so a
+# commit that did not touch it is skipped without diffing any content.
+
+import ritzlib.datetime { UtcDateTime }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.datefmt { DateFormat }
+import lib.object.commit { CommitObject }
+import lib.object.headers { Signature }
+import lib.object.id { ObjectId }
+import lib.odb.store { ObjectBuf }
+
+import src.cmd_output { emit_output, fatal, usage }
+import src.cmd_repo { abbreviate }
+import src.objects { DbError, Flat, Repo, open_repo }
+
+const LOG_USAGE_TEXT: StrView = "deckard log [--oneline] [--max-count=N] [<rev>] [-- <path>]"
+const LOG_MAX_COUNT_FLAG: StrView = "--max-count="
+const LOG_NO_LIMIT: i64 = -1
+const LOG_INDENT: StrView = "    "
+
+# `deckard log`.
+pub fn run_log_command(args: Span<StrView>, start: i64) -> i32
+    var oneline: bool = false
+    var no_pager: bool = false
+    var max_count: i64 = LOG_NO_LIMIT
+    var rev: Option<StrView> = None
+    var paths: Vec<StrView> = vec_new<StrView>()
+    var options_done: bool = false
+    var at: i64 = start
+    while at < args.len
+        let arg: StrView = args.get(at)
+        if options_done
+            paths.push(arg)
+        else if arg.eq("--")
+            options_done = true
+        else if arg.eq("--oneline")
+            oneline = true
+        else if arg.eq("--no-pager")
+            no_pager = true
+        else if arg.starts_with(LOG_MAX_COUNT_FLAG)
+            max_count = match arg.skip(LOG_MAX_COUNT_FLAG.len).parse_i64()
+                Some(value) => value
+                None => return usage(LOG_USAGE_TEXT)
+        else if arg.eq("--max-count") or arg.eq("-n")
+            if at + 1 >= args.len
+                return usage(LOG_USAGE_TEXT)
+            max_count = match args.get(at + 1).parse_i64()
+                Some(value) => value
+                None => return usage(LOG_USAGE_TEXT)
+            at += 1
+        else if arg.starts_with("-")
+            return usage(LOG_USAGE_TEXT)
+        else
+            match rev
+                Some(_) => return usage(LOG_USAGE_TEXT)
+                None => rev = Some(arg)
+        at += 1
+
+    var repo: Repo = match open_repo()
+        Ok(value) => value
+        Err(e) =>
+            let why: String = e.describe()
+            return fatal(why.as_view())
+    let name: StrView = match rev
+        Some(value) => value
+        None => "HEAD"
+    let tip: ObjectId = match repo.resolve_rev(name)
+        Ok(value) => value
+        Err(e) =>
+            let why: String = e.describe()
+            return fatal(why.as_view())
+    var out: String = string_new()
+    match emit_log(@&repo, tip, oneline, max_count, @paths, @&out)
+        Ok(_) => pass
+        Err(e) =>
+            let why: String = e.describe()
+            return fatal(why.as_view())
+    emit_output(out.as_view(), no_pager)
+
+# Walk from `tip` and append each selected commit's text in `out`.
+fn emit_log(repo: @Repo, tip: ObjectId, oneline: bool, max_count: i64,
+            paths: @Vec<StrView>, out: @&String) -> Result<(), DbError>
+    var stack: Vec<ObjectId> = vec_new<ObjectId>()
+    var seen: Vec<ObjectId> = vec_new<ObjectId>()
+    stack.push(tip)
+    seen.push(tip)
+    var emitted: i64 = 0
+    var first: bool = true
+    while stack.len() > 0
+        if max_count >= 0 and emitted >= max_count
+            return Ok(())
+        let id: ObjectId = stack.pop()
+        var buf: ObjectBuf = ObjectBuf.new()
+        let commit: CommitObject = repo.commit(id, @&buf)?
+        if includes(repo, @commit, paths)?
+            if oneline
+                push_oneline(out, id, repo.abbrev(), @commit)
+            else
+                if not first
+                    out.push('\n' as u8)
+                push_header(out, id, repo.abbrev(), @commit)
+            emitted += 1
+            first = false
+        let parents: @Vec<ObjectId> = commit.parents()
+        var k: i64 = parents.len()
+        while k > 0
+            k -= 1
+            let parent: ObjectId = parents.get(k)
+            if not contains_id(@seen, parent)
+                seen.push(parent)
+                stack.push(parent)
+    Ok(())
+
+# True when the commit touches any filtered path relative to a parent.
+fn includes(repo: @Repo, commit: @CommitObject, paths: @Vec<StrView>) -> Result<bool, DbError>
+    if paths.len() == 0
+        return Ok(true)
+    let tree: ObjectId = commit.tree()
+    let parents: @Vec<ObjectId> = commit.parents()
+    if parents.len() == 0
+        for p in 0..paths.len()
+            match repo.lookup_path(tree, paths.get(p))?
+                Some(_) => return Ok(true)
+                None => pass
+        return Ok(false)
+    for p in 0..parents.len()
+        var parent_buf: ObjectBuf = ObjectBuf.new()
+        let parent: CommitObject = repo.commit(parents.get(p), @&parent_buf)?
+        let parent_tree: ObjectId = parent.tree()
+        for q in 0..paths.len()
+            let now: Option<Flat> = repo.lookup_path(tree, paths.get(q))?
+            let before: Option<Flat> = repo.lookup_path(parent_tree, paths.get(q))?
+            if not same_entry(now, before)
+                return Ok(true)
+    Ok(false)
+
+# True when two tree entries name the same mode and object.
+fn same_entry(a: Option<Flat>, b: Option<Flat>) -> bool
+    match a
+        None =>
+            match b
+                None => true
+                Some(_) => false
+        Some(left) =>
+            match b
+                None => false
+                Some(right) =>
+                    if left.mode != right.mode
+                        false
+                    else
+                        left.id.same(right.id)
+
+fn contains_id(seen: @Vec<ObjectId>, id: ObjectId) -> bool
+    for i in 0..seen.len()
+        if seen.get(i).same(id)
+            return true
+    false
+
+fn push_oneline(out: @&String, id: ObjectId, abbrev: i64, commit: @CommitObject)
+    let hex: String = abbreviate(id, abbrev)
+    out.push_str(hex.as_view())
+    out.push(' ' as u8)
+    out.push_str(subject(commit.message()))
+    out.push('\n' as u8)
+
+# The first line of a commit message.
+fn subject(message: StrView) -> StrView
+    let nl: i64 = message.find_byte('\n')
+    if nl < message.len
+        message.take(nl)
+    else
+        message
+
+# The `commit`/`Merge`/`Author`/`Date` block and the indented message.
+pub fn push_header(out: @&String, id: ObjectId, abbrev: i64, commit: @CommitObject)
+    let hex: String = id.to_hex()
+    out.push_str("commit ")
+    out.push_str(hex.as_view())
+    out.push('\n' as u8)
+    let parents: @Vec<ObjectId> = commit.parents()
+    if parents.len() > 1
+        out.push_str("Merge:")
+        for i in 0..parents.len()
+            let parent_hex: String = abbreviate(parents.get(i), abbrev)
+            out.push(' ' as u8)
+            out.push_str(parent_hex.as_view())
+        out.push('\n' as u8)
+    let author: Signature = commit.author()
+    out.push_str("Author: ")
+    out.push_str(author.name())
+    out.push_str(" <")
+    out.push_str(author.email())
+    out.push_str(">\n")
+    out.push_str("Date:   ")
+    out.push_str(date_text(author).as_view())
+    out.push('\n' as u8)
+    out.push('\n' as u8)
+    push_message(out, commit.message())
+
+# `Name <email>`'s instant in git's default date format.
+fn date_text(sig: Signature) -> String
+    var raw: String = string_new()
+    format_into(@&raw, "{sig.time()} {sig.timezone()}")
+    match DateFormat.Raw.parse(raw.as_view())
+        Ok(date) =>
+            match UtcDateTime.from_unix(date.time)
+                Ok(utc) =>
+                    match utc.to_git_default(date.offset)
+                        Ok(text) => text
+                        Err(_) => raw
+                Err(_) => raw
+        Err(_) => raw
+
+# The message with four spaces before every line, blank ones included.
+fn push_message(out: @&String, message: StrView)
+    var start: i64 = 0
+    var at: i64 = 0
+    while at < message.len
+        if message.get(at) == '\n' as u8
+            out.push_str(LOG_INDENT)
+            out.push_str(message.slice(start, at))
+            out.push('\n' as u8)
+            start = at + 1
+        at += 1
+    if start < message.len
+        out.push_str(LOG_INDENT)
+        out.push_str(message.slice(start, message.len))
+        out.push('\n' as u8)

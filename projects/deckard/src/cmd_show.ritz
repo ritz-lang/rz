@@ -1,0 +1,103 @@
+# cmd_show: `deckard show [--stat] [<rev>] [-- <path>]`.
+#
+# A commit's header and message, then the diff against its first parent (the
+# empty tree for a root commit). `--stat` prints the change summary in place
+# of the patch, as `git show --stat` does.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.object.commit { CommitObject }
+import lib.object.id { ObjectId }
+import lib.odb.store { ObjectBuf }
+
+import src.cmd_log { push_header }
+import src.cmd_output { emit_output, fatal, usage }
+import src.diff_collect { render_changes, tree_pair }
+import src.diff_render { StatLine, render_stat }
+import src.objects { DbError, Repo, open_repo }
+
+const SHOW_USAGE_TEXT: StrView = "deckard show [--stat] [<rev>] [-- <path>]"
+
+# `deckard show`.
+pub fn run_show_command(args: Span<StrView>, start: i64) -> i32
+    var stat_only: bool = false
+    var no_pager: bool = false
+    var rev: Option<StrView> = None
+    var paths: Vec<StrView> = vec_new<StrView>()
+    var options_done: bool = false
+    var at: i64 = start
+    while at < args.len
+        let arg: StrView = args.get(at)
+        if options_done
+            paths.push(arg)
+        else if arg.eq("--")
+            options_done = true
+        else if arg.eq("--stat")
+            stat_only = true
+        else if arg.eq("--no-pager")
+            no_pager = true
+        else if arg.starts_with("-")
+            return usage(SHOW_USAGE_TEXT)
+        else
+            match rev
+                Some(_) => return usage(SHOW_USAGE_TEXT)
+                None => rev = Some(arg)
+        at += 1
+
+    var repo: Repo = match open_repo()
+        Ok(value) => value
+        Err(e) =>
+            let why: String = e.describe()
+            return fatal(why.as_view())
+    let name: StrView = match rev
+        Some(value) => value
+        None => "HEAD"
+    let commit_id: ObjectId = match repo.resolve_rev(name)
+        Ok(value) => value
+        Err(e) =>
+            let why: String = e.describe()
+            return fatal(why.as_view())
+    let filter: StrView = if paths.len() > 0 then paths.get(0) else ""
+
+    var out: String = string_new()
+    var commit_buf: ObjectBuf = ObjectBuf.new()
+    let commit: CommitObject = match repo.commit(commit_id, @&commit_buf)
+        Ok(value) => value
+        Err(e) =>
+            let why: String = e.describe()
+            return fatal(why.as_view())
+    push_header(@&out, commit_id, repo.abbrev(), @commit)
+    out.push('\n' as u8)
+
+    let parents: @Vec<ObjectId> = commit.parents()
+    var old_tree: Option<ObjectId> = None
+    if parents.len() > 0
+        var parent_buf: ObjectBuf = ObjectBuf.new()
+        match repo.commit(parents.get(0), @&parent_buf)
+            Ok(parent) => old_tree = Some(parent.tree())
+            Err(e) =>
+                let why: String = e.describe()
+                return fatal(why.as_view())
+    let new_tree: ObjectId = commit.tree()
+    var stats: Vec<StatLine> = vec_new<StatLine>()
+    var changes = match tree_pair(@&repo, old_tree, Some(new_tree), filter)
+        Ok(value) => value
+        Err(e) =>
+            let why: String = e.describe()
+            return fatal(why.as_view())
+    match render_changes(@&repo, @&changes, repo.abbrev(), not stat_only, @&out, @&stats)
+        Ok(_) => pass
+        Err(e) =>
+            let why: String = e.describe()
+            return fatal(why.as_view())
+    if stat_only
+        out = string_new()
+        push_header(@&out, commit_id, repo.abbrev(), @commit)
+        out.push('\n' as u8)
+        let block: String = render_stat(@&stats)
+        out.push_str(block.as_view())
+    emit_output(out.as_view(), no_pager)
