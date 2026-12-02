@@ -466,7 +466,13 @@ SEED=""
 if [[ "$TOOLCHAIN_FETCH" = 1 ]]; then
     SEED="python3 projects/ritz/tools/toolchain_gate.py seed $SHA --key $TOOLCHAIN_KEY${TOOLCHAIN_CACHE:+ --cache $TOOLCHAIN_CACHE} --checkout . && "
 fi
-CMD="${RZ_GATE_CMD:-rm -rf projects/ritz/.regression projects/ritz/ritz1/build && ${SEED}make -C projects/ritz smoke && make -C projects/ritz ci-local ARGS=\"--fail-fast --parallel --skip Smoke ${BASE:+--diff-base $BASE }${TOOLCHAIN_JOBS}\"}"
+# `--skip Smoke` names a step in the bootstrap job only (AGAST #1897). A
+# userland-scoped gate drops that job, and ci-local refuses a --skip that
+# matches no selected step, so the flag goes with the job: a deckard/prism
+# train gated only userland jobs and the gate died before its first step.
+SKIP_SMOKE="--skip Smoke"
+[[ "$TOOLCHAIN_JOBS" == *"--job bootstrap"* ]] || SKIP_SMOKE=""
+CMD="${RZ_GATE_CMD:-rm -rf projects/ritz/.regression projects/ritz/ritz1/build && ${SEED}make -C projects/ritz smoke && make -C projects/ritz ci-local ARGS=\"--fail-fast --parallel ${SKIP_SMOKE:+$SKIP_SMOKE }${BASE:+--diff-base $BASE }${TOOLCHAIN_JOBS}\"}"
 UNIT="ritz-gate-$NAME"
 TREE="$GATES/.trees/$UNIT"
 # The gate's own exec-able TMPDIR, beside its checkout (AGAST #3704).
