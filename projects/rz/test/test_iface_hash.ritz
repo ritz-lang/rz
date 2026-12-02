@@ -1,0 +1,295 @@
+# test_iface_hash.ritz - an import's interface hash from the shared store.
+#
+# Runs tools/iface_hash_reference.py (rz0's own module_interface over one real
+# module closure, recording the digests beside the interface texts), then
+# obtains every digest through lib.iface_hash from that store and compares
+# both the digests and the interface-mode key with rz0's. That key is what a
+# native build needs so its objects hit rz0's default-mode entries.
+
+import ritzlib.fs { chdir, cwd, path_dirname, path_exists, path_join, read_file,
+                    write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json, json_parse }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
+import ritzlib.result { Result }
+import ritzlib.span { span_empty, span_from_vec }
+import ritzlib.string { String, string_from, string_from_bytes, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, exec_capture, sandbox_path }
+import lib.cache { ArtifactStore }
+import lib.cache_key { Compiler, Flags, InterfaceDep, clang_line_of, codegen_hash,
+                       hosted_flags, iface_dep, material_from_interface,
+                       module_key_from_interface, target_id }
+import lib.iface_hash { IfaceHashError, interface_hash, text_key }
+import lib.manifest_types { string_at }
+
+# The nearest ancestor of the working directory holding the workspace's
+# rz.toml; "" when there is none.
+fn workspace_root(start: StrView) -> String
+    var dir: StrView = start
+    loop
+        if path_exists(path_join(dir, "rz.toml").as_view())
+            return string_from(dir)
+        let parent: StrView = path_dirname(dir)
+        if parent.eq(dir)
+            return string_new()
+        dir = parent
+
+fn find_root() -> String
+    match cwd()
+        Ok(here) => workspace_root(here.as_view())
+        Err(_) => string_new()
+
+# RITZ_VERIFY_IR, as build_pipeline's `_verify_ir_enabled` reads it.
+fn verify_ir_enabled() -> bool
+    match env_get("RITZ_VERIFY_IR")
+        Some(v) => v.eq("1") or v.eq("true") or v.eq("yes") or v.eq("on")
+        None => false
+
+# The string field `name` of object `j` (the reference always emits it).
+fn str_field(j: @Json, name: StrView) -> StrView
+    let v: @Json = j.get_field(name).unwrap()
+    match v.get_string()
+        Some(s) => s
+        None => ""
+
+fn array_str(item: @Json) -> StrView
+    match item.get_string()
+        Some(s) => s
+        None => ""
+
+fn differ(what: StrView, source: StrView, want: StrView, got: StrView) -> i32
+    print("FAIL: {what} differs for {source}\n")
+    print("  want {want}\n")
+    print("  got  {got}\n")
+    1
+
+# The digest the reference recorded for `path`, if it listed it.
+fn want_digest(files: @Json, path: StrView) -> Option<StrView>
+    for i in 0..files.array_len()
+        let e: @Json = files.get_index(i).unwrap()
+        if str_field(e,"path").eq(path)
+            return Some(str_field(e,"digest"))
+    None
+
+[[test]]
+fn test_iface_hash_matches_rz0_interface_mode() -> i32
+    let root: String = find_root()
+    assert root.len() > 0, "the workspace root is found before the store"
+    var tool: String = string_from(root.as_view())
+    tool.push_str("/projects/rz/tools/iface_hash_reference.py")
+    let store_root: String = sandbox_path("ifacehash", "store")
+    var args: Vec<StrView> = vec_new<StrView>()
+    args.push(tool.as_view())
+    # exec_capture gives the child only this environment. It needs PATH for
+    # its clang probe, and a private store for the records it writes.
+    var path_var: String = string_new()
+    path_var.push_str("PATH=")
+    match env_get("PATH")
+        Some(p) => path_var.push_str(p)
+        None => path_var.push_str("/usr/local/bin:/usr/bin:/bin")
+    var store_var: String = string_new()
+    store_var.push_str("RITZ_CACHE_DIR=")
+    store_var.push_str(store_root.as_view())
+    var penv: Vec<StrView> = vec_new<StrView>()
+    penv.push(path_var.as_view())
+    penv.push(store_var.as_view())
+    let cap: Captured = match exec_capture("python3", span_from_vec(@args),
+                                           span_from_vec(@penv), span_empty<u8>())
+        Ok(c) => c
+        Err(_) =>
+            assert false, "python3 ran the interface hash reference"
+            return 1
+    assert cap.status.success(), "the interface hash reference succeeded"
+    let text: String = string_from_bytes(cap.output())
+    let doc: Json = match json_parse(text.as_view())
+        Ok(d) => d
+        Err(_) =>
+            assert false, "the interface hash reference printed JSON"
+            return 1
+
+    let target: String = target_id()
+    let want_target: StrView = str_field(@doc, "target")
+    if not target.as_view().eq(want_target)
+        print("FAIL: target differs\n  want {want_target}\n  got  {target.as_view()}\n")
+        return 1
+
+    let compiler_name: StrView = str_field(@doc, "compiler")
+    let compiler: Compiler = match Compiler.from_name(compiler_name)
+        Some(c) => c
+        None =>
+            assert false, "the reference names a known compiler"
+            return 1
+    var ritz: String = string_from(root.as_view())
+    ritz.push_str("/projects/ritz")
+    let want_fp: StrView = str_field(@doc, "compiler_fp")
+    let fp: String = match codegen_hash(ritz.as_view(), compiler)
+        Ok(h) => h
+        Err(_) =>
+            assert false, "the compiler fingerprint is supported"
+            return 1
+    if not fp.as_view().eq(want_fp)
+        print("FAIL: compiler fingerprint differs\n  want {want_fp}\n  got  {fp.as_view()}\n")
+        return 1
+
+    match chdir(root.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the test enters the repository root"
+            return 1
+
+    let store: ArtifactStore = ArtifactStore.with_root(store_root.as_view())
+    let files: @Json = doc.get_field("files").unwrap()
+    # Every digest the reference used must be obtainable from the store.
+    var checked: i64 = 0
+    for i in 0..files.array_len()
+        let e: @Json = files.get_index(i).unwrap()
+        let path: StrView = str_field(e,"path")
+        let got: String = match interface_hash(@store, path)
+            Ok(h) => h
+            Err(err) =>
+                print("FAIL: no interface hash for {path}: {err.message().as_view()}\n")
+                return 1
+        let want: StrView = str_field(e,"digest")
+        if not got.as_view().eq(want)
+            return differ("interface hash", path, want, got.as_view())
+        let source: String = match read_file(path)
+            Ok(t) => t
+            Err(_) =>
+                assert false, "the listed source is readable"
+                return 1
+        let key: String = text_key(source.as_view())
+        let want_key: StrView = str_field(e,"text_key")
+        if not key.as_view().eq(want_key)
+            return differ("interface text key", path, want_key, key.as_view())
+        checked += 1
+    assert checked > 0, "at least one interface hash was obtained"
+
+    # The key rz0's default mode computes from those digests, recomputed
+    # here from the digests the store gave us.
+    let source: StrView = str_field(@doc, "source")
+    let imports: @Json = doc.get_field("imports").unwrap()
+    var owned: Vec<String> = vec_new<String>()
+    for i in 0..imports.array_len()
+        let item: @Json = imports.get_index(i).unwrap()
+        let path: StrView = array_str(item)
+        let got: String = match interface_hash(@store, path)
+            Ok(h) => h
+            Err(err) =>
+                print("FAIL: no interface hash for import {path}: {err.message().as_view()}\n")
+                return 1
+        let want: StrView = match want_digest(files, path)
+            Some(d) => d
+            None =>
+                assert false, "every import is in the reference's file list"
+                return 1
+        if not got.as_view().eq(want)
+            return differ("import interface hash", path, want, got.as_view())
+        owned.push(got)
+    var deps: Vec<InterfaceDep> = vec_new<InterfaceDep>()
+    for i in 0..imports.array_len()
+        let item: @Json = imports.get_index(i).unwrap()
+        let path: StrView = array_str(item)
+        deps.push(iface_dep(path, string_at(@owned, i)))
+    let schema: StrView = str_field(@doc, "deps_schema")
+    var flags: Flags = hosted_flags(compiler_name, clang_line_of(target.as_view()),
+                                    verify_ir_enabled())
+    flags.with_deps(schema)
+    let material: String = match material_from_interface(
+            want_fp, want_target, @flags, source, span_from_vec(@deps),
+            Some(root.as_view()))
+        Ok(s) => s
+        Err(err) =>
+            print("FAIL: interface material for {source}: {err.message().as_view()}\n")
+            return 1
+    let want_material: StrView = str_field(@doc, "material")
+    if not material.as_view().eq(want_material)
+        return differ("interface material", source, want_material, material.as_view())
+    let key: String = match module_key_from_interface(
+            want_fp, want_target, @flags, source, span_from_vec(@deps),
+            Some(root.as_view()))
+        Ok(s) => s
+        Err(err) =>
+            print("FAIL: interface key for {source}: {err.message().as_view()}\n")
+            return 1
+    let want_key: StrView = str_field(@doc, "key")
+    if not key.as_view().eq(want_key)
+        return differ("interface key", source, want_key, key.as_view())
+    0
+
+[[test]]
+fn test_iface_hash_reports_what_the_store_lacks() -> i32
+    let store_root: String = sandbox_path("ifacehash", "empty-store")
+    let store: ArtifactStore = ArtifactStore.with_root(store_root.as_view())
+    let missing: String = sandbox_path("ifacehash", "absent.ritz")
+    match interface_hash(@store, missing.as_view())
+        Ok(_) =>
+            assert false, "a missing source is a read error"
+            return 1
+        Err(err) =>
+            match err
+                Read(_, _) => pass
+                _ =>
+                    assert false, "a missing source is a read error"
+                    return 1
+
+    let unrecorded: String = sandbox_path("ifacehash", "unrecorded.ritz")
+    let source: StrView = "fn f() -> i32\n    1\n"
+    match write_file(unrecorded.as_view(), source)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch source is written"
+            return 1
+    match interface_hash(@store, unrecorded.as_view())
+        Ok(_) =>
+            assert false, "a source no front end read has no digest"
+            return 1
+        Err(err) =>
+            match err
+                NotRecorded(path) =>
+                    assert path.eq(unrecorded.as_view()), "the error names the module"
+                _ =>
+                    assert false, "a source no front end read has no digest"
+                    return 1
+
+    # A record that is not a sha256 hex digest is refused, not keyed by.
+    let key: String = text_key(source)
+    match store.put_bytes(key.as_view(), "rzih", "not a digest")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the malformed record is stored"
+            return 1
+    match interface_hash(@store, unrecorded.as_view())
+        Ok(_) =>
+            assert false, "a malformed record has no digest"
+            return 1
+        Err(err) =>
+            match err
+                Malformed(path) =>
+                    assert path.eq(unrecorded.as_view()), "the error names the module"
+                _ =>
+                    assert false, "a malformed record has no digest"
+                    return 1
+
+    # The right length is not enough: the record is the hex alphabet.
+    var non_hex: String = string_new()
+    for _ in 0..64
+        non_hex.push('z')
+    match store.put_bytes(key.as_view(), "rzih", non_hex.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the non-hex record is stored"
+            return 1
+    match interface_hash(@store, unrecorded.as_view())
+        Ok(_) =>
+            assert false, "a non-hex record has no digest"
+            return 1
+        Err(err) =>
+            match err
+                Malformed(path) =>
+                    assert path.eq(unrecorded.as_view()), "the error names the module"
+                _ =>
+                    assert false, "a non-hex record has no digest"
+                    return 1
+    0
