@@ -1,0 +1,412 @@
+# Host tests of nvdisp.scanout (docs/NVIDIA.md).
+#
+# Each test calls nvidia_scanout with a PCI identity and a register
+# window. The expected geometry is the literal decode of the words the
+# fixture writes. The window returns 0 for an offset the fixture did not
+# program, so a shifted address reads a zero and the head is absent.
+
+import nvdisp.scanout {
+    Regs, PciId, Bars, Family, nvidia_is_display, nvidia_scanout,
+    NVIDIA_VENDOR, BAR0_BOOT_LEN, PIXEL_FORMAT_RGBX, PIXEL_FORMAT_BGRX, PIXEL_BPP
+}
+
+const WORDS: i64 = 8
+
+struct Word
+    off: u32
+    val: u32
+
+struct Window
+    words: [8]Word
+    count: i64
+
+var g_reads: i64 = 0
+var g_max_off: u32 = 0
+
+fn note(off: u32)
+    g_reads = g_reads + 1
+    if off > g_max_off
+        g_max_off = off
+
+impl Regs for Window
+    fn rd(self: @Window, off: u32) -> u32
+        note(off)
+        for i in 0..self.count
+            if self.words[i].off == off
+                return self.words[i].val
+        0
+
+fn window_new() -> Window
+    Window { count: 0 }
+
+fn put(w: @&Window, off: u32, val: u32)
+    if w.count >= WORDS
+        return
+    w.words[w.count] = Word { off: off, val: val }
+    w.count = w.count + 1
+
+fn wide_bars(vram: u64) -> Bars
+    Bars { mmio_len: 0x01000000, vram: vram, vram_len: 0x10000000 }
+
+fn gtx1070() -> PciId
+    PciId { vendor: 0x10de, device: 0x1b81, class_code: 0x03, subclass: 0x00 }
+
+fn ada_card() -> PciId
+    PciId { vendor: 0x10de, device: 0x27bb, class_code: 0x03, subclass: 0x00 }
+
+fn boot_pascal(w: @&Window)
+    put(w, 0x00000000, 0x130000a1)
+    put(w, 0x00000a00, 0x134000a1)
+
+fn boot_ada(w: @&Window)
+    put(w, 0x00000000, 0x194000a1)
+    put(w, 0x00000a00, 0x194000a1)
+
+fn boot_pair(w: @&Window, boot0: u32, boot42: u32)
+    put(w, 0x00000000, boot0)
+    put(w, 0x00000a00, boot42)
+
+# Head 0, armed. Origin 0x1000, 1920x1080, pitch units 0x20, A8R8G8B8.
+fn head0_bgrx(w: @&Window)
+    put(w, 0x00640460, 0x00001000)
+    put(w, 0x00640468, 0x04380780)
+    put(w, 0x0064046c, 0x01002000)
+    put(w, 0x00640470, 0x0000cf00)
+    put(w, 0x00640474, 0x00000001)
+
+fn ask(id: PciId, bars: Bars, w: @Window) -> Claim
+    g_reads = 0
+    g_max_off = 0
+    nvidia_scanout(id, bars, w)
+
+[[test]]
+fn test_format_constants_match_harland() -> i32
+    assert NVIDIA_VENDOR == 0x10de, "NVIDIA vendor"
+    assert BAR0_BOOT_LEN == 0xa04, "PMC_BOOT_42 must fit"
+    assert PIXEL_FORMAT_RGBX == 0, "RGBX"
+    assert PIXEL_FORMAT_BGRX == 1, "BGRX"
+    assert PIXEL_BPP == 32, "32 bpp"
+    assert Family.Maxwell.name().eq("Maxwell"), "Maxwell"
+    assert Family.Pascal.name().eq("Pascal"), "Pascal"
+    assert Family.Volta.name().eq("Volta"), "Volta"
+    assert Family.Ada.name().eq("Ada"), "Ada"
+    assert Family.OtherGsp.name().eq("GSP"), "GSP"
+    assert Family.Unknown.name().eq("unknown"), "unknown"
+    0
+
+[[test]]
+fn test_gtx1070_programmed_head_is_bgrx_framebuffer() -> i32
+    var w: Window = window_new()
+    boot_pascal(@&w)
+    head0_bgrx(@&w)
+    match ask(gtx1070(), wide_bars(0xc0000000), @w)
+        Framebuffer(family, fb) =>
+            assert family == Family.Pascal, "GTX 1070 is Pascal"
+            assert fb.base == 0xc0100000, "BAR1 plus the armed origin"
+            assert fb.width == 1920, "width"
+            assert fb.height == 1080, "height"
+            assert fb.stride == 8192, "pitch units shifted"
+            assert fb.format == 1, "A8R8G8B8 is BGRX"
+            assert fb.bpp == 32, "32 bpp"
+            assert g_max_off >= 0x00640460, "the armed head was read"
+        _ =>
+            assert false, "programmed Pascal head"
+    0
+
+[[test]]
+fn test_pascal_head1_rgbx_is_not_head0() -> i32
+    var w: Window = window_new()
+    boot_pascal(@&w)
+    put(@&w, 0x00640760, 0x00000200)
+    put(@&w, 0x00640768, 0x02d00500)
+    put(@&w, 0x0064076c, 0x01001400)
+    put(@&w, 0x00640770, 0x0000d500)
+    put(@&w, 0x00640774, 0x00000001)
+    match ask(gtx1070(), wide_bars(0xe0000000), @w)
+        Framebuffer(family, fb) =>
+            assert family == Family.Pascal, "Pascal"
+            assert fb.base == 0xe0020000, "BAR1 plus head 1 origin"
+            assert fb.width == 1280, "width"
+            assert fb.height == 720, "height"
+            assert fb.stride == 5120, "head 1 pitch"
+            assert fb.format == 0, "A8B8G8R8 is RGBX"
+            assert fb.bpp == 32, "32 bpp"
+        _ =>
+            assert false, "head 1 is the programmed surface"
+    0
+
+[[test]]
+fn test_ada_with_evo_state_needs_gsp() -> i32
+    var w: Window = window_new()
+    boot_ada(@&w)
+    head0_bgrx(@&w)
+    match ask(ada_card(), wide_bars(0xc0000000), @w)
+        NeedsGsp(family) =>
+            assert family == Family.Ada, "RTX 3500 Ada is Ada"
+            assert g_reads == 2, "boot registers only"
+            assert g_max_off == 0xa00, "PMC_BOOT_42 is the last read"
+        _ =>
+            assert false, "Ada has no scanout without GSP-RM"
+    0
+
+[[test]]
+fn test_pascal_without_armed_head_has_no_scanout() -> i32
+    var w: Window = window_new()
+    boot_pascal(@&w)
+    match ask(gtx1070(), wide_bars(0xc0000000), @w)
+        NoScanout(family) =>
+            assert family == Family.Pascal, "the chip is still Pascal"
+        _ =>
+            assert false, "an unprogrammed head is not a framebuffer"
+    0
+
+[[test]]
+fn test_non_nvidia_display_stays_unbound() -> i32
+    let id: PciId = PciId { vendor: 0x8086, device: 0x1234, class_code: 0x03, subclass: 0x00 }
+    assert not nvidia_is_display(id), "Intel is not an NVIDIA display"
+    var w: Window = window_new()
+    boot_pascal(@&w)
+    head0_bgrx(@&w)
+    match ask(id, wide_bars(0xc0000000), @w)
+        NotNvidia =>
+            assert g_reads == 0, "a non-NVIDIA device is not read"
+        _ =>
+            assert false, "a non-NVIDIA device stays unbound"
+    0
+
+[[test]]
+fn test_gp104_audio_stays_unbound() -> i32
+    let id: PciId = PciId { vendor: 0x10de, device: 0x10f0, class_code: 0x04, subclass: 0x03 }
+    assert not nvidia_is_display(id), "10de:10f0 is not a display"
+    var w: Window = window_new()
+    match ask(id, wide_bars(0xc0000000), @w)
+        NotDisplay => pass
+        _ =>
+            assert false, "GP104 audio stays unbound"
+    0
+
+[[test]]
+fn test_ad104_audio_stays_unbound() -> i32
+    let id: PciId = PciId { vendor: 0x10de, device: 0x22bc, class_code: 0x04, subclass: 0x03 }
+    assert not nvidia_is_display(id), "10de:22bc is not a display"
+    var w: Window = window_new()
+    match ask(id, wide_bars(0xc0000000), @w)
+        NotDisplay => pass
+        _ =>
+            assert false, "AD104 audio stays unbound"
+    0
+
+[[test]]
+fn test_three_d_subclass_is_a_display_function() -> i32
+    let id: PciId = PciId { vendor: 0x10de, device: 0x1b81, class_code: 0x03, subclass: 0x02 }
+    assert nvidia_is_display(id), "subclass 2 is 3D"
+    var w: Window = window_new()
+    boot_pascal(@&w)
+    head0_bgrx(@&w)
+    match ask(id, wide_bars(0xc0000000), @w)
+        Framebuffer(family, fb) =>
+            assert family == Family.Pascal, "3D function, Pascal chip"
+            assert fb.base == 0xc0100000, "same armed head"
+        _ =>
+            assert false, "a 3D controller with a programmed head"
+    0
+
+[[test]]
+fn test_blocklinear_head_is_not_linear() -> i32
+    var w: Window = window_new()
+    boot_pascal(@&w)
+    put(@&w, 0x00640460, 0x00001000)
+    put(@&w, 0x00640468, 0x04380780)
+    put(@&w, 0x0064046c, 0x00002000)
+    put(@&w, 0x00640470, 0x0000cf00)
+    put(@&w, 0x00640474, 0x00000001)
+    match ask(gtx1070(), wide_bars(0xc0000000), @w)
+        NoScanout(family) =>
+            assert family == Family.Pascal, "Pascal"
+        _ =>
+            assert false, "blocklinear is not a linear framebuffer"
+    0
+
+[[test]]
+fn test_zero_aperture_is_not_a_framebuffer() -> i32
+    var w: Window = window_new()
+    boot_pascal(@&w)
+    head0_bgrx(@&w)
+    let bars: Bars = Bars { mmio_len: 0x01000000, vram: 0, vram_len: 0 }
+    match ask(gtx1070(), bars, @w)
+        NoScanout(family) =>
+            assert family == Family.Pascal, "Pascal"
+        _ =>
+            assert false, "no VRAM aperture"
+    0
+
+[[test]]
+fn test_surface_past_the_aperture_is_absent() -> i32
+    var w: Window = window_new()
+    boot_pascal(@&w)
+    head0_bgrx(@&w)
+    let bars: Bars = Bars { mmio_len: 0x01000000, vram: 0xc0000000, vram_len: 0x1000 }
+    match ask(gtx1070(), bars, @w)
+        NoScanout(_) => pass
+        _ =>
+            assert false, "the surface does not fit the aperture"
+    0
+
+[[test]]
+fn test_fallen_off_bus_is_not_a_framebuffer() -> i32
+    var w: Window = window_new()
+    put(@&w, 0x00000000, 0xffffffff)
+    put(@&w, 0x00000a00, 0xffffffff)
+    head0_bgrx(@&w)
+    match ask(gtx1070(), wide_bars(0xc0000000), @w)
+        FallenOffBus =>
+            assert g_max_off == 0xa00, "boot registers only"
+        _ =>
+            assert false, "a card that fell off the bus"
+    0
+
+[[test]]
+fn test_short_bar_is_not_read() -> i32
+    var w: Window = window_new()
+    boot_pascal(@&w)
+    head0_bgrx(@&w)
+    let bars: Bars = Bars { mmio_len: 0xa03, vram: 0xc0000000, vram_len: 0x10000000 }
+    match ask(gtx1070(), bars, @w)
+        ShortBar =>
+            assert g_reads == 0, "BAR0 shorter than PMC_BOOT_42 is not read"
+        _ =>
+            assert false, "a short BAR0"
+    0
+
+[[test]]
+fn test_boot42_names_ada_on_a_gtx_id() -> i32
+    var w: Window = window_new()
+    boot_ada(@&w)
+    head0_bgrx(@&w)
+    match ask(gtx1070(), wide_bars(0xc0000000), @w)
+        NeedsGsp(family) =>
+            assert family == Family.Ada, "PMC_BOOT_42 arch 0x19 is Ada"
+        _ =>
+            assert false, "the family is the boot register"
+    0
+
+[[test]]
+fn test_volta_evo_words_are_not_a_scanout() -> i32
+    var w: Window = window_new()
+    put(@&w, 0x00000000, 0x140000a1)
+    put(@&w, 0x00000a00, 0x144000a1)
+    head0_bgrx(@&w)
+    match ask(gtx1070(), wide_bars(0xc0000000), @w)
+        NoScanout(family) =>
+            assert family == Family.Volta, "Volta"
+            assert g_max_off == 0xa00, "Volta does not read the EVO image"
+        _ =>
+            assert false, "Volta display is NVDisplay"
+    0
+
+[[test]]
+fn test_legacy_device_id_stays_unbound() -> i32
+    let id: PciId = PciId { vendor: 0x10de, device: 0x001f, class_code: 0x03, subclass: 0x00 }
+    assert not nvidia_is_display(id), "device 0x1f is below the legacy gate"
+    var w: Window = window_new()
+    match ask(id, wide_bars(0), @w)
+        NotDisplay => pass
+        _ =>
+            assert false, "a legacy NVIDIA id stays unbound"
+    0
+
+# Origin 0, so the byte offset is inside the aperture. 1080 rows at stride
+# 8192 do not fit in one row of that stride.
+[[test]]
+fn test_rows_past_the_aperture_are_absent() -> i32
+    var w: Window = window_new()
+    boot_pascal(@&w)
+    put(@&w, 0x00640460, 0x00000000)
+    put(@&w, 0x00640468, 0x04380780)
+    put(@&w, 0x0064046c, 0x01002000)
+    put(@&w, 0x00640470, 0x0000cf00)
+    put(@&w, 0x00640474, 0x00000001)
+    let bars: Bars = Bars { mmio_len: 0x01000000, vram: 0xc0000000, vram_len: 8192 }
+    match ask(gtx1070(), bars, @w)
+        NoScanout(family) =>
+            assert family == Family.Pascal, "Pascal"
+        _ =>
+            assert false, "1080 rows do not fit in one row"
+    0
+
+[[test]]
+fn test_both_maxwell_archs_publish_the_armed_head() -> i32
+    var first: Window = window_new()
+    boot_pair(@&first, 0x110000a1, 0x114000a1)
+    head0_bgrx(@&first)
+    match ask(gtx1070(), wide_bars(0xc0000000), @first)
+        Framebuffer(family, fb) =>
+            assert family == Family.Maxwell, "arch 0x11 is Maxwell"
+            assert fb.base == 0xc0100000, "armed origin"
+            assert fb.width == 1920, "width"
+            assert fb.height == 1080, "height"
+            assert fb.stride == 8192, "stride"
+            assert fb.format == 1, "BGRX"
+        _ =>
+            assert false, "Maxwell gen 1 reads the armed head"
+    var second: Window = window_new()
+    boot_pair(@&second, 0x120000a1, 0x124000a1)
+    head0_bgrx(@&second)
+    match ask(gtx1070(), wide_bars(0xc0000000), @second)
+        Framebuffer(gen2, fb2) =>
+            assert gen2 == Family.Maxwell, "arch 0x12 is Maxwell"
+            assert fb2.base == 0xc0100000, "armed origin"
+        _ =>
+            assert false, "Maxwell gen 2 reads the armed head"
+    0
+
+[[test]]
+fn test_turing_and_rubin_need_gsp() -> i32
+    var turing: Window = window_new()
+    boot_pair(@&turing, 0x160000a1, 0x164000a1)
+    head0_bgrx(@&turing)
+    match ask(gtx1070(), wide_bars(0xc0000000), @turing)
+        NeedsGsp(family) =>
+            assert family == Family.OtherGsp, "arch 0x16 is GSP"
+            assert g_reads == 2, "boot registers only"
+            assert g_max_off == 0xa00, "PMC_BOOT_42 is the last read"
+        _ =>
+            assert false, "Turing has no EVO scanout"
+    var rubin: Window = window_new()
+    boot_pair(@&rubin, 0x1c0000a1, 0x1c4000a1)
+    head0_bgrx(@&rubin)
+    match ask(gtx1070(), wide_bars(0xc0000000), @rubin)
+        NeedsGsp(later) =>
+            assert later == Family.OtherGsp, "arch 0x1c is GSP"
+            assert g_reads == 2, "boot registers only"
+        _ =>
+            assert false, "Rubin has no EVO scanout"
+    0
+
+[[test]]
+fn test_unknown_arch_has_no_scanout() -> i32
+    var w: Window = window_new()
+    boot_pair(@&w, 0x150000a1, 0x154000a1)
+    head0_bgrx(@&w)
+    match ask(gtx1070(), wide_bars(0xc0000000), @w)
+        NoScanout(family) =>
+            assert family == Family.Unknown, "arch 0x15 has no family"
+            assert g_reads == 2, "boot registers only"
+            assert g_max_off == 0xa00, "the EVO image is not read"
+        _ =>
+            assert false, "an unknown arch is not a framebuffer"
+    0
+
+[[test]]
+fn test_pascal_bar_shorter_than_the_armed_head_is_short() -> i32
+    var w: Window = window_new()
+    boot_pascal(@&w)
+    head0_bgrx(@&w)
+    let bars: Bars = Bars { mmio_len: 0xa04, vram: 0xc0000000, vram_len: 0x10000000 }
+    match ask(gtx1070(), bars, @w)
+        ShortBar =>
+            assert g_reads == 2, "boot registers were read"
+            assert g_max_off == 0xa00, "the armed head does not fit"
+        _ =>
+            assert false, "BAR0 that holds PMC_BOOT_42 but not head 0"
+    0

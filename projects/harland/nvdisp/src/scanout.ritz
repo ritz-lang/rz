@@ -1,0 +1,259 @@
+# Classify an NVIDIA display function and read a firmware-programmed
+# linear framebuffer.
+#
+# projects/harland/docs/NVIDIA.md is the cut. The register window is the
+# caller's. This module never maps a BAR and never writes a register.
+
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+# PCI vendor NVIDIA.
+pub const NVIDIA_VENDOR: u16 = 0x10de
+
+# BAR0 must cover PMC_BOOT_42 at 0xa00, so the window is at least 0xa04 bytes.
+pub const BAR0_BOOT_LEN: u64 = 0xa04
+
+# Harland's framebuffer formats (boot_fb.ritz PIXEL_FORMAT_*, boot_abi
+# FB_FORMAT_*). RGBX is red in the low byte. BGRX is blue in the low byte.
+pub const PIXEL_FORMAT_RGBX: u8 = 0
+pub const PIXEL_FORMAT_BGRX: u8 = 1
+
+# Both drawable NVIDIA formats are 32 bits per pixel.
+pub const PIXEL_BPP: u8 = 32
+
+const PCI_CLASS_DISPLAY: u8 = 0x03
+const PCI_SUBCLASS_VGA: u8 = 0x00
+const PCI_SUBCLASS_3D: u8 = 0x02
+# nvdriver's pci_admitted refuses device ids at or below 0x1f.
+const MIN_DEVICE: u16 = 0x20
+
+const PMC_BOOT_0: u32 = 0x0
+const PMC_BOOT_42: u32 = 0xa00
+const BOOT_GONE: u32 = 0xffffffff
+const BOOT42_ARCH_SHIFT: u32 = 24
+const BOOT42_ARCH_MASK: u32 = 0x3f
+
+const ARCH_MAXWELL1: u32 = 0x11
+const ARCH_MAXWELL2: u32 = 0x12
+const ARCH_PASCAL: u32 = 0x13
+const ARCH_VOLTA: u32 = 0x14
+const ARCH_TURING: u32 = 0x16
+const ARCH_AMPERE: u32 = 0x17
+const ARCH_HOPPER: u32 = 0x18
+const ARCH_ADA: u32 = 0x19
+const ARCH_BLACKWELL1: u32 = 0x1a
+const ARCH_BLACKWELL2: u32 = 0x1b
+const ARCH_RUBIN: u32 = 0x1c
+
+# Armed EVO core image. Assembly lives 0x20000 higher and is not the scanout.
+const EVO_ARMED: u32 = 0x640000
+const EVO_HEAD_STRIDE: u32 = 0x300
+const EVO_HEADS: i64 = 4
+const MTHD_OFFSET: u32 = 0x460
+const MTHD_SIZE: u32 = 0x468
+const MTHD_STORAGE: u32 = 0x46c
+const MTHD_PARAMS: u32 = 0x470
+const MTHD_ISO: u32 = 0x474
+
+const SIZE_WIDTH_MASK: u32 = 0xffff
+const STORAGE_LAYOUT_SHIFT: u32 = 24
+const STORAGE_PITCH_SHIFT: u32 = 8
+const STORAGE_PITCH_MASK: u32 = 0x1fff
+const STORAGE_LAYOUT_PITCH: u32 = 1
+const PARAMS_FORMAT_SHIFT: u32 = 8
+const PARAMS_FORMAT_MASK: u32 = 0xff
+const FORMAT_A8R8G8B8: u32 = 0xcf
+const FORMAT_A8B8G8R8: u32 = 0xd5
+const ORIGIN_SHIFT: u32 = 8
+const U64_MAX: u64 = 0xffffffffffffffff
+
+# One 32-bit read of the caller's register window. `off` is a byte offset.
+pub trait Regs
+    fn rd(self: @Self, off: u32) -> u32
+
+# The PCI identity the claim already read from config space.
+pub struct PciId
+    vendor: u16
+    device: u16
+    class_code: u8
+    subclass: u8
+
+# BAR0's length and the VRAM aperture (Linux resource 1). `vram` is the
+# CPU physical base. `vram_len` is that BAR's size. Both are zero when
+# the aperture is not a memory BAR.
+pub struct Bars
+    mmio_len: u64
+    vram: u64
+    vram_len: u64
+
+# A linear framebuffer Harland can draw. `base` is a CPU physical address.
+# `stride` is bytes per row. The caller maps it.
+pub struct LinearFb
+    base: u64
+    width: u32
+    height: u32
+    stride: u32
+    format: u8
+    bpp: u8
+
+# Family from PMC_BOOT_42 arch bits 29:24. Maxwell is both Maxwell gens.
+# OtherGsp is Turing and every later family except Ada, which is its own
+# variant so the Ada card is named.
+pub enum Family
+    Maxwell
+    Pascal
+    Volta
+    Ada
+    OtherGsp
+    Unknown
+
+impl Family
+    # The family as a log word.
+    pub fn name(self: Family) -> StrView
+        match self
+            Maxwell => "Maxwell"
+            Pascal => "Pascal"
+            Volta => "Volta"
+            Ada => "Ada"
+            OtherGsp => "GSP"
+            Unknown => "unknown"
+
+# What the claim should do with this function. A framebuffer is the only
+# variant that carries pixels. Every other variant is a named absence.
+pub enum Claim
+    NotNvidia
+    NotDisplay
+    ShortBar
+    FallenOffBus
+    NeedsGsp(Family)
+    NoScanout(Family)
+    Framebuffer(Family, LinearFb)
+
+# True when `id` is an NVIDIA VGA or 3D function this driver classifies.
+# Audio functions and other vendors are false.
+pub fn nvidia_is_display(id: PciId) -> bool
+    id.vendor == NVIDIA_VENDOR and is_display_function(id)
+
+# Classify `id` and, on Maxwell or Pascal, the armed linear head in `regs`.
+# `bars.mmio_len` bounds every read: a word that does not fit is not read.
+# `NeedsGsp` does not read the EVO image. `Framebuffer` owns nothing; the
+# caller maps `fb.base`.
+pub fn nvidia_scanout<R: Regs>(id: PciId, bars: Bars, regs: @R) -> Claim
+    if id.vendor != NVIDIA_VENDOR
+        return Claim.NotNvidia
+    if not is_display_function(id)
+        return Claim.NotDisplay
+    if bars.mmio_len < BAR0_BOOT_LEN
+        return Claim.ShortBar
+    let boot0: u32 = regs.rd(PMC_BOOT_0)
+    let boot42: u32 = regs.rd(PMC_BOOT_42)
+    if (boot0 & boot42) == BOOT_GONE
+        return Claim.FallenOffBus
+    let family: Family = family_of((boot42 >> BOOT42_ARCH_SHIFT) & BOOT42_ARCH_MASK)
+    match family_route(family)
+        Gsp => Claim.NeedsGsp(family)
+        Absent => Claim.NoScanout(family)
+        Evo => evo_scanout(family, bars, regs)
+
+fn is_display_function(id: PciId) -> bool
+    if id.class_code != PCI_CLASS_DISPLAY
+        return false
+    if id.subclass != PCI_SUBCLASS_VGA and id.subclass != PCI_SUBCLASS_3D
+        return false
+    id.device >= MIN_DEVICE
+
+fn family_of(arch: u32) -> Family
+    match arch
+        ARCH_MAXWELL1 | ARCH_MAXWELL2 => Family.Maxwell
+        ARCH_PASCAL => Family.Pascal
+        ARCH_VOLTA => Family.Volta
+        ARCH_ADA => Family.Ada
+        ARCH_TURING | ARCH_AMPERE | ARCH_HOPPER => Family.OtherGsp
+        ARCH_BLACKWELL1 | ARCH_BLACKWELL2 | ARCH_RUBIN => Family.OtherGsp
+        _ => Family.Unknown
+
+enum ScanPath
+    Evo
+    Gsp
+    Absent
+
+fn family_route(family: Family) -> ScanPath
+    match family
+        Maxwell | Pascal => ScanPath.Evo
+        Ada | OtherGsp => ScanPath.Gsp
+        Volta | Unknown => ScanPath.Absent
+
+fn evo_scanout<R: Regs>(family: Family, bars: Bars, regs: @R) -> Claim
+    if bars.vram == 0 or bars.vram_len == 0
+        return Claim.NoScanout(family)
+    if not reg_fits(bars.mmio_len, method_at(MTHD_ISO, 0))
+        return Claim.ShortBar
+    for head in 0..EVO_HEADS
+        if not reg_fits(bars.mmio_len, method_at(MTHD_ISO, head))
+            break
+        match head_fb(regs, bars, head)
+            Some(fb) => return Claim.Framebuffer(family, fb)
+            None => pass
+    Claim.NoScanout(family)
+
+fn reg_fits(mmio_len: u64, off: u32) -> bool
+    (off as u64) + 4 <= mmio_len
+
+fn method_at(method: u32, head: i64) -> u32
+    EVO_ARMED + method + (head as u32) * EVO_HEAD_STRIDE
+
+fn head_fb<R: Regs>(regs: @R, bars: Bars, head: i64) -> Option<LinearFb>
+    let iso: u32 = regs.rd(method_at(MTHD_ISO, head))
+    if iso == 0
+        return None
+    let origin: u32 = regs.rd(method_at(MTHD_OFFSET, head))
+    let size: u32 = regs.rd(method_at(MTHD_SIZE, head))
+    let storage: u32 = regs.rd(method_at(MTHD_STORAGE, head))
+    let params: u32 = regs.rd(method_at(MTHD_PARAMS, head))
+    let width: u32 = size & SIZE_WIDTH_MASK
+    let height: u32 = size >> 16
+    if width == 0 or height == 0
+        return None
+    if ((storage >> STORAGE_LAYOUT_SHIFT) & 1) != STORAGE_LAYOUT_PITCH
+        return None
+    let units: u32 = (storage >> STORAGE_PITCH_SHIFT) & STORAGE_PITCH_MASK
+    if units == 0
+        return None
+    let stride: u32 = units << STORAGE_PITCH_SHIFT
+    let format: u8 = match format_of((params >> PARAMS_FORMAT_SHIFT) & PARAMS_FORMAT_MASK)
+        Some(fmt) => fmt
+        None => return None
+    let bytes: u64 = (origin as u64) << ORIGIN_SHIFT
+    if not surface_fits(bytes, stride, height, bars.vram_len)
+        return None
+    if bytes > U64_MAX - bars.vram
+        return None
+    let base: u64 = bars.vram + bytes
+    if base == 0
+        return None
+    let fb: LinearFb = LinearFb {
+        base: base,
+        width: width,
+        height: height,
+        stride: stride,
+        format: format,
+        bpp: PIXEL_BPP
+    }
+    Some(fb)
+
+fn format_of(fmt: u32) -> Option<u8>
+    if fmt == FORMAT_A8R8G8B8
+        return Some(PIXEL_FORMAT_BGRX)
+    if fmt == FORMAT_A8B8G8R8
+        return Some(PIXEL_FORMAT_RGBX)
+    None
+
+fn surface_fits(bytes: u64, stride: u32, height: u32, vram_len: u64) -> bool
+    if bytes >= vram_len
+        return false
+    let pitch: u64 = stride as u64
+    if pitch == 0
+        return false
+    let rows: u64 = height as u64
+    let room: u64 = vram_len - bytes
+    rows <= room / pitch
