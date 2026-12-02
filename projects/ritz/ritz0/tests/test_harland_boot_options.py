@@ -96,8 +96,28 @@ def test_boot_info_v3_appends_the_network_self_test_flag():
     fields = _struct_fields(code, "pub struct HarlandBootInfo")
     # Appended after version 2's initramfs fields: an older loader's offset
     # for every field it knows must not move.
-    assert fields[-2:] == ["flags", "_pad3"]
+    assert fields[-4:-2] == ["flags", "_pad3"]
     assert fields.index("initramfs_size") < fields.index("flags")
+
+
+def test_boot_info_v4_appends_the_command_line():
+    """Version 4 carries \\harland\\cmdline, the boot command line
+    (projects/indium/docs/DISTRIBUTION.md section 7.3), after version 3's
+    flags, at most one page."""
+    code = _code(HANDOFF)
+    assert _const(code, "HARLAND_BOOT_VERSION_CMDLINE") == 4
+    fields = _struct_fields(code, "pub struct HarlandBootInfo")
+    assert fields[-2:] == ["cmdline_phys", "cmdline_size"]
+
+
+def test_loader_reads_the_command_line_and_hands_it_over():
+    code = _code(BOOT_MAIN)
+    load = _fn_body(code, "load_cmdline_from_fs")
+    assert 'read_volume_file(root_file, "\\\\harland\\\\cmdline", HARLAND_CMDLINE_MAX)' in load
+    assert "load_cmdline_from_fs(root_file)" in _fn_body(code, "load_kernel_from_volume")
+    build = _fn_body(code, "build_boot_info")
+    assert "boot_info.cmdline_phys = cmdline_addr" in build
+    assert "boot_info.cmdline_size = cmdline_size" in build
 
 
 def test_loader_and_kernel_share_one_boot_info_declaration():
@@ -117,7 +137,7 @@ def test_loader_writes_the_flags_version_and_both_options():
     loader = _imports_from(_code(BOOT_MAIN), "boot_abi.handoff")
     assert {"HARLAND_BOOT_VERSION", "HARLAND_BOOT_FLAG_NET_SELFTEST",
             "HARLAND_BOOT_FLAG_NET_RESPONDER"} <= loader
-    assert _const(_code(HANDOFF), "HARLAND_BOOT_VERSION") == 3
+    assert _const(_code(HANDOFF), "HARLAND_BOOT_VERSION") == 4
     assert "boot_info.version = HARLAND_BOOT_VERSION" in _fn_body(_code(BOOT_MAIN), "build_boot_info")
 
 
@@ -170,15 +190,21 @@ def test_postinit_waits_for_a_peer_ping_only_when_asked():
 
 def test_kernel_reads_flags_only_from_a_v3_boot_info():
     """An older loader leaves the flag 0 rather than undefined bytes. Since
-    #1887 detect_boot_protocol reads the flags (a multiboot2 boot takes them
-    from its cmdline) and kernel_main asks boot_option for each."""
+    #1887 detect_boot_protocol reads the flags and kernel_main asks
+    boot_option for each. Both protocols take the command line's flag words
+    through one parser, and a UEFI boot ORs in the loader's marker flags."""
     code = _code(MAIN)
     detect = _fn_body(code, "detect_boot_protocol")
     assert re.search(
-        r"if \(\*harland_boot_info\)\.version >= HARLAND_BOOT_VERSION_FLAGS\n"
-        r"\s+boot_flags = \(\*harland_boot_info\)\.flags\n",
+        r"if info\.version >= HARLAND_BOOT_VERSION_FLAGS\n"
+        r"\s+boot_flags = boot_flags \| info\.flags\n",
         detect), detect
-    assert "boot_flags = mb2_cmdline_flags(boot_info_addr)" in detect
+    assert re.search(
+        r"if info\.version >= HARLAND_BOOT_VERSION_CMDLINE\n"
+        r"\s+boot_cmdline_keep\(bootinfo_cmdline\(info\.cmdline_phys, info\.cmdline_size\)\)\n",
+        detect), detect
+    assert "boot_cmdline_keep(mb2_cmdline(boot_info_addr))" in detect
+    assert detect.count("boot_flags = cmdline_flags(boot_cmdline())") == 2
     assert re.search(r"^var boot_flags: u32 = 0$", code, re.M)
     body = _fn_body(code, "kernel_tail")
     assert "let run_net_selftests: bool = boot_option(HARLAND_BOOT_FLAG_NET_SELFTEST)" in body

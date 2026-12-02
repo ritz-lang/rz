@@ -4,11 +4,12 @@
 # for harland, then an interactive shell on a pseudo-terminal (AGAST #5115,
 # #5303). There is no serial console.
 #
-# The image is the real one: every package in indium/initramfs.pkgs, with
-# init_prism installed as /bin/init (mkinitramfs.py --init), packed on the
-# ESP as harland/initramfs.tar so BOOTX64.EFI hands it to the kernel in
-# BootInfo (AGAST #4253). init_prism starts /bin/prism_session and stays
-# alive. The session starts one interactive /bin/rzsh on a pseudo-terminal:
+# The image is the real one: every package in indium/initramfs.pkgs with
+# indium's /bin/init, packed on the ESP as harland/initramfs.tar so
+# BOOTX64.EFI hands it to the kernel in BootInfo (AGAST #4253). The ESP's
+# harland/cmdline is `make prism`'s, `-- mode=prism`: the loader passes it in
+# BootInfo, and init, reading it at /sys/boot/cmdline, starts
+# /bin/prism_session and stays alive. The session starts one interactive /bin/rzsh on a pseudo-terminal:
 # each key is forwarded as it arrives, so the shell echoes it before Enter,
 # `clear` clears the screen, and a full-screen program (buddhafinger) draws
 # into the session.
@@ -22,7 +23,7 @@
 # 1920x1080 (AGAST #5304), and the session draws its font 1:1 at whatever
 # size that is, so the grid is the frame's and not a doubled small grid.
 # The driver refuses a frame under 1400x900 (AGAST #5459). A second
-# boot attaches `-serial file:...`: init_prism runs `/bin/rz --version` there,
+# boot attaches `-serial file:...`: Prism mode runs `/bin/rz --version` there,
 # so that transcript is the Prism image's rz check (AGAST #5126), and both
 # boots print their time-to-first-frame, so the cost of driving COM1 is
 # measured, not guessed. A third boot runs the guest-surface scenario:
@@ -34,7 +35,7 @@
 #        BOOT_TIMEOUT=N  seconds each boot may take (default 300)
 #        KEEP_WORK=DIR   copy each boot's frame (prism-*.ppm) and decoded
 #                        screen (prism-*.txt) into DIR
-#        PRISM_INIT=NAME the ELF installed as /bin/init (default init_prism)
+#        PRISM_CMDLINE=S the boot command line (default `-- mode=prism`)
 #        OVMF_CODE=F     OVMF firmware to use (default: search the usual paths)
 #        GOP_WIDTH=W GOP_HEIGHT=H  the VGA EDID mode (default 1600x900)
 #
@@ -49,7 +50,7 @@ INDIUM_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$INDIUM_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
 TIMEOUT="${BOOT_TIMEOUT:-300}"
-PRISM_INIT="${PRISM_INIT:-init_prism}"
+PRISM_CMDLINE="${PRISM_CMDLINE:--- mode=prism}"
 # The GOP mode QEMU advertises in EDID, the Makefile's default (AGAST #5459).
 GOP_WIDTH="${GOP_WIDTH:-1600}"
 GOP_HEIGHT="${GOP_HEIGHT:-900}"
@@ -81,7 +82,7 @@ os_out_build
 # (AGAST #5086): the device behind the IOMMU.
 NIC_DEV="virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on"
 
-for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/$PRISM_INIT.elf" \
+for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/prism_demo.elf" "$INITRAMFS_BIN/prism_session.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
@@ -109,11 +110,12 @@ trap cleanup EXIT
 mkdir -p "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
 python3 "$PROJECTS_DIR/harland/tools/mkinitramfs.py" \
     --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
-    --init "$PRISM_INIT" --output "$WORK/initramfs.tar" >/dev/null \
+    --output "$WORK/initramfs.tar" >/dev/null \
     || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$WORK/initramfs.tar" "$WORK/esp/harland/initramfs.tar"
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
+printf '%s\n' "$PRISM_CMDLINE" > "$WORK/esp/harland/cmdline"
 
 vars=()
 for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
@@ -157,7 +159,7 @@ out_none="$(boot no-serial none)" || rc=1
 printf '%s\n' "$out_none"
 t_none="$(frame_time "$out_none")"
 
-# Always the serial-file boot: init_prism's `/bin/rz --version` writes there,
+# Always the serial-file boot: Prism mode's `/bin/rz --version` writes there,
 # and the version line is the Prism image's evidence that /bin/rz runs.
 out_file="$(boot serial "file:$WORK/serial.log")" || rc=1
 printf '%s\n' "$out_file"

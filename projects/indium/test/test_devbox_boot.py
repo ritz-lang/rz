@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The dev-box shell image boots to a working /bin (AGAST #5384).
 
-`make -C projects/indium shell` boots the init_interactive image and, unlike
-the plain shell of #4252, carries what a person at the rzsh prompt needs to
+`make -C projects/indium shell` boots the one Indium image in shell mode and,
+unlike the plain shell of #4252, carries what a person at the rzsh prompt needs to
 build on the guest: the Harland toolchain ELFs from initramfs.pkgs,
 their link inputs (`/bin/ritz_start.o`, `/bin/linker_pie.ld`,
 `/share/ritzlib`), the compiler sources at `/src/rz` (#5233), a scratch
@@ -10,8 +10,8 @@ their link inputs (`/bin/ritz_start.o`, `/bin/linker_pie.ld`,
 
 This test pins:
 
-  * the Makefile: `make -n shell-image` packs those paths into the shell
-    initramfs (the one list, DEVBOX_INITRAMFS), stages `/src/rz` through
+  * the Makefile: `make -n shell-image` packs those paths into the
+    Indium image (the one list, DEVBOX_INITRAMFS), stages `/src/rz` through
     tools/selfhost_src.py, and makes the `/home` directory;
   * tools/devbox_smoke.sh is the boot test and names the session it drives;
   * the fixture it compiles is a self-contained Hello, world!

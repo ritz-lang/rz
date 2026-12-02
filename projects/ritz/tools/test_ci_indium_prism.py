@@ -11,16 +11,20 @@ What the ticket asks for, and what these pin:
     path (framebuffer console) and does no byte-at-a-time COM1 port writes,
     each a VM exit. PRISM_LOG=1 routes COM1 to a host file for debugging,
     still never to stdio.
-  * the image's /bin/init is init_prism (projects/indium/user/init_prism.ritz),
-    which starts the Prism session (/bin/prism_session) and does not itself
-    start a shell. prism_demo and hello_gfx stay staged; hello_gfx stays a
-    Tier-1 fixture in /test (AGAST #5092).
+  * the image is the one Indium image `make shell` boots too
+    (docs/DISTRIBUTION.md section 7): prism's boot volume links it and says
+    `-- mode=prism` in harland/cmdline, and indium's /bin/init, reading that
+    at /sys/boot/cmdline, takes its Prism mode
+    (projects/indium/user/init_modes.ritz): it starts the Prism session
+    (/bin/prism_session) and does not itself start a shell. prism_demo and
+    hello_gfx stay staged; hello_gfx stays a Tier-1 fixture in /test (AGAST
+    #5092).
   * projects/indium/tools/test_prism_boot.sh boots the image headless and
     reads the session back from QMP screendumps
     (projects/indium/tools/prism_session.py): splash, login for harland,
     then a terminal that runs echo, then /bin/prism_demo, whose frame owns
     the screen until the next key (AGAST #5444). Its serial-file boot also
-    carries `/bin/rz --version`, which init_prism runs before the session's
+    carries `/bin/rz --version`, which Prism mode runs before the session's
     first frame (AGAST #5126): the log must contain `rz 0.1.0`.
   * the boot's GOP mode is 1600x900 (AGAST #5459): QEMU advertises it in
     the VGA device's EDID, OVMF selects it before the loader, and the boot
@@ -30,7 +34,7 @@ What the ticket asks for, and what these pin:
     out/<compiler>/<profile>/ (AGAST #5062) and uploading its screenshot.
 
 The paths below are spelled out so smoke-plan.sh maps a diff that touches
-projects/indium/Makefile, projects/indium/user/init_prism.ritz,
+projects/indium/Makefile, projects/indium/user/init_modes.ritz,
 projects/indium/initramfs.pkgs, projects/indium/ritz.toml,
 projects/indium/tools/test_prism_boot.sh,
 projects/indium/tools/prism_frame.py or
@@ -59,7 +63,7 @@ REPO = ci_local.REPO_ROOT
 PROJECTS = REPO / "projects"
 INDIUM = PROJECTS / "indium"
 MAKEFILE = INDIUM / "Makefile"
-INIT = INDIUM / "user" / "init_prism.ritz"
+INIT = INDIUM / "user" / "init_modes.ritz"
 BOOT_SCRIPT = INDIUM / "tools" / "test_prism_boot.sh"
 FRAME_TOOL = INDIUM / "tools" / "prism_frame.py"
 README = INDIUM / "README.md"
@@ -128,9 +132,9 @@ def test_prism_target_boots_the_translating_machine_on_a_display():
     assert qemu.index("intel-iommu") < qemu.index("virtio-blk-pci"), qemu
     assert f"-device {NET_DEV}" in qemu, qemu
     assert "iommu_platform=on" in qemu and "disable-legacy=on" in qemu
-    # The prism image, not the shell's or the BIOS one.
-    assert "uefi-prism.img" in qemu, qemu
-    assert "uefi-shell.img" not in qemu and "indium.iso" not in qemu, qemu
+    # Prism's boot volume, not the shell's or the BIOS image.
+    assert "file=fat:build/boot/prism," in qemu, qemu
+    assert "build/boot/shell" not in qemu and "indium.iso" not in qemu, qemu
     assert "-cdrom" not in qemu, qemu
     # The GOP mode is the VGA device's EDID (AGAST #5459), not QEMU's
     # default -vga std.
@@ -176,33 +180,57 @@ def test_prism_log_routes_serial_to_a_file_and_never_stdio():
 
 
 @pytest.mark.integration
-def test_prism_image_installs_init_prism_as_bin_init():
-    """AGAST #5115: the image's init config is one place, the Makefile's
-    PRISM_INIT, and it is init_prism."""
-    r = _make("build/prism-initramfs.tar", force=True)
+def test_prism_boots_the_one_image_in_prism_mode():
+    """The prism boot volume links the one Indium image, which installs no
+    init of its own, and its command line chooses Prism mode."""
+    r = _make("build/boot/prism", force=True)
     assert r.returncode == 0, r.stderr
-    assert "--init init_prism" in r.stdout, r.stdout
-    assert "mkinitramfs.py" in r.stdout, r.stdout
-    assert "prism-initramfs.tar" in r.stdout, r.stdout
+    assert "ln -sfr build/indium-initramfs.tar build/boot/prism/harland/initramfs.tar" in r.stdout, r.stdout
+    assert "'-- mode=prism' > build/boot/prism/harland/cmdline" in r.stdout, r.stdout
+    assert "--init" not in r.stdout, r.stdout
+    assert "prism-initramfs.tar" not in r.stdout, r.stdout
+
+
+@pytest.mark.integration
+def test_shell_and_prism_boot_one_image():
+    """docs/DISTRIBUTION.md section 7.2: the two modes differ in their
+    command line, never in the image."""
+    shell = _make("build/boot/shell", force=True)
+    prism = _make("build/boot/prism", force=True)
+    assert shell.returncode == 0 and prism.returncode == 0, shell.stderr + prism.stderr
+    link = "ln -sfr build/indium-initramfs.tar build/boot/{}/harland/initramfs.tar"
+    assert link.format("shell") in shell.stdout, shell.stdout
+    assert link.format("prism") in prism.stdout, prism.stdout
+    assert "'-- mode=shell'" in shell.stdout, shell.stdout
 
 
 # --------------------------------------------------------------------------
-# init_prism: the session, not a shell of its own; prism_demo stays in /bin
+# Prism mode: the session, not a shell of its own; prism_demo stays in /bin
 # --------------------------------------------------------------------------
+
+
+def _prism_mode() -> str:
+    """init_modes.ritz's prism_mode, from its signature to the next
+    top-level item."""
+    text = INIT.read_text()
+    start = text.index("pub fn prism_mode()")
+    end = text.find("\n# ", start)
+    return text[start:end if end != -1 else len(text)]
 
 
 @pytest.mark.unit
 def test_init_prism_starts_prism_and_never_rzsh():
-    source = INIT.read_text()
+    source = _prism_mode()
     assert '"/bin/prism_session"' in source, source
     # A Harland process start goes through ritzlib.command's StrView API
     # (AGAST #4955), command(path, argv) + Child.wait(): no raw sys_spawn /
     # sys_wait at the call site, and no c"" (S-TEXT-1).
-    assert "import ritzlib.command" in source, source
-    assert "command(" in source and ".spawn()" in source, source
-    assert ".wait()" in source, source
-    assert "sys_spawn" not in source and "sys_wait" not in source, source
-    assert 'c"' not in source, source
+    module = INIT.read_text()
+    assert "import ritzlib.command" in module, module
+    assert "command(" in module and ".spawn()" in module, module
+    assert ".wait()" in module, module
+    assert "sys_spawn" not in module and "sys_wait" not in module, module
+    assert 'c"' not in module, module
     assert "/bin/rzsh" not in source, source
     # It must not exit: init's exit powers the machine off (AGAST #2755).
     assert "stay_alive" in source, source
@@ -214,10 +242,10 @@ def test_init_prism_runs_bin_rz_version_before_starting_prism():
     path that runs /bin/rz. It runs before Prism's first frame: QEMU is
     killed once that frame is seen, and the layer below (a COM1 file when
     one is attached) is where the gate reads the line back."""
-    source = INIT.read_text()
+    source = _prism_mode()
     assert '"--version"' in source, source
-    call_at = source.find("run_rz_version()")
-    session_at = source.find('command("/bin/prism_session"')
+    call_at = source.find('spawn_and_wait("/bin/rz"')
+    session_at = source.find('run_alone("/bin/prism_session")')
     assert call_at != -1 and session_at != -1, source
     assert call_at < session_at, "rz --version must finish before prism_session starts"
     assert "stay_alive" in source, source
@@ -252,7 +280,9 @@ def test_prism_boot_script_reads_the_first_frame_headless():
     text = BOOT_SCRIPT.read_text()
     assert "-serial none" in text, "the gate boot must have no COM1"
     assert "-display none" in text, "the gate boot must be headless"
-    assert "init_prism" in text, text
+    assert 'PRISM_CMDLINE="${PRISM_CMDLINE:--- mode=prism}"' in text, text
+    assert "harland/cmdline" in text, text
+    assert "--init" not in text, text
     assert "prism_session.py" in text, text
     # The measured machine is the target's: the NIC behind the IOMMU.
     assert NET_DEV in text, "the boot script's NIC drifted from NET_DEV"

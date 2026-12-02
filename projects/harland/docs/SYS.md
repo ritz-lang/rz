@@ -52,6 +52,8 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/irq/nic_driver` | File | IrqNicDriver | the ring NIC's driver kind, or none |
 | `/sys/irq/<n>` | Dir | Dir | one directory per interrupt vector, with its count |
 | `/sys/irq/<n>/count` | File | IrqVectorCount | interrupts delivered on that vector |
+| `/sys/boot` | Dir | Dir | what this boot was started with |
+| `/sys/boot/cmdline` | File | BootCmdline | the boot command line, empty when there was none |
 
 `<pid>` is a decimal pid, `<n>` a decimal CPU index (or an IDT vector,
 0..255, under `/sys/irq`), and `<addr>` a PCI address as sysfs spells it
@@ -64,6 +66,11 @@ from config space (`0xff` when firmware assigned none); a device using MSI-X
 raises its own vectors instead. `/sys/irq/<n>/count` counts each delivery of
 IDT vector `n` at dispatch, so it moves on the timer vector (32) even with
 no driver involved.
+
+`/sys/boot/cmdline` is the command line the loader handed the kernel
+(`boot_options.ritz`'s `boot_cmdline`), verbatim, so a value of just `\n`
+means the boot had none. `/bin/init` reads its own arguments from it: the
+words after `--`.
 
 ## The driver a PCI device is bound to
 

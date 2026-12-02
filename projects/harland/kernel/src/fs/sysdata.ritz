@@ -3,9 +3,9 @@
 # fs/sys.ritz is the pure half: the table of every file under /sys, the
 # path grammar, and the one-value formatters. This module is the kernel
 # half: it resolves a path to a live object (a process, a CPU, a PCI
-# device, an allocator counter, the log ring), snapshots a file's text at
-# open, and lists the children of a directory. fs/syscall.ritz serves the
-# fds.
+# device, an allocator counter, the log ring, the boot command line),
+# snapshots a file's text at open, and lists the children of a directory.
+# fs/syscall.ritz serves the fds.
 #
 # Snapshots: sys_snapshot builds the file's one value when the file is
 # opened, and the fd reads that heap buffer. A read therefore sees one
@@ -23,6 +23,7 @@
 # accessors are `extern` here (as fs/kfs.ritz does for the wait queue).
 
 import klog { ring_copy, RING_BUFFER_SIZE }
+import boot_options { boot_cmdline }
 import serial { StrView }
 import fs.sys { SysPath, ProcField, CpuField, MemField, PciField, IrqField, sys_parse, state_name, fmt_u64_line, fmt_hex_prefixed_line, fmt_text_line, fmt_pci_addr, pci_addr_view }
 import fs.stat { Stat, stat_record }
@@ -34,7 +35,7 @@ import arch.x86_64.cpu_map { MAX_CPUS, num_cpus, cpu_apic_ids, cpu_map_started }
 import drivers.pci { PciDevice, pci_get_device_count, pci_get_device, pci_dev_sid, pci_virtio_modern_id, PCI_VENDOR_REDHAT, PCI_VENDOR_AMAZON, PCI_VENDOR_INTEL, VIRTIO_DEVICE_NET, VIRTIO_DEVICE_BLOCK, VIRTIO_DEVICE_CONSOLE, VIRTIO_DEVICE_RNG, VIRTIO_DEVICE_GPU, VIRTIO_DEVICE_INPUT, E1000E_DEVICE_82574L, E1000E_DEVICE_I218V }
 import proc.table { MAX_PROCS, proc_at, proc_state, proc_name, proc_cwd_of, proc_last_cpu, PROC_FREE }
 import cap.types { CAP_TYPE_NAMESPACE, CAP_RIGHT_READ }
-import ritzlib.span { Span, span_from_strview }
+import ritzlib.span { Span, span_from_strview, span_from_ptr }
 import ritzlib.strview { StrView }
 import ritzlib.result
 import ritzlib.option
@@ -210,6 +211,7 @@ pub fn sys_snapshot(reader: u64, path: StrView) -> Result<SysSnapshot, Errno>
         SysPath.PciAddrField(name, field) => snapshot_pci(name, field)
         SysPath.IrqField(field) => snapshot_irq(field)
         SysPath.IrqVectorCount(n) => snapshot_u64(irq_vector_count(n as u64))
+        SysPath.BootCmdline => snapshot_line(boot_cmdline())
         SysPath.Unknown =>
             if sysfs_has_mount(path)
                 let f: MountFile = sysfs_open(reader, path)?
@@ -226,6 +228,20 @@ pub fn sys_snapshot(reader: u64, path: StrView) -> Result<SysSnapshot, Errno>
         SysPath.PciAddr(_) => Err(Errno.IsDir)
         SysPath.IrqRoot => Err(Errno.IsDir)
         SysPath.IrqVector(_) => Err(Errno.IsDir)
+        SysPath.BootRoot => Err(Errno.IsDir)
+
+# `s` and its newline in a heap snapshot sized to fit, for text longer than
+# snapshot_text's stack buffer.
+fn snapshot_line(s: StrView) -> Result<SysSnapshot, Errno>
+    let size: i64 = s.len + 1
+    let ptr: *u8 = kalloc(size as u64)
+    if ptr == 0 as *u8
+        return Err(Errno.NoMem)
+    let n: i64 = fmt_text_line(s, span_from_ptr<u8>(ptr, size))
+    if n != size
+        kfree(ptr)
+        return Err(Errno.Range)
+    Ok(SysSnapshot { ptr: ptr, len: size as u64 })
 
 fn snapshot_klog() -> Result<SysSnapshot, Errno>
     let ptr: *u8 = kalloc(RING_BUFFER_SIZE)
@@ -336,6 +352,7 @@ pub fn sys_stat_of(reader: u64, path: StrView) -> Result<Stat, Errno>
             return Ok(stat_record(S_IFDIR, 493, 0, 0))
         SysPath.IrqRoot => return Ok(stat_record(S_IFDIR, 493, 0, 0))
         SysPath.IrqVector(_) => return Ok(stat_record(S_IFDIR, 493, 0, 0))
+        SysPath.BootRoot => return Ok(stat_record(S_IFDIR, 493, 0, 0))
         SysPath.Klog => pass
         SysPath.CpuCount => pass
         SysPath.ProcField(_, _) => pass
@@ -344,6 +361,7 @@ pub fn sys_stat_of(reader: u64, path: StrView) -> Result<Stat, Errno>
         SysPath.PciAddrField(_, _) => pass
         SysPath.IrqField(_) => pass
         SysPath.IrqVectorCount(_) => pass
+        SysPath.BootCmdline => pass
     match sys_snapshot(reader, path)
         Ok(snap) =>
             let size: u64 = snap.len
@@ -380,6 +398,7 @@ pub fn sys_is_dir(reader: u64, path: StrView) -> bool
         SysPath.PciAddr(name) => pci_index_of(name) >= 0
         SysPath.IrqRoot => true
         SysPath.IrqVector(_) => true
+        SysPath.BootRoot => true
         SysPath.Unknown => false
         SysPath.Klog => false
         SysPath.ProcField(_, _) => false
@@ -389,6 +408,7 @@ pub fn sys_is_dir(reader: u64, path: StrView) -> bool
         SysPath.PciAddrField(_, _) => false
         SysPath.IrqField(_) => false
         SysPath.IrqVectorCount(_) => false
+        SysPath.BootCmdline => false
 
 # Whether the `index`th child of the directory `path` is a directory.
 fn child_is_dir(path: StrView, index: i32) -> bool
@@ -412,6 +432,8 @@ fn child_is_dir(path: StrView, index: i32) -> bool
         SysPath.IrqField(_) => false
         SysPath.IrqVector(_) => false
         SysPath.IrqVectorCount(_) => false
+        SysPath.BootRoot => false
+        SysPath.BootCmdline => false
 
 # The child `index` of the directory `path`: its name written into `out`
 # (the caller keeps the buffer while the Child is used). None past the last
@@ -432,13 +454,14 @@ fn sys_child(reader: u64, path: StrView, index: i32, out: Span<u8>) -> Option<Ch
                 pci_dir_child(index, out)
         SysPath.IrqRoot => irq_root_child(index, out)
         SysPath.IrqVector(_) => irq_vector_child(index, out)
+        SysPath.BootRoot => boot_root_child(index, out)
         _ => 0
     if n <= 0
         return None
     Some(Child { name: out.slice(0, n).as_strview(), dir: child_is_dir(path, index) })
 
 # The kernel's own children of /sys, which a service's mounts follow.
-const ROOT_KERNEL_CHILDREN: i32 = 6
+const ROOT_KERNEL_CHILDREN: i32 = 7
 
 fn root_child(index: i32, out: Span<u8>) -> i64
     if index == 0
@@ -453,6 +476,8 @@ fn root_child(index: i32, out: Span<u8>) -> i64
         return copy_name(out, "pci")
     if index == 5
         return copy_name(out, "irq")
+    if index == 6
+        return copy_name(out, "boot")
     sysfs_mount_child("/sys", index - ROOT_KERNEL_CHILDREN, out)
 
 fn proc_root_child(reader: u64, index: i32, out: Span<u8>) -> i64
@@ -555,6 +580,11 @@ fn irq_root_child(index: i32, out: Span<u8>) -> i64
 fn irq_vector_child(index: i32, out: Span<u8>) -> i64
     if index == 0
         return copy_name(out, "count")
+    0
+
+fn boot_root_child(index: i32, out: Span<u8>) -> i64
+    if index == 0
+        return copy_name(out, "cmdline")
     0
 
 fn copy_name(out: Span<u8>, s: StrView) -> i64

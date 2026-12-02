@@ -2,11 +2,11 @@
 """CI must boot harland to an rzsh prompt and drive it over serial (AGAST #4252).
 
 projects/harland/tools/test_shell_boot.sh boots the `make -C projects/indium
-shell` image (init_interactive as /bin/init) under OVMF, and
-tools/shell_session.py types a scripted session on COM1: echo, pwd, cd /bin, ls,
-cat /etc/motd, a command after cat exits, then `exit`, which returns to
-init_interactive ("[init] Shell exited", #1882); init then exits and the VM
-powers off.
+shell` userspace (indium's /bin/init, with `-- mode=shell` in the ESP's
+harland/cmdline) under OVMF, and tools/shell_session.py types a scripted
+session on COM1: echo, pwd, cd /bin, ls, cat /etc/motd, a command after cat
+exits, then `exit`, which returns to init's shell mode ("[init] Shell
+exited", #1882); init then exits and the VM powers off.
 
 These tests pin, as test_ci_nvme_boot.py does for its boot:
 
@@ -291,19 +291,29 @@ def test_shell_step_is_a_real_gate_with_a_timeout():
 
 
 @pytest.mark.integration
-def test_make_shell_boots_init_interactive_on_a_serial_stdio_console():
-    """Boot init_interactive from the UEFI shell image with COM1 on the terminal."""
+def test_make_shell_boots_shell_mode_on_a_serial_stdio_console():
+    """Boot the one Indium image in shell mode, from the shell's boot volume,
+    with COM1 on the terminal."""
     r = subprocess.run(["make", "-n", "-C", str(REPO / "projects/indium"), "shell",
                         "OVMF_CODE=/x/OVMF_CODE.fd"],
                        capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr
-    assert "--init init_interactive" in r.stdout
+    assert "--init" not in r.stdout
+    assert "'-- mode=shell' > build/boot/shell/harland/cmdline" in r.stdout
+    assert "ln -sfr build/indium-initramfs.tar build/boot/shell/harland/initramfs.tar" in r.stdout
     assert "baudbase=921600" in r.stdout
     assert "isa-serial" in r.stdout
     assert "-serial none" in r.stdout
     assert "-display none" in r.stdout
-    assert "uefi-shell.img" in r.stdout
+    assert "file=fat:build/boot/shell," in r.stdout
     assert "shell-storage.qcow2" in r.stdout
+
+
+def test_shell_boot_script_boots_shell_mode_from_the_cmdline():
+    text = (REPO / "projects/harland/tools/test_shell_boot.sh").read_text()
+    assert 'SHELL_CMDLINE="${SHELL_CMDLINE:--- mode=shell}"' in text
+    assert 'printf \'%s\\n\' "$SHELL_CMDLINE" > "$WORK/esp/harland/cmdline"' in text
+    assert "--init" not in text
 
 
 def test_readme_says_how_to_get_a_prompt():
@@ -518,6 +528,22 @@ def test_mkinitramfs_init_picks_bin_init(tmp_path, extra, want):
         assert t.extractfile("./bin/init").read() == want
         assert t.extractfile("./bin/init_interactive").read() == b"SHELL"
         assert b"Welcome to Harland!" in t.extractfile("./etc/motd").read()
+
+
+@pytest.mark.integration
+def test_mkinitramfs_packs_the_same_files_to_the_same_bytes(tmp_path):
+    """Two packs of unchanged inputs are byte-identical, so the Makefile can
+    keep an image that is already current and two boots can be shown to
+    load one image."""
+    import time
+    first = _mkinitramfs(tmp_path)
+    assert first.returncode == 0, first.stdout + first.stderr
+    before = (tmp_path / "i.tar").read_bytes()
+    time.sleep(1.1)
+    os.utime(tmp_path / "bin" / "init.elf")
+    second = _mkinitramfs(tmp_path)
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert (tmp_path / "i.tar").read_bytes() == before
 
 
 @pytest.mark.integration

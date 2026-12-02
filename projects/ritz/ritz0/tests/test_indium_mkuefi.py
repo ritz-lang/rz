@@ -122,10 +122,11 @@ def test_indium_disks_carry_the_initramfs_on_the_esp():
     in the ESP; the EC2 disk no longer writes a raw TAR partition."""
     text = INDIUM_MAKEFILE.read_text()
     uefi = _recipe(text, "$(UEFI_DISK)")
-    # The recipe is shared with the shell image (`make shell-image`); each
-    # disk names the initramfs it carries in a target-specific BOOT_TAR.
-    assert "$(BOOT_TAR)" in uefi.split("mkuefi.py", 1)[1]
-    assert "$(UEFI_DISK): BOOT_TAR = $(BUILD_DIR)/initramfs.tar" in text.splitlines()
+    assert "$(BUILD_DIR)/initramfs.tar" in uefi.split("mkuefi.py", 1)[1]
+    # `make shell` and `make prism` boot no packed disk: each mode's boot
+    # volume links the one Indium image as its harland/initramfs.tar.
+    volume = _recipe(text, "$(BOOT_VOLUMES)/%")
+    assert "ln -sfr $(INDIUM_TAR) $@/harland/initramfs.tar" in volume
     ec2 = _recipe(text, "$(EC2_DISK)")
     # AGAST #1849: the EC2 disk is built by tools/mkec2disk.py, which writes
     # harland/initramfs.tar into the ESP itself (pinned byte-for-byte by
@@ -210,7 +211,7 @@ def test_usage_error(tmp_path):
 
 def _recipe(makefile_text, target):
     """The recipe of the rule naming `target`, alone or among other targets
-    (`$(UEFI_DISK) $(SHELL_DISK): kernel`); skips its prerequisite-only rules
+    (`$(STORAGE) $(SHELL_STORAGE):`); skips its prerequisite-only rules
     and target-specific variables, which have no recipe."""
     lines = makefile_text.splitlines()
     start = next(

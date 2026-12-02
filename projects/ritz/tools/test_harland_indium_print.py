@@ -49,9 +49,12 @@ def code(line):
 
 
 def legacy_hits(root):
-    """'file:line: text' for each legacy printer or C-shaped main under root."""
+    """'file:line: text' for each legacy printer or C-shaped main under root,
+    outside its build/ output."""
     hits = []
     for path in sorted(root.rglob("*.ritz")):
+        if "build" in path.relative_to(root).parts:
+            continue
         for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             text = code(line)
             if LEGACY_CALL.search(text) or C_MAIN.search(text):
@@ -75,6 +78,16 @@ def test_scanner_sees_each_legacy_form(tmp_path):
     assert [h.split(": ", 1)[0] for h in legacy_hits(tmp_path)] == [
         f"{tmp_path.name}/a.ritz:{n}" for n in (1, 2, 4, 5, 6, 10)
     ]
+
+
+def test_scanner_skips_build_output(tmp_path):
+    """A build/ directory holds generated copies (the dev-box image stages the
+    whole tree's sources under indium/build/devbox-src), not this project's code."""
+    staged = tmp_path / "build" / "devbox-src" / "rz"
+    staged.mkdir(parents=True)
+    (staged / "old.ritz").write_text("    prints(x)\n")
+    (tmp_path / "a.ritz").write_text("    print_int(n)\n")
+    assert [h.split(": ", 1)[0] for h in legacy_hits(tmp_path)] == [f"{tmp_path.name}/a.ritz:1"]
 
 
 @pytest.mark.parametrize("root", ROOTS, ids=lambda p: p.name)

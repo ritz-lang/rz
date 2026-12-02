@@ -913,30 +913,44 @@ flag     = name
 key      = name
 name     = ( "a".."z" | "0".."9" | "-" | "_" ) { ... }
 value    = one or more bytes other than space, tab and newline
-arg      = the same; passed to PID 1 as argv[1..], untouched
+arg      = the same; PID 1 reads it from /sys/boot/cmdline, untouched
 ```
 
 One line of ASCII, at most 4096 bytes; spaces, tabs and newlines separate
 words; `#` starts a comment to the end of its line. The same text is valid
-after `multiboot2 /boot/harland.elf` in `grub.cfg`.
+after `multiboot2 /boot/harland.elf` in `grub.cfg`. One splitter,
+`projects/harland/boot_abi/src/cmdline.ritz`, serves the kernel and init,
+so the two cannot disagree on where a word ends. The kernel logs the line
+and the flags it chose (`Boot cmdline: ...`, `Boot options: 0x...`), the
+same two lines from a GRUB and a UEFI boot given the same words.
 
 Kernel words (before `--`):
 
 | Word | Meaning |
 |---|---|
-| `boot-test`, `klog-dump`, `storage-format`, `smp-user`, ... | today's flags, unchanged (`boot_options.ritz:83-110`) |
+| `boot-test`, `klog-dump`, `storage-format`, `smp-user`, ... | every marker file's name, setting the same flag (`kernel/src/boot_options.ritz`'s `FLAG_WORDS`) |
 | `init=PATH` | the program run as PID 1; default `/bin/init` |
 
-A word the kernel does not know is logged, and fails a `boot-test` boot.
+A word the kernel does not know is logged, and fails a `boot-test` boot
+(its `cmdline` verdict). A word starting with `/` is a path, not an
+option: GRUB passes the kernel's own path first.
 
 Init arguments (after `--`), read by indium's `init`:
 
 | Argument | Meaning |
 |---|---|
-| `mode=shell` | rzsh on the console; the default (today's `init_interactive`) |
-| `mode=prism` | start `/bin/prism_session` and stay alive (today's `init_prism`) |
-| `mode=test suite=NAME` | run one suite, or `suite=all`; print the summary; power off |
-| `run=PATH [ARG...]` | spawn `PATH` with the remaining arguments, report its exit status on a fixed line, power off |
+| (none) | the Tier-1 suite, as `mode=test`: every boot script that does not yet write a line boots `/bin/init` and expects it |
+| `mode=shell` | rzsh on the console (`init_interactive`'s behaviour) |
+| `mode=prism` | start `/bin/prism_session` and stay alive (`init_prism`'s behaviour) |
+| `mode=test suite=NAME` | run the suite (`tier1`, or `all`); print the summary; power off |
+| `run=PATH [ARG...]` | spawn `PATH` with the remaining arguments, print `[init] run PATH exited N`, power off |
+
+A word init does not read, an unknown mode or suite, or `run=` with no
+path is printed (`[init] boot cmdline: WORD: REASON`) and init exits 1,
+which powers off: a typo never boots the wrong mode. `init_interactive`
+and `init_prism` remain as one-line entries calling the same modes
+(`user/init_modes.ritz`) for the boot images that still install them, until
+M7 moves those scripts to a command line.
 
 Examples:
 
@@ -961,6 +975,15 @@ names `tcp_test`, `ritz_check`, `src_check`, `toolchain_check`, `jamz`,
 | Switching between shell and prism | a full image build: 100.6 s measured | writing a text file |
 | Initramfs packs in the boot scripts | 36 `mkinitramfs.py` calls in 25 files, 8 different inits | 1 test image per compiler; a command line per boot |
 | Kernel builds for tests | 1 (flags) | 1 (flags) |
+
+Measured with M5 and M6 in place (`make shell-image`, then `make
+prism-image`, `projects/indium/build/`):
+
+| | Before | After |
+|---|---|---|
+| Artefacts for shell and prism | `shell-initramfs.tar` 57.35 MB, `prism-initramfs.tar` 44.94 MB, two 67.11 MB disks: 236.5 MB | `indium-initramfs.tar` 60.27 MB and two directories of links and a 14-byte `cmdline`: 60.3 MB |
+| Packs by `make prism-image` after `make shell-image` | a tar and a disk | none: the repack of unchanged inputs is byte-identical (`mkinitramfs.py` packs reproducibly), so the image is kept ("indium image unchanged") |
+| `make prism-image` after `make shell-image`, wall time | 100.6 s | 148.8 s on a loaded host, all of it the stager's compile pass (C2) |
 
 What the measurements say about that table: a pack is cheap
 (`mkinitramfs.py` 0.138 s, `mkuefi.py` 0.110 s), so the 100.6 s for prism

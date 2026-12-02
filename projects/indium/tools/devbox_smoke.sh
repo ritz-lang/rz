@@ -2,9 +2,10 @@
 # Boot the dev-box shell image and prove, from the serial log, that it is a
 # working /bin (AGAST #5384): /bin holds the toolchain and rzsh/rz, `rz`
 # answers, and the guest compiles and runs /src/hello.ritz with its own
-# ritz1 -> rllvm -> rld. It is the `make shell` image (Makefile: SHELL_TAR
-# carries DEVBOX_INITRAMFS), so the checks run against exactly what a person
-# boots.
+# ritz1 -> rllvm -> rld. It is the `make shell` boot (Makefile: the one
+# Indium image, INDIUM_TAR, carries DEVBOX_INITRAMFS, and SHELL_BOOT's
+# command line chooses shell mode), so the checks run against exactly what
+# a person boots.
 #
 # tools/shell_session.py drives RZSH over COM1; this script's session types
 #   ls /bin                       -> ls, ritz1_bootstrap, rllvm, razm, rld, rz, rzsh
@@ -20,17 +21,17 @@
 #   ritz1_bootstrap /src/devbox-pkg/src/main.ritz ... -I /share ; echo $? -> 0
 #   rllvm, rld and the run of /tmp/pkg
 #                                 -> package ok: 2 names, first ritz
-# then `exit`, which returns to init_interactive and powers the machine off.
+# then `exit`, which returns to init's shell mode and powers the machine off.
 # Nothing is compiled on the host: the guest's own toolchain does the work.
 # The package build (AGAST #5258) is a real ritz.toml package with a ritzlib
 # dependency, so it fails if /share/ritzlib is missing or too old.
 #
 # Usage: tools/devbox_smoke.sh
-#        SKIP_BUILD=1      consume build/uefi-shell.img and its storage disk
+#        SKIP_BUILD=1      consume build/boot/shell and its storage disk
 #        BOOT_TIMEOUT=N    seconds to wait for each prompt (default 300;
 #                          TCG: x4)
 #        KEEP_WORK=DIR     copy the serial transcript (devbox.log) into DIR
-#        SHELL_DISK=F      the boot disk to use (default build/uefi-shell.img)
+#        SHELL_BOOT=D      the boot volume directory (default build/boot/shell)
 #        SHELL_STORAGE=F   the persistent disk (default build/shell-storage.qcow2)
 #        OVMF_CODE=F       OVMF firmware (default: search the usual paths)
 #
@@ -44,9 +45,9 @@ INDIUM_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$INDIUM_DIR")"
 HARLAND_TOOLS="$PROJECTS_DIR/harland/tools"
 TIMEOUT="${BOOT_TIMEOUT:-300}"
-SHELL_DISK="${SHELL_DISK:-$INDIUM_DIR/build/uefi-shell.img}"
+SHELL_BOOT="${SHELL_BOOT:-$INDIUM_DIR/build/boot/shell}"
 SHELL_STORAGE="${SHELL_STORAGE:-$INDIUM_DIR/build/shell-storage.qcow2}"
-SHELL_TAR="${SHELL_TAR:-$INDIUM_DIR/build/shell-initramfs.tar}"
+INDIUM_TAR="${INDIUM_TAR:-$INDIUM_DIR/build/indium-initramfs.tar}"
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
@@ -67,10 +68,10 @@ fi
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
     command -v make >/dev/null || setup_error "make not found"
     make -C "$INDIUM_DIR" shell-image OVMF_CODE="$OVMF_CODE" \
-        SHELL_DISK="$SHELL_DISK" SHELL_STORAGE="$SHELL_STORAGE" \
+        SHELL_BOOT="$SHELL_BOOT" SHELL_STORAGE="$SHELL_STORAGE" \
         || { echo "FAIL: building the shell image failed"; exit 1; }
 fi
-[ -f "$SHELL_DISK" ] || { echo "FAIL: not built: $SHELL_DISK (run make shell-image)"; exit 1; }
+[ -f "$SHELL_BOOT/harland/cmdline" ] || { echo "FAIL: not built: $SHELL_BOOT (run make shell-image)"; exit 1; }
 [ -f "$SHELL_STORAGE" ] || { echo "FAIL: not built: $SHELL_STORAGE (run make shell-image)"; exit 1; }
 
 # The machine: `make print-shell-qemu` is one command line, so a hand-run
@@ -78,7 +79,7 @@ fi
 # serial; shell_session.py adds the serial socket, and this adds headless
 # display. KVM when it works (the /bin toolchain is slow under TCG).
 mapfile -t QEMU_ARGV < <(make -s -C "$INDIUM_DIR" print-shell-qemu \
-    OVMF_CODE="$OVMF_CODE" SHELL_DISK="$SHELL_DISK" SHELL_STORAGE="$SHELL_STORAGE") \
+    OVMF_CODE="$OVMF_CODE" SHELL_BOOT="$SHELL_BOOT" SHELL_STORAGE="$SHELL_STORAGE") \
     || { echo "FAIL: make print-shell-qemu failed"; exit 1; }
 MODE=TCG
 if ( exec 3<>/dev/kvm ) 2>/dev/null \
@@ -223,11 +224,11 @@ PY
 rc=$?
 
 # The transcript is the evidence: name the numbers even on a failure.
-if [ -f "$SHELL_DISK" ]; then
-    echo "dev-box: boot disk $(stat -c %s "$SHELL_DISK") bytes, storage $(stat -c %s "$SHELL_STORAGE") bytes"
+if [ -f "$SHELL_STORAGE" ]; then
+    echo "dev-box: storage $(stat -c %s "$SHELL_STORAGE") bytes"
 fi
-if [ -f "$SHELL_TAR" ]; then
-    echo "dev-box: initramfs $(stat -c %s "$SHELL_TAR") bytes"
+if [ -f "$INDIUM_TAR" ]; then
+    echo "dev-box: initramfs $(stat -c %s "$INDIUM_TAR") bytes"
 fi
 if [ -d "$INDIUM_DIR/build/devbox-src/rz" ]; then
     echo "dev-box: /src/rz $(find "$INDIUM_DIR/build/devbox-src/rz" -type f | wc -l) files, $(du -sb "$INDIUM_DIR/build/devbox-src/rz" | cut -f1) bytes"
