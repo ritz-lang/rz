@@ -14,7 +14,6 @@
 # - HuffmanEncodeTable: Encode table (code + length per symbol)
 # - huffman_build_decode_table(): Build from code lengths
 # - huffman_decode(): Decode single symbol from bit stream
-# - huffman_decode_multi(): Decode multiple symbols in batch
 # - huffman_build_encode_table(): Build encode table from lengths
 # - huffman_encode(): Encode single symbol to bit stream
 # - huffman_count_frequencies(): Count symbol occurrences
@@ -40,17 +39,11 @@ const HUFFMAN_LOOKUP_BITS: i32 = 9      # Primary lookup table bits
 const HUFFMAN_LOOKUP_SIZE: i32 = 512    # 2^9 entries
 const HUFFMAN_MAX_SYMBOLS: i32 = 288    # Max symbols in Deflate litlen table
 
-# Multi-symbol decode constants
-# With 9-bit lookup, codes <= 4 bits can decode up to 2 symbols per lookup
-# Codes <= 2 bits can decode up to 4 symbols per lookup
-const HUFFMAN_MULTI_MAX_SYMBOLS: i32 = 4     # Max symbols per multi-decode entry
-
 # A primary lookup slot whose code is longer than the lookup. The code is
 # decoded bit by bit in `huffman_decode_long`, which reads the canonical
 # `first_code`/`length_count` ranges built beside the lookup.
 const HUFFMAN_LONG_FLAG: u32 = 0x80000000
-# The flag, with the maximum code length in the entry's length field so the
-# multi-symbol builder stops before including it.
+# The flag, with the maximum code length in the entry's length field.
 const HUFFMAN_LONG_ENTRY: u32 = 0x800F0000
 
 
@@ -67,20 +60,6 @@ struct HuffmanTable
     # Entry format: symbol (16 bits) | length (8 bits) | flags (8 bits)
     lookup: [512]u32        # HUFFMAN_LOOKUP_SIZE entries
 
-    # Multi-symbol decode lookup table (9 bits)
-    # Entry format in multi_lookup (u64):
-    #   bits 0-3:   count (number of symbols, 1-4)
-    #   bits 4-7:   total_bits (total bits consumed)
-    #   bits 8-17:  sym1 (10 bits)
-    #   bits 18-21: len1 (4 bits)
-    #   bits 22-31: sym2 (10 bits)
-    #   bits 32-35: len2 (4 bits)
-    #   bits 36-45: sym3 (10 bits)
-    #   bits 46-49: len3 (4 bits)
-    #   bits 50-59: sym4 (10 bits)
-    #   bits 60-63: len4 (4 bits)
-    multi_lookup: [512]u64  # Multi-symbol entries
-
     # Canonical decode for codes longer than the lookup: the codes of one
     # length are consecutive, and their symbols are in symbol order. A code
     # of length L is the L-bit pattern (read most significant first) in
@@ -94,7 +73,6 @@ struct HuffmanTable
     # Code length info for building
     max_code: i32           # Maximum code value
     max_bits: i32           # Maximum code length
-    min_code_len: i32       # Minimum code length (for multi-symbol optimization)
 
 
 # ============================================================================
@@ -119,22 +97,18 @@ struct HuffmanEncodeTable
 # 2. Compute first code for each length
 # 3. Assign codes in symbol order
 # 4. Build lookup table
-# 5. Build multi-symbol lookup table
 pub fn huffman_build_decode_table(table: *HuffmanTable, lengths: *u8, num_symbols: i32) -> i32
     # Clear lookup tables
     for i in 0..HUFFMAN_LOOKUP_SIZE
         table.lookup[i] = 0
-        table.multi_lookup[i] = 0
     for i in 0..(HUFFMAN_MAX_BITS + 1)
         table.first_code[i] = 0
         table.first_symbol[i] = 0
         table.length_count[i] = 0
-    table.min_code_len = HUFFMAN_MAX_BITS
 
     # Count number of codes of each length
     var bl_count: [16]i32 = [0; 16]  # HUFFMAN_MAX_BITS + 1
     var max_len: i32 = 0
-    var min_len: i32 = HUFFMAN_MAX_BITS
 
     for i in 0..num_symbols
         let len: i32 = lengths[i] as i32
@@ -142,11 +116,8 @@ pub fn huffman_build_decode_table(table: *HuffmanTable, lengths: *u8, num_symbol
             bl_count[len] = bl_count[len] + 1
             if len > max_len
                 max_len = len
-            if len < min_len
-                min_len = len
 
     table.max_bits = max_len
-    table.min_code_len = min_len
 
     # Compute first code for each length
     # next_code[len] = first code of length len
@@ -161,14 +132,19 @@ pub fn huffman_build_decode_table(table: *HuffmanTable, lengths: *u8, num_symbol
 
     table.max_code = code as i32
 
-    # Symbols ordered by (length, symbol): the canonical code order.
+    # Symbols ordered by (length, symbol): the canonical code order. Each
+    # length's run starts after the shorter ones; symbols fill it in order.
+    var next_slot: [16]i32 = [0; 16]
     var placed: i32 = 0
     for bits in 1..(max_len + 1)
         table.first_symbol[bits] = placed
-        for sym in 0..num_symbols
-            if (lengths[sym] as i32) == bits
-                table.symbols[placed] = sym as u16
-                placed = placed + 1
+        next_slot[bits] = placed
+        placed = placed + bl_count[bits]
+    for sym in 0..num_symbols
+        let len: i32 = lengths[sym] as i32
+        if len > 0
+            table.symbols[next_slot[len]] = sym as u16
+            next_slot[len] = next_slot[len] + 1
 
     # Assign codes to symbols and build lookup table
     for sym in 0..num_symbols
@@ -199,81 +175,7 @@ pub fn huffman_build_decode_table(table: *HuffmanTable, lengths: *u8, num_symbol
             let idx: i32 = rev_code as i32 & (HUFFMAN_LOOKUP_SIZE - 1)
             table.lookup[idx] = HUFFMAN_LONG_ENTRY
 
-    # Build multi-symbol lookup table for faster batch decoding
-    huffman_build_multi_table(table)
-
     return 0
-
-
-# ============================================================================
-# Build Multi-Symbol Decode Table
-# ============================================================================
-
-# Build the multi-symbol lookup table.
-# For each 9-bit input pattern, precompute how many symbols can be decoded
-# and their values.
-#
-# Entry format in multi_lookup (u64):
-#   bits 0-3:   count (number of symbols, 1-4)
-#   bits 4-7:   total_bits (total bits consumed)
-#   bits 8-17:  sym1 (10 bits)
-#   bits 18-21: len1 (4 bits)
-#   bits 22-31: sym2 (10 bits)
-#   bits 32-35: len2 (4 bits)
-#   bits 36-45: sym3 (10 bits)
-#   bits 46-49: len3 (4 bits)
-#   bits 50-59: sym4 (10 bits)
-#   bits 60-63: len4 (4 bits)
-fn huffman_build_multi_table(table: *HuffmanTable)
-    # For each possible 9-bit pattern, determine multi-symbol decode info
-    for pattern in 0..HUFFMAN_LOOKUP_SIZE
-        # Start decoding symbols from this pattern
-        var bits_used: i32 = 0
-        var count: i32 = 0
-        var entry: u64 = 0
-        var remaining: u32 = pattern as u32
-
-        # Try to decode up to 4 symbols
-        var done: bool = false
-        while done == false
-            if count >= HUFFMAN_MULTI_MAX_SYMBOLS
-                done = true
-            else if bits_used >= HUFFMAN_LOOKUP_BITS
-                done = true
-            else
-                # Look up the current partial code in the primary table
-                let lookup_bits: u32 = remaining & 0x1FF  # 9 bits
-                let lookup_entry: u32 = table.lookup[lookup_bits as i32]
-
-                if lookup_entry == 0
-                    # Invalid code, can't continue
-                    done = true
-                else
-                    let sym: i32 = (lookup_entry & 0xFFFF) as i32
-                    let len: i32 = ((lookup_entry >> 16) & 0xFF) as i32
-
-                    # Check if this symbol's code fits in remaining bits
-                    if bits_used + len > HUFFMAN_LOOKUP_BITS
-                        # Code extends beyond 9 bits, can't include it
-                        done = true
-                    else
-                        # Pack symbol and length into entry
-                        # Each symbol takes 14 bits: 10 for sym, 4 for len
-                        let sym_shift: i32 = 8 + count * 14
-                        entry = entry | ((sym as u64) << sym_shift)
-                        entry = entry | ((len as u64) << (sym_shift + 10))
-
-                        bits_used = bits_used + len
-                        count = count + 1
-
-                        # Shift out the consumed bits from remaining pattern
-                        remaining = remaining >> len
-
-        # Pack count and total_bits into entry
-        entry = entry | (count as u64)
-        entry = entry | ((bits_used as u64) << 4)
-
-        table.multi_lookup[pattern] = entry
 
 
 # Reverse the bits in a code (for LSB-first ordering)
@@ -357,88 +259,6 @@ fn huffman_decode_long(table: @HuffmanTable, reader: @&BitReader) -> Option<i32>
             return Some(table.symbols[index] as i32)
         length = length + 1
     None
-
-
-# ============================================================================
-# Multi-Symbol Decode
-# ============================================================================
-
-# Decode multiple symbols from the bit stream in a single operation.
-# This is an optimization for short Huffman codes that can pack multiple
-# symbols into a single 9-bit lookup.
-#
-# Parameters:
-#   table      - Huffman decode table
-#   reader     - Bit reader positioned at start of encoded data
-#   out     - Array to store decoded symbol values
-#   max - Maximum number of symbols to decode
-#
-# Returns:
-#   Number of symbols decoded (0 to max)
-#   Returns 0 if no symbols could be decoded (error or end of data)
-#
-# The function uses the multi_lookup table to decode up to 4 symbols
-# per lookup when codes are short enough. For longer codes, it falls
-# back to single-symbol decode.
-pub fn huffman_decode_multi(table: *HuffmanTable, reader: *BitReader, out: *i32, max: i32) -> i32
-    var decoded: i32 = 0
-
-    while decoded < max
-        # Check if we have enough bits for a lookup
-        let avail: i64 = bits_available(reader)
-        if avail < 1
-            # No more bits available
-            return decoded
-
-        # Peek up to 9 bits for multi-symbol lookup
-        var peek_bits: i32 = HUFFMAN_LOOKUP_BITS
-        if avail < peek_bits as i64
-            peek_bits = avail as i32
-
-        let bits: u32 = bits_peek(reader, peek_bits)
-
-        # For short available bits, fall back to single decode
-        if peek_bits < HUFFMAN_LOOKUP_BITS
-            let sym: i32 = huffman_decode(table, reader)
-            if sym < 0
-                return decoded
-            out[decoded] = sym
-            decoded = decoded + 1
-        else
-            # Use multi-symbol lookup
-            let entry: u64 = table.multi_lookup[bits as i32]
-
-            let count: i32 = (entry & 0xF) as i32
-            let total_bits: i32 = ((entry >> 4) & 0xF) as i32
-
-            if count == 0
-                # Invalid entry, try single decode
-                let sym: i32 = huffman_decode(table, reader)
-                if sym < 0
-                    return decoded
-                out[decoded] = sym
-                decoded = decoded + 1
-            else
-                # Determine how many symbols we can decode (limited by max)
-                var symbols_to_decode: i32 = count
-                if decoded + symbols_to_decode > max
-                    symbols_to_decode = max - decoded
-
-                # Extract symbols from the entry
-                var bits_consumed: i32 = 0
-                for i in 0..symbols_to_decode
-                    let sym_shift: i32 = 8 + i * 14
-                    let sym: i32 = ((entry >> sym_shift) & 0x3FF) as i32
-                    let len: i32 = ((entry >> (sym_shift + 10)) & 0xF) as i32
-
-                    out[decoded] = sym
-                    decoded = decoded + 1
-                    bits_consumed = bits_consumed + len
-
-                # Advance the reader by the bits we consumed
-                bits_skip(reader, bits_consumed)
-
-    return decoded
 
 
 # ============================================================================

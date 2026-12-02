@@ -1,0 +1,174 @@
+# fsck/packs: check each pack file against its index, as `git fsck` does
+# before it reads an object: the pack's signature, version and trailing hash,
+# the index's own hash and the pack it names, the object count, and every
+# entry's CRC-32 over its bytes in the pack.
+
+import cryptosec.sha1 { sha1_plain }
+import cryptosec.sha256 { Sha256 }
+import ritzlib.cmp { Ordering, cmp_i64 }
+import ritzlib.endian { endian_read_u32_be }
+import ritzlib.fs { list_dir, path_basename, path_dirname, path_join, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.sort { sort_by }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import squeeze.crc32 { crc32 }
+
+import lib.fsck.report { Finding, FsckReport, PackProblem }
+import lib.object.id { HashKind, ObjectId }
+import lib.pack.idx { IndexError, PackEntry, PackIndex }
+
+const OBJECTS_DIR: StrView = "objects"
+const PACK_DIR: StrView = "pack"
+const IDX_SUFFIX: StrView = ".idx"
+const PACK_SUFFIX: StrView = ".pack"
+const PACK_HEADER_BYTES: i64 = 12
+const PACK_VERSION_MIN: u32 = 2
+const PACK_VERSION_MAX: u32 = 3
+
+# True when every byte of `a` and `b` is equal.
+fn bytes_equal(a: [u8], b: [u8]) -> bool
+    if a.len != b.len
+        return false
+    for i in 0..a.len
+        if a[i] != b[i]
+            return false
+    true
+
+# True when `expected` is `data`'s hash under `kind`.
+fn digest_matches(kind: HashKind, data: [u8], expected: [u8]) -> bool
+    match kind
+        HashKind.Sha1 =>
+            if expected.len != 20
+                return false
+            let sum: [20]u8 = sha1_plain(data)
+            bytes_equal(@sum, expected)
+        HashKind.Sha256 =>
+            if expected.len != 32
+                return false
+            var hasher: Sha256 = Sha256.new()
+            hasher.update(data)
+            let sum: [32]u8 = hasher.finish()
+            bytes_equal(@sum, expected)
+
+# Compare every object's stored CRC-32 with its bytes in the pack.
+fn check_pack_crcs(pack: [u8], body_len: i64, index: @PackIndex, ordinal: i64,
+                   report: @&FsckReport)
+    var entries: Vec<PackEntry> = index.entries()
+    sort_entries(@&entries)
+
+    for i in 0..entries.len
+        let entry: PackEntry = entries.get(i)
+        var end: i64 = body_len
+        if i + 1 < entries.len
+            end = entries.get(i + 1).offset()
+        if entry.offset() < PACK_HEADER_BYTES or end > body_len or end < entry.offset()
+            report.add(Finding.CorruptPack(ordinal, PackProblem.IndexMalformed))
+            return
+        let span: [u8] = pack.slice(entry.offset(), end)
+        # squeeze's CRC-32 is the one this package already depends on; ritzlib
+        # exports the same name, and a build cannot carry both. `span.ptr` and
+        # `span.len` are the slice's own bounds, so the read stays in the pack.
+        let actual: u32 = crc32(span.ptr, span.len)
+        match index.crc_of(entry.id())
+            Some(wanted) =>
+                if actual != wanted
+                    report.add(Finding.BadPackCrc(ordinal, entry.id()))
+            None =>
+                report.add(Finding.CorruptPack(ordinal, PackProblem.IndexMalformed))
+
+# Order pack entries by file offset, so each one's CRC span ends where the
+# next begins.
+fn sort_entries(entries: @&Vec<PackEntry>)
+    var unused: i64 = 0
+    sort_by<PackEntry, i64>(entries, @&unused, by_offset)
+
+# The order of two entries' offsets in the pack.
+fn by_offset(unused: @&i64, a: @PackEntry, b: @PackEntry) -> Ordering
+    cmp_i64(a.offset(), b.offset())
+
+# The pack beside `index_path`: the same stem with the `.pack` suffix.
+fn pack_path_for(index_path: StrView) -> String
+    let file: StrView = path_basename(index_path)
+    let dir: StrView = path_dirname(index_path)
+    let stem: StrView = file.take(file.len - IDX_SUFFIX.len)
+    var name: String = string_from(stem)
+    name.push_str(PACK_SUFFIX)
+    path_join(dir, name.as_view())
+
+# Check one pack against its index and add the IDs the index names to
+# `named`.
+fn check_pack(ordinal: i64, index_path: StrView, kind: HashKind,
+              report: @&FsckReport, named: @&Vec<ObjectId>)
+    let pack_path: String = pack_path_for(index_path)
+    let raw: i64 = kind.raw_len()
+    let pack_text: String = match read_file(pack_path.as_view())
+        Ok(value) => value
+        Err(_) =>
+            report.add(Finding.CorruptPack(ordinal, PackProblem.Unreadable))
+            return
+    let pack: [u8] = pack_text.as_view().as_bytes()
+    if pack.len < PACK_HEADER_BYTES + raw
+        report.add(Finding.CorruptPack(ordinal, PackProblem.Header))
+        return
+    if not (pack[0] == 80 and pack[1] == 65 and pack[2] == 67 and pack[3] == 75)
+        report.add(Finding.CorruptPack(ordinal, PackProblem.Header))
+        return
+    let version: u32 = endian_read_u32_be(pack, 4)
+    if version < PACK_VERSION_MIN or version > PACK_VERSION_MAX
+        report.add(Finding.CorruptPack(ordinal, PackProblem.Header))
+        return
+
+    let body_len: i64 = pack.len - raw
+    let pack_count: i64 = endian_read_u32_be(pack, 8) as i64
+    if not digest_matches(kind, pack.slice(0, body_len), pack.slice(body_len, pack.len))
+        report.add(Finding.CorruptPack(ordinal, PackProblem.PackChecksum))
+
+    # Parse the tables even when the trailing hash is wrong: git fsck names
+    # both that hash and each entry's CRC, so the check is worth completing.
+    let index: PackIndex = match PackIndex.open_unverified(index_path, kind)
+        Ok(parsed) =>
+            if not parsed.checksum_ok()
+                report.add(Finding.CorruptPack(ordinal, PackProblem.IndexChecksum))
+            parsed
+        Err(e) =>
+            match e
+                IndexError.Io(_) =>
+                    report.add(Finding.CorruptPack(ordinal, PackProblem.Unreadable))
+                _ =>
+                    report.add(Finding.CorruptPack(ordinal, PackProblem.IndexMalformed))
+            return
+    # The index names the pack it was written for; a stale pair is corrupt.
+    if not bytes_equal(index.pack_checksum(), pack.slice(body_len, pack.len))
+        report.add(Finding.CorruptPack(ordinal, PackProblem.IndexChecksum))
+    let entries: Vec<PackEntry> = index.entries()
+    for i in 0..entries.len
+        named.push(entries.get(i).id())
+    if index.count() != pack_count
+        report.add(Finding.CorruptPack(ordinal, PackProblem.CountMismatch))
+        return
+
+    check_pack_crcs(pack, body_len, @index, ordinal, report)
+
+# Check every `objects/pack/*.idx` under `git_dir` and its pack, adding each
+# problem to `report`. Returns every ID an index names, readable or not: they
+# are present to the reachability walk even when their pack is corrupt.
+pub fn check_packs(git_dir: StrView, kind: HashKind, report: @&FsckReport) -> Vec<ObjectId>
+    var named: Vec<ObjectId> = vec_new<ObjectId>()
+    let root: String = path_join(git_dir, OBJECTS_DIR)
+    let pack_dir: String = path_join(root.as_view(), PACK_DIR)
+    let names: Vec<String> = match list_dir(pack_dir.as_view())
+        Ok(value) => value
+        Err(_) => return named
+
+    var ordinal: i64 = 0
+    for i in 0..names.len
+        let name: StrView = names[i].as_view()
+        if not name.ends_with(IDX_SUFFIX)
+            continue
+        let index_path: String = path_join(pack_dir.as_view(), name)
+        report.packs_checked = report.packs_checked + 1
+        check_pack(ordinal, index_path.as_view(), kind, report, @&named)
+        ordinal = ordinal + 1
+    named

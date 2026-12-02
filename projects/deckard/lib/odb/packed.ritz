@@ -12,12 +12,13 @@
 # every mapping failure keeps its errno. No raw pointer escapes the pack and
 # index readers, which own their mappings.
 
-import ritzlib.cmp { Ordering }
+import ritzlib.cmp { Ordering, cmp_i64 }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, O_RDONLY, SEEK_SET, fd_open }
 import ritzlib.fs { file_size, list_dir, path_basename, path_dirname, path_join }
 import ritzlib.gvec { Vec, vec_new, vec_with_cap }
 import ritzlib.result { Result }
+import ritzlib.sort { sort_by }
 import ritzlib.span { Span }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
@@ -40,6 +41,11 @@ pub const MAX_OPEN_PACKS: i64 = 1024
 # The largest pack this store maps, git's practical ceiling for a client.
 pub const MAX_PACK_BYTES: i64 = 8589934592
 
+# What opening does with a pack that fails to open.
+enum BrokenPack
+    Refuse              # the whole open fails with the pack's error
+    Skip                # the pack is left out
+
 # One open pack with the index file name that named it, for diagnostics.
 struct OpenPack
     name: String        # the `.idx` file name, owned
@@ -57,6 +63,16 @@ impl PackedStore
     # the directory cannot be listed, a pack is over the size cap, an index
     # or pack is malformed, or a mapping fails.
     pub fn open(git_dir: StrView, kind: HashKind) -> Result<PackedStore, OdbError>
+        PackedStore.open_with(git_dir, kind, BrokenPack.Refuse)
+
+    # Open the packs under `git_dir` as `open` does, but leave out any pack
+    # that fails to open, for a checker that has already reported it. Err only
+    # when the directory cannot be listed or holds more packs than the cap.
+    pub fn open_skipping_broken(git_dir: StrView, kind: HashKind) -> Result<PackedStore, OdbError>
+        PackedStore.open_with(git_dir, kind, BrokenPack.Skip)
+
+    fn open_with(git_dir: StrView, kind: HashKind,
+                 broken: BrokenPack) -> Result<PackedStore, OdbError>
         let objects: String = path_join(git_dir, OBJECTS_DIR)
         let pack_dir: String = path_join(objects.as_view(), PACK_DIR)
         var store: PackedStore = PackedStore {
@@ -64,20 +80,25 @@ impl PackedStore
             kind: kind,
             packs: vec_new<OpenPack>()
         }
-        store.reload()?
+        store.reload(broken)?
         Ok(store)
 
     # How many packs are mapped.
     pub fn pack_count(self: @PackedStore) -> i64
         self.packs.len()
 
-    # Every object id the open packs name, in pack order.
+    # Every object id the open packs name: pack by pack, and within a pack in
+    # the order its entries are stored. Read in that order, a delta's base is
+    # resolved just before the delta and is still in the reader's cache.
     pub fn object_ids(self: @PackedStore) -> Vec<ObjectId>
         var out: Vec<ObjectId> = vec_new<ObjectId>()
         for i in 0..self.packs.len()
             let open: @OpenPack = @self.packs[i]
-            let entries: [PackEntry] = open.file.entries()
-            for j in 0..entries.len
+            var entries: Vec<PackEntry> = vec_new<PackEntry>()
+            entries.push_span(open.file.entries())
+            var unused: i64 = 0
+            sort_by<PackEntry, i64>(@&entries, @&unused, by_offset)
+            for j in 0..entries.len()
                 out.push(entries.get(j).id())
         out
 
@@ -92,10 +113,10 @@ impl PackedStore
     # Re-read the pack directory, mapping a pack that appeared since `open`.
     # The old packs are released only after every new one opens.
     pub fn refresh(self: @&PackedStore) -> Result<(), OdbError>
-        self.reload()
+        self.reload(BrokenPack.Refuse)
 
     # Replace the open packs with the ones the directory now holds.
-    fn reload(self: @&PackedStore) -> Result<(), OdbError>
+    fn reload(self: @&PackedStore, broken: BrokenPack) -> Result<(), OdbError>
         var names: Vec<String> = match list_dir(self.pack_dir.as_view())
             Ok(value) => value
             Err(e) =>
@@ -120,7 +141,12 @@ impl PackedStore
             if not name.ends_with(IDX_SUFFIX)
                 continue
             let index_path: String = path_join(self.pack_dir.as_view(), name)
-            packs.push(open_pack(index_path.as_view(), self.kind)?)
+            match open_pack(index_path.as_view(), self.kind)
+                Ok(open) =>
+                    packs.push(open)
+                Err(e) =>
+                    if broken == BrokenPack.Refuse
+                        return Err(e)
         self.packs = packs
         Ok(())
 
@@ -141,6 +167,10 @@ impl ObjectStore for PackedStore
             if open.file.contains(id)
                 return Ok(true)
         Ok(false)
+
+# The order of two entries' offsets in their pack.
+fn by_offset(unused: @&i64, a: @PackEntry, b: @PackEntry) -> Ordering
+    cmp_i64(a.offset(), b.offset())
 
 # Sort pack index names ascending, moving them so their owned text is never
 # copied.

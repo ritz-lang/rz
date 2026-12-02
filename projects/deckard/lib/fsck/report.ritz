@@ -1,0 +1,293 @@
+# fsck/report: what `fsck` finds, in git's words, and the exit status git
+# would give for it.
+#
+# The checker in lib/fsck appends findings; a command prints each with
+# `Finding.describe` and exits with `FsckReport.exit_status`. Nothing here
+# reads a repository or prints.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.string { String, string_from, string_from_i64, string_new }
+
+import lib.object.id { ObjectId }
+import lib.object.object { ObjectKind }
+import lib.odb.store { OdbError }
+
+# Exit-status bits, matching the categories git's fsck reports: a parse or
+# hash error, a missing object, a pack or a packed object that is corrupt.
+const STATUS_ERROR: i32 = 1
+const STATUS_MISSING: i32 = 2
+const STATUS_PACK: i32 = 4
+
+# Why the store could not be opened at all.
+pub enum FsckError
+    NotARepository
+    PackDirectory(OdbError)     # the pack directory cannot be listed, or holds too many packs
+    ShallowUnreadable(Errno)    # the shallow file exists but cannot be read
+    BadShallowLine(String)      # a shallow file line that is not a commit ID
+
+impl FsckError
+    # One sentence naming what went wrong, for a command's fatal message.
+    pub fn describe(self: FsckError) -> String
+        match self
+            NotARepository => string_from("not a git repository")
+            PackDirectory(e) => e.describe()
+            ShallowUnreadable(_) => string_from("the shallow file cannot be read")
+            BadShallowLine(line) =>
+                var out: String = string_from("bad shallow line: ")
+                out.push_str(line.as_view())
+                out
+
+# Why a stored object, loose or packed, could not be trusted.
+pub enum StoredProblem
+    Unreadable          # inflate or header decode failed
+    HashMismatch        # the content does not hash to the name it is stored under
+
+# Why a decoded object body is malformed.
+pub enum ObjectProblem
+    BadMode
+    BadName
+    Truncated
+    BadHeader
+    MissingHeader
+    BadId
+    BadSignature
+    UnknownKind
+    BadSize
+    TooLarge
+    SizeMismatch
+    NoBlankLine
+
+impl ObjectProblem
+    # The short reason a finding prints; the object's ID names it too.
+    pub fn describe(self: ObjectProblem) -> StrView
+        match self
+            BadMode => "malformed mode in tree entry"
+            BadName => "malformed name in tree entry"
+            Truncated => "object body is truncated"
+            BadHeader => "malformed header line"
+            MissingHeader => "a required header is missing"
+            BadId => "a header's object ID is malformed"
+            BadSignature => "a signature line is malformed"
+            UnknownKind => "unknown object type"
+            BadSize => "the object size is malformed"
+            TooLarge => "the declared object size is over the cap"
+            SizeMismatch => "the declared size does not match the body"
+            NoBlankLine => "the header block has no blank line"
+
+# Which pack check failed.
+pub enum PackProblem
+    Unreadable          # the pack or index file could not be read
+    MissingPack         # an index with no pack beside it
+    Header              # the pack signature or version is wrong
+    CountMismatch       # the pack and index disagree on the object count
+    PackChecksum        # the pack's trailing hash does not cover its bytes
+    IndexChecksum       # the index's trailing hash does not cover its bytes
+    IndexMalformed      # the index tables are truncated or inconsistent
+
+# One problem fsck found. An object is named by its ID; a pack by the order
+# its index appears in the object database's `pack` directory.
+pub enum Finding
+    CorruptLoose(ObjectId, StoredProblem)
+    CorruptPacked(ObjectId, StoredProblem)
+    Missing(ObjectKind, ObjectId)
+    BrokenLink(ObjectKind, ObjectId, ObjectKind, ObjectId)
+    BadTreeMode(ObjectId)
+    MalformedTree(ObjectId, ObjectProblem)
+    MalformedCommit(ObjectId, ObjectProblem)
+    MalformedTag(ObjectId, ObjectProblem)
+    Dangling(ObjectKind, ObjectId)
+    BadPackCrc(i64, ObjectId)
+    CorruptPack(i64, PackProblem)
+
+impl Finding
+    # The bit git's fsck exit status sets for this finding; dangling is zero.
+    pub fn status_bit(self: Finding) -> i32
+        match self
+            CorruptLoose(_, _) => STATUS_ERROR
+            CorruptPacked(_, _) => STATUS_PACK
+            Missing(_, _) => STATUS_MISSING
+            BrokenLink(_, _, _, _) => STATUS_MISSING
+            BadTreeMode(_) => STATUS_ERROR
+            MalformedTree(_, _) => STATUS_ERROR
+            MalformedCommit(_, _) => STATUS_ERROR
+            MalformedTag(_, _) => STATUS_ERROR
+            Dangling(_, _) => 0
+            BadPackCrc(_, _) => STATUS_PACK
+            CorruptPack(_, problem) =>
+                match problem
+                    IndexChecksum => STATUS_PACK
+                    Unreadable => STATUS_ERROR
+                    MissingPack => STATUS_ERROR
+                    Header => STATUS_ERROR
+                    CountMismatch => STATUS_ERROR
+                    PackChecksum => STATUS_ERROR
+                    IndexMalformed => STATUS_ERROR
+
+    # True for a present object that nothing reachable refers to.
+    pub fn is_dangling(self: Finding) -> bool
+        match self
+            Dangling(_, _) => true
+            _ => false
+
+    # True for a finding git prints as an `error:` line on stderr. A missing
+    # object, a broken link and a dangling object are reports on stdout.
+    pub fn is_error(self: Finding) -> bool
+        match self
+            CorruptLoose(_, _) => true
+            CorruptPacked(_, _) => true
+            Missing(_, _) => false
+            BrokenLink(_, _, _, _) => false
+            BadTreeMode(_) => true
+            MalformedTree(_, _) => true
+            MalformedCommit(_, _) => true
+            MalformedTag(_, _) => true
+            Dangling(_, _) => false
+            BadPackCrc(_, _) => true
+            CorruptPack(_, _) => true
+
+    # One line in git's fsck style, for the CLI to print. The library does
+    # not print; a command decides where this goes.
+    pub fn describe(self: Finding) -> String
+        var out: String = string_new()
+        match self
+            CorruptLoose(id, problem) =>
+                out.push_str("error: ")
+                append_id(@&out, id)
+                match problem
+                    Unreadable => out.push_str(": unable to unpack object")
+                    HashMismatch => out.push_str(": object content does not match its ID")
+            CorruptPacked(id, problem) =>
+                out.push_str("error: packed ")
+                append_id(@&out, id)
+                match problem
+                    Unreadable => out.push_str(" is corrupt: unable to unpack object")
+                    HashMismatch =>
+                        out.push_str(" is corrupt: object content does not match its ID")
+            Missing(kind, id) =>
+                out.push_str("missing ")
+                out.push_str(kind.name())
+                out.push_str(" ")
+                append_id(@&out, id)
+            BrokenLink(from_kind, from_id, to_kind, to_id) =>
+                out.push_str("broken link from ")
+                out.push_str(from_kind.name())
+                out.push_str(" ")
+                append_id(@&out, from_id)
+                out.push_str(" to ")
+                out.push_str(to_kind.name())
+                out.push_str(" ")
+                append_id(@&out, to_id)
+            BadTreeMode(id) =>
+                out.push_str("error in tree ")
+                append_id(@&out, id)
+                out.push_str(": malformed mode in tree entry")
+            MalformedTree(id, problem) =>
+                out.push_str("error in tree ")
+                append_id(@&out, id)
+                out.push_str(": ")
+                out.push_str(problem.describe())
+            MalformedCommit(id, problem) =>
+                out.push_str("error in commit ")
+                append_id(@&out, id)
+                out.push_str(": ")
+                out.push_str(problem.describe())
+            MalformedTag(id, problem) =>
+                out.push_str("error in tag ")
+                append_id(@&out, id)
+                out.push_str(": ")
+                out.push_str(problem.describe())
+            Dangling(kind, id) =>
+                out.push_str("dangling ")
+                out.push_str(kind.name())
+                out.push_str(" ")
+                append_id(@&out, id)
+            BadPackCrc(pack, id) =>
+                out.push_str("error: index CRC mismatch for object ")
+                append_id(@&out, id)
+                append_pack(@&out, pack)
+            CorruptPack(pack, problem) =>
+                out.push_str("error: ")
+                match problem
+                    Unreadable => out.push_str("pack cannot be read")
+                    MissingPack => out.push_str("pack file is missing")
+                    Header => out.push_str("file is not a git packfile")
+                    CountMismatch => out.push_str("pack and index object counts disagree")
+                    PackChecksum => out.push_str("pack does not match its checksum")
+                    IndexChecksum => out.push_str("pack index hash mismatch")
+                    IndexMalformed => out.push_str("pack index is malformed")
+                append_pack(@&out, pack)
+        out
+
+# Append an object ID's lower-case hex to `out`.
+fn append_id(out: @&String, id: ObjectId)
+    let hex: String = id.to_hex()
+    out.push_str(hex.as_view())
+
+# Append the pack's ordinal to `out`.
+fn append_pack(out: @&String, pack: i64)
+    out.push_str(" (pack ")
+    let digits: String = string_from_i64(pack)
+    out.push_str(digits.as_view())
+    out.push_str(")")
+
+# The collected findings and what was inspected.
+pub struct FsckReport
+    findings: Vec<Finding>
+    loose_objects: i64
+    packed_objects: i64
+    reachable_objects: i64
+    packs_checked: i64
+
+impl FsckReport
+    # An empty report.
+    pub fn new() -> FsckReport
+        FsckReport {
+            findings: vec_new<Finding>(),
+            loose_objects: 0,
+            packed_objects: 0,
+            reachable_objects: 0,
+            packs_checked: 0,
+        }
+
+    # The findings in the order they were found; views the report.
+    pub fn findings(self: @FsckReport) -> @Vec<Finding>
+        @self.findings
+
+    # How many findings there are, dangling included.
+    pub fn count(self: @FsckReport) -> i64
+        self.findings.len
+
+    # How many loose objects were decoded.
+    pub fn loose_objects(self: @FsckReport) -> i64
+        self.loose_objects
+
+    # How many distinct packed objects were decoded; one held by two packs
+    # counts once.
+    pub fn packed_objects(self: @FsckReport) -> i64
+        self.packed_objects
+
+    # How many distinct objects reachability visited.
+    pub fn reachable_objects(self: @FsckReport) -> i64
+        self.reachable_objects
+
+    # How many packed stores were checked.
+    pub fn packs_checked(self: @FsckReport) -> i64
+        self.packs_checked
+
+    # True when nothing but dangling objects was found, which is a clean
+    # `git fsck --no-dangling`.
+    pub fn is_clean(self: @FsckReport) -> bool
+        self.exit_status() == 0
+
+    # git's exit status: the OR of every finding's bit. Dangling sets none.
+    pub fn exit_status(self: @FsckReport) -> i32
+        var status: i32 = 0
+        for i in 0..self.findings.len
+            let finding: Finding = self.findings.get(i)
+            status = status | finding.status_bit()
+        status
+
+    # Record `finding`, after those already found.
+    pub fn add(self: @&FsckReport, finding: Finding)
+        self.findings.push(finding)
