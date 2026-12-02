@@ -1,0 +1,381 @@
+# chmod: change the permission bits of files.
+#
+# MODE is octal (`755`, up to `7777`) or symbolic: comma-separated clauses
+# of who (`ugoa`), then one or more of an op (`+ - =`) and permissions
+# (`rwxXst`, or `u`, `g` or `o` to copy that class's bits). A clause with no
+# who applies to everyone, less the umask. A directory keeps its set-id
+# bits under an octal mode of four digits or fewer. A mode may also be given
+# as a flag (`chmod -w FILE`), and then chmod reports a result the umask
+# kept from matching the mode. `-R` descends into directories, never
+# through a symbolic link; `-v` describes every file, `-c` only those that
+# changed, and `-f` keeps quiet about files it can't reach. Messages are
+# GNU's.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { DirEntry, DirIter, chmod, creation_mask, dir_open, lstat, mode_is_dir, mode_is_link, path_join, stat }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import coreutils.gnu_args { CommandLine, FlagDef, gnu_usage_error, read_flags }
+import coreutils.tool { EXIT_FAIL, ToolOutput, help_output, wants_help }
+
+const CHMOD_USAGE: StrView = "chmod: change permission bits\nusage: chmod [-Rcfv] MODE[,MODE]... FILE... | chmod [-Rcfv] OCTAL-MODE FILE...\n"
+
+const SET_UID: i32 = 2048
+const SET_GID: i32 = 1024
+const STICKY: i32 = 512
+const OWNER_BITS: i32 = 448
+const GROUP_BITS: i32 = 56
+const OTHER_BITS: i32 = 7
+const READ_BITS: i32 = 292
+const WRITE_BITS: i32 = 146
+const EXEC_BITS: i32 = 73
+const MODE_BITS: i32 = 4095
+const PERMISSION_BITS: i32 = 511
+const LONGEST_OCTAL: i64 = 4
+
+const FLAG_CHANGES: i64 = 0
+const FLAG_SILENT: i64 = 1
+const FLAG_VERBOSE: i64 = 2
+const FLAG_RECURSIVE: i64 = 3
+
+# Indexed by the FLAG_ constants.
+const CHMOD_FLAGS: [4]FlagDef = [
+    FlagDef { short: 'c', long: "changes", takes_value: false },
+    FlagDef { short: 'f', long: "silent", takes_value: false },
+    FlagDef { short: 'v', long: "verbose", takes_value: false },
+    FlagDef { short: 'R', long: "recursive", takes_value: false }
+]
+
+# The bytes that make a `-word` a mode rather than flags.
+const MODE_FLAG_BYTES: StrView = "rwxXstugoa,+=01234567"
+
+# What one change does to the bits it selects.
+enum ModeOp
+    Assign
+    Add
+    Remove
+
+# Where a change's bits come from.
+enum ModeSource
+    Given                       # the permissions written
+    CopyExisting                # another class's current bits (`g=u`)
+    ExecIfAny                   # `X`: x only for a directory or a file with x
+
+struct ModeChange
+    op: ModeOp
+    source: ModeSource
+    affected: i32               # the who bits; 0 when no who was written
+    value: i32
+    mentioned: i32              # the bits this change names on purpose
+
+# A parsed MODE: its changes, applied in order.
+pub struct ModeSpec
+    changes: Vec<ModeChange>
+
+fn octal_digit(b: u8) -> Option<i32>
+    if b >= '0' and b <= '7' then Some((b - '0') as i32) else None
+
+fn who_bits(b: u8) -> Option<i32>
+    match b
+        'u' => Some(SET_UID | OWNER_BITS)
+        'g' => Some(SET_GID | GROUP_BITS)
+        'o' => Some(STICKY | OTHER_BITS)
+        'a' => Some(MODE_BITS)
+        _ => None
+
+fn op_of(b: u8) -> Option<ModeOp>
+    match b
+        '=' => Some(ModeOp.Assign)
+        '+' => Some(ModeOp.Add)
+        '-' => Some(ModeOp.Remove)
+        _ => None
+
+fn permission_bits(b: u8) -> Option<i32>
+    match b
+        'r' => Some(READ_BITS)
+        'w' => Some(WRITE_BITS)
+        'x' => Some(EXEC_BITS)
+        's' => Some(SET_UID | SET_GID)
+        't' => Some(STICKY)
+        _ => None
+
+fn class_bits(b: u8) -> Option<i32>
+    match b
+        'u' => Some(OWNER_BITS)
+        'g' => Some(GROUP_BITS)
+        'o' => Some(OTHER_BITS)
+        _ => None
+
+fn parse_octal(text: StrView) -> Option<ModeSpec>
+    var value: i32 = 0
+    for b in text
+        value = value * 8 + octal_digit(b)?
+        if value > MODE_BITS
+            return None
+    var mentioned: i32 = MODE_BITS
+    if text.len <= LONGEST_OCTAL
+        mentioned = (value & (SET_UID | SET_GID)) | STICKY | PERMISSION_BITS
+    var changes: Vec<ModeChange> = vec_new<ModeChange>()
+    changes.push(ModeChange { op: ModeOp.Assign, source: ModeSource.Given, affected: MODE_BITS, value: value, mentioned: mentioned })
+    Some(ModeSpec { changes: changes })
+
+# MODE `text`, octal or symbolic, or None when it is not one.
+pub fn parse_mode(text: StrView) -> Option<ModeSpec>
+    if text.is_empty()
+        return None
+    match octal_digit(text.get(0))
+        Some(_) => return parse_octal(text)
+        None => pass
+    var changes: Vec<ModeChange> = vec_new<ModeChange>()
+    var at: i64 = 0
+    loop
+        var affected: i32 = 0
+        while at < text.len
+            match who_bits(text.get(at))
+                Some(bits) =>
+                    affected = affected | bits
+                    at += 1
+                None => break
+        if at >= text.len or op_of(text.get(at)).is_none()
+            return None
+        while at < text.len
+            let op: ModeOp = match op_of(text.get(at))
+                Some(o) => o
+                None => break
+            at += 1
+            var value: i32 = 0
+            var source: ModeSource = ModeSource.Given
+            let copied: Option<i32> = if at < text.len then class_bits(text.get(at)) else None
+            match copied
+                Some(bits) =>
+                    value = bits
+                    source = ModeSource.CopyExisting
+                    at += 1
+                None =>
+                    while at < text.len
+                        let b: u8 = text.get(at)
+                        if b == 'X'
+                            source = ModeSource.ExecIfAny
+                        else
+                            match permission_bits(b)
+                                Some(bits) => value = value | bits
+                                None => break
+                        at += 1
+            let mentioned: i32 = if affected != 0 then affected & value else value
+            changes.push(ModeChange { op: op, source: source, affected: affected, value: value, mentioned: mentioned })
+        if at >= text.len
+            return Some(ModeSpec { changes: changes })
+        if text.get(at) != ','
+            return None
+        at += 1
+
+# The same class bits copied to all three classes: r anywhere in `bits`
+# becomes r for everyone, and so on.
+fn spread_classes(bits: i32) -> i32
+    var out: i32 = bits
+    if (bits & READ_BITS) != 0
+        out = out | READ_BITS
+    if (bits & WRITE_BITS) != 0
+        out = out | WRITE_BITS
+    if (bits & EXEC_BITS) != 0
+        out = out | EXEC_BITS
+    out
+
+impl ModeSpec
+    # The mode a file of mode `old` gets, a directory when `is_dir`, with
+    # `mask` the umask a change with no who is held to.
+    pub fn apply(self: @ModeSpec, old: i32, is_dir: bool, mask: i32) -> i32
+        var mode: i32 = old & MODE_BITS
+        for i in 0..self.changes.len()
+            let change: ModeChange = self.changes.get(i)
+            let dir_keeps: i32 = if is_dir then SET_UID | SET_GID else 0
+            let omit: i32 = dir_keeps & ~change.mentioned
+            var value: i32 = change.value
+            match change.source
+                Given => pass
+                CopyExisting => value = spread_classes(value & mode)
+                ExecIfAny =>
+                    if (mode & EXEC_BITS) != 0 or is_dir
+                        value = value | EXEC_BITS
+            let allowed: i32 = if change.affected != 0 then change.affected else ~mask
+            value = value & allowed & ~omit
+            match change.op
+                Assign =>
+                    let kept: i32 = (if change.affected != 0 then ~change.affected else 0) | omit
+                    mode = (mode & kept) | value
+                Add => mode = mode | value
+                Remove => mode = mode & ~value
+        mode
+
+# `mode`'s permission bits as `ls -l` shows them: "rwxr-xr-x", with s, S, t
+# or T where a set-id or sticky bit is.
+pub fn permission_text(mode: i32) -> String
+    var out: String = string_new()
+    let specials: [3]i32 = [SET_UID, SET_GID, STICKY]
+    let shifts: [3]i32 = [6, 3, 0]
+    for class in 0..3
+        let bits: i32 = (mode >> shifts[class]) & 7
+        out.push(if (bits & 4) != 0 then 'r' else '-')
+        out.push(if (bits & 2) != 0 then 'w' else '-')
+        let exec: bool = (bits & 1) != 0
+        if (mode & specials[class]) == 0
+            out.push(if exec then 'x' else '-')
+        else if class == 2
+            out.push(if exec then 't' else 'T')
+        else
+            out.push(if exec then 's' else 'S')
+    out
+
+# `mode` as four octal digits.
+fn octal_text(mode: i32) -> String
+    var out: String = string_new()
+    for i in 0..LONGEST_OCTAL
+        let shift: i32 = ((LONGEST_OCTAL - 1 - i) * 3) as i32
+        out.push('0' + ((mode >> shift) & 7) as u8)
+    out
+
+struct ChmodRun
+    spec: ModeSpec
+    mask: i32
+    verbose: bool
+    changes_only: bool
+    silent: bool
+    recursive: bool
+    from_flag: bool             # MODE came as a flag: report umask surprises
+
+# Change `path`, and under -R what is below it. False on any failure.
+fn change_path(run: @ChmodRun, path: StrView, result: @&ToolOutput) -> bool
+    let st = match stat(path)
+        Ok(s) => s
+        Err(e) =>
+            if not run.silent
+                var message: String = string_new()
+                format_into(@&message, "chmod: cannot access '{path}': {e.message()}\n")
+                result.error(message.as_view())
+            if run.verbose
+                format_into(@&result.out, "'{path}' could not be accessed\n")
+            return false
+    let old: i32 = st.st_mode & MODE_BITS
+    let is_dir: bool = mode_is_dir(st.st_mode)
+    let new: i32 = run.spec.apply(old, is_dir, run.mask)
+    var ok: bool = true
+    if new == old
+        if run.verbose
+            format_into(@&result.out, "mode of '{path}' retained as {octal_text(new).as_view()} ({permission_text(new).as_view()})\n")
+    else
+        match chmod(path, new)
+            Ok(_) =>
+                if run.verbose or run.changes_only
+                    format_into(@&result.out, "mode of '{path}' changed from {octal_text(old).as_view()} ({permission_text(old).as_view()}) to {octal_text(new).as_view()} ({permission_text(new).as_view()})\n")
+            Err(e) =>
+                ok = false
+                if not run.silent
+                    var message: String = string_new()
+                    format_into(@&message, "chmod: changing permissions of '{path}': {e.message()}\n")
+                    result.error(message.as_view())
+                if run.verbose
+                    format_into(@&result.out, "failed to change mode of '{path}' from {octal_text(old).as_view()} ({permission_text(old).as_view()}) to {octal_text(new).as_view()} ({permission_text(new).as_view()})\n")
+    if ok and run.from_flag
+        let naive: i32 = run.spec.apply(old, is_dir, 0)
+        if ((new ^ naive) & MODE_BITS) != 0
+            var message: String = string_new()
+            format_into(@&message, "chmod: {path}: new permissions are {permission_text(new).as_view()}, not {permission_text(naive).as_view()}\n")
+            result.error(message.as_view())
+            ok = false
+    if run.recursive and is_dir
+        if not change_below(run, path, result)
+            ok = false
+    ok
+
+# Change everything in directory `dir`, skipping symbolic links.
+fn change_below(run: @ChmodRun, dir: StrView, result: @&ToolOutput) -> bool
+    var it: DirIter = match dir_open(dir)
+        Ok(d) => d
+        Err(e) =>
+            var message: String = string_new()
+            format_into(@&message, "chmod: cannot read directory '{dir}': {e.message()}\n")
+            result.error(message.as_view())
+            return false
+    var ok: bool = true
+    loop
+        let entry: DirEntry = match it.next_entry()
+            Some(found) => found
+            None => break
+        if entry.name.eq(".") or entry.name.eq("..")
+            continue
+        let path: String = path_join(dir, entry.name)
+        match lstat(path.as_view())
+            Ok(st) =>
+                if mode_is_link(st.st_mode)
+                    if run.verbose
+                        format_into(@&result.out, "neither symbolic link '{path.as_view()}' nor referent has been changed\n")
+                    continue
+            Err(_) => pass
+        if not change_path(run, path.as_view(), result)
+            ok = false
+    ok
+
+fn failed(err: String) -> ToolOutput
+    ToolOutput.new(EXIT_FAIL, string_new(), err)
+
+# Whether `word` is a mode written as a flag, like `-w` or `-rwx,u+s`.
+fn is_mode_flag(word: StrView) -> bool
+    word.len >= 2 and word.get(0) == '-' and MODE_FLAG_BYTES.find_byte(word.get(1)) < MODE_FLAG_BYTES.len
+
+# `chmod`'s output for `args` (argv, including the program name).
+pub fn chmod_collect(args: Span<StrView>) -> ToolOutput
+    if wants_help(args)
+        return help_output(CHMOD_USAGE)
+    var mode_words: String = string_new()
+    var rest: Vec<StrView> = vec_new<StrView>()
+    var flags_end: bool = false
+    for i in 1..args.len
+        let word: StrView = args[i]
+        if word.eq("--")
+            flags_end = true
+        if not flags_end and is_mode_flag(word)
+            if not mode_words.is_empty()
+                mode_words.push(',')
+            mode_words.push_str(word)
+        else
+            rest.push(word)
+    let line: CommandLine = match read_flags(span_from_vec<StrView>(@rest), @CHMOD_FLAGS)
+        Ok(l) => l
+        Err(e) => return failed(e.describe("chmod"))
+    let from_flag: bool = not mode_words.is_empty()
+    var first_file: i64 = 0
+    var mode_text: StrView = mode_words.as_view()
+    if not from_flag
+        if line.operands.is_empty()
+            return failed(gnu_usage_error("chmod", "missing operand"))
+        mode_text = line.operands.get(0)
+        first_file = 1
+    if first_file >= line.operands.len()
+        if from_flag
+            return failed(gnu_usage_error("chmod", "missing operand"))
+        var why: String = string_new()
+        format_into(@&why, "missing operand after '{mode_text}'")
+        return failed(gnu_usage_error("chmod", why.as_view()))
+    let spec: ModeSpec = match parse_mode(mode_text)
+        Some(s) => s
+        None =>
+            var why: String = string_new()
+            format_into(@&why, "invalid mode: '{mode_text}'")
+            return failed(gnu_usage_error("chmod", why.as_view()))
+    let run: ChmodRun = ChmodRun {
+        spec: spec,
+        mask: creation_mask(),
+        verbose: line.has(FLAG_VERBOSE),
+        changes_only: line.has(FLAG_CHANGES),
+        silent: line.has(FLAG_SILENT),
+        recursive: line.has(FLAG_RECURSIVE),
+        from_flag: from_flag
+    }
+    var result: ToolOutput = ToolOutput.empty()
+    for i in first_file..line.operands.len()
+        if not change_path(@run, line.operands.get(i), @&result)
+            result.status = EXIT_FAIL
+    result

@@ -1,0 +1,527 @@
+# printf: print FORMAT, filling its conversions from the arguments.
+#
+# The format's backslash escapes are C's (`\n`, `\t`, `\NNN` octal, `\xHH`,
+# `\uHHHH`, ...), and `\c` ends all output. A conversion is
+# `%[flags][width][.precision][length]letter`: `%s`, `%c`, `%b` (the
+# argument with its escapes read, as echo -e does), `%d` `%i` `%o` `%u` `%x`
+# `%X`, and `%%`. Width and precision may be `*`, taken from an argument.
+# The format is used again while arguments remain; a conversion with none
+# left reads an empty string or zero.
+#
+# A numeric argument may be decimal, `0x` hex, `0` octal or a `'c`
+# character. One that does not convert is reported, prints what was read of
+# it, and makes the status 1, but printing goes on. A malformed conversion
+# ends printf there. The floating-point conversions and `%q` are refused.
+
+import ritzlib.fmt.digits { FMT_RADIX_MAX, fmt_u64_radix_into }
+import ritzlib.int_ops { checked_add, checked_mul }
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import coreutils.quote { push_quoted }
+import coreutils.tool { EXIT_FAIL, ToolOutput, help_output, wants_help }
+
+const PRINTF_USAGE: StrView = "printf: format and print data\nusage: printf FORMAT [ARGUMENT]...\n"
+const TRY_HELP: StrView = "Try 'printf --help' for more information.\n"
+const MISSING_HEX: StrView = "printf: missing hexadecimal number in escape\n"
+const OCTAL_ESCAPE_DIGITS: i64 = 3
+const HEX_ESCAPE_DIGITS: i64 = 2
+const SHORT_UNICODE_DIGITS: i64 = 4
+const LONG_UNICODE_DIGITS: i64 = 8
+const MAX_FIELD: u64 = 2147483647
+const I64_MAX_MAGNITUDE: u64 = 9223372036854775807
+const I64_MIN_MAGNITUDE: u64 = 9223372036854775808
+const U64_MAX: u64 = 18446744073709551615
+const ESCAPE_BYTE: u8 = 27
+
+# Whether to keep printing.
+enum Flow
+    Go
+    Stop                         # `\c`: no more output, and success
+    Fatal                        # a malformed conversion or escape
+
+# Why a numeric argument did not convert cleanly.
+enum NumberProblem
+    NotNumeric                   # no digits at all: the value is 0
+    Trailing                     # digits, then something else
+    OutOfRange                   # too large: the value is clamped
+
+# A numeric argument as read: a sign and a magnitude, and what was wrong.
+struct Scan
+    negative: bool
+    magnitude: u64
+    overflow: bool
+    trailing: bool
+    digits: i64
+
+# The integer a conversion prints.
+struct Integer
+    negative: bool
+    magnitude: u64
+
+# One `%` conversion.
+struct Spec
+    left: bool                   # `-`
+    plus: bool                   # `+`
+    space: bool                  # ` `
+    alt: bool                    # `#`
+    zero: bool                   # `0`
+    width: i64
+    precision: Option<i64>
+    letter: u8
+
+# The index after an escape, and whether to go on.
+struct EscapeEnd
+    next: i64
+    flow: Flow
+
+fn digit_value(b: u8) -> Option<u64>
+    if b >= '0' and b <= '9'
+        return Some((b - '0') as u64)
+    if b >= 'a' and b <= 'f'
+        return Some((b - 'a' + 10) as u64)
+    if b >= 'A' and b <= 'F'
+        return Some((b - 'A' + 10) as u64)
+    None
+
+fn is_space(b: u8) -> bool
+    b == ' ' or (b >= 9 and b <= 13)
+
+# `word` read as strtoimax / strtoumax read it, with base 0.
+fn scan_number(word: StrView) -> Scan
+    var scan: Scan = Scan { negative: false, magnitude: 0, overflow: false, trailing: false, digits: 0 }
+    var i: i64 = 0
+    while i < word.len and is_space(word.get(i))
+        i += 1
+    if i < word.len and (word.get(i) == '-' or word.get(i) == '+')
+        scan.negative = word.get(i) == '-'
+        i += 1
+    var radix: u64 = 10
+    if i + 2 < word.len + 0 and word.get(i) == '0' and (word.get(i + 1) == 'x' or word.get(i + 1) == 'X') and digit_value(word.get(i + 2)).is_some()
+        radix = 16
+        i += 2
+    else if i < word.len and word.get(i) == '0'
+        radix = 8
+    while i < word.len
+        let d: u64 = match digit_value(word.get(i))
+            Some(v) => v
+            None => break
+        if d >= radix
+            break
+        let grown: Option<u64> = match checked_mul(scan.magnitude, radix)
+            Some(shifted) => checked_add(shifted, d)
+            None => None
+        scan.overflow = scan.overflow or grown.is_none()
+        scan.magnitude = grown.unwrap_or(scan.magnitude)
+        scan.digits += 1
+        i += 1
+    if scan.digits == 0
+        scan.negative = false
+        return scan
+    scan.trailing = i < word.len
+    scan
+
+# What a numeric argument reads as, and what was wrong with it.
+struct Settled
+    value: Integer
+    problem: Option<NumberProblem>
+
+# The integer `scan` stands for, clamped for a signed or unsigned
+# conversion, and what was wrong with it.
+fn settle(scan: @Scan, signed: bool) -> Settled
+    var problem: Option<NumberProblem> = None
+    if scan.digits == 0
+        problem = Some(NumberProblem.NotNumeric)
+    else if scan.trailing
+        problem = Some(NumberProblem.Trailing)
+    let out_of_range: Option<NumberProblem> = Some(NumberProblem.OutOfRange)
+    if not signed
+        if scan.overflow
+            return Settled { value: Integer { negative: false, magnitude: U64_MAX }, problem: out_of_range }
+        let magnitude: u64 = if scan.negative then 0 -% scan.magnitude else scan.magnitude
+        return Settled { value: Integer { negative: false, magnitude: magnitude }, problem: problem }
+    let limit: u64 = if scan.negative then I64_MIN_MAGNITUDE else I64_MAX_MAGNITUDE
+    if scan.overflow or scan.magnitude > limit
+        return Settled { value: Integer { negative: scan.negative, magnitude: limit }, problem: out_of_range }
+    Settled { value: Integer { negative: scan.negative, magnitude: scan.magnitude }, problem: problem }
+
+# Append `body` to `out`, padded with spaces to `spec.width`.
+fn push_padded(out: @&String, body: StrView, spec: @Spec)
+    if spec.left
+        out.push_str(body)
+    for _ in body.len..spec.width
+        out.push(' ')
+    if not spec.left
+        out.push_str(body)
+
+# Append `value` as `spec` asks: sign, radix prefix, precision and width.
+fn push_integer(out: @&String, value: Integer, spec: @Spec)
+    let radix: u64 = match spec.letter
+        'o' => 8
+        'x' => 16
+        'X' => 16
+        _ => 10
+    var buf: [64]u8
+    var digits: StrView = fmt_u64_radix_into(@buf, value.magnitude, radix, spec.letter == 'X')
+    var body: String = string_new()
+    let signed: bool = spec.letter == 'd' or spec.letter == 'i'
+    if signed and value.negative
+        body.push('-')
+    else if signed and spec.plus
+        body.push('+')
+    else if signed and spec.space
+        body.push(' ')
+    if spec.alt and radix == 16 and value.magnitude != 0
+        body.push('0')
+        body.push(spec.letter)
+    var min_digits: i64 = 1
+    match spec.precision
+        Some(p) =>
+            min_digits = p
+            if p == 0 and value.magnitude == 0
+                digits = ""
+        None =>
+            if spec.zero and not spec.left
+                min_digits = spec.width - body.len()
+    if spec.alt and radix == 8 and (digits.is_empty() or digits.get(0) != '0') and min_digits <= digits.len
+        min_digits = digits.len + 1
+    for _ in digits.len..min_digits
+        body.push('0')
+    body.push_str(digits)
+    push_padded(out, body.as_view(), spec)
+
+# The code point `count` hex digits from `text[at]` spell, when there are
+# that many.
+fn read_hex(text: StrView, at: i64, count: i64) -> Option<u32>
+    if at + count > text.len
+        return None
+    var value: u32 = 0
+    for i in at..at + count
+        let d: u64 = digit_value(text.get(i))?
+        value = value * 16 + d as u32
+    Some(value)
+
+# The byte a one-letter escape stands for, when `b` is one.
+fn letter_escape(b: u8) -> Option<u8>
+    match b
+        '"' => Some('"')
+        '\\' => Some('\\')
+        'a' => Some(7)
+        'b' => Some(8)
+        'e' => Some(ESCAPE_BYTE)
+        'f' => Some(12)
+        'n' => Some('\n')
+        'r' => Some('\r')
+        't' => Some('\t')
+        'v' => Some(11)
+        _ => None
+
+struct Printer
+    args: Span<StrView>          # the arguments after the format
+    next: i64                    # the index of the next one to use
+    result: ToolOutput
+
+impl Printer
+    # Write the warning `line` after the output so far.
+    fn warn(self: @&Printer, line: StrView)
+        self.result.error(line)
+
+    # Write the error `line` after the output so far; the run fails.
+    fn fail(self: @&Printer, line: StrView)
+        self.result.error(line)
+        self.result.status = EXIT_FAIL
+
+    # The next argument, if any is left.
+    fn take(self: @&Printer) -> Option<StrView>
+        if self.next >= self.args.len
+            return None
+        let word: StrView = self.args[self.next]
+        self.next += 1
+        Some(word)
+
+    # Report `word`'s conversion problem, as GNU words it.
+    fn report_number(self: @&Printer, word: StrView, problem: NumberProblem)
+        var line: String = string_from("printf: ")
+        push_quoted(@&line, word)
+        match problem
+            NotNumeric => line.push_str(": expected a numeric value\n")
+            Trailing => line.push_str(": value not completely converted\n")
+            OutOfRange => line.push_str(": Numerical result out of range\n")
+        self.fail(line.as_view())
+
+    # The next argument as an integer for a signed or unsigned conversion;
+    # zero when none is left.
+    fn take_integer(self: @&Printer, signed: bool) -> Integer
+        let word: StrView = match self.take()
+            Some(w) => w
+            None => return Integer { negative: false, magnitude: 0 }
+        if word.len >= 2 and (word.get(0) == '\'' or word.get(0) == '"')
+            if word.len > 2
+                let ignored: StrView = word.skip(2)
+                var line: String = string_new()
+                format_into(@&line, "printf: warning: {ignored}: character(s) following character constant have been ignored\n")
+                self.warn(line.as_view())
+            return Integer { negative: false, magnitude: word.get(1) as u64 }
+        let scan: Scan = scan_number(word)
+        let settled: Settled = settle(@scan, signed)
+        match settled.problem
+            Some(p) => self.report_number(word, p)
+            None => pass
+        settled.value
+
+    # A `*` field from the next argument: None, reported, when it is past
+    # an int.
+    fn take_field(self: @&Printer, what: StrView) -> Option<Integer>
+        let at: i64 = self.next
+        let value: Integer = self.take_integer(true)
+        if value.magnitude > MAX_FIELD
+            var line: String = string_new()
+            format_into(@&line, "printf: invalid {what}: ")
+            push_quoted(@&line, self.args[at])
+            line.push('\n')
+            self.fail(line.as_view())
+            return None
+        Some(value)
+
+    fn fatal_directive(self: @&Printer, directive: StrView, why: StrView) -> Flow
+        var line: String = string_new()
+        format_into(@&line, "printf: {directive}: {why}\n")
+        self.fail(line.as_view())
+        Flow.Fatal
+
+    # Append the escape after the backslash at `text[at - 1]`. `octal_zero`
+    # is %b's form, where `\0NNN` has up to three digits after the 0.
+    fn push_escape(self: @&Printer, text: StrView, at: i64, octal_zero: bool) -> EscapeEnd
+        let b: u8 = text.get(at)
+        if b == 'c'
+            return EscapeEnd { next: at + 1, flow: Flow.Stop }
+        if b >= '0' and b <= '7'
+            var i: i64 = at
+            if octal_zero and b == '0'
+                i += 1
+            var value: u8 = 0
+            let end: i64 = i + OCTAL_ESCAPE_DIGITS
+            while i < end and i < text.len and text.get(i) >= '0' and text.get(i) <= '7'
+                value = value *% 8 +% (text.get(i) - '0')
+                i += 1
+            self.result.out.push(value)
+            return EscapeEnd { next: i, flow: Flow.Go }
+        if b == 'x'
+            var i: i64 = at + 1
+            var value: u8 = 0
+            while i < at + 1 + HEX_ESCAPE_DIGITS and i < text.len
+                match digit_value(text.get(i))
+                    Some(d) => value = value * 16 + d as u8
+                    None => break
+                i += 1
+            if i == at + 1
+                self.fail(MISSING_HEX)
+                return EscapeEnd { next: i, flow: Flow.Fatal }
+            self.result.out.push(value)
+            return EscapeEnd { next: i, flow: Flow.Go }
+        if b == 'u' or b == 'U'
+            let count: i64 = if b == 'u' then SHORT_UNICODE_DIGITS else LONG_UNICODE_DIGITS
+            match read_hex(text, at + 1, count)
+                Some(cp) =>
+                    self.result.out.push_char(cp)
+                    return EscapeEnd { next: at + 1 + count, flow: Flow.Go }
+                None =>
+                    self.fail(MISSING_HEX)
+                    return EscapeEnd { next: text.len, flow: Flow.Fatal }
+        match letter_escape(b)
+            Some(byte) => self.result.out.push(byte)
+            None =>
+                self.result.out.push('\\')
+                self.result.out.push(b)
+        EscapeEnd { next: at + 1, flow: Flow.Go }
+
+    # Append `text` with its escapes read, %b's way.
+    fn push_escaped_argument(self: @&Printer, text: StrView) -> Flow
+        var i: i64 = 0
+        while i < text.len
+            let b: u8 = text.get(i)
+            if b != '\\' or i + 1 >= text.len
+                self.result.out.push(b)
+                i += 1
+                continue
+            let end: EscapeEnd = self.push_escape(text, i + 1, true)
+            match end.flow
+                Go => i = end.next
+                Stop => return Flow.Stop
+                Fatal => return Flow.Fatal
+        Flow.Go
+
+    # Print the conversion starting at `format[at]`, just after its `%`.
+    # Returns the index after it, and whether to go on.
+    fn convert(self: @&Printer, format: StrView, at: i64) -> EscapeEnd
+        let start: i64 = at - 1
+        if at >= format.len
+            let flow: Flow = self.fatal_directive("%", "invalid conversion specification")
+            return EscapeEnd { next: format.len, flow: flow }
+        let first: u8 = format.get(at)
+        if first == '%'
+            self.result.out.push('%')
+            return EscapeEnd { next: at + 1, flow: Flow.Go }
+        if first == 'b'
+            let text: StrView = self.take().unwrap_or("")
+            return EscapeEnd { next: at + 1, flow: self.push_escaped_argument(text) }
+        var spec: Spec = Spec { left: false, plus: false, space: false, alt: false, zero: false, width: 0, precision: None, letter: 0 }
+        var grouped: bool = false
+        var i: i64 = at
+        while i < format.len
+            match format.get(i)
+                '-' => spec.left = true
+                '+' => spec.plus = true
+                ' ' => spec.space = true
+                '#' => spec.alt = true
+                '0' => spec.zero = true
+                '\'' => grouped = true
+                _ => break
+            i += 1
+        if i < format.len and format.get(i) == '*'
+            match self.take_field("field width")
+                Some(w) =>
+                    spec.width = w.magnitude as i64
+                    if w.negative
+                        spec.left = true
+                None => return EscapeEnd { next: format.len, flow: Flow.Fatal }
+            i += 1
+        else
+            while i < format.len and format.get(i) >= '0' and format.get(i) <= '9'
+                spec.width = spec.width * 10 + (format.get(i) - '0') as i64
+                i += 1
+        if i < format.len and format.get(i) == '.'
+            i += 1
+            if i < format.len and format.get(i) == '*'
+                match self.take_field("precision")
+                    Some(p) =>
+                        if not p.negative
+                            spec.precision = Some(p.magnitude as i64)
+                    None => return EscapeEnd { next: format.len, flow: Flow.Fatal }
+                i += 1
+            else
+                var precision: i64 = 0
+                while i < format.len and format.get(i) >= '0' and format.get(i) <= '9'
+                    precision = precision * 10 + (format.get(i) - '0') as i64
+                    i += 1
+                spec.precision = Some(precision)
+        while i < format.len and is_length_modifier(format.get(i))
+            i += 1
+        if i >= format.len
+            let flow: Flow = self.fatal_directive(format.skip(start), "invalid conversion specification")
+            return EscapeEnd { next: format.len, flow: flow }
+        spec.letter = format.get(i)
+        let directive: StrView = format.slice(start, i + 1)
+        if not conversion_allows(@spec, grouped)
+            return EscapeEnd { next: i + 1, flow: self.fatal_directive(directive, "invalid conversion specification") }
+        match spec.letter
+            's' =>
+                let text: StrView = self.take().unwrap_or("")
+                let shown: StrView = match spec.precision
+                    Some(p) => text.take(p)
+                    None => text
+                push_padded(@&self.result.out, shown, @spec)
+            'c' =>
+                let text: StrView = self.take().unwrap_or("")
+                var one: [1]u8 = [0]
+                if not text.is_empty()
+                    one[0] = text.get(0)
+                let shown: StrView = StrView { ptr: @one[0], len: 1 }
+                push_padded(@&self.result.out, shown, @spec)
+            'd' =>
+                let value: Integer = self.take_integer(true)
+                push_integer(@&self.result.out, value, @spec)
+            'i' =>
+                let value: Integer = self.take_integer(true)
+                push_integer(@&self.result.out, value, @spec)
+            _ =>
+                if is_unsigned_conversion(spec.letter)
+                    let value: Integer = self.take_integer(false)
+                    push_integer(@&self.result.out, value, @spec)
+                else
+                    return EscapeEnd { next: i + 1, flow: self.fatal_directive(directive, "conversion not supported") }
+        EscapeEnd { next: i + 1, flow: Flow.Go }
+
+    # Print `format` once.
+    fn print_once(self: @&Printer, format: StrView) -> Flow
+        var i: i64 = 0
+        while i < format.len
+            let b: u8 = format.get(i)
+            var end: EscapeEnd = EscapeEnd { next: i + 1, flow: Flow.Go }
+            if b == '\\' and i + 1 < format.len
+                end = self.push_escape(format, i + 1, false)
+            else if b == '%'
+                end = self.convert(format, i + 1)
+            else
+                self.result.out.push(b)
+            match end.flow
+                Go => i = end.next
+                Stop => return Flow.Stop
+                Fatal => return Flow.Fatal
+        Flow.Go
+
+fn is_length_modifier(b: u8) -> bool
+    b == 'h' or b == 'l' or b == 'L' or b == 'j' or b == 'z' or b == 't'
+
+fn is_unsigned_conversion(letter: u8) -> bool
+    letter == 'o' or letter == 'u' or letter == 'x' or letter == 'X'
+
+fn is_float_conversion(letter: u8) -> bool
+    match letter
+        'a' => true
+        'A' => true
+        'e' => true
+        'E' => true
+        'f' => true
+        'F' => true
+        'g' => true
+        'G' => true
+        _ => false
+
+# Whether GNU accepts `spec`'s flags and precision on its letter: `#`
+# refuses c, d, i, s and u; `0` refuses c and s; `'` refuses c, o, s, x, X
+# and a, A, e, E; a precision refuses c.
+fn conversion_allows(spec: @Spec, grouped: bool) -> bool
+    let letter: u8 = spec.letter
+    let known: bool = letter == 's' or letter == 'c' or letter == 'd' or letter == 'i' or letter == 'q' or is_unsigned_conversion(letter) or is_float_conversion(letter)
+    if not known
+        return false
+    if spec.alt and (letter == 'c' or letter == 'd' or letter == 'i' or letter == 's' or letter == 'u')
+        return false
+    if spec.zero and (letter == 'c' or letter == 's')
+        return false
+    if grouped and (letter == 'c' or letter == 'o' or letter == 's' or letter == 'x' or letter == 'X' or letter == 'a' or letter == 'A' or letter == 'e' or letter == 'E')
+        return false
+    if letter == 'c' and spec.precision.is_some()
+        return false
+    true
+
+# `printf`'s output for `args` (argv, including the program name).
+pub fn printf_collect(args: Span<StrView>) -> ToolOutput
+    if wants_help(args)
+        return help_output(PRINTF_USAGE)
+    var first: i64 = 1
+    if first < args.len and args[first].eq("--")
+        first += 1
+    if first >= args.len
+        var err: String = string_new()
+        format_into(@&err, "printf: missing operand\n{TRY_HELP}")
+        return ToolOutput.new(EXIT_FAIL, string_new(), err)
+    let format: StrView = args[first]
+    let rest: Span<StrView> = args.from(first + 1)
+    var p: Printer = Printer { args: rest, next: 0, result: ToolOutput.empty() }
+    loop
+        let before: i64 = p.next
+        match p.print_once(format)
+            Go => pass
+            Stop => break
+            Fatal => break
+        if p.next == before or p.next >= p.args.len
+            if p.next == before and p.next < p.args.len
+                var line: String = string_from("printf: warning: ignoring excess arguments, starting with ")
+                push_quoted(@&line, p.args[p.next])
+                line.push('\n')
+                p.warn(line.as_view())
+            break
+    p.result

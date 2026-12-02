@@ -1,0 +1,175 @@
+# truncate: absolute and relative sizes, suffixes, -c, -r, and GNU's output
+# and resulting sizes for the same tree.
+
+import ritzlib.fs { file_size, mkdir, path_join, remove_dir_all, write_file }
+import ritzlib.span { span_empty }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import coreutils.truncate { SizeChange, parse_size_change, truncate_collect }
+import coreutils.tool { EXIT_FAIL, EXIT_OK, ToolOutput }
+import test.support.fs_state { changes_as_gnu, rebuild }
+
+const DIR_MODE: i32 = 493
+
+# f holds "hello world" (11 bytes), r holds "abc" and d is a directory.
+fn truncate_tree(dir: StrView)
+    let f: String = path_join(dir, "f")
+    write_file(f.as_view(), "hello world")
+    let r: String = path_join(dir, "r")
+    write_file(r.as_view(), "abc")
+    let d: String = path_join(dir, "d")
+    mkdir(d.as_view(), DIR_MODE)
+
+# The new size `text` gives a file of `old` bytes.
+[[test_helper]]
+fn resized(text: StrView, old: i64) -> i64
+    match parse_size_change(text)
+        Ok(change) =>
+            match change.apply(old)
+                Some(n) => n
+                None =>
+                    assert false, "the change applies"
+                    -1
+        Err(_) =>
+            assert false, "the size parses"
+            -1
+
+[[test]]
+fn test_truncate_sizes_take_gnu_suffixes() -> i32
+    assert resized("5", 11) == 5, "absolute"
+    assert resized("010", 0) == 10, "decimal, not octal"
+    assert resized(" 7", 0) == 7, "leading blanks"
+    assert resized("1K", 0) == 1024, "K"
+    assert resized("2k", 0) == 2048, "k"
+    assert resized("1KB", 0) == 1000, "KB"
+    assert resized("1KiB", 0) == 1024, "KiB"
+    assert resized("1M", 0) == 1048576, "M"
+    assert resized("1G", 0) == 1073741824, "G"
+    0
+
+[[test]]
+fn test_truncate_relative_sizes() -> i32
+    assert resized("+3", 5) == 8, "extend"
+    assert resized("-2", 8) == 6, "shrink"
+    assert resized("-99", 8) == 0, "shrinking stops at zero"
+    assert resized(">10", 6) == 10, "at least"
+    assert resized(">10", 12) == 12, "at least, already more"
+    assert resized("<4", 10) == 4, "at most"
+    assert resized("<4", 2) == 2, "at most, already less"
+    assert resized("/3", 7) == 6, "round down"
+    assert resized("%4", 6) == 8, "round up"
+    assert resized("%4", 8) == 8, "already a multiple"
+    0
+
+[[test]]
+fn test_truncate_refuses_bad_sizes() -> i32
+    assert parse_size_change("x").is_err(), "not a number"
+    assert parse_size_change("").is_err(), "empty"
+    assert parse_size_change("2b").is_err(), "no b suffix"
+    assert parse_size_change("1Ki").is_err(), "Ki without B"
+    assert parse_size_change("0x10").is_err(), "no hex"
+    assert parse_size_change("+-3").is_err(), "one sign"
+    assert parse_size_change("8E").is_err(), "past i64"
+    assert parse_size_change("1Q").is_err(), "past i64, by suffix"
+    match parse_size_change("/0")
+        Ok(_) =>
+            assert false, "/0 is refused"
+        Err(e) =>
+            assert e.describe().as_view().eq("truncate: division by zero\n"), "division by zero"
+    0
+
+[[test]]
+fn test_truncate_sets_the_size_and_creates() -> i32
+    let dir: String = sandbox_path("truncate", "unit")
+    rebuild(dir.as_view(), truncate_tree)
+    let f: String = path_join(dir.as_view(), "f")
+    let fresh: String = path_join(dir.as_view(), "fresh")
+    let argv: [4]StrView = ["truncate", "-s5", f.as_view(), fresh.as_view()]
+    let got: ToolOutput = truncate_collect(@argv)
+    let f_size = file_size(f.as_view())
+    let fresh_size = file_size(fresh.as_view())
+    remove_dir_all(dir.as_view())
+    assert got.status == EXIT_OK, "status"
+    match f_size
+        Ok(n) =>
+            assert n == 5, "shrunk"
+        Err(_) =>
+            assert false, "f is there"
+    match fresh_size
+        Ok(n) =>
+            assert n == 5, "made at the size"
+        Err(_) =>
+            assert false, "fresh is made"
+    0
+
+[[test]]
+fn test_truncate_needs_a_size_and_a_file() -> i32
+    let no_size: [2]StrView = ["truncate", "f"]
+    let a: ToolOutput = truncate_collect(@no_size)
+    assert a.status == EXIT_FAIL, "no size"
+    assert a.err.as_view().eq("truncate: you must specify either '--size' or '--reference'\nTry 'truncate --help' for more information.\n"), "no size"
+    let no_file: [3]StrView = ["truncate", "-s", "1"]
+    let b: ToolOutput = truncate_collect(@no_file)
+    assert b.err.as_view().eq("truncate: missing file operand\nTry 'truncate --help' for more information.\n"), "no file"
+    let bad: [4]StrView = ["truncate", "-s", "x", "f"]
+    let c: ToolOutput = truncate_collect(@bad)
+    assert c.status == EXIT_FAIL, "bad size"
+    assert c.err.as_view().eq("truncate: Invalid number: 'x'\n"), "bad size"
+    0
+
+[[test]]
+fn test_truncate_matches_gnu() -> i32
+    let dir: String = sandbox_path("truncate", "gnu")
+    let f: String = path_join(dir.as_view(), "f")
+    let r: String = path_join(dir.as_view(), "r")
+    let g: String = path_join(dir.as_view(), "g")
+    let d: String = path_join(dir.as_view(), "d")
+    let deep: String = path_join(dir.as_view(), "nope/x")
+    let nope: String = path_join(dir.as_view(), "nope")
+    let absolute: [3]StrView = ["-s", "5", f.as_view()]
+    changes_as_gnu("truncate", dir.as_view(), truncate_tree, @absolute)
+    let grow: [3]StrView = ["--size=+3", f.as_view(), g.as_view()]
+    changes_as_gnu("truncate", dir.as_view(), truncate_tree, @grow)
+    let shrink: [3]StrView = ["--size", "-99", f.as_view()]
+    changes_as_gnu("truncate", dir.as_view(), truncate_tree, @shrink)
+    let round_up: [2]StrView = ["-s%4", f.as_view()]
+    changes_as_gnu("truncate", dir.as_view(), truncate_tree, @round_up)
+    let round_down: [3]StrView = ["-s", "/3", f.as_view()]
+    changes_as_gnu("truncate", dir.as_view(), truncate_tree, @round_down)
+    let at_least: [3]StrView = ["-s", ">20", f.as_view()]
+    changes_as_gnu("truncate", dir.as_view(), truncate_tree, @at_least)
+    let at_most: [3]StrView = ["-s", "<4", f.as_view()]
+    changes_as_gnu("truncate", dir.as_view(), truncate_tree, @at_most)
+    let suffix: [3]StrView = ["-s", "1KB", g.as_view()]
+    changes_as_gnu("truncate", dir.as_view(), truncate_tree, @suffix)
+    let no_create: [3]StrView = ["-cs", "9", nope.as_view()]
+    changes_as_gnu("truncate", dir.as_view(), truncate_tree, @no_create)
+    let reference: [3]StrView = ["-r", r.as_view(), g.as_view()]
+    changes_as_gnu("truncate", dir.as_view(), truncate_tree, @reference)
+    let relative_ref: [5]StrView = ["-r", r.as_view(), "-s", "+2", g.as_view()]
+    changes_as_gnu("truncate", dir.as_view(), truncate_tree, @relative_ref)
+    let absolute_ref: [5]StrView = ["-r", r.as_view(), "-s", "2", g.as_view()]
+    changes_as_gnu("truncate", dir.as_view(), truncate_tree, @absolute_ref)
+    let missing_ref: [3]StrView = ["--reference", nope.as_view(), g.as_view()]
+    changes_as_gnu("truncate", dir.as_view(), truncate_tree, @missing_ref)
+    let failures: [5]StrView = ["-s", "2", deep.as_view(), d.as_view(), f.as_view()]
+    changes_as_gnu("truncate", dir.as_view(), truncate_tree, @failures)
+    let bad_size: [3]StrView = ["-s", "x", f.as_view()]
+    changes_as_gnu("truncate", dir.as_view(), truncate_tree, @bad_size)
+    let too_large: [3]StrView = ["-s", "1Q", f.as_view()]
+    changes_as_gnu("truncate", dir.as_view(), truncate_tree, @too_large)
+    let by_zero: [3]StrView = ["-s", "/0", f.as_view()]
+    changes_as_gnu("truncate", dir.as_view(), truncate_tree, @by_zero)
+    let no_size: [1]StrView = [f.as_view()]
+    changes_as_gnu("truncate", dir.as_view(), truncate_tree, @no_size)
+    let no_file: [2]StrView = ["-s", "1"]
+    changes_as_gnu("truncate", dir.as_view(), truncate_tree, @no_file)
+    let no_value: [1]StrView = ["-s"]
+    changes_as_gnu("truncate", dir.as_view(), truncate_tree, @no_value)
+    let no_long_value: [1]StrView = ["--size"]
+    changes_as_gnu("truncate", dir.as_view(), truncate_tree, @no_long_value)
+    let bad_flag: [3]StrView = ["-z", "-s1", f.as_view()]
+    changes_as_gnu("truncate", dir.as_view(), truncate_tree, @bad_flag)
+    changes_as_gnu("truncate", dir.as_view(), truncate_tree, span_empty<StrView>())
+    0

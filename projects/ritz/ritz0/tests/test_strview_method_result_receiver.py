@@ -56,6 +56,16 @@ ROWS = {
         "    v.push(string_from(\"a\"))\n    v\n"
         "pub fn main() -> i32\n    let v: Vec<String> = names()\n"
         "    (HEX.get(1) as i32) + (v.len() as i32)\n"),
+    # An element of a `Span<StrView>` parameter is a StrView: `args[at].get(0)`
+    # is StrView's get, not `Vec<String>.get` (coreutils' sleep, with
+    # list_dir in reach).
+    "span_element_receiver": (
+        "import ritzlib.gvec\nimport ritzlib.span\nimport ritzlib.string\nimport ritzlib.strview\n"
+        "fn names() -> Vec<String>\n    var v: Vec<String> = vec_new<String>()\n"
+        "    v.push(string_from(\"a\"))\n    v\n"
+        "fn first_byte(args: Span<StrView>, at: i64) -> u8\n    args[at].get(0)\n"
+        "pub fn main(args: Span<StrView>) -> i32\n    let v: Vec<String> = names()\n"
+        "    (first_byte(args, 0) as i32) + (v.len() as i32)\n"),
     "const_receiver_bool": (
         "import ritzlib.strview\nconst HEX: StrView = \"0123\"\n"
         "pub fn main() -> i32\n    if HEX.eq(\"0123\") and not HEX.eq(\"x\")\n"

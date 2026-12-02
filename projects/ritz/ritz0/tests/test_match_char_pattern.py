@@ -23,6 +23,9 @@ from test_match_exhaustive import (
 
 _CHAR_NEEDS_U8 = "a character pattern needs a u8 scrutinee"
 _C = "enum C\n    R\n    G\n"
+_B = ("struct B\n    c: u8\n"
+      "impl B\n    fn at(self: @B) -> u8\n        self.c\n"
+      "    fn wide(self: @B) -> i64\n        self.c as i64\n")
 
 
 def _u8_fn(body):
@@ -72,6 +75,26 @@ RUNS = {
                         "fn main() -> i32\n    let a = T { c: 40 }\n"
                         "    let b = T { c: 41 }\n"
                         "    g(a) * 10 + g(b) - 10\n", 0),
+    # A method call that returns a u8, as coreutils' `match text.get(i)` reads
+    # a byte: the scrutinee's type is the method's return type, in a value
+    # match and in a statement match alike.
+    "method_scrutinee": (_B + "fn g(b: @B) -> i64\n    match b.at()\n"
+                         "        'K' => 1\n        _ => 2\n"
+                         "fn main() -> i32\n    let k = B { c: 75 }\n"
+                         "    let x = B { c: 76 }\n"
+                         "    (g(@k) * 10 + g(@x) - 12) as i32\n", 0),
+    # A loop's element binds a u8 for the body, as StrView's bytes do in
+    # coreutils' `for b in word`.
+    "loop_element_scrutinee": ("fn main() -> i32\n    let a: [3]u8 = [110, 110, 120]\n"
+                               "    var n: i32 = 0\n    for b in a\n        match b\n"
+                               "            'n' =>\n                n += 1\n            _ => pass\n"
+                               "    n - 2\n", 0),
+    "method_scrutinee_statement": (_B + "fn g(b: @B) -> i64\n    var r: i64 = 2\n"
+                                   "    match b.at()\n        'K' => r = 1\n        _ => pass\n"
+                                   "    r\n"
+                                   "fn main() -> i32\n    let k = B { c: 75 }\n"
+                                   "    let x = B { c: 76 }\n"
+                                   "    (g(@k) * 10 + g(@x) - 12) as i32\n", 0),
 }
 
 # name -> (source, line, col, message)
@@ -92,6 +115,9 @@ REFUSED = {
                           "        _ => 2\n" + _MAIN, 3, 9, _CHAR_NEEDS_U8),
     "char_on_a_cstr": ("fn f(p: *u8) -> i64\n    match p\n        '(' => 1\n"
                        "        _ => 2\n" + _MAIN, 3, 9, _CHAR_NEEDS_U8),
+    # A method's return type decides: one returning an i64 is no u8.
+    "char_on_a_method_returning_i64": (_B + "fn f(b: @B) -> i64\n    match b.wide()\n"
+                                       "        '(' => 1\n        _ => 2\n" + _MAIN, 10, 9, _CHAR_NEEDS_U8),
     "char_on_an_enum": (_C + "fn f(c: C) -> i64\n    match c\n        '(' => 1\n"
                         "        _ => 2\n" + _MAIN, 6, 9, _CHAR_NEEDS_U8),
     # A char pattern is an integer literal pattern: a repeat is unreachable.

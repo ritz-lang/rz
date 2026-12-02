@@ -1,0 +1,173 @@
+# chmod: octal and symbolic modes, the umask for a mode without a "who",
+# -R, -v and -c, and GNU's output and resulting modes for the same command.
+
+import ritzlib.fs { chmod, mkdir, path_join, remove_dir_all, symlink, write_file }
+import ritzlib.span { span_empty }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import coreutils.chmod { chmod_collect, parse_mode, permission_text }
+import coreutils.tool { EXIT_FAIL, EXIT_OK, ToolOutput }
+import test.support.fs_state { changes_as_gnu, rebuild }
+
+const DIR_MODE: i32 = 493
+const NO_MASK: i32 = 0
+const MASK_022: i32 = 18
+const WORLD_WRITABLE: i32 = 438
+
+# The mode `text` gives a file of mode `old`, under `mask`.
+[[test_helper]]
+fn applied(text: StrView, old: i32, is_dir: bool, mask: i32) -> i32
+    match parse_mode(text)
+        Some(spec) => spec.apply(old, is_dir, mask)
+        None =>
+            assert false, "the mode parses"
+            -1
+
+[[test]]
+fn test_chmod_octal_modes() -> i32
+    assert applied("755", 0, false, NO_MASK) == 493, "755"
+    assert applied("0", 4095, false, NO_MASK) == 0, "0 clears everything"
+    assert applied("7777", 0, false, NO_MASK) == 4095, "every bit"
+    assert applied("755", 1517, true, NO_MASK) == 1517, "a directory keeps setgid"
+    assert applied("00755", 1517, true, NO_MASK) == 493, "five digits clear it"
+    assert parse_mode("77777").is_none(), "past 07777"
+    assert parse_mode("9").is_none(), "not octal"
+    assert parse_mode("78").is_none(), "an 8"
+    0
+
+[[test]]
+fn test_chmod_symbolic_modes() -> i32
+    assert applied("u+x,g=r,o-rwx", 384, false, NO_MASK) == 480, "u+x,g=r,o-rwx on 600 is 740"
+    assert applied("a=rwx", 0, false, NO_MASK) == 511, "a=rwx"
+    assert applied("go-w", 511, false, NO_MASK) == 493, "go-w"
+    assert applied("g=u", 448, false, NO_MASK) == 504, "g=u copies the owner's bits"
+    assert applied("o=u", 3529, false, NO_MASK) == 3535, "o=u keeps the set-id bits"
+    assert applied("a+rw,u+x-w", 448, false, NO_MASK) == 374, "two ops in one clause"
+    assert applied("u+s,g+s,+t", 384, false, NO_MASK) == 3968, "s and t"
+    assert applied("u=", 4095, false, NO_MASK) == 1599, "u= clears the owner and setuid"
+    0
+
+[[test]]
+fn test_chmod_x_and_the_umask() -> i32
+    assert applied("+X", 420, false, NO_MASK) == 420, "X on a file with no x"
+    assert applied("+X", 452, false, NO_MASK) == 461, "X when anyone has x"
+    assert applied("a+X", 420, true, NO_MASK) == 493, "X on a directory"
+    assert applied("+w", 292, false, MASK_022) == 420, "no who: the umask holds w back"
+    assert applied("a+w", 292, false, MASK_022) == 438, "a: the umask does not apply"
+    assert applied("=r", 511, false, MASK_022) == 292, "= clears all, then sets r"
+    0
+
+[[test]]
+fn test_chmod_refuses_bad_modes() -> i32
+    assert parse_mode("zz").is_none(), "zz"
+    assert parse_mode(",u+r").is_none(), "an empty clause first"
+    assert parse_mode("u+r,").is_none(), "an empty clause last"
+    assert parse_mode("u").is_none(), "no op"
+    assert parse_mode("").is_none(), "empty"
+    assert parse_mode("u+q").is_none(), "q"
+    0
+
+[[test]]
+fn test_chmod_permission_text() -> i32
+    assert permission_text(493).as_view().eq("rwxr-xr-x"), "755"
+    assert permission_text(4077).as_view().eq("rwsr-sr-t"), "set-id and sticky with x"
+    assert permission_text(3072).as_view().eq("--S--S---"), "set-id without x"
+    assert permission_text(512).as_view().eq("--------T"), "sticky without x"
+    0
+
+[[test]]
+fn test_chmod_needs_a_mode_and_a_file() -> i32
+    let none: [1]StrView = ["chmod"]
+    let a: ToolOutput = chmod_collect(@none)
+    assert a.status == EXIT_FAIL, "no mode"
+    assert a.err.as_view().eq("chmod: missing operand\nTry 'chmod --help' for more information.\n"), "no mode"
+    let mode_only: [2]StrView = ["chmod", "755"]
+    let b: ToolOutput = chmod_collect(@mode_only)
+    assert b.err.as_view().eq("chmod: missing operand after '755'\nTry 'chmod --help' for more information.\n"), "no file"
+    let bad: [3]StrView = ["chmod", "zz", "f"]
+    let c: ToolOutput = chmod_collect(@bad)
+    assert c.err.as_view().eq("chmod: invalid mode: 'zz'\nTry 'chmod --help' for more information.\n"), "bad mode"
+    0
+
+# a (mode 644), b (600), d/ with d/x and d/sub/y, l, a link to a, and w
+# (666), whose bits a umask partly protects.
+fn chmod_tree(dir: StrView)
+    let a: String = path_join(dir, "a")
+    write_file(a.as_view(), "a")
+    let b: String = path_join(dir, "b")
+    write_file(b.as_view(), "b")
+    let d: String = path_join(dir, "d")
+    mkdir(d.as_view(), DIR_MODE)
+    let sub: String = path_join(dir, "d/sub")
+    mkdir(sub.as_view(), DIR_MODE)
+    let x: String = path_join(dir, "d/x")
+    write_file(x.as_view(), "x")
+    let y: String = path_join(dir, "d/sub/y")
+    write_file(y.as_view(), "y")
+    let l: String = path_join(dir, "l")
+    symlink(a.as_view(), l.as_view())
+    let w: String = path_join(dir, "w")
+    write_file(w.as_view(), "w")
+    chmod(w.as_view(), WORLD_WRITABLE)
+    chmod(a.as_view(), 420)
+    chmod(b.as_view(), 384)
+    chmod(x.as_view(), 420)
+    chmod(y.as_view(), 420)
+    chmod(d.as_view(), DIR_MODE)
+
+[[test]]
+fn test_chmod_matches_gnu() -> i32
+    let dir: String = sandbox_path("chmod", "gnu")
+    let a: String = path_join(dir.as_view(), "a")
+    let b: String = path_join(dir.as_view(), "b")
+    let d: String = path_join(dir.as_view(), "d")
+    let l: String = path_join(dir.as_view(), "l")
+    let nope: String = path_join(dir.as_view(), "nope")
+    let octal: [3]StrView = ["-v", "640", a.as_view()]
+    changes_as_gnu("chmod", dir.as_view(), chmod_tree, @octal)
+    let retained: [3]StrView = ["--verbose", "644", a.as_view()]
+    changes_as_gnu("chmod", dir.as_view(), chmod_tree, @retained)
+    let changes: [4]StrView = ["-c", "600", a.as_view(), b.as_view()]
+    changes_as_gnu("chmod", dir.as_view(), chmod_tree, @changes)
+    let symbolic: [3]StrView = ["u+x,g=r,o-rwx", a.as_view(), b.as_view()]
+    changes_as_gnu("chmod", dir.as_view(), chmod_tree, @symbolic)
+    let copy: [3]StrView = ["-v", "g=u", a.as_view()]
+    changes_as_gnu("chmod", dir.as_view(), chmod_tree, @copy)
+    let umasked: [2]StrView = ["+w", a.as_view()]
+    changes_as_gnu("chmod", dir.as_view(), chmod_tree, @umasked)
+    let special: [2]StrView = ["u+s,g+s,+t", a.as_view()]
+    changes_as_gnu("chmod", dir.as_view(), chmod_tree, @special)
+    let big_x: [3]StrView = ["a+X", a.as_view(), d.as_view()]
+    changes_as_gnu("chmod", dir.as_view(), chmod_tree, @big_x)
+    let through_link: [3]StrView = ["-v", "700", l.as_view()]
+    changes_as_gnu("chmod", dir.as_view(), chmod_tree, @through_link)
+    let recursive: [3]StrView = ["-R", "go-r", d.as_view()]
+    changes_as_gnu("chmod", dir.as_view(), chmod_tree, @recursive)
+    let recursive_v: [3]StrView = ["-Rv", "u=rwx,go=", d.as_view()]
+    changes_as_gnu("chmod", dir.as_view(), chmod_tree, @recursive_v)
+    let as_flag: [2]StrView = ["-w", a.as_view()]
+    changes_as_gnu("chmod", dir.as_view(), chmod_tree, @as_flag)
+    let w: String = path_join(dir.as_view(), "w")
+    let surprise: [2]StrView = ["-w", w.as_view()]
+    changes_as_gnu("chmod", dir.as_view(), chmod_tree, @surprise)
+    let missing: [3]StrView = ["755", nope.as_view(), a.as_view()]
+    changes_as_gnu("chmod", dir.as_view(), chmod_tree, @missing)
+    let quiet: [3]StrView = ["-f", "755", nope.as_view()]
+    changes_as_gnu("chmod", dir.as_view(), chmod_tree, @quiet)
+    let quiet_v: [3]StrView = ["-vf", "755", nope.as_view()]
+    changes_as_gnu("chmod", dir.as_view(), chmod_tree, @quiet_v)
+    let between: [5]StrView = ["-v", "644", a.as_view(), nope.as_view(), b.as_view()]
+    changes_as_gnu("chmod", dir.as_view(), chmod_tree, @between)
+    let bad_mode: [2]StrView = ["zz", a.as_view()]
+    changes_as_gnu("chmod", dir.as_view(), chmod_tree, @bad_mode)
+    let too_big: [2]StrView = ["77777", a.as_view()]
+    changes_as_gnu("chmod", dir.as_view(), chmod_tree, @too_big)
+    let empty_clause: [2]StrView = ["u+r,", a.as_view()]
+    changes_as_gnu("chmod", dir.as_view(), chmod_tree, @empty_clause)
+    let mode_only: [1]StrView = ["755"]
+    changes_as_gnu("chmod", dir.as_view(), chmod_tree, @mode_only)
+    let bad_flag: [3]StrView = ["-z", "755", a.as_view()]
+    changes_as_gnu("chmod", dir.as_view(), chmod_tree, @bad_flag)
+    changes_as_gnu("chmod", dir.as_view(), chmod_tree, span_empty<StrView>())
+    0

@@ -1,0 +1,105 @@
+# rmdir: remove empty directories.
+#
+# `-p` removes each operand and then its parents, last component first,
+# stopping at the first that fails. `--ignore-fail-on-non-empty` lets a
+# directory that still holds something stay without an error, and `-v`
+# names each directory as it goes. Messages are GNU's.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { path_dirname, rmdir }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import coreutils.gnu_args { CommandLine, FlagDef, gnu_usage_error, read_flags }
+import coreutils.tool { EXIT_FAIL, ToolOutput, help_output, wants_help }
+
+const RMDIR_USAGE: StrView = "rmdir: remove empty directories\nusage: rmdir [-p] [-v] [--ignore-fail-on-non-empty] DIRECTORY...\n"
+
+const FLAG_PARENTS: i64 = 0
+const FLAG_VERBOSE: i64 = 1
+const FLAG_IGNORE_NON_EMPTY: i64 = 2
+
+# Indexed by the FLAG_ constants.
+const RMDIR_FLAGS: [3]FlagDef = [
+    FlagDef { short: 'p', long: "parents", takes_value: false },
+    FlagDef { short: 'v', long: "verbose", takes_value: false },
+    FlagDef { short: 0, long: "ignore-fail-on-non-empty", takes_value: false }
+]
+
+struct RmdirFlags
+    parents: bool
+    verbose: bool
+    ignore_non_empty: bool
+
+# `path` without its trailing slashes; "/" stays "/".
+fn without_trailing_slashes(path: StrView) -> StrView
+    var end: i64 = path.len
+    while end > 1 and path.get(end - 1) == '/'
+        end -= 1
+    path.take(end)
+
+fn is_non_empty(e: Errno) -> bool
+    e.code() == Errno.NotEmpty.code() or e.code() == Errno.Exist.code()
+
+# Remove `path`, saying so under -v. `parent` picks GNU's wording for a
+# directory -p reached by climbing. Ok(false) when a non-empty directory is
+# let stay under --ignore-fail-on-non-empty.
+fn remove_one(path: StrView, parent: bool, flags: @RmdirFlags, result: @&ToolOutput) -> Result<bool, Errno>
+    if flags.verbose
+        format_into(@&result.out, "rmdir: removing directory, '{path}'\n")
+    match rmdir(path)
+        Ok(_) => Ok(true)
+        Err(e) =>
+            if flags.ignore_non_empty and is_non_empty(e)
+                return Ok(false)
+            let why: StrView = e.message()
+            if parent
+                var message: String = string_new()
+                format_into(@&message, "rmdir: failed to remove directory '{path}': {why}\n")
+                result.error(message.as_view())
+            else
+                var message: String = string_new()
+                format_into(@&message, "rmdir: failed to remove '{path}': {why}\n")
+                result.error(message.as_view())
+            Err(e)
+
+# Remove `operand` and, under -p, each parent in turn. False on a failure.
+fn remove_operand(operand: StrView, flags: @RmdirFlags, result: @&ToolOutput) -> bool
+    match remove_one(operand, false, flags, result)
+        Ok(removed) =>
+            if not removed
+                return true
+        Err(_) => return false
+    if not flags.parents
+        return true
+    var path: StrView = without_trailing_slashes(operand)
+    loop
+        let parent: StrView = path_dirname(path)
+        if parent.len >= path.len or parent.eq(".") or parent.eq("/") or parent.is_empty()
+            return true
+        path = parent
+        match remove_one(path, true, flags, result)
+            Ok(removed) =>
+                if not removed
+                    return true
+            Err(_) => return false
+
+# `rmdir`'s output for `args` (argv, including the program name).
+pub fn rmdir_collect(args: Span<StrView>) -> ToolOutput
+    if wants_help(args)
+        return help_output(RMDIR_USAGE)
+    let line: CommandLine = match read_flags(args.from(1), @RMDIR_FLAGS)
+        Ok(l) => l
+        Err(e) => return ToolOutput.new(EXIT_FAIL, string_new(), e.describe("rmdir"))
+    if line.operands.is_empty()
+        return ToolOutput.new(EXIT_FAIL, string_new(), gnu_usage_error("rmdir", "missing operand"))
+    let flags: RmdirFlags = RmdirFlags {
+        parents: line.has(FLAG_PARENTS),
+        verbose: line.has(FLAG_VERBOSE),
+        ignore_non_empty: line.has(FLAG_IGNORE_NON_EMPTY)
+    }
+    var result: ToolOutput = ToolOutput.empty()
+    for i in 0..line.operands.len()
+        if not remove_operand(line.operands.get(i), @flags, @&result)
+            result.status = EXIT_FAIL
+    result

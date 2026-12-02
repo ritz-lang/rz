@@ -1,0 +1,175 @@
+# touch: create files, set their times from -d, -t or -r, -a and -m, and
+# GNU's output, tree and resulting times for the same command.
+
+import ritzlib.fs { FileTime, mkdir, path_exists, path_join, remove_dir_all, set_times, stat, write_file }
+import ritzlib.span { Span, span_empty }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import coreutils.touch { parse_date, parse_stamp, touch_collect }
+import coreutils.tool { EXIT_FAIL, EXIT_OK, ToolOutput }
+import test.support.fs_state { changes_as_gnu, rebuild }
+import test.support.gnu { Run, run_gnu, run_ours, same_run }
+
+const DIR_MODE: i32 = 493
+const NS_PER_SEC: i64 = 1000000000
+const A_ATIME: i64 = 100
+const A_MTIME: i64 = 200
+const R_ATIME: i64 = 300
+const R_MTIME: i64 = 400
+
+# a: a file with atime 100 and mtime 200; r: one with 300 and 400; d: a
+# directory.
+fn touch_tree(dir: StrView)
+    let a: String = path_join(dir, "a")
+    write_file(a.as_view(), "a")
+    set_times(a.as_view(), FileTime.At(A_ATIME * NS_PER_SEC), FileTime.At(A_MTIME * NS_PER_SEC))
+    let r: String = path_join(dir, "r")
+    write_file(r.as_view(), "r")
+    set_times(r.as_view(), FileTime.At(R_ATIME * NS_PER_SEC), FileTime.At(R_MTIME * NS_PER_SEC))
+    let d: String = path_join(dir, "d")
+    mkdir(d.as_view(), DIR_MODE)
+
+# "atime.ns mtime.ns" of `path`, or "missing".
+fn times_of(path: StrView) -> String
+    var out: String = String.new()
+    match stat(path)
+        Ok(st) => format_into(@&out, "{st.st_atime}.{st.st_atime_ns} {st.st_mtime}.{st.st_mtime_ns}")
+        Err(_) => format_into(@&out, "missing")
+    out
+
+# `args` leaves `path` with the times GNU's touch leaves it, and prints and
+# exits as GNU's does.
+[[test_helper]]
+fn times_as_gnu(dir: StrView, args: Span<StrView>, path: StrView)
+    rebuild(dir, touch_tree)
+    let ours: Run = run_ours("touch", args, "")
+    let ours_times: String = times_of(path)
+    rebuild(dir, touch_tree)
+    let gnu: Run = run_gnu("touch", args, "")
+    let gnu_times: String = times_of(path)
+    remove_dir_all(dir)
+    same_run(@ours, @gnu)
+    assert ours_times.as_view().eq(gnu_times.as_view()), "the times match GNU's"
+
+# The nanoseconds `text` gives as a -d date.
+[[test_helper]]
+fn date_ns(text: StrView) -> i64
+    match parse_date(text)
+        Some(ns) => ns
+        None =>
+            assert false, "the date parses"
+            0
+
+# The nanoseconds `text` gives as a -t stamp, in `year`.
+[[test_helper]]
+fn stamp_ns(text: StrView, year: i64) -> i64
+    match parse_stamp(text, year)
+        Some(ns) => ns
+        None =>
+            assert false, "the stamp parses"
+            0
+
+[[test]]
+fn test_touch_reads_dates() -> i32
+    assert date_ns("@5") == 5 * NS_PER_SEC, "epoch seconds"
+    assert date_ns("@-5") == -5 * NS_PER_SEC, "before the epoch"
+    assert date_ns("@1.5") == NS_PER_SEC + NS_PER_SEC / 2, "a fraction"
+    assert date_ns("2001-02-03") == 981158400 * NS_PER_SEC, "a day"
+    assert date_ns("2001-02-03 04:05") == 981173100 * NS_PER_SEC, "hours and minutes"
+    assert date_ns("2001-02-03T04:05:06") == 981173106 * NS_PER_SEC, "seconds"
+    assert parse_date("junk").is_none(), "junk"
+    assert parse_date("@x").is_none(), "not a number"
+    assert parse_date("2001-02-30").is_none(), "no such day"
+    0
+
+[[test]]
+fn test_touch_reads_stamps() -> i32
+    assert stamp_ns("200102030405.06", 0) == 981173106 * NS_PER_SEC, "CCYYMMDDhhmm.ss"
+    assert stamp_ns("0102030405", 0) == 981173100 * NS_PER_SEC, "YY 01 is 2001"
+    assert stamp_ns("6902030405", 0) == -28670100 * NS_PER_SEC, "YY 69 is 1969"
+    assert stamp_ns("02030405", 2001) == 981173100 * NS_PER_SEC, "MMDDhhmm is this year"
+    assert parse_stamp("2001023004", 0).is_none(), "hour 30"
+    assert parse_stamp("0102030405.6", 0).is_none(), "one seconds digit"
+    assert parse_stamp("0102030405.66", 0).is_none(), "second 66"
+    assert parse_stamp("bad", 0).is_none(), "not digits"
+    0
+
+[[test]]
+fn test_touch_creates_unless_c() -> i32
+    let dir: String = sandbox_path("touch", "unit")
+    rebuild(dir.as_view(), touch_tree)
+    let fresh: String = path_join(dir.as_view(), "fresh")
+    let kept_out: String = path_join(dir.as_view(), "kept_out")
+    let make: [2]StrView = ["touch", fresh.as_view()]
+    let made: ToolOutput = touch_collect(@make)
+    let skip: [3]StrView = ["touch", "-c", kept_out.as_view()]
+    let skipped: ToolOutput = touch_collect(@skip)
+    let fresh_there: bool = path_exists(fresh.as_view())
+    let kept_out_there: bool = path_exists(kept_out.as_view())
+    remove_dir_all(dir.as_view())
+    assert made.status == EXIT_OK, "made"
+    assert fresh_there, "the file is made"
+    assert skipped.status == EXIT_OK, "-c is not an error"
+    assert not kept_out_there, "-c makes nothing"
+    0
+
+[[test]]
+fn test_touch_refuses_bad_lines() -> i32
+    let none: [1]StrView = ["touch"]
+    let a: ToolOutput = touch_collect(@none)
+    assert a.status == EXIT_FAIL, "no file"
+    assert a.err.as_view().eq("touch: missing file operand\nTry 'touch --help' for more information.\n"), "no file"
+    let junk: [4]StrView = ["touch", "-d", "junk", "f"]
+    let b: ToolOutput = touch_collect(@junk)
+    assert b.status == EXIT_FAIL, "bad date"
+    assert b.err.as_view().eq("touch: invalid date format 'junk'\n"), "bad date"
+    0
+
+[[test]]
+fn test_touch_matches_gnu() -> i32
+    let dir: String = sandbox_path("touch", "gnu")
+    let a: String = path_join(dir.as_view(), "a")
+    let r: String = path_join(dir.as_view(), "r")
+    let d: String = path_join(dir.as_view(), "d")
+    let fresh: String = path_join(dir.as_view(), "fresh")
+    let deep: String = path_join(dir.as_view(), "nope/x")
+    let nope: String = path_join(dir.as_view(), "nope")
+    let create: [2]StrView = [fresh.as_view(), deep.as_view()]
+    changes_as_gnu("touch", dir.as_view(), touch_tree, @create)
+    let no_create: [3]StrView = ["-c", fresh.as_view(), "--no-create"]
+    changes_as_gnu("touch", dir.as_view(), touch_tree, @no_create)
+    let on_dir: [1]StrView = [d.as_view()]
+    changes_as_gnu("touch", dir.as_view(), touch_tree, @on_dir)
+    let epoch: [3]StrView = ["-d", "@1000000000", a.as_view()]
+    times_as_gnu(dir.as_view(), @epoch, a.as_view())
+    let fraction: [2]StrView = ["--date=@1.5", a.as_view()]
+    times_as_gnu(dir.as_view(), @fraction, a.as_view())
+    let access_only: [4]StrView = ["-a", "-d", "@5", a.as_view()]
+    times_as_gnu(dir.as_view(), @access_only, a.as_view())
+    let modify_only: [3]StrView = ["-md", "@7", a.as_view()]
+    times_as_gnu(dir.as_view(), @modify_only, a.as_view())
+    let both: [5]StrView = ["-a", "-m", "-d", "@9", a.as_view()]
+    times_as_gnu(dir.as_view(), @both, a.as_view())
+    let day: [3]StrView = ["-d", "2001-02-03 04:05:06", fresh.as_view()]
+    times_as_gnu(dir.as_view(), @day, fresh.as_view())
+    let stamp: [3]StrView = ["-t", "200102030405.06", a.as_view()]
+    times_as_gnu(dir.as_view(), @stamp, a.as_view())
+    let short_stamp: [3]StrView = ["-t", "6902030405", a.as_view()]
+    times_as_gnu(dir.as_view(), @short_stamp, a.as_view())
+    let reference: [3]StrView = ["-r", r.as_view(), a.as_view()]
+    times_as_gnu(dir.as_view(), @reference, a.as_view())
+    let reference_m: [4]StrView = ["-m", "--reference", r.as_view(), a.as_view()]
+    times_as_gnu(dir.as_view(), @reference_m, a.as_view())
+    let missing_ref: [3]StrView = ["-r", nope.as_view(), a.as_view()]
+    times_as_gnu(dir.as_view(), @missing_ref, a.as_view())
+    let bad_date: [3]StrView = ["-d", "junk", a.as_view()]
+    times_as_gnu(dir.as_view(), @bad_date, a.as_view())
+    let bad_stamp: [3]StrView = ["-t", "0102030405.66", a.as_view()]
+    times_as_gnu(dir.as_view(), @bad_stamp, a.as_view())
+    let bad_flag: [2]StrView = ["-z", a.as_view()]
+    changes_as_gnu("touch", dir.as_view(), touch_tree, @bad_flag)
+    let no_value: [1]StrView = ["-d"]
+    changes_as_gnu("touch", dir.as_view(), touch_tree, @no_value)
+    changes_as_gnu("touch", dir.as_view(), touch_tree, span_empty<StrView>())
+    0

@@ -38,6 +38,8 @@ def test_string_strview_gvec_io_str_name_no_c_string_exemption():
     sys_sendto/sys_recvfrom the five raw pointer registers of the UDP pair, and
     #5300's sys_pty_open, sys_tty_getwinsize and sys_tty_setwinsize the pty
     syscall boundary (the first of two i32s, and two Winsize records).
+    #5522's sys_statx and sys_statfs are two more syscall boundaries, each a
+    path and a kernel-filled buffer: 142.
     """
     for name in ("str", "io", "string", "strview", "gvec"):
         for line in (RITZ_ROOT / "ritzlib" / f"{name}.ritz").read_text().splitlines():
@@ -49,6 +51,6 @@ def test_string_strview_gvec_io_str_name_no_c_string_exemption():
     assert summary["null-return"] == {"violations": 0, "exempt": 1}
     assert summary["sentinel-return"] == {"violations": 0, "exempt": 0}
     tree = summarise(scan_tree([RITZ_ROOT / "ritzlib"]))
-    assert tree["raw-ptr-param"] == {"violations": 0, "exempt": 138}
+    assert tree["raw-ptr-param"] == {"violations": 0, "exempt": 142}
     assert tree["null-return"] == {"violations": 0, "exempt": 9}
     assert tree["sentinel-return"] == {"violations": 0, "exempt": 3}

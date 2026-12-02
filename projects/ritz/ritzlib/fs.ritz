@@ -10,7 +10,8 @@
 #   whole files  read_file -> Result<String, Errno>,
 #                write_file / write_file_bytes -> Result<i64, Errno>
 #   mutation     mkdir / unlink / rmdir -> Result<i32, Errno> (Ok(0)), copy_file
-#   storage      sync -> Result<(), Errno>
+#   storage      sync -> Result<(), Errno>; fs_space -> Result<FsSpace, Errno>
+#   birth        birth_time -> Result<Option<i64>, Errno> (statx btime)
 #   scratch      temp_dir / temp_dir_from -> Result<StrView, Errno>
 #   directories  list_dir -> Result<Vec<String>, Errno>;
 #                dir_open -> Result<DirIter, Errno>; dir_next -> bool;
@@ -29,9 +30,10 @@
 # Linux and Harland. access, chmod and rename have Harland variants too
 # (AGAST #4959, #5094; Harland has no users, so chmod only checks the path
 # exists). remove_dir_all walks with the portable DirIter and removes with
-# portable unlink / rmdir, so it runs on both. The rest (symlink, read_link,
-# set_times) is [[target_os = "linux"]]: it rests on syscalls Harland does
-# not have.
+# portable unlink / rmdir, so it runs on both, as cwd does. link, symlink
+# and set_times rest on syscalls Harland's kernel does not have: there they
+# are Err(NoSys). creation_mask is 0 there: Harland has no
+# permission bits to mask.
 # Harland has no symlinks, so there lstat is stat and is_symlink is false.
 # Harland's kernel takes absolute paths only, so there a relative path is
 # resolved against the working directory first (ritzlib.path path_absolute):
@@ -626,11 +628,50 @@ pub fn symlink(target: StrView, link: StrView) -> Result<(), Errno>
         return Err(errno_from_raw(lerr))
     fs_done(sys_symlink(@ctarget[0], @clink[0]))
 
-# The current working directory, an absolute path.
+# Harland has no symbolic links: Err(NoSys).
+[[target_os = "harland"]]
+pub fn symlink(target: StrView, link: StrView) -> Result<(), Errno>
+    Err(Errno.NoSys)
+
+# Give the file at `existing` a second name, `new_path` (link(2)): both
+# names are then the same file. Err(Exist) if `new_path` is taken.
 [[target_os = "linux"]]
+pub fn hard_link(existing: StrView, new_path: StrView) -> Result<(), Errno>
+    var cfrom: [4096]u8
+    var cto: [4096]u8
+    let ferr: i32 = fs_path_cstr(existing, @cfrom[0])
+    if ferr != 0
+        return Err(errno_from_raw(ferr))
+    let terr: i32 = fs_path_cstr(new_path, @cto[0])
+    if terr != 0
+        return Err(errno_from_raw(terr))
+    fs_done(sys_link(@cfrom[0], @cto[0]))
+
+# Harland's kernel has no link(2): Err(NoSys).
+[[target_os = "harland"]]
+pub fn hard_link(existing: StrView, new_path: StrView) -> Result<(), Errno>
+    Err(Errno.NoSys)
+
+# A creation mask that masks nothing.
+const NO_MASK: i32 = 0
+
+# The process's file mode creation mask (umask(2)): the permission bits a
+# new file is created without. Read by setting it and putting it back.
+[[target_os = "linux"]]
+pub fn creation_mask() -> i32
+    let mask: i32 = sys_umask(0)
+    sys_umask(mask)
+    mask
+
+# Harland has no permission bits to mask.
+[[target_os = "harland"]]
+pub fn creation_mask() -> i32
+    NO_MASK
+
+# The current working directory, an absolute path.
 pub fn cwd() -> Result<String, Errno>
     var buf: [4096]u8
-    # getcwd(2) returns the length including the NUL.
+    # Linux's getcwd(2) counts the NUL it writes; Harland's does not.
     let n: i64 = sys_getcwd(@buf[0], 4096)
     if n < 0
         return Err(errno_from_raw(n as i32))
@@ -706,6 +747,103 @@ pub fn set_times(path: StrView, atime: FileTime, mtime: FileTime) -> Result<(), 
     times[2] = m[0]
     times[3] = m[1]
     fs_done(sys_utimensat(at_fdcwd(), @cpath[0], @times[0], 0))
+
+# Harland's kernel has no utimensat(2): Err(NoSys). A write
+# still stamps a file's mtime there.
+[[target_os = "harland"]]
+pub fn set_times(path: StrView, atime: FileTime, mtime: FileTime) -> Result<(), Errno>
+    Err(Errno.NoSys)
+
+# ============================================================================
+# Birth time and file system space
+# ============================================================================
+
+const FS_AT_SYMLINK_NOFOLLOW: i32 = 256
+const FS_STATX_BTIME: i32 = 2048
+
+# The head of statx(2)'s struct statx, to stx_btime, and the rest of its 256
+# bytes.
+struct Statx
+    mask: u32                   # which fields the kernel filled
+    blksize: u32
+    attributes: u64
+    nlink: u32
+    uid: u32
+    gid: u32
+    mode: u16
+    pad0: u16
+    ino: u64
+    size: u64
+    blocks: u64
+    attributes_mask: u64
+    atime_sec: i64
+    atime_nsec: u32
+    atime_pad: i32
+    btime_sec: i64              # at byte 80
+    btime_nsec: u32
+    btime_pad: i32
+    rest: [20]u64
+
+# When the file at `path` was created, in nanoseconds since the Unix epoch
+# (statx(2)'s btime), following a symlink when `follow`. Ok(None) when the
+# file system does not record it; Err as stat's.
+[[target_os = "linux"]]
+pub fn birth_time(path: StrView, follow: bool) -> Result<Option<i64>, Errno>
+    var cpath: [4096]u8
+    let perr: i32 = fs_path_cstr(path, @cpath[0])
+    if perr != 0
+        return Err(errno_from_raw(perr))
+    let flags: i32 = if follow then 0 else FS_AT_SYMLINK_NOFOLLOW
+    var sx: Statx
+    let ret: i32 = sys_statx(at_fdcwd(), @cpath[0], flags, FS_STATX_BTIME, (@&sx) as *u8)
+    if ret < 0
+        return Err(errno_from_raw(ret))
+    if (sx.mask & (FS_STATX_BTIME as u32)) == 0
+        return Ok(None)
+    Ok(Some(sx.btime_sec * 1000000000 + sx.btime_nsec as i64))
+
+# Harland records no creation time: Ok(None) for a file that exists, else
+# stat's Err.
+[[target_os = "harland"]]
+pub fn birth_time(path: StrView, follow: bool) -> Result<Option<i64>, Errno>
+    stat(path)?
+    Ok(None)
+
+# The space of the file system holding a file, as statfs(2) reports it.
+# Counts are in units of `fragment_size` bytes.
+pub struct FsSpace
+    fs_type: i64                # the file system's magic number
+    block_size: i64             # the preferred transfer size
+    fragment_size: i64          # the unit of the counts below
+    blocks: i64                 # the whole size
+    free: i64                   # free, root's reserve included
+    available: i64              # free to an unprivileged user
+    files: i64                  # inodes
+    files_free: i64
+
+# The space of the file system that holds `path` (statfs(2)).
+[[target_os = "linux"]]
+pub fn fs_space(path: StrView) -> Result<FsSpace, Errno>
+    var cpath: [4096]u8
+    let perr: i32 = fs_path_cstr(path, @cpath[0])
+    if perr != 0
+        return Err(errno_from_raw(perr))
+    # struct statfs: f_type, f_bsize, f_blocks, f_bfree, f_bavail, f_files,
+    # f_ffree, f_fsid, f_namelen, f_frsize, f_flags, f_spare[4].
+    var raw: [15]i64
+    let ret: i32 = sys_statfs(@cpath[0], (@raw[0]) as *u8)
+    if ret < 0
+        return Err(errno_from_raw(ret))
+    Ok(FsSpace {
+        fs_type: raw[0], block_size: raw[1], fragment_size: raw[9],
+        blocks: raw[2], free: raw[3], available: raw[4],
+        files: raw[5], files_free: raw[6]
+    })
+
+# Harland has no statfs: Err(NoSys).
+[[target_os = "harland"]]
+pub fn fs_space(path: StrView) -> Result<FsSpace, Errno>
+    Err(Errno.NoSys)
 
 # ============================================================================
 # Directory Iteration

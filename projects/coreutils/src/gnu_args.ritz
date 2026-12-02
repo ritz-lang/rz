@@ -1,0 +1,150 @@
+# gnu_args: read a command line as GNU's getopt_long does, and word its
+# refusals as GNU coreutils do.
+#
+# Flags may come anywhere before `--`: bundled (`-cs 5`), with the value
+# attached (`-s5`, `--size=5`) or as the next word (`-s 5`, `--size 5`). A
+# long flag may be cut to any prefix that names only one. Every other word,
+# and everything after `--`, is an operand; a lone `-` is an operand.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+const NO_SHORT: u8 = 0
+
+# One flag a tool takes. `short` is 0 for a flag with only a long name.
+pub struct FlagDef
+    short: u8
+    long: StrView
+    takes_value: bool
+
+# One flag as given: the index of its FlagDef and its value ("" for none).
+pub struct FlagHit
+    flag: i64
+    value: StrView
+
+# A command line read against a table of FlagDefs. The views are argv's.
+pub struct CommandLine
+    hits: Vec<FlagHit>          # in the order given
+    operands: Vec<StrView>
+
+impl CommandLine
+    # Whether flag `flag` was given.
+    pub fn has(self: @CommandLine, flag: i64) -> bool
+        for i in 0..self.hits.len()
+            if self.hits.get(i).flag == flag
+                return true
+        false
+
+    # The value of the last `flag` given, as getopt leaves it.
+    pub fn value(self: @CommandLine, flag: i64) -> Option<StrView>
+        var found: Option<StrView> = None
+        for i in 0..self.hits.len()
+            let hit: FlagHit = self.hits.get(i)
+            if hit.flag == flag
+                found = Some(hit.value)
+        found
+
+# Why a command line was refused. The views are argv's.
+pub enum FlagError
+    UnknownShort(StrView)       # the letter
+    UnknownLong(StrView)        # the word, dashes included
+    ShortNeedsValue(StrView)    # the letter
+    LongNeedsValue(StrView)     # the long name, without dashes
+    LongTakesNoValue(StrView)   # the long name, without dashes
+
+impl FlagError
+    # GNU's message for `tool` and its pointer to --help.
+    pub fn describe(self: FlagError, tool: StrView) -> String
+        var out: String = string_new()
+        match self
+            UnknownShort(letter) => format_into(@&out, "{tool}: invalid option -- '{letter}'\n")
+            UnknownLong(word) => format_into(@&out, "{tool}: unrecognized option '{word}'\n")
+            ShortNeedsValue(letter) => format_into(@&out, "{tool}: option requires an argument -- '{letter}'\n")
+            LongNeedsValue(name) => format_into(@&out, "{tool}: option '--{name}' requires an argument\n")
+            LongTakesNoValue(name) => format_into(@&out, "{tool}: option '--{name}' doesn't allow an argument\n")
+        format_into(@&out, "Try '{tool} --help' for more information.\n")
+        out
+
+# `{tool}: {why}` and the pointer to --help, for a usage error found after
+# the flags were read ("missing operand").
+pub fn gnu_usage_error(tool: StrView, why: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "{tool}: {why}\nTry '{tool} --help' for more information.\n")
+    out
+
+fn find_short(defs: [FlagDef], letter: u8) -> Option<i64>
+    for i in 0..defs.len
+        if defs[i].short != NO_SHORT and defs[i].short == letter
+            return Some(i)
+    None
+
+# The flag `name` names, exactly or as the one flag it begins.
+fn find_long(defs: [FlagDef], name: StrView) -> Option<i64>
+    var prefix_of: Option<i64> = None
+    var prefixes: i64 = 0
+    for i in 0..defs.len
+        if defs[i].long.eq(name)
+            return Some(i)
+        if not name.is_empty() and defs[i].long.starts_with(name)
+            prefix_of = Some(i)
+            prefixes += 1
+    if prefixes == 1 then prefix_of else None
+
+# Read `args` (argv without the program name) against `defs`.
+pub fn read_flags(args: Span<StrView>, defs: [FlagDef]) -> Result<CommandLine, FlagError>
+    var line: CommandLine = CommandLine { hits: vec_new<FlagHit>(), operands: vec_new<StrView>() }
+    var i: i64 = 0
+    while i < args.len
+        let word: StrView = args[i]
+        i += 1
+        if word.eq("--")
+            while i < args.len
+                line.operands.push(args[i])
+                i += 1
+            break
+        if word.len < 2 or word.get(0) != '-'
+            line.operands.push(word)
+            continue
+        if word.get(1) == '-'
+            let body: StrView = word.skip(2)
+            let eq: i64 = body.find_byte('=')
+            let name: StrView = body.take(eq)
+            let flag: i64 = match find_long(defs, name)
+                Some(f) => f
+                None => return Err(FlagError.UnknownLong(if eq < body.len then word.take(eq + 2) else word))
+            let full: StrView = defs[flag].long
+            if eq < body.len
+                if not defs[flag].takes_value
+                    return Err(FlagError.LongTakesNoValue(full))
+                line.hits.push(FlagHit { flag: flag, value: body.skip(eq + 1) })
+            else if defs[flag].takes_value
+                if i >= args.len
+                    return Err(FlagError.LongNeedsValue(full))
+                line.hits.push(FlagHit { flag: flag, value: args[i] })
+                i += 1
+            else
+                line.hits.push(FlagHit { flag: flag, value: "" })
+            continue
+        var at: i64 = 1
+        while at < word.len
+            let letter: StrView = word.slice(at, at + 1)
+            let flag: i64 = match find_short(defs, word.get(at))
+                Some(f) => f
+                None => return Err(FlagError.UnknownShort(letter))
+            at += 1
+            if not defs[flag].takes_value
+                line.hits.push(FlagHit { flag: flag, value: "" })
+                continue
+            if at < word.len
+                line.hits.push(FlagHit { flag: flag, value: word.skip(at) })
+            else if i < args.len
+                line.hits.push(FlagHit { flag: flag, value: args[i] })
+                i += 1
+            else
+                return Err(FlagError.ShortNeedsValue(letter))
+            break
+    Ok(line)

@@ -1,0 +1,211 @@
+# seq: print the numbers from FIRST to LAST, INCREMENT apart.
+#
+# `seq LAST`, `seq FIRST LAST` and `seq FIRST INCREMENT LAST`; FIRST and
+# INCREMENT default to 1. Each number has as many decimal places as FIRST
+# or INCREMENT has, whichever has more; LAST only bounds the run. `-s SEP`
+# puts SEP between the numbers instead of a newline (the output still ends
+# in one), and `-w` pads them with zeros to one width, which GNU derives from
+# how FIRST and LAST were written. A word that reads as a negative number is
+# an operand, not a flag. The arithmetic is exact (coreutils.decimal).
+
+import ritzlib.int_ops { checked_add }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import coreutils.decimal { Fixed, parse_fixed, power_of_ten }
+import coreutils.tool { EXIT_FAIL, EXIT_OK, ToolOutput, help_output, wants_help }
+
+const SEQ_USAGE: StrView = "seq: print a sequence of numbers\nusage: seq [-s SEP] [-w] [FIRST [INCREMENT]] LAST\n"
+const TRY_HELP: StrView = "Try 'seq --help' for more information.\n"
+const MAX_OPERANDS: i64 = 3
+
+# Why seq printed nothing.
+enum SeqError
+    MissingOperand
+    ExtraOperand(StrView)
+    NotANumber(StrView)          # the operand that does not parse
+    ZeroIncrement(StrView)       # the increment as written
+    BadOption(StrView)           # the unknown option letter
+    MissingArgument(StrView)     # the option letter that needs a value
+    TooLarge(StrView)            # an operand or step past an i64
+
+impl SeqError
+    # GNU's message, ending in its "Try" line where GNU gives one.
+    fn describe(self: SeqError) -> String
+        var out: String = string_new()
+        match self
+            MissingOperand => format_into(@&out, "seq: missing operand\n")
+            ExtraOperand(word) => format_into(@&out, "seq: extra operand '{word}'\n")
+            NotANumber(word) => format_into(@&out, "seq: invalid floating point argument: '{word}'\n")
+            ZeroIncrement(word) => format_into(@&out, "seq: invalid Zero increment value: '{word}'\n")
+            BadOption(letter) => format_into(@&out, "seq: invalid option -- '{letter}'\n")
+            MissingArgument(letter) => format_into(@&out, "seq: option requires an argument -- '{letter}'\n")
+            TooLarge(word) =>
+                format_into(@&out, "seq: '{word}': Numerical result out of range\n")
+                return out
+        out.push_str(TRY_HELP)
+        out
+
+# One operand: its value, and the width and places it was written with.
+struct Operand
+    value: Fixed
+    width: i64
+
+struct SeqPlan
+    separator: StrView
+    equal_width: bool
+    first_operand: i64           # index of the first operand in argv
+
+# True for a word that is a negative number, which getopt would take for a
+# cluster of options.
+fn is_negative_number(word: StrView) -> bool
+    word.len >= 2 and word.get(0) == '-' and (word.get(1) == '.' or (word.get(1) >= '0' and word.get(1) <= '9'))
+
+fn parse_options(args: Span<StrView>) -> Result<SeqPlan, SeqError>
+    var plan: SeqPlan = SeqPlan { separator: "\n", equal_width: false, first_operand: 1 }
+    var i: i64 = 1
+    while i < args.len
+        let word: StrView = args[i]
+        if word.eq("--")
+            i += 1
+            break
+        if word.len < 2 or word.get(0) != '-' or is_negative_number(word)
+            break
+        var at: i64 = 1
+        while at < word.len
+            let letter: StrView = word.slice(at, at + 1)
+            if letter.eq("w")
+                plan.equal_width = true
+                at += 1
+                continue
+            if not letter.eq("s")
+                return Err(SeqError.BadOption(letter))
+            if at + 1 < word.len
+                plan.separator = word.skip(at + 1)
+            else if i + 1 < args.len
+                i += 1
+                plan.separator = args[i]
+            else
+                return Err(SeqError.MissingArgument(letter))
+            at = word.len
+        i += 1
+    plan.first_operand = i
+    Ok(plan)
+
+fn parse_operand(word: StrView) -> Result<Operand, SeqError>
+    match parse_fixed(word)
+        Some(value) => Ok(Operand { value: value, width: written_width(word, value) })
+        None => Err(SeqError.NotANumber(word))
+
+# The width GNU gives an operand: as written, without a point that has no
+# digits after it.
+fn written_width(word: StrView, value: Fixed) -> i64
+    if word.ends_with(".")
+        return word.len - 1
+    word.len
+
+# The width an operand prints at with `places` decimal places.
+fn padded_width(op: @Operand, places: i64) -> i64
+    var width: i64 = op.width + places - op.value.places
+    if op.value.places > 0 and places == 0
+        width -= 1
+    if op.value.places == 0 and places > 0
+        width += 1
+    width
+
+# Append `value`, which has `places` decimal places, zero-padded to `width`
+# after its sign.
+fn push_fixed(out: @&String, value: i64, places: i64, width: i64, scale: i64)
+    var magnitude: i64 = value
+    var length: i64 = 0
+    if value < 0
+        out.push('-')
+        magnitude = -value
+        length = 1
+    let whole: i64 = magnitude / scale
+    let fraction: i64 = magnitude % scale
+    var digits: String = string_new()
+    digits.push_i64(whole)
+    length += digits.len()
+    if places > 0
+        length += places + 1
+    for _ in length..width
+        out.push('0')
+    out.push_str(digits.as_view())
+    if places == 0
+        return
+    out.push('.')
+    var fraction_digits: String = string_new()
+    fraction_digits.push_i64(fraction)
+    for _ in fraction_digits.len()..places
+        out.push('0')
+    out.push_str(fraction_digits.as_view())
+
+fn rescaled(op: @Operand, places: i64, word: StrView) -> Result<i64, SeqError>
+    match op.value.at_places(places)
+        Some(f) => Ok(f.units)
+        None => Err(SeqError.TooLarge(word))
+
+fn write_sequence(args: Span<StrView>, out: @&String) -> Result<(), SeqError>
+    let plan: SeqPlan = parse_options(args)?
+    let count: i64 = args.len - plan.first_operand
+    if count == 0
+        return Err(SeqError.MissingOperand)
+    if count > MAX_OPERANDS
+        return Err(SeqError.ExtraOperand(args[plan.first_operand + MAX_OPERANDS]))
+    let last_word: StrView = args[args.len - 1]
+    var first: Operand = Operand { value: Fixed { units: 1, places: 0 }, width: 1 }
+    var step: Operand = Operand { value: Fixed { units: 1, places: 0 }, width: 1 }
+    var step_word: StrView = "1"
+    if count >= 2
+        first = parse_operand(args[plan.first_operand])?
+    if count == 3
+        step_word = args[plan.first_operand + 1]
+        step = parse_operand(step_word)?
+    let last: Operand = parse_operand(last_word)?
+    if step.value.is_zero()
+        return Err(SeqError.ZeroIncrement(step_word))
+    let places: i64 = if first.value.places > step.value.places then first.value.places else step.value.places
+    # Count in units fine enough for LAST too, and print at `places`.
+    let fine: i64 = if last.value.places > places then last.value.places else places
+    let start: i64 = rescaled(@first, fine, args[plan.first_operand])?
+    let delta: i64 = rescaled(@step, fine, step_word)?
+    let stop: i64 = rescaled(@last, fine, last_word)?
+    let shrink: i64 = match power_of_ten(fine - places)
+        Some(n) => n
+        None => return Err(SeqError.TooLarge(last_word))
+    let scale: i64 = match power_of_ten(places)
+        Some(n) => n
+        None => return Err(SeqError.TooLarge(last_word))
+    var width: i64 = 0
+    if plan.equal_width
+        width = padded_width(@first, places)
+        let last_width: i64 = padded_width(@last, places)
+        if last_width > width
+            width = last_width
+    var value: i64 = start
+    var printed: bool = false
+    loop
+        if (delta > 0 and value > stop) or (delta < 0 and value < stop)
+            break
+        if printed
+            out.push_str(plan.separator)
+        push_fixed(out, value / shrink, places, width, scale)
+        printed = true
+        match checked_add(value, delta)
+            Some(next) => value = next
+            None => break
+    if printed
+        out.push('\n')
+    Ok(())
+
+# `seq`'s output for `args` (argv, including the program name).
+pub fn seq_collect(args: Span<StrView>) -> ToolOutput
+    if wants_help(args)
+        return help_output(SEQ_USAGE)
+    var out: String = string_new()
+    match write_sequence(args, @&out)
+        Ok(_) => ToolOutput.new(EXIT_OK, out, string_new())
+        Err(e) => ToolOutput.new(EXIT_FAIL, string_new(), e.describe())

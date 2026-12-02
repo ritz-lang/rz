@@ -1,0 +1,280 @@
+# df: how full each file system is.
+#
+# With FILE operands, one row for the file system holding each; with none,
+# one for every mounted file system that has blocks, each device once,
+# leaving out devtmpfs and squashfs as GNU does. The
+# mounts come from /proc/self/mounts, and a file's file system is the last
+# mount whose point is on the same device. Sizes are in 1024-byte blocks;
+# `-h` prints them in human form, `-P` uses POSIX's headers and `-T` adds
+# the type column. Harland has no statfs, so there df reports that.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { FsSpace, fs_space, read_file, stat }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import coreutils.tool { EXIT_FAIL, EXIT_OK, KIB, ToolOutput, human_size }
+
+const MOUNTS_PATH: StrView = "/proc/self/mounts"
+const DF_TRY_HELP: StrView = "Try 'df --help' for more information.\n"
+const SOURCE_MIN: i64 = 14
+const TYPE_MIN: i64 = 4
+const NUMBER_MIN: i64 = 5
+const PERCENT_MIN: i64 = 4
+const COLUMNS: i64 = 7
+
+# One line of the mount table.
+pub struct MountEntry
+    source: String
+    target: String
+    fs_type: String
+
+struct DfOptions
+    human: bool
+    portable: bool
+    show_type: bool
+
+# A row's cells: source, type, size, used, available, percent, mount point.
+struct Row
+    cells: Vec<String>
+
+# Why the command line was refused.
+enum DfUsage
+    Flag(StrView)               # an unknown short flag, its letter
+    LongFlag(StrView)
+
+impl DfUsage
+    fn describe(self: DfUsage) -> String
+        var out: String = string_new()
+        match self
+            Flag(letter) => format_into(@&out, "df: invalid option -- '{letter}'\n{DF_TRY_HELP}")
+            LongFlag(tok) => format_into(@&out, "df: unrecognized option '{tok}'\n{DF_TRY_HELP}")
+        out
+
+fn octal_digit(b: u8) -> bool
+    b >= '0' and b <= '7'
+
+# A mount-table field with its `\ooo` escapes read.
+fn unescape(field: StrView) -> String
+    var out: String = string_new()
+    var i: i64 = 0
+    while i < field.len
+        let b: u8 = field.get(i)
+        if b == '\\' and i + 3 < field.len and octal_digit(field.get(i + 1)) and octal_digit(field.get(i + 2)) and octal_digit(field.get(i + 3))
+            out.push((field.get(i + 1) - '0') *% 64 +% (field.get(i + 2) - '0') *% 8 +% (field.get(i + 3) - '0'))
+            i += 4
+            continue
+        out.push(b)
+        i += 1
+    out
+
+# The source, mount point and type of a /proc/self/mounts line; None when
+# it has fewer than three fields.
+pub fn parse_mount_line(line: StrView) -> Option<MountEntry>
+    let first = line.split_once(' ')?
+    let second = first.after.split_once(' ')?
+    let fs_type: StrView = second.after.take(second.after.find_byte(' '))
+    if first.before.is_empty() or second.before.is_empty() or fs_type.is_empty()
+        return None
+    Some(MountEntry { source: unescape(first.before), target: unescape(second.before), fs_type: string_from(fs_type) })
+
+fn read_mounts() -> Result<Vec<MountEntry>, Errno>
+    let text: String = read_file(MOUNTS_PATH)?
+    var mounts: Vec<MountEntry> = vec_new<MountEntry>()
+    var rest: StrView = text.as_view()
+    while not rest.is_empty()
+        let end: i64 = rest.find_byte('\n')
+        match parse_mount_line(rest.take(end))
+            Some(m) => mounts.push(m)
+            None => pass
+        rest = rest.skip(end + 1)
+    Ok(mounts)
+
+fn size_cell(bytes: i64, opts: @DfOptions) -> String
+    if opts.human
+        return human_size(bytes)
+    var out: String = string_new()
+    out.push_i64((bytes + KIB - 1) / KIB)
+    out
+
+# Used over used plus available, as a whole percent rounded up; "-" when
+# the file system has neither.
+fn percent_cell(used: i64, available: i64) -> String
+    var out: String = string_new()
+    let whole: i64 = used + available
+    if whole == 0
+        out.push('-')
+        return out
+    out.push_i64((used * 100 + whole - 1) / whole)
+    out.push('%')
+    out
+
+fn row_for(m: @MountEntry, space: @FsSpace, opts: @DfOptions) -> Row
+    let unit: i64 = space.fragment_size
+    let used: i64 = space.blocks - space.free
+    var cells: Vec<String> = vec_new<String>()
+    cells.push(m.source.clone())
+    cells.push(m.fs_type.clone())
+    cells.push(size_cell(space.blocks * unit, opts))
+    cells.push(size_cell(used * unit, opts))
+    cells.push(size_cell(space.available * unit, opts))
+    cells.push(percent_cell(used, space.available))
+    cells.push(m.target.clone())
+    Row { cells: cells }
+
+fn header(opts: @DfOptions) -> Row
+    var cells: Vec<String> = vec_new<String>()
+    cells.push(string_from("Filesystem"))
+    cells.push(string_from("Type"))
+    let size: StrView = if opts.human then "Size" else if opts.portable then "1024-blocks" else "1K-blocks"
+    cells.push(string_from(size))
+    cells.push(string_from("Used"))
+    cells.push(string_from(if opts.human then "Avail" else "Available"))
+    cells.push(string_from(if opts.portable then "Capacity" else "Use%"))
+    cells.push(string_from("Mounted on"))
+    Row { cells: cells }
+
+fn min_width(column: i64) -> i64
+    match column
+        0 => SOURCE_MIN
+        1 => TYPE_MIN
+        5 => PERCENT_MIN
+        6 => 0
+        _ => NUMBER_MIN
+
+fn pad_into(out: @&String, text: StrView, width: i64, left: bool)
+    if left
+        out.push_str(text)
+    for i in text.len..width
+        out.push(' ')
+    if not left
+        out.push_str(text)
+
+# The rows as GNU lays them out: each column as wide as its widest cell,
+# the names to the left, the numbers to the right, single spaces between.
+fn render(rows: @Vec<Row>, opts: @DfOptions) -> String
+    var widths: [7]i64 = [0; 7]
+    for c in 0..COLUMNS
+        widths[c] = min_width(c)
+    for r in 0..rows.len()
+        for c in 0..COLUMNS
+            let len: i64 = rows[r].cells[c].len()
+            if len > widths[c]
+                widths[c] = len
+    var out: String = string_new()
+    for r in 0..rows.len()
+        let cells: @Vec<String> = @rows[r].cells
+        for c in 0..COLUMNS
+            if c == 1 and not opts.show_type
+                continue
+            if c > 0
+                out.push(' ')
+            let text: StrView = cells[c].as_view()
+            if c == COLUMNS - 1
+                out.push_str(text)
+            else
+                pad_into(@&out, text, widths[c], c <= 1)
+        out.push('\n')
+    out
+
+fn parse_options(args: Span<StrView>, opts: @&DfOptions) -> Result<i64, DfUsage>
+    var i: i64 = 1
+    while i < args.len
+        let tok: StrView = args[i]
+        if tok.eq("--")
+            return Ok(i + 1)
+        if not tok.starts_with("-") or tok.eq("-")
+            return Ok(i)
+        i += 1
+        if tok.starts_with("--")
+            match tok
+                "--human-readable" => opts.human = true
+                "--portability" => opts.portable = true
+                "--print-type" => opts.show_type = true
+                _ => return Err(DfUsage.LongFlag(tok))
+            continue
+        for at in 1..tok.len
+            match tok.get(at)
+                'h' => opts.human = true
+                'k' => opts.human = false
+                'P' => opts.portable = true
+                'T' => opts.show_type = true
+                _ => return Err(DfUsage.Flag(tok.slice(at, at + 1)))
+    Ok(i)
+
+# A type GNU leaves out of a bare listing: device nodes and read-only
+# package images.
+fn hidden_type(fs_type: StrView) -> bool
+    fs_type.eq("devtmpfs") or fs_type.eq("squashfs")
+
+fn seen_device(devices: @Vec<i64>, dev: i64) -> bool
+    for i in 0..devices.len()
+        if devices.get(i) == dev
+            return true
+    false
+
+# The mount holding `path`: the last on its device.
+fn mount_of(mounts: @Vec<MountEntry>, path: StrView) -> Result<i64, Errno>
+    let dev: i64 = stat(path)?.st_dev
+    var found: i64 = -1
+    for i in 0..mounts.len()
+        match stat(mounts[i].target.as_view())
+            Ok(st) =>
+                if st.st_dev == dev
+                    found = i
+            Err(_) => pass
+    if found < 0
+        return Err(Errno.NoEnt)
+    Ok(found)
+
+# `df`'s output for `args` (argv, including the program name).
+pub fn df_collect(args: Span<StrView>) -> ToolOutput
+    var opts: DfOptions = DfOptions { human: false, portable: false, show_type: false }
+    let first: i64 = match parse_options(args, @&opts)
+        Ok(n) => n
+        Err(e) => return ToolOutput.new(EXIT_FAIL, string_new(), e.describe())
+    var err: String = string_new()
+    let mounts: Vec<MountEntry> = match read_mounts()
+        Ok(m) => m
+        Err(e) =>
+            format_into(@&err, "df: cannot read table of mounted file systems: {e.message()}\n")
+            return ToolOutput.new(EXIT_FAIL, string_new(), err)
+    var status: i32 = EXIT_OK
+    var rows: Vec<Row> = vec_new<Row>()
+    rows.push(header(@opts))
+    if first >= args.len
+        var devices: Vec<i64> = vec_new<i64>()
+        for i in 0..mounts.len()
+            let m: @MountEntry = @mounts[i]
+            let space: FsSpace = match fs_space(m.target.as_view())
+                Ok(s) => s
+                Err(_) => continue
+            if space.blocks == 0 or hidden_type(m.fs_type.as_view())
+                continue
+            let dev: i64 = match stat(m.target.as_view())
+                Ok(st) => st.st_dev
+                Err(_) => continue
+            if seen_device(@devices, dev)
+                continue
+            devices.push(dev)
+            rows.push(row_for(m, @space, @opts))
+    for i in first..args.len
+        let path: StrView = args[i]
+        let found: Result<FsSpace, Errno> = fs_space(path)
+        let at: Result<i64, Errno> = mount_of(@mounts, path)
+        match found
+            Ok(space) =>
+                match at
+                    Ok(index) => rows.push(row_for(@mounts[index], @space, @opts))
+                    Err(e) =>
+                        format_into(@&err, "df: {path}: {e.message()}\n")
+                        status = EXIT_FAIL
+            Err(e) =>
+                format_into(@&err, "df: {path}: {e.message()}\n")
+                status = EXIT_FAIL
+    if rows.len() == 1 and status == EXIT_FAIL
+        return ToolOutput.new(status, string_new(), err)
+    ToolOutput.new(status, render(@rows, @opts), err)

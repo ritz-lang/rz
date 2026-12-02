@@ -1,0 +1,258 @@
+# touch: make each file exist, and set its access and modification times.
+#
+# The times are now unless `-d DATE`, `-t STAMP` or `-r FILE` says
+# otherwise; `-a` sets only the access time and `-m` only the modification
+# time. A missing file is made empty unless `-c` is given. DATE is `@SECONDS`
+# (a fraction allowed) or `YYYY-MM-DD[ HH:MM[:SS]]`, and STAMP is
+# `[[CC]YY]MMDDhhmm[.ss]`, both in UTC. Messages are GNU's.
+
+import ritzlib.datetime { civil_from_days, days_from_civil }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_open, O_CREAT, O_WRONLY }
+import ritzlib.fs { FileTime, set_times, stat }
+import ritzlib.int_ops { checked_add, checked_mul }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { now }
+import coreutils.gnu_args { CommandLine, FlagDef, gnu_usage_error, read_flags }
+import coreutils.tool { EXIT_FAIL, EXIT_OK, ToolOutput, help_output, wants_help }
+
+const TOUCH_USAGE: StrView = "touch: make files and set their times\nusage: touch [-acm] [-d DATE | -t STAMP | -r FILE] FILE...\n"
+const NEW_FILE_MODE: i32 = 438
+const NS_PER_SEC: i64 = 1000000000
+const NS_DIGITS: i64 = 9
+const SECONDS_PER_DAY: i64 = 86400
+const SECONDS_PER_HOUR: i64 = 3600
+const SECONDS_PER_MINUTE: i64 = 60
+const LAST_LEAP_SECOND: i64 = 60
+const FIRST_1900S_YEAR: i64 = 69
+
+const FLAG_ACCESS: i64 = 0
+const FLAG_NO_CREATE: i64 = 1
+const FLAG_DATE: i64 = 2
+const FLAG_IGNORED: i64 = 3
+const FLAG_MODIFY: i64 = 4
+const FLAG_REFERENCE: i64 = 5
+const FLAG_STAMP: i64 = 6
+
+# Indexed by the FLAG_ constants.
+const TOUCH_FLAGS: [7]FlagDef = [
+    FlagDef { short: 'a', long: "", takes_value: false },
+    FlagDef { short: 'c', long: "no-create", takes_value: false },
+    FlagDef { short: 'd', long: "date", takes_value: true },
+    FlagDef { short: 'f', long: "", takes_value: false },
+    FlagDef { short: 'm', long: "", takes_value: false },
+    FlagDef { short: 'r', long: "reference", takes_value: true },
+    FlagDef { short: 't', long: "", takes_value: true }
+]
+
+# The value of `digits` (decimal, nothing else), or None.
+fn number(digits: StrView) -> Option<i64>
+    if digits.is_empty()
+        return None
+    var n: i64 = 0
+    for b in digits
+        if b < '0' or b > '9'
+            return None
+        n = checked_add(checked_mul(n, 10)?, (b - '0') as i64)?
+    Some(n)
+
+# `days` days and `seconds` seconds after the epoch, in nanoseconds.
+fn moment_ns(days: i64, seconds: i64) -> Option<i64>
+    let total: i64 = checked_add(checked_mul(days, SECONDS_PER_DAY)?, seconds)?
+    checked_mul(total, NS_PER_SEC)
+
+# Seconds into the day of `hh`, `mm` and `ss`, when each is in range.
+fn clock_seconds(hh: i64, mm: i64, ss: i64) -> Option<i64>
+    if hh > 23 or mm > 59 or ss > LAST_LEAP_SECOND
+        return None
+    Some(hh * SECONDS_PER_HOUR + mm * SECONDS_PER_MINUTE + ss)
+
+fn civil_ns(year: i64, month: i64, day: i64, seconds: i64) -> Option<i64>
+    match days_from_civil(year, month, day)
+        Ok(days) => moment_ns(days, seconds)
+        Err(_) => None
+
+# `@SECONDS[.FRACTION]` in nanoseconds.
+fn epoch_ns(text: StrView) -> Option<i64>
+    var rest: StrView = text
+    let negative: bool = rest.starts_with("-")
+    if negative
+        rest = rest.skip(1)
+    let dot: i64 = rest.find_byte('.')
+    let seconds: i64 = number(rest.take(dot))?
+    var fraction: i64 = 0
+    if dot < rest.len
+        let digits: StrView = rest.skip(dot + 1)
+        if number(digits).is_none()
+            return None
+        for i in 0..NS_DIGITS
+            fraction = fraction * 10
+            if i < digits.len
+                fraction += (digits.get(i) - '0') as i64
+    let ns: i64 = checked_add(checked_mul(seconds, NS_PER_SEC)?, fraction)?
+    if negative then Some(-ns) else Some(ns)
+
+# A -d DATE in nanoseconds since the epoch, UTC: `@SECONDS[.FRACTION]` or
+# `YYYY-MM-DD[ HH:MM[:SS]]` (`T` may stand for the space). None for any
+# other text, or a day or time that does not exist.
+pub fn parse_date(text: StrView) -> Option<i64>
+    if text.starts_with("@")
+        return epoch_ns(text.skip(1))
+    if text.len < 10 or text.get(4) != '-' or text.get(7) != '-'
+        return None
+    let year: i64 = number(text.take(4))?
+    let month: i64 = number(text.slice(5, 7))?
+    let day: i64 = number(text.slice(8, 10))?
+    let clock: StrView = text.skip(10)
+    if clock.is_empty()
+        return civil_ns(year, month, day, 0)
+    if clock.len != 6 and clock.len != 9
+        return None
+    if clock.get(0) != ' ' and clock.get(0) != 'T'
+        return None
+    if clock.get(3) != ':'
+        return None
+    let hh: i64 = number(clock.slice(1, 3))?
+    let mm: i64 = number(clock.slice(4, 6))?
+    var ss: i64 = 0
+    if clock.len == 9
+        if clock.get(6) != ':'
+            return None
+        ss = number(clock.slice(7, 9))?
+    civil_ns(year, month, day, clock_seconds(hh, mm, ss)?)
+
+# A -t STAMP, `[[CC]YY]MMDDhhmm[.ss]`, in nanoseconds since the epoch, UTC.
+# Without a year it is `this_year`; a two-digit YY of 69 and up is 19YY,
+# below that 20YY. None for any other text or a moment that does not exist.
+pub fn parse_stamp(text: StrView, this_year: i64) -> Option<i64>
+    let dot: i64 = text.find_byte('.')
+    let main: StrView = text.take(dot)
+    var ss: i64 = 0
+    if dot < text.len
+        let seconds: StrView = text.skip(dot + 1)
+        if seconds.len != 2
+            return None
+        ss = number(seconds)?
+    if number(main).is_none()
+        return None
+    var year: i64 = this_year
+    var rest: StrView = main
+    match main.len
+        8 => pass
+        10 =>
+            let yy: i64 = number(main.take(2))?
+            year = if yy >= FIRST_1900S_YEAR then 1900 + yy else 2000 + yy
+            rest = main.skip(2)
+        12 =>
+            year = number(main.take(4))?
+            rest = main.skip(4)
+        _ => return None
+    let month: i64 = number(rest.take(2))?
+    let day: i64 = number(rest.slice(2, 4))?
+    let hh: i64 = number(rest.slice(4, 6))?
+    let mm: i64 = number(rest.slice(6, 8))?
+    civil_ns(year, month, day, clock_seconds(hh, mm, ss)?)
+
+# The current year, UTC.
+fn current_year() -> i64
+    let seconds: i64 = now().tv_sec
+    var days: i64 = seconds / SECONDS_PER_DAY
+    if seconds % SECONDS_PER_DAY < 0
+        days -= 1
+    match civil_from_days(days)
+        Ok(date) => date.year
+        Err(_) => 1970
+
+# The access and modification times to set.
+struct Stamps
+    access: FileTime
+    modify: FileTime
+
+fn failed(err: String) -> ToolOutput
+    ToolOutput.new(EXIT_FAIL, string_new(), err)
+
+fn bad_date(text: StrView) -> ToolOutput
+    var err: String = string_new()
+    format_into(@&err, "touch: invalid date format '{text}'\n")
+    failed(err)
+
+# Touch `path`: make it unless `create` is false, then set its times. An
+# open that fails is only reported if setting the times fails too, as for a
+# directory, which can't be opened for writing but can be touched.
+fn touch_one(path: StrView, stamps: @Stamps, create: bool, err: @&String) -> bool
+    var open_error: Option<Errno> = None
+    if create
+        match fd_open(path, O_WRONLY | O_CREAT, NEW_FILE_MODE)
+            Ok(fd) =>
+                var opened: Fd = fd
+                opened.close()
+            Err(e) => open_error = Some(e)
+    match set_times(path, stamps.access, stamps.modify)
+        Ok(_) => true
+        Err(e) =>
+            match open_error
+                Some(first) =>
+                    format_into(err, "touch: cannot touch '{path}': {first.message()}\n")
+                    false
+                None =>
+                    if not create and e.code() == Errno.NoEnt.code()
+                        return true
+                    format_into(err, "touch: setting times of '{path}': {e.message()}\n")
+                    false
+
+# `touch`'s output for `args` (argv, including the program name).
+pub fn touch_collect(args: Span<StrView>) -> ToolOutput
+    if wants_help(args)
+        return help_output(TOUCH_USAGE)
+    let line: CommandLine = match read_flags(args.from(1), @TOUCH_FLAGS)
+        Ok(l) => l
+        Err(e) => return failed(e.describe("touch"))
+    var access: FileTime = FileTime.Now
+    var modify: FileTime = FileTime.Now
+    match line.value(FLAG_STAMP)
+        Some(text) =>
+            match parse_stamp(text, current_year())
+                Some(ns) =>
+                    access = FileTime.At(ns)
+                    modify = FileTime.At(ns)
+                None => return bad_date(text)
+        None => pass
+    match line.value(FLAG_REFERENCE)
+        Some(rfile) =>
+            match stat(rfile)
+                Ok(st) =>
+                    access = FileTime.At(st.st_atime * NS_PER_SEC + st.st_atime_ns)
+                    modify = FileTime.At(st.st_mtime * NS_PER_SEC + st.st_mtime_ns)
+                Err(e) =>
+                    var err: String = string_new()
+                    format_into(@&err, "touch: failed to get attributes of '{rfile}': {e.message()}\n")
+                    return failed(err)
+        None => pass
+    match line.value(FLAG_DATE)
+        Some(text) =>
+            match parse_date(text)
+                Some(ns) =>
+                    access = FileTime.At(ns)
+                    modify = FileTime.At(ns)
+                None => return bad_date(text)
+        None => pass
+    if line.operands.is_empty()
+        return failed(gnu_usage_error("touch", "missing file operand"))
+    let only_access: bool = line.has(FLAG_ACCESS) and not line.has(FLAG_MODIFY)
+    let only_modify: bool = line.has(FLAG_MODIFY) and not line.has(FLAG_ACCESS)
+    if only_access
+        modify = FileTime.Omit
+    if only_modify
+        access = FileTime.Omit
+    let stamps: Stamps = Stamps { access: access, modify: modify }
+    let create: bool = not line.has(FLAG_NO_CREATE)
+    var err: String = string_new()
+    var status: i32 = EXIT_OK
+    let files: Span<StrView> = span_from_vec<StrView>(@line.operands)
+    for i in 0..files.len
+        if not touch_one(files[i], @stamps, create, @&err)
+            status = EXIT_FAIL
+    ToolOutput.new(status, string_new(), err)

@@ -2699,6 +2699,7 @@ struct Stat
 | `sys_fstat` | `fn(fd: i32, statbuf: *u8) -> i32` | fstat |
 | `sys_lstat` | `fn(path: *u8, statbuf: *u8) -> i32` | lstat (no follow) |
 | `sys_chmod` | `fn(path: *u8, mode: i32) -> i32` | Change mode |
+| `sys_umask` | `fn(mask: i32) -> i32` | Set the creation mask; returns the previous one |
 | `sys_chown` | `fn(path: *u8, uid: i32, gid: i32) -> i32` | Change owner |
 | `sys_access` | `fn(path: *u8, mode: i32) -> i32` | Check access |
 
@@ -2914,6 +2915,7 @@ pub enum Errno
     NoSpc           # ENOSPC 28
     Pipe            # EPIPE 32
     NameTooLong     # ENAMETOOLONG 36
+    NoSys           # ENOSYS 38
     NotEmpty        # ENOTEMPTY 39
     AddrInUse       # EADDRINUSE 98
     ConnReset       # ECONNRESET 104
@@ -3237,12 +3239,16 @@ fn save(dir: StrView, name: StrView, text: StrView) -> i32
 |----------|-----------|-------------|
 | `access` | `fn(path: StrView, mode: i32) -> Result<(), Errno>` | `path` permits `mode`: `F_OK` (exists), or `R_OK` + `W_OK` + `X_OK` summed (real uid, as access(2)). Harland enforces no permission bits: an existing path permits every mode (AGAST #4959) |
 | `chdir` | `fn(path: StrView) -> Result<(), Errno>` | Change the working directory |
-| `cwd` | `fn() -> Result<String, Errno>` | The working directory, absolute |
+| `cwd` | `fn() -> Result<String, Errno>` | The working directory, absolute; Linux and Harland |
 | `rename` | `fn(from: StrView, to: StrView) -> Result<(), Errno>` | Move `from` to `to`, replacing a file there; `Err(Other(18))` (EXDEV) across filesystems. Harland (syscall 82, AGAST #4959): files only (`Err(IsDir)`), EXDEV between /var and the rest |
 | `chmod` | `fn(path: StrView, mode: i32) -> Result<(), Errno>` | Set permission bits (`493` = 0755) |
-| `symlink` | `fn(target: StrView, link: StrView) -> Result<(), Errno>` | Create `link` pointing at `target` (which need not exist) |
+| `symlink` | `fn(target: StrView, link: StrView) -> Result<(), Errno>` | Create `link` pointing at `target` (which need not exist). Harland has no symlinks: `Err(NoSys)` |
+| `hard_link` | `fn(existing: StrView, new_path: StrView) -> Result<(), Errno>` | Give the file at `existing` a second name, `new_path` (link(2)); `Err(Exist)` if `new_path` is taken. Harland has no link(2): `Err(NoSys)` |
+| `creation_mask` | `fn() -> i32` | The process's umask: the permission bits a new file is made without. Harland has no permission bits: `0` |
 | `read_link` | `fn(path: StrView) -> Result<String, Errno>` | A symlink's contents; `Err(Inval)` if `path` is not a symlink. Harland has no symlinks: `Err(Inval)` for any existing path |
-| `set_times` | `fn(path: StrView, atime: FileTime, mtime: FileTime) -> Result<(), Errno>` | Set access/modification times (follows symlinks) |
+| `set_times` | `fn(path: StrView, atime: FileTime, mtime: FileTime) -> Result<(), Errno>` | Set access/modification times (follows symlinks). Harland has no utimensat(2): `Err(NoSys)` |
+| `birth_time` | `fn(path: StrView, follow: bool) -> Result<Option<i64>, Errno>` | When the file was created, in ns since the epoch (statx(2)'s btime); `None` when the file system records none. Harland: always `None` for an existing path |
+| `fs_space` | `fn(path: StrView) -> Result<FsSpace, Errno>` | The space of the file system holding `path` (statfs(2)): `fs_type`, `block_size`, `fragment_size` (the unit of the counts), `blocks`, `free`, `available`, `files`, `files_free`. Harland has no statfs: `Err(NoSys)` |
 | `remove_dir_all` | `fn(path: StrView) -> Result<(), Errno>` | Remove a directory and everything under it; symlinks are removed, never followed. `Err(NotDir)` for a file; the first other error stops the walk |
 
 `FileTime` is `Now`, `Omit` (leave it unchanged) or `At(ns)`, nanoseconds since
@@ -3441,7 +3447,7 @@ and `Stat` from `ritzlib.sys`, and defines `SEEK_SET`, `SEEK_CUR`, `SEEK_END`.
 `stat` and `close` reach the kernel; `stat` of a file fd reports the file as
 the fd opened it (a write fd's bytes land on close), and of fds 0-2 the
 console (`S_IFCHR`). `dup`, `dup_to`, `truncate`, `chmod`, `lock`,
-`sendfile` and the nonblocking calls are `Err(Other(38))` (ENOSYS) there,
+`sendfile` and the nonblocking calls are `Err(NoSys)` there,
 and `poll` is Linux-only (Harland: `ritzlib.timedread`). `pipe` reaches
 Harland's pipe (29, #4955), whose fds also report `S_IFIFO`; on Linux it is
 `pipe2(O_CLOEXEC)`, so a program `ritzlib.command` starts holds only the ends
@@ -4387,8 +4393,9 @@ close-on-exec. A file fd is a stream on Linux only (Harland: `Err(BadF)`).
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `stdin_from` / `stdout_to` / `stderr_to` | `fn(self: @&Command, fd: @Fd)` | The child's fd 0, 1 or 2 is `fd` |
-| `memory_limit` | `fn(self: @&Command, bytes: i64)` | Cap the child's address space (RLIMIT_AS, soft and hard) before it execs; a child that reaches it fails its next allocation. Linux only: Harland's `spawn` is `Err(Other(38))` with a limit set, so a capped child never runs uncapped |
-| `spawn` | `fn(self: @Command) -> Result<Child, Errno>` | Start it: `Err(NoEnt)`, `Err(Acces)` for a program that can't run (Linux checks before forking), `Err(BadF)` for a closed stream fd |
+| `memory_limit` | `fn(self: @&Command, bytes: i64)` | Cap the child's address space (RLIMIT_AS, soft and hard) before it execs; a child that reaches it fails its next allocation. Linux only: Harland's `spawn` is `Err(NoSys)` with a limit set, so a capped child never runs uncapped |
+| `environment` | `fn(self: @&Command, entries: Span<StrView>)` | Give the child exactly `entries` (`"KEY=VALUE"` views, alive until the spawn) as its environment instead of ours. Linux only: Harland's `spawn` is `Err(NoSys)` when set, since its spawn gives every process the kernel's environment |
+| `spawn` | `fn(self: @Command) -> Result<Child, Errno>` | Start it: `Err(NoEnt)`, `Err(Acces)` for a program that can't run or a directory (Linux checks before forking), `Err(BadF)` for a closed stream fd |
 | `pid` | `fn(self: @Child) -> i32` | The child's process id |
 | `wait` | `fn(self: @&Child) -> Result<i32, Errno>` | Sleep until it exits: its exit code, 128 + n if signal n killed it; `Err(Child)` the second time |
 | `try_wait` | `fn(self: @&Child) -> Result<Option<i32>, Errno>` | `wait` that never sleeps (AGAST #4959): `Ok(Some(code))` once it has exited (collected), `Ok(None)` while it runs; `Err(Child)` once collected |
@@ -4401,6 +4408,9 @@ and `wait`s: ritz-lsp's ritz1 check, on both targets.
 |----------|-----------|-------------|
 | `find_command` | `fn(name: StrView) -> Option<String>` | Search `$PATH`, or `/usr/local/bin:/usr/bin:/bin` and the sbin dirs if it is unset or empty (Harland's processes have no `PATH`: `/bin` is searched) |
 | `find_command_in` | `fn(name: StrView, path: StrView) -> Option<String>` | Search a `:`-separated dir list: the first `dir/name` that `ritzlib.fs` `access(X_OK)` accepts; an empty component is `.`; a name with `/` comes back as is |
+
+**Constants**:
+- `COMMAND_DEFAULT_PATH` (`StrView`): the list `find_command` searches when `$PATH` is unset or empty; give it to `find_command_in` to search another environment the same way
 
 ```ritz
 import ritzlib.command
