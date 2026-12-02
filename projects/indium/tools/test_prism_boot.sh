@@ -156,12 +156,13 @@ out_file="$(boot serial "file:$WORK/serial.log")" || rc=1
 printf '%s\n' "$out_file"
 t_file="$(frame_time "$out_file")"
 
-# The shell on the pty must echo a key before Enter, and `clear` must leave
-# only a prompt: prism_session.py reports each phase on its stdout.
+# The shell on the pty must echo a key before Enter, the line editor must
+# insert at the caret, and `clear` must leave only a prompt:
+# prism_session.py reports each phase on its stdout.
 if [ "$rc" -eq 0 ]; then
-    for marker in "ECHO before Enter" "CLEAR"; do
+    for marker in "ECHO before Enter" "MIDLINE insert at the caret" "CLEAR"; do
         if ! printf '%s\n' "$out_none" | grep -qF "$marker"; then
-            echo "FAIL: the Prism terminal did not report '$marker' (AGAST #5303)" >&2
+            echo "FAIL: the Prism terminal did not report '$marker' (AGAST #5474)" >&2
             rc=1
         fi
     done
@@ -196,7 +197,7 @@ fi
 
 if [ "$rc" -eq 0 ]; then
     echo "PASS: make prism boots the Prism session, no serial console"
-    echo "PASS: the shell echoed keys before Enter and clear left only a prompt"
+    echo "PASS: the shell echoed keys before Enter, the editor inserted at the caret, and clear left only a prompt"
     echo "PASS: /bin/rz --version ran in the Prism image (serial log)"
     echo "PASS: Prism renders at ${size_none} (min ${GOP_MIN_WIDTH}x${GOP_MIN_HEIGHT})"
     echo "Prism first frame: no serial ${t_none}s; serial file ${t_file}s"

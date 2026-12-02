@@ -39,10 +39,12 @@ five bits, so Ctrl-C is `0x03`. A navigation key is its ANSI sequence:
 | Left | `ESC [ D` | Page Down | `ESC [ 6 ~` |
 | Insert | `ESC [ 2 ~` | Delete | `ESC [ 3 ~` |
 
-Set 1 is what a translated controller delivers (`E0` prefixes an extended
-key); set 2 is decoded too, and its extended navigation codes are mapped to
-the same sequences. A break sends nothing: a key is one press, never a
-release.
+With Shift held, Home and End send `ESC [ 1 ; 2 H` / `ESC [ 1 ; 2 F` and
+Page Up/Down `ESC [ 5 ; 2 ~` / `ESC [ 6 ; 2 ~`, the forms a terminal keeps for
+its scrollback. Set 1 is what a translated controller delivers (`E0` prefixes
+an extended key); set 2 is decoded too, and its extended navigation codes are
+mapped to the same sequences. A break sends nothing: a key is one press,
+never a release.
 
 ## Ctrl-C
 
@@ -63,25 +65,32 @@ children (`TTY_FG_CHILDREN`) before it turns ISIG back on, so the command it
 is about to run is covered. The marked process exits at its next return to
 user, exactly as a driver death does; `proc_mark_exit_as` carries the status.
 
-## Up and Down at the prompt
+## The prompt line editor
 
 Prism's session runs one interactive `/bin/rzsh` on a pty, so the line
-editor at the prompt is rzsh's. Every key, `ESC [ A` / `ESC [ B` included,
-goes to the master and the shell's editor recalls the entered lines. Prism
-reads only the scrollback keys from the same bytes (`session/desk.ritz`):
-`ESC [ 5 ; 2 ~` and Home/End move the emulator's viewport. While a program
-runs, the shell hands it the same terminal, so the program's own editor
-sees the keys.
+editor at the prompt is rzsh's. Every key goes to the master: Up/Down
+(`ESC [ A` / `ESC [ B`) recall the entered lines, and Left/Right
+(`ESC [ C` / `ESC [ D`) move the caret through the line while Home/End
+(`ESC [ H` / `ESC [ F`) reach its ends, so a byte typed or backspaced in the
+middle edits there and Delete removes the byte at the caret. Prism reads
+only the scrollback keys from the same bytes (`session/desk.ritz`): the
+Shift forms `ESC [ 5 ; 2 ~`, `ESC [ 6 ; 2 ~`, `ESC [ 1 ; 2 H` and
+`ESC [ 1 ; 2 F` move the emulator's viewport. The plain Home/End are the
+editor's, not the viewport's. While a program runs, the shell hands it the
+same terminal, so the program's own editor sees the keys.
 
 ## Where this is checked
 
 - `projects/harland/test/test_i8042_decode.ritz`: set-1 and set-2
-  navigation keys and their breaks.
+  navigation keys and their breaks, and the Shift-modified scroll forms.
+- `projects/rzsh/test/test_editor.ritz`: Left/Right/Home/End move the caret
+  and typing, Backspace and Delete edit at it, including mid-line.
 - `projects/ritz/ritz0/tests/test_harland_pty.py`: a pty's foreground, and
   ISIG turning `0x03` into an interrupt (and echoing `^C`).
-- `projects/prism/test/test_session.ritz`: the login, and the terminal
-  drawing the shell's stream and reading its scroll keys.
+- `projects/prism/test/test_term.ritz`: the terminal reads only the Shift
+  scroll sequences, leaving plain Home/End to the program.
 - `projects/indium/tools/test_prism_boot.sh`: boots the real Prism image
   and, in `prism_session.py`, types keys and requires them before Enter,
+  types `echo xyz`, presses Left twice, inserts an `a` and requires `xayz`,
   runs `clear`, runs `sleep 100` then sends Ctrl-C and requires the prompt
   back, then presses Up and requires the line recalled.
