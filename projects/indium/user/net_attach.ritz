@@ -1,75 +1,30 @@
-# The attach prologue indium's ring-3 net tools share (AGAST #4751)
+# The link and address records and the usage line indium's ring-3 net
+# tools share
 #
-# harland docs/RING2_NET.md "Ring-3 tools": ping, udp-send and udp-recv
-# each call NetAttach (228), ShmMap (227) and NetAddr (225), then harland's
-# libnet calls on the mapped exchange. NetAttach or NetAddr answering
-# Errno.NoDev ends the program before it publishes a request. This module
-# is those three calls and NetInfo's MTU; net_tool.ritz is the reporting
-# and net_addr.ritz the address and port parsing (host-compilable, unlike
-# this module: its syscall numbers are Harland's). The net_* calls are
-# libnet's and are not wrapped again.
-#
-# This module does not import libnet.client: a module that does sees its
-# BindResult, SendResult, ... enums, and a bare `Err(x)` there builds one of
-# those rather than a Result (AGAST #2039), so the Result-returning calls
-# live here.
-#
-# Errors are the negative errno numbers RING2_NET.md and libnet use
-# (libnet.client's ERRNO_*); ritzlib's Errno does not carry NoDev or NFile.
+# harland docs/RING2_NET.md "Ring-3 tools". Attaching to the exchange and
+# waking and parking on it are libnet.attach's; this module is the NetInfo
+# (224) and NetAddr (225) snapshots the tools report, NetInfo's MTU, the
+# yield a tool that does not park waits with, and the usage line.
+# net_tool.ritz is the reporting and net_addr.ritz the address and port
+# parsing (host-compilable, unlike this module: its syscall numbers are
+# Harland's).
 #
 # Waiting: libnet never blocks. udp-send and udp-recv do not park in
 # ShmWait (229), so a tool told Pending yields once and calls again
-# (wait_round). ping and udp-echo park instead (wait_data): ping's probes
-# are timed by CLOCK_MONOTONIC (ritzlib.timer), and a probe's deadline is
-# the ShmWait deadline, while udp-echo's round trips are measured; a yield
-# loop would add switches that are the tool's, not the path's.
-#
-# The wake is the tool's (AGAST #4752): libnet makes no syscalls, so after
-# a call that published a request (NetExchange.take_published) the tool
-# posts DATA on its exchange (wake_service). netd parks on that bit; a
-# request without it sat on the ring until netd's 60 s idle deadline.
+# (wait_round). ping and udp-echo park instead (libnet.attach's
+# wait_data): ping's probes are timed by CLOCK_MONOTONIC (ritzlib.timer),
+# and a probe's deadline is the ShmWait deadline, while udp-echo's round
+# trips are measured; a yield loop would add switches that are the tool's,
+# not the path's.
 
-import ritzlib.sys { syscall0, syscall1, syscall2, sys_yield, SYS_NET_ATTACH, SYS_SHM_MAP, SYS_SHM_NOTIFY, SYS_SHM_WAIT, SYS_NET_ADDR, SYS_NET_INFO }
+import ritzlib.sys { syscall1, sys_yield, SYS_NET_ADDR, SYS_NET_INFO }
 import ritzlib.option
-import ritzlib.result
 import ritzlib.strview { StrView }
 import driver_abi.link { NetInfo, NetAddr }
-import driver_abi.wait { EVENT_DATA, WaitSource, WaitEvent, WaitRequest }
 
 # A usage error's exit status. A failed call exits with its errno's
 # magnitude instead (net_tool.fail).
 pub const EXIT_USAGE: i32 = 2
-
-# Which call of net_attach failed, and its negative errno.
-pub struct AttachError
-    call: StrView
-    errno: i32
-
-# What a tool attached to: the exchange handle NetAttach returned (the
-# one wake_service posts to), the mapped exchange region
-# (APP_REGION_SIZE bytes at this address) and the lease NetAddr copied
-# out.
-pub struct Attached
-    handle: u64
-    region: u64
-    lease: NetAddr
-
-# NetAttach (228), ShmMap (227), NetAddr (225), in the spec's order.
-# Ok(the region and lease), or the first call that failed; nothing has
-# been published either way. The caller resets its NetExchange onto the
-# region (libnet.ring's app_req_ring / app_ev_ring).
-pub fn net_attach() -> Result<Attached, AttachError>
-    let handle: i64 = syscall0(SYS_NET_ATTACH)
-    if handle < 0
-        return Err(AttachError { call: "NetAttach", errno: handle as i32 })
-    let region: i64 = syscall1(SYS_SHM_MAP, handle)
-    if region < 0
-        return Err(AttachError { call: "ShmMap", errno: region as i32 })
-    var lease: NetAddr
-    let rc: i64 = syscall1(SYS_NET_ADDR, @&lease as i64)
-    if rc < 0
-        return Err(AttachError { call: "NetAddr", errno: rc as i32 })
-    Ok(Attached { handle: handle as u64, region: region as u64, lease: lease })
 
 # The link record NetInfo (224) copies, or None while no driver has
 # published one (Errno.NoDev).
@@ -103,33 +58,9 @@ pub fn link_mtu() -> Option<u32>
         Some(info) => Some(info.mtu)
         None => None
 
-# Wake the service for `published` new requests on exchange `handle`
-# (RING2_NET.md "Datagram send": store the request write_idx, then
-# ShmNotify DATA). Nothing to post when none were published. A refused
-# notify (the service is gone) needs no handling here: the next libnet
-# call sees the peer close.
-pub fn wake_service(handle: u64, published: u32)
-    if published > 0
-        syscall2(SYS_SHM_NOTIFY, handle as i64, EVENT_DATA as i64)
-
 # One wait for a Pending call: yield the CPU, then the caller calls again.
 pub fn wait_round()
     sys_yield()
-
-# Park until the service posts DATA on exchange `handle` (an event or a
-# reply is on the event ring) or `deadline_ms` passes: one ShmWait (229)
-# listing that exchange alone. A post that came before the wait is latched,
-# so a datagram that arrived between the caller's empty net_recv_from and
-# this wait still wakes it. The caller calls libnet again either way; an
-# errno (the exchange is gone) shows up there as the peer's close.
-pub fn wait_data(handle: u64, deadline_ms: u64)
-    var source: WaitSource = WaitSource { handle: handle, mask: EVENT_DATA, _pad: 0 }
-    var event: WaitEvent = WaitEvent { handle: 0, bits: 0, _pad: 0 }
-    var req: WaitRequest = WaitRequest {
-        sources: @source, source_count: 1, out_cap: 1, out: @event,
-        deadline: deadline_ms, out_count: 0, _pad: 0
-    }
-    syscall1(SYS_SHM_WAIT, @&req as i64)
 
 # Print the usage line on stderr and return the usage exit status.
 pub fn usage_error(usage: StrView) -> i32

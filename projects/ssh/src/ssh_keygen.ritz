@@ -21,12 +21,12 @@ import ritzlib.fs {
 import ritzlib.gvec { Vec }
 import ritzlib.io { eprints, prints }
 import ritzlib.os.env { env_get, env_get_or }
-import ritzlib.process { process_id }
+import ritzlib.hex { hex_encode }
+import ritzlib.random { random_fill }
 import ritzlib.span { Span, span_from_strview, span_from_vec, span_of_bytes }
-import ritzlib.string { String, string_from_i64, string_new }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
-import ritzlib.sys { ECHO, Termios }
-import ritzlib.term { TcsetWhen, tcgetattr, tcsetattr }
+import ritzlib.termsession { EchoOff, term_echo_off }
 
 import ssh.cli { wants_help }
 import ssh.keyfile {
@@ -48,7 +48,6 @@ const DEFAULT_FILE: StrView = "id_ed25519"
 const ARMOR_BEGIN: StrView = "-----BEGIN OPENSSH PRIVATE KEY-----"
 const NOT_MATCHING: StrView = "Passphrases do not match.  Try again."
 const CANNOT_READ: StrView = "cannot read key file"
-const NO_ECHO_MASK: u32 = 0xFFFFFFFF ^ ECHO
 
 fn build_spec() -> ArgSpec
     var spec = argspec_new("ssh-keygen", "Create, inspect and change OpenSSH ed25519 keys.")
@@ -381,28 +380,22 @@ fn read_line() -> String
             Err(_) => break
     out
 
-# Print `prompt`, read a line with echo off when stdin is a terminal, then
-# restore the terminal and end the line.
+# Print `prompt` and read a line, with echo off while stdin is a terminal,
+# then end the line.
 fn read_passphrase(prompt: StrView) -> String
     eprints(prompt)
-    var saved: Termios
-    var quieted: bool = false
-    match tcgetattr(0)
-        Ok(original) =>
-            saved = original
-            var quiet: Termios = original
-            quiet.c_lflag = quiet.c_lflag & NO_ECHO_MASK
-            match tcsetattr(0, @quiet, TcsetWhen.Now)
-                Ok(_) => quieted = true
-                Err(_) => pass
-        Err(_) => pass
-    let line: String = read_line()
-    if quieted
-        match tcsetattr(0, @saved, TcsetWhen.Now)
-            Ok(_) => pass
-            Err(_) => pass
+    let line: String = read_line_quietly()
     eprints("\n")
     line
+
+# One line from stdin; echo stays off until the guard drops on return. A
+# pipe or file has no echo to turn off.
+fn read_line_quietly() -> String
+    match term_echo_off(fd_stdin().raw())
+        Ok(quiet) =>
+            let guard: EchoOff = quiet
+            read_line()
+        Err(_) => read_line()
 
 # ============================================================================
 # Files
@@ -432,10 +425,12 @@ fn read_key_file(path: StrView) -> Option<String>
 # directory: a rename then replaces `path` atomically and never exposes a
 # readable key. The scratch directory is removed on every path.
 fn write_private(path: StrView, content: StrView) -> Result<(), Errno>
+    var tag: [8]u8
+    random_fill(span_of_bytes<[8]u8>(@&tag))?
     var scratch: String = String.from(path)
     scratch.push_str(".tmp.")
-    let pid: String = string_from_i64(process_id() as i64)
-    scratch.push_string(@pid)
+    let suffix: String = hex_encode(span_of_bytes<[8]u8>(@&tag))
+    scratch.push_string(@suffix)
     mkdir(scratch.as_view(), MODE_PRIVATE_DIR)?
     defer remove_dir_all(scratch.as_view())
     let inside: String = path_join(scratch.as_view(), "key")

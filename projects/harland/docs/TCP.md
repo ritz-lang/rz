@@ -33,6 +33,7 @@ imports).
 | `netstack/src/tcp/table.ritz` | The connection table: 4-tuple lookup, the RST for no connection, listeners, ephemeral-port assignment | T2 (T3 adds accept) |
 | `net_abi/src/app.ritz` | The stream request and event kinds (section 2) | T3 |
 | `libnet/src/tcp.ritz` | `TcpStream` and `TcpListener` over the app exchange (section 6) | T3 |
+| `libnet/src/attach.ritz` | `net_attach`, the ShmNotify wake and ShmWait park, and `ExchangeWait`, the Harland `NetWait` the waiting TCP calls use (section 6) | #5164 (S10) |
 
 The state machine never blocks and never owns a thread. Its three entry
 points are pure functions of the connection's state, the input and the
@@ -295,6 +296,32 @@ full, and the caller waits for `EV_WRITABLE`; it is not an error.
 remote end. Dropping a stream or a listener publishes `APP_CLOSE` for its
 handle, best effort: a drop cannot wait on a full request ring, and the
 service reaps every handle when the attachment detaches.
+
+A program with nothing else to do meanwhile uses the waiting forms. Each
+loops on the call above, wakes the service after a request and parks
+between tries through a `NetWait`, up to its timeout:
+
+```text
+pub trait NetWait
+    fn wake(self: @&Self, published: u32)   # ShmNotify DATA when published > 0
+    fn park(self: @&Self, ms: u64)          # ShmWait on the exchange, at most ms
+    fn now_ms(self: @Self) -> u64           # the monotonic clock
+
+# Err(TimedOut) when the handshake has not completed by the deadline.
+pub fn tcp_connect_within<W: NetWait>(ex: @&NetExchange, wait: @&W, addr: SocketAddr, timeout_ms: u64) -> Result<TcpStream, NetError>
+# Err(TimedOut) when the ring has not taken every byte by the deadline.
+pub fn tcp_write_all_within<W: NetWait>(stream: @TcpStream, wait: @&W, bytes: [u8], timeout_ms: u64) -> Result<(), NetError>
+# Ok(Some(0)) is EOF, Ok(None) is nothing by the deadline; 0 tries once.
+pub fn tcp_read_within<W: NetWait>(stream: @TcpStream, wait: @&W, buf: [u8], timeout_ms: u64) -> Result<Option<i64>, NetError>
+```
+
+`libnet/src/attach.ritz` is Harland's side: `net_attach()` (NetAttach,
+then ShmMap) gives the exchange's handle and region, `wake_service` and
+`wait_data` are the ShmNotify and ShmWait above, and
+`Attached.waiter()` is the `ExchangeWait` that implements `NetWait` with
+them. Its syscalls are Harland's, so the hosted archive the host tests
+link leaves it out; a test's `NetWait` is a scripted service
+(`libnet/test/test_tcp_wait.ritz`).
 
 No HTTP, TLS or DNS is defined here. DNS stays an application on UDP, as
 `RING2_NET.md` already says.

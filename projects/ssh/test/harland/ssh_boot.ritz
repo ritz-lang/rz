@@ -1,0 +1,348 @@
+# ssh_boot: /bin/ssh-keygen on Harland, booted as /bin/init by
+# projects/harland/tools/test_ssh_boot.sh, which reads its "[ssh_boot]"
+# lines on the serial console.
+#
+# The key is k in the temporary directory, /tmp on Harland.
+#
+#   keygen       `ssh-keygen -t ed25519 -N '' -f /tmp/k` exits 0 and writes
+#                /tmp/k (an OpenSSH private key) and /tmp/k.pub
+#   public       `ssh-keygen -y -f /tmp/k` prints the key line /tmp/k.pub
+#                holds
+#   fingerprint  `ssh-keygen -l -f /tmp/k.pub` prints a `256 SHA256:` line
+#   kex          ssh.transport, over libnet TCP to the host's throwaway sshd
+#                (10.0.2.2 through QEMU's user network), completes the key
+#                exchange with the host key pinned to the one the host
+#                generated: the guest verified sshd's real key
+#   mismatch     the same handshake with /tmp/k.pub pinned instead is
+#                refused with HostKeyMismatch
+#
+# The key line and the fingerprint line go out as "[ssh_boot] PUB <line>" and
+# "[ssh_boot] FP <line>", so the host can check them with its own OpenSSH.
+# The host gives the sshd's port and known_hosts line as /etc/ssh_boot/port
+# and /etc/ssh_boot/known_hosts; without them (no sshd on the host) the two
+# network checks are a stated SKIP. Then "[ssh_boot] ALL PASSED" or
+# "[ssh_boot] FAILED", and init's exit powers the machine off.
+
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, Pipe, pipe }
+import ritzlib.fs { path_exists, path_join, read_file, temp_dir }
+import ritzlib.gvec { Vec }
+import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
+import ritzlib.random { random_fill }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.timer { now_millis }
+
+import cryptosec.crypto_error { CryptoError }
+import libnet.attach { Attached, ExchangeWait, net_attach }
+import libnet.client { NetExchange }
+import libnet.error { NetError }
+import libnet.records { net_addr }
+import libnet.ring { app_ev_ring, app_req_ring }
+import libnet.tcp { TcpStream, tcp_connect_within, tcp_read_within, tcp_write_all_within }
+import ssh.known_hosts { ParseResult, parse }
+import ssh.transport { HostPolicy, Rng, Transport, TransportError, TransportEvent, start }
+
+const KEYGEN: StrView = "/bin/ssh-keygen"
+const KEY_NAME: StrView = "k"
+const PRIVATE_ARMOR: StrView = "-----BEGIN OPENSSH PRIVATE KEY-----"
+const PUBLIC_PREFIX: StrView = "ssh-ed25519 "
+const FINGERPRINT_PREFIX: StrView = "256 SHA256:"
+
+const SERVER: [4]u8 = [10, 0, 2, 2]     # the host, through QEMU's user network
+const SERVER_NAME: StrView = "10.0.2.2"
+const PORT_FILE: StrView = "/etc/ssh_boot/port"
+const KNOWN_HOSTS_FILE: StrView = "/etc/ssh_boot/known_hosts"
+
+# One connect, write or read may wait this long.
+const IO_TIMEOUT_MS: u64 = 30000
+# How long netd may take to hold a DHCP lease.
+const SERVICE_WAIT_MS: i64 = 60000
+const READ_BYTES: i64 = 4096
+# A key exchange is a handful of round trips; more is a stuck one.
+const MAX_ROUNDS: i64 = 64
+
+const EXIT_PASSED: i32 = 0
+const EXIT_FAILED: i32 = 1
+
+# What a run of /bin/ssh-keygen printed and how it exited.
+struct Run
+    code: i32
+    out: String
+    err: String
+
+# The exchange with netd: a global, as NetExchange is over 1 MiB.
+var g_exchange: NetExchange
+
+# GetRandom, as the transport's random source.
+struct GuestRng
+
+impl Rng for GuestRng
+    fn fill(self: @&GuestRng, buf: [u8]) -> Result<(), CryptoError>
+        match random_fill(buf)
+            Ok(_) => Ok(())
+            Err(_) => Err(CryptoError.RandomFailed)
+
+# Why a handshake with sshd did not complete.
+enum HandshakeError
+    Net(NetError)
+    Transport(TransportError)
+    Start(TransportError)       # the transport could not queue its first bytes
+    Closed                      # sshd closed the connection mid-exchange
+    Stuck                       # MAX_ROUNDS without completing
+
+impl HandshakeError
+    fn describe(self: HandshakeError) -> StrView
+        match self
+            Net(_) => "the TCP connection failed"
+            Transport(e) => e.describe()
+            Start(e) => e.describe()
+            Closed => "sshd closed the connection"
+            Stuck => "the key exchange did not complete"
+
+# Where the guest's key pair lives.
+struct KeyPaths
+    private: String
+    public: String
+
+# k and k.pub in the temporary directory, or None when there is none.
+fn key_paths() -> Option<KeyPaths>
+    let dir: StrView = match temp_dir()
+        Ok(found) => found
+        Err(_) => return None
+    let private: String = path_join(dir, KEY_NAME)
+    var public: String = String.from(private.as_view())
+    public.push_str(".pub")
+    Some(KeyPaths { private: private, public: public })
+
+# The checks' tally: how many failed.
+struct Report
+    failed: i32
+
+impl Report
+    fn pass(self: @&Report, name: StrView)
+        print("[ssh_boot] PASS {name}\n")
+
+    fn fail(self: @&Report, name: StrView, why: StrView)
+        print("[ssh_boot] FAIL {name}: {why}\n")
+        self.failed += 1
+
+# Run /bin/ssh-keygen with `args` (args[0] is argv[0]), its stdout and
+# stderr read to EOF.
+fn keygen(args: Span<StrView>) -> Result<Run, Errno>
+    var out: Pipe = pipe()?
+    var err: Pipe = pipe()?
+    var cmd: Command = command(KEYGEN, args)
+    cmd.stdout_to(@out.write)
+    cmd.stderr_to(@err.write)
+    let started: Result<Child, Errno> = cmd.spawn()
+    out.write.close()
+    err.write.close()
+    var child: Child = started?
+    # Both outputs are a few lines: stdout fits the pipe while stderr drains.
+    var err_text: String = string_new()
+    err.read.read_to_end(@&err_text)?
+    var out_text: String = string_new()
+    out.read.read_to_end(@&out_text)?
+    let code: i32 = child.wait()?
+    Ok(Run { code: code, out: out_text, err: err_text })
+
+# A run that exited 0, or None after reporting why `name` failed.
+fn ran_ok(report: @&Report, name: StrView, args: Span<StrView>) -> Option<Run>
+    match keygen(args)
+        Ok(run) =>
+            if run.code == 0
+                return Some(run)
+            print("[ssh_boot] {name}: exit {run.code}, stderr: {run.err.as_view()}\n")
+            report.fail(name, "ssh-keygen exited non-zero")
+            None
+        Err(error) =>
+            print("[ssh_boot] {name}: errno {error.code()}\n")
+            report.fail(name, "ssh-keygen did not run")
+            None
+
+fn check_keygen(report: @&Report, keys: @KeyPaths)
+    let args: [7]StrView = ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", keys.private.as_view()]
+    match ran_ok(report, "keygen", @args)
+        Some(_) => pass
+        None => return
+    let private: String = match read_file(keys.private.as_view())
+        Ok(text) => text
+        Err(_) => return report.fail("keygen", "no private key file")
+    if not private.as_view().starts_with(PRIVATE_ARMOR)
+        return report.fail("keygen", "the private key file is not an OpenSSH private key")
+    if not path_exists(keys.public.as_view())
+        return report.fail("keygen", "no .pub file")
+    report.pass("keygen")
+
+fn check_public(report: @&Report, keys: @KeyPaths)
+    let stored: String = match read_file(keys.public.as_view())
+        Ok(text) => text
+        Err(_) => return report.fail("public", "no .pub file")
+    let line: StrView = stored.as_view().trim()
+    print("[ssh_boot] PUB {line}\n")
+    if not line.starts_with(PUBLIC_PREFIX)
+        return report.fail("public", "the .pub file is not an ssh-ed25519 key line")
+    let args: [4]StrView = ["ssh-keygen", "-y", "-f", keys.private.as_view()]
+    let run: Run = match ran_ok(report, "public", @args)
+        Some(found) => found
+        None => return
+    if not run.out.as_view().trim().eq(line)
+        return report.fail("public", "-y does not print the line the .pub file holds")
+    report.pass("public")
+
+fn check_fingerprint(report: @&Report, keys: @KeyPaths)
+    let args: [4]StrView = ["ssh-keygen", "-l", "-f", keys.public.as_view()]
+    let run: Run = match ran_ok(report, "fingerprint", @args)
+        Some(found) => found
+        None => return
+    let line: StrView = run.out.as_view().trim()
+    print("[ssh_boot] FP {line}\n")
+    if not line.starts_with(FINGERPRINT_PREFIX)
+        return report.fail("fingerprint", "-l does not print a `256 SHA256:` line")
+    report.pass("fingerprint")
+
+# ============================================================================
+# The key exchange with the host's sshd
+# ============================================================================
+
+fn net(error: NetError) -> HandshakeError
+    HandshakeError.Net(error)
+
+# Connect to sshd and run the transport to KeyEstablished under `policy`.
+fn handshake(wait: @&ExchangeWait, port: u16, policy: HostPolicy) -> Result<Transport<GuestRng>, HandshakeError>
+    let addr: SocketAddr = SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets(SERVER)), port)
+    let stream: TcpStream = match tcp_connect_within(@&g_exchange, wait, addr, IO_TIMEOUT_MS)
+        Ok(connected) => connected
+        Err(e) => return Err(net(e))
+    var transport: Transport<GuestRng> = match start(GuestRng {}, policy, 0)
+        Ok(started) => started
+        Err(e) => return Err(HandshakeError.Start(e))
+    var chunk: [READ_BYTES]u8
+    for _ in 0..MAX_ROUNDS
+        let out: Vec<u8> = transport.take_output()
+        if out.len() > 0
+            match tcp_write_all_within(@stream, wait, span_from_vec<u8>(@out), IO_TIMEOUT_MS)
+                Ok(_) => pass
+                Err(e) => return Err(net(e))
+        if transport.established()
+            return Ok(transport)
+        let got: Option<i64> = match tcp_read_within(@stream, wait, @&chunk, IO_TIMEOUT_MS)
+            Ok(read) => read
+            Err(e) => return Err(net(e))
+        let n: i64 = match got
+            Some(count) => count
+            None => return Err(net(NetError.TimedOut))
+        if n == 0
+            return Err(HandshakeError.Closed)
+        let arrived: [u8] = @chunk
+        transport.feed(arrived[0..n])
+        match transport.advance(0)
+            Ok(_) => pass
+            Err(e) => return Err(HandshakeError.Transport(e))
+    Err(HandshakeError.Stuck)
+
+# True once netd holds a lease, asked until SERVICE_WAIT_MS has passed. It
+# polls the clock rather than sleeping: ritzlib.time's fmt.Writer and
+# ssh.wire.Writer collide on the method symbol `Writer_len` in one link.
+fn network_up() -> bool
+    let deadline: i64 = now_millis() + SERVICE_WAIT_MS
+    while now_millis() < deadline
+        match net_addr()
+            Ok(record) =>
+                if record.configured != 0
+                    return true
+            Err(_) => pass
+    false
+
+# The sshd port the host left in PORT_FILE.
+fn sshd_port() -> Option<u16>
+    let text: String = match read_file(PORT_FILE)
+        Ok(found) => found
+        Err(_) => return None
+    match text.as_view().trim().parse_i64()
+        Some(n) =>
+            if n < 1 or n > 65535
+                return None
+            Some(n as u16)
+        None => None
+
+# A known_hosts line pinning the guest's own key for the host's sshd.
+fn wrong_pin(port: u16, keys: @KeyPaths) -> Option<String>
+    let own: String = match read_file(keys.public.as_view())
+        Ok(text) => text
+        Err(_) => return None
+    var line: String = string_new()
+    format_into(@&line, "[{SERVER_NAME}]:{port} {own.as_view().trim()}\n")
+    Some(line)
+
+fn check_network(report: @&Report, keys: @KeyPaths)
+    let port: u16 = match sshd_port()
+        Some(found) => found
+        None =>
+            print("[ssh_boot] SKIP kex, mismatch: no {PORT_FILE}: the host has no sshd\n")
+            return
+    let pinned_text: String = match read_file(KNOWN_HOSTS_FILE)
+        Ok(text) => text
+        Err(_) => return report.fail("kex", "no /etc/ssh_boot/known_hosts")
+    if not network_up()
+        return report.fail("kex", "netd holds no lease")
+    let attached: Attached = match net_attach()
+        Ok(a) => a
+        Err(e) =>
+            print("[ssh_boot] attach: {e.call()} errno {e.errno().code()}\n")
+            return report.fail("kex", "cannot attach to netd")
+    g_exchange.init(app_req_ring(attached.region), app_ev_ring(attached.region))
+    var wait: ExchangeWait = attached.waiter()
+    check_kex(report, @&wait, port, pinned_text.as_view())
+    check_mismatch(report, @&wait, port, keys)
+
+fn check_kex(report: @&Report, wait: @&ExchangeWait, port: u16, pinned_text: StrView)
+    let pinned: ParseResult = parse(pinned_text)
+    let policy: HostPolicy = HostPolicy.Pinned { host: SERVER_NAME, port: port as i64, entries: @pinned.entries }
+    var transport: Transport<GuestRng> = match handshake(wait, port, policy)
+        Ok(done) => done
+        Err(e) => return report.fail("kex", e.describe())
+    print("[ssh_boot] SERVER {transport.server_identification()}\n")
+    loop
+        match transport.next()
+            Some(event) =>
+                match event
+                    TransportEvent.HostKeyUnknown(_) =>
+                        return report.fail("kex", "the pinned host key was not found")
+                    _ => pass
+            None => break
+    report.pass("kex")
+
+fn check_mismatch(report: @&Report, wait: @&ExchangeWait, port: u16, keys: @KeyPaths)
+    let text: String = match wrong_pin(port, keys)
+        Some(line) => line
+        None => return report.fail("mismatch", "no .pub file to pin")
+    let pinned: ParseResult = parse(text.as_view())
+    let policy: HostPolicy = HostPolicy.Pinned { host: SERVER_NAME, port: port as i64, entries: @pinned.entries }
+    match handshake(wait, port, policy)
+        Ok(_) => report.fail("mismatch", "a wrong pinned key was accepted")
+        Err(e) =>
+            match e
+                HandshakeError.Transport(error) =>
+                    match error
+                        TransportError.HostKeyMismatch(_) => report.pass("mismatch")
+                        _ => report.fail("mismatch", error.describe())
+                _ => report.fail("mismatch", e.describe())
+
+pub fn main(args: Span<StrView>) -> i32
+    var report: Report = Report { failed: 0 }
+    match key_paths()
+        Some(keys) =>
+            check_keygen(@&report, @keys)
+            check_public(@&report, @keys)
+            check_fingerprint(@&report, @keys)
+            check_network(@&report, @keys)
+        None => report.fail("keygen", "no temporary directory")
+    if report.failed != 0
+        print("[ssh_boot] FAILED\n")
+        return EXIT_FAILED
+    print("[ssh_boot] ALL PASSED\n")
+    EXIT_PASSED

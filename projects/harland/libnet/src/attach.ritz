@@ -1,0 +1,98 @@
+# attach: a ring-3 program's exchange with the network service (Harland)
+#
+# harland docs/RING2_NET.md "Ring-3 tools": NetAttach (228) and ShmMap (227)
+# give a program its exchange, which libnet.client's NetExchange is then
+# reset onto (libnet.ring's app_req_ring / app_ev_ring). libnet's calls
+# make no syscalls, so the program wakes the service after a call that
+# published a request (wake_service: ShmNotify DATA, 230) and parks for its
+# answer (wait_data: ShmWait, 229). ExchangeWait is those two and the
+# monotonic clock as libnet.tcp's NetWait, for the waiting TCP calls.
+
+import ritzlib.errno { Errno, errno_from_raw }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import ritzlib.sys
+import ritzlib.timer { now_millis }
+import driver_abi.wait { EVENT_DATA, WaitSource, WaitEvent, WaitRequest }
+import libnet.tcp { NetWait }
+
+# Which call of net_attach failed, with its errno: Other(19), ENODEV,
+# while no network service runs.
+pub enum AttachError
+    Attach(Errno)               # NetAttach (228)
+    Map(Errno)                  # ShmMap (227)
+
+impl AttachError
+    # The name of the call that failed, for a report.
+    pub fn call(self: AttachError) -> StrView
+        match self
+            Attach(_) => "NetAttach"
+            Map(_) => "ShmMap"
+
+    # The errno the call returned.
+    pub fn errno(self: AttachError) -> Errno
+        match self
+            Attach(e) => e
+            Map(e) => e
+
+# The exchange a program attached to: the handle NetAttach returned (the
+# one wake_service posts to) and the mapped region (APP_REGION_SIZE bytes
+# at this address).
+pub struct Attached
+    handle: u64
+    region: u64
+
+impl Attached
+    # The NetWait that wakes and parks on this exchange.
+    pub fn waiter(self: @Attached) -> ExchangeWait
+        ExchangeWait { handle: self.handle }
+
+# NetAttach (228) then ShmMap (227). Ok(the handle and region), or the
+# first call that failed; nothing has been published either way.
+pub fn net_attach() -> Result<Attached, AttachError>
+    let handle: i64 = syscall0(SYS_NET_ATTACH)
+    if handle < 0
+        return Err(AttachError.Attach(errno_from_raw(handle as i32)))
+    let region: i64 = syscall1(SYS_SHM_MAP, handle)
+    if region < 0
+        return Err(AttachError.Map(errno_from_raw(region as i32)))
+    Ok(Attached { handle: handle as u64, region: region as u64 })
+
+# Wake the service for `published` new requests on exchange `handle`
+# (RING2_NET.md "Datagram send": store the request write_idx, then
+# ShmNotify DATA). Nothing to post when none were published. A refused
+# notify (the service is gone) needs no handling here: the next libnet
+# call sees the peer close.
+pub fn wake_service(handle: u64, published: u32)
+    if published > 0
+        syscall2(SYS_SHM_NOTIFY, handle as i64, EVENT_DATA as i64)
+
+# Park until the service posts DATA on exchange `handle` (an event or a
+# reply is on the event ring) or `deadline_ms` passes: one ShmWait (229)
+# listing that exchange alone. A post that came before the wait is latched,
+# so a datagram that arrived between the caller's empty net_recv_from and
+# this wait still wakes it. The caller calls libnet again either way; an
+# errno (the exchange is gone) shows up there as the peer's close.
+pub fn wait_data(handle: u64, deadline_ms: u64)
+    var source: WaitSource = WaitSource { handle: handle, mask: EVENT_DATA, _pad: 0 }
+    var event: WaitEvent = WaitEvent { handle: 0, bits: 0, _pad: 0 }
+    var req: WaitRequest = WaitRequest {
+        sources: @source, source_count: 1, out_cap: 1, out: @event,
+        deadline: deadline_ms, out_count: 0, _pad: 0
+    }
+    # Sound: the kernel reads `source` and writes `event`, both outliving the call.
+    syscall1(SYS_SHM_WAIT, @&req as i64)
+
+# Waking and parking on one attached exchange.
+pub struct ExchangeWait
+    handle: u64
+
+impl NetWait for ExchangeWait
+    fn wake(self: @&ExchangeWait, published: u32)
+        wake_service(self.handle, published)
+
+    fn park(self: @&ExchangeWait, ms: u64)
+        wait_data(self.handle, ms)
+
+    fn now_ms(self: @ExchangeWait) -> u64
+        now_millis() as u64

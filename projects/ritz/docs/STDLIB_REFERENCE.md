@@ -4603,6 +4603,7 @@ program as `Key.Ctrl('c')`. `Errno` comes with the import.
 |------|-----------|-------------|
 | `term_enter_raw` | `fn(fd: i32) -> Result<TermSession, Errno>` | Raw mode; the session restores the saved attributes when dropped. `.restore()`, `.resume()`, `.is_raw()`, `.fd()` |
 | `term_state_raw` | `fn(fd: i32) -> Result<TermState, Errno>` | The same with no drop, for a module-level owner (a global is never dropped): restore it by hand |
+| `term_echo_off` | `fn(fd: i32) -> Result<EchoOff, Errno>` | Echo off, line editing and signal keys kept, until the guard is dropped: a passphrase prompt. `.fd()`. Err(ENOTTY) for a pipe or file |
 | `key_reader` | `fn(fd: i32) -> KeyReader` | `.read_key() -> Result<Key, InputEnd>`, one byte per read. After an incomplete sequence it waits `escape_timeout_ms` (default `ESCAPE_TIMEOUT_MS`, 25) for the rest through `timedread.read_timeout`, so a lone ESC is `Key.Escape` without the next keystroke, on Linux and Harland. `.take_overruns() -> u32`: input bytes the terminal dropped since the last call (Harland's console with its 16 KiB queue full; 0 on Linux), for the program to report |
 | `key_decoder` | `fn() -> KeyDecoder` | The byte-at-a-time decoder: `.feed(b) -> Option<Key>`, `.take_held()` (ESC then `x` is two keys), `.pending()`, `.flush()` (what a timeout does), `.reset()` |
 | `Key` | enum | `Char(u32)` (UTF-8 decoded), `Ctrl(u8)` (the lower-case letter), `Enter`, `Tab`, `Backspace`, `Escape`, arrows, `Home`, `End`, `PageUp`, `PageDown`, `Insert`, `Delete`, `F(u8)`, `Unknown`; `.eq(other)` |

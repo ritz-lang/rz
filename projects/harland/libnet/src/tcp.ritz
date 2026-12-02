@@ -9,6 +9,12 @@
 # A stream keeps a pointer to the exchange it was opened on, so that
 # exchange (the app's mapped region, alive for the process) must outlive
 # every stream and listener.
+#
+# tcp_connect_within, tcp_write_all_within and tcp_read_within are the
+# waiting forms, for a program with nothing else to do meanwhile: they loop
+# on the non-blocking calls, wake the service after each request and park
+# between tries, through a NetWait. libnet.attach's ExchangeWait is
+# Harland's; a test's is a scripted service.
 
 import net_abi.app { APP_SLOT }
 import ritzlib.net_addr { SocketAddr }
@@ -16,6 +22,20 @@ import libnet.client { NetExchange, TcpConnectOutcome, TcpListenOutcome, TcpAcce
 import libnet.error { NetError }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+
+const NO_DEADLINE: u64 = 0xFFFFFFFFFFFFFFFF
+
+# How a waiting call passes the time between non-blocking ones.
+pub trait NetWait
+    # Tell the service `published` new requests are on the ring; nothing to
+    # do for 0.
+    fn wake(self: @&Self, published: u32)
+
+    # Sleep until the service posts an event or `ms` milliseconds pass.
+    fn park(self: @&Self, ms: u64)
+
+    # A monotonic clock, in milliseconds.
+    fn now_ms(self: @Self) -> u64
 
 # A connected TCP stream. The engine's state lives in the exchange's handle
 # table; this carries the handle, the peer and the exchange it belongs to.
@@ -106,3 +126,69 @@ impl TcpListener
 impl Drop for TcpListener
     fn drop(self: @&TcpListener)
         self.ex.tcp_release(self.handle)
+
+# ============================================================================
+# Waiting calls
+# ============================================================================
+
+# A connected stream to `addr`, waiting up to `timeout_ms` for the
+# handshake. Err(TimedOut) when it has not completed by then; any other
+# Err is the service's answer (Refused, Unreachable, ...).
+pub fn tcp_connect_within<W: NetWait>(ex: @&NetExchange, wait: @&W, addr: SocketAddr,
+                                      timeout_ms: u64) -> Result<TcpStream, NetError>
+    let deadline: u64 = deadline_after(wait.now_ms(), timeout_ms)
+    loop
+        let attempt: Option<TcpStream> = TcpStream.connect(ex, addr)?
+        wait.wake(ex.take_published())
+        match attempt
+            Some(stream) => return Ok(stream)
+            None => pass
+        let left: u64 = ms_until(wait.now_ms(), deadline)
+        if left == 0
+            return Err(NetError.TimedOut)
+        wait.park(left)
+
+# Queue every byte of `bytes` on `stream`, waiting out backpressure for up to
+# `timeout_ms`. Err(TimedOut) when the ring has not taken them all by then.
+pub fn tcp_write_all_within<W: NetWait>(stream: @TcpStream, wait: @&W, bytes: [u8],
+                                        timeout_ms: u64) -> Result<(), NetError>
+    let deadline: u64 = deadline_after(wait.now_ms(), timeout_ms)
+    var sent: i64 = 0
+    while sent < bytes.len
+        sent += stream.write_all(bytes[sent..bytes.len])?
+        wait.wake(stream.ex.take_published())
+        if sent < bytes.len
+            let left: u64 = ms_until(wait.now_ms(), deadline)
+            if left == 0
+                return Err(NetError.TimedOut)
+            wait.park(left)
+    Ok(())
+
+# The next bytes on `stream`, at most buf.len, waiting up to `timeout_ms`
+# for them: Ok(Some(n)) is n bytes, Ok(Some(0)) is EOF, Ok(None) is nothing
+# by the deadline. A timeout of 0 tries once and does not wait.
+pub fn tcp_read_within<W: NetWait>(stream: @TcpStream, wait: @&W, buf: [u8],
+                                   timeout_ms: u64) -> Result<Option<i64>, NetError>
+    let deadline: u64 = deadline_after(wait.now_ms(), timeout_ms)
+    loop
+        let got: Option<i64> = stream.read(buf)?
+        wait.wake(stream.ex.take_published())
+        match got
+            Some(n) => return Ok(Some(n))
+            None => pass
+        let left: u64 = ms_until(wait.now_ms(), deadline)
+        if left == 0
+            return Ok(None)
+        wait.park(left)
+
+# `timeout_ms` after `now`, held at the clock's end rather than wrapping.
+fn deadline_after(now: u64, timeout_ms: u64) -> u64
+    if timeout_ms > NO_DEADLINE - now
+        return NO_DEADLINE
+    now + timeout_ms
+
+# The milliseconds from `now` to `deadline`; 0 once it has passed.
+fn ms_until(now: u64, deadline: u64) -> u64
+    if now >= deadline
+        return 0
+    deadline - now

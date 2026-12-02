@@ -326,7 +326,8 @@ REGRESSION = Step(
 # the packages they boot, so the source scan above cannot see them.
 # `lists_packages` False: a boot step does not list every package's directory,
 # so a file added or deleted in a package it never builds cannot reach it.
-BOOT_SEED = ("harland", "indium", "rzsh", "buddhafinger", "prism", "ritz-lsp")
+BOOT_SEED = ("harland", "indium", "rzsh", "buddhafinger", "prism", "ritz-lsp",
+             "ssh")
 BOOT_READS = ("projects/ritz/ritzlib/", "projects/ritz/ritz0/",
               "projects/ritz/ritz1/", "projects/ritz/grammars/",
               "projects/ritz/runtime/",

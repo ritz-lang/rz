@@ -1,0 +1,285 @@
+# libnet's waiting TCP calls, hosted (docs/TCP.md "libnet API")
+#
+# tcp_connect_within, tcp_write_all_within and tcp_read_within loop on
+# TcpStream's non-blocking calls, waking the service after a request and
+# parking between tries. Here the NetWait is a scripted service: each park
+# answers the way the test chose, over the same fake rings test_tcp.ritz
+# uses, and moves a fake clock by the time asked for.
+
+import net_abi.app {
+    AppDesc, app_addr_none, APP_SLOT, APP_DEPTH, APP_REGION_SIZE, APP_CONNECT, APP_WRITE,
+    EV_STREAM, EV_CONNECTED, EV_WRITABLE, EV_EOF, EV_ERROR,
+}
+import libnet.ring {
+    AppProducer, AppConsumer, AppPublish, AppPoll, AppTake, AppBytes, app_req_ring, app_ev_ring,
+}
+import libnet.client { NetExchange }
+import libnet.error { NetError, ERRNO_REFUSED }
+import libnet.tcp { NetWait, TcpStream, tcp_connect_within, tcp_read_within, tcp_write_all_within }
+import ritzlib.net_addr { SocketAddr, IpAddr, Ipv4Addr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+const HANDLE: u32 = 7
+const TIMEOUT_MS: u64 = 5000
+const PAYLOAD: [5]u8 = [104, 101, 108, 108, 111]
+
+var g_region: [APP_REGION_SIZE / 8]u64
+var g_exchange: NetExchange
+
+# What the scripted service does each time the app parks.
+enum Answer
+    Connect                     # a CONNECT gets EV_CONNECTED on HANDLE
+    Refuse                      # a CONNECT gets EV_ERROR, connection refused
+    Silent                      # nothing: the park runs to its deadline
+    Drain                       # every request taken, then EV_WRITABLE
+    Data                        # one EV_STREAM of PAYLOAD
+    Eof                         # EV_EOF
+
+# The service's half of the rings, a fake clock, and what the app did.
+struct Scripted
+    svc: AppProducer
+    req: AppConsumer
+    answer: Answer
+    now: u64
+    woken: u32                  # requests the app said it published
+    parks: i64
+    written: i64                # APP_WRITE bytes the service took
+
+impl NetWait for Scripted
+    fn wake(self: @&Scripted, published: u32)
+        self.woken += published
+
+    fn park(self: @&Scripted, ms: u64)
+        self.parks += 1
+        match self.answer
+            Connect => self.answer_connect(EV_CONNECTED, 0)
+            Refuse => self.answer_connect(EV_ERROR, ERRNO_REFUSED as i16)
+            Silent =>
+                self.now += ms
+            Drain =>
+                self.drain()
+                self.signal(EV_WRITABLE, 0, 0)
+            Data =>
+                let payload: [5]u8 = PAYLOAD
+                self.publish(EV_STREAM, 0, 0, @payload)
+            Eof => self.signal(EV_EOF, 0, 0)
+
+    fn now_ms(self: @Scripted) -> u64
+        self.now
+
+impl Scripted
+    fn publish(self: @&Scripted, kind: u16, id: u32, status: i16, payload: [u8])
+        match self.svc.publish(kind, id, HANDLE, 0, status, app_addr_none(), payload)
+            AppPublish.Done => pass
+            _ => pass
+
+    # An event with no payload.
+    fn signal(self: @&Scripted, kind: u16, id: u32, status: i16)
+        let empty: [0]u8 = []
+        self.publish(kind, id, status, @empty)
+
+    # Answer the CONNECT the app published, if it is the next request.
+    fn answer_connect(self: @&Scripted, kind: u16, status: i16)
+        match self.next_request()
+            Some(d) =>
+                if d.kind == APP_CONNECT
+                    self.signal(kind, d.id, status)
+            None => pass
+
+    fn drain(self: @&Scripted)
+        loop
+            match self.next_request()
+                Some(d) =>
+                    if d.kind == APP_WRITE
+                        self.written += d.length as i64
+                None => return
+
+    fn next_request(self: @&Scripted) -> Option<AppDesc>
+        var tmp: AppBytes = [0; 2048]
+        loop
+            match self.req.poll()
+                AppPoll.Ready(desc) =>
+                    match self.req.take(desc, @&tmp)
+                        AppTake.Desc(d, _) => return Some(d)
+                        _ => continue
+                _ => return None
+
+# A fresh exchange and a service that answers `answer`.
+fn scripted(answer: Answer) -> Scripted
+    for i in 0..(APP_REGION_SIZE / 8)
+        g_region[i] = 0
+    let region: u64 = @g_region as u64
+    g_exchange.init(app_req_ring(region), app_ev_ring(region))
+    Scripted {
+        svc: AppProducer.new(app_ev_ring(region)),
+        req: AppConsumer.new(app_req_ring(region)),
+        answer: answer, now: 0, woken: 0, parks: 0, written: 0
+    }
+
+fn peer() -> SocketAddr
+    SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets([10, 0, 2, 2])), 22)
+
+fn connect(service: @&Scripted) -> Result<TcpStream, NetError>
+    tcp_connect_within(@&g_exchange, service, peer(), TIMEOUT_MS)
+
+[[test]]
+fn test_connect_within_wakes_the_service_and_waits_for_the_handshake() -> i32
+    var service: Scripted = scripted(Answer.Connect)
+    let stream: TcpStream = match connect(@&service)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "the service answers the CONNECT"
+            return 1
+    assert stream.peer().port() == 22
+    assert service.woken == 1, "the CONNECT was posted"
+    assert service.parks == 1
+    0
+
+[[test]]
+fn test_connect_within_refused_is_refused() -> i32
+    var service: Scripted = scripted(Answer.Refuse)
+    match tcp_connect_within(@&g_exchange, @&service, peer(), TIMEOUT_MS)
+        Ok(_) =>
+            assert false, "a refused connect has no stream"
+        Err(e) =>
+            match e
+                NetError.Refused => pass
+                _ =>
+                    assert false, "Refused"
+    0
+
+[[test]]
+fn test_connect_within_gives_up_at_the_deadline() -> i32
+    var service: Scripted = scripted(Answer.Silent)
+    match tcp_connect_within(@&g_exchange, @&service, peer(), TIMEOUT_MS)
+        Ok(_) =>
+            assert false, "no answer is no stream"
+        Err(e) =>
+            match e
+                NetError.TimedOut => pass
+                _ =>
+                    assert false, "TimedOut"
+    assert service.now == TIMEOUT_MS, "it waited the whole timeout, no longer"
+    0
+
+[[test]]
+fn test_write_all_within_waits_out_backpressure() -> i32
+    var service: Scripted = scripted(Answer.Connect)
+    let stream: TcpStream = match connect(@&service)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "the service answers the CONNECT"
+            return 1
+    service.answer = Answer.Drain
+    # 33 slots: the 32-slot request ring takes the rest after EV_WRITABLE.
+    let total: i64 = APP_SLOT as i64 * (APP_DEPTH as i64 + 1)
+    let big: [67584]u8 = [0xAA; 67584]
+    match tcp_write_all_within(@stream, @&service, @big, TIMEOUT_MS)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "every byte is queued"
+    service.drain()
+    assert service.written == total
+    assert service.parks >= 2, "it parked on the full ring"
+    0
+
+[[test]]
+fn test_write_all_within_times_out_on_a_ring_that_never_drains() -> i32
+    var service: Scripted = scripted(Answer.Connect)
+    let stream: TcpStream = match connect(@&service)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "the service answers the CONNECT"
+            return 1
+    service.answer = Answer.Silent
+    let big: [67584]u8 = [0xAA; 67584]
+    match tcp_write_all_within(@stream, @&service, @big, TIMEOUT_MS)
+        Ok(_) =>
+            assert false, "the ring never had room for the last slot"
+        Err(e) =>
+            match e
+                NetError.TimedOut => pass
+                _ =>
+                    assert false, "TimedOut"
+    0
+
+[[test]]
+fn test_read_within_waits_for_data() -> i32
+    var service: Scripted = scripted(Answer.Connect)
+    let stream: TcpStream = match connect(@&service)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "the service answers the CONNECT"
+            return 1
+    service.answer = Answer.Data
+    var buf: [16]u8 = [0; 16]
+    match tcp_read_within(@stream, @&service, @&buf, TIMEOUT_MS)
+        Ok(got) =>
+            match got
+                Some(n) =>
+                    assert n == 5
+                    assert buf[0] == 104 and buf[4] == 111, "hello"
+                None =>
+                    assert false, "the data arrived in time"
+        Err(_) =>
+            assert false, "a read with data succeeds"
+    0
+
+[[test]]
+fn test_read_within_nothing_by_the_deadline_is_none() -> i32
+    var service: Scripted = scripted(Answer.Connect)
+    let stream: TcpStream = match connect(@&service)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "the service answers the CONNECT"
+            return 1
+    service.answer = Answer.Silent
+    var buf: [16]u8 = [0; 16]
+    match tcp_read_within(@stream, @&service, @&buf, TIMEOUT_MS)
+        Ok(got) =>
+            assert got.is_none(), "no data is None, not EOF"
+        Err(_) =>
+            assert false, "a quiet peer is not an error"
+    assert service.now == TIMEOUT_MS
+    0
+
+[[test]]
+fn test_read_within_eof_is_zero() -> i32
+    var service: Scripted = scripted(Answer.Connect)
+    let stream: TcpStream = match connect(@&service)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "the service answers the CONNECT"
+            return 1
+    service.answer = Answer.Eof
+    var buf: [16]u8 = [0; 16]
+    match tcp_read_within(@stream, @&service, @&buf, TIMEOUT_MS)
+        Ok(got) =>
+            match got
+                Some(n) =>
+                    assert n == 0, "EOF reads 0"
+                None =>
+                    assert false, "EOF arrived in time"
+        Err(_) =>
+            assert false, "EOF is not an error"
+    0
+
+[[test]]
+fn test_read_within_zero_timeout_tries_once_without_parking() -> i32
+    var service: Scripted = scripted(Answer.Connect)
+    let stream: TcpStream = match connect(@&service)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "the service answers the CONNECT"
+            return 1
+    let parks_before: i64 = service.parks
+    service.answer = Answer.Data
+    var buf: [16]u8 = [0; 16]
+    match tcp_read_within(@stream, @&service, @&buf, 0)
+        Ok(got) =>
+            assert got.is_none(), "nothing was there yet"
+        Err(_) =>
+            assert false, "a quiet peer is not an error"
+    assert service.parks == parks_before
+    0

@@ -14,7 +14,9 @@
 #   refused  a SYN to a closed port is answered with a RST (NetError.Refused)
 #   timeout  a SYN to an off-link, unreachable peer gives up (TimedOut)
 #
-# The exchange is a global: NetExchange is over 1 MiB (libnet's init note).
+# Every call waits through libnet.tcp's waiting forms on libnet.attach's
+# ExchangeWait, as a program with nothing else to do would. The exchange is
+# a global: NetExchange is over 1 MiB (libnet's init note).
 
 import ritzlib.option
 import ritzlib.result { Result }
@@ -22,9 +24,10 @@ import ritzlib.strview { StrView, strview_from_ptr }
 import ritzlib.net_addr { SocketAddr, IpAddr, Ipv4Addr }
 import libnet.client { NetExchange }
 import libnet.ring { app_req_ring, app_ev_ring }
-import libnet.tcp { TcpStream }
+import libnet.tcp { TcpStream, tcp_connect_within, tcp_read_within, tcp_write_all_within }
 import libnet.error { NetError }
-import net_attach { net_attach, wake_service, wait_data, wait_round, net_addr_snapshot }
+import libnet.attach { ExchangeWait, net_attach }
+import net_attach { wait_round, net_addr_snapshot }
 
 const SERVER: [4]u8 = [10, 0, 2, 2]
 const UNROUTABLE: [4]u8 = [192, 0, 2, 1]
@@ -38,24 +41,18 @@ const CLOSED_PORT: u16 = 7003
 const ECHO_TOTAL: i64 = 1048576
 const CHUNK: i64 = 1024
 
-# A park lasts this long; every answer wakes it sooner.
-const WAIT_MS: u64 = 1000
-
-# Bounds a loop that waits on a service answer, so a lost wake fails the
+# How long one connect, write or read may wait, so a lost wake fails the
 # check instead of hanging the boot.
+const IO_TIMEOUT_MS: u64 = 60000
+
+# Bounds a loop of reads.
 const ROUND_CAP: i64 = 200000
 
 var g_exchange: NetExchange
-var g_handle: u64 = 0
+var g_wait: ExchangeWait
 
 fn addr_of(ip: [4]u8, port: u16) -> SocketAddr
     SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets(ip)), port)
-
-fn wake()
-    wake_service(g_handle, g_exchange.take_published())
-
-fn park()
-    wait_data(g_handle, WAIT_MS)
 
 # netd publishes its ready address record only after the lease is
 # configured, so this is the signal that a connect can leave.
@@ -70,38 +67,18 @@ fn wait_service() -> bool
     false
 
 fn connect(addr: SocketAddr) -> Result<TcpStream, NetError>
-    for _ in 0..ROUND_CAP
-        let v = TcpStream.connect(@&g_exchange, addr)?
-        match v
-            Some(s) => return Ok(s)
-            None => pass
-        wake()
-        park()
-    Err(NetError.TimedOut)
+    tcp_connect_within<ExchangeWait>(@&g_exchange, @&g_wait, addr, IO_TIMEOUT_MS)
 
 # Queue every byte of `bytes`, waiting on the request ring when it is full.
 fn write_bytes(s: @TcpStream, bytes: [u8]) -> Result<i64, NetError>
-    let total: i64 = bytes.len
-    var sent: i64 = 0
-    while sent < total
-        let rest: [u8] = bytes[sent..total]
-        let n = s.write(rest)?
-        if n > 0
-            sent += n
-            wake()
-        else
-            park()
-    Ok(sent)
+    tcp_write_all_within<ExchangeWait>(s, @&g_wait, bytes, IO_TIMEOUT_MS)?
+    Ok(bytes.len)
 
-# The next available bytes, waiting for a DATA event; Ok(0) is EOF.
+# The next available bytes; Ok(0) is EOF.
 fn read_some(s: @TcpStream, buf: [u8]) -> Result<i64, NetError>
-    for _ in 0..ROUND_CAP
-        let v = s.read(buf)?
-        match v
-            Some(n) => return Ok(n)
-            None => pass
-        park()
-    Err(NetError.TimedOut)
+    match tcp_read_within<ExchangeWait>(s, @&g_wait, buf, IO_TIMEOUT_MS)?
+        Some(n) => Ok(n)
+        None => Err(NetError.TimedOut)
 
 fn echo_test(addr: SocketAddr) -> Result<(), NetError>
     let s = connect(addr)?
@@ -207,7 +184,7 @@ pub fn main() -> i32
         Err(_) =>
             print("[tcp_test] FAIL attach\n")
             return 1
-    g_handle = attached.handle
+    g_wait = attached.waiter()
     g_exchange.init(app_req_ring(attached.region), app_ev_ring(attached.region))
     print("[tcp_test] attached\n")
 

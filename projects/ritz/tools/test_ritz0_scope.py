@@ -678,6 +678,7 @@ def test_boots_run_on_a_compiler_or_runtime_change(repo, path):
     "projects/prism/src/main.ritz",
     "projects/buddhafinger/src/main.ritz",
     "projects/ritz-lsp/src/main.ritz",
+    "projects/ssh/src/ssh_keygen.ritz",
 ])
 def test_boots_run_on_an_os_package_change(repo, path):
     r, base = repo
@@ -732,7 +733,7 @@ def test_boots_skip_line_names_the_inputs_and_the_base(repo):
                    "projects/ritz/ritz1/", "projects/ritz/grammars/",
                    "projects/ritz/runtime/", ".github/", "ritz.toml",
                    "harland", "indium", "rzsh", "prism", "buddhafinger",
-                   "ritz-lsp"):
+                   "ritz-lsp", "ssh"):
         assert needle in head, head
     assert any("docs/guide.md" in ln for ln in d.lines[1:]), d.lines
 
@@ -743,7 +744,7 @@ def test_the_real_tree_closes_the_boot_seed_over_its_libraries():
     repo = Path(__file__).resolve().parents[3]
     named = ritz0_scope.scope(repo, step=ritz0_scope.BOOTS).named
     for pkg in ("harland", "indium", "rzsh", "buddhafinger", "prism",
-                "ritz-lsp", "goliath", "cryptosec", "angelo"):
+                "ritz-lsp", "ssh", "goliath", "cryptosec", "angelo"):
         assert pkg in named, sorted(named)
     assert not named & {"squeeze", "valet", "tome", "http"}, sorted(named)
 
