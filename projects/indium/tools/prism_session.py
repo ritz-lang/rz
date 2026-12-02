@@ -35,6 +35,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 FBCON_TOOLS = HERE.parents[1] / "harland" / "tools"
 FONT_SRC = ROOT / "projects" / "prism" / "src" / "session" / "font.ritz"
+FONT_DATA_SRC = ROOT / "projects" / "prism" / "src" / "session" / "font_data.ritz"
 TILE_SRC = ROOT / "projects" / "prism" / "src" / "session" / "tile.ritz"
 sys.path.insert(0, str(FBCON_TOOLS))
 
@@ -47,7 +48,6 @@ FBCON_BG = (0x10, 0x20, 0x40)
 GREY = (0x80, 0x80, 0x80)
 FONT_FIRST = 32
 SCALE_AT = 640
-LUMA_ON = 100
 SAMPLE_STEP = 4
 SPLASH_MIN_PERCENT = 70
 
@@ -80,29 +80,40 @@ SCROLL_UP = "esc bracket_left 5 semicolon 2 shift-grave_accent ret"
 NUMBERED_LINE = re.compile(r"line (\d+)")
 
 
-def load_font(src: Path = FONT_SRC) -> tuple[int, int, int, dict[bytes, str]]:
-    """(cell width, cell height, row stride, bitmap -> character)."""
+def load_font(
+    src: Path = FONT_SRC, data_src: Path = FONT_DATA_SRC
+) -> tuple[int, int, dict[int, str]]:
+    """(cell width, cell height, glyph point mask -> character).
+
+    The face's metrics are in `src`; the 16-level coverage, two pixels per
+    byte, is in `data_src`. A pixel is ink when more than half its block is
+    covered, the same threshold the painter's `glyph_on` uses.
+    """
     text = src.read_text()
     width = int(re.search(r"pub const FONT_W: i64 = (\d+)", text).group(1))
     height = int(re.search(r"pub const FONT_H: i64 = (\d+)", text).group(1))
-    stride = int(re.search(r"pub const FONT_STRIDE: i64 = (\d+)", text).group(1))
+    data = data_src.read_text()
     m = re.search(
-        r"^const FONT_BITMAP: \[\d+\]u8 = \[(.*?)^\]",
-        text,
+        r"^pub const FONT_COVERAGE: \[\d+\]u8 = \[(.*?)^\]",
+        data,
         re.DOTALL | re.MULTILINE,
     )
     if m is None:
-        raise ValueError(f"{src}: no FONT_BITMAP table")
+        raise ValueError(f"{data_src}: no FONT_COVERAGE table")
     body = re.sub(r"#[^\n]*", "", m.group(1))
-    values = [int(v, 16) for v in re.findall(r"0x[0-9A-Fa-f]{2}", body)]
-    cell = height * stride
-    if len(values) % cell:
-        raise ValueError(f"{src}: {len(values)} bytes, not a multiple of {cell}")
-    glyphs: dict[bytes, str] = {}
-    for i in range(len(values) // cell):
-        bitmap = bytes(values[i * cell : (i + 1) * cell])
-        glyphs.setdefault(bitmap, chr(FONT_FIRST + i))
-    return width, height, stride, glyphs
+    packed = [int(v, 16) for v in re.findall(r"0x[0-9A-Fa-f]{2}", body)]
+    coverage = [level for b in packed for level in (b >> 4, b & 0x0F)]
+    cell = width * height
+    if len(coverage) < cell:
+        raise ValueError(f"{src}: {len(coverage)} pixels, less than one cell")
+    glyphs: dict[int, str] = {}
+    for i in range(len(coverage) // cell):
+        mask = 0
+        for p, level in enumerate(coverage[i * cell : (i + 1) * cell]):
+            if level > 7:
+                mask |= 1 << p
+        glyphs.setdefault(mask, chr(FONT_FIRST + i))
+    return width, height, glyphs
 
 
 def load_tile(src: Path = TILE_SRC) -> tuple[int, int]:
@@ -120,6 +131,14 @@ def tile_origin(width: int, height: int) -> tuple[int, int]:
     """Where the tile's text grid starts, as the painter computes it."""
     margin = min(MARGIN, min(width, height) // 4)
     return margin + PAD, margin + PAD
+
+
+def grid_size(width: int, height: int, cw: int, ch: int) -> tuple[int, int]:
+    """The terminal's columns and rows: the tile's inner rect over a cell."""
+    margin = min(MARGIN, min(width, height) // 4)
+    inner_w = max(width - 2 * margin - 2 * PAD, 0)
+    inner_h = max(height - 2 * margin - 2 * PAD, 0)
+    return max(inner_w // cw, 1), max(inner_h // ch, 1)
 
 
 def pixel(rgb: bytes, width: int, x: int, y: int) -> tuple[int, int, int]:
@@ -152,44 +171,53 @@ def decode(
     width: int,
     height: int,
     rgb: bytes,
-    face: tuple[int, int, int, dict[bytes, str]],
+    face: tuple[int, int, dict[int, str]],
 ) -> list[str]:
-    """Session text. Scale matches the painter: 2 at width >= 640, and each
-    glyph bit is read at the top-left of its scaled block. The grid starts
-    at the tile's inner origin, not the screen's."""
-    font_w, font_h, stride, glyphs = face
+    """Session text. Scale matches the painter: 2 at width >= 640. Each
+    glyph pixel is read at the top-left of its scaled block, where the
+    painter wrote its coverage. A cell's own light and dark extremes set the
+    threshold, so anti-aliased edges and reverse video both read cleanly.
+    The grid starts at the tile's inner origin, not the screen's."""
+    font_w, font_h, glyphs = face
     scale = 2 if width >= SCALE_AT else 1
     cw = font_w * scale
     ch = font_h * scale
-    cols, rows = width // cw, height // ch
+    cols, rows = grid_size(width, height, cw, ch)
     ox, oy = tile_origin(width, height)
+    area = font_w * font_h
+    full = (1 << area) - 1
 
-    def on(x: int, y: int) -> bool:
+    def luma(x: int, y: int) -> int:
         if x < 0 or y < 0 or x >= width or y >= height:
-            return False
+            return 0
         r, g, b = pixel(rgb, width, x, y)
-        return (299 * r + 587 * g + 114 * b) // 1000 > LUMA_ON
+        return (299 * r + 587 * g + 114 * b) // 1000
 
     lines = []
     for row in range(rows):
         chars = []
         for col in range(cols):
             x0, y0 = ox + col * cw, oy + row * ch
-            packed = bytearray(font_h * stride)
-            inv = bytearray(font_h * stride)
-            lit = 0
-            for gy in range(font_h):
-                for gx in range(font_w):
-                    if on(x0 + gx * scale, y0 + gy * scale):
-                        packed[gy * stride + gx // 8] |= 0x80 >> (gx % 8)
+            samples = [
+                luma(x0 + gx * scale, y0 + gy * scale)
+                for gy in range(font_h)
+                for gx in range(font_w)
+            ]
+            lo, hi = min(samples), max(samples)
+            mask = 0
+            if hi - lo > 6:
+                mid = (lo + hi) / 2
+                lit = 0
+                for p, s in enumerate(samples):
+                    if s > mid:
+                        mask |= 1 << p
                         lit += 1
-                    else:
-                        inv[gy * stride + gx // 8] |= 0x80 >> (gx % 8)
-            # A reverse-video cell (a status line, the editor's mode bar)
-            # fills the cell with the light colour and draws the glyph in the
-            # dark one: its glyph is the dark pixels, not the light.
-            bits = bytes(inv) if lit * 2 > font_h * font_w else bytes(packed)
-            chars.append(glyphs.get(bits, "?"))
+                # A reverse-video cell (a status line, the editor's mode bar)
+                # fills the cell with the light colour and draws the glyph in
+                # the dark one: its glyph is the dark pixels, not the light.
+                if lit * 2 > area:
+                    mask ^= full
+            chars.append(glyphs.get(mask, "?"))
         lines.append("".join(chars).rstrip())
     return lines
 
