@@ -13,8 +13,9 @@ body: ssh's event loop ended a `for`/`loop` body in such a match.
 
 AGAST #5479: a match ending a construct that is itself discarded has no
 value either -- an arm of a statement `if`, or a block arm of a discarded
-match. ritz1 joined those arms (a `phi %P [ i64 ... ]`) until the discards
-propagated; ritz0 already did.
+match. So is a statement before a block arm's detached value tail, whose
+`next` the detach cut: with the tail gone it read as a value tail. ritz1
+joined those arms (a `phi %P [ i64 ... ]`); ritz0 already did not.
 
 Every row runs on ritz0, ritz1_bootstrap and ritz1.
 """
@@ -84,6 +85,20 @@ ROWS = {
         + "fn f(c: i32) -> i32\n    match c\n        0 =>\n            match c\n"
         "                0 => pair()\n                _ => num()\n        _ => pass\n    7\n"
         "fn main() -> i32\n    f(0) + f(1) + g as i32\n", 15),
+    # A block arm's leading statement, before the value its detached tail
+    # gives: its own value is unread even when the match's is used.
+    "arm_block_before_tail_if": (
+        PRELUDE
+        + "fn f(c: i32, d: bool) -> i64\n    match c\n        0 =>\n"
+        "            if d\n                pair()\n            else\n                num()\n"
+        "            num()\n        _ => 5\n"
+        "fn main() -> i32\n    f(0, true) as i32 + g as i32\n", 14),
+    "arm_block_before_tail_match": (
+        PRELUDE
+        + "fn f(c: i32, d: i32) -> i64\n    match c\n        0 =>\n"
+        "            match d\n                0 => pair()\n                _ => num()\n"
+        "            num()\n        _ => 5\n"
+        "fn main() -> i32\n    f(0, 0) as i32 + g as i32\n", 14),
 }
 
 
