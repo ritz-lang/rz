@@ -8668,8 +8668,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         # DON'T branch yet - we may need to add type conversion first
         then_exit_block = self.builder.block  # Remember where we are after then block
-        then_terminated = self.builder.block.is_terminated
         then_returned = self.has_returned
+        then_value = self._seal_left_arm(then_value)
+        then_terminated = self.builder.block.is_terminated
 
         # Else block
         else_value = None
@@ -8697,8 +8698,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
             # DON'T branch yet
             else_exit_block = self.builder.block  # Remember where we are after else block
-            else_terminated = self.builder.block.is_terminated
             else_returned = self.has_returned
+            else_value = self._seal_left_arm(else_value)
+            else_terminated = self.builder.block.is_terminated
 
         # If both branches have values with different types, convert BEFORE branching
         target_type = None
@@ -8821,6 +8823,20 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             if else_value is not None and then_value is None and then_terminated:
                 return else_value
 
+        return None
+
+    def _seal_left_arm(self, value):
+        """An if arm's value, or None if the arm left on every path.
+
+        A nested match or if/else each of whose arms returns sets
+        has_returned but leaves its merge block open, holding a dummy value
+        no path reaches.  That block ends in `unreachable` here, so the arm
+        merges as a diverged one, not as an `i32 0` beside the other arm's
+        struct in the if's phi.
+        """
+        if not self.has_returned or self.builder.block.is_terminated:
+            return value
+        self.builder.unreachable()
         return None
 
     def _emit_discarded_tail(self, tail: rast.Expr | None) -> None:

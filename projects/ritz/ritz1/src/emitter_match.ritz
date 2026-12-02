@@ -493,9 +493,15 @@ fn member_field_arm_type(s: *EmitterState, e: *Expr) -> StrView
 # entries do not match predecessors").  Opening an (unreachable) block after
 # each `ret` makes current_label the block that really branches to the end,
 # exactly as StmtKind.Break / StmtKind.Continue already do (ritz-task-195).
-pub fn emit_match_arm_stmts(s: *EmitterState, stmts: *Stmt)
+# `has_tail`: the arm's value follows the statements (it sits in arm.body), so
+# the last statement's value is read by nothing, as when a statement follows.
+pub fn emit_match_arm_stmts(s: *EmitterState, stmts: *Stmt, has_tail: bool)
     var st: *Stmt = stmts
     while st != null
+        if has_tail and st.next == null
+            s.fcx.if_stmt_discarded = st
+            if st.kind == StmtKind.Match
+                match_discard_next()
         emit_stmt(s, st, s.fcx.fn_ret_type)
         if st.kind == StmtKind.Return
             begin_block(s, next_label(s))
@@ -585,7 +591,7 @@ pub fn take_match_float_hint(s: *EmitterState) -> TypeKind
 fn match_arm_into_slot(s: *EmitterState, arm: *MatchArm, result: *MatchResult, body_reg: i32)
     if result.into != null
         return
-    if body_reg == MATCH_ZERO_VALUE and if_arm_diverges(arm)
+    if body_reg == MATCH_ZERO_VALUE and arm_leaves(arm)
         return
     if unnamed(result.agg_name) or not struct_ret_uses_sret(s, TypeKind.Struct, result.agg_name)
         result.slot_misses = result.slot_misses + 1
@@ -850,7 +856,7 @@ fn emit_match_arm_body(s: *EmitterState, arm: *MatchArm, scrut_reg: i32, scrut_s
     # statements in the arm's own scope (they are popped with the payload
     # binding below), then fall into the value path, which reads the
     # trailing expression match_arm_set_block left in arm.body.
-    emit_match_arm_stmts(s, arm.body_stmts)
+    emit_match_arm_stmts(s, arm.body_stmts, arm.body != null)
 
     # A valueless arm (`pass`, or no trailing expression) feeds the phi the
     # zero of its type (AGAST #1946).
@@ -902,6 +908,8 @@ fn emit_match_arm_body(s: *EmitterState, arm: *MatchArm, scrut_reg: i32, scrut_s
                 nested_ty = s.fcx.last_match_agg_name
     if result.into != null
         body_reg = MATCH_ZERO_VALUE   # stored; no phi reads it
+    else if arm_leaves(arm)
+        body_reg = MATCH_ZERO_VALUE   # it reaches the merge only from dead blocks
     else if arm.is_pass == 0 and arm.body != null and body_reg == 0
         # AGAST #1654: a void call (`Some(e) => say(e)`), or a nested
         # valueless match.  Register 0 is never defined; record a zero so
@@ -2395,6 +2403,31 @@ fn if_arm_diverges(arm: *MatchArm) -> bool
     while last.next != null
         last = last.next
     last.kind == StmtKind.Return or last.kind == StmtKind.Break or last.kind == StmtKind.Continue
+
+# An arm that never reaches its match's merge: its statements leave, or its
+# value is a nested match / if each of whose arms leaves.
+fn arm_leaves(arm: *MatchArm) -> bool
+    if if_arm_diverges(arm)
+        return true
+    arm.is_pass == 0 and arm.body != null and nested_arms_all_leave(arm.body)
+
+# A match or if/else expression none of whose arms reaches its merge: its
+# value register stands in a block nothing reaches, and an enclosing arm
+# feeds its own phi the zero of that phi's type instead.  An if without an
+# else falls through, so it never qualifies.
+fn nested_arms_all_leave(e: *Expr) -> bool
+    if e.kind != ExprKind.Match and e.kind != ExprKind.If
+        return false
+    var arm: *MatchArm = e.args as *MatchArm
+    if arm == null
+        return false
+    if e.kind == ExprKind.If and arm.next == null
+        return false
+    while arm != null
+        if not arm_leaves(arm)
+            return false
+        arm = arm.next
+    true
 
 # Emit an if/else expression (AGAST #1613): `left` is the condition, `args`
 # the then-arm and its `next` the else-arm (see expr_if).  Lowered like a
