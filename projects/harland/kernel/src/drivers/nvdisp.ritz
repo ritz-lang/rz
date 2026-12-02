@@ -1,0 +1,132 @@
+# NVIDIA display claim (docs/NVIDIA.md).
+#
+# After PCI enumeration, a VGA or 3D function of vendor 0x10de is mapped
+# and handed to nvdisp.scanout. The library decides the family and, on
+# Maxwell and Pascal, whether firmware left a linear framebuffer. This
+# file enables memory decode and reads BAR0. It does not set bus master,
+# write a GPU register, or reset the device.
+
+import klog { klog, klog_dec, klog_hex }
+import mm.vmm { vmm_map_mmio }
+import drivers.pci { PciDevice, pci_get_device_count, pci_get_device, pci_enable_memory }
+import drivers.display.mod { display_init, display_console_start, display_available }
+import nvdisp.scanout { Regs, PciId, Bars, Claim, nvidia_is_display, nvidia_scanout, BAR0_BOOT_LEN }
+
+# BAR0 as the kernel mapped it. Reads are volatile: the device sees each one.
+struct NvRegs
+    base: u64
+
+impl Regs for NvRegs
+    fn rd(self: @NvRegs, off: u32) -> u32
+        volatile_load((self.base + (off as u64)) as *u32)
+
+# Linux resource 1. A 64-bit BAR0 occupies slot 0 only, so the aperture
+# is the next memory BAR. A 32-bit BAR0 leaves the aperture in slot 1,
+# already decoded to a full address when that BAR is 64-bit.
+fn aperture_slot(d: @PciDevice) -> i32
+    if d.bar_is_64bit[0] != 0
+        return 2
+    1
+
+fn aperture_base(d: @PciDevice) -> u64
+    let slot: i32 = aperture_slot(d)
+    if d.bar_is_io[slot] != 0
+        return 0
+    d.bar[slot]
+
+fn aperture_len(d: @PciDevice) -> u64
+    let slot: i32 = aperture_slot(d)
+    if d.bar_is_io[slot] != 0
+        return 0
+    d.bar_size[slot]
+
+fn identity(d: @PciDevice) -> PciId
+    PciId {
+        vendor: d.vendor_id,
+        device: d.device_id,
+        class_code: d.class_code,
+        subclass: d.subclass
+    }
+
+# Publish a framebuffer when the boot framebuffer is absent. True when
+# display_init took this one. A GOP framebuffer stays.
+fn publish(claim: Claim) -> bool
+    match claim
+        Framebuffer(family, fb) =>
+            if display_available()
+                klog("      NVIDIA ")
+                klog(family.name())
+                klog(" scanout left; boot framebuffer stays\n")
+                return false
+            if display_init(fb.base, fb.width, fb.height, fb.stride, fb.bpp, fb.format) != 0
+                klog("      NVIDIA framebuffer map failed\n")
+                return false
+            display_console_start()
+            klog("      NVIDIA ")
+            klog(family.name())
+            klog(" ")
+            klog_dec(fb.width as i64)
+            klog("x")
+            klog_dec(fb.height as i64)
+            klog("\n")
+            true
+        NeedsGsp(family) =>
+            klog("      NVIDIA ")
+            klog(family.name())
+            klog(" needs GSP-RM\n")
+            false
+        NoScanout(family) =>
+            klog("      NVIDIA ")
+            klog(family.name())
+            klog(" has no programmed scanout\n")
+            false
+        FallenOffBus =>
+            klog("      NVIDIA display fell off the bus\n")
+            false
+        ShortBar =>
+            klog("      NVIDIA display BAR0 is short\n")
+            false
+        NotNvidia => false
+        NotDisplay => false
+
+fn claim_one(pci: *PciDevice) -> bool
+    let d: PciDevice = *pci
+    let id: PciId = identity(@d)
+    if not nvidia_is_display(id)
+        return false
+    klog("      NVIDIA ")
+    klog_hex(d.vendor_id as u64)
+    klog(":")
+    klog_hex(d.device_id as u64)
+    klog("\n")
+    if d.bar_is_io[0] != 0 or d.bar[0] == 0 or d.bar_size[0] < BAR0_BOOT_LEN
+        klog("      NVIDIA display BAR0 is not a register window\n")
+        return false
+    pci_enable_memory(pci)
+    let mmio: u64 = vmm_map_mmio(d.bar[0], d.bar_size[0])
+    if mmio == 0
+        klog("      NVIDIA display BAR0 map failed\n")
+        return false
+    let regs: NvRegs = NvRegs { base: mmio }
+    let bars: Bars = Bars {
+        mmio_len: d.bar_size[0],
+        vram: aperture_base(@d),
+        vram_len: aperture_len(@d)
+    }
+    publish(nvidia_scanout(id, bars, @regs))
+
+# kernel_main's NVIDIA step, after PCI enumeration. No display function
+# is a normal boot. The first framebuffer display_init accepts wins, so
+# an Ada card does not hide a later Pascal card.
+pub fn nvdisp_boot()
+    klog("  [..] NVIDIA display")
+    var installed: bool = false
+    for i in 0..pci_get_device_count()
+        let pci: *PciDevice = pci_get_device(i)
+        if pci != 0 as *PciDevice and not installed
+            if claim_one(pci)
+                installed = true
+    if installed
+        klog("\r  [OK] NVIDIA display\n")
+    else
+        klog("\r  [..] NVIDIA display (no framebuffer)\n")
