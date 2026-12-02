@@ -1,0 +1,166 @@
+# resolver_channel: the resolver exchange's calls, for clients and resolvd
+#
+# A client attaches with ResolverAttach (238), maps the exchange and calls
+# it: publish a request in the request slot, ShmNotify resolvd, and park in
+# ShmWait until the reply slot carries the request's seq, resolvd exits
+# (PEER_CLOSE) or the deadline passes. resolvd takes the service with
+# ResolverServe (237) and uses wait_events to collect its clients' ATTACH,
+# DATA and PEER_CLOSE records. The layout and the slot protocol are
+# harland driver_abi resolver.ritz.
+
+import ritzlib.errno { Errno, errno_from_raw }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.sys {
+    syscall0, syscall1, syscall2, SYS_CAP_REVOKE, SYS_RESOLVER_ATTACH,
+    SYS_RESOLVER_SERVE, SYS_SHM_MAP, SYS_SHM_NOTIFY, SYS_SHM_WAIT,
+}
+import ritzlib.timer { now_millis }
+
+import libnet.error { ERRNO_NODEV }
+import driver_abi.resolver { ResolverSlot }
+import driver_abi.wait {
+    EVENT_DATA, EVENT_DRIVER_GONE, EVENT_PEER_CLOSE, WaitEvent, WaitRequest,
+    WaitSource,
+}
+
+# Why a resolver exchange call did not get a reply.
+pub enum ChannelError
+    NoResolver                  # no resolver capability, or not the right asked for
+    NoService                   # resolvd is not running
+    Busy                        # resolvd's inbox is full; attach again later
+    Closed                      # resolvd exited; a call in flight has no answer
+    Timeout                     # no reply before the deadline
+    TooLong                     # a request or reply over SLOT_BODY_MAX
+    Sys(Errno)                  # any other failure of the calls underneath
+
+impl ChannelError
+    # The failure as one phrase, for a diagnostic.
+    pub fn describe(self: ChannelError) -> StrView
+        match self
+            NoResolver => "no resolver capability"
+            NoService => "resolvd is not running"
+            Busy => "resolvd is busy"
+            Closed => "resolvd went away"
+            Timeout => "resolvd did not answer in time"
+            TooLong => "the message is too long"
+            Sys(e) => e.message()
+
+# A syscall's return: its non-negative value, or the errno.
+fn sys_result(r: i64) -> Result<u64, Errno>
+    if r < 0
+        return Err(errno_from_raw(r as i32))
+    Ok(r as u64)
+
+# The ChannelError an attach's errno means.
+fn attach_error(e: Errno) -> ChannelError
+    match e
+        Errno.Perm => ChannelError.NoResolver
+        Errno.Again => ChannelError.Busy
+        Errno.Other(n) =>
+            if n == 0 - ERRNO_NODEV
+                return ChannelError.NoService
+            ChannelError.Sys(e)
+        _ => ChannelError.Sys(e)
+
+# The user address of shared object `handle`, mapped.
+pub fn shm_map(handle: u64) -> Result<u64, Errno>
+    sys_result(syscall1(SYS_SHM_MAP, handle as i64))
+
+# Post DATA to the other holder of `handle`. A refused post means the peer
+# is gone, which the next wait reports as PEER_CLOSE.
+pub fn notify_data(handle: u64)
+    syscall2(SYS_SHM_NOTIFY, handle as i64, EVENT_DATA as i64)
+
+# Drop `handle` and this process's mapping of it.
+pub fn release(handle: u64)
+    syscall1(SYS_CAP_REVOKE, handle as i64)
+
+# One ShmWait over `sources` for at most `deadline_ms`: the number of
+# records written to `out` (0 at the deadline). Inbox records (ATTACH) come
+# whether or not a source is listed.
+pub fn wait_events(sources: [WaitSource], out: [WaitEvent], deadline_ms: u64) -> Result<i64, Errno>
+    var req: WaitRequest = WaitRequest {
+        sources: sources.ptr, source_count: sources.len as u32,
+        out_cap: out.len as u32, out: out.ptr,
+        deadline: deadline_ms, out_count: 0, _pad: 0
+    }
+    let r: u64 = sys_result(syscall1(SYS_SHM_WAIT, @&req as i64))?
+    if r == 1
+        return Ok(0)
+    Ok(req.out_count as i64)
+
+# Take the resolver service for this process (resolvd).
+pub fn resolver_serve() -> Result<(), ChannelError>
+    match sys_result(syscall0(SYS_RESOLVER_SERVE))
+        Ok(_) => Ok(())
+        Err(e) =>
+            match e
+                Errno.Perm => Err(ChannelError.NoResolver)
+                Errno.Exist => Err(ChannelError.Busy)
+                _ => Err(ChannelError.Sys(e))
+
+# A body copied out of `slot`, or TooLong when the slot claims more than a
+# slot holds.
+pub fn slot_copy(slot: @ResolverSlot) -> Result<Vec<u8>, ChannelError>
+    var buf: [4080]u8 = [0; 4080]       # SLOT_BODY_MAX
+    let dst: [u8] = @buf
+    match slot.read(dst)
+        Copied(n) =>
+            var out: Vec<u8> = vec_new<u8>()
+            out.push_span(dst[0..n])
+            Ok(out)
+        TooLong(_) => Err(ChannelError.TooLong)
+
+# A client's end of one exchange with resolvd.
+pub struct ResolverExchange
+    handle: u64                 # the client's handle to the object
+    base: u64                   # where it is mapped
+    seq: u64                    # the last request's seq
+
+# Attach to resolvd: a resolver channel, or with `admin` an admin channel.
+pub fn resolver_attach(admin: bool) -> Result<ResolverExchange, ChannelError>
+    let want: i64 = if admin then 1 else 0
+    let handle: u64 = match sys_result(syscall1(SYS_RESOLVER_ATTACH, want))
+        Ok(h) => h
+        Err(e) => return Err(attach_error(e))
+    match shm_map(handle)
+        Ok(base) => Ok(ResolverExchange { handle: handle, base: base, seq: 0 })
+        Err(e) =>
+            release(handle)
+            Err(ChannelError.Sys(e))
+
+impl ResolverExchange
+    # Send `request` and return resolvd's reply bytes. Waits at most
+    # `timeout_ms`; Closed when resolvd exits first, so a crash is an error
+    # here, never a hang.
+    pub fn call(
+        self: @&ResolverExchange, request: [u8], timeout_ms: u64
+    ) -> Result<Vec<u8>, ChannelError>
+        let seq: u64 = self.seq + 1
+        let request_slot: ResolverSlot = ResolverSlot.request(self.base)
+        if not request_slot.publish(seq, request)
+            return Err(ChannelError.TooLong)
+        self.seq = seq
+        notify_data(self.handle)
+        let reply_slot: ResolverSlot = ResolverSlot.reply(self.base)
+        let deadline: u64 = now_millis() as u64 + timeout_ms
+        var source: [1]WaitSource = [WaitSource { handle: self.handle, mask: EVENT_DATA, _pad: 0 }]
+        var event: [1]WaitEvent = [WaitEvent { handle: 0, bits: 0, grant: 0 }]
+        loop
+            if reply_slot.seq() == seq
+                return slot_copy(@reply_slot)
+            let now: u64 = now_millis() as u64
+            if now >= deadline
+                return Err(ChannelError.Timeout)
+            let got: i64 = match wait_events(@source, @event, deadline - now)
+                Ok(n) => n
+                Err(e) => return Err(ChannelError.Sys(e))
+            if got > 0 and (event[0].bits & (EVENT_PEER_CLOSE | EVENT_DRIVER_GONE)) != 0
+                if reply_slot.seq() == seq
+                    return slot_copy(@reply_slot)
+                return Err(ChannelError.Closed)
+
+    # Drop the exchange.
+    pub fn close(self: @ResolverExchange)
+        release(self.handle)
