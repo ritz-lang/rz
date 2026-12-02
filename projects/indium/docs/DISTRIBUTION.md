@@ -71,7 +71,7 @@ hashes, but no `projects/rz/src/build_*.ritz` imports `lib.cache`.
 `--no-cache` is parsed (`projects/rz/src/args.ritz:134`) and used only by
 the test runner. The binary-level check the Python reference has,
 `binary_is_up_to_date` (`projects/ritz/build_pipeline.py:1163-1181`, used at
-`:1911`), was not ported either.
+`:1911`), was not ported either. (It has since been: section 4.4.)
 
 The compiler is not the trigger: in the measured no-op run `ritz1_bootstrap`
 was not relinked, and 126 targets were rebuilt anyway.
@@ -543,18 +543,54 @@ added.
 
 - **Port `binary_is_up_to_date`.** A binary whose manifest matches the
   record computed now is not rebuilt and prints `= <name> up to date`.
+  Landed in `projects/rz/src/build_exec.ritz` and `build_free.ritz`: the
+  record this build would write, rendered with the digest of the binary on
+  disk, must equal the recorded manifest byte for byte, so a rewritten
+  binary or a torn manifest never passes. `[[lib]]` archives get the same
+  proof from a record of their members and of every module their closures
+  hold (rz0 keys archives by cache key, so the two CLIs do not share that
+  record).
 - **Do not rediscover the closure to find that out.** Rediscovery is one
-  `list_deps.py` process per binary (`build_step.ritz:207`). The last
-  manifest lists the closure; if every listed source, the package's
-  `ritz.toml` and its dependencies' `ritz.toml` hash the same, the closure
-  can only have changed by a new file shadowing an existing import. The
-  developer path uses the recorded closure; the gate passes
-  `--verify-closure` and rediscovers.
+  `list_deps.py` process per binary, about 0.34 s each. Landed as
+  `projects/rz/src/closure_cache.ritz`: each discovery runs `list_deps.py
+  --record` and keeps the closure under the sha256 of the query (entry,
+  package root, `--deps`, `--sources`, `RITZ_PATH`) and of the resolver's
+  code, in `projects/ritz/.ritz-cache/closures/`. The record also keeps the
+  candidates the resolver probed and found absent and the `ritz.toml` files
+  that registered a namespace, with their digests. A closure is recalled
+  only while every probed candidate is still absent and every `ritz.toml`
+  hashes the same, and a target is reused only when the manifest rendered
+  from it is the recorded one: an edited source, a new import and a new file
+  shadowing an import all rediscover. That closes the gap the recorded
+  manifest alone left, so no `--verify-closure` is needed. The package's
+  provenance (the compiler, producer and linker digests, `clang --version`)
+  is computed once per package, not per target.
 - **Content, never mtime.** A rebase that rewrites files with the same bytes
   rebuilds nothing.
 - **Binaries in parallel.** A package's `[[bin]]`s run on the `-j` pool the
   way `build_all.ritz` schedules packages, with output released in plan
   order.
+
+**Measured** with the binary-level skip, the recorded closures and the
+stager's per-ELF Python and `basename` processes removed (C2 #5509): the
+same 48-core host, `ritz1_bootstrap`, each run timed by its wall clock and
+counted by its `🔨` and `= <name> up to date` lines. The host's load
+average was about 290 throughout (other rooms' gates), so the uncontended
+figures are lower still.
+
+| Case | Before (section 2.7) | After | Rebuilt / reused |
+|---|---:|---:|---:|
+| `make shell-image`, nothing changed | 99.0 s, 126 rebuilt | 4.6 s | 0 / 134 |
+| `make prism-image` straight after | 100.6 s | 4.2 s | 0 / 134 |
+| `touch` on a coreutils and a ritzlib source | 1:58.7, 126 rebuilt | 5.0 s | 0 / 134 |
+| one line added to `projects/coreutils/src/cat.ritz` | - | 6.0 s | 2 / 132 (`cat`, `cat.linux`) |
+| one line added to `projects/ritz/ritzlib/fmt.ritz` | 1:50.7, 126 rebuilt | 42.7 s | 20 / 119: what imports `fmt` |
+
+What a no-op still spends: about 1.1 s in the kernel make and the
+`ritz1_bootstrap` check, 0.2-1.1 s per package at that load in `rz` start-up and
+provenance (15 packages), and under 0.5 s packing. The 15 targets a ritzlib
+edit rebuilds include the Linux ones step 2 removes; `./rz` also rebuilds
+the native `rz` and the producers whenever ritzlib moves (`rz:73-109`).
 
 ### 4.5 Step 4: real file targets driven by stamps
 
@@ -987,7 +1023,7 @@ same dependency C4 has.
 | M0 | C2 | Elapsed time on every build line: the `[+S.mmms]` prefix, a duration on completion lines, a slowest-targets and reuse summary, in `rz build`, the stager and the Makefile phases; on by default | section 4.1's acceptance; section 2.7's tables reproduced from one log with no wrapper | - |
 | M1 | C2 | Wire `lib/cache` lookup and store into the native `build_step`/`build_compile`, keyed as rz0 does, with the reuse line | a second `rz build <pkg>` compiles 0 modules; the stamped no-op shows the 26.5 s of Harland compile gone; parity cases pass | M0 |
 | M2 | C2 | Harland only, toolchain consumed: `--bin` / `--target-os`; the toolchain unit, its key and `make -C projects/ritz toolchain`; the Indium build verifies the key and builds no bootstrap-set member; `ritz1` as the image compiler; `isr_stubs.linux.o` from `RITZ_RAZM` | 0 Linux targets linked by an Indium build (34 and 66.3 s today); the key verified in under 0.5 s; a stale toolchain stops the build with the command to run; the same key from the build image and from a local bootstrap of the same tree | M0 |
-| M3 | C2 | Binary-level skip with the recorded closure; content keys; `indium_build.py`; key stamps and real file targets; `out/` as the one root; a computed boot volume size; the gate keyed on content | section 4.8: no-op at most 5 s with 0 rebuilt; one file rebuilds one program, one layer, the image | M1, M2 |
+| M3 | C2 | Binary-level skip with the recorded closure (landed, #5509: section 4.4); content keys; `indium_build.py`; key stamps and real file targets; `out/` as the one root; a computed boot volume size; the gate keyed on content | section 4.8: no-op at most 5 s with 0 rebuilt; one file rebuilds one program, one layer, the image | M1, M2 |
 | M4 | C2 | A package's binaries in parallel | cold build, toolchain present, at most half the before figure | M1 |
 | M5 | C6 | `\harland\cmdline` in the loader, BootInfo version 4, one parser in the kernel, `init=`, `/sys/boot/cmdline` | a UEFI boot and a GRUB boot given the same line report the same options; marker files still work | - |
 | M6 | C6 | One `init` with modes; `make shell` and `make prism` boot one tar from mode directories | prism after shell builds and packs nothing; the two boots load a byte-identical `initramfs.tar` | M3, M5 |

@@ -18,11 +18,12 @@ import src.clock { print_stamped, stamp }
 import src.build_compile { CompileResult, compile_modules }
 import lib.manifest_types { string_at }
 import src.build_ctx {
-    BuildContext, BuildFailure, FreeTarget, is_import_failure, owned_at, remove_scratch
+    BuildContext, BuildFailure, Built, FreeTarget, is_import_failure, owned_at, remove_scratch
 }
-import src.build_manifest { write_free_manifest }
+import src.build_manifest { Recorded, read_recorded, render_free_manifest, write_free_manifest }
 import src.build_proc { as_strings, run_merged, run_merged_in_dir, which }
-import src.build_prov { as_version, ensure_tool, free_provenance }
+import src.build_prov { ProvMemo, as_version, ensure_tool, free_provenance }
+import src.closure_cache { ClosureQuery, discover_closure, recall }
 import src.build_step { StepError, ensure_runtime_shim, module_list }
 
 const TRIPLE_VENDORS: [15]StrView = [
@@ -258,12 +259,44 @@ fn missing_incbin(text: StrView, pkg_dir: StrView) -> Option<StrView>
         if not is_file(full.as_view())
             return Some(rel)
 
-# Build one freestanding [[bin]]. Its modules compile for the bin's own
-# triple and flags, its `.s` files are assembled, its runtime shim (if
-# link_runtime) is linked first, and the link is rld for ELF or lld-link for
-# UEFI. `hammer` is the rebuild line, printed once the build commits.
-pub fn build_free_bin(ctx: @BuildContext, bin: @BinaryTarget,
-                      hammer: StrView) -> Result<String, BuildFailure>
+# The file a freestanding [[bin]] links to: `<name>.elf`, or `<NAME>.EFI`
+# for a UEFI application.
+fn free_bin_name(bin: @BinaryTarget, target: @FreeTarget) -> String
+    if target.uefi
+        var efi: String = uppercase(bin.name())
+        efi.push_str(".EFI")
+        return efi
+    var elf: String = string_from(bin.name())
+    elf.push_str(".elf")
+    elf
+
+# True when the freestanding binary at `bin_path` is the one this build
+# would link: its manifest names its bytes and is the record the package's
+# provenance, `target` and `modules` give now.
+fn free_is_current(ctx: @BuildContext, bin: @BinaryTarget, target: @FreeTarget,
+                   bin_path: StrView, memo: @&ProvMemo, modules: @Vec<String>,
+                   env: Span<StrView>) -> bool
+    if not ctx.use_cache
+        return false
+    let prov: FreeProv = match free_provenance(ctx, bin, memo, env)
+        Some(p) => p
+        None => return false
+    if not prov.base.identifies_compiler()
+        return false
+    let recorded: Recorded = match read_recorded(bin_path)
+        Some(r) => r
+        None => return false
+    match render_free_manifest(ctx, bin, target, @prov, modules, recorded.binary_sha.as_view())
+        Some(expected) => recorded.proves(expected.as_view())
+        None => false
+
+# Build one freestanding [[bin]], or reuse the one on disk when its manifest
+# proves it current. Its modules compile for the bin's own triple and flags,
+# its `.s` files are assembled, its runtime shim (if link_runtime) is linked
+# first, and the link is rld for ELF or lld-link for UEFI. `hammer` is the
+# rebuild line, printed once the build commits.
+pub fn build_free_bin(ctx: @BuildContext, bin: @BinaryTarget, memo: @&ProvMemo,
+                      hammer: StrView) -> Result<Built, BuildFailure>
     let env_owned: @Vec<String> = ctx.compile_env()
     let env_views: Vec<StrView> = as_strings(env_owned)
     let env: Span<StrView> = span_from_vec<StrView>(@env_views)
@@ -276,20 +309,27 @@ pub fn build_free_bin(ctx: @BuildContext, bin: @BinaryTarget,
                 OptLevelError.OutOfRange(level) =>
                     eprint("  ✗ {bin.name()}: opt-level {level} is not one of 0-3\n")
             return Err(BuildFailure { setup: false, import_failed: false })
+    let name: String = free_bin_name(bin, @target)
+    var bin_path: String = string_from(ctx.out_dir.as_view())
+    bin_path.push('/')
+    bin_path.push_str(name.as_view())
     let abs_sources: String = free_sources_json(ctx)
-    let modules: Vec<String> = match module_list(ctx.python.as_view(), ctx.list_deps.as_view(),
-                                                bin.src_path(), "", ctx.deps_json.as_view(),
-                                                abs_sources.as_view(), env)
-        Ok(m) => m
-        Err(e) =>
-            print_stamped(hammer)
-            report_step_error(@e)
-            return Err(BuildFailure {
-                setup: error_is_setup(@e),
-                import_failed: is_import_failure(@e),
-            })
+    let query: ClosureQuery = ClosureQuery {
+        entry: bin.src_path(),
+        project_root: "",
+        deps_json: ctx.deps_json.as_view(),
+        sources_json: abs_sources.as_view(),
+    }
 
-    let provenance: Option<FreeProv> = free_provenance(ctx, bin, @modules, env)
+    match recall(ctx, @query, env)
+        Some(recalled) =>
+            if free_is_current(ctx, bin, @target, bin_path.as_view(), memo, @recalled, env)
+                return Ok(Built { path: bin_path, reused: true })
+        None => pass
+    let modules: Vec<String> = discover_closure(ctx, @query, hammer, env)?
+    if free_is_current(ctx, bin, @target, bin_path.as_view(), memo, @modules, env)
+        return Ok(Built { path: bin_path, reused: true })
+    let provenance: Option<FreeProv> = free_provenance(ctx, bin, memo, env)
     print_stamped(hammer)
 
     let scratch: String = match ctx.scratch_dir(bin.name())
@@ -337,15 +377,6 @@ pub fn build_free_bin(ctx: @BuildContext, bin: @BinaryTarget,
         print("{runtime_st.as_view()}  📦 Linking with runtime: {runtime_name}\n")
         runtime_obj = Some(provided)
 
-    var name: String = string_from(bin.name())
-    if target.uefi
-        name = uppercase(bin.name())
-        name.push_str(".EFI")
-    else
-        name.push_str(".elf")
-    var bin_path: String = string_from(ctx.out_dir.as_view())
-    bin_path.push('/')
-    bin_path.push_str(name.as_view())
     let linked: String = private_path(ctx.out_dir.as_view(), name.as_view())
 
     var link_count: i64 = objects.len
@@ -378,10 +409,11 @@ pub fn build_free_bin(ctx: @BuildContext, bin: @BinaryTarget,
             return Err(BuildFailure { setup: false, import_failed: false })
     match provenance
         Some(record) =>
-            write_free_manifest(ctx, bin, @target, @record, @modules, binary_sha.as_view())
+            write_free_manifest(ctx, bin, @target, @record, @modules, bin_path.as_view(),
+                                binary_sha.as_view())
         None => pass
     remove_scratch(scratch.as_view())
-    Ok(bin_path)
+    Ok(Built { path: bin_path, reused: false })
 
 # Link a freestanding binary: rld (or ld.lld, RITZ_LINK_PRODUCER=ld) for an
 # ELF, lld-link for a UEFI PE/COFF application. The runtime object, when
