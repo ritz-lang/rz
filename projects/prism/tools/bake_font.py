@@ -4,10 +4,10 @@
 The terminal and the login use JetBrains Mono NL Regular
 (fonts/JetBrainsMonoNL-Regular.ttf, SIL OFL) at two sizes: 16px for a screen
 1280 pixels wide or under, and 20px above it. Each is drawn at 1:1, one
-coverage level per screen pixel. The splash word uses Angelo's Aadhunik face
-at 64px. Pillow (FreeType) rasterizes each glyph to grayscale coverage so the
-session can blend its edges; this writes the tables the freestanding session
-draws. Regenerate with:
+coverage level per screen pixel. The product word on the splash and the
+login uses Angelo's Aadhunik face at 64px. Pillow (FreeType) rasterizes
+each glyph to grayscale coverage so the session can blend its edges; this
+writes the tables the freestanding session draws. Regenerate with:
 
     pip install pillow
     python3 projects/prism/tools/bake_font.py
@@ -101,17 +101,19 @@ pub const FONT_COVERAGE_LARGE: [{len(large)}]u8 = [
 
 def bake_heading() -> None:
     font = ImageFont.truetype(str(AADHUNIK), HEAD_POINT)
-    # The tight box of the whole word, so the splash centres ink, not padding.
-    box = font.getbbox("PRISM")
+    # The tight box of the whole word, so the splash and the login centre
+    # ink, not padding.
+    box = font.getbbox("INDIUM")
     w, h = box[2] - box[0], box[3] - box[1]
     img = Image.new("L", (w, h), 0)
-    ImageDraw.Draw(img).text((-box[0], -box[1]), "PRISM", font=font, fill=255)
+    ImageDraw.Draw(img).text((-box[0], -box[1]), "INDIUM", font=font, fill=255)
     packed = pack_nibbles(img.tobytes())
 
-    HEAD_OUT.write_text(f"""# The splash word, Aadhunik at {HEAD_POINT}px, 16 coverage levels.
+    HEAD_OUT.write_text(f"""# The product word, Aadhunik at {HEAD_POINT}px, 16 coverage levels.
 #
-# One bitmap, not a cell. The terminal face is session/font.ritz.
-# Baked by tools/bake_font.py from angelo's Aadhunik fixture.
+# The distribution label on the splash and the login, one bitmap, not a
+# cell. The terminal face is session/font.ritz. Baked by tools/bake_font.py
+# from angelo's Aadhunik fixture.
 
 # The word's bitmap size, in pixels.
 pub const HEAD_W: i64 = {w}
@@ -122,7 +124,7 @@ const HEAD_AA: [{len(packed)}]u8 = [
 {emit_bytes(packed)}
 ]
 
-# How much of pixel (x, y) of the splash word is ink, 0..255; 0 outside.
+# How much of pixel (x, y) of the product word is ink, 0..255; 0 outside.
 pub fn head_coverage(x: i64, y: i64) -> u8
     if x < 0 or y < 0 or x >= HEAD_W or y >= HEAD_H
         return 0
@@ -131,7 +133,7 @@ pub fn head_coverage(x: i64, y: i64) -> u8
     let level: u8 = if (at % 2) == 0 then (packed >> 4) else (packed & 0x0F)
     level * 17
 
-# True when more than half of pixel (x, y) of the splash word is ink.
+# True when more than half of pixel (x, y) of the product word is ink.
 pub fn head_on(x: i64, y: i64) -> bool
     head_coverage(x, y) > 128
 """)

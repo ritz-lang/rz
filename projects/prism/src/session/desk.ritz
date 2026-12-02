@@ -42,6 +42,10 @@ const PASSWORD_LABEL: StrView = "password"
 const DENIED: StrView = "denied"
 const PASSWORD_ROW: i64 = 2
 const DENIED_ROW: i64 = 4
+# The login form, in cells: the password label is its widest fixed line and
+# the denied row is the last one it paints.
+const LOGIN_FORM_COLS: i64 = 8
+const LOGIN_ROWS: i64 = 5
 # The longest scroll sequence the input parser waits on.
 const KEY_SEQ_MAX: i64 = 8
 # The escape byte that starts a key sequence from the tty.
@@ -98,8 +102,8 @@ pub struct Session
     width: i64
     height: i64
     face: Face              # the baked face the width draws with, at 1:1
-    inner_x: i64            # the tile's text grid origin
-    inner_y: i64
+    grid_x: i64             # the text grid origin: tile inner rect, or the login form
+    grid_y: i64
     cells: Cells
     pass: Secret
     key_buf: [8]u8          # a scroll sequence arriving from the tty
@@ -122,8 +126,8 @@ impl Session
             width: w,
             height: h,
             face: face,
-            inner_x: inner.left() as i64,
-            inner_y: inner.top() as i64,
+            grid_x: inner.left() as i64,
+            grid_y: inner.top() as i64,
             cells: Cells.new(cols, rows),
             pass: Secret { bytes: [0; PASS_MAX], len: 0 },
             key_buf: [0; 8],
@@ -156,7 +160,18 @@ impl Session
         self.height = h
         self.face = face
         self.cells.resize(cols, rows)
+        self.place_grid()
         self.stale = true
+
+    # Point the text grid at this phase's surface: the login form under the
+    # product word, or the terminal tile's inner rect.
+    fn place_grid(self: @&Session)
+        let origin: Rect = match self.phase
+            Splash => inner_rect(self.width, self.height)
+            Login => login_origin(self.width, self.height)
+            Terminal => inner_rect(self.width, self.height)
+        self.grid_x = origin.left() as i64
+        self.grid_y = origin.top() as i64
 
     # The number of lines in the terminal's scrollback.
     pub fn history_len(self: @Session) -> i64
@@ -247,6 +262,7 @@ impl Session
                 self.pass.wipe()
                 if ok
                     self.phase = Phase.Terminal
+                    self.place_grid()
                     self.cells.clear()
                     self.stale = true
                     return LoginOutcome.Opened
@@ -269,6 +285,7 @@ impl Session
         self.cells.write(output)
 
     fn layout_login(self: @&Session, denied: bool)
+        self.place_grid()
         self.cells.clear()
         self.cells.write(ACCOUNT)
         self.cells.go_to_row(PASSWORD_ROW)
@@ -284,9 +301,52 @@ impl Session
 pub fn session_paint<S: Scanout>(s: @&Session, out: @&S)
     match s.phase
         Splash => paint_splash(s, out)
-        Login => paint_cells(s, out)
+        Login => paint_login(s, out)
         Terminal => paint_cells(s, out)
     s.stale = false
+
+# The login surface is the compositor's, not a terminal's: the brand fill
+# and word, with the login form centred beneath the word and no tile.
+fn paint_login<S: Scanout>(s: @&Session, out: @&S)
+    if s.stale
+        fill_rows(out, 0, out.height(), SPLASH)
+        let word: Rect = login_word_origin(s.width, s.height)
+        paint_heading_at(out, word.left() as i64, word.top() as i64)
+    for row in 0..LOGIN_ROWS
+        for col in 0..s.cells.cols()
+            paint_cell(s, out, row, col, SPLASH)
+
+# The product word at screen (x0, y0), one coverage pixel per screen pixel.
+fn paint_heading_at<S: Scanout>(out: @&S, x0: i64, y0: i64)
+    for gy in 0..HEAD_H
+        for gx in 0..HEAD_W
+            let a: u8 = head_coverage(gx, gy)
+            if a != 0
+                out.put(x0 + gx, y0 + gy, blend(SPLASH, INK, a))
+
+# The login form's text grid on a width-by-height screen: a fixed-width
+# block centred horizontally, with the word and form centred vertically as
+# one block. The compositor owns this surface; the terminal tile is not in
+# it.
+pub fn login_origin(width: i64, height: i64) -> Rect
+    let w: i64 = clamp(width, 1, MAX_EDGE)
+    let h: i64 = clamp(height, 1, MAX_EDGE)
+    let face: Face = face_for(w)
+    let form_w: i64 = LOGIN_FORM_COLS * face.cell_w()
+    let form_h: i64 = LOGIN_ROWS * face.cell_h()
+    let block_h: i64 = HEAD_H + WORD_GAP + form_h
+    let top: i64 = clamp((h - block_h) / 2, 0, MAX_EDGE)
+    let x: i64 = clamp((w - form_w) / 2, 0, MAX_EDGE)
+    let y: i64 = clamp(top + HEAD_H + WORD_GAP, 0, MAX_EDGE)
+    Rect.new(x as i32, y as i32, form_w as u32, form_h as u32)
+
+# The product word's rect on the login surface, centred above the form.
+pub fn login_word_origin(width: i64, height: i64) -> Rect
+    let w: i64 = clamp(width, 1, MAX_EDGE)
+    let form: Rect = login_origin(w, height)
+    let x: i64 = clamp((w - HEAD_W) / 2, 0, MAX_EDGE)
+    let y: i64 = form.top() as i64 - HEAD_H - WORD_GAP
+    Rect.new(x as i32, y as i32, HEAD_W as u32, HEAD_H as u32)
 
 fn clamp(n: i64, lo: i64, hi: i64) -> i64
     if n < lo
@@ -321,11 +381,7 @@ fn paint_splash<S: Scanout>(s: @Session, out: @&S)
 fn paint_word<S: Scanout>(s: @Session, out: @&S, bar_y: i64)
     let x0: i64 = (s.width - HEAD_W) / 2
     let y0: i64 = bar_y - HEAD_H - WORD_GAP
-    for gy in 0..HEAD_H
-        for gx in 0..HEAD_W
-            let a: u8 = head_coverage(gx, gy)
-            if a != 0
-                out.put(x0 + gx, y0 + gy, blend(SPLASH, INK, a))
+    paint_heading_at(out, x0, y0)
 
 fn paint_cells<S: Scanout>(s: @&Session, out: @&S)
     var rows: RowRange = s.cells.take_dirty()
@@ -334,7 +390,7 @@ fn paint_cells<S: Scanout>(s: @&Session, out: @&S)
         rows = RowRange { lo: 0, hi: s.cells.rows() }
     for row in rows.lo..rows.hi
         for col in 0..s.cells.cols()
-            paint_cell(s, out, row, col)
+            paint_cell(s, out, row, col, TILE_BG)
 
 # The canvas, the tile's fill and its rounded rim. Away from the corners the
 # tile is a plain 1px ring around a fill, so those are three rect fills and
@@ -366,19 +422,19 @@ fn paint_corners<S: Scanout>(tile: @Tile, out: @&S)
             out.put(xl, yb, tile.colour(xl, yb))
             out.put(xr, yb, tile.colour(xr, yb))
 
-fn paint_cell<S: Scanout>(s: @Session, out: @&S, row: i64, col: i64)
+fn paint_cell<S: Scanout>(s: @Session, out: @&S, row: i64, col: i64, surface: u32)
     let cell: Cell = s.cells.cell_at(row, col)
     let bold: bool = (cell.attrs & ATTR_BOLD) != 0
     var fg: u32 = if cell.fg.is_default() then INK else cell.fg.value(bold)
-    var bg: u32 = if cell.bg.is_default() then TILE_BG else cell.bg.value(false)
+    var bg: u32 = if cell.bg.is_default() then surface else cell.bg.value(false)
     if (cell.attrs & ATTR_REVERSE) != 0
         let swap: u32 = fg
         fg = bg
         bg = swap
     let cw: i64 = s.face.cell_w()
     let ch: i64 = s.face.cell_h()
-    let x0: i64 = s.inner_x + col * cw
-    let y0: i64 = s.inner_y + row * ch
+    let x0: i64 = s.grid_x + col * cw
+    let y0: i64 = s.grid_y + row * ch
     # The cell is its background, then the glyph's coverage over it, one
     # screen pixel per coverage level.
     out.fill_rect(x0, y0, cw, ch, bg)
