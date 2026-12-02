@@ -6,8 +6,8 @@ Two renderers live here:
   * ``--session`` draws the Prism session (the PT4 canvas and terminal tile)
     pixel for pixel: the geometry and colours are read from the Ritz sources
     (``src/session/tile.ritz``, ``desk.ritz``) and the glyphs from the baked
-    font in ``src/session/font.ritz``. It needs only the standard library and
-    writes ``output/session_preview.ppm`` and ``.png``.
+    coverage in ``src/session/font_data.ritz``. It needs only the standard
+    library and writes ``output/session_preview.ppm`` and ``.png``.
 
   * the default mode renders a font sample sheet of the text pipeline, which
     needs Pillow (``pip install pillow``).
@@ -42,11 +42,11 @@ def constants(text):
     return found
 
 
-def font_bitmap(text):
-    """The 1-bit glyph table from font.ritz, as bytes."""
-    block = re.search(r"FONT_BITMAP:\s*\[\d+\]u8\s*=\s*\[(.*?)\]", text, re.S)
+def font_coverage(text):
+    """The packed 16-level glyph coverage table from font_data.ritz."""
+    block = re.search(r"FONT_COVERAGE:\s*\[\d+\]u8\s*=\s*\[(.*?)\]", text, re.S)
     if not block:
-        raise SystemExit("font.ritz: no FONT_BITMAP")
+        raise SystemExit("font_data.ritz: no FONT_COVERAGE")
     return bytes(int(b, 16) for b in re.findall(r"0x([0-9A-Fa-f]{2})", block.group(1)))
 
 
@@ -61,6 +61,7 @@ class Session:
         tile = read_source("tile.ritz")
         desk = read_source("desk.ritz")
         font = read_source("font.ritz")
+        font_data = read_source("font_data.ritz")
 
         c = constants(tile)
         c.update(constants(desk))
@@ -87,16 +88,20 @@ class Session:
         self.font_h = c["FONT_H"] * self.scale
         self.cols = max(self.inner[2] // self.font_w, 1)
         self.rows = max(self.inner[3] // self.font_h, 1)
-        self.font_size = c["FONT_W"], c["FONT_H"], c["FONT_STRIDE"], c["FONT_FIRST"]
-        self.bitmap = font_bitmap(font)
+        self.font_size = c["FONT_W"], c["FONT_H"], c["FONT_FIRST"]
+        self.coverage = font_coverage(font_data)
 
-    def glyph_on(self, ch, gx, gy):
-        gw, gh, stride, first = self.font_size
+    def glyph_coverage(self, ch, gx, gy):
+        gw, gh, first = self.font_size
         index = ord(ch) - first
-        if index < 0 or index >= len(self.bitmap) // (gh * stride):
-            return False
-        at = index * gh * stride + gy * stride + gx // 8
-        return (self.bitmap[at] >> (7 - gx % 8)) & 1 == 1
+        if index < 0:
+            return 0
+        at = index * gh * gw + gy * gw + gx
+        if at < 0 or at // 2 >= len(self.coverage):
+            return 0
+        packed = self.coverage[at // 2]
+        level = packed >> 4 if at % 2 == 0 else packed & 0x0F
+        return level * 17
 
     @staticmethod
     def inside_rounded(dx, dy, w, h, r):
@@ -139,7 +144,7 @@ class Session:
 
         ink = (self.ink >> 16 & 0xFF, self.ink >> 8 & 0xFF, self.ink & 0xFF)
         bg = (self.tile_bg >> 16 & 0xFF, self.tile_bg >> 8 & 0xFF, self.tile_bg & 0xFF)
-        glyph_w, glyph_h, _, _ = self.font_size
+        glyph_w, glyph_h, _ = self.font_size
         ox, oy, _, _ = self.inner
         for row, line in enumerate(lines[: self.rows]):
             for col, ch in enumerate(line[: self.cols]):
@@ -147,9 +152,14 @@ class Session:
                 y0 = oy + row * self.font_h
                 for gy in range(glyph_h):
                     for gx in range(glyph_w):
+                        a = self.glyph_coverage(ch, gx, gy)
+                        if a == 0:
+                            continue
+                        rgb = tuple(
+                            (f * a + b * (255 - a)) // 255 for f, b in zip(ink, bg)
+                        )
                         for sy in range(self.scale):
                             for sx in range(self.scale):
-                                rgb = ink if self.glyph_on(ch, gx, gy) else bg
                                 put(x0 + gx * self.scale + sx, y0 + gy * self.scale + sy, rgb)
         return pixels
 
