@@ -103,8 +103,10 @@ KERNEL_MAIN_SLOC_AFTER_MAX = 80
 MAIN_SLOC_BEFORE = 595
 # #5265: the HDA driver adds its two lines (the import and the boot call);
 # #5300: the console's line-discipline init adds its two lines (the tty
-# import and the boot call); the cap holds the rest of main.ritz at 379.
-MAIN_SLOC_AFTER_MAX = 383
+# import and the boot call); #5453: the crash-ring export adds its three
+# (the import, the install call and kernel_tail's boot-option read); the cap
+# holds the rest of main.ritz at 379.
+MAIN_SLOC_AFTER_MAX = 386
 
 
 def _code(path):
@@ -195,14 +197,14 @@ def test_network_self_tests_are_opt_in():
     alone until init is up."""
     code = _code(POSTINIT)
     assert re.search(
-        r"^pub fn postinit_diagnostics\(run_net_selftests: bool, run_net_responder: bool\)$",
+        r"^pub fn postinit_diagnostics\(net_selftests: bool, net_responder: bool, crash_export: bool\)$",
         code, re.M)
     body = _body(code, "postinit_diagnostics")
-    # Exactly one call, and it is indented under `if run_net_selftests`.
+    # Exactly one call, and it is indented under `if net_selftests`.
     assert body.count("network_dhcp_ping(") == 1, body
-    guard = re.search(r"^    if run_net_selftests\n(        .*\n)+", body, re.M)
-    assert guard, "network_dhcp_ping() is not guarded by run_net_selftests"
-    assert "network_dhcp_ping(run_net_responder)" in guard.group(0)
+    guard = re.search(r"^    if net_selftests\n(        .*\n)+", body, re.M)
+    assert guard, "network_dhcp_ping() is not guarded by net_selftests"
+    assert "network_dhcp_ping(net_responder, crash_export)" in guard.group(0)
 
 
 def test_moved_block_is_in_postinit_not_main():
@@ -264,7 +266,7 @@ def test_kernel_main_keeps_the_boot_order():
         # #4735: the probe and pid 1, then the spawn on pid 1's stack
         r"\bnet_ring1_boot\(kernel_tail, boot_option\(HARLAND_BOOT_FLAG_NIC_MSI\)\)",
         r"\bnet_ring1_spawn\(boot_option\(HARLAND_BOOT_FLAG_NETD_SPIN\)\)",
-        r"\bpostinit_diagnostics\(run_net_selftests, run_net_responder\)",
+        r"\bpostinit_diagnostics\(run_net_selftests, run_net_responder, run_crash_export\)",
         # #1885: the opt-in ring dump shows the whole boot log before init runs.
         r"\bring_dump\(\)",
         r"\brun_init\(\)",

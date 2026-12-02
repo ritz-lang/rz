@@ -37,8 +37,10 @@ BOOT_MAIN = HARLAND / "boot" / "src" / "main.ritz"
 HANDOFF = HARLAND / "boot_abi" / "src" / "handoff.ritz"
 TOOLS = HARLAND / "tools"
 
-# Boot scripts that boot the kernel. Only the NIC gate asks for the network
-# self-tests; the rest must boot with the NIC untouched.
+# Boot scripts that boot the kernel. Only the NIC gates ask for the network
+# self-tests; the rest must boot with the NIC untouched. The crash-export gate
+# is the second: it raises its panic once the self-test has the stack up, and
+# the export it receives is the proof the NIC ran.
 BOOT_SCRIPTS = [
     "test_tier1_boot.sh",
     "test_nvme_boot.sh",
@@ -47,7 +49,9 @@ BOOT_SCRIPTS = [
     "test_shell_boot.sh",
     "test_irq_dest_boot.sh",
     "test_msix_boot.sh",
+    "test_crash_export_boot.sh",
 ]
+NIC_GATE_SCRIPTS = {"test_msix_boot.sh", "test_crash_export_boot.sh"}
 
 
 def _code(path):
@@ -142,7 +146,9 @@ def test_kernel_hands_the_responder_option_to_postinit():
     # kernel_tail: the boot after the ring-1 cutover's steps (#4735)
     body = _fn_body(_code(MAIN), "kernel_tail")
     assert "let run_net_responder: bool = boot_option(HARLAND_BOOT_FLAG_NET_RESPONDER)" in body
-    assert "postinit_diagnostics(run_net_selftests, run_net_responder)" in body
+    # The crash-export boot raises its panic inside the network self-test.
+    assert "let run_crash_export: bool = boot_option(HARLAND_BOOT_FLAG_CRASH_EXPORT)" in body
+    assert "postinit_diagnostics(run_net_selftests, run_net_responder, run_crash_export)" in body
 
 
 def test_postinit_waits_for_a_peer_ping_only_when_asked():
@@ -151,7 +157,7 @@ def test_postinit_waits_for_a_peer_ping_only_when_asked():
     evidence in the serial log."""
     code = _code(KERNEL_SRC / "postinit.ritz")
     diagnostics = _fn_body(code, "postinit_diagnostics")
-    assert "network_dhcp_ping(run_net_responder)" in diagnostics
+    assert "network_dhcp_ping(net_responder, crash_export)" in diagnostics
     net = _fn_body(code, "network_dhcp_ping")
     assert "network_wait_for_peer_ping()" in net
     wait = _fn_body(code, "network_wait_for_peer_ping")
@@ -176,7 +182,7 @@ def test_kernel_reads_flags_only_from_a_v3_boot_info():
     assert re.search(r"^var boot_flags: u32 = 0$", code, re.M)
     body = _fn_body(code, "kernel_tail")
     assert "let run_net_selftests: bool = boot_option(HARLAND_BOOT_FLAG_NET_SELFTEST)" in body
-    assert "postinit_diagnostics(run_net_selftests, run_net_responder)" in body
+    assert "postinit_diagnostics(run_net_selftests, run_net_responder, run_crash_export)" in body
 
 
 def test_main_imports_the_flag_constants():
@@ -185,18 +191,20 @@ def test_main_imports_the_flag_constants():
             "HARLAND_BOOT_FLAG_NET_RESPONDER"} <= names
 
 
-def test_only_the_qemu_nic_gate_asks_for_the_network_self_tests():
-    """Only the NIC gate writes the marker into its ESP; the other boots may
+def test_only_the_qemu_nic_gates_ask_for_the_network_self_tests():
+    """Only the NIC gates write the marker into their ESP; the other boots may
     mention it (to assert its absence) but must not create it."""
     for name in BOOT_SCRIPTS:
         assert (TOOLS / name).is_file(), f"missing boot script {name}"
         text = (TOOLS / name).read_text()
-        if name == "test_msix_boot.sh":
+        if name in NIC_GATE_SCRIPTS:
             assert "esp/harland/net-selftest" in text, \
-                "the NIC gate must create the boot option"
+                f"the NIC gate {name} must create the boot option"
         else:
             assert "esp/harland/net-selftest" not in text, \
                 f"{name} must not ask for the NIC tests"
+    # The crash-export gate asks for its own option too.
+    assert "esp/harland/crash-export" in (TOOLS / "test_crash_export_boot.sh").read_text()
 
 
 def test_a_boot_without_the_option_asserts_the_skip_and_no_nic_init():
