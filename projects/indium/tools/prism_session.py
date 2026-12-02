@@ -14,9 +14,10 @@ then a terminal, then `echo hi` showing a line `hi` and a prompt, then
 the next key, when the session restores the terminal, then buddhafinger
 drawing its NORMAL status line (a full-screen program, which works only
 because the line runs on a pseudo-terminal) and `:q` returning to the
-prompt, then /test/numbered printing `line 1` to `line 200`, then
-Shift+PgUp, typed as the tty's escape sequence, showing an earlier line and
-not the last.
+prompt, then `sleep 100` stopped by Ctrl-C (0x03 reaches rzsh's pty) and Up
+recalling that line (ESC [ A reaches the session's editor), then
+/test/numbered printing `line 1` to `line 200`, then Shift+PgUp, typed as
+the tty's escape sequence, showing an earlier line and not the last.
 The splash's screendump also has to be at least 1400x900 (AGAST #5459):
 below that the frame is the firmware's small default mode, whose doubled
 glyphs leave the terminal a tiny grid. Prints `FRAME <seconds>` when the
@@ -85,6 +86,16 @@ NUMBERED = "slash t e s t slash n u m b e r e d spc 2 0 0 ret"
 # Shift+PgUp as the tty sends it, ESC [ 5 ; 2 ~, then the line end that
 # hands the line to the session.
 SCROLL_UP = "esc bracket_left 5 semicolon 2 shift-grave_accent ret"
+# A command that keeps running until Ctrl-C reaches it (#5458), and the two
+# keys that must travel the same byte path: Ctrl-C (0x03) to the pty master,
+# Up (ESC [ A) to the session's line editor.
+SLEEP_LINE = "s l e e p spc 1 0 0"
+SLEEP_TEXT = "rzsh> sleep 100"
+CTRL_C = "ctrl-c"
+UP = "up"
+# How long to wait after Enter before the first Ctrl-C, so the command is
+# running on its pty rather than still queued for the session's reader.
+CTRL_C_DELAY_S = 0.7
 NUMBERED_LINE = re.compile(r"line (\d+)")
 
 
@@ -292,6 +303,16 @@ def lines_end_at_prompt(lines: list[str]) -> bool:
     return bool(shown) and shown[-1].startswith("rzsh>")
 
 
+def bare_prompt_count(lines: list[str]) -> int:
+    """The empty prompts on the screen: a finished command adds one."""
+    return sum(1 for line in lines if line == "rzsh>")
+
+
+def last_line_is(lines: list[str], want: str) -> bool:
+    shown = [line for line in lines if line]
+    return bool(shown) and shown[-1] == want
+
+
 def scrolled_back(lines: list[str], lowest_live: int) -> int | None:
     """The earlier line the viewport shows once scrolled up: one below the
     lowest the live screen held, with the last line gone. None until then."""
@@ -355,6 +376,8 @@ def watch(args: argparse.Namespace) -> int:
     phase = "splash"
     lowest_live = 0
     nested_at = 0.0
+    prompt_base = 0
+    ctrl_at = 0.0
     why = "timeout"
     rc = EXIT_FAIL
     qmp = None
@@ -465,6 +488,47 @@ def watch(args: argparse.Namespace) -> int:
                 if lines_end_at_prompt(lines):
                     save(shots, "editor-quit", shot, text)
                     print("EDITOR QUIT")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(SLEEP_LINE))
+                    phase = "sleep-typed"
+                time.sleep(0.1)
+                continue
+            if phase == "sleep-typed":
+                if last_line_is(lines, SLEEP_TEXT):
+                    save(shots, "sleep-typed", shot, text)
+                    print("SLEEP typed")
+                    prompt_base = bare_prompt_count(lines)
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys("ret"))
+                    ctrl_at = time.monotonic()
+                    phase = "sleep-running"
+                time.sleep(0.1)
+                continue
+            if phase == "sleep-running":
+                # The command is on its pty. Ctrl-C must reach the slave's
+                # line discipline and kill it, returning the prompt; resend
+                # if a key landed before the command owned the pty.
+                if bare_prompt_count(lines) > prompt_base:
+                    save(shots, "ctrl-c", shot, text)
+                    print("CTRL-C returned the prompt")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(UP))
+                    phase = "history-up"
+                elif time.monotonic() - ctrl_at >= CTRL_C_DELAY_S:
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(CTRL_C))
+                    ctrl_at = time.monotonic()
+                time.sleep(0.1)
+                continue
+            if phase == "history-up":
+                # Up must recall the line just entered (#5458).
+                if last_line_is(lines, SLEEP_TEXT):
+                    save(shots, "history-up", shot, text)
+                    print("HISTORY Up recalled the last line")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(CTRL_C))
+                    phase = "history-clear"
+                time.sleep(0.1)
+                continue
+            if phase == "history-clear":
+                if last_line_is(lines, "rzsh>"):
+                    save(shots, "history-clear", shot, text)
+                    print("HISTORY cleared")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(NUMBERED))
                     phase = "numbered"
                 time.sleep(0.1)

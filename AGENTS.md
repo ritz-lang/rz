@@ -133,7 +133,9 @@ mausoleum, tome, spire, harland, ...) are built on it. `projects/larb/`
 holds ecosystem standards and design docs, not buildable code. Design notes
 for the compiler and ritzlib live under
 [`projects/ritz/docs/`](projects/ritz/docs/); the terminal-output layer is
-[`TTY_OUTPUT.md`](projects/ritz/docs/TTY_OUTPUT.md).
+[`TTY_OUTPUT.md`](projects/ritz/docs/TTY_OUTPUT.md). The terminal
+byte path (keyboard, console, pty, Ctrl-C, history) is
+[`projects/harland/docs/TTY.md`](projects/harland/docs/TTY.md).
 
 ## Testing and validation
 

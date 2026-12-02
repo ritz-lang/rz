@@ -27,8 +27,13 @@ import ritzlib.option
 import ritzlib.result
 import ritzlib.span { Span }
 import syscall.errno { Errno }
-import fs.syscall { fs_pty_open, fs_pty_read, fs_pty_write }
-import proc.table { BLOCK_PTY, proc_block, proc_current, proc_reap_pending, proc_wake }
+import fs.syscall { fs_pty_open, fs_pty_read, fs_pty_write, fs_pty_end }
+import tty.pty { PtyEnd, PtySide, pty_fg, pty_take_intr }
+import tty.ldisc { TTY_INTR_STATUS }
+import proc.table {
+    BLOCK_PTY, proc_block, proc_current, proc_mark_exit_fg,
+    proc_reap_pending, proc_wake
+}
 import proc.sched { sched_block }
 import proc.waitq { waitq_can_park }
 import proc.waitset { waitset_ptys_changed }
@@ -71,6 +76,25 @@ pub fn pty_read_wait(fd: i32, dst: Span<u8>) -> Result<i64, Errno>
         sched_block()
         enable_interrupts()
 
+# A write to the master is typed input for the slave. If it raised a Ctrl-C
+# under the slave's ISIG, deliver it to the pair's foreground: the process
+# that typed it (the terminal's owner) is not the one that exits, so the
+# kernel marks the foreground instead of killing the caller.
+fn pty_deliver_intr(fd: i32)
+    let end: PtyEnd = match fs_pty_end(fd)
+        Some(e) => e
+        None => return
+    match end.side
+        PtySide.Slave => return
+        PtySide.Master => pass
+    if not pty_take_intr(end.pty)
+        return
+    match pty_fg(end.pty)
+        Some(fg) =>
+            let _killed: i32 = proc_mark_exit_fg(
+                fg.pid, fg.root_in, TTY_INTR_STATUS)
+        None => pass
+
 # write(fd, src) on a pty fd: Ok(src.len()) once all of it is in, else
 # Ok(what went in before the other end left, or the caller was told to
 # exit), or Err when nothing did (BadF: not a write end; Io: no other end).
@@ -86,6 +110,7 @@ pub fn pty_write_wait(fd: i32, src: Span<u8>) -> Result<i64, Errno>
                 done = done + n
                 if n > 0
                     pty_changed()
+                    pty_deliver_intr(fd)
                 if done >= src.len()
                     return Ok(done)
                 continue

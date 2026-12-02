@@ -375,7 +375,7 @@ def test_irq4_feeds_the_line_discipline_and_delivers_ctrl_c():
     assert "g_ldisc.input(" in _body(_code(CONSOLE), "tty_console_input")
     kill = _body(_code(CONSOLE), "tty_console_kill_foreground")
     assert "process_kill_current(TTY_INTR_STATUS)" in kill
-    assert re.search(r"TTY_INTR_STATUS: i32 = 130\b", _code(CONSOLE))
+    assert re.search(r"TTY_INTR_STATUS: i32 = 130\b", _code(LDISC))
     due = _body(_code(CONSOLE), "tty_console_intr_due")
     assert "tty_fg_is_current()" in due, "only the foreground; init never (tty/fg.ritz)"
 
@@ -528,7 +528,8 @@ FG_CLAIMS = {1: "nothing running: no foreground", 2: "init alone: no foreground"
 @pytest.mark.integration
 def test_foreground_group(tmp_path):
     tree = tmp_path / "tree"
-    for src, rel in [(ERRNO, "syscall/errno.ritz"), (PROC_TABLE, "proc/table.ritz"), (FG, "tty/fg.ritz")]:
+    for src, rel in [(ERRNO, "syscall/errno.ritz"), (PROC_TABLE, "proc/table.ritz"),
+                     (LDISC, "tty/ldisc.ritz"), (FG, "tty/fg.ritz")]:
         (tree / rel).parent.mkdir(parents=True, exist_ok=True)
         (tree / rel).write_text(src.read_text())
     (tmp_path / "t.ritz").write_text(FG_PROGRAM + CPU_HOOKS)
@@ -537,6 +538,7 @@ def test_foreground_group(tmp_path):
     for src, name, extra in [(tmp_path / "t.ritz", "t", ()),
                              (tree / "syscall/errno.ritz", "errno", ("--no-runtime",)),
                              (tree / "proc/table.ritz", "table", ("--no-runtime",)),
+                             (tree / "tty/ldisc.ritz", "ldisc", ("--no-runtime",)),
                              (tree / "tty/fg.ritz", "fg", ("--no-runtime",))]:
         ll = tmp_path / f"{name}.ll"
         proc = run_ritz0([str(src), "-o", str(ll), *extra], cwd=tmp_path, env=env, timeout=300)
@@ -566,7 +568,7 @@ def test_tty_setfg_syscall():
     sys = _code(SYS)
     assert re.search(r"SYS_TTY_SETFG: i64 = 16\b", sys)
     assert "SYS_TTY_SETFG" in _body(sys, "sys_tty_setfg")
-    for code in (sys, _code(FG)):
+    for code in (sys, _code(LDISC)):
         for name, n in (("NONE", 0), ("CHILDREN", 1), ("PID", 2)):
             assert re.search(rf"TTY_FG_{name}: u64 = {n}\b", code), name
 
@@ -778,7 +780,7 @@ def test_every_exit_path_restores_the_console():
     assert exit_body.index("tty_restore_exit(") < exit_body.index("proc_exit_current("), \
         "restored before the parent can run"
     assert "sys_exit_impl(status)" in _body(process, "process_kill_current")
-    assert "sys_exit_impl(PROC_REAP_STATUS)" in _body(process, "process_reap_exit")
+    assert "sys_exit_impl(proc_reap_status_current())" in _body(process, "process_reap_exit")
     console = _code(CONSOLE)
     assert "tty_restore_set_attrs(@&g_ldisc, flags)" in _body(console, "tty_console_set_flags")
     assert "tty_restore_set_fg(mode, pid)" in _body(console, "tty_console_set_fg")

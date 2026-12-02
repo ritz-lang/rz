@@ -8,6 +8,7 @@
 # `harland`, whose password is its name.
 
 import ritzlib.ct { ct_eq }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.span { Span, Bytes }
 import ritzlib.string { String, string_from, string_new }
@@ -15,7 +16,10 @@ import ritzlib.strview { StrView }
 
 import types.rect { Rect }
 import backend.scanout { Scanout }
-import input.keyboard { ScrollKey, SequenceMatch, scroll_sequence }
+import input.keyboard {
+    HistoryDir, HistoryMatch, ScrollKey, SequenceMatch,
+    history_sequence, scroll_sequence
+}
 import session.font { FONT_W, FONT_H, glyph_coverage }
 import session.heading { HEAD_W, HEAD_H, head_coverage }
 import session.tile { CANVAS, TILE_BG, TILE_BORDER, Tile, inner_rect }
@@ -53,6 +57,10 @@ const KEY_ESC: u8 = 0x1B
 # The bytes a terminal's backspace key sends.
 const KEY_BS: u8 = 0x08
 const KEY_DEL: u8 = 0x7F
+# Ctrl-C at the prompt abandons the line being typed.
+const KEY_INTR: u8 = 0x03
+# Lines the terminal remembers for Up and Down. The oldest fall off.
+pub const LINE_HISTORY_MAX: i64 = 64
 
 # The screen that is up.
 pub enum Phase
@@ -100,7 +108,9 @@ pub struct Session
     cells: Cells
     pass: Secret
     line: String            # the terminal line being typed
-    key_buf: [8]u8          # a scroll sequence arriving from the tty
+    line_history: Vec<String>    # entered lines, oldest first
+    line_history_at: i64         # the history line Up/Down shows; len at the live line
+    key_buf: [8]u8          # a scroll or history sequence arriving from the tty
     key_len: i64
     stale: bool             # the whole screen must be painted, not only dirty rows
 
@@ -125,6 +135,8 @@ impl Session
             cells: Cells.new(cols, rows),
             pass: Secret { bytes: [0; PASS_MAX], len: 0 },
             line: string_new(),
+            line_history: vec_new<String>(),
+            line_history_at: 0,
             key_buf: [0; 8],
             key_len: 0,
             stale: true
@@ -158,6 +170,11 @@ impl Session
     pub fn history_len(self: @Session) -> i64
         self.cells.history_len()
 
+    # The entered lines Up and Down move through. The oldest fall off at
+    # LINE_HISTORY_MAX.
+    pub fn line_history_len(self: @Session) -> i64
+        self.line_history.len()
+
     # How many lines the terminal is scrolled up from the live bottom.
     pub fn view_offset(self: @Session) -> i64
         self.cells.view_offset()
@@ -186,19 +203,20 @@ impl Session
 
     # One byte from the keyboard: part of the password on the login, echoed
     # on the terminal. Line ends are for `enter`; the splash ignores keys.
-    # On the terminal a shift-page or home/end sequence moves the viewport
-    # instead of being typed.
+    # A key sequence is the terminal's in every phase, never text: an arrow
+    # at the login must not put its `[` and `A` in the password. On the
+    # terminal a history key recalls a line and a shift-page or home/end
+    # sequence moves the viewport instead of being typed.
     pub fn type_byte(self: @&Session, b: u8)
         if b == '\n' or b == '\r'
+            return
+        if b == KEY_ESC or self.key_len > 0
+            self.key_byte(b)
             return
         match self.phase
             Splash => pass
             Login => self.login_byte(b)
-            Terminal =>
-                if b == KEY_ESC or self.key_len > 0
-                    self.key_byte(b)
-                else
-                    self.terminal_byte(b)
+            Terminal => self.terminal_byte(b)
 
     # A password byte: backspace rubs out the last one, and each other
     # visible byte is masked with a `*` on the password row.
@@ -215,7 +233,8 @@ impl Session
         self.cells.write_byte('*')
 
     # A byte of the line being typed: echoed and kept for `enter`. Raw input
-    # delivers control bytes too; the only one a line takes is backspace.
+    # delivers control bytes too; backspace rubs out and Ctrl-C abandons the
+    # line, as a terminal does.
     fn terminal_byte(self: @&Session, b: u8)
         if b == KEY_BS or b == KEY_DEL
             if self.line.len() > 0
@@ -224,6 +243,9 @@ impl Session
                 self.cells.write_byte(' ')
                 self.cells.write_byte(KEY_BS)
             return
+        if b == KEY_INTR
+            self.show_line("")
+            return
         if b < 32
             return
         if self.line.len() >= LINE_MAX
@@ -231,13 +253,64 @@ impl Session
         let _pushed: bool = self.line.push(b)
         self.cells.write_byte(b)
 
-    # A byte that may be part of a scroll sequence. A complete one moves the
-    # viewport and is not typed; a run that is no sequence is dropped.
+    # Show `text` as the line being typed, rubbing out what was there.
+    fn show_line(self: @&Session, text: StrView)
+        while self.line.len() > 0
+            let _dropped: u8 = self.line.pop()
+            self.cells.write_byte(KEY_BS)
+            self.cells.write_byte(' ')
+            self.cells.write_byte(KEY_BS)
+        for b in text
+            if self.line.len() >= LINE_MAX
+                return
+            let _pushed: bool = self.line.push(b)
+            self.cells.write_byte(b)
+
+    # Keep an entered line for Up. The oldest falls off when the history is
+    # full, so a long session's memory stays bounded.
+    fn line_history_add(self: @&Session, text: StrView)
+        if self.line_history.len() >= LINE_HISTORY_MAX
+            let _old: String = self.line_history.remove(0)
+        let _pushed: bool = self.line_history.push(string_from(text))
+
+    # Up and Down move through the entered lines; Down past the newest
+    # returns to an empty line.
+    fn line_history_move(self: @&Session, dir: HistoryDir)
+        let count: i64 = self.line_history.len()
+        match dir
+            HistoryDir.Up =>
+                if count == 0 or self.line_history_at == 0
+                    return
+                self.line_history_at -= 1
+                let recalled: @String = @*self.line_history.get_ptr(self.line_history_at)
+                self.show_line(recalled.as_view())
+            HistoryDir.Down =>
+                if self.line_history_at >= count
+                    return
+                self.line_history_at += 1
+                if self.line_history_at == count
+                    self.show_line("")
+                else
+                    let recalled: @String = @*self.line_history.get_ptr(self.line_history_at)
+                    self.show_line(recalled.as_view())
+
+    # A byte that may be part of a key sequence. A history key recalls a
+    # line; a complete scroll sequence moves the viewport; neither is typed.
+    # A run that is no sequence is dropped.
     fn key_byte(self: @&Session, b: u8)
         if self.key_len >= KEY_SEQ_MAX
             self.key_len = 0
         self.key_buf[self.key_len] = b
         self.key_len += 1
+        match history_sequence(@self.key_buf, self.key_len)
+            HistoryMatch.Move(dir) =>
+                self.line_history_move(dir)
+                self.key_len = 0
+                return
+            HistoryMatch.More =>
+                return
+            HistoryMatch.NotAHistoryKey =>
+                pass
         let matched: SequenceMatch = scroll_sequence(@self.key_buf, self.key_len)
         match matched
             SequenceMatch.Scroll(key) =>
@@ -264,7 +337,10 @@ impl Session
                 None
             Terminal =>
                 let entered: String = string_from(self.line.as_view())
+                if entered.len() > 0
+                    self.line_history_add(entered.as_view())
                 self.line.clear()
+                self.line_history_at = self.line_history.len()
                 self.cells.write_byte('\n')
                 Some(entered)
 

@@ -106,6 +106,10 @@ pub const BLOCK_PTY: u8 = 6         # a pseudo-terminal takes or gives bytes
 # Proc.flags
 pub const PROC_REAP: u8 = 1         # exit at the next return to user (proc_mark_exit)
 
+# The exit status of a process reaped through PROC_REAP: 128 + 9, as if it
+# had been sent SIGKILL. A terminal's Ctrl-C marks its foreground with 130.
+pub const PROC_REAP_STATUS: i32 = 137
+
 # Why proc_mark_exit refused.
 pub enum MarkError
     Init            # pid 1: init is never reaped this way
@@ -137,6 +141,7 @@ pub struct Proc
     block: u8               # BLOCKED: why (BLOCK_*)
     detached: u8            # its parent exited: its exit frees it, no zombie
     flags: u8               # PROC_REAP
+    reap_status: i32        # the exit status PROC_REAP uses
     pml4: u64               # page table (CR3)
     ksp: u64                # kernel RSP saved by sched_switch while it isn't running
     wait_pid: u64           # BLOCK_CHILD: the child it waits for
@@ -217,6 +222,7 @@ fn proc_free(i: i32)
     procs[i].block = BLOCK_NONE
     procs[i].detached = 0
     procs[i].flags = 0
+    procs[i].reap_status = 0
     procs[i].wait_pid = 0
     procs[i].name_len = 0
 
@@ -336,6 +342,7 @@ pub fn proc_enter_init(pml4: u64) -> i32
     (*p).block = BLOCK_NONE
     (*p).detached = 0
     (*p).flags = 0
+    p.reap_status = 0
     (*p).pml4 = pml4
     (*p).ksp = 0
     (*p).wait_pid = 0
@@ -375,6 +382,7 @@ pub fn proc_new_child() -> i32
     (*c).block = BLOCK_NONE
     (*c).detached = 0
     (*c).flags = 0
+    c.reap_status = 0
     (*c).pml4 = 0
     (*c).ksp = 0
     (*c).wait_pid = 0
@@ -459,6 +467,11 @@ pub fn proc_wake_pid(pid: u64, reason: u8) -> bool
 # to user, where the reap happens. The caller is not the process that exits,
 # and nothing is torn down here.
 pub fn proc_mark_exit(pid: u64) -> Result<(), MarkError>
+    proc_mark_exit_as(pid, PROC_REAP_STATUS)
+
+# proc_mark_exit with the status its exit reports: a terminal's Ctrl-C marks
+# its foreground 130, as the console's does.
+pub fn proc_mark_exit_as(pid: u64, status: i32) -> Result<(), MarkError>
     if pid == 0
         return Err(MarkError.NoProcess)
     var i: i32 = 0
@@ -469,6 +482,7 @@ pub fn proc_mark_exit(pid: u64) -> Result<(), MarkError>
         if p.pid == pid and st != PROC_FREE and st != PROC_ZOMBIE
             if proc_is_init(p)
                 return Err(MarkError.Init)
+            p.reap_status = status
             (*p).flags = p.flags | PROC_REAP
             # The flag before the wake: the woken process sees it on its way
             # back to user.
@@ -476,6 +490,30 @@ pub fn proc_mark_exit(pid: u64) -> Result<(), MarkError>
             return Ok(())
         i = i + 1
     Err(MarkError.NoProcess)
+
+# Mark every live process in the foreground rooted at `root` (the root
+# itself too when `or_self`) to exit with `status`. Returns how many. This is
+# a terminal's Ctrl-C for a pseudo-terminal: the foreground is named by
+# tty_setfg on the slave, and the process that typed the Ctrl-C (the
+# terminal's owner) is not the one that exits, so it cannot kill itself.
+pub fn proc_mark_exit_fg(root: u64, or_self: bool, status: i32) -> i32
+    if root == 0
+        return 0
+    var killed: i32 = 0
+    for i in 0..MAX_PROCS
+        let st: u8 = proc_state(i)
+        if st != PROC_FREE and st != PROC_ZOMBIE and proc_descends_from_slot(i, root, or_self)
+            match proc_mark_exit_as(procs[i].pid, status)
+                Ok(_) => killed = killed + 1
+                Err(_) => pass
+    killed
+
+# The running process's PROC_REAP status: what process_reap_exit exits with.
+pub fn proc_reap_status_current() -> i32
+    let me: i32 = cur()
+    if me < 0
+        return PROC_REAP_STATUS
+    procs[me].reap_status
 
 # Live process `pid` has no parent to wait for it from now on: its exit
 # frees its slot and leaves no zombie (a kernel-spawned /bin/netd, AGAST
@@ -684,10 +722,14 @@ pub fn proc_name(slot: i32) -> StrView
 # The running process descends from pid `root` (through `parent`), or is
 # it when or_self. The console's foreground asks (tty/fg.ritz, #4276).
 pub fn proc_current_descends_from(root: u64, or_self: bool) -> bool
-    let me: i32 = cur()
-    if me < 0 or root == 0
+    proc_descends_from_slot(cur(), root, or_self)
+
+# The process in slot `slot` descends from pid `root` (through `parent`), or
+# is it when or_self. A pty's foreground asks (proc_mark_exit_fg).
+pub fn proc_descends_from_slot(slot: i32, root: u64, or_self: bool) -> bool
+    if slot < 0 or slot >= MAX_PROCS or root == 0
         return false
-    var i: i32 = me
+    var i: i32 = slot
     if not or_self
         i = procs[i].parent
     var hops: i32 = 0

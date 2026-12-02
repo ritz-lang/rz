@@ -74,6 +74,30 @@ const ASCII_ESC: u8 = 0x1B
 # Ctrl+letter is the letter's low five bits (Ctrl-C is 0x03).
 const ASCII_CTRL_MASK: u8 = 0x1F
 
+# The most bytes one scan code yields: an ANSI sequence, ESC [ 5 ~.
+pub const KEY_BYTES_MAX: i64 = 4
+
+# What one scan code sends the terminal: nothing, one character, or an ANSI
+# key sequence for a navigation key. Fixed size, so a decoder in the IRQ
+# handler allocates nothing.
+pub struct Keys
+    bytes: [4]u8
+    len: i64
+
+fn keys_none() -> Keys
+    Keys { bytes: [0; 4], len: 0 }
+
+fn keys_char(c: u8) -> Keys
+    Keys { bytes: [c, 0, 0, 0], len: 1 }
+
+# ESC [ `final`: Up, Down, Right, Left, Home or End.
+fn keys_csi(final: u8) -> Keys
+    Keys { bytes: [ASCII_ESC, '[', final, 0], len: 3 }
+
+# ESC [ `digit` ~: Insert, Delete, Page Up or Page Down.
+fn keys_csi_digit(digit: u8) -> Keys
+    Keys { bytes: [ASCII_ESC, '[', digit, '~'], len: 4 }
+
 # AML DWordPrefix: an EisaId ("PNP0303") in a DSDT is this byte and the
 # compressed id, little-endian.
 const AML_DWORD_PREFIX: u8 = 0x0C
@@ -378,65 +402,106 @@ fn with_ctrl(ctrl: bool, ch: u8) -> u8
         return folded & ASCII_CTRL_MASK
     ch
 
-fn accept_set1(d: @&KbdDec, code: u8, release: bool, ext: bool) -> Option<u8>
+# Set 2 make code for an extended (E0-prefixed) navigation key, as the set-1
+# code accept_set1 maps: the terminal's arrows, Home, End, the page keys and
+# Insert/Delete. 0: not one of them.
+fn set2_ext_to_set1(code: u8) -> u8
+    match code
+        0x75 => 0x48       # Up
+        0x72 => 0x50       # Down
+        0x74 => 0x4D       # Right
+        0x6B => 0x4B       # Left
+        0x6C => 0x47       # Home
+        0x69 => 0x4F       # End
+        0x7D => 0x49       # Page Up
+        0x7A => 0x51       # Page Down
+        0x70 => 0x52       # Insert
+        0x71 => 0x53       # Delete
+        _ => 0
+
+# The ANSI sequence a set-1 extended key sends, or an empty Keys. A terminal
+# sends these as the bytes a program's line editor reads: Up is ESC [ A.
+fn ext_sequence(code: u8) -> Keys
+    match code
+        0x48 => keys_csi('A')       # Up
+        0x50 => keys_csi('B')       # Down
+        0x4D => keys_csi('C')       # Right
+        0x4B => keys_csi('D')       # Left
+        0x47 => keys_csi('H')       # Home
+        0x4F => keys_csi('F')       # End
+        0x49 => keys_csi_digit('5') # Page Up
+        0x51 => keys_csi_digit('6') # Page Down
+        0x52 => keys_csi_digit('2') # Insert
+        0x53 => keys_csi_digit('3') # Delete
+        _ => keys_none()
+
+fn accept_set1(d: @&KbdDec, code: u8, release: bool, ext: bool) -> Keys
     if code == SC1_LSHIFT and not ext
         d.lshift = not release
-        return None
+        return keys_none()
     if code == SC1_RSHIFT and not ext
         d.rshift = not release
-        return None
+        return keys_none()
     if code == SC1_CTRL
         if ext
             d.rctrl = not release
         else
             d.lctrl = not release
-        return None
+        return keys_none()
     if code == SC1_CAPS and not ext
         if not release
             d.caps = not d.caps
-        return None
+        return keys_none()
     if code == SC1_ALT
-        return None
+        return keys_none()
     if release
-        return None
+        return keys_none()
+    if ext
+        let seq: Keys = ext_sequence(code)
+        if seq.len > 0
+            return seq
     let shifting: bool = d.lshift or d.rshift
     let ch: u8 = with_ctrl(d.lctrl or d.rctrl, glyph(code, shifting != d.caps, shifting))
     if ch == 0
-        return None
-    Some(ch)
+        return keys_none()
+    keys_char(ch)
 
-fn feed_set1(d: @&KbdDec, b: u8) -> Option<u8>
+fn feed_set1(d: @&KbdDec, b: u8) -> Keys
     if b == SC_EXT
         d.ext = true
-        return None
+        return keys_none()
     if b == SC_PAUSE
-        return None
+        return keys_none()
     let release: bool = (b & SC1_BREAK_BIT) != 0
     let ext: bool = d.ext
     d.ext = false
     accept_set1(d, b & SC1_CODE_MASK, release, ext)
 
-fn feed_set2(d: @&KbdDec, b: u8) -> Option<u8>
+fn feed_set2(d: @&KbdDec, b: u8) -> Keys
     if b == SC_EXT
         d.ext = true
-        return None
+        return keys_none()
     if b == SC2_BREAK
         d.brk = true
-        return None
+        return keys_none()
     if b == SC_PAUSE
-        return None
-    let code: u8 = set2_to_set1(b)
+        return keys_none()
     let release: bool = d.brk
     let ext: bool = d.ext
     d.brk = false
     d.ext = false
+    var code: u8 = set2_to_set1(b)
+    if code == 0 and ext
+        code = set2_ext_to_set1(b)
     if code == 0
-        return None
+        return keys_none()
     accept_set1(d, code, release, ext)
 
-# One scan byte. Some(ch) is a character for the line discipline. None is a
-# modifier, a break, or a prefix: a break never yields a second character.
-pub fn kbd_feed(d: @&KbdDec, set: ScanSet, b: u8) -> Option<u8>
+# One scan byte. The bytes it sends the terminal: a character, a modifier's
+# or release's nothing, or a navigation key's ANSI sequence. A break never
+# yields a character; an extended set-2 navigation key is mapped to its set-1
+# code first.
+pub fn kbd_feed(d: @&KbdDec, set: ScanSet, b: u8) -> Keys
     match set
         ScanSet.Set1 => feed_set1(d, b)
         ScanSet.Set2 => feed_set2(d, b)

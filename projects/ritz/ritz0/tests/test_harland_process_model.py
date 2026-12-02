@@ -432,6 +432,41 @@ fn main() -> i32
     proc_set_current(init)
     if not refused(proc_mark_exit(b_pid), MarkError.NoProcess)
         return 12
+    # A pty's Ctrl-C marks the foreground's descendants (and the root only
+    # when asked), with the status the marker chose.
+    let f: i32 = proc_new_child()
+    proc_start(f)
+    let f_pid: u64 = proc_at(f).pid
+    proc_set_current(f)
+    let g: i32 = proc_new_child()
+    proc_start(g)
+    proc_set_current(init)
+    if not proc_descends_from_slot(g, f_pid, false)
+        return 13
+    if proc_descends_from_slot(f, f_pid, false) or not proc_descends_from_slot(f, f_pid, true)
+        return 14
+    if proc_mark_exit_fg(f_pid, false, 130) != 1 or proc_reap_pending(proc_at(f))
+        return 15
+    if not proc_reap_pending(proc_at(g))
+        return 16
+    proc_set_current(g)
+    if proc_reap_status_current() != 130
+        return 17
+    proc_set_current(init)
+    if proc_mark_exit_fg(f_pid, true, 130) != 2 or not proc_reap_pending(proc_at(f))
+        return 18
+    if proc_mark_exit_fg(4242, false, 130) != 0
+        return 19
+    # The marker's status reaches process_reap_exit directly too.
+    let h: i32 = proc_new_child()
+    proc_start(h)
+    let h_pid: u64 = proc_at(h).pid
+    if not proc_mark_exit_as(h_pid, 130).is_ok() or not proc_reap_pending(proc_at(h))
+        return 20
+    proc_set_current(h)
+    if proc_reap_status_current() != 130
+        return 21
+    proc_set_current(init)
     0
 """
 
@@ -446,7 +481,16 @@ REAP_CLAIMS = {1: "no process before init: nothing to mark",
                9: "marking a parked pid wakes it",
                10: "the marked pid's exit is reaped as any exit",
                11: "a reused slot carries no mark",
-               12: "a zombie can't be marked"}
+               12: "a zombie can't be marked",
+               13: "a foreground root's descendant is found",
+               14: "the root is in the foreground only when asked",
+               15: "only descendants are marked, at the marker's status",
+               16: "the descendant carries the mark",
+               17: "the marked process reads the status it exits with",
+               18: "the root is marked too when the foreground includes it",
+               19: "a dead foreground marks nobody",
+               20: "proc_mark_exit_as marks with the given status",
+               21: "... and the reaping process reads it"}
 
 NESTING_CLAIMS = {1: "no process before init", 2: "init is pid 1 in /",
                   3: "init records its page table and has no parent",
@@ -875,7 +919,7 @@ def test_reap_check_enters_sys_exit_impl_on_the_pid_kernel_stack():
     assert fn.index("call proc_reap_current") < switch < fn.index("call process_reap_exit")
     process = _code(KERNEL_SRC / "syscall" / "runtime" / "process.ritz")
     reap = process.split("pub fn process_reap_exit", 1)[1].split("\npub fn ", 1)[0].split("\nfn ", 1)[0]
-    assert re.search(r"\bsys_exit_impl\(PROC_REAP_STATUS\)", reap)
+    assert re.search(r"\bsys_exit_impl\(proc_reap_status_current\(\)\)", reap)
     assert "process_kill_current" not in reap
 
 

@@ -40,9 +40,10 @@ import ritzlib.span { Span, span_from_ptr, span_from_strview }
 import ritzlib.strview { StrView }
 import syscall.errno { Errno }
 import tty.ldisc { TTY_FLAGS_DEFAULT }
-import tty.pty { PtyEnd, PtySide, PtyWinsize, pty_create, pty_master, pty_slave,
+import tty.pty { PtyEnd, PtyFg, PtySide, PtyWinsize, pty_create, pty_master, pty_slave,
     pty_hold, pty_release, pty_master_write, pty_master_read, pty_slave_read,
     pty_slave_write, pty_readable, pty_writable, pty_get_flags, pty_set_flags,
+    pty_set_fg, pty_fg, pty_take_intr,
     pty_winsize, pty_set_winsize, pty_count, PTY_ROWS_DEFAULT, PTY_COLS_DEFAULT }
 
 var rbuf: [512]u8
@@ -173,6 +174,42 @@ fn main() -> i32
     pty_release(pty_slave(b))
     if pty_count() != 0
         return 23
+    # Ctrl-C under ISIG is not input: it raises the pair's interrupt for the
+    # foreground tty_setfg named, and echoes ^C.
+    let c: i32 = pair()
+    if c < 0
+        return 24
+    match pty_fg(c)
+        Some(_) => return 25
+        None => pass
+    pty_set_fg(c, 42, true)
+    match pty_fg(c)
+        Some(fg) =>
+            if fg.pid != 42 or not fg.root_in
+                return 26
+        None => return 26
+    if pty_take_intr(c)
+        return 27
+    if not write_master(c, "\\x03")
+        return 28
+    if not pty_take_intr(c)
+        return 29
+    if pty_take_intr(c)
+        return 30
+    if not read_is(read_master(c, 512), "^C\\r\\n")
+        return 31
+    if read_slave(c, 512) != -1
+        return 32
+    # ISIG off: the byte is ordinary input and raises nothing.
+    pty_set_flags(c, 0)
+    if not write_master(c, "\\x03") or pty_take_intr(c)
+        return 33
+    if read_slave(c, 512) != 1 or rbuf[0] != 3
+        return 34
+    pty_release(pty_master(c))
+    pty_release(pty_slave(c))
+    if pty_count() != 0
+        return 35
     0
 """
 
@@ -200,6 +237,18 @@ CLAIMS = {
     21: "the pair is freed when both ends are",
     22: "holds are counted per end",
     23: "closing the last ends frees every pair",
+    24: "a third pair",
+    25: "a new pty names no foreground",
+    26: "tty_setfg names the foreground",
+    27: "nothing raised yet",
+    28: "a master write of Ctrl-C is taken",
+    29: "ISIG raises the pair's interrupt",
+    30: "take_intr clears it",
+    31: "Ctrl-C echoes ^C",
+    32: "Ctrl-C is not input",
+    33: "ISIG off takes Ctrl-C as input",
+    34: "... the byte itself",
+    35: "the third pair is freed",
 }
 
 
@@ -333,3 +382,19 @@ def test_console_line_discipline_is_cooked_at_boot():
     console = KERNEL_SRC / "tty" / "console.ritz"
     assert "g_ldisc.reset()" in _fn(console, "tty_console_init")
     assert "var g_ldisc: Ldisc" in console.read_text()
+
+
+def test_pty_ctrl_c_reaches_its_foreground():
+    """A write to the master that raises the slave's Ctrl-C delivers it to
+    the pair's foreground: tty_setfg names it, and the syscall layer marks
+    it to exit, because the terminal's owner is not the process that exits."""
+    handler = _fn(FILE, "sys_tty_setfg_handler")
+    assert "fs_pty_set_fg(" in handler, "a pty end keeps its own foreground"
+    setfg = _fn(FS_SYSCALL, "fs_pty_set_fg")
+    assert "pty_set_fg(" in setfg
+    for mode in ("TTY_FG_NONE", "TTY_FG_CHILDREN", "TTY_FG_PID"):
+        assert mode in setfg, mode
+    runtime = (RUNTIME / "pty.ritz").read_text()
+    assert "fs_pty_end(" in _fn(RUNTIME / "pty.ritz", "pty_deliver_intr")
+    assert "proc_mark_exit_fg(" in _fn(RUNTIME / "pty.ritz", "pty_deliver_intr")
+    assert "pty_deliver_intr(" in _fn(RUNTIME / "pty.ritz", "pty_write_wait")
