@@ -373,7 +373,8 @@ def _fnv1a64(s: str) -> int:
     return h
 
 
-# One program per symbol map (fn_map, global_map, struct_map, const_map).
+# One program per symbol lookup (the fn/global/struct maps, and constants'
+# name scan).
 COLLIDE = {
     # Struct return and a u8 param: an unresolved callee falls back to an
     # extern `i64 (i64)` call, which does not match the definition.
