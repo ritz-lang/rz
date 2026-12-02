@@ -177,11 +177,15 @@ def test_gate_coverage_is_documented_where_main_yml_points():
     cmd = next(line for line in gate.splitlines() if line.startswith("CMD="))
     assert "${TOOLCHAIN_JOBS}" in cmd, cmd
     # The default list (nothing published, so the bootstrap runs): every
-    # gated job.  AGAST #5072 lets a published toolchain skip the bootstrap.
+    # gated job.  AGAST #5072 lets a published toolchain skip the bootstrap;
+    # AGAST #5476 lets a userland-only diff skip it too, so the three jobs
+    # that never need the rebuild live in COMPILER_JOBS.
+    compiler_line = next(line for line in gate.splitlines()
+                         if line.startswith("COMPILER_JOBS="))
     jobs_line = next(line for line in gate.splitlines()
                      if line.startswith("TOOLCHAIN_JOBS="))
-    assert (sorted(re.findall(r"--job ([\w-]+)", jobs_line))
-            == sorted(set(jobs) - not_gated)), jobs_line
+    named = set(re.findall(r"--job ([\w-]+)", compiler_line + " " + jobs_line))
+    assert named == set(jobs) - not_gated, (compiler_line, jobs_line)
 
 
 # Spawns shellcheck (AGAST #4264); the pinned one, which fails rather than

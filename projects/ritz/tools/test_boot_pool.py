@@ -34,6 +34,14 @@ import boot_pool  # noqa: E402
 # Sizing: from KVM and RAM headroom, with every host fact injected
 # --------------------------------------------------------------------------
 
+@pytest.fixture(autouse=True)
+def _hermetic_pool_env(monkeypatch):
+    """The sizing tests inject the host, so an ambient gate knob must not
+    reach them: run under `RZ_GATE_JOBS=8` they would silently cap the
+    width to 8.  The cap tests set the knob themselves."""
+    for key in ("RZ_GATE_JOBS", "RZ_BOOT_POOL"):
+        monkeypatch.delenv(key, raising=False)
+
 def test_no_kvm_is_one_wide():
     """Without KVM the guests are TCG and compete with the gate's compiles."""
     assert boot_pool.pool_width(cpus=48, mem_available=10**12, is_kvm=False) == 1
