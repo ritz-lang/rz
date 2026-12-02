@@ -1,0 +1,107 @@
+# Harland netstack: TCP sequence-range sets (docs/TCP.md section 3; RFC 2018,
+# RFC 6675)
+#
+# A bounded set of disjoint sequence ranges, kept in ascending order and
+# merged as ranges are added. The receiver builds one from its out-of-order
+# queue to write SACK blocks; the sender keeps one as its SACK scoreboard and
+# asks it for the holes to retransmit. Every range lies in a window shorter
+# than 2^31, so the modular comparisons order them across the wrap.
+
+import netstack.tcp.segment { SackBlock, seq_lt, seq_le, seq_gt, seq_diff }
+
+# The most ranges a set holds: the out-of-order queue's segments and the
+# peer's SACK blocks both fit with room to spare.
+pub const SEQ_RANGES_MAX: i64 = 8
+
+# Disjoint, non-adjacent ranges [left, right), lowest first.
+pub struct SeqRanges
+    ranges: [SEQ_RANGES_MAX]SackBlock
+    count: i64
+
+impl SeqRanges
+    # A set holding nothing.
+    pub fn empty() -> SeqRanges
+        SeqRanges { count: 0 }
+
+    pub fn clear(self: @&SeqRanges)
+        self.count = 0
+
+    # How many ranges the set holds.
+    pub fn len(self: @SeqRanges) -> i64
+        self.count
+
+    # The `i`-th range, lowest first.
+    pub fn get(self: @SeqRanges, i: i64) -> Option<SackBlock>
+        if i < 0 or i >= self.count
+            return None
+        Some(self.ranges[i])
+
+    # The bytes the ranges cover.
+    pub fn bytes(self: @SeqRanges) -> i64
+        var total: i64 = 0
+        for i in 0..self.count
+            total += seq_diff(self.ranges[i].right, self.ranges[i].left) as i64
+        total
+
+    # Add [b.left, b.right), merged with every range it overlaps or touches.
+    # An empty range is ignored. When the set is full the highest range is
+    # the one given up, so the ranges nearest the cumulative ACK survive.
+    pub fn add(self: @&SeqRanges, b: SackBlock)
+        if not seq_lt(b.left, b.right)
+            return
+        var left = b.left
+        var right = b.right
+        var i: i64 = 0
+        while i < self.count
+            let r = self.ranges[i]
+            if seq_le(r.left, right) and seq_le(left, r.right)
+                if seq_lt(r.left, left)
+                    left = r.left
+                if seq_gt(r.right, right)
+                    right = r.right
+                self.remove(i)
+            else
+                i += 1
+        var at: i64 = 0
+        while at < self.count and seq_lt(self.ranges[at].left, left)
+            at += 1
+        if at == SEQ_RANGES_MAX
+            return
+        if self.count == SEQ_RANGES_MAX
+            self.count -= 1
+        var j = self.count
+        while j > at
+            self.ranges[j] = self.ranges[j - 1]
+            j -= 1
+        self.ranges[at] = SackBlock { left: left, right: right }
+        self.count += 1
+
+    # Forget every byte before `seq`: ranges wholly below it go, and a range
+    # that straddles it starts at it.
+    pub fn trim_below(self: @&SeqRanges, seq: u32)
+        var i: i64 = 0
+        while i < self.count
+            if seq_le(self.ranges[i].right, seq)
+                self.remove(i)
+            else
+                if seq_lt(self.ranges[i].left, seq)
+                    self.ranges[i].left = seq
+                i += 1
+
+    # The first gap at or after `from` that lies below a range: the next
+    # hole a SACK sender retransmits. None when nothing above `from` is
+    # covered.
+    pub fn hole_from(self: @SeqRanges, from: u32) -> Option<SackBlock>
+        var at = from
+        for i in 0..self.count
+            let r = self.ranges[i]
+            if seq_lt(at, r.left)
+                return Some(SackBlock { left: at, right: r.left })
+            if seq_lt(at, r.right)
+                at = r.right
+        None
+
+    fn remove(self: @&SeqRanges, i: i64)
+        for j in i..self.count - 1
+            self.ranges[j] = self.ranges[j + 1]
+        self.count -= 1

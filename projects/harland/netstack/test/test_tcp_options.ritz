@@ -1,0 +1,609 @@
+# Harland netstack: TCP window scaling, timestamps and SACK (RFC 7323,
+# RFC 2018, RFC 6675). Each option is on only when both ends offer it: a
+# pair of connections negotiates through the real wire format, and a
+# scripted peer covers each option offered alone or not at all, PAWS, the
+# timestamp RTT estimator and SACK loss recovery.
+
+import netstack.tcp.segment {
+    Segment, SackBlock, Timestamps,
+    TCP_SYN, TCP_ACK, TCP_PSH, seq_add, parse,
+}
+import netstack.tcp.conn {
+    Conn, TcpState, TcpOffer, AppCommand, Actions, Reply,
+    EV_STREAM, RCV_CAP, RCV_CAP_MAX, MAX_WSCALE,
+}
+import netstack.tcp.rto { INITIAL_RTO_MS, RFC_MIN_RTO_MS }
+import netstack.tcp.congestion { Congestion }
+import test.support.tcp {
+    CLIENT_IP, SERVER_IP, CLIENT_ISS, CLIENT_PORT, SERVER_ISS, SERVER_PORT, PEER_WINDOW,
+    new_client, new_server, handshake, wire_seg, force_established,
+}
+
+# The shift a 1 MiB receive window needs: 1 MiB >> 5 is the first value
+# that fits a 16-bit window field.
+const ONE_MIB_SHIFT: u8 = 5
+# An RTO floor below every sample the estimator tests take.
+const LOW_MIN_RTO_MS: u64 = 200
+
+var g_data: [8192]u8
+var g_empty: [1]u8
+var g_frame: [128]u8
+var g_no_blocks: [1]SackBlock
+
+fn nothing() -> [u8]
+    let e: [u8] = @g_empty
+    e[0..0]
+
+fn data(n: i64) -> [u8]
+    let d: [u8] = @g_data
+    d[0..n]
+
+fn blk(left: u32, right: u32) -> SackBlock
+    SackBlock { left: left, right: right }
+
+# The options a scripted peer puts on its SYN-ACK.
+struct PeerOffer
+    wscale: Option<u8>
+    ts_val: Option<u32>
+    sack: bool
+
+fn offers_nothing() -> PeerOffer
+    PeerOffer { wscale: None, ts_val: None, sack: false }
+
+fn stamps_only(val: u32) -> PeerOffer
+    PeerOffer { wscale: None, ts_val: Some(val), sack: false }
+
+# The scripted peer's SYN-ACK to the client's SYN: an MSS, and the options
+# `offer` names. Timestamps echo `ecr`.
+[[test_helper]]
+fn peer_synack(offer: PeerOffer, ecr: u32) -> Segment
+    var s = Segment.new(
+        SERVER_PORT, CLIENT_PORT, SERVER_ISS, seq_add(CLIENT_ISS, 1),
+        TCP_SYN | TCP_ACK, PEER_WINDOW, nothing()
+    )
+    assert s.add_mss(1460).is_ok(), "the MSS fits"
+    match offer.wscale
+        Some(shift) =>
+            assert s.add_window_scale(shift).is_ok(), "the window scale fits"
+        None => pass
+    if offer.sack
+        assert s.add_sack_permitted().is_ok(), "SACK-permitted fits"
+    match offer.ts_val
+        Some(v) =>
+            assert s.add_timestamps(v, ecr).is_ok(), "the timestamps fit"
+        None => pass
+    s
+
+# A peer ACK of `ack` carrying `blocks` as one SACK option.
+[[test_helper]]
+fn ack_with_sack(c: @&Conn, ack: u32, blocks: [SackBlock], now: u64) -> Actions
+    var s = Segment.new(SERVER_PORT, CLIENT_PORT, c.rcv_nxt, ack, TCP_ACK, 10000, nothing())
+    if blocks.len > 0
+        assert s.add_sack(blocks).is_ok(), "the SACK option fits"
+    c.on_segment(@s, now)
+
+# `n` bytes from the peer at `seq`, with timestamps when `ts_val` is Some.
+[[test_helper]]
+fn data_to(c: @&Conn, seq: u32, n: i64, ts_val: Option<u32>, now: u64) -> Actions
+    var s = Segment.new(
+        CLIENT_PORT, SERVER_PORT, seq, c.snd_nxt, TCP_ACK | TCP_PSH, PEER_WINDOW, data(n)
+    )
+    match ts_val
+        Some(v) =>
+            assert s.add_nop().is_ok() and s.add_nop().is_ok(), "padding fits"
+            assert s.add_timestamps(v, 0).is_ok(), "the timestamps fit"
+        None => pass
+    c.on_segment(@s, now)
+
+fn scaled(c: @Conn) -> bool
+    c.scaling.is_some()
+
+fn stamped(c: @Conn) -> bool
+    c.ts_recent.is_some()
+
+# The window-scale shift `c` applies to its peer's windows.
+[[test_helper]]
+fn peer_shift(c: @Conn) -> u8
+    match c.scaling
+        Some(ws) => ws.snd
+        None =>
+            assert false, "window scaling is on"
+            0
+
+[[test_helper]]
+fn ts_of(r: @Reply) -> Timestamps
+    match r.ts
+        Some(t) => t
+        None =>
+            assert false, "the reply carries timestamps"
+            Timestamps { val: 0, ecr: 0 }
+
+[[test_helper]]
+fn shift_of(r: @Reply) -> u8
+    match r.wscale
+        Some(s) => s
+        None =>
+            assert false, "the reply carries a window scale"
+            0
+
+[[test_helper]]
+fn sack_is(r: @Reply, i: i64, left: u32, right: u32) -> bool
+    if i >= r.sack_count
+        return false
+    r.sack[i].left == left and r.sack[i].right == right
+
+# ---------------------------------------------------------------------------
+# What a SYN offers
+
+[[test]]
+fn test_syn_offers_every_option_by_default() -> i32
+    var c = new_client()
+    c.set_recv_cap(RCV_CAP_MAX)
+    let a = c.on_app(AppCommand.Connect, 0)
+    let syn = wire_seg(@c, @a.replies[0])
+    assert syn.mss().is_some(), "an MSS"
+    match syn.window_scale()
+        Some(s) =>
+            assert s == ONE_MIB_SHIFT, "the shift that carries 1 MiB"
+        None =>
+            assert false, "a window scale"
+    assert syn.sack_permitted(), "SACK-permitted"
+    match syn.timestamps()
+        Some(t) =>
+            assert t.ecr == 0, "nothing to echo yet"
+        None =>
+            assert false, "timestamps"
+    assert syn.window == 65535, "a SYN's window is never scaled"
+    0
+
+[[test]]
+fn test_syn_offers_only_what_the_offer_names() -> i32
+    var c = new_client()
+    c.set_offer(TcpOffer.none())
+    let a = c.on_app(AppCommand.Connect, 0)
+    let syn = wire_seg(@c, @a.replies[0])
+    assert syn.mss().is_some(), "the MSS is always sent"
+    assert syn.window_scale().is_none(), "no window scale"
+    assert not syn.sack_permitted(), "no SACK-permitted"
+    assert syn.timestamps().is_none(), "no timestamps"
+    0
+
+[[test]]
+fn test_receive_cap_is_bounded_by_one_mib() -> i32
+    var c = new_client()
+    assert c.rcv_cap == RCV_CAP, "the default cap"
+    c.set_recv_cap(4 * RCV_CAP_MAX)
+    assert c.rcv_cap == RCV_CAP_MAX, "clamped to 1 MiB"
+    assert c.rcv_wscale == ONE_MIB_SHIFT, "and its shift"
+    0
+
+# ---------------------------------------------------------------------------
+# Negotiation: on only when both offer
+
+[[test]]
+fn test_a_pair_negotiates_every_option() -> i32
+    var c = new_client()
+    var s = new_server()
+    c.set_recv_cap(RCV_CAP_MAX)
+    s.set_recv_cap(RCV_CAP_MAX)
+    handshake(@&c, @&s, 0)
+    assert c.state == TcpState.Established and s.state == TcpState.Established, "established"
+    assert scaled(@c) and scaled(@s), "window scaling on both ends"
+    assert peer_shift(@c) == ONE_MIB_SHIFT, "the client learns the server's shift"
+    assert peer_shift(@s) == ONE_MIB_SHIFT, "and the server the client's"
+    assert stamped(@c) and stamped(@s), "timestamps on both ends"
+    assert c.sack_ok and s.sack_ok, "SACK on both ends"
+    0
+
+[[test]]
+fn test_each_option_is_on_only_when_the_peer_offers_it() -> i32
+    var none = new_client()
+    none.on_app(AppCommand.Connect, 0)
+    none.on_segment(@peer_synack(offers_nothing(), 0), 10)
+    assert none.state == TcpState.Established, "a peer offering nothing still connects"
+    assert not scaled(@none) and not stamped(@none) and not none.sack_ok, "nothing is on"
+
+    var ws = new_client()
+    ws.on_app(AppCommand.Connect, 0)
+    ws.on_segment(@peer_synack(PeerOffer { wscale: Some(3), ts_val: None, sack: false }, 0), 10)
+    assert scaled(@ws) and not stamped(@ws) and not ws.sack_ok, "window scaling alone"
+    assert peer_shift(@ws) == 3, "the peer's shift"
+
+    var ts = new_client()
+    ts.on_app(AppCommand.Connect, 0)
+    ts.on_segment(@peer_synack(stamps_only(77), 0), 10)
+    assert stamped(@ts) and not scaled(@ts) and not ts.sack_ok, "timestamps alone"
+
+    var sack = new_client()
+    sack.on_app(AppCommand.Connect, 0)
+    sack.on_segment(@peer_synack(PeerOffer { wscale: None, ts_val: None, sack: true }, 0), 10)
+    assert sack.sack_ok and not scaled(@sack) and not stamped(@sack), "SACK alone"
+    0
+
+[[test]]
+fn test_an_option_we_did_not_offer_stays_off() -> i32
+    var c = new_client()
+    c.set_offer(TcpOffer.none())
+    c.on_app(AppCommand.Connect, 0)
+    let all = PeerOffer { wscale: Some(3), ts_val: Some(77), sack: true }
+    c.on_segment(@peer_synack(all, 0), 10)
+    assert not scaled(@c) and not stamped(@c) and not c.sack_ok, "an unoffered option stays off"
+    0
+
+[[test]]
+fn test_a_listener_answers_a_bare_syn_with_a_bare_syn_ack() -> i32
+    var s = new_server()
+    let syn = Segment.new(CLIENT_PORT, SERVER_PORT, CLIENT_ISS, 0, TCP_SYN, PEER_WINDOW, nothing())
+    let a = s.on_segment(@syn, 0)
+    assert a.reply_count == 1, "one SYN-ACK"
+    let synack = wire_seg(@s, @a.replies[0])
+    assert synack.mss().is_some(), "the MSS"
+    assert synack.window_scale().is_none(), "no window scale the peer did not offer"
+    assert not synack.sack_permitted(), "no SACK-permitted"
+    assert synack.timestamps().is_none(), "no timestamps"
+    assert not scaled(@s) and not stamped(@s) and not s.sack_ok, "nothing is on"
+    0
+
+[[test]]
+fn test_a_peer_offering_nothing_still_moves_data() -> i32
+    var c = new_client()
+    var s = new_server()
+    s.set_offer(TcpOffer.none())
+    handshake(@&c, @&s, 0)
+    assert not scaled(@c) and not stamped(@c) and not c.sack_ok, "the client turned everything off"
+    let w = c.on_app(AppCommand.Write(data(300)), 10)
+    assert w.reply_count == 1, "one data segment"
+    assert w.replies[0].ts.is_none() and w.replies[0].sack_count == 0, "no options on it"
+    let seg = wire_seg(@c, @w.replies[0])
+    let got = s.on_segment(@seg, 20)
+    assert got.event_count == 1 and got.events[0].kind == EV_STREAM, "the server reads it"
+    assert got.events[0].length == 300, "all of it"
+    0
+
+# ---------------------------------------------------------------------------
+# Window scaling
+
+[[test]]
+fn test_scaled_windows_reach_one_mib() -> i32
+    var c = new_client()
+    var s = new_server()
+    c.set_recv_cap(RCV_CAP_MAX)
+    s.set_recv_cap(RCV_CAP_MAX)
+    let ca = c.on_app(AppCommand.Connect, 0)
+    let sa = s.on_segment(@wire_seg(@c, @ca.replies[0]), 0)
+    assert sa.replies[0].window == 65535, "the SYN-ACK's window is not scaled"
+    assert shift_of(@sa.replies[0]) == ONE_MIB_SHIFT, "and it echoes a shift"
+    let cb = c.on_segment(@wire_seg(@s, @sa.replies[0]), 0)
+    assert cb.replies[0].window == 32768, "1 MiB scaled by 5"
+    s.on_segment(@wire_seg(@c, @cb.replies[0]), 0)
+    assert s.snd_wnd == RCV_CAP_MAX as u32, "the server reads the client's 1 MiB"
+    let w = s.on_app(AppCommand.Write(data(10)), 10)
+    c.on_segment(@wire_seg(@s, @w.replies[0]), 20)
+    assert c.snd_wnd == RCV_CAP_MAX as u32, "and the client the server's"
+    0
+
+[[test]]
+fn test_an_unscaled_peer_window_is_read_as_sent() -> i32
+    var c = new_client()
+    c.set_recv_cap(RCV_CAP_MAX)
+    c.on_app(AppCommand.Connect, 0)
+    let a = c.on_segment(@peer_synack(offers_nothing(), 0), 10)
+    assert a.replies[0].window == 65535, "our window clamps at 16 bits unscaled"
+    let ack = Segment.new(SERVER_PORT, CLIENT_PORT, c.rcv_nxt, c.snd_nxt, TCP_ACK, 3000, nothing())
+    c.on_segment(@ack, 20)
+    assert c.snd_wnd == 3000, "the peer's window is not shifted"
+    0
+
+[[test]]
+fn test_a_peer_shift_past_fourteen_is_clamped() -> i32
+    var c = new_client()
+    c.on_app(AppCommand.Connect, 0)
+    c.on_segment(@peer_synack(PeerOffer { wscale: Some(20), ts_val: None, sack: false }, 0), 10)
+    assert peer_shift(@c) == MAX_WSCALE, "RFC 7323 caps the shift at 14"
+    let ack = Segment.new(SERVER_PORT, CLIENT_PORT, c.rcv_nxt, c.snd_nxt, TCP_ACK, 2, nothing())
+    c.on_segment(@ack, 20)
+    assert c.snd_wnd == (2 << 14) as u32, "the window shifts by 14"
+    0
+
+[[test]]
+fn test_a_scaled_window_accepts_data_past_64k() -> i32
+    var c = new_client()
+    var s = new_server()
+    s.set_recv_cap(RCV_CAP_MAX)
+    handshake(@&c, @&s, 0)
+    let far = seq_add(s.rcv_nxt, 100000)
+    let a = data_to(@&s, far, 100, None, 10)
+    assert s.recv.ooo_count == 1, "queued inside the 1 MiB window"
+    assert a.reply_count == 1, "the gap is ACKed"
+    assert sack_is(@a.replies[0], 0, far, seq_add(far, 100)), "and SACKed"
+    0
+
+# ---------------------------------------------------------------------------
+# Timestamps
+
+[[test]]
+fn test_timestamps_echo_the_peer_clock() -> i32
+    var c = new_client()
+    var s = new_server()
+    handshake(@&c, @&s, 0)
+    let w = c.on_app(AppCommand.Write(data(10)), 50)
+    let sent = ts_of(@w.replies[0])
+    s.on_segment(@wire_seg(@c, @w.replies[0]), 60)
+    let back = s.on_app(AppCommand.Write(data(10)), 70)
+    assert ts_of(@back.replies[0]).ecr == sent.val, "the server echoes the client's TSval"
+    0
+
+[[test]]
+fn test_no_timestamps_when_the_peer_omits_them() -> i32
+    var c = new_client()
+    c.on_app(AppCommand.Connect, 0)
+    let a = c.on_segment(@peer_synack(PeerOffer { wscale: None, ts_val: None, sack: true }, 0), 10)
+    assert a.replies[0].ts.is_none(), "the handshake ACK carries none"
+    let w = c.on_app(AppCommand.Write(data(10)), 20)
+    assert w.replies[0].ts.is_none(), "nor does data"
+    0
+
+[[test]]
+fn test_timestamp_rtt_samples_set_the_rto() -> i32
+    var c = new_client()
+    c.set_min_rto(LOW_MIN_RTO_MS)
+    let a = c.on_app(AppCommand.Connect, 0)
+    let syn_ts = ts_of(@a.replies[0])
+    c.on_segment(@peer_synack(stamps_only(7777), syn_ts.val), 300)
+    # RFC 6298 first sample R = 300: SRTT 300, RTTVAR 150, RTO 300 + 4 * 150.
+    assert c.rto.rto_ms() == 900, "the first sample"
+    let w = c.on_app(AppCommand.Write(data(100)), 1000)
+    let data_ts = ts_of(@w.replies[0])
+    var ack = Segment.new(
+        SERVER_PORT, CLIENT_PORT, c.rcv_nxt, c.snd_nxt, TCP_ACK, PEER_WINDOW, nothing()
+    )
+    assert ack.add_timestamps(7778, data_ts.val).is_ok(), "the timestamps fit"
+    c.on_segment(@ack, 1100)
+    # R = 100: RTTVAR (3 * 150 + |300 - 100|) / 4 = 162.5,
+    # SRTT (7 * 300 + 100) / 8 = 275, RTO 275 + 4 * 162.5.
+    assert c.rto.rto_ms() == 925, "the second sample"
+    0
+
+[[test]]
+fn test_a_tiny_rtt_still_leaves_the_minimum_rto() -> i32
+    var c = new_client()
+    let a = c.on_app(AppCommand.Connect, 0)
+    let syn_ts = ts_of(@a.replies[0])
+    c.on_segment(@peer_synack(stamps_only(1), syn_ts.val), 5)
+    assert c.rto.rto_ms() == RFC_MIN_RTO_MS, "the floor"
+    0
+
+[[test]]
+fn test_an_echo_we_never_sent_is_no_rtt_sample() -> i32
+    var c = new_client()
+    let a = c.on_app(AppCommand.Connect, 0)
+    let syn_ts = ts_of(@a.replies[0])
+    let forged = seq_add(syn_ts.val, 1000000)
+    c.on_segment(@peer_synack(stamps_only(1), forged), 300)
+    assert stamped(@c), "timestamps are on"
+    assert c.rto.srtt_us.is_none(), "no sample taken"
+    assert c.rto.rto_ms() == INITIAL_RTO_MS, "the RTO is untouched"
+    0
+
+[[test]]
+fn test_a_timestamp_echo_times_a_resent_syn() -> i32
+    var c = new_client()
+    c.set_min_rto(LOW_MIN_RTO_MS)
+    c.on_app(AppCommand.Connect, 0)
+    let again = c.on_timer(INITIAL_RTO_MS)
+    assert again.reply_count == 1, "the SYN is resent"
+    let resent_ts = ts_of(@again.replies[0])
+    c.on_segment(@peer_synack(stamps_only(1), resent_ts.val), INITIAL_RTO_MS + 100)
+    # The echo names the resent SYN, so Karn's rule and RFC 6298 5.7's
+    # 3 s fallback give way to the sample R = 100: RTO 100 + 4 * 50.
+    assert c.rto.rto_ms() == 300, "the resent SYN's round trip"
+    0
+
+[[test]]
+fn test_paws_rejects_a_stale_timestamp() -> i32
+    var c = new_client()
+    var s = new_server()
+    handshake(@&c, @&s, 0)
+    let first = data_to(@&s, s.rcv_nxt, 10, Some(5000), 10)
+    assert first.event_count == 1, "a fresh timestamp is accepted"
+    let nxt = s.rcv_nxt
+    let stale = data_to(@&s, nxt, 10, Some(4999), 20)
+    assert stale.event_count == 0, "an older TSval is not delivered"
+    assert s.rcv_nxt == nxt, "and does not advance the stream"
+    assert stale.reply_count == 1, "it is answered"
+    assert stale.replies[0].flags == TCP_ACK, "with an ACK"
+    let fresh = data_to(@&s, nxt, 10, Some(5001), 30)
+    assert fresh.event_count == 1, "a newer TSval is accepted"
+    0
+
+# ---------------------------------------------------------------------------
+# SACK: the receiver
+
+[[test]]
+fn test_out_of_order_data_is_reported_in_sack_blocks() -> i32
+    var s = new_server()
+    force_established(@&s)
+    s.sack_ok = true
+    let one = data_to(@&s, 3100, 100, None, 10)
+    assert one.replies[0].ack == 3000, "a duplicate ACK"
+    assert one.replies[0].sack_count == 1 and sack_is(@one.replies[0], 0, 3100, 3200), "one block"
+    let two = data_to(@&s, 3300, 100, None, 20)
+    assert two.replies[0].sack_count == 2, "two blocks"
+    assert sack_is(@two.replies[0], 0, 3300, 3400), "the latest arrival first"
+    assert sack_is(@two.replies[0], 1, 3100, 3200), "then the earlier one"
+    let bridge = data_to(@&s, 3200, 100, None, 30)
+    assert bridge.replies[0].sack_count == 1, "one block"
+    assert sack_is(@bridge.replies[0], 0, 3100, 3400), "the two merged"
+    let fill = data_to(@&s, 3000, 100, None, 40)
+    assert fill.event_count == 4, "the gap and the queue are delivered"
+    assert s.rcv_nxt == 3400, "the stream is whole"
+    assert fill.replies[0].ack == 3400 and fill.replies[0].sack_count == 0, "nothing left to SACK"
+    0
+
+[[test]]
+fn test_a_queued_segment_straddling_the_next_byte_delivers_its_tail() -> i32
+    for i in 0..200
+        g_data[i] = i as u8
+    var s = new_server()
+    force_established(@&s)
+    data_to(@&s, 3100, 200, None, 10)
+    let a = data_to(@&s, 3000, 200, None, 20)
+    assert s.rcv_nxt == 3300, "the queued tail extends the stream"
+    assert a.event_count == 2, "the new bytes, then the queue's tail"
+    let tail = s.event_data(@a.events[1])
+    assert tail.len == 100, "only the bytes past 3200"
+    assert tail[0] == 100 and tail[99] == 199, "from the queued segment's 101st byte"
+    assert s.recv.ooo_count == 0, "the queue is empty"
+    0
+
+# A server that negotiated `offer` with a default client, its stream
+# synchronized and empty.
+fn server_with(offer: TcpOffer) -> Conn
+    var c = new_client()
+    var s = new_server()
+    s.set_offer(offer)
+    handshake(@&c, @&s, 0)
+    s
+
+# Four disjoint out-of-order segments into `s`, then a duplicate of the
+# first; the Actions of the duplicate.
+fn four_holes(s: @&Conn) -> Actions
+    let base = s.rcv_nxt
+    for i in 0..4
+        data_to(s, seq_add(base, (100 + i * 200) as u32), 100, None, 10)
+    data_to(s, seq_add(base, 100), 100, None, 20)
+
+[[test]]
+fn test_sack_blocks_leave_room_for_timestamps() -> i32
+    var bare = server_with(TcpOffer { window_scale: true, timestamps: false, sack: true })
+    assert four_holes(@&bare).replies[0].sack_count == 4, "four blocks without timestamps"
+    var s = server_with(TcpOffer.all())
+    let r = four_holes(@&s).replies[0]
+    assert r.sack_count == 3, "three beside the timestamps"
+    let seg = wire_seg(@s, @r)
+    let out: [u8] = @g_frame
+    match seg.write_to(out, SERVER_IP, CLIENT_IP)
+        Ok(n) =>
+            match parse(out[0..n], SERVER_IP, CLIENT_IP)
+                Ok(back) =>
+                    assert back.sack_block_count() == 3, "three blocks on the wire"
+                    assert back.timestamps().is_some(), "and the timestamps"
+                Err(_) =>
+                    assert false, "the segment parses back"
+        Err(_) =>
+            assert false, "forty option bytes fit"
+    0
+
+# ---------------------------------------------------------------------------
+# SACK: the sender's scoreboard and loss recovery
+
+# A client with SACK on, a 100-byte MSS and a wide window, so a short write
+# fills several segments.
+fn sack_sender() -> Conn
+    var c = new_client()
+    force_established(@&c)
+    c.sack_ok = true
+    c.mss = 100
+    c.cc.set_mss(100)
+    c.snd_wnd = 10000
+    c.set_nagle(false)
+    c
+
+[[test]]
+fn test_sack_recovers_several_holes_in_one_rtt() -> i32
+    var c = sack_sender()
+    let w = c.on_app(AppCommand.Write(data(700)), 0)
+    assert w.reply_count == 4 and w.accepted == 700, "2000..2400 out, the rest queued"
+    let more = ack_with_sack(@&c, 2100, nothing_blocks(), 10)
+    assert more.reply_count == 3, "the ACK of 2000 releases 2400..2700"
+    # 2100 and 2300 are lost; 2200, 2400 and 2500 arrive.
+    let d1: [1]SackBlock = [blk(2200, 2300)]
+    assert ack_with_sack(@&c, 2100, @d1, 20).reply_count == 0, "one duplicate ACK"
+    let d2: [2]SackBlock = [blk(2400, 2500), blk(2200, 2300)]
+    assert ack_with_sack(@&c, 2100, @d2, 21).reply_count == 0, "two: under DupThresh"
+    let d3: [2]SackBlock = [blk(2400, 2600), blk(2200, 2300)]
+    let r = ack_with_sack(@&c, 2100, @d3, 22)
+    assert r.reply_count == 2, "both holes go in one round trip"
+    assert r.replies[0].seq == 2100 and r.replies[0].len == 100, "the first hole"
+    assert r.replies[1].seq == 2300 and r.replies[1].len == 100, "the second, not SACKed 2200"
+    assert c.snd_nxt == 2700, "new data is not resent"
+    let again: [2]SackBlock = [blk(2400, 2700), blk(2200, 2300)]
+    assert ack_with_sack(@&c, 2100, @again, 23).reply_count == 0, "a hole is resent once"
+    let done = ack_with_sack(@&c, 2700, nothing_blocks(), 40)
+    assert c.snd_una == 2700, "everything is acknowledged"
+    assert c.recovery_point.is_none(), "recovery is over"
+    assert c.sacked.len() == 0, "the scoreboard is empty"
+    # Karn: the ACK of 2700 covers resent holes, so only the ACK of 2100
+    # at 10 ms timed a segment.
+    match c.rto.srtt_us
+        Some(srtt) =>
+            assert srtt == 10000, "one sample, 10 ms"
+        None =>
+            assert false, "the first ACK was a sample"
+    0
+
+[[test]]
+fn test_a_duplicate_in_recovery_resends_the_hole_it_reveals() -> i32
+    var c = sack_sender()
+    c.on_app(AppCommand.Write(data(700)), 0)
+    ack_with_sack(@&c, 2100, nothing_blocks(), 10)
+    # 2100 is lost; 2200..2500 arrive, and recovery resends 2100.
+    let d1: [1]SackBlock = [blk(2200, 2300)]
+    ack_with_sack(@&c, 2100, @d1, 20)
+    let d2: [1]SackBlock = [blk(2200, 2400)]
+    ack_with_sack(@&c, 2100, @d2, 21)
+    let d3: [1]SackBlock = [blk(2200, 2500)]
+    let r = ack_with_sack(@&c, 2100, @d3, 22)
+    assert r.reply_count == 1 and r.replies[0].seq == 2100, "the one hole"
+    # 2500 is lost too: 2600 arriving reveals it.
+    let d4: [2]SackBlock = [blk(2600, 2700), blk(2200, 2500)]
+    let more = ack_with_sack(@&c, 2100, @d4, 23)
+    assert more.reply_count == 1, "the new hole, at once"
+    assert more.replies[0].seq == 2500 and more.replies[0].len == 100, "2500, not 2100 again"
+    0
+
+[[test]]
+fn test_duplicate_acks_from_a_scaled_peer_start_recovery() -> i32
+    var c = new_client()
+    c.on_app(AppCommand.Connect, 0)
+    let offer = PeerOffer { wscale: Some(2), ts_val: None, sack: true }
+    c.on_segment(@peer_synack(offer, 0), 10)
+    c.mss = 100
+    c.cc.set_mss(100)
+    c.set_nagle(false)
+    let una = c.snd_una
+    c.on_app(AppCommand.Write(data(400)), 20)
+    # The first ACK sets the scaled window; three duplicates of it follow.
+    let b: [1]SackBlock = [blk(seq_add(una, 100), seq_add(una, 400))]
+    ack_with_sack(@&c, una, @b, 30)
+    ack_with_sack(@&c, una, @b, 31)
+    ack_with_sack(@&c, una, @b, 32)
+    let r = ack_with_sack(@&c, una, @b, 33)
+    assert r.reply_count == 1, "the third duplicate resends"
+    assert r.replies[0].seq == una and r.replies[0].len == 100, "the hole at SND.UNA"
+    0
+
+fn nothing_blocks() -> [SackBlock]
+    let view: [SackBlock] = @g_no_blocks
+    view[0..0]
+
+[[test]]
+fn test_sack_blocks_outside_the_flight_are_ignored() -> i32
+    var c = sack_sender()
+    c.on_app(AppCommand.Write(data(400)), 0)
+    let wild: [3]SackBlock = [blk(1000, 1100), blk(5000, 5100), blk(2300, 2500)]
+    ack_with_sack(@&c, 2000, @wild, 10)
+    assert c.sacked.len() == 0, "below SND.UNA, past SND.MAX and straddling it are all refused"
+    0
+
+[[test]]
+fn test_an_rto_forgets_the_scoreboard() -> i32
+    var c = sack_sender()
+    c.on_app(AppCommand.Write(data(400)), 0)
+    let b: [1]SackBlock = [blk(2200, 2300)]
+    ack_with_sack(@&c, 2000, @b, 10)
+    assert c.sacked.len() == 1, "the block is kept"
+    let t = c.on_timer(INITIAL_RTO_MS)
+    assert c.sacked.len() == 0, "an RTO drops it: the receiver may renege"
+    assert t.reply_count == 1 and t.replies[0].seq == 2000, "and resends from SND.UNA"
+    0

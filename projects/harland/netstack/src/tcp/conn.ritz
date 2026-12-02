@@ -23,24 +23,35 @@
 # same window. The bounded shape is deliberate: netd has no allocator, so
 # a burst can never make the core grow.
 #
+# The SYN offers window scaling, timestamps and SACK (RFC 7323, RFC 2018),
+# as TcpOffer names; each is on only when the peer's SYN offers it too.
+# A Reply names the options to send and Reply.to_segment writes them.
+# Window scaling lets the receive window grow to the connection's receive
+# cap, at most RCV_CAP_MAX. Timestamps feed RFC 6298's RTT estimator and
+# PAWS. SACK reports the out-of-order queue to the peer, and keeps a
+# scoreboard of the peer's reports so loss recovery resends only the holes
+# (RFC 6675).
+#
 # The stream kinds mirror docs/TCP.md section 2. They are constants here
 # until the stream ABI lands in net_abi; netstack stays a leaf and only
 # imports what its own decoder needs.
 
 import netstack.tcp.segment {
-    Segment, TCP_HEADER_MIN,
+    Segment, SegError, SackBlock, Timestamps, TCP_HEADER_MIN, TCP_MAX_SACK_BLOCKS,
     TCP_FIN, TCP_SYN, TCP_RST, TCP_PSH, TCP_ACK,
     seq_lt, seq_le, seq_gt, seq_ge, seq_add, seq_diff, seq_between
 }
+import netstack.tcp.sack { SeqRanges }
 import netstack.ipv4 { IPV4_HEADER_MIN }
-import netstack.tcp.rto { RtoEstimator, Handshake, RFC_MIN_RTO_MS }
+import netstack.tcp.rto { RtoEstimator, Handshake, RFC_MIN_RTO_MS, MAX_RTO_MS }
 import netstack.tcp.congestion { Congestion, NewReno, SendState, LossAction, Timeout }
 
 # ---------------------------------------------------------------------------
 # Capacities and tunables
 
 pub const SND_CAP: i64 = 32768           # unacknowledged app bytes per conn
-pub const RCV_CAP: i64 = 32768           # receive bytes not yet delivered
+pub const RCV_CAP: i64 = 32768           # default receive window, in bytes
+pub const RCV_CAP_MAX: i64 = 1048576     # the most set_recv_cap allows: 1 MiB
 pub const OOO_MAX: i64 = 4               # bounded out-of-order queue
 pub const MAX_SEG: i64 = 1460            # the most one queued segment holds
 pub const RCV_ARENA: i64 = MAX_SEG * (OOO_MAX + 1)
@@ -50,6 +61,13 @@ pub const MAX_EVENTS: i64 = 4
 pub const OUR_MSS: u16 = 1460            # what we advertise in a SYN
 pub const DEFAULT_PEER_MSS: u16 = 536    # RFC 9293 default when none arrives
 pub const RCV_WINDOW_MAX: u16 = 65535
+
+pub const MAX_WSCALE: u8 = 14            # RFC 7323's largest window shift
+
+# PAWS trusts TS.Recent for 24 days of idleness (RFC 7323 section 5.5).
+pub const PAWS_IDLE_MS: u64 = 2073600000
+# SACK blocks that fit beside a timestamps option in 40 option bytes.
+const SACK_BLOCKS_WITH_TS: i64 = 3
 
 pub const MAX_SYN_RETRIES: i64 = 5
 pub const MAX_DATA_RETRIES: i64 = 5
@@ -129,11 +147,43 @@ pub enum AppCommand
     Shutdown                         # half-close: FIN after queued bytes
     Abort                            # RST now
 
+# The options a connection offers on its SYN. Each is used only when the
+# peer's SYN offers it too; the MSS is always sent.
+pub struct TcpOffer
+    window_scale: bool               # RFC 7323 window scaling
+    timestamps: bool                 # RFC 7323 timestamps: RTTM and PAWS
+    sack: bool                       # RFC 2018 SACK
+
+impl TcpOffer
+    # Every option this core implements: the default.
+    pub fn all() -> TcpOffer
+        TcpOffer { window_scale: true, timestamps: true, sack: true }
+
+    # No option but the MSS: a plain RFC 9293 connection.
+    pub fn none() -> TcpOffer
+        TcpOffer { window_scale: false, timestamps: false, sack: false }
+
+# The window-scale shifts both ends agreed on the SYNs (RFC 7323 section 2).
+struct WindowScale
+    snd: u8                          # the peer's, applied to the windows it sends
+    rcv: u8                          # ours, applied to the windows we send
+
+# RFC 7323's TS.Recent: the peer's TSval we echo, and when we took it.
+struct TsRecent
+    val: u32
+    at_ms: u64
+
+impl TsRecent
+    # True when TS.Recent is too old for PAWS to trust (section 5.5).
+    fn idle(self: @TsRecent, now_ms: u64) -> bool
+        now_ms >= self.at_ms + PAWS_IDLE_MS
+
 # ---------------------------------------------------------------------------
 # What the connection returns.
 
 # One outgoing segment. `off`/`len` name bytes in the connection's send
-# buffer (Conn.reply_payload); `len` 0 means no payload.
+# buffer (Conn.reply_payload); `len` 0 means no payload. The rest name the
+# options Reply.to_segment writes.
 pub struct Reply
     flags: u8
     seq: u32
@@ -143,6 +193,11 @@ pub struct Reply
     len: i64
     emit_mss: bool
     mss: u16
+    wscale: Option<u8>               # a window-scale option with this shift
+    sack_permitted: bool
+    ts: Option<Timestamps>
+    sack: [TCP_MAX_SACK_BLOCKS]SackBlock
+    sack_count: i64
 
 # One app event. For EV_STREAM, `arena_off`/`length` name bytes in
 # Conn.recv.arena (Conn.event_data).
@@ -176,6 +231,45 @@ impl Event
             length: 0,
         }
 
+impl Reply
+    # The segment this reply describes, from `src_port` to `dst_port`,
+    # carrying `payload` and every option the reply names. Timestamps and
+    # SACK are NOP-padded to 32-bit words, so even three SACK blocks beside
+    # the timestamps fit the 40 option bytes.
+    pub fn to_segment(
+        self: @Reply, src_port: u16, dst_port: u16, payload: [u8]
+    ) -> Result<Segment, SegError>
+        var seg = Segment.new(
+            src_port, dst_port, self.seq, self.ack, self.flags, self.window, payload
+        )
+        if self.emit_mss
+            seg.add_mss(self.mss)?
+        if self.sack_permitted
+            seg.add_sack_permitted()?
+        match self.ts
+            Some(t) =>
+                seg.add_nop()?
+                seg.add_nop()?
+                seg.add_timestamps(t.val, t.ecr)?
+            None => pass
+        match self.wscale
+            Some(shift) =>
+                seg.add_nop()?
+                seg.add_window_scale(shift)?
+            None => pass
+        if self.sack_count > 0
+            seg.add_nop()?
+            seg.add_nop()?
+            let blocks: [SackBlock] = @self.sack
+            seg.add_sack(blocks[0..self.sack_count])?
+        Ok(seg)
+
+    # Append one SACK block, unless `limit` blocks are already there.
+    fn push_sack(self: @&Reply, b: SackBlock, limit: i64)
+        if self.sack_count < limit and self.sack_count < TCP_MAX_SACK_BLOCKS
+            self.sack[self.sack_count] = b
+            self.sack_count += 1
+
 impl Actions
     fn push_reply(self: @&Actions, r: Reply)
         if self.reply_count < MAX_REPLIES
@@ -197,6 +291,10 @@ fn reply(flags: u8, seq: u32, ack: u32, window: u16) -> Reply
         len: 0,
         emit_mss: false,
         mss: 0,
+        wscale: None,
+        sack_permitted: false,
+        ts: None,
+        sack_count: 0,
     }
 
 # An Actions with every count zero. A `var x: T` binding is uninitialized
@@ -289,13 +387,17 @@ struct OooSeg
 struct RecvBuf
     ooo: [OOO_MAX]OooSeg
     ooo_count: i64
+    last_seq: u32                    # the latest out-of-order arrival's start
     arena: [RCV_ARENA]u8             # this call's in-order bytes
     arena_len: i64
 
 impl RecvBuf
     fn init(self: @&RecvBuf)
         self.ooo_count = 0
+        self.last_seq = 0
         self.arena_len = 0
+        for i in 0..OOO_MAX
+            self.ooo[i].used = false
 
     fn ooo_bytes(self: @RecvBuf) -> i64
         var total: i64 = 0
@@ -312,25 +414,28 @@ impl RecvBuf
         self.arena_len += data.len
         at
 
-    # Copy a queued out-of-order segment into the staging arena.
-    fn stage_ooo(self: @&RecvBuf, idx: i64) -> i64
+    # Copy a queued out-of-order segment, from its byte `skip` on, into the
+    # staging arena, and return where it starts.
+    fn stage_ooo(self: @&RecvBuf, idx: i64, skip: i64) -> i64
         let at = self.arena_len
-        let n = self.ooo[idx].len
+        let n = self.ooo[idx].len - skip
         for i in 0..n
-            self.arena[at + i] = self.ooo[idx].data[i]
+            self.arena[at + i] = self.ooo[idx].data[skip + i]
         self.arena_len += n
         at
 
     # Queue a segment that starts past the next in-order byte. Returns
     # false when the queue is full, which drops it (the peer retransmits).
     # At most MAX_SEG bytes are kept; a longer segment's tail comes back in
-    # a retransmission.
+    # a retransmission. A segment already queued at `seq` is kept once.
     fn queue(self: @&RecvBuf, seq: u32, data: [u8]) -> bool
+        self.last_seq = seq
         var free: i64 = -1
         for i in 0..OOO_MAX
-            if not self.ooo[i].used
+            if self.ooo[i].used and self.ooo[i].seq == seq and self.ooo[i].len >= data.len
+                return true
+            if free < 0 and not self.ooo[i].used
                 free = i
-                break
         if free < 0
             return false
         var n = data.len
@@ -344,12 +449,39 @@ impl RecvBuf
         self.ooo_count += 1
         true
 
-    # The queued segment that begins exactly at `nxt`, if any.
+    # The queued segment holding `nxt`, if any. A segment the stream has
+    # already passed is dropped on the way.
     fn take_ready(self: @&RecvBuf, nxt: u32) -> Option<i64>
         for i in 0..OOO_MAX
-            if self.ooo[i].used and self.ooo[i].seq == nxt
-                return Some(i)
+            if self.ooo[i].used
+                let end = seq_add(self.ooo[i].seq, self.ooo[i].len as u32)
+                if seq_le(end, nxt)
+                    self.take(i)
+                else if seq_le(self.ooo[i].seq, nxt)
+                    return Some(i)
         None
+
+    # The queue as SACK blocks on `r`, at most `limit`: the block holding
+    # the latest arrival first, as RFC 2018 section 4 asks, then the rest
+    # lowest first.
+    fn sack_into(self: @RecvBuf, r: @&Reply, limit: i64)
+        var map = SeqRanges.empty()
+        for i in 0..OOO_MAX
+            if self.ooo[i].used
+                let seq = self.ooo[i].seq
+                map.add(SackBlock { left: seq, right: seq_add(seq, self.ooo[i].len as u32) })
+        for i in 0..map.len()
+            match map.get(i)
+                Some(b) =>
+                    if b.holds(self.last_seq)
+                        r.push_sack(b, limit)
+                None => pass
+        for i in 0..map.len()
+            match map.get(i)
+                Some(b) =>
+                    if not b.holds(self.last_seq)
+                        r.push_sack(b, limit)
+                None => pass
 
     fn take(self: @&RecvBuf, idx: i64)
         self.ooo[idx].used = false
@@ -383,6 +515,17 @@ pub struct Conn
     mss: u16                         # peer's maximum segment size
 
     rcv_nxt: u32
+    rcv_cap: i64                     # the receive window's ceiling, in bytes
+
+    offer: TcpOffer                  # what our SYN offers
+    rcv_wscale: u8                   # the shift our SYN offers
+    scaling: Option<WindowScale>     # both shifts, once negotiated
+    ts_offset: u32                   # added to now_ms to make our TSval
+    ts_recent: Option<TsRecent>      # Some once timestamps are negotiated
+    sack_ok: bool                    # SACK negotiated
+    sacked: SeqRanges                # the scoreboard: peer-SACKed bytes above snd_una
+    recovery_point: Option<u32>      # snd_max when SACK loss recovery began
+    high_rxt: u32                    # the end of the last hole resent in recovery
 
     send: SendBuf
     recv: RecvBuf
@@ -431,6 +574,18 @@ impl Conn
             snd_wl2: 0,
             mss: DEFAULT_PEER_MSS,
             rcv_nxt: 0,
+            rcv_cap: RCV_CAP,
+            offer: TcpOffer.all(),
+            rcv_wscale: wscale_for(RCV_CAP),
+            scaling: None,
+            # The random ISS doubles as the timestamp clock's offset, so
+            # TSval does not reveal the host's uptime (RFC 7323 section 7.1).
+            ts_offset: iss,
+            ts_recent: None,
+            sack_ok: false,
+            sacked: SeqRanges.empty(),
+            recovery_point: None,
+            high_rxt: iss,
             rto: RtoEstimator.new(RFC_MIN_RTO_MS),
             rtt_probe: None,
             cc: NewReno.new(DEFAULT_PEER_MSS as u32),
@@ -474,6 +629,25 @@ impl Conn
     pub fn set_nagle(self: @&Conn, on: bool)
         self.nagle = on
 
+    # Choose the options the SYN offers. Call before the handshake.
+    pub fn set_offer(self: @&Conn, offer: TcpOffer)
+        self.offer = offer
+
+    # Let the receive window offer up to `bytes`, clamped to
+    # MAX_SEG..=RCV_CAP_MAX. The window-scale shift follows the cap until
+    # the SYN fixes it, so call this before the handshake to grow the
+    # window past 64 KiB.
+    pub fn set_recv_cap(self: @&Conn, bytes: i64)
+        var cap = bytes
+        if cap > RCV_CAP_MAX
+            cap = RCV_CAP_MAX
+        if cap < MAX_SEG
+            cap = MAX_SEG
+        self.rcv_cap = cap
+        match self.state
+            Closed | Listen => self.rcv_wscale = wscale_for(cap)
+            _ => pass
+
     # True once the connection is gone and its slot can be reused.
     pub fn is_closed(self: @Conn) -> bool
         self.state == TcpState.Closed
@@ -516,15 +690,32 @@ impl Conn
         let open = self.state == TcpState.Established or self.state == TcpState.CloseWait
         not self.fin_sent and open
 
-    # The window we advertise: free receive space, bounded by u16.
-    fn window(self: @Conn) -> u16
-        let used = self.recv.ooo_bytes()
-        if used >= RCV_CAP
+    # The receive window in bytes: the cap less what the out-of-order
+    # queue holds.
+    fn rcv_window(self: @Conn) -> u32
+        let free = self.rcv_cap - self.recv.ooo_bytes()
+        if free <= 0
             return 0
-        let free = RCV_CAP - used
-        if free > RCV_WINDOW_MAX as i64
-            return RCV_WINDOW_MAX
-        free as u16
+        free as u32
+
+    # The window field of a segment after the SYN: the receive window
+    # scaled by our shift when scaling is on, at most 16 bits.
+    fn window(self: @Conn) -> u16
+        let w = self.rcv_window()
+        match self.scaling
+            Some(ws) => window_field(w >> (ws.rcv as u32))
+            None => window_field(w)
+
+    # A SYN's window field, which RFC 7323 never scales.
+    fn syn_window(self: @Conn) -> u16
+        window_field(self.rcv_window())
+
+    # The peer's window in bytes, from a segment after its SYN.
+    fn peer_window(self: @Conn, seg: @Segment) -> u32
+        let w = seg.window as u32
+        match self.scaling
+            Some(ws) => w << (ws.snd as u32)
+            None => w
 
     fn push_event(self: @Conn, kind: u16, a: @&Actions)
         a.push_event(Event.new(kind, self.handle))
@@ -550,8 +741,9 @@ impl Conn
             let idx = match self.recv.take_ready(self.rcv_nxt)
                 Some(i) => i
                 None => break
-            let at = self.recv.stage_ooo(idx)
-            let n = self.recv.ooo[idx].len
+            let skip = seq_diff(self.rcv_nxt, self.recv.ooo[idx].seq) as i64
+            let at = self.recv.stage_ooo(idx, skip)
+            let n = self.recv.ooo[idx].len - skip
             var e = Event.new(EV_STREAM, self.handle)
             e.arena_off = at as u32
             e.length = n as u32
@@ -568,14 +760,15 @@ impl Conn
         self.recv.arena_len = 0
         if seg.has(TCP_RST)
             self.on_rst(seg, @&a)
-            return a
-        match self.state
-            Closed => pass
-            Listen => self.on_listen(seg, now_ms, @&a)
-            SynSent => self.on_syn_sent(seg, now_ms, @&a)
-            SynReceived => self.on_syn_received(seg, now_ms, @&a)
-            Established | FinWait1 | FinWait2 | CloseWait | Closing | LastAck | TimeWait =>
-                self.on_sync(seg, now_ms, @&a)
+        else
+            match self.state
+                Closed => pass
+                Listen => self.on_listen(seg, now_ms, @&a)
+                SynSent => self.on_syn_sent(seg, now_ms, @&a)
+                SynReceived => self.on_syn_received(seg, now_ms, @&a)
+                Established | FinWait1 | FinWait2 | CloseWait | Closing | LastAck | TimeWait =>
+                    self.on_sync(seg, now_ms, @&a)
+        self.add_options(@&a, now_ms)
         a
 
     # Every timer due at now_ms.
@@ -601,6 +794,7 @@ impl Conn
         self.tick_persist(now_ms, @&a)
         self.tick_retx(now_ms, @&a)
         self.tick_keepalive(now_ms, @&a)
+        self.add_options(@&a, now_ms)
         a
 
     # An ICMP Fragmentation Needed for a datagram we sent: the next hop's
@@ -626,6 +820,7 @@ impl Conn
         if self.send.len > 0
             self.resend_oldest(@&a)
             self.retx_at = Some(now_ms + self.rto.rto_ms())
+        self.add_options(@&a, now_ms)
         a
 
     # One decoded app command.
@@ -637,7 +832,113 @@ impl Conn
             AppCommand.Write(bytes) => self.app_write(bytes, now_ms, @&a)
             AppCommand.Shutdown => self.app_shutdown(now_ms, @&a)
             AppCommand.Abort => self.app_abort(@&a)
+        self.add_options(@&a, now_ms)
         a
+
+    # -----------------------------------------------------------------------
+    # Options
+
+    # Fill in the options of every reply in `a`. A SYN carries what we
+    # offer and a SYN-ACK what was negotiated (RFC 7323 section 1.3, RFC
+    # 2018 section 2); later segments carry timestamps and, while the
+    # out-of-order queue holds data, SACK blocks. A RST carries none.
+    fn add_options(self: @Conn, a: @&Actions, now_ms: u64)
+        for i in 0..a.reply_count
+            var r = a.replies[i]
+            self.options_for(@&r, now_ms)
+            a.replies[i] = r
+
+    fn options_for(self: @Conn, r: @&Reply, now_ms: u64)
+        if (r.flags & TCP_RST) != 0
+            return
+        let tsval = self.ts_now(now_ms)
+        let syn = (r.flags & TCP_SYN) != 0
+        if syn and (r.flags & TCP_ACK) == 0
+            if self.offer.window_scale
+                r.wscale = Some(self.rcv_wscale)
+            r.sack_permitted = self.offer.sack
+            if self.offer.timestamps
+                r.ts = Some(Timestamps { val: tsval, ecr: 0 })
+            return
+        var sack_limit = TCP_MAX_SACK_BLOCKS
+        match self.ts_recent
+            Some(recent) =>
+                r.ts = Some(Timestamps { val: tsval, ecr: recent.val })
+                sack_limit = SACK_BLOCKS_WITH_TS
+            None => pass
+        if syn
+            match self.scaling
+                Some(ws) => r.wscale = Some(ws.rcv)
+                None => pass
+            r.sack_permitted = self.sack_ok
+        else if self.sack_ok
+            self.recv.sack_into(r, sack_limit)
+
+    # Our TSval at `now_ms`: the millisecond clock, offset per connection
+    # and wrapping at 2^32, as RFC 7323 timestamps do.
+    fn ts_now(self: @Conn, now_ms: u64) -> u32
+        (now_ms as u32) +% self.ts_offset
+
+    # Turn on each option both ends offered: ours from self.offer, the
+    # peer's from its SYN or SYN-ACK `syn`.
+    fn negotiate(self: @&Conn, syn: @Segment, now_ms: u64)
+        self.scaling = None
+        if self.offer.window_scale
+            match syn.window_scale()
+                Some(shift) =>
+                    let snd = if shift > MAX_WSCALE then MAX_WSCALE else shift
+                    self.scaling = Some(WindowScale { snd: snd, rcv: self.rcv_wscale })
+                None => pass
+        self.sack_ok = self.offer.sack and syn.sack_permitted()
+        self.ts_recent = None
+        if self.offer.timestamps
+            match syn.timestamps()
+                Some(t) => self.ts_recent = Some(TsRecent { val: t.val, at_ms: now_ms })
+                None => pass
+
+    # PAWS (RFC 7323 section 5): a segment whose TSval is older than
+    # TS.Recent is an old duplicate, unless TS.Recent itself has idled past
+    # PAWS_IDLE_MS.
+    fn paws_rejects(self: @Conn, seg: @Segment, now_ms: u64) -> bool
+        let recent = match self.ts_recent
+            Some(t) => t
+            None => return false
+        match seg.timestamps()
+            Some(t) => seq_lt(t.val, recent.val) and not recent.idle(now_ms)
+            None => false
+
+    # Take TS.Recent from a segment that starts at or before the next byte
+    # we expect, so the echo tracks the oldest unacknowledged segment
+    # (RFC 7323 section 4.3).
+    fn note_ts_recent(self: @&Conn, seg: @Segment, now_ms: u64)
+        let recent = match self.ts_recent
+            Some(t) => t
+            None => return
+        if not seq_le(seg.seq, self.rcv_nxt)
+            return
+        match seg.timestamps()
+            Some(t) =>
+                if seq_ge(t.val, recent.val) or recent.idle(now_ms)
+                    self.ts_recent = Some(TsRecent { val: t.val, at_ms: now_ms })
+            None => pass
+
+    # The round-trip sample an ACK of new data gives. With timestamps it
+    # is the TSecr's age, which times even a retransmission (RFC 7323
+    # section 4); an echo further back than MAX_RTO_MS is no TSval of ours,
+    # so it is no sample. Without them it is the one segment being timed,
+    # under Karn's rule.
+    fn sample_rtt(self: @&Conn, seg: @Segment, now_ms: u64)
+        if self.ts_recent.is_none()
+            self.time_ack(seg.ack, now_ms)
+            return
+        self.rtt_probe = None
+        let echo = match seg.timestamps()
+            Some(t) => t.ecr
+            None => return
+        let r = (self.ts_now(now_ms) -% echo) as u64
+        if r > MAX_RTO_MS
+            return
+        self.rto.sample(r)
 
     # -----------------------------------------------------------------------
     # App commands
@@ -685,7 +986,7 @@ impl Conn
         self.snd_nxt = seq_add(self.iss, 1)
         if seq_lt(self.snd_max, self.snd_nxt)
             self.snd_max = self.snd_nxt
-        var r = reply(TCP_SYN, self.iss, 0, self.window())
+        var r = reply(TCP_SYN, self.iss, 0, self.syn_window())
         r.emit_mss = true
         r.mss = OUR_MSS
         a.push_reply(r)
@@ -697,7 +998,7 @@ impl Conn
         self.snd_nxt = seq_add(self.iss, 1)
         if seq_lt(self.snd_max, self.snd_nxt)
             self.snd_max = self.snd_nxt
-        var r = reply(TCP_SYN | TCP_ACK, self.iss, self.rcv_nxt, self.window())
+        var r = reply(TCP_SYN | TCP_ACK, self.iss, self.rcv_nxt, self.syn_window())
         r.emit_mss = true
         r.mss = OUR_MSS
         a.push_reply(r)
@@ -782,8 +1083,8 @@ impl Conn
             None => pass
 
     # The handshake completed: start the data phase's RTO and window.
-    fn handshake_done(self: @&Conn, ack: u32, now_ms: u64)
-        self.time_ack(ack, now_ms)
+    fn handshake_done(self: @&Conn, seg: @Segment, now_ms: u64)
+        self.sample_rtt(seg, now_ms)
         let how = if self.retries > 0 then Handshake.Retransmitted else Handshake.Clean
         self.rto.handshake_done(how)
         self.cc.start(self.mss as u32, how)
@@ -824,6 +1125,7 @@ impl Conn
             return
         self.rcv_nxt = seq_add(seg.seq, 1)
         self.learn_peer(seg)
+        self.negotiate(seg, now_ms)
         self.snd_una = self.iss
         self.snd_nxt = seq_add(self.iss, 1)
         self.snd_max = self.snd_nxt
@@ -846,9 +1148,10 @@ impl Conn
                 return
             self.rcv_nxt = seq_add(seg.seq, 1)
             self.learn_peer(seg)
+            self.negotiate(seg, now_ms)
             self.state = TcpState.Established
             self.retx_at = None
-            self.handshake_done(seg.ack, now_ms)
+            self.handshake_done(seg, now_ms)
             self.retries = 0
             self.touch_keepalive(now_ms)
             self.push_event(EV_CONNECTED, a)
@@ -858,6 +1161,7 @@ impl Conn
             # Simultaneous open: both sides sent a SYN.
             self.rcv_nxt = seq_add(seg.seq, 1)
             self.learn_peer(seg)
+            self.negotiate(seg, now_ms)
             self.state = TcpState.SynReceived
             self.retries = 0
             self.rto.restart()
@@ -878,8 +1182,13 @@ impl Conn
         if seq_lt(self.snd_nxt, self.snd_una)
             self.snd_nxt = self.snd_una
         self.state = TcpState.Established
+        # The first segment after the SYN whose window is scaled.
+        self.snd_wnd = self.peer_window(seg)
+        self.snd_wl1 = seg.seq
+        self.snd_wl2 = seg.ack
+        self.note_ts_recent(seg, now_ms)
         self.retx_at = None
-        self.handshake_done(seg.ack, now_ms)
+        self.handshake_done(seg, now_ms)
         self.retries = 0
         self.touch_keepalive(now_ms)
         self.push_event(EV_CONNECTED, a)
@@ -889,6 +1198,10 @@ impl Conn
     fn on_sync(self: @&Conn, seg: @Segment, now_ms: u64, a: @&Actions)
         if not seg.has(TCP_ACK)
             return
+        if self.paws_rejects(seg, now_ms)
+            self.emit_ack(a)
+            return
+        self.note_ts_recent(seg, now_ms)
         # Any segment from the peer is liveness, even a bare probe reply.
         self.touch_keepalive(now_ms)
         if seq_gt(seg.ack, self.snd_max)
@@ -896,14 +1209,20 @@ impl Conn
             return
         if seq_lt(seg.ack, self.snd_una)
             return
+        if self.sack_ok
+            self.note_sack(seg)
         if seq_gt(seg.ack, self.snd_una)
+            self.sample_rtt(seg, now_ms)
             self.advance_ack(seg.ack, now_ms, a)
             if self.state == TcpState.Closed
                 return
         else if self.is_dup_ack(seg)
             match self.cc.on_dup_ack(@self.send_state())
-                ResendOldest => self.fast_retransmit(a)
-                Nothing => pass
+                ResendOldest => self.recover_loss(a)
+                Nothing =>
+                    # Each duplicate in recovery may SACK a new hole.
+                    if self.recovery_point.is_some()
+                        self.resend_holes(a)
         let window_open = self.update_window(seg)
         var ack_now = false
         if seg.has(TCP_SYN)
@@ -929,7 +1248,7 @@ impl Conn
             return false
         if seg.payload.len != 0 or seg.has(TCP_SYN) or seg.has(TCP_FIN)
             return false
-        seg.ack == self.snd_una and seg.window as u32 == self.snd_wnd
+        seg.ack == self.snd_una and self.peer_window(seg) == self.snd_wnd
 
     fn send_state(self: @Conn) -> SendState
         SendState {
@@ -947,10 +1266,15 @@ impl Conn
             self.snd_nxt = self.snd_una
         if self.fin_sent and seq_gt(ack, self.fin_seq)
             self.fin_acked = true
+        self.sacked.trim_below(ack)
+        match self.recovery_point
+            Some(p) =>
+                if seq_ge(ack, p)
+                    self.recovery_point = None
+            None => pass
         self.retries = 0
-        self.time_ack(ack, now_ms)
         match self.cc.on_ack(@self.send_state(), n as u32)
-            ResendOldest => self.fast_retransmit(a)
+            ResendOldest => self.recover_loss(a)
             Nothing => pass
         if self.snd_una == self.snd_max
             self.retx_at = None
@@ -977,7 +1301,7 @@ impl Conn
         if not (wl1_older or same_seq)
             return false
         let old = self.snd_wnd
-        self.snd_wnd = seg.window as u32
+        self.snd_wnd = self.peer_window(seg)
         self.snd_wl1 = seg.seq
         self.snd_wl2 = seg.ack
         if old == 0 and self.snd_wnd > 0
@@ -985,6 +1309,68 @@ impl Conn
             self.persist_rto = PERSIST_BASE_MS
             return true
         false
+
+    # Take the segment's SACK blocks into the scoreboard.
+    fn note_sack(self: @&Conn, seg: @Segment)
+        for i in 0..seg.sack_block_count()
+            match seg.sack_block(i)
+                Some(b) =>
+                    if self.is_outstanding(b)
+                        self.sacked.add(b)
+                None => pass
+
+    # Congestion control counted a loss: the third duplicate ACK, or a
+    # partial ACK in recovery. With a scoreboard, resend every hole below
+    # the highest SACKed byte, each once per recovery (RFC 6675); without
+    # one, resend the oldest segment as NewReno does.
+    fn recover_loss(self: @&Conn, a: @&Actions)
+        if self.sacked.bytes() == 0
+            self.fast_retransmit(a)
+            return
+        if self.recovery_point.is_none()
+            self.recovery_point = Some(self.snd_max)
+            self.high_rxt = self.snd_una
+        self.resend_holes(a)
+
+    # True when a peer's SACK block lies inside what we have sent and it
+    # has not acknowledged: snd_una <= left < right <= snd_max.
+    fn is_outstanding(self: @Conn, b: SackBlock) -> bool
+        seq_le(self.snd_una, b.left) and seq_lt(b.left, b.right) and seq_le(b.right, self.snd_max)
+
+    # Resend the holes between snd_una and the highest SACKed byte that
+    # this recovery has not resent yet, a segment each, while this call has
+    # room for replies.
+    fn resend_holes(self: @&Conn, a: @&Actions)
+        while a.reply_count < MAX_REPLIES
+            var from = self.high_rxt
+            if seq_lt(from, self.snd_una)
+                from = self.snd_una
+            let hole = match self.sacked.hole_from(from)
+                Some(h) => h
+                None => return
+            var n = seq_diff(hole.right, hole.left) as i64
+            if n > self.mss as i64
+                n = self.mss as i64
+            let sent = self.resend_at(hole.left, n, a)
+            if sent == 0
+                return
+            self.high_rxt = seq_add(hole.left, sent as u32)
+
+    # Resend at most n buffered bytes from sequence `seq`, at or after
+    # snd_una. Returns how many went out: none past the end of the buffer.
+    fn resend_at(self: @&Conn, seq: u32, n: i64, a: @&Actions) -> i64
+        let at = seq_diff(seq, self.snd_una) as i64
+        var len = n
+        if len > self.send.len - at
+            len = self.send.len - at
+        if len <= 0
+            return 0
+        var r = reply(TCP_ACK | TCP_PSH, seq, self.rcv_nxt, self.window())
+        r.off = self.send.at(at)
+        r.len = len
+        a.push_reply(r)
+        self.rtt_probe = None
+        len
 
     # In-order and out-of-order bytes. Returns true when an ACK is due
     # immediately rather than after the delayed-ACK timer.
@@ -1000,7 +1386,7 @@ impl Conn
             if skip >= total
                 return true                 # entirely old: duplicate ACK
             start = lo
-        let hi = seq_add(lo, self.window() as u32)
+        let hi = seq_add(lo, self.rcv_window())
         if seq_ge(start, hi)
             return true                     # beyond the window: drop + ACK
         var n = total - skip
@@ -1018,7 +1404,11 @@ impl Conn
             let data = seg.payload[skip..skip + n]
             self.deliver(data, a)
             self.rcv_nxt = seq_add(self.rcv_nxt, n as u32)
+            let queued = self.recv.ooo_count
             self.drain_ooo(a)
+            # A segment that fills a gap is ACKed at once (RFC 5681 4.2).
+            if queued > 0
+                return true
             if n >= self.mss as i64
                 self.full_segs_since_ack += 1
             if self.full_segs_since_ack >= DELAYED_ACK_SEGS
@@ -1089,7 +1479,7 @@ impl Conn
             TimeWait => pass                 # a late RST is ignored
             Established | FinWait1 | FinWait2 | CloseWait | Closing | LastAck =>
                 let lo = self.rcv_nxt
-                let hi = seq_add(lo, self.window() as u32)
+                let hi = seq_add(lo, self.rcv_window())
                 if seg.seq == lo
                     self.fail(APP_ECONNRESET, a)
                 else if seq_between(seg.seq, lo, hi)
@@ -1180,6 +1570,10 @@ impl Conn
                     self.rto.backoff()
                     let which = if self.retries == 1 then Timeout.First else Timeout.Repeat
                     self.cc.on_timeout(@self.send_state(), which)
+                    # The receiver may renege on what it SACKed (RFC 2018
+                    # section 8), so a timeout starts again from snd_una.
+                    self.sacked.clear()
+                    self.recovery_point = None
                     self.resend_oldest(a)
                     self.retx_at = Some(now_ms + self.rto.rto_ms())
             _ => pass
@@ -1259,6 +1653,20 @@ impl Conn
             Some(m) => if m == 0 then DEFAULT_PEER_MSS else m
             None => DEFAULT_PEER_MSS
         self.snd_wnd = seg.window as u32
+
+# A window in bytes as a 16-bit field, clamped.
+fn window_field(w: u32) -> u16
+    if w > RCV_WINDOW_MAX as u32
+        return RCV_WINDOW_MAX
+    w as u16
+
+# The smallest RFC 7323 shift that lets a 16-bit window field carry `cap`
+# bytes.
+fn wscale_for(cap: i64) -> u8
+    var shift: u8 = 0
+    while shift < MAX_WSCALE and (cap >> (shift as i64)) > RCV_WINDOW_MAX as i64
+        shift += 1
+    shift
 
 # The earlier of two optional deadlines.
 fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64>

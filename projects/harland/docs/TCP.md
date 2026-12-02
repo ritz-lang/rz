@@ -32,6 +32,7 @@ imports).
 | `netstack/src/tcp/conn.ritz` | One connection's RFC 9293 state machine, and `on_segment` / `on_timer` / `on_app` | T2 |
 | `netstack/src/tcp/rto.ritz` | The RFC 6298 RTO estimator (section 4) | T7 |
 | `netstack/src/tcp/congestion.ritz` | The `Congestion` trait and NewReno (section 7) | T7 |
+| `netstack/src/tcp/sack.ritz` | Sequence-range sets: the receiver's SACK blocks and the sender's scoreboard | T8 |
 | `netstack/src/tcp/table.ritz` | The connection table: 4-tuple lookup, the RST for no connection, listeners, ephemeral-port assignment | T2 (T3 adds accept) |
 | `net_abi/src/app.ritz` | The stream request and event kinds (section 2) | T3 |
 | `libnet/src/tcp.ritz` | `TcpStream` and `TcpListener` over the app exchange (section 6) | T3 |
@@ -55,7 +56,8 @@ pub fn on_app(self: @&Conn, cmd: AppCommand, now_ms: u64) -> Actions
 `MAX_REPLIES` (4) outgoing `Reply`s and `MAX_EVENTS` (4) app events, each
 with a count. A `Reply` says which flags to set, which sequence bytes it
 covers, which bytes of the send ring it carries and which options to emit;
-netd serialises each one with `Segment.write_to` and hands it to IPv4.
+netd turns each into a `Segment` with `Reply.to_segment`, serialises it
+with `Segment.write_to` and hands it to IPv4.
 `Conn.reply_payload` reads a reply's bytes out of the send ring and
 `Conn.event_data` reads an event's bytes out of the receive arena; both
 views last until the connection's next entry-point call. An `Event` is an
@@ -160,9 +162,21 @@ duplicate ACK, and when the missing bytes arrive the queue drains in
 order and those bytes are posted too. A queued segment beyond the
 advertised window, or an old one wholly below `rcv_nxt`, is dropped and
 ACKed. The advertised window is the free receive space, less the bytes
-still held in the out-of-order queue. `RCV_CAP` (default 32 KiB) bounds
-the bytes posted to the app but not yet consumed; the event ring's
-2048-byte slots hold the actual bytes.
+still held in the out-of-order queue. The connection's receive cap
+(`RCV_CAP`, default 32 KiB; `Conn.set_recv_cap` raises it to
+`RCV_CAP_MAX`, 1 MiB) bounds the bytes posted to the app but not yet
+consumed; the event ring's 2048-byte slots hold the actual bytes.
+
+**Options.** The SYN offers window scaling, timestamps and SACK
+(RFC 7323, RFC 2018), as the connection's `TcpOffer` names; each is on
+only when the peer's SYN offers it too, and a peer that offers none gets a
+plain RFC 9293 connection. The window-scale shift is the smallest that
+carries the receive cap in a 16-bit field, fixed by the SYN, so a window
+grows past 64 KiB only when the cap is raised before the handshake.
+While the out-of-order queue holds data, every ACK carries it as SACK
+blocks, the block holding the latest arrival first: four, or three beside
+a timestamps option. The sender keeps the peer's blocks in a bounded
+scoreboard (`tcp/sack.ritz`).
 
 Per-connection caps are `SND_CAP` (32 KiB) and the reassembly area: the
 out-of-order queue (`OOO_MAX * MAX_SEG`) plus the in-order staging arena
@@ -189,8 +203,8 @@ The timers, each rescheduled by the state machine:
 - **RTO.** Retransmit the oldest unacknowledged segment. The initial RTO
   is 1 s (RFC 6298), doubled on every retransmit up to 60 s, and the
   connection gives up after a bounded number of tries with `EV_ERROR`
-  `-110`. RFC 6298's clock granularity and Karn's rule (never time a
-  retransmitted segment) apply.
+  `-110`. A segment whose TSval is older than the last one echoed is an
+  old duplicate: PAWS drops it and answers with an ACK.
 - **Delayed ACK.** At most 200 ms, or every second full segment,
   whichever first (RFC 1122).
 - **SYN retransmit.** The same RTO schedule around the handshake; expiry
@@ -208,14 +222,18 @@ kept in microseconds so the fractions survive a millisecond clock. The
 connection times one segment at a time, the SYN or SYN-ACK first, and
 never one that went out below SND.MAX (Karn), so a backed-off RTO stays
 until a segment sent once is acknowledged. A SYN that had to be resent
-leaves no sample, and the data phase starts at 3 s (RFC 6298 5.7).
+leaves no sample, and the data phase starts at 3 s (RFC 6298 5.7). With
+timestamps the samples come from the echoes instead: every ACK of new
+data carries one, and Karn's rule does not apply, since an echo names
+the transmission it times (RFC 7323 section 4).
 
 **The minimum RTO is 1 s**, RFC 6298 2.4's value, and
 `Conn.set_min_rto` lowers it per connection. Linux uses 200 ms, which
 recovers a lost segment faster on a LAN; the cost is spurious
 retransmits wherever the peer delays its ACK by up to 200 ms (RFC 1122
-allows 500), each one halving the congestion window for nothing. netd
-has no RTT measurements yet to justify the lower floor, and the
+allows 500), each one halving the congestion window for nothing.
+Timestamps now give netd RTT measurements, but the floor guards against
+the peer's delayed ACK, which they don't measure; the
 retransmit counters in `/sys/net/tcp` will show whether a LAN workload
 needs it; until then the conservative RFC value stands.
 
@@ -323,8 +341,7 @@ No HTTP, TLS or DNS is defined here. DNS stays an application on UDP, as
 ## 7. Out of scope
 
 IPv6, TCP Fast Open, ECN negotiation and marking (ECE/CWR are carried as
-header bits and otherwise ignored), CUBIC and BBR are later work. SACK is
-used for retransmission hints, not for a SACK loss-recovery algorithm.
+header bits and otherwise ignored), CUBIC and BBR are later work.
 
 **Congestion control** is NewReno (`netstack/src/tcp/congestion.ritz`):
 RFC 6928's initial window (ten segments, at most 14600 bytes; one segment
@@ -342,6 +359,16 @@ told when to resend the oldest segment. A second algorithm is a new
 `impl Congestion` and a type parameter on `Conn` in place of its `NewReno`
 field; netd has no allocator, so the choice is static, not a trait
 object.
+
+**SACK loss recovery** rides on NewReno's loss signal. When it asks for a
+resend (the third duplicate ACK, or a partial ACK in recovery) and the
+scoreboard holds the peer's blocks, every hole below the highest SACKed
+byte is resent once, in the same round trip, rather than only the
+segment at `snd_una`; each further duplicate in recovery resends any hole
+it newly reveals. With an empty scoreboard the connection falls back to
+NewReno's single resend. An RTO forgets the scoreboard, since the
+receiver may renege (RFC 2018 section 8). The holes are paced by the
+reply budget, not by RFC 6675's pipe estimate.
 
 ## 8. Counters
 
