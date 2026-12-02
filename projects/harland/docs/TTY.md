@@ -11,9 +11,16 @@ the arrows.
 ```
 PS/2 keyboard -> i8042 IRQ 1 -> drivers/i8042/decode.ritz -> tty_console_input
     -> console Ldisc (raw while Prism runs) -> Prism stdin
-    -> run_keys (session line editor) or pump (a command on a pty)
+    -> pump_shell (keys forwarded byte for byte, while the session scrolls)
     -> pty master write -> slave Ldisc -> rzsh's stdin -> the program
 ```
+
+Prism starts one interactive `/bin/rzsh` on a pty at login and keeps it
+for the session; it does not run a shell per line. With the console raw,
+each key byte is written to the master at once. The shell's own line
+editor echoes it, so the echo comes back through the master and Prism draws
+it before Enter. A program the shell runs inherits the same slave, so a
+full-screen program draws into the session.
 
 `make -C projects/indium prism` attaches no virtio keyboard: the machine's
 PS/2 keyboard is the console's input device. `drivers/virtio/input.ritz`
@@ -41,10 +48,11 @@ release.
 
 Prism reads the console in raw mode: `term_enter_raw` clears `TTY_ICANON`,
 `TTY_ECHO` and above all `TTY_ISIG`, so Ctrl-C arrives as the byte `0x03`
-instead of killing Prism. While a command runs, `pump` writes every byte to
-the pty master. The slave's line discipline has ISIG on (rzsh restores the
-terminal attributes around the command), so the write raises the pair's
-interrupt rather than queuing the byte.
+instead of killing Prism. `pump_shell` writes every byte to the pty master.
+At the prompt the shell's own raw mode has ISIG off, so Ctrl-C is a key for
+its editor; while a command runs the slave's line discipline has ISIG on
+(rzsh restores the terminal attributes around the command), so the write
+raises the pair's interrupt rather than queuing the byte.
 
 A pseudo-terminal's Ctrl-C is not the console's: the process that typed it
 is the terminal's owner, not the foreground job, so it cannot kill itself.
@@ -57,14 +65,13 @@ user, exactly as a driver death does; `proc_mark_exit_as` carries the status.
 
 ## Up and Down at the prompt
 
-Prism's session runs each entered line as `/bin/rzsh -c` on a fresh pty, so
-the interactive line editor at the prompt is Prism's, not rzsh's. The
-session keeps the entered lines (`session/desk.ritz`, bounded at
-`LINE_HISTORY_MAX`) and reads `ESC [ A` / `ESC [ B` in its key-sequence
-buffer: Up recalls the previous line, Down walks forward, and Down past the
-newest is an empty line. Ctrl-C at the prompt abandons the line being typed.
-While a program runs, `pump` forwards the same bytes to the master, so the
-program's own editor sees them.
+Prism's session runs one interactive `/bin/rzsh` on a pty, so the line
+editor at the prompt is rzsh's. Every key, `ESC [ A` / `ESC [ B` included,
+goes to the master and the shell's editor recalls the entered lines. Prism
+reads only the scrollback keys from the same bytes (`session/desk.ritz`):
+`ESC [ 5 ; 2 ~` and Home/End move the emulator's viewport. While a program
+runs, the shell hands it the same terminal, so the program's own editor
+sees the keys.
 
 ## Where this is checked
 
@@ -72,8 +79,9 @@ program's own editor sees them.
   navigation keys and their breaks.
 - `projects/ritz/ritz0/tests/test_harland_pty.py`: a pty's foreground, and
   ISIG turning `0x03` into an interrupt (and echoing `^C`).
-- `projects/prism/test/test_session.ritz`: Up/Down recall and Ctrl-C
-  abandoning a line.
+- `projects/prism/test/test_session.ritz`: the login, and the terminal
+  drawing the shell's stream and reading its scroll keys.
 - `projects/indium/tools/test_prism_boot.sh`: boots the real Prism image
-  and, in `prism_session.py`, runs `sleep 100`, sends Ctrl-C and requires
-  the prompt back, then presses Up and requires the line recalled.
+  and, in `prism_session.py`, types keys and requires them before Enter,
+  runs `clear`, runs `sleep 100` then sends Ctrl-C and requires the prompt
+  back, then presses Up and requires the line recalled.
