@@ -1,0 +1,196 @@
+# lib/admin_serve.ritz - what resolvd does with an admin request
+#
+# resolvd's admin channel hands each message here with the admin bit of the
+# client's grant word.  A client without the right is refused before its
+# message is read.  Rule changes and flushes act on the live resolver and
+# last until the next reload; a reload re-reads /etc/resolve.toml through a
+# ConfigSource and installs it as resolvd's start does: the rules, profiles
+# (with the default profile), knobs and hosts file, keeping the lease's
+# servers when the file defers to DHCP.  A file or hosts file that does not
+# load changes nothing.  Replies are sized to one exchange slot (MAX_ADMIN_MESSAGE).
+
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.admin {
+    AdminError, AdminReply, AdminRequest, CacheDump, ProfileReport, RuleReport,
+    StatusReport,
+}
+import lib.admin_wire {
+    AdminCodecError, MAX_ADMIN_MESSAGE, cache_fixed_len, cache_line_wire_len,
+    profile_wire_len, rule_wire_len, status_fixed_len,
+}
+import lib.cache { CacheLine }
+import lib.hosts { Hosts, hosts_new, parse_hosts }
+import lib.name { canonical_name }
+import lib.policy { ClientProfile, Policy, Rule }
+import lib.resolve_toml { ResolveFile, ResolveFileError, load_resolve_file }
+import lib.resolver { Resolver }
+import lib.serve { ensure_default_profile }
+import lib.transport { Clock, DnsTransport, Random }
+
+# Where a reload reads the configuration and the hosts file it names: the
+# files themselves in resolvd (ConfigFile), fixed texts in a test.
+pub trait ConfigSource
+    fn load(self: @&Self) -> Result<ResolveFile, ResolveFileError>
+    # The hosts file at `path`, or why it cannot be used, as one line.
+    fn load_hosts(self: @&Self, path: StrView) -> Result<Hosts, String>
+
+# The configuration file at `path` and the hosts file it names, read from
+# the filesystem at each reload.  A missing configuration file is the DHCP
+# default, as at start.
+pub struct ConfigFile
+    path: StrView           # a literal, or text that outlives the source
+
+impl ConfigSource for ConfigFile
+    fn load(self: @&ConfigFile) -> Result<ResolveFile, ResolveFileError>
+        load_resolve_file(self.path)
+
+    fn load_hosts(self: @&ConfigFile, path: StrView) -> Result<Hosts, String>
+        let text: String = match read_file(path)
+            Ok(t) => t
+            Err(e) =>
+                var why: String = string_new()
+                format_into(@&why, "{path}: {e.message()}")
+                return Err(why)
+        match parse_hosts(text.as_view())
+            Ok(hosts) => Ok(hosts)
+            Err(e) =>
+                var why: String = string_new()
+                let detail: String = e.describe()
+                format_into(@&why, "{path}: {detail.as_view()}")
+                Err(why)
+
+# The encoded reply to the encoded `message`.  `admin` is the admin bit of
+# the client's grant word; without it the message is not read.  A message
+# that does not decode is answered BadRequest.
+pub fn serve_admin_message<T: DnsTransport, S: DnsTransport, C: Clock, R: Random, G: ConfigSource>(
+    resolver: @&Resolver<T, S, C, R>, source: @&G, admin: bool, message: [u8]
+) -> Result<Vec<u8>, AdminCodecError>
+    if not admin
+        let refused: AdminReply = AdminReply.Refused(AdminError.NotAdmin)
+        return refused.encode()
+    let reply: AdminReply = match AdminRequest.decode(message)
+        Ok(request) => serve_admin(resolver, source, @request)
+        Err(_) => AdminReply.Refused(AdminError.BadRequest)
+    reply.encode()
+
+# Carry out `request` on `resolver` and say how it went.
+pub fn serve_admin<T: DnsTransport, S: DnsTransport, C: Clock, R: Random, G: ConfigSource>(
+    resolver: @&Resolver<T, S, C, R>, source: @&G, request: @AdminRequest
+) -> AdminReply
+    match *request
+        Status =>
+            AdminReply.Status(status_of(resolver))
+        RuleAdd(suffix, servers) =>
+            resolver.add_rule(suffix, servers.clone())
+            AdminReply.Done
+        RuleDel(suffix) =>
+            if resolver.remove_rule(suffix)
+                AdminReply.Done
+            else
+                AdminReply.Refused(AdminError.NoSuchRule(canonical_name(suffix)))
+        Flush(name) =>
+            AdminReply.Flushed(resolver.flush_cache(name))
+        Cache(start) =>
+            AdminReply.Cache(cache_page(resolver, start))
+        Reload =>
+            reload(resolver, source)
+
+# Re-read the configuration and install it, or refuse with its error.
+fn reload<T: DnsTransport, S: DnsTransport, C: Clock, R: Random, G: ConfigSource>(
+    resolver: @&Resolver<T, S, C, R>, source: @&G
+) -> AdminReply
+    let file: ResolveFile = match source.load()
+        Ok(f) => f
+        Err(e) => return AdminReply.Refused(AdminError.BadConfig(e.describe()))
+    let hosts: Hosts = match file.hosts_path()
+        Some(path) =>
+            match source.load_hosts(path)
+                Ok(h) => h
+                Err(why) => return AdminReply.Refused(AdminError.BadConfig(why))
+        None => hosts_new()
+    let dhcp: bool = file.uses_dhcp()
+    resolver.set_config(file.config())
+    var policy: Policy = file.into_policy()
+    ensure_default_profile(@&policy)
+    if dhcp
+        policy.adopt_lease(resolver.policy())
+    resolver.set_policy(policy)
+    resolver.set_hosts(hosts)
+    AdminReply.Done
+
+# The live state, listing the rules and then the profiles that fit one slot.
+fn status_of<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
+    resolver: @Resolver<T, S, C, R>
+) -> StatusReport
+    let policy: @Policy = resolver.policy()
+    let lease: Vec<SocketAddr> = policy.default_servers()
+    let rules: Span<Rule> = policy.rules()
+    let profiles: Span<ClientProfile> = policy.profiles()
+    var room: i64 = MAX_ADMIN_MESSAGE - status_fixed_len(span_from_vec<SocketAddr>(@lease))
+    var report: StatusReport = StatusReport {
+        default_servers: lease,
+        lease_generation: policy.lease_generation(),
+        rules: vec_new<RuleReport>(),
+        rules_total: rules.len,
+        profiles: vec_new<ProfileReport>(),
+        profiles_total: profiles.len,
+        cache_entries: resolver.cache().len(),
+        cache_capacity: resolver.cache().capacity(),
+        hits: resolver.cache().hits(),
+        misses: resolver.cache().misses(),
+    }
+    for i in 0..rules.len
+        let cost: i64 = rule_wire_len(rules[i].suffix(), rules[i].servers())
+        if cost > room
+            break
+        room -= cost
+        report.rules.push(rule_report(@rules[i]))
+    if report.rules.len < rules.len
+        return report
+    for i in 0..profiles.len
+        let cost: i64 = profile_wire_len(profiles[i].name(), profiles[i].suffixes())
+        if cost > room
+            break
+        room -= cost
+        report.profiles.push(profile_report(@profiles[i]))
+    report
+
+fn rule_report(rule: @Rule) -> RuleReport
+    var servers: Vec<SocketAddr> = vec_new<SocketAddr>()
+    servers.push_span(rule.servers())
+    RuleReport { suffix: String.from(rule.suffix()), servers: servers }
+
+fn profile_report(profile: @ClientProfile) -> ProfileReport
+    var suffixes: Vec<String> = vec_new<String>()
+    let own: Span<String> = profile.suffixes()
+    for i in 0..own.len
+        suffixes.push(String.from(own[i].as_view()))
+    ProfileReport {
+        name: String.from(profile.name()),
+        number: profile.number(),
+        suffixes: suffixes,
+    }
+
+# The fresh cache entries from index `start`, as many as fit one slot.  The
+# snapshot is bounded by the cache's capacity.
+fn cache_page<T: DnsTransport, S: DnsTransport, C: Clock, R: Random>(
+    resolver: @&Resolver<T, S, C, R>, start: i64
+) -> CacheDump
+    var fresh: Vec<CacheLine> = resolver.cache_snapshot()
+    var page: CacheDump = CacheDump { total: fresh.len, start: start, lines: vec_new<CacheLine>() }
+    var room: i64 = MAX_ADMIN_MESSAGE - cache_fixed_len()
+    while start < fresh.len
+        let cost: i64 = cache_line_wire_len(@fresh[start])
+        if cost > room
+            break
+        room -= cost
+        page.lines.push(fresh.remove(start))
+    page

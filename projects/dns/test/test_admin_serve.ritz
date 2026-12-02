@@ -1,0 +1,345 @@
+# test/test_admin_serve.ritz - what resolvd does with each admin request
+#
+# Each request runs against a real Resolver over the scripted transport, so a
+# rule change is checked by where the next query goes, a flush by whether the
+# next lookup reaches the network, and a reload by the policy it leaves.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { SocketAddr }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.admin { AdminError, AdminReply, AdminRequest }
+import lib.admin_wire { MAX_ADMIN_MESSAGE }
+import lib.admin_serve { ConfigFile, serve_admin, serve_admin_message }
+import lib.resolver { Resolver }
+import lib.types { RecordType }
+
+import test.support.fake_dns {
+    FakeClock, FakeRandom, FakeTransport, Step, addr, fake_transport, ip4,
+}
+import test.support.fake_config { FakeConfig, config_of, config_with_hosts }
+import test.support.resolver_fixtures { make_resolver, one_server, unrestricted_over }
+
+# A resolver on lease server 10.0.0.53 whose transport answers `answers`
+# A queries in turn.
+fn resolver_answering(answers: i64) -> Resolver<FakeTransport, FakeTransport, FakeClock, FakeRandom>
+    var transport = fake_transport()
+    for i in 0..answers
+        transport.push_step(Step.A(ip4(192, 0, 2, 1), 300))
+    var resolver = make_resolver(transport)
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    resolver
+
+# Resolve `name` and fail the calling test when it has no answer.
+[[test_helper]]
+fn resolve_ok(resolver: @&Resolver<FakeTransport, FakeTransport, FakeClock, FakeRandom>,
+              name: StrView)
+    match resolver.resolve(name, RecordType.A, "unrestricted")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the lookup is answered"
+
+fn servers_of(text: StrView) -> Vec<SocketAddr>
+    var out: Vec<SocketAddr> = vec_new<SocketAddr>()
+    out.push(addr(text))
+    out
+
+[[test]]
+fn test_rule_add_sends_the_suffix_to_its_server_and_rule_del_restores_the_default() -> i32
+    var resolver = resolver_answering(2)
+    var config = config_of("")
+    let add = AdminRequest.RuleAdd("corp.example.com", servers_of("10.0.0.99:53"))
+    match serve_admin(@&resolver, @&config, @add)
+        Done => pass
+        _ =>
+            assert false, "rule add is done"
+    resolve_ok(@&resolver, "host.corp.example.com")
+    let split: SocketAddr = addr("10.0.0.99:53")
+    assert resolver.transport().server_at(0).equals(@split), "the split server answers"
+    let del = AdminRequest.RuleDel("corp.example.com")
+    match serve_admin(@&resolver, @&config, @del)
+        Done => pass
+        _ =>
+            assert false, "rule del is done"
+    let request_1 = AdminRequest.Flush(None)
+    match serve_admin(@&resolver, @&config, @request_1)
+        Flushed(n) =>
+            assert n == 1, "the split answer was cached"
+        _ =>
+            assert false, "flushed"
+    resolve_ok(@&resolver, "host.corp.example.com")
+    let lease: SocketAddr = addr("10.0.0.53:53")
+    assert resolver.transport().server_at(1).equals(@lease), "the default answers again"
+    0
+
+[[test]]
+fn test_rule_del_of_a_missing_suffix_is_refused() -> i32
+    var resolver = resolver_answering(0)
+    var config = config_of("")
+    let del = AdminRequest.RuleDel("Nowhere.Example.")
+    match serve_admin(@&resolver, @&config, @del)
+        Refused(e) =>
+            match e
+                NoSuchRule(suffix) =>
+                    assert suffix.eq("nowhere.example"), "the canonical suffix"
+                _ =>
+                    assert false, "NoSuchRule"
+        _ =>
+            assert false, "refused"
+    0
+
+[[test]]
+fn test_flush_of_one_name_sends_its_next_lookup_upstream() -> i32
+    var resolver = resolver_answering(3)
+    var config = config_of("")
+    resolve_ok(@&resolver, "a.example")
+    resolve_ok(@&resolver, "b.example")
+    let flush = AdminRequest.Flush(Some("a.example"))
+    match serve_admin(@&resolver, @&config, @flush)
+        Flushed(n) =>
+            assert n == 1, "one entry"
+        _ =>
+            assert false, "flushed"
+    resolve_ok(@&resolver, "b.example")
+    assert resolver.transport().contact_count() == 2, "b is still cached"
+    resolve_ok(@&resolver, "a.example")
+    assert resolver.transport().contact_count() == 3, "a goes upstream again"
+    0
+
+[[test]]
+fn test_status_reports_servers_rules_profiles_and_the_cache() -> i32
+    var resolver = resolver_answering(1)
+    var config = config_of("")
+    resolver.add_rule("corp.example.com", servers_of("10.0.0.99:53"))
+    resolve_ok(@&resolver, "a.example")
+    resolve_ok(@&resolver, "a.example")
+    let request_2 = AdminRequest.Status
+    match serve_admin(@&resolver, @&config, @request_2)
+        Status(report) =>
+            let lease: SocketAddr = addr("10.0.0.53:53")
+            assert report.default_servers.len == 1, "one lease server"
+            assert report.default_servers[0].equals(@lease), "the lease server"
+            assert report.lease_generation == 1, "one lease so far"
+            assert report.rules.len == 1 and report.rules_total == 1, "the rule"
+            assert report.rules[0].suffix.eq("corp.example.com"), "its suffix"
+            assert report.profiles.len == 1 and report.profiles_total == 1, "the profile"
+            assert report.profiles[0].name.eq("unrestricted"), "its name"
+            assert report.profiles[0].number == 1, "its id"
+            assert report.cache_entries == 1, "one cached answer"
+            assert report.cache_capacity == 256, "the default capacity"
+            assert report.hits == 1 and report.misses == 1, "one miss, then one hit"
+        _ =>
+            assert false, "a status"
+    0
+
+[[test]]
+fn test_status_lists_what_fits_and_counts_the_rest() -> i32
+    var resolver = resolver_answering(0)
+    var config = config_of("")
+    for i in 0..400
+        var suffix: String = string_from("")
+        format_into(@&suffix, "zone-{i}.example.com")
+        resolver.add_rule(suffix.as_view(), servers_of("[fd00::53]:53"))
+    let status = AdminRequest.Status
+    var request: Vec<u8> = match status.encode()
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "status encodes"
+            vec_new<u8>()
+    match serve_admin_message(@&resolver, @&config, true, span_from_vec<u8>(@request))
+        Ok(bytes) =>
+            assert bytes.len <= MAX_ADMIN_MESSAGE, "the reply fits one slot"
+            match AdminReply.decode(span_from_vec<u8>(@bytes))
+                Ok(reply) =>
+                    match reply
+                        Status(report) =>
+                            assert report.rules_total == 400, "every rule is counted"
+                            let listed: i64 = report.rules.len
+                            assert listed > 0 and listed < 400, "the first rules are listed"
+                        _ =>
+                            assert false, "a status"
+                Err(_) =>
+                    assert false, "the reply decodes"
+        Err(_) =>
+            assert false, "the reply encodes"
+    0
+
+[[test]]
+fn test_cache_pages_through_the_fresh_entries() -> i32
+    var resolver = resolver_answering(2)
+    var config = config_of("")
+    resolve_ok(@&resolver, "a.example")
+    resolve_ok(@&resolver, "b.example")
+    let request_3 = AdminRequest.Cache(0)
+    match serve_admin(@&resolver, @&config, @request_3)
+        Cache(dump) =>
+            assert dump.total == 2 and dump.start == 0, "the page's place"
+            assert dump.lines.len == 2, "both entries"
+            assert dump.lines[0].name.eq("a.example"), "in storage order"
+            assert dump.lines[0].ttl_left_ms == 300_000, "the TTL, nothing elapsed"
+        _ =>
+            assert false, "a cache page"
+    let request_4 = AdminRequest.Cache(1)
+    match serve_admin(@&resolver, @&config, @request_4)
+        Cache(dump) =>
+            assert dump.start == 1 and dump.lines.len == 1, "from the second"
+            assert dump.lines[0].name.eq("b.example"), "the second entry"
+        _ =>
+            assert false, "a cache page"
+    let request_5 = AdminRequest.Cache(5)
+    match serve_admin(@&resolver, @&config, @request_5)
+        Cache(dump) =>
+            assert dump.total == 2 and dump.lines.len == 0, "past the end is empty"
+        _ =>
+            assert false, "a cache page"
+    0
+
+[[test]]
+fn test_reload_installs_the_file_and_keeps_the_lease() -> i32
+    var resolver = resolver_answering(1)
+    resolver.add_rule("runtime.example", servers_of("10.0.0.77:53"))
+    var text: String = string_from("[default]\nservers = \"dhcp\"\ntimeout = 1500\ntries = 2\n")
+    text.push_str("\n[[rule]]\nsuffix = \"corp.example.com\"\nservers = [\"10.0.0.54\"]\n")
+    text.push_str("\n[[profile]]\nname = \"unrestricted\"\nid = 1\nrules = [\".\"]\n")
+    var config = config_of(text.as_view())
+    let request_6 = AdminRequest.Reload
+    match serve_admin(@&resolver, @&config, @request_6)
+        Done => pass
+        _ =>
+            assert false, "reload is done"
+    let rules = resolver.policy().rules()
+    assert rules.len == 1, "the runtime rule is gone"
+    assert rules[0].suffix().eq("corp.example.com"), "the file's rule"
+    assert resolver.config().timeout_ms == 1500 and resolver.config().tries == 2, "the file's knobs"
+    assert resolver.policy().lease_generation() == 1, "the lease is not counted again"
+    resolve_ok(@&resolver, "host.example.net")
+    let lease: SocketAddr = addr("10.0.0.53:53")
+    assert resolver.transport().server_at(0).equals(@lease), "the lease still answers"
+    0
+
+[[test]]
+fn test_reload_of_a_bad_file_is_refused_and_changes_nothing() -> i32
+    var resolver = resolver_answering(0)
+    resolver.add_rule("runtime.example", servers_of("10.0.0.77:53"))
+    var config = config_of("[default]\nservers = [\"not-an-address\"]\n")
+    let request_7 = AdminRequest.Reload
+    match serve_admin(@&resolver, @&config, @request_7)
+        Refused(e) =>
+            match e
+                BadConfig(why) =>
+                    let want: StrView = "config line 2: 'not-an-address' is not an IP address"
+                    assert why.eq(want), "the reason, with its line"
+                _ =>
+                    assert false, "BadConfig"
+        _ =>
+            assert false, "refused"
+    let rules = resolver.policy().rules()
+    assert rules.len == 1 and rules[0].suffix().eq("runtime.example"), "the live rules stand"
+    0
+
+[[test]]
+fn test_a_client_without_the_admin_right_is_refused_before_decoding() -> i32
+    var resolver = resolver_answering(0)
+    var config = config_of("")
+    let add = AdminRequest.RuleAdd("corp.example.com", servers_of("10.0.0.99:53"))
+    var request: Vec<u8> = match add.encode()
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "rule add encodes"
+            vec_new<u8>()
+    match serve_admin_message(@&resolver, @&config, false, span_from_vec<u8>(@request))
+        Ok(bytes) =>
+            match AdminReply.decode(span_from_vec<u8>(@bytes))
+                Ok(reply) =>
+                    match reply
+                        Refused(e) =>
+                            match e
+                                NotAdmin => pass
+                                _ =>
+                                    assert false, "NotAdmin"
+                        _ =>
+                            assert false, "refused"
+                Err(_) =>
+                    assert false, "the reply decodes"
+        Err(_) =>
+            assert false, "the reply encodes"
+    assert resolver.policy().rules().len == 0, "no rule was added"
+    0
+
+[[test]]
+fn test_a_message_that_does_not_decode_is_a_bad_request() -> i32
+    var resolver = resolver_answering(0)
+    var config = config_of("")
+    match serve_admin_message(@&resolver, @&config, true, "\x01\x63")
+        Ok(bytes) =>
+            match AdminReply.decode(span_from_vec<u8>(@bytes))
+                Ok(reply) =>
+                    match reply
+                        Refused(e) =>
+                            match e
+                                BadRequest => pass
+                                _ =>
+                                    assert false, "BadRequest"
+                        _ =>
+                            assert false, "refused"
+                Err(_) =>
+                    assert false, "the reply decodes"
+        Err(_) =>
+            assert false, "the reply encodes"
+    0
+
+[[test]]
+fn test_reload_installs_the_hosts_file_and_the_default_profile() -> i32
+    var resolver = resolver_answering(0)
+    var config = config_with_hosts("[hosts]\npath = \"/etc/hosts\"\n", "192.0.2.7 printer.lan\n")
+    let reload = AdminRequest.Reload
+    match serve_admin(@&resolver, @&config, @reload)
+        Done => pass
+        _ =>
+            assert false, "reload is done"
+    match resolver.resolve("printer.lan", RecordType.A, "default")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the hosts file answers for the default profile"
+    assert resolver.transport().contact_count() == 0, "no query left the machine"
+    0
+
+[[test]]
+fn test_reload_with_a_bad_hosts_file_is_refused_and_changes_nothing() -> i32
+    var resolver = resolver_answering(0)
+    resolver.add_rule("runtime.example", servers_of("10.0.0.77:53"))
+    var config = config_with_hosts("[hosts]\npath = \"/etc/hosts\"\n", "192.0.2.7\n")
+    let reload = AdminRequest.Reload
+    match serve_admin(@&resolver, @&config, @reload)
+        Refused(e) =>
+            match e
+                BadConfig(why) =>
+                    assert why.eq("hosts line 1 has no address or name"), "the hosts error"
+                _ =>
+                    assert false, "BadConfig"
+        _ =>
+            assert false, "refused"
+    assert resolver.policy().rules().len == 1, "the live rules stand"
+    0
+
+[[test]]
+fn test_config_file_reload_of_a_missing_file_is_the_dhcp_default() -> i32
+    var resolver = resolver_answering(1)
+    resolver.add_rule("runtime.example", servers_of("10.0.0.77:53"))
+    var source = ConfigFile { path: "test/fixtures/no-such-resolve.toml" }
+    let reload = AdminRequest.Reload
+    match serve_admin(@&resolver, @&source, @reload)
+        Done => pass
+        _ =>
+            assert false, "a missing file is the DHCP default"
+    assert resolver.policy().rules().len == 0, "no rules"
+    match resolver.resolve("host.example.net", RecordType.A, "default")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the default profile resolves"
+    let lease: SocketAddr = addr("10.0.0.53:53")
+    assert resolver.transport().server_at(0).equals(@lease), "the lease still answers"
+    0

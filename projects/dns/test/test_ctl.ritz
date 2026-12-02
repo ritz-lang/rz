@@ -1,0 +1,505 @@
+# test/test_ctl.ritz - resolvctl's command line, output and exit statuses
+#
+# The end-to-end tests run resolvctl's execute over a channel that hands each
+# message to serve_admin_message on a real Resolver, so a command is checked
+# by what it does to the next lookup: the host form of the Harland boot test.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.admin {
+    AdminCallError, AdminChannel, AdminError, AdminRequest, CacheDump,
+    ProfileReport, RuleReport, StatusReport, admin_call,
+}
+import lib.admin_serve { serve_admin_message }
+import lib.cache { CacheLine, CachedKind }
+import lib.ctl {
+    CtlError, CtlFailure, EXIT_OK, EXIT_REFUSED, EXIT_UNAVAILABLE, EXIT_USAGE,
+    execute, parse_command, render_cache, render_status, usage,
+}
+import lib.resolver { Resolver }
+import lib.types { RecordType }
+
+import test.support.fake_config { FakeConfig, config_of }
+import test.support.fake_dns {
+    FakeClock, FakeRandom, FakeTransport, Step, addr, fake_transport, ip4,
+}
+import test.support.resolver_fixtures { make_resolver, one_server, unrestricted_over }
+
+# =============================================================================
+# The command line
+# =============================================================================
+
+# `words` as an argv without the program name.
+fn argv(words: [StrView]) -> Span<StrView>
+    words
+
+# The request `words` parse to. Fails the calling test when they do not.
+[[test_helper]]
+fn parsed(words: [StrView]) -> AdminRequest
+    match parse_command(words)
+        Ok(request) => request
+        Err(_) =>
+            assert false, "the command line parses"
+            AdminRequest.Status
+
+# The usage error `words` give, or None when they parse.
+fn usage_error(words: [StrView]) -> Option<CtlError>
+    match parse_command(words)
+        Ok(_) => None
+        Err(e) => Some(e)
+
+[[test]]
+fn test_parse_reads_each_command() -> i32
+    var status: [1]StrView = ["status"]
+    match parsed(@status)
+        Status => pass
+        _ =>
+            assert false, "status"
+    var cache: [1]StrView = ["cache"]
+    match parsed(@cache)
+        Cache(start) =>
+            assert start == 0, "the first page"
+        _ =>
+            assert false, "cache"
+    var reload: [1]StrView = ["reload"]
+    match parsed(@reload)
+        Reload => pass
+        _ =>
+            assert false, "reload"
+    var flush_all: [1]StrView = ["flush"]
+    match parsed(@flush_all)
+        Flush(name) =>
+            assert name.is_none(), "every entry"
+        _ =>
+            assert false, "flush"
+    var flush_one: [2]StrView = ["flush", "www.example.com"]
+    match parsed(@flush_one)
+        Flush(name) =>
+            match name
+                Some(text) =>
+                    assert text.eq("www.example.com"), "the name"
+                None =>
+                    assert false, "one name"
+        _ =>
+            assert false, "flush"
+    var del: [3]StrView = ["rule", "del", "corp.example.com"]
+    match parsed(@del)
+        RuleDel(suffix) =>
+            assert suffix.eq("corp.example.com"), "the suffix"
+        _ =>
+            assert false, "rule del"
+    0
+
+[[test]]
+fn test_parse_reads_rule_add_servers_with_and_without_a_port() -> i32
+    var words: [5]StrView = ["rule", "add", "corp.example.com", "10.0.0.53", "[fd00::35]:5353"]
+    match parsed(@words)
+        RuleAdd(suffix, servers) =>
+            assert suffix.eq("corp.example.com"), "the suffix"
+            assert servers.len == 2, "two servers"
+            let first: SocketAddr = addr("10.0.0.53:53")
+            let second: SocketAddr = addr("[fd00::35]:5353")
+            assert servers[0].equals(@first), "a bare address is port 53"
+            assert servers[1].equals(@second), "an explicit port"
+        _ =>
+            assert false, "rule add"
+    0
+
+[[test]]
+fn test_parse_refuses_a_missing_or_unknown_command() -> i32
+    var none: [0]StrView = []
+    match usage_error(@none)
+        Some(e) =>
+            match e
+                MissingCommand => pass
+                _ =>
+                    assert false, "MissingCommand"
+        None =>
+            assert false, "no command is refused"
+    var unknown: [1]StrView = ["frobnicate"]
+    match usage_error(@unknown)
+        Some(e) =>
+            match e
+                UnknownCommand(word) =>
+                    assert word.eq("frobnicate"), "the word"
+                _ =>
+                    assert false, "UnknownCommand"
+        None =>
+            assert false, "an unknown command is refused"
+    var verb: [2]StrView = ["rule", "show"]
+    match usage_error(@verb)
+        Some(e) =>
+            match e
+                UnknownCommand(word) =>
+                    assert word.eq("show"), "the rule verb"
+                _ =>
+                    assert false, "UnknownCommand"
+        None =>
+            assert false, "an unknown rule verb is refused"
+    0
+
+[[test]]
+fn test_parse_refuses_missing_and_extra_arguments() -> i32
+    var no_suffix: [2]StrView = ["rule", "add"]
+    match usage_error(@no_suffix)
+        Some(e) =>
+            match e
+                MissingArgument(what) =>
+                    assert what.eq("SUFFIX"), "the suffix is missing"
+                _ =>
+                    assert false, "MissingArgument"
+        None =>
+            assert false, "rule add needs a suffix"
+    var no_server: [3]StrView = ["rule", "add", "corp.example.com"]
+    match usage_error(@no_server)
+        Some(e) =>
+            match e
+                MissingArgument(what) =>
+                    assert what.eq("SERVER"), "a server is missing"
+                _ =>
+                    assert false, "MissingArgument"
+        None =>
+            assert false, "rule add needs a server"
+    var extra: [2]StrView = ["status", "now"]
+    match usage_error(@extra)
+        Some(e) =>
+            match e
+                Unexpected(word) =>
+                    assert word.eq("now"), "the extra word"
+                _ =>
+                    assert false, "Unexpected"
+        None =>
+            assert false, "status takes no argument"
+    var two_names: [3]StrView = ["flush", "a.example", "b.example"]
+    match usage_error(@two_names)
+        Some(e) =>
+            match e
+                Unexpected(word) =>
+                    assert word.eq("b.example"), "the second name"
+                _ =>
+                    assert false, "Unexpected"
+        None =>
+            assert false, "flush takes one name"
+    0
+
+[[test]]
+fn test_parse_refuses_a_bad_server_name_or_server_count() -> i32
+    var server: [4]StrView = ["rule", "add", "corp.example.com", "ten.zero.zero.one"]
+    match usage_error(@server)
+        Some(e) =>
+            match e
+                BadServer(text) =>
+                    assert text.eq("ten.zero.zero.one"), "the text"
+                _ =>
+                    assert false, "BadServer"
+        None =>
+            assert false, "a name is not a server"
+    var name: [3]StrView = ["rule", "del", "a..b"]
+    match usage_error(@name)
+        Some(e) =>
+            match e
+                BadName(text) =>
+                    assert text.eq("a..b"), "the text"
+                _ =>
+                    assert false, "BadName"
+        None =>
+            assert false, "an empty label is refused"
+    var many: [12]StrView = [
+        "rule", "add", "x.example", "10.0.0.1", "10.0.0.2", "10.0.0.3",
+        "10.0.0.4", "10.0.0.5", "10.0.0.6", "10.0.0.7", "10.0.0.8", "10.0.0.9",
+    ]
+    match usage_error(@many)
+        Some(e) =>
+            match e
+                TooManyServers(n) =>
+                    assert n == 9, "the count"
+                _ =>
+                    assert false, "TooManyServers"
+        None =>
+            assert false, "nine servers are too many"
+    0
+
+[[test]]
+fn test_usage_errors_describe_themselves() -> i32
+    let missing = CtlError.MissingArgument("SUFFIX").describe()
+    assert missing.eq("missing SUFFIX"), "missing"
+    let server = CtlError.BadServer("x").describe()
+    assert server.eq("'x' is not an IP address or address:port"), "bad server"
+    0
+
+# =============================================================================
+# Output
+# =============================================================================
+
+fn report_with(rules_total: i64) -> StatusReport
+    var servers: Vec<SocketAddr> = vec_new<SocketAddr>()
+    servers.push(addr("10.0.0.53:53"))
+    servers.push(addr("10.0.0.54:53"))
+    var rules: Vec<RuleReport> = vec_new<RuleReport>()
+    rules.push(RuleReport { suffix: string_from("corp.example.com"), servers: servers })
+    var suffixes: Vec<String> = vec_new<String>()
+    suffixes.push(string_from("corp.example.com"))
+    suffixes.push(string_from("example.net"))
+    var profiles: Vec<ProfileReport> = vec_new<ProfileReport>()
+    profiles.push(ProfileReport { name: string_from("corp"), number: 2, suffixes: suffixes })
+    var lease: Vec<SocketAddr> = vec_new<SocketAddr>()
+    lease.push(addr("10.0.2.3:53"))
+    StatusReport {
+        default_servers: lease,
+        lease_generation: 3,
+        rules: rules,
+        rules_total: rules_total,
+        profiles: profiles,
+        profiles_total: 1,
+        cache_entries: 2,
+        cache_capacity: 256,
+        hits: 1,
+        misses: 3,
+    }
+
+[[test]]
+fn test_render_status_shows_every_section() -> i32
+    var out: String = string_new()
+    let report = report_with(1)
+    render_status(@report, @&out)
+    var want: String = string_from("default servers: 10.0.2.3:53\n")
+    want.push_str("lease generation: 3\n")
+    want.push_str("rules:\n")
+    want.push_str("  corp.example.com  10.0.0.53:53 10.0.0.54:53\n")
+    want.push_str("profiles:\n")
+    want.push_str("  corp (id 2)  corp.example.com example.net\n")
+    want.push_str("cache: 2 of 256 entries, 1 hits, 3 misses, 25% hit rate\n")
+    assert out.eq(want.as_view()), "the status text"
+    0
+
+[[test]]
+fn test_render_status_counts_rules_it_could_not_list() -> i32
+    var out: String = string_new()
+    let report = report_with(4)
+    render_status(@report, @&out)
+    assert out.as_view().contains("  (3 more not listed)\n"), "the rules left out"
+    0
+
+[[test]]
+fn test_render_status_says_none_and_has_no_rate_without_lookups() -> i32
+    var out: String = string_new()
+    let report = StatusReport {
+        default_servers: vec_new<SocketAddr>(),
+        lease_generation: 0,
+        rules: vec_new<RuleReport>(),
+        rules_total: 0,
+        profiles: vec_new<ProfileReport>(),
+        profiles_total: 0,
+        cache_entries: 0,
+        cache_capacity: 256,
+        hits: 0,
+        misses: 0,
+    }
+    render_status(@report, @&out)
+    var want: String = string_from("default servers: none\n")
+    want.push_str("lease generation: 0\n")
+    want.push_str("rules: none\n")
+    want.push_str("profiles: none\n")
+    want.push_str("cache: 0 of 256 entries, 0 hits, 0 misses\n")
+    assert out.eq(want.as_view()), "the empty status text"
+    0
+
+[[test]]
+fn test_render_cache_lists_each_entry_and_escapes_control_bytes() -> i32
+    var lines: Vec<CacheLine> = vec_new<CacheLine>()
+    lines.push(CacheLine {
+        name: string_from("www.example.com"),
+        qtype: 28,
+        qclass: 1,
+        kind: CachedKind.Answer,
+        ttl_left_ms: 299_500,
+    })
+    lines.push(CacheLine {
+        name: string_from("evil\x1b[2J.example"),
+        qtype: 1,
+        qclass: 1,
+        kind: CachedKind.NxDomain,
+        ttl_left_ms: 60_000,
+    })
+    let dump = CacheDump { total: 2, start: 0, lines: lines }
+    var out: String = string_new()
+    render_cache(@dump, @&out)
+    var want: String = string_from("www.example.com AAAA IN answer 299s\n")
+    want.push_str("evil\\027[2J.example A IN nxdomain 60s\n")
+    assert out.eq(want.as_view()), "one line per entry, ESC escaped"
+    0
+
+# =============================================================================
+# End to end over serve_admin_message
+# =============================================================================
+
+# A channel straight into a resolver: what resolvd does with each message,
+# with the admin bit the test chose.
+struct LoopChannel
+    resolver: Resolver<FakeTransport, FakeTransport, FakeClock, FakeRandom>
+    config: FakeConfig
+    admin: bool
+    calls: i64
+
+impl AdminChannel for LoopChannel
+    fn call(self: @&LoopChannel, request: [u8]) -> Result<Vec<u8>, AdminCallError>
+        self.calls += 1
+        match serve_admin_message(@&self.resolver, @&self.config, self.admin, request)
+            Ok(bytes) => Ok(bytes)
+            Err(e) => Err(AdminCallError.Codec(e))
+
+# A channel with the admin bit `admin` into a resolver on lease server
+# 10.0.0.53 whose transport answers `answers` A queries.
+fn loop_channel(admin: bool, answers: i64) -> LoopChannel
+    var transport = fake_transport()
+    for i in 0..answers
+        transport.push_step(Step.A(ip4(192, 0, 2, 1), 300))
+    var resolver = make_resolver(transport)
+    resolver.set_policy(unrestricted_over(one_server("10.0.0.53:53")))
+    LoopChannel { resolver: resolver, config: config_of(""), admin: admin, calls: 0 }
+
+# Run `words` as resolvctl would; its output, failing the calling test on an
+# error.
+[[test_helper]]
+fn run_ok(channel: @&LoopChannel, words: [StrView]) -> String
+    var out: String = string_new()
+    match parse_command(words)
+        Ok(request) =>
+            match execute(channel, @request, @&out)
+                Ok(_) => pass
+                Err(_) =>
+                    assert false, "the command succeeds"
+        Err(_) =>
+            assert false, "the command line parses"
+    out
+
+[[test_helper]]
+fn resolve_ok(channel: @&LoopChannel, name: StrView)
+    match channel.resolver.resolve(name, RecordType.A, "unrestricted")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the lookup is answered"
+
+[[test]]
+fn test_split_rule_add_resolve_delete_flush_round_trip() -> i32
+    var channel = loop_channel(true, 2)
+    var add: [4]StrView = ["rule", "add", "corp.example.com", "10.0.0.99"]
+    let added = run_ok(@&channel, @add)
+    assert added.len() == 0, "rule add prints nothing"
+    resolve_ok(@&channel, "host.corp.example.com")
+    let split: SocketAddr = addr("10.0.0.99:53")
+    assert channel.resolver.transport().server_at(0).equals(@split), "the second server answers"
+    var del: [3]StrView = ["rule", "del", "corp.example.com"]
+    let deleted = run_ok(@&channel, @del)
+    var flush: [1]StrView = ["flush"]
+    let flushed = run_ok(@&channel, @flush)
+    assert flushed.eq("flushed 1 entries\n"), "the split answer is dropped"
+    resolve_ok(@&channel, "host.corp.example.com")
+    let lease: SocketAddr = addr("10.0.0.53:53")
+    assert channel.resolver.transport().server_at(1).equals(@lease), "the default answers again"
+    0
+
+[[test]]
+fn test_a_client_without_the_admin_right_gets_a_permission_error_and_exit_1() -> i32
+    var channel = loop_channel(false, 0)
+    var words: [4]StrView = ["rule", "add", "corp.example.com", "10.0.0.99"]
+    var out: String = string_new()
+    match parse_command(@words)
+        Ok(request) =>
+            match execute(@&channel, @request, @&out)
+                Ok(_) =>
+                    assert false, "refused"
+                Err(failure) =>
+                    assert failure.exit_code() == EXIT_REFUSED, "exit 1"
+                    let why = failure.describe()
+                    let want: StrView = "permission denied: this process holds no resolver admin right"
+                    assert why.eq(want), "the reason"
+        Err(_) =>
+            assert false, "the command line parses"
+    assert channel.resolver.policy().rules().len == 0, "nothing changed"
+    0
+
+[[test]]
+fn test_cache_fetches_every_page() -> i32
+    var channel = loop_channel(true, 120)
+    for i in 0..120
+        var name: String = string_new()
+        format_into(@&name, "host-{i}.a-zone-with-a-longish-name.example")
+        resolve_ok(@&channel, name.as_view())
+    var words: [1]StrView = ["cache"]
+    let out = run_ok(@&channel, @words)
+    var count: i64 = 0
+    for b in out.as_view()
+        if b == '\n'
+            count += 1
+    assert count == 120, "every entry is listed"
+    assert channel.calls > 1, "over more than one page"
+    0
+
+[[test]]
+fn test_failures_map_to_exit_statuses() -> i32
+    let refused = CtlFailure.Refused(AdminError.NoSuchRule(string_from("x")))
+    assert refused.exit_code() == EXIT_REFUSED, "a refusal"
+    let denied = CtlFailure.Call(AdminCallError.NotPermitted)
+    assert denied.exit_code() == EXIT_REFUSED, "no admin right at attach"
+    let gone = CtlFailure.Call(AdminCallError.Unavailable)
+    assert gone.exit_code() == EXIT_UNAVAILABLE, "no resolvd"
+    let late = CtlFailure.Call(AdminCallError.Timeout)
+    assert late.exit_code() == EXIT_UNAVAILABLE, "no answer"
+    assert EXIT_OK == 0 and EXIT_USAGE == 2, "success and usage"
+    0
+
+# A channel that answers every call with `reply`, or fails with `failure`.
+struct CannedChannel
+    reply: Vec<u8>
+    fails: bool
+
+impl AdminChannel for CannedChannel
+    fn call(self: @&CannedChannel, request: [u8]) -> Result<Vec<u8>, AdminCallError>
+        if self.fails
+            return Err(AdminCallError.Timeout)
+        Ok(self.reply.clone())
+
+[[test]]
+fn test_admin_call_reports_a_reply_that_does_not_decode_and_a_failed_channel() -> i32
+    var garbage: Vec<u8> = vec_new<u8>()
+    garbage.push(9)
+    var bad = CannedChannel { reply: garbage, fails: false }
+    let status = AdminRequest.Status
+    match admin_call(@&bad, @status)
+        Ok(_) =>
+            assert false, "version 9 is refused"
+        Err(e) =>
+            match e
+                Codec(_) => pass
+                _ =>
+                    assert false, "a codec error"
+    var down = CannedChannel { reply: vec_new<u8>(), fails: true }
+    match admin_call(@&down, @status)
+        Ok(_) =>
+            assert false, "the channel failed"
+        Err(e) =>
+            match e
+                Timeout => pass
+                _ =>
+                    assert false, "the channel's own error"
+    0
+
+[[test]]
+fn test_usage_names_every_command() -> i32
+    let text = usage()
+    let view = text.as_view()
+    assert view.starts_with("usage: resolvctl COMMAND\n"), "the usage line"
+    assert view.contains("  status                        upstreams"), "status, in its column"
+    assert view.contains("  rule add SUFFIX SERVER...     send names"), "rule add"
+    assert view.contains("  rule del SUFFIX"), "rule del"
+    assert view.contains("  flush [NAME]"), "flush"
+    assert view.contains("  cache  "), "cache"
+    assert view.contains("  reload  "), "reload"
+    0

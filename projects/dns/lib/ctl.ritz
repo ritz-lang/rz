@@ -1,0 +1,321 @@
+# lib/ctl.ritz - resolvctl: show and change resolvd's live state
+#
+# `resolvctl status | rule add SUFFIX SERVER... | rule del SUFFIX |
+# flush [NAME] | cache | reload`.  The command line becomes one AdminRequest;
+# execute sends it over an AdminChannel and renders the reply.  The binary
+# supplies the channel (Harland's resolver exchange) and prints what this
+# module renders.  Changes are resolvd's in-memory state until the next
+# reload, which re-reads /etc/resolve.toml.
+#
+# Names in the output come from DNS traffic, so any byte outside printable
+# ASCII is written as `\DDD` (RFC 1035 presentation form) rather than sent
+# to the terminal.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.admin {
+    AdminCallError, AdminChannel, AdminError, AdminReply, AdminRequest,
+    CacheDump, StatusReport, admin_call,
+}
+import lib.admin_wire { MAX_SERVERS, is_dns_name }
+import lib.cache { CacheLine, CachedKind }
+import lib.resolve_toml { parse_server }
+import lib.text { push_name_text }
+import lib.types { class_text, record_type_of }
+
+# The command did what it was asked.
+pub const EXIT_OK: i32 = 0
+
+# resolvd refused the request, or this process holds no admin right.
+pub const EXIT_REFUSED: i32 = 1
+
+# The command line did not parse.
+pub const EXIT_USAGE: i32 = 2
+
+# resolvd is not running or did not answer, or the channel failed.
+pub const EXIT_UNAVAILABLE: i32 = 3
+
+const PERCENT: u64 = 100
+const MS_PER_SECOND: u64 = 1000
+
+# One command's line in the usage text.
+struct HelpLine
+    syntax: StrView
+    what: StrView
+
+const COMMANDS: [6]HelpLine = [
+    HelpLine { syntax: "status", what: "upstreams, lease generation, rules, profiles, cache" },
+    HelpLine {
+        syntax: "rule add SUFFIX SERVER...",
+        what: "send names under SUFFIX to these servers",
+    },
+    HelpLine { syntax: "rule del SUFFIX", what: "remove the rule for SUFFIX" },
+    HelpLine { syntax: "flush [NAME]", what: "drop NAME's cached answers, or every one" },
+    HelpLine { syntax: "cache", what: "list the cached answers" },
+    HelpLine { syntax: "reload", what: "re-read /etc/resolve.toml" },
+]
+
+const SYNTAX_COLUMN: i64 = 30
+const USAGE_HEAD: StrView = "usage: resolvctl COMMAND\n\n"
+const USAGE_NOTE: StrView = "Rule changes and flushes last until the next reload."
+const USAGE_SERVER: StrView = "A SERVER is an IP address (port 53) or ADDRESS:PORT, a v6 one bracketed."
+
+# The usage text --help prints.
+pub fn usage() -> String
+    var out: String = String.from(USAGE_HEAD)
+    for line in COMMANDS
+        out.push_str("  ")
+        out.push_str(line.syntax)
+        for pad in line.syntax.len..SYNTAX_COLUMN
+            out.push(' ')
+        format_into(@&out, "{line.what}\n")
+    format_into(@&out, "\n{USAGE_NOTE}\n{USAGE_SERVER}\n")
+    out
+
+# Why the command line did not parse.
+pub enum CtlError
+    MissingCommand
+    UnknownCommand(StrView)     # the word that is not a command
+    MissingArgument(StrView)    # what is missing: SUFFIX or SERVER
+    Unexpected(StrView)         # the first word after a complete command
+    BadServer(StrView)          # the text that is not a server
+    BadName(StrView)            # the text that is not a DNS name
+    TooManyServers(i64)         # how many were given
+
+impl CtlError
+    # The failure as one line, for resolvctl's diagnostic.
+    pub fn describe(self: CtlError) -> String
+        var out: String = string_new()
+        match self
+            MissingCommand => format_into(@&out, "no command")
+            UnknownCommand(word) => format_into(@&out, "unknown command '{word}'")
+            MissingArgument(what) => format_into(@&out, "missing {what}")
+            Unexpected(word) => format_into(@&out, "unexpected '{word}'")
+            BadServer(text) => format_into(@&out, "'{text}' is not an IP address or address:port")
+            BadName(text) => format_into(@&out, "'{text}' is not a DNS name")
+            TooManyServers(n) =>
+                format_into(@&out, "{n} servers; a rule takes at most {MAX_SERVERS}")
+        out
+
+# The request `args` (the command line without the program name) asks for.
+# Its texts view `args`.
+pub fn parse_command(args: Span<StrView>) -> Result<AdminRequest, CtlError>
+    if args.len == 0
+        return Err(CtlError.MissingCommand)
+    let command: StrView = args[0]
+    let rest: Span<StrView> = args.from(1)
+    match command
+        "status" =>
+            no_more(rest, 0)?
+            Ok(AdminRequest.Status)
+        "cache" =>
+            no_more(rest, 0)?
+            Ok(AdminRequest.Cache(0))
+        "reload" =>
+            no_more(rest, 0)?
+            Ok(AdminRequest.Reload)
+        "flush" =>
+            if rest.len == 0
+                return Ok(AdminRequest.Flush(None))
+            no_more(rest, 1)?
+            let name: StrView = dns_name(rest[0])?
+            Ok(AdminRequest.Flush(Some(name)))
+        "rule" =>
+            parse_rule(rest)
+        _ =>
+            Err(CtlError.UnknownCommand(command))
+
+# `rule add SUFFIX SERVER...` or `rule del SUFFIX`, without the `rule`.
+fn parse_rule(args: Span<StrView>) -> Result<AdminRequest, CtlError>
+    if args.len == 0
+        return Err(CtlError.MissingArgument("add or del"))
+    let verb: StrView = args[0]
+    match verb
+        "add" => parse_rule_add(args.from(1))
+        "del" =>
+            let suffix: StrView = suffix_of(args.from(1))?
+            no_more(args.from(2), 0)?
+            Ok(AdminRequest.RuleDel(suffix))
+        _ => Err(CtlError.UnknownCommand(verb))
+
+# The SUFFIX that leads `args`.
+fn suffix_of(args: Span<StrView>) -> Result<StrView, CtlError>
+    if args.len == 0
+        return Err(CtlError.MissingArgument("SUFFIX"))
+    dns_name(args[0])
+
+# `SUFFIX SERVER...` of a `rule add`.
+fn parse_rule_add(args: Span<StrView>) -> Result<AdminRequest, CtlError>
+    let suffix: StrView = suffix_of(args)?
+    let texts: Span<StrView> = args.from(1)
+    if texts.len == 0
+        return Err(CtlError.MissingArgument("SERVER"))
+    if texts.len > MAX_SERVERS
+        return Err(CtlError.TooManyServers(texts.len))
+    var servers: Vec<SocketAddr> = vec_new<SocketAddr>()
+    for i in 0..texts.len
+        match parse_server(texts[i])
+            Some(server) => servers.push(server)
+            None => return Err(CtlError.BadServer(texts[i]))
+    Ok(AdminRequest.RuleAdd(suffix, servers))
+
+# Refuse any word after the first `allowed`.
+fn no_more(args: Span<StrView>, allowed: i64) -> Result<(), CtlError>
+    if args.len > allowed
+        return Err(CtlError.Unexpected(args[allowed]))
+    Ok(())
+
+fn dns_name(text: StrView) -> Result<StrView, CtlError>
+    if not is_dns_name(text)
+        return Err(CtlError.BadName(text))
+    Ok(text)
+
+# Why a command that parsed did not succeed.
+pub enum CtlFailure
+    Refused(AdminError)         # resolvd said no
+    Call(AdminCallError)        # the channel produced no reply
+    WrongReply                  # a reply of another kind than the request's
+
+impl CtlFailure
+    # The failure as one line, for resolvctl's diagnostic.
+    pub fn describe(self: CtlFailure) -> String
+        match self
+            Refused(e) => e.describe()
+            Call(e) => e.describe()
+            WrongReply => String.from("resolvd answered another request")
+
+    # The exit status resolvctl ends with.
+    pub fn exit_code(self: @CtlFailure) -> i32
+        match *self
+            Refused(_) => EXIT_REFUSED
+            Call(e) =>
+                match e
+                    NotPermitted => EXIT_REFUSED
+                    _ => EXIT_UNAVAILABLE
+            WrongReply => EXIT_UNAVAILABLE
+
+# Send `request` over `channel` and append what resolvctl prints to `out`.
+# `cache` fetches every page.
+pub fn execute<C: AdminChannel>(
+    channel: @&C, request: @AdminRequest, out: @&String
+) -> Result<(), CtlFailure>
+    match *request
+        Cache(start) =>
+            fetch_cache(channel, start, out)
+        _ =>
+            let reply: AdminReply = call(channel, request)?
+            match reply
+                Done => Ok(())
+                Flushed(n) =>
+                    format_into(out, "flushed {n} entries\n")
+                    Ok(())
+                Status(report) =>
+                    render_status(@report, out)
+                    Ok(())
+                Cache(_) => Err(CtlFailure.WrongReply)
+                Refused(e) => Err(CtlFailure.Refused(e))
+
+fn call<C: AdminChannel>(channel: @&C, request: @AdminRequest) -> Result<AdminReply, CtlFailure>
+    match admin_call(channel, request)
+        Ok(reply) => Ok(reply)
+        Err(e) => Err(CtlFailure.Call(e))
+
+# Every cache page from `start`, rendered in order.  A page that lists
+# nothing ends the walk, so a cache that shrinks between pages cannot loop.
+fn fetch_cache<C: AdminChannel>(channel: @&C, start: i64, out: @&String) -> Result<(), CtlFailure>
+    var next: i64 = start
+    loop
+        let page_request: AdminRequest = AdminRequest.Cache(next)
+        let reply: AdminReply = call(channel, @page_request)?
+        match reply
+            Cache(dump) =>
+                render_cache(@dump, out)
+                next = dump.start + dump.lines.len
+                if dump.lines.len == 0 or next >= dump.total
+                    return Ok(())
+            Refused(e) =>
+                return Err(CtlFailure.Refused(e))
+            _ =>
+                return Err(CtlFailure.WrongReply)
+
+# =============================================================================
+# Output
+# =============================================================================
+
+# `status` as resolvctl prints it.
+pub fn render_status(report: @StatusReport, out: @&String)
+    out.push_str("default servers: ")
+    write_servers(span_from_vec<SocketAddr>(@report.default_servers), out)
+    format_into(out, "\nlease generation: {report.lease_generation}\n")
+    if report.rules_total == 0
+        out.push_str("rules: none\n")
+    else
+        out.push_str("rules:\n")
+        for i in 0..report.rules.len
+            out.push_str("  ")
+            push_name_text(out, report.rules[i].suffix.as_view())
+            out.push_str("  ")
+            write_servers(span_from_vec<SocketAddr>(@report.rules[i].servers), out)
+            out.push_str("\n")
+        write_unlisted(report.rules_total - report.rules.len, out)
+    if report.profiles_total == 0
+        out.push_str("profiles: none\n")
+    else
+        out.push_str("profiles:\n")
+        for i in 0..report.profiles.len
+            out.push_str("  ")
+            push_name_text(out, report.profiles[i].name.as_view())
+            format_into(out, " (id {report.profiles[i].number}) ")
+            for j in 0..report.profiles[i].suffixes.len
+                out.push_str(" ")
+                push_name_text(out, report.profiles[i].suffixes[j].as_view())
+            out.push_str("\n")
+        write_unlisted(report.profiles_total - report.profiles.len, out)
+    let entries: i64 = report.cache_entries
+    let capacity: i64 = report.cache_capacity
+    let hits: u64 = report.hits
+    let misses: u64 = report.misses
+    format_into(out, "cache: {entries} of {capacity} entries, {hits} hits, {misses} misses")
+    let lookups: u64 = hits + misses
+    if lookups > 0
+        let rate: u64 = hits * PERCENT / lookups
+        format_into(out, ", {rate}% hit rate")
+    out.push_str("\n")
+
+# One line per cached answer: name, type, class, what it says, seconds left.
+pub fn render_cache(dump: @CacheDump, out: @&String)
+    for i in 0..dump.lines.len
+        let line: @CacheLine = @dump.lines[i]
+        push_name_text(out, line.name.as_view())
+        out.push_str(" ")
+        record_type_of(line.qtype).write_into(out)
+        out.push_str(" ")
+        class_text(line.qclass, out)
+        let kind: StrView = kind_word(line.kind)
+        let secs: u64 = line.ttl_left_ms / MS_PER_SECOND
+        format_into(out, " {kind} {secs}s\n")
+
+fn kind_word(kind: CachedKind) -> StrView
+    match kind
+        Answer => "answer"
+        NxDomain => "nxdomain"
+        NoData => "nodata"
+
+fn write_unlisted(left: i64, out: @&String)
+    if left > 0
+        format_into(out, "  ({left} more not listed)\n")
+
+fn write_servers(servers: Span<SocketAddr>, out: @&String)
+    if servers.len == 0
+        out.push_str("none")
+        return
+    for i in 0..servers.len
+        if i > 0
+            out.push_str(" ")
+        servers[i].write_into(out)
