@@ -1,0 +1,269 @@
+# truncate: set the size of each file, extending it with zeros or cutting
+# it short.
+#
+# `-s SIZE` is a byte count with an optional suffix (K = 1024, KB = 1000,
+# KiB = 1024, then M, G, T, P, E and up), or a change of the current size:
+# `+N` extends, `-N` shrinks, `<N` caps, `>N` raises, `/N` rounds down and
+# `%N` rounds up to a multiple of N. `-r FILE` takes the size from another
+# file, and with a relative `-s` changes that size instead. A missing file
+# is made unless `-c` is given. Messages are GNU's.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_open, O_CREAT, O_WRONLY }
+import ritzlib.fs { stat }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import coreutils.gnu_args { CommandLine, FlagDef, gnu_usage_error, read_flags }
+import coreutils.tool { EXIT_FAIL, EXIT_OK, ToolOutput, help_output, wants_help }
+
+const TRUNCATE_USAGE: StrView = "truncate: set file sizes\nusage: truncate [-c] [-s SIZE] [-r RFILE] FILE...\n"
+const NEW_FILE_MODE: i32 = 438
+const MAX_SIZE: i64 = 9223372036854775807
+const SI_BASE: i64 = 1000
+const BINARY_BASE: i64 = 1024
+
+# How a size is changed.
+pub enum SizeOp
+    Set                         # N
+    Extend                      # +N
+    Shrink                      # -N, never below zero
+    AtMost                      # <N
+    AtLeast                     # >N
+    RoundDown                   # /N, to a multiple of N
+    RoundUp                     # %N, to a multiple of N
+
+# A parsed `-s` value.
+pub struct SizeChange
+    op: SizeOp
+    amount: i64
+
+# Why a `-s` value was refused. The views are the caller's text.
+pub enum SizeError
+    Invalid(StrView)            # not a size
+    TooLarge(StrView)           # a size past i64
+    DivisionByZero              # `/0` or `%0`
+
+impl SizeError
+    # GNU's message, ending in a newline.
+    pub fn describe(self: SizeError) -> String
+        var out: String = string_new()
+        match self
+            Invalid(text) => format_into(@&out, "truncate: Invalid number: '{text}'\n")
+            TooLarge(text) => format_into(@&out, "truncate: Invalid number: '{text}': Value too large for defined data type\n")
+            DivisionByZero => format_into(@&out, "truncate: division by zero\n")
+        out
+
+impl SizeChange
+    # Whether the change starts from a size, rather than setting one.
+    pub fn is_relative(self: @SizeChange) -> bool
+        match self.op
+            Set => false
+            _ => true
+
+    # The size a file of `old` bytes becomes, or None when it passes i64.
+    pub fn apply(self: @SizeChange, old: i64) -> Option<i64>
+        let n: i64 = self.amount
+        match self.op
+            Set => Some(n)
+            Extend => if old > MAX_SIZE - n then None else Some(old + n)
+            Shrink => if old > n then Some(old - n) else Some(0)
+            AtMost => if old < n then Some(old) else Some(n)
+            AtLeast => if old > n then Some(old) else Some(n)
+            RoundDown => Some(old / n * n)
+            RoundUp => if old > MAX_SIZE - (n - 1) then None else Some((old + n - 1) / n * n)
+
+fn is_blank(b: u8) -> bool
+    b == ' ' or b == '\t' or b == '\n' or b == '\r' or b == 11 or b == 12
+
+fn op_of(b: u8) -> Option<SizeOp>
+    match b
+        '+' => Some(SizeOp.Extend)
+        '-' => Some(SizeOp.Shrink)
+        '<' => Some(SizeOp.AtMost)
+        '>' => Some(SizeOp.AtLeast)
+        '/' => Some(SizeOp.RoundDown)
+        '%' => Some(SizeOp.RoundUp)
+        _ => None
+
+# The power of the base a suffix letter stands for: K is 1, M 2, and so on.
+fn suffix_power(b: u8) -> Option<i64>
+    match b
+        'k' => Some(1)
+        'K' => Some(1)
+        'm' => Some(2)
+        'M' => Some(2)
+        'g' => Some(3)
+        'G' => Some(3)
+        't' => Some(4)
+        'T' => Some(4)
+        'P' => Some(5)
+        'E' => Some(6)
+        'Z' => Some(7)
+        'Y' => Some(8)
+        'R' => Some(9)
+        'Q' => Some(10)
+        _ => None
+
+# The multiplier `suffix` stands for: None for text that is not a suffix,
+# Some(None) for one past i64.
+fn suffix_scale(suffix: StrView) -> Option<Option<i64>>
+    if suffix.is_empty()
+        return Some(Some(1))
+    let power: i64 = suffix_power(suffix.get(0))?
+    let base: i64 = match suffix.skip(1)
+        "" => BINARY_BASE
+        "iB" => BINARY_BASE
+        "B" => SI_BASE
+        "D" => SI_BASE
+        _ => return None
+    var scale: i64 = 1
+    for unused in 0..power
+        if scale > MAX_SIZE / base
+            return Some(None)
+        scale = scale * base
+    Some(Some(scale))
+
+# `text` as a size change. Leading blanks are skipped; the number is
+# decimal.
+pub fn parse_size_change(text: StrView) -> Result<SizeChange, SizeError>
+    var at: i64 = 0
+    while at < text.len and is_blank(text.get(at))
+        at += 1
+    var op: SizeOp = SizeOp.Set
+    if at < text.len
+        match op_of(text.get(at))
+            Some(o) =>
+                op = o
+                at += 1
+            None => pass
+    let start: i64 = at
+    var amount: i64 = 0
+    var overflow: bool = false
+    while at < text.len and text.get(at) >= '0' and text.get(at) <= '9'
+        let digit: i64 = (text.get(at) - '0') as i64
+        if amount > (MAX_SIZE - digit) / 10
+            overflow = true
+        else
+            amount = amount * 10 + digit
+        at += 1
+    if at == start
+        return Err(SizeError.Invalid(text))
+    let scale: i64 = match suffix_scale(text.skip(at))
+        Some(fits) =>
+            match fits
+                Some(s) => s
+                None => return Err(SizeError.TooLarge(text))
+        None => return Err(SizeError.Invalid(text))
+    if overflow or amount > MAX_SIZE / scale
+        return Err(SizeError.TooLarge(text))
+    let change: SizeChange = SizeChange { op: op, amount: amount * scale }
+    match change.op
+        RoundDown =>
+            if change.amount == 0
+                return Err(SizeError.DivisionByZero)
+        RoundUp =>
+            if change.amount == 0
+                return Err(SizeError.DivisionByZero)
+        _ => pass
+    Ok(change)
+
+const FLAG_NO_CREATE: i64 = 0
+const FLAG_SIZE: i64 = 1
+const FLAG_REFERENCE: i64 = 2
+
+# Indexed by the FLAG_ constants.
+const TRUNCATE_FLAGS: [3]FlagDef = [
+    FlagDef { short: 'c', long: "no-create", takes_value: false },
+    FlagDef { short: 's', long: "size", takes_value: true },
+    FlagDef { short: 'r', long: "reference", takes_value: true }
+]
+
+fn failed(err: String) -> ToolOutput
+    ToolOutput.new(EXIT_FAIL, string_new(), err)
+
+# Set `path` to the size `change` gives it, from `base` when that is the
+# reference's size, else from the file's own. `create` makes a missing file.
+fn resize(path: StrView, change: @SizeChange, base: Option<i64>, create: bool, err: @&String) -> bool
+    var flags: i32 = O_WRONLY
+    if create
+        flags = flags | O_CREAT
+    var fd: Fd = match fd_open(path, flags, NEW_FILE_MODE)
+        Ok(f) => f
+        Err(e) =>
+            if not create and e.code() == Errno.NoEnt.code()
+                return true
+            format_into(err, "truncate: cannot open '{path}' for writing: {e.message()}\n")
+            return false
+    var from: i64 = 0
+    match base
+        Some(size) => from = size
+        None =>
+            if change.is_relative()
+                match fd.stat()
+                    Ok(st) => from = st.st_size
+                    Err(e) =>
+                        format_into(err, "truncate: cannot fstat '{path}': {e.message()}\n")
+                        return false
+    let size: i64 = match change.apply(from)
+        Some(n) => n
+        None =>
+            let doing: StrView = match change.op
+                RoundUp => "rounding up"
+                _ => "extending"
+            format_into(err, "truncate: overflow {doing} size of file '{path}'\n")
+            return false
+    match fd.truncate(size)
+        Ok(_) => true
+        Err(e) =>
+            format_into(err, "truncate: failed to truncate '{path}' at {size} bytes: {e.message()}\n")
+            false
+
+# `truncate`'s output for `args` (argv, including the program name).
+pub fn truncate_collect(args: Span<StrView>) -> ToolOutput
+    if wants_help(args)
+        return help_output(TRUNCATE_USAGE)
+    let parsed: CommandLine = match read_flags(args.from(1), @TRUNCATE_FLAGS)
+        Ok(line) => line
+        Err(e) => return failed(e.describe("truncate"))
+    var given: Option<SizeChange> = None
+    match parsed.value(FLAG_SIZE)
+        Some(text) =>
+            match parse_size_change(text)
+                Ok(change) => given = Some(change)
+                Err(e) => return failed(e.describe())
+        None => pass
+    let reference: Option<StrView> = parsed.value(FLAG_REFERENCE)
+    match given
+        Some(c) =>
+            if reference.is_some() and not c.is_relative()
+                return failed(gnu_usage_error("truncate", "you must specify a relative '--size' with '--reference'"))
+        None =>
+            if reference.is_none()
+                return failed(gnu_usage_error("truncate", "you must specify either '--size' or '--reference'"))
+    let files: Span<StrView> = span_from_vec<StrView>(@parsed.operands)
+    if files.len == 0
+        return failed(gnu_usage_error("truncate", "missing file operand"))
+    var base: Option<i64> = None
+    match reference
+        Some(rfile) =>
+            match stat(rfile)
+                Ok(st) =>
+                    base = Some(st.st_size)
+                Err(e) =>
+                    var err: String = string_new()
+                    format_into(@&err, "truncate: cannot stat '{rfile}': {e.message()}\n")
+                    return failed(err)
+        None => pass
+    let target: SizeChange = match given
+        Some(c) => c
+        None => SizeChange { op: SizeOp.Set, amount: base.unwrap_or(0) }
+    var err: String = string_new()
+    var status: i32 = EXIT_OK
+    let create: bool = not parsed.has(FLAG_NO_CREATE)
+    for i in 0..files.len
+        if not resize(files[i], @target, base, create, @&err)
+            status = EXIT_FAIL
+    ToolOutput.new(status, string_new(), err)

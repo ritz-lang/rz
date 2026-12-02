@@ -59,7 +59,11 @@ INDIUM = PROJECTS / "indium"
 COREUTILS_HARLAND = {
     "head", "tail", "wc", "ritzgrep", "find", "date",
     "mkdir", "rm", "cp", "mv", "cat", "sort", "uniq", "tr", "tee",
+    "echo", "printf", "seq", "sleep", "pwd", "env", "rmdir", "truncate",
+    "touch", "ln", "stat", "chmod", "du", "df", "ps",
 }
+# echo and ps moved from indium to coreutils: one /bin/echo, one /bin/ps.
+MOVED_FROM_INDIUM = {"echo", "ps"}
 COREUTILS_STAGED = COREUTILS_HARLAND - {"cat", "mkdir"}
 PKGS_FILE = INDIUM / "initramfs.pkgs"
 STAGER = INDIUM / "tools" / "stage_initramfs.sh"
@@ -257,8 +261,8 @@ def test_every_indium_binary_is_staged_somewhere():
 
 
 def test_coreutils_stages_every_harland_tool_it_should():
-    """AGAST #5469: coreutils builds a Harland ELF for fifteen tools, but the
-    image staged only seven of them.  The manifest's Harland set is pinned
+    """AGAST #5469: coreutils builds a Harland ELF for each tool, but the
+    image once staged only seven of them.  The manifest's Harland set is pinned
     here, every [[bin]] but cat and mkdir is declared bin=, and the Linux
     bins (*.linux) never appear."""
     harland = {b["name"] for b in manifest_bins("coreutils")
@@ -273,6 +277,16 @@ def test_coreutils_stages_every_harland_tool_it_should():
     staged_srcs = {b.partition(":")[0] for b in fields["bin"]}
     assert staged_srcs == COREUTILS_STAGED, sorted(staged_srcs ^ COREUTILS_STAGED)
 
+
+
+def test_echo_and_ps_have_one_implementation():
+    """echo and ps are coreutils' (AGAST #5522): indium builds neither, so
+    /bin/echo and /bin/ps have one source each."""
+    indium = {b["name"] for b in manifest_bins("indium")}
+    assert not indium & MOVED_FROM_INDIUM, sorted(indium & MOVED_FROM_INDIUM)
+    assert MOVED_FROM_INDIUM <= package_bin_names("coreutils")
+    for name in MOVED_FROM_INDIUM:
+        assert not (INDIUM / "user" / f"{name}.ritz").exists(), name
 
 def _code(path: Path) -> str:
     """Code only: a comment naming initramfs.pkgs is not a read of it."""

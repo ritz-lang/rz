@@ -153,6 +153,24 @@ def test_views_cstrings_bools(tmp_path: Path):
     ))
 
 
+# A method called on a StrView const: its result is typed by the method's
+# return, as it is on a local, so the slice formats as text.
+CONST_VIEW = PRELUDE + """\
+const UNITS: StrView = "KMG"
+
+pub fn main() -> i32
+    var s: String = string_new()
+    let at: i64 = 1
+    format_into(@&s, "unit=[{UNITS.slice(at, at + 1)}] head=[{UNITS.take(2)}]\\n")
+    show(@s)
+    return 0
+"""
+
+
+def test_a_method_on_a_const_view(tmp_path: Path):
+    _assert_parity(tmp_path, "const_view", CONST_VIEW, b"unit=[M] head=[KM]\n")
+
+
 # print's splitting rules: `{{` / `}}` are one brace, `\\{` / `\\}` literal
 # braces, an unmatched `{` or lone `}` is itself. An LLVM inline-asm
 # constraint, the reason c"..." never interpolates, is written with `{{`.

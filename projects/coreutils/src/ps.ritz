@@ -1,0 +1,142 @@
+# ps: list the running processes, one tab-separated row each.
+#
+#   PID     PPID    STATE   NAME
+#   1       0       RUNNING init
+#
+# Harland's kernel lists live processes as /sys/proc/<pid>/{pid,ppid,state,
+# name}; Linux as /proc/<pid>/stat, whose state letter is shown as the word
+# Harland would print. A process that exits mid-walk has no row.
+
+import ritzlib.fs { DirEntry, DirIter, dir_open, read_file }
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { DT_DIR }
+import coreutils.tool { EXIT_FAIL, EXIT_OK, ToolOutput, help_output, wants_help }
+
+const PS_USAGE: StrView = "ps: list processes\nusage: ps\n"
+const HEADER: StrView = "PID\tPPID\tSTATE\tNAME\n"
+
+# One process, as views into the text it was read from.
+pub struct ProcStat
+    pid: StrView
+    name: StrView
+    state: StrView              # RUNNING, SLEEPING, ...
+    ppid: StrView
+
+# The word for a Linux state letter.
+fn state_word(letter: u8) -> StrView
+    match letter
+        'R' => "RUNNING"
+        'S' => "SLEEPING"
+        'I' => "SLEEPING"
+        'D' => "BLOCKED"
+        'T' => "STOPPED"
+        't' => "STOPPED"
+        'Z' => "ZOMBIE"
+        'X' => "DEAD"
+        _ => "UNKNOWN"
+
+fn is_number(text: StrView) -> bool
+    match text.parse_i64()
+        Some(n) => n >= 0
+        None => false
+
+# The fields of a Linux /proc/<pid>/stat line: `pid (comm) S ppid ...`. The
+# name runs to the last `)`, as a name may hold one. None when the line is
+# not that shape.
+pub fn parse_proc_stat(line: StrView) -> Option<ProcStat>
+    let open: i64 = line.find(" (")
+    let close: i64 = line.rfind(") ")
+    if open >= line.len or close >= line.len or close < open
+        return None
+    let pid: StrView = line.take(open)
+    if not is_number(pid)
+        return None
+    let after: StrView = line.skip(close + 2)
+    if after.len < 3 or after.get(1) != ' '
+        return None
+    let rest: StrView = after.skip(2)
+    let ppid: StrView = rest.take(rest.find_byte(' '))
+    if not is_number(ppid)
+        return None
+    let name: StrView = line.slice(open + 2, close)
+    Some(ProcStat { pid: pid, name: name, state: state_word(after.get(0)), ppid: ppid })
+
+fn push_row(out: @&String, p: @ProcStat)
+    format_into(out, "{p.pid}\t{p.ppid}\t{p.state}\t{p.name}\n")
+
+[[target_os = "linux"]]
+const PROC_ROOT: StrView = "/proc"
+
+[[target_os = "harland"]]
+const PROC_ROOT: StrView = "/sys/proc"
+
+# Append the row for /proc entry `e`; nothing for an entry that is not a
+# process or that exited.
+[[target_os = "linux"]]
+fn push_process(out: @&String, e: @DirEntry)
+    if e.kind != DT_DIR or not is_number(e.name)
+        return
+    var path: String = string_new()
+    format_into(@&path, "{PROC_ROOT}/{e.name}/stat")
+    let text: String = match read_file(path.as_view())
+        Ok(t) => t
+        Err(_) => return
+    match parse_proc_stat(text.as_view().trim_end())
+        Some(p) => push_row(out, @p)
+        None => pass
+
+# The trimmed value of one /sys/proc/<pid> field, or None if it is gone.
+[[target_os = "harland"]]
+fn field(pid_dir: StrView, name: StrView) -> Option<String>
+    var path: String = string_new()
+    format_into(@&path, "{PROC_ROOT}/{pid_dir}/{name}")
+    match read_file(path.as_view())
+        Ok(t) =>
+            var value: String = string_new()
+            value.push_str(t.as_view().trim())
+            Some(value)
+        Err(_) => None
+
+# The row for /sys/proc/<pid_dir>, or None once the process exited.
+[[target_os = "harland"]]
+fn harland_row(pid_dir: StrView) -> Option<String>
+    let pid: String = field(pid_dir, "pid")?
+    let ppid: String = field(pid_dir, "ppid")?
+    let state: String = field(pid_dir, "state")?
+    let name: String = field(pid_dir, "name")?
+    if pid.len() == 0 or name.len() == 0
+        return None
+    var row: String = string_new()
+    let p: ProcStat = ProcStat { pid: pid.as_view(), name: name.as_view(), state: state.as_view(), ppid: ppid.as_view() }
+    push_row(@&row, @p)
+    Some(row)
+
+# Append the row for /sys/proc entry `e`; nothing once the process exited.
+[[target_os = "harland"]]
+fn push_process(out: @&String, e: @DirEntry)
+    if e.kind != DT_DIR
+        return
+    match harland_row(e.name)
+        Some(row) => out.push_str(row.as_view())
+        None => pass
+
+# `ps`'s output for `args` (argv, including the program name).
+pub fn ps_collect(args: Span<StrView>) -> ToolOutput
+    if wants_help(args)
+        return help_output(PS_USAGE)
+    var dir: DirIter = match dir_open(PROC_ROOT)
+        Ok(d) => d
+        Err(e) =>
+            var err: String = string_new()
+            format_into(@&err, "ps: {PROC_ROOT}: {e.message()}\n")
+            return ToolOutput.new(EXIT_FAIL, string_new(), err)
+    var out: String = string_new()
+    out.push_str(HEADER)
+    loop
+        match dir.next_entry()
+            Some(e) => push_process(@&out, @e)
+            None => break
+    ToolOutput.new(EXIT_OK, out, string_new())

@@ -1,0 +1,98 @@
+# support/fs_state: hold a command that changes files to GNU's, by what it
+# prints and by the tree it leaves.
+#
+# Each side gets the same scratch directory, emptied and built again by the
+# same `setup`, so both see identical paths and files. The tree is then
+# described line by line, sorted, and the two descriptions compared.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.fs {
+    is_dir, list_dir, lstat, mkdir, mode_is_dir, mode_is_file, mode_is_link,
+    path_join, read_link, remove_dir_all
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.sort { sort_by }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import test.support.gnu { Run, run_gnu, run_ours, same_run }
+
+const SCRATCH_DIR_MODE: i32 = 493
+const SHOWN_MODE_BITS: i32 = 4095
+
+fn line_order(unused: @&i64, a: @StrView, b: @StrView) -> Ordering
+    (*a).cmp(*b)
+
+# Append one line per entry under `dir` (named from `shown`) to `text`:
+# the name, its type, and for a file its size and mode, for a link its
+# target, then a directory's entries.
+fn describe_into(text: @&String, dir: StrView, shown: StrView)
+    let names: Vec<String> = match list_dir(dir)
+        Ok(found) => found
+        Err(_) => return
+    for i in 0..names.len()
+        let name: StrView = names[i].as_view()
+        let path: String = path_join(dir, name)
+        let rel: String = path_join(shown, name)
+        var line: String = string_from(rel.as_view())
+        match lstat(path.as_view())
+            Ok(st) =>
+                let mode: i32 = st.st_mode & SHOWN_MODE_BITS
+                if mode_is_link(st.st_mode)
+                    let target: String = match read_link(path.as_view())
+                        Ok(t) => t
+                        Err(_) => string_new()
+                    format_into(@&line, " link -> {target.as_view()}")
+                else if mode_is_dir(st.st_mode)
+                    format_into(@&line, " dir {mode}")
+                else if mode_is_file(st.st_mode)
+                    format_into(@&line, " file {st.st_size} {mode} links {st.st_nlink}")
+                else
+                    format_into(@&line, " other")
+            Err(_) => format_into(@&line, " gone")
+        line.push('\n')
+        text.push_str(line.as_view())
+        if is_dir(path.as_view()) and not is_link_path(path.as_view())
+            describe_into(text, path.as_view(), rel.as_view())
+
+fn is_link_path(path: StrView) -> bool
+    match lstat(path)
+        Ok(st) => mode_is_link(st.st_mode)
+        Err(_) => false
+
+# Every entry under `dir`, one sorted line each.
+pub fn describe_tree(dir: StrView) -> String
+    var text: String = string_new()
+    describe_into(@&text, dir, ".")
+    var lines: Vec<StrView> = vec_new<StrView>()
+    var rest: StrView = text.as_view()
+    while not rest.is_empty()
+        let end: i64 = rest.find_byte('\n')
+        lines.push(rest.take(end))
+        rest = rest.skip(end + 1)
+    var unused: i64 = 0
+    sort_by<StrView, i64>(@&lines, @&unused, line_order)
+    var out: String = string_new()
+    for i in 0..lines.len()
+        format_into(@&out, "{lines.get(i)}\n")
+    out
+
+# `dir`, emptied and rebuilt by `setup`.
+pub fn rebuild(dir: StrView, setup: fn(StrView))
+    remove_dir_all(dir)
+    mkdir(dir, SCRATCH_DIR_MODE)
+    setup(dir)
+
+# `tool` with `args` in a `dir` built by `setup` prints what GNU prints,
+# exits as it does and leaves the same tree.
+[[test_helper]]
+pub fn changes_as_gnu(tool: StrView, dir: StrView, setup: fn(StrView), args: Span<StrView>)
+    rebuild(dir, setup)
+    let ours: Run = run_ours(tool, args, "")
+    let ours_tree: String = describe_tree(dir)
+    rebuild(dir, setup)
+    let gnu: Run = run_gnu(tool, args, "")
+    let gnu_tree: String = describe_tree(dir)
+    remove_dir_all(dir)
+    same_run(@ours, @gnu)
+    assert ours_tree.as_view().eq(gnu_tree.as_view()), "the tree matches GNU's"

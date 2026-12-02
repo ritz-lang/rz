@@ -1,0 +1,252 @@
+# du: how much space each named file and directory tree uses.
+#
+# A tree is walked depth first and each directory is printed after its
+# contents, in the order the directory lists them; `-a` prints files too and
+# `-d N` stops printing below depth N (`-s` is `-d 0`). A size is the blocks
+# the file holds, in units of 1024 bytes unless `-B`, `-b` or `-h` says
+# otherwise; `--apparent-size` counts a file's length instead, and a
+# directory's as nothing. A file with several links, and a directory, is
+# counted the first time it is met and skipped after. `-c` ends with the
+# grand total. Symbolic links are never followed.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { DirIter, dir_open, lstat, mode_is_dir, mode_is_file, mode_is_link, path_join }
+import ritzlib.hashmap { HashMapI64, hashmap_i64_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { Stat }
+import coreutils.tool { EXIT_FAIL, KIB, ToolOutput, human_size }
+
+const BLOCK_BYTES: i64 = 512
+const DU_TRY_HELP: StrView = "Try 'du --help' for more information.\n"
+
+# How a size is printed.
+enum Scale
+    Units(i64)                  # whole units of this many bytes, rounded up
+    Human                       # 1.5K, 12M, ...
+
+struct DuOptions
+    all: bool
+    total: bool
+    apparent: bool
+    summarize: bool
+    max_depth: Option<i64>
+    scale: Scale
+
+# Why the command line was refused.
+enum DuUsage
+    Flag(StrView)               # an unknown short flag, its one letter
+    LongFlag(StrView)           # an unknown long flag
+    MissingValue(StrView)       # the flag that needs one
+    Depth(StrView)              # not a depth
+    BlockSize(StrView, StrView) # the flag and its text
+    SummarizeAll                # -s with -a
+
+impl DuUsage
+    # GNU's words for the refusal, each line ending in a newline.
+    fn describe(self: DuUsage) -> String
+        var out: String = string_new()
+        match self
+            Flag(letter) => format_into(@&out, "du: invalid option -- '{letter}'\n{DU_TRY_HELP}")
+            LongFlag(tok) => format_into(@&out, "du: unrecognized option '{tok}'\n{DU_TRY_HELP}")
+            MissingValue(tok) => format_into(@&out, "du: option requires an argument -- '{tok}'\n{DU_TRY_HELP}")
+            Depth(text) => format_into(@&out, "du: invalid maximum depth '{text}'\n{DU_TRY_HELP}")
+            BlockSize(flag, text) => format_into(@&out, "du: invalid {flag} argument '{text}'\n")
+            SummarizeAll => format_into(@&out, "du: cannot both summarize and show all entries\n{DU_TRY_HELP}")
+        out
+
+fn parse_depth(text: StrView) -> Result<i64, DuUsage>
+    match text.parse_i64()
+        Some(n) => if n < 0 then Err(DuUsage.Depth(text)) else Ok(n)
+        None => Err(DuUsage.Depth(text))
+
+# A -B size: a count with an optional K, M or G (powers of 1024).
+fn parse_block_size(flag: StrView, text: StrView) -> Result<i64, DuUsage>
+    var digits: StrView = text
+    var factor: i64 = 1
+    if text.len > 0
+        match text.get(text.len - 1)
+            'K' => factor = KIB
+            'M' => factor = KIB * KIB
+            'G' => factor = KIB * KIB * KIB
+            _ => pass
+        if factor > 1
+            digits = text.take(text.len - 1)
+    if digits.is_empty()
+        return Ok(factor)
+    match digits.parse_i64()
+        Some(n) => if n > 0 then Ok(n * factor) else Err(DuUsage.BlockSize(flag, text))
+        None => Err(DuUsage.BlockSize(flag, text))
+
+# The options in `args` and the index of the first operand.
+fn parse_options(args: Span<StrView>, opts: @&DuOptions) -> Result<i64, DuUsage>
+    var i: i64 = 1
+    while i < args.len
+        let tok: StrView = args[i]
+        if tok.eq("--")
+            return Ok(i + 1)
+        if not tok.starts_with("-") or tok.eq("-")
+            return Ok(i)
+        i += 1
+        if tok.starts_with("--")
+            match tok.split_once('=')
+                Some(kv) =>
+                    if kv.before.eq("--max-depth")
+                        opts.max_depth = Some(parse_depth(kv.after)?)
+                    else if kv.before.eq("--block-size")
+                        opts.scale = Scale.Units(parse_block_size("--block-size", kv.after)?)
+                    else
+                        return Err(DuUsage.LongFlag(tok))
+                    continue
+                None => pass
+            match tok
+                "--all" => opts.all = true
+                "--total" => opts.total = true
+                "--summarize" => opts.summarize = true
+                "--apparent-size" => opts.apparent = true
+                "--human-readable" => opts.scale = Scale.Human
+                "--bytes" =>
+                    opts.apparent = true
+                    opts.scale = Scale.Units(1)
+                "--max-depth" =>
+                    if i >= args.len
+                        return Err(DuUsage.MissingValue("max-depth"))
+                    opts.max_depth = Some(parse_depth(args[i])?)
+                    i += 1
+                _ => return Err(DuUsage.LongFlag(tok))
+            continue
+        var at: i64 = 1
+        while at < tok.len
+            let c: u8 = tok.get(at)
+            at += 1
+            match c
+                'a' => opts.all = true
+                'c' => opts.total = true
+                's' => opts.summarize = true
+                'h' => opts.scale = Scale.Human
+                'k' => opts.scale = Scale.Units(KIB)
+                'b' =>
+                    opts.apparent = true
+                    opts.scale = Scale.Units(1)
+                'd' =>
+                    let value: StrView = if at < tok.len then tok.skip(at) else args[i]
+                    if at >= tok.len
+                        if i >= args.len
+                            return Err(DuUsage.MissingValue("d"))
+                        i += 1
+                    opts.max_depth = Some(parse_depth(value)?)
+                    at = tok.len
+                'B' =>
+                    if at >= tok.len and i >= args.len
+                        return Err(DuUsage.MissingValue("B"))
+                    let size_text: StrView = if at < tok.len then tok.skip(at) else args[i]
+                    if at >= tok.len
+                        i += 1
+                    opts.scale = Scale.Units(parse_block_size("-B", size_text)?)
+                    at = tok.len
+                _ => return Err(DuUsage.Flag(tok.slice(at - 1, at)))
+    Ok(i)
+
+# The walk's state: what to print, what was counted and what went wrong.
+struct Walker
+    opts: DuOptions
+    seen: HashMapI64            # inode -> device of each counted directory and linked file
+    result: ToolOutput
+
+impl Walker
+    # Whether this inode was counted already; it is recorded if not.
+    fn counted_before(self: @&Walker, st: @Stat) -> bool
+        if not mode_is_dir(st.st_mode) and st.st_nlink < 2
+            return false
+        match self.seen.get(st.st_ino)
+            Some(dev) =>
+                if dev == st.st_dev
+                    return true
+            None => pass
+        self.seen.insert(st.st_ino, st.st_dev)
+        false
+
+    fn size_of(self: @Walker, st: @Stat) -> i64
+        if not self.opts.apparent
+            return st.st_blocks * BLOCK_BYTES
+        if mode_is_file(st.st_mode) or mode_is_link(st.st_mode)
+            return st.st_size
+        0
+
+    fn push_size(self: @&Walker, bytes: i64, path: StrView)
+        match self.opts.scale
+            Units(n) =>
+                let units: i64 = (bytes + n - 1) / n
+                format_into(@&self.result.out, "{units}\t{path}\n")
+            Human =>
+                let text: String = human_size(bytes)
+                format_into(@&self.result.out, "{text.as_view()}\t{path}\n")
+
+    fn fail(self: @&Walker, what: StrView, path: StrView, e: Errno)
+        var line: String = string_new()
+        format_into(@&line, "du: {what} '{path}': {e.message()}\n")
+        self.result.error(line.as_view())
+        self.result.status = EXIT_FAIL
+
+    fn shown(self: @Walker, is_dir: bool, depth: i64) -> bool
+        match self.opts.max_depth
+            Some(limit) =>
+                if depth > limit
+                    return false
+            None => pass
+        is_dir or self.opts.all or depth == 0
+
+    # The bytes `path` and everything under it add, printing as it goes.
+    fn visit(self: @&Walker, path: StrView, depth: i64) -> i64
+        let st: Stat = match lstat(path)
+            Ok(s) => s
+            Err(e) =>
+                self.fail("cannot access", path, e)
+                return 0
+        if self.counted_before(@st)
+            return 0
+        var bytes: i64 = self.size_of(@st)
+        let is_dir: bool = mode_is_dir(st.st_mode)
+        if is_dir
+            match dir_open(path)
+                Ok(d) =>
+                    var dir: DirIter = d
+                    loop
+                        match dir.next_entry()
+                            Some(e) =>
+                                if not e.name.eq(".") and not e.name.eq("..")
+                                    let child: String = path_join(path, e.name)
+                                    bytes += self.visit(child.as_view(), depth + 1)
+                            None => break
+                Err(e) => self.fail("cannot read directory", path, e)
+        if self.shown(is_dir, depth)
+            self.push_size(bytes, path)
+        bytes
+
+# `du`'s output for `args` (argv, including the program name).
+pub fn du_collect(args: Span<StrView>) -> ToolOutput
+    var opts: DuOptions = DuOptions {
+        all: false, total: false, apparent: false, summarize: false,
+        max_depth: None, scale: Scale.Units(KIB)
+    }
+    let first: i64 = match parse_options(args, @&opts)
+        Ok(n) => n
+        Err(e) => return ToolOutput.new(EXIT_FAIL, string_new(), e.describe())
+    if opts.summarize and opts.all
+        return ToolOutput.new(EXIT_FAIL, string_new(), DuUsage.SummarizeAll.describe())
+    if opts.summarize
+        opts.max_depth = Some(0)
+    var walker: Walker = Walker {
+        opts: opts, seen: hashmap_i64_new(), result: ToolOutput.empty()
+    }
+    var grand: i64 = 0
+    if first >= args.len
+        grand += walker.visit(".", 0)
+    for i in first..args.len
+        grand += walker.visit(args[i], 0)
+    if walker.opts.total
+        walker.push_size(grand, "total")
+    walker.result

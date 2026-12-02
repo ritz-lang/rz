@@ -1,0 +1,533 @@
+# stat: describe files: the default report, `-t` (one terse line), or a
+# format of `%` directives given with `-c` (a newline after each file) or
+# `--printf` (backslash escapes read, no newline added).
+#
+# A directive takes printf's `-` and `0` flags, a width and a `.precision`
+# between the `%` and its letter; `H` or `L` before `d` or `r` picks the
+# major or minor device number. `-L` describes what a symlink points at.
+# Times are shown in the local zone (coreutils.zone). Owner and group names
+# come from /etc/passwd and /etc/group, and are UNKNOWN when absent there.
+
+import ritzlib.datetime { UnixTime }
+import ritzlib.errno { Errno }
+import ritzlib.fmt.digits { fmt_u64_radix_into }
+import ritzlib.fs {
+    birth_time, lstat, mode_is_block, mode_is_char, mode_is_dir, mode_is_fifo,
+    mode_is_file, mode_is_link, mode_is_socket, read_file, read_link, stat
+}
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { Stat }
+import ritzlib.tz { TimeZone }
+import coreutils.quote { shell_quote }
+import coreutils.tool { EXIT_FAIL, ToolOutput }
+import coreutils.zone { full_iso, local_zone }
+
+const STAT_TRY_HELP: StrView = "Try 'stat --help' for more information.\n"
+const TERSE_FORMAT: StrView = "%n %s %b %f %u %g %D %i %h %t %T %X %Y %Z %W %o\n"
+const SIZE_LINE: StrView = "  Size: %-10s\tBlocks: %-10b IO Block: %-6o %F\n"
+const DEVICE_LINE: StrView = "Device: %Hd,%Ld\tInode: %-10i  Links: %h\n"
+const SPECIAL_DEVICE_LINE: StrView = "Device: %Hd,%Ld\tInode: %-10i  Links: %-5h Device type: %Hr,%Lr\n"
+const ACCESS_LINES: StrView = "Access: (%04a/%10.10A)  Uid: (%5u/%8U)   Gid: (%5g/%8G)\nAccess: %x\nModify: %y\nChange: %z\n Birth: %w\n"
+const PASSWD_PATH: StrView = "/etc/passwd"
+const GROUP_PATH: StrView = "/etc/group"
+const UNKNOWN_NAME: StrView = "UNKNOWN"
+const STAT_BLOCK_BYTES: i64 = 512
+const PERM_BITS: i32 = 4095                 # 07777
+const NANOS_PER_SECOND: i64 = 1000000000
+const RADIX_BUF: i64 = 64
+const HEX: u64 = 16
+const OCTAL: u64 = 8
+
+# What to print for each file.
+enum Report
+    Full                        # the default report
+    Terse                       # -t
+    Format(StrView)             # -c: the format and a newline
+    Printf(StrView)             # --printf: escapes read, no newline
+
+# Why the command line was refused.
+enum StatUsage
+    Flag(StrView)               # an unknown short flag, its letter
+    LongFlag(StrView)
+    MissingValue(StrView)       # the flag that needs a format
+    NoOperand
+
+impl StatUsage
+    fn describe(self: StatUsage) -> String
+        var out: String = string_new()
+        match self
+            Flag(letter) => format_into(@&out, "stat: invalid option -- '{letter}'\n")
+            LongFlag(tok) => format_into(@&out, "stat: unrecognized option '{tok}'\n")
+            MissingValue(letter) => format_into(@&out, "stat: option requires an argument -- '{letter}'\n")
+            NoOperand => format_into(@&out, "stat: missing operand\n")
+        out.push_str(STAT_TRY_HELP)
+        out
+
+# The file one report is about.
+struct Described
+    name: StrView               # the operand as given
+    st: Stat
+    target: Option<String>      # a symlink's contents, when it was not followed
+    born: Option<i64>           # creation, ns since the epoch, when recorded
+
+# A directive's flags, width and precision.
+struct Spec
+    left: bool
+    zero: bool
+    width: i64
+    precision: Option<i64>
+
+# A directive's value, before padding.
+struct Rendered
+    text: String
+    numeric: bool
+
+fn major_of(dev: i64) -> i64
+    ((dev >> 8) & 4095) | ((dev >> 32) & (0 - 4096))
+
+fn minor_of(dev: i64) -> i64
+    (dev & 255) | ((dev >> 12) & (0 - 256))
+
+# The name /etc/passwd or /etc/group (`table`) gives `id`.
+fn name_for(table: StrView, id: i32) -> Option<String>
+    let text: String = match read_file(table)
+        Ok(t) => t
+        Err(_) => return None
+    var rest: StrView = text.as_view()
+    while not rest.is_empty()
+        let end: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(end)
+        rest = rest.skip(end + 1)
+        let name_split = match line.split_once(':')
+            Some(p) => p
+            None => continue
+        let id_text: StrView = match name_split.after.split_once(':')
+            Some(p) =>
+                let after_password: StrView = p.after
+                after_password.take(after_password.find_byte(':'))
+            None => continue
+        match id_text.parse_i64()
+            Some(n) =>
+                if n == id as i64
+                    return Some(string_from(name_split.before))
+            None => pass
+    None
+
+fn owner_name(table: StrView, id: i32) -> String
+    match name_for(table, id)
+        Some(name) => name
+        None => string_from(UNKNOWN_NAME)
+
+fn file_type(st: @Stat) -> StrView
+    let mode: i32 = st.st_mode
+    if mode_is_file(mode)
+        return if st.st_size == 0 then "regular empty file" else "regular file"
+    if mode_is_dir(mode)
+        return "directory"
+    if mode_is_link(mode)
+        return "symbolic link"
+    if mode_is_char(mode)
+        return "character special file"
+    if mode_is_block(mode)
+        return "block special file"
+    if mode_is_fifo(mode)
+        return "fifo"
+    if mode_is_socket(mode)
+        return "socket"
+    "weird file"
+
+fn type_letter(mode: i32) -> u8
+    if mode_is_dir(mode)
+        return 'd'
+    if mode_is_link(mode)
+        return 'l'
+    if mode_is_char(mode)
+        return 'c'
+    if mode_is_block(mode)
+        return 'b'
+    if mode_is_fifo(mode)
+        return 'p'
+    if mode_is_socket(mode)
+        return 's'
+    '-'
+
+# One rwx triple; `special` is the setuid, setgid or sticky bit over it.
+fn push_triple(out: @&String, mode: i32, shift: i32, special: bool, set_on_exec: u8, set_no_exec: u8)
+    let bits: i32 = (mode >> shift) & 7
+    out.push(if (bits & 4) != 0 then 'r' else '-')
+    out.push(if (bits & 2) != 0 then 'w' else '-')
+    let exec: bool = (bits & 1) != 0
+    if special
+        out.push(if exec then set_on_exec else set_no_exec)
+    else
+        out.push(if exec then 'x' else '-')
+
+# The `-rwxr-xr-x` form of a mode.
+pub fn mode_string(mode: i32) -> String
+    var out: String = string_new()
+    out.push(type_letter(mode))
+    push_triple(@&out, mode, 6, (mode & 2048) != 0, 's', 'S')
+    push_triple(@&out, mode, 3, (mode & 1024) != 0, 's', 'S')
+    push_triple(@&out, mode, 0, (mode & 512) != 0, 't', 'T')
+    out
+
+fn radix_text(n: i64, radix: u64) -> String
+    var buf: [64]u8
+    let digits: StrView = fmt_u64_radix_into(@buf, n as u64, radix, false)
+    string_from(digits)
+
+fn number(n: i64) -> Rendered
+    var text: String = string_new()
+    text.push_i64(n)
+    Rendered { text: text, numeric: true }
+
+fn in_radix(n: i64, radix: u64) -> Rendered
+    Rendered { text: radix_text(n, radix), numeric: true }
+
+fn words(text: String) -> Rendered
+    Rendered { text: text, numeric: false }
+
+# A Stat time field, `seconds` and `nanos`, as `zone`'s wall clock shows it.
+fn time_field(seconds: i64, nanos: i64, zone: @TimeZone) -> Rendered
+    words(full_iso(UnixTime { seconds: seconds, nanos: nanos }, zone))
+
+fn birth_seconds(file: @Described) -> i64
+    match file.born
+        Some(ns) => ns / NANOS_PER_SECOND
+        None => 0
+
+fn birth_field(file: @Described, zone: @TimeZone) -> Rendered
+    match file.born
+        Some(ns) => time_field(ns / NANOS_PER_SECOND, ns % NANOS_PER_SECOND, zone)
+        None => words(string_from("-"))
+
+fn quoted_name(file: @Described) -> String
+    var out: String = shell_quote(file.name)
+    match file.target
+        Some(t) =>
+            let target: String = shell_quote(t.as_view())
+            format_into(@&out, " -> {target.as_view()}")
+        None => pass
+    out
+
+# The value of directive `letter` (after an `H` or `L` `half`, or 0) for
+# `file`, its times in `zone`; None for a directive stat does not know.
+fn render(file: @Described, half: u8, letter: u8, zone: @TimeZone) -> Option<Rendered>
+    let st: @Stat = @file.st
+    if half == 'H' or half == 'L'
+        let dev: i64 = if letter == 'd' then st.st_dev else st.st_rdev
+        return Some(number(if half == 'H' then major_of(dev) else minor_of(dev)))
+    match letter
+        'n' => Some(words(string_from(file.name)))
+        'N' => Some(words(quoted_name(file)))
+        's' => Some(number(st.st_size))
+        'b' => Some(number(st.st_blocks))
+        'B' => Some(number(STAT_BLOCK_BYTES))
+        'o' => Some(number(st.st_blksize))
+        'f' => Some(in_radix(st.st_mode as i64, HEX))
+        'a' => Some(in_radix((st.st_mode & PERM_BITS) as i64, OCTAL))
+        'A' => Some(words(mode_string(st.st_mode)))
+        'F' => Some(words(string_from(file_type(st))))
+        'h' => Some(number(st.st_nlink))
+        'i' => Some(number(st.st_ino))
+        'u' => Some(number(st.st_uid as i64))
+        'g' => Some(number(st.st_gid as i64))
+        'U' => Some(words(owner_name(PASSWD_PATH, st.st_uid)))
+        'G' => Some(words(owner_name(GROUP_PATH, st.st_gid)))
+        'd' => Some(number(st.st_dev))
+        'D' => Some(in_radix(st.st_dev, HEX))
+        'r' => Some(number(st.st_rdev))
+        'R' => Some(in_radix(st.st_rdev, HEX))
+        't' => Some(in_radix(major_of(st.st_rdev), HEX))
+        'T' => Some(in_radix(minor_of(st.st_rdev), HEX))
+        'x' => Some(time_field(st.st_atime, st.st_atime_ns, zone))
+        'X' => Some(number(st.st_atime))
+        'y' => Some(time_field(st.st_mtime, st.st_mtime_ns, zone))
+        'Y' => Some(number(st.st_mtime))
+        'z' => Some(time_field(st.st_ctime, st.st_ctime_ns, zone))
+        'Z' => Some(number(st.st_ctime))
+        'w' => Some(birth_field(file, zone))
+        'W' => Some(number(birth_seconds(file)))
+        _ => None
+
+# Append `value` to `out`, cut to the precision and padded to the width.
+fn push_padded(out: @&String, value: @Rendered, spec: @Spec)
+    var body: String = string_new()
+    let text: StrView = value.text.as_view()
+    match spec.precision
+        Some(p) =>
+            if value.numeric
+                for i in text.len..p
+                    body.push('0')
+                body.push_str(text)
+            else
+                body.push_str(text.take(p))
+        None => body.push_str(text)
+    let fill: i64 = spec.width - body.len()
+    if spec.left
+        out.push_str(body.as_view())
+        for i in 0..fill
+            out.push(' ')
+        return
+    let zero_fill: bool = spec.zero and value.numeric and spec.precision.is_none()
+    for i in 0..fill
+        out.push(if zero_fill then '0' else ' ')
+    out.push_str(body.as_view())
+
+fn digit_at(text: StrView, at: i64) -> bool
+    at < text.len and text.get(at) >= '0' and text.get(at) <= '9'
+
+# A run of decimal digits in a format, and the index after it.
+struct Count
+    value: i64
+    next: i64
+
+fn digits_from(text: StrView, at: i64) -> Count
+    var n: i64 = 0
+    var i: i64 = at
+    while digit_at(text, i)
+        n = n * 10 + (text.get(i) - '0') as i64
+        i += 1
+    Count { value: n, next: i }
+
+# Why a format could not be used.
+enum FormatError
+    Directive(StrView)          # `%` and what followed, with no letter
+
+# Append `format` for `file`, its times in `zone`, to `result`'s output; an escape warning is an
+# error after the output before it.
+fn expand(
+    result: @&ToolOutput, format: StrView, escapes: bool, file: @Described, zone: @TimeZone
+) -> Result<(), FormatError>
+    var i: i64 = 0
+    while i < format.len
+        let b: u8 = format.get(i)
+        if b == '\\' and escapes and i + 1 < format.len
+            i = push_escape(result, format, i + 1)
+            continue
+        if b != '%'
+            result.out.push(b)
+            i += 1
+            continue
+        let start: i64 = i
+        i += 1
+        if i >= format.len
+            result.out.push('%')
+            return Ok(())
+        var spec: Spec = Spec { left: false, zero: false, width: 0, precision: None }
+        while i < format.len and (format.get(i) == '-' or format.get(i) == '0' or format.get(i) == '#' or format.get(i) == '+' or format.get(i) == ' ')
+            if format.get(i) == '-'
+                spec.left = true
+            if format.get(i) == '0'
+                spec.zero = true
+            i += 1
+        let width: Count = digits_from(format, i)
+        spec.width = width.value
+        i = width.next
+        if i < format.len and format.get(i) == '.'
+            let precision: Count = digits_from(format, i + 1)
+            spec.precision = Some(precision.value)
+            i = precision.next
+        var half: u8 = 0
+        if i + 1 < format.len and (format.get(i) == 'H' or format.get(i) == 'L')
+            let next: u8 = format.get(i + 1)
+            if next == 'd' or next == 'r'
+                half = format.get(i)
+                i += 1
+        if i >= format.len
+            return Err(FormatError.Directive(format.slice(start, i)))
+        let letter: u8 = format.get(i)
+        i += 1
+        if letter == '%'
+            result.out.push('%')
+            continue
+        match render(file, half, letter, zone)
+            Some(value) => push_padded(@&result.out, @value, @spec)
+            None => result.out.push('?')
+    Ok(())
+
+fn octal_digit(b: u8) -> bool
+    b >= '0' and b <= '7'
+
+fn hex_digit_value(b: u8) -> Option<u8>
+    if b >= '0' and b <= '9'
+        return Some(b - '0')
+    if b >= 'a' and b <= 'f'
+        return Some(b - 'a' + 10)
+    if b >= 'A' and b <= 'F'
+        return Some(b - 'A' + 10)
+    None
+
+# Append the escape whose letter is at `at`; the index after it.
+fn push_escape(result: @&ToolOutput, format: StrView, at: i64) -> i64
+    let c: u8 = format.get(at)
+    if octal_digit(c)
+        var value: u8 = 0
+        var i: i64 = at
+        while i < format.len and i < at + 3 and octal_digit(format.get(i))
+            value = value *% 8 +% (format.get(i) - '0')
+            i += 1
+        result.out.push(value)
+        return i
+    if c == 'x'
+        var value: u8 = 0
+        var i: i64 = at + 1
+        while i < format.len and i < at + 3
+            match hex_digit_value(format.get(i))
+                Some(d) =>
+                    value = value * 16 + d
+                    i += 1
+                None => break
+        if i == at + 1
+            result.out.push('x')
+        else
+            result.out.push(value)
+        return i
+    match c
+        '\\' => result.out.push('\\')
+        '"' => result.out.push('"')
+        'a' => result.out.push(7)
+        'b' => result.out.push(8)
+        'e' => result.out.push(27)
+        'f' => result.out.push(12)
+        'n' => result.out.push('\n')
+        'r' => result.out.push('\r')
+        't' => result.out.push('\t')
+        'v' => result.out.push(11)
+        _ =>
+            let letter: StrView = format.slice(at, at + 1)
+            var warning: String = string_new()
+            format_into(@&warning, "stat: warning: unrecognized escape '\\{letter}'\n")
+            result.error(warning.as_view())
+            result.out.push(c)
+    at + 1
+
+# The file `name` names, followed through a symlink when `follow`.
+fn describe_file(name: StrView, follow: bool) -> Result<Described, Errno>
+    let st: Stat = if follow then stat(name)? else lstat(name)?
+    var target: Option<String> = None
+    if mode_is_link(st.st_mode)
+        match read_link(name)
+            Ok(t) => target = Some(t)
+            Err(_) => pass
+    let born: Option<i64> = match birth_time(name, follow)
+        Ok(b) => b
+        Err(_) => None
+    Ok(Described { name: name, st: st, target: target, born: born })
+
+# The default report's lines for `file`, its times in `zone`.
+fn full_report(result: @&ToolOutput, file: @Described, zone: @TimeZone) -> Result<(), FormatError>
+    format_into(@&result.out, "  File: {file.name}")
+    match file.target
+        Some(t) => format_into(@&result.out, " -> {t.as_view()}")
+        None => pass
+    result.out.push('\n')
+    expand(result, SIZE_LINE, false, file, zone)?
+    let special: bool = mode_is_char(file.st.st_mode) or mode_is_block(file.st.st_mode)
+    expand(result, if special then SPECIAL_DEVICE_LINE else DEVICE_LINE, false, file, zone)?
+    expand(result, ACCESS_LINES, false, file, zone)
+
+# The report and options in `args`, and the index of the first operand.
+struct Parsed
+    report: Report
+    follow: bool
+    first: i64
+
+fn parse_options(args: Span<StrView>) -> Result<Parsed, StatUsage>
+    var parsed: Parsed = Parsed { report: Report.Full, follow: false, first: args.len }
+    var i: i64 = 1
+    while i < args.len
+        let tok: StrView = args[i]
+        if tok.eq("--")
+            parsed.first = i + 1
+            return Ok(parsed)
+        if not tok.starts_with("-") or tok.eq("-")
+            parsed.first = i
+            return Ok(parsed)
+        i += 1
+        if tok.starts_with("--format=")
+            parsed.report = Report.Format(tok.skip(9))
+            continue
+        if tok.starts_with("--printf=")
+            parsed.report = Report.Printf(tok.skip(9))
+            continue
+        if tok.starts_with("--")
+            match tok
+                "--dereference" => parsed.follow = true
+                "--terse" => parsed.report = Report.Terse
+                "--format" =>
+                    if i >= args.len
+                        return Err(StatUsage.MissingValue("format"))
+                    parsed.report = Report.Format(args[i])
+                    i += 1
+                "--printf" =>
+                    if i >= args.len
+                        return Err(StatUsage.MissingValue("printf"))
+                    parsed.report = Report.Printf(args[i])
+                    i += 1
+                _ => return Err(StatUsage.LongFlag(tok))
+            continue
+        var at: i64 = 1
+        while at < tok.len
+            let c: u8 = tok.get(at)
+            at += 1
+            match c
+                'L' => parsed.follow = true
+                't' => parsed.report = Report.Terse
+                'c' =>
+                    if at < tok.len
+                        parsed.report = Report.Format(tok.skip(at))
+                    else if i < args.len
+                        parsed.report = Report.Format(args[i])
+                        i += 1
+                    else
+                        return Err(StatUsage.MissingValue("c"))
+                    at = tok.len
+                _ => return Err(StatUsage.Flag(tok.slice(at - 1, at)))
+    parsed.first = i
+    Ok(parsed)
+
+# `stat`'s output for `args` (argv, including the program name).
+pub fn stat_collect(args: Span<StrView>) -> ToolOutput
+    let parsed: Parsed = match parse_options(args)
+        Ok(p) => p
+        Err(e) => return ToolOutput.new(EXIT_FAIL, string_new(), e.describe())
+    if parsed.first >= args.len
+        return ToolOutput.new(EXIT_FAIL, string_new(), StatUsage.NoOperand.describe())
+    let zone: TimeZone = local_zone()
+    var result: ToolOutput = ToolOutput.empty()
+    for i in parsed.first..args.len
+        let name: StrView = args[i]
+        let file: Described = match describe_file(name, parsed.follow)
+            Ok(d) => d
+            Err(e) =>
+                let shown: String = shell_quote(name)
+                var line: String = string_new()
+                format_into(@&line, "stat: cannot statx {shown.as_view()}: {e.message()}\n")
+                result.error(line.as_view())
+                result.status = EXIT_FAIL
+                continue
+        let done: Result<(), FormatError> = match parsed.report
+            Full => full_report(@&result, @file, @zone)
+            Terse => expand(@&result, TERSE_FORMAT, false, @file, @zone)
+            Format(f) =>
+                let r: Result<(), FormatError> = expand(@&result, f, false, @file, @zone)
+                if r.is_ok()
+                    result.out.push('\n')
+                r
+            Printf(f) => expand(@&result, f, true, @file, @zone)
+        match done
+            Ok(_) => pass
+            Err(e) =>
+                match e
+                    Directive(text) =>
+                        var line: String = string_new()
+                        format_into(@&line, "stat: '{text}': invalid directive\n")
+                        result.error(line.as_view())
+                        result.status = EXIT_FAIL
+                        break
+    result

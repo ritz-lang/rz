@@ -57,6 +57,9 @@ PINS = {
     # hands out *X509Certificate slots by bump allocation; munmap(span) is
     # its release, the ritzlib.mapping pair of mmap_anon.
     "cryptosec": 1,
+    # coreutils: ritzlib.time's sleep x1, src/sleep.ritz: the sleep tool's own
+    # wait. sleep(Duration) is time's API, exempt only for being a free fn.
+    "coreutils": 1,
     # dash: ritzlib.process.exec x1, test/test_tty.ritz: the TUI test forks a
     # child and execs the built binary on a pty slave, as mausoleum's tests do;
     # ritzlib.process.exec is that process boundary.

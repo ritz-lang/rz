@@ -984,6 +984,11 @@ fn emit_match_arm_body(s: *EmitterState, arm: *MatchArm, scrut_reg: i32, scrut_s
             arm_ty = call_result_struct_name(s, arm.body)
         if unnamed(arm_ty)
             arm_ty = member_field_arm_type(s, arm.body)   # AGAST #4926
+        # `make(1)?`: the struct its Ok/Some payload is.
+        if unnamed(arm_ty)
+            let pay_st: *StructDef = try_payload_struct(s, arm.body)
+            if pay_st != null
+                arm_ty = pay_st.name
         # AGAST #2950: `*r` with `r: @C` / `@&C` / `*C` loads the %C
         # deref_pointee_struct_name names; the phi was i64 over it.
         if unnamed(arm_ty) and arm.body.kind == ExprKind.Unary and arm.body.op == OpKind.Deref
@@ -2182,6 +2187,43 @@ fn match_traps_no_variant(s: *EmitterState, arms: *MatchArm, enum_name: StrView)
 pub fn emit_match(s: *EmitterState, scrutinee: *Expr, arms: *MatchArm, span: SrcSpan) -> i32
     emit_match_into(s, scrutinee, arms, span, null)
 
+# The carrier `expr?` unwraps: the inner expression's declared type, else the
+# enclosing fn's return type when the inner is opaque (same type by
+# definition of `?`).
+pub fn try_carrier_name(s: *EmitterState, inner: *Expr) -> StrView
+    match resolve_scrutinee_enum(s, inner)
+        Some(inner_sv) =>
+            return inner_sv
+        None => pass
+    # AGAST #3238: a method's Result is its FnDef's, not the fn's: `r.rd()?`
+    # in a `-> Result<P, E>` fn spilled a `%Result$u32$E` as `%Result$P$E`.
+    let carrier: StrView = try_method_carrier(s, inner)
+    if carrier.len > 0
+        return carrier
+    s.fcx.ret_type_name
+
+# The struct `e` (`x?`) unwraps to, or null when its Ok/Some payload is no
+# struct. Emits nothing.
+pub fn try_payload_struct(s: *EmitterState, e: *Expr) -> *StructDef
+    if e == null or e.kind != ExprKind.Try or e.left == null
+        return null
+    let pay_sv: StrView = tagged_enum_payload_named(s, try_carrier_name(s, e.left), 1)
+    if unnamed(pay_sv)
+        return null
+    find_struct(s, pay_sv)
+
+# The scrutinee's integer type, or TypeKind.NarrowUnknown. The emitter's
+# narrowing has no Sema to type a method call, so `x.m()` is the return
+# type of the method it dispatches to: `match text.get(i)` reads a u8.
+fn match_scrutinee_int(s: *EmitterState, scrutinee: *Expr) -> TypeKind
+    let t: TypeKind = narrow_known(narrow_src_type(s, scrutinee))
+    if t != TypeKind.NarrowUnknown or scrutinee.kind != ExprKind.Method
+        return t
+    let fd: *FnDef = bk_method_def(s, scrutinee)
+    if fd == null
+        return t
+    narrow_known(fd.return_type)
+
 # AGAST #3276: a `match` whose value is a whole `[N]T` (a `-> [N]T` tail,
 # `let r = match ...`, `*p = match ...`): with `into` set, each arm stores its
 # own array there and the arms join with no phi (0 is returned), as #2305 does
@@ -2194,7 +2236,7 @@ pub fn emit_match_into(s: *EmitterState, scrutinee: *Expr, arms: *MatchArm, span
     s.fcx.match_scrut_kind = bool_kind(s, scrutinee)
     # AGAST #3358: ... and the same integer type.
     let outer_int: TypeKind = s.fcx.match_scrut_int
-    s.fcx.match_scrut_int = narrow_known(narrow_src_type(s, scrutinee))
+    s.fcx.match_scrut_int = match_scrutinee_int(s, scrutinee)
     # AGAST #1876: ... and whether string arms compare it.
     let outer_str: i32 = s.fcx.match_scrut_str
     s.fcx.match_scrut_str = match_scrutinee_is_strview(s, scrutinee)

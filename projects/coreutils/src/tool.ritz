@@ -7,6 +7,7 @@ import ritzlib.errno { Errno }
 import ritzlib.fd { fd_stdin }
 import ritzlib.fs { read_file }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { eprints, prints }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
 import ritzlib.string { String, string_new }
@@ -18,12 +19,55 @@ pub const EXIT_USAGE: i32 = 2
 
 const DEFAULT_LINES: i64 = 10
 const STDIN_PATH: StrView = "-"
+pub const KIB: i64 = 1024
+const HUMAN_UNITS: StrView = "KMGTPE"
 
-# What a tool prints, and the status it returns.
+# Where one error went: the stdout written before it, and where its text
+# starts in `err`.
+struct ErrorMark
+    out_len: i64
+    err_len: i64
+
+# What a tool prints, and the status it returns. Errors written with
+# `error` keep their place after the output before them; text pushed onto
+# `err` directly is printed ahead of all output.
 pub struct ToolOutput
     status: i32
     out: String
     err: String
+    marks: Vec<ErrorMark>       # in order of writing
+
+impl ToolOutput
+    # `status` with `out` and `err`, the errors ahead of the output.
+    pub fn new(status: i32, out: String, err: String) -> ToolOutput
+        ToolOutput { status: status, out: out, err: err, marks: vec_new<ErrorMark>() }
+
+    # Nothing written yet, status 0.
+    pub fn empty() -> ToolOutput
+        ToolOutput.new(EXIT_OK, string_new(), string_new())
+
+    # Append `text` to the errors, after everything already in `out`: a GNU
+    # tool flushes stdout before each error, so this is where it shows.
+    pub fn error(self: @&ToolOutput, text: StrView)
+        self.marks.push(ErrorMark { out_len: self.out.len(), err_len: self.err.len() })
+        self.err.push_str(text)
+
+    # Write the error `{which}: {path}: {why}` after the output so far,
+    # naming standard input "stdin".
+    pub fn read_error(self: @&ToolOutput, which: StrView, path: StrView, e: Errno)
+        let shown: StrView = if path.eq(STDIN_PATH) then "stdin" else path
+        let why: StrView = e.message()
+        var line: String = string_new()
+        format_into(@&line, "{which}: {shown}: {why}\n")
+        self.error(line.as_view())
+
+    # A run that failed to read `path` and wrote nothing else: the read error
+    # and status 1.
+    pub fn read_failed(which: StrView, path: StrView, e: Errno) -> ToolOutput
+        var result: ToolOutput = ToolOutput.empty()
+        result.read_error(which, path, e)
+        result.status = EXIT_FAIL
+        result
 
 # True when argv (the program name at index 0) asks for help: `-h` or
 # `--help` as its first argument.
@@ -35,7 +79,81 @@ pub fn wants_help(args: Span<StrView>) -> bool
 pub fn help_output(usage: StrView) -> ToolOutput
     var out: String = string_new()
     out.push_str(usage)
-    ToolOutput { status: EXIT_OK, out: out, err: string_new() }
+    ToolOutput.new(EXIT_OK, out, string_new())
+
+# Which stream a piece of a tool's output goes to.
+pub enum Stream
+    Out
+    Err
+
+# A run of bytes for one stream; `text` views the ToolOutput it came from.
+pub struct Piece
+    stream: Stream
+    text: StrView
+
+impl ToolOutput
+    # The output in the order a GNU tool writes it: unmarked errors, then
+    # the output up to each marked error and that error, then the rest of
+    # the output. Empty pieces are left out.
+    pub fn pieces(self: @ToolOutput) -> Vec<Piece>
+        let out: StrView = self.out.as_view()
+        let err: StrView = self.err.as_view()
+        var pieces: Vec<Piece> = vec_new<Piece>()
+        var lead: i64 = err.len
+        if self.marks.len() > 0
+            lead = self.marks.get(0).err_len
+        push_piece(@&pieces, Stream.Err, err.take(lead))
+        var out_at: i64 = 0
+        for i in 0..self.marks.len()
+            let mark: ErrorMark = self.marks.get(i)
+            var err_end: i64 = err.len
+            if i + 1 < self.marks.len()
+                err_end = self.marks.get(i + 1).err_len
+            push_piece(@&pieces, Stream.Out, out.slice(out_at, mark.out_len))
+            push_piece(@&pieces, Stream.Err, err.slice(mark.err_len, err_end))
+            out_at = mark.out_len
+        push_piece(@&pieces, Stream.Out, out.skip(out_at))
+        pieces
+
+fn push_piece(pieces: @&Vec<Piece>, stream: Stream, text: StrView)
+    if not text.is_empty()
+        pieces.push(Piece { stream: stream, text: text })
+
+# Print `result` as `pieces` orders it, and give its status for `main` to
+# return.
+pub fn print_output(result: ToolOutput) -> i32
+    let pieces: Vec<Piece> = result.pieces()
+    for i in 0..pieces.len()
+        let piece: Piece = pieces.get(i)
+        match piece.stream
+            Out => prints(piece.text)
+            Err => eprints(piece.text)
+    result.status
+
+# `bytes` in GNU's -h form: bytes under 1024, else one decimal below ten
+# units and whole units from ten, every step rounded up.
+pub fn human_size(bytes: i64) -> String
+    var out: String = string_new()
+    if bytes < KIB
+        out.push_i64(bytes)
+        return out
+    var unit: i64 = KIB
+    var at: i64 = 0
+    while at + 1 < HUMAN_UNITS.len and bytes / unit >= KIB
+        unit = unit * KIB
+        at += 1
+    let tenths: i64 = (bytes * 10 + unit - 1) / unit
+    if tenths < 100
+        let whole: i64 = tenths / 10
+        let frac: i64 = tenths % 10
+        format_into(@&out, "{whole}.{frac}{HUMAN_UNITS.slice(at, at + 1)}")
+        return out
+    let units: i64 = (bytes + unit - 1) / unit
+    if units >= KIB and at + 1 < HUMAN_UNITS.len
+        format_into(@&out, "1.0{HUMAN_UNITS.slice(at + 1, at + 2)}")
+        return out
+    format_into(@&out, "{units}{HUMAN_UNITS.slice(at, at + 1)}")
+    out
 
 # Why a line-window flag was refused.
 pub enum ArgError
@@ -77,11 +195,6 @@ pub fn input_paths(args: Span<StrView>, from: i64) -> Vec<StrView>
         paths.push(STDIN_PATH)
     paths
 
-# Append `{which}: {path}: {why}` to `err`, naming standard input "stdin".
-pub fn report_read_error(err: @&String, which: StrView, path: StrView, e: Errno)
-    let shown: StrView = if path.eq(STDIN_PATH) then "stdin" else path
-    let why: StrView = e.message()
-    format_into(err, "{which}: {shown}: {why}\n")
 
 fn parse_count(text: StrView) -> Result<i64, ArgError>
     match text.parse_i64()
@@ -126,19 +239,17 @@ pub fn run_lines(
 ) -> ToolOutput
     if wants_help(args)
         return help_output(usage)
-    var out: String = string_new()
-    var err: String = string_new()
     let window: Window = match parse_window(args)
         Ok(w) => w
-        Err(e) => return ToolOutput { status: EXIT_USAGE, out: out, err: e.describe(which) }
-    var status: i32 = EXIT_OK
+        Err(e) => return ToolOutput.new(EXIT_USAGE, string_new(), e.describe(which))
+    var result: ToolOutput = ToolOutput.empty()
     let paths: Vec<StrView> = input_paths(args, window.files_at)
     for i in 0..paths.len()
         let path: StrView = paths.get(i)
         match read_input(path)
             Ok(text) =>
-                out.push_str(keep(text.as_view(), window.count))
+                result.out.push_str(keep(text.as_view(), window.count))
             Err(e) =>
-                report_read_error(@&err, which, path, e)
-                status = EXIT_FAIL
-    ToolOutput { status: status, out: out, err: err }
+                result.read_error(which, path, e)
+                result.status = EXIT_FAIL
+    result

@@ -1,0 +1,209 @@
+# ln: make links between files.
+#
+# `ln TARGET LINK` names TARGET a second time as LINK; `ln TARGET... DIR`
+# (or `-t DIR TARGET...`) makes each link in DIR under the target's own
+# name, and `ln TARGET` makes it here. `-s` makes symbolic links, whose
+# text is TARGET as given. `-f` replaces a link name that is taken, `-n`
+# treats a LINK that is a symbolic link to a directory as a name to
+# replace, not a directory to link into, and `-T` never links into a
+# directory. `-v` names each link made. Messages are GNU's.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { lstat, mode_is_dir, mode_is_link, path_basename, path_join, hard_link, stat, symlink, unlink }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import coreutils.gnu_args { CommandLine, FlagDef, gnu_usage_error, read_flags }
+import coreutils.tool { EXIT_FAIL, ToolOutput, help_output, wants_help }
+
+const LN_USAGE: StrView = "ln: make links\nusage: ln [-sfnTv] TARGET LINK | ln [-sfnv] TARGET... DIR | ln [-sfnv] -t DIR TARGET...\n"
+const HERE: StrView = "."
+const READ_ONLY_FS: i32 = 30            # EROFS, which Errno has no variant for
+const QUOTA_EXCEEDED: i32 = 122         # EDQUOT
+
+const FLAG_FORCE: i64 = 0
+const FLAG_NO_DEREFERENCE: i64 = 1
+const FLAG_SYMBOLIC: i64 = 2
+const FLAG_TARGET_DIRECTORY: i64 = 3
+const FLAG_NO_TARGET_DIRECTORY: i64 = 4
+const FLAG_VERBOSE: i64 = 5
+
+# Indexed by the FLAG_ constants.
+const LN_FLAGS: [6]FlagDef = [
+    FlagDef { short: 'f', long: "force", takes_value: false },
+    FlagDef { short: 'n', long: "no-dereference", takes_value: false },
+    FlagDef { short: 's', long: "symbolic", takes_value: false },
+    FlagDef { short: 't', long: "target-directory", takes_value: true },
+    FlagDef { short: 'T', long: "no-target-directory", takes_value: false },
+    FlagDef { short: 'v', long: "verbose", takes_value: false }
+]
+
+struct LinkFlags
+    symbolic: bool
+    force: bool
+    verbose: bool
+
+fn failed(err: String) -> ToolOutput
+    ToolOutput.new(EXIT_FAIL, string_new(), err)
+
+# Whether `e` is one a hard link's message names only the new link for,
+# as GNU's does when the target plays no part in the failure.
+fn names_only_the_link(e: Errno) -> bool
+    e.code() == Errno.Exist.code() or e.code() == Errno.NoSpc.code() or e.code() == READ_ONLY_FS or e.code() == QUOTA_EXCEEDED
+
+# Report the failed link `dest` to `source`.
+fn report_link_error(result: @&ToolOutput, source: StrView, dest: StrView, flags: @LinkFlags, e: Errno)
+    let why: StrView = e.message()
+    if flags.symbolic
+        if source.is_empty()
+            var message: String = string_new()
+            format_into(@&message, "ln: failed to create symbolic link '{dest}' -> '': {why}\n")
+            result.error(message.as_view())
+        else
+            var message: String = string_new()
+            format_into(@&message, "ln: failed to create symbolic link '{dest}': {why}\n")
+            result.error(message.as_view())
+    else if names_only_the_link(e)
+        var message: String = string_new()
+        format_into(@&message, "ln: failed to create hard link '{dest}': {why}\n")
+        result.error(message.as_view())
+    else
+        var message: String = string_new()
+        format_into(@&message, "ln: failed to create hard link '{dest}' => '{source}': {why}\n")
+        result.error(message.as_view())
+
+# Clear a taken `dest` for -f. False, reported, when it can't or mustn't be.
+fn clear_for_force(source: StrView, dest: StrView, flags: @LinkFlags, result: @&ToolOutput) -> bool
+    let taken = match lstat(dest)
+        Ok(st) => st
+        Err(_) => return true
+    if mode_is_dir(taken.st_mode)
+        var message: String = string_new()
+        format_into(@&message, "ln: {dest}: cannot overwrite directory\n")
+        result.error(message.as_view())
+        return false
+    if not flags.symbolic
+        match lstat(source)
+            Ok(src) =>
+                if src.st_dev == taken.st_dev and src.st_ino == taken.st_ino
+                    var message: String = string_new()
+                    format_into(@&message, "ln: '{source}' and '{dest}' are the same file\n")
+                    result.error(message.as_view())
+                    return false
+            Err(_) => pass
+    match unlink(dest)
+        Ok(_) => true
+        Err(e) =>
+            var message: String = string_new()
+            format_into(@&message, "ln: cannot remove '{dest}': {e.message()}\n")
+            result.error(message.as_view())
+            false
+
+# Make `dest` a link to `source`.
+fn link_one(source: StrView, dest: StrView, flags: @LinkFlags, result: @&ToolOutput) -> bool
+    if not flags.symbolic
+        match lstat(source)
+            Ok(st) =>
+                if mode_is_dir(st.st_mode)
+                    var message: String = string_new()
+                    format_into(@&message, "ln: {source}: hard link not allowed for directory\n")
+                    result.error(message.as_view())
+                    return false
+            Err(e) =>
+                var message: String = string_new()
+                format_into(@&message, "ln: failed to access '{source}': {e.message()}\n")
+                result.error(message.as_view())
+                return false
+    if flags.force and not clear_for_force(source, dest, flags, result)
+        return false
+    let made = if flags.symbolic then symlink(source, dest) else hard_link(source, dest)
+    match made
+        Ok(_) =>
+            if flags.verbose
+                let arrow: StrView = if flags.symbolic then "->" else "=>"
+                format_into(@&result.out, "'{dest}' {arrow} '{source}'\n")
+            true
+        Err(e) =>
+            report_link_error(result, source, dest, flags, e)
+            false
+
+# Link each of `sources` into directory `dir` under its own name.
+fn link_into(sources: Span<StrView>, dir: StrView, flags: @LinkFlags) -> ToolOutput
+    var result: ToolOutput = ToolOutput.empty()
+    for i in 0..sources.len
+        let dest: String = path_join(dir, path_basename(sources[i]))
+        if not link_one(sources[i], dest.as_view(), flags, @&result)
+            result.status = EXIT_FAIL
+    result
+
+# Whether `last` is a directory to link into: one, through a link unless
+# -n says a link is a name.
+fn is_target_dir(last: StrView, no_dereference: bool) -> bool
+    if no_dereference
+        match lstat(last)
+            Ok(st) =>
+                if mode_is_link(st.st_mode)
+                    return false
+            Err(_) => return false
+    match stat(last)
+        Ok(st) => mode_is_dir(st.st_mode)
+        Err(_) => false
+
+# `ln`'s output for `args` (argv, including the program name).
+pub fn ln_collect(args: Span<StrView>) -> ToolOutput
+    if wants_help(args)
+        return help_output(LN_USAGE)
+    let line: CommandLine = match read_flags(args.from(1), @LN_FLAGS)
+        Ok(l) => l
+        Err(e) => return failed(e.describe("ln"))
+    let flags: LinkFlags = LinkFlags {
+        symbolic: line.has(FLAG_SYMBOLIC),
+        force: line.has(FLAG_FORCE),
+        verbose: line.has(FLAG_VERBOSE)
+    }
+    let operands: Span<StrView> = span_from_vec<StrView>(@line.operands)
+    match line.value(FLAG_TARGET_DIRECTORY)
+        Some(dir) =>
+            match stat(dir)
+                Ok(st) =>
+                    if not mode_is_dir(st.st_mode)
+                        var err: String = string_new()
+                        format_into(@&err, "ln: target '{dir}' is not a directory\n")
+                        return failed(err)
+                Err(e) =>
+                    var err: String = string_new()
+                    format_into(@&err, "ln: failed to access '{dir}': {e.message()}\n")
+                    return failed(err)
+            if operands.len == 0
+                return failed(gnu_usage_error("ln", "missing file operand"))
+            return link_into(operands, dir, @flags)
+        None => pass
+    if operands.len == 0
+        return failed(gnu_usage_error("ln", "missing file operand"))
+    if line.has(FLAG_NO_TARGET_DIRECTORY)
+        if operands.len == 1
+            var why: String = string_new()
+            format_into(@&why, "missing destination file operand after '{operands[0]}'")
+            return failed(gnu_usage_error("ln", why.as_view()))
+        if operands.len > 2
+            var why: String = string_new()
+            format_into(@&why, "extra operand '{operands[2]}'")
+            return failed(gnu_usage_error("ln", why.as_view()))
+    else if operands.len == 1
+        return link_into(operands, HERE, @flags)
+    else
+        let last: StrView = operands[operands.len - 1]
+        let sources: Span<StrView> = operands.slice(0, operands.len - 1)
+        if is_target_dir(last, line.has(FLAG_NO_DEREFERENCE))
+            return link_into(sources, last, @flags)
+        if operands.len > 2
+            var err: String = string_new()
+            match stat(last)
+                Ok(_) => format_into(@&err, "ln: target '{last}': {Errno.NotDir.message()}\n")
+                Err(e) => format_into(@&err, "ln: target '{last}': {e.message()}\n")
+            return failed(err)
+    var result: ToolOutput = ToolOutput.empty()
+    if not link_one(operands[0], operands[1], @flags, @&result)
+        result.status = EXIT_FAIL
+    result

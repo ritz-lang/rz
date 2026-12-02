@@ -29,7 +29,10 @@
 # the child's EOF (or the caller's) never arrives.
 #
 # memory_limit(bytes) caps the child's address space (RLIMIT_AS) before it
-# execs; it is Linux-only (Harland spawn is Err(Other(38)) with a limit set).
+# execs; it is Linux-only (Harland spawn is Err(NoSys) with a limit set).
+# environment(entries) gives the child exactly those "KEY=VALUE" entries
+# instead of the caller's; it is Linux-only too, since Harland's spawn gives
+# every process the kernel's environment (Err(NoSys) when set).
 #
 # The child gets exactly fds 0-2 as set, and no other fd of the caller's: on
 # Harland a spawned child has only those; on Linux ritzlib.fd's pipe() makes
@@ -38,7 +41,8 @@
 # file fd is Err(BadF)).
 #
 # Errors: Err(NoEnt) / Err(Acces) / Err(NoExec) for a program that can't run
-# (on Linux, checked before the fork, so they are not an exit 127), Err(BadF)
+# (on Linux, checked before the fork, so they are not an exit 127; a
+# directory is Err(Acces), as execve(2) says), Err(BadF)
 # for a stream fd that is closed or not usable, Err(NoMem). wait() is the
 # exit code; a child killed by signal n is 128 + n, as a shell reports it.
 #
@@ -61,7 +65,7 @@ import ritzlib.option
 import ritzlib.result
 pub import ritzlib.errno
 import ritzlib.os.env
-import ritzlib.fs { access }
+import ritzlib.fs { access, is_dir }
 
 # Where the child's fds 0, 1 and 2 come from: each the caller's fd it gets.
 # Also Harland's spawn_io record (the kernel's fs/syscall.ritz SpawnStdio):
@@ -77,6 +81,7 @@ pub struct Command
     args: Span<StrView>
     stdio: SpawnStdio
     memory_limit_bytes: i64    # 0: no limit (Linux only)
+    env: Option<Span<StrView>> # None: the caller's environment (Linux only)
 
 # A started program: wait() collects its exit code, once.
 pub struct Child
@@ -91,6 +96,7 @@ pub fn command(path: StrView, args: Span<StrView>) -> Command
         args: args,
         stdio: SpawnStdio { stdin: 0, stdout: 1, stderr: 2 },
         memory_limit_bytes: 0,
+        env: None,
     }
 
 # Methods (S-IMPL-1): a Command is the subject of its setup and its spawn.
@@ -109,16 +115,25 @@ impl Command
 
     # Cap the child's address space at `bytes` (RLIMIT_AS, soft and hard)
     # before it execs. A child that reaches the cap fails its next allocation;
-    # it does not get more. Linux only: spawn returns Err(Other(38)) on Harland
+    # it does not get more. Linux only: spawn returns Err(NoSys) on Harland
     # when a limit is set, so a capped child is never run uncapped.
     pub fn memory_limit(self: @&Command, bytes: i64)
         self.memory_limit_bytes = bytes
+
+    # Give the child exactly `entries` ("KEY=VALUE" views, which must outlive
+    # the spawn) as its environment, not the caller's. Linux only: spawn
+    # returns Err(NoSys) on Harland when it is set, so a child never runs
+    # with an environment it was not given.
+    pub fn environment(self: @&Command, entries: Span<StrView>)
+        self.env = Some(entries)
 
     # Start the program; it runs alongside the caller. Ok(the Child), or the
     # Errno it could not start with (see the module header).
     pub fn spawn(self: @Command) -> Result<Child, Errno>
         if self.stdio.stdin < 0 or self.stdio.stdout < 0 or self.stdio.stderr < 0
             return Err(Errno.BadF)
+        if is_dir(self.path)
+            return Err(Errno.Acces)
         var argv: CStrVec = cstr_vec(self.args)
         if not argv.ok
             return Err(Errno.NoMem)
@@ -126,7 +141,7 @@ impl Command
         let pathp: *u8 = path.as_ptr()
         if pathp == null
             return Err(Errno.NoMem)
-        command_start(pathp, @&argv, self.args.len, self.stdio, self.memory_limit_bytes)
+        command_start(pathp, @&argv, self.args.len, self.stdio, self.memory_limit_bytes, self.env)
 
 impl Child
     # The child's process id.
@@ -168,9 +183,11 @@ impl Child
 # find_command / find_command_in -> Option<String>
 # ============================================================================
 
-# The directories searched when $PATH is unset or empty. Harland's programs
-# are in /bin, and its processes get no PATH (AGAST #4959).
-const COMMAND_DEFAULT_PATH: StrView = "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
+# The directories searched when $PATH is unset or empty, in $PATH form:
+# find_command uses it, and so does a caller that searches another
+# environment's PATH with find_command_in. Harland's programs are in /bin,
+# and its processes get no PATH (AGAST #4959).
+pub const COMMAND_DEFAULT_PATH: StrView = "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
 
 # Resolve `name` against `path`, a ':'-separated directory list in $PATH form.
 #
@@ -259,12 +276,16 @@ fn command_start(
     argv: @&CStrVec,
     argc: i64,
     stdio: SpawnStdio,
-    memory_limit_bytes: i64
+    memory_limit_bytes: i64,
+    env: Option<Span<StrView>>
 ) -> Result<Child, Errno>
     let acc: i32 = sys_access(path, X_OK)
     if acc < 0
         return Err(errno_from_raw(acc))
-    var envp: CStrVec = cstr_vec(env_iter())
+    let entries: Span<StrView> = match env
+        Some(given) => given
+        None => env_iter()
+    var envp: CStrVec = cstr_vec(entries)
     if not envp.ok
         return Err(Errno.NoMem)
     let pid: i32 = sys_fork()
@@ -333,10 +354,13 @@ fn command_start(
     argv: @&CStrVec,
     argc: i64,
     stdio: SpawnStdio,
-    memory_limit_bytes: i64
+    memory_limit_bytes: i64,
+    env: Option<Span<StrView>>
 ) -> Result<Child, Errno>
     if memory_limit_bytes > 0
-        return Err(Errno.Other(38))     # ENOSYS: no setrlimit on Harland
+        return Err(Errno.NoSys)        # no setrlimit on Harland
+    if env.is_some()
+        return Err(Errno.NoSys)        # spawn_io takes no environment
     var rec: SpawnStdio = stdio
     let rc: i64 = syscall4(SYS_SPAWN_IO, path as i64, argv.ptrs.as_ptr() as i64, argc, @rec as i64)
     if rc < 0

@@ -182,8 +182,8 @@ the Linux one `X.linux` (coreutils, rzsh, ls); others do the reverse with
   fixtures spawned from `/test`;
 - boot-test inits used by harland's scripts: `ritz_check`,
   `toolchain_check`, `src_check`;
-- programs that belong to other projects: `cat`, `echo`, `mkdir`, `ps`
-  (coreutils), `ping`, `udp-send`, `udp-recv`, `udp-echo`, `ifconfig`, `ip`
+- programs that belong to other projects: `cat`, `mkdir` (coreutils;
+  `echo` and `ps` have moved there), `ping`, `udp-send`, `udp-recv`, `udp-echo`, `ifconfig`, `ip`
   (harland's ring-3 net tools), `dig` (projects/dns), `jamz` (an HDA demo);
 - the Harland linker scripts, which eleven other packages reference as
   `../indium/user/linker_pie.ld`;
