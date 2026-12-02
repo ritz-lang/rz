@@ -96,6 +96,22 @@ has "$out" "^MERGED +r2 " "r2 merged"; has "$out" "^MERGED +r4 " "r4 merged"
 [[ "$(git -C "$M" log -1 --format=%s origin/main)" == "r4: change c" ]] \
     && ok "commit messages kept" || bad "commit messages kept"
 
+# 2b. Budget-only is terminal (rz-iterate SKILL, "Gate coverage"): EXIT=2
+# with ci_local's "⚠ BUDGET ... (correctness passed)" line and no failed
+# step lands; the same exit with a failed step is a red gate.
+fetch; s2b="$(room r2b h BH)"; git -C "$M" checkout -q main
+bash "$TR" build "r2b:$s2b" >/dev/null 2>&1
+log="$(RZ_FAKE_EXIT=2 bash "$TR" gate)"
+printf '⚠ BUDGET: 1 step(s) over the test budget (correctness passed):\n  - [tools-tests] tools/ unit tests (exit 6)\n' >> "$log"
+out="$(bash "$TR" land "$log" 2>&1)"
+has "$out" "^MERGED +r2b " "a budget-only gate lands (SKILL: terminal)"
+fetch; s2c="$(room r2c g BG)"; git -C "$M" checkout -q main
+bash "$TR" build "r2c:$s2c" >/dev/null 2>&1
+log="$(RZ_FAKE_EXIT=2 bash "$TR" gate)"
+printf '⚠ BUDGET: 1 step(s) over the test budget (correctness passed):\n✗ 1 step(s) failed:\n  - [bootstrap] Regression harness self-tests (exit 2)\n' >> "$log"
+out="$(bash "$TR" land "$log" 2>&1)"
+has "$out" "did not pass" "a red gate with a budget line still refuses"
+
 # 3. Room mistakes: branch tip isn't the REAP SHA; two commits.
 fetch; s5="$(room r5 d D5)"; room r5 d D5b >/dev/null
 s6a="$(room r6 b B6)"; echo more >> "$M/b"; git -C "$M" commit -qam "r6: two"

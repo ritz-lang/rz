@@ -1664,8 +1664,19 @@ cmd_land() {
     if [[ -n "$log" ]]; then
         [[ "$lsha" == "$tip" ]] \
             || die "gate log is for another commit (${lsha:0:12}), not a train tip (train 1's is $(use_slot "${q[0]}"; field TIP "$(state)" | cut -c1-12))"
-        [[ "$(sed -n 's/^EXIT=//p' "$log" | tail -1)" == 0 ]] \
-            || die "gate did not pass ($(grep '^EXIT=' "$log" | tail -1 || echo 'no verdict'))"
+        gate_rc="$(sed -n 's/^EXIT=//p' "$log" | tail -1)"
+        if [[ "$gate_rc" != 0 ]]; then
+            # Budget-only is terminal (rz-iterate SKILL, "Gate coverage"): every
+            # step ran, ci_local printed the "⚠ BUDGET ... (correctness passed)"
+            # line and no step failed.  Land it like a pass, as the skill says.
+            if { [[ "$gate_rc" == 2 || "$gate_rc" == 6 ]]; } \
+               && grep -q '^⚠ BUDGET: .*(correctness passed)' "$log" \
+               && ! grep -q '^✗ [0-9][0-9]* step(s) failed:' "$log"; then
+                echo "budget-only gate (EXIT=$gate_rc): landing" >&2
+            else
+                die "gate did not pass ($(grep '^EXIT=' "$log" | tail -1 || echo 'no verdict'))"
+            fi
+        fi
     else
         [[ "$(field GATE "$st")" != needed ]] || die "gate needed: pass the gate log"
     fi
