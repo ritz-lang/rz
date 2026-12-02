@@ -24,6 +24,13 @@ glyphs leave the terminal a tiny grid. Prints `FRAME <seconds>` when the
 splash is first seen, `RESOLUTION WxH` with it, and `PASS` when the
 scrollback has shown the earlier line. Exit 0 pass; 1 a phase failed; 3 QEMU
 could not be started.
+
+`--vkcube` runs the guest-surface scenario instead: after login, `vkcube`
+splits the screen into the terminal and the cube, the tile is read back by
+its face colours, `Ctrl-T` swaps the split and must move and shrink the
+cube into the new pane, and two screendumps a second apart must differ, so
+the cube is turning. Prints `VK SPLIT`, `VK RESIZED`, `VK SPIN turned` and
+`PASS`.
 """
 
 from __future__ import annotations
@@ -41,6 +48,7 @@ FBCON_TOOLS = HERE.parents[1] / "harland" / "tools"
 FONT_SRC = ROOT / "projects" / "prism" / "src" / "session" / "font.ritz"
 FONT_DATA_SRC = ROOT / "projects" / "prism" / "src" / "session" / "font_data.ritz"
 TILE_SRC = ROOT / "projects" / "prism" / "src" / "session" / "tile.ritz"
+LAYOUT_SRC = ROOT / "projects" / "prism" / "src" / "session" / "layout.ritz"
 sys.path.insert(0, str(FBCON_TOOLS))
 
 import fbcon_screen  # noqa: E402
@@ -93,6 +101,15 @@ SLEEP_LINE = "s l e e p spc 1 0 0"
 SLEEP_TEXT = "rzsh> sleep 100"
 CTRL_C = "ctrl-c"
 UP = "up"
+# The guest surface (`--vkcube`): the line that splits the screen, the
+# resize key that swaps the split, and how long the spin must be seen over.
+VKCUBE = "v k c u b e ret"
+VK_RESIZE = "ctrl-t"
+VK_SPIN_HOLD_S = 1.2
+# The stacked pane's cube is under this fraction of the side-by-side one's.
+# (The cube's silhouette grows up to sqrt(2) as it turns, so the two frames
+# are not exactly half.)
+VK_EXTENT_RATIO = 0.85
 # How long to wait after Enter before the first Ctrl-C, so the command is
 # running on its pty rather than still queued for the session's reader.
 CTRL_C_DELAY_S = 0.7
@@ -143,7 +160,14 @@ def load_tile(src: Path = TILE_SRC) -> tuple[int, int]:
     return margin, pad
 
 
+def load_gap(src: Path = LAYOUT_SRC) -> int:
+    """The space the split leaves between two tiles, in screen pixels."""
+    text = src.read_text()
+    return int(re.search(r"pub const GAP: i64 = (\d+)", text).group(1))
+
+
 MARGIN, PAD = load_tile()
+GAP = load_gap()
 
 
 def tile_origin(width: int, height: int) -> tuple[int, int]:
@@ -163,6 +187,35 @@ def grid_size(width: int, height: int, cw: int, ch: int) -> tuple[int, int]:
 def pixel(rgb: bytes, width: int, x: int, y: int) -> tuple[int, int, int]:
     i = (y * width + x) * 3
     return rgb[i], rgb[i + 1], rgb[i + 2]
+
+
+def pane_rect(layout: str, index: int, width: int, height: int) -> tuple[int, int, int, int]:
+    """The outer rect of pane `index`, as session/layout.ritz computes it."""
+    margin = min(MARGIN, min(width, height) // 4)
+    x0, y0 = margin, margin
+    area_w = max(width - 2 * margin, 1)
+    area_h = max(height - 2 * margin, 1)
+    if layout == "single":
+        return x0, y0, area_w, area_h
+    if layout == "columns":
+        usable = max(area_w - GAP, 1)
+        first = usable // 2
+        second = usable - first
+        if index <= 0:
+            return x0, y0, first, area_h
+        return x0 + first + GAP, y0, second, area_h
+    usable = max(area_h - GAP, 1)
+    first = usable // 2
+    second = usable - first
+    if index <= 0:
+        return x0, y0, area_w, first
+    return x0, y0 + first + GAP, area_w, second
+
+
+def content_rect(rect: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    """The pane inset by the tile's PAD, as session/layout.ritz does."""
+    x, y, w, h = rect
+    return x + PAD, y + PAD, max(w - 2 * PAD, 0), max(h - 2 * PAD, 0)
 
 
 def screen_is_large_enough(width: int, height: int) -> bool:
@@ -198,17 +251,57 @@ def decode(
     rgb: bytes,
     face: tuple[int, int, dict[int, str]],
 ) -> list[str]:
-    """Session text. Scale matches the painter: 2 at width >= 640. Each
-    glyph pixel is read at the top-left of its scaled block, where the
-    painter wrote its coverage. A cell's own light and dark extremes set the
-    threshold, so anti-aliased edges and reverse video both read cleanly.
-    The grid starts at the tile's inner origin, not the screen's."""
+    """Session text on the whole-screen tile. The grid starts at the tile's
+    inner origin, not the screen's."""
     font_w, font_h, glyphs = face
     scale = 2 if width >= SCALE_AT else 1
     cw = font_w * scale
     ch = font_h * scale
     cols, rows = grid_size(width, height, cw, ch)
     ox, oy = tile_origin(width, height)
+    return decode_grid(width, height, rgb, face, ox, oy, cw, ch, cols, rows)
+
+
+def decode_pane(
+    width: int,
+    height: int,
+    rgb: bytes,
+    face: tuple[int, int, dict[int, str]],
+    layout: str,
+    index: int,
+) -> list[str]:
+    """Session text in one pane of a split: the same grid over the pane's
+    content rect instead of the whole-screen tile."""
+    font_w, font_h, _glyphs = face
+    scale = 2 if width >= SCALE_AT else 1
+    cw = font_w * scale
+    ch = font_h * scale
+    _x, _y, inner_w, inner_h = content_rect(pane_rect(layout, index, width, height))
+    cols = max(inner_w // cw, 1)
+    rows = max(inner_h // ch, 1)
+    ox, oy = _x, _y
+    return decode_grid(width, height, rgb, face, ox, oy, cw, ch, cols, rows)
+
+
+def decode_grid(
+    width: int,
+    height: int,
+    rgb: bytes,
+    face: tuple[int, int, dict[int, str]],
+    ox: int,
+    oy: int,
+    cw: int,
+    ch: int,
+    cols: int,
+    rows: int,
+) -> list[str]:
+    """Session text read from the cell grid at (ox, oy). Scale matches the
+    painter: 2 at width >= 640. Each glyph pixel is read at the top-left of
+    its scaled block, where the painter wrote its coverage. A cell's own
+    light and dark extremes set the threshold, so anti-aliased edges and
+    reverse video both read cleanly."""
+    font_w, font_h, glyphs = face
+    scale = 2 if width >= SCALE_AT else 1
     area = font_w * font_h
     full = (1 << area) - 1
 
@@ -322,6 +415,59 @@ def scrolled_back(lines: list[str], lowest_live: int) -> int | None:
     return min(seen)
 
 
+# The six flat face colours gpu/cube.ritz gives the cube; anything else in
+# the guest pane is the tile behind it.
+FACE_COLORS = {
+    (0xFF, 0x00, 0x00), (0x00, 0xFF, 0x00), (0xFF, 0xFF, 0x00),
+    (0x00, 0x00, 0xFF), (0xFF, 0x00, 0xFF), (0x00, 0xFF, 0xFF),
+}
+# Scan every other pixel: enough to find a cube's bounding box cheaply.
+CUBE_STEP = 2
+
+
+def cube_bounds(
+    rgb: bytes, width: int, rect: tuple[int, int, int, int]
+) -> tuple[int, int, int, int, int] | None:
+    """(left, top, right, bottom, pixels) of the cube's face colours inside
+    `rect`, or None when none are there. Right and bottom are exclusive."""
+    x0, y0, w, h = rect
+    left, top, right, bottom = x0 + w, y0 + h, -1, -1
+    found = 0
+    for y in range(y0, y0 + h, CUBE_STEP):
+        for x in range(x0, x0 + w, CUBE_STEP):
+            if pixel(rgb, width, x, y) in FACE_COLORS:
+                found += 1
+                left = min(left, x)
+                top = min(top, y)
+                right = max(right, x)
+                bottom = max(bottom, y)
+    if found == 0:
+        return None
+    return left, top, right + 1, bottom + 1, found
+
+
+def cube_signature(
+    rgb: bytes, width: int, rect: tuple[int, int, int, int]
+) -> int:
+    """A hash of the cube's face pixels in `rect`: a turned cube hashes
+    differently."""
+    x0, y0, w, h = rect
+    hsh = 2166136261
+    for y in range(y0, y0 + h, CUBE_STEP):
+        for x in range(x0, x0 + w, CUBE_STEP):
+            p = pixel(rgb, width, x, y)
+            if p in FACE_COLORS:
+                hsh = (hsh * 16777619 + x * 7919 + y * 104729 + p[0] * 17 + p[1] * 1907 + p[2] * 27449) & 0xFFFFFFFF
+    return hsh
+
+
+def cube_inside(bounds: tuple[int, int, int, int, int], rect: tuple[int, int, int, int]) -> bool:
+    """Whether every cube pixel lies inside `rect`."""
+    left, top, right, bottom, _n = bounds
+    x0, y0, w, h = rect
+    return left >= x0 and top >= y0 and right <= x0 + w and bottom <= y0 + h
+
+
 def sample_text(width: int, height: int, rgb: bytes) -> str:
     c = pixel(rgb, width, 0, 0)
     m = pixel(rgb, width, width // 2, height // 2)
@@ -378,6 +524,10 @@ def watch(args: argparse.Namespace) -> int:
     nested_at = 0.0
     prompt_base = 0
     ctrl_at = 0.0
+    # The vkcube scenario's recorded cube, and the turn it must still show.
+    vk_columns_extent = 0
+    vk_spin_at = 0.0
+    vk_spin_sig = 0
     why = "timeout"
     rc = EXIT_FAIL
     qmp = None
@@ -414,6 +564,12 @@ def watch(args: argparse.Namespace) -> int:
                 if login_clean(lines):
                     save(shots, "login", shot, text)
                     print("LOGIN")
+                    if args.vkcube:
+                        # The vkcube scenario skips the wrong-password proof.
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
+                        phase = "vk-terminal"
+                        time.sleep(0.1)
+                        continue
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(WRONG))
                     phase = "denied"
                 time.sleep(0.1)
@@ -432,6 +588,56 @@ def watch(args: argparse.Namespace) -> int:
                     print("TERMINAL")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ECHO))
                     phase = "echo"
+                time.sleep(0.1)
+                continue
+            if phase == "vk-terminal":
+                if terminal_ready(lines):
+                    save(shots, "vk-terminal", shot, text)
+                    print("VK TERMINAL")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(VKCUBE))
+                    phase = "vk-split"
+                time.sleep(0.1)
+                continue
+            if phase == "vk-split":
+                pane = pane_rect("columns", 1, width, height)
+                content = content_rect(pane)
+                cube = cube_bounds(rgb, width, pane)
+                left = decode_pane(width, height, rgb, face, "columns", 0)
+                if cube is not None and cube_inside(cube, content) and terminal_ready(left):
+                    save(shots, "vk-split", shot, note)
+                    vk_columns_extent = max(cube[2] - cube[0], cube[3] - cube[1])
+                    print(f"VK SPLIT cube {cube[2] - cube[0]}x{cube[3] - cube[1]}")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(VK_RESIZE))
+                    phase = "vk-resized"
+                time.sleep(0.1)
+                continue
+            if phase == "vk-resized":
+                pane = pane_rect("rows", 1, width, height)
+                content = content_rect(pane)
+                cube = cube_bounds(rgb, width, pane)
+                left = decode_pane(width, height, rgb, face, "rows", 0)
+                if cube is not None and cube_inside(cube, content) and terminal_ready(left):
+                    extent = max(cube[2] - cube[0], cube[3] - cube[1])
+                    if extent < int(vk_columns_extent * VK_EXTENT_RATIO):
+                        save(shots, "vk-resized", shot, note)
+                        print(f"VK RESIZED cube {cube[2] - cube[0]}x{cube[3] - cube[1]}")
+                        vk_spin_at = time.monotonic()
+                        vk_spin_sig = cube_signature(rgb, width, pane)
+                        phase = "vk-spin"
+                time.sleep(0.1)
+                continue
+            if phase == "vk-spin":
+                if time.monotonic() - vk_spin_at >= VK_SPIN_HOLD_S:
+                    pane = pane_rect("rows", 1, width, height)
+                    sig = cube_signature(rgb, width, pane)
+                    if sig != vk_spin_sig:
+                        save(shots, "vk-spin", shot, note)
+                        print("VK SPIN turned")
+                        print("PASS")
+                        rc = 0
+                        why = "pass"
+                        break
+                    vk_spin_at = time.monotonic()
                 time.sleep(0.1)
                 continue
             if phase == "echo":
@@ -577,6 +783,12 @@ def main(argv: list[str]) -> int:
     w.add_argument("--qmp", required=True)
     w.add_argument("--shots", required=True)
     w.add_argument("--timeout", type=float, default=300)
+    w.add_argument(
+        "--vkcube",
+        action="store_true",
+        help="the guest-surface scenario: vkcube splits the screen, the "
+             "resize key moves the cube, and the cube keeps spinning",
+    )
     w.add_argument("qemu", nargs=argparse.REMAINDER)
     args = ap.parse_args(argv)
     if args.qemu and args.qemu[0] == "--":

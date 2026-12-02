@@ -399,3 +399,49 @@ def test_prism_image_stages_the_numbered_fixture():
     bins = {b["name"] for b in tomllib.loads((INDIUM / "ritz.toml").read_text())["bin"]}
     assert "numbered" in bins
     assert _prism_session().NUMBERED.startswith("slash t e s t slash n u m b e r e d spc")
+
+
+# --------------------------------------------------------------------------
+# The vkcube guest surface in the boot driver
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_boot_driver_splits_the_canvas_like_the_layout():
+    """The driver's pane geometry is session/layout.ritz's: two panes and
+    the gap span the canvas, either way."""
+    ps = _prism_session()
+    w, h = 1600, 900
+    left = ps.pane_rect("columns", 0, w, h)
+    right = ps.pane_rect("columns", 1, w, h)
+    assert left[0] + left[2] + ps.GAP == right[0]
+    assert right[0] + right[2] == w - left[0]
+    top = ps.pane_rect("rows", 0, w, h)
+    bottom = ps.pane_rect("rows", 1, w, h)
+    assert top[1] + top[3] + ps.GAP == bottom[1]
+    assert bottom[1] + bottom[3] == h - top[1]
+    # The content rect is the pane inset by the tile's padding.
+    x, y, cw, ch = ps.content_rect(right)
+    assert (x, y) == (right[0] + ps.PAD, right[1] + ps.PAD)
+    assert (cw, ch) == (right[2] - 2 * ps.PAD, right[3] - 2 * ps.PAD)
+
+
+@pytest.mark.unit
+def test_boot_driver_reads_the_cube_by_its_face_colours():
+    """A synthetic frame: the cube's flat face colours are found inside its
+    pane, and a colour outside is not the cube."""
+    ps = _prism_session()
+    w, h = 20, 10
+    pixels = bytearray((0x1E, 0x1F, 0x22)) * (w * h)
+    for y in range(3, 7):
+        for x in range(12, 17):
+            i = (y * w + x) * 3
+            pixels[i:i + 3] = b"\xFF\x00\x00"      # the red face
+    rgb = bytes(pixels)
+    pane = (10, 0, 10, h)
+    bounds = ps.cube_bounds(rgb, w, pane)
+    # CUBE_STEP is 2, so the box is the sampled face pixels.
+    assert bounds == (12, 4, 17, 7, 6), bounds
+    assert ps.cube_inside(bounds, pane)
+    # A face colour outside the scanned pane is not seen.
+    assert ps.cube_bounds(rgb, w, (0, 0, 10, h)) is None

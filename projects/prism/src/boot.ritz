@@ -40,6 +40,15 @@ const SLOW_FRAME_MS: i64 = 50
 # How long a running program's terminal is polled for output before the
 # keys typed into it are looked at again.
 const PUMP_MS: i32 = 20
+# The line that splits the screen: terminal on one tile, the cube on the
+# other.
+const GUEST_COMMAND: StrView = "vkcube"
+# How often a split screen looks for input and spins the cube when there is
+# none, and how long between drawn cube frames.
+const GUEST_POLL_MS: i32 = 30
+const GUEST_FRAME_MS: i64 = 200
+# Radians per second the cube turns.
+const GUEST_SPIN: f64 = 0.9
 
 # Why a terminal line could not run.
 enum ShellError
@@ -59,7 +68,7 @@ fn paint(s: @&Session, gop: @&Gop)
     let start: Instant = Instant.now()
     session_paint(s, gop)
     let took: i64 = start.elapsed().as_millis()
-    if took >= SLOW_FRAME_MS
+    if took >= SLOW_FRAME_MS and not s.has_guest()
         print("prism: frame {took}ms\n")
 
 # `/bin/rzsh -c line` on a pseudo-terminal, its output drawn into the
@@ -167,6 +176,10 @@ fn pump(s: @&Session, pty: @&Pty, gop: @&Gop, epoch: u64) -> Result<(), ShellErr
 fn apply_enter(s: @&Session, gop: @&Gop) -> bool
     match s.enter()
         Some(entered) =>
+            if entered.as_view().eq(GUEST_COMMAND)
+                s.start_guest()
+                s.show_prompt()
+                return false
             match run_command(s, gop, entered.as_view())
                 Ok(drew) => drew
                 Err(e) =>
@@ -182,35 +195,75 @@ fn run_line(s: @&Session, gop: @&Gop)
     else
         paint(s, gop)
 
+# Echo `bytes` into the session, painting each change, and run the line when
+# Enter lands. Returns the CRLF state for the next read: a CRLF pair is one
+# Enter whose half may arrive in two reads.
+fn feed_keys(s: @&Session, gop: @&Gop, bytes: Span<u8>, skip_lf: bool) -> bool
+    var skip: bool = skip_lf
+    for b in bytes
+        if b == '\n' and skip
+            skip = false
+        else
+            # A client's frame stays until the session has input again.
+            if s.needs_paint()
+                paint(s, gop)
+            if b == '\r'
+                run_line(s, gop)
+                skip = true
+            else if b == '\n'
+                run_line(s, gop)
+            else
+                s.type_byte(b)
+                skip = false
+                paint(s, gop)
+    skip
+
 # Read standard input a byte at a time, echoing each into the session and
 # painting it, and run the line when Enter lands. The line discipline is in
 # raw mode, so a keystroke arrives (and shows) without waiting for Enter.
-# A CRLF pair is one Enter.
+# While a guest tile is up, a read that would block waits only
+# GUEST_POLL_MS and then spins the cube, so it turns with no input at all.
 fn run_keys(s: @&Session, gop: @&Gop) -> Result<(), Errno>
     let input: Fd = fd_stdin()
     var buf: [READ_CHUNK]u8
     let chunk: Span<u8> = @buf
     var skip_lf: bool = false
+    let started: Instant = Instant.now()
+    var frame_at: Instant = started
     loop
-        let n: i64 = input.read(chunk)?
-        if n == 0
-            return Ok(())
-        for b in chunk.slice(0, n)
-            if b == '\n' and skip_lf
-                skip_lf = false
+        if s.has_guest()
+            let ready: bool = wait_readable(input.raw(), GUEST_POLL_MS)?
+            if ready
+                let n: i64 = input.read(chunk)?
+                if n == 0
+                    return Ok(())
+                skip_lf = feed_keys(s, gop, chunk.slice(0, n), skip_lf)
             else
-                # A client's frame stays until the session has input again.
-                if s.needs_paint()
-                    paint(s, gop)
-                if b == '\r'
-                    run_line(s, gop)
-                    skip_lf = true
-                else if b == '\n'
-                    run_line(s, gop)
-                else
-                    s.type_byte(b)
-                    skip_lf = false
-                    paint(s, gop)
+                frame_at = animate_guest(s, gop, started, frame_at)
+        else
+            let n: i64 = input.read(chunk)?
+            if n == 0
+                return Ok(())
+            skip_lf = feed_keys(s, gop, chunk.slice(0, n), skip_lf)
+
+# Turn and redraw the cube when a frame is due; returns the time of the frame
+# just drawn, or `frame_at` when none was.
+fn animate_guest(s: @&Session, gop: @&Gop, started: Instant, frame_at: Instant) -> Instant
+    match Instant.now().duration_since(frame_at)
+        Some(waited) =>
+            if waited.as_millis() >= GUEST_FRAME_MS
+                s.spin_guest(seconds_since(started) * GUEST_SPIN)
+                paint(s, gop)
+                Instant.now()
+            else
+                frame_at
+        None => frame_at
+
+# Seconds from `start` to now, for the cube's angle.
+fn seconds_since(start: Instant) -> f64
+    match Instant.now().duration_since(start)
+        Some(d) => d.as_millis() as f64 / 1000.0
+        None => 0.0
 
 [[target_os = "harland"]]
 pub fn main() -> i32

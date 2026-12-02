@@ -20,7 +20,9 @@
 # boot attaches `-serial file:...`: init_prism runs `/bin/rz --version` there,
 # so that transcript is the Prism image's rz check (AGAST #5126), and both
 # boots print their time-to-first-frame, so the cost of driving COM1 is
-# measured, not guessed.
+# measured, not guessed. A third boot runs the guest-surface scenario:
+# `vkcube` splits the screen, `Ctrl-T` swaps the split and resizes the cube,
+# and the cube keeps spinning (AGAST #5465).
 #
 # Usage: tools/test_prism_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
@@ -85,7 +87,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial serial; do
+        for b in no-serial serial vkcube; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -121,11 +123,13 @@ done
 # `FRAME <seconds>` when the splash is up, and PASS when the terminal has
 # run `echo hi` and /test/numbered, and Shift+PgUp shows an earlier line.
 boot() {
-    local name="$1" serial="$2"
+    local name="$1" serial="$2" scenario="${3:-}"
     local dir="$WORK/$name"
     mkdir -p "$dir"
+    local vk=()
+    [ "$scenario" = "vkcube" ] && vk=(--vkcube)
     python3 "$SCRIPT_DIR/prism_session.py" watch --qmp "$dir/qmp.sock" \
-        --shots "$dir" --timeout "$TIMEOUT" -- \
+        --shots "$dir" --timeout "$TIMEOUT" ${vk[@]+"${vk[@]}"} -- \
         qemu-system-x86_64 -cpu Haswell-v1 -smp 4 -m 2G \
         -machine q35,kernel-irqchip=split \
         -device intel-iommu,intremap=on,eim=on \
@@ -150,6 +154,13 @@ t_none="$(frame_time "$out_none")"
 out_file="$(boot serial "file:$WORK/serial.log")" || rc=1
 printf '%s\n' "$out_file"
 t_file="$(frame_time "$out_file")"
+
+# The guest-surface boot: `vkcube` splits the screen into the terminal and
+# the spinning cube, the resize key swaps the split and resizes the cube,
+# and the cube keeps turning. The screendump is read back through the same
+# QMP path, so this is a picture of the session, not a claim about it.
+out_vk="$(boot vkcube none vkcube)" || rc=1
+printf '%s\n' "$out_vk"
 
 if [ "$rc" -eq 0 ]; then
     if [ ! -f "$WORK/serial.log" ] || ! grep -q 'rz 0\.1\.0' "$WORK/serial.log"; then
@@ -182,6 +193,7 @@ if [ "$rc" -eq 0 ]; then
     echo "PASS: make prism boots the Prism session, no serial console"
     echo "PASS: /bin/rz --version ran in the Prism image (serial log)"
     echo "PASS: Prism renders at ${size_none} (min ${GOP_MIN_WIDTH}x${GOP_MIN_HEIGHT})"
+    echo "PASS: vkcube splits the screen, resizes with the layout, and spins"
     echo "Prism first frame: no serial ${t_none}s; serial file ${t_file}s"
 fi
 exit "$rc"

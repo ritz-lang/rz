@@ -1,0 +1,121 @@
+# The rasterizer onto a caller-sized color and depth target, which the
+# cube tile uses at a layout-dependent size.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.span { Span, span_from_vec }
+
+import gpu.cube { cube_gpu_vertices, cube_mvp }
+import gpu.frame { FRAME_BYTES, FRAME_HEIGHT, FRAME_PIXELS, FRAME_WIDTH, Frame, frame_new }
+import gpu.pipeline { pipeline_new }
+import gpu.raster { DepthBuffer, Target, depth_new, rasterize, rasterize_into, target_new }
+
+const TARGET_W: i64 = 200
+const TARGET_H: i64 = 100
+
+# A Target and the Vecs it points into, together: the spans stay valid while
+# the owning buffers live beside them.
+struct HeapTarget
+    color: Vec<u8>
+    depth: Vec<f32>
+    target: Target
+
+fn heap_target(width: i64, height: i64) -> HeapTarget
+    var color: Vec<u8> = vec_zeroed<u8>(width * height * 4)
+    var depth: Vec<f32> = vec_zeroed<f32>(width * height)
+    let colors: Span<u8> = span_from_vec<u8>(@color)
+    let depths: Span<f32> = span_from_vec<f32>(@depth)
+    let target: Target = target_new(colors, depths, width, height)
+    HeapTarget { color: color, depth: depth, target: target }
+
+fn color_at(t: @Target, x: i64, y: i64) -> (u8, u8, u8)
+    let at: i64 = (y * t.width + x) * 4
+    (t.color.get(at), t.color.get(at + 1), t.color.get(at + 2))
+
+fn is_face(r: u8, g: u8, b: u8) -> bool
+    r != 0 or g != 0 or b != 0
+
+# The caller-sized path draws the same bytes as the fixed 128x128 frame.
+[[test]]
+fn test_rasterize_into_matches_the_frame_rasterizer() -> i32
+    let verts = cube_gpu_vertices()
+    let pipeline = pipeline_new()
+    let mvp = cube_mvp(0.0)
+    var frame: Frame = frame_new()
+    var fixed_depth: DepthBuffer = depth_new()
+    rasterize(@&frame, @&fixed_depth, mvp, @verts, pipeline)
+    let target: HeapTarget = heap_target(FRAME_WIDTH, FRAME_HEIGHT)
+    rasterize_into(target.target, mvp, @verts, pipeline)
+    for i in 0..FRAME_PIXELS
+        let at: i64 = i * 4
+        assert target.color.get(at) == frame.pixels[at], "red byte"
+        assert target.color.get(at + 1) == frame.pixels[at + 1], "green byte"
+        assert target.color.get(at + 2) == frame.pixels[at + 2], "blue byte"
+    0
+
+# A target wider than it is tall must not stretch the cube: it stays square
+# in pixels and inside the target's edge.
+[[test]]
+fn test_a_rectangular_target_keeps_the_cube_square_and_inside() -> i32
+    let verts = cube_gpu_vertices()
+    let pipeline = pipeline_new()
+    let target: HeapTarget = heap_target(TARGET_W, TARGET_H)
+    rasterize_into(target.target, cube_mvp(0.0), @verts, pipeline)
+    var min_x: i64 = TARGET_W
+    var max_x: i64 = -1
+    var min_y: i64 = TARGET_H
+    var max_y: i64 = -1
+    var colored: i64 = 0
+    for y in 0..TARGET_H
+        for x in 0..TARGET_W
+            let (r, g, b) = color_at(@target.target, x, y)
+            if is_face(r, g, b)
+                colored += 1
+                min_x = min_i64(min_x, x)
+                max_x = max_i64(max_x, x)
+                min_y = min_i64(min_y, y)
+                max_y = max_i64(max_y, y)
+    assert colored > 0, "the cube covers pixels"
+    let span_x: i64 = max_x - min_x + 1
+    let span_y: i64 = max_y - min_y + 1
+    assert span_x == span_y or span_x == span_y + 1, "the cube is square in pixels"
+    assert min_x > 0 and min_y > 0, "the cube clears the target's edge"
+    assert max_x < TARGET_W - 1 and max_y < TARGET_H - 1, "the cube clears the target's edge"
+    0
+
+# The target is cleared to the render pass's black before it is drawn.
+[[test]]
+fn test_rasterize_into_clears_the_target_to_black() -> i32
+    let target: HeapTarget = heap_target(TARGET_W, TARGET_H)
+    rasterize_into(target.target, cube_mvp(0.0), @cube_gpu_vertices(), pipeline_new())
+    let (r, g, b) = color_at(@target.target, 0, 0)
+    assert r == 0 and g == 0 and b == 0, "the corner is the clear color"
+    0
+
+# A bigger target spends more pixels on the same cube.
+[[test]]
+fn test_a_bigger_target_draws_more_cube_pixels() -> i32
+    let verts = cube_gpu_vertices()
+    let pipeline = pipeline_new()
+    let small: HeapTarget = heap_target(64, 64)
+    let large: HeapTarget = heap_target(128, 128)
+    rasterize_into(small.target, cube_mvp(0.0), @verts, pipeline)
+    rasterize_into(large.target, cube_mvp(0.0), @verts, pipeline)
+    let small_pixels: i64 = colored_count(@small.target)
+    let large_pixels: i64 = colored_count(@large.target)
+    assert large_pixels > small_pixels * 3, "four times the area draws far more"
+    0
+
+fn colored_count(t: @Target) -> i64
+    var n: i64 = 0
+    for y in 0..t.height
+        for x in 0..t.width
+            let (r, g, b) = color_at(t, x, y)
+            if is_face(r, g, b)
+                n += 1
+    n
+
+fn min_i64(a: i64, b: i64) -> i64
+    if a < b then a else b
+
+fn max_i64(a: i64, b: i64) -> i64
+    if a > b then a else b

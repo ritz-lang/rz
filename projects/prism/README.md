@@ -50,6 +50,12 @@ terminal that runs each line as `/bin/rzsh -c` (`src/session/`, `src/boot.ritz`)
 A line runs on its own pseudo-terminal, so its output is drawn as a
 terminal draws it and keys typed while it runs go to it: an interactive
 full-screen program (buddhafinger) works, not only a command that exits.
+
+Typing `vkcube` splits the screen: the terminal keeps one tile and the
+spinning cube takes the other (`src/session/cube_surface.ritz`, drawn by the
+software device the host `prism_vk` uses). The cube's surface gets a resize
+event when the layout changes, so its viewport follows the tile. `Ctrl-T`
+swaps the split between side-by-side and stacked.
 `projects/indium/tools/test_prism_boot.sh` drives it in QEMU. These images
 need a booted Harland; they do not run on the host.
 
