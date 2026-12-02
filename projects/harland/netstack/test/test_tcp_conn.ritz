@@ -13,8 +13,8 @@ import netstack.tcp.conn {
     Clock, Rng,
     EV_STREAM, EV_CONNECTED, EV_EOF, EV_WRITABLE, EV_ERROR, EV_CLOSED,
     APP_ECONNRESET, APP_ECONNREFUSED, APP_ETIMEDOUT,
-    OUR_MSS, OOO_MAX, MAX_SYN_RETRIES, DELAYED_ACK_MS, TIME_WAIT_MS,
-    RCV_ARENA, no_actions, rst_for, rst_actions,
+    OUR_MSS, MAX_SYN_RETRIES, DELAYED_ACK_MS, TIME_WAIT_MS,
+    RCV_ARENA, RCV_CAP, OOO_MAX, no_actions, rst_for, rst_actions, earlier,
 }
 import netstack.tcp.rto { INITIAL_RTO_MS }
 
@@ -94,6 +94,12 @@ fn bytes_eq(a: [u8], b: [u8]) -> bool
         if a[i] != b[i]
             return false
     true
+
+fn has_event(a: @Actions, kind: u16) -> bool
+    for i in 0..a.event_count
+        if a.events[i].kind == kind
+            return true
+    false
 
 # Feed an out-of-band segment to `to`; empty payload when none.
 fn recv(to: @&Conn, seq: u32, ack: u32, flags: u8, window: u16, now: u64) -> Actions
@@ -187,13 +193,39 @@ fn test_passive_syn_ack_holds_the_window_until_accept() -> i32
 fn test_advertised_window_is_bounded_by_the_app_ring_cap() -> i32
     var c = new_client()
     force_established(@&c)
-    c.set_rx_window_cap(1000)
+    c.set_rx_window_cap(1000, 0)
     # A half-close emits a FIN whose window is the app ring's cap, not the
     # larger free receive buffer.
     let a = c.on_app(AppCommand.Shutdown, 0)
     assert a.reply_count == 1, "one FIN"
     assert a.replies[0].flags == (TCP_FIN | TCP_ACK), "a FIN"
     assert a.replies[0].window == 1000, "the app ring's cap"
+    0
+
+# A peer facing a shut window sends nothing, so the ring cap lifting the
+# window back over a segment is announced (RFC 1122 section 4.2.3.3); a
+# cap that moves while the window stays open says nothing.
+[[test]]
+fn test_raising_the_app_ring_cap_announces_a_reopened_window() -> i32
+    var c = new_client()
+    force_established(@&c)
+    let shut = c.set_rx_window_cap(0, 0)
+    assert shut.reply_count == 0, "closing the window is not announced"
+    let opened = c.set_rx_window_cap(8000, 10)
+    assert opened.reply_count == 1, "one window update"
+    assert opened.replies[0].flags == TCP_ACK, "a bare ACK"
+    assert opened.replies[0].window == 8000, "the new cap"
+    let wider = c.set_rx_window_cap(16000, 20)
+    assert wider.reply_count == 0, "an open window widening is not announced"
+    0
+
+# Before the handshake there is no window to announce.
+[[test]]
+fn test_raising_the_app_ring_cap_before_the_handshake_is_silent() -> i32
+    var c = new_client()
+    c.set_rx_window_cap(0, 0)
+    let a = c.set_rx_window_cap(8000, 10)
+    assert a.reply_count == 0, "nothing to announce yet"
     0
 
 [[test]]
@@ -312,48 +344,118 @@ fn test_out_of_order_data_is_queued_then_delivered_in_order() -> i32
     # ABC fills the gap; both segments come out in order.
     let fill = Segment.new(1, 2, r, s.snd_una, TCP_ACK, PEER_WINDOW, @abc)
     let fa = s.on_segment(@fill, 110)
-    assert fa.event_count == 2, "two stream events"
-    assert bytes_eq(s.event_data(@fa.events[0]), @abc), "ABC first"
-    assert bytes_eq(s.event_data(@fa.events[1]), @def), "then DEF"
+    assert fa.event_count == 1, "one stream event for the filled run"
+    var abcdef: [6]u8 = ['A', 'B', 'C', 'D', 'E', 'F']
+    assert bytes_eq(s.event_data(@fa.events[0]), @abcdef), "ABC then DEF"
     assert s.rcv_nxt == seq_add(r, 6), "six bytes consumed"
     0
 
-# A gap fill can drain the whole out-of-order queue in one call: the
-# filling segment plus up to OOO_MAX queued ones. netd acknowledges every
-# one of those bytes, so each must get an EV_STREAM; an event the Actions
-# budget silently drops is data the peer believes delivered and the app
-# never sees.
+# Queue `count` ten-byte segments at r + 10, r + 20, ... out of order: the
+# bytes of segment k are 'a' + k.
+fn queue_tens(s: @&Conn, r: u32, count: i64)
+    for k in 1..count + 1
+        for i in 0..10
+            g_data[i] = ('a' as i64 + k) as u8
+        let d: [u8] = @g_data
+        let at = seq_add(r, (k * 10) as u32)
+        let seg = Segment.new(1, 2, at, s.snd_una, TCP_ACK, PEER_WINDOW, d[0..10])
+        s.on_segment(@seg, 100)
+
+# The bytes the stream events of `a` carry, joined, compared with what
+# `queue_tens` and a ten-byte 'a' fill put on the wire.
+fn stream_is_tens(s: @Conn, a: @Actions, total: i64) -> bool
+    var at: i64 = 0
+    for e in 0..a.event_count
+        if a.events[e].kind != EV_STREAM
+            continue
+        let data = s.event_data(@a.events[e])
+        for i in 0..data.len
+            if data[i] != ('a' as i64 + (at + i) / 10) as u8
+                return false
+        at += data.len
+    at == total
+
 [[test]]
 fn test_a_gap_fill_delivers_every_queued_segment() -> i32
     var c = new_client()
     var s = new_server()
     handshake(@&c, @&s, 0)
     let r = s.rcv_nxt
-    s.set_nagle(false)
-    var data: [OOO_MAX * 4]u8
-    for i in 0..OOO_MAX * 4
-        data[i] = 'A' as u8 + (i as u8)
-    let view: [u8] = @data
-    # One contiguous four-byte segment per out-of-order slot, past a
-    # four-byte gap.
-    for i in 0..OOO_MAX
-        let off: u32 = 4 + (4 * i) as u32
-        let seg = Segment.new(1, 2, seq_add(r, off), s.snd_una, TCP_ACK, PEER_WINDOW,
-                              view[4 * i..4 * i + 4])
-        let qa = s.on_segment(@seg, 100 + i as u64)
-        assert qa.event_count == 0, "out of order: nothing delivered yet"
-    assert s.rcv_nxt == r, "the gap holds the stream"
-    # Filling the gap makes the whole queue contiguous.
-    var fill_bytes: [4]u8 = ['0' as u8, '1' as u8, '2' as u8, '3' as u8]
-    let fill = Segment.new(1, 2, r, s.snd_una, TCP_ACK, PEER_WINDOW, @fill_bytes)
-    let fa = s.on_segment(@fill, 200)
-    assert fa.event_count == 1 + OOO_MAX, "the fill and every queued segment"
-    var total: i64 = 0
-    for i in 0..fa.event_count
-        assert fa.events[i].kind == EV_STREAM, "each event is stream data"
-        total += s.event_data(@fa.events[i]).len
-    assert total == 4 + OOO_MAX * 4, "every acknowledged byte is delivered"
-    assert s.rcv_nxt == seq_add(r, 4 + OOO_MAX * 4), "the receive point covers it all"
+    queue_tens(@&s, r, OOO_MAX)
+    var fill: [10]u8 = ['a'; 10]
+    let seg = Segment.new(1, 2, r, s.snd_una, TCP_ACK, PEER_WINDOW, @fill)
+    let a = s.on_segment(@seg, 110)
+    let total = (OOO_MAX + 1) * 10
+    assert stream_is_tens(@s, @a, total), "the fill and every queued segment, in order"
+    assert s.rcv_nxt == seq_add(r, total as u32), "the stream moves past them all"
+    0
+
+[[test]]
+fn test_a_fill_that_overlaps_a_queued_segment_delivers_its_tail() -> i32
+    var c = new_client()
+    var s = new_server()
+    handshake(@&c, @&s, 0)
+    let r = s.rcv_nxt
+    queue_tens(@&s, r, 1)
+    # A retransmission cut differently: fifteen bytes, five into the queued one.
+    var fill: [15]u8 = ['a'; 15]
+    for i in 10..15
+        fill[i] = 'b'
+    let seg = Segment.new(1, 2, r, s.snd_una, TCP_ACK, PEER_WINDOW, @fill)
+    let a = s.on_segment(@seg, 110)
+    assert stream_is_tens(@s, @a, 20), "the queued segment's last five bytes follow"
+    assert s.rcv_nxt == seq_add(r, 20), "through the end of the queued segment"
+    0
+
+[[test]]
+fn test_a_queued_segment_a_fill_covers_frees_its_window() -> i32
+    var c = new_client()
+    var s = new_server()
+    handshake(@&c, @&s, 0)
+    let r = s.rcv_nxt
+    let open = old_byte_ack(@&s, 100).window
+    queue_tens(@&s, r, 1)
+    var fill: [30]u8 = ['a'; 30]
+    let seg = Segment.new(1, 2, r, s.snd_una, TCP_ACK, PEER_WINDOW, @fill)
+    let a = s.on_segment(@seg, 110)
+    assert a.reply_count == 1, "a gap fill is acknowledged at once"
+    assert a.replies[0].ack == seq_add(r, 30), "everything acknowledged"
+    s.on_consumed(30, 110)
+    assert s.recv.ooo_count == 0, "nothing stale is queued"
+    assert old_byte_ack(@&s, 120).window == open, "the whole window again"
+    0
+
+# The ACK `s` answers a byte it has already received with, which carries
+# the window it advertises now.
+[[test_helper]]
+fn old_byte_ack(s: @&Conn, now_ms: u64) -> Reply
+    var b: [1]u8 = ['x'; 1]
+    let old = s.rcv_nxt -% 1
+    let seg = Segment.new(1, 2, old, s.snd_una, TCP_ACK, PEER_WINDOW, @b)
+    let a = s.on_segment(@seg, now_ms)
+    assert a.reply_count == 1, "an old byte is answered"
+    a.replies[0]
+
+[[test]]
+fn test_a_repeated_out_of_order_segment_takes_one_slot() -> i32
+    var c = new_client()
+    var s = new_server()
+    handshake(@&c, @&s, 0)
+    let r = s.rcv_nxt
+    for _ in 0..OOO_MAX + 1
+        queue_tens(@&s, r, 1)
+    # Three more distinct segments still fit beside the one repeated.
+    for k in 2..OOO_MAX + 1
+        for i in 0..10
+            g_data[i] = ('a' as i64 + k) as u8
+        let d: [u8] = @g_data
+        let at = seq_add(r, (k * 10) as u32)
+        let seg = Segment.new(1, 2, at, s.snd_una, TCP_ACK, PEER_WINDOW, d[0..10])
+        s.on_segment(@seg, 100)
+    var fill: [10]u8 = ['a'; 10]
+    let seg = Segment.new(1, 2, r, s.snd_una, TCP_ACK, PEER_WINDOW, @fill)
+    let a = s.on_segment(@seg, 110)
+    assert stream_is_tens(@s, @a, (OOO_MAX + 1) * 10), "every distinct segment was kept"
     0
 
 # A service with no pre-accept buffer holds a passive connection's window
@@ -506,6 +608,7 @@ fn test_passive_close_reaches_close_wait_then_last_ack() -> i32
     let sfin = wire_seg(@s, @sclose.replies[0])
     let done = c.on_segment(@sfin, 140)
     assert c.state == TcpState.TimeWait, "TIME-WAIT after the peer's FIN"
+    assert has_event(@done, EV_EOF), "the half-closed client still reads the peer's EOF"
     let cack = wire_seg(@c, @done.replies[0])
     let last = s.on_segment(@cack, 150)
     assert s.state == TcpState.Closed, "LAST-ACK's ACK ends the server"
@@ -526,8 +629,10 @@ fn test_simultaneous_close_reaches_time_wait() -> i32
     # Each FIN arrives before the other's FIN is acknowledged: CLOSING.
     let cs = c.on_segment(@sfin, 110)
     assert c.state == TcpState.Closing, "CLOSING"
+    assert has_event(@cs, EV_EOF), "the client reads the server's EOF"
     let sc = s.on_segment(@cfin, 110)
     assert s.state == TcpState.Closing, "CLOSING"
+    assert has_event(@sc, EV_EOF), "the server reads the client's EOF"
     let cack = wire_seg(@c, @cs.replies[0])
     let sack = wire_seg(@s, @sc.replies[0])
     let cd = c.on_segment(@sack, 120)
@@ -863,4 +968,64 @@ fn test_simulated_clock_and_seeded_rng_drive_the_core() -> i32
     var c = Conn.new_active(CLIENT_IP, CLIENT_PORT, SERVER_IP, SERVER_PORT, iss, 1)
     let a = c.on_app(AppCommand.Connect, clock.now_ms())
     assert a.replies[0].seq == iss, "the ISN came from the generator"
+    0
+
+[[test]]
+fn test_earlier_takes_the_sooner_deadline_that_is_set() -> i32
+    assert earlier(None, None).is_none(), "neither set"
+    assert earlier(Some(5), None).unwrap_or(0) == 5, "only the first"
+    assert earlier(None, Some(3)).unwrap_or(0) == 3, "only the second"
+    assert earlier(Some(5), Some(3)).unwrap_or(0) == 3, "the second is sooner"
+    assert earlier(Some(2), Some(3)).unwrap_or(0) == 2, "the first is sooner"
+    0
+
+# ---------------------------------------------------------------------------
+# Receive flow control: bytes posted to the app hold the window until the
+# app consumes them.
+
+const FILL_SEG: i64 = 1000
+
+# Deliver RCV_CAP in-order bytes to `s` from `r` in FILL_SEG pieces.
+fn fill_receive_window(s: @&Conn, r: u32)
+    var at: i64 = 0
+    while at < RCV_CAP
+        var n = RCV_CAP - at
+        if n > FILL_SEG
+            n = FILL_SEG
+        let d: [u8] = @g_data
+        let seg = Segment.new(1, 2, seq_add(r, at as u32), s.snd_una, TCP_ACK, PEER_WINDOW, d[0..n])
+        s.on_segment(@seg, 10)
+        at += n
+
+[[test]]
+fn test_unread_bytes_close_the_window_until_consumed() -> i32
+    var c = new_client()
+    var s = new_server()
+    handshake(@&c, @&s, 0)
+    let r = s.rcv_nxt
+    fill_receive_window(@&s, r)
+    assert s.rcv_nxt == seq_add(r, RCV_CAP as u32), "the whole window was taken"
+    # One byte more is past a window the app has not drained.
+    var one: [1]u8 = ['x']
+    let past = Segment.new(1, 2, s.rcv_nxt, s.snd_una, TCP_ACK, PEER_WINDOW, @one)
+    let pa = s.on_segment(@past, 11)
+    assert pa.event_count == 0, "nothing past the window is posted"
+    assert pa.reply_count == 1 and pa.replies[0].window == 0, "the ACK says the window is shut"
+    0
+
+[[test]]
+fn test_consuming_reopens_the_window_and_announces_it() -> i32
+    var c = new_client()
+    var s = new_server()
+    handshake(@&c, @&s, 0)
+    let r = s.rcv_nxt
+    fill_receive_window(@&s, r)
+    # Less than a segment's worth: the window stays too small to announce.
+    let small = s.on_consumed(100, 20)
+    assert small.reply_count == 0, "no update for a sliver"
+    let all = s.on_consumed(RCV_CAP, 21)
+    assert all.reply_count == 1, "one window update"
+    assert all.replies[0].flags == TCP_ACK, "a bare ACK"
+    assert all.replies[0].ack == seq_add(r, RCV_CAP as u32), "acknowledging everything"
+    assert all.replies[0].window == RCV_CAP as u16, "the whole window again"
     0

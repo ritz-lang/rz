@@ -1,0 +1,175 @@
+# Two TCP cores joined by a pair of seeded lossy links (docs/TCP.md
+# section 9): a client and a server BulkPeer each stream `bytes` to the
+# other at once, then close, on a simulated clock. Every received byte is
+# checked against the sender's pattern at its stream offset, so a lost,
+# duplicated, reordered or corrupted segment the core lets through is
+# caught at the byte it breaks. The run is a function of the Transfer, so a
+# seed replays it exactly.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import netstack.linksim { Link, LinkFaults, LinkCounters, LINK_FRAME_MAX }
+import netstack.tcp.conn { Conn, TcpState, earlier }
+import netstack.tcp.bulk { BulkPeer, BulkStream, BulkError }
+
+pub const CLIENT_IP: u32 = 0x0A00020F
+pub const SERVER_IP: u32 = 0x0A000202
+pub const CLIENT_PORT: u16 = 40000
+pub const CLIENT_ISS: u32 = 0xFFFF_F000         # wraps the sequence space early
+const SERVER_ISS: u32 = 0x7FFF_FF00
+pub const CLIENT_TAG: u8 = 0x5A             # each direction's own pattern
+pub const SERVER_TAG: u8 = 0xA5
+pub const SERVER_PORT: u16 = 7000
+const SERVER_SEED_MIX: u64 = 0x9E37_79B9_7F4A_7C15
+
+# The longest simulated run before a transfer counts as hung: six hours.
+pub const SIM_LIMIT_MS: u64 = 21600000
+# Steps taken at one instant before the loop counts as spinning.
+const SPIN_LIMIT: i64 = 100000
+
+# One fault-injection run.
+pub struct Transfer
+    bytes: i64                              # sent each way
+    faults: LinkFaults                      # both directions
+    seed: u64
+
+# Where a stalled run stopped.
+pub struct Stuck
+    at_ms: u64
+    client: TcpState
+    server: TcpState
+
+# Why a transfer did not finish intact.
+pub enum TransferError
+    Client(BulkError)                       # what the client saw go wrong
+    Server(BulkError)
+    Stalled(Stuck)                          # nothing in flight and nothing timed
+    Spinning(u64)                           # no progress at one instant, at ms
+    TimedOut                                # SIM_LIMIT_MS passed
+
+# What a finished run measured.
+pub struct Report
+    sim_ms: u64                             # handshake to both sides closed
+    delivered_ms: u64                       # until both streams' EOF
+    client_rx: i64
+    server_rx: i64
+    dropped: i64                            # packets the parsers refused
+    c2s: LinkCounters
+    s2c: LinkCounters
+
+impl Report
+    # Application bytes per simulated second, both directions together,
+    # up to the last EOF.
+    pub fn goodput_bps(self: @Report) -> u64
+        if self.delivered_ms == 0
+            return 0
+        ((self.client_rx + self.server_rx) as u64) * 1000 / self.delivered_ms
+
+# The client end of a transfer: an active open to the server's port.
+pub fn client_conn() -> Conn
+    Conn.new_active(CLIENT_IP, CLIENT_PORT, SERVER_IP, SERVER_PORT, CLIENT_ISS, 1)
+
+# The server end, listening on `port`.
+pub fn server_conn(port: u16) -> Conn
+    Conn.new_passive(SERVER_IP, port, CLIENT_IP, CLIENT_PORT, SERVER_ISS, 2)
+
+# Run one transfer to the end, or to the first thing that breaks it.
+pub fn run_transfer(t: @Transfer) -> Result<Report, TransferError>
+    let up = BulkStream { tag: CLIENT_TAG, total: t.bytes }
+    let down = BulkStream { tag: SERVER_TAG, total: t.bytes }
+    let client = BulkPeer.new(client_conn(), up, down)
+    let server = BulkPeer.new(server_conn(SERVER_PORT), down, up)
+    run_between(client, server, t.faults, t.seed)
+
+# Run `client` against `server` over links with `faults`, from `seed`.
+pub fn run_between(
+    client: BulkPeer, server: BulkPeer, faults: LinkFaults, seed: u64
+) -> Result<Report, TransferError>
+    var client_peer = client
+    var server_peer = server
+    var c2s = Link.new(faults, seed)
+    var s2c = Link.new(faults, seed ^ SERVER_SEED_MIX)
+    var now: u64 = 0
+    var delivered_ms: u64 = 0
+    var spins: i64 = 0
+    var rx_buf: [LINK_FRAME_MAX]u8 = [0; LINK_FRAME_MAX]
+    let rx: [u8] = @rx_buf
+
+    client_side(client_peer.connect(@&c2s, now))?
+    loop
+        if client_peer.conn.is_closed() and server_peer.conn.is_closed()
+            break
+        if now > SIM_LIMIT_MS
+            return Err(TransferError.TimedOut)
+        loop
+            let packet = match c2s.receive(now, rx)
+                Some(p) => p
+                None => break
+            server_side(server_peer.on_packet(packet, @&s2c, now))?
+        loop
+            let packet = match s2c.receive(now, rx)
+                Some(p) => p
+                None => break
+            client_side(client_peer.on_packet(packet, @&c2s, now))?
+        client_side(client_peer.on_due_timer(@&c2s, now))?
+        server_side(server_peer.on_due_timer(@&s2c, now))?
+        client_side(client_peer.pump(@&c2s, now))?
+        server_side(server_peer.pump(@&s2c, now))?
+        if client_peer.eof and server_peer.eof and delivered_ms == 0
+            delivered_ms = now
+        let next = earlier(
+            earlier(c2s.next_due(), s2c.next_due()),
+            earlier(client_peer.next_deadline(), server_peer.next_deadline()),
+        )
+        match next
+            Some(at) =>
+                if at > now
+                    now = at
+                    spins = 0
+                else
+                    spins += 1
+                    if spins > SPIN_LIMIT
+                        return Err(TransferError.Spinning(now))
+            None =>
+                if not (client_peer.conn.is_closed() and server_peer.conn.is_closed())
+                    return Err(TransferError.Stalled(stuck(@client_peer, @server_peer, now)))
+    if not client_peer.is_done() or not server_peer.is_done()
+        return Err(TransferError.Stalled(stuck(@client_peer, @server_peer, now)))
+    Ok(Report {
+        sim_ms: now,
+        delivered_ms: delivered_ms,
+        client_rx: client_peer.received,
+        server_rx: server_peer.received,
+        dropped: client_peer.dropped + server_peer.dropped,
+        c2s: c2s.counters,
+        s2c: s2c.counters,
+    })
+
+fn client_side(r: Result<(), BulkError>) -> Result<(), TransferError>
+    match r
+        Ok(_) => Ok(())
+        Err(e) => Err(TransferError.Client(e))
+
+fn server_side(r: Result<(), BulkError>) -> Result<(), TransferError>
+    match r
+        Ok(_) => Ok(())
+        Err(e) => Err(TransferError.Server(e))
+
+fn stuck(client: @BulkPeer, server: @BulkPeer, now: u64) -> Stuck
+    Stuck { at_ms: now, client: client.conn.state, server: server.conn.state }
+
+# A state's RFC 9293 name, for a stalled run's report.
+pub fn state_name(s: TcpState) -> StrView
+    match s
+        Closed => "CLOSED"
+        Listen => "LISTEN"
+        SynSent => "SYN-SENT"
+        SynReceived => "SYN-RECEIVED"
+        Established => "ESTABLISHED"
+        FinWait1 => "FIN-WAIT-1"
+        FinWait2 => "FIN-WAIT-2"
+        CloseWait => "CLOSE-WAIT"
+        Closing => "CLOSING"
+        LastAck => "LAST-ACK"
+        TimeWait => "TIME-WAIT"
