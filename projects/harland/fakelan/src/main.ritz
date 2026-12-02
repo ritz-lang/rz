@@ -1,0 +1,76 @@
+# src/main.ritz - fakelan: the LAN a Harland boot test runs its guest on
+#
+# `fakelan <listen-port> <qemu-port>` binds 127.0.0.1:<listen-port> and
+# serves the LAN lib/lan.ritz describes to one QEMU guest started with
+#
+#   -netdev dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=<qemu-port>,
+#           remote.type=inet,remote.host=127.0.0.1,remote.port=<listen-port>
+#
+# Each datagram is one Ethernet frame; each reply goes back to
+# 127.0.0.1:<qemu-port>, and its log line is printed. It runs until killed.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net { Socket, socket_udp }
+import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.strview { StrView }
+
+import lib.lan { Exchange, Lan, lan_new }
+
+const USAGE: StrView = "Usage: fakelan <listen-port> <qemu-port>\n"
+const EXIT_USAGE: i32 = 2
+const EXIT_SOCKET: i32 = 1
+const MAX_UDP_PORT: i64 = 65535
+const LOOPBACK: StrView = "127.0.0.1"
+const LOOPBACK_OCTETS: [4]u8 = [127, 0, 0, 1]
+
+# A frame is at most a jumbo-free Ethernet frame; a larger datagram is cut
+# here and dropped by the parsers.
+const DATAGRAM_MAX: i64 = 2048
+
+# `text` as a UDP port, or None.
+fn port_of(text: StrView) -> Option<u16>
+    match text.parse_i64()
+        Some(n) => if n >= 1 and n <= MAX_UDP_PORT then Some(n as u16) else None
+        None => None
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len != 3
+        eprint("{USAGE}")
+        return EXIT_USAGE
+    let listen: u16 = match port_of(args[1])
+        Some(p) => p
+        None =>
+            eprint("{USAGE}")
+            return EXIT_USAGE
+    let qemu_port: u16 = match port_of(args[2])
+        Some(p) => p
+        None =>
+            eprint("{USAGE}")
+            return EXIT_USAGE
+    var sock: Socket = match socket_udp()
+        Ok(s) => s
+        Err(_) => return EXIT_SOCKET
+    match sock.bind(LOOPBACK, listen as i32)
+        Ok(_) => pass
+        Err(_) =>
+            eprint("fakelan: cannot bind {LOOPBACK}:{listen}\n")
+            return EXIT_SOCKET
+    let qemu: SocketAddr = SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets(LOOPBACK_OCTETS)), qemu_port)
+    print("fakelan: listening on {LOOPBACK}:{listen}, guest at {LOOPBACK}:{qemu_port}\n")
+    var lan: Lan = lan_new()
+    loop
+        var buf: Vec<u8> = vec_new<u8>()
+        let datagram = match sock.recv_from(@&buf, DATAGRAM_MAX)
+            Ok(d) => d
+            Err(_) => break
+        let all: [u8] = span_from_vec<u8>(@buf)
+        match lan.handle(all[0..datagram.len])
+            Some(reply) =>
+                print("fakelan: {reply.log.as_view()}\n")
+                match sock.send_to(span_from_vec<u8>(@reply.frame), @qemu)
+                    Ok(_) => pass
+                    Err(_) => print("fakelan: send failed\n")
+            None => pass
+    0
