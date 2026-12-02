@@ -1,0 +1,133 @@
+# lib/png_chunk.ritz - the PNG signature and the length-type-data-CRC chunks after it.
+#
+# A PNG file is an 8-byte signature, then chunks: a big-endian length, a
+# four-letter type, `length` bytes of data and a CRC-32 over the type and the
+# data (PNG spec, section 5). `ChunkReader` walks them over borrowed bytes,
+# checking each length against what is left and each CRC before it hands out
+# a view of the data; `append_chunk` writes one for the encoder.
+
+import ritzlib.crc32 { Crc32 }
+import ritzlib.endian { endian_read_u32_be, endian_write_u32_be }
+import ritzlib.gvec { Vec }
+import ritzlib.result { Result }
+
+import image { ImageError }
+
+pub const PNG_SIGNATURE_LEN: i64 = 8
+
+# The eight bytes every PNG starts with.
+const PNG_SIGNATURE: [8]u8 = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+
+# Chunk types as their four ASCII bytes read big-endian.
+pub const CHUNK_IHDR: u32 = 0x49484452
+pub const CHUNK_PLTE: u32 = 0x504C5445
+pub const CHUNK_IDAT: u32 = 0x49444154
+pub const CHUNK_IEND: u32 = 0x49454E44
+pub const CHUNK_TRNS: u32 = 0x74524E53
+
+# A chunk type whose first letter is lower case is ancillary: a decoder that
+# does not know it may skip it. Upper case is critical and must be understood.
+const ANCILLARY_BIT: u32 = 0x20000000
+
+# Length, type and CRC: the bytes a chunk takes beyond its data.
+const CHUNK_OVERHEAD: i64 = 12
+const CHUNK_LEN_BYTES: i64 = 4
+const CHUNK_TYPE_BYTES: i64 = 4
+
+# The spec caps a chunk's length at 2^31 - 1.
+const MAX_CHUNK_LEN: i64 = 0x7FFFFFFF
+
+
+# One chunk: its type and a view of its data in the reader's bytes.
+pub struct Chunk
+    kind: u32
+    data: [u8]
+
+
+impl Chunk
+    # True when a decoder that does not know this chunk may skip it.
+    pub fn is_ancillary(self: @Chunk) -> bool
+        (self.kind & ANCILLARY_BIT) != 0
+
+
+# Walks the chunks of a PNG whose bytes it borrows.
+pub struct ChunkReader
+    bytes: [u8]
+    at: i64                     # offset of the next chunk's length field
+
+
+impl ChunkReader
+    # A reader positioned after the signature. UnknownFormat when `bytes`
+    # does not start with the PNG signature.
+    pub fn new(bytes: [u8]) -> Result<ChunkReader, ImageError>
+        if not is_png(bytes)
+            return Err(ImageError.UnknownFormat)
+        Ok(ChunkReader { bytes: bytes, at: PNG_SIGNATURE_LEN })
+
+    # The next chunk. Truncated when the bytes end inside it, BadHeader for a
+    # length past the spec's cap, BadChecksum when its CRC does not match.
+    pub fn next(self: @&ChunkReader) -> Result<Chunk, ImageError>
+        let left: i64 = self.bytes.len - self.at
+        if left < CHUNK_OVERHEAD
+            return Err(ImageError.Truncated)
+        let len: i64 = endian_read_u32_be(self.bytes, self.at) as i64
+        if len > MAX_CHUNK_LEN
+            return Err(ImageError.BadHeader)
+        if len > left - CHUNK_OVERHEAD
+            return Err(ImageError.Truncated)
+
+        let type_at: i64 = self.at + CHUNK_LEN_BYTES
+        let data_at: i64 = type_at + CHUNK_TYPE_BYTES
+        let crc_at: i64 = data_at + len
+        var crc: Crc32 = Crc32.new()
+        crc.update(self.bytes[type_at..crc_at])
+        if crc.finish() != endian_read_u32_be(self.bytes, crc_at)
+            return Err(ImageError.BadChecksum)
+
+        self.at = crc_at + CHUNK_LEN_BYTES
+        let kind: u32 = endian_read_u32_be(self.bytes, type_at)
+        Ok(Chunk { kind: kind, data: self.bytes[data_at..crc_at] })
+
+
+# True when `bytes` starts with the PNG signature.
+pub fn is_png(bytes: [u8]) -> bool
+    if bytes.len < PNG_SIGNATURE_LEN
+        return false
+    for i in 0..PNG_SIGNATURE_LEN
+        if bytes[i] != PNG_SIGNATURE[i]
+            return false
+    true
+
+
+# Appends the PNG signature to `out`. False when `out` cannot grow.
+pub fn append_signature(out: @&Vec<u8>) -> bool
+    for b in PNG_SIGNATURE
+        if not out.push(b)
+            return false
+    true
+
+
+# Appends one chunk of type `kind` holding `data`, with its length and CRC.
+# False when `out` cannot grow.
+pub fn append_chunk(out: @&Vec<u8>, kind: u32, data: [u8]) -> bool
+    let type_at: i64 = out.len() + CHUNK_LEN_BYTES
+    if not push_u32_be(out, data.len as u32)
+        return false
+    if not push_u32_be(out, kind)
+        return false
+    for b in data
+        if not out.push(b)
+            return false
+    var crc: Crc32 = Crc32.new()
+    crc.update(out[type_at..out.len()])
+    push_u32_be(out, crc.finish())
+
+
+# Appends `v` big-endian. False when `out` cannot grow.
+pub fn push_u32_be(out: @&Vec<u8>, v: u32) -> bool
+    var bytes: [4]u8 = [0; 4]
+    endian_write_u32_be(@bytes, 0, v)
+    for b in bytes
+        if not out.push(b)
+            return false
+    true
