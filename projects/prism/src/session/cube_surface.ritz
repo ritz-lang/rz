@@ -1,0 +1,122 @@
+# The guest surface a split tile shows: the spinning cube, drawn by Ritz's
+# software Vulkan device (gpu/raster) into a square the tile's size chooses.
+#
+# A layout change calls `resize`: the surface gets a new tile size, picks a
+# square viewport for it and re-renders, the way a Vulkan app rebuilds its
+# swapchain and sets a new scissor. The pixels are read back into the tile by
+# `cube_paint`.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.span { Span, span_from_vec }
+
+import backend.scanout { Scanout }
+import gpu.cube { GpuVertex, VERTEX_COUNT, cube_gpu_vertices, cube_mvp }
+import gpu.pipeline { Pipeline, pipeline_new }
+import gpu.raster { Target, rasterize_into, target_new }
+
+# The square the cube rasterizes into is the tile's short side, clamped: a
+# small tile still shows a cube, and a large one does not rasterize detail
+# the nearest-neighbour blit would only stretch.
+pub const MIN_SIDE: i64 = 32
+pub const MAX_SIDE: i64 = 256
+
+# The cube's offscreen surface and the angle it draws at.
+pub struct CubeSurface
+    pixels: Vec<u8>             # the rendered square, R8G8B8A8
+    depth: Vec<f32>             # its D32 depth
+    vertices: [VERTEX_COUNT]GpuVertex
+    pipeline: Pipeline
+    width: i64                  # the tile content size the last resize reported
+    height: i64
+    side: i64                   # the square raster resolution
+    yaw: f64
+    drawn: bool
+
+impl CubeSurface
+    pub fn new() -> CubeSurface
+        CubeSurface {
+            pixels: vec_new<u8>(),
+            depth: vec_new<f32>(),
+            vertices: cube_gpu_vertices(),
+            pipeline: pipeline_new(),
+            width: 0,
+            height: 0,
+            side: 0,
+            yaw: 0.0,
+            drawn: false
+        }
+
+    # The tile's content changed size: choose the square viewport for it and
+    # give the buffers that size. An unchanged square keeps its buffers but
+    # still reports the new tile size.
+    pub fn resize(self: @&CubeSurface, width: i64, height: i64)
+        self.width = width
+        self.height = height
+        let side: i64 = clamp_side(short_side(width, height), MIN_SIDE, MAX_SIDE)
+        if side != self.side
+            self.side = side
+            self.pixels = vec_zeroed<u8>(side * side * 4)
+            self.depth = vec_zeroed<f32>(side * side)
+            self.drawn = false
+
+    # The tile content size, as the last resize reported it.
+    pub fn width(self: @CubeSurface) -> i64
+        self.width
+
+    pub fn height(self: @CubeSurface) -> i64
+        self.height
+
+    # The square the cube rasterizes into, in pixels.
+    pub fn side(self: @CubeSurface) -> i64
+        self.side
+
+    # Turn the cube to `yaw` radians about Y; the next render draws it.
+    pub fn set_yaw(self: @&CubeSurface, yaw: f64)
+        self.yaw = yaw
+        self.drawn = false
+
+    # Draw the cube at its angle if the angle or the viewport changed.
+    pub fn render(self: @&CubeSurface)
+        if self.drawn or self.side <= 0
+            return
+        let colors: Span<u8> = span_from_vec<u8>(@self.pixels)
+        let depths: Span<f32> = span_from_vec<f32>(@self.depth)
+        let target: Target = target_new(colors, depths, self.side, self.side)
+        rasterize_into(target, cube_mvp(self.yaw), @self.vertices, self.pipeline)
+        self.drawn = true
+
+    # The surface pixel at (x, y) as 0x00RRGGBB; black outside the surface.
+    pub fn pixel(self: @CubeSurface, x: i64, y: i64) -> u32
+        if x < 0 or y < 0 or x >= self.side or y >= self.side
+            return 0
+        let at: i64 = (y * self.side + x) * 4
+        let r: u32 = self.pixels.get(at) as u32
+        let g: u32 = self.pixels.get(at + 1) as u32
+        let b: u32 = self.pixels.get(at + 2) as u32
+        (r << 16) | (g << 8) | b
+
+# Draw the surface into the w-by-h content rect at (x, y): the cube is scaled
+# to the rect's short side and centred, and the rest of the rect shows the
+# tile behind it. A free function because a method cannot be generic over the
+# Scanout it draws onto.
+pub fn cube_paint<S: Scanout>(surface: @CubeSurface, out: @&S, x: i64, y: i64, w: i64, h: i64)
+    if surface.side <= 0 or w <= 0 or h <= 0
+        return
+    let square: i64 = short_side(w, h)
+    let x0: i64 = x + (w - square) / 2
+    let y0: i64 = y + (h - square) / 2
+    for dy in 0..square
+        let sy: i64 = dy * surface.side / square
+        for dx in 0..square
+            let sx: i64 = dx * surface.side / square
+            out.put(x0 + dx, y0 + dy, surface.pixel(sx, sy))
+
+fn short_side(a: i64, b: i64) -> i64
+    if a < b then a else b
+
+fn clamp_side(n: i64, lo: i64, hi: i64) -> i64
+    if n < lo
+        return lo
+    if n > hi
+        return hi
+    n

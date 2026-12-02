@@ -13,6 +13,7 @@ import session.desk {
 }
 import session.font { Face, face_for }
 import session.heading { HEAD_W, HEAD_H, head_on }
+import session.layout { Layout, content_rect }
 import session.tile { CANVAS, TILE_BG, TILE_BORDER, PAD, Tile, inner_rect, tile_rect }
 import term.screen { Cells, RowRange }
 
@@ -674,3 +675,188 @@ fn test_login_ignores_an_arrow_sequence() -> i32
     assert s.enter() == LoginOutcome.Opened, "the arrow did not enter the password"
     assert_phase(@s, Phase.Terminal)
     0
+
+# ============================================================================
+# The guest tile: the terminal and the cube side by side
+# ============================================================================
+
+# The request rzsh writes for `vkcube`, byte for byte.
+const VKCUBE_OSC: StrView = "\e]5465;vkcube\x07"
+
+fn is_face(p: u32) -> bool
+    p == 0x00FF0000 or p == 0x0000FF00 or p == 0x00FFFF00 or
+    p == 0x000000FF or p == 0x00FF00FF or p == 0x0000FFFF
+
+fn face_count(frame: @RamFrame, x0: i64, x1: i64) -> i64
+    var n: i64 = 0
+    for y in 0..SCREEN_H
+        for x in x0..x1
+            if is_face(frame.pixel(x, y))
+                n += 1
+    n
+
+# A logged-in session whose shell prompt sits on the live screen's bottom
+# row, where an interactive shell leaves it.
+fn shell_prompt() -> Session
+    var s: Session = logged_in()
+    let rows: i64 = s.rows()
+    for _row in 0..rows
+        s.show_stream("\n")
+    s.show_stream("rzsh> ")
+    s
+
+# The shell's guest request splits the screen, and the terminal's grid is
+# the left pane's.
+[[test]]
+fn test_a_vkcube_request_splits_the_layout() -> i32
+    var s: Session = logged_in()
+    let full_cols: i64 = s.cols()
+    s.show_stream(VKCUBE_OSC)
+    assert s.has_guest(), "a guest tile is up"
+    assert s.layout() == Layout.Columns, "the split starts side by side"
+    assert s.cols() < full_cols, "the terminal took half the width"
+    assert s.guest_side() > 0, "the surface has a viewport"
+    0
+
+# The request may arrive in pieces: a partial OSC is kept across reads.
+[[test]]
+fn test_a_guest_request_split_across_reads_still_splits() -> i32
+    var s: Session = logged_in()
+    s.show_stream("\e]546")
+    s.show_stream("5;vkc")
+    assert not s.has_guest(), "the request is not complete yet"
+    s.show_stream("ube\x07")
+    assert s.has_guest(), "the completed request splits"
+    0
+
+# ST ends the request as BEL does.
+[[test]]
+fn test_a_guest_request_ended_by_st_splits() -> i32
+    var s: Session = logged_in()
+    s.show_stream("\e]5465;vkcube\e\\")
+    assert s.has_guest(), "ST ends the request like BEL"
+    0
+
+# Another OSC (a title) passes through to the terminal and never splits.
+[[test]]
+fn test_another_osc_passes_through_and_does_not_split() -> i32
+    var s: Session = logged_in()
+    s.show_stream("\e]0;a title\x07")
+    s.show_stream("ok")
+    assert not s.has_guest(), "a title is not a guest request"
+    assert s.shows_line("ok"), "the text after the title is drawn"
+    0
+
+# An OSC 5465 naming a guest the session does not know is left to the
+# terminal whole; the text after it still lands on the grid.
+[[test]]
+fn test_an_unknown_guest_name_is_left_to_the_terminal() -> i32
+    var s: Session = logged_in()
+    s.show_stream("\e]5465;other\x07")
+    s.show_stream("ok")
+    assert not s.has_guest(), "only vkcube splits"
+    assert s.shows_line("ok"), "the text after the request is drawn"
+    0
+
+# Before login there is no terminal to split.
+[[test]]
+fn test_a_guest_request_before_login_does_not_split() -> i32
+    var s: Session = Session.new(SCREEN_W, SCREEN_H)
+    s.finish_startup()
+    s.show_stream(VKCUBE_OSC)
+    assert not s.has_guest(), "the login has no guest tile"
+    0
+
+# The resize key swaps which way the split runs, and the surface gets the
+# new pane's size.
+[[test]]
+fn test_the_resize_key_gives_the_surface_a_new_size() -> i32
+    var s: Session = logged_in()
+    s.start_guest()
+    let columns_side: i64 = s.guest_side()
+    assert s.guest_key(0x14), "the compositor took Ctrl-T"
+    assert s.layout() == Layout.Rows, "the split is stacked now"
+    assert s.guest_side() < columns_side, "the stacked pane is shorter"
+    0
+
+# Without a guest the resize key is not a key: the shell still gets it.
+[[test]]
+fn test_the_resize_key_does_nothing_without_a_guest() -> i32
+    var s: Session = logged_in()
+    assert not s.guest_key(0x14), "the shell still gets Ctrl-T"
+    assert s.layout() == Layout.Single, "still one tile"
+    assert not s.has_guest(), "no guest appeared"
+    0
+
+# The painted split shows the cube in its pane, beside the terminal, on the
+# canvas.
+[[test]]
+fn test_split_paint_draws_the_cube_beside_the_terminal() -> i32
+    var frame: RamFrame = RamFrame.new(SCREEN_W, SCREEN_H)
+    var s: Session = logged_in()
+    s.start_guest()
+    s.spin_guest(0.0)
+    session_paint(@&s, @&frame)
+    let guest: Rect = Layout.Columns.pane(1, SCREEN_W, SCREEN_H)
+    let guest_left: i64 = guest.left() as i64
+    let guest_right: i64 = guest.right() as i64
+    assert frame.pixel(0, 0) == CANVAS, "the canvas shows at the screen corner"
+    assert face_count(@frame, guest_left, guest_right) > 0, "the cube is in the guest pane"
+    assert face_count(@frame, 0, guest_left) == 0, "no cube pixel in the terminal pane"
+    0
+
+# The cube's pixels stay inside the guest pane's content rect, so a resize
+# moves the cube without leaving stale pixels outside.
+[[test]]
+fn test_the_cube_stays_inside_its_content_rect() -> i32
+    var frame: RamFrame = RamFrame.new(SCREEN_W, SCREEN_H)
+    var s: Session = logged_in()
+    s.start_guest()
+    s.spin_guest(0.0)
+    session_paint(@&s, @&frame)
+    let content: Rect = content_rect(Layout.Columns.pane(1, SCREEN_W, SCREEN_H))
+    let left: i64 = content.left() as i64
+    let right: i64 = content.right() as i64
+    let top: i64 = content.top() as i64
+    let bottom: i64 = content.bottom() as i64
+    for y in 0..SCREEN_H
+        for x in 0..SCREEN_W
+            if is_face(frame.pixel(x, y))
+                assert x >= left and x < right, "inside the content width"
+                assert y >= top and y < bottom, "inside the content height"
+    0
+
+# Cycling the layout repaints the cube in the new pane: the old pane's cube
+# is gone and the new one has pixels.
+[[test]]
+fn test_cycling_the_layout_moves_the_cube_to_the_new_pane() -> i32
+    var frame: RamFrame = RamFrame.new(SCREEN_W, SCREEN_H)
+    var s: Session = logged_in()
+    s.start_guest()
+    s.spin_guest(0.0)
+    session_paint(@&s, @&frame)
+    assert face_count(@frame, 0, SCREEN_W) > 0, "the cube painted"
+    let _key: bool = s.guest_key(0x14)
+    s.spin_guest(0.0)
+    session_paint(@&s, @&frame)
+    let guest: Rect = Layout.Rows.pane(1, SCREEN_W, SCREEN_H)
+    let guest_top: i64 = guest.top() as i64
+    let guest_left: i64 = guest.left() as i64
+    let guest_right: i64 = guest.right() as i64
+    assert face_count(@frame, 0, guest_top) == 0, "the old top pane has no cube now"
+    assert face_count(@frame, guest_left, guest_right) > 0, "the cube is in the bottom pane"
+    0
+
+# The shell's prompt stays on the terminal pane through the split and the
+# reflow: the grid keeps its bottom rows, and the shell redraws its own line.
+[[test]]
+fn test_the_split_keeps_the_terminal_prompt_visible() -> i32
+    var s: Session = shell_prompt()
+    assert s.shows_line("rzsh>"), "the prompt is up before the split"
+    s.show_stream(VKCUBE_OSC)
+    assert s.shows_line("rzsh>"), "the prompt is in the terminal pane"
+    let _key: bool = s.guest_key(0x14)
+    assert s.layout() == Layout.Rows, "the split stacked"
+    assert s.shows_line("rzsh>"), "the prompt survived the reflow"
+    0
+
