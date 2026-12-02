@@ -134,7 +134,25 @@ An accepted stream is a new handle on the listening attachment. Handles
 start at 1, are never reused within an attachment, and belong to that
 attachment only; a request id or handle from another attachment is
 rejected as the UDP path already rejects one. A listener with a full
-backlog refuses new SYNs (no SYN-ACK); it does not queue unboundedly.
+backlog refuses new SYNs (no SYN-ACK); it does not queue unboundedly. The
+backlog counts the connections still waiting for the app (half-open and
+completed-but-unaccepted), so accepting one frees its place at once.
+
+Independently of the per-listener backlog, a global half-open cap
+(`MAX_HALF_OPEN`) bounds the table's SYN-RECEIVED entries across every
+listener; a SYN over the cap is dropped with no SYN-ACK. There are no SYN
+cookies yet: a flood costs the dropped SYNs, and the cap's slots stay
+reserved until their SYN-ACK retransmissions give up or a RST releases
+them. This is the flood trade-off the next SYN-cookies milestone removes.
+
+A passive connection's SYN-ACK advertises a zero window until the app
+accepts the stream: there is no handle to deliver bytes under yet, and a
+per-connection pre-accept buffer would have to repeat the receive window's
+accounting. The backlog bounds how many connections can be held this way.
+`APP_ACCEPT` opens the window with one ACK carrying the real receive space,
+and the peer's data then follows normally; a peer that sends into the
+closed window anyway has its segments dropped, unacknowledged, and
+retransmitted after accept.
 
 ## 3. Buffers
 
@@ -194,7 +212,13 @@ The timers, each rescheduled by the state machine:
 - **SYN retransmit.** The same RTO schedule around the handshake; expiry
   fails the connect.
 - **TIME_WAIT.** 2 * MSL = 2 minutes after the active close completes
-  (RFC 9293). The 4-tuple is not reusable until it expires.
+  (RFC 9293). The 4-tuple is not reusable until it expires. A SYN that
+  reaches any synchronized state, TIME_WAIT included, is answered with a
+  challenge ACK and dropped (RFC 9293 section 3.10.7.4, RFC 5961). RFC
+  9293 section 3.6.1's optional reopening directly from TIME-WAIT (MAY-2)
+  is not implemented, and neither is the timestamp-option alternative, so
+  a new incarnation of the same 4-tuple waits out the 2 MSL. The
+  ephemeral-port scan never picks a 4-tuple that is still in TIME_WAIT.
 - **Keepalive.** Not in this milestone: an idle connection is left alone
   until the service loop adds the probe.
 
@@ -315,7 +339,7 @@ single-threaded loop as the table and the state machine move. Every counter
 but `connections` (the live count) only grows: active and passive opens,
 established and closed, retransmits, RTO expiries, keepalive and zero-window
 probes, RSTs sent and received, drops by reason (checksum, no listener,
-backlog full, malformed), and payload bytes in and out.
+backlog full, half-open cap, malformed), and payload bytes in and out.
 
 `/sys/net/tcp` is that block, generated when it is read: one `key value`
 line per counter, in the order the fields are declared. It is read-only and
