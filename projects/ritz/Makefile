@@ -639,6 +639,8 @@ help:
 	@echo "  make ritz     - Run .ritz language tests (test levels)"
 	@echo "  make ritz1_bootstrap - Build the ritz1_bootstrap compiler (make -j -C ritz1 ritz1_bootstrap)"
 	@echo "  make ritz1-bootstrap - Build ritz1_bootstrap + ritz1 in parallel (RITZ1_JOBS caps -j)"
+	@echo "  make ritz1-bootstrap SEED=<toolchain key> - Build with a published compiler, not ritz0"
+	@echo "                           (SEED=auto uses the newest published seed, SEED=ritz0 is the recovery path)"
 	@echo "  make examples - Build and test example packages"
 	@echo "  make build    - Build all examples (no tests)"
 	@echo "  make list     - List all packages"

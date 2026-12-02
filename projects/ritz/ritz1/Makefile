@@ -11,10 +11,15 @@
 #   ritz0 src/foo.ritz → build/foo.ll → build/foo.o
 #   ld build/*.o → ritz1_bootstrap
 
-# Compiler binaries
+# Compiler binaries.  BUILD_DIR is overridable so the fixed-point check and
+# the seed cross-check build in their own directory.  RITZ1 is what compiles
+# the `_sh` half; check_fixed_point.sh overrides it to make stage 3 the
+# stage-2 compiler's work rather than stage 1's.
+BUILD_DIR ?= build
 RITZ0 = python3 ../ritz0/ritz0.py
-RITZ1_BOOTSTRAP = build/ritz1_bootstrap
-RITZ1_SELFHOSTED = build/ritz1
+RITZ1_BOOTSTRAP ?= $(BUILD_DIR)/ritz1_bootstrap
+RITZ1_SELFHOSTED ?= $(BUILD_DIR)/ritz1
+RITZ1 ?= $(RITZ1_BOOTSTRAP)
 
 # Source files - each becomes a separate object file
 SRC_DIR = src
@@ -135,7 +140,6 @@ RITZLIB_DIR = ../ritzlib
 RITZLIB_MODULES = sys io str cstr fs fd fmt_digits string strview cmp hash siphash hashmap memory gvec drop option result json span os_env timer errno float fmt_display fmt_impls fmt_writer fmt_spec path path_norm sha256
 
 # Build artifacts
-BUILD_DIR = build
 LL_FILES = $(patsubst %,$(BUILD_DIR)/%.ll,$(SOURCES))
 OBJ_FILES = $(patsubst %,$(BUILD_DIR)/%.o,$(SOURCES))
 RITZLIB_OBJ = $(patsubst %,$(BUILD_DIR)/ritzlib_%.o,$(RITZLIB_MODULES))
@@ -180,6 +184,56 @@ LD_FLAGS = -dynamic-linker /lib64/ld-linux-x86-64.so.2 -lc
 
 # Environment for import resolution
 export RITZ_PATH = $(shell cd .. && pwd)
+
+# === The seed (AGAST #5073) ===
+# SEED selects the compiler that builds stage 1:
+#   ritz0       the historical Python bootstrap, and the recovery path when
+#               a published seed is bad
+#   <toolchain> a published toolchain's own ritz1; ../scripts/seed-compiler.sh
+#               resolves the key to a binary without Python
+#   auto        the most recently published toolchain on this host, else
+#               ritz0 -- a checkout with nothing published must still build
+ifeq ($(strip $(SEED)),)
+SEED := auto
+endif
+SEED_MODE := ritz0
+SEED_COMPILER :=
+ifeq ($(SEED),auto)
+SEED_COMPILER := $(shell ../scripts/seed-compiler.sh --latest 2>/dev/null)
+ifneq ($(strip $(SEED_COMPILER)),)
+SEED_MODE := seed
+endif
+else ifneq ($(SEED),ritz0)
+SEED_COMPILER := $(shell ../scripts/seed-compiler.sh $(SEED) 2>/dev/null)
+ifeq ($(strip $(SEED_COMPILER)),)
+$(error SEED=$(SEED): no published compiler for that toolchain key (see projects/ritz/docs/TOOLCHAIN.md; `SEED=ritz0` is the recovery path))
+endif
+SEED_MODE := seed
+endif
+
+# A build is named by the seed that produced it.  Its mtime moves only when
+# the mode or the seed key changes, so switching `SEED=ritz0` <=> a key
+# rebuilds; an identical seed does not, and the incremental build stays
+# incremental (AGAST #5073).
+SEED_STAMP = $(BUILD_DIR)/seed.stamp
+$(SEED_STAMP): FORCE | $(BUILD_DIR)
+	@printf '%s %s\n' '$(SEED_MODE)' '$(SEED)' > $@.tmp; \
+	  cmp -s $@.tmp $@ 2>/dev/null || mv $@.tmp $@; \
+	  rm -f $@.tmp
+
+# How a ritzlib module becomes its object.  ritz0 mode goes through the CAS
+# store (a Python driver around ritz0); seed mode compiles it with the seed
+# compiler and clang, so the seeded build's compile path has no Python at
+# all.
+ifeq ($(SEED_MODE),seed)
+RITZLIB_DEPS = $(SEED_COMPILER) $(SEED_STAMP)
+RITZLIB_COMPILE = $(SEED_COMPILER) $< -o $@.ll && $(CLANG_OBJ) -c -O2 $@.ll -o $@
+RITZLIB_WHERE = seed compiler
+else
+RITZLIB_DEPS = $(RITZ0_STAMP) $(SEED_STAMP)
+RITZLIB_COMPILE = $(CAS_OBJ) $< $@
+RITZLIB_WHERE = artifact store
+endif
 
 .PHONY: all clean distclean ritz1_bootstrap bootstrap verify test stats
 
@@ -230,10 +284,20 @@ FORCE:
 # Compile .ritz to .ll (1:1, with imports as external declarations).
 # All modules use --no-runtime: main.ritz defines main(), and _start comes
 # from runtime/ritz_start*.o at link time.
-$(BUILD_DIR)/%.ll: $(SRC_DIR)/%.ritz $(RITZ0_STAMP) | $(BUILD_DIR)
+ifeq ($(SEED_MODE),seed)
+# A published compiler builds stage 1.  It is the self-hosted `ritz1` of the
+# seed, so it emits the `_sh`-style IR the old `ritz0` path emitted: no
+# `--no-runtime`, because the seed has no Python runtime to ask about.
+$(BUILD_DIR)/%.ll: $(SRC_DIR)/%.ritz $(SEED_COMPILER) $(SEED_STAMP) | $(BUILD_DIR)
+	@echo "Seeded compiling $< → $@ (seed $(SEED))"
+	@$(MKDEPS) $< $@ $(BUILD_DIR)/$*_sh.ll > $(BUILD_DIR)/$*.d.tmp && mv $(BUILD_DIR)/$*.d.tmp $(BUILD_DIR)/$*.d
+	$(SEED_COMPILER) $< -o $@
+else
+$(BUILD_DIR)/%.ll: $(SRC_DIR)/%.ritz $(RITZLIB_DEPS) | $(BUILD_DIR)
 	@echo "Compiling $< → $@"
 	@$(MKDEPS) $< $@ $(BUILD_DIR)/$*_sh.ll > $(BUILD_DIR)/$*.d.tmp && mv $(BUILD_DIR)/$*.d.tmp $(BUILD_DIR)/$*.d
 	$(RITZ0) $< --no-runtime -o $@
+endif
 
 # Compile .ll to .o (use clang directly for LLVM IR)
 $(BUILD_DIR)/%.o: $(BUILD_DIR)/%.ll
@@ -254,42 +318,42 @@ $(BUILD_DIR)/%.o: $(BUILD_DIR)/%.ll
 # and linked ritzlib objects the pre-edit ritz0 had compiled.
 CAS_OBJ = python3 ../cas.py get-or-build
 
-$(BUILD_DIR)/ritzlib_%.o: $(RITZLIB_DIR)/%.ritz $(RITZ0_STAMP) | $(BUILD_DIR)
-	@echo "ritzlib/$*.ritz → $@ (artifact store)"
+$(BUILD_DIR)/ritzlib_%.o: $(RITZLIB_DIR)/%.ritz $(RITZLIB_DEPS) | $(BUILD_DIR)
+	@echo "ritzlib/$*.ritz → $@ ($(RITZLIB_WHERE))"
 	@$(MKDEPS) $< $@ > $(BUILD_DIR)/ritzlib_$*.d.tmp && mv $(BUILD_DIR)/ritzlib_$*.d.tmp $(BUILD_DIR)/ritzlib_$*.d
-	$(CAS_OBJ) $< $@
+	$(RITZLIB_COMPILE)
 
 # Nested ritzlib modules (ritzlib/os/env.ritz -> ritzlib_os_env).  Explicit
 # rules beat the ritzlib_% pattern above, which would look for os_env.ritz.
-$(BUILD_DIR)/ritzlib_os_env.o: $(RITZLIB_DIR)/os/env.ritz $(RITZ0_STAMP) | $(BUILD_DIR)
-	@echo "ritzlib/os/env.ritz → $@ (artifact store)"
+$(BUILD_DIR)/ritzlib_os_env.o: $(RITZLIB_DIR)/os/env.ritz $(RITZLIB_DEPS) | $(BUILD_DIR)
+	@echo "ritzlib/os/env.ritz → $@ ($(RITZLIB_WHERE))"
 	@$(MKDEPS) $< $@ > $(BUILD_DIR)/ritzlib_os_env.d.tmp && mv $(BUILD_DIR)/ritzlib_os_env.d.tmp $(BUILD_DIR)/ritzlib_os_env.d
-	$(CAS_OBJ) $< $@
+	$(RITZLIB_COMPILE)
 
-$(BUILD_DIR)/ritzlib_fmt_digits.o: $(RITZLIB_DIR)/fmt/digits.ritz $(RITZ0_STAMP) | $(BUILD_DIR)
-	@echo "ritzlib/fmt/digits.ritz → $@ (artifact store)"
+$(BUILD_DIR)/ritzlib_fmt_digits.o: $(RITZLIB_DIR)/fmt/digits.ritz $(RITZLIB_DEPS) | $(BUILD_DIR)
+	@echo "ritzlib/fmt/digits.ritz → $@ ($(RITZLIB_WHERE))"
 	@$(MKDEPS) $< $@ > $(BUILD_DIR)/ritzlib_fmt_digits.d.tmp && mv $(BUILD_DIR)/ritzlib_fmt_digits.d.tmp $(BUILD_DIR)/ritzlib_fmt_digits.d
-	$(CAS_OBJ) $< $@
+	$(RITZLIB_COMPILE)
 
-$(BUILD_DIR)/ritzlib_fmt_display.o: $(RITZLIB_DIR)/fmt/display.ritz $(RITZ0_STAMP) | $(BUILD_DIR)
-	@echo "ritzlib/fmt/display.ritz → $@ (artifact store)"
+$(BUILD_DIR)/ritzlib_fmt_display.o: $(RITZLIB_DIR)/fmt/display.ritz $(RITZLIB_DEPS) | $(BUILD_DIR)
+	@echo "ritzlib/fmt/display.ritz → $@ ($(RITZLIB_WHERE))"
 	@$(MKDEPS) $< $@ > $(BUILD_DIR)/ritzlib_fmt_display.d.tmp && mv $(BUILD_DIR)/ritzlib_fmt_display.d.tmp $(BUILD_DIR)/ritzlib_fmt_display.d
-	$(CAS_OBJ) $< $@
+	$(RITZLIB_COMPILE)
 
-$(BUILD_DIR)/ritzlib_fmt_impls.o: $(RITZLIB_DIR)/fmt/impls.ritz $(RITZ0_STAMP) | $(BUILD_DIR)
-	@echo "ritzlib/fmt/impls.ritz → $@ (artifact store)"
+$(BUILD_DIR)/ritzlib_fmt_impls.o: $(RITZLIB_DIR)/fmt/impls.ritz $(RITZLIB_DEPS) | $(BUILD_DIR)
+	@echo "ritzlib/fmt/impls.ritz → $@ ($(RITZLIB_WHERE))"
 	@$(MKDEPS) $< $@ > $(BUILD_DIR)/ritzlib_fmt_impls.d.tmp && mv $(BUILD_DIR)/ritzlib_fmt_impls.d.tmp $(BUILD_DIR)/ritzlib_fmt_impls.d
-	$(CAS_OBJ) $< $@
+	$(RITZLIB_COMPILE)
 
-$(BUILD_DIR)/ritzlib_fmt_writer.o: $(RITZLIB_DIR)/fmt/writer.ritz $(RITZ0_STAMP) | $(BUILD_DIR)
-	@echo "ritzlib/fmt/writer.ritz → $@ (artifact store)"
+$(BUILD_DIR)/ritzlib_fmt_writer.o: $(RITZLIB_DIR)/fmt/writer.ritz $(RITZLIB_DEPS) | $(BUILD_DIR)
+	@echo "ritzlib/fmt/writer.ritz → $@ ($(RITZLIB_WHERE))"
 	@$(MKDEPS) $< $@ > $(BUILD_DIR)/ritzlib_fmt_writer.d.tmp && mv $(BUILD_DIR)/ritzlib_fmt_writer.d.tmp $(BUILD_DIR)/ritzlib_fmt_writer.d
-	$(CAS_OBJ) $< $@
+	$(RITZLIB_COMPILE)
 
-$(BUILD_DIR)/ritzlib_fmt_spec.o: $(RITZLIB_DIR)/fmt/spec.ritz $(RITZ0_STAMP) | $(BUILD_DIR)
-	@echo "ritzlib/fmt/spec.ritz → $@ (artifact store)"
+$(BUILD_DIR)/ritzlib_fmt_spec.o: $(RITZLIB_DIR)/fmt/spec.ritz $(RITZLIB_DEPS) | $(BUILD_DIR)
+	@echo "ritzlib/fmt/spec.ritz → $@ ($(RITZLIB_WHERE))"
 	@$(MKDEPS) $< $@ > $(BUILD_DIR)/ritzlib_fmt_spec.d.tmp && mv $(BUILD_DIR)/ritzlib_fmt_spec.d.tmp $(BUILD_DIR)/ritzlib_fmt_spec.d
-	$(CAS_OBJ) $< $@
+	$(RITZLIB_COMPILE)
 
 # === Build ritz1_bootstrap from source using ritz0 ===
 ritz1_bootstrap: $(RITZ1_BOOTSTRAP)
@@ -304,15 +368,24 @@ $(RITZ1_BOOTSTRAP): $(OBJ_FILES) $(RITZLIB_OBJ) $(RUNTIME)
 bootstrap: $(RITZ1_SELFHOSTED)
 	@echo "✓ Bootstrap complete: $(RITZ1_SELFHOSTED)"
 	@ls -lh $(RITZ1_SELFHOSTED)
+ifeq ($(SEED_MODE),seed)
+ifeq ($(BUILD_DIR),build)
+# Stage 1 came from a published seed, so the fixed-point claim that matters
+# is that the next compiler rebuilds itself: stage 2 compiles the sources
+# again and must emit stage 3 byte for byte (AGAST #5073).
+	@bash ../../builder/check_fixed_point.sh .
+endif
+endif
 
 # Self-hosted compilation uses the same pattern
-# Each module is compiled by ritz1 instead of ritz0
+# Each module is compiled by ritz1 instead of ritz0.  RITZ1 is stage 1 by
+# default; check_fixed_point.sh overrides it with stage 2.
 SELFHOSTED_LL = $(patsubst %,$(BUILD_DIR)/%_sh.ll,$(SOURCES))
 SELFHOSTED_OBJ = $(patsubst %,$(BUILD_DIR)/%_sh.o,$(SOURCES))
 
-$(BUILD_DIR)/%_sh.ll: $(SRC_DIR)/%.ritz $(RITZ1_BOOTSTRAP) | $(BUILD_DIR)
+$(BUILD_DIR)/%_sh.ll: $(SRC_DIR)/%.ritz $(RITZ1) | $(BUILD_DIR)
 	@echo "Self-compiling $< → $@"
-	$(RITZ1_BOOTSTRAP) $< -o $@
+	$(RITZ1) $< -o $@
 
 $(BUILD_DIR)/%_sh.o: $(BUILD_DIR)/%_sh.ll
 	@echo "Compiling $< → $@"

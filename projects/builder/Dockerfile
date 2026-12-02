@@ -14,10 +14,18 @@
 # that does not match the binary fails the build.  BuildKit reuses the
 # bootstrap stage's layers, so the second pass costs only the runtime stage.
 #
+# AGAST #5073: `--build-arg SEED=<toolchain key>` builds the compiler with a
+# published compiler instead of ritz0 (whose tree, CAS and llvmlite are then
+# not installed at all).  The seed is fetched by
+# projects/ritz/scripts/seed-compiler.sh from RZ_TOOLCHAIN_URL (or a cache the
+# builder covers) and the bootstrap writes the next compiler from it; the
+# stage 2 == stage 3 check still runs.  `SEED=auto` (the default) uses the
+# most recently published seed it can resolve, else ritz0.
+#
 # Stages:
 #   toolchain  Debian + clang/lld/llvm 21 (CI's CLANG_VERSION) + binutils,
 #              make and Python: everything that builds the compiler.
-#   bootstrap  ritz0 -> ritz1_bootstrap -> ritz1, the stage 2 == stage 3
+#   bootstrap  seed -> ritz1_bootstrap -> ritz1, the stage 2 == stage 3
 #              check, then the runtime tree (ritzlib and ritzunit packed)
 #              and the native tools staged.
 #   runtime    the base image + Python's standard library + the Vulkan
@@ -30,6 +38,10 @@
 # and ritz1 has DT_NEEDED libc.so.6 (README, "Base image").
 ARG BASE=debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 ARG LLVM_MAJOR=21
+# The bootstrap's seed (AGAST #5073): `ritz0`, a published toolchain key, or
+# `auto`.  Global so the bootstrap stage can declare the same default.
+ARG SEED=auto
+ARG RZ_TOOLCHAIN_URL=
 
 FROM ${BASE} AS toolchain
 ARG LLVM_MAJOR
@@ -46,7 +58,7 @@ RUN set -eu; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
         "clang-${LLVM_MAJOR}" "lld-${LLVM_MAJOR}" "llvm-${LLVM_MAJOR}" \
-        binutils make python3 python3-venv; \
+        binutils make python3 python3-venv curl; \
     rm -rf /var/lib/apt/lists/*
 # The pin CI applies (.github/actions/setup): the versioned bindir first on
 # PATH, so bare `clang`, `ld.lld`, `lld-link` and `llvm-ar` are LLVM 21.
@@ -54,11 +66,20 @@ ENV PATH=/usr/lib/llvm-${LLVM_MAJOR}/bin:$PATH
 
 FROM toolchain AS bootstrap
 ARG LLVM_MAJOR
-# ritz0, the first stage of the bootstrap, is Python on llvmlite; the lock is
-# the version CI installs.  Only the bootstrap needs it: the image does not.
+ARG SEED=auto
+ARG RZ_TOOLCHAIN_URL=
+ENV RZ_TOOLCHAIN_URL=${RZ_TOOLCHAIN_URL}
+# ritz0, the first stage of the historical bootstrap, is Python on llvmlite;
+# the lock is the version CI installs.  Only the bootstrap needs it, and only
+# when ritz0 is the seed: a published seed is a compiled ritz1, so nothing
+# Python compiles the next compiler (AGAST #5073).
 COPY projects/ritz/requirements.lock /tmp/requirements.lock
-RUN python3 -m venv /opt/venv \
- && /opt/venv/bin/pip install --no-cache-dir -c /tmp/requirements.lock llvmlite
+RUN if printf '%s' "$SEED" | grep -Eq '^[0-9a-f]{1,64}$'; then \
+        echo "SEED=$SEED: seeded by a published compiler, not ritz0"; \
+    else \
+        python3 -m venv /opt/venv \
+        && /opt/venv/bin/pip install --no-cache-dir -c /tmp/requirements.lock llvmlite; \
+    fi
 # pytest, CI's pinned one, for the packages whose test.sh runs it (rllvm,
 # razm: AGAST #4847). Pure Python, so it is installed apart and copied into
 # the runtime's dist-packages; the image has no pip and no venv.
@@ -75,8 +96,15 @@ WORKDIR /src
 # different width does not redo the toolchain install above.
 ARG RITZ1_JOBS=
 ENV RITZ1_JOBS=${RITZ1_JOBS}
-RUN make -C projects/ritz ritz1-bootstrap
-RUN bash projects/builder/check_fixed_point.sh projects/ritz/ritz1
+# The seed compiles stage 1, stage 1 compiles stage 2.  A seeded build ran
+# the stage 2 == stage 3 check itself (ritz1/Makefile's bootstrap target);
+# the ritz0 path still runs it here.
+RUN make -C projects/ritz ritz1-bootstrap SEED="${SEED}"
+RUN if printf '%s' "$SEED" | grep -Eq '^[0-9a-f]{1,64}$'; then \
+        echo "seeded: stage 2 == stage 3 was checked by the bootstrap"; \
+    else \
+        bash projects/builder/check_fixed_point.sh projects/ritz/ritz1; \
+    fi
 # ritzlib and ritzunit are packed in place, by this image's ritz1
 # and driver, so every container links their archives instead of compiling
 # both on its cold CAS; rllvm and razm are built once, for the image

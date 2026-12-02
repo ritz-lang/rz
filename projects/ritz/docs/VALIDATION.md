@@ -25,6 +25,15 @@ higher just wastes time.
 | **3. Full matrix** | `make matrix-full` | 4–5 min | Pre-push, OR after touching anything that affects ritz1_bootstrap's own codegen |
 | **4. Pristine** | `make -C ritz1 clean && make -C ritz1 bootstrap && python3 tools/run_regression_matrix.py` | ~5 min | Debugging "is this real or stale build?" — last resort |
 
+Every `make ... ritz1-bootstrap` accepts `SEED=<toolchain key>`: stage 1 is
+then built by the published compiler named by that key instead of ritz0, and
+the stage-2 == stage-3 check follows (AGAST #5073). `SEED=auto` (the default)
+uses the newest published seed the host can resolve, else ritz0;
+`SEED=ritz0` is the recovery path when a published seed is bad. A seeded
+build moves the toolchain key off ritz0, so an ritz0 edit no longer forces a
+rebuild. `docs/TOOLCHAIN.md` has the resolution order and the release tier's
+`seed-cross-check.sh`.
+
 **Default cadence**: stay at level 1 until your change passes for the test you're
 working on. Run level 2 once before committing. Run level 3 once before pushing
 (or whenever you touch anything that shows up in `ritz1_bootstrap`'s own compiled output).

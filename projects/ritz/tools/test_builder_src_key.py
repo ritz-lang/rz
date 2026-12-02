@@ -310,3 +310,102 @@ def test_toolchain_key_is_a_stable_short_hex_string(repo):
     assert len(key) == 16
     assert all(c in "0123456789abcdef" for c in key)
     assert key == builder_src_key.toolchain_key(root, sha)
+
+
+# --- the seed replaces ritz0 in layer 1 (B5, AGAST #5073) ------------------
+#
+# The bootstrap is seeded by a published compiler (`make ritz1-bootstrap
+# SEED=<toolchain key>`), not ritz0.  Once it is, ritz0's tree is not read
+# by the build: it is replaced in the key by the seed's own key, so editing
+# ritz0 no longer forces a compiler rebuild.  What still builds the
+# compiler -- ritz1, ritzlib, the runtime shims, the recipe -- still moves
+# the key.
+
+SEED_A = "0123456789abcdef"
+SEED_B = "fedcba9876543210"
+
+
+def test_seeded_key_differs_from_the_ritz0_key(repo):
+    root, sha = repo
+    assert (builder_src_key.toolchain_key(root, sha, seed=SEED_A)
+            != builder_src_key.toolchain_key(root, sha))
+
+
+def test_the_seed_key_is_the_seed_identity(repo):
+    """The key names *which* seed built the compiler: two seeds, two keys."""
+    root, sha = repo
+    assert (builder_src_key.toolchain_key(root, sha, seed=SEED_A)
+            != builder_src_key.toolchain_key(root, sha, seed=SEED_B))
+
+
+def test_ritz0_is_the_unseeded_key(repo):
+    """`SEED=ritz0` is the escape hatch: it must name exactly today's build."""
+    root, sha = repo
+    assert (builder_src_key.toolchain_key(root, sha, seed="ritz0")
+            == builder_src_key.toolchain_key(root, sha))
+    assert (builder_src_key.toolchain_key(root, sha, seed=None)
+            == builder_src_key.toolchain_key(root, sha, seed="ritz0"))
+
+
+@pytest.mark.parametrize("rel,content", [
+    ("projects/ritz/ritz0/lexer.py", "# ritz0 v2\n"),
+    # ritz0-only inputs: cas.py is the ritz0 symbol anchor, requirements.lock
+    # pins llvmlite.  The seed compiler replaces both.
+    ("projects/ritz/cas.py", "# symbol anchor v2\n"),
+    ("projects/ritz/requirements.lock", "llvmlite==2\n"),
+])
+def test_seeded_key_ignores_ritz0_only_inputs(repo, rel, content):
+    root, sha_a = repo
+    sha_b = _commit(root, {rel: content}, f"touch {rel}")
+    assert (builder_src_key.toolchain_key(root, sha_a, seed=SEED_A)
+            == builder_src_key.toolchain_key(root, sha_b, seed=SEED_A))
+    # The ritz0-seeded key still moves: the cross-check build sees the edit.
+    assert (builder_src_key.toolchain_key(root, sha_a)
+            != builder_src_key.toolchain_key(root, sha_b))
+
+
+@pytest.mark.parametrize("rel,content", [
+    ("projects/ritz/ritz1/src/main.ritz", "// ritz1 v2\n"),
+    ("projects/ritz/ritzlib/io.ritz", "// ritzlib v2\n"),
+    ("projects/ritz/runtime/ritz_start.ll", "; shim v2\n"),
+    ("projects/ritz/ritz1/Makefile", "bootstrap:\n\t@echo v2\n"),
+    ("projects/ritz/Makefile", "ritz1-bootstrap:\n\t@echo v2\n"),
+    ("projects/builder/Dockerfile", "FROM scratch\n# v2\n"),
+])
+def test_seeded_key_moves_on_a_compiler_input(repo, rel, content):
+    root, sha_a = repo
+    sha_b = _commit(root, {rel: content}, f"touch {rel}")
+    assert (builder_src_key.toolchain_key(root, sha_a, seed=SEED_A)
+            != builder_src_key.toolchain_key(root, sha_b, seed=SEED_A))
+
+
+def test_seeded_src_key_tracks_the_seeded_toolchain_key(repo):
+    """Layer 2 is defined through layer 1: the seed is part of the src key,
+    and a compiler input (ritzlib) still moves both."""
+    root, sha_a = repo
+    assert (builder_src_key.src_key(root, sha_a, seed=SEED_A)
+            != builder_src_key.src_key(root, sha_a))
+    sha_b = _commit(root, {"projects/ritz/ritzlib/io.ritz": "// ritzlib v2\n"},
+                     "ritzlib")
+    assert (builder_src_key.src_key(root, sha_a, seed=SEED_A)
+            != builder_src_key.src_key(root, sha_b, seed=SEED_A))
+
+
+def test_a_seed_that_is_not_a_key_is_refused(repo):
+    """`auto` is resolved by the Makefile, never hashed: a key that is not a
+    toolchain key is a caller bug, not an input."""
+    root, sha = repo
+    for bad in ("auto", "RITZ0", "../../etc/passwd", "xyz", "ABCDEF"):
+        with pytest.raises(ValueError):
+            builder_src_key.toolchain_key(root, sha, seed=bad)
+
+
+def test_cli_takes_the_seed():
+    """The gate computes the key the Makefile will build with:
+    `builder_src_key.py --toolchain --seed <key>`."""
+    with_seed = subprocess.run(
+        [sys.executable, str(TOOLS_DIR / "builder_src_key.py"),
+         "--toolchain", "--seed", SEED_A, "HEAD"],
+        check=True, capture_output=True, text=True, cwd=REPO_ROOT).stdout.strip()
+    assert with_seed == builder_src_key.toolchain_key(REPO_ROOT, "HEAD", seed=SEED_A)
+    assert with_seed != builder_src_key.toolchain_key(REPO_ROOT, "HEAD")

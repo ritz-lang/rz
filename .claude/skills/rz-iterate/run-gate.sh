@@ -364,6 +364,11 @@ TOOLCHAIN_JOBS="--job build-all --job test-all --job tools-tests --job bootstrap
 TOOLCHAIN_KEY=""
 TOOLCHAIN_CACHE=""
 if [[ -z "${RZ_GATE_CMD:-}" && -f "$WT/projects/ritz/tools/toolchain_gate.py" ]]; then
+    # AGAST #5073.  Prefer the artifact for this commit's ritz0-seeded key
+    # (the #5072 cache-hit path).  Only if that is not published does the
+    # default seed come in: the newest published toolchain, whose key this
+    # commit's *seeded* build is named by.
+    TOOLCHAIN_SEED=""
     plan=(plan "$SHA" --root "$WT")
     if [[ -n "$TOOLCHAIN_PUBLISH_DIR" ]]; then
         plan+=(--publish-dir "$TOOLCHAIN_PUBLISH_DIR")
@@ -372,6 +377,25 @@ if [[ -z "${RZ_GATE_CMD:-}" && -f "$WT/projects/ritz/tools/toolchain_gate.py" ]]
         plan+=(--url "$TOOLCHAIN_URL")
     fi
     PLAN="$(cd "$WT" && python3 projects/ritz/tools/toolchain_gate.py "${plan[@]}" 2>/dev/null)" || PLAN=""
+
+    if [[ "$PLAN" == bootstrap=1* && ( -n "$TOOLCHAIN_PUBLISH_DIR" || -n "$TOOLCHAIN_URL" ) ]]; then
+        TOOLCHAIN_SEED="$(RZ_TOOLCHAIN_PUBLISH_DIR="$TOOLCHAIN_PUBLISH_DIR" \
+            RZ_TOOLCHAIN_URL="$TOOLCHAIN_URL" \
+            bash "$WT/projects/ritz/scripts/seed-compiler.sh" --latest-key 2>/dev/null || true)"
+        if [[ -n "$TOOLCHAIN_SEED" && "$TOOLCHAIN_SEED" != ritz0 ]]; then
+            seeded_key="$(cd "$WT" && python3 projects/ritz/tools/builder_src_key.py \
+                --toolchain --seed "$TOOLCHAIN_SEED" "$SHA")"
+            plan=(plan "$SHA" --root "$WT" --key "$seeded_key")
+            if [[ -n "$TOOLCHAIN_PUBLISH_DIR" ]]; then
+                plan+=(--publish-dir "$TOOLCHAIN_PUBLISH_DIR")
+            fi
+            if [[ -n "$TOOLCHAIN_URL" ]]; then
+                plan+=(--url "$TOOLCHAIN_URL")
+            fi
+            PLAN="$(cd "$WT" && python3 projects/ritz/tools/toolchain_gate.py "${plan[@]}" 2>/dev/null)" || PLAN=""
+        fi
+    fi
+
     if [[ "$PLAN" == bootstrap=* ]]; then
         TOOLCHAIN_KEY="${PLAN#* key=}"; TOOLCHAIN_KEY="${TOOLCHAIN_KEY%% *}"
     fi
@@ -718,12 +742,24 @@ SCRIPT="${LOG%.log}.unit.sh"
 # The lock check's helpers (host-env.sh) go first: the unit sources nothing.
 { declare -f rz_lock_pins rz_venv_drift; printf '%s\n' "$INNER"; } > "$SCRIPT"
 
+# The unit's build step (scripts/toolchain-build.sh) resolves the seed from
+# these too, so a gate with a mirror builds seeded rather than falling back
+# to ritz0 (AGAST #5073).
+TOOLCHAIN_ENV=()
+if [[ -n "$TOOLCHAIN_PUBLISH_DIR" ]]; then
+    TOOLCHAIN_ENV+=(--setenv=RZ_TOOLCHAIN_PUBLISH_DIR="$TOOLCHAIN_PUBLISH_DIR")
+fi
+if [[ -n "$TOOLCHAIN_URL" ]]; then
+    TOOLCHAIN_ENV+=(--setenv=RZ_TOOLCHAIN_URL="$TOOLCHAIN_URL")
+fi
+
 systemd-run --user --quiet --unit="$UNIT" --collect --working-directory="$WT" \
     --slice=ritz-gate.slice --property=CPUWeight=100 \
     --setenv=PATH="$PATH" --setenv=HOME="$HOME" \
     --setenv=RZ_LOG="$LOG" --setenv=RZ_SHA="$SHA" --setenv=RZ_CMD="$CMD" \
     --setenv=RZ_SLOTS="$SLOTS" --setenv=RZ_TSLOTS="$TSLOTS" --setenv=RZ_DIR="$GATES" \
     --setenv=RZ_WT="$WT" \
+    "${TOOLCHAIN_ENV[@]}" \
     --setenv=RZ_POLL="${RZ_GATE_POLL:-20}" --setenv=RZ_UNIT="$UNIT" \
     --setenv=RZ_TRAIN="${RZ_GATE_TRAIN:-0}" \
     --setenv=RZ_HOLD="${RZ_GATE_TRAIN_HOLD:-600}" \
