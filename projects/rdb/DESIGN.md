@@ -46,8 +46,10 @@ the child is held while the stub writes a temporary breakpoint at its entry
 into its page table, and only then started. It stops before its first
 instruction and the stub reports the stop on COM2. One program is traced
 at a time; a second `spawn_traced` fails with `EAGAIN` until the first ends
-or is detached. In userspace it is ritzlib's `Command.trace()`, and Indium's
+or is detached. In userspace it is ritzlib's `Command.trace()`, and rzsh's
 `trace PROGRAM [ARGS...]` runs a program that way and waits for it.
+`make -C projects/indium shell RDB_PIPE=BASE` boots with COM2 on the
+FIFOs `BASE.in` and `BASE.out`.
 
 ## The protocol
 
@@ -122,6 +124,7 @@ taken off.
   the remote client, session and console against a scripted fake stub.
 - `harland/test/test_uptr.ritz`: the user-range check the stub's memory
   access leans on.
-- `harland/tools/test_rdb_boot.sh`: boots Harland, starts `trace
-  /bin/hello` from the shell and runs a `--batch` rdb session over COM2:
-  break at `main`, continue, step, registers, memory, source line, exit.
+- `indium/tools/rdb_smoke.sh`: boots the `make shell` image with COM2 on
+  two FIFOs, types `trace /test/hello` and runs a `--batch` rdb session
+  over COM2: break at `main`, continue, step, registers, memory, where,
+  and continue to `exited with code 0`.
