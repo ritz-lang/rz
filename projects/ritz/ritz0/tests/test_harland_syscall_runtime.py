@@ -118,6 +118,8 @@ AREAS = {
     "random": ["sys_getrandom_handler"],
     # PcmPlay (233): one 48 kHz 16-bit stereo buffer on the HD Audio output.
     "pcm": ["sys_pcm_play_handler"],
+    # Prof (235): the sampling profiler's control and record read.
+    "prof": ["sys_prof_handler"],
 }
 
 VARS = {
@@ -276,8 +278,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # 68 with SysfsRegister (233, the /sys service mount); 69 with PcmPlay
     # (234, the HD Audio output); 70 with ClockSettime (95, the wall-clock
     # service); 73 with PtyOpen (96), TtyGetwinsize (97) and TtySetwinsize
-    # (98, #5300); 74 with FbEpoch (212, #5444).
-    assert len(regs) == 74, regs
+    # (98, #5300); 74 with FbEpoch (212, #5444); 75 with Prof (235, the
+    # sampling profiler).
+    assert len(regs) == 75, regs
     for _, handler in regs:
         owner = [a for a, fns in AREAS.items() if handler in fns]
         assert len(owner) == 1, f"{handler} is defined in no area module"
