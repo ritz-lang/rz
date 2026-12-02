@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Resolve through resolvd in a Harland shell over the serial console.
 
-    resolvd_session.py LOG TIMEOUT DNS_PORT -- QEMU_ARGV...
+    resolvd_session.py LOG TIMEOUT DNS_PORT SPLIT_PORT -- QEMU_ARGV...
 
 Starts QEMU with COM1 on a unix socket, waits for rzsh's prompt, netd's
 DHCP lease and resolvd's `[resolvd] serving`, then asks resolvd through the
@@ -15,6 +15,23 @@ fixture on 10.0.2.2:DNS_PORT:
   resolvd_probe example.test A      ten times in one line: resolvd frees each
                                     client's slot and exchange when it exits
   resolvd_probe big.example.test A  40 answers, TC over UDP and retried over TCP
+
+then changes resolvd's live state with /bin/resolvctl; a second fixture
+listens on 10.0.2.2:SPLIT_PORT:
+
+  resolvctl rule add example.test 10.0.2.2:SPLIT_PORT, then status lists it
+  resolvctl flush example.test; resolvd_probe example.test A
+                                    answered by the second fixture
+  resolvctl rule del example.test; resolvctl flush
+  resolvd_probe example.test A      answered by the first fixture again
+  resolvctl cache                   lists example.test A
+  resolvctl rule del example.test   no rule for 'example.test', exit 1
+  resolvctl reload                  exit 0, and status shows no rule
+  confine --resolver 0 -- resolvctl status
+                                    a READ-only capability: permission
+                                    denied, exit 1
+
+Which fixture answered is test_resolvd_boot.sh's check, from their logs.
 
 Every check prints one PASS or FAIL line. Exit 0 when every required check
 passed, 1 otherwise, 3 when QEMU could not be started.
@@ -41,6 +58,8 @@ PROBE = "/test/resolvd_probe"
 # More clients than resolvd's eight wait slots and the kernel's sixteen
 # shared objects: only a freed client makes room for the next.
 MANY_CLIENTS = 10
+CTL = "/bin/resolvctl"
+CONFINE = "/bin/confine"
 
 
 def _has(lines: list[str], needle: str) -> bool:
@@ -52,12 +71,13 @@ def _last(lines: list[str], want: str) -> bool:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) < 5 or argv[3] != "--":
-        print("usage: resolvd_session.py LOG TIMEOUT DNS_PORT -- QEMU_ARGV...",
+    if len(argv) < 6 or argv[4] != "--":
+        print("usage: resolvd_session.py LOG TIMEOUT DNS_PORT SPLIT_PORT -- QEMU_ARGV...",
               file=sys.stderr)
         return 2
-    log_path, timeout, dns_port = argv[0], float(argv[1]), int(argv[2])
-    qemu = argv[4:]
+    log_path, timeout = argv[0], float(argv[1])
+    split = f"10.0.2.2:{int(argv[3])}"
+    qemu = argv[5:]
 
     # Under /tmp, not TMPDIR: a gate's TMPDIR can overrun sun_path.
     sock_dir = tempfile.mkdtemp(prefix="rz_resolvd_", dir=os.environ.get("SOCK_DIR", "/tmp"))
@@ -138,6 +158,45 @@ def main(argv: list[str]) -> int:
                 lambda ls: (sum(1 for l in ls if l.startswith("answer: big.example.test")) == 40
                             and _has(ls, "10.0.0.40")
                             and _last(ls, "0")))
+
+            run(f"{CTL} rule add example.test {split} ; echo $?",
+                "resolvctl rule add: a split rule for example.test, exit 0",
+                lambda ls: _last(ls, "0"))
+            run(f"{CTL} status ; echo $?",
+                "resolvctl status: lists the split rule and the cache",
+                lambda ls: (_has(ls, f"example.test  {split}")
+                            and _has(ls, "cache: ")
+                            and _last(ls, "0")))
+            run(f"{CTL} flush example.test ; echo $?",
+                "resolvctl flush NAME: drops example.test's cached answers",
+                lambda ls: (_has(ls, "flushed ") and _last(ls, "0")))
+            run(f"{PROBE} example.test A ; echo $?",
+                "probe under the split rule: answered (by the second fixture)",
+                lambda ls: (_has(ls, "93.184.216.34") and _last(ls, "0")))
+            run(f"{CTL} rule del example.test ; echo $?",
+                "resolvctl rule del: removes the split rule, exit 0",
+                lambda ls: _last(ls, "0"))
+            run(f"{CTL} flush ; echo $?",
+                "resolvctl flush: drops every cached answer",
+                lambda ls: (_has(ls, "flushed ") and _last(ls, "0")))
+            run(f"{PROBE} example.test A ; echo $?",
+                "probe after the delete: answered (by the default fixture again)",
+                lambda ls: (_has(ls, "93.184.216.34") and _last(ls, "0")))
+            run(f"{CTL} cache ; echo $?",
+                "resolvctl cache: lists example.test A",
+                lambda ls: (_has(ls, "example.test A IN answer ") and _last(ls, "0")))
+            run(f"{CTL} rule del example.test ; echo $?",
+                "resolvctl rule del of no rule: refused, exit 1",
+                lambda ls: (_has(ls, "resolvctl: no rule for 'example.test'") and _last(ls, "1")))
+            run(f"{CTL} reload ; echo $?",
+                "resolvctl reload: re-reads /etc/resolve.toml, exit 0",
+                lambda ls: _last(ls, "0"))
+            run(f"{CTL} status ; echo $?",
+                "resolvctl status after reload: the file's state, no rules",
+                lambda ls: (_has(ls, "rules: none") and _last(ls, "0")))
+            run(f"{CONFINE} --resolver 0 -- {CTL} status ; echo $?",
+                "resolvctl without the admin right: permission denied, exit 1",
+                lambda ls: (_has(ls, "resolvctl: permission denied") and _last(ls, "1")))
 
             con.type_line("exit")
             tail = con.drain(timeout)

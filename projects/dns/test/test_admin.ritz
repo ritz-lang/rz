@@ -1,0 +1,665 @@
+# test/test_admin.ritz - the resolvd admin channel's request and reply codec
+#
+# Every request and reply round-trips through its bytes, and every malformed
+# message decodes to the AdminCodecError that names what is wrong with it:
+# resolvd decodes requests from any admin client, and resolvctl decodes the
+# replies.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.admin {
+    AdminError, AdminReply, AdminRequest, CacheDump, ProfileReport, RuleReport,
+    StatusReport,
+}
+import lib.admin_wire {
+    ADMIN_VERSION, AdminCodecError, AdminReader, AdminWriter, admin_reader, admin_writer, MAX_ADMIN_MESSAGE, MAX_SERVERS, MAX_TEXT,
+    cache_fixed_len, cache_line_wire_len, is_dns_name, profile_wire_len,
+    rule_wire_len, servers_wire_len, status_fixed_len,
+}
+import lib.cache { CacheLine, CachedKind }
+
+import test.support.fake_dns { addr }
+
+const OP_STATUS: u8 = 1
+const OP_RULE_ADD: u8 = 2
+const OP_RULE_DEL: u8 = 3
+
+# The request's bytes. Fails the calling test when it does not encode.
+[[test_helper]]
+fn request_bytes(request: AdminRequest) -> Vec<u8>
+    match request.encode()
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the request encodes"
+            vec_new<u8>()
+
+# The reply's bytes. Fails the calling test when it does not encode.
+[[test_helper]]
+fn reply_bytes(reply: AdminReply) -> Vec<u8>
+    match reply.encode()
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the reply encodes"
+            vec_new<u8>()
+
+# `bytes` decoded as a reply. Fails the calling test when it does not decode.
+[[test_helper]]
+fn reply_of(bytes: @Vec<u8>) -> AdminReply
+    match AdminReply.decode(span_from_vec<u8>(bytes))
+        Ok(reply) => reply
+        Err(_) =>
+            assert false, "the reply decodes"
+            AdminReply.Done
+
+# A message built from raw bytes.
+fn raw(bytes: [u8]) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    out.push_span(bytes)
+    out
+
+fn servers_of(first: StrView, second: StrView) -> Vec<SocketAddr>
+    var out: Vec<SocketAddr> = vec_new<SocketAddr>()
+    out.push(addr(first))
+    out.push(addr(second))
+    out
+
+# The codec error `bytes` decodes to as a request, or None when it decodes.
+fn request_error(bytes: @Vec<u8>) -> Option<AdminCodecError>
+    match AdminRequest.decode(span_from_vec<u8>(bytes))
+        Ok(_) => None
+        Err(e) => Some(e)
+
+# =============================================================================
+# Requests
+# =============================================================================
+
+[[test]]
+fn test_request_status_cache_page_and_reload_round_trip() -> i32
+    let status = request_bytes(AdminRequest.Status)
+    assert status.len == 2, "version and op"
+    assert status[0] == ADMIN_VERSION, "the version leads"
+    match AdminRequest.decode(span_from_vec<u8>(@status))
+        Ok(r) =>
+            match r
+                Status => pass
+                _ =>
+                    assert false, "status"
+        Err(_) =>
+            assert false, "status decodes"
+    let cache = request_bytes(AdminRequest.Cache(42))
+    match AdminRequest.decode(span_from_vec<u8>(@cache))
+        Ok(r) =>
+            match r
+                Cache(start) =>
+                    assert start == 42, "the page's first index"
+                _ =>
+                    assert false, "cache"
+        Err(_) =>
+            assert false, "cache decodes"
+    let reload = request_bytes(AdminRequest.Reload)
+    match AdminRequest.decode(span_from_vec<u8>(@reload))
+        Ok(r) =>
+            match r
+                Reload => pass
+                _ =>
+                    assert false, "reload"
+        Err(_) =>
+            assert false, "reload decodes"
+    0
+
+[[test]]
+fn test_request_rule_add_round_trips_v4_and_v6_servers() -> i32
+    let sent = servers_of("10.0.0.53:53", "[fd00::35]:5353")
+    let request = AdminRequest.RuleAdd("corp.example.com", sent)
+    let bytes = request_bytes(request)
+    match AdminRequest.decode(span_from_vec<u8>(@bytes))
+        Ok(r) =>
+            match r
+                RuleAdd(suffix, servers) =>
+                    assert suffix.eq("corp.example.com"), "the suffix"
+                    assert servers.len == 2, "two servers"
+                    let first: SocketAddr = addr("10.0.0.53:53")
+                    let second: SocketAddr = addr("[fd00::35]:5353")
+                    assert servers[0].equals(@first), "the v4 server"
+                    assert servers[1].equals(@second), "the v6 server and its port"
+                _ =>
+                    assert false, "rule add"
+        Err(_) =>
+            assert false, "rule add decodes"
+    0
+
+[[test]]
+fn test_request_rule_del_and_flush_round_trip() -> i32
+    let del = request_bytes(AdminRequest.RuleDel("corp.example.com"))
+    match AdminRequest.decode(span_from_vec<u8>(@del))
+        Ok(r) =>
+            match r
+                RuleDel(suffix) =>
+                    assert suffix.eq("corp.example.com"), "the suffix"
+                _ =>
+                    assert false, "rule del"
+        Err(_) =>
+            assert false, "rule del decodes"
+    let one = request_bytes(AdminRequest.Flush(Some("www.example.com")))
+    match AdminRequest.decode(span_from_vec<u8>(@one))
+        Ok(r) =>
+            match r
+                Flush(name) =>
+                    match name
+                        Some(text) =>
+                            assert text.eq("www.example.com"), "the name"
+                        None =>
+                            assert false, "a named flush"
+                _ =>
+                    assert false, "flush"
+        Err(_) =>
+            assert false, "flush decodes"
+    let all = request_bytes(AdminRequest.Flush(None))
+    match AdminRequest.decode(span_from_vec<u8>(@all))
+        Ok(r) =>
+            match r
+                Flush(name) =>
+                    assert name.is_none(), "flush everything"
+                _ =>
+                    assert false, "flush"
+        Err(_) =>
+            assert false, "flush all decodes"
+    0
+
+[[test]]
+fn test_encode_request_refuses_what_decode_would_refuse() -> i32
+    let empty = AdminRequest.RuleAdd("corp.example.com", vec_new<SocketAddr>())
+    match empty.encode()
+        Ok(_) =>
+            assert false, "a rule needs a server"
+        Err(e) =>
+            match e
+                NoServers => pass
+                _ =>
+                    assert false, "NoServers"
+    var many: Vec<SocketAddr> = vec_new<SocketAddr>()
+    for i in 0..(MAX_SERVERS + 1)
+        many.push(addr("10.0.0.53:53"))
+    let crowded = AdminRequest.RuleAdd("corp.example.com", many)
+    match crowded.encode()
+        Ok(_) =>
+            assert false, "too many servers"
+        Err(e) =>
+            match e
+                TooMany(n) =>
+                    assert n == MAX_SERVERS + 1, "the count"
+                _ =>
+                    assert false, "TooMany"
+    let bad = AdminRequest.RuleDel("bad..name")
+    match bad.encode()
+        Ok(_) =>
+            assert false, "an empty label"
+        Err(e) =>
+            match e
+                BadName => pass
+                _ =>
+                    assert false, "BadName"
+    0
+
+[[test]]
+fn test_decode_request_refuses_a_wrong_version_and_an_unknown_op() -> i32
+    let empty = raw("")
+    match request_error(@empty)
+        Some(e) =>
+            match e
+                Truncated => pass
+                _ =>
+                    assert false, "an empty message is truncated"
+        None =>
+            assert false, "empty is refused"
+    let version = raw("\x09\x01")
+    match request_error(@version)
+        Some(e) =>
+            match e
+                BadVersion(v) =>
+                    assert v == 9, "the version seen"
+                _ =>
+                    assert false, "BadVersion"
+        None =>
+            assert false, "version 9 is refused"
+    let op = raw("\x01\x63")
+    match request_error(@op)
+        Some(e) =>
+            match e
+                UnknownOp(v) =>
+                    assert v == 99, "the op seen"
+                _ =>
+                    assert false, "UnknownOp"
+        None =>
+            assert false, "op 99 is refused"
+    0
+
+[[test]]
+fn test_decode_request_refuses_trailing_bytes() -> i32
+    var bytes = request_bytes(AdminRequest.Status)
+    bytes.push(0)
+    match request_error(@bytes)
+        Some(e) =>
+            match e
+                TrailingBytes(n) =>
+                    assert n == 1, "one byte left over"
+                _ =>
+                    assert false, "TrailingBytes"
+        None =>
+            assert false, "a byte after the request is refused"
+    0
+
+[[test]]
+fn test_decode_request_refuses_a_text_longer_than_the_rest() -> i32
+    # rule del, a text length of 0x0010 and only three bytes of it
+    let bytes = raw("\x01\x03\x00\x10abc")
+    match request_error(@bytes)
+        Some(e) =>
+            match e
+                Truncated => pass
+                _ =>
+                    assert false, "Truncated"
+        None =>
+            assert false, "a short text is refused"
+    0
+
+[[test]]
+fn test_decode_request_refuses_a_text_over_the_limit() -> i32
+    var bytes: Vec<u8> = vec_new<u8>()
+    bytes.push(ADMIN_VERSION)
+    bytes.push(OP_RULE_DEL)
+    let len: i64 = MAX_TEXT + 1
+    bytes.push((len >> 8) as u8)
+    bytes.push((len & 0xFF) as u8)
+    for i in 0..len
+        bytes.push('a')
+    match request_error(@bytes)
+        Some(e) =>
+            match e
+                TextTooLong(n) =>
+                    assert n == MAX_TEXT + 1, "the declared length"
+                _ =>
+                    assert false, "TextTooLong"
+        None =>
+            assert false, "an over-long text is refused"
+    0
+
+[[test]]
+fn test_decode_request_refuses_a_bad_server_list() -> i32
+    # rule add "a", zero servers
+    let none = raw("\x01\x02\x00\x01a\x00")
+    match request_error(@none)
+        Some(e) =>
+            match e
+                NoServers => pass
+                _ =>
+                    assert false, "NoServers"
+        None =>
+            assert false, "a rule with no server is refused"
+    # rule add "a", 99 servers declared
+    let many = raw("\x01\x02\x00\x01a\x63")
+    match request_error(@many)
+        Some(e) =>
+            match e
+                TooMany(n) =>
+                    assert n == 99, "the declared count"
+                _ =>
+                    assert false, "TooMany"
+        None =>
+            assert false, "a count over the limit is refused"
+    # rule add "a", one server of family 5
+    let family = raw("\x01\x02\x00\x01a\x01\x05")
+    match request_error(@family)
+        Some(e) =>
+            match e
+                BadFamily(f) =>
+                    assert f == 5, "the family seen"
+                _ =>
+                    assert false, "BadFamily"
+        None =>
+            assert false, "family 5 is refused"
+    0
+
+[[test]]
+fn test_decode_request_refuses_a_name_that_is_not_a_dns_name() -> i32
+    # rule del "a..b"
+    let bytes = raw("\x01\x03\x00\x04a..b")
+    match request_error(@bytes)
+        Some(e) =>
+            match e
+                BadName => pass
+                _ =>
+                    assert false, "BadName"
+        None =>
+            assert false, "an empty label is refused"
+    # flush with a presence byte that is neither 0 nor 1
+    let flag = raw("\x01\x04\x02")
+    match request_error(@flag)
+        Some(e) =>
+            match e
+                BadFlag(f) =>
+                    assert f == 2, "the flag seen"
+                _ =>
+                    assert false, "BadFlag"
+        None =>
+            assert false, "flag 2 is refused"
+    0
+
+# =============================================================================
+# Replies
+# =============================================================================
+
+fn sample_status() -> StatusReport
+    var rules: Vec<RuleReport> = vec_new<RuleReport>()
+    rules.push(RuleReport {
+        suffix: string_from("corp.example.com"),
+        servers: servers_of("10.0.0.53:53", "10.0.0.54:53"),
+    })
+    var suffixes: Vec<String> = vec_new<String>()
+    suffixes.push(string_from("."))
+    var profiles: Vec<ProfileReport> = vec_new<ProfileReport>()
+    let unrestricted = ProfileReport { name: string_from("unrestricted"), number: 1, suffixes: suffixes }
+    profiles.push(unrestricted)
+    var lease: Vec<SocketAddr> = vec_new<SocketAddr>()
+    lease.push(addr("10.0.2.3:53"))
+    StatusReport {
+        default_servers: lease,
+        lease_generation: 3,
+        rules: rules,
+        rules_total: 3,
+        profiles: profiles,
+        profiles_total: 1,
+        cache_entries: 2,
+        cache_capacity: 256,
+        hits: 5,
+        misses: 7,
+    }
+
+[[test]]
+fn test_reply_status_round_trips() -> i32
+    let bytes = reply_bytes(AdminReply.Status(sample_status()))
+    match reply_of(@bytes)
+        Status(report) =>
+            assert report.default_servers.len == 1, "one lease server"
+            assert report.lease_generation == 3, "the generation"
+            assert report.rules.len == 1, "one rule listed"
+            assert report.rules_total == 3, "of three"
+            assert report.profiles_total == 1, "every profile listed"
+            assert report.rules[0].suffix.eq("corp.example.com"), "the suffix"
+            assert report.rules[0].servers.len == 2, "its servers"
+            assert report.profiles.len == 1, "one profile"
+            assert report.profiles[0].name.eq("unrestricted"), "the profile"
+            assert report.profiles[0].number == 1, "its id"
+            assert report.profiles[0].suffixes.len == 1, "its suffix"
+            assert report.profiles[0].suffixes[0].eq("."), "the root"
+            assert report.cache_entries == 2 and report.cache_capacity == 256, "the cache size"
+            assert report.hits == 5 and report.misses == 7, "the hit counts"
+        _ =>
+            assert false, "a status reply"
+    0
+
+[[test]]
+fn test_reply_cache_dump_round_trips() -> i32
+    var lines: Vec<CacheLine> = vec_new<CacheLine>()
+    lines.push(CacheLine {
+        name: string_from("www.example.com"),
+        qtype: 28,
+        qclass: 1,
+        kind: CachedKind.NxDomain,
+        ttl_left_ms: 4500,
+    })
+    let bytes = reply_bytes(AdminReply.Cache(CacheDump { total: 9, start: 8, lines: lines }))
+    match reply_of(@bytes)
+        Cache(dump) =>
+            assert dump.total == 9 and dump.start == 8, "the page's place"
+            assert dump.lines.len == 1, "one line"
+            assert dump.lines[0].name.eq("www.example.com"), "the name"
+            assert dump.lines[0].qtype == 28 and dump.lines[0].qclass == 1, "the key"
+            assert dump.lines[0].ttl_left_ms == 4500, "the time left"
+            match dump.lines[0].kind
+                NxDomain => pass
+                _ =>
+                    assert false, "NXDOMAIN"
+        _ =>
+            assert false, "a cache reply"
+    0
+
+[[test]]
+fn test_reply_done_flushed_and_refusals_round_trip() -> i32
+    let done = reply_bytes(AdminReply.Done)
+    match reply_of(@done)
+        Done => pass
+        _ =>
+            assert false, "done"
+    let flushed = reply_bytes(AdminReply.Flushed(12))
+    match reply_of(@flushed)
+        Flushed(n) =>
+            assert n == 12, "the count"
+        _ =>
+            assert false, "flushed"
+    let not_admin = reply_bytes(AdminReply.Refused(AdminError.NotAdmin))
+    match reply_of(@not_admin)
+        Refused(e) =>
+            match e
+                NotAdmin => pass
+                _ =>
+                    assert false, "NotAdmin"
+        _ =>
+            assert false, "refused"
+    let bad = reply_bytes(AdminReply.Refused(AdminError.BadRequest))
+    match reply_of(@bad)
+        Refused(e) =>
+            match e
+                BadRequest => pass
+                _ =>
+                    assert false, "BadRequest"
+        _ =>
+            assert false, "refused"
+    let no_rule = AdminError.NoSuchRule(string_from("corp.example.com"))
+    let missing = reply_bytes(AdminReply.Refused(no_rule))
+    match reply_of(@missing)
+        Refused(e) =>
+            match e
+                NoSuchRule(suffix) =>
+                    assert suffix.eq("corp.example.com"), "the suffix"
+                _ =>
+                    assert false, "NoSuchRule"
+        _ =>
+            assert false, "refused"
+    let bad_config = AdminError.BadConfig(string_from("config line 3: bad value for 'servers'"))
+    let config = reply_bytes(AdminReply.Refused(bad_config))
+    match reply_of(@config)
+        Refused(e) =>
+            match e
+                BadConfig(why) =>
+                    assert why.eq("config line 3: bad value for 'servers'"), "the reason"
+                _ =>
+                    assert false, "BadConfig"
+        _ =>
+            assert false, "refused"
+    0
+
+[[test]]
+fn test_decode_reply_refuses_an_unknown_reply_and_a_short_status() -> i32
+    let unknown = raw("\x01\x63")
+    match AdminReply.decode(span_from_vec<u8>(@unknown))
+        Ok(_) =>
+            assert false, "reply 99 is refused"
+        Err(e) =>
+            match e
+                UnknownReply(v) =>
+                    assert v == 99, "the reply seen"
+                _ =>
+                    assert false, "UnknownReply"
+    let full = reply_bytes(AdminReply.Status(sample_status()))
+    let short: Span<u8> = span_from_vec<u8>(@full).slice(0, full.len - 1)
+    match AdminReply.decode(short)
+        Ok(_) =>
+            assert false, "a status cut short is refused"
+        Err(e) =>
+            match e
+                Truncated => pass
+                _ =>
+                    assert false, "Truncated"
+    0
+
+[[test]]
+fn test_describe_names_each_refusal() -> i32
+    let not_admin = AdminError.NotAdmin.describe()
+    let want: StrView = "permission denied: this process holds no resolver admin right"
+    assert not_admin.eq(want), "not admin"
+    let missing = AdminError.NoSuchRule(string_from("corp.example.com")).describe()
+    assert missing.eq("no rule for 'corp.example.com'"), "no such rule"
+    let codec = AdminCodecError.TooMany(9).describe()
+    assert codec.eq("9 items is more than the message allows"), "too many"
+    0
+
+[[test]]
+fn test_codec_refuses_a_message_over_the_slot() -> i32
+    var lines: Vec<CacheLine> = vec_new<CacheLine>()
+    for i in 0..200
+        lines.push(CacheLine {
+            name: string_from("a-rather-long-name.of-some-zone.example.com"),
+            qtype: 1,
+            qclass: 1,
+            kind: CachedKind.Answer,
+            ttl_left_ms: 1000,
+        })
+    let big = AdminReply.Cache(CacheDump { total: 200, start: 0, lines: lines })
+    match big.encode()
+        Ok(_) =>
+            assert false, "200 long lines do not fit one slot"
+        Err(e) =>
+            match e
+                TooLong(n) =>
+                    assert n > MAX_ADMIN_MESSAGE, "the length"
+                _ =>
+                    assert false, "TooLong"
+    var huge: Vec<u8> = vec_new<u8>()
+    for i in 0..(MAX_ADMIN_MESSAGE + 1)
+        huge.push(0)
+    match request_error(@huge)
+        Some(e) =>
+            match e
+                TooLong(n) =>
+                    assert n == MAX_ADMIN_MESSAGE + 1, "the length"
+                _ =>
+                    assert false, "TooLong before any field is read"
+        None =>
+            assert false, "an over-long request is refused"
+    0
+
+# What the size helpers say a status with one rule and one profile costs.
+fn status_cost(report: @StatusReport) -> i64
+    let rule: @RuleReport = @report.rules[0]
+    let profile: @ProfileReport = @report.profiles[0]
+    status_fixed_len(span_from_vec<SocketAddr>(@report.default_servers)) +
+    rule_wire_len(rule.suffix.as_view(), span_from_vec<SocketAddr>(@rule.servers)) +
+    profile_wire_len(profile.name.as_view(), span_from_vec<String>(@profile.suffixes))
+
+[[test]]
+fn test_wire_sizes_match_the_encoder() -> i32
+    let report = sample_status()
+    let want: i64 = status_cost(@report)
+    let status = reply_bytes(AdminReply.Status(report))
+    assert status.len == want, "a status costs what the helpers say"
+    var six: Vec<SocketAddr> = vec_new<SocketAddr>()
+    six.push(addr("[fd00::1]:53"))
+    let v6_rule: i64 = rule_wire_len("a", span_from_vec<SocketAddr>(@six))
+    assert v6_rule == 2 + 1 + 1 + 1 + 16 + 4 + 2, "text, count, family, address, scope, port"
+    var lines: Vec<CacheLine> = vec_new<CacheLine>()
+    let line = CacheLine {
+        name: string_from("www.example.com"),
+        qtype: 1,
+        qclass: 1,
+        kind: CachedKind.Answer,
+        ttl_left_ms: 1,
+    }
+    let line_cost: i64 = cache_line_wire_len(@line)
+    lines.push(line)
+    let cache = reply_bytes(AdminReply.Cache(CacheDump { total: 1, start: 0, lines: lines }))
+    assert cache.len == cache_fixed_len() + line_cost, "a cache page costs what the helpers say"
+    0
+
+[[test]]
+fn test_is_dns_name_accepts_names_and_the_root_only() -> i32
+    assert is_dns_name("corp.example.com"), "a name"
+    assert is_dns_name("corp.example.com."), "a trailing dot"
+    assert is_dns_name("."), "the root"
+    assert not is_dns_name(""), "nothing"
+    assert not is_dns_name("a..b"), "an empty label"
+    var long_label: String = string_from("")
+    for i in 0..64
+        long_label.push('a')
+    assert not is_dns_name(long_label.as_view()), "a 64-byte label"
+    0
+
+[[test]]
+fn test_servers_wire_len_counts_each_family() -> i32
+    var none: Vec<SocketAddr> = vec_new<SocketAddr>()
+    assert servers_wire_len(span_from_vec<SocketAddr>(@none)) == 1, "the count byte"
+    let both = servers_of("10.0.0.53:53", "[fd00::35]:53")
+    let want: i64 = 1 + (1 + 4 + 2) + (1 + 16 + 4 + 2)
+    assert servers_wire_len(span_from_vec<SocketAddr>(@both)) == want, "count, v4, v6"
+    0
+
+[[test]]
+fn test_writer_and_reader_round_trip_each_field() -> i32
+    var w: AdminWriter = match admin_writer(7)
+        Ok(writer) => writer
+        Err(_) =>
+            assert false, "a writer starts"
+            return 1
+    match w.put_u32_of(-1)
+        Ok(_) =>
+            assert false, "a negative number does not fit"
+        Err(e) =>
+            match e
+                OutOfRange(n) =>
+                    assert n == -1, "the number"
+                _ =>
+                    assert false, "OutOfRange"
+    match w.put_u32_of(70000)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "70000 fits a u32"
+    match w.text("abc", MAX_TEXT)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a short text"
+    let bytes: Vec<u8> = match w.finish()
+        Ok(b) => b
+        Err(_) =>
+            assert false, "the message finishes"
+            vec_new<u8>()
+    assert bytes.len == 1 + 1 + 4 + 2 + 3, "version, tag, u32, text"
+    var r: AdminReader = match admin_reader(span_from_vec<u8>(@bytes))
+        Ok(reader) => reader
+        Err(_) =>
+            assert false, "the version is ours"
+            return 1
+    match r.read_u8()
+        Ok(tag) =>
+            assert tag == 7, "the tag"
+        Err(_) =>
+            assert false, "the tag reads"
+    match r.read_u32()
+        Ok(n) =>
+            assert n == 70000, "the number"
+        Err(_) =>
+            assert false, "the number reads"
+    match r.owned_text(MAX_TEXT)
+        Ok(text) =>
+            assert text.eq("abc"), "the text"
+        Err(_) =>
+            assert false, "the text reads"
+    match r.finish()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "nothing left over"
+    0

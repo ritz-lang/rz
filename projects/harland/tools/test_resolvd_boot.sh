@@ -18,9 +18,13 @@
 #                                     client's exit frees its slot
 #   resolvd_probe big.example.test A  40 answers: TC over UDP, whole over TCP
 #
-# tools/resolvd_session.py checks each answer; this script checks that the
-# fixture saw example.test's A question exactly once, so the second lookup
-# came from resolvd's cache.
+# Then /bin/resolvctl adds a split rule sending example.test to a second
+# fixture, flushes, resolves, deletes the rule, flushes and resolves again
+# (tools/resolvd_session.py has the steps). It checks each answer; this
+# script checks from the fixtures' logs that the first saw example.test's A
+# question twice (the first lookup, whose repeat is resolvd's cache, and the
+# one after the rule is deleted) and the second fixture once (the lookup
+# under the rule).
 #
 # Both NIC lines run: a modern virtio-net and an e1000e, each behind the
 # IOMMU, the machines netd's ring-2 exchanges run on (docs/RING2_NET.md).
@@ -70,7 +74,8 @@ fi
 os_out_build
 FIXTURE="$PROJECTS_DIR/dns/build/debug/fixture"
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init_interactive.elf" \
-         "$INITRAMFS_BIN/resolvd.elf" "$INITRAMFS_TEST/resolvd_probe.elf" "$INITRAMFS_BIN/rzsh.elf" "$FIXTURE"; do
+         "$INITRAMFS_BIN/resolvd.elf" "$INITRAMFS_BIN/resolvctl.elf" "$INITRAMFS_TEST/resolvd_probe.elf" \
+         "$INITRAMFS_BIN/rzsh.elf" "$FIXTURE"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
@@ -100,8 +105,11 @@ run_nic() {
     local name="$1" nic_dev="$2"
     local serial="$WORK/$name.log"
     local fixture_log="$WORK/fixture-$name.log"
-    local port
+    local split_log="$WORK/split-$name.log"
+    local port split_port
     port=$(free_port) || { echo "FAIL ($name): no free port"; return 1; }
+    split_port=$(free_port) || { echo "FAIL ($name): no free port"; return 1; }
+    [ "$split_port" != "$port" ] || split_port=$(free_port)
 
     : > "$serial"
     # The fixture's port is only known now, so each boot gets its own image
@@ -113,22 +121,25 @@ run_nic() {
         || { echo "FAIL ($name): mkinitramfs failed"; return 1; }
     "$FIXTURE" "$port" >"$fixture_log" 2>&1 &
     local fixture=$!
-    local i
-    for i in $(seq 1 50); do
-        grep -q "fixture: listening" "$fixture_log" && break
-        kill -0 "$fixture" 2>/dev/null || break
-        sleep 0.1
+    "$FIXTURE" "$split_port" >"$split_log" 2>&1 &
+    local split=$!
+    local i log
+    for log in "$fixture_log" "$split_log"; do
+        for i in $(seq 1 50); do
+            grep -q "fixture: listening" "$log" && break
+            sleep 0.1
+        done
+        if ! grep -q "fixture: listening" "$log"; then
+            echo "FAIL ($name): a DNS fixture did not start"
+            cat "$log" 2>/dev/null
+            kill "$fixture" "$split" 2>/dev/null
+            return 1
+        fi
     done
-    if ! grep -q "fixture: listening" "$fixture_log"; then
-        echo "FAIL ($name): the DNS fixture did not start"
-        cat "$fixture_log" 2>/dev/null
-        kill "$fixture" 2>/dev/null
-        return 1
-    fi
 
     echo "=== Boot ($name): resolvd against the fixture on 127.0.0.1:$port"
     timeout "$TIMEOUT" python3 "$SCRIPT_DIR/resolvd_session.py" \
-        "$serial" "$TIMEOUT" "$port" -- \
+        "$serial" "$TIMEOUT" "$port" "$split_port" -- \
         qemu-system-x86_64 -machine q35,kernel-irqchip=split -accel "$ACCEL" \
         -cpu Haswell-v1 -smp 4 -m 2G \
         -device intel-iommu,intremap=on,eim=on \
@@ -140,8 +151,8 @@ run_nic() {
         -device "$nic_dev" \
         -netdev "user,id=net0"
     local drc=$?
-    kill "$fixture" 2>/dev/null
-    wait "$fixture" 2>/dev/null
+    kill "$fixture" "$split" 2>/dev/null
+    wait "$fixture" "$split" 2>/dev/null
 
     if [ "$drc" -eq 3 ]; then
         setup_error "QEMU could not be started ($name)"
@@ -155,10 +166,15 @@ run_nic() {
                 "tcp query big.example.test type 1 -> BIG"; do
         grep -aqF "$want" "$fixture_log" || { echo "FAIL ($name): fixture saw no '$want'"; ok=0; }
     done
-    local asked
+    local asked split_asked
     asked=$(grep -acF "fixture: query example.test type 1 -> A" "$fixture_log")
-    if [ "$asked" -ne 1 ]; then
-        echo "FAIL ($name): fixture saw example.test A $asked times, want 1 (the second ask is resolvd's cache)"
+    if [ "$asked" -ne 2 ]; then
+        echo "FAIL ($name): fixture saw example.test A $asked times, want 2 (a cache hit, then the lookup after rule del and flush)"
+        ok=0
+    fi
+    split_asked=$(grep -acF "fixture: query example.test type 1 -> A" "$split_log")
+    if [ "$split_asked" -ne 1 ]; then
+        echo "FAIL ($name): the split fixture saw example.test A $split_asked times, want 1 (the lookup under resolvctl's rule)"
         ok=0
     fi
     if [ "$ok" -eq 0 ]; then
@@ -166,9 +182,11 @@ run_nic() {
         tail -n 100 "$serial" 2>/dev/null
         echo "--- fixture ($name) ---"
         cat "$fixture_log" 2>/dev/null
+        echo "--- split fixture ($name) ---"
+        cat "$split_log" 2>/dev/null
         return 1
     fi
-    echo "PASS ($name): resolvd answers A, MX, NXDOMAIN, TC and over TCP, and caches"
+    echo "PASS ($name): resolvd answers A, MX, NXDOMAIN, TC and over TCP, caches, and resolvctl's split rule, flush and reload take effect"
     return 0
 }
 
