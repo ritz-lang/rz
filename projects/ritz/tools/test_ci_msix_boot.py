@@ -1318,7 +1318,7 @@ def test_vtd_shell_net_session_passes(tree):
     assert shell.count("from a new process rebinds the port") == 6
     assert "PASS: the kernel handed the frame seat to /bin/netd (pid 2)" in shell
     assert "PASS: the seat went to the netd the kernel spawned at boot (pid 2): no second spawn" in shell
-    assert "PASS: `exit`: rzsh returns to init_interactive" in shell
+    assert "PASS: `exit`: rzsh returns to init's shell mode" in shell
 
 
 @pytest.mark.integration

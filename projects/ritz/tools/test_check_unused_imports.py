@@ -13,7 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from check_unused_imports import main, unused_imports  # noqa: E402
+from check_unused_imports import main, trait_methods_near, unused_imports
 
 REPO = Path(__file__).resolve().parents[3]
 KERNEL = REPO / "projects" / "harland" / "kernel"
@@ -50,6 +50,48 @@ class TestRule:
 
     def test_bare_import_unchecked(self):
         assert names("import io\nfn f() -> i32\n    0\n") == []
+
+
+def _bytes_methods(module: str, name: str) -> set[str]:
+    """A stand-in resolver: ritzlib.span's Bytes trait, nothing else."""
+    return (
+        {"as_strview", "find_byte"}
+        if (module, name) == ("ritzlib.span", "Bytes")
+        else set()
+    )
+
+
+class TestTraitImport:
+    """A trait imported only so its methods resolve (`s.as_strview()` on a
+    Span<u8>) is used when the file calls one of its methods; the compilers
+    refuse the call without the import."""
+
+    def test_method_call_uses_the_trait(self):
+        src = "import ritzlib.span { Bytes }\nfn f(s: [u8]) -> StrView\n    s.as_strview()\n"
+        assert [n for (_, _, n) in unused_imports(src, _bytes_methods)] == []
+
+    def test_trait_with_no_method_called_is_unused(self):
+        src = "import ritzlib.span { Bytes }\nfn f(s: [u8]) -> i64\n    s.len\n"
+        assert [n for (_, _, n) in unused_imports(src, _bytes_methods)] == ["Bytes"]
+
+    def test_a_free_function_of_the_same_name_is_not_a_method_call(self):
+        src = "import ritzlib.span { Bytes }\nfn f(s: StrView) -> StrView\n    as_strview(s)\n"
+        assert [n for (_, _, n) in unused_imports(src, _bytes_methods)] == ["Bytes"]
+
+    def test_without_a_resolver_only_identifiers_count(self):
+        src = "import ritzlib.span { Bytes }\nfn f(s: [u8]) -> StrView\n    s.as_strview()\n"
+        assert names(src) == ["Bytes"]
+
+    def test_the_real_resolver_finds_ritzlib_span_bytes(self):
+        methods = trait_methods_near(KERNEL / "src" / "boot_options.ritz")(
+            "ritzlib.span", "Bytes"
+        )
+        assert {"as_strview", "eq", "find_byte"} <= methods
+
+    def test_the_real_resolver_answers_empty_for_a_non_trait(self):
+        resolve = trait_methods_near(KERNEL / "src" / "boot_options.ritz")
+        assert resolve("ritzlib.strview", "StrView") == set()
+        assert resolve("no.such.module", "Bytes") == set()
 
 
 class TestHarlandKernel:

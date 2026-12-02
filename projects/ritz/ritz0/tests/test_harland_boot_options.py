@@ -33,6 +33,7 @@ HARLAND = RITZ0_DIR.parents[1] / "harland"
 KERNEL_SRC = HARLAND / "kernel" / "src"
 PMM = KERNEL_SRC / "mm" / "pmm.ritz"
 MAIN = KERNEL_SRC / "main.ritz"
+BOOT_LINE = KERNEL_SRC / "boot_line.ritz"
 BOOT_MAIN = HARLAND / "boot" / "src" / "main.ritz"
 HANDOFF = HARLAND / "boot_abi" / "src" / "handoff.ritz"
 TOOLS = HARLAND / "tools"
@@ -96,8 +97,28 @@ def test_boot_info_v3_appends_the_network_self_test_flag():
     fields = _struct_fields(code, "pub struct HarlandBootInfo")
     # Appended after version 2's initramfs fields: an older loader's offset
     # for every field it knows must not move.
-    assert fields[-2:] == ["flags", "_pad3"]
+    assert fields[-4:-2] == ["flags", "_pad3"]
     assert fields.index("initramfs_size") < fields.index("flags")
+
+
+def test_boot_info_v4_appends_the_command_line():
+    """Version 4 carries \\harland\\cmdline, the boot command line
+    (projects/indium/docs/DISTRIBUTION.md section 7.3), after version 3's
+    flags, at most one page."""
+    code = _code(HANDOFF)
+    assert _const(code, "HARLAND_BOOT_VERSION_CMDLINE") == 4
+    fields = _struct_fields(code, "pub struct HarlandBootInfo")
+    assert fields[-2:] == ["cmdline_phys", "cmdline_size"]
+
+
+def test_loader_reads_the_command_line_and_hands_it_over():
+    code = _code(BOOT_MAIN)
+    load = _fn_body(code, "load_cmdline_from_fs")
+    assert 'read_volume_file(root_file, "\\\\harland\\\\cmdline", HARLAND_CMDLINE_MAX)' in load
+    assert "load_cmdline_from_fs(root_file)" in _fn_body(code, "load_kernel_from_volume")
+    build = _fn_body(code, "build_boot_info")
+    assert "boot_info.cmdline_phys = cmdline_addr" in build
+    assert "boot_info.cmdline_size = cmdline_size" in build
 
 
 def test_loader_and_kernel_share_one_boot_info_declaration():
@@ -117,7 +138,7 @@ def test_loader_writes_the_flags_version_and_both_options():
     loader = _imports_from(_code(BOOT_MAIN), "boot_abi.handoff")
     assert {"HARLAND_BOOT_VERSION", "HARLAND_BOOT_FLAG_NET_SELFTEST",
             "HARLAND_BOOT_FLAG_NET_RESPONDER"} <= loader
-    assert _const(_code(HANDOFF), "HARLAND_BOOT_VERSION") == 3
+    assert _const(_code(HANDOFF), "HARLAND_BOOT_VERSION") == 4
     assert "boot_info.version = HARLAND_BOOT_VERSION" in _fn_body(_code(BOOT_MAIN), "build_boot_info")
 
 
@@ -170,25 +191,39 @@ def test_postinit_waits_for_a_peer_ping_only_when_asked():
 
 def test_kernel_reads_flags_only_from_a_v3_boot_info():
     """An older loader leaves the flag 0 rather than undefined bytes. Since
-    #1887 detect_boot_protocol reads the flags (a multiboot2 boot takes them
-    from its cmdline) and kernel_main asks boot_option for each."""
+    #1887 detect_boot_protocol reads the flags and kernel_main asks
+    boot_option for each. Both protocols take the command line's flag words
+    through one parser (boot_line.ritz), and a UEFI boot ORs in the loader's
+    marker flags."""
     code = _code(MAIN)
     detect = _fn_body(code, "detect_boot_protocol")
-    assert re.search(
-        r"if \(\*harland_boot_info\)\.version >= HARLAND_BOOT_VERSION_FLAGS\n"
-        r"\s+boot_flags = \(\*harland_boot_info\)\.flags\n",
-        detect), detect
-    assert "boot_flags = mb2_cmdline_flags(boot_info_addr)" in detect
+    assert "boot_flags = adopt_mb2_cmdline(boot_info_addr)" in detect
+    assert "boot_flags = adopt_bootinfo_cmdline(@*harland_boot_info)" in detect
     assert re.search(r"^var boot_flags: u32 = 0$", code, re.M)
+    line = _code(BOOT_LINE)
+    bootinfo = _fn_body(line, "adopt_bootinfo_cmdline")
+    assert re.search(
+        r"if info\.version >= HARLAND_BOOT_VERSION_FLAGS\n"
+        r"\s+markers = info\.flags\n",
+        bootinfo), bootinfo
+    assert re.search(
+        r"if info\.version >= HARLAND_BOOT_VERSION_CMDLINE\n"
+        r"\s+line = bootinfo_cmdline\(info\.cmdline_phys, info\.cmdline_size\)\n",
+        bootinfo), bootinfo
+    assert "adopt(mb2_cmdline(mb_info_addr), 0)" in _fn_body(line, "adopt_mb2_cmdline")
+    adopt = _fn_body(line, "adopt")
+    assert "boot_cmdline_keep(line)" in adopt
+    assert "let flags: u32 = cmdline_flags(boot_cmdline()) | markers" in adopt
     body = _fn_body(code, "kernel_tail")
     assert "let run_net_selftests: bool = boot_option(HARLAND_BOOT_FLAG_NET_SELFTEST)" in body
     assert "postinit_diagnostics(run_net_selftests, run_net_responder, run_crash_export)" in body
 
 
-def test_main_imports_the_flag_constants():
-    names = _imports_from(_code(MAIN), "boot_abi.handoff")
-    assert {"HARLAND_BOOT_VERSION_FLAGS", "HARLAND_BOOT_FLAG_NET_SELFTEST",
-            "HARLAND_BOOT_FLAG_NET_RESPONDER"} <= names
+def test_kernel_imports_the_flag_constants():
+    assert {"HARLAND_BOOT_FLAG_NET_SELFTEST", "HARLAND_BOOT_FLAG_NET_RESPONDER"} <= \
+        _imports_from(_code(MAIN), "boot_abi.handoff")
+    assert {"HARLAND_BOOT_VERSION_FLAGS", "HARLAND_BOOT_VERSION_CMDLINE"} <= \
+        _imports_from(_code(BOOT_LINE), "boot_abi.handoff")
 
 
 def test_only_the_qemu_nic_gates_ask_for_the_network_self_tests():

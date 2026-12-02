@@ -1,32 +1,34 @@
-# Harland - boot options from the multiboot2 cmdline (AGAST #1887)
+# Harland - the boot command line
 #
-# The UEFI loader turns marker files on the boot volume (\harland\boot-test,
-# \harland\klog-dump, ...) into HarlandBootInfo.flags. A GRUB boot has no
-# such loader, so the kernel reads the same options as whole words on the
-# multiboot2 cmdline tag: `multiboot2 /boot/harland.elf boot-test`.
-# `storage-format` (AGAST #4883) lets kfs format a disk with foreign data.
-# `fault-persist` and `fault-sync` (AGAST #4833) fail /var's persistent
-# update and its saves, for the editor's save tests; `fault-usb` (AGAST
-# #4889) fails an xHCI controller once, for the USB recovery test;
-# `usb-no-msix` and `usb-poll` (AGAST #4891) put xHCI on plain MSI or on
-# the BSP tick's poll, for the fallback tests. `smp-user` (AGAST #4881)
-# runs the boot test of user processes on APs. `netd-spin` (AGAST #4877)
-# makes netd on its own AP poll forever rather than park on idle.
-# `nic-msi` (AGAST #4895) puts the ring NIC's e1000e on plain MSI, as the
-# X99's I218-V is. `tsc-no-pit` makes TSC calibration skip the 8254, so the
-# HPET fallback runs where the PIT works. `hda-poll` gives the HD Audio
-# controller no MSI vector, so the BSP's tick polls the stream.
+# One line of words tells the kernel how to boot, from either source: the
+# multiboot2 cmdline tag on a GRUB boot (`multiboot2 /boot/harland.elf
+# boot-test`), or \harland\cmdline, which the UEFI loader reads from the boot
+# volume and hands over in HarlandBootInfo version 4. The grammar is
+# projects/indium/docs/DISTRIBUTION.md section 7.4:
 #
-# Pure: reads only the info block it is handed, so test/test_boot_options.ritz
+#     cmdline = { word } [ "--" { arg } ]
+#
+# boot_abi/src/cmdline.ritz splits the line into words; this module gives the
+# kernel's words, those before `--`, their meaning: a boot flag (the names of
+# the loader's \harland\<name> marker files, which set the same
+# HARLAND_BOOT_FLAG_* bits) or `init=PATH`.
+#
+# Pure: reads only the bytes it is handed, so test/test_boot_options.ritz
 # runs it on the host.
 
+import ritzlib.option { Option }
+import ritzlib.span { Bytes }
 import ritzlib.strview { StrView, strview_from_ptr }
+import boot_abi.cmdline { CmdlineWords, cmdline_words, word_value, cmdline_value, INIT_KEY }
 import boot_abi.handoff {
-    HARLAND_BOOT_FLAG_BOOT_TEST, HARLAND_BOOT_FLAG_KLOG_DUMP, HARLAND_BOOT_FLAG_STORAGE_FORMAT,
-    HARLAND_BOOT_FLAG_FAULT_PERSIST, HARLAND_BOOT_FLAG_FAULT_SYNC, HARLAND_BOOT_FLAG_FAULT_USB,
-    HARLAND_BOOT_FLAG_USB_NO_MSIX, HARLAND_BOOT_FLAG_USB_POLL, HARLAND_BOOT_FLAG_SMP_USER,
-    HARLAND_BOOT_FLAG_NETD_SPIN, HARLAND_BOOT_FLAG_NIC_MSI, HARLAND_BOOT_FLAG_HDA_POLL,
-    HARLAND_BOOT_FLAG_TSC_NO_PIT, HARLAND_BOOT_FLAG_CRASH_EXPORT
+    HARLAND_CMDLINE_MAX,
+    HARLAND_BOOT_FLAG_NET_SELFTEST, HARLAND_BOOT_FLAG_NET_RESPONDER, HARLAND_BOOT_FLAG_KLOG_DUMP,
+    HARLAND_BOOT_FLAG_BOOT_TEST, HARLAND_BOOT_FLAG_NETD_RESTART, HARLAND_BOOT_FLAG_PANIC_TEST,
+    HARLAND_BOOT_FLAG_STORAGE_FORMAT, HARLAND_BOOT_FLAG_FAULT_PERSIST, HARLAND_BOOT_FLAG_FAULT_SYNC,
+    HARLAND_BOOT_FLAG_FAULT_USB, HARLAND_BOOT_FLAG_USB_NO_MSIX, HARLAND_BOOT_FLAG_USB_POLL,
+    HARLAND_BOOT_FLAG_SMP_USER, HARLAND_BOOT_FLAG_NETD_SPIN, HARLAND_BOOT_FLAG_NETD_BUSY,
+    HARLAND_BOOT_FLAG_NIC_MSI, HARLAND_BOOT_FLAG_TSC_NO_PIT, HARLAND_BOOT_FLAG_HDA_POLL,
+    HARLAND_BOOT_FLAG_CRASH_EXPORT
 }
 
 # Multiboot2 tag types (multiboot2 spec §3.6); mm/pmm.ritz has the full list.
@@ -37,38 +39,104 @@ const MB2_TAG_CMDLINE: u32 = 1
 const MB2_TAG_HEADER_SIZE: u64 = 8
 const MB2_INFO_HEADER_SIZE: u64 = 8
 
-fn is_space(c: u8) -> bool
-    return c == 32 or c == 9
+# A boot flag's word and the bit it sets.
+struct FlagWord
+    name: StrView
+    flag: u32
 
-# True if `cmdline` holds `word` as a whole space-separated word.
-pub fn cmdline_has_word(cmdline: StrView, word: StrView) -> bool
-    if word.len == 0
-        return false
-    var i: i64 = 0
-    while i < cmdline.len
-        while i < cmdline.len and is_space(cmdline.get(i))
-            i = i + 1
-        var end: i64 = i
-        while end < cmdline.len and not is_space(cmdline.get(end))
-            end = end + 1
-        if end > i and cmdline.slice(i, end).eq(word)
-            return true
-        i = end
-    return false
+const FLAG_WORDS: [19]FlagWord = [
+    FlagWord { name: "net-selftest", flag: HARLAND_BOOT_FLAG_NET_SELFTEST },
+    FlagWord { name: "net-responder", flag: HARLAND_BOOT_FLAG_NET_RESPONDER },
+    FlagWord { name: "klog-dump", flag: HARLAND_BOOT_FLAG_KLOG_DUMP },
+    FlagWord { name: "boot-test", flag: HARLAND_BOOT_FLAG_BOOT_TEST },
+    FlagWord { name: "netd-restart", flag: HARLAND_BOOT_FLAG_NETD_RESTART },
+    FlagWord { name: "panic-test", flag: HARLAND_BOOT_FLAG_PANIC_TEST },
+    FlagWord { name: "storage-format", flag: HARLAND_BOOT_FLAG_STORAGE_FORMAT },
+    FlagWord { name: "fault-persist", flag: HARLAND_BOOT_FLAG_FAULT_PERSIST },
+    FlagWord { name: "fault-sync", flag: HARLAND_BOOT_FLAG_FAULT_SYNC },
+    FlagWord { name: "fault-usb", flag: HARLAND_BOOT_FLAG_FAULT_USB },
+    FlagWord { name: "usb-no-msix", flag: HARLAND_BOOT_FLAG_USB_NO_MSIX },
+    FlagWord { name: "usb-poll", flag: HARLAND_BOOT_FLAG_USB_POLL },
+    FlagWord { name: "smp-user", flag: HARLAND_BOOT_FLAG_SMP_USER },
+    FlagWord { name: "netd-spin", flag: HARLAND_BOOT_FLAG_NETD_SPIN },
+    FlagWord { name: "netd-busy", flag: HARLAND_BOOT_FLAG_NETD_BUSY },
+    FlagWord { name: "nic-msi", flag: HARLAND_BOOT_FLAG_NIC_MSI },
+    FlagWord { name: "tsc-no-pit", flag: HARLAND_BOOT_FLAG_TSC_NO_PIT },
+    FlagWord { name: "hda-poll", flag: HARLAND_BOOT_FLAG_HDA_POLL },
+    FlagWord { name: "crash-export", flag: HARLAND_BOOT_FLAG_CRASH_EXPORT },
+]
 
-# The multiboot2 cmdline tag's string as a view: the bytes before its NUL
-# terminator, never past the tag's `max` bytes.
-fn cmdline_view(cmdline: *u8, max: i64) -> StrView
-    var n: i64 = 0
-    while n < max and *(cmdline + n) != 0
-        n = n + 1
-    strview_from_ptr(cmdline, n)
+# The bit a flag word sets, or None for any other word.
+fn cmdline_flag(word: StrView) -> Option<u32>
+    for entry in FLAG_WORDS
+        if entry.name.eq(word)
+            return Some(entry.flag)
+    None
 
-# The HARLAND_BOOT_FLAG_* bits the multiboot2 info block at mb_info_addr asks
-# for on its cmdline; 0 when there is no block or no cmdline tag.
-pub fn mb2_cmdline_flags(mb_info_addr: u64) -> u32
+# The HARLAND_BOOT_FLAG_* bits the kernel's words of `line` ask for.
+pub fn cmdline_flags(line: StrView) -> u32
+    var flags: u32 = 0
+    var words: CmdlineWords = cmdline_words(line)
+    while true
+        match words.next_kernel()
+            Some(word) => flags = flags | cmdline_flag(word).unwrap_or(0)
+            None => break
+    flags
+
+# Whether `word` is one the kernel reads: a flag, `init=PATH`, or a path
+# (GRUB puts the kernel's own path first).
+fn is_known_word(word: StrView) -> bool
+    match cmdline_flag(word)
+        Some(_) => return true
+        None => pass
+    if word.get(0) == '/'
+        return true
+    word_value(word, INIT_KEY).is_some()
+
+# The first of the kernel's words it does not know, or None when it knows
+# them all. A typo then shows in the log instead of silently doing nothing.
+pub fn cmdline_unknown_word(line: StrView) -> Option<StrView>
+    var words: CmdlineWords = cmdline_words(line)
+    while true
+        let word: StrView = words.next_kernel()?
+        if not is_known_word(word)
+            return Some(word)
+
+# The program PID 1 runs when the command line names none.
+const DEFAULT_INIT: StrView = "/bin/init"
+
+# The path PID 1 runs: `line`'s `init=PATH`, else /bin/init.
+pub fn init_path(line: StrView) -> StrView
+    cmdline_value(line, INIT_KEY).unwrap_or(DEFAULT_INIT)
+
+# The kernel's own copy of the command line. The multiboot2 info block and
+# the loader's page are not reserved, so the line is copied out before
+# anything allocates, and served from here for the life of the boot.
+pub struct BootCmdline
+    bytes: [4096]u8
+    len: i64
+
+impl BootCmdline
+    # Copy `line` up to its first NUL and at most HARLAND_CMDLINE_MAX bytes.
+    # Replaces whatever was kept before.
+    pub fn keep(self: @&BootCmdline, line: StrView)
+        var n: i64 = 0
+        while n < line.len and n < HARLAND_CMDLINE_MAX as i64 and line.get(n) != 0
+            self.bytes[n] = line.get(n)
+            n = n + 1
+        self.len = n
+
+    # The kept line.
+    pub fn view(self: @BootCmdline) -> StrView
+        let kept: [u8] = @self.bytes
+        kept[0..self.len].as_strview()
+
+# The multiboot2 cmdline tag's string, as a view of the info block at
+# mb_info_addr: the bytes before its NUL, never past the tag. Empty when
+# there is no block or no cmdline tag.
+pub fn mb2_cmdline(mb_info_addr: u64) -> StrView
     if mb_info_addr == 0
-        return 0
+        return ""
     let total: u64 = *(mb_info_addr as *u32) as u64
     let info_end: u64 = mb_info_addr + total
     var tag_ptr: u64 = mb_info_addr + MB2_INFO_HEADER_SIZE
@@ -76,38 +144,35 @@ pub fn mb2_cmdline_flags(mb_info_addr: u64) -> u32
         let tag_type: u32 = *(tag_ptr as *u32)
         let tag_size: u32 = *((tag_ptr + 4) as *u32)
         if tag_type == MB2_TAG_END or (tag_size as u64) < MB2_TAG_HEADER_SIZE
-            return 0
+            return ""
         if tag_type == MB2_TAG_CMDLINE and (tag_size as u64) > MB2_TAG_HEADER_SIZE
-            let cmdline: StrView = cmdline_view((tag_ptr + MB2_TAG_HEADER_SIZE) as *u8, (tag_size as u64 - MB2_TAG_HEADER_SIZE) as i64)
-            var flags: u32 = 0
-            if cmdline_has_word(cmdline, "boot-test")
-                flags = flags | HARLAND_BOOT_FLAG_BOOT_TEST
-            if cmdline_has_word(cmdline, "klog-dump")
-                flags = flags | HARLAND_BOOT_FLAG_KLOG_DUMP
-            if cmdline_has_word(cmdline, "storage-format")
-                flags = flags | HARLAND_BOOT_FLAG_STORAGE_FORMAT
-            if cmdline_has_word(cmdline, "fault-persist")
-                flags = flags | HARLAND_BOOT_FLAG_FAULT_PERSIST
-            if cmdline_has_word(cmdline, "fault-sync")
-                flags = flags | HARLAND_BOOT_FLAG_FAULT_SYNC
-            if cmdline_has_word(cmdline, "fault-usb")
-                flags = flags | HARLAND_BOOT_FLAG_FAULT_USB
-            if cmdline_has_word(cmdline, "usb-no-msix")
-                flags = flags | HARLAND_BOOT_FLAG_USB_NO_MSIX
-            if cmdline_has_word(cmdline, "usb-poll")
-                flags = flags | HARLAND_BOOT_FLAG_USB_POLL
-            if cmdline_has_word(cmdline, "smp-user")
-                flags = flags | HARLAND_BOOT_FLAG_SMP_USER
-            if cmdline_has_word(cmdline, "netd-spin")
-                flags = flags | HARLAND_BOOT_FLAG_NETD_SPIN
-            if cmdline_has_word(cmdline, "nic-msi")
-                flags = flags | HARLAND_BOOT_FLAG_NIC_MSI
-            if cmdline_has_word(cmdline, "tsc-no-pit")
-                flags = flags | HARLAND_BOOT_FLAG_TSC_NO_PIT
-            if cmdline_has_word(cmdline, "hda-poll")
-                flags = flags | HARLAND_BOOT_FLAG_HDA_POLL
-            if cmdline_has_word(cmdline, "crash-export")
-                flags = flags | HARLAND_BOOT_FLAG_CRASH_EXPORT
-            return flags
+            let text: *u8 = (tag_ptr + MB2_TAG_HEADER_SIZE) as *u8
+            let max: i64 = (tag_size as u64 - MB2_TAG_HEADER_SIZE) as i64
+            var n: i64 = 0
+            while n < max and *(text + n) != 0
+                n = n + 1
+            return strview_from_ptr(text, n)
         tag_ptr = (tag_ptr + tag_size as u64 + 7) & ~7
-    return 0
+    ""
+
+# This boot's command line, kept once by kernel_main's protocol detection.
+var g_boot_cmdline: BootCmdline
+
+# Keep `line` (up to a NUL, at most one page) as this boot's.
+pub fn boot_cmdline_keep(line: StrView)
+    g_boot_cmdline.keep(line)
+
+# The line HarlandBootInfo version 4 points at, as a view of at most
+# HARLAND_CMDLINE_MAX bytes: the loader caps it, and a kernel does not
+# trust a size it was handed. Empty for 0/0.
+pub fn bootinfo_cmdline(phys: u64, size: u64) -> StrView
+    if phys == 0 or size == 0
+        return ""
+    var n: u64 = size
+    if n > HARLAND_CMDLINE_MAX
+        n = HARLAND_CMDLINE_MAX
+    strview_from_ptr(phys as *u8, n as i64)
+
+# This boot's command line; empty when neither source gave one.
+pub fn boot_cmdline() -> StrView
+    g_boot_cmdline.view()

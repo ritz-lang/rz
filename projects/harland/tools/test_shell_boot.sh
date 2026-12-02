@@ -3,9 +3,10 @@
 # serial console (AGAST #4252): the first interactive Indium prompt.
 #
 # This uses the same userspace as `make -C projects/indium shell`: every package in
-# indium/initramfs.pkgs, with init_interactive installed as /bin/init
-# (mkinitramfs.py --init), on a virtio-blk disk; harland's own BOOTX64.EFI
-# under OVMF. It also carries what a guest build reads at fixed paths
+# indium/initramfs.pkgs with indium's /bin/init, on a virtio-blk disk, and
+# `make shell`'s command line, `-- mode=shell`, in the ESP's harland/cmdline:
+# init reads it at /sys/boot/cmdline and starts rzsh. harland's own
+# BOOTX64.EFI under OVMF. It also carries what a guest build reads at fixed paths
 # (AGAST #5094, #5110): /lib/ritz_start.o, /lib/linker_pie.ld and
 # /share/ritzlib, so the session's `rz build hello` runs the guest's own
 # toolchain. tools/shell_session.py connects COM1 to a unix socket and plays:
@@ -34,8 +35,8 @@
 #                         exited with code 0, powering off", in that order,
 #                         and QEMU exits by itself with status 0.
 #
-# rzsh is init_interactive's child, so its exit wakes init's sys_wait (#1882's
-# per-process table); init_interactive reports it and returns, and init's own
+# rzsh is init's child, so its exit wakes init's sys_wait (#1882's
+# per-process table); init's shell mode reports it and returns, and init's own
 # exit is an ACPI power-off (#2755). Before #1882 the kernel took rzsh's exit
 # as init's and "[init] Shell exited" never appeared: that now fails.
 #
@@ -45,9 +46,9 @@
 #                        and the boot come first, under TCG)
 #        KEEP_WORK=DIR   copy the serial transcript (shell.log) into DIR
 #        OVMF_CODE=F     OVMF firmware to use (default: search the usual paths)
-#        SHELL_INIT=NAME the ELF installed as /bin/init (default
-#                        init_interactive; `init` boots the Tier-1 suite, which
-#                        never prompts: the test then fails, as it did before
+#        SHELL_CMDLINE=S the boot command line (default `-- mode=shell`; an
+#                        empty one boots the Tier-1 suite, which never
+#                        prompts: the test then fails, as it did before
 #                        `make shell` existed)
 #
 # Exit: 0 = pass; 1 = a check failed (no prompt, wrong output, a panic, no
@@ -61,7 +62,7 @@ HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
 TIMEOUT="${BOOT_TIMEOUT:-300}"
-SHELL_INIT="${SHELL_INIT:-init_interactive}"
+SHELL_CMDLINE="${SHELL_CMDLINE:--- mode=shell}"
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
@@ -83,7 +84,7 @@ fi
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
 
-for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/$SHELL_INIT.elf" \
+for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/rzsh.elf" "$INITRAMFS_BIN/rz.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
@@ -102,7 +103,7 @@ done
 WORK="$(mktemp -d)"
 trap '[ -n "${KEEP_WORK:-}" ] && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/bin" "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
-python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" --init "$SHELL_INIT" \
+python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
     --file "$SHIM:/lib/ritz_start.o" \
     --file "$LINK_SCRIPT:/lib/linker_pie.ld" \
     --dir "$RITZLIB:/share/ritzlib" \
@@ -110,6 +111,7 @@ python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-di
     --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
+printf '%s\n' "$SHELL_CMDLINE" > "$WORK/esp/harland/cmdline"
 
 vars=()
 for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do

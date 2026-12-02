@@ -21,7 +21,7 @@ import tty.console { tty_console_init }
 import drivers.pci { pci_init, pci_init_segments }
 import drivers.rtc { rtc_init }
 import drivers.acpi.tables { acpi_find_table, ACPI_SIG_MCFG }
-import boot_abi.handoff { HARLAND_BOOT_MAGIC, HARLAND_BOOT_VERSION_INITRAMFS, HARLAND_BOOT_VERSION_FLAGS, HARLAND_BOOT_FLAG_NET_SELFTEST, HARLAND_BOOT_FLAG_NET_RESPONDER, HARLAND_BOOT_FLAG_KLOG_DUMP, HARLAND_BOOT_FLAG_BOOT_TEST, HARLAND_BOOT_FLAG_NETD_RESTART, HARLAND_BOOT_FLAG_PANIC_TEST, HARLAND_BOOT_FLAG_STORAGE_FORMAT, HARLAND_BOOT_FLAG_FAULT_PERSIST, HARLAND_BOOT_FLAG_FAULT_SYNC, HARLAND_BOOT_FLAG_FAULT_USB, HARLAND_BOOT_FLAG_USB_NO_MSIX, HARLAND_BOOT_FLAG_USB_POLL, HARLAND_BOOT_FLAG_SMP_USER, HARLAND_BOOT_FLAG_NETD_SPIN, HARLAND_BOOT_FLAG_NETD_BUSY, HARLAND_BOOT_FLAG_NIC_MSI, HARLAND_BOOT_FLAG_HDA_POLL, HarlandMemEntry, HarlandBootInfo, HARLAND_BOOT_FLAG_TSC_NO_PIT }
+import boot_abi.handoff { HARLAND_BOOT_MAGIC, HARLAND_BOOT_VERSION_INITRAMFS, HARLAND_BOOT_FLAG_NET_SELFTEST, HARLAND_BOOT_FLAG_NET_RESPONDER, HARLAND_BOOT_FLAG_KLOG_DUMP, HARLAND_BOOT_FLAG_BOOT_TEST, HARLAND_BOOT_FLAG_NETD_RESTART, HARLAND_BOOT_FLAG_PANIC_TEST, HARLAND_BOOT_FLAG_STORAGE_FORMAT, HARLAND_BOOT_FLAG_FAULT_PERSIST, HARLAND_BOOT_FLAG_FAULT_SYNC, HARLAND_BOOT_FLAG_FAULT_USB, HARLAND_BOOT_FLAG_USB_NO_MSIX, HARLAND_BOOT_FLAG_USB_POLL, HARLAND_BOOT_FLAG_SMP_USER, HARLAND_BOOT_FLAG_NETD_SPIN, HARLAND_BOOT_FLAG_NETD_BUSY, HARLAND_BOOT_FLAG_NIC_MSI, HARLAND_BOOT_FLAG_HDA_POLL, HarlandMemEntry, HarlandBootInfo, HARLAND_BOOT_FLAG_TSC_NO_PIT }
 import mm.pmm { PAGE_SIZE, Mb2BootInfo, Mb2ModuleTag, mb2_find_module, BOOT_PROTOCOL_UNKNOWN, BOOT_PROTOCOL_MULTIBOOT2, BOOT_PROTOCOL_HARLAND, pmm_mark_region_used, pmm_init_from_multiboot, pmm_init_from_bootinfo, pmm_reserve_kernel, pmm_log_stats }
 import mm.vmm { vmm_init, vmm_flush_tlb_all, vmm_reserve_page_tables, vmm_init_physmap,
     vmm_pml4_phys, phys_to_virt, vmm_set_pcid_seen, PCID_SEEN_BYTES }
@@ -126,7 +126,7 @@ import stack_protector
 import platform
 import klog { ring_clear, ring_dump, klog_banner, klog, klog_dec, klog_hex, klog_irqsave }
 import postinit { boot_self_tests, boot_process_tests, postinit_diagnostics }
-import boot_options { mb2_cmdline_flags }
+import boot_line { adopt_mb2_cmdline, adopt_bootinfo_cmdline, boot_init_path }
 import arch.x86_64.random { random_init_and_report }
 
 # ============================================================================
@@ -136,8 +136,9 @@ import arch.x86_64.random { random_init_and_report }
 var boot_protocol: u32 = 0  # BOOT_PROTOCOL_UNKNOWN
 var harland_boot_info: *HarlandBootInfo = 0 as *HarlandBootInfo
 
-# HARLAND_BOOT_FLAG_* boot options, from HarlandBootInfo.flags (version 3 and
-# later) or the multiboot2 cmdline's words (boot_options.ritz, AGAST #1887).
+# HARLAND_BOOT_FLAG_* boot options: the boot command line's flag words
+# (boot_options.ritz), ORed with HarlandBootInfo.flags (version 3 and later),
+# which the loader sets from the boot volume's marker files.
 var boot_flags: u32 = 0
 
 fn boot_option(flag: u32) -> bool
@@ -205,10 +206,14 @@ import syscall.runtime.process { process_enter_init }
 import proc.table { Proc, proc_current }
 import net.ring1 { net_ring1_boot, net_ring1_spawn, net_seat_handoff, net_busy_bsp_window, net_netd_restart_test, net_latency_netd_window }
 
-# Run /bin/init from the filesystem as PID 1
-# This is the actual init process that runs tests and triggers shutdown.
+# Run PID 1 from the filesystem: the command line's `init=PATH`, else
+# /bin/init. This is the actual init process that runs tests and triggers
+# shutdown.
 fn run_init() -> i32
-    klog("[init] Loading /bin/init from filesystem...\n")
+    let path: StrView = boot_init_path()
+    klog("[init] Loading ")
+    klog(path)
+    klog(" from filesystem...\n")
 
     # Get filesystem namespace
     let ns: *Namespace = kfs_get()
@@ -216,16 +221,14 @@ fn run_init() -> i32
         klog("[init] No namespace!\n")
         return -1
 
-    # Read /bin/init
-    let path: StrView = "/bin/init" as StrView
     var file_size: u64 = 0
     let elf_data: *u8 = kfs_read(ns, path, @file_size)
 
     if elf_data == 0 as *u8
-        klog("[init] /bin/init not found in filesystem\n")
+        klog("[init] PID 1 not found in filesystem\n")
         return -1
 
-    klog("[init] Found /bin/init, size=")
+    klog("[init] Found it, size=")
     klog_dec(file_size)
     klog(" bytes\n")
 
@@ -294,15 +297,13 @@ fn detect_boot_protocol(boot_info_addr: u64)
     if *(boot_info_addr as *u32) != HARLAND_BOOT_MAGIC
         boot_protocol = BOOT_PROTOCOL_MULTIBOOT2
         klog("Boot protocol: Multiboot2 (BIOS/GRUB)\n")
-        boot_flags = mb2_cmdline_flags(boot_info_addr)
+        boot_flags = adopt_mb2_cmdline(boot_info_addr)
         capture_mb2_framebuffer(boot_info_addr)
         return
     boot_protocol = BOOT_PROTOCOL_HARLAND
     harland_boot_info = boot_info_addr as *HarlandBootInfo
     klog("Boot protocol: Harland (UEFI)\n")
-    # An older loader's BootInfo has no flags field: leave the options off
-    if (*harland_boot_info).version >= HARLAND_BOOT_VERSION_FLAGS
-        boot_flags = (*harland_boot_info).flags
+    boot_flags = adopt_bootinfo_cmdline(@*harland_boot_info)
     boot_fb_addr = (*harland_boot_info).framebuffer_addr
     boot_fb_width = (*harland_boot_info).framebuffer_width
     boot_fb_height = (*harland_boot_info).framebuffer_height

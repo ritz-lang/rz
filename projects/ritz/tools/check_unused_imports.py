@@ -12,6 +12,13 @@ when it appears as an identifier token anywhere in the file outside the
 import statements, comments and string literals. Asm blocks count: their
 `{operand}` and `call sym` text names Ritz symbols.
 
+A trait imported only so its methods resolve (`s.as_strview()` on a
+Span<u8> needs `import ritzlib.span { Bytes }`) is used when the file calls
+one of the trait's methods, `.method(`. The trait's methods are read from
+the imported module's source, found the way imports resolve: under the
+file's ancestor directories (and their src/ and lib/), then projects/ritz
+for ritzlib.
+
 Bare `import mod` is not checked (it names no symbols).
 
 Usage:
@@ -27,16 +34,60 @@ from __future__ import annotations
 
 import re
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from check_no_s_strings import strip_string_content  # noqa: E402
+from check_no_s_strings import strip_string_content
 
 # `import a.b.c { x, y as z, ... }` at the start of a line; the brace list
 # may span lines. Comments inside the braces are stripped before this runs.
-BRACE_IMPORT_RE = re.compile(r"^[ \t]*import[ \t]+([\w.]+)[ \t]*\{([^}]*)\}", re.M)
+BRACE_IMPORT_RE = re.compile(
+    r"^[ \t]*import[ \t]+([\w.]+)[ \t]*\{([^}]*)\}", re.MULTILINE
+)
 IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+METHOD_CALL_RE = re.compile(r"\.[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*\(")
+TRAIT_FN_RE = re.compile(r"^[ \t]+fn[ \t]+([A-Za-z_][A-Za-z0-9_]*)", re.MULTILINE)
+RITZ_PROJECT = Path(__file__).resolve().parents[1]
+
+# (module, name) -> the method names of trait `name` in `module`, or an
+# empty set when `name` is not a trait there or the module is not found.
+MethodsOf = Callable[[str, str], "set[str]"]
+
+
+def _trait_methods(source: str, name: str) -> set[str]:
+    """The `fn` names declared in `trait <name>`'s indented body in source."""
+    m = re.search(
+        rf"^(?:pub[ \t]+)?trait[ \t]+{re.escape(name)}\b[^\n]*\n", source, re.MULTILINE
+    )
+    if m is None:
+        return set()
+    body = []
+    for line in source[m.end() :].split("\n"):
+        if line.strip() and not line[0].isspace():
+            break
+        body.append(line)
+    return set(TRAIT_FN_RE.findall("\n".join(body)))
+
+
+def trait_methods_near(path: Path) -> MethodsOf:
+    """A MethodsOf that finds `a.b.c` as a/b/c.ritz the way an import from
+    `path` resolves it."""
+    roots = [*Path(path).resolve().parents, RITZ_PROJECT]
+
+    def methods_of(module: str, name: str) -> set[str]:
+        rel = Path(*module.split(".")).with_suffix(".ritz")
+        for root in roots:
+            for base in (root, root / "src", root / "lib"):
+                candidate = base / rel
+                if candidate.is_file():
+                    return _trait_methods(
+                        candidate.read_text(encoding="utf-8", errors="replace"), name
+                    )
+        return set()
+
+    return methods_of
 
 
 def _strip(text: str) -> str:
@@ -44,9 +95,12 @@ def _strip(text: str) -> str:
     return "\n".join(strip_string_content(line) for line in text.split("\n"))
 
 
-def unused_imports(text: str) -> list[tuple[int, str, str]]:
+def unused_imports(
+    text: str, methods_of: MethodsOf | None = None
+) -> list[tuple[int, str, str]]:
     """Return (lineno, module, name) for every brace-imported name the
-    file's body never mentions, in source order."""
+    file's body never mentions, in source order. With `methods_of`, a trait
+    whose method the body calls is used too."""
     code = _strip(text)
     imports: list[tuple[int, str, str]] = []
     body = code
@@ -63,7 +117,13 @@ def unused_imports(text: str) -> list[tuple[int, str, str]]:
         span = code[m.start() : m.end()]
         body = body[: m.start()] + re.sub(r"[^\n]", " ", span) + body[m.end() :]
     used = set(IDENT_RE.findall(body))
-    return [(ln, mod, name) for (ln, mod, name) in imports if name not in used]
+    called = set(METHOD_CALL_RE.findall(body))
+    return [
+        (ln, mod, name)
+        for (ln, mod, name) in imports
+        if name not in used
+        and not (methods_of is not None and methods_of(mod, name) & called)
+    ]
 
 
 def collect(paths: list[Path]) -> list[Path]:
@@ -88,7 +148,7 @@ def main(argv: list[str]) -> int:
     total = 0
     for f in collect(paths):
         for ln, mod, name in unused_imports(
-            f.read_text(encoding="utf-8", errors="replace")
+            f.read_text(encoding="utf-8", errors="replace"), trait_methods_near(f)
         ):
             print(f"{f}:{ln}: unused import `{name}` from {mod}")
             total += 1

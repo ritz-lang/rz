@@ -23,8 +23,8 @@ Every byte the guest sends is written to LOG. Each check prints one
 1 = a check failed or the guest stopped answering (no prompt within
 TIMEOUT seconds of the last command); 3 = QEMU could not be started.
 
-`exit` returns to init_interactive (#1882's per-process table: a child's
-exit wakes its parent's sys_wait). rzsh prints "Goodbye!", init_interactive
+`exit` returns to init's shell mode (#1882's per-process table: a child's
+exit wakes its parent's sys_wait). rzsh prints "Goodbye!", init's shell mode
 prints "[init] Shell exited" and returns, and the kernel reports init's exit
 ("[exit] init exited with code 0, powering off": an ACPI power-off, #2755).
 The last check asserts those three in that order, then that QEMU exits by
@@ -354,7 +354,7 @@ class Console:
             time.sleep(TYPE_DELAY)
 
 
-# What `exit` prints, in order: rzsh, then init_interactive back from its
+# What `exit` prints, in order: rzsh, then init's shell mode back from its
 # sys_wait (#1882), then the kernel as init itself exits.
 EXIT_MARKERS = (b"Goodbye!", b"[init] Shell exited",
                 b"[exit] init exited with code 0, powering off")
@@ -440,7 +440,7 @@ def tty_session(con: "Console", timeout: float) -> int:
     # Ctrl-C lands in rzsh's own syscall every time. rzsh has handed the
     # console to its children, so the kernel drops it: rzsh is not killed,
     # and the Enter that ends the read lets it spawn cat. Before #4276 rzsh
-    # died here and init_interactive printed "[init] Shell exited". Last, as
+    # died here and init's shell mode printed "[init] Shell exited". Last, as
     # a failure ends the session.
     con.type_line("RZSH_DEBUG_TTY_WINDOW=1")
     con.expect(PROMPT, timeout)
@@ -854,7 +854,7 @@ def main(argv: list[str]) -> int:
             except subprocess.TimeoutExpired:
                 qrc = None
             if ok_exit and qrc == 0:
-                print("PASS: `exit`: rzsh returns to init_interactive "
+                print("PASS: `exit`: rzsh returns to init's shell mode "
                       "(\"[init] Shell exited\"), then init exits and the VM powers off")
             else:
                 print(f"FAIL: `exit`: want Goodbye!, [init] Shell exited, init's exit, in that "

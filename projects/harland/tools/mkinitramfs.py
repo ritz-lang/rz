@@ -23,6 +23,17 @@ from pathlib import Path
 ZONEINFO_DIR = Path(__file__).resolve().parent.parent / "zoneinfo"
 
 
+def _reproducible(info: tarfile.TarInfo) -> tarfile.TarInfo:
+    """Drop what differs between two packs of the same files: the time each
+    was written and who owns it. The same inputs then pack to the same
+    bytes, so an unchanged image is not replaced and two boots can be shown
+    to load one image."""
+    info.mtime = 0
+    info.uid = info.gid = 0
+    info.uname = info.gname = ""
+    return info
+
+
 def _find_elf(name: str, dirs: tuple[Path, ...]) -> Path | None:
     """The first <dir>/NAME.elf that exists."""
     for d in dirs:
@@ -73,6 +84,16 @@ def _without_build_output(root: str):
     return keep
 
 
+def _reproducible_without_build_output(root: str):
+    """Both filters: a tree packed at `root` without its build/ output, its
+    entries' times and owners dropped."""
+    without_build = _without_build_output(root)
+    def keep(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
+        kept = without_build(info)
+        return None if kept is None else _reproducible(kept)
+    return keep
+
+
 def _add_extra(tar: tarfile.TarFile, specs: list[str], added: set[str],
                directory: bool) -> None:
     """`--file SRC:DEST` / `--dir SRC:DEST`: one host file or a whole host
@@ -88,7 +109,7 @@ def _add_extra(tar: tarfile.TarFile, specs: list[str], added: set[str],
         _add_parent_dirs(tar, added, dest)
         arcname = "./" + dest.strip("/")
         tar.add(src, arcname=arcname, recursive=directory,
-                filter=_without_build_output(arcname) if directory else None)
+                filter=_reproducible_without_build_output(arcname) if directory else _reproducible)
         added.add(arcname)
 
 
@@ -153,14 +174,14 @@ def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
             # /etc/hostname
             hostname_path = tmpdir / "hostname"
             hostname_path.write_text("harland\n")
-            tar.add(str(hostname_path), arcname="./etc/hostname")
+            tar.add(str(hostname_path), arcname="./etc/hostname", filter=_reproducible)
 
             # /etc/motd
             motd_path = tmpdir / "motd"
             motd_path.write_text("""Welcome to Harland!
 Goliath filesystem initialized.
 """)
-            tar.add(str(motd_path), arcname="./etc/motd")
+            tar.add(str(motd_path), arcname="./etc/motd", filter=_reproducible)
 
             # /usr/share/zoneinfo and /etc/localtime: the pinned IANA data
             # ritzlib.tz loads on Harland, which has no host zoneinfo.
@@ -194,12 +215,12 @@ Goliath filesystem initialized.
                         src = init_elf
                         init_installed = True
                     print(f"    /bin/{bin_name}" + (f" ({src.name})" if src != elf else ""))
-                    tar.add(str(src), arcname=f"./bin/{bin_name}")
+                    tar.add(str(src), arcname=f"./bin/{bin_name}", filter=_reproducible)
             # An --init ELF need not come from bin_dir's init.elf: ritz_check
             # is a /test fixture installed as /bin/init (AGAST #5092).
             if init_elf is not None and not init_installed:
                 print(f"    /bin/init ({init_elf.name})")
-                tar.add(str(init_elf), arcname="./bin/init")
+                tar.add(str(init_elf), arcname="./bin/init", filter=_reproducible)
 
             # Add test fixtures (AGAST #5092): /test is init's Tier-1 suite's
             # and the boot scripts' home, never /bin's.
@@ -209,14 +230,14 @@ Goliath filesystem initialized.
                     if elf.name == "harland.elf" or elf.name == "init.elf":
                         continue
                     print(f"    /test/{elf.stem}")
-                    tar.add(str(elf), arcname=f"./test/{elf.stem}")
+                    tar.add(str(elf), arcname=f"./test/{elf.stem}", filter=_reproducible)
 
             # Add any extra files
             if extra_files:
                 for path, content in extra_files.items():
                     extra_path = tmpdir / "extra"
                     extra_path.write_text(content)
-                    tar.add(str(extra_path), arcname=f".{path}")
+                    tar.add(str(extra_path), arcname=f".{path}", filter=_reproducible)
 
             # Host files and directory trees at fixed image paths (AGAST
             # #5094: the Harland link's runtime shim, linker script and

@@ -12,21 +12,28 @@ KERNEL_ELF = $(HARLAND_DIR)/build/debug/harland.elf
 BOOTLOADER = $(HARLAND_DIR)/build/debug/BOOTX64.EFI
 ISO_FILE = $(BUILD_DIR)/indium.iso
 UEFI_DISK = $(BUILD_DIR)/uefi-boot.img
-SHELL_DISK = $(BUILD_DIR)/uefi-shell.img
-SHELL_TAR = $(BUILD_DIR)/shell-initramfs.tar
 SHELL_STORAGE ?= $(BUILD_DIR)/shell-storage.qcow2
-# `make prism` (AGAST #5115): its own disk, because its /bin/init is
-# init_prism, and no serial console is wanted.
-PRISM_DISK = $(BUILD_DIR)/uefi-prism.img
-PRISM_TAR = $(BUILD_DIR)/prism-initramfs.tar
 
-# The dev-box shell image (AGAST #5384): `make shell` carries what a person
-# at the rzsh prompt needs to build and run a program on the guest. The
-# toolchain ELFs come from initramfs.pkgs and are the only things in /bin;
-# these extras are what a Harland link reads at fixed paths under /lib (the
-# runtime's start object and linker script, which the guest's `rz build`
-# links with), plus the compiler sources (#5233) and a scratch /home. /tmp
-# is the kernel's (fs/route.ritz) and already in every image.
+# The Indium image (docs/DISTRIBUTION.md section 7): one initramfs that
+# `make shell` and `make prism` both boot. They differ only in the boot
+# command line (section 7.4), which picks /bin/init's mode, and in their
+# QEMU devices.
+INDIUM_TAR = $(BUILD_DIR)/indium-initramfs.tar
+# Each mode boots a QEMU vvfat directory: links to the one loader, kernel and
+# INDIUM_TAR, and its own harland/cmdline. Switching mode packs nothing.
+BOOT_VOLUMES = $(BUILD_DIR)/boot
+SHELL_BOOT = $(BOOT_VOLUMES)/shell
+PRISM_BOOT = $(BOOT_VOLUMES)/prism
+CMDLINE_shell ?= -- mode=shell
+CMDLINE_prism ?= -- mode=prism
+
+# The dev-box layer (AGAST #5384): what a person at the rzsh prompt needs to
+# build and run a program on the guest. The toolchain ELFs come from
+# initramfs.pkgs and are the only things in /bin; these extras are what a
+# Harland link reads at fixed paths under /lib (the runtime's start object
+# and linker script, which the guest's `rz build` links with), plus the
+# compiler sources (#5233) and a scratch /home. /tmp is the kernel's
+# (fs/route.ritz) and already in every image.
 REPO_ROOT = $(abspath $(HARLAND_DIR)/../..)
 DEVBOX_SRC = $(BUILD_DIR)/devbox-src
 DEVBOX_HOME = $(BUILD_DIR)/devbox-home
@@ -45,7 +52,7 @@ DEVBOX_PKG = $(REPO_ROOT)/projects/indium/test/fixtures/devbox-pkg
 HOST_RAZM = $(REPO_ROOT)/projects/razm/build/debug/razm
 KERNEL_S = $(REPO_ROOT)/projects/razm/tests/corpus/kernel/isr_stubs.s
 DEVBOX_ISR_O = $(BUILD_DIR)/isr_stubs.linux.o
-# mkinitramfs.py's dev-box extras. One list, so `make shell` and
+# mkinitramfs.py's dev-box extras. One list, so the image and
 # tools/devbox_smoke.sh's build of it cannot drift.
 DEVBOX_INITRAMFS = \
 	--file $(RUNTIME_SHIM):/lib/ritz_start.o \
@@ -108,9 +115,6 @@ PRISM_SERIAL ?= $(if $(filter 1,$(PRISM_LOG)),file:$(BUILD_DIR)/prism-serial.log
 # Prism stays on PRISM_SERIAL and does not use this. Words hold no spaces.
 COM1_BAUD := 921600
 SERIAL_MON = -chardev stdio,mux=on,id=con,signal=off -mon chardev=con,mode=readline -serial none -device isa-serial,chardev=con,iobase=0x3f8,irq=4,baudbase=$(COM1_BAUD)
-# The ELF installed as the prism image's /bin/init: the one place its init is
-# chosen (mkinitramfs.py --init).
-PRISM_INIT ?= init_prism
 
 # The Prism screen's GOP mode (AGAST #5459). OVMF's std-VGA driver takes the
 # preferred mode from the EDID QEMU advertises, so the kernel inherits a
@@ -153,7 +157,7 @@ RZ_TIMING_ORIGIN := $(shell python3 $(CURDIR)/tools/phase.py origin)
 endif
 export RZ_TIMING_ORIGIN
 
-.PHONY: all clean compiler kernel userspace initramfs-bin iso run run-iso run-uefi shell shell-image devbox-smoke prism prism-image debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu help
+.PHONY: all clean compiler kernel userspace initramfs-bin iso run run-iso run-uefi image shell shell-image devbox-smoke prism prism-image debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu help
 
 all: iso
 
@@ -186,10 +190,7 @@ iso: kernel
 	COMPILER=$(COMPILER) ./tools/mkiso.sh
 
 # Create UEFI boot disk (uses mtools, no root required)
-$(UEFI_DISK): BOOT_TAR = $(BUILD_DIR)/initramfs.tar
-$(SHELL_DISK): BOOT_TAR = $(SHELL_TAR)
-$(PRISM_DISK): BOOT_TAR = $(PRISM_TAR)
-$(UEFI_DISK) $(SHELL_DISK) $(PRISM_DISK): kernel
+$(UEFI_DISK): kernel $(BUILD_DIR)/initramfs.tar
 	@$(PHASE) "=== Creating UEFI Boot Disk ==="
 	@mkdir -p $(BUILD_DIR)
 	@# 64MB FAT32 image: BOOTX64.EFI, harland/kernel.elf, startup.nsh and
@@ -199,11 +200,7 @@ $(UEFI_DISK) $(SHELL_DISK) $(PRISM_DISK): kernel
 	@# which hung here (AGAST #2748).
 	@echo '@echo -off' > $@.startup.nsh
 	@echo 'FS0:\EFI\BOOT\BOOTX64.EFI' >> $@.startup.nsh
-	python3 ./tools/mkuefi.py $@ $(BOOTLOADER) $(KERNEL_ELF) $@.startup.nsh $(BOOT_TAR)
-
-$(UEFI_DISK): $(BUILD_DIR)/initramfs.tar
-$(SHELL_DISK): $(SHELL_TAR)
-$(PRISM_DISK): $(PRISM_TAR)
+	python3 ./tools/mkuefi.py $@ $(BOOTLOADER) $(KERNEL_ELF) $@.startup.nsh $(BUILD_DIR)/initramfs.tar
 
 # Create EC2-compatible UEFI boot disk with GPT partition table
 # EC2 requires a proper GPT with EFI System Partition for UEFI boot
@@ -344,30 +341,43 @@ $(DEVBOX_ISR_O): $(KERNEL_S) $(HOST_RAZM)
 	@mkdir -p $(BUILD_DIR)
 	$(HOST_RAZM) --64 -o $@ $<
 
-# Build a UEFI disk with init_interactive as /bin/init. The loader reads
-# the initramfs from the boot disk and passes it to Harland in BootInfo.
-# The dev-box extras (DEVBOX_INITRAMFS) put the toolchain's link inputs, the
-# compiler sources and the hello fixture on the image, so the prompt can
-# compile and run a program (AGAST #5384).
-$(SHELL_TAR): initramfs-bin $(RUNTIME_SHIM) $(DEVBOX_HELLO) $(DEVBOX_PKG) $(DEVBOX_ISR_O)
+# The Indium image: every staged binary and fixture, indium's /bin/init, and
+# the dev-box layer (DEVBOX_INITRAMFS) that puts the toolchain's link inputs,
+# the compiler sources and the hello fixture on it, so the shell can compile
+# and run a program (AGAST #5384). Packed to a scratch file and moved in only
+# when its bytes changed (mkinitramfs.py packs reproducibly), so a mode that
+# finds the image current replaces nothing.
+$(INDIUM_TAR): initramfs-bin $(RUNTIME_SHIM) $(DEVBOX_HELLO) $(DEVBOX_PKG) $(DEVBOX_ISR_O)
 	@$(PHASE) "=== Staging the compiler sources for /src/rz ==="
 	python3 $(HARLAND_DIR)/tools/selfhost_src.py stage --root $(REPO_ROOT) --out $(DEVBOX_SRC)
 	@mkdir -p $(DEVBOX_HOME)
+	@$(PHASE) "=== Packing the Indium image ==="
 	python3 $(HARLAND_DIR)/tools/mkinitramfs.py --bin-dir $(INITRAMFS_BIN) \
-		--test-dir $(INITRAMFS_TEST) \
-		--init init_interactive $(DEVBOX_INITRAMFS) --output $@
+		--test-dir $(INITRAMFS_TEST) $(DEVBOX_INITRAMFS) --output $@.new
+	@if cmp -s $@.new $@; then rm -f $@.new; echo "indium image unchanged: $@"; else mv -f $@.new $@; fi
 
-shell-image: $(SHELL_DISK) $(SHELL_STORAGE)
+image: $(INDIUM_TAR)
 
-# Build a UEFI disk whose /bin/init is init_prism (AGAST #5115): init starts
-# /bin/prism_session and stays alive. The session is the splash, the login,
-# and the terminal.
-$(PRISM_TAR): initramfs-bin
-	python3 $(HARLAND_DIR)/tools/mkinitramfs.py --bin-dir $(INITRAMFS_BIN) \
-		--test-dir $(INITRAMFS_TEST) \
-		--init $(PRISM_INIT) --output $@
+# A mode's boot volume (SHELL_BOOT, PRISM_BOOT): a directory QEMU serves as a
+# FAT disk, holding links to the loader, the kernel and the one image, and
+# the mode's command line, CMDLINE_<mode>. Explicit targets, not a pattern
+# under BOOT_VOLUMES, so a volume passed in at another path still builds.
+$(SHELL_BOOT): MODE = shell
+$(PRISM_BOOT): MODE = prism
+$(SHELL_BOOT) $(PRISM_BOOT): kernel $(INDIUM_TAR) FORCE
+	@mkdir -p $@/EFI/BOOT $@/harland
+	ln -sfr $(BOOTLOADER) $@/EFI/BOOT/BOOTX64.EFI
+	ln -sfr $(KERNEL_ELF) $@/harland/kernel.elf
+	ln -sfr $(INDIUM_TAR) $@/harland/initramfs.tar
+	printf '%s\n' '$(CMDLINE_$(MODE))' > $@/harland/cmdline
+	printf '@echo -off\nFS0:\\EFI\\BOOT\\BOOTX64.EFI\n' > $@/startup.nsh
+	@echo "boot volume $@: $$(cat $@/harland/cmdline)"
 
-prism-image: $(PRISM_DISK)
+FORCE:
+
+shell-image: $(SHELL_BOOT) $(SHELL_STORAGE)
+
+prism-image: $(PRISM_BOOT)
 
 # The shell target's QEMU argv, without its serial port or display (AGAST
 # #5086): `shell` puts COM1 on the terminal, and `make print-shell-qemu`
@@ -380,7 +390,7 @@ prism-image: $(PRISM_DISK)
 # disk first, so the shell only needs one other disk for persistent /var.
 SHELL_QEMU = $(QEMU) $(QEMU_CPU) -smp 4 -m 2G $(QEMU_MACHINE) $(QEMU_IOMMU) \
 	-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
-	-drive file=$(SHELL_DISK),format=raw,if=none,id=boot \
+	-drive file=fat:$(SHELL_BOOT),format=raw,if=none,id=boot,readonly=on \
 	-device virtio-blk-pci,drive=boot,bootindex=1 \
 	-drive file=$(SHELL_STORAGE),format=qcow2,if=none,id=storage \
 	-device virtio-blk-pci,drive=storage \
@@ -398,9 +408,9 @@ shell: shell-image
 # /src/hello.ritz with its own ritz1 -> rllvm -> rld (AGAST #5384), and
 # `rz new`, `rz build` and `rz run` scaffold, build and run a package.
 devbox-smoke: shell-image
-	SKIP_BUILD=1 SHELL_DISK=$(abspath $(SHELL_DISK)) \
+	SKIP_BUILD=1 SHELL_BOOT=$(abspath $(SHELL_BOOT)) \
 		SHELL_STORAGE=$(abspath $(SHELL_STORAGE)) \
-		SHELL_TAR=$(abspath $(SHELL_TAR)) bash ./tools/devbox_smoke.sh
+		INDIUM_TAR=$(abspath $(INDIUM_TAR)) bash ./tools/devbox_smoke.sh
 
 # `make prism`: boot straight into Prism on a real QEMU display (gtk/sdl by
 # default; QEMU_DISPLAY overrides it), at a 1600x900 GOP mode (GOP_WIDTH /
@@ -414,7 +424,7 @@ devbox-smoke: shell-image
 PRISM_QEMU = $(QEMU) $(QEMU_CPU) -smp 4 -m 2G $(QEMU_MACHINE) $(QEMU_IOMMU) \
 	$(PRISM_VIDEO) \
 	-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
-	-drive file=$(PRISM_DISK),format=raw,if=none,id=boot \
+	-drive file=fat:$(PRISM_BOOT),format=raw,if=none,id=boot,readonly=on \
 	-device virtio-blk-pci,drive=boot,bootindex=1 \
 	-device $(NET_DEV) \
 	-netdev $(NETDEV)
@@ -508,8 +518,9 @@ help:
 	@echo "  userspace   - Build indium's own userspace programs"
 	@echo "  initramfs-bin - Build and stage every package in initramfs.pkgs"
 	@echo "  iso         - Create bootable ISO with GRUB"
-	@echo "  shell-image - Build the UEFI shell image and create its Goliath disk"
-	@echo "  prism-image - Build the UEFI image whose init starts Prism (init_prism)"
+	@echo "  image       - Build the one Indium initramfs every mode boots"
+	@echo "  shell-image - Build the image, the shell's boot volume (-- mode=shell) and its Goliath disk"
+	@echo "  prism-image - Build the image and Prism's boot volume (-- mode=prism)"
 	@echo "  ec2-disk    - Create EC2-compatible UEFI disk (GPT + ESP), rootless"
 	@echo "  ec2-boot    - Boot it once on a t3.micro, save the serial log (iac/run.sh)"
 	@echo ""

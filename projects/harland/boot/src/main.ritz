@@ -21,7 +21,7 @@
 # literals) is ritzlib's, which is heap-free (AGAST #4601).
 import ritzlib.strview { StrView }
 import boot_abi.handoff {
-    HarlandBootInfo, HarlandMemEntry, HARLAND_BOOT_MAGIC, HARLAND_BOOT_VERSION,
+    HarlandBootInfo, HarlandMemEntry, HARLAND_BOOT_MAGIC, HARLAND_BOOT_VERSION, HARLAND_CMDLINE_MAX,
     HARLAND_BOOT_FLAG_NET_SELFTEST, HARLAND_BOOT_FLAG_NET_RESPONDER,
     HARLAND_BOOT_FLAG_KLOG_DUMP, HARLAND_BOOT_FLAG_BOOT_TEST, HARLAND_BOOT_FLAG_NETD_RESTART,
     HARLAND_BOOT_FLAG_PANIC_TEST, HARLAND_BOOT_FLAG_STORAGE_FORMAT,
@@ -1033,6 +1033,10 @@ fn build_boot_info()
     # Boot options from the boot volume (AGAST #4335)
     boot_info.flags = boot_flags
 
+    # The boot command line read from the ESP (0/0 if none)
+    boot_info.cmdline_phys = cmdline_addr
+    boot_info.cmdline_size = cmdline_size
+
     # Set framebuffer info (populated by init_graphics)
     boot_info.framebuffer_addr = fb_addr
     boot_info.framebuffer_width = fb_width
@@ -1459,6 +1463,7 @@ fn load_kernel_from_volume(fs_protocol: u64) -> KernelOnVolume
     # The initramfs beside it, if the volume has one. A read error is not
     # fatal here: the kernel can still find a virtio-blk initramfs disk.
     load_initramfs_from_fs(root_file)
+    load_cmdline_from_fs(root_file)
 
     # Boot options from the same volume (AGAST #4335).
     load_boot_options_from_fs(root_file)
@@ -1475,10 +1480,9 @@ fn load_kernel_from_volume(fs_protocol: u64) -> KernelOnVolume
 # Initramfs from the boot volume (AGAST #4253)
 # ============================================================================
 
-# Path of the initramfs on the boot volume, beside the kernel. Machines with
-# no virtio-blk disk (EC2 Nitro's NVMe, laptops) boot with it: the kernel
+# The initramfs on the boot volume, beside the kernel. Machines with no
+# virtio-blk disk (EC2 Nitro's NVMe, laptops) boot with it: the kernel
 # unpacks the TAR from memory instead of reading a raw TAR disk.
-var initramfs_path: [32]u16
 var initramfs_addr: u64 = 0
 var initramfs_size: u64 = 0
 
@@ -1491,18 +1495,31 @@ fn ascii_to_ucs2(s: StrView, out: *u16)
         i = i + 1
     *(out + i) = 0
 
-# Read \harland\initramfs.tar from the open root directory root_file into
-# EfiLoaderData pages, and record where in initramfs_addr / initramfs_size.
-# A missing file is not an error (returns 1): the kernel falls back to a
-# virtio-blk disk. Returns 0 when loaded, -1 on a read error.
-fn load_initramfs_from_fs(root_file: u64)
-    ascii_to_ucs2("\\harland\\initramfs.tar", @initramfs_path[0])
+# The UCS-2 path read_volume_file opens.
+var volume_path: [32]u16
+
+# A file read whole from the boot volume into EfiLoaderData pages, which the
+# memory map reports as reserved, so the kernel finds the bytes intact.
+struct VolumeFile
+    addr: u64
+    size: u64
+
+# Why a file on the boot volume was not read.
+enum VolumeReadError
+    Missing                 # no such file: the caller decides if that is fine
+    BadSize(u64)            # the size probe's status, or a size of 0 or over max
+    NoMemory(u64)           # AllocatePages' status
+    Read(ReadError)
+
+# Read `path` from the open root directory root_file, whole, if it holds 1 to
+# `max` bytes.
+fn read_volume_file(root_file: u64, path: StrView, max: u64) -> Result<VolumeFile, VolumeReadError>
+    ascii_to_ucs2(path, @volume_path[0])
     let root: *EfiFile = root_file as *EfiFile
     var file: u64 = 0
-    let st_open: u64 = (root.open as EfiFn5)(root_file, @file as u64, @initramfs_path[0] as u64, EFI_FILE_MODE_READ, 0)
+    let st_open: u64 = (root.open as EfiFn5)(root_file, @file as u64, @volume_path[0] as u64, EFI_FILE_MODE_READ, 0)
     if st_open != EFI_SUCCESS
-        note("    No \\harland\\initramfs.tar on the boot volume (kernel will try virtio-blk)\n")
-        return
+        return Err(VolumeReadError.Missing)
     let f: *EfiFile = file as *EfiFile
 
     # Size: seek to the end (all ones) and read the position back
@@ -1512,43 +1529,86 @@ fn load_initramfs_from_fs(root_file: u64)
         status = (f.get_position as EfiFn2)(file, @size as u64)
     if status == EFI_SUCCESS
         status = (f.set_position as EfiFn2)(file, 0)
-    if status != EFI_SUCCESS or size == 0 or size > BOOT_FILE_MAX
-        note("    ERROR: Cannot size initramfs.tar: ")
-        note_hex(status)
-        note("\n")
+    if status != EFI_SUCCESS or size == 0 or size > max
         (f.close as EfiFn1)(file)
-        return
+        return Err(VolumeReadError.BadSize(status))
 
     var addr: u64 = 0
     status = efi_allocate_pages(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, (size + 4095) / 4096, @addr)
     if status != EFI_SUCCESS
-        note("    ERROR: Cannot allocate initramfs buffer: ")
-        note_hex(status)
-        note("\n")
         (f.close as EfiFn1)(file)
-        return
+        return Err(VolumeReadError.NoMemory(status))
 
-    match read_exactly(file_read_one, file, addr, size)
-        Ok(_) => pass
-        Err(e) =>
-            (f.close as EfiFn1)(file)
-            match e
-                ReadError.Short =>
-                    note("    ERROR: initramfs.tar ended early\n")
-                ReadError.Failed(st) =>
-                    note("    ERROR: Cannot read initramfs.tar: ")
-                    note_hex(st)
-                    note("\n")
-            return
+    let read: Result<u64, ReadError> = read_exactly(file_read_one, file, addr, size)
     (f.close as EfiFn1)(file)
+    match read
+        Ok(_) => Ok(VolumeFile { addr: addr, size: size })
+        Err(e) => Err(VolumeReadError.Read(e))
 
-    initramfs_addr = addr
-    initramfs_size = size
-    note("    Read initramfs: ")
-    note_udec(size)
-    note(" bytes at ")
-    note_hex(addr)
+# Log why `name` was not read; a missing file says `when_missing`.
+fn note_volume_error(name: StrView, e: VolumeReadError, when_missing: StrView)
+    match e
+        VolumeReadError.Missing =>
+            note("    No \\harland\\")
+            note(name)
+            note(when_missing)
+        VolumeReadError.BadSize(st) =>
+            note("    ERROR: Cannot size ")
+            note(name)
+            note(" (empty or too large): ")
+            note_hex(st)
+        VolumeReadError.NoMemory(st) =>
+            note("    ERROR: Cannot allocate a buffer for ")
+            note(name)
+            note(": ")
+            note_hex(st)
+        VolumeReadError.Read(r) =>
+            match r
+                ReadError.Short =>
+                    note("    ERROR: ")
+                    note(name)
+                    note(" ended early")
+                ReadError.Failed(st) =>
+                    note("    ERROR: Cannot read ")
+                    note(name)
+                    note(": ")
+                    note_hex(st)
     note("\n")
+
+# Read \harland\initramfs.tar into initramfs_addr / initramfs_size. No file,
+# or a bad one, is not fatal: the kernel falls back to a virtio-blk disk.
+fn load_initramfs_from_fs(root_file: u64)
+    match read_volume_file(root_file, "\\harland\\initramfs.tar", BOOT_FILE_MAX)
+        Ok(f) =>
+            initramfs_addr = f.addr
+            initramfs_size = f.size
+            note("    Read initramfs: ")
+            note_udec(f.size)
+            note(" bytes at ")
+            note_hex(f.addr)
+            note("\n")
+        Err(e) => note_volume_error("initramfs.tar", e, " on the boot volume (kernel will try virtio-blk)")
+
+# ============================================================================
+# The boot command line from the boot volume
+# ============================================================================
+
+# \harland\cmdline: the words that choose how this boot runs (the kernel's
+# boot_options.ritz reads them; projects/indium/docs/DISTRIBUTION.md section
+# 7.4 is the grammar). One text file, at most one page; the kernel gets its
+# address and size in BootInfo version 4. Without one, cmdline is 0/0.
+var cmdline_addr: u64 = 0
+var cmdline_size: u64 = 0
+
+fn load_cmdline_from_fs(root_file: u64)
+    match read_volume_file(root_file, "\\harland\\cmdline", HARLAND_CMDLINE_MAX)
+        Ok(f) =>
+            cmdline_addr = f.addr
+            cmdline_size = f.size
+            note("    Boot cmdline: ")
+            note_udec(f.size)
+            note(" bytes from \\harland\\cmdline\n")
+        Err(e) => note_volume_error("cmdline", e, " (no boot command line)")
 
 # ============================================================================
 # Boot options from the boot volume (AGAST #4335)

@@ -1,7 +1,9 @@
 #!/bin/bash
 # ritz1_bootstrap and ritz-lsp run on Harland (AGAST #4959, Buddhafinger M7.5): one
 # boot of the Harland kernel with the packaged /bin/ritz1_bootstrap and /bin/ritz-lsp
-# (indium/initramfs.pkgs) and indium's ritz_check as /bin/init.
+# (indium/initramfs.pkgs), where indium's /bin/init runs the /test/ritz_check
+# fixture as the boot's one job: the ESP's harland/cmdline is
+# `-- run=/test/ritz_check` (projects/indium/docs/DISTRIBUTION.md section 7.4).
 #
 # ritz_check (projects/indium/user/ritz_check.ritz) writes a good and a bad
 # Ritz file under /tmp (the kernel's RAM-only /tmp) and checks, each as a
@@ -17,9 +19,10 @@
 #   lsp clean             didOpen of the good text publishes no diagnostics
 #   lsp exit              shutdown and exit: ritz-lsp exits 0
 #
-# then "[ritz_check] ALL PASSED" and exits, which powers the machine off.
-# The boot passes on that line, a clean power-off, no kernel exception or
-# panic and no process killed for a fault.
+# then "[ritz_check] ALL PASSED" and exits; init prints "[init] run
+# /test/ritz_check exited 0" and exits, which powers the machine off. The
+# boot passes on those lines, a clean power-off, no kernel exception or panic
+# and no process killed for a fault.
 #
 # KVM (-accel kvm -cpu host) where /dev/kvm opens and QEMU's KVM
 # accelerator starts, else TCG, said up front; REQUIRE_KVM=1 makes TCG a
@@ -88,17 +91,19 @@ trap '[ -n "${KEEP_WORK:-}" ] && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm 
 for name in ritz1_bootstrap ritz-lsp; do
     [ -f "$INITRAMFS_BIN/$name.elf" ] || { echo "FAIL: not in the packaged image: /bin/$name"; exit 1; }
 done
-# ritz_check is a fixture (AGAST #5092): it lives in /test, and --init
-# installs it as /bin/init.
+# ritz_check is a fixture (AGAST #5092): it lives in /test, and init's
+# run mode starts it.
 [ -f "$INITRAMFS_TEST/ritz_check.elf" ] || { echo "FAIL: not in the packaged image: /test/ritz_check"; exit 1; }
-echo "packaged: /bin/ritz1_bootstrap ($(stat -c %s "$INITRAMFS_BIN/ritz1_bootstrap.elf") bytes), /bin/ritz-lsp, /test/ritz_check as /bin/init"
-python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" --init ritz_check \
+echo "packaged: /bin/ritz1_bootstrap ($(stat -c %s "$INITRAMFS_BIN/ritz1_bootstrap.elf") bytes), /bin/ritz-lsp, /test/ritz_check"
+python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
     --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
+RUN_LINE="-- run=/test/ritz_check"
 
 ESP="$WORK/esp"
 mkdir -p "$ESP/EFI/BOOT" "$ESP/harland"
 cp "$LOADER_EFI" "$ESP/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$ESP/harland/kernel.elf"
+printf '%s\n' "$RUN_LINE" > "$ESP/harland/cmdline"
 VARS=()
 for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
     if [ -f "$p" ]; then
@@ -139,6 +144,8 @@ for name in "ritz1_bootstrap good" "ritz1_bootstrap bad" "lsp initialize" "lsp d
     grep -aqF "[ritz_check] PASS $name" "$LOG" || { echo "FAIL: no \"[ritz_check] PASS $name\""; rc=1; }
 done
 grep -aqF "[ritz_check] ALL PASSED" "$LOG" || { echo "FAIL: ritz_check did not report ALL PASSED"; rc=1; }
+grep -aqF "[init] run /test/ritz_check exited 0" "$LOG" \
+    || { echo "FAIL: init's run mode did not report ritz_check's exit 0"; rc=1; }
 if [ "$rc" -ne 0 ]; then
     echo "----- serial tail -----"
     tail -c 3000 "$LOG" | tr -d '\r'
