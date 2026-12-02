@@ -1,0 +1,228 @@
+# test/test_serve.ritz - resolvd's request handling, profiles and the lease
+#
+# serve_request is the whole of what resolvd does with one client message,
+# so these drive it with encoded requests over a fake upstream: an answer,
+# the cache on a second ask, a profile's refusal, a message that does not
+# decode, and the lease's servers changing under a running resolver.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { SocketAddr }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.policy { Policy, client_profile, policy_new }
+import lib.protocol { Request, Response, decode_response, encode_request }
+import lib.resolve_toml { ResolveFile, parse_resolve_file }
+import lib.resolver { Resolver }
+import lib.serve {
+    DEFAULT_PROFILE, LeaseWatch, denied_response, ensure_default_profile,
+    lease_watch_new, profile_for, serve_request,
+}
+import lib.types { RecordType }
+import lib.wire { parse_message }
+
+import test.support.fake_dns {
+    FakeClock, FakeRandom, FakeTransport, Step, addr, fake_transport, ip4,
+}
+import test.support.resolver_fixtures { make_resolver, one_server }
+
+# A Resolve request for `name`'s A record, encoded.
+fn ask_a(name: StrView) -> Vec<u8>
+    let request = Request.Resolve { name: string_from(name), qtype: RecordType.A }
+    match encode_request(@request)
+        Ok(bytes) => bytes
+        Err(_) => vec_new<u8>()
+
+# The response bytes resolvd sends a client of `profile` asking for
+# `name`'s A record.
+fn ask(resolver: @&Resolver<FakeTransport, FakeTransport, FakeClock, FakeRandom>, profile: StrView,
+       name: StrView) -> Vec<u8>
+    let request: Vec<u8> = ask_a(name)
+    serve_request(resolver, profile, span_from_vec<u8>(@request))
+
+# The Response `bytes` holds; BadRequest when it does not decode.
+fn response_of(bytes: Vec<u8>) -> Response
+    match decode_response(span_from_vec<u8>(@bytes))
+        Ok(r) => r
+        Err(_) => Response.BadRequest
+
+# A policy with only the default profile, over the lease's `servers`.
+fn default_over(servers: Vec<SocketAddr>) -> Policy
+    var policy = policy_new()
+    ensure_default_profile(@&policy)
+    policy.set_lease_servers(servers)
+    policy
+
+# The first answer's IPv4 address of the Answer `response`, as its last
+# octet, or 0 when it is not one.
+[[test_helper]]
+fn answered_last_octet(response: Response) -> u8
+    match response
+        Answer(packet) =>
+            match parse_message(span_from_vec<u8>(@packet))
+                Ok(msg) =>
+                    assert msg.answers.len == 1, "one answer"
+                    match msg.answers[0].rdata
+                        A(ip) => return ip.d
+                        _ =>
+                            assert false, "an A record"
+                Err(_) =>
+                    assert false, "the answer parses"
+        _ =>
+            assert false, "an Answer"
+    0
+
+[[test]]
+fn test_serve_request_answers_then_serves_the_cache() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.A(ip4(93, 184, 216, 34), 300))
+    var resolver = make_resolver(transport)
+    resolver.set_policy(default_over(one_server("10.0.2.2:5353")))
+    let first: Response = response_of(ask(@&resolver, DEFAULT_PROFILE, "example.test"))
+    assert answered_last_octet(first) == 34, "the upstream's answer"
+    let second: Response = response_of(ask(@&resolver, DEFAULT_PROFILE, "EXAMPLE.test."))
+    assert answered_last_octet(second) == 34, "the same answer"
+    assert resolver.transport().contact_count() == 1, "the second ask is a cache hit"
+    0
+
+[[test]]
+fn test_serve_request_refuses_a_name_outside_the_profile() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.A(ip4(10, 0, 0, 1), 300))
+    var resolver = make_resolver(transport)
+    var policy = default_over(one_server("10.0.2.2:53"))
+    var corp = client_profile("corp")
+    corp.allow("corp.test")
+    policy.add_profile(corp)
+    resolver.set_policy(policy)
+    match response_of(ask(@&resolver, "corp", "example.test"))
+        Failed(e) =>
+            match e
+                Refused => pass
+                _ =>
+                    assert false, "Refused"
+        _ =>
+            assert false, "a Failed response"
+    assert resolver.transport().contact_count() == 0, "nothing left the machine"
+    0
+
+[[test]]
+fn test_serve_request_reports_a_lookup_failure() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.NxDomain(60))
+    var resolver = make_resolver(transport)
+    resolver.set_policy(default_over(one_server("10.0.2.2:53")))
+    match response_of(ask(@&resolver, DEFAULT_PROFILE, "nxdomain.test"))
+        Failed(e) =>
+            match e
+                NxDomain => pass
+                _ =>
+                    assert false, "NxDomain"
+        _ =>
+            assert false, "a Failed response"
+    0
+
+[[test]]
+fn test_serve_request_answers_garbage_with_bad_request() -> i32
+    var resolver = make_resolver(fake_transport())
+    resolver.set_policy(default_over(one_server("10.0.2.2:53")))
+    var garbage: Vec<u8> = vec_new<u8>()
+    garbage.push(0xFF)
+    garbage.push(0x01)
+    match response_of(serve_request(@&resolver, DEFAULT_PROFILE, span_from_vec<u8>(@garbage)))
+        BadRequest => pass
+        _ =>
+            assert false, "BadRequest"
+    match response_of(denied_response())
+        Denied => pass
+        _ =>
+            assert false, "Denied"
+    0
+
+[[test]]
+fn test_profile_numbers_name_the_default_then_the_file_order() -> i32
+    var policy = policy_new()
+    var corp = client_profile("corp")
+    corp.allow("corp.test")
+    policy.add_profile(corp)
+    ensure_default_profile(@&policy)
+    match profile_for(@policy, 0)
+        Some(name) =>
+            assert name.eq("default"), "0 is the default"
+        None =>
+            assert false, "0 names a profile"
+    match profile_for(@policy, 1)
+        Some(name) =>
+            assert name.eq("corp"), "1 is the file's first"
+        None =>
+            assert false, "1 names a profile"
+    assert profile_for(@policy, 3).is_none(), "past the last"
+    match policy.servers_for("anything.example", "default")
+        Some(_) => pass
+        None =>
+            assert false, "the added default may ask for any name"
+    0
+
+[[test]]
+fn test_ensure_default_profile_keeps_the_files_own() -> i32
+    var policy = policy_new()
+    var narrow = client_profile("default")
+    narrow.allow("corp.test")
+    policy.add_profile(narrow)
+    ensure_default_profile(@&policy)
+    let outside = policy.servers_for("example.test", "default")
+    assert outside.is_none(), "the file's default still narrows"
+    assert policy.profile_name_at(1).is_none(), "no second default"
+    0
+
+[[test]]
+fn test_lease_change_swaps_the_upstream_without_a_restart() -> i32
+    var transport = fake_transport()
+    transport.push_step(Step.A(ip4(10, 0, 0, 1), 300))
+    transport.push_step(Step.A(ip4(10, 0, 0, 2), 300))
+    var resolver = make_resolver(transport)
+    var policy = policy_new()
+    ensure_default_profile(@&policy)
+    resolver.set_policy(policy)
+    var watch: LeaseWatch = lease_watch_new()
+    match watch.changed(one_server("10.0.2.3:53"))
+        Some(servers) => resolver.set_lease_servers(servers)
+        None =>
+            assert false, "the first lease is a change"
+    let first: Response = response_of(ask(@&resolver, DEFAULT_PROFILE, "one.test"))
+    assert answered_last_octet(first) == 1, "answered"
+    assert watch.changed(one_server("10.0.2.3:53")).is_none(), "the same lease again is no change"
+    match watch.changed(one_server("10.0.2.2:5353"))
+        Some(servers) => resolver.set_lease_servers(servers)
+        None =>
+            assert false, "a new server set is a change"
+    let second: Response = response_of(ask(@&resolver, DEFAULT_PROFILE, "two.test"))
+    assert answered_last_octet(second) == 2, "answered"
+    let old_server: SocketAddr = addr("10.0.2.3:53")
+    let new_server: SocketAddr = addr("10.0.2.2:5353")
+    assert resolver.transport().server_at(0).equals(@old_server), "the first lease's server"
+    assert resolver.transport().server_at(1).equals(@new_server), "the new lease's server"
+    0
+
+[[test]]
+fn test_into_policy_hands_over_the_files_rules() -> i32
+    var text: String = string_from("[[rule]]\n")
+    text.push_str("suffix = \"corp.test\"\n")
+    text.push_str("servers = [\"10.0.0.54\"]\n")
+    let file: ResolveFile = match parse_resolve_file(text.as_view())
+        Ok(f) => f
+        Err(_) =>
+            assert false, "the file parses"
+            return 1
+    assert file.uses_dhcp(), "no [default]: the lease's servers"
+    var policy: Policy = file.into_policy()
+    ensure_default_profile(@&policy)
+    match policy.servers_for("host.corp.test", "default")
+        Some(servers) =>
+            let want: SocketAddr = addr("10.0.0.54:53")
+            assert servers.len == 1, "the rule's one server"
+            assert servers[0].equals(@want), "the rule's server"
+        None =>
+            assert false, "the default may ask"
+    0

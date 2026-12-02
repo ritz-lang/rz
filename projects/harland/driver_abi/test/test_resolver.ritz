@@ -1,0 +1,85 @@
+# The resolver exchange: the grant word and the slot protocol
+#
+# The kernel writes the grant word and resolvd reads it, so its encoding is
+# pinned here. The slots run on an exchange in a host global: a publish
+# shows up as the slot's seq and body, a body over the slot or the reader's
+# buffer is refused, and the two slots do not overlap.
+
+import driver_abi.resolver {
+    RESOLVER_EXCHANGE_SIZE, RESOLVER_GRANT_ADMIN, RESOLVER_PROFILE_MAX,
+    REPLY_SLOT_OFF, REQUEST_SLOT_OFF, ResolverSlot, SLOT_BODY_MAX, SlotRead,
+    resolver_grant, resolver_grant_admin, resolver_grant_profile,
+}
+
+var g_exchange: [1024]u64       # RESOLVER_EXCHANGE_SIZE bytes
+
+# The host exchange, zeroed.
+fn fresh_exchange() -> u64
+    for i in 0..1024
+        g_exchange[i] = 0
+    @g_exchange as u64
+
+[[test]]
+fn test_exchange_is_two_pages_of_slots() -> i32
+    assert RESOLVER_EXCHANGE_SIZE == 0x2000, "two pages"
+    assert REPLY_SLOT_OFF - REQUEST_SLOT_OFF == 0x1000, "one page per slot"
+    assert SLOT_BODY_MAX == 4080, "a page less the 16-byte header"
+    0
+
+[[test]]
+fn test_grant_word_carries_profile_and_admin() -> i32
+    let plain: u32 = resolver_grant(7, false)
+    assert resolver_grant_profile(plain) == 7, "profile"
+    assert not resolver_grant_admin(plain), "no admin right"
+    let admin: u32 = resolver_grant(RESOLVER_PROFILE_MAX, true)
+    assert resolver_grant_profile(admin) == RESOLVER_PROFILE_MAX, "the largest profile"
+    assert resolver_grant_admin(admin), "admin right"
+    assert admin == (RESOLVER_PROFILE_MAX | RESOLVER_GRANT_ADMIN), "the bit layout"
+    assert resolver_grant_profile(resolver_grant(0x1_0005, false)) == 5, "a wider number is masked"
+    0
+
+[[test]]
+fn test_slot_publish_then_read() -> i32
+    let base: u64 = fresh_exchange()
+    let request: ResolverSlot = ResolverSlot.request(base)
+    assert request.seq() == 0, "nothing published yet"
+    let body: [3]u8 = [1, 2, 3]
+    assert request.publish(5, @body), "a short body fits"
+    assert request.seq() == 5, "the seq is the publish's"
+    var out: [8]u8 = [0; 8]
+    match request.read(@out)
+        Copied(n) =>
+            assert n == 3, "three bytes"
+            assert out[0] == 1 and out[2] == 3, "in order"
+        TooLong(_) =>
+            assert false, "fits"
+    let reply: ResolverSlot = ResolverSlot.reply(base)
+    assert reply.seq() == 0, "the reply slot is apart from the request slot"
+    0
+
+[[test]]
+fn test_slot_refuses_what_does_not_fit() -> i32
+    let base: u64 = fresh_exchange()
+    let slot: ResolverSlot = ResolverSlot.reply(base)
+    var big: [4081]u8 = [0; 4081]
+    assert not slot.publish(1, @big), "one byte over the body"
+    assert slot.seq() == 0, "nothing published"
+    let body: [4]u8 = [9, 9, 9, 9]
+    assert slot.publish(2, @body), "fits"
+    var small: [2]u8 = [0, 0]
+    match slot.read(@small)
+        Copied(_) =>
+            assert false, "four bytes do not fit in two"
+        TooLong(n) =>
+            assert n == 4, "the claimed length"
+    # A peer can write any length into the slot header; one past the slot
+    # is refused even when the reader's buffer could take it.
+    let len_word: *u32 = (base + REPLY_SLOT_OFF + 8) as *u32
+    *len_word = 4081
+    var roomy: [8192]u8 = [0; 8192]
+    match slot.read(@roomy)
+        Copied(_) =>
+            assert false, "a length past the slot is refused"
+        TooLong(n) =>
+            assert n == 4081, "the claimed length"
+    0

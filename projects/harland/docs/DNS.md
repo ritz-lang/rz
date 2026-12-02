@@ -193,34 +193,37 @@ Everything a server sends is untrusted input:
 Read once at start and on `resolvctl reload` with the ritzlib TOML parser.
 
 ```toml
-[resolver]
-timeout_ms = 2000
-attempts = 3
-edns_udp_size = 1232
-
-# The default servers. Empty means "the servers the DHCP lease names", read
-# from netd's address snapshot (NetAddr 225).
+# The default servers and the per-attempt knobs. Without [default] the
+# servers are the ones the DHCP lease names, read from netd's address
+# snapshot (NetAddr 225), and they follow the lease when it changes.
 [default]
-servers = []
+servers = ["10.0.0.53", "10.0.0.54:5353"]
+timeout = 2000
+tries = 3
 
 # Split DNS: the longest matching suffix wins.
-[split."corp.example.com"]
+[[rule]]
+suffix = "corp.example.com"
 servers = ["10.0.0.53", "10.0.0.54"]
 
-# A client profile names the suffixes its resolver capability may ask for.
-[policy.unrestricted]
-suffixes = ["."]
-
-[policy.corp]
-suffixes = ["corp.example.com"]
+# A client profile names the suffixes its resolver capability may ask for,
+# and may route them to its own servers.
+[[profile]]
+name = "corp"
+rules = ["corp.example.com"]
 servers = ["10.0.0.53"]
+
+[hosts]
+path = "/etc/hosts"
 ```
 
 The name key selects the servers (longest suffix; default = DHCP lease
 servers). The client key restricts what the process may ask: a request
 outside the profile's suffixes is refused even if a split rule would resolve
 it. A capability carries exactly one profile, chosen at spawn; there is no
-per-request override and no way for the process to widen it.
+per-request override and no way for the process to widen it. Profile number
+0 is `default`, which may ask for any name unless the file defines its own
+`default`; number n is the file's nth `[[profile]]`.
 
 `resolvctl` uses the admin right on the resolver capability for changes:
 
@@ -233,6 +236,33 @@ resolvctl split add corp.example.com 10.0.0.53
 
 `resolvctl` writes `/etc/resolve.toml` through its filesystem capability and
 asks `resolvd` to reload; without the admin right the request is refused.
+
+## The resolver channel
+
+The kernel carries the client's profile; resolvd never takes it from the
+client.
+
+- **The capability.** `CAP_TYPE_RESOLVER` (14): its object id is the
+  profile number, READ lets the holder resolve, WRITE gives it the admin
+  right and GRANT lets it serve. init is seeded with it (profile 0, every
+  right) and every child inherits its parent's.
+- **Serving.** resolvd calls `ResolverServe` (237); it needs GRANT, and is
+  refused while another live process serves.
+- **Attaching.** A client calls `ResolverAttach` (238, `admin` 0 or 1). The
+  kernel makes a two-page shared object, gives the client a handle, and
+  posts `EVENT_ATTACH` on resolvd's inbox with resolvd's handle and, in the
+  event's `grant` word, the capability's profile and admin right. No
+  process can write that word.
+- **Exchanging.** The request slot (page 0) and the reply slot (page 1)
+  each carry a seq, a length and the body
+  (`driver_abi/src/resolver.ritz`). The body is `projects/dns`'s
+  `lib/protocol.ritz`: `Resolve(name, type)` is answered with `Answer(DNS
+  message)`, `Failed(ResolveError)`, `Denied` or `BadRequest`.
+- **Failure.** `/bin/resolvd` supervises `/bin/resolvd --serve` and starts
+  it again after a failure, up to three times with a doubling pause. When
+  the service exits, each client's handle sees `PEER_CLOSE`, so a call in
+  flight fails with `Closed` instead of hanging, and the client attaches
+  again.
 
 ## Status: `/sys/net/dns`
 

@@ -1,0 +1,121 @@
+# The resolver exchange: ResolverServe (237) and ResolverAttach (238)
+#
+# resolvd calls ResolverServe once to become the process ResolverAttach
+# hands its exchanges to. A client holding CAP_TYPE_RESOLVER calls
+# ResolverAttach: the kernel makes a RESOLVER_EXCHANGE_SIZE shared object,
+# grants the client and resolvd a read-write handle each, and posts
+# EVENT_ATTACH on resolvd's inbox with resolvd's handle and the grant word of
+# the client's capability (its profile and admin right). The layout and the
+# slot protocol are driver_abi resolver.ritz; the design is
+# projects/harland/docs/DNS.md.
+#
+# When either side exits or revokes its handle, the object retires and the
+# other side's latch gets PEER_CLOSE (cap_retire_held_shm on exit, the
+# object's close-on-drop on CapRevoke), so a lookup in flight ends in an
+# error and resolvd frees the client's slot. A restarted resolvd calls
+# ResolverServe again and clients attach again.
+
+import io { disable_interrupts, enable_interrupts }
+import syscall.errno { Errno }
+import mm.pmm { PAGE_SIZE }
+import mm.shm { shm_create, shm_destroy, shm_set_close_on_drop }
+import cap.types {
+    CapHandle, CAP_TYPE_RESOLVER, CAP_TYPE_SHM, CAP_RIGHT_GRANT, CAP_RIGHT_READ,
+    CAP_RIGHT_WRITE, cap_handle_init,
+}
+import cap.table { CapTable, cap_table_get, cap_kernel_grant, cap_revoke, cap_process_object }
+import proc.table { proc_current_pid }
+import proc.waitset { INBOX_CAP, waitset_inbox_len, waitset_inbox_post_grant }
+import driver_abi.wait { EVENT_ATTACH }
+import driver_abi.resolver { RESOLVER_EXCHANGE_SIZE, RESOLVER_PROFILE_MAX, resolver_grant }
+
+# The process ResolverAttach hands exchanges to, or 0.
+var resolver_service: u32 = 0
+
+# True when `pid` is a live process: it still has a capability table.
+fn live(pid: u32) -> bool
+    pid != 0 and cap_table_get(pid) != 0 as *CapTable
+
+fn packed(h: CapHandle) -> u64
+    let index: u32 = h.index
+    let generation: u32 = h.generation
+    (index as u64) | ((generation as u64) << 32)
+
+fn handle_ok(h: CapHandle) -> bool
+    let index: u32 = h.index
+    index != 0xFFFFFFFF
+
+fn revoke(pid: u32, h: CapHandle)
+    if handle_ok(h)
+        let index: u32 = h.index
+        let generation: u32 = h.generation
+        cap_revoke(cap_table_get(pid), cap_handle_init(index, generation))
+
+# Make `pid` the resolver service. It needs the resolver capability with
+# the GRANT right, so a client whose parent narrowed its capability cannot
+# stand in for resolvd. Exist while another live process serves.
+pub fn resolver_serve_for(pid: u32) -> i64
+    match cap_process_object(pid, CAP_TYPE_RESOLVER, CAP_RIGHT_GRANT)
+        Some(_) => pass
+        None => return Errno.Perm as i64
+    if resolver_service != pid and live(resolver_service)
+        return Errno.Exist as i64
+    resolver_service = pid
+    0
+
+# ResolverAttach for `app_pid`: the client's exchange handle, or -errno.
+# `admin` asks for the admin right, which needs WRITE on the capability.
+# Perm without a resolver capability (or the right asked for), Inval for a
+# profile over RESOLVER_PROFILE_MAX or resolvd attaching to itself, NoDev
+# with no live resolvd, Again while resolvd's inbox is full.
+pub fn resolver_attach_for(app_pid: u32, admin: bool) -> i64
+    let right: u32 = if admin then CAP_RIGHT_WRITE else CAP_RIGHT_READ
+    let profile: u64 = match cap_process_object(app_pid, CAP_TYPE_RESOLVER, right)
+        Some(id) => id
+        None => return Errno.Perm as i64
+    if profile > RESOLVER_PROFILE_MAX as u64
+        return Errno.Inval as i64
+    let service: u32 = resolver_service
+    if not live(service)
+        return Errno.NoDev as i64
+    if app_pid == service
+        return Errno.Inval as i64
+    disable_interrupts()
+    let result: i64 = attach_locked(app_pid, service, resolver_grant(profile as u32, admin))
+    enable_interrupts()
+    result
+
+fn attach_locked(app_pid: u32, service: u32, grant: u32) -> i64
+    if waitset_inbox_len(service as u64) >= INBOX_CAP
+        return Errno.Again as i64
+    let object_id: u64 = match shm_create(RESOLVER_EXCHANGE_SIZE / PAGE_SIZE)
+        Some(id) => id
+        None => return Errno.NoMem as i64
+    shm_set_close_on_drop(object_id)
+    let rights: u32 = CAP_RIGHT_READ | CAP_RIGHT_WRITE
+    let app: CapHandle = cap_kernel_grant(app_pid, CAP_TYPE_SHM, rights, object_id)
+    if not handle_ok(app)
+        shm_destroy(object_id)
+        return Errno.NoMem as i64
+    let svc: CapHandle = cap_kernel_grant(service, CAP_TYPE_SHM, rights, object_id)
+    if not handle_ok(svc)
+        revoke(app_pid, app)
+        shm_destroy(object_id)
+        return Errno.NoMem as i64
+    if not waitset_inbox_post_grant(service as u64, packed(svc), EVENT_ATTACH, grant)
+        revoke(service, svc)
+        revoke(app_pid, app)
+        shm_destroy(object_id)
+        return Errno.NoDev as i64
+    packed(app) as i64
+
+# resolver_serve() -> 0 or -errno
+pub fn sys_resolver_serve_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    resolver_serve_for(proc_current_pid() as u32)
+
+# resolver_attach(admin) -> the caller's exchange handle or -errno. `admin`
+# is 0 for a resolver channel and 1 for an admin channel.
+pub fn sys_resolver_attach_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    if rdi > 1
+        return Errno.Inval as i64
+    resolver_attach_for(proc_current_pid() as u32, rdi == 1)
