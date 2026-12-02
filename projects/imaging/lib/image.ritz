@@ -1,0 +1,131 @@
+# lib/image.ritz - the decoded picture every codec returns, and why a decode fails.
+#
+# An `Image` is 8-bit RGBA, row-major, top row first, with no padding between
+# rows: pixel (x, y) is the four bytes at `(y * width + x) * 4`. Every decoder
+# in this package converts to that one layout, so a consumer (Indium's splash,
+# Prism's compositor, Tempest's renderer) handles a single pixel format.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import squeeze.decompress { SqueezeError }
+
+# Bytes per RGBA8 pixel.
+pub const RGBA_BYTES: i64 = 4
+
+# The largest width or height any decoder accepts.
+pub const MAX_DIMENSION: i64 = 32768
+
+# The most pixels any decoder accepts: 64 Mi, a 256 MiB RGBA buffer. A header
+# is a request for memory, so it is refused past this before anything is
+# allocated.
+pub const MAX_PIXELS: i64 = 67108864
+
+
+# Why bytes did not decode to an image, or an image did not encode.
+pub enum ImageError
+    UnknownFormat               # neither a PNG nor a JPEG signature
+    Truncated                   # the data ended before the image did
+    BadChecksum                 # a PNG chunk's CRC does not match its bytes
+    BadHeader                   # a header field is out of range or inconsistent
+    BadDimensions(i64, i64)     # zero, or past MAX_DIMENSION / MAX_PIXELS
+    Unsupported(StrView)        # a valid feature this decoder does not read
+    MissingChunk(StrView)       # a chunk the image needs is absent
+    BadPalette                  # a palette is malformed or an index is past it
+    BadFilter(u8)               # a PNG row names a filter type that does not exist
+    BadImageData                # the pixel data is the wrong size or is corrupt
+    BadHuffman                  # a JPEG Huffman table or code is invalid
+    Compression(SqueezeError)   # the zlib stream did not inflate or deflate
+    OutOfMemory                 # a buffer could not be allocated
+
+
+impl ImageError
+    # A short description of the failure, for a caller that prints one.
+    pub fn describe(self: ImageError) -> StrView
+        match self
+            ImageError.UnknownFormat => "not a PNG or JPEG image"
+            ImageError.Truncated => "the image data ends early"
+            ImageError.BadChecksum => "a chunk checksum is wrong"
+            ImageError.BadHeader => "the image header is invalid"
+            ImageError.BadDimensions(_, _) => "the image size is zero or too large"
+            ImageError.Unsupported(what) => what
+            ImageError.MissingChunk(name) => name
+            ImageError.BadPalette => "the palette is invalid"
+            ImageError.BadFilter(_) => "a row names an unknown filter"
+            ImageError.BadImageData => "the pixel data is corrupt"
+            ImageError.BadHuffman => "a Huffman table or code is invalid"
+            ImageError.Compression(e) => e.describe()
+            ImageError.OutOfMemory => "not enough memory"
+
+
+# One pixel's red, green, blue and alpha, each 0..255.
+pub struct Rgba
+    r: u8
+    g: u8
+    b: u8
+    a: u8
+
+
+# A decoded picture: `width` x `height` RGBA8 pixels that it owns.
+pub struct Image
+    width: i64
+    height: i64
+    pixels: Vec<u8>             # width * height * RGBA_BYTES bytes
+
+
+impl Image
+    # A fully transparent black image of `width` x `height`. BadDimensions
+    # when either side is zero or the size passes the limits; OutOfMemory
+    # when the pixels cannot be allocated.
+    pub fn blank(width: i64, height: i64) -> Result<Image, ImageError>
+        check_dimensions(width, height)?
+        let len: i64 = width * height * RGBA_BYTES
+        let pixels: Vec<u8> = vec_zeroed<u8>(len)
+        if pixels.len() != len
+            return Err(ImageError.OutOfMemory)
+        Ok(Image { width: width, height: height, pixels: pixels })
+
+    # The RGBA8 bytes, rows top to bottom; a view that lives as long as the image.
+    pub fn bytes(self: @Image) -> [u8]
+        self.pixels[0..self.pixels.len()]
+
+    # The pixel at column `x`, row `y`, or None outside the image.
+    pub fn pixel(self: @Image, x: i64, y: i64) -> Option<Rgba>
+        if x < 0 or y < 0 or x >= self.width or y >= self.height
+            return None
+        let at: i64 = (y * self.width + x) * RGBA_BYTES
+        let p: [u8] = self.pixels[at..(at + RGBA_BYTES)]
+        Some(Rgba { r: p[0], g: p[1], b: p[2], a: p[3] })
+
+    # Stores `p` at column `x`, row `y`. False, and nothing written, outside
+    # the image.
+    pub fn set_pixel(self: @&Image, x: i64, y: i64, p: Rgba) -> bool
+        if x < 0 or y < 0 or x >= self.width or y >= self.height
+            return false
+        let at: i64 = (y * self.width + x) * RGBA_BYTES
+        self.pixels[at] = p.r
+        self.pixels[at + 1] = p.g
+        self.pixels[at + 2] = p.b
+        self.pixels[at + 3] = p.a
+        true
+
+    # True when every pixel is fully opaque.
+    pub fn is_opaque(self: @Image) -> bool
+        var at: i64 = RGBA_BYTES - 1
+        while at < self.pixels.len()
+            if self.pixels[at] != 255
+                return false
+            at += RGBA_BYTES
+        true
+
+
+# Ok when a `width` x `height` image is within the limits every decoder
+# shares; BadDimensions otherwise. Checked before any size is multiplied.
+pub fn check_dimensions(width: i64, height: i64) -> Result<(), ImageError>
+    if width < 1 or height < 1 or width > MAX_DIMENSION or height > MAX_DIMENSION
+        return Err(ImageError.BadDimensions(width, height))
+    if width * height > MAX_PIXELS
+        return Err(ImageError.BadDimensions(width, height))
+    Ok(())
