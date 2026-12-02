@@ -1,0 +1,160 @@
+# rdb_abi.packet: GDB remote-protocol framing, both directions.
+
+import ritzlib.option { Option }
+import ritzlib.span { span_from_strview }
+import ritzlib.strview { StrView }
+import rdb_abi.packet {
+    Inbound, PacketReader, PacketWriter, PACKET_MAX,
+    hex_digit_value, parse_hex_u64, packet_checksum
+}
+
+# Feed every byte of `wire`; the last event it produced, or None.
+fn feed_all(r: @&PacketReader, wire: StrView) -> Option<Inbound>
+    var last: Option<Inbound> = None
+    for b in span_from_strview(wire)
+        match r.feed(b)
+            Some(ev) => last = Some(ev)
+            None => pass
+    last
+
+fn same(bytes: [u8], text: StrView) -> bool
+    if bytes.len != text.len
+        return false
+    for i in 0..bytes.len
+        if bytes[i] != text.get(i)
+            return false
+    true
+
+[[test_helper]]
+fn expect(ev: Option<Inbound>, want: Inbound)
+    match ev
+        Some(got) =>
+            assert got == want, "the event the bytes make"
+        None =>
+            assert false, "an event"
+
+[[test]]
+fn test_packet_checksum_is_the_byte_sum_mod_256() -> i32
+    # `$g#67` is the canonical example in the GDB manual.
+    assert packet_checksum(span_from_strview("g")) == 0x67
+    assert packet_checksum(span_from_strview("OK")) == 0x9a
+    assert packet_checksum(span_from_strview("")) == 0
+    0
+
+[[test]]
+fn test_reader_takes_a_packet_with_a_good_checksum() -> i32
+    var r = PacketReader.new()
+    expect(feed_all(@&r, "$m1000,4#8e"), Inbound.Packet)
+    assert same(r.payload(), "m1000,4"), "the payload between $ and #"
+    0
+
+[[test]]
+fn test_reader_reports_a_bad_checksum() -> i32
+    var r = PacketReader.new()
+    expect(feed_all(@&r, "$g#00"), Inbound.BadChecksum)
+    0
+
+[[test]]
+fn test_reader_reports_ack_nack_and_interrupt_between_packets() -> i32
+    var r = PacketReader.new()
+    expect(feed_all(@&r, "+"), Inbound.Ack)
+    expect(feed_all(@&r, "-"), Inbound.Nack)
+    expect(feed_all(@&r, "\x03"), Inbound.Interrupt)
+    0
+
+[[test]]
+fn test_reader_skips_noise_before_a_packet_and_restarts_on_dollar() -> i32
+    var r = PacketReader.new()
+    expect(feed_all(@&r, "junk$gar$g#67"), Inbound.Packet)
+    assert same(r.payload(), "g"), "a second $ starts over"
+    0
+
+[[test]]
+fn test_reader_refuses_a_payload_longer_than_packet_max() -> i32
+    var r = PacketReader.new()
+    assert r.feed('$').is_none(), "a start"
+    var overflowed = false
+    for i in 0..PACKET_MAX + 1
+        match r.feed('a')
+            Some(ev) => overflowed = ev == Inbound.Overflow
+            None => pass
+    assert overflowed, "one byte past PACKET_MAX"
+    # The reader is idle again: the next packet still parses.
+    expect(feed_all(@&r, "#00$g#67"), Inbound.Packet)
+    0
+
+[[test]]
+fn test_reader_unescapes_binary_data() -> i32
+    # `}` escapes the next byte XOR 0x20: `}]` is `}` itself. The checksum
+    # covers the bytes as sent.
+    var r = PacketReader.new()
+    expect(feed_all(@&r, "$a}]b#9d"), Inbound.Packet)
+    assert same(r.payload(), "a}b"), "the escape removed"
+    0
+
+[[test]]
+fn test_writer_frames_and_checksums_a_payload() -> i32
+    var w = PacketWriter.new()
+    w.push_text("OK")
+    match w.finish()
+        Some(wire) =>
+            assert same(wire, "$OK#9a"), "framed"
+        None =>
+            assert false, "fits"
+    0
+
+[[test]]
+fn test_writer_writes_hex_numbers_and_target_order_words() -> i32
+    var w = PacketWriter.new()
+    w.push_hex_u64(0x1000)
+    w.push_text(",")
+    w.push_hex_u64(0)
+    w.push_text(";")
+    w.push_hex_le(0x0102_0304, 4)
+    w.push_hex_byte(0xab)
+    match w.finish()
+        Some(wire) =>
+            assert same(wire.slice(0, wire.len - 3), "$1000,0;04030201ab"), "the payload"
+        None =>
+            assert false, "fits"
+    0
+
+[[test]]
+fn test_writer_refuses_a_payload_past_packet_max() -> i32
+    var w = PacketWriter.new()
+    for i in 0..PACKET_MAX
+        w.push_text("a")
+    w.push_text("b")
+    assert w.finish().is_none(), "one byte too many"
+    # It starts fresh after.
+    w.push_text("OK")
+    assert w.finish().is_some(), "a fresh packet"
+    0
+
+[[test]]
+fn test_writer_escapes_framing_bytes() -> i32
+    var w = PacketWriter.new()
+    w.push_text("a#b")
+    match w.finish()
+        Some(wire) =>
+            assert same(wire.slice(0, wire.len - 3), "$a}\x03b"), "# sent as }0x03"
+        None =>
+            assert false, "fits"
+    0
+
+[[test]]
+fn test_hex_digit_value_takes_both_cases_and_nothing_else() -> i32
+    assert hex_digit_value('0').unwrap_or(99) == 0
+    assert hex_digit_value('a').unwrap_or(99) == 10
+    assert hex_digit_value('F').unwrap_or(99) == 15
+    assert hex_digit_value('g').is_none(), "not a digit"
+    0
+
+[[test]]
+fn test_parse_hex_u64_reads_up_to_sixteen_digits() -> i32
+    assert parse_hex_u64("ffffffffffffffff").unwrap_or(0) == 0xffff_ffff_ffff_ffff
+    assert parse_hex_u64("7f00").unwrap_or(0) == 0x7f00
+    assert parse_hex_u64("").is_none(), "empty"
+    assert parse_hex_u64("1ffffffffffffffff").is_none(), "seventeen digits"
+    assert parse_hex_u64("12x").is_none(), "a non-digit"
+    0

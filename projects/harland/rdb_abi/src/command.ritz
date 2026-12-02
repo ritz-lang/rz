@@ -1,0 +1,137 @@
+# rdb_abi.command: the packets the stub serves, parsed.
+#
+# The subset of the GDB remote protocol a stopped Harland program needs:
+# stop reason, registers, memory, software breakpoints, step, continue,
+# detach and kill, and the queries GDB and rdb make on connect. Anything
+# else is Unsupported, which the stub answers with an empty packet, the
+# protocol's "not supported here".
+
+import ritzlib.option { Option }
+import ritzlib.span { Bytes }
+import ritzlib.strview { StrView }
+import rdb_abi.packet { parse_hex_u64 }
+import rdb_abi.regs { Reg, hex_le_value }
+
+const LENGTH_MAX: u64 = 0x7fff_ffff_ffff_ffff
+
+# One request from the debugger. Views point into the payload it came in.
+pub enum Command
+    WhyStopped                      # `?`
+    ReadRegisters                   # `g`
+    ReadRegister(Reg)               # `p n`
+    WriteRegister(Reg, u64)         # `P n=value`
+    ReadMemory(u64, i64)            # `m addr,len`
+    WriteMemory(u64, StrView)       # `M addr,len:hex`: the hex digits
+    InsertBreakpoint(u64)           # `Z0,addr,kind`
+    RemoveBreakpoint(u64)           # `z0,addr,kind`
+    Step                            # `s`
+    Continue                        # `c`
+    Detach                          # `D`
+    Kill                            # `k`
+    Supported                       # `qSupported...`
+    Offsets                         # `qOffsets`
+    Attached                        # `qAttached`
+    Malformed                       # a request we know, badly formed
+    Unsupported                     # a request we don't serve
+
+# An address and a length, as `m`, `M`, `Z` and `z` carry them.
+struct Range
+    addr: u64
+    len: i64
+
+# The command in `payload`.
+pub fn parse_command(payload: [u8]) -> Command
+    let text: StrView = payload.as_strview()
+    if text.is_empty()
+        return Command.Unsupported
+    let args: StrView = text.skip(1)
+    let letter: u8 = text.get(0)
+    match letter
+        '?' => bare(args, Command.WhyStopped)
+        'g' => bare(args, Command.ReadRegisters)
+        'p' => read_register(args)
+        'P' => write_register(args)
+        'm' => read_memory(args)
+        'M' => write_memory(args)
+        'Z' => breakpoint(args, true)
+        'z' => breakpoint(args, false)
+        's' => bare(args, Command.Step)
+        'c' => bare(args, Command.Continue)
+        'D' => bare(args, Command.Detach)
+        'k' => Command.Kill
+        'q' => query(text)
+        _ => Command.Unsupported
+
+# `cmd` when nothing follows the letter. A resume address (`s addr`,
+# `c addr`) is not served.
+fn bare(args: StrView, cmd: Command) -> Command
+    if args.is_empty() then cmd else Command.Unsupported
+
+fn query(text: StrView) -> Command
+    if text.starts_with("qSupported")
+        return Command.Supported
+    if text.eq("qOffsets")
+        return Command.Offsets
+    if text.eq("qAttached")
+        return Command.Attached
+    Command.Unsupported
+
+fn register_of(text: StrView) -> Option<Reg>
+    let n: u64 = parse_hex_u64(text)?
+    if n > 0xff
+        return None
+    Reg.from(n as u8)
+
+fn read_register(args: StrView) -> Command
+    match register_of(args)
+        Some(r) => Command.ReadRegister(r)
+        None => Command.Malformed
+
+fn write_register(args: StrView) -> Command
+    let pair = match args.split_once('=')
+        Some(p) => p
+        None => return Command.Malformed
+    let r: Reg = match register_of(pair.before)
+        Some(reg) => reg
+        None => return Command.Malformed
+    if pair.after.len != r.width() * 2
+        return Command.Malformed
+    match hex_le_value(pair.after, r.width())
+        Some(v) => Command.WriteRegister(r, v)
+        None => Command.Malformed
+
+# `addr,len`; None when either is missing, not hex, or the length does not
+# fit an i64.
+fn range_of(text: StrView) -> Option<Range>
+    let pair = text.split_once(',')?
+    let addr: u64 = parse_hex_u64(pair.before)?
+    let len: u64 = parse_hex_u64(pair.after)?
+    if len > LENGTH_MAX
+        return None
+    Some(Range { addr: addr, len: len as i64 })
+
+fn read_memory(args: StrView) -> Command
+    match range_of(args)
+        Some(r) => Command.ReadMemory(r.addr, r.len)
+        None => Command.Malformed
+
+fn write_memory(args: StrView) -> Command
+    let pair = match args.split_once(':')
+        Some(p) => p
+        None => return Command.Malformed
+    let r: Range = match range_of(pair.before)
+        Some(found) => found
+        None => return Command.Malformed
+    if pair.after.len % 2 != 0 or pair.after.len / 2 != r.len
+        return Command.Malformed
+    Command.WriteMemory(r.addr, pair.after)
+
+# `0,addr,kind`: a software breakpoint. Other types (hardware breakpoints,
+# watchpoints) are not served.
+fn breakpoint(args: StrView, insert: bool) -> Command
+    if not args.starts_with("0,")
+        return Command.Unsupported
+    let r: Range = match range_of(args.skip(2))
+        Some(found) => found
+        None => return Command.Malformed
+    if insert then Command.InsertBreakpoint(r.addr) else Command.RemoveBreakpoint(r.addr)
