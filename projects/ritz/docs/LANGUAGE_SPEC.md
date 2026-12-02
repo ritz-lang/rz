@@ -1910,8 +1910,7 @@ pub fn ident<T>(x: T) -> T = extern
 becomes its declaration by replacing the body and nothing else, and both
 parsers see it as one extra alternative after the return type: `=` can't
 start a type or a block. Two alternatives were rejected. A `[[decl]]`
-attribute on a header with no INDENT needs attributes on impl methods,
-which ritz1 does not parse, and it makes a forgotten body look like a
+attribute on a header with no INDENT makes a forgotten body look like a
 declaration. Widening `extern fn` to methods, `pub` and attributes would
 blur the C-style symbol it declares today. The keyword `extern` keeps one
 meaning: "defined in another object".
@@ -7786,8 +7785,8 @@ The attributes are a closed set:
 | `[[test_helper]]` | `fn` | may `assert`; a failure reports the calling test's line ([§17.1](#171-test-attribute)) |
 | `[[fuzz]]` | `fn` | a fuzz target: one `[u8]` input, an integer or nothing ([§17.1](#171-test-attribute)) |
 | `[[bench]]` | `fn` | a benchmark: one `b: @&Bencher`, an integer or nothing ([§17.1](#171-test-attribute)) |
-| `[[target_os = "<os>"]]` | `fn`, `struct`, `const` | the item exists only when compiling for `<os>` ([§17.2](#172-target-attribute)) |
-| `[[target_arch = "<arch>"]]` | `fn`, `struct`, `const` | the item exists only when compiling for `<arch>` ([§17.2](#172-target-attribute)) |
+| `[[target_os = "<os>"]]` | `fn`, `struct`, `const`, `impl` | the item exists only when compiling for `<os>` ([§17.2](#172-target-attribute)) |
+| `[[target_arch = "<arch>"]]` | `fn`, `struct`, `const`, `impl` | the item exists only when compiling for `<arch>` ([§17.2](#172-target-attribute)) |
 | `[[packed]]` | `struct` | no padding; alignment 1 ([§17.4](#174-packed-structs)) |
 | `[[naked]]` | `fn` | no prologue or epilogue; the body is `asm` only ([§17.5](#175-naked-functions)) |
 | `[[inline]]` | `fn` | inlining hint ([§17.6](#176-inlining-attributes)) |
@@ -7811,6 +7810,31 @@ struct Header
 [[packed]]
 fn checksum() -> u8
     0
+```
+
+A method in an `impl` block takes the attributes a `fn` takes, except those
+that only a free fn can have: `test`, `fuzz`, `bench`, `naked`, `callconv`
+and `must_use` (a discarded method call is not checked yet, AGAST #5504).
+Each is refused on a method with "applies to free fns only, not methods":
+
+```ritz
+struct Probe
+    n: i32
+
+impl Probe
+    [[inline]]
+    fn doubled(self: @Probe) -> i32
+        self.n * 2
+```
+
+```ritz expect-error="applies to free fns only, not methods"
+struct Probe
+    n: i32
+
+impl Probe
+    [[test]]
+    fn check(self: @Probe) -> i32
+        0
 ```
 
 `[[a, b]]` means `[[a]]` and `[[b]]`, and a trailing comma is allowed. Each
@@ -7983,7 +8007,7 @@ fn platform_id() -> i32
     1
 ```
 
-A `fn`, `struct` or `const` may be gated to a target OS with
+A `fn`, `struct`, `const` or `impl` may be gated to a target OS with
 `[[target_os = "<os>"]]`, to a target architecture with
 `[[target_arch = "<arch>"]]`, or to both:
 
@@ -8013,6 +8037,30 @@ an ungated definition of the same name is set out in
 beside an ungated struct only if the two are identical, and this is checked
 only on the variant's own target. A variant gated by OS alone and one gated
 by arch alone are different variants.
+
+On an `impl` block, a gate applies to the whole block: on another target
+none of its methods exists, and their bodies are not checked, so they may
+use what is defined only on the block's own target. A method may also be
+gated on its own, inside an ungated block:
+
+```ritz
+struct Session
+    handle: u64
+
+[[target_os = "harland"]]
+impl Session
+    fn wake(self: @Session)
+        pass
+
+impl Session
+    [[target_os = "linux"]]
+    fn kind(self: @Session) -> i32
+        1
+
+    [[target_os = "harland"]]
+    fn kind(self: @Session) -> i32
+        2
+```
 
 ```ritz expect-error="Conflicting function definition for 'get_platform_id'"
 [[target_os = "linux"]]

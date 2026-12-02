@@ -399,6 +399,47 @@ def test_method_inline_family_reaches_the_ir(request, tmp_path, compiler):
     assert _run(compiler, tmp_path, METHOD_INLINE) == 42
 
 
+# A gated-out impl is not compiled, so its methods may call what exists
+# only on its own target; a gated method likewise.
+GATED_IMPL = """\
+[[target_os = "harland"]]
+fn harland_only() -> i32
+    2
+
+struct P
+    a: i32
+
+[[target_os = "harland"]]
+impl P
+    fn which(self: P) -> i32
+        harland_only()
+
+[[target_os = "linux"]]
+impl P
+    fn which(self: P) -> i32
+        self.a + 1
+
+impl P
+    [[target_os = "harland"]]
+    fn more(self: P) -> i32
+        harland_only()
+
+    [[target_os = "linux"]]
+    fn more(self: P) -> i32
+        40
+
+fn main() -> i32
+    let p = P { a: 1 }
+    p.which() + p.more()
+"""
+
+
+@pytest.mark.parametrize("compiler", ["ritz0", "ritz1_bootstrap", "ritz1"])
+def test_gated_impl_and_method_run(request, tmp_path, compiler):
+    _need(compiler, request)
+    assert _run(compiler, tmp_path, GATED_IMPL) == 42
+
+
 # AGAST #1961: a generic fn's inline-family attribute reaches each of its
 # monomorph instances (`hint$i32` ...), not only non-generic fns.  ritz1 once
 # copied [[callconv]] / [[test_helper]] / [[must_use]] to an instance but not
