@@ -1,0 +1,614 @@
+# Harland fat_abi locator tests
+#
+# Each test builds a small disk image in memory (a sparse map of 512-byte
+# sectors; every sector not written reads as zeros), drives a FatLocate
+# against it until it finds the file or fails, and checks the extents
+# against the clusters the image put the file in. The broken images (a
+# loop, a free entry, a short read, a FAT16 BPB) must end in the named
+# error, never a crash or a read that never ends.
+
+import ritzlib.strview { StrView }
+import fat_abi.locate { FatLocate, FatStep, FatFile, Extent, FatError, FAT_SECTOR_BYTES, FAT_EXTENTS_MAX }
+
+# ---------------------------------------------------------------------------
+# The fake disk
+# ---------------------------------------------------------------------------
+
+const DISK_SLOTS: i64 = 64
+const DISK_BYTES: i64 = 32768           # DISK_SLOTS * FAT_SECTOR_BYTES
+const READS_MAX: i64 = 2000             # a locate that reads more than this is hung
+
+var g_lbas: [DISK_SLOTS]u64
+var g_used: i64 = 0
+var g_bytes: [DISK_BYTES]u8
+var g_zero: [512]u8
+var g_reads: i64 = 0
+var g_short_lba: u64 = 0                # with g_short_on: this LBA is fed short
+var g_short_on: bool = false
+
+fn disk_reset()
+    for i in 0..DISK_BYTES
+        g_bytes[i] = 0
+    g_used = 0
+    g_reads = 0
+    g_short_on = false
+
+# The slot holding `lba`, made (zeroed) on first use.
+fn slot(lba: u64) -> i64
+    for i in 0..g_used
+        if g_lbas[i] == lba
+            return i
+    let s: i64 = g_used
+    g_lbas[s] = lba
+    g_used += 1
+    s
+
+fn put8(lba: u64, off: i64, v: u8)
+    let s: i64 = slot(lba)
+    g_bytes[s * FAT_SECTOR_BYTES + off] = v
+
+fn put16(lba: u64, off: i64, v: u32)
+    put8(lba, off, (v & 0xFF) as u8)
+    put8(lba, off + 1, ((v >> 8) & 0xFF) as u8)
+
+fn put32(lba: u64, off: i64, v: u32)
+    put16(lba, off, v & 0xFFFF)
+    put16(lba, off + 2, v >> 16)
+
+fn put64(lba: u64, off: i64, v: u64)
+    put32(lba, off, (v & 0xFFFF_FFFF) as u32)
+    put32(lba, off + 4, (v >> 32) as u32)
+
+fn put_text(lba: u64, off: i64, text: StrView)
+    for i in 0..text.len
+        put8(lba, off + i, text.get(i))
+
+fn put_bytes(lba: u64, off: i64, bytes: [u8])
+    for i in 0..bytes.len
+        put8(lba, off + i, bytes[i])
+
+fn sector_at(lba: u64) -> [u8]
+    let all: [u8] = @g_bytes
+    for i in 0..g_used
+        if g_lbas[i] == lba
+            return all[(i * FAT_SECTOR_BYTES)..((i + 1) * FAT_SECTOR_BYTES)]
+    @g_zero
+
+# How a drive ended.
+enum Outcome
+    Got(FatFile)
+    Gave(FatError)
+    Hung
+
+fn run(path: StrView) -> Outcome
+    var loc = FatLocate.new(path)
+    for _ in 0..READS_MAX
+        match loc.step()
+            Read(lba) =>
+                g_reads += 1
+                let sector: [u8] = sector_at(lba)
+                if g_short_on and lba == g_short_lba
+                    loc.feed(sector[0..100])
+                else
+                    loc.feed(sector)
+            Found =>
+                return match loc.file()
+                    Some(f) => Outcome.Got(f)
+                    None => Outcome.Hung
+            Failed(e) => return Outcome.Gave(e)
+    Outcome.Hung
+
+[[test_helper]]
+fn found(path: StrView) -> FatFile
+    match run(path)
+        Got(f) => f
+        Gave(_) =>
+            assert false, "expected the file, got an error"
+            FatFile { count: 0, size: 0 }
+        Hung =>
+            assert false, "expected the file, the locate never ended"
+            FatFile { count: 0, size: 0 }
+
+[[test_helper]]
+fn failed(path: StrView) -> FatError
+    match run(path)
+        Got(_) =>
+            assert false, "expected an error, found a file"
+            FatError.Empty
+        Gave(e) => e
+        Hung =>
+            assert false, "expected an error, the locate never ended"
+            FatError.Empty
+
+# ---------------------------------------------------------------------------
+# Image builders
+# ---------------------------------------------------------------------------
+
+const RESERVED: u32 = 2
+const FAT_SECTORS: u32 = 1                  # 128 entries: clusters 0..127
+const CLUSTERS: u32 = 100
+const ROOT_CLUSTER: u32 = 2
+const EOC: u32 = 0x0FFF_FFFF
+const ATTR_DIR: u8 = 0x10
+const ATTR_ARCHIVE: u8 = 0x20
+const ATTR_LFN: u8 = 0x0F
+const ATTR_LABEL: u8 = 0x08
+const DELETED: u8 = 0xE5
+
+var g_base: u64 = 0
+var g_spc: u32 = 1
+
+fn fat_lba() -> u64
+    g_base + RESERVED as u64
+
+fn cluster_lba(c: u32) -> u64
+    g_base + (RESERVED + FAT_SECTORS) as u64 + ((c - 2) * g_spc) as u64
+
+fn set_fat(c: u32, v: u32)
+    put32(fat_lba(), (c as i64) * 4, v)
+
+# A FAT32 volume at `base` with `spc` sectors per cluster, an empty root
+# directory at cluster 2.
+fn make_volume(base: u64, spc: u32)
+    g_base = base
+    g_spc = spc
+    put8(base, 0, 0xEB)
+    put8(base, 1, 0x58)
+    put8(base, 2, 0x90)
+    put_text(base, 3, "MSWIN4.1")
+    put16(base, 11, 512)
+    put8(base, 13, spc as u8)
+    put16(base, 14, RESERVED)
+    put8(base, 16, 1)
+    put8(base, 21, 0xF8)
+    put32(base, 32, RESERVED + FAT_SECTORS + CLUSTERS * spc)
+    put32(base, 36, FAT_SECTORS)
+    put32(base, 44, ROOT_CLUSTER)
+    put_text(base, 82, "FAT32   ")
+    put8(base, 510, 0x55)
+    put8(base, 511, 0xAA)
+    set_fat(0, 0x0FFF_FFF8)
+    set_fat(1, EOC)
+    set_fat(ROOT_CLUSTER, EOC)
+
+# Turn the volume's BPB into a FAT16 one.
+fn make_fat16()
+    put16(g_base, 22, 1)
+    put32(g_base, 36, 0)
+
+# Directory entry `index` of the directory whose cluster is `dir`.
+fn dir_entry(dir: u32, index: i64, name: StrView, attr: u8, first: u32, size: u32)
+    let per_sector: i64 = FAT_SECTOR_BYTES / 32
+    let lba: u64 = cluster_lba(dir) + (index / per_sector) as u64
+    let off: i64 = (index % per_sector) * 32
+    put_text(lba, off, name)
+    put8(lba, off + 11, attr)
+    put16(lba, off + 20, first >> 16)
+    put16(lba, off + 26, first & 0xFFFF)
+    put32(lba, off + 28, size)
+
+# A chain over `clusters`, ended.
+fn chain(clusters: [u32])
+    for i in 0..clusters.len
+        if i + 1 < clusters.len
+            set_fat(clusters[i], clusters[i + 1])
+        else
+            set_fat(clusters[i], EOC)
+
+fn mbr_entry(index: i64, ptype: u8, start: u32, count: u32)
+    let off: i64 = 446 + index * 16
+    put8(0, off + 4, ptype)
+    put32(0, off + 8, start)
+    put32(0, off + 12, count)
+    put8(0, 510, 0x55)
+    put8(0, 511, 0xAA)
+
+const ESP_GUID: [16]u8 = [0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B]
+const BASIC_GUID: [16]u8 = [0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7]
+
+# A protective MBR and a GPT header whose entries (`size` bytes each) start
+# at LBA 2.
+fn make_gpt(size: u32)
+    mbr_entry(0, 0xEE, 1, 0xFFFF_FFFF)
+    put_text(1, 0, "EFI PART")
+    put64(1, 72, 2)
+    put32(1, 80, 128)
+    put32(1, 84, size)
+
+fn gpt_entry(index: i64, size: i64, guid: [u8], first: u64)
+    let at: i64 = index * size
+    let lba: u64 = 2 + (at / FAT_SECTOR_BYTES) as u64
+    let off: i64 = at % FAT_SECTOR_BYTES
+    put_bytes(lba, off, guid)
+    put64(lba, off + 32, first)
+    put64(lba, off + 40, first + 1000)
+
+fn extent_is(e: Extent, lba: u64, sectors: u32) -> bool
+    e.lba == lba and e.sectors == sectors
+
+# ---------------------------------------------------------------------------
+# Finding the volume
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_locate_superfloppy_finds_a_root_file() -> i32
+    disk_reset()
+    make_volume(0, 1)
+    dir_entry(ROOT_CLUSTER, 0, "CRASH   LOG", ATTR_ARCHIVE, 10, 1000)
+    let clusters2: [2]u32 = [10, 11]
+    chain(@clusters2)
+    let f: FatFile = found("crash.log")
+    assert f.size == 1000
+    assert f.count == 1
+    assert extent_is(f.extents[0], cluster_lba(10), 2), "clusters 10 and 11, one run"
+    0
+
+[[test]]
+fn test_locate_mbr_partition_gives_absolute_lbas() -> i32
+    disk_reset()
+    mbr_entry(0, 0x83, 64, 1000)            # a Linux partition first: skipped
+    mbr_entry(1, 0x0C, 2048, 4096)
+    make_volume(2048, 2)
+    dir_entry(ROOT_CLUSTER, 0, "CRASH   LOG", ATTR_ARCHIVE, 10, 1500)
+    let clusters2: [2]u32 = [10, 11]
+    chain(@clusters2)
+    let f: FatFile = found("crash.log")
+    assert f.count == 1
+    assert f.extents[0].lba == 2048 + 3 + 16, "cluster 10 of the partition"
+    assert f.extents[0].sectors == 4, "two 2-sector clusters"
+    0
+
+[[test]]
+fn test_locate_mbr_accepts_types_0b_and_ef() -> i32
+    disk_reset()
+    mbr_entry(0, 0x0B, 2048, 4096)
+    make_volume(2048, 1)
+    dir_entry(ROOT_CLUSTER, 0, "CRASH   LOG", ATTR_ARCHIVE, 10, 10)
+    set_fat(10, EOC)
+    assert found("crash.log").extents[0].lba == cluster_lba(10)
+    put8(0, 446 + 4, 0xEF)
+    assert found("crash.log").extents[0].lba == cluster_lba(10)
+    0
+
+[[test]]
+fn test_locate_gpt_prefers_the_esp() -> i32
+    disk_reset()
+    make_gpt(128)
+    gpt_entry(0, 128, @BASIC_GUID, 4096)    # nothing there: choosing it fails
+    gpt_entry(5, 128, @ESP_GUID, 2048)      # in the second entry sector
+    make_volume(2048, 1)
+    dir_entry(ROOT_CLUSTER, 0, "CRASH   LOG", ATTR_ARCHIVE, 10, 10)
+    set_fat(10, EOC)
+    let f: FatFile = found("crash.log")
+    assert f.extents[0].lba == cluster_lba(10)
+    assert f.extents[0].lba == 2048 + 3 + 8
+    0
+
+[[test]]
+fn test_locate_gpt_falls_back_to_basic_data() -> i32
+    disk_reset()
+    make_gpt(256)
+    gpt_entry(1, 256, @BASIC_GUID, 4096)
+    make_volume(4096, 1)
+    dir_entry(ROOT_CLUSTER, 0, "CRASH   LOG", ATTR_ARCHIVE, 10, 10)
+    set_fat(10, EOC)
+    assert found("crash.log").extents[0].lba == 4096 + 3 + 8
+    0
+
+[[test]]
+fn test_locate_gpt_refuses_a_bad_entry_size() -> i32
+    disk_reset()
+    make_gpt(96)
+    gpt_entry(0, 96, @ESP_GUID, 2048)
+    make_volume(2048, 1)
+    assert failed("crash.log") == FatError.NoVolume
+    put32(1, 84, 1024)
+    assert failed("crash.log") == FatError.NoVolume
+    put32(1, 84, 136)
+    assert failed("crash.log") == FatError.NoVolume
+    0
+
+[[test]]
+fn test_locate_blank_disk_has_no_volume() -> i32
+    disk_reset()
+    assert failed("crash.log") == FatError.NoVolume
+    mbr_entry(0, 0x83, 2048, 4096)
+    assert failed("crash.log") == FatError.NoVolume
+    0
+
+[[test]]
+fn test_locate_fat16_is_not_fat32() -> i32
+    disk_reset()
+    make_volume(0, 1)
+    make_fat16()
+    assert failed("crash.log") == FatError.NotFat32
+    disk_reset()
+    mbr_entry(0, 0x0C, 2048, 4096)
+    make_volume(2048, 1)
+    make_fat16()
+    assert failed("crash.log") == FatError.NotFat32
+    0
+
+[[test]]
+fn test_locate_refuses_other_sector_sizes() -> i32
+    disk_reset()
+    mbr_entry(0, 0x0C, 2048, 4096)
+    make_volume(2048, 1)
+    put16(2048, 11, 4096)
+    assert failed("crash.log") == FatError.NotFat32
+    0
+
+[[test]]
+fn test_locate_refuses_a_bad_bpb() -> i32
+    disk_reset()
+    mbr_entry(0, 0x0C, 2048, 4096)
+    make_volume(2048, 1)
+    put8(2048, 13, 0)                       # no sectors per cluster
+    assert failed("crash.log") == FatError.BadBpb
+    put8(2048, 13, 3)                       # not a power of two
+    assert failed("crash.log") == FatError.BadBpb
+    put8(2048, 13, 1)
+    put32(2048, 44, 1000)                   # root cluster past the volume
+    assert failed("crash.log") == FatError.BadBpb
+    put32(2048, 44, ROOT_CLUSTER)
+    put32(2048, 32, 3)                      # no data region
+    assert failed("crash.log") == FatError.BadBpb
+    put32(2048, 32, 1_000_000)              # more clusters than one FAT sector maps
+    assert failed("crash.log") == FatError.BadBpb
+    0
+
+# ---------------------------------------------------------------------------
+# Walking directories
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_locate_nested_dir_skips_lfn_deleted_and_label() -> i32
+    disk_reset()
+    make_volume(0, 1)
+    dir_entry(ROOT_CLUSTER, 0, "VOLUME     ", ATTR_LABEL, 0, 0)
+    dir_entry(ROOT_CLUSTER, 1, "HARLAND    ", ATTR_DIR, 5, 0)
+    set_fat(5, EOC)
+    # An LFN entry that spells the short name in its first bytes, and a
+    # deleted copy: matching either gives the wrong cluster.
+    dir_entry(5, 0, "CRASH   LOG", ATTR_LFN, 0, 0)
+    dir_entry(5, 1, "CRASH   LOG", ATTR_ARCHIVE, 40, 512)
+    put8(cluster_lba(5), 32, DELETED)
+    dir_entry(5, 2, "CRASH   LOG", ATTR_ARCHIVE, 30, 512)
+    set_fat(30, EOC)
+    let f: FatFile = found("harland/crash.log")
+    assert f.count == 1
+    assert extent_is(f.extents[0], cluster_lba(30), 1)
+    assert found("/harland//crash.log").extents[0].lba == cluster_lba(30), "empty components are skipped"
+    0
+
+[[test]]
+fn test_locate_matches_names_case_insensitively() -> i32
+    disk_reset()
+    make_volume(0, 1)
+    dir_entry(ROOT_CLUSTER, 0, "Harland    ", ATTR_DIR, 5, 0)
+    set_fat(5, EOC)
+    dir_entry(5, 0, "CRASH   LOG", ATTR_ARCHIVE, 30, 512)
+    set_fat(30, EOC)
+    assert found("HARLAND/Crash.Log").extents[0].lba == cluster_lba(30)
+    assert found("harland/CRASH.LOG").extents[0].lba == cluster_lba(30)
+    0
+
+[[test]]
+fn test_locate_follows_a_two_cluster_directory() -> i32
+    disk_reset()
+    make_volume(0, 1)
+    for i in 0..16
+        dir_entry(ROOT_CLUSTER, i, "JUNK    TXT", ATTR_ARCHIVE, 50, 1)
+    set_fat(ROOT_CLUSTER, 7)
+    set_fat(7, EOC)
+    dir_entry(7, 0, "CRASH   LOG", ATTR_ARCHIVE, 30, 512)
+    set_fat(30, EOC)
+    assert found("crash.log").extents[0].lba == cluster_lba(30)
+    0
+
+[[test]]
+fn test_locate_reads_every_sector_of_a_cluster() -> i32
+    disk_reset()
+    make_volume(0, 4)
+    for i in 0..50
+        dir_entry(ROOT_CLUSTER, i, "JUNK    TXT", ATTR_ARCHIVE, 50, 1)
+    dir_entry(ROOT_CLUSTER, 50, "CRASH   LOG", ATTR_ARCHIVE, 30, 512)   # in the cluster's 4th sector
+    set_fat(30, EOC)
+    assert found("crash.log").extents[0].lba == cluster_lba(30)
+    0
+
+[[test]]
+fn test_locate_missing_component_is_not_found() -> i32
+    disk_reset()
+    make_volume(0, 1)
+    dir_entry(ROOT_CLUSTER, 0, "HARLAND    ", ATTR_DIR, 5, 0)
+    set_fat(5, EOC)
+    dir_entry(5, 0, "CRASH   LOG", ATTR_ARCHIVE, 30, 512)
+    set_fat(30, EOC)
+    assert failed("missing.log") == FatError.NotFound
+    assert failed("nodir/crash.log") == FatError.NotFound
+    assert failed("harland/other.log") == FatError.NotFound
+    assert failed("toolongname.log") == FatError.NotFound, "no 8.3 name can match"
+    assert failed("crash.logs") == FatError.NotFound, "no 8.3 name can match"
+    0
+
+[[test]]
+fn test_locate_directory_is_not_a_file() -> i32
+    disk_reset()
+    make_volume(0, 1)
+    dir_entry(ROOT_CLUSTER, 0, "HARLAND    ", ATTR_DIR, 5, 0)
+    set_fat(5, EOC)
+    dir_entry(5, 0, "CRASH   LOG", ATTR_ARCHIVE, 30, 512)
+    set_fat(30, EOC)
+    assert failed("harland") == FatError.NotAFile
+    assert failed("harland/crash.log/more") == FatError.NotAFile
+    assert failed("") == FatError.NotAFile, "the root is a directory"
+    0
+
+[[test]]
+fn test_locate_empty_file_is_empty() -> i32
+    disk_reset()
+    make_volume(0, 1)
+    dir_entry(ROOT_CLUSTER, 0, "CRASH   LOG", ATTR_ARCHIVE, 0, 0)
+    assert failed("crash.log") == FatError.Empty
+    0
+
+# ---------------------------------------------------------------------------
+# Walking the file's chain
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_locate_two_runs_give_two_extents() -> i32
+    disk_reset()
+    make_volume(0, 1)
+    dir_entry(ROOT_CLUSTER, 0, "CRASH   LOG", ATTR_ARCHIVE, 10, 1025)
+    let clusters3: [3]u32 = [10, 11, 20]
+    chain(@clusters3)
+    let f: FatFile = found("crash.log")
+    assert f.count == 2
+    assert extent_is(f.extents[0], cluster_lba(10), 2)
+    assert extent_is(f.extents[1], cluster_lba(20), 1)
+    0
+
+[[test]]
+fn test_locate_reads_only_the_clusters_the_size_needs() -> i32
+    disk_reset()
+    make_volume(0, 1)
+    dir_entry(ROOT_CLUSTER, 0, "CRASH   LOG", ATTR_ARCHIVE, 10, 512)
+    let clusters3: [3]u32 = [10, 20, 30]
+    chain(@clusters3)
+    let f: FatFile = found("crash.log")
+    assert f.count == 1
+    assert extent_is(f.extents[0], cluster_lba(10), 1)
+    0
+
+[[test]]
+fn test_locate_reads_a_fat_sector_once() -> i32
+    disk_reset()
+    make_volume(0, 1)
+    dir_entry(ROOT_CLUSTER, 0, "CRASH   LOG", ATTR_ARCHIVE, 10, 4 * 512)
+    let clusters4: [4]u32 = [10, 12, 14, 16]
+    chain(@clusters4)
+    let f: FatFile = found("crash.log")
+    assert f.count == 4
+    assert g_reads == 3, "boot sector, root directory, one FAT sector"
+    0
+
+[[test]]
+fn test_locate_too_many_runs_is_too_fragmented() -> i32
+    disk_reset()
+    make_volume(0, 1)
+    dir_entry(ROOT_CLUSTER, 0, "CRASH   LOG", ATTR_ARCHIVE, 10, 9 * 512)
+    let clusters9: [9]u32 = [10, 12, 14, 16, 18, 20, 22, 24, 26]
+    chain(@clusters9)
+    assert failed("crash.log") == FatError.TooFragmented
+    dir_entry(ROOT_CLUSTER, 0, "CRASH   LOG", ATTR_ARCHIVE, 10, 8 * 512)
+    assert found("crash.log").count == FAT_EXTENTS_MAX, "eight runs fit"
+    0
+
+[[test]]
+fn test_locate_looping_file_chain_is_bad() -> i32
+    disk_reset()
+    make_volume(0, 1)
+    dir_entry(ROOT_CLUSTER, 0, "CRASH   LOG", ATTR_ARCHIVE, 10, 50 * 512)
+    set_fat(10, 11)
+    set_fat(11, 10)
+    assert failed("crash.log") == FatError.BadChain
+    0
+
+[[test]]
+fn test_locate_looping_directory_chain_is_bad() -> i32
+    disk_reset()
+    make_volume(0, 1)
+    for i in 0..16
+        dir_entry(ROOT_CLUSTER, i, "JUNK    TXT", ATTR_ARCHIVE, 50, 1)
+    set_fat(ROOT_CLUSTER, ROOT_CLUSTER)
+    assert failed("crash.log") == FatError.BadChain
+    0
+
+[[test]]
+fn test_locate_broken_chain_entries_are_bad() -> i32
+    disk_reset()
+    make_volume(0, 1)
+    dir_entry(ROOT_CLUSTER, 0, "CRASH   LOG", ATTR_ARCHIVE, 10, 3 * 512)
+    let clusters2: [2]u32 = [10, 11]
+    chain(@clusters2)                      # ends a cluster short of the size
+    assert failed("crash.log") == FatError.BadChain
+    set_fat(11, 0)                          # free
+    assert failed("crash.log") == FatError.BadChain
+    set_fat(11, 0x0FFF_FFF7)                # bad
+    assert failed("crash.log") == FatError.BadChain
+    set_fat(11, 1000)                       # past the volume
+    assert failed("crash.log") == FatError.BadChain
+    set_fat(11, 12)
+    set_fat(12, EOC)
+    dir_entry(ROOT_CLUSTER, 0, "CRASH   LOG", ATTR_ARCHIVE, 1000, 512)
+    assert failed("crash.log") == FatError.BadChain, "first cluster past the volume"
+    0
+
+[[test]]
+fn test_locate_file_bigger_than_the_volume_is_bad() -> i32
+    disk_reset()
+    make_volume(0, 1)
+    dir_entry(ROOT_CLUSTER, 0, "CRASH   LOG", ATTR_ARCHIVE, 10, 0xFFFF_FFFF)
+    set_fat(10, EOC)
+    assert failed("crash.log") == FatError.BadChain
+    0
+
+# ---------------------------------------------------------------------------
+# Short reads
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_locate_short_boot_sector_is_no_volume() -> i32
+    disk_reset()
+    make_volume(0, 1)
+    g_short_on = true
+    g_short_lba = 0
+    assert failed("crash.log") == FatError.NoVolume
+    0
+
+[[test]]
+fn test_locate_short_directory_or_fat_sector_is_bad_chain() -> i32
+    disk_reset()
+    make_volume(0, 1)
+    dir_entry(ROOT_CLUSTER, 0, "CRASH   LOG", ATTR_ARCHIVE, 10, 1024)
+    let clusters2: [2]u32 = [10, 11]
+    chain(@clusters2)
+    g_short_on = true
+    g_short_lba = cluster_lba(ROOT_CLUSTER)
+    assert failed("crash.log") == FatError.BadChain
+    g_short_lba = fat_lba()
+    assert failed("crash.log") == FatError.BadChain
+    0
+
+[[test]]
+fn test_locate_feed_after_the_end_changes_nothing() -> i32
+    disk_reset()
+    var loc = FatLocate.new("crash.log")
+    match loc.step()
+        Read(lba) =>
+            assert lba == 0, "the first read is LBA 0"
+        Found =>
+            assert false, "nothing read yet"
+        Failed(_) =>
+            assert false, "nothing read yet"
+    loc.feed(@g_zero)
+    loc.feed(@g_zero)
+    match loc.step()
+        Read(_) =>
+            assert false, "a blank LBA 0 ends the locate"
+        Found =>
+            assert false, "a blank disk has no file"
+        Failed(e) =>
+            assert e == FatError.NoVolume
+    0
+
+[[test]]
+fn test_locate_file_is_none_until_found() -> i32
+    disk_reset()
+    var loc = FatLocate.new("crash.log")
+    assert loc.file().is_none(), "nothing read yet"
+    loc.feed(@g_zero)
+    assert loc.file().is_none(), "a failed locate has no file"
+    0

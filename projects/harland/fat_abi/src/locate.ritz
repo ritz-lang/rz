@@ -1,0 +1,608 @@
+# Find an existing file on a FAT32 volume and the disk sectors its data
+# occupies, so the kernel's panic path can overwrite them in place: no
+# allocation, no FAT or directory update at panic time.
+#
+# FatLocate does no I/O. step() names the absolute LBA it needs next and
+# feed() hands that sector back, so a driver whose reads are asynchronous
+# can drive it one sector at a time. All of its state is inline.
+#
+# The disk is untrusted: every count, offset, cluster number and LBA read
+# from it is range-checked before use, and every chain walk is bounded, so
+# a corrupt disk ends the locate with a FatError, never a crash or a walk
+# that does not end. Layouts: the MBR, the UEFI GPT header and partition
+# entries (UEFI 2.10 section 5.3), the FAT32 BPB and the 32-byte directory
+# entry (Microsoft FAT specification, sections 3 and 6).
+
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+pub const FAT_SECTOR_BYTES: i64 = 512
+pub const FAT_EXTENTS_MAX: i64 = 8
+
+# An LBA past this is not on any disk. Capping partition starts here keeps
+# every LBA sum below in range of a u64.
+const LBA_LIMIT: u64 = 0x0001_0000_0000_0000
+
+# Boot sector and MBR
+const BOOT_SIG_OFF: i64 = 510
+const BOOT_SIG_0: u8 = 0x55
+const BOOT_SIG_1: u8 = 0xAA
+const JMP_SHORT: u8 = 0xEB                  # BS_jmpBoot[0]: EB xx 90
+const JMP_NEAR: u8 = 0xE9                   # BS_jmpBoot[0]: E9 xx xx
+const MBR_PART_OFF: i64 = 446
+const MBR_PART_BYTES: i64 = 16
+const MBR_PARTS: i64 = 4
+const MBR_PART_TYPE: i64 = 4
+const MBR_PART_START: i64 = 8               # first LBA, u32
+const MBR_TYPE_GPT: u8 = 0xEE               # protective MBR
+const MBR_TYPE_FAT32_CHS: u8 = 0x0B
+const MBR_TYPE_FAT32_LBA: u8 = 0x0C
+const MBR_TYPE_ESP: u8 = 0xEF
+
+# GPT header (LBA 1) and partition entries
+const GPT_HEADER_LBA: u64 = 1
+const GPT_SIGNATURE_BYTES: i64 = 8
+const GPT_SIGNATURE: [8]u8 = ['E', 'F', 'I', ' ', 'P', 'A', 'R', 'T']
+const GPT_ENTRIES_LBA_OFF: i64 = 72         # PartitionEntryLBA, u64
+const GPT_ENTRY_COUNT_OFF: i64 = 80         # NumberOfPartitionEntries, u32
+const GPT_ENTRY_BYTES_OFF: i64 = 84         # SizeOfPartitionEntry, u32
+const GPT_ENTRY_BYTES_MIN: i64 = 128
+const GPT_ENTRY_BYTES_MAX: i64 = 512
+const GPT_FIRST_ENTRIES_LBA: u64 = 2
+const GPT_ENTRIES_SCANNED: i64 = 128
+const GPT_TYPE_GUID_BYTES: i64 = 16         # PartitionTypeGUID at offset 0
+const GPT_ENTRY_FIRST_LBA: i64 = 32         # StartingLBA, u64
+# The type GUIDs as stored: the first three fields little-endian.
+const GUID_ESP: [16]u8 = [0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B]
+const GUID_BASIC_DATA: [16]u8 = [0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7]
+
+# BPB
+const BPB_BYTS_PER_SEC: i64 = 11            # u16
+const BPB_SEC_PER_CLUS: i64 = 13            # u8
+const BPB_RSVD_SEC_CNT: i64 = 14            # u16
+const BPB_NUM_FATS: i64 = 16                # u8
+const BPB_TOT_SEC16: i64 = 19               # u16
+const BPB_FAT_SZ16: i64 = 22                # u16; 0 on FAT32
+const BPB_TOT_SEC32: i64 = 32               # u32
+const BPB_FAT_SZ32: i64 = 36                # u32
+const BPB_ROOT_CLUS: i64 = 44               # u32
+
+# FAT
+const FAT_ENTRY_BYTES: i64 = 4
+const FAT_ENTRIES_PER_SECTOR: u64 = 128
+const FAT_ENTRY_MASK: u32 = 0x0FFF_FFFF     # the top 4 bits are reserved
+const FAT_EOC_MIN: u32 = 0x0FFF_FFF8        # end of chain
+const FIRST_CLUSTER: u32 = 2
+const FAT32_CLUSTERS_MAX: u64 = 0x0FFF_FFF5 # so no data cluster reaches BAD (0x0FFFFFF7)
+
+# Directory entry
+const DIR_ENTRY_BYTES: i64 = 32
+const DIR_ENTRIES_PER_SECTOR: i64 = 16
+const DIR_NAME_BYTES: i64 = 11              # "NAME    EXT"
+const DIR_BASE_BYTES: i64 = 8
+const DIR_EXT_BYTES: i64 = 3
+const DIR_ATTR: i64 = 11
+const DIR_FST_CLUS_HI: i64 = 20             # u16
+const DIR_FST_CLUS_LO: i64 = 26             # u16
+const DIR_FILE_SIZE: i64 = 28               # u32
+const DIR_NAME_END: u8 = 0x00               # this entry and all after it are free
+const DIR_NAME_DELETED: u8 = 0xE5
+const ATTR_VOLUME_ID: u8 = 0x08            # also set in a long-name entry's 0x0F
+const ATTR_DIRECTORY: u8 = 0x10
+
+const COMPONENT_SEP: u8 = '/'
+const EXT_SEP: u8 = '.'
+const NAME_PAD: u8 = ' '
+
+# Why a file was not located.
+pub enum FatError
+    NoVolume        # no MBR/GPT FAT partition and LBA 0 is not a FAT32 boot sector
+    NotFat32        # the volume's BPB is FAT12/16 or not 512-byte sectors
+    BadBpb          # BPB fields out of range (0 sectors per cluster, etc.)
+    NotFound        # a path component is missing
+    NotAFile        # the last component is a directory (or a dir component is a file)
+    BadChain        # a cluster chain leaves the volume, loops, or hits a free/bad/reserved entry
+    TooFragmented   # the file needs more than FAT_EXTENTS_MAX runs
+    Empty           # the file has size 0 / no first cluster
+
+# A run of consecutive sectors.
+pub struct Extent
+    lba: u64        # absolute device LBA of the run's first sector
+    sectors: u32
+
+# Where a file's data lies: `count` extents, in file order, covering the
+# whole clusters that hold its `size` bytes.
+pub struct FatFile
+    extents: [FAT_EXTENTS_MAX]Extent
+    count: i64
+    size: u32       # the directory entry's file size in bytes
+
+# What the caller does next. Found carries no FatFile: every step is
+# returned by value through the locate's call chain, and a driver may run
+# it on a small interrupt stack. FatLocate.file() gives the file once.
+pub enum FatStep
+    Read(u64)           # feed() the 512 bytes of this absolute LBA next
+    Found               # the file is located: FatLocate.file() has it
+    Failed(FatError)
+
+# The sector the locate is waiting for.
+enum Phase
+    Boot            # LBA 0: a FAT32 boot sector, an MBR or a protective MBR
+    GptHeader
+    GptEntries      # the partition entry sector holding entry `gpt.index`
+    Bpb             # the partition's first sector
+    Dir             # sector `dir_sector` of cluster `dir_cluster`
+    DirFat          # the FAT sector with `dir_cluster`'s entry
+    FileFat         # the FAT sector with `file.cur`'s entry
+
+# The GPT partition entries being scanned.
+struct GptScan
+    entries_lba: u64
+    entry_bytes: i64
+    count: i64              # entries to scan, capped at GPT_ENTRIES_SCANNED
+    index: i64              # the first entry of the sector asked for
+    basic: Option<u64>      # the first basic data partition seen
+
+# The mounted FAT32 volume, from its BPB.
+struct Volume
+    fat_lba: u64
+    data_lba: u64           # cluster 2's first sector
+    sectors_per_cluster: u32
+    clusters: u64
+    max_cluster: u32        # the highest data cluster number
+
+impl Volume
+    fn holds(self: @Volume, cluster: u32) -> bool
+        cluster >= FIRST_CLUSTER and cluster <= self.max_cluster
+
+    fn cluster_lba(self: @Volume, cluster: u32) -> u64
+        self.data_lba + ((cluster - FIRST_CLUSTER) as u64) * (self.sectors_per_cluster as u64)
+
+    fn fat_lba_of(self: @Volume, cluster: u32) -> u64
+        self.fat_lba + (cluster as u64) / FAT_ENTRIES_PER_SECTOR
+
+    # What the FAT entry `entry` says follows its cluster.
+    fn link(self: @Volume, entry: u32) -> Link
+        if entry >= FAT_EOC_MIN
+            return Link.End
+        if not self.holds(entry)
+            return Link.Broken          # free, reserved, bad or past the volume
+        Link.Next(entry)
+
+enum Link
+    Next(u32)
+    End
+    Broken
+
+# A path component as an 8.3 directory name, upper case, space padded.
+struct ShortName
+    bytes: [DIR_NAME_BYTES]u8
+
+impl ShortName
+    # True when the directory entry `entry` carries this name, ignoring case.
+    fn matches(self: @ShortName, entry: [u8]) -> bool
+        for i in 0..DIR_NAME_BYTES
+            if ascii_upper(entry[i]) != self.bytes[i]
+                return false
+        true
+
+enum Component
+    Name(ShortName)
+    Unmatchable             # no 8.3 short name spells it
+    End
+
+# A run of the file's clusters.
+struct Run
+    first: u32
+    clusters: u32
+
+# The file's chain, walked one FAT entry at a time.
+struct FileWalk
+    size: u32
+    need: i64               # clusters the size covers
+    have: i64               # clusters already in `runs`
+    cur: u32                # the last cluster added
+    runs: [FAT_EXTENTS_MAX]Run
+    count: i64
+
+impl FileWalk
+    fn holds(self: @FileWalk, cluster: u32) -> bool
+        for i in 0..self.count
+            let r: Run = self.runs[i]
+            if cluster >= r.first and cluster - r.first < r.clusters
+                return true
+        false
+
+    # Add `cluster` after the last one: to the last run when it follows it.
+    fn add(self: @&FileWalk, cluster: u32) -> Option<FatError>
+        let last: Run = self.runs[self.count - 1]
+        if cluster == last.after()
+            self.runs[self.count - 1].clusters += 1
+        else
+            if self.count == FAT_EXTENTS_MAX
+                return Some(FatError.TooFragmented)
+            self.runs[self.count] = Run { first: cluster, clusters: 1 }
+            self.count += 1
+        self.cur = cluster
+        self.have += 1
+        None
+
+impl Run
+    # The cluster that would extend the run.
+    fn after(self: @Run) -> u32
+        self.first + self.clusters
+
+# Finds one file. All state is inline and fixed in size; `path` is the
+# caller's and must outlive the FatLocate.
+pub struct FatLocate
+    path: StrView
+    comp_end: i64           # where the current path component ends
+    out: FatStep
+    phase: Phase
+    gpt: GptScan
+    vol: Volume
+    name: ShortName
+    dir_cluster: u32
+    dir_sector: u32
+    dir_hops: u64           # clusters followed in this directory
+    file: FileWalk
+    fat_cached: Option<u64> # the LBA in `fat_sector`
+    fat_sector: [FAT_SECTOR_BYTES]u8
+
+impl FatLocate
+    # Locate `path`: components separated by '/', e.g. "harland/crash.log",
+    # matched case-insensitively against 8.3 short names; long-name entries
+    # are skipped. Empty components are ignored.
+    pub fn new(path: StrView) -> FatLocate
+        FatLocate {
+            path: path,
+            comp_end: 0,
+            out: FatStep.Read(0),
+            phase: Phase.Boot,
+            gpt: GptScan { basic: None },
+            fat_cached: None
+        }
+
+    # What the caller does next: Read(lba) until the locate ends in Found or
+    # Failed. The first call says Read(0).
+    pub fn step(self: @FatLocate) -> FatStep
+        self.out
+
+    # The sector for the last Read. Only its first FAT_SECTOR_BYTES are used; a
+    # shorter one fails the locate. Ignored once the locate has ended.
+    pub fn feed(self: @&FatLocate, sector: [u8])
+        let lba: u64 = match self.out
+            Read(l) => l
+            Found | Failed => return
+        if sector.len < FAT_SECTOR_BYTES
+            self.out = FatStep.Failed(self.short_read_error())
+            return
+        let s: [u8] = sector[0..FAT_SECTOR_BYTES]
+        self.out = match self.phase
+            Boot => self.on_boot(s)
+            GptHeader => self.on_gpt_header(s)
+            GptEntries => self.on_gpt_entries(s)
+            Bpb => self.mount(lba, s)
+            Dir => self.on_dir(s)
+            DirFat =>
+                self.cache_fat(lba, s)
+                self.next_dir_cluster()
+            FileFat =>
+                self.cache_fat(lba, s)
+                self.walk_file()
+
+    fn short_read_error(self: @FatLocate) -> FatError
+        match self.phase
+            Boot | GptHeader | GptEntries | Bpb => FatError.NoVolume
+            Dir | DirFat | FileFat => FatError.BadChain
+
+    # ------------------------------------------------------------------
+    # The partition
+    # ------------------------------------------------------------------
+
+    fn on_boot(self: @&FatLocate, s: [u8]) -> FatStep
+        if not has_boot_signature(s)
+            return FatStep.Failed(FatError.NoVolume)
+        if is_fat32_boot_sector(s)
+            return self.mount(0, s)
+        var fat_part: Option<u64> = None
+        for i in 0..MBR_PARTS
+            let at: i64 = MBR_PART_OFF + i * MBR_PART_BYTES
+            let ptype: u8 = s[at + MBR_PART_TYPE]
+            let start: u64 = le32(s, at + MBR_PART_START) as u64
+            if ptype == MBR_TYPE_GPT
+                self.phase = Phase.GptHeader
+                return FatStep.Read(GPT_HEADER_LBA)
+            if start != 0 and fat_part.is_none() and is_fat32_type(ptype)
+                fat_part = Some(start)
+        match fat_part
+            Some(lba) => self.read_bpb(lba)
+            None => if has_jump(s) and le16(s, BPB_BYTS_PER_SEC) != 0 then FatStep.Failed(FatError.NotFat32) else FatStep.Failed(FatError.NoVolume)
+
+    fn on_gpt_header(self: @&FatLocate, s: [u8]) -> FatStep
+        if not same_bytes(s[0..GPT_SIGNATURE_BYTES], @GPT_SIGNATURE)
+            return FatStep.Failed(FatError.NoVolume)
+        let entries_lba: u64 = le64(s, GPT_ENTRIES_LBA_OFF)
+        let entry_bytes: i64 = le32(s, GPT_ENTRY_BYTES_OFF) as i64
+        let count: i64 = le32(s, GPT_ENTRY_COUNT_OFF) as i64
+        if entries_lba < GPT_FIRST_ENTRIES_LBA or entries_lba >= LBA_LIMIT
+            return FatStep.Failed(FatError.NoVolume)
+        if entry_bytes < GPT_ENTRY_BYTES_MIN or entry_bytes > GPT_ENTRY_BYTES_MAX or (entry_bytes & (entry_bytes - 1)) != 0
+            return FatStep.Failed(FatError.NoVolume)
+        if count == 0
+            return FatStep.Failed(FatError.NoVolume)
+        self.gpt = GptScan {
+            entries_lba: entries_lba,
+            entry_bytes: entry_bytes,
+            count: if count < GPT_ENTRIES_SCANNED then count else GPT_ENTRIES_SCANNED,
+            index: 0,
+            basic: None
+        }
+        self.phase = Phase.GptEntries
+        FatStep.Read(entries_lba)
+
+    # One sector of partition entries: an ESP is taken at once, the first
+    # basic data partition only when no ESP follows.
+    fn on_gpt_entries(self: @&FatLocate, s: [u8]) -> FatStep
+        let per_sector: i64 = FAT_SECTOR_BYTES / self.gpt.entry_bytes
+        let first: i64 = self.gpt.index
+        let last: i64 = if first + per_sector < self.gpt.count then first + per_sector else self.gpt.count
+        for i in first..last
+            let at: i64 = (i - first) * self.gpt.entry_bytes
+            let guid: [u8] = s[at..(at + GPT_TYPE_GUID_BYTES)]
+            let start: u64 = le64(s, at + GPT_ENTRY_FIRST_LBA)
+            if start != 0 and start < LBA_LIMIT
+                if same_bytes(guid, @GUID_ESP)
+                    return self.read_bpb(start)
+                if self.gpt.basic.is_none() and same_bytes(guid, @GUID_BASIC_DATA)
+                    self.gpt.basic = Some(start)
+        self.gpt.index = last
+        if last < self.gpt.count
+            return FatStep.Read(self.gpt.entries_lba + (last / per_sector) as u64)
+        match self.gpt.basic
+            Some(lba) => self.read_bpb(lba)
+            None => FatStep.Failed(FatError.NoVolume)
+
+    fn read_bpb(self: @&FatLocate, lba: u64) -> FatStep
+        self.phase = Phase.Bpb
+        FatStep.Read(lba)
+
+    # ------------------------------------------------------------------
+    # The volume
+    # ------------------------------------------------------------------
+
+    # Take the FAT32 BPB `s` of the volume at `part_lba`, then start the
+    # path at its root directory.
+    fn mount(self: @&FatLocate, part_lba: u64, s: [u8]) -> FatStep
+        if not has_boot_signature(s) or not has_jump(s)
+            return FatStep.Failed(FatError.NoVolume)
+        if le16(s, BPB_BYTS_PER_SEC) != FAT_SECTOR_BYTES as u32 or le16(s, BPB_FAT_SZ16) != 0
+            return FatStep.Failed(FatError.NotFat32)
+        let fat_sectors: u64 = le32(s, BPB_FAT_SZ32) as u64
+        let spc: u32 = s[BPB_SEC_PER_CLUS] as u32
+        let reserved: u64 = le16(s, BPB_RSVD_SEC_CNT) as u64
+        let fats: u64 = s[BPB_NUM_FATS] as u64
+        let total: u64 = if le16(s, BPB_TOT_SEC16) != 0 then le16(s, BPB_TOT_SEC16) as u64 else le32(s, BPB_TOT_SEC32) as u64
+        if fat_sectors == 0 or spc == 0 or (spc & (spc - 1)) != 0 or reserved == 0 or fats == 0
+            return FatStep.Failed(FatError.BadBpb)
+        let meta: u64 = reserved + fats * fat_sectors
+        if total <= meta
+            return FatStep.Failed(FatError.BadBpb)
+        let clusters: u64 = (total - meta) / (spc as u64)
+        if clusters == 0 or clusters > FAT32_CLUSTERS_MAX
+            return FatStep.Failed(FatError.BadBpb)
+        if clusters + FIRST_CLUSTER as u64 > fat_sectors * FAT_ENTRIES_PER_SECTOR
+            return FatStep.Failed(FatError.BadBpb)
+        self.vol = Volume {
+            fat_lba: part_lba + reserved,
+            data_lba: part_lba + meta,
+            sectors_per_cluster: spc,
+            clusters: clusters,
+            max_cluster: (clusters + 1) as u32
+        }
+        let root: u32 = le32(s, BPB_ROOT_CLUS)
+        if not self.vol.holds(root)
+            return FatStep.Failed(FatError.BadBpb)
+        match self.next_component()
+            Name(n) =>
+                self.name = n
+                self.open_dir(root)
+            Unmatchable => FatStep.Failed(FatError.NotFound)
+            End => FatStep.Failed(FatError.NotAFile)       # the root itself
+
+    # The FAT entry for `cluster`, when its sector is the one cached.
+    fn fat_entry(self: @FatLocate, cluster: u32) -> Option<u32>
+        let lba: u64 = self.vol.fat_lba_of(cluster)
+        let at: i64 = ((cluster as u64) % FAT_ENTRIES_PER_SECTOR) as i64 * FAT_ENTRY_BYTES
+        match self.fat_cached
+            Some(cached) => if cached == lba then Some(le32(@self.fat_sector, at) & FAT_ENTRY_MASK) else None
+            None => None
+
+    fn cache_fat(self: @&FatLocate, lba: u64, s: [u8])
+        for i in 0..FAT_SECTOR_BYTES
+            self.fat_sector[i] = s[i]
+        self.fat_cached = Some(lba)
+
+    # ------------------------------------------------------------------
+    # The path
+    # ------------------------------------------------------------------
+
+    # The next non-empty component after the current one.
+    fn next_component(self: @&FatLocate) -> Component
+        var start: i64 = self.comp_end
+        while start < self.path.len and self.path.get(start) == COMPONENT_SEP
+            start += 1
+        var end: i64 = start
+        while end < self.path.len and self.path.get(end) != COMPONENT_SEP
+            end += 1
+        self.comp_end = end
+        if start == end
+            return Component.End
+        match short_name(self.path.slice(start, end))
+            Some(n) => Component.Name(n)
+            None => Component.Unmatchable
+
+    fn open_dir(self: @&FatLocate, cluster: u32) -> FatStep
+        self.dir_hops = 0
+        self.read_dir_cluster(cluster)
+
+    fn read_dir_cluster(self: @&FatLocate, cluster: u32) -> FatStep
+        self.dir_cluster = cluster
+        self.dir_sector = 0
+        self.phase = Phase.Dir
+        FatStep.Read(self.vol.cluster_lba(cluster))
+
+    fn on_dir(self: @&FatLocate, s: [u8]) -> FatStep
+        for i in 0..DIR_ENTRIES_PER_SECTOR
+            let entry: [u8] = s[(i * DIR_ENTRY_BYTES)..((i + 1) * DIR_ENTRY_BYTES)]
+            if entry[0] == DIR_NAME_END
+                return FatStep.Failed(FatError.NotFound)
+            let attr: u8 = entry[DIR_ATTR]
+            let skipped: bool = entry[0] == DIR_NAME_DELETED or (attr & ATTR_VOLUME_ID) != 0
+            if not skipped and self.name.matches(entry)
+                return self.on_match(entry)
+        self.dir_sector += 1
+        if self.dir_sector < self.vol.sectors_per_cluster
+            return FatStep.Read(self.vol.cluster_lba(self.dir_cluster) + self.dir_sector as u64)
+        self.next_dir_cluster()
+
+    fn next_dir_cluster(self: @&FatLocate) -> FatStep
+        let entry: u32 = match self.fat_entry(self.dir_cluster)
+            Some(e) => e
+            None =>
+                self.phase = Phase.DirFat
+                return FatStep.Read(self.vol.fat_lba_of(self.dir_cluster))
+        match self.vol.link(entry)
+            Next(c) =>
+                self.dir_hops += 1
+                if self.dir_hops >= self.vol.clusters
+                    return FatStep.Failed(FatError.BadChain)
+                self.read_dir_cluster(c)
+            End => FatStep.Failed(FatError.NotFound)
+            Broken => FatStep.Failed(FatError.BadChain)
+
+    # The current component's entry: descend, or start on the file.
+    fn on_match(self: @&FatLocate, entry: [u8]) -> FatStep
+        let is_dir: bool = (entry[DIR_ATTR] & ATTR_DIRECTORY) != 0
+        let cluster: u32 = (le16(entry, DIR_FST_CLUS_HI) << 16) | le16(entry, DIR_FST_CLUS_LO)
+        match self.next_component()
+            End =>
+                if is_dir
+                    return FatStep.Failed(FatError.NotAFile)
+                self.start_file(cluster, le32(entry, DIR_FILE_SIZE))
+            Name(n) =>
+                if not is_dir
+                    return FatStep.Failed(FatError.NotAFile)
+                if not self.vol.holds(cluster)
+                    return FatStep.Failed(FatError.BadChain)
+                self.name = n
+                self.open_dir(cluster)
+            Unmatchable =>
+                if is_dir then FatStep.Failed(FatError.NotFound) else FatStep.Failed(FatError.NotAFile)
+
+    # ------------------------------------------------------------------
+    # The file
+    # ------------------------------------------------------------------
+
+    fn start_file(self: @&FatLocate, cluster: u32, size: u32) -> FatStep
+        if size == 0 or cluster == 0
+            return FatStep.Failed(FatError.Empty)
+        if not self.vol.holds(cluster)
+            return FatStep.Failed(FatError.BadChain)
+        let cluster_bytes: i64 = (self.vol.sectors_per_cluster as i64) * FAT_SECTOR_BYTES
+        let need: i64 = ((size as i64) + cluster_bytes - 1) / cluster_bytes
+        if need as u64 > self.vol.clusters
+            return FatStep.Failed(FatError.BadChain)
+        self.file = FileWalk { size: size, need: need, have: 1, cur: cluster, count: 1 }
+        self.file.runs[0] = Run { first: cluster, clusters: 1 }
+        self.walk_file()
+
+    # Follow the chain until the size is covered. A cluster already in the
+    # file is a loop.
+    fn walk_file(self: @&FatLocate) -> FatStep
+        while self.file.have < self.file.need
+            let entry: u32 = match self.fat_entry(self.file.cur)
+                Some(e) => e
+                None =>
+                    self.phase = Phase.FileFat
+                    return FatStep.Read(self.vol.fat_lba_of(self.file.cur))
+            let next: u32 = match self.vol.link(entry)
+                Next(c) => c
+                End | Broken => return FatStep.Failed(FatError.BadChain)
+            if self.file.holds(next)
+                return FatStep.Failed(FatError.BadChain)
+            match self.file.add(next)
+                Some(e) => return FatStep.Failed(e)
+                None => pass
+        FatStep.Found
+
+    # The located file once step() says Found, else None.
+    pub fn file(self: @FatLocate) -> Option<FatFile>
+        match self.out
+            Found => pass
+            Read(_) => return None
+            Failed(_) => return None
+        var f = FatFile { count: self.file.count, size: self.file.size }
+        for i in 0..self.file.count
+            let r: Run = self.file.runs[i]
+            f.extents[i] = Extent {
+                lba: self.vol.cluster_lba(r.first),
+                sectors: r.clusters * self.vol.sectors_per_cluster
+            }
+        Some(f)
+
+# ----------------------------------------------------------------------
+# Sector fields. Every caller passes an offset inside a 512-byte sector.
+# ----------------------------------------------------------------------
+
+fn le16(b: [u8], at: i64) -> u32
+    (b[at] as u32) | ((b[at + 1] as u32) << 8)
+
+fn le32(b: [u8], at: i64) -> u32
+    le16(b, at) | (le16(b, at + 2) << 16)
+
+fn le64(b: [u8], at: i64) -> u64
+    (le32(b, at) as u64) | ((le32(b, at + 4) as u64) << 32)
+
+fn same_bytes(a: [u8], b: [u8]) -> bool
+    if a.len != b.len
+        return false
+    for i in 0..a.len
+        if a[i] != b[i]
+            return false
+    true
+
+fn has_boot_signature(s: [u8]) -> bool
+    s[BOOT_SIG_OFF] == BOOT_SIG_0 and s[BOOT_SIG_OFF + 1] == BOOT_SIG_1
+
+fn has_jump(s: [u8]) -> bool
+    s[0] == JMP_SHORT or s[0] == JMP_NEAR
+
+# A FAT32 volume's own boot sector, rather than an MBR.
+fn is_fat32_boot_sector(s: [u8]) -> bool
+    has_jump(s) and le16(s, BPB_BYTS_PER_SEC) == FAT_SECTOR_BYTES as u32 and le16(s, BPB_FAT_SZ16) == 0 and le32(s, BPB_FAT_SZ32) != 0
+
+fn is_fat32_type(ptype: u8) -> bool
+    ptype == MBR_TYPE_FAT32_CHS or ptype == MBR_TYPE_FAT32_LBA or ptype == MBR_TYPE_ESP
+
+fn ascii_upper(b: u8) -> u8
+    if b >= 'a' and b <= 'z' then b - ('a' - 'A') else b
+
+# `comp` as an 8.3 name, or None when no short name can spell it.
+fn short_name(comp: StrView) -> Option<ShortName>
+    var dot: i64 = comp.len
+    var i: i64 = comp.len
+    while i > 0
+        i -= 1
+        if comp.get(i) == EXT_SEP
+            dot = i
+            break
+    let ext_len: i64 = if dot < comp.len then comp.len - dot - 1 else 0
+    if dot == 0 or dot > DIR_BASE_BYTES or ext_len > DIR_EXT_BYTES
+        return None
+    var n = ShortName { bytes: [NAME_PAD; DIR_NAME_BYTES] }
+    for k in 0..dot
+        n.bytes[k] = ascii_upper(comp.get(k))
+    for k in 0..ext_len
+        n.bytes[DIR_BASE_BYTES + k] = ascii_upper(comp.get(dot + 1 + k))
+    Some(n)

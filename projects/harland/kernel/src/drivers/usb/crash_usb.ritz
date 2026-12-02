@@ -1,0 +1,54 @@
+# drivers/usb/crash_usb.ritz: the boot stick's crash sink
+# (docs/CRASH_EXPORT.md "The boot stick").
+#
+# The panic path's last act hands the ring to klog's crash sinks. This one
+# writes the newest ring bytes over \harland\crash.log on the boot stick
+# (drivers/usb/msc.ritz), so a panic the network export cannot carry, such
+# as one after the frame-seat handoff, still leaves its log on the stick.
+# It logs nothing: a log line would feed the ring it is writing.
+
+import klog { klog, ring_copy, klog_crash_sink }
+import arch.x86_64.apic { lapic_is_bsp }
+import arch.x86_64.tsc { deadline_after_us, deadline_passed }
+import arch.x86_64.exceptions { exception_panic_test }
+import proc.sched { sched_yield }
+import ritzlib.span { span_from_ptr }
+import drivers.usb.msc { msc_crash_bytes, msc_crash_write, CRASH_FILE_MAX }
+
+# How long the crash-usb boot waits for a stick's crash file to be found.
+const CRASH_USB_WAIT_US: u64 = 10000000
+
+# Static (BSS): the panic path cannot allocate. The newest ring bytes are
+# snapshotted once, so the write does not change what it reads.
+var stick_ring: [CRASH_FILE_MAX]u8
+
+# Write the ring to the stick's crash file. Only on the BSP: the USB
+# driver is the BSP's, and a panic elsewhere could interrupt it mid-event.
+fn crash_usb_ring()
+    if not lapic_is_bsp()
+        return
+    let size: i64 = match msc_crash_bytes()
+        Some(n) => n
+        None => return
+    let want: i64 = if size < CRASH_FILE_MAX then size else CRASH_FILE_MAX
+    let n: i64 = ring_copy(@stick_ring[0], want)
+    let _ = msc_crash_write(span_from_ptr<u8>(@stick_ring[0], n))
+
+# Register crash_usb_ring as one of klog's panic sinks.
+pub fn crash_usb_install()
+    if not klog_crash_sink(crash_usb_ring)
+        klog("[crash-usb] klog's crash sink table is full: no boot-stick export\n")
+
+# The \harland\crash-usb boot option, after the frame-seat handoff: once
+# a stick's crash file is found (or the wait is over), raise the #UD whose
+# ring the boot test reads back from the stick.
+pub fn crash_usb_test(armed: bool)
+    if not armed
+        return
+    let deadline: u64 = deadline_after_us(CRASH_USB_WAIT_US)
+    while msc_crash_bytes().is_none() and not deadline_passed(deadline)
+        sched_yield()
+    if msc_crash_bytes().is_none()
+        klog("[crash-usb] no stick holds \\harland\\crash.log\n")
+    klog("[crash-usb] raising #UD after the seat handoff, the ring to the boot stick\n")
+    exception_panic_test(true)

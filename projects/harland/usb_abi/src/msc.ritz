@@ -1,0 +1,209 @@
+# Harland USB mass storage, Bulk-Only Transport (docs/USB.md "Mass storage")
+#
+# What the kernel's stick driver (kernel/src/drivers/usb/msc.ritz) sends and
+# decodes, with no hardware: the Bulk-Only interface a configuration offers
+# (class 8, SCSI transparent subclass 6, protocol 0x50), the SCSI commands
+# it issues (SPC-4 and SBC-3), the 31-byte Command Block Wrapper each
+# command travels in on the bulk OUT endpoint, and the 13-byte Command
+# Status Wrapper that ends it on the bulk IN endpoint (USB Mass Storage
+# Class Bulk-Only Transport 1.0, sections 5.1 and 5.2). Every multi-byte
+# CBW and CSW field is little-endian; every CDB field is big-endian.
+
+import usb_abi.regs { EpKind }
+import usb_abi.desc { DescWalk, InterfaceDesc }
+
+pub const MSC_CLASS: u8 = 8
+pub const MSC_SUBCLASS_SCSI: u8 = 6
+pub const MSC_PROTOCOL_BOT: u8 = 0x50
+
+pub const CBW_LEN: i64 = 31
+pub const CSW_LEN: i64 = 13
+# REQUEST SENSE's fixed-format answer, and READ CAPACITY (10)'s.
+pub const SENSE_LEN: i64 = 18
+pub const CAPACITY_LEN: i64 = 8
+
+const CBW_SIGNATURE: u32 = 0x43425355     # "USBC"
+const CSW_SIGNATURE: u32 = 0x53425355     # "USBS"
+const CBW_FLAG_IN: u8 = 0x80              # bmCBWFlags bit 7: data to the host
+const CDB_MAX: i64 = 16
+
+# CBW field offsets (BOT 5.1)
+const CBW_TAG: i64 = 4
+const CBW_DATA_LEN: i64 = 8
+const CBW_FLAGS: i64 = 12
+const CBW_LUN: i64 = 13
+const CBW_CB_LEN: i64 = 14
+const CBW_CB: i64 = 15
+# CSW field offsets (BOT 5.2)
+const CSW_TAG: i64 = 4
+const CSW_RESIDUE: i64 = 8
+const CSW_STATUS: i64 = 12
+
+# SCSI operation codes
+const OP_TEST_UNIT_READY: u8 = 0x00
+const OP_REQUEST_SENSE: u8 = 0x03
+const OP_READ_CAPACITY10: u8 = 0x25
+const OP_READ10: u8 = 0x28
+const OP_WRITE10: u8 = 0x2A
+const CDB6_LEN: u8 = 6
+const CDB10_LEN: u8 = 10
+
+# The Bulk-Only interface of a configuration and its two bulk endpoints.
+pub struct MscIface
+    number: u8
+    bulk_in: u8             # endpoint addresses
+    bulk_out: u8
+    mps_in: u16
+    mps_out: u16
+
+# One SCSI command: its CDB and the data stage it expects.
+pub struct ScsiCmd
+    cdb: [16]u8
+    cdb_len: u8
+    data: u32               # bytes in the data stage, 0 for none
+    dir_in: bool            # the data stage is device to host
+
+pub enum CswStatus
+    Passed
+    Failed                  # the command failed: REQUEST SENSE says why
+    PhaseError              # the device lost the protocol: it needs a reset
+
+# Why the bytes on the bulk IN endpoint are not this command's CSW.
+pub enum CswError
+    Short
+    BadSignature
+    TagMismatch
+    BadStatus
+
+pub struct Csw
+    residue: u32            # data-stage bytes the device did not move
+    status: CswStatus
+
+# READ CAPACITY (10): the last addressable block and the block size.
+pub struct Capacity
+    last_lba: u32
+    block_bytes: u32
+
+fn le32(b: [u8], at: i64) -> u32
+    let lo: u32 = (b[at] as u32) | ((b[at + 1] as u32) << 8)
+    lo | ((b[at + 2] as u32) << 16) | ((b[at + 3] as u32) << 24)
+
+fn be32(b: [u8], at: i64) -> u32
+    let hi: u32 = ((b[at] as u32) << 24) | ((b[at + 1] as u32) << 16)
+    hi | ((b[at + 2] as u32) << 8) | (b[at + 3] as u32)
+
+fn put_le32(b: @&[31]u8, at: i64, v: u32)
+    for i in 0..4
+        b[at + i] = ((v >> (8 * i) as u32) & 0xFF) as u8
+
+fn cmd(op: u8, cdb_len: u8, data: u32, dir_in: bool) -> ScsiCmd
+    var c = ScsiCmd { cdb: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], cdb_len: cdb_len, data: data, dir_in: dir_in }
+    c.cdb[0] = op
+    c
+
+# A READ (10) or WRITE (10) CDB: `blocks` blocks of `block_bytes` from `lba`.
+fn rw10(op: u8, lba: u32, blocks: u16, block_bytes: u32, dir_in: bool) -> ScsiCmd
+    var c: ScsiCmd = cmd(op, CDB10_LEN, (blocks as u32) * block_bytes, dir_in)
+    c.cdb[2] = ((lba >> 24) & 0xFF) as u8
+    c.cdb[3] = ((lba >> 16) & 0xFF) as u8
+    c.cdb[4] = ((lba >> 8) & 0xFF) as u8
+    c.cdb[5] = (lba & 0xFF) as u8
+    c.cdb[7] = ((blocks >> 8) & 0xFF) as u8
+    c.cdb[8] = (blocks & 0xFF) as u8
+    c
+
+# ============================================================================
+# SCSI commands
+# ============================================================================
+
+pub fn scsi_test_unit_ready() -> ScsiCmd
+    cmd(OP_TEST_UNIT_READY, CDB6_LEN, 0, false)
+
+# Fixed-format sense data: it also clears a pending UNIT ATTENTION.
+pub fn scsi_request_sense() -> ScsiCmd
+    var c: ScsiCmd = cmd(OP_REQUEST_SENSE, CDB6_LEN, SENSE_LEN as u32, true)
+    c.cdb[4] = SENSE_LEN as u8
+    c
+
+pub fn scsi_read_capacity() -> ScsiCmd
+    cmd(OP_READ_CAPACITY10, CDB10_LEN, CAPACITY_LEN as u32, true)
+
+pub fn scsi_read10(lba: u32, blocks: u16, block_bytes: u32) -> ScsiCmd
+    rw10(OP_READ10, lba, blocks, block_bytes, true)
+
+pub fn scsi_write10(lba: u32, blocks: u16, block_bytes: u32) -> ScsiCmd
+    rw10(OP_WRITE10, lba, blocks, block_bytes, false)
+
+# ============================================================================
+# Bulk-Only Transport
+# ============================================================================
+
+# The Command Block Wrapper for `c` on LUN 0, tagged `tag`; the CSW that
+# ends the command carries the same tag.
+pub fn cbw_encode(tag: u32, c: ScsiCmd) -> [31]u8
+    var w: [31]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    put_le32(@&w, 0, CBW_SIGNATURE)
+    put_le32(@&w, CBW_TAG, tag)
+    put_le32(@&w, CBW_DATA_LEN, c.data)
+    w[CBW_FLAGS] = if c.dir_in then CBW_FLAG_IN else 0
+    w[CBW_LUN] = 0
+    w[CBW_CB_LEN] = c.cdb_len
+    for i in 0..CDB_MAX
+        w[CBW_CB + i] = c.cdb[i]
+    w
+
+# The CSW in `b` for the command tagged `tag`.
+pub fn csw_parse(b: [u8], tag: u32) -> Result<Csw, CswError>
+    if b.len < CSW_LEN
+        return Err(CswError.Short)
+    if le32(b, 0) != CSW_SIGNATURE
+        return Err(CswError.BadSignature)
+    if le32(b, CSW_TAG) != tag
+        return Err(CswError.TagMismatch)
+    let status: CswStatus = match b[CSW_STATUS]
+        0 => CswStatus.Passed
+        1 => CswStatus.Failed
+        2 => CswStatus.PhaseError
+        _ => return Err(CswError.BadStatus)
+    Ok(Csw { residue: le32(b, CSW_RESIDUE), status: status })
+
+# READ CAPACITY (10)'s 8 bytes, or None for fewer.
+pub fn parse_capacity(b: [u8]) -> Option<Capacity>
+    if b.len < CAPACITY_LEN
+        return None
+    Some(Capacity { last_lba: be32(b, 0), block_bytes: be32(b, 4) })
+
+fn is_bot(i: InterfaceDesc) -> bool
+    i.alternate == 0 and i.class == MSC_CLASS and i.subclass == MSC_SUBCLASS_SCSI and i.protocol == MSC_PROTOCOL_BOT
+
+# The first Bulk-Only SCSI interface (alternate setting 0) in the
+# configuration `config` with both a bulk IN and a bulk OUT endpoint.
+pub fn find_msc_iface(config: [u8]) -> Option<MscIface>
+    var w = match DescWalk.new(config)
+        Ok(w) => w
+        Err(_) => return None
+    var in_msc: bool = false
+    var f = MscIface { number: 0, bulk_in: 0, bulk_out: 0, mps_in: 0, mps_out: 0 }
+    while true
+        match w.next()
+            Ok(item) =>
+                match item
+                    Interface(i) =>
+                        if in_msc and f.bulk_in != 0 and f.bulk_out != 0
+                            return Some(f)
+                        in_msc = is_bot(i)
+                        f = MscIface { number: i.number, bulk_in: 0, bulk_out: 0, mps_in: 0, mps_out: 0 }
+                    Endpoint(e) =>
+                        if in_msc and e.kind() == EpKind.Bulk
+                            if e.is_in()
+                                f.bulk_in = e.address
+                                f.mps_in = e.max_packet()
+                            else
+                                f.bulk_out = e.address
+                                f.mps_out = e.max_packet()
+                    Other(_) => pass
+                    End =>
+                        if in_msc and f.bulk_in != 0 and f.bulk_out != 0
+                            return Some(f)
+                        return None
+            Err(_) => return None

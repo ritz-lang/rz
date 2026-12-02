@@ -106,8 +106,10 @@ MAIN_SLOC_BEFORE = 595
 # import and the boot call); #5453: the crash-ring export adds its three
 # (the import, the install call and kernel_tail's boot-option read); #5480:
 # the NVIDIA display driver adds its two lines (the import and the boot call
-# after PCI enumeration); the cap holds the rest of main.ritz at 379.
-MAIN_SLOC_AFTER_MAX = 388
+# after PCI enumeration); #5468: the boot-stick crash test adds its two
+# (the import and kernel_tail's crash-usb call after the seat handoff); the
+# cap holds the rest of main.ritz at 379.
+MAIN_SLOC_AFTER_MAX = 390
 
 
 def _code(path):

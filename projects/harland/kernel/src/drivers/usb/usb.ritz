@@ -10,8 +10,9 @@
 # SET_CONFIGURATION. Every step is a command or a control transfer whose
 # completion event moves the port's state on; none waits. A configured HID
 # boot keyboard is handed to drivers/usb/hid_kbd.ritz (#4888), and a hub
-# to drivers/usb/hub.ritz (#4890); each configures its endpoint and gets
-# every later event for it.
+# to drivers/usb/hub.ritz (#4890), and a Bulk-Only mass-storage stick to
+# drivers/usb/msc.ritz; each configures its endpoints and gets every later
+# event for it.
 #
 # Hubs (docs/USB.md "Hubs", #4890): a device on a hub's port is one more
 # device entry here, past the root ports'. The hub says when one is
@@ -54,6 +55,8 @@ import usb_abi.context { SlotPlace, InputContext, DeviceContext, EpType, ADD_SLO
 import drivers.usb.irq_mode { UsbIrqMode }
 import drivers.usb.hid_kbd { HidAttach, hid_kbd_attach, hid_kbd_command, hid_kbd_transfer, hid_kbd_detach, hid_kbd_free, hid_kbd_tick }
 import drivers.usb.hub { HubAttach, HubPort, hub_attach, hub_command, hub_transfer, hub_child_settled, hub_port_free, hub_detach, hub_free, hub_tick }
+import drivers.usb.msc { MscAttach, msc_attach, msc_command, msc_transfer, msc_detach, msc_free }
+import drivers.usb.crash_usb { crash_usb_install }
 import usb_abi.desc { SetupPacket, DeviceDesc, ConfigHeader, DescWalk, DescError, setup_get_descriptor, setup_set_configuration, parse_device, device_max_packet0, parse_config_header, DESC_DEVICE, DESC_CONFIG, DEVICE_DESC_LEN, CONFIG_DESC_LEN }
 
 # Root ports per controller with a device entry of their own here (entry
@@ -87,6 +90,7 @@ enum DevState
     Configured
     Bound                   # the keyboard driver's (drivers/usb/hid_kbd.ritz)
     Hub                     # the hub driver's (drivers/usb/hub.ritz)
+    Storage                 # the stick driver's (drivers/usb/msc.ritz)
     Failed                  # stopped; the port waits for a disconnect
     Detaching               # disconnected: its endpoints stopping, slot disabling
     Lost                    # its controller is resetting
@@ -285,6 +289,7 @@ fn release_pages(d: *UsbDevice)
     d.buf = 0
     hid_kbd_free(d.hc, d.id)
     hub_free(d.hc, d.id)
+    msc_free(d.hc, d.id)
 
 # Forget the device's pages without freeing them: its slot could not be
 # disabled, so the controller may still write them. Leaked, never reused.
@@ -450,16 +455,17 @@ fn port_changed(hc: u8, port: u8)
 fn live(d: *UsbDevice) -> bool
     match d.state
         Empty | Detaching | Lost => false
-        Resetting | EnablingSlot | Addressing | ReadingMps | FixingMps | ReadingDevice | ReadingConfigHead | ReadingConfig | SettingConfig | Configured | Bound | Hub | Failed => true
+        Resetting | EnablingSlot | Addressing | ReadingMps | FixingMps | ReadingDevice | ReadingConfigHead | ReadingConfig | SettingConfig | Configured | Bound | Hub | Storage | Failed => true
 
-# Queue the commands that take slot `d.slot` down: Stop Endpoint for the
-# class driver's interrupt endpoint `dci` (0: none) and for EP0, then Disable
+# Queue the commands that take slot `d.slot` down: Stop Endpoint for each
+# of the class driver's endpoints `eps` (0: none) and for EP0, then Disable
 # Slot, whose TRB is kept to know its completion. They run in order; a
 # stop the endpoint's state refuses is still a completion. False if
 # Disable Slot could not be queued.
-fn take_slot_down(d: *UsbDevice, dci: u8) -> bool
-    if dci != 0
-        let _ = xhci_command(d.hc, trb_stop_endpoint(d.slot, dci), d.id)
+fn take_slot_down(d: *UsbDevice, eps: [2]u8) -> bool
+    for i in 0..2
+        if eps[i] != 0
+            let _ = xhci_command(d.hc, trb_stop_endpoint(d.slot, eps[i]), d.id)
     let _ = xhci_command(d.hc, trb_stop_endpoint(d.slot, DCI_EP0), d.id)
     match xhci_command(d.hc, trb_disable_slot(d.slot), d.id)
         Ok(p) =>
@@ -473,21 +479,24 @@ fn take_slot_down(d: *UsbDevice, dci: u8) -> bool
 fn detach(d: *UsbDevice)
     log_port(d)
     klog(": disconnected\n")
-    var dci: u8 = 0
+    var eps: [2]u8 = [0, 0]
     if d.state == DevState.Bound
-        dci = hid_kbd_detach(d.hc, d.id)
+        eps[0] = hid_kbd_detach(d.hc, d.id)
     else if d.state == DevState.Hub
-        dci = hub_detach(d.hc, d.id)
+        eps[0] = hub_detach(d.hc, d.id)
         detach_below(d)
+    else if d.state == DevState.Storage
+        eps = msc_detach(d.hc, d.id)
     d.state = DevState.Detaching
     settled(d)
     d.disable_trb = 0
     d.slot_off = false
-    if d.slot != 0 and not take_slot_down(d, dci)
+    if d.slot != 0 and not take_slot_down(d, eps)
         log_slot(d)
         klog(": command ring full: slot left enabled, its pages leaked\n")
         hid_kbd_free(d.hc, d.id)
         hub_free(d.hc, d.id)
+        msc_free(d.hc, d.id)
         leak_pages(d)
         d.slot = 0
     finish_detach(d)
@@ -535,7 +544,7 @@ fn detaching_command(d: *UsbDevice, c: CommandEvent)
         d.slot_off = completion_ok(c.code)
     else if d.slot == 0 and completion_ok(c.code) and c.slot != 0
         d.slot = c.slot
-        if not take_slot_down(d, 0)
+        if not take_slot_down(d, [0, 0])
             log_slot(d)
             klog(": command ring full: slot left enabled\n")
             d.slot = 0
@@ -554,6 +563,8 @@ fn controller_died(hc: u8)
             let _ = hid_kbd_detach(hc, id)
         else if d.state == DevState.Hub
             let _ = hub_detach(hc, id)
+        else if d.state == DevState.Storage
+            let _ = msc_detach(hc, id)
         if d.state != DevState.Empty
             d.state = DevState.Lost
 
@@ -736,7 +747,8 @@ fn got_config(d: *UsbDevice, b: [u8])
     control_nodata(d, setup_set_configuration(d.config_value), DevState.SettingConfig)
 
 # SET_CONFIGURATION done. The configuration read is still in the buffer:
-# a HID boot keyboard or a hub in it takes the device.
+# a HID boot keyboard, a hub or a mass-storage stick in it takes the
+# device.
 fn configured(d: *UsbDevice)
     d.state = DevState.Configured
     log_slot(d)
@@ -751,6 +763,12 @@ fn configured(d: *UsbDevice)
     let h = HubAttach { hc: d.hc, slot: d.slot, dev: d.id, speed: d.speed, place: d.place, in_ctx: d.in_ctx, ep0: @d.ep0 }
     if hub_attach(h, config)
         d.state = DevState.Hub
+        return
+    let m = MscAttach {
+        hc: d.hc, slot: d.slot, dev: d.id, speed: d.speed, place: d.place, in_ctx: d.in_ctx
+    }
+    if msc_attach(m, config)
+        d.state = DevState.Storage
 
 # ============================================================================
 # Events
@@ -770,6 +788,9 @@ fn on_command(hc: u8, c: CommandEvent)
         Lost => return
         Hub =>
             hub_command(hc, id, c.code)
+            return
+        Storage =>
+            msc_command(hc, id, c.code)
             return
         Bound =>
             if hid_kbd_command(hc, id, c.code) and usb_fault_armed and hc + 1 == xhci_count()
@@ -803,6 +824,9 @@ fn on_transfer(hc: u8, x: TransferEvent, from_user: bool) -> bool
             Attached(p) => attach_below(d, p)
             Gone(port) => gone_below(d, port)
             Quiet => pass
+        return false
+    if d.state == DevState.Storage
+        msc_transfer(hc, x)
         return false
     if x.dci != DCI_EP0
         return false
@@ -932,6 +956,9 @@ fn usb_init_quiet(mode: UsbIrqMode) -> Result<u8, XhciError>
 pub fn usb_boot(fault: bool, irq: UsbIrqMode)
     # Armed first: a keyboard can be ready before usb_init returns.
     usb_fault_armed = fault
+    # A boot stick found from here on carries the panic's crash ring
+    # (docs/CRASH_EXPORT.md "The boot stick").
+    crash_usb_install()
     match usb_init(irq)
         Ok(_) => klog("  [OK] USB (xHCI)\n")
         Err(e) =>
