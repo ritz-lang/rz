@@ -1,0 +1,113 @@
+# projects/ssh/lib/target.ritz - what one `ssh` invocation connects to
+#
+# Joins the command line with the ssh_config options it gave into the host,
+# port, user, known_hosts file and policies a connection uses. A flag
+# outranks the same option given with -o, and -o outranks ~/.ssh/config,
+# because OpenSSH reads them in that order and the first value wins.
+
+import ritzlib.fs { is_file, path_join }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import ssh.cli { Invocation, TtyRequest }
+import ssh.config {
+    Config, Resolved, StrictHostKeyChecking, UserSource, Warning, config_new
+}
+import ssh.known_hosts { DEFAULT_PORT }
+
+const KNOWN_HOSTS: StrView = ".ssh/known_hosts"
+const SSH_DIR: StrView = ".ssh"
+const USER_CONFIG: StrView = "config"
+
+# Why the options cannot be used. A ConfigError views the Config's text,
+# which is gone when configure returns its Err, so it is described first.
+pub enum TargetError
+    BadOption(String)           # an -o line or ~/.ssh/config refused, described
+    UnknownOption(String)       # a -o keyword this client does not know
+
+impl TargetError
+    # The error as one line, without the program name.
+    pub fn describe(self: TargetError) -> String
+        match self
+            BadOption(text) => text
+            UnknownOption(keyword) =>
+                var out: String = string_new()
+                format_into(@&out, "Bad configuration option: {keyword.as_view()}")
+                out
+
+# The Config holding `inv`'s -o options, then `home`'s ~/.ssh/config when
+# it exists. `home` is what `~` means. An unknown keyword is an error on the
+# command line, as OpenSSH has it, and ignored in the file; a malformed value
+# is an error in either.
+pub fn configure(inv: @Invocation, home: StrView) -> Result<Config, TargetError>
+    var config: Config = config_new(home)
+    for i in 0..inv.options.len
+        match config.add_option(inv.options[i])
+            Ok(_) => pass
+            Err(e) => return Err(TargetError.BadOption(e.describe()))
+    match config.warning(0)
+        Some(w) => return Err(TargetError.UnknownOption(string_from(w.keyword)))
+        None => pass
+    let ssh_dir: String = path_join(home, SSH_DIR)
+    let user_config: String = path_join(ssh_dir.as_view(), USER_CONFIG)
+    if is_file(user_config.as_view())
+        match config.add_file(user_config.as_view(), ssh_dir.as_view())
+            Ok(_) => pass
+            Err(e) => return Err(TargetError.BadOption(e.describe()))
+    Ok(config)
+
+# Where to connect and how. Text fields view the Invocation and the Config
+# it was made from, which must outlive it.
+pub struct Target
+    host: StrView                   # HostName, else the destination's host
+    port: i64
+    user: StrView
+    known_hosts: String             # UserKnownHostsFile, else ~/.ssh/known_hosts
+    checking: StrictHostKeyChecking
+    batch: bool                     # never prompt
+    identity_files: Vec<StrView>    # -i, then IdentityFile
+    identities_only: bool
+    preferred_authentications: Option<StrView>
+    password_prompts: Option<i64>   # NumberOfPasswordPrompts
+    tty: TtyRequest
+    verbosity: i64
+
+impl Target
+    # The target `inv` names under `config`. `home` and `local_user` are this
+    # machine's: the defaults for known_hosts and the login. A destination's
+    # `user@` counts as a -l.
+    pub fn of(inv: @Invocation, config: @Config, home: StrView, local_user: StrView) -> Target
+        let source: UserSource = match inv.login
+            Some(u) => UserSource.Explicit(u)
+            None => UserSource.Local(local_user)
+        let r: Resolved = config.resolve(inv.host, source)
+        let port: i64 = match inv.port
+            Some(p) => p
+            None => r.port().unwrap_or(DEFAULT_PORT)
+        let known_hosts: String = match r.user_known_hosts_file()
+            Some(path) => string_from(path)
+            None => path_join(home, KNOWN_HOSTS)
+        var identities: Vec<StrView> = vec_new<StrView>()
+        for i in 0..inv.identity_files.len
+            identities.push(inv.identity_files[i])
+        for i in 0..r.identity_file_count()
+            match r.identity_file(i)
+                Some(file) => identities.push(file)
+                None => pass
+        Target {
+            host: r.hostname().unwrap_or(inv.host),
+            port: port,
+            user: r.user().unwrap_or(local_user),
+            known_hosts: known_hosts,
+            checking: r.strict_host_key_checking().unwrap_or(StrictHostKeyChecking.Ask),
+            batch: r.batch_mode().unwrap_or(false),
+            identity_files: identities,
+            identities_only: r.identities_only().unwrap_or(false),
+            preferred_authentications: r.preferred_authentications(),
+            password_prompts: r.number_of_password_prompts(),
+            tty: inv.tty,
+            verbosity: inv.verbosity
+        }

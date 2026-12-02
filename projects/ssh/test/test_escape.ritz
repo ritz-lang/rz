@@ -1,0 +1,91 @@
+# projects/ssh/test/test_escape.ritz - the `~` escape filter
+#
+# The expected steps are OpenSSH's (clientloop.c, process_escapes): an escape
+# is recognised only at the start of the session or after CR or LF, `~~` sends
+# one `~`, and any other byte after `~` is sent with the `~` in front.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { span_from_strview, span_from_vec }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { buf_eq }
+
+import ssh.escape { ESCAPE_HELP, EscapeFilter, EscapeStep }
+
+# The bytes a filter sends for `typed`, stopping at a Disconnect. A Help
+# sends nothing; a step that needs a byte not typed yet sends nothing yet.
+fn sent(typed: StrView) -> Vec<u8>
+    var filter: EscapeFilter = EscapeFilter.new()
+    var out: Vec<u8> = vec_new<u8>()
+    for b in typed
+        match filter.step(b)
+            Pass => out.push(b)
+            PassWithEscape =>
+                out.push('~')
+                out.push(b)
+            Hold => pass
+            Help => pass
+            Disconnect => return out
+    out
+
+# The step the last byte of `typed` produces.
+fn last_step(typed: StrView) -> EscapeStep
+    var filter: EscapeFilter = EscapeFilter.new()
+    var step: EscapeStep = EscapeStep.Pass
+    for b in typed
+        step = filter.step(b)
+    step
+
+[[test_helper]]
+fn sends(typed: StrView, expected: StrView) -> bool
+    let out: Vec<u8> = sent(typed)
+    assert buf_eq(span_from_vec<u8>(@out), span_from_strview(expected)), "the bytes sent"
+    true
+
+[[test]]
+fn test_escape_ordinary_text_passes_through() -> i32
+    assert sends("ls -l\r", "ls -l\r"), "a command line"
+    assert sends("a~b", "a~b"), "a tilde inside a line is text"
+    0
+
+[[test]]
+fn test_escape_dot_disconnects_at_line_start_only() -> i32
+    assert last_step("~.") == EscapeStep.Disconnect, "the session's first bytes"
+    assert last_step("ls\r~.") == EscapeStep.Disconnect, "after CR"
+    assert last_step("ls\n~.") == EscapeStep.Disconnect, "after LF"
+    assert last_step("ls~.") == EscapeStep.Pass, "mid-line"
+    assert sends("ls\r~.after", "ls\r"), "nothing after the disconnect is sent"
+    0
+
+[[test]]
+fn test_escape_question_mark_asks_for_help_and_stays_at_line_start() -> i32
+    assert last_step("~?") == EscapeStep.Help, "help"
+    assert last_step("~?~.") == EscapeStep.Disconnect, "an escape right after help"
+    assert sends("~?x", "x"), "help sends nothing"
+    0
+
+[[test]]
+fn test_escape_tilde_is_held_until_the_next_byte() -> i32
+    assert last_step("~") == EscapeStep.Hold, "first byte"
+    assert last_step("x\r~") == EscapeStep.Hold, "after CR"
+    0
+
+[[test]]
+fn test_escape_double_tilde_sends_one_tilde_and_ends_the_line_start() -> i32
+    assert sends("~~", "~"), "one tilde"
+    assert sends("~~.", "~."), "the dot after it is text"
+    0
+
+[[test]]
+fn test_escape_unknown_byte_is_sent_with_its_tilde() -> i32
+    assert last_step("~x") == EscapeStep.PassWithEscape, "the step"
+    assert sends("~x~.", "~x~."), "line start ends after the pair"
+    assert sends("~\r~.", "~\r"), "a CR after the tilde starts a new line"
+    0
+
+[[test]]
+fn test_escape_help_text_names_each_escape() -> i32
+    assert ESCAPE_HELP.contains("~."), "disconnect"
+    assert ESCAPE_HELP.contains("~?"), "help"
+    assert ESCAPE_HELP.contains("~~"), "a literal tilde"
+    assert ESCAPE_HELP.ends_with("\r\n"), "lines end in CRLF: the terminal is raw"
+    0

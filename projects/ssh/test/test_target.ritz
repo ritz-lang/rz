@@ -1,0 +1,138 @@
+# projects/ssh/test/test_target.ritz - what one ssh invocation connects to
+#
+# Precedence is OpenSSH's for what this client reads: a command-line flag
+# outranks the same option given with -o, -o outranks the defaults, and -i
+# identities come before IdentityFile ones.
+
+import ritzlib.argspec { ArgSpec, ParsedArgs }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+
+import ssh.cli { Invocation, ssh_spec }
+import ssh.config { Config, StrictHostKeyChecking, config_new }
+import ssh.target { Target, TargetError, configure }
+
+const HOME: StrView = "/home/tester"
+const LOCAL_USER: StrView = "tester"
+# A home whose ~/.ssh/config sets Host alias, with an option this client
+# does not know.
+const FIXTURE_HOME: StrView = "test/fixtures/target/home"
+
+[[test_helper]]
+fn invocation(args: Span<StrView>) -> Invocation
+    let spec: ArgSpec = ssh_spec()
+    let parsed: ParsedArgs = spec.parse(args).unwrap()
+    Invocation.from_args(@parsed).unwrap()
+
+# The Config an invocation's -o options and `home`'s ~/.ssh/config make.
+# Fails the calling test when either is refused.
+[[test_helper]]
+fn configured_in(inv: @Invocation, home: StrView) -> Config
+    match configure(inv, home)
+        Ok(config) => config
+        Err(e) =>
+            eprint("{e.describe().as_view()}\n")
+            assert false, "the options are accepted"
+            config_new(home)
+
+[[test_helper]]
+fn configured(inv: @Invocation) -> Config
+    configured_in(inv, HOME)
+
+[[test]]
+fn test_target_defaults_for_a_bare_host() -> i32
+    let args: [1]StrView = ["example.com"]
+    let inv: Invocation = invocation(@args)
+    let config: Config = configured(@inv)
+    let t: Target = Target.of(@inv, @config, HOME, LOCAL_USER)
+    assert t.host.eq("example.com"), "the destination"
+    assert t.port == 22, "ssh's port"
+    assert t.user.eq(LOCAL_USER), "the local user"
+    assert t.known_hosts.as_view().eq("/home/tester/.ssh/known_hosts"), "the user's known_hosts"
+    assert t.checking == StrictHostKeyChecking.Ask, "OpenSSH asks by default"
+    assert not t.batch, "prompts are allowed"
+    assert t.identity_files.len == 0, "no identities named"
+    0
+
+[[test]]
+fn test_target_reads_the_options() -> i32
+    let args: [10]StrView = [
+        "-o", "HostName=10.0.0.5", "-o", "Port=2200", "-o", "UserKnownHostsFile=~/kh",
+        "-o", "StrictHostKeyChecking=accept-new", "-oBatchMode=yes", "alias"
+    ]
+    let inv: Invocation = invocation(@args)
+    let config: Config = configured(@inv)
+    let t: Target = Target.of(@inv, @config, HOME, LOCAL_USER)
+    assert t.host.eq("10.0.0.5"), "HostName replaces the alias"
+    assert t.port == 2200, "-o Port"
+    assert t.known_hosts.as_view().eq("/home/tester/kh"), "UserKnownHostsFile, ~ expanded"
+    assert t.checking == StrictHostKeyChecking.AcceptNew, "the checking policy"
+    assert t.batch, "BatchMode"
+    0
+
+[[test]]
+fn test_target_flags_outrank_their_options() -> i32
+    let args: [9]StrView = ["-p", "2022", "-o", "Port=2200", "-l", "root", "-o", "User=bob", "alice@h"]
+    let inv: Invocation = invocation(@args)
+    let config: Config = configured(@inv)
+    let t: Target = Target.of(@inv, @config, HOME, LOCAL_USER)
+    assert t.port == 2022, "-p beats -o Port"
+    assert t.user.eq("root"), "-l beats -o User and the destination's user"
+    0
+
+[[test]]
+fn test_target_user_option_applies_without_a_login() -> i32
+    let args: [3]StrView = ["-o", "User=bob", "h"]
+    let inv: Invocation = invocation(@args)
+    let config: Config = configured(@inv)
+    let t: Target = Target.of(@inv, @config, HOME, LOCAL_USER)
+    assert t.user.eq("bob"), "-o User replaces the local user"
+    0
+
+[[test]]
+fn test_target_identities_from_flags_come_first() -> i32
+    let args: [7]StrView = ["-o", "IdentityFile=~/.ssh/cfg", "-i", "a", "-i", "b", "h"]
+    let inv: Invocation = invocation(@args)
+    let config: Config = configured(@inv)
+    let t: Target = Target.of(@inv, @config, HOME, LOCAL_USER)
+    assert t.identity_files.len == 3, "every identity"
+    assert t.identity_files[0].eq("a"), "-i first"
+    assert t.identity_files[1].eq("b"), "in order"
+    assert t.identity_files[2].eq("~/.ssh/cfg"), "then IdentityFile"
+    0
+
+[[test]]
+fn test_configure_refuses_a_bad_or_unknown_option() -> i32
+    let bad: [3]StrView = ["-o", "Port=zero", "h"]
+    let unknown: [3]StrView = ["-o", "Bogus=1", "h"]
+    let bad_inv: Invocation = invocation(@bad)
+    let unknown_inv: Invocation = invocation(@unknown)
+    match configure(@bad_inv, HOME)
+        Ok(_) =>
+            assert false, "Port=zero is refused"
+        Err(e) =>
+            assert e.describe().as_view().contains("zero"), "names the value"
+    match configure(@unknown_inv, HOME)
+        Ok(_) =>
+            assert false, "an unknown keyword is fatal on the command line, as OpenSSH"
+        Err(e) =>
+            assert e.describe().as_view().eq("Bad configuration option: Bogus"), "OpenSSH's wording"
+    0
+
+[[test]]
+fn test_target_reads_the_user_config_after_the_options() -> i32
+    let plain: [1]StrView = ["alias"]
+    let overridden: [5]StrView = ["-o", "Port=2022", "-o", "HostName=10.1.1.1", "bob@alias"]
+    let plain_inv: Invocation = invocation(@plain)
+    let over_inv: Invocation = invocation(@overridden)
+    let plain_config: Config = configured_in(@plain_inv, FIXTURE_HOME)
+    let over_config: Config = configured_in(@over_inv, FIXTURE_HOME)
+    let from_file: Target = Target.of(@plain_inv, @plain_config, FIXTURE_HOME, LOCAL_USER)
+    let from_flags: Target = Target.of(@over_inv, @over_config, FIXTURE_HOME, LOCAL_USER)
+    assert from_file.host.eq("10.9.8.7"), "the file's HostName"
+    assert from_file.port == 2201, "the file's Port"
+    assert from_file.user.eq("fileuser"), "the file's User"
+    assert from_flags.host.eq("10.1.1.1"), "-o HostName beats the file"
+    assert from_flags.port == 2022, "-o Port beats the file"
+    assert from_flags.user.eq("bob"), "the destination's user beats the file"
+    0

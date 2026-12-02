@@ -3868,6 +3868,7 @@ struct Datagram
 |--------|-----------|-------------|
 | `s.connect(addr, port)` | `fn(addr: StrView, port: i32) -> Result<(), Errno>` | Connect; `Err(Inval)` for a bad address, else `Err(errno)` |
 | `s.connect_timeout(addr, port, timeout_ms)` | `fn(addr: StrView, port: i32, timeout_ms: i32) -> Result<(), Errno>` | Connect within `timeout_ms`; `Err(Inval)` bad address, `Err(TimedOut)`, else `Err(errno)` |
+| `s.connect_to_blocking(@to)` | `fn(to: @SocketAddr) -> Result<(), Errno>` | Connect to a `SocketAddr`, as long as connect(2) waits; `Err(Inval)` for IPv6, else `Err(errno)` |
 | `s.connect_to(@to, timeout_ms)` | `fn(to: @SocketAddr, timeout_ms: i32) -> Result<(), Errno>` | Connect to a `SocketAddr` within `timeout_ms`; `Err(Inval)` for IPv6, `Err(TimedOut)`, else `Err(errno)` |
 | `s.send_all(data)` | `fn(data: Span<u8>) -> Result<i64, Errno>` | Send every byte (retries short writes and EINTR) |
 | `s.send_str(s)` | `fn(s: StrView) -> Result<i64, Errno>` | `s.send_all` for text |
@@ -4445,7 +4446,6 @@ cover). To run a program and read its output, use `spawn`.
 | `process_id` | `fn() -> i32` | getpid(2) |
 | `parent_process_id` | `fn() -> i32` | getppid(2). Linux |
 | `user_id` | `fn() -> u32` | `ritzlib.os.user`'s (re-exported): getuid(2) on Linux; 0 on Harland, which has no users |
-| `new_session` | `fn() -> Result<i32, Errno>` | setsid(2): a new session and process group led by this process, with no controlling terminal; `Ok(the session id)`, `Err(Perm)` for a group leader. A child about to take a pty as its terminal calls it first. Linux |
 
 **SigSet** (AGAST #4691): signals 1..64 as the kernel's mask. `sigset_empty()`,
 `sigset_of(sig)`; `s.add(sig)` (outside 1..64 is ignored), `s.contains(sig)`.
@@ -4503,6 +4503,7 @@ close-on-exec. A file fd is a stream on Linux only (Harland: `Err(BadF)`).
 | `memory_limit` | `fn(self: @&Command, bytes: i64)` | Cap the child's address space (RLIMIT_AS, soft and hard) before it execs; a child that reaches it fails its next allocation. Linux only: Harland's `spawn` is `Err(NoSys)` with a limit set, so a capped child never runs uncapped |
 | `environment` | `fn(self: @&Command, entries: Span<StrView>)` | Give the child exactly `entries` (`"KEY=VALUE"` views, alive until the spawn) as its environment instead of ours. Linux only: Harland's `spawn` is `Err(NoSys)` when set, since its spawn gives every process the kernel's environment |
 | `trace` | `fn(self: @&Command)` | Start the child under Harland's debug stub (`spawn_traced`): it stops before its first instruction for the debugger on COM2 (`projects/rdb/DESIGN.md`). Harland only: Linux's `spawn` is `Err(NoSys)` once traced; Harland's is `Err(Again)` while another program is traced |
+| `controlling_terminal` | `fn(self: @&Command)` | Start the child in a session of its own with its stdin, which must be a terminal (a pty's slave), as its controlling terminal, so it gets the terminal's signals (SIGWINCH, Ctrl-C). A stdin that is not a terminal makes the child exit 127. Linux only: Harland's `spawn` is `Err(NoSys)` with it set |
 | `spawn` | `fn(self: @Command) -> Result<Child, Errno>` | Start it: `Err(NoEnt)`, `Err(Acces)` for a program that can't run or a directory (Linux checks before forking), `Err(BadF)` for a closed stream fd |
 | `pid` | `fn(self: @Child) -> i32` | The child's process id |
 | `wait` | `fn(self: @&Child) -> Result<i32, Errno>` | Sleep until it exits: its exit code, 128 + n if signal n killed it; `Err(Child)` the second time |
@@ -4700,7 +4701,8 @@ session (AGAST #5299) is its first user.
 | `tcsetattr` | `fn(fd: i32, t: @Termios, when: TcsetWhen) -> Result<(), Errno>` | Linux: set them: `TcsetWhen.Now` (TCSETS), `.Drain` after pending output (TCSETSW), `.Flush` after a drain, discarding unread input (TCSETSF) |
 | `get_winsize` | `fn(fd: i32) -> Result<Winsize, Errno>` | Rows and columns of the terminal on `fd` (Linux TIOCGWINSZ; Harland a pty's own, the console 24x80) |
 | `set_winsize` | `fn(fd: i32, ws: @Winsize) -> Result<(), Errno>` | Set them (Linux TIOCSWINSZ; on a pty master the slave's foreground group gets SIGWINCH. Harland: the pty's own; no signal yet) |
-| `make_controlling_tty` | `fn(fd: i32) -> Result<(), Errno>` | Linux: make the terminal on `fd` this process's controlling terminal (TIOCSCTTY); a session leader with none only (`ritzlib.process`'s `new_session`), else `Err(Perm)` |
+| `new_session` | `fn() -> Result<i32, Errno>` | setsid(2): a new session and process group led by this process, with no controlling terminal; `Ok(the session id)`, `Err(Perm)` for a group leader. A child about to take a pty as its terminal calls it first. Linux |
+| `make_controlling_tty` | `fn(fd: i32) -> Result<(), Errno>` | Linux: make the terminal on `fd` this process's controlling terminal (TIOCSCTTY); a session leader with none only (`new_session`), else `Err(Perm)` |
 | `pty_open` | `fn() -> Result<Pty, Errno>` | A new pseudo-terminal pair, both ends owned by the caller: `Pty { master: Fd, slave: Fd, number: u32 }`. On Linux the slave is opened on demand by `pty.open_slave()` (`slave` is closed until then); on Harland both ends are already open. AGAST #4819, #5300 |
 
 **Methods** (`impl Pty`; call `pty.method(...)`):
@@ -4839,6 +4841,7 @@ went with that shape of `main` (AGAST #204).
 | `spec.switch` | `fn(short: u8, long: StrView, help: StrView)` | Boolean option (`short` 0 / `long` `""` to omit a form) |
 | `spec.option` | `fn(short: u8, long: StrView, value_name: StrView, help: StrView, default: Option<StrView>)` | Option taking a value |
 | `spec.positionals` | `fn(name: StrView, help: StrView, min: i64, max: i64)` | Accept min..max positionals (`ARGS_UNLIMITED` = no max); none without this call |
+| `spec.stop_at_positional` | `fn()` | The first positional ends the options: it and everything after it (`-x`, `--` too) are positionals, for a command that runs another command (getopt's leading `+`) |
 | `spec.find` | `fn(name: StrView) -> Option<i64>` | Index of an option |
 | `spec.parse` | `fn(args: Span<StrView>) -> Result<ParsedArgs, ArgError>` | Parse |
 | `spec.print_help` | `fn()` | Usage, options and arguments on stdout |
@@ -4850,7 +4853,9 @@ went with that shape of `main` (AGAST #204).
 |--------|-----------|-------------|
 | `p.switch` | `fn(name: StrView) -> bool` | Switch given? (false for value options) |
 | `p.is_set` | `fn(name: StrView) -> bool` | Option given at all? |
-| `p.value` | `fn(name: StrView) -> Option<StrView>` | Given value, else default, else None |
+| `p.value` | `fn(name: StrView) -> Option<StrView>` | Given value (the last, when repeated), else default, else None |
+| `p.values` | `fn(name: StrView) -> Vec<StrView>` | Every value given for a repeatable option, in order; no default, empty for a switch or unknown name |
+| `p.count` | `fn(name: StrView) -> i64` | How many times the option was given (`-vvv` is 3); 0 for an unknown name |
 | `p.int` | `fn(name: StrView) -> Result<i64, ArgError>` | `p.value(name)` as an i64 |
 | `p.positional` | `fn(i: i64) -> Option<StrView>` | i-th positional |
 | `p.positionals` | `fn() -> Span<StrView>` | All positionals |

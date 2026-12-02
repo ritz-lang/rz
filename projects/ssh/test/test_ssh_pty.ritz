@@ -1,0 +1,276 @@
+# projects/ssh/test/test_ssh_pty.ritz - an interactive `ssh` on a terminal
+#
+# Our built `ssh` runs on a pseudo-terminal as its controlling terminal,
+# against a throwaway sshd on 127.0.0.1 that authorizes a generated key, and
+# the test types into it: a shell command whose output only the remote shell
+# can produce, `~?` and `~.`, and a resize the remote `stty` must see. The
+# local terminal's attributes must be what they were once ssh has exited.
+#
+# The typing tests run sshd with `PermitTTY no`: ssh still asks for a pty,
+# so its own terminal is raw and the escapes are live, and the server's
+# refusal is the one OpenSSH reports. A non-root sshd cannot always give a
+# pty away (a pts whose group it cannot set, in a user namespace), so the
+# remote-pty test reports SKIPPED with that reason where the server closes
+# the session for it. Without sshd every test reports SKIPPED, never a pass.
+
+import ritzlib.fd { Fd }
+import ritzlib.fs { mkdir, remove_dir_all, write_file }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.span { span_empty, span_from_ptr }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.result { Result }
+import ritzlib.sys { ECHO, ICANON, Termios, Winsize }
+import ritzlib.term { Pty, pty_open, set_winsize, tcgetattr }
+import ritzlib.testlib { exec_capture, sandbox_path }
+import ritzlib.timedread { TimedRead, read_timeout }
+import ritzlib.timer { now_millis }
+
+import test.support.sshd {
+    PRIVATE_DIR_MODE, Sshd, connect, find_tool, missing, path_in, publickey_auth,
+    read_text, start_sshd
+}
+
+const SKIP_STATUS: i32 = 77
+const WAIT_MS: i64 = 10000
+const SSH: StrView = "build/debug/ssh"
+
+# Our ssh on a pty, and everything it printed so far.
+struct PtyChild
+    child: Child
+    pty: Pty
+    before: Termios             # the terminal's attributes before ssh ran
+    seen: String
+
+# A scratch directory with a running sshd, a client key it authorizes and
+# a known_hosts that already trusts it; removed when this drops.
+struct Scene
+    dir: String
+    sshd: Sshd
+    key: String
+    known_hosts: String
+
+impl Drop for Scene
+    fn drop(self: @&Scene)
+        remove_dir_all(self.dir.as_view())
+
+[[test_helper]]
+fn scene_or_skip(name: StrView, permit_tty: bool) -> Option<Scene>
+    let sshd_path: String = match find_tool("sshd", "/usr/sbin/sshd")
+        Some(path) => path
+        None =>
+            missing("sshd")
+            return None
+    let keygen: String = match find_tool("ssh-keygen", "/usr/bin/ssh-keygen")
+        Some(path) => path
+        None =>
+            missing("ssh-keygen")
+            return None
+    let dir: String = sandbox_path(name, "")
+    remove_dir_all(dir.as_view())
+    assert mkdir(dir.as_view(), PRIVATE_DIR_MODE).is_ok(), "the scratch directory"
+    let key: String = path_in(dir.as_view(), "id_ed25519")
+    let key_args: [7]StrView = ["-q", "-t", "ed25519", "-N", "", "-f", key.as_view()]
+    match exec_capture(keygen.as_view(), @key_args, span_empty<StrView>(), "")
+        Ok(made) =>
+            assert made.status.exit_code == 0, "the client key is made"
+        Err(_) =>
+            assert false, "ssh-keygen runs"
+    let authorized: String = path_in(dir.as_view(), "id_ed25519.pub")
+    var auth: String = publickey_auth(authorized.as_view())
+    if not permit_tty
+        auth.push_str("PermitTTY no\n")
+    let sshd: Sshd = start_sshd(dir.as_view(), sshd_path.as_view(), keygen.as_view(),
+                                auth.as_view())
+    match connect(sshd.port)
+        Some(probe) =>
+            var socket = probe
+            socket.close()
+        None =>
+            assert false, "sshd listens"
+    let host_pub: String = read_text(path_in(dir.as_view(), "host_ed25519.pub").as_view())
+    let known_hosts: String = path_in(dir.as_view(), "known_hosts")
+    var line: String = string_new()
+    format_into(@&line, "[127.0.0.1]:{sshd.port} {host_pub.as_view()}")
+    assert write_file(known_hosts.as_view(), line.as_view()).is_ok(), "known_hosts is planted"
+    Some(Scene { dir: dir, sshd: sshd, key: key, known_hosts: known_hosts })
+
+# Start `ssh -i key -p port 127.0.0.1`, a login shell, on a 24x80 pty.
+[[test_helper]]
+fn spawn_ssh(scene: @Scene) -> Option<PtyChild>
+    var pty: Pty = match pty_open()
+        Ok(opened) => opened
+        Err(_) =>
+            assert false, "a pty opens"
+            return None
+    let size: Winsize = Winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 }
+    assert set_winsize(pty.master.raw(), @size).is_ok(), "the pty has a size"
+    let before: Termios = tcgetattr(pty.master.raw()).unwrap()
+    let user: StrView = env_get("USER").unwrap_or("root")
+    var home: String = string_new()
+    format_into(@&home, "HOME={scene.dir.as_view()}")
+    var user_env: String = string_new()
+    format_into(@&user_env, "USER={user}")
+    var known: String = string_new()
+    format_into(@&known, "UserKnownHostsFile={scene.known_hosts.as_view()}")
+    var port: String = string_new()
+    format_into(@&port, "{scene.sshd.port}")
+    let args: [15]StrView = [
+        "env", "-i", home.as_view(), user_env.as_view(), "TERM=xterm", SSH,
+        "-o", "StrictHostKeyChecking=yes", "-o", known.as_view(),
+        "-i", scene.key.as_view(), "-p", port.as_view(), "127.0.0.1"
+    ]
+    var slave: Fd = match pty.open_slave()
+        Ok(fd) => fd
+        Err(_) =>
+            assert false, "the pty's slave opens"
+            return None
+    var cmd: Command = command("/usr/bin/env", @args)
+    cmd.stdin_from(@slave)
+    cmd.stdout_to(@slave)
+    cmd.stderr_to(@slave)
+    cmd.controlling_terminal()
+    let started: Result<Child, Errno> = cmd.spawn()
+    match slave.close()
+        Ok(_) => pass
+        Err(_) => pass
+    match started
+        Ok(child) => Some(PtyChild { child: child, pty: pty, before: before, seen: string_new() })
+        Err(_) =>
+            assert false, "ssh starts"
+            None
+
+impl Drop for PtyChild
+    # A test that failed early leaves no ssh behind.
+    fn drop(self: @&PtyChild)
+        match self.child.try_wait()
+            Ok(found) =>
+                if found.is_none()
+                    match self.child.kill()
+                        Ok(_) => pass
+                        Err(_) => pass
+                    match self.child.wait()
+                        Ok(_) => pass
+                        Err(_) => pass
+            Err(_) => pass
+
+impl PtyChild
+    # Read what ssh printed for up to `ms`; false once the terminal closed.
+    fn pump(self: @&PtyChild, ms: i64) -> bool
+        var buf: [4096]u8
+        match read_timeout(self.pty.master.raw(), span_from_ptr<u8>(@buf[0], 4096), ms as i32)
+            Ok(got) =>
+                match got
+                    TimedRead.TimedOut => true
+                    TimedRead.Read(n) =>
+                        if n <= 0
+                            return false
+                        self.seen.push_span(span_from_ptr<u8>(@buf[0], n))
+                        true
+            Err(_) => false
+
+    # True once `needle` has been printed, within WAIT_MS.
+    fn expect(self: @&PtyChild, needle: StrView) -> bool
+        let deadline: i64 = now_millis() + WAIT_MS
+        while now_millis() < deadline
+            if self.seen.as_view().contains(needle)
+                return true
+            if not self.pump(deadline - now_millis())
+                return self.seen.as_view().contains(needle)
+        false
+
+    fn send(self: @&PtyChild, keys: StrView) -> bool
+        self.pty.master.write_str(keys).is_ok()
+
+    # ssh's exit code, waiting up to WAIT_MS while draining its output.
+    fn exit_code(self: @&PtyChild) -> Option<i32>
+        let deadline: i64 = now_millis() + WAIT_MS
+        while now_millis() < deadline
+            match self.child.try_wait()
+                Ok(found) =>
+                    match found
+                        Some(code) => return Some(code)
+                        None => pass
+                Err(_) => return None
+            self.pump(50)
+        None
+
+    # True when the terminal's line discipline is back as it was.
+    fn terminal_restored(self: @PtyChild) -> bool
+        match tcgetattr(self.pty.master.raw())
+            Ok(now) =>
+                let mask: u32 = ICANON | ECHO
+                (now.c_lflag & mask) == (self.before.c_lflag & mask)
+            Err(_) => false
+
+[[test]]
+fn test_ssh_terminal_session_runs_a_typed_command_and_exits_with_its_status() -> i32
+    let scene: Scene = match scene_or_skip("ssh_pty_shell", false)
+        Some(s) => s
+        None => return SKIP_STATUS
+    var child: PtyChild = match spawn_ssh(@scene)
+        Some(c) => c
+        None => return 1
+    assert child.expect("PTY allocation request failed"), "the refusal is reported"
+    assert child.send("echo ritz-$((6*7))\n"), "typing reaches ssh"
+    assert child.expect("ritz-42"), "the remote shell ran the command"
+    assert child.send("exit 3\n"), "typing reaches ssh"
+    match child.exit_code()
+        Some(code) =>
+            assert code == 3, "ssh exits with the shell's status"
+        None =>
+            assert false, "ssh exits"
+    assert child.terminal_restored(), "the terminal is restored"
+    0
+
+[[test]]
+fn test_ssh_pty_resize_reaches_the_remote_terminal() -> i32
+    let scene: Scene = match scene_or_skip("ssh_pty_resize", true)
+        Some(s) => s
+        None => return SKIP_STATUS
+    var child: PtyChild = match spawn_ssh(@scene)
+        Some(c) => c
+        None => return 1
+    assert child.send("echo ready-$((1+1))\n"), "typing reaches ssh"
+    if not child.expect("ready-2")
+        if child.seen.as_view().contains("closed by remote host")
+            eprint("SKIP: this sshd cannot allocate a pty (it closes the session)\n")
+            return SKIP_STATUS
+        assert false, "the shell is up"
+    let bigger: Winsize = Winsize { ws_row: 40, ws_col: 100, ws_xpixel: 0, ws_ypixel: 0 }
+    assert set_winsize(child.pty.master.raw(), @bigger).is_ok(), "the terminal is resized"
+    child.pump(300)
+    assert child.send("stty size\n"), "typing reaches ssh"
+    assert child.expect("40 100"), "the remote terminal has the new size"
+    assert child.send("exit\n"), "typing reaches ssh"
+    match child.exit_code()
+        Some(code) =>
+            assert code == 0, "a clean exit"
+        None =>
+            assert false, "ssh exits"
+    0
+
+[[test]]
+fn test_ssh_terminal_tilde_dot_disconnects_and_restores_the_terminal() -> i32
+    let scene: Scene = match scene_or_skip("ssh_pty_escape", false)
+        Some(s) => s
+        None => return SKIP_STATUS
+    var child: PtyChild = match spawn_ssh(@scene)
+        Some(c) => c
+        None => return 1
+    assert child.send("echo up-$((2+2))\n"), "typing reaches ssh"
+    assert child.expect("up-4"), "the shell is up"
+    assert child.send("\r~?"), "escape help"
+    assert child.expect("Supported escape sequences"), "~? prints the help"
+    assert child.send("~."), "disconnect"
+    match child.exit_code()
+        Some(code) =>
+            assert code == 255, "~. exits 255, as OpenSSH"
+        None =>
+            assert false, "ssh exits"
+    assert child.seen.as_view().contains("closed."), "says the connection closed"
+    assert child.terminal_restored(), "the terminal is restored"
+    0

@@ -37,6 +37,9 @@
 # stops before its first instruction for a debugger on COM2. It is
 # Harland-only (Linux spawn is Err(NoSys) once traced), and Harland's
 # Err(Again) while another program is traced.
+# controlling_terminal() starts the child in a session of its own with its
+# stdin, a terminal, as its controlling terminal, as a terminal emulator or
+# a test driving a program on a pty needs; also Linux-only.
 #
 # The child gets exactly fds 0-2 as set, and no other fd of the caller's: on
 # Harland a spawned child has only those; on Linux ritzlib.fd's pipe() makes
@@ -70,6 +73,7 @@ import ritzlib.result
 pub import ritzlib.errno
 import ritzlib.os.env
 import ritzlib.fs { access, is_dir }
+import ritzlib.term { make_controlling_tty, new_session }
 
 # Where the child's fds 0, 1 and 2 come from: each the caller's fd it gets.
 # Also Harland's spawn_io record (the kernel's fs/syscall.ritz SpawnStdio):
@@ -87,6 +91,7 @@ pub struct Command
     memory_limit_bytes: i64    # 0: no limit (Linux only)
     env: Option<Span<StrView>> # None: the caller's environment (Linux only)
     traced: bool               # under the debug stub (Harland only)
+    own_terminal: bool         # stdin becomes the child's controlling terminal
 
 # A started program: wait() collects its exit code, once.
 pub struct Child
@@ -103,6 +108,7 @@ pub fn command(path: StrView, args: Span<StrView>) -> Command
         memory_limit_bytes: 0,
         env: None,
         traced: false,
+        own_terminal: false,
     }
 
 # Methods (S-IMPL-1): a Command is the subject of its setup and its spawn.
@@ -139,6 +145,13 @@ impl Command
     # Err(Again) on Harland while another program is traced.
     pub fn trace(self: @&Command)
         self.traced = true
+    # Start the child in a new session with its stdin, which must be a
+    # terminal (a pty's slave, say), as its controlling terminal: it then
+    # gets the terminal's signals, SIGWINCH and Ctrl-C among them. A stdin
+    # that is not a terminal makes the child exit 127 before it execs. Linux
+    # only: spawn returns Err(NoSys) on Harland when this is set.
+    pub fn controlling_terminal(self: @&Command)
+        self.own_terminal = true
 
     # Start the program; it runs alongside the caller. Ok(the Child), or the
     # Errno it could not start with (see the module header).
@@ -154,7 +167,8 @@ impl Command
         let pathp: *u8 = path.as_ptr()
         if pathp == null
             return Err(Errno.NoMem)
-        command_start(pathp, @&argv, self.args.len, self.stdio, self.memory_limit_bytes, self.env, self.traced)
+        command_start(pathp, @&argv, self.args.len, self.stdio, self.memory_limit_bytes, self.env,
+                      self.traced, self.own_terminal)
 
 impl Child
     # The child's process id.
@@ -291,7 +305,8 @@ fn command_start(
     stdio: SpawnStdio,
     memory_limit_bytes: i64,
     env: Option<Span<StrView>>,
-    traced: bool
+    traced: bool,
+    own_terminal: bool
 ) -> Result<Child, Errno>
     if traced
         return Err(Errno.NoSys)        # no debug stub on Linux
@@ -319,6 +334,9 @@ fn command_start(
             sys_dup2(stdio.stdout, 1)
         if stdio.stderr != 2
             sys_dup2(stdio.stderr, 2)
+        if own_terminal
+            if new_session().is_err() or make_controlling_tty(0).is_err()
+                sys_exit(127)
         sys_execve(path, argv.ptrs.as_ptr(), envp.ptrs.as_ptr())
         sys_exit(127)
     Ok(Child { pid: pid, waited: false })
@@ -373,10 +391,11 @@ fn command_start(
     stdio: SpawnStdio,
     memory_limit_bytes: i64,
     env: Option<Span<StrView>>,
-    traced: bool
+    traced: bool,
+    own_terminal: bool
 ) -> Result<Child, Errno>
-    if memory_limit_bytes > 0
-        return Err(Errno.NoSys)        # no setrlimit on Harland
+    if memory_limit_bytes > 0 or own_terminal
+        return Err(Errno.NoSys)        # no setrlimit or TIOCSCTTY on Harland
     if env.is_some()
         return Err(Errno.NoSys)        # spawn_io takes no environment
     var rec: SpawnStdio = stdio

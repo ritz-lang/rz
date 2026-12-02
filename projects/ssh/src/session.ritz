@@ -1,0 +1,380 @@
+# projects/ssh/src/session.ritz - the session after authentication
+#
+# Opens one session channel and runs the user's shell or command on it, as
+# the plan says: with a pseudo-terminal, the local terminal in raw mode,
+# window-size changes forwarded and the `~` escapes read from what the user
+# types. One poll(2) loop multiplexes the socket, stdin and a signalfd for
+# SIGWINCH. The exit code is the remote command's (connection/exit.ritz),
+# or EXIT_CONNECTION_FAILED when the session ends without one.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, POLLERR, POLLHUP, POLLIN, PollFd, fd_stderr, fd_stdin, fd_stdout, poll }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.net { Socket }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
+import ritzlib.process { SIGNALFD_CLOEXEC, SIGNALFD_NONBLOCK, SigSet, sigset_of, signalfd_read }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { SIGWINCH, Winsize }
+import ritzlib.term { get_winsize }
+import ritzlib.termsession { TermSession, term_enter_raw }
+import ritzlib.timer { now_millis }
+
+import ssh.agent { Agent }
+import ssh.cli { EXIT_CONNECTION_FAILED }
+import ssh.client { Client, ClientError, ClientEvent }
+import ssh.connection {
+    ChannelEvent, ChannelId, Connection, ConnectionError, RequestKind,
+    sends_env_by_default
+}
+import ssh.connection.modes { PtyRequest, TermSize, TerminalModes }
+import ssh.escape { ESCAPE_CHAR, ESCAPE_HELP, EscapeFilter, EscapeStep }
+import ssh.target { Target }
+
+import connect { SystemRng }
+
+const STDIN: i32 = 0
+const READ_BYTES: i64 = 16384
+const NO_TIMEOUT: i32 = -1
+# The size a pty gets when stdin is not a terminal (-tt on a pipe).
+const DEFAULT_COLS: u32 = 80
+const DEFAULT_ROWS: u32 = 24
+
+# What to run once authenticated.
+pub struct SessionPlan
+    command: Option<String>     # the exec line; None runs the login shell
+    pty: bool                   # ask for a pseudo-terminal
+    escapes: bool               # a pty on a local terminal: raw mode and `~`
+
+# Where the session is.
+struct SessionState
+    channel: ChannelId
+    exit_status: Option<i32>    # the remote command's, once exit-status came
+    started: bool               # the shell or exec request was accepted
+    stdin_open: bool
+    escape: EscapeFilter
+    raw: Option<TermSession>    # restores the terminal when dropped
+    finished: Option<i32>       # the exit code, once the channel closed
+    incoming: Vec<u8>           # one socket read
+    typed: Vec<u8>              # one stdin read, READ_BYTES long
+
+# Why a session stopped before its channel closed.
+enum SessionEnd
+    ClosedByRemote              # the server shut the TCP connection
+    Lost                        # the socket failed
+    EscapeDisconnect            # the user typed `~.`
+    Poll(Errno)
+    Client(ClientError)
+    Channel(ConnectionError)
+    OpenRefused(String)         # the server's description
+    Refused(RequestKind)        # the shell or exec request
+    Disconnected(String)        # the server's SSH_MSG_DISCONNECT description
+
+impl SessionEnd
+    # The line ssh prints for it, in OpenSSH's words where it has them.
+    fn describe(self: SessionEnd, target: @Target) -> String
+        var out: String = string_new()
+        match self
+            ClosedByRemote =>
+                format_into(@&out, "Connection to {target.host} closed by remote host.")
+            Lost => format_into(@&out, "ssh: the connection was lost")
+            EscapeDisconnect => format_into(@&out, "Connection to {target.host} closed.")
+            Poll(e) => format_into(@&out, "ssh: poll: {e.message()}")
+            Client(e) => format_into(@&out, "ssh: {e.describe().as_view()}")
+            Channel(e) => format_into(@&out, "ssh: {e.describe()}")
+            OpenRefused(text) =>
+                format_into(@&out, "ssh: the server refused the session: {text.as_view()}")
+            Refused(request) => format_into(@&out, "ssh: the server refused {request.name()}")
+            Disconnected(text) =>
+                format_into(@&out, "Received disconnect from {target.host} port {target.port}: ")
+                format_into(@&out, "{text.as_view()}")
+        out
+
+# Run `plan` on an authenticated client. Returns the exit code: the remote
+# command's, or EXIT_CONNECTION_FAILED when the session ends without one.
+pub fn run_session<A: Agent>(connection: @&Socket, client: @&Client<SystemRng, A>,
+                             target: @Target, plan: @SessionPlan) -> i32
+    let channel: ChannelId = match client.channels().open_session()
+        Ok(value) => value
+        Err(error) => return stopped(SessionEnd.Channel(error), target)
+    var state: SessionState = SessionState {
+        channel: channel,
+        exit_status: None,
+        started: false,
+        stdin_open: true,
+        escape: EscapeFilter.new(),
+        raw: None,
+        finished: None,
+        incoming: vec_new<u8>(),
+        typed: vec_zeroed<u8>(READ_BYTES)
+    }
+    var winch: Option<Fd> = None
+    if plan.pty
+        winch = window_signals()
+    loop
+        match flush(connection, client)
+            Ok(_) => pass
+            Err(end) =>
+                state.raw = None            # the terminal back before the message
+                return stopped(end, target)
+        match state.finished
+            Some(code) => return code
+            None => pass
+        match wait_and_serve(connection, client, plan, @&state, @winch)
+            Ok(_) => pass
+            Err(end) =>
+                state.raw = None            # the terminal back before the message
+                return stopped(end, target)
+
+# Say why the session stopped; the exit code for it.
+fn stopped(end: SessionEnd, target: @Target) -> i32
+    eprint("{end.describe(target).as_view()}\n")
+    EXIT_CONNECTION_FAILED
+
+# Wait for the socket, stdin or a window change and serve what is ready.
+fn wait_and_serve<A: Agent>(connection: @&Socket, client: @&Client<SystemRng, A>,
+                            plan: @SessionPlan, state: @&SessionState,
+                            winch: @Option<Fd>) -> Result<(), SessionEnd>
+    var fds: Vec<PollFd> = vec_new<PollFd>()
+    fds.push(PollFd { fd: connection.raw(), events: POLLIN, revents: 0 })
+    if state.started and state.stdin_open
+        fds.push(PollFd { fd: STDIN, events: POLLIN, revents: 0 })
+    match *winch
+        Some(fd) => fds.push(PollFd { fd: fd.raw(), events: POLLIN, revents: 0 })
+        None => pass
+    match poll(span_from_vec<PollFd>(@fds), NO_TIMEOUT)
+        Ok(_) => pass
+        Err(error) =>
+            match error
+                Errno.Intr => return Ok(())
+                _ => return Err(SessionEnd.Poll(error))
+    for i in 0..fds.len()
+        let ready: PollFd = fds[i]
+        if (ready.revents & (POLLIN | POLLHUP | POLLERR)) == 0
+            continue
+        if ready.fd == connection.raw()
+            serve_socket(connection, client, plan, state)?
+        else if ready.fd == STDIN
+            serve_stdin(client, plan, state)?
+        else
+            serve_window_change(client, state, winch)
+    Ok(())
+
+# Send what the client queued.
+fn flush<A: Agent>(connection: @&Socket,
+                   client: @&Client<SystemRng, A>) -> Result<(), SessionEnd>
+    let out: Vec<u8> = match client.take_output()
+        Ok(bytes) => bytes
+        Err(error) => return Err(SessionEnd.Client(error))
+    if out.len() == 0
+        return Ok(())
+    match connection.send_all(span_from_vec<u8>(@out))
+        Ok(_) => Ok(())
+        Err(_) => Err(SessionEnd.Lost)
+
+fn serve_socket<A: Agent>(connection: @&Socket, client: @&Client<SystemRng, A>,
+                          plan: @SessionPlan, state: @&SessionState) -> Result<(), SessionEnd>
+    state.incoming.clear()
+    match connection.recv_into(@&state.incoming, READ_BYTES)
+        Ok(read) =>
+            if read == 0
+                return Err(SessionEnd.ClosedByRemote)
+        Err(error) =>
+            if retryable(error)
+                return Ok(())
+            return Err(SessionEnd.Lost)
+    client.feed(span_from_vec<u8>(@state.incoming))
+    match client.advance(now_millis())
+        Ok(_) => pass
+        Err(error) => return Err(SessionEnd.Client(error))
+    loop
+        let event: ClientEvent = match client.next_event()
+            Some(value) => value
+            None => return Ok(())
+        match event
+            ClientEvent.Channel(channel_event) =>
+                on_channel(client.channels(), plan, state, channel_event)?
+            ClientEvent.Disconnected(_, description) =>
+                return Err(SessionEnd.Disconnected(description))
+            ClientEvent.Banner(_) => pass
+            ClientEvent.ServerSigAlgs(_) => pass
+            ClientEvent.HostKeyUnknown(_, _) => pass
+            ClientEvent.Authenticated => pass
+            ClientEvent.Failed(_, _) => pass
+            ClientEvent.PasswordNeeded(_) => pass
+            ClientEvent.InfoRequest(_) => pass
+
+# Act on one channel event.
+fn on_channel(channels: @&Connection, plan: @SessionPlan, state: @&SessionState,
+              event: ChannelEvent) -> Result<(), SessionEnd>
+    match event
+        Opened(channel) =>
+            match request_session(channels, plan, channel)
+                Ok(_) => Ok(())
+                Err(error) => Err(SessionEnd.Channel(error))
+        OpenFailed(_, _, description) => Err(SessionEnd.OpenRefused(description))
+        Data(_, data) =>
+            copy_out(fd_stdout(), span_from_vec<u8>(@data))
+            Ok(())
+        Stderr(_, data) =>
+            copy_out(fd_stderr(), span_from_vec<u8>(@data))
+            Ok(())
+        RequestDone(channel, request, accepted) =>
+            on_request_done(plan, state, channel, request, accepted)
+        Exited(_, status) =>
+            state.exit_status = Some(status.exit_code())
+            Ok(())
+        Eof(_) => Ok(())
+        Closed(_) =>
+            state.raw = None
+            state.finished = Some(state.exit_status.unwrap_or(EXIT_CONNECTION_FAILED))
+            Ok(())
+
+# Ask for the pty, pass LANG, then run the command or the login shell.
+fn request_session(channels: @&Connection, plan: @SessionPlan,
+                   channel: ChannelId) -> Result<(), ConnectionError>
+    if plan.pty
+        let term: StrView = env_get("TERM").unwrap_or("")
+        let pty: PtyRequest = PtyRequest {
+            term: term,
+            size: local_size(),
+            modes: TerminalModes.new()
+        }
+        channels.request_pty(channel, @pty)?
+    match env_get("LANG")
+        Some(lang) =>
+            if sends_env_by_default("LANG")
+                channels.set_env(channel, "LANG", lang)?
+        None => pass
+    match plan.command
+        Some(line) => channels.request_exec(channel, line.as_view())
+        None => channels.request_shell(channel)
+
+# A refused pty is reported and the session goes on without one, as
+# OpenSSH; a refused shell or command ends it. Once one is accepted, stdin
+# is forwarded, through raw mode when the escapes apply.
+fn on_request_done(plan: @SessionPlan, state: @&SessionState, channel: ChannelId,
+                   request: RequestKind, accepted: bool) -> Result<(), SessionEnd>
+    match request
+        Pty =>
+            if not accepted
+                eprint("PTY allocation request failed on channel {channel.number()}\n")
+            Ok(())
+        Shell | Exec =>
+            if not accepted
+                return Err(SessionEnd.Refused(request))
+            state.started = true
+            if plan.escapes
+                match term_enter_raw(STDIN)
+                    Ok(session) => state.raw = Some(session)
+                    Err(e) => eprint("ssh: no raw mode, so no ~ escapes: {e.message()}\n")
+            Ok(())
+
+# A local stdout or stderr that stopped taking bytes (`| head`) ends
+# nothing: the remote command still decides the exit code, as OpenSSH.
+fn copy_out(out: Fd, data: [u8])
+    match out.write_all(data)
+        Ok(_) => pass
+        Err(_) => pass
+
+# Forward what the user typed; EOF on stdin is EOF on the channel. Err when
+# `~.` asked to disconnect.
+fn serve_stdin<A: Agent>(client: @&Client<SystemRng, A>, plan: @SessionPlan,
+                         state: @&SessionState) -> Result<(), SessionEnd>
+    let read: i64 = match fd_stdin().read(span_from_vec<u8>(@state.typed))
+        Ok(count) => count
+        Err(error) =>
+            if retryable(error)
+                return Ok(())
+            0
+    if read <= 0
+        state.stdin_open = false
+        send_input(client.channels(), state.channel, None)
+        return Ok(())
+    let typed: [u8] = span_from_vec<u8>(@state.typed).slice(0, read)
+    if not plan.escapes
+        send_input(client.channels(), state.channel, Some(typed))
+        return Ok(())
+    var out: Vec<u8> = vec_new<u8>()
+    for b in typed
+        match state.escape.step(b)
+            Pass => out.push(b)
+            PassWithEscape =>
+                out.push(ESCAPE_CHAR)
+                out.push(b)
+            Hold => pass
+            Help => copy_out(fd_stderr(), ESCAPE_HELP.as_bytes())
+            Disconnect => return Err(SessionEnd.EscapeDisconnect)
+    send_input(client.channels(), state.channel, Some(span_from_vec<u8>(@out)))
+    Ok(())
+
+# Write `data` to the channel, or send EOF for None. A channel the server
+# already closed takes nothing; its Closed event ends the session.
+fn send_input(channels: @&Connection, channel: ChannelId, data: Option<[u8]>)
+    let sent: Result<(), ConnectionError> = match data
+        Some(bytes) =>
+            if bytes.len == 0
+                return
+            channels.write(channel, bytes)
+        None => channels.send_eof(channel)
+    match sent
+        Ok(_) => pass
+        Err(_) => pass
+
+# True for a read that found nothing yet and may be tried again; any other
+# failure ends the input.
+fn retryable(error: Errno) -> bool
+    match error
+        Again => true
+        Intr => true
+        _ => false
+
+# Block SIGWINCH and read it from a signalfd, so the poll loop sees it.
+# None when that cannot be set up: the session runs without resizes.
+fn window_signals() -> Option<Fd>
+    let set: SigSet = sigset_of(SIGWINCH)
+    match set.block()
+        Ok(_) => pass
+        Err(_) => return None
+    match set.signalfd(SIGNALFD_NONBLOCK | SIGNALFD_CLOEXEC)
+        Ok(fd) => Some(fd)
+        Err(_) => None
+
+# Drain the pending SIGWINCHes and send the terminal's size once.
+fn serve_window_change<A: Agent>(client: @&Client<SystemRng, A>, state: @&SessionState,
+                                 winch: @Option<Fd>)
+    match *winch
+        Some(fd) => drain_signals(@fd)
+        None => return
+    let size: TermSize = local_size()
+    # A channel the server already closed refuses it; its Closed event ends
+    # the session, so the failure itself ends nothing.
+    match client.channels().window_change(state.channel, @size)
+        Ok(_) => pass
+        Err(_) => pass
+
+# Read every pending signal off `fd`, so one resize is sent per wake-up.
+fn drain_signals(fd: @Fd)
+    loop
+        match signalfd_read(fd)
+            Ok(pending) =>
+                match pending
+                    Some(_) => pass
+                    None => return
+            Err(_) => return
+
+# The local terminal's size, or 80x24 when stdin is not a terminal.
+fn local_size() -> TermSize
+    match get_winsize(STDIN)
+        Ok(ws) =>
+            let window: Winsize = ws
+            TermSize {
+                cols: window.ws_col as u32,
+                rows: window.ws_row as u32,
+                width_px: window.ws_xpixel as u32,
+                height_px: window.ws_ypixel as u32
+            }
+        Err(_) => TermSize.chars(DEFAULT_COLS, DEFAULT_ROWS)

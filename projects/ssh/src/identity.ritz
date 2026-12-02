@@ -1,0 +1,77 @@
+# projects/ssh/src/identity.ritz - the key files `ssh` offers
+#
+# Loads the target's identities in OpenSSH's order: each -i, then each
+# IdentityFile, then ~/.ssh/id_ed25519. An encrypted key prompts once for
+# its passphrase on the terminal; a missing or unusable file is skipped, and
+# one named with -i is reported.
+
+import ritzlib.fs { is_file, path_join, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_strview }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import ssh.keyfile { Ed25519Key, KeyFileError, parse_private }
+import ssh.target { Target }
+import ssh.userauth { AuthIdentity }
+
+import tty { read_passphrase }
+
+const DEFAULT_KEY: StrView = ".ssh/id_ed25519"
+
+# An IdentityFile path with a leading `~/` expanded to `home`.
+fn expand_home(home: StrView, path: StrView) -> String
+    if home.len > 0 and path.starts_with("~/")
+        path_join(home, path.skip(2))
+    else
+        string_from(path)
+
+# Prompt for the passphrase and open an encrypted private-key section.
+fn unlock_identity(text: StrView, path: StrView) -> Option<Ed25519Key>
+    var prompt: String = string_new()
+    format_into(@&prompt, "Enter passphrase for {path}: ")
+    let passphrase: String = read_passphrase(prompt.as_view())
+    defer span_from_strview(passphrase.as_view()).secure_zero()
+    match parse_private(text, passphrase.as_view())
+        Ok(value) => Some(value)
+        Err(_) => None
+
+# Open a private-key section, prompting when it is encrypted.
+fn open_private_key(text: StrView, path: StrView) -> Option<Ed25519Key>
+    match parse_private(text, "")
+        Ok(value) => Some(value)
+        Err(error) =>
+            match error
+                KeyFileError.WrongPassphrase => unlock_identity(text, path)
+                _ => None
+
+# One OpenSSH private key file as an identity; None when it is missing or
+# unusable.
+fn load_identity(path: StrView, home: StrView) -> Option<AuthIdentity>
+    let expanded: String = expand_home(home, path)
+    if not is_file(expanded.as_view())
+        return None
+    let text: String = match read_file(expanded.as_view())
+        Ok(value) => value
+        Err(_) => return None
+    match open_private_key(text.as_view(), expanded.as_view())
+        Some(key) =>
+            match AuthIdentity.from_key(key)
+                Ok(identity) => Some(identity)
+                Err(_) => None
+        None => None
+
+# The key files `target` names, then the default key, as identities.
+pub fn file_identities(target: @Target, home: StrView) -> Vec<AuthIdentity>
+    var keys: Vec<AuthIdentity> = vec_new<AuthIdentity>()
+    for i in 0..target.identity_files.len
+        let path: StrView = target.identity_files[i]
+        match load_identity(path, home)
+            Some(identity) => keys.push(identity)
+            None => eprint("ssh: cannot use the identity file {path}\n")
+    let default_key: String = path_join(home, DEFAULT_KEY)
+    match load_identity(default_key.as_view(), home)
+        Some(identity) => keys.push(identity)
+        None => pass
+    keys

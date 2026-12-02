@@ -127,7 +127,7 @@ sequenceDiagram
         S-->>N: UDP datagram
         N-->>R: net_recv_from
         R->>R: check id, source address/port, question
-        R->>R: parse_message (bounds, pointers, names)
+        R->>R: parse_dns_message (bounds, pointers, names)
         alt TC bit set
             R->>N: TCP connect, length-prefixed query (RFC 7766)
             N->>S: TCP stream
