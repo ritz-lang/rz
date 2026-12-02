@@ -154,9 +154,26 @@ fn serve(listener: @TcpListener) -> Result<i64, ServeError>
             None => park()
     Err(ServeError.NoSentinel)
 
-# The live-connection count /sys/net/tcp reports, or None when it is not
-# readable yet.
-fn connections_now() -> Option<i64>
+# The value on the line of a `key value` listing whose key is exactly
+# `key`, or None when no line names it.
+fn counter_in(text: StrView, key: StrView) -> Option<i64>
+    var rest: StrView = text
+    while rest.len > 0
+        var line: StrView = rest
+        match rest.split_once('\n')
+            Some(p) =>
+                line = p.before
+                rest = p.after
+            None => rest = rest.skip(rest.len)
+        match line.split_once(' ')
+            Some(kv) =>
+                if kv.before.eq(key)
+                    return kv.after.parse_i64()
+            None => pass
+    None
+
+# The /sys/net/tcp counter `key`, or None when it is not readable yet.
+fn tcp_counter(key: StrView) -> Option<i64>
     var fd = match fd_open("/sys/net/tcp", O_RDONLY, 0)
         Ok(f) => f
         Err(_) => return None
@@ -168,14 +185,19 @@ fn connections_now() -> Option<i64>
     fd.close()
     if n <= 0
         return None
-    let text: StrView = buffer.slice(0, n).as_strview()
-    let key: StrView = "connections"
-    let at: i64 = text.find(key)
-    if at >= text.len
-        return None
-    let rest: StrView = text.skip(at + key.len).trim_start()
-    let pair = rest.split_digits()
-    pair.before.parse_i64()
+    counter_in(buffer.slice(0, n).as_strview(), key)
+
+# netd's RSTs, for the boot check: a client that reaches the hostfwd before
+# the listener exists has its SYN refused (drops_no_listener), and slirp
+# turns that RST into the host client's ECONNRESET.
+fn report_resets()
+    report_counter("resets_sent")
+    report_counter("drops_no_listener")
+
+fn report_counter(key: StrView)
+    match tcp_counter(key)
+        Some(v) => print("[tcp_serve_test] {key} {v}\n")
+        None => print("[tcp_serve_test] {key} unreadable\n")
 
 pub fn main() -> i32
     if not wait_service()
@@ -197,7 +219,9 @@ pub fn main() -> i32
             return 1
     print("[tcp_serve_test] listening\n")
 
-    let served = match serve(@listener)
+    let outcome = serve(@listener)
+    report_resets()
+    let served = match outcome
         Ok(n) => n
         Err(e) =>
             match e
@@ -213,7 +237,7 @@ pub fn main() -> i32
     var waited: i64 = 0
     while not empty and waited < ROUND_CAP
         waited += 1
-        match connections_now()
+        match tcp_counter("connections")
             Some(n) =>
                 if n == 0
                     empty = true
