@@ -41,6 +41,9 @@ class StructMeta:
     fields: List[Dict[str, Any]]  # [{name, type}]
     is_generic: bool
     type_params: List[str]
+    # The declaration's token hash (ritz_ast StructDef.decl_key), which a
+    # method symbol carries; 0 in metadata written before it existed.
+    decl_key: int = 0
 
 
 @dataclass
@@ -49,6 +52,7 @@ class EnumMeta:
     name: str
     variants: List[Dict[str, Any]]  # [{name, fields}]
     type_params: List[str] = field(default_factory=list)
+    decl_key: int = 0  # see StructMeta.decl_key
 
     @property
     def is_generic(self) -> bool:
@@ -72,6 +76,7 @@ class TypeAliasMeta:
     """Type alias metadata."""
     name: str
     target: str
+    decl_key: int = 0  # see StructMeta.decl_key
 
 
 @dataclass
@@ -241,7 +246,8 @@ def extract_metadata(module: rast.Module, source_path: str) -> ModuleMetadata:
                 name=item.name,
                 fields=fields,
                 is_generic=item.is_generic(),
-                type_params=item.type_params or []
+                type_params=item.type_params or [],
+                decl_key=item.decl_key
             ))
 
         elif isinstance(item, rast.EnumDef):
@@ -260,7 +266,8 @@ def extract_metadata(module: rast.Module, source_path: str) -> ModuleMetadata:
             enums.append(EnumMeta(
                 name=item.name,
                 variants=variants,
-                type_params=item.type_params or []
+                type_params=item.type_params or [],
+                decl_key=item.decl_key
             ))
 
         elif isinstance(item, rast.ConstDef):
@@ -276,7 +283,8 @@ def extract_metadata(module: rast.Module, source_path: str) -> ModuleMetadata:
         elif isinstance(item, rast.TypeAlias):
             type_aliases.append(TypeAliasMeta(
                 name=item.name,
-                target=type_to_string(item.target)
+                target=type_to_string(item.target),
+                decl_key=item.decl_key
             ))
 
         elif isinstance(item, rast.TraitDef):
@@ -338,9 +346,16 @@ def extract_metadata(module: rast.Module, source_path: str) -> ModuleMetadata:
 # JSON Serialization
 # =============================================================================
 
+# The on-disk metadata format's version.  Bump it when a field's absence
+# would change emitted code: an old cache then misses instead of compiling
+# with the old rule.  v2 added decl_key, the type key of a method symbol.
+METADATA_SCHEMA = 2
+
+
 def metadata_to_json(meta: ModuleMetadata) -> str:
     """Serialize metadata to JSON format with indentation."""
     data = {
+        "schema": METADATA_SCHEMA,
         "source_path": meta.source_path,
         "source_mtime": meta.source_mtime,
         "imports": meta.imports,
@@ -433,6 +448,10 @@ def load_metadata(source_path: str, cache_dir: str = ".ritz-cache") -> Optional[
     try:
         with open(cache_path, 'r') as f:
             json_str = f.read()
+
+        # An entry written before a schema bump lacks fields codegen reads.
+        if json.loads(json_str).get('schema') != METADATA_SCHEMA:
+            return None
 
         meta = metadata_from_json(json_str)
 

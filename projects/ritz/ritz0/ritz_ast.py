@@ -993,6 +993,9 @@ class StructDef(Item):
     type_params: List[str] = None  # Generic type parameters like <T, U>
     type_param_bounds: dict = None  # Trait bounds: {"T": ["Drop", "Clone"]}
     attrs: List[Attr] = None  # Attributes like [[packed]]
+    # The declaration's token-text hash: the type's identity in a method
+    # symbol (`T_m__<key>`), which a declaration-only header reproduces.
+    decl_key: int = 0
 
     def __post_init__(self):
         if self.type_params is None:
@@ -1035,6 +1038,8 @@ class EnumDef(Item):
     # type of a fieldless enum -- the type of its discriminants and of
     # `E.from`'s parameter.  None when the enum declares none.
     repr: Optional['Type'] = None
+    # The declaration's token-text hash (see StructDef.decl_key).
+    decl_key: int = 0
 
     def is_generic(self) -> bool:
         return len(self.type_params) > 0
@@ -1164,6 +1169,8 @@ class TypeAlias(Item):
     name: str
     target: Type
     is_pub: bool = False  # pub type - exported from module
+    # The declaration's token-text hash (see StructDef.decl_key).
+    decl_key: int = 0
 
 
 @dataclass

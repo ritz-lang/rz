@@ -133,5 +133,5 @@ def test_no_generic_keeps_internal(ritz1_bin, tmp_path, compiler):
 pub fn bump(b: @&Box)
     b.add(1)
 """)
-    line = re.search(r"^define [^\n]*@Box_add\(", ll.read_text(), re.M)
+    line = re.search(r"^define [^\n]*@Box_add__[0-9a-f]{16}\(", ll.read_text(), re.M)
     assert line and line.group(0).startswith("define internal "), line

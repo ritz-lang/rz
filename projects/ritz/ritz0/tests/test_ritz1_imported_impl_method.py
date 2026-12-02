@@ -24,6 +24,7 @@ bool, void, a struct returned by value, a >256-byte struct returned via sret and
 """
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -290,9 +291,11 @@ def test_local_impl_method_is_not_also_declared(ritz1_bin, tmp_path):
     )
     assert comp.returncode == 0, comp.stderr[-2000:]
     ir = ll.read_text()
-    assert "@Sq_area(" in ir
+    # The method's symbol carries its type declaration's key.
+    sym = re.compile(r"@Sq_area__[0-9a-f]{16}\(")
+    assert sym.search(ir)
     assert not any(
-        line.startswith("declare") and "@Sq_area(" in line for line in ir.splitlines()
+        line.startswith("declare") and sym.search(line) for line in ir.splitlines()
     ), "local impl method was also declared"
 
 
@@ -317,7 +320,7 @@ def test_imported_method_declare_matches_signature(ritz1_bin, tmp_path):
     )
     assert comp.returncode == 0, comp.stderr[-2000:]
     declares = {
-        line.split("@", 1)[1].split("(", 1)[0]: line
+        re.search(r"@(Pt_[A-Za-z0-9_]+?)__[0-9a-f]{16}\(", line).group(1): line
         for line in ll.read_text().splitlines()
         if line.startswith("declare") and "@Pt_" in line
     }
@@ -334,10 +337,53 @@ def test_imported_method_declare_matches_signature(ritz1_bin, tmp_path):
             "weigh",
         )
     )
-    assert declares["Pt_huge"].startswith("declare void @Pt_huge(")
-    assert declares["Pt_weigh"] == (
-        "declare i64 @Pt_weigh(ptr, ptr byval(%Huge) align 8) \"no-builtins\""
-    )
-    assert declares["Pt_narrow"].startswith("declare i32 @Pt_narrow(")
-    assert declares["Pt_swapped"].startswith("declare %Pt @Pt_swapped(")
-    assert declares["Pt_bump"].startswith("declare void @Pt_bump(")
+    assert declares["Pt_huge"].startswith("declare void @Pt_huge__")
+    assert re.fullmatch(
+        r'declare i64 @Pt_weigh__[0-9a-f]{16}\(ptr, ptr byval\(%Huge\) align 8\) "no-builtins"',
+        declares["Pt_weigh"])
+    assert declares["Pt_narrow"].startswith("declare i32 @Pt_narrow__")
+    assert declares["Pt_swapped"].startswith("declare %Pt @Pt_swapped__")
+    assert declares["Pt_bump"].startswith("declare void @Pt_bump__")
+
+
+# A method's symbol carries its type declaration's key, and a call compiled
+# by one compiler links to a definition compiled by another (the matrix links
+# ritz0's ritzlib into every ritz1 cell).  The two lexers split some
+# punctuation differently: ritz0 has one `@&` token, ritz1 `@` then `&`;
+# ritz1 has a `>>` token where ritz0 closes two generics.  The key must not
+# see the difference.
+SPLIT_TOKENS = """\
+## A sink-shaped struct, as ritzlib.fmt's Writer.
+pub struct Sink
+    put: fn(@&Sink, *u8, i64) -> i64   # the sink's write
+    held: Vec<Vec<u8>>
+    view: @[4]i64
+    n: i64
+
+impl Sink
+    pub fn count(self: @Sink) -> i64
+        self.n
+"""
+
+
+@pytest.mark.integration
+def test_method_symbol_is_the_same_under_every_compiler(ritz1_bin, ritz1, tmp_path):
+    from ritz0_inproc import run_ritz0
+    src = tmp_path / "sink.ritz"
+    src.write_text("import ritzlib.gvec\n\n" + SPLIT_TOKENS)
+    env = dict(os.environ, RITZ_PATH=str(RITZ_ROOT))
+    symbols = {}
+    for name, cmd in (("ritz0", None), ("ritz1_bootstrap", ritz1_bin), ("ritz1", ritz1)):
+        ll = tmp_path / f"sink_{name}.ll"
+        args = [str(src), "-o", str(ll)]
+        if cmd is None:
+            comp = run_ritz0(args + ["--no-runtime"], cwd=tmp_path, env=env, timeout=300)
+        else:
+            comp = subprocess.run([str(cmd), *args], cwd=tmp_path, env=env, check=False,
+                                  capture_output=True, text=True, timeout=300)
+        assert comp.returncode == 0, f"{name}:\n{comp.stdout[-2000:]}{comp.stderr[-2000:]}"
+        m = re.search(r'^define [^\n]*@"?(Sink_count__[0-9a-f]{16})"?\(',
+                      ll.read_text(), re.MULTILINE)
+        assert m, f"{name} defines no Sink_count"
+        symbols[name] = m.group(1)
+    assert len(set(symbols.values())) == 1, symbols

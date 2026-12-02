@@ -25,6 +25,8 @@ import re
 
 import pytest
 
+import test_ir
+
 from test_ritz1_builtin_struct_shadow import _run
 
 # The ticket's first repro: an i32 literal into an i32 param, struct result.
@@ -216,7 +218,7 @@ def test_void_static_method_called_as_void(ritz1_bin, tmp_path):
     _run("ritz1_bootstrap", tmp_path, "void_ir", VOID_STATIC)
     ll = (tmp_path / "void_ir_ritz1_bootstrap.ll").read_text()
     for m in ("V_nv", "V_nn"):
-        calls = re.findall(rf"^\s*(.*\bcall\b.*@{m}\()", ll, re.M)
+        calls = re.findall(rf"^\s*(.*\bcall\b.*{test_ir.symbol(m)}\()", ll, re.M)
         assert calls, f"no call to @{m} in ritz1 IR"
         for c in calls:
             assert re.match(r"call void @", c), f"@{m} called as non-void: {c}"

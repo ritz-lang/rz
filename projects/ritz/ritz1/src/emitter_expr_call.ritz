@@ -1726,6 +1726,20 @@ fn call_convert_args(s: *EmitterState, e: *Expr, fn_def: *FnDef, arg_regs: *i32,
             else
                 converted_regs[j] = reg_int_value(s, arg_regs[j])
 
+# The IR symbol of the method that R10's free name `Type_method` calls, or
+# `name` itself when no impl defines one.  The written name has no file
+# hash; the method's symbol does.
+fn impl_free_call_symbol(s: *EmitterState, name_sv: StrView) -> StrView
+    var ib: *ImplBlock = s.sym.module.impls
+    while ib != null
+        var meth: *FnDef = ib.methods
+        while meth != null
+            if meth.body != null and impl_method_symbol_eq(ib, meth, name_sv)
+                return method_symbol(s, ib.type_name, meth.name, meth)
+            meth = meth.next
+        ib = ib.next
+    name_sv
+
 pub fn emit_expr_call(s: *EmitterState, e: *Expr) -> i32
     record_assert_site(s, e)   # AGAST #1869: in a [[test]] fn only
     match try_emit_call_builtin(s, e)
@@ -1760,7 +1774,6 @@ pub fn emit_expr_call(s: *EmitterState, e: *Expr) -> i32
     if icall_sig != null and refuse_huge_fn_type_byval(s, icall_sig) == 1
         return 0
     if icall_sig == null
-        add_extern(s, full_name)
         fn_def = find_fn(s, full_name)
         # R10: `C_g(c)` is the method `c.g()` calls; impl methods aren't in
         # fn_map, so without this the call took the untyped i64 fallback and
@@ -1776,13 +1789,25 @@ pub fn emit_expr_call(s: *EmitterState, e: *Expr) -> i32
             emit_ir_error_sv(s, e.span, msg.as_view())
             return 0
         fn_def = lent_self_call_view(s, fn_def)
-    # AGAST #4356: a private free fn's symbol carries its defining file, so
-    # an instance emitted in this object resolves its module's definition.
-    # Not a method (twins may not share `T_m`, type_twins.ritz; its define
-    # keeps the plain name).
+    # A symbol may carry a type's declaration key where the written name
+    # does not: an R10 free call `Type_method(..)` of a method, whose IR
+    # symbol is `Type_method__<key>`, and a private free fn, whose symbol
+    # carries its file.  An instance emitted in this object then resolves
+    # its own module's definition.
     var callee_sym: StrView = full_name
-    if not fn_from_impl and fn_private_free(fn_def)
+    if fn_from_impl
+        callee_sym = impl_free_call_symbol(s, full_name)
+    else if fn_private_free(fn_def)
         callee_sym = fn_symbol(fn_def)
+    if icall_sig == null
+        if fn_from_impl
+            # The method's symbol is declared; `is_local_function` finds the
+            # impl and skips the declare when this .ll defines it.
+            add_extern(s, callee_sym)
+        else
+            # A private free fn's written name: `is_local_function` recognizes
+            # it, and its file-mangled define is in this same .ll.
+            add_extern(s, full_name)
     # AGAST #1629: Sema's call_check has judged the argument count and each
     # argument's kind (AGAST #3503).
 
@@ -2448,9 +2473,9 @@ fn try_emit_static_method(s: *EmitterState, e: *Expr) -> Option<i32>
         let callee_ir: String = ir_name(sm_method.name)
         format_into(s, " @{callee_ir.as_view()}(")
     else
-        let type_ir: String = ir_name(type_sv)
-        let method_ir: String = ir_name(method_sv)
-        format_into(s, " @{type_ir.as_view()}_{method_ir.as_view()}(")
+        let callee_sym: StrView = method_symbol(s, type_sv, method_sv, sm_method)
+        let callee_ir: String = ir_name(callee_sym)
+        format_into(s, " @{callee_ir.as_view()}(")
     if sm_sret > 0
         emit_call_sret_attr(s, sm_method, ret_name)
         format_into(s, "%.{sm_sret}")
@@ -2473,7 +2498,7 @@ fn try_emit_static_method(s: *EmitterState, e: *Expr) -> Option<i32>
     # (is_local_function), so no local check is needed here.
     # A generic impl's instance is specialised into this module.
     if not sm_generic
-        add_method_extern(s, type_sv, method_sv)
+        add_method_extern(s, type_sv, method_sv, sm_method)
     if sm_sret > 0
         return Some(emit_call_sret_result(s, sm_method, sm_result, sm_sret, ret_name))
     # AGAST #1962: a narrow result (`call i32 @C_get`) must be
@@ -3237,9 +3262,9 @@ fn emit_impl_method_call(s: *EmitterState, e: *Expr, recv: *Expr, r: *MethodRecv
         result = next_reg(s)
         format_into(s, "  %.{result}")
         emit_method_call_ret(s, mfn, rtype)
-    let type_ir: String = ir_name(r.type_name)
-    let method_ir: String = ir_name(method_sv)
-    format_into(s, "{type_ir.as_view()}_{method_ir.as_view()}(")
+    let callee_sym: StrView = method_symbol(s, r.type_name, method_sv, mfn)
+    let callee_ir: String = ir_name(callee_sym)
+    format_into(s, "{callee_ir.as_view()}(")
     if m_sret > 0
         emit_call_sret_attr(s, mfn, ret_name)
         format_into(s, "%.{m_sret}, ")
@@ -3275,7 +3300,7 @@ fn emit_impl_method_call(s: *EmitterState, e: *Expr, recv: *Expr, r: *MethodRecv
     # an imported impl (is_local == 0, AGAST #194) has its body in the owning
     # module's .ll, so it needs the declare like an unknown method (#1518).
     if mfn == null or mfn.is_local == 0
-        add_method_extern(s, r.type_name, method_sv)
+        add_method_extern(s, r.type_name, method_sv, mfn)
 
     return widen_method_result(s, result, rtype)
 

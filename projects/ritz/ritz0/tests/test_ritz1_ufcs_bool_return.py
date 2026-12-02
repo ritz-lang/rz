@@ -26,6 +26,7 @@ import re
 import subprocess
 
 import pytest
+import test_ir
 from test_ritz1_builtin_struct_shadow import RITZ1_BIN, RITZ_ROOT, _run_pkg
 
 # The ticket's repro: `s` is a Span returned by value, so its is_empty() result
@@ -104,7 +105,7 @@ def test_bool_ufcs_call_is_i1(ritz1_bin, tmp_path, family):
     program, sym = IR_CASES[family]
     body = _main_body(tmp_path, family, program)
     call_re = re.compile(
-        r"(%\.\d+) = call (\w+) @\"?" + re.escape(sym) + r"\"?\(", re.MULTILINE
+        r"(%\.\d+) = call (\w+) " + test_ir.symbol(sym) + r"\(", re.MULTILINE
     )
     calls = call_re.findall(body)
     assert calls, f"no call to {sym} in main:\n{body}"

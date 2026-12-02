@@ -19,8 +19,8 @@ Found wiring tempest to lexis (#4012): lexis/lib/event.ritz imports its own
 Both `Tag`s are in one program, so what is emitted from them must not
 collide: a generic's instance over each (`pick$Box`) is its own object's copy
 (internal), and a generated `E.from` carries its enum's file in its symbol.
-Methods are `T_m` symbols, so two `Box`es that both define `get` are still
-refused, as two `pub fn`s of one name are.
+A method's symbol carries its defining file too (`T_m__<hash>`), so two
+`Box`es that both define `get` keep two symbols and coexist.
 
 Every case runs ritz0 and both ritz1 binaries, compiles each file to its own
 object as build.py does, links and runs.
@@ -305,11 +305,10 @@ def a_file_that_imports_both_through_a_pub_import_is_refused(compiler, tmp_path)
 
 
 @_row
-def twins_with_a_method_of_one_name_are_refused(compiler, tmp_path):
-    """Both Boxes define `get`: one `Box_get` symbol for two methods."""
+def twins_with_a_method_of_one_name_coexist(compiler, tmp_path):
+    """Both Boxes define `get`: two symbols, one per defining file."""
     t = T_OWN.replace("pub fn val(", "pub fn get(").replace("b.val()", "b.get()")
-    _refused(compiler, tmp_path, {"ta": TA, "ea": EA, "t": t}, "t",
-             "Conflicting method symbol 'Box_get'")
+    assert _run(compiler, tmp_path, {"ta": TA, "ea": EA, "t": t}) == 47
 
 
 # AGAST #4963 (LANGUAGE_SPEC §15.3, option b): a non-`pub` struct, enum or

@@ -9,16 +9,20 @@ Tests name a fn by its Ritz name.  These helpers match either form, so a test
 does not depend on a private fn's symbol.  `__[0-9a-f]{8}` is the suffix; a
 private fn in a single-file compile keeps its plain name on ritz0, while
 ritz1 mangles every private free fn (AGAST #4356).
+
+A method's symbol carries its type declaration's key instead,
+`Writer_write__<16 hex>`, so two same-named types in different modules keep
+two sets of methods.  The helpers match that suffix too.
 """
 
 import re
 
-SUFFIX = r'(?:__[0-9a-f]{8})?'
+SUFFIX = r'(?:__[0-9a-f]{8}(?:[0-9a-f]{8})?)?'
 
 
 def symbol(name: str) -> str:
     """Regex source for the IR symbol of `name`: quoted or bare, with or
-    without the `__<8 hex>` file hash."""
+    without the `__<8 hex>` file hash or the `__<16 hex>` type key."""
     return r'@"?' + re.escape(name) + SUFFIX + r'"?'
 
 
@@ -29,8 +33,8 @@ def define(name: str) -> str:
 
 
 def strip(name: str) -> str:
-    """The Ritz name of a captured IR symbol: the `__<8 hex>` suffix off."""
-    return re.sub(r'__[0-9a-f]{8}$', '', name)
+    """The Ritz name of a captured IR symbol: its hash suffix off."""
+    return re.sub(r'__[0-9a-f]{8}(?:[0-9a-f]{8})?$', '', name)
 
 
 def define_text(ir: str, name: str) -> str:

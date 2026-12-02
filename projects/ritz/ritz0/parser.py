@@ -23,6 +23,40 @@ import interp_spec
 from qualified_access import module_item_access_removed
 from monomorph import TypeSubstitution
 
+# The type-declaration identity a method symbol carries (`T_m__<key>`): the
+# FNV-1a 64 of its text, whitespace and comments dropped, with one space kept
+# only between two words (a field's `i64` and the next field's name).  That
+# text does not depend on how a lexer splits punctuation (ritz0 lexes `@&` as
+# one token, ritz1 as `@` `&`), so the two compilers agree on the key and a
+# call compiled by one links to a method compiled by the other.  A
+# declaration-only header reproduces the text, and so does a generated
+# interface text, so both spell the defining module's symbol without knowing
+# its path.  ritz1's sv_type_key computes the same hash.
+_FNV_OFFSET = 14695981039346656037
+_FNV_PRIME = 1099511628211
+_MASK64 = (1 << 64) - 1
+_LAYOUT = (TokenType.NEWLINE, TokenType.INDENT, TokenType.DEDENT)
+_WORD_BYTES = frozenset(b'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_')
+
+
+def decl_key(tokens: List[Token], start: int, end: int) -> int:
+    """The declaration tokens[start:end]'s hash (see above)."""
+    h = _FNV_OFFSET
+    last = 0
+    for tok in tokens[start:end]:
+        if tok.type in _LAYOUT:
+            continue
+        text = tok.raw if tok.raw is not None else tok.value
+        data = str(text).encode('utf-8')
+        if not data:
+            continue
+        if last in _WORD_BYTES and data[0] in _WORD_BYTES:
+            h = ((h ^ ord(' ')) * _FNV_PRIME) & _MASK64
+        for b in data:
+            h = ((h ^ b) * _FNV_PRIME) & _MASK64
+        last = data[-1]
+    return h
+
 
 CLOSURE_REFUSED = ("closures aren't supported: write a named fn and pass it by "
                    "name (§5.5)")
@@ -2533,6 +2567,7 @@ class Parser:
         self._check_attrs_apply(attrs, "struct")
         span = self._current().span
         self._expect(TokenType.STRUCT)
+        key_start = self.pos
         name_tok = self._expect(TokenType.IDENT)
 
         # Parse optional generic type parameters: struct Pair<T> or struct Pair<T: Drop>
@@ -2574,7 +2609,8 @@ class Parser:
 
         return rast.StructDef(span, name_tok.value, fields,
                               type_params=type_params, type_param_bounds=type_param_bounds,
-                              is_pub=is_pub, attrs=attrs)
+                              is_pub=is_pub, attrs=attrs,
+                              decl_key=decl_key(self.tokens, key_start, self.pos))
 
     def parse_enum(self, is_pub: bool = False) -> rast.EnumDef:
         """Parse an enum definition.
@@ -2583,6 +2619,7 @@ class Parser:
         """
         span = self._current().span
         self._expect(TokenType.ENUM)
+        key_start = self.pos
         name_tok = self._expect(TokenType.IDENT)
 
         # Parse optional type parameters: <T> or <T, U> or <T: Drop>
@@ -2697,7 +2734,8 @@ class Parser:
 
         enum_def = rast.EnumDef(span, name_tok.value, variants,
                                 type_params=type_params, type_param_bounds=type_param_bounds,
-                                is_pub=is_pub, repr=repr_type)
+                                is_pub=is_pub, repr=repr_type,
+                                decl_key=decl_key(self.tokens, key_start, self.pos))
         _check_discriminants(enum_def)
         return enum_def
 
@@ -2850,6 +2888,7 @@ class Parser:
         """Parse a type alias: type IntOrStr = i32 | *u8."""
         span = self._current().span
         self._expect(TokenType.TYPE)
+        key_start = self.pos
         name = self._expect(TokenType.IDENT).value
         if self._at(TokenType.LT):
             # AGAST #3813: no generic aliases. Name the construct at the
@@ -2866,7 +2905,8 @@ class Parser:
                 f"`type {name}<{', '.join(params)}>`", lt.span)
         self._expect(TokenType.EQ)
         target = self.parse_type()
-        return rast.TypeAlias(span, name, target, is_pub=is_pub)
+        return rast.TypeAlias(span, name, target, is_pub=is_pub,
+                              decl_key=decl_key(self.tokens, key_start, self.pos))
 
     def parse_trait_method_sig(self) -> rast.TraitMethodSig:
         """Parse a method signature in a trait definition (no body).

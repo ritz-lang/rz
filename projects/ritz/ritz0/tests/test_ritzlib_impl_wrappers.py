@@ -50,6 +50,8 @@ from pathlib import Path
 
 import pytest
 
+import test_ir
+
 import ritz_ast as rast
 from lexer import Lexer
 from parser import Parser
@@ -193,7 +195,7 @@ def test_every_method_resolves_without_the_table(tmp_path):
     ir = _compile_without_table(src, tmp_path / "every.ll")
     # Each call went through a wrapper: its symbol is defined or declared.
     for sym in ("String_push_str", "String_from", "String_eq_strview"):
-        assert re.search(rf'@"?[\w.$]*{re.escape(sym)}"?\(', ir), (
+        assert re.search(rf'@"?[\w.$]*{re.escape(sym)}{test_ir.SUFFIX}"?\(', ir), (
             f"{sym} not in the IR")
 
 
@@ -256,7 +258,7 @@ def test_a_pub_impl_method_is_exported(tmp_path):
     out = tmp_path / "linkage.ll"
     comp = run_ritz0([str(src), "-o", str(out)], cwd=tmp_path, timeout=300)
     assert comp.returncode == 0, comp.stdout + comp.stderr
-    defs = {m.group(2): m.group(1) for m in re.finditer(
+    defs = {test_ir.strip(m.group(2)): m.group(1) for m in re.finditer(
         r'^define (internal )?.*?@"?(Foo_\w+)"?\(', out.read_text(), re.MULTILINE)}
     assert defs == {"Foo_shown": None, "Foo_hidden": "internal "}, defs
 

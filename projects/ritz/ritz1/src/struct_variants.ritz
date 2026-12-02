@@ -123,20 +123,81 @@ fn sv_body_hash(tokens: *Token, from: i32, to: i32) -> u64
         i = i + 1
     h
 
+# The declaration's identity in an emitted method symbol (`T_m__<key>`): the
+# FNV-1a 64 of its text, whitespace and comments dropped, with one space kept
+# only between two words (a field's `i64` and the next field's name).  Not
+# its tokens: the two compilers split punctuation differently (ritz1 lexes
+# `@&` as `@` `&`, ritz0 as one token), and a call compiled by one must link
+# to a method compiled by the other.  ritz0's parser.decl_key hashes the same
+# bytes.
+# A declaration-only `= extern` header reproduces the text, so it names the
+# defining module's symbol without knowing where that module lives.
+# A declaration's key, by source position: pass 1 (before twin renames)
+# records it, and the driver's later passes reuse it, so the key is the
+# declaration as written and not its renamed spelling.
+struct DeclKey
+    file: StrView
+    line: i32
+    key: u64
+
+var g_dkeys: *Vec<DeclKey> = null
+
+fn dkey_list() -> *Vec<DeclKey>
+    if g_dkeys == null
+        g_dkeys = heap vec_new<DeclKey>()
+    g_dkeys
+
+# The key of the declaration at `file:line`, computed once and reused.
+fn sv_decl_key(tokens: *Token, from: i32, to: i32, file: StrView, line: i32) -> u64
+    let l: *Vec<DeclKey> = dkey_list()
+    var i: i64 = 0
+    while i < l.len()
+        let d: DeclKey = l.get(i)
+        if d.line == line and d.file.eq(file)
+            return d.key
+        i += 1
+    let key: u64 = sv_type_key(tokens, from, to)
+    l.push(DeclKey { file: file, line: line, key: key })
+    key
+
+pub fn sv_type_key(tokens: *Token, from: i32, to: i32) -> u64
+    var h: u64 = fnv1a_init()
+    var last: u8 = 0
+    var i: i32 = from
+    while i < to
+        let t: *Token = tokens + i
+        let k: i32 = t.kind
+        if k != TOK_NEWLINE and k != TOK_INDENT and k != TOK_DEDENT and t.text.len > 0
+            if is_word_byte(last) and is_word_byte(t.text.get(0))
+                h = fnv1a_byte(h, ' ')
+            for b in t.text
+                h = fnv1a_byte(h, b)
+            last = t.text.get(t.text.len - 1)
+        i = i + 1
+    h
+
+# True for a byte of an identifier, a keyword or a number: [A-Za-z0-9_].
+fn is_word_byte(b: u8) -> bool
+    (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '_'
+
 # Note the struct whose name is at `name` and whose tokens end before `end`
 # (the parser's position just after it).  `target` is 0 for an ungated
 # struct; `exists` is 0 if [[target_os]] filtered it out.
-pub fn struct_variant_note(tokens: *Token, end: i32, name_sv: StrView, file: StrView, target: u64, exists: i32)
+pub fn struct_variant_note(tokens: *Token, end: i32, name_sv: StrView,
+                           file: StrView, target: u64, exists: i32) -> u64
     type_note(tokens, end, name_sv, file, target, exists, TYPE_NOTE_STRUCT)
 
 # Note any type declaration: a struct, an enum or a type alias (`kind`).
-pub fn type_note(tokens: *Token, end: i32, name_sv: StrView, file: StrView, target: u64, exists: i32, kind: i32)
+# Returns the declaration's key (sv_type_key), or 0 when the name token is
+# not found.
+pub fn type_note(tokens: *Token, end: i32, name_sv: StrView, file: StrView,
+                 target: u64, exists: i32, kind: i32) -> u64
     # The name token: the last one before `end` that starts at `name`.
     var from: i32 = end - 1
     while from >= 0 and (tokens + from).text.ptr != name_sv.ptr
         from = from - 1
     if from < 0
-        return
+        return 0
     var v: StructVariant
     v.name = name_sv
     v.line = (tokens + from).line
@@ -148,9 +209,11 @@ pub fn type_note(tokens: *Token, end: i32, name_sv: StrView, file: StrView, targ
     # `pub struct N` / `pub enum N` / `pub type N`: `pub` is two tokens
     # before the name.
     v.is_pub = from >= 2 and (tokens + from - 2).kind == TOK_PUB
+    let key: u64 = sv_decl_key(tokens, from, end, file, (tokens + from).line)
     if not sv_list().push(v)
         eprints("error: ritz1: out of memory recording struct definitions\n")
         sys_exit(70)
+    key
 
 # Every type noted since the last reset, in parse order (AGAST #4609).
 pub fn type_note_count() -> i64

@@ -21,6 +21,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import test_ir
 
 pytestmark = pytest.mark.integration
 
@@ -141,7 +142,7 @@ def _emit(request, compiler: str, tmp_path: Path, name: str = "t.ritz",
 
 
 def _declare(ir: str, name: str) -> str:
-    m = re.search(rf'^declare [^\n]*@"?{re.escape(name)}"?\(.*$', ir, re.M)
+    m = re.search(rf'^declare [^\n]*{test_ir.symbol(name)}\(.*$', ir, re.M)
     assert m, f"no declaration of {name}"
     return m.group(0)
 
@@ -190,7 +191,7 @@ def test_other_param_kinds_keep_the_untyped_declare(request, tmp_path, compiler)
     ir = _emit(request, compiler, tmp_path)
     for name in UNTYPED:
         decl = _declare(ir, name)
-        assert re.search(rf"@{name}\(\.\.\.\)", decl), decl
+        assert re.search(test_ir.symbol(name) + r"\(\.\.\.\)", decl), decl
 
 
 @pytest.mark.parametrize("compiler", COMPILERS)

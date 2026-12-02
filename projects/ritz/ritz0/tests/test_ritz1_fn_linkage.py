@@ -29,6 +29,7 @@ from pathlib import Path
 import pytest
 
 import fast_link
+import test_ir
 
 RITZ_ROOT = Path(__file__).resolve().parents[2]
 RITZ1_BIN = RITZ_ROOT / "ritz1" / "build" / "ritz1_bootstrap"
@@ -119,9 +120,7 @@ def _link_run(cwd: Path, lls: list) -> int:
 
 
 def _define_line(ir: str, symbol: str) -> str:
-    # A private free fn's symbol carries its file's hash (#4356).
-    m = re.search(rf"^define [^\n]*@{re.escape(symbol)}(?:__[0-9a-f]{{8}})?\(",
-                  ir, re.M)
+    m = re.search(rf"^{test_ir.define(symbol)}", ir, re.M)
     assert m, f"no definition of @{symbol} in:\n{ir[:3000]}"
     return m.group(0)
 

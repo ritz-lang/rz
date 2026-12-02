@@ -78,7 +78,9 @@ class MonoRewriteMixin:
 
         new_struct = rast.StructDef(struct.span, struct.name, new_fields,
                                     type_params=struct.type_params,
-                                    attrs=struct.attrs)  # Preserve [[packed]] and other attrs
+                                    attrs=struct.attrs,  # Preserve [[packed]] and other attrs
+                                    is_pub=struct.is_pub,
+                                    decl_key=struct.decl_key)
         # Preserve source_file for separate compilation
         if hasattr(struct, 'source_file'):
             new_struct.source_file = struct.source_file
@@ -101,7 +103,9 @@ class MonoRewriteMixin:
 
         new_enum = rast.EnumDef(enum.span, enum.name, new_variants,
                                 type_params=enum.type_params,
-                                repr=enum.repr)
+                                repr=enum.repr,
+                                is_pub=enum.is_pub,
+                                decl_key=enum.decl_key)
         # Preserve source_file for separate compilation
         if hasattr(enum, 'source_file'):
             new_enum.source_file = enum.source_file

@@ -310,8 +310,60 @@ struct PrintSink
 var g_fmt_seq: i32 = 0
 var g_fmt_writer_used: bool = false
 
-fn writer_type() -> StrView
+# 1 if `st` has exactly ritzlib.fmt.Writer's five fields.
+fn fmt_writer_fields_ok(st: *StructDef) -> bool
+    var f: *StructField = st.fields
+    var n: i32 = 0
+    var sink: i32 = 0
+    var state: i32 = 0
+    var fd: i32 = 0
+    var cap: i32 = 0
+    var len: i32 = 0
+    while f != null
+        if f.name.eq("sink")
+            sink = 1
+        else if f.name.eq("state")
+            state = 1
+        else if f.name.eq("fd")
+            fd = 1
+        else if f.name.eq("cap")
+            cap = 1
+        else if f.name.eq("len")
+            len = 1
+        else
+            return false
+        n += 1
+        f = f.next
+    n == 5 and sink == 1 and state == 1 and fd == 1 and cap == 1 and len == 1
+
+# The name in this module of ritzlib.fmt.Writer, the type the print
+# builtins build.  Another module may bring a type of the same name into
+# the program (ssh.wire.Writer), and the twin settler renames one of them;
+# the builtin means ritzlib.fmt's, so pick it by its defining file and its
+# fields rather than by the bare name.
+fn writer_type(s: *EmitterState) -> StrView
+    var st: *StructDef = s.sym.module.structs
+    var fallback: *StructDef = null
+    while st != null
+        if st.name.eq("Writer") or st.name.starts_with("Writer__")
+            if fmt_writer_fields_ok(st)
+                if fallback == null
+                    fallback = st
+                if st.def_file.ends_with("ritzlib/fmt/writer.ritz")
+                    return st.name
+        st = st.next
+    if fallback != null
+        return fallback.name
     "Writer"
+
+# `%<the Writer's IR name>`, for an `alloca` or `getelementptr`.  The name
+# must be the one the struct table uses, not the literal `%Writer`: two
+# types may carry the same source name in one program.
+fn writer_type_decl(s: *EmitterState) -> String
+    var out: String = string_new()
+    out.push('%')   # '%'
+    out.push_str(ir_name(writer_type(s)).as_view())
+    out
 
 # A fresh hidden local name, `<role>_<n>`.
 fn fmt_name(role: StrView) -> StrView
@@ -664,7 +716,7 @@ struct WriterShape
 # The Writer in scope, or `found` false after reporting at `span`.
 fn fmt_writer_shape(s: *EmitterState, span: SrcSpan) -> WriterShape
     var shape: WriterShape = WriterShape { found: false, sink: -1, fd: -1, len: -1 }
-    let st: *StructDef = find_struct(s, writer_type())
+    let st: *StructDef = find_struct(s, writer_type(s))
     if st != null
         shape.sink = fmt_writer_field(st, "sink").unwrap_or(-1)
         shape.fd = fmt_writer_field(st, "fd").unwrap_or(-1)
@@ -683,27 +735,33 @@ fn fmt_make_fd_writer(s: *EmitterState, sink: *PrintSink, span: SrcSpan)
     let shape: WriterShape = fmt_writer_shape(s, span)
     if not shape.found
         return
+    let wty: String = writer_type_decl(s)
     let slot: i32 = next_reg(s)
-    alloca_at(s, slot, "%Writer", "implicit print Writer")
+    alloca_at(s, slot, wty.as_view(), "implicit print Writer")
     let isink: i32 = shape.sink
     let ifd: i32 = shape.fd
     let ilen: i32 = shape.len
     let fd: i64 = sink.fd
     let p0: i32 = next_reg(s)
-    format_into(s, "  %.{p0} = getelementptr %Writer, ptr %.{slot}, i32 0, i32 {isink}\n  store ptr @__ritz_fmt_line_sink, ptr %.{p0}\n")
+    format_into(s, "  %.{p0} = getelementptr {wty.as_view()}, ptr %.{slot}, i32 0, i32 {isink}\n")
+    format_into(s, "  store ptr @__ritz_fmt_line_sink, ptr %.{p0}\n")
     let p1: i32 = next_reg(s)
-    format_into(s, "  %.{p1} = getelementptr %Writer, ptr %.{slot}, i32 0, i32 1\n  store ptr %.{sink.line}, ptr %.{p1}\n")
+    format_into(s, "  %.{p1} = getelementptr {wty.as_view()}, ptr %.{slot}, i32 0, i32 1\n")
+    format_into(s, "  store ptr %.{sink.line}, ptr %.{p1}\n")
     let p2: i32 = next_reg(s)
-    format_into(s, "  %.{p2} = getelementptr %Writer, ptr %.{slot}, i32 0, i32 {ifd}\n  store i32 {fd}, ptr %.{p2}\n")
+    format_into(s, "  %.{p2} = getelementptr {wty.as_view()}, ptr %.{slot}, i32 0, i32 {ifd}\n")
+    format_into(s, "  store i32 {fd}, ptr %.{p2}\n")
     let p3: i32 = next_reg(s)
-    format_into(s, "  %.{p3} = getelementptr %Writer, ptr %.{slot}, i32 0, i32 3\n  store i64 256, ptr %.{p3}\n")
+    format_into(s, "  %.{p3} = getelementptr {wty.as_view()}, ptr %.{slot}, i32 0, i32 3\n")
+    format_into(s, "  store i64 256, ptr %.{p3}\n")
     let p4: i32 = next_reg(s)
-    format_into(s, "  %.{p4} = getelementptr %Writer, ptr %.{slot}, i32 0, i32 {ilen}\n  store i64 0, ptr %.{p4}\n")
+    format_into(s, "  %.{p4} = getelementptr {wty.as_view()}, ptr %.{slot}, i32 0, i32 {ilen}\n")
+    format_into(s, "  store i64 0, ptr %.{p4}\n")
     g_fmt_writer_used = true
     sink.isink = isink
     sink.ilen = ilen
     let name: StrView = fmt_name("writer")
-    add_local_struct(s, name, slot, TypeKind.Struct, writer_type())
+    add_local_struct(s, name, slot, TypeKind.Struct, writer_type(s))
     sink.wptr = slot
     sink.arg = fmt_unary_expr(OpKind.AddrMut, fmt_ident_expr(name, span), span)
 
@@ -726,7 +784,7 @@ fn fmt_explicit_writer(s: *EmitterState, writer_expr: *Expr, sink: *PrintSink, s
         wp = reg_as_ptr(s, v)
     format_into(s, "  store ptr %.{wp}, ptr %.{slot}\n")
     let name: StrView = fmt_name("wptr")
-    add_local_struct(s, name, slot, TypeKind.MutRef, writer_type())
+    add_local_struct(s, name, slot, TypeKind.MutRef, writer_type(s))
     sink.wptr = slot
     sink.isink = shape.sink
     sink.ilen = shape.len
@@ -841,20 +899,21 @@ fn line_push(s: *EmitterState, sink: *PrintSink, ptr: i32, len: i32) -> i32
 # Writer.write does (without needing the import). The pointer sits in the
 # hidden local write/writeln made for it.
 fn writer_write(s: *EmitterState, sink: *PrintSink, ptr: i32, len: i32) -> i32
+    let wty: String = writer_type_decl(s)
     let wptr: i32 = sink.wptr
     let isink: i32 = sink.isink
     let ilen: i32 = sink.ilen
     let w: i32 = next_reg(s)
     format_into(s, "  %.{w} = load ptr, ptr %.{wptr}\n")
     let sp: i32 = next_reg(s)
-    format_into(s, "  %.{sp} = getelementptr %Writer, ptr %.{w}, i32 0, i32 {isink}\n")
+    format_into(s, "  %.{sp} = getelementptr {wty.as_view()}, ptr %.{w}, i32 0, i32 {isink}\n")
     let sf: i32 = next_reg(s)
     format_into(s, "  %.{sf} = load ptr, ptr %.{sp}\n")
     let di: i32 = reg_as_i64(s, ptr)
     let got: i32 = next_reg(s)
     format_into(s, "  %.{got} = call i64 %.{sf}(ptr %.{w}, i64 %.{di}, i64 %.{len})\n")
     let lp: i32 = next_reg(s)
-    format_into(s, "  %.{lp} = getelementptr %Writer, ptr %.{w}, i32 0, i32 {ilen}\n")
+    format_into(s, "  %.{lp} = getelementptr {wty.as_view()}, ptr %.{w}, i32 0, i32 {ilen}\n")
     let old: i32 = next_reg(s)
     format_into(s, "  %.{old} = load i64, ptr %.{lp}\n")
     let pos: i32 = next_reg(s)
@@ -1356,20 +1415,21 @@ fn emit_line_flush_helper(s: *EmitterState)
 # (AGAST #5054). The helper takes the sink's `*u8` as an i64 and
 # inttoptr's it.
 fn emit_line_sink_helper(s: *EmitterState)
-    let st: *StructDef = find_struct(s, writer_type())
+    let st: *StructDef = find_struct(s, writer_type(s))
     if st == null
         return
     let istate: i32 = fmt_writer_field(st, "state").unwrap_or(-1)
     let ifd: i32 = fmt_writer_field(st, "fd").unwrap_or(-1)
     if istate < 0 or ifd < 0
         return
+    let wty: String = writer_type_decl(s)
     format_into(s, "define internal i64 @__ritz_fmt_line_sink(ptr %w, i64 %data, i64 %len)")
     emit_no_red_zone_attr(s)
     format_into(s, " {{\n")
     format_into(s, "entry:\n")
-    format_into(s, "  %fp = getelementptr %Writer, ptr %w, i32 0, i32 {istate}\n")
+    format_into(s, "  %fp = getelementptr {wty.as_view()}, ptr %w, i32 0, i32 {istate}\n")
     format_into(s, "  %st = load ptr, ptr %fp\n")
-    format_into(s, "  %fd = getelementptr %Writer, ptr %w, i32 0, i32 {ifd}\n")
+    format_into(s, "  %fd = getelementptr {wty.as_view()}, ptr %w, i32 0, i32 {ifd}\n")
     format_into(s, "  %f = load i32, ptr %fd\n")
     format_into(s, "  %f64 = sext i32 %f to i64\n")
     format_into(s, "  %d = inttoptr i64 %data to ptr\n")
@@ -2146,7 +2206,7 @@ fn fmt_find_push_bytes(s: *EmitterState, tn: StrView) -> *FnDef
         return spec
     let fd: *FnDef = find_impl_method(s, tn, "push_bytes")
     if fd != null and fd.is_local == 0
-        add_method_extern(s, tn, "push_bytes")
+        add_method_extern(s, tn, "push_bytes", fd)
     fd
 
 # The IR name of `tn`'s push_bytes `fd`: a specialised instance's own name,
@@ -2154,9 +2214,8 @@ fn fmt_find_push_bytes(s: *EmitterState, tn: StrView) -> *FnDef
 fn push_bytes_ir_name(s: *EmitterState, tn: StrView, fd: *FnDef) -> String
     if fd == find_spec_impl_method(s, tn, "push_bytes")
         return ir_name(fd.name)
-    var name: String = string_new()
-    format_into(@&name, "{tn}_push_bytes")
-    ir_name(name.as_view())
+    let sym: StrView = method_symbol(s, tn, "push_bytes", fd)
+    ir_name(sym)
 
 # Lower format_into(sink, <literal>). The sink is evaluated once, first.
 pub fn emit_format_into(s: *EmitterState, e: *Expr) -> i32

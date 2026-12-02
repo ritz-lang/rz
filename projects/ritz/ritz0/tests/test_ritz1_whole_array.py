@@ -2391,7 +2391,7 @@ def _ret_spellings(text):
     out = {}
     for line in text.splitlines():
         m = re.match(r'\s*(?:%"?[.\w]+"? = )?(define|declare|call)\b(.*?)@"?'
-                     r'(f|S_m|ext)(?:__[0-9a-f]{8})?"?\(', line)
+                     r'(f|S_m|ext)' + test_ir.SUFFIX + r'"?\(', line)
         if m:
             words = [w for w in m.group(2).split() if w not in ("internal", "external", "weak_odr")]
             out[(m.group(1), m.group(3))] = " ".join(words)
