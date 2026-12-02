@@ -19,8 +19,8 @@ import ritzlib.strview { StrView }
 import lib.object.id { HashKind, ObjectId }
 import lib.object.object { Object, ObjectKind }
 import lib.object.tree { Tree, parse_tree }
-import lib.odb.loose { LooseStore }
 import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
+import lib.odb.db { ObjectDb }
 import lib.repo { RepoError, discover_git_dir_here }
 import src.stream { LineReader, StreamError }
 
@@ -79,14 +79,20 @@ fn git_dir_here() -> Result<String, CatFileError>
         Ok(value) => Ok(value)
         Err(e) => Err(CatFileError.Repo(e))
 
-# The loose store under `git_dir`.
-fn open_store(git_dir: StrView) -> Result<LooseStore, CatFileError>
-    match LooseStore.open(git_dir, HashKind.Sha1)
+# The loose and packed stores under `git_dir`.
+fn open_store(git_dir: StrView) -> Result<ObjectDb, CatFileError>
+    match ObjectDb.open(git_dir, HashKind.Sha1)
         Ok(value) => Ok(value)
         Err(e) => Err(CatFileError.Odb(e))
 
+# True when the store found nothing, so the caller can name its own argument.
+fn odb_missed(e: @OdbError) -> bool
+    match e
+        NotFound(_) => true
+        _ => false
+
 # Whether `id` is present, as `-e` answers it: nothing on success.
-fn object_exists(store: @LooseStore, id: ObjectId, name: StrView) -> Result<Vec<u8>, CatFileError>
+fn object_exists(store: @ObjectDb, id: ObjectId, name: StrView) -> Result<Vec<u8>, CatFileError>
     match store.contains(id)
         Ok(present) =>
             if present
@@ -99,7 +105,7 @@ fn object_exists(store: @LooseStore, id: ObjectId, name: StrView) -> Result<Vec<
 # Decode `id` into `buf`; an absent object is NotFound, anything else Odb.
 # The returned Object views `buf`, which the caller keeps alive.
 fn read_object(
-    store: @LooseStore,
+    store: @ObjectDb,
     id: ObjectId,
     name: StrView,
     buf: @&ObjectBuf
@@ -107,9 +113,10 @@ fn read_object(
     match store.read(id, buf)
         Ok(value) => Ok(value)
         Err(e) =>
-            match e
-                OdbError.NotFound(_) => Err(CatFileError.NotFound(name))
-                _ => Err(CatFileError.Odb(e))
+            if odb_missed(@e)
+                Err(CatFileError.NotFound(name))
+            else
+                Err(CatFileError.Odb(e))
 
 # Copy `body` into a Vec the caller owns.
 fn copy_bytes(body: [u8]) -> Vec<u8>
@@ -156,7 +163,7 @@ pub fn run_cat_file(mode: CatMode, name: StrView) -> Result<Vec<u8>, CatFileErro
         Err(_) => return Err(CatFileError.InvalidName(name))
 
     let git_dir: String = git_dir_here()?
-    let store: LooseStore = open_store(git_dir.as_view())?
+    let store: ObjectDb = open_store(git_dir.as_view())?
     var buf: ObjectBuf = ObjectBuf.new()
     match mode
         CatMode.Exists =>
@@ -195,7 +202,7 @@ fn is_hex(text: StrView) -> bool
 
 # Print one batch response for `input`; false when the object is absent or
 # unreadable, in which case the caller prints the `missing` line.
-fn emit_one(store: @LooseStore, mode: BatchMode, input: StrView, buf: @&ObjectBuf) -> bool
+fn emit_one(store: @ObjectDb, mode: BatchMode, input: StrView, buf: @&ObjectBuf) -> bool
     let id: ObjectId = match ObjectId.parse(input)
         Ok(value) => value
         Err(_) => return false
@@ -226,7 +233,7 @@ impl BatchMode
     # does not end the stream.
     pub fn run_stdin(self: BatchMode) -> Result<(), CatFileError>
         let git_dir: String = git_dir_here()?
-        let store: LooseStore = open_store(git_dir.as_view())?
+        let store: ObjectDb = open_store(git_dir.as_view())?
 
         var reader: LineReader = LineReader.new(fd_stdin())
         var buf: ObjectBuf = ObjectBuf.new()
@@ -241,11 +248,11 @@ impl BatchMode
                 print("{input} missing\n")
         Ok(())
 
-    # The `--batch-all-objects` forms: every loose object in the repository,
-    # in the ID order git uses. Packed objects wait for the pack layer.
+    # The `--batch-all-objects` forms: every object the repository holds,
+    # loose and packed, in the ID order git uses.
     pub fn run_all(self: BatchMode) -> Result<(), CatFileError>
         let git_dir: String = git_dir_here()?
-        let store: LooseStore = open_store(git_dir.as_view())?
+        let store: ObjectDb = open_store(git_dir.as_view())?
         let objects: String = path_join(git_dir.as_view(), "objects")
         let fanouts: Vec<String> = match list_dir(objects.as_view())
             Ok(value) => value
@@ -267,6 +274,9 @@ impl BatchMode
                 var hex: String = string_from(fanout)
                 hex.push_str(name)
                 ids.push(hex)
+        let packed: Vec<ObjectId> = store.packed_ids()
+        for i in 0..packed.len()
+            ids.push(packed.get(i).to_hex())
 
         # Views into the IDs, sorted by hex without moving the strings they
         # view. The comparator needs a context argument it does not use.
@@ -277,8 +287,12 @@ impl BatchMode
         sort_by<StrView, i64>(@&views, @&order, compare_hex)
 
         var buf: ObjectBuf = ObjectBuf.new()
+        var previous: StrView = ""
         for i in 0..views.len()
             let text: StrView = views.get(i)
+            if i > 0 and text.eq(previous)
+                continue
+            previous = text
             if not emit_one(@store, self, text, @&buf)
                 print("{text} missing\n")
         Ok(())

@@ -1,0 +1,241 @@
+# odb/packed: the packed object store, one mapped `objects/pack/*.pack` each
+# with the `.idx` that names its objects.
+#
+# Opening lists the pack directory, sorts the index names, and pairs each with
+# its pack. The index is parsed to its id-and-offset table, its recorded pack
+# checksum is checked against the pack's own trailer (a stale pair is caught
+# here, not at a read), and the pack reader owns the mapping from then on.
+# A read asks each pack's index in turn and delegates decoding, delta chains
+# included, to PackFile::get. An object that no pack holds is NotFound.
+#
+# Both the number of packs and the mapped length of one pack are capped, and
+# every mapping failure keeps its errno. No raw pointer escapes the pack and
+# index readers, which own their mappings.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, O_RDONLY, SEEK_SET, fd_open }
+import ritzlib.fs { file_size, list_dir, path_basename, path_dirname, path_join }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { Object }
+import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
+import lib.pack.idx { IndexError, PackEntry, PackIndex }
+import lib.pack.reader { PackError, PackFile }
+
+const OBJECTS_DIR: StrView = "objects"
+const PACK_DIR: StrView = "pack"
+const IDX_SUFFIX: StrView = ".idx"
+const PACK_SUFFIX: StrView = ".pack"
+
+# A repository that has more packs than this is refused rather than mapped;
+# a client holds one mapping per pack, so the cap bounds them.
+pub const MAX_OPEN_PACKS: i64 = 1024
+
+# The largest pack this store maps, git's practical ceiling for a client.
+pub const MAX_PACK_BYTES: i64 = 8589934592
+
+# One open pack with the index file name that named it, for diagnostics.
+struct OpenPack
+    name: String        # the `.idx` file name, owned
+    file: PackFile
+
+# The packs under one `objects/pack` directory.
+pub struct PackedStore
+    pack_dir: String
+    kind: HashKind
+    packs: Vec<OpenPack>
+
+impl PackedStore
+    # Open every `objects/pack/*.idx` and the `.pack` beside it, sorted by
+    # index name. A repository with no pack directory has no packs. Err when
+    # the directory cannot be listed, a pack is over the size cap, an index
+    # or pack is malformed, or a mapping fails.
+    pub fn open(git_dir: StrView, kind: HashKind) -> Result<PackedStore, OdbError>
+        let objects: String = path_join(git_dir, OBJECTS_DIR)
+        let pack_dir: String = path_join(objects.as_view(), PACK_DIR)
+        var store: PackedStore = PackedStore {
+            pack_dir: pack_dir,
+            kind: kind,
+            packs: vec_new<OpenPack>()
+        }
+        store.reload()?
+        Ok(store)
+
+    # How many packs are mapped.
+    pub fn pack_count(self: @PackedStore) -> i64
+        self.packs.len()
+
+    # Every object id the open packs name, in pack order.
+    pub fn object_ids(self: @PackedStore) -> Vec<ObjectId>
+        var out: Vec<ObjectId> = vec_new<ObjectId>()
+        for i in 0..self.packs.len()
+            let open: @OpenPack = @self.packs[i]
+            let entries: [PackEntry] = open.file.entries()
+            for j in 0..entries.len
+                out.push(entries.get(j).id())
+        out
+
+    # The pack at `i`, writable because PackFile's base cache is the one
+    # mutation a read makes. The store owns the packs and `packs` is replaced
+    # only by `refresh`, which needs `@&Self`, so no read races a replacement;
+    # the pointer never leaves this type and `i` is below `packs.len()`.
+    fn pack_at(self: @PackedStore, i: i64) -> @&OpenPack
+        let base: *OpenPack = self.packs.as_ptr()
+        @&*(base + i)
+
+    # Re-read the pack directory, mapping a pack that appeared since `open`.
+    # The old packs are released only after every new one opens.
+    pub fn refresh(self: @&PackedStore) -> Result<(), OdbError>
+        self.reload()
+
+    # Replace the open packs with the ones the directory now holds.
+    fn reload(self: @&PackedStore) -> Result<(), OdbError>
+        var names: Vec<String> = match list_dir(self.pack_dir.as_view())
+            Ok(value) => value
+            Err(e) =>
+                match e
+                    Errno.NoEnt => return Ok(())
+                    _ => return Err(OdbError.Io(e))
+
+        var count: i64 = 0
+        for i in 0..names.len()
+            if names[i].as_view().ends_with(IDX_SUFFIX)
+                count += 1
+        if count > MAX_OPEN_PACKS
+            let cap: i64 = MAX_OPEN_PACKS
+            var message: String = string_new()
+            format_into(@&message, "the repository has {count} packs, over the {cap}-pack cap")
+            return Err(OdbError.PackCorrupt(message))
+        sort_names(@&names)
+
+        var packs: Vec<OpenPack> = vec_with_cap<OpenPack>(count)
+        for i in 0..names.len()
+            let name: StrView = names[i].as_view()
+            if not name.ends_with(IDX_SUFFIX)
+                continue
+            let index_path: String = path_join(self.pack_dir.as_view(), name)
+            packs.push(open_pack(index_path.as_view(), self.kind)?)
+        self.packs = packs
+        Ok(())
+
+impl ObjectStore for PackedStore
+    fn read(self: @PackedStore, id: ObjectId, buf: @&ObjectBuf) -> Result<Object, OdbError>
+        for i in 0..self.packs.len()
+            let open: @&OpenPack = self.pack_at(i)
+            if not open.file.contains(id)
+                continue
+            return match open.file.get(id, buf)
+                Ok(obj) => Ok(obj)
+                Err(e) => Err(pack_failure(open.name.as_view(), "reading the object", e))
+        Err(OdbError.NotFound(id))
+
+    fn contains(self: @PackedStore, id: ObjectId) -> Result<bool, OdbError>
+        for i in 0..self.packs.len()
+            let open: @OpenPack = @self.packs[i]
+            if open.file.contains(id)
+                return Ok(true)
+        Ok(false)
+
+# Sort pack index names ascending, moving them so their owned text is never
+# copied.
+fn sort_names(names: @&Vec<String>)
+    for i in 1..names.len()
+        var j: i64 = i
+        while j > 0 and names[j].as_view().cmp(names[j - 1].as_view()) == Ordering.Less
+            names.swap(j, j - 1)
+            j -= 1
+
+# Open the pack whose index is at `index_path`.
+fn open_pack(index_path: StrView, kind: HashKind) -> Result<OpenPack, OdbError>
+    let index_name: StrView = path_basename(index_path)
+    let pack_name: String = pack_name_for(index_name)
+    let pack_path: String = path_join(path_dirname(index_path), pack_name.as_view())
+
+    let size: i64 = match file_size(pack_path.as_view())
+        Ok(value) => value
+        Err(e) => return Err(OdbError.Io(e))
+    let raw_len: i64 = kind.raw_len()
+    if size > MAX_PACK_BYTES
+        return Err(OdbError.PackCorrupt(pack_text(index_name, "the pack is over the size cap")))
+    if size < raw_len
+        let why: StrView = "the pack is too short for its trailer"
+        return Err(OdbError.PackCorrupt(pack_text(index_name, why)))
+
+    let index: PackIndex = match PackIndex.open(index_path, kind)
+        Ok(value) => value
+        Err(e) => return Err(index_failure(index_name, e))
+
+    let trailer: [32]u8 = match read_trailer(pack_path.as_view(), size, raw_len)
+        Ok(value) => value
+        Err(e) => return Err(OdbError.Io(e))
+    let recorded: [u8] = index.pack_checksum()
+    let whole_trailer: Span<u8> = @trailer
+    if not bytes_equal(recorded, whole_trailer.slice(0, raw_len))
+        return Err(OdbError.PackCorrupt(pack_text(index_name, "the index names a different pack")))
+
+    let entries: Vec<PackEntry> = index.entries()
+    match PackFile.open(pack_path.as_view(), kind, entries)
+        Ok(file) => Ok(OpenPack { name: string_from(index_name), file: file })
+        Err(e) => Err(pack_failure(index_name, "opening the pack", e))
+
+# The `.pack` named by an `.idx` file: the same stem, the pack suffix.
+fn pack_name_for(index_name: StrView) -> String
+    let stem: StrView = index_name.take(index_name.len - IDX_SUFFIX.len)
+    var name: String = string_from(stem)
+    name.push_str(PACK_SUFFIX)
+    name
+
+# The last `raw_len` bytes of the pack at `path`, read without mapping it.
+fn read_trailer(path: StrView, size: i64, raw_len: i64) -> Result<[32]u8, Errno>
+    if size < raw_len
+        return Err(Errno.Inval)
+    var file: Fd = fd_open(path, O_RDONLY, 0)?
+    defer file.close()
+    file.seek(size - raw_len, SEEK_SET)?
+    var trailer: [32]u8 = [0; 32]
+    let whole: Span<u8> = @trailer
+    file.read_exact(whole.slice(0, raw_len))?
+    Ok(trailer)
+
+# An index failure as the store's error; the file names itself.
+fn index_failure(index_name: StrView, e: IndexError) -> OdbError
+    match e
+        Io(err) => OdbError.Io(err)
+        _ =>
+            let why: String = e.message()
+            OdbError.PackCorrupt(pack_text_detail(index_name, "reading the index", why.as_view()))
+
+# A pack failure as the store's error; the file and step name themselves.
+fn pack_failure(index_name: StrView, step: StrView, e: PackError) -> OdbError
+    match e
+        Io(err) => OdbError.Io(err)
+        _ =>
+            let why: String = e.describe()
+            OdbError.PackCorrupt(pack_text_detail(index_name, step, why.as_view()))
+
+# `pack <index>: <detail>` for a failure with no further text.
+fn pack_text(index_name: StrView, detail: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "pack {index_name}: {detail}")
+    out
+
+# `pack <index>: <step>: <why>` for a failure that has one.
+fn pack_text_detail(index_name: StrView, step: StrView, why: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "pack {index_name}: {step}: {why}")
+    out
+
+# True when two byte runs hold the same bytes.
+fn bytes_equal(a: [u8], b: [u8]) -> bool
+    if a.len != b.len
+        return false
+    for i in 0..a.len
+        if a.get(i) != b.get(i)
+            return false
+    true
