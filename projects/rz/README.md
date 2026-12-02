@@ -209,10 +209,15 @@ they are re-measured for `rz` when the project is smoke-checked.
 `rz` also ships as `/bin/rz` in the indium shell and Prism images (the one
 `/bin` declaration is `projects/indium/initramfs.pkgs`). The Harland build
 (`rz.harland`, entry `main_harland::main`) runs `list`, `--help` and
-`--version` natively. A command that needs Linux (`build`, `test`, `run`,
-`clean`) prints `rz: '<cmd>' is not available on Harland yet (#5110)`
-and exits 2; there is no silent fallback and no hang, and the routing is in
-the binary.
+`--version` natively, and `build`, `run` and `clean` through the guest's own
+toolchain (`src/build_harland.ritz`): `ritz1_bootstrap` emits the IR,
+`rllvm` makes the object and `rld` links it against the image's
+`/bin/ritz_start.o` and `/bin/linker_pie.ld`, with ritzlib's sources under
+`/share`. `rz build hello` and `rz run hello` work in the staged fixture
+workspace. `test` builds the package but cannot run its test files:
+ritzunit's runner needs Linux process APIs, so a package with tests reports
+a setup error rather than a pass. `new` needs a Linux process and says so.
+There is no silent fallback and no hang, and the routing is in the binary.
 
 ## Usage
 
@@ -336,7 +341,8 @@ and its tests pass. `build` compiles and links in Ritz; `test` runs natively
 but its package and harness compile/link go through the Python build system
 (the R7 seam); `run` builds on the native pipeline and execs the program.
 The dispatcher routes build, test, run, list, clean, help and version here
-(AGAST #5109); Harland is #5110.
+(AGAST #5109); the Harland target builds and runs packages on the guest
+(AGAST #5110).
 
 ## License
 

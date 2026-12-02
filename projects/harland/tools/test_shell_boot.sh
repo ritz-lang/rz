@@ -5,7 +5,10 @@
 # This uses the same userspace as `make -C projects/indium shell`: every package in
 # indium/initramfs.pkgs, with init_interactive installed as /bin/init
 # (mkinitramfs.py --init), on a virtio-blk disk; harland's own BOOTX64.EFI
-# under OVMF. tools/shell_session.py connects COM1 to a unix socket and plays:
+# under OVMF. It also carries what a guest build reads at fixed paths
+# (AGAST #5094, #5110): /bin/ritz_start.o, /bin/linker_pie.ld and
+# /share/ritzlib, so the session's `rz build hello` runs the guest's own
+# toolchain. tools/shell_session.py connects COM1 to a unix socket and plays:
 #
 #   wait for `rzsh> `, then type
 #     echo hi          -> hi
@@ -22,10 +25,11 @@
 #     rz --version     -> rz 0.1.0 (AGAST #5126)
 #     rz --help        -> the usage text
 #     cd /test/rz-workspace; rz list
-#                      -> the fixture workspace staged there: "Projects (2):",
-#                         then alpha and beta (rz0's table layout)
-#     rz build         -> "rz: 'build' is not available on Harland yet
-#                         (#5110)" and exit 2 (echo $? -> 2)
+#                      -> the fixture workspace staged there: "Projects (3):",
+#                         then alpha, beta and hello (rz0's table layout)
+#     rz build hello   -> the guest's ritz1_bootstrap -> rllvm -> rld builds
+#                         projects/hello/build/debug/hello.elf, exit 0
+#     rz run hello     -> Hello, world!, exit 0 (AGAST #5110)
 #     exit             -> Goodbye!, "[init] Shell exited", "[exit] init
 #                         exited with code 0, powering off", in that order,
 #                         and QEMU exits by itself with status 0.
@@ -84,10 +88,24 @@ for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/$SHELL_INIT.elf" \
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
+# What a guest build reads at fixed image paths (AGAST #5094, #5110): the
+# Harland runtime shim, the PIE linker script, and ritzlib's sources. `make
+# shell` stages the same three for the same reason.
+SHIM="$ROOT_DIR/projects/ritz/runtime/ritz_start.harland.x86_64.o"
+LINK_SCRIPT="$ROOT_DIR/projects/indium/user/linker_pie.ld"
+RITZLIB="$ROOT_DIR/projects/ritz/ritzlib"
+for f in "$SHIM" "$LINK_SCRIPT"; do
+    [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
+done
+[ -d "$RITZLIB" ] || { echo "FAIL: not found: $RITZLIB"; exit 1; }
+
 WORK="$(mktemp -d)"
 trap '[ -n "${KEEP_WORK:-}" ] && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/bin" "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" --init "$SHELL_INIT" \
+    --file "$SHIM:/bin/ritz_start.o" \
+    --file "$LINK_SCRIPT:/bin/linker_pie.ld" \
+    --dir "$RITZLIB:/share/ritzlib" \
     --dir "$ROOT_DIR/projects/rz/testdata/fixtures/harland-workspace:test/rz-workspace" \
     --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"

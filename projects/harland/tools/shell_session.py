@@ -264,23 +264,31 @@ SESSION = [
      _no_error("rm:")),
     ("ls -1 /tmp", "the removed files are gone",
      lambda ls: not ({"sorted", "sorta", "sortb"} & _entries(ls))),
-    # `rz` on Harland (AGAST #5126): list, --help and --version run
-    # natively; build says it is not available yet and exits 2. The fixture
-    # workspace is staged at /test/rz-workspace by test_shell_boot.sh.
+    # `rz` on Harland (AGAST #5110, #5126): list, --help and --version run
+    # natively, and so do build, run and clean, through the guest's own
+    # ritz1_bootstrap -> rllvm -> rld. The fixture workspace is staged at
+    # /test/rz-workspace by test_shell_boot.sh; its `hello` package is a
+    # one-file Harland program.
     ("rz --version", "the Harland rz prints its version",
      lambda ls: _only("rz 0.1.0")(ls)),
     ("rz --help", "the Harland rz prints usage",
      lambda ls: any("Usage:" in line for line in ls)),
     ("cd /test/rz-workspace", "enters the staged rz fixture workspace",
      lambda ls: not any(line.startswith("cd:") for line in ls)),
-    ("rz list", "the Harland rz lists the fixture's two projects",
-     lambda ls: "Projects (2):" in ls
+    ("rz list", "the Harland rz lists the fixture's three projects",
+     lambda ls: "Projects (3):" in ls
      and any(line.startswith("alpha") for line in ls)
-     and any(line.startswith("beta") for line in ls)),
-    ("rz build", "build is not available on Harland yet",
-     lambda ls: _only("rz: 'build' is not available on Harland yet (#5110)")(ls)),
-    ("echo $?", "the not-available build exits 2",
-     lambda ls: "2" in ls),
+     and any(line.startswith("beta") for line in ls)
+     and any(line.startswith("hello") for line in ls)),
+    ("rz build hello", "the guest builds the hello package",
+     lambda ls: any("hello.elf" in line for line in ls)
+     and not any("Error:" in line or line.startswith("  ✗") for line in ls)),
+    ("echo $?", "the guest build exits 0",
+     lambda ls: "0" in ls),
+    ("rz run hello", "the guest runs the program it built",
+     lambda ls: "Hello, world!" in ls),
+    ("echo $?", "the guest run exits 0",
+     lambda ls: "0" in ls),
     ("cd /", "returns to the root directory",
      lambda ls: not any(line.startswith("cd:") for line in ls)),
     ("echo after-cat", "the shell runs a second command after cat exits",
