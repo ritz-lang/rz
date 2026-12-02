@@ -167,8 +167,7 @@ deterministically (sorted, uid/gid 0, mtime 0, gzip mtime 0) into
 `toolchain-<key>.tar.gz` and records the sha256 in `toolchain-<key>.json`.
 `<key>` is the **toolchain** key from
 `projects/ritz/tools/builder_src_key.py --toolchain` (AGAST #5072): the git
-tree hashes of only what builds the compiler -- the seed (ritz0 today; B5,
-#5073, replaces it with the published seed's key), `ritz1/src`,
+tree hashes of only what builds the compiler -- the seed, `ritz1/src`,
 `ritz1/runtime`, its build recipe, `ritzlib`, the runtime shims,
 rllvm/razm/rld, `requirements.lock`, the top Makefile, and the builder's
 compile recipe. A harland or docs edit does not move it, so the compiler is
@@ -208,6 +207,51 @@ bootstrap job, otherwise it runs the full gate. A gate or train host given
 clang stays on `PATH`; only the compiler bytes come from the artifact, so a
 commit whose staged tree differs from the
 publishing one still builds and tests its own sources.
+
+## Seeding the bootstrap (AGAST #5073)
+
+The toolchain is a chain: each compiler is built by the previous one.
+`make ritz1-bootstrap SEED=<toolchain key>` builds stage 1 with the published
+`ritz1` named by that key, builds stage 2 with stage 1, and runs the
+stage-2 == stage-3 fixed-point check. `SEED` selects the compiler that builds
+stage 1:
+
+| `SEED` | stage 1 built by |
+|---|---|
+| `<toolchain key>` | the published compiler `toolchain-<key>` |
+| `auto` (default) | the most recently published toolchain this host can resolve, else ritz0 |
+| `ritz0` | the historical Python bootstrap (the recovery path) |
+
+`projects/ritz/scripts/seed-compiler.sh` resolves a key to a binary without
+Python: `$RZ_SEED_COMPILER`, the cache `<key>/rz/projects/ritz/ritz1/build/ritz1`,
+`$RZ_TOOLCHAIN_PUBLISH_DIR/toolchain-<key>.{json,tar.gz}` (sha256-verified,
+unpacked with `tar`), `$RZ_TOOLCHAIN_TARBALL` + `$RZ_TOOLCHAIN_SHA256`, or
+`$RZ_TOOLCHAIN_URL` with `{key}` (fetched with `curl`). A seeded build runs
+no Python compiler: the stage-1 compiler is a compiled `ritz1`, and ritz0's
+tree, `cas.py` and the llvmlite lock are not inputs and not installed (the
+builder image's `--build-arg SEED=<key>` skips them). The dependency scan
+(`mkdeps.py`) and the tree packaging remain Python build tools, not compilers.
+
+**The key follows the seed.** With `--seed <key>`, `builder_src_key.py`
+drops ritz0's tree, `cas.py` and `requirements.lock` from the toolchain key
+and folds in `seed <key>` instead. Editing ritz0 therefore no longer moves a
+seeded key, while ritz1, ritzlib, the runtime shims and the builder recipe
+still do. The seeded and ritz0-seeded keys are different by construction.
+
+**Recovery from a bad seed.** Pin `SEED=ritz0` (or
+`RZ_TOOLCHAIN_SEED=ritz0`) on any build, publish, or gate invocation and the
+historical bootstrap runs unchanged; nothing published is trusted or
+consumed. `toolchain-build.sh` seeds from the newest resolvable published
+toolchain and falls back to ritz0 when none is published, so a bare checkout
+and a host with no artifact still build.
+
+**The release cross-check.** A tag's `release` tier runs
+`projects/ritz/scripts/seed-cross-check.sh`: it builds both the ritz0-seeded
+and a key-seeded compiler into their own `build-cross-*` directories and
+requires identical compiler bytes, or identical IR on the
+`ritz1/test` + `tier1_basics` corpus. It SKIPs while no seed has been
+published. This holds the two paths together until the language diverges
+from ritz0 on purpose.
 
 A room gate resolves and unpacks it **once per key** (AGAST #5071's
 `toolchain_gate.py`):

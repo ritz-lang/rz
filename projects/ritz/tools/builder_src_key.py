@@ -4,12 +4,15 @@
 Two layers, because two different things change at different rates:
 
 - `toolchain_key()` names the **compiler build** (`toolchain-<key>`): the
-  git tree hashes of exactly what `make ritz1-bootstrap` reads -- the seed
-  (ritz0 today; B5, #5073, replaces it with the published seed's key),
+  git tree hashes of exactly what `make ritz1-bootstrap` reads -- the seed,
   `ritz1/src`, `ritz1/runtime`, its build recipe, `ritzlib`, the symbol
   anchor `cas.py` (what a private fn's name hashes), the runtime shims,
   rllvm/razm/rld, `requirements.lock`, the top Makefile's
-  `ritz1-bootstrap` target, and the builder's compile recipe. A gate or CI
+  `ritz1-bootstrap` target, and the builder's compile recipe. The seed is
+  either ritz0's tree (the historical bootstrap) or, with `--seed <key>`
+  (B5, #5073), the published compiler named by that toolchain key: its key
+  replaces ritz0's tree, `cas.py` and `requirements.lock` in the input set,
+  so editing ritz0 no longer moves a seeded build's key. A gate or CI
   that has `toolchain-<key>` published fetches it and runs no bootstrap
   (AGAST #5072); a harland or docs edit does not move this key.
 - `src_key()` names the **staged tree** (`:src-<key>`, the builder image
@@ -17,7 +20,7 @@ Two layers, because two different things change at different rates:
   `stage_tree.py` copies into `/stage`. It is defined in terms of layer 1,
   so it moves whenever the compiler does.
 
-    python3 projects/ritz/tools/builder_src_key.py [-v] [--toolchain] [<commit>]
+    python3 projects/ritz/tools/builder_src_key.py [-v] [--toolchain] [--seed KEY] [<commit>]
 
 Prints the src key by default, or the toolchain key with `--toolchain`
 (sha256, truncated to 16 hex chars: short enough for a Docker tag,
@@ -66,6 +69,7 @@ its deletion (FileNotFoundError) or let an untracked file move the key.
 from __future__ import annotations
 
 import hashlib
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -79,13 +83,15 @@ if str(BUILDER_DIR) not in sys.path:
     sys.path.insert(0, str(BUILDER_DIR))
 import stage_tree  # noqa: E402
 
-# Layer 1: what builds the compiler.  The seed is ritz0's tree today (B5,
-# #5073, replaces it with the published seed's key); ritz1/src and
-# ritz1/runtime are the compiler, its Makefile/mkdeps/ritz.toml the recipe
-# that builds it; ritzlib is what ritz1 imports; the runtime shims are what
-# every hosted binary links; rllvm/razm/rld are the producers its objects
-# are packed and linked with; requirements.lock pins llvmlite (ritz0);
-# the top Makefile owns the `ritz1-bootstrap` target the Dockerfile RUNs.
+# Layer 1: what builds the compiler.  The seed is ritz0's tree, or -- when
+# `SEED=<toolchain key>` seeds the build (B5, #5073) -- the published
+# compiler named by that key, in which case RITZ0_SEED_ROOTS below are not
+# inputs at all; ritz1/src and ritz1/runtime are the compiler, its
+# Makefile/mkdeps/ritz.toml the recipe that builds it; ritzlib is what ritz1
+# imports; the runtime shims are what every hosted binary links;
+# rllvm/razm/rld are the producers its objects are packed and linked with;
+# requirements.lock pins llvmlite (ritz0); the top Makefile owns the
+# `ritz1-bootstrap` target the Dockerfile RUNs.
 TOOLCHAIN_ROOTS = (
     "projects/ritz/ritz0",
     # The symbol anchor ritz0 compiles into a private fn's name
@@ -105,6 +111,43 @@ TOOLCHAIN_ROOTS = (
     "projects/ritz/requirements.lock",
     "projects/ritz/Makefile",
 )
+
+# Inputs the seed replaces.  A published seed is an already-built ritz1: it
+# compiles ritz1/src and ritzlib itself, so ritz0's Python tree, cas.py (the
+# ritz0 symbol anchor / CAS driver) and the llvmlite lock are never read.
+# The seed's own content key stands in for them (see `_seed_line`).
+RITZ0_SEED_ROOTS = (
+    "projects/ritz/ritz0",
+    "projects/ritz/cas.py",
+    "projects/ritz/requirements.lock",
+)
+
+# `SEED` is `ritz0` (the historical bootstrap) or a toolchain key.  `auto`
+# is resolved by the Makefile before it reaches here; hashing it would put a
+# non-key in the key, so it is refused.
+RITZ0_SEED = "ritz0"
+SEED_KEY_RE = re.compile(r"^[0-9a-f]{1,64}$")
+
+
+def _is_seed_key(seed: str | None) -> bool:
+    return seed is not None and seed != RITZ0_SEED
+
+
+def _check_seed(seed: str | None) -> str | None:
+    """Normalise a seed: None/`ritz0` mean the ritz0 bootstrap; anything
+    else must be a toolchain key."""
+    if not _is_seed_key(seed):
+        return None
+    if not SEED_KEY_RE.fullmatch(seed):
+        raise ValueError(
+            f"seed {seed!r} is not 'ritz0' or a toolchain key "
+            f"(1-64 lowercase hex characters)")
+    return seed
+
+
+def _seed_line(seed: str) -> str:
+    """The one line that replaces ritz0's tree: the seed's own key."""
+    return f"seed {seed}"
 
 # The builder's compiler-build recipe: the Dockerfile that pins BASE and
 # LLVM_MAJOR, and the scripts its bootstrap stage runs.  Not entrypoint.sh
@@ -177,17 +220,25 @@ def staged_roots(root: Path, commit: str = "HEAD") -> list[str]:
     return roots
 
 
-def toolchain_input_roots(root: Path, commit: str = "HEAD") -> list[str]:
+def toolchain_input_roots(root: Path, commit: str = "HEAD",
+                          seed: str | None = None) -> list[str]:
     """Every path the toolchain key hashes, sorted and de-duplicated.
 
-    `root`/`commit` are unused today and kept for B5 (#5073), whose seed key
-    makes the input set depend on the commit's tree."""
-    return sorted(set(TOOLCHAIN_ROOTS) | set(TOOLCHAIN_BUILDER_ROOTS))
+    With a seed key (B5, #5073) the build is seeded by an already-built
+    compiler, so RITZ0_SEED_ROOTS are not read and drop out; the seed's own
+    key is folded in by `toolchain_key_lines` instead.  `root`/`commit`
+    remain part of the signature because the input set is a function of the
+    commit's tree (staged roots); the path list here is static."""
+    roots = set(TOOLCHAIN_ROOTS) | set(TOOLCHAIN_BUILDER_ROOTS)
+    if _check_seed(seed) is not None:
+        roots -= set(RITZ0_SEED_ROOTS)
+    return sorted(roots)
 
 
-def input_roots(root: Path, commit: str = "HEAD") -> list[str]:
+def input_roots(root: Path, commit: str = "HEAD",
+                seed: str | None = None) -> list[str]:
     """Every path the src (layer-2) key hashes, sorted and de-duplicated."""
-    return sorted(set(toolchain_input_roots(root, commit))
+    return sorted(set(toolchain_input_roots(root, commit, seed))
                   | set(IMAGE_RUNTIME_ROOTS) | set(staged_roots(root, commit)))
 
 
@@ -202,40 +253,71 @@ def _git_tree_hash(root: Path, commit: str, relpath: str) -> str:
     return result.stdout.strip()
 
 
-def toolchain_key_lines(root: Path, commit: str = "HEAD") -> list[str]:
-    """Sorted "<path> <git-tree-hash>" lines: the toolchain key's input."""
-    return [f"{p} {_git_tree_hash(root, commit, p)}"
-            for p in toolchain_input_roots(root, commit)]
+def toolchain_key_lines(root: Path, commit: str = "HEAD",
+                        seed: str | None = None) -> list[str]:
+    """Sorted "<path> <git-tree-hash>" lines: the toolchain key's input.
+
+    A seed key contributes one `seed <key>` line in place of ritz0's tree."""
+    seed = _check_seed(seed)
+    lines = [f"{p} {_git_tree_hash(root, commit, p)}"
+             for p in toolchain_input_roots(root, commit, seed)]
+    if seed is not None:
+        lines.append(_seed_line(seed))
+    return sorted(lines)
 
 
-def toolchain_key(root: Path, commit: str = "HEAD") -> str:
+def toolchain_key(root: Path, commit: str = "HEAD",
+                  seed: str | None = None) -> str:
     """The compiler build's key (`toolchain-<key>`): sha256 of its inputs."""
-    text = "\n".join(toolchain_key_lines(root, commit))
+    text = "\n".join(toolchain_key_lines(root, commit, seed))
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
-def key_lines(root: Path, commit: str = "HEAD") -> list[str]:
+def key_lines(root: Path, commit: str = "HEAD",
+              seed: str | None = None) -> list[str]:
     """Sorted "<path> <git-tree-hash>" lines: every path src_key consults.
 
     The key itself folds the toolchain key in as one line; this path-level
     view is what `-v` prints, and every path it names is one the key covers
     (through the toolchain key or directly)."""
-    return [f"{p} {_git_tree_hash(root, commit, p)}" for p in input_roots(root, commit)]
+    return [f"{p} {_git_tree_hash(root, commit, p)}"
+            for p in input_roots(root, commit, seed)]
 
 
-def src_key(root: Path, commit: str = "HEAD") -> str:
+def src_key(root: Path, commit: str = "HEAD", seed: str | None = None) -> str:
     """The staged tree's key (`:src-<key>`, layer 2).
 
     Defined in terms of layer 1: the toolchain key, plus the git tree hash
     of every staged root it does not already name.  A toolchain input that
     is not staged (the builder recipe) still moves this key, so the two can
     never drift apart."""
-    toolchain_roots = set(toolchain_input_roots(root, commit))
+    seed = _check_seed(seed)
+    toolchain_roots = set(toolchain_input_roots(root, commit, seed))
     layer2 = set(IMAGE_RUNTIME_ROOTS) | set(staged_roots(root, commit))
     rest = sorted(p for p in layer2 if p not in toolchain_roots)
-    lines = [f"toolchain {toolchain_key(root, commit)}"]
+    lines = [f"toolchain {toolchain_key(root, commit, seed)}"]
     lines += [f"{p} {_git_tree_hash(root, commit, p)}" for p in rest]
     return hashlib.sha256("\n".join(lines).encode()).hexdigest()[:16]
+
+
+def _split_seed(args: list[str]) -> tuple[list[str], str | None]:
+    """Pull `--seed K` / `--seed=K` out of the argument list."""
+    rest, seed = [], None
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--seed":
+            if i + 1 >= len(args):
+                raise SystemExit("builder_src_key: --seed needs a toolchain key")
+            seed = args[i + 1]
+            i += 2
+        elif arg.startswith("--seed="):
+            seed = arg.split("=", 1)[1]
+            i += 1
+        else:
+            rest.append(arg)
+            i += 1
+    return rest, seed
 
 
 def main(argv: list[str]) -> int:
@@ -244,12 +326,18 @@ def main(argv: list[str]) -> int:
     args = [a for a in args if a != "-v"]
     toolchain = "--toolchain" in args
     args = [a for a in args if a != "--toolchain"]
+    args, seed = _split_seed(args)
     commit = args[0] if args else "HEAD"
-    lines = (toolchain_key_lines if toolchain else key_lines)(WORKSPACE, commit)
-    if verbose:
-        for line in lines:
-            print(line, file=sys.stderr)
-    print((toolchain_key if toolchain else src_key)(WORKSPACE, commit))
+    try:
+        lines = (toolchain_key_lines if toolchain else key_lines)(
+            WORKSPACE, commit, seed)
+        if verbose:
+            for line in lines:
+                print(line, file=sys.stderr)
+        print((toolchain_key if toolchain else src_key)(WORKSPACE, commit, seed))
+    except ValueError as exc:
+        print(f"builder_src_key: {exc}", file=sys.stderr)
+        return 2
     return 0
 
 

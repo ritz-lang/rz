@@ -1290,11 +1290,12 @@ def test_a_full_step_without_a_fresh_report_keeps_the_last_history(
 # unit suite's likely-first pre-pass alone.  `--tier release` runs every step.
 # --------------------------------------------------------------------------
 
-def test_release_only_steps_are_the_boot_and_the_full_unit_suite():
-    """The release tier is the train gate plus exactly two steps."""
+def test_release_only_steps_are_the_boot_the_unit_suite_and_the_seed_cross_check():
+    """The release tier is the train gate plus exactly three steps."""
     release_only = [s for s in ci_local.load_steps() if ci_local.is_release_only(s)]
     assert [s.name for s in release_only] == [
         "Boot harland under OVMF (native + GRUB-EFI, init Tier-1 suite)",
+        "Cross-check the ritz0-seeded and key-seeded bootstraps",
         ci_local.PYTEST_STEP,
     ]
 
@@ -1315,10 +1316,12 @@ def test_list_marks_release_only_steps(capsys):
     assert ci_local.main(["--list"]) == 0
     out = capsys.readouterr().out
     boot = "Boot harland under OVMF (native + GRUB-EFI, init Tier-1 suite)"
+    cross = "Cross-check the ritz0-seeded and key-seeded bootstraps"
     assert f"{boot}  (release)" in out
+    assert f"{cross}  (release)" in out
     assert f"{ci_local.PYTEST_STEP}  (release)" in out
-    # The two release-only steps are the only `(release)` tags.
-    assert out.count("(release)") == 2
+    # The three release-only steps are the only `(release)` tags.
+    assert out.count("(release)") == 3
 
 
 @pytest.mark.integration

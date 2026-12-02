@@ -542,9 +542,16 @@ glibc 2.41, about 78 MB unpacked.
 1. `toolchain`: the base, apt.llvm.org's clang-21, lld-21 and llvm-21,
    binutils, make, and python3 with venv.
 2. `bootstrap`: llvmlite pinned by `projects/ritz/requirements.lock`, then
-   `make -C projects/ritz ritz1-bootstrap`. ritz0 builds ritz1 (stage 1),
-   and ritz1_bootstrap builds ritz1 (stage 2).
-3. `check_fixed_point.sh`: ritz1 rebuilds ritz1 through ritz1's
+   `make -C projects/ritz ritz1-bootstrap`. With the default `SEED=auto`
+   (nothing published on a bare build) ritz0 builds ritz1 (stage 1), and
+   ritz1_bootstrap builds ritz1 (stage 2). With
+   `--build-arg SEED=<toolchain key>` a published, already-built ritz1 is
+   fetched instead (`scripts/seed-compiler.sh`) and builds stage 1; ritz0,
+   `cas.py` and llvmlite are then not installed at all, so no Python
+   compiler is on the path (AGAST #5073). `SEED=ritz0` forces the historical
+   path.
+3. `check_fixed_point.sh` (or, for a seeded build, the bootstrap target
+   itself): ritz1 rebuilds ritz1 through ritz1's
    own Makefile (same modules, ritzlib objects, link order and flags; only
    `RITZ1` and `BUILD_DIR` differ) into stage 3, and the build fails unless
    stage 3 is byte-identical to stage 2. On 6892b71c6 all 89 modules'
