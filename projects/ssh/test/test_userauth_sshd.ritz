@@ -1,0 +1,479 @@
+# projects/ssh/test/test_userauth_sshd.ritz - publickey login against sshd
+#
+# A throwaway OpenSSH sshd listens on 127.0.0.1 with a generated host key and
+# an authorized ed25519 key. The client completes the transport handshake and
+# authenticates: a local key file succeeds, a key the server does not know is
+# refused, an encrypted key file opens with its passphrase, and a real
+# ssh-agent (started here with a private socket) signs the request. Nothing
+# leaves the host. If sshd, ssh-keygen, ssh-agent or ssh-add is missing the
+# test says so and does not pass silently.
+
+import ritzlib.command { find_command }
+import ritzlib.fs { is_file, mkdir, read_file, remove_dir_all, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_empty, span_from_strview, span_from_vec }
+import ritzlib.string { String, string_from, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { exec_capture, sandbox_path }
+import ritzlib.timer { now_nanos }
+
+import ritzlib.net { Socket, socket_tcp }
+import ritzlib.os.env { env_get }
+
+import cryptosec.crypto_error { CryptoError }
+import cryptosec.random { random_bytes }
+
+import ssh.agent { Agent, NoAgent, StreamAgent }
+import ssh.client { Client, ClientEvent, client_new }
+import ssh.keyfile { Ed25519Key, parse_private }
+import ssh.transport { HostPolicy, Rng }
+import ssh.userauth { AuthIdentity, agent_identities, merge_identities }
+
+import agent_socket { unix_agent_connect, UnixAgentSocket }
+
+# 0700: this run's sandbox.
+const PRIVATE_DIR_MODE: i32 = 448
+const RECV_BYTES: i64 = 16384
+const RECV_TIMEOUT_MS: i32 = 10000
+const MAX_ROUNDS: i64 = 500
+
+# The system CSPRNG, for a real connection.
+struct SystemRng
+
+impl Rng for SystemRng
+    fn fill(self: @&SystemRng, buf: [u8]) -> Result<(), CryptoError>
+        if random_bytes(buf.ptr, buf.len as u64) == 0
+            return Ok(())
+        Err(CryptoError.RandomFailed)
+
+# ============================================================================
+# Process and filesystem helpers
+# ============================================================================
+
+fn sleep_ms(ms: i64)
+    let start: i64 = now_nanos()
+    let span: i64 = ms * 1_000_000
+    while now_nanos() - start < span
+        pass
+
+[[test_helper]]
+fn shell(command: StrView) -> bool
+    let args: [2]StrView = ["-c", command]
+    match exec_capture("/bin/sh", @args, span_empty<StrView>(), "")
+        Ok(captured) => captured.status.exit_code == 0
+        Err(_) => false
+
+fn find_tool(name: StrView, absolute: StrView) -> Option<String>
+    if is_file(absolute)
+        return Some(string_from(absolute))
+    find_command(name)
+
+fn missing(tool: StrView) -> i32
+    eprint("SKIP: {tool} is not installed\n")
+    0
+
+[[test_helper]]
+fn read_text(path: StrView) -> String
+    match read_file(path)
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the file is readable"
+            string_new()
+
+fn path_in(dir: StrView, name: StrView) -> String
+    var path: String = string_with_cap(dir.len + name.len + 2)
+    format_into(@&path, "{dir}/{name}")
+    path
+
+fn write_text(path: StrView, text: StrView) -> bool
+    match write_file(path, text)
+        Ok(_) => true
+        Err(_) => false
+
+# The free loopback port the kernel hands out; sshd will listen on it.
+[[test_helper]]
+fn free_port() -> i32
+    var socket: Socket = match socket_tcp()
+        Ok(value) => value
+        Err(_) =>
+            assert false, "a TCP socket opens"
+            return 0
+    defer socket.close()
+    match socket.bind("127.0.0.1", 0)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the probe socket binds"
+            return 0
+    match socket.local_port()
+        Ok(port) => port
+        Err(_) =>
+            assert false, "the probe socket has a port"
+            0
+
+# ============================================================================
+# A throwaway sshd
+# ============================================================================
+
+struct Sshd
+    port: i32
+    pid_path: String
+
+impl Drop for Sshd
+    fn drop(self: @&Sshd)
+        var kill: String = string_with_cap(self.pid_path.len() + 32)
+        format_into(@&kill, "kill $(cat {self.pid_path.as_view()}) 2>/dev/null")
+        shell(kill.as_view())
+
+# Generate a host key, write a config that authorizes `authorized`, and start
+# sshd in the foreground on a free loopback port.
+[[test_helper]]
+fn start_sshd(dir: StrView, sshd: StrView, keygen: StrView,
+              authorized: StrView) -> Sshd
+    let host_key: String = path_in(dir, "host_ed25519")
+    let key_args: [7]StrView = ["-q", "-t", "ed25519", "-N", "", "-f", host_key.as_view()]
+    match exec_capture(keygen, @key_args, span_empty<StrView>(), "")
+        Ok(captured) =>
+            if captured.status.exit_code != 0
+                assert false, "ssh-keygen writes the host key"
+        Err(_) =>
+            assert false, "ssh-keygen runs"
+
+    let port: i32 = free_port()
+    let config_path: String = path_in(dir, "sshd_config")
+    let pid_path: String = path_in(dir, "sshd.pid")
+    var config: String = string_with_cap(600)
+    format_into(@&config,
+        "ListenAddress 127.0.0.1\nPort {port}\nHostKey {host_key.as_view()}\nUsePAM no\nStrictModes no\nUseDNS no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nChallengeResponseAuthentication no\nPubkeyAuthentication yes\nAuthorizedKeysFile {authorized}\nPermitRootLogin yes\nKexAlgorithms curve25519-sha256\nHostKeyAlgorithms ssh-ed25519\nCiphers aes128-gcm@openssh.com\nLogLevel ERROR\n")
+    if not write_text(config_path.as_view(), config.as_view())
+        assert false, "the sshd config is writable"
+
+    var start_script: String = string_with_cap(300)
+    format_into(@&start_script,
+        "{sshd} -D -e -f {config_path.as_view()} >/dev/null 2>&1 & echo $! > {pid_path.as_view()}")
+    if not shell(start_script.as_view())
+        assert false, "sshd starts"
+    Sshd { port: port, pid_path: pid_path }
+
+# ============================================================================
+# Connecting and logging in
+# ============================================================================
+
+# Connect to the loopback sshd once it listens; a fresh socket per attempt.
+[[test_helper]]
+fn connect(port: i32) -> Option<Socket>
+    var connection: Option<Socket> = None
+    for _ in 0..100
+        match socket_tcp()
+            Ok(probe) =>
+                var candidate: Socket = probe
+                match candidate.connect("127.0.0.1", port)
+                    Ok(_) =>
+                        connection = Some(candidate)
+                        break
+                    Err(_) =>
+                        candidate.close()
+                        sleep_ms(50)
+            Err(_) =>
+                sleep_ms(50)
+    match connection
+        Some(socket) =>
+            match socket.set_io_timeout(RECV_TIMEOUT_MS)
+                Ok(_) => pass
+                Err(_) =>
+                    assert false, "the connection has a receive timeout"
+            Some(socket)
+        None => None
+
+# What one login attempt produced.
+struct Login
+    authenticated: bool
+    methods: String
+    banner: String
+
+# Drive the client against the connected sshd until it finishes.
+[[test_helper]]
+fn login<A: Agent>(port: i32, user: StrView, identities: Vec<AuthIdentity>,
+                   agent: A) -> Login
+    var socket: Socket = match connect(port)
+        Some(value) => value
+        None =>
+            assert false, "sshd accepts a loopback connection"
+            return Login { authenticated: false, methods: string_new(), banner: string_new() }
+    defer socket.close()
+    var client: Client<SystemRng, A> = match client_new(
+        SystemRng{}, HostPolicy.AcceptAny, 0, user, identities, agent)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the client starts"
+            return Login { authenticated: false, methods: string_new(), banner: string_new() }
+    var result: Login = Login {
+        authenticated: false,
+        methods: string_new(),
+        banner: string_new()
+    }
+    var rounds: i64 = 0
+    while not client.is_done() and rounds < MAX_ROUNDS
+        rounds += 1
+        let out: Vec<u8> = client.take_output()
+        if out.len > 0
+            match socket.send_all(span_from_vec<u8>(@out))
+                Ok(_) => pass
+                Err(_) =>
+                    assert false, "the client's bytes are sent"
+                    return result
+        var buf: Vec<u8> = vec_new<u8>()
+        match socket.recv_into(@&buf, RECV_BYTES)
+            Ok(read) =>
+                if read == 0
+                    break
+            Err(_) =>
+                assert false, "sshd answers the client"
+                return result
+        client.feed(span_from_vec<u8>(@buf))
+        match client.advance(now_nanos() / 1_000_000)
+            Ok(_) => pass
+            Err(error) =>
+                let text: String = error.describe()
+                eprint("client failed: {text.as_view()}\n")
+                assert false, "the client advances"
+                return result
+        loop
+            match client.next_event()
+                Some(event) => match event
+                    ClientEvent.Banner(text) => result.banner = text
+                    ClientEvent.ServerSigAlgs(_) => pass
+                    ClientEvent.HostKeyUnknown(_) => pass
+                    ClientEvent.Authenticated =>
+                        result.authenticated = true
+                    ClientEvent.Failed(methods, _) =>
+                        result.methods = methods
+                    ClientEvent.Disconnected(_, description) =>
+                        eprint("disconnected: {description.as_view()}\n")
+                None => break
+    result
+
+# Load one unencrypted OpenSSH private key file as an identity.
+[[test_helper]]
+fn file_identity(path: StrView, passphrase: StrView) -> Option<AuthIdentity>
+    let text: String = read_text(path)
+    let key: Ed25519Key = match parse_private(text.as_view(), passphrase)
+        Ok(value) => value
+        Err(_) => return None
+    match AuthIdentity.from_key(key)
+        Ok(identity) => Some(identity)
+        Err(_) => None
+
+# ============================================================================
+# Tests
+# ============================================================================
+
+[[test]]
+fn test_publickey_key_file_login_succeeds() -> i32
+    let sshd: String = match find_tool("sshd", "/usr/sbin/sshd")
+        Some(path) => path
+        None => return missing("sshd")
+    let keygen: String = match find_tool("ssh-keygen", "/usr/bin/ssh-keygen")
+        Some(path) => path
+        None => return missing("ssh-keygen")
+    let user: StrView = env_get("USER").unwrap_or("root")
+    let dir: String = sandbox_path("rz_ssh_auth_ok", "")
+    match mkdir(dir.as_view(), PRIVATE_DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sandbox directory is creatable"
+            return 1
+    defer remove_dir_all(dir.as_view())
+
+    let client_key: String = path_in(dir.as_view(), "client_ed25519")
+    let gen: [7]StrView = ["-q", "-t", "ed25519", "-N", "", "-f", client_key.as_view()]
+    match exec_capture(keygen.as_view(), @gen, span_empty<StrView>(), "")
+        Ok(captured) =>
+            if captured.status.exit_code != 0
+                assert false, "ssh-keygen writes the client key"
+                return 1
+        Err(_) =>
+            assert false, "ssh-keygen runs"
+            return 1
+    let authorized: String = path_in(dir.as_view(), "client_ed25519.pub")
+    let server: Sshd = start_sshd(dir.as_view(), sshd.as_view(), keygen.as_view(),
+                                  authorized.as_view())
+
+    var identities: Vec<AuthIdentity> = vec_new<AuthIdentity>()
+    match file_identity(client_key.as_view(), "")
+        Some(identity) => identities.push(identity)
+        None =>
+            assert false, "the generated private key parses"
+            return 1
+    let outcome: Login = login(server.port, user, identities, NoAgent{})
+    assert outcome.authenticated, "the authorized key logs in"
+    0
+
+[[test]]
+fn test_unknown_key_is_refused() -> i32
+    let sshd: String = match find_tool("sshd", "/usr/sbin/sshd")
+        Some(path) => path
+        None => return missing("sshd")
+    let keygen: String = match find_tool("ssh-keygen", "/usr/bin/ssh-keygen")
+        Some(path) => path
+        None => return missing("ssh-keygen")
+    let user: StrView = env_get("USER").unwrap_or("root")
+    let dir: String = sandbox_path("rz_ssh_auth_bad", "")
+    match mkdir(dir.as_view(), PRIVATE_DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sandbox directory is creatable"
+            return 1
+    defer remove_dir_all(dir.as_view())
+
+    # The server knows `good`; the client offers `bad`.
+    let good_key: String = path_in(dir.as_view(), "good_ed25519")
+    let good: [7]StrView = ["-q", "-t", "ed25519", "-N", "", "-f", good_key.as_view()]
+    match exec_capture(keygen.as_view(), @good, span_empty<StrView>(), "")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "ssh-keygen writes the authorized key"
+            return 1
+    let bad_key: String = path_in(dir.as_view(), "bad_ed25519")
+    let bad: [7]StrView = ["-q", "-t", "ed25519", "-N", "", "-f", bad_key.as_view()]
+    match exec_capture(keygen.as_view(), @bad, span_empty<StrView>(), "")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "ssh-keygen writes the client key"
+            return 1
+    let authorized: String = path_in(dir.as_view(), "good_ed25519.pub")
+    let server: Sshd = start_sshd(dir.as_view(), sshd.as_view(), keygen.as_view(),
+                                  authorized.as_view())
+
+    var identities: Vec<AuthIdentity> = vec_new<AuthIdentity>()
+    match file_identity(bad_key.as_view(), "")
+        Some(identity) => identities.push(identity)
+        None =>
+            assert false, "the bad private key parses"
+            return 1
+    let outcome: Login = login(server.port, user, identities, NoAgent{})
+    assert not outcome.authenticated, "an unauthorized key is refused"
+    assert outcome.methods.contains("publickey"), "the server still offers publickey"
+    0
+
+[[test]]
+fn test_encrypted_key_opens_with_its_passphrase() -> i32
+    let sshd: String = match find_tool("sshd", "/usr/sbin/sshd")
+        Some(path) => path
+        None => return missing("sshd")
+    let keygen: String = match find_tool("ssh-keygen", "/usr/bin/ssh-keygen")
+        Some(path) => path
+        None => return missing("ssh-keygen")
+    let user: StrView = env_get("USER").unwrap_or("root")
+    let dir: String = sandbox_path("rz_ssh_auth_enc", "")
+    match mkdir(dir.as_view(), PRIVATE_DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sandbox directory is creatable"
+            return 1
+    defer remove_dir_all(dir.as_view())
+
+    let secret: StrView = "correct horse battery staple"
+    let client_key: String = path_in(dir.as_view(), "client_ed25519")
+    let gen: [7]StrView = ["-q", "-t", "ed25519", "-N", secret, "-f", client_key.as_view()]
+    match exec_capture(keygen.as_view(), @gen, span_empty<StrView>(), "")
+        Ok(captured) =>
+            if captured.status.exit_code != 0
+                assert false, "ssh-keygen writes the encrypted key"
+                return 1
+        Err(_) =>
+            assert false, "ssh-keygen runs"
+            return 1
+    let authorized: String = path_in(dir.as_view(), "client_ed25519.pub")
+    let server: Sshd = start_sshd(dir.as_view(), sshd.as_view(), keygen.as_view(),
+                                  authorized.as_view())
+
+    var identities: Vec<AuthIdentity> = vec_new<AuthIdentity>()
+    match file_identity(client_key.as_view(), secret)
+        Some(identity) => identities.push(identity)
+        None =>
+            assert false, "the encrypted key opens with the passphrase"
+            return 1
+    let outcome: Login = login(server.port, user, identities, NoAgent{})
+    assert outcome.authenticated, "the encrypted key logs in"
+    0
+
+[[test]]
+fn test_agent_signs_the_publickey_request() -> i32
+    let sshd: String = match find_tool("sshd", "/usr/sbin/sshd")
+        Some(path) => path
+        None => return missing("sshd")
+    let keygen: String = match find_tool("ssh-keygen", "/usr/bin/ssh-keygen")
+        Some(path) => path
+        None => return missing("ssh-keygen")
+    let agent_bin: String = match find_tool("ssh-agent", "/usr/bin/ssh-agent")
+        Some(path) => path
+        None => return missing("ssh-agent")
+    let add_bin: String = match find_tool("ssh-add", "/usr/bin/ssh-add")
+        Some(path) => path
+        None => return missing("ssh-add")
+    let user: StrView = env_get("USER").unwrap_or("root")
+    let dir: String = sandbox_path("rz_ssh_auth_agent", "")
+    match mkdir(dir.as_view(), PRIVATE_DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sandbox directory is creatable"
+            return 1
+    defer remove_dir_all(dir.as_view())
+
+    let client_key: String = path_in(dir.as_view(), "client_ed25519")
+    let gen: [7]StrView = ["-q", "-t", "ed25519", "-N", "", "-f", client_key.as_view()]
+    match exec_capture(keygen.as_view(), @gen, span_empty<StrView>(), "")
+        Ok(captured) =>
+            if captured.status.exit_code != 0
+                assert false, "ssh-keygen writes the client key"
+                return 1
+        Err(_) =>
+            assert false, "ssh-keygen runs"
+            return 1
+    let authorized: String = path_in(dir.as_view(), "client_ed25519.pub")
+    let server: Sshd = start_sshd(dir.as_view(), sshd.as_view(), keygen.as_view(),
+                                  authorized.as_view())
+
+    # Start an agent on a private socket and load the authorized key.
+    let sock: String = path_in(dir.as_view(), "agent.sock")
+    let agent_pid: String = path_in(dir.as_view(), "agent.pid")
+    var start_agent: String = string_with_cap(300)
+    format_into(@&start_agent,
+        "{agent_bin.as_view()} -D -a {sock.as_view()} >/dev/null 2>&1 & echo $! > {agent_pid.as_view()}")
+    if not shell(start_agent.as_view())
+        assert false, "ssh-agent starts"
+        return 1
+    var stop_agent: String = string_with_cap(agent_pid.len() + 32)
+    format_into(@&stop_agent, "kill $(cat {agent_pid.as_view()}) 2>/dev/null")
+    defer shell(stop_agent.as_view())
+
+    var agent_env: String = string_with_cap(sock.len() + 20)
+    format_into(@&agent_env, "SSH_AUTH_SOCK={sock.as_view()}")
+    let env: [1]StrView = [agent_env.as_view()]
+    let add_args: [1]StrView = [client_key.as_view()]
+    let added: bool = match exec_capture(add_bin.as_view(), @add_args, @env, "")
+        Ok(captured) => captured.status.exit_code == 0
+        Err(_) => false
+    if not added
+        assert false, "ssh-add loads the key into the agent"
+        return 1
+
+    var socket: UnixAgentSocket = match unix_agent_connect(sock.as_view())
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the agent socket connects"
+            return 1
+    var agent: StreamAgent<UnixAgentSocket> = StreamAgent.new(socket)
+    var agent_keys: Vec<AuthIdentity> = match agent_identities(@&agent)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the agent lists its identity"
+            return 1
+    assert agent_keys.len() == 1, "the agent holds the one loaded key"
+    let identities: Vec<AuthIdentity> = merge_identities(agent_keys,
+                                                         vec_new<AuthIdentity>(), false)
+    let outcome: Login = login(server.port, user, identities, agent)
+    assert outcome.authenticated, "the agent signs the publickey request"
+    0
