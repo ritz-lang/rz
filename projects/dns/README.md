@@ -2,7 +2,7 @@
 
 DNS for Ritz: the RFC 1035 wire codec, the resolver core that decides which
 server answers, caches the reply and follows CNAMEs, and `dig`, a compatible
-lookup tool for Linux.
+lookup tool for Linux and Harland.
 
 **Part of the [Ritz Ecosystem](../ritz/docs/ECOSYSTEM.md).** The Harland
 resolver that uses it is designed in
@@ -36,8 +36,9 @@ The lookup half is Linux userspace, over ritzlib's UDP socket:
   a datagram whose source address/port, ID or question does not match.
 - `lib/udp.ritz`: `UdpTransport`, one exchange per socket, with the query ID
   from `getrandom(2)`.
-- `lib/resolve.ritz`: retries with a per-attempt deadline and no TCP retry on
-  a truncated (TC) answer.
+- `lib/resolve.ritz`: retries with a per-attempt deadline, no TCP retry on a
+  truncated (TC) answer, and `resolve_servers`, which tries a list in order,
+  the lease's DNS servers as dig uses them.
 - `lib/config.ritz`: the default server, the first `nameserver` in
   `/etc/resolv.conf`.
 - `lib/output.ritz`: dig's header and QUESTION/ANSWER/AUTHORITY/ADDITIONAL
@@ -53,6 +54,11 @@ It exits 0 when a reply arrived (any RCODE), 9 when there was no reply or the
 answer was truncated, and 10 for an internal error — dig's codes. Servers are
 IPv4 addresses: ritzlib's UDP socket is `AF_INET` (an IPv6 `@server` or
 nameserver is reported as an internal error).
+
+`src/fixture/main.ritz` is `fixture`, a canned UDP server (A, MX, PTR,
+NXDOMAIN, TC for example.test) that the Harland dig boot
+(`projects/harland/tools/test_dig_boot.sh`) runs on the host, reached from
+the guest through QEMU's user network at `10.0.2.2`.
 
 Supported rdata: A, AAAA, NS, CNAME, PTR, MX, TXT, SOA, SRV, and OPT (EDNS0).
 Any other type is kept as bytes and printed as `\# <len> <hex>`.

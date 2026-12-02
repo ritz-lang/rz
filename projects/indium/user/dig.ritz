@@ -1,0 +1,139 @@
+# dig: a DNS lookup on Harland
+#
+# The command line, wire codec, resolver and output are projects/dns's; this
+# tool supplies the network and the Harland server default. It attaches to
+# the ring-2 service, picks the server (the @server token, else the DHCP
+# lease's DNS servers in order), builds one recursive query with an ID from
+# GetRandom, exchanges it over libnet, and prints dig's report. The exit
+# codes are dig's: 0 answered, 9 no reply, 10 internal error.
+#
+# The directory has a 100 Hz wall clock but resolve uses monotonic time, and
+# the transport's ShmWait deadline is the same monotonic millisecond.
+
+import ritzlib.argspec { ArgSpec }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { eprints, prints }
+import ritzlib.net_addr { SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.random { random_fill }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import driver_abi.link { NetAddr }
+import dns.build { build_query_with }
+import dns.cli { CliError, Options, parse, spec }
+import dns.output { render, render_short }
+import dns.resolve { ResolveError, resolve_servers }
+import net_attach { link_mtu, net_attach }
+import dig_cli { ServerChoice, servers_for }
+import dig_transport { HarlandTransport, init_exchange }
+
+const EXIT_ANSWERED: i32 = 0
+const EXIT_NO_REPLY: i32 = 9
+const EXIT_INTERNAL: i32 = 10
+
+# Report `message` on stderr and return the internal-error status.
+fn internal(message: StrView) -> i32
+    eprints("dig: ")
+    eprints(message)
+    eprints("\n")
+    EXIT_INTERNAL
+
+# Report a command-line failure and return its status.
+fn cli_code(e: CliError) -> i32
+    match e
+        CliError.Args(arg) =>
+            let arg_spec: ArgSpec = spec()
+            arg_spec.error_print(@arg)
+            EXIT_INTERNAL
+        _ =>
+            let why: String = e.describe()
+            internal(why.as_view())
+
+# The 16-bit query ID from GetRandom (D5). The ID is the one thing an
+# off-path reply has to guess, so it never comes from a counter.
+fn query_id() -> Result<u16, Errno>
+    var bytes: [2]u8 = [0, 0]
+    let buf: [u8] = @bytes
+    random_fill(buf)?
+    let hi: u16 = bytes[0] as u16
+    let lo: u16 = bytes[1] as u16
+    Ok((hi << 8) | lo)
+
+# Send one query and print its answer; the exit status.
+fn query(
+    opts: Options, servers: Vec<SocketAddr>,
+    exchange: u64, mtu: Option<u32>
+) -> i32
+    let id: u16 = match query_id()
+        Ok(v) => v
+        Err(e) =>
+            let why: StrView = e.message()
+            return internal(why)
+
+    var wire: Vec<u8> = vec_new<u8>()
+    match build_query_with(id, opts.name.as_view(), opts.qtype, opts.recurse)
+        Ok(q) => wire = q
+        Err(e) =>
+            let why: String = e.describe()
+            return internal(why.as_view())
+
+    var transport: HarlandTransport = HarlandTransport.new(exchange, mtu)
+    match resolve_servers(
+        @&transport, span_from_vec<u8>(@wire), span_from_vec<SocketAddr>(@servers),
+        opts.timeout_ms, opts.tries
+    )
+        Ok(answer) =>
+            var out: String = String.new()
+            if opts.short
+                render_short(@answer, @&out)
+            else
+                render(@answer, @&out)
+            prints(out.as_view())
+            let message = answer.message()
+            if message.header.truncated
+                return EXIT_NO_REPLY
+            return EXIT_ANSWERED
+        Err(e) =>
+            match e
+                ResolveError.NoReply =>
+                    eprint("dig: no reply from the server\n")
+                    EXIT_NO_REPLY
+                ResolveError.Transport(t) =>
+                    let why: String = t.describe()
+                    internal(why.as_view())
+                ResolveError.Parse(d) =>
+                    let why: String = d.describe()
+                    internal(why.as_view())
+
+# Attach, choose the servers and run the lookup.
+fn run(opts: Options) -> i32
+    match net_attach()
+        Ok(attached) =>
+            init_exchange(attached.region)
+            let lease: NetAddr = attached.lease
+            let servers: Vec<SocketAddr> = match servers_for(@opts, @lease)
+                ServerChoice.Servers(list) => list
+                ServerChoice.BadAddress(_) =>
+                    return internal("the @server is not an IP address")
+                ServerChoice.NoLeaseServer =>
+                    return internal("no DNS server in the DHCP lease")
+            query(opts, servers, attached.handle, link_mtu())
+        Err(e) =>
+            eprint("dig: {e.call}: errno {e.errno}\n")
+            0 - e.errno
+
+# The tool's entry point: answer --help, then parse and run one lookup.
+pub fn main(args: Span<StrView>) -> i32
+    for i in 1..args.len
+        let arg: StrView = args[i]
+        if arg.eq("--help") or arg.eq("-h")
+            let arg_spec: ArgSpec = spec()
+            arg_spec.print_help()
+            return EXIT_ANSWERED
+    match parse(args.from(1))
+        Ok(opts) => run(opts)
+        Err(e) => cli_code(e)
