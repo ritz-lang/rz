@@ -138,6 +138,7 @@ boot() {
         -device intel-iommu,intremap=on,eim=on \
         -device "$NIC_DEV" -netdev user,id=net0 \
         -device "VGA,edid=on,xres=$GOP_WIDTH,yres=$GOP_HEIGHT" \
+        -device "virtio-keyboard-pci,romfile=" \
         -serial "$serial" -display none -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
         -drive "format=raw,file=fat:rw:$WORK/esp"
@@ -162,7 +163,7 @@ t_file="$(frame_time "$out_file")"
 # insert at the caret, `clear` must leave only a prompt, and one Ctrl-C must
 # stop a running ping: prism_session.py reports each phase on its stdout.
 if [ "$rc" -eq 0 ]; then
-    for marker in "ECHO before Enter" "MIDLINE insert at the caret" "CLEAR" "CTRL-C stopped ping"; do
+    for marker in "ECHO before Enter" "MIDLINE insert at the caret" "CLEAR" "CTRL-C stopped ping" "TILING both tiles" "TILING closed, one pane fills the screen"; do
         if ! printf '%s\n' "$out_none" | grep -qF "$marker"; then
             echo "FAIL: the Prism terminal did not report '$marker' (AGAST #5474)" >&2
             rc=1
