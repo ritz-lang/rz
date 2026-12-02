@@ -1,25 +1,186 @@
 # projects/ssh/test/test_cli.ritz - command-line handling
+#
+# The expected readings are OpenSSH ssh(1)'s: options end at the destination,
+# `-l` outranks the destination's `user@`, the destination splits at its last
+# `@`, and `-t` given twice forces a pty.
 
+import ritzlib.argspec { ArgSpec, ParsedArgs }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
-import ssh.cli { wants_help }
+import ssh.cli {
+    CliError, EXIT_CONNECTION_FAILED, Invocation, SessionEnd, TtyRequest,
+    ssh_spec, wants_help
+}
+
+# The invocation `args` (argv without the program name) parses to. Fails
+# the calling test when it does not.
+[[test_helper]]
+fn invoked(args: Span<StrView>) -> Invocation
+    let spec: ArgSpec = ssh_spec()
+    let parsed: ParsedArgs = spec.parse(args).unwrap()
+    match Invocation.from_args(@parsed)
+        Ok(inv) => inv
+        Err(e) =>
+            eprint("{e.describe().as_view()}\n")
+            assert false, "the command line is an invocation"
+            Invocation.from_args(@parsed).unwrap()
+
+# The error `args` is refused with, or None when it parses.
+fn refused(args: Span<StrView>) -> Option<CliError>
+    let spec: ArgSpec = ssh_spec()
+    let parsed: ParsedArgs = spec.parse(args).unwrap()
+    match Invocation.from_args(@parsed)
+        Ok(_) => None
+        Err(e) => Some(e)
+
+[[test_helper]]
+fn some_text(got: Option<StrView>, expected: StrView) -> bool
+    match got
+        Some(v) =>
+            assert v.eq(expected), "the value"
+            true
+        None =>
+            assert false, "a value is present"
+            false
 
 [[test]]
 fn test_wants_help_recognises_both_spellings() -> i32
-    let short: [2]StrView = ["ssh", "-h"]
-    let long: [2]StrView = ["ssh", "--help"]
+    let short: [2]StrView = ["ssh-keygen", "-h"]
+    let long: [2]StrView = ["ssh-keygen", "--help"]
     assert wants_help(@short), "-h asks for help"
     assert wants_help(@long), "--help asks for help"
     0
 
 [[test]]
 fn test_wants_help_ignores_a_normal_invocation() -> i32
-    let args: [4]StrView = ["ssh", "-p", "2222", "user@host"]
+    let args: [3]StrView = ["ssh-keygen", "-f", "key"]
     assert not wants_help(@args), "a normal invocation is not a help request"
     0
 
 [[test]]
-fn test_wants_help_finds_the_flag_after_an_option() -> i32
-    let args: [4]StrView = ["ssh", "-p", "2222", "--help"]
-    assert wants_help(@args), "--help after an option still asks for help"
+fn test_ssh_help_is_an_option_only_before_the_destination() -> i32
+    let before: [2]StrView = ["--help", "host"]
+    let after: [3]StrView = ["host", "ls", "--help"]
+    let spec: ArgSpec = ssh_spec()
+    let asked: ParsedArgs = spec.parse(@before).unwrap()
+    assert asked.switch("help"), "--help before the destination"
+    let inv: Invocation = invoked(@after)
+    match inv.command_line()
+        Some(line) =>
+            assert line.as_view().eq("ls --help"), "the remote command keeps --help"
+        None =>
+            assert false, "there is a command"
+    0
+
+[[test]]
+fn test_invocation_splits_user_and_host() -> i32
+    let args: [1]StrView = ["alice@example.com"]
+    let inv: Invocation = invoked(@args)
+    assert inv.host.eq("example.com"), "the host"
+    assert some_text(inv.login, "alice"), "the user"
+    assert inv.command_line().is_none(), "no command: a shell"
+    0
+
+[[test]]
+fn test_invocation_splits_at_the_last_at_sign() -> i32
+    let args: [1]StrView = ["me@corp@bastion"]
+    let inv: Invocation = invoked(@args)
+    assert inv.host.eq("bastion"), "the host"
+    assert some_text(inv.login, "me@corp"), "the user keeps its @"
+    0
+
+[[test]]
+fn test_invocation_login_option_outranks_the_destination_user() -> i32
+    let args: [3]StrView = ["-l", "root", "alice@example.com"]
+    let inv: Invocation = invoked(@args)
+    assert some_text(inv.login, "root"), "-l wins"
+    let bare: [1]StrView = ["example.com"]
+    let plain: Invocation = invoked(@bare)
+    assert plain.login.is_none(), "no user given"
+    0
+
+[[test]]
+fn test_invocation_reads_every_option() -> i32
+    let args: [16]StrView = [
+        "-p", "2222", "-i", "k1", "-i", "k2", "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=accept-new", "-vv", "-T", "host",
+        "echo", "-n", "hi"
+    ]
+    let inv: Invocation = invoked(@args)
+    match inv.port
+        Some(p) =>
+            assert p == 2222, "the port"
+        None =>
+            assert false, "-p sets the port"
+    assert inv.identity_files.len == 2, "each -i"
+    assert inv.identity_files[0].eq("k1"), "in order"
+    assert inv.identity_files[1].eq("k2"), "in order"
+    assert inv.options.len == 2, "each -o"
+    assert inv.options[1].eq("StrictHostKeyChecking=accept-new"), "verbatim"
+    assert inv.verbosity == 2, "-vv"
+    assert inv.tty == TtyRequest.Never, "-T"
+    match inv.command_line()
+        Some(line) =>
+            assert line.as_view().eq("echo -n hi"), "options after the host are the command's"
+        None =>
+            assert false, "there is a command"
+    0
+
+[[test]]
+fn test_invocation_tty_flags() -> i32
+    let none: [1]StrView = ["h"]
+    let once: [2]StrView = ["-t", "h"]
+    let twice: [2]StrView = ["-tt", "h"]
+    let apart: [3]StrView = ["-t", "-t", "h"]
+    assert invoked(@none).tty == TtyRequest.Auto, "no flag"
+    assert invoked(@once).tty == TtyRequest.Requested, "-t"
+    assert invoked(@twice).tty == TtyRequest.Forced, "-tt"
+    assert invoked(@apart).tty == TtyRequest.Forced, "-t -t"
+    0
+
+# Assert that `args` is refused with exactly `message`.
+[[test_helper]]
+fn refused_with(args: Span<StrView>, message: StrView) -> bool
+    match refused(args)
+        Some(e) =>
+            let got: String = e.describe()
+            if not got.as_view().eq(message)
+                eprint("got: {got.as_view()}\n")
+            assert got.as_view().eq(message), "the refusal"
+            true
+        None =>
+            assert false, "the command line is refused"
+            false
+
+[[test]]
+fn test_invocation_refuses_a_bad_command_line() -> i32
+    let no_host: [2]StrView = ["-p", "22"]
+    let empty_host: [1]StrView = ["alice@"]
+    let empty_user: [1]StrView = ["@host"]
+    let zero_port: [3]StrView = ["-p", "0", "h"]
+    let big_port: [3]StrView = ["-p", "65536", "h"]
+    let word_port: [3]StrView = ["-p", "ssh", "h"]
+    let both_tty: [3]StrView = ["-t", "-T", "h"]
+    assert refused_with(@no_host, "missing destination: ssh [options] [user@]host [command]"), "no host"
+    assert refused_with(@empty_host, "no host in destination 'alice@'"), "empty host"
+    assert refused_with(@empty_user, "empty user in destination '@host'"), "empty user"
+    assert refused_with(@zero_port, "Bad port '0'"), "port 0"
+    assert refused_with(@big_port, "Bad port '65536'"), "past the last port"
+    assert refused_with(@word_port, "Bad port 'ssh'"), "a word"
+    assert refused_with(@both_tty, "-t and -T cannot be used together"), "-t with -T"
+    0
+
+[[test]]
+fn test_session_end_exit_codes_follow_openssh() -> i32
+    assert SessionEnd.Exited(0).exit_code() == 0, "success"
+    assert SessionEnd.Exited(127).exit_code() == 127, "command not found"
+    assert SessionEnd.Exited(256).exit_code() == 0, "the low eight bits, as exit(3)"
+    assert SessionEnd.Signalled.exit_code() == EXIT_CONNECTION_FAILED, "killed by a signal"
+    assert SessionEnd.Unreported.exit_code() == EXIT_CONNECTION_FAILED, "no status"
+    assert EXIT_CONNECTION_FAILED == 255, "OpenSSH's connection-error status"
     0

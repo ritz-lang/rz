@@ -1,14 +1,179 @@
-# projects/ssh/lib/cli.ritz - usage and -h/--help handling shared by the
-# `ssh` and `ssh-keygen` entry points.
+# projects/ssh/lib/cli.ritz - the command lines of `ssh` and `ssh-keygen`
+#
+#   ssh [-i key] [-p port] [-l user] [-o option] [-T|-t] [-v] [user@]host [command...]
+#
+# Options come before the destination and everything after it is the remote
+# command, as in OpenSSH, so `ssh host ls -l` runs `ls -l`. Each `-o` is an
+# ssh_config(5) line, handed to `Config.add_option` unread. An Invocation
+# views main's arguments and touches no network or terminal.
 
+import ritzlib.argspec { ARGS_UNLIMITED, ArgSpec, ParsedArgs, argspec_new }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
 import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 
-pub const SSH_USAGE: StrView = "usage: ssh [-p PORT] user@host [command]\n"
-pub const SSH_KEYGEN_USAGE: StrView = "usage: ssh-keygen [-t TYPE] [-f FILE]\n"
+# OpenSSH's status for a usage, connection or authentication failure, and
+# for a session that ends without the remote command's exit status.
+pub const EXIT_CONNECTION_FAILED: i32 = 255
+
+const HIGHEST_PORT: i64 = 65535
+const EXIT_STATUS_MASK: u32 = 0xFF
+const USAGE_LINE: StrView = "ssh [options] [user@]host [command]"
+
+# Whether to ask the server for a pseudo-terminal.
+pub enum TtyRequest
+    Auto            # for a shell when stdin is a terminal: no -t or -T
+    Never           # -T
+    Requested       # -t: when stdin is a terminal
+    Forced          # -tt: even when stdin is not a terminal
+
+# Why a parsed command line is not an invocation. Payloads view the
+# command line.
+pub enum CliError
+    MissingDestination
+    EmptyHost(StrView)          # the destination as given
+    EmptyUser(StrView)          # the destination as given
+    BadPort(StrView)            # the -p value
+    ConflictingTty              # -t and -T together
+
+impl CliError
+    # The error as one line, without the program name.
+    pub fn describe(self: CliError) -> String
+        var out: String = string_new()
+        match self
+            MissingDestination => format_into(@&out, "missing destination: {USAGE_LINE}")
+            EmptyHost(d) => format_into(@&out, "no host in destination '{d}'")
+            EmptyUser(d) => format_into(@&out, "empty user in destination '{d}'")
+            BadPort(p) => format_into(@&out, "Bad port '{p}'")
+            ConflictingTty => format_into(@&out, "-t and -T cannot be used together")
+        out
+
+# One `ssh` command line. Text fields view main's arguments.
+pub struct Invocation
+    host: StrView
+    login: Option<StrView>          # -l, else the destination's user
+    port: Option<i64>               # -p
+    identity_files: Vec<StrView>    # each -i, in order
+    options: Vec<StrView>           # each -o, in order
+    tty: TtyRequest
+    verbosity: i64                  # how many -v
+    command: Vec<StrView>           # the remote command's words
+
+# The `ssh` argument spec. Parse argv without the program name with it; a
+# `help` switch asks for `print_help`.
+pub fn ssh_spec() -> ArgSpec
+    var spec: ArgSpec = argspec_new("ssh", "Log in to a remote host, or run a command there.")
+    spec.option('i', "", "FILE", "Identity (private key) file; repeatable", None)
+    spec.option('p', "", "PORT", "Port to connect to", None)
+    spec.option('l', "", "USER", "User to log in as", None)
+    spec.option('o', "", "OPTION", "An ssh_config option, as Keyword=Value; repeatable", None)
+    spec.switch('T', "", "Do not request a pseudo-terminal")
+    spec.switch('t', "", "Request a pseudo-terminal; twice to force one")
+    spec.switch('v', "", "Verbose; repeat for more")
+    spec.switch('h', "help", "Print this help")
+    spec.positionals("DESTINATION", "[user@]host, then the command to run", 0, ARGS_UNLIMITED)
+    spec.stop_at_positional()
+    spec
+
+impl Invocation
+    # The invocation a parsed `ssh_spec` command line describes.
+    pub fn from_args(p: @ParsedArgs) -> Result<Invocation, CliError>
+        let words: Span<StrView> = p.positionals()
+        if words.len == 0
+            return Err(CliError.MissingDestination)
+        let destination: StrView = words[0]
+        let at: i64 = last_at(destination)
+        var host: StrView = destination
+        var user: Option<StrView> = None
+        if at < destination.len
+            if at == 0
+                return Err(CliError.EmptyUser(destination))
+            user = Some(destination.take(at))
+            host = destination.skip(at + 1)
+        if host.len == 0
+            return Err(CliError.EmptyHost(destination))
+        let login: Option<StrView> = match p.value("l")
+            Some(l) => Some(l)
+            None => user
+        let port: Option<i64> = match p.value("p")
+            Some(text) => Some(parse_port(text)?)
+            None => None
+        var command: Vec<StrView> = vec_new<StrView>()
+        for i in 1..words.len
+            command.push(words[i])
+        Ok(Invocation {
+            host: host,
+            login: login,
+            port: port,
+            identity_files: p.values("i"),
+            options: p.values("o"),
+            tty: tty_request(p)?,
+            verbosity: p.count("v"),
+            command: command
+        })
+
+    # The remote command as the one string an exec request carries: the
+    # words joined by spaces, as OpenSSH sends them. None asks for a shell.
+    pub fn command_line(self: @Invocation) -> Option<String>
+        if self.command.len == 0
+            return None
+        var line: String = string_new()
+        for i in 0..self.command.len
+            if i > 0
+                line.push(' ')
+            line.push_str(self.command[i])
+        Some(line)
+
+# The index of the last '@' in `text`, or text.len when there is none.
+fn last_at(text: StrView) -> i64
+    var i: i64 = text.len
+    while i > 0
+        i -= 1
+        if text.get(i) == '@'
+            return i
+    text.len
+
+fn parse_port(text: StrView) -> Result<i64, CliError>
+    match text.parse_i64()
+        Some(n) =>
+            if n < 1 or n > HIGHEST_PORT
+                return Err(CliError.BadPort(text))
+            Ok(n)
+        None => Err(CliError.BadPort(text))
+
+fn tty_request(p: @ParsedArgs) -> Result<TtyRequest, CliError>
+    let asked: i64 = p.count("t")
+    if p.switch("T")
+        if asked > 0
+            return Err(CliError.ConflictingTty)
+        return Ok(TtyRequest.Never)
+    if asked == 0
+        return Ok(TtyRequest.Auto)
+    if asked == 1
+        return Ok(TtyRequest.Requested)
+    Ok(TtyRequest.Forced)
+
+# How a session ended, as the connection layer reports it.
+pub enum SessionEnd
+    Exited(u32)         # the server's exit-status
+    Signalled           # exit-signal: the remote command was killed
+    Unreported          # the channel closed with neither
+
+impl SessionEnd
+    # The status `ssh` exits with: the remote status in the eight bits a
+    # process status holds, else EXIT_CONNECTION_FAILED, as OpenSSH.
+    pub fn exit_code(self: SessionEnd) -> i32
+        match self
+            Exited(status) => (status & EXIT_STATUS_MASK) as i32
+            Signalled => EXIT_CONNECTION_FAILED
+            Unreported => EXIT_CONNECTION_FAILED
 
 # True when argv[1..] names -h or --help.  A help flag anywhere on the line
-# wins, so `--help` after an option still prints the usage.
+# wins, so `--help` after an option still prints the usage. For commands
+# that take no remote command; `ssh` reads its help switch from its spec.
 pub fn wants_help(args: Span<StrView>) -> bool
     for i in 1..args.len
         let arg: StrView = args[i]

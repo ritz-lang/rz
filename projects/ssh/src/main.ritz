@@ -1,360 +1,203 @@
 # projects/ssh/src/main.ritz - the `ssh` client entry point
 #
-#   ssh [-p PORT] [-i FILE] [-o OPTION] [-l USER] user@host [command]
+#   ssh [-i key] [-p port] [-l user] [-o option] [-T|-t] [-v] [user@]host [command...]
 #
-# This is the platform wiring around the sans-IO stack (docs/DESIGN.md): a
-# TCP Socket, the system CSPRNG, the terminal for a passphrase, and the
-# ssh-agent at SSH_AUTH_SOCK. It completes the key exchange and user
-# authentication; the session channel (exec, shell) is the connection layer's
-# job and is not wired here.
+# Wires the sans-IO stack in lib/ to Linux (docs/DESIGN.md): the command line
+# and its -o options become a Target; connect.ritz resolves and connects and
+# settles the host key; the Client runs the key exchange and authenticates
+# with the agent's keys and the key files. The client stops after the key
+# exchange until an unknown host key is settled, so no credential reaches a
+# server the user has not accepted. Every failure exits 255, as OpenSSH's do.
 
-import ritzlib.fs { is_file, read_file }
+import ritzlib.argspec { ArgSpec, ParsedArgs }
 import ritzlib.gvec { Vec, vec_new }
-import ritzlib.io { eprints }
-import ritzlib.net { Socket, socket_tcp }
+import ritzlib.net { Socket }
 import ritzlib.option { Option }
-import ritzlib.os.env { env_get_or }
-import ritzlib.result { Result }
-import ritzlib.span { Span, span_from_strview, span_from_vec }
-import ritzlib.string { String, string_from, string_new, string_with_cap }
+import ritzlib.os.env { env_get }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
-import ritzlib.timer { now_nanos }
-
-import cryptosec.crypto_error { CryptoError }
-import cryptosec.random { random_bytes }
+import ritzlib.timer { now_millis }
 
 import ssh.agent { Agent, NoAgent, StreamAgent }
-import ssh.cli { SSH_USAGE, wants_help }
+import ssh.cli { EXIT_CONNECTION_FAILED, Invocation, ssh_spec }
 import ssh.client { Client, ClientError, ClientEvent, client_new }
-import ssh.config { Config, Resolved, UserSource, config_new }
-import ssh.keyfile { Ed25519Key, KeyFileError, parse_private }
-import ssh.transport { HostPolicy, Rng }
+import ssh.config { Config }
+import ssh.target { Target, configure }
+import ssh.transport { HostPolicy }
 import ssh.userauth { AuthIdentity, agent_identities, merge_identities }
 
-import agent_socket { unix_agent_connect, UnixAgentSocket }
-import tty { read_passphrase }
+import agent_socket { UnixAgentSocket, unix_agent_connect }
+import connect {
+    ConnectError, KnownHosts, SystemRng, load_known_hosts, open_socket,
+    settle_unknown_key, transport_refusal
+}
+import identity { file_identities }
 
 const EXIT_OK: i32 = 0
-const EXIT_USAGE: i32 = 2
-const EXIT_FAIL: i32 = 255
-const DEFAULT_PORT: i64 = 22
 const RECV_BYTES: i64 = 16384
-const RECV_TIMEOUT_MS: i32 = 15000
-const MAX_ROUNDS: i64 = 500
-
-# The system CSPRNG.
-struct SystemRng
-
-impl Rng for SystemRng
-    fn fill(self: @&SystemRng, buf: [u8]) -> Result<(), CryptoError>
-        if random_bytes(buf.ptr, buf.len as u64) == 0
-            return Ok(())
-        Err(CryptoError.RandomFailed)
-
-# The command line, parsed from argv.
-struct Options
-    host: StrView
-    user: Option<StrView>
-    port: Option<i64>
-    identity_files: Vec<StrView>   # -i, in order
-    overrides: Vec<StrView>        # -o values for the config parser
-    command: Option<StrView>
-
-fn parse_port(text: StrView) -> Option<i64>
-    match text.parse_i64()
-        Some(value) =>
-            if value >= 1 and value <= 65535
-                Some(value)
-            else
-                None
-        None => None
-
-# Parse the command line; None after printing usage on a malformed one.
-fn parse_args(args: Span<StrView>) -> Option<Options>
-    var host: StrView = ""
-    var user: Option<StrView> = None
-    var port: Option<i64> = None
-    var identity_files: Vec<StrView> = vec_new<StrView>()
-    var overrides: Vec<StrView> = vec_new<StrView>()
-    var command: Option<StrView> = None
-    var found_host: bool = false
-    var i: i64 = 1
-    while i < args.len
-        let arg: StrView = args[i]
-        if found_host
-            # Options end at the host; what follows is the remote command.
-            if command.is_none()
-                command = Some(arg)
-            i += 1
-        else if arg.eq("-p") or arg.eq("-i") or arg.eq("-l") or arg.eq("-o")
-            if i + 1 >= args.len
-                eprints("ssh: option needs an argument\n")
-                return None
-            let value: StrView = args[i + 1]
-            if arg.eq("-p")
-                match parse_port(value)
-                    Some(parsed) => port = Some(parsed)
-                    None =>
-                        eprints("ssh: invalid port\n")
-                        return None
-            else if arg.eq("-i")
-                identity_files.push(value)
-            else if arg.eq("-l")
-                user = Some(value)
-            else
-                overrides.push(value)
-            i += 2
-        else if arg.starts_with("-")
-            eprints("ssh: unknown option\n")
-            return None
-        else
-            found_host = true
-            match arg.split_once('@')
-                Some(pair) =>
-                    user = Some(pair.before)
-                    host = pair.after
-                None =>
-                    host = arg
-            i += 1
-    if not found_host or host.is_empty()
-        eprints(SSH_USAGE)
-        return None
-    Some(Options {
-        host: host,
-        user: user,
-        port: port,
-        identity_files: identity_files,
-        overrides: overrides,
-        command: command
-    })
-
-# `dir` and `name` joined with a slash.
-fn join_path(dir: StrView, name: StrView) -> String
-    var out: String = string_with_cap(dir.len + name.len + 2)
-    format_into(@&out, "{dir}/{name}")
-    out
-
-# An IdentityFile path with a leading `~/` expanded to `home`.
-fn expand_home(home: StrView, path: StrView) -> String
-    if home.len > 0 and path.starts_with("~/")
-        join_path(home, path.skip(2))
-    else
-        string_from(path)
-
-# Prompt for the passphrase and open an encrypted private-key section.
-fn unlock_identity(text: StrView, path: StrView) -> Option<Ed25519Key>
-    var prompt: String = string_new()
-    format_into(@&prompt, "Enter passphrase for {path}: ")
-    let passphrase: String = read_passphrase(prompt.as_view())
-    defer span_from_strview(passphrase.as_view()).secure_zero()
-    match parse_private(text, passphrase.as_view())
-        Ok(value) => Some(value)
-        Err(_) => None
-
-# Open a private-key section, prompting when it is encrypted.
-fn open_private_key(text: StrView, path: StrView) -> Option<Ed25519Key>
-    match parse_private(text, "")
-        Ok(value) => Some(value)
-        Err(error) =>
-            match error
-                KeyFileError.WrongPassphrase => unlock_identity(text, path)
-                _ => None
-
-# Load an OpenSSH private key file, prompting once for a passphrase when the
-# section is encrypted. None when the file is missing or unusable.
-fn load_identity(path: StrView, home: StrView) -> Option<AuthIdentity>
-    let expanded: String = expand_home(home, path)
-    if not is_file(expanded.as_view())
-        return None
-    let text: String = match read_file(expanded.as_view())
-        Ok(value) => value
-        Err(_) => return None
-    match open_private_key(text.as_view(), expanded.as_view())
-        Some(key) =>
-            match AuthIdentity.from_key(key)
-                Ok(identity) => Some(identity)
-                Err(_) => None
-        None => None
-
-# The connection ended before `Client::is_done`; report why and fail.
-fn connected_socket(host: StrView, port: i64) -> Option<Socket>
-    var socket: Socket = match socket_tcp()
-        Ok(value) => value
-        Err(_) =>
-            eprints("ssh: cannot open a socket\n")
-            return None
-    match socket.set_io_timeout(RECV_TIMEOUT_MS)
-        Ok(_) => pass
-        Err(_) =>
-            eprints("ssh: cannot set the socket timeout\n")
-            socket.close()
-            return None
-    match socket.connect(host, port as i32)
-        Ok(_) => Some(socket)
-        Err(_) =>
-            eprints("ssh: cannot connect\n")
-            socket.close()
-            None
-
-# Run one connection to completion. Returns the process exit code.
-fn run_client<A: Agent>(socket: Socket, host: StrView, user: StrView,
-                        identities: Vec<AuthIdentity>, agent: A) -> i32
-    defer socket.close()
-    var client: Client<SystemRng, A> = match client_new(
-        SystemRng{}, HostPolicy.AcceptAny, now_nanos() / 1_000_000,
-        user, identities, agent)
-        Ok(value) => value
-        Err(error) =>
-            let text: String = error.describe()
-            eprints("ssh: {text.as_view()}\n")
-            return EXIT_FAIL
-    var methods: String = string_new()
-    var rounds: i64 = 0
-    while not client.is_done() and rounds < MAX_ROUNDS
-        rounds += 1
-        let out: Vec<u8> = client.take_output()
-        if out.len > 0
-            match socket.send_all(span_from_vec<u8>(@out))
-                Ok(_) => pass
-                Err(_) =>
-                    eprints("ssh: the connection was lost\n")
-                    return EXIT_FAIL
-        var buf: Vec<u8> = vec_new<u8>()
-        match socket.recv_into(@&buf, RECV_BYTES)
-            Ok(read) =>
-                if read == 0
-                    break
-            Err(_) =>
-                eprints("ssh: the connection was lost\n")
-                return EXIT_FAIL
-        client.feed(span_from_vec<u8>(@buf))
-        match client.advance(now_nanos() / 1_000_000)
-            Ok(_) => pass
-            Err(error) =>
-                let text: String = error.describe()
-                eprints("ssh: {text.as_view()}\n")
-                return EXIT_FAIL
-        loop
-            match client.next_event()
-                Some(event) => match event
-                    ClientEvent.Banner(text) =>
-                        eprint("{text.as_view()}\n")
-                    ClientEvent.ServerSigAlgs(_) => pass
-                    ClientEvent.HostKeyUnknown(fingerprint) =>
-                        eprint("ssh: unknown host key {fingerprint.as_view()}\n")
-                    ClientEvent.Authenticated => pass
-                    ClientEvent.Failed(offered, _) =>
-                        methods = offered
-                    ClientEvent.Disconnected(_, description) =>
-                        eprint("{description.as_view()}\n")
-                None => break
-    if client.authenticated()
-        eprint("Authenticated to {host} as {user}; session channels are not implemented yet\n")
-        return EXIT_OK
-    if methods.len() > 0
-        eprint("Permission denied ({methods.as_view()}).\n")
-    else
-        eprints("ssh: authentication did not complete\n")
-    EXIT_FAIL
 
 pub fn main(args: Span<StrView>) -> i32
-    if wants_help(args)
-        eprints(SSH_USAGE)
+    var spec: ArgSpec = ssh_spec()
+    let status: i32 = match spec.parse(args.from(1))
+        Ok(parsed) => run(@spec, @parsed)
+        Err(error) =>
+            spec.error_print(@error)
+            EXIT_CONNECTION_FAILED
+    spec.deinit()
+    status
+
+fn run(spec: @ArgSpec, parsed: @ParsedArgs) -> i32
+    if parsed.switch("help")
+        spec.print_help()
         return EXIT_OK
-    let options: Options = match parse_args(args)
+    let inv: Invocation = match Invocation.from_args(parsed)
+        Ok(value) => value
+        Err(error) =>
+            eprint("ssh: {error.describe().as_view()}\n")
+            return EXIT_CONNECTION_FAILED
+    let home: StrView = match env_get("HOME")
         Some(value) => value
-        None => return EXIT_USAGE
-    let home: StrView = env_get_or("HOME", "")
-
-    # The user's ssh_config, with the command line's -o on top (OpenSSH reads
-    # command-line options before any file).
-    var config: Config = config_new(home)
-    if home.len > 0
-        let ssh_dir: String = join_path(home, ".ssh")
-        let config_path: String = join_path(ssh_dir.as_view(), "config")
-        if is_file(config_path.as_view())
-            match config.add_file(config_path.as_view(), ssh_dir.as_view())
-                Ok(_) => pass
-                Err(error) =>
-                    let text: String = error.describe()
-                    eprints("ssh: {text.as_view()}\n")
-    for i in 0..options.overrides.len()
-        match config.add_option(options.overrides[i])
-            Ok(_) => pass
-            Err(error) =>
-                let text: String = error.describe()
-                eprints("ssh: {text.as_view()}\n")
-                return EXIT_USAGE
-
-    let local_user: StrView = env_get_or("USER", "root")
-    let source: UserSource = match options.user
-        Some(name) => UserSource.Explicit(name)
-        None => UserSource.Local(local_user)
-    let resolved: Resolved = config.resolve(options.host, source)
-    let user: StrView = match resolved.user()
-        Some(name) => name
-        None => local_user
-    let host: StrView = match resolved.hostname()
-        Some(name) => name
-        None => options.host
-    let port: i64 = match options.port
+        None =>
+            eprint("ssh: HOME is not set\n")
+            return EXIT_CONNECTION_FAILED
+    let local_user: StrView = match local_user_name()
         Some(value) => value
-        None => match resolved.port()
-            Some(value) => value
-            None => DEFAULT_PORT
-    let identities_only: bool = match resolved.identities_only()
-        Some(value) => value
-        None => false
+        None =>
+            eprint("ssh: cannot tell the local user: set USER or give -l\n")
+            return EXIT_CONNECTION_FAILED
+    let config: Config = match configure(@inv, home)
+        Ok(value) => value
+        Err(error) =>
+            eprint("ssh: command-line line 0: {error.describe().as_view()}\n")
+            return EXIT_CONNECTION_FAILED
+    let target: Target = Target.of(@inv, @config, home, local_user)
+    let known: KnownHosts = match load_known_hosts(target.known_hosts.as_view())
+        Ok(value) => value
+        Err(error) => return report(error)
+    let file_keys: Vec<AuthIdentity> = file_identities(@target, home)
+    let socket: Socket = match open_socket(@target)
+        Ok(value) => value
+        Err(error) => return report(error)
+    authenticate(socket, @target, @known, file_keys)
 
-    # Key files: -i in command-line order, then config IdentityFile, then
-    # OpenSSH's default key. The agent's keys are merged ahead of these.
-    var file_keys: Vec<AuthIdentity> = vec_new<AuthIdentity>()
-    for i in 0..options.identity_files.len()
-        match load_identity(options.identity_files[i], home)
-            Some(identity) => file_keys.push(identity)
-            None =>
-                eprints("ssh: cannot use the identity file\n")
-    for i in 0..resolved.identity_file_count()
-        match resolved.identity_file(i)
-            Some(path) =>
-                match load_identity(path, home)
-                    Some(identity) => file_keys.push(identity)
-                    None => pass
-            None => pass
-    let default_key: String = join_path(join_path(home, ".ssh").as_view(), "id_ed25519")
-    match load_identity(default_key.as_view(), home)
-        Some(identity) => file_keys.push(identity)
-        None => pass
-
-    let socket: Socket = match connected_socket(host, port)
-        Some(value) => value
-        None => return EXIT_FAIL
-
-    # The agent signs the requests for the keys it holds. When it is absent
-    # or answers badly, fall back to the key files.
-    var agent_choice: Option<StreamAgent<UnixAgentSocket>> = None
-    var agent_keys: Vec<AuthIdentity> = vec_new<AuthIdentity>()
+# Run the client with the agent at SSH_AUTH_SOCK when one answers, else with
+# the key files alone.
+fn authenticate(socket: Socket, target: @Target, known: @KnownHosts,
+                file_keys: Vec<AuthIdentity>) -> i32
     match env_get("SSH_AUTH_SOCK")
         Some(path) =>
             match unix_agent_connect(path)
                 Ok(agent_socket) =>
                     var agent: StreamAgent<UnixAgentSocket> = StreamAgent.new(agent_socket)
                     match agent_identities(@&agent)
-                        Ok(keys) =>
-                            agent_keys = keys
-                            agent_choice = Some(agent)
+                        Ok(agent_keys) =>
+                            let keys: Vec<AuthIdentity> = merge_identities(agent_keys, file_keys,
+                                                                           target.identities_only)
+                            return run_client(socket, target, known, keys, agent)
                         Err(error) =>
-                            let text: String = error.describe()
-                            eprints("ssh: {text.as_view()}\n")
+                            eprint("ssh: {error.describe().as_view()}\n")
                 Err(_) => pass
         None => pass
+    let keys: Vec<AuthIdentity> = merge_identities(vec_new<AuthIdentity>(), file_keys,
+                                                   target.identities_only)
+    run_client(socket, target, known, keys, NoAgent {})
 
-    match agent_choice
-        Some(agent) =>
-            let identities: Vec<AuthIdentity> = merge_identities(agent_keys, file_keys,
-                                                                 identities_only)
-            run_client(socket, host, user, identities, agent)
-        None =>
-            let identities: Vec<AuthIdentity> = merge_identities(agent_keys, file_keys,
-                                                                 identities_only)
-            run_client(socket, host, user, identities, NoAgent{})
+# Print a connection failure; the exit code it means.
+fn report(error: ConnectError) -> i32
+    eprint("{error.describe().as_view()}")
+    EXIT_CONNECTION_FAILED
+
+# Drive one connection to the end of authentication. Returns the exit code.
+fn run_client<A: Agent>(socket: Socket, target: @Target, known: @KnownHosts,
+                        identities: Vec<AuthIdentity>, agent: A) -> i32
+    var connection: Socket = socket
+    defer connection.close()
+    let policy: HostPolicy = HostPolicy.Pinned {
+        host: target.host,
+        port: target.port,
+        entries: @known.parsed.entries
+    }
+    var client: Client<SystemRng, A> = match client_new(SystemRng {}, policy, now_millis(),
+                                                         target.user, identities, agent)
+        Ok(value) => value
+        Err(error) => return client_failed(error, target)
+    var methods: String = string_new()
+    while not client.is_done()
+        let out: Vec<u8> = client.take_output()
+        if out.len() > 0
+            match connection.send_all(span_from_vec<u8>(@out))
+                Ok(_) => pass
+                Err(_) =>
+                    eprint("ssh: the connection was lost\n")
+                    return EXIT_CONNECTION_FAILED
+        if client.is_done()
+            break
+        var buf: Vec<u8> = vec_new<u8>()
+        match connection.recv_into(@&buf, RECV_BYTES)
+            Ok(read) =>
+                if read == 0
+                    eprint("Connection closed by {target.host} port {target.port}\n")
+                    return EXIT_CONNECTION_FAILED
+            Err(_) =>
+                eprint("ssh: the connection was lost\n")
+                return EXIT_CONNECTION_FAILED
+        client.feed(span_from_vec<u8>(@buf))
+        match client.advance(now_millis())
+            Ok(_) => pass
+            Err(error) => return client_failed(error, target)
+        match drain_events(@&client, target, @&methods)
+            Ok(_) => pass
+            Err(code) => return code
+    if client.authenticated()
+        eprint("Authenticated to {target.host} as {target.user}; session channels are not implemented yet\n")
+        return EXIT_OK
+    if methods.len() > 0
+        eprint("{target.user}@{target.host}: Permission denied ({methods.as_view()}).\n")
+    else
+        eprint("ssh: authentication did not complete\n")
+    EXIT_CONNECTION_FAILED
+
+# Act on the client's events: settle an unknown host key, print banners,
+# keep the methods a failure offered. Err is the exit code to stop with.
+fn drain_events<A: Agent>(client: @&Client<SystemRng, A>, target: @Target,
+                          methods: @&String) -> Result<(), i32>
+    loop
+        match client.next_event()
+            Some(event) =>
+                match event
+                    ClientEvent.HostKeyUnknown(fingerprint, key) =>
+                        match settle_unknown_key(target, fingerprint.as_view(), span_from_vec<u8>(@key))
+                            Ok(_) =>
+                                match client.trust_host_key()
+                                    Ok(_) => pass
+                                    Err(error) => return Err(client_failed(error, target))
+                            Err(error) =>
+                                client.reject_host_key()
+                                return Err(report(error))
+                    ClientEvent.Banner(text) =>
+                        eprint("{text.as_view()}\n")
+                        pass
+                    ClientEvent.ServerSigAlgs(_) => pass
+                    ClientEvent.Authenticated => pass
+                    ClientEvent.Failed(offered, _) => *methods = offered
+                    ClientEvent.Disconnected(_, description) =>
+                        eprint("Received disconnect from {target.host} port {target.port}: {description.as_view()}\n")
+                        return Err(EXIT_CONNECTION_FAILED)
+            None => return Ok(())
+
+fn client_failed(error: ClientError, target: @Target) -> i32
+    match error
+        Transport(e) => report(transport_refusal(e, target))
+        Userauth(_) => describe_failure(error)
+        NoSessionId | RekeyHostKeyChanged => describe_failure(error)
+
+fn describe_failure(error: ClientError) -> i32
+    eprint("ssh: {error.describe().as_view()}\n")
+    EXIT_CONNECTION_FAILED
+
+# The login name of the user running ssh, from the environment.
+fn local_user_name() -> Option<StrView>
+    match env_get("USER")
+        Some(name) => Some(name)
+        None => env_get("LOGNAME")

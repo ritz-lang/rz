@@ -1,0 +1,121 @@
+# projects/ssh/test/test_client.ritz - the client's host-key trust gate
+#
+# A scripted server (test/support/kex_server) completes a key exchange with
+# a host key known_hosts does not hold. Until the driver trusts it, the
+# client sends nothing after its NEWKEYS: no userauth request, so no
+# signature or password, reaches a server the user has not accepted.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String }
+
+import ssh.agent { NoAgent }
+import ssh.client { Client, ClientEvent, client_new }
+import ssh.known_hosts { Entry }
+import ssh.transport { HostPolicy }
+import ssh.transport.packet { DecodeOutcome, decode }
+import ssh.userauth { AuthIdentity }
+
+import test.support.kex_server {
+    FixedRng, host_key_blob, server_finish, server_hello, server_kexinit
+}
+
+const NEWKEYS: u8 = 21
+const CLEAR_BLOCK: i64 = 8
+
+fn new_client(policy: HostPolicy) -> Client<FixedRng, NoAgent>
+    client_new(FixedRng { next: 1 }, policy, 0, "tester", vec_new<AuthIdentity>(), NoAgent {}).unwrap()
+
+# Play the server to NEWKEYS. Returns the client's output after the server's
+# reply: its NEWKEYS, then whatever it sent next.
+[[test_helper]]
+fn exchange_keys(client: @&Client<FixedRng, NoAgent>) -> Vec<u8>
+    let init: Vec<u8> = server_kexinit("aes128-gcm@openssh.com", true)
+    let hello: Vec<u8> = server_hello(@init)
+    client.feed(span_from_vec<u8>(@hello))
+    client.advance(0).unwrap()
+    let first: Vec<u8> = client.take_output()
+    match server_finish(span_from_vec<u8>(@first), init)
+        Some(finish) =>
+            client.feed(span_from_vec<u8>(@finish))
+            client.advance(10).unwrap()
+        None => pass
+    client.take_output()
+
+# True when `output` is one plaintext NEWKEYS packet and nothing after it.
+fn only_newkeys(output: @Vec<u8>) -> bool
+    match decode(span_from_vec<u8>(output), CLEAR_BLOCK)
+        Ok(outcome) =>
+            match outcome
+                DecodeOutcome.Ready(packet) =>
+                    packet.payload().len == 1 and packet.payload()[0] == NEWKEYS and packet.consumed() == output.len()
+                DecodeOutcome.NeedMore => false
+        Err(_) => false
+
+# The key an unknown-host event carried, or None when there was none.
+fn reported_key(client: @&Client<FixedRng, NoAgent>) -> Option<Vec<u8>>
+    loop
+        match client.next_event()
+            Some(event) =>
+                match event
+                    ClientEvent.HostKeyUnknown(_, key) => return Some(key)
+                    ClientEvent.Banner(_) => pass
+                    ClientEvent.ServerSigAlgs(_) => pass
+                    ClientEvent.Authenticated => pass
+                    ClientEvent.Failed(_, _) => pass
+                    ClientEvent.Disconnected(_, _) => pass
+            None => return None
+
+[[test]]
+fn test_client_waits_for_trust_before_authenticating() -> i32
+    let entries: Vec<Entry> = vec_new<Entry>()
+    var client: Client<FixedRng, NoAgent> = new_client(HostPolicy.Pinned { host: "h", port: 22, entries: @entries })
+    let after_reply: Vec<u8> = exchange_keys(@&client)
+    assert only_newkeys(@after_reply), "nothing but NEWKEYS before the key is trusted"
+    assert client.awaiting_trust(), "the client waits"
+    assert not client.is_done(), "and is not finished"
+    client.advance(20).unwrap()
+    let still: Vec<u8> = client.take_output()
+    assert still.len() == 0, "advancing sends nothing while trust is pending"
+    match reported_key(@&client)
+        Some(key) =>
+            let expected: Vec<u8> = host_key_blob()
+            assert key.len() == expected.len(), "the event carries the server's key blob"
+        None =>
+            assert false, "the unknown key is reported"
+    0
+
+[[test]]
+fn test_client_authenticates_once_the_key_is_trusted() -> i32
+    let entries: Vec<Entry> = vec_new<Entry>()
+    var client: Client<FixedRng, NoAgent> = new_client(HostPolicy.Pinned { host: "h", port: 22, entries: @entries })
+    let after_reply: Vec<u8> = exchange_keys(@&client)
+    assert only_newkeys(@after_reply), "the gate holds first"
+    client.trust_host_key().unwrap()
+    assert not client.awaiting_trust(), "trusted"
+    let request: Vec<u8> = client.take_output()
+    assert request.len() > 0, "the userauth service request follows"
+    0
+
+[[test]]
+fn test_client_rejecting_the_key_ends_without_authenticating() -> i32
+    let entries: Vec<Entry> = vec_new<Entry>()
+    var client: Client<FixedRng, NoAgent> = new_client(HostPolicy.Pinned { host: "h", port: 22, entries: @entries })
+    let after_reply: Vec<u8> = exchange_keys(@&client)
+    assert only_newkeys(@after_reply), "the gate holds first"
+    client.reject_host_key()
+    assert client.is_done(), "the client is finished"
+    client.advance(20).unwrap()
+    let nothing: Vec<u8> = client.take_output()
+    assert nothing.len() == 0, "nothing is sent after a rejection"
+    assert not client.authenticated(), "and nothing was authenticated"
+    0
+
+[[test]]
+fn test_client_with_a_known_key_authenticates_without_waiting() -> i32
+    var client: Client<FixedRng, NoAgent> = new_client(HostPolicy.AcceptAny)
+    let after_reply: Vec<u8> = exchange_keys(@&client)
+    assert not only_newkeys(@after_reply), "the userauth request follows NEWKEYS at once"
+    assert not client.awaiting_trust(), "no decision is needed"
+    0

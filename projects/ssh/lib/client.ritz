@@ -6,11 +6,16 @@
 # The driver owns the socket and the clock; this type owns only protocol
 # state, so a test drives a whole login with scripted bytes.
 #
-# After the key exchange the client requests `ssh-userauth`, probes with
+# A host key known_hosts does not hold is reported as HostKeyUnknown and
+# stops the client after the key exchange, before anything of userauth is
+# built or sent, until the driver calls `trust_host_key` or
+# `reject_host_key`: no signature or password reaches a server whose key the
+# user has not accepted. Then the client requests `ssh-userauth`, probes with
 # `none`, and tries the identities in order until the server accepts one or
 # they run out. Banners and EXT_INFO `server-sig-algs` are surfaced as events
 # for the driver to print or act on.
 
+import ritzlib.ct { ct_eq }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -19,6 +24,7 @@ import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
 import ssh.agent { Agent }
+import ssh.transport.state { tr_copy }
 import ssh.transport {
     HostPolicy, Rng, Transport, TransportError, TransportEvent, start
 }
@@ -28,7 +34,9 @@ import ssh.userauth {
 
 # What the client learns from the server that its driver reports.
 pub enum ClientEvent
-    HostKeyUnknown(String)       # first contact: the key's fingerprint
+    HostKeyUnknown               # first contact: trust it or reject it
+        fingerprint: String
+        key: Vec<u8>             # the server's public-key blob, to record
     Banner(String)               # SSH_MSG_USERAUTH_BANNER, print on stderr
     ServerSigAlgs(String)        # RFC 8308 server-sig-algs name-list
     Authenticated
@@ -44,6 +52,7 @@ pub enum ClientError
     Transport(TransportError)
     Userauth(UserauthError)
     NoSessionId                  # the transport finished KEX without one
+    RekeyHostKeyChanged          # a rekey presented another host key
 
 impl ClientError
     # A short message a caller can print, without key material.
@@ -55,18 +64,28 @@ impl ClientError
                 let message: String = error.describe()
                 out.push_string(@message)
             NoSessionId => out.push_str("the key exchange produced no session id")
+            RekeyHostKeyChanged => out.push_str("the server's host key changed during a rekey")
         out
 
 enum ClientPhase
     Handshake
+    AwaitingTrust                # keys established, host key not yet trusted
     Auth
     Done
+
+# Whether the server's host key still needs the driver's decision.
+enum HostTrust
+    Known                        # known_hosts holds it, or the policy accepts any
+    Pending                      # reported unknown; the driver has not decided
+    Granted                      # the driver trusted it
 
 # One client connection's protocol state.
 pub struct Client<R: Rng, A: Agent>
     transport: Transport<R>
     auth: AuthClient<A>
     phase: ClientPhase
+    trust: HostTrust
+    trusted_key: Vec<u8>         # the first contact's key; empty when known
     events: Vec<ClientEvent>
 
 # Start a connection: queue the version line and KEXINIT, and prepare to
@@ -86,6 +105,8 @@ pub fn client_new<R: Rng, A: Agent>(
         transport: transport,
         auth: auth_new(agent, user, SERVICE_CONNECTION, identities),
         phase: ClientPhase.Handshake,
+        trust: HostTrust.Known,
+        trusted_key: vec_new<u8>(),
         events: vec_new<ClientEvent>()
     })
 
@@ -108,7 +129,25 @@ impl<R: Rng, A: Agent> Client<R, A>
     pub fn is_done(self: @Client<R, A>) -> bool
         match self.phase
             Done => true
-            Handshake | Auth => false
+            Handshake | AwaitingTrust | Auth => false
+
+    # True while the client waits for `trust_host_key` or `reject_host_key`.
+    pub fn awaiting_trust(self: @Client<R, A>) -> bool
+        match self.trust
+            Pending => true
+            Known | Granted => false
+
+    # Trust the host key the last HostKeyUnknown reported, and go on to
+    # authenticate. Before the key exchange ends this records the decision.
+    pub fn trust_host_key(self: @&Client<R, A>) -> Result<(), ClientError>
+        self.trust = HostTrust.Granted
+        match self.phase
+            AwaitingTrust => self.start_auth()
+            Handshake | Auth | Done => Ok(())
+
+    # Refuse the host key: the client ends without authenticating.
+    pub fn reject_host_key(self: @&Client<R, A>)
+        self.phase = ClientPhase.Done
 
     # True when the server accepted an authentication request.
     pub fn authenticated(self: @Client<R, A>) -> bool
@@ -122,8 +161,21 @@ impl<R: Rng, A: Agent> Client<R, A>
     pub fn advance(self: @&Client<R, A>, now_ms: i64) -> Result<(), ClientError>
         match self.phase
             Done => Ok(())
+            AwaitingTrust => Ok(())
             Handshake => self.advance_handshake(now_ms)
             Auth => self.advance_auth(now_ms)
+
+    # Hand the session id to userauth and queue its first request.
+    fn start_auth(self: @&Client<R, A>) -> Result<(), ClientError>
+        if not self.transport.has_session()
+            return Err(ClientError.NoSessionId)
+        let session: [32]u8 = self.transport.session_identifier()
+        self.auth.set_session_id(session)
+        match self.auth.start()
+            Ok(_) => pass
+            Err(error) => return Err(ClientError.Userauth(error))
+        self.phase = ClientPhase.Auth
+        self.pump_auth()
 
     fn advance_handshake(self: @&Client<R, A>,
                          now_ms: i64) -> Result<(), ClientError>
@@ -134,16 +186,20 @@ impl<R: Rng, A: Agent> Client<R, A>
             match self.transport.next()
                 Some(event) => match event
                     TransportEvent.KeyEstablished =>
-                        if not self.transport.has_session()
-                            return Err(ClientError.NoSessionId)
-                        let session: [32]u8 = self.transport.session_identifier()
-                        self.auth.set_session_id(session)
-                        match self.auth.start()
-                            Ok(_) => pass
-                            Err(error) => return Err(ClientError.Userauth(error))
-                        self.phase = ClientPhase.Auth
-                    TransportEvent.HostKeyUnknown(fingerprint) =>
-                        self.events.push(ClientEvent.HostKeyUnknown(fingerprint))
+                        match self.trust
+                            Pending =>
+                                # Later events wait in the transport until
+                                # the driver decides.
+                                self.phase = ClientPhase.AwaitingTrust
+                                return Ok(())
+                            Known | Granted => return self.start_auth()
+                    TransportEvent.HostKeyUnknown(fingerprint, key) =>
+                        self.trust = HostTrust.Pending
+                        self.trusted_key = tr_copy(span_from_vec<u8>(@key))
+                        self.events.push(ClientEvent.HostKeyUnknown {
+                            fingerprint: fingerprint,
+                            key: key
+                        })
                     TransportEvent.Disconnected(reason, description) =>
                         self.events.push(ClientEvent.Disconnected {
                             reason: reason,
@@ -168,8 +224,13 @@ impl<R: Rng, A: Agent> Client<R, A>
                                                 span_from_vec<u8>(@payload))
                             Ok(_) => pass
                             Err(error) => return Err(ClientError.Userauth(error))
-                    TransportEvent.HostKeyUnknown(fingerprint) =>
-                        self.events.push(ClientEvent.HostKeyUnknown(fingerprint))
+                    TransportEvent.HostKeyUnknown(_, key) =>
+                        # Only the key trusted at first contact may come back
+                        # at a rekey; a known key would not be reported.
+                        let presented: [u8] = span_from_vec<u8>(@key)
+                        let trusted: [u8] = span_from_vec<u8>(@self.trusted_key)
+                        if not ct_eq(presented.as_strview(), trusted.as_strview())
+                            return Err(ClientError.RekeyHostKeyChanged)
                     TransportEvent.Disconnected(reason, description) =>
                         self.events.push(ClientEvent.Disconnected {
                             reason: reason,
