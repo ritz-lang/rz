@@ -92,6 +92,22 @@ def test_detector_flags_a_scalar_store_of_an_aggregate():
 
 
 @pytest.mark.unit
+def test_detector_reads_a_register_by_its_own_definition():
+    """`%.v` is an array in @f and an `i8` in @g: g's store is fine."""
+    ir = (
+        "define [4 x i8] @f(ptr %p) {\n"
+        "  %.v = load [4 x i8], ptr %p\n"
+        "  ret [4 x i8] %.v\n"
+        "}\n"
+        "define void @g(ptr %p, i64 %n) {\n"
+        "  %.v = trunc i64 %n to i8\n"
+        "  store i8 %.v, ptr %p\n"
+        "  ret void\n"
+        "}\n")
+    assert driver.payload_store_violations(ir) == ()
+
+
+@pytest.mark.unit
 def test_detector_flags_a_scalar_into_a_typed_aggregate_pointer():
     ir = (
         '%"struct.Cell" = type { i64, [4 x i8] }\n'

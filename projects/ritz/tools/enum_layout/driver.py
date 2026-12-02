@@ -196,6 +196,8 @@ def payload_store_violations(ir: str) -> tuple[tuple[int, str, str], ...]:
     found: list[tuple[int, str, str]] = []
     for lineno, line in enumerate(ir.splitlines(), 1):
         text = line.strip()
+        if text.startswith("define "):
+            types.clear()  # register names are per function
         store = _STORE.match(text)
         if store:
             ty = store.group("ty").strip()
@@ -217,7 +219,9 @@ def payload_store_violations(ir: str) -> tuple[tuple[int, str, str], ...]:
         definition = _DEF.match(text)
         if definition:
             ty = _defined_type(definition.group("rhs").strip())
-            if ty is not None:
+            if ty is None:
+                types.pop(definition.group("name"), None)
+            else:
                 types[definition.group("name")] = ty
     return tuple(found)
 
