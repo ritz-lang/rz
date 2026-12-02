@@ -93,4 +93,8 @@ same terminal, so the program's own editor sees the keys.
   and, in `prism_session.py`, types keys and requires them before Enter,
   types `echo xyz`, presses Left twice, inserts an `a` and requires `xayz`,
   runs `clear`, runs `sleep 100` then sends Ctrl-C and requires the prompt
-  back, then presses Up and requires the line recalled.
+  back, then presses Up and requires the line recalled. It then runs
+  `ping 1.1.1.1` and, once a probe line shows, sends one Ctrl-C and
+  requires the prompt within five seconds: ping spends its time parked in
+  ShmWait on the network service, and a marked process stops that wait as
+  it stops a sleep.

@@ -21,7 +21,9 @@ the session restores the terminal, then buddhafinger drawing its NORMAL
 status line (a full-screen program, which works only because the shell runs
 on a pseudo-terminal) and `:q` returning to the prompt, then `sleep 100`
 stopped by Ctrl-C (0x03 reaches the command's pty) and Up recalling that
-line (ESC [ A reaches the shell's editor), then /test/numbered printing
+line (ESC [ A reaches the shell's editor), then `ping 1.1.1.1` stopped by
+one Ctrl-C once its first probe line shows (a program parked on the network
+service, not in a sleep, still dies), then /test/numbered printing
 `line 1` to `line 200`, then Shift+PgUp, typed as the tty's escape
 sequence, showing an earlier line and not the last.
 The splash's screendump also has to be at least 1400x900 (AGAST #5459):
@@ -123,6 +125,12 @@ UP = "up"
 # How long to wait after Enter before the first Ctrl-C, so the command is
 # running on its pty rather than still queued for the shell.
 CTRL_C_DELAY_S = 0.7
+# A program that runs until Ctrl-C and spends that time parked on the
+# network service, not in a sleep: one Ctrl-C, typed once its first probe
+# line shows, must end it and return the prompt within PING_STOP_S.
+PING_LINE = "p i n g spc 1 dot 1 dot 1 dot 1 ret"
+PING_PROBE = "icmp_seq="
+PING_STOP_S = 5.0
 NUMBERED_LINE = re.compile(r"line (\d+)")
 
 
@@ -521,6 +529,12 @@ def bare_prompt_count(lines: list[str]) -> int:
     return sum(1 for line in lines if line == "rzsh>")
 
 
+def ping_probed(lines: list[str]) -> bool:
+    """ping has printed a probe: a reply or a lost probe, so it is running
+    on the pty and not still being spawned."""
+    return any(PING_PROBE in line for line in lines)
+
+
 def last_line_is(lines: list[str], want: str) -> bool:
     shown = [line for line in lines if line]
     return bool(shown) and shown[-1] == want
@@ -815,8 +829,37 @@ def watch(args: argparse.Namespace) -> int:
                 if last_line_is(lines, "rzsh>"):
                     save(shots, "history-clear", shot, text)
                     print("HISTORY cleared")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(CLEAR))
+                    phase = "ping-clear"
+                time.sleep(0.1)
+                continue
+            if phase == "ping-clear":
+                # A clean screen, so a probe line can only be this ping's.
+                if cleared(lines):
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PING_LINE))
+                    phase = "ping-typed"
+                time.sleep(0.1)
+                continue
+            if phase == "ping-typed":
+                if ping_probed(lines):
+                    save(shots, "ping", shot, text)
+                    print("PING running")
+                    prompt_base = bare_prompt_count(lines)
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(CTRL_C))
+                    ctrl_at = time.monotonic()
+                    phase = "ping-running"
+                time.sleep(0.1)
+                continue
+            if phase == "ping-running":
+                if bare_prompt_count(lines) > prompt_base:
+                    save(shots, "ping-ctrl-c", shot, text)
+                    print("CTRL-C stopped ping")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(NUMBERED))
                     phase = "numbered"
+                elif time.monotonic() - ctrl_at >= PING_STOP_S:
+                    save(shots, "ping-ctrl-c", shot, text)
+                    why = f"one Ctrl-C did not stop ping within {PING_STOP_S}s"
+                    break
                 time.sleep(0.1)
                 continue
             if phase == "numbered":
