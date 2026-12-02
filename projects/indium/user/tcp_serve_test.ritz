@@ -1,0 +1,230 @@
+# tcp_serve_test: the guest end of the TCP passive-open boot test
+# (docs/TCP.md "App ABI")
+#
+# projects/harland/tools/test_tcp_boot.sh installs this as /bin/init. It
+# listens on SERVE_PORT with libnet's TcpListener and echoes every accepted
+# stream until the peer closes it, then waits for the connection table to
+# empty and reports PASS. A client whose first bytes are `DONE` is the test
+# driver's stop signal, so the same program serves both the hostfwd
+# multi-client boot (20 concurrent clients) and the dgram SYN-flood boot.
+#
+# The first bytes of each stream are remembered before they are echoed, so
+# a normal client's data can never be mistaken for the sentinel unless it
+# really is `DONE`.
+
+import ritzlib.option
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+import ritzlib.fd { fd_open, O_RDONLY }
+import ritzlib.net_addr { SocketAddr, IpAddr, Ipv4Addr }
+import libnet.client { NetExchange }
+import libnet.ring { app_req_ring, app_ev_ring }
+import libnet.tcp { TcpStream, TcpListener }
+import libnet.error { NetError }
+import net_attach { net_attach, wake_service, wait_data, wait_round, net_addr_snapshot }
+
+const GUEST: [4]u8 = [10, 0, 2, 15]
+const SERVE_PORT: u16 = 7004
+
+# The stop sentinel a client sends as its first four bytes.
+const DONE: [4]u8 = ['D' as u8, 'O' as u8, 'N' as u8, 'E' as u8]
+const DONE_LEN: i64 = 4
+
+# The largest read the guest asks for; the service never posts more than
+# one segment, and a stream is echoed in these chunks.
+const CHUNK: i64 = 4096
+
+const WAIT_MS: u64 = 1000
+
+# Bounds every wait so a lost wake fails the check instead of hanging boot.
+const ROUND_CAP: i64 = 4000000
+
+var g_exchange: NetExchange
+var g_handle: u64 = 0
+
+fn addr_of(ip: [4]u8, port: u16) -> SocketAddr
+    SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets(ip)), port)
+
+fn wake()
+    wake_service(g_handle, g_exchange.take_published())
+
+fn park()
+    wait_data(g_handle, WAIT_MS)
+
+# netd publishes its ready address record only after the lease is
+# configured, so this is the signal that a listen can leave.
+fn wait_service() -> bool
+    for _ in 0..4000000
+        match net_addr_snapshot()
+            Some(rec) =>
+                if rec.configured != 0
+                    return true
+            None => pass
+        wait_round()
+    false
+
+fn listen(port: u16) -> Result<TcpListener, NetError>
+    for _ in 0..ROUND_CAP
+        let v = TcpListener.bind(@&g_exchange, addr_of(GUEST, port))?
+        match v
+            Some(l) => return Ok(l)
+            None => pass
+        wake()
+        park()
+    Err(NetError.TimedOut)
+
+# True when the first `n` bytes remembered are the `DONE` sentinel.
+fn is_done(mark: [4]u8, n: i64) -> bool
+    if n != DONE_LEN
+        return false
+    for i in 0..DONE_LEN
+        if mark[i] != DONE[i]
+            return false
+    true
+
+# Queue all of `bytes`, waiting for the request ring when it is full.
+fn write_all(s: @TcpStream, bytes: [u8]) -> Result<(), NetError>
+    var off: i64 = 0
+    while off < bytes.len
+        let w = s.write(bytes[off..bytes.len])?
+        if w > 0
+            off += w
+            wake()
+        else
+            park()
+    Ok(())
+
+# Echo one accepted stream until the peer's FIN. Returns true when the
+# stream's first four bytes were `DONE`, the stop signal. Takes the stream
+# by value so its handle is released when this function returns, before
+# the next accept needs the exchange's handle slots.
+fn serve_stream(s: TcpStream) -> Result<bool, NetError>
+    var buf: [CHUNK]u8
+    let out: [u8] = @buf
+    var mark: [4]u8 = [0, 0, 0, 0]
+    var mark_len: i64 = 0
+    var eof: bool = false
+    var rounds: i64 = 0
+    while not eof and rounds < ROUND_CAP
+        rounds += 1
+        let v = s.read(out)?
+        match v
+            Some(n) =>
+                if n == 0
+                    eof = true
+                else
+                    if mark_len < DONE_LEN
+                        var take: i64 = n
+                        if take > DONE_LEN - mark_len
+                            take = DONE_LEN - mark_len
+                        for i in 0..take
+                            mark[mark_len + i] = out[i]
+                        mark_len += take
+                    write_all(@s, out[0..n])?
+            None => park()
+    if not eof
+        return Err(NetError.TimedOut)
+    Ok(is_done(mark, mark_len))
+
+# Why the accept loop stopped before the sentinel.
+enum ServeError
+    Accept
+    Echo
+    NoSentinel
+
+# Accept and serve streams until the `DONE` sentinel. Returns the number
+# served including the sentinel's stream.
+fn serve(listener: @TcpListener) -> Result<i64, ServeError>
+    var served: i64 = 0
+    var rounds: i64 = 0
+    while rounds < ROUND_CAP
+        rounds += 1
+        let v = match listener.accept()
+            Ok(acc) => acc
+            Err(_) => return Err(ServeError.Accept)
+        match v
+            Some(s) =>
+                match serve_stream(s)
+                    Ok(is_stop) =>
+                        if is_stop
+                            return Ok(served + 1)
+                        served += 1
+                    Err(_) => return Err(ServeError.Echo)
+            None => park()
+    Err(ServeError.NoSentinel)
+
+# The live-connection count /sys/net/tcp reports, or None when it is not
+# readable yet.
+fn connections_now() -> Option<i64>
+    var fd = match fd_open("/sys/net/tcp", O_RDONLY, 0)
+        Ok(f) => f
+        Err(_) => return None
+    var bytes: [2048]u8
+    let buffer: Span<u8> = @bytes
+    let n: i64 = match fd.read(buffer)
+        Ok(k) => k
+        Err(_) => 0
+    fd.close()
+    if n <= 0
+        return None
+    let text: StrView = buffer.slice(0, n).as_strview()
+    let key: StrView = "connections"
+    let at: i64 = text.find(key)
+    if at >= text.len
+        return None
+    let rest: StrView = text.skip(at + key.len).trim_start()
+    let pair = rest.split_digits()
+    pair.before.parse_i64()
+
+pub fn main() -> i32
+    if not wait_service()
+        print("[tcp_serve_test] FAIL no network service\n")
+        return 1
+    let attached = match net_attach()
+        Ok(a) => a
+        Err(_) =>
+            print("[tcp_serve_test] FAIL attach\n")
+            return 1
+    g_handle = attached.handle
+    g_exchange.init(app_req_ring(attached.region), app_ev_ring(attached.region))
+    print("[tcp_serve_test] attached\n")
+
+    let listener = match listen(SERVE_PORT)
+        Ok(l) => l
+        Err(_) =>
+            print("[tcp_serve_test] FAIL listen\n")
+            return 1
+    print("[tcp_serve_test] listening\n")
+
+    let served = match serve(@listener)
+        Ok(n) => n
+        Err(e) =>
+            match e
+                ServeError.Accept => print("[tcp_serve_test] FAIL accept\n")
+                ServeError.Echo => print("[tcp_serve_test] FAIL echo\n")
+                ServeError.NoSentinel => print("[tcp_serve_test] FAIL no sentinel\n")
+            return 1
+    print("[tcp_serve_test] served {served}\n")
+
+    # The sentinel stream is dropped above; wait for netd to reap every
+    # slot, then check the table really is empty.
+    var empty: bool = false
+    var waited: i64 = 0
+    while not empty and waited < ROUND_CAP
+        waited += 1
+        match connections_now()
+            Some(n) =>
+                if n == 0
+                    empty = true
+            None => pass
+        if not empty
+            wait_round()
+    if not empty
+        print("[tcp_serve_test] table empty FAIL\n")
+        print("[tcp_serve_test] FAILED\n")
+        return 1
+    print("[tcp_serve_test] table empty PASS\n")
+    print("[tcp_serve_test] serve PASS\n")
+    print("[tcp_serve_test] ALL PASSED\n")
+    0

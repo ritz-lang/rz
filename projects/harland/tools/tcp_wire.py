@@ -25,6 +25,7 @@ import argparse
 import socket
 import struct
 import sys
+import time
 from pathlib import Path
 
 ETH_IPV4 = b"\x08\x00"
@@ -49,6 +50,21 @@ ECHO_PORT = 7000
 HTTP_PORT = 7001
 RST_PORT = 7002
 CLOSED_PORT = 7003
+
+# The passive-open boot test: the guest listens on SERVE_PORT and this
+# fixture is the client. `--mode flood` probes for the listener, sends
+# --flood raw SYNs from distinct ports, abandons the half-opens they leave
+# with RSTs (what a client that gives up sends), then makes one normal
+# connect and the `DONE` sentinel that stops the guest.
+SERVER_SERVE_PORT = 7004
+PROBE_SPORT = 30000
+NORMAL_SPORT = 30001
+SENTINEL_SPORT = 30002
+FLOOD_BASE = 20000
+FLOOD_ISS_BASE = 0x40000000
+PROBE_ISS = 0x30000000
+NORMAL_ISS = 0x31000000
+SENTINEL_ISS = 0x32000000
 
 # The fixture body the guest fetches; the boot script sha256s this file and
 # compares it with the body the guest prints back in hex.
@@ -136,15 +152,47 @@ class Conn:
         self.echoed = 0
 
 
+class FloodClient:
+    """A raw TCP client for the flood test: SYN, one payload segment, FIN."""
+
+    def __init__(self, sport: int, iss: int, payload: bytes):
+        self.sport = sport
+        self.iss = iss
+        self.payload = payload
+        self.server_iss = 0
+        self.snd_nxt = (iss + 1) & SEQ_MASK
+        self.rcv_nxt = 0
+        self.established = False
+        self.fin_sent = False
+        self.fin_seq = 0
+        self.received = bytearray()
+        self.done = False
+        self.last_tx = 0.0
+
+
 class Fixture:
-    def __init__(self, listen: int, qemu: int, log):
+    def __init__(self, listen: int, qemu: int, log, mode: str = "serve",
+                 serve_port: int = SERVER_SERVE_PORT, flood: int = 1000):
         self.qemu = ("127.0.0.1", qemu)
         self.log = log
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", listen))
-        self.sock.settimeout(1.0)
+        self.sock.settimeout(0.1)
         self.conns: dict[tuple[int, int], Conn] = {}
         self.guest_mac = BROADCAST_MAC
+        self.mode = mode
+        self.serve_port = serve_port
+        self.flood_count = flood
+        # The flood driver's state: wait for DHCP, probe for the listener,
+        # flood, reclaim the half-opens, then one normal client and the
+        # DONE sentinel.
+        self.lease = False
+        self.phase = "idle"
+        self.phase_at = 0.0
+        self.probe_at = 0.0
+        self.flood_ports: list[int] = []
+        self.normal: FloodClient | None = None
+        self.sentinel_c: FloodClient | None = None
 
     def emit(self, line: str):
         print(line, flush=True)
@@ -156,11 +204,148 @@ class Fixture:
 
     def run(self):
         while True:
+            self.tick(time.monotonic())
             try:
                 frame, _src = self.sock.recvfrom(65535)
             except socket.timeout:
                 continue
             self.handle(frame)
+
+    # ------------------------------------------------------- flood driver
+
+    def tick(self, now: float):
+        if self.mode != "flood" or not self.lease or now < self.phase_at:
+            return
+        if self.phase == "probe":
+            self.send(self.client_seg(PROBE_SPORT, PROBE_ISS, 0, TCP_SYN))
+            self.phase_at = now + 0.3
+        elif self.phase == "flood_wait":
+            self.send_flood_resets()
+            self.phase = "cleanup"
+            self.phase_at = now + 0.5
+        elif self.phase == "cleanup":
+            self.send_flood_resets()
+            self.normal = FloodClient(NORMAL_SPORT, NORMAL_ISS, b"PING")
+            self.phase = "normal"
+            self.phase_at = now
+        elif self.phase == "normal":
+            self.drive_client(self.normal, now)
+        elif self.phase == "sentinel":
+            self.drive_client(self.sentinel_c, now)
+
+    # One segment from the fixture (a client) to the guest's `serve_port`.
+    def client_seg(self, sport: int, seq: int, ack: int, flags: int,
+                   payload: bytes = b"") -> bytes:
+        return tcp_segment(self.guest_mac, SERVER_MAC, GUEST_IP,
+                           sport, self.serve_port, seq, ack, flags,
+                           payload=payload)
+
+    def send_flood(self):
+        self.flood_ports = [FLOOD_BASE + i for i in range(self.flood_count)]
+        for i, sport in enumerate(self.flood_ports):
+            iss = (FLOOD_ISS_BASE + i * 7919) & SEQ_MASK
+            self.send(self.client_seg(sport, iss, 0, TCP_SYN))
+        self.emit(f"[tcp-wire] syn flood sent {self.flood_count}")
+
+    def send_flood_resets(self):
+        for i, sport in enumerate(self.flood_ports):
+            iss = (FLOOD_ISS_BASE + i * 7919) & SEQ_MASK
+            self.send(self.client_seg(sport, (iss + 1) & SEQ_MASK, 0, TCP_RST))
+
+    # ACK the current receive point with our next send sequence.
+    def send_ack(self, c: FloodClient):
+        self.send(self.client_seg(c.sport, c.snd_nxt, c.rcv_nxt, TCP_ACK))
+
+    # Retransmit an unfinished client's SYN (and the flood's RST reclaim)
+    # every second; once established, resend the payload and FIN.
+    def drive_client(self, c: FloodClient | None, now: float):
+        if c is None or c.done or now - c.last_tx < 1.0:
+            return
+        c.last_tx = now
+        if not c.established:
+            self.send(self.client_seg(c.sport, c.iss, 0, TCP_SYN))
+            if c.sport == NORMAL_SPORT:
+                # A flood SYN may still be reaching the guest: keep the
+                # half-open cap reclaiming those ports.
+                self.send_flood_resets()
+            return
+        if len(c.received) < len(c.payload):
+            # The guest's window was closed when the payload first went out
+            # (it opens on accept), so the payload may have been dropped:
+            # retransmit it, and the FIN after it once it is echoed.
+            self.send(self.client_seg(c.sport, (c.iss + 1) & SEQ_MASK,
+                                      c.rcv_nxt, TCP_ACK | TCP_PSH,
+                                      payload=c.payload))
+            return
+        # The payload was echoed; send our FIN again.
+        self.send(self.client_seg(c.sport, c.fin_seq, c.rcv_nxt,
+                                  TCP_FIN | TCP_ACK))
+
+    def on_flood_tcp(self, our_port: int, guest_port: int, seq: int, ack: int,
+                     flags: int, payload: bytes):
+        if self.serve_port != guest_port:
+            return
+        if flags & TCP_RST:
+            if our_port == PROBE_SPORT and self.phase == "probe":
+                self.phase_at = time.monotonic() + 0.2
+            return
+        if our_port == PROBE_SPORT:
+            if (flags & TCP_SYN) and (flags & TCP_ACK):
+                # The guest is listening. Abandon the probe and flood.
+                self.send(self.client_seg(PROBE_SPORT, (PROBE_ISS + 1) & SEQ_MASK,
+                                          (seq + 1) & SEQ_MASK, TCP_RST))
+                self.send_flood()
+                self.phase = "flood_wait"
+                self.phase_at = time.monotonic() + 0.8
+            return
+        if our_port == NORMAL_SPORT:
+            self.on_client_segment(self.normal, seq, ack, flags, payload, "normal")
+        elif our_port == SENTINEL_SPORT:
+            self.on_client_segment(self.sentinel_c, seq, ack, flags, payload, "sentinel")
+
+    def on_client_segment(self, c: FloodClient | None, seq: int, ack: int,
+                          flags: int, payload: bytes, which: str):
+        if c is None or c.done:
+            return
+        if flags & TCP_SYN:
+            if not c.established and ack == ((c.iss + 1) & SEQ_MASK):
+                c.server_iss = seq
+                c.rcv_nxt = (seq + 1) & SEQ_MASK
+                c.snd_nxt = (c.iss + 1) & SEQ_MASK
+                c.established = True
+                self.send_ack(c)                     # ACK the SYN-ACK
+                if c.payload:
+                    self.send(self.client_seg(c.sport, c.snd_nxt, c.rcv_nxt,
+                                              TCP_ACK | TCP_PSH, payload=c.payload))
+                    c.snd_nxt = (c.snd_nxt + len(c.payload)) & SEQ_MASK
+                c.fin_seq = c.snd_nxt
+                self.send(self.client_seg(c.sport, c.fin_seq, c.rcv_nxt,
+                                          TCP_FIN | TCP_ACK))
+                c.snd_nxt = (c.snd_nxt + 1) & SEQ_MASK
+                c.fin_sent = True
+                c.last_tx = time.monotonic()
+            return
+        if payload:
+            if seq == c.rcv_nxt:
+                c.received += payload
+                c.rcv_nxt = (c.rcv_nxt + len(payload)) & SEQ_MASK
+            self.send_ack(c)
+        if flags & TCP_FIN:
+            c.rcv_nxt = (c.rcv_nxt + 1) & SEQ_MASK
+            self.send_ack(c)
+            if bytes(c.received) == c.payload:
+                c.done = True
+                self.client_done(which)
+
+    def client_done(self, which: str):
+        if which == "normal":
+            self.emit("[tcp-wire] flood normal connect ok")
+            self.sentinel_c = FloodClient(SENTINEL_SPORT, SENTINEL_ISS, b"DONE")
+            self.phase = "sentinel"
+            self.phase_at = time.monotonic()
+        else:
+            self.emit("[tcp-wire] flood sentinel ok")
+            self.phase = "done"
 
     # ---------------------------------------------------------------- frames
 
@@ -235,6 +420,10 @@ class Fixture:
         elif msg == DHCP_REQUEST:
             reply = self.dhcp_reply(payload, DHCP_ACK)
             self.emit(f"[tcp-wire] DHCP ACK to {payload[4:8].hex()}")
+            self.lease = True
+            if self.mode == "flood" and self.phase == "idle":
+                self.phase = "probe"
+                self.phase_at = time.monotonic()
         else:
             return
         self.send(
@@ -273,6 +462,11 @@ class Fixture:
         flags = body[13]
         payload = body[data_off:]
         key = (sport, dport)
+
+        if self.mode == "flood":
+            # sport is the guest's source (its serve port); dport is ours.
+            self.on_flood_tcp(dport, sport, seq, ack, flags, payload)
+            return
 
         if flags & TCP_RST:
             conn = self.conns.pop(key, None)
@@ -370,12 +564,16 @@ def main() -> int:
     parser.add_argument("--qemu", type=int, required=True)
     parser.add_argument("--body-out", type=Path, required=True)
     parser.add_argument("--log", type=Path)
+    parser.add_argument("--mode", choices=("serve", "flood"), default="serve")
+    parser.add_argument("--serve-port", type=int, default=SERVER_SERVE_PORT)
+    parser.add_argument("--flood", type=int, default=1000)
     args = parser.parse_args()
     args.body_out.write_bytes(BODY)
     log = args.log.open("w") if args.log else sys.stdout
-    fixture = Fixture(args.listen, args.qemu, log)
+    fixture = Fixture(args.listen, args.qemu, log, args.mode,
+                      args.serve_port, args.flood)
     print(f"[tcp-wire] listening on {args.listen}, qemu on {args.qemu}, "
-          f"body {len(BODY)} bytes", flush=True)
+          f"body {len(BODY)} bytes, mode {args.mode}", flush=True)
     try:
         fixture.run()
     except KeyboardInterrupt:

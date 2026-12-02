@@ -362,6 +362,8 @@ pub struct Conn
     state: TcpState
     handle: u32
     passive: bool                    # opened by a listener's SYN
+    rx_hold: bool                    # passive and not accepted yet: window 0
+    rx_window_cap: u16               # what the app's event ring can still take
 
     local_ip: u32
     local_port: u16
@@ -412,6 +414,8 @@ impl Conn
             state: TcpState.Closed,
             handle: handle,
             passive: false,
+            rx_hold: false,
+            rx_window_cap: RCV_WINDOW_MAX,
             local_ip: local_ip,
             local_port: local_port,
             remote_ip: remote_ip,
@@ -447,7 +451,9 @@ impl Conn
         c
 
     # A connection a listener spawns for a SYN from `remote`: it waits in
-    # Listen, and the SYN moves it to SynReceived.
+    # Listen, and the SYN moves it to SynReceived. Until the app accepts
+    # it, it advertises a zero window, so no data can arrive with no
+    # handle to deliver it under.
     pub fn new_passive(
         local_ip: u32, local_port: u16,
         remote_ip: u32, remote_port: u16,
@@ -456,7 +462,18 @@ impl Conn
         var c = Conn.new_active(local_ip, local_port, remote_ip, remote_port, iss, handle)
         c.state = TcpState.Listen
         c.passive = true
+        c.rx_hold = true
         c
+
+    # The app has accepted this passive connection's stream: open the
+    # window with the first ACK that advertises the real receive space.
+    pub fn on_accept(self: @&Conn) -> Actions
+        var a = no_actions()
+        if not self.rx_hold
+            return a
+        self.rx_hold = false
+        self.emit_ack(@&a)
+        a
 
     # Turn Nagle's algorithm off (or on) for this connection.
     pub fn set_nagle(self: @&Conn, on: bool)
@@ -465,6 +482,22 @@ impl Conn
     # True once the connection is gone and its slot can be reused.
     pub fn is_closed(self: @Conn) -> bool
         self.state == TcpState.Closed
+
+    # True when a listener spawned this connection for a peer's SYN.
+    pub fn is_passive(self: @Conn) -> bool
+        self.passive
+
+    # True from a SYN until the handshake completes: the entry a SYN flood
+    # fills, and what the table's global half-open cap bounds.
+    pub fn is_half_open(self: @Conn) -> bool
+        self.state == TcpState.SynReceived
+
+    # True once the handshake completed (RFC 9293 "synchronized"): a close
+    # queues a FIN behind the data rather than resetting the peer.
+    pub fn is_synchronized(self: @Conn) -> bool
+        match self.state
+            Established | FinWait1 | FinWait2 | CloseWait | Closing | LastAck | TimeWait => true
+            _ => false
 
     # The earliest time on_timer has work, or None when nothing is timed.
     pub fn next_deadline(self: @Conn) -> Option<u64>
@@ -504,15 +537,27 @@ impl Conn
         let open = self.state == TcpState.Established or self.state == TcpState.CloseWait
         not self.fin_sent and open
 
-    # The window we advertise: free receive space, bounded by u16.
-    fn window(self: @Conn) -> u16
+    # The window we advertise: free receive space, bounded by u16 and by
+    # what the app's event ring can still take. A passive connection the
+    # app has not accepted holds it at zero, so a peer never sends bytes
+    # with no stream handle to post them under.
+    fn window(self: @&Conn) -> u16
+        if self.rx_hold
+            return 0
         let used = self.recv.ooo_bytes()
         if used >= RCV_CAP
             return 0
-        let free = RCV_CAP - used
+        var free = RCV_CAP - used
         if free > RCV_WINDOW_MAX as i64
-            return RCV_WINDOW_MAX
+            free = RCV_WINDOW_MAX as i64
+        if free > self.rx_window_cap as i64
+            free = self.rx_window_cap as i64
         free as u16
+
+    # Bound the advertised window by the bytes the app's event ring can
+    # still accept; the service recomputes it from ring free space.
+    pub fn set_rx_window_cap(self: @&Conn, cap: u16)
+        self.rx_window_cap = cap
 
     fn push_event(self: @Conn, kind: u16, a: @&Actions)
         a.push_event(Event.new(kind, self.handle))
@@ -833,6 +878,15 @@ impl Conn
         self.flush_send(now_ms, a)
 
     fn on_sync(self: @&Conn, seg: @Segment, now_ms: u64, a: @&Actions)
+        if seg.has(TCP_SYN)
+            # RFC 9293 section 3.10.7.4 (RFC 5961): a SYN in any
+            # synchronized state, TIME-WAIT included, gets a challenge ACK
+            # whatever its sequence number, and is dropped. A new
+            # incarnation therefore waits for TIME-WAIT to expire, which
+            # is the reuse rule this milestone implements (MAY-2's reopen
+            # and the timestamp option are not).
+            self.emit_ack(a)
+            return
         if not seg.has(TCP_ACK)
             return
         # Any segment from the peer is liveness, even a bare probe reply.
@@ -1008,12 +1062,10 @@ impl Conn
                 if seg.has(TCP_ACK) and seg.ack == seq_add(self.iss, 1)
                     self.fail(APP_ECONNREFUSED, a)
             SynReceived =>
-                if self.passive
-                    self.state = TcpState.Listen
-                    self.rto_ms = INITIAL_RTO_MS
-                    self.retries = 0
-                else
-                    self.state = TcpState.Closed
+                # A half-open entry has no established state to return to;
+                # the listener is a separate table entry, so the slot is
+                # freed here whether or not this was a passive open.
+                self.close_quietly()
             TimeWait => pass                 # a late RST is ignored
             Established | FinWait1 | FinWait2 | CloseWait | Closing | LastAck =>
                 let lo = self.rcv_nxt
@@ -1023,6 +1075,17 @@ impl Conn
                 else if seq_between(seg.seq, lo, hi)
                     self.emit_ack(a)         # challenge ACK (RFC 5961)
                 # else: out of window, dropped silently
+
+    # A connection ends without an app event: every timer stops and the
+    # state is Closed, so the caller frees the slot.
+    fn close_quietly(self: @&Conn)
+        self.state = TcpState.Closed
+        self.retx_at = None
+        self.persist_at = None
+        self.delayed_ack_at = None
+        self.timewait_at = None
+        self.keepalive_at = None
+        self.keepalive_probes = 0
 
     fn fail(self: @&Conn, status: i16, a: @&Actions)
         self.push_error(status, a)
