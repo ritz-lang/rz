@@ -380,10 +380,12 @@ for _, delta in events:
 print(peak)
 PY
 }
+# --no-cache: every run must compile, or a binary the last run linked is
+# reused and no compiler runs at all.
 jrun() {
     : >"$JW/concurrency.log"
     ( cd "$JW" && PATH="$JW/shim:$PATH" timeout 120 "$BIN" build multi "$@" \
-        --compiler ritz0 ) >"$JW/build.out" 2>&1
+        --compiler ritz0 --no-cache ) >"$JW/build.out" 2>&1
 }
 jrun -j4; rc=$?; peak=$(peaks "$JW/concurrency.log")
 if [ $rc -ne 0 ]; then
@@ -407,6 +409,102 @@ if [ $rc -eq 2 ] && grep -q -- '-j must be a positive integer' "$JW/build.out"; 
 else
     echo "FAIL: build-jobs-invalid: exit $rc, want 2 with the -j message: $(cat "$JW/build.out")"; fails=$((fails+1))
 fi
+
+# --- a binary proven current is reused, never served stale -----------------
+# The same fixture, cache on. A second build reuses the binary its manifest
+# proves current, from the closure the first recorded: no Python process
+# runs. Each change that makes the binary stale rebuilds it, and the rebuilt
+# binary's exit status (the sum of the f<i>, mod 256) shows the change took.
+urun() {
+    : >"$JW/concurrency.log"
+    ( cd "$JW" && PATH="$JW/shim:$PATH" timeout 120 "$BIN" build multi \
+        --compiler ritz0 "$@" ) >"$JW/build.out" 2>&1
+}
+pyruns() { grep -c '^START' "$JW/concurrency.log"; }
+# ucheck NAME rebuilt|reused EXIT_STATUS [MIN_PYTHON_RUNS MAX_PYTHON_RUNS]
+ucheck() {
+    local name=$1 want=$2 status=$3 lo=${4:-0} hi=${5:-1000} got runs runs_status
+    if grep -q 'up to date' "$JW/build.out"; then got=reused; else got=rebuilt; fi
+    "$JW/projects/multi/build/debug/multi"; runs_status=$?
+    runs=$(pyruns)
+    if [ "$got" != "$want" ]; then
+        echo "FAIL: $name: $got, want $want: $(tail -4 "$JW/build.out")"; fails=$((fails+1))
+    elif [ "$runs_status" -ne "$status" ]; then
+        echo "FAIL: $name: the binary exits $runs_status, want $status (stale?)"; fails=$((fails+1))
+    elif [ "$runs" -lt "$lo" ] || [ "$runs" -gt "$hi" ]; then
+        echo "FAIL: $name: $runs Python processes, want $lo..$hi"; fails=$((fails+1))
+    else
+        echo "ok: $name"
+    fi
+}
+# The --no-cache builds above left a current binary and its record: this
+# section needs a genuinely first build, or its "rebuilt" is a lie.
+rm -rf "$JW/projects/multi/build"
+urun; ucheck build-uptodate-first rebuilt 36
+urun; ucheck build-uptodate-reused reused 36 0 0
+grep -qE '^(\[\+[0-9]+\.[0-9]{3}s\] )?  = multi up to date: projects/multi/build/debug/multi$' "$JW/build.out" \
+    && echo "ok: build-uptodate-line" \
+    || { echo "FAIL: build-uptodate-line: $(cat "$JW/build.out")"; fails=$((fails+1)); }
+touch "$JW/projects/multi/src/"*.ritz
+urun; ucheck build-uptodate-touch reused 36 0 0
+sed -i 's/^    3$/    30/' "$JW/projects/multi/src/m3.ritz"
+urun; ucheck build-uptodate-edit rebuilt 63
+printf 'pub fn f9() -> i32\n    9\n' >"$JW/projects/multi/src/m9.ritz"
+sed -i -e '1i import src.m9 { f9 }' -e 's/f8()$/f8() + f9()/' "$JW/projects/multi/src/main.ritz"
+urun; ucheck build-uptodate-new-import rebuilt 72
+urun; ucheck build-uptodate-new-import-reused reused 72 0 0
+# The resolver probes src/src/m3.ritz before src/m3.ritz: a file there now
+# shadows the import, so the recorded closure no longer holds.
+mkdir -p "$JW/projects/multi/src/src"
+printf 'pub fn f3() -> i32\n    100\n' >"$JW/projects/multi/src/src/m3.ritz"
+urun; ucheck build-uptodate-shadowed rebuilt 142
+urun; ucheck build-uptodate-shadowed-reused reused 142 0 0
+printf 'x' >>"$JW/projects/multi/build/debug/multi"
+urun; ucheck build-uptodate-rewritten-binary rebuilt 142
+urun --no-cache; ucheck build-uptodate-no-cache rebuilt 142
+
+# An archive is proven current the same way: its record holds every module
+# its members' closures do, so an edit to one rebuilds it.
+mkdir -p "$JW/projects/lp/lib"
+printf '%s\n' '[package]' 'name = "lp"' 'version = "0.1.0"' 'sources = ["lib"]' \
+    '' '[[lib]]' 'name = "lp"' >"$JW/projects/lp/ritz.toml"
+printf 'import lib.b { two }\n\npub fn three() -> i32\n    two() + 1\n' >"$JW/projects/lp/lib/a.ritz"
+printf 'pub fn two() -> i32\n    2\n' >"$JW/projects/lp/lib/b.ritz"
+lrun() {
+    : >"$JW/concurrency.log"
+    ( cd "$JW" && PATH="$JW/shim:$PATH" timeout 120 "$BIN" build lp \
+        --compiler ritz0 "$@" ) >"$JW/build.out" 2>&1
+}
+# lcheck NAME rebuilt|reused [MAX_PYTHON_RUNS]
+lcheck() {
+    local name=$1 want=$2 hi=${3:-1000} got runs
+    if grep -qE '^(\[\+[0-9]+\.[0-9]{3}s\] )?  = liblp up to date: ' "$JW/build.out"; then
+        got=reused
+    elif grep -q '🔨 liblp' "$JW/build.out"; then
+        got=rebuilt
+    else
+        got=failed
+    fi
+    runs=$(pyruns)
+    if [ "$got" != "$want" ]; then
+        echo "FAIL: $name: $got, want $want: $(tail -4 "$JW/build.out")"; fails=$((fails+1))
+    elif [ "$runs" -gt "$hi" ]; then
+        echo "FAIL: $name: $runs Python processes, want at most $hi"; fails=$((fails+1))
+    else
+        echo "ok: $name"
+    fi
+}
+lrun; lcheck archive-uptodate-first rebuilt
+[ -f "$JW/projects/lp/build/debug/liblp.a.manifest.json" ] \
+    && echo "ok: archive-record-written" \
+    || { echo "FAIL: archive-record-written: no liblp.a.manifest.json"; fails=$((fails+1)); }
+lrun; lcheck archive-uptodate-reused reused 0
+sed -i 's/^    2$/    20/' "$JW/projects/lp/lib/b.ritz"
+lrun; lcheck archive-uptodate-import-edit rebuilt
+lrun; lcheck archive-uptodate-import-edit-reused reused 0
+printf 'x' >>"$JW/projects/lp/build/debug/liblp.a"
+lrun; lcheck archive-uptodate-rewritten rebuilt
+lrun --no-cache; lcheck archive-uptodate-no-cache rebuilt
 
 # --- native new (AGAST #5258) ----------------------------------------------
 # The scaffolded files and the refusals. The generated package is a member of

@@ -1,7 +1,8 @@
 # build_exec.ritz - build one hosted [[bin]] or [[lib]] of a package.
 #
 # build_bin compiles the entry's import closure, links it with rld, and
-# publishes it with its provenance; build_lib archives its modules. A
+# publishes it with its provenance, or reuses the binary on disk when its
+# manifest proves it current; build_lib archives its modules. A
 # freestanding bin goes to build_free. build_pipeline's compile_binary,
 # compile_library and link_hosted are the reference.
 
@@ -20,13 +21,17 @@ import ritzlib.strview { StrView }
 import src.clock { print_stamped, stamp }
 import src.build_compile { CompileResult, compile_modules }
 import src.build_ctx {
-    BuildContext, BuildFailure, error_is_setup, is_import_failure, owned_at,
+    BuildContext, BuildFailure, Built, error_is_setup, is_import_failure, owned_at,
     private_path, relative_to, remove_scratch, report_step_error
 }
 import src.build_free { build_free_bin }
-import src.build_manifest { write_binary_manifest }
+import src.build_manifest {
+    Recorded, read_recorded, render_archive_manifest, render_binary_manifest,
+    write_archive_manifest, write_binary_manifest
+}
 import src.build_proc { as_strings, which }
-import src.build_prov { Prov, compute_provenance, ensure_tool, sha256_file }
+import src.build_prov { Prov, ProvMemo, ensure_tool, sha256_file }
+import src.closure_cache { ClosureQuery, discover_closure, recall, union_of_closures }
 import src.build_step {
     HOSTED_OBJ_FLAGS, StepError, ensure_runtime_object, link_hosted,
     link_hosted_shared, module_list, write_archive
@@ -54,22 +59,6 @@ fn hammer_line(ctx: @BuildContext, bin: @BinaryTarget) -> String
 # The compiler environment for one hosted target.
 fn target_env(ctx: @BuildContext) -> Vec<StrView>
     as_strings(ctx.compile_env())
-
-# The entry's import closure, reporting a resolution failure after the
-# rebuild line (the target is named even when discovery failed).
-fn discover_bin(ctx: @BuildContext, bin: @BinaryTarget, hammer: StrView,
-                env: Span<StrView>) -> Result<Vec<String>, BuildFailure>
-    match module_list(ctx.python.as_view(), ctx.list_deps.as_view(),
-                      bin.src_path(), ctx.pkg_dir.as_view(),
-                      ctx.deps_json.as_view(), ctx.sources_json.as_view(), env)
-        Ok(modules) => Ok(modules)
-        Err(e) =>
-            print_stamped(hammer)
-            report_step_error(@e)
-            Err(BuildFailure {
-                setup: error_is_setup(@e),
-                import_failed: is_import_failure(@e),
-            })
 
 fn runtime_for(ctx: @BuildContext, env: Span<StrView>) -> Result<String, BuildFailure>
     match ensure_runtime_object(ctx.root.as_view(), env)
@@ -221,52 +210,103 @@ fn link_and_publish(ctx: @BuildContext, name: StrView, bin_path: StrView,
     remove_scratch(scratch)
     Ok(())
 
-# Build one [[bin]]. A freestanding target goes to build_free; a hosted one
-# is discovered, compiled and linked here.
-pub fn build_bin(ctx: @BuildContext, bin: @BinaryTarget) -> Result<String, BuildFailure>
+# True when the hosted binary at `bin_path` is the one this build would
+# link: its manifest names its bytes and is the record the package's
+# provenance and `modules` give now.
+fn hosted_is_current(ctx: @BuildContext, bin_path: StrView, memo: @&ProvMemo,
+                     modules: @Vec<String>, env: Span<StrView>) -> bool
+    if not ctx.use_cache
+        return false
+    let prov: Prov = match memo.get(ctx, env)
+        Some(p) => p
+        None => return false
+    if not prov.identifies_compiler()
+        return false
+    let recorded: Recorded = match read_recorded(bin_path)
+        Some(r) => r
+        None => return false
+    match render_binary_manifest(ctx, @prov, modules, recorded.binary_sha.as_view())
+        Some(expected) => recorded.proves(expected.as_view())
+        None => false
+
+# Build one [[bin]]. A freestanding target goes to build_free. A hosted one
+# is reused when its manifest proves it current against its recorded import
+# closure, or against the one discovered now; else it is compiled and linked
+# here. `memo` holds the package's provenance across its targets.
+pub fn build_bin(ctx: @BuildContext, bin: @BinaryTarget,
+                 memo: @&ProvMemo) -> Result<Built, BuildFailure>
     let hammer: String = hammer_line(ctx, bin)
     if bin.freestanding()
-        return build_free_bin(ctx, bin, hammer.as_view())
+        return build_free_bin(ctx, bin, memo, hammer.as_view())
 
     let env_views: Vec<StrView> = target_env(ctx)
     let env: Span<StrView> = span_from_vec<StrView>(@env_views)
-    let modules: Vec<String> = discover_bin(ctx, bin, hammer.as_view(), env)?
+    var bin_path: String = string_from(ctx.out_dir.as_view())
+    bin_path.push('/')
+    bin_path.push_str(bin.name())
+    let query: ClosureQuery = ClosureQuery {
+        entry: bin.src_path(),
+        project_root: ctx.pkg_dir.as_view(),
+        deps_json: ctx.deps_json.as_view(),
+        sources_json: ctx.sources_json.as_view(),
+    }
 
     # Provenance before the rebuild line: computing it may build rllvm and
     # rld, whose progress goes to stderr ahead of the target's line.
-    let provenance: Option<Prov> = compute_provenance(ctx, @modules, env)
+    match recall(ctx, @query, env)
+        Some(recalled) =>
+            if hosted_is_current(ctx, bin_path.as_view(), memo, @recalled, env)
+                return Ok(Built { path: bin_path, reused: true })
+        None => pass
+    let modules: Vec<String> = discover_closure(ctx, @query, hammer.as_view(), env)?
+    if hosted_is_current(ctx, bin_path.as_view(), memo, @modules, env)
+        return Ok(Built { path: bin_path, reused: true })
+    let provenance: Option<Prov> = memo.get(ctx, env)
     print_stamped(hammer.as_view())
     let runtime_obj: String = runtime_for(ctx, env)?
     let scratch: String = scratch_for(ctx, bin.name())?
     let compiled: CompileResult = compile_hosted(ctx, @modules, scratch.as_view(), env)?
-
-    var bin_path: String = string_from(ctx.out_dir.as_view())
-    bin_path.push('/')
-    bin_path.push_str(bin.name())
     match link_and_publish(ctx, bin.name(), bin_path.as_view(), @modules,
                            provenance, runtime_obj.as_view(), @compiled.objects,
                            bin.shared_libs(), scratch.as_view(), env)
-        Ok(_) => Ok(bin_path)
+        Ok(_) => Ok(Built { path: bin_path, reused: false })
         Err(e) => Err(e)
 
 # Build one [[lib]]: compile every module under its sources and archive them.
-pub fn build_lib(ctx: @BuildContext, lib: @LibraryTarget) -> Result<String, BuildFailure>
+pub fn build_lib(ctx: @BuildContext, lib: @LibraryTarget,
+                 memo: @&ProvMemo) -> Result<Built, BuildFailure>
+    let env_views: Vec<StrView> = target_env(ctx)
+    let env: Span<StrView> = span_from_vec<StrView>(@env_views)
+    let modules: Vec<String> = lib_modules(lib)
+    var archive: String = string_from(ctx.out_dir.as_view())
+    archive.push_str("/lib")
+    archive.push_str(lib.name())
+    archive.push_str(".a")
+
+    # The record needs every member's closure; with the cache off there is
+    # no record to check or to write.
+    var sources: Option<Vec<String>> = None
+    if ctx.use_cache
+        let asked: ClosureQuery = ClosureQuery {
+            entry: "",
+            project_root: ctx.pkg_dir.as_view(),
+            deps_json: ctx.deps_json.as_view(),
+            sources_json: ctx.sources_json.as_view(),
+        }
+        sources = union_of_closures(ctx, @modules, @asked, env)
+    match @sources
+        Some(found) =>
+            if archive_is_current(ctx, archive.as_view(), memo, @modules, @found, env)
+                return Ok(Built { path: archive, reused: true })
+        None => pass
+
     let count: i64 = lib.module_count()
     let plural: StrView = if count == 1 then "module" else "modules"
     var hammer: String = string_new()
     format_into(@&hammer, "  🔨 lib{lib.name()} <- {count} {plural}")
     print_stamped(hammer.as_view())
-
-    let env_views: Vec<StrView> = target_env(ctx)
-    let env: Span<StrView> = span_from_vec<StrView>(@env_views)
     let scratch: String = scratch_for(ctx, lib.name())?
-    let modules: Vec<String> = lib_modules(lib)
     let compiled: CompileResult = compile_hosted(ctx, @modules, scratch.as_view(), env)?
-
-    var archive: String = string_from(ctx.out_dir.as_view())
-    archive.push_str("/lib")
-    archive.push_str(lib.name())
-    archive.push_str(".a")
     let tmp_name: String = archive_name(lib.name())
     let tmp: String = private_path(ctx.out_dir.as_view(), tmp_name.as_view())
     match write_archive(tmp.as_view(), @compiled.objects, env)
@@ -278,13 +318,52 @@ pub fn build_lib(ctx: @BuildContext, lib: @LibraryTarget) -> Result<String, Buil
                 Err(_) => pass
             remove_scratch(scratch.as_view())
             return Err(BuildFailure { setup: error_is_setup(@e), import_failed: false })
+    let archive_sha: Option<String> = match sha256_file(tmp.as_view())
+        Ok(digest) => Some(digest)
+        Err(_) => None
     match rename(tmp.as_view(), archive.as_view())
         Ok(_) => pass
         Err(_) =>
             eprint("  ✗ cannot write {archive.as_view()}\n")
             return Err(BuildFailure { setup: false, import_failed: false })
     remove_scratch(scratch.as_view())
-    Ok(archive)
+    publish_archive_record(ctx, archive.as_view(), memo, @modules, sources, archive_sha, env)
+    Ok(Built { path: archive, reused: false })
+
+# Write the record of the archive just published, when the cache is on and
+# every input to it is known: the members' closures, the archive's digest
+# taken before it became visible, and the package's provenance.
+fn publish_archive_record(ctx: @BuildContext, archive: StrView, memo: @&ProvMemo,
+                          members: @Vec<String>, sources: Option<Vec<String>>,
+                          archive_sha: Option<String>, env: Span<StrView>)
+    let found: Vec<String> = match sources
+        Some(s) => s
+        None => return
+    let digest: String = match archive_sha
+        Some(d) => d
+        None => return
+    match memo.get(ctx, env)
+        Some(prov) =>
+            write_archive_manifest(ctx, archive, @prov, members, @found, digest.as_view())
+        None => pass
+
+# True when the archive at `path` is the one this build would write: its
+# manifest names its bytes and is the record of `members` and `sources` now.
+fn archive_is_current(ctx: @BuildContext, path: StrView, memo: @&ProvMemo,
+                      members: @Vec<String>, sources: @Vec<String>,
+                      env: Span<StrView>) -> bool
+    let prov: Prov = match memo.get(ctx, env)
+        Some(p) => p
+        None => return false
+    if not prov.identifies_compiler()
+        return false
+    let recorded: Recorded = match read_recorded(path)
+        Some(r) => r
+        None => return false
+    let digest: StrView = recorded.binary_sha.as_view()
+    match render_archive_manifest(ctx, @prov, members, sources, digest)
+        Some(expected) => recorded.proves(expected.as_view())
+        None => false
 
 # A library target's modules, owned.
 fn lib_modules(lib: @LibraryTarget) -> Vec<String>

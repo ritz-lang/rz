@@ -153,9 +153,15 @@ if [ "$build" -eq 1 ]; then
     esac
 fi
 
-# manifest_compiler FILE: the compiler a build manifest names, or "".
+# manifest_compiler FILE: the compiler a build manifest names, or "". Read
+# with bash builtins: a Python start-up per staged ELF was most of a no-op
+# stage. "compiler" is a top-level key and no nested record uses the name,
+# so its first occurrence is the one.
 manifest_compiler() {
-    python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("compiler", ""))' "$1" 2>/dev/null
+    local text="" re='"compiler": *"([^"]*)"'
+    IFS= read -r -d '' text 2>/dev/null < "$1"
+    [[ $text =~ $re ]] && printf '%s\n' "${BASH_REMATCH[1]}"
+    return 0
 }
 
 # stage SRC_ELF DEST_NAME OUT_DIR WANT: copy one ELF (and its manifest) into
@@ -183,11 +189,12 @@ stage_all() {
         echo "FAIL: $pkg built no ELFs"
         return 1
     fi
-    local rc=0
+    local rc=0 name
     for f in "${elfs[@]}"; do
+        name="${f##*/}"; name="${name%.elf}"
         skip=0
-        for s in "$@"; do [ "$(basename "$f" .elf)" = "$s" ] && skip=1; done
-        [ "$skip" -eq 0 ] && { stage "$f" "$(basename "$f" .elf)" "$out" "$want" || rc=1; }
+        for s in "$@"; do [ "$name" = "$s" ] && { skip=1; break; }; done
+        [ "$skip" -eq 0 ] && { stage "$f" "$name" "$out" "$want" || rc=1; }
     done
     return "$rc"
 }

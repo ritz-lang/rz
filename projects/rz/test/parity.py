@@ -52,6 +52,10 @@ name: `list`, `--help`, `--version`, `build app`, ...
               names. Producer-provisioning lines on stderr are dropped:
               whether rllvm/rld needed building is shared state outside the
               package under test.
+    rebuild   as `build`, but each implementation runs the command twice in
+              its copy and the *second* run is compared: the up-to-date
+              check, which must reuse every binary the first run made and
+              say so exactly as rz0 does.
     projects  transitional `list` comparison. The Ritz `rz` has no TOML
               model yet, so it prints a plain project list while the
               Python one prints its metadata table. Compare exit status,
@@ -190,7 +194,7 @@ def parse_cases(path: Path) -> list[Case]:
                 f"{path}:{lineno}: want '<name> <fixture> <mode> <argv...>', "
                 f"got {raw!r}")
         name, fixture, mode = parts[0], parts[1], parts[2]
-        if mode not in ("exact", "build", "projects", "help", "summary"):
+        if mode not in ("exact", "build", "rebuild", "projects", "help", "summary"):
             raise UsageError(
                 f"{path}:{lineno}: unknown mode {mode!r} "
                 f"(want exact, build, projects, help or summary)")
@@ -423,7 +427,7 @@ def compare(case: Case, a: Run, b: Run) -> list[str]:
         elif names_a != names_b:
             problems.append(f"  project set: A={names_a} B={names_b}")
 
-    elif case.mode == "build":
+    elif case.mode in ("build", "rebuild"):
         if a.rc != b.rc:
             problems.append(f"  exit: A={a.rc} B={b.rc}")
         out_a = PRODUCER_BUILD_RE.sub("", a.out)
@@ -483,10 +487,14 @@ def compare(case: Case, a: Run, b: Run) -> list[str]:
 
 
 def run_build_case(cmd: list[str], argv: list[str], fixture_dir: Path,
-                   root: Path, repo: Path, timeout: float) -> Run:
-    """One build run in `root`, which is recreated at the same path each time."""
+                   root: Path, repo: Path, timeout: float,
+                   again: bool = False) -> Run:
+    """One build run in `root`, which is recreated at the same path each time.
+    With `again` the command runs twice and the second run is the result."""
     prepare_build_root(fixture_dir, root, repo)
     rc, out, err = run_impl(cmd + argv, root, timeout)
+    if again:
+        rc, out, err = run_impl(cmd + argv, root, timeout)
     return Run(rc, normalise(out, root, repo, [Path(cmd[0])]),
                normalise(err, root, repo, [Path(cmd[0])]),
                snapshot(root))
@@ -540,14 +548,15 @@ def main(argv: list[str] | None = None) -> int:
             print(f"parity: {case.name}: no fixture {fixture_dir}",
                   file=sys.stderr)
             return 2
-        if case.mode == "build":
+        if case.mode in ("build", "rebuild"):
+            again = case.mode == "rebuild"
             base = Path(tempfile.mkdtemp(prefix=f"parity-{case.name}-"))
             try:
                 root = base / "ws"
                 run_a = run_build_case(cmd_a, case.argv, fixture_dir, root,
-                                       repo, args.timeout)
+                                       repo, args.timeout, again)
                 run_b = run_build_case(cmd_b, case.argv, fixture_dir, root,
-                                       repo, args.timeout)
+                                       repo, args.timeout, again)
                 problems = compare(case, run_a, run_b)
             finally:
                 shutil.rmtree(base, ignore_errors=True)
