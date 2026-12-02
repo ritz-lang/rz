@@ -22,6 +22,10 @@ What the ticket asks for, and what these pin:
     the screen until the next key (AGAST #5444). Its serial-file boot also
     carries `/bin/rz --version`, which init_prism runs before the session's
     first frame (AGAST #5126): the log must contain `rz 0.1.0`.
+  * the boot's GOP mode is 1600x900 (AGAST #5459): QEMU advertises it in
+    the VGA device's EDID, OVMF selects it before the loader, and the boot
+    driver refuses a screendump under 1400x900. GOP_WIDTH/GOP_HEIGHT are
+    Make variables, so a person or a test can raise the mode.
   * the gate runs that boot, with a timeout, consuming the one OS build in
     out/<compiler>/<profile>/ (AGAST #5062) and uploading its screenshot.
 
@@ -67,6 +71,17 @@ NET_DEV = ("virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,"
            "rx_queue_size=1024,iommu_platform=on")
 IOMMU = "-device intel-iommu,intremap=on,eim=on"
 MACHINE = "-machine q35,kernel-irqchip=split"
+
+# The Prism boot's GOP mode (AGAST #5459): QEMU advertises it in the VGA
+# device's EDID and OVMF selects that preferred mode before the loader
+# runs. The firmware's own default is 1280x800, whose doubled glyphs leave
+# the terminal a 56x16 grid; the boot asks for 1600x900 and the driver
+# refuses anything under 1400x900.
+GOP_WIDTH = 1600
+GOP_HEIGHT = 900
+GOP_MIN_WIDTH = 1400
+GOP_MIN_HEIGHT = 900
+VIDEO_DEV = f"VGA,edid=on,xres={GOP_WIDTH},yres={GOP_HEIGHT}"
 
 BOOT_SCRIPT_PATH = "projects/indium/tools/test_prism_boot.sh"
 
@@ -117,6 +132,24 @@ def test_prism_target_boots_the_translating_machine_on_a_display():
     assert "uefi-prism.img" in qemu, qemu
     assert "uefi-shell.img" not in qemu and "indium.iso" not in qemu, qemu
     assert "-cdrom" not in qemu, qemu
+    # The GOP mode is the VGA device's EDID (AGAST #5459), not QEMU's
+    # default -vga std.
+    assert f"-device {VIDEO_DEV}" in qemu, qemu
+    assert "-vga std" not in qemu, qemu
+
+
+@pytest.mark.integration
+def test_prism_target_gop_mode_is_a_parameter_at_least_1400x900():
+    """AGAST #5459: the boot asks for a 1600x900 frame, and the width and
+    height are Make variables a person or a test can raise."""
+    r = _make("prism")
+    assert r.returncode == 0, r.stderr
+    qemu = _qemu_line(r.stdout)
+    assert f"xres={GOP_WIDTH}" in qemu and f"yres={GOP_HEIGHT}" in qemu, qemu
+    assert GOP_WIDTH >= GOP_MIN_WIDTH and GOP_HEIGHT >= GOP_MIN_HEIGHT
+    wide = _make("prism", extra=("GOP_WIDTH=1920", "GOP_HEIGHT=1080"))
+    assert wide.returncode == 0, wide.stderr
+    assert "xres=1920,yres=1080" in _qemu_line(wide.stdout)
 
 
 @pytest.mark.integration
@@ -226,6 +259,32 @@ def test_prism_boot_script_reads_the_first_frame_headless():
     assert IOMMU in text, text
     assert "mkinitramfs.py" in text and "harland/initramfs.tar" in text, text
     assert FRAME_TOOL.is_file()
+
+
+@pytest.mark.unit
+def test_prism_boot_script_asks_for_the_large_gop_mode():
+    """AGAST #5459: the script boots the same machine at a VGA EDID mode of
+    at least 1400x900, with the size overridable like the Makefile's, and
+    requires the driver's resolution line in the result."""
+    text = BOOT_SCRIPT.read_text()
+    assert 'GOP_WIDTH="${GOP_WIDTH:-1600}"' in text, text
+    assert 'GOP_HEIGHT="${GOP_HEIGHT:-900}"' in text, text
+    assert "VGA,edid=on,xres=$GOP_WIDTH,yres=$GOP_HEIGHT" in text, text
+    assert "-vga std" not in text, text
+    assert "RESOLUTION" in text, text
+
+
+@pytest.mark.unit
+def test_boot_driver_refuses_a_frame_under_1400x900():
+    """AGAST #5459: the screendump's size is the GOP mode, so the boot
+    driver is where a small mode is caught."""
+    ps = _prism_session()
+    assert ps.MIN_WIDTH == GOP_MIN_WIDTH, ps.MIN_WIDTH
+    assert ps.MIN_HEIGHT == GOP_MIN_HEIGHT, ps.MIN_HEIGHT
+    assert ps.screen_is_large_enough(1600, 900)
+    assert ps.screen_is_large_enough(1400, 900)
+    assert not ps.screen_is_large_enough(1399, 900)
+    assert not ps.screen_is_large_enough(1600, 899)
 
 
 @pytest.mark.unit

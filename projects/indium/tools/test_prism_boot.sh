@@ -13,7 +13,10 @@
 # QEMU runs the translating machine of `make prism` / AGAST #5086 (q35, an
 # Intel IOMMU, the VirtIO NIC behind it, so netd starts) with `-display none
 # -serial none`: no COM1 is exactly what the target asks for, and the screen
-# is read back with QMP screendumps through tools/prism_session.py. A second
+# is read back with QMP screendumps through tools/prism_session.py. The VGA
+# device advertises a 1600x900 EDID mode (GOP_WIDTH/GOP_HEIGHT), which OVMF
+# selects before the loader, so the session paints a 1600x900 grid; the
+# driver refuses a frame under 1400x900 (AGAST #5459). A second
 # boot attaches `-serial file:...`: init_prism runs `/bin/rz --version` there,
 # so that transcript is the Prism image's rz check (AGAST #5126), and both
 # boots print their time-to-first-frame, so the cost of driving COM1 is
@@ -26,6 +29,7 @@
 #                        screen (prism-*.txt) into DIR
 #        PRISM_INIT=NAME the ELF installed as /bin/init (default init_prism)
 #        OVMF_CODE=F     OVMF firmware to use (default: search the usual paths)
+#        GOP_WIDTH=W GOP_HEIGHT=H  the VGA EDID mode (default 1600x900)
 #
 # Exit: 0 = the session passed; 1 = a phase failed, an unexpected exit, or
 #       a build failed; 3 = a required tool is missing: a SETUP ERROR, as
@@ -39,6 +43,13 @@ PROJECTS_DIR="$(dirname "$INDIUM_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
 TIMEOUT="${BOOT_TIMEOUT:-300}"
 PRISM_INIT="${PRISM_INIT:-init_prism}"
+# The GOP mode QEMU advertises in EDID, the Makefile's default (AGAST #5459).
+GOP_WIDTH="${GOP_WIDTH:-1600}"
+GOP_HEIGHT="${GOP_HEIGHT:-900}"
+# The driver's floor: a smaller frame means firmware's default mode, not
+# this boot's requested mode.
+GOP_MIN_WIDTH=1400
+GOP_MIN_HEIGHT=900
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
@@ -119,12 +130,15 @@ boot() {
         -machine q35,kernel-irqchip=split \
         -device intel-iommu,intremap=on,eim=on \
         -device "$NIC_DEV" -netdev user,id=net0 \
-        -serial "$serial" -display none -vga std -no-reboot -monitor none \
+        -device "VGA,edid=on,xres=$GOP_WIDTH,yres=$GOP_HEIGHT" \
+        -serial "$serial" -display none -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
         -drive "format=raw,file=fat:rw:$WORK/esp"
 }
 
 frame_time() { printf '%s\n' "$1" | awk '/^FRAME /{print $2}'; }
+# The GOP mode prism_session.py prints for the first frame, WxH.
+resolution() { printf '%s\n' "$1" | awk '/^RESOLUTION /{print $2; exit}'; }
 
 rc=0
 out_none="$(boot no-serial none)" || rc=1
@@ -147,9 +161,27 @@ if [ "$rc" -eq 0 ]; then
     fi
 fi
 
+# The screendump's size is the GOP mode (AGAST #5459): a frame under
+# 1400x900 is the firmware's default mode, not the one this boot asked for.
+size_none="$(resolution "$out_none")"
+size_file="$(resolution "$out_file")"
+if [ "$rc" -eq 0 ]; then
+    for entry in "no serial:$size_none" "serial file:$size_file"; do
+        label="${entry%%:*}"
+        size="${entry#*:}"
+        w="${size%x*}"
+        h="${size#*x}"
+        if [ -z "$size" ] || [ "$w" -lt "$GOP_MIN_WIDTH" ] || [ "$h" -lt "$GOP_MIN_HEIGHT" ]; then
+            echo "FAIL: the ${label} boot's frame is '${size}', under ${GOP_MIN_WIDTH}x${GOP_MIN_HEIGHT}" >&2
+            rc=1
+        fi
+    done
+fi
+
 if [ "$rc" -eq 0 ]; then
     echo "PASS: make prism boots the Prism session, no serial console"
     echo "PASS: /bin/rz --version ran in the Prism image (serial log)"
+    echo "PASS: Prism renders at ${size_none} (min ${GOP_MIN_WIDTH}x${GOP_MIN_HEIGHT})"
     echo "Prism first frame: no serial ${t_none}s; serial file ${t_file}s"
 fi
 exit "$rc"

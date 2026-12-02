@@ -17,9 +17,12 @@ because the line runs on a pseudo-terminal) and `:q` returning to the
 prompt, then /test/numbered printing `line 1` to `line 200`, then
 Shift+PgUp, typed as the tty's escape sequence, showing an earlier line and
 not the last.
-Prints `FRAME <seconds>` when the splash is first seen, and `PASS` when the
-scrollback has shown the earlier line. Exit 0 pass; 1 a phase failed; 3 QEMU could not
-be started.
+The splash's screendump also has to be at least 1400x900 (AGAST #5459):
+below that the frame is the firmware's small default mode, whose doubled
+glyphs leave the terminal a tiny grid. Prints `FRAME <seconds>` when the
+splash is first seen, `RESOLUTION WxH` with it, and `PASS` when the
+scrollback has shown the earlier line. Exit 0 pass; 1 a phase failed; 3 QEMU
+could not be started.
 """
 
 from __future__ import annotations
@@ -50,6 +53,11 @@ SCALE_AT = 640
 LUMA_ON = 100
 SAMPLE_STEP = 4
 SPLASH_MIN_PERCENT = 70
+# The smallest frame the boot accepts (AGAST #5459). Under it the screen is
+# the firmware's 1280x800 default, not the 1600x900 mode the harness asks
+# QEMU's VGA EDID to advertise.
+MIN_WIDTH = 1400
+MIN_HEIGHT = 900
 
 EXIT_FAIL = 1
 EXIT_SETUP = 3
@@ -125,6 +133,12 @@ def tile_origin(width: int, height: int) -> tuple[int, int]:
 def pixel(rgb: bytes, width: int, x: int, y: int) -> tuple[int, int, int]:
     i = (y * width + x) * 3
     return rgb[i], rgb[i + 1], rgb[i + 2]
+
+
+def screen_is_large_enough(width: int, height: int) -> bool:
+    """Whether a screendump is the boot's large GOP mode, not firmware's
+    default (AGAST #5459)."""
+    return width >= MIN_WIDTH and height >= MIN_HEIGHT
 
 
 def splash_frame(width: int, height: int, rgb: bytes) -> bool:
@@ -332,9 +346,14 @@ def watch(args: argparse.Namespace) -> int:
             note = sample_text(width, height, rgb)
             if phase == "splash":
                 if splash_frame(width, height, rgb):
+                    if not screen_is_large_enough(width, height):
+                        why = (f"the Prism frame is {width}x{height}, under "
+                               f"{MIN_WIDTH}x{MIN_HEIGHT}")
+                        break
                     save(shots, "splash", shot, note)
                     print(f"FRAME {time.monotonic() - start:.2f}")
                     print(f"SPLASH {note}")
+                    print(f"RESOLUTION {width}x{height}")
                     phase = "login"
                 time.sleep(0.1)
                 continue
