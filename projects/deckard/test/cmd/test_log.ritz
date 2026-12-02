@@ -1,0 +1,192 @@
+# test/cmd/test_log.ritz - `deckard log` against real git, byte for byte.
+#
+# The scratch repository is built with fixed identities and dates so the
+# commits (and the log's date lines) are deterministic. Every case is run
+# twice: `deckard log` and `git log` with the same arguments, and the two
+# outputs must be equal. One case packs the repository first, so the walk
+# reads its commits out of a pack rather than the loose store.
+
+import ritzlib.fs { mkdir, path_join, remove_dir_all, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { eprintln }
+import ritzlib.process { ProcessResult }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, buf_eq, exec_capture, sandbox_path }
+
+const GIT: StrView = "/usr/bin/git"
+const DIR_MODE: i32 = 493          # 0755
+
+# Identity and both dates fixed, so a commit is deterministic.
+fn test_env() -> [10]StrView
+    [
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_PAGER=cat",
+        "LC_ALL=C",
+        "GIT_AUTHOR_NAME=A U Thor",
+        "GIT_AUTHOR_EMAIL=author@example.com",
+        "GIT_COMMITTER_NAME=C O Mitter",
+        "GIT_COMMITTER_EMAIL=committer@example.com",
+        "GIT_AUTHOR_DATE=1700000000 +0000",
+        "GIT_COMMITTER_DATE=1700000100 +0000"
+    ]
+
+fn empty_capture() -> Captured
+    let status: ProcessResult = ProcessResult { exit_code: -1, signaled: 0, signal: 0 }
+    Captured { status: status, out: vec_new<u8>(), err: vec_new<u8>() }
+
+[[test_helper]]
+fn run(bin: StrView, args: Span<StrView>, env: Span<StrView>) -> Captured
+    match exec_capture(bin, args, env, "")
+        Ok(c) => c
+        Err(_) =>
+            assert false, "the child process spawns"
+            empty_capture()
+
+[[test_helper]]
+fn run_ok(bin: StrView, args: Span<StrView>, env: Span<StrView>) -> Captured
+    let c: Captured = run(bin, args, env)
+    if c.status.exit_code != 0
+        assert false, "the child process exits 0"
+    c
+
+[[test_helper]]
+fn put(root: StrView, rel: StrView, text: StrView)
+    let path: String = path_join(root, rel)
+    match write_file(path.as_view(), text)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch file writes"
+
+# `git -C root <args...>`.
+[[test_helper]]
+fn git_run(root: StrView, args: Span<StrView>, env: Span<StrView>) -> Captured
+    var full: Vec<StrView> = vec_new<StrView>()
+    full.push("-C")
+    full.push(root)
+    for i in 0..args.len
+        full.push(args.get(i))
+    run_ok(GIT, span_from_vec<StrView>(@full), env)
+
+# `./deckard -C root <args...>`.
+[[test_helper]]
+fn deckard_run(root: StrView, args: Span<StrView>, env: Span<StrView>) -> Captured
+    var full: Vec<StrView> = vec_new<StrView>()
+    full.push("-C")
+    full.push(root)
+    for i in 0..args.len
+        full.push(args.get(i))
+    run_ok("./deckard", span_from_vec<StrView>(@full), env)
+
+# Run the same arguments through both and require byte-identical output.
+[[test_helper]]
+fn same_as_git(root: StrView, args: Span<StrView>, env: Span<StrView>)
+    let ours: Captured = deckard_run(root, args, env)
+    let oracle: Captured = git_run(root, args, env)
+    if not buf_eq(ours.output(), oracle.output())
+        eprintln("deckard and git disagree for the log case\n")
+        assert false, "deckard log matches git"
+    assert ours.status.exit_code == oracle.status.exit_code, "the same exit code"
+
+# A fresh sandbox directory holding an initialised repository.
+[[test_helper]]
+fn fresh_repo(suffix: StrView) -> String
+    let root: String = sandbox_path("5415log", suffix)
+    match remove_dir_all(root.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    match mkdir(root.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sandbox root is created"
+            return root
+    let env: [10]StrView = test_env()
+    let args: [6]StrView = ["-C", root.as_view(), "init", "-q", "-b", "main"]
+    run_ok(GIT, @args, @env)
+    root
+
+# Three commits touching a.txt, b.txt, c.txt and sub/d.txt, with one
+# multi-paragraph message.
+[[test_helper]]
+fn log_repo(suffix: StrView) -> String
+    let root: String = fresh_repo(suffix)
+    let env: [10]StrView = test_env()
+    put(root.as_view(), "a.txt", "one\n")
+    put(root.as_view(), "b.txt", "alpha\nbeta\n")
+    let add: [2]StrView = ["add", "-A"]
+    git_run(root.as_view(), @add, @env)
+    let first: [4]StrView = ["commit", "-q", "-m", "first commit\n\nbody line one"]
+    git_run(root.as_view(), @first, @env)
+    put(root.as_view(), "a.txt", "one\nchanged\n")
+    put(root.as_view(), "b.txt", "alpha\nbeta\ngamma\n")
+    put(root.as_view(), "c.txt", "new\n")
+    match mkdir(path_join(root.as_view(), "sub").as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch directory is created"
+    put(root.as_view(), "sub/d.txt", "x\n")
+    git_run(root.as_view(), @add, @env)
+    let second: [4]StrView = ["commit", "-q", "-m", "second commit: touch a and add c.txt"]
+    git_run(root.as_view(), @second, @env)
+    put(root.as_view(), "a.txt", "one\nchanged\ndelta\n")
+    git_run(root.as_view(), @add, @env)
+    let third: [4]StrView = ["commit", "-q", "-m", "third: a again"]
+    git_run(root.as_view(), @third, @env)
+    root
+
+[[test]]
+fn test_log_oneline_matches_git() -> i32
+    let root: String = log_repo("oneline")
+    let env: [10]StrView = test_env()
+    let args: [2]StrView = ["log", "--oneline"]
+    same_as_git(root.as_view(), @args, @env)
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_log_full_matches_git() -> i32
+    let root: String = log_repo("full")
+    let env: [10]StrView = test_env()
+    let args: [1]StrView = ["log"]
+    same_as_git(root.as_view(), @args, @env)
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_log_max_count_and_revision_match_git() -> i32
+    let root: String = log_repo("count")
+    let env: [10]StrView = test_env()
+    let two: [2]StrView = ["log", "--max-count=2"]
+    same_as_git(root.as_view(), @two, @env)
+    let one: [3]StrView = ["log", "-n", "1"]
+    same_as_git(root.as_view(), @one, @env)
+    let rev: [3]StrView = ["log", "--oneline", "HEAD~1"]
+    same_as_git(root.as_view(), @rev, @env)
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_log_path_filter_matches_git() -> i32
+    let root: String = log_repo("path")
+    let env: [10]StrView = test_env()
+    let oneline: [4]StrView = ["log", "--oneline", "--", "a.txt"]
+    same_as_git(root.as_view(), @oneline, @env)
+    let full: [3]StrView = ["log", "--", "b.txt"]
+    same_as_git(root.as_view(), @full, @env)
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_log_reads_packed_history_like_git() -> i32
+    let root: String = log_repo("packed")
+    let env: [10]StrView = test_env()
+    let gc: [3]StrView = ["gc", "-q", "--prune=now"]
+    git_run(root.as_view(), @gc, @env)
+    let oneline: [2]StrView = ["log", "--oneline"]
+    same_as_git(root.as_view(), @oneline, @env)
+    let full: [1]StrView = ["log"]
+    same_as_git(root.as_view(), @full, @env)
+    remove_dir_all(root.as_view())
+    0

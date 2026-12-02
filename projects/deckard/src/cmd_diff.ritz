@@ -1,0 +1,118 @@
+# cmd_diff: `deckard diff [--cached] [--stat] [<rev> [<rev>]] [-- <path>]`.
+#
+# No revisions compares the working tree with the index, `--cached` compares
+# the index with HEAD (or the one named revision), one revision compares it
+# with the working tree, and two compare their trees. The file list and the
+# hunks come from `diff_collect`; this file only chooses the pair and pages
+# the result. Renames are not detected: a moved path prints as a delete and
+# a create, as `git diff --no-renames` does.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.object.commit { CommitObject }
+import lib.object.id { ObjectId }
+import lib.odb.store { ObjectBuf }
+
+import src.cmd_output { emit_output, fatal, usage_error }
+import src.diff_collect { index_pair, render_changes, tree_pair, worktree_changes }
+import src.diff_render { StatLine, render_stat }
+import src.objects { DbError, Repo, open_repo }
+
+const DIFF_USAGE_TEXT: StrView = "deckard diff [--cached] [--stat] [<rev> [<rev>]] [-- <path>]"
+
+# `deckard diff`.
+pub fn run_diff_command(args: Span<StrView>, start: i64) -> i32
+    var cached: bool = false
+    var stat_only: bool = false
+    var no_pager: bool = false
+    var revs: Vec<StrView> = vec_new<StrView>()
+    var paths: Vec<StrView> = vec_new<StrView>()
+    var options_done: bool = false
+    var at: i64 = start
+    while at < args.len
+        let arg: StrView = args.get(at)
+        if options_done
+            paths.push(arg)
+        else if arg.eq("--")
+            options_done = true
+        else if arg.eq("--cached") or arg.eq("--staged")
+            cached = true
+        else if arg.eq("--stat")
+            stat_only = true
+        else if arg.eq("--no-pager")
+            no_pager = true
+        else if arg.starts_with("-")
+            return usage_error(DIFF_USAGE_TEXT)
+        else
+            revs.push(arg)
+        at += 1
+    if revs.len() > 2
+        return usage_error(DIFF_USAGE_TEXT)
+    if cached and revs.len() > 1
+        return usage_error(DIFF_USAGE_TEXT)
+    let filter: StrView = if paths.len() > 0 then paths.get(0) else ""
+
+    var repo: Repo = match open_repo()
+        Ok(value) => value
+        Err(e) =>
+            let why: String = e.describe()
+            return fatal(why.as_view())
+    var patch: String = string_new()
+    var stats: Vec<StatLine> = vec_new<StatLine>()
+    let with_patch: bool = not stat_only
+    let outcome: Result<(), DbError> = diff_pair(@&repo, @revs, cached, filter,
+                                                 with_patch, @&patch, @&stats)
+    match outcome
+        Ok(_) => pass
+        Err(e) =>
+            let why: String = e.describe()
+            return fatal(why.as_view())
+    var out: String = patch
+    if stat_only
+        out = render_stat(@&stats)
+    emit_output(out.as_view(), no_pager)
+
+# Choose the two snapshots the arguments name and render their changes.
+fn diff_pair(repo: @&Repo, revs: @Vec<StrView>, cached: bool, filter: StrView,
+             with_patch: bool, patch: @&String, stats: @&Vec<StatLine>) -> Result<(), DbError>
+    let abbrev: i64 = repo.abbrev()
+    if cached
+        let old_tree: Option<ObjectId> = if revs.len() == 0
+            head_tree(repo)?
+        else
+            Some(tree_of(repo, resolve(repo, revs.get(0))?)?)
+        var changes = index_pair(repo, old_tree, filter)?
+        return render_changes(repo, @&changes, abbrev, with_patch, patch, stats)
+    if revs.len() == 2
+        let old_tree: ObjectId = tree_of(repo, resolve(repo, revs.get(0))?)?
+        let new_tree: ObjectId = tree_of(repo, resolve(repo, revs.get(1))?)?
+        var changes = tree_pair(repo, Some(old_tree), Some(new_tree), filter)?
+        return render_changes(repo, @&changes, abbrev, with_patch, patch, stats)
+    if revs.len() == 1
+        let base: ObjectId = tree_of(repo, resolve(repo, revs.get(0))?)?
+        return worktree_changes(repo, Some(base), filter, abbrev, with_patch, patch, stats)
+    worktree_changes(repo, None, filter, abbrev, with_patch, patch, stats)
+
+# The revision `text` names.
+fn resolve(repo: @&Repo, text: StrView) -> Result<ObjectId, DbError>
+    repo.resolve_rev(text)
+
+# The tree object a commit names.
+fn tree_of(repo: @&Repo, commit_id: ObjectId) -> Result<ObjectId, DbError>
+    var buf: ObjectBuf = ObjectBuf.new()
+    let commit: CommitObject = repo.commit(commit_id, @&buf)?
+    Ok(commit.tree())
+
+# HEAD's tree, or None while the branch is unborn.
+fn head_tree(repo: @&Repo) -> Result<Option<ObjectId>, DbError>
+    match repo.resolve_rev("HEAD")
+        Ok(id) => Ok(Some(tree_of(repo, id)?))
+        Err(e) =>
+            match e
+                DbError.MissingRevision(_) => Ok(None)
+                _ => Err(e)

@@ -1,0 +1,244 @@
+# test/test_show_diff.ritz - `deckard show` and `deckard diff` against git.
+#
+# A scratch repository with fixed identities and dates is compared with
+# `/usr/bin/git` byte for byte: `show` (with and without `--stat`), `diff`
+# over the working tree, the index and two tree pairs, and a path filter.
+# The last case packs the repository, so the object walk decodes pack files.
+
+import ritzlib.fs { mkdir, path_join, remove_dir_all, unlink, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.io { eprintln }
+import ritzlib.process { ProcessResult }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { Captured, buf_eq, exec_capture, sandbox_path }
+
+const GIT: StrView = "/usr/bin/git"
+const DIR_MODE: i32 = 493          # 0755
+
+# Identity and both dates fixed, so a commit is deterministic.
+fn test_env() -> [10]StrView
+    [
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_PAGER=cat",
+        "LC_ALL=C",
+        "GIT_AUTHOR_NAME=A U Thor",
+        "GIT_AUTHOR_EMAIL=author@example.com",
+        "GIT_COMMITTER_NAME=C O Mitter",
+        "GIT_COMMITTER_EMAIL=committer@example.com",
+        "GIT_AUTHOR_DATE=1700000000 +0000",
+        "GIT_COMMITTER_DATE=1700000100 +0000"
+    ]
+
+fn empty_capture() -> Captured
+    let status: ProcessResult = ProcessResult { exit_code: -1, signaled: 0, signal: 0 }
+    Captured { status: status, out: vec_new<u8>(), err: vec_new<u8>() }
+
+[[test_helper]]
+fn run(bin: StrView, args: Span<StrView>, env: Span<StrView>) -> Captured
+    match exec_capture(bin, args, env, "")
+        Ok(c) => c
+        Err(_) =>
+            assert false, "the child process spawns"
+            empty_capture()
+
+[[test_helper]]
+fn run_ok(bin: StrView, args: Span<StrView>, env: Span<StrView>) -> Captured
+    let c: Captured = run(bin, args, env)
+    if c.status.exit_code != 0
+        assert false, "the child process exits 0"
+    c
+
+[[test_helper]]
+fn put(root: StrView, rel: StrView, text: StrView)
+    let path: String = path_join(root, rel)
+    match write_file(path.as_view(), text)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch file writes"
+
+[[test_helper]]
+fn make_dir(root: StrView, rel: StrView)
+    let path: String = path_join(root, rel)
+    match mkdir(path.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch directory is created"
+
+[[test_helper]]
+fn remove(root: StrView, rel: StrView)
+    let path: String = path_join(root, rel)
+    match unlink(path.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch file is removed"
+
+# `git -C root <args...>`.
+[[test_helper]]
+fn git_run(root: StrView, args: Span<StrView>, env: Span<StrView>) -> Captured
+    var full: Vec<StrView> = vec_new<StrView>()
+    full.push("-C")
+    full.push(root)
+    for i in 0..args.len
+        full.push(args.get(i))
+    run_ok(GIT, span_from_vec<StrView>(@full), env)
+
+# `./deckard -C root <args...>`.
+[[test_helper]]
+fn deckard_run(root: StrView, args: Span<StrView>, env: Span<StrView>) -> Captured
+    var full: Vec<StrView> = vec_new<StrView>()
+    full.push("-C")
+    full.push(root)
+    for i in 0..args.len
+        full.push(args.get(i))
+    run_ok("./deckard", span_from_vec<StrView>(@full), env)
+
+# Run the same arguments through both and require byte-identical output.
+[[test_helper]]
+fn same_as_git(root: StrView, args: Span<StrView>, env: Span<StrView>)
+    let ours: Captured = deckard_run(root, args, env)
+    let oracle: Captured = git_run(root, args, env)
+    if not buf_eq(ours.output(), oracle.output())
+        eprintln("deckard and git disagree for the show/diff case\n")
+        assert false, "deckard show/diff matches git"
+    assert ours.status.exit_code == oracle.status.exit_code, "the same exit code"
+
+# A fresh sandbox directory holding an initialised repository.
+[[test_helper]]
+fn fresh_repo(suffix: StrView) -> String
+    let root: String = sandbox_path("5415showdiff", suffix)
+    match remove_dir_all(root.as_view())
+        Ok(_) => pass
+        Err(_) => pass
+    match mkdir(root.as_view(), DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sandbox root is created"
+            return root
+    let env: [10]StrView = test_env()
+    let args: [6]StrView = ["-C", root.as_view(), "init", "-q", "-b", "main"]
+    run_ok(GIT, @args, @env)
+    root
+
+# Three commits: a.txt grows, b.txt is added then changed, c.txt appears in
+# the second commit and is deleted in the third.
+[[test_helper]]
+fn history_repo(suffix: StrView) -> String
+    let root: String = fresh_repo(suffix)
+    let env: [10]StrView = test_env()
+    let add: [2]StrView = ["add", "-A"]
+    put(root.as_view(), "a.txt", "one\n")
+    put(root.as_view(), "b.txt", "alpha\nbeta\n")
+    git_run(root.as_view(), @add, @env)
+    let first: [4]StrView = ["commit", "-q", "-m", "first commit\n\nbody line one"]
+    git_run(root.as_view(), @first, @env)
+    put(root.as_view(), "a.txt", "one\nchanged\n")
+    put(root.as_view(), "b.txt", "alpha\nbeta\ngamma\n")
+    put(root.as_view(), "c.txt", "temporary\n")
+    make_dir(root.as_view(), "sub")
+    put(root.as_view(), "sub/d.txt", "x\n")
+    git_run(root.as_view(), @add, @env)
+    let second: [4]StrView = ["commit", "-q", "-m", "second commit: touch a and add c.txt"]
+    git_run(root.as_view(), @second, @env)
+    put(root.as_view(), "a.txt", "one\nchanged\ndelta\n")
+    remove(root.as_view(), "c.txt")
+    git_run(root.as_view(), @add, @env)
+    let third: [4]StrView = ["commit", "-q", "-m", "third: a grows, c goes"]
+    git_run(root.as_view(), @third, @env)
+    root
+
+[[test]]
+fn test_show_matches_git() -> i32
+    let root: String = history_repo("show")
+    let env: [10]StrView = test_env()
+    let head: [1]StrView = ["show"]
+    same_as_git(root.as_view(), @head, @env)
+    let parent: [2]StrView = ["show", "HEAD~1"]
+    same_as_git(root.as_view(), @parent, @env)
+    let filtered: [3]StrView = ["show", "--", "a.txt"]
+    same_as_git(root.as_view(), @filtered, @env)
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_show_stat_matches_git() -> i32
+    let root: String = history_repo("showstat")
+    let env: [10]StrView = test_env()
+    let head: [2]StrView = ["show", "--stat"]
+    same_as_git(root.as_view(), @head, @env)
+    let parent: [3]StrView = ["show", "--stat", "HEAD~1"]
+    same_as_git(root.as_view(), @parent, @env)
+    let root_commit: [3]StrView = ["show", "--stat", "HEAD~2"]
+    same_as_git(root.as_view(), @root_commit, @env)
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_diff_worktree_matches_git() -> i32
+    let root: String = history_repo("worktree")
+    let env: [10]StrView = test_env()
+    put(root.as_view(), "a.txt", "one\nchanged\ndelta\nepsilon\n")
+    remove(root.as_view(), "b.txt")
+    put(root.as_view(), "untracked.txt", "not shown\n")
+    let plain: [1]StrView = ["diff"]
+    same_as_git(root.as_view(), @plain, @env)
+    let stat: [2]StrView = ["diff", "--stat"]
+    same_as_git(root.as_view(), @stat, @env)
+    let filtered: [3]StrView = ["diff", "--", "a.txt"]
+    same_as_git(root.as_view(), @filtered, @env)
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_diff_cached_matches_git() -> i32
+    let root: String = history_repo("cached")
+    let env: [10]StrView = test_env()
+    put(root.as_view(), "a.txt", "one\nchanged\ndelta\nepsilon\n")
+    let stage: [2]StrView = ["add", "a.txt"]
+    git_run(root.as_view(), @stage, @env)
+    let plain: [2]StrView = ["diff", "--cached"]
+    same_as_git(root.as_view(), @plain, @env)
+    let stat: [3]StrView = ["diff", "--cached", "--stat"]
+    same_as_git(root.as_view(), @stat, @env)
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_diff_tree_pairs_match_git() -> i32
+    let root: String = history_repo("trees")
+    let env: [10]StrView = test_env()
+    let pair: [3]StrView = ["diff", "HEAD~2", "HEAD"]
+    same_as_git(root.as_view(), @pair, @env)
+    let stat: [4]StrView = ["diff", "--stat", "HEAD~1", "HEAD"]
+    same_as_git(root.as_view(), @stat, @env)
+    let filtered: [5]StrView = ["diff", "HEAD~2", "HEAD", "--", "a.txt"]
+    same_as_git(root.as_view(), @filtered, @env)
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_diff_against_revision_matches_git() -> i32
+    let root: String = history_repo("rev")
+    let env: [10]StrView = test_env()
+    put(root.as_view(), "a.txt", "one\nchanged\ndelta\nzeta\n")
+    let args: [2]StrView = ["diff", "HEAD"]
+    same_as_git(root.as_view(), @args, @env)
+    remove_dir_all(root.as_view())
+    0
+
+[[test]]
+fn test_show_and_diff_read_packed_history() -> i32
+    let root: String = history_repo("packed")
+    let env: [10]StrView = test_env()
+    let gc: [3]StrView = ["gc", "-q", "--prune=now"]
+    git_run(root.as_view(), @gc, @env)
+    let show: [2]StrView = ["show", "HEAD~1"]
+    same_as_git(root.as_view(), @show, @env)
+    let pair: [3]StrView = ["diff", "HEAD~2", "HEAD"]
+    same_as_git(root.as_view(), @pair, @env)
+    let stat: [4]StrView = ["diff", "--stat", "HEAD~2", "HEAD"]
+    same_as_git(root.as_view(), @stat, @env)
+    remove_dir_all(root.as_view())
+    0

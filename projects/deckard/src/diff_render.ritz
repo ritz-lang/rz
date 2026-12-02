@@ -1,0 +1,351 @@
+# diff_render: one file's change as git prints it, plus its `--stat` line.
+#
+# `lib.diff.render_file` writes the block git prints for a path, but it does
+# not know the two blob ids, so it omits the `index` line. This layer owns
+# those ids (they came from the object store or the index), inserts the line
+# where git puts it, and counts the changed lines the stat column needs.
+
+import ritzlib.diff { EditScript, diff_lines, split_lines }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+
+import lib.diff { DiffOptions, FileSide, render_file }
+import lib.object.id { ObjectId }
+import lib.object.tree { FileMode }
+
+import src.cmd_repo { abbreviate }
+
+# The terminal width git lays a stat block out in when stdout is not a
+# terminal, which is how a script and a test see it.
+const DR_STAT_WIDTH: i64 = 80
+
+# The fixed columns around the path and number in a stat line: a space, the
+# ` | ` separator and the space after the number, plus one.
+const DR_STAT_OVERHEAD: i64 = 6
+
+# The narrowest graph git gives a stat line before it lets the name be cut.
+const DR_MIN_GRAPH: i64 = 6
+
+# The context lines the stat counter's hunks keep; only the leading `+`/`-`
+# byte of each line matters, so any value works.
+const DR_COUNT_CONTEXT: i64 = 3
+
+const DR_NEW_FILE_MODE: StrView = "new file mode "
+const DR_DELETED_FILE_MODE: StrView = "deleted file mode "
+const DR_OLD_MODE: StrView = "old mode "
+const DR_NEW_MODE: StrView = "new mode "
+
+# One file's line counts for the stat column.
+pub struct StatLine
+    path: String
+    added: i64
+    deleted: i64
+
+struct LineCounts
+    added: i64
+    deleted: i64
+
+# Append `path`'s diff to `out` and its stat line to `stats`; with
+# `with_patch` false only the stat is recorded. A side is absent when its
+# mode is None; its text views the caller's buffer. Nothing is written when
+# the two sides are identical.
+pub fn push_change(out: @&String, stats: @&Vec<StatLine>, abbrev: i64, with_patch: bool,
+                   path: StrView,
+                   old_mode: Option<FileMode>, old_id: Option<ObjectId>, old_text: StrView,
+                   new_mode: Option<FileMode>, new_id: Option<ObjectId>, new_text: StrView)
+    let old_side: Option<FileSide> = match old_mode
+        Some(mode) => Some(FileSide.new(mode, old_text))
+        None => None
+    let new_side: Option<FileSide> = match new_mode
+        Some(mode) => Some(FileSide.new(mode, new_text))
+        None => None
+    let opts: DiffOptions = DiffOptions.new()
+    let block: String = render_file(path, old_side, new_side, @opts)
+    if block.len() == 0
+        return
+    let content_changed: bool = match old_mode
+        None => true
+        Some(_) =>
+            match new_mode
+                None => true
+                Some(_) => not old_text.eq(new_text)
+    var rendered: String = string_new()
+    if content_changed
+        let index_text: String = index_line(abbrev, old_id, new_id, old_mode, new_mode)
+        rendered = insert_index_line(block.as_view(), index_text.as_view())
+    else
+        rendered = block
+    if with_patch
+        out.push_str(rendered.as_view())
+    let counts: LineCounts = count_change(old_mode, new_mode, old_text, new_text, content_changed)
+    stats.push(StatLine {
+        path: string_from(path),
+        added: counts.added,
+        deleted: counts.deleted
+    })
+
+# The alignable body of `git diff --stat` for the collected lines, or "" when
+# nothing changed.
+pub fn render_stat(stats: @&Vec<StatLine>) -> String
+    var out: String = string_new()
+    if stats.len() == 0
+        return out
+    var name_width: i64 = 0
+    var max_change: i64 = 0
+    for i in 0..stats.len()
+        let line: @StatLine = stats.get_ptr(i)
+        if line.path.len() > name_width
+            name_width = line.path.len()
+        let total: i64 = line.added + line.deleted
+        if total > max_change
+            max_change = total
+    let number_width: i64 = digits(max_change)
+    # git's layout: the graph wants the widest change's width, then the
+    # total is clipped to 3/8 of the terminal and the name takes the rest.
+    var graph_width: i64 = max_change
+    let width: i64 = DR_STAT_WIDTH
+    if name_width + number_width + DR_STAT_OVERHEAD + graph_width > width
+        let cap: i64 = width * 3 / 8 - number_width - DR_STAT_OVERHEAD
+        if graph_width > cap
+            graph_width = cap
+            if graph_width < DR_MIN_GRAPH
+                graph_width = DR_MIN_GRAPH
+        if name_width > width - number_width - DR_STAT_OVERHEAD - graph_width
+            name_width = width - number_width - DR_STAT_OVERHEAD - graph_width
+        else
+            graph_width = width - number_width - DR_STAT_OVERHEAD - name_width
+    for i in 0..stats.len()
+        let line: @StatLine = stats.get_ptr(i)
+        let total: i64 = line.added + line.deleted
+        let shown: NamedPath = stat_name(line.path.as_view(), name_width)
+        out.push(' ' as u8)
+        out.push_str(shown.prefix)
+        out.push_str(shown.name)
+        pad_stat_spaces(@&out, name_width - shown.prefix.len - shown.name.len)
+        out.push_str(" | ")
+        pad_stat_spaces(@&out, number_width - digits(total))
+        out.push_i64(total)
+        let graph: String = graph_of(line.added, line.deleted, max_change, graph_width)
+        if graph.len() > 0
+            out.push(' ' as u8)
+            out.push_str(graph.as_view())
+        out.push('\n' as u8)
+    push_summary(@&out, stats)
+    out
+
+# A stat line's path, shortened the way git shortens one too long for the
+# name column: `...` then the tail from the first slash that still leaves a
+# short enough name.
+struct NamedPath
+    prefix: StrView
+    name: StrView
+
+fn stat_name(path: StrView, name_width: i64) -> NamedPath
+    if name_width >= path.len
+        return NamedPath { prefix: "", name: path }
+    let keep: i64 = name_width - 3
+    let cut: StrView = path.skip(path.len - keep)
+    let slash: i64 = cut.find_byte('/')
+    if slash < cut.len
+        NamedPath { prefix: "...", name: cut.skip(slash) }
+    else
+        NamedPath { prefix: "...", name: cut }
+
+# `git diff`'s `index <old>..<new>[ <mode>]` line for one change.
+fn index_line(abbrev: i64, old_id: Option<ObjectId>, new_id: Option<ObjectId>,
+              old_mode: Option<FileMode>, new_mode: Option<FileMode>) -> String
+    let zero: String = zero_hex(abbrev)
+    match old_id
+        None =>
+            match new_id
+                Some(id) =>
+                    let hex: String = abbreviate(id, abbrev)
+                    var out: String = string_new()
+                    format_into(@&out, "index {zero.as_view()}..{hex.as_view()}")
+                    out
+                None => string_new()
+        Some(old) =>
+            let old_hex: String = abbreviate(old, abbrev)
+            match new_id
+                None =>
+                    var out: String = string_new()
+                    format_into(@&out, "index {old_hex.as_view()}..{zero.as_view()}")
+                    out
+                Some(created) =>
+                    let new_hex: String = abbreviate(created, abbrev)
+                    let same_mode: bool = match old_mode
+                        Some(before) =>
+                            match new_mode
+                                Some(after) => before == after
+                                None => false
+                        None => false
+                    var out: String = string_new()
+                    if same_mode
+                        let mode: StrView = match new_mode
+                            Some(value) => value.to_octal()
+                            None => ""
+                        format_into(@&out, "index {old_hex.as_view()}..{new_hex.as_view()} {mode}")
+                    else
+                        format_into(@&out, "index {old_hex.as_view()}..{new_hex.as_view()}")
+                    out
+
+# `block` with `line` inserted after the `diff --git` line and the mode
+# lines that may follow it, which is where git puts it.
+fn insert_index_line(block: StrView, line: StrView) -> String
+    var pos: i64 = header_end(block)
+    var out: String = string_with_cap(block.len + line.len + 1)
+    out.push_str(block.take(pos))
+    out.push_str(line)
+    out.push('\n' as u8)
+    out.push_str(block.skip(pos))
+    out
+
+# True for the mode lines git may print between `diff --git` and `index`.
+fn is_mode_line(line: StrView) -> bool
+    if line.starts_with(DR_NEW_FILE_MODE)
+        return true
+    if line.starts_with(DR_DELETED_FILE_MODE)
+        return true
+    if line.starts_with(DR_OLD_MODE)
+        return true
+    line.starts_with(DR_NEW_MODE)
+
+# The offset just past the last header line of `block`.
+fn header_end(block: StrView) -> i64
+    var pos: i64 = 0
+    var first: bool = true
+    loop
+        if pos >= block.len
+            return block.len
+        let rel: i64 = block.skip(pos).find_byte('\n')
+        var end: i64 = block.len
+        if rel < block.len - pos
+            end = pos + rel
+        let line: StrView = block.slice(pos, end)
+        let header: bool = is_mode_line(line)
+        if first or header
+            first = false
+            if end < block.len
+                pos = end + 1
+            else
+                pos = block.len
+        else
+            return pos
+
+# How many lines the change adds and removes.
+fn count_change(old_mode: Option<FileMode>, new_mode: Option<FileMode>,
+                old_text: StrView, new_text: StrView, content_changed: bool) -> LineCounts
+    if not content_changed
+        return LineCounts { added: 0, deleted: 0 }
+    match old_mode
+        None => LineCounts { added: line_count(new_text), deleted: 0 }
+        Some(_) =>
+            match new_mode
+                None => LineCounts { added: 0, deleted: line_count(old_text) }
+                Some(_) => count_hunks(old_text, new_text)
+
+# Lines added and removed, read off the hunks' leading bytes.
+fn count_hunks(old_text: StrView, new_text: StrView) -> LineCounts
+    let old_lines: Vec<StrView> = split_lines(old_text)
+    let new_lines: Vec<StrView> = split_lines(new_text)
+    let script: EditScript = diff_lines(@old_lines, @new_lines)
+    let hunks: String = script.format_hunks(span_from_vec<StrView>(@old_lines),
+                                            span_from_vec<StrView>(@new_lines),
+                                            DR_COUNT_CONTEXT)
+    var added: i64 = 0
+    var deleted: i64 = 0
+    var at: i64 = 0
+    while at < hunks.len()
+        let marker: u8 = hunks.get(at)
+        if marker == '+' as u8
+            added += 1
+        else if marker == '-' as u8
+            deleted += 1
+        let rel: i64 = hunks.as_view().skip(at).find_byte('\n')
+        if rel < hunks.len() - at
+            at = at + rel + 1
+        else
+            at = hunks.len()
+    LineCounts { added: added, deleted: deleted }
+
+fn line_count(text: StrView) -> i64
+    split_lines(text).len()
+
+# The `+`/`-` graph for one file, scaled exactly as git scales it: the total
+# is fitted to the column, the side with fewer changes is scaled and the
+# other takes the remainder, so the bar keeps the change's proportions.
+fn graph_of(added: i64, deleted: i64, max_change: i64, graph_width: i64) -> String
+    var out: String = string_new()
+    var add: i64 = added
+    var del: i64 = deleted
+    if max_change > 0 and graph_width <= max_change
+        var total: i64 = scale_linear(added + deleted, graph_width, max_change)
+        if total < 2 and added > 0 and deleted > 0
+            total = 2
+        if added < deleted
+            add = scale_linear(added, graph_width, max_change)
+            del = total - add
+        else
+            del = scale_linear(deleted, graph_width, max_change)
+            add = total - del
+    push_repeat(@&out, '+' as u8, add)
+    push_repeat(@&out, '-' as u8, del)
+    out
+
+# git's `scale_linear`: a nonzero count always keeps a column, and the rest
+# is spread linearly over the allotted width.
+fn scale_linear(it: i64, width: i64, max_change: i64) -> i64
+    if it == 0
+        return 0
+    1 + it * (width - 1) / max_change
+
+# One leading space, then `N file(s) changed, X insertion(s)(+), ...`.
+fn push_summary(out: @&String, stats: @&Vec<StatLine>)
+    var added: i64 = 0
+    var deleted: i64 = 0
+    for i in 0..stats.len()
+        let line: @StatLine = stats.get_ptr(i)
+        added += line.added
+        deleted += line.deleted
+    out.push(' ' as u8)
+    out.push_i64(stats.len())
+    out.push_str(if stats.len() == 1 then " file changed" else " files changed")
+    if added > 0
+        out.push_str(", ")
+        out.push_i64(added)
+        out.push_str(if added == 1 then " insertion(+)" else " insertions(+)")
+    if deleted > 0
+        out.push_str(", ")
+        out.push_i64(deleted)
+        out.push_str(if deleted == 1 then " deletion(-)" else " deletions(-)")
+    if added == 0 and deleted == 0
+        out.push_str(", 0 insertions(+), 0 deletions(-)")
+    out.push('\n' as u8)
+
+fn digits(n: i64) -> i64
+    var value: i64 = n
+    var count: i64 = 1
+    while value >= 10
+        value = value / 10
+        count += 1
+    count
+
+fn pad_stat_spaces(out: @&String, n: i64)
+    var left: i64 = n
+    while left > 0
+        out.push(' ' as u8)
+        left -= 1
+
+fn push_repeat(out: @&String, byte: u8, n: i64)
+    var left: i64 = n
+    while left > 0
+        out.push(byte)
+        left -= 1
+
+fn zero_hex(n: i64) -> String
+    var out: String = string_with_cap(n)
+    push_repeat(@&out, '0' as u8, n)
+    out

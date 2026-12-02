@@ -77,12 +77,6 @@ RITZLIB_ALLOWLIST = {
     "heap.ritz": "BinaryHeap, the H1 priority queue (epic #5191); its "
                  "production importers (Deckard's history walk, timer queues) "
                  "land with those tasks",
-    "pager.ritz": "the pager for Deckard's log/diff (AGAST #5248); its first "
-                  "production importer lands with Deckard",
-    "shlex.ritz": "POSIX shell word splitting and quoting for Deckard's "
-                  "core.editor/core.pager and `!`-alias command lines, and "
-                  "Rythoz's shlex (AGAST #5244, epic #5181); its first "
-                  "production importer lands with Deckard",
     "rc.ritz": "Rc/Weak shared ownership for Deckard's shared pack mappings, "
                "interpreter host objects and Tempest/iris parent back-links "
                "(AGAST #5247); its first production importer lands with them",

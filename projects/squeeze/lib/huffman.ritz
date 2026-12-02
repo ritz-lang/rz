@@ -45,6 +45,14 @@ const HUFFMAN_MAX_SYMBOLS: i32 = 288    # Max symbols in Deflate litlen table
 # Codes <= 2 bits can decode up to 4 symbols per lookup
 const HUFFMAN_MULTI_MAX_SYMBOLS: i32 = 4     # Max symbols per multi-decode entry
 
+# A primary lookup slot whose code is longer than the lookup. The code is
+# decoded bit by bit in `huffman_decode_long`, which reads the canonical
+# `first_code`/`length_count` ranges built beside the lookup.
+const HUFFMAN_LONG_FLAG: u32 = 0x80000000
+# The flag, with the maximum code length in the entry's length field so the
+# multi-symbol builder stops before including it.
+const HUFFMAN_LONG_ENTRY: u32 = 0x800F0000
+
 
 # ============================================================================
 # Decode Table
@@ -52,7 +60,7 @@ const HUFFMAN_MULTI_MAX_SYMBOLS: i32 = 4     # Max symbols per multi-decode entr
 
 # Primary lookup: 9-bit table
 # Entry format: symbol (16 bits) | length (8 bits) | flags (8 bits)
-# If code is longer than 9 bits, use overflow table
+# A code longer than 9 bits marks its prefix slot and is decoded canonically.
 
 struct HuffmanTable
     # Primary lookup table (9 bits)
@@ -73,9 +81,15 @@ struct HuffmanTable
     #   bits 60-63: len4 (4 bits)
     multi_lookup: [512]u64  # Multi-symbol entries
 
-    # Overflow for codes > 9 bits
-    overflow: [512]u32      # Secondary table for long codes
-    overflow_count: i32
+    # Canonical decode for codes longer than the lookup: the codes of one
+    # length are consecutive, and their symbols are in symbol order. A code
+    # of length L is the L-bit pattern (read most significant first) in
+    # [first_code[L], first_code[L] + length_count[L]); its symbol is found
+    # at first_symbol[L] plus the code's offset.
+    first_code: [16]u32
+    first_symbol: [16]i32
+    length_count: [16]i32
+    symbols: [288]u16
 
     # Code length info for building
     max_code: i32           # Maximum code value
@@ -111,7 +125,10 @@ pub fn huffman_build_decode_table(table: *HuffmanTable, lengths: *u8, num_symbol
     for i in 0..HUFFMAN_LOOKUP_SIZE
         table.lookup[i] = 0
         table.multi_lookup[i] = 0
-    table.overflow_count = 0
+    for i in 0..(HUFFMAN_MAX_BITS + 1)
+        table.first_code[i] = 0
+        table.first_symbol[i] = 0
+        table.length_count[i] = 0
     table.min_code_len = HUFFMAN_MAX_BITS
 
     # Count number of codes of each length
@@ -139,8 +156,19 @@ pub fn huffman_build_decode_table(table: *HuffmanTable, lengths: *u8, num_symbol
     for bits in 1..(max_len + 1)
         code = (code + bl_count[bits - 1] as u32) << 1
         next_code[bits] = code
+        table.first_code[bits] = code
+        table.length_count[bits] = bl_count[bits]
 
     table.max_code = code as i32
+
+    # Symbols ordered by (length, symbol): the canonical code order.
+    var placed: i32 = 0
+    for bits in 1..(max_len + 1)
+        table.first_symbol[bits] = placed
+        for sym in 0..num_symbols
+            if (lengths[sym] as i32) == bits
+                table.symbols[placed] = sym as u16
+                placed = placed + 1
 
     # Assign codes to symbols and build lookup table
     for sym in 0..num_symbols
@@ -166,10 +194,10 @@ pub fn huffman_build_decode_table(table: *HuffmanTable, lengths: *u8, num_symbol
                 let idx: i32 = (rev_code as i32) | (j << len)
                 table.lookup[idx] = entry
         else
-            # Code is too long, use overflow table
-            # For now, just put it in the primary table (simplified)
+            # Longer than the lookup: mark the 9-bit prefix and let
+            # `huffman_decode_long` read the rest of the code.
             let idx: i32 = rev_code as i32 & (HUFFMAN_LOOKUP_SIZE - 1)
-            table.lookup[idx] = entry
+            table.lookup[idx] = HUFFMAN_LONG_ENTRY
 
     # Build multi-symbol lookup table for faster batch decoding
     huffman_build_multi_table(table)
@@ -290,6 +318,12 @@ pub fn huffman_decode(table: *HuffmanTable, reader: *BitReader) -> i32
     if entry == 0
         # Invalid code
         return -1
+    if (entry & HUFFMAN_LONG_FLAG) != 0
+        # The long-code helper is written idiomatically (Option); this
+        # function's long-standing i32 API spells "no symbol" as -1.
+        return match huffman_decode_long(table, reader)
+            Some(symbol) => symbol
+            None => -1
 
     # Extract symbol and length from entry
     let symbol: i32 = (entry & 0xFFFF) as i32
@@ -302,6 +336,27 @@ pub fn huffman_decode(table: *HuffmanTable, reader: *BitReader) -> i32
     bits_skip(reader, length)
 
     return symbol
+
+
+# Decode a symbol whose canonical code is longer than the lookup. Huffman
+# codes are packed most significant bit first, so each bit read shifts the
+# code left; once it falls inside a length's range, the offset names the
+# symbol. The reader is only advanced for bits actually consumed.
+fn huffman_decode_long(table: @HuffmanTable, reader: @&BitReader) -> Option<i32>
+    var code: u32 = 0
+    var length: i32 = 1
+    while length <= table.max_bits
+        if bits_available(reader) <= 0
+            return None
+        let bit: u32 = bits_read(reader, 1) as u32
+        code = (code << 1) | bit
+        let first: u32 = table.first_code[length]
+        let total: i32 = table.length_count[length]
+        if total > 0 and code >= first and code < first + total as u32
+            let index: i32 = table.first_symbol[length] + (code - first) as i32
+            return Some(table.symbols[index] as i32)
+        length = length + 1
+    None
 
 
 # ============================================================================

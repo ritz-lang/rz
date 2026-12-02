@@ -1,0 +1,700 @@
+# objects: read-only repository access for `log`, `show` and `diff`.
+#
+# These commands read history, so they need what the write-side commands do
+# not: the common object directory of a linked worktree, the pack files beside
+# the loose store, and revision names. One `Repo` owns all of it once, and
+# every read decodes into a caller-owned `ObjectBuf` so a walk reuses one
+# buffer rather than allocating per object.
+#
+# `HEAD` is per-worktree, while `refs/` and `packed-refs` live in the common
+# directory; the two `RefStore`s say which is which.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs {
+    cwd,
+    is_dir,
+    is_file,
+    list_dir,
+    path_dirname,
+    path_join,
+    read_file,
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.config { ConfigError, ConfigLevel, ConfigSet, config_set_new }
+import lib.index { Index, index_new }
+import lib.object.commit { CommitObject, parse_commit }
+import lib.object.id { HashKind, ObjectId }
+import lib.object.object { Object, ObjectError, ObjectKind }
+import lib.object.tag { TagObject, parse_tag }
+import lib.object.tree { FileMode, Tree, parse_tree }
+import lib.odb.loose { LooseStore }
+import lib.odb.store { ObjectBuf, ObjectStore, OdbError }
+import lib.pack.idx { PackIndex, PackEntry, PrefixError }
+import lib.pack.reader { PackError, PackFile }
+import lib.refs { HeadValue, RefStore }
+import lib.refs.error { RefError }
+
+const OBJ_GIT_ENTRY: StrView = ".git"
+const OBJ_GITDIR_PREFIX: StrView = "gitdir: "
+const OBJ_COMMONDIR_FILE: StrView = "commondir"
+const OBJ_CONFIG_FILE: StrView = "config"
+const OBJ_INDEX_FILE: StrView = "index"
+const OBJ_OBJECTS_DIR: StrView = "objects"
+const OBJ_PACK_DIR: StrView = "pack"
+const OBJ_PACK_INDEX_SUFFIX: StrView = ".idx"
+const OBJ_PACK_FILE_SUFFIX: StrView = ".pack"
+const OBJ_REFS_PREFIX: StrView = "refs/"
+const OBJ_REFS_HEADS: StrView = "refs/heads/"
+const OBJ_REFS_TAGS: StrView = "refs/tags/"
+const OBJ_HEAD_TEXT: StrView = "HEAD"
+const OBJ_INDEX_SUFFIX_LEN: i64 = 4
+
+# git's fallback abbreviation when the object count asks for none longer.
+const OBJ_MIN_ABBREV: i64 = 7
+
+# How many annotated tags a revision may hide behind before it is suspect.
+const OBJ_MAX_TAG_DEPTH: i64 = 8
+
+# Why a read-side command could not open the repository or a name in it.
+pub enum DbError
+    RepoNotFound                # no `.git` from here to the root
+    Io(Errno)                   # a file or directory could not be read
+    Config(ConfigError)         # `.git/config` is malformed
+    BadIndex(String)            # `.git/index` is malformed
+    BadPackIndex(String)        # a pack index is malformed
+    Odb(OdbError)               # the loose store failed
+    Pack(PackError)             # a pack file failed
+    Object(ObjectError)         # an object body did not parse
+    Ref(RefError)               # a ref read failed
+    UnknownFormat(String)       # `extensions.objectFormat` is not ours
+    BadRevision(StrView)        # a revision name is not one git writes
+    AmbiguousRevision(StrView)  # an abbreviated id names several objects
+    MissingRevision(StrView)    # nothing names this revision
+    NoSuchParent                # a `~N`/`^N` step leaves the commit's parents
+    NotACommit                  # a revision names a blob or a tree
+    UnexpectedKind(ObjectKind)  # the object is not the kind the caller needs
+
+impl DbError
+    # One sentence naming the failure, for a command's fatal message.
+    pub fn describe(self: DbError) -> String
+        var out: String = string_new()
+        match self
+            RepoNotFound => format_into(@&out, "not a git repository")
+            Io(e) => format_into(@&out, "{e.message()}")
+            Config(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            BadIndex(why) => format_into(@&out, "{why.as_view()}")
+            BadPackIndex(why) => format_into(@&out, "{why.as_view()}")
+            Odb(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            Pack(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            Object(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            Ref(e) =>
+                let inner: String = e.describe()
+                format_into(@&out, "{inner.as_view()}")
+            UnknownFormat(kind) =>
+                format_into(@&out, "unsupported object format `{kind.as_view()}`")
+            BadRevision(text) => format_into(@&out, "`{text}` is not a revision")
+            AmbiguousRevision(text) => format_into(@&out, "`{text}` is ambiguous")
+            MissingRevision(text) => format_into(@&out, "bad revision `{text}`")
+            NoSuchParent => format_into(@&out, "the revision has no such parent")
+            NotACommit => format_into(@&out, "the revision is not a commit")
+            UnexpectedKind(kind) =>
+                let word: StrView = kind.name()
+                format_into(@&out, "the object is a {word}, not the kind needed")
+        out
+
+# Where a repository's files are. `root` is the worktree; `git_dir` holds the
+# worktree's own HEAD and index; `common` holds objects, refs and config.
+struct Found
+    root: String
+    git_dir: String
+    common: String
+
+# The repository's object stores. Loose objects are tried first, then each
+# pack, in the order the directory listed them.
+pub struct Stores
+    loose: LooseStore
+    indexes: Vec<PackIndex>
+    packs: Vec<PackFile>
+    packed_count: i64
+    loose_count: i64
+
+# A repository opened for reading, with its HEAD and refs stores.
+pub struct Repo
+    root: String
+    git_dir: String
+    common: String
+    kind: HashKind
+    head: RefStore
+    refs: RefStore
+    stores: Stores
+    index: Index
+    abbrev: i64
+
+# One tree's flat entries: every non-directory path with its mode and id.
+# Iterating a tree this way loses no information a diff needs, and a flat
+# list merges with another (or with the index) by path order.
+pub struct Flat
+    path: String
+    mode: FileMode
+    id: ObjectId
+
+# Why an abbreviated revision id did not resolve to one object.
+enum PrefixOutcome
+    Nothing
+    One(ObjectId)
+    Many
+
+impl Repo
+    # The worktree root.
+    pub fn root(self: @&Repo) -> StrView
+        self.root.as_view()
+
+    # The object hash kind the repository records.
+    pub fn kind(self: @&Repo) -> HashKind
+        self.kind
+
+    # The length `git log --oneline` abbreviates ids to in this repository.
+    pub fn abbrev(self: @&Repo) -> i64
+        self.abbrev
+
+    # The index `.git/index` holds.
+    pub fn index(self: @&Repo) -> @Index
+        @self.index
+
+    # Decode `id` into `buf`; a loose object wins over a packed copy.
+    pub fn read(self: @&Repo, id: ObjectId, buf: @&ObjectBuf) -> Result<Object, DbError>
+        let loose_has: bool = match self.stores.loose.contains(id)
+            Ok(present) => present
+            Err(e) => return Err(DbError.Odb(e))
+        if loose_has
+            return match self.stores.loose.read(id, buf)
+                Ok(obj) => Ok(obj)
+                Err(e) => Err(DbError.Odb(e))
+        for i in 0..self.stores.packs.len()
+            let pack: *PackFile = self.stores.packs.get_ptr(i)
+            if pack.contains(id)
+                return match pack.get(id, buf)
+                    Ok(obj) => Ok(obj)
+                    Err(e) => Err(DbError.Pack(e))
+        Err(DbError.Odb(OdbError.NotFound(id)))
+
+    # The commit `id` names; it must be a commit object.
+    pub fn commit(self: @&Repo, id: ObjectId, buf: @&ObjectBuf) -> Result<CommitObject, DbError>
+        let obj: Object = self.read(id, buf)?
+        if obj.kind() != ObjectKind.Commit
+            return Err(DbError.UnexpectedKind(obj.kind()))
+        match parse_commit(obj.body(), self.kind)
+            Ok(commit) => Ok(commit)
+            Err(e) => Err(DbError.Object(e))
+
+    # The tree a tree object's id names.
+    pub fn tree(self: @&Repo, id: ObjectId, buf: @&ObjectBuf) -> Result<Tree, DbError>
+        let obj: Object = self.read(id, buf)?
+        if obj.kind() != ObjectKind.Tree
+            return Err(DbError.UnexpectedKind(obj.kind()))
+        match parse_tree(obj.body(), self.kind)
+            Ok(tree) => Ok(tree)
+            Err(e) => Err(DbError.Object(e))
+
+    # The blob `id` names, decoded into `buf`; its bytes are `obj.body()`.
+    pub fn blob(self: @&Repo, id: ObjectId, buf: @&ObjectBuf) -> Result<Object, DbError>
+        let obj: Object = self.read(id, buf)?
+        if obj.kind() != ObjectKind.Blob
+            return Err(DbError.UnexpectedKind(obj.kind()))
+        Ok(obj)
+
+    # The commit a revision names, with annotated tags peeled. A name may be
+    # `HEAD`, a branch or tag, a full id, an abbreviated id, or one of those
+    # followed by `~N` and `^N` parent steps.
+    pub fn resolve_rev(self: @&Repo, text: StrView) -> Result<ObjectId, DbError>
+        if text.is_empty()
+            return Err(DbError.BadRevision(text))
+        var base: StrView = text
+        var suffix: StrView = ""
+        var cut: i64 = -1
+        for i in 0..text.len
+            let b: u8 = text.get(i)
+            if b == '~' as u8 or b == '^' as u8
+                cut = i
+                break
+        if cut >= 0
+            base = text.take(cut)
+            suffix = text.skip(cut)
+        var current: ObjectId = self.resolve_base(base)?
+        while suffix.len > 0
+            let op: u8 = suffix.get(0)
+            var count: i64 = 0
+            var seen_digit: bool = false
+            var at: i64 = 1
+            while at < suffix.len and suffix.get(at) >= '0' as u8 and suffix.get(at) <= '9' as u8
+                count = count * 10 + (suffix.get(at) - '0' as u8) as i64
+                seen_digit = true
+                at += 1
+            let steps: i64 = if seen_digit then count else 1
+            let rest: StrView = suffix.skip(at)
+            if steps > 0
+                if op == '~' as u8
+                    current = self.walk_first_parents(current, steps)?
+                else
+                    current = self.nth_parent(current, steps)?
+            suffix = rest
+        self.peel_commit(current)
+
+    # The commit `id` names after following annotated tags.
+    pub fn peel_commit(self: @&Repo, id: ObjectId) -> Result<ObjectId, DbError>
+        var current: ObjectId = id
+        var buf: ObjectBuf = ObjectBuf.new()
+        var depth: i64 = 0
+        while depth < OBJ_MAX_TAG_DEPTH
+            let obj: Object = self.read(current, @&buf)?
+            match obj.kind()
+                Commit => return Ok(current)
+                Tag =>
+                    let tag: TagObject = match parse_tag(obj.body(), self.kind)
+                        Ok(value) => value
+                        Err(e) => return Err(DbError.Object(e))
+                    current = tag.object()
+                    depth += 1
+                Blob => return Err(DbError.NotACommit)
+                Tree => return Err(DbError.NotACommit)
+        Err(DbError.NotACommit)
+
+    # Every non-directory entry below `tree_id`, in git's tree order, whose
+    # path matches `filter` ("" is every path).
+    pub fn flatten(self: @&Repo, tree_id: ObjectId, filter: StrView) -> Result<Vec<Flat>, DbError>
+        var out: Vec<Flat> = vec_new<Flat>()
+        self.flatten_into(tree_id, "", filter, @&out)?
+        Ok(out)
+
+    # The mode and id at `path` in `tree_id`, or None when it is absent. A
+    # directory's own id stands in for everything below it, so a path filter
+    # can compare one value instead of walking both trees.
+    pub fn lookup_path(self: @&Repo, tree_id: ObjectId,
+                       path: StrView) -> Result<Option<Flat>, DbError>
+        if path.len == 0
+            return Ok(Some(Flat { path: string_new(), mode: FileMode.Directory, id: tree_id }))
+        var buf: ObjectBuf = ObjectBuf.new()
+        var current: ObjectId = tree_id
+        var rest: StrView = path
+        while rest.len > 0
+            let slash: i64 = rest.find_byte('/')
+            let name: StrView = if slash < rest.len then rest.take(slash) else rest
+            let tree: Tree = self.tree(current, @&buf)?
+            var found: bool = false
+            var entry_id: ObjectId = current
+            var entry_mode: FileMode = FileMode.Regular
+            for i in 0..tree.count()
+                match tree.get(i)
+                    Some(entry) =>
+                        if entry.name().eq(name)
+                            entry_id = entry.id()
+                            entry_mode = entry.mode()
+                            found = true
+                    None => pass
+            if not found
+                return Ok(None)
+            if slash >= rest.len
+                return Ok(Some(Flat { path: string_from(name), mode: entry_mode, id: entry_id }))
+            if not entry_mode.is_directory()
+                return Ok(None)
+            current = entry_id
+            rest = rest.skip(slash + 1)
+        Ok(Some(Flat { path: string_new(), mode: FileMode.Directory, id: current }))
+
+    # Walk one tree's entries, recursing into directories whose path could
+    # still match `filter`.
+    fn flatten_into(self: @&Repo, tree_id: ObjectId, prefix: StrView,
+                    filter: StrView, out: @&Vec<Flat>) -> Result<(), DbError>
+        var buf: ObjectBuf = ObjectBuf.new()
+        let tree: Tree = self.tree(tree_id, @&buf)?
+        for i in 0..tree.count()
+            match tree.get(i)
+                Some(entry) =>
+                    let path: String = join_path(prefix, entry.name())
+                    if entry.mode().is_directory()
+                        if may_contain(path.as_view(), filter)
+                            self.flatten_into(entry.id(), path.as_view(), filter, out)?
+                    else if matches_filter(path.as_view(), filter)
+                        out.push(Flat { path: path, mode: entry.mode(), id: entry.id() })
+                None => pass
+        Ok(())
+
+    # The commit `n` first-parent steps above `id`; `n` is at least 1.
+    fn walk_first_parents(self: @&Repo, id: ObjectId, n: i64) -> Result<ObjectId, DbError>
+        var current: ObjectId = id
+        var step: i64 = 0
+        while step < n
+            current = self.nth_parent(current, 1)?
+            step += 1
+        Ok(current)
+
+    # The `n`th parent of `id`, counting from 1.
+    fn nth_parent(self: @&Repo, id: ObjectId, n: i64) -> Result<ObjectId, DbError>
+        var buf: ObjectBuf = ObjectBuf.new()
+        let commit: CommitObject = self.commit(id, @&buf)?
+        let parents: @Vec<ObjectId> = commit.parents()
+        if n < 1 or n > parents.len()
+            return Err(DbError.NoSuchParent)
+        Ok(parents.get(n - 1))
+
+    # The one object a full or abbreviated hex id names.
+    fn resolve_base(self: @&Repo, base: StrView) -> Result<ObjectId, DbError>
+        if base.eq(OBJ_HEAD_TEXT)
+            let head: HeadValue = match self.head.read_head()
+                Ok(value) => value
+                Err(e) => return Err(DbError.Ref(e))
+            match head
+                HeadValue.Detached(id) => return self.peel_commit(id)
+                HeadValue.Symbolic(name) =>
+                    let resolved: Option<ObjectId> = match self.refs.resolve(name.as_view())
+                        Ok(value) => value
+                        Err(e) => return Err(DbError.Ref(e))
+                    return match resolved
+                        Some(id) => self.peel_commit(id)
+                        None => Err(DbError.MissingRevision(base))
+        if base.starts_with(OBJ_REFS_PREFIX)
+            let resolved: Option<ObjectId> = match self.refs.resolve(base)
+                Ok(value) => value
+                Err(e) => return Err(DbError.Ref(e))
+            return match resolved
+                Some(id) => self.peel_commit(id)
+                None => Err(DbError.MissingRevision(base))
+        if is_hex(base)
+            if is_full_id(base, self.kind)
+                return match ObjectId.parse(base)
+                    Ok(id) => self.peel_commit(id)
+                    Err(_) => Err(DbError.BadRevision(base))
+            return self.resolve_prefix(base)
+        let head_ref: String = join_prefix(OBJ_REFS_HEADS, base)
+        let branch: Option<ObjectId> = match self.refs.resolve(head_ref.as_view())
+            Ok(value) => value
+            Err(e) => return Err(DbError.Ref(e))
+        match branch
+            Some(id) => return self.peel_commit(id)
+            None => pass
+        let tag_ref: String = join_prefix(OBJ_REFS_TAGS, base)
+        let tag: Option<ObjectId> = match self.refs.resolve(tag_ref.as_view())
+            Ok(value) => value
+            Err(e) => return Err(DbError.Ref(e))
+        match tag
+            Some(id) => return self.peel_commit(id)
+            None => pass
+        Err(DbError.MissingRevision(base))
+
+    # The object an abbreviated hex prefix names across packs and loose
+    # objects; several matches are an error, as git's are.
+    fn resolve_prefix(self: @&Repo, prefix: StrView) -> Result<ObjectId, DbError>
+        var found: Option<ObjectId> = None
+        var found_count: i64 = 0
+        for i in 0..self.stores.indexes.len()
+            let index: @PackIndex = self.stores.indexes.get_ptr(i)
+            let resolved: Option<ObjectId> = match index.resolve_prefix(prefix)
+                Ok(value) => value
+                Err(e) =>
+                    match e
+                        PrefixError.Ambiguous(_, _) => return Err(DbError.AmbiguousRevision(prefix))
+                        _ => return Err(DbError.BadRevision(prefix))
+            match resolved
+                Some(id) =>
+                    if found.is_none()
+                        found = Some(id)
+                    found_count += 1
+                None => pass
+        let outcome: PrefixOutcome = self.prefix_in_loose(prefix)?
+        match outcome
+            PrefixOutcome.One(id) =>
+                if found.is_none()
+                    found = Some(id)
+                found_count += 1
+            PrefixOutcome.Many => return Err(DbError.AmbiguousRevision(prefix))
+            PrefixOutcome.Nothing => pass
+        if found_count == 0
+            return Err(DbError.MissingRevision(prefix))
+        if found_count > 1
+            return Err(DbError.AmbiguousRevision(prefix))
+        match found
+            Some(id) => Ok(id)
+            None => Err(DbError.MissingRevision(prefix))
+
+    # The loose objects whose names start with `prefix`.
+    fn prefix_in_loose(self: @&Repo, prefix: StrView) -> Result<PrefixOutcome, DbError>
+        if prefix.len < 2
+            return Ok(PrefixOutcome.Nothing)
+        let objects: String = path_join(self.common.as_view(), OBJ_OBJECTS_DIR)
+        let dir_name: StrView = prefix.take(2)
+        let dir: String = path_join(objects.as_view(), dir_name)
+        if not is_dir(dir.as_view())
+            return Ok(PrefixOutcome.Nothing)
+        var names: Vec<String> = match list_dir(dir.as_view())
+            Ok(value) => value
+            Err(e) => return Err(DbError.Io(e))
+        var matches: i64 = 0
+        var first: Option<ObjectId> = None
+        for i in 0..names.len()
+            let name: StrView = names.get_ptr(i).as_view()
+            var full: String = string_from(dir_name)
+            full.push_str(name)
+            if full.len() == self.kind.hex_len() and full.as_view().starts_with(prefix)
+                match ObjectId.parse(full.as_view())
+                    Ok(id) =>
+                        matches += 1
+                        first = Some(id)
+                    Err(_) => pass
+        if matches == 0
+            return Ok(PrefixOutcome.Nothing)
+        if matches == 1
+            return match first
+                Some(id) => Ok(PrefixOutcome.One(id))
+                None => Ok(PrefixOutcome.Nothing)
+        Ok(PrefixOutcome.Many)
+
+impl Stores
+    # Open the loose store and every pack under `common`.
+    fn open(common: StrView, kind: HashKind) -> Result<Stores, DbError>
+        let loose: LooseStore = match LooseStore.open(common, kind)
+            Ok(value) => value
+            Err(e) => return Err(DbError.Odb(e))
+        var indexes: Vec<PackIndex> = vec_new<PackIndex>()
+        var packs: Vec<PackFile> = vec_new<PackFile>()
+        var packed_count: i64 = 0
+        let objects: String = path_join(common, OBJ_OBJECTS_DIR)
+        let pack_dir: String = path_join(objects.as_view(), OBJ_PACK_DIR)
+        match list_dir(pack_dir.as_view())
+            Ok(names) =>
+                var listing: Vec<String> = names
+                for i in 0..listing.len()
+                    let name: StrView = listing.get_ptr(i).as_view()
+                    if name.ends_with(OBJ_PACK_INDEX_SUFFIX)
+                        let idx_path: String = path_join(pack_dir.as_view(), name)
+                        var stem: String = string_from(name.take(name.len - OBJ_INDEX_SUFFIX_LEN))
+                        stem.push_str(OBJ_PACK_FILE_SUFFIX)
+                        let pack_path: String = path_join(pack_dir.as_view(), stem.as_view())
+                        if is_file(pack_path.as_view())
+                            let index: PackIndex = match PackIndex.open(idx_path.as_view(), kind)
+                                Ok(value) => value
+                                Err(e) =>
+                                    let why: String = e.message()
+                                    return Err(DbError.BadPackIndex(why))
+                            let entries: Vec<PackEntry> = index.entries()
+                            packed_count += index.count()
+                            let pack: PackFile = match PackFile.open(pack_path.as_view(),
+                                                                     kind, entries)
+                                Ok(value) => value
+                                Err(e) => return Err(DbError.Pack(e))
+                            indexes.push(index)
+                            packs.push(pack)
+            Err(e) =>
+                match e
+                    Errno.NoEnt => pass
+                    _ => return Err(DbError.Io(e))
+        let loose_count: i64 = count_loose(objects.as_view())
+        Ok(Stores {
+            loose: loose,
+            indexes: indexes,
+            packs: packs,
+            packed_count: packed_count,
+            loose_count: loose_count
+        })
+
+    fn count(self: @Stores) -> i64
+        self.packed_count + self.loose_count
+
+# Open the repository containing the current directory.
+pub fn open_repo() -> Result<Repo, DbError>
+    let found: Found = discover()?
+    let kind: HashKind = read_kind(found.common.as_view())?
+    let head: RefStore = RefStore.open(found.git_dir.as_view(), kind)
+    let refs: RefStore = RefStore.open(found.common.as_view(), kind)
+    let stores: Stores = Stores.open(found.common.as_view(), kind)?
+    let index: Index = load_index(found.git_dir.as_view(), kind)?
+    let abbrev: i64 = abbrev_len(stores.count())
+    Ok(Repo {
+        root: found.root,
+        git_dir: found.git_dir,
+        common: found.common,
+        kind: kind,
+        head: head,
+        refs: refs,
+        stores: stores,
+        index: index,
+        abbrev: abbrev
+    })
+
+# True when `path` is `filter` or below it; "" matches everything.
+pub fn matches_filter(path: StrView, filter: StrView) -> bool
+    if filter.len == 0
+        return true
+    if path.eq(filter)
+        return true
+    if not path.starts_with(filter)
+        return false
+    if filter.get(filter.len - 1) == '/' as u8
+        return true
+    path.get(filter.len) == '/' as u8
+
+# True when a directory at `path` could still hold a path matching `filter`.
+fn may_contain(path: StrView, filter: StrView) -> bool
+    if filter.len == 0
+        return true
+    if path.eq(filter)
+        return true
+    if filter.starts_with(path)
+        return true
+    if path.starts_with(filter)
+        if filter.get(filter.len - 1) == '/' as u8
+            return true
+        return filter.len < path.len and path.get(filter.len) == '/' as u8
+    false
+
+# `prefix/name`, with no slash when `prefix` is empty.
+fn join_path(prefix: StrView, name: StrView) -> String
+    if prefix.len == 0
+        return string_from(name)
+    var out: String = string_from(prefix)
+    out.push('/' as u8)
+    out.push_str(name)
+    out
+
+# `prefix` followed by `name`.
+fn join_prefix(prefix: StrView, name: StrView) -> String
+    var out: String = string_from(prefix)
+    out.push_str(name)
+    out
+
+# True when every byte of `text` is a lower-case hex digit.
+fn is_hex(text: StrView) -> bool
+    if text.len == 0
+        return false
+    for b in text
+        let digit: bool = (b >= '0' as u8 and b <= '9' as u8) or (b >= 'a' as u8 and b <= 'f' as u8)
+        if not digit
+            return false
+    true
+
+fn is_full_id(text: StrView, kind: HashKind) -> bool
+    text.len == kind.hex_len()
+
+# The `.git` directory nearest the current directory, following a linked
+# worktree's `.git` file to its gitdir and common directory.
+fn discover() -> Result<Found, DbError>
+    let here: String = match cwd()
+        Ok(value) => value
+        Err(e) => return Err(DbError.Io(e))
+    var at: StrView = here.as_view()
+    loop
+        let candidate: String = path_join(at, OBJ_GIT_ENTRY)
+        if is_dir(candidate.as_view())
+            let root_copy: String = string_from(at)
+            let common_copy: String = string_from(candidate.as_view())
+            return Ok(Found {
+                root: root_copy,
+                git_dir: candidate,
+                common: common_copy
+            })
+        if is_file(candidate.as_view())
+            let text: String = match read_file(candidate.as_view())
+                Ok(value) => value
+                Err(e) => return Err(DbError.Io(e))
+            let line: StrView = text.as_view().trim()
+            if line.starts_with(OBJ_GITDIR_PREFIX)
+                let target: StrView = line.skip(OBJ_GITDIR_PREFIX.len)
+                let git_dir: String = if target.starts_with("/")
+                    string_from(target)
+                else
+                    path_join(at, target)
+                let common: String = common_dir(git_dir.as_view())
+                let root_copy: String = string_from(at)
+                return Ok(Found { root: root_copy, git_dir: git_dir, common: common })
+        let parent: StrView = path_dirname(at)
+        if parent.eq(at)
+            return Err(DbError.RepoNotFound)
+        at = parent
+
+# A linked worktree records its common directory in `commondir`; a normal
+# repository has none.
+fn common_dir(git_dir: StrView) -> String
+    let path: String = path_join(git_dir, OBJ_COMMONDIR_FILE)
+    match read_file(path.as_view())
+        Ok(text) =>
+            let line: StrView = text.as_view().trim()
+            if line.starts_with("/")
+                string_from(line)
+            else
+                path_join(git_dir, line)
+        Err(_) => string_from(git_dir)
+
+# The hash kind `extensions.objectFormat` names; SHA-1 when absent.
+fn read_kind(common: StrView) -> Result<HashKind, DbError>
+    var config: ConfigSet = config_set_new()
+    let path: String = path_join(common, OBJ_CONFIG_FILE)
+    match config.load_optional(ConfigLevel.Repo, path.as_view())
+        Ok(_) => pass
+        Err(e) => return Err(DbError.Config(e))
+    match config.get_string("extensions.objectFormat")
+        Some(value) =>
+            if value.eq("sha256")
+                Ok(HashKind.Sha256)
+            else if value.eq("sha1")
+                Ok(HashKind.Sha1)
+            else
+                Err(DbError.UnknownFormat(string_from(value)))
+        None => Ok(HashKind.Sha1)
+
+# The index at `git_dir/index`; an absent file is an empty version 2 index.
+fn load_index(git_dir: StrView, kind: HashKind) -> Result<Index, DbError>
+    let path: String = path_join(git_dir, OBJ_INDEX_FILE)
+    var text: String = string_new()
+    match read_file(path.as_view())
+        Ok(value) => text = value
+        Err(e) =>
+            match e
+                Errno.NoEnt => return Ok(index_new(2, kind))
+                _ => return Err(DbError.Io(e))
+    match Index.parse(span_from_strview(text.as_view()), kind)
+        Ok(index) => Ok(index)
+        Err(e) =>
+            let why: String = e.describe()
+            Err(DbError.BadIndex(why))
+
+# How many loose objects the store holds.
+fn count_loose(objects: StrView) -> i64
+    var names: Vec<String> = match list_dir(objects)
+        Ok(value) => value
+        Err(_) => return 0
+    var total: i64 = 0
+    for i in 0..names.len()
+        let name: StrView = names.get_ptr(i).as_view()
+        if name.len == 2 and is_hex(name)
+            let dir: String = path_join(objects, name)
+            match list_dir(dir.as_view())
+                Ok(files) =>
+                    total += files.len()
+                Err(_) => pass
+    total
+
+# git's default abbreviation: half the bits its object count suggests, and
+# never below the fallback.
+fn abbrev_len(count: i64) -> i64
+    var value: i64 = count
+    if value < 1
+        value = 1
+    var bits: i64 = 0
+    while value > 1
+        value = value / 2
+        bits += 1
+    let len: i64 = (bits + 2) / 2
+    if len < OBJ_MIN_ABBREV then OBJ_MIN_ABBREV else len

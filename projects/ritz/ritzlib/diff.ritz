@@ -171,7 +171,9 @@ impl EditScript
 pub fn diff<T: Eq>(a: [T], b: [T]) -> EditScript
     var raw: EditScript = edit_script_new()
     myers_rec<T>(a, b, 0, a.len(), 0, b.len(), @&raw)
-    compact<T>(a, b, raw)
+    var no_a: Vec<i64> = vec_new<i64>()
+    var no_b: Vec<i64> = vec_new<i64>()
+    compact<T>(a, b, raw, @no_a, @no_b)
 
 # The patience algorithm's edit script from `a` to `b`, matching
 # `git diff --patience`: match lines unique on both sides, keep their longest
@@ -180,7 +182,9 @@ pub fn diff<T: Eq>(a: [T], b: [T]) -> EditScript
 pub fn diff_patience<T: Eq + Hash>(a: [T], b: [T]) -> EditScript
     var raw: EditScript = edit_script_new()
     patience_rec<T>(a, b, 0, a.len(), 0, b.len(), @&raw)
-    compact<T>(a, b, raw)
+    var no_a: Vec<i64> = vec_new<i64>()
+    var no_b: Vec<i64> = vec_new<i64>()
+    compact<T>(a, b, raw, @no_a, @no_b)
 
 # The edit script `algo` picks. Hash is needed for the patience variant.
 pub fn diff_with<T: Eq + Hash>(a: [T], b: [T], algo: DiffAlgorithm) -> EditScript
@@ -188,13 +192,27 @@ pub fn diff_with<T: Eq + Hash>(a: [T], b: [T], algo: DiffAlgorithm) -> EditScrip
         Myers => diff<T>(a, b)
         Patience => diff_patience<T>(a, b)
 
-# The Myers edit script for two line lists.
+# The Myers edit script for two line lists, with git's indent heuristic: an
+# ambiguous shift slides to the split that best matches the surrounding
+# indentation. `git diff` has that heuristic on by default.
 pub fn diff_lines(old_lines: @Vec<StrView>, new_lines: @Vec<StrView>) -> EditScript
-    diff<StrView>(span_from_vec<StrView>(old_lines), span_from_vec<StrView>(new_lines))
+    let a: [StrView] = span_from_vec<StrView>(old_lines)
+    let b: [StrView] = span_from_vec<StrView>(new_lines)
+    var raw: EditScript = edit_script_new()
+    myers_rec<StrView>(a, b, 0, a.len(), 0, b.len(), @&raw)
+    let a_indents: Vec<i64> = line_indents(old_lines)
+    let b_indents: Vec<i64> = line_indents(new_lines)
+    compact<StrView>(a, b, raw, @a_indents, @b_indents)
 
-# The patience edit script for two line lists.
+# The patience edit script for two line lists, also indent-guided.
 pub fn diff_lines_patience(old_lines: @Vec<StrView>, new_lines: @Vec<StrView>) -> EditScript
-    diff_patience<StrView>(span_from_vec<StrView>(old_lines), span_from_vec<StrView>(new_lines))
+    let a: [StrView] = span_from_vec<StrView>(old_lines)
+    let b: [StrView] = span_from_vec<StrView>(new_lines)
+    var raw: EditScript = edit_script_new()
+    patience_rec<StrView>(a, b, 0, a.len(), 0, b.len(), @&raw)
+    let a_indents: Vec<i64> = line_indents(old_lines)
+    let b_indents: Vec<i64> = line_indents(new_lines)
+    compact<StrView>(a, b, raw, @a_indents, @b_indents)
 
 # View `text`'s lines, each including its trailing '\n' except a last line
 # that has none. No text is copied; the views live as long as `text`. Because
@@ -497,80 +515,302 @@ fn patience_gaps<T: Eq + Hash>(a: [T], b: [T], ma: i64, mah: i64, mb: i64, mbh: 
     patience_rec<T>(a, b, ca, mah, cb, mbh, out)
 
 # ============================================================================
-# Boundary shifting: put each change group where GNU diff and git put it
+# Boundary shifting: git's xdl_change_compact, with the indent heuristic
 # ============================================================================
 
-# A changed flag, with out-of-range indexes reading as unchanged: the scan
-# steps one line past an end at a line it has consumed.
+# A changed flag, with out-of-range indexes reading as unchanged: the group
+# scans step one line past an end at a line they have consumed.
 fn flag_at(changed: @Vec<i64>, k: i64) -> i64
     if k < 0 or k >= changed.len()
         return 0
     changed.get(k)
 
-# Shift one file's change groups as GNU diff and git do: slide a group up
-# while the line before it matches its last line, merging groups; then down
-# while its first line matches the line after; then back to align with a
-# group on the other side. `changed` is this file's flags, `other` the other
-# file's. Group lengths, so the edit distance, never change.
-fn shift_boundaries<T: Eq>(lines: [T], changed: @&Vec<i64>, other: @&Vec<i64>)
-    let n: i64 = lines.len()
-    var i: i64 = 0
-    var j: i64 = 0
-    loop
-        while i < n and flag_at(changed, i) == 0
-            while flag_at(other, j) != 0
-                j += 1
-            j += 1
-            i += 1
-        if i >= n
+# One group of changed lines: `start` is the first changed line, `end` the
+# first unchanged line after it. An empty group sits between two unchanged
+# lines with start == end.
+struct DiffGroup
+    start: i64
+    end: i64
+
+fn diff_group_init(changed: @Vec<i64>, g: @&DiffGroup)
+    g.start = 0
+    g.end = 0
+    while flag_at(changed, g.end) != 0
+        g.end += 1
+
+# Move to the next (possibly empty) group; false at the end of the file.
+fn diff_group_next(changed: @Vec<i64>, g: @&DiffGroup) -> bool
+    if g.end == changed.len()
+        return false
+    g.start = g.end + 1
+    g.end = g.start
+    while flag_at(changed, g.end) != 0
+        g.end += 1
+    true
+
+# Move to the previous (possibly empty) group; false at the start.
+fn diff_group_previous(changed: @Vec<i64>, g: @&DiffGroup) -> bool
+    if g.start == 0
+        return false
+    g.end = g.start - 1
+    g.start = g.end
+    while flag_at(changed, g.start - 1) != 0
+        g.start -= 1
+    true
+
+# Slide the group one line down when its first line equals the line after
+# it, merging any group it runs into.
+fn diff_group_slide_down<T: Eq>(lines: [T], changed: @&Vec<i64>, g: @&DiffGroup) -> bool
+    if g.end < lines.len() and items_eq<T>(lines, g.start, lines, g.end)
+        changed.set(g.start, 0)
+        g.start += 1
+        changed.set(g.end, 1)
+        g.end += 1
+        while flag_at(changed, g.end) != 0
+            g.end += 1
+        return true
+    false
+
+# Slide the group one line up on the same rule, merging the group above.
+fn diff_group_slide_up<T: Eq>(lines: [T], changed: @&Vec<i64>, g: @&DiffGroup) -> bool
+    if g.start > 0 and items_eq<T>(lines, g.start - 1, lines, g.end - 1)
+        g.start -= 1
+        changed.set(g.start, 1)
+        g.end -= 1
+        changed.set(g.end, 0)
+        while flag_at(changed, g.start - 1) != 0
+            g.start -= 1
+        return true
+    false
+
+# ---------------------------------------------------------------------------
+# The indent heuristic's measurements and scores
+# ---------------------------------------------------------------------------
+
+# A line's indentation in columns, with a tab advancing to the next 8; -1
+# for a blank line and clamped at GIT_MAX_INDENT.
+fn get_indent(line: StrView) -> i64
+    var ret: i64 = 0
+    var at: i64 = 0
+    while at < line.len
+        let c: u8 = line.get(at)
+        if not is_line_space(c)
+            return ret
+        else if c == ' ' as u8
+            ret += 1
+        else if c == '\t' as u8
+            ret += 8 - ret % 8
+        if ret >= GIT_MAX_INDENT
+            return GIT_MAX_INDENT
+        at += 1
+    -1
+
+fn is_line_space(c: u8) -> bool
+    if c == ' ' as u8 or c == '\t' as u8
+        return true
+    if c == '\n' as u8 or c == '\r' as u8
+        return true
+    c == 0x0b or c == 0x0c
+
+# One indentation value per line, for the heuristic; empty spans mean the
+# items are not text and the heuristic is skipped.
+fn line_indents(lines: @Vec<StrView>) -> Vec<i64>
+    var out: Vec<i64> = vec_new<i64>()
+    for i in 0..lines.len()
+        out.push(get_indent(lines.get(i)))
+    out
+
+# What the lines around a hypothetical split look like.
+struct SplitMeasurement
+    end_of_file: bool
+    indent: i64
+    pre_blank: i64
+    pre_indent: i64
+    post_blank: i64
+    post_indent: i64
+
+struct SplitScore
+    effective_indent: i64
+    penalty: i64
+
+fn measure_split(indents: @Vec<i64>, split: i64) -> SplitMeasurement
+    var m: SplitMeasurement
+    if split >= indents.len()
+        m.end_of_file = true
+        m.indent = -1
+    else
+        m.end_of_file = false
+        m.indent = indents.get(split)
+    m.pre_blank = 0
+    m.pre_indent = -1
+    var at: i64 = split - 1
+    while at >= 0
+        m.pre_indent = indents.get(at)
+        if m.pre_indent != -1
             break
-        var start: i64 = i
-        i += 1
-        while flag_at(changed, i) != 0
-            i += 1
-        while flag_at(other, j) != 0
-            j += 1
-        var corresponding: i64 = n
-        loop
-            let runlength: i64 = i - start
-            while start > 0 and items_eq<T>(lines, start - 1, lines, i - 1)
-                start -= 1
-                i -= 1
-                changed.set(start, 1)
-                changed.set(i, 0)
-                while flag_at(changed, start - 1) != 0
-                    start -= 1
-                j -= 1
-                while flag_at(other, j) != 0
-                    j -= 1
-            corresponding = if flag_at(other, j - 1) != 0 then i else n
-            while i < n and items_eq<T>(lines, start, lines, i)
-                changed.set(start, 0)
-                changed.set(i, 1)
-                start += 1
-                i += 1
-                while flag_at(changed, i) != 0
-                    i += 1
-                j += 1
-                while flag_at(other, j) != 0
-                    corresponding = i
-                    j += 1
-            if runlength == i - start
-                break
-        while corresponding < i
-            start -= 1
-            i -= 1
-            if start >= 0
-                changed.set(start, 1)
-            changed.set(i, 0)
-            j -= 1
-            while flag_at(other, j) != 0
-                j -= 1
+        m.pre_blank += 1
+        if m.pre_blank == GIT_MAX_BLANKS
+            m.pre_indent = 0
+            break
+        at -= 1
+    m.post_blank = 0
+    m.post_indent = -1
+    at = split + 1
+    while at < indents.len()
+        m.post_indent = indents.get(at)
+        if m.post_indent != -1
+            break
+        m.post_blank += 1
+        if m.post_blank == GIT_MAX_BLANKS
+            m.post_indent = 0
+            break
+        at += 1
+    m
+
+# Add one split's badness to `score`, with git's empirically chosen weights.
+fn score_add_split(m: @SplitMeasurement, score: @&SplitScore)
+    if m.pre_indent == -1 and m.pre_blank == 0
+        score.penalty += GIT_START_OF_FILE_PENALTY
+    if m.end_of_file
+        score.penalty += GIT_END_OF_FILE_PENALTY
+    var post_blank: i64 = 0
+    if m.indent == -1
+        post_blank = 1 + m.post_blank
+    let total_blank: i64 = m.pre_blank + post_blank
+    score.penalty += GIT_TOTAL_BLANK_WEIGHT * total_blank
+    score.penalty += GIT_POST_BLANK_WEIGHT * post_blank
+    var indent: i64 = m.post_indent
+    if m.indent != -1
+        indent = m.indent
+    let any_blanks: bool = total_blank != 0
+    score.effective_indent += indent
+    if indent == -1
+        pass
+    else if m.pre_indent == -1
+        pass
+    else if indent > m.pre_indent
+        if any_blanks
+            score.penalty += GIT_RELATIVE_INDENT_WITH_BLANK_PENALTY
+        else
+            score.penalty += GIT_RELATIVE_INDENT_PENALTY
+    else if indent == m.pre_indent
+        pass
+    else
+        if m.post_indent != -1 and m.post_indent > indent
+            if any_blanks
+                score.penalty += GIT_RELATIVE_OUTDENT_WITH_BLANK_PENALTY
+            else
+                score.penalty += GIT_RELATIVE_OUTDENT_PENALTY
+        else
+            if any_blanks
+                score.penalty += GIT_RELATIVE_DEDENT_WITH_BLANK_PENALTY
+            else
+                score.penalty += GIT_RELATIVE_DEDENT_PENALTY
+
+fn score_cmp(s1: @SplitScore, s2: @SplitScore) -> i64
+    var cmp: i64 = 0
+    if s1.effective_indent > s2.effective_indent
+        cmp = 1
+    else if s1.effective_indent < s2.effective_indent
+        cmp = -1
+    GIT_INDENT_WEIGHT * cmp + (s1.penalty - s2.penalty)
+
+# git's score weights (diff.c, score_add_split).
+const GIT_START_OF_FILE_PENALTY: i64 = 1
+const GIT_END_OF_FILE_PENALTY: i64 = 21
+const GIT_TOTAL_BLANK_WEIGHT: i64 = -30
+const GIT_POST_BLANK_WEIGHT: i64 = 6
+const GIT_RELATIVE_INDENT_PENALTY: i64 = -4
+const GIT_RELATIVE_INDENT_WITH_BLANK_PENALTY: i64 = 10
+const GIT_RELATIVE_OUTDENT_PENALTY: i64 = 24
+const GIT_RELATIVE_OUTDENT_WITH_BLANK_PENALTY: i64 = 17
+const GIT_RELATIVE_DEDENT_PENALTY: i64 = 23
+const GIT_RELATIVE_DEDENT_WITH_BLANK_PENALTY: i64 = 17
+const GIT_INDENT_WEIGHT: i64 = 60
+const GIT_INDENT_MAX_SLIDING: i64 = 100
+const GIT_MAX_BLANKS: i64 = 20
+const GIT_MAX_INDENT: i64 = 200
+
+# Shift `changed`'s groups the way git does: as far down as they go, then
+# back up to line up with a group on the other side, or, when `indents` is
+# per-line, to the split the indentation heuristic scores best. Group
+# lengths, so the edit distance, never change.
+fn shift_boundaries<T: Eq>(lines: [T], changed: @&Vec<i64>, other: @&Vec<i64>,
+                           indents: @Vec<i64>)
+    let use_indent: bool = indents.len() == lines.len()
+    var g: DiffGroup = DiffGroup { start: 0, end: 0 }
+    diff_group_init(changed, @&g)
+    var go: DiffGroup = DiffGroup { start: 0, end: 0 }
+    diff_group_init(other, @&go)
+    while true
+        if g.end != g.start
+            var groupsize: i64 = 0
+            var earliest_end: i64 = 0
+            var end_matching_other: i64 = -1
+            loop
+                groupsize = g.end - g.start
+                end_matching_other = -1
+                # Shift back as far as possible, then forward as far as
+                # possible, merging any group run into.
+                while diff_group_slide_up<T>(lines, changed, @&g)
+                    if not diff_group_previous(other, @&go)
+                        return
+                earliest_end = g.end
+                if go.end > go.start
+                    end_matching_other = g.end
+                while true
+                    if not diff_group_slide_down<T>(lines, changed, @&g)
+                        break
+                    if not diff_group_next(other, @&go)
+                        return
+                    if go.end > go.start
+                        end_matching_other = g.end
+                if groupsize == g.end - g.start
+                    break
+            if g.end == earliest_end
+                pass
+            else if end_matching_other != -1
+                # Line up with the last other-side group it can.
+                while go.end == go.start
+                    if not diff_group_slide_up<T>(lines, changed, @&g)
+                        return
+                    if not diff_group_previous(other, @&go)
+                        return
+            else if use_indent
+                var shift: i64 = earliest_end
+                let floor_own: i64 = g.end - groupsize - 1
+                if floor_own > shift
+                    shift = floor_own
+                let floor_window: i64 = g.end - GIT_INDENT_MAX_SLIDING
+                if floor_window > shift
+                    shift = floor_window
+                var best_shift: i64 = -1
+                var best_score: SplitScore = SplitScore { effective_indent: 0, penalty: 0 }
+                while shift <= g.end
+                    var score: SplitScore = SplitScore { effective_indent: 0, penalty: 0 }
+                    let after: SplitMeasurement = measure_split(indents, shift)
+                    score_add_split(@after, @&score)
+                    let before: SplitMeasurement = measure_split(indents, shift - groupsize)
+                    score_add_split(@before, @&score)
+                    if best_shift == -1 or score_cmp(@score, @best_score) <= 0
+                        best_score = score
+                        best_shift = shift
+                    shift += 1
+                while g.end > best_shift
+                    if not diff_group_slide_up<T>(lines, changed, @&g)
+                        break
+                    if not diff_group_previous(other, @&go)
+                        return
+        if not diff_group_next(changed, @&g)
+            break
+        if not diff_group_next(other, @&go)
+            return
 
 # `raw` with its change groups shifted into git's position, rebuilt as
 # ranges. Returned unchanged if the shifted flags no longer pair equal lines
 # (which the shift's invariants say cannot happen).
-fn compact<T: Eq>(a: [T], b: [T], raw: EditScript) -> EditScript
+fn compact<T: Eq>(a: [T], b: [T], raw: EditScript,
+                  a_indents: @Vec<i64>, b_indents: @Vec<i64>) -> EditScript
     var ca: Vec<i64> = vec_zeroed<i64>(a.len())
     var cb: Vec<i64> = vec_zeroed<i64>(b.len())
     for r in 0..raw.len()
@@ -583,8 +823,8 @@ fn compact<T: Eq>(a: [T], b: [T], raw: EditScript) -> EditScript
                 for k in 0..range.new_len
                     cb.set(range.new_start + k, 1)
             Equal => pass
-    shift_boundaries<T>(a, @&ca, @&cb)
-    shift_boundaries<T>(b, @&cb, @&ca)
+    shift_boundaries<T>(a, @&ca, @&cb, a_indents)
+    shift_boundaries<T>(b, @&cb, @&ca, b_indents)
     var out: EditScript = edit_script_new()
     var oi: i64 = 0
     var ni: i64 = 0
