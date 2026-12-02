@@ -87,6 +87,8 @@ def test_smoke_is_the_boot_test_and_drives_the_dev_box_session():
         "ls /bin",
         "rz --version",
         "rz list",
+        "rz build hello",
+        "rz run hello",
         "ritz1_bootstrap /src/hello.ritz",
         "rllvm -c /tmp/hello.ll",
         "rld --pie --no-dynamic-linker",
@@ -106,6 +108,20 @@ def test_hello_fixture_is_self_contained_and_prints():
     assert 'print("Hello, world!\\n")' in text, text
     # Self-contained: the .ll depends on nothing but the runtime shim.
     assert "import " not in text, text
+
+
+def test_rz_workspace_fixture_has_a_one_file_harland_hello():
+    """`rz build hello` / `rz run hello` build the staged fixture package
+    with the guest toolchain (AGAST #5110)."""
+    pkg = REPO / "projects/rz/testdata/fixtures/harland-workspace/projects/hello"
+    manifest = (pkg / "ritz.toml").read_text()
+    assert 'target_os = "harland"' in manifest, manifest
+    assert "freestanding = true" in manifest, manifest
+    assert "link_runtime = true" in manifest, manifest
+    sources = sorted((pkg / "src").glob("*.ritz"))
+    assert [p.name for p in sources] == ["main.ritz"], sources
+    main = sources[0].read_text()
+    assert 'print("Hello, world!\\n")' in main, main
 
 
 def test_devbox_package_fixture_is_a_real_ritzlib_package():
@@ -141,7 +157,8 @@ def test_devbox_boot_compiles_hello_on_the_guest(tmp_path):
     # The transcript is the evidence: the tools are in /bin, rz answers, and
     # the guest's own compiler built and ran hello.
     assert "rz 0.1.0" in log, log[-2000:]
-    assert "Projects (2):" in log and "alpha" in log and "beta" in log
+    assert "Projects (3):" in log and "alpha" in log and "beta" in log
+    assert "hello" in log, log[-2000:]
     assert "Hello, world!" in log, log[-2000:]
     # The guest built a real package against /share/ritzlib and ran it.
     assert "package ok: 2 names, first ritz" in log, log[-2000:]

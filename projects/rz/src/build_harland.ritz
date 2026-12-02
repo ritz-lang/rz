@@ -1,0 +1,492 @@
+# build_harland.ritz - build, run, test and clean on Harland.
+#
+# Harland's userspace has no Python or shell toolchain, so this module is the
+# whole command implementation. The build is the guest's own toolchain:
+# ritz1_bootstrap emits the LLVM IR, rllvm turns it into an object, and rld
+# links it against the image's runtime shim and PIE linker script. The
+# toolchain is installed at the fixed paths below.
+#
+# `run` builds with the same pipeline and execs the program with this
+# process's stdin, stdout and stderr, returning its exit status. `clean`
+# removes each project's build/ directory. `test` builds the package, then
+# reports test files it cannot run: ritzunit's runner needs Linux process
+# APIs, so a package with tests is a setup error rather than a silent pass.
+
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fmt
+import ritzlib.fs {
+    is_dir, is_file, mkdir, path_basename, path_dirname, path_join,
+    path_exists, remove_dir_all,
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.path { path_absolute }
+import lib.manifest { Manifest, manifest_load }
+import lib.manifest_plan {
+    BinaryPlan, BinaryTarget, LibraryTarget, Skipped, plan_binaries,
+}
+import lib.manifest_types { Package, Profile, span_at, string_at }
+import src.args { Args }
+import src.test_discovery { TestError, discover_test_files }
+import src.workspace { discover_projects, resolve_project }
+
+# The Harland image's toolchain (indium/initramfs.pkgs) and link inputs.
+const RITZ1: StrView = "/bin/ritz1_bootstrap"
+const RLLVM: StrView = "/bin/rllvm"
+const RLD: StrView = "/bin/rld"
+const RAZM: StrView = "/bin/razm"
+const RUNTIME_SHIM: StrView = "/bin/ritz_start.o"
+const LINKER_SCRIPT: StrView = "/bin/linker_pie.ld"
+const INCLUDE_ROOT: StrView = "/share"
+const DEFAULT_TARGET: StrView = "x86_64-unknown-none"
+const HARLAND_OS: StrView = "harland"
+
+# The exit status for "a toolchain piece the image should carry is missing"
+# (build_pipeline.EXIT_SETUP).
+const EXIT_SETUP: i32 = 3
+
+# ============================================================================
+# Small helpers
+# ============================================================================
+
+# `mkdir -p` as a Result: an existing directory is success.
+fn mkdir_all(path: StrView) -> Result<(), Errno>
+    if is_dir(path)
+        return Ok(())
+    let parent: StrView = path_dirname(path)
+    if parent.len > 0 and not parent.eq(path)
+        mkdir_all(parent)?
+    match mkdir(path, 493)   # 0755
+        Ok(_) => Ok(())
+        Err(e) =>
+            if is_dir(path)
+                return Ok(())
+            Err(e)
+
+# `name` with `suffix` appended, owned.
+fn suffixed(name: StrView, suffix: StrView) -> String
+    var out: String = string_from(name)
+    out.push_str(suffix)
+    out
+
+# Add `text` to `argv`, keeping its bytes alive in `arena`.
+fn add_arg(arena: @&Vec<String>, argv: @&Vec<StrView>, text: StrView)
+    let owned: String = string_from(text)
+    argv.push(owned.as_view())
+    arena.push(owned)
+
+# Run a tool and return its exit status; its stdio is this process's.
+fn run_argv(argv: @Vec<StrView>) -> i32
+    if argv.len == 0
+        return 1
+    var cmd: Command = command(argv[0], span_from_vec<StrView>(argv))
+    match cmd.spawn()
+        Ok(started) =>
+            var child: Child = started
+            match child.wait()
+                Ok(code) => code
+                Err(e) =>
+                    eprint("Error: waiting for {argv[0]}: {e.message()}\n")
+                    1
+        Err(e) =>
+            eprint("Error: could not start {argv[0]}: {e.message()}\n")
+            1
+
+# The linker script the image can satisfy: the manifest's when it exists on
+# the guest, else the image's PIE script.
+fn link_script(pkg_dir: StrView, bin: @BinaryTarget) -> Option<String>
+    match bin.linker_script()
+        Some(declared) =>
+            if declared.starts_with("/")
+                if is_file(declared)
+                    return Some(string_from(declared))
+            else
+                let joined: String = path_join(pkg_dir, declared)
+                if is_file(joined.as_view())
+                    return Some(joined)
+            if is_file(LINKER_SCRIPT)
+                return Some(string_from(LINKER_SCRIPT))
+            None
+        None =>
+            if is_file(LINKER_SCRIPT)
+                Some(string_from(LINKER_SCRIPT))
+            else
+                None
+
+# ============================================================================
+# One binary
+# ============================================================================
+
+# Emit a target's IR with the guest's compiler. ritz1 inlines the entry's
+# import closure, so one .ll is the whole program.
+fn compile_ir(pkg_dir: StrView, bin: @BinaryTarget, ll: StrView) -> bool
+    var arena: Vec<String> = vec_new<String>()
+    var argv: Vec<StrView> = vec_new<StrView>()
+    add_arg(@&arena, @&argv, RITZ1)
+    add_arg(@&arena, @&argv, bin.src_path())
+    add_arg(@&arena, @&argv, "-o")
+    add_arg(@&arena, @&argv, ll)
+    let os: StrView = bin.target_os()
+    if os.len > 0
+        add_arg(@&arena, @&argv, "--target-os")
+        add_arg(@&arena, @&argv, os)
+    let triple: StrView = if bin.target().len > 0 then bin.target() else DEFAULT_TARGET
+    add_arg(@&arena, @&argv, "--target")
+    add_arg(@&arena, @&argv, triple)
+    if bin.stack_protector()
+        add_arg(@&arena, @&argv, "--stack-protector")
+    if bin.no_red_zone()
+        add_arg(@&arena, @&argv, "--no-red-zone")
+    # ritzlib's sources on the image, then the package itself.
+    if is_dir(INCLUDE_ROOT)
+        add_arg(@&arena, @&argv, "-I")
+        add_arg(@&arena, @&argv, INCLUDE_ROOT)
+    add_arg(@&arena, @&argv, "-I")
+    add_arg(@&arena, @&argv, pkg_dir)
+    run_argv(@argv) == 0
+
+# Turn one .ll into an object with rllvm.
+fn compile_object(ll: StrView, obj: StrView) -> bool
+    var arena: Vec<String> = vec_new<String>()
+    var argv: Vec<StrView> = vec_new<StrView>()
+    add_arg(@&arena, @&argv, RLLVM)
+    add_arg(@&arena, @&argv, "-c")
+    add_arg(@&arena, @&argv, ll)
+    add_arg(@&arena, @&argv, "-o")
+    add_arg(@&arena, @&argv, obj)
+    run_argv(@argv) == 0
+
+# Assemble a target's `.s` files with razm; objects are in scratch.
+fn assemble_files(bin: @BinaryTarget, scratch: StrView) -> Option<Vec<String>>
+    var objects: Vec<String> = vec_new<String>()
+    for i in 0..bin.asm_file_count()
+        let src: StrView = bin.asm_file(i)
+        let obj: String = path_join(scratch, suffixed(path_basename(src), ".o").as_view())
+        var arena: Vec<String> = vec_new<String>()
+        var argv: Vec<StrView> = vec_new<StrView>()
+        add_arg(@&arena, @&argv, RAZM)
+        add_arg(@&arena, @&argv, "--64")
+        add_arg(@&arena, @&argv, "-o")
+        add_arg(@&arena, @&argv, obj.as_view())
+        add_arg(@&arena, @&argv, src)
+        if run_argv(@argv) != 0
+            return None
+        objects.push(obj)
+    Some(objects)
+
+# Link `obj` (and any asm objects) into `elf`, with the image's shim when
+# the target asks for one.
+fn link_elf(pkg_dir: StrView, bin: @BinaryTarget, scratch: StrView,
+            obj: StrView, elf: StrView) -> bool
+    let asm_objects: Vec<String> = match assemble_files(bin, scratch)
+        Some(objects) => objects
+        None =>
+            eprint("  ✗ {bin.name()}: razm failed\n")
+            return false
+
+    var arena: Vec<String> = vec_new<String>()
+    var argv: Vec<StrView> = vec_new<StrView>()
+    add_arg(@&arena, @&argv, RLD)
+    add_arg(@&arena, @&argv, "--pie")
+    add_arg(@&arena, @&argv, "--no-dynamic-linker")
+    match link_script(pkg_dir, bin)
+        Some(script) =>
+            add_arg(@&arena, @&argv, "-T")
+            add_arg(@&arena, @&argv, script.as_view())
+        None => pass
+    add_arg(@&arena, @&argv, "-o")
+    add_arg(@&arena, @&argv, elf)
+    var link_count: i64 = 1
+    if bin.link_runtime()
+        if not is_file(RUNTIME_SHIM)
+            eprint("  ✗ {bin.name()}: no runtime shim at {RUNTIME_SHIM}\n")
+            return false
+        add_arg(@&arena, @&argv, RUNTIME_SHIM)
+        link_count += 1
+    add_arg(@&arena, @&argv, obj)
+    for i in 0..asm_objects.len
+        add_arg(@&arena, @&argv, asm_objects[i].as_view())
+        link_count += 1
+    print("  ⚡ Linking {link_count} object files...\n")
+    run_argv(@argv) == 0
+
+# Build one declared [[bin]] and return the ELF path on success.
+fn build_bin(pkg_dir: StrView, out_dir: StrView, bin: @BinaryTarget) -> Option<String>
+    let os: StrView = bin.target_os()
+    if os.len > 0 and not os.eq(HARLAND_OS)
+        eprint("  ✗ {bin.name()}: target OS '{os}' is not Harland\n")
+        return None
+    if not is_file(RITZ1)
+        eprint("  ✗ no compiler at {RITZ1}\n")
+        return None
+    if not is_file(RLLVM)
+        eprint("  ✗ no object producer at {RLLVM}\n")
+        return None
+    if not is_file(RLD)
+        eprint("  ✗ no linker at {RLD}\n")
+        return None
+
+    let scratch: String = path_join(out_dir, ".rz")
+    match mkdir_all(scratch.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            eprint("  ✗ cannot write {scratch.as_view()}\n")
+            return None
+
+    let ll: String = path_join(scratch.as_view(), suffixed(bin.name(), ".ll").as_view())
+    let obj: String = path_join(scratch.as_view(), suffixed(bin.name(), ".o").as_view())
+    let elf: String = path_join(out_dir, suffixed(bin.name(), ".elf").as_view())
+
+    let src_name: StrView = path_basename(bin.src_path())
+    print("  🔨 {bin.name()} <- {src_name} ({os}, {bin.asm_file_count()} asm files)\n")
+    if not compile_ir(pkg_dir, bin, ll.as_view())
+        eprint("  ✗ {bin.name()}: ritz1_bootstrap failed\n")
+        return None
+    if not compile_object(ll.as_view(), obj.as_view())
+        eprint("  ✗ {bin.name()}: rllvm failed\n")
+        return None
+    let linked: bool = link_elf(pkg_dir, bin, scratch.as_view(), obj.as_view(), elf.as_view())
+    if not linked or not is_file(elf.as_view())
+        eprint("  ✗ {bin.name()}: rld failed\n")
+        return None
+    print("\n  ✓ {elf.as_view()}\n")
+    Some(elf)
+
+# ============================================================================
+# One package
+# ============================================================================
+
+# Build every declared target of the package at `pkg_dir`, appending each
+# built ELF to `built`. Returns 0, or 1 when a target failed.
+fn build_package(pkg_dir: StrView, release: bool, built: @&Vec<String>) -> i32
+    # The guest's tools take absolute paths: the kernel resolves nothing.
+    let pkg_abs: String = match path_absolute(pkg_dir)
+        Ok(p) => p
+        Err(_) => string_from(pkg_dir)
+    let manifest: Manifest = match manifest_load(pkg_abs.as_view())
+        Ok(m) => m
+        Err(e) =>
+            let path: String = path_join(pkg_abs.as_view(), "ritz.toml")
+            let rendered: String = e.render(path.as_view())
+            eprint("Error: {rendered.as_view()}\n")
+            return 1
+    let pkg: @Package = manifest.package()
+    if pkg.test_only()
+        print("📦 {pkg.name()} (test-only, nothing to build)\n")
+        return 0
+    let profile: Profile = pkg.build_profile(if release then "release" else "")
+    print("📦 Building {pkg.name()} ({profile.name()})...\n")
+
+    var out_dir: String = string_from(pkg_abs.as_view())
+    out_dir.push_str("/build/")
+    out_dir.push_str(profile.name())
+    match mkdir_all(out_dir.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            eprint("Error: cannot create {out_dir.as_view()}\n")
+            return 1
+
+    let plan: BinaryPlan = plan_binaries(pkg_abs.as_view(), pkg)
+    var failed: i64 = 0
+
+    let unresolved: Span<Skipped> = plan.unresolved()
+    for i in 0..unresolved.len
+        let skipped: @Skipped = span_at<Skipped>(@unresolved, i)
+        eprint("  ✗ {skipped.name()}: {skipped.reason()}\n")
+        failed += 1
+
+    let skipped_list: Span<Skipped> = plan.skipped()
+    for i in 0..skipped_list.len
+        let skipped: @Skipped = span_at<Skipped>(@skipped_list, i)
+        print("  ⏭ {skipped.name()} skipped: {skipped.reason()}\n")
+
+    # The image ships no archiver, so a declared [[lib]] has no Harland
+    # artifact: a build that silently skipped it would claim work it did not
+    # do.
+    let libraries = plan.libraries()
+    for i in 0..libraries.len
+        let lib: @LibraryTarget = span_at<LibraryTarget>(@libraries, i)
+        eprint("  ✗ lib{lib.name()}: no archiver on Harland\n")
+        failed += 1
+
+    let bins: Span<BinaryTarget> = plan.buildable()
+    for i in 0..bins.len
+        let bin: @BinaryTarget = span_at<BinaryTarget>(@bins, i)
+        match build_bin(pkg_abs.as_view(), out_dir.as_view(), bin)
+            Some(path) => built.push(path)
+            None =>
+                failed += 1
+
+    if failed == 0
+        return 0
+    eprint("  ✗ Failed to build {pkg.name()}: {failed} target(s)\n")
+    1
+
+# The package id and directory for a positional argument, or the error line.
+fn project_dir(raw: StrView, for_run: bool) -> Option<String>
+    match resolve_project(raw)
+        Some(id) => Some(path_join("projects", id.as_view()))
+        None =>
+            if for_run
+                eprint("Error: Project '{raw}' not found (no ritz.toml there)\n")
+            else
+                eprint("Error: Project '{raw}' not found\n")
+            None
+
+# ============================================================================
+# Commands
+# ============================================================================
+
+pub fn cmd_build(args: Args) -> i32
+    if args.all_projects
+        let projects: Vec<String> = match discover_projects()
+            Ok(found) => found
+            Err(msg) =>
+                eprint("{msg}\n")
+                return 1
+        var failed: i32 = 0
+        for i in 0..projects.len
+            let id: StrView = projects[i].as_view()
+            let dir: String = path_join("projects", id)
+            print("== {id} ==\n")
+            var built: Vec<String> = vec_new<String>()
+            if build_package(dir.as_view(), args.release_mode, @&built) != 0
+                failed = 1
+        return failed
+
+    let raw: StrView = match args.project
+        Some(p) => p
+        None =>
+            eprint("Error: Specify a project or use --all\n")
+            return 1
+    let dir: String = match project_dir(raw, false)
+        Some(d) => d
+        None => return 1
+    var built: Vec<String> = vec_new<String>()
+    build_package(dir.as_view(), args.release_mode, @&built)
+
+pub fn cmd_run(args: Args, all: Span<StrView>) -> i32
+    let raw: StrView = match args.project
+        Some(p) => p
+        None =>
+            eprint("Error: Specify a project to run\n")
+            return 1
+    let dir: String = match project_dir(raw, true)
+        Some(d) => d
+        None => return 1
+    var built: Vec<String> = vec_new<String>()
+    let status: i32 = build_package(dir.as_view(), args.release_mode, @&built)
+    if status != 0
+        return 1
+    if built.len == 0
+        eprint("Error: Could not find binary for '{raw}'\n")
+        return 1
+    let program: StrView = string_at(@&built, 0)
+    exec_program(program, all, args.rest_index)
+
+# Run `program` with the arguments after `--` and this process's stdio.
+fn exec_program(program: StrView, all: Span<StrView>, rest_index: i32) -> i32
+    var arena: Vec<String> = vec_new<String>()
+    var argv: Vec<StrView> = vec_new<StrView>()
+    add_arg(@&arena, @&argv, program)
+    let start: i64 = rest_index as i64
+    for i in start..all.len
+        argv.push(all[i])
+    run_argv(@argv)
+
+pub fn cmd_clean(args: Args) -> i32
+    var projects: Vec<String> = vec_new<String>()
+    if args.all_projects
+        match discover_projects()
+            Ok(found) => projects = found
+            Err(msg) =>
+                eprint("{msg}\n")
+                return 1
+    else
+        let arg: StrView = match args.project
+            Some(a) => a
+            None =>
+                eprint("Error: Specify a project or use --all\n")
+                return 1
+        match resolve_project(arg)
+            Some(id) => projects.push(id)
+            None =>
+                eprint("Error: Project '{arg}' not found (no ritz.toml there)\n")
+                return 1
+
+    for i in 0..projects.len
+        let project: StrView = string_at(@&projects, i)
+        let root: String = path_join("projects", project)
+        let dir: String = path_join(root.as_view(), "build")
+        let dir_abs: String = match path_absolute(dir.as_view())
+            Ok(p) => p
+            Err(_) => string_from(dir.as_view())
+        if path_exists(dir_abs.as_view())
+            print("Cleaning: {project}\n")
+            match remove_dir_all(dir_abs.as_view())
+                Ok(_) => pass
+                Err(_) =>
+                    eprint("Error: Could not remove {dir.as_view()}\n")
+                    return 1
+    0
+
+# Build a package and report the tests it cannot run. The build itself is
+# the part of `test` the guest supports: ritzunit's runner needs Linux
+# process APIs, so test files are a setup error, never a silent pass.
+fn test_package(pkg_dir: StrView, release: bool) -> i32
+    var built: Vec<String> = vec_new<String>()
+    let status: i32 = build_package(pkg_dir, release, @&built)
+    if status != 0
+        return status
+    let pkg_abs: String = match path_absolute(pkg_dir)
+        Ok(p) => p
+        Err(_) => string_from(pkg_dir)
+    let manifest: Manifest = match manifest_load(pkg_abs.as_view())
+        Ok(m) => m
+        Err(e) =>
+            let path: String = path_join(pkg_abs.as_view(), "ritz.toml")
+            let rendered: String = e.render(path.as_view())
+            eprint("Error: {rendered.as_view()}\n")
+            return 1
+    match discover_test_files(pkg_abs.as_view(), manifest.package(), manifest.document())
+        Ok(files) =>
+            if files.len == 0
+                print("  ⚠ No tests found, skipping\n")
+                return 0
+            let count: i64 = files.len
+            eprint("Error: {count} test file(s) cannot run on Harland: no ritzunit runner\n")
+            EXIT_SETUP
+        Err(e) =>
+            eprint("error: {e.message()}\n")
+            1
+
+pub fn cmd_test(args: Args) -> i32
+    if args.all_projects
+        let projects: Vec<String> = match discover_projects()
+            Ok(found) => found
+            Err(msg) =>
+                eprint("{msg}\n")
+                return 1
+        var failed: i32 = 0
+        for i in 0..projects.len
+            let id: StrView = projects[i].as_view()
+            let dir: String = path_join("projects", id)
+            print("== {id} ==\n")
+            if test_package(dir.as_view(), args.release_mode) != 0
+                failed = 1
+        return failed
+
+    let raw: StrView = match args.project
+        Some(p) => p
+        None =>
+            eprint("Error: Specify a project or use --all\n")
+            return 1
+    let dir: String = match project_dir(raw, false)
+        Some(d) => d
+        None => return 1
+    test_package(dir.as_view(), args.release_mode)

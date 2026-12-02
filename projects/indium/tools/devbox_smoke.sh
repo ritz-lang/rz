@@ -9,7 +9,8 @@
 # tools/shell_session.py drives RZSH over COM1; this script's session types
 #   ls /bin                       -> ls, ritz1_bootstrap, rllvm, razm, rld, rz, rzsh
 #   rz --version                  -> rz 0.1.0
-#   cd /test/rz-workspace; rz list -> Projects (2): alpha, beta
+#   cd /test/rz-workspace; rz list -> Projects (3): alpha, beta, hello
+#   rz build hello; rz run hello -> the guest builds and runs the fixture
 #   mkdir /home/devbox; ls /home  -> /home is writable and persists for the session
 #   ritz1_bootstrap /src/hello.ritz ... ; echo $? -> 0
 #   rllvm -c /tmp/hello.ll ... ; echo $?          -> 0
@@ -159,10 +160,18 @@ DEVBOX_SESSION = [
      lambda ls: any(line.strip().isdigit() for line in nonempty(ls))),
     ("rz --version", "the Harland rz prints its version", only("rz 0.1.0")),
     ("cd /test/rz-workspace", "enters the staged rz fixture workspace", no_error("cd:")),
-    ("rz list", "the Harland rz lists the fixture's two projects",
-     lambda ls: "Projects (2):" in ls
+    ("rz list", "the Harland rz lists the fixture's three projects",
+     lambda ls: "Projects (3):" in ls
      and any(line.startswith("alpha") for line in ls)
-     and any(line.startswith("beta") for line in ls)),
+     and any(line.startswith("beta") for line in ls)
+     and any(line.startswith("hello") for line in ls)),
+    ("rz build hello", "the guest builds the fixture's hello package",
+     lambda ls: any("hello.elf" in line for line in ls)
+     and not any("Error:" in line or line.startswith("  ✗") for line in ls)),
+    ("echo $?", "the guest build exits 0", only("0")),
+    ("rz run hello", "the guest runs the program it built",
+     contains("Hello, world!")),
+    ("echo $?", "the guest run exits 0", only("0")),
     ("cd /", "returns to the root directory", no_error("cd:")),
     ("mkdir /home/devbox", "/home is writable", no_error("mkdir:")),
     ("mkdir /tmp/devbox", "/tmp is writable", no_error("mkdir:")),

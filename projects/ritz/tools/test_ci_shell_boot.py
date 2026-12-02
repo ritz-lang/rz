@@ -207,8 +207,10 @@ REPLIES = {
     "cat /tmp/sortb": "b\n",
     "sort /tmp/sorta /tmp/sortb": "a\nb\n",
     "cat /tmp/sorted": "a\n",
-    # `rz` on Harland (AGAST #5126). The fixture workspace is staged by the
-    # boot script; the cd into it needs no reply (an error would be `cd:`).
+    # `rz` on Harland (AGAST #5110, #5126). The fixture workspace is staged
+    # by the boot script; the cd into it needs no reply (an error would be
+    # `cd:`). The guest builds and runs its hello package with the image's
+    # own toolchain.
     "rz --version": "rz 0.1.0\n",
     # `>` and `>>` print nothing; cat shows the written line then the appended
     # one, which a close that replaced the file instead of appending would
@@ -217,16 +219,19 @@ REPLIES = {
     "echo a >> /tmp/append-check": "",
     "cat /tmp/append-check": "b\na\n",
     "rz --help": "Usage:\n",
-    "rz list": "Workspace: harland-fixture 0.1.0\nProjects (2):\n\n"
-               "alpha                0.1.0\nbeta                 0.1.0\n",
-    "rz build": "rz: 'build' is not available on Harland yet (#5110)\n",
+    "rz list": "Workspace: harland-fixture 0.1.0\nProjects (3):\n\n"
+               "alpha                0.1.0\nbeta                 0.1.0\n"
+               "hello                0.1.0\n",
+    "rz build hello": "📦 Building hello (debug)...\n\n"
+                      "  ✓ projects/hello/build/debug/hello.elf\n",
+    "rz run hello": "Hello, world!\n",
 }
 # tty_session()'s commands (#4254), kept apart so the wrong-answer cases above
 # stay one per SESSION command. `echo $?` is a list because SESSION asks it
-# once (build's exit 2) before tty_session asks it twice (both 130).
+# twice (build and run, both 0) before tty_session asks it twice (both 130).
 TTY_REPLIES = {
     "echo abc": "abc\n",
-    "echo $?": ["2\n", "130\n", "130\n"],
+    "echo $?": ["0\n", "0\n", "130\n", "130\n"],
     "echo still-here": "still-here\n",
 }
 TTY_PASSES = (
@@ -564,4 +569,15 @@ def _plant_image(root: Path) -> None:
         "version": 1, "compiler": "ritz0", "profile": "debug",
         "source_tree": "", "files": files,
     }))
+    # The guest build's fixed-path inputs (AGAST #5094, #5110): the runtime
+    # shim, the PIE linker script and ritzlib's sources.
+    shim = root / "projects/ritz/runtime/ritz_start.harland.x86_64.o"
+    shim.parent.mkdir(parents=True, exist_ok=True)
+    shim.write_bytes(b"\x7fELF")
+    script = root / "projects/indium/user/linker_pie.ld"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text("SECTIONS {}\n")
+    ritzlib = root / "projects/ritz/ritzlib"
+    ritzlib.mkdir(parents=True, exist_ok=True)
+    (ritzlib / "gvec.ritz").write_text("# ritzlib\n")
 
