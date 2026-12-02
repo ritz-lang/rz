@@ -1,0 +1,95 @@
+# resolvd_probe: one lookup through resolvd, for the boot tests
+#
+#   resolvd_probe NAME [TYPE]
+#
+# Attaches to resolvd over this process's resolver capability, sends one
+# Resolve request and prints each answer record as
+# `answer: NAME TYPE RDATA`, or `status: WHY` when the lookup fails. Exit 0
+# answered, 1 the lookup failed (the status line says why), 2 usage, 3 the
+# exchange with resolvd failed (`resolvd: WHY`).
+
+import ritzlib.gvec { Vec }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import dns.protocol { Request, Response, decode_response, encode_request }
+import dns.text { name_text, rdata_text }
+import dns.types { Message, RecordType, record_type_from_text }
+import dns.wire { parse_message }
+import resolver_channel { ChannelError, ResolverExchange, resolver_attach }
+
+const EXIT_ANSWERED: i32 = 0
+const EXIT_FAILED: i32 = 1
+const EXIT_USAGE: i32 = 2
+const EXIT_CHANNEL: i32 = 3
+
+# How long one lookup may take: resolvd's own deadline is its config's
+# attempts times their timeout, so this outlasts the defaults.
+const CALL_TIMEOUT_MS: u64 = 15000
+
+# Print each answer record of `message`.
+fn print_answers(message: @Message)
+    for i in 0..message.answers.len
+        let name: String = name_text(message, message.answers[i].name)
+        var rtype: String = string_from("")
+        message.answers[i].rtype.write_into(@&rtype)
+        let data: String = rdata_text(message, @message.answers[i])
+        print("answer: {name.as_view()} {rtype.as_view()} {data.as_view()}\n")
+
+# Print what resolvd answered; the exit status.
+fn report(response: Response) -> i32
+    match response
+        Answer(packet) =>
+            match parse_message(span_from_vec<u8>(@packet))
+                Ok(message) =>
+                    print_answers(@message)
+                    EXIT_ANSWERED
+                Err(_) =>
+                    print("status: the answer does not parse\n")
+                    EXIT_FAILED
+        Failed(e) =>
+            let why: String = e.describe()
+            print("status: {why.as_view()}\n")
+            EXIT_FAILED
+        Denied =>
+            print("status: denied\n")
+            EXIT_FAILED
+        BadRequest =>
+            print("status: bad request\n")
+            EXIT_FAILED
+
+# Report a failed exchange; the exit status.
+fn channel_failed(e: ChannelError) -> i32
+    print("resolvd: {e.describe()}\n")
+    EXIT_CHANNEL
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len < 2 or args.len > 3
+        eprint("usage: resolvd_probe NAME [TYPE]\n")
+        return EXIT_USAGE
+    var qtype: RecordType = RecordType.A
+    if args.len == 3
+        match record_type_from_text(args[2])
+            Some(t) => qtype = t
+            None =>
+                eprint("resolvd_probe: unknown type {args[2]}\n")
+                return EXIT_USAGE
+    let request = Request.Resolve { name: string_from(args[1]), qtype: qtype }
+    let bytes: Vec<u8> = match encode_request(@request)
+        Ok(b) => b
+        Err(_) =>
+            eprint("resolvd_probe: the name is too long\n")
+            return EXIT_USAGE
+    var exchange: ResolverExchange = match resolver_attach(false)
+        Ok(x) => x
+        Err(e) => return channel_failed(e)
+    defer exchange.close()
+    let reply: Vec<u8> = match exchange.call(span_from_vec<u8>(@bytes), CALL_TIMEOUT_MS)
+        Ok(r) => r
+        Err(e) => return channel_failed(e)
+    match decode_response(span_from_vec<u8>(@reply))
+        Ok(response) => report(response)
+        Err(_) =>
+            print("resolvd: the reply does not decode\n")
+            EXIT_CHANNEL

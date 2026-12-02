@@ -1,0 +1,109 @@
+# lib/serve.ritz - what resolvd does with one request, apart from its channel
+#
+# resolvd hands each request's bytes and the profile number the kernel
+# stamped on the client's channel to serve_request, and sends back the bytes
+# it returns. The client cannot pick its profile: the number comes from its
+# resolver capability, and ProfileTable turns it into a policy profile name.
+# LeaseWatch notices when the DHCP lease names different servers, so the
+# default servers follow the lease without a restart. Nothing here touches a
+# channel or the network; the resolver's traits supply those.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+import lib.build { encode_message }
+import lib.policy { Policy, client_profile }
+import lib.protocol { Request, Response, decode_request, encode_response }
+import lib.resolver { ResolveError, Resolver }
+import lib.transport { Clock, DnsTransport, Random }
+
+# The profile a capability's profile number 0 names. A file that does not
+# define it gets one that may ask for any name.
+pub const DEFAULT_PROFILE: StrView = "default"
+
+# Give `policy` the default profile when the file did not define one.
+pub fn ensure_default_profile(policy: @&Policy)
+    if policy.has_profile(DEFAULT_PROFILE)
+        return
+    var profile = client_profile(DEFAULT_PROFILE)
+    profile.allow(".")
+    policy.add_profile(profile)
+
+# The policy profile a capability's profile number names: 0 is
+# DEFAULT_PROFILE, and n is the file's nth profile in file order. None for
+# a number past the last profile, which resolvd answers with Denied.
+pub fn profile_for(policy: @Policy, number: u32) -> Option<StrView>
+    if number == 0
+        return Some(DEFAULT_PROFILE)
+    policy.profile_name_at(number as i64 - 1)
+
+# The response bytes to the request in `request` from a client of
+# `profile`. A request that does not decode is answered BadRequest; a
+# lookup that fails is answered with its ResolveError.
+pub fn serve_request<T: DnsTransport, C: Clock, R: Random>(
+    resolver: @&Resolver<T, C, R>, profile: StrView, request: [u8]
+) -> Vec<u8>
+    let response: Response = match decode_request(request)
+        Ok(decoded) => answer(resolver, profile, decoded)
+        Err(_) => Response.BadRequest
+    respond(@response)
+
+# The Denied response, for a client whose profile number names no profile.
+pub fn denied_response() -> Vec<u8>
+    let response: Response = Response.Denied
+    respond(@response)
+
+fn answer<T: DnsTransport, C: Clock, R: Random>(
+    resolver: @&Resolver<T, C, R>, profile: StrView, request: Request
+) -> Response
+    match request
+        Resolve(name, qtype) =>
+            match resolver.resolve(name.as_view(), qtype, profile)
+                Ok(message) =>
+                    match encode_message(@message)
+                        Ok(bytes) => Response.Answer(bytes)
+                        Err(_) => Response.Failed(ResolveError.Malformed)
+                Err(e) => Response.Failed(e)
+
+# `response` as bytes. An answer too large for a message is reported as
+# Malformed, which always encodes.
+fn respond(response: @Response) -> Vec<u8>
+    match encode_response(response)
+        Ok(bytes) => bytes
+        Err(_) =>
+            let fallback: Response = Response.Failed(ResolveError.Malformed)
+            match encode_response(@fallback)
+                Ok(bytes) => bytes
+                Err(_) => vec_new<u8>()
+
+# The DHCP lease's server set as resolvd last installed it.
+pub struct LeaseWatch
+    servers: Vec<SocketAddr>
+    installed: bool             # false until the first lease is seen
+
+# A watch that has seen no lease.
+pub fn lease_watch_new() -> LeaseWatch
+    LeaseWatch { servers: vec_new<SocketAddr>(), installed: false }
+
+impl LeaseWatch
+    # Some(servers) when `servers` differs from the set last seen, and the
+    # watch now remembers it; None when the lease still names the same set.
+    # The lease's generation alone cannot say this: a restarted netd counts
+    # from the start again, so the servers themselves are compared.
+    pub fn changed(self: @&LeaseWatch, servers: Vec<SocketAddr>) -> Option<Vec<SocketAddr>>
+        if self.installed and same_servers(@self.servers, @servers)
+            return None
+        self.servers = servers.clone()
+        self.installed = true
+        Some(servers)
+
+# True when `a` and `b` name the same servers in the same order.
+fn same_servers(a: @Vec<SocketAddr>, b: @Vec<SocketAddr>) -> bool
+    if a.len != b.len
+        return false
+    for i in 0..a.len
+        if not a[i].equals(@b[i])
+            return false
+    true

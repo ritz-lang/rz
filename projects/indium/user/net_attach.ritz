@@ -34,7 +34,7 @@ import ritzlib.option
 import ritzlib.result
 import ritzlib.strview { StrView }
 import driver_abi.link { NetInfo, NetAddr }
-import driver_abi.wait { EVENT_DATA, WaitSource, WaitEvent, WaitRequest }
+import driver_abi.wait { EVENT_ATTACH, EVENT_DATA, WaitSource, WaitEvent, WaitRequest }
 
 # A usage error's exit status. A failed call exits with its errno's
 # magnitude instead (net_tool.fail).
@@ -122,6 +122,10 @@ pub fn wait_round()
 # so a datagram that arrived between the caller's empty net_recv_from and
 # this wait still wakes it. The caller calls libnet again either way; an
 # errno (the exchange is gone) shows up there as the peer's close.
+#
+# A wait also collects the caller's inbox records. A process that serves
+# (resolvd) gets an ATTACH that way while it waits on netd; the record is
+# kept for take_pending_attach, so no client's attach is lost.
 pub fn wait_data(handle: u64, deadline_ms: u64)
     var source: WaitSource = WaitSource { handle: handle, mask: EVENT_DATA, _pad: 0 }
     var event: WaitEvent = WaitEvent { handle: 0, bits: 0, grant: 0 }
@@ -129,7 +133,31 @@ pub fn wait_data(handle: u64, deadline_ms: u64)
         sources: @source, source_count: 1, out_cap: 1, out: @event,
         deadline: deadline_ms, out_count: 0, _pad: 0
     }
-    syscall1(SYS_SHM_WAIT, @&req as i64)
+    let r: i64 = syscall1(SYS_SHM_WAIT, @&req as i64)
+    if r == 2 and req.out_count == 1 and (event.bits & EVENT_ATTACH) != 0
+        keep_attach(event)
+
+# The inbox's capacity (harland INBOX_CAP): at most this many ATTACH
+# records can be outstanding, so the pending list never fills.
+const PENDING_ATTACH_CAP: i64 = 8
+
+var g_pending_attach: [8]WaitEvent      # PENDING_ATTACH_CAP
+var g_pending_attach_len: i64 = 0
+
+fn keep_attach(event: WaitEvent)
+    if g_pending_attach_len < PENDING_ATTACH_CAP
+        g_pending_attach[g_pending_attach_len] = event
+        g_pending_attach_len += 1
+
+# The oldest ATTACH record a wait_data collected, or None.
+pub fn take_pending_attach() -> Option<WaitEvent>
+    if g_pending_attach_len == 0
+        return None
+    let first: WaitEvent = g_pending_attach[0]
+    for i in 1..g_pending_attach_len
+        g_pending_attach[i - 1] = g_pending_attach[i]
+    g_pending_attach_len -= 1
+    Some(first)
 
 # Print the usage line on stderr and return the usage exit status.
 pub fn usage_error(usage: StrView) -> i32
