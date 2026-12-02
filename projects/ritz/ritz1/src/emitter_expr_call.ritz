@@ -2227,6 +2227,14 @@ fn try_emit_float_method(s: *EmitterState, e: *Expr) -> Option<i32>
     let adj: i32 = emit_float_select(s, ft, neg, lo, hi)
     Some(emit_float_trunc(s, ft, adj))
 
+# True for a local that is one pointer or reference to a Vec: `v: @Vec<T>`.
+fn local_points_at_vec(loc: *LocalVar) -> bool
+    let k: TypeKind = lv_var_type(loc)
+    if k != TypeKind.Ptr and k != TypeKind.Ref and k != TypeKind.MutRef
+        return false
+    let name: StrView = lv_name(loc)
+    lv_pointee_type(loc) == TypeKind.Struct and name.len > 4 and name.starts_with("Vec$")
+
 # `x`, `@a` (a: [N]T) or `@v` / `@&v` (v: Vec<T>) into a `Span<T>` parameter `p`:
 # build the Span from the array, or from `{ v.data, v.len }`.  `reg` is the
 # argument as emit_expr left it (`@v` is the ptrtoint of v's slot); any other
@@ -2242,6 +2250,14 @@ fn span_param_arg(s: *EmitterState, arg: *Expr, p: *Param, reg: i32) -> i32
         let arr_loc: *LocalVar = find_local_struct_name(s, arg.ident)
         if arr_loc != null and lv_var_type(arr_loc) == TypeKind.Array
             return emit_span_of_array(s, arr_loc, span_ty)
+        # `v` with `v: @Vec<T>` (or `*`, `@&`): `reg` is the Vec's address,
+        # an i64 except for `@&`, whose slot holds the `ptr` itself.
+        if arr_loc != null and local_points_at_vec(arr_loc)
+            var vec_ptr: i32 = reg
+            if lv_var_type(arr_loc) != TypeKind.MutRef
+                vec_ptr = next_reg(s)
+                format_into(s, "  %.{vec_ptr} = inttoptr i64 %.{reg} to ptr\n")
+            return emit_span_of_vec_ptr(s, lv_name(arr_loc), vec_ptr, span_ty)
     if arg == null or arg.kind != ExprKind.Unary
         return reg
     # AGAST #5403: `@[a, b]` / `@&[a, b]` is the literal's temporary.
@@ -2273,6 +2289,15 @@ fn span_param_arg(s: *EmitterState, arg: *Expr, p: *Param, reg: i32) -> i32
         if arr_loc2 != null and lv_var_type(arr_loc2) == TypeKind.Array
             span_array_elem_fits(s, arg, arr_loc2, span_ty)   # AGAST #2366
             return emit_span_of_array(s, arr_loc2, span_ty)
+    # `@make()` of a call that returns a Vec<T>: `reg` is the ptrtoint of the
+    # temporary's slot, which lives to the end of the statement.
+    let operand_kind: ExprKind = arg.operand.kind
+    if arg.op == OpKind.Addr and (operand_kind == ExprKind.Call or operand_kind == ExprKind.Method)
+        let tmp_ty: StrView = resolve_expr_struct_name(s, arg.operand)
+        if tmp_ty.len > 4 and tmp_ty.starts_with("Vec$")
+            let tmp_ptr: i32 = next_reg(s)
+            format_into(s, "  %.{tmp_ptr} = inttoptr i64 %.{reg} to ptr\n")
+            return emit_span_of_vec_ptr(s, tmp_ty, tmp_ptr, span_ty)
     # AGAST #2305: `@G`, `@h.a`, `@*p`.
     let placed: i32 = emit_span_of_addr_place(s, arg, span_ty)
     if placed != 0
@@ -2871,6 +2896,19 @@ fn method_recv_resolve(s: *EmitterState, e: *Expr, recv: *Expr, r: *MethodRecv)
                 method_recv_deref(s, e, recv, r)
     method_recv_ptr_ptr(s, e, recv, r)
 
+# `modes[k].name()` with `modes: Vec<E>` or a Span of a user enum E: the
+# element's address is the receiver, as a struct element's is.  False, having
+# emitted nothing, when `recv` is no such element.
+fn emit_enum_through_receiver(s: *EmitterState, recv: *Expr, r: *MethodRecv) -> bool
+    match emit_through_enum_elem_ptr(s, recv)
+        Some(ep) =>
+            r.type_name = ep.name
+            r.receiver_reg = ep.reg
+            r.recv_is_ptr_of_ptr = false
+            r.recv_levels = 0
+            true
+        None => false
+
 # An element receiver, `recv` an ExprKind.Index: its address is the receiver
 # wherever the element is a place.
 fn method_recv_index(s: *EmitterState, e: *Expr, recv: *Expr, r: *MethodRecv)
@@ -2893,6 +2931,8 @@ fn method_recv_index(s: *EmitterState, e: *Expr, recv: *Expr, r: *MethodRecv)
             None => pass
         r.recv_is_ptr_of_ptr = false
         r.recv_levels = 0
+    else if emit_enum_through_receiver(s, recv, r)
+        return
     else if nd_struct_leaf(s, recv) != null
         # AGAST #3306: `g[i][j].m()` over an N-D `[..]S` (local, global,
         # field, plane pointer): the element's address is the receiver, as

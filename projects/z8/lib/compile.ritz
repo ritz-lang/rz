@@ -36,7 +36,7 @@ import ritzlib.float { float_bits }
 
 import lib.ast {
     Ast, Node, NodeId, BinOp, UnOp, UpdateOp, UpdateFixity, AssignOp,
-    VarKind, FunctionKind, FunctionData, ForData
+    VarKind, FunctionKind, ChildRun
 }
 import lib.bytecode {
     Opcode, Insn, Function, FrameShape, SourceSpan, PatchError,
@@ -175,7 +175,7 @@ pub fn compile_function(ast: @Ast, function_id: NodeId) -> Result<CompiledProgra
         Some(found) => found
         None => return Err(CompileError.MissingBinding("function"))
     match node
-        Function(_) =>
+        Function(_, _, _, _) =>
             var compiler: Compiler = compiler_new(ast)
             let entry: i64 = compiler.compile_nested(function_id, 0)?
             let compiled: Vec<Function> = compiler.functions
@@ -361,7 +361,7 @@ impl Compiler
         match self.ast.node(id)
             Some(node) =>
                 match node
-                    Function(_) =>
+                    Function(_, _, _, _) =>
                         return Ok(())
                     VariableDeclaration(kind, _) =>
                         if kind == VarKind.Var
@@ -401,15 +401,22 @@ impl Compiler
     fn compile_nested(self: @&Compiler, id: NodeId, depth: i64) -> Result<i64, CompileError>
         if depth > MAX_COMPILE_DEPTH
             return Err(CompileError.DepthCap)
-        let data: FunctionData = match self.ast.node(id)
+        match self.ast.node(id)
             Some(node) =>
                 match node
-                    Function(found) => found
-                    _ => return Err(CompileError.UnsupportedNode("a non-function closure"))
+                    Function(kind, _, params, body) =>
+                        self.compile_function_node(id, kind, params, body, depth)
+                    _ => Err(CompileError.UnsupportedNode("a non-function closure"))
             None =>
-                return Err(CompileError.MissingBinding("a function node"))
+                Err(CompileError.MissingBinding("a function node"))
+
+    # Compile Function node `id`, of `kind` with `param_run` and `body`, into a
+    # new table entry and return its index.
+    fn compile_function_node(self: @&Compiler, id: NodeId, kind: FunctionKind,
+                             param_run: ChildRun, body: NodeId,
+                             depth: i64) -> Result<i64, CompileError>
         var params: Vec<StrView> = vec_new<StrView>()
-        for at in 0..data.params.count
+        for at in 0..param_run.count
             let param_id: NodeId = match self.ast.child(id, at)
                 Some(found) => found
                 None => return Err(CompileError.MissingBinding("a parameter"))
@@ -422,8 +429,8 @@ impl Compiler
                     return Err(CompileError.MissingBinding("a parameter name"))
         let index: i64 = self.functions.len
         self.functions.push(placeholder_function(self.ast))
-        let is_arrow: bool = data.kind == FunctionKind.Arrow
-        self.compile_function_body(index, @params, data.body, is_arrow, depth)?
+        let is_arrow: bool = kind == FunctionKind.Arrow
+        self.compile_function_body(index, @params, body, is_arrow, depth)?
         Ok(index)
 
     # Emit one function's prologue and body, then store it in the table.
@@ -542,8 +549,8 @@ impl Compiler
         match self.ast.node(id)
             Some(node) =>
                 match node
-                    Function(data) =>
-                        if data.kind == FunctionKind.Declaration
+                    Function(kind, _, _, _) =>
+                        if kind == FunctionKind.Declaration
                             return Ok(())
                         self.compile_statement(id, depth)
                     _ =>
@@ -561,9 +568,9 @@ impl Compiler
                         match kind
                             Var => pass
                             Let | Const => self.collect_lexical_names(id, kind, decls)?
-                    Function(data) =>
-                        if data.kind == FunctionKind.Declaration
-                            match data.name
+                    Function(kind, name_opt, _, _) =>
+                        if kind == FunctionKind.Declaration
+                            match name_opt
                                 Some(name) =>
                                     decls.push(LexDecl {
                                         name: name,
@@ -651,19 +658,19 @@ impl Compiler
                 self.compile_while(test, body, depth)
             DoWhile(body, test) =>
                 self.compile_do_while(body, test, depth)
-            For(data) =>
-                self.compile_for(id, data, depth)
+            For(init, test, update, body) =>
+                self.compile_for(init, test, update, body, depth)
             Return(value) =>
                 self.compile_return(value, depth)
-            Function(data) =>
-                match data.kind
+            Function(kind, _, _, _) =>
+                match kind
                     Declaration =>
                         Ok(())
                     Expression | Arrow =>
                         self.compile_expression_statement(id, depth)
             Throw(_) =>
                 Err(CompileError.UnsupportedNode("throw"))
-            Try(_) =>
+            Try(_, _, _) =>
                 Err(CompileError.UnsupportedNode("try"))
             Catch(_, _) =>
                 Err(CompileError.UnsupportedNode("catch"))
@@ -819,11 +826,12 @@ impl Compiler
         Ok(())
 
     # Compile a `for` loop: init, then test, body, update back to the test.
-    fn compile_for(self: @&Compiler, id: NodeId, data: ForData,
+    fn compile_for(self: @&Compiler, init: Option<NodeId>, test: Option<NodeId>,
+                   update: Option<NodeId>, body: NodeId,
                    depth: i64) -> Result<(), CompileError>
         let scope_base: i64 = self.scopes.len
         var pushed_scope: bool = false
-        match data.init
+        match init
             Some(init_id) =>
                 match self.ast.node(init_id)
                     Some(init_node) =>
@@ -844,7 +852,7 @@ impl Compiler
                 pass
         let test_at: i64 = self.pc()
         var test_jump: i64 = -1
-        match data.test
+        match test
             Some(test_id) =>
                 let base: i64 = self.reg_base()
                 let test_reg: i64 = self.compile_expression(test_id, depth + 1)?
@@ -852,8 +860,8 @@ impl Compiler
                 self.release(base)
             None =>
                 pass
-        self.compile_statement(data.body, depth + 1)?
-        match data.update
+        self.compile_statement(body, depth + 1)?
+        match update
             Some(update_id) =>
                 self.compile_expression_statement(update_id, depth + 1)?
             None =>
@@ -949,7 +957,7 @@ impl Compiler
                 self.compile_object(id, depth)
             Conditional(test, consequent, alternate) =>
                 self.compile_conditional(test, consequent, alternate, depth)
-            Function(_) =>
+            Function(_, _, _, _) =>
                 let function_index: i64 = self.compile_nested(id, depth + 1)?
                 let dst: i64 = self.alloc(1)?
                 self.emit2(Opcode.MakeClosure, dst, function_index)?
@@ -973,7 +981,7 @@ impl Compiler
                 Err(CompileError.UnsupportedNode("a statement in expression position"))
             If(_, _, _) =>
                 Err(CompileError.UnsupportedNode("a statement in expression position"))
-            For(_) =>
+            For(_, _, _, _) =>
                 Err(CompileError.UnsupportedNode("a statement in expression position"))
             While(_, _) =>
                 Err(CompileError.UnsupportedNode("a statement in expression position"))
@@ -983,7 +991,7 @@ impl Compiler
                 Err(CompileError.UnsupportedNode("a statement in expression position"))
             Throw(_) =>
                 Err(CompileError.UnsupportedNode("a statement in expression position"))
-            Try(_) =>
+            Try(_, _, _) =>
                 Err(CompileError.UnsupportedNode("a statement in expression position"))
             Catch(_, _) =>
                 Err(CompileError.UnsupportedNode("a statement in expression position"))
