@@ -604,12 +604,12 @@ def test_ritz1_already_working_forms(ritz1_bin, tmp_path, name):
 
 @pytest.mark.integration
 def test_ritz1_ptr_let_from_addr_is_not_cast_again(ritz1_bin, tmp_path):
-    """`@s` is already i64: the `*S` let must not add a second ptrtoint."""
+    """`@s` is the slot's `ptr`, which a `*S` let stores with no cast."""
     comp, ll = _compile("ritz1_bootstrap", tmp_path, "addr_ir", WORKING["let_from_addr"])
     assert comp.returncode == 0, comp.stdout[-2000:]
-    main_ir = ll.read_text().split("define i32 @main", 1)[1]
-    assert main_ir.count("ptrtoint ptr") == 1, main_ir  # the `@s` itself
-    assert "#1652" not in main_ir, main_ir
+    main_ir = ll.read_text().split("define i32 @main", 1)[1].split("\n}", 1)[0]
+    assert "ptrtoint" not in main_ir, main_ir
+    assert "inttoptr" not in main_ir, main_ir
 
 
 @pytest.mark.integration

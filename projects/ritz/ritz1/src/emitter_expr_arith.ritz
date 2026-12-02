@@ -291,12 +291,11 @@ fn emit_binary_op(s: *EmitterState, e: *Expr) -> i32
     var left_reg: i32 = emit_expr(s, e.left)
     var right_reg: i32 = emit_expr(s, e.right)
 
-    # AGAST #1754: `p == s` with `p: *S` (i64) and `s: @&S` (`ptr`) -- the
-    # compares below are all `icmp ... i64`, so bring a `ptr` operand into
-    # the i64 value model.  A no-op for every non-`ptr` operand.
-    if is_compare(e.op)
-        left_reg = ptr_value_to_i64(s, e.left, left_reg)
-        right_reg = ptr_value_to_i64(s, e.right, right_reg)
+    # A compare of addresses is an `icmp` of the two `ptr`s.
+    if is_compare(e.op) and compares_addresses(s, e, left_reg, right_reg)
+        let lp: i32 = reg_as_ptr(s, left_reg)
+        let rp: i32 = reg_as_ptr(s, right_reg)
+        return emit_ptr_compare(s, e, lp, rp)
 
     # AGAST #1660: a unit-enum operand is a `%Kind = { i8 }` aggregate, not
     # an i64 (`k == Kind.A`, `e.kind != c`, `x == y` on enum params).
@@ -306,23 +305,26 @@ fn emit_binary_op(s: *EmitterState, e: *Expr) -> i32
         left_reg = unit_enum_tag_to_i64(s, e.left, left_reg)
         right_reg = unit_enum_tag_to_i64(s, e.right, right_reg)
 
+    # Integer work on a pointer operand (`n + p`, `p - q`) reads its address.
+    right_reg = reg_int_value(s, right_reg)
+    if not is_ptr_arith
+        left_reg = reg_int_value(s, left_reg)
+
     # For pointer arithmetic, scale the offset
     var scaled_right: i32 = right_reg
     if is_ptr_arith and ptr_elem_size > 1
         scaled_right = next_reg(s)
         format_into(s, "  %.{scaled_right} = mul i64 %.{right_reg}, {ptr_elem_size}\n")
 
-    # For pointer arithmetic, emit as `getelementptr i8` to preserve LLVM
-    # pointer provenance (prevents -O2 mis-optimization of inttoptr-derived
-    # stores). Result is ptrtoint'd back to i64 for the unified value model.
+    # Pointer arithmetic is a `getelementptr i8`, which keeps the pointer's
+    # provenance; its result is the `ptr` it computes.
     if is_ptr_arith
         # Convert left i64 → ptr.  AGAST #2554: an `@&T` / `@&[N]T` operand
         # (a param, an `@&` local, `@&v`) is already a `ptr`, and an
         # inttoptr of it is invalid IR; use it as is.
         var left_as_ptr: i32 = left_reg
-        if not expr_is_ptr_valued(s, e.left)
-            left_as_ptr = next_reg(s)
-            format_into(s, "  %.{left_as_ptr} = inttoptr i64 %.{left_reg} to ptr\n")
+        if reg_ty(s, left_reg) == RegTy.Int or not expr_is_ptr_valued(s, e.left)
+            left_as_ptr = reg_as_ptr(s, left_reg)
 
         # For SUB, negate the scaled offset
         var offset_reg: i32 = scaled_right
@@ -334,9 +336,7 @@ fn emit_binary_op(s: *EmitterState, e: *Expr) -> i32
         let gep_reg: i32 = next_reg(s)
         format_into(s, "  %.{gep_reg} = getelementptr i8, ptr %.{left_as_ptr}, i64 %.{offset_reg}\n")
 
-        # ptrtoint back to i64 (unified value model)
-        let ptr_result: i32 = ir_ptrtoint_i64(s.ir.out, @s.fcx.reg_counter, gep_reg)
-        return ptr_result
+        return gep_reg
 
     # Float arithmetic / comparison dispatch.  When either operand is a
     # float, route through fadd/fsub/fmul/fdiv/fcmp (or the fmod helper) instead of i64 ops.
@@ -548,6 +548,34 @@ fn float_binop_opcode(op: OpKind) -> StrView
         OpKind.Unset | OpKind.Mod | OpKind.And | OpKind.Or | OpKind.BitAnd | OpKind.BitOr | OpKind.BitXor | OpKind.Shl | OpKind.Shr | OpKind.Neg | OpKind.Not | OpKind.Deref | OpKind.Addr | OpKind.BitNot | OpKind.AddrMut | OpKind.AddWrap | OpKind.SubWrap | OpKind.MulWrap => no_name()
 
 # `==`, `!=`, `<`, `>`, `<=`, `>=`: the ops whose result is an i1.
+# True when either side of the compare `e` (its values `l`, `r`) is a `ptr`.
+fn compares_addresses(s: *EmitterState, e: *Expr, l: i32, r: i32) -> bool
+    if reg_is_ptr(s, l) or reg_is_ptr(s, r)
+        return true
+    expr_is_ptr_valued(s, e.left) or expr_is_ptr_valued(s, e.right)
+
+# `icmp` of the `ptr`s `l` and `r` for the compare `e`: the i1.  A failing
+# `assert` prints the two as integers.
+fn emit_ptr_compare(s: *EmitterState, e: *Expr, l: i32, r: i32) -> i32
+    if e == s.fcx.assert_cap_expr
+        s.fcx.assert_cap_l = reg_as_i64(s, l)
+        s.fcx.assert_cap_r = reg_as_i64(s, r)
+        s.fcx.assert_cap_ok = 1
+    let result: i32 = next_reg(s)
+    format_into(s, "  %.{result} = icmp {ptr_icmp_pred(e.op)} ptr %.{l}, %.{r}\n")
+    result
+
+# The `icmp` predicate of compare `op` over addresses, which order unsigned.
+fn ptr_icmp_pred(op: OpKind) -> StrView
+    match op
+        OpKind.Eq => "eq"
+        OpKind.Ne => "ne"
+        OpKind.Lt => "ult"
+        OpKind.Gt => "ugt"
+        OpKind.Le => "ule"
+        OpKind.Ge => "uge"
+        _ => no_name()
+
 fn is_compare(op: OpKind) -> bool
     op == OpKind.Eq or op == OpKind.Ne or op == OpKind.Lt or op == OpKind.Gt or op == OpKind.Le or op == OpKind.Ge
 
@@ -687,17 +715,16 @@ fn ref_arith_pointee(s: *EmitterState, x: *Expr) -> String
     name
 
 # AGAST #2928: `q - p` on two pointers, as an i64 count of elements.  Both
-# sides come into the i64 value model (an `@&T` operand is a `ptr`, #1754),
-# and the byte distance divides by the left's stride (plain sdiv, as ritz0:
-# `exact` would make an unaligned pair poison).
+# addresses are read as integers; the byte distance divides by the left's
+# stride (plain sdiv, as ritz0: `exact` would make an unaligned pair poison).
 fn emit_ptr_distance(s: *EmitterState, e: *Expr) -> i32
     if refuse_mixed_ptr_distance(s, e)
         return 0   # AGAST #2957
     var stride: i64 = ptr_operand_stride(s, e.left)
     if stride <= 0
         stride = 1
-    let l: i32 = ptr_value_to_i64(s, e.left, emit_expr(s, e.left))
-    let r: i32 = ptr_value_to_i64(s, e.right, emit_expr(s, e.right))
+    let l: i32 = reg_int_value(s, emit_expr(s, e.left))
+    let r: i32 = reg_int_value(s, emit_expr(s, e.right))
     let bytes: i32 = next_reg(s)
     format_into(s, "  %.{bytes} = sub i64 %.{l}, %.{r}\n")
     if stride == 1
@@ -788,9 +815,8 @@ fn if_arm_names_pointee(s: *EmitterState, op: *Expr) -> bool
     false
 
 # AGAST #1488: the address of an lvalue, as a `ptr` register, or -1 when
-# `op` is not an lvalue this emitter can address.  Shared by `@` (OpKind.Addr,
-# which ptrtoints the result to the i64 value model) and `@&` (OpKind.AddrMut,
-# which yields the ptr itself).  Before #1488 these shapes lived inline in
+# `op` is not an lvalue this emitter can address.  Shared by `@` (OpKind.Addr)
+# and `@&` (OpKind.AddrMut); both yield the `ptr` itself.  Before #1488 these shapes lived inline in
 # OpKind.Addr only, and `@&` handled nothing but a bare local, so `@&s.field`,
 # `@&p.a.b`, `@&arr[i].f` and `@&g` were all "cannot take mutable address".
 # Emits no diagnostic of its own: the caller reports the failure.
@@ -1008,7 +1034,7 @@ pub fn emit_lvalue_ptr_impl(s: *EmitterState, op: *Expr) -> Option<i32>
         var ei_deref: Expr
         elem_index_as_deref(s, op, @ei_sum, @ei_deref)
         let ei_val: i32 = emit_expr(s, @ei_sum)
-        let ei_ptr: i32 = ir_inttoptr_ptr(s.ir.out, @s.fcx.reg_counter, ei_val)
+        let ei_ptr: i32 = reg_as_ptr(s, ei_val)
         return Some(ei_ptr)
     # AGAST #3145: `@x[lo..hi]` is no element, so it has no address.
     if op.kind == ExprKind.Index and op.right != null and op.right.kind == ExprKind.Range
@@ -1079,7 +1105,7 @@ pub fn emit_lvalue_ptr_impl(s: *EmitterState, op: *Expr) -> Option<i32>
         let deref_addr: i32 = emit_expr(s, op.operand)
         if deref_operand_is_ptr(s, op.operand)
             return Some(deref_addr)
-        let deref_ptr: i32 = ir_inttoptr_ptr(s.ir.out, @s.fcx.reg_counter, deref_addr)
+        let deref_ptr: i32 = reg_as_ptr(s, deref_addr)
         return Some(deref_ptr)
     None
 
@@ -1126,7 +1152,7 @@ fn lvalue_ptr_of_index(s: *EmitterState, op: *Expr) -> Option<i32>
         var th: ThroughIndex
         index_through_fill(s, op, through_spill(s, through), @th)
         let th_val: i32 = emit_expr(s, @th.sum)
-        let th_ptr: i32 = ir_inttoptr_ptr(s.ir.out, @s.fcx.reg_counter, th_val)
+        let th_ptr: i32 = reg_as_ptr(s, th_val)
         return Some(th_ptr)
     # AGAST #2321: ritz0 lowers this at stride `[N]T`, past the end of the
     # array, against its own read; ritz1 stepped by a byte.  Neither (#2330).
@@ -1143,7 +1169,7 @@ fn lvalue_ptr_of_index(s: *EmitterState, op: *Expr) -> Option<i32>
         var pf_deref: Expr
         elem_index_as_deref(s, op, @pf_sum, @pf_deref)
         let pf_val: i32 = emit_expr(s, @pf_sum)
-        let pf_ptr: i32 = ir_inttoptr_ptr(s.ir.out, @s.fcx.reg_counter, pf_val)
+        let pf_ptr: i32 = reg_as_ptr(s, pf_val)
         return Some(pf_ptr)
     # Handle @arr[i] - address of array element
     match op.left.kind
@@ -1437,13 +1463,11 @@ fn emit_unary_deref(s: *EmitterState, e: *Expr) -> i32
     if lent_scalar_ident(s, e.operand) != null
         return emit_expr(s, e.operand)
     let addr: i32 = emit_expr(s, e.operand)
-    # Convert i64 address to ptr.  AGAST #1644: a TypeKind.MutRef local
-    # (`x: @&T`) already loads as `ptr`, so casting it is invalid IR.
-    # Mirrors the `*x = v` store path (AGAST #173).
+    # An address held as an integer (`*(n as *T)` folded) is cast; a
+    # pointer is used as it is, as the `*x = v` store path does.
     var ptr: i32 = addr
     if not deref_operand_is_ptr(s, e.operand)
-        ptr = next_reg(s)
-        format_into(s, "  %.{ptr} = inttoptr i64 %.{addr} to ptr\n")
+        ptr = reg_as_ptr(s, addr)
     # AGAST #1505: a pointee statically known to be a struct loads that
     # struct, whatever get_expr_type guessed (it reports TypeKind.I64 for a
     # let-local `*S` and TypeKind.U8 for an unrecorded `*S` field pointee).
@@ -1522,13 +1546,15 @@ fn emit_unary_deref(s: *EmitterState, e: *Expr) -> i32
                 let result: i32 = next_reg(s)
                 emit_load_into(s, "i64", result, ptr)
                 return result
+            else if ty_is_value_ptr(deref_type)
+                return emit_load_ptr(s, ptr)
             else
                 # Default: load i64
                 let result: i32 = next_reg(s)
                 emit_load_into(s, "i64", result, ptr)
                 return result
 
-# `@x`: its address, in the i64 value model.
+# `@x`: its address, as a `ptr`.
 fn emit_unary_addr(s: *EmitterState, e: *Expr) -> i32
     if const_scalar_addr_refused(s, e)
         return 0
@@ -1536,9 +1562,7 @@ fn emit_unary_addr(s: *EmitterState, e: *Expr) -> i32
     let addr_ptr: i32 = emit_lvalue_ptr(s, e.operand).unwrap_or(-1)
     own_lend_temps(s, e.operand, lend_from)   # AGAST #3050
     if addr_ptr >= 0
-        # `@expr` is an i64 in ritz1's value model.
-        let result: i32 = ir_ptrtoint_i64(s.ir.out, @s.fcx.reg_counter, addr_ptr)
-        return result
+        return addr_ptr
     emit_ir_error_sv(s, e.span, "cannot take address")
     return 0
 

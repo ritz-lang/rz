@@ -600,12 +600,12 @@ fn fmt_materialize(s: *EmitterState, e: *Expr, ft: *FmtType, span: SrcSpan) -> *
             add_local_full(s, name, slot, TypeKind.MutRef, ft.name, ty_from_name(ft.name), 0, TypeKind.Void)
         TypeKind.Ref | TypeKind.Ptr | TypeKind.PtrPtr =>
             alloca_at(s, slot, "i64", "print receiver (ref/ptr)")
-            format_into(s, "  store i64 %.{v}, ptr %.{slot}\n")
+            emit_store_typed(s, "i64", v, slot)
             add_local_full(s, name, slot, ft.kind, ft.name, receiver_pointee(ft), 0, TypeKind.Void)
         TypeKind.F32 | TypeKind.F64 =>
             let mem: StrView = ty_mem_llvm(ft.kind)
             alloca_at(s, slot, mem, "print receiver (float)")
-            format_into(s, "  store {mem} %.{v}, ptr %.{slot}\n")
+            emit_store_typed(s, mem, v, slot)
             add_local(s, name, slot, ft.kind)
         _ =>
             materialize_int(s, v, slot, ft.kind)
@@ -630,13 +630,13 @@ fn materialize_int(s: *EmitterState, v: i32, slot: i32, kind: TypeKind)
     let bits: i32 = ty_int_bits(kind)
     if bits == 0 or bits == 64
         alloca_at(s, slot, "i64", "print receiver")
-        format_into(s, "  store i64 %.{v}, ptr %.{slot}\n")
+        emit_store_typed(s, "i64", v, slot)
         return
     let mem: StrView = ty_mem_llvm(kind)
     let t: i32 = next_reg(s)
     format_into(s, "  %.{t} = trunc i64 %.{v} to {mem}\n")
     alloca_at(s, slot, mem, "print receiver (narrow int)")
-    format_into(s, "  store {mem} %.{t}, ptr %.{slot}\n")
+    emit_store_typed(s, mem, t, slot)
 
 # ---- Writers -------------------------------------------------------------
 
@@ -723,7 +723,7 @@ fn fmt_explicit_writer(s: *EmitterState, writer_expr: *Expr, sink: *PrintSink, s
     alloca_at(s, slot, "ptr", "write/writeln Writer")
     var wp: i32 = v
     if t != TypeKind.MutRef
-        wp = ir_inttoptr_ptr(s.ir.out, @s.fcx.reg_counter, v)
+        wp = reg_as_ptr(s, v)
     format_into(s, "  store ptr %.{wp}, ptr %.{slot}\n")
     let name: StrView = fmt_name("wptr")
     add_local_struct(s, name, slot, TypeKind.MutRef, writer_type())
@@ -850,7 +850,7 @@ fn writer_write(s: *EmitterState, sink: *PrintSink, ptr: i32, len: i32) -> i32
     format_into(s, "  %.{sp} = getelementptr %Writer, ptr %.{w}, i32 0, i32 {isink}\n")
     let sf: i32 = next_reg(s)
     format_into(s, "  %.{sf} = load ptr, ptr %.{sp}\n")
-    let di: i32 = ir_ptrtoint_i64(s.ir.out, @s.fcx.reg_counter, ptr)
+    let di: i32 = reg_as_i64(s, ptr)
     let got: i32 = next_reg(s)
     format_into(s, "  %.{got} = call i64 %.{sf}(ptr %.{w}, i64 %.{di}, i64 %.{len})\n")
     let lp: i32 = next_reg(s)
@@ -895,7 +895,7 @@ fn fmt_strview_parts(s: *EmitterState, e: *Expr, view: ViewOf) -> ByteRegs
     let ty: String = ir_name(view.name)
     var v: i32 = 0
     if view.form == ViewForm.Pointer
-        let p: i32 = ir_inttoptr_ptr(s.ir.out, @s.fcx.reg_counter, emit_expr(s, e))
+        let p: i32 = reg_as_ptr(s, emit_expr(s, e))
         v = next_reg(s)
         format_into(s, "  %.{v} = load %{ty.as_view()}, ptr %.{p}\n")
     else
@@ -913,7 +913,7 @@ fn view_fields(s: *EmitterState, ty: StrView, v: i32) -> ByteRegs
 # A NUL-terminated pointer (an i64 value): strlen, then one write. The
 # strlen helper is emit_format_helpers' (`i64 @__ritz_fmt_strlen(ptr)`).
 fn fmt_write_cstr(s: *EmitterState, sink: *PrintSink, v: i32) -> i32
-    let p: i32 = ir_inttoptr_ptr(s.ir.out, @s.fcx.reg_counter, v)
+    let p: i32 = reg_as_ptr(s, v)
     let n: i32 = next_reg(s)
     format_into(s, "  %.{n} = call i64 @__ritz_fmt_strlen(ptr %.{p})\n")
     s.ir.fmt_helpers_used = 1
@@ -943,8 +943,7 @@ fn fmt_intrinsic_display(s: *EmitterState, sink: *PrintSink, e: *Expr, ft: *FmtT
     let v: i32 = emit_expr(s, e)
     if ft.kind != TypeKind.MutRef
         return Some(fmt_write_cstr(s, sink, v))
-    let vi: i32 = next_reg(s)
-    format_into(s, "  %.{vi} = ptrtoint ptr %.{v} to i64\n")
+    let vi: i32 = reg_as_i64(s, v)
     Some(fmt_write_cstr(s, sink, vi))
 
 # ---- Dispatch ------------------------------------------------------------
@@ -1354,8 +1353,8 @@ fn emit_line_flush_helper(s: *EmitterState)
 
 # The implicit print Writer's sink: append through @__ritz_fmt_line_push,
 # so a Display method writes into the print's line buffer, not the fd
-# (AGAST #5054). The sink's `*u8` is an i64 in ritz1's value model, so the
-# data arrives pointer-as-int and is inttoptr'd.
+# (AGAST #5054). The helper takes the sink's `*u8` as an i64 and
+# inttoptr's it.
 fn emit_line_sink_helper(s: *EmitterState)
     let st: *StructDef = find_struct(s, writer_type())
     if st == null
@@ -2028,14 +2027,9 @@ fn fmt_push_span(s: *EmitterState, k: *FmtSink, data: i32, len: PushLen)
 # `ptr` register.
 fn fmt_push_pair(s: *EmitterState, k: *FmtSink, data: i32, len: PushLen)
     let p2: *Param = k.fn_def.params.next
-    var d: i32 = data
-    if p2.param_type != TypeKind.MutRef
-        # A `*u8` param is an i64 in ritz1's signatures.
-        d = next_reg(s)
-        format_into(s, "  %.{d} = ptrtoint ptr %.{data} to i64\n")
     fmt_push_call_open(s, k)
     emit_param_llvm_type(s, p2)
-    format_into(s, " %.{d}, ")
+    format_into(s, " %.{data}, ")
     emit_param_llvm_type(s, p2.next)
     format_into(s, " ")
     fmt_push_len(s, len)
@@ -2091,7 +2085,7 @@ fn fmt_push_view(s: *EmitterState, k: *FmtSink, e: *Expr, view: ViewOf)
     let ty: String = ir_name(view.name)
     var v: i32 = emit_expr(s, e)
     if view.form == ViewForm.Pointer
-        let p: i32 = i64_value_to_ptr(s, e, v)
+        let p: i32 = reg_as_ptr(s, v)
         let agg: i32 = next_reg(s)
         format_into(s, "  %.{agg} = load %{ty.as_view()}, ptr %.{p}\n")
         v = agg
@@ -2113,7 +2107,7 @@ fn fmt_push_bool(s: *EmitterState, k: *FmtSink, e: *Expr)
 # Append the NUL-terminated bytes a pointer value points at.
 fn fmt_push_cstr(s: *EmitterState, k: *FmtSink, e: *Expr)
     let v: i32 = emit_expr(s, e)
-    let sp: i32 = i64_value_to_ptr(s, e, v)
+    let sp: i32 = reg_as_ptr(s, v)
     let sn: i32 = next_reg(s)
     format_into(s, "  %.{sn} = call i64 @__ritz_fmt_strlen(ptr %.{sp})\n")
     s.ir.fmt_helpers_used = 1
@@ -2194,7 +2188,7 @@ pub fn emit_format_into(s: *EmitterState, e: *Expr) -> i32
 
     let v: i32 = emit_expr(s, sink)
     let callee_ir: String = push_bytes_ir_name(s, tn, fd)
-    var k: FmtSink = FmtSink { recv: i64_value_to_ptr(s, sink, v), callee: callee_ir.as_view(), fn_def: fd, span: span }
+    var k: FmtSink = FmtSink { recv: reg_as_ptr(s, v), callee: callee_ir.as_view(), fn_def: fd, span: span }
     emit_format_literal(s, @k, lit)
 
 # The helpers fmt_push_value calls. Emitted once, after the functions, by a

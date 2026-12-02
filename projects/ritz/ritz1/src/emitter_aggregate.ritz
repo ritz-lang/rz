@@ -32,7 +32,7 @@ pub fn emit_array_ptr_value(s: *EmitterState, e: *Expr) -> i32
     if loc != null
         return emit_array_ptr_base(s, loc)
     let val: i32 = emit_expr(s, e)
-    let ptr: i32 = ir_inttoptr_ptr(s.ir.out, @s.fcx.reg_counter, val)
+    let ptr: i32 = reg_as_ptr(s, val)
     ptr
 
 # The address of the place array_place_shape recognised in `value`.
@@ -711,19 +711,15 @@ pub fn emit_array_fill_into(s: *EmitterState, base_reg: i32, arr_size: i32, elem
         fill_narrow = ir_trunc_i64_i16(s.ir.out, @s.fcx.reg_counter, fill_val_reg)
     else if ty_int_bits(elem_ty) == 32
         fill_narrow = ir_trunc_i64_i32(s.ir.out, @s.fcx.reg_counter, fill_val_reg)
-    else if ty_is_ptr(elem_ty) == 1
-        # AGAST #3029: `@&x` is a `ptr` already
-        if not expr_is_ptr_valued(s, fill_val)
-            fill_narrow = ir_inttoptr_ptr(s.ir.out, @s.fcx.reg_counter, fill_val_reg)
-    else if elem_ty == TypeKind.Ref or elem_ty == TypeKind.MutRef
-        fill_narrow = ptr_value_to_i64(s, fill_val, fill_val_reg)   # AGAST #2369: an `[N]@&T` holds i64s
+    else if ty_is_value_ptr(elem_ty)
+        fill_narrow = reg_as_ptr(s, fill_val_reg)
     if arr_size <= 16
         # Small N: unroll for simple straight-line IR.
         var fi: i32 = 0
         while fi < arr_size
             let fep: i32 = next_reg(s)
             format_into(s, "  %.{fep} = getelementptr [{arr_size} x {elem_llvm}], ptr %.{base_reg}, i64 0, i64 {fi}\n")
-            format_into(s, "  store {elem_llvm} %.{fill_narrow}, ptr %.{fep}\n")
+            emit_store_typed(s, elem_llvm, fill_narrow, fep)
             fi = fi + 1
         return
     # Larger N: real LLVM loop with i32 induction var on stack.
@@ -733,7 +729,7 @@ pub fn emit_array_fill_into(s: *EmitterState, base_reg: i32, arr_size: i32, elem
     format_into(s, "  %.{cur} = load i32, ptr %.{idx}\n")
     let ep: i32 = next_reg(s)
     format_into(s, "  %.{ep} = getelementptr [{arr_size} x {elem_llvm}], ptr %.{base_reg}, i32 0, i32 %.{cur}\n")
-    format_into(s, "  store {elem_llvm} %.{fill_narrow}, ptr %.{ep}\n")
+    emit_store_typed(s, elem_llvm, fill_narrow, ep)
     array_fill_loop_close(s, lp, cur)
 
 # Write the array literal `lit` (`[a, b, ..]`) element by element into the
@@ -777,7 +773,7 @@ pub fn emit_array_lit_into(s: *EmitterState, base_reg: i32, arr_size: i32, elem_
         else
             format_into(s, "  %.{elem_ptr} = getelementptr [{arr_size} x {elem_llvm}], ptr %.{base_reg}, i64 0, i64 {idx}\n")
             let stored: i32 = emit_array_lit_elem_narrow(s, it, val_reg, elem_ty, elem_llvm)
-            format_into(s, "  store {elem_llvm} %.{stored}, ptr %.{elem_ptr}\n")
+            emit_store_typed(s, elem_llvm, stored, elem_ptr)
         idx = idx + 1
         it = it.next
 
@@ -804,14 +800,8 @@ pub fn emit_array_lit_addr(s: *EmitterState, e: *Expr) -> Option<i32>
 fn emit_array_lit_elem_narrow(s: *EmitterState, it: *Expr, val_reg: i32, elem_ty: TypeKind, elem_llvm: StrView) -> i32
     if array_elem_typed_scalar(elem_ty)
         return emit_field_elem_narrow(s, val_reg, elem_ty, it)
-    if ty_is_ptr(elem_ty) == 1
-        if expr_is_ptr_valued(s, it)
-            return val_reg   # AGAST #3029: `@&x` is a `ptr` already
-        let as_ptr: i32 = next_reg(s)
-        format_into(s, "  %.{as_ptr} = inttoptr i64 %.{val_reg} to ptr\n")
-        return as_ptr
-    if elem_ty == TypeKind.Ref or elem_ty == TypeKind.MutRef
-        return ptr_value_to_i64(s, it, val_reg)   # AGAST #2369: an `[N]@&T` holds i64s
+    if ty_is_value_ptr(elem_ty)
+        return reg_as_ptr(s, val_reg)
     if ty_int_in(elem_ty, 8, 32) == 1
         let narrowed: i32 = next_reg(s)
         format_into(s, "  %.{narrowed} = trunc i64 %.{val_reg} to {elem_llvm}\n")
@@ -847,7 +837,7 @@ pub fn emit_struct_lit_array_fill_field(s: *EmitterState, st: *StructDef, field_
 
 # `  store <ty> %.{val}, ptr %.{field_ptr}`: a struct-literal field's store.
 fn struct_lit_field_put(s: *EmitterState, ty: StrView, val: i32, field_ptr: i32)
-    format_into(s, "  store {ty} %.{val}, ptr %.{field_ptr}\n")
+    emit_store_typed(s, ty, val, field_ptr)
 
 # The i64 value `val_reg` truncated to `ty` (a narrow integer or bool field)
 # and stored.
@@ -912,7 +902,7 @@ pub fn emit_struct_lit_field_store(s: *EmitterState, st: *StructDef, field_idx: 
         TypeKind.Ptr | TypeKind.PtrPtr =>
             # AGAST #2041: `R { ch: @&c }` -- `@&c` (or an `@&T` local) is
             # already a `ptr`; only an i64-model pointer value needs inttoptr.
-            struct_lit_field_put(s, "ptr", i64_value_to_ptr(s, value, val_reg), field_ptr)
+            struct_lit_field_put(s, "ptr", reg_as_ptr(s, val_reg), field_ptr)
         TypeKind.F32 =>
             # Float lit emits as `double`; an f64 value is fptrunc'd, an
             # integer one sitofp'd (#2065), by emit_field_elem_narrow.

@@ -114,16 +114,6 @@ fn emit_implicit_return_tail(s: *EmitterState, has_explicit_return: bool, ret_ty
     # Sema's tail_value_check (AGAST #2236, #3511) has already rejected a fn that ends there.
     if not has_explicit_return and ret_type != TypeKind.Void
         var ival: i32 = last_expr_here(s)
-        # AGAST #2950: a tail `if` / `match` whose phi is an i64 in a `-> @&T`
-        # fn (an arm `q` with `q: *C`), or a `ptr` in a `-> *T` / `-> @T` one.
-        if ival > 0 and ret_type == TypeKind.MutRef and s.fcx.last_expr_model == LAST_EXPR_I64
-            let p: i32 = next_reg(s)
-            format_into(s, "  %.{p} = inttoptr i64 %.{ival} to ptr  ; #2950\n")
-            ival = p
-        else if ival > 0 and (ret_type == TypeKind.Ptr or ret_type == TypeKind.Ref) and s.fcx.last_expr_model == LAST_EXPR_PTR
-            let q: i32 = next_reg(s)
-            format_into(s, "  %.{q} = ptrtoint ptr %.{ival} to i64  ; #2950\n")
-            ival = q
         if ival > 0
             if ret_type == TypeKind.Array
                 # AGAST #2302: emit_array_return takes a tail statement; this
@@ -155,7 +145,7 @@ fn emit_implicit_return_tail(s: *EmitterState, has_explicit_return: bool, ret_ty
                 emit_llvm_type_struct(s, TypeKind.Struct, ret_type_name_sv)
                 format_into(s, " %.{ival}\n")
             else
-                format_into(s, "  ret {ty_value_llvm(ret_type)} %.{ival}\n")
+                emit_ret_value(s, ret_type, ival)
         else
             # No value here, and this block is dead.  Sema's tail_value_check (AGAST
             # #2236) rejected every fn the rule says ends without one, and the
@@ -889,8 +879,7 @@ fn emit_fn(s: *EmitterState, f: *FnDef)
                     emit_ret_bool(s, stmt.expr)   # AGAST #4854: the i1, not a trunc
                 else
                     let tail_raw: i32 = emit_expr(s, stmt.expr)
-                    let tail_i64: i32 = ptr_slot_value(s, f.return_type, stmt.expr, tail_raw)
-                    let tail_ptr: i32 = mut_ref_slot_value(s, f.return_type, stmt.expr, tail_i64)   # AGAST #2391
+                    let tail_ptr: i32 = ptr_slot_value(s, f.return_type, tail_raw)
                     # AGAST #2074: a `1.0` tail in an `-> f32` fn is fptrunc'd.
                     let val: i32 = float_ret_value(s, tail_ptr, f.return_type, stmt.expr)
                     if ty_int_bits(f.return_type) == 32
@@ -906,7 +895,7 @@ fn emit_fn(s: *EmitterState, f: *FnDef)
                     else if f.return_type == TypeKind.Void
                         format_into(s, "  ret void\n")
                     else
-                        format_into(s, "  ret {ty_value_llvm(f.return_type)} %.{val}\n")
+                        emit_ret_value(s, f.return_type, val)
         else
             # AGAST #2823: only the LAST statement decides.  A `return` followed
             # by dead code (an `if` that returns, say) leaves the final block
@@ -1222,8 +1211,7 @@ fn emit_impl_method(s: *EmitterState, ib: *ImplBlock, method: *FnDef)
                 # LARB R43 (#3385): a tail if / match of an `-> f64` fn is a float slot.
                 set_match_float_hint(s, stmt.expr, method.return_type, method.return_type_name)
                 let tail_raw: i32 = method_tail_value(s, method, stmt.expr)
-                let tail_i64: i32 = ptr_slot_value(s, method.return_type, stmt.expr, tail_raw)
-                let tail_ptr: i32 = mut_ref_slot_value(s, method.return_type, stmt.expr, tail_i64)   # AGAST #2391
+                let tail_ptr: i32 = ptr_slot_value(s, method.return_type, tail_raw)
                 # AGAST #2074: a `1.0` tail in an `-> f32` method is fptrunc'd.
                 let val: i32 = float_ret_value(s, tail_ptr, method.return_type, stmt.expr)
                 if ty_int_bits(method.return_type) == 32
@@ -1256,12 +1244,12 @@ fn emit_impl_method(s: *EmitterState, ib: *ImplBlock, method: *FnDef)
                     let tail_is_local: i32 = (stmt.expr.kind == ExprKind.Ident and find_local(s, stmt.expr.ident).is_some()) as i32
                     let tail_holds_ptr: i32 = (tail_is_local == 1 and struct_value_local(s, stmt.expr) == null) as i32
                     if tail_holds_ptr == 1 and s.fcx.ret_sret
-                        let spp: i32 = ir_inttoptr_ptr(s.ir.out, @s.fcx.reg_counter, val)
+                        let spp: i32 = reg_as_ptr(s, val)
                         emit_sret_ret_from_ptr(s, spp)   # AGAST #1730
                     else if s.fcx.ret_sret
                         emit_sret_ret_value(s, val)   # AGAST #1730
                     else if tail_holds_ptr == 1
-                        let pp: i32 = ir_inttoptr_ptr(s.ir.out, @s.fcx.reg_counter, val)
+                        let pp: i32 = reg_as_ptr(s, val)
                         let sv: i32 = next_reg(s)
                         let ret_type_ir: String = ir_name(method.return_type_name)
                         format_into(s, "  %.{sv} = load %{ret_type_ir.as_view()}, ptr %.{pp}\n")
@@ -1272,6 +1260,8 @@ fn emit_impl_method(s: *EmitterState, ib: *ImplBlock, method: *FnDef)
                         let ret_reg: i32 = coerce_struct_ret_value(s, stmt.expr, val, method.return_type_name)
                         let ret_type_ir2: String = ir_name(method.return_type_name)
                         format_into(s, "  ret %{ret_type_ir2.as_view()} %.{ret_reg}\n")
+                else if ret_array_of(method) == null and ty_is_value_ptr(method.return_type)
+                    emit_ret_value(s, method.return_type, val)
                 else
                     # AGAST #2565: typed as the `define` line types it.
                     format_into(s, "  ret ")
@@ -2541,7 +2531,6 @@ pub fn emit_module(m: *Module, out: *String, alloc: *Allocator, mono: *MonoCtx, 
             continue_label: -1,
             last_expr_reg: 0,
             last_expr_label: 0,
-            last_expr_model: LAST_EXPR_UNKNOWN,   # AGAST #2950
             current_label: ENTRY_BLOCK_LABEL,   # AGAST #1335
             ret_type_name: strview_empty(),
             ret_sret: false,   # AGAST #1730 — set per fn by emit_fn / emit_impl_method
@@ -2570,6 +2559,7 @@ pub fn emit_module(m: *Module, out: *String, alloc: *Allocator, mono: *MonoCtx, 
             match_scrut_str: 0,
             wanted: vec_new<*Expr>(),   # AGAST #2260
             packed_marks: vec_new<bool>(),   # AGAST #4462 — see packed_mark / packed_marked
+            reg_tys: vec_new<RegTy>(),
             narrow_params: null,
             narrow_decls: [NarrowDecl { name: strview_empty(), decl_type: TypeKind.Void, declared: TypeKind.Void, init: null }; 256],
             narrow_decl_count: 0,

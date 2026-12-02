@@ -70,7 +70,7 @@ fn try_emit_span_builtin(s: *EmitterState, e: *Expr, type_name: StrView, receive
         SpanMethod.Ptr =>
             let p: i32 = next_reg(s)
             emit_load_into(s, "ptr", p, fptr)
-            Some(ir_ptrtoint_i64(s.ir.out, @s.fcx.reg_counter, p))
+            Some(p)
         SpanMethod.IsEmpty =>
             let n: i32 = next_reg(s)
             emit_load_into(s, "i64", n, fptr)
@@ -285,8 +285,7 @@ fn emit_span_of_array_lit(s: *EmitterState, e: *Expr, reg: i32, name: StrView) -
     span_elem_fits(s, e, sh.kind, sh.name, name)
     var ptr: i32 = reg
     if e.op == OpKind.Addr
-        ptr = next_reg(s)
-        format_into(s, "  %.{ptr} = inttoptr i64 %.{reg} to ptr  ; array literal span\n")
+        ptr = reg_as_ptr(s, reg)
     return emit_span_value(s, ptr, sh.count, name)
 
 # AGAST #2305: `Span { &x[0], N }` for `@x` into the `Span$T` slot `name`,
@@ -415,11 +414,7 @@ fn emit_array_arg_addr(s: *EmitterState, arg: *Expr, p: *Param) -> i32
         var mr: MemberPtrResult
         emit_member_ptr(s, arg, @mr)
         ptr = mr.reg
-    if ptr == 0
-        return 0
-    let addr: i32 = next_reg(s)
-    format_into(s, "  %.{addr} = ptrtoint ptr %.{ptr} to i64  ; #2287 array by address\n")
-    return addr
+    ptr
 
 # AGAST #2279: `return c` or a tail `c` with `c:& C` in a fn returning `C`: the
 # value is the referent.  Emits the `ret` and returns 1; 0 when `e` is anything
@@ -498,11 +493,7 @@ fn emit_borrowed_place(s: *EmitterState, arg: *Expr, p: *Param) -> i32
     if ptr < 0
         emit_ir_error_sv(s, arg.span, "cannot take mutable address")
         return 0
-    if expr_is_ptr_valued(s, arg)
-        return ptr
-    let addr: i32 = next_reg(s)
-    format_into(s, "  %.{addr} = ptrtoint ptr %.{ptr} to i64  ; #2335 borrowed place\n")
-    return addr
+    ptr
 
 # Emit an Ok/Some/Err/None constructor as a `%Result$.../Option$...` struct
 # value. `tag` is the variant index (0 = Ok/Some, 1 = Err/None).
@@ -696,10 +687,6 @@ fn store_variant_value(s: *EmitterState, slot: i32, enum_name: StrView, sel: i32
     let pay_ft: TypeKind = tagged_enum_float_type(s, enum_name, sel)
     if pay_ft != TypeKind.Void
         store_reg = emit_float_coerce(s, reg, expr_slot_ty(e), pay_ft)
-    else
-        # AGAST #2384: an `@&T` payload (`Some(r)`, `r: @&C`, into an
-        # `Option<@&C>`) is a `ptr`; the payload slot holds an i64.
-        store_reg = ptr_value_to_i64(s, e, reg)
     emit_tagged_payload_store(s, store_reg, pay_ptr, enum_name, sel)
 
 # The struct or enum payload field `sel` of `enum_name` holds, as `e` builds
@@ -809,8 +796,7 @@ fn emit_simd_loadu(s: *EmitterState, e: *Expr, unaligned: bool) -> i32
     let align: i64 = simd_align(vec_name, unaligned)
     # Convert i64 ptr-as-int to ptr (ritz1's unified value model passes
     # all pointers as i64 except when the param is TypeKind.MutRef).
-    let p: i32 = next_reg(s)
-    format_into(s, "  %.{p} = inttoptr i64 %.{arg_reg} to ptr  ; simd_load: ptr cast\n")
+    let p: i32 = reg_as_ptr(s, arg_reg)
     let result: i32 = next_reg(s)
     format_into(s, "  %.{result} = load {vt}, ptr %.{p}, align {align}\n")
     return result
@@ -824,8 +810,7 @@ fn emit_simd_storeu(s: *EmitterState, e: *Expr, unaligned: bool) -> i32
     let vec_name: StrView = simd_type_of(s, e.args.next)
     let vt: StrView = simd_vec_llvm(vec_name)
     let align: i64 = simd_align(vec_name, unaligned)
-    let p: i32 = next_reg(s)
-    format_into(s, "  %.{p} = inttoptr i64 %.{ptr_reg} to ptr  ; simd_store: ptr cast\n")
+    let p: i32 = reg_as_ptr(s, ptr_reg)
     format_into(s, "  store {vt} %.{vec_reg}, ptr %.{p}, align {align}\n")
     # Void result — return a sentinel i64 0.  Callers that bind the result
     # see a harmless no-op value; the typical use is statement-position
@@ -1216,8 +1201,7 @@ fn emit_mem_builtin(s: *EmitterState, e: *Expr, id: i32) -> i32
     let addr: i32 = emit_expr(s, e.args)
     var ptr: i32 = addr
     if not deref_operand_is_ptr(s, e.args)
-        ptr = next_reg(s)
-        format_into(s, "  %.{ptr} = inttoptr i64 %.{addr} to ptr\n")
+        ptr = reg_as_ptr(s, addr)
     # Value operands, left to right, at the pointee width.
     var v1: i32 = -1
     var v2: i32 = -1
@@ -1430,10 +1414,10 @@ fn emit_builtin_alloca(s: *EmitterState, e: *Expr) -> i32
         let size_reg: i32 = emit_expr(s, arg)
         let alloca_reg: i32 = next_reg(s)
         format_into(s, "  %.{alloca_reg} = alloca i8, i64 %.{size_reg}\n")
-        return ir_ptrtoint_i64(s.ir.out, @s.fcx.reg_counter, alloca_reg)
+        return alloca_reg
     let alloca_reg: i32 = next_reg(s)
     entry_alloca_reg(s, alloca_reg, "i8")
-    ir_ptrtoint_i64(s.ir.out, @s.fcx.reg_counter, alloca_reg)
+    alloca_reg
 
 # What emit_expr_call learned about a call through a value: the local slot
 # holding the fn pointer (-1: none), its signature, and a nameless callee's
@@ -1520,7 +1504,7 @@ fn try_emit_indirect_call(s: *EmitterState, e: *Expr, c: *CallCallee) -> Option<
         if c.icall_sig == null
             let ut_args: *i32 = call_reg_slots(e.args, 0)
             let ut_argc: i32 = emit_untyped_call_args(s, e, ut_args)
-            let ut_fp: i32 = ir_inttoptr_ptr(s.ir.out, @s.fcx.reg_counter, c.callee_val)
+            let ut_fp: i32 = reg_as_ptr(s, c.callee_val)
             let ut_result: i32 = next_reg(s)
             emit_untyped_icall(s, ut_result, ut_fp, ut_args, ut_argc)
             return Some(ut_result)
@@ -1604,8 +1588,7 @@ fn call_convert_value_arg(s: *EmitterState, e: *Expr, j: i32, param_ptr: *Param,
                 # `sum_point(@p)` where p: PointI and the callee takes PointI
                 # by value.  emit_expr(@p) emitted i64 (ptrtoint of the
                 # alloca); we need the %PointI value: inttoptr + load.
-                let fb_pp: i32 = next_reg(s)
-                format_into(s, "  %.{fb_pp} = inttoptr i64 %.{reg} to ptr\n")
+                let fb_pp: i32 = reg_as_ptr(s, reg)
                 let fb_v: i32 = next_reg(s)
                 let ty_ir: String = ir_name(type_name)
                 format_into(s, "  %.{fb_v} = load %{ty_ir.as_view()}, ptr %.{fb_pp}\n")
@@ -1633,8 +1616,7 @@ fn call_ref_struct_arg(s: *EmitterState, ref_arg: *Expr, param_ptr: *Param, reg:
             # whose local has var_type == TypeKind.MutRef.  An earlier
             # broader attempt (#184 reverted) regressed
             # test_issue_strview_as_bytes by hitting StrView struct args.
-            let pti_mr: i32 = next_reg(s)
-            format_into(s, "  %.{pti_mr} = ptrtoint ptr %.{reg} to i64  ; #187 @&T->@T\n")
+            let pti_mr: i32 = reg_as_i64(s, reg)
             return Some(pti_mr)
         if loc != null and lv_var_type(loc) == TypeKind.Struct
             # The local slot's address as i64 (the load emit_expr made is
@@ -1655,15 +1637,18 @@ fn call_ref_struct_arg(s: *EmitterState, ref_arg: *Expr, param_ptr: *Param, reg:
         format_into(s, "{ty_ir.as_view()}  ; rvalue auto-borrow\n")
         entry_alloca_reg_end(s)
         emit_struct_store_or_copy(s, TypeKind.Struct, type_name, reg, spill)
-        return Some(ir_ptrtoint_i64(s.ir.out, @s.fcx.reg_counter, spill))
+        return Some(reg_as_i64(s, spill))
     None
 
 # Arg j into the typed param `param_ptr`'s representation, in converted_regs[j].
 fn call_convert_param_arg(s: *EmitterState, e: *Expr, j: i32, param_ptr: *Param, arg_regs: *i32, converted_regs: *i32, param_types: *TypeKind)
     param_types[j] = param_ptr.param_type
     let arg_expr: *Expr = nth_arg(e.args, j)
-    let reg: i32 = arg_regs[j]
     let pt: TypeKind = param_ptr.param_type
+    # An integer param of an address (`f(@b)` into `n: i64`) takes its value.
+    if ty_int_bits(pt) > 0
+        arg_regs[j] = reg_int_value(s, arg_regs[j])
+    let reg: i32 = arg_regs[j]
     let type_name: StrView = param_ptr.param_type_name
     if param_uses_byval(s, param_ptr)
         # AGAST #1739 — already the byval slot (emit_call_arg).
@@ -1679,7 +1664,7 @@ fn call_convert_param_arg(s: *EmitterState, e: *Expr, j: i32, param_ptr: *Param,
     # added for cryptosec's hkdf_expand_label("key", …) call site.
     let s176_reg: i32 = try_emit_span_to_i64_arg(s, arg_expr, pt, reg).unwrap_or(-1)
     if s176_reg >= 0
-        converted_regs[j] = s176_reg
+        converted_regs[j] = if ty_is_value_ptr(pt) then reg_as_ptr(s, s176_reg) else s176_reg
         return
     # Truncate i64 values to smaller types if needed
     let bits: i32 = ty_int_bits(pt)
@@ -1692,25 +1677,12 @@ fn call_convert_param_arg(s: *EmitterState, e: *Expr, j: i32, param_ptr: *Param,
         # match by truncating i64 arg down to primitive width.
         let pbits: i32 = primitive_param_trunc_bits(type_name)
         converted_regs[j] = if pbits > 0 then emit_trunc_i64(s, reg, pbits) else reg
-    else if (pt == TypeKind.Ptr or pt == TypeKind.PtrPtr) and expr_is_ptr_valued(s, arg_expr)
-        # AGAST #1644: `*T` params are i64 in ritz1's value model,
-        # but `@&v` and a TypeKind.MutRef ident are `ptr`.
-        let ptr_arg: i32 = next_reg(s)
-        format_into(s, "  %.{ptr_arg} = ptrtoint ptr %.{reg} to i64  ; #1644 @&T->*T\n")
-        converted_regs[j] = ptr_arg
-    else if pt == TypeKind.Ref and expr_is_ptr_valued(s, arg_expr)
-        # AGAST #2416: an `@T` param is i64 too, so `rd(@&c)` (a `ptr`)
-        # needs the same ptrtoint, for a struct of any size or a scalar.
-        converted_regs[j] = ptr_value_to_i64(s, arg_expr, reg)
-    else if pt == TypeKind.MutRef
-        # TypeKind.MutRef params expect ptr.  An `@&T` ident, `@&v` or
-        # `v as @&T` is already `ptr`; anything else -- `@v`, a `*T`
-        # value, and (AGAST #1757) a `-> @&T` call result, which
-        # get_expr_type calls TypeKind.MutRef but is i64 -- is inttoptr'd.
-        converted_regs[j] = i64_value_to_ptr(s, arg_expr, reg)
     else if pt == TypeKind.Ref and type_name.len > 0
-        let borrowed: i32 = call_ref_struct_arg(s, arg_expr, param_ptr, reg).unwrap_or(-1)
-        converted_regs[j] = if borrowed >= 0 then borrowed else reg
+        match call_ref_struct_arg(s, arg_expr, param_ptr, reg)
+            Some(borrowed) => converted_regs[j] = reg_as_ptr(s, borrowed)
+            None => converted_regs[j] = reg_as_ptr(s, reg)
+    else if ty_is_value_ptr(pt)
+        converted_regs[j] = reg_as_ptr(s, reg)
     else
         call_convert_value_arg(s, e, j, param_ptr, arg_regs, converted_regs)
 
@@ -1739,7 +1711,7 @@ fn call_convert_args(s: *EmitterState, e: *Expr, fn_def: *FnDef, arg_regs: *i32,
             if s176_ext_reg >= 0
                 converted_regs[j] = s176_ext_reg
             else
-                converted_regs[j] = ptr_value_to_i64(s, arg_expr, arg_regs[j])
+                converted_regs[j] = reg_int_value(s, arg_regs[j])
 
 pub fn emit_expr_call(s: *EmitterState, e: *Expr) -> i32
     record_assert_site(s, e)   # AGAST #1869: in a [[test]] fn only
@@ -1837,15 +1809,14 @@ pub fn emit_expr_call(s: *EmitterState, e: *Expr) -> i32
         var tp: *Param = fn_def.params
         for j in 0..arg_count
             if ty_is_ptr(tp.param_type) == 1
-                converted_regs[j] = ir_inttoptr_ptr(s.ir.out, @s.fcx.reg_counter, converted_regs[j])
+                converted_regs[j] = reg_as_ptr(s, converted_regs[j])
             tp = tp.next
 
     # Now emit the call with converted registers.  A typed indirect call
     # loads the fn pointer from its slot here, after the args.
     var icall_fp_reg: i32 = -1
     if callee_val >= 0
-        icall_fp_reg = next_reg(s)
-        format_into(s, "  %.{icall_fp_reg} = inttoptr i64 %.{callee_val} to ptr\n")
+        icall_fp_reg = reg_as_ptr(s, callee_val)
     else if icall_sig != null
         icall_fp_reg = next_reg(s)
         emit_load_into(s, "ptr", icall_fp_reg, icall_local)
@@ -1900,8 +1871,6 @@ pub fn emit_expr_call(s: *EmitterState, e: *Expr) -> i32
         format_into(s, " %.{arg_reg}")
 
     format_into(s, ")\n")
-    if typed and ty_is_ptr(ret_type) == 1
-        call_result = ir_ptrtoint_i64(s.ir.out, @s.fcx.reg_counter, call_result)
     if call_sret > 0
         call_result = emit_call_sret_result(s, fn_def, call_result, call_sret, ret_struct)
 
@@ -2031,9 +2000,7 @@ fn try_emit_enum_unwrap(s: *EmitterState, e: *Expr, type_name: StrView, receiver
     if ft != TypeKind.Void
         default_reg = emit_float_coerce(s, default_reg, expr_slot_ty(e.args), ft)
         return Some(emit_float_select(s, ft, tag_ok, payload, default_reg))
-    let result: i32 = next_reg(s)
-    format_into(s, "  %.{result} = select i1 %.{tag_ok}, i64 %.{payload}, i64 %.{default_reg}\n")
-    Some(result)
+    Some(emit_value_select(s, tag_ok, payload, default_reg))
 
 # The struct payload `%P` of an unwrap at `pay_ptr`: unwrap() is its load;
 # unwrap_or(d) selects between it and d's `%P` by the tag.
@@ -2260,8 +2227,7 @@ fn span_param_arg(s: *EmitterState, arg: *Expr, p: *Param, reg: i32) -> i32
                 # AGAST #3247: `@&v` is the slot's `ptr` itself.
                 var span_vec_ptr: i32 = reg
                 if arg.op == OpKind.Addr
-                    span_vec_ptr = next_reg(s)
-                    format_into(s, "  %.{span_vec_ptr} = inttoptr i64 %.{reg} to ptr\n")
+                    span_vec_ptr = reg_as_ptr(s, reg)
                 return emit_span_of_vec_ptr(s, vec_ty, span_vec_ptr, span_ty)
     # @array_ident -> Span<T>: construct Span { &arr[0], N }.
     # (test_issue_span_slice_range: `tail_sum(@buf)` where
@@ -2316,12 +2282,6 @@ fn alloca_struct_slot(s: *EmitterState, slot: i32, name: StrView, why: StrView)
     format_into(s, "{name_ir.as_view()}  ; {why}\n")
     entry_alloca_reg_end(s)
 
-# `%{dst} = inttoptr i64 %{val} to ptr  ; <why>`: a returned or loaded pointer
-# as the receiver's place.
-fn recv_inttoptr(s: *EmitterState, val: i32, why: StrView) -> i32
-    let dst: i32 = next_reg(s)
-    format_into(s, "  %.{dst} = inttoptr i64 %.{val} to ptr  ; {why}\n")
-    dst
 
 # `%{dst} = getelementptr [N x %S], ptr %{base}, i64 0, i64 %{idx}`: element
 # `idx` of an inline `[N]S`, as the receiver's place.
@@ -2365,7 +2325,7 @@ fn static_method_args(s: *EmitterState, e: *Expr, sm_method: *FnDef, sm_conv: *i
             else if is_span_param(sm_p)
                 sm_conv[k] = span_param_arg(s, sm_arg_e, sm_p, sm_arg_regs[k])   # AGAST #3246
             else if param_takes_addr_value(s, sm_arg_e, sm_p)
-                sm_conv[k] = i64_value_to_ptr(s, sm_arg_e, sm_arg_regs[k])   # AGAST #2287
+                sm_conv[k] = reg_as_ptr(s, sm_arg_regs[k])   # AGAST #2287
             else if sm_p.param_type == TypeKind.F32 or sm_p.param_type == TypeKind.F64
                 # A float literal is a double, an int one an i64
                 # (AGAST #2561: `P.st(2)` passed `float %<i64>`).
@@ -2639,11 +2599,11 @@ fn method_recv_call(s: *EmitterState, e: *Expr, recv: *Expr, r: *MethodRecv)
     var call_slot: i32 = 0
     if call_levels >= 2
         r.type_name = call_lv_st.name
-        let levels_ptr: i32 = recv_inttoptr(s, r.recv_value_reg, "call-result levels receiver")
+        let levels_ptr: i32 = reg_as_ptr(s, r.recv_value_reg)
         call_slot = emit_load_levels(s, levels_ptr, call_levels - 1)
     else if call_ptr_st != null
         r.type_name = call_ptr_st.name
-        call_slot = recv_inttoptr(s, r.recv_value_reg, "*S call-result receiver")
+        call_slot = reg_as_ptr(s, r.recv_value_reg)
     else
         call_slot = struct_result_slot(s, r, "method-on-call-result (struct value)")
         if call_slot == 0
@@ -2677,7 +2637,7 @@ fn method_recv_chain(s: *EmitterState, e: *Expr, recv: *Expr, r: *MethodRecv)
     var chain_slot: i32 = 0
     if chain_ptr_st != null
         r.type_name = chain_ptr_st.name
-        chain_slot = recv_inttoptr(s, r.recv_value_reg, "*S method-result receiver")
+        chain_slot = reg_as_ptr(s, r.recv_value_reg)
     else
         # As the ExprKind.Call arm (#2262, #2073).
         chain_slot = struct_result_slot(s, r, "method-on-method-result (struct value)")
@@ -2819,7 +2779,7 @@ fn method_recv_ptr_ptr(s: *EmitterState, e: *Expr, recv: *Expr, r: *MethodRecv)
         r.receiver_reg = emit_load_levels(s, r.recv_base, pp_levels - 1)
     else
         let pp_val: i32 = emit_expr(s, recv)
-        let pp_ptr: i32 = recv_inttoptr(s, pp_val, "**S receiver")
+        let pp_ptr: i32 = reg_as_ptr(s, pp_val)
         r.receiver_reg = emit_load_levels(s, pp_ptr, pp_levels - 2)
 
 # A receiver that is a struct literal or a string literal: spilled to a slot,
@@ -2912,8 +2872,7 @@ fn method_recv_index(s: *EmitterState, e: *Expr, recv: *Expr, r: *MethodRecv)
             elem_ptr = emit_load_ptr(s, r.recv_base)
         else
             let elem_val: i32 = emit_expr(s, recv)
-            elem_ptr = next_reg(s)
-            format_into(s, "  %.{elem_ptr} = inttoptr i64 %.{elem_val} to ptr\n")
+            elem_ptr = reg_as_ptr(s, elem_val)
         r.type_name = ptr_elem.name
         r.receiver_reg = elem_ptr
         r.recv_is_ptr_of_ptr = false
@@ -3058,23 +3017,18 @@ fn method_coerce_args(s: *EmitterState, e: *Expr, mfn: *FnDef, arg_regs: *i32, c
                 conv_regs[j] = method_float_arg(s, mp, mbe, arg_regs[j])   # AGAST #2561
             else if param_takes_addr_value(s, mbe, mp)
                 # AGAST #2287: as the free-call cascade does for any `@&T`.
-                conv_regs[j] = i64_value_to_ptr(s, mbe, arg_regs[j])
+                conv_regs[j] = reg_as_ptr(s, arg_regs[j])
             else if mp.param_type == TypeKind.MutRef
                 # AGAST #1758: `@&v`, an `@&T` ident and `v as @&T` are
                 # already `ptr`; an i64 value (a `-> @&T` call result) is
                 # inttoptr'd.  The UFCS arm did this until LARB R66 (#3497)
                 # sent ritzlib's methods here.
-                conv_regs[j] = i64_value_to_ptr(s, mbe, arg_regs[j])
-            else if (mp.param_type == TypeKind.Ref or mp.param_type == TypeKind.Ptr or mp.param_type == TypeKind.PtrPtr) and expr_is_ptr_valued(s, mbe)
-                # AGAST #2416: `r.get(@&c)` into `c: @C`, as the free call does.
-                # AGAST #3071: and `q.swap(@&e)` into `n: *C` (or `**C`).
-                conv_regs[j] = ptr_value_to_i64(s, mbe, arg_regs[j])
-            else if mp.param_type == TypeKind.Ref and mp.param_type_name.len > 0 and mbe != null and mbe.kind == ExprKind.Ident
-                let mloc: *LocalVar = find_local_struct_name(s, mbe.ident)
-                if mloc != null and lv_var_type(mloc) == TypeKind.Struct
-                    let pti_m: i32 = next_reg(s)
-                    format_into(s, "  %.{pti_m} = ptrtoint ptr %.{mloc.reg} to i64\n")
-                    conv_regs[j] = pti_m
+                conv_regs[j] = reg_as_ptr(s, arg_regs[j])
+            else if mp.param_type == TypeKind.Ref and mp.param_type_name.len > 0 and mbe != null and mbe.kind == ExprKind.Ident and method_arg_struct_local(s, mbe)
+                # An `@S` param of a struct local passes the local's slot.
+                conv_regs[j] = find_local_struct_name(s, mbe.ident).reg
+            else if ty_is_value_ptr(mp.param_type)
+                conv_regs[j] = reg_as_ptr(s, arg_regs[j])
             # An integer for a by-value struct param, which the newtype box
             # used to store into the struct, is Sema's call_check's to refuse
             # (LARB R47b, §9.2, #3420; AGAST #3503).
@@ -3082,12 +3036,17 @@ fn method_coerce_args(s: *EmitterState, e: *Expr, mfn: *FnDef, arg_regs: *i32, c
         if mbe != null
             mbe = mbe.next
 
+# True when `e` names a struct local, whose slot is its address.
+fn method_arg_struct_local(s: *EmitterState, e: *Expr) -> bool
+    let loc: *LocalVar = find_local_struct_name(s, e.ident)
+    loc != null and lv_var_type(loc) == TypeKind.Struct
+
 # The LLVM type a method's scalar result is called at: ty_mem_llvm's spelling
-# for a bool, a narrow integer or a float; i64 for a pointer (the value model
-# holds one in an i64) and for any kind with no scalar spelling.
+# for a bool, a narrow integer or a float; `ptr` for a pointer, and i64 for
+# any kind with no scalar spelling.
 fn method_ret_scalar(rtype: TypeKind) -> StrView
-    if ty_is_ptr(rtype) == 1
-        return "i64"
+    if ty_is_value_ptr(rtype)
+        return "ptr"
     let mem: StrView = ty_mem_llvm(rtype)
     if unnamed(mem) then "i64" else mem
 
@@ -3122,12 +3081,8 @@ fn emit_impl_method_call(s: *EmitterState, e: *Expr, recv: *Expr, r: *MethodRecv
     # (`w.dup()` on W<i32> -> `W$i32_dup`) lives in the module's functions,
     # not in an impl block.  Without its FnDef the call fell back to
     # `call i64`, against `define %W$i32` (or `define i32` for `-> T`).
-    # It is defined as a free fn, so its `*W<T>` self is the i64 value-model
-    # pointer, not the impl define's forced `ptr` (see recv_ty below).
-    var mfn_is_spec: bool = false
     if mfn == null
         mfn = find_spec_impl_method(s, r.type_name, method_sv)
-        mfn_is_spec = mfn != null
     if mfn == null and refuse_no_method(s, e, r.type_name)
         return 0
     note_method_callee(s, e, mfn)   # AGAST #2237
@@ -3181,16 +3136,7 @@ fn emit_impl_method_call(s: *EmitterState, e: *Expr, recv: *Expr, r: *MethodRecv
     if mfn != null
         rtype = mfn.return_type
 
-    # A specialized `Type$T_method` declares a pointer self (`*W<T>`, `@W<T>`)
-    # as i64 (emit_llvm_type), so pass the receiver as one (AGAST #2096).
-    var recv_ty: StrView = "ptr "
-    if mfn_is_spec and mfn.params != null
-        let sp: TypeKind = mfn.params.param_type
-        if sp == TypeKind.Ptr or sp == TypeKind.Ref
-            let recv_int: i32 = next_reg(s)
-            format_into(s.ir.out, "  %.{recv_int} = ptrtoint ptr %.{r.receiver_reg} to i64\n")
-            r.receiver_reg = recv_int
-            recv_ty = "i64 "
+    let recv_ty: StrView = "ptr "
 
     # Emit the call with the correct return type keyword.  A void method is
     # `call void` with no result register; binding one to `call i64` would

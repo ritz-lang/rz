@@ -171,8 +171,6 @@ def test_member_store_types_by_destination(compile_with, tmp_path):
         pos = ir.find("@Box$ptr_u8_put", pos + 1)
     assert start >= 0, "the monomorphised put was not emitted"
     body = ir[start : ir.find("\n}", start)]
-    # i64_value_to_ptr marks the value it converts; without the destination's
-    # pointee the store is `store i64`, which has no conversion.
-    assert "#1754 *T->@&T" in body, body
+    # The `*u8` element is stored as the `ptr` it is.
     assert "store ptr" in body, body
 

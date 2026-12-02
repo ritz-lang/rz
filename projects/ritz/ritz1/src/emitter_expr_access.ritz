@@ -56,7 +56,6 @@ fn widen_loaded(s: *EmitterState, t: TypeKind, v: i32) -> i32
         TypeKind.I32 => ir_sext_i32_i64(s.ir.out, @s.fcx.reg_counter, v)
         TypeKind.U32 => ir_zext_i32_i64(s.ir.out, @s.fcx.reg_counter, v)
         TypeKind.Bool => ir_zext_i1_i64(s.ir.out, @s.fcx.reg_counter, v)
-        TypeKind.Ptr | TypeKind.PtrPtr => ir_ptrtoint_i64(s.ir.out, @s.fcx.reg_counter, v)
         _ => v
 
 # A `t` (spelled `ty` in memory) loaded from `ptr` and widened.
@@ -233,8 +232,8 @@ fn emit_global_value(s: *EmitterState, e: *Expr, glob: *GlobalVarDef) -> i32
     widen_slot_value(s, glob.var_type, result)
 
 # AGAST #1503: a function name used as a value (`apply(double, 5)`, `let f:
-# fn(i32) -> i32 = double`, `cb as *u8`) is the function's address, an i64 as
-# every pointer is.  The extern is registered unconditionally:
+# fn(i32) -> i32 = double`, `cb as *u8`) is the function's address, a `ptr`
+# as every pointer is.  The extern is registered unconditionally:
 # emit_extern_declarations skips a fn this .ll defines, so an imported one gets
 # its `declare` and a local one doesn't.
 fn emit_fn_address(s: *EmitterState, f: *FnDef) -> i32
@@ -242,7 +241,7 @@ fn emit_fn_address(s: *EmitterState, f: *FnDef) -> i32
     let addr: i32 = next_reg(s)
     # AGAST #4356: a private free fn's symbol carries its file (fn_symbol).
     let sym: String = ir_name(fn_symbol(f))
-    format_into(s, "  %.{addr} = ptrtoint ptr @{sym.as_view()} to i64\n")
+    format_into(s, "  %.{addr} = bitcast ptr @{sym.as_view()} to ptr\n")
     addr
 
 pub fn emit_expr_ident(s: *EmitterState, e: *Expr) -> i32
@@ -347,11 +346,13 @@ fn emit_global_array_index(s: *EmitterState, name: StrView, size: i32, elem: Typ
     emit_elem_load(s, elem, ty, gptr)
 
 # The element kind of a `Vec$T` / `Span$T` whose `T` is `elem`: an integer of
-# up to 32 bits by its name, else an i64 slot.
+# up to 32 bits by its name, a pointer, else an i64 slot.
 fn view_elem_kind(elem: StrView) -> TypeKind
     let t: TypeKind = ty_from_name(elem)
     if ty_int_in(t, 8, 32) == 1
         return t
+    if mangled_ref_prefix(elem) > 0
+        return TypeKind.Ptr
     TypeKind.I64
 
 # `v[i]` through the Vec$T / Span$T struct at the `ptr` register `view`, whose
@@ -583,7 +584,7 @@ pub fn emit_index_base_ptr(s: *EmitterState, e: *Expr) -> i32
     let base: i32 = emit_expr(s, e)
     if expr_is_ptr_valued(s, e)
         return base
-    ir_inttoptr_ptr(s.ir.out, @s.fcx.reg_counter, base)
+    reg_as_ptr(s, base)
 
 # AGAST #3565: the pointee of an index store's base `x` when it names a `*T`
 # or `**T`: a root index_store_root_pointee types, or pointer arithmetic
@@ -937,8 +938,7 @@ fn try_emit_index_member(s: *EmitterState, e: *Expr) -> Option<i32>
         return Some(emit_field_array_index(s, e, @member_result, field))
     # AGAST #184: `obj.fwd[i]` with `fwd: **Foo`, a pointer to an array of
     # *Foo (skip-list / hash-bucket pattern; tome's `update[k].forward[k]`):
-    # load the field, GEP at a pointer's stride, load the i-th *Foo, and
-    # carry it as an i64.
+    # load the field, GEP at a pointer's stride, load the i-th *Foo.
     if ft == TypeKind.PtrPtr and field.field_type_name.len > 0
         let idx: i32 = emit_expr(s, e.right)
         let arr: i32 = next_reg(s)
@@ -1013,7 +1013,7 @@ fn emit_index_through_ptr(s: *EmitterState, e: *Expr, base: IndexBase) -> i32
     let elem: TypeKind = through_ptr_elem(base.kind, base.pointee)
     let base_reg: i32 = emit_expr(s, e.left)
     let idx: i32 = emit_expr(s, e.right)
-    let base_ptr: i32 = ir_inttoptr_ptr(s.ir.out, @s.fcx.reg_counter, base_reg)
+    let base_ptr: i32 = reg_as_ptr(s, base_reg)
     emit_ptr_elem_read(s, elem, base_ptr, idx)
 
 pub fn emit_expr_index(s: *EmitterState, e: *Expr) -> i32
@@ -1201,9 +1201,7 @@ fn emit_strlit_field(s: *EmitterState, e: *Expr) -> i32
         let bytes: i64 = ((lit.string_val.len as i32) + 1) as i64   # the literal and its NUL
         let gep: i32 = next_reg(s)
         format_into(s, "  %.{gep} = getelementptr [{bytes} x i8], ptr @.str.{str_idx as i64}, i64 0, i64 0\n")
-        let r: i32 = next_reg(s)
-        format_into(s, "  %.{r} = ptrtoint ptr %.{gep} to i64  ; string-literal .ptr\n")
-        return r
+        return gep
     # deref_field.ritz refuses any other field first, in these words; this
     # is the backstop, so a miss there is an error and never bad IR.
     format_into(s, "  ; ERROR\n")
@@ -1291,7 +1289,7 @@ pub fn through_spill(s: *EmitterState, view: *LocalVar) -> *LocalVar
         return view
     let val: i32 = emit_expr(s, lv_array_base(view))
     let slot: i32 = entry_alloca(s, "i64")
-    format_into(s, "  store i64 %.{val}, ptr %.{slot}\n")
+    emit_store_typed(s, "i64", val, slot)
     g_base_spills = g_base_spills + 1
     # The local's name outlives this fn (the scope keeps the pointer), so it
     # is its own allocation, not a String dropped at the end of the fn.
@@ -1321,8 +1319,7 @@ pub fn emit_plane_ptr(s: *EmitterState, e: *Expr) -> i32
                 r = r2
             return r
     let v: i32 = emit_expr(s, x)
-    let ptr: i32 = next_reg(s)
-    format_into(s, "  %.{ptr} = inttoptr i64 %.{v} to ptr\n")
+    let ptr: i32 = reg_as_ptr(s, v)
     # AGAST #4122: `*s.q` / `*gq` / `*f()` loads the `*[N][M]T` the `**` holds.
     if x != e and base_plane_ptr_ptr(s, x) != null
         let held: i32 = next_reg(s)
@@ -1347,8 +1344,7 @@ pub fn emit_lent_referent(s: *EmitterState, e: *Expr, name: StrView) -> i32
     var src: i32 = emit_expr(s, e)
     if lv_var_type(loc) == TypeKind.Ptr
         # An impl's `self:& T` is a `*T` local, so its value is an i64.
-        let addr: i32 = next_reg(s)
-        format_into(s, "  %.{addr} = inttoptr i64 %.{src} to ptr  ; #2278 lent self\n")
+        let addr: i32 = reg_as_ptr(s, src)
         src = addr
     let val: i32 = next_reg(s)
     emit_struct_load_or_defer(s, TypeKind.Struct, val, name, src, no_name())

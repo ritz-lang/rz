@@ -26,7 +26,7 @@ import ast_helpers   # is_enum_type / enum_variant_index (AGAST #1660)
 pub import ast_query
 import tokens_gen
 import emitter_ir      # ir_alloca (AGAST #4460)
-import ir_operand      # what a register operand is (AGAST #4696)
+pub import ir_operand  # what a register operand is, and the RegTy a line gives it
 import monomorph       # MonoCtx, EmitterState.mono (AGAST #4454)
 
 # =============================================================================
@@ -180,10 +180,6 @@ struct FnCtx
     # detectable: `last_expr_here` returns the register only when it was
     # defined in the block we are currently emitting into, and 0 otherwise.
     last_expr_label: i32
-    # AGAST #2950: what LLVM type last_expr_reg has, when an `if` / `match`
-    # statement set it: LAST_EXPR_I64 or LAST_EXPR_PTR (its phi), else
-    # LAST_EXPR_UNKNOWN.  A tail one in a `-> @&T` / `-> *T` fn is converted.
-    last_expr_model: i32
     # Track current label for phi node predecessors (needed for nested control flow)
     current_label: i32
     # Current function's return type name (for struct returns)
@@ -292,6 +288,11 @@ struct FnCtx
     # packed-derived.  A load/store through a marked register says `align 1`.
     # Cleared at each fn's start; its capacity is kept for the next.
     packed_marks: Vec<bool>
+    # Per-register LLVM type (index = register), read by the sink from the
+    # line defining each register (note_reg_defs): a `ptr`, the i64 every
+    # integer is carried as, or anything else.  Cleared with packed_marks at
+    # each fn's start.
+    reg_tys: Vec<RegTy>
     # AGAST #1364 — per-function table of written integer types
     # (narrowing.ritz), for the codegen paths that read narrowing's rule
     # mid-lowering (enum_as_int, sizeof).  The check
@@ -654,6 +655,76 @@ pub fn packed_marked(s: *EmitterState, reg: i32) -> bool
 # Start a new fn: no register carries provenance from the previous one.
 pub fn packed_marks_reset(s: *EmitterState)
     s.fcx.packed_marks.clear()
+    s.fcx.reg_tys.clear()
+
+# Note that register `reg` holds a value of type `ty`.
+pub fn reg_note(s: *EmitterState, reg: i32, ty: RegTy)
+    if reg < 0
+        return
+    while s.fcx.reg_tys.len <= reg as i64
+        s.fcx.reg_tys.push(RegTy.Other)
+    s.fcx.reg_tys.set(reg as i64, ty)
+
+# What register `reg` holds; RegTy.Other when no line has said.
+pub fn reg_ty(s: *EmitterState, reg: i32) -> RegTy
+    if reg < 0 or reg as i64 >= s.fcx.reg_tys.len
+        return RegTy.Other
+    s.fcx.reg_tys.get(reg as i64)
+
+# True when register `reg` holds a `ptr` value.
+pub fn reg_is_ptr(s: *EmitterState, reg: i32) -> bool
+    reg_ty(s, reg) == RegTy.Ptr
+
+# The LLVM type register `reg` holds as a value: `ptr` or `i64`.
+pub fn reg_vty(s: *EmitterState, reg: i32) -> StrView
+    if reg_is_ptr(s, reg) then "ptr" else "i64"
+
+# `reg` as an address: a register holding a `ptr` is returned as is, any
+# other is an i64 and gets an inttoptr.
+pub fn reg_as_ptr(s: *EmitterState, reg: i32) -> i32
+    if reg_is_ptr(s, reg)
+        return reg
+    let r: i32 = next_reg(s)
+    format_into(s, "  %.{r} = inttoptr i64 %.{reg} to ptr\n")
+    r
+
+# `reg` as an i64: a register holding an i64 is returned as is, any other is
+# a `ptr` and gets a ptrtoint.
+pub fn reg_as_i64(s: *EmitterState, reg: i32) -> i32
+    if reg_ty(s, reg) == RegTy.Int
+        return reg
+    let r: i32 = next_reg(s)
+    format_into(s, "  %.{r} = ptrtoint ptr %.{reg} to i64\n")
+    r
+
+# `select i1 cond, a, b` of two scalar values: a `ptr` when either is one
+# (the other brought to it), else an i64.
+pub fn emit_value_select(s: *EmitterState, cond: i32, a: i32, b: i32) -> i32
+    if reg_is_ptr(s, a) or reg_is_ptr(s, b)
+        let pa: i32 = reg_as_ptr(s, a)
+        let pb: i32 = reg_as_ptr(s, b)
+        let rp: i32 = next_reg(s)
+        format_into(s, "  %.{rp} = select i1 %.{cond}, ptr %.{pa}, ptr %.{pb}\n")
+        return rp
+    let r: i32 = next_reg(s)
+    format_into(s, "  %.{r} = select i1 %.{cond}, i64 %.{a}, i64 %.{b}\n")
+    r
+
+# `ret` of the scalar `reg` from a fn returning kind `t`, spelled as
+# ty_value_llvm spells `t`: a pointer kind returns a `ptr`, an i64 the
+# address of a pointer value.
+pub fn emit_ret_value(s: *EmitterState, t: TypeKind, reg: i32)
+    var v: i32 = reg
+    if ty_is_value_ptr(t)
+        v = reg_as_ptr(s, reg)
+    else if ty_int_bits(t) == 64
+        v = reg_int_value(s, reg)
+    format_into(s, "  ret {ty_value_llvm(t)} %.{v}\n")
+
+# `reg` as an i64 where it is one unless a line said `ptr`: the integer
+# consumers that read any scalar value.
+pub fn reg_int_value(s: *EmitterState, reg: i32) -> i32
+    if reg_is_ptr(s, reg) then reg_as_i64(s, reg) else reg
 
 # `text` appended to the IR as is: a whole piece with no value in it, such as a
 # type spelling a lookup returned.  Instructions are written with
@@ -677,6 +748,25 @@ pub fn emit_sv(s: *EmitterState, text: StrView)
 fn out_append(s: *EmitterState, text: StrView)
     if not s.ir.out.push_span(Span<u8> { ptr: text.ptr, len: text.len })
         emit_out_exhausted()
+    note_reg_defs(s, text)
+
+# Each line the piece `text` just completed that defines a register notes
+# the register's type (reg_def_of): it is read from the instruction that
+# defined it.
+fn note_reg_defs(s: *EmitterState, text: StrView)
+    if text.find_byte('\n') >= text.len
+        return
+    let out: StrView = s.ir.out.as_view()
+    let piece_at: i64 = out.len - text.len
+    for i in 0..text.len
+        if text.get(i) == '\n'
+            let nl: i64 = piece_at + i
+            var start: i64 = nl
+            while start > 0 and out.get(start - 1) != '\n'
+                start -= 1
+            match reg_def_of(out.slice(start, nl))
+                Some(d) => reg_note(s, d.reg, d.ty)
+                None => pass
 
 fn emit_out_exhausted()
     eprint("error: ritz1's IR for this module does not fit its arena\n")
@@ -1131,7 +1221,9 @@ pub fn entry_alloca_end(s: *EmitterState)
 # A whole static alloca line of LLVM type `ty`.
 pub fn entry_alloca(s: *EmitterState, ty: StrView) -> i32
     entry_alloca_mark(s)
-    ir_alloca(s.ir.entry_allocas, @s.fcx.reg_counter, ty)
+    let r: i32 = ir_alloca(s.ir.entry_allocas, @s.fcx.reg_counter, ty)
+    reg_note(s, r, RegTy.Ptr)
+    r
 
 # The same line for a register the caller already took with next_reg.  The
 # sites that allocate early (one slot for every branch of a type switch, say)
@@ -1139,6 +1231,7 @@ pub fn entry_alloca(s: *EmitterState, ty: StrView) -> i32
 pub fn entry_alloca_reg(s: *EmitterState, r: i32, ty: StrView)
     entry_alloca_mark(s)
     ir_alloca_at(s.ir.entry_allocas, r, ty)
+    reg_note(s, r, RegTy.Ptr)
 
 # entry_alloca_begin for a register already taken: redirect, write the
 # `  %.{r} = alloca ` prefix with no new register, then entry_alloca_reg_end.
@@ -1269,21 +1362,9 @@ pub fn emit_edge_probe(s: *EmitterState)
 
 # Record `reg` as the last expression value, produced by the block we are
 # currently emitting into.
-const LAST_EXPR_UNKNOWN: i32 = 0
-const LAST_EXPR_I64: i32 = 1
-const LAST_EXPR_PTR: i32 = 2
-
 pub fn set_last_expr(s: *EmitterState, reg: i32)
     s.fcx.last_expr_reg = reg
     s.fcx.last_expr_label = s.fcx.current_label
-    s.fcx.last_expr_model = LAST_EXPR_UNKNOWN
-
-# AGAST #2950: an `if` / `match` statement's phi, `ptr` when `ptr_ty` is 1.
-pub fn set_last_expr_phi(s: *EmitterState, reg: i32, ptr_ty: bool)
-    set_last_expr(s, reg)
-    s.fcx.last_expr_model = LAST_EXPR_I64
-    if ptr_ty
-        s.fcx.last_expr_model = LAST_EXPR_PTR
 
 # Drop the tracked value.  Used where control flow makes any previous value
 # unavailable at the new insertion point (break/continue dead blocks, and the
@@ -1291,7 +1372,6 @@ pub fn set_last_expr_phi(s: *EmitterState, reg: i32, ptr_ty: bool)
 pub fn clear_last_expr(s: *EmitterState)
     s.fcx.last_expr_reg = 0
     s.fcx.last_expr_label = s.fcx.current_label
-    s.fcx.last_expr_model = LAST_EXPR_UNKNOWN
 
 # Read the last expression value, but ONLY if it was defined in the block we
 # are currently emitting into; 0 otherwise.
@@ -1424,14 +1504,15 @@ pub fn expr_is_ptr_valued(s: *EmitterState, e: *Expr) -> bool
         return arms_ptr_valued(s, e.args as *MatchArm)
     return deref_operand_is_ptr(s, e)
 
-# AGAST #2950: 1 when the value arm `e` yields a `ptr`.  A `c` with `c:& C`
-# (C a struct) reads the referent (#2288), so it is no `ptr` here.
+# True when the value arm `e` yields a `ptr`: a pointer by its type, or an
+# `@&` form.  A `c` with `c:& C` (C a struct) reads the referent (#2288), so
+# it is no `ptr` here.
 pub fn arm_value_is_ptr(s: *EmitterState, e: *Expr) -> bool
     if e != null and e.kind == ExprKind.Ident
         let loc: *LocalVar = find_local_struct_name(s, e.ident)
         if loc != null and lv_is_lent(loc) == 1 and lv_var_type(loc) == TypeKind.MutRef and lv_pointee_type(loc) == TypeKind.Struct
             return false
-    expr_is_ptr_valued(s, e)
+    ty_is_value_ptr(expr_slot_ty(e)) or expr_is_ptr_valued(s, e)
 
 # AGAST #2950: the phi of an if / match is a `ptr` when every arm with a value
 # yields one (`@&x`, an `@&T` local), and i64 otherwise.  Asked in the scope
@@ -1450,41 +1531,13 @@ pub fn arms_ptr_valued(s: *EmitterState, arms: *MatchArm) -> bool
         a = a.next
     n > 0
 
-# AGAST #1652/#1672: bring `reg` (the value emit_expr(e) produced) into the
-# i64 value model.  A `*T` slot -- `let p: *T = v`, `p = v`, `return v`,
-# `x.f = v`, `v as *T` -- holds i64, but `@&v` and an `@&T` local yield
-# `ptr`, so those get a ptrtoint.  Any other value is returned unchanged.
-pub fn ptr_value_to_i64(s: *EmitterState, e: *Expr, reg: i32) -> i32
-    if not expr_is_ptr_valued(s, e)
+# Value `reg` for a slot of kind `slot_type`: a
+# pointer slot (`*T`, `**T`, `@T`, `@&T`) holds a `ptr`, so an i64 gets an
+# inttoptr; any other slot gets `reg` back unchanged.
+pub fn ptr_slot_value(s: *EmitterState, slot_type: TypeKind, reg: i32) -> i32
+    if not ty_is_value_ptr(slot_type)
         return reg
-    let r: i32 = next_reg(s)
-    format_into(s, "  %.{r} = ptrtoint ptr %.{reg} to i64  ; #1652 @&T->*T\n")
-    return r
-
-# AGAST #1754: the inverse -- bring `reg` into an `@&T` (`ptr`) slot.  A
-# `*T` value / `-> @&T` call result is i64 and gets an inttoptr; a value
-# expr_is_ptr_valued already reports as `ptr` is returned unchanged.
-pub fn i64_value_to_ptr(s: *EmitterState, e: *Expr, reg: i32) -> i32
-    if expr_is_ptr_valued(s, e)
-        return reg
-    let r: i32 = next_reg(s)
-    format_into(s, "  %.{r} = inttoptr i64 %.{reg} to ptr  ; #1754 *T->@&T\n")
-    return r
-
-# ptr_value_to_i64, but only when the destination slot is i64-lowered
-# pointer: `*T` / `**T`, or `@T` (TypeKind.Ref, i64 too -- AGAST #1754); any
-# other slot type gets `reg` back unchanged.
-pub fn ptr_slot_value(s: *EmitterState, slot_type: TypeKind, e: *Expr, reg: i32) -> i32
-    if slot_type != TypeKind.Ptr and slot_type != TypeKind.PtrPtr and slot_type != TypeKind.Ref
-        return reg
-    return ptr_value_to_i64(s, e, reg)
-
-# AGAST #2391: i64_value_to_ptr, but only for an `@&T` (TypeKind.MutRef, `ptr`)
-# slot -- a tail `id(p)` or `self` in a `-> @&T` fn is i64 until here.
-pub fn mut_ref_slot_value(s: *EmitterState, slot_type: TypeKind, e: *Expr, reg: i32) -> i32
-    if slot_type != TypeKind.MutRef
-        return reg
-    return i64_value_to_ptr(s, e, reg)
+    reg_as_ptr(s, reg)
 
 # The j-th expression of an argument list (null past the end).
 pub fn nth_arg(args: *Expr, j: i32) -> *Expr
@@ -2258,6 +2311,8 @@ pub fn elem_mem_llvm(t: TypeKind) -> StrView
         # emit_module turns the count into a hard error.
         g_nd_elem_leaks = g_nd_elem_leaks + 1
         return "i64"
+    if ty_is_value_ptr(t)
+        return "ptr"
     let m: StrView = ty_mem_llvm(t)
     if m.len == 0
         return "i64"
@@ -2285,12 +2340,12 @@ pub fn emit_array_shape_llvm(s: *EmitterState, sh: *ArrayShape, from: i32)
 pub fn emit_array_elem_widen(s: *EmitterState, val: i32, t: TypeKind, ty: StrView) -> i32
     if ty_bits(t) == 64
         return val
-    var op: StrView = "ptrtoint"
-    if ty_is_signed(t)
-        op = "sext"
-    else if ty_bits(t) > 0
+    if ty_is_ptr(t) == 1
+        return reg_as_i64(s, val)
+    var op: StrView = "sext"
+    if ty_bits(t) > 0 and not ty_is_signed(t)
         op = "zext"   # unsigned, and bool's i1 (#2063)
-    else if ty_is_ptr(t) == 0
+    else if ty_bits(t) == 0
         return val
     let wide: i32 = next_reg(s)
     format_into(s, "  %.{wide} = {op} {ty} %.{val} to i64\n")
@@ -2299,13 +2354,12 @@ pub fn emit_array_elem_widen(s: *EmitterState, val: i32, t: TypeKind, ty: StrVie
 # The inverse of emit_array_elem_widen for a store: narrow an i64 value to the
 # element type `ty` (trunc ints, inttoptr pointers). i64 is returned as-is.
 pub fn emit_array_elem_narrow(s: *EmitterState, val: i32, t: TypeKind, ty: StrView) -> i32
-    var op: StrView = "trunc"
     if t == TypeKind.Ptr or t == TypeKind.PtrPtr
-        op = "inttoptr"
-    else if ty_int_in(t, 8, 32) == 0
+        return reg_as_ptr(s, val)
+    if ty_int_in(t, 8, 32) == 0
         return val
     let narrow: i32 = next_reg(s)
-    format_into(s, "  %.{narrow} = {op} i64 %.{val} to {ty}\n")
+    format_into(s, "  %.{narrow} = trunc i64 %.{val} to {ty}\n")
     return narrow
 
 # AGAST #3972: 1 when `f` is a `*S` field whose element `x.f[i]` is an S, a
@@ -2824,6 +2878,13 @@ pub fn emit_int_into_float_slot(s: *EmitterState, val_reg: i32, unsigned: i32, d
     r
 
 
+# True when `variant`'s payload in enum `name` is a pointer (`*T`, `@T`, `@&T`).
+pub fn tagged_payload_is_ptr(s: *EmitterState, name: StrView, variant: i32) -> bool
+    if is_tagged_enum_type(name)
+        return mangled_ref_prefix(tagged_enum_arg(s, name, variant)) > 0
+    let uf: *StructField = user_enum_tuple_field(s.sym.mono.pctx, name, variant)
+    uf != null and ty_is_value_ptr(uf.field_type)
+
 # `<dst> = load i<bits>, ptr <pay_ptr>` widened to i64 for a scalar payload
 # of `variant`; returns the i64 register.  See tagged_enum_scalar_bits.
 pub fn emit_tagged_payload_load(s: *EmitterState, pay_ptr: i32, name: StrView, variant: i32) -> i32
@@ -2831,6 +2892,8 @@ pub fn emit_tagged_payload_load(s: *EmitterState, pay_ptr: i32, name: StrView, v
     let ft: TypeKind = tagged_enum_float_type(s, name, variant)
     if ft != TypeKind.Void
         return emit_load_new(s, float_llvm_name(ft), pay_ptr)
+    if tagged_payload_is_ptr(s, name, variant)
+        return emit_load_ptr(s, pay_ptr)
     let shape: IntShape = tagged_enum_scalar_bits(s, name, variant)
     let bits: i32 = shape.bits
     let r: i32 = next_reg(s)
@@ -2852,10 +2915,11 @@ pub fn emit_tagged_payload_store(s: *EmitterState, val: i32, pay_ptr: i32, name:
         emit_store_typed(s, float_llvm_name(ft), val, pay_ptr)
         return
     let bits: i32 = tagged_enum_scalar_bits(s, name, variant).bits
-    var v: i32 = val
-    if bits != 64
-        v = next_reg(s)
-        format_into(s, "  %.{v} = trunc i64 %.{val} to i{bits}\n")
+    if bits == 64
+        emit_store_typed(s, "i64", val, pay_ptr)
+        return
+    let v: i32 = next_reg(s)
+    format_into(s, "  %.{v} = trunc i64 %.{val} to i{bits}\n")
     format_into(s, "  store i{bits} %.{v}, ptr %.{pay_ptr}\n")
 
 # Emit LLVM type with struct name support.  Tagged-enum types emit as the
@@ -3279,8 +3343,11 @@ pub fn emit_load_new(s: *EmitterState, ty: StrView, ptr: i32) -> i32
     dst
 
 # Emit `  store <ty> %.val, ptr %.ptr`.
+# An i64 slot takes a register holding a `ptr` as the `ptr` it is: both are
+# eight bytes.
 pub fn emit_store_typed(s: *EmitterState, ty: StrView, val: i32, ptr: i32)
-    format_into(s, "  store {ty} %.{val}, ptr %.{ptr}\n")
+    let vty: StrView = if ty.eq("i64") and reg_is_ptr(s, val) then "ptr" else ty
+    format_into(s, "  store {vty} %.{val}, ptr %.{ptr}\n")
 
 # Emit `  store <ty> <imm>, ptr %.ptr` (a constant store).
 pub fn emit_store_imm(s: *EmitterState, ty: StrView, imm: i64, ptr: i32)
@@ -3294,7 +3361,8 @@ pub fn emit_load_global(s: *EmitterState, ty: StrView, dst: i32, name: StrView)
 
 # Emit `  store <ty> %.val, ptr @<name>` (a global's storage).
 pub fn emit_store_global(s: *EmitterState, ty: StrView, val: i32, name: StrView)
-    format_into(s, "  store {ty} %.{val}, ptr @")
+    let vty: StrView = if ty.eq("i64") and reg_is_ptr(s, val) then "ptr" else ty
+    format_into(s, "  store {vty} %.{val}, ptr @")
     emit_name(s, global_ref(s, name))
     format_into(s, "\n")
 

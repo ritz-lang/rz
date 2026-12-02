@@ -183,7 +183,7 @@ pub fn emit_deref_operand_ptr(s: *EmitterState, x: *Expr) -> Option<DerefPtr>
             if mst == null
                 return None
             let addr: i32 = emit_expr(s, x)
-            let mp: i32 = ir_inttoptr_ptr(s.ir.out, @s.fcx.reg_counter, addr)
+            let mp: i32 = reg_as_ptr(s, addr)
             return deref_ptr_at(mp, mst, 1)
         ExprKind.Member =>
             var inner: MemberPtrResult
@@ -225,8 +225,7 @@ pub fn emit_deref_operand_ptr(s: *EmitterState, x: *Expr) -> Option<DerefPtr>
             var pl_ptr: i32 = emit_expr(s, x)
             if not deref_operand_is_ptr(s, x)
                 let pl_val: i32 = pl_ptr
-                pl_ptr = next_reg(s)
-                format_into(s, "  %.{pl_ptr} = inttoptr i64 %.{pl_val} to ptr\n")
+                pl_ptr = reg_as_ptr(s, pl_val)
             return deref_ptr_at(pl_ptr, pl_st, pl.levels)
     # AGAST #2805: `y + k` / `y - k` where y is a `**S` (`qq + 1`, or a call
     # returning one, `vec_as_ptr<*S>(@w) + 1`), or such a call bare: emit_expr
@@ -237,7 +236,7 @@ pub fn emit_deref_operand_ptr(s: *EmitterState, x: *Expr) -> Option<DerefPtr>
         match ptr_ptr_struct_operand(s, x)
             Some(pp) =>
                 let pp_val: i32 = emit_expr(s, x)
-                let pp_ptr: i32 = ir_inttoptr_ptr(s.ir.out, @s.fcx.reg_counter, pp_val)
+                let pp_ptr: i32 = reg_as_ptr(s, pp_val)
                 return deref_ptr_at(pp_ptr, pp.st, pp.levels)
             None => pass
     # AGAST #1924: `y + k` / `y - k` where y is a `*S` (`*(pp + i) + k`):
@@ -254,11 +253,10 @@ pub fn emit_deref_operand_ptr(s: *EmitterState, x: *Expr) -> Option<DerefPtr>
         if b_st == null
             return None
         let b_val: i32 = emit_expr(s, x)
-        # AGAST #3443: `x as @&S` is already the `ptr` an `@&T` lowers as
-        # (#1754); `as *S` / `as @S` are i64 addresses.
+        # `x as @&S` is the `ptr` it points at.
         if x.kind == ExprKind.Cast and x.type_kind == TypeKind.MutRef
             return deref_ptr_at(b_val, b_st, 1)
-        let b_ptr: i32 = ir_inttoptr_ptr(s.ir.out, @s.fcx.reg_counter, b_val)
+        let b_ptr: i32 = reg_as_ptr(s, b_val)
         return deref_ptr_at(b_ptr, b_st, 1)
     None
 
@@ -328,8 +326,7 @@ pub fn call_result_struct_levels(s: *EmitterState, e: *Expr) -> Option<StructLev
 # to the struct's address.  The call is emitted once.
 pub fn emit_call_result_struct_ptr(s: *EmitterState, e: *Expr, levels: i32) -> i32
     let val: i32 = emit_expr(s, e)
-    let p: i32 = next_reg(s)
-    format_into(s, "  %.{p} = inttoptr i64 %.{val} to ptr  ; call-result levels\n")
+    let p: i32 = reg_as_ptr(s, val)
     emit_load_levels(s, p, levels - 1)
 
 # AGAST #190 / #3325: `name[i].field` (e) over a module-level `[size x %P]`
@@ -379,9 +376,9 @@ fn emit_struct_const_member_ptr(s: *EmitterState, e: *Expr, result: *MemberPtrRe
 # The intrinsic has no FnDef, and call_result_struct_name's unwrap arm names
 # only a by-value struct payload, so this base fell to "unhandled
 # ExprKind.Member" even after #4458 typed the `let` form.  The unwrap loads the
-# payload as an i64 holding the pointer; inttoptr it (one load more for a
-# `**T` payload) and GEP the pointee's field, as a local of the same kind
-# does.  Leaves `result.success` 0 when it does not resolve the field.
+# payload's pointer (one load more for a `**T` payload) and GEPs the
+# pointee's field, as a local of the same kind does.  Leaves `result.success`
+# 0 when it does not resolve the field.
 fn unwrap_pointer_payload_member_ptr(s: *EmitterState, e: *Expr, result: *MemberPtrResult)
     if e.left == null
         return
@@ -395,8 +392,7 @@ fn unwrap_pointer_payload_member_ptr(s: *EmitterState, e: *Expr, result: *Member
     if uw_idx < 0
         return
     let uw_val: i32 = emit_expr(s, e.left)
-    let uw_ptr: i32 = next_reg(s)
-    format_into(s, "  %.{uw_ptr} = inttoptr i64 %.{uw_val} to ptr  ; unwrap pointer payload member\n")
+    let uw_ptr: i32 = reg_as_ptr(s, uw_val)
     # The payload register already holds the pointer the let-declaration
     # path stores in its slot, so one level fewer than local_struct_levels.
     var uw_levels: i32 = 1
@@ -600,8 +596,7 @@ fn member_ptr_of_call(s: *EmitterState, e: *Expr, result: *MemberPtrResult)
         let cp_idx: i32 = find_field_index(cp_st, e.ident).unwrap_or(-1)
         if cp_idx >= 0
             let cp_val: i32 = emit_expr(s, e.left)
-            let cp_ptr: i32 = next_reg(s)
-            format_into(s, "  %.{cp_ptr} = inttoptr i64 %.{cp_val} to ptr  ; *S call-result member\n")
+            let cp_ptr: i32 = reg_as_ptr(s, cp_val)
             emit_member_gep_from_ptr(s, result, cp_ptr, cp_st, cp_idx, get_field_type(cp_st, cp_idx))
             return
     # AGAST #4469: a pointer payload's field, `o.unwrap().f`.
@@ -750,7 +745,7 @@ fn member_ptr_of_binary(s: *EmitterState, e: *Expr, result: *MemberPtrResult)
     let field: *StructField = get_field_type(st, field_idx)
     # Evaluate the full binary expression to get the pointer
     let ptr_val: i32 = emit_expr(s, e.left)
-    let base_ptr: i32 = ir_inttoptr_ptr(s.ir.out, @s.fcx.reg_counter, ptr_val)
+    let base_ptr: i32 = reg_as_ptr(s, ptr_val)
     emit_member_gep_from_ptr(s, result, base_ptr, st, field_idx, field)
 
 # Array element case: struct_array[idx].field
@@ -962,9 +957,8 @@ fn member_ptr_index_of_ident(s: *EmitterState, e: *Expr, result: *MemberPtrResul
 
 
 # AGAST #1908: address of `p[i].field` for `e` = ExprKind.Member over ExprKind.Index,
-# where `p` (e.left.left) is a `*St` value and `st_name` names St.  The
-# pointer is an i64 value in ritz1, so: inttoptr, GEP one St per index, then
-# the field.  Returns 1 with `result` filled, or 0 if St or the field is
+# where `p` (e.left.left) is a `*St` value and `st_name` names St: GEP one St
+# per index, then the field.  Returns 1 with `result` filled, or 0 if St or the field is
 # unknown (the caller falls through to the "unhandled EXPR_MEMBER" error).
 # AGAST #2332: address of `a[i].field` and `a[i][j].field` for `a: [N]*S`.
 # Returns 1 when it took `e`.
@@ -986,7 +980,7 @@ fn emit_array_elem_member_ptr(s: *EmitterState, e: *Expr, result: *MemberPtrResu
     if field_idx < 0
         return false
     # A reference element may come back a `ptr` rather than an i64.
-    let elem_ptr: i32 = i64_value_to_ptr(s, e.left, emit_expr(s, e.left))
+    let elem_ptr: i32 = reg_as_ptr(s, emit_expr(s, e.left))
     emit_member_gep_from_ptr(s, result, elem_ptr, st, field_idx, get_field_type(st, field_idx))
     true
 
@@ -1022,7 +1016,7 @@ fn emit_ptr_elem_member_ptr(s: *EmitterState, e: *Expr, result: *MemberPtrResult
 pub fn emit_ptr_elem_addr(s: *EmitterState, ie: *Expr, st: *StructDef) -> i32
     let ptr_val: i32 = emit_expr(s, ie.left)
     let idx_reg: i32 = emit_expr(s, ie.right)
-    let base_ptr: i32 = ir_inttoptr_ptr(s.ir.out, @s.fcx.reg_counter, ptr_val)
+    let base_ptr: i32 = reg_as_ptr(s, ptr_val)
     let elem_ptr: i32 = next_reg(s)
     gep_struct_open(s, elem_ptr, st.name)
     format_into(s, ", ptr %.{base_ptr}, i64 %.{idx_reg}\n")
@@ -1054,7 +1048,7 @@ fn emit_ptr_ptr_elem_member_ptr(s: *EmitterState, e: *Expr, result: *MemberPtrRe
     let field_idx: i32 = find_field_index(st, e.ident).unwrap_or(-1)
     if field_idx < 0
         return false
-    let base_ptr: i32 = i64_value_to_ptr(s, e.left.left, emit_expr(s, e.left.left))
+    let base_ptr: i32 = reg_as_ptr(s, emit_expr(s, e.left.left))
     let idx_reg: i32 = emit_expr(s, e.left.right)
     let slot_ptr: i32 = next_reg(s)
     format_into(s, "  %.{slot_ptr} = getelementptr ptr, ptr %.{base_ptr}, i64 %.{idx_reg}\n")
@@ -1254,7 +1248,7 @@ pub fn emit_array_lit_value(s: *EmitterState, e: *Expr) -> i32
     entry_alloca_reg_end(s)
     emit_array_lit_into(s, sarr, sel_n, TypeKind.Struct, sel_sv, e)
     own_note_array_temp(s, e, sarr)
-    ir_ptrtoint_i64(s.ir.out, @s.fcx.reg_counter, sarr)
+    sarr
 
 # `x as T`: the result register (0 after a refusal).
 pub fn emit_cast_expr(s: *EmitterState, e: *Expr) -> i32
@@ -1279,20 +1273,17 @@ pub fn emit_cast_expr(s: *EmitterState, e: *Expr) -> i32
         # AGAST #3004: `r as C` with `r: @C`, `@&C` or `*C` is a copy of the
         # referent, as in ritz0.  It emitted `r`'s address as the `%C`.
         if ref_cast_reads_referent(s, e)
-            let ref_addr: i32 = i64_value_to_ptr(s, e.left, emit_expr(s, e.left))
+            let ref_addr: i32 = reg_as_ptr(s, emit_expr(s, e.left))
             let ref_val: i32 = next_reg(s)
             emit_struct_load_or_defer(s, TypeKind.Struct, ref_val, target_sv, ref_addr, no_name())
             return ref_val
-    # AGAST #1652: `s as *S` with `s: @&S` (a `ptr`) must yield the i64
-    # address the rest of the value model expects; only `as @&T` keeps it.
-    # AGAST #1754: and `p as @&S` (`p: *S`, i64) must inttoptr into the
-    # `ptr` an `@&T` is lowered as.
+    # A cast to a pointer is the address the operand holds: a `ptr` stays
+    # one, an integer gets an inttoptr.  Any other cast of a pointer reads
+    # its address as an integer.
     let cast_raw: i32 = emit_expr(s, e.left)
-    var cast_src: i32 = cast_raw
-    if target_ty != TypeKind.MutRef
-        cast_src = ptr_value_to_i64(s, e.left, cast_raw)
-    else
-        cast_src = i64_value_to_ptr(s, e.left, cast_raw)
+    if ty_is_value_ptr(target_ty)
+        return reg_as_ptr(s, cast_raw)
+    var cast_src: i32 = reg_int_value(s, cast_raw)
     var src_name: StrView = no_name()
     if e.left.kind == ExprKind.Ident
         let lv2: *LocalVar = find_local_struct_name(s, e.left.ident)
@@ -1476,8 +1467,7 @@ pub fn emit_through_elem_ptr(s: *EmitterState, e: *Expr) -> Option<NamedPtr>
         val = emit_expr(s, @t.deref)
     else
         val = emit_expr(s, @t.sum)
-    let elem_ptr: i32 = next_reg(s)
-    format_into(s, "  %.{elem_ptr} = inttoptr i64 %.{val} to ptr\n")
+    let elem_ptr: i32 = reg_as_ptr(s, val)
     Some(NamedPtr { reg: elem_ptr, name: held.name })
 
 # `p[i].f`'s address, for `e` = the ExprKind.Member.  Returns 1 when it took `e`.
