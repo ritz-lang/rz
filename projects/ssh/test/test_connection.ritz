@@ -1,0 +1,681 @@
+# projects/ssh/test/test_connection.ritz - the connection state machine
+#
+# A scripted server: each test feeds the payloads a server would send and
+# checks the payloads and events the connection produces. Covers opening,
+# requests and their answers, both directions of flow control, interleaved
+# stdout and stderr, every order of closing, the exit code, keepalives and
+# the protocol errors.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
+
+import ssh.connection {
+    ChannelEvent, ChannelId, Connection, ConnectionError, LOCAL_MAX_PACKET,
+    LOCAL_WINDOW, PtyRequest, Signal, TermSize, TerminalModes,
+    sends_env_by_default
+}
+import ssh.connection.exit { encode_exit_signal, encode_exit_status }
+import ssh.connection.messages {
+    ConnectionMessage, OpenFailureReason, encode_channel_failure,
+    encode_channel_open, encode_channel_request, encode_channel_success,
+    encode_close, encode_data, encode_eof, encode_extended_data,
+    encode_global_request, encode_open_confirmation, encode_open_failure,
+    encode_request_success, encode_window_adjust
+}
+import ssh.wire { WireError }
+
+# The server's number for our channel.
+const REMOTE: u32 = 7
+const MESSAGE_WINDOW_ADJUST: u8 = 93
+const MESSAGE_DATA: u8 = 94
+const MESSAGE_EOF: u8 = 96
+const MESSAGE_CLOSE: u8 = 97
+const MESSAGE_SUCCESS: u8 = 99
+const MESSAGE_FAILURE: u8 = 100
+const MESSAGE_REQUEST_SUCCESS: u8 = 81
+const MESSAGE_REQUEST_FAILURE: u8 = 82
+
+[[test_helper]]
+fn built(result: Result<Vec<u8>, WireError>) -> Vec<u8>
+    match result
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the scripted message encodes"
+            vec_new<u8>()
+
+# Hand the connection one message the server sent; it must accept it.
+[[test_helper]]
+fn deliver(connection: @&Connection, message: Result<Vec<u8>, WireError>)
+    let payload: Vec<u8> = built(message)
+    match connection.handle(span_from_vec<u8>(@payload))
+        Ok(_) => pass
+        Err(error) =>
+            eprint("refused: {error.describe()}\n")
+            assert false, "the connection accepts the message"
+
+# The error the connection refuses one message with, or None if it took it.
+[[test_helper]]
+fn refusal(connection: @&Connection, message: Result<Vec<u8>, WireError>) -> Option<ConnectionError>
+    let payload: Vec<u8> = built(message)
+    match connection.handle(span_from_vec<u8>(@payload))
+        Ok(_) => None
+        Err(error) => Some(error)
+
+# Every payload queued for the server, oldest first.
+fn sent(connection: @&Connection) -> Vec<Vec<u8>>
+    var out: Vec<Vec<u8>> = vec_new<Vec<u8>>()
+    loop
+        match connection.take_message()
+            Some(payload) => out.push(payload)
+            None => break
+    out
+
+# Every pending event, oldest first.
+fn events(connection: @&Connection) -> Vec<ChannelEvent>
+    var out: Vec<ChannelEvent> = vec_new<ChannelEvent>()
+    loop
+        match connection.next_event()
+            Some(event) => out.push(event)
+            None => break
+    out
+
+fn type_of(payload: @Vec<u8>) -> u8
+    if payload.len() == 0
+        return 0
+    payload.get(0)
+
+# The length of a CHANNEL_DATA payload's data, or -1 for another message.
+fn data_length(payload: @Vec<u8>) -> i64
+    match ConnectionMessage.parse(span_from_vec<u8>(payload))
+        Ok(message) => match message
+            Data(_, data) => data.len
+            _ => -1
+        Err(_) => -1
+
+# The bytes-to-add of a WINDOW_ADJUST, or -1 for another message.
+fn adjust_amount(payload: @Vec<u8>) -> i64
+    match ConnectionMessage.parse(span_from_vec<u8>(payload))
+        Ok(message) => match message
+            WindowAdjust(_, bytes) => bytes as i64
+            _ => -1
+        Err(_) => -1
+
+# A channel the server has confirmed with `window` and `max_packet`.
+[[test_helper]]
+fn opened(connection: @&Connection, window: u32, max_packet: u32) -> ChannelId
+    let id: ChannelId = match connection.open_session()
+        Ok(value) => value
+        Err(_) =>
+            assert false, "a session opens"
+            ChannelId { value: 0 }
+    sent(connection)
+    deliver(connection, encode_open_confirmation(id.number(), REMOTE, window, max_packet))
+    let seen: Vec<ChannelEvent> = events(connection)
+    assert seen.len() == 1, "one event"
+    id
+
+# True when `got` holds exactly the bytes of `want`.
+fn bytes_equal(got: @Vec<u8>, want: StrView) -> bool
+    if got.len() != want.len
+        return false
+    for i in 0..want.len
+        if got.get(i) != want.get(i)
+            return false
+    true
+
+[[test]]
+fn test_open_session_sends_channel_open_and_reports_opened() -> i32
+    var connection: Connection = Connection.new()
+    assert connection.is_idle(), "no channels yet"
+    let id: ChannelId = match connection.open_session()
+        Ok(value) => value
+        Err(_) =>
+            assert false, "a session opens"
+            return 1
+    assert not connection.is_idle(), "a channel is opening"
+    let out: Vec<Vec<u8>> = sent(@&connection)
+    assert out.len() == 1, "one CHANNEL_OPEN"
+    match ConnectionMessage.parse(span_from_vec<u8>(@out[0]))
+        Ok(message) => match message
+            ChannelOpen(kind, sender, window, max_packet) =>
+                assert kind.eq("session"), "a session channel"
+                assert sender == id.number(), "our number"
+                assert window == LOCAL_WINDOW, "our window"
+                assert max_packet == LOCAL_MAX_PACKET, "our maximum packet"
+            _ =>
+                assert false, "a CHANNEL_OPEN"
+        Err(_) =>
+            assert false, "the CHANNEL_OPEN parses"
+    assert connection.unsent(id).is_none(), "not open before the confirmation"
+    deliver(@&connection, encode_open_confirmation(id.number(), REMOTE, 1000, 100))
+    let seen: Vec<ChannelEvent> = events(@&connection)
+    assert seen.len() == 1, "one event"
+    match seen[0]
+        Opened(channel) =>
+            assert channel.number() == id.number(), "the channel opened"
+        _ =>
+            assert false, "Opened"
+    assert connection.unsent(id).unwrap_or(-1) == 0, "open, nothing unsent"
+    0
+
+[[test]]
+fn test_open_failure_reports_the_reason_and_frees_the_number() -> i32
+    var connection: Connection = Connection.new()
+    let id: ChannelId = connection.open_session().unwrap()
+    sent(@&connection)
+    deliver(@&connection, encode_open_failure(id.number(), OpenFailureReason.ResourceShortage, "busy"))
+    let seen: Vec<ChannelEvent> = events(@&connection)
+    assert seen.len() == 1, "one event"
+    match seen[0]
+        OpenFailed(channel, reason, description) =>
+            assert channel.number() == id.number(), "the channel"
+            assert reason == 4, "resource shortage"
+            assert description.as_view().eq("busy"), "description"
+        _ =>
+            assert false, "OpenFailed"
+    assert connection.is_idle(), "the refused channel is gone"
+    let again: ChannelId = connection.open_session().unwrap()
+    assert again.number() == id.number(), "the number is reused"
+    0
+
+[[test]]
+fn test_requests_are_answered_in_order() -> i32
+    var connection: Connection = Connection.new()
+    let id: ChannelId = opened(@&connection, 1000, 100)
+    let pty: PtyRequest = PtyRequest {
+        term: "xterm-256color",
+        size: TermSize.chars(80, 24),
+        modes: TerminalModes.new()
+    }
+    assert connection.request_pty(id, @pty).is_ok(), "pty-req is sent"
+    assert connection.request_shell(id).is_ok(), "shell is sent"
+    let out: Vec<Vec<u8>> = sent(@&connection)
+    assert out.len() == 2, "two requests"
+    match ConnectionMessage.parse(span_from_vec<u8>(@out[0]))
+        Ok(message) => match message
+            ChannelRequest(recipient, name, want_reply, _) =>
+                assert recipient == REMOTE, "addressed to the server's number"
+                assert name.eq("pty-req"), "pty-req"
+                assert want_reply, "pty-req wants a reply"
+            _ =>
+                assert false, "a CHANNEL_REQUEST"
+        Err(_) =>
+            assert false, "the request parses"
+    match ConnectionMessage.parse(span_from_vec<u8>(@out[1]))
+        Ok(message) => match message
+            ChannelRequest(_, name, want_reply, body) =>
+                assert name.eq("shell"), "shell"
+                assert want_reply, "shell wants a reply"
+                assert body.len == 0, "shell has no body"
+            _ =>
+                assert false, "a CHANNEL_REQUEST"
+        Err(_) =>
+            assert false, "the request parses"
+    deliver(@&connection, encode_channel_success(id.number()))
+    deliver(@&connection, encode_channel_failure(id.number()))
+    let seen: Vec<ChannelEvent> = events(@&connection)
+    assert seen.len() == 2, "two answers"
+    match seen[0]
+        RequestDone(_, request, accepted) =>
+            assert request.name().eq("pty-req"), "the first answer is the pty's"
+            assert accepted, "pty accepted"
+        _ =>
+            assert false, "RequestDone"
+    match seen[1]
+        RequestDone(_, request, accepted) =>
+            assert request.name().eq("shell"), "the second answer is the shell's"
+            assert not accepted, "shell refused"
+        _ =>
+            assert false, "RequestDone"
+    0
+
+[[test]]
+fn test_exec_sends_the_command() -> i32
+    var connection: Connection = Connection.new()
+    let id: ChannelId = opened(@&connection, 1000, 100)
+    assert connection.request_exec(id, "printf x; exit 3").is_ok(), "exec is sent"
+    let out: Vec<Vec<u8>> = sent(@&connection)
+    let want: Vec<u8> = built(encode_channel_request(REMOTE, "exec", true,
+                                                     "\x00\x00\x00\x10printf x; exit 3"))
+    assert out.len() == 1, "one request"
+    assert bytes_equal(@out[0], want.as_view()), "the exec request"
+    deliver(@&connection, encode_channel_success(id.number()))
+    let seen: Vec<ChannelEvent> = events(@&connection)
+    match seen[0]
+        RequestDone(_, request, accepted) =>
+            match request
+                Exec => pass
+                Pty | Shell =>
+                    assert false, "the exec's answer"
+            assert accepted, "exec accepted"
+        _ =>
+            assert false, "RequestDone"
+    0
+
+[[test]]
+fn test_env_window_change_and_signal_want_no_reply() -> i32
+    var connection: Connection = Connection.new()
+    let id: ChannelId = opened(@&connection, 1000, 100)
+    assert connection.set_env(id, "LANG", "C.UTF-8").is_ok(), "env"
+    let size: TermSize = TermSize { cols: 100, rows: 30, width_px: 0, height_px: 0 }
+    assert connection.window_change(id, @size).is_ok(), "window-change"
+    assert connection.send_signal(id, Signal.Int).is_ok(), "signal"
+    let out: Vec<Vec<u8>> = sent(@&connection)
+    assert out.len() == 3, "three requests"
+    let env: Vec<u8> = built(encode_channel_request(REMOTE, "env", false,
+                                                    "\x00\x00\x00\x04LANG\x00\x00\x00\x07C.UTF-8"))
+    assert bytes_equal(@out[0], env.as_view()), "env request"
+    let change: Vec<u8> = built(encode_channel_request(REMOTE, "window-change", false,
+                                                       "\x00\x00\x00\x64\x00\x00\x00\x1e\x00\x00\x00\x00\x00\x00\x00\x00"))
+    assert bytes_equal(@out[1], change.as_view()), "window-change request"
+    let signal: Vec<u8> = built(encode_channel_request(REMOTE, "signal", false,
+                                                       "\x00\x00\x00\x03INT"))
+    assert bytes_equal(@out[2], signal.as_view()), "signal request"
+    # No reply is owed, so an answer now is a protocol error.
+    match refusal(@&connection, encode_channel_success(id.number()))
+        Some(error) => match error
+            UnexpectedReply(number) =>
+                assert number == id.number(), "names the channel"
+            _ =>
+                assert false, "UnexpectedReply"
+        None =>
+            assert false, "an unasked-for answer is refused"
+    0
+
+[[test]]
+fn test_only_lang_is_sent_by_default() -> i32
+    assert sends_env_by_default("LANG"), "LANG"
+    assert not sends_env_by_default("LC_ALL"), "LC_ALL"
+    assert not sends_env_by_default("PATH"), "PATH"
+    assert not sends_env_by_default("lang"), "names are exact"
+    0
+
+[[test]]
+fn test_write_never_exceeds_the_peers_window() -> i32
+    var connection: Connection = Connection.new()
+    let id: ChannelId = opened(@&connection, 10, 4)
+    assert connection.write(id, "abcdefghijklmno").is_ok(), "15 bytes written"
+    let first: Vec<Vec<u8>> = sent(@&connection)
+    assert first.len() == 3, "the window admits three packets"
+    assert data_length(@first[0]) == 4, "a maximum packet"
+    assert data_length(@first[1]) == 4, "a maximum packet"
+    assert data_length(@first[2]) == 2, "the window's last two bytes"
+    assert connection.unsent(id).unwrap_or(-1) == 5, "five bytes wait"
+    assert connection.write(id, "p").is_ok(), "a write with no window queues"
+    assert sent(@&connection).len() == 0, "nothing past the window"
+    deliver(@&connection, encode_window_adjust(id.number(), 3))
+    let second: Vec<Vec<u8>> = sent(@&connection)
+    assert second.len() == 1, "three more bytes"
+    assert data_length(@second[0]) == 3, "exactly the adjustment"
+    deliver(@&connection, encode_window_adjust(id.number(), 100))
+    let third: Vec<Vec<u8>> = sent(@&connection)
+    assert third.len() == 1, "the rest"
+    assert data_length(@third[0]) == 3, "the last three bytes"
+    assert connection.unsent(id).unwrap_or(-1) == 0, "nothing waits"
+    0
+
+[[test]]
+fn test_eof_waits_for_unsent_data() -> i32
+    var connection: Connection = Connection.new()
+    let id: ChannelId = opened(@&connection, 2, 100)
+    assert connection.write(id, "abcd").is_ok(), "written"
+    assert connection.send_eof(id).is_ok(), "EOF asked for"
+    let first: Vec<Vec<u8>> = sent(@&connection)
+    assert first.len() == 1, "two bytes, no EOF yet"
+    assert type_of(@first[0]) == MESSAGE_DATA, "data"
+    match connection.write(id, "e")
+        Ok(_) =>
+            assert false, "a write after EOF is refused"
+        Err(error) => match error
+            WriteAfterEof(number) =>
+                assert number == id.number(), "names the channel"
+            _ =>
+                assert false, "WriteAfterEof"
+    deliver(@&connection, encode_window_adjust(id.number(), 10))
+    let second: Vec<Vec<u8>> = sent(@&connection)
+    assert second.len() == 2, "the rest, then EOF"
+    assert data_length(@second[0]) == 2, "the last two bytes"
+    assert type_of(@second[1]) == MESSAGE_EOF, "EOF after the data"
+    assert connection.send_eof(id).is_ok(), "a second EOF is a no-op"
+    assert sent(@&connection).len() == 0, "no second EOF on the wire"
+    0
+
+[[test]]
+fn test_window_adjust_sent_when_half_the_window_is_used() -> i32
+    var connection: Connection = Connection.new()
+    let id: ChannelId = opened(@&connection, 1000, 100)
+    var block: Vec<u8> = vec_new<u8>()
+    for i in 0..LOCAL_MAX_PACKET
+        block.push('z')
+    let packets: i64 = (LOCAL_WINDOW / 2 / LOCAL_MAX_PACKET) as i64
+    for i in 0..(packets - 1)
+        deliver(@&connection, encode_data(id.number(), span_from_vec<u8>(@block)))
+    assert sent(@&connection).len() == 0, "no adjust before half the window"
+    deliver(@&connection, encode_data(id.number(), span_from_vec<u8>(@block)))
+    let out: Vec<Vec<u8>> = sent(@&connection)
+    assert out.len() == 1, "one adjust at half the window"
+    assert type_of(@out[0]) == MESSAGE_WINDOW_ADJUST, "a WINDOW_ADJUST"
+    assert adjust_amount(@out[0]) == (LOCAL_WINDOW / 2) as i64, "returns what arrived"
+    assert events(@&connection).len() == packets, "every packet delivered"
+    0
+
+[[test]]
+fn test_peer_exceeding_the_window_is_refused() -> i32
+    var connection: Connection = Connection.new()
+    let id: ChannelId = opened(@&connection, 1000, 100)
+    # Once we have closed, no more window is granted; the peer may still
+    # send what it already holds, and no more.
+    assert connection.close(id).is_ok(), "we close"
+    sent(@&connection)
+    var block: Vec<u8> = vec_new<u8>()
+    for i in 0..LOCAL_MAX_PACKET
+        block.push('z')
+    let packets: i64 = (LOCAL_WINDOW / LOCAL_MAX_PACKET) as i64
+    for i in 0..packets
+        deliver(@&connection, encode_data(id.number(), span_from_vec<u8>(@block)))
+    assert sent(@&connection).len() == 0, "no adjust after our CLOSE"
+    match refusal(@&connection, encode_data(id.number(), "!"))
+        Some(error) => match error
+            WindowExceeded(number) =>
+                assert number == id.number(), "names the channel"
+            _ =>
+                assert false, "WindowExceeded"
+        None =>
+            assert false, "one byte past the window is refused"
+    0
+
+[[test]]
+fn test_peer_packet_over_our_maximum_is_refused() -> i32
+    var connection: Connection = Connection.new()
+    let id: ChannelId = opened(@&connection, 1000, 100)
+    var block: Vec<u8> = vec_new<u8>()
+    for i in 0..(LOCAL_MAX_PACKET + 1)
+        block.push('z')
+    match refusal(@&connection, encode_extended_data(id.number(), 1, span_from_vec<u8>(@block)))
+        Some(error) => match error
+            PacketTooLarge(number) =>
+                assert number == id.number(), "names the channel"
+            _ =>
+                assert false, "PacketTooLarge"
+        None =>
+            assert false, "a packet over our maximum is refused"
+    0
+
+[[test]]
+fn test_stdout_and_stderr_interleave_in_order() -> i32
+    var connection: Connection = Connection.new()
+    let id: ChannelId = opened(@&connection, 1000, 100)
+    deliver(@&connection, encode_data(id.number(), "out1"))
+    deliver(@&connection, encode_extended_data(id.number(), 1, "err1"))
+    deliver(@&connection, encode_extended_data(id.number(), 2, "other"))
+    deliver(@&connection, encode_data(id.number(), "out2"))
+    deliver(@&connection, encode_extended_data(id.number(), 1, "err2"))
+    let seen: Vec<ChannelEvent> = events(@&connection)
+    assert seen.len() == 4, "an unknown stream is dropped"
+    match seen[0]
+        Data(_, data) =>
+            assert bytes_equal(@data, "out1"), "first stdout"
+        _ =>
+            assert false, "stdout first"
+    match seen[1]
+        Stderr(_, data) =>
+            assert bytes_equal(@data, "err1"), "first stderr"
+        _ =>
+            assert false, "stderr second"
+    match seen[2]
+        Data(_, data) =>
+            assert bytes_equal(@data, "out2"), "second stdout"
+        _ =>
+            assert false, "stdout third"
+    match seen[3]
+        Stderr(_, data) =>
+            assert bytes_equal(@data, "err2"), "second stderr"
+        _ =>
+            assert false, "stderr fourth"
+    0
+
+[[test]]
+fn test_close_when_we_close_first() -> i32
+    var connection: Connection = Connection.new()
+    let id: ChannelId = opened(@&connection, 2, 100)
+    assert connection.write(id, "abcd").is_ok(), "written"
+    sent(@&connection)
+    assert connection.close(id).is_ok(), "we close"
+    let out: Vec<Vec<u8>> = sent(@&connection)
+    assert out.len() == 1, "CLOSE alone: unsent data is dropped"
+    assert type_of(@out[0]) == MESSAGE_CLOSE, "CLOSE"
+    assert connection.unsent(id).unwrap_or(-1) == 0, "the unsent data is gone"
+    assert events(@&connection).len() == 0, "not closed until the peer agrees"
+    assert connection.close(id).is_ok(), "a second close is a no-op"
+    assert sent(@&connection).len() == 0, "no second CLOSE"
+    # The peer may still send before its CLOSE arrives.
+    deliver(@&connection, encode_data(id.number(), "late"))
+    deliver(@&connection, encode_close(id.number()))
+    assert sent(@&connection).len() == 0, "our CLOSE already went"
+    let seen: Vec<ChannelEvent> = events(@&connection)
+    assert seen.len() == 2, "the late data, then Closed"
+    match seen[1]
+        Closed(channel) =>
+            assert channel.number() == id.number(), "the channel closed"
+        _ =>
+            assert false, "Closed"
+    assert connection.is_idle(), "the channel is released"
+    0
+
+[[test]]
+fn test_close_when_the_peer_closes_first() -> i32
+    var connection: Connection = Connection.new()
+    let id: ChannelId = opened(@&connection, 1000, 100)
+    deliver(@&connection, encode_close(id.number()))
+    let out: Vec<Vec<u8>> = sent(@&connection)
+    assert out.len() == 1, "we answer"
+    assert type_of(@out[0]) == MESSAGE_CLOSE, "with CLOSE"
+    let seen: Vec<ChannelEvent> = events(@&connection)
+    assert seen.len() == 1, "one event"
+    match seen[0]
+        Closed(_) => pass
+        _ =>
+            assert false, "Closed"
+    assert connection.is_idle(), "the channel is released"
+    match refusal(@&connection, encode_data(id.number(), "x"))
+        Some(error) => match error
+            UnknownChannel(number) =>
+                assert number == id.number(), "names the channel"
+            _ =>
+                assert false, "UnknownChannel"
+        None =>
+            assert false, "data for a released channel is refused"
+    match connection.close(id)
+        Ok(_) =>
+            assert false, "a released channel cannot be closed"
+        Err(error) => match error
+            UnknownChannel(_) => pass
+            _ =>
+                assert false, "UnknownChannel"
+    0
+
+[[test]]
+fn test_exec_ends_with_eof_exit_status_and_close() -> i32
+    var connection: Connection = Connection.new()
+    let id: ChannelId = opened(@&connection, 1000, 100)
+    deliver(@&connection, encode_data(id.number(), "x"))
+    deliver(@&connection, encode_eof(id.number()))
+    let status: Vec<u8> = built(encode_exit_status(3))
+    deliver(@&connection, encode_channel_request(id.number(), "exit-status", false,
+                                                 span_from_vec<u8>(@status)))
+    assert sent(@&connection).len() == 0, "exit-status wants no reply"
+    match refusal(@&connection, encode_data(id.number(), "y"))
+        Some(error) => match error
+            DataAfterEof(_) => pass
+            _ =>
+                assert false, "DataAfterEof"
+        None =>
+            assert false, "data after the peer's EOF is refused"
+    deliver(@&connection, encode_close(id.number()))
+    let seen: Vec<ChannelEvent> = events(@&connection)
+    assert seen.len() == 4, "data, EOF, exit, Closed"
+    match seen[1]
+        Eof(_) => pass
+        _ =>
+            assert false, "Eof"
+    match seen[2]
+        Exited(channel, exit) =>
+            assert channel.number() == id.number(), "the channel"
+            assert exit.exit_code() == 3, "exit 3"
+        _ =>
+            assert false, "Exited"
+    match seen[3]
+        Closed(_) => pass
+        _ =>
+            assert false, "Closed"
+    0
+
+[[test]]
+fn test_exit_signal_maps_to_128_plus_the_signal() -> i32
+    var connection: Connection = Connection.new()
+    let id: ChannelId = opened(@&connection, 1000, 100)
+    let body: Vec<u8> = built(encode_exit_signal("TERM", false, ""))
+    deliver(@&connection, encode_channel_request(id.number(), "exit-signal", false,
+                                                 span_from_vec<u8>(@body)))
+    let seen: Vec<ChannelEvent> = events(@&connection)
+    match seen[0]
+        Exited(_, exit) =>
+            assert exit.exit_code() == 143, "SIGTERM is 128 + 15"
+        _ =>
+            assert false, "Exited"
+    let bad: [2]u8 = [0, 0]
+    match refusal(@&connection, encode_channel_request(id.number(), "exit-status", false, @bad))
+        Some(error) => match error
+            Message(_) => pass
+            _ =>
+                assert false, "a malformed exit-status"
+        None =>
+            assert false, "a short exit-status is refused"
+    0
+
+[[test]]
+fn test_global_keepalive_is_acknowledged_and_others_refused() -> i32
+    var connection: Connection = Connection.new()
+    deliver(@&connection, encode_global_request("keepalive@openssh.com", true))
+    deliver(@&connection, encode_global_request("no-more-sessions@openssh.com", true))
+    deliver(@&connection, encode_global_request("hostkeys-00@openssh.com", false))
+    let out: Vec<Vec<u8>> = sent(@&connection)
+    assert out.len() == 2, "only the requests that want a reply are answered"
+    assert type_of(@out[0]) == MESSAGE_REQUEST_SUCCESS, "keepalive acknowledged"
+    assert type_of(@out[1]) == MESSAGE_REQUEST_FAILURE, "unknown request refused"
+    match refusal(@&connection, encode_request_success())
+        Some(error) => match error
+            UnexpectedMessage(number) =>
+                assert number == MESSAGE_REQUEST_SUCCESS, "names the message"
+            _ =>
+                assert false, "UnexpectedMessage"
+        None =>
+            assert false, "a reply to a request we never sent is refused"
+    0
+
+[[test]]
+fn test_channel_keepalive_is_acknowledged_and_unknown_refused() -> i32
+    var connection: Connection = Connection.new()
+    let id: ChannelId = opened(@&connection, 1000, 100)
+    let none: [0]u8 = []
+    deliver(@&connection, encode_channel_request(id.number(), "keepalive@openssh.com", true, @none))
+    deliver(@&connection, encode_channel_request(id.number(), "auth-agent-req@openssh.com", true, @none))
+    deliver(@&connection, encode_channel_request(id.number(), "x11-req", false, @none))
+    let out: Vec<Vec<u8>> = sent(@&connection)
+    assert out.len() == 2, "the two that want a reply"
+    assert type_of(@out[0]) == MESSAGE_SUCCESS, "keepalive acknowledged"
+    assert type_of(@out[1]) == MESSAGE_FAILURE, "unknown request refused"
+    assert events(@&connection).len() == 0, "nothing to report"
+    0
+
+[[test]]
+fn test_server_channel_open_is_refused() -> i32
+    var connection: Connection = Connection.new()
+    deliver(@&connection, encode_channel_open("auth-agent@openssh.com", 42, 1000, 100))
+    let out: Vec<Vec<u8>> = sent(@&connection)
+    assert out.len() == 1, "one answer"
+    match ConnectionMessage.parse(span_from_vec<u8>(@out[0]))
+        Ok(message) => match message
+            OpenFailure(recipient, reason, _) =>
+                assert recipient == 42, "addressed to the server's number"
+                assert reason == 1, "administratively prohibited"
+            _ =>
+                assert false, "an OPEN_FAILURE"
+        Err(_) =>
+            assert false, "the answer parses"
+    assert connection.is_idle(), "no channel was opened"
+    0
+
+[[test]]
+fn test_protocol_errors_name_the_channel() -> i32
+    var connection: Connection = Connection.new()
+    match refusal(@&connection, encode_eof(5))
+        Some(error) => match error
+            UnknownChannel(number) =>
+                assert number == 5, "names the number"
+            _ =>
+                assert false, "UnknownChannel"
+        None =>
+            assert false, "an unknown channel is refused"
+    let id: ChannelId = connection.open_session().unwrap()
+    sent(@&connection)
+    match refusal(@&connection, encode_data(id.number(), "early"))
+        Some(error) => match error
+            NotOpen(_) => pass
+            _ =>
+                assert false, "NotOpen"
+        None =>
+            assert false, "data before the confirmation is refused"
+    assert connection.request_shell(id).is_err(), "no request before the confirmation"
+    deliver(@&connection, encode_open_confirmation(id.number(), REMOTE, 4_294_967_000, 100))
+    match refusal(@&connection, encode_open_confirmation(id.number(), REMOTE, 1, 1))
+        Some(error) => match error
+            UnexpectedMessage(_) => pass
+            _ =>
+                assert false, "UnexpectedMessage"
+        None =>
+            assert false, "a second confirmation is refused"
+    match refusal(@&connection, encode_window_adjust(id.number(), 1000))
+        Some(error) => match error
+            WindowOverflow(_) => pass
+            _ =>
+                assert false, "WindowOverflow"
+        None =>
+            assert false, "a window past 2^32-1 is refused"
+    deliver(@&connection, encode_eof(id.number()))
+    match refusal(@&connection, encode_eof(id.number()))
+        Some(error) => match error
+            UnexpectedMessage(number) =>
+                assert number == MESSAGE_EOF, "a second EOF"
+            _ =>
+                assert false, "UnexpectedMessage"
+        None =>
+            assert false, "a second EOF is refused"
+    let trailing: [6]u8 = [97, 0, 0, 0, 0, 0]
+    match connection.handle(@trailing)
+        Ok(_) =>
+            assert false, "a malformed message is refused"
+        Err(error) => match error
+            Message(_) => pass
+            _ =>
+                assert false, "Message"
+    let error: ConnectionError = ConnectionError.WindowExceeded(1)
+    assert error.describe().eq("peer exceeded the channel window"), "describe"
+    0
+
+[[test]]
+fn test_channel_numbers_are_bounded() -> i32
+    var connection: Connection = Connection.new()
+    for i in 0..64
+        assert connection.open_session().is_ok(), "within the limit"
+    match connection.open_session()
+        Ok(_) =>
+            assert false, "the 65th channel is refused"
+        Err(error) => match error
+            TooManyChannels => pass
+            _ =>
+                assert false, "TooManyChannels"
+    0

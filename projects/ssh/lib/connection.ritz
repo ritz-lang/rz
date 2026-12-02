@@ -1,0 +1,595 @@
+# projects/ssh/lib/connection.ritz - the sans-IO SSH connection protocol
+#
+# RFC 4254 over an established, authenticated transport. `handle` takes one
+# message payload the transport delivered, `take_message` drains the
+# payloads to send, and `next_event` yields what happened on each channel.
+# Nothing here reads a socket or a clock.
+#
+# The client opens "session" channels only. A channel's two halves close
+# separately: our side sends data, then EOF, then CLOSE; the peer's side
+# does the same, and the channel is released when both CLOSEs have crossed.
+#
+# Flow control: the peer may send at most the window we granted. We grant
+# LOCAL_WINDOW and send WINDOW_ADJUST for what arrived once half of it is
+# used. Outgoing data waits in the channel until the peer's window and
+# maximum packet allow it, so we never send more than the peer granted.
+#
+# A global "keepalive@openssh.com" is acknowledged; any other global request
+# that wants a reply gets REQUEST_FAILURE, and an unknown channel request
+# that wants one gets CHANNEL_FAILURE. A channel the server opens towards us
+# is refused.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import ssh.connection.exit { parse_exit_signal, parse_exit_status }
+import ssh.connection.messages {
+    ConnectionMessage, ConnectionMessageType, EXTENDED_DATA_STDERR,
+    MessageParseError, OpenFailureReason, encode_channel_failure,
+    encode_channel_open, encode_channel_request, encode_channel_success,
+    encode_close, encode_data, encode_eof, encode_open_failure,
+    encode_request_failure, encode_request_success, encode_window_adjust
+}
+import ssh.wire { WireError, Writer }
+
+pub import ssh.connection.exit { EXIT_UNKNOWN_SIGNAL, ExitStatus, Signal }
+pub import ssh.connection.modes { PtyRequest, TermSize, TerminalMode, TerminalModes }
+
+# The window and largest data packet we grant a session channel: OpenSSH's
+# defaults (64 packets of 32 KiB).
+pub const LOCAL_WINDOW: u32 = 2_097_152
+pub const LOCAL_MAX_PACKET: u32 = 32_768
+# A window can never exceed a uint32 (RFC 4254 §5.2).
+const WINDOW_LIMIT: i64 = 4_294_967_295
+# Channels open at once; the client needs one per session.
+const MAX_CHANNELS: i64 = 64
+
+const SESSION: StrView = "session"
+const KEEPALIVE: StrView = "keepalive@openssh.com"
+
+# Environment variables the client passes with "env" unless told otherwise.
+const DEFAULT_ENV: [1]StrView = ["LANG"]
+
+# True when `name` is an environment variable the client sends by default.
+pub fn sends_env_by_default(name: StrView) -> bool
+    for default in DEFAULT_ENV
+        if default.eq(name)
+            return true
+    false
+
+# A channel, by the number we gave it.
+pub struct ChannelId
+    value: u32
+
+impl ChannelId
+    # Our channel number, as the peer addresses it.
+    pub fn number(self: ChannelId) -> u32
+        self.value
+
+# A channel request that waits for the server's answer.
+pub enum RequestKind
+    Pty
+    Shell
+    Exec
+
+impl RequestKind
+    # The request's name on the wire.
+    pub fn name(self: RequestKind) -> StrView
+        match self
+            Pty => "pty-req"
+            Shell => "shell"
+            Exec => "exec"
+
+# What happened on a channel.
+pub enum ChannelEvent
+    Opened(ChannelId)
+    OpenFailed
+        channel: ChannelId
+        reason: u32             # OpenFailureReason.from() names it
+        description: String
+    Data
+        channel: ChannelId
+        data: Vec<u8>
+    Stderr
+        channel: ChannelId
+        data: Vec<u8>
+    Eof(ChannelId)              # the peer will send no more data
+    Closed(ChannelId)           # both sides closed; the number is free again
+    RequestDone
+        channel: ChannelId
+        request: RequestKind
+        accepted: bool
+    Exited
+        channel: ChannelId
+        status: ExitStatus
+
+# Why the connection layer stopped. A protocol error from the peer ends the
+# connection; the driver sends DISCONNECT.
+pub enum ConnectionError
+    Message(MessageParseError)  # a malformed message
+    Encode(WireError)           # an outgoing message could not be built
+    UnexpectedMessage(u8)       # a message that cannot appear now
+    UnknownChannel(u32)         # no channel has this number
+    NotOpen(u32)                # the channel is not open for this
+    WindowExceeded(u32)         # the peer sent more than its window
+    PacketTooLarge(u32)         # the peer sent more than our maximum packet
+    WindowOverflow(u32)         # a WINDOW_ADJUST took the window past 2^32-1
+    UnexpectedReply(u32)        # a reply with no request waiting for it
+    DataAfterEof(u32)           # the peer sent data after its EOF
+    WriteAfterEof(u32)          # the caller wrote after sending EOF
+    TooManyChannels
+
+impl ConnectionError
+    # A short message a caller can print or put in a DISCONNECT.
+    pub fn describe(self: ConnectionError) -> StrView
+        match self
+            Message(error) => error.describe()
+            Encode(error) => error.describe()
+            UnexpectedMessage(_) => "unexpected connection message"
+            UnknownChannel(_) => "message for an unknown channel"
+            NotOpen(_) => "channel is not open"
+            WindowExceeded(_) => "peer exceeded the channel window"
+            PacketTooLarge(_) => "peer exceeded the channel's maximum packet"
+            WindowOverflow(_) => "channel window overflows"
+            UnexpectedReply(_) => "channel reply without a request"
+            DataAfterEof(_) => "channel data after EOF"
+            WriteAfterEof(_) => "write to a channel after EOF"
+            TooManyChannels => "too many open channels"
+
+enum ChannelState
+    Free
+    Opening                     # CHANNEL_OPEN sent, no answer yet
+    Open
+
+# Where a channel's incoming bytes belong. Extended data of a type other
+# than stderr is counted against the window and dropped.
+enum Stream
+    Stdout
+    Stderr
+    Unknown
+
+# Our half of a channel.
+enum SendHalf
+    Open
+    EofQueued                   # EOF goes once the unsent data drains
+    EofSent
+    Closed                      # CLOSE sent
+
+# The peer's half of a channel.
+enum RecvHalf
+    Open
+    Eof
+    Closed
+
+struct Channel
+    state: ChannelState
+    remote_id: u32
+    local_window: i64           # bytes the peer may still send us
+    consumed: i64               # bytes received since our last WINDOW_ADJUST
+    remote_window: i64          # bytes we may still send
+    remote_max_packet: i64
+    unsent: Vec<u8>             # written, waiting for the peer's window
+    send: SendHalf
+    recv: RecvHalf
+    replies: Vec<RequestKind>   # requests awaiting an answer, oldest first
+
+fn channel_new(state: ChannelState) -> Channel
+    Channel {
+        state: state,
+        remote_id: 0,
+        local_window: LOCAL_WINDOW as i64,
+        consumed: 0,
+        remote_window: 0,
+        remote_max_packet: 0,
+        unsent: vec_new<u8>(),
+        send: SendHalf.Open,
+        recv: RecvHalf.Open,
+        replies: vec_new<RequestKind>()
+    }
+
+# The stream extended data of type `code` belongs to.
+fn stream_of(code: u32) -> Stream
+    if code == EXTENDED_DATA_STDERR then Stream.Stderr else Stream.Unknown
+
+# A message of `kind` arrived where it cannot.
+fn unexpected(kind: ConnectionMessageType) -> ConnectionError
+    ConnectionError.UnexpectedMessage(kind.number())
+
+fn smallest(a: i64, b: i64) -> i64
+    if a < b then a else b
+
+# One connection's channels, outgoing payloads and pending events.
+pub struct Connection
+    channels: Vec<Channel>      # indexed by our channel number
+    outbound: Vec<Vec<u8>>
+    events: Vec<ChannelEvent>
+
+impl Connection
+    # No channels yet.
+    pub fn new() -> Connection
+        Connection {
+            channels: vec_new<Channel>(),
+            outbound: vec_new<Vec<u8>>(),
+            events: vec_new<ChannelEvent>()
+        }
+
+    # The next payload to hand the transport, oldest first, or None.
+    pub fn take_message(self: @&Connection) -> Option<Vec<u8>>
+        if self.outbound.is_empty()
+            return None
+        Some(self.outbound.remove(0))
+
+    # The next event, oldest first, or None.
+    pub fn next_event(self: @&Connection) -> Option<ChannelEvent>
+        if self.events.is_empty()
+            return None
+        Some(self.events.remove(0))
+
+    # True when no channel is open or opening.
+    pub fn is_idle(self: @Connection) -> bool
+        for i in 0..self.channels.len()
+            match self.channels[i].state
+                Free => pass
+                Opening | Open => return false
+        true
+
+    # Bytes written to `channel` that wait for the peer's window, or None
+    # when no such channel is open.
+    pub fn unsent(self: @Connection, channel: ChannelId) -> Option<i64>
+        let index: i64 = channel.value as i64
+        if index >= self.channels.len()
+            return None
+        match self.channels[index].state
+            Open => Some(self.channels[index].unsent.len())
+            Free | Opening => None
+
+    # Ask for a "session" channel. Opened or OpenFailed follows.
+    pub fn open_session(self: @&Connection) -> Result<ChannelId, ConnectionError>
+        var index: i64 = self.channels.len()
+        for i in 0..self.channels.len()
+            match self.channels[i].state
+                Free =>
+                    index = i
+                    break
+                Opening | Open => pass
+        if index == self.channels.len()
+            if index >= MAX_CHANNELS
+                return Err(ConnectionError.TooManyChannels)
+            self.channels.push(channel_new(ChannelState.Opening))
+        else
+            self.channels.set(index, channel_new(ChannelState.Opening))
+        let id: ChannelId = ChannelId { value: index as u32 }
+        self.queue(encode_channel_open(SESSION, id.value, LOCAL_WINDOW, LOCAL_MAX_PACKET))?
+        Ok(id)
+
+    # Request a pseudo-terminal. RequestDone follows.
+    pub fn request_pty(self: @&Connection, channel: ChannelId,
+                       pty: @PtyRequest) -> Result<(), ConnectionError>
+        let body: Vec<u8> = match pty.body()
+            Ok(value) => value
+            Err(error) => return Err(ConnectionError.Encode(error))
+        self.request(channel, Some(RequestKind.Pty), RequestKind.Pty.name(),
+                     span_from_vec<u8>(@body))
+
+    # Start the user's login shell. RequestDone follows.
+    pub fn request_shell(self: @&Connection, channel: ChannelId) -> Result<(), ConnectionError>
+        let none: Vec<u8> = vec_new<u8>()
+        self.request(channel, Some(RequestKind.Shell), RequestKind.Shell.name(),
+                     span_from_vec<u8>(@none))
+
+    # Run `command`. RequestDone follows.
+    pub fn request_exec(self: @&Connection, channel: ChannelId,
+                        command: StrView) -> Result<(), ConnectionError>
+        let body: Vec<u8> = request_body_text(command)?
+        self.request(channel, Some(RequestKind.Exec), RequestKind.Exec.name(),
+                     span_from_vec<u8>(@body))
+
+    # Pass one environment variable. The server may ignore it; no reply is
+    # asked for, as OpenSSH asks for none.
+    pub fn set_env(self: @&Connection, channel: ChannelId, name: StrView,
+                   value: StrView) -> Result<(), ConnectionError>
+        var writer: Writer = Writer.new()
+        encoded(writer.write_utf8(name))?
+        encoded(writer.write_utf8(value))?
+        self.request(channel, None, "env", writer.bytes())
+
+    # Tell the server the terminal's new size.
+    pub fn window_change(self: @&Connection, channel: ChannelId,
+                         size: @TermSize) -> Result<(), ConnectionError>
+        var writer: Writer = Writer.new()
+        encoded(size.write(@&writer))?
+        self.request(channel, None, "window-change", writer.bytes())
+
+    # Deliver `signal` to the remote process.
+    pub fn send_signal(self: @&Connection, channel: ChannelId,
+                       signal: Signal) -> Result<(), ConnectionError>
+        let body: Vec<u8> = request_body_text(signal.name())?
+        self.request(channel, None, "signal", span_from_vec<u8>(@body))
+
+    # Send `data` as the channel's standard input. What the peer's window
+    # does not yet admit waits in the channel and goes as WINDOW_ADJUSTs
+    # arrive.
+    pub fn write(self: @&Connection, channel: ChannelId,
+                 data: [u8]) -> Result<(), ConnectionError>
+        let index: i64 = self.open_slot(channel.value)?
+        match self.channels[index].send
+            Open => pass
+            EofQueued | EofSent => return Err(ConnectionError.WriteAfterEof(channel.value))
+            Closed => return Err(ConnectionError.NotOpen(channel.value))
+        if not self.channels[index].unsent.push_span(data)
+            return Err(ConnectionError.Encode(WireError.AllocationFailed))
+        self.flush(index)
+
+    # Send EOF once the data written so far has gone. Again is a no-op.
+    pub fn send_eof(self: @&Connection, channel: ChannelId) -> Result<(), ConnectionError>
+        let index: i64 = self.open_slot(channel.value)?
+        match self.channels[index].send
+            Open =>
+                self.channels[index].send = SendHalf.EofQueued
+                self.flush(index)
+            EofQueued | EofSent | Closed => Ok(())
+
+    # Close our side now, dropping data the peer's window has not admitted.
+    # Closed follows once the peer's CLOSE arrives. Again is a no-op.
+    pub fn close(self: @&Connection, channel: ChannelId) -> Result<(), ConnectionError>
+        let index: i64 = self.open_slot(channel.value)?
+        self.send_close(index)
+
+    # Act on one message payload from the transport, type byte first.
+    pub fn handle(self: @&Connection, payload: [u8]) -> Result<(), ConnectionError>
+        let message: ConnectionMessage = match ConnectionMessage.parse(payload)
+            Ok(value) => value
+            Err(error) => return Err(ConnectionError.Message(error))
+        match message
+            GlobalRequest(name, want_reply) => self.answer_global(name, want_reply)
+            RequestSuccess => Err(unexpected(ConnectionMessageType.RequestSuccess))
+            RequestFailure => Err(unexpected(ConnectionMessageType.RequestFailure))
+            ChannelOpen(_, sender, _, _) =>
+                self.queue(encode_open_failure(sender, OpenFailureReason.AdministrativelyProhibited,
+                                               "this client opens no channels for the server"))
+            OpenConfirmation(recipient, sender, window, max_packet) =>
+                self.confirmed(recipient, sender, window, max_packet)
+            OpenFailure(recipient, reason, description) =>
+                self.refused(recipient, reason, description)
+            WindowAdjust(recipient, bytes) => self.adjusted(recipient, bytes)
+            Data(recipient, data) => self.received(recipient, Stream.Stdout, data)
+            ExtendedData(recipient, code, data) =>
+                self.received(recipient, stream_of(code), data)
+            Eof(recipient) => self.peer_eof(recipient)
+            Close(recipient) => self.peer_close(recipient)
+            ChannelRequest(recipient, name, want_reply, body) =>
+                self.peer_request(recipient, name, want_reply, body)
+            ChannelSuccess(recipient) => self.answered(recipient, true)
+            ChannelFailure(recipient) => self.answered(recipient, false)
+
+    fn queue(self: @&Connection, message: Result<Vec<u8>, WireError>) -> Result<(), ConnectionError>
+        match message
+            Ok(payload) =>
+                self.outbound.push(payload)
+                Ok(())
+            Err(error) => Err(ConnectionError.Encode(error))
+
+    # The index of channel `number` in any state but Free.
+    fn slot(self: @Connection, number: u32) -> Result<i64, ConnectionError>
+        let index: i64 = number as i64
+        if index >= self.channels.len()
+            return Err(ConnectionError.UnknownChannel(number))
+        match self.channels[index].state
+            Free => Err(ConnectionError.UnknownChannel(number))
+            Opening | Open => Ok(index)
+
+    # The index of channel `number`, which must be open.
+    fn open_slot(self: @Connection, number: u32) -> Result<i64, ConnectionError>
+        let index: i64 = self.slot(number)?
+        match self.channels[index].state
+            Open => Ok(index)
+            Free | Opening => Err(ConnectionError.NotOpen(number))
+
+    fn request(self: @&Connection, channel: ChannelId, reply: Option<RequestKind>,
+               name: StrView, body: [u8]) -> Result<(), ConnectionError>
+        let index: i64 = self.open_slot(channel.value)?
+        match self.channels[index].send
+            Closed => return Err(ConnectionError.NotOpen(channel.value))
+            Open | EofQueued | EofSent => pass
+        let remote: u32 = self.channels[index].remote_id
+        match reply
+            Some(kind) =>
+                self.queue(encode_channel_request(remote, name, true, body))?
+                self.channels[index].replies.push(kind)
+            None =>
+                self.queue(encode_channel_request(remote, name, false, body))?
+        Ok(())
+
+    # Send what the peer's window and maximum packet admit, then a queued
+    # EOF once nothing is left.
+    fn flush(self: @&Connection, index: i64) -> Result<(), ConnectionError>
+        let remote: u32 = self.channels[index].remote_id
+        let max_packet: i64 = self.channels[index].remote_max_packet
+        let waiting: i64 = self.channels[index].unsent.len()
+        var sent: i64 = 0
+        while sent < waiting
+            let admitted: i64 = smallest(self.channels[index].remote_window, max_packet)
+            let chunk: i64 = smallest(waiting - sent, admitted)
+            if chunk <= 0
+                break
+            let message: Result<Vec<u8>, WireError> = encode_data(remote,
+                span_from_vec<u8>(@self.channels[index].unsent).slice(sent, sent + chunk))
+            self.queue(message)?
+            self.channels[index].remote_window -= chunk
+            sent += chunk
+        # The sent prefix leaves in one copy, however many packets it made.
+        if sent > 0
+            let rest: Vec<u8> = self.channels[index].unsent.slice(sent, waiting)
+            self.channels[index].unsent = rest
+        if sent < waiting
+            return Ok(())
+        match self.channels[index].send
+            EofQueued =>
+                self.queue(encode_eof(remote))?
+                self.channels[index].send = SendHalf.EofSent
+            Open | EofSent | Closed => pass
+        Ok(())
+
+    fn send_close(self: @&Connection, index: i64) -> Result<(), ConnectionError>
+        match self.channels[index].send
+            Closed => return Ok(())
+            Open | EofQueued | EofSent => pass
+        self.channels[index].unsent.clear()
+        self.channels[index].send = SendHalf.Closed
+        self.queue(encode_close(self.channels[index].remote_id))
+
+    fn answer_global(self: @&Connection, name: StrView,
+                     want_reply: bool) -> Result<(), ConnectionError>
+        if not want_reply
+            return Ok(())
+        if name.eq(KEEPALIVE)
+            return self.queue(encode_request_success())
+        self.queue(encode_request_failure())
+
+    fn confirmed(self: @&Connection, recipient: u32, sender: u32, window: u32,
+                 max_packet: u32) -> Result<(), ConnectionError>
+        let index: i64 = self.slot(recipient)?
+        match self.channels[index].state
+            Opening => pass
+            Free | Open =>
+                return Err(unexpected(ConnectionMessageType.OpenConfirmation))
+        self.channels[index].state = ChannelState.Open
+        self.channels[index].remote_id = sender
+        self.channels[index].remote_window = window as i64
+        self.channels[index].remote_max_packet = max_packet as i64
+        self.events.push(ChannelEvent.Opened(ChannelId { value: recipient }))
+        Ok(())
+
+    fn refused(self: @&Connection, recipient: u32, reason: u32,
+               description: StrView) -> Result<(), ConnectionError>
+        let index: i64 = self.slot(recipient)?
+        match self.channels[index].state
+            Opening => pass
+            Free | Open =>
+                return Err(unexpected(ConnectionMessageType.OpenFailure))
+        self.channels.set(index, channel_new(ChannelState.Free))
+        self.events.push(ChannelEvent.OpenFailed {
+            channel: ChannelId { value: recipient },
+            reason: reason,
+            description: string_from(description)
+        })
+        Ok(())
+
+    fn adjusted(self: @&Connection, recipient: u32, bytes: u32) -> Result<(), ConnectionError>
+        let index: i64 = self.open_slot(recipient)?
+        let window: i64 = self.channels[index].remote_window + (bytes as i64)
+        if window > WINDOW_LIMIT
+            return Err(ConnectionError.WindowOverflow(recipient))
+        self.channels[index].remote_window = window
+        match self.channels[index].send
+            Open | EofQueued => self.flush(index)
+            EofSent | Closed => Ok(())
+
+    # Data on one stream: counted against our window, then reported.
+    fn received(self: @&Connection, recipient: u32, stream: Stream,
+                data: [u8]) -> Result<(), ConnectionError>
+        let index: i64 = self.open_slot(recipient)?
+        match self.channels[index].recv
+            Open => pass
+            Eof | Closed => return Err(ConnectionError.DataAfterEof(recipient))
+        let length: i64 = data.len
+        if length > (LOCAL_MAX_PACKET as i64)
+            return Err(ConnectionError.PacketTooLarge(recipient))
+        if length > self.channels[index].local_window
+            return Err(ConnectionError.WindowExceeded(recipient))
+        self.channels[index].local_window -= length
+        self.channels[index].consumed += length
+        let channel: ChannelId = ChannelId { value: recipient }
+        var copy: Vec<u8> = vec_new<u8>()
+        copy.push_span(data)
+        match stream
+            Stdout => self.events.push(ChannelEvent.Data { channel: channel, data: copy })
+            Stderr => self.events.push(ChannelEvent.Stderr { channel: channel, data: copy })
+            Unknown => pass
+        self.grant(index)
+
+    # Return what arrived to the peer's window once half of it is used.
+    fn grant(self: @&Connection, index: i64) -> Result<(), ConnectionError>
+        let consumed: i64 = self.channels[index].consumed
+        if consumed < (LOCAL_WINDOW as i64) / 2
+            return Ok(())
+        match self.channels[index].send
+            Closed => return Ok(())
+            Open | EofQueued | EofSent => pass
+        self.queue(encode_window_adjust(self.channels[index].remote_id, consumed as u32))?
+        self.channels[index].local_window += consumed
+        self.channels[index].consumed = 0
+        Ok(())
+
+    fn peer_eof(self: @&Connection, recipient: u32) -> Result<(), ConnectionError>
+        let index: i64 = self.open_slot(recipient)?
+        match self.channels[index].recv
+            Open => pass
+            Eof | Closed =>
+                return Err(unexpected(ConnectionMessageType.Eof))
+        self.channels[index].recv = RecvHalf.Eof
+        self.events.push(ChannelEvent.Eof(ChannelId { value: recipient }))
+        Ok(())
+
+    # The peer closed: answer with our CLOSE if it has not gone, and release
+    # the channel.
+    fn peer_close(self: @&Connection, recipient: u32) -> Result<(), ConnectionError>
+        let index: i64 = self.open_slot(recipient)?
+        self.send_close(index)?
+        self.channels.set(index, channel_new(ChannelState.Free))
+        self.events.push(ChannelEvent.Closed(ChannelId { value: recipient }))
+        Ok(())
+
+    fn peer_request(self: @&Connection, recipient: u32, name: StrView,
+                    want_reply: bool, body: [u8]) -> Result<(), ConnectionError>
+        let index: i64 = self.open_slot(recipient)?
+        let remote: u32 = self.channels[index].remote_id
+        let channel: ChannelId = ChannelId { value: recipient }
+        let accepted: bool = match name
+            "exit-status" =>
+                let status: ExitStatus = parsed(parse_exit_status(body))?
+                self.events.push(ChannelEvent.Exited { channel: channel, status: status })
+                true
+            "exit-signal" =>
+                let status: ExitStatus = parsed(parse_exit_signal(body))?
+                self.events.push(ChannelEvent.Exited { channel: channel, status: status })
+                true
+            "eow@openssh.com" => true
+            _ => name.eq(KEEPALIVE)
+        if not want_reply
+            return Ok(())
+        if accepted
+            return self.queue(encode_channel_success(remote))
+        self.queue(encode_channel_failure(remote))
+
+    fn answered(self: @&Connection, recipient: u32, accepted: bool) -> Result<(), ConnectionError>
+        let index: i64 = self.open_slot(recipient)?
+        if self.channels[index].replies.is_empty()
+            return Err(ConnectionError.UnexpectedReply(recipient))
+        let request: RequestKind = self.channels[index].replies.remove(0)
+        self.events.push(ChannelEvent.RequestDone {
+            channel: ChannelId { value: recipient },
+            request: request,
+            accepted: accepted
+        })
+        Ok(())
+
+# A request body that is one string.
+fn request_body_text(text: StrView) -> Result<Vec<u8>, ConnectionError>
+    var writer: Writer = Writer.new()
+    encoded(writer.write_utf8(text))?
+    Ok(writer.into_vec())
+
+fn encoded(result: Result<(), WireError>) -> Result<(), ConnectionError>
+    match result
+        Ok(_) => Ok(())
+        Err(error) => Err(ConnectionError.Encode(error))
+
+fn parsed(result: Result<ExitStatus, MessageParseError>) -> Result<ExitStatus, ConnectionError>
+    match result
+        Ok(value) => Ok(value)
+        Err(error) => Err(ConnectionError.Message(error))

@@ -4,10 +4,12 @@
 #
 # This is the platform wiring around the sans-IO stack (docs/DESIGN.md): a
 # TCP Socket, the system CSPRNG, the terminal for a passphrase, and the
-# ssh-agent at SSH_AUTH_SOCK. It completes the key exchange and user
-# authentication; the session channel (exec, shell) is the connection layer's
-# job and is not wired here.
+# ssh-agent at SSH_AUTH_SOCK. With a command it runs it on a session channel,
+# copies its stdout and stderr out, and exits with its exit code (128 + n for
+# a signal). Standard input is not forwarded: the channel gets EOF at once.
 
+import ritzlib.errno { Errno }
+import ritzlib.fd { fd_stderr, fd_stdout }
 import ritzlib.fs { is_file, read_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.io { eprints }
@@ -26,6 +28,9 @@ import cryptosec.random { random_bytes }
 import ssh.agent { Agent, NoAgent, StreamAgent }
 import ssh.cli { SSH_USAGE, wants_help }
 import ssh.client { Client, ClientError, ClientEvent, client_new }
+import ssh.connection {
+    ChannelEvent, ChannelId, Connection, ConnectionError, sends_env_by_default
+}
 import ssh.config { Config, Resolved, UserSource, config_new }
 import ssh.keyfile { Ed25519Key, KeyFileError, parse_private }
 import ssh.transport { HostPolicy, Rng }
@@ -196,9 +201,95 @@ fn connected_socket(host: StrView, port: i64) -> Option<Socket>
             socket.close()
             None
 
+# What the session loop has reached.
+enum Session
+    Waiting                      # not yet authenticated, or the channel is open
+    Finished(i32)                # the process exit code
+
+# One remote command on a session channel, and what it has reported.
+struct ExecSession
+    command: StrView             # views argv
+    exit_code: i32               # EXIT_FAIL until exit-status arrives
+    methods: String              # what the server offered after a refusal
+
+impl ExecSession
+    # Act on one client event: report it, and open the session channel once
+    # authenticated. Finished once the channel has closed.
+    fn on_event(self: @&ExecSession, channels: @&Connection, event: ClientEvent) -> Session
+        match event
+            ClientEvent.Banner(text) =>
+                eprint("{text.as_view()}\n")
+                Session.Waiting
+            ClientEvent.ServerSigAlgs(_) => Session.Waiting
+            ClientEvent.HostKeyUnknown(fingerprint) =>
+                eprint("ssh: unknown host key {fingerprint.as_view()}\n")
+                Session.Waiting
+            ClientEvent.Authenticated =>
+                match channels.open_session()
+                    Ok(_) => Session.Waiting
+                    Err(error) =>
+                        eprint("ssh: {error.describe()}\n")
+                        Session.Finished(EXIT_FAIL)
+            ClientEvent.Failed(offered, _) =>
+                self.methods = offered
+                Session.Waiting
+            ClientEvent.Disconnected(_, description) =>
+                eprint("{description.as_view()}\n")
+                Session.Waiting
+            ClientEvent.Channel(channel_event) => self.on_channel(channels, channel_event)
+
+    # Act on one channel event; Finished once the channel has closed.
+    fn on_channel(self: @&ExecSession, channels: @&Connection,
+                  event: ChannelEvent) -> Session
+        match event
+            Opened(channel) =>
+                match self.start(channels, channel)
+                    Ok(_) => Session.Waiting
+                    Err(error) =>
+                        eprint("ssh: {error.describe()}\n")
+                        Session.Finished(EXIT_FAIL)
+            OpenFailed(_, _, description) =>
+                eprint("ssh: the server refused the session: {description.as_view()}\n")
+                Session.Finished(EXIT_FAIL)
+            Data(_, data) =>
+                copy_out(fd_stdout().write_all(span_from_vec<u8>(@data)))
+            Stderr(_, data) =>
+                copy_out(fd_stderr().write_all(span_from_vec<u8>(@data)))
+            RequestDone(channel, request, accepted) =>
+                if accepted
+                    return Session.Waiting
+                eprint("ssh: the server refused {request.name()}\n")
+                match channels.close(channel)
+                    Ok(_) => Session.Waiting
+                    Err(error) =>
+                        eprint("ssh: {error.describe()}\n")
+                        Session.Finished(EXIT_FAIL)
+            Exited(_, status) =>
+                self.exit_code = status.exit_code()
+                Session.Waiting
+            Eof(_) => Session.Waiting
+            Closed(_) => Session.Finished(self.exit_code)
+
+    # Pass LANG if it is set, run the command and end its stdin.
+    fn start(self: @ExecSession, channels: @&Connection,
+             channel: ChannelId) -> Result<(), ConnectionError>
+        let lang: StrView = env_get_or("LANG", "")
+        if lang.len > 0 and sends_env_by_default("LANG")
+            channels.set_env(channel, "LANG", lang)?
+        channels.request_exec(channel, self.command)?
+        channels.send_eof(channel)
+
+# A local stdout or stderr that stopped taking bytes (`| head`) ends nothing:
+# the remote command still decides the exit code, as with OpenSSH.
+fn copy_out(written: Result<(), Errno>) -> Session
+    match written
+        Ok(_) => Session.Waiting
+        Err(_) => Session.Waiting
+
 # Run one connection to completion. Returns the process exit code.
 fn run_client<A: Agent>(socket: Socket, host: StrView, user: StrView,
-                        identities: Vec<AuthIdentity>, agent: A) -> i32
+                        command: StrView, identities: Vec<AuthIdentity>,
+                        agent: A) -> i32
     defer socket.close()
     var client: Client<SystemRng, A> = match client_new(
         SystemRng{}, HostPolicy.AcceptAny, now_nanos() / 1_000_000,
@@ -208,11 +299,18 @@ fn run_client<A: Agent>(socket: Socket, host: StrView, user: StrView,
             let text: String = error.describe()
             eprints("ssh: {text.as_view()}\n")
             return EXIT_FAIL
-    var methods: String = string_new()
+    var session: ExecSession = ExecSession {
+        command: command, exit_code: EXIT_FAIL, methods: string_new()
+    }
     var rounds: i64 = 0
-    while not client.is_done() and rounds < MAX_ROUNDS
+    while not client.is_done() and (client.in_session() or rounds < MAX_ROUNDS)
         rounds += 1
-        let out: Vec<u8> = client.take_output()
+        let out: Vec<u8> = match client.take_output()
+            Ok(bytes) => bytes
+            Err(error) =>
+                let text: String = error.describe()
+                eprints("ssh: {text.as_view()}\n")
+                return EXIT_FAIL
         if out.len > 0
             match socket.send_all(span_from_vec<u8>(@out))
                 Ok(_) => pass
@@ -224,9 +322,13 @@ fn run_client<A: Agent>(socket: Socket, host: StrView, user: StrView,
             Ok(read) =>
                 if read == 0
                     break
-            Err(_) =>
-                eprints("ssh: the connection was lost\n")
-                return EXIT_FAIL
+            Err(error) =>
+                # A quiet remote command is not a lost connection.
+                match error
+                    Errno.Again => continue
+                    _ =>
+                        eprints("ssh: the connection was lost\n")
+                        return EXIT_FAIL
         client.feed(span_from_vec<u8>(@buf))
         match client.advance(now_nanos() / 1_000_000)
             Ok(_) => pass
@@ -236,23 +338,16 @@ fn run_client<A: Agent>(socket: Socket, host: StrView, user: StrView,
                 return EXIT_FAIL
         loop
             match client.next_event()
-                Some(event) => match event
-                    ClientEvent.Banner(text) =>
-                        eprint("{text.as_view()}\n")
-                    ClientEvent.ServerSigAlgs(_) => pass
-                    ClientEvent.HostKeyUnknown(fingerprint) =>
-                        eprint("ssh: unknown host key {fingerprint.as_view()}\n")
-                    ClientEvent.Authenticated => pass
-                    ClientEvent.Failed(offered, _) =>
-                        methods = offered
-                    ClientEvent.Disconnected(_, description) =>
-                        eprint("{description.as_view()}\n")
+                Some(event) =>
+                    match session.on_event(client.channels(), event)
+                        Waiting => pass
+                        Finished(code) => return code
                 None => break
     if client.authenticated()
-        eprint("Authenticated to {host} as {user}; session channels are not implemented yet\n")
-        return EXIT_OK
-    if methods.len() > 0
-        eprint("Permission denied ({methods.as_view()}).\n")
+        eprints("ssh: the connection closed before the command finished\n")
+        return EXIT_FAIL
+    if session.methods.len() > 0
+        eprint("Permission denied ({session.methods.as_view()}).\n")
     else
         eprints("ssh: authentication did not complete\n")
     EXIT_FAIL
@@ -326,6 +421,11 @@ pub fn main(args: Span<StrView>) -> i32
         Some(identity) => file_keys.push(identity)
         None => pass
 
+    let command: StrView = match options.command
+        Some(text) => text
+        None =>
+            eprints("ssh: an interactive shell is not supported yet; give a command\n")
+            return EXIT_USAGE
     let socket: Socket = match connected_socket(host, port)
         Some(value) => value
         None => return EXIT_FAIL
@@ -353,8 +453,8 @@ pub fn main(args: Span<StrView>) -> i32
         Some(agent) =>
             let identities: Vec<AuthIdentity> = merge_identities(agent_keys, file_keys,
                                                                  identities_only)
-            run_client(socket, host, user, identities, agent)
+            run_client(socket, host, user, command, identities, agent)
         None =>
             let identities: Vec<AuthIdentity> = merge_identities(agent_keys, file_keys,
                                                                  identities_only)
-            run_client(socket, host, user, identities, NoAgent{})
+            run_client(socket, host, user, command, identities, NoAgent{})
