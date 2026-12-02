@@ -11,9 +11,16 @@ this the guest's DHCP server and ARP peer, and its TCP peer:
   7002  reset: the connection is established, one data segment arrives,
               then a RST in the sequence window
   7003  closed: the SYN is answered with a RST (`ECONNREFUSED`)
+  7004  bulk: the guest streams --bulk-bytes of the bulk pattern and closes
+              its half; the fixture checks every byte, then streams the
+              same count back and closes. Every segment's checksums are
+              verified, so tools/lossy_proxy.py can corrupt this port's
+              frames, and the fixture retransmits what the proxy loses.
+              Each direction's time and rate are logged.
   other any other destination is ignored, so an off-link peer times out
 
     tcp_wire.py --listen PORT --qemu PORT --body-out FILE [--log FILE]
+                [--bulk-bytes N]
 
 The lease is 10.0.2.15/24 with router 10.0.2.2. It runs until killed,
 logging each answer as one line.
@@ -50,6 +57,22 @@ ECHO_PORT = 7000
 HTTP_PORT = 7001
 RST_PORT = 7002
 CLOSED_PORT = 7003
+BULK_PORT = 7004
+
+# The bulk pattern: byte i of a stream is BULK_BLOCK[i % BULK_PERIOD] ^ tag,
+# where block byte j is the top byte of j * BULK_MUL modulo 2^64. The period
+# is prime, so a segment delivered at the wrong offset by any whole number
+# of MSS-sized segments reads wrong. indium's tcp_test computes the same.
+BULK_PERIOD = 65521
+BULK_MUL = 0x9E3779B97F4A7C15
+BULK_GUEST_TAG = 0x5A                   # guest to host
+BULK_HOST_TAG = 0xA5                    # host to guest
+BULK_BLOCK = bytes(((j * BULK_MUL) & 0xFFFFFFFFFFFFFFFF) >> 56 for j in range(BULK_PERIOD))
+BULK_DEFAULT_BYTES = 16 * 1024 * 1024
+BULK_WINDOW_CAP = 65535
+BULK_RTO_S = 0.2
+BULK_RTO_MAX_S = 2.0
+BULK_DUP_ACKS = 3
 
 # The passive-open boot test: the guest listens on SERVE_PORT and this
 # fixture is the client. `--mode flood` probes for the listener, sends
@@ -136,6 +159,41 @@ def tcp_segment(dst_mac: bytes, src_mac: bytes, guest_ip: bytes,
     return dst_mac + src_mac + ETH_IPV4 + bytes(header) + bytes(tcp)
 
 
+def bulk_pattern(tag: int, total: int) -> bytes:
+    """The first `total` bytes of the bulk stream sent with `tag`."""
+    reps = total // BULK_PERIOD + 1
+    return bytes(b ^ tag for b in BULK_BLOCK) * reps
+
+
+def seq_diff(a: int, b: int) -> int:
+    """a - b in the 32-bit sequence space, as a signed distance."""
+    d = (a - b) & SEQ_MASK
+    return d - (1 << 32) if d >= 1 << 31 else d
+
+
+class Bulk:
+    """The bulk service's state: the guest's stream in, then ours out."""
+
+    def __init__(self, total: int, up: bytes, down: bytes):
+        self.total = total
+        self.up_pattern = up
+        self.down_pattern = down
+        self.received = 0
+        self.mismatch: int | None = None
+        self.started = time.monotonic()
+        self.up_done_at = 0.0
+        self.sending = False
+        self.snd_una = 0                 # stream offsets, FIN at `total`
+        self.snd_nxt = 0
+        self.peer_wnd = 0
+        self.dup_acks = 0
+        self.rto = BULK_RTO_S
+        self.retx_at = 0.0
+        self.fin_sent = False
+        self.done = False
+        self.retransmits = 0
+
+
 class Conn:
     """One TCP connection the fixture serves."""
 
@@ -150,6 +208,7 @@ class Conn:
         self.rst_sent = False
         self.fin_sent = False
         self.echoed = 0
+        self.bulk: Bulk | None = None
 
 
 class FloodClient:
@@ -171,15 +230,21 @@ class FloodClient:
 
 
 class Fixture:
-    def __init__(self, listen: int, qemu: int, log, mode: str = "serve",
-                 serve_port: int = SERVER_SERVE_PORT, flood: int = 1000):
+    def __init__(self, listen: int, qemu: int, log, bulk_bytes: int,
+                 mode: str = "serve", serve_port: int = SERVER_SERVE_PORT,
+                 flood: int = 1000):
         self.qemu = ("127.0.0.1", qemu)
         self.log = log
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", listen))
-        self.sock.settimeout(0.1)
+        self.sock.settimeout(0.02)
         self.conns: dict[tuple[int, int], Conn] = {}
         self.guest_mac = BROADCAST_MAC
+        self.guest_ip = GUEST_IP
+        self.bulk_bytes = bulk_bytes
+        self.bulk_up = bulk_pattern(BULK_GUEST_TAG, bulk_bytes)
+        self.bulk_down = bulk_pattern(BULK_HOST_TAG, bulk_bytes)
+        self.checksum_drops = 0
         self.mode = mode
         self.serve_port = serve_port
         self.flood_count = flood
@@ -208,8 +273,10 @@ class Fixture:
             try:
                 frame, _src = self.sock.recvfrom(65535)
             except socket.timeout:
+                self.bulk_tick()
                 continue
             self.handle(frame)
+            self.bulk_tick()
 
     # ------------------------------------------------------- flood driver
 
@@ -404,7 +471,13 @@ class Fixture:
         # An off-link destination (the timeout test) is not ours to answer.
         if dst_ip != SERVER_IP:
             return
-        self.on_tcp(guest_mac, src_ip, ip[ihl:total])
+        # A flipped bit (tools/lossy_proxy.py) fails one of the checksums.
+        body = ip[ihl:total]
+        pseudo = src_ip + dst_ip + struct.pack("!BBH", 0, 6, len(body))
+        if checksum(bytes(ip[:ihl])) != 0 or checksum(pseudo + bytes(body)) != 0:
+            self.checksum_drops += 1
+            return
+        self.on_tcp(guest_mac, src_ip, body)
 
     # ------------------------------------------------------------------ DHCP
 
@@ -475,7 +548,7 @@ class Fixture:
             return
 
         if flags & TCP_SYN:
-            if dport == CLOSED_PORT or dport not in (ECHO_PORT, HTTP_PORT, RST_PORT):
+            if dport == CLOSED_PORT or dport not in (ECHO_PORT, HTTP_PORT, RST_PORT, BULK_PORT):
                 self.emit(f"[tcp-wire] refused port {dport}")
                 self.send(tcp_segment(guest_mac, SERVER_MAC, guest_ip,
                                       dport, sport, 0, (seq + 1) & SEQ_MASK,
@@ -484,6 +557,8 @@ class Fixture:
             conn = self.conns.get(key)
             if conn is None:
                 conn = Conn(dport, (seq + 1) & SEQ_MASK, guest_mac)
+                if dport == BULK_PORT:
+                    conn.bulk = Bulk(self.bulk_bytes, self.bulk_up, self.bulk_down)
                 self.conns[key] = conn
                 self.emit(f"[tcp-wire] tcp connect port {dport}")
             self.send(tcp_segment(guest_mac, SERVER_MAC, guest_ip,
@@ -496,6 +571,10 @@ class Fixture:
         if conn is None:
             return
         conn.guest_mac = guest_mac
+        self.guest_ip = guest_ip
+        if conn.bulk is not None:
+            self.on_bulk(key, conn, seq, ack, flags, struct.unpack("!H", body[14:16])[0], payload)
+            return
 
         if flags & TCP_FIN:
             conn.client_nxt = (seq + len(payload) + 1) & SEQ_MASK
@@ -558,19 +637,136 @@ class Fixture:
                 self.conns.pop(key, None)
 
 
+    # ------------------------------------------------------------------ bulk
+
+    def bulk_segment(self, key, conn: Conn, flags: int, seq: int, payload: bytes = b""):
+        sport, dport = key
+        self.send(tcp_segment(conn.guest_mac, SERVER_MAC, self.guest_ip,
+                              dport, sport, seq, conn.client_nxt, flags,
+                              payload=payload))
+
+    def on_bulk(self, key, conn: Conn, seq: int, ack: int, flags: int,
+                window: int, payload: bytes):
+        b = conn.bulk
+        if flags & TCP_ACK and b.sending:
+            self.bulk_acked(key, conn, seq_diff(ack, conn.server_iss + 1), window)
+        if payload:
+            if seq == conn.client_nxt and b.received + len(payload) <= b.total:
+                want = b.up_pattern[b.received:b.received + len(payload)]
+                if b.mismatch is None and payload != want:
+                    at = next(i for i in range(len(payload)) if payload[i] != want[i])
+                    b.mismatch = b.received + at
+                    self.emit(f"[tcp-wire] bulk up MISMATCH at {b.mismatch}")
+                b.received += len(payload)
+                conn.client_nxt = (conn.client_nxt + len(payload)) & SEQ_MASK
+            # In order or not, the cumulative ACK says what we hold.
+            self.bulk_segment(key, conn, TCP_ACK, conn.server_iss + 1 + b.snd_nxt)
+        if flags & TCP_FIN:
+            fin_at = (seq + len(payload)) & SEQ_MASK
+            if fin_at == conn.client_nxt and not b.sending:
+                conn.client_nxt = (conn.client_nxt + 1) & SEQ_MASK
+                b.up_done_at = time.monotonic()
+                ms = (b.up_done_at - b.started) * 1000
+                verdict = "ok" if b.received == b.total and b.mismatch is None else "BAD"
+                self.emit(f"[tcp-wire] bulk up {b.received} bytes in {ms:.0f} ms "
+                          f"({b.received / max(ms, 1) / 1048.576:.2f} MiB/s) {verdict}")
+                b.sending = True
+                b.peer_wnd = window
+                self.bulk_send(key, conn)
+            else:
+                # A retransmitted FIN: the ACK went missing.
+                self.bulk_segment(key, conn, TCP_ACK, conn.server_iss + 1 + b.snd_nxt)
+
+    def bulk_acked(self, key, conn: Conn, acked: int, window: int):
+        b = conn.bulk
+        b.peer_wnd = window
+        limit = b.total + (1 if b.fin_sent else 0)
+        if acked > b.snd_una and acked <= limit:
+            b.snd_una = acked
+            b.dup_acks = 0
+            b.rto = BULK_RTO_S
+            b.retx_at = time.monotonic() + b.rto
+            if b.snd_nxt < b.snd_una:
+                b.snd_nxt = b.snd_una
+        elif acked == b.snd_una and b.snd_una < limit:
+            b.dup_acks += 1
+            if b.dup_acks == BULK_DUP_ACKS:
+                self.bulk_resend_una(key, conn)
+        if b.fin_sent and b.snd_una == b.total + 1 and not b.done:
+            b.done = True
+            ms = (time.monotonic() - b.up_done_at) * 1000
+            self.emit(f"[tcp-wire] bulk down {b.total} bytes in {ms:.0f} ms "
+                      f"({b.total / max(ms, 1) / 1048.576:.2f} MiB/s) "
+                      f"retransmits {b.retransmits} checksum-drops {self.checksum_drops}")
+            self.conns.pop(key, None)
+            return
+        self.bulk_send(key, conn)
+
+    def bulk_resend_una(self, key, conn: Conn):
+        b = conn.bulk
+        b.retransmits += 1
+        if b.snd_una >= b.total:
+            self.bulk_segment(key, conn, TCP_FIN | TCP_ACK, conn.server_iss + 1 + b.total)
+            return
+        n = min(MSS, b.total - b.snd_una)
+        self.bulk_segment(key, conn, TCP_ACK | TCP_PSH, conn.server_iss + 1 + b.snd_una,
+                          b.down_pattern[b.snd_una:b.snd_una + n])
+
+    def bulk_send(self, key, conn: Conn):
+        """Send what the guest's window allows, then the FIN."""
+        b = conn.bulk
+        window = min(b.peer_wnd, BULK_WINDOW_CAP)
+        while b.snd_nxt < b.total and b.snd_nxt - b.snd_una < window:
+            n = min(MSS, b.total - b.snd_nxt, window - (b.snd_nxt - b.snd_una))
+            self.bulk_segment(key, conn, TCP_ACK | TCP_PSH, conn.server_iss + 1 + b.snd_nxt,
+                              b.down_pattern[b.snd_nxt:b.snd_nxt + n])
+            b.snd_nxt += n
+            if b.retx_at == 0.0:
+                b.retx_at = time.monotonic() + b.rto
+        if b.snd_nxt == b.total and b.snd_una == b.total and not b.fin_sent:
+            b.fin_sent = True
+            b.snd_nxt = b.total + 1
+            self.bulk_segment(key, conn, TCP_FIN | TCP_ACK, conn.server_iss + 1 + b.total)
+            b.retx_at = time.monotonic() + b.rto
+
+    def bulk_tick(self):
+        """The bulk sender's RTO: go back to the oldest unacknowledged byte."""
+        now = time.monotonic()
+        for key, conn in list(self.conns.items()):
+            b = conn.bulk
+            if b is None or not b.sending or b.done or b.retx_at == 0.0 or now < b.retx_at:
+                continue
+            b.rto = min(b.rto * 2, BULK_RTO_MAX_S)
+            b.retx_at = now + b.rto
+            b.dup_acks = 0
+            if b.snd_una >= b.total:
+                b.retransmits += 1
+                self.bulk_segment(key, conn, TCP_FIN | TCP_ACK, conn.server_iss + 1 + b.total)
+                continue
+            b.snd_nxt = b.snd_una
+            # A closed window still gets one segment: the probe that reopens it.
+            if b.peer_wnd == 0:
+                self.bulk_resend_una(key, conn)
+                b.snd_nxt = b.snd_una + min(MSS, b.total - b.snd_una)
+                continue
+            b.retransmits += 1
+            self.bulk_send(key, conn)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--listen", type=int, required=True)
     parser.add_argument("--qemu", type=int, required=True)
     parser.add_argument("--body-out", type=Path, required=True)
     parser.add_argument("--log", type=Path)
+    parser.add_argument("--bulk-bytes", type=int, default=BULK_DEFAULT_BYTES)
     parser.add_argument("--mode", choices=("serve", "flood"), default="serve")
     parser.add_argument("--serve-port", type=int, default=SERVER_SERVE_PORT)
     parser.add_argument("--flood", type=int, default=1000)
     args = parser.parse_args()
     args.body_out.write_bytes(BODY)
     log = args.log.open("w") if args.log else sys.stdout
-    fixture = Fixture(args.listen, args.qemu, log, args.mode,
+    fixture = Fixture(args.listen, args.qemu, log, args.bulk_bytes, args.mode,
                       args.serve_port, args.flood)
     print(f"[tcp-wire] listening on {args.listen}, qemu on {args.qemu}, "
           f"body {len(BODY)} bytes, mode {args.mode}", flush=True)

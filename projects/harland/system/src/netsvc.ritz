@@ -115,7 +115,7 @@ import netstack.tcp.segment {
 import netstack.tcp.conn {
     Conn, AppCommand, Actions, Reply, Event, Rng,
     OUR_MSS, RCV_CAP_MAX, OOO_MAX, APP_ETIMEDOUT, APP_EHOSTUNREACH,
-    rst_actions,
+    rst_actions, earlier,
 }
 import netstack.tcp.table {
     ConnTable, Routed, MAX_CONN, MAX_LISTENERS, MAX_HALF_OPEN, table_open_active,
@@ -183,6 +183,10 @@ pub const OWED_CAP: i64 = 32
 # The longest the service parks while a reply is owed to an app that has
 # not freed an event slot: the app frees slots without a notify.
 pub const OWED_RETRY_MS: u64 = 100
+# How soon netd looks again at an attachment that holds unread stream
+# events: the app does not notify when it reads, and its reads reopen the
+# connection's window.
+pub const TCP_CREDIT_RETRY_MS: u64 = 10
 
 # The ICMP sequence number of every APP_PING echo: one echo per request, so
 # the ICMP identifier alone (a fresh one per echo) tells echoes apart.
@@ -317,7 +321,8 @@ const APP_RING_RESERVE: u64 = OOO_MAX as u64 + 8
 # that owns it (-1: free), the id of an outstanding APP_CONNECT (0: none),
 # whether a passive connection is ready for APP_ACCEPT, whether the app
 # holds the stream's handle yet, whether the app's exchange closed and it
-# must be reset, and one unaccepted APP_WRITE tail.
+# must be reset, one unaccepted APP_WRITE tail, and its unread EV_STREAM
+# events (a FIFO in tcp_posted).
 struct TcpSlot
     att: i64
     req: u32
@@ -327,10 +332,29 @@ struct TcpSlot
     closing: bool                    # APP_CLOSE waits for pend_len to drain
     pend_at: i64
     pend_len: u32
+    posted_head: i64
+    posted_count: i64
+
+# One EV_STREAM posted to the app and not yet read: the event ring index it
+# went into and the bytes it carried. The connection's window holds those
+# bytes until the app's read index passes `index`.
+struct Posted
+    index: u64
+    bytes: i64
+
+# Unread stream events remembered per connection: the ring holds no more.
+const TCP_POSTED_ROW: i64 = 32
+const TCP_POSTED_LEN: i64 = MAX_CONN * TCP_POSTED_ROW
+# The event slots one received segment can need: a delivered run (the
+# core's RCV_ARENA, in APP_SLOT pieces), EV_EOF and EV_WRITABLE. A segment
+# that carries data or a FIN waits for its peer to retransmit it until the
+# app's ring has this many free.
+const STREAM_EVENT_RESERVE: u64 = 6
 
 # One APP_WRITE's unaccepted tail per connection: APP_SLOT bytes each, in
 # one flat buffer so a field read never loads a nested array whole.
 const TCP_PEND_ROW: i64 = 2048
+const TCP_PEND_LEN: i64 = MAX_CONN * TCP_PEND_ROW
 
 # The Rng the connection table draws ephemeral ports and ISNs from. netd
 # seeds it from GetRandom (docs/TCP.md section 5); a host test seeds it.
@@ -508,7 +532,8 @@ pub struct NetSvc<N: Nic>
     tcp_rng: SvcRng
     # One APP_WRITE's unaccepted tail per connection (TCP_PEND_ROW bytes
     # each), retried after an ACK rather than dropped.
-    tcp_pend: [32768]u8
+    tcp_pend: [TCP_PEND_LEN]u8
+    tcp_posted: [TCP_POSTED_LEN]Posted
     listeners: [8]ListenState        # MAX_LISTENERS
     out: FrameBytes                  # where a frame is built while no TX buffer is free
     dhcp_buf: [576]u8                # DHCP_BUF_LEN
@@ -583,6 +608,8 @@ impl<N: Nic> NetSvc<N>
             self.tcp_slots[i].closing = false
             self.tcp_slots[i].pend_at = 0
             self.tcp_slots[i].pend_len = 0
+            self.tcp_slots[i].posted_head = 0
+            self.tcp_slots[i].posted_count = 0
         self.tcp_rng = SvcRng { s: seed }
         for i in 0..MAX_LISTENERS
             self.listeners[i].live = false
@@ -723,11 +750,12 @@ impl<N: Nic> NetSvc<N>
     # flush points, the timers and the app exchanges, queued frames out
     # again, and one doorbell.
     fn drain_pass(self: @&NetSvc<N>, now: u64)
-        self.cap_windows()
+        self.cap_windows(now)
         self.rx_more = false
         self.rx_batch = 0
         self.rx_flushes = 0
         self.flush()
+        self.tcp_credit(now)
         self.rx_drain(now)
         self.tick(now)
         self.apps_pass(now)
@@ -745,6 +773,15 @@ impl<N: Nic> NetSvc<N>
     pub fn yield_due(self: @NetSvc<N>) -> bool
         self.rx_more
 
+    # The TCP side's nearest deadline: the connection table's timers, and
+    # TCP_CREDIT_RETRY_MS while a connection holds unread stream events.
+    fn tcp_deadline(self: @NetSvc<N>, now: u64) -> Option<u64>
+        var at = g_tcp.next_deadline()
+        for i in 0..MAX_CONN
+            if self.tcp_slots[i].posted_count > 0
+                at = earlier(at, Some(now + TCP_CREDIT_RETRY_MS))
+        at
+
     # The DrvIrqWait deadline, in ms from `now`: 0 when a timer is due or the
     # last RX pass left frames, else the nearest DHCP or ARP timer, at most
     # WAIT_IDLE_MS.
@@ -761,7 +798,7 @@ impl<N: Nic> NetSvc<N>
         for i in 0..MAX_CONN
             if self.tcp_slots[i].abort
                 return 0
-        match g_tcp.next_deadline()
+        match self.tcp_deadline(now)
             Some(d) =>
                 if d < at
                     at = d
@@ -1312,7 +1349,12 @@ impl<N: Nic> NetSvc<N>
                         # wire, unacknowledged, and the peer retransmits
                         # once it has.
                         return
-                self.cap_window(i)
+                if seg.payload.len > 0 or seg.has(TCP_FIN)
+                    if not self.stream_room(i)
+                        # Not seen, so not acknowledged: the peer sends it again.
+                        self.counters.rx_drops += 1
+                        return
+                self.cap_window(i, now)
                 let routed: Routed = g_tcp.on_segment(@seg, ip.src, ip.dst, now)
                 self.tcp_actions(routed.index, routed.actions, now)
                 if self.tcp_slots[routed.index].pend_len > 0
@@ -1374,7 +1416,7 @@ impl<N: Nic> NetSvc<N>
         # netd has no pre-accept buffer: keep the SYN-ACK's window at zero
         # until APP_ACCEPT has a handle to deliver the peer's bytes under.
         g_tcp.conn(slot).hold_window_until_accept()
-        self.cap_window(slot)
+        self.cap_window(slot, now)
         let routed: Routed = g_tcp.on_segment(@seg, ip.src, ip.dst, now)
         self.tcp_actions(routed.index, routed.actions, now)
         self.tcp_reap(routed.index)
@@ -1459,7 +1501,23 @@ impl<N: Nic> NetSvc<N>
             let c = g_tcp.conn(slot)
             let bytes: [u8] = c.event_data(@e)
             self.tcp.note_bytes_in(bytes.len as u64)
-            self.publish_stream(a, EV_STREAM, 0, e.handle, 0, app_addr_none(), 0, bytes)
+            # The core hands over a whole in-order run (a gap fill joins
+            # the queued segments behind it); the app takes a slot at a time.
+            let slot_len = APP_SLOT as i64
+            var at: i64 = 0
+            while at < bytes.len
+                var n = bytes.len - at
+                if n > slot_len
+                    n = slot_len
+                let piece = bytes[at..at + n]
+                # Owed replies go ahead of the piece (publish_stream), so
+                # its ring index is known only once they are out.
+                self.post_owed(a)
+                let index = self.apps[a].ev.write
+                self.publish_stream(a, EV_STREAM, 0, e.handle, 0, app_addr_none(), 0, piece)
+                if self.apps[a].live and self.apps[a].ev.write > index
+                    self.note_posted(slot, index, n)
+                at += n
             return
         if e.kind == EV_CONNECTED
             if self.tcp_slots[slot].req != 0
@@ -1552,6 +1610,52 @@ impl<N: Nic> NetSvc<N>
     pub fn tcp_live_connections(self: @NetSvc<N>) -> i64
         g_tcp.count()
 
+    # True when connection `slot`'s attachment has event slots for a
+    # received segment's worst case (STREAM_EVENT_RESERVE).
+    fn stream_room(self: @NetSvc<N>, slot: i64) -> bool
+        let a: i64 = self.tcp_slots[slot].att
+        if a < 0 or not self.apps[a].live
+            return true                  # no app to post to: nothing can overflow
+        match self.apps[a].ev.used()
+            Ok(used) => APP_DEPTH - used >= STREAM_EVENT_RESERVE
+            Err(_) => false
+
+    # Remember that the stream event at ring `index` carried `bytes` of
+    # connection `slot`.
+    fn note_posted(self: @&NetSvc<N>, slot: i64, index: u64, bytes: i64)
+        let count = self.tcp_slots[slot].posted_count
+        if count >= TCP_POSTED_ROW
+            return                       # the ring holds no more unread events
+        let at = slot * TCP_POSTED_ROW + (self.tcp_slots[slot].posted_head + count) % TCP_POSTED_ROW
+        self.tcp_posted[at] = Posted { index: index, bytes: bytes }
+        self.tcp_slots[slot].posted_count = count + 1
+
+    # Return to each connection's window the bytes of the stream events
+    # its app has read since the last pass, announcing a reopened window.
+    fn tcp_credit(self: @&NetSvc<N>, now: u64)
+        for slot in 0..MAX_CONN
+            if self.tcp_slots[slot].posted_count == 0 or not g_tcp.is_used(slot)
+                continue
+            let a: i64 = self.tcp_slots[slot].att
+            if a < 0 or not self.apps[a].live
+                self.tcp_slots[slot].posted_count = 0
+                continue
+            let read: u64 = match self.apps[a].ev.used()
+                Ok(used) => self.apps[a].ev.write - used
+                Err(_) => continue
+            var bytes: i64 = 0
+            while self.tcp_slots[slot].posted_count > 0
+                let head = self.tcp_slots[slot].posted_head
+                let p = self.tcp_posted[slot * TCP_POSTED_ROW + head]
+                if p.index >= read
+                    break
+                bytes += p.bytes
+                self.tcp_slots[slot].posted_head = (head + 1) % TCP_POSTED_ROW
+                self.tcp_slots[slot].posted_count -= 1
+            if bytes > 0
+                let acts: Actions = g_tcp.conn(slot).on_consumed(bytes, now)
+                self.tcp_actions(slot, acts, now)
+
     # Free a closed connection's slot.
     fn tcp_reap(self: @&NetSvc<N>, slot: i64)
         if slot < 0 or slot >= MAX_CONN or not g_tcp.is_used(slot)
@@ -1567,22 +1671,26 @@ impl<N: Nic> NetSvc<N>
         self.tcp_slots[slot].closing = false
         self.tcp_slots[slot].pend_at = 0
         self.tcp_slots[slot].pend_len = 0
+        self.tcp_slots[slot].posted_head = 0
+        self.tcp_slots[slot].posted_count = 0
         self.tcp.note_closed()
 
     # Bound every stream's advertised window by what its app's event ring
     # can still accept, once per pass: a posted EV_STREAM takes one slot
-    # and at most one MSS of received bytes, so a window that ignored the
-    # ring would let the peer send data we then have to drop.
-    fn cap_windows(self: @&NetSvc<N>)
+    # for up to APP_SLOT received bytes, so a window that ignored the ring
+    # would let the peer send data we then have to drop.
+    fn cap_windows(self: @&NetSvc<N>, now: u64)
         for i in 0..MAX_CONN
             if g_tcp.is_used(i)
-                self.cap_window(i)
+                self.cap_window(i, now)
 
-    # One stream's cap, from its attachment's ring free space now.
-    fn cap_window(self: @&NetSvc<N>, slot: i64)
+    # One stream's cap, from its attachment's ring free space now; a cap
+    # that reopens a shut window sends the update.
+    fn cap_window(self: @&NetSvc<N>, slot: i64, now: u64)
         let a: i64 = self.tcp_slots[slot].att
         if a >= 0 and self.apps[a].live
-            g_tcp.conn(slot).set_rx_window_cap(self.tcp_rx_cap(a))
+            let acts: Actions = g_tcp.conn(slot).set_rx_window_cap(self.tcp_rx_cap(a), now)
+            self.tcp_actions(slot, acts, now)
 
     # The bytes an app's event ring can still take, one MSS per free slot
     # with a couple of slots held back for control events (a window update
@@ -1700,13 +1808,7 @@ impl<N: Nic> NetSvc<N>
             None =>
                 self.owe(a, EV_ERROR, id, handle, 0, APP_EBADF)
                 return
-        if self.tcp_slots[slot].pend_len > 0
-            self.tcp_flush_pending(slot, now)
-        if self.tcp_slots[slot].pend_len > 0
-            # The previous tail still does not fit; this request cannot be
-            # taken without losing bytes. Count it and let the app retry.
-            self.counters.send_fails += 1
-            return
+        # drain took this request only once write_waits saw no tail left.
         let buf: [u8] = @self.req_buf
         let bytes: [u8] = buf[0..len as i64]
         let acts: Actions = g_tcp.conn(slot).on_app(AppCommand.Write(bytes), now)
@@ -2019,7 +2121,10 @@ impl<N: Nic> NetSvc<N>
             PingState.Idle => self.apps[a].owed_count
 
     # Take up to APP_DEPTH requests of attachment `a`. Stops while its
-    # owed replies fill OWED_CAP: the app is not reading events.
+    # owed replies fill OWED_CAP (the app is not reading events), and at
+    # an APP_WRITE its stream cannot take yet: libnet counted those bytes
+    # written when it published them, so the request waits in the ring
+    # until an ACK makes room.
     fn drain(self: @&NetSvc<N>, a: i64, now: u64)
         var n: u64 = 0
         while n < APP_DEPTH
@@ -2034,17 +2139,8 @@ impl<N: Nic> NetSvc<N>
                 AppPoll.Close(_) =>
                     self.close_app(a)
                     return
-            # A write whose connection still holds an unaccepted tail
-            # cannot be taken without losing bytes the app was already
-            # told were written; leave it on the ring for a later pass.
-            match app_request(d)
-                AppReq.Write(_, handle) =>
-                    match self.tcp_slot(a, handle)
-                        Some(slot) =>
-                            if self.tcp_slots[slot].pend_len > 0
-                                return
-                        None => pass
-                _ => pass
+            if self.write_waits(a, d, now)
+                return
             let took = req.take(d, @&self.req_buf)
             self.apps[a].req = req
             self.apps[a].taken += 1
@@ -2058,6 +2154,18 @@ impl<N: Nic> NetSvc<N>
                     return
             n += 1
         self.app_more = true
+
+    # True when `d` is an APP_WRITE for a stream still holding an earlier
+    # write's tail that does not fit its send buffer yet.
+    fn write_waits(self: @&NetSvc<N>, a: i64, d: AppDesc, now: u64) -> bool
+        if d.kind != APP_WRITE
+            return false
+        let slot = match self.tcp_slot(a, d.handle)
+            Some(s) => s
+            None => return false
+        if self.tcp_slots[slot].pend_len > 0
+            self.tcp_flush_pending(slot, now)
+        self.tcp_slots[slot].pend_len > 0
 
     # One validated request of attachment `a`, its payload `len` bytes of
     # req_buf.

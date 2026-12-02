@@ -175,17 +175,18 @@ the same sequence offset, so no copy is kept for the wire.
 **Receive.** In-order bytes are copied into the app's event arena as one
 or more `EV_STREAM` slots and `rcv_nxt` advances. A segment that starts
 past `rcv_nxt` is kept in a bounded out-of-order queue (`OOO_MAX = 4`
-segments of at most `MAX_SEG` bytes); the gap is answered with a
-duplicate ACK, and when the missing bytes arrive the queue drains in
-order and those bytes are posted too. A queued segment beyond the
-advertised window, or an old one wholly below `rcv_nxt`, is dropped and
-ACKed. The advertised window is the free receive space, less the bytes
-still held in the out-of-order queue, and capped by the free space in the
-app's event ring at one MSS a slot: a slot holds one `EV_STREAM` and the
-peer is never told it may send bytes the ring cannot take. The
-connection's receive cap (`RCV_CAP`, default 32 KiB; `Conn.set_recv_cap`
-raises it to `RCV_CAP_MAX`, 1 MiB) bounds the bytes posted to the app but
-not yet consumed; the event ring's 2048-byte slots hold the actual bytes.
+segments of at most `MAX_SEG` bytes; a segment queued again at the same
+sequence reuses its slot); the gap is answered with a duplicate ACK.
+When the missing bytes arrive, they and every queued segment they make
+contiguous are staged as one run and posted as one `EV_STREAM` event, so
+a gap fill never needs more events than one entry point can return. A
+queued segment a differently cut retransmission partly covers delivers
+only its new tail; one wholly covered is freed. netd splits a run longer
+than an event slot (`APP_SLOT`, 2048 bytes) into slot-sized events. A
+segment beyond the advertised window, or an old one wholly below
+`rcv_nxt`, is dropped and ACKed. A peer's FIN is the app's `EV_EOF` in
+every state that can receive one, including after the app's own
+`APP_SHUTDOWN` (FIN-WAIT-1, FIN-WAIT-2).
 
 **Options.** The SYN offers window scaling, timestamps and SACK
 (RFC 7323, RFC 2018), as the connection's `TcpOffer` names; each is on
@@ -197,6 +198,33 @@ While the out-of-order queue holds data, every ACK carries it as SACK
 blocks, the block holding the latest arrival first: four, or three beside
 a timestamps option. The sender keeps the peer's blocks in a bounded
 scoreboard (`tcp/sack.ritz`).
+
+**Writes the send ring cannot take.** libnet counts an `APP_WRITE`'s
+bytes as written once the request is in the ring, so netd never drops
+one: it keeps one unaccepted tail per connection, and while that tail
+does not fit, the attachment's next `APP_WRITE` for that stream stays in
+the request ring until an ACK makes room. A writer whose request ring is
+full parks on the exchange's `SPACE` as well as `DATA`, so the slots netd
+frees wake it.
+
+**Reads the app has not made.** The connection's receive cap (`RCV_CAP`,
+default 32 KiB; `Conn.set_recv_cap` raises it to `RCV_CAP_MAX`, 1 MiB)
+bounds the bytes posted to the app but not yet consumed; the event ring's
+2048-byte slots hold the actual bytes. The advertised window is the cap
+less the bytes in the out-of-order queue and less the bytes posted and
+not yet consumed: the caller reports each read with `Conn.on_consumed(n)`,
+and when that lifts the window from under a segment to at least one, the
+core sends a window update (RFC 1122 section 4.2.3.3). netd also caps the
+window by the free space in the app's event ring, at one MSS a slot with
+`APP_RING_RESERVE` slots held back (`Conn.set_rx_window_cap`), so the peer
+is not invited to send what the ring cannot take. netd remembers the ring
+index and size of each `EV_STREAM` it posts and credits the connection as
+the app's read index passes it, looking again every `TCP_CREDIT_RETRY_MS`
+while events are unread, since the app does not notify on a read. A
+segment carrying data or a FIN is not given to the core while the app's
+ring has fewer than `STREAM_EVENT_RESERVE` free slots (a run's pieces,
+`EV_EOF`, `EV_WRITABLE`): unacknowledged, it comes back as a
+retransmission, so a stream byte is never acknowledged and then dropped.
 
 Per-connection caps are `SND_CAP` (32 KiB) and the reassembly area: the
 out-of-order queue (`OOO_MAX * MAX_SEG`) plus the in-order staging arena
@@ -421,6 +449,83 @@ backlog full, half-open cap, malformed), and payload bytes in and out.
 line per counter, in the order the fields are declared. It is read-only and
 takes no lock, because the service's loop is the only writer and the reader.
 
+## 9. Fault injection and the baseline
+
+Three harnesses run the core through a lossy wire. All three use one
+seeded fault model: per frame, loss, a one-bit flip, duplication, a hold
+of a fixed time (reordering) and a delay with jitter.
+
+**Host.** `netstack/src/linksim.ritz` is the model as a pure value (one
+`Link` per direction, a SplitMix64 per link, a fixed frame pool whose
+overflow is a counted tail drop). `netstack/src/tcp/bulk.ritz`'s
+`BulkPeer` is one connection that streams `tools/tcp_wire.py`'s bulk
+pattern (a prime 65521-byte period, so bytes at a wrong offset read
+wrong) and checks every byte its peer sends; it speaks IPv4 packets, so a
+flipped bit meets the IPv4 or the TCP checksum. `test/test_tcp_faults.ritz`
+runs two `BulkPeer`s on a simulated clock, 16 MiB each way at once and
+then both close, with a 10 ms one-way delay. The whole matrix takes under
+two seconds of host CPU, so it runs in CI with `./rz test`; there is no
+separate long run. Each case also has a ceiling (the baseline below plus
+a quarter), so a change that slows the core fails, and one that speeds it
+up lowers the ceiling. The same seed replays a run exactly.
+
+**Interop.** `netstack/tools/tcp_interop.ritz` (a host `[[bin]]`) runs
+one `BulkPeer` in real time against `tools/tcp_interop_peer.py`, a Linux
+TCP socket, through a tun device, with the same faults on every packet;
+`tools/test_tcp_interop.sh` makes the device and runs 0, 1% and 5% loss.
+Making a tun device needs `CAP_NET_ADMIN`; without it the script prints
+`SKIP: <reason>` and exits 77, never a pass. The fleet's room hosts have
+neither the capability nor a readable kernel image to boot a Linux peer
+in QEMU instead, so this runs on a developer machine with the capability.
+
+**Guest.** `tools/test_tcp_boot.sh`'s `bulk` check: indium's `tcp_test`
+sends 16 MiB to `tools/tcp_wire.py`'s port 7004, closes its half and
+reads 16 MiB back, checking every byte; the fixture checks the 16 MiB it
+receives, verifies every segment's checksums and retransmits what it
+loses (go-back-N with a 200 ms RTO and fast retransmit). Between QEMU and
+the fixture, `tools/lossy_proxy.py` faults the bulk port's frames only
+(`BULK_*` in the script: 0.5% loss, 0.2% corruption, 0.5% duplication and
+0.5% reordering by default).
+
+### Baseline
+
+The host matrix at two points: before the RFC 6298 estimator, NewReno and
+SACK, when the RTO was a fixed 1 s, a loss was repaired only when it
+expired, by going back to `snd_una`, and the receiver queued at most four
+out-of-order segments; and with them. The ceilings follow the second.
+
+| Host, 16 MiB each way at once | Before: time to both EOFs, goodput | With RTO, NewReno, SACK |
+|---|---|---|
+| Clean | 10.4 s, 3.2 MB/s | 10.4 s, 3.2 MB/s (the 32 KiB window over a 20 ms RTT) |
+| 1% loss | 131 s, 257 KB/s | 131 s, 257 KB/s |
+| 5% loss | 631 s, 53 KB/s | 541 s, 62 KB/s |
+| Every fault (1% loss, 0.5% flip, 1% dup, 2% held 15 ms, 0-5 ms jitter) | 4252 s, 7.9 KB/s | 390 s, 86 KB/s |
+
+Each fault alone, no loss, before and with: 1% duplication costs
+nothing; 0.5% bit flips cost about as much as that much loss (87.4 s,
+83.6 s); 2% reordering took 223 s and takes 149 s; 0-5 ms of jitter
+alone took 1428 s and takes 190 s. Reordering was what the core handled
+worst: a reordered window overflowed the four-segment out-of-order
+queue, and each drop waited a full RTO. The 1% loss case is unchanged.
+
+| Guest, TCG, 16 MiB each way in turn | Up (guest to host) | Down (host to guest) |
+|---|---|---|
+| virtio-net, clean | 1.8 s, 8.8 MiB/s | 2.6 s, 6.2 MiB/s |
+| virtio-net, default faults | 185 s, 0.09 MiB/s | 32.1 s, 0.50 MiB/s |
+| e1000e, clean | 1.7 s, 9.3 MiB/s | 3.4 s, 4.7 MiB/s |
+| e1000e, default faults | 163 s, 0.10 MiB/s | 31.0 s, 0.52 MiB/s |
+
+The clean rows predate the RFC 6298 estimator, NewReno and SACK; the
+faulted rows are with them, and no better than the earlier 158 s and
+148 s up, 29.5 s and 29.3 s down. Up is the guest's
+core sending to a fixture that offers no SACK and keeps no out-of-order
+data: every segment past a hole is discarded, so each loss costs the
+rest of the window, which NewReno resends one segment per round trip.
+Down is the fixture's sender (fast retransmit, 200 ms RTO) against the
+guest's receiver, whose four-segment queue drops the rest of a window
+behind a hole. Clean, down is paced by the app's reads: the window holds
+what the app has not read, and netd's credit pass reopens it.
+
 ## References
 
 - [`RING2_NET.md`](RING2_NET.md) "TCP", "Ring-3 app exchange", "Userspace
@@ -430,6 +535,9 @@ takes no lock, because the service's loop is the only writer and the reader.
 - `projects/harland/net_abi/src/app.ritz` — `AppDesc`, the request and
   event kinds
 - `projects/harland/libnet/src/` — the ring-3 calls over the exchange
+- `projects/harland/netstack/src/linksim.ritz`, `src/tcp/bulk.ritz`,
+  `test/test_tcp_faults.ritz` — the fault model, the pattern peer and the
+  host matrix (section 9)
 - RFC 9293 (TCP), RFC 6298 (RTO), RFC 1122 (delayed ACK), RFC 5681
   (congestion control), RFC 2018 (SACK), RFC 7323 (window scale and
   timestamps), RFC 6528 (ISNs), RFC 6056 (ephemeral ports)

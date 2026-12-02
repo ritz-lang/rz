@@ -1,0 +1,287 @@
+# tcp_interop: the netstack TCP core against Linux's, through a tun device
+# (docs/TCP.md section 9)
+#
+# projects/harland/tools/test_tcp_interop.sh makes the tun device, gives
+# Linux its end, and starts tools/tcp_interop_peer.py on a Linux TCP socket
+# there. This program attaches to the device and runs one BulkPeer from
+# --local to --peer:--port: it streams --bytes of the bulk pattern while
+# the Linux end streams the same count back, each checked byte for byte at
+# the other end, then both close. Every IPv4 packet in either direction
+# crosses a seeded Link, so Linux's TCP meets the loss, corruption,
+# duplication and reordering the host harness gives the core.
+#
+#   tcp_interop --tun NAME --local IP --peer IP --port N [--bytes N]
+#               [--seed N] [--loss PPM] [--corrupt PPM] [--dup PPM]
+#               [--reorder PPM] [--reorder-ms MS] [--delay-ms MS]
+#               [--jitter-ms MS] [--limit-ms MS]
+#
+# Exit 0 when both streams arrived intact; EXIT_FAILED when a stream or
+# the connection failed or the run outlived --limit-ms; EXIT_USAGE on bad
+# arguments; EXIT_NO_TUN when the device cannot be attached (attaching
+# needs CAP_NET_ADMIN unless the device was made for this user).
+
+import ritzlib.errno { Errno, errno_from_raw }
+import ritzlib.fd { Fd, PollFd, fd_open, poll, O_RDWR, POLLIN }
+import ritzlib.net_addr { Ipv4Addr }
+import ritzlib.argspec { ArgSpec, ParsedArgs, argspec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+import ritzlib.sys { sys_ioctl }
+import ritzlib.timer { now_nanos }
+import netstack.linksim { Link, LinkFaults, LinkError, LINK_FRAME_MAX }
+import netstack.tcp.conn { Conn, TcpState, earlier }
+import netstack.tcp.bulk { BulkPeer, BulkStream, BulkError }
+
+const EXIT_FAILED: i32 = 1
+const EXIT_USAGE: i32 = 2
+const EXIT_NO_TUN: i32 = 3
+
+const TUN_PATH: StrView = "/dev/net/tun"
+const TUNSETIFF: u64 = 0x400454CA        # _IOW('T', 202, int)
+const IFF_TUN: u16 = 0x0001              # IPv4/IPv6 packets, no Ethernet header
+const IFF_NO_PI: u16 = 0x1000            # no 4-byte packet-information prefix
+const IFREQ_LEN: i64 = 40                # struct ifreq on x86_64
+const IFNAMSIZ: i64 = 16                 # the name field, NUL included
+const IFREQ_FLAGS_AT: i64 = 16           # ifr_flags, a little-endian short
+
+const LOCAL_PORT: u16 = 40000
+const LOCAL_ISS: u32 = 0xFFFF_F000
+const SEND_TAG: u8 = 0x5A                # tools/tcp_interop_peer.py's GUEST_TAG
+const RECV_TAG: u8 = 0xA5                # and its HOST_TAG
+const INBOUND_SEED_MIX: u64 = 0x9E37_79B9_7F4A_7C15
+const NANOS_PER_MS: i64 = 1000000
+const POLL_MAX_MS: u64 = 50              # bounds a wait with nothing due
+const MAX_BYTES: u64 = 1 << 40           # --bytes: keeps the rate's arithmetic in range
+const BYTES_PER_KIB: u64 = 1024
+const MS_PER_SEC: u64 = 1000
+
+# A tun device this process is attached to: one IPv4 packet per read and
+# per write.
+struct Tun
+    fd: Fd
+
+# Why the tun device could not be attached.
+enum TunError
+    Name                                 # empty, or too long for ifr_name
+    Open(Errno)                          # /dev/net/tun
+    Attach(Errno)                        # TUNSETIFF: EPERM without CAP_NET_ADMIN
+
+# Why the run failed.
+enum RunError
+    Stream(BulkError)
+    Wire(Errno)                          # a tun read, write or poll
+    Inbound(LinkError)                   # a packet from Linux the link refused
+    TimedOut(u64)                        # the limit, in ms
+
+# The run's parameters, from the command line.
+struct Plan
+    tun: StrView
+    local: u32
+    peer: u32
+    port: u16
+    bytes: i64
+    seed: u64
+    faults: LinkFaults
+    limit_ms: u64
+
+impl Tun
+    # Attach to the tun device `name`, which must already exist.
+    fn attach(name: StrView) -> Result<Tun, TunError>
+        if name.len == 0 or name.len >= IFNAMSIZ
+            return Err(TunError.Name)
+        let fd = match fd_open(TUN_PATH, O_RDWR, 0)
+            Ok(f) => f
+            Err(e) => return Err(TunError.Open(e))
+        var ifr: [IFREQ_LEN]u8 = [0; IFREQ_LEN]
+        for i in 0..name.len
+            ifr[i] = name.get(i)
+        let flags: u16 = IFF_TUN | IFF_NO_PI
+        ifr[IFREQ_FLAGS_AT] = (flags & 0xFF) as u8
+        ifr[IFREQ_FLAGS_AT + 1] = (flags >> 8) as u8
+        # TUNSETIFF reads and writes one struct ifreq: `ifr` is that size
+        # and outlives the call.
+        let rc = sys_ioctl(fd.raw(), TUNSETIFF, @ifr[0])
+        if rc < 0
+            return Err(TunError.Attach(errno_from_raw(-rc)))
+        Ok(Tun { fd: fd })
+
+    # Wait up to `timeout_ms` for a packet. True when one is ready.
+    fn wait(self: @Tun, timeout_ms: u64) -> Result<bool, Errno>
+        var fds: [1]PollFd = [PollFd { fd: self.fd.raw(), events: POLLIN, revents: 0 }]
+        let ready = poll(@fds, timeout_ms as i32)?
+        Ok(ready > 0)
+
+# Milliseconds since `start_ns`.
+fn elapsed_ms(start_ns: i64) -> u64
+    ((now_nanos() - start_ns) / NANOS_PER_MS) as u64
+
+# True once our stream is out, the peer's is in, and our FIN is acknowledged.
+fn finished(p: @BulkPeer) -> bool
+    let fin_acked = p.conn.state == TcpState.TimeWait or p.conn.state == TcpState.Closed
+    p.eof and p.sent == p.send_total and fin_acked
+
+fn stream(r: Result<(), BulkError>) -> Result<(), RunError>
+    match r
+        Ok(_) => Ok(())
+        Err(e) => Err(RunError.Stream(e))
+
+# Run `peer`'s transfer through `tun` in real time. Ok is the elapsed ms.
+fn run(tun: @Tun, peer: @&BulkPeer, plan: @Plan) -> Result<u64, RunError>
+    var to_linux = Link.new(plan.faults, plan.seed)
+    var from_linux = Link.new(plan.faults, plan.seed ^ INBOUND_SEED_MIX)
+    let start = now_nanos()
+    var packet_buf: [LINK_FRAME_MAX]u8 = [0; LINK_FRAME_MAX]
+    let buf: [u8] = @packet_buf
+    stream(peer.connect(@&to_linux, 0))?
+    loop
+        let now = elapsed_ms(start)
+        if now > plan.limit_ms
+            return Err(RunError.TimedOut(plan.limit_ms))
+        loop
+            let packet = match from_linux.receive(now, buf)
+                Some(p) => p
+                None => break
+            stream(peer.on_packet(packet, @&to_linux, now))?
+        stream(peer.on_due_timer(@&to_linux, now))?
+        stream(peer.pump(@&to_linux, now))?
+        loop
+            let packet = match to_linux.receive(now, buf)
+                Some(p) => p
+                None => break
+            match tun.fd.write(packet)
+                Ok(_) => pass
+                Err(e) => return Err(RunError.Wire(e))
+        if finished(peer)
+            return Ok(now)
+        var wait_ms = POLL_MAX_MS
+        let links_due = earlier(to_linux.next_due(), from_linux.next_due())
+        match earlier(links_due, peer.next_deadline())
+            Some(at) =>
+                wait_ms = if at <= now then 0 else at - now
+                if wait_ms > POLL_MAX_MS
+                    wait_ms = POLL_MAX_MS
+            None => pass
+        let ready: bool = match tun.wait(wait_ms)
+            Ok(r) => r
+            Err(e) => return Err(RunError.Wire(e))
+        if ready
+            let n = match tun.fd.read(buf)
+                Ok(len) => len
+                Err(e) => return Err(RunError.Wire(e))
+            match from_linux.send(buf[0..n], elapsed_ms(start))
+                Ok(_) => pass
+                Err(e) => return Err(RunError.Inbound(e))
+
+fn spec() -> ArgSpec
+    let about = "Stream the bulk pattern both ways between netstack's TCP and Linux's, over a tun"
+    var s = argspec_new("tcp_interop", about)
+    s.option('t', "tun", "NAME", "The tun device to attach to", None)
+    s.option('l', "local", "IP", "The core's IPv4 address", None)
+    s.option('p', "peer", "IP", "The Linux socket's IPv4 address", None)
+    s.option('P', "port", "N", "The Linux socket's port", None)
+    s.option('b', "bytes", "N", "Bytes each way", Some("16777216"))
+    s.option('s', "seed", "N", "The faults' seed", Some("5152"))
+    s.option('L', "loss", "PPM", "Packets lost, per million", Some("0"))
+    s.option('c', "corrupt", "PPM", "Packets with one bit flipped, per million", Some("0"))
+    s.option('d', "dup", "PPM", "Packets delivered twice, per million", Some("0"))
+    s.option('r', "reorder", "PPM", "Packets held back, per million", Some("0"))
+    s.option('R', "reorder-ms", "MS", "How long a held packet waits", Some("10"))
+    s.option('D', "delay-ms", "MS", "Every packet's added delay", Some("0"))
+    s.option('j', "jitter-ms", "MS", "Up to this much more, per packet", Some("0"))
+    s.option('T', "limit-ms", "MS", "Give up after this long", Some("600000"))
+    s
+
+# A required IPv4 address option.
+fn ipv4_arg(p: @ParsedArgs, name: StrView) -> Option<u32>
+    let text = p.value(name)?
+    match Ipv4Addr.parse(text)
+        Ok(a) => Some(a.to_u32())
+        Err(_) => None
+
+# A non-negative integer option.
+fn count_arg(p: @ParsedArgs, name: StrView) -> Option<u64>
+    match p.int(name)
+        Ok(n) => if n < 0 then None else Some(n as u64)
+        Err(_) => None
+
+fn plan_from(p: @ParsedArgs) -> Option<Plan>
+    let port = count_arg(p, "port")?
+    if port == 0 or port > 65535
+        return None
+    let bytes = count_arg(p, "bytes")?
+    if bytes > MAX_BYTES
+        return None
+    var faults = LinkFaults.clean(count_arg(p, "delay-ms")?)
+    faults.loss_ppm = count_arg(p, "loss")?
+    faults.corrupt_ppm = count_arg(p, "corrupt")?
+    faults.dup_ppm = count_arg(p, "dup")?
+    faults.reorder_ppm = count_arg(p, "reorder")?
+    faults.reorder_ms = count_arg(p, "reorder-ms")?
+    faults.jitter_ms = count_arg(p, "jitter-ms")?
+    Some(Plan {
+        tun: p.value("tun")?,
+        local: ipv4_arg(p, "local")?,
+        peer: ipv4_arg(p, "peer")?,
+        port: port as u16,
+        bytes: bytes as i64,
+        seed: count_arg(p, "seed")?,
+        faults: faults,
+        limit_ms: count_arg(p, "limit-ms")?,
+    })
+
+fn describe_tun(e: TunError) -> StrView
+    match e
+        Name => "the device name is empty or too long"
+        Open(_) => "cannot open /dev/net/tun"
+        Attach(_) => "TUNSETIFF refused (needs CAP_NET_ADMIN, or a device made for this user)"
+
+fn report_failure(e: RunError)
+    match e
+        Stream(why) =>
+            match why
+                Mismatch(at) => eprint("tcp_interop: FAIL: wrong byte from Linux at {at}\n")
+                Overrun(at) => eprint("tcp_interop: FAIL: Linux sent past the total, to {at}\n")
+                ShortEof(at) => eprint("tcp_interop: FAIL: Linux's EOF after {at} bytes\n")
+                ConnError(status) => eprint("tcp_interop: FAIL: connection failed: {status}\n")
+                Serialise(_) => eprint("tcp_interop: FAIL: a segment would not serialise\n")
+                Header(_) => eprint("tcp_interop: FAIL: a packet would not fit the MTU\n")
+                Refused(_) => eprint("tcp_interop: FAIL: the outbound link refused a packet\n")
+        Wire(errno) => eprint("tcp_interop: FAIL: tun I/O: {errno.message()}\n")
+        Inbound(_) => eprint("tcp_interop: FAIL: a packet from Linux too big for the link\n")
+        TimedOut(ms) => eprint("tcp_interop: FAIL: not finished after {ms} ms\n")
+
+pub fn main(args: Span<StrView>) -> i32
+    let s = spec()
+    let parsed = match s.parse(args.from(1))
+        Ok(p) => p
+        Err(e) =>
+            s.error_print(@e)
+            return EXIT_USAGE
+    let plan = match plan_from(@parsed)
+        Some(p) => p
+        None =>
+            eprint("tcp_interop: needs --tun, --local, --peer and --port; IPv4 addresses, ")
+            eprint("non-negative counts, --bytes at most 2^40\n")
+            return EXIT_USAGE
+    let tun = match Tun.attach(plan.tun)
+        Ok(t) => t
+        Err(e) =>
+            eprint("tcp_interop: {plan.tun}: {describe_tun(e)}\n")
+            return EXIT_NO_TUN
+    let conn = Conn.new_active(plan.local, LOCAL_PORT, plan.peer, plan.port, LOCAL_ISS, 1)
+    let send = BulkStream { tag: SEND_TAG, total: plan.bytes }
+    let expect = BulkStream { tag: RECV_TAG, total: plan.bytes }
+    var peer = BulkPeer.new(conn, send, expect)
+    match run(@tun, @&peer, @plan)
+        Ok(ms) =>
+            let both = (plan.bytes as u64) * 2
+            let rate = if ms == 0 then 0 else both * MS_PER_SEC / ms / BYTES_PER_KIB
+            print("tcp_interop: PASS {plan.bytes} bytes each way in {ms} ms, ")
+            print("{rate} KiB/s both ways")
+            print(", {peer.dropped} packets refused\n")
+            0
+        Err(e) =>
+            report_failure(e)
+            EXIT_FAILED

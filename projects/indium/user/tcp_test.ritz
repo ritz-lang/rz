@@ -13,6 +13,9 @@
 #   reset    a peer RST after the handshake is NetError.Reset
 #   refused  a SYN to a closed port is answered with a RST (NetError.Refused)
 #   timeout  a SYN to an off-link, unreachable peer gives up (TimedOut)
+#   bulk     16 MiB of the bulk pattern up, a half-close, then 16 MiB back
+#            down to EOF, every byte checked; the boot script may run this
+#            port through tools/lossy_proxy.py
 #
 # The exchange is a global: NetExchange is over 1 MiB (libnet's init note).
 
@@ -24,7 +27,8 @@ import libnet.client { NetExchange }
 import libnet.ring { app_req_ring, app_ev_ring }
 import libnet.tcp { TcpStream }
 import libnet.error { NetError }
-import net_attach { net_attach, wake_service, wait_data, wait_round, net_addr_snapshot }
+import netstack.tcp.bulk { bulk_byte }
+import net_attach { net_attach, wake_service, wait_data, wait_space, wait_round, net_addr_snapshot }
 
 const SERVER: [4]u8 = [10, 0, 2, 2]
 const UNROUTABLE: [4]u8 = [192, 0, 2, 1]
@@ -33,6 +37,14 @@ const ECHO_PORT: u16 = 7000
 const HTTP_PORT: u16 = 7001
 const RST_PORT: u16 = 7002
 const CLOSED_PORT: u16 = 7003
+const BULK_PORT: u16 = 7004
+
+# The bulk check: BULK_TOTAL bytes each way of tools/tcp_wire.py's bulk
+# pattern (netstack's bulk_byte), each direction with its own tag.
+const BULK_TOTAL: i64 = 16777216
+const BULK_UP_TAG: u8 = 0x5A
+const BULK_DOWN_TAG: u8 = 0xA5
+const BULK_CHUNK: i64 = 2048
 
 # The echo check's size: 1 MiB, in one arena slot per write.
 const ECHO_TOTAL: i64 = 1048576
@@ -56,6 +68,10 @@ fn wake()
 
 fn park()
     wait_data(g_handle, WAIT_MS)
+
+# A park that a freed request slot also ends: the writer's wait.
+fn park_for_space()
+    wait_space(g_handle, WAIT_MS)
 
 # netd publishes its ready address record only after the lease is
 # configured, so this is the signal that a connect can leave.
@@ -90,7 +106,7 @@ fn write_bytes(s: @TcpStream, bytes: [u8]) -> Result<i64, NetError>
             sent += n
             wake()
         else
-            park()
+            park_for_space()
     Ok(sent)
 
 # The next available bytes, waiting for a DATA event; Ok(0) is EOF.
@@ -102,6 +118,65 @@ fn read_some(s: @TcpStream, buf: [u8]) -> Result<i64, NetError>
             None => pass
         park()
     Err(NetError.TimedOut)
+
+# Why the bulk check failed.
+enum BulkCheckError
+    Net(NetError)
+    Mismatch(i64)                        # the first wrong offset coming down
+    Short(i64)                           # EOF after this many bytes
+
+fn shutdown_write(s: @TcpStream) -> Result<(), NetError>
+    for _ in 0..ROUND_CAP
+        match s.shutdown()?
+            Some(_) =>
+                wake()
+                return Ok(())
+            None => park()
+    Err(NetError.TimedOut)
+
+# Send BULK_TOTAL bytes of the up pattern, then close our half.
+fn bulk_up(s: @TcpStream) -> Result<(), NetError>
+    var buf: [BULK_CHUNK]u8
+    var sent: i64 = 0
+    while sent < BULK_TOTAL
+        var n = BULK_TOTAL - sent
+        if n > BULK_CHUNK
+            n = BULK_CHUNK
+        for i in 0..n
+            buf[i] = bulk_byte(BULK_UP_TAG, sent + i)
+        let chunk: [u8] = @buf
+        sent += write_bytes(s, chunk[0..n])?
+    shutdown_write(s)
+
+# Read the down pattern to EOF, checking every byte.
+fn bulk_down(s: @TcpStream) -> Result<(), BulkCheckError>
+    var buf: [BULK_CHUNK]u8
+    let out: [u8] = @buf
+    var got: i64 = 0
+    loop
+        let k = match read_some(s, out)
+            Ok(n) => n
+            Err(e) => return Err(BulkCheckError.Net(e))
+        if k == 0
+            break
+        if got + k > BULK_TOTAL
+            return Err(BulkCheckError.Short(got + k))
+        for i in 0..k
+            if out[i] != bulk_byte(BULK_DOWN_TAG, got + i)
+                return Err(BulkCheckError.Mismatch(got + i))
+        got += k
+    if got != BULK_TOTAL
+        return Err(BulkCheckError.Short(got))
+    Ok(())
+
+fn bulk_test(addr: SocketAddr) -> Result<(), BulkCheckError>
+    let s = match connect(addr)
+        Ok(stream) => stream
+        Err(e) => return Err(BulkCheckError.Net(e))
+    match bulk_up(@s)
+        Ok(_) => pass
+        Err(e) => return Err(BulkCheckError.Net(e))
+    bulk_down(@s)
 
 fn echo_test(addr: SocketAddr) -> Result<(), NetError>
     let s = connect(addr)?
@@ -216,6 +291,14 @@ pub fn main() -> i32
         Ok(_) => print("[tcp_test] echo PASS\n")
         Err(_) =>
             print("[tcp_test] echo FAIL\n")
+            fails += 1
+    match bulk_test(addr_of(SERVER, BULK_PORT))
+        Ok(_) => print("[tcp_test] bulk PASS\n")
+        Err(e) =>
+            match e
+                BulkCheckError.Net(_) => print("[tcp_test] bulk FAIL: stream error\n")
+                BulkCheckError.Mismatch(at) => print("[tcp_test] bulk FAIL: wrong byte at {at}\n")
+                BulkCheckError.Short(at) => print("[tcp_test] bulk FAIL: {at} bytes, not 16 MiB\n")
             fails += 1
     match http_test(addr_of(SERVER, HTTP_PORT))
         Ok(_) => print("[tcp_test] http PASS\n")

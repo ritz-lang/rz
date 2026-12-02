@@ -1,0 +1,189 @@
+# Harland netstack: the pattern-streaming peer (docs/TCP.md section 9). Its
+# pattern is the one tools/tcp_wire.py and indium's tcp_test speak, and it
+# names each way a peer's stream can go wrong: a wrong byte, too many, too
+# few before the EOF, and a connection that fails.
+
+import netstack.linksim { LinkFaults }
+import netstack.tcp.conn { APP_ETIMEDOUT }
+import netstack.ethernet { SendError }
+import netstack.ipv4 { IpProto, IPV4_HEADER_MIN, ipv4_header_write }
+import netstack.linksim { Link, LINK_FRAME_MAX }
+import netstack.tcp.segment { Segment, SegError, TCP_SYN, TCP_ACK }
+import netstack.tcp.bulk { BulkPeer, BulkStream, BulkError, bulk_byte, BULK_PERIOD }
+import test.support.transfer {
+    TransferError, Report, run_between, client_conn, server_conn,
+    CLIENT_TAG, SERVER_TAG, SERVER_PORT, CLIENT_IP, SERVER_IP, CLIENT_PORT, CLIENT_ISS,
+}
+
+const DELAY_MS: u64 = 10
+const SEED: u64 = 5152
+const SMALL: i64 = 10000
+const WRONG_PORT: u16 = 7999
+
+fn stream(tag: u8, total: i64) -> BulkStream
+    BulkStream { tag: tag, total: total }
+
+fn clean() -> LinkFaults
+    LinkFaults.clean(DELAY_MS)
+
+# The error the server's side of a run reported. Fails the calling test,
+# otherwise.
+[[test_helper]]
+fn server_error(r: Result<Report, TransferError>) -> BulkError
+    match r
+        Err(e) =>
+            match e
+                Server(why) =>
+                    return why
+                _ =>
+                    assert false, "the server's stream fails"
+        Ok(_) =>
+            assert false, "the run fails"
+    BulkError.ShortEof(0)
+
+[[test]]
+fn test_bulk_byte_matches_the_fixture_pattern() -> i32
+    # Values from tools/tcp_wire.py's BULK_BLOCK.
+    assert bulk_byte(0, 0) == 0, "offset 0"
+    assert bulk_byte(0, 1) == 158, "offset 1"
+    assert bulk_byte(0, 2) == 60, "offset 2"
+    assert bulk_byte(0, BULK_PERIOD - 1) == 150, "the period's last byte"
+    assert bulk_byte(0, BULK_PERIOD) == 0, "the period repeats"
+    assert bulk_byte(0, BULK_PERIOD + 1) == 158, "and goes on"
+    assert bulk_byte(CLIENT_TAG, 1) == 196, "the tag is xored in"
+    0
+
+[[test]]
+fn test_bulk_peer_names_the_first_wrong_byte() -> i32
+    # Both send the server's pattern: the server reads the client's wrong.
+    let client = BulkPeer.new(client_conn(), stream(SERVER_TAG, SMALL), stream(SERVER_TAG, SMALL))
+    let server = BulkPeer.new(
+        server_conn(SERVER_PORT), stream(SERVER_TAG, SMALL), stream(CLIENT_TAG, SMALL),
+    )
+    match server_error(run_between(client, server, clean(), SEED))
+        Mismatch(at) =>
+            assert at == 0, "the first byte already differs"
+        _ =>
+            assert false, "a mismatch"
+    0
+
+[[test]]
+fn test_bulk_peer_refuses_bytes_past_its_total() -> i32
+    let client = BulkPeer.new(client_conn(), stream(CLIENT_TAG, SMALL), stream(SERVER_TAG, SMALL))
+    let server = BulkPeer.new(
+        server_conn(SERVER_PORT), stream(SERVER_TAG, SMALL), stream(CLIENT_TAG, SMALL / 2),
+    )
+    match server_error(run_between(client, server, clean(), SEED))
+        Overrun(at) =>
+            assert at > SMALL / 2, "past the half it expected"
+        _ =>
+            assert false, "an overrun"
+    0
+
+[[test]]
+fn test_bulk_peer_refuses_an_early_eof() -> i32
+    let client = BulkPeer.new(
+        client_conn(), stream(CLIENT_TAG, SMALL / 2), stream(SERVER_TAG, SMALL),
+    )
+    let server = BulkPeer.new(
+        server_conn(SERVER_PORT), stream(SERVER_TAG, SMALL), stream(CLIENT_TAG, SMALL),
+    )
+    match server_error(run_between(client, server, clean(), SEED))
+        ShortEof(at) =>
+            assert at == SMALL / 2, "EOF after the half sent"
+        _ =>
+            assert false, "an early EOF"
+    0
+
+[[test]]
+fn test_bulk_peer_reports_a_failed_connection() -> i32
+    # Nothing listens where the client connects, and the server peer drops
+    # what is not for its port: the SYN times out.
+    let client = BulkPeer.new(client_conn(), stream(CLIENT_TAG, SMALL), stream(SERVER_TAG, SMALL))
+    let server = BulkPeer.new(
+        server_conn(WRONG_PORT), stream(SERVER_TAG, SMALL), stream(CLIENT_TAG, SMALL),
+    )
+    match run_between(client, server, clean(), SEED)
+        Err(e) =>
+            match e
+                Client(why) =>
+                    match why
+                        ConnError(status) =>
+                            assert status == APP_ETIMEDOUT, "ETIMEDOUT"
+                        _ =>
+                            assert false, "a connection error"
+                _ =>
+                    assert false, "the client fails"
+        Ok(_) =>
+            assert false, "the run fails"
+    0
+
+const PEER_ISS: u32 = 7000
+const PEER_WINDOW: u16 = 65535
+const JUMBO_MSS: u16 = 9000              # past the packet buffer
+const OVER_MTU_MSS: u16 = 1470           # fits the buffer, not the 1500 MTU
+
+var g_synack: [LINK_FRAME_MAX]u8
+
+# The SYN-ACK a server advertising `mss` answers the client's SYN with, as
+# an IPv4 packet from SERVER_IP.
+fn synack_packet(mss: u16) -> [u8]
+    let empty: [0]u8 = []
+    let flags = TCP_SYN | TCP_ACK
+    let ack = CLIENT_ISS + 1
+    var seg = Segment.new(SERVER_PORT, CLIENT_PORT, PEER_ISS, ack, flags, PEER_WINDOW, @empty)
+    match seg.add_mss(mss)
+        Ok(_) => pass
+        Err(_) => pass
+    let packet: [u8] = @g_synack
+    let n = match seg.write_to(packet[IPV4_HEADER_MIN..packet.len], SERVER_IP, CLIENT_IP)
+        Ok(len) => len
+        Err(_) => 0
+    match ipv4_header_write(packet, IpProto.Tcp, SERVER_IP, CLIENT_IP, n, 1500)
+        Ok(len) => packet[0..len]
+        Err(_) => packet[0..0]
+
+# What the client's first data reply fails with, once a server advertising
+# `mss` has answered its SYN. Fails the calling test when nothing fails.
+[[test_helper]]
+fn first_send_error(mss: u16) -> BulkError
+    var out = Link.new(LinkFaults.clean(0), SEED)
+    let both = stream(CLIENT_TAG, SMALL)
+    var client = BulkPeer.new(client_conn(), both, both)
+    match client.connect(@&out, 0)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the SYN leaves"
+    match client.on_packet(synack_packet(mss), @&out, 0)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the SYN-ACK is taken"
+    match client.pump(@&out, 0)
+        Ok(_) =>
+            assert false, "a segment that size cannot be sent"
+            BulkError.ShortEof(0)
+        Err(e) => e
+
+[[test]]
+fn test_bulk_peer_names_a_segment_past_its_packet_buffer() -> i32
+    match first_send_error(JUMBO_MSS)
+        Serialise(e) =>
+            match e
+                SegError.TooBig => pass
+                _ =>
+                    assert false, "TooBig"
+        _ =>
+            assert false, "the segment would not serialise"
+    0
+
+[[test]]
+fn test_bulk_peer_names_a_packet_past_the_mtu() -> i32
+    match first_send_error(OVER_MTU_MSS)
+        Header(e) =>
+            match e
+                SendError.TooBig => pass
+                _ =>
+                    assert false, "TooBig"
+        _ =>
+            assert false, "the IPv4 header would not fit the MTU"
+    0

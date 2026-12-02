@@ -28,11 +28,11 @@ import netstack.icmpv6 {
 import netstack.ipv4 { IpProto, ipv4_frame_write }
 import netstack.tcp.segment {
     Segment, TCP_SYN, TCP_ACK, TCP_RST, TCP_PSH,
-    seq_add, parse, tcp_frame_write,
+    seq_add, seq_diff, seq_ge, parse, tcp_frame_write,
 }
-import netstack.tcp.conn { APP_ECONNRESET, APP_ECONNREFUSED }
+import netstack.tcp.conn { DELAYED_ACK_MS, APP_ECONNRESET, APP_ECONNREFUSED }
 import netstack.tcp.rto { INITIAL_RTO_MS }
-import netstack.tcp.table { MAX_HALF_OPEN }
+import netstack.tcp.table { MAX_CONN, MAX_HALF_OPEN }
 import netstack.ipv6 { Ipv6Chain, NextHeader, IPV6_HEADER_LEN, ipv6_header_write, ipv6_chain }
 import netstack.ndp { NDP_HOP_LIMIT }
 import netstack.mcast { solicited_node, multicast_mac }
@@ -48,7 +48,7 @@ import net_abi.app {
     APP_ADDR_V6, APP_DEPTH, APP_REQ_DESC_OFF, APP_BIND, APP_SEND_TO, APP_PING,
     APP_CLOSE, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, EV_DATAGRAM,
     EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, EV_STREAM, EV_CONNECTED,
-    EV_ACCEPTED, PING_DEADLINE_MS,
+    EV_ACCEPTED, PING_DEADLINE_MS, APP_SLOT,
 }
 import libnet.ring { AppProducer, AppConsumer, AppPublish, AppPoll, AppTake, AppBytes, app_req_ring, app_ev_ring }
 import ritzlib.strview { StrView }
@@ -1100,6 +1100,12 @@ fn app_event() -> bool
         AppTake.Desc(desc, _) =>
             g_evd = desc
             true
+        _ => false
+
+# True when an event waits on the app's ring.
+fn app_event_ready() -> bool
+    match g_ev.poll()
+        AppPoll.Ready(_) => true
         _ => false
 
 fn ev_is(kind: u16, id: u32, status: i16) -> bool
@@ -2582,6 +2588,224 @@ fn test_tcp_write_reaches_the_wire_and_inbound_data_the_app() -> i32
         return 9
     0
 
+const GAP_SEG: i64 = 1000
+const GAP_SEGS: i64 = 5
+const GAP_MOD: i64 = 251
+
+var g_gap: [GAP_SEG]u8
+
+# Peer segment `k` of a gap-fill run: bytes (k * GAP_SEG + i) % GAP_MOD.
+fn drv_gap_seg(st: @TcpTestStream, k: i64) -> bool
+    for i in 0..GAP_SEG
+        g_gap[i] = ((k * GAP_SEG + i) % GAP_MOD) as u8
+    let seq = seq_add(st.peer_iss, (1 + k * GAP_SEG) as u32)
+    drv_tcp(80, st.local_port, seq, seq_add(st.our_iss, 1), TCP_ACK, 4096, @g_gap)
+
+[[test]]
+fn test_tcp_a_gap_fill_longer_than_a_slot_reaches_the_app_whole() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match establish(svc, 80)
+        Some(s) => s
+        None =>
+            assert false, "established"
+            return 1
+    # Four segments past a one-segment gap, then the gap: the core hands
+    # netd all five as one run, longer than an app arena slot.
+    for k in 1..GAP_SEGS
+        assert drv_gap_seg(@st, k), "out-of-order segment on the ring"
+        svc.service(20 + k as u64)
+    assert drv_gap_seg(@st, 0), "the gap on the ring"
+    svc.service(30)
+    var got: i64 = 0
+    while app_event()
+        if g_evd.kind != EV_STREAM
+            continue
+        assert g_evd.length as u64 <= APP_SLOT, "each event fits a slot"
+        for i in 0..g_evd.length as i64
+            assert g_evbuf[i] == ((got + i) % GAP_MOD) as u8, "the stream in order"
+        got += g_evd.length as i64
+    assert got == GAP_SEGS * GAP_SEG, "every byte of the run"
+    0
+
+# Writes past the send ring: SND_CAP fills, one more slot waits as the
+# connection's tail, and two more queue behind it in the request ring.
+const FLOOD_SLOTS: i64 = 19
+const FLOOD_MOD: i64 = 251
+
+var g_slot: [2048]u8
+
+# Every frame on the wire: data must continue the stream at `*next`, and
+# the highest end seen becomes `*acked`. False on a byte out of order.
+fn wire_stream(st: @TcpTestStream, next: @&i64, acked: @&u32) -> bool
+    loop
+        let n = drv_take()
+        if n == 0
+            return true
+        let seg = match got_tcp(n)
+            Some(x) => x
+            None => continue
+        if seg.payload.len == 0
+            continue
+        let at = seq_diff(seg.seq, seq_add(st.our_iss, 1)) as i64
+        if at != *next
+            continue
+        for i in 0..seg.payload.len
+            if seg.payload[i] != ((at + i) % FLOOD_MOD) as u8
+                return false
+        *next = at + seg.payload.len
+        *acked = seq_add(seg.seq, seg.payload.len as u32)
+
+[[test]]
+fn test_tcp_writes_past_the_send_ring_wait_in_the_request_ring() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match establish(svc, 80)
+        Some(s) => s
+        None =>
+            assert false, "established"
+            return 1
+    let slot_len = APP_SLOT as i64
+    for k in 0..FLOOD_SLOTS
+        for i in 0..slot_len
+            g_slot[i] = ((k * slot_len + i) % FLOOD_MOD) as u8
+        let body: [u8] = @g_slot
+        assert app_write(10 + k as u32, st.handle, body), "the request ring takes it"
+    let total = FLOOD_SLOTS * slot_len
+    var next: i64 = 0
+    var acked: u32 = seq_add(st.our_iss, 1)
+    var now: u64 = 20
+    let empty: [0]u8 = []
+    for _ in 0..400
+        svc.service(now)
+        assert wire_stream(@st, @&next, @&acked), "the stream leaves in order"
+        if next == total
+            break
+        let peer_seq = seq_add(st.peer_iss, 1)
+        assert drv_tcp(80, st.local_port, peer_seq, acked, TCP_ACK, 8192, @empty), "ACK"
+        now += 1
+    assert next == total, "every byte written reaches the wire"
+    0
+
+# A peer streaming small segments past both the receive window and the
+# app's event ring while the app reads nothing.
+const SLOW_SEG: i64 = 500
+const SLOW_SEGS: i64 = 100
+const SLOW_MOD: i64 = 251
+const SLOW_STEP_MS: u64 = 10
+
+var g_slow: [SLOW_SEG]u8
+
+# The highest acknowledgement and its window among the frames on the wire.
+struct WireAck
+    ack: u32
+    window: u16
+
+fn drain_acks(st: @TcpTestStream, seen: @&WireAck)
+    loop
+        let n = drv_take()
+        if n == 0
+            return
+        match got_tcp(n)
+            Some(seg) =>
+                if seg.has(TCP_ACK) and seq_ge(seg.ack, seen.ack)
+                    seen.ack = seg.ack
+                    seen.window = seg.window
+            None => pass
+
+# Peer segment `k` of the slow stream, on the RX ring.
+fn drv_slow_seg(st: @TcpTestStream, base: u32, k: i64) -> bool
+    for i in 0..SLOW_SEG
+        g_slow[i] = ((k * SLOW_SEG + i) % SLOW_MOD) as u8
+    let seq = seq_add(base, (k * SLOW_SEG) as u32)
+    drv_tcp(80, st.local_port, seq, seq_add(st.our_iss, 1), TCP_ACK, 8192, @g_slow)
+
+# Every stream byte waiting on the app's ring, checked against the slow
+# pattern from offset `from`. Their count.
+fn read_slow(from: i64) -> i64
+    var got: i64 = 0
+    while app_event()
+        if g_evd.kind != EV_STREAM
+            continue
+        for i in 0..g_evd.length as i64
+            if g_evbuf[i] != ((from + got + i) % SLOW_MOD) as u8
+                return -1
+        got += g_evd.length as i64
+    got
+
+[[test]]
+fn test_tcp_unread_stream_bytes_are_held_back_never_dropped() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match establish(svc, 80)
+        Some(s) => s
+        None =>
+            assert false, "established"
+            return 1
+    let base = seq_add(st.peer_iss, 1)
+    var seen = WireAck { ack: base, window: 65535 }
+    var now: u64 = 20
+    for k in 0..SLOW_SEGS
+        assert drv_slow_seg(@st, base, k), "on the ring"
+        svc.service(now)
+        drain_acks(@st, @&seen)
+        now += SLOW_STEP_MS
+    now += DELAYED_ACK_MS
+    svc.service(now)
+    drain_acks(@st, @&seen)
+    let acked = seq_diff(seen.ack, base) as i64
+    assert acked < SLOW_SEGS * SLOW_SEG, "netd holds back what the app cannot take"
+    # Every byte netd acknowledged is waiting for the app, in order.
+    let got = read_slow(0)
+    assert got == acked, "every acknowledged byte reaches the app"
+    # With the ring read, the peer's resend of the next segment is taken.
+    svc.service(now)
+    let next = acked / SLOW_SEG
+    assert drv_slow_seg(@st, base, next), "the resend on the ring"
+    now += DELAYED_ACK_MS
+    svc.service(now)
+    svc.service(now + DELAYED_ACK_MS)
+    drain_acks(@st, @&seen)
+    assert seq_diff(seen.ack, base) as i64 > acked, "the stream moves on"
+    assert read_slow(acked) > 0, "and reaches the app"
+    0
+
+const FULL_SEG: i64 = 1460
+const FULL_SEGS: i64 = 30                # past a 32 KiB window
+
+var g_full: [FULL_SEG]u8
+
+[[test]]
+fn test_tcp_reading_the_stream_reopens_a_shut_window() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match establish(svc, 80)
+        Some(s) => s
+        None =>
+            assert false, "established"
+            return 1
+    let base = seq_add(st.peer_iss, 1)
+    var seen = WireAck { ack: base, window: 65535 }
+    var now: u64 = 20
+    for k in 0..FULL_SEGS
+        let seq = seq_add(base, (k * FULL_SEG) as u32)
+        let ack = seq_add(st.our_iss, 1)
+        assert drv_tcp(80, st.local_port, seq, ack, TCP_ACK, 8192, @g_full), "on the ring"
+        svc.service(now)
+        drain_acks(@st, @&seen)
+        now += SLOW_STEP_MS
+    assert seen.window == 0, "the unread bytes shut the window"
+    var got: i64 = 0
+    while app_event()
+        if g_evd.kind == EV_STREAM
+            got += g_evd.length as i64
+    assert got == seq_diff(seen.ack, base) as i64, "every acknowledged byte reached the app"
+    # No segment arrives: the app's reads alone must reopen the window.
+    svc.service(now)
+    drain_acks(@st, @&seen)
+    assert seen.window > 0, "netd announces the reopened window"
+    0
+
 [[test]]
 fn test_tcp_reset_mid_stream_is_connection_reset() -> i32
     let svc = bound(10)
@@ -2893,6 +3117,62 @@ fn test_tcp_rst_frees_a_half_open_slot() -> i32
     svc.service(13)
     if drv_take() == 0
         return 10
+    0
+
+# Connections one listener holds ready before another's stream opens: the
+# slots below the one under test.
+const LOW_SLOTS: i64 = 16
+
+# Bind a TCP listener on `port` with request `id`. Its handle.
+[[test_helper]]
+fn bound_listener(svc: @&NetSvc<LoopNic>, id: u32, port: u16) -> u32
+    assert app_listen(id, port), "listen"
+    svc.service(10)
+    assert app_event() and ev_is(EV_BOUND, id, 0), "bound"
+    g_evd.handle
+
+# A stream in a high connection slot: its per-slot bookkeeping (unread
+# stream events, an unaccepted write tail) covers every slot of the table,
+# so using it leaves the rest of the service, the listeners included,
+# intact.
+[[test]]
+fn test_tcp_a_stream_in_a_high_slot_leaves_the_listeners_working() -> i32
+    assert LOW_SLOTS < MAX_CONN and LOW_SLOTS <= TCP_BACKLOG, "the fill fits"
+    let svc = bound(10)
+    app_attach(svc)
+    let low = bound_listener(svc, 1, 8087)
+    let high = bound_listener(svc, 2, 8086)
+    for k in 0..LOW_SLOTS
+        let iss: u32 = 0x7000 + (k as u32) * 0x100
+        match passive_handshake(svc, 8087, (40100 + k) as u16, iss, 11, k == 0)
+            Some(_) => pass
+            None =>
+                assert false, "every low slot takes a handshake"
+                return 1
+    let iss: u32 = 0x8000
+    let sa = match passive_handshake(svc, 8086, 40200, iss, 11, false)
+        Some(s) => s
+        None =>
+            assert false, "the high slot's handshake"
+            return 1
+    assert svc.tcp_live_connections() == LOW_SLOTS + 1, "every slot below is held"
+    assert app_accept(3, high), "accept the high slot"
+    svc.service(12)
+    assert app_event() and ev_is(EV_ACCEPTED, 3, 0), "the high slot is accepted"
+    drv_take_all()
+    # Stream into it and let the app read, so the slot's unread-event
+    # record is written and then credited back.
+    let body: [u8] = "hello"
+    let our_seq = seq_add(sa.seq, 1)
+    assert drv_tcp(40200, 8086, seq_add(iss, 1), our_seq, TCP_ACK | TCP_PSH, 4096, body), "data"
+    svc.service(13)
+    assert app_event() and g_evd.kind == EV_STREAM, "the bytes reach the app"
+    svc.service(14)
+    drv_take_all()
+    # The other listener still hands its waiting connections to the app.
+    assert app_accept(4, low), "accept a low slot"
+    svc.service(15)
+    assert app_event() and ev_is(EV_ACCEPTED, 4, 0), "the low listener still accepts"
     0
 
 [[test]]

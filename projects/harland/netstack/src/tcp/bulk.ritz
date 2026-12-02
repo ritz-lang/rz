@@ -1,0 +1,211 @@
+# Harland netstack: a pattern-streaming TCP peer (docs/TCP.md section 9)
+#
+# One connection that writes `send_total` bytes of a known pattern, closes
+# its half, and checks the `recv_total` bytes its peer sends against the
+# peer's pattern at their stream offsets. It speaks IPv4 packets: the caller hands it each
+# received packet and the time, and it puts what it sends on a Link, which
+# may lose, reorder, duplicate or corrupt it. It reads no clock and touches
+# no device, so the host harness runs two of them over a pair of Links on a
+# simulated clock, and tools/tcp_interop.ritz runs one against Linux.
+#
+# The pattern is tools/tcp_wire.py's bulk pattern: byte i of a stream is the
+# top byte of (i % BULK_PERIOD) * BULK_MUL, xor the sender's tag. The period
+# is prime, so bytes delivered at a wrong offset read wrong.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import netstack.ethernet { SendError }
+import netstack.ipv4 { Ipv4Config, IpProto, IPV4_HEADER_MIN, ipv4_parse, ipv4_header_write }
+import netstack.linksim { Link, LinkError, LINK_FRAME_MAX }
+import netstack.tcp.segment { Segment, SegError, parse }
+import netstack.tcp.conn {
+    Conn, TcpState, AppCommand, Actions, Reply,
+    EV_STREAM, EV_EOF, EV_ERROR,
+}
+
+pub const BULK_PERIOD: i64 = 65521
+pub const BULK_MUL: u64 = 0x9E37_79B9_7F4A_7C15
+pub const BULK_PACKET_MTU: u32 = 1500
+const BULK_CHUNK: i64 = 2048
+
+# Why a peer's stream went wrong.
+pub enum BulkError
+    Mismatch(i64)                        # the first wrong stream offset
+    Overrun(i64)                         # bytes past the sent total
+    ShortEof(i64)                        # EOF after only this many bytes
+    ConnError(i16)                       # EV_ERROR's status
+    Serialise(SegError)                  # a reply's TCP segment would not serialise
+    Header(SendError)                    # its IPv4 header would not
+    Refused(LinkError)                   # the link refused the packet
+
+# One direction of a peer's traffic: the pattern's tag and the byte count.
+pub struct BulkStream
+    tag: u8
+    total: i64
+
+# The byte a sender with `tag` puts at stream offset `at`.
+pub fn bulk_byte(tag: u8, at: i64) -> u8
+    let j = (at % BULK_PERIOD) as u64
+    ((j *% BULK_MUL) >> 56) as u8 ^ tag
+
+pub struct BulkPeer
+    conn: Conn
+    tag: u8                              # the pattern this side sends
+    peer_tag: u8                         # the pattern it expects
+    send_total: i64
+    recv_total: i64
+    sent: i64                            # bytes the core accepted
+    shut: bool
+    received: i64
+    eof: bool
+    dropped: i64                         # packets refused before the core
+    chunk: [BULK_CHUNK]u8
+    packet: [LINK_FRAME_MAX]u8
+
+impl BulkPeer
+    # A peer driving `conn` that sends the `send` stream and expects the
+    # `expect` stream.
+    pub fn new(conn: Conn, send: BulkStream, expect: BulkStream) -> BulkPeer
+        BulkPeer {
+            conn: conn,
+            tag: send.tag,
+            peer_tag: expect.tag,
+            send_total: send.total,
+            recv_total: expect.total,
+            sent: 0,
+            shut: false,
+            received: 0,
+            eof: false,
+            dropped: 0,
+        }
+
+    # Start an active open: the SYN goes on `out`.
+    pub fn connect(self: @&BulkPeer, out: @&Link, now: u64) -> Result<(), BulkError>
+        let acts = self.conn.on_app(AppCommand.Connect, now)
+        self.act(@acts, out, now)
+
+    # True once every byte arrived, the EOF with it, and the connection
+    # is gone.
+    pub fn is_done(self: @BulkPeer) -> bool
+        self.eof and self.conn.is_closed()
+
+    # The earliest time on_timer has work.
+    pub fn next_deadline(self: @BulkPeer) -> Option<u64>
+        self.conn.next_deadline()
+
+    # One received IPv4 packet. A packet the IPv4 or TCP parser refuses (a
+    # flipped bit, or not for us) is counted in `dropped` and never reaches
+    # the core.
+    pub fn on_packet(self: @&BulkPeer, packet: [u8], out: @&Link, now: u64) -> Result<(), BulkError>
+        let cfg = Ipv4Config { addr: Some(self.conn.local_ip), netmask: None, gateway: None }
+        let ip = match ipv4_parse(packet, cfg)
+            Ok(rx) => rx
+            Err(_) =>
+                self.dropped += 1
+                return Ok(())
+        let is_tcp = match ip.protocol
+            IpProto.Tcp => true
+            _ => false
+        if not is_tcp or ip.src != self.conn.remote_ip
+            self.dropped += 1
+            return Ok(())
+        let seg = match parse(ip.body, ip.src, ip.dst)
+            Ok(s) => s
+            Err(_) =>
+                self.dropped += 1
+                return Ok(())
+        if seg.dst_port != self.conn.local_port or seg.src_port != self.conn.remote_port
+            self.dropped += 1
+            return Ok(())
+        let acts = self.conn.on_segment(@seg, now)
+        self.act(@acts, out, now)
+
+    # Fire the core's timers if one is due at `now`.
+    pub fn on_due_timer(self: @&BulkPeer, out: @&Link, now: u64) -> Result<(), BulkError>
+        let due = match self.conn.next_deadline()
+            Some(at) => at <= now
+            None => false
+        if not due
+            return Ok(())
+        let acts = self.conn.on_timer(now)
+        self.act(@acts, out, now)
+
+    # Offer the next pattern bytes until the core takes no more, then the
+    # FIN once every byte is in.
+    pub fn pump(self: @&BulkPeer, out: @&Link, now: u64) -> Result<(), BulkError>
+        if self.conn.state != TcpState.Established and self.conn.state != TcpState.CloseWait
+            return Ok(())
+        while self.sent < self.send_total
+            var n = self.send_total - self.sent
+            if n > BULK_CHUNK
+                n = BULK_CHUNK
+            for i in 0..n
+                self.chunk[i] = bulk_byte(self.tag, self.sent + i)
+            let all: [u8] = @self.chunk
+            let acts = self.conn.on_app(AppCommand.Write(all[0..n]), now)
+            self.sent += acts.accepted
+            self.act(@acts, out, now)?
+            if acts.accepted < n
+                return Ok(())
+        if not self.shut
+            self.shut = true
+            let acts = self.conn.on_app(AppCommand.Shutdown, now)
+            self.act(@acts, out, now)?
+        Ok(())
+
+    # Put an entry point's replies on the wire as IPv4 packets and check
+    # its events. Both read the core's buffers, so this runs before the
+    # next entry point. The bytes checked are consumed at once, which may
+    # announce a reopened window.
+    fn act(self: @&BulkPeer, acts: @Actions, out: @&Link, now: u64) -> Result<(), BulkError>
+        for i in 0..acts.reply_count
+            self.send_reply(@acts.replies[i], out, now)?
+        var consumed: i64 = 0
+        for j in 0..acts.event_count
+            let e = @acts.events[j]
+            if e.kind == EV_STREAM
+                let data = self.conn.event_data(e)
+                self.check_stream(data)?
+                consumed += data.len
+            else if e.kind == EV_EOF
+                if self.received != self.recv_total
+                    return Err(BulkError.ShortEof(self.received))
+                self.eof = true
+            else if e.kind == EV_ERROR
+                return Err(BulkError.ConnError(e.status))
+        if consumed == 0
+            return Ok(())
+        let update = self.conn.on_consumed(consumed, now)
+        for k in 0..update.reply_count
+            self.send_reply(@update.replies[k], out, now)?
+        Ok(())
+
+    fn send_reply(self: @&BulkPeer, r: @Reply, out: @&Link, now: u64) -> Result<(), BulkError>
+        let c = @self.conn
+        let payload = c.reply_payload(r)
+        var seg = Segment.new(c.local_port, c.remote_port, r.seq, r.ack, r.flags, r.window, payload)
+        if r.emit_mss
+            match seg.add_mss(r.mss)
+                Ok(_) => pass
+                Err(e) => return Err(BulkError.Serialise(e))
+        let packet: [u8] = @self.packet
+        let body = packet[IPV4_HEADER_MIN..packet.len]
+        let n = match seg.write_to(body, c.local_ip, c.remote_ip)
+            Ok(len) => len
+            Err(e) => return Err(BulkError.Serialise(e))
+        let mtu = BULK_PACKET_MTU
+        let total = match ipv4_header_write(packet, IpProto.Tcp, c.local_ip, c.remote_ip, n, mtu)
+            Ok(len) => len
+            Err(e) => return Err(BulkError.Header(e))
+        match out.send(packet[0..total], now)
+            Ok(_) => Ok(())
+            Err(e) => Err(BulkError.Refused(e))
+
+    fn check_stream(self: @&BulkPeer, data: [u8]) -> Result<(), BulkError>
+        if self.received + data.len > self.recv_total
+            return Err(BulkError.Overrun(self.received + data.len))
+        for i in 0..data.len
+            if data[i] != bulk_byte(self.peer_tag, self.received + i)
+                return Err(BulkError.Mismatch(self.received + i))
+        self.received += data.len
+        Ok(())
