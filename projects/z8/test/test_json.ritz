@@ -1,0 +1,1087 @@
+# test_json: JSON.parse and JSON.stringify against Node 22 and the spec.
+#
+# The oracle is test/json/cases.tsv, produced by test/json/gen_json_cases.js
+# under the pinned Node 22 LTS (v22.23.5; test/js/README.md). A row names an
+# operation, its input, the reviver or replacer, the space argument and the
+# expected value, text or error class. A value column uses a small encoding so
+# the test builds the same value Node saw:
+#
+#   u / n / t / f      undefined, null, true, false
+#   d:HHHH...          an f64 by its 16 hexadecimal bit-pattern digits
+#   s:TEXT             a string; \\ \t \n \r \v \f \, \[ \] \: \{ \} \= \"
+#                      stand for themselves
+#   a:[V,...] / o:{K=V,...}
+#   fn / big / sym     a function, a BigInt, a symbol
+#   tojson:V           an object whose toJSON returns V
+#   cycle:object / cycle:array   a structure that contains itself
+#
+# The reviver and replacer columns name an in-package behaviour the spec
+# describes (double every number, drop a named key, keep a key list, return a
+# root value); the caller/toJSON path is a FakeCaller, because native call
+# dispatch is ZM3.
+
+import ritzlib.diff { split_lines }
+import ritzlib.float { float_bits, float_from_bits }
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new, string_with_cap }
+import ritzlib.strview { StrView, SplitPair }
+
+import lib.builtin { Intrinsics, intrinsics_new }
+import lib.builtin.global { install }
+import lib.builtin.json {
+    JsonCaller, JsonError, JsonOutput, JsonReplacer, JsonSpace,
+    MAX_JSON_DEPTH, MAX_JSON_INPUT_UNITS, MAX_JSON_NUMBER_UNITS,
+    MAX_JSON_OUTPUT_UNITS, ReplacerAction,
+    Reviver, ReviverAction, json_key_text, json_parse, json_parse_js,
+    json_parse_with, json_space, json_stringify, json_stringify_in,
+    json_stringify_with
+}
+import lib.shape { PropertyKey }
+import lib.string { JSString }
+import lib.value { Handle, Value, ValueTag }
+
+const FIXTURE: StrView = "test/json/cases.tsv"
+const SIGN_BIT: u64 = 0x8000000000000000
+const QUIET_NAN_BITS: u64 = 0x7FF8000000000000
+const INFINITY_BITS: u64 = 0x7FF0000000000000
+const DIGEST_HEX_DIGITS: i64 = 16
+const TEN_MIB: i64 = 10 * 1024 * 1024
+
+# --- The realm --------------------------------------------------------------
+
+[[test_helper]]
+fn realm() -> Intrinsics
+    var intrinsics: Intrinsics = intrinsics_new(1_048_576, 4096)
+    match install(@&intrinsics)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the realm's intrinsics install"
+            return intrinsics_new(0, 0)
+    intrinsics
+
+# A realm whose string store can hold the ten-megabyte fixture and its tree.
+[[test_helper]]
+fn big_realm() -> Intrinsics
+    var intrinsics: Intrinsics = intrinsics_new(64 * 1024 * 1024, 4096)
+    match install(@&intrinsics)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the large realm's intrinsics install"
+            return intrinsics_new(0, 0)
+    intrinsics
+
+[[test_helper]]
+fn string_value(i: @&Intrinsics, text: StrView) -> Value
+    match i.string_value(text)
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the string allocates"
+            Value.from_undefined()
+
+[[test_helper]]
+fn parse_ok(i: @&Intrinsics, text: StrView) -> Value
+    match json_parse(i, text)
+        Ok(value) => value
+        Err(cause) =>
+            assert false, "the text parses"
+            Value.from_undefined()
+
+[[test_helper]]
+fn parse_error(i: @&Intrinsics, text: StrView) -> JsonError
+    match json_parse(i, text)
+        Ok(_) =>
+            assert false, "the text is refused"
+            JsonError.BigInt
+        Err(cause) => cause
+
+[[test_helper]]
+fn stringify_ok(i: @&Intrinsics, value: Value) -> String
+    match json_stringify(i, value)
+        Ok(output) =>
+            match output
+                JsonOutput.Text(text) => text
+                JsonOutput.Undefined =>
+                    assert false, "a stringifiable value has text"
+                    string_new()
+        Err(cause) =>
+            assert false, "the value stringifies"
+            cause.describe()
+
+[[test_helper]]
+fn stringify_error(i: @&Intrinsics, value: Value) -> JsonError
+    match json_stringify(i, value)
+        Ok(_) =>
+            assert false, "the value is refused"
+            JsonError.BigInt
+        Err(cause) => cause
+
+# --- Comparing values -------------------------------------------------------
+
+[[test_helper]]
+fn string_same(i: @&Intrinsics, left: Handle, right: Handle) -> bool
+    match i.strings().text(left)
+        Some(a) =>
+            match i.strings().text(right)
+                Some(b) => a.eq_string(b)
+                None => false
+        None => false
+
+[[test_helper]]
+fn key_list_has(keys: @Vec<PropertyKey>, key: @PropertyKey) -> bool
+    for at in 0..keys.len
+        if keys[at].equals(key)
+            return true
+    false
+
+[[test_helper]]
+fn values_same(i: @&Intrinsics, left: Value, right: Value, depth: i64) -> bool
+    if depth > MAX_JSON_DEPTH
+        return false
+    if left.tag != right.tag
+        return false
+    match left.tag
+        ValueTag.Undefined => true
+        ValueTag.Null => true
+        ValueTag.Boolean => left.number == right.number
+        ValueTag.Number => i.same_value(left, right)
+        ValueTag.String => string_same(i, left.payload, right.payload)
+        ValueTag.Symbol => left.payload.eq(right.payload)
+        ValueTag.BigInt => left.payload.eq(right.payload)
+        ValueTag.Object => objects_same(i, left.payload, right.payload, depth)
+
+[[test_helper]]
+fn objects_same(i: @&Intrinsics, left: Handle, right: Handle, depth: i64) -> bool
+    let left_array: bool = i.object_is_array(left).unwrap_or(false)
+    let right_array: bool = i.object_is_array(right).unwrap_or(false)
+    if left_array != right_array
+        return false
+    if left_array
+        let left_len: i64 = i.object_array_length(left).unwrap_or(-1)
+        let right_len: i64 = i.object_array_length(right).unwrap_or(-2)
+        if left_len != right_len
+            return false
+        for at in 0..left_len
+            let a: Value = i.object_get_element(left, at).unwrap_or(Value.from_null())
+            let b: Value = i.object_get_element(right, at).unwrap_or(Value.from_null())
+            if not values_same(i, a, b, depth + 1)
+                return false
+        return true
+    let left_keys: Vec<PropertyKey> = match i.enumerable_keys(Value.from_object(left))
+        Ok(found) => found
+        Err(_) => return false
+    let right_keys: Vec<PropertyKey> = match i.enumerable_keys(Value.from_object(right))
+        Ok(found) => found
+        Err(_) => return false
+    if left_keys.len != right_keys.len
+        return false
+    for at in 0..left_keys.len
+        let key: PropertyKey = left_keys[at]
+        if not key_list_has(@right_keys, @key)
+            return false
+        let a: Value = match i.object_get(left, key)
+            Ok(found) => found
+            Err(_) => return false
+        let b: Value = match i.object_get(right, key)
+            Ok(found) => found
+            Err(_) => return false
+        if not values_same(i, a, b, depth + 1)
+            return false
+    true
+
+# --- The value encoding -----------------------------------------------------
+
+struct Cursor
+    text: StrView
+    at: i64
+
+impl Cursor
+    fn rest(self: @Cursor) -> StrView
+        self.text.skip(self.at)
+
+    fn at_end(self: @Cursor) -> bool
+        self.at >= self.text.len
+
+    fn peek(self: @Cursor) -> u8
+        if self.at < 0 or self.at >= self.text.len
+            return 0
+        self.text.get(self.at)
+
+    fn bump(self: @&Cursor) -> u8
+        if self.at < 0 or self.at >= self.text.len
+            return 0
+        let found: u8 = self.text.get(self.at)
+        self.at += 1
+        found
+
+    fn take(self: @&Cursor, count: i64)
+        self.at += count
+
+    # The escaped text up to `stop_a`, `stop_b` or the end, decoded.
+    fn read_escaped(self: @&Cursor, stop_a: u8, stop_b: u8) -> String
+        var out: String = string_new()
+        loop
+            if self.at_end()
+                break
+            let found: u8 = self.peek()
+            if (stop_a != 0 and found == stop_a) or (stop_b != 0 and found == stop_b)
+                break
+            self.bump()
+            if found == '\\'
+                let escape: u8 = self.bump()
+                match escape
+                    't' => out.push(0x09)
+                    'n' => out.push(0x0A)
+                    'r' => out.push(0x0D)
+                    'v' => out.push(0x0B)
+                    'f' => out.push(0x0C)
+                    '\\' => out.push(0x5C)
+                    ',' => out.push(0x2C)
+                    '[' => out.push(0x5B)
+                    ']' => out.push(0x5D)
+                    ':' => out.push(0x3A)
+                    '{' => out.push(0x7B)
+                    '}' => out.push(0x7D)
+                    '=' => out.push(0x3D)
+                    '"' => out.push(0x22)
+                    _ => out.push(escape)
+            else
+                out.push(found)
+        out
+
+# The decimal a BigInt spells is not needed by any JSON rule the test uses;
+# a BigInt value only needs its tag.
+fn wrap_bigint() -> Value
+    Value.from_bigint(Handle.new(0, 0))
+
+fn wrap_symbol() -> Value
+    Value.from_symbol(Handle.new(0, 0))
+
+[[test_helper]]
+fn new_function(i: @&Intrinsics) -> Handle
+    match i.new_function_object(None)
+        Ok(handle) => handle
+        Err(_) =>
+            assert false, "a function object allocates"
+            Handle.new(0, 0)
+
+# Record the value the function at object index `at` returns.
+fn register_return(funcs: @&Vec<Value>, at: i64, result: Value)
+    while funcs.len < at
+        funcs.push(Value.from_undefined())
+    if at == funcs.len
+        funcs.push(result)
+    else
+        funcs.set(at, result)
+
+[[test_helper]]
+fn set_named(i: @&Intrinsics, object: Handle, name: StrView, value: Value)
+    let key: PropertyKey = match i.key_of(string_value(i, name))
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the property name interns"
+            PropertyKey.index(0)
+    match i.object_set(object, key, value)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the property sets"
+
+[[test_helper]]
+fn new_object(i: @&Intrinsics) -> Handle
+    match i.new_object()
+        Ok(handle) => handle
+        Err(_) =>
+            assert false, "an object allocates"
+            Handle.new(0, 0)
+
+[[test_helper]]
+fn new_array(i: @&Intrinsics) -> Handle
+    match i.new_array()
+        Ok(handle) => handle
+        Err(_) =>
+            assert false, "an array allocates"
+            Handle.new(0, 0)
+
+fn hex_digit(unit: u8) -> u64
+    if unit >= '0' and unit <= '9'
+        return (unit - '0') as u64
+    if unit >= 'a' and unit <= 'f'
+        return (unit - 'a') as u64 + 10
+    if unit >= 'A' and unit <= 'F'
+        return (unit - 'A') as u64 + 10
+    0
+
+# The value encoded by `cursor` at `depth`, stopping at `stop_a` or `stop_b`.
+[[test_helper]]
+fn decode_value(i: @&Intrinsics, cursor: @&Cursor, funcs: @&Vec<Value>,
+                depth: i64, stop_a: u8, stop_b: u8) -> Value
+    if depth > MAX_JSON_DEPTH
+        assert false, "the fixture's value nests too deep"
+        return Value.from_undefined()
+    let rest: StrView = cursor.rest()
+    if rest.starts_with("tojson:")
+        cursor.take(7)
+        let result: Value = decode_value(i, cursor, funcs, depth + 1, stop_a, stop_b)
+        let object: Handle = new_object(i)
+        let function: Handle = new_function(i)
+        register_return(funcs, function.index(), result)
+        set_named(i, object, "toJSON", Value.from_object(function))
+        return Value.from_object(object)
+    if rest.starts_with("big:")
+        cursor.take(4)
+        let _digits: String = cursor.read_escaped(stop_a, stop_b)
+        return wrap_bigint()
+    if rest.starts_with("sym")
+        cursor.take(3)
+        return wrap_symbol()
+    if rest.starts_with("fn")
+        cursor.take(2)
+        let function: Handle = new_function(i)
+        register_return(funcs, function.index(), Value.from_undefined())
+        return Value.from_object(function)
+    let tag: u8 = cursor.bump()
+    match tag
+        'u' => Value.from_undefined()
+        'n' => Value.from_null()
+        't' => Value.from_bool(true)
+        'f' => Value.from_bool(false)
+        'd' =>
+            cursor.bump()
+            let bits_text: StrView = cursor.rest().take(DIGEST_HEX_DIGITS)
+            cursor.take(DIGEST_HEX_DIGITS)
+            var bits: u64 = 0
+            for at in 0..bits_text.len
+                bits = bits * 16 + hex_digit(bits_text.get(at))
+            Value.from_number(float_from_bits(bits))
+        's' =>
+            cursor.bump()
+            let text: String = cursor.read_escaped(stop_a, stop_b)
+            string_value(i, text.as_view())
+        'a' =>
+            cursor.bump()
+            cursor.bump()
+            let array: Handle = new_array(i)
+            var index: i64 = 0
+            loop
+                if cursor.peek() == ']'
+                    cursor.bump()
+                    break
+                let item: Value = decode_value(i, cursor, funcs, depth + 1, ',', ']')
+                match i.object_set_element(array, index, item)
+                    Ok(_) => pass
+                    Err(_) =>
+                        assert false, "the array element sets"
+                index += 1
+                if cursor.peek() == ','
+                    cursor.bump()
+            Value.from_object(array)
+        'o' =>
+            cursor.bump()
+            cursor.bump()
+            let object: Handle = new_object(i)
+            loop
+                if cursor.peek() == '}'
+                    cursor.bump()
+                    break
+                let name: String = cursor.read_escaped('=', 0)
+                cursor.bump()
+                let item: Value = decode_value(i, cursor, funcs, depth + 1, ',', '}')
+                set_named(i, object, name.as_view(), item)
+                if cursor.peek() == ','
+                    cursor.bump()
+            Value.from_object(object)
+        _ =>
+            assert false, "the fixture's value encoding is malformed"
+            Value.from_undefined()
+
+# --- The reviver and replacer fakes ----------------------------------------
+
+enum Revive
+    Identity
+    DoubleNumbers
+    UpperStrings
+    DropNamed(StrView)
+    Root(Value)
+
+struct ScriptedReviver
+    kind: Revive
+
+impl Reviver for ScriptedReviver
+    fn revive(self: @ScriptedReviver, i: @&Intrinsics, holder: Value,
+              key: PropertyKey, value: Value) -> Result<ReviverAction, JsonError>
+        match self.kind
+            Revive.Identity => Ok(ReviverAction.Keep(value))
+            Revive.DoubleNumbers =>
+                if value.tag == ValueTag.Number
+                    return Ok(ReviverAction.Keep(
+                        Value.from_number(value.number * 2.0)))
+                Ok(ReviverAction.Keep(value))
+            Revive.UpperStrings =>
+                if value.tag == ValueTag.String
+                    return Ok(ReviverAction.Keep(upper_value(i, value)?))
+                Ok(ReviverAction.Keep(value))
+            Revive.DropNamed(name) =>
+                let text: JSString = json_key_text(i, key)?
+                if text.to_utf8().as_view().eq(name)
+                    return Ok(ReviverAction.Delete)
+                Ok(ReviverAction.Keep(value))
+            Revive.Root(replacement) =>
+                let text: JSString = json_key_text(i, key)?
+                if text.is_empty()
+                    return Ok(ReviverAction.Keep(replacement))
+                Ok(ReviverAction.Keep(value))
+
+# `value`'s text with every ASCII letter uppercased.
+[[test_helper]]
+fn upper_value(i: @&Intrinsics, value: Value) -> Result<Value, JsonError>
+    let stored: @JSString = match i.strings().text(value.payload)
+        Some(found) => found
+        None => return Err(JsonError.TypeError("a string value is live"))
+    let text: String = stored.to_utf8()
+    var out: String = string_with_cap(text.len())
+    let view: StrView = text.as_view()
+    for at in 0..view.len
+        let unit: u8 = view.get(at)
+        if unit >= 'a' and unit <= 'z'
+            out.push(unit - 32)
+        else
+            out.push(unit)
+    match i.make_js_string(JSString.from_utf8(out.as_view()))
+        Ok(result) => Ok(result)
+        Err(_) => Err(JsonError.TypeError("the string store refused the text"))
+
+enum Replane
+    None
+    UpperStrings
+    Keys
+
+struct ScriptedReplacer
+    kind: Replane
+    keys: Handle
+
+impl JsonReplacer for ScriptedReplacer
+    fn replace(self: @ScriptedReplacer, i: @&Intrinsics, holder: Value,
+               key: PropertyKey, value: Value) -> Result<ReplacerAction, JsonError>
+        match self.kind
+            Replane.None => Ok(ReplacerAction.Keep(value))
+            Replane.UpperStrings =>
+                if value.tag == ValueTag.String
+                    return Ok(ReplacerAction.Keep(upper_value(i, value)?))
+                Ok(ReplacerAction.Keep(value))
+            Replane.Keys =>
+                if holder.tag == ValueTag.Object
+                    if i.object_is_array(holder.payload).unwrap_or(false)
+                        return Ok(ReplacerAction.Keep(value))
+                let text: JSString = json_key_text(i, key)?
+                if text.is_empty()
+                    return Ok(ReplacerAction.Keep(value))
+                let length: i64 = i.object_array_length(self.keys).unwrap_or(0)
+                for at in 0..length
+                    let allowed: Value = match i.object_get_element(self.keys, at)
+                        Ok(found) => found
+                        Err(_) => Value.from_undefined()
+                    let name: JSString = match i.strings().text(allowed.payload)
+                        Some(found) => found.clone()
+                        None => JSString.new()
+                    if name.eq_string(@text)
+                        return Ok(ReplacerAction.Keep(value))
+                Ok(ReplacerAction.Omit)
+
+struct FakeCaller
+    results: Vec<Value>
+
+impl JsonCaller for FakeCaller
+    fn call(self: @FakeCaller, function: Value, this: Value,
+             args: [Value]) -> Result<Value, JsonError>
+        let at: i64 = function.payload.index()
+        if at < 0 or at >= self.results.len
+            return Err(JsonError.TypeError("the test caller does not know this function"))
+        Ok(self.results[at])
+
+# --- The fixture runner -----------------------------------------------------
+
+# The five columns of a row, or None for a blank or comment line.
+struct Row
+    op: StrView
+    input: StrView
+    arg: StrView
+    space: StrView
+    expect: StrView
+
+fn parse_row(line: StrView) -> Option<Row>
+    if line.is_empty() or line.starts_with("#")
+        return None
+    let op: SplitPair = line.split_once('\t')?
+    let input: SplitPair = op.after.split_once('\t')?
+    let arg: SplitPair = input.after.split_once('\t')?
+    let space: SplitPair = arg.after.split_once('\t')?
+    Some(Row {
+        op: op.before,
+        input: input.before,
+        arg: arg.before,
+        space: space.before,
+        expect: space.after
+    })
+
+# `text` without its trailing newline.
+fn without_newline(text: StrView) -> StrView
+    var out: StrView = text
+    if out.ends_with("\n")
+        out = out.take(out.len - 1)
+    if out.ends_with("\r")
+        out = out.take(out.len - 1)
+    out
+
+[[test_helper]]
+fn reviver_from(i: @&Intrinsics, arg: StrView, funcs: @&Vec<Value>) -> ScriptedReviver
+    if arg.eq("identity")
+        return ScriptedReviver { kind: Revive.Identity }
+    if arg.eq("double")
+        return ScriptedReviver { kind: Revive.DoubleNumbers }
+    if arg.eq("upper")
+        return ScriptedReviver { kind: Revive.UpperStrings }
+    if arg.starts_with("drop:")
+        return ScriptedReviver { kind: Revive.DropNamed(arg.skip(5)) }
+    if arg.starts_with("root:")
+        var cursor: Cursor = Cursor { text: arg.skip(5), at: 0 }
+        let value: Value = decode_value(i, @&cursor, funcs, 0, 0, 0)
+        return ScriptedReviver { kind: Revive.Root(value) }
+    assert false, "the fixture names a known reviver"
+    ScriptedReviver { kind: Revive.Identity }
+
+[[test_helper]]
+fn replacer_from(i: @&Intrinsics, arg: StrView) -> ScriptedReplacer
+    if arg.eq("-")
+        return ScriptedReplacer { kind: Replane.None, keys: Handle.new(0, 0) }
+    if arg.eq("upper")
+        return ScriptedReplacer { kind: Replane.UpperStrings, keys: Handle.new(0, 0) }
+    if arg.starts_with("keys:")
+        let keys: Handle = new_array(i)
+        let list: StrView = arg.skip(5)
+        var cursor: Cursor = Cursor { text: list, at: 0 }
+        var index: i64 = 0
+        loop
+            let text: String = cursor.read_escaped(',', 0)
+            if text.len() > 0
+                match i.object_set_element(keys, index, string_value(i, text.as_view()))
+                    Ok(_) => pass
+                    Err(_) =>
+                        assert false, "the key list element sets"
+                index += 1
+            if cursor.at_end()
+                break
+            cursor.bump()
+        return ScriptedReplacer { kind: Replane.Keys, keys: keys }
+    assert false, "the fixture names a known replacer"
+    ScriptedReplacer { kind: Replane.None, keys: Handle.new(0, 0) }
+
+[[test_helper]]
+fn space_from(i: @&Intrinsics, arg: StrView) -> JsonSpace
+    if arg.eq("-")
+        return JsonSpace.Compact
+    if arg.starts_with("num:")
+        let text: StrView = arg.skip(4)
+        let number: f64 = match text.parse_i64()
+            Some(found) => found as f64
+            None => 0.0
+        return match json_space(i, Value.from_number(number))
+            Ok(found) => found
+            Err(_) => JsonSpace.Compact
+    if arg.starts_with("str:")
+        let text: String = decode_text(arg.skip(4))
+        let value: Value = string_value(i, text.as_view())
+        return match json_space(i, value)
+            Ok(found) => found
+            Err(_) => JsonSpace.Compact
+    assert false, "the fixture names a known space"
+    JsonSpace.Compact
+
+# The escaped form of `text`'s bytes, for an expected string column.
+[[test_helper]]
+fn decode_text(text: StrView) -> String
+    var cursor: Cursor = Cursor { text: text, at: 0 }
+    cursor.read_escaped(0, 0)
+
+[[test_helper]]
+fn expect_error(cause: JsonError, expected: StrView)
+    let want: StrView = expected.skip(6)
+    assert cause.name().eq(want), "the error class matches Node"
+
+[[test_helper]]
+fn run_parse_row(i: @&Intrinsics, row: Row)
+    if row.expect.starts_with("throw:")
+        match json_parse(i, row.input)
+            Ok(_) =>
+                assert false, "the fixture text is refused"
+            Err(cause) =>
+                expect_error(cause, row.expect)
+        return
+    var funcs: Vec<Value> = vec_new<Value>()
+    var cursor: Cursor = Cursor { text: row.expect, at: 0 }
+    let expected: Value = decode_value(i, @&cursor, @&funcs, 0, 0, 0)
+    if row.op.eq("parse")
+        match json_parse(i, row.input)
+            Ok(got) =>
+                assert values_same(i, got, expected, 0), "the parsed value matches Node"
+            Err(cause) =>
+                assert false, "the fixture text parses"
+        return
+    let reviver: ScriptedReviver = reviver_from(i, row.arg, @&funcs)
+    match json_parse_with(i, row.input, @reviver)
+        Ok(got) =>
+            assert values_same(i, got, expected, 0), "the revived value matches Node"
+        Err(cause) =>
+            assert false, "the fixture text parses with a reviver"
+
+[[test_helper]]
+fn run_stringify_row(i: @&Intrinsics, row: Row)
+    var funcs: Vec<Value> = vec_new<Value>()
+    let value: Value = if row.input.eq("cycle:object") or row.input.eq("cycle:array")
+        build_cycle(i, row.input)
+    else
+        var cursor: Cursor = Cursor { text: row.input, at: 0 }
+        decode_value(i, @&cursor, @&funcs, 0, 0, 0)
+    let replacer: ScriptedReplacer = replacer_from(i, row.arg)
+    let caller: FakeCaller = FakeCaller { results: funcs }
+    let space: JsonSpace = space_from(i, row.space)
+    match json_stringify_with(i, value, space, @replacer, @caller)
+        Ok(output) =>
+            if row.expect.starts_with("throw:")
+                assert false, "the value is refused"
+                return
+            if row.expect.eq("undefined")
+                match output
+                    JsonOutput.Undefined => pass
+                    JsonOutput.Text(text) =>
+                        assert false, "the result is undefined"
+                return
+            let want: String = decode_text(row.expect)
+            match output
+                JsonOutput.Text(text) =>
+                    assert text.as_view().eq(want.as_view()), "the JSON text matches Node"
+                JsonOutput.Undefined =>
+                    assert false, "the result is text"
+        Err(cause) =>
+            if row.expect.starts_with("throw:")
+                expect_error(cause, row.expect)
+            else
+                assert false, "the fixture value stringifies"
+
+[[test_helper]]
+fn build_cycle(i: @&Intrinsics, kind: StrView) -> Value
+    if kind.eq("cycle:object")
+        let object: Handle = new_object(i)
+        set_named(i, object, "self", Value.from_object(object))
+        return Value.from_object(object)
+    let array: Handle = new_array(i)
+    match i.object_set_element(array, 0, Value.from_object(array))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the cyclic element sets"
+    Value.from_object(array)
+
+# --- The tests --------------------------------------------------------------
+
+[[test]]
+fn test_parse_reads_each_scalar() -> i32
+    var i: Intrinsics = realm()
+    assert parse_ok(@&i, "null").tag == ValueTag.Null, "null"
+    assert parse_ok(@&i, "true").tag == ValueTag.Boolean, "true"
+    assert parse_ok(@&i, "false").tag == ValueTag.Boolean, "false"
+    assert parse_ok(@&i, " 12 ").number == 12.0, "an integer"
+    assert parse_ok(@&i, "-3.5").number == -3.5, "a fraction"
+    assert parse_ok(@&i, "1e2").number == 100.0, "an exponent"
+    let hi: Value = parse_ok(@&i, "\"hi\"")
+    match i.strings().text(hi.payload)
+        Some(text) =>
+            assert text.to_utf8().as_view().eq("hi"), "a string"
+        None =>
+            assert false, "the string is live"
+    0
+
+[[test]]
+fn test_parse_keeps_number_bits() -> i32
+    var i: Intrinsics = realm()
+    let minus_zero: f64 = parse_ok(@&i, "-0").number
+    assert (float_bits(minus_zero) & SIGN_BIT) != 0, "-0 keeps its sign"
+    assert parse_ok(@&i, "1e21").number == 1e21, "1e21"
+    assert parse_ok(@&i, "1e-7").number == 1e-7, "1e-7"
+    assert parse_ok(@&i, "9007199254740992").number == 9007199254740992.0, "2^53"
+    0
+
+[[test]]
+fn test_parse_decodes_escapes_and_a_surrogate_pair() -> i32
+    var i: Intrinsics = realm()
+    let value: Value = parse_ok(@&i, "\"a\\n\\u0041\\uD834\\uDD1E\"")
+    match i.strings().text(value.payload)
+        Some(text) =>
+            assert text.len() == 5, "a, newline, A and the surrogate pair"
+            assert text.code_unit_at(0).unwrap_or(0) == 0x61, "a"
+            assert text.code_unit_at(1).unwrap_or(0) == 0x0A, "newline"
+            assert text.code_unit_at(2).unwrap_or(0) == 0x41, "A"
+            assert text.code_unit_at(3).unwrap_or(0) == 0xD834, "high surrogate"
+            assert text.code_unit_at(4).unwrap_or(0) == 0xDD1E, "low surrogate"
+        None =>
+            assert false, "the decoded string is live"
+    0
+
+[[test]]
+fn test_parse_reports_the_syntax_offset() -> i32
+    var i: Intrinsics = realm()
+    let missing: JsonError = parse_error(@&i, "{\"a\":}")
+    assert missing.name().eq("SyntaxError"), "a missing value is a SyntaxError"
+    assert missing.syntax_offset().unwrap_or(-1) == 5, "the offset names the brace"
+    let comma: JsonError = parse_error(@&i, "[1,]")
+    assert comma.syntax_offset().unwrap_or(-1) == 3, "the trailing comma's offset"
+    0
+
+[[test]]
+fn test_parse_refuses_malformed_numbers_and_text() -> i32
+    var i: Intrinsics = realm()
+    assert parse_error(@&i, "01").name().eq("SyntaxError"), "a leading zero"
+    assert parse_error(@&i, "+1").name().eq("SyntaxError"), "a leading plus"
+    assert parse_error(@&i, "1.").name().eq("SyntaxError"), "a bare point"
+    assert parse_error(@&i, ".1").name().eq("SyntaxError"), "a bare fraction"
+    assert parse_error(@&i, "1e").name().eq("SyntaxError"), "a bare exponent"
+    assert parse_error(@&i, "tru").name().eq("SyntaxError"), "a short literal"
+    assert parse_error(@&i, "\"\\x\"").name().eq("SyntaxError"), "an unknown escape"
+    assert parse_error(@&i, "{}{}").name().eq("SyntaxError"), "trailing text"
+    assert parse_error(@&i, "").name().eq("SyntaxError"), "empty input"
+    0
+
+[[test]]
+fn test_parse_keeps_the_last_duplicate_key() -> i32
+    var i: Intrinsics = realm()
+    let value: Value = parse_ok(@&i, "{\"a\":1,\"b\":2,\"a\":3}")
+    let key: PropertyKey = match i.key_of(string_value(@&i, "a"))
+        Ok(found) => found
+        Err(_) => return 1
+    let got: Value = match i.object_get(value.payload, key)
+        Ok(found) => found
+        Err(_) => return 1
+    assert got.number == 3.0, "the last duplicate wins"
+    let keys: Vec<PropertyKey> = match i.enumerable_keys(value)
+        Ok(found) => found
+        Err(_) => vec_new<PropertyKey>()
+    assert keys.len == 2, "the duplicate is one property"
+    0
+
+[[test]]
+fn test_parse_makes_proto_an_own_property() -> i32
+    var i: Intrinsics = realm()
+    let value: Value = parse_ok(@&i, "{\"__proto__\":1}")
+    let key: PropertyKey = match i.key_of(string_value(@&i, "__proto__"))
+        Ok(found) => found
+        Err(_) => return 1
+    assert i.object_has_own(value.payload, key).unwrap_or(false), "__proto__ is an own property"
+    0
+
+[[test]]
+fn test_parse_caps_nesting_depth() -> i32
+    var i: Intrinsics = realm()
+    var text: String = string_with_cap(MAX_JSON_DEPTH * 2 + 4)
+    for at in 0..(MAX_JSON_DEPTH + 2)
+        text.push('[')
+    for at in 0..(MAX_JSON_DEPTH + 2)
+        text.push(']')
+    match json_parse(@&i, text.as_view())
+        Ok(_) =>
+            assert false, "past the depth cap is refused"
+        Err(cause) =>
+            assert cause.name().eq("RangeError"), "a depth cap is a RangeError"
+    0
+
+[[test]]
+fn test_parse_handles_a_ten_megabyte_document() -> i32
+    var i: Intrinsics = big_realm()
+    var text: String = string_with_cap(TEN_MIB + 2)
+    text.push('"')
+    for at in 0..TEN_MIB
+        text.push('a')
+    text.push('"')
+    let value: Value = parse_ok(@&i, text.as_view())
+    assert value.tag == ValueTag.String, "the ten-megabyte document parses"
+    0
+
+[[test]]
+fn test_parse_reports_a_string_store_cap() -> i32
+    var i: Intrinsics = realm()
+    var text: String = string_with_cap(1_048_592)
+    text.push('"')
+    for at in 0..1_048_576
+        text.push('a')
+    text.push('"')
+    let cause: JsonError = parse_error(@&i, text.as_view())
+    assert cause.name().eq("RangeError"), "a store cap is a RangeError"
+    0
+
+[[test]]
+fn test_stringify_caps_the_output() -> i32
+    var i: Intrinsics = big_realm()
+    var text: String = string_with_cap(MAX_JSON_OUTPUT_UNITS + 1)
+    for at in 0..(MAX_JSON_OUTPUT_UNITS + 1)
+        text.push('a')
+    let value: Value = string_value(@&i, text.as_view())
+    let cause: JsonError = stringify_error(@&i, value)
+    assert cause.name().eq("RangeError"), "an output cap is a RangeError"
+    0
+
+[[test]]
+fn test_default_stringify_refuses_a_callable_tojson() -> i32
+    var i: Intrinsics = realm()
+    let object: Handle = new_object(@&i)
+    let function: Handle = new_function(@&i)
+    set_named(@&i, object, "toJSON", Value.from_object(function))
+    let cause: JsonError = stringify_error(@&i, Value.from_object(object))
+    assert cause.name().eq("TypeError"), "a callable toJSON needs a caller"
+    0
+
+[[test]]
+fn test_parse_caps_the_input_length() -> i32
+    var i: Intrinsics = realm()
+    let too_long: JSString = JSString.from_units(vec_zeroed<u16>(MAX_JSON_INPUT_UNITS + 1))
+    match json_parse_js(@&i, @too_long)
+        Ok(_) =>
+            assert false, "past the input cap is refused"
+        Err(cause) =>
+            assert cause.name().eq("RangeError"), "an input cap is a RangeError"
+    0
+
+[[test]]
+fn test_parse_caps_a_number_token() -> i32
+    var i: Intrinsics = realm()
+    var text: String = string_with_cap(MAX_JSON_NUMBER_UNITS + 1)
+    text.push('1')
+    for at in 0..MAX_JSON_NUMBER_UNITS
+        text.push('0')
+    match json_parse(@&i, text.as_view())
+        Ok(_) =>
+            assert false, "past the number cap is refused"
+        Err(cause) =>
+            assert cause.name().eq("RangeError"), "a number cap is a RangeError"
+    0
+
+[[test]]
+fn test_reviver_deletes_and_replaces_the_root() -> i32
+    var i: Intrinsics = realm()
+    var funcs: Vec<Value> = vec_new<Value>()
+    let drop: ScriptedReviver = reviver_from(@&i, "drop:b", @&funcs)
+    let kept: Value = match json_parse_with(@&i, "{\"a\":1,\"b\":2}", @drop)
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the revived text parses"
+            return 1
+    let keys: Vec<PropertyKey> = match i.enumerable_keys(kept)
+        Ok(found) => found
+        Err(_) => vec_new<PropertyKey>()
+    assert keys.len == 1, "the reviver deleted b"
+    var root_funcs: Vec<Value> = vec_new<Value>()
+    let root: ScriptedReviver = reviver_from(@&i, "root:s:42", @&root_funcs)
+    let replaced: Value = match json_parse_with(@&i, "{\"a\":1}", @root)
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the root replacement parses"
+            return 1
+    assert replaced.tag == ValueTag.String, "the root value replaced the object"
+    0
+
+[[test]]
+fn test_stringify_formats_numbers_like_the_spec() -> i32
+    var i: Intrinsics = realm()
+    assert stringify_ok(@&i, Value.from_number(1e21)).as_view().eq("1e+21"), "1e21"
+    assert stringify_ok(@&i, Value.from_number(1e-7)).as_view().eq("1e-7"), "1e-7"
+    assert stringify_ok(@&i, Value.from_number(-0.0)).as_view().eq("0"), "-0 is 0"
+    assert stringify_ok(@&i, Value.from_number(9007199254740992.0)).as_view().eq("9007199254740992"), "2^53"
+    assert stringify_ok(@&i, Value.from_number(float_from_bits(QUIET_NAN_BITS))).as_view().eq("null"), "NaN is null"
+    assert stringify_ok(@&i, Value.from_number(float_from_bits(INFINITY_BITS))).as_view().eq("null"), "Infinity is null"
+    0
+
+[[test]]
+fn test_stringify_escapes_and_lone_surrogates() -> i32
+    var i: Intrinsics = realm()
+    let text: Value = string_value(@&i, "a\"b\\c\nd")
+    assert stringify_ok(@&i, text).as_view().eq("\"a\\\"b\\\\c\\nd\""), "the quote, backslash and newline escape"
+    var units: Vec<u16> = vec_new<u16>()
+    units.push(0xD800)
+    let lone: JSString = JSString.from_units(units)
+    let value: Value = match i.make_js_string(lone)
+        Ok(found) => found
+        Err(_) => return 1
+    assert stringify_ok(@&i, value).as_view().eq("\"\\ud800\""), "a lone surrogate is escaped"
+    0
+
+[[test]]
+fn test_stringify_omits_in_objects_but_nulls_in_arrays() -> i32
+    var i: Intrinsics = realm()
+    let object: Handle = new_object(@&i)
+    set_named(@&i, object, "a", Value.from_undefined())
+    set_named(@&i, object, "b", Value.from_null())
+    assert stringify_ok(@&i, Value.from_object(object)).as_view().eq("{\"b\":null}"), "undefined is omitted from an object"
+    let array: Handle = new_array(@&i)
+    match i.object_set_element(array, 0, Value.from_undefined())
+        Ok(_) => pass
+        Err(_) => return 1
+    match i.object_set_element(array, 1, Value.from_null())
+        Ok(_) => pass
+        Err(_) => return 1
+    assert stringify_ok(@&i, Value.from_object(array)).as_view().eq("[null,null]"), "undefined becomes null in an array"
+    0
+
+[[test]]
+fn test_stringify_honours_tojson() -> i32
+    var i: Intrinsics = realm()
+    var funcs: Vec<Value> = vec_new<Value>()
+    let object: Handle = new_object(@&i)
+    let function: Handle = new_function(@&i)
+    register_return(@&funcs, function.index(), Value.from_number(42.0))
+    set_named(@&i, object, "toJSON", Value.from_object(function))
+    let replacer: ScriptedReplacer = ScriptedReplacer {
+        kind: Replane.None,
+        keys: Handle.new(0, 0)
+    }
+    let caller: FakeCaller = FakeCaller { results: funcs }
+    match json_stringify_with(@&i, Value.from_object(object), JsonSpace.Compact,
+                              @replacer, @caller)
+        Ok(output) =>
+            match output
+                JsonOutput.Text(text) =>
+                    assert text.as_view().eq("42"), "toJSON replaced the object"
+                JsonOutput.Undefined =>
+                    assert false, "toJSON returned a number"
+        Err(_) =>
+            assert false, "toJSON runs"
+    0
+
+[[test]]
+fn test_stringify_replacer_list_keeps_only_named_properties() -> i32
+    var i: Intrinsics = realm()
+    let object: Handle = new_object(@&i)
+    set_named(@&i, object, "a", Value.from_number(1.0))
+    set_named(@&i, object, "b", Value.from_number(2.0))
+    let replacer: ScriptedReplacer = replacer_from(@&i, "keys:a")
+    let caller: FakeCaller = FakeCaller { results: vec_new<Value>() }
+    match json_stringify_with(@&i, Value.from_object(object), JsonSpace.Compact,
+                              @replacer, @caller)
+        Ok(output) =>
+            match output
+                JsonOutput.Text(text) =>
+                    assert text.as_view().eq("{\"a\":1}"), "the key list filters"
+                JsonOutput.Undefined =>
+                    assert false, "the object has text"
+        Err(_) =>
+            assert false, "the key list runs"
+    0
+
+[[test]]
+fn test_stringify_space_number_and_text() -> i32
+    var i: Intrinsics = realm()
+    let array: Handle = new_array(@&i)
+    match i.object_set_element(array, 0, Value.from_number(1.0))
+        Ok(_) => pass
+        Err(_) => return 1
+    match i.object_set_element(array, 1, Value.from_number(2.0))
+        Ok(_) => pass
+        Err(_) => return 1
+    let two: JsonSpace = match json_space(@&i, Value.from_number(2.0))
+        Ok(found) => found
+        Err(_) => JsonSpace.Compact
+    match json_stringify_in(@&i, Value.from_object(array), two)
+        Ok(output) =>
+            match output
+                JsonOutput.Text(text) =>
+                    assert text.as_view().eq("[\n  1,\n  2\n]"), "two spaces per level"
+                JsonOutput.Undefined =>
+                    assert false, "the array has text"
+        Err(_) =>
+            assert false, "the array stringifies"
+    let dash: Value = string_value(@&i, "--")
+    let gap: JsonSpace = match json_space(@&i, dash)
+        Ok(found) => found
+        Err(_) => JsonSpace.Compact
+    match json_stringify_in(@&i, Value.from_object(array), gap)
+        Ok(output) =>
+            match output
+                JsonOutput.Text(text) =>
+                    assert text.as_view().eq("[\n--1,\n--2\n]"), "the text is the gap"
+                JsonOutput.Undefined =>
+                    assert false, "the array has text"
+        Err(_) =>
+            assert false, "the array stringifies"
+    0
+
+[[test]]
+fn test_stringify_refuses_cycles_with_a_named_path() -> i32
+    var i: Intrinsics = realm()
+    let object: Handle = new_object(@&i)
+    set_named(@&i, object, "self", Value.from_object(object))
+    let cause: JsonError = stringify_error(@&i, Value.from_object(object))
+    assert cause.name().eq("TypeError"), "a cycle is a TypeError"
+    match cause.cycle_path()
+        Some(path) =>
+            assert path.eq("$.self"), "the path names the cycle"
+        None =>
+            assert false, "the cycle path is present"
+    let array: Handle = new_array(@&i)
+    match i.object_set_element(array, 0, Value.from_object(array))
+        Ok(_) => pass
+        Err(_) => return 1
+    let array_cause: JsonError = stringify_error(@&i, Value.from_object(array))
+    assert array_cause.name().eq("TypeError"), "an array cycle is a TypeError"
+    0
+
+[[test]]
+fn test_stringify_refuses_bigint() -> i32
+    var i: Intrinsics = realm()
+    let cause: JsonError = stringify_error(@&i, wrap_bigint())
+    assert cause.name().eq("TypeError"), "a BigInt is a TypeError"
+    0
+
+[[test]]
+fn test_install_exposes_parse_and_stringify() -> i32
+    var i: Intrinsics = realm()
+    let name: PropertyKey = match i.key_of(string_value(@&i, "JSON"))
+        Ok(found) => found
+        Err(_) => return 1
+    let global: Handle = match i.global()
+        Some(found) => found
+        None => return 1
+    let json: Value = match i.object_get(global, name)
+        Ok(found) => found
+        Err(_) => return 1
+    assert json.tag == ValueTag.Object, "JSON is an object"
+    let parse_key: PropertyKey = match i.key_of(string_value(@&i, "parse"))
+        Ok(found) => found
+        Err(_) => return 1
+    let parse: Value = match i.object_get(json.payload, parse_key)
+        Ok(found) => found
+        Err(_) => return 1
+    assert i.type_of(parse).eq("function"), "JSON.parse is a function"
+    0
+
+[[test]]
+fn test_differential_table_matches_node() -> i32
+    let fixture: String = match read_file(FIXTURE)
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the JSON fixture reads"
+            return 1
+    var i: Intrinsics = realm()
+    let lines: Vec<StrView> = split_lines(fixture.as_view())
+    var checked: i64 = 0
+    for at in 0..lines.len
+        let line: StrView = without_newline(lines[at])
+        match parse_row(line)
+            Some(row) =>
+                if row.op.eq("parse") or row.op.eq("parse-reviver")
+                    run_parse_row(@&i, row)
+                    checked += 1
+                else if row.op.eq("stringify")
+                    run_stringify_row(@&i, row)
+                    checked += 1
+                else
+                    assert false, "the fixture names a known operation"
+            None => pass
+    assert checked >= 30, "the fixture covers the operations"
+    0
