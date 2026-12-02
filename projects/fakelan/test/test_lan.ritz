@@ -1,0 +1,338 @@
+# test_lan.ritz - the fake LAN, frame in, frame out
+#
+# The guest's side is netstack: its DhcpClient asks for the lease and takes
+# the LAN's replies, its frame writers build ARP, DNS and echo frames, and
+# its parsers read what comes back. A lease the real client accepts is one
+# netd would accept on the boot test's guest.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { string_from }
+import ritzlib.strview { StrView }
+
+import driver_abi.link { NetInfo }
+import netstack.arp { ArpOp, arp_parse, arp_request_write }
+import netstack.bytes { be16_put }
+import netstack.dhcp { DhcpClient, DhcpLease, DhcpSend, DhcpStep }
+import netstack.ethernet { MacAddr, SendError, eth_demux }
+import netstack.icmp { IcmpType, icmp_echo_request_frame_write, icmp_parse }
+import netstack.ipv4 { IPV4_BROADCAST, IpProto, Ipv4Config, ipv4_parse }
+import netstack.udp { udp_frame_write, udp_parse }
+
+import dns.build { build_query }
+import dns.types { RCode, RData, RecordType }
+import dns.wire { parse_message }
+
+import lib.lan {
+    Exchange, FIRST_DNS, GATEWAY_ADDR, GUEST_ADDR, LAN_MAC, Lan, RENEWED_DNS,
+    RENEW_TRIGGER, lan_new, on_lan,
+}
+
+const XID: u32 = 0x5A5A0001
+const GUEST_PORT: u16 = 40000
+const DNS_PORT: u16 = 53
+const BROADCAST: MacAddr = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+
+var g_payload: [576]u8
+var g_frame: [1514]u8
+
+fn guest_mac() -> MacAddr
+    [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
+
+fn guest_link() -> NetInfo
+    NetInfo { mac: guest_mac(), link_up: 1, device_type: 1, mtu: 1500 }
+
+# `len` bytes of g_frame as an owned frame; empty when the build failed.
+fn frame_of(written: Result<i64, SendError>) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    let frame: [u8] = @g_frame
+    match written
+        Ok(n) =>
+            out.push_span(frame[0..n])
+        Err(_) => pass
+    out
+
+# The frame `client` sends for `send`, as netd would put it on the wire.
+fn dhcp_frame(client: @DhcpClient, send: DhcpSend) -> Vec<u8>
+    let payload: [u8] = @g_payload
+    let tx = match client.payload_write(payload, send)
+        Ok(t) => t
+        Err(_) => return vec_new<u8>()
+    let dst_mac: MacAddr = if tx.dst == IPV4_BROADCAST then BROADCAST else LAN_MAC
+    frame_of(udp_frame_write(
+        @g_frame, guest_link(), dst_mac, tx.src, tx.dst, 68, 67, payload[0..tx.len]))
+
+# An A query for `name` from the guest to `server`.
+fn dns_frame(server: u32, name: StrView) -> Vec<u8>
+    let query: Vec<u8> = match build_query(0x1234, name, RecordType.A)
+        Ok(q) => q
+        Err(_) => return vec_new<u8>()
+    frame_of(udp_frame_write(
+        @g_frame, guest_link(), LAN_MAC, GUEST_ADDR, server, GUEST_PORT, DNS_PORT,
+        span_from_vec<u8>(@query)))
+
+# What the LAN sends back for `frame`. Fails the test when it sends nothing.
+[[test_helper]]
+fn answered(lan: @&Lan, frame: @Vec<u8>) -> Exchange
+    match lan.handle(span_from_vec<u8>(frame))
+        Some(e) => e
+        None =>
+            assert false, "expected the LAN to answer"
+            Exchange { frame: vec_new<u8>(), log: string_from("") }
+
+# The UDP payload of a reply frame, copied out. Empty when it does not parse.
+fn udp_payload(frame: @Vec<u8>) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    let eth = match eth_demux(span_from_vec<u8>(frame), guest_mac())
+        Ok(e) => e
+        Err(_) => return out
+    let cfg = Ipv4Config { addr: Some(GUEST_ADDR), netmask: None, gateway: None }
+    let ip = match ipv4_parse(eth.payload, cfg)
+        Ok(rx) => rx
+        Err(_) => return out
+    match udp_parse(ip.body, ip.src, ip.dst)
+        Ok(udp) =>
+            out.push_span(udp.payload)
+        Err(_) => pass
+    out
+
+# Hand the LAN's answer to `frame` to `client`; the step it takes.
+[[test_helper]]
+fn client_takes(lan: @&Lan, client: @&DhcpClient, frame: @Vec<u8>, now: u64) -> DhcpStep
+    let reply: Exchange = answered(lan, frame)
+    let payload: Vec<u8> = udp_payload(@reply.frame)
+    match client.receive(span_from_vec<u8>(@payload), now, 7)
+        Ok(step) => step
+        Err(_) =>
+            assert false, "the client takes the LAN's reply"
+            client.start(now, 7)
+
+# A client bound to the LAN's lease, its discover and request answered.
+[[test_helper]]
+fn bound_client(lan: @&Lan) -> DhcpClient
+    var client = DhcpClient.new(guest_mac(), XID)
+    client.start(0, 7)
+    let discover: Vec<u8> = dhcp_frame(@client, DhcpSend.Discover)
+    client_takes(lan, @&client, @discover, 1)
+    let request: Vec<u8> = dhcp_frame(@client, DhcpSend.Request)
+    client_takes(lan, @&client, @request, 2)
+    client
+
+# The one DNS server the client's lease names. Fails the test without one.
+[[test_helper]]
+fn lease_dns(client: @DhcpClient) -> u32
+    match client.lease
+        Some(l) =>
+            assert l.dns.count == 1, "one DNS server"
+            l.dns.addrs[0]
+        None =>
+            assert false, "the client has a lease"
+            0
+
+[[test]]
+fn test_the_real_dhcp_client_binds_to_the_lan_lease() -> i32
+    var lan: Lan = lan_new()
+    let client: DhcpClient = bound_client(@&lan)
+    match client.lease
+        Some(l) =>
+            assert l.addr == GUEST_ADDR
+            assert l.server == GATEWAY_ADDR
+            assert l.lease_secs == 20
+            match l.router
+                Some(r) =>
+                    assert r == GATEWAY_ADDR, "the gateway"
+                None =>
+                    assert false, "a router"
+        None =>
+            assert false, "the client has a lease"
+    assert lease_dns(@client) == FIRST_DNS
+    0
+
+# The trigger query moves the DNS server the next renewal publishes.
+[[test]]
+fn test_the_trigger_moves_the_dns_server_at_the_next_renewal() -> i32
+    var lan: Lan = lan_new()
+    var client: DhcpClient = bound_client(@&lan)
+    let trigger: Vec<u8> = dns_frame(FIRST_DNS, RENEW_TRIGGER)
+    let said: Exchange = answered(@&lan, @trigger)
+    assert said.log.as_view().ends_with("(lease dns now 10.0.2.4)"), "the log says so"
+    assert lan.lease_dns() == RENEWED_DNS
+    # T1 is half the 20 s lease: the client renews, unicast to the server.
+    client.tick(11000, 7)
+    let renew: Vec<u8> = dhcp_frame(@client, DhcpSend.Renew)
+    client_takes(@&lan, @&client, @renew, 11001)
+    assert lease_dns(@client) == RENEWED_DNS
+    0
+
+# Without the trigger a renewal keeps the first server.
+[[test]]
+fn test_a_renewal_without_the_trigger_keeps_the_dns_server() -> i32
+    var lan: Lan = lan_new()
+    var client: DhcpClient = bound_client(@&lan)
+    client.tick(11000, 7)
+    let renew: Vec<u8> = dhcp_frame(@client, DhcpSend.Renew)
+    client_takes(@&lan, @&client, @renew, 11001)
+    assert lease_dns(@client) == FIRST_DNS
+    0
+
+# The A address one DNS server answered, from the reply frame. 0 otherwise.
+[[test_helper]]
+fn answered_address(reply: @Exchange) -> u32
+    let payload: Vec<u8> = udp_payload(@reply.frame)
+    match parse_message(span_from_vec<u8>(@payload))
+        Ok(msg) =>
+            assert msg.answers.len == 1, "one answer"
+            match msg.answers[0].rdata
+                RData.A(ip) =>
+                    (ip.a as u32 << 24) | (ip.b as u32 << 16) | (ip.c as u32 << 8) | ip.d as u32
+                _ =>
+                    assert false, "an A record"
+                    0
+        Err(_) =>
+            assert false, "the reply parses"
+            0
+
+# Each server answers with its own address plus 100, so a test can tell
+# which one it reached.
+[[test]]
+fn test_each_dns_server_answers_with_its_own_address() -> i32
+    var lan: Lan = lan_new()
+    let corp: Vec<u8> = dns_frame(0x0A000205, "wiki.corp.test")
+    assert answered_address(@answered(@&lan, @corp)) == 0x0A000269, "10.0.2.105"
+    let first: Vec<u8> = dns_frame(FIRST_DNS, "example.test")
+    let reply: Exchange = answered(@&lan, @first)
+    assert answered_address(@reply) == 0x0A000267, "10.0.2.103"
+    assert reply.log.as_view().eq("dns 10.0.2.3 example.test -> 10.0.2.103"), "the log line"
+    0
+
+[[test]]
+fn test_nxdomain_test_does_not_exist() -> i32
+    var lan: Lan = lan_new()
+    let query: Vec<u8> = dns_frame(FIRST_DNS, "nxdomain.test")
+    let reply: Exchange = answered(@&lan, @query)
+    let payload: Vec<u8> = udp_payload(@reply.frame)
+    match parse_message(span_from_vec<u8>(@payload))
+        Ok(msg) =>
+            match msg.header.rcode
+                RCode.NameError => pass
+                _ =>
+                    assert false, "NXDOMAIN"
+            assert msg.answers.len == 0
+        Err(_) =>
+            assert false, "the reply parses"
+    0
+
+# Only .3 to .6 are DNS servers: a query to the gateway goes unanswered.
+[[test]]
+fn test_a_query_to_a_host_that_is_no_dns_server_is_dropped() -> i32
+    var lan: Lan = lan_new()
+    let query: Vec<u8> = dns_frame(GATEWAY_ADDR, "example.test")
+    assert lan.handle(span_from_vec<u8>(@query)).is_none()
+    let far: Vec<u8> = dns_frame(0x0A000207, "example.test")
+    assert lan.handle(span_from_vec<u8>(@far)).is_none(), "10.0.2.7"
+    0
+
+[[test]]
+fn test_arp_for_a_lan_host_is_answered_from_the_lan_mac() -> i32
+    var lan: Lan = lan_new()
+    let request: Vec<u8> = frame_of(
+        arp_request_write(@g_frame, guest_link(), GUEST_ADDR, FIRST_DNS))
+    let reply: Exchange = answered(@&lan, @request)
+    match eth_demux(span_from_vec<u8>(@reply.frame), guest_mac())
+        Ok(eth) =>
+            assert eth.src[0] == LAN_MAC[0] and eth.src[5] == LAN_MAC[5], "from the LAN MAC"
+            match arp_parse(eth.payload)
+                Ok(arp) =>
+                    match arp.op
+                        ArpOp.Reply => pass
+                        ArpOp.Request =>
+                            assert false, "a reply"
+                    assert arp.sender_ip == FIRST_DNS
+                    assert arp.target_ip == GUEST_ADDR
+                Err(_) =>
+                    assert false, "the reply parses"
+        Err(_) =>
+            assert false, "the reply is to the guest"
+    0
+
+# The guest's own address, and one off the LAN, are not the LAN's to answer.
+[[test]]
+fn test_arp_for_the_guest_or_off_the_lan_is_ignored() -> i32
+    var lan: Lan = lan_new()
+    let own: Vec<u8> = frame_of(arp_request_write(@g_frame, guest_link(), 0, GUEST_ADDR))
+    assert lan.handle(span_from_vec<u8>(@own)).is_none(), "the guest's probe"
+    let far: Vec<u8> = frame_of(arp_request_write(@g_frame, guest_link(), GUEST_ADDR, 0x0A000302))
+    assert lan.handle(span_from_vec<u8>(@far)).is_none(), "10.0.3.2"
+    0
+
+[[test]]
+fn test_an_echo_request_to_a_lan_host_is_answered() -> i32
+    var lan: Lan = lan_new()
+    let body: StrView = "ritz ping"
+    let request: Vec<u8> = frame_of(icmp_echo_request_frame_write(
+        @g_frame, guest_link(), LAN_MAC, GUEST_ADDR, 0x0A000267, 0x525A, 3, body.as_bytes()))
+    let reply: Exchange = answered(@&lan, @request)
+    assert reply.log.as_view().eq("icmp echo 10.0.2.103 seq 3"), "the log line"
+    match eth_demux(span_from_vec<u8>(@reply.frame), guest_mac())
+        Ok(eth) =>
+            let cfg = Ipv4Config { addr: Some(GUEST_ADDR), netmask: None, gateway: None }
+            match ipv4_parse(eth.payload, cfg)
+                Ok(ip) =>
+                    assert ip.src == 0x0A000267, "from the host pinged"
+                    match icmp_parse(ip.body)
+                        Ok(echo) =>
+                            match echo.kind
+                                IcmpType.EchoReply => pass
+                                IcmpType.EchoRequest =>
+                                    assert false, "a reply"
+                            assert echo.seq == 3
+                            assert echo.body.len == body.len, "the payload echoed"
+                        Err(_) =>
+                            assert false, "the echo parses"
+                Err(_) =>
+                    assert false, "the packet parses"
+        Err(_) =>
+            assert false, "the reply is to the guest"
+    0
+
+[[test]]
+fn test_frames_that_do_not_parse_are_dropped() -> i32
+    var lan: Lan = lan_new()
+    var empty: Vec<u8> = vec_new<u8>()
+    assert lan.handle(span_from_vec<u8>(@empty)).is_none(), "no bytes"
+    let query: Vec<u8> = dns_frame(FIRST_DNS, "example.test")
+    let all = span_from_vec<u8>(@query)
+    assert lan.handle(all[0..30]).is_none(), "a cut IPv4 header"
+    assert lan.handle(all[0..40]).is_none(), "a packet shorter than its length"
+    let broken: Vec<u8> = dns_frame(FIRST_DNS, "example.test")
+    let bytes = span_from_vec<u8>(@broken)
+    bytes[24] = bytes[24] ^ 0xFF
+    assert lan.handle(bytes).is_none(), "a bad IPv4 checksum"
+    0
+
+# A frame whose DHCP option runs past the packet gets no reply.
+[[test]]
+fn test_a_malformed_dhcp_request_is_dropped() -> i32
+    var lan: Lan = lan_new()
+    var client = DhcpClient.new(guest_mac(), XID)
+    client.start(0, 7)
+    let payload: [u8] = @g_payload
+    let tx = match client.payload_write(payload, DhcpSend.Discover)
+        Ok(t) => t
+        Err(_) => return 1
+    payload[241] = 200
+    let frame: Vec<u8> = frame_of(udp_frame_write(
+        @g_frame, guest_link(), BROADCAST, tx.src, tx.dst, 68, 67, payload[0..tx.len]))
+    assert lan.handle(span_from_vec<u8>(@frame)).is_none()
+    0
+
+[[test]]
+fn test_on_lan_excludes_the_network_and_its_broadcast() -> i32
+    assert on_lan(0x0A000201), "10.0.2.1"
+    assert on_lan(0x0A0002FE), "10.0.2.254"
+    assert not on_lan(0x0A000200), "the network"
+    assert not on_lan(0x0A0002FF), "the broadcast"
+    assert not on_lan(0x0A000302), "the next /24"
+    0

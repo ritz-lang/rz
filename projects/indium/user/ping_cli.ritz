@@ -8,8 +8,10 @@
 # The command line is `ping [-6] [-c N] [-i secs] [-W secs] <addr|host>`,
 # args[0] the program name (indium's tools receive main's Span<StrView> with
 # it). The family comes from the literal: an IPv6 literal is IPv6, a
-# dotted-quad is IPv4, and -6 rejects anything but IPv6. Hostnames are not
-# resolved here (indium has no DNS client), so a name is a usage error.
+# dotted-quad is IPv4, and -6 rejects anything but IPv6. Any other target
+# that is a well-formed DNS name is a HostTarget, kept canonical, for ping
+# to resolve: its A record, or its AAAA record under -6. A malformed name
+# (an empty label, a label over 63 bytes, the root) is a usage error.
 # With no -c, count is 0 and ping runs until Ctrl-C: its terminal (the
 # console, or Prism's pty) delivers Ctrl-C to the foreground rzsh named
 # (TTY_FG_CHILDREN), which ends the tool with status 130 and no summary.
@@ -35,7 +37,9 @@ import ritzlib.span { Span }
 import ritzlib.strview { StrView }
 import ritzlib.option
 import ritzlib.result
-import ritzlib.net_addr { Ipv6Addr }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { Ipv4Addr, Ipv6Addr }
+import ritzlib.string { String }
 import netstack.bytes { be16_get, be32_put }
 import netstack.ipv6 { NextHeader, Ipv6Header, ipv6_parse }
 import netstack.icmpv6 {
@@ -43,7 +47,9 @@ import netstack.icmpv6 {
     TimeExceededCode, ParameterProblemCode, Icmpv6Kind,
     icmpv6_parse, icmpv6_echo_request_write,
 }
-import net_addr { Ipv4, parse_addr }
+import dns.build { out_text_name }
+import dns.name { canonical_name }
+import dns.types { RecordType }
 
 pub const USAGE: StrView = "Usage: ping [-6] [-c N] [-i secs] [-W secs] <addr|host>\n"
 
@@ -72,18 +78,29 @@ pub const ECHO_TIMESTAMP_LEN: i64 = 8
 # (RFC 4443 section 2.4).
 const IPV6_HEADER_LEN: i64 = 40
 
+# A name to resolve before pinging: canonical, and the record type that
+# gives its address.
+pub struct HostTarget
+    name: String
+    qtype: RecordType           # A, or AAAA under -6
+
 # Whom the command line asked to ping.
 pub enum PingTarget
-    V4(Ipv4)
+    V4(Ipv4Addr)
     V6(Ipv6Addr)
+    Host(HostTarget)
 
-# One parsed command line: the peer, the probe count (0: until Ctrl-C), and
-# the interval and reply wait in milliseconds.
-pub struct PingOptions
-    target: PingTarget
+# When probes go out: the probe count (0: until Ctrl-C), and the interval
+# and reply wait in milliseconds.
+pub struct ProbeSchedule
     count: u64
     interval_ms: u64
     wait_ms: u64
+
+# One parsed command line: the peer and the probe schedule.
+pub struct PingOptions
+    target: PingTarget
+    schedule: ProbeSchedule
 
 # What the command line asked for. Help and Usage both end main early;
 # only Run attaches to the network service.
@@ -99,17 +116,41 @@ fn seconds_to_ms(text: StrView) -> Option<u64>
         Some(n) => if n >= 1 and n <= MAX_SECONDS then Some((n * MS_PER_SEC) as u64) else None
         None => None
 
-# The target a literal names: an IPv6 literal is IPv6, a dotted quad is IPv4,
-# and -6 accepts only IPv6.
+# The target `text` names: an IPv6 literal is IPv6, a dotted quad is IPv4
+# (refused under -6), and anything else is a host when it is a DNS name.
 fn target_of(text: StrView, force_v6: bool) -> Option<PingTarget>
     match Ipv6Addr.parse(text)
         Ok(a) => return Some(PingTarget.V6(a))
         Err(_) => pass
-    if force_v6
+    match Ipv4Addr.parse(text)
+        Ok(a) => return if force_v6 then None else Some(PingTarget.V4(a))
+        Err(_) => pass
+    host_of(text, if force_v6 then RecordType.Aaaa else RecordType.A)
+
+# `text` as a host to resolve for its `qtype` record, or None when it is no
+# host name: the root, an empty label, a label or name too long for the wire,
+# or an all-digit last label, which RFC 1123 section 2.1 keeps for a mistyped
+# dotted quad.
+fn host_of(text: StrView, qtype: RecordType) -> Option<PingTarget>
+    let name: String = canonical_name(text)
+    if name.as_view().eq(".") or last_label_is_numeric(name.as_view())
         return None
-    match parse_addr(text)
-        Some(a) => Some(PingTarget.V4(a))
-        None => None
+    var wire: Vec<u8> = vec_new<u8>()
+    match out_text_name(@&wire, name.as_view())
+        Ok(_) => pass
+        Err(_) => return None
+    Some(PingTarget.Host(HostTarget { name: name, qtype: qtype }))
+
+# True when the label after `name`'s last dot is all digits.
+fn last_label_is_numeric(name: StrView) -> bool
+    let dot: i64 = name.rfind(".")
+    let label: StrView = if dot < name.len then name.skip(dot + 1) else name
+    if label.len == 0
+        return false
+    for b in label
+        if b < '0' or b > '9'
+            return false
+    true
 
 # `ping [-6] [-c N] [-i secs] [-W secs] <addr|host>`, options in any order
 # before the one address, with args[0] the program name. Anything else is
@@ -162,9 +203,7 @@ pub fn parse_command(args: Span<StrView>) -> PingCommand
         None => return PingCommand.Usage
     PingCommand.Run(PingOptions {
         target: target,
-        count: count,
-        interval_ms: interval_ms,
-        wait_ms: wait_ms,
+        schedule: ProbeSchedule { count: count, interval_ms: interval_ms, wait_ms: wait_ms },
     })
 
 # ============================================================================
