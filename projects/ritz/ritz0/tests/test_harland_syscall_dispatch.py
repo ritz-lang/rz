@@ -99,6 +99,9 @@ ABI = {
     # PtyOpen (96), TtyGetwinsize (97), TtySetwinsize (98): a pty pair and its
     # window (#5300).
     "PtyOpen": 96, "TtyGetwinsize": 97, "TtySetwinsize": 98,
+    # SpawnTraced (99): spawn_io, the child stopped at its entry under the
+    # debug stub (harland kernel/src/debug/rdb.ritz).
+    "SpawnTraced": 99,
     # Rename (82, Linux's number): ritz1's atomic cache writes (#4959).
     "Rename": 82,
     "IpcSend": 30, "IpcRecv": 31, "IpcClose": 33,
@@ -180,7 +183,7 @@ DISPATCHED = {
     "Sync", "Smp", "ShmMap", "DrvIrqWait", "DrvMmioMap", "DrvDmaAlloc", "DrvDmaFree", "NetInfo", "NetAddr", "NetAttach", "Poll",
     "ShmWait", "ShmNotify", "NetPublish", "DrvNotifyWait",
     "Stat", "Fstat", "SmpUser", "SmpUserLocal", "Getdents64",
-    "Rmdir", "Unlink", "Pipe", "SpawnIo", "PtyOpen", "TtyGetwinsize", "TtySetwinsize",
+    "Rmdir", "Unlink", "Pipe", "SpawnIo", "SpawnTraced", "PtyOpen", "TtyGetwinsize", "TtySetwinsize",
     "WaitNohang", "Kill", "Nanosleep", "ClockGettime", "ClockSettime", "Rename",
     "GetRandom", "Openat", "Mkdirat", "SysfsRegister",
     "PcmPlay",

@@ -1,0 +1,410 @@
+# core/debug.ritz - the debugger as the editor shows it.
+#
+# rdb debugs a program; the editor only records what the user asked of it
+# and what the platform reports back, as it does for the language server
+# (Editor.take_ask). The commands (`:Rdb`, `:Break`, `:Clear`, `:Step`,
+# `:Continue`, `:Inspect`, `:Mem`, `:RdbStop`) become a Debugger.run call:
+# the state changes and a DebugAsk waits in a queue for the platform
+# (Editor.take_debug_ask). The platform talks to rdb and reports with the
+# Debugger's result methods (started, running, stopped, exited, inspect,
+# ended), through the Editor's debug_* wrappers.
+#
+# Lines are 1-based here, as the user types them and rdb reports them:
+# a Breakpoint, a StopAt, a Location, a DebugAsk. The editor converts at
+# its edge (a Pos line is 0-based).
+#
+# A session is open while the state is Running or Stopped. While none is,
+# a breakpoint set or cleared is only recorded; on DebugAsk.Start the
+# platform sends every recorded one (breaks()). In a session each change is
+# also queued, as SetBreak or ClearBreak.
+# Core module: no terminal or OS I/O (see src/platform/).
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+# The bytes `:Mem {expr}` reads when no length is given.
+pub const DEFAULT_MEM_LEN: i64 = 64
+
+# The most bytes one `:Mem` reads.
+pub const MAX_MEM_LEN: i64 = 4096
+
+# The program under the debugger.
+pub enum RunState
+    Off             # no session
+    Running
+    Stopped         # at the Debugger's stop point
+    Exited(i64)     # the program ended with this exit code
+
+# A breakpoint: a file as the editor names it, and a 1-based line.
+pub struct Breakpoint
+    path: String
+    line: i64
+
+# A source line, as views: `{file}:{line}` parsed, or the cursor's place.
+pub struct Location
+    path: StrView
+    line: i64       # 1-based
+
+# Where the program stopped, as the platform reports it.
+pub struct StopAt
+    path: StrView
+    line: i64       # 1-based
+    function: StrView
+
+# The Debugger's own copy of a StopAt.
+struct StopPoint
+    path: String
+    line: i64
+    function: String
+
+# What the user asked rdb for: the platform takes these one at a time, in
+# the order they were asked.
+pub enum DebugAsk
+    Start(String)               # `:Rdb`: the target, as typed, for the platform to interpret
+    SetBreak(String, i64)       # the file and its 1-based line
+    ClearBreak(String, i64)
+    Step
+    Continue
+    ReadMemory(String, i64)     # `:Mem`: the expression, as typed, and how many bytes
+    Stop                        # end the session
+
+# A debugger command from the command line (core/commands.ritz parses the
+# name; the argument is parsed here).
+pub enum DebugCommand
+    Start(StrView)      # `:Rdb {target}`
+    Break(StrView)      # `:Break [{file}:{line}]`: empty for the cursor's line
+    Clear(StrView)      # `:Clear [{file}:{line}]`: empty for the cursor's line
+    Step                # `:Step`
+    Continue            # `:Continue`
+    Inspect             # `:Inspect`: show or hide the pane
+    Memory(StrView)     # `:Mem {expr} [{len}]`: the argument
+    End                 # `:RdbStop`
+
+# Why a debugger command did nothing.
+pub enum DebugError
+    NoSession                   # nothing to step, continue, read or stop
+    Busy                        # the program is running: it must stop first
+    Ended(i64)                  # the program exited with this code
+    InSession                   # `:Rdb` while a session is open
+    NoTarget                    # `:Rdb` with nothing after it
+    NoFileName                  # `:Break` / `:Clear` in a buffer with no file
+    BadLocation(StrView)        # the text that is not `{file}:{line}`
+    NoBreakpoint                # `:Clear` where there is none
+    NoExpression                # `:Mem` with nothing after it
+    BadLength(StrView)          # the text that is not a length in 1..=MAX_MEM_LEN
+
+impl DebugError
+    # The message line's words for it.
+    pub fn describe(self: DebugError) -> String
+        var out: String = string_new()
+        match self
+            NoSession => format_into(@&out, "rdb: no session (:Rdb {{target}})")
+            Busy => format_into(@&out, "rdb: the program is running")
+            Ended(code) => format_into(@&out, "rdb: the program exited with code {code} (:Rdb {{target}} runs it again)")
+            InSession => format_into(@&out, "rdb: a session is open (:RdbStop ends it)")
+            NoTarget => format_into(@&out, "rdb: no target (:Rdb {{target}})")
+            NoFileName => format_into(@&out, "rdb: the buffer has no file name")
+            BadLocation(text) => format_into(@&out, "rdb: not a {{file}}:{{line}}: {text}")
+            NoBreakpoint => format_into(@&out, "rdb: no breakpoint there")
+            NoExpression => format_into(@&out, "rdb: no expression (:Mem {{expr}} [{{len}}])")
+            BadLength(text) => format_into(@&out, "rdb: not a length from 1 to {MAX_MEM_LEN}: {text}")
+        out
+
+# Whether the inspect pane is drawn.
+enum Pane
+    Hidden
+    Shown
+
+pub struct Debugger
+    state: RunState
+    breaks: Vec<Breakpoint>     # in the order they were set
+    stop: Option<StopPoint>     # while Stopped
+    inspect: Vec<String>        # the inspect pane's lines, as the platform gave them
+    pane: Pane
+    asks: Vec<DebugAsk>         # oldest first
+
+pub fn debugger_new() -> Debugger
+    Debugger { state: RunState.Off, breaks: vec_new<Breakpoint>(), stop: None, inspect: vec_new<String>(), pane: Pane.Hidden, asks: vec_new<DebugAsk>() }
+
+# `{file}:{line}`, split at the last `:`; the line is 1-based. Views `text`.
+pub fn parse_location(text: StrView) -> Result<Location, DebugError>
+    let colon = text.rfind(":")
+    if colon >= text.len or colon == 0
+        return Err(DebugError.BadLocation(text))
+    match text.skip(colon + 1).parse_i64()
+        Some(line) =>
+            if line < 1
+                return Err(DebugError.BadLocation(text))
+            Ok(Location { path: text.take(colon), line: line })
+        None => Err(DebugError.BadLocation(text))
+
+# What `:Mem` reads: the expression (one word) and the length.
+pub struct MemoryRead
+    expr: StrView
+    len: i64
+
+# `:Mem`'s argument, `{expr} [{len}]`: the length DEFAULT_MEM_LEN when none
+# is given. Views `arg`.
+pub fn parse_memory(arg: StrView) -> Result<MemoryRead, DebugError>
+    let text = arg.trim()
+    if text.is_empty()
+        return Err(DebugError.NoExpression)
+    let blank = text.find_byte(' ')
+    if blank >= text.len
+        return Ok(MemoryRead { expr: text, len: DEFAULT_MEM_LEN })
+    let len_text = text.skip(blank + 1).trim()
+    match len_text.parse_i64()
+        Some(n) =>
+            if n < 1 or n > MAX_MEM_LEN
+                return Err(DebugError.BadLength(len_text))
+            Ok(MemoryRead { expr: text.take(blank), len: n })
+        None => Err(DebugError.BadLength(len_text))
+
+impl Debugger
+    # ------------------------------------------------------------------
+    # What the editor reads
+    # ------------------------------------------------------------------
+
+    pub fn state(self: @Debugger) -> RunState
+        self.state
+
+    # True while a session is open: Running or Stopped.
+    pub fn in_session(self: @Debugger) -> bool
+        match self.state
+            Running | Stopped => true
+            Off | Exited => false
+
+    # Every breakpoint, in the order set: what the platform sends rdb on
+    # DebugAsk.Start. Views the Debugger's list until it next changes.
+    pub fn breaks(self: @Debugger) -> [Breakpoint]
+        span_from_vec<Breakpoint>(@self.breaks)
+
+    pub fn has_break(self: @Debugger, at: Location) -> bool
+        self.find_break(at).is_some()
+
+    # The 1-based lines of `path` with a breakpoint, in the order set.
+    pub fn break_lines_in(self: @Debugger, path: StrView) -> Vec<i64>
+        var lines = vec_new<i64>()
+        for i in 0..self.breaks.len()
+            if self.breaks[i].path.eq(path)
+                lines.push(self.breaks[i].line)
+        lines
+
+    # The 1-based line the program stopped on, when it stopped in `path`.
+    pub fn stop_line_in(self: @Debugger, path: StrView) -> Option<i64>
+        match self.stop
+            Some(s) => if s.path.eq(path) then Some(s.line) else None
+            None => None
+
+    # Where the program stopped, while it is stopped. Views the Debugger's
+    # copy until the next report.
+    pub fn stopped_at(self: @Debugger) -> Option<StopAt>
+        match self.stop
+            Some(s) => Some(StopAt { path: s.path.as_view(), line: s.line, function: s.function.as_view() })
+            None => None
+
+    # True when `path` has a breakpoint or holds the stop point: its window
+    # draws a sign column.
+    pub fn marks_file(self: @Debugger, path: StrView) -> bool
+        if self.stop_line_in(path).is_some()
+            return true
+        for i in 0..self.breaks.len()
+            if self.breaks[i].path.eq(path)
+                return true
+        false
+
+    pub fn pane_shown(self: @Debugger) -> bool
+        match self.pane
+            Shown => true
+            Hidden => false
+
+    pub fn inspect_count(self: @Debugger) -> i64
+        self.inspect.len()
+
+    # Line i of the inspect pane; "" past the last.
+    pub fn inspect_line(self: @Debugger, i: i64) -> StrView
+        if i < 0 or i >= self.inspect.len()
+            return ""
+        self.inspect[i].as_view()
+
+    # The inspect pane's title: the state in words.
+    pub fn title(self: @Debugger) -> String
+        var out = string_new()
+        match self.state
+            Off => format_into(@&out, "rdb: no session")
+            Running => format_into(@&out, "rdb: running")
+            Stopped =>
+                match self.stop
+                    Some(s) => format_into(@&out, "rdb: stopped in {s.function.as_view()}")
+                    None => format_into(@&out, "rdb: stopped")
+            Exited(code) => format_into(@&out, "rdb: exited with code {code}")
+        out
+
+    # The oldest request not yet taken, taken off the queue.
+    pub fn take(self: @&Debugger) -> Option<DebugAsk>
+        if self.asks.is_empty()
+            return None
+        Some(self.asks.remove(0))
+
+    # ------------------------------------------------------------------
+    # The user's commands
+    # ------------------------------------------------------------------
+
+    # Run `cmd`, `here` being the cursor's file and line. Ok holds what the
+    # message line says (empty: nothing); Err why nothing was done.
+    pub fn run(self: @&Debugger, cmd: DebugCommand, here: Location) -> Result<String, DebugError>
+        match cmd
+            DebugCommand.Start(target) => self.start(target)
+            DebugCommand.Break(arg) => self.set_break_at(arg, here)
+            DebugCommand.Clear(arg) => self.clear_break_at(arg, here)
+            DebugCommand.Step => self.resume(DebugAsk.Step)
+            DebugCommand.Continue => self.resume(DebugAsk.Continue)
+            DebugCommand.Inspect =>
+                self.pane = if self.pane_shown() then Pane.Hidden else Pane.Shown
+                Ok(string_new())
+            DebugCommand.Memory(arg) => self.read_memory(arg)
+            DebugCommand.End => self.end()
+
+    fn start(self: @&Debugger, target: StrView) -> Result<String, DebugError>
+        if self.in_session()
+            return Err(DebugError.InSession)
+        let text = target.trim()
+        if text.is_empty()
+            return Err(DebugError.NoTarget)
+        self.state = RunState.Running
+        self.stop = None
+        self.inspect.clear()
+        self.asks.push(DebugAsk.Start(string_from(text)))
+        var said = string_new()
+        format_into(@&said, "rdb: starting {text}")
+        Ok(said)
+
+    # `:Break`: the cursor's line toggles; an explicit `{file}:{line}` is set.
+    fn set_break_at(self: @&Debugger, arg: StrView, here: Location) -> Result<String, DebugError>
+        if not arg.is_empty()
+            let at = parse_location(arg)?
+            if not self.has_break(at)
+                self.add_break(at)
+            return Ok(said_at("rdb: breakpoint at", at))
+        if here.path.is_empty()
+            return Err(DebugError.NoFileName)
+        if self.has_break(here)
+            self.remove_break(here)
+            return Ok(said_at("rdb: cleared", here))
+        self.add_break(here)
+        Ok(said_at("rdb: breakpoint at", here))
+
+    fn clear_break_at(self: @&Debugger, arg: StrView, here: Location) -> Result<String, DebugError>
+        var at = here
+        if arg.is_empty()
+            if here.path.is_empty()
+                return Err(DebugError.NoFileName)
+        else
+            at = parse_location(arg)?
+        if not self.has_break(at)
+            return Err(DebugError.NoBreakpoint)
+        self.remove_break(at)
+        Ok(said_at("rdb: cleared", at))
+
+    fn add_break(self: @&Debugger, at: Location)
+        self.breaks.push(Breakpoint { path: string_from(at.path), line: at.line })
+        if self.in_session()
+            self.asks.push(DebugAsk.SetBreak(string_from(at.path), at.line))
+
+    fn remove_break(self: @&Debugger, at: Location)
+        match self.find_break(at)
+            Some(k) => self.breaks.remove_at(k)
+            None => return
+        if self.in_session()
+            self.asks.push(DebugAsk.ClearBreak(string_from(at.path), at.line))
+
+    fn find_break(self: @Debugger, at: Location) -> Option<i64>
+        for i in 0..self.breaks.len()
+            if self.breaks[i].line == at.line and self.breaks[i].path.eq(at.path)
+                return Some(i)
+        None
+
+    # Why the program can't be stepped, continued or read now, if it can't.
+    fn check_stopped(self: @Debugger) -> Result<(), DebugError>
+        match self.state
+            Stopped => Ok(())
+            Running => Err(DebugError.Busy)
+            Exited(code) => Err(DebugError.Ended(code))
+            Off => Err(DebugError.NoSession)
+
+    # `:Step` / `:Continue`: the program runs on from its stop.
+    fn resume(self: @&Debugger, ask: DebugAsk) -> Result<String, DebugError>
+        self.check_stopped()?
+        self.asks.push(ask)
+        self.state = RunState.Running
+        self.stop = None
+        Ok(string_new())
+
+    fn read_memory(self: @&Debugger, arg: StrView) -> Result<String, DebugError>
+        self.check_stopped()?
+        let read = parse_memory(arg)?
+        self.asks.push(DebugAsk.ReadMemory(string_from(read.expr), read.len))
+        Ok(string_new())
+
+    # `:RdbStop`: from any state but Off. After Exited it ends the rdb
+    # process the program ran under.
+    fn end(self: @&Debugger) -> Result<String, DebugError>
+        match self.state
+            Off => return Err(DebugError.NoSession)
+            Running | Stopped | Exited => pass
+        self.asks.push(DebugAsk.Stop)
+        self.state = RunState.Off
+        self.stop = None
+        Ok(string_from("rdb: session ended"))
+
+    # ------------------------------------------------------------------
+    # The platform's reports
+    # ------------------------------------------------------------------
+
+    # rdb started the program.
+    pub fn started(self: @&Debugger)
+        self.state = RunState.Running
+
+    # The program runs again (after a step or continue rdb accepted).
+    pub fn running(self: @&Debugger)
+        self.state = RunState.Running
+        self.stop = None
+
+    # The program stopped at `at`; `inspect` is the pane's text (lines
+    # broken by `\n`), which shows the pane.
+    pub fn stopped(self: @&Debugger, at: StopAt, inspect: StrView)
+        self.state = RunState.Stopped
+        self.stop = Some(StopPoint { path: string_from(at.path), line: at.line, function: string_from(at.function) })
+        self.set_inspect(inspect)
+        self.pane = Pane.Shown
+
+    # The program exited with `code`; the session stays open for :RdbStop
+    # or a new :Rdb.
+    pub fn exited(self: @&Debugger, code: i64)
+        self.state = RunState.Exited(code)
+        self.stop = None
+
+    # The inspect pane's text (a memory dump, registers, a backtrace): lines
+    # broken by `\n`, replacing what it held.
+    pub fn set_inspect(self: @&Debugger, text: StrView)
+        self.inspect.clear()
+        var rest = text
+        while not rest.is_empty()
+            let nl = rest.find_byte('\n')
+            self.inspect.push(string_from(rest.take(nl)))
+            rest = rest.skip(nl + 1)
+
+    # rdb went away (it failed to start, or died): no session.
+    pub fn ended(self: @&Debugger)
+        self.state = RunState.Off
+        self.stop = None
+
+# `{what} {file}:{line}`.
+fn said_at(what: StrView, at: Location) -> String
+    var out = string_new()
+    format_into(@&out, "{what} {at.path}:{at.line}")
+    out

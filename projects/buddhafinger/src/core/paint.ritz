@@ -11,7 +11,9 @@
 # the last row. The bracket under the current window's cursor and its
 # match are drawn in the match style (AGAST #4975: core/brackets.ritz finds
 # it among the window's lines), and a tab is as wide as the editor's
-# 'tabstop'. The language server's part comes from the caller: it fills each buffer's marks
+# 'tabstop'. The debugger's breakpoints and stop line are each window's
+# Signs, and its inspect pane is drawn right of the windows while shown.
+# The language server's part comes from the caller: it fills each buffer's marks
 # (styler_for, Session.build_marks) and passes the current window's status
 # tag and the cursor line's diagnostic. The platform's event loop flushes
 # them (platform/linux.ritz, platform/harland.ritz); the benchmark (bench/)
@@ -22,6 +24,7 @@
 
 import ritzlib.gvec
 import ritzlib.option
+import ritzlib.span { span_from_vec }
 import ritzlib.strview { StrView }
 import ritzlib.string
 import ritzlib.termsession { TermOut, style_plain }
@@ -33,9 +36,9 @@ import core.layout { Rect, Tiling }
 import core.modes { Mode }
 import core.picker { Picker, PickerKind }
 import core.screen {
-    LineSource, NumberMode, Screen, Size, View, begin_frame, draw_bar, draw_bracket_match,
-    draw_message, draw_overlay_row, draw_pane, draw_prompt, draw_separator, draw_window,
-    screen_new, view_new
+    LineSource, NumberMode, Screen, Signs, Size, View, begin_frame, draw_bar, draw_bracket_match,
+    draw_message, draw_overlay_row, draw_pane, draw_pane_at, draw_prompt, draw_separator, draw_window,
+    screen_new, view_new, window_gutter
 }
 import core.theme { Theme, theme_16 }
 import syntax.marks { Marked, marked_new }
@@ -172,6 +175,7 @@ impl Painter
             self.keep_view(placed.win, view)
         for i in 0..t.seps.len()
             draw_separator(@&self.screen, t.seps.get(i))
+        self.draw_inspect(ed)
         if ed.mode == Mode.Picker
             self.draw_picker(ed)
         else
@@ -295,6 +299,26 @@ impl Painter
                 self.screen.cursor_row = row
                 self.screen.cursor_col = 0
 
+    # The debugger's inspect pane in the columns right of the windows, a
+    # bar between them: the state on the first row, then the pane's lines
+    # from the first, as many as fit.
+    fn draw_inspect(self: @&Painter, ed: @Editor)
+        let pane = ed.inspect_cols()
+        if pane <= 0
+            return
+        let total = self.screen.size.rows as i64
+        let text_rows = if total > 2 then total - 2 else 0
+        if text_rows <= 0
+            return
+        let col = self.screen.size.cols as i64 - pane
+        let dbg = ed.debugger()
+        let title = dbg.title()
+        draw_pane_at(@&self.screen, 0, col, pane, title.as_view(), self.screen.status_nc_style())
+        let plain = style_plain()
+        for i in 1..text_rows
+            draw_pane_at(@&self.screen, i, col, pane, dbg.inspect_line(i - 1), plain)
+        draw_bar(@&self.screen, col - 1, text_rows, '|' as u32, plain)
+
     # Window w of the editor in rectangle `at`; its View as scrolled.
     fn draw(self: @&Painter, ed: @Editor, w: i64, at: Rect, lang: StrView) -> View
         let number = ed.window_number(w)
@@ -322,16 +346,25 @@ impl Painter
         var status = ed.window_status(w)
         if current
             status.lang = lang
-        self.styles[k].styler.lexical = ed.window_path(w).ends_with(".ritz")
-        draw_window(@&self.screen, at, @src, @&view, @&self.styles[k].styler, status, current)
+        let path = ed.window_path(w)
+        self.styles[k].styler.lexical = path.ends_with(".ritz")
+        # The debugger's lines are 1-based; the screen's are the source's.
+        var breaks = ed.debugger().break_lines_in(path)
+        for i in 0..breaks.len()
+            breaks.set(i, breaks.get(i) - 1)
+        let stop: Option<i64> = match ed.debugger().stop_line_in(path)
+            Some(line) => Some(line - 1)
+            None => None
+        let signs = Signs { breaks: span_from_vec<i64>(@breaks), stop: stop }
+        draw_window(@&self.screen, at, @src, @&view, @&self.styles[k].styler, @signs, status, current)
         if current and ed.mode != Mode.Picker
-            self.mark_brackets(at, @src, @view, self.styles[k].styler.lexical)
+            self.mark_brackets(at, @src, @view, @signs, self.styles[k].styler.lexical)
         view
 
     # The bracket under the current window's cursor and its match, both
     # restyled when the match is on the window (AGAST #4975). `lexical`:
     # a Ritz file, whose strings and comments core/brackets.ritz skips.
-    fn mark_brackets(self: @&Painter, at: Rect, src: @Shown, view: @View, lexical: bool)
+    fn mark_brackets(self: @&Painter, at: Rect, src: @Shown, view: @View, signs: @Signs, lexical: bool)
         let l = view.cursor_line
         if l >= src.count
             return
@@ -342,8 +375,9 @@ impl Painter
         let rows: i64 = if at.rows > 1 then at.rows - 1 else 0
         match find_match<Shown>(src, pos(l, b), lexical, view.top, view.top + rows - 1)
             Some(p) =>
-                draw_bracket_match(@&self.screen, at, view, src.count, l, bytes, b)
-                draw_bracket_match(@&self.screen, at, view, src.count, p.line, src.line(p.line), p.col)
+                let gutter = window_gutter(src.count, at.cols, view, signs)
+                draw_bracket_match(@&self.screen, at, view, gutter, l, bytes, b)
+                draw_bracket_match(@&self.screen, at, view, gutter, p.line, src.line(p.line), p.col)
             None => pass
 
     # Drop the Views of windows gone and the stylers of buffers no window
