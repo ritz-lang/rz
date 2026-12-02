@@ -121,6 +121,8 @@ AREAS = {
     # ResolverServe (237) and ResolverAttach (238): the resolver exchange (#5130).
     "resolver": ["sys_resolver_serve_handler", "sys_resolver_attach_handler",
                  "resolver_serve_for", "resolver_attach_for"],
+    # ResolverNarrow (239): a process narrows its own resolver capability (#5131).
+    "resolver_narrow": ["sys_resolver_narrow_handler"],
 }
 
 VARS = {
@@ -280,8 +282,8 @@ def test_table_registers_handlers_imported_from_their_area():
     # (234, the HD Audio output); 70 with ClockSettime (95, the wall-clock
     # service); 73 with PtyOpen (96), TtyGetwinsize (97) and TtySetwinsize
     # (98, #5300); 74 with FbEpoch (212, #5444); 76 with ResolverServe and
-    # ResolverAttach (237, 238, #5130).
-    assert len(regs) == 76, regs
+    # ResolverAttach (237, 238, #5130); 77 with ResolverNarrow (239, #5131).
+    assert len(regs) == 77, regs
     for _, handler in regs:
         owner = [a for a, fns in AREAS.items() if handler in fns]
         assert len(owner) == 1, f"{handler} is defined in no area module"

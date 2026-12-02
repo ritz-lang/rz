@@ -1,0 +1,83 @@
+# confine's command line and profile choice
+#
+#   confine --resolver PROFILE -- CMD [ARGS...]
+#   confine --no-resolver -- CMD [ARGS...]
+#
+# confine narrows its own resolver capability, then runs CMD, which inherits
+# what is left. PROFILE is a profile id or a name /etc/resolve.toml gives an
+# id. This is the part with no syscall, tested on the host; confine.ritz
+# does the narrowing and the spawn.
+
+import ritzlib.argspec { ArgError, ArgSpec, ParsedArgs, argspec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+import dns.policy { DEFAULT_PROFILE, DEFAULT_PROFILE_ID }
+import dns.resolve_toml { ResolveFile }
+
+# The largest profile id a resolver capability carries (16 bits).
+const MAX_PROFILE_ID: i64 = 65535
+
+# What to do to the resolver capability before CMD runs.
+pub enum Narrowing
+    ToProfile(StrView)          # the profile, as typed: an id or a name
+    Drop                        # CMD runs with no resolver capability
+
+# Why a command line makes no plan.
+pub enum ConfineError
+    OneNarrowing                # neither or both of --resolver and --no-resolver
+    NoCommand                   # nothing to run
+
+impl ConfineError
+    # The failure as one phrase, for the usage message.
+    pub fn describe(self: ConfineError) -> StrView
+        match self
+            OneNarrowing => "give exactly one of --resolver PROFILE and --no-resolver"
+            NoCommand => "give a command to run after --"
+
+# What one confine run does. Views the parsed arguments.
+pub struct Plan
+    narrowing: Narrowing
+    command: Span<StrView>      # CMD and its arguments, CMD first
+
+# The command line.
+pub fn spec() -> ArgSpec
+    var spec: ArgSpec = argspec_new("confine", "Run a command with a narrower resolver capability")
+    let profile_help: StrView = "Resolve under this profile (an id or a name in /etc/resolve.toml)"
+    spec.option('r', "resolver", "PROFILE", profile_help, None)
+    spec.switch('n', "no-resolver", "Run with no resolver capability")
+    spec.positionals("CMD", "the command and its arguments, after --", 0, -1)
+    spec
+
+# The plan `parsed` describes.
+pub fn plan_of(parsed: @ParsedArgs) -> Result<Plan, ConfineError>
+    let drop: bool = parsed.switch("no-resolver")
+    let narrowing: Narrowing = match parsed.value("resolver")
+        Some(profile) =>
+            if drop
+                return Err(ConfineError.OneNarrowing)
+            Narrowing.ToProfile(profile)
+        None =>
+            if not drop
+                return Err(ConfineError.OneNarrowing)
+            Narrowing.Drop
+    let command: Span<StrView> = parsed.positionals()
+    if command.len == 0
+        return Err(ConfineError.NoCommand)
+    Ok(Plan { narrowing: narrowing, command: command })
+
+# The profile id `text` names: a number up to MAX_PROFILE_ID as itself,
+# DEFAULT_PROFILE_ID for DEFAULT_PROFILE (resolvd's built-in one when the
+# file declares none), or the id `file` gives a profile of that name. None
+# for none of these.
+pub fn profile_id(file: @ResolveFile, text: StrView) -> Option<u32>
+    match text.parse_i64()
+        Some(n) =>
+            if n < 0 or n > MAX_PROFILE_ID
+                return None
+            Some(n as u32)
+        None =>
+            if text.eq(DEFAULT_PROFILE)
+                return Some(DEFAULT_PROFILE_ID)
+            file.policy().profile_number(text)

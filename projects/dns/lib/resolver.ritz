@@ -54,6 +54,8 @@ pub enum ResolveError: u8
     Refused = 5             # policy refused, or every server said REFUSED
     Truncated = 6           # the answer was cut short, over the stream too
     Malformed = 7           # a reply or a CNAME chain that does not make sense
+    NoResolver = 8          # the process holds no resolver capability
+    Unavailable = 9         # resolvd did not answer: gone, or its reply did not decode
 
 impl ResolveError
     # The failure as one line, for a status page or a diagnostic.
@@ -67,6 +69,8 @@ impl ResolveError
             Refused => format_into(@&out, "the query is refused")
             Truncated => format_into(@&out, "the answer was truncated")
             Malformed => format_into(@&out, "a reply or CNAME chain is malformed")
+            NoResolver => format_into(@&out, "this process has no resolver capability")
+            Unavailable => format_into(@&out, "the resolver service did not answer")
         out
 
 # The resolver's knobs.  `timeout_ms` bounds one attempt, `tries` is the
@@ -299,7 +303,8 @@ impl<T: DnsTransport, S: DnsTransport, C: Clock, R: Random> Resolver<T, S, C, R>
             None => return Err(ResolveError.Refused)
         if self.hosts.contains_name(key.as_view())
             return self.hosts_answer(key.as_view(), qtype)
-        match self.cache.lookup(key.as_view(), qtype.value(), CLASS_IN, self.clock.now_ms())
+        let now: u64 = self.clock.now_ms()
+        match self.cache.lookup(profile, key.as_view(), qtype.value(), CLASS_IN, now)
             Some(cached) =>
                 match cached.kind
                     Answer => return parse_cached(cached.packet)
@@ -368,25 +373,25 @@ impl<T: DnsTransport, S: DnsTransport, C: Clock, R: Random> Resolver<T, S, C, R>
                 None => pass
             match chain_outcome(@msg, current.as_view(), qtype)
                 Answered =>
-                    self.store(key.as_view(), qtype, chain_ttl, CachedKind.Answer, @msg)
+                    self.store(profile, key.as_view(), qtype, chain_ttl, CachedKind.Answer, @msg)
                     return Ok(msg)
                 Follow(target) =>
                     current = target
                     depth += 1
                 Stop(error) =>
-                    self.cache_failure(key.as_view(), qtype, error, @msg)
+                    self.cache_failure(profile, key.as_view(), qtype, error, @msg)
                     return Err(error)
 
     # Cache a negative outcome (NXDOMAIN or NODATA) under the original query
-    # when the reply carries an SOA minimum.
-    fn cache_failure(self: @&Resolver<T, S, C, R>, key: StrView, qtype: RecordType,
-                     error: ResolveError, msg: @Message)
+    # in `profile`'s view when the reply carries an SOA minimum.
+    fn cache_failure(self: @&Resolver<T, S, C, R>, profile: StrView, key: StrView,
+                     qtype: RecordType, error: ResolveError, msg: @Message)
         let kind: CachedKind = match error
             NxDomain => CachedKind.NxDomain
             NoData => CachedKind.NoData
             _ => return
         match negative_ttl(msg)
-            Some(seconds) => self.store(key, qtype, seconds, kind, msg)
+            Some(seconds) => self.store(profile, key, qtype, seconds, kind, msg)
             None => pass
 
     # The hosts file's answer for an authorized name, or NoData when it has no
@@ -449,9 +454,10 @@ impl<T: DnsTransport, S: DnsTransport, C: Clock, R: Random> Resolver<T, S, C, R>
                 self.health[i].penalty = 0
                 return
 
-    # Cache `msg` under the query that started the chain.  A zero lifetime
-    # stores nothing; an answer parsed from the wire always re-encodes.
-    fn store(self: @&Resolver<T, S, C, R>, key: StrView, qtype: RecordType,
+    # Cache `msg` under the query that started the chain, in `profile`'s
+    # view.  A zero lifetime stores nothing; an answer parsed from the wire
+    # always re-encodes.
+    fn store(self: @&Resolver<T, S, C, R>, profile: StrView, key: StrView, qtype: RecordType,
              seconds: u32, kind: CachedKind, msg: @Message)
         if seconds == 0
             return
@@ -459,7 +465,7 @@ impl<T: DnsTransport, S: DnsTransport, C: Clock, R: Random> Resolver<T, S, C, R>
         let packet: Vec<u8> = match encode_message(msg)
             Ok(bytes) => bytes
             Err(_) => return
-        self.cache.store(key, qtype.value(), CLASS_IN, self.clock.now_ms(),
+        self.cache.store(profile, key, qtype.value(), CLASS_IN, self.clock.now_ms(),
                          ttl_ms, kind, packet)
 
 # An empty outcome with `status`.

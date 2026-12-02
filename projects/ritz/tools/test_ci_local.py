@@ -992,6 +992,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_resolvd_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
+        "bash projects/harland/tools/test_resolve_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_fbcon_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/indium/tools/test_prism_boot.sh",
@@ -1744,11 +1746,11 @@ def test_boot_steps_without_a_diff_base_all_run(boots, capsys):
 
 def test_is_boot_step_matches_the_workflows_boot_steps():
     """Every `Boot ...` step is a boot step, "Bootstrap ..." is not, and there
-    are 26 of them (AGAST #5060's "~21", plus the toolchain boot #5094,
-    #5115's Prism boot, the self-host image boot #5233, the dig boot #5123
-    and the resolvd boot #5130)."""
+    are 27 of them (AGAST #5060's "~21", plus the toolchain boot #5094,
+    #5115's Prism boot, the self-host image boot #5233, the dig boot #5123,
+    the resolvd boot #5130 and the two-profile resolve boot #5131)."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 26, names
+    assert len(names) == 27, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")

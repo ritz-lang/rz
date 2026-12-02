@@ -164,6 +164,9 @@ ABI = {
     # resolver service, and a client holding CAP_TYPE_RESOLVER gets an
     # exchange with it (#5130, syscall/runtime/resolver.ritz).
     "ResolverServe": 237, "ResolverAttach": 238,
+    # ResolverNarrow (239): narrow or drop the caller's resolver capability
+    # (#5131, syscall/runtime/resolver_narrow.ritz).
+    "ResolverNarrow": 239,
     "Smp": 254,
     # The smp-user boot test (AGAST #4881): one forwarded, one SYS_LOCAL.
     "SmpUser": 253, "SmpUserLocal": 252,
@@ -187,7 +190,7 @@ DISPATCHED = {
     "Rmdir", "Unlink", "Pipe", "SpawnIo", "PtyOpen", "TtyGetwinsize", "TtySetwinsize",
     "WaitNohang", "Kill", "Nanosleep", "ClockGettime", "ClockSettime", "Rename",
     "GetRandom", "Openat", "Mkdirat", "SysfsRegister",
-    "PcmPlay", "ResolverServe", "ResolverAttach",
+    "PcmPlay", "ResolverServe", "ResolverAttach", "ResolverNarrow",
 }
 
 

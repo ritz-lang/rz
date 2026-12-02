@@ -1,0 +1,118 @@
+# test/support/fake_channel.ritz - a scripted resolver capability
+#
+# Stands in for the channel to resolvd: it answers A and AAAA from the
+# addresses a test gives it, fails either type on request, and records every
+# question it was asked, so a test can prove a lookup never reached it.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
+
+import lib.client { ResolverChannel }
+import lib.resolver { ResolveError }
+import lib.types { CLASS_IN, Ipv4, Ipv6, Message, RecordType, TYPE_A, TYPE_AAAA }
+import lib.wire { parse_message }
+
+import test.support.packets { put_header, put_name, put_u16, put_u32 }
+
+const ANSWER_TTL: u32 = 300
+
+# What the fake serves, and what it was asked.
+pub struct FakeChannel
+    v4: Vec<Ipv4>
+    v6: Vec<Ipv6>
+    v4_failure: Option<ResolveError>
+    v6_failure: Option<ResolveError>
+    asked: Vec<RecordType>
+
+# A channel that knows no addresses: every question is NoData.
+pub fn fake_channel() -> FakeChannel
+    FakeChannel {
+        v4: vec_new<Ipv4>(),
+        v6: vec_new<Ipv6>(),
+        v4_failure: None,
+        v6_failure: None,
+        asked: vec_new<RecordType>(),
+    }
+
+impl FakeChannel
+    # Answer A questions with `ip` too.
+    pub fn serve_v4(self: @&FakeChannel, ip: Ipv4)
+        self.v4.push(ip)
+
+    # Answer AAAA questions with `ip` too.
+    pub fn serve_v6(self: @&FakeChannel, ip: Ipv6)
+        self.v6.push(ip)
+
+    # Fail every A question with `e`.
+    pub fn fail_v4(self: @&FakeChannel, e: ResolveError)
+        self.v4_failure = Some(e)
+
+    # Fail every AAAA question with `e`.
+    pub fn fail_v6(self: @&FakeChannel, e: ResolveError)
+        self.v6_failure = Some(e)
+
+    # How many questions reached the channel.
+    pub fn ask_count(self: @FakeChannel) -> i64
+        self.asked.len
+
+impl ResolverChannel for FakeChannel
+    fn query(self: @&FakeChannel, name: StrView, qtype: RecordType) -> Result<Message, ResolveError>
+        self.asked.push(qtype)
+        match qtype
+            A =>
+                match self.v4_failure
+                    Some(e) => return Err(e)
+                    None => pass
+                answer(name, qtype, v4_rdata(@self.v4))
+            Aaaa =>
+                match self.v6_failure
+                    Some(e) => return Err(e)
+                    None => pass
+                answer(name, qtype, v6_rdata(@self.v6))
+            _ => Err(ResolveError.NoData)
+
+# Each address's rdata, in order.
+fn v4_rdata(ips: @Vec<Ipv4>) -> Vec<Vec<u8>>
+    var out: Vec<Vec<u8>> = vec_new<Vec<u8>>()
+    for i in 0..ips.len
+        var rdata: Vec<u8> = vec_new<u8>()
+        rdata.push(ips[i].a)
+        rdata.push(ips[i].b)
+        rdata.push(ips[i].c)
+        rdata.push(ips[i].d)
+        out.push(rdata)
+    out
+
+# Each address's rdata, in order.
+fn v6_rdata(ips: @Vec<Ipv6>) -> Vec<Vec<u8>>
+    var out: Vec<Vec<u8>> = vec_new<Vec<u8>>()
+    for i in 0..ips.len
+        var rdata: Vec<u8> = vec_new<u8>()
+        for j in 0..16
+            rdata.push(ips[i].bytes[j])
+        out.push(rdata)
+    out
+
+# The parsed reply to `name` of `qtype` carrying one answer per rdata, or
+# NoData when there is none.
+fn answer(name: StrView, qtype: RecordType, rdatas: Vec<Vec<u8>>) -> Result<Message, ResolveError>
+    if rdatas.len == 0
+        return Err(ResolveError.NoData)
+    var out: Vec<u8> = vec_new<u8>()
+    put_header(@&out, 1, rdatas.len as u16, 0, 0)
+    put_name(@&out, name)
+    put_u16(@&out, qtype.value())
+    put_u16(@&out, CLASS_IN)
+    for i in 0..rdatas.len
+        put_name(@&out, name)
+        put_u16(@&out, qtype.value())
+        put_u16(@&out, CLASS_IN)
+        put_u32(@&out, ANSWER_TTL)
+        put_u16(@&out, rdatas[i].len as u16)
+        out.push_span(span_from_vec<u8>(@rdatas[i]))
+    match parse_message(span_from_vec<u8>(@out))
+        Ok(m) => Ok(m)
+        Err(_) => Err(ResolveError.Malformed)
