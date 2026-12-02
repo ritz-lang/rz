@@ -8,6 +8,8 @@
 #   SKIP_BUILD=1 bash ...     reuse the ELFs the last run built
 #   KEEP_WORK=DIR ...         keep the serial and fixture logs there
 #   NIC=virtio|e1000e         one NIC (default: both, in turn)
+#   SERVE_MODE=clients|flood|both
+#                             the passive-open checks (default: both)
 #
 # Checks per NIC:
 #   echo     1 MiB written and read back, byte for byte
@@ -16,6 +18,15 @@
 #   reset    a peer RST is NetError.Reset
 #   refused  a closed port is NetError.Refused
 #   timeout  an off-link peer gives up with NetError.TimedOut
+#
+# Passive open (AGAST #5148), indium's tcp_serve_test as /bin/init:
+#   clients  20 real host clients reach a guest echo server through QEMU's
+#            user-network hostfwd; each round-trips 64 KiB and checks it.
+#   flood    the dgram fixture sends 1000 raw SYNs from distinct ports,
+#            abandons the half-opens with RSTs, then makes a normal
+#            connect and echoes it. The guest stays responsive throughout.
+#   Both end with a DONE sentinel; the guest then checks netd's connection
+#   table is empty before it prints PASS and powers off.
 # fail on a KERNEL PANIC or EXCEPTION, or any missing line.
 
 set -u
@@ -25,6 +36,7 @@ HARLAND_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PROJECTS_DIR="$(cd "$HARLAND_DIR/.." && pwd)"
 ROOT_DIR="$(cd "$PROJECTS_DIR/.." && pwd)"
 GUEST_MAC="52:54:00:12:34:56"
+SERVE_PORT=7004
 
 setup_error() { echo "SETUP ERROR: $*" >&2; exit 3; }
 command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
@@ -46,6 +58,7 @@ if [ -z "${ACCEL:-}" ]; then
     if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then ACCEL=kvm; else ACCEL=tcg; fi
 fi
 NIC="${NIC:-both}"
+SERVE_MODE="${SERVE_MODE:-both}"
 
 STAGE="$PROJECTS_DIR/indium/tools/stage_initramfs.sh"
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
@@ -69,6 +82,8 @@ bash "$STAGE" --no-build "$WORK/bin" "$WORK/test" || { echo "FAIL: staging faile
 [ -f "$WORK/test/tcp_test.elf" ] || { echo "FAIL: tcp_test.elf was not staged"; exit 1; }
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$WORK/bin" --test-dir "$WORK/test" \
     --init tcp_test --output "$WORK/initramfs.qcow2" >/dev/null || { echo "FAIL: mkinitramfs failed"; exit 1; }
+python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$WORK/bin" --test-dir "$WORK/test" \
+    --init tcp_serve_test --output "$WORK/initramfs-serve.qcow2" >/dev/null || { echo "FAIL: mkinitramfs (serve) failed"; exit 1; }
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
 
@@ -161,12 +176,119 @@ print(*(x.getsockname()[1] for x in s))')
     return 1
 }
 
+# The passive-open boot: indium's tcp_serve_test as /bin/init listens on
+# SERVE_PORT and echoes every accepted stream. In `clients` mode twenty
+# real host clients reach it through QEMU's user-network hostfwd; in
+# `flood` mode the dgram fixture sends 1000 raw SYNs first, then one
+# normal connect. Both finish with a DONE sentinel, after which the guest
+# checks netd's connection table is empty and powers off.
+run_serve_nic() {
+    local name="$1" nic_dev="$2" mode="$3"
+    local tag="$name/$mode"
+    local serial="$WORK/serve-$name-$mode.log"
+    local fixture_log="$WORK/serve-fixture-$name-$mode.log"
+    local body="$WORK/serve-body-$name-$mode"
+    : > "$serial"
+    local netargs=()
+    local tool_pid=""
+    local trc=0
+    if [ "$mode" = clients ]; then
+        local hport
+        hport=$(python3 -I -c 'import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])')
+        python3 -I "$SCRIPT_DIR/tcp_clients.py" --port "$hport" \
+            >"$fixture_log" 2>&1 &
+        tool_pid=$!
+        netargs=(-netdev "user,id=nic0,hostfwd=tcp:127.0.0.1:$hport-:$SERVE_PORT" -device "$nic_dev")
+    else
+        read -r QEMU_PORT WIRE_PORT < <(python3 -I -c '
+import socket
+s = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2)]
+for x in s: x.bind(("127.0.0.1", 0))
+print(*(x.getsockname()[1] for x in s))')
+        python3 -I "$SCRIPT_DIR/tcp_wire.py" --mode flood --listen "$WIRE_PORT" --qemu "$QEMU_PORT" \
+            --body-out "$body" --log "$fixture_log" >"$WORK/serve-fixture-$name-$mode.out" 2>&1 &
+        tool_pid=$!
+        netargs=(-netdev "dgram,id=nic0,local.type=inet,local.host=127.0.0.1,local.port=$QEMU_PORT,remote.type=inet,remote.host=127.0.0.1,remote.port=$WIRE_PORT" -device "$nic_dev")
+    fi
+
+    echo "=== Boot ($tag): tcp_serve_test on $nic_dev"
+    timeout "${BOOT_TIMEOUT:-300}" qemu-system-x86_64 \
+        -machine q35,kernel-irqchip=split -accel "$ACCEL" \
+        -cpu Haswell-v1 -smp 2 -m 2G \
+        -device intel-iommu,intremap=on,eim=on \
+        -display none -no-reboot -monitor none \
+        -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \
+        -drive "format=raw,file=fat:rw:$WORK/esp" \
+        -device virtio-blk-pci,drive=initramfs,disable-legacy=on \
+        -drive "file=$WORK/initramfs-serve.qcow2,format=qcow2,if=none,id=initramfs" \
+        "${netargs[@]}" \
+        -serial "file:$serial" >"$WORK/qemu-serve-$name-$mode.err" 2>&1
+    local qrc=$?
+    if [ "$mode" = clients ]; then
+        # The sentinel is the last thing the tool does, so it is done or
+        # within a second of done when the guest powers off.
+        local i
+        for i in 1 2 3 4 5; do
+            kill -0 "$tool_pid" 2>/dev/null || break
+            sleep 1
+        done
+        kill "$tool_pid" 2>/dev/null
+        wait "$tool_pid" 2>/dev/null || trc=$?
+    else
+        kill "$tool_pid" 2>/dev/null
+        wait "$tool_pid" 2>/dev/null
+    fi
+
+    local ok=1
+    fail() { echo "FAIL ($tag): $*"; ok=0; }
+    grep -aq "KERNEL PANIC\|EXCEPTION" "$serial" && fail "kernel panic or exception"
+    grep -aqF "[tcp_serve_test] listening" "$serial" || fail "the guest did not listen"
+    grep -aqF "[tcp_serve_test] table empty PASS" "$serial" || fail "the table was not empty"
+    grep -aqF "[tcp_serve_test] serve PASS" "$serial" || fail "the guest did not report serve PASS"
+    grep -aqF "[tcp_serve_test] ALL PASSED" "$serial" || fail "the guest did not finish ALL PASSED (qemu exit $qrc)"
+    if [ "$mode" = clients ]; then
+        [ "$trc" -eq 0 ] || fail "tcp_clients.py exited $trc"
+        grep -aqF "[tcp-clients] 20/20 ok" "$fixture_log" || fail "not all 20 clients verified"
+        grep -aqF "[tcp-clients] sentinel ok" "$fixture_log" || fail "no sentinel"
+    else
+        grep -aqF "syn flood sent 1000" "$fixture_log" || fail "the flood was not sent"
+        grep -aqF "flood normal connect ok" "$fixture_log" || fail "the post-flood connect did not verify"
+        grep -aqF "flood sentinel ok" "$fixture_log" || fail "no flood sentinel"
+    fi
+    if [ -s "$WORK/qemu-serve-$name-$mode.err" ]; then cat "$WORK/qemu-serve-$name-$mode.err"; fi
+    if [ "$ok" = 1 ]; then
+        echo "PASS ($tag): passive accept, echo, table empty"
+        grep -a "\[tcp_serve_test\]" "$serial"
+        return 0
+    fi
+    echo "--- serial (tail, $tag) ---"
+    tail -n 100 "$serial" 2>/dev/null
+    echo "--- fixture ($tag) ---"
+    cat "$fixture_log" 2>/dev/null
+    return 1
+}
+
 rc=0
 if [ "$NIC" = both ] || [ "$NIC" = virtio ]; then
     run_nic virtio "virtio-net-pci,netdev=nic0,mac=$GUEST_MAC,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on" || rc=1
+    if [ "$SERVE_MODE" = both ] || [ "$SERVE_MODE" = clients ]; then
+        run_serve_nic virtio "virtio-net-pci,netdev=nic0,mac=$GUEST_MAC,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on" clients || rc=1
+    fi
+    if [ "$SERVE_MODE" = both ] || [ "$SERVE_MODE" = flood ]; then
+        run_serve_nic virtio "virtio-net-pci,netdev=nic0,mac=$GUEST_MAC,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on" flood || rc=1
+    fi
 fi
 if [ "$NIC" = both ] || [ "$NIC" = e1000e ]; then
     run_nic e1000e "e1000e,netdev=nic0,mac=$GUEST_MAC,romfile=" || rc=1
+    if [ "$SERVE_MODE" = both ] || [ "$SERVE_MODE" = clients ]; then
+        run_serve_nic e1000e "e1000e,netdev=nic0,mac=$GUEST_MAC,romfile=" clients || rc=1
+    fi
+    if [ "$SERVE_MODE" = both ] || [ "$SERVE_MODE" = flood ]; then
+        run_serve_nic e1000e "e1000e,netdev=nic0,mac=$GUEST_MAC,romfile=" flood || rc=1
+    fi
 fi
-[ "$rc" -eq 0 ] && echo "PASS: TCP echo, HTTP, reset, refused and timeout on every boot"
+[ "$rc" -eq 0 ] && echo "PASS: TCP echo, HTTP, reset, refused, timeout, passive accept and SYN flood on every boot"
 exit "$rc"

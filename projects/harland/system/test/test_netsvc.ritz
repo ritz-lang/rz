@@ -31,13 +31,14 @@ import netstack.tcp.segment {
     seq_add, parse, tcp_frame_write,
 }
 import netstack.tcp.conn { INITIAL_RTO_MS, APP_ECONNRESET, APP_ECONNREFUSED }
+import netstack.tcp.table { MAX_HALF_OPEN }
 import netstack.ipv6 { Ipv6Chain, NextHeader, IPV6_HEADER_LEN, ipv6_header_write, ipv6_chain }
 import netstack.ndp { NDP_HOP_LIMIT }
 import netstack.mcast { solicited_node, multicast_mac }
 import ritzlib.net_addr { Ipv6Addr }
 import netstack.arp { ARP_RETRY_INTERVAL_MS, ARP_RETRY_LIMIT }
 import netstack.dhcp { DHCP_MAGIC, DhcpState }
-import system.netsvc { NetSvc, Sent, SysLookup, PENDING_TX_CAP, WAIT_IDLE_MS, RX_BUDGET, RX_FLUSHES, OWED_RETRY_MS, addr_record }
+import system.netsvc { NetSvc, Sent, SysLookup, PENDING_TX_CAP, WAIT_IDLE_MS, RX_BUDGET, RX_FLUSHES, OWED_RETRY_MS, TCP_BACKLOG, addr_record }
 import net_abi.app {
     AppDesc, AppAddr, app_addr_none, app_addr_v4, app_addr_v6, APP_ADDR_V4,
     APP_ADDR_V6, APP_DEPTH, APP_REQ_DESC_OFF, APP_BIND, APP_SEND_TO, APP_PING,
@@ -1885,7 +1886,7 @@ fn test_sys_net_lists_the_interface_the_arp_table_sockets_and_tcp() -> i32
     0
 
 # Every counter /sys/net/tcp reports, in the order it writes them.
-const TCP_ZERO: [17]StrView = [
+const TCP_ZERO: [18]StrView = [
     "active_opens 0",
     "passive_opens 0",
     "established 0",
@@ -1899,6 +1900,7 @@ const TCP_ZERO: [17]StrView = [
     "drops_checksum 0",
     "drops_no_listener 0",
     "drops_backlog_full 0",
+    "drops_half_open_full 0",
     "drops_malformed 0",
     "connections 0",
     "bytes_in 0",
@@ -1912,7 +1914,7 @@ fn test_sys_net_tcp_starts_with_every_counter_at_zero() -> i32
     match svc.sys_get("/sys/net/tcp", out, 0)
         SysLookup.File(n) =>
             let text: StrView = out.slice(0, n).as_strview()
-            for i in 0..17
+            for i in 0..18
                 if not text.contains(TCP_ZERO[i])
                     return 1
         _ => return 2
@@ -2694,4 +2696,189 @@ fn test_tcp_listen_and_accept() -> i32
         return 10
     if g_evd.handle == 0 or g_evd.port != 40000
         return 11
+    0
+
+# Complete one passive handshake for a listener on `port` from client port
+# `client_port` with ISN `iss`: SYN, SYN-ACK (resolving ARP on the first),
+# ACK. Returns the server's SYN-ACK so the caller has its ISN.
+fn passive_handshake(
+    svc: @&NetSvc<LoopNic>, port: u16, client_port: u16, iss: u32, now: u64, resolve: bool
+) -> Option<Segment>
+    let empty: [0]u8 = []
+    if not drv_tcp(client_port, port, iss, 0, TCP_SYN, 4096, @empty)
+        return None
+    svc.service(now)
+    if resolve
+        if not resolve_peer(svc)
+            return None
+        svc.service(now)
+    let sa = match got_tcp(drv_take())
+        Some(s) => s
+        None => return None
+    if not sa.has(TCP_SYN) or not sa.has(TCP_ACK)
+        return None
+    if not drv_tcp(client_port, port, seq_add(iss, 1), seq_add(sa.seq, 1), TCP_ACK, 4096, @empty)
+        return None
+    svc.service(now)
+    drv_take_all()
+    Some(sa)
+
+[[test]]
+fn test_tcp_global_half_open_cap_drops_the_syn() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    if not app_listen(1, 8081)
+        return 1
+    svc.service(10)
+    if not app_event() or not ev_is(EV_BOUND, 1, 0)
+        return 2
+    let empty: [0]u8 = []
+    var resolve: bool = true
+    for k in 0..MAX_HALF_OPEN
+        let port: u16 = (40000 + k * 2) as u16
+        let iss: u32 = 0x7000 + (k as u32) * 0x100
+        # SYN-ACK only: the handshake deliberately never completes.
+        if not drv_tcp(port, 8081, iss, 0, TCP_SYN, 4096, @empty)
+            return 3
+        svc.service(11)
+        if resolve
+            if not resolve_peer(svc)
+                return 4
+            svc.service(11)
+            resolve = false
+        if drv_take() == 0
+            return 5
+    # One SYN over the cap: dropped, no frame.
+    if not drv_tcp(41000, 8081, 0x9000, 0, TCP_SYN, 4096, @empty)
+        return 6
+    svc.service(12)
+    if drv_take() != 0
+        return 7
+    if svc.tcp_live_connections() != MAX_HALF_OPEN
+        return 8
+    let out = sys_out()
+    match svc.sys_get("/sys/net/tcp", out, 12)
+        SysLookup.File(n) =>
+            if not out.slice(0, n).as_strview().contains("drops_half_open_full 1\n")
+                return 9
+        _ => return 10
+    0
+
+[[test]]
+fn test_tcp_listener_backlog_refuses_a_syn_beyond_it() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    if not app_listen(1, 8082)
+        return 1
+    svc.service(10)
+    if not app_event() or not ev_is(EV_BOUND, 1, 0)
+        return 2
+    var resolve: bool = true
+    for k in 0..TCP_BACKLOG
+        let port: u16 = (40000 + k * 2) as u16
+        let iss: u32 = 0x5000 + (k as u32) * 0x100
+        match passive_handshake(svc, 8082, port, iss, 11, resolve)
+            Some(_) => pass
+            None => return 3
+        resolve = false
+    # Every connection is completed and waiting for APP_ACCEPT: the
+    # backlog is exactly full, so the next SYN is refused.
+    let empty: [0]u8 = []
+    if not drv_tcp(42000, 8082, 0xA000, 0, TCP_SYN, 4096, @empty)
+        return 4
+    svc.service(12)
+    if drv_take() != 0
+        return 5
+    if svc.tcp_live_connections() != TCP_BACKLOG
+        return 6
+    let out = sys_out()
+    match svc.sys_get("/sys/net/tcp", out, 12)
+        SysLookup.File(n) =>
+            if not out.slice(0, n).as_strview().contains("drops_backlog_full 1\n")
+                return 7
+        _ => return 8
+    0
+
+[[test]]
+fn test_tcp_rst_frees_a_half_open_slot() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    if not app_listen(1, 8083)
+        return 1
+    svc.service(10)
+    if not app_event() or not ev_is(EV_BOUND, 1, 0)
+        return 2
+    let empty: [0]u8 = []
+    if not drv_tcp(40030, 8083, 0x7100, 0, TCP_SYN, 4096, @empty)
+        return 3
+    svc.service(11)
+    if not resolve_peer(svc)
+        return 4
+    svc.service(11)
+    if drv_take() == 0
+        return 5
+    if svc.tcp_live_connections() != 1
+        return 6
+    # The peer abandons the half-open connection with a RST.
+    if not drv_tcp(40030, 8083, 0x7101, 0, TCP_RST, 0, @empty)
+        return 7
+    svc.service(12)
+    if svc.tcp_live_connections() != 0
+        return 8
+    # The freed slot is available to a later normal connect.
+    if not drv_tcp(40031, 8083, 0x7200, 0, TCP_SYN, 4096, @empty)
+        return 9
+    svc.service(13)
+    if drv_take() == 0
+        return 10
+    0
+
+[[test]]
+fn test_tcp_data_before_accept_waits_for_the_retransmission() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    if not app_listen(1, 8084)
+        return 1
+    svc.service(10)
+    if not app_event() or not ev_is(EV_BOUND, 1, 0)
+        return 2
+    let listener = g_evd.handle
+    let iss: u32 = 0x7300
+    let sa = match passive_handshake(svc, 8084, 40040, iss, 11, true)
+        Some(s) => s
+        None => return 3
+    if sa.window != 0
+        return 4
+    let accept_seq: u32 = seq_add(iss, 1)
+    let our_seq: u32 = seq_add(sa.seq, 1)
+    # Data arrives before the app has accepted the stream. There is no
+    # handle to buffer it under yet, so it stays on the wire.
+    let body: [u8] = "hello"
+    if not drv_tcp(40040, 8084, accept_seq, our_seq, TCP_ACK | TCP_PSH, 4096, body)
+        return 5
+    svc.service(12)
+    if drv_take() != 0
+        return 6
+    if app_event()
+        return 7
+    # APP_ACCEPT hands the stream to the app and opens the zero window...
+    if not app_accept(2, listener)
+        return 8
+    svc.service(13)
+    if not app_event() or not ev_is(EV_ACCEPTED, 2, 0)
+        return 9
+    let update = match got_tcp(drv_take())
+        Some(s) => s
+        None => return 10
+    if not update.has(TCP_ACK) or update.window == 0
+        return 11
+    # ...and the peer's retransmission is delivered this time.
+    if not drv_tcp(40040, 8084, accept_seq, our_seq, TCP_ACK | TCP_PSH, 4096, body)
+        return 12
+    svc.service(14)
+    if not app_event() or g_evd.kind != EV_STREAM or g_evd.length != 5
+        return 13
+    for i in 0..5
+        if g_evbuf[i] != body[i]
+            return 14
     0
