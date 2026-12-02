@@ -1,0 +1,135 @@
+# projects/ssh/test/support/sshd.ritz - a throwaway OpenSSH sshd on 127.0.0.1
+#
+# Starts `sshd -D` on a free loopback port with a fresh ed25519 host key in a
+# private scratch directory, and stops it and removes the directory when the
+# Sshd is dropped. Nothing leaves the host. A missing sshd or ssh-keygen is
+# reported as SshdError.Missing so the test can skip with that reason.
+
+import ritzlib.command { find_command }
+import ritzlib.fs { is_file, mkdir, path_join, read_file, remove_dir_all, write_file }
+import ritzlib.net { Socket, socket_tcp }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_empty }
+import ritzlib.string { String, string_from, string_with_cap }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { exec_capture, sandbox_path }
+import ritzlib.time { sleep_ms }
+
+# 0700: the scratch directory belongs to this run only.
+const PRIVATE_DIR_MODE: i32 = 448
+const LISTEN_ATTEMPTS: i64 = 100
+const LISTEN_PAUSE_MS: i64 = 50
+
+# Why no sshd is running.
+pub enum SshdError
+    Missing(StrView)            # the tool that is not installed
+    Failed(StrView)             # the step that went wrong
+
+# A running sshd. `dir` holds its host key, config and pid file; tests may
+# put their own files there too.
+pub struct Sshd
+    dir: String
+    port: i32
+    host_key_line: String       # the host key's .pub line: type, key, comment
+
+impl Drop for Sshd
+    fn drop(self: @&Sshd)
+        var kill: String = string_with_cap(self.dir.len() + 40)
+        format_into(@&kill, "kill $(cat {self.dir.as_view()}/sshd.pid) 2>/dev/null")
+        shell(kill.as_view())
+        remove_dir_all(self.dir.as_view())
+
+# Run a shell command; true when it exits zero.
+pub fn shell(command: StrView) -> bool
+    let args: [2]StrView = ["-c", command]
+    match exec_capture("/bin/sh", @args, span_empty<StrView>(), "")
+        Ok(captured) => captured.status.exit_code == 0
+        Err(_) => false
+
+fn find_tool(name: StrView, absolute: StrView) -> Option<String>
+    if is_file(absolute)
+        return Some(string_from(absolute))
+    find_command(name)
+
+# A free loopback port, from the kernel.
+fn free_port() -> Result<i32, SshdError>
+    match socket_tcp()
+        Ok(probe) =>
+            var socket: Socket = probe
+            defer socket.close()
+            match socket.bind("127.0.0.1", 0)
+                Ok(_) => pass
+                Err(_) => return Err(SshdError.Failed("bind a probe socket"))
+            match socket.local_port()
+                Ok(port) => Ok(port)
+                Err(_) => Err(SshdError.Failed("read the probe socket's port"))
+        Err(_) => Err(SshdError.Failed("open a probe socket"))
+
+# True once something accepts a connection on `port`.
+fn wait_for_listener(port: i32) -> bool
+    for attempt in 0..LISTEN_ATTEMPTS
+        match socket_tcp()
+            Ok(probe) =>
+                var socket: Socket = probe
+                let connected: bool = socket.connect("127.0.0.1", port).is_ok()
+                socket.close()
+                if connected
+                    return true
+            Err(_) => pass
+        sleep_ms(LISTEN_PAUSE_MS)
+    false
+
+# Start sshd in a fresh scratch directory named after `name`. `extra` is
+# appended to its config, one directive per line.
+pub fn start_sshd(name: StrView, extra: StrView) -> Result<Sshd, SshdError>
+    let sshd: String = match find_tool("sshd", "/usr/sbin/sshd")
+        Some(path) => path
+        None => return Err(SshdError.Missing("sshd"))
+    let keygen: String = match find_tool("ssh-keygen", "/usr/bin/ssh-keygen")
+        Some(path) => path
+        None => return Err(SshdError.Missing("ssh-keygen"))
+    let dir: String = sandbox_path(name, "")
+    remove_dir_all(dir.as_view())
+    match mkdir(dir.as_view(), PRIVATE_DIR_MODE)
+        Ok(_) => pass
+        Err(_) => return Err(SshdError.Failed("create the scratch directory"))
+    let key_path: String = path_join(dir.as_view(), "host_ed25519")
+    let key_args: [7]StrView = ["-q", "-t", "ed25519", "-N", "", "-f", key_path.as_view()]
+    match exec_capture(keygen.as_view(), @key_args, span_empty<StrView>(), "")
+        Ok(captured) =>
+            if captured.status.exit_code != 0
+                remove_dir_all(dir.as_view())
+                return Err(SshdError.Failed("generate the host key"))
+        Err(_) =>
+            remove_dir_all(dir.as_view())
+            return Err(SshdError.Failed("run ssh-keygen"))
+    let pub_path: String = path_join(dir.as_view(), "host_ed25519.pub")
+    let host_key_line: String = match read_file(pub_path.as_view())
+        Ok(text) => text
+        Err(_) =>
+            remove_dir_all(dir.as_view())
+            return Err(SshdError.Failed("read the host key"))
+    let port: i32 = match free_port()
+        Ok(p) => p
+        Err(e) =>
+            remove_dir_all(dir.as_view())
+            return Err(e)
+    let config_path: String = path_join(dir.as_view(), "sshd_config")
+    var config: String = string_with_cap(512 + extra.len)
+    format_into(@&config, "ListenAddress 127.0.0.1\nPort {port}\nHostKey {key_path.as_view()}\nPidFile none\nUsePAM no\nStrictModes no\nUseDNS no\nPermitRootLogin no\nLogLevel ERROR\n{extra}")
+    match write_file(config_path.as_view(), config.as_view())
+        Ok(_) => pass
+        Err(_) =>
+            remove_dir_all(dir.as_view())
+            return Err(SshdError.Failed("write the sshd config"))
+    # `-D` keeps sshd in the foreground and writes no pid file; take the
+    # backgrounded pid from the shell.
+    var start: String = string_with_cap(256)
+    format_into(@&start, "{sshd.as_view()} -D -e -f {config_path.as_view()} >/dev/null 2>&1 & echo $! > {dir.as_view()}/sshd.pid")
+    let running: Sshd = Sshd { dir: dir, port: port, host_key_line: host_key_line }
+    if not shell(start.as_view())
+        return Err(SshdError.Failed("start sshd"))
+    if not wait_for_listener(port)
+        return Err(SshdError.Failed("sshd never listened"))
+    Ok(running)

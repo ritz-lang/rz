@@ -1,0 +1,313 @@
+# projects/ssh/src/connect.ritz - opening a connection on Linux
+#
+# Resolves the target's host, connects over TCP, runs the transport to its
+# first NEWKEYS over the socket, and settles the server's host key against
+# known_hosts under the target's checking policy: an unknown key is refused,
+# asked about or recorded; a changed or revoked one is always refused, even
+# with checking off, which is stricter than OpenSSH's `no`. Every failure
+# comes back as a ConnectError whose text is what OpenSSH prints for it.
+
+import cryptosec.crypto_error { CryptoError }
+import ritzlib.errno { Errno }
+import ritzlib.fs { is_dir, mkdir, path_dirname, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net { Socket, socket_tcp }
+import ritzlib.net_addr { IpAddr, SocketAddr }
+import ritzlib.option { Option }
+import ritzlib.random { random_fill }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.timer { now_millis }
+import ritzlib.tty { is_terminal }
+
+import dns.system { lookup_host }
+import ssh.known_hosts { ParseResult, parse }
+import ssh.known_hosts_write {
+    HostKey, HostKeyAction, HostKeyState, Layout, append_file, known_host_name
+}
+import ssh.target { Target }
+import ssh.transport { HostPolicy, Rng, Transport, TransportError, TransportEvent, start }
+import ssh.transport.hostkey { key_algorithm }
+import ssh.trust {
+    ASK_AGAIN, TrustAnswer, added_notice, changed_warning, trust_question,
+    unknown_refusal
+}
+
+import terminal { read_line }
+
+# How long a key exchange may wait for the server's next bytes.
+const KEX_READ_TIMEOUT_MS: i32 = 30000
+const READ_CHUNK: i64 = 16384
+# 0700: OpenSSH's mode for a ~/.ssh it creates.
+const SSH_DIR_MODE: i32 = 448
+const STDIN: i32 = 0
+const VERIFICATION_FAILED: StrView = "Host key verification failed.\n"
+
+# The system CSPRNG, for a real connection.
+pub struct SystemRng
+
+impl Rng for SystemRng
+    fn fill(self: @&SystemRng, buf: [u8]) -> Result<(), CryptoError>
+        match random_fill(buf)
+            Ok(_) => Ok(())
+            Err(_) => Err(CryptoError.RandomFailed)
+
+# Why no connection was made. Each payload is the whole message to print,
+# in OpenSSH's words, ending in a newline.
+pub enum ConnectError
+    Resolve(String)             # the host does not resolve
+    Unreachable(String)         # no address accepted the connection
+    Closed(String)              # the server hung up or went quiet
+    Protocol(String)            # the transport refused the server
+    HostKey(String)             # the host key was refused
+    KnownHosts(String)          # known_hosts could not be read or written
+
+impl ConnectError
+    # The message to print.
+    pub fn describe(self: ConnectError) -> String
+        match self
+            Resolve(text) => text
+            Unreachable(text) => text
+            Closed(text) => text
+            Protocol(text) => text
+            HostKey(text) => text
+            KnownHosts(text) => text
+
+# The user's known_hosts file, parsed. The transport checks every key
+# exchange's host key against it, so it must outlive the Connection.
+pub struct KnownHosts
+    text: String
+    parsed: ParseResult
+
+# The known_hosts file at `path`; a missing file knows no hosts.
+pub fn load_known_hosts(path: StrView) -> Result<KnownHosts, ConnectError>
+    let text: String = match read_file(path)
+        Ok(t) => t
+        Err(e) =>
+            match e
+                Errno.NoEnt => string_new()
+                _ =>
+                    var out: String = string_new()
+                    format_into(@&out, "ssh: cannot read {path}: {e.message()}\n")
+                    return Err(ConnectError.KnownHosts(out))
+    let parsed: ParseResult = parse(text.as_view())
+    Ok(KnownHosts { text: text, parsed: parsed })
+
+# An open connection whose first key exchange is done.
+pub struct Connection
+    socket: Socket
+    transport: Transport<SystemRng>
+    address: SocketAddr
+
+impl Drop for Connection
+    fn drop(self: @&Connection)
+        match self.socket.close()
+            Ok(_) => pass
+            Err(_) => pass
+
+impl Connection
+    # The server's identification line, for -v.
+    pub fn server_identification(self: @Connection) -> StrView
+        self.transport.server_identification()
+
+# A connected socket and the address it reached.
+struct Opened
+    socket: Socket
+    address: SocketAddr
+
+# Connect to `target` and complete the first key exchange. `known` is the
+# target's known_hosts, which must outlive the Connection.
+pub fn connect(target: @Target, known: @KnownHosts) -> Result<Connection, ConnectError>
+    let opened: Opened = open_socket(target)?
+    var socket: Socket = opened.socket
+    match socket.set_io_timeout(KEX_READ_TIMEOUT_MS)
+        Ok(_) => pass
+        Err(e) =>
+            close_quietly(@&socket)
+            return Err(unreachable(target, e))
+    let policy: HostPolicy = HostPolicy.Pinned {
+        host: target.host,
+        port: target.port,
+        entries: @known.parsed.entries
+    }
+    let started: Result<Transport<SystemRng>, TransportError> = start(SystemRng {}, policy, now_millis())
+    var connection: Connection = match started
+        Ok(t) => Connection { socket: socket, transport: t, address: opened.address }
+        Err(e) =>
+            close_quietly(@&socket)
+            return Err(protocol(e))
+    exchange_keys(@&connection, target)?
+    Ok(connection)
+
+fn close_quietly(socket: @&Socket)
+    match socket.close()
+        Ok(_) => pass
+        Err(_) => pass
+
+# The first address of `target.host` that accepts a TCP connection.
+fn open_socket(target: @Target) -> Result<Opened, ConnectError>
+    let addresses: Vec<IpAddr> = match lookup_host(target.host)
+        Ok(found) => found
+        Err(e) =>
+            var out: String = string_new()
+            format_into(@&out, "ssh: Could not resolve hostname {target.host}: {e.describe().as_view()}\n")
+            return Err(ConnectError.Resolve(out))
+    var last: Option<Errno> = None
+    for i in 0..addresses.len
+        let address: SocketAddr = SocketAddr.new(addresses[i], target.port as u16)
+        if target.verbosity > 0
+            eprint("debug1: Connecting to {target.host} [{addresses[i].to_string().as_view()}] port {target.port}.\n")
+        match socket_tcp()
+            Ok(fresh) =>
+                var socket: Socket = fresh
+                match socket.connect_to(@address)
+                    Ok(_) =>
+                        if target.verbosity > 0
+                            eprint("debug1: Connection established.\n")
+                        return Ok(Opened { socket: socket, address: address })
+                    Err(e) =>
+                        last = Some(e)
+                        close_quietly(@&socket)
+            Err(e) => last = Some(e)
+    match last
+        Some(e) => Err(unreachable(target, e))
+        None =>
+            var out: String = string_new()
+            format_into(@&out, "ssh: Could not resolve hostname {target.host}: no addresses\n")
+            Err(ConnectError.Resolve(out))
+
+fn unreachable(target: @Target, e: Errno) -> ConnectError
+    var out: String = string_new()
+    format_into(@&out, "ssh: connect to host {target.host} port {target.port}: {e.message()}\n")
+    ConnectError.Unreachable(out)
+
+fn protocol(e: TransportError) -> ConnectError
+    var out: String = string_new()
+    format_into(@&out, "ssh: {e.describe()}\n")
+    ConnectError.Protocol(out)
+
+fn closed_by(target: @Target, why: StrView) -> ConnectError
+    var out: String = string_new()
+    format_into(@&out, "Connection closed by {target.host} port {target.port}: {why}\n")
+    ConnectError.Closed(out)
+
+# Shuttle bytes between the socket and the transport until the keys are
+# established, settling the host key when the transport reports it unknown.
+fn exchange_keys(c: @&Connection, target: @Target) -> Result<(), ConnectError>
+    loop
+        let out: Vec<u8> = c.transport.take_output()
+        if out.len() > 0
+            match c.socket.send_all(span_from_vec<u8>(@out))
+                Ok(_) => pass
+                Err(e) => return Err(closed_by(target, e.message()))
+        if c.transport.established()
+            return Ok(())
+        var buf: Vec<u8> = vec_new<u8>()
+        match c.socket.recv_into(@&buf, READ_CHUNK)
+            Ok(read) =>
+                if read == 0
+                    return Err(closed_by(target, "the server closed the connection"))
+            Err(e) => return Err(closed_by(target, e.message()))
+        c.transport.feed(span_from_vec<u8>(@buf))
+        match c.transport.advance(now_millis())
+            Ok(_) => pass
+            Err(e) => return Err(transport_refusal(e, target))
+        settle_events(c, target)?
+
+# The message for a transport failure; a host-key one in OpenSSH's words.
+fn transport_refusal(e: TransportError, target: @Target) -> ConnectError
+    let host: String = known_host_name(target.host, target.port)
+    let path: StrView = target.known_hosts.as_view()
+    match e
+        HostKeyMismatch(line) =>
+            ConnectError.HostKey(changed_warning(host.as_view(), path, line))
+        HostKeyRevoked(line) =>
+            var out: String = string_new()
+            format_into(@&out, "Host key for {host.as_view()} is marked as revoked in {path}:{line}.\n{VERIFICATION_FAILED}")
+            ConnectError.HostKey(out)
+        _ => protocol(e)
+
+# Act on what the transport reported: an unknown key is settled by policy,
+# a disconnect ends the attempt.
+fn settle_events(c: @&Connection, target: @Target) -> Result<(), ConnectError>
+    loop
+        match c.transport.next()
+            Some(event) =>
+                match event
+                    TransportEvent.HostKeyUnknown(fingerprint, key) =>
+                        settle_unknown_key(target, fingerprint.as_view(), span_from_vec<u8>(@key))?
+                    TransportEvent.Disconnected(_, description) =>
+                        return Err(closed_by(target, description.as_view()))
+                    TransportEvent.VersionExchanged => pass
+                    TransportEvent.KeyEstablished => pass
+                    TransportEvent.NeedRekey => pass
+                    TransportEvent.Packet(_, _) => pass
+            None => return Ok(())
+
+# Refuse, ask about or record a key known_hosts has no entry for.
+fn settle_unknown_key(target: @Target, fingerprint: StrView, key: [u8]) -> Result<(), ConnectError>
+    let host: String = known_host_name(target.host, target.port)
+    let key_type: StrView = match key_algorithm(key)
+        Ok(name) => name
+        Err(e) =>
+            var out: String = string_new()
+            format_into(@&out, "ssh: {e.describe()}\n")
+            return Err(ConnectError.Protocol(out))
+    var action: HostKeyAction = HostKeyState.Unknown.action(target.checking, false)
+    if action == HostKeyAction.Prompt
+        if ask_trust(target, host.as_view(), key_type, fingerprint)
+            action = HostKeyState.Unknown.action(target.checking, true)
+        else
+            return Err(ConnectError.HostKey(String.from(VERIFICATION_FAILED)))
+    match action
+        Accept => Ok(())
+        Append => record_key(target, host.as_view(), key_type, key)
+        Reject => Err(ConnectError.HostKey(unknown_refusal(host.as_view(), key_type)))
+        Prompt => Err(ConnectError.HostKey(String.from(VERIFICATION_FAILED)))
+        AcceptChanged => Ok(())
+
+# Ask whether to trust the key; false when no one can answer: BatchMode, or
+# stdin not a terminal, or stdin closed.
+fn ask_trust(target: @Target, host: StrView, key_type: StrView, fingerprint: StrView) -> bool
+    if target.batch or not is_terminal(STDIN)
+        return false
+    let question: String = trust_question(host, key_type, fingerprint)
+    eprint("{question.as_view()}")
+    loop
+        match read_line()
+            Some(line) =>
+                match TrustAnswer.read(line.as_view(), fingerprint)
+                    Yes => return true
+                    No => return false
+                    Unclear => eprint("{ASK_AGAIN}")
+            None => return false
+
+# Append the key to known_hosts, creating a missing parent directory 0700
+# as OpenSSH does for ~/.ssh.
+fn record_key(target: @Target, host: StrView, key_type: StrView, key: [u8]) -> Result<(), ConnectError>
+    let path: StrView = target.known_hosts.as_view()
+    let dir: StrView = path_dirname(path)
+    if dir.len > 0 and not is_dir(dir)
+        match mkdir(dir, SSH_DIR_MODE)
+            Ok(_) => pass
+            Err(e) => return Err(known_hosts_failed(path, e.message()))
+    let entry: HostKey = HostKey {
+        host: target.host,
+        port: target.port,
+        key_type: key_type,
+        key: key,
+        comment: ""
+    }
+    match append_file(path, @entry, Layout.Plain)
+        Ok(_) =>
+            let notice: String = added_notice(host, key_type)
+            eprint("{notice.as_view()}")
+            Ok(())
+        Err(e) => Err(known_hosts_failed(path, e.describe().as_view()))
+
+fn known_hosts_failed(path: StrView, why: StrView) -> ConnectError
+    var out: String = string_new()
+    format_into(@&out, "ssh: cannot record the host key in {path}: {why}\n")
+    ConnectError.KnownHosts(out)
