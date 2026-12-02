@@ -1,0 +1,91 @@
+# lib/client.ritz - the application side of the resolver capability
+#
+# A process resolves names by asking resolvd over the resolver capability it
+# was spawned with (projects/harland/docs/DNS.md).  ResolverChannel is that
+# capability's seam: it carries one question to resolvd and brings back its
+# answer or its ResolveError.  The client profile is the channel's, fixed by
+# whoever granted it; nothing here can name or widen it.  A literal address
+# is its own answer and never leaves the process.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { IpAddr, Ipv4Addr, Ipv6Addr }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
+
+import lib.protocol { Response, decode_response }
+import lib.resolver { ResolveError }
+import lib.types { Message, RecordType }
+import lib.wire { parse_message }
+
+# One question to resolvd and its reply, under the channel's profile.  The
+# answer is resolvd's message, owned by the caller.  A failure is resolvd's
+# ResolveError, NoResolver when the process holds no resolver capability,
+# or Unavailable when the service did not answer.
+pub trait ResolverChannel
+    fn query(self: @&Self, name: StrView, qtype: RecordType) -> Result<Message, ResolveError>
+
+# `name` as an address when it is an IPv4 or IPv6 literal, else None: a
+# literal is its own answer and needs no resolver.
+pub fn literal_address(name: StrView) -> Option<IpAddr>
+    match IpAddr.parse(name)
+        Ok(ip) => Some(ip)
+        Err(_) => None
+
+# What resolvd's `response` means to the caller: its answer parsed, or its
+# failure.  Denied is Refused, since the channel's profile may not ask the
+# name; BadRequest and an answer that does not parse are Malformed.
+pub fn response_result(response: Response) -> Result<Message, ResolveError>
+    match response
+        Answer(packet) =>
+            match parse_message(span_from_vec<u8>(@packet))
+                Ok(m) => Ok(m)
+                Err(_) => Err(ResolveError.Malformed)
+        Failed(e) => Err(e)
+        Denied => Err(ResolveError.Refused)
+        BadRequest => Err(ResolveError.Malformed)
+
+# What the reply bytes resolvd sent mean to the caller: response_result of
+# the Response they hold, or Unavailable when they hold none.
+pub fn reply_result(reply: [u8]) -> Result<Message, ResolveError>
+    match decode_response(reply)
+        Ok(response) => response_result(response)
+        Err(_) => Err(ResolveError.Unavailable)
+
+# The addresses `name` resolves to over `channel`: every A answer, then every
+# AAAA.  A literal IPv4 or IPv6 address is returned as itself and the channel
+# is not asked.  Err(NoData) when the name has neither type; otherwise the
+# first failure the channel reports, except that an AAAA failure after A
+# answers keeps the A answers.
+pub fn resolve_over<Ch: ResolverChannel>(
+    channel: @&Ch, name: StrView
+) -> Result<Vec<IpAddr>, ResolveError>
+    var ips: Vec<IpAddr> = vec_new<IpAddr>()
+    match literal_address(name)
+        Some(ip) =>
+            ips.push(ip)
+            return Ok(ips)
+        None => pass
+    match channel.query(name, RecordType.A)
+        Ok(m) => push_addresses(@&ips, @m)
+        Err(e) =>
+            match e
+                NoData => pass
+                _ => return Err(e)
+    match channel.query(name, RecordType.Aaaa)
+        Ok(m) => push_addresses(@&ips, @m)
+        Err(e) =>
+            if ips.len == 0
+                return Err(e)
+    if ips.len == 0
+        return Err(ResolveError.NoData)
+    Ok(ips)
+
+# Append every A and AAAA answer in `m` to `ips`, in answer order.
+fn push_addresses(ips: @&Vec<IpAddr>, m: @Message)
+    for i in 0..m.answers.len
+        match m.answers[i].rdata
+            A(v4) => ips.push(IpAddr.V4(Ipv4Addr.from_octets([v4.a, v4.b, v4.c, v4.d])))
+            Aaaa(v6) => ips.push(IpAddr.V6(Ipv6Addr.from_bytes(v6.bytes)))
+            _ => pass

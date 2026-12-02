@@ -1,0 +1,297 @@
+# test/test_client.ritz - the application side of the resolver capability
+#
+# A literal address answers without asking resolvd; a name asks the channel
+# for A then AAAA and returns every address; resolvd's failures, NoResolver
+# and Unavailable among them, reach the caller unchanged.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { IpAddr, Ipv4Addr, Ipv6Addr }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
+
+import lib.client { literal_address, reply_result, resolve_over, response_result }
+import lib.protocol { Response, encode_response }
+import lib.resolver { ResolveError }
+import lib.types { Ipv6, TYPE_A }
+
+import test.support.fake_channel { FakeChannel, fake_channel }
+import test.support.fake_dns { ip4 }
+import test.support.packets { answer_packet }
+
+# The addresses `channel` resolves `name` to. Fails the calling test on Err.
+[[test_helper]]
+fn resolved(channel: @&FakeChannel, name: StrView) -> Vec<IpAddr>
+    match resolve_over(channel, name)
+        Ok(ips) => ips
+        Err(_) =>
+            assert false, "the name resolves"
+            vec_new<IpAddr>()
+
+# The error `channel` gives for `name`. Fails the calling test on Ok.
+[[test_helper]]
+fn refused(channel: @&FakeChannel, name: StrView) -> ResolveError
+    match resolve_over(channel, name)
+        Ok(_) =>
+            assert false, "the name does not resolve"
+            ResolveError.Malformed
+        Err(e) => e
+
+# True when `ip` is the IPv4 address `text`.
+fn is_v4(ip: @IpAddr, text: StrView) -> bool
+    match Ipv4Addr.parse(text)
+        Ok(want) => ip.equals(@IpAddr.V4(want))
+        Err(_) => false
+
+# True when `ip` is the IPv6 address `text`.
+fn is_v6(ip: @IpAddr, text: StrView) -> bool
+    match Ipv6Addr.parse(text)
+        Ok(want) => ip.equals(@IpAddr.V6(want))
+        Err(_) => false
+
+# ::1 as the codec holds it.
+fn loopback_v6() -> Ipv6
+    var bytes: [16]u8 = [0; 16]
+    bytes[15] = 1
+    Ipv6 { bytes: bytes }
+
+# ----------------------------------------------------------------------------
+# Literal addresses
+# ----------------------------------------------------------------------------
+
+[[test]]
+fn test_resolve_literal_address_answers_without_asking_resolvd() -> i32
+    var channel: FakeChannel = fake_channel()
+    let v4: Vec<IpAddr> = resolved(@&channel, "10.0.2.2")
+    assert v4.len == 1
+    assert is_v4(@v4[0], "10.0.2.2"), "the literal itself"
+    let v6: Vec<IpAddr> = resolved(@&channel, "fe80::1")
+    assert v6.len == 1
+    assert is_v6(@v6[0], "fe80::1"), "the literal itself"
+    assert channel.ask_count() == 0, "resolvd was never asked"
+    0
+
+[[test]]
+fn test_resolve_literal_address_needs_no_resolver_capability() -> i32
+    var channel: FakeChannel = fake_channel()
+    channel.fail_v4(ResolveError.NoResolver)
+    channel.fail_v6(ResolveError.NoResolver)
+    let ips: Vec<IpAddr> = resolved(@&channel, "10.0.2.2")
+    assert ips.len == 1
+    assert is_v4(@ips[0], "10.0.2.2"), "the literal itself"
+    0
+
+[[test]]
+fn test_resolve_near_literal_is_a_name() -> i32
+    var channel: FakeChannel = fake_channel()
+    channel.serve_v4(ip4(192, 0, 2, 7))
+    let ips: Vec<IpAddr> = resolved(@&channel, "10.0.2")
+    assert ips.len == 1
+    assert is_v4(@ips[0], "192.0.2.7"), "three octets are a name, asked of resolvd"
+    assert channel.ask_count() == 2, "A and AAAA were asked"
+    0
+
+# ----------------------------------------------------------------------------
+# Names
+# ----------------------------------------------------------------------------
+
+[[test]]
+fn test_resolve_name_returns_v4_then_v6() -> i32
+    var channel: FakeChannel = fake_channel()
+    channel.serve_v4(ip4(192, 0, 2, 1))
+    channel.serve_v4(ip4(192, 0, 2, 2))
+    channel.serve_v6(loopback_v6())
+    let ips: Vec<IpAddr> = resolved(@&channel, "www.example.test")
+    assert ips.len == 3
+    assert is_v4(@ips[0], "192.0.2.1"), "first A"
+    assert is_v4(@ips[1], "192.0.2.2"), "second A"
+    assert is_v6(@ips[2], "::1"), "then AAAA"
+    0
+
+[[test]]
+fn test_resolve_name_with_only_v6_skips_v4_nodata() -> i32
+    var channel: FakeChannel = fake_channel()
+    channel.serve_v6(loopback_v6())
+    let ips: Vec<IpAddr> = resolved(@&channel, "v6only.example.test")
+    assert ips.len == 1
+    assert is_v6(@ips[0], "::1"), "the AAAA answer"
+    0
+
+[[test]]
+fn test_resolve_name_with_no_address_is_nodata() -> i32
+    var channel: FakeChannel = fake_channel()
+    match refused(@&channel, "empty.example.test")
+        NoData => pass
+        _ =>
+            assert false, "NoData"
+    0
+
+[[test]]
+fn test_resolve_v4_failure_reaches_the_caller() -> i32
+    var channel: FakeChannel = fake_channel()
+    channel.fail_v4(ResolveError.NxDomain)
+    channel.serve_v6(loopback_v6())
+    match refused(@&channel, "gone.example.test")
+        NxDomain => pass
+        _ =>
+            assert false, "NXDOMAIN, not the AAAA answer"
+    assert channel.ask_count() == 1, "AAAA is not asked after NXDOMAIN"
+    0
+
+[[test]]
+fn test_resolve_v6_failure_after_v4_nodata_reaches_the_caller() -> i32
+    var channel: FakeChannel = fake_channel()
+    channel.fail_v6(ResolveError.Refused)
+    match refused(@&channel, "corp.example.test")
+        Refused => pass
+        _ =>
+            assert false, "the AAAA refusal"
+    0
+
+[[test]]
+fn test_resolve_v6_failure_after_v4_answer_keeps_v4() -> i32
+    var channel: FakeChannel = fake_channel()
+    channel.serve_v4(ip4(192, 0, 2, 9))
+    channel.fail_v6(ResolveError.Timeout)
+    let ips: Vec<IpAddr> = resolved(@&channel, "slow6.example.test")
+    assert ips.len == 1
+    assert is_v4(@ips[0], "192.0.2.9"), "the A answer stands"
+    0
+
+[[test]]
+fn test_resolve_without_capability_is_no_resolver() -> i32
+    var channel: FakeChannel = fake_channel()
+    channel.fail_v4(ResolveError.NoResolver)
+    match refused(@&channel, "www.example.test")
+        NoResolver => pass
+        _ =>
+            assert false, "NoResolver"
+    0
+
+[[test]]
+fn test_resolve_unavailable_service_is_reported() -> i32
+    var channel: FakeChannel = fake_channel()
+    channel.fail_v4(ResolveError.Unavailable)
+    match refused(@&channel, "www.example.test")
+        Unavailable => pass
+        _ =>
+            assert false, "Unavailable"
+    0
+
+[[test]]
+fn test_resolve_error_describes_the_client_failures() -> i32
+    let none: ResolveError = ResolveError.NoResolver
+    let gone: ResolveError = ResolveError.Unavailable
+    assert none.describe().len() > 0, "NoResolver"
+    assert gone.describe().len() > 0, "Unavailable"
+    0
+
+# ----------------------------------------------------------------------------
+# Literal detection and resolvd's responses
+# ----------------------------------------------------------------------------
+
+[[test]]
+fn test_literal_address_is_some_only_for_an_ip_literal() -> i32
+    match literal_address("10.0.2.2")
+        Some(ip) =>
+            assert is_v4(@ip, "10.0.2.2"), "the IPv4 literal"
+        None =>
+            assert false, "10.0.2.2 is a literal"
+    match literal_address("::1")
+        Some(ip) =>
+            assert is_v6(@ip, "::1"), "the IPv6 literal"
+        None =>
+            assert false, "::1 is a literal"
+    assert literal_address("example.test").is_none(), "a name"
+    assert literal_address("10.0.2").is_none(), "three octets"
+    assert literal_address("").is_none(), "empty"
+    0
+
+[[test]]
+fn test_response_answer_is_the_parsed_message() -> i32
+    let rdata: [4]u8 = [192, 0, 2, 5]
+    let packet: Vec<u8> = answer_packet(TYPE_A, @rdata)
+    match response_result(Response.Answer(packet))
+        Ok(m) =>
+            assert m.answers.len == 1
+        Err(_) =>
+            assert false, "an answer parses"
+    0
+
+[[test]]
+fn test_response_answer_that_does_not_parse_is_malformed() -> i32
+    var junk: Vec<u8> = vec_new<u8>()
+    junk.push(1)
+    match response_result(Response.Answer(junk))
+        Ok(_) =>
+            assert false, "one byte is no DNS message"
+        Err(e) =>
+            match e
+                Malformed => pass
+                _ =>
+                    assert false, "Malformed"
+    0
+
+[[test]]
+fn test_response_failed_is_resolvds_error() -> i32
+    match response_result(Response.Failed(ResolveError.NxDomain))
+        Ok(_) =>
+            assert false, "a failure"
+        Err(e) =>
+            match e
+                NxDomain => pass
+                _ =>
+                    assert false, "resolvd's NxDomain"
+    0
+
+[[test]]
+fn test_response_denied_is_refused() -> i32
+    match response_result(Response.Denied)
+        Ok(_) =>
+            assert false, "a refusal"
+        Err(e) =>
+            match e
+                Refused => pass
+                _ =>
+                    assert false, "the profile refused it"
+    0
+
+[[test]]
+fn test_response_bad_request_is_malformed() -> i32
+    match response_result(Response.BadRequest)
+        Ok(_) =>
+            assert false, "a failure"
+        Err(e) =>
+            match e
+                Malformed => pass
+                _ =>
+                    assert false, "Malformed"
+    0
+
+[[test]]
+fn test_reply_result_decodes_resolvds_bytes() -> i32
+    match encode_response(@Response.Failed(ResolveError.NoData))
+        Ok(bytes) =>
+            match reply_result(span_from_vec<u8>(@bytes))
+                Ok(_) =>
+                    assert false, "a failure"
+                Err(e) =>
+                    match e
+                        NoData => pass
+                        _ =>
+                            assert false, "NoData"
+        Err(_) =>
+            assert false, "the response encodes"
+    0
+
+[[test]]
+fn test_reply_result_of_bytes_that_are_no_response_is_unavailable() -> i32
+    let junk: [3]u8 = [0xFF, 0xFF, 0xFF]
+    match reply_result(@junk)
+        Ok(_) =>
+            assert false, "junk is no answer"
+        Err(e) =>
+            match e
+                Unavailable => pass
+                _ =>
+                    assert false, "Unavailable"
+    0

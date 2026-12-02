@@ -1,0 +1,83 @@
+# confine: run a command with a narrower resolver capability, or none
+#
+#   confine --resolver PROFILE -- CMD [ARGS...]
+#   confine --no-resolver -- CMD [ARGS...]
+#
+# confine narrows its own resolver capability with ResolverNarrow (239),
+# then runs CMD, which inherits what is left. A narrowed capability can be
+# kept or dropped but never widened, so CMD and everything it spawns stay
+# inside PROFILE. The exit status is CMD's; confine's own failures are
+# EXIT_USAGE and EXIT_REFUSED.
+
+import ritzlib.argspec { ArgSpec, ParsedArgs }
+import ritzlib.command { Child, Command, command, find_command }
+import ritzlib.errno { errno_from_raw }
+import ritzlib.span { Span }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.sys { syscall1, SYS_RESOLVER_NARROW }
+
+import driver_abi.resolver { RESOLVER_NARROW_DROP }
+import dns.resolve_toml { CONFIG_PATH, ResolveFile, load_resolve_file }
+import confine_cli { Narrowing, Plan, plan_of, profile_id, spec }
+
+const EXIT_USAGE: i32 = 125             # the command line makes no plan
+const EXIT_REFUSED: i32 = 126           # the narrowing or the spawn failed
+
+# Report `why` on stderr and return `status`.
+fn fail(why: StrView, status: i32) -> i32
+    eprint("confine: {why}\n")
+    status
+
+# The id `profile` names, through /etc/resolve.toml when it is a name.
+fn id_of(profile: StrView) -> Result<u32, String>
+    let file: ResolveFile = match load_resolve_file(CONFIG_PATH)
+        Ok(f) => f
+        Err(e) => return Err(e.describe())
+    match profile_id(@file, profile)
+        Some(id) => Ok(id)
+        None =>
+            var why: String = String.new()
+            format_into(@&why, "no profile '{profile}' in {CONFIG_PATH}")
+            Err(why)
+
+# Narrow this process's resolver capability as `narrowing` says.
+fn narrow(narrowing: Narrowing) -> Result<(), String>
+    let arg: i64 = match narrowing
+        Drop => RESOLVER_NARROW_DROP as i64
+        ToProfile(profile) => id_of(profile)? as i64
+    let rc: i64 = syscall1(SYS_RESOLVER_NARROW, arg)
+    if rc < 0
+        var why: String = String.new()
+        let reason: StrView = errno_from_raw(rc as i32).message()
+        format_into(@&why, "cannot narrow the resolver capability: {reason}")
+        return Err(why)
+    Ok(())
+
+# Run `argv` and wait for it; its exit status.
+fn run(argv: Span<StrView>) -> i32
+    let path: String = match find_command(argv[0])
+        Some(p) => p
+        None => return fail("command not found", EXIT_REFUSED)
+    let cmd: Command = command(path.as_view(), argv)
+    var child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(e) => return fail(e.message(), EXIT_REFUSED)
+    match child.wait()
+        Ok(status) => status
+        Err(e) => fail(e.message(), EXIT_REFUSED)
+
+# The tool's entry point.
+pub fn main(args: Span<StrView>) -> i32
+    let arg_spec: ArgSpec = spec()
+    let parsed: ParsedArgs = match arg_spec.parse(args.from(1))
+        Ok(p) => p
+        Err(e) =>
+            arg_spec.error_print(@e)
+            return EXIT_USAGE
+    let plan: Plan = match plan_of(@parsed)
+        Ok(p) => p
+        Err(e) => return fail(e.describe(), EXIT_USAGE)
+    match narrow(plan.narrowing)
+        Ok(_) => run(plan.command)
+        Err(why) => fail(why.as_view(), EXIT_REFUSED)
