@@ -1,0 +1,213 @@
+# projects/ssh/lib/client.ritz - the client above the transport and userauth
+#
+# One connection, driven without I/O: `feed` takes the bytes that arrived,
+# `advance` runs the transport and the userauth state machine as far as the
+# buffered data allows, and `take_output` drains what the socket should send.
+# The driver owns the socket and the clock; this type owns only protocol
+# state, so a test drives a whole login with scripted bytes.
+#
+# After the key exchange the client requests `ssh-userauth`, probes with
+# `none`, and tries the identities in order until the server accepts one or
+# they run out. Banners and EXT_INFO `server-sig-algs` are surfaced as events
+# for the driver to print or act on.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import ssh.agent { Agent }
+import ssh.transport {
+    HostPolicy, Rng, Transport, TransportError, TransportEvent, start
+}
+import ssh.userauth {
+    AuthClient, AuthEvent, AuthIdentity, SERVICE_CONNECTION, UserauthError, auth_new
+}
+
+# What the client learns from the server that its driver reports.
+pub enum ClientEvent
+    HostKeyUnknown(String)       # first contact: the key's fingerprint
+    Banner(String)               # SSH_MSG_USERAUTH_BANNER, print on stderr
+    ServerSigAlgs(String)        # RFC 8308 server-sig-algs name-list
+    Authenticated
+    Failed
+        methods: String          # methods the server still offered
+        partial: bool
+    Disconnected
+        reason: u32
+        description: String
+
+# Why the client could not continue.
+pub enum ClientError
+    Transport(TransportError)
+    Userauth(UserauthError)
+    NoSessionId                  # the transport finished KEX without one
+
+impl ClientError
+    # A short message a caller can print, without key material.
+    pub fn describe(self: ClientError) -> String
+        var out: String = string_new()
+        match self
+            Transport(error) => out.push_str(error.describe())
+            Userauth(error) =>
+                let message: String = error.describe()
+                out.push_string(@message)
+            NoSessionId => out.push_str("the key exchange produced no session id")
+        out
+
+enum ClientPhase
+    Handshake
+    Auth
+    Done
+
+# One client connection's protocol state.
+pub struct Client<R: Rng, A: Agent>
+    transport: Transport<R>
+    auth: AuthClient<A>
+    phase: ClientPhase
+    events: Vec<ClientEvent>
+
+# Start a connection: queue the version line and KEXINIT, and prepare to
+# authenticate as `user` with `identities`, signing through `agent`.
+pub fn client_new<R: Rng, A: Agent>(
+    rng: R,
+    policy: HostPolicy,
+    now_ms: i64,
+    user: StrView,
+    identities: Vec<AuthIdentity>,
+    agent: A
+) -> Result<Client<R, A>, ClientError>
+    let transport: Transport<R> = match start(rng, policy, now_ms)
+        Ok(value) => value
+        Err(error) => return Err(ClientError.Transport(error))
+    Ok(Client {
+        transport: transport,
+        auth: auth_new(agent, user, SERVICE_CONNECTION, identities),
+        phase: ClientPhase.Handshake,
+        events: vec_new<ClientEvent>()
+    })
+
+impl<R: Rng, A: Agent> Client<R, A>
+    # Append bytes that arrived from the socket.
+    pub fn feed(self: @&Client<R, A>, input: [u8])
+        self.transport.feed(input)
+
+    # Bytes to send, moved out of the client.
+    pub fn take_output(self: @&Client<R, A>) -> Vec<u8>
+        self.transport.take_output()
+
+    # The next completed event, or None.
+    pub fn next_event(self: @&Client<R, A>) -> Option<ClientEvent>
+        if self.events.is_empty()
+            return None
+        Some(self.events.remove(0))
+
+    # True once authentication ended or the connection failed.
+    pub fn is_done(self: @Client<R, A>) -> bool
+        match self.phase
+            Done => true
+            Handshake | Auth => false
+
+    # True when the server accepted an authentication request.
+    pub fn authenticated(self: @Client<R, A>) -> bool
+        self.auth.succeeded()
+
+    # The server's `server-sig-algs`, once EXT_INFO has arrived.
+    pub fn server_sig_algs(self: @Client<R, A>) -> Option<StrView>
+        self.auth.server_sig_algs()
+
+    # Run as far as the buffered bytes allow.
+    pub fn advance(self: @&Client<R, A>, now_ms: i64) -> Result<(), ClientError>
+        match self.phase
+            Done => Ok(())
+            Handshake => self.advance_handshake(now_ms)
+            Auth => self.advance_auth(now_ms)
+
+    fn advance_handshake(self: @&Client<R, A>,
+                         now_ms: i64) -> Result<(), ClientError>
+        match self.transport.advance(now_ms)
+            Ok(_) => pass
+            Err(error) => return Err(ClientError.Transport(error))
+        loop
+            match self.transport.next()
+                Some(event) => match event
+                    TransportEvent.KeyEstablished =>
+                        if not self.transport.has_session()
+                            return Err(ClientError.NoSessionId)
+                        let session: [32]u8 = self.transport.session_identifier()
+                        self.auth.set_session_id(session)
+                        match self.auth.start()
+                            Ok(_) => pass
+                            Err(error) => return Err(ClientError.Userauth(error))
+                        self.phase = ClientPhase.Auth
+                    TransportEvent.HostKeyUnknown(fingerprint) =>
+                        self.events.push(ClientEvent.HostKeyUnknown(fingerprint))
+                    TransportEvent.Disconnected(reason, description) =>
+                        self.events.push(ClientEvent.Disconnected {
+                            reason: reason,
+                            description: description
+                        })
+                        self.phase = ClientPhase.Done
+                    TransportEvent.VersionExchanged => pass
+                    TransportEvent.NeedRekey => pass
+                    TransportEvent.Packet(_, _) => pass
+                None => break
+        self.pump_auth()
+
+    fn advance_auth(self: @&Client<R, A>, now_ms: i64) -> Result<(), ClientError>
+        match self.transport.advance(now_ms)
+            Ok(_) => pass
+            Err(error) => return Err(ClientError.Transport(error))
+        loop
+            match self.transport.next()
+                Some(event) => match event
+                    TransportEvent.Packet(message_type, payload) =>
+                        match self.auth.receive(message_type,
+                                                span_from_vec<u8>(@payload))
+                            Ok(_) => pass
+                            Err(error) => return Err(ClientError.Userauth(error))
+                    TransportEvent.HostKeyUnknown(fingerprint) =>
+                        self.events.push(ClientEvent.HostKeyUnknown(fingerprint))
+                    TransportEvent.Disconnected(reason, description) =>
+                        self.events.push(ClientEvent.Disconnected {
+                            reason: reason,
+                            description: description
+                        })
+                        self.phase = ClientPhase.Done
+                    TransportEvent.KeyEstablished => pass
+                    TransportEvent.NeedRekey => pass
+                    TransportEvent.VersionExchanged => pass
+                None => break
+        self.pump_auth()
+
+    # Move queued userauth messages through the transport and surface their
+    # events. Nothing is queued before the key exchange, so this is safe to
+    # call in any phase.
+    fn pump_auth(self: @&Client<R, A>) -> Result<(), ClientError>
+        loop
+            match self.auth.take_output()
+                Some(payload) =>
+                    match self.transport.send(span_from_vec<u8>(@payload))
+                        Ok(_) => pass
+                        Err(error) => return Err(ClientError.Transport(error))
+                None => break
+        loop
+            match self.auth.next_event()
+                Some(event) => match event
+                    AuthEvent.Banner(text) =>
+                        self.events.push(ClientEvent.Banner(text))
+                    AuthEvent.ServerSigAlgs(text) =>
+                        self.events.push(ClientEvent.ServerSigAlgs(text))
+                    AuthEvent.Succeeded =>
+                        self.events.push(ClientEvent.Authenticated)
+                    AuthEvent.Failed(methods, partial) =>
+                        self.events.push(ClientEvent.Failed {
+                            methods: methods,
+                            partial: partial
+                        })
+                None => break
+        if self.auth.is_done()
+            self.phase = ClientPhase.Done
+        Ok(())

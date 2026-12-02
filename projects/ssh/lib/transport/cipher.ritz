@@ -16,7 +16,6 @@
 import cryptosec.aes_gcm { Aes128Gcm, Aes256Gcm }
 import cryptosec.chacha20_poly1305_openssh { ChaCha20Poly1305Openssh }
 import cryptosec.crypto_error { CryptoError }
-import ritzlib.endian { endian_write_u64_be }
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -128,6 +127,15 @@ impl Direction
     pub fn block_size(self: @Direction) -> i64
         self.kind.block_size()
 
+    # The padding `payload_len` needs before sealing. AES-GCM leaves the
+    # length field in the clear, so only the encrypted part (padding length,
+    # payload and padding) is aligned; chacha20-poly1305 encrypts the length
+    # field too, so it is counted.
+    pub fn pad_len(self: @Direction, payload_len: i64) -> i64
+        match self.kind
+            Aes128Gcm | Aes256Gcm => aead_padding(payload_len, AES_BLOCK)
+            ChaCha20Poly1305 => padding_len(payload_len, CHACHA_BLOCK)
+
     # Zero the key in this copy. A caller that matched a direction out of a
     # field got a copy; wiping it keeps no key on the stack after the packet.
     pub fn wipe(self: @&Direction)
@@ -142,7 +150,7 @@ impl Direction
     # cipher's block size. Returns the bytes on the wire.
     pub fn seal(self: @Direction, seq: u64, payload: [u8],
                 padding: [u8]) -> Result<Vec<u8>, CipherError>
-        let pad_len: i64 = padding_len(payload.len, self.kind.block_size())
+        let pad_len: i64 = self.pad_len(payload.len)
         if padding.len != pad_len
             return Err(CipherError.BadPadding)
         let packet_length: i64 = 1 + payload.len + pad_len
@@ -287,12 +295,18 @@ impl Direction
         let payload: Vec<u8> = plaintext.slice(LENGTH_FIELD + 1, LENGTH_FIELD + 1 + payload_len)
         Ok(OpenOutcome.Packet { payload: payload, consumed: total })
 
-    # The AES-GCM nonce: the four-byte IV and the big-endian sequence number.
+    # The AES-GCM nonce: the 12-byte IV with its last 8 bytes incremented by
+    # the packet sequence number (RFC 5647 §7.1, OpenSSH's aes-gcm.c). The
+    # first four bytes stay fixed.
     fn nonce(self: @Direction, seq: u64) -> [12]u8
-        var out: [12]u8 = [0; 12]
-        for i in 0..4
-            out[i] = self.iv[i]
-        endian_write_u64_be(@out, 4, seq)
+        var out: [12]u8 = self.iv
+        var carry: u64 = seq
+        var i: i64 = 11
+        while i >= 4
+            let sum: u64 = (out[i] as u64) + (carry & 0xFF)
+            out[i] = (sum & 0xFF) as u8
+            carry = (carry >> 8) + (sum >> 8)
+            i -= 1
         out
 
     fn key16(self: @Direction) -> [16]u8
@@ -312,6 +326,15 @@ impl Direction
         for i in 0..64
             out[i] = self.key[i]
         out
+
+# Padding that aligns a sealed AES-GCM record: the length field is clear
+# AAD, so alignment starts at the padding-length byte.
+fn aead_padding(payload_len: i64, block: i64) -> i64
+    let used: i64 = 1 + payload_len
+    var pad: i64 = (block - (used % block)) % block
+    if pad < MIN_PADDING
+        pad += block
+    pad
 
 fn write_length(out: @&[4]u8, value: i64)
     out[0] = (value >> 24) as u8
