@@ -38,7 +38,7 @@ The cryptographic primitives (ChaCha20, Poly1305, X25519, Ed25519, AES, SHA-256/
 **File:** `tls13_record.ritz:148, 168, 172`
 **Severity:** HIGH — Remote exploitable
 
-`inner[1024]` receives decrypted TLS records up to 16,400 bytes. `ciphertext_len` comes directly from the wire record header and is bounded only by the TLS record size limit of 16,400 bytes. `aes128_gcm_decrypt` writes `inner_len` bytes into `inner`, which is only 1,024 bytes. Any TLS record larger than ~1,040 bytes will overflow this stack buffer.
+`inner[1024]` receives decrypted TLS records up to 16,400 bytes. `ciphertext_len` comes directly from the wire record header and is bounded only by the TLS record size limit of 16,400 bytes. `Aes128Gcm.open` (the record AEAD) writes `inner_len` bytes into `inner`, which is only 1,024 bytes. Any TLS record larger than ~1,040 bytes will overflow this stack buffer.
 
 **Fix:** Change to `var inner: [16400]u8` or add `if inner_len > 1024 { return -1 }` before the decrypt call.
 
@@ -55,8 +55,9 @@ The cryptographic primitives (ChaCha20, Poly1305, X25519, Ed25519, AES, SHA-256/
 
 ```ritz
 if cv.algorithm == SIG_RSA_PKCS1_SHA256
-    var hash: [32]u8
-    sha256(@content[0], pos as i64, @hash[0])
+    var h = Sha256.new()
+    h.update(span_from_ptr<u8>(@content[0], pos as i64))
+    var hash: [32]u8 = h.finish()
     # TODO: Call RSA verification
     # For now, return success placeholder
     return 0
@@ -164,14 +165,14 @@ Same as H-5 but for SHA-512 with 80 branches.
 
 ---
 
-### H-10: `ed25519_verify` missing scalar range check
+### H-10: `Ed25519PublicKey.verify` missing scalar range check
 
-> **Status (2026-11, AGAST #1862):** Fixed. `ed25519_verify` rejects `s >= l` (`sc_is_canonical`); `test_ed25519_rejects_non_canonical_s` shows `(R, s + l)` used to verify.
+> **Status (2026-11, AGAST #1862):** Fixed. `verify` rejects `s >= l` (through the internal `sc_is_canonical`); `test_ed25519_rejects_non_canonical_s` shows `(R, s + l)` used to verify.
 
 **File:** `ed25519.ritz:720`
 **Severity:** HIGH — RFC compliance
 
-`ed25519_verify` does not validate that the signature scalar `s` is in the valid range `[0, l)`. Per RFC 8032 Section 5.1.7, this check is required. The TODO comment acknowledges this.
+`Ed25519PublicKey.verify` did not validate that the signature scalar `s` is in the valid range `[0, l)`. Per RFC 8032 Section 5.1.7, this check is required. The TODO comment acknowledged this.
 
 **Fix:** Add the scalar range check before performing the verification computation.
 
@@ -301,9 +302,9 @@ Documented but unfixed. Unacceptable for a cryptographic library.
 
 ---
 
-### M-12: `ed25519_verify` return convention inverted
+### M-12: `Ed25519PublicKey.verify` return convention inverted
 
-> **Status (2026-11, AGAST #2584):** Fixed. `ed25519_verify` returns 1 = valid, 0 = invalid (malformed inputs included); `x509_verify.ritz` and `tls13_handshake.ritz` now test `!= 1`.
+> **Status (2026-11, AGAST #2584):** Fixed. `verify` returns `Ok(())` = valid and `Err(AuthenticationFailed)` = invalid (malformed inputs included), so callers cannot mistake a status code for truthiness.
 
 **File:** `ed25519.ritz:755`
 

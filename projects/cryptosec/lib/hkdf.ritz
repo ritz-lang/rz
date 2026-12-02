@@ -8,8 +8,6 @@
 #   2. Expand:  OKM = T(1) || T(2) || ... || T(N)
 #              where T(i) = HMAC-Hash(PRK, T(i-1) || info || i)
 
-import ritzlib.sys
-import ritzlib.strview
 import ritzlib.gvec { Vec, vec_zeroed }
 
 import crypto_error
@@ -34,13 +32,20 @@ const HKDF_SHA256_HASH_LEN: u64 = 32
 # ikm: input keying material
 # ikm_len: length of IKM in bytes
 # prk: output buffer for PRK (must be 32 bytes for SHA-256)
-pub fn hkdf_extract(salt: *u8, salt_len: u64, ikm: *u8, ikm_len: u64, prk: *u8)
+fn hkdf_extract(salt: *u8, salt_len: u64, ikm: *u8, ikm_len: u64, prk: *u8)
+    let ikm_view: [u8] = span_from_ptr<u8>(ikm, ikm_len as i64)
+    var zero_salt: [32]u8 = [0; 32]
+    var digest: [32]u8
     if salt == null || salt_len == 0
         # Use a string of hash_len zeros as salt
-        var zero_salt: [32]u8 = [0; 32]
-        hmac_sha256_raw(@zero_salt[0], 32, ikm, ikm_len, prk)
+        digest = hmac_sha256(@zero_salt, ikm_view)
     else
-        hmac_sha256_raw(salt, salt_len, ikm, ikm_len, prk)
+        let salt_view: [u8] = span_from_ptr<u8>(salt, salt_len as i64)
+        digest = hmac_sha256(salt_view, ikm_view)
+    for i in 0..32
+        prk[i] = digest[i]
+    let digest_view: [u8] = @digest
+    digest_view.secure_zero()
 
 # ============================================================================
 # HKDF-Expand
@@ -63,32 +68,37 @@ fn hkdf_sha256_block(prk: *u8, t_prev: *u8, t_prev_len: u64, info: *u8, info_len
         pad[i] = pad[i] ^ 0x36
         i += 1
 
-    var ctx: Sha256
-    sha256_init(@ctx)
-    sha256_update(@ctx, @pad[0], 64)
-    sha256_update(@ctx, t_prev, t_prev_len)
-    sha256_update(@ctx, info, info_len)
+    var ctx = Sha256.new()
+    ctx.update(@pad)
+    if t_prev_len > 0
+        ctx.update(span_from_ptr<u8>(t_prev, t_prev_len as i64))
+    if info_len > 0
+        ctx.update(span_from_ptr<u8>(info, info_len as i64))
     var c: [1]u8
     c[0] = counter
-    sha256_update(@ctx, @c[0], 1)
-    var inner: [32]u8
-    sha256_final(@ctx, @inner[0])
+    ctx.update(@c)
+    let inner: [32]u8 = ctx.finish()
 
     # K' ^ opad = (K' ^ ipad) ^ (0x36 ^ 0x5c)
     i = 0
     while i < 64
         pad[i] = pad[i] ^ 0x6a
         i += 1
-    sha256_init(@ctx)
-    sha256_update(@ctx, @pad[0], 64)
-    sha256_update(@ctx, @inner[0], 32)
-    sha256_final(@ctx, out)
+    var outer_ctx = Sha256.new()
+    outer_ctx.update(@pad)
+    outer_ctx.update(@inner)
+    let digest: [32]u8 = outer_ctx.finish()
+    for j in 0..32
+        out[j] = digest[j]
 
     let pad_view1: [u8] = @pad
     pad_view1.secure_zero()
     let inner_view2: [u8] = @inner
     inner_view2.secure_zero()
+    let digest_view3: [u8] = @digest
+    digest_view3.secure_zero()
     span_of_bytes<Sha256>(@&ctx).secure_zero()
+    span_of_bytes<Sha256>(@&outer_ctx).secure_zero()
 
 # Expand a pseudorandom key into output keying material (RFC 5869 §2.3)
 # prk: pseudorandom key (from extract, 32 bytes)
@@ -100,7 +110,7 @@ fn hkdf_sha256_block(prk: *u8, t_prev: *u8, t_prev_len: u64, info: *u8, info_len
 # Ok(okm_len) on success. Err(InvalidLength) if okm_len is over the maximum
 # or info is null with a non-zero info_len; nothing is written then.
 [[must_use]]
-pub fn hkdf_expand(prk: *u8, info: *u8, info_len: u64, okm: *u8, okm_len: u64) -> Result<i64, CryptoError>
+fn hkdf_expand(prk: *u8, info: *u8, info_len: u64, okm: *u8, okm_len: u64) -> Result<i64, CryptoError>
     if okm_len > HKDF_SHA256_MAX_OKM_LEN
         return Err(CryptoError.InvalidLength)
     if info == null && info_len > 0
@@ -133,52 +143,6 @@ pub fn hkdf_expand(prk: *u8, info: *u8, info_len: u64, okm: *u8, okm_len: u64) -
     let t_view3: [u8] = @t
     t_view3.secure_zero()
     return Ok(okm_len as i64)
-
-# ============================================================================
-# Combined HKDF
-# ============================================================================
-
-# Combined extract-then-expand operation
-# salt: optional salt (can be null)
-# salt_len: length of salt
-# ikm: input keying material
-# ikm_len: length of IKM
-# info: optional context info (can be null)
-# info_len: length of info
-# okm: output buffer
-# okm_len: desired output length, at most HKDF_SHA256_MAX_OKM_LEN
-#
-# Ok(okm_len), or hkdf_expand's Err with nothing written.
-[[must_use]]
-pub fn hkdf_sha256(salt: *u8, salt_len: u64, ikm: *u8, ikm_len: u64, info: *u8, info_len: u64, okm: *u8, okm_len: u64) -> Result<i64, CryptoError>
-    # Extract
-    var prk: [32]u8
-    hkdf_extract(salt, salt_len, ikm, ikm_len, @prk[0])
-
-    # Expand (refuses before writing okm)
-    let r: Result<i64, CryptoError> = hkdf_expand(@prk[0], info, info_len, okm, okm_len)
-
-    # Zero PRK
-    let prk_view4: [u8] = @prk
-    prk_view4.secure_zero()
-    return r
-
-# ============================================================================
-# Idiomatic StrView API
-# ============================================================================
-
-# HKDF-Extract with StrView inputs (idiomatic Ritz API)
-pub fn hkdf_extract_str(salt: StrView, ikm: StrView, prk: *u8)
-    hkdf_extract(salt.ptr, salt.len as u64, ikm.ptr, ikm.len as u64, prk)
-
-# HKDF-Expand with StrView inputs (idiomatic Ritz API)
-[[must_use]]
-pub fn hkdf_expand_str(prk: StrView, info: StrView, okm: *u8, okm_len: u64) -> Result<i64, CryptoError>
-    return hkdf_expand(prk.ptr, info.ptr, info.len as u64, okm, okm_len)
-
-# Combined HKDF with StrView inputs (idiomatic Ritz API)
-pub fn hkdf_sha256_str(salt: StrView, ikm: StrView, info: StrView, okm: *u8, okm_len: u64) -> Result<i64, CryptoError>
-    return hkdf_sha256(salt.ptr, salt.len as u64, ikm.ptr, ikm.len as u64, info.ptr, info.len as u64, okm, okm_len)
 
 # ============================================================================
 # Idiomatic API: slices in, an owning result out

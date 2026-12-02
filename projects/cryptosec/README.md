@@ -40,52 +40,56 @@ Cryptosec is also used by Goliath (content-addressable filesystem) for SHA-256 c
 # Build from source (run from the monorepo root; `rz` sets RITZ_PATH itself)
 ./rz build cryptosec
 
-# Run the test suite (615 [[test]] functions; takes several minutes)
+# Run the test suite (1031 [[test]] functions; takes several minutes)
 ./rz test cryptosec
 ```
 
 ## Usage
 
 ```ritz
-import lib.sha256
+import cryptosec.sha256
+import cryptosec.hmac
 
-# SHA-256 hash
-var digest: [32]u8
-sha256(data, data_len, @digest[0])
+# SHA-256 over a byte slice; the digest is a [32]u8.
+var h = Sha256.new()
+h.update(payload)              # payload: [u8]
+var digest: [32]u8 = h.finish()
 
-# HMAC-SHA256
-var mac: [32]u8
-hmac_sha256(key, key_len, message, msg_len, @mac[0])
+# HMAC-SHA256 over slices.
+let mac: [32]u8 = hmac_sha256(key, message)
 ```
 
 ```ritz
-import lib.aes_gcm
+import cryptosec.aes_gcm
 
-# AES-256-GCM encryption. Both calls return Result<i64, CryptoError>:
-# Err(MessageTooLong) past the NIST SP 800-38D limits (nothing is written),
-# Err(AuthenticationFailed) on a bad tag (plaintext is left untouched).
-var ctx: AesGcm256
-aes256_gcm_init(@ctx, key)
+# AES-256-GCM. seal returns the 16-byte tag; open verifies it. Both return
+# Result: Err(MessageTooLong) past the NIST SP 800-38D limits (nothing is
+# written), Err(AuthenticationFailed) on a bad tag (plaintext untouched).
+let cipher = Aes256Gcm.new(key)            # key: [32]u8
 var ciphertext: [MAX_LEN]u8
-var tag: [16]u8
-match aes256_gcm_encrypt(@ctx, nonce, 12, aad, aad_len, plaintext, pt_len, @ciphertext[0], @tag[0])
-    Ok(n) => n
+let ct: [u8] = ciphertext.slice(0, plaintext.len)
+let tag: [16]u8 = match cipher.seal(nonce, aad, plaintext, ct)
+    Ok(t) => t
     Err(e) => return -1
 
 # AES-256-GCM decryption (authenticated)
-match aes256_gcm_decrypt(@ctx, nonce, 12, aad, aad_len, @ciphertext[0], ct_len, @tag[0], @plaintext[0])
-    Ok(n) => n
-    Err(e) => return -1
+var plaintext_out: [MAX_LEN]u8
+let pt: [u8] = plaintext_out.slice(0, ct.len)
+match cipher.open(nonce, aad, ct, tag, pt)
+    Ok(_) => pass
+    Err(e) => return -1                    # AuthenticationFailed
 ```
 
 ```ritz
-import lib.x25519
+import cryptosec.x25519
 
-# X25519 key exchange
-var public_key: [32]u8
-var shared_secret: [32]u8
-x25519_keygen(private_key, @public_key[0])
-x25519_shared(private_key, peer_public, @shared_secret[0])
+# X25519 key exchange. Secrets are wiped when they drop.
+let secret = X25519Secret.from_bytes(private_key)   # [32]u8
+let public_key: [32]u8 = secret.public().to_bytes()
+let peer = X25519PublicKey.from_bytes(peer_public)
+match secret.diffie_hellman(@peer)
+    Ok(shared) => let shared_secret: [32]u8 = shared.to_bytes()
+    Err(_) => return -1                             # SmallOrderPoint
 ```
 
 ## Dependencies
@@ -97,7 +101,7 @@ x25519_shared(private_key, peer_public, @shared_secret[0])
 **Active development** - `./rz build cryptosec` is green. AES-GCM,
 ChaCha20-Poly1305, X25519, Ed25519, P-256, SHA-2, HMAC and the TLS 1.3 handshake
 all have implementations in `lib/` with tests — this README described them as
-"in progress" long after they landed. 615 `[[test]]` functions are present; run
+"in progress" long after they landed. 1031 `[[test]]` functions are present; run
 `./rz test cryptosec` for the current pass count (it takes several minutes).
 
 ## License

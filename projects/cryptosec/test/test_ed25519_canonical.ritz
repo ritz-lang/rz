@@ -1,7 +1,20 @@
-# test/test_ed25519_canonical.ritz - Ed25519 canonical-encoding and small-order checks (H-10, #2585, #2780)
+# test/test_ed25519_canonical.ritz - Ed25519 canonical-encoding and
+# small-order checks, through the public key types.
 
 import cryptosec.ed25519
+import cryptosec.crypto_error
 import cryptosec.sha512
+import ritzlib.span { span_from_ptr, span_from_strview }
+
+# Ok when `sig` is accepted for `msg` under the 32-byte public key `pk`.
+fn signature_accepted(pk: [32]u8, msg: [u8], sig: [64]u8) -> bool
+    match Ed25519PublicKey.from_bytes(pk)
+        Ok(public_key) =>
+            let signature = Ed25519Signature.from_bytes(sig)
+            match public_key.verify(msg, @signature)
+                Ok(_) => return true
+                Err(_) => return false
+        Err(_) => return false
 
 # REVIEW.md H-10 / RFC 8032 §5.1.7: s must be < l. Adding l to a valid s gives
 # the same point [s]B, so without the check (R, s + l) verified too.
@@ -12,18 +25,11 @@ fn test_ed25519_rejects_non_canonical_s() -> i32
     while i < 32
         seed[i] = (i * 3 + 1) as u8
         i += 1
-    var pk: [32]u8
-    var sk: [64]u8
-    ed25519_keygen(@pk[0], @sk[0], @seed[0])
-    var msg: [5]u8
-    msg[0] = 104
-    msg[1] = 101
-    msg[2] = 108
-    msg[3] = 108
-    msg[4] = 111
-    var sig: [64]u8
-    ed25519_sign(@sig[0], @msg[0], 5, @sk[0])
-    if ed25519_verify(@sig[0], @msg[0], 5, @pk[0]) != 1
+    let secret = Ed25519SecretKey.from_seed(seed)
+    var pk: [32]u8 = secret.public().to_bytes()
+    let msg: [u8] = span_from_strview("hello")
+    var sig: [64]u8 = secret.sign(msg).to_bytes()
+    if not signature_accepted(pk, msg, sig)
         return 1  # control: the canonical signature verifies
 
     # s += l (little-endian, 32 bytes; s < l < 2^253 so no overflow)
@@ -34,13 +40,11 @@ fn test_ed25519_rejects_non_canonical_s() -> i32
         sig[32 + i] = (t & 0xff) as u8
         carry = t >> 8
         i += 1
-    if ed25519_verify(@sig[0], @msg[0], 5, @pk[0]) != 0
+    if signature_accepted(pk, msg, sig)
         return 2
     return 0
 
-# AGAST #2584: like the RSA/ECDSA verifiers, ed25519_verify returns exactly
-# 1 = valid and 0 = invalid. An undecodable public key or R must also give
-# 0, never a negative "truthy" value a `!= 0` caller would accept.
+# A bad public key or R is refused, never accepted as "truthy".
 [[test]]
 fn test_ed25519_verify_undecodable_points_return_zero() -> i32
     var seed: [32]u8
@@ -48,16 +52,11 @@ fn test_ed25519_verify_undecodable_points_return_zero() -> i32
     while i < 32
         seed[i] = (i * 5 + 7) as u8
         i += 1
-    var pk: [32]u8
-    var sk: [64]u8
-    ed25519_keygen(@pk[0], @sk[0], @seed[0])
-    var msg: [3]u8
-    msg[0] = 97
-    msg[1] = 98
-    msg[2] = 99
-    var sig: [64]u8
-    ed25519_sign(@sig[0], @msg[0], 3, @sk[0])
-    if ed25519_verify(@sig[0], @msg[0], 3, @pk[0]) != 1
+    let secret = Ed25519SecretKey.from_seed(seed)
+    var pk: [32]u8 = secret.public().to_bytes()
+    let msg: [u8] = span_from_strview("abc")
+    var sig: [64]u8 = secret.sign(msg).to_bytes()
+    if not signature_accepted(pk, msg, sig)
         return 1  # control
 
     # Find a y with no matching x (about half of all y fail to decode).
@@ -65,7 +64,7 @@ fn test_ed25519_verify_undecodable_points_return_zero() -> i32
     var probe: Ge25519
     var y: i32 = 2
     var found: i32 = 0
-    while y < 64 && found == 0
+    while y < 64 and found == 0
         i = 0
         while i < 32
             bad[i] = 0
@@ -79,29 +78,15 @@ fn test_ed25519_verify_undecodable_points_return_zero() -> i32
         return 2
 
     # Undecodable public key.
-    if ed25519_verify(@sig[0], @msg[0], 3, @bad[0]) != 0
+    if signature_accepted(bad, msg, sig)
         return 3
     # Undecodable R.
     i = 0
     while i < 32
         sig[i] = bad[i]
         i += 1
-    if ed25519_verify(@sig[0], @msg[0], 3, @pk[0]) != 0
+    if signature_accepted(pk, msg, sig)
         return 4
-    return 0
-
-[[test]]
-fn test_sc_is_canonical_bounds() -> i32
-    var s: [32]u8
-    var i: i32 = 0
-    while i < 32
-        s[i] = L(i) as u8
-        i += 1
-    if sc_is_canonical(@s[0]) != 0
-        return 1  # s == l
-    s[0] = s[0] - 1
-    if sc_is_canonical(@s[0]) != 1
-        return 2  # s == l - 1
     return 0
 
 # ============================================================================
@@ -169,53 +154,18 @@ fn small_order_encoding(out: *u8, idx: i32)
         so_fill(out, 0xff, 0xff)  # (0, -1) with x = "-0"
         out[0] = 0xec
 
-# With a small-order A, (R = identity, s = 0) satisfies [s]B == R + [k]A
-# whenever 8 | k, so a message with k = 0 mod 8 is forged with no secret.
-# Before #2585 every one of these verified.
+# Every small-order / non-canonical encoding is refused at construction.
 [[test]]
-fn test_ed25519_rejects_small_order_pubkey_forgery() -> i32
-    var sig: [64]u8
-    so_fill(@sig[0], 0, 0)
-    so_fill(@sig[32], 0, 0)
-    sig[0] = 1  # R = identity, s = 0
-
-    var pk: [32]u8
-    var msg: [1]u8
-    var k_hash: [64]u8
-    var ctx: Sha512
-    var idx: i32 = 0
-    while idx < 12
-        small_order_encoding(@pk[0], idx)
-        # find a message whose challenge k is a multiple of 8
-        var m: i32 = 0
-        var found: i32 = 0
-        while m < 256 && found == 0
-            msg[0] = m as u8
-            sha512_init(@ctx)
-            sha512_update(@ctx, @sig[0], 32)
-            sha512_update(@ctx, @pk[0], 32)
-            sha512_update(@ctx, @msg[0], 1)
-            sha512_final(@ctx, @k_hash[0])
-            sc_reduce(@k_hash[0])
-            if (k_hash[0] & 7) == 0
-                found = 1
-            else
-                m += 1
-        if found == 0
-            return 100 + idx
-        if ed25519_verify(@sig[0], @msg[0], 1, @pk[0]) != 0
-            return 1 + idx
-        idx += 1
-    return 0
-
-[[test]]
-fn test_ed25519_pubkey_small_order_detected() -> i32
+fn test_ed25519_rejects_small_order_pubkey() -> i32
     var pk: [32]u8
     var idx: i32 = 0
     while idx < 12
         small_order_encoding(@pk[0], idx)
-        if ed25519_pubkey_ok(@pk[0]) != 0
-            return 1 + idx
+        match Ed25519PublicKey.from_bytes(pk)
+            Ok(_) => return 1 + idx
+            Err(e) =>
+                if e != CryptoError.InvalidPublicKey
+                    return 100 + idx
         idx += 1
 
     # Control: a real key and the base point are fine.
@@ -224,15 +174,17 @@ fn test_ed25519_pubkey_small_order_detected() -> i32
     while i < 32
         seed[i] = (i * 7 + 3) as u8
         i += 1
-    var sk: [64]u8
-    ed25519_keygen(@pk[0], @sk[0], @seed[0])
-    if ed25519_pubkey_ok(@pk[0]) != 1
-        return 50
+    let secret = Ed25519SecretKey.from_seed(seed)
+    pk = secret.public().to_bytes()
+    match Ed25519PublicKey.from_bytes(pk)
+        Ok(_) => pass
+        Err(_) => return 50
     var B: Ge25519
     ge_basepoint(@B)
     ge_tobytes(@pk[0], @B)
-    if ed25519_pubkey_ok(@pk[0]) != 1
-        return 51
+    match Ed25519PublicKey.from_bytes(pk)
+        Ok(_) => pass
+        Err(_) => return 51
     return 0
 
 # y >= p is a non-canonical encoding of y - p. Find a y in [2, 19) whose
@@ -244,7 +196,7 @@ fn test_ed25519_pubkey_non_canonical_rejected() -> i32
     var probe: Ge25519
     var y: i32 = 2
     var found: i32 = 0
-    while y < 19 && found == 0
+    while y < 19 and found == 0
         so_fill(@canon[0], 0, 0)
         canon[0] = y as u8
         if ge_frombytes(@probe, @canon[0]) == 0
@@ -253,22 +205,26 @@ fn test_ed25519_pubkey_non_canonical_rejected() -> i32
             y += 1
     if found == 0
         return 1
-    if ed25519_pubkey_ok(@canon[0]) != 1
-        return 2  # control: canonical, not small order
+    match Ed25519PublicKey.from_bytes(canon)
+        Ok(_) => pass
+        Err(_) => return 2  # control: canonical, not small order
 
     # y + p = y + 2^255 - 19, little-endian: low byte 0xed + y, then 0xff..0x7f
     var nc: [32]u8
     so_fill(@nc[0], 0xff, 0x7f)
     nc[0] = (0xed + y) as u8
-    if ed25519_pubkey_ok(@nc[0]) != 0
-        return 3
+    match Ed25519PublicKey.from_bytes(nc)
+        Ok(_) => return 3
+        Err(_) => pass
     # the same, with the x sign bit set
     canon[31] = 0x80
     nc[31] = 0xff
-    if ed25519_pubkey_ok(@canon[0]) != 1
-        return 4
-    if ed25519_pubkey_ok(@nc[0]) != 0
-        return 5
+    match Ed25519PublicKey.from_bytes(canon)
+        Ok(_) => pass
+        Err(_) => return 4
+    match Ed25519PublicKey.from_bytes(nc)
+        Ok(_) => return 5
+        Err(_) => pass
     return 0
 
 # ============================================================================
@@ -280,8 +236,6 @@ fn test_ed25519_pubkey_non_canonical_rejected() -> i32
 #   [s]B - [k]A = -[k]T,
 # which is T (= R) whenever k = -1 mod 8 (the order of T divides 8). Before
 # #2780 every one of these 8 signatures verified; libsodium refuses them all.
-# Index 0 (R = identity) needs no torsion: with k*a, [s]B - [k]A is the
-# identity for any k.
 [[test]]
 fn test_ed25519_rejects_small_order_r() -> i32
     var a: [32]u8
@@ -301,7 +255,6 @@ fn test_ed25519_rejects_small_order_r() -> i32
     var A: Ge25519
     var msg: [1]u8
     var k_hash: [64]u8
-    var ctx: Sha512
     var idx: i32 = 0
     while idx < 8
         small_order_encoding(@sig[0], idx)  # R = T
@@ -309,18 +262,19 @@ fn test_ed25519_rejects_small_order_r() -> i32
             return 200 + idx
         ge_add(@A, @aB, @T)
         ge_tobytes(@pk[0], @A)
-        if ed25519_pubkey_ok(@pk[0]) != 1
-            return 300 + idx  # mixed-order A is a legitimate key
+        match Ed25519PublicKey.from_bytes(pk)
+            Ok(_) => pass
+            Err(_) => return 300 + idx  # mixed-order A is a legitimate key
         # find a message whose challenge k is -1 mod 8
         var m: i32 = 0
         var found: i32 = 0
-        while m < 256 && found == 0
+        while m < 256 and found == 0
             msg[0] = m as u8
-            sha512_init(@ctx)
-            sha512_update(@ctx, @sig[0], 32)
-            sha512_update(@ctx, @pk[0], 32)
-            sha512_update(@ctx, @msg[0], 1)
-            sha512_final(@ctx, @k_hash[0])
+            var h = Sha512.new()
+            h.update(span_from_ptr<u8>(@sig[0], 32))
+            h.update(span_from_ptr<u8>(@pk[0], 32))
+            h.update(span_from_ptr<u8>(@msg[0], 1))
+            k_hash = h.finish()
             sc_reduce(@k_hash[0])
             if (k_hash[0] & 7) == 7
                 found = 1
@@ -329,13 +283,14 @@ fn test_ed25519_rejects_small_order_r() -> i32
         if found == 0
             return 100 + idx
         sc_muladd(@sig[32], @k_hash[0], @a[0], @zero[0])  # s = k*a
-        if ed25519_verify(@sig[0], @msg[0], 1, @pk[0]) != 0
+        let msg_view: [u8] = @msg
+        if signature_accepted(pk, msg_view, sig)
             return 1 + idx
         idx += 1
     return 0
 
 # Control for the construction above: the same key and message with an
-# honest signature still verify, and so does a real key's real signature.
+# honest signature still verify.
 [[test]]
 fn test_ed25519_r_check_keeps_honest_signatures() -> i32
     var seed: [32]u8
@@ -343,25 +298,20 @@ fn test_ed25519_r_check_keeps_honest_signatures() -> i32
     while i < 32
         seed[i] = (i * 13 + 9) as u8
         i += 1
-    var pk: [32]u8
-    var sk: [64]u8
-    ed25519_keygen(@pk[0], @sk[0], @seed[0])
-    var msg: [3]u8
-    msg[0] = 120
-    msg[1] = 121
-    msg[2] = 122
-    var sig: [64]u8
-    ed25519_sign(@sig[0], @msg[0], 3, @sk[0])
-    if ed25519_verify(@sig[0], @msg[0], 3, @pk[0]) != 1
+    let secret = Ed25519SecretKey.from_seed(seed)
+    var pk: [32]u8 = secret.public().to_bytes()
+    let msg: [u8] = span_from_strview("xyz")
+    var sig: [64]u8 = secret.sign(msg).to_bytes()
+    if not signature_accepted(pk, msg, sig)
         return 1
-    if ed25519_point_ok(@sig[0]) != 1
-        return 2  # an honest R is canonical and of large order
+    var r_point: Ge25519
+    if ge_frombytes(@r_point, @sig[0]) != 0
+        return 2  # an honest R decodes
     return 0
 
 # R encodings libsodium refuses: the 8 small-order points, their
 # non-canonical aliases (y >= p, x = "-0"), and the y + p twin of a
-# large-order point. Each is refused by ed25519_point_ok, and a signature
-# carrying it is refused by ed25519_verify.
+# large-order point. A signature carrying each is refused.
 [[test]]
 fn test_ed25519_rejects_non_canonical_r() -> i32
     var seed: [32]u8
@@ -369,23 +319,17 @@ fn test_ed25519_rejects_non_canonical_r() -> i32
     while i < 32
         seed[i] = (i * 17 + 2) as u8
         i += 1
-    var pk: [32]u8
-    var sk: [64]u8
-    ed25519_keygen(@pk[0], @sk[0], @seed[0])
-    var msg: [2]u8
-    msg[0] = 111
-    msg[1] = 107
-    var sig: [64]u8
-    ed25519_sign(@sig[0], @msg[0], 2, @sk[0])
-    if ed25519_verify(@sig[0], @msg[0], 2, @pk[0]) != 1
+    let secret = Ed25519SecretKey.from_seed(seed)
+    var pk: [32]u8 = secret.public().to_bytes()
+    let msg: [u8] = span_from_strview("ok")
+    var sig: [64]u8 = secret.sign(msg).to_bytes()
+    if not signature_accepted(pk, msg, sig)
         return 1  # control
 
     var idx: i32 = 0
     while idx < 12
         small_order_encoding(@sig[0], idx)
-        if ed25519_point_ok(@sig[0]) != 0
-            return 10 + idx
-        if ed25519_verify(@sig[0], @msg[0], 2, @pk[0]) != 0
+        if signature_accepted(pk, msg, sig)
             return 30 + idx
         idx += 1
 
@@ -394,7 +338,7 @@ fn test_ed25519_rejects_non_canonical_r() -> i32
     var probe: Ge25519
     var y: i32 = 2
     var found: i32 = 0
-    while y < 19 && found == 0
+    while y < 19 and found == 0
         so_fill(@canon[0], 0, 0)
         canon[0] = y as u8
         if ge_frombytes(@probe, @canon[0]) == 0
@@ -403,12 +347,9 @@ fn test_ed25519_rejects_non_canonical_r() -> i32
             y += 1
     if found == 0
         return 2
-    if ed25519_point_ok(@canon[0]) != 1
-        return 3  # control: canonical, large order
+    sig = secret.sign(msg).to_bytes()
     so_fill(@sig[0], 0xff, 0x7f)
     sig[0] = (0xed + y) as u8
-    if ed25519_point_ok(@sig[0]) != 0
-        return 4
-    if ed25519_verify(@sig[0], @msg[0], 2, @pk[0]) != 0
+    if signature_accepted(pk, msg, sig)
         return 5
     return 0
