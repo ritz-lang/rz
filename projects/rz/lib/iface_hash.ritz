@@ -1,0 +1,90 @@
+# lib/iface_hash.ritz - an import's interface hash, from the shared store.
+#
+# An importer's artifact key digests each import by its interface hash --
+# rz0's canonical walk of the parsed module (module_interface.interface_hash),
+# not its source -- so a body-only edit to an import keeps the importer's key.
+# The walk needs a front end that parses the module. A build that only drives
+# a compiler reads the digest a front end recorded in the shared store beside
+# the module's interface text.
+#
+# The record's key is the interface text's (`text_key`: the source bytes
+# alone), which every compiler computes without a parser fingerprint
+# (module_interface.text_key, ritz1's iface_text_path). A store with no record
+# has no digest to offer: the caller then keys that import by source, which is
+# correct but misses rz0's interface-mode entries for it.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import lib.cache { ArtifactStore, sha256_hex }
+
+# The interface text's schema, part of the text's store key
+# (module_interface.TEXT_SCHEMA). The native key moves in step with it; the
+# parity test fails if the compiler bumps one without the other.
+pub const TEXT_SCHEMA: StrView = "ritz-iface-text-v3"
+# The record's extension, beside the text under the same key.
+const HASH_EXT: StrView = "rzih"
+
+# Why an interface hash could not be obtained.
+pub enum IfaceHashError
+    Read(StrView, Errno)     # the module or its record could not be read
+    NotRecorded(StrView)     # no front end has stored this module's digest
+    Malformed(StrView)       # the stored record is not a sha256 hex digest
+
+impl IfaceHashError
+    # One line a caller can print; the path is the module's source.
+    pub fn message(self: @IfaceHashError) -> String
+        match *self
+            Read(path, why) =>
+                var out: String = string_from(path)
+                out.push_str(": ")
+                out.push_str(why.message())
+                out
+            NotRecorded(path) =>
+                var out: String = string_from("no interface hash recorded for ")
+                out.push_str(path)
+                out
+            Malformed(path) =>
+                var out: String = string_from("malformed interface hash record for ")
+                out.push_str(path)
+                out
+
+# The interface text's store key: sha256_hex(TEXT_SCHEMA + "\n" +
+# sha256_hex(source bytes)), as module_interface.text_key computes it.
+pub fn text_key(source: StrView) -> String
+    let inner: String = sha256_hex(source)
+    var pre: String = string_from(TEXT_SCHEMA)
+    pre.push('\n')
+    pre.push_str(inner.as_view())
+    sha256_hex(pre.as_view())
+
+# The interface hash of the module at `source_path`, recorded by a front end
+# in `store`. Err(NotRecorded) when none has read the module's current source.
+pub fn interface_hash(store: @ArtifactStore, source_path: StrView) -> Result<String, IfaceHashError>
+    let source: String = match read_file(source_path)
+        Ok(t) => t
+        Err(e) => return Err(IfaceHashError.Read(source_path, e))
+    let key: String = text_key(source.as_view())
+    let path: String = store.path(key.as_view(), HASH_EXT)
+    let record: String = match read_file(path.as_view())
+        Ok(t) => t
+        Err(Errno.NoEnt) => return Err(IfaceHashError.NotRecorded(source_path))
+        Err(e) => return Err(IfaceHashError.Read(source_path, e))
+    let digest: StrView = record.as_view().trim()
+    if not is_digest(digest)
+        return Err(IfaceHashError.Malformed(source_path))
+    Ok(string_from(digest))
+
+# Is `text` 64 lowercase hex digits, the shape of a sha256 digest?
+fn is_digest(text: StrView) -> bool
+    if text.len != 64
+        return false
+    for b in text
+        if not hex_digit(b)
+            return false
+    true
+
+fn hex_digit(b: u8) -> bool
+    (b >= 48 and b <= 57) or (b >= 97 and b <= 102)

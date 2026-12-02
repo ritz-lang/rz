@@ -22,6 +22,7 @@ Interfaces live in the G7 artifact store (`cas.py`, $RITZ_CACHE_DIR):
     objects/<k[:2]>/<k>.rzi    pickled (interface_hash, stripped Module)
     objects/<k[:2]>/<k>.rzih   interface hash, hex text
     objects/<t[:2]>/<t>.rzi.ritz  interface text (ritz1 reads it), t = text_key
+    objects/<t[:2]>/<t>.rzih   interface hash under text_key (AGAST #5282)
 
 `k = sha256(schema, parser fingerprint, cas.module_identity, source sha256)`.
 The identity is repo-relative (a file outside the repo: `ext/<name>`), as in
@@ -599,6 +600,24 @@ def _text_ok(store: cas.ArtifactStore, source_bytes: bytes) -> bool:
     return store.path(text_key(source_bytes), TEXT_EXT).is_file()
 
 
+def _record_digest(store: cas.ArtifactStore, source_bytes: bytes,
+                   digest: str) -> None:
+    """Record `digest` where a front end without this parser finds it.
+
+    The key is the interface text's (`text_key`: the source bytes alone), which
+    every compiler computes, so native rz can key an import by its interface
+    without running ritz0 (AGAST #5282); lib/iface_hash.ritz reads it.
+    """
+    p = store.path(text_key(source_bytes), HASH_EXT)
+    try:
+        if p.is_file() and p.read_text().strip() == digest:
+            return
+        cas._atomic_write(p, digest.encode())
+    except OSError as e:
+        print(f"Warning: interface hash not recorded for {p.name}: {e}",
+              file=sys.stderr)
+
+
 def _load(path: str) -> Tuple[str, rast.Module]:
     abs_path = str(Path(path).resolve())
     source_bytes = Path(abs_path).read_bytes()
@@ -641,5 +660,6 @@ def interface_hash(path: str) -> str:
                 cas.STATS.iface_hits += 1
         if not digest:
             digest = _build(str(p), source_bytes, key, store)[0]
+        _record_digest(store, source_bytes, digest)
         _HASH_MEMO[memo] = digest
     return digest
