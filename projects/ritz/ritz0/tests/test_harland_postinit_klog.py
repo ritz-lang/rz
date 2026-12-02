@@ -104,9 +104,10 @@ MAIN_SLOC_BEFORE = 595
 # #5265: the HDA driver adds its two lines (the import and the boot call);
 # #5300: the console's line-discipline init adds its two lines (the tty
 # import and the boot call); #5453: the crash-ring export adds its three
-# (the import, the install call and kernel_tail's boot-option read); the cap
-# holds the rest of main.ritz at 379.
-MAIN_SLOC_AFTER_MAX = 386
+# (the import, the install call and kernel_tail's boot-option read); #5480:
+# the NVIDIA display driver adds its two lines (the import and the boot call
+# after PCI enumeration); the cap holds the rest of main.ritz at 379.
+MAIN_SLOC_AFTER_MAX = 388
 
 
 def _code(path):
