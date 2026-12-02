@@ -1,0 +1,347 @@
+# resolvd: the DNS resolver service
+#
+# `resolvd` supervises; `resolvd --serve` is the service. The supervisor
+# runs the service and starts it again when it exits with a failure, up to
+# RESTARTS times with a growing pause, as the kernel does for netd. The
+# service:
+#
+#   1. attaches to netd (libnet's UDP calls are its transport), retrying
+#      until netd is up;
+#   2. reads /etc/resolve.toml (projects/dns's loader) and builds the
+#      resolver core over that transport, the monotonic clock and GetRandom;
+#   3. takes the resolver service (ResolverServe) and serves its clients'
+#      exchanges (resolver_channel.ritz) one request at a time;
+#   4. between requests, follows the DHCP lease: when the lease names other
+#      DNS servers, they become the default servers, with no restart.
+#
+# A client's profile comes from the grant word the kernel stamped on its
+# ATTACH, never from the client. A client resolvd cannot serve (no free
+# wait slot, or a profile number the policy does not have) is answered or
+# released, never left waiting. Design: harland docs/DNS.md.
+
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
+import ritzlib.random { random_fill }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.sys { sys_exit }
+import ritzlib.time { sleep_ms }
+import ritzlib.timer { now_millis }
+
+import driver_abi.link { NetAddr }
+import driver_abi.resolver { ResolverSlot, resolver_grant_admin, resolver_grant_profile }
+import driver_abi.wait {
+    EVENT_ATTACH, EVENT_DATA, EVENT_DRIVER_GONE, EVENT_PEER_CLOSE, WaitEvent,
+    WaitSource, WAIT_SOURCE_CAP,
+}
+import dns.config { DNS_PORT }
+import dns.hosts { parse_hosts }
+import dns.policy { Policy }
+import dns.resolve_toml { CONFIG_PATH, ResolveFile, load_resolve_file, resolve_file_default }
+import dns.resolver { Resolver, resolver_with_config }
+import dns.serve {
+    LeaseWatch, denied_response, ensure_default_profile, lease_watch_new,
+    profile_for, serve_request,
+}
+import dns.transport { Clock, Random }
+import net_attach { Attached, link_mtu, net_addr_snapshot, net_attach, take_pending_attach }
+import dig_transport { HarlandTcpTransport, HarlandTransport, init_exchange }
+import resolver_channel {
+    notify_data, release, resolver_serve, shm_map, slot_copy,
+    wait_events,
+}
+
+# How often the service looks at the lease when no client is asking.
+const LEASE_POLL_MS: u64 = 1000
+
+# How long the service waits for netd between attach attempts.
+const NETD_RETRY_MS: i64 = 250
+
+# The supervisor's restarts, and the pause before the first; each pause
+# doubles the one before.
+const RESTARTS: i64 = 3
+const FIRST_BACKOFF_MS: i64 = 250
+
+# The service's exit statuses.
+const EXIT_OK: i32 = 0
+const EXIT_NO_SERVICE: i32 = 1
+const EXIT_NO_RANDOM: i32 = 2
+
+# A DHCP record carries at most four DNS servers (NetAddr's dns array).
+const MAX_LEASE_SERVERS: i64 = 4
+
+# =============================================================================
+# The resolver's clock and randomness
+# =============================================================================
+
+# Monotonic milliseconds: the same clock the transport's deadlines use.
+struct HarlandClock
+    started: u64
+
+impl Clock for HarlandClock
+    fn now_ms(self: @&HarlandClock) -> u64
+        now_millis() as u64
+
+# GetRandom. A query ID is the one thing an off-path reply must guess, so
+# with no randomness the service stops rather than send a guessable one.
+struct HarlandRandom
+    calls: u64
+
+impl HarlandRandom
+    fn bytes4(self: @&HarlandRandom) -> u32
+        var bytes: [4]u8 = [0, 0, 0, 0]
+        let buf: [u8] = @bytes
+        match random_fill(buf)
+            Ok(_) => pass
+            Err(_) =>
+                print("[resolvd] GetRandom failed: stopping\n")
+                sys_exit(EXIT_NO_RANDOM)
+        self.calls += 1
+        ((bytes[0] as u32) << 24) | ((bytes[1] as u32) << 16) |
+            ((bytes[2] as u32) << 8) | (bytes[3] as u32)
+
+impl Random for HarlandRandom
+    fn next_u32(self: @&HarlandRandom) -> u32
+        self.bytes4()
+
+    fn next_u16(self: @&HarlandRandom) -> u16
+        (self.bytes4() & 0xFFFF) as u16
+
+
+# =============================================================================
+# Startup
+# =============================================================================
+
+# netd's exchange, attached; waits while netd is not up yet.
+fn attach_netd() -> Attached
+    loop
+        match net_attach()
+            Ok(attached) => return attached
+            Err(_) => sleep_ms(NETD_RETRY_MS)
+
+# The configuration file, or the DHCP default when it does not load.
+fn load_config() -> ResolveFile
+    match load_resolve_file(CONFIG_PATH)
+        Ok(file) => file
+        Err(e) =>
+            let why: String = e.describe()
+            print("[resolvd] {CONFIG_PATH}: {why.as_view()}; using the DHCP default\n")
+            resolve_file_default()
+
+# The DNS servers `lease` names, on port 53, in its order.
+fn lease_servers(lease: @NetAddr) -> Vec<SocketAddr>
+    var count: i64 = lease.dns_count as i64
+    if count > MAX_LEASE_SERVERS
+        count = MAX_LEASE_SERVERS
+    var out: Vec<SocketAddr> = vec_new<SocketAddr>()
+    for i in 0..count
+        out.push(SocketAddr.new(IpAddr.V4(Ipv4Addr.from_octets(lease.dns[i])), DNS_PORT))
+    out
+
+# One attached client's exchange.
+struct Client
+    handle: u64                 # resolvd's handle to the exchange
+    base: u64                   # where it is mapped
+    grant: u32                  # the kernel's grant word: profile and admin right
+    served: u64                 # the seq of the last request answered
+
+# The service: the resolver core, its clients (at most WAIT_SOURCE_CAP, so
+# one wait lists them all) and the lease it follows.
+struct Resolvd
+    core: Resolver<HarlandTransport, HarlandTcpTransport, HarlandClock, HarlandRandom>
+    clients: Vec<Client>
+    watch: LeaseWatch
+    follows_lease: bool         # the file names no [default] servers
+
+# The service the file describes, over netd's exchange `attached`.
+fn resolvd_new(attached: @Attached, file: ResolveFile) -> Resolvd
+    let transport: HarlandTransport = HarlandTransport.new(attached.handle, link_mtu())
+    let stream: HarlandTcpTransport = HarlandTcpTransport.new(attached.handle)
+    let core = resolver_with_config(
+        transport, stream, HarlandClock { started: 0 }, HarlandRandom { calls: 0 },
+        file.config())
+    var service = Resolvd {
+        core: core,
+        clients: vec_new<Client>(),
+        watch: lease_watch_new(),
+        follows_lease: file.uses_dhcp(),
+    }
+    match file.hosts_path()
+        Some(path) => service.install_hosts(path)
+        None => pass
+    var policy: Policy = file.into_policy()
+    ensure_default_profile(@&policy)
+    service.core.set_policy(policy)
+    service
+
+impl Resolvd
+    # Read the hosts file at `path`; a file that does not load is reported
+    # and left out.
+    fn install_hosts(self: @&Resolvd, path: StrView)
+        match read_file(path)
+            Ok(text) =>
+                match parse_hosts(text.as_view())
+                    Ok(hosts) => self.core.set_hosts(hosts)
+                    Err(e) =>
+                        let why: String = e.describe()
+                        print("[resolvd] {path}: {why.as_view()}\n")
+            Err(e) =>
+                print("[resolvd] {path}: {e.message()}\n")
+
+    # Install the lease's servers when they changed since the last look. A
+    # missing snapshot (netd restarting) changes nothing.
+    fn follow_lease(self: @&Resolvd)
+        if not self.follows_lease
+            return
+        let lease: NetAddr = match net_addr_snapshot()
+            Some(record) => record
+            None => return
+        match self.watch.changed(lease_servers(@lease))
+            Some(servers) =>
+                var line: String = string_from("[resolvd] lease servers:")
+                for i in 0..servers.len
+                    line.push_str(" ")
+                    servers[i].write_into(@&line)
+                print("{line.as_view()}\n")
+                self.core.set_lease_servers(servers)
+            None => pass
+
+    # Take the exchange an ATTACH record names. One that cannot be mapped,
+    # or one over the limit, is released, which the client sees as Closed.
+    fn attach(self: @&Resolvd, event: WaitEvent)
+        if self.clients.len >= WAIT_SOURCE_CAP as i64
+            release(event.handle)
+            return
+        match shm_map(event.handle)
+            Ok(base) =>
+                self.clients.push(Client {
+                    handle: event.handle, base: base, grant: event.grant, served: 0,
+                })
+            Err(_) =>
+                release(event.handle)
+
+    # Forget the client on `handle`, whose peer exited.
+    fn detach(self: @&Resolvd, handle: u64)
+        for i in 0..self.clients.len
+            if self.clients[i].handle == handle
+                release(handle)
+                self.clients.remove(i)
+                return
+
+    # Take the records of one wait: new clients, closed ones.
+    fn take_events(self: @&Resolvd, events: [WaitEvent])
+        for i in 0..events.len
+            let event: WaitEvent = events[i]
+            if (event.bits & EVENT_ATTACH) != 0
+                self.attach(event)
+            else if (event.bits & (EVENT_PEER_CLOSE | EVENT_DRIVER_GONE)) != 0
+                self.detach(event.handle)
+
+    # The wait sources for every client, into `sources`; their count.
+    fn sources(self: @Resolvd, sources: @&[8]WaitSource) -> i64
+        for i in 0..self.clients.len
+            sources[i] = WaitSource { handle: self.clients[i].handle, mask: EVENT_DATA, _pad: 0 }
+        self.clients.len
+
+    # The reply to a request `body` from a client holding `grant`.
+    fn reply_for(self: @&Resolvd, grant: u32, body: Vec<u8>) -> Vec<u8>
+        if resolver_grant_admin(grant)
+            # The admin commands are not served yet (AGAST #5132).
+            return denied_response()
+        let profile: String = match profile_for(self.core.policy(), resolver_grant_profile(grant))
+            Some(name) => string_from(name)
+            None => return denied_response()
+        serve_request(@&self.core, profile.as_view(), span_from_vec<u8>(@body))
+
+    # Answer client `index`'s request if it published one since the last
+    # answer.
+    fn serve_client(self: @&Resolvd, index: i64)
+        let client: Client = self.clients[index]
+        let request: ResolverSlot = ResolverSlot.request(client.base)
+        let seq: u64 = request.seq()
+        if seq == client.served
+            return
+        let reply: Vec<u8> = match slot_copy(@request)
+            Ok(body) => self.reply_for(client.grant, body)
+            Err(_) => denied_response()
+        let slot: ResolverSlot = ResolverSlot.reply(client.base)
+        if not slot.publish(seq, span_from_vec<u8>(@reply))
+            let refused: Vec<u8> = denied_response()
+            slot.publish(seq, span_from_vec<u8>(@refused))
+        self.clients[index].served = seq
+        notify_data(client.handle)
+
+    # The loop: wait for a client or the lease poll, take the records,
+    # answer every client with a new request, follow the lease. Returns
+    # only when a wait fails.
+    fn run(self: @&Resolvd) -> i32
+        self.follow_lease()
+        var sources: [8]WaitSource          # WAIT_SOURCE_CAP
+        var events: [8]WaitEvent            # WAIT_OUT_CAP
+        loop
+            let listed: i64 = self.sources(@&sources)
+            let all_sources: [WaitSource] = @sources
+            let all_events: [WaitEvent] = @events
+            match wait_events(all_sources[0..listed], all_events, LEASE_POLL_MS)
+                Ok(n) => self.take_events(all_events[0..n])
+                Err(e) =>
+                    print("[resolvd] ShmWait failed: {e.message()}\n")
+                    return EXIT_NO_SERVICE
+            loop
+                match take_pending_attach()
+                    Some(event) => self.attach(event)
+                    None => break
+            for i in 0..self.clients.len
+                self.serve_client(i)
+            self.follow_lease()
+
+# `resolvd --serve`: attach to netd, build the service, take the resolver
+# service and serve until a wait fails.
+fn serve_main() -> i32
+    let attached: Attached = attach_netd()
+    init_exchange(attached.region)
+    var service: Resolvd = resolvd_new(@attached, load_config())
+    match resolver_serve()
+        Ok(_) => pass
+        Err(e) =>
+            print("[resolvd] ResolverServe: {e.describe()}\n")
+            return EXIT_NO_SERVICE
+    print("[resolvd] serving\n")
+    service.run()
+
+# Run `resolvd --serve` and wait for it; its exit status.
+fn run_service() -> Result<i32, Errno>
+    let args: [2]StrView = ["/bin/resolvd", "--serve"]
+    let cmd: Command = command("/bin/resolvd", @args)
+    var child: Child = cmd.spawn()?
+    child.wait()
+
+# `resolvd`: run the service, and run it again after a failure.
+fn supervise() -> i32
+    var backoff: i64 = FIRST_BACKOFF_MS
+    var restarts: i64 = 0
+    loop
+        match run_service()
+            Ok(code) =>
+                if code == EXIT_OK
+                    return EXIT_OK
+                print("[resolvd] the service exited with {code}\n")
+            Err(e) =>
+                print("[resolvd] the service did not start: {e.message()}\n")
+        if restarts >= RESTARTS
+            print("[resolvd] giving up after {RESTARTS} restarts\n")
+            return EXIT_NO_SERVICE
+        restarts += 1
+        sleep_ms(backoff)
+        backoff = backoff * 2
+        print("[resolvd] restarting the service\n")
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len > 1 and args[1].eq("--serve")
+        return serve_main()
+    supervise()

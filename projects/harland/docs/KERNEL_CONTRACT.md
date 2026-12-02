@@ -463,6 +463,35 @@ the LAPIC EOI itself; a driver never acknowledges an interrupt.
 
 ---
 
+### Resolver Syscalls
+
+The exchange between a resolver client and resolvd (`docs/DNS.md`, "The
+resolver channel"; layout in `driver_abi/src/resolver.ritz`).
+
+#### SYS_RESOLVER_SERVE (237)
+
+```
+resolver_serve() -> 0 | -errno
+```
+
+- The caller becomes the process SYS_RESOLVER_ATTACH hands exchanges to.
+- Requires `CAP_TYPE_RESOLVER` with `CAP_RIGHT_GRANT` (Perm).
+- Exist while another live process serves.
+
+#### SYS_RESOLVER_ATTACH (238)
+
+```
+resolver_attach(admin: 0 | 1) -> shm handle | -errno
+```
+
+- Requires `CAP_TYPE_RESOLVER` with READ (admin: WRITE), else Perm. The
+  capability's object id is the profile number (at most 0xFFFF, else Inval).
+- Creates a two-page shared object, grants the caller and resolvd a
+  read-write handle each, and posts `EVENT_ATTACH` on resolvd's inbox. The
+  event's `grant` word carries the profile and the admin bit; only the
+  kernel writes it.
+- NoDev with no live resolvd, Again while its inbox is full.
+
 ### Service Registration
 
 #### SYS_SERVICE_REGISTER (70)
@@ -577,6 +606,8 @@ The ELF loader's failures are not errnos: `loader/elf.ritz` returns an
 | 10 | CAP_SERVICE | Named service |
 | 11 | CAP_POWER | ACPI power-off (AGAST #1888) |
 | 12 | CAP_DISPLAY | Framebuffer mapping (AGAST #1888) |
+| 13 | CAP_CLOCK | Set the wall clock |
+| 14 | CAP_RESOLVER | Ask resolvd (READ), its admin right (WRITE), serve as resolvd (GRANT); object id = profile |
 
 ### Capability Gate Policy
 
@@ -606,9 +637,10 @@ Console fds 0-2 stay ungated: a process denied the filesystem must still be
 able to report why.
 
 **Seeding and inheritance.** Init (pid 1) is seeded with POWER, DISPLAY,
-CHANNEL and NAMESPACE with CAP_RIGHT_ALL. A spawned child starts with an
-empty table and inherits DISPLAY, CHANNEL and NAMESPACE with its parent's
-rights, never widened (`cap_inherit_ambient`). POWER is never inherited:
+CHANNEL, NAMESPACE and RESOLVER with CAP_RIGHT_ALL. A spawned child starts
+with an empty table and inherits DISPLAY, CHANNEL, NAMESPACE and RESOLVER
+with its parent's rights and object id, never widened
+(`cap_inherit_ambient`). POWER is never inherited:
 only init can power the machine off, so no child can.
 
 **Granting.** Every other capability is granted explicitly. SYS_CAP_GRANT

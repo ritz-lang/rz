@@ -1,0 +1,104 @@
+# resolver: the exchange between a resolver client and resolvd
+#
+# A process holding the resolver capability (CAP_TYPE_RESOLVER) calls
+# ResolverAttach (238). The kernel makes one shared object of
+# RESOLVER_EXCHANGE_SIZE bytes, hands the client a handle to it, and posts
+# EVENT_ATTACH on resolvd's inbox with resolvd's handle and, in the event's
+# `grant` word, the profile and admin right of the client's capability. The
+# client cannot write that word, so it cannot change its own profile.
+#
+# The object is two slots of one page each. The client writes the request
+# slot and resolvd the reply slot:
+#
+#   offset 0x0000  request slot: seq u64, len u32, pad u32, body
+#   offset 0x1000  reply slot:   seq u64, len u32, pad u32, body
+#
+# A writer stores the body and its length, then fence() and the slot's new
+# seq; a reader loads seq, then fence() and copies the body out before it
+# looks at it. A reply's seq is the seq of the request it answers. Each side
+# wakes the other with ShmNotify(EVENT_DATA); the client's wait also sees
+# EVENT_PEER_CLOSE when resolvd exits, so a lookup in flight ends in an
+# error, not a hang.
+
+# The bytes of one resolver exchange; the kernel sizes the object from this.
+pub const RESOLVER_EXCHANGE_SIZE: u64 = 0x2000
+
+pub const REQUEST_SLOT_OFF: u64 = 0x0000
+pub const REPLY_SLOT_OFF: u64 = 0x1000
+
+const SLOT_SIZE: u64 = 0x1000
+const SLOT_SEQ_OFF: u64 = 0
+const SLOT_LEN_OFF: u64 = 8
+const SLOT_BODY_OFF: u64 = 16
+
+# The largest message one slot carries.
+pub const SLOT_BODY_MAX: i64 = 0x1000 - 16
+
+# The grant word's admin bit: the client's capability has the admin right.
+pub const RESOLVER_GRANT_ADMIN: u32 = 0x8000_0000
+
+# The highest profile number a grant word carries.
+pub const RESOLVER_PROFILE_MAX: u32 = 0xFFFF
+
+# The grant word for `profile` (at most RESOLVER_PROFILE_MAX) and `admin`.
+pub fn resolver_grant(profile: u32, admin: bool) -> u32
+    let bits: u32 = profile & RESOLVER_PROFILE_MAX
+    if admin
+        return bits | RESOLVER_GRANT_ADMIN
+    bits
+
+# The profile number a grant word names.
+pub fn resolver_grant_profile(grant: u32) -> u32
+    grant & RESOLVER_PROFILE_MAX
+
+# True when a grant word carries the admin right.
+pub fn resolver_grant_admin(grant: u32) -> bool
+    (grant & RESOLVER_GRANT_ADMIN) != 0
+
+# What one copy out of a slot found.
+pub enum SlotRead
+    Copied(i64)                 # this many body bytes are in the destination
+    TooLong(u64)                # the slot claims a length over the body or the destination
+
+# One slot of a mapped exchange. `base` is the slot's address in this
+# process's mapping of the object, which outlives the slot.
+pub struct ResolverSlot
+    base: u64
+
+impl ResolverSlot
+    # The request slot of the exchange mapped at `exchange`.
+    pub fn request(exchange: u64) -> ResolverSlot
+        ResolverSlot { base: exchange + REQUEST_SLOT_OFF }
+
+    # The reply slot of the exchange mapped at `exchange`.
+    pub fn reply(exchange: u64) -> ResolverSlot
+        ResolverSlot { base: exchange + REPLY_SLOT_OFF }
+
+    # The seq of the last message published in this slot; 0 before the first.
+    pub fn seq(self: @ResolverSlot) -> u64
+        atomic_load((self.base + SLOT_SEQ_OFF) as *u64)
+
+    # Publish `body` under `seq`. False, with nothing written, when `body`
+    # is over SLOT_BODY_MAX.
+    pub fn publish(self: @ResolverSlot, seq: u64, body: [u8]) -> bool
+        if body.len > SLOT_BODY_MAX
+            return false
+        let dst: *u8 = (self.base + SLOT_BODY_OFF) as *u8
+        for i in 0..body.len
+            dst[i] = body[i]
+        *((self.base + SLOT_LEN_OFF) as *u32) = body.len as u32
+        fence()
+        atomic_store((self.base + SLOT_SEQ_OFF) as *u64, seq)
+        true
+
+    # Copy the published body into `dst`. The peer may be writing the slot
+    # again, so the caller decodes the copy, never the slot.
+    pub fn read(self: @ResolverSlot, dst: [u8]) -> SlotRead
+        fence()
+        let len: u64 = *((self.base + SLOT_LEN_OFF) as *u32) as u64
+        if len > SLOT_BODY_MAX as u64 or len > dst.len as u64
+            return SlotRead.TooLong(len)
+        let src: *u8 = (self.base + SLOT_BODY_OFF) as *u8
+        for i in 0..len as i64
+            dst[i] = src[i]
+        SlotRead.Copied(len as i64)
