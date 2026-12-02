@@ -86,7 +86,30 @@ public-key authentication request.
 
 RFC 4254 channels: open/confirm/failure, window adjust, data, extended data,
 EOF and close, plus global and channel requests. The client offers `session`
-only; `direct-tcpip` and forwarding are out of scope (§6).
+only; `direct-tcpip` and forwarding are out of scope (§6). `Connection`
+(`connection.ritz`) takes one message payload at a time from the transport
+and queues payloads and `ChannelEvent`s; the codec is
+`connection/messages.ritz`, pty-req's terminal modes `connection/modes.ritz`
+and the exit mapping `connection/exit.ritz`. `Client` (`client.ritz`) routes
+packets to it once userauth succeeds.
+
+- **Requests:** `exec`, `shell` and `pty-req` ask for a reply and report
+  `RequestDone`; `env`, `window-change` and `signal` ask for none, as
+  OpenSSH's don't. Only `LANG` is passed by default.
+- **Flow control:** each session grants a 2 MiB window and a 32 KiB maximum
+  packet (OpenSSH's defaults) and returns what arrived in one
+  `WINDOW_ADJUST` once half the window is used. Data the caller writes waits
+  in the channel until the peer's window and maximum packet admit it; EOF
+  goes after the last byte. A peer that sends past its window, or a packet
+  past our maximum, is a protocol error.
+- **Closing:** each side's CLOSE is sent once; the channel is released when
+  both have crossed, in either order. Our `close` drops unsent data.
+- **Exit:** `exit-status` is the client's exit code (modulo 256);
+  `exit-signal` is 128 + the signal's number, or 255 for a signal RFC 4254
+  does not list.
+- **Global requests:** `keepalive@openssh.com` is acknowledged; any other
+  that wants a reply gets `REQUEST_FAILURE`. A channel the server opens
+  towards us is refused.
 
 ## 2. Platform traits
 

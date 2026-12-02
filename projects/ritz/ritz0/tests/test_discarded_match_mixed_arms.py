@@ -8,7 +8,8 @@ built a phi over the arms anyway, typed by the first (`phi %Result$unit_Errno
 [ %.11 ... ]` over an i64), which clang refused. The value of a match that is
 a statement (one not last in its block) or the tail of a fn with no return
 type is read by nothing: ritz1 now joins its arms with no phi, as it does
-for a void-call arm (AGAST #1654).
+for a void-call arm (AGAST #1654). So is the last statement of a loop's
+body: ssh's event loop ended a `for`/`loop` body in such a match.
 
 Every row runs on ritz0, ritz1_bootstrap and ritz1.
 """
@@ -56,6 +57,16 @@ ROWS = {
         + "fn f(c: i32) -> i32\n    match c\n        0 => pair()\n        _ => num()\n"
         "    7\n"
         "fn main() -> i32\n    f(0) + f(1) + g as i32\n", 25),
+    # The last statement of a `for` body, in a fn with a value.
+    "for_body_tail": (
+        PRELUDE
+        + "fn main() -> i32\n    for c in 0..2\n        match c\n"
+        "            0 => pair()\n            _ => num()\n    g as i32\n", 11),
+    # ...of a `while` body.
+    "while_body_tail": (
+        PRELUDE
+        + "fn main() -> i32\n    var c: i32 = 0\n    while c < 2\n        c += 1\n"
+        "        match c\n            1 => pair()\n            _ => num()\n    g as i32\n", 11),
 }
 
 

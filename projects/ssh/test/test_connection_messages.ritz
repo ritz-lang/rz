@@ -1,0 +1,389 @@
+# projects/ssh/test/test_connection_messages.ritz - RFC 4254 message codec
+#
+# Each connection message parses back to what was encoded, a short or
+# over-long payload is refused, the pty-req body and terminal modes match
+# RFC 4254 §6.2 and §8 byte for byte, and exit-status / exit-signal map to
+# the client's exit code.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
+
+import ssh.connection.exit {
+    EXIT_UNKNOWN_SIGNAL, ExitStatus, Signal, encode_exit_signal,
+    encode_exit_status, parse_exit_signal, parse_exit_status
+}
+import ssh.connection.messages {
+    ConnectionMessage, ConnectionMessageType, MessageParseError,
+    OpenFailureReason, encode_channel_failure, encode_channel_open,
+    encode_channel_request, encode_channel_success, encode_close, encode_data,
+    encode_eof, encode_extended_data, encode_global_request,
+    encode_open_confirmation, encode_open_failure, encode_request_failure,
+    encode_request_success, encode_window_adjust
+}
+import ssh.connection.modes { PtyRequest, TermSize, TerminalMode, TerminalModes }
+import ssh.wire { WireError }
+
+# The payload an encoder built.
+[[test_helper]]
+fn built(result: Result<Vec<u8>, WireError>) -> Vec<u8>
+    match result
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the message encodes"
+            vec_new<u8>()
+
+# True when `got` holds exactly `want`.
+fn same(got: [u8], want: [u8]) -> bool
+    if got.len != want.len
+        return false
+    for i in 0..got.len
+        if got[i] != want[i]
+            return false
+    true
+
+[[test]]
+fn test_message_type_maps_numbers() -> i32
+    assert ConnectionMessageType.from(80).unwrap_or(ConnectionMessageType.Close).number() == 80, "GLOBAL_REQUEST"
+    assert ConnectionMessageType.from(100).unwrap_or(ConnectionMessageType.Close).number() == 100, "CHANNEL_FAILURE"
+    assert ConnectionMessageType.from(83).is_none(), "83 is unassigned"
+    assert ConnectionMessageType.from(101).is_none(), "101 is past the range"
+    assert OpenFailureReason.from(2).unwrap_or(OpenFailureReason.ResourceShortage).number() == 2, "connect failed"
+    assert OpenFailureReason.from(0).is_none(), "reason 0 is unassigned"
+    assert OpenFailureReason.UnknownChannelType.name().eq("unknown channel type"), "reason name"
+    0
+
+[[test]]
+fn test_channel_open_is_the_rfc_layout() -> i32
+    let wire: Vec<u8> = built(encode_channel_open("session", 0, 2097152, 32768))
+    # byte 90, string "session", uint32 0, uint32 0x200000, uint32 0x8000
+    let want: [24]u8 = [90, 0, 0, 0, 7, 's', 'e', 's', 's', 'i', 'o', 'n',
+                        0, 0, 0, 0, 0, 0x20, 0, 0, 0, 0, 0x80, 0]
+    assert same(span_from_vec<u8>(@wire), @want), "CHANNEL_OPEN bytes"
+    match ConnectionMessage.parse(span_from_vec<u8>(@wire))
+        Ok(message) => match message
+            ChannelOpen(kind, sender, window, max_packet) =>
+                assert kind.eq("session"), "kind"
+                assert sender == 0, "sender"
+                assert window == 2097152, "window"
+                assert max_packet == 32768, "max packet"
+            _ =>
+                assert false, "a CHANNEL_OPEN"
+        Err(_) =>
+            assert false, "CHANNEL_OPEN parses"
+    0
+
+[[test]]
+fn test_channel_messages_round_trip() -> i32
+    let confirm: Vec<u8> = built(encode_open_confirmation(1, 9, 100, 50))
+    match ConnectionMessage.parse(span_from_vec<u8>(@confirm))
+        Ok(message) => match message
+            OpenConfirmation(recipient, sender, window, max_packet) =>
+                assert recipient == 1, "recipient"
+                assert sender == 9, "sender"
+                assert window == 100, "window"
+                assert max_packet == 50, "max packet"
+            _ =>
+                assert false, "an OPEN_CONFIRMATION"
+        Err(_) =>
+            assert false, "OPEN_CONFIRMATION parses"
+    let failure: Vec<u8> = built(encode_open_failure(2, OpenFailureReason.ConnectFailed, "no route"))
+    match ConnectionMessage.parse(span_from_vec<u8>(@failure))
+        Ok(message) => match message
+            OpenFailure(recipient, reason, description) =>
+                assert recipient == 2, "recipient"
+                assert reason == 2, "reason"
+                assert description.eq("no route"), "description"
+            _ =>
+                assert false, "an OPEN_FAILURE"
+        Err(_) =>
+            assert false, "OPEN_FAILURE parses"
+    let adjust: Vec<u8> = built(encode_window_adjust(3, 4096))
+    match ConnectionMessage.parse(span_from_vec<u8>(@adjust))
+        Ok(message) => match message
+            WindowAdjust(recipient, bytes) =>
+                assert recipient == 3, "recipient"
+                assert bytes == 4096, "bytes"
+            _ =>
+                assert false, "a WINDOW_ADJUST"
+        Err(_) =>
+            assert false, "WINDOW_ADJUST parses"
+    let data: Vec<u8> = built(encode_data(4, "hi"))
+    match ConnectionMessage.parse(span_from_vec<u8>(@data))
+        Ok(message) => match message
+            Data(recipient, bytes) =>
+                assert recipient == 4, "recipient"
+                assert same(bytes, "hi"), "data"
+            _ =>
+                assert false, "a DATA"
+        Err(_) =>
+            assert false, "DATA parses"
+    let stderr: Vec<u8> = built(encode_extended_data(5, 1, "oops"))
+    match ConnectionMessage.parse(span_from_vec<u8>(@stderr))
+        Ok(message) => match message
+            ExtendedData(recipient, code, bytes) =>
+                assert recipient == 5, "recipient"
+                assert code == 1, "stderr code"
+                assert same(bytes, "oops"), "data"
+            _ =>
+                assert false, "an EXTENDED_DATA"
+        Err(_) =>
+            assert false, "EXTENDED_DATA parses"
+    0
+
+[[test]]
+fn test_channel_control_messages_round_trip() -> i32
+    let eof: Vec<u8> = built(encode_eof(6))
+    match ConnectionMessage.parse(span_from_vec<u8>(@eof))
+        Ok(message) => match message
+            Eof(recipient) =>
+                assert recipient == 6, "EOF recipient"
+            _ =>
+                assert false, "an EOF"
+        Err(_) =>
+            assert false, "EOF parses"
+    let close: Vec<u8> = built(encode_close(7))
+    match ConnectionMessage.parse(span_from_vec<u8>(@close))
+        Ok(message) => match message
+            Close(recipient) =>
+                assert recipient == 7, "CLOSE recipient"
+            _ =>
+                assert false, "a CLOSE"
+        Err(_) =>
+            assert false, "CLOSE parses"
+    let success: Vec<u8> = built(encode_channel_success(8))
+    match ConnectionMessage.parse(span_from_vec<u8>(@success))
+        Ok(message) => match message
+            ChannelSuccess(recipient) =>
+                assert recipient == 8, "SUCCESS recipient"
+            _ =>
+                assert false, "a CHANNEL_SUCCESS"
+        Err(_) =>
+            assert false, "CHANNEL_SUCCESS parses"
+    let failure: Vec<u8> = built(encode_channel_failure(9))
+    match ConnectionMessage.parse(span_from_vec<u8>(@failure))
+        Ok(message) => match message
+            ChannelFailure(recipient) =>
+                assert recipient == 9, "FAILURE recipient"
+            _ =>
+                assert false, "a CHANNEL_FAILURE"
+        Err(_) =>
+            assert false, "CHANNEL_FAILURE parses"
+    let request: Vec<u8> = built(encode_channel_request(10, "exec", true, "\x00\x00\x00\x01x"))
+    match ConnectionMessage.parse(span_from_vec<u8>(@request))
+        Ok(message) => match message
+            ChannelRequest(recipient, name, want_reply, body) =>
+                assert recipient == 10, "request recipient"
+                assert name.eq("exec"), "request name"
+                assert want_reply, "want reply"
+                assert same(body, "\x00\x00\x00\x01x"), "request body"
+            _ =>
+                assert false, "a CHANNEL_REQUEST"
+        Err(_) =>
+            assert false, "CHANNEL_REQUEST parses"
+    0
+
+[[test]]
+fn test_global_messages_round_trip() -> i32
+    let request: Vec<u8> = built(encode_global_request("keepalive@openssh.com", true))
+    match ConnectionMessage.parse(span_from_vec<u8>(@request))
+        Ok(message) => match message
+            GlobalRequest(name, want_reply) =>
+                assert name.eq("keepalive@openssh.com"), "name"
+                assert want_reply, "want reply"
+            _ =>
+                assert false, "a GLOBAL_REQUEST"
+        Err(_) =>
+            assert false, "GLOBAL_REQUEST parses"
+    let success: Vec<u8> = built(encode_request_success())
+    match ConnectionMessage.parse(span_from_vec<u8>(@success))
+        Ok(message) => match message
+            RequestSuccess => pass
+            _ =>
+                assert false, "a REQUEST_SUCCESS"
+        Err(_) =>
+            assert false, "REQUEST_SUCCESS parses"
+    let failure: Vec<u8> = built(encode_request_failure())
+    match ConnectionMessage.parse(span_from_vec<u8>(@failure))
+        Ok(message) => match message
+            RequestFailure => pass
+            _ =>
+                assert false, "a REQUEST_FAILURE"
+        Err(_) =>
+            assert false, "REQUEST_FAILURE parses"
+    0
+
+[[test]]
+fn test_global_request_data_is_skipped() -> i32
+    # hostkeys-00@openssh.com carries host-key blobs after want_reply.
+    let raw: [32]u8 = [80, 0, 0, 0, 23, 'h', 'o', 's', 't', 'k', 'e', 'y', 's', '-', '0', '0',
+                       '@', 'o', 'p', 'e', 'n', 's', 's', 'h', '.', 'c', 'o', 'm', 0, 0xAB, 0xCD, 0xEF]
+    match ConnectionMessage.parse(@raw)
+        Ok(message) => match message
+            GlobalRequest(name, want_reply) =>
+                assert name.eq("hostkeys-00@openssh.com"), "name"
+                assert not want_reply, "no reply wanted"
+            _ =>
+                assert false, "a GLOBAL_REQUEST"
+        Err(_) =>
+            assert false, "request data after want_reply is allowed"
+    0
+
+[[test]]
+fn test_parse_refuses_bad_payloads() -> i32
+    let transport: [5]u8 = [21, 0, 0, 0, 0]
+    match ConnectionMessage.parse(@transport)
+        Ok(_) =>
+            assert false, "NEWKEYS is not a connection message"
+        Err(error) => match error
+            NotConnection(number) =>
+                assert number == 21, "names the number"
+            _ =>
+                assert false, "NotConnection"
+    let short: [3]u8 = [96, 0, 0]
+    match ConnectionMessage.parse(@short)
+        Ok(_) =>
+            assert false, "a short EOF is refused"
+        Err(error) => match error
+            Wire(inner) => match inner
+                Truncated => pass
+                _ =>
+                    assert false, "Truncated"
+            _ =>
+                assert false, "a wire error"
+    let long: [6]u8 = [97, 0, 0, 0, 1, 0xFF]
+    match ConnectionMessage.parse(@long)
+        Ok(_) =>
+            assert false, "a CLOSE with an extra byte is refused"
+        Err(error) => match error
+            TrailingBytes(number) =>
+                assert number == 97, "names CLOSE"
+            _ =>
+                assert false, "TrailingBytes"
+    let empty: [0]u8 = []
+    match ConnectionMessage.parse(@empty)
+        Ok(_) =>
+            assert false, "an empty payload is refused"
+        Err(error) => match error
+            Wire(_) => pass
+            _ =>
+                assert false, "a wire error"
+    # A data string that claims more bytes than follow.
+    let lying: [10]u8 = [94, 0, 0, 0, 0, 0, 0, 0, 9, 'x']
+    match ConnectionMessage.parse(@lying)
+        Ok(_) =>
+            assert false, "an over-long data string is refused"
+        Err(error) => match error
+            Wire(_) => pass
+            _ =>
+                assert false, "a wire error"
+    let described: StrView = MessageParseError.TrailingBytes(97).describe()
+    assert described.eq("connection message has trailing bytes"), "describe"
+    0
+
+[[test]]
+fn test_terminal_modes_encode_pairs_then_end() -> i32
+    var modes: TerminalModes = TerminalModes.new()
+    match modes.set(TerminalMode.Echo, 1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "ECHO is set"
+    match modes.set(TerminalMode.OutputSpeed, 38400)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "TTY_OP_OSPEED is set"
+    let wire: Vec<u8> = built(modes.encode())
+    # ECHO=53 → 1, TTY_OP_OSPEED=129 → 38400 (0x9600), TTY_OP_END.
+    let want: [11]u8 = [53, 0, 0, 0, 1, 129, 0, 0, 0x96, 0, 0]
+    assert same(span_from_vec<u8>(@wire), @want), "encoded modes"
+    let none: Vec<u8> = built(TerminalModes.new().encode())
+    assert none.len() == 1, "no modes is TTY_OP_END alone"
+    assert TerminalMode.Iutf8.opcode() == 42, "IUTF8 is RFC 8160's 42"
+    0
+
+[[test]]
+fn test_pty_request_body_is_the_rfc_layout() -> i32
+    var modes: TerminalModes = TerminalModes.new()
+    match modes.set(TerminalMode.Icanon, 0)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "ICANON is set"
+    let pty: PtyRequest = PtyRequest {
+        term: "xterm",
+        size: TermSize { cols: 80, rows: 24, width_px: 640, height_px: 480 },
+        modes: modes
+    }
+    let body: Vec<u8> = built(pty.body())
+    # string "xterm", uint32 80, 24, 640, 480, string (ICANON 0, END).
+    let want: [35]u8 = [0, 0, 0, 5, 'x', 't', 'e', 'r', 'm',
+                        0, 0, 0, 80, 0, 0, 0, 24, 0, 0, 2, 0x80, 0, 0, 1, 0xE0,
+                        0, 0, 0, 6, 51, 0, 0, 0, 0, 0]
+    assert same(span_from_vec<u8>(@body), @want), "pty-req body"
+    assert body.len() == 35, "pty-req body length"
+    let size: TermSize = TermSize.chars(132, 50)
+    assert size.cols == 132 and size.rows == 50, "characters"
+    assert size.width_px == 0 and size.height_px == 0, "no pixels"
+    0
+
+[[test]]
+fn test_exit_status_is_the_exit_code() -> i32
+    let three: Vec<u8> = built(encode_exit_status(3))
+    match parse_exit_status(span_from_vec<u8>(@three))
+        Ok(status) =>
+            assert status.exit_code() == 3, "exit 3"
+        Err(_) =>
+            assert false, "exit-status parses"
+    let wide: Vec<u8> = built(encode_exit_status(259))
+    match parse_exit_status(span_from_vec<u8>(@wide))
+        Ok(status) =>
+            assert status.exit_code() == 3, "a process status keeps the low byte"
+        Err(_) =>
+            assert false, "exit-status parses"
+    let short: [2]u8 = [0, 0]
+    assert parse_exit_status(@short).is_err(), "a short exit-status is refused"
+    let long: [5]u8 = [0, 0, 0, 0, 0]
+    assert parse_exit_status(@long).is_err(), "an over-long exit-status is refused"
+    0
+
+[[test]]
+fn test_exit_signal_is_128_plus_the_signal() -> i32
+    let killed: Vec<u8> = built(encode_exit_signal("KILL", false, "killed"))
+    match parse_exit_signal(span_from_vec<u8>(@killed))
+        Ok(status) =>
+            assert status.exit_code() == 137, "SIGKILL is 128 + 9"
+            match status
+                Killed(signal, core_dumped, message) =>
+                    assert signal.is_some(), "KILL is a known signal"
+                    assert not core_dumped, "no core"
+                    assert message.as_view().eq("killed"), "message"
+                Exited(_) =>
+                    assert false, "a signal"
+        Err(_) =>
+            assert false, "exit-signal parses"
+    let segv: Vec<u8> = built(encode_exit_signal("SEGV", true, ""))
+    match parse_exit_signal(span_from_vec<u8>(@segv))
+        Ok(status) =>
+            assert status.exit_code() == 139, "SIGSEGV is 128 + 11"
+        Err(_) =>
+            assert false, "exit-signal parses"
+    let odd: Vec<u8> = built(encode_exit_signal("WINCH", false, ""))
+    match parse_exit_signal(span_from_vec<u8>(@odd))
+        Ok(status) =>
+            assert status.exit_code() == EXIT_UNKNOWN_SIGNAL, "an unlisted signal"
+        Err(_) =>
+            assert false, "an unlisted signal still parses"
+    let short: [5]u8 = [0, 0, 0, 4, 'K']
+    assert parse_exit_signal(@short).is_err(), "a short exit-signal is refused"
+    0
+
+[[test]]
+fn test_signal_names_map_both_ways() -> i32
+    assert Signal.by_name("TERM").unwrap_or(Signal.Hup).number() == 15, "TERM"
+    assert Signal.by_name("INT").unwrap_or(Signal.Hup).number() == 2, "INT"
+    assert Signal.by_name("SIGTERM").is_none(), "names carry no SIG prefix"
+    assert Signal.by_name("term").is_none(), "names are upper case"
+    assert Signal.Usr2.name().eq("USR2"), "USR2"
+    assert Signal.Alrm.name().eq("ALRM"), "ALRM"
+    0

@@ -1,0 +1,142 @@
+# projects/ssh/lib/connection/modes.ritz - pty-req terminal size and modes
+#
+# A "pty-req" names the terminal type, its size in characters and pixels, and
+# the encoded terminal modes of RFC 4254 §8: a run of (opcode byte, uint32
+# value) pairs ended by TTY_OP_END. `TerminalModes` builds that run; the
+# driver reads its local termios and sets the modes it wants carried over.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
+
+import ssh.wire { WireError, Writer }
+
+# The opcode that ends an encoded mode run.
+const TTY_OP_END: u8 = 0
+
+# The terminal mode opcodes of RFC 4254 §8 and RFC 8160 (IUTF8).
+pub enum TerminalMode: u8
+    Vintr = 1
+    Vquit = 2
+    Verase = 3
+    Vkill = 4
+    Veof = 5
+    Veol = 6
+    Veol2 = 7
+    Vstart = 8
+    Vstop = 9
+    Vsusp = 10
+    Vdsusp = 11
+    Vreprint = 12
+    Vwerase = 13
+    Vlnext = 14
+    Vflush = 15
+    Vswtch = 16
+    Vstatus = 17
+    Vdiscard = 18
+    Ignpar = 30
+    Parmrk = 31
+    Inpck = 32
+    Istrip = 33
+    Inlcr = 34
+    Igncr = 35
+    Icrnl = 36
+    Iuclc = 37
+    Ixon = 38
+    Ixany = 39
+    Ixoff = 40
+    Imaxbel = 41
+    Iutf8 = 42
+    Isig = 50
+    Icanon = 51
+    Xcase = 52
+    Echo = 53
+    Echoe = 54
+    Echok = 55
+    Echonl = 56
+    Noflsh = 57
+    Tostop = 58
+    Iexten = 59
+    Echoctl = 60
+    Echoke = 61
+    Pendin = 62
+    Opost = 70
+    Olcuc = 71
+    Onlcr = 72
+    Ocrnl = 73
+    Onocr = 74
+    Onlret = 75
+    Cs7 = 90
+    Cs8 = 91
+    Parenb = 92
+    Parodd = 93
+    InputSpeed = 128            # TTY_OP_ISPEED, in bits per second
+    OutputSpeed = 129           # TTY_OP_OSPEED, in bits per second
+
+impl TerminalMode
+    # The opcode byte.
+    pub fn opcode(self: TerminalMode) -> u8
+        self as u8
+
+# A terminal's size: characters, and pixels where the terminal knows them
+# (zero otherwise, as RFC 4254 §6.2 allows).
+pub struct TermSize
+    cols: u32
+    rows: u32
+    width_px: u32
+    height_px: u32
+
+impl TermSize
+    # A size in characters with no pixel dimensions.
+    pub fn chars(cols: u32, rows: u32) -> TermSize
+        TermSize { cols: cols, rows: rows, width_px: 0, height_px: 0 }
+
+    # The four uint32s a pty-req and a window-change both carry.
+    pub fn write(self: @TermSize, writer: @&Writer) -> Result<(), WireError>
+        writer.write_u32(self.cols)?
+        writer.write_u32(self.rows)?
+        writer.write_u32(self.width_px)?
+        writer.write_u32(self.height_px)
+
+# An encoded run of terminal modes under construction.
+pub struct TerminalModes
+    pairs: Vec<u8>              # (opcode, uint32) pairs, without TTY_OP_END
+
+impl TerminalModes
+    # No modes: the server keeps its defaults.
+    pub fn new() -> TerminalModes
+        TerminalModes { pairs: vec_new<u8>() }
+
+    # Carry `mode` with `value`. A flag is 0 or 1; a control character is its
+    # byte value; a speed is in bits per second.
+    pub fn set(self: @&TerminalModes, mode: TerminalMode, value: u32) -> Result<(), WireError>
+        var writer: Writer = Writer.with_capacity(5)
+        writer.write_byte(mode.opcode())?
+        writer.write_u32(value)?
+        if not self.pairs.push_span(writer.bytes())
+            return Err(WireError.AllocationFailed)
+        Ok(())
+
+    # The encoded run, TTY_OP_END included, as the pty-req's string field.
+    pub fn encode(self: @TerminalModes) -> Result<Vec<u8>, WireError>
+        var writer: Writer = Writer.with_capacity(self.pairs.len() + 1)
+        writer.write_raw(span_from_vec<u8>(@self.pairs))?
+        writer.write_byte(TTY_OP_END)?
+        Ok(writer.into_vec())
+
+# A pty-req's fields: the TERM value, the size and the encoded modes.
+pub struct PtyRequest
+    term: StrView               # views the caller's text
+    size: TermSize
+    modes: TerminalModes
+
+impl PtyRequest
+    # The request-specific body of a "pty-req" channel request.
+    pub fn body(self: @PtyRequest) -> Result<Vec<u8>, WireError>
+        var writer: Writer = Writer.new()
+        writer.write_utf8(self.term)?
+        self.size.write(@&writer)?
+        let modes: Vec<u8> = self.modes.encode()?
+        writer.write_string(span_from_vec<u8>(@modes))?
+        Ok(writer.into_vec())

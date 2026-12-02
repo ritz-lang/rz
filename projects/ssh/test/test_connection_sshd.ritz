@@ -1,0 +1,266 @@
+# projects/ssh/test/test_connection_sshd.ritz - exec on a session against sshd
+#
+# A throwaway OpenSSH sshd on 127.0.0.1 authorizes a generated ed25519 key.
+# The client logs in, opens a session channel and runs a command: its stdout
+# and stderr come back on their own streams and its exit status (or 128 +
+# the signal that killed it) is the exit code. The same run through the
+# `ssh` binary exits with the remote status. Nothing leaves the host; if
+# sshd or ssh-keygen is missing the test says so and does not pass silently.
+
+import ritzlib.fs { mkdir, path_exists, remove_dir_all }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { span_empty, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { exec_capture, sandbox_path }
+import ritzlib.timer { now_nanos }
+
+import ritzlib.net { Socket }
+import ritzlib.os.env { env_get }
+
+import ssh.agent { NoAgent }
+import ssh.client { Client, ClientEvent, client_new }
+import ssh.connection { ChannelEvent, ChannelId }
+import ssh.transport { HostPolicy }
+import ssh.userauth { AuthIdentity }
+
+import test.support.sshd {
+    MAX_ROUNDS, PRIVATE_DIR_MODE, RECV_BYTES, Sshd, SystemRng, connect,
+    file_identity, find_tool, missing, path_in, start_sshd
+}
+
+# What one remote command produced.
+struct Run
+    stdout: Vec<u8>
+    stderr: Vec<u8>
+    exit_code: i32
+    closed: bool                 # the channel closed from both sides
+
+# A sandbox with an sshd that authorizes a fresh client key.
+struct Server
+    dir: String
+    client_key: String
+    sshd: Sshd
+
+# True when `got` holds exactly the bytes of `want`.
+fn bytes_equal(got: @Vec<u8>, want: StrView) -> bool
+    if got.len() != want.len
+        return false
+    for i in 0..want.len
+        if got.get(i) != want.get(i)
+            return false
+    true
+
+# Generate a client key in `dir` and start an sshd that authorizes it.
+[[test_helper]]
+fn serve(dir: String, sshd: StrView, keygen: StrView) -> Option<Server>
+    let client_key: String = path_in(dir.as_view(), "client_ed25519")
+    let gen: [7]StrView = ["-q", "-t", "ed25519", "-N", "", "-f", client_key.as_view()]
+    match exec_capture(keygen, @gen, span_empty<StrView>(), "")
+        Ok(captured) =>
+            if captured.status.exit_code != 0
+                assert false, "ssh-keygen writes the client key"
+                return None
+        Err(_) =>
+            assert false, "ssh-keygen runs"
+            return None
+    let authorized: String = path_in(dir.as_view(), "client_ed25519.pub")
+    let server: Sshd = start_sshd(dir.as_view(), sshd, keygen, authorized.as_view())
+    Some(Server { dir: dir, client_key: client_key, sshd: server })
+
+# Log in with `key` and run `command` on a session channel until it closes.
+[[test_helper]]
+fn run_exec(port: i32, user: StrView, key: StrView, command: StrView) -> Run
+    var run: Run = Run {
+        stdout: vec_new<u8>(), stderr: vec_new<u8>(), exit_code: -1, closed: false
+    }
+    var identities: Vec<AuthIdentity> = vec_new<AuthIdentity>()
+    match file_identity(key, "")
+        Some(identity) => identities.push(identity)
+        None =>
+            assert false, "the generated private key parses"
+            return run
+    var socket: Socket = match connect(port)
+        Some(value) => value
+        None =>
+            assert false, "sshd accepts a loopback connection"
+            return run
+    defer socket.close()
+    var client: Client<SystemRng, NoAgent> = match client_new(
+        SystemRng{}, HostPolicy.AcceptAny, 0, user, identities, NoAgent{})
+        Ok(value) => value
+        Err(_) =>
+            assert false, "the client starts"
+            return run
+    var rounds: i64 = 0
+    while not run.closed and not client.is_done() and rounds < MAX_ROUNDS
+        rounds += 1
+        let out: Vec<u8> = match client.take_output()
+            Ok(bytes) => bytes
+            Err(_) =>
+                assert false, "the client's output is sealed"
+                return run
+        if out.len() > 0
+            match socket.send_all(span_from_vec<u8>(@out))
+                Ok(_) => pass
+                Err(_) =>
+                    assert false, "the client's bytes are sent"
+                    return run
+        var buf: Vec<u8> = vec_new<u8>()
+        match socket.recv_into(@&buf, RECV_BYTES)
+            Ok(read) =>
+                if read == 0
+                    break
+            Err(_) =>
+                assert false, "sshd answers the client"
+                return run
+        client.feed(span_from_vec<u8>(@buf))
+        match client.advance(now_nanos() / 1_000_000)
+            Ok(_) => pass
+            Err(error) =>
+                let text: String = error.describe()
+                eprint("client failed: {text.as_view()}\n")
+                assert false, "the client advances"
+                return run
+        loop
+            match client.next_event()
+                Some(event) => match event
+                    ClientEvent.Authenticated =>
+                        assert client.channels().open_session().is_ok(), "a session opens"
+                    ClientEvent.Channel(channel_event) =>
+                        on_channel(@&client, channel_event, command, @&run)
+                    ClientEvent.Banner(_) => pass
+                    ClientEvent.ServerSigAlgs(_) => pass
+                    ClientEvent.HostKeyUnknown(_) => pass
+                    ClientEvent.Failed(_, _) =>
+                        assert false, "the authorized key logs in"
+                    ClientEvent.Disconnected(_, description) =>
+                        eprint("disconnected: {description.as_view()}\n")
+                None => break
+    run
+
+# Record one channel event, and start the command once the channel opens.
+[[test_helper]]
+fn on_channel(client: @&Client<SystemRng, NoAgent>, event: ChannelEvent,
+              command: StrView, run: @&Run)
+    match event
+        Opened(channel) =>
+            let channels = client.channels()
+            assert channels.request_exec(channel, command).is_ok(), "exec is sent"
+            assert channels.send_eof(channel).is_ok(), "stdin ends"
+        OpenFailed(_, _, _) =>
+            assert false, "sshd opens the session"
+        RequestDone(_, _, accepted) =>
+            assert accepted, "sshd runs the command"
+        Data(_, data) =>
+            run.stdout.push_span(span_from_vec<u8>(@data))
+        Stderr(_, data) =>
+            run.stderr.push_span(span_from_vec<u8>(@data))
+        Exited(_, status) =>
+            run.exit_code = status.exit_code()
+        Eof(_) => pass
+        Closed(_) =>
+            run.closed = true
+
+[[test]]
+fn test_exec_returns_output_and_exit_status() -> i32
+    let sshd: String = match find_tool("sshd", "/usr/sbin/sshd")
+        Some(path) => path
+        None => return missing("sshd")
+    let keygen: String = match find_tool("ssh-keygen", "/usr/bin/ssh-keygen")
+        Some(path) => path
+        None => return missing("ssh-keygen")
+    let user: StrView = env_get("USER").unwrap_or("root")
+    let dir: String = sandbox_path("rz_ssh_exec", "")
+    match mkdir(dir.as_view(), PRIVATE_DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sandbox directory is creatable"
+            return 1
+    defer remove_dir_all(dir.as_view())
+    let server: Server = match serve(dir.clone(), sshd.as_view(), keygen.as_view())
+        Some(value) => value
+        None => return 1
+    let run: Run = run_exec(server.sshd.port, user, server.client_key.as_view(),
+                            "printf x; exit 3")
+    assert run.closed, "the channel closes"
+    assert bytes_equal(@run.stdout, "x"), "stdout is x"
+    assert run.stderr.len() == 0, "nothing on stderr"
+    assert run.exit_code == 3, "the remote exit status"
+    0
+
+[[test]]
+fn test_exec_separates_stderr_and_reports_a_signal() -> i32
+    let sshd: String = match find_tool("sshd", "/usr/sbin/sshd")
+        Some(path) => path
+        None => return missing("sshd")
+    let keygen: String = match find_tool("ssh-keygen", "/usr/bin/ssh-keygen")
+        Some(path) => path
+        None => return missing("ssh-keygen")
+    let user: StrView = env_get("USER").unwrap_or("root")
+    let dir: String = sandbox_path("rz_ssh_signal", "")
+    match mkdir(dir.as_view(), PRIVATE_DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sandbox directory is creatable"
+            return 1
+    defer remove_dir_all(dir.as_view())
+    let server: Server = match serve(dir.clone(), sshd.as_view(), keygen.as_view())
+        Some(value) => value
+        None => return 1
+    let run: Run = run_exec(server.sshd.port, user, server.client_key.as_view(),
+                            "printf out; printf err >&2; kill -TERM $$")
+    assert run.closed, "the channel closes"
+    assert bytes_equal(@run.stdout, "out"), "stdout"
+    assert bytes_equal(@run.stderr, "err"), "stderr on its own stream"
+    assert run.exit_code == 143, "SIGTERM is 128 + 15"
+    0
+
+# The built `ssh` binary, by a path relative to the package.
+fn ssh_binary() -> StrView
+    if path_exists("build/debug/ssh")
+        return "build/debug/ssh"
+    "./build/debug/ssh"
+
+[[test]]
+fn test_ssh_binary_exits_with_the_remote_status() -> i32
+    let sshd: String = match find_tool("sshd", "/usr/sbin/sshd")
+        Some(path) => path
+        None => return missing("sshd")
+    let keygen: String = match find_tool("ssh-keygen", "/usr/bin/ssh-keygen")
+        Some(path) => path
+        None => return missing("ssh-keygen")
+    let user: StrView = env_get("USER").unwrap_or("root")
+    let dir: String = sandbox_path("rz_ssh_binary", "")
+    match mkdir(dir.as_view(), PRIVATE_DIR_MODE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the sandbox directory is creatable"
+            return 1
+    defer remove_dir_all(dir.as_view())
+    let server: Server = match serve(dir.clone(), sshd.as_view(), keygen.as_view())
+        Some(value) => value
+        None => return 1
+    # The binary connects once; wait until sshd listens.
+    match connect(server.sshd.port)
+        Some(probe) =>
+            var listening: Socket = probe
+            listening.close()
+        None =>
+            assert false, "sshd accepts a loopback connection"
+            return 1
+    var port: String = string_new()
+    format_into(@&port, "{server.sshd.port}")
+    var target: String = string_new()
+    format_into(@&target, "{user}@127.0.0.1")
+    let args: [6]StrView = ["-p", port.as_view(), "-i", server.client_key.as_view(),
+                            target.as_view(), "printf x; exit 3"]
+    # A scratch HOME and no agent: the developer's keys and config stay out.
+    let env: [1]StrView = ["HOME=/nonexistent"]
+    match exec_capture(ssh_binary(), @args, @env, "")
+        Ok(captured) =>
+            assert bytes_equal(@captured.out, "x"), "the remote output"
+            assert captured.status.exit_code == 3, "the remote exit status"
+        Err(_) =>
+            assert false, "the ssh binary runs"
+    0

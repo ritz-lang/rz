@@ -1,0 +1,353 @@
+# projects/ssh/lib/connection/messages.ritz - RFC 4254 connection messages
+#
+# The global and channel messages of the connection protocol, numbers 80 to
+# 100. `ConnectionMessage.parse` reads one packet payload, message-type byte included, into a
+# `ConnectionMessage` whose strings view the payload. Each `encode_*` builds
+# one payload; the client and a test's scripted server share them.
+
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import ssh.wire { Reader, WireError, Writer }
+
+# The connection protocol's message numbers (RFC 4250 §4.1.2).
+pub enum ConnectionMessageType: u8
+    GlobalRequest = 80
+    RequestSuccess = 81
+    RequestFailure = 82
+    ChannelOpen = 90
+    OpenConfirmation = 91
+    OpenFailure = 92
+    WindowAdjust = 93
+    Data = 94
+    ExtendedData = 95
+    Eof = 96
+    Close = 97
+    ChannelRequest = 98
+    ChannelSuccess = 99
+    ChannelFailure = 100
+
+impl ConnectionMessageType
+    # The message an on-wire number names, or None outside 80..100.
+    pub fn from(value: u8) -> Option<ConnectionMessageType>
+        match value
+            80 => Some(ConnectionMessageType.GlobalRequest)
+            81 => Some(ConnectionMessageType.RequestSuccess)
+            82 => Some(ConnectionMessageType.RequestFailure)
+            90 => Some(ConnectionMessageType.ChannelOpen)
+            91 => Some(ConnectionMessageType.OpenConfirmation)
+            92 => Some(ConnectionMessageType.OpenFailure)
+            93 => Some(ConnectionMessageType.WindowAdjust)
+            94 => Some(ConnectionMessageType.Data)
+            95 => Some(ConnectionMessageType.ExtendedData)
+            96 => Some(ConnectionMessageType.Eof)
+            97 => Some(ConnectionMessageType.Close)
+            98 => Some(ConnectionMessageType.ChannelRequest)
+            99 => Some(ConnectionMessageType.ChannelSuccess)
+            100 => Some(ConnectionMessageType.ChannelFailure)
+            _ => None
+
+    # The on-wire number.
+    pub fn number(self: ConnectionMessageType) -> u8
+        self as u8
+
+# Why the peer refused a CHANNEL_OPEN (RFC 4254 §5.1).
+pub enum OpenFailureReason: u32
+    AdministrativelyProhibited = 1
+    ConnectFailed = 2
+    UnknownChannelType = 3
+    ResourceShortage = 4
+
+impl OpenFailureReason
+    # The reason an on-wire number names, or None for an unassigned one.
+    pub fn from(value: u32) -> Option<OpenFailureReason>
+        match value
+            1 => Some(OpenFailureReason.AdministrativelyProhibited)
+            2 => Some(OpenFailureReason.ConnectFailed)
+            3 => Some(OpenFailureReason.UnknownChannelType)
+            4 => Some(OpenFailureReason.ResourceShortage)
+            _ => None
+
+    # The on-wire number.
+    pub fn number(self: OpenFailureReason) -> u32
+        self as u32
+
+    # The RFC's name for the reason.
+    pub fn name(self: OpenFailureReason) -> StrView
+        match self
+            AdministrativelyProhibited => "administratively prohibited"
+            ConnectFailed => "connect failed"
+            UnknownChannelType => "unknown channel type"
+            ResourceShortage => "resource shortage"
+
+# The data type code of CHANNEL_EXTENDED_DATA that carries stderr.
+pub const EXTENDED_DATA_STDERR: u32 = 1
+
+# One connection-protocol message. Every StrView and [u8] views the payload
+# it was parsed from, which must outlive it.
+pub enum ConnectionMessage
+    GlobalRequest
+        name: StrView
+        want_reply: bool
+    RequestSuccess
+    RequestFailure
+    ChannelOpen
+        kind: StrView
+        sender: u32
+        window: u32
+        max_packet: u32
+    OpenConfirmation
+        recipient: u32
+        sender: u32
+        window: u32
+        max_packet: u32
+    OpenFailure
+        recipient: u32
+        reason: u32
+        description: StrView
+    WindowAdjust
+        recipient: u32
+        bytes: u32
+    Data
+        recipient: u32
+        data: [u8]
+    ExtendedData
+        recipient: u32
+        code: u32
+        data: [u8]
+    Eof(u32)
+    Close(u32)
+    ChannelRequest
+        recipient: u32
+        name: StrView
+        want_reply: bool
+        body: [u8]              # the request-specific fields, unparsed
+    ChannelSuccess(u32)
+    ChannelFailure(u32)
+
+impl ConnectionMessage
+    # Parse one payload whose first byte is a connection message number.
+    # Trailing bytes after the last field are refused (`Truncated` is reserved
+    # for a short field; `TrailingBytes` names the extra).
+    pub fn parse(payload: [u8]) -> Result<ConnectionMessage, MessageParseError>
+        var reader: Reader = Reader.new(payload)
+        let number: u8 = wire(reader.read_byte())?
+        let kind: ConnectionMessageType = match ConnectionMessageType.from(number)
+            Some(value) => value
+            None => return Err(MessageParseError.NotConnection(number))
+        let message: ConnectionMessage = match kind
+            GlobalRequest => read_global_request(@&reader)?
+            RequestSuccess =>
+                skip_rest(@&reader)?
+                ConnectionMessage.RequestSuccess
+            RequestFailure => ConnectionMessage.RequestFailure
+            ChannelOpen => read_channel_open(@&reader)?
+            OpenConfirmation => read_open_confirmation(@&reader)?
+            OpenFailure => read_open_failure(@&reader)?
+            WindowAdjust => read_window_adjust(@&reader)?
+            Data => read_data(@&reader)?
+            ExtendedData => read_extended_data(@&reader)?
+            Eof => ConnectionMessage.Eof(wire(reader.read_u32())?)
+            Close => ConnectionMessage.Close(wire(reader.read_u32())?)
+            ChannelRequest => read_channel_request(@&reader)?
+            ChannelSuccess => ConnectionMessage.ChannelSuccess(wire(reader.read_u32())?)
+            ChannelFailure => ConnectionMessage.ChannelFailure(wire(reader.read_u32())?)
+        if not reader.at_end()
+            return Err(MessageParseError.TrailingBytes(number))
+        Ok(message)
+
+# Request- or type-specific data this client acts on by name alone, skipped.
+fn skip_rest(reader: @&Reader) -> Result<(), MessageParseError>
+    let rest: i64 = reader.remaining()
+    wire(reader.read_raw(rest))?
+    Ok(())
+
+fn read_global_request(reader: @&Reader) -> Result<ConnectionMessage, MessageParseError>
+    let name: StrView = wire(reader.read_utf8())?
+    let want_reply: bool = wire(reader.read_bool())?
+    skip_rest(reader)?
+    Ok(ConnectionMessage.GlobalRequest { name: name, want_reply: want_reply })
+
+fn read_channel_open(reader: @&Reader) -> Result<ConnectionMessage, MessageParseError>
+    let kind: StrView = wire(reader.read_utf8())?
+    let sender: u32 = wire(reader.read_u32())?
+    let window: u32 = wire(reader.read_u32())?
+    let max_packet: u32 = wire(reader.read_u32())?
+    skip_rest(reader)?
+    Ok(ConnectionMessage.ChannelOpen {
+        kind: kind, sender: sender, window: window, max_packet: max_packet
+    })
+
+fn read_open_confirmation(reader: @&Reader) -> Result<ConnectionMessage, MessageParseError>
+    let recipient: u32 = wire(reader.read_u32())?
+    let sender: u32 = wire(reader.read_u32())?
+    let window: u32 = wire(reader.read_u32())?
+    let max_packet: u32 = wire(reader.read_u32())?
+    Ok(ConnectionMessage.OpenConfirmation {
+        recipient: recipient, sender: sender, window: window, max_packet: max_packet
+    })
+
+fn read_open_failure(reader: @&Reader) -> Result<ConnectionMessage, MessageParseError>
+    let recipient: u32 = wire(reader.read_u32())?
+    let reason: u32 = wire(reader.read_u32())?
+    let description: StrView = wire(reader.read_utf8())?
+    wire(reader.read_utf8())?
+    Ok(ConnectionMessage.OpenFailure {
+        recipient: recipient, reason: reason, description: description
+    })
+
+fn read_window_adjust(reader: @&Reader) -> Result<ConnectionMessage, MessageParseError>
+    let recipient: u32 = wire(reader.read_u32())?
+    let bytes: u32 = wire(reader.read_u32())?
+    Ok(ConnectionMessage.WindowAdjust { recipient: recipient, bytes: bytes })
+
+fn read_data(reader: @&Reader) -> Result<ConnectionMessage, MessageParseError>
+    let recipient: u32 = wire(reader.read_u32())?
+    let data: [u8] = wire(reader.read_string())?
+    Ok(ConnectionMessage.Data { recipient: recipient, data: data })
+
+fn read_extended_data(reader: @&Reader) -> Result<ConnectionMessage, MessageParseError>
+    let recipient: u32 = wire(reader.read_u32())?
+    let code: u32 = wire(reader.read_u32())?
+    let data: [u8] = wire(reader.read_string())?
+    Ok(ConnectionMessage.ExtendedData { recipient: recipient, code: code, data: data })
+
+fn read_channel_request(reader: @&Reader) -> Result<ConnectionMessage, MessageParseError>
+    let recipient: u32 = wire(reader.read_u32())?
+    let name: StrView = wire(reader.read_utf8())?
+    let want_reply: bool = wire(reader.read_bool())?
+    let rest: i64 = reader.remaining()
+    let body: [u8] = wire(reader.read_raw(rest))?
+    Ok(ConnectionMessage.ChannelRequest {
+        recipient: recipient, name: name, want_reply: want_reply, body: body
+    })
+
+# Why a payload is not a well-formed connection message.
+pub enum MessageParseError
+    NotConnection(u8)           # the message number is outside 80..100
+    Wire(WireError)             # a field is short or not valid UTF-8
+    TrailingBytes(u8)           # the message has bytes after its last field
+
+impl MessageParseError
+    # A short message for a protocol error, never including field contents.
+    pub fn describe(self: MessageParseError) -> StrView
+        match self
+            NotConnection(_) => "not a connection-protocol message"
+            Wire(error) => error.describe()
+            TrailingBytes(_) => "connection message has trailing bytes"
+
+fn wire<T>(result: Result<T, WireError>) -> Result<T, MessageParseError>
+    match result
+        Ok(value) => Ok(value)
+        Err(error) => Err(MessageParseError.Wire(error))
+
+# A writer with the message-type byte already written.
+fn start(kind: ConnectionMessageType) -> Result<Writer, WireError>
+    var writer: Writer = Writer.new()
+    writer.write_byte(kind.number())?
+    Ok(writer)
+
+# GLOBAL_REQUEST with no request-specific data.
+pub fn encode_global_request(name: StrView, want_reply: bool) -> Result<Vec<u8>, WireError>
+    var writer: Writer = start(ConnectionMessageType.GlobalRequest)?
+    writer.write_utf8(name)?
+    writer.write_bool(want_reply)?
+    Ok(writer.into_vec())
+
+# REQUEST_SUCCESS with no response data.
+pub fn encode_request_success() -> Result<Vec<u8>, WireError>
+    let writer: Writer = start(ConnectionMessageType.RequestSuccess)?
+    Ok(writer.into_vec())
+
+# REQUEST_FAILURE.
+pub fn encode_request_failure() -> Result<Vec<u8>, WireError>
+    let writer: Writer = start(ConnectionMessageType.RequestFailure)?
+    Ok(writer.into_vec())
+
+# CHANNEL_OPEN of `kind`, with no type-specific data.
+pub fn encode_channel_open(kind: StrView, sender: u32, window: u32,
+                           max_packet: u32) -> Result<Vec<u8>, WireError>
+    var writer: Writer = start(ConnectionMessageType.ChannelOpen)?
+    writer.write_utf8(kind)?
+    writer.write_u32(sender)?
+    writer.write_u32(window)?
+    writer.write_u32(max_packet)?
+    Ok(writer.into_vec())
+
+# CHANNEL_OPEN_CONFIRMATION.
+pub fn encode_open_confirmation(recipient: u32, sender: u32, window: u32,
+                                max_packet: u32) -> Result<Vec<u8>, WireError>
+    var writer: Writer = start(ConnectionMessageType.OpenConfirmation)?
+    writer.write_u32(recipient)?
+    writer.write_u32(sender)?
+    writer.write_u32(window)?
+    writer.write_u32(max_packet)?
+    Ok(writer.into_vec())
+
+# CHANNEL_OPEN_FAILURE with an empty language tag.
+pub fn encode_open_failure(recipient: u32, reason: OpenFailureReason,
+                           description: StrView) -> Result<Vec<u8>, WireError>
+    var writer: Writer = start(ConnectionMessageType.OpenFailure)?
+    writer.write_u32(recipient)?
+    writer.write_u32(reason.number())?
+    writer.write_utf8(description)?
+    writer.write_utf8("")?
+    Ok(writer.into_vec())
+
+# CHANNEL_WINDOW_ADJUST.
+pub fn encode_window_adjust(recipient: u32, bytes: u32) -> Result<Vec<u8>, WireError>
+    var writer: Writer = start(ConnectionMessageType.WindowAdjust)?
+    writer.write_u32(recipient)?
+    writer.write_u32(bytes)?
+    Ok(writer.into_vec())
+
+# CHANNEL_DATA.
+pub fn encode_data(recipient: u32, data: [u8]) -> Result<Vec<u8>, WireError>
+    var writer: Writer = start(ConnectionMessageType.Data)?
+    writer.write_u32(recipient)?
+    writer.write_string(data)?
+    Ok(writer.into_vec())
+
+# CHANNEL_EXTENDED_DATA with data type `code`.
+pub fn encode_extended_data(recipient: u32, code: u32, data: [u8]) -> Result<Vec<u8>, WireError>
+    var writer: Writer = start(ConnectionMessageType.ExtendedData)?
+    writer.write_u32(recipient)?
+    writer.write_u32(code)?
+    writer.write_string(data)?
+    Ok(writer.into_vec())
+
+# CHANNEL_EOF.
+pub fn encode_eof(recipient: u32) -> Result<Vec<u8>, WireError>
+    var writer: Writer = start(ConnectionMessageType.Eof)?
+    writer.write_u32(recipient)?
+    Ok(writer.into_vec())
+
+# CHANNEL_CLOSE.
+pub fn encode_close(recipient: u32) -> Result<Vec<u8>, WireError>
+    var writer: Writer = start(ConnectionMessageType.Close)?
+    writer.write_u32(recipient)?
+    Ok(writer.into_vec())
+
+# CHANNEL_REQUEST; `body` is the request-specific fields, already encoded.
+pub fn encode_channel_request(recipient: u32, name: StrView, want_reply: bool,
+                              body: [u8]) -> Result<Vec<u8>, WireError>
+    var writer: Writer = start(ConnectionMessageType.ChannelRequest)?
+    writer.write_u32(recipient)?
+    writer.write_utf8(name)?
+    writer.write_bool(want_reply)?
+    writer.write_raw(body)?
+    Ok(writer.into_vec())
+
+# CHANNEL_SUCCESS.
+pub fn encode_channel_success(recipient: u32) -> Result<Vec<u8>, WireError>
+    var writer: Writer = start(ConnectionMessageType.ChannelSuccess)?
+    writer.write_u32(recipient)?
+    Ok(writer.into_vec())
+
+# CHANNEL_FAILURE.
+pub fn encode_channel_failure(recipient: u32) -> Result<Vec<u8>, WireError>
+    var writer: Writer = start(ConnectionMessageType.ChannelFailure)?
+    writer.write_u32(recipient)?
+    Ok(writer.into_vec())

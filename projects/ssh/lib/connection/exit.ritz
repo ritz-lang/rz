@@ -1,0 +1,142 @@
+# projects/ssh/lib/connection/exit.ritz - how the remote command ended
+#
+# A session channel reports its command's end with an "exit-status" (the
+# exit code) or an "exit-signal" (the signal that killed it, RFC 4254
+# §6.10). The client exits with the same code, and with 128 + the signal's
+# number for a signal, as a shell and OpenSSH do. The same signal names are
+# what a "signal" request sends.
+
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import ssh.connection.messages { ConnectionMessageType, MessageParseError }
+import ssh.wire { Reader, WireError, Writer }
+
+# The exit code for a signal outside RFC 4254's list, and OpenSSH's own
+# failure code.
+pub const EXIT_UNKNOWN_SIGNAL: i32 = 255
+const EXIT_SIGNAL_BASE: i32 = 128
+const EXIT_CODE_MODULUS: u32 = 256
+
+# The signals RFC 4254 §6.10 names, each stored as its POSIX number.
+pub enum Signal: u8
+    Hup = 1
+    Int = 2
+    Quit = 3
+    Ill = 4
+    Abrt = 6
+    Fpe = 8
+    Kill = 9
+    Usr1 = 10
+    Segv = 11
+    Usr2 = 12
+    Pipe = 13
+    Alrm = 14
+    Term = 15
+
+const SIGNALS: [13]Signal = [
+    Signal.Hup, Signal.Int, Signal.Quit, Signal.Ill, Signal.Abrt, Signal.Fpe,
+    Signal.Kill, Signal.Usr1, Signal.Segv, Signal.Usr2, Signal.Pipe,
+    Signal.Alrm, Signal.Term
+]
+
+impl Signal
+    # The signal RFC 4254 spells `name` (without "SIG"), or None.
+    pub fn by_name(name: StrView) -> Option<Signal>
+        for signal in SIGNALS
+            if signal.name().eq(name)
+                return Some(signal)
+        None
+
+    # The RFC 4254 name, without "SIG".
+    pub fn name(self: Signal) -> StrView
+        match self
+            Hup => "HUP"
+            Int => "INT"
+            Quit => "QUIT"
+            Ill => "ILL"
+            Abrt => "ABRT"
+            Fpe => "FPE"
+            Kill => "KILL"
+            Usr1 => "USR1"
+            Segv => "SEGV"
+            Usr2 => "USR2"
+            Pipe => "PIPE"
+            Alrm => "ALRM"
+            Term => "TERM"
+
+    # The POSIX signal number.
+    pub fn number(self: Signal) -> u8
+        self as u8
+
+# How a remote command ended.
+pub enum ExitStatus
+    Exited(u32)                 # "exit-status": the command's exit code
+    Killed
+        signal: Option<Signal>  # None: a name RFC 4254 does not list
+        core_dumped: bool
+        message: String
+
+impl ExitStatus
+    # The code the client exits with: the command's own code (modulo 256, as
+    # a process status holds), 128 + the signal number, or
+    # EXIT_UNKNOWN_SIGNAL for a signal with no number.
+    pub fn exit_code(self: @ExitStatus) -> i32
+        match self
+            Exited(code) => (code % EXIT_CODE_MODULUS) as i32
+            Killed(signal, _, _) =>
+                match signal
+                    Some(known) => EXIT_SIGNAL_BASE + (known.number() as i32)
+                    None => EXIT_UNKNOWN_SIGNAL
+
+# The body of an "exit-status" request: one uint32.
+pub fn parse_exit_status(body: [u8]) -> Result<ExitStatus, MessageParseError>
+    var reader: Reader = Reader.new(body)
+    let code: u32 = exit_wire(reader.read_u32())?
+    exit_end(@reader)?
+    Ok(ExitStatus.Exited(code))
+
+# The body of an "exit-signal" request: the signal name, whether a core was
+# dumped, an error message and its language tag.
+pub fn parse_exit_signal(body: [u8]) -> Result<ExitStatus, MessageParseError>
+    var reader: Reader = Reader.new(body)
+    let name: StrView = exit_wire(reader.read_utf8())?
+    let core_dumped: bool = exit_wire(reader.read_bool())?
+    let message: StrView = exit_wire(reader.read_utf8())?
+    exit_wire(reader.read_utf8())?
+    exit_end(@reader)?
+    Ok(ExitStatus.Killed {
+        signal: Signal.by_name(name),
+        core_dumped: core_dumped,
+        message: string_from(message)
+    })
+
+# The body of an "exit-status" request, as a server sends it.
+pub fn encode_exit_status(code: u32) -> Result<Vec<u8>, WireError>
+    var writer: Writer = Writer.with_capacity(4)
+    writer.write_u32(code)?
+    Ok(writer.into_vec())
+
+# The body of an "exit-signal" request, as a server sends it. `name` is the
+# signal's name without "SIG"; it need not be one RFC 4254 lists.
+pub fn encode_exit_signal(name: StrView, core_dumped: bool,
+                          message: StrView) -> Result<Vec<u8>, WireError>
+    var writer: Writer = Writer.new()
+    writer.write_utf8(name)?
+    writer.write_bool(core_dumped)?
+    writer.write_utf8(message)?
+    writer.write_utf8("")?
+    Ok(writer.into_vec())
+
+fn exit_wire<T>(result: Result<T, WireError>) -> Result<T, MessageParseError>
+    match result
+        Ok(value) => Ok(value)
+        Err(error) => Err(MessageParseError.Wire(error))
+
+fn exit_end(reader: @Reader) -> Result<(), MessageParseError>
+    if not reader.at_end()
+        return Err(MessageParseError.TrailingBytes(ConnectionMessageType.ChannelRequest.number()))
+    Ok(())
