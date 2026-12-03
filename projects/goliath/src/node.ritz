@@ -1,0 +1,207 @@
+# node: the Goliath 2 tree node envelope codec (docs/GOLIATH2_FORMAT.md 5.5)
+#
+# A node is 16 KiB. The bytes a parent's Ref covers are the header and the
+# body; the Places and trailer follow and are not hashed by the parent:
+#
+#   | header 32 B | body, [compressed] items | Places | trailer 32 B |
+#   |<--------- covered by the parent's Ref --------->|              |
+#
+# The body's item encoding belongs to the tree (an internal item is a key
+# and a Ref; a leaf item is a key and a value). This module owns the
+# envelope: it checks every length and count before any of them is used,
+# and hands the body and Places back as views. The tree layer checks that
+# the number of Places equals the number of Refs and that keys increase.
+#
+# Layout (integers little-endian):
+#
+#   header   0   magic             u32   (GLN2)
+#            4   kind              u8    (TreeKind)
+#            5   level             u8    (0 is a leaf, below MAX_HEIGHT)
+#            6   item count        u16
+#            8   body length       u32   (raw)
+#            12  stored body length u32  (on the device)
+#            16  codec             u8    (Raw or Lz4)
+#            17  flags             u8    (zero)
+#            18  reserved          u16   (zero)
+#            20  reserved          12 x u8 (zero)
+#   body     32  stored_body_length bytes
+#   places       count x 24-byte Place
+#   trailer     32 bytes: address u64, 128-bit hash, 8 bytes reserved
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.endian { endian_read_u16_le, endian_read_u32_le, endian_read_u64_le, endian_write_u16_le, endian_write_u32_le, endian_write_u64_le }
+import goliath.format { FormatError, NODE_SIZE, MAX_HEIGHT, format_fits, format_transfer, format_zero }
+import goliath.ref { Codec, PLACE_SIZE }
+
+pub const NODE_MAGIC: u32 = 0x324E4C47
+pub const NODE_HEADER_LEN: i64 = 32
+pub const NODE_TRAILER_LEN: i64 = 32
+pub const NODE_TRAILER_HASH_LEN: i64 = 16
+pub const NODE_MAX_ITEMS: i64 = 1024
+
+pub const NODE_MAGIC_OFF: i64 = 0
+pub const NODE_KIND_OFF: i64 = 4
+pub const NODE_LEVEL_OFF: i64 = 5
+pub const NODE_COUNT_OFF: i64 = 6
+pub const NODE_BODY_LEN_OFF: i64 = 8
+pub const NODE_STORED_BODY_LEN_OFF: i64 = 12
+pub const NODE_CODEC_OFF: i64 = 16
+pub const NODE_FLAGS_OFF: i64 = 17
+pub const NODE_RESERVED_OFF: i64 = 18
+pub const NODE_BODY_OFF: i64 = 32
+pub const NODE_TRAILER_ADDR_IN: i64 = 0
+pub const NODE_TRAILER_HASH_IN: i64 = 8
+pub const NODE_TRAILER_RESERVED_IN: i64 = 24
+
+# The tree a node belongs to. The object index is a hint tree (5.6).
+pub enum TreeKind: u8
+    Root = 1
+    Chunk = 2
+    Dataset = 3
+    Refcount = 4
+    Object = 5
+
+pub struct NodeHeader
+    kind: TreeKind
+    level: u8
+    count: u16
+    body_len: u32
+    stored_body_len: u32
+    codec: Codec
+
+# A decoded node: the envelope's header and views of its body and Places,
+# plus the trailer's own address and 128-bit check. The views point into the
+# caller's buffer.
+pub struct NodeView
+    header: NodeHeader
+    body: [u8]
+    places: [u8]
+    address: u64
+    trailer_hash: [16]u8
+
+# The byte just past the Places, where the trailer starts.
+pub fn node_trailer_offset(h: @NodeHeader) -> i64
+    NODE_BODY_OFF + h.stored_body_len as i64 + h.count as i64 * PLACE_SIZE
+
+# The node's whole length, header through trailer.
+pub fn node_total_len(h: @NodeHeader) -> i64
+    node_trailer_offset(h) + NODE_TRAILER_LEN
+
+# The largest body a node can hold, with no Places.
+pub fn node_max_body_len() -> i64
+    NODE_SIZE - NODE_HEADER_LEN - NODE_TRAILER_LEN
+
+# Decode and validate the header alone. Every field is checked here, once.
+pub fn decode_node_header(block: [u8]) -> Result<NodeHeader, FormatError>
+    if not format_fits(block, 0, NODE_HEADER_LEN)
+        return Err(FormatError.Short)
+    if endian_read_u32_le(block, NODE_MAGIC_OFF) != NODE_MAGIC
+        return Err(FormatError.BadMagic)
+    let kind_byte: u8 = block[NODE_KIND_OFF]
+    let kind: TreeKind = match TreeKind.from(kind_byte)
+        Some(k) => k
+        None => return Err(FormatError.BadKind(kind_byte))
+    let level: u8 = block[NODE_LEVEL_OFF]
+    if level as i64 >= MAX_HEIGHT
+        return Err(FormatError.BadLevel(level))
+    let count: u16 = endian_read_u16_le(block, NODE_COUNT_OFF)
+    if count as i64 > NODE_MAX_ITEMS
+        return Err(FormatError.BadCount(count))
+    let body_len: u32 = endian_read_u32_le(block, NODE_BODY_LEN_OFF)
+    if body_len as i64 > node_max_body_len()
+        return Err(FormatError.BadLength(body_len))
+    let stored_body_len: u32 = endian_read_u32_le(block, NODE_STORED_BODY_LEN_OFF)
+    if stored_body_len as i64 > node_max_body_len()
+        return Err(FormatError.BadLength(stored_body_len))
+    let codec: Codec = match Codec.from(block[NODE_CODEC_OFF])
+        Some(c) => c
+        None => return Err(FormatError.BadCodec(block[NODE_CODEC_OFF]))
+    match codec
+        Raw =>
+            if stored_body_len != body_len
+                return Err(FormatError.BadLength(stored_body_len))
+        Lz4 =>
+            if stored_body_len > body_len
+                return Err(FormatError.BadLength(stored_body_len))
+    if block[NODE_FLAGS_OFF] != 0
+        return Err(FormatError.Reserved)
+    if endian_read_u16_le(block, NODE_RESERVED_OFF) != 0
+        return Err(FormatError.Reserved)
+    for i in 0..12
+        if block[NODE_RESERVED_OFF + 2 + i] != 0
+            return Err(FormatError.Reserved)
+    Ok(NodeHeader {
+        kind: kind,
+        level: level,
+        count: count,
+        body_len: body_len,
+        stored_body_len: stored_body_len,
+        codec: codec,
+    })
+
+# Decode a whole node: header, body, Places and trailer. The body and Places
+# are views into `block`; the caller keeps it alive.
+pub fn decode_node(block: [u8]) -> Result<NodeView, FormatError>
+    let h: NodeHeader = decode_node_header(block)?
+    let trailer_at: i64 = node_trailer_offset(@h)
+    let total: i64 = trailer_at + NODE_TRAILER_LEN
+    if total > NODE_SIZE
+        return Err(FormatError.BadLength(h.stored_body_len))
+    if not format_fits(block, 0, total)
+        return Err(FormatError.Short)
+    let places_at: i64 = NODE_BODY_OFF + h.stored_body_len as i64
+    let places_len: i64 = h.count as i64 * PLACE_SIZE
+    let address: u64 = endian_read_u64_le(block, trailer_at + NODE_TRAILER_ADDR_IN)
+    var hash: [16]u8
+    for i in 0..NODE_TRAILER_HASH_LEN
+        hash[i] = block[trailer_at + NODE_TRAILER_HASH_IN + i]
+    for i in 0..8
+        if block[trailer_at + NODE_TRAILER_RESERVED_IN + i] != 0
+            return Err(FormatError.Reserved)
+    Ok(NodeView {
+        header: h,
+        body: block[NODE_BODY_OFF..places_at],
+        places: block[places_at..places_at + places_len],
+        address: address,
+        trailer_hash: hash,
+    })
+
+# Encode a node into `out`, which must be at least NODE_SIZE bytes. The
+# padding is zero. The trailer's 128-bit check is the caller's (the block
+# layer computes it over the Places and the trailer).
+pub fn encode_node(
+    h: @NodeHeader,
+    body: [u8],
+    places: [u8],
+    address: u64,
+    trailer_hash: [16]u8,
+    out: [u8],
+) -> Result<(), FormatError>
+    if not format_fits(out, 0, NODE_SIZE)
+        return Err(FormatError.Short)
+    if body.len as i64 != h.stored_body_len as i64
+        return Err(FormatError.BadLength(h.stored_body_len))
+    if places.len as i64 != h.count as i64 * PLACE_SIZE
+        return Err(FormatError.BadCount(h.count))
+    let total: i64 = NODE_BODY_OFF + body.len + places.len + NODE_TRAILER_LEN
+    if total > NODE_SIZE
+        return Err(FormatError.BadLength(h.stored_body_len))
+    format_zero(out, 0, NODE_SIZE)?
+    endian_write_u32_le(out, NODE_MAGIC_OFF, NODE_MAGIC)
+    out[NODE_KIND_OFF] = h.kind as u8
+    out[NODE_LEVEL_OFF] = h.level
+    endian_write_u16_le(out, NODE_COUNT_OFF, h.count)
+    endian_write_u32_le(out, NODE_BODY_LEN_OFF, h.body_len)
+    endian_write_u32_le(out, NODE_STORED_BODY_LEN_OFF, h.stored_body_len)
+    out[NODE_CODEC_OFF] = h.codec as u8
+    out[NODE_FLAGS_OFF] = 0
+    endian_write_u16_le(out, NODE_RESERVED_OFF, 0)
+    format_transfer(out, NODE_BODY_OFF, body, 0, body.len)?
+    let places_at: i64 = NODE_BODY_OFF + body.len
+    format_transfer(out, places_at, places, 0, places.len)?
+    let trailer_at: i64 = places_at + places.len
+    endian_write_u64_le(out, trailer_at + NODE_TRAILER_ADDR_IN, address)
+    for i in 0..NODE_TRAILER_HASH_LEN
+        out[trailer_at + NODE_TRAILER_HASH_IN + i] = trailer_hash[i]
+    Ok(())

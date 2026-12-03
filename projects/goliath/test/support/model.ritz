@@ -1,0 +1,221 @@
+# The model filesystem: an executable specification made of plain maps
+# (docs/GOLIATH2_FORMAT.md section 10, "An executable specification").
+#
+# Obvious and slow: datasets hold their current files and their snapshots,
+# a lookup is a linear scan, and a snapshot copies what it captures. It is
+# the oracle the real volume is measured against: an operation applied here
+# must have the same observable result there. `model_serialize` writes the
+# whole observable state as bytes, so a mounted volume is the model's state
+# byte for byte.
+#
+# A snapshot is the dataset's file set at that moment; a clone copies a
+# dataset; a rollback restores a snapshot's files. That is the part of the
+# design (datasets, snapshots, clones, rollback, reflinks) the crash tests
+# exercise. Reflink, in the model, is two files with equal bytes; they need
+# not share anything, because the model has no space accounting.
+
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import ritzlib.string { String, string_from }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+
+pub struct ModelFile
+    path: String
+    data: Vec<u8>
+
+pub struct ModelSnapshot
+    name: String
+    files: Vec<ModelFile>
+
+pub struct ModelDataset
+    name: String
+    files: Vec<ModelFile>
+    snapshots: Vec<ModelSnapshot>
+
+pub struct Model
+    datasets: Vec<ModelDataset>
+
+# A new Vec holding the bytes of `data`.
+fn bytes_from(data: [u8]) -> Vec<u8>
+    var out: Vec<u8> = vec_zeroed<u8>(0)
+    for b in data
+        out.push(b)
+    out
+
+fn bytes_clone(v: @Vec<u8>) -> Vec<u8>
+    var out: Vec<u8> = vec_zeroed<u8>(0)
+    for i in 0..v.len()
+        out.push(v.get(i))
+    out
+
+fn files_clone(files: @&Vec<ModelFile>) -> Vec<ModelFile>
+    var out: Vec<ModelFile> = vec_new<ModelFile>()
+    for i in 0..files.len()
+        let f: *ModelFile = files.get_ptr(i)
+        out.push(ModelFile { path: f.path.clone(), data: bytes_clone(@f.data) })
+    out
+
+fn snapshots_clone(snaps: @&Vec<ModelSnapshot>) -> Vec<ModelSnapshot>
+    var out: Vec<ModelSnapshot> = vec_new<ModelSnapshot>()
+    for i in 0..snaps.len()
+        let s: *ModelSnapshot = snaps.get_ptr(i)
+        out.push(ModelSnapshot { name: s.name.clone(), files: files_clone(@&s.files) })
+    out
+
+fn file_index(files: @Vec<ModelFile>, path: StrView) -> Option<i64>
+    for i in 0..files.len()
+        if files[i].path.as_view().eq(path)
+            return Some(i)
+    None
+
+fn files_put(files: @&Vec<ModelFile>, path: StrView, data: [u8])
+    match file_index(@*files, path)
+        Some(i) =>
+            files[i].data.clear()
+            for b in data
+                files[i].data.push(b)
+        None =>
+            files.push(ModelFile { path: string_from(path), data: bytes_from(data) })
+
+pub fn model_new() -> Model
+    Model { datasets: vec_new<ModelDataset>() }
+
+fn model_dataset(m: @Model, name: StrView) -> Option<i64>
+    for i in 0..m.datasets.len()
+        if m.datasets[i].name.as_view().eq(name)
+            return Some(i)
+    None
+
+pub fn model_add_dataset(m: @&Model, name: StrView) -> bool
+    match model_dataset(@*m, name)
+        Some(_) =>
+            false
+        None =>
+            m.datasets.push(ModelDataset {
+                name: string_from(name),
+                files: vec_new<ModelFile>(),
+                snapshots: vec_new<ModelSnapshot>(),
+            })
+            true
+
+pub fn model_put(m: @&Model, dataset: StrView, path: StrView, data: [u8]) -> bool
+    let di: i64 = match model_dataset(@*m, dataset)
+        Some(i) => i
+        None => return false
+    files_put(@&m.datasets[di].files, path, data)
+    true
+
+pub fn model_read(m: @Model, dataset: StrView, path: StrView) -> Option<Vec<u8>>
+    let di: i64 = match model_dataset(m, dataset)
+        Some(i) => i
+        None => return None
+    match file_index(@m.datasets[di].files, path)
+        Some(fi) => Some(bytes_clone(@m.datasets[di].files[fi].data))
+        None => None
+
+pub fn model_len(m: @Model, dataset: StrView, path: StrView) -> Option<i64>
+    let di: i64 = match model_dataset(m, dataset)
+        Some(i) => i
+        None => return None
+    match file_index(@m.datasets[di].files, path)
+        Some(fi) => Some(m.datasets[di].files[fi].data.len())
+        None => None
+
+pub fn model_unlink(m: @&Model, dataset: StrView, path: StrView) -> bool
+    let di: i64 = match model_dataset(@*m, dataset)
+        Some(i) => i
+        None => return false
+    match file_index(@m.datasets[di].files, path)
+        Some(fi) =>
+            m.datasets[di].files.remove_at(fi)
+            true
+        None =>
+            false
+
+pub fn model_snapshot(m: @&Model, dataset: StrView, name: StrView) -> bool
+    let di: i64 = match model_dataset(@*m, dataset)
+        Some(i) => i
+        None => return false
+    m.datasets[di].snapshots.push(ModelSnapshot {
+        name: string_from(name),
+        files: files_clone(@&m.datasets[di].files),
+    })
+    true
+
+fn snapshot_index(snaps: @Vec<ModelSnapshot>, name: StrView) -> Option<i64>
+    for i in 0..snaps.len()
+        if snaps[i].name.as_view().eq(name)
+            return Some(i)
+    None
+
+pub fn model_rollback(m: @&Model, dataset: StrView, name: StrView) -> bool
+    let di: i64 = match model_dataset(@*m, dataset)
+        Some(i) => i
+        None => return false
+    let si: i64 = match snapshot_index(@m.datasets[di].snapshots, name)
+        Some(i) => i
+        None => return false
+    let restored: Vec<ModelFile> = files_clone(@&m.datasets[di].snapshots[si].files)
+    m.datasets[di].files.clear()
+    for i in 0..restored.len()
+        let path: String = restored[i].path.clone()
+        let data: Vec<u8> = bytes_clone(@restored[i].data)
+        m.datasets[di].files.push(ModelFile { path: path, data: data })
+    true
+
+pub fn model_clone(m: @&Model, from: StrView, to: StrView) -> bool
+    let di: i64 = match model_dataset(@*m, from)
+        Some(i) => i
+        None => return false
+    match model_dataset(@*m, to)
+        Some(_) =>
+            return false
+        None =>
+            pass
+    let copied_files: Vec<ModelFile> = files_clone(@&m.datasets[di].files)
+    let copied_snaps: Vec<ModelSnapshot> = snapshots_clone(@&m.datasets[di].snapshots)
+    m.datasets.push(ModelDataset {
+        name: string_from(to),
+        files: copied_files,
+        snapshots: copied_snaps,
+    })
+    true
+
+# --- The observable state as bytes -----------------------------------------
+#
+# Little-endian lengths and bytes in insertion order. This is the model's
+# identity; a volume that mounts it must return exactly these bytes.
+
+fn put_u32(out: @&Vec<u8>, v: u64)
+    for i in 0..4
+        out.push(((v >> ((i * 8) as u64)) & 255) as u8)
+
+fn put_bytes(out: @&Vec<u8>, data: [u8])
+    put_u32(out, data.len as u64)
+    for b in data
+        out.push(b)
+
+fn put_text(out: @&Vec<u8>, text: StrView)
+    put_u32(out, text.len as u64)
+    for b in text
+        out.push(b)
+
+fn put_files(out: @&Vec<u8>, files: @Vec<ModelFile>)
+    put_u32(out, files.len() as u64)
+    for i in 0..files.len()
+        put_text(out, files[i].path.as_view())
+        let n: i64 = files[i].data.len()
+        let view: [u8] = files[i].data[0..n]
+        put_bytes(out, view)
+
+pub fn model_serialize(m: @Model) -> Vec<u8>
+    var out: Vec<u8> = vec_zeroed<u8>(0)
+    put_u32(@&out, m.datasets.len() as u64)
+    for i in 0..m.datasets.len()
+        put_text(@&out, m.datasets[i].name.as_view())
+        put_files(@&out, @m.datasets[i].files)
+        put_u32(@&out, m.datasets[i].snapshots.len() as u64)
+        for j in 0..m.datasets[i].snapshots.len()
+            put_text(@&out, m.datasets[i].snapshots[j].name.as_view())
+            put_files(@&out, @m.datasets[i].snapshots[j].files)
+    out

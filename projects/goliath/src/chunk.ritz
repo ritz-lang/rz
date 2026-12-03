@@ -1,0 +1,193 @@
+# chunk: the Goliath 2 chunk item codec (docs/GOLIATH2_FORMAT.md 5.3)
+#
+# The pool's logical space is cut into fixed chunks, and one level of
+# indirection -- the chunk tree -- maps each chunk id to this item. A
+# pointer holds one logical address; the item says how many copies exist,
+# where each stripe really is, which bitmap pages are current, and what the
+# allocator has free. Moving or mirroring a chunk changes this item only.
+#
+# Layout (integers little-endian):
+#
+#   0    purpose          u8   (Meta, Data, Log, System)
+#   1    profile          u8   (Single, Dup, Mirror)
+#   2    mirror_n         u16  (copies for Mirror; 0 otherwise)
+#   4    stripe_count     u16  (<= MAX_STRIPES)
+#   6    bitmap_page_count u16 (<= MAX_BITMAP_PAGES)
+#   8    free_blocks      u64
+#   16   largest_free_run u64
+#   24   state            u8   (Active, Moving, Empty)
+#   25   shared           u8   (0 or 1)
+#   26   reserved         u16  (zero)
+#   28   stripes          MAX_STRIPES x { device u64, block u64 }
+#   92   bitmap_pages     MAX_BITMAP_PAGES x { txg u64, hash [32]u8 }
+#
+# A chunk item is 252 bytes. Only the first stripe_count stripes and the
+# first bitmap_page_count pages are meaningful; the rest are zero when
+# written.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.endian { endian_read_u16_le, endian_read_u64_le, endian_write_u16_le, endian_write_u64_le }
+import goliath.format { FormatError, Hash256, format_fits, hash256_zero, hash256_write, hash256_read }
+
+pub const MAX_STRIPES: i64 = 4
+pub const MAX_BITMAP_PAGES: i64 = 4
+
+pub const CHUNK_PURPOSE_OFF: i64 = 0
+pub const CHUNK_PROFILE_OFF: i64 = 1
+pub const CHUNK_MIRROR_N_OFF: i64 = 2
+pub const CHUNK_STRIPE_COUNT_OFF: i64 = 4
+pub const CHUNK_BITMAP_COUNT_OFF: i64 = 6
+pub const CHUNK_FREE_OFF: i64 = 8
+pub const CHUNK_LARGEST_FREE_OFF: i64 = 16
+pub const CHUNK_STATE_OFF: i64 = 24
+pub const CHUNK_SHARED_OFF: i64 = 25
+pub const CHUNK_RESERVED_OFF: i64 = 26
+pub const CHUNK_STRIPES_OFF: i64 = 28
+pub const STRIPE_SIZE: i64 = 16
+pub const CHUNK_BITMAP_OFF: i64 = CHUNK_STRIPES_OFF + MAX_STRIPES * STRIPE_SIZE
+pub const BITMAP_PAGE_SIZE: i64 = 40
+pub const CHUNK_ITEM_SIZE: i64 = CHUNK_BITMAP_OFF + MAX_BITMAP_PAGES * BITMAP_PAGE_SIZE
+
+# What a chunk is for. A preference, not a wall: a node may be written into
+# a Data chunk when no Meta space can be found.
+pub enum ChunkUse: u8
+    Meta = 0
+    Data = 1
+    Log = 2
+    System = 3
+
+# How many copies a chunk keeps.
+pub enum ProfileKind: u8
+    Single = 0
+    Dup = 1
+    Mirror = 2
+
+pub enum ChunkState: u8
+    Active = 0
+    Moving = 1
+    Empty = 2
+
+# One copy of the chunk: a device and a physical block.
+pub struct Stripe
+    device: u64
+    block: u64
+
+# The txg and hash of one bitmap page. A page is believed only when a slot
+# matches the chunk item exactly.
+pub struct BitmapPage
+    txg: u64
+    hash: Hash256
+
+pub struct ChunkItem
+    purpose: ChunkUse
+    profile: ProfileKind
+    mirror_n: u16
+    stripe_count: u16
+    bitmap_page_count: u16
+    free_blocks: u64
+    largest_free_run: u64
+    state: ChunkState
+    shared: bool
+    stripes: [4]Stripe
+    bitmap_pages: [4]BitmapPage
+
+# The number of copies a profile promises.
+fn profile_copies(p: ProfileKind, mirror_n: u16) -> i64
+    match p
+        Single => 1
+        Dup => 2
+        Mirror => mirror_n as i64
+
+fn chunk_checked(item: @ChunkItem) -> Result<(), FormatError>
+    if item.mirror_n as i64 > MAX_STRIPES
+        return Err(FormatError.BadCount(item.mirror_n))
+    if item.stripe_count as i64 > MAX_STRIPES
+        return Err(FormatError.BadCount(item.stripe_count))
+    if item.bitmap_page_count as i64 > MAX_BITMAP_PAGES
+        return Err(FormatError.BadCount(item.bitmap_page_count))
+    let copies: i64 = profile_copies(item.profile, item.mirror_n)
+    match item.profile
+        Mirror =>
+            if copies < 1 or copies > MAX_STRIPES
+                return Err(FormatError.BadCount(item.mirror_n))
+        _ => pass
+    match item.state
+        Empty =>
+            if item.stripe_count != 0
+                return Err(FormatError.BadCount(item.stripe_count))
+        Active | Moving =>
+            if item.stripe_count as i64 != copies
+                return Err(FormatError.BadCount(item.stripe_count))
+    Ok(())
+
+pub fn chunk_encode(item: @ChunkItem, out: [u8]) -> Result<(), FormatError>
+    if not format_fits(out, 0, CHUNK_ITEM_SIZE)
+        return Err(FormatError.Short)
+    chunk_checked(item)?
+    out[CHUNK_PURPOSE_OFF] = item.purpose as u8
+    out[CHUNK_PROFILE_OFF] = item.profile as u8
+    endian_write_u16_le(out, CHUNK_MIRROR_N_OFF, item.mirror_n)
+    endian_write_u16_le(out, CHUNK_STRIPE_COUNT_OFF, item.stripe_count)
+    endian_write_u16_le(out, CHUNK_BITMAP_COUNT_OFF, item.bitmap_page_count)
+    endian_write_u64_le(out, CHUNK_FREE_OFF, item.free_blocks)
+    endian_write_u64_le(out, CHUNK_LARGEST_FREE_OFF, item.largest_free_run)
+    out[CHUNK_STATE_OFF] = item.state as u8
+    out[CHUNK_SHARED_OFF] = if item.shared then 1 else 0
+    endian_write_u16_le(out, CHUNK_RESERVED_OFF, 0)
+    for i in 0..MAX_STRIPES
+        let at: i64 = CHUNK_STRIPES_OFF + i * STRIPE_SIZE
+        endian_write_u64_le(out, at, item.stripes[i].device)
+        endian_write_u64_le(out, at + 8, item.stripes[i].block)
+    for i in 0..MAX_BITMAP_PAGES
+        let at: i64 = CHUNK_BITMAP_OFF + i * BITMAP_PAGE_SIZE
+        endian_write_u64_le(out, at, item.bitmap_pages[i].txg)
+        hash256_write(@item.bitmap_pages[i].hash, out, at + 8)?
+    Ok(())
+
+pub fn chunk_decode(buf: [u8]) -> Result<ChunkItem, FormatError>
+    if not format_fits(buf, 0, CHUNK_ITEM_SIZE)
+        return Err(FormatError.Short)
+    let purpose: ChunkUse = match ChunkUse.from(buf[CHUNK_PURPOSE_OFF])
+        Some(u) => u
+        None => return Err(FormatError.BadKind(buf[CHUNK_PURPOSE_OFF]))
+    let profile: ProfileKind = match ProfileKind.from(buf[CHUNK_PROFILE_OFF])
+        Some(p) => p
+        None => return Err(FormatError.BadKind(buf[CHUNK_PROFILE_OFF]))
+    let state: ChunkState = match ChunkState.from(buf[CHUNK_STATE_OFF])
+        Some(s) => s
+        None => return Err(FormatError.BadKind(buf[CHUNK_STATE_OFF]))
+    let shared: bool = match buf[CHUNK_SHARED_OFF]
+        0 => false
+        1 => true
+        other => return Err(FormatError.BadFlag(other as u16))
+    if endian_read_u16_le(buf, CHUNK_RESERVED_OFF) != 0
+        return Err(FormatError.Reserved)
+    var stripes: [4]Stripe
+    for i in 0..MAX_STRIPES
+        let at: i64 = CHUNK_STRIPES_OFF + i * STRIPE_SIZE
+        stripes[i] = Stripe {
+            device: endian_read_u64_le(buf, at),
+            block: endian_read_u64_le(buf, at + 8),
+        }
+    var pages: [4]BitmapPage
+    for i in 0..MAX_BITMAP_PAGES
+        let at: i64 = CHUNK_BITMAP_OFF + i * BITMAP_PAGE_SIZE
+        var page_hash: Hash256 = hash256_zero()
+        hash256_read(@&page_hash, buf, at + 8)?
+        pages[i] = BitmapPage { txg: endian_read_u64_le(buf, at), hash: page_hash }
+    var item = ChunkItem {
+        purpose: purpose,
+        profile: profile,
+        mirror_n: endian_read_u16_le(buf, CHUNK_MIRROR_N_OFF),
+        stripe_count: endian_read_u16_le(buf, CHUNK_STRIPE_COUNT_OFF),
+        bitmap_page_count: endian_read_u16_le(buf, CHUNK_BITMAP_COUNT_OFF),
+        free_blocks: endian_read_u64_le(buf, CHUNK_FREE_OFF),
+        largest_free_run: endian_read_u64_le(buf, CHUNK_LARGEST_FREE_OFF),
+        state: state,
+        shared: shared,
+        stripes: stripes,
+        bitmap_pages: pages,
+    }
+    chunk_checked(@item)?
+    Ok(item)

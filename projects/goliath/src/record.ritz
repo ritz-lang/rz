@@ -1,0 +1,99 @@
+# record: file-data records and their Extent key (docs/GOLIATH2_FORMAT.md 5.7-5.8)
+#
+# A file larger than the inline limit is split into fixed records of R bytes,
+# R a power of two from 4 KiB to 1 MiB fixed when the file first outgrows
+# inline. Record i covers [i*R, (i+1)*R). The bytes themselves have no
+# header: the parent Extent item's Ref carries the hash and the stored and
+# logical lengths, and its Place carries the address. A record shorter than
+# R reads as zeros past its logical length; a record longer than R is
+# corrupt. A record that is all zeros is elided to a hole.
+#
+# The Extent key is (ino, kind, record index), 17 bytes, big-endian so that
+# byte order is key order:
+#
+#   0   ino      u64   big-endian
+#   8   kind     u8    (EXTENT)
+#   9   index    u64   big-endian
+
+import ritzlib.result { Result }
+import ritzlib.endian { endian_read_u64_be, endian_write_u64_be }
+import goliath.format { FormatError, format_fits }
+import goliath.ref { Ref, Codec }
+
+pub const EXTENT_KEY_SIZE: i64 = 17
+pub const KIND_EXTENT: u8 = 5
+
+pub const MIN_RECORD_SIZE: i64 = 4096
+pub const MAX_RECORD_SIZE: i64 = 1048576
+
+pub const EXTENT_KEY_INO_OFF: i64 = 0
+pub const EXTENT_KEY_KIND_OFF: i64 = 8
+pub const EXTENT_KEY_INDEX_OFF: i64 = 9
+
+# The key of one record's Extent item in a dataset tree.
+pub struct ExtentKey
+    ino: u64
+    kind: u8
+    index: u64
+
+# A checked record: what the Ref says its lengths are, once both are known
+# to lie inside the record size.
+pub struct RecordMeta
+    stored_len: i64
+    logical_len: i64
+
+pub fn record_size_valid(size: i64) -> bool
+    size >= MIN_RECORD_SIZE and size <= MAX_RECORD_SIZE and (size & (size - 1)) == 0
+
+pub fn extent_key_encode(k: @ExtentKey, out: [u8]) -> Result<(), FormatError>
+    if not format_fits(out, 0, EXTENT_KEY_SIZE)
+        return Err(FormatError.Short)
+    if k.kind != KIND_EXTENT
+        return Err(FormatError.BadKind(k.kind))
+    endian_write_u64_be(out, EXTENT_KEY_INO_OFF, k.ino)
+    out[EXTENT_KEY_KIND_OFF] = k.kind
+    endian_write_u64_be(out, EXTENT_KEY_INDEX_OFF, k.index)
+    Ok(())
+
+pub fn extent_key_decode(buf: [u8]) -> Result<ExtentKey, FormatError>
+    if not format_fits(buf, 0, EXTENT_KEY_SIZE)
+        return Err(FormatError.Short)
+    let kind: u8 = buf[EXTENT_KEY_KIND_OFF]
+    if kind != KIND_EXTENT
+        return Err(FormatError.BadKind(kind))
+    Ok(ExtentKey {
+        ino: endian_read_u64_be(buf, EXTENT_KEY_INO_OFF),
+        kind: kind,
+        index: endian_read_u64_be(buf, EXTENT_KEY_INDEX_OFF),
+    })
+
+# Check a record's lengths against its record size. `stored_len` is the
+# number of bytes on the device; the Ref's logical length is checked against
+# R, and a Raw record must have the two lengths equal.
+pub fn record_check(
+    want: @Ref,
+    stored_len: i64,
+    record_size: i64,
+) -> Result<RecordMeta, FormatError>
+    if not record_size_valid(record_size)
+        return Err(FormatError.BadLength(record_size as u32))
+    let logical_len: i64 = want.logical_len as i64
+    let stored: i64 = want.stored_len as i64
+    if logical_len > record_size
+        return Err(FormatError.BadLength(want.logical_len))
+    if stored != stored_len
+        return Err(FormatError.BadLength(want.stored_len))
+    match want.codec
+        Raw =>
+            if stored != logical_len
+                return Err(FormatError.BadLength(want.stored_len))
+        Lz4 =>
+            if stored > logical_len
+                return Err(FormatError.BadLength(want.stored_len))
+    Ok(RecordMeta { stored_len: stored, logical_len: logical_len })
+
+# The stored bytes of a record, after its Ref and record size agree with
+# the buffer. The returned view is the caller's buffer.
+pub fn record_decode(buf: [u8], want: @Ref, record_size: i64) -> Result<[u8], FormatError>
+    record_check(want, buf.len, record_size)?
+    Ok(buf[0..(want.stored_len as i64)])
