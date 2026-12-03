@@ -1,0 +1,591 @@
+# lib/argon2.ritz - Argon2id (RFC 9106), version 1.3
+#
+# Memory-hard passphrase KDF: H0 binds the parameters and inputs, every
+# 1 KiB block is filled by the BlaMka-based compression function G, and the
+# tag is H' of the XOR of each lane's last block. Argon2id uses the
+# data-independent index stream for the first half of the first pass and the
+# previous block's first word afterwards, so a side channel learns nothing
+# about the reference blocks in the slowest part of the fill.
+#
+# The caller supplies the salt and the cost parameters and stores them in
+# the keyslot; a verifier must honour the stored memory and pass count. The
+# working set is one heap allocation owned by Argon2Memory and wiped on drop,
+# on both the success and every error path.
+#
+# The optional secret (K) keys the derivation and is not stored; an empty
+# span gives the unkeyed form. `Argon2Inputs.derive` fills a caller-sized
+# tag and `derive_key` the keyslot's 32-byte master key.
+
+import ritzlib.endian { endian_read_u64_le, endian_write_u32_le, endian_write_u64_le }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.span { span_empty, span_from_ptr, span_from_vec }
+import ritzlib.strview { StrView }
+
+import blake2
+
+# A block is 1 KiB, 128 little-endian 64-bit words (RFC 9106 §3.1).
+const BLOCK_WORDS: i64 = 128
+# The four slices each lane is filled in; two per Argon2id's first pass.
+const SYNC_POINTS: i64 = 4
+# Argon2 version 1.3 and the Argon2id type number written into H0.
+const VERSION: u32 = 0x13
+const TYPE_ARGON2ID: u32 = 2
+# A salt is at least 8 bytes and a tag at least 4 (RFC 9106 §3.1).
+const MIN_SALT_BYTES: i64 = 8
+const MIN_TAG_BYTES: i64 = 4
+# Lanes are 1..2^24-1; every length field in H0 is a uint32.
+const MAX_LANES: i64 = 16777215
+const MAX_FIELD: i64 = 4294967295
+# Each address block holds one pseudo-random word per segment index.
+const ADDRESSES_PER_BLOCK: i64 = 128
+# Above 64 bytes H' chains 64-byte BLAKE2b digests, the first 32 of each.
+const H_PRIME_DIRECT_MAX: i64 = 64
+const H_PRIME_WORD: i64 = 32
+
+# The recommended starting point: 64 MiB, three passes, four lanes.
+pub const DEFAULT_MEMORY_KIB: u32 = 65536
+pub const DEFAULT_PASSES: u32 = 3
+pub const DEFAULT_LANES: u32 = 4
+
+# Why an Argon2id derivation was refused. Every check runs before the working
+# set is allocated or `out` is written.
+pub enum Argon2Error
+    # The salt is shorter than 8 bytes.
+    SaltTooShort(i64)
+    # The tag length is shorter than 4 bytes.
+    TagTooShort(i64)
+    # A password, salt, secret, associated data or tag exceeds a uint32.
+    InputTooLong(i64)
+    # Memory is below 8 KiB per lane, the smallest RFC 9106 §3.1 defines.
+    MemoryTooLittle(i64)
+    # The pass count is zero.
+    PassesTooFew(i64)
+    # The lane count is zero or above 2^24.
+    LanesTooFew(i64)
+    LanesTooMany(i64)
+    # The working set could not be allocated.
+    AllocationFailed
+    # BLAKE2b refused a fixed-length request the construction defines, which
+    # cannot happen with the lengths used here; the typed path is kept.
+    HashingFailed
+
+impl Argon2Error
+    # Stable, human-readable description for logs and error messages.
+    pub fn message(self: Argon2Error) -> StrView
+        match self
+            Argon2Error.SaltTooShort(_) => "salt shorter than 8 bytes"
+            Argon2Error.TagTooShort(_) => "tag shorter than 4 bytes"
+            Argon2Error.InputTooLong(_) => "input longer than 2^32-1 bytes"
+            Argon2Error.MemoryTooLittle(_) => "memory below 8 KiB per lane"
+            Argon2Error.PassesTooFew(_) => "pass count is zero"
+            Argon2Error.LanesTooFew(_) => "lane count is zero"
+            Argon2Error.LanesTooMany(_) => "lane count above 2^24-1"
+            Argon2Error.AllocationFailed => "working set allocation failed"
+            Argon2Error.HashingFailed => "BLAKE2b refused the request"
+
+# The cost parameters. Smaller than the recommended defaults only when the
+# caller says so; the value stored in the keyslot is what a reader honours.
+# `memory_kib` is allocated as asked, so the caller bounds it against the
+# budget it will accept from a keyslot.
+pub struct Argon2Params
+    memory_kib: u32
+    passes: u32
+    lanes: u32
+
+impl Argon2Params
+    # The recommended starting point (DEFAULT_*).
+    pub fn new() -> Argon2Params
+        Argon2Params {
+            memory_kib: DEFAULT_MEMORY_KIB,
+            passes: DEFAULT_PASSES,
+            lanes: DEFAULT_LANES,
+        }
+
+    # The same parameters with `kib` KiB of memory.
+    pub fn with_memory_kib(self: @Argon2Params, kib: u32) -> Argon2Params
+        Argon2Params {
+            memory_kib: kib,
+            passes: self.passes,
+            lanes: self.lanes,
+        }
+
+    # The same parameters with `passes` iterations.
+    pub fn with_passes(self: @Argon2Params, passes: u32) -> Argon2Params
+        Argon2Params {
+            memory_kib: self.memory_kib,
+            passes: passes,
+            lanes: self.lanes,
+        }
+
+    # The same parameters with `lanes` parallel lanes.
+    pub fn with_lanes(self: @Argon2Params, lanes: u32) -> Argon2Params
+        Argon2Params {
+            memory_kib: self.memory_kib,
+            passes: self.passes,
+            lanes: lanes,
+        }
+
+    # KiB of memory the derivation asks for.
+    pub fn memory(self: @Argon2Params) -> u32
+        self.memory_kib
+
+    # Number of passes over memory.
+    pub fn iterations(self: @Argon2Params) -> u32
+        self.passes
+
+    # Number of lanes.
+    pub fn parallelism(self: @Argon2Params) -> u32
+        self.lanes
+
+# The secret inputs to a derivation. Each field is a view into the caller's
+# memory, which must outlive the call. An empty secret gives the unkeyed
+# form; empty associated data binds nothing extra into H0.
+pub struct Argon2Inputs
+    password: [u8]
+    salt: [u8]
+    secret: [u8]
+    associated_data: [u8]
+
+impl Argon2Inputs
+    # The unkeyed inputs: a password and a salt, no secret or associated data.
+    pub fn new(password: [u8], salt: [u8]) -> Argon2Inputs
+        Argon2Inputs {
+            password: password,
+            salt: salt,
+            secret: span_empty<u8>(),
+            associated_data: span_empty<u8>(),
+        }
+
+    # The same inputs with a keying secret; an empty span is unkeyed.
+    pub fn with_secret(self: @Argon2Inputs, secret: [u8]) -> Argon2Inputs
+        Argon2Inputs {
+            password: self.password,
+            salt: self.salt,
+            secret: secret,
+            associated_data: self.associated_data,
+        }
+
+    # The same inputs with associated data, bound into H0 only.
+    pub fn with_associated_data(self: @Argon2Inputs, associated_data: [u8]) -> Argon2Inputs
+        Argon2Inputs {
+            password: self.password,
+            salt: self.salt,
+            secret: self.secret,
+            associated_data: associated_data,
+        }
+
+    # Derive `out.len` bytes of Argon2id tag under `params`.
+    #
+    # `out.len` must be at least 4; on an error nothing is written to it. The
+    # working set is allocated once and wiped on drop, on success and on
+    # every error.
+    pub fn derive(self: @Argon2Inputs, params: @Argon2Params,
+                  out: [u8]) -> Result<(), Argon2Error>
+        validate(self, params, out.len)?
+
+        let lanes: i64 = params.lanes as i64
+        let passes: i64 = params.passes as i64
+        let memory: i64 = params.memory_kib as i64
+        let blocks: i64 = SYNC_POINTS * lanes * (memory / (SYNC_POINTS * lanes))
+        let lane_len: i64 = blocks / lanes
+        let segment_len: i64 = lane_len / SYNC_POINTS
+
+        let h0: [64]u8 = compute_h0(self, params, out.len)?
+
+        var working: Argon2Memory = match Argon2Memory.new(blocks)
+            Some(m) => m
+            None => return Err(Argon2Error.AllocationFailed)
+
+        # Seed B[l][0] and B[l][1] with H'(H0 || j || l) for j = 0, 1.
+        var seed: [72]u8 = [0; 72]
+        for i in 0..64
+            seed[i] = h0[i]
+        var block_bytes: [1024]u8 = [0; 1024]
+        for lane in 0..lanes
+            endian_write_u32_le(@seed, 64, 0)
+            endian_write_u32_le(@seed, 68, lane as u32)
+            h_prime(@seed, @block_bytes)?
+            working.write_block_bytes(lane * lane_len, @block_bytes)
+            endian_write_u32_le(@seed, 64, 1)
+            h_prime(@seed, @block_bytes)?
+            working.write_block_bytes(lane * lane_len + 1, @block_bytes)
+
+        for round in 0..passes
+            for slice in 0..SYNC_POINTS
+                for lane in 0..lanes
+                    fill_segment(@&working, round, slice, lane, blocks, passes,
+                        lanes, lane_len, segment_len)
+
+        # Xor each lane's last block, then H' the result into `out`.
+        var final_block: [128]u64 = [0; 128]
+        for lane in 0..lanes
+            let last: [u64] = working.block(lane * lane_len + lane_len - 1)
+            for k in 0..BLOCK_WORDS
+                final_block[k] = final_block[k] ^ last[k]
+
+        var final_bytes: [1024]u8 = [0; 1024]
+        for k in 0..BLOCK_WORDS
+            endian_write_u64_le(@final_bytes, k * 8, final_block[k])
+        h_prime(@final_bytes, out)?
+
+        wipe_bytes(@h0)
+        wipe_bytes(@seed)
+        wipe_bytes(@block_bytes)
+        wipe_words(@final_block)
+        wipe_bytes(@final_bytes)
+        Ok(())
+
+    # The 32-byte master key form: `derive` into a fresh tag, for the key the
+    # FDE keyslot stores.
+    pub fn derive_key(self: @Argon2Inputs, params: @Argon2Params) -> Result<[32]u8, Argon2Error>
+        var tag: [32]u8 = [0; 32]
+        self.derive(params, @tag)?
+        Ok(tag)
+
+# The working set: `blocks` blocks of BLOCK_WORDS words, zeroed on creation
+# and wiped when the derivation ends, on every path.
+struct Argon2Memory
+    words: Vec<u64>
+
+impl Argon2Memory
+    # `blocks` zeroed blocks, or None when the allocator cannot supply them.
+    fn new(blocks: i64) -> Option<Argon2Memory>
+        let words: Vec<u64> = vec_zeroed<u64>(blocks * BLOCK_WORDS)
+        if words.len() != blocks * BLOCK_WORDS
+            return None
+        Some(Argon2Memory { words: words })
+
+    # A view of block `pos`. The memory owns it; the caller must not keep the
+    # view past the next block write or past the memory's drop.
+    fn block(self: @Argon2Memory, pos: i64) -> [u64]
+        span_from_ptr<u64>(self.words.as_ptr() + pos * BLOCK_WORDS, BLOCK_WORDS)
+
+    # Copy block `pos` out to `out`.
+    fn read_block(self: @Argon2Memory, pos: i64, out: [u64])
+        let src: [u64] = self.block(pos)
+        out.copy_from(src)
+
+    # Copy `src` into block `pos`.
+    fn write_block(self: @Argon2Memory, pos: i64, src: [u64])
+        let dst: [u64] = self.block(pos)
+        dst.copy_from(src)
+
+    # XOR `src` into block `pos`.
+    fn xor_block(self: @Argon2Memory, pos: i64, src: [u64])
+        let dst: [u64] = self.block(pos)
+        for i in 0..BLOCK_WORDS
+            dst[i] = dst[i] ^ src[i]
+
+    # Store a 1 KiB byte string as block `pos`, little-endian words.
+    fn write_block_bytes(self: @Argon2Memory, pos: i64, bytes: [u8])
+        let dst: [u64] = self.block(pos)
+        for i in 0..BLOCK_WORDS
+            dst[i] = endian_read_u64_le(bytes, i * 8)
+
+impl Drop for Argon2Memory
+    fn drop(self: @&Argon2Memory)
+        let view: [u64] = span_from_vec(@self.words)
+        view.secure_zero()
+
+# Wipe a word buffer through a span; secure_zero takes the span by value, so
+# this needs no mutable borrow of the owning binding.
+fn wipe_words(v: [u64])
+    v.secure_zero()
+
+# Wipe a byte buffer through a span.
+fn wipe_bytes(v: [u8])
+    v.secure_zero()
+
+# fBlaMka: x + y + 2 * lo32(x) * lo32(y), wrapping as the algorithm
+# defines (RFC 9106 §3.5).
+fn fblamka(x: u64, y: u64) -> u64
+    let xl: u64 = x & 0xFFFFFFFF
+    let yl: u64 = y & 0xFFFFFFFF
+    x +% y +% (2 *% xl *% yl)
+
+# Rotate `x` right by `n` bits, 1 <= n < 64.
+fn rotr64(x: u64, n: u64) -> u64
+    (x >> n) | (x << (64 - n))
+
+# One BlaMka quarter-round over four words of `v`.
+fn blamka_g(v: [u64], a: i64, b: i64, c: i64, d: i64)
+    v[a] = fblamka(v[a], v[b])
+    v[d] = rotr64(v[d] ^ v[a], 32)
+    v[c] = fblamka(v[c], v[d])
+    v[b] = rotr64(v[b] ^ v[c], 24)
+    v[a] = fblamka(v[a], v[b])
+    v[d] = rotr64(v[d] ^ v[a], 16)
+    v[c] = fblamka(v[c], v[d])
+    v[b] = rotr64(v[b] ^ v[c], 63)
+
+# The permutation P: eight BlaMka rounds over 16 words (RFC 9106 §3.5).
+fn p_round(v: [u64])
+    blamka_g(v, 0, 4, 8, 12)
+    blamka_g(v, 1, 5, 9, 13)
+    blamka_g(v, 2, 6, 10, 14)
+    blamka_g(v, 3, 7, 11, 15)
+    blamka_g(v, 0, 5, 10, 15)
+    blamka_g(v, 1, 6, 11, 12)
+    blamka_g(v, 2, 7, 8, 13)
+    blamka_g(v, 3, 4, 9, 14)
+
+# The compression function G(X, Y) = P(X xor Y) xor (X xor Y)
+# (RFC 9106 §3.4). Writes BLOCK_WORDS words to `out`, which may not alias an
+# input block this module passes.
+fn compress(a: [u64], b: [u64], out: [u64])
+    var r: [128]u64 = [0; 128]
+    var z: [128]u64 = [0; 128]
+    for i in 0..BLOCK_WORDS
+        r[i] = a[i] ^ b[i]
+        z[i] = r[i]
+
+    # P over each row of eight 16-byte registers: 16 consecutive words.
+    var w: [16]u64 = [0; 16]
+    for row in 0..8
+        for k in 0..16
+            w[k] = z[row * 16 + k]
+        p_round(@w)
+        for k in 0..16
+            z[row * 16 + k] = w[k]
+
+    # P over each column: register (row, col) holds words 2*col + 16*row and
+    # 2*col + 16*row + 1.
+    for col in 0..8
+        for row in 0..8
+            w[2 * row] = z[2 * col + 16 * row]
+            w[2 * row + 1] = z[2 * col + 16 * row + 1]
+        p_round(@w)
+        for row in 0..8
+            z[2 * col + 16 * row] = w[2 * row]
+            z[2 * col + 16 * row + 1] = w[2 * row + 1]
+
+    for i in 0..BLOCK_WORDS
+        out[i] = z[i] ^ r[i]
+
+    wipe_words(@r)
+    wipe_words(@z)
+    wipe_words(@w)
+
+# BLAKE2b with `out.len` bytes of digest over prefix || input. `out.len` must
+# be 1..64, which every caller satisfies by construction.
+fn blake2b_into(prefix: [u8], input: [u8], out: [u8]) -> Result<(), Argon2Error>
+    if out.len < 1 or out.len > 64
+        return Err(Argon2Error.HashingFailed)
+    let params: Blake2bParams = Blake2bParams.new().with_digest_len(out.len)
+    var hasher: Blake2b = match Blake2b.new(@params)
+        Ok(h) => h
+        Err(_) => return Err(Argon2Error.HashingFailed)
+    hasher.update(prefix)
+    hasher.update(input)
+    let digest: Blake2bDigest = hasher.finish()
+    out.copy_from(digest.as_slice())
+    Ok(())
+
+# H'^out.len(input): BLAKE2b, lengthened past 64 bytes by chaining 64-byte
+# digests and taking 32 bytes of each (RFC 9106 §3.3).
+fn h_prime(input: [u8], out: [u8]) -> Result<(), Argon2Error>
+    var length_le: [4]u8 = [0; 4]
+    endian_write_u32_le(@length_le, 0, out.len as u32)
+
+    if out.len <= H_PRIME_DIRECT_MAX
+        return blake2b_into(@length_le, input, out)
+
+    let rounds: i64 = (out.len + 31) / 32 - 2
+    var v: [64]u8 = [0; 64]
+    blake2b_into(@length_le, input, @v)?
+    for k in 0..H_PRIME_WORD
+        out[k] = v[k]
+
+    var next_v: [64]u8 = [0; 64]
+    for i in 1..rounds
+        blake2b_into(span_empty<u8>(), @v, @next_v)?
+        v = next_v
+        for k in 0..H_PRIME_WORD
+            out[H_PRIME_WORD * i + k] = v[k]
+
+    let tail_len: i64 = out.len - H_PRIME_WORD * rounds
+    var tail: [64]u8 = [0; 64]
+    let tail_view: [u8] = @tail
+    blake2b_into(span_empty<u8>(), @v, tail_view.to(tail_len))?
+    for k in 0..tail_len
+        out[H_PRIME_WORD * rounds + k] = tail[k]
+
+    wipe_bytes(@v)
+    wipe_bytes(@next_v)
+    wipe_bytes(@tail)
+    Ok(())
+
+# H0: the 64-byte parameter and input digest every block fill starts from
+# (RFC 9106 §3.2). Lengths are uint32 little-endian, each followed by its
+# bytes.
+fn compute_h0(inputs: @Argon2Inputs, params: @Argon2Params,
+              tag_len: i64) -> Result<[64]u8, Argon2Error>
+    var hasher: Blake2b = match Blake2b.new(@Blake2bParams.new())
+        Ok(h) => h
+        Err(_) => return Err(Argon2Error.HashingFailed)
+
+    var field: [4]u8 = [0; 4]
+    endian_write_u32_le(@field, 0, params.lanes)
+    hasher.update(@field)
+    endian_write_u32_le(@field, 0, tag_len as u32)
+    hasher.update(@field)
+    endian_write_u32_le(@field, 0, params.memory_kib)
+    hasher.update(@field)
+    endian_write_u32_le(@field, 0, params.passes)
+    hasher.update(@field)
+    endian_write_u32_le(@field, 0, VERSION)
+    hasher.update(@field)
+    endian_write_u32_le(@field, 0, TYPE_ARGON2ID)
+    hasher.update(@field)
+
+    endian_write_u32_le(@field, 0, inputs.password.len as u32)
+    hasher.update(@field)
+    hasher.update(inputs.password)
+    endian_write_u32_le(@field, 0, inputs.salt.len as u32)
+    hasher.update(@field)
+    hasher.update(inputs.salt)
+    endian_write_u32_le(@field, 0, inputs.secret.len as u32)
+    hasher.update(@field)
+    hasher.update(inputs.secret)
+    endian_write_u32_le(@field, 0, inputs.associated_data.len as u32)
+    hasher.update(@field)
+    hasher.update(inputs.associated_data)
+
+    let digest: Blake2bDigest = hasher.finish()
+    let bytes: [u8] = digest.as_slice()
+    var h0: [64]u8 = [0; 64]
+    for i in 0..64
+        h0[i] = bytes[i]
+    wipe_bytes(@field)
+    Ok(h0)
+
+# The next 128-word address block for Argon2id's data-independent indexing
+# (RFC 9106 §3.4.1.2): counter++, then G(0, input) passed through G(0, .).
+fn next_addresses(input_block: [u64], zero_block: [u64], address_block: [u64])
+    input_block[6] = input_block[6] +% 1
+    var tmp: [128]u64 = [0; 128]
+    compress(zero_block, input_block, @tmp)
+    compress(zero_block, @tmp, address_block)
+    wipe_words(@tmp)
+
+# Fill one segment of one lane (RFC 9106 §3.4). `mem` is written in place;
+# the segment it reads from lanes already finished in this slice.
+fn fill_segment(mem: @&Argon2Memory, round: i64, slice: i64, lane: i64,
+                blocks: i64, passes: i64, lanes: i64,
+                lane_len: i64, segment_len: i64)
+    let data_independent: bool = round == 0 and slice < 2
+
+    var input_block: [128]u64 = [0; 128]
+    var zero_block: [128]u64 = [0; 128]
+    var address_block: [128]u64 = [0; 128]
+    if data_independent
+        input_block[0] = round as u64
+        input_block[1] = lane as u64
+        input_block[2] = slice as u64
+        input_block[3] = blocks as u64
+        input_block[4] = passes as u64
+        input_block[5] = TYPE_ARGON2ID as u64
+
+    var start: i64 = 0
+    if round == 0 and slice == 0
+        # The first two blocks of every lane are H' seeds, not fills.
+        start = 2
+        if data_independent
+            next_addresses(@input_block, @zero_block, @address_block)
+
+    var prev_block: [128]u64 = [0; 128]
+    var ref_block: [128]u64 = [0; 128]
+    var out_block: [128]u64 = [0; 128]
+
+    for i in start..segment_len
+        let pos: i64 = slice * segment_len + i
+        var prev_index: i64 = pos - 1
+        if pos == 0
+            prev_index = lane_len - 1
+        let prev_pos: i64 = lane * lane_len + prev_index
+        mem.read_block(prev_pos, @prev_block)
+
+        var pseudo_rand: u64 = 0
+        if data_independent
+            if i % ADDRESSES_PER_BLOCK == 0
+                next_addresses(@input_block, @zero_block, @address_block)
+            pseudo_rand = address_block[i % ADDRESSES_PER_BLOCK]
+        else
+            pseudo_rand = prev_block[0]
+
+        let j1: u64 = pseudo_rand & 0xFFFFFFFF
+        let j2: u64 = pseudo_rand >> 32
+        var ref_lane: i64 = (j2 % lanes as u64) as i64
+        if round == 0 and slice == 0
+            ref_lane = lane
+
+        var ref_area: i64 = 0
+        if round == 0
+            if slice == 0
+                ref_area = i - 1
+            else if ref_lane == lane
+                ref_area = slice * segment_len + i - 1
+            else if i == 0
+                ref_area = slice * segment_len - 1
+            else
+                ref_area = slice * segment_len
+        else
+            if ref_lane == lane
+                ref_area = 3 * segment_len + i - 1
+            else if i == 0
+                ref_area = 3 * segment_len - 1
+            else
+                ref_area = 3 * segment_len
+
+        let area: u64 = ref_area as u64
+        let x: u64 = (j1 * j1) >> 32
+        let relative: i64 = (area - 1 - ((area * x) >> 32)) as i64
+        var start_pos: i64 = 0
+        if round != 0 and slice != SYNC_POINTS - 1
+            start_pos = (slice + 1) * segment_len
+        let ref_index: i64 = (start_pos + relative) % lane_len
+        mem.read_block(ref_lane * lane_len + ref_index, @ref_block)
+
+        compress(@prev_block, @ref_block, @out_block)
+        let next_pos: i64 = lane * lane_len + pos
+        if round == 0
+            mem.write_block(next_pos, @out_block)
+        else
+            mem.xor_block(next_pos, @out_block)
+
+    wipe_words(@input_block)
+    wipe_words(@zero_block)
+    wipe_words(@address_block)
+    wipe_words(@prev_block)
+    wipe_words(@ref_block)
+    wipe_words(@out_block)
+
+# Refuse a parameter set RFC 9106 §3.1 does not define, before anything is
+# allocated or written.
+fn validate(inputs: @Argon2Inputs, params: @Argon2Params,
+            tag_len: i64) -> Result<(), Argon2Error>
+    let lanes: i64 = params.lanes as i64
+    let memory: i64 = params.memory_kib as i64
+    if inputs.salt.len < MIN_SALT_BYTES
+        return Err(Argon2Error.SaltTooShort(inputs.salt.len))
+    if tag_len < MIN_TAG_BYTES
+        return Err(Argon2Error.TagTooShort(tag_len))
+    if tag_len > MAX_FIELD
+        return Err(Argon2Error.InputTooLong(tag_len))
+    if inputs.password.len > MAX_FIELD
+        return Err(Argon2Error.InputTooLong(inputs.password.len))
+    if inputs.salt.len > MAX_FIELD
+        return Err(Argon2Error.InputTooLong(inputs.salt.len))
+    if inputs.secret.len > MAX_FIELD
+        return Err(Argon2Error.InputTooLong(inputs.secret.len))
+    if inputs.associated_data.len > MAX_FIELD
+        return Err(Argon2Error.InputTooLong(inputs.associated_data.len))
+    if lanes == 0
+        return Err(Argon2Error.LanesTooFew(lanes))
+    if lanes > MAX_LANES
+        return Err(Argon2Error.LanesTooMany(lanes))
+    if params.passes == 0
+        return Err(Argon2Error.PassesTooFew(params.passes as i64))
+    if memory < 8 * lanes
+        return Err(Argon2Error.MemoryTooLittle(memory))
+    Ok(())
