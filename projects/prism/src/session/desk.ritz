@@ -16,6 +16,7 @@
 
 import ritzlib.ct { ct_eq }
 import ritzlib.instant { Instant }
+import ritzlib.option { Option }
 import ritzlib.span { Span }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
@@ -33,7 +34,7 @@ import session.tile {
     CANVAS, TILE_BG, TILE_BORDER, Layout, Tile, content_rect, inner_rect, split_rect,
 }
 import term.cell { ATTR_BOLD, ATTR_REVERSE, ATTR_UNDERLINE, Cell }
-import term.screen { Cells, PaintPlan, RowRange }
+import term.screen { CellRect, Cells, PaintPlan, RowRange }
 
 # The splash fill.
 pub const SPLASH: u32 = 0x001B3A4B
@@ -585,36 +586,75 @@ fn paint_plan<S: Scanout>(s: @&Session, out: @&S, surface: u32, backdrop: Backdr
             (rows - plan.scroll) * cell_h
         )
         s.painted.scroll_up(plan.scroll)
-    paint_changed(s, out, RowRange { lo: lo, hi: hi }, surface, backdrop)
+    var damaged: bool = paint_changed(s, out, RowRange { lo: lo, hi: hi }, surface, backdrop)
+    if paint_caret(s, out, plan.caret_before, Caret.Erased, surface, backdrop)
+        damaged = true
+    if paint_caret(s, out, plan.caret_after, Caret.Drawn, surface, backdrop)
+        damaged = true
+    # One frame composites its damage as one rectangle until the damage layer
+    # (#5575) splits it into row strips and the caret's own cell.
+    if damaged
+        s.counters.add_rect()
+
+# Whether a cell is being painted as the caret's block or without it.
+enum Caret
+    Drawn
+    Erased
+
+# The caret's one cell: erase where it was, or draw it where it is. True
+# when it painted the cell.
+fn paint_caret<S: Scanout>(
+    s: @&Session, out: @&S, at: Option<CellRect>, caret: Caret,
+    surface: u32, backdrop: Backdrop
+) -> bool
+    match at
+        Some(r) =>
+            if r.row < 0 or r.row >= s.cells.rows() or r.col < 0 or r.col >= s.cells.cols()
+                return false
+            paint_cell_at(s, out, r.row, r.col, caret, surface, backdrop)
+        None =>
+            false
 
 # Paint the cells of `rows` that differ from what the frame shows (every
-# cell, when the session is stale) and record what each now holds.
-fn paint_changed<S: Scanout>(s: @&Session, out: @&S, rows: RowRange, surface: u32, backdrop: Backdrop)
+# cell, when the session is stale) and record what each now holds. True when
+# it painted any cell.
+fn paint_changed<S: Scanout>(s: @&Session, out: @&S, rows: RowRange, surface: u32, backdrop: Backdrop) -> bool
     let cols: i64 = s.cells.cols()
     var damaged: bool = false
     for row in rows.lo..rows.hi
         var strip: bool = false
         for col in 0..cols
-            let cell: Cell = s.cells.cell_at(row, col)
-            let cursor: bool = s.cells.is_cursor(row, col)
-            let now: Painted = Painted.new(cell, cursor)
-            if s.stale or not s.painted.shows(row, col, @now)
-                let paint = CellPaint {
-                    cell: cell, cursor: cursor, row: row, col: col,
-                    surface: surface, backdrop: backdrop,
-                }
-                paint_cell(s, out, @paint)
-                s.painted.record(row, col, now)
-                s.counters.add_changed_cell()
+            let caret: Caret = if s.cells.is_cursor(row, col) then Caret.Drawn else Caret.Erased
+            if paint_cell_at(s, out, row, col, caret, surface, backdrop)
                 strip = true
         if strip
             s.counters.add_strip()
             damaged = true
-    # The changed rows are one damage rect. The damage layer (#5575) splits
-    # them into their own rects; until then this is the rectangle a frame
-    # composites.
-    if damaged
-        s.counters.add_rect()
+    damaged
+
+# Paint the cell at (row, col) when the frame does not already show it, and
+# record what it shows now. True when it painted the cell. The caller
+# guarantees the cell is on the grid.
+fn paint_cell_at<S: Scanout>(
+    s: @&Session, out: @&S, row: i64, col: i64, caret: Caret,
+    surface: u32, backdrop: Backdrop
+) -> bool
+    let cell: Cell = s.cells.cell_at(row, col)
+    let cursor: bool = match caret
+        Caret.Drawn => true
+        Caret.Erased => false
+    let now: Painted = Painted.new(cell, cursor)
+    var painted: bool = false
+    if s.stale or not s.painted.shows(row, col, @now)
+        let paint = CellPaint {
+            cell: cell, cursor: cursor, row: row, col: col,
+            surface: surface, backdrop: backdrop,
+        }
+        paint_cell(s, out, @paint)
+        s.painted.record(row, col, now)
+        s.counters.add_changed_cell()
+        painted = true
+    painted
 
 # The cube in its pane's content rect: the tile fill first, so the previous
 # frame's pixels do not show around the new one.

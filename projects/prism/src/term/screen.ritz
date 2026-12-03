@@ -7,6 +7,7 @@
 # its reply in take_reply for the caller to write back.
 
 import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
@@ -33,12 +34,34 @@ impl RowRange
         let hi: i64 = if row + 1 > self.hi then row + 1 else self.hi
         RowRange { lo: lo, hi: hi }
 
+# A rectangle of grid cells, the unit of terminal damage. The caret's
+# rectangle is always one cell.
+pub struct CellRect
+    row: i64
+    col: i64
+    width: i64
+    height: i64
+
+impl CellRect
+    # The one-cell rectangle at (row, col).
+    fn at(row: i64, col: i64) -> CellRect
+        CellRect { row: row, col: col, width: 1, height: 1 }
+
 # What one paint has to do: shift the framebuffer up `scroll` rows first,
-# then repaint rows lo..hi. A scroll of zero means no shift.
+# repaint rows lo..hi of text, then composite the caret's one-cell damage.
+# The caret leaves `caret_before` and enters `caret_after`; either is absent
+# when the caret is not on the frame there. A scroll of zero means no shift.
 pub struct PaintPlan
     scroll: i64
     lo: i64
     hi: i64
+    caret_before: Option<CellRect>
+    caret_after: Option<CellRect>
+
+impl PaintPlan
+    # True when a blink or a move means a caret cell must be composited.
+    pub fn has_caret_damage(self: @PaintPlan) -> bool
+        self.caret_before.is_some() or self.caret_after.is_some()
 
 # A cols-by-rows screen with a cursor, a scroll region and the alternate
 # screen a full-screen program paints on.
@@ -64,7 +87,7 @@ pub struct Cells
     dirty: RowRange
     scrolled: i64           # full-screen rows the framebuffer can shift up
     view_top: i64           # absolute line shown at the viewport's top row
-    drawn_row: i64          # cursor cell take_dirty last included; -1 for none
+    drawn_row: i64          # caret cell last drawn; -1 for none
     drawn_col: i64
 
 impl Cells
@@ -307,19 +330,27 @@ impl Cells
         self.reply.clear()
         text
 
-    # The rows changed since the last call, plus the rows the cursor left
-    # and reached; none are marked afterwards. After a full-screen scroll,
-    # which this range cannot express as a shift, every row.
+    # The rows changed since the last call, none are marked afterwards.
+    # After a full-screen scroll, which this range cannot express as a
+    # shift, every row. This is for a painter that repaints whole rows: the
+    # terminal painter uses take_paint, whose caret damage is one cell.
     pub fn take_dirty(self: @&Cells) -> RowRange
         let plan: PaintPlan = self.take_paint()
         if plan.scroll > 0
             return RowRange { lo: 0, hi: self.rows }
-        RowRange { lo: plan.lo, hi: plan.hi }
+        var d: RowRange = RowRange { lo: plan.lo, hi: plan.hi }
+        match plan.caret_before
+            Some(r) => d = d.with_row(r.row)
+            None => pass
+        match plan.caret_after
+            Some(r) => d = d.with_row(r.row)
+            None => pass
+        d
 
     # What the next paint must do, and none of it is pending afterwards: the
-    # rows to repaint, the full-screen rows the framebuffer may shift up
-    # first, and the caret's old block moved up with that shift so its row
-    # is repainted too.
+    # rows of text to repaint, the full-screen rows the framebuffer may shift
+    # up first, and the caret's one-cell damage. The caret is a rectangle of
+    # one cell, so a blink or a move composites that cell and no row.
     pub fn take_paint(self: @&Cells) -> PaintPlan
         let scroll: i64 = self.scrolled
         var d: RowRange = self.dirty
@@ -328,20 +359,24 @@ impl Cells
         let shown: bool = self.cursor_on_screen()
         let row: i64 = if shown then self.row else -1
         let col: i64 = if shown then self.col else -1
-        # The caret's pixels moved up with the frame, whichever row it now
-        # occupies; repaint where they landed so no old block is left.
-        if scroll > 0 and self.drawn_row >= 0
-            let moved: i64 = self.drawn_row - scroll
-            if moved >= 0 and moved < self.rows
-                d = d.with_row(moved)
-        if row != self.drawn_row or col != self.drawn_col
-            if self.drawn_row >= 0 and self.drawn_row < self.rows
-                d = d.with_row(self.drawn_row)
+        # The caret's pixels moved up with the frame, so where it was drawn
+        # is one shift above where it was left.
+        var before_row: i64 = self.drawn_row
+        if scroll > 0 and before_row >= 0
+            before_row -= scroll
+        var before: Option<CellRect> = None
+        var after: Option<CellRect> = None
+        if before_row != row or self.drawn_col != col
+            if before_row >= 0 and before_row < self.rows and self.drawn_col >= 0
+                before = Some(CellRect.at(before_row, self.drawn_col))
             if row >= 0 and row < self.rows
-                d = d.with_row(row)
-            self.drawn_row = row
-            self.drawn_col = col
-        PaintPlan { scroll: scroll, lo: d.lo, hi: d.hi }
+                after = Some(CellRect.at(row, col))
+        self.drawn_row = row
+        self.drawn_col = col
+        PaintPlan {
+            scroll: scroll, lo: d.lo, hi: d.hi,
+            caret_before: before, caret_after: after,
+        }
 
     fn apply(self: @&Cells, action: Action)
         match action
