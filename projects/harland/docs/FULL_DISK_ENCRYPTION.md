@@ -1,0 +1,270 @@
+# Full disk encryption
+
+Status: design. Decisions marked *recommended* are the defaults this
+document builds on; the ones still open are listed at the end.
+
+Full disk encryption (FDE) makes the storage volume unreadable without the
+user's secret. It sits **below Goliath**, at the block layer, so the
+filesystem is unchanged: it reads and writes plaintext sectors and never
+knows they were encrypted. Everything Goliath writes is encrypted,
+including its slot headers, superblock and — once Goliath 2 lands — the
+Merkle root. Nothing about files, names, sizes or tree shape is visible on
+the device.
+
+This is a different layer from Goliath 2's per-dataset encryption
+(§6.16 of that proposal). Per-dataset encryption exists so a shared pool
+can give different keys to different datasets; it necessarily reveals the
+pool tree, Places, lengths and ciphertext hashes. FDE hides all of that.
+The two compose: FDE is the outer, whole-device layer; a dataset key is an
+inner layer when a pool is shared. A single-user laptop needs FDE only.
+
+## Where it sits
+
+```
+virtio-blk / NVMe / AHCI          sectors
+        │
+   crypt block layer              ChaCha20, one key per volume;
+        │                         header at the start, backup at the end
+   Goliath (block_store,          plaintext sectors; its Merkle hashes are
+   Goliath 2 pool)                inside the encryption, so they cannot be
+        │                         recomputed without the key
+   namespace, files, Prism
+```
+
+`BlockDevice` is already the seam (`goliath.block_store`): an opaque
+handle and `read`/`write`/`flush`. The crypt layer implements the same
+three functions and wraps the driver's. The kernel's `kfs.ritz` builds one
+`BlockDevice` over the storage virtio-blk device today; it builds one over
+the crypt layer instead.
+
+The volume's first and last 64 KiB are the primary and backup header and
+are not encrypted. The payload is everything between them. The crypt
+layer translates Goliath's sector 0 to the payload's first sector, so the
+filesystem still sees a device that starts at zero and has
+`device_sectors - 2 * header_sectors` sectors.
+
+## Threat model
+
+Protects against:
+
+- **Reading the device at rest.** No file content, names, sizes,
+  attributes, free-space layout or tree shape.
+- **Tampering, with Goliath 2.** Every block the filesystem reads is
+  checked against a Merkle hash rooted in the encrypted superblock. A
+  modified ciphertext decrypts to different plaintext and fails the hash:
+  the mount or the read reports corruption. The attacker cannot forge a
+  block, because the parent hash is itself encrypted.
+
+Does not protect against:
+
+- **A running, unlocked system.** Malware holding the volume key reads
+  everything. FDE is not a sandbox; capabilities are.
+- **Cold boot and DMA.** The key is in RAM while the volume is unlocked.
+  Keep the IOMMU on; do not offer suspend-to-disk without its own key
+  handling.
+- **A replaced boot image.** The loader, kernel and initramfs are on the
+  unencrypted ESP. FDE cannot tell a modified kernel from the real one.
+  That needs a signature or measured boot, not encryption.
+- **Rollback.** Returning the whole device to an older valid state is not
+  detected without an anchor outside the device (a TPM counter or a
+  remembered root). Same limit as Goliath 2 §6.16.
+- **Traffic analysis.** When and how much is written stays visible.
+- **Goliath 1 integrity.** Goliath 1 saves a whole image behind an
+  FNV-1a header checksum, which an attacker can recompute. Goliath 1 plus
+  FDE is confidentiality only; integrity arrives with Goliath 2.
+
+## Key hierarchy
+
+```
+passphrase ──Argon2id(salt, params)──► KEK (32 B, in the unlock client only)
+                                        │
+                          keyslot[i]: AEAD-wrapped master key
+                                        │
+                                  master key (32 B, random at format)
+                                        │ HKDF-SHA256(volume uuid, "fde-v1")
+                                  cipher key (32 B, in the crypt layer only)
+```
+
+- The **master key** is random at format time and never changes. Every
+  keyslot wraps the same master key under a different credential:
+  passphrase, key file, printed recovery code, and later a TPM-sealed key.
+  Removing a credential removes its slot; it does not re-encrypt data.
+- **Argon2id** derives the KEK in userspace, where there is a heap for
+  its 64 MiB working set and time to calibrate. Parameters are stored in
+  the slot; a faster machine must still honour the stored cost.
+- The **cipher key** is derived from the master key and the volume UUID,
+  so the header's identity is bound into the key. The crypt layer holds
+  only this key. It never sees the passphrase, the KEK or the master key.
+- **Zeroization**: the unlock client wipes the passphrase and KEK before
+  exit (a wipe the optimizer cannot elide); the kernel wipes the cipher
+  key on lock or shutdown.
+
+## On-disk header and keyslots
+
+The header contains no secret in the clear. A keyslot holds the KDF salt
+and parameters, a random nonce, and the wrapped master key with a
+ChaCha20-Poly1305 tag. The tag's AAD binds the slot index, the volume
+UUID, the cipher id, the KDF id and the payload geometry, so an attacker
+who edits the header cannot redirect a successful unwrap to a different
+cipher or volume — the unwrap fails instead.
+
+```
+primary header (sector 0)            backup header (last sector)
+  magic, version, header size          same bytes
+  cipher id, KDF id                    same generation
+  payload first sector, length         written after the primary
+  volume uuid, generation
+  keyslot count, flags
+  keyslot[0..n]
+```
+
+Header writes are double-buffered with a generation counter: the new
+header is written to the spare copy, flushed, and only then is the other
+copy updated. A torn header fails its slot tags and the other copy is
+used. Both copies are compared at attach; a newer generation wins.
+
+The cipher id is a number, not a string, so the reader rejects an unknown
+one rather than guessing. Every length and count read from the header is
+checked against the device size before it is used.
+
+## Cipher
+
+*Recommended:* **ChaCha20** for the payload, because `cryptosec` has it
+and it needs no SIMD state, which the Harland kernel does not yet save.
+
+- Key: 32 bytes. Nonce: 12 bytes, a 4-byte random volume id from the
+  header followed by the 8-byte big-endian sector number. Counter starts
+  at zero for each sector, so every sector is independently addressable
+  and a torn multi-sector write cannot corrupt its neighbours.
+- No padding and no per-sector tag: a 512-byte sector is exactly 32
+  ChaCha20 blocks. 4 KiB sectors are 256.
+- One caveat, the same one dm-crypt's CTR mode carries: rewriting a
+  sector with the same key and nonce leaks the XOR of the old and new
+  plaintext to anyone holding both ciphertexts. Goliath 2's copy-on-write
+  makes same-sector rewrites rare, which is a real mitigation, but
+  Goliath 1's alternating whole-image save does rewrite the same sectors.
+  **AES-256-XTS is the fix**, and it becomes available when the kernel
+  saves SIMD state and can use AES-NI. Until then the header's cipher id
+  lets a volume move to XTS without a format.
+
+Integrity is the filesystem's job (see the threat model). The header and
+keyslots are authenticated with ChaCha20-Poly1305. When the storage stack
+moves to a ring-2 service, the same construction moves with it and the
+key never enters the kernel.
+
+## Unlock, and why it comes before Prism
+
+The storage volume is mounted **after** userspace has unlocked it, which
+changes the kernel's boot order. Today `kfs_init` loads the Goliath image
+at kernel boot, before init runs. With FDE it becomes two phases:
+
+```
+loader (ESP, plaintext) → kernel + initramfs (plaintext) → init
+  1. unlock       raw framebuffer + keyboard; passphrase; Argon2id;
+                  unwrap; install cipher key; wipe; exit
+  2. kfs_mount    attach the crypt layer, load the Goliath image
+  3. prismd       compositor starts, now with a filesystem behind it
+  4. prism-session → greeter → session
+```
+
+The unlock prompt is a userspace program, not the compositor, for one
+reason: `prismd` will own the input device and route every keystroke to
+clients. If the passphrase were typed into `prismd`, a compromised
+compositor could read it. The unlock client is short-lived, holds only
+DISPLAY and INPUT (granted explicitly by init and revoked when it exits),
+and its memory is freed at exit. It is the first real user of the
+capability model and can be built before Prism M1.
+
+The alternative is a prompt in the UEFI loader with the derived key
+handed through the boot ABI. It keeps the kernel's boot order unchanged,
+but puts Argon2id in the loader and the key in a boot page, and it buys
+little: an attacker who can replace the loader can replace the kernel
+too. *Recommended:* userspace unlock with deferred mount.
+
+### One secret or two
+
+*Recommended for v1:* two independent secrets — a disk passphrase typed
+at boot and a login password typed at the greeter. They have different
+lifetimes and different consequences if captured, and the session model
+stays honest: unlocking the disk does not silently authenticate a
+session.
+
+A later option is one secret with two HKDF labels (`fde-v1` and
+`session-v1`), typed once. It is nicer and perfectly safe, but it makes
+boot unlock a login, so logout must re-prompt and the greeter must hold a
+verifier derived from the same secret. Keep it as a setting, not the
+default.
+
+### Lock, logout and shutdown
+
+Logout returns to the greeter and **keeps** the volume unlocked: it is
+the same machine, still on. Locking (a future lock screen) and shutdown
+wipe the cipher key; the next unlock re-derives it. Suspend-to-RAM keeps
+the key in RAM, as every FDE system does. Never write the key to disk or
+to a crash dump.
+
+## Performance
+
+The crypt layer runs on every block read and write, in the caller's
+context, with no allocation and a 16 KiB stack.
+
+- Process a whole transfer with one key setup. Generate 64-byte ChaCha
+  blocks, XOR in place over the DMA buffer (after a read completes,
+  before a write starts), and never call a per-byte helper.
+- Target: at least 300 MB/s sequential on the laptop CPU, and under
+  20 µs added latency per 4 KiB random I/O. The desktop's real workload
+  is small random I/O, so latency matters more than the sequential rate.
+- The Goliath 1 whole-image save re-encrypts the whole image on every
+  sync. That is a cost of Goliath 1, not of encryption, and Goliath 2
+  removes it.
+- Bench it (`bench/`), and put the numbers in CI so a slower cipher path
+  is caught. Measure both 512-byte and 4 KiB sectors.
+
+## What must exist first
+
+| Where | What | Why |
+|---|---|---|
+| `cryptosec` | Argon2id | Passphrase KDF; only `bcrypt_pbkdf` exists today |
+| `cryptosec` | ChaCha20, Poly1305 and HKDF-SHA256 built freestanding | The kernel crypt layer; today they are hosted only |
+| Harland kernel | `GetRandom` from RDRAND/RDSEED, and a refusal when neither exists | Salts, keys and volume ids must never fall back |
+| Harland kernel | A block layer with the crypt wrapper and deferred mount | FDE below Goliath; `kfs_init` after unlock |
+| Harland sys/ABI | `CAP_TYPE_BLOCK` plus `BlockKeyInstall` / `BlockKeyWipe` | The key moves by syscall, never on a channel or argv |
+| Harland kernel | Zeroization that survives the optimizer | Key hygiene |
+| Harland kernel | SIMD state save (optional, for XTS) | AES-NI becomes usable |
+| Indium | An unlock mode between kernel and `prismd`, with explicit DISPLAY/INPUT grants | Pre-desktop prompt |
+| Indium | A formatter and a known-key test image | QEMU boot gate |
+| Goliath 2 | The Merkle tree | Integrity; Goliath 1 plus FDE is confidentiality only |
+
+## Milestones
+
+| Milestone | Goal | Gate |
+|---|---|---|
+| **E0** | Argon2id, freestanding ChaCha20/Poly1305/HKDF, kernel entropy | Vectors pass; the freestanding build links in the kernel; `GetRandom` refuses without the instruction |
+| **E1** | The crypt block layer, header and keyslots, key install/wipe, deferred mount | A RAM disk and a host file encrypt and read back; a wrong key, torn header, corrupt slot and truncated device each fail with a named error |
+| **E2** | The unlock client and the boot order | `make fde` boots an encrypted volume to `rzsh`; a wrong passphrase halts cleanly |
+| **E3** | Format and keyslot management | Create with a passphrase, add a key file and a recovery code, change and remove them |
+| **E4** | Performance | The bench meets its budget in CI; XTS measured once SIMD state is saved |
+| **E5** | Integrity and lifecycle | Goliath 2 detects a flipped ciphertext byte as corruption; lock wipes the key and re-unlock recovers |
+
+E0 is first because nothing below it compiles into the kernel today.
+
+## Open decisions
+
+1. **Scope.** *Recommended:* encrypt the data volume only; the ESP keeps
+   the loader, kernel and initramfs, which are public artifacts and must
+   be protected by a signature, not by secrecy. Encrypting the boot image
+   needs a loader prompt and a decrypt of `kernel.elf` before handoff.
+2. **Unlock placement.** *Recommended:* userspace unlock before `prismd`;
+   the loader alternative is above.
+3. **Secrets.** *Recommended:* two secrets in v1 (disk and login), with
+   one-secret unification as a later setting.
+4. **Cipher.** *Recommended:* ChaCha20 now, AES-256-XTS when the kernel
+   can use AES-NI. Adiantum is the third option if we want tweakable
+   encryption without AES.
+5. **Integrity.** *Recommended:* rely on Goliath 2's Merkle tree rather
+   than adding per-sector AEAD. Per-sector AEAD is independent of the
+   filesystem but costs 0.4% (4 KiB) to 3% (512 B) of space and a second
+   authentication pass.
+6. **Recovery.** *Recommended:* a recovery-key slot at format time. The
+   alternative to a recovery code is permanent data loss when the
+   passphrase is forgotten; there is no key escrow.
