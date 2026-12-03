@@ -30,6 +30,11 @@
 #                                    Hello, world!, Hello, ritz!
 #   cd /home; rz new greet --lib; cd greet; rz build
 #                                 -> Created greet (lib), Built greet
+#   find / -name SOURCE_COMMIT; du /; /bin/ls -1 <big dir>
+#                                 -> each prints its first result while it is
+#                                    still running, proved on the serial: no
+#                                    prompt behind the line, then Ctrl-C and
+#                                    `$?` = 130 (AGAST #5631)
 # then `exit`, which returns to init's shell mode and powers the machine off.
 # Nothing is compiled on the host: the guest's own toolchain does the work.
 # The package build (AGAST #5258) is a real ritz.toml package with a ritzlib
@@ -188,6 +193,13 @@ def contains(want):
     return lambda ls: any(want in line for line in nonempty(ls))
 
 
+def du_nested(ls):
+    paths = {line.split("\t", 1)[1] for line in nonempty(ls) if "\t" in line}
+    return ("/src/rz/projects/indium/test/fixtures/devbox-pkg" in paths
+            and "/src/rz/projects/indium/test/fixtures/devbox-pkg/src" in paths
+            and "/src/rz/projects/indium/test/fixtures/devbox-pkg/src/main.ritz" in paths)
+
+
 INDIUM = "/src/rz/projects/indium"
 RZ_FIXTURE = "/src/rz/projects/rz/testdata/fixtures/harland-workspace"
 
@@ -265,6 +277,11 @@ DEVBOX_SESSION = [
      contains("Built greet: its objects are in /home/greet/build/debug")),
     ("echo $?", "rz build exits 0", only("0")),
     ("cd /", "returns to the root directory", no_error("cd:")),
+    # Harland's stat zeroes st_ino, so du's seen set must not collapse every
+    # directory onto one key (AGAST #5631): the nested devbox-pkg and its
+    # src/ each get a line, as they do on Linux.
+    ("du -a /src/rz/projects/indium/test/fixtures",
+     "du walks into a nested directory", du_nested),
 ]
 
 # The dev-box checks replace the shell boot's session; the tty and paste
@@ -272,6 +289,22 @@ DEVBOX_SESSION = [
 ss.SESSION = DEVBOX_SESSION
 ss.tty_session = lambda con, t: 0
 ss.paste_session = lambda con, t: 0
+
+# Progress on the serial console (#5631). The needle is the first output
+# line, chosen so it cannot occur in the echoed command. find and du walk
+# thousands of files after printing it; ls reads and sorts one large
+# directory, then writes a line per entry. Each is killed while it is still
+# running, so a tool that buffered its whole output would time out with no
+# line at all.
+LS_BIG = "/src/rz/projects/ritz/ritz0/tests"
+ss.PROGRESS = [
+    ("find / -name SOURCE_COMMIT", b"\n/src/rz/SOURCE_COMMIT",
+     "find -name prints its first match while the walk goes on"),
+    ("du /", b"\t/",
+     "du prints its first finished directory while the walk goes on"),
+    (f"/bin/ls -1 --color=never {LS_BIG}", b"\ntest_aggregate_eq_refused.py",
+     "ls -1 prints its first entry while the listing goes on"),
+]
 sys.exit(ss.main([log, str(timeout), "--", *qemu]))
 PY
 rc=$?
