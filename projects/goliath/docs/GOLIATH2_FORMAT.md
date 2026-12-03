@@ -1,0 +1,435 @@
+# The Goliath 2 on-disk format
+
+Normative format for the Goliath 2 filesystem: the byte layout of every
+structure, the validation each decoder performs, the commit and mount
+rules, and the tests that hold them. Section numbers cite the design
+proposal, `goliath2.md` on the `rz-design/goliath2` branch.
+
+**Status: the layout is fixed; fourteen decisions are not.** AGAST #5625
+consolidates them (section 15 of the proposal). Until it closes, each
+decision is at the proposal's recommended answer, and the rows below say
+which are recommendations and which are still open. The decoders in
+`src/` implement what this document says; a decision Aaron makes against
+it changes the decoder, its layout test and this page in the same commit.
+Nothing here is invented: a row marked **AWAITING (#5625)** records the
+question, not an answer.
+
+The key table (encryption keyslots) is not specified in this revision; it
+is the subject of a later ticket. The Ref fields it will use are laid out
+here and are zero in a pool without encryption.
+
+## 1. Conventions
+
+- Integers are little-endian, except tree keys, which are big-endian so
+  that byte order is key order.
+- The block is 4 KiB (`BLOCK_SIZE = 4096`), a device sector is 512 bytes.
+  Every address and length is in blocks unless it says bytes.
+- Every structure has one decoder: bytes in, a typed value or a
+  `FormatError` out. No structure is read by casting a pointer over a
+  buffer.
+- A reserved field is zero when written. A non-zero reserved field is an
+  unknown feature and is refused (`FormatError.Reserved`).
+- Every length, count, offset and level taken from disk is compared with
+  its container and with a named maximum before use.
+- A hash covers exactly the stored bytes its own length field names.
+  Padding to a block boundary is zero and is not hashed, except where a
+  hash is defined over the whole block (the uberblock).
+
+The shared vocabulary is in `src/format.ritz`:
+
+| Constant | Value | Meaning |
+|---|---:|---|
+| `SECTOR_SIZE` | 512 | device sector |
+| `BLOCK_SIZE` | 4096 | addressable block |
+| `NODE_SIZE` | 16384 | tree node |
+| `MAX_HEIGHT` | 8 | levels in a tree |
+| `HASH_LEN` | 32 | BLAKE2b-256 |
+| `LABEL_SIZE` | 262144 | one pool label (256 KiB) |
+| `LABEL_GAP` | 65536 | gap before the first label |
+| `UBERBLOCK_SLOTS` | 32 | ring slots per label |
+
+`FormatError` names every refusal: `Short`, `BadMagic`, `BadKind`,
+`BadLevel`, `BadCodec`, `BadHashAlg`, `BadFlag`, `BadCount`, `BadLength`,
+`BadKey`, `Reserved`, `Overflow`.
+
+## 2. Labels and the uberblock
+
+Each device carries four labels of 256 KiB: two after a 64 KiB gap at the
+front, two at the end. A label begins with a pool label block and holds a
+ring of 32 uberblocks of 4 KiB each. The first label's ring is at byte
+65,536; the second at 69,632.
+
+The pool label block is written at format time and on device change:
+magic `GOLIATH2`, format version, the three feature masks (section 9),
+pool id (128 random bits), device id, device size, chunk size and the
+hash of the block. Its byte layout is not part of this revision.
+
+The uberblock is the root of one committed state. Its block is
+`UBERBLOCK_SIZE = 4096` bytes:
+
+| Offset | Width | Field | Notes |
+|---:|---:|---|---|
+| 0 | 4 | magic | `0x32425547` (`GUB2`) |
+| 4 | 2 | version | 1 |
+| 6 | 2 | flags | bit 0: signed |
+| 8 | 16 | pool id | |
+| 24 | 8 | txg | transaction group |
+| 32 | 8 | lineage | renewed when history is deliberately forked |
+| 40 | 8 | configuration generation | counts changes to the device set |
+| 48 | 2 | device count | at most 16 |
+| 50 | 2 | bootstrap count | at most 8 |
+| 52 | 4 | writer version | informational |
+| 56 | 8 | time | nanoseconds, informational |
+| 64 | 80 | root | the Edge (section 4) to the root tree |
+| 144 | 128 | device set | 16 × u64 |
+| 272 | 128 | bootstrap map | 8 × {device u64, block u64} |
+| 400 | 560 | reserved | zero |
+| 960 | 32 | hash | BLAKE2b-256 |
+| 992 | 64 | signature | optional Ed25519 over the hash |
+
+The block is zero past byte 1,056. The hash is computed over all 4,096
+bytes with the hash field itself zero; the writer hashes the encoded block
+and then stores the digest, and the reader re-encodes with a zero hash and
+compares. `uberblock_decode` refuses a short block, a wrong magic or
+version, an unknown flag bit, more devices or bootstrap entries than the
+set holds, and a non-zero reserved region.
+
+Group N is written to slot `N % 32` of every label on every device in the
+set (`uberblock_slot`).
+
+**Choosing a state at mount** (section 5.2):
+
+1. Read every label of every device. Take the valid uberblock with the
+   highest txg whose hash verifies.
+2. A device whose newest uberblock has an older configuration generation,
+   or that is missing from the newest device set, is stale: it is
+   resilvered, never used as the source of truth, and never mounted alone
+   without an explicit override that renews the lineage.
+3. Two valid uberblocks with the same txg and different roots or lineages
+   are a diverged pool. Mount refuses and reports both.
+4. Verify every tree node written in that last group.
+5. If the uberblock verifies but a node does not, and no second copy
+   repairs it, mount the previous state read-only. Returning to read-write
+   is an explicit rollback at the highest txg seen plus one, renewing the
+   lineage. A torn uberblock simply fails its hash and is ignored; that is
+   the ordinary crash case and is not a rollback.
+
+## 3. Chunks
+
+The pool's logical space is cut into chunks of a power-of-two size fixed
+at format time (256 MiB by default, 16 MiB on small devices). The chunk
+tree maps each chunk id to a chunk item. The item is 252 bytes:
+
+| Offset | Width | Field |
+|---:|---:|---|
+| 0 | 1 | purpose: `Meta` 0, `Data` 1, `Log` 2, `System` 3 |
+| 1 | 1 | profile: `Single` 0, `Dup` 1, `Mirror` 2 |
+| 2 | 2 | mirror_n, copies for `Mirror`; 0 otherwise |
+| 4 | 2 | stripe count, at most 4 |
+| 6 | 2 | bitmap page count, at most 4 |
+| 8 | 8 | free blocks |
+| 16 | 8 | largest free run |
+| 24 | 1 | state: `Active` 0, `Moving` 1, `Empty` 2 |
+| 25 | 1 | shared, 0 or 1 |
+| 26 | 2 | reserved, zero |
+| 28 | 64 | stripes: 4 × {device u64, block u64} |
+| 92 | 160 | bitmap pages: 4 × {txg u64, hash [32]u8} |
+
+Only the first `stripe_count` stripes and first `bitmap_page_count` pages
+are meaningful; the rest are zero. `chunk_checked` refuses a count past
+the array, a `Dup` whose stripe count is not 2, a `Mirror` whose stripe
+count is not `mirror_n`, a `Single` whose stripe count is not 1, a
+`mirror_n` past 4, and an `Empty` chunk that still names a stripe.
+
+The item's fields are the allocator's summary; the bitmap pages are
+believed only when a slot matches the item exactly, which authenticates
+them through the root hash. A stale or rotted slot is ignored and that
+chunk's bitmap is rebuilt from the trees.
+
+## 4. Pointers: Ref and Place
+
+Every pointer to a tree node or a data record has two parts.
+
+**Ref** is 56 bytes and is hashed as part of whatever holds it:
+
+| Offset | Width | Field |
+|---:|---:|---|
+| 0 | 32 | hash of the stored bytes |
+| 32 | 4 | stored length, bytes on the device |
+| 36 | 4 | logical length, bytes after decompression and decryption |
+| 40 | 1 | codec: `Raw` 0, `Lz4` 1 |
+| 41 | 1 | hash algorithm: 1 = BLAKE2b-256 |
+| 42 | 2 | flags: bit 0 encrypted, bit 1 sealed |
+| 44 | 4 | key index, zero unless encrypted |
+| 48 | 8 | counter (nonce), zero unless encrypted |
+
+**Place** is 24 bytes and is not hashed:
+
+| Offset | Width | Field |
+|---:|---:|---|
+| 0 | 8 | logical block; the top bit marks a gang |
+| 8 | 8 | born: the txg in which this tree gained the reference |
+| 16 | 8 | written: the txg in which the block reached the device |
+
+An **Edge** is a Ref followed by a Place, 80 bytes, the whole pointer a
+parent holds.
+
+`ref_decode` refuses an unknown codec or hash algorithm, unknown flag
+bits, a `Raw` Ref whose stored and logical lengths differ, an `Lz4` Ref
+whose stored length exceeds its logical length, a zero stored or logical
+length, and a key index or counter that is non-zero while the encrypted
+flag is clear. `place_decode` is structural. A wrong Place can make a read
+fail verification; it cannot make a read return wrong bytes, because
+nothing is believed until the bytes hash to the Ref.
+
+## 5. Tree nodes
+
+A node is 16 KiB (`NODE_SIZE`):
+
+```text
+| header 32 B | body, [compressed] items | Places | trailer 32 B |
+|<--------- covered by the parent's Ref ->|        |<-- not hashed -->|
+```
+
+Header, integers little-endian:
+
+| Offset | Width | Field |
+|---:|---:|---|
+| 0 | 4 | magic `0x324E4C47` (`GLN2`) |
+| 4 | 1 | tree kind |
+| 5 | 1 | level, 0 for a leaf, below 8 |
+| 6 | 2 | item count, at most 1024 |
+| 8 | 4 | body length, raw |
+| 12 | 4 | stored body length, on the device |
+| 16 | 1 | codec: `Raw` 0 or `Lz4` 1 |
+| 17 | 1 | flags, zero |
+| 18 | 2 | reserved, zero |
+| 20 | 1 | reserved, zero |
+
+Tree kinds: `Root` 1, `Chunk` 2, `Dataset` 3, `Refcount` 4, `Object` 5.
+
+The body begins at byte 32 and is `stored_body_len` bytes: sorted items.
+An internal node's item is (key, Ref); a leaf's item is (key, value), and
+a value that points at data holds a Ref. The item encoding belongs to the
+tree.
+
+The Places follow the body: `count` × 24-byte Place, one per Ref in the
+body, in order. Body and Places are written in one device write, so a
+Place is always the one written with its body.
+
+The trailer begins after the Places and is 32 bytes: the node's own
+address (u64), a 128-bit check over the Places and trailer, and 8 reserved
+bytes. The parent's Ref covers the header and the body, not the Places or
+the trailer.
+
+`decode_node_header` refuses a short block, a wrong magic, an unknown
+kind, a level of 8 or more, a count past 1024, a raw or stored body
+length past the node, an unknown codec, a `Raw` node whose two lengths
+differ, an `Lz4` node whose stored length exceeds its raw length, and any
+non-zero flag or reserved byte. `decode_node` additionally refuses a node
+whose total length exceeds 16 KiB or runs past the bytes given, and a
+non-zero trailer reserved field. The reader refuses a child whose level is
+not exactly one below its parent's, or whose first key is below the
+parent's separator; with the hash, that makes a cycle or an unbounded
+descent impossible to construct.
+
+## 6. The trees and dataset keys
+
+| Tree | Key | Value |
+|---|---|---|
+| Root | fixed ids | Pointers to the other trees; pool properties and feature flags |
+| Root | dataset id | dataset record: kind, root pointer, origin snapshot, creation txg, properties, usage, high-water marks, intent-log head |
+| Root | (parent dataset, name hash) | dataset id (the dataset namespace) |
+| Root | (snapshot, birth bucket) | deadlist segments |
+| Root | (txg, sequence) | deferred frees |
+| Root | (dataset, inode, offset) | damage records |
+| Root | master key id | key table |
+| Root | scrub and move cursors | progress of background work |
+| Chunk | chunk id; (device, block) | chunk items; device space |
+| Dataset | (object, kind, offset) | everything in one dataset |
+| Refcount | address | extra references to a shared record |
+| Object | content id | (dataset, inode) of a sealed object, a hint |
+
+A dataset-tree key is (object u64, kind u8, offset u64), 17 bytes,
+big-endian, so byte order is key order. The byte layout implemented by
+`src/record.ritz` is: object at 0, kind at 8, offset at 9. Values from
+the proposal (5.7):
+
+| Kind | Value |
+|---|---|
+| Inode | type, mode, uid, gid, link count, size, bytes used, record size, flags, four timestamps, change stamp, parent (directories), inline bytes |
+| Parent | (parent ino, name): one item per link |
+| Xattr | (name, value); a large value is a pointer |
+| Dirent | (name, child ino, child type) |
+| Extent | the pointer to that record; a missing key is a hole |
+| Orphan | unlinked while open, or being reaped |
+| Intent | a truncate or clone in progress |
+| Usage | per-project or per-user usage, when enabled |
+
+`Extent` is kind 5 in this revision. The numeric values of the other
+kinds are **AWAITING (#5625)**; no structure implemented here depends on
+them yet.
+
+The root directory is inode 1. Inode numbers come from a dataset counter
+and are never reused. A name is 1 to 255 bytes with no `/` and no NUL;
+`.` and `..` are never stored. Timestamps are signed 64-bit nanoseconds.
+The change stamp is drawn from a dataset-wide counter on every change and
+never repeats; rollback restores content but keeps the change-stamp and
+inode high-water marks, so a stamp or inode number seen before a rollback
+is never issued again. The name hash is SipHash-2-4 keyed per dataset, and
+is also the `readdir` cursor.
+
+## 7. File data
+
+- **Inline:** up to 3,072 bytes live in the inode item.
+- **Records:** a larger file has a record size R, a power of two from
+  4 KiB to 1 MiB, fixed when it first outgrows inline. Record i covers
+  bytes [i·R, (i+1)·R). A record's logical length may be less than R and
+  the rest reads as zeros; a record longer than R is corrupt.
+- **Holes:** a missing Extent key reads as zeros. A record that is all
+  zeros is not stored.
+
+A record's bytes carry no header: its Extent item's Ref carries the hash,
+the stored and logical lengths, and the codec, and its Place carries the
+address. `record_size_valid` accepts only a power of two in
+[4 KiB, 1 MiB]; `record_check` refuses a logical length past R, a stored
+length that disagrees with the bytes read, a `Raw` record whose lengths
+differ, and an `Lz4` record whose stored length exceeds its logical
+length. `record_decode` returns the stored view after those checks.
+
+R comes from a dataset property (128 KiB by default) or from the opener.
+Fixed records are chosen so that there are no overlapping extents and no
+partial references pinning dead space, and so that reflink and dedup line
+up exactly (decision 5).
+
+## 8. Commit, durability and replay
+
+Every operation is applied in memory to the open group. A group closes
+after 5 seconds if anything is dirty, when dirty data passes its limit, on
+an explicit sync, or for a snapshot. While group N syncs, N+1 takes new
+work.
+
+```text
+  syncing group N                              open group N+1 takes new work
+    1  write data records not yet on disk    \
+    2  write dirty tree nodes                 |  any order, any queue depth
+    3  write changed bitmap pages             /
+    4  FLUSH                                  <- everything N reaches is durable
+    5  write uberblock N to slot N mod 32 of every label
+    6  FLUSH                                  <- N is the committed state
+    7  wake sync waiters; queue N's frees; apply the frees of N-3
+```
+
+Three invariants make this safe at every instant:
+
+- **I1.** No block reachable from the last three committed roots is
+  overwritten. Allocation takes only blocks free in all three, and a free
+  is applied three groups after it was made.
+- **I2.** An uberblock is written only after everything it reaches is
+  behind a completed flush.
+- **I3.** An uberblock is valid or ignored, and writing slot N mod 32
+  never touches one of the three most recent.
+
+The device therefore always holds a complete, verifiable tree for its
+newest valid uberblock. Cut the power anywhere and mount finds it.
+
+Because a Place is not hashed, step 2 is two passes: give every dirty
+block an address, then hash bottom-up and fill in Places.
+
+### The durability contract
+
+What an application may rely on after a crash:
+
+1. **Atomic operations.** Every namespace operation and every single
+   write call happened completely or not at all.
+2. **A consistent past.** The recovered dataset is the state at the last
+   committed group, plus the logged operations after it, in order.
+3. **`sync` means durable.** When a sync of a file returns, its bytes, its
+   attributes and every name it has are on the media.
+4. **No metadata before its data.** A log flush never makes a create,
+   link, rename or truncate durable while the data that inode holds at the
+   time of the flush is not.
+5. **No stale bytes.** A file never shows bytes it did not contain. Size
+   grows only together with the data that fills it.
+6. **Unsynced work is bounded.** Without a sync, a change is durable
+   within one group interval.
+7. **Errors are reported once to everyone who must know.** If a write
+   behind a file could not be made durable, the next sync on every open
+   handle to that file reports it; none reports success first.
+
+The intent log records the operations that make the last committed state
+walk forward without a group commit; its block layout is section 5.9 of
+the proposal and is not fixed by this revision.
+
+## 9. Versioning
+
+Three feature masks live in the pool label: compatible (an older reader
+may ignore), read-only compatible (an older reader may mount read-only)
+and incompatible (an older reader must refuse). Compression codecs, hash
+algorithms, encryption, new profiles and a persistent dedup index are
+each a flag. An unknown codec or hash id in a Ref fails that block, not the
+pool. The format is specified once, for the end state; staging turns
+features on without changing the layout.
+
+## 10. What proves the format
+
+The test design is part of the format, because a filesystem is trusted for
+what it has been shown not to do.
+
+- **A layout test per codec.** `test/test_format_ref.ritz`,
+  `test_format_chunk.ritz`, `test_format_record.ritz`,
+  `test_format_node.ritz` and `test_format_uberblock.ritz` assert every
+  size, every field offset, encode, round trip, and each refusal a decoder
+  can return. A layout change without its test is a failing test.
+- **A deterministic fuzz target per decoder.** `test/test_fuzz.ritz`
+  feeds each decoder bytes from a seeded LCG (`test/support/fuzz.ritz`)
+  and requires Ok or `FormatError`, never a trap, and termination: 2,000
+  rounds for Ref/Place/Edge, 1,000 for chunk and record, 128 for node and
+  64 for uberblock, each followed by an all-ones buffer that must be
+  refused. A finding replays from the seed.
+- **An executable specification.** `test/support/model.ritz` is a
+  filesystem of plain maps: datasets, files, snapshots, clones, rollback
+  and reflinks. `model_serialize` writes the whole observable state as
+  bytes, so the volume and the model are compared byte for byte rather
+  than field by field.
+- **A simulated device with a write cache.**
+  `test/support/sim_device.ritz` holds 512-byte sectors, a write-back
+  cache and explicit faults: a write budget that fails before it lands, a
+  torn sector, a flush that lies, a rotted byte on every read, and a power
+  loss that discards everything not flushed. Everything is deterministic.
+- **The model on the device.** `test/support/volume.ritz` commits one
+  record block and one uberblock per transaction group, with the real
+  Ref, Place and uberblock codecs and BLAKE2b-256 from `cryptosec`.
+  `test/test_model_device.ritz` checks the model operations, a
+  multi-commit round trip, a state too big and txg zero, a surviving
+  power loss, a failed write, a torn uberblock, a rotted record falling
+  back to the older txg, a lying flush followed by a power loss, and a
+  model whose snapshots and rollback round-trip through the device.
+
+A decoder verifies structure only. The hash that authenticates bytes is
+checked by the layer above, which is why the model volume, not the codec,
+owns the BLAKE2b checks.
+
+## 11. Decision ledger
+
+Section 15 of the proposal. **Recommended** means the proposal states a
+recommendation and this document follows it. **AWAITING (#5625)** means
+the proposal does not settle it; the entry records the question and no
+part of this revision depends on the answer.
+
+| # | Decision | Status | Answer used here |
+|---:|---|---|---|
+| 1 | Addressing | Recommended | The pointer holds the address; the hash verifies. A Place is a hint, never proof. |
+| 2 | Allocation | Recommended | Free-space bitmaps with copy-on-write; every free deferred three groups. |
+| 3 | Hash | AWAITING (#5625) | Working answer: BLAKE2b-256 now, with a hash id byte in every Ref; BLAKE3 may follow. Basis of the codecs here; not a closed decision. |
+| 4 | Always a cryptographic hash on data | Recommended | Yes, no cheaper mode; every pool can be checked against a trusted root. |
+| 5 | Record model | Recommended | Fixed records, R a power of two in [4 KiB, 1 MiB]. |
+| 6 | Binding order | Recommended | A kernel library first, the service later; the core format does not change. |
+| 7 | Discretionary permissions | AWAITING (#5625) | Working: the volume enforces capabilities only; mode and owner are stored and reported, not checked. Where, if anywhere, a discretionary check sits is open. |
+| 8 | Dedup | AWAITING (#5625) | Working: opportunistic by default where enabled, a bounded lossy table, nothing global. |
+| 9 | Name policy | AWAITING (#5625) | Working: `bytes` for server datasets. Whether `utf8-fold` is the desktop-home default is open. |
+| 10 | Layering | AWAITING (#5625) | Open. Whether hashing, AEAD and LZ4 move below the OS layer, or the layering diagram changes, is not decided; this document does not depend on it. |
+| 11 | Namespace contents | Partly AWAITING (#5625) | Hard links and symbolic links are in; device nodes are out. Named pipes and sockets are open. |
+| 12 | Tunables | AWAITING (#5625) | Provisional: group interval 5 s, 3 intact states, ring 32, node 16 KiB, default record 128 KiB, inline limit 3 KiB. To confirm by measurement. |
+| 13 | First hardware target | AWAITING (#5625) | Open: one virtio or NVMe device, or mirrors from the start. |
+| 14 | A damaged newest state | Recommended | Mount the previous state read-only and wait for an explicit rollback. |

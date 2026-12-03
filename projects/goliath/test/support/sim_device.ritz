@@ -1,0 +1,156 @@
+# A simulated 512-byte-sector device with a write-back cache and faults
+# (docs/GOLIATH2_FORMAT.md section 10, "A simulated device with a write
+# cache").
+#
+# Writes land in the cache and become durable only at a flush; a power loss
+# discards whatever was not flushed. A write can fail before it lands or
+# tear at a sector, a flush can lie about having committed, and a read can
+# return a rotted byte. Everything is explicit, so a test names the fault it
+# injects and the failure replays exactly.
+#
+# Read and write take a byte view of whole sectors and return a named
+# error; the caller does its own block-to-sector arithmetic.
+
+import ritzlib.result { Result }
+import ritzlib.gvec { Vec, vec_zeroed }
+
+pub const SIM_SECTOR_SIZE: i64 = 512
+pub const SIM_SECTORS_PER_BLOCK: i64 = 8 # 4 KiB blocks
+pub const SIM_UNLIMITED: i64 = -1
+pub const SIM_NO_ROT: i64 = -1
+
+pub enum IoError
+    Offline
+    OutOfRange
+    Failed
+
+pub struct SimDevice
+    media: Vec<u8>            # what survives a power loss
+    cache: Vec<u8>            # what a read sees, flushed in whole sectors
+    dirty: Vec<u8>            # 1 per sector: the cache differs from media
+    sectors: i64
+    offline: bool
+    write_budget: i64         # sectors that may still be written; -1 unlimited
+    torn: bool                # the write that runs out tears its sector
+    lose_next_flush: bool     # the next flush acknowledges but does not commit
+    rot_at: i64               # byte offset a read flips, or SIM_NO_ROT
+    rot_mask: u8
+    flushes: i64
+
+pub fn sim_new(sectors: i64) -> SimDevice
+    SimDevice {
+        media: vec_zeroed<u8>(sectors * SIM_SECTOR_SIZE),
+        cache: vec_zeroed<u8>(sectors * SIM_SECTOR_SIZE),
+        dirty: vec_zeroed<u8>(sectors),
+        sectors: sectors,
+        offline: false,
+        write_budget: SIM_UNLIMITED,
+        torn: false,
+        lose_next_flush: false,
+        rot_at: SIM_NO_ROT,
+        rot_mask: 0,
+        flushes: 0,
+    }
+
+impl SimDevice
+    pub fn sector_count(self: @SimDevice) -> i64
+        self.sectors
+
+    pub fn byte_count(self: @SimDevice) -> i64
+        self.sectors * SIM_SECTOR_SIZE
+
+    pub fn set_offline(self: @&SimDevice, down: bool)
+        self.offline = down
+
+    # Allow this many more sector writes, then fail.
+    pub fn set_write_budget(self: @&SimDevice, sectors: i64)
+        self.write_budget = sectors
+
+    pub fn set_torn(self: @&SimDevice, torn: bool)
+        self.torn = torn
+
+    pub fn set_lose_next_flush(self: @&SimDevice, lie: bool)
+        self.lose_next_flush = lie
+
+    # Flip `mask` in the byte at `byte_off` every time it is read.
+    pub fn rot_byte(self: @&SimDevice, byte_off: i64, mask: u8)
+        self.rot_at = byte_off
+        self.rot_mask = mask
+
+    pub fn flush_count(self: @SimDevice) -> i64
+        self.flushes
+
+    # Throw away everything not flushed, as a power cut does.
+    pub fn power_loss(self: @&SimDevice)
+        for i in 0..self.sectors
+            self.dirty.set(i, 0)
+        let whole: i64 = self.sectors * SIM_SECTOR_SIZE
+        let cache_view: [u8] = self.cache[0..whole]
+        let media_view: [u8] = self.media[0..whole]
+        for i in 0..whole
+            cache_view[i] = media_view[i]
+
+    pub fn read(self: @&SimDevice, lba: i64, into: [u8]) -> Result<(), IoError>
+        if self.offline
+            return Err(IoError.Offline)
+        if lba < 0 or into.len % SIM_SECTOR_SIZE != 0
+            return Err(IoError.OutOfRange)
+        let count: i64 = into.len / SIM_SECTOR_SIZE
+        if lba > self.sectors - count
+            return Err(IoError.OutOfRange)
+        let base: i64 = lba * SIM_SECTOR_SIZE
+        let src: [u8] = self.cache[base..base + into.len]
+        for i in 0..into.len
+            var b: u8 = src[i]
+            if self.rot_at == base + i
+                b = b ^ self.rot_mask
+            into[i] = b
+        Ok(())
+
+    pub fn write(self: @&SimDevice, lba: i64, from: [u8]) -> Result<(), IoError>
+        if self.offline
+            return Err(IoError.Offline)
+        if lba < 0 or from.len % SIM_SECTOR_SIZE != 0
+            return Err(IoError.OutOfRange)
+        let count: i64 = from.len / SIM_SECTOR_SIZE
+        if lba > self.sectors - count
+            return Err(IoError.OutOfRange)
+        for s in 0..count
+            let base: i64 = (lba + s) * SIM_SECTOR_SIZE
+            if self.write_budget == 0
+                if self.torn
+                    # half a sector reached the media before the power went
+                    let half: i64 = SIM_SECTOR_SIZE / 2
+                    let view: [u8] = self.cache[base..base + half]
+                    for i in 0..half
+                        view[i] = from[s * SIM_SECTOR_SIZE + i]
+                    self.dirty.set(lba + s, 1)
+                return Err(IoError.Failed)
+            let view: [u8] = self.cache[base..base + SIM_SECTOR_SIZE]
+            for i in 0..SIM_SECTOR_SIZE
+                view[i] = from[s * SIM_SECTOR_SIZE + i]
+            self.dirty.set(lba + s, 1)
+            if self.write_budget > 0
+                self.write_budget = self.write_budget - 1
+        Ok(())
+
+    pub fn flush(self: @&SimDevice) -> Result<(), IoError>
+        if self.offline
+            return Err(IoError.Offline)
+        self.flushes = self.flushes + 1
+        if self.lose_next_flush
+            # A flush that lies: the sectors never reach the media and the
+            # cache is not trusted. A later power loss loses them.
+            self.lose_next_flush = false
+            for i in 0..self.sectors
+                self.dirty.set(i, 0)
+            return Ok(())
+        for i in 0..self.sectors
+            if self.dirty.get(i) != 0
+                let base: i64 = i * SIM_SECTOR_SIZE
+                let src: [u8] = self.cache[base..base + SIM_SECTOR_SIZE]
+                let dst: [u8] = self.media[base..base + SIM_SECTOR_SIZE]
+                for j in 0..SIM_SECTOR_SIZE
+                    dst[j] = src[j]
+                self.dirty.set(i, 0)
+        Ok(())

@@ -1,0 +1,178 @@
+# uberblock: the root of one committed state (docs/GOLIATH2_FORMAT.md 5.2)
+#
+# Each device carries four labels; a label holds a pool label block and a
+# ring of 32 uberblocks of 4 KiB. Group N is written to slot N mod 32 of
+# every label. Mount reads every label and takes the valid uberblock with
+# the highest txg; a torn or half-written one fails its hash and is ignored.
+#
+# The block is 4096 bytes. Everything after the signature is zero. The hash
+# covers the whole block with the hash field itself zero, so it is computed
+# after encode:
+#
+#   0    magic             u32  (GUB2)
+#   4    format version    u16  (1)
+#   6    flags             u16  (bit 0: signed)
+#   8    pool id           16 x u8
+#   24   txg               u64
+#   32   lineage           u64  (renewed when history is forked)
+#   40   configuration gen u64
+#   48   device count      u16  (<= MAX_DEVICES)
+#   50   bootstrap count   u16  (<= MAX_BOOTSTRAP)
+#   52   writer version    u32
+#   56   time              u64  (nanoseconds, informational)
+#   64   root              Edge (Ref 56 + Place 24)
+#   144  device set        MAX_DEVICES x u64
+#   272  bootstrap map     MAX_BOOTSTRAP x { device u64, block u64 }
+#   400  reserved          560 x u8 (zero)
+#   960  hash              32 x u8
+#   992  signature         64 x u8 (optional Ed25519)
+#   1056 zero to 4096
+
+import ritzlib.result { Result }
+import ritzlib.endian { endian_read_u16_le, endian_read_u32_le, endian_read_u64_le, endian_write_u16_le, endian_write_u32_le, endian_write_u64_le }
+import goliath.format { FormatError, Hash256, BLOCK_SIZE, UBERBLOCK_SLOTS, format_fits, format_transfer, format_zero, hash256_write, hash256_read }
+import goliath.ref { Edge, EDGE_SIZE, edge_encode, edge_decode }
+
+pub const UBERBLOCK_MAGIC: u32 = 0x32425547
+pub const UBERBLOCK_VERSION: u16 = 1
+pub const UBERBLOCK_SIZE: i64 = BLOCK_SIZE
+pub const MAX_DEVICES: i64 = 16
+pub const MAX_BOOTSTRAP: i64 = 8
+pub const SIGNATURE_LEN: i64 = 64
+
+pub const UBERBLOCK_MAGIC_OFF: i64 = 0
+pub const UBERBLOCK_VERSION_OFF: i64 = 4
+pub const UBERBLOCK_FLAGS_OFF: i64 = 6
+pub const UBERBLOCK_POOL_ID_OFF: i64 = 8
+pub const UBERBLOCK_TXG_OFF: i64 = 24
+pub const UBERBLOCK_LINEAGE_OFF: i64 = 32
+pub const UBERBLOCK_CONFIG_GEN_OFF: i64 = 40
+pub const UBERBLOCK_DEVICE_COUNT_OFF: i64 = 48
+pub const UBERBLOCK_BOOTSTRAP_COUNT_OFF: i64 = 50
+pub const UBERBLOCK_WRITER_VERSION_OFF: i64 = 52
+pub const UBERBLOCK_TIME_OFF: i64 = 56
+pub const UBERBLOCK_ROOT_OFF: i64 = 64
+pub const UBERBLOCK_DEVICES_OFF: i64 = 144
+pub const UBERBLOCK_BOOTSTRAP_OFF: i64 = 272
+pub const UBERBLOCK_RESERVED_OFF: i64 = 400
+pub const UBERBLOCK_RESERVED_LEN: i64 = 560
+pub const UBERBLOCK_HASH_OFF: i64 = 960
+pub const UBERBLOCK_SIGNATURE_OFF: i64 = 992
+pub const UBERBLOCK_END: i64 = UBERBLOCK_SIGNATURE_OFF + SIGNATURE_LEN
+
+pub const UBERBLOCK_FLAG_SIGNED: u16 = 1
+
+# Where the few chunks that hold the chunk tree really are.
+pub struct BootstrapEntry
+    device: u64
+    block: u64
+
+pub struct Uberblock
+    flags: u16
+    pool_id: [16]u8
+    txg: u64
+    lineage: u64
+    config_gen: u64
+    device_count: u16
+    bootstrap_count: u16
+    writer_version: u32
+    time_ns: u64
+    root: Edge
+    devices: [16]u64
+    bootstrap: [8]BootstrapEntry
+    hash: Hash256
+    signature: [64]u8
+
+# The ring slot a transaction group is written to.
+pub fn uberblock_slot(txg: u64) -> u64
+    txg % (UBERBLOCK_SLOTS as u64)
+
+pub fn uberblock_encode(u: @Uberblock, out: [u8]) -> Result<(), FormatError>
+    if not format_fits(out, 0, UBERBLOCK_SIZE)
+        return Err(FormatError.Short)
+    if u.device_count as i64 > MAX_DEVICES
+        return Err(FormatError.BadCount(u.device_count))
+    if u.bootstrap_count as i64 > MAX_BOOTSTRAP
+        return Err(FormatError.BadCount(u.bootstrap_count))
+    format_zero(out, 0, UBERBLOCK_SIZE)?
+    endian_write_u32_le(out, UBERBLOCK_MAGIC_OFF, UBERBLOCK_MAGIC)
+    endian_write_u16_le(out, UBERBLOCK_VERSION_OFF, UBERBLOCK_VERSION)
+    endian_write_u16_le(out, UBERBLOCK_FLAGS_OFF, u.flags)
+    let pool_view: [u8] = @u.pool_id
+    format_transfer(out, UBERBLOCK_POOL_ID_OFF, pool_view, 0, 16)?
+    endian_write_u64_le(out, UBERBLOCK_TXG_OFF, u.txg)
+    endian_write_u64_le(out, UBERBLOCK_LINEAGE_OFF, u.lineage)
+    endian_write_u64_le(out, UBERBLOCK_CONFIG_GEN_OFF, u.config_gen)
+    endian_write_u16_le(out, UBERBLOCK_DEVICE_COUNT_OFF, u.device_count)
+    endian_write_u16_le(out, UBERBLOCK_BOOTSTRAP_COUNT_OFF, u.bootstrap_count)
+    endian_write_u32_le(out, UBERBLOCK_WRITER_VERSION_OFF, u.writer_version)
+    endian_write_u64_le(out, UBERBLOCK_TIME_OFF, u.time_ns)
+    edge_encode(@u.root, out[UBERBLOCK_ROOT_OFF..UBERBLOCK_ROOT_OFF + EDGE_SIZE])?
+    for i in 0..MAX_DEVICES
+        endian_write_u64_le(out, UBERBLOCK_DEVICES_OFF + i * 8, u.devices[i])
+    for i in 0..MAX_BOOTSTRAP
+        let at: i64 = UBERBLOCK_BOOTSTRAP_OFF + i * 16
+        endian_write_u64_le(out, at, u.bootstrap[i].device)
+        endian_write_u64_le(out, at + 8, u.bootstrap[i].block)
+    hash256_write(@u.hash, out, UBERBLOCK_HASH_OFF)?
+    let sig_view: [u8] = @u.signature
+    format_transfer(out, UBERBLOCK_SIGNATURE_OFF, sig_view, 0, SIGNATURE_LEN)?
+    Ok(())
+
+pub fn uberblock_decode(block: [u8]) -> Result<Uberblock, FormatError>
+    if not format_fits(block, 0, UBERBLOCK_SIZE)
+        return Err(FormatError.Short)
+    if endian_read_u32_le(block, UBERBLOCK_MAGIC_OFF) != UBERBLOCK_MAGIC
+        return Err(FormatError.BadMagic)
+    if endian_read_u16_le(block, UBERBLOCK_VERSION_OFF) != UBERBLOCK_VERSION
+        return Err(FormatError.BadKind(endian_read_u16_le(block, UBERBLOCK_VERSION_OFF) as u8))
+    let flags: u16 = endian_read_u16_le(block, UBERBLOCK_FLAGS_OFF)
+    if (flags & ~UBERBLOCK_FLAG_SIGNED) != 0
+        return Err(FormatError.BadFlag(flags))
+    let device_count: u16 = endian_read_u16_le(block, UBERBLOCK_DEVICE_COUNT_OFF)
+    if device_count as i64 > MAX_DEVICES
+        return Err(FormatError.BadCount(device_count))
+    let bootstrap_count: u16 = endian_read_u16_le(block, UBERBLOCK_BOOTSTRAP_COUNT_OFF)
+    if bootstrap_count as i64 > MAX_BOOTSTRAP
+        return Err(FormatError.BadCount(bootstrap_count))
+    for i in 0..UBERBLOCK_RESERVED_LEN
+        if block[UBERBLOCK_RESERVED_OFF + i] != 0
+            return Err(FormatError.Reserved)
+    for i in 0..(BLOCK_SIZE - UBERBLOCK_END)
+        if block[UBERBLOCK_END + i] != 0
+            return Err(FormatError.Reserved)
+    var pool_id: [16]u8
+    format_transfer(@pool_id, 0, block, UBERBLOCK_POOL_ID_OFF, 16)?
+    var devices: [16]u64
+    for i in 0..MAX_DEVICES
+        devices[i] = endian_read_u64_le(block, UBERBLOCK_DEVICES_OFF + i * 8)
+    var bootstrap: [8]BootstrapEntry
+    for i in 0..MAX_BOOTSTRAP
+        let at: i64 = UBERBLOCK_BOOTSTRAP_OFF + i * 16
+        bootstrap[i] = BootstrapEntry {
+            device: endian_read_u64_le(block, at),
+            block: endian_read_u64_le(block, at + 8),
+        }
+    var sig: [64]u8
+    let sig_view: [u8] = @sig
+    format_transfer(sig_view, 0, block, UBERBLOCK_SIGNATURE_OFF, SIGNATURE_LEN)?
+    var hash_bytes: [32]u8
+    var hash: Hash256 = Hash256 { bytes: hash_bytes }
+    hash256_read(@&hash, block, UBERBLOCK_HASH_OFF)?
+    let root: Edge = edge_decode(block[UBERBLOCK_ROOT_OFF..UBERBLOCK_ROOT_OFF + EDGE_SIZE])?
+    Ok(Uberblock {
+        flags: flags,
+        pool_id: pool_id,
+        txg: endian_read_u64_le(block, UBERBLOCK_TXG_OFF),
+        lineage: endian_read_u64_le(block, UBERBLOCK_LINEAGE_OFF),
+        config_gen: endian_read_u64_le(block, UBERBLOCK_CONFIG_GEN_OFF),
+        device_count: device_count,
+        bootstrap_count: bootstrap_count,
+        writer_version: endian_read_u32_le(block, UBERBLOCK_WRITER_VERSION_OFF),
+        time_ns: endian_read_u64_le(block, UBERBLOCK_TIME_OFF),
+        root: root,
+        devices: devices,
+        bootstrap: bootstrap,
+        hash: hash,
+        signature: sig,
+    })

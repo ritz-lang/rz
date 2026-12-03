@@ -1,0 +1,280 @@
+# The model filesystem and the durability contract, on the simulated device
+# (docs/GOLIATH2_FORMAT.md section 10).
+#
+# The model is the oracle: the same operations on the model and on the
+# volume must have the same observable bytes. The device tests name one
+# fault each and check that mount returns the newest state that survived,
+# never half of one.
+
+import ritzlib.result { Result }
+import ritzlib.gvec { Vec }
+import ritzlib.strview { StrView }
+import test.support.sim_device { SimDevice, sim_new }
+import test.support.model { Model, model_new, model_add_dataset, model_put, model_read, model_len, model_unlink, model_snapshot, model_rollback, model_clone, model_serialize }
+import test.support.volume { RECORD_HEADER, RECORD_PAYLOAD_MAX, record_byte, volume_commit, volume_mount }
+
+# The bytes of `text`, for a model file or a volume state.
+fn bytes_of(text: StrView) -> [u8]
+    Span<u8> { ptr: text.ptr, len: text.len }
+
+# A device big enough for the label, the ring and the record slots.
+fn sim_start() -> SimDevice
+    sim_new(512)
+
+fn bytes_equal(a: @Vec<u8>, b: @Vec<u8>) -> bool
+    if a.len() != b.len()
+        return false
+    for i in 0..a.len()
+        if a.get(i) != b.get(i)
+            return false
+    true
+
+[[test_helper]]
+fn commit_ok(dev: @&SimDevice, txg: u64, state: [u8])
+    match volume_commit(dev, txg, state)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "commit failed"
+
+[[test_helper]]
+fn commit_fails(dev: @&SimDevice, txg: u64, state: [u8])
+    match volume_commit(dev, txg, state)
+        Ok(_) =>
+            assert false, "commit succeeded"
+        Err(_) => pass
+
+[[test_helper]]
+fn mount_equals(dev: @&SimDevice, want: [u8])
+    match volume_mount(dev)
+        Ok(state) =>
+            assert state.len() == want.len, "mounted state length"
+            for i in 0..want.len
+                assert state.get(i) == want[i], "mounted state byte"
+        Err(_) =>
+            assert false, "mount failed"
+
+[[test_helper]]
+fn mount_fails(dev: @&SimDevice)
+    match volume_mount(dev)
+        Ok(_) =>
+            assert false, "mount returned a state"
+        Err(_) => pass
+
+# --- The model ---------------------------------------------------------------
+
+[[test]]
+fn test_model_put_and_read_roundtrip() -> i32
+    var m: Model = model_new()
+    assert model_add_dataset(@&m, "docs"), "a new dataset"
+    assert not model_add_dataset(@&m, "docs"), "a duplicate is refused"
+    assert model_put(@&m, "docs", "/a.txt", bytes_of("hello")), "put"
+    match model_read(@m, "docs", "/a.txt")
+        Some(v) =>
+            assert v.len() == 5, "length"
+            assert v.get(0) == 104, "first byte"
+        None =>
+            assert false, "the file reads back"
+    assert model_put(@&m, "docs", "/a.txt", bytes_of("world!")), "overwrite"
+    match model_len(@m, "docs", "/a.txt")
+        Some(n) =>
+            assert n == 6, "overwritten length"
+        None =>
+            assert false, "len after overwrite"
+    assert model_unlink(@&m, "docs", "/a.txt"), "unlink"
+    assert not model_unlink(@&m, "docs", "/a.txt"), "the second unlink finds nothing"
+    assert model_read(@m, "docs", "/a.txt").is_none(), "an unlinked file is gone"
+    assert model_read(@m, "absent", "/a.txt").is_none(), "an absent dataset is gone"
+    0
+
+[[test]]
+fn test_model_snapshot_rollback_restores_the_files() -> i32
+    var m: Model = model_new()
+    assert model_add_dataset(@&m, "d"), "dataset"
+    assert model_put(@&m, "d", "/keep", bytes_of("one")), "keep"
+    assert model_put(@&m, "d", "/gone", bytes_of("two")), "gone"
+    assert model_snapshot(@&m, "d", "s1"), "snapshot"
+    assert model_put(@&m, "d", "/keep", bytes_of("changed")), "change keep"
+    assert model_unlink(@&m, "d", "/gone"), "remove gone"
+    assert model_put(@&m, "d", "/new", bytes_of("three")), "new file"
+    assert model_rollback(@&m, "d", "s1"), "rollback"
+    match model_read(@m, "d", "/keep")
+        Some(v) =>
+            assert v.get(0) == 111, "keep is restored"
+        None =>
+            assert false, "keep is restored"
+    assert model_read(@m, "d", "/gone").is_some(), "gone is back"
+    assert model_read(@m, "d", "/new").is_none(), "new is gone"
+    assert not model_rollback(@&m, "d", "nope"), "an unknown snapshot is refused"
+    0
+
+[[test]]
+fn test_model_clone_copies_the_dataset() -> i32
+    var m: Model = model_new()
+    assert model_add_dataset(@&m, "src"), "source"
+    assert model_put(@&m, "src", "/a", bytes_of("alpha")), "file"
+    assert model_snapshot(@&m, "src", "s"), "snapshot"
+    assert model_clone(@&m, "src", "copy"), "clone"
+    assert not model_clone(@&m, "src", "copy"), "a duplicate clone is refused"
+    match model_read(@m, "copy", "/a")
+        Some(v) =>
+            assert v.get(0) == 97, "the copy has the file"
+        None =>
+            assert false, "the copy has the file"
+    assert model_rollback(@&m, "copy", "s"), "the copy has the source's snapshots"
+    assert model_put(@&m, "src", "/a", bytes_of("changed")), "change the source"
+    match model_read(@m, "copy", "/a")
+        Some(v) =>
+            assert v.get(0) == 97, "the copy is unaffected"
+        None =>
+            assert false, "the copy is unaffected"
+    0
+
+fn sample_model() -> Model
+    var m: Model = model_new()
+    model_add_dataset(@&m, "a")
+    model_put(@&m, "a", "/f", bytes_of("x"))
+    model_snapshot(@&m, "a", "s")
+    m
+
+[[test]]
+fn test_model_serialize_is_the_observable_state() -> i32
+    let m1: Model = sample_model()
+    let m2: Model = sample_model()
+    let s1: Vec<u8> = model_serialize(@m1)
+    let s2: Vec<u8> = model_serialize(@m2)
+    assert bytes_equal(@s1, @s2), "the same operations serialize the same"
+    var m3: Model = sample_model()
+    assert model_put(@&m3, "a", "/f", bytes_of("y")), "change"
+    let s3: Vec<u8> = model_serialize(@m3)
+    assert not bytes_equal(@s1, @s3), "a write changes the bytes"
+    0
+
+# --- The volume on the simulated device --------------------------------------
+
+[[test]]
+fn test_volume_commit_then_mount_returns_the_newest_state() -> i32
+    var dev: SimDevice = sim_start()
+    assert dev.sector_count() == 512, "the device is 512 sectors"
+    commit_ok(@&dev, 1, bytes_of("first state"))
+    assert dev.flush_count() == 2, "a commit flushes the record and the uberblock"
+    mount_equals(@&dev, bytes_of("first state"))
+    commit_ok(@&dev, 2, bytes_of("second state"))
+    assert dev.flush_count() == 4, "two commits, four flushes"
+    mount_equals(@&dev, bytes_of("second state"))
+    0
+
+[[test]]
+fn test_volume_without_a_commit_has_no_state() -> i32
+    var dev: SimDevice = sim_start()
+    mount_fails(@&dev)
+    0
+
+[[test]]
+fn test_volume_refuses_a_state_too_big_and_txg_zero() -> i32
+    var dev: SimDevice = sim_start()
+    var big: [4089]u8
+    commit_fails(@&dev, 1, @big)
+    mount_fails(@&dev)
+    commit_fails(@&dev, 0, bytes_of("x"))
+    mount_fails(@&dev)
+    0
+
+[[test]]
+fn test_volume_survives_a_power_loss_after_both_flushes() -> i32
+    var dev: SimDevice = sim_start()
+    commit_ok(@&dev, 1, bytes_of("durable"))
+    dev.power_loss()
+    mount_equals(@&dev, bytes_of("durable"))
+    0
+
+[[test]]
+fn test_volume_write_failure_keeps_the_previous_state() -> i32
+    var dev: SimDevice = sim_start()
+    commit_ok(@&dev, 1, bytes_of("kept"))
+    dev.set_write_budget(0)
+    commit_fails(@&dev, 2, bytes_of("lost"))
+    mount_equals(@&dev, bytes_of("kept"))
+    0
+
+[[test]]
+fn test_volume_offline_device_refuses_to_commit_or_mount() -> i32
+    var dev: SimDevice = sim_start()
+    commit_ok(@&dev, 1, bytes_of("offline"))
+    dev.set_offline(true)
+    commit_fails(@&dev, 2, bytes_of("refused"))
+    mount_fails(@&dev)
+    dev.set_offline(false)
+    mount_equals(@&dev, bytes_of("offline"))
+    0
+
+[[test]]
+fn test_volume_torn_uberblock_is_not_state() -> i32
+    var dev: SimDevice = sim_start()
+    commit_ok(@&dev, 1, bytes_of("kept"))
+    # The record writes its eight sectors, then the uberblock write runs out
+    # of budget and tears mid-sector.
+    dev.set_write_budget(8)
+    dev.set_torn(true)
+    commit_fails(@&dev, 2, bytes_of("torn"))
+    mount_equals(@&dev, bytes_of("kept"))
+    0
+
+[[test]]
+fn test_volume_rotted_record_falls_back_to_the_older_txg() -> i32
+    var dev: SimDevice = sim_start()
+    commit_ok(@&dev, 1, bytes_of("old"))
+    commit_ok(@&dev, 2, bytes_of("new"))
+    dev.rot_byte(record_byte(2) + RECORD_HEADER, 255)
+    mount_equals(@&dev, bytes_of("old"))
+    0
+
+[[test]]
+fn test_volume_lying_flush_then_power_loss_falls_back() -> i32
+    var dev: SimDevice = sim_start()
+    commit_ok(@&dev, 1, bytes_of("old"))
+    # The record's flush acknowledges but commits nothing; the uberblock's
+    # flush then lands, so the ring points at a record that was never durable.
+    dev.set_lose_next_flush(true)
+    commit_ok(@&dev, 2, bytes_of("lie"))
+    dev.power_loss()
+    mount_equals(@&dev, bytes_of("old"))
+    0
+
+# --- The model filesystem on the device --------------------------------------
+
+[[test]]
+fn test_model_filesystem_runs_on_the_simulated_device() -> i32
+    var m: Model = model_new()
+    assert model_add_dataset(@&m, "d"), "dataset"
+    assert model_put(@&m, "d", "/a", bytes_of("alpha")), "put"
+    let s1: Vec<u8> = model_serialize(@m)
+    var dev: SimDevice = sim_start()
+    commit_ok(@&dev, 1, s1[0..s1.len()])
+    match volume_mount(@&dev)
+        Ok(back) =>
+            assert bytes_equal(@back, @s1), "the mounted state is the model's"
+        Err(_) =>
+            assert false, "mount the first commit"
+
+    assert model_put(@&m, "d", "/a", bytes_of("beta")), "rewrite"
+    assert model_snapshot(@&m, "d", "before"), "snapshot"
+    assert model_put(@&m, "d", "/b", bytes_of("gamma")), "second file"
+    let s2: Vec<u8> = model_serialize(@m)
+    commit_ok(@&dev, 2, s2[0..s2.len()])
+    dev.power_loss()
+    match volume_mount(@&dev)
+        Ok(back) =>
+            assert bytes_equal(@back, @s2), "the newest state survives a power loss"
+        Err(_) =>
+            assert false, "mount the second commit"
+
+    assert model_rollback(@&m, "d", "before"), "rollback"
+    let s3: Vec<u8> = model_serialize(@m)
+    commit_ok(@&dev, 3, s3[0..s3.len()])
+    match volume_mount(@&dev)
+        Ok(back) =>
+            assert bytes_equal(@back, @s3), "the rolled-back state mounts"
+        Err(_) =>
+            assert false, "mount the third commit"
+    assert not bytes_equal(@s2, @s3), "the rollback removed a file"
+    0

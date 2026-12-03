@@ -1,0 +1,194 @@
+# ref: the Goliath 2 pointer, Ref and Place (docs/GOLIATH2_FORMAT.md 5.4)
+#
+# Every pointer in the format to a tree node or a data record is two parts:
+#
+#   Ref   56 bytes, hashed as part of whatever holds it: what the block
+#         must be (its hash, its stored and logical lengths, its codec and
+#         hash algorithm, and the key and nonce when it is encrypted).
+#   Place 24 bytes, not hashed: where to look (a logical block) and when
+#         the reference was born and the block written.
+#
+# The Ref is authenticated by its parent's hash; the Place is checked only
+# against the node trailer that carries it. A wrong Place can make a read
+# fail verification but can never make it return wrong bytes.
+#
+# Layout (integers little-endian except the hash bytes, which are opaque):
+#
+#   Ref   0   hash           32
+#         32  stored_len     u32
+#         36  logical_len    u32
+#         40  codec          u8
+#         41  hash_alg       u8
+#         42  flags          u16
+#         44  key_index      u32
+#         48  counter        u64
+#   Place 0   address        u64    (the top bit marks a gang)
+#         8   born           u64    (the group this tree gained the reference)
+#         16  written        u64    (the group the block reached the device)
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.endian { endian_read_u16_le, endian_read_u32_le, endian_read_u64_le, endian_write_u16_le, endian_write_u32_le, endian_write_u64_le }
+import goliath.format { FormatError, Hash256, format_fits, hash256_write, hash256_read }
+
+pub const REF_SIZE: i64 = 56
+pub const PLACE_SIZE: i64 = 24
+pub const EDGE_SIZE: i64 = REF_SIZE + PLACE_SIZE
+
+pub const REF_HASH_OFF: i64 = 0
+pub const REF_STORED_LEN_OFF: i64 = 32
+pub const REF_LOGICAL_LEN_OFF: i64 = 36
+pub const REF_CODEC_OFF: i64 = 40
+pub const REF_HASH_ALG_OFF: i64 = 41
+pub const REF_FLAGS_OFF: i64 = 42
+pub const REF_KEY_INDEX_OFF: i64 = 44
+pub const REF_COUNTER_OFF: i64 = 48
+
+pub const PLACE_ADDR_OFF: i64 = 0
+pub const PLACE_BORN_OFF: i64 = 8
+pub const PLACE_WRITTEN_OFF: i64 = 16
+
+pub const HASH_ALG_BLAKE2B: u8 = 1
+pub const FLAG_ENCRYPTED: u16 = 1
+pub const FLAG_SEALED: u16 = 2
+const KNOWN_FLAGS: u16 = FLAG_ENCRYPTED | FLAG_SEALED
+
+# How a block's bytes were transformed before they reached the device.
+pub enum Codec: u8
+    Raw = 0
+    Lz4 = 1
+
+# A pool-logical block number: where a block is expected to be. A hint,
+# never proof; only the hash in the Ref that led here is believed.
+pub struct Laddr
+    block: u64
+
+# The group in which the volume moved from one consistent state to the next.
+pub struct Txg
+    raw: u64
+
+# What a parent asserts about a child block.
+pub struct Ref
+    hash: Hash256
+    stored_len: u32           # bytes on the device
+    logical_len: u32          # bytes after decryption and decompression
+    codec: Codec
+    hash_alg: u8
+    flags: u16
+    key_index: u32            # zero unless encrypted
+    counter: u64              # the nonce, zero unless encrypted
+
+# Where the child is, and when.
+pub struct Place
+    at: Laddr
+    born: Txg
+    written: Txg
+
+# A parent's whole pointer to a child.
+pub struct Edge
+    want: Ref
+    hint: Place
+
+pub fn ref_encode(r: @Ref, out: [u8]) -> Result<(), FormatError>
+    if not format_fits(out, 0, REF_SIZE)
+        return Err(FormatError.Short)
+    hash256_write(@r.hash, out, REF_HASH_OFF)?
+    endian_write_u32_le(out, REF_STORED_LEN_OFF, r.stored_len)
+    endian_write_u32_le(out, REF_LOGICAL_LEN_OFF, r.logical_len)
+    out[REF_CODEC_OFF] = r.codec as u8
+    out[REF_HASH_ALG_OFF] = r.hash_alg
+    endian_write_u16_le(out, REF_FLAGS_OFF, r.flags)
+    endian_write_u32_le(out, REF_KEY_INDEX_OFF, r.key_index)
+    endian_write_u64_le(out, REF_COUNTER_OFF, r.counter)
+    Ok(())
+
+# Decode a Ref from the first REF_SIZE bytes of `buf`. Every field is
+# range-checked here, so no caller sees an unchecked length or codec.
+pub fn ref_decode(buf: [u8]) -> Result<Ref, FormatError>
+    if not format_fits(buf, 0, REF_SIZE)
+        return Err(FormatError.Short)
+    var hash_bytes: [32]u8
+    var hash: Hash256 = Hash256 { bytes: hash_bytes }
+    hash256_read(@&hash, buf, REF_HASH_OFF)?
+    let stored_len: u32 = endian_read_u32_le(buf, REF_STORED_LEN_OFF)
+    let logical_len: u32 = endian_read_u32_le(buf, REF_LOGICAL_LEN_OFF)
+    let codec: Codec = match Codec.from(buf[REF_CODEC_OFF])
+        Some(c) => c
+        None => return Err(FormatError.BadCodec(buf[REF_CODEC_OFF]))
+    let hash_alg: u8 = buf[REF_HASH_ALG_OFF]
+    if hash_alg != HASH_ALG_BLAKE2B
+        return Err(FormatError.BadHashAlg(hash_alg))
+    let flags: u16 = endian_read_u16_le(buf, REF_FLAGS_OFF)
+    if (flags & ~KNOWN_FLAGS) != 0
+        return Err(FormatError.BadFlag(flags))
+    let key_index: u32 = endian_read_u32_le(buf, REF_KEY_INDEX_OFF)
+    let counter: u64 = endian_read_u64_le(buf, REF_COUNTER_OFF)
+    return ref_checked(hash, stored_len, logical_len, codec, hash_alg, flags, key_index, counter)
+
+# The invariants that do not depend on where the Ref came from. Shared by
+# the decoder and the writer, so a typed Ref made by hand is checked too.
+fn ref_checked(
+    hash: Hash256,
+    stored_len: u32,
+    logical_len: u32,
+    codec: Codec,
+    hash_alg: u8,
+    flags: u16,
+    key_index: u32,
+    counter: u64,
+) -> Result<Ref, FormatError>
+    if hash_alg != HASH_ALG_BLAKE2B
+        return Err(FormatError.BadHashAlg(hash_alg))
+    if (flags & ~KNOWN_FLAGS) != 0
+        return Err(FormatError.BadFlag(flags))
+    if (flags & FLAG_ENCRYPTED) == 0 and (key_index != 0 or counter != 0)
+        return Err(FormatError.BadKey)
+    if stored_len == 0 or logical_len == 0
+        return Err(FormatError.BadLength(0))
+    match codec
+        Raw =>
+            if stored_len != logical_len
+                return Err(FormatError.BadLength(stored_len))
+        Lz4 =>
+            if stored_len > logical_len
+                return Err(FormatError.BadLength(stored_len))
+    Ok(Ref {
+        hash: hash,
+        stored_len: stored_len,
+        logical_len: logical_len,
+        codec: codec,
+        hash_alg: hash_alg,
+        flags: flags,
+        key_index: key_index,
+        counter: counter,
+    })
+
+pub fn place_encode(p: @Place, out: [u8]) -> Result<(), FormatError>
+    if not format_fits(out, 0, PLACE_SIZE)
+        return Err(FormatError.Short)
+    endian_write_u64_le(out, PLACE_ADDR_OFF, p.at.block)
+    endian_write_u64_le(out, PLACE_BORN_OFF, p.born.raw)
+    endian_write_u64_le(out, PLACE_WRITTEN_OFF, p.written.raw)
+    Ok(())
+
+pub fn place_decode(buf: [u8]) -> Result<Place, FormatError>
+    if not format_fits(buf, 0, PLACE_SIZE)
+        return Err(FormatError.Short)
+    Ok(Place {
+        at: Laddr { block: endian_read_u64_le(buf, PLACE_ADDR_OFF) },
+        born: Txg { raw: endian_read_u64_le(buf, PLACE_BORN_OFF) },
+        written: Txg { raw: endian_read_u64_le(buf, PLACE_WRITTEN_OFF) },
+    })
+
+pub fn edge_encode(e: @Edge, out: [u8]) -> Result<(), FormatError>
+    if not format_fits(out, 0, EDGE_SIZE)
+        return Err(FormatError.Short)
+    ref_encode(@e.want, out)?
+    place_encode(@e.hint, out[REF_SIZE..EDGE_SIZE])
+
+pub fn edge_decode(buf: [u8]) -> Result<Edge, FormatError>
+    if not format_fits(buf, 0, EDGE_SIZE)
+        return Err(FormatError.Short)
+    let want: Ref = ref_decode(buf[0..REF_SIZE])?
+    let hint: Place = place_decode(buf[REF_SIZE..EDGE_SIZE])?
+    Ok(Edge { want: want, hint: hint })

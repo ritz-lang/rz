@@ -1,0 +1,191 @@
+# Deterministic fuzz targets, one per format decoder
+# (docs/GOLIATH2_FORMAT.md section 10, "Fuzzing").
+#
+# The property each target checks is that a decoder given bytes it did not
+# choose returns Ok or FormatError, never traps, and always terminates. The
+# stream is seeded, so a finding replays from the same seed. These are not a
+# replacement for an external fuzzer; they are the small target that runs in
+# the ordinary test suite on every change.
+
+import ritzlib.result { Result }
+import ritzlib.gvec { Vec, vec_zeroed }
+import goliath.format { Hash256 }
+import goliath.ref { Ref, Codec, HASH_ALG_BLAKE2B, ref_decode, place_decode, edge_decode }
+import goliath.chunk { chunk_decode }
+import goliath.record { record_check, extent_key_decode }
+import goliath.node { decode_node, decode_node_header }
+import goliath.uberblock { uberblock_decode }
+import test.support.fuzz { fuzz_next, fuzz_fill, fuzz_fill_all_ones }
+
+const SEED: u64 = 0x9E3779B97F4A7C15
+const REF_FUZZ_ROUNDS: i64 = 2000
+const CHUNK_FUZZ_ROUNDS: i64 = 1000
+const RECORD_FUZZ_ROUNDS: i64 = 1000
+const NODE_FUZZ_ROUNDS: i64 = 128
+const UBERBLOCK_FUZZ_ROUNDS: i64 = 64
+
+fn random_ref(state: @&u64) -> Ref
+    var hb: [32]u8
+    fuzz_fill(@hb, state)
+    let stored: u32 = (fuzz_next(state) & 0xffff) as u32
+    let logical: u32 = (fuzz_next(state) & 0xffff) as u32
+    let codec: Codec = if (fuzz_next(state) & 1) == 0 then Codec.Raw else Codec.Lz4
+    Ref {
+        hash: Hash256 { bytes: hb },
+        stored_len: stored,
+        logical_len: logical,
+        codec: codec,
+        hash_alg: HASH_ALG_BLAKE2B,
+        flags: 0,
+        key_index: 0,
+        counter: 0,
+    }
+
+# Fill `buf[0..len]` from the stream. A Vec can be sliced; a fixed array
+# cannot, so the varying-length targets use one.
+fn fill_prefix(buf: @&Vec<u8>, len: i64, state: @&u64)
+    let span: [u8] = buf[0..len]
+    fuzz_fill(span, state)
+
+[[test]]
+fn test_fuzz_ref_never_traps() -> i32
+    var state: u64 = SEED
+    var buf: Vec<u8> = vec_zeroed<u8>(96)
+    for round in 0..REF_FUZZ_ROUNDS
+        let len: i64 = (fuzz_next(@&state) % 97) as i64
+        fill_prefix(@&buf, len, @&state)
+        match ref_decode(buf[0..len])
+            Ok(_) =>
+                pass
+            Err(_) =>
+                pass
+    # Every Ref decoder is bounded by REF_SIZE, so a shorter span is refused
+    # and a 56-byte all-ones span fails on its codec byte.
+    let whole: [u8] = buf[0..96]
+    fuzz_fill_all_ones(whole)
+    match ref_decode(buf[0..56])
+        Ok(_) =>
+            assert false, "codec 255 is not Raw or Lz4"
+        Err(_) =>
+            pass
+    match ref_decode(buf[0..55])
+        Ok(_) =>
+            assert false, "55 bytes is not a Ref"
+        Err(_) =>
+            pass
+    0
+
+[[test]]
+fn test_fuzz_place_and_edge_never_trap() -> i32
+    var state: u64 = SEED + 1
+    var buf: Vec<u8> = vec_zeroed<u8>(128)
+    for round in 0..500
+        let len: i64 = (fuzz_next(@&state) % 129) as i64
+        fill_prefix(@&buf, len, @&state)
+        match place_decode(buf[0..len])
+            Ok(_) =>
+                pass
+            Err(_) =>
+                pass
+        match edge_decode(buf[0..len])
+            Ok(_) =>
+                pass
+            Err(_) =>
+                pass
+    0
+
+[[test]]
+fn test_fuzz_chunk_never_traps() -> i32
+    var state: u64 = SEED + 2
+    var buf: Vec<u8> = vec_zeroed<u8>(320)
+    for round in 0..CHUNK_FUZZ_ROUNDS
+        let len: i64 = (fuzz_next(@&state) % 321) as i64
+        fill_prefix(@&buf, len, @&state)
+        match chunk_decode(buf[0..len])
+            Ok(_) =>
+                pass
+            Err(_) =>
+                pass
+    fuzz_fill_all_ones(buf[0..320])
+    match chunk_decode(buf[0..252])
+        Ok(_) =>
+            assert false, "purpose 255 is not a ChunkUse"
+        Err(_) =>
+            pass
+    0
+
+[[test]]
+fn test_fuzz_record_never_traps() -> i32
+    var state: u64 = SEED + 3
+    var keybuf: Vec<u8> = vec_zeroed<u8>(32)
+    for round in 0..RECORD_FUZZ_ROUNDS
+        let r = random_ref(@&state)
+        let size: i64 = fuzz_next(@&state) as i64
+        let stored: i64 = (fuzz_next(@&state) & 0xffff) as i64
+        match record_check(@r, stored, size)
+            Ok(_) =>
+                pass
+            Err(_) =>
+                pass
+        let klen: i64 = (fuzz_next(@&state) % 33) as i64
+        fill_prefix(@&keybuf, klen, @&state)
+        match extent_key_decode(keybuf[0..klen])
+            Ok(_) =>
+                pass
+            Err(_) =>
+                pass
+    # A valid record must still pass after the fuzz rounds.
+    var r = random_ref(@&state)
+    r.codec = Codec.Raw
+    r.stored_len = 4096
+    r.logical_len = 4096
+    match record_check(@r, 4096, 4096)
+        Ok(_) =>
+            pass
+        Err(_) =>
+            assert false, "a 4 KiB Raw record fits its record size"
+    0
+
+[[test]]
+fn test_fuzz_node_never_traps() -> i32
+    var state: u64 = SEED + 4
+    var buf: Vec<u8> = vec_zeroed<u8>(16384)
+    for round in 0..NODE_FUZZ_ROUNDS
+        let len: i64 = (fuzz_next(@&state) % 16385) as i64
+        fill_prefix(@&buf, len, @&state)
+        match decode_node_header(buf[0..len])
+            Ok(_) =>
+                pass
+            Err(_) =>
+                pass
+        match decode_node(buf[0..len])
+            Ok(_) =>
+                pass
+            Err(_) =>
+                pass
+    fuzz_fill_all_ones(buf[0..16384])
+    match decode_node_header(buf[0..16384])
+        Ok(_) =>
+            assert false, "an all-ones node is not a node"
+        Err(_) =>
+            pass
+    0
+
+[[test]]
+fn test_fuzz_uberblock_never_traps() -> i32
+    var state: u64 = SEED + 5
+    var buf: [4096]u8
+    for round in 0..UBERBLOCK_FUZZ_ROUNDS
+        fuzz_fill(@buf, @&state)
+        match uberblock_decode(@buf)
+            Ok(_) =>
+                pass
+            Err(_) =>
+                pass
+    fuzz_fill_all_ones(@buf)
+    match uberblock_decode(@buf)
+        Ok(_) =>
+            assert false, "an all-ones uberblock is not one"
+        Err(_) =>
+            pass
+    0
