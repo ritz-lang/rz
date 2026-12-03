@@ -44,6 +44,15 @@ the tile is read back by its face colours, `Ctrl-T` swaps the split and
 must move and shrink the cube into the new pane, and two screendumps a
 second apart must differ, so the cube is turning. Prints `VK SPLIT`,
 `VK RESIZED`, `VK SPIN turned` and `PASS`.
+
+`--chords` runs the M3 chord gate (AGAST #5571). Alt+Enter opens four
+panes, Alt+Space cycles vsplit -> hsplit -> bento -> full -> vsplit,
+Alt+Tab and Alt+Shift+Tab move the focused pane's accent rim, Alt+0 leaves
+for desktop 10 and Alt+1 returns to desktop 1, and a chord held down while
+its last key repeats advances exactly one step. Every assertion reads the
+framebuffer: the tile grid from the canvas gaps, the focus from the accent
+rim, and a desktop's emptiness from the absence of terminal ink. Prints
+one `CHORD` line per assertion, then `CHORDS PASS`.
 """
 
 from __future__ import annotations
@@ -75,6 +84,18 @@ CANVAS = (0x55, 0x55, 0x55)
 # Super+Space opens the second pane; Alt+Tab moves focus (AGAST #5305).
 SUPER_SPACE = "meta_l-spc"
 ALT_TAB = "alt-tab"
+# The M3 chord gate (#5571): every ALT chord, driven through the input
+# device. Four panes make the four layouts distinct: with two, vsplit and
+# bento are the same picture.
+ALT_ENTER = "alt-ret"
+ALT_SPACE = "alt-spc"
+ALT_SHIFT_TAB = "alt-shift-tab"
+ALT_DESKTOP_1 = "alt-1"
+ALT_DESKTOP_10 = "alt-0"
+CHORD_PANES = 4
+# A screen must hold this long before it is read as settled: a workspace
+# transition slides, so one matching screendump can be mid-flight.
+CHORDS_SETTLE_S = 0.4
 FBCON_BG = (0x10, 0x20, 0x40)
 GREY = (0x80, 0x80, 0x80)
 # The painter's ink (session/desk.ritz INK): the cursor block is this colour.
@@ -571,6 +592,90 @@ def pane_rim_is_accent(width: int, height: int, rgb: bytes, index: int) -> bool:
     return pixel(rgb, width, px + pw // 2, py) == ACCENT
 
 
+def _canvas_runs(length: int, lit) -> int:
+    """The number of contiguous stretches `lit` accepts."""
+    runs = 0
+    inside = False
+    for i in range(length):
+        if lit(i):
+            if not inside:
+                runs += 1
+                inside = True
+        else:
+            inside = False
+    return runs
+
+
+def layout_shape(width: int, height: int, rgb: bytes) -> tuple[int, int]:
+    """(columns, rows) of tiles on the desktop, read from the canvas.
+
+    A line just inside the top margin crosses every tile in the top row,
+    and one just inside the left margin every tile in the left column; the
+    grey canvas separates them. A workspace with no panes reads (0, 0)."""
+    margin = min(MARGIN, min(width, height) // 4)
+    inset = margin + 2
+    if inset >= width or inset >= height:
+        return 0, 0
+    cols = _canvas_runs(width, lambda x: pixel(rgb, width, x, inset) != CANVAS)
+    rows = _canvas_runs(height, lambda y: pixel(rgb, width, inset, y) != CANVAS)
+    return cols, rows
+
+
+def focus_span(width: int, height: int, rgb: bytes) -> tuple[int, int] | None:
+    """The x range of the accent top rim, or None when no pane is focused.
+
+    Only the focused tile's rim is the accent colour, so the span is also
+    which pane holds the keyboard."""
+    margin = min(MARGIN, min(width, height) // 4)
+    if margin >= height:
+        return None
+    xs = [x for x in range(width) if pixel(rgb, width, x, margin) == ACCENT]
+    if not xs:
+        return None
+    return min(xs), max(xs)
+
+
+def has_ink(width: int, height: int, rgb: bytes) -> bool:
+    """Whether terminal ink is on the screen. The cursor block and every
+    glyph core are solid ink; an empty workspace has none."""
+    for y in range(0, height, 2):
+        for x in range(0, width, 2):
+            if pixel(rgb, width, x, y) == INK:
+                return True
+    return False
+
+
+def _key_event(name: str, down: bool) -> dict:
+    """One QMP key event for the qcode `name`."""
+    return {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": name}}}
+
+
+def chord_press_events(chord: str) -> list[dict]:
+    """The events that press every key of `chord` (e.g. "alt-spc")."""
+    return [_key_event(name, True) for name in chord.split("-")]
+
+
+def chord_repeat_events(chord: str) -> list[dict]:
+    """The event that presses the chord's last key again while it is held:
+    the repeat of a held grab, which must not fire the chord twice."""
+    return [_key_event(chord.split("-")[-1], True)]
+
+
+def chord_release_events(chord: str) -> list[dict]:
+    """The events that release every key of `chord`, modifiers first."""
+    return [_key_event(name, False) for name in reversed(chord.split("-"))]
+
+
+def send_chord_events(qmp, events: list[dict]) -> None:
+    """Send one batch of key events through QMP's input-send-event.
+
+    `send-key` only presses and releases, so it cannot hold a key down for
+    a repeat; this can."""
+    reply = qmp.call("input-send-event", events=events)
+    if "error" in reply:
+        raise ConnectionError(f"input-send-event: {reply['error']}")
+
+
 def has_line(lines: list[str], want: str) -> bool:
     return any(line == want for line in lines)
 
@@ -761,6 +866,175 @@ def save(shots: Path, name: str, shot: Path, text: str) -> None:
     (shots / f"{name}.txt").write_text(text + "\n")
 
 
+def chords_scenario(qmp, shots: Path, deadline: float) -> int:
+    """Drive the M3 chord set after login and read each result from the
+    screen (AGAST #5571).
+
+    Alt+Enter opens panes, Alt+Space cycles the four layouts, Alt+Tab and
+    Alt+Shift+Tab move the accent rim, Alt+0 and Alt+1 switch desktops,
+    and a chord held down while its last key repeats advances exactly one
+    step. Returns 0 when every assertion holds."""
+    def capture():
+        shot = shots / "shot.ppm"
+        shot.unlink(missing_ok=True)
+        reply = qmp.call("screendump", filename=str(shot))
+        if "error" in reply or not shot.exists():
+            return None
+        return fbcon_screen.read_ppm(shot.read_bytes())
+
+    def shape(frame) -> tuple[int, int]:
+        return layout_shape(frame[0], frame[1], frame[2])
+
+    def await_frame(want, what, hold: float = CHORDS_SETTLE_S):
+        """The frame `want` accepts once it has held for `hold` seconds."""
+        held_since = None
+        last = None
+        while time.monotonic() < deadline:
+            frame = capture()
+            if frame is None:
+                time.sleep(0.1)
+                continue
+            last = frame
+            if want(frame[0], frame[1], frame[2]):
+                if held_since is None:
+                    held_since = time.monotonic()
+                elif time.monotonic() - held_since >= hold:
+                    return frame
+            else:
+                held_since = None
+            time.sleep(0.1)
+        got = "nothing" if last is None else f"layout {shape(last)}"
+        print(f"FAIL: {what} (last: {got})")
+        return None
+
+    def await_settled():
+        """The first layout that stops changing."""
+        seen = None
+        held_since = None
+        while time.monotonic() < deadline:
+            frame = capture()
+            if frame is None:
+                time.sleep(0.1)
+                continue
+            now = shape(frame)
+            if now == seen:
+                if time.monotonic() - held_since >= CHORDS_SETTLE_S:
+                    return frame
+            else:
+                seen = now
+                held_since = time.monotonic()
+            time.sleep(0.1)
+        return None
+
+    def note(name: str, frame) -> None:
+        save(shots, name, shots / "shot.ppm", f"layout {shape(frame)}")
+
+    # Alt+Enter: a pane joins the focused workspace and takes focus. The
+    # first layout is vsplit, so each press adds a column.
+    frame = None
+    for count in range(2, CHORD_PANES + 1):
+        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_ENTER))
+        frame = await_frame(
+            lambda w, h, rgb, count=count: layout_shape(w, h, rgb) == (count, 1),
+            f"Alt+Enter did not open pane {count} as a column",
+        )
+        if frame is None:
+            return EXIT_FAIL
+        note(f"chord-enter-{count}", frame)
+        print(f"CHORD Alt+Enter opened pane {count}")
+    desktop_one = frame
+
+    # Alt+Space: vsplit -> hsplit -> bento -> full -> vsplit.
+    for want, name in (
+        ((1, CHORD_PANES), "hsplit"),
+        ((2, 2), "bento"),
+        ((1, 1), "full"),
+        ((CHORD_PANES, 1), "vsplit"),
+    ):
+        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_SPACE))
+        frame = await_frame(
+            lambda w, h, rgb, want=want: layout_shape(w, h, rgb) == want,
+            f"Alt+Space did not cycle the layout to {name}",
+        )
+        if frame is None:
+            return EXIT_FAIL
+        note(f"chord-layout-{name}", frame)
+        print(f"CHORD Alt+Space -> {name}")
+
+    # Alt+Tab and Alt+Shift+Tab: the accent rim moves, then comes back.
+    before = focus_span(frame[0], frame[1], frame[2])
+    if before is None:
+        print("FAIL: the vsplit layout has no focused pane's accent rim")
+        return EXIT_FAIL
+    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_TAB))
+    moved = await_frame(
+        lambda w, h, rgb: focus_span(w, h, rgb) is not None
+        and focus_span(w, h, rgb) != before,
+        "Alt+Tab did not move the accent rim to another pane",
+    )
+    if moved is None:
+        return EXIT_FAIL
+    note("chord-tab", moved)
+    print("CHORD Alt+Tab focus moved")
+    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_SHIFT_TAB))
+    back = await_frame(
+        lambda w, h, rgb: focus_span(w, h, rgb) == before,
+        "Alt+Shift+Tab did not reverse focus",
+    )
+    if back is None:
+        return EXIT_FAIL
+    note("chord-shift-tab", back)
+    print("CHORD Alt+Shift+Tab focus reversed")
+
+    # Alt+0 and Alt+1: desktop 10 is empty, desktop 1 holds the panes and
+    # their terminal ink again.
+    panes = shape(desktop_one)
+    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_DESKTOP_10))
+    away = await_frame(
+        lambda w, h, rgb: layout_shape(w, h, rgb) != panes and not has_ink(w, h, rgb),
+        "Alt+0 did not switch to an empty desktop 10",
+    )
+    if away is None:
+        return EXIT_FAIL
+    note("chord-desktop-10", away)
+    print("CHORD Alt+0 desktop switched")
+    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_DESKTOP_1))
+    home = await_frame(
+        lambda w, h, rgb: layout_shape(w, h, rgb) == panes and has_ink(w, h, rgb),
+        "Alt+1 did not restore desktop 1 with its panes",
+    )
+    if home is None:
+        return EXIT_FAIL
+    note("chord-desktop-1", home)
+    print("CHORD Alt+1 desktop restored")
+
+    # A held chord repeats once: press Alt+Space, show that the first
+    # advance settled, send the repeat while the chord is still held, then
+    # release. The layout must still be the first step's.
+    send_chord_events(qmp, chord_press_events(ALT_SPACE))
+    advanced = await_frame(
+        lambda w, h, rgb: layout_shape(w, h, rgb) == (1, CHORD_PANES),
+        "a held Alt+Space did not advance the layout once",
+    )
+    if advanced is None:
+        return EXIT_FAIL
+    send_chord_events(qmp, chord_repeat_events(ALT_SPACE))
+    send_chord_events(qmp, chord_release_events(ALT_SPACE))
+    settled = await_settled()
+    if settled is None:
+        print("FAIL: the held Alt+Space screen never settled")
+        return EXIT_FAIL
+    got = shape(settled)
+    if got != (1, CHORD_PANES):
+        print(f"FAIL: the held Alt+Space fired more than once: layout {got}")
+        return EXIT_FAIL
+    note("chord-held", settled)
+    print("CHORD held Alt+Space fired once")
+
+    print("CHORDS PASS")
+    return 0
+
+
 def watch(args: argparse.Namespace) -> int:
     shots = Path(args.shots)
     shots.mkdir(parents=True, exist_ok=True)
@@ -855,10 +1129,11 @@ def watch(args: argparse.Namespace) -> int:
                     save(shots, "login", shot, "\n".join(login))
                     print("LOGIN compositor surface, Indium wordmark")
                     print("SPLASH-DROPPED: every key typed during the splash")
-                    if args.vkcube:
-                        # The vkcube scenario skips the wrong-password proof.
+                    if args.vkcube or args.chords:
+                        # These scenarios skip the wrong-password proof: the
+                        # right password is the first key they type.
                         fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(PASSWORD))
-                        phase = "vk-terminal"
+                        phase = "vk-terminal" if args.vkcube else "chords-terminal"
                         time.sleep(0.1)
                         continue
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(WRONG))
@@ -980,6 +1255,19 @@ def watch(args: argparse.Namespace) -> int:
                     print("ECHO before Enter")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ECHO_REST))
                     phase = "echo"
+                time.sleep(0.1)
+                continue
+            if phase == "chords-terminal":
+                if login_denied(decode_login(width, height, rgb, face)):
+                    save(shots, "chords-denied", shot, text)
+                    why = "the password was denied: a key typed during the splash reached it"
+                    break
+                if terminal_ready(lines):
+                    save(shots, "chords-terminal", shot, text)
+                    print("CHORDS terminal")
+                    rc = chords_scenario(qmp, shots, deadline)
+                    why = "pass" if rc == 0 else "the chord gate failed"
+                    break
                 time.sleep(0.1)
                 continue
             if phase == "vk-terminal":
@@ -1236,6 +1524,12 @@ def main(argv: list[str]) -> int:
         action="store_true",
         help="the guest-surface scenario: vkcube splits the screen, the "
              "resize key moves the cube, and the cube keeps spinning",
+    )
+    w.add_argument(
+        "--chords",
+        action="store_true",
+        help="the M3 chord scenario: Alt+Enter, Alt+Space's four layouts, "
+             "Alt+Tab focus, Alt+0/Alt+1 desktops, and a held chord",
     )
     w.add_argument("qemu", nargs=argparse.REMAINDER)
     args = ap.parse_args(argv)

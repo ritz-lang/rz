@@ -28,7 +28,12 @@
 # boots print their time-to-first-frame, so the cost of driving COM1 is
 # measured, not guessed. A third boot runs the guest-surface scenario:
 # `vkcube` splits the screen, `Ctrl-T` swaps the split and resizes the cube,
-# and the cube keeps spinning (AGAST #5465).
+# and the cube keeps spinning (AGAST #5465). A fourth drives the M3 chord
+# set (AGAST #5571): Alt+Enter opens four panes, Alt+Space cycles vsplit ->
+# hsplit -> bento -> full -> vsplit, Alt+Tab and Alt+Shift+Tab move the
+# accent rim, Alt+0 and Alt+1 switch to desktop 10 and back, and a held
+# Alt+Space advances exactly one step. Every chord is proven by reading
+# the screendump, not by the boot's exit code.
 #
 # The M1.5 stage (AGAST #5559) is where the split session lands: `prismd`
 # and one fullscreen `prismterm`. Its harness is prism_m1.py — ready-line
@@ -101,7 +106,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial serial vkcube m1; do
+        for b in no-serial serial vkcube m1 chords; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -163,10 +168,13 @@ boot() {
     local name="$1" serial="$2" scenario="${3:-}"
     local dir="$WORK/$name"
     mkdir -p "$dir"
-    local vk=()
-    [ "$scenario" = "vkcube" ] && vk=(--vkcube)
+    local extra=()
+    case "$scenario" in
+        vkcube) extra=(--vkcube) ;;
+        chords) extra=(--chords) ;;
+    esac
     python3 "$SCRIPT_DIR/prism_session.py" watch --qmp "$dir/qmp.sock" \
-        --shots "$dir" --timeout "$TIMEOUT" ${vk[@]+"${vk[@]}"} -- \
+        --shots "$dir" --timeout "$TIMEOUT" ${extra[@]+"${extra[@]}"} -- \
         qemu-system-x86_64 "${qemu_machine[@]}" -serial "$serial" -display none
 }
 
@@ -218,6 +226,31 @@ if [ "$rc" -eq 0 ]; then
     for marker in "VK SPLIT" "VK RESIZED" "VK SPIN turned"; do
         if ! printf '%s\n' "$out_vk" | grep -qF "$marker"; then
             echo "FAIL: the guest-surface boot did not report '$marker' (AGAST #5465)" >&2
+            rc=1
+        fi
+    done
+fi
+
+# The M3 chord boot: four panes, all four layouts, both focus directions,
+# desktops 10 and 1, and a held chord that must fire once. Each marker is
+# printed only after the driver has read the framebuffer, so a marker is a
+# picture of the screen and not a claim about the exit code (AGAST #5571).
+out_chords="$(boot chords none chords)" || rc=1
+printf '%s\n' "$out_chords"
+if [ "$rc" -eq 0 ]; then
+    for marker in \
+        "CHORD Alt+Enter opened pane 4" \
+        "CHORD Alt+Space -> hsplit" \
+        "CHORD Alt+Space -> bento" \
+        "CHORD Alt+Space -> full" \
+        "CHORD Alt+Space -> vsplit" \
+        "CHORD Alt+Tab focus moved" \
+        "CHORD Alt+Shift+Tab focus reversed" \
+        "CHORD Alt+0 desktop switched" \
+        "CHORD Alt+1 desktop restored" \
+        "CHORD held Alt+Space fired once"; do
+        if ! printf '%s\n' "$out_chords" | grep -qF "$marker"; then
+            echo "FAIL: the chord boot did not report '$marker' (AGAST #5571)" >&2
             rc=1
         fi
     done
@@ -288,6 +321,7 @@ if [ "$rc" -eq 0 ]; then
     echo "PASS: the shell echoed keys before Enter, the editor inserted at the caret, and clear left only a prompt"
     echo "PASS: one Ctrl-C stopped a running ping and returned the prompt"
     echo "PASS: vkcube splits the screen, resizes with the layout, and spins"
+    echo "PASS: every M3 chord works once, read back from the framebuffer"
     echo "PASS: /bin/rz --version ran in the Indium image (serial log)"
     echo "PASS: Indium renders at ${size_none} (min ${GOP_MIN_WIDTH}x${GOP_MIN_HEIGHT})"
     if [ ! -f "$INITRAMFS_BIN/prismd.elf" ] || [ ! -f "$INITRAMFS_BIN/prismterm.elf" ]; then

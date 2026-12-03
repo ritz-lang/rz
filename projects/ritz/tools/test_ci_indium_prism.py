@@ -583,3 +583,152 @@ def test_vkcube_request_is_the_same_bytes_in_rzsh_and_the_session():
     assert r'"\e]5465;vkcube\x07"' in rzsh, "rzsh writes the request"
     assert r'OSC_PREFIX: StrView = "\e]5465;"' in osc, "the session keys on the prefix"
     assert 'VKCUBE: StrView = "vkcube"' in osc, "the session knows the name"
+
+
+# --------------------------------------------------------------------------
+# The M3 chord gate: every ALT chord, read back from the screen (#5571)
+# --------------------------------------------------------------------------
+
+
+def _chord_frame(width: int, height: int, cols: int, rows: int) -> bytes:
+    """A canvas with `cols` x `rows` tile rectangles, as the WM lays them
+    out: the tile's background inside the margin, canvas in every gap."""
+    ps = _prism_session()
+    rgb = bytearray(bytes(ps.CANVAS) * (width * height))
+    margin = min(ps.MARGIN, min(width, height) // 4)
+    area_w = width - 2 * margin
+    area_h = height - 2 * margin
+    gap = ps.GAP
+
+    def cuts(total: int, n: int) -> list[tuple[int, int]]:
+        if n <= 0:
+            return []
+        usable = max(total - gap * (n - 1), n)
+        base = usable // n
+        extra = usable - base * n
+        out = []
+        start = 0
+        for k in range(n):
+            size = base + (1 if k < extra else 0)
+            out.append((start, size))
+            start += size + gap
+        return out
+
+    for sy, sh in cuts(area_h, rows):
+        for sx, sw in cuts(area_w, cols):
+            row = bytes(ps.TILE_BG) * sw
+            for y in range(margin + sy, margin + sy + sh):
+                i = (y * width + margin + sx) * 3
+                rgb[i:i + sw * 3] = row
+    return bytes(rgb)
+
+
+@pytest.mark.unit
+def test_chord_gate_sends_the_table_chords_through_the_input_device():
+    """AGAST #5571: the gate drives the M3 table's chords as QEMU key
+    chords, and opens four panes so every layout has a distinct picture."""
+    ps = _prism_session()
+    assert ps.ALT_ENTER == "alt-ret"
+    assert ps.ALT_SPACE == "alt-spc"
+    assert ps.ALT_TAB == "alt-tab"
+    assert ps.ALT_SHIFT_TAB == "alt-shift-tab"
+    assert ps.ALT_DESKTOP_1 == "alt-1"
+    assert ps.ALT_DESKTOP_10 == "alt-0"
+    assert ps.CHORD_PANES == 4
+
+
+@pytest.mark.unit
+def test_chord_gate_reads_the_tile_grid_from_the_screen():
+    """The layout is read from the canvas gaps: the tile runs just inside
+    the top and left margins are the columns and rows."""
+    ps = _prism_session()
+    w, h = 400, 200
+    assert ps.layout_shape(w, h, _chord_frame(w, h, 4, 1)) == (4, 1)
+    assert ps.layout_shape(w, h, _chord_frame(w, h, 1, 4)) == (1, 4)
+    assert ps.layout_shape(w, h, _chord_frame(w, h, 2, 2)) == (2, 2)
+    assert ps.layout_shape(w, h, _chord_frame(w, h, 1, 1)) == (1, 1)
+    empty = bytes(ps.CANVAS) * (w * h)
+    assert ps.layout_shape(w, h, empty) == (0, 0), "an empty workspace is not a pane"
+
+
+@pytest.mark.unit
+def test_chord_gate_reads_the_focused_pane_from_its_accent_rim():
+    """Alt+Tab is proven by the accent rim moving and coming back."""
+    ps = _prism_session()
+    w, h = 400, 200
+    margin = min(ps.MARGIN, min(w, h) // 4)
+    rgb = bytearray(_chord_frame(w, h, 4, 1))
+    assert ps.focus_span(w, h, bytes(rgb)) is None, "no accent rim, no focus"
+    for x in range(margin + 120, margin + 180):
+        i = (margin * w + x) * 3
+        rgb[i:i + 3] = bytes(ps.ACCENT)
+    assert ps.focus_span(w, h, bytes(rgb)) == (margin + 120, margin + 179)
+
+
+@pytest.mark.unit
+def test_chord_gate_sees_terminal_ink_but_not_an_empty_desktop():
+    """A desktop with a pane carries the terminal's ink (its cursor is a
+    solid block); an empty workspace does not."""
+    ps = _prism_session()
+    w, h = 400, 200
+    empty = _chord_frame(w, h, 0, 0)
+    assert not ps.has_ink(w, h, empty)
+    rgb = bytearray(_chord_frame(w, h, 4, 1))
+    i = (h // 2 * w + w // 2) * 3
+    rgb[i:i + 3] = bytes(ps.INK)
+    assert ps.has_ink(w, h, bytes(rgb))
+
+
+class _RecordingQmp:
+    """A QMP stand-in: records each call and answers success."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict]] = []
+
+    def call(self, cmd: str, **args) -> dict:
+        self.calls.append((cmd, args))
+        return {"return": {}}
+
+
+@pytest.mark.unit
+def test_chord_gate_holds_a_chord_then_repeats_it_before_release():
+    """A held chord: press down, repeat the last key while still down,
+    release. The gate sends exactly that through QMP, so the guest sees a
+    repeat of a held grab."""
+    ps = _prism_session()
+    qmp = _RecordingQmp()
+    ps.send_chord_events(qmp, ps.chord_press_events(ps.ALT_SPACE))
+    ps.send_chord_events(qmp, ps.chord_repeat_events(ps.ALT_SPACE))
+    ps.send_chord_events(qmp, ps.chord_release_events(ps.ALT_SPACE))
+    assert [c[0] for c in qmp.calls] == ["input-send-event"] * 3
+    press = qmp.calls[0][1]["events"]
+    assert [e["data"]["key"]["data"] for e in press] == ["alt", "spc"]
+    assert all(e["data"]["down"] for e in press)
+    repeat = qmp.calls[1][1]["events"]
+    assert len(repeat) == 1, "one repeat, of the chord's last key"
+    assert repeat[0]["data"]["key"]["data"] == "spc"
+    assert repeat[0]["data"]["down"]
+    release = qmp.calls[2][1]["events"]
+    assert [e["data"]["key"]["data"] for e in release] == ["spc", "alt"]
+    assert not any(e["data"]["down"] for e in release)
+
+
+@pytest.mark.unit
+def test_boot_script_runs_the_chord_boot_and_reads_each_screen():
+    """AGAST #5571: the QEMU gate drives the chords and fails on the
+    marker each screen assertion prints, not on an exit code alone."""
+    text = BOOT_SCRIPT.read_text()
+    assert "--chords" in text, "the chord scenario is not driven"
+    for marker in (
+        "CHORD Alt+Enter opened pane 4",
+        "CHORD Alt+Space -> hsplit",
+        "CHORD Alt+Space -> bento",
+        "CHORD Alt+Space -> full",
+        "CHORD Alt+Space -> vsplit",
+        "CHORD Alt+Tab focus moved",
+        "CHORD Alt+Shift+Tab focus reversed",
+        "CHORD Alt+0 desktop switched",
+        "CHORD Alt+1 desktop restored",
+        "CHORD held Alt+Space fired once",
+    ):
+        assert marker in text, f"the gate does not require {marker!r}"
