@@ -102,6 +102,9 @@ ABI = {
     # SpawnTraced (99): spawn_io, the child stopped at its entry under the
     # debug stub (harland kernel/src/debug/rdb.ritz).
     "SpawnTraced": 99,
+    # TtyAttach (110, the first number above the channel block): a session
+    # claims the console's input, flushing what was typed before.
+    "TtyAttach": 110,
     # Rename (82, Linux's number): ritz1's atomic cache writes (#4959).
     "Rename": 82,
     "IpcSend": 30, "IpcRecv": 31, "IpcClose": 33,
@@ -191,6 +194,7 @@ DISPATCHED = {
     "ShmWait", "ShmNotify", "NetPublish", "DrvNotifyWait",
     "Stat", "Fstat", "SmpUser", "SmpUserLocal", "Getdents64",
     "Rmdir", "Unlink", "Pipe", "SpawnIo", "SpawnTraced", "PtyOpen", "TtyGetwinsize", "TtySetwinsize",
+    "TtyAttach",
     "WaitNohang", "Kill", "Nanosleep", "ClockGettime", "ClockSettime", "Rename",
     "GetRandom", "Openat", "Mkdirat", "SysfsRegister",
     "PcmPlay", "ResolverServe", "ResolverAttach", "ResolverNarrow",

@@ -63,6 +63,8 @@ AREAS = {
         "sys_rmdir_handler", "sys_write_handler",
         "sys_read_handler", "sys_readdir_handler", "tty_fd_ok",
         "sys_tty_getattr_handler", "sys_tty_setattr_handler", "sys_tty_setfg_handler",
+        # TtyAttach (110): the session claims the console's input.
+        "sys_tty_attach_handler",
         # TtyGetwinsize (97), TtySetwinsize (98): a pty's window (#5300).
         "sys_tty_getwinsize_handler", "sys_tty_setwinsize_handler",
         "sys_sync_handler",
@@ -283,8 +285,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # service); 73 with PtyOpen (96), TtyGetwinsize (97) and TtySetwinsize
     # (98, #5300); 74 with FbEpoch (212, #5444); 76 with ResolverServe and
     # ResolverAttach (237, 238, #5130); 77 with ResolverNarrow (239, #5131);
-    # 78 with SpawnTraced (99, #5493).
-    assert len(regs) == 78, regs
+    # 78 with SpawnTraced (99, #5493); 79 with TtyAttach (110, the session's
+    # input attachment).
+    assert len(regs) == 79, regs
     for _, handler in regs:
         owner = [a for a, fns in AREAS.items() if handler in fns]
         assert len(owner) == 1, f"{handler} is defined in no area module"

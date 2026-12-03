@@ -282,6 +282,47 @@ fn main() -> i32
     ld2.set_flags(TTY_ECHO)
     if ld.get_flags() != 0 or ld2.get_flags() != TTY_ECHO
         return 39
+    # The input owner. A discipline is attached from reset, so a key that
+    # arrives before anyone reads is kept for the first reader (init's).
+    ld.reset()
+    ld.set_flags(0)
+    if not ld.is_attached()
+        return 40
+    ld.input(97)
+    if not read_is_view(100, "a")
+        return 41
+    # Prism's sequence: keys typed during the splash, then the session claims
+    # the terminal at the login (flush) and finds the password field empty.
+    type_view("password\\r")
+    ld.flush()
+    if ld.readable() or ld.intr_pending() or ld.take_echo(@ebuf[0], 512) != 0
+        return 42
+    ld.input(120)
+    if not read_is_view(100, "x")
+        return 43
+    # Detached, nothing a device sends is kept.
+    ld.set_attached(false)
+    if ld.is_attached()
+        return 44
+    type_view("password\\r")
+    if ld.readable() or ld.intr_pending() or ld.take_echo(@ebuf[0], 512) != 0
+        return 45
+    # Detaching drops unread input, so it cannot leak to the next owner.
+    ld.set_attached(true)
+    type_view("leak")
+    ld.set_attached(false)
+    ld.set_attached(true)
+    if ld.readable()
+        return 46
+    # A second attach is a no-op: typed-ahead input survives it.
+    ld.input(121)
+    ld.set_attached(true)
+    if not read_is_view(100, "y")
+        return 47
+    # A fresh discipline (a pty's) is attached from creation.
+    ld2.reset()
+    if not ld2.is_attached()
+        return 48
     0
 """
 
@@ -307,7 +348,16 @@ CLAIMS = {1: "cooked by default", 2: "canonical: no partial line readable",
           36: "the first instance reads its own byte",
           37: "... and does not see the second's",
           38: "the second instance reads its own byte",
-          39: "two instances keep separate flags"}
+          39: "two instances keep separate flags",
+          40: "a discipline is attached from reset",
+          41: "a key sent before anyone reads is kept for the first reader",
+          42: "flush drops keys typed before a session claims the terminal",
+          43: "keys typed after the flush arrive",
+          44: "a terminal can be detached",
+          45: "keys typed while detached are dropped, not buffered",
+          46: "detaching drops unread input",
+          47: "a second attach is a no-op and keeps typed-ahead keys",
+          48: "a fresh discipline (a pty's) is attached"}
 
 
 @pytest.mark.integration
@@ -383,6 +433,81 @@ def test_irq4_feeds_the_line_discipline_and_delivers_ctrl_c():
 def test_syscall_exit_delivers_a_pending_ctrl_c():
     handler = _body(_code(ENTRY), "syscall_handler")
     assert "tty_console_check_intr()" in handler
+
+
+# --- input attachment ------------------------------------------------------
+#
+# The console is the one event source: COM1's IRQ 4, the PS/2 keyboard's
+# IRQ 1 and the xHCI HID keyboard all call tty_console_input. That source
+# delivers bytes only while a session is attached. The console is attached
+# to init from boot, so a key sent before init reads it is kept (the tier-1
+# boot's injected key); a raw-mode session (Prism, after the splash) claims
+# it, which flushes what was typed before, so a splash key cannot reach the
+# login. The behaviour is in the line discipline; this test holds the kernel
+# wiring.
+
+I8042 = KERNEL_SRC / "drivers" / "i8042" / "kbd.ritz"
+HID_KBD = KERNEL_SRC / "drivers" / "usb" / "hid_kbd.ritz"
+
+
+def test_console_input_is_attached_to_a_session():
+    ldisc = _code(LDISC)
+    inp = re.search(r"^    pub fn input\(.*?(?=^    (?:pub )?fn )", ldisc + "\nEND", re.S | re.M)
+    assert inp and "if not self.attached" in inp.group(0), \
+        "a detached terminal drops its input"
+    init = _body(_code(CONSOLE), "tty_console_init")
+    assert "set_attached" not in init, \
+        "the console is attached from boot: a key sent before init reads it is init's"
+    attach = _body(_code(CONSOLE), "tty_console_attach")
+    assert "tty_restore_set_attach" in attach, "attachment is saved for its owner's death"
+    assert "g_ldisc.flush()" in attach, "a session claiming the console starts clean"
+    assert "g_attach_writers.forget(pid)" in _body(_code(RESTORE), "tty_restore_exit")
+    # Every device path goes through the console's one input source.
+    assert "tty_console_input(" in _body(_code(CONSOLE), "tty_console_pull"), "COM1"
+    assert "tty_console_input(" in _body(_code(I8042), "i8042_irq"), "PS/2"
+    assert "tty_console_input(" in _body(_code(HID_KBD), "deliver"), "xHCI HID"
+    # Entering raw mode claims the input; Prism enters it after the splash.
+    # resume() does not, so typed-ahead input survives a child's turn.
+    ts = _code(TERMSESSION)
+    assert "attach_input(fd)?" in _body(ts, "term_state_raw"), \
+        "term_state_raw / term_enter_raw claim the terminal's input"
+    harland_attach = ts.split('[[target_os = "harland"]]\nfn attach_input', 1)[1]
+    assert "sys_tty_attach" in harland_attach.split("\n\n", 1)[0], "on Harland, by tty_attach"
+    harland_raw = ts.split('[[target_os = "harland"]]\nfn attrs_set_raw', 1)[1]
+    assert "attach" not in harland_raw.split("\n\n", 1)[0], \
+        "resume() re-enters raw mode without flushing typed-ahead input"
+    # The syscall exists in the one ABI and is dispatched.
+    assert re.search(r"TtyAttach = 110\b", _code(NUMBERS))
+    assert "syscall_register(Syscall.TtyAttach, sys_tty_attach_handler)" in _code(ENTRY)
+    sys = _code(SYS)
+    assert re.search(r"SYS_TTY_ATTACH: i64 = 110\b", sys)
+    assert "SYS_TTY_ATTACH" in _body(sys, "sys_tty_attach")
+    handler = _body(_code(FILE_RT), "sys_tty_attach_handler")
+    assert "tty_console_attach(" in handler
+
+
+VIRTIO_INPUT = KERNEL_SRC / "drivers" / "virtio" / "input.ritz"
+INPUT_RT = KERNEL_SRC / "syscall" / "runtime" / "input.ritz"
+
+
+def test_input_events_are_attached_with_the_console():
+    """The virtio keyboard's event records (input_read, what Prism polls when
+    the machine has an input device) belong to the console too: read while
+    detached, they are drained and none is handed out; an attach or detach
+    drains what the device holds, so a splash key never reaches the login.
+    The console is attached from boot, so an event before init reads it is
+    kept."""
+    drain = _body(_code(VIRTIO_INPUT), "virtio_input_discard")
+    assert "virtio_input_poll()" in drain and "ring_init()" in drain, \
+        "the drain takes what the device holds, then empties the ring"
+    rt = _code(INPUT_RT)
+    for name in ("sys_input_read_impl", "sys_input_poll_impl"):
+        body = _body(rt, name)
+        assert "tty_console_attached()" in body, f"{name} asks whether a session owns input"
+        assert "virtio_input_discard()" in body, f"{name} drops events while detached"
+    assert "g_ldisc.is_attached()" in _body(_code(CONSOLE), "tty_console_attached")
+    attach = _body(_code(CONSOLE), "tty_console_attach")
+    assert "virtio_input_discard()" in attach, "a change of owner drains the device"
 
 
 def test_tty_syscalls_numbered_and_registered():
@@ -629,6 +754,7 @@ fn main() -> i32
     tty_fg_reset()
     tty_restore_reset()
     proc_enter_init(4096)
+    let init: i32 = proc_current_slot()
     let rzsh: i32 = spawn()
     # rzsh edits a line raw, then restores the cooked console itself before
     # a command: its record goes (the setter restored itself).
@@ -723,6 +849,26 @@ fn main() -> i32
     exit_to(0, rzsh)
     if ld.get_flags() != 0 or not fg_is(2, false)
         return 17
+    # The input attachment is saved like the others: after a detach, a
+    # session's attach is recorded, and its death hands the terminal back
+    # unattached so a later key is dropped.
+    ld.set_attached(false)
+    if ld.is_attached()
+        return 18
+    let base: i32 = tty_restore_depth()
+    tty_restore_set_attach(@&ld, true)
+    if not ld.is_attached() or tty_restore_depth() != base + 1
+        return 19
+    # A second attach changes nothing and holds no record.
+    tty_restore_set_attach(@&ld, true)
+    if tty_restore_depth() != base + 1
+        return 20
+    exit_to(0, init)
+    if ld.is_attached()
+        return 21
+    ld.input(120)
+    if ld.readable()
+        return 22
     0
 """
 
@@ -741,7 +887,12 @@ RESTORE_CLAIMS = {1: "a write saves the value it replaced",
                   14: "a setter that restored itself holds no record",
                   15: "no double restore over a later writer",
                   16: "a write that changes nothing saves nothing",
-                  17: "... and its writer's death changes nothing"}
+                  17: "... and its writer's death changes nothing",
+                  18: "a terminal can start detached",
+                  19: "attaching is saved for the owner's death",
+                  20: "a second attach holds no record",
+                  21: "the owner's death detaches the console",
+                  22: "input after the owner died is dropped"}
 
 
 @pytest.mark.integration

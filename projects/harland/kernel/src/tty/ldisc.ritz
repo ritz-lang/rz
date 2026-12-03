@@ -6,6 +6,12 @@
 # one (tty/console.ritz); every pseudo-terminal pair owns one too
 # (tty/pty.ritz), so two terminals never share input, edit state or echo.
 #
+# A discipline delivers only while a session is attached; a detached one
+# drops what its device sends. Every discipline is attached from reset: the
+# console's belongs to init from boot (tty/console.ritz) and a pty's to its
+# master. A session that claims the terminal flushes what was typed before
+# it (flush), so a key typed during the splash cannot reach the login.
+#
 #   TTY_ICANON  canonical: a line is edited here (backspace/DEL rubs out the
 #               last byte, CR reads as NL, Ctrl-D ends input) and read()
 #               sees it only once NL completes it. Off: every byte is
@@ -64,6 +70,7 @@ const CH_DEL: u8 = 127       # what a terminal's backspace key sends
 # usable until reset() sets the flags and the counters.
 pub struct Ldisc
     flags: u32
+    attached: bool           # a session owns the input; else it is dropped
     queue: [16384]u8
     q_head: i32              # next write
     q_tail: i32              # next read
@@ -82,6 +89,7 @@ impl Ldisc
     # Cooked, empty (boot; a new pty; the host test).
     pub fn reset(self: @&Ldisc)
         self.flags = TTY_FLAGS_DEFAULT
+        self.attached = true
         self.q_head = 0
         self.q_tail = 0
         self.q_count = 0
@@ -93,6 +101,31 @@ impl Ldisc
 
     pub fn get_flags(self: @Ldisc) -> u32
         self.flags
+
+    # Whether a session owns this terminal's input; true from reset.
+    pub fn is_attached(self: @Ldisc) -> bool
+        self.attached
+
+    # Attach a session, or detach the last one. A change flushes, so a dead
+    # owner's unread bytes never reach the next reader; attaching when
+    # already attached keeps the queue.
+    pub fn set_attached(self: @&Ldisc, on: bool)
+        if on == self.attached
+            return
+        self.attached = on
+        self.flush()
+
+    # Forget the queued bytes, the line being edited, an end of input, a
+    # pending interrupt and the echo (tcflush's TCIFLUSH). Overruns stay:
+    # they count since reset.
+    pub fn flush(self: @&Ldisc)
+        self.q_head = 0
+        self.q_tail = 0
+        self.q_count = 0
+        self.line_len = 0
+        self.eof = 0
+        self.intr = 0
+        self.echo_len = 0
 
     # Set the flags (unknown bits are dropped). Leaving canonical mode makes
     # a half-edited line readable as it stands; turning ISIG off drops an
@@ -137,6 +170,8 @@ impl Ldisc
     # One received byte. Returns 1 if it raised an interrupt (Ctrl-C under
     # ISIG), else 0.
     pub fn input(self: @&Ldisc, c: u8) -> i32
+        if not self.attached
+            return 0
         let flags: u32 = self.flags
         if (flags & TTY_ISIG) != 0 and c == CH_INTR
             self.line_len = 0

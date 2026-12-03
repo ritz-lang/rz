@@ -7,7 +7,12 @@
 # the PS/2 keyboard's IRQ 1, a USB keyboard's xHCI interrupt and its
 # repeat on the BSP tick) go through tty_console_input into the line
 # discipline (tty/ldisc.ritz); read(0) sleeps until it has something;
-# Ctrl-C kills the foreground process.
+# Ctrl-C kills the foreground process. The console's input belongs to init,
+# its first session, from boot: a key sent before init reads it is queued
+# for it, as on any terminal. A session that claims the console with
+# tty_attach (Prism, once its login is painted) flushes what was typed
+# before, so a key typed during the splash cannot reach the login; after a
+# session detaches, the devices' input is dropped until one attaches.
 #
 # Sleeping: read(0) disables interrupts, pulls whatever COM1's FIFO holds,
 # and if nothing is readable blocks in the scheduler (BLOCK_TTY,
@@ -40,9 +45,10 @@
 import io { disable_interrupts, enable_interrupts }
 import serial { serial_data_available, serial_read_byte_nonblock, serial_out_byte }
 import drivers.display.fbcon { fbcon_write }
+import drivers.virtio.input { virtio_input_discard }
 import ritzlib.strview { StrView }
 import tty.fg { tty_fg_is_current }
-import tty.restore { tty_restore_set_attrs, tty_restore_set_fg }
+import tty.restore { tty_restore_set_attrs, tty_restore_set_fg, tty_restore_set_attach }
 import ritzlib.option
 import ritzlib.result { Result }
 import syscall.errno { Errno }
@@ -65,7 +71,9 @@ pub fn tty_console_ldisc() -> *Ldisc
     @&g_ldisc
 
 # Cook the console's discipline at boot: a zeroed instance has no flags and
-# no counters. Called before the receive interrupt is enabled.
+# no counters. Called before the receive interrupt is enabled. The
+# discipline starts attached: input that arrives before init reads it is
+# init's, kept until it does.
 pub fn tty_console_init()
     g_ldisc.reset()
 
@@ -93,6 +101,10 @@ fn tty_console_send_echo()
 # true if the caller must send its EOI and call tty_console_irq_kill: a
 # process to kill for a Ctrl-C.
 pub fn tty_console_input(bytes: StrView, from_user: bool) -> bool
+    # No session owns the console: drop the bytes at the source, so nothing
+    # is queued for a later reader and no reader or poll is woken.
+    if not g_ldisc.is_attached()
+        return false
     for i in 0..bytes.len
         g_ldisc.input(bytes.get(i))
     tty_console_send_echo()
@@ -260,3 +272,17 @@ pub fn tty_console_set_fg(mode: u64, pid: u64) -> Result<(), Errno>
     let r: Result<(), Errno> = tty_restore_set_fg(mode, pid)
     enable_interrupts()
     r
+
+# tty_attach: the running session claims the console's input (on) or gives it
+# up, flushing what was typed so far: the queue and the virtio keyboard's
+# events. Saved for the caller's death (tty/restore.ritz).
+pub fn tty_console_attach(on: bool)
+    disable_interrupts()
+    tty_restore_set_attach(@&g_ldisc, on)
+    g_ldisc.flush()
+    virtio_input_discard()
+    enable_interrupts()
+
+# Whether a session owns the console's input: bytes and input events alike.
+pub fn tty_console_attached() -> bool
+    g_ldisc.is_attached()

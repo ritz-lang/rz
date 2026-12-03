@@ -33,7 +33,10 @@ RITZ_ROOT = Path(__file__).resolve().parent.parent.parent
 # applies it to a forked child before exec, through ritzlib.process.
 # sys_statx, sys_statfs and sys_umask (#5522) are coreutils' stat, df and
 # chmod/touch: the kernel's raw result, wrapped as Results by ritzlib.fs.
-PINS = {"out-param": (0, 10), "status-return": (0, 82)}  # #5300: pty/winsize syscall wrappers
+# tty_attach (sys_tty_attach, 110) is one more raw 0-or--errno wrapper: the
+# session's input attachment, which ritzlib.termsession sets on entering raw
+# mode.
+PINS = {"out-param": (0, 10), "status-return": (0, 83)}  # #5300: pty/winsize syscall wrappers
 
 
 def test_sys_c_shapes_only_go_down():

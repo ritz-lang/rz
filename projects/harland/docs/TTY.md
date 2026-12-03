@@ -9,8 +9,12 @@ the arrows.
 ## The path
 
 ```
-PS/2 keyboard -> i8042 IRQ 1 -> drivers/i8042/decode.ritz -> tty_console_input
-    -> console Ldisc (raw while Prism runs) -> Prism stdin
+COM1 IRQ 4 ----------\
+PS/2 keyboard -> i8042 IRQ 1 -> decode --+-> tty_console_input
+xHCI keyboard -> HID reports ------------/        |
+                                       attached? | no -> drop (below)
+                                                 v
+                          console Ldisc (raw while Prism runs) -> Prism stdin
     -> pump_shell (keys forwarded byte for byte, while the session scrolls)
     -> pty master write -> slave Ldisc -> rzsh's stdin -> the program
 ```
@@ -22,10 +26,57 @@ editor echoes it, so the echo comes back through the master and Prism draws
 it before Enter. A program the shell runs inherits the same slave, so a
 full-screen program draws into the session.
 
-`make -C projects/indium prism` attaches no virtio keyboard: the machine's
-PS/2 keyboard is the console's input device. `drivers/virtio/input.ritz`
-publishes events to userspace through `sys_input_poll`/`sys_input_read`; it
-is not on this path.
+## Input attachment: who owns the console
+
+`tty_console_input` is the console's one input event source: COM1's
+receive interrupt, the PS/2 keyboard and the USB HID keyboard all hand their
+bytes to it. It feeds a line discipline whose input is delivered to a reader
+only while that terminal is **attached** to a session.
+
+The console is **attached from boot**: its input belongs to init, the first
+session, so a key sent before init reads it waits in the queue for it, as on
+any terminal. The tier-1 boot relies on this: it injects a key as soon as the
+kernel's virtio keyboard is up, long before init asks for it.
+
+A session claims the console with `tty_attach(fd, 1)` (syscall 110) and gives
+it up with `tty_attach(fd, 0)`. Either call **flushes** what was typed before
+it (the discipline's queue and the virtio keyboard's records), so the session
+that claims the console starts clean. `ritzlib.termsession` claims it when it
+enters raw mode (`term_enter_raw` / `term_state_raw` on Harland), the point
+at which a program takes the terminal for input; `resume()` after a child
+re-enters raw mode without claiming, so typed-ahead input survives. Prism
+enters raw mode only after the splash has been replaced by the login, so the
+splash's keystrokes are flushed then and never reach the password field.
+
+While the console is detached, every byte that reaches the line discipline
+is dropped: not queued, not echoed and not counted as an overrun.
+
+The attachment belongs to the process that claims it and is released when
+that process dies. It is saved and unwound through the same LIFO stack as
+the terminal attributes and foreground (`tty/restore.ritz`), so `exit`, a
+Ctrl-C kill, a fault and the reaper all put back what the process changed;
+a refused attach changes nothing. Every attach and detach flushes the input,
+so a previous owner's unread bytes cannot leak to the next.
+
+A pseudo-terminal's slave is attached from creation: its input is the bytes
+its session writes to the master, which are deliberate, not device input that
+must be gated.
+
+The rule follows from what the queue is for. It protects a paste or a
+typed-ahead key from a reader that is momentarily busy, init at boot
+included. What it must not do is carry a keypress across a phase the user
+was not addressing into a prompt, so the program that paints the prompt
+flushes when it claims the terminal. That is why a password typed at the
+UEFI rainbow cannot turn into a login ten seconds later.
+
+A virtio keyboard (`drivers/virtio/input.ritz`) is not a byte source: it
+publishes key records through `sys_input_poll`/`sys_input_read`, and Prism
+reads those instead of stdin when the machine has one. The records belong to
+the console all the same. While it is detached, both syscalls drain the
+device and hand out nothing. Each attach or detach (`tty_console_attach`)
+drains what the device holds, as it flushes the discipline's queue. So a key
+typed at the splash cannot reach the login by either path, and a key sent
+before init reads it is init's.
 
 The decoder sends the bytes a US terminal sends. Letters, digits, Enter
 (CR), Tab and Backspace are one byte each; Ctrl+letter is the letter's low
@@ -87,14 +138,26 @@ same terminal, so the program's own editor sees the keys.
   and typing, Backspace and Delete edit at it, including mid-line.
 - `projects/ritz/ritz0/tests/test_harland_pty.py`: a pty's foreground, and
   ISIG turning `0x03` into an interrupt (and echoing `^C`).
+- `projects/ritz/ritz0/tests/test_harland_tty.py`: the line discipline's
+  attachment — attached from reset, so a key before the first read is kept;
+  a claiming session's flush drops what was typed before; input typed while
+  detached is dropped; detaching drops unread bytes — and the source-level
+  checks that the console is attached from boot, that COM1, PS/2 and xHCI
+  all feed `tty_console_input`, and that termsession claims on entering raw
+  mode but not on `resume()`.
+- `projects/harland/tools/test_tier1_boot.sh`: a key injected as soon as the
+  virtio keyboard is up reaches init's input check.
 - `projects/prism/test/test_term.ritz`: the terminal reads only the Shift
   scroll sequences, leaving plain Home/End to the program.
+- `projects/prism/test/test_session.ritz`: Up/Down recall and Ctrl-C
+  abandoning a line.
 - `projects/indium/tools/test_prism_boot.sh`: boots the real Prism image
-  and, in `prism_session.py`, types keys and requires them before Enter,
-  types `echo xyz`, presses Left twice, inserts an `a` and requires `xayz`,
-  runs `clear`, runs `sleep 100` then sends Ctrl-C and requires the prompt
-  back, then presses Up and requires the line recalled. It then runs
-  `ping 1.1.1.1` and, once a probe line shows, sends one Ctrl-C and
-  requires the prompt within five seconds: ping spends its time parked in
-  ShmWait on the network service, and a marked process stops that wait as
-  it stops a sleep.
+  and, in `prism_session.py`, types into the splash and requires a clean
+  login (nothing reached the password field), then types keys and requires
+  them before Enter, types `echo xyz`, presses Left twice, inserts an `a`
+  and requires `xayz`, runs `clear`, runs `sleep 100` then sends Ctrl-C and
+  requires the prompt back, then presses Up and requires the line recalled.
+  It then runs `ping 1.1.1.1` and, once a probe line shows, sends one
+  Ctrl-C and requires the prompt within five seconds: ping spends its time
+  parked in ShmWait on the network service, and a marked process stops that
+  wait as it stops a sleep.

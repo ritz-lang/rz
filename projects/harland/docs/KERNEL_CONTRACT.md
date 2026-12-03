@@ -263,6 +263,31 @@ fn sys_tty_setwinsize(fd: i32, ws: *Winsize) -> i32
 - **fd**: any pty end, or a console fd
 - **Returns**: 0, ENOTTY for any other fd, EFAULT for a bad `ws`
 
+#### SYS_TTY_ATTACH (110)
+
+```ritz
+# Attach the calling session to a terminal's input, or detach it (AGAST #5463)
+fn sys_tty_attach(fd: i32, on: i32) -> i32
+```
+
+- **on**: non-zero attaches the calling process as the console's input
+  owner; 0 detaches. Either call flushes the input typed so far: the line
+  discipline's queue and a virtio keyboard's records (`input_poll` /
+  `input_read`, 50 and 51). The console is attached from boot, so input that
+  arrives before init reads it is kept for init. While it is detached, the
+  bytes its devices send (COM1's IRQ 4, the PS/2 keyboard's IRQ 1, the xHCI
+  HID keyboard) are dropped at `tty_console_input`, not queued or echoed,
+  and the input syscalls drain the virtio keyboard and return nothing.
+  `ritzlib.termsession` attaches when a program enters raw mode, which is
+  when it takes the terminal for input. Prism does so only after painting
+  the login, so input typed during the splash or the UEFI hand-off is
+  flushed rather than waiting at the login.
+- A pty's slave is attached from creation: its input is the bytes its
+  session writes to the master, which are deliberate, so the call changes
+  nothing there.
+- **fd**: 0, 1 or 2 when it is not an open file, or any pty end
+- **Returns**: 0, ENOTTY for any other fd
+
 #### SYS_TTY_SETFG (16)
 
 ```ritz
@@ -283,11 +308,14 @@ fn sys_tty_setfg(fd: i32, mode: u64, pid: u64) -> i32
   TTY_FG_PID with pid 0, or for TTY_FG_CHILDREN before init starts
 
 **A setter's death restores** (AGAST #4958, `tty/restore.ritz`). The kernel
-saves the flags each `tty_setattr` replaced and the foreground each
-`tty_setfg` replaced, newest writer on top. When a process exits by any
+saves the flags each `tty_setattr` replaced, the foreground each
+`tty_setfg` replaced and the input attachment each `tty_attach` replaced,
+newest writer on top. When a process exits by any
 path (exit, a Ctrl-C's kill, a fault, PROC_REAP), each setting it wrote last
 goes back to what it replaced: an editor killed in raw mode leaves its shell
-a cooked console and the shell's own foreground. Nested setters unwind
+a cooked console and the shell's own foreground, and a session that attached
+a detached console hands it back unattached, so the next phase drops keys
+rather than receiving them. Nested setters unwind
 newest first; a setting someone wrote after the dead process stands, and
 goes back to before both when that writer dies. A process that wrote back
 the value it replaced (restored itself) is not restored again.
