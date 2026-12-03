@@ -35,6 +35,8 @@ RUNS = {
     # The same sources through ritz0's typed-pointer dialect (#5038).
     "hello0": (["ritz0/hello.ll"], 30),
     "intrin_run0": (["ritz0/intrin_run.ll"], 1),
+    # Hex float literals: a double bit pattern at a float's type too (#5555).
+    "hexfloat": (["hosted/hexfloat.ll"], 125),
 }
 # Each ritz0 entry and the ritz1 entry built from the same source.
 RITZ0_TWINS = {"hello0": "hello", "intrin_run0": "intrin_run"}
@@ -59,7 +61,7 @@ FREESTANDING = {
 # win64_a/win64_b the same for the Win64 ABI UEFI objects use.
 # ritz0/*: the dialect every ritz0 freestanding build hands rllvm (#5038).
 REQUIRED = {"hosted/abi_a.ll", "hosted/abi_b.ll",
-            "hosted/win64_a.ll", "hosted/win64_b.ll",
+            "hosted/win64_a.ll", "hosted/win64_b.ll", "hosted/hexfloat.ll",
             *(e.rel for e in c.entries() if e.rel.startswith("ritz0/"))}
 LINUX_SHIM = "hosted/shim.ll"
 HARLAND_SHIM = "freestanding/harland_start.ll"
@@ -184,7 +186,7 @@ def test_oracle_ritz0_twin_runs_alike(oracle_runs, name):
     assert oracle_runs[name] == oracle_runs[RITZ0_TWINS[name]]
 
 
-@pytest.mark.parametrize("name", ["hello", "intrin_run", "asm_run", *RITZ0_TWINS])
+@pytest.mark.parametrize("name", ["hello", "intrin_run", "asm_run", "hexfloat", *RITZ0_TWINS])
 def test_rllvm_run_matches_oracle(build, oracle_runs, rllvm, tmp_path, name):
     objs = [rllvm_compile(rllvm, rel, tmp_path) for rel in RUNS[name][0]]
     assert c.run(build.hosted(objs, f"{name}.rllvm")) == oracle_runs[name]
