@@ -1,0 +1,622 @@
+# Prism v2 - display protocol wire format
+#
+# The control channel between a client and prismd: one framed message per
+# channel send, at most 4096 bytes. Pixels never travel here; a buffer's
+# pixels are shared memory and a message names it by id.
+#
+# Frame layout. Every integer is little-endian. A boolean is one byte, 0 or
+# 1, and anything else is refused. A string is a u32 byte length and that
+# many UTF-8 bytes; a decoded string is a StrView into the frame. A Rect is
+# i32 x, i32 y, u32 width, u32 height.
+#
+#   op: u8
+#   body: the fields in the order listed on each variant below
+#
+# Client messages (docs/ARCHITECTURE_V2.md "Client -> server"):
+#
+#   Connect        u32 version
+#   CreateSurface  u32 surface, str app_id, str title, u8 role,
+#                  u32 width, u32 height
+#   DestroySurface u32 surface
+#   Attach         u32 surface, u32 buffer, u32 damage_count,
+#                  Rect[damage_count], u32 serial
+#   Commit         u32 surface
+#   AckConfigure   u32 surface, u32 serial
+#   SetTitle       u32 surface, str title
+#   SetAppId       u32 surface, str app_id
+#   SetLayer       u32 surface, u32 layer
+#   LaunchReply    u32 request, u32 pid
+#
+# Server messages ("Server -> client"):
+#
+#   Welcome        u32 client_id, str seat
+#   CreateBuffer   u32 buffer, u32 width, u32 height, u32 stride
+#   Configure      u32 surface, u32 width, u32 height, u32 scale, u32 serial
+#   FrameCallback  u32 surface, u32 serial
+#   BufferRelease  u32 buffer
+#   Focus          u32 surface, bool focused
+#   Close          u32 surface
+#   Key            u32 code, u32 mods, bool pressed, bool repeat
+#   Pointer        i32 x, i32 y, u32 buttons, i32 axis
+#   SurfaceEnter   u32 surface
+#   SurfaceLeave   u32 surface
+#   GrabChord      u32 action, u32 mods
+#   SessionState   bool attached
+#
+# CreateSurface carries the client-chosen surface id: every later message
+# names a surface, and the server has no separate reply to assign one.
+# CreateBuffer is the message the transport section describes as "the buffer
+# id and geometry over the control channel"; the message list omits it.
+
+import ritzlib.endian {
+    endian_read_u32_le, endian_write_u32_le,
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView, strview_from_ptr }
+import types.rect { Rect }
+
+# The version Connect announces.
+pub const PROTOCOL_VERSION: u32 = 1
+
+# The control channel's message size (docs/ARCHITECTURE_V2.md, Transport).
+pub const MAX_CONTROL_MESSAGE: i64 = 4096
+
+# The longest app id, title or seat a message carries.
+pub const MAX_TEXT_BYTES: i64 = 256
+
+# The most damage rectangles one Attach may carry.
+pub const MAX_DAMAGE_RECTS: i64 = 64
+
+const OP_CONNECT: u8 = 1
+const OP_CREATE_SURFACE: u8 = 2
+const OP_DESTROY_SURFACE: u8 = 3
+const OP_ATTACH: u8 = 4
+const OP_COMMIT: u8 = 5
+const OP_ACK_CONFIGURE: u8 = 6
+const OP_SET_TITLE: u8 = 7
+const OP_SET_APP_ID: u8 = 8
+const OP_SET_LAYER: u8 = 9
+const OP_LAUNCH_REPLY: u8 = 10
+
+const OP_WELCOME: u8 = 1
+const OP_CREATE_BUFFER: u8 = 2
+const OP_CONFIGURE: u8 = 3
+const OP_FRAME_CALLBACK: u8 = 4
+const OP_BUFFER_RELEASE: u8 = 5
+const OP_FOCUS: u8 = 6
+const OP_CLOSE: u8 = 7
+const OP_KEY: u8 = 8
+const OP_POINTER: u8 = 9
+const OP_SURFACE_ENTER: u8 = 10
+const OP_SURFACE_LEAVE: u8 = 11
+const OP_GRAB_CHORD: u8 = 12
+const OP_SESSION_STATE: u8 = 13
+
+const RECT_WIRE_BYTES: i64 = 16
+
+# Why a frame is not a message.
+pub enum ProtocolError
+    Truncated                    # a field runs past the frame
+    UnknownOp(u8)                # the first byte is no operation
+    BadRole(u8)                  # a role byte outside Role
+    BadBool(u8)                  # a boolean byte other than 0 or 1
+    TooManyDamageRects(u32)      # above MAX_DAMAGE_RECTS
+    TextTooLong                  # a string above MAX_TEXT_BYTES
+    MessageTooLong               # the encoded frame exceeds the channel
+    TrailingBytes                # the frame has bytes after the message
+
+# A surface's role (docs/ARCHITECTURE_V2.md, Roles), as the wire spells it.
+pub enum Role: u8
+    Toplevel = 1
+    Fullscreen = 2
+    Popup = 3
+    Layer = 4
+    Cursor = 5
+
+impl Role
+    # The role a wire byte names, or None.
+    pub fn from(raw: u8) -> Option<Role>
+        match raw
+            1 => Some(Role.Toplevel)
+            2 => Some(Role.Fullscreen)
+            3 => Some(Role.Popup)
+            4 => Some(Role.Layer)
+            5 => Some(Role.Cursor)
+            _ => None
+
+# --- Client -> server ---
+
+# Announces the protocol version; Welcome answers it.
+pub struct Connect
+    version: u32
+
+# Asks for a surface with a client-chosen id and its first size.
+pub struct CreateSurface
+    surface: u32                # the client-chosen id later messages use
+    app_id: StrView
+    title: StrView
+    role: Role
+    width: u32
+    height: u32
+
+# The buffer and damage a client commits to a surface.
+pub struct Attach
+    surface: u32
+    buffer: u32
+    damage: Vec<Rect>           # surface-local areas the commit changed
+    serial: u32                 # the commit serial FrameCallback echoes
+
+# The client accepted a Configure at that serial.
+pub struct AckConfigure
+    surface: u32
+    serial: u32
+
+# Changes a surface's title.
+pub struct SetTitle
+    surface: u32
+    title: StrView
+
+# Changes a surface's app id.
+pub struct SetAppId
+    surface: u32
+    app_id: StrView
+
+# Changes a surface's layer.
+pub struct SetLayer
+    surface: u32
+    layer: u32
+
+# Answers a launch request with the new process's pid.
+pub struct LaunchReply
+    request: u32
+    pid: u32
+
+# One message a client sends to prismd.
+pub enum ClientMessage
+    Connect(Connect)
+    CreateSurface(CreateSurface)
+    DestroySurface(u32)
+    Attach(Attach)
+    Commit(u32)
+    AckConfigure(AckConfigure)
+    SetTitle(SetTitle)
+    SetAppId(SetAppId)
+    SetLayer(SetLayer)
+    LaunchReply(LaunchReply)
+
+# --- Server -> client ---
+
+# Accepts the connection and names the client's seat.
+pub struct Welcome
+    client_id: u32
+    seat: StrView               # into the frame it was decoded from
+
+# Grants a shared-memory buffer's id, size and stride.
+pub struct CreateBuffer
+    buffer: u32
+    width: u32
+    height: u32
+    stride: u32
+
+# The size and scale the compositor chose for a surface.
+pub struct Configure
+    surface: u32
+    width: u32
+    height: u32
+    scale: u32
+    serial: u32
+
+# The commit serial of a frame the compositor has sampled.
+pub struct FrameCallback
+    surface: u32
+    serial: u32
+
+# A surface gained or lost keyboard focus.
+pub struct Focus
+    surface: u32
+    focused: bool
+
+# One key transition.
+pub struct Key
+    code: u32
+    mods: u32
+    pressed: bool
+    repeat: bool
+
+# Pointer motion, a button change or a wheel axis.
+pub struct Pointer
+    x: i32
+    y: i32
+    buttons: u32
+    axis: i32
+
+# A key chord the WM's grab table consumed.
+pub struct GrabChord
+    action: u32
+    mods: u32
+
+# One message prismd sends to a client.
+pub enum ServerMessage
+    Welcome(Welcome)
+    CreateBuffer(CreateBuffer)
+    Configure(Configure)
+    FrameCallback(FrameCallback)
+    BufferRelease(u32)
+    Focus(Focus)
+    Close(u32)
+    Key(Key)
+    Pointer(Pointer)
+    SurfaceEnter(u32)
+    SurfaceLeave(u32)
+    GrabChord(GrabChord)
+    SessionState(bool)
+
+# --- Encoding ---
+
+struct Writer
+    buf: [u8]                   # the caller's frame, capped at the channel size
+    at: i64
+
+impl Writer
+    fn ensure(self: @&Writer, n: i64) -> Result<(), ProtocolError>
+        if n < 0 or self.at > self.buf.len - n
+            return Err(ProtocolError.MessageTooLong)
+        Ok(())
+
+    fn put_u8(self: @&Writer, v: u8) -> Result<(), ProtocolError>
+        self.ensure(1)?
+        self.buf[self.at] = v
+        self.at += 1
+        Ok(())
+
+    fn put_u32(self: @&Writer, v: u32) -> Result<(), ProtocolError>
+        self.ensure(4)?
+        endian_write_u32_le(self.buf, self.at, v)
+        self.at += 4
+        Ok(())
+
+    fn put_i32(self: @&Writer, v: i32) -> Result<(), ProtocolError>
+        self.put_u32(v as u32)
+
+    fn put_bool(self: @&Writer, v: bool) -> Result<(), ProtocolError>
+        let raw: u8 = if v then 1 else 0
+        self.put_u8(raw)
+
+    fn put_text(self: @&Writer, sv: StrView) -> Result<(), ProtocolError>
+        if sv.len > MAX_TEXT_BYTES
+            return Err(ProtocolError.TextTooLong)
+        self.ensure(sv.len)?
+        self.put_u32(sv.len as u32)?
+        for i in 0..sv.len
+            self.buf[self.at + i] = sv.get(i)
+        self.at += sv.len
+        Ok(())
+
+    fn put_rect(self: @&Writer, r: Rect) -> Result<(), ProtocolError>
+        self.put_i32(r.x)?
+        self.put_i32(r.y)?
+        self.put_u32(r.width)?
+        self.put_u32(r.height)?
+        Ok(())
+
+# A writer over `out`, limited to one channel message.
+fn writer_new(out: [u8]) -> Writer
+    let limit: i64 = if out.len < MAX_CONTROL_MESSAGE then out.len else MAX_CONTROL_MESSAGE
+    Writer { buf: out.to(limit), at: 0 }
+
+# The frame `msg` encodes to, written into `out`; its length.
+pub fn client_encode(msg: ClientMessage, out: [u8]) -> Result<i64, ProtocolError>
+    var w: Writer = writer_new(out)
+    match msg
+        ClientMessage.Connect(c) =>
+            w.put_u8(OP_CONNECT)?
+            w.put_u32(c.version)?
+        ClientMessage.CreateSurface(c) =>
+            w.put_u8(OP_CREATE_SURFACE)?
+            w.put_u32(c.surface)?
+            w.put_text(c.app_id)?
+            w.put_text(c.title)?
+            w.put_u8(c.role as u8)?
+            w.put_u32(c.width)?
+            w.put_u32(c.height)?
+        ClientMessage.DestroySurface(surface) =>
+            w.put_u8(OP_DESTROY_SURFACE)?
+            w.put_u32(surface)?
+        ClientMessage.Attach(a) =>
+            if a.damage.len() > MAX_DAMAGE_RECTS
+                return Err(ProtocolError.TooManyDamageRects(a.damage.len() as u32))
+            w.put_u8(OP_ATTACH)?
+            w.put_u32(a.surface)?
+            w.put_u32(a.buffer)?
+            w.put_u32(a.damage.len() as u32)?
+            for r in a.damage
+                w.put_rect(r)?
+            w.put_u32(a.serial)?
+        ClientMessage.Commit(surface) =>
+            w.put_u8(OP_COMMIT)?
+            w.put_u32(surface)?
+        ClientMessage.AckConfigure(a) =>
+            w.put_u8(OP_ACK_CONFIGURE)?
+            w.put_u32(a.surface)?
+            w.put_u32(a.serial)?
+        ClientMessage.SetTitle(t) =>
+            w.put_u8(OP_SET_TITLE)?
+            w.put_u32(t.surface)?
+            w.put_text(t.title)?
+        ClientMessage.SetAppId(s) =>
+            w.put_u8(OP_SET_APP_ID)?
+            w.put_u32(s.surface)?
+            w.put_text(s.app_id)?
+        ClientMessage.SetLayer(l) =>
+            w.put_u8(OP_SET_LAYER)?
+            w.put_u32(l.surface)?
+            w.put_u32(l.layer)?
+        ClientMessage.LaunchReply(r) =>
+            w.put_u8(OP_LAUNCH_REPLY)?
+            w.put_u32(r.request)?
+            w.put_u32(r.pid)?
+    Ok(w.at)
+
+# The frame `msg` encodes to, written into `out`; its length.
+pub fn server_encode(msg: ServerMessage, out: [u8]) -> Result<i64, ProtocolError>
+    var w: Writer = writer_new(out)
+    match msg
+        ServerMessage.Welcome(m) =>
+            w.put_u8(OP_WELCOME)?
+            w.put_u32(m.client_id)?
+            w.put_text(m.seat)?
+        ServerMessage.CreateBuffer(b) =>
+            w.put_u8(OP_CREATE_BUFFER)?
+            w.put_u32(b.buffer)?
+            w.put_u32(b.width)?
+            w.put_u32(b.height)?
+            w.put_u32(b.stride)?
+        ServerMessage.Configure(c) =>
+            w.put_u8(OP_CONFIGURE)?
+            w.put_u32(c.surface)?
+            w.put_u32(c.width)?
+            w.put_u32(c.height)?
+            w.put_u32(c.scale)?
+            w.put_u32(c.serial)?
+        ServerMessage.FrameCallback(f) =>
+            w.put_u8(OP_FRAME_CALLBACK)?
+            w.put_u32(f.surface)?
+            w.put_u32(f.serial)?
+        ServerMessage.BufferRelease(buffer) =>
+            w.put_u8(OP_BUFFER_RELEASE)?
+            w.put_u32(buffer)?
+        ServerMessage.Focus(f) =>
+            w.put_u8(OP_FOCUS)?
+            w.put_u32(f.surface)?
+            w.put_bool(f.focused)?
+        ServerMessage.Close(surface) =>
+            w.put_u8(OP_CLOSE)?
+            w.put_u32(surface)?
+        ServerMessage.Key(k) =>
+            w.put_u8(OP_KEY)?
+            w.put_u32(k.code)?
+            w.put_u32(k.mods)?
+            w.put_bool(k.pressed)?
+            w.put_bool(k.repeat)?
+        ServerMessage.Pointer(p) =>
+            w.put_u8(OP_POINTER)?
+            w.put_i32(p.x)?
+            w.put_i32(p.y)?
+            w.put_u32(p.buttons)?
+            w.put_i32(p.axis)?
+        ServerMessage.SurfaceEnter(surface) =>
+            w.put_u8(OP_SURFACE_ENTER)?
+            w.put_u32(surface)?
+        ServerMessage.SurfaceLeave(surface) =>
+            w.put_u8(OP_SURFACE_LEAVE)?
+            w.put_u32(surface)?
+        ServerMessage.GrabChord(g) =>
+            w.put_u8(OP_GRAB_CHORD)?
+            w.put_u32(g.action)?
+            w.put_u32(g.mods)?
+        ServerMessage.SessionState(attached) =>
+            w.put_u8(OP_SESSION_STATE)?
+            w.put_bool(attached)?
+    Ok(w.at)
+
+# --- Decoding ---
+
+struct Reader
+    buf: [u8]
+    at: i64
+
+impl Reader
+    fn read_u8(self: @&Reader) -> Result<u8, ProtocolError>
+        if self.at >= self.buf.len
+            return Err(ProtocolError.Truncated)
+        let v: u8 = self.buf[self.at]
+        self.at += 1
+        Ok(v)
+
+    fn read_u32(self: @&Reader) -> Result<u32, ProtocolError>
+        if self.at > self.buf.len - 4
+            return Err(ProtocolError.Truncated)
+        let v: u32 = endian_read_u32_le(self.buf, self.at)
+        self.at += 4
+        Ok(v)
+
+    fn read_i32(self: @&Reader) -> Result<i32, ProtocolError>
+        Ok(self.read_u32()? as i32)
+
+    fn read_bool(self: @&Reader) -> Result<bool, ProtocolError>
+        let raw: u8 = self.read_u8()?
+        match raw
+            0 => Ok(false)
+            1 => Ok(true)
+            _ => Err(ProtocolError.BadBool(raw))
+
+    fn read_text(self: @&Reader) -> Result<StrView, ProtocolError>
+        let n: i64 = self.read_u32()? as i64
+        if n > MAX_TEXT_BYTES
+            return Err(ProtocolError.TextTooLong)
+        if n > self.buf.len - self.at
+            return Err(ProtocolError.Truncated)
+        let start: i64 = self.at
+        self.at += n
+        let bytes: [u8] = self.buf[start..self.at]
+        Ok(strview_from_ptr(bytes.as_ptr(), n))
+
+    fn read_rect(self: @&Reader) -> Result<Rect, ProtocolError>
+        let x: i32 = self.read_i32()?
+        let y: i32 = self.read_i32()?
+        let width: u32 = self.read_u32()?
+        let height: u32 = self.read_u32()?
+        Ok(Rect.new(x, y, width, height))
+
+    fn done(self: @Reader) -> bool
+        self.at == self.buf.len
+
+# The message `frame` encodes, or why it is not one.
+pub fn client_decode(frame: [u8]) -> Result<ClientMessage, ProtocolError>
+    var r: Reader = Reader { buf: frame, at: 0 }
+    let op: u8 = r.read_u8()?
+    let msg: ClientMessage = match op
+        OP_CONNECT =>
+            ClientMessage.Connect(Connect { version: r.read_u32()? })
+        OP_CREATE_SURFACE =>
+            let surface: u32 = r.read_u32()?
+            let app_id: StrView = r.read_text()?
+            let title: StrView = r.read_text()?
+            let raw_role: u8 = r.read_u8()?
+            let role: Role = match Role.from(raw_role)
+                Some(x) => x
+                None => return Err(ProtocolError.BadRole(raw_role))
+            let width: u32 = r.read_u32()?
+            let height: u32 = r.read_u32()?
+            ClientMessage.CreateSurface(CreateSurface {
+                surface: surface,
+                app_id: app_id,
+                title: title,
+                role: role,
+                width: width,
+                height: height,
+            })
+        OP_DESTROY_SURFACE =>
+            ClientMessage.DestroySurface(r.read_u32()?)
+        OP_ATTACH =>
+            let surface: u32 = r.read_u32()?
+            let buffer: u32 = r.read_u32()?
+            let count: u32 = r.read_u32()?
+            if count as i64 > MAX_DAMAGE_RECTS
+                return Err(ProtocolError.TooManyDamageRects(count))
+            let left: i64 = r.buf.len - r.at
+            if left < (count as i64) * RECT_WIRE_BYTES
+                return Err(ProtocolError.Truncated)
+            var damage: Vec<Rect> = vec_new<Rect>()
+            for _ in 0..count as i64
+                damage.push(r.read_rect()?)
+            ClientMessage.Attach(Attach {
+                surface: surface,
+                buffer: buffer,
+                damage: damage,
+                serial: r.read_u32()?,
+            })
+        OP_COMMIT =>
+            ClientMessage.Commit(r.read_u32()?)
+        OP_ACK_CONFIGURE =>
+            ClientMessage.AckConfigure(AckConfigure {
+                surface: r.read_u32()?,
+                serial: r.read_u32()?,
+            })
+        OP_SET_TITLE =>
+            ClientMessage.SetTitle(SetTitle {
+                surface: r.read_u32()?,
+                title: r.read_text()?,
+            })
+        OP_SET_APP_ID =>
+            ClientMessage.SetAppId(SetAppId {
+                surface: r.read_u32()?,
+                app_id: r.read_text()?,
+            })
+        OP_SET_LAYER =>
+            ClientMessage.SetLayer(SetLayer {
+                surface: r.read_u32()?,
+                layer: r.read_u32()?,
+            })
+        OP_LAUNCH_REPLY =>
+            ClientMessage.LaunchReply(LaunchReply {
+                request: r.read_u32()?,
+                pid: r.read_u32()?,
+            })
+        _ =>
+            return Err(ProtocolError.UnknownOp(op))
+    if not r.done()
+        return Err(ProtocolError.TrailingBytes)
+    Ok(msg)
+
+# The message `frame` encodes, or why it is not one.
+pub fn server_decode(frame: [u8]) -> Result<ServerMessage, ProtocolError>
+    var r: Reader = Reader { buf: frame, at: 0 }
+    let op: u8 = r.read_u8()?
+    let msg: ServerMessage = match op
+        OP_WELCOME =>
+            ServerMessage.Welcome(Welcome {
+                client_id: r.read_u32()?,
+                seat: r.read_text()?,
+            })
+        OP_CREATE_BUFFER =>
+            ServerMessage.CreateBuffer(CreateBuffer {
+                buffer: r.read_u32()?,
+                width: r.read_u32()?,
+                height: r.read_u32()?,
+                stride: r.read_u32()?,
+            })
+        OP_CONFIGURE =>
+            ServerMessage.Configure(Configure {
+                surface: r.read_u32()?,
+                width: r.read_u32()?,
+                height: r.read_u32()?,
+                scale: r.read_u32()?,
+                serial: r.read_u32()?,
+            })
+        OP_FRAME_CALLBACK =>
+            ServerMessage.FrameCallback(FrameCallback {
+                surface: r.read_u32()?,
+                serial: r.read_u32()?,
+            })
+        OP_BUFFER_RELEASE =>
+            ServerMessage.BufferRelease(r.read_u32()?)
+        OP_FOCUS =>
+            ServerMessage.Focus(Focus {
+                surface: r.read_u32()?,
+                focused: r.read_bool()?,
+            })
+        OP_CLOSE =>
+            ServerMessage.Close(r.read_u32()?)
+        OP_KEY =>
+            ServerMessage.Key(Key {
+                code: r.read_u32()?,
+                mods: r.read_u32()?,
+                pressed: r.read_bool()?,
+                repeat: r.read_bool()?,
+            })
+        OP_POINTER =>
+            ServerMessage.Pointer(Pointer {
+                x: r.read_i32()?,
+                y: r.read_i32()?,
+                buttons: r.read_u32()?,
+                axis: r.read_i32()?,
+            })
+        OP_SURFACE_ENTER =>
+            ServerMessage.SurfaceEnter(r.read_u32()?)
+        OP_SURFACE_LEAVE =>
+            ServerMessage.SurfaceLeave(r.read_u32()?)
+        OP_GRAB_CHORD =>
+            ServerMessage.GrabChord(GrabChord {
+                action: r.read_u32()?,
+                mods: r.read_u32()?,
+            })
+        OP_SESSION_STATE =>
+            ServerMessage.SessionState(r.read_bool()?)
+        _ =>
+            return Err(ProtocolError.UnknownOp(op))
+    if not r.done()
+        return Err(ProtocolError.TrailingBytes)
+    Ok(msg)
