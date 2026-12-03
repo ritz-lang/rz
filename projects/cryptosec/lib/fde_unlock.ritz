@@ -1,0 +1,213 @@
+# lib/fde_unlock.ritz - the unlock client's key schedule and passphrase entry.
+#
+# FULL_DISK_ENCRYPTION.md, "Key hierarchy":
+#
+#   passphrase --Argon2id(slot salt, slot cost)--> KEK
+#   KEK --ChaCha20-Poly1305 open of the slot--> master key
+#   master key --HKDF-SHA256(volume uuid, "fde-v1")--> cipher key
+#
+# The header parser (`fde_header`) decoded the slot and built the associated
+# data the tag binds; this module derives the KEK from the passphrase and the
+# slot's stored cost, opens the slot, and derives the cipher key. It never
+# reads a device. The passphrase, the KEK and the master key are wiped on
+# every path, success or failure.
+#
+# The unlock client is the only user of `Passphrase` and `retry_delay_ms`:
+# the entry state machine is here so a host test drives it with no keyboard,
+# and the retry policy takes no passphrase input, so a delay cannot leak how
+# long the passphrase was.
+
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+
+import argon2 { Argon2Inputs, Argon2Params, Argon2Error }
+import fde_header { Header, HeaderError, KdfParams, Keyslot, MasterKey, keyslot_open }
+import hkdf { Hkdf }
+
+# The largest passphrase the client accepts. The slot's KDF cost is the real
+# defence; this bound keeps a runaway buffer out of the entry loop.
+pub const MAX_PASSPHRASE_BYTES: i64 = 128
+
+# The KEK and cipher key sizes the v1 layout fixes.
+const KEK_BYTES: i64 = 32
+const CIPHER_KEY_BYTES: i64 = 32
+
+# The HKDF-Expand label that binds the cipher key to this scheme. A later
+# scheme adds a label rather than reuse this one.
+const HKDF_LABEL: [6]u8 = ['f', 'd', 'e', '-', 'v', '1']
+
+# Retry backoff: the first failure waits RETRY_BASE_MS, each further failure
+# doubles it, and it stops at RETRY_MAX_MS. `retry_delay_ms` reads only the
+# failure count, never the passphrase.
+pub const RETRY_BASE_MS: i64 = 1000
+pub const RETRY_MAX_MS: i64 = 30000
+
+# Why the client could not produce a cipher key. Every variant is a case the
+# caller reports; none carries a secret.
+pub enum UnlockError
+    # The passphrase is empty.
+    PassphraseEmpty
+    # The passphrase is longer than MAX_PASSPHRASE_BYTES; the length typed.
+    PassphraseTooLong(i64)
+    # Argon2id refused the input the slot asks for.
+    Kdf(Argon2Error)
+    # The slot's tag did not verify under the KEK: wrong passphrase, or a
+    # header field the tag binds was edited.
+    WrongPassphrase
+    # The slot, or a key's copy, failed for a reason retrying cannot fix.
+    Header(HeaderError)
+    # A destination for a key was not exactly the key's size.
+    WrongKeySize(i64)
+
+impl UnlockError
+    # Stable text for the client's console. The wrong-passphrase case is
+    # deliberately the same for an empty, wrong or edited slot: the caller
+    # retries, and the screen says only that the key did not open.
+    pub fn message(self: UnlockError) -> StrView
+        match self
+            UnlockError.PassphraseEmpty => "no passphrase"
+            UnlockError.PassphraseTooLong(_) => "passphrase is too long"
+            UnlockError.Kdf(e) => e.message()
+            UnlockError.WrongPassphrase => "wrong passphrase"
+            UnlockError.Header(e) => e.message()
+            UnlockError.WrongKeySize(_) => "a key buffer is the wrong size"
+
+# The passphrase as it is typed: a fixed buffer, one byte per key, with the
+# last byte rubbed out by Backspace. Wiped when the value goes out of scope.
+pub struct Passphrase
+    bytes: [MAX_PASSPHRASE_BYTES]u8
+    len: i64
+
+impl Passphrase
+    # An empty passphrase.
+    pub fn new() -> Passphrase
+        Passphrase { bytes: [0; MAX_PASSPHRASE_BYTES], len: 0 }
+
+    # Append one byte; Err(PassphraseTooLong) past the buffer's end.
+    pub fn push(self: @&Passphrase, b: u8) -> Result<(), UnlockError>
+        if self.len >= MAX_PASSPHRASE_BYTES
+            return Err(UnlockError.PassphraseTooLong(self.len + 1))
+        self.bytes[self.len] = b
+        self.len += 1
+        Ok(())
+
+    # Drop the last byte; false when there is none.
+    pub fn backspace(self: @&Passphrase) -> bool
+        if self.len == 0
+            return false
+        self.len -= 1
+        self.bytes[self.len] = 0
+        true
+
+    # The bytes typed so far.
+    pub fn len(self: @Passphrase) -> i64
+        self.len
+
+    # True when nothing has been typed.
+    pub fn is_empty(self: @Passphrase) -> bool
+        self.len == 0
+
+    # The typed bytes as a view into this Passphrase, which must outlive the
+    # view. Err(PassphraseEmpty) when there is nothing to check.
+    pub fn finish(self: @Passphrase) -> Result<Span<u8>, UnlockError>
+        if self.len == 0
+            return Err(UnlockError.PassphraseEmpty)
+        let all: Span<u8> = @self.bytes
+        Ok(all.slice(0, self.len))
+
+impl Drop for Passphrase
+    fn drop(self: @&Passphrase)
+        let all: Span<u8> = @self.bytes
+        all.secure_zero()
+
+pub struct CipherKey
+    bytes: [CIPHER_KEY_BYTES]u8
+
+impl Drop for CipherKey
+    fn drop(self: @&CipherKey)
+        let view: Span<u8> = @self.bytes
+        view.secure_zero()
+
+impl CipherKey
+    # Copy the cipher key into `dst`, which must be CIPHER_KEY_BYTES long.
+    pub fn copy_to(self: @CipherKey, dst: Span<u8>) -> Result<(), UnlockError>
+        if dst.len != CIPHER_KEY_BYTES
+            return Err(UnlockError.WrongKeySize(dst.len))
+        for i in 0..CIPHER_KEY_BYTES
+            dst[i] = self.bytes[i]
+        Ok(())
+
+# The KEK the passphrase and the slot's stored Argon2id cost derive. The
+# caller wipes the returned bytes; nothing here keeps them.
+fn derive_kek(passphrase: Span<u8>, salt: [16]u8,
+              cost: KdfParams) -> Result<[KEK_BYTES]u8, UnlockError>
+    let salt_view: Span<u8> = @salt
+    let base: Argon2Params = Argon2Params.new()
+    let with_memory: Argon2Params = base.with_memory_kib(cost.memory_kib())
+    let with_passes: Argon2Params = with_memory.with_passes(cost.passes())
+    let params: Argon2Params = with_passes.with_lanes(cost.lanes())
+    let inputs: Argon2Inputs = Argon2Inputs.new(passphrase, salt_view)
+    match inputs.derive_key(@params)
+        Ok(kek) => Ok(kek)
+        Err(e) => Err(UnlockError.Kdf(e))
+
+# The cipher key from the master key and the volume UUID. The UUID is the
+# HKDF salt, so a master key lifted to another volume derives another key.
+fn derive_cipher_key(master: @MasterKey,
+                     volume_uuid: [16]u8) -> Result<CipherKey, UnlockError>
+    var master_bytes: [32]u8 = [0; 32]
+    match master.copy_to(@master_bytes)
+        Ok(_) => pass
+        Err(e) => return Err(UnlockError.Header(e))
+    let master_view: Span<u8> = @master_bytes
+    defer master_view.secure_zero()
+    let uuid_view: Span<u8> = @volume_uuid
+    let prk = Hkdf.extract(uuid_view, master_view)
+    var out: [CIPHER_KEY_BYTES]u8 = [0; CIPHER_KEY_BYTES]
+    let out_view: Span<u8> = @out
+    let label: [6]u8 = HKDF_LABEL
+    let label_view: Span<u8> = @label
+    match prk.expand_into(label_view, out_view)
+        Ok(_) => Ok(CipherKey { bytes: out })
+        Err(_) => Err(UnlockError.Header(HeaderError.CryptoRefused))
+
+# The whole schedule: validate the passphrase, read slot `index` of
+# `header`, derive the KEK from its stored cost, open it, and derive the
+# cipher key bound to the volume. `passphrase` is a view the caller owns;
+# this function never keeps it. The KEK is wiped before returning and the
+# master key when its value goes out of scope, so the only secret that
+# leaves is the cipher key.
+pub fn unlock(passphrase: Span<u8>, header: @Header,
+              index: i64) -> Result<CipherKey, UnlockError>
+    if passphrase.len == 0
+        return Err(UnlockError.PassphraseEmpty)
+    if passphrase.len > MAX_PASSPHRASE_BYTES
+        return Err(UnlockError.PassphraseTooLong(passphrase.len))
+    let slot: Keyslot = match header.slot(index)
+        Some(s) => s
+        None => return Err(UnlockError.Header(HeaderError.SlotIndexOutOfRange(index)))
+    let kek: [KEK_BYTES]u8 = derive_kek(passphrase, slot.salt(), slot.params())?
+    let kek_view: Span<u8> = @kek
+    defer kek_view.secure_zero()
+    let opened: Result<MasterKey, HeaderError> = keyslot_open(kek, index, header, @slot)
+    match opened
+        Ok(master) => derive_cipher_key(@master, header.volume_uuid())
+        Err(e) =>
+            match e
+                SlotAuthenticationFailed => Err(UnlockError.WrongPassphrase)
+                _ => Err(UnlockError.Header(e))
+
+# The wait before the next attempt after `failed_attempts` consecutive
+# failures: 0 before any failure, then RETRY_BASE_MS doubling to
+# RETRY_MAX_MS. It takes no passphrase, so the wait cannot say how long the
+# last one was.
+pub fn retry_delay_ms(failed_attempts: i64) -> i64
+    if failed_attempts <= 0
+        return 0
+    var delay: i64 = RETRY_BASE_MS
+    var seen: i64 = 1
+    while seen < failed_attempts and delay < RETRY_MAX_MS
+        delay = delay * 2
+        seen += 1
+    if delay > RETRY_MAX_MS then RETRY_MAX_MS else delay

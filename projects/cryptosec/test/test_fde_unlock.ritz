@@ -1,0 +1,358 @@
+# test/test_fde_unlock.ritz - the unlock client's key schedule and entry.
+#
+# A slot is sealed the way a formatter seals one, with real Argon2id and the
+# header codec's own `keyslot_seal`, and then opened through the client's
+# `unlock`. The wrong-passphrase case is the E2 gate: it must return a named
+# error, not trap.
+
+import ritzlib.span { Span, span_empty }
+import ritzlib.strview { StrView }
+
+import cryptosec.argon2 { Argon2Error, Argon2Inputs, Argon2Params }
+import cryptosec.fde_header {
+    CipherId, Header, HeaderError, KdfId, KdfParams, Keyslot, MasterKey,
+    keyslot_seal,
+}
+import cryptosec.fde_unlock {
+    MAX_PASSPHRASE_BYTES, Passphrase, RETRY_BASE_MS, RETRY_MAX_MS,
+    UnlockError, retry_delay_ms, unlock,
+}
+import cryptosec.hkdf { Hkdf }
+
+# Deliberately far below the shipped cost: this test derives many times, and
+# 64 KiB / one pass is enough to exercise the schedule.
+const TEST_MEMORY_KIB: u32 = 64
+const TEST_PASSES: u32 = 1
+const TEST_LANES: u32 = 1
+
+# A 512-byte sector volume with one slot; the geometry only has to be
+# self-consistent because the header binds it into every tag.
+const SECTOR_BYTES: u32 = 512
+const PAYLOAD_SECTORS: u64 = 1000
+
+fn test_salt() -> [16]u8
+    var salt: [16]u8 = [0; 16]
+    for i in 0..16
+        salt[i] = (0x10 + i) as u8
+    salt
+
+fn test_nonce() -> [12]u8
+    var nonce: [12]u8 = [0; 12]
+    for i in 0..12
+        nonce[i] = (0x40 + i) as u8
+    nonce
+
+fn test_uuid() -> [16]u8
+    var uuid: [16]u8 = [0; 16]
+    for i in 0..16
+        uuid[i] = (0x80 + i) as u8
+    uuid
+
+fn test_master() -> [32]u8
+    var master: [32]u8 = [0; 32]
+    for i in 0..32
+        master[i] = (0x20 + i) as u8
+    master
+
+fn test_params() -> KdfParams
+    match KdfParams.new(TEST_MEMORY_KIB, TEST_PASSES, TEST_LANES)
+        Ok(p) => p
+        Err(_) => KdfParams.new(1, 1, 1).unwrap()
+
+fn test_argon() -> Argon2Params
+    let base: Argon2Params = Argon2Params.new()
+    let memory: Argon2Params = base.with_memory_kib(TEST_MEMORY_KIB)
+    let passes: Argon2Params = memory.with_passes(TEST_PASSES)
+    passes.with_lanes(TEST_LANES)
+
+fn test_header(payload_sectors: u64) -> Header
+    Header.format(test_uuid(), SECTOR_BYTES, payload_sectors,
+                  CipherId.ChaCha20, KdfId.Argon2id).unwrap()
+
+fn bytes_eq(a: Span<u8>, b: Span<u8>) -> bool
+    if a.len != b.len
+        return false
+    for i in 0..a.len
+        if a[i] != b[i]
+            return false
+    true
+
+# The KEK `passphrase` derives under the test cost, as a formatter would.
+[[test_helper]]
+fn kek_for(passphrase: Span<u8>) -> [32]u8
+    let salt: [16]u8 = test_salt()
+    let salt_view: Span<u8> = @salt
+    let params: Argon2Params = test_argon()
+    let inputs: Argon2Inputs = Argon2Inputs.new(passphrase, salt_view)
+    match inputs.derive_key(@params)
+        Ok(kek) => kek
+        Err(_) =>
+            assert false, "the test's Argon2id inputs are valid"
+            [0; 32]
+
+# The cipher key the specification defines, derived here without the module
+# under test.
+[[test_helper]]
+fn expected_cipher_key(master: [32]u8, uuid: [16]u8) -> [32]u8
+    let label: [6]u8 = ['f', 'd', 'e', '-', 'v', '1']
+    let master_view: Span<u8> = @master
+    let uuid_view: Span<u8> = @uuid
+    let prk = Hkdf.extract(uuid_view, master_view)
+    var out: [32]u8 = [0; 32]
+    let out_view: Span<u8> = @out
+    match prk.expand_into(@label, out_view)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "HKDF expands the 32-byte key"
+    out
+
+# Slot 0 of a test volume, its wrapped key and tag filled by the header
+# codec's own seal under `passphrase`'s KEK. The header that carries the
+# slot is the one whose fields the tag binds.
+[[test_helper]]
+fn sealed_volume(passphrase: Span<u8>) -> Header
+    let header: Header = test_header(PAYLOAD_SECTORS)
+    let slot: Keyslot = Keyslot.new(KdfId.Argon2id, test_salt(), test_params(),
+                                    test_nonce())
+    let master: MasterKey = MasterKey.from_bytes(test_master())
+    let sealed: Keyslot = match keyslot_seal(kek_for(passphrase), @master, 0,
+                                             @header, @slot)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "the test slot seals"
+            slot
+    match header.add_slot(sealed)
+        Ok(h) => h
+        Err(_) =>
+            assert false, "the test header has room for one slot"
+            header
+
+# The credential the header carries at index 0, as a reader would take it.
+[[test_helper]]
+fn first_slot(header: @Header) -> Keyslot
+    match header.slot(0)
+        Some(s) => s
+        None =>
+            assert false, "the test header has a slot"
+            Keyslot.new(KdfId.Argon2id, test_salt(), test_params(), test_nonce())
+
+# The correct passphrase opens the slot and gives the specified cipher key.
+[[test]]
+fn test_unlock_derives_the_volume_key() -> i32
+    let passphrase: [7]u8 = ['h', 'u', 'n', 't', 'e', 'r', '2']
+    let passphrase_view: Span<u8> = @passphrase
+    let header: Header = sealed_volume(passphrase_view)
+    match unlock(passphrase_view, @header, 0)
+        Ok(key) =>
+            var got: [32]u8 = [0; 32]
+            match key.copy_to(@got)
+                Ok(_) => pass
+                Err(_) =>
+                    assert false, "a 32-byte key copies into 32 bytes"
+            let want: [32]u8 = expected_cipher_key(test_master(), test_uuid())
+            assert bytes_eq(@got, @want), "the cipher key is HKDF(master, uuid)"
+        Err(_) =>
+            assert false, "the correct passphrase opens the slot"
+    0
+
+# E2's gate: a wrong passphrase is a named error and nothing traps.
+[[test]]
+fn test_wrong_passphrase_is_a_named_error() -> i32
+    let good: [7]u8 = ['h', 'u', 'n', 't', 'e', 'r', '2']
+    let bad: [6]u8 = ['w', 'r', 'o', 'n', 'g', '!']
+    let header: Header = sealed_volume(@good)
+    match unlock(@bad, @header, 0)
+        Ok(_) =>
+            assert false, "a wrong passphrase must not open the slot"
+        Err(e) =>
+            match e
+                WrongPassphrase => pass
+                _ =>
+                    assert false, "the error names the wrong passphrase"
+    0
+
+# The tag binds the header's geometry too: a slot lifted to a header with
+# different fields unwraps nothing.
+[[test]]
+fn test_edited_header_does_not_open_the_slot() -> i32
+    let passphrase: [7]u8 = ['h', 'u', 'n', 't', 'e', 'r', '2']
+    let header: Header = sealed_volume(@passphrase)
+    let slot: Keyslot = first_slot(@header)
+    let other: Header = test_header(PAYLOAD_SECTORS - 1)
+    let edited: Header = match other.add_slot(slot)
+        Ok(h) => h
+        Err(_) =>
+            assert false, "the edited header has room for one slot"
+            other
+    match unlock(@passphrase, @edited, 0)
+        Ok(_) =>
+            assert false, "a header the tag did not bind must not open the slot"
+        Err(e) =>
+            match e
+                WrongPassphrase => pass
+                _ =>
+                    assert false, "the failure is the tag's, not the input's"
+    0
+
+# An index the header has no slot at is refused, not read.
+[[test]]
+fn test_missing_slot_is_refused() -> i32
+    let passphrase: [7]u8 = ['h', 'u', 'n', 't', 'e', 'r', '2']
+    let header: Header = sealed_volume(@passphrase)
+    match unlock(@passphrase, @header, 1)
+        Ok(_) =>
+            assert false, "there is no slot 1"
+        Err(e) =>
+            match e
+                Header(why) =>
+                    match why
+                        SlotIndexOutOfRange(n) =>
+                            assert n == 1, "the index asked for"
+                        _ =>
+                            assert false, "the error names the missing slot"
+                _ =>
+                    assert false, "a missing slot is a header error"
+    0
+
+# An empty passphrase is refused before Argon2id runs.
+[[test]]
+fn test_empty_passphrase_is_refused() -> i32
+    let good: [7]u8 = ['h', 'u', 'n', 't', 'e', 'r', '2']
+    let header: Header = sealed_volume(@good)
+    let empty: Span<u8> = span_empty<u8>()
+    match unlock(empty, @header, 0)
+        Ok(_) =>
+            assert false, "an empty passphrase is refused"
+        Err(e) =>
+            match e
+                PassphraseEmpty => pass
+                _ =>
+                    assert false, "the error names the empty passphrase"
+    0
+
+# One byte past the entry bound is refused and names the length.
+[[test]]
+fn test_overlong_passphrase_is_refused() -> i32
+    let good: [7]u8 = ['h', 'u', 'n', 't', 'e', 'r', '2']
+    let long: [129]u8 = [1; 129]
+    let long_view: Span<u8> = @long
+    let header: Header = sealed_volume(@good)
+    match unlock(long_view, @header, 0)
+        Ok(_) =>
+            assert false, "an overlong passphrase is refused"
+        Err(e) =>
+            match e
+                PassphraseTooLong(n) =>
+                    assert n == MAX_PASSPHRASE_BYTES + 1, "the length typed"
+                _ =>
+                    assert false, "the error names the overlong passphrase"
+    0
+
+# The entry buffer appends, backspaces, and hands out exactly what was typed.
+[[test]]
+fn test_passphrase_entry_appends_and_backspaces() -> i32
+    var entry: Passphrase = Passphrase.new()
+    assert entry.is_empty(), "a new passphrase is empty"
+    match entry.push('a')
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "one byte fits"
+    match entry.push('b')
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "two bytes fit"
+    match entry.push('c')
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "three bytes fit"
+    assert entry.len() == 3, "three bytes typed"
+    match entry.finish()
+        Ok(view) =>
+            assert view.len == 3, "the view holds the typed bytes"
+            assert view[0] == 'a' and view[2] == 'c', "in the typed order"
+        Err(_) =>
+            assert false, "a non-empty passphrase finishes"
+    assert entry.backspace(), "there is a byte to rub out"
+    match entry.finish()
+        Ok(view) =>
+            assert view.len == 2, "one byte rubbed out"
+        Err(_) =>
+            assert false, "one byte remains"
+    assert entry.backspace(), "a second byte to rub out"
+    assert entry.backspace(), "a third byte to rub out"
+    assert entry.is_empty(), "every byte rubbed out"
+    assert not entry.backspace(), "an empty buffer has nothing to rub out"
+    match entry.finish()
+        Ok(_) =>
+            assert false, "an empty passphrase does not finish"
+        Err(e) =>
+            match e
+                PassphraseEmpty => pass
+                _ =>
+                    assert false, "the error names the empty passphrase"
+    0
+
+# The buffer refuses the byte past its bound, and names the attempted length.
+[[test]]
+fn test_passphrase_entry_refuses_the_byte_past_the_bound() -> i32
+    var entry: Passphrase = Passphrase.new()
+    for _ in 0..MAX_PASSPHRASE_BYTES
+        match entry.push('x')
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "the buffer holds MAX bytes"
+    match entry.push('x')
+        Ok(_) =>
+            assert false, "one byte past the bound is refused"
+        Err(e) =>
+            match e
+                PassphraseTooLong(n) =>
+                    assert n == MAX_PASSPHRASE_BYTES + 1, "the attempted length"
+                _ =>
+                    assert false, "the error names the long entry"
+    0
+
+# Every key destination is checked for its exact size.
+[[test]]
+fn test_short_key_destination_is_refused() -> i32
+    let passphrase: [7]u8 = ['h', 'u', 'n', 't', 'e', 'r', '2']
+    let header: Header = sealed_volume(@passphrase)
+    match unlock(@passphrase, @header, 0)
+        Ok(key) =>
+            var short: [31]u8 = [0; 31]
+            match key.copy_to(@short)
+                Ok(_) =>
+                    assert false, "a 32-byte key does not fit 31 bytes"
+                Err(e) =>
+                    match e
+                        WrongKeySize(n) =>
+                            assert n == 31, "the destination's size"
+                        _ =>
+                            assert false, "the error names the destination"
+        Err(_) =>
+            assert false, "the test slot opens"
+    0
+
+# The backoff halves no secret: it is a function of the failure count alone.
+[[test]]
+fn test_retry_delay_backs_off_and_is_capped() -> i32
+    assert retry_delay_ms(0) == 0, "no wait before the first failure"
+    assert retry_delay_ms(1) == RETRY_BASE_MS, "the base wait"
+    assert retry_delay_ms(2) == RETRY_BASE_MS * 2, "twice the base"
+    assert retry_delay_ms(3) == RETRY_BASE_MS * 4, "four times the base"
+    assert retry_delay_ms(6) == RETRY_MAX_MS, "the cap is reached"
+    assert retry_delay_ms(100) == RETRY_MAX_MS, "and does not grow past it"
+    0
+
+# Every refusal has stable text for the console; a retry shows the
+# wrong-passphrase line, and the rest end the boot.
+[[test]]
+fn test_errors_name_the_step() -> i32
+    assert UnlockError.PassphraseEmpty.message().eq("no passphrase"), "empty"
+    assert UnlockError.PassphraseTooLong(200).message().eq("passphrase is too long"), "long"
+    assert UnlockError.Kdf(Argon2Error.PassesTooFew(0)).message().eq("pass count is zero"), "kdf"
+    assert UnlockError.WrongPassphrase.message().eq("wrong passphrase"), "wrong"
+    let refused: StrView = UnlockError.Header(HeaderError.SlotAuthenticationFailed).message()
+    assert refused.eq("keyslot authentication failed"), "header"
+    assert UnlockError.WrongKeySize(7).message().eq("a key buffer is the wrong size"), "size"
+    0
