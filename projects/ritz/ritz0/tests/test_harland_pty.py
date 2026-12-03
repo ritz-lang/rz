@@ -44,7 +44,8 @@ import tty.pty { PtyEnd, PtyFg, PtySide, PtyWinsize, pty_create, pty_master, pty
     pty_hold, pty_release, pty_master_write, pty_master_read, pty_slave_read,
     pty_slave_write, pty_readable, pty_writable, pty_get_flags, pty_set_flags,
     pty_set_fg, pty_fg, pty_take_intr,
-    pty_winsize, pty_set_winsize, pty_count, PTY_ROWS_DEFAULT, PTY_COLS_DEFAULT }
+    pty_winsize, pty_set_winsize, pty_count, PTY_MAX,
+    PTY_ROWS_DEFAULT, PTY_COLS_DEFAULT }
 
 var rbuf: [512]u8
 
@@ -210,6 +211,26 @@ fn main() -> i32
     pty_release(pty_slave(c))
     if pty_count() != 0
         return 35
+    # A desktop holds PTY_MAX pairs: a terminal per window plus tools that
+    # make their own. Fill every slot, refuse one more, then free them all.
+    var ids: [PTY_MAX]i32
+    for n in 0..PTY_MAX
+        let p: i32 = pair()
+        if p < 0
+            return 36
+        ids[n] = p
+    if pty_count() != PTY_MAX
+        return 37
+    match pty_create()
+        Ok(_) => return 38
+        Err(e) =>
+            if e != Errno.NFile
+                return 38
+    for m in 0..PTY_MAX
+        pty_release(pty_master(ids[m]))
+        pty_release(pty_slave(ids[m]))
+    if pty_count() != 0
+        return 39
     0
 """
 
@@ -249,6 +270,10 @@ CLAIMS = {
     33: "ISIG off takes Ctrl-C as input",
     34: "... the byte itself",
     35: "the third pair is freed",
+    36: "PTY_MAX pairs can be created",
+    37: "the count reaches PTY_MAX",
+    38: "one more pair is refused with NFile",
+    39: "freeing every pair empties the table",
 }
 
 
@@ -398,3 +423,15 @@ def test_pty_ctrl_c_reaches_its_foreground():
     assert "fs_pty_end(" in _fn(RUNTIME / "pty.ritz", "pty_deliver_intr")
     assert "proc_mark_exit_fg(" in _fn(RUNTIME / "pty.ritz", "pty_deliver_intr")
     assert "pty_deliver_intr(" in _fn(RUNTIME / "pty.ritz", "pty_write_wait")
+
+
+def test_the_pty_table_is_sized_for_a_desktop():
+    """Prism M0 (#5552): a desktop opens a terminal per window plus tools
+    that make their own pairs. The one constant sizes the table and the
+    allocator that scans it."""
+    pty = PTY.read_text()
+    assert re.search(r"^pub const PTY_MAX: i32 = 64$", pty, re.M)
+    assert re.search(r"^var g_ptys: \[PTY_MAX\]Pty$", pty, re.M), \
+        "one Pty per pair, indexed by the number pty_create returns"
+    create = _fn(PTY, "pty_create")
+    assert "while i < PTY_MAX" in create and "Err(Errno.NFile)" in create

@@ -35,7 +35,7 @@ PCID_MODULES = VMM_MODULES
 # Exit code i names the i-th failing check (see the program).
 PROGRAM = """\
 import ritzlib.option
-import mm.vmm { vmm_pcid_enabled, vmm_set_pcid_seen, vmm_pcid_assign, vmm_pcid_of, vmm_pcid_release, vmm_pcid_changed, vmm_pcid_stale, vmm_pcid_synced }
+import mm.vmm { PCID_LIVE_MAX, vmm_pcid_enabled, vmm_set_pcid_seen, vmm_pcid_assign, vmm_pcid_of, vmm_pcid_release, vmm_pcid_changed, vmm_pcid_stale, vmm_pcid_synced }
 
 # Fake PML4 physical addresses: the bookkeeping only compares them.
 fn fake(i: u64) -> u64
@@ -82,24 +82,25 @@ fn main() -> i32
     if vmm_pcid_stale(0, a) or not vmm_pcid_stale(1, a)
         return 9
 
-    # The live table holds 64 spaces; a 65th falls back (assign answers 0).
+    # The live table holds PCID_LIVE_MAX spaces; one more falls back (assign
+    # answers 0). That is at least one per process slot plus a test's tables.
     var i: u64 = 2
-    while i < 64
+    while i < PCID_LIVE_MAX as u64
         if vmm_pcid_assign(fake(i)) == 0
             return 10
         i = i + 1
-    if vmm_pcid_assign(fake(64)) != 0
+    if vmm_pcid_assign(fake(PCID_LIVE_MAX as u64)) != 0
         return 11
     # Releasing one makes room for the next; a released PML4 is gone.
     vmm_pcid_release(fake(2))
     if vmm_pcid_of(fake(2)) != 0
         return 12
-    let c: u32 = vmm_pcid_assign(fake(64))
+    let c: u32 = vmm_pcid_assign(fake(PCID_LIVE_MAX as u64))
     if c == 0
         return 13
     # Release the rest so the free-ring sweep starts from a clean live set.
     i = 0
-    while i < 65
+    while i <= PCID_LIVE_MAX as u64
         vmm_pcid_release(fake(i))
         i = i + 1
     if vmm_pcid_of(fake(0)) != 0
@@ -229,8 +230,21 @@ def _pin_live_table_written_only_by_create_and_free():
     assert "vmm_pcid_assign" not in cr3
 
 
+def _pin_live_table_fits_every_process():
+    """A live address space per process slot: a table smaller than MAX_PROCS
+    makes a running process switch without its PCID, losing the cache the
+    table exists for."""
+    cap = re.search(r"^pub const PCID_LIVE_MAX: i32 = (\d+)$", VMM_SRC.read_text(), re.M)
+    slots = re.search(r"^pub const MAX_PROCS: i32 = (\d+)$",
+                      (KERNEL_SRC / "proc" / "table.ritz").read_text(), re.M)
+    assert cap and slots, "PCID_LIVE_MAX and MAX_PROCS are named constants"
+    assert int(cap.group(1)) >= int(slots.group(1)), \
+        f"PCID_LIVE_MAX {cap.group(1)} < MAX_PROCS {slots.group(1)}"
+
+
 SOURCE_PINS = [
     _pin_cpuid_gate,
+    _pin_live_table_fits_every_process,
     _pin_cr3_encodes_pcid,
     _pin_invpcid_types,
     _pin_unmap_flushes_the_space_not_just_the_current_one,
