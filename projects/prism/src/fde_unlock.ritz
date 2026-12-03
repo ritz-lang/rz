@@ -1,0 +1,305 @@
+# src/fde_unlock.ritz - the full-disk-encryption unlock client.
+#
+# It runs from the initramfs before prismd (docs/FULL_DISK_ENCRYPTION.md,
+# "Unlock, and why it comes before Prism"): it maps the frame, reads the
+# keyboard itself, prompts for a passphrase with masked input, derives the
+# KEK with the keyslot's stored cost, unwraps the master key, derives the
+# cipher key, installs it, wipes and exits. No Goliath namespace is mounted
+# yet, so it never opens a path.
+#
+# The block-device read and the block-key install need a syscall this tree
+# does not have yet. `read_slot` and `install_cipher_key` are the two seams:
+# each names the call it will make and, until then, returns a named error, so
+# the entry/derive/unwrap path is complete and hosted-tested
+# (cryptosec.test.test_fde_unlock) without a fabricated syscall.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+
+import backend.gop { Gop }
+import backend.harland_fb { OpenError, gop_open }
+import backend.scanout { Scanout }
+import input.key_event { InputEvent, InputPoll, KeyBytes, key_bytes, keycode }
+import input.keyboard { KeyboardState }
+import protocol.event { KeyCode }
+import ritzlib.input { input_poll }
+import session.font { Face, face_for }
+
+import cryptosec.fde_header { Header }
+import cryptosec.fde_unlock {
+    CipherKey, Passphrase, UnlockError, retry_delay_ms, unlock,
+}
+
+const BG: u32 = 0x00101418
+const FG: u32 = 0x00E8ECE8
+const DIM: u32 = 0x008A9098
+const WARN: u32 = 0x00F0B050
+const MARGIN: i64 = 48
+const LINE_GAP: i64 = 12
+# How often the loop checks the device when nothing is queued.
+const IDLE_MS: i64 = 20
+const BACKSPACE: u8 = 0x7F
+
+# Why the client stopped without installing a key. A wrong passphrase is not
+# one of these: the client retries it in place.
+enum ClientError
+    # The frame could not be opened; `why` says why for the serial log.
+    Display(OpenError)
+    # The machine has no keyboard device; the serial console is not the
+    # unlock prompt's input.
+    KeyboardUnavailable
+    # The keyslot could not be read; `read_slot` names the missing reader.
+    HeaderUnavailable
+    # The cipher key could not be installed; `install_cipher_key` names the
+    # missing syscall.
+    KeyInstallUnavailable
+    # The schedule failed for a reason retrying cannot fix: a malformed slot,
+    # a cost above the limits, or a key buffer of the wrong size.
+    Unlock(UnlockError)
+
+# The prompt's status line.
+enum Status
+    Ready
+    Empty
+    Wrong
+    TooLong
+
+impl Status
+    fn line(self: Status) -> StrView
+        match self
+            Status.Ready => "Enter unlocks the volume"
+            Status.Empty => "type a passphrase first"
+            Status.Wrong => "wrong passphrase"
+            Status.TooLong => "that passphrase is too long"
+
+# What one key event did to the entry line.
+enum KeyResult
+    Ignored     # no text changed: a modifier, a release, an arrow
+    Typed       # a byte was appended
+    Erased      # a byte was rubbed out
+    TooLong     # the buffer refused a byte past MAX_PASSPHRASE_BYTES
+    Submitted   # Enter
+
+# What one drain of the input device did.
+enum Pump
+    Idle        # a device with nothing queued
+    Changed     # a byte was typed or erased
+    TooLong     # the buffer refused a byte
+    Submitted   # Enter arrived
+    NoDevice    # the machine has no keyboard device
+
+# What one passphrase line did.
+enum Attempt
+    Opened      # the cipher key is installed; the client is done
+    Again       # the line was not tried: empty, or too long
+    Retry       # the slot did not open: ask again
+    Failed(ClientError)
+
+# The header the volume carries and the position of the passphrase slot.
+struct SlotInput
+    header: Header
+    index: i64
+
+# The slot to open. Wiring reads the primary and backup header regions from
+# the block device, attaches them with `headers_attach`, and picks the
+# passphrase slot's index.
+fn read_slot() -> Result<SlotInput, ClientError>
+    Err(ClientError.HeaderUnavailable)
+
+# Hand the cipher key to the crypt layer. The key travels as a syscall
+# argument, never on a channel, in argv or in the environment; the kernel
+# copies it and wipes the caller's buffer path (CAP_TYPE_BLOCK). This
+# process keeps no copy: `key` is wiped by CipherKey's Drop.
+fn install_cipher_key(key: @CipherKey) -> Result<(), ClientError>
+    var bytes: [32]u8 = [0; 32]
+    match key.copy_to(@bytes)
+        Ok(_) => pass
+        Err(e) =>
+            let view: Span<u8> = @bytes
+            view.secure_zero()
+            return Err(ClientError.Unlock(e))
+    let view: Span<u8> = @bytes
+    defer view.secure_zero()
+    Err(ClientError.KeyInstallUnavailable)
+
+# One line on the serial console, so init's log shows why the boot stopped.
+fn report(e: ClientError)
+    match e
+        Display(why) => print("fde_unlock: {why.describe()}\n")
+        KeyboardUnavailable => print("fde_unlock: no keyboard device\n")
+        HeaderUnavailable => print("fde_unlock: the keyslot reader is not linked\n")
+        KeyInstallUnavailable => print("fde_unlock: the key installer is not linked\n")
+        Unlock(u) => print("fde_unlock: {u.message()}\n")
+
+# `text` at (x, y) in `face`, one pixel per screen pixel. The face's `on`
+# threshold is right here: the prompt is solid text on a dark fill, and a
+# blended glyph edge buys nothing at this size.
+fn draw_text<S: Scanout>(out: @&S, face: Face, x: i64, y: i64, text: StrView, rgb: u32)
+    let cw: i64 = face.cell_w()
+    let ch: i64 = face.cell_h()
+    var pen: i64 = x
+    for b in text
+        for gy in 0..ch
+            for gx in 0..cw
+                if face.on(b, gx, gy)
+                    out.put(pen + gx, y + gy, rgb)
+        pen += cw
+
+# The whole prompt: the label, the masked entry row with a caret, and the
+# status of the last attempt. Filling the frame first means an old line never
+# shows through.
+fn paint_prompt<S: Scanout>(out: @&S, face: Face, typed: @Passphrase, status: Status)
+    out.fill_rect(0, 0, out.width(), out.height(), BG)
+    let cw: i64 = face.cell_w()
+    let ch: i64 = face.cell_h()
+    var y: i64 = MARGIN
+    draw_text(out, face, MARGIN, y, "Disk passphrase", FG)
+    y += ch + LINE_GAP
+    var pen: i64 = MARGIN
+    for _ in 0..typed.len()
+        draw_text(out, face, pen, y, "*", FG)
+        pen += cw
+    draw_text(out, face, pen, y, "_", FG)
+    y += ch + LINE_GAP * 2
+    let hue: u32 = match status
+        Ready => DIM
+        Empty => DIM
+        Wrong => WARN
+        TooLong => WARN
+    draw_text(out, face, MARGIN, y, status.line(), hue)
+
+# What one byte of a key's text does to the entry line: Enter submits, a
+# control byte types nothing, Backspace erases, and a printable byte is
+# appended or refused at the bound.
+fn feed_byte(typed: @&Passphrase, b: u8) -> KeyResult
+    if b == '\r' or b == '\n'
+        return KeyResult.Submitted
+    if b == BACKSPACE
+        if typed.backspace()
+            return KeyResult.Erased
+        return KeyResult.Ignored
+    if b < 32
+        return KeyResult.Ignored
+    match typed.push(b)
+        Ok(_) => KeyResult.Typed
+        Err(_) => KeyResult.TooLong
+
+# Feed one key event into the entry line. A release only updates the
+# modifier state, and a key that types nothing changes nothing.
+fn feed_key(kbd: @&KeyboardState, event: InputEvent, typed: @&Passphrase) -> KeyResult
+    if not event.is_key()
+        return KeyResult.Ignored
+    let key: KeyCode = match keycode(event.code)
+        Some(code) => code
+        None => return KeyResult.Ignored
+    if event.is_release()
+        kbd.key_up(key)
+        return KeyResult.Ignored
+    kbd.key_down(key)
+    let bytes: KeyBytes = key_bytes(key, kbd.modifiers())
+    for i in 0..bytes.len
+        match feed_byte(typed, bytes.bytes[i])
+            Ignored => pass
+            other => return other
+    KeyResult.Ignored
+
+# Drain the events the device has queued. A submitted line, and a byte the
+# buffer refused, stop the drain so the caller acts before any later key; a
+# refused attempt is therefore rejected before a queued Enter can submit it.
+fn drain(kbd: @&KeyboardState, typed: @&Passphrase) -> Pump
+    var changed: bool = false
+    loop
+        match input_poll()
+            InputPoll.Event(event) =>
+                match feed_key(kbd, event, typed)
+                    Ignored => pass
+                    Submitted => return Pump.Submitted
+                    TooLong => return Pump.TooLong
+                    Typed | Erased => changed = true
+            InputPoll.Empty => break
+            InputPoll.NoDevice => return Pump.NoDevice
+    if changed then Pump.Changed else Pump.Idle
+
+# One submitted passphrase: derive the KEK, unwrap the master key, derive
+# the cipher key and install it. The key is wiped when `attempt` returns.
+fn attempt(passphrase: Span<u8>, slot: @SlotInput) -> Attempt
+    match unlock(passphrase, @slot.header, slot.index)
+        Ok(key) =>
+            match install_cipher_key(@key)
+                Ok(_) => Attempt.Opened
+                Err(e) => Attempt.Failed(e)
+        Err(e) =>
+            match e
+                WrongPassphrase => Attempt.Retry
+                _ => Attempt.Failed(ClientError.Unlock(e))
+
+# Try the passphrase just typed. `entry` is non-empty, so `finish` cannot
+# refuse it; a refusal would still end the boot with a named error.
+fn submit(entry: @Passphrase, slot: @SlotInput) -> Attempt
+    match entry.finish()
+        Ok(passphrase) => attempt(passphrase, slot)
+        Err(e) => Attempt.Failed(ClientError.Unlock(e))
+
+# Read one passphrase line. Returns None when the line cannot be tried — an
+# empty one, or a byte past the entry bound — and leaves `status` saying why,
+# so the next prompt explains it and the buffer starts over. A submitted
+# line is wiped by Passphrase's Drop once `submit` has used it.
+fn type_line(gop: @&Gop, face: Face, kbd: @&KeyboardState,
+             status: @&Status) -> Result<Option<Passphrase>, ClientError>
+    var typed: Passphrase = Passphrase.new()
+    paint_prompt(gop, face, @typed, *status)
+    loop
+        match drain(kbd, @&typed)
+            Submitted => break
+            TooLong =>
+                *status = Status.TooLong
+                return Ok(None)
+            Changed => paint_prompt(gop, face, @typed, *status)
+            NoDevice => return Err(ClientError.KeyboardUnavailable)
+            Idle => sleep_ms(IDLE_MS)
+    if typed.is_empty()
+        *status = Status.Empty
+        return Ok(None)
+    Ok(Some(typed))
+
+# Type one passphrase line and try it.
+fn one_pass(gop: @&Gop, face: Face, kbd: @&KeyboardState, status: @&Status,
+            slot: @SlotInput) -> Result<Attempt, ClientError>
+    let line: Option<Passphrase> = type_line(gop, face, kbd, status)?
+    match line
+        None => Ok(Attempt.Again)
+        Some(entry) => Ok(submit(@entry, slot))
+
+# Type one passphrase, try it, and start again after a wrong one. The
+# backoff reads the failure count alone, never the passphrase, so the wait
+# cannot say how long the last one was.
+fn run(gop: @&Gop) -> Result<(), ClientError>
+    let slot: SlotInput = read_slot()?
+    let face: Face = face_for(gop.width())
+    var kbd: KeyboardState = KeyboardState.new()
+    var status: Status = Status.Ready
+    var failed: i64 = 0
+    loop
+        match one_pass(gop, face, @&kbd, @&status, @slot)?
+            Again => pass
+            Opened => return Ok(())
+            Retry =>
+                failed += 1
+                status = Status.Wrong
+                sleep_ms(retry_delay_ms(failed))
+            Failed(e) => return Err(e)
+
+pub fn main() -> i32
+    var gop: Gop = match gop_open()
+        Ok(g) => g
+        Err(e) =>
+            report(ClientError.Display(e))
+            return 1
+    match run(@&gop)
+        Ok(_) => 0
+        Err(e) =>
+            report(e)
+            1
