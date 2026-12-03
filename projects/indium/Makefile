@@ -42,6 +42,8 @@ SRC_LAYER_TAR = $(SRC_LAYER_DIR)/src.tar
 DEVBOX_HOME = $(BUILD_DIR)/devbox-home
 RUNTIME_SHIM = $(HARLAND_DIR)/../ritz/runtime/ritz_start.harland.x86_64.o
 LINKER_PIE = user/linker_pie.ld
+# Freedoom's first map. /bin/doom opens this path.
+DOOM_WAD = $(REPO_ROOT)/projects/doom/test/fixtures/e1m1.wad
 # toolchain_check compares the guest razm's object with the host razm's
 # (#4788), so the dev-box image must carry both the kernel .s and that
 # reference object, in /lib with the other inputs a tool reads; the
@@ -57,6 +59,7 @@ DEVBOX_INITRAMFS = \
 	--file $(KERNEL_S):/lib/isr_stubs.s \
 	--file $(DEVBOX_ISR_O):/lib/isr_stubs.linux.o \
 	--dir $(DEVBOX_HOME):/home \
+	--file $(DOOM_WAD):/share/doom/e1m1.wad \
 	--layer $(SRC_LAYER_TAR)
 
 # The compiler, picked once for everything this Makefile builds (AGAST

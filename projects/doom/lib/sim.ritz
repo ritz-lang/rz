@@ -1,0 +1,824 @@
+# sim: one map at 35 Hz. Movement, doors, pickups, shots and monsters.
+# A monster wakes when it sees the player, or when it is shot, then closes and attacks.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import lib.input { Command }
+import lib.rng { rng_at }
+import lib.trig { cos_bam, sin_bam }
+import lib.wad
+
+const FRAC: i64 = 65536
+const ANG90: i64 = 1073741824
+const PLAYER_RADIUS: f64 = 16.0
+const PLAYER_HEIGHT: i64 = 56
+const MAX_STEP: i64 = 24
+const USE_RANGE: f64 = 64.0
+const MELEE_RANGE2: f64 = 4096.0
+const MISSILE_RANGE: f64 = 2048.0
+const DOOR_SPEED: i64 = 2
+const DOOR_WAIT: i64 = 150
+const MAX_HEALTH: i64 = 200
+const MAX_BULLETS: i64 = 200
+const MAX_SHELLS: i64 = 50
+const PISTOL_TICS: i64 = 4
+
+# Playing is the level. Cleared is the exit. Dead has left play.
+pub enum Outcome
+    Playing
+    Cleared
+    Dead
+
+# One linedef, in map units.
+pub struct Linedef
+    x1: i64
+    y1: i64
+    x2: i64
+    y2: i64
+    special: i64
+    flags: i64
+    side1: i64
+
+# One pickup. `x` and `y` are map units.
+pub struct Pickup
+    x: i64
+    y: i64
+    kind: ItemKind
+    taken: bool
+
+# One monster. `x` and `y` are map units.
+pub struct Foe
+    x: i64
+    y: i64
+    angle: u32
+    health: i64
+    awake: bool
+    kind: ActorKind
+
+enum DoorPhase
+    Shut
+    Opening
+    Waiting
+    Closing
+
+struct Door
+    line: i64
+    sector: i64
+    closed_h: i64
+    open_h: i64
+    phase: DoorPhase
+    wait: i64
+
+struct Player
+    x: i64
+    y: i64
+    angle: u32
+    health: i64
+    bullets: i64
+    shells: i64
+    shotgun: bool
+    yellow: bool
+    blue: bool
+    red: bool
+
+# The running level. `tic` is the whole 35 Hz step.
+pub struct World
+    verts: Vec<Vertex>
+    lines: Vec<Line>
+    sides: Vec<Side>
+    sectors: Vec<Sector>
+    monsters: Vec<Actor>
+    items: Vec<Item>
+    images: Vec<Image>
+    pistol: Vec<u8>
+    palette: Vec<u8>
+    doors: Vec<Door>
+    base_lines: Vec<Line>
+    base_sectors: Vec<Sector>
+    base_monsters: Vec<Actor>
+    base_items: Vec<Item>
+    base_doors: Vec<Door>
+    player: Player
+    base_player: Player
+    use_down: bool
+    weapon_tic: i64
+    rng_i: i64
+    deaths: i64
+    outcome: Outcome
+
+fn copy_vec<T>(src: @Vec<T>) -> Result<Vec<T>, WadError>
+    var out: Vec<T> = vec_new<T>()
+    for i in 0..src.len
+        if not out.push(src.get(i))
+            return Err(WadError.NoMem)
+    Ok(out)
+
+fn bam_add(angle: u32, delta: i64) -> u32
+    if delta >= 0
+        let wrapped: u32 = (delta & 0xFFFFFFFF) as u32
+        return angle +% wrapped
+    let mag: i64 = 0 - delta
+    let wrapped: u32 = (mag & 0xFFFFFFFF) as u32
+    angle -% wrapped
+
+fn thrust_xy(angle: u32, move: i64) -> (i64, i64)
+    let c: i64 = cos_bam(angle) as i64
+    let s: i64 = sin_bam(angle) as i64
+    ((move * c) >> 16, (move * s) >> 16)
+
+fn map_of(fixed: i64) -> f64
+    (fixed as f64) / 65536.0
+
+fn dist2_seg(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64
+    let sx: f64 = x2 - x1
+    let sy: f64 = y2 - y1
+    let len2: f64 = sx * sx + sy * sy
+    if len2 == 0.0
+        let dx: f64 = px - x1
+        let dy: f64 = py - y1
+        return dx * dx + dy * dy
+    var u: f64 = ((px - x1) * sx + (py - y1) * sy) / len2
+    if u < 0.0
+        u = 0.0
+    if u > 1.0
+        u = 1.0
+    let qx: f64 = x1 + u * sx
+    let qy: f64 = y1 + u * sy
+    let dx: f64 = px - qx
+    let dy: f64 = py - qy
+    dx * dx + dy * dy
+
+fn ray_hit(px: f64, py: f64, dx: f64, dy: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> Option<f64>
+    let sx: f64 = x2 - x1
+    let sy: f64 = y2 - y1
+    let den: f64 = dx * sy - dy * sx
+    if den < 0.000000001 and den > -0.000000001
+        return None
+    let qx: f64 = x1 - px
+    let qy: f64 = y1 - py
+    let t: f64 = (qx * sy - qy * sx) / den
+    let u: f64 = (qx * dy - qy * dx) / den
+    if t < 0.0 or u < 0.0 or u > 1.0
+        return None
+    Some(t)
+
+fn side_sector(sides: @Vec<Side>, sectors: @Vec<Sector>, index: i64) -> i64
+    if index < 0 or index >= sides.len
+        return -1
+    let sec: i64 = sides.get(index).sector
+    if sec < 0 or sec >= sectors.len
+        return -1
+    sec
+
+fn lowest_neighbor(sector: i64, lines: @Vec<Line>, sides: @Vec<Side>, sectors: @Vec<Sector>) -> i64
+    var found: bool = false
+    var low: i64 = 0
+    for i in 0..lines.len
+        let line = lines.get(i)
+        if line.side1 < 0
+            continue
+        let a: i64 = side_sector(sides, sectors, line.side0)
+        let b: i64 = side_sector(sides, sectors, line.side1)
+        var other: i64 = -1
+        if a == sector and b != sector
+            other = b
+        else if b == sector and a != sector
+            other = a
+        if other >= 0
+            let h: i64 = sectors.get(other).ceil_h
+            if not found or h < low
+                low = h
+                found = true
+    if not found
+        return sectors.get(sector).ceil_h
+    low - 4
+
+fn build_doors(lines: @Vec<Line>, sides: @Vec<Side>, sectors: @Vec<Sector>) -> Result<Vec<Door>, WadError>
+    var doors: Vec<Door> = vec_new<Door>()
+    for i in 0..lines.len
+        let line = lines.get(i)
+        let door_special: bool = line.special == 1 or line.special == 26 or line.special == 27 or line.special == 28
+        if not door_special or line.side1 < 0
+            continue
+        let sector: i64 = side_sector(sides, sectors, line.side1)
+        if sector < 0
+            continue
+        let closed: i64 = sectors.get(sector).ceil_h
+        var open_h: i64 = lowest_neighbor(sector, lines, sides, sectors)
+        if open_h < closed
+            open_h = closed
+        let door = Door {
+            line: i,
+            sector: sector,
+            closed_h: closed,
+            open_h: open_h,
+            phase: DoorPhase.Shut,
+            wait: 0,
+        }
+        if not doors.push(door)
+            return Err(WadError.NoMem)
+    Ok(doors)
+
+fn fresh_player(x: i64, y: i64, angle: u32) -> Player
+    Player {
+        x: x,
+        y: y,
+        angle: angle,
+        health: 100,
+        bullets: 50,
+        shells: 0,
+        shotgun: false,
+        yellow: false,
+        blue: false,
+        red: false,
+    }
+
+fn world_from_loaded(src: Loaded) -> Result<World, WadError>
+    if not src.player_found
+        return Err(WadError.BadLump)
+    let base_lines: Vec<Line> = copy_vec<Line>(@src.lines)?
+    let base_sectors: Vec<Sector> = copy_vec<Sector>(@src.sectors)?
+    let base_monsters: Vec<Actor> = copy_vec<Actor>(@src.monsters)?
+    let base_items: Vec<Item> = copy_vec<Item>(@src.items)?
+    let doors: Vec<Door> = build_doors(@src.lines, @src.sides, @src.sectors)?
+    let base_doors: Vec<Door> = copy_vec<Door>(@doors)?
+    let player: Player = fresh_player(src.player_x, src.player_y, src.player_angle)
+    Ok(World {
+        verts: src.verts,
+        lines: src.lines,
+        sides: src.sides,
+        sectors: src.sectors,
+        monsters: src.monsters,
+        items: src.items,
+        images: src.images,
+        pistol: src.pistol,
+        palette: src.palette,
+        doors: doors,
+        base_lines: base_lines,
+        base_sectors: base_sectors,
+        base_monsters: base_monsters,
+        base_items: base_items,
+        base_doors: base_doors,
+        player: player,
+        base_player: player,
+        use_down: false,
+        weapon_tic: 0,
+        rng_i: 0,
+        deaths: 0,
+        outcome: Outcome.Playing,
+    })
+
+# The map at `path`, at the player start on medium skill.
+pub fn world_from_file(path: StrView) -> Result<World, WadError>
+    let loaded: Loaded = load_wad(path)?
+    world_from_loaded(loaded)
+
+impl World
+    pub fn player_x(self: @World) -> i64
+        self.player.x
+
+    pub fn player_y(self: @World) -> i64
+        self.player.y
+
+    pub fn player_angle(self: @World) -> u32
+        self.player.angle
+
+    pub fn health(self: @World) -> i64
+        self.player.health
+
+    pub fn bullets(self: @World) -> i64
+        self.player.bullets
+
+    pub fn shells(self: @World) -> i64
+        self.player.shells
+
+    pub fn has_shotgun(self: @World) -> bool
+        self.player.shotgun
+
+    pub fn has_yellow(self: @World) -> bool
+        self.player.yellow
+
+    pub fn has_blue(self: @World) -> bool
+        self.player.blue
+
+    pub fn has_red(self: @World) -> bool
+        self.player.red
+
+    pub fn deaths(self: @World) -> i64
+        self.deaths
+
+    pub fn outcome(self: @World) -> Outcome
+        self.outcome
+
+    pub fn door_count(self: @World) -> i64
+        self.doors.len
+
+    pub fn monster_count(self: @World) -> i64
+        self.monsters.len
+
+    pub fn image_count(self: @World) -> i64
+        self.images.len
+
+    pub fn palette_len(self: @World) -> i64
+        self.palette.len
+
+    pub fn weapon_len(self: @World) -> i64
+        self.pistol.len
+
+    # True when the pistol lump is missing or every sample is silence.
+    pub fn weapon_silent(self: @World) -> bool
+        if self.pistol.len <= 8
+            return true
+        var i: i64 = 8
+        while i < self.pistol.len
+            if self.pistol.get(i) != 128
+                return false
+            i += 1
+        true
+
+    # The door's ceiling, in map units. Doors are in linedef order.
+    pub fn door_height(self: @World, index: i64) -> i64
+        if index < 0 or index >= self.doors.len
+            return -1
+        let sector: i64 = self.doors.get(index).sector
+        if sector < 0 or sector >= self.sectors.len
+            return -1
+        self.sectors.get(sector).ceil_h
+
+    pub fn monster_health(self: @World, index: i64) -> i64
+        if index < 0 or index >= self.monsters.len
+            return -1
+        self.monsters.get(index).health
+
+    pub fn line_count(self: @World) -> i64
+        self.lines.len
+
+    # One linedef in map units. A bad index has `special` -1.
+    pub fn line_at(self: @World, index: i64) -> Linedef
+        if index < 0 or index >= self.lines.len
+            return Linedef { x1: 0, y1: 0, x2: 0, y2: 0, special: -1, flags: 0, side1: -1 }
+        let line = self.lines.get(index)
+        if line.v1 < 0 or line.v2 < 0 or line.v1 >= self.verts.len or line.v2 >= self.verts.len
+            return Linedef { x1: 0, y1: 0, x2: 0, y2: 0, special: -1, flags: 0, side1: -1 }
+        let a = self.verts.get(line.v1)
+        let b = self.verts.get(line.v2)
+        Linedef {
+            x1: a.x,
+            y1: a.y,
+            x2: b.x,
+            y2: b.y,
+            special: line.special,
+            flags: line.flags,
+            side1: line.side1,
+        }
+
+    pub fn item_count(self: @World) -> i64
+        self.items.len
+
+    # One pickup. A bad index is already taken.
+    pub fn item_at(self: @World, index: i64) -> Pickup
+        if index < 0 or index >= self.items.len
+            return Pickup { x: 0, y: 0, kind: ItemKind.Health, taken: true }
+        let item = self.items.get(index)
+        Pickup { x: item.x, y: item.y, kind: item.kind, taken: item.taken }
+
+    # One monster, positions in map units. A bad index has health -1.
+    pub fn foe_at(self: @World, index: i64) -> Foe
+        if index < 0 or index >= self.monsters.len
+            return Foe { x: 0, y: 0, angle: 0, health: -1, awake: false, kind: ActorKind.Zombie }
+        let m = self.monsters.get(index)
+        Foe {
+            x: m.x / FRAC,
+            y: m.y / FRAC,
+            angle: m.angle,
+            health: m.health,
+            awake: m.awake,
+            kind: m.kind,
+        }
+
+    # The ceiling of the door on this linedef, or -1 when it is not a door.
+    pub fn door_ceiling(self: @World, line_index: i64) -> i64
+        var found: i64 = -1
+        for i in 0..self.doors.len
+            if self.doors.get(i).line == line_index
+                found = i
+        if found < 0
+            return -1
+        self.door_height(found)
+
+    # One PLAYPAL byte, or 0 past the palette.
+    pub fn palette_at(self: @World, index: i64) -> u8
+        if index < 0 or index >= self.palette.len
+            return 0
+        self.palette.get(index)
+
+    # Stand at map-unit `x`, `y`, facing `angle`.
+    pub fn place(self: @&World, x: i64, y: i64, angle: u32)
+        self.player.x = x * FRAC
+        self.player.y = y * FRAC
+        self.player.angle = angle
+
+    # The level again, from the player start, as a new game.
+    pub fn revive(self: @&World)
+        self.restart()
+        self.deaths = 0
+
+    # True when the linedef blocks a player.
+    pub fn line_solid(self: @World, index: i64) -> bool
+        if index < 0 or index >= self.lines.len
+            return true
+        self.impassable(self.lines.get(index))
+
+    # One 35 Hz step from `cmd`.
+    pub fn tic(self: @&World, cmd: Command)
+        if self.outcome == Outcome.Cleared or self.outcome == Outcome.Dead
+            return
+        self.tick_doors()
+        self.player.angle = bam_add(self.player.angle, cmd.turn * FRAC)
+        var dx: i64 = 0
+        var dy: i64 = 0
+        if cmd.forward != 0
+            let (fx, fy) = thrust_xy(self.player.angle, cmd.forward * 2048)
+            dx += fx
+            dy += fy
+        if cmd.side != 0
+            let side_ang: u32 = bam_add(self.player.angle, 0 - ANG90)
+            let (sx, sy) = thrust_xy(side_ang, cmd.side * 2048)
+            dx += sx
+            dy += sy
+        if dx != 0 or dy != 0
+            self.try_move(dx, dy)
+        self.pickups()
+        if cmd.use and not self.use_down
+            self.use_lines()
+        self.use_down = cmd.use
+        # S_PISTOL1 lasts four tics. Holding fire shoots on the tic that
+        # state is entered, then again when it ends, not on the tics between.
+        if self.weapon_tic > 0
+            self.weapon_tic -= 1
+        if self.weapon_tic == 0 and cmd.fire
+            let loaded: i64 = self.player.bullets
+            self.fire()
+            if self.player.bullets < loaded
+                self.weapon_tic = PISTOL_TICS
+        self.notice_monsters()
+        self.think_monsters()
+        if self.player.health <= 0
+            self.player.health = 0
+            self.deaths += 1
+            self.outcome = Outcome.Dead
+
+    fn tick_doors(self: @&World)
+        for i in 0..self.doors.len
+            var door = self.doors.get(i)
+            if door.sector < 0 or door.sector >= self.sectors.len
+                continue
+            var sec = self.sectors.get(door.sector)
+            match door.phase
+                Shut => pass
+                Opening =>
+                    sec.ceil_h += DOOR_SPEED
+                    if sec.ceil_h >= door.open_h
+                        sec.ceil_h = door.open_h
+                        door.phase = DoorPhase.Waiting
+                        door.wait = DOOR_WAIT
+                Waiting =>
+                    door.wait -= 1
+                    if door.wait <= 0
+                        door.phase = DoorPhase.Closing
+                Closing =>
+                    sec.ceil_h -= DOOR_SPEED
+                    if sec.ceil_h <= door.closed_h
+                        sec.ceil_h = door.closed_h
+                        door.phase = DoorPhase.Shut
+            self.sectors.set(door.sector, sec)
+            self.doors.set(i, door)
+
+    fn try_move(self: @&World, dx: i64, dy: i64)
+        let nx: i64 = self.player.x + dx
+        let ny: i64 = self.player.y + dy
+        if self.blocked(map_of(nx), map_of(ny))
+            return
+        self.player.x = nx
+        self.player.y = ny
+
+    # Walls stop the step. A monster does not: a step has no slide, so the
+    # first one that woke would pin the player in place.
+    fn blocked(self: @World, px: f64, py: f64) -> bool
+        for i in 0..self.lines.len
+            let line = self.lines.get(i)
+            if self.near_line(line, px, py) and self.impassable(line)
+                return true
+        false
+
+    fn near_line(self: @World, line: Line, px: f64, py: f64) -> bool
+        if line.v1 < 0 or line.v2 < 0
+            return true
+        if line.v1 >= self.verts.len or line.v2 >= self.verts.len
+            return true
+        let a = self.verts.get(line.v1)
+        let b = self.verts.get(line.v2)
+        let d2: f64 = dist2_seg(px, py, a.x as f64, a.y as f64, b.x as f64, b.y as f64)
+        d2 < PLAYER_RADIUS * PLAYER_RADIUS
+
+    fn impassable(self: @World, line: Line) -> bool
+        if line.side1 < 0
+            return true
+        if (line.flags & 1) != 0
+            return true
+        let a: i64 = side_sector(@self.sides, @self.sectors, line.side0)
+        let b: i64 = side_sector(@self.sides, @self.sectors, line.side1)
+        if a < 0 or b < 0
+            return true
+        let sa = self.sectors.get(a)
+        let sb = self.sectors.get(b)
+        var top: i64 = sa.ceil_h
+        if sb.ceil_h < top
+            top = sb.ceil_h
+        var bot: i64 = sa.floor_h
+        if sb.floor_h > bot
+            bot = sb.floor_h
+        if top - bot < PLAYER_HEIGHT
+            return true
+        bot > MAX_STEP
+
+    fn pickups(self: @&World)
+        let px: f64 = map_of(self.player.x)
+        let py: f64 = map_of(self.player.y)
+        for i in 0..self.items.len
+            var item = self.items.get(i)
+            if item.taken
+                continue
+            let dx: f64 = px - (item.x as f64)
+            let dy: f64 = py - (item.y as f64)
+            let reach: f64 = PLAYER_RADIUS + 20.0
+            if dx * dx + dy * dy < reach * reach
+                self.give(item.kind)
+                item.taken = true
+                self.items.set(i, item)
+
+    fn give(self: @&World, kind: ItemKind)
+        match kind
+            Health =>
+                if self.player.health < MAX_HEALTH
+                    self.player.health += 1
+            Clip =>
+                self.player.bullets += 10
+                if self.player.bullets > MAX_BULLETS
+                    self.player.bullets = MAX_BULLETS
+            Shotgun =>
+                if not self.player.shotgun
+                    self.player.shotgun = true
+                    self.player.shells += 8
+                    if self.player.shells > MAX_SHELLS
+                        self.player.shells = MAX_SHELLS
+            Yellow => self.player.yellow = true
+            Blue => self.player.blue = true
+            Red => self.player.red = true
+
+    fn use_lines(self: @&World)
+        let px: f64 = map_of(self.player.x)
+        let py: f64 = map_of(self.player.y)
+        let dx: f64 = (cos_bam(self.player.angle) as f64) / 65536.0
+        let dy: f64 = (sin_bam(self.player.angle) as f64) / 65536.0
+        var best_t: f64 = USE_RANGE + 1.0
+        var best: i64 = -1
+        for i in 0..self.lines.len
+            let line = self.lines.get(i)
+            if line.special == 0
+                continue
+            match self.ray_line(px, py, dx, dy, line)
+                Some(t) =>
+                    if t <= USE_RANGE and t < best_t
+                        best_t = t
+                        best = i
+                None => pass
+        if best >= 0
+            self.activate(best)
+
+    fn ray_line(self: @World, px: f64, py: f64, dx: f64, dy: f64, line: Line) -> Option<f64>
+        if line.v1 < 0 or line.v2 < 0
+            return None
+        if line.v1 >= self.verts.len or line.v2 >= self.verts.len
+            return None
+        let a = self.verts.get(line.v1)
+        let b = self.verts.get(line.v2)
+        ray_hit(px, py, dx, dy, a.x as f64, a.y as f64, b.x as f64, b.y as f64)
+
+    fn activate(self: @&World, index: i64)
+        let line = self.lines.get(index)
+        if line.special == 11
+            self.outcome = Outcome.Cleared
+            var spent = line
+            spent.special = 0
+            self.lines.set(index, spent)
+            return
+        if line.special == 26 and not self.player.blue
+            return
+        if line.special == 27 and not self.player.yellow
+            return
+        if line.special == 28 and not self.player.red
+            return
+        let opens: bool = line.special == 1 or line.special == 26 or line.special == 27 or line.special == 28
+        if opens
+            self.open_door(index)
+
+    fn open_door(self: @&World, line_index: i64)
+        for i in 0..self.doors.len
+            var door = self.doors.get(i)
+            if door.line == line_index and door.phase == DoorPhase.Shut
+                door.phase = DoorPhase.Opening
+                self.doors.set(i, door)
+                return
+
+    fn fire(self: @&World)
+        if self.player.bullets <= 0
+            return
+        self.player.bullets -= 1
+        let damage: i64 = ((self.p_random() % 3) + 1) * 5
+        let px: f64 = map_of(self.player.x)
+        let py: f64 = map_of(self.player.y)
+        let dx: f64 = (cos_bam(self.player.angle) as f64) / 65536.0
+        let dy: f64 = (sin_bam(self.player.angle) as f64) / 65536.0
+        match self.aim_monster(px, py, dx, dy)
+            Some(index) => self.damage_monster(index, damage)
+            None => pass
+
+    fn aim_monster(self: @World, px: f64, py: f64, dx: f64, dy: f64) -> Option<i64>
+        var best_i: i64 = -1
+        var best_t: f64 = MISSILE_RANGE
+        for i in 0..self.monsters.len
+            let m = self.monsters.get(i)
+            if m.health <= 0
+                continue
+            let rx: f64 = map_of(m.x) - px
+            let ry: f64 = map_of(m.y) - py
+            let t: f64 = rx * dx + ry * dy
+            if t <= 0.0 or t >= best_t
+                continue
+            let perp: f64 = rx * rx + ry * ry - t * t
+            let rad: f64 = m.radius as f64
+            if perp < rad * rad
+                best_t = t
+                best_i = i
+        if best_i < 0
+            return None
+        if self.nearest_wall(px, py, dx, dy) <= best_t
+            return None
+        Some(best_i)
+
+    fn nearest_wall(self: @World, px: f64, py: f64, dx: f64, dy: f64) -> f64
+        var best: f64 = MISSILE_RANGE
+        for i in 0..self.lines.len
+            let line = self.lines.get(i)
+            if not self.impassable(line)
+                continue
+            match self.ray_line(px, py, dx, dy, line)
+                Some(t) =>
+                    if t < best
+                        best = t
+                None => pass
+        best
+
+    fn damage_monster(self: @&World, index: i64, damage: i64)
+        var m = self.monsters.get(index)
+        m.health -= damage
+        let pain: i64 = self.p_random()
+        if m.health <= 0
+            m.health = 0
+        else if pain < 256
+            m.awake = true
+        self.monsters.set(index, m)
+
+    fn p_random(self: @&World) -> i64
+        self.rng_i = (self.rng_i + 1) & 255
+        rng_at(self.rng_i)
+
+    fn notice_monsters(self: @&World)
+        let px: f64 = map_of(self.player.x)
+        let py: f64 = map_of(self.player.y)
+        for i in 0..self.monsters.len
+            var m = self.monsters.get(i)
+            if m.health <= 0 or m.awake
+                continue
+            if self.monster_sees(m, px, py)
+                m.awake = true
+                self.monsters.set(i, m)
+
+    fn monster_sees(self: @World, m: Actor, px: f64, py: f64) -> bool
+        let mx: f64 = map_of(m.x)
+        let my: f64 = map_of(m.y)
+        let dx: f64 = px - mx
+        let dy: f64 = py - my
+        let fx: f64 = (cos_bam(m.angle) as f64) / 65536.0
+        let fy: f64 = (sin_bam(m.angle) as f64) / 65536.0
+        if dx * fx + dy * fy <= 0.0
+            return false
+        if dx * dx + dy * dy > MISSILE_RANGE * MISSILE_RANGE
+            return false
+        self.los_clear(mx, my, px, py)
+
+    fn think_monsters(self: @&World)
+        for i in 0..self.monsters.len
+            let m = self.monsters.get(i)
+            if m.health <= 0 or not m.awake
+                continue
+            if m.reaction > 0
+                var waiting = m
+                waiting.reaction -= 1
+                self.monsters.set(i, waiting)
+            else
+                self.monster_attack(i)
+
+    fn monster_attack(self: @&World, index: i64)
+        let m = self.monsters.get(index)
+        let px: f64 = map_of(self.player.x)
+        let py: f64 = map_of(self.player.y)
+        let mx: f64 = map_of(m.x)
+        let my: f64 = map_of(m.y)
+        let dx: f64 = px - mx
+        let dy: f64 = py - my
+        let apart: f64 = dx * dx + dy * dy
+        if apart >= MELEE_RANGE2 and self.los_clear(mx, my, px, py)
+            self.step_toward(index, dx, dy)
+        let stepped = self.monsters.get(index)
+        let sx: f64 = map_of(stepped.x)
+        let sy: f64 = map_of(stepped.y)
+        let sdx: f64 = px - sx
+        let sdy: f64 = py - sy
+        let close: f64 = sdx * sdx + sdy * sdy
+        var damage: i64 = 0
+        if close < MELEE_RANGE2
+            damage = ((self.p_random() % 8) + 1) * 3
+        else if self.los_clear(sx, sy, px, py)
+            if m.kind == ActorKind.Zombie
+                damage = ((self.p_random() % 5) + 1) * 3
+            else
+                damage = ((self.p_random() % 8) + 1) * 3
+        if damage > 0
+            self.player.health -= damage
+
+    fn step_toward(self: @&World, index: i64, dx: f64, dy: f64)
+        var m = self.monsters.get(index)
+        let pace: i64 = m.speed * FRAC
+        if dx > 8.0
+            m.x += pace
+        else if dx < 0.0 - 8.0
+            m.x -= pace
+        if dy > 8.0
+            m.y += pace
+        else if dy < 0.0 - 8.0
+            m.y -= pace
+        if self.point_hits_wall(map_of(m.x), map_of(m.y), m.radius as f64)
+            return
+        self.monsters.set(index, m)
+
+    fn point_hits_wall(self: @World, px: f64, py: f64, radius: f64) -> bool
+        for i in 0..self.lines.len
+            let line = self.lines.get(i)
+            if not self.impassable(line)
+                continue
+            if line.v1 < 0 or line.v2 < 0
+                continue
+            if line.v1 >= self.verts.len or line.v2 >= self.verts.len
+                continue
+            let a = self.verts.get(line.v1)
+            let b = self.verts.get(line.v2)
+            let gap: f64 = dist2_seg(px, py, a.x as f64, a.y as f64, b.x as f64, b.y as f64)
+            if gap < radius * radius
+                return true
+        false
+
+    fn los_clear(self: @World, x0: f64, y0: f64, x1: f64, y1: f64) -> bool
+        let dx: f64 = x1 - x0
+        let dy: f64 = y1 - y0
+        for i in 0..self.lines.len
+            let line = self.lines.get(i)
+            if not self.impassable(line)
+                continue
+            match self.ray_line(x0, y0, dx, dy, line)
+                Some(t) =>
+                    if t > 0.001 and t < 0.999
+                        return false
+                None => pass
+        true
+
+    fn restart(self: @&World)
+        self.player = self.base_player
+        self.use_down = false
+        self.weapon_tic = 0
+        self.rng_i = 0
+        self.outcome = Outcome.Playing
+        restore<Line>(@&self.lines, @self.base_lines)
+        restore<Sector>(@&self.sectors, @self.base_sectors)
+        restore<Actor>(@&self.monsters, @self.base_monsters)
+        restore<Item>(@&self.items, @self.base_items)
+        restore<Door>(@&self.doors, @self.base_doors)
+
+fn restore<T>(dst: @&Vec<T>, src: @Vec<T>)
+    if dst.len != src.len
+        return
+    for i in 0..dst.len
+        dst.set(i, src.get(i))

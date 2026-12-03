@@ -1,0 +1,249 @@
+# level: the committed Freedoom map, drawn with its own pictures.
+import ritzlib.fs { write_file_bytes }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.instant { Instant }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
+import ritzlib.time
+
+import lib.raster { draw_level, present_nearest }
+import lib.sim { World, world_from_file }
+import lib.wad { WadError }
+
+const COLOR_W: i64 = 160
+const COLOR_H: i64 = 100
+const GAME_W: i64 = 320
+const GAME_H: i64 = 200
+
+fn count_rgb(px: [u8], r: i64, g: i64, b: i64) -> i64
+    var n: i64 = 0
+    var i: i64 = 0
+    while i + 3 < px.len
+        if (px[i] as i64) == r and (px[i + 1] as i64) == g and (px[i + 2] as i64) == b
+            n += 1
+        i += 4
+    n
+
+fn count_colored(px: [u8]) -> i64
+    var n: i64 = 0
+    var i: i64 = 0
+    while i + 3 < px.len
+        if px[i] != 0 or px[i + 1] != 0 or px[i + 2] != 0
+            n += 1
+        i += 4
+    n
+
+fn mark_pictures(world: @World, mark: @&Vec<u8>)
+    var i: i64 = 0
+    while i < world.images.len
+        let image = @world.images[i]
+        var p: i64 = 0
+        while p < image.pixels.len
+            let index: i64 = image.pixels.get(p) as i64
+            if index > 0 and index < mark.len
+                mark.set(index, 1)
+            p += 1
+        i += 1
+
+fn has_wide_picture(world: @World) -> bool
+    var i: i64 = 0
+    while i < world.images.len
+        if world.images[i].width > 64
+            return true
+        i += 1
+    false
+
+fn palette_matches(world: @World, mark: @Vec<u8>, r: i64, g: i64, b: i64) -> i64
+    var i: i64 = 0
+    while i < 256 and i < mark.len
+        if mark.get(i) != 0
+            let at: i64 = i * 3
+            if at + 2 < world.palette.len
+                let pr: i64 = world.palette.get(at) as i64
+                let pg: i64 = world.palette.get(at + 1) as i64
+                let pb: i64 = world.palette.get(at + 2) as i64
+                if pr == r and pg == g and pb == b
+                    return i
+        i += 1
+    -1
+
+# How many PLAYPAL colors from the map pictures cover more than `need` pixels.
+fn picture_colors(world: @World, px: [u8], mark: @Vec<u8>, need: i64) -> i64
+    var bins: Vec<i64> = vec_zeroed<i64>(256)
+    var i: i64 = 0
+    while i + 3 < px.len
+        let r: i64 = px[i] as i64
+        let g: i64 = px[i + 1] as i64
+        let b: i64 = px[i + 2] as i64
+        if r != 0 or g != 0 or b != 0
+            let index: i64 = palette_matches(world, mark, r, g, b)
+            if index >= 0 and index < bins.len
+                bins.set(index, bins.get(index) + 1)
+        i += 4
+    var distinct: i64 = 0
+    var n: i64 = 0
+    while n < bins.len
+        if bins.get(n) > need
+            distinct += 1
+        n += 1
+    distinct
+
+[[test_helper]]
+fn accept_iwad(path: StrView) -> i32
+    match world_from_file(path)
+        Err(err) =>
+            match err
+                Unreadable(_) => 0
+                _ =>
+                    assert false, "a present wad loads its first map"
+                    1
+        Ok(loaded) =>
+            let world: World = loaded
+            assert world.palette_len() == 768, "PLAYPAL"
+            assert world.image_count() > 2, "the first map's pictures"
+            assert world.player_x() != 0 or world.player_y() != 0, "a player start"
+            0
+
+[[test]]
+fn test_present_nearest_replicates_an_integer_scale() -> i32
+    var src: Vec<u8> = vec_zeroed<u8>(16)
+    src.set(0, 255)
+    src.set(5, 255)
+    src.set(10, 255)
+    src.set(12, 255)
+    src.set(13, 255)
+    src.set(14, 255)
+    var dst: Vec<u32> = vec_zeroed<u32>(16)
+    let drew: bool = present_nearest(span_from_vec<u8>(@src), 2, 2, span_from_vec<u32>(@dst), 4, 4, 4, false)
+    assert drew, "an integer scale presents"
+    let red: u32 = 255 << 16
+    let green: u32 = 255 << 8
+    assert dst.get(0) == red, "the top left source pixel"
+    assert dst.get(1) == red, "replicated across the scale"
+    assert dst.get(4) == red, "replicated down the scale"
+    assert dst.get(2) == green, "the next source column"
+    assert dst.get(15) == 0xFFFFFF, "the far source pixel"
+    0
+
+[[test]]
+fn test_present_nearest_samples_a_fractional_scale() -> i32
+    var src: Vec<u8> = vec_zeroed<u8>(16)
+    src.set(0, 10)
+    src.set(4, 20)
+    var dst: Vec<u32> = vec_zeroed<u32>(6)
+    let drew: bool = present_nearest(span_from_vec<u8>(@src), 2, 2, span_from_vec<u32>(@dst), 3, 2, 3, false)
+    assert drew, "a fractional scale presents"
+    assert dst.get(0) == (10 << 16), "the first column stays on the first source pixel"
+    assert dst.get(2) == (20 << 16), "the last column reaches the next source pixel"
+    let refused: bool = present_nearest(span_from_vec<u8>(@src), 2, 2, span_from_vec<u32>(@dst), 3, 2, 3, false)
+    assert refused, "the same buffers still present"
+    var short: Vec<u8> = vec_zeroed<u8>(4)
+    let bad: bool = present_nearest(span_from_vec<u8>(@short), 2, 2, span_from_vec<u32>(@dst), 2, 2, 2, false)
+    assert not bad, "a short source does not present"
+    0
+
+[[test]]
+fn test_draw_level_refuses_a_short_buffer() -> i32
+    match world_from_file("test/fixtures/map.wad")
+        Err(_) =>
+            assert false, "the fixture map loads"
+            1
+        Ok(loaded) =>
+            let world: World = loaded
+            var color: Vec<u8> = vec_zeroed<u8>(4)
+            let drew: bool = draw_level(@world, span_from_vec<u8>(@color), 96, 64)
+            assert not drew, "a short buffer does not draw"
+            0
+
+[[test]]
+fn test_draw_level_paints_the_fixture_room() -> i32
+    match world_from_file("test/fixtures/map.wad")
+        Err(_) =>
+            assert false, "the fixture map loads"
+            1
+        Ok(loaded) =>
+            let world: World = loaded
+            var color: Vec<u8> = vec_zeroed<u8>(96 * 64 * 4)
+            let drew: bool = draw_level(@world, span_from_vec<u8>(@color), 96, 64)
+            assert drew, "the fixture view draws"
+            assert count_colored(@color) > 100, "the room covers the frame"
+            0
+
+[[test]]
+fn test_freedoom_view_uses_the_map_palette() -> i32
+    match world_from_file("test/fixtures/e1m1.wad")
+        Err(_) =>
+            assert false, "e1m1 loads"
+            1
+        Ok(loaded) =>
+            let world: World = loaded
+            assert world.palette_len() == 768, "PLAYPAL"
+            assert world.player_x() == (0 - 416) * 65536, "the freedoom player start x"
+            assert world.player_y() == 256 * 65536, "the freedoom player start y"
+            assert world.image_count() > 40, "walls, flats and sprites"
+            assert has_wide_picture(@world), "a composed wall is wider than a flat"
+            assert world.health() == 100, "health starts at 100"
+            assert world.bullets() == 50, "the pistol starts with 50"
+            var color: Vec<u8> = vec_zeroed<u8>(COLOR_W * COLOR_H * 4)
+            let drew: bool = draw_level(@world, span_from_vec<u8>(@color), COLOR_W, COLOR_H)
+            assert drew, "the player-start view draws"
+            let wrote: bool = match write_file_bytes("build/debug/e1m1.rgba", @color)
+                Ok(_) => true
+                Err(_) => false
+            assert wrote, "the frame is written"
+            let pixels: i64 = COLOR_W * COLOR_H
+            assert count_colored(@color) * 2 > pixels, "most of the frame is the level"
+            var mark: Vec<u8> = vec_zeroed<u8>(256)
+            mark_pictures(@world, @&mark)
+            let kinds: i64 = picture_colors(@world, @color, @mark, 20)
+            assert kinds >= 2, "two PLAYPAL colors from the map pictures"
+            let gray: i64 = count_rgb(@color, 128, 128, 128)
+            let blue: i64 = count_rgb(@color, 0, 0, 255)
+            assert gray * 20 < pixels, "not the fixture gray"
+            assert blue * 20 < pixels, "not the fixture blue"
+            let white: i64 = count_rgb(@color, 255, 255, 255)
+            assert white > 40, "health and ammo"
+            0
+
+[[test]]
+fn test_a_full_iwad_loads_its_first_map_when_present() -> i32
+    if accept_iwad("/usr/share/games/doom/freedoom1.wad") != 0
+        return 1
+    if accept_iwad("/usr/share/doom/freedoom1.wad") != 0
+        return 1
+    if accept_iwad("/usr/share/games/doom/doom1.wad") != 0
+        return 1
+    if accept_iwad("/usr/share/doom/doom1.wad") != 0
+        return 1
+    if accept_iwad("test/fixtures/freedoom1.wad") != 0
+        return 1
+    accept_iwad("test/fixtures/doom1.wad")
+
+[[test]]
+fn test_draw_and_present_finish_within_the_time_limits() -> i32
+    match world_from_file("test/fixtures/e1m1.wad")
+        Err(_) =>
+            assert false, "e1m1 loads"
+            1
+        Ok(loaded) =>
+            let world: World = loaded
+            var color: Vec<u8> = vec_zeroed<u8>(GAME_W * GAME_H * 4)
+            let draw_at: Instant = Instant.now()
+            let drew: bool = draw_level(@world, span_from_vec<u8>(@color), GAME_W, GAME_H)
+            let draw_ms: i64 = draw_at.elapsed().as_millis()
+            assert drew, "the game frame draws"
+            var hd: Vec<u32> = vec_zeroed<u32>(1920 * 1080)
+            let hd_at: Instant = Instant.now()
+            let hd_ok: bool = present_nearest(span_from_vec<u8>(@color), GAME_W, GAME_H, span_from_vec<u32>(@hd), 1920, 1080, 1920, false)
+            let hd_ms: i64 = hd_at.elapsed().as_millis()
+            assert hd_ok, "1920x1080 presents"
+            var uhd: Vec<u32> = vec_zeroed<u32>(3840 * 2400)
+            let uhd_at: Instant = Instant.now()
+            let uhd_ok: bool = present_nearest(span_from_vec<u8>(@color), GAME_W, GAME_H, span_from_vec<u32>(@uhd), 3840, 2400, 3840, false)
+            let uhd_ms: i64 = uhd_at.elapsed().as_millis()
+            assert uhd_ok, "3840x2400 presents"
+            print("frame-ms draw {draw_ms} present-1080 {hd_ms} present-4k {uhd_ms}\n")
+            assert draw_ms <= 100, "one game frame is under 100 ms"
+            assert hd_ms <= 50, "1920x1080 present is under 50 ms"
+            assert uhd_ms <= 250, "3840x2400 present is under 250 ms"
+            0

@@ -30,6 +30,12 @@ pub const I8042_CMD_ENABLE1: u8 = 0xAE
 pub const I8042_CMD_SELF_TEST: u8 = 0xAA
 pub const I8042_SELF_TEST_OK: u8 = 0x55
 pub const I8042_KBD_ENABLE: u8 = 0xF4
+# Stop scanning so a scan-set change is accepted.
+pub const I8042_KBD_DISABLE: u8 = 0xF5
+# Select the scan set. The next byte is the set number.
+pub const I8042_KBD_SCANSET: u8 = 0xF0
+# Scan set 2, the keyboard's native set. Translation folds it to set 1.
+pub const I8042_KBD_SET2: u8 = 0x02
 
 # Command byte: bit 0 IRQ1, bit 1 aux IRQ, bit 4 port 1 clock off,
 # bit 5 aux clock off, bit 6 scan-set translation.
@@ -58,6 +64,16 @@ const SC1_CTRL: u8 = 0x1D
 const SC1_CAPS: u8 = 0x3A
 const SC1_ALT: u8 = 0x38
 const SC1_TAB: u8 = 0x0F
+# Linux evdev codes. The left-hand modifiers use the same number as their
+# set-1 make code; the extended right-hand ones do not.
+const EV_LEFTCTRL: u16 = 29
+const EV_LEFTSHIFT: u16 = 42
+const EV_RIGHTSHIFT: u16 = 54
+const EV_LEFTALT: u16 = 56
+const EV_RIGHTCTRL: u16 = 97
+const EV_RIGHTALT: u16 = 100
+const EV_LEFTMETA: u16 = 125
+const EV_RIGHTMETA: u16 = 126
 # Set 1's extended (E0-prefixed) Windows/Super keys.
 const SC1_META_LEFT: u8 = 0x5B
 const SC1_META_RIGHT: u8 = 0x5C
@@ -85,33 +101,42 @@ pub const KEY_BYTES_MAX: i64 = 6
 # What one scan code sends the terminal: nothing, one character, or an ANSI
 # key sequence for a navigation key. Fixed size, so a decoder in the IRQ
 # handler allocates nothing.
+# `code` is the evdev key when this scan is a modifier press or release
+# (those type no byte). 0 means this scan is not one of those edges.
+# `down` is the press; a release is `code != 0` and `down` false.
 pub struct Keys
     bytes: [6]u8
     len: i64
+    code: u16
+    down: bool
 
 fn keys_none() -> Keys
-    Keys { bytes: [0; 6], len: 0 }
+    Keys { bytes: [0; 6], len: 0, code: 0, down: false }
+
+# A modifier edge. The terminal byte string stays empty.
+fn keys_mod(code: u16, down: bool) -> Keys
+    Keys { bytes: [0; 6], len: 0, code: code, down: down }
 
 fn keys_char(c: u8) -> Keys
-    Keys { bytes: [c, 0, 0, 0, 0, 0], len: 1 }
+    Keys { bytes: [c, 0, 0, 0, 0, 0], len: 1, code: 0, down: false }
 
 # ESC [ `final`: Up, Down, Right, Left, Home or End.
 fn keys_csi(final: u8) -> Keys
-    Keys { bytes: [ASCII_ESC, '[', final, 0, 0, 0], len: 3 }
+    Keys { bytes: [ASCII_ESC, '[', final, 0, 0, 0], len: 3, code: 0, down: false }
 
 # ESC [ `digit` ~: Insert, Delete, Page Up or Page Down.
 fn keys_csi_digit(digit: u8) -> Keys
-    Keys { bytes: [ASCII_ESC, '[', digit, '~', 0, 0], len: 4 }
+    Keys { bytes: [ASCII_ESC, '[', digit, '~', 0, 0], len: 4, code: 0, down: false }
 
 # ESC [ 1 ; 2 `final`: Shift+Home or Shift+End, the terminal's scrollback
 # keys. The unshifted keys move the line editor's caret.
 fn keys_csi_shift(final: u8) -> Keys
-    Keys { bytes: [ASCII_ESC, '[', '1', ';', '2', final], len: 6 }
+    Keys { bytes: [ASCII_ESC, '[', '1', ';', '2', final], len: 6, code: 0, down: false }
 
 # ESC [ `digit` ; 2 ~: Shift+Page Up or Shift+Page Down, the terminal's page
 # scrollback keys.
 fn keys_csi_shift_digit(digit: u8) -> Keys
-    Keys { bytes: [ASCII_ESC, '[', digit, ';', '2', '~'], len: 6 }
+    Keys { bytes: [ASCII_ESC, '[', digit, ';', '2', '~'], len: 6, code: 0, down: false }
 
 # AML DWordPrefix: an EisaId ("PNP0303") in a DSDT is this byte and the
 # compressed id, little-endian.
@@ -459,19 +484,40 @@ fn ext_sequence(code: u8, shift: bool) -> Keys
         0x53 => keys_csi_digit('3') # Delete
         _ => keys_none()
 
+# The evdev code of a modifier scan, or 0 for a key that only changes a
+# lock (Caps) or is not a modifier.
+fn evdev_modifier(code: u8, ext: bool) -> u16
+    if code == SC1_LSHIFT and not ext
+        return EV_LEFTSHIFT
+    if code == SC1_RSHIFT and not ext
+        return EV_RIGHTSHIFT
+    if code == SC1_CTRL
+        if ext
+            return EV_RIGHTCTRL
+        return EV_LEFTCTRL
+    if code == SC1_ALT
+        if ext
+            return EV_RIGHTALT
+        return EV_LEFTALT
+    if ext and code == SC1_META_LEFT
+        return EV_LEFTMETA
+    if ext and code == SC1_META_RIGHT
+        return EV_RIGHTMETA
+    0
+
 fn accept_set1(d: @&KbdDec, code: u8, release: bool, ext: bool) -> Keys
     if code == SC1_LSHIFT and not ext
         d.lshift = not release
-        return keys_none()
+        return keys_mod(EV_LEFTSHIFT, not release)
     if code == SC1_RSHIFT and not ext
         d.rshift = not release
-        return keys_none()
+        return keys_mod(EV_RIGHTSHIFT, not release)
     if code == SC1_CTRL
         if ext
             d.rctrl = not release
         else
             d.lctrl = not release
-        return keys_none()
+        return keys_mod(evdev_modifier(code, ext), not release)
     if code == SC1_CAPS and not ext
         if not release
             d.caps = not d.caps
@@ -481,13 +527,13 @@ fn accept_set1(d: @&KbdDec, code: u8, release: bool, ext: bool) -> Keys
             d.ralt = not release
         else
             d.lalt = not release
-        return keys_none()
+        return keys_mod(evdev_modifier(code, ext), not release)
     if ext and code == SC1_META_LEFT
         d.lmeta = not release
-        return keys_none()
+        return keys_mod(EV_LEFTMETA, not release)
     if ext and code == SC1_META_RIGHT
         d.rmeta = not release
-        return keys_none()
+        return keys_mod(EV_RIGHTMETA, not release)
     if release
         return keys_none()
     # Super is a window modifier: what it is held for is a chord for the
@@ -675,6 +721,16 @@ fn configure_port1(ops: @&PortOps) -> bool
                 None => (cfg & I8042_CFG_TRANSLATE) != 0
         None => true
 
+# One byte to the keyboard, and its answer is consumed. A missing answer
+# does not fail the probe: the keyboard may be plugged in later.
+fn kbd_send(ops: @&PortOps, b: u8)
+    if not wait_idle(ops)
+        return
+    write_data(ops, b)
+    match read_obf(ops)
+        Some(_) => pass
+        None => pass
+
 # Disable both ports, flush, self-test. 0x55 brings port 1 back up. A
 # different answer does too when `acpi_kbd` is set (the keyboard device is
 # in the firmware); without it, SelfTestFailed. Silence, or a floating
@@ -694,11 +750,13 @@ pub fn i8042_probe(ops: @&PortOps, acpi_kbd: bool) -> Result<KbdProbe, KbdProbeE
         None => return Err(KbdProbeError.NoAnswer)
     let translated: bool = configure_port1(ops)
     send_cmd(ops, I8042_CMD_ENABLE1)?
-    if wait_idle(ops)
-        write_data(ops, I8042_KBD_ENABLE)
-        # The keyboard's ACK (0xFA). A keyboard that does not ACK still
-        # gets its IRQ routed: it may be plugged in later.
-        match read_obf(ops)
-            Some(_) => pass
-            None => pass
+    # Firmware often leaves scan set 1. If the controller then ignores the
+    # translate bit, those set-1 bytes reach the set-2 decoder: Backspace
+    # (0x0E) becomes '`' and Enter (0x1C) becomes 'a'. Set 2 is what
+    # translation folds into set 1, and what the set-2 decoder reads when
+    # the bit stays clear.
+    kbd_send(ops, I8042_KBD_DISABLE)
+    kbd_send(ops, I8042_KBD_SCANSET)
+    kbd_send(ops, I8042_KBD_SET2)
+    kbd_send(ops, I8042_KBD_ENABLE)
     Ok(KbdProbe { translated: translated })

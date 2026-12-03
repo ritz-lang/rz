@@ -1,0 +1,179 @@
+# Console Shift and Ctrl type no terminal byte. The PS/2 decoder and the USB
+# boot keyboard report them as edges. The IRQ posts those edges, and the
+# read behind input_poll returns them. /bin/doom holds that edge, and it is
+# fire and run. A modifier posted before the first read is not a device, so
+# the session stays on terminal bytes.
+import ritzlib.termsession { Key, KeyDecoder, key_decoder }
+
+import harland.drivers.i8042.decode { ScanSet, kbd_dec_new, kbd_feed }
+import harland.drivers.input.console { ConsoleEvent, console_key_read, console_keys_init, input_post_key }
+import prism.input.key_event { key_bytes, keycode }
+import prism.protocol.event { KeyCode, Modifiers }
+import usb_abi.hid { HidKbd, MOD_LCTRL, MOD_LSHIFT }
+
+import lib.device { hold_event }
+import lib.input { Command, Held, command_from, held_none }
+import lib.play { GameKey, hold_key, held_or }
+
+# Set 1, what a translating controller delivers. Set 2 is the raw set.
+const SC1_LCTRL: u8 = 0x1D
+const SC1_EXT: u8 = 0xE0
+const SC1_UP: u8 = 0x48
+const SC2_LCTRL: u8 = 0x14
+const SC1_LCTRL_BREAK: u8 = 0x9D
+
+var g_report: [8]u8 = [0; 8]
+
+# The session names `code` and types nothing for it.
+[[test_helper]]
+fn session_types_nothing(code: u16, want: KeyCode)
+    match keycode(code)
+        Some(key) =>
+            assert key == want, "the console key"
+            let mods: Modifiers = Modifiers.none()
+            assert key_bytes(key, mods).len == 0, "the session types no byte"
+        None =>
+            assert false, "the console key"
+
+# The next edge the syscall would return to read_device.
+[[test_helper]]
+fn take_event() -> ConsoleEvent
+    match console_key_read()
+        Event(ev) => ev
+        NoDevice =>
+            assert false, "a posted modifier is waiting"
+            ConsoleEvent { event_type: 0, code: 0, value: 0 }
+
+# What the session's first poll sees: no device, so it keeps reading bytes.
+[[test_helper]]
+fn assert_no_device()
+    match console_key_read()
+        NoDevice => pass
+        Event(_) =>
+            assert false, "an empty console queue is not a device"
+
+# Drop queued edges, as the session does while it owns the frame.
+fn session_discard()
+    var n: i64 = 0
+    while n < 8
+        match console_key_read()
+            Event(_) => pass
+            NoDevice => return
+        n += 1
+
+# Hold whichever key the byte completed. read_bytes does this for every key.
+fn apply_key(held: @&Held, key: Key)
+    let which: GameKey = hold_key(held, key)
+    match which
+        GameKey.Up | GameKey.Down | GameKey.Left | GameKey.Right => pass
+        GameKey.StrafeLeft | GameKey.StrafeRight => pass
+        GameKey.Shift | GameKey.Alt | GameKey.Fire | GameKey.Use => pass
+        GameKey.Enter | GameKey.Escape | GameKey.None => pass
+
+# The bytes read_bytes feeds the terminal decoder, held for one tic.
+fn pulse_bytes(held: @&Held, bytes: [6]u8, n: i64)
+    var decoder: KeyDecoder = key_decoder()
+    var i: i64 = 0
+    while i < n
+        match decoder.feed(bytes[i])
+            Some(key) => apply_key(held, key)
+            None => pass
+        match decoder.take_held()
+            Some(key) => apply_key(held, key)
+            None => pass
+        i += 1
+
+fn usb_mods(mods: u8) -> [u8]
+    var i: i64 = 0
+    while i < 8
+        g_report[i] = 0
+        i += 1
+    g_report[0] = mods
+    @g_report
+
+[[test]]
+fn test_console_shift_and_ctrl_are_run_and_fire() -> i32
+    console_keys_init()
+    var ps2 = kbd_dec_new()
+    let ctrl = kbd_feed(@&ps2, ScanSet.Set1, SC1_LCTRL)
+    assert ctrl.len == 0, "ps/2 ctrl types no terminal byte"
+    assert ctrl.down, "ps/2 ctrl went down"
+    session_types_nothing(ctrl.code, KeyCode.CtrlLeft)
+
+    # Posted before anyone has read: not an event. keyboard_input stays false
+    # and the session keeps the byte path.
+    input_post_key(ctrl.code, ctrl.down)
+    assert_no_device()
+    assert_no_device()
+
+    # The IRQ posts the edge after that first read. read_device takes it.
+    input_post_key(ctrl.code, ctrl.down)
+
+    var set2 = kbd_dec_new()
+    let raw_ctrl = kbd_feed(@&set2, ScanSet.Set2, SC2_LCTRL)
+    assert raw_ctrl.len == 0, "set 2 ctrl types no terminal byte"
+    assert raw_ctrl.down, "set 2 ctrl went down"
+    session_types_nothing(raw_ctrl.code, KeyCode.CtrlLeft)
+    input_post_key(raw_ctrl.code, raw_ctrl.down)
+
+    var usb = HidKbd.new()
+    let shift = usb.report(usb_mods(MOD_LSHIFT))
+    assert shift.len == 0, "usb shift types no terminal byte"
+    assert shift.nedges == 1, "usb shift is one edge"
+    assert shift.edges[0].down, "usb shift went down"
+    session_types_nothing(shift.edges[0].code, KeyCode.ShiftLeft)
+    input_post_key(shift.edges[0].code, shift.edges[0].down)
+
+    let ctrl_edge = usb.report(usb_mods(MOD_LCTRL | MOD_LSHIFT))
+    assert ctrl_edge.len == 0, "usb ctrl types no terminal byte"
+    assert ctrl_edge.nedges == 1, "usb ctrl is the new edge"
+    session_types_nothing(ctrl_edge.edges[0].code, KeyCode.CtrlLeft)
+    input_post_key(ctrl_edge.edges[0].code, ctrl_edge.edges[0].down)
+
+    let mark = kbd_feed(@&ps2, ScanSet.Set1, SC1_EXT)
+    assert mark.len == 0, "the extended prefix types nothing"
+    let up = kbd_feed(@&ps2, ScanSet.Set1, SC1_UP)
+    assert up.len == 3, "up is the arrow sequence"
+    input_post_key(up.code, up.down)
+
+    var sticky: Held = held_none()
+    let ps2_edge: ConsoleEvent = take_event()
+    assert hold_event(@&sticky, ps2_edge.event_type, ps2_edge.code, ps2_edge.value) == GameKey.Fire, "ps/2 ctrl is fire"
+    let set2_edge: ConsoleEvent = take_event()
+    assert hold_event(@&sticky, set2_edge.event_type, set2_edge.code, set2_edge.value) == GameKey.Fire, "set 2 ctrl is fire"
+    let shift_edge: ConsoleEvent = take_event()
+    assert hold_event(@&sticky, shift_edge.event_type, shift_edge.code, shift_edge.value) == GameKey.Shift, "usb shift is run"
+    let usb_ctrl: ConsoleEvent = take_event()
+    assert hold_event(@&sticky, usb_ctrl.event_type, usb_ctrl.code, usb_ctrl.value) == GameKey.Fire, "usb ctrl is fire"
+    assert_no_device()
+
+    var pulse: Held = held_none()
+    pulse_bytes(@&pulse, up.bytes, up.len)
+    let running: Command = command_from(held_or(sticky, pulse))
+
+    var walking_held: Held = held_none()
+    pulse_bytes(@&walking_held, up.bytes, up.len)
+    let walking: Command = command_from(walking_held)
+
+    assert running.fire, "ctrl fires"
+    assert not walking.fire, "up alone does not fire"
+    assert running.forward > walking.forward, "shift runs"
+
+    # The session owns the frame, so it drops a modifier instead of leaving
+    # it for a later client. Fire stays as the game already held it.
+    let broke = kbd_feed(@&ps2, ScanSet.Set1, SC1_LCTRL_BREAK)
+    assert broke.len == 0, "a ctrl break types nothing"
+    input_post_key(broke.code, true)
+    session_discard()
+    assert_no_device()
+    assert command_from(held_or(sticky, pulse)).fire, "a discarded break does not clear fire"
+
+    # The client holds the frame. The session does not discard, and the
+    # break reaches read_device.
+    input_post_key(broke.code, broke.down)
+    let released: ConsoleEvent = take_event()
+    assert hold_event(@&sticky, released.event_type, released.code, released.value) == GameKey.Fire, "the break is still ctrl"
+    let stopped: Command = command_from(held_or(sticky, pulse))
+    assert not stopped.fire, "ctrl released stops firing"
+    assert stopped.forward == running.forward, "shift is still held"
+    0

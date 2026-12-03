@@ -1,0 +1,321 @@
+# play: the menu, the 35 Hz step, death, and the level-complete step.
+# Quit is the menu's Quit entry. A key in play never ends the process.
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+import ritzlib.termsession { Key }
+
+import lib.input { Held, command_from }
+import lib.raster { draw_level }
+import lib.sim { Outcome, World, world_from_file }
+import lib.wad { WadError }
+
+# Where the player is. Quit is the only phase that ends the program.
+pub enum Phase
+    Menu
+    Play
+    Dead
+    Intermission
+    Quit
+
+# The two menu rows.
+pub enum Choice
+    NewGame
+    QuitGame
+
+# One key the menu and the held-command step both understand.
+pub enum GameKey
+    Up
+    Down
+    Left
+    Right
+    Enter
+    Escape
+    Fire
+    Use
+    StrafeLeft
+    StrafeRight
+    Shift
+    Alt
+    None
+
+const GLYPH_H: i64 = 7
+const GLYPHS: i64 = 13
+
+# 5 by 7, bit 4 on the left. Space, A, D, E, G, I, M, N, O, Q, T, U, W.
+const GLYPH: [91]u8 = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11,
+    0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E,
+    0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F,
+    0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0E,
+    0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x1F,
+    0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11,
+    0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11,
+    0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E,
+    0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D,
+    0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04,
+    0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E,
+    0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11
+]
+
+# The level, starting on the menu.
+pub struct Game
+    world: World
+    phase: Phase
+    choice: Choice
+
+# The map at `path`, on the menu, at the player start.
+pub fn game_from_file(path: StrView) -> Result<Game, WadError>
+    let world: World = world_from_file(path)?
+    Ok(Game { world: world, phase: Phase.Menu, choice: Choice.NewGame })
+
+# The game key a terminal key is. A bare Shift is not in the byte stream;
+# Ctrl is, as Key.Ctrl, and that is fire.
+pub fn game_key_from(key: Key) -> GameKey
+    match key
+        Key.Up => GameKey.Up
+        Key.Down => GameKey.Down
+        Key.Left => GameKey.Left
+        Key.Right => GameKey.Right
+        Key.Enter => GameKey.Enter
+        Key.Escape => GameKey.Escape
+        Key.Char(c) => char_key(c)
+        Key.Ctrl(_) => GameKey.Fire
+        _ => GameKey.None
+
+# Hold `key` for this tic. The key it was, so the caller can also tell the menu.
+pub fn hold_key(held: @&Held, key: Key) -> GameKey
+    let which: GameKey = game_key_from(key)
+    hold_set(held, which, true)
+    which
+
+fn char_key(c: u32) -> GameKey
+    if c == 32
+        return GameKey.Use
+    if c == 44
+        return GameKey.StrafeLeft
+    if c == 46
+        return GameKey.StrafeRight
+    GameKey.None
+
+# Both commands at once. A byte-stream tap and a held device key combine.
+pub fn held_or(a: Held, b: Held) -> Held
+    Held {
+        up: a.up or b.up,
+        down: a.down or b.down,
+        left: a.left or b.left,
+        right: a.right or b.right,
+        strafe_left: a.strafe_left or b.strafe_left,
+        strafe_right: a.strafe_right or b.strafe_right,
+        alt: a.alt or b.alt,
+        shift: a.shift or b.shift,
+        ctrl: a.ctrl or b.ctrl,
+        use: a.use or b.use,
+    }
+
+# Press or release `key` on `held`. Enter and Escape are not movement.
+pub fn hold_set(held: @&Held, key: GameKey, down: bool)
+    match key
+        GameKey.Up => held.up = down
+        GameKey.Down => held.down = down
+        GameKey.Left => held.left = down
+        GameKey.Right => held.right = down
+        GameKey.StrafeLeft => held.strafe_left = down
+        GameKey.StrafeRight => held.strafe_right = down
+        GameKey.Shift => held.shift = down
+        GameKey.Alt => held.alt = down
+        GameKey.Fire => held.ctrl = down
+        GameKey.Use => held.use = down
+        GameKey.Enter | GameKey.Escape | GameKey.None => pass
+
+impl Game
+    pub fn phase(self: @Game) -> Phase
+        self.phase
+
+    pub fn choice(self: @Game) -> Choice
+        self.choice
+
+    pub fn health(self: @Game) -> i64
+        self.world.health()
+
+    pub fn bullets(self: @Game) -> i64
+        self.world.bullets()
+
+    pub fn player_x(self: @Game) -> i64
+        self.world.player_x()
+
+    pub fn player_y(self: @Game) -> i64
+        self.world.player_y()
+
+    pub fn player_angle(self: @Game) -> u32
+        self.world.player_angle()
+
+    pub fn outcome(self: @Game) -> Outcome
+        self.world.outcome()
+
+    # Stand at map-unit `x`, `y`, facing `angle`.
+    pub fn place(self: @&Game, x: i64, y: i64, angle: u32)
+        self.world.place(x, y, angle)
+
+    # One key edge. Movement is `tic`; this is the menu, Escape, and Enter.
+    pub fn on_key(self: @&Game, key: GameKey)
+        match self.phase
+            Phase.Menu => self.menu_key(key)
+            Phase.Play =>
+                if key == GameKey.Escape
+                    self.phase = Phase.Menu
+            Phase.Dead =>
+                if key == GameKey.Enter
+                    self.phase = Phase.Menu
+            Phase.Intermission =>
+                if key == GameKey.Enter
+                    self.phase = Phase.Menu
+            Phase.Quit => pass
+
+    # One 35 Hz step. The world runs only in play.
+    pub fn tic(self: @&Game, held: Held)
+        if self.phase != Phase.Play
+            return
+        self.world.tic(command_from(held))
+        match self.world.outcome()
+            Outcome.Cleared => self.phase = Phase.Intermission
+            Outcome.Dead => self.phase = Phase.Dead
+            Outcome.Playing => pass
+
+    # The menu, the view, the death banner, or the level-complete banner.
+    pub fn draw(self: @Game, color: Span<u8>, width: i64, height: i64) -> bool
+        if width < 2 or height < 2 or color.len != width * height * 4
+            return false
+        match self.phase
+            Phase.Play => draw_level(@self.world, color, width, height)
+            Phase.Menu => self.draw_menu(color, width, height)
+            Phase.Dead => self.draw_banner(color, width, height, "DEAD")
+            Phase.Intermission => self.draw_banner(color, width, height, "DONE")
+            Phase.Quit => self.draw_menu(color, width, height)
+
+    fn menu_key(self: @&Game, key: GameKey)
+        match key
+            GameKey.Up | GameKey.Down =>
+                if self.choice == Choice.NewGame
+                    self.choice = Choice.QuitGame
+                else
+                    self.choice = Choice.NewGame
+            GameKey.Enter =>
+                if self.choice == Choice.NewGame
+                    self.world.revive()
+                    self.phase = Phase.Play
+                else
+                    self.phase = Phase.Quit
+            _ => pass
+
+    fn draw_menu(self: @Game, color: Span<u8>, width: i64, height: i64) -> bool
+        let (ink_r, ink_g, ink_b, bar_r, bar_g, bar_b) = menu_colors(@self.world)
+        fill(color, width, height, bar_r, bar_g, bar_b)
+        let scale: i64 = if width >= 160 then 2 else 1
+        let y0: i64 = height / 3
+        let y1: i64 = y0 + 16 * scale
+        self.draw_row(color, width, height, "NEW GAME", y0, scale, self.choice == Choice.NewGame, ink_r, ink_g, ink_b, bar_r, bar_g, bar_b)
+        self.draw_row(color, width, height, "QUIT", y1, scale, self.choice == Choice.QuitGame, ink_r, ink_g, ink_b, bar_r, bar_g, bar_b)
+        true
+
+    fn draw_banner(self: @Game, color: Span<u8>, width: i64, height: i64, word: StrView) -> bool
+        if not draw_level(@self.world, color, width, height)
+            return false
+        let (ink_r, ink_g, ink_b, bar_r, bar_g, bar_b) = menu_colors(@self.world)
+        let scale: i64 = if width >= 160 then 2 else 1
+        self.draw_row(color, width, height, word, height / 3, scale, true, ink_r, ink_g, ink_b, bar_r, bar_g, bar_b)
+        true
+
+    fn draw_row(self: @Game, color: Span<u8>, width: i64, height: i64, word: StrView, y: i64, scale: i64, marked: bool, ink_r: u8, ink_g: u8, ink_b: u8, bar_r: u8, bar_g: u8, bar_b: u8)
+        let wide: i64 = word.len * 6 * scale
+        let x: i64 = (width - wide) / 2
+        var tr: u8 = ink_r
+        var tg: u8 = ink_g
+        var tb: u8 = ink_b
+        if marked
+            fill_rect(color, width, height, x - scale, y - scale, wide + scale, GLYPH_H * scale + scale, ink_r, ink_g, ink_b)
+            tr = bar_r
+            tg = bar_g
+            tb = bar_b
+        draw_text(color, width, height, word, x, y, scale, tr, tg, tb)
+
+fn menu_colors(world: @World) -> (u8, u8, u8, u8, u8, u8)
+    let ink_r: u8 = world.palette_at(12)
+    let ink_g: u8 = world.palette_at(13)
+    let ink_b: u8 = world.palette_at(14)
+    var bar_r: u8 = world.palette_at(96)
+    var bar_g: u8 = world.palette_at(97)
+    var bar_b: u8 = world.palette_at(98)
+    if bar_r == ink_r and bar_g == ink_g and bar_b == ink_b
+        bar_r = 255
+        bar_g = 255
+        bar_b = 255
+    (ink_r, ink_g, ink_b, bar_r, bar_g, bar_b)
+
+fn glyph_of(ch: u8) -> i64
+    match ch
+        ' ' => 0
+        'A' => 1
+        'D' => 2
+        'E' => 3
+        'G' => 4
+        'I' => 5
+        'M' => 6
+        'N' => 7
+        'O' => 8
+        'Q' => 9
+        'T' => 10
+        'U' => 11
+        'W' => 12
+        _ => -1
+
+fn fill(color: Span<u8>, width: i64, height: i64, r: u8, g: u8, b: u8)
+    var y: i64 = 0
+    while y < height
+        var x: i64 = 0
+        while x < width
+            put(color, width, height, x, y, r, g, b)
+            x += 1
+        y += 1
+
+fn fill_rect(color: Span<u8>, width: i64, height: i64, x0: i64, y0: i64, w: i64, h: i64, r: u8, g: u8, b: u8)
+    var y: i64 = 0
+    while y < h
+        var x: i64 = 0
+        while x < w
+            put(color, width, height, x0 + x, y0 + y, r, g, b)
+            x += 1
+        y += 1
+
+fn put(color: Span<u8>, width: i64, height: i64, x: i64, y: i64, r: u8, g: u8, b: u8)
+    if x < 0 or y < 0 or x >= width or y >= height
+        return
+    let at: i64 = (y * width + x) * 4
+    color[at] = r
+    color[at + 1] = g
+    color[at + 2] = b
+    color[at + 3] = 255
+
+fn draw_text(color: Span<u8>, width: i64, height: i64, word: StrView, x0: i64, y0: i64, scale: i64, r: u8, g: u8, b: u8)
+    var n: i64 = 0
+    for ch in word
+        let glyph: i64 = glyph_of(ch)
+        if glyph >= 0 and glyph < GLYPHS
+            var row: i64 = 0
+            while row < GLYPH_H
+                let bits: i64 = GLYPH[glyph * GLYPH_H + row] as i64
+                var col: i64 = 0
+                while col < 5
+                    let bit: i64 = 4 - col
+                    if ((bits >> bit) & 1) != 0
+                        var sy: i64 = 0
+                        while sy < scale
+                            var sx: i64 = 0
+                            while sx < scale
+                                put(color, width, height, x0 + (n * 6 + col) * scale + sx, y0 + row * scale + sy, r, g, b)
+                                sx += 1
+                            sy += 1
+                    col += 1
+                row += 1
+        n += 1
