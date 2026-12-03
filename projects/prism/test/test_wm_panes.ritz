@@ -1,0 +1,509 @@
+# The pane lifecycle: one terminal process per pane, open, close and
+# restart, and the chord actions that drive them.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+
+import input.chords { ChordAction }
+import types.id { SurfaceId }
+import types.rect { Rect }
+import wm.actions { ChordOutcome, apply }
+import wm.layout { Place, Preset, SurfaceSink }
+import wm.panes {
+    CloseOutcome, PaneHost, PaneManager, SpawnError, SpawnedPane,
+    close_pane, open_pane, pane_exited, reflow_panes, resize_panes, start_panes
+}
+
+const SCREEN: Rect = Rect { x: 0, y: 0, width: 320, height: 200 }
+const BIGGER: Rect = Rect { x: 0, y: 0, width: 800, height: 600 }
+
+# The first pid and surface the mock hands out; later spawns count up.
+const FIRST_PID: u32 = 100
+const FIRST_SURFACE: u64 = 1
+
+# What one Configure the mock host received.
+struct Configured
+    surface: SurfaceId
+    rect: Rect
+
+# A PaneHost that records what the lifecycle asked for and hands out a new
+# pid and surface per spawn. `fail` makes the next spawn return that error.
+struct MockHost
+    next_pid: u32
+    next_surface: u64
+    spawns: i64
+    fail: Option<SpawnError>
+    killed: Vec<u32>
+    destroyed: Vec<u64>
+    configured: Vec<Configured>
+
+impl MockHost
+    fn new() -> MockHost
+        MockHost {
+            next_pid: FIRST_PID,
+            next_surface: FIRST_SURFACE,
+            spawns: 0,
+            fail: None,
+            killed: vec_new<u32>(),
+            destroyed: vec_new<u64>(),
+            configured: vec_new<Configured>()
+        }
+
+    fn clear_log(self: @&MockHost)
+        self.killed.clear()
+        self.destroyed.clear()
+        self.configured.clear()
+
+    fn spawn_count(self: @MockHost) -> i64
+        self.spawns
+
+    fn configure_count(self: @MockHost) -> i64
+        self.configured.len()
+
+    fn destroyed_count(self: @MockHost) -> i64
+        self.destroyed.len()
+
+    fn was_killed(self: @MockHost, pid: u32) -> bool
+        for i in 0..self.killed.len()
+            if self.killed.get(i) == pid
+                return true
+        false
+
+    fn was_destroyed(self: @MockHost, surface: SurfaceId) -> bool
+        for i in 0..self.destroyed.len()
+            if self.destroyed.get(i) == surface.raw()
+                return true
+        false
+
+    # The most recent rect configured for `surface`, or None if never.
+    fn configured_rect(self: @&MockHost, surface: SurfaceId) -> Option<Rect>
+        var found: Option<Rect> = None
+        for i in 0..self.configured.len()
+            let c: Configured = self.configured.get(i)
+            if c.surface.raw() == surface.raw()
+                found = Some(c.rect)
+        found
+
+impl PaneHost for MockHost
+    fn spawn_terminal(self: @&MockHost) -> Result<SpawnedPane, SpawnError>
+        match self.fail
+            Some(e) => Err(e)
+            None =>
+                let surface: SurfaceId = SurfaceId.new(self.next_surface)
+                let pid: u32 = self.next_pid
+                self.next_surface += 1
+                self.next_pid += 1
+                self.spawns += 1
+                Ok(SpawnedPane.new(surface, pid))
+
+    fn kill_terminal(self: @&MockHost, pid: u32)
+        self.killed.push(pid)
+
+    fn destroy(self: @&MockHost, surface: SurfaceId)
+        self.destroyed.push(surface.raw())
+
+impl SurfaceSink for MockHost
+    fn configure(self: @&MockHost, surface: SurfaceId, rect: Rect)
+        self.configured.push(Configured { surface: surface, rect: rect })
+
+# The process id of a pane the manager holds.
+[[test_helper]]
+fn process_of(m: @PaneManager, surface: SurfaceId) -> u32
+    match m.pid_of(surface)
+        Some(pid) => pid
+        None =>
+            assert false, "the pane has a process"
+            0
+
+# The surface of the i-th pane the manager holds.
+[[test_helper]]
+fn surface_of(m: @PaneManager, i: i64) -> SurfaceId
+    match m.surface_at(i)
+        Some(surface) => surface
+        None =>
+            assert false, "the pane exists"
+            SurfaceId.invalid()
+
+fn rect_at(placed: @Vec<Place>, i: i64) -> Rect
+    let place: Place = placed.get(i)
+    place.rect()
+
+# A workspace whose one pane is running, or a failed test.
+[[test_helper]]
+fn one_pane(host: @&MockHost) -> PaneManager
+    match start_panes(host, SCREEN)
+        Ok(m) => m
+        Err(_) =>
+            assert false, "the first terminal starts"
+            PaneManager.with_first(SurfaceId.invalid(), 0, SCREEN)
+
+# A workspace of four panes, opened one at a time and focused on the last.
+[[test_helper]]
+fn four_panes(host: @&MockHost) -> PaneManager
+    var m: PaneManager = one_pane(host)
+    for k in 0..3
+        match open_pane(@&m, host)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "a pane opens"
+    m
+
+[[test]]
+fn test_four_panes_are_four_processes() -> i32
+    var host: MockHost = MockHost.new()
+    var m: PaneManager = four_panes(@&host)
+    var pids: Vec<u32> = vec_new<u32>()
+    for i in 0..4
+        let s: SurfaceId = surface_of(@&m, i)
+        pids.push(process_of(@&m, s))
+    assert m.pane_count() == 4, "four panes"
+    assert host.spawn_count() == 4, "one terminal process per pane"
+    assert pids.len() == 4, "four process ids"
+    for a in 0..4
+        for b in (a + 1)..4
+            assert pids.get(a) != pids.get(b), "each pane is its own process"
+    assert m.placements().len() == 4, "four panes are laid out"
+    0
+
+[[test]]
+fn test_closing_one_pane_leaves_the_others_running() -> i32
+    var host: MockHost = MockHost.new()
+    var m: PaneManager = four_panes(@&host)
+    var surfaces: Vec<SurfaceId> = vec_new<SurfaceId>()
+    for i in 0..4
+        surfaces.push(surface_of(@&m, i))
+    let victim: SurfaceId = surfaces.get(1)
+    let victim_pid: u32 = process_of(@&m, victim)
+    var survivor_pids: Vec<u32> = vec_new<u32>()
+    for i in 0..4
+        if i != 1
+            survivor_pids.push(process_of(@&m, surfaces.get(i)))
+    host.clear_log()
+    match pane_exited(@&m, @&host, victim)
+        CloseOutcome.Removed(gone) =>
+            assert gone.raw() == victim.raw(), "the victim's surface goes"
+        _ =>
+            assert false, "a pane that is not last is removed"
+    assert m.pane_count() == 3, "the other three panes stay"
+    assert m.placements().len() == 3, "the layout reflows to three"
+    assert m.pid_of(victim).is_none(), "the victim has no process"
+    # Each survivor still answers to its own, unchanged process.
+    for i in 0..3
+        let pid: u32 = survivor_pids.get(i)
+        var found: bool = false
+        for k in 0..3
+            let seen: SurfaceId = surface_of(@&m, k)
+            if process_of(@&m, seen) == pid
+                found = true
+        assert found, "a surviving pane keeps its process"
+        assert pid != victim_pid, "no survivor took the victim's process"
+    assert host.destroyed_count() == 1, "only the victim's surface is released"
+    assert host.was_destroyed(victim), "the victim's surface is released"
+    assert not host.was_killed(victim_pid), "an exit is not a close action"
+    assert host.configure_count() == 3, "the three survivors were reconfigured"
+    0
+
+[[test]]
+fn test_closing_a_pane_reflows_the_layout() -> i32
+    var host: MockHost = MockHost.new()
+    var m: PaneManager = one_pane(@&host)
+    let first: SurfaceId = m.focused()
+    let second: SurfaceId = match open_pane(@&m, @&host)
+        Ok(surface) => surface
+        Err(_) =>
+            assert false, "the second pane opens"
+            SurfaceId.invalid()
+    host.clear_log()
+    match pane_exited(@&m, @&host, second)
+        CloseOutcome.Removed(_) => pass
+        _ =>
+            assert false, "the second pane closes"
+    let placed: Vec<Place> = m.placements()
+    assert placed.len() == 1, "one pane left"
+    let r: Rect = rect_at(@placed, 0)
+    assert r.width == SCREEN.width and r.height == SCREEN.height, "the survivor fills the screen"
+    assert host.configure_count() == 1, "the reflow configures the survivor once"
+    match host.configured_rect(first)
+        Some(configured) =>
+            assert configured.width == SCREEN.width, "the survivor was configured to the screen"
+        None =>
+            assert false, "the survivor was configured"
+    0
+
+[[test]]
+fn test_the_last_pane_restarts_its_shell() -> i32
+    var host: MockHost = MockHost.new()
+    var m: PaneManager = one_pane(@&host)
+    let old: SurfaceId = m.focused()
+    let old_pid: u32 = process_of(@&m, old)
+    host.clear_log()
+    match pane_exited(@&m, @&host, old)
+        CloseOutcome.Restarted(next) =>
+            assert next.raw() != old.raw(), "a fresh terminal takes the pane"
+            assert m.pane_count() == 1, "the desktop keeps a pane"
+            assert m.focused().raw() == next.raw(), "focus follows the restart"
+            assert process_of(@&m, next) != old_pid, "the shell runs in a new process"
+            assert m.pid_of(old).is_none(), "the old process is gone"
+            assert host.was_destroyed(old), "the old surface is released"
+            assert host.spawn_count() == 2, "the shell is restarted"
+            assert host.configure_count() == 1, "the new surface is configured"
+            assert m.placements().len() == 1, "one pane is still laid out"
+        _ =>
+            assert false, "the last pane restarts rather than emptying the desktop"
+    0
+
+[[test]]
+fn test_a_close_action_stops_the_pane_process() -> i32
+    var host: MockHost = MockHost.new()
+    var m: PaneManager = one_pane(@&host)
+    let first: SurfaceId = m.focused()
+    let first_pid: u32 = process_of(@&m, first)
+    let second: SurfaceId = match open_pane(@&m, @&host)
+        Ok(surface) => surface
+        Err(_) =>
+            assert false, "the second pane opens"
+            SurfaceId.invalid()
+    let pid: u32 = process_of(@&m, second)
+    host.clear_log()
+    match close_pane(@&m, @&host, second)
+        CloseOutcome.Removed(_) =>
+            assert host.was_killed(pid), "the pane's process is stopped"
+            assert host.was_destroyed(second), "its surface is released"
+        _ =>
+            assert false, "a pane that is not last is removed"
+    assert m.pane_count() == 1, "the other pane stays"
+    match m.pid_of(first)
+        Some(kept) =>
+            assert kept == first_pid, "the other pane keeps its process"
+        None =>
+            assert false, "the other pane is still running"
+    0
+
+[[test]]
+fn test_a_refused_spawn_leaves_the_workspace_unchanged() -> i32
+    var host: MockHost = MockHost.new()
+    var m: PaneManager = four_panes(@&host)
+    host.fail = Some(SpawnError.Refused)
+    host.clear_log()
+    match open_pane(@&m, @&host)
+        Ok(_) =>
+            assert false, "a refused spawn opens no pane"
+        Err(e) =>
+            match e
+                SpawnError.Refused => pass
+                SpawnError.Unavailable =>
+                    assert false, "the refusal is named"
+    assert m.pane_count() == 4, "the workspace is unchanged"
+    assert m.placements().len() == 4, "the layout is unchanged"
+    assert host.configure_count() == 0, "a pane that never existed is not configured"
+    0
+
+[[test]]
+fn test_an_unavailable_terminal_leaves_the_workspace_unchanged() -> i32
+    var host: MockHost = MockHost.new()
+    var m: PaneManager = one_pane(@&host)
+    host.fail = Some(SpawnError.Unavailable)
+    host.clear_log()
+    assert not open_pane(@&m, @&host).is_ok(), "the spawn fails"
+    assert m.pane_count() == 1, "the workspace is unchanged"
+    assert host.configure_count() == 0, "nothing is configured"
+    0
+
+[[test]]
+fn test_a_failed_restart_keeps_the_last_pane() -> i32
+    var host: MockHost = MockHost.new()
+    var m: PaneManager = one_pane(@&host)
+    let only: SurfaceId = m.focused()
+    host.fail = Some(SpawnError.Unavailable)
+    host.clear_log()
+    match pane_exited(@&m, @&host, only)
+        CloseOutcome.RestartFailed(e) =>
+            match e
+                SpawnError.Unavailable => pass
+                SpawnError.Refused =>
+                    assert false, "the restart failure is named"
+            assert m.pane_count() == 1, "the desktop keeps its pane"
+            assert m.placements().len() == 1, "the layout is still there"
+            assert host.destroyed_count() == 0, "the surface is kept for a retry"
+        _ =>
+            assert false, "the failed restart is reported"
+    0
+
+[[test]]
+fn test_a_new_pane_takes_focus() -> i32
+    var host: MockHost = MockHost.new()
+    var m: PaneManager = one_pane(@&host)
+    let opened: SurfaceId = match open_pane(@&m, @&host)
+        Ok(surface) => surface
+        Err(_) =>
+            assert false, "a pane opens"
+            SurfaceId.invalid()
+    assert m.focused().raw() == opened.raw(), "the new pane is focused"
+    0
+
+[[test]]
+fn test_closing_an_unknown_pane_changes_nothing() -> i32
+    var host: MockHost = MockHost.new()
+    var m: PaneManager = one_pane(@&host)
+    host.clear_log()
+    match close_pane(@&m, @&host, SurfaceId.new(99))
+        CloseOutcome.Unknown => pass
+        _ =>
+            assert false, "a surface no pane holds is not a pane"
+    assert m.pane_count() == 1, "the workspace is unchanged"
+    assert host.destroyed_count() == 0, "nothing is destroyed"
+    assert host.configure_count() == 0, "nothing is reconfigured"
+    0
+
+[[test]]
+fn test_focusing_a_pane_moves_the_focus() -> i32
+    var host: MockHost = MockHost.new()
+    var m: PaneManager = one_pane(@&host)
+    let first: SurfaceId = m.focused()
+    let _second: SurfaceId = match open_pane(@&m, @&host)
+        Ok(surface) => surface
+        Err(_) =>
+            assert false, "a pane opens"
+            SurfaceId.invalid()
+    assert m.focus_surface(first), "a pane that exists can take focus"
+    assert m.focused().raw() == first.raw(), "focus moved back"
+    assert not m.focus_surface(SurfaceId.new(99)), "a surface no pane holds cannot focus"
+    assert m.pid_at(0).is_some(), "the first pane has a process"
+    0
+
+[[test]]
+fn test_resizing_the_desktop_reflows_every_pane() -> i32
+    var host: MockHost = MockHost.new()
+    var m: PaneManager = four_panes(@&host)
+    host.clear_log()
+    resize_panes(@&m, @&host, BIGGER)
+    assert host.configure_count() == 4, "every pane is reconfigured"
+    let placed: Vec<Place> = m.placements()
+    assert placed.len() == 4, "four panes"
+    assert rect_at(@placed, 0).left() == BIGGER.left(), "the layout starts at the new origin"
+    for i in 0..4
+        let r: Rect = rect_at(@placed, i)
+        assert r.right() <= BIGGER.right() and r.bottom() <= BIGGER.bottom(), "inside the new desk"
+    0
+
+[[test]]
+fn test_reflow_configures_every_pane() -> i32
+    var host: MockHost = MockHost.new()
+    var m: PaneManager = four_panes(@&host)
+    host.clear_log()
+    reflow_panes(@&m, @&host)
+    assert host.configure_count() == 4, "one Configure per pane"
+    0
+
+[[test]]
+fn test_the_preset_and_focus_helpers_work_directly() -> i32
+    var host: MockHost = MockHost.new()
+    var m: PaneManager = four_panes(@&host)
+    m.set_preset(Preset.Hsplit)
+    match m.preset()
+        Preset.Hsplit => pass
+        Preset.Vsplit =>
+            assert false, "the preset was set"
+        Preset.Bento =>
+            assert false, "the preset was set"
+        Preset.Full =>
+            assert false, "the preset was set"
+    let last: SurfaceId = m.focused()
+    m.focus_next()
+    assert m.focused().raw() != last.raw(), "the next pane from the last is the first"
+    m.focus_previous()
+    assert m.focused().raw() == last.raw(), "the previous pane is the last again"
+    0
+
+[[test]]
+fn test_alt_enter_opens_a_pane() -> i32
+    var host: MockHost = MockHost.new()
+    var m: PaneManager = one_pane(@&host)
+    match apply(@&m, @&host, ChordAction.NewTerminal)
+        ChordOutcome.Opened(surface) =>
+            assert m.pane_count() == 2, "the chord opens a pane"
+            assert m.focused().raw() == surface.raw(), "the new pane takes focus"
+            assert host.spawn_count() == 2, "a terminal was started"
+        _ =>
+            assert false, "Alt+Enter opens a pane"
+    0
+
+[[test]]
+fn test_alt_space_cycles_the_layout() -> i32
+    var host: MockHost = MockHost.new()
+    var m: PaneManager = four_panes(@&host)
+    match m.preset()
+        Preset.Vsplit => pass
+        Preset.Hsplit =>
+            assert false, "the workspace starts in vsplit"
+        Preset.Bento =>
+            assert false, "the workspace starts in vsplit"
+        Preset.Full =>
+            assert false, "the workspace starts in vsplit"
+    match apply(@&m, @&host, ChordAction.CycleLayout)
+        ChordOutcome.Cycled(next) =>
+            match next
+                Preset.Hsplit => pass
+                Preset.Vsplit =>
+                    assert false, "the cycle leaves vsplit"
+                Preset.Bento =>
+                    assert false, "the cycle skips bento"
+                Preset.Full =>
+                    assert false, "the cycle skips full"
+        _ =>
+            assert false, "Alt+Space cycles the layout"
+    match m.preset()
+        Preset.Hsplit => pass
+        Preset.Vsplit =>
+            assert false, "the workspace keeps the preset"
+        Preset.Bento =>
+            assert false, "the workspace keeps the preset"
+        Preset.Full =>
+            assert false, "the workspace keeps the preset"
+    0
+
+[[test]]
+fn test_alt_tab_moves_the_focus() -> i32
+    var host: MockHost = MockHost.new()
+    var m: PaneManager = four_panes(@&host)
+    let last: SurfaceId = m.focused()
+    match apply(@&m, @&host, ChordAction.NextPane)
+        ChordOutcome.Focused => pass
+        _ =>
+            assert false, "Alt+Tab moves the focus"
+    assert m.focused().raw() != last.raw(), "the focus left the last pane"
+    match apply(@&m, @&host, ChordAction.PrevPane)
+        ChordOutcome.Focused => pass
+        _ =>
+            assert false, "Alt+Shift+Tab moves back"
+    assert m.focused().raw() == last.raw(), "the focus is back on the last pane"
+    0
+
+[[test]]
+fn test_a_desktop_chord_is_not_the_pane_lifecycles() -> i32
+    var host: MockHost = MockHost.new()
+    var m: PaneManager = one_pane(@&host)
+    host.clear_log()
+    match apply(@&m, @&host, ChordAction.Desktop2)
+        ChordOutcome.Unhandled => pass
+        _ =>
+            assert false, "a desktop chord belongs to the rest of the WM"
+    assert m.pane_count() == 1, "it changed no pane"
+    assert host.configure_count() == 0, "it configured nothing"
+    0
+
+[[test]]
+fn test_a_refused_chord_spawn_reports_the_cause() -> i32
+    var host: MockHost = MockHost.new()
+    var m: PaneManager = one_pane(@&host)
+    host.fail = Some(SpawnError.Refused)
+    match apply(@&m, @&host, ChordAction.NewTerminal)
+        ChordOutcome.Failed(e) =>
+            match e
+                SpawnError.Refused => pass
+                SpawnError.Unavailable =>
+                    assert false, "the cause is named"
+        _ =>
+            assert false, "the failed open is reported"
+    assert m.pane_count() == 1, "the workspace is unchanged"
+    0
