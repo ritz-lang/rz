@@ -30,6 +30,14 @@
 # `vkcube` splits the screen, `Ctrl-T` swaps the split and resizes the cube,
 # and the cube keeps spinning (AGAST #5465).
 #
+# The M1.5 stage (AGAST #5559) is where the split session lands: `prismd`
+# and one fullscreen `prismterm`. Its harness is prism_m1.py — ready-line
+# parsing from the serial log, a PPM framebuffer readback decoded to text,
+# echo/clear/tab/colour assertions and the second-connection verdict — and
+# its selftest runs on every boot. The live phases need #5557's prismterm
+# and #5558's init_prism; until those binaries are in the image the boot
+# prints `SKIP: waiting on #5557/#5558` rather than passing silently.
+#
 # Usage: tools/test_prism_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
 #        BOOT_TIMEOUT=N  seconds each boot may take (default 300)
@@ -93,7 +101,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial serial vkcube; do
+        for b in no-serial serial vkcube m1; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -101,6 +109,9 @@ cleanup() {
         done
         if [ -e "$WORK/serial.log" ]; then
             cp "$WORK/serial.log" "$KEEP_WORK/prism-serial.log"
+        fi
+        if [ -e "$WORK/m1-serial.log" ]; then
+            cp "$WORK/m1-serial.log" "$KEEP_WORK/prism-m1-serial.log"
         fi
     fi
     rm -rf "$WORK"
@@ -126,6 +137,23 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     fi
 done
 
+# The machine under test, shared by every boot: q35 with an IOMMU
+# (-device intel-iommu,intremap=on,eim=on) in front of the VirtIO NIC, the
+# large VGA EDID mode, the keyboard the display server reads, and the ESP.
+# A boot adds its own serial and display flags.
+qemu_machine=(
+    -cpu Haswell-v1 -smp 4 -m 2G
+    "-machine" "q35,kernel-irqchip=split"
+    -device "intel-iommu,intremap=on,eim=on"
+    -device "$NIC_DEV" -netdev "user,id=net0"
+    -device "VGA,edid=on,xres=$GOP_WIDTH,yres=$GOP_HEIGHT"
+    -device "virtio-keyboard-pci,romfile="
+    -no-reboot -monitor none
+    -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE"
+    -drive "format=raw,file=fat:rw:$WORK/esp"
+)
+if [ ${#vars[@]} -gt 0 ]; then qemu_machine+=("${vars[@]}"); fi
+
 # One boot: name, then the -serial argument. Prints prism_session.py's
 # `FRAME <seconds>` when the splash is up, `LOGIN compositor surface,
 # Indium wordmark` when the login is up, and PASS when the shell has echoed
@@ -139,15 +167,18 @@ boot() {
     [ "$scenario" = "vkcube" ] && vk=(--vkcube)
     python3 "$SCRIPT_DIR/prism_session.py" watch --qmp "$dir/qmp.sock" \
         --shots "$dir" --timeout "$TIMEOUT" ${vk[@]+"${vk[@]}"} -- \
-        qemu-system-x86_64 -cpu Haswell-v1 -smp 4 -m 2G \
-        -machine q35,kernel-irqchip=split \
-        -device intel-iommu,intremap=on,eim=on \
-        -device "$NIC_DEV" -netdev user,id=net0 \
-        -device "VGA,edid=on,xres=$GOP_WIDTH,yres=$GOP_HEIGHT" \
-        -device "virtio-keyboard-pci,romfile=" \
-        -serial "$serial" -display none -no-reboot -monitor none \
-        -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
-        -drive "format=raw,file=fat:rw:$WORK/esp"
+        qemu-system-x86_64 "${qemu_machine[@]}" -serial "$serial" -display none
+}
+
+# M1.5: the split session (prismd + one fullscreen prismterm). prism_m1.py
+# starts QEMU, attaches the serial log init's ready message arrives on, and
+# drives the terminal through QMP.
+boot_split() {
+    local dir="$WORK/m1"
+    mkdir -p "$dir"
+    python3 "$SCRIPT_DIR/prism_m1.py" watch --qmp "$dir/qmp.sock" \
+        --serial "$WORK/m1-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
+        qemu-system-x86_64 "${qemu_machine[@]}" -display none
 }
 
 frame_time() { printf '%s\n' "$1" | awk '/^FRAME /{print $2}'; }
@@ -202,6 +233,38 @@ if [ "$rc" -eq 0 ]; then
     fi
 fi
 
+# M1.5 (AGAST #5559): a live shell in a prismterm surface. prism_m1.py's
+# harness is real and is exercised by its selftest on every boot; the live
+# phases need #5557's prismterm and #5558's init_prism, which are not in
+# this base image, so they print an explicit SKIP instead of passing
+# silently. Once those binaries are in the image the same script runs them.
+if ! python3 "$SCRIPT_DIR/prism_m1.py" selftest; then
+    echo "FAIL: the M1.5 gate harness selftest failed (AGAST #5559)" >&2
+    rc=1
+fi
+# The split session is a separate image run, so its result does not depend
+# on the legacy session phases above: once #5558 makes `mode=prism` the
+# split boot, this stage still runs even while the old checks are retuned.
+m1_rc=0
+if [ -f "$INITRAMFS_BIN/prismd.elf" ] && [ -f "$INITRAMFS_BIN/prismterm.elf" ]; then
+    out_m1="$(boot_split)" || m1_rc=1
+    printf '%s\n' "$out_m1"
+    if [ "$m1_rc" -eq 0 ]; then
+        for marker in "READY " "TERM " "TAB " "ECHO " "CLEAR " "COLOUR " "SECOND " \
+                      "PASS: make prism boots to a live shell"; do
+            if ! printf '%s\n' "$out_m1" | grep -qF "$marker"; then
+                echo "FAIL: the split Prism boot did not report '$marker' (AGAST #5559)" >&2
+                m1_rc=1
+            fi
+        done
+    fi
+else
+    echo "SKIP: waiting on #5557/#5558: prismd ready line (no prismd.elf in the image)"
+    echo "SKIP: waiting on #5557/#5558: prismterm echo, clear, tab and colour in the framebuffer readback"
+    echo "SKIP: waiting on #5557/#5558: second client refused or queued"
+fi
+[ "$m1_rc" -eq 0 ] || rc=1
+
 # The screendump's size is the GOP mode (AGAST #5459): a frame under
 # 1400x900 is the firmware's default mode, not the one this boot asked for.
 size_none="$(resolution "$out_none")"
@@ -227,6 +290,9 @@ if [ "$rc" -eq 0 ]; then
     echo "PASS: vkcube splits the screen, resizes with the layout, and spins"
     echo "PASS: /bin/rz --version ran in the Indium image (serial log)"
     echo "PASS: Indium renders at ${size_none} (min ${GOP_MIN_WIDTH}x${GOP_MIN_HEIGHT})"
+    if [ ! -f "$INITRAMFS_BIN/prismd.elf" ] || [ ! -f "$INITRAMFS_BIN/prismterm.elf" ]; then
+        echo "M1.5 split-session gate staged: harness selftest green, live phases SKIP pending #5557/#5558"
+    fi
     echo "Indium first frame: no serial ${t_none}s; serial file ${t_file}s"
 fi
 exit "$rc"
