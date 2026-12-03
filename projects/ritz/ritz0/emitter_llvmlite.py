@@ -6184,7 +6184,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 # case); see test_match_mixed_type_arms.py for both directions.
                 if has_no_value(last_val):
                     if fn_def.ret_type is not None and isinstance(last_val, NoValue):
-                        raise MatchHasNoValue(last_val.span)  # #1357
+                        raise last_val.why or MatchHasNoValue(last_val.span)  # #1357
                     if fn_def.ret_type is not None:
                         raise EmitError(
                             f"function '{display_name(fn_def.name)}' declares a return type "
@@ -6271,10 +6271,14 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         branch of statements only has none), or in a `match` none of whose
         arms has one (AGAST #5029: Buddhafinger's
         `Key.Enter => if p ... run_search(..) else ... if c ...` beside
-        `Key.Tab => ed.cmdline.push('\\t')`, a bool)."""
+        `Key.Tab => ed.cmdline.push('\\t')`, a bool).  So is an arm that
+        assigns: an assignment is a statement (AGAST #5493: rdb's
+        `SetFile => m.file = ..` beside `NegateStmt => m.is_stmt = ..`)."""
         tail = body
         while isinstance(tail, rast.Block) and tail.expr is not None:
             tail = tail.expr
+        if isinstance(tail, rast.AssignExpr):
+            return True
         if isinstance(tail, rast.If):
             if tail.else_block is None:
                 return True

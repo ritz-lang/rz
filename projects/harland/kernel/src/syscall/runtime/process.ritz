@@ -48,6 +48,7 @@ import syscall.runtime.argv { ArgvStatus, ArgvCapture, ArgsLayout, argv_capture,
 import proc.table {
     Proc, BLOCK_CHILD, PROC_CHILD_EXITED, PROC_CHILD_LIVE, proc_table_reset,
     proc_enter_init, proc_current, proc_current_pid, proc_current_slot,
+    proc_set_image_bias, proc_image_bias,
     proc_at, proc_is_init, proc_new_child, proc_start, proc_abort_child,
     proc_block, proc_exit_current, proc_child_status, proc_wait,
     proc_mark_exit, proc_reap_status_current, proc_runnable_on,
@@ -55,7 +56,8 @@ import proc.table {
     PROC_BSP_CPU, MarkError, proc_reap_pending
 }
 import ritzlib.result { Result }
-import proc.sched { sched_start, sched_yield, sched_block, sched_exit, sched_prepare_user, sched_report, sched_forward }
+import proc.sched { sched_start, sched_yield, sched_block, sched_exit, sched_prepare_user, sched_user_entry, sched_report, sched_forward }
+import debug.rdb { RdbError, rdb_attach, rdb_exited, rdb_forget, rdb_tracing }
 import cap.table { CapTable, cap_process_has, cap_table_alloc, cap_table_free_pid, cap_inherit_ambient, cap_retire_held_shm }
 import cap.types { CAP_TYPE_POWER, CAP_TYPE_NAMESPACE, CAP_RIGHT_EXECUTE, CAP_RIGHT_READ, CAP_RIGHT_CREATE }
 import syscall.runtime.driver { drv_dma_process_end, driver_quiesce }
@@ -269,6 +271,7 @@ fn spawn_process(path_view: StrView, argc: i32, argv_bytes: i64, inherit_caps: b
         vmm_switch_pml4(parent_pml4)
         spawn_undo(slot, parent_pid)
         return elf_status_errno(load_result.error)
+    proc_set_image_bias(slot, load_result.bias)
 
     # 64 KiB user stack (16 pages)
     let child_stack_top: u64 = alloc_user_stack()
@@ -465,6 +468,8 @@ fn sys_exit_impl(code: i32) -> i64
     # is forwarded already; a fault or a reap on an AP is carried here.
     sched_forward()
     let me: *Proc = proc_current()
+    if me != 0 as *Proc
+        rdb_exited(me.pid, code)
     if me != 0 as *Proc and not proc_is_init(me)
         let my_pml4: u64 = me.pml4
         # Leave the exiting address space for the kernel's, which stays
@@ -761,11 +766,12 @@ pub fn sys_spawn_args_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
 # the child's pid comes back at once, both run (#3629), and wait(pid)
 # collects its exit code.
 pub fn sys_spawn_bg_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
-    return spawn_bg_from_user(rdi, rsi, rdx, Some(spawn_stdio_inherit()))
+    return spawn_bg_from_user(rdi, rsi, rdx, Some(spawn_stdio_inherit()), true)
 
-# spawn_bg's and spawn_io's body: path `rdi`, argv `rsi`, argc `rdx` from
-# the caller, the child's fds 0-2 under `stdio` (already copied in).
-fn spawn_bg_from_user(rdi: u64, rsi: u64, rdx: u64, stdio: Option<SpawnStdio>) -> i64
+# spawn_bg's, spawn_io's and spawn_traced's body: path `rdi`, argv `rsi`,
+# argc `rdx` from the caller, the child's fds 0-2 under `stdio` (already
+# copied in). A child not `start`ed is held, PROC_NEW, for process_start_on.
+fn spawn_bg_from_user(rdi: u64, rsi: u64, rdx: u64, stdio: Option<SpawnStdio>, start: bool) -> i64
     let path_result: i64 = uptr_validate_string(rdi as *u8, 4096)
     if path_result < 0
         return Errno.Fault as i64
@@ -778,7 +784,7 @@ fn spawn_bg_from_user(rdi: u64, rsi: u64, rdx: u64, stdio: Option<SpawnStdio>) -
         argv_bytes = spawn_capture_argv(rsi as **u8, argc)
         if argv_bytes < 0
             return argv_bytes
-    return spawn_process(strview_from_ptr(rdi as *u8, path_result), argc, argv_bytes, true, PROC_BSP_CPU, true, stdio)
+    return spawn_process(strview_from_ptr(rdi as *u8, path_result), argc, argv_bytes, true, PROC_BSP_CPU, start, stdio)
 
 # spawn_io(path, argv, argc, stdio): spawn_bg, with the child's fds 0-2 from
 # the caller's fds the SpawnStdio record names ({ 0, 1, 2 }: the caller's own,
@@ -790,7 +796,42 @@ pub fn sys_spawn_io_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if uptr_check_read(r10 as *u8, sizeof(SpawnStdio) as u64) != 0
         return Errno.Fault as i64
     let stdio: SpawnStdio = *(r10 as *SpawnStdio)
-    return spawn_bg_from_user(rdi, rsi, rdx, Some(stdio))
+    return spawn_bg_from_user(rdi, rsi, rdx, Some(stdio), true)
+
+# spawn_traced(path, argv, argc, stdio): spawn_io, with the child held while
+# the debug stub (debug/rdb.ritz) plants a breakpoint at its entry in its
+# page table, then started on the BSP. It stops before its first
+# instruction, and the debugger on COM2 takes it from there. Its pid;
+# Errno.Again while another program is traced.
+pub fn sys_spawn_traced_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    if rdb_tracing()
+        return Errno.Again as i64
+    # SECURITY: the map is copied out of the caller's memory here, before
+    # spawn_process switches page tables.
+    if uptr_check_read(r10 as *u8, sizeof(SpawnStdio) as u64) != 0
+        return Errno.Fault as i64
+    let stdio: SpawnStdio = *(r10 as *SpawnStdio)
+    let spawned: i64 = spawn_bg_from_user(rdi, rsi, rdx, Some(stdio), false)
+    if spawned < 0
+        return spawned
+    let pid: u64 = spawned as u64
+    let slot: i32 = match proc_slot_of(pid)
+        Some(i) => i
+        None => return Errno.Srch as i64
+    let parent_pml4: u64 = vmm_get_current_pml4()
+    vmm_switch_pml4(proc_at(slot).pml4)
+    let armed: Result<(), RdbError> = rdb_attach(pid, sched_user_entry(slot), proc_image_bias(slot))
+    vmm_switch_pml4(parent_pml4)
+    match armed
+        Ok(_) => pass
+        Err(_) =>
+            spawn_undo(slot, proc_current().pid)
+            return Errno.Again as i64
+    match process_start_on(pid, PROC_BSP_CPU)
+        Ok(_) => spawned
+        Err(e) =>
+            rdb_forget(pid)
+            e as i64
 
 # wait(pid)
 pub fn sys_wait_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64

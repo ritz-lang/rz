@@ -133,14 +133,20 @@ def test_nmi_stack_size_is_ist4s():
     assert re.search(rf"^var nmi_stack: \[{size}\]u8$", _code(GDT), re.M)
 
 
-def test_syscall_clears_df():
+def test_syscall_clears_df_and_tf():
+    """SFMASK clears DF (the nested-NMI window above) and TF: a debugger
+    single-stepping a program's SYSCALL (debug/rdb.ritz) would otherwise
+    take #DB at CPL 0 on the kernel's first instruction, which the stub
+    does not serve and the kernel treats as its own fault."""
     asm = _code(ENTRY_S)
     init = asm[asm.index("\nsyscall_msr_init:"):asm.index(".size syscall_msr_init")]
     assert re.search(r"^\.set RFLAGS_DF, 0x400$", asm, re.M)
-    assert "movl $(RFLAGS_IF | RFLAGS_DF), %eax" in init
+    assert re.search(r"^\.set RFLAGS_TF, 0x100$", asm, re.M)
+    assert "movl $(RFLAGS_IF | RFLAGS_DF | RFLAGS_TF), %eax" in init
     ritz = _code(ENTRY_RITZ)
     assert "const RFLAGS_DF: u64 = 0x400" in ritz
-    assert "wrmsr(MSR_SFMASK, RFLAGS_IF | RFLAGS_DF)" in _ritz_fn(ritz, "syscall_init")
+    assert "const RFLAGS_TF: u64 = 0x100" in ritz
+    assert "wrmsr(MSR_SFMASK, RFLAGS_IF | RFLAGS_DF | RFLAGS_TF)" in _ritz_fn(ritz, "syscall_init")
 
 
 # --- the "nmi-nest" boot self-test ------------------------------------------------

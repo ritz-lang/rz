@@ -1,0 +1,358 @@
+# support/elf_fixture: the ELF64 images and DWARF line programs rdb's tests
+# read. An image is a little-endian x86-64 executable: the ELF header, each
+# section's bytes in the order they were added, `.shstrtab`, then the
+# section header table. Values come from the ELF and DWARF 5 specifications,
+# not from rdb's reader.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.strview { StrView }
+
+const EHDR_SIZE: i64 = 64
+const SHDR_SIZE: i64 = 64
+const SYM_SIZE: i64 = 24
+const ELFCLASS64: u64 = 2
+const ELFDATA2LSB: u64 = 1
+const EV_CURRENT: u64 = 1
+const ET_EXEC: u64 = 2
+const EM_X86_64: u64 = 62
+
+pub const SHT_PROGBITS: i64 = 1
+pub const SHT_SYMTAB: i64 = 2
+pub const SHT_STRTAB: i64 = 3
+pub const SHT_NOBITS: i64 = 8
+pub const SHT_DYNSYM: i64 = 11
+pub const SHF_COMPRESSED: u64 = 0x800
+
+pub const STB_LOCAL: u8 = 0
+pub const STB_GLOBAL: u8 = 1
+pub const STT_OBJECT: u8 = 1
+pub const STT_FUNC: u8 = 2
+# A section index for symbols the tests define: any defined section will do.
+pub const TEXT_INDEX: u64 = 1
+
+# The line program header every unit here uses: GCC's and clang's values.
+pub const LINE_BASE: i64 = -5
+pub const LINE_RANGE: i64 = 14
+pub const OPCODE_BASE: i64 = 13
+const STANDARD_OPCODE_LENGTHS: [12]u8 = [0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]
+
+pub const DW_LNS_COPY: u8 = 1
+pub const DW_LNS_ADVANCE_PC: u8 = 2
+pub const DW_LNS_ADVANCE_LINE: u8 = 3
+pub const DW_LNS_SET_FILE: u8 = 4
+pub const DW_LNS_SET_COLUMN: u8 = 5
+pub const DW_LNS_NEGATE_STMT: u8 = 6
+pub const DW_LNS_CONST_ADD_PC: u8 = 8
+pub const DW_LNS_FIXED_ADVANCE_PC: u8 = 9
+pub const DW_LNE_END_SEQUENCE: u8 = 1
+pub const DW_LNE_SET_ADDRESS: u8 = 2
+pub const DW_LNE_SET_DISCRIMINATOR: u8 = 4
+
+pub const DW_LNCT_PATH: u64 = 1
+pub const DW_LNCT_DIRECTORY_INDEX: u64 = 2
+pub const DW_LNCT_MD5: u64 = 5
+pub const DW_FORM_DATA16: u64 = 0x1e
+pub const DW_FORM_STRING: u64 = 0x08
+pub const DW_FORM_LINE_STRP: u64 = 0x1f
+pub const DW_FORM_UDATA: u64 = 0x0f
+pub const DW_FORM_STRX1: u64 = 0x25
+
+# `n` zero bytes.
+pub fn push_zeros(out: @&Vec<u8>, n: i64)
+    for _ in 0..n
+        out.push(0)
+
+# `v`'s low `width` bytes (at most 8), least significant first.
+pub fn push_le(out: @&Vec<u8>, v: u64, width: i64)
+    for i in 0..width
+        out.push(((v >> ((8 * i) as u64)) & 0xff) as u8)
+
+pub fn push_uleb(out: @&Vec<u8>, v: u64)
+    var rest: u64 = v
+    loop
+        let low: u8 = (rest & 0x7f) as u8
+        rest = rest >> 7
+        if rest == 0
+            out.push(low)
+            return
+        out.push(low | 0x80)
+
+pub fn push_sleb(out: @&Vec<u8>, v: i64)
+    var rest: i64 = v
+    loop
+        let low: u8 = (rest & 0x7f) as u8
+        rest = rest >> 7
+        let done: bool = (rest == 0 and (low & 0x40) == 0) or (rest == -1 and (low & 0x40) != 0)
+        if done
+            out.push(low)
+            return
+        out.push(low | 0x80)
+
+pub fn push_text(out: @&Vec<u8>, text: StrView)
+    out.push_view(text)
+
+# `text` and the NUL the ELF and DWARF string forms end it with.
+pub fn push_nul_terminated(out: @&Vec<u8>, text: StrView)
+    out.push_view(text)
+    out.push(0)
+
+# One section waiting to be laid out: its bytes are body[start, start + len).
+struct Placed
+    name: StrView
+    kind: i64
+    flags: u64
+    link: i64
+    entsize: i64
+    start: i64
+    len: i64
+
+pub struct ElfFixture
+    body: Vec<u8>
+    sections: Vec<Placed>
+
+impl ElfFixture
+    # An image with only the null section (and `.shstrtab`, added last).
+    pub fn new() -> ElfFixture
+        ElfFixture { body: vec_new<u8>(), sections: vec_new<Placed>() }
+
+    # Add a section; its index in the section header table.
+    pub fn add(self: @&ElfFixture, name: StrView, kind: i64, data: [u8]) -> i64
+        self.add_full(name, kind, 0, 0, 0, data)
+
+    # Add a section with every header field the reader looks at.
+    pub fn add_full(self: @&ElfFixture, name: StrView, kind: i64, flags: u64, link: i64, entsize: i64, data: [u8]) -> i64
+        let start: i64 = self.body.len
+        self.body.push_span(data)
+        self.sections.push(Placed { name: name, kind: kind, flags: flags, link: link, entsize: entsize, start: start, len: data.len })
+        self.sections.len
+
+    # Add `table` as `symtab_name` (of `kind`) and its strings as `strtab_name`.
+    pub fn add_symbols(self: @&ElfFixture, symtab_name: StrView, strtab_name: StrView, kind: i64, table: @SymbolTable)
+        let strings: i64 = self.add(strtab_name, SHT_STRTAB, @table.names)
+        self.add_full(symtab_name, kind, 0, strings, SYM_SIZE, @table.entries)
+
+    # The whole image.
+    pub fn image(self: @ElfFixture) -> Vec<u8>
+        var names: Vec<u8> = vec_new<u8>()
+        names.push(0)
+        var name_at: Vec<i64> = vec_new<i64>()
+        for i in 0..self.sections.len
+            name_at.push(names.len)
+            push_nul_terminated(@&names, self.sections[i].name)
+        let shstrtab_name: i64 = names.len
+        push_nul_terminated(@&names, ".shstrtab")
+
+        let body_at: i64 = EHDR_SIZE
+        let names_at: i64 = body_at + self.body.len
+        let shoff: i64 = names_at + names.len
+        let shnum: i64 = self.sections.len + 2
+
+        var out: Vec<u8> = vec_new<u8>()
+        push_text(@&out, "\x7fELF")
+        push_le(@&out, ELFCLASS64, 1)
+        push_le(@&out, ELFDATA2LSB, 1)
+        push_le(@&out, EV_CURRENT, 1)
+        push_zeros(@&out, 9)                      # OS ABI, ABI version, padding
+        push_le(@&out, ET_EXEC, 2)
+        push_le(@&out, EM_X86_64, 2)
+        push_le(@&out, EV_CURRENT, 4)
+        push_le(@&out, 0, 8)                        # entry
+        push_le(@&out, 0, 8)                        # no program headers
+        push_le(@&out, shoff as u64, 8)
+        push_le(@&out, 0, 4)                        # flags
+        push_le(@&out, EHDR_SIZE as u64, 2)
+        push_le(@&out, 0, 2)                        # phentsize
+        push_le(@&out, 0, 2)                        # phnum
+        push_le(@&out, SHDR_SIZE as u64, 2)
+        push_le(@&out, shnum as u64, 2)
+        push_le(@&out, (shnum - 1) as u64, 2)       # .shstrtab is last
+        out.push_span(@self.body)
+        out.push_span(@names)
+
+        push_zeros(@&out, SHDR_SIZE)
+        for i in 0..self.sections.len
+            let s: Placed = self.sections[i]
+            push_shdr(@&out, name_at[i], s.kind, s.flags, body_at + s.start, s.len, s.link, s.entsize)
+        push_shdr(@&out, shstrtab_name, SHT_STRTAB, 0, names_at, names.len, 0, 0)
+        out
+
+fn push_shdr(out: @&Vec<u8>, name: i64, kind: i64, flags: u64, offset: i64, size: i64, link: i64, entsize: i64)
+    push_le(out, name as u64, 4)
+    push_le(out, kind as u64, 4)
+    push_le(out, flags, 8)
+    push_le(out, 0, 8)                              # addr
+    push_le(out, offset as u64, 8)
+    push_le(out, size as u64, 8)
+    push_le(out, link as u64, 4)
+    push_le(out, 0, 4)                              # info
+    push_le(out, 1, 8)                              # addralign
+    push_le(out, entsize as u64, 8)
+
+# Little-endian value `v` written over `image[at, at + width)`.
+pub fn patch_le(image: @&Vec<u8>, at: i64, v: u64, width: i64)
+    for i in 0..width
+        image.set(at + i, ((v >> ((8 * i) as u64)) & 0xff) as u8)
+
+# A symbol table and its string table, entry 0 the null symbol.
+pub struct SymbolTable
+    names: Vec<u8>
+    entries: Vec<u8>
+
+impl SymbolTable
+    pub fn new() -> SymbolTable
+        var names: Vec<u8> = vec_new<u8>()
+        names.push(0)
+        var entries: Vec<u8> = vec_new<u8>()
+        push_zeros(@&entries, SYM_SIZE)
+        SymbolTable { names: names, entries: entries }
+
+    # A global function `name` at `addr`, `size` bytes long.
+    pub fn func(self: @&SymbolTable, name: StrView, addr: u64, size: u64)
+        self.add(name, (STB_GLOBAL << 4) | STT_FUNC, TEXT_INDEX, addr, size)
+
+    # Any symbol, with its st_info byte and st_shndx as given.
+    pub fn add(self: @&SymbolTable, name: StrView, info: u8, shndx: u64, addr: u64, size: u64)
+        push_le(@&self.entries, self.names.len as u64, 4)
+        self.entries.push(info)
+        self.entries.push(0)                        # st_other
+        push_le(@&self.entries, shndx, 2)
+        push_le(@&self.entries, addr, 8)
+        push_le(@&self.entries, size, 8)
+        push_nul_terminated(@&self.names, name)
+
+# A line-table file entry: its name and the index of its directory.
+pub struct FileEntry
+    name: StrView
+    dir: u64
+
+# How a version-5 unit writes its paths.
+pub enum PathForm
+    Inline                  # DW_FORM_string, in the header
+    LineStr                 # DW_FORM_line_strp, into .debug_line_str
+
+# The standard header fields from minimum_instruction_length to the
+# standard_opcode_lengths array, as a 32-bit DWARF producer writes them.
+fn push_line_params(out: @&Vec<u8>, version: i64)
+    out.push(1)                                     # minimum_instruction_length
+    if version >= 4
+        out.push(1)                                 # maximum_operations_per_instruction
+    out.push(1)                                     # default_is_stmt
+    out.push(LINE_BASE as u8)
+    out.push(LINE_RANGE as u8)
+    out.push(OPCODE_BASE as u8)
+    for n in STANDARD_OPCODE_LENGTHS
+        out.push(n)
+
+# unit_length, version, [address and selector sizes,] header_length, then
+# the header body and program: one complete 32-bit unit.
+fn push_unit(out: @&Vec<u8>, version: i64, header: [u8], program: [u8])
+    let pre: i64 = if version >= 5 then 2 else 0
+    push_le(out, (2 + pre + 4 + header.len + program.len) as u64, 4)
+    push_le(out, version as u64, 2)
+    if version >= 5
+        out.push(8)                                 # address_size
+        out.push(0)                                 # segment_selector_size
+    push_le(out, header.len as u64, 4)
+    out.push_span(header)
+    out.push_span(program)
+
+# A version-4 unit: `dirs` are include_directories 1.., and each file's
+# `dir` indexes them (0 is the compilation directory).
+pub fn unit_v4(dirs: [StrView], files: [FileEntry], program: [u8]) -> Vec<u8>
+    var header: Vec<u8> = vec_new<u8>()
+    push_line_params(@&header, 4)
+    for d in dirs
+        push_nul_terminated(@&header, d)
+    header.push(0)
+    for f in files
+        push_nul_terminated(@&header, f.name)
+        push_uleb(@&header, f.dir)
+        push_uleb(@&header, 0)                      # modification time
+        push_uleb(@&header, 0)                      # length
+    header.push(0)
+    var out: Vec<u8> = vec_new<u8>()
+    push_unit(@&out, 4, @header, program)
+    out
+
+fn push_path(header: @&Vec<u8>, line_str: @&Vec<u8>, form: PathForm, path: StrView)
+    match form
+        Inline => push_nul_terminated(header, path)
+        LineStr =>
+            push_le(header, line_str.len as u64, 4)
+            push_nul_terminated(line_str, path)
+
+fn form_code(form: PathForm) -> u64
+    match form
+        Inline => DW_FORM_STRING
+        LineStr => DW_FORM_LINE_STRP
+
+# A version-5 unit: `dirs[0]` is the compilation directory. With
+# PathForm.LineStr the paths are appended to `line_str`. Each file entry
+# also carries an MD5 (zeros), as clang writes one.
+pub fn unit_v5(dirs: [StrView], files: [FileEntry], program: [u8], form: PathForm, line_str: @&Vec<u8>) -> Vec<u8>
+    var header: Vec<u8> = vec_new<u8>()
+    push_line_params(@&header, 5)
+    header.push(1)                                  # directory_entry_format_count
+    push_uleb(@&header, DW_LNCT_PATH)
+    push_uleb(@&header, form_code(form))
+    push_uleb(@&header, dirs.len as u64)
+    for d in dirs
+        push_path(@&header, line_str, form, d)
+    header.push(3)                                  # file_name_entry_format_count
+    push_uleb(@&header, DW_LNCT_PATH)
+    push_uleb(@&header, form_code(form))
+    push_uleb(@&header, DW_LNCT_DIRECTORY_INDEX)
+    push_uleb(@&header, DW_FORM_UDATA)
+    push_uleb(@&header, DW_LNCT_MD5)
+    push_uleb(@&header, DW_FORM_DATA16)
+    push_uleb(@&header, files.len as u64)
+    for f in files
+        push_path(@&header, line_str, form, f.name)
+        push_uleb(@&header, f.dir)
+        push_zeros(@&header, 16)
+    var out: Vec<u8> = vec_new<u8>()
+    push_unit(@&out, 5, @header, program)
+    out
+
+# An image holding `debug_line` as .debug_line, and `line_str` as
+# .debug_line_str when it is not empty.
+pub fn image_with_lines(debug_line: [u8], line_str: [u8]) -> Vec<u8>
+    var elf = ElfFixture.new()
+    elf.add(".text", SHT_PROGBITS, "code")
+    elf.add(".debug_line", SHT_PROGBITS, debug_line)
+    if line_str.len > 0
+        elf.add(".debug_line_str", SHT_PROGBITS, line_str)
+    elf.image()
+
+# DW_LNE_set_address: the address register becomes `addr`.
+pub fn op_set_address(out: @&Vec<u8>, addr: u64)
+    out.push(0)
+    push_uleb(out, 9)
+    out.push(DW_LNE_SET_ADDRESS)
+    push_le(out, addr, 8)
+
+# DW_LNE_end_sequence at the current address.
+pub fn op_end_sequence(out: @&Vec<u8>)
+    out.push(0)
+    push_uleb(out, 1)
+    out.push(DW_LNE_END_SEQUENCE)
+
+pub fn op_advance_pc(out: @&Vec<u8>, n: u64)
+    out.push(DW_LNS_ADVANCE_PC)
+    push_uleb(out, n)
+
+pub fn op_advance_line(out: @&Vec<u8>, n: i64)
+    out.push(DW_LNS_ADVANCE_LINE)
+    push_sleb(out, n)
+
+pub fn op_set_file(out: @&Vec<u8>, file: u64)
+    out.push(DW_LNS_SET_FILE)
+    push_uleb(out, file)
+
+pub fn op_copy(out: @&Vec<u8>)
+    out.push(DW_LNS_COPY)
+
+# The special opcode that adds `addr` to the address and `line` to the line
+# and appends a row (DWARF 5 §6.2.5.1). `line` is in LINE_BASE..LINE_BASE +
+# LINE_RANGE, and the opcode must fit a byte.
+pub fn op_special(out: @&Vec<u8>, addr: i64, line: i64)
+    out.push(((line - LINE_BASE) + LINE_RANGE * addr + OPCODE_BASE) as u8)

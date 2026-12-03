@@ -1,0 +1,364 @@
+# remote: rdb's side of the GDB remote protocol, against a scripted stub
+# (support/fake_wire).
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_empty }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import rdb_abi.packet { PacketWriter }
+import rdb_abi.regs { Reg }
+import rdb.remote
+import test.support.fake_wire
+
+[[test]]
+fn test_remote_connect_reads_the_load_offset() -> i32
+    let replies1: [2]StrView = ["PacketSize=400;swbreak+", "Text=400000;Data=400000;Bss=400000"]
+    var remote = stub_answering(@replies1)
+    match remote.connect()
+        Ok(offset) =>
+            assert offset == 0x40_0000
+        Err(_) =>
+            assert false, "the stub answered both"
+    let requests2: [2]StrView = ["qSupported:swbreak+", "qOffsets"]
+    let expected: String = requests_and_acks(@requests2)
+    assert sent(@remote).eq(expected.as_view()), "qSupported, then qOffsets, each reply acked"
+    0
+
+[[test]]
+fn test_remote_connect_ignores_what_the_line_held_before_it() -> i32
+    var wire = FakeWire.new()
+    # OVMF's banner holds a `-`, which as a reply would be a NAK.
+    wire.stale("BdsDxe: UEFI Non-Block Boot Device\r\n$S05#b8")
+    wire.answer("PacketSize=400;swbreak+")
+    wire.answer("Text=0;Data=0;Bss=0")
+    var remote: Remote<FakeWire> = Remote.new(wire)
+    match remote.connect()
+        Ok(offset) =>
+            assert offset == 0
+        Err(_) =>
+            assert false, "the stale bytes are not replies"
+    let requests: [2]StrView = ["qSupported:swbreak+", "qOffsets"]
+    let expected: String = requests_and_acks(@requests)
+    assert sent(@remote).eq(expected.as_view()), "each request sent once: no resend for a stale `-`"
+    0
+
+[[test]]
+fn test_remote_connect_without_offsets_is_zero() -> i32
+    let replies3: [2]StrView = ["PacketSize=400", ""]
+    var remote = stub_answering(@replies3)
+    match remote.connect()
+        Ok(offset) =>
+            assert offset == 0
+        Err(_) =>
+            assert false, "an empty qOffsets reply means no offset"
+    0
+
+[[test]]
+fn test_remote_registers_reads_a_g_reply() -> i32
+    var reply: String = string_new()
+    # rax = 0x1122, then 15 zero registers, rip = 0x401000, eflags 0x246,
+    # and the six 4-byte segment registers.
+    reply.push_str("2211000000000000")
+    for i in 0..15
+        reply.push_str("0000000000000000")
+    reply.push_str("0010400000000000")
+    reply.push_str("46020000")
+    for i in 0..6
+        reply.push_str("00000000")
+    let replies4: [1]StrView = [reply.as_view()]
+    var remote = stub_answering(@replies4)
+    match remote.registers()
+        Ok(regs) =>
+            assert regs.rax == 0x1122
+            assert regs.rip == 0x40_1000
+            assert regs.rflags == 0x246
+        Err(_) =>
+            assert false, "a whole g reply"
+    0
+
+[[test]]
+fn test_remote_registers_refuses_a_short_reply() -> i32
+    let replies5: [1]StrView = ["0011"]
+    var remote = stub_answering(@replies5)
+    match remote.registers()
+        Ok(_) =>
+            assert false, "four digits are not 24 registers"
+        Err(e) =>
+            assert e.describe().eq("the stub's reply does not parse")
+    0
+
+[[test]]
+fn test_remote_set_register_sends_p() -> i32
+    let replies6: [1]StrView = ["OK"]
+    var remote = stub_answering(@replies6)
+    match remote.set_register(Reg.Rip, 0x40_1004)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "OK"
+    let requests7: [1]StrView = ["P10=0410400000000000"]
+    let expected: String = requests_and_acks(@requests7)
+    assert sent(@remote).eq(expected.as_view()), "register 16 (rip), little-endian"
+    0
+
+[[test]]
+fn test_remote_read_memory_asks_again_for_a_short_reply() -> i32
+    let replies8: [2]StrView = ["90cc", "c3"]
+    var remote = stub_answering(@replies8)
+    match remote.read_memory(0x40_1000, 3)
+        Ok(bytes) =>
+            assert bytes.len() == 3
+            assert bytes.get(0) == 0x90
+            assert bytes.get(1) == 0xcc
+            assert bytes.get(2) == 0xc3
+        Err(_) =>
+            assert false, "two replies make three bytes"
+    let requests9: [2]StrView = ["m401000,3", "m401002,1"]
+    let expected: String = requests_and_acks(@requests9)
+    assert sent(@remote).eq(expected.as_view()), "the rest asked from where the first reply ended"
+    0
+
+[[test]]
+fn test_remote_read_memory_passes_the_stubs_error_on() -> i32
+    let replies10: [1]StrView = ["E0e"]
+    var remote = stub_answering(@replies10)
+    match remote.read_memory(0x10, 4)
+        Ok(_) =>
+            assert false, "E0e is a fault"
+        Err(e) =>
+            match e
+                RemoteError.Failed(code) =>
+                    assert code == 0x0e
+                _ =>
+                    assert false, "Failed(0x0e)"
+    0
+
+[[test]]
+fn test_remote_read_memory_refuses_bad_hex() -> i32
+    let replies11: [1]StrView = ["9g"]
+    var remote = stub_answering(@replies11)
+    match remote.read_memory(0x40_1000, 1)
+        Ok(_) =>
+            assert false, "9g is not a byte"
+        Err(e) =>
+            match e
+                RemoteError.BadReply => pass
+                _ =>
+                    assert false, "BadReply"
+    0
+
+[[test]]
+fn test_remote_write_memory_sends_m() -> i32
+    let replies12: [1]StrView = ["OK"]
+    var remote = stub_answering(@replies12)
+    let bytes: [2]u8 = [0xde, 0xad]
+    match remote.write_memory(0x40_1000, @bytes)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "OK"
+    let requests13: [1]StrView = ["M401000,2:dead"]
+    let expected: String = requests_and_acks(@requests13)
+    assert sent(@remote).eq(expected.as_view())
+    0
+
+[[test]]
+fn test_remote_breakpoints_send_z0() -> i32
+    let replies14: [2]StrView = ["OK", "OK"]
+    var remote = stub_answering(@replies14)
+    match remote.insert_breakpoint(0x40_1000)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "insert OK"
+    match remote.remove_breakpoint(0x40_1000)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "remove OK"
+    let requests15: [2]StrView = ["Z0,401000,1", "z0,401000,1"]
+    let expected: String = requests_and_acks(@requests15)
+    assert sent(@remote).eq(expected.as_view())
+    0
+
+[[test]]
+fn test_remote_breakpoint_full_is_failed() -> i32
+    let replies16: [1]StrView = ["E02"]
+    var remote = stub_answering(@replies16)
+    match remote.insert_breakpoint(0x40_1000)
+        Ok(_) =>
+            assert false, "E02: full"
+        Err(e) =>
+            match e
+                RemoteError.Failed(code) =>
+                    assert code == 2
+                _ =>
+                    assert false, "Failed(2)"
+    0
+
+[[test]]
+fn test_remote_step_and_resume_report_the_stop() -> i32
+    let replies17: [3]StrView = ["S05", "T05thread:01;", "W2a"]
+    var remote = stub_answering(@replies17)
+    match remote.step()
+        Ok(stop) =>
+            match stop
+                Stop.Trapped => pass
+                Stop.Exited(_) =>
+                    assert false, "S05 is a trap"
+        Err(_) =>
+            assert false, "S05"
+    match remote.resume()
+        Ok(stop) =>
+            match stop
+                Stop.Trapped => pass
+                Stop.Exited(_) =>
+                    assert false, "T05 is a trap"
+        Err(_) =>
+            assert false, "T05"
+    match remote.resume()
+        Ok(stop) =>
+            match stop
+                Stop.Trapped =>
+                    assert false, "W2a is an exit"
+                Stop.Exited(code) =>
+                    assert code == 42
+        Err(_) =>
+            assert false, "W2a"
+    let requests18: [3]StrView = ["s", "c", "c"]
+    let expected: String = requests_and_acks(@requests18)
+    assert sent(@remote).eq(expected.as_view())
+    0
+
+[[test]]
+fn test_remote_after_the_exit_has_no_program() -> i32
+    let replies19: [1]StrView = ["W00"]
+    var remote = stub_answering(@replies19)
+    match remote.resume()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "W00"
+    assert remote.exited()
+    match remote.registers()
+        Ok(_) =>
+            assert false, "nothing to ask after W"
+        Err(e) =>
+            match e
+                RemoteError.NoProgram => pass
+                _ =>
+                    assert false, "NoProgram"
+    0
+
+[[test]]
+fn test_remote_resends_a_request_the_stub_refused() -> i32
+    var wire = FakeWire.new()
+    wire.script.push_str("-+")
+    let ok: String = framed("OK")
+    wire.script.push_str(ok.as_view())
+    var remote: Remote<FakeWire> = Remote.new(wire)
+    match remote.remove_breakpoint(0x10)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "taken the second time"
+    let request: String = framed("z0,10,1")
+    var expected: String = string_new()
+    expected.push_str(request.as_view())
+    expected.push_str(request.as_view())
+    expected.push_str("+")
+    assert sent(@remote).eq(expected.as_view()), "sent twice, the reply acked"
+    0
+
+[[test]]
+fn test_remote_gives_up_after_repeated_refusals() -> i32
+    var wire = FakeWire.new()
+    for i in 0..RESENDS_MAX + 1
+        wire.script.push_str("-")
+    var remote: Remote<FakeWire> = Remote.new(wire)
+    match remote.remove_breakpoint(0x10)
+        Ok(_) =>
+            assert false, "never taken"
+        Err(e) =>
+            match e
+                RemoteError.NoAck => pass
+                _ =>
+                    assert false, "NoAck"
+    0
+
+[[test]]
+fn test_remote_asks_again_for_a_damaged_reply() -> i32
+    var wire = FakeWire.new()
+    wire.script.push_str("+$OK#00")
+    let ok: String = framed("OK")
+    wire.script.push_str(ok.as_view())
+    var remote: Remote<FakeWire> = Remote.new(wire)
+    match remote.remove_breakpoint(0x10)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the second copy is good"
+    let request: String = framed("z0,10,1")
+    var expected: String = string_new()
+    expected.push_str(request.as_view())
+    expected.push_str("-+")
+    assert sent(@remote).eq(expected.as_view()), "a - for the bad checksum, a + for the good copy"
+    0
+
+[[test]]
+fn test_remote_unsupported_and_closed() -> i32
+    let replies20: [1]StrView = [""]
+    var quiet = stub_answering(@replies20)
+    match quiet.remove_breakpoint(0x10)
+        Ok(_) =>
+            assert false, "an empty reply"
+        Err(e) =>
+            match e
+                RemoteError.Unsupported => pass
+                _ =>
+                    assert false, "Unsupported"
+    var gone = stub_answering(span_empty<StrView>())
+    match gone.registers()
+        Ok(_) =>
+            assert false, "no bytes come"
+        Err(e) =>
+            match e
+                RemoteError.Closed => pass
+                _ =>
+                    assert false, "Closed"
+    var broken = FakeWire { script: string_new(), at: 0, sent: string_new(), broken: true }
+    var cut: Remote<FakeWire> = Remote.new(broken)
+    match cut.registers()
+        Ok(_) =>
+            assert false, "nothing can be sent"
+        Err(e) =>
+            match e
+                RemoteError.Closed => pass
+                _ =>
+                    assert false, "Closed"
+    0
+
+[[test]]
+fn test_remote_kill_and_detach() -> i32
+    let replies21: [1]StrView = ["OK"]
+    var remote = stub_answering(@replies21)
+    match remote.detach()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "OK"
+    assert remote.exited(), "a detached program is no longer ours"
+    var doomed = stub_answering(span_empty<StrView>())
+    doomed.wire.script.push_str("+")
+    match doomed.kill()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "k has no reply"
+    assert doomed.exited()
+    let expected: String = framed("k")
+    assert doomed.wire.sent.as_view().eq(expected.as_view())
+    0
+
+[[test]]
+fn test_remote_error_describe_says_what() -> i32
+    assert RemoteError.Closed.describe().eq("the line to the stub closed")
+    assert RemoteError.NoAck.describe().eq("the stub refused the request")
+    assert RemoteError.TooLong.describe().eq("the request is longer than a packet")
+    assert RemoteError.Failed(14).describe().eq("the stub reported an error")
+    assert RemoteError.Unsupported.describe().eq("the stub does not support the request")
+    assert RemoteError.BadReply.describe().eq("the stub's reply does not parse")
+    assert RemoteError.NoProgram.describe().eq("no program is being debugged")
+    0

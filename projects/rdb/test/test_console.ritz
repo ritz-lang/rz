@@ -1,0 +1,322 @@
+# console: rdb's command lines parsed, and run against support/
+# program_fixture's session, as the text the user sees.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_empty }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import rdb.console
+import rdb.lines
+import rdb.remote
+import rdb.session
+import test.support.fake_wire
+import test.support.program_fixture
+
+[[test_helper]]
+fn request(line: StrView) -> Request
+    match parse_request(line)
+        Ok(r) => r
+        Err(_) =>
+            assert false, "the line parses"
+            Request.Nothing
+
+[[test_helper]]
+fn refusal(line: StrView) -> ConsoleError
+    match parse_request(line)
+        Ok(_) =>
+            assert false, "the line is refused"
+            ConsoleError.UnknownCommand
+        Err(e) => e
+
+# The text `line` writes against a session whose stub answers `replies`.
+[[test_helper]]
+fn output(line: StrView, replies: [StrView]) -> String
+    var session = session_answering(replies)
+    var out: String = string_new()
+    match run_request(@&session, request(line), @&out)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the request runs"
+    out
+
+[[test]]
+fn test_parse_request_reads_each_command_and_alias() -> i32
+    match request("break main")
+        Break(loc) =>
+            assert loc.eq("main")
+        _ =>
+            assert false, "break"
+    match request("  b   hello.ritz:4  ")
+        Break(loc) =>
+            assert loc.eq("hello.ritz:4"), "spaces trimmed"
+        _ =>
+            assert false, "b"
+    match request("delete *0x401000")
+        Delete(loc) =>
+            assert loc.eq("*0x401000")
+        _ =>
+            assert false, "delete"
+    match request("c")
+        Continue => pass
+        _ =>
+            assert false, "c"
+    match request("si")
+        StepInstruction => pass
+        _ =>
+            assert false, "si"
+    match request("step")
+        Step => pass
+        _ =>
+            assert false, "step"
+    match request("where")
+        Where => pass
+        _ =>
+            assert false, "where"
+    match request("regs")
+        Registers => pass
+        _ =>
+            assert false, "regs"
+    match request("list")
+        List => pass
+        _ =>
+            assert false, "list"
+    match request("kill")
+        Kill => pass
+        _ =>
+            assert false, "kill"
+    match request("detach")
+        Detach => pass
+        _ =>
+            assert false, "detach"
+    match request("q")
+        Quit => pass
+        _ =>
+            assert false, "q"
+    0
+
+[[test]]
+fn test_parse_request_skips_blank_lines_and_comments() -> i32
+    match request("")
+        Nothing => pass
+        _ =>
+            assert false, "empty"
+    match request("   ")
+        Nothing => pass
+        _ =>
+            assert false, "blank"
+    match request("# break at main")
+        Nothing => pass
+        _ =>
+            assert false, "a comment"
+    0
+
+[[test]]
+fn test_parse_request_reads_examine_lengths() -> i32
+    match request("x rsp")
+        Examine(what, len) =>
+            assert what.eq("rsp")
+            assert len == EXAMINE_DEFAULT_LEN
+        _ =>
+            assert false, "x without a length"
+    match request("x 0x401000 16")
+        Examine(what, len) =>
+            assert what.eq("0x401000")
+            assert len == 16
+        _ =>
+            assert false, "x with a length"
+    match request("x main 4096")
+        Examine(_, len) =>
+            assert len == EXAMINE_MAX_LEN, "the largest"
+        _ =>
+            assert false, "x at the maximum"
+    0
+
+[[test]]
+fn test_parse_request_names_what_is_wrong() -> i32
+    match refusal("frobnicate")
+        UnknownCommand => pass
+        _ =>
+            assert false, "UnknownCommand"
+    match refusal("break")
+        MissingArgument => pass
+        _ =>
+            assert false, "break needs a location"
+    match refusal("x")
+        MissingArgument => pass
+        _ =>
+            assert false, "x needs an address"
+    match refusal("break main square")
+        ExtraArgument => pass
+        _ =>
+            assert false, "one location"
+    match refusal("continue now")
+        ExtraArgument => pass
+        _ =>
+            assert false, "continue takes none"
+    match refusal("x main 0")
+        BadLength => pass
+        _ =>
+            assert false, "zero bytes"
+    match refusal("x main 4097")
+        BadLength => pass
+        _ =>
+            assert false, "past the maximum"
+    match refusal("x main many")
+        BadLength => pass
+        _ =>
+            assert false, "not a number"
+    assert ConsoleError.UnknownCommand.describe().eq("unknown command")
+    assert ConsoleError.MissingArgument.describe().eq("the command needs an argument")
+    assert ConsoleError.ExtraArgument.describe().eq("too many arguments")
+    assert ConsoleError.BadLength.describe().eq("the length is not 1 to 4096")
+    0
+
+[[test]]
+fn test_run_break_and_delete_report_the_address() -> i32
+    let ok: [1]StrView = ["OK"]
+    let set: String = output("break main", @ok)
+    assert set.eq("breakpoint at 0x401000\n")
+    let deleted_replies: [2]StrView = ["OK", "OK"]
+    var session = session_answering(@deleted_replies)
+    var out: String = string_new()
+    match run_request(@&session, request("b square"), @&out)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "set"
+    match run_request(@&session, request("delete square"), @&out)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "deleted"
+    assert out.eq("breakpoint at 0x401040\ndeleted the breakpoint at 0x401040\n")
+    0
+
+[[test]]
+fn test_run_continue_reports_where_it_stopped() -> i32
+    let g: String = g_reply(LOAD + 0x1004)
+    let replies: [2]StrView = ["S05", g.as_view()]
+    let text: String = output("c", @replies)
+    assert text.eq("stopped at 0x401004 in main+4 at /src/app/hello.ritz:4\n")
+    0
+
+[[test]]
+fn test_run_stepi_outside_the_program_shows_only_the_address() -> i32
+    let g: String = g_reply(0x7fff_1000)
+    let replies: [2]StrView = ["S05", g.as_view()]
+    let text: String = output("si", @replies)
+    assert text.eq("stopped at 0x7fff1000\n")
+    0
+
+[[test]]
+fn test_run_continue_reports_the_exit() -> i32
+    let replies: [1]StrView = ["W2a"]
+    let text: String = output("continue", @replies)
+    assert text.eq("exited with code 42\n")
+    0
+
+[[test]]
+fn test_run_where_at_a_function_start_has_no_offset() -> i32
+    let g: String = g_reply(LOAD + 0x1040)
+    let replies: [1]StrView = [g.as_view()]
+    let text: String = output("where", @replies)
+    assert text.eq("0x401040 in square at /src/app/hello.ritz:10\n")
+    0
+
+[[test]]
+fn test_run_regs_lists_every_register() -> i32
+    let g: String = g_reply(LOAD + 0x1004)
+    let replies: [1]StrView = [g.as_view()]
+    let text: String = output("regs", @replies)
+    assert text.starts_with("rax 0x0\nrbx 0x0\n"), "GDB's order"
+    assert text.as_view().find("\nrip 0x401004\neflags 0x246\ncs 0x0\n") < text.len(), "rip, eflags, then the segments"
+    assert text.as_view().ends_with("gs 0x0\n"), "gs last"
+    0
+
+[[test]]
+fn test_run_examine_dumps_memory_at_a_function() -> i32
+    let replies: [1]StrView = ["48656c6c6f00"]
+    let text: String = output("x main 6", @replies)
+    assert text.eq("0x401000: 48 65 6c 6c 6f 00                                Hello.\n")
+    0
+
+[[test]]
+fn test_run_examine_reads_a_register_for_the_address() -> i32
+    let g: String = g_reply(0x7fff_0000)
+    let replies: [2]StrView = [g.as_view(), "01"]
+    var session = session_answering(@replies)
+    var out: String = string_new()
+    match run_request(@&session, request("x $rip 1"), @&out)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "read"
+    let requests: [2]StrView = ["g", "m7fff0000,1"]
+    let expected: String = requests_and_acks(@requests)
+    assert sent_after_connect(@session).eq(expected.as_view()), "the registers, then the memory at rip"
+    0
+
+[[test]]
+fn test_run_list_hands_the_source_line_back() -> i32
+    let g: String = g_reply(LOAD + 0x1004)
+    let replies: [1]StrView = [g.as_view()]
+    var session = session_answering(@replies)
+    var out: String = string_new()
+    match run_request(@&session, Request.List, @&out)
+        Ok(outcome) =>
+            match outcome
+                ShowSource(l) =>
+                    assert l.file.eq("/src/app/hello.ritz")
+                    assert l.line == 4
+                _ =>
+                    assert false, "a source line"
+        Err(_) =>
+            assert false, "listed"
+    0
+
+[[test]]
+fn test_run_kill_and_quit_finish_the_session() -> i32
+    var session = session_answering(span_empty<StrView>())
+    session.remote.wire.script.push_str("+")
+    var out: String = string_new()
+    match run_request(@&session, Request.Kill, @&out)
+        Ok(outcome) =>
+            match outcome
+                Finished => pass
+                _ =>
+                    assert false, "kill ends it"
+        Err(_) =>
+            assert false, "killed"
+    assert out.eq("killed\n")
+    match run_request(@&session, Request.Quit, @&out)
+        Ok(outcome) =>
+            match outcome
+                Finished => pass
+                _ =>
+                    assert false, "quit ends it"
+        Err(_) =>
+            assert false, "quit needs no stub"
+    0
+
+[[test]]
+fn test_run_passes_the_sessions_error_on() -> i32
+    var session = session_answering(span_empty<StrView>())
+    var out: String = string_new()
+    match run_request(@&session, request("break cube"), @&out)
+        Ok(_) =>
+            assert false, "no such function"
+        Err(e) =>
+            match e
+                NoFunction => pass
+                _ =>
+                    assert false, "NoFunction"
+    assert out.is_empty(), "nothing written"
+    0
+
+[[test]]
+fn test_push_dump_wraps_at_sixteen_bytes() -> i32
+    var bytes: Vec<u8> = vec_new<u8>()
+    for i in 0..17
+        bytes.push((0x41 + i) as u8)
+    var out: String = string_new()
+    push_dump(@&out, 0x1000, @bytes)
+    assert out.eq("0x1000: 41 42 43 44 45 46 47 48 49 4a 4b 4c 4d 4e 4f 50  ABCDEFGHIJKLMNOP\n0x1010: 51                                               Q\n")
+    0

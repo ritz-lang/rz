@@ -4396,6 +4396,7 @@ close-on-exec. A file fd is a stream on Linux only (Harland: `Err(BadF)`).
 | `stdin_from` / `stdout_to` / `stderr_to` | `fn(self: @&Command, fd: @Fd)` | The child's fd 0, 1 or 2 is `fd` |
 | `memory_limit` | `fn(self: @&Command, bytes: i64)` | Cap the child's address space (RLIMIT_AS, soft and hard) before it execs; a child that reaches it fails its next allocation. Linux only: Harland's `spawn` is `Err(NoSys)` with a limit set, so a capped child never runs uncapped |
 | `environment` | `fn(self: @&Command, entries: Span<StrView>)` | Give the child exactly `entries` (`"KEY=VALUE"` views, alive until the spawn) as its environment instead of ours. Linux only: Harland's `spawn` is `Err(NoSys)` when set, since its spawn gives every process the kernel's environment |
+| `trace` | `fn(self: @&Command)` | Start the child under Harland's debug stub (`spawn_traced`): it stops before its first instruction for the debugger on COM2 (`projects/rdb/DESIGN.md`). Harland only: Linux's `spawn` is `Err(NoSys)` once traced; Harland's is `Err(Again)` while another program is traced |
 | `spawn` | `fn(self: @Command) -> Result<Child, Errno>` | Start it: `Err(NoEnt)`, `Err(Acces)` for a program that can't run or a directory (Linux checks before forking), `Err(BadF)` for a closed stream fd |
 | `pid` | `fn(self: @Child) -> i32` | The child's process id |
 | `wait` | `fn(self: @&Child) -> Result<i32, Errno>` | Sleep until it exits: its exit code, 128 + n if signal n killed it; `Err(Child)` the second time |

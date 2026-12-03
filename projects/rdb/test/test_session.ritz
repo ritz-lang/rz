@@ -1,0 +1,320 @@
+# session: break, step and where, against support/program_fixture's
+# program and its scripted stub.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_empty }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import rdb.lines
+import rdb.remote
+import rdb.session
+import rdb.symbols
+import test.support.elf_fixture
+import test.support.fake_wire
+import test.support.program_fixture
+
+[[test_helper]]
+fn resolved(session: @Session<FakeWire>, loc: StrView) -> u64
+    match session.resolve(loc)
+        Ok(addr) => addr
+        Err(_) =>
+            assert false, "the location resolves"
+            0
+
+[[test_helper]]
+fn resolve_error(session: @Session<FakeWire>, loc: StrView) -> SessionError
+    match session.resolve(loc)
+        Ok(_) =>
+            assert false, "the location is refused"
+            SessionError.BadLocation
+        Err(e) => e
+
+[[test]]
+fn test_session_start_takes_the_load_offset() -> i32
+    let session = session_answering(span_empty<StrView>())
+    assert session.offset == LOAD
+    0
+
+[[test]]
+fn test_session_resolve_finds_functions_lines_and_addresses() -> i32
+    let session = session_answering(span_empty<StrView>())
+    assert resolved(@session, "main") == LOAD + 0x1000, "a function"
+    assert resolved(@session, "square") == LOAD + 0x1040, "a private fn by its Ritz name"
+    assert resolved(@session, "hello.ritz:4") == LOAD + 0x1004, "file:line"
+    assert resolved(@session, "app/hello.ritz:5") == LOAD + 0x100a, "a line with no code: the next one that has"
+    assert resolved(@session, "*0x401234") == 0x40_1234, "an address is taken as it is"
+    0
+
+[[test]]
+fn test_session_resolve_names_what_is_wrong() -> i32
+    let session = session_answering(span_empty<StrView>())
+    match resolve_error(@session, "cube")
+        NoFunction => pass
+        _ =>
+            assert false, "no function is called cube"
+    match resolve_error(@session, "hello.ritz:99")
+        NoLine => pass
+        _ =>
+            assert false, "no code from line 99 on"
+    match resolve_error(@session, "other.ritz:3")
+        NoLine => pass
+        _ =>
+            assert false, "no such file"
+    match resolve_error(@session, "hello.ritz:x")
+        BadLocation => pass
+        _ =>
+            assert false, "x is not a line"
+    match resolve_error(@session, "hello.ritz:0")
+        BadLocation => pass
+        _ =>
+            assert false, "lines start at 1"
+    match resolve_error(@session, "*0xzz")
+        BadLocation => pass
+        _ =>
+            assert false, "zz is not an address"
+    match resolve_error(@session, "")
+        BadLocation => pass
+        _ =>
+            assert false, "nothing"
+    0
+
+[[test]]
+fn test_session_break_sets_one_breakpoint_per_address() -> i32
+    let replies: [1]StrView = ["OK"]
+    var session = session_answering(@replies)
+    match session.break_at("main")
+        Ok(addr) =>
+            assert addr == LOAD + 0x1000
+        Err(_) =>
+            assert false, "the stub took it"
+    match session.break_at("hello.ritz:3")
+        Ok(addr) =>
+            assert addr == LOAD + 0x1000, "the same place"
+        Err(_) =>
+            assert false, "already set is no error"
+    let requests2: [1]StrView = ["Z0,401000,1"]
+    let expected: String = requests_and_acks(@requests2)
+    assert sent_after_connect(@session).eq(expected.as_view()), "sent once"
+    assert session.breakpoints().len == 1
+    0
+
+[[test]]
+fn test_session_delete_removes_only_a_set_breakpoint() -> i32
+    let replies: [2]StrView = ["OK", "OK"]
+    var session = session_answering(@replies)
+    match session.delete("main")
+        Ok(_) =>
+            assert false, "none is set"
+        Err(e) =>
+            match e
+                NoBreakpoint => pass
+                _ =>
+                    assert false, "NoBreakpoint"
+    match session.break_at("square")
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "set"
+    match session.delete("square")
+        Ok(addr) =>
+            assert addr == LOAD + 0x1040
+        Err(_) =>
+            assert false, "deleted"
+    assert session.breakpoints().len == 0
+    let requests3: [2]StrView = ["Z0,401040,1", "z0,401040,1"]
+    let expected: String = requests_and_acks(@requests3)
+    assert sent_after_connect(@session).eq(expected.as_view())
+    0
+
+[[test]]
+fn test_session_break_passes_the_stubs_refusal_on() -> i32
+    let replies: [1]StrView = ["E02"]
+    var session = session_answering(@replies)
+    match session.break_at("main")
+        Ok(_) =>
+            assert false, "the stub is full"
+        Err(e) =>
+            match e
+                Stub(inner) =>
+                    match inner
+                        RemoteError.Failed(code) =>
+                            assert code == 2
+                        _ =>
+                            assert false, "Failed(2)"
+                _ =>
+                    assert false, "the stub's error"
+    assert session.breakpoints().len == 0, "a refused breakpoint is not recorded"
+    0
+
+[[test]]
+fn test_session_place_names_the_function_and_line() -> i32
+    let g: String = g_reply(LOAD + 0x1004)
+    let replies: [1]StrView = [g.as_view()]
+    var session = session_answering(@replies)
+    match session.place()
+        Ok(place) =>
+            assert place.pc == LOAD + 0x1004
+            match place.func
+                Some(f) =>
+                    assert f.name.eq("main"), "main"
+                    assert f.offset == 4
+                None =>
+                    assert false, "in main"
+            match place.line
+                Some(l) =>
+                    assert l.file.eq("/src/app/hello.ritz"), "the file"
+                    assert l.line == 4
+                None =>
+                    assert false, "on line 4"
+        Err(_) =>
+            assert false, "registers read"
+    0
+
+[[test]]
+fn test_session_place_outside_the_program_has_no_names() -> i32
+    let g: String = g_reply(0x7fff_0000)
+    let replies: [1]StrView = [g.as_view()]
+    var session = session_answering(@replies)
+    match session.place()
+        Ok(place) =>
+            assert place.func.is_none(), "no function"
+            assert place.line.is_none(), "no line"
+        Err(_) =>
+            assert false, "registers read"
+    0
+
+[[test]]
+fn test_session_step_runs_to_the_next_line() -> i32
+    # Line 3 is 0x1000..0x1004: two instructions, then line 4.
+    let at_line_3: String = g_reply(LOAD + 0x1000)
+    let still_3: String = g_reply(LOAD + 0x1002)
+    let at_line_4: String = g_reply(LOAD + 0x1004)
+    let replies: [5]StrView = [at_line_3.as_view(), "S05", still_3.as_view(), "S05", at_line_4.as_view()]
+    var session = session_answering(@replies)
+    match session.step()
+        Ok(stop) =>
+            match stop
+                Trapped => pass
+                Exited(_) =>
+                    assert false, "still running"
+        Err(_) =>
+            assert false, "stepped"
+    let requests4: [5]StrView = ["g", "s", "g", "s", "g"]
+    let expected: String = requests_and_acks(@requests4)
+    assert sent_after_connect(@session).eq(expected.as_view()), "two instructions"
+    0
+
+[[test]]
+fn test_session_step_from_code_without_a_line_stops_at_the_first_line() -> i32
+    let outside: String = g_reply(LOAD + 0x2000)
+    let in_square: String = g_reply(LOAD + 0x1040)
+    let replies: [3]StrView = [outside.as_view(), "S05", in_square.as_view()]
+    var session = session_answering(@replies)
+    match session.step()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "stepped"
+    let requests5: [3]StrView = ["g", "s", "g"]
+    let expected: String = requests_and_acks(@requests5)
+    assert sent_after_connect(@session).eq(expected.as_view())
+    0
+
+[[test]]
+fn test_session_step_reports_the_exit() -> i32
+    let at_line_6: String = g_reply(LOAD + 0x100a)
+    let replies: [2]StrView = [at_line_6.as_view(), "W07"]
+    var session = session_answering(@replies)
+    match session.step()
+        Ok(stop) =>
+            match stop
+                Exited(code) =>
+                    assert code == 7
+                Trapped =>
+                    assert false, "it exited"
+        Err(_) =>
+            assert false, "the exit is a stop"
+    0
+
+[[test]]
+fn test_session_continue_and_stepi_report_the_stop() -> i32
+    let replies: [2]StrView = ["S05", "W00"]
+    var session = session_answering(@replies)
+    match session.stepi()
+        Ok(stop) =>
+            match stop
+                Trapped => pass
+                Exited(_) =>
+                    assert false, "a step"
+        Err(_) =>
+            assert false, "S05"
+    match session.resume()
+        Ok(stop) =>
+            match stop
+                Exited(code) =>
+                    assert code == 0
+                Trapped =>
+                    assert false, "the exit"
+        Err(_) =>
+            assert false, "W00"
+    0
+
+[[test]]
+fn test_parse_address_reads_hex_and_decimal() -> i32
+    match parse_address("0x401000")
+        Some(a) =>
+            assert a == 0x40_1000
+        None =>
+            assert false, "hex"
+    match parse_address("4096")
+        Some(a) =>
+            assert a == 4096
+        None =>
+            assert false, "decimal"
+    assert parse_address("0x").is_none(), "no digits"
+    assert parse_address("-4").is_none(), "negative"
+    assert parse_address("main").is_none(), "a name"
+    assert parse_address("").is_none(), "empty"
+    0
+
+[[test]]
+fn test_program_load_without_debug_line_has_no_lines() -> i32
+    var table = SymbolTable.new()
+    table.func("main", 0x1000, 0x20)
+    var elf = ElfFixture.new()
+    elf.add(".text", SHT_PROGBITS, "code")
+    elf.add_symbols(".symtab", ".strtab", SHT_SYMTAB, @table)
+    match Program.load(elf.image())
+        Ok(p) =>
+            assert p.lines.location_of(0x1000).is_none(), "no table"
+            assert p.symbols.address_of("main").is_some(), "symbols still read"
+        Err(_) =>
+            assert false, "a program without DWARF still loads"
+    0
+
+[[test]]
+fn test_program_load_needs_symbols() -> i32
+    match Program.load(image_with_lines(span_empty<u8>(), span_empty<u8>()))
+        Ok(_) =>
+            assert false, "no symbol table"
+        Err(e) =>
+            match e
+                Symbols(_) => pass
+                Lines(_) =>
+                    assert false, "the symbols are read first"
+    0
+
+[[test]]
+fn test_session_error_describe_says_what() -> i32
+    let bad: String = SessionError.BadLocation.describe()
+    assert bad.eq("not a function, file:line or *address")
+    let nofn: String = SessionError.NoFunction.describe()
+    assert nofn.eq("no function has that name")
+    let noline: String = SessionError.NoLine.describe()
+    assert noline.eq("no code is on that line or after it")
+    let nobp: String = SessionError.NoBreakpoint.describe()
+    assert nobp.eq("no breakpoint is set there")
+    let limit: String = SessionError.StepLimit.describe()
+    assert limit.eq("the step did not reach another line")
+    let remote: String = SessionError.Stub(RemoteError.Closed).describe()
+    assert remote.eq("the line to the stub closed")
+    0

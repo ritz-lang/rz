@@ -33,6 +33,10 @@
 # environment(entries) gives the child exactly those "KEY=VALUE" entries
 # instead of the caller's; it is Linux-only too, since Harland's spawn gives
 # every process the kernel's environment (Err(NoSys) when set).
+# trace() starts the child under Harland's debug stub (spawn_traced, 99): it
+# stops before its first instruction for a debugger on COM2. It is
+# Harland-only (Linux spawn is Err(NoSys) once traced), and Harland's
+# Err(Again) while another program is traced.
 #
 # The child gets exactly fds 0-2 as set, and no other fd of the caller's: on
 # Harland a spawned child has only those; on Linux ritzlib.fd's pipe() makes
@@ -82,6 +86,7 @@ pub struct Command
     stdio: SpawnStdio
     memory_limit_bytes: i64    # 0: no limit (Linux only)
     env: Option<Span<StrView>> # None: the caller's environment (Linux only)
+    traced: bool               # under the debug stub (Harland only)
 
 # A started program: wait() collects its exit code, once.
 pub struct Child
@@ -97,6 +102,7 @@ pub fn command(path: StrView, args: Span<StrView>) -> Command
         stdio: SpawnStdio { stdin: 0, stdout: 1, stderr: 2 },
         memory_limit_bytes: 0,
         env: None,
+        traced: false,
     }
 
 # Methods (S-IMPL-1): a Command is the subject of its setup and its spawn.
@@ -127,6 +133,13 @@ impl Command
     pub fn environment(self: @&Command, entries: Span<StrView>)
         self.env = Some(entries)
 
+    # Start the child under Harland's debug stub: it stops before its first
+    # instruction until the debugger on COM2 continues it, and its exit is
+    # reported there. Harland only: spawn returns Err(NoSys) on Linux, and
+    # Err(Again) on Harland while another program is traced.
+    pub fn trace(self: @&Command)
+        self.traced = true
+
     # Start the program; it runs alongside the caller. Ok(the Child), or the
     # Errno it could not start with (see the module header).
     pub fn spawn(self: @Command) -> Result<Child, Errno>
@@ -141,7 +154,7 @@ impl Command
         let pathp: *u8 = path.as_ptr()
         if pathp == null
             return Err(Errno.NoMem)
-        command_start(pathp, @&argv, self.args.len, self.stdio, self.memory_limit_bytes, self.env)
+        command_start(pathp, @&argv, self.args.len, self.stdio, self.memory_limit_bytes, self.env, self.traced)
 
 impl Child
     # The child's process id.
@@ -277,8 +290,11 @@ fn command_start(
     argc: i64,
     stdio: SpawnStdio,
     memory_limit_bytes: i64,
-    env: Option<Span<StrView>>
+    env: Option<Span<StrView>>,
+    traced: bool
 ) -> Result<Child, Errno>
+    if traced
+        return Err(Errno.NoSys)        # no debug stub on Linux
     let acc: i32 = sys_access(path, X_OK)
     if acc < 0
         return Err(errno_from_raw(acc))
@@ -341,11 +357,12 @@ fn child_kill(pid: i32) -> Result<(), Errno>
     Ok(())
 
 # ============================================================================
-# Harland: spawn_io (90)
+# Harland: spawn_io (90), spawn_traced (99)
 # ============================================================================
 
 # Harland's spawn_io(path, argv, argc, *SpawnStdio): the child's pid, its
-# fds 0-2 from ours under `stdio` (AGAST #4955).
+# fds 0-2 from ours under `stdio`. Traced, spawn_traced: the
+# same arguments, the child held for the debug stub.
 #
 # standard-exempt: raw-ptr-param: harland spawn_io(2) syscall ABI: the path is a NUL-terminated C string
 [[target_os = "harland"]]
@@ -355,14 +372,16 @@ fn command_start(
     argc: i64,
     stdio: SpawnStdio,
     memory_limit_bytes: i64,
-    env: Option<Span<StrView>>
+    env: Option<Span<StrView>>,
+    traced: bool
 ) -> Result<Child, Errno>
     if memory_limit_bytes > 0
         return Err(Errno.NoSys)        # no setrlimit on Harland
     if env.is_some()
         return Err(Errno.NoSys)        # spawn_io takes no environment
     var rec: SpawnStdio = stdio
-    let rc: i64 = syscall4(SYS_SPAWN_IO, path as i64, argv.ptrs.as_ptr() as i64, argc, @rec as i64)
+    let call: i64 = if traced then SYS_SPAWN_TRACED else SYS_SPAWN_IO
+    let rc: i64 = syscall4(call, path as i64, argv.ptrs.as_ptr() as i64, argc, @rec as i64)
     if rc < 0
         return Err(errno_from_raw(rc as i32))
     Ok(Child { pid: rc as i32, waited: false })

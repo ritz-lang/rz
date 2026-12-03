@@ -1,0 +1,320 @@
+# rdb_abi.stub: the engine against a scripted debugger and a fake program.
+#
+# FakeLink plays the debugger's bytes from a script and records what the
+# stub sends; when the script runs out it sends `k`, so a test never waits.
+# FakeTarget is 256 bytes of program at CODE_BASE and a register set.
+
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import rdb_abi.packet { PacketWriter }
+import rdb_abi.regs { Regs }
+import rdb_abi.stub {
+    Link, Target, MemoryFault, Trap, Resume, Stub, BreakError,
+    BREAKPOINTS_MAX, MEMORY_CHUNK, INT3, stub_trap, stub_insert, stub_exited
+}
+
+const CODE_BASE: u64 = 0x40_1000
+const CODE_SIZE: i64 = 256
+const LOAD_OFFSET: u64 = 0x40_0000
+
+struct FakeLink
+    script: String
+    at: i64
+    sent: String
+
+impl Link for FakeLink
+    fn read_byte(self: @&FakeLink) -> u8
+        if self.at >= self.script.len()
+            push_packet(@&self.script, "k")
+        let b: u8 = self.script.get(self.at)
+        self.at += 1
+        b
+
+    fn write(self: @&FakeLink, bytes: [u8])
+        self.sent.push_bytes(bytes)
+
+struct FakeTarget
+    code: [CODE_SIZE]u8
+    regs: Regs
+
+impl Target for FakeTarget
+    fn regs(self: @FakeTarget) -> Regs
+        self.regs
+
+    fn set_regs(self: @&FakeTarget, regs: @Regs)
+        self.regs = *regs
+
+    fn read_memory(self: @&FakeTarget, addr: u64, out: [u8]) -> Result<(), MemoryFault>
+        if addr < CODE_BASE or addr + (out.len as u64) > CODE_BASE + (CODE_SIZE as u64)
+            return Err(MemoryFault.Unmapped)
+        for i in 0..out.len
+            out[i] = self.code[(addr - CODE_BASE) as i64 + i]
+        Ok(())
+
+    fn write_memory(self: @&FakeTarget, addr: u64, bytes: [u8]) -> Result<(), MemoryFault>
+        if addr < CODE_BASE or addr + (bytes.len as u64) > CODE_BASE + (CODE_SIZE as u64)
+            return Err(MemoryFault.Unmapped)
+        for i in 0..bytes.len
+            self.code[(addr - CODE_BASE) as i64 + i] = bytes[i]
+        Ok(())
+
+    fn load_offset(self: @FakeTarget) -> u64
+        LOAD_OFFSET
+
+# Append `$payload#cc` to `script`.
+fn push_packet(script: @&String, payload: StrView)
+    var w = PacketWriter.new()
+    w.push_text(payload)
+    match w.finish()
+        Some(wire) => script.push_bytes(wire)
+        None => pass
+
+# A debugger that sends each of `payloads`, acking nothing.
+fn debugger(payloads: [StrView]) -> FakeLink
+    var link = FakeLink { script: string_new(), at: 0, sent: string_new() }
+    for p in payloads
+        push_packet(@&link.script, p)
+    link
+
+# A debugger that sends nothing: it waits for a stop reply.
+fn listener() -> FakeLink
+    FakeLink { script: string_new(), at: 0, sent: string_new() }
+
+# A program whose code bytes are 0x90 (NOP) and which is stopped at `rip`.
+fn program(rip: u64) -> FakeTarget
+    var t = FakeTarget { regs: Regs { rip: rip, rsp: 0x7fff_0000 } }
+    for i in 0..CODE_SIZE
+        t.code[i] = 0x90
+    t
+
+# Whether the stub sent `text` anywhere in its transcript.
+fn has(link: @FakeLink, text: StrView) -> bool
+    let out: StrView = link.sent.as_view()
+    out.contains(text)
+
+# The bytes the stub sent, as text.
+fn transcript(link: @FakeLink) -> StrView
+    link.sent.as_view()
+
+[[test]]
+fn test_stub_trap_reports_the_stop_then_serves_until_continue() -> i32
+    let script: [2]StrView = ["?", "c"]
+    var link = debugger(@script)
+    var target = program(CODE_BASE)
+    var stub = Stub.new()
+    let resume: Resume = stub_trap(@&stub, @&link, @&target, Trap.Step)
+    assert resume == Resume.Continue
+    # The stop report, then `+` and the `?` reply. `c` has no reply.
+    assert transcript(@link).eq("$S05#b8+$S05#b8+"), "stop, ack, S05, ack"
+    0
+
+[[test]]
+fn test_stub_trap_moves_rip_back_onto_a_hit_breakpoint_and_drops_a_temporary_one() -> i32
+    let script: [1]StrView = ["c"]
+    var link = debugger(@script)
+    var target = program(CODE_BASE + 0x10)
+    var stub = Stub.new()
+    assert stub.add_breakpoint(CODE_BASE + 0x10, true).is_ok(), "the entry stop"
+    stub_insert(@&stub, @&target)
+    assert target.code[0x10] == INT3, "inserted"
+    # The program ran into it: rip is one past the INT3.
+    target.regs.rip = CODE_BASE + 0x11
+    let resume: Resume = stub_trap(@&stub, @&link, @&target, Trap.Breakpoint)
+    assert target.regs.rip == CODE_BASE + 0x10, "back on the breakpoint"
+    assert target.code[0x10] == 0x90, "the program's own byte again"
+    assert stub.breakpoint_count() == 0, "a temporary breakpoint is gone once hit"
+    assert resume == Resume.Continue
+    0
+
+[[test]]
+fn test_stub_trap_leaves_rip_after_an_int3_the_program_holds_itself() -> i32
+    let script: [1]StrView = ["c"]
+    var link = debugger(@script)
+    var target = program(CODE_BASE + 0x21)
+    target.code[0x20] = INT3
+    var stub = Stub.new()
+    let resume: Resume = stub_trap(@&stub, @&link, @&target, Trap.Breakpoint)
+    assert target.regs.rip == CODE_BASE + 0x21, "past the program's INT3"
+    assert resume == Resume.Continue
+    0
+
+[[test]]
+fn test_stub_continue_from_a_breakpoint_steps_off_it_first() -> i32
+    let script: [1]StrView = ["c"]
+    var link = debugger(@script)
+    var target = program(CODE_BASE + 0x11)
+    var stub = Stub.new()
+    assert stub.add_breakpoint(CODE_BASE + 0x10, false).is_ok(), "a breakpoint"
+    stub_insert(@&stub, @&target)
+    assert stub_trap(@&stub, @&link, @&target, Trap.Breakpoint) == Resume.Step, "one step with the INT3 out"
+    assert target.code[0x10] == 0x90, "out while stepping"
+    # The step finishes: the stub puts the INT3 back and runs on, silently.
+    let before: i64 = link.sent.len()
+    target.regs.rip = CODE_BASE + 0x11
+    assert stub_trap(@&stub, @&link, @&target, Trap.Step) == Resume.Continue
+    assert target.code[0x10] == INT3, "back in"
+    assert link.sent.len() == before, "nothing sent"
+    0
+
+[[test]]
+fn test_stub_step_resumes_one_instruction() -> i32
+    let script: [1]StrView = ["s"]
+    var link = debugger(@script)
+    var target = program(CODE_BASE)
+    var stub = Stub.new()
+    assert stub_trap(@&stub, @&link, @&target, Trap.Step) == Resume.Step
+    0
+
+[[test]]
+fn test_stub_memory_reads_show_the_program_bytes_not_the_int3s() -> i32
+    let script: [2]StrView = ["m401010,2", "c"]
+    var link = debugger(@script)
+    var target = program(CODE_BASE + 0x11)
+    target.code[0x11] = 0xc3
+    var stub = Stub.new()
+    assert stub.add_breakpoint(CODE_BASE + 0x10, false).is_ok(), "a breakpoint"
+    stub_insert(@&stub, @&target)
+    stub_trap(@&stub, @&link, @&target, Trap.Breakpoint)
+    assert has(@link, "+$90c3#"), "the NOP and the RET"
+    0
+
+[[test]]
+fn test_stub_memory_reads_are_chunked_and_fault_outside_the_program() -> i32
+    let script: [3]StrView = ["m401000,1000", "m10,4", "c"]
+    var link = debugger(@script)
+    var target = program(CODE_BASE)
+    var stub = Stub.new()
+    stub_trap(@&stub, @&link, @&target, Trap.Step)
+    # 0x1000 bytes asked; the program has 256 here, so the read faults.
+    assert has(@link, "+$E0e#"), "unmapped"
+    assert MEMORY_CHUNK == 512
+    0
+
+[[test]]
+fn test_stub_memory_writes_land_in_the_program() -> i32
+    let script: [4]StrView = ["M401004,2:cc90", "M401000,1:zz", "M10,1:00", "c"]
+    var link = debugger(@script)
+    var target = program(CODE_BASE)
+    var stub = Stub.new()
+    stub_trap(@&stub, @&link, @&target, Trap.Step)
+    assert target.code[4] == 0xcc and target.code[5] == 0x90, "written"
+    assert has(@link, "$OK#9a+$E01#"), "OK, then a non-hex byte refused"
+    assert has(@link, "+$E0e#"), "an unmapped write"
+    0
+
+[[test]]
+fn test_stub_registers_are_read_and_written() -> i32
+    let script: [3]StrView = ["P10=2010400000000000", "p10", "c"]
+    var link = debugger(@script)
+    var target = program(CODE_BASE)
+    var stub = Stub.new()
+    stub_trap(@&stub, @&link, @&target, Trap.Step)
+    assert target.regs.rip == 0x40_1020, "P wrote rip"
+    assert has(@link, "+$2010400000000000#"), "p read it back"
+    0
+
+[[test]]
+fn test_stub_breakpoint_requests_check_the_address_and_the_limit() -> i32
+    let script: [4]StrView = ["Z0,401008,1", "Z0,10,1", "z0,401008,1", "c"]
+    var link = debugger(@script)
+    var target = program(CODE_BASE)
+    var stub = Stub.new()
+    stub_trap(@&stub, @&link, @&target, Trap.Step)
+    assert has(@link, "+$OK#9a+$E0e#"), "Z0 in the program, then outside it"
+    assert stub.breakpoint_count() == 0, "z0 removed it"
+    var full = Stub.new()
+    for i in 0..BREAKPOINTS_MAX
+        assert full.add_breakpoint(CODE_BASE + (i as u64), false).is_ok(), "room"
+    match full.add_breakpoint(CODE_BASE + 0x80, false)
+        Ok(_) =>
+            assert false, "one past BREAKPOINTS_MAX"
+        Err(e) =>
+            assert e == BreakError.Full
+    assert full.add_breakpoint(CODE_BASE, false).is_ok(), "an existing one is no new one"
+    0
+
+[[test]]
+fn test_stub_continue_inserts_the_breakpoints() -> i32
+    let script: [2]StrView = ["Z0,401008,1", "c"]
+    var link = debugger(@script)
+    var target = program(CODE_BASE)
+    var stub = Stub.new()
+    assert stub_trap(@&stub, @&link, @&target, Trap.Step) == Resume.Continue
+    assert target.code[8] == INT3, "in while it runs"
+    0
+
+[[test]]
+fn test_stub_detach_and_kill_drop_every_breakpoint() -> i32
+    let script: [2]StrView = ["Z0,401008,1", "D"]
+    var link = debugger(@script)
+    var target = program(CODE_BASE)
+    var stub = Stub.new()
+    assert stub_trap(@&stub, @&link, @&target, Trap.Step) == Resume.Detach
+    assert stub.breakpoint_count() == 0
+    assert target.code[8] == 0x90, "nothing left in the program"
+    assert transcript(@link).ends_with("+$OK#9a"), "D is answered"
+    let only_break: [1]StrView = ["Z0,401008,1"]
+    var killer = debugger(@only_break)
+    var stub2 = Stub.new()
+    assert stub_trap(@&stub2, @&killer, @&target, Trap.Step) == Resume.Kill, "the script ends in k"
+    assert stub2.breakpoint_count() == 0
+    0
+
+[[test]]
+fn test_stub_answers_the_connect_queries_and_refuses_the_rest() -> i32
+    let script: [5]StrView = ["qSupported:swbreak+", "qOffsets", "qAttached", "vCont?", "c"]
+    var link = debugger(@script)
+    var target = program(CODE_BASE)
+    var stub = Stub.new()
+    stub_trap(@&stub, @&link, @&target, Trap.Step)
+    let out: StrView = transcript(@link)
+    assert out.contains("$PacketSize=400;swbreak+#"), "qSupported"
+    assert out.contains("$Text=400000;Data=400000;Bss=400000#"), "qOffsets"
+    assert out.contains("+$1#31"), "qAttached"
+    assert out.contains("+$#00"), "vCont? is not served"
+    0
+
+[[test]]
+fn test_stub_nacks_a_bad_checksum_and_resends_on_a_nack() -> i32
+    var link = FakeLink { script: string_new(), at: 0, sent: string_new() }
+    link.script.push_str("$g#00-")
+    push_packet(@&link.script, "c")
+    var target = program(CODE_BASE)
+    var stub = Stub.new()
+    stub_trap(@&stub, @&link, @&target, Trap.Step)
+    assert transcript(@link).eq("$S05#b8-$S05#b8+"), "the bad packet refused, the stop report resent"
+    0
+
+[[test]]
+fn test_stub_exited_reports_the_exit_code_as_two_hex_digits() -> i32
+    var link = listener()
+    var stub = Stub.new()
+    stub_exited(@&stub, @&link, 42)
+    assert transcript(@link).eq("$W2a#ea"), "W and 42 in hex"
+    0
+
+[[test]]
+fn test_stub_exited_sends_the_low_byte_of_a_wide_or_negative_code() -> i32
+    var wide = listener()
+    var stub = Stub.new()
+    stub_exited(@&stub, @&wide, 0x1_8e)
+    assert transcript(@wide).starts_with("$W8e#"), "a code past a byte"
+    var negative = listener()
+    stub_exited(@&stub, @&negative, -1)
+    assert transcript(@negative).starts_with("$Wff#"), "-1 is 0xff"
+    var zero = listener()
+    stub_exited(@&stub, @&zero, 0)
+    assert transcript(@zero).eq("$W00#b7"), "a clean exit"
+    0
+
+[[test]]
+fn test_stub_exited_drops_every_breakpoint() -> i32
+    var link = listener()
+    var target = program(CODE_BASE)
+    var stub = Stub.new()
+    assert stub.add_breakpoint(CODE_BASE + 8, false).is_ok(), "a breakpoint"
+    stub_insert(@&stub, @&target)
+    stub_exited(@&stub, @&link, 0)
+    assert stub.breakpoint_count() == 0, "nothing left for the next program"
+    0

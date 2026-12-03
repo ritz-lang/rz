@@ -1,0 +1,289 @@
+# remote: rdb's side of the GDB remote serial protocol.
+#
+# A Remote sends one request at a time to the stub over a Transport, waits
+# for its `+`, reads the reply packet and acknowledges it. Requests are the
+# subset rdb_abi's stub serves (../DESIGN.md, "The protocol"): registers,
+# memory, software breakpoints, step, continue, detach and kill. The
+# Transport is a trait so the tests play a scripted stub.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import rdb_abi.packet { Inbound, PacketReader, PacketWriter, parse_hex_u64 }
+import rdb_abi.regs { Reg, Regs, hex_le_value, regs_from_hex }
+import rdb_abi.stub { MEMORY_CHUNK }
+
+# How many times one request is sent before a `-` each time gives up.
+pub const RESENDS_MAX: i64 = 3
+
+const OFFSETS_TEXT: StrView = "Text="
+const SUPPORTED_REQUEST: StrView = "qSupported:swbreak+"
+const ERROR_LETTER: u8 = 'E'
+const SIGNAL_LETTER: u8 = 'S'
+const THREAD_SIGNAL_LETTER: u8 = 'T'
+const EXITED_LETTER: u8 = 'W'
+const KILLED_LETTER: u8 = 'X'
+# A program a signal ended exits 128 + the signal, as a shell reports it.
+const SIGNAL_EXIT_BASE: i64 = 128
+# A software breakpoint's kind: one byte of INT3.
+const BREAKPOINT_KIND: StrView = ",1"
+
+# Why a request got no useful answer.
+pub enum RemoteError
+    Closed              # the line closed, or no byte came in time
+    NoAck               # the stub answered `-` RESENDS_MAX times
+    TooLong             # the request does not fit in a packet
+    Failed(u8)          # the stub answered `Exx`: xx
+    Unsupported         # the stub answered with the empty packet
+    BadReply            # the reply does not parse
+    NoProgram           # the program exited, or was killed or detached
+
+impl RemoteError
+    # One line for the user.
+    pub fn describe(self: @RemoteError) -> StrView
+        match *self
+            Closed => "the line to the stub closed"
+            NoAck => "the stub refused the request"
+            TooLong => "the request is longer than a packet"
+            Failed(_) => "the stub reported an error"
+            Unsupported => "the stub does not support the request"
+            BadReply => "the stub's reply does not parse"
+            NoProgram => "no program is being debugged"
+
+# The byte line to the stub.
+pub trait Transport
+    # The next byte from the stub; None when the line closed or timed out.
+    fn read_byte(self: @&Self) -> Option<u8>
+    # Drop every byte already waiting from the stub, without waiting for
+    # more: what the port carried before rdb opened it.
+    fn discard_pending(self: @&Self)
+    # Send all of `bytes`; Err(Closed) when the line is gone.
+    fn write(self: @&Self, bytes: [u8]) -> Result<(), RemoteError>
+
+# Why the program stopped running.
+pub enum Stop
+    Trapped             # a breakpoint, or a finished step
+    Exited(i64)         # it ended with this exit code
+
+# One debugged program, reached over `wire`.
+pub struct Remote<T: Transport>
+    wire: T
+    reader: PacketReader
+    writer: PacketWriter
+    gone: bool              # the program exited, or was killed or detached
+
+impl<T: Transport> Remote<T>
+    # A Remote talking over `wire`; it owns it.
+    pub fn new(wire: T) -> Remote<T>
+        Remote<T> { wire: wire, reader: PacketReader.new(), writer: PacketWriter.new(), gone: false }
+
+    # True once the program exited, or was killed or detached: no request
+    # reaches it then.
+    pub fn exited(self: @Remote<T>) -> bool
+        self.gone
+
+    # The opening exchange: what the stub supports, then where the program
+    # was loaded. The load offset; 0 from a stub that has none to give.
+    # What the line held before it is dropped first: boot output on the
+    # port would read as stray acks and NAKs. The stub's report of the
+    # program's first stop goes with it; the stub serves only a stopped
+    # program, so it says nothing rdb does not know.
+    pub fn connect(self: @&Remote<T>) -> Result<u64, RemoteError>
+        self.wire.discard_pending()
+        self.writer.push_text(SUPPORTED_REQUEST)
+        self.exchange()?
+        self.writer.push_text("qOffsets")
+        match self.exchange()
+            Ok(reply) => load_offset(reply)
+            Err(e) =>
+                match e
+                    Unsupported => Ok(0)
+                    _ => Err(e)
+
+    # Every register of the stopped program.
+    pub fn registers(self: @&Remote<T>) -> Result<Regs, RemoteError>
+        self.writer.push_text("g")
+        let reply: StrView = self.exchange()?
+        match regs_from_hex(reply)
+            Some(regs) => Ok(regs)
+            None => Err(RemoteError.BadReply)
+
+    # Set register `r` to `value`.
+    pub fn set_register(self: @&Remote<T>, r: Reg, value: u64) -> Result<(), RemoteError>
+        self.writer.push_text("P")
+        self.writer.push_hex_u64(r as u64)
+        self.writer.push_text("=")
+        self.writer.push_hex_le(value, r.width())
+        self.exchange_ok()
+
+    # `len` bytes of the program's memory from `addr`, asked for as often as
+    # the stub's replies fall short.
+    pub fn read_memory(self: @&Remote<T>, addr: u64, len: i64) -> Result<Vec<u8>, RemoteError>
+        var bytes: Vec<u8> = vec_new<u8>()
+        while bytes.len() < len
+            let want: i64 = if len - bytes.len() < MEMORY_CHUNK then len - bytes.len() else MEMORY_CHUNK
+            self.writer.push_text("m")
+            self.writer.push_hex_u64(addr +% (bytes.len() as u64))
+            self.writer.push_text(",")
+            self.writer.push_hex_u64(want as u64)
+            let reply: StrView = self.exchange()?
+            let got: i64 = reply.len / 2
+            if got == 0 or got > want or reply.len % 2 != 0
+                return Err(RemoteError.BadReply)
+            for i in 0..got
+                match hex_le_value(reply.skip(i * 2), 1)
+                    Some(b) => bytes.push(b as u8)
+                    None => return Err(RemoteError.BadReply)
+        Ok(bytes)
+
+    # Write `bytes` into the program at `addr`, code pages included. At most
+    # MEMORY_CHUNK bytes: a longer write is TooLong.
+    pub fn write_memory(self: @&Remote<T>, addr: u64, bytes: [u8]) -> Result<(), RemoteError>
+        if bytes.len > MEMORY_CHUNK
+            return Err(RemoteError.TooLong)
+        self.writer.push_text("M")
+        self.writer.push_hex_u64(addr)
+        self.writer.push_text(",")
+        self.writer.push_hex_u64(bytes.len as u64)
+        self.writer.push_text(":")
+        for b in bytes
+            self.writer.push_hex_byte(b)
+        self.exchange_ok()
+
+    # A software breakpoint at `addr`. Failed(2) when the stub has no room,
+    # Failed(0x0e) when the address is not the program's.
+    pub fn insert_breakpoint(self: @&Remote<T>, addr: u64) -> Result<(), RemoteError>
+        self.writer.push_text("Z0,")
+        self.writer.push_hex_u64(addr)
+        self.writer.push_text(BREAKPOINT_KIND)
+        self.exchange_ok()
+
+    # Remove the breakpoint at `addr`; none there is no error.
+    pub fn remove_breakpoint(self: @&Remote<T>, addr: u64) -> Result<(), RemoteError>
+        self.writer.push_text("z0,")
+        self.writer.push_hex_u64(addr)
+        self.writer.push_text(BREAKPOINT_KIND)
+        self.exchange_ok()
+
+    # Run one instruction; how it stopped.
+    pub fn step(self: @&Remote<T>) -> Result<Stop, RemoteError>
+        self.writer.push_text("s")
+        self.run()
+
+    # Run to the next breakpoint or the exit; how it stopped.
+    pub fn resume(self: @&Remote<T>) -> Result<Stop, RemoteError>
+        self.writer.push_text("c")
+        self.run()
+
+    # Let the program run on, untraced.
+    pub fn detach(self: @&Remote<T>) -> Result<(), RemoteError>
+        self.writer.push_text("D")
+        self.exchange_ok()?
+        self.gone = true
+        Ok(())
+
+    # End the program. The stub sends no reply.
+    pub fn kill(self: @&Remote<T>) -> Result<(), RemoteError>
+        self.writer.push_text("k")
+        self.send()?
+        self.gone = true
+        Ok(())
+
+    fn run(self: @&Remote<T>) -> Result<Stop, RemoteError>
+        let reply: StrView = self.exchange()?
+        let stop: Stop = stop_of(reply)?
+        match stop
+            Exited(_) => self.gone = true
+            Trapped => pass
+        Ok(stop)
+
+    # Send the writer's request and expect `OK`.
+    fn exchange_ok(self: @&Remote<T>) -> Result<(), RemoteError>
+        let reply: StrView = self.exchange()?
+        if reply.eq("OK") then Ok(()) else Err(RemoteError.BadReply)
+
+    # Send the writer's request and take the reply: a view of the reader's
+    # buffer, valid until the next request. An `Exx` reply is Failed, the
+    # empty one Unsupported.
+    fn exchange(self: @&Remote<T>) -> Result<StrView, RemoteError>
+        self.send()?
+        let reply: StrView = self.receive()?
+        if reply.is_empty()
+            return Err(RemoteError.Unsupported)
+        if reply.len == 3 and reply.get(0) == ERROR_LETTER
+            match hex_le_value(reply.skip(1), 1)
+                Some(code) => return Err(RemoteError.Failed(code as u8))
+                None => pass
+        Ok(reply)
+
+    # Frame the writer's request, send it and wait for the stub's `+`,
+    # sending it again for each `-`.
+    fn send(self: @&Remote<T>) -> Result<(), RemoteError>
+        let framed: Option<[u8]> = self.writer.finish()
+        if self.gone
+            return Err(RemoteError.NoProgram)
+        let wire: [u8] = match framed
+            Some(w) => w
+            None => return Err(RemoteError.TooLong)
+        for attempt in 0..RESENDS_MAX
+            self.wire.write(wire)?
+            if self.await_ack()?
+                return Ok(())
+        Err(RemoteError.NoAck)
+
+    # True for the stub's `+`, false for its `-`.
+    fn await_ack(self: @&Remote<T>) -> Result<bool, RemoteError>
+        loop
+            let b: u8 = match self.wire.read_byte()
+                Some(b) => b
+                None => return Err(RemoteError.Closed)
+            match self.reader.feed(b)
+                Some(event) =>
+                    match event
+                        Ack => return Ok(true)
+                        Nack => return Ok(false)
+                        Packet | BadChecksum | Overflow | Interrupt => pass
+                None => pass
+
+    # The next good packet, acknowledged; a damaged one is asked for again.
+    fn receive(self: @&Remote<T>) -> Result<StrView, RemoteError>
+        loop
+            let b: u8 = match self.wire.read_byte()
+                Some(b) => b
+                None => return Err(RemoteError.Closed)
+            match self.reader.feed(b)
+                Some(event) =>
+                    match event
+                        Packet =>
+                            self.wire.write("+")?
+                            return Ok(self.reader.payload().as_strview())
+                        BadChecksum | Overflow => self.wire.write("-")?
+                        Ack | Nack | Interrupt => pass
+                None => pass
+
+# The stop a stop reply reports: `S05` and `T05...` a trap, `Wxx` an exit
+# with code xx, `Xxx` an end by signal xx.
+fn stop_of(reply: StrView) -> Result<Stop, RemoteError>
+    if reply.len < 3
+        return Err(RemoteError.BadReply)
+    let code: i64 = match hex_le_value(reply.skip(1), 1)
+        Some(v) => v as i64
+        None => return Err(RemoteError.BadReply)
+    match reply.get(0)
+        SIGNAL_LETTER | THREAD_SIGNAL_LETTER => Ok(Stop.Trapped)
+        EXITED_LETTER => Ok(Stop.Exited(code))
+        KILLED_LETTER => Ok(Stop.Exited(SIGNAL_EXIT_BASE + code))
+        _ => Err(RemoteError.BadReply)
+
+# The text offset in a qOffsets reply (`Text=xxx;Data=xxx;Bss=xxx`).
+fn load_offset(reply: StrView) -> Result<u64, RemoteError>
+    if not reply.starts_with(OFFSETS_TEXT)
+        return Err(RemoteError.BadReply)
+    let rest: StrView = reply.skip(OFFSETS_TEXT.len)
+    let digits: StrView = match rest.split_once(';')
+        Some(pair) => pair.before
+        None => rest
+    match parse_hex_u64(digits)
+        Some(offset) => Ok(offset)
+        None => Err(RemoteError.BadReply)

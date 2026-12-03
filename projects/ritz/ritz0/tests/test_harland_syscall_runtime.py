@@ -52,7 +52,7 @@ AREAS = {
         "current_pid", "process_enter_init",
         "elf_status_errno", "sys_spawn_impl", "sys_spawn_args_impl", "sys_exit_impl", "sys_wait_impl",
         "sys_exit_handler", "sys_open_handler", "sys_spawn_handler", "sys_spawn_args_handler",
-        "sys_spawn_bg_handler", "sys_spawn_io_handler", "spawn_bg_from_user", "spawn_process", "wait_for_child",
+        "sys_spawn_bg_handler", "sys_spawn_io_handler", "sys_spawn_traced_handler", "spawn_bg_from_user", "spawn_process", "wait_for_child",
         "spawn_child_begin", "process_spawn_image", "process_wait",
         "sys_wait_handler", "sys_wait_nohang_handler", "sys_kill_handler", "sys_getpid_handler", "sys_yield_handler", "sys_acpi_poweroff_handler",
     ],
@@ -282,8 +282,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # (234, the HD Audio output); 70 with ClockSettime (95, the wall-clock
     # service); 73 with PtyOpen (96), TtyGetwinsize (97) and TtySetwinsize
     # (98, #5300); 74 with FbEpoch (212, #5444); 76 with ResolverServe and
-    # ResolverAttach (237, 238, #5130); 77 with ResolverNarrow (239, #5131).
-    assert len(regs) == 77, regs
+    # ResolverAttach (237, 238, #5130); 77 with ResolverNarrow (239, #5131);
+    # 78 with SpawnTraced (99, #5493).
+    assert len(regs) == 78, regs
     for _, handler in regs:
         owner = [a for a, fns in AREAS.items() if handler in fns]
         assert len(owner) == 1, f"{handler} is defined in no area module"

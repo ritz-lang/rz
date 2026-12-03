@@ -11,6 +11,13 @@ type a command a byte at a time (COM1's receive interrupt drains a 16-byte
 FIFO into the console's ring buffer; pacing keeps that FIFO from overrunning),
 wait for the next prompt and check what the command printed.
 
+RDB_PIPE=BASE also gives the guest a COM2 for rdb's debug stub
+(projects/rdb/DESIGN.md, "The transport"): `-chardev
+pipe,id=rdb,path=BASE -device isa-serial,chardev=rdb,iobase=0x2f8,irq=3`,
+so the guest reads BASE.in and writes BASE.out, and `rdb --pipe BASE`
+opens them the other way round. The two FIFOs are made when missing.
+Unset, QEMU_ARGV is exactly as above.
+
 After SESSION, tty_session() checks that the console is a terminal (#4254):
 rubout in rzsh's editor and in the kernel's cooked mode, Ctrl-C on a program
 blocked in read(0) and on one computing in a loop (`spin`), `$?` = 130 after
@@ -773,6 +780,18 @@ def paste_session(con: "Console", timeout: float) -> int:
     return fails
 
 
+def rdb_serial(base: str | None) -> list[str]:
+    """COM2 on the FIFOs BASE.in (to the guest) and BASE.out (from it), made
+    here when missing; nothing when base is unset or empty (RDB_PIPE)."""
+    if not base:
+        return []
+    for end in (base + ".in", base + ".out"):
+        if not os.path.exists(end):
+            os.mkfifo(end)
+    return ["-chardev", f"pipe,id=rdb,path={base}",
+            "-device", "isa-serial,chardev=rdb,iobase=0x2f8,irq=3"]
+
+
 def main(argv: list[str]) -> int:
     net = argv[:2] == ["--net", "auto"]
     if net:
@@ -781,6 +800,11 @@ def main(argv: list[str]) -> int:
         print("usage: shell_session.py [--net auto] LOG TIMEOUT -- QEMU_ARGV...", file=sys.stderr)
         return 2
     log_path, timeout, qemu = argv[0], float(argv[1]), argv[3:]
+    try:
+        com2 = rdb_serial(os.environ.get("RDB_PIPE"))
+    except OSError as e:
+        print(f"SETUP ERROR: RDB_PIPE FIFOs: {e}", file=sys.stderr)
+        return 3
     fwd = host = None
     if net:
         if not any(PORT_PLACEHOLDER in a for a in qemu):
@@ -806,6 +830,7 @@ def main(argv: list[str]) -> int:
     qemu += ["-chardev", f"socket,id=con,path={sock_path}",
              "-serial", "none",
              "-device", "isa-serial,chardev=con,iobase=0x3f8,irq=4,baudbase=921600"]
+    qemu += com2
     try:
         proc = subprocess.Popen(qemu, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     except OSError as e:
