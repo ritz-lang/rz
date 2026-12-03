@@ -127,6 +127,32 @@ The cipher id is a number, not a string, so the reader rejects an unknown
 one rather than guessing. Every length and count read from the header is
 checked against the device size before it is used.
 
+The v1 layout is big-endian, and the one codec for it is
+`cryptosec.lib.fde_header`, which the unlock client, a format tool and the
+kernel all link. The fixed header is 60 bytes, followed by
+`keyslot_count` records of 90:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | magic `RZFDE001` |
+| 8 | 2 | version (1) |
+| 10 | 2 | header size, `60 + 90 * keyslot_count` |
+| 12 | 2 | cipher id (1 = ChaCha20) |
+| 14 | 2 | KDF id (1 = Argon2id) |
+| 16 | 8 | payload first sector |
+| 24 | 8 | payload sector count |
+| 32 | 16 | volume UUID |
+| 48 | 8 | generation |
+| 56 | 2 | keyslot count (at most 8) |
+| 58 | 2 | flags (0) |
+
+A keyslot is its KDF id (2), 16-byte Argon2id salt, memory in KiB, passes
+and lanes (4 each), a 12-byte ChaCha20-Poly1305 nonce, the 32-byte wrapped
+master key and its 16-byte tag. The tag's associated data is the slot
+index, cipher id, KDF id, payload first sector and sector count, and the
+volume UUID, in that order, so an edited field makes the unwrap fail rather
+than producing a key.
+
 ## Cipher
 
 **ChaCha20** is the v1 payload cipher, because `cryptosec` has it and it
