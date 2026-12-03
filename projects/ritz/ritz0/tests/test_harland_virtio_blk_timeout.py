@@ -623,8 +623,9 @@ STUBS = {
 }
 REAL = ["drivers/virtio/blk.ritz", "drivers/virtio/common.ritz",
         "drivers/virtio/vmsix.ritz", "drivers/irq_wait.ritz",
-        "drivers/virtio/window.ritz", "drivers/ahci/fis.ritz",
-        "drivers/ahci/regs.ritz", "syscall/errno.ritz"]
+        "drivers/virtio/window.ritz", "drivers/input/console.ritz",
+        "drivers/ahci/fis.ritz", "drivers/ahci/regs.ritz",
+        "syscall/errno.ritz"]
 # The virtqueue and feature negotiation the drivers call (AGAST #4732): the
 # real virtio_abi package, at virtio_abi/<module>.ritz in the tree.
 VIRTIO_ABI_SRC = KERNEL_SRC.parents[1] / "virtio_abi" / "src"
