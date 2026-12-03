@@ -6,11 +6,12 @@
 # which holds hello before its first instruction, and runs
 #   rdb --pipe FIFOS --batch SESSION hello.elf
 # over COM2: break at main, continue to it, step one instruction, the
-# registers, the stack, where, then continue to the exit. It checks rdb's
-# transcript (the stop in main, `exited with code 0`) and that hello printed
-# on the console before rzsh's next prompt; then `exit` powers off. The
-# image's ritz1-built hello has no .debug_line yet, so nothing here names a
-# source line (AGAST #5539).
+# registers, the stack, where, a source-line step, where again, then
+# continue to the exit. It checks rdb's transcript (the stop in main with its
+# hello.ritz line, the source-line step, `exited with code 0`) and that hello
+# printed on the console before rzsh's next prompt; then `exit` powers off.
+# The image's ritz1-built hello carries .debug_line, so rdb names where each
+# stop is in the source (AGAST #5628).
 #
 # Usage: tools/rdb_smoke.sh
 #        SKIP_BUILD=1      consume build/boot/shell, its storage disk and a
@@ -100,12 +101,15 @@ ARGV_FILE="$WORK/qemu.argv"
 printf '%s\n' "${QEMU_ARGV[@]}" > "$ARGV_FILE"
 BATCH="$WORK/session.rdb"
 cat > "$BATCH" <<'RDB'
-# hello is held at its entry: run it to main, one instruction on, and look.
+# hello is held at its entry: run it to main, one instruction on, look, then
+# step by source line and look again.
 break main
 continue
 stepi
 regs
 x $rsp 32
+where
+step
 where
 continue
 RDB
@@ -123,14 +127,20 @@ import shell_session as ss
 
 qemu = open(argv_file).read().splitlines()
 
-# What rdb's transcript must hold, in order: the stop at main, a step of
-# one instruction, the registers, the stack, and the exit.
+# What rdb's transcript must hold, in order: the stop at main at its source
+# line, a step of one instruction, the registers, the stack, the place, a
+# source-line step that stays in hello.ritz, and the exit.
 RDB_MARKERS = (
     ("breakpoint at 0x", "break main resolves main"),
-    (" in main", "continue stops in main"),
+    (" in main at ", "continue stops in main at a source line"),
+    ("hello.ritz:", "the stop names hello.ritz"),
     ("stopped at 0x", "stepi stops again"),
     ("rsp 0x", "regs lists rsp"),
     ("rip 0x", "regs lists rip"),
+    (" in main", "where names main"),
+    ("hello.ritz:", "where names a hello.ritz line"),
+    ("stopped at 0x", "step stops on another source line"),
+    ("hello.ritz:", "the step stays in hello.ritz"),
     ("exited with code 0", "the last continue runs hello to its exit"),
 )
 

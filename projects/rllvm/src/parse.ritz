@@ -40,6 +40,37 @@ fn unsupported_at(line: i64, what: String) -> Fail
 fn malformed_at(line: i64, what: StrView) -> Fail
     Fail { kind: FailKind.Malformed, line: line, what: string_from(what) }
 
+# Whether a metadata token is a numeric id `!N` rather than a name.
+fn is_metadata_id(text: StrView) -> bool
+    if text.len < 2 or text.get(0) != '!'
+        return false
+    for i in 1..text.len
+        let c: u8 = text.get(i)
+        if c < '0' or c > '9'
+            return false
+    true
+
+# The id of a metadata token `!N`, or -1 when it is a name.
+fn metadata_id(text: StrView) -> i64
+    if not is_metadata_id(text)
+        return -1
+    match text.skip(1).parse_i64()
+        Some(n) => n
+        None => -1
+
+# The record kind a `!DI<Name>` stands for, as far as the line table cares.
+fn dbg_kind(name: StrView) -> DbKind
+    if name.eq("DIFile")
+        DbKind.File
+    else if name.eq("DISubprogram")
+        DbKind.Subprogram
+    else if name.eq("DILocation")
+        DbKind.Location
+    else if name.eq("DICompileUnit")
+        DbKind.CompileUnit
+    else
+        DbKind.Other
+
 fn is_value_word(w: StrView) -> bool
     w.eq("null") or w.eq("undef") or w.eq("zeroinitializer") or w.eq("true") or w.eq("false") or w.eq("poison") or w.eq("getelementptr") or w.eq("blockaddress") or w.eq("dso_local_equivalent") or w.eq("no_cfi") or w.eq("bitcast") or w.eq("ptrtoint") or w.eq("inttoptr") or w.eq("asm")
 
@@ -457,17 +488,41 @@ impl IrParser
             else if t.kind == Tok.Comdat
                 self.parse_comdat()?
             else if t.kind == Tok.Meta
-                self.skip_metadata_line()
+                self.parse_metadata_line()?
             else if t.kind == Tok.Word
                 return Err(unsupported_at(t.line, named("", w)))
             else
                 return Err(self.fail_here("unexpected token at top level"))
         Ok(())
 
-    # A top-level metadata record: the rest of its line, and any brackets it
-    # leaves open.
-    fn skip_metadata_line(self: @&IrParser)
-        let line: i64 = self.line()
+    # A top-level metadata record. A numbered `!N = ...` record the line
+    # table reads is stored by id; a named record (`!llvm.dbg.cu`) and a
+    # record of another kind are skipped: they name ids, not source or
+    # addresses.
+    fn parse_metadata_line(self: @&IrParser) -> Result<(), Fail>
+        let t: Token = self.tok()
+        let text: StrView = self.text(t)
+        self.pos += 1
+        if not is_metadata_id(text)
+            self.skip_rest_of_line(t.line)
+            return Ok(())
+        self.expect_punct("=")?
+        self.eat_word("distinct")
+        let v: Token = self.tok()
+        if v.kind != Tok.Meta
+            return Err(self.fail_here("expected a metadata record"))
+        let name: StrView = sigil_name(self.text(v))
+        let opens: bool = self.tok_at(1).kind == Tok.Punct and self.text(self.tok_at(1)).eq("(")
+        if name.starts_with("DI") and opens
+            self.pos += 1
+            let node: DbNode = self.parse_di_record(name)?
+            self.m.set_dbg(metadata_id(text), node)
+            return Ok(())
+        self.skip_metadata_value()
+        Ok(())
+
+    # The rest of `line`, and any brackets it leaves open.
+    fn skip_rest_of_line(self: @&IrParser, line: i64)
         var depth: i64 = 0
         while self.tok().kind != Tok.Eof and (self.line() == line or depth > 0)
             if self.at_punct("{") or self.at_punct("(")
@@ -476,21 +531,102 @@ impl IrParser
                 depth -= 1
             self.pos += 1
 
-    # A metadata attachment value after its !name: !0, or !{...}.
+    # A nested record or tuple: the bracketed tokens after its `!Name` or
+    # `!`, through the matching close.
+    fn skip_group(self: @&IrParser, open: StrView, close: StrView)
+        var depth: i64 = 0
+        while self.tok().kind != Tok.Eof
+            if self.at_punct(open)
+                depth += 1
+            else if self.at_punct(close)
+                depth -= 1
+            self.pos += 1
+            if depth == 0
+                break
+
+    # A `!DI<Kind>(` record's fields, from the `(` through its `)`. A field
+    # the line table reads is stored; any other value is skipped, including a
+    # positional operand and a nested tuple or record.
+    fn parse_di_record(self: @&IrParser, kind: StrView) -> Result<DbNode, Fail>
+        var node: DbNode = dbg_node_none()
+        node.kind = dbg_kind(kind)
+        self.expect_punct("(")?
+        while self.tok().kind != Tok.Eof and not self.at_punct(")")
+            if self.at_punct(",")
+                self.pos += 1
+                continue
+            let k: Token = self.tok()
+            if k.kind == Tok.Label
+                let key: StrView = self.text(k)
+                self.pos += 1
+                self.parse_di_value(@&node, key)
+            else if k.kind == Tok.Word and self.tok_at(1).kind == Tok.Punct and self.text(self.tok_at(1)).eq(":")
+                let key: StrView = self.text(k)
+                self.pos += 2
+                self.parse_di_value(@&node, key)
+            else
+                # A positional operand: DIExpression's DW_OP codes and their
+                # arguments.
+                self.skip_metadata_value()
+        self.expect_punct(")")?
+        Ok(node)
+
+    # The value after `key:` in a DI record: the fields the line table reads
+    # go in `node`, and any other value is skipped.
+    fn parse_di_value(self: @&IrParser, node: @&DbNode, key: StrView)
+        let v: Token = self.tok()
+        if v.kind == Tok.Str
+            let s: StrView = unquoted(self.text(v))
+            if key.eq("filename") or key.eq("name")
+                node.text = s
+            else if key.eq("directory")
+                node.dir = s
+            self.pos += 1
+        else if v.kind == Tok.Meta and is_metadata_id(self.text(v))
+            let r: i64 = metadata_id(self.text(v))
+            if key.eq("file") or (key.eq("scope") and node.kind == DbKind.Location)
+                node.ref = r
+            self.pos += 1
+        else if v.kind == Tok.Int
+            let n: i64 = match self.text(v).parse_i64()
+                Some(n) => n
+                None => 0
+            if key.eq("line")
+                node.line = n
+            else if key.eq("column")
+                node.column = n
+            self.pos += 1
+        else if v.kind == Tok.Meta
+            self.skip_metadata_value()
+        else if self.at_punct("{")
+            self.skip_group("{", "}")
+        else
+            self.pos += 1       # DW_LANG_C, false, DISPFlagDefinition
+
+    # A metadata value after its `!name`: a reference `!N`, a tuple `!{...}`,
+    # or a nested record `!DI...( ... )`.
     fn skip_metadata_value(self: @&IrParser)
         let t: Token = self.bump()
         if t.kind == Tok.Meta and t.len == 1 and self.at_punct("{")
-            var depth: i64 = 0
-            while self.tok().kind != Tok.Eof
-                if self.at_punct("{")
-                    depth += 1
-                else if self.at_punct("}")
-                    depth -= 1
-                self.pos += 1
-                if depth == 0
-                    break
+            self.skip_group("{", "}")
+        else if t.kind == Tok.Meta and not is_metadata_id(self.text(t)) and self.at_punct("(")
+            self.skip_group("(", ")")
 
-    # `, !name !N` attachments after an instruction.
+    # `, !name value` attachments after an instruction: the `!dbg` id, or
+    # -1 when it has none.
+    fn take_attachments(self: @&IrParser) -> i64
+        var dbg: i64 = -1
+        while self.at_punct(",") and self.tok_at(1).kind == Tok.Meta
+            let name: StrView = self.text(self.tok_at(1))
+            self.pos += 2
+            if name.eq("!dbg") and self.tok().kind == Tok.Meta
+                dbg = metadata_id(self.cur_text())
+                self.pos += 1
+            else
+                self.skip_metadata_value()
+        dbg
+
+    # `, !name value` attachments, skipped.
     fn skip_attachments(self: @&IrParser)
         while self.at_punct(",") and self.tok_at(1).kind == Tok.Meta
             self.pos += 2
@@ -646,9 +782,9 @@ impl IrParser
         let name: StrView = self.text(nt)
         let bare: StrView = sigil_name(name)
         if is_decl and debug_intrinsic(bare)
-            # Debug info is metadata, which rllvm skips (DESIGN.md "Module"):
-            # the declaration goes with the calls parse_inst drops.
-            self.skip_metadata_line()
+            # The declaration goes with the calls parse_inst drops; its
+            # metadata is read from the numbered records.
+            self.skip_rest_of_line(head.line)
             return Ok(())
         if bare.starts_with("llvm.") and not intrinsic_allowed(bare)
             return Err(unsupported_at(nt.line, named("intrinsic", bare)))
@@ -670,7 +806,7 @@ impl IrParser
                 self.pos += 1
             params.push(p)
         self.expect_punct(")")?
-        var f = Function { line: head.line, name: name, linkage: linkage, is_decl: is_decl, ret_ty: ret_ty, first_param: self.m.params.len, nparams: params.len, variadic: variadic, attrs: 0, features: "", comdat: false, first_block: 0, nblocks: 0 }
+        var f = Function { line: head.line, name: name, linkage: linkage, is_decl: is_decl, ret_ty: ret_ty, first_param: self.m.params.len, nparams: params.len, variadic: variadic, attrs: 0, features: "", comdat: false, first_block: 0, nblocks: 0, dbg: -1 }
         for i in 0..params.len
             self.m.params.push(params.get(i))
         if win64
@@ -705,8 +841,14 @@ impl IrParser
             if t.kind == Tok.Punct and w.eq("{")
                 break
             if t.kind == Tok.Meta
+                let name: StrView = self.text(t)
                 self.pos += 1
-                self.skip_metadata_value()
+                let is_dbg: bool = name.eq("!dbg") and self.tok().kind == Tok.Meta and is_metadata_id(self.cur_text())
+                if is_dbg
+                    f.dbg = metadata_id(self.cur_text())
+                    self.pos += 1
+                else
+                    self.skip_metadata_value()
                 continue
             if t.kind == Tok.Group
                 return Err(unsupported_at(t.line, named("attribute group", w)))
@@ -879,7 +1021,7 @@ impl IrParser
             return Err(self.fail_here("expected an instruction"))
         let w: StrView = self.text(ot)
         self.pos += 1
-        var inst = Inst { op: Opcode.Ret, line: line, name: name, ty: -1, first: 0, count: 0, idx_first: 0, idx_count: 0, pred: "", align: 0, is_volatile: false, is_atomic: false, inbounds: false, win64: false }
+        var inst = Inst { op: Opcode.Ret, line: line, name: name, ty: -1, first: 0, count: 0, idx_first: 0, idx_count: 0, pred: "", align: 0, is_volatile: false, is_atomic: false, inbounds: false, win64: false, dbg: -1 }
         var ops = vec_new<i64>()
         if w.eq("ret")
             if not self.eat_word("void")
@@ -1067,12 +1209,12 @@ impl IrParser
             if name.len == 0 and self.at_word("void") and self.tok_at(1).kind == Tok.Global and debug_intrinsic(sigil_name(self.text(self.tok_at(1))))
                 # `call void @llvm.dbg.declare(metadata ...)`: debug info,
                 # skipped as its declaration is (parse_function).
-                self.skip_metadata_line()
+                self.skip_rest_of_line(line)
                 return Ok(())
             self.parse_call(@&inst, @&ops)?
         else
             return Err(unsupported_at(line, named("instruction", w)))
-        self.skip_attachments()
+        inst.dbg = self.take_attachments()
         self.push_inst(inst, @ops)
         Ok(())
 

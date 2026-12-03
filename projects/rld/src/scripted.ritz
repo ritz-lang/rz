@@ -611,6 +611,8 @@ fn place(l: @&Linker, s: @Script, lay: @&ScriptLayout, img: @&Image) -> Result<(
     for j in 0..order.len
         match order[j]
             Orphan(o) =>
+                if (outs[o].flags & SHF_ALLOC) == 0
+                    continue
                 placed.push(o)
                 let out: ScriptOut = outs[o]
                 dot = align_up(dot, out.align)
@@ -639,7 +641,7 @@ fn place(l: @&Linker, s: @Script, lay: @&ScriptLayout, img: @&Image) -> Result<(
                         let o: i64 = match out_of_stmt(@outs, st)
                             Some(o) => o
                             None => continue
-                        if not outs[o].kept
+                        if not outs[o].kept or (outs[o].flags & SHF_ALLOC) == 0
                             continue
                         placed.push(o)
                         var out: ScriptOut = outs[o]
@@ -673,6 +675,35 @@ fn place(l: @&Linker, s: @Script, lay: @&ScriptLayout, img: @&Image) -> Result<(
                                 dot = put_member(lay, l, img, out, o, dot, extra_in[x])
                         out.size = dot - out.addr
                         outs[o] = out
+
+    # A section no loader maps, as debug metadata, follows the loaded image
+    # in the file and has no address.
+    for o in 0..outs.len
+        var out: ScriptOut = outs[o]
+        if not out.kept or (out.flags & SHF_ALLOC) != 0
+            continue
+        placed.push(o)
+        var tail: ScriptOut = out
+        tail.addr = 0
+        tail.lma = 0
+        var local: i64 = 0
+        match out.stmt
+            Some(st) =>
+                let stmt: OutputStmt = s.outputs[st]
+                for it in stmt.first_item..(stmt.first_item + stmt.item_count)
+                    match s.items[it]
+                        Inputs(d) =>
+                            let first: i64 = lay.claims.desc_first[d]
+                            for m in first..(first + lay.claims.desc_count[d])
+                                let member: i64 = lay.claims.members[m]
+                                local = put_member(lay, l, img, tail, o, local, member)
+                        _ => pass
+            None => pass
+        for x in 0..extra_out.len
+            if extra_out[x] == o
+                local = put_member(lay, l, img, tail, o, local, extra_in[x])
+        tail.size = local
+        outs[o] = tail
 
     # Members were recorded by ScriptOut index; the image numbers its outputs in
     # layout order.
@@ -795,9 +826,11 @@ fn segments(lay: @ScriptLayout, s: @Script, outs: @&Vec<ScriptOut>, placed: @Vec
     # section on its page; none of the tree's scripts leaves room.
     var min: i64 = -1
     for k in 0..placed.len
-        let a: i64 = outs[placed[k]].addr
-        if k == 0 or below(a, min)
-            min = a
+        let out: ScriptOut = outs[placed[k]]
+        if (out.flags & SHF_ALLOC) == 0
+            continue
+        if min < 0 or below(out.addr, min)
+            min = out.addr
     # The first section after the RELRO ones starts a PT_LOAD.
     var relro_end: Option<i64> = None
     var in_relro: bool = false
@@ -811,6 +844,8 @@ fn segments(lay: @ScriptLayout, s: @Script, outs: @&Vec<ScriptOut>, placed: @Vec
     var loads: Vec<LoadRun> = vec_new<LoadRun>()
     for k in 0..placed.len
         let out: ScriptOut = outs[placed[k]]
+        if (out.flags & SHF_ALLOC) == 0
+            continue
         let flags: i64 = pf_flags(out.flags)
         # A section with its own AT() starts a PT_LOAD (ld.lld's createPhdrs).
         let own_at: bool = match out.stmt

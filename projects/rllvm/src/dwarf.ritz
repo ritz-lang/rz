@@ -1,0 +1,246 @@
+# dwarf: the DWARF 5 `.debug_line` table for a lowered module. The debug
+# metadata the parser kept (Module.dbg_nodes) says which file and source
+# line each statement came from; the rows lowering recorded (Gen.dbg_rows)
+# say where its machine code begins. One line program holds a sequence per
+# function, opened by a `set_address` relocation the link resolves to the
+# function's linked address, so the table survives relocation without a
+# second pass over the code.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
+import razm.fixup { Fixup, FixupKind }
+import razm.object { SectionId }
+import rllvm.gen { DbgFunc, DbgRow, Gen }
+import rllvm.ir { DbKind, DbNode, Module, dbg_node_none }
+import rllvm.parse { Fail }
+
+const LINE_VERSION: i64 = 5
+const ADDRESS_SIZE: i64 = 8
+const MIN_INST_LENGTH: i64 = 1
+const LINE_BASE: i64 = -5
+const LINE_RANGE: i64 = 14
+const OPCODE_BASE: i64 = 13
+# DWARF 5's standard opcode lengths, opcodes 1 through 12.
+const STANDARD_LENGTHS: [12]u8 = [0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]
+# DWARF 5 §6.2.5.2 standard opcodes.
+const DW_LNS_copy: u8 = 1
+const DW_LNS_advance_pc: u8 = 2
+const DW_LNS_advance_line: u8 = 3
+const DW_LNS_set_file: u8 = 4
+const DW_LNS_set_column: u8 = 5
+# DWARF 5 §6.2.5.3 extended opcodes.
+const DW_LNE_end_sequence: u8 = 1
+const DW_LNE_set_address: u8 = 2
+# A version-5 directory or file entry's fields (DW_LNCT_*).
+const DW_LNCT_path: i64 = 1
+const DW_LNCT_directory_index: i64 = 2
+# The forms the paths use (DW_FORM_*).
+const DW_FORM_string: i64 = 0x08
+const DW_FORM_udata: i64 = 0x0f
+
+fn push_le(out: @&Vec<u8>, v: i64, width: i64)
+    for i in 0..width
+        out.push(((v >> (i * 8)) & 0xff) as u8)
+
+fn patch_le(out: @&Vec<u8>, at: i64, v: i64, width: i64)
+    for i in 0..width
+        out[at + i] = ((v >> (i * 8)) & 0xff) as u8
+
+fn push_uleb(out: @&Vec<u8>, value: i64)
+    var v: i64 = value
+    var more: bool = true
+    while more
+        let b: u8 = (v & 0x7f) as u8
+        v = v >> 7
+        if v == 0
+            out.push(b)
+            more = false
+        else
+            out.push(b | 0x80)
+
+fn push_sleb(out: @&Vec<u8>, value: i64)
+    var v: i64 = value
+    var more: bool = true
+    while more
+        let b: u8 = (v & 0x7f) as u8
+        v = v >> 7
+        let sign: bool = (b & 0x40) != 0
+        if (v == 0 and not sign) or (v == -1 and sign)
+            out.push(b)
+            more = false
+        else
+            out.push(b | 0x80)
+
+# A DW_FORM_string path: its bytes and the NUL terminator the form requires.
+fn push_form_string(out: @&Vec<u8>, s: StrView)
+    for i in 0..s.len
+        out.push(s.get(i))
+    out.push(0)
+
+# A file the table lists: its name and the index of its directory.
+struct LineFile
+    name: StrView
+    dir: StrView
+    dir_index: i64
+
+# `dir` in `dirs`, adding it when absent.
+fn intern_dir(dirs: @&Vec<StrView>, dir: StrView) -> i64
+    for i in 0..dirs.len
+        if dirs.get(i).eq(dir)
+            return i
+    dirs.push(dir)
+    dirs.len - 1
+
+# `f` in `files`, adding it when absent.
+fn intern_file(files: @&Vec<LineFile>, dirs: @&Vec<StrView>, name: StrView, dir: StrView) -> i64
+    let dir_index: i64 = intern_dir(dirs, dir)
+    for i in 0..files.len
+        let f: LineFile = files.get(i)
+        if f.name.eq(name) and f.dir_index == dir_index
+            return i
+    files.push(LineFile { name: name, dir: dir, dir_index: dir_index })
+    files.len - 1
+
+# Where a relocation goes, and the symbol it names.
+struct AddrFix
+    at: i64
+    sym: StrView
+
+# The rows of function `i`, in address order, with the last row at an
+# address kept: an instruction folded away leaves its successor's position
+# at the same address.
+fn function_rows(g: @&Gen, d: DbgFunc) -> Vec<DbgRow>
+    var rows: Vec<DbgRow> = vec_new<DbgRow>()
+    for k in 0..d.row_count
+        let r: DbgRow = g.dbg_rows.get(d.first_row + k)
+        if r.at < 0 or r.at >= d.size
+            continue
+        if rows.len > 0 and rows.last().at == r.at
+            rows.set(rows.len - 1, r)
+        else if rows.len == 0 or r.at > rows.last().at
+            rows.push(r)
+    rows
+
+# One function's sequence appended to `out`: a set_address fixed to `sym`,
+# the declaration row at the function's start, a row per statement, and the
+# end of the sequence at its size.
+fn emit_sequence(out: @&Vec<u8>, fixes: @&Vec<AddrFix>, g: @&Gen, m: @Module,
+                 i: i64, file_index: i64)
+    let d: DbgFunc = g.dbg_funcs.get(i)
+    if d.size <= 0
+        return
+    let sub: DbNode = m.dbg_at(d.sub)
+    var line: i64 = sub.line
+    if line < 1
+        line = 1
+    # DW_LNE_set_address: a nine-byte body whose eight-byte operand is the
+    # relocation.
+    out.push(0)
+    push_uleb(out, 9)
+    out.push(DW_LNE_set_address)
+    fixes.push(AddrFix { at: out.len, sym: d.sym })
+    push_le(out, 0, ADDRESS_SIZE)
+    # Version 5 numbers its first file 0, but the machine starts at file 1.
+    out.push(DW_LNS_set_file)
+    push_uleb(out, file_index)
+    if line != 1
+        out.push(DW_LNS_advance_line)
+        push_sleb(out, line - 1)
+    out.push(DW_LNS_copy)
+    var at: i64 = 0
+    var column: i64 = 0
+    for row in function_rows(g, d)
+        let loc: DbNode = m.dbg_at(row.loc)
+        if loc.kind != DbKind.Location or loc.line <= 0
+            continue
+        if row.at > at
+            out.push(DW_LNS_advance_pc)
+            push_uleb(out, row.at - at)
+            at = row.at
+        if loc.line != line
+            out.push(DW_LNS_advance_line)
+            push_sleb(out, loc.line - line)
+            line = loc.line
+        if loc.column != column
+            out.push(DW_LNS_set_column)
+            push_uleb(out, loc.column)
+            column = loc.column
+        out.push(DW_LNS_copy)
+    var end: i64 = d.size
+    if end <= at
+        end = at + 1
+    out.push(DW_LNS_advance_pc)
+    push_uleb(out, end - at)
+    out.push(0)
+    push_uleb(out, 1)
+    out.push(DW_LNE_end_sequence)
+
+# The module's `.debug_line`, when a function has debug metadata; else
+# nothing, and the object has no debug section.
+pub fn emit_debug_line(g: @&Gen, m: @Module) -> Result<(), Fail>
+    var files: Vec<LineFile> = vec_new<LineFile>()
+    var dirs: Vec<StrView> = vec_new<StrView>()
+    var file_of: Vec<i64> = vec_new<i64>()
+    var any: bool = false
+    for i in 0..g.dbg_funcs.len
+        file_of.push(-1)
+        let d: DbgFunc = g.dbg_funcs.get(i)
+        let sub: DbNode = m.dbg_at(d.sub)
+        if sub.kind != DbKind.Subprogram or sub.ref < 0
+            continue
+        let f: DbNode = m.dbg_at(sub.ref)
+        if f.kind != DbKind.File
+            continue
+        let index: i64 = intern_file(@&files, @&dirs, f.text, f.dir)
+        file_of.set(i, index)
+        any = true
+    if not any
+        return Ok(())
+    var out: Vec<u8> = vec_new<u8>()
+    push_le(@&out, 0, 4)            # unit_length, patched below
+    push_le(@&out, LINE_VERSION, 2)
+    out.push(ADDRESS_SIZE as u8)
+    out.push(0)                     # segment_selector_size
+    let header_length_at: i64 = out.len
+    push_le(@&out, 0, 4)            # header_length, patched below
+    let header_start: i64 = out.len
+    out.push(MIN_INST_LENGTH as u8)
+    out.push(1)                     # maximum_operations_per_instruction
+    out.push(1)                     # default_is_stmt
+    out.push((LINE_BASE & 0xff) as u8)
+    out.push(LINE_RANGE as u8)
+    out.push(OPCODE_BASE as u8)
+    for i in 0..12
+        out.push(STANDARD_LENGTHS[i])
+    # The directories, then the files, each path a DW_FORM_string.
+    out.push(1)                     # directory_entry_format_count
+    push_uleb(@&out, DW_LNCT_path)
+    push_uleb(@&out, DW_FORM_string)
+    push_uleb(@&out, dirs.len)
+    for i in 0..dirs.len
+        push_form_string(@&out, dirs.get(i))
+    out.push(2)                     # file_name_entry_format_count
+    push_uleb(@&out, DW_LNCT_path)
+    push_uleb(@&out, DW_FORM_string)
+    push_uleb(@&out, DW_LNCT_directory_index)
+    push_uleb(@&out, DW_FORM_udata)
+    push_uleb(@&out, files.len)
+    for i in 0..files.len
+        let f: LineFile = files.get(i)
+        push_form_string(@&out, f.name)
+        push_uleb(@&out, f.dir_index)
+    patch_le(@&out, header_length_at, out.len - header_start, 4)
+    var fixes: Vec<AddrFix> = vec_new<AddrFix>()
+    for i in 0..g.dbg_funcs.len
+        let file_index: i64 = file_of.get(i)
+        if file_index >= 0
+            emit_sequence(@&out, @&fixes, g, m, i, file_index)
+    patch_le(@&out, 0, out.len - 4, 4)
+    let sec: SectionId = g.debug_section(".debug_line")?
+    let at: i64 = g.bytes(sec, span_from_vec<u8>(@out))?
+    for f in fixes
+        g.fixup(sec, at + f.at, Fixup {
+            offset: 0, width: 8, kind: FixupKind.Absolute, target: f.sym, addend: 0
+        })?
+    Ok(())
