@@ -1,0 +1,440 @@
+# Prism v2: a capability-separated desktop
+
+Prism today is one process. `prism_session` maps the GOP framebuffer, paints
+the splash and the login, checks the password, reads the keyboard, runs the
+terminal emulator, owns every pane's pty, and hosts the Vulkan guest. That
+was the shortest path to a booting desktop; it is not the shape a desktop
+can grow in.
+
+This document is the target architecture. It splits the boot session into
+five processes with disjoint authority, defines the display protocol
+between them, and sets the order of work. [DESIGN.md](../DESIGN.md) remains
+the protocol sketch it always was; where the two disagree, this document
+wins.
+
+## Decisions
+
+| Question | Decision |
+|---|---|
+| Window manager | Separate `prism-wm` process, a privileged client |
+| Compositor lifetime | One persistent `prismd` for the life of the machine |
+| Session broker | Separate `prism-session`, owns spawn and capability grants |
+| ALT+Space scope | The whole workspace's layout mode |
+| ALT+Tab order | Spatial, row-major |
+| Terminal granularity | One `prismterm` process per pane |
+| ALT+0 | Desktop 10 (X11 numbering: 1..9, 0 = 10) |
+| Launcher | Resident `prism-launcher` client, with file search |
+| Launcher file action | `prism-open` dispatcher; "Open with" chooser |
+| Buddhafinger in Prism | Terminal first; a native graphical driver later |
+
+The mega key is **ALT**. It is a configuration value, not a constant.
+
+## Process model
+
+```
+                        PID 1: init
+                           │
+              ┌────────────┴─────────────┐
+              │                          │
+          prismd                    prism-session
+   display server / compositor     session broker + supervisor
+   CAP_DISPLAY, CAP_INPUT          CAP_SPAWN, cap grants
+   SHM creation, scanout           no display authority
+              ▲                          │
+              │ display connections       ├── prism-greeter   (login, fullscreen layer)
+              │ + granted buffers         ├── prism-wm        (WM role)
+              │                          ├── prismterm × N   (one per pane)
+              │                          ├── doom, browser, ...
+              │                          └── prism-launcher  (floating layer)
+              └─────────── all clients ──┘
+```
+
+| Process | Authority | Responsibility |
+|---|---|---|
+| `prismd` | `CAP_DISPLAY`, `CAP_INPUT`, SHM create | scanout, scene graph, compositing, frame pacing, input routing, grab table |
+| `prism-session` | `CAP_SPAWN`, capability grant | app registry, spawn with a capability bundle, session lifetime, connection brokering |
+| `prism-greeter` | display client, auth channel | splash and login as an ordinary fullscreen client; exits at hand-off |
+| `prism-wm` | display client + WM role | layout tree, focus, desktops, grabs registration, animation requests |
+| `prismterm` | display client + pty | one pane: pty, shell, VT parser, cell grid, RGBA surface |
+| `prism-launcher` | display client + popup role | spotlight UI, search; sends launch requests, never spawns |
+| `prism-open` | session-control client | resolves a path to a handler and asks the session to launch it |
+| apps | display client + what they need | DOOM, browser, editors; no special path |
+
+The invariant: **`CAP_DISPLAY` never leaves `prismd`. `CAP_SPAWN` never
+leaves `prism-session`.** A client gets a connection to `prismd` and
+buffers it was granted; it cannot map the GOP frame and cannot start a
+process on its own authority.
+
+## Why pristine separation is the safe choice
+
+The user asked what is safest. Three properties follow directly from the
+split, and none of them survives an embedded WM or a per-session
+compositor:
+
+1. **A crashing client cannot take the desktop with it.** The terminal
+   parser, the layout code and the launcher are the three most churn-prone
+   pieces; each now dies alone. The compositor is small and stable enough
+   to restart from init without losing the machine.
+2. **Revocation is real.** "Log out" is `prism-session` revoking the
+   session's display connections and buffers, not a convention inside one
+   address space. The greeter's capability set is disjoint from the user
+   session's and dies at the boundary.
+3. **The trusted core is auditable.** `prismd` reads input and writes
+   pixels. It does not parse command lines, launch programs, or decide
+   policy. `prism-session` decides policy and never sees a pixel.
+
+A per-session compositor (one `prismd` per login) would look simpler but
+makes login a hand-off of the hardware between two processes: a stateful,
+hard-to-test transition, and one that cannot show a greeter during logout
+without a second display owner. One persistent `prismd` that shows the
+greeter whenever no session is attached is both simpler and safer.
+
+## Login hand-off
+
+1. `init` spawns `prismd` with `CAP_DISPLAY` and `CAP_INPUT`, and waits.
+2. `prismd` maps the frame, opens the input device, and starts its loop.
+3. `init` spawns `prism-session`. It has no display authority.
+4. `prism-session` spawns `prism-greeter` with a display connection and an
+   auth channel, and tells `prismd` to map its fullscreen layer surface.
+5. The greeter draws the splash and the login. On success it sends
+   `begin session` and exits. It never holds spawn authority or a user
+   namespace.
+6. `prism-session` revokes the greeter's connection and buffers, then
+   spawns `prism-wm`, `prismterm`, and `prism-launcher`, each with a fresh
+   capability bundle: a display connection, its buffer handles, and for
+   the WM the role bit.
+7. Logout: `prism-session` kills and revokes the session's processes;
+   `prismd` falls back to the greeter.
+
+"Belongs to the user" means **a capability bundle**, not a uid. Harland has
+no ambient identity to inherit. `prism-session` is the only authority that
+mints a bundle, and it hands the greeter a different, disjoint one. A
+per-user credential service (`authd`, hashed credentials) replaces the
+single built-in account later without changing this boundary.
+
+## Display protocol
+
+### Transport
+
+- **Control:** one Harland IPC channel per client (`IpcSend`/`IpcRecv`,
+  4096-byte messages). Lifecycle, configuration, focus, grabs, launch
+  requests. Never pixels.
+- **Buffers:** `prismd` creates an SHM object, grants the client a
+  `CAP_TYPE_SHM` handle directly with `SYS_CAP_GRANT`, then sends the
+  buffer id and geometry over the control channel. The client already
+  holds the mapping. This works before capability transfer over IPC is
+  implemented, and keeps pixel authority in `prismd`.
+- **Data rings (later):** input events and commits move to SPSC rings in
+  SHM with `ShmNotify` doorbells, so a keystroke costs no wakeup of the
+  server's control loop. Start with channel messages; add rings when the
+  profile says to.
+
+### Client → server
+
+```
+Connect { version }
+CreateSurface { app_id, title, role, initial_size }
+DestroySurface { surface }
+Attach { surface, buffer, damage: [Rect], serial }
+Commit { surface }
+AckConfigure { surface, serial }
+SetTitle { surface, title }
+SetAppId { surface, app_id }
+SetLayer { surface, layer }
+LaunchReply { request, pid }        # from prism-session only
+```
+
+### Server → client
+
+```
+Welcome { client_id, seat }
+Configure { surface, width, height, scale, serial }
+FrameCallback { surface, serial }
+BufferRelease { buffer }
+Focus { surface, focused }
+Close { surface }
+Key { code, mods, pressed, repeat }
+Pointer { x, y, buttons, axis }
+SurfaceEnter / SurfaceLeave
+GrabChord { action, mods }          # to the WM only
+SessionState { attached: bool }     # to displays that care
+```
+
+### Roles
+
+| Role | Behaviour |
+|---|---|
+| `toplevel` | WM-managed, may be tiled or fullscreen |
+| `fullscreen` | fills an output; greeter, kiosk, DOOM |
+| `popup` | positioned relative to a parent (menus, tooltips) |
+| `layer` | wallpaper, panels, greeter, launcher; not WM-managed |
+| `cursor` | hardware or software cursor surface |
+
+Roles are a bootstrap property in a `CreateSurface`; a client cannot take
+a role it was not granted by `prism-session` (the greeter's role is
+`layer` + fullscreen, the launcher's is `layer` + popup, and so on).
+
+### Buffers
+
+- Format: **premultiplied RGBA8888**, u32 little-endian in R, G, B, A byte
+  order, stride in bytes rounded up to 64. Defined once and tested.
+- 2–3 slots per surface. A client attaches a buffer and commits a serial;
+  `prismd` samples it at frame time and sends `BufferRelease` when it is
+  done. A client never writes a buffer it has committed.
+- The surface is marked opaque when the client's theme is opaque, so the
+  compositor does a straight copy over the damage; otherwise it blends.
+
+### Configuration
+
+`Configure` carries the size the WM chose. A client redraws at that size
+and acks. The WM never waits synchronously on an ack for layout: it
+computes geometry, sends `Configure`, and keeps going; a late ack only
+means the client shows its old size for a frame.
+
+## Input and the mega key
+
+`prismd` is the only reader of the input device. It tracks modifier state
+and owns a **grab table** the WM registers:
+
+- A key matching a grab is consumed and sent to the WM as `GrabChord`.
+- Everything else goes to the focused surface.
+- Key repeats are flagged; a grab fires on the initial press only.
+
+This keeps ALT chords from leaking into a terminal and costs no round trip
+on ordinary typing.
+
+The mega key defaults to **ALT** and is a value in `prismd`'s config.
+`Alt+Space` and `Alt+Tab` can be swallowed by a host window manager in
+some QEMU/GTK modes, and with `-nographic` there are no modifiers at all,
+so it must be rebindable and the serial path needs either a prefix key
+(e.g. `Ctrl-A`, as tmux does) or no desktop chords.
+
+| Chord | Action |
+|---|---|
+| **Alt+Enter** | `prism-session` launches a terminal; the pane joins the focused workspace and takes focus |
+| **Alt+Space** | cycle the workspace layout: `vsplit → hsplit → bento → full → vsplit` |
+| **Alt+Tab** | focus the next pane in spatial row-major order; `Alt+Shift+Tab` reverses |
+| **Alt+1..9, Alt+0** | switch to desktop 1..9, 10 |
+| **Alt+`** | toggle the launcher |
+
+Repeats of a chord are ignored; in `full`, `Alt+Tab` changes which pane is
+shown.
+
+## Window manager
+
+`prism-wm` is a client that decides geometry, focus and stacking intent.
+`prismd` executes: it composites, applies transforms, and routes input.
+
+### Layout tree
+
+A workspace is a recursive tree, not an enum:
+
+```ritz
+pub enum NodeKind
+    Split(SplitDir, Vec<f32>)   # direction and child weights
+    Leaf(SurfaceId)             # one client surface
+```
+
+`vsplit` and `hsplit` are root presets; `bento` is a fixed tree (1 fills,
+2 side-by-side, 3 = master left with two stacked right, 4 = 2×2, 5+ =
+grid with the focused pane in the master cell); `full` is a flag that
+shows one leaf and keeps the others alive and configured. The tree gives
+drag-to-resize and floating layers later without a protocol change.
+
+### Desktops
+
+Ten workspaces, each with its own tree and focus. Switching sends
+`SwitchTo(desktop, transition)` to `prismd`, which owns the execution:
+
+- each workspace is a scene subtree;
+- a transition is a transform on the outgoing and incoming subtrees;
+- v1 is a 2D slide/fade;
+- the carousel later renders each visible workspace to an offscreen
+  texture and orbits a cylinder.
+
+Every scene node carries a 4×4 transform **from the first protocol
+version**, so the carousel needs no wire change. The 2D path uses the
+affine subset.
+
+## Terminal
+
+One `prismterm` per pane. It owns the pty, the shell, the VT parser, the
+cell grid, the scrollback and its RGBA surface. The compositor knows
+nothing about cells, cursors or escape sequences. A terminal crash kills
+one pane.
+
+### Rendering
+
+Cells remain the source of truth. Rasterisation is per **row strip**:
+
+1. Rasterise a visible text row into its own RGBA strip when that row
+   changes.
+2. Scrolling reuses the strips of rows still on screen and rasterises only
+   the rows that enter — never a pixel move of the screen. The old
+   `move_rows` path is deleted; it is also wrong once the surface has
+   alpha, because it drags composed backdrop with the text.
+3. Cache glyph coverage per (face, codepoint) in an atlas. For an opaque
+   theme, precomposite foreground over background into the strip; never
+   blend per pixel in the paint loop.
+4. Mark rows dirty from cell writes; coalesce into damage rects; send the
+   damage with the commit. The cursor is a one-cell damage rect.
+5. Store the surface as premultiplied RGBA. A semitransparent theme then
+   just works: `prismd` blends the whole surface over the wallpaper.
+6. Batch: drain the pty until `EAGAIN` or a 64 KiB budget, parse the
+   batch, paint once. Never repaint per character or per read.
+7. Counters: bytes parsed, cells changed, strips rasterised, rects
+   composited, frame milliseconds. A bench streams ~100 MB through a pane.
+   The budget is enforced in CI.
+
+Scrollback stores cells, not strips; only visible rows hold strips. The
+visible viewport is a ring of `rows` strips, each tagged with the line it
+belongs to and that line's revision, so a one-line scroll rasterises one
+row.
+
+## Launcher
+
+`prism-launcher` is resident: it maps on `Alt+\`` in one frame, with a
+keyboard grab. Pressing the chord again or `Esc` dismisses; clicking
+outside dismisses.
+
+It is a `layer`/`popup` client with **no spawn authority**. Enter sends a
+launch request to `prism-session`.
+
+### Sources, ranked
+
+1. **Registered apps** — `Terminal`, `Doom`, `Buddhafinger`, browser.
+2. **Executables on `PATH`** (`/bin`).
+3. **Files**, from a small path index.
+4. **Fallback** — anything that looks like a command line runs in a
+   terminal.
+
+Results update asynchronously; the field never blocks on a search.
+
+### File search
+
+A resident `prism-index` walks a bounded set of roots (`/bin`, `/test`,
+`/home`, `/var` — configurable) at startup, and refreshes on demand or on
+a timer. Harland has no inotify, so the index is explicitly refreshed
+rather than watched. The launcher sends `Search(prefix, limit)` and applies
+results as they arrive. A missing index is not an error: the launcher
+falls back to apps and `PATH`.
+
+### What Enter does
+
+| Selection | Action |
+|---|---|
+| App | `prism-session` spawns it; GUI apps get a display connection, terminal apps get a pty |
+| Executable | spawn in a new terminal pane |
+| Directory | new terminal pane with that cwd |
+| File | `prism-open PATH` |
+| Command line with arguments or no match | new terminal pane running the line |
+
+`Ctrl+Enter` on a file opens the **"Open with"** chooser instead of the
+default handler. The chooser lists handlers registered for the file's
+extension first, then every registered app.
+
+## Opening files, and Buddhafinger
+
+`prism-open PATH` is the single entry point for "open this file":
+
+1. read the handler registry (`/etc/prism/apps.conf`, line-oriented:
+   `id | name | exec | accepts | role`);
+2. match the path's extension to a handler (exact extension, then a
+   wildcard `*`, then ask);
+3. send `OpenRequest { path, app }` to `prism-session`;
+4. the session spawns the handler with the right capability bundle.
+
+`prism-open` holds no authority. From a shell, `open FILE` (an rzsh
+builtin or a `/bin/open` wrapper) reaches the same path through the
+session-control endpoint every terminal is spawned with. `open --with APP
+FILE` skips the registry.
+
+Defaults: source and text files → `buddhafinger`; directories → a
+terminal at that directory; unknown → the chooser.
+
+### Buddhafinger's two drivers
+
+Buddhafinger already separates its core from its platform: `core/editor`
+and `core/paint`'s `Painter` are platform-agnostic, and
+`platform/harland.ritz` / `platform/linux.ritz` only provide the loop, the
+keys and the output.
+
+- **v1, terminal driver (today).** `prismterm -e "buddhafinger FILE"`.
+  Zero new code; works over the pty; colors from SGR.
+- **v2, graphical driver (`platform/prism.ritz`).** Connect to `prismd`,
+  create a `toplevel`, implement `Painter` by rasterising rows into an
+  RGBA surface, take keys from the seat, and take size from `Configure`.
+  This drops the terminal escape round trip, gives crisp antialiased text,
+  real colors, mouse selection and multiple windows, and removes the
+  winsize race.
+
+The graphical driver is the right long-term answer, but it depends on the
+client protocol (M1) and the row-strip renderer (M4), so it lands after
+them. Until then, the terminal is the way to go, and `prism-open` does not
+care which driver runs.
+
+## Application precedent
+
+There is no special path for DOOM or the browser:
+
+- buffer mode is the primary protocol (create surface, attach buffer,
+  damage, commit, frame callback);
+- command mode remains for tiny clients and remote display;
+- DOOM is a `fullscreen` client at an integer scale with letterboxing;
+- the browser is an ordinary `toplevel` with multiple surfaces later;
+- the compositor drives ~60 Hz, sends frame callbacks only to visible
+  surfaces, and bounds the rate. Pacing is a timer until a real vsync or
+  virtio-gpu page flip exists;
+- clients render CPU-side into SHM now; GPU grants are a later backend,
+  and clients still never touch the scanout.
+
+This fixes today's `fb_epoch` model, where any child that maps the frame
+steals the screen.
+
+## Harland prerequisites
+
+Verified against the tree at the time of writing.
+
+| Gap | Today | Needed |
+|---|---|---|
+| Channel endpoints | A parallel integer table owned by pid (`ipc/syscall.ritz`); `sys_cap_grant` cannot move one | Fold endpoints into the capability table (`CAP_TYPE_CHANNEL`, SEND/RECV) so grant, revoke and inherit work uniformly |
+| SHM creation | `shm_create` is kernel-internal; userspace has only `ShmMap` (227) | `shm_create(size, rights) -> CapHandle` (grantable), plus ritzlib wrapper |
+| Spawn with caps | `spawn_io` carries stdio only; children inherit DISPLAY/CHANNEL/NAMESPACE/RESOLVER ambiently | Explicit capability list at spawn; no ambient DISPLAY |
+| Display authority | `cap_inherit_ambient` copies `CAP_TYPE_DISPLAY` to every child | Seed DISPLAY to init only; grant to `prismd` explicitly; never inherit |
+| Input authority | `InputPoll` (50) / `InputRead` (51) are ungated | `CAP_TYPE_INPUT`; only `prismd` holds it |
+| Cap transfer over IPC | `MSG_FLAG_CAPS_FOLLOW` is defined, not implemented | Not needed for v1: grant the SHM handle by pid; implement later for generality |
+| Process limit | `MAX_PROCS = 32` | 128 |
+| PTY limit | `PTY_MAX = 8` | 64 |
+| Control queue depth | 16 messages of 4 KiB per channel | Fine for control; pixels never go through it |
+| vsync | none (GOP blit) | timer pacing first; page flip / virtio-gpu later |
+
+## Milestones
+
+| Milestone | Goal | Gate |
+|---|---|---|
+| **M0** | Harland prerequisites above | QEMU: a parent grants a channel and an SHM buffer to a child; the child reads it; display and input are gated |
+| **M1** | Split the boot session: `prismd` + one fullscreen `prismterm` | `make prism` boots to a shell in a terminal surface |
+| **M2** | Greeter and `prism-session` hand-off | boot → login → terminal; logout returns to the greeter |
+| **M3** | `prism-wm`: layout tree, focus, the ALT chords, ten desktops | every chord in the table works once, and repeats are ignored |
+| **M4** | Terminal performance and alpha | streaming bench meets its budget; a semitransparent theme composites correctly |
+| **M5** | Application precedent: DOOM and the browser as clients | DOOM fullscreen at native scale; two clients composited |
+| **M6** | Launcher, file index, `prism-open`, Buddhafinger graphical driver | `Alt+\`` finds a file, opens it in the chosen app |
+| **M7** | Carousel and GPU | workspace transitions render offscreen; virtio-gpu page flip |
+
+M0 is first because every later slice depends on clients holding real
+capabilities. Building M1 on ambient DISPLAY inheritance would bake in the
+wrong shape and have to be undone.
+
+## Acceptance
+
+Each milestone ships with a QEMU gate and tests at the lowest layer that
+can hold it:
+
+- pure tests for the layout tree, chord matching, protocol encoding,
+  damage merging, row-strip mapping, registry matching and launcher
+  ranking;
+- mock-backend compositor tests for z-order, damage and transforms;
+- a Harland integration test for capability grant and revocation;
+- a boot gate that asserts the screen, not just the exit code: the
+  existing `indium/tools/test_prism_boot.sh` pattern, extended per
+  milestone.

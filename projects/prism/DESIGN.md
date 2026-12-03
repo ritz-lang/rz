@@ -2,6 +2,10 @@
 
 Display server and window compositor for Harland.
 
+> The process split, the client protocol and the milestone order are in
+> [docs/ARCHITECTURE_V2.md](docs/ARCHITECTURE_V2.md). Where the two
+> disagree, that document wins; this one is the original protocol sketch.
+
 ---
 
 ## Overview

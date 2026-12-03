@@ -113,7 +113,9 @@ match event.kind
 ## Status
 
 **Alpha — no display server yet.** The boot session (`prism_session`) is the
-only Prism program a Harland image runs. `./rz test prism` covers the
+only Prism program a Harland image runs. The target split into `prismd`,
+`prism-session`, `prism-wm`, `prismterm` and `prism-launcher`, and the
+order of work, are in [docs/ARCHITECTURE_V2.md](docs/ARCHITECTURE_V2.md). `./rz test prism` covers the
 session, the GOP mode and pixel packing on a memory frame, and the
 compositor, text and protocol pieces on the mock backend. The compositor,
 the client protocol and input routing are not wired to a server.
