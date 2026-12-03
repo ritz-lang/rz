@@ -44,7 +44,9 @@ projects/prism/build/debug/prism_demo.elf
 projects/prism/build/debug/hello_gfx.elf
 ```
 
-`prism_session` is what `make -C projects/indium prism` boots into: it maps
+`prism_session` is the v1 single-process session: `mode=prism-session` boots
+it directly, and `mode=prism` falls back to it while the split pair is not in
+the image. It maps
 the GOP framebuffer (`src/backend/`), paints a splash and a login, then runs
 one interactive `/bin/rzsh` on a pseudo-terminal (`src/session/`,
 `src/boot.ritz`). The console's stdin is raw, so every key goes to the pty
@@ -112,13 +114,15 @@ match event.kind
 
 ## Status
 
-**Alpha — no display server yet.** The boot session (`prism_session`) is the
-only Prism program a Harland image runs. The target split into `prismd`,
-`prism-session`, `prism-wm`, `prismterm` and `prism-launcher`, and the
-order of work, are in [docs/ARCHITECTURE_V2.md](docs/ARCHITECTURE_V2.md). `./rz test prism` covers the
-session, the GOP mode and pixel packing on a memory frame, and the
-compositor, text and protocol pieces on the mock backend. The compositor,
-the client protocol and input routing are not wired to a server.
+**Alpha — split session landing.** `mode=prism` starts the v2 pair: `/bin/init`
+spawns `prismd` with the display, input and one channel end, then spawns
+`prismterm` with the other end (the M1 handshake in
+[docs/ARCHITECTURE_V2.md](docs/ARCHITECTURE_V2.md)). The v1 single-process
+session (`prism_session`) remains the fallback while `prismd` and `prismterm`
+are in flight, and `mode=prism-session` selects it directly.
+`./rz test prism` covers the session, the GOP mode and pixel packing on a
+memory frame, and the compositor, text and protocol pieces on the mock
+backend.
 
 ## License
 

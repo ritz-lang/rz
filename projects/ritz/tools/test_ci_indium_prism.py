@@ -222,14 +222,22 @@ def _prism_mode() -> str:
 
 
 @pytest.mark.unit
-def test_init_prism_starts_prism_and_never_rzsh():
+def test_init_prism_starts_the_split_session_and_never_rzsh():
     source = _prism_mode()
-    assert '"/bin/prism_session"' in source, source
-    # The display server is the one process with the input device: init
-    # grants its bootstrap INPUT handle after the spawn.
     module = INIT.read_text()
-    assert "SYS_CAP_GRANT" in module, module
-    assert "start_display_server(" in source, source
+    # mode=prism starts prismd, then prismterm, and falls back to the v1
+    # session when either is not in the image yet (M1.4).
+    assert "start_split_session()" in source, source
+    assert '"/bin/prismd"' in module, module
+    assert '"/bin/prismterm"' in module, module
+    assert "run_session()" in source, "the v1 session is the fallback"
+    assert '"/bin/prism_session"' in module, module
+    # The display server is the one process with the input device: init
+    # grants its bootstrap INPUT handle after the spawn, and DISPLAY to
+    # prismd explicitly.
+    assert ".grant(" in module and "INIT_INPUT_HANDLE" in module, module
+    assert "INIT_DISPLAY_HANDLE" in module, module
+    assert "start_display_server(" in module, module
     # A Harland process start goes through ritzlib.command's StrView API
     # (AGAST #4955), command(path, argv) + Child.wait(): no raw sys_spawn /
     # sys_wait at the call site, and no c"" (S-TEXT-1).
@@ -250,12 +258,28 @@ def test_init_prism_runs_bin_rz_version_before_starting_prism():
     killed once that frame is seen, and the layer below (a COM1 file when
     one is attached) is where the gate reads the line back."""
     source = _prism_mode()
-    assert '"--version"' in source, source
-    call_at = source.find('spawn_and_wait("/bin/rz"')
-    session_at = source.find('start_display_server("/bin/prism_session")')
-    assert call_at != -1 and session_at != -1, source
-    assert call_at < session_at, "rz --version must finish before prism_session starts"
+    module = INIT.read_text()
+    assert '"--version"' in module, module
+    version_at = source.find("print_version()")
+    session_at = source.find("start_split_session()")
+    assert version_at != -1 and session_at != -1, source
+    assert version_at < session_at, "rz --version must finish before the session starts"
     assert "stay_alive" in source, source
+
+
+@pytest.mark.unit
+def test_the_v1_prism_session_is_still_selectable():
+    """M1.4: the laptop stick keeps booting the single-process session by
+    writing `mode=prism-session`, and the automatic fallback runs the same
+    code."""
+    boot_mode = (INDIUM / "user" / "boot_mode.ritz").read_text()
+    assert 'name.eq("prism-session")' in boot_mode, boot_mode
+    assert "PrismSession" in boot_mode, boot_mode
+    module = INIT.read_text()
+    assert "prism_session_mode()" in module, module
+    assert "run_session()" in module, module
+    init = (INDIUM / "user" / "init.ritz").read_text()
+    assert "PrismSession => prism_session_mode()" in init, init
 
 
 def _image() -> dict:

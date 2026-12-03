@@ -8,8 +8,11 @@
 # indium's /bin/init, packed on the ESP as harland/initramfs.tar so
 # BOOTX64.EFI hands it to the kernel in BootInfo (AGAST #4253). The ESP's
 # harland/cmdline is `make prism`'s, `-- mode=prism`: the loader passes it in
-# BootInfo, and init, reading it at /sys/boot/cmdline, starts
-# /bin/prism_session and stays alive. The session starts one interactive /bin/rzsh on a pseudo-terminal:
+# BootInfo, and init, reading it at /sys/boot/cmdline, tries the split
+# /bin/prismd + /bin/prismterm session and falls back to /bin/prism_session
+# until those binaries are packed. This test does not pack them, so it boots
+# the v1 fallback; PRISM_CMDLINE='-- mode=prism-session' selects that session
+# directly. The session starts one interactive /bin/rzsh on a pseudo-terminal:
 # each key is forwarded as it arrives, so the shell echoes it before Enter,
 # `clear` clears the screen, and a full-screen program (buddhafinger) draws
 # into the session.
@@ -38,12 +41,18 @@
 # and #5558's init_prism; until those binaries are in the image the boot
 # prints `SKIP: waiting on #5557/#5558` rather than passing silently.
 #
+# image-optional: /bin/prismd /bin/prismterm
+# The live phases probe the pair and skip when it is absent, so the image
+# plan is not required to ship them yet.
+#
 # Usage: tools/test_prism_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
 #        BOOT_TIMEOUT=N  seconds each boot may take (default 300)
 #        KEEP_WORK=DIR   copy each boot's frame (prism-*.ppm) and decoded
 #                        screen (prism-*.txt) into DIR
-#        PRISM_CMDLINE=S the boot command line (default `-- mode=prism`)
+#        PRISM_CMDLINE=S the boot command line (default `-- mode=prism`,
+#                        which falls back to the v1 session in this image;
+#                        `-- mode=prism-session` selects it directly)
 #        OVMF_CODE=F     OVMF firmware to use (default: search the usual paths)
 #        GOP_WIDTH=W GOP_HEIGHT=H  the VGA EDID mode (default 1600x900)
 #

@@ -12,8 +12,9 @@ directions and restate no list:
     workspace;
   * shipped or expected but not built: every /bin/NAME and /test/NAME that
     init, the shell session, the dev-box smoke or a boot script names is
-    planned; no path has two owners; nothing is in both /bin and /test; the
-    staged directories hold exactly the plan;
+    planned (unless the source declares it `image-optional`, meaning the
+    program falls back when it is absent); no path has two owners; nothing
+    is in both /bin and /test; the staged directories hold exactly the plan;
   * the planner, against a fake workspace: a new Harland bin ships with no
     other edit, and each plan error stops the build before anything runs;
   * every consumer stages through the planner and keeps no list of its own;
@@ -133,8 +134,33 @@ def _named(sources, pattern: str) -> dict[str, set[str]]:
     return names
 
 
+# A guest may name an image path it tries and does without: init starts the
+# M1 split session's programs when the image carries them and falls back to
+# the v1 session when either is absent. The source declares such a path on a
+# `# image-optional: /bin/NAME` line, in the file that names it.
+OPTIONAL_LINE = re.compile(r"\s*#\s*image-optional:(.*)$")
+IMAGE_PATH = r"/(bin|test)/([A-Za-z0-9_.-]+)"
+
+
+def _declared_optional(sources) -> dict[str, set[str]]:
+    """The image paths `sources` declare `image-optional`."""
+    names: dict[str, set[str]] = {"/bin": set(), "/test": set()}
+    for src in sources:
+        for line in src.read_text().splitlines():
+            match = OPTIONAL_LINE.match(line)
+            if match:
+                for d, name in re.findall(IMAGE_PATH, match.group(1)):
+                    names[f"/{d}"].add(name)
+    return names
+
+
 def guest_names() -> dict[str, set[str]]:
-    return _named(GUEST_SOURCES, r'"/(bin|test)/([A-Za-z0-9_.-]+)"')
+    """The image paths the guest's programs require the plan to ship; a path
+    the program falls back from when it is absent is not required."""
+    required = _named(GUEST_SOURCES, r'"/(bin|test)/([A-Za-z0-9_.-]+)"')
+    for d, names in _declared_optional(GUEST_SOURCES).items():
+        required[d] -= names
+    return required
 
 
 BOOT_ELF = re.compile(r"\$\{?INITRAMFS_(BIN|TEST)\}?/([A-Za-z0-9_.-]+)\.elf")
@@ -163,6 +189,8 @@ def boot_names() -> dict[str, set[str]]:
         found = _boot_names_text(src.read_text())
         for d in names:
             names[d] |= found[d]
+    for d, optional in _declared_optional(BOOT_SOURCES).items():
+        names[d] -= optional
     return names
 
 
@@ -178,7 +206,6 @@ def test_a_guarded_probe_is_not_a_required_path():
     found = _boot_names_text(text)
     assert "prismd" not in found["/bin"]
     assert "hello" in found["/bin"]
-
 
 # --- built but not shipped ---------------------------------------------------
 

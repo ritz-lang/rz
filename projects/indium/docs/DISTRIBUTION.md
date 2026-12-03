@@ -348,7 +348,7 @@ layers:   base    bin    devbox    src    test
                v    v      v      v         v
 image:        indium  ------------------> indium-test  (indium + test)
                  |
-boot params:  mode=shell | mode=prism | mode=test | run=PATH
+boot params:  mode=shell | mode=prism | mode=prism-session | mode=test | run=PATH
 ```
 
 - **Indium owns** the image definition, `/etc`, zoneinfo placement, the
@@ -1027,7 +1027,8 @@ Init arguments (after `--`), read by indium's `init`:
 |---|---|
 | (none) | the Tier-1 suite, as `mode=test`: every boot script that does not yet write a line boots `/bin/init` and expects it |
 | `mode=shell` | rzsh on the console (`init_interactive`'s behaviour) |
-| `mode=prism` | start `/bin/prism_session` and stay alive (`init_prism`'s behaviour) |
+| `mode=prism` | start the split `/bin/prismd` + `/bin/prismterm` session, falling back to `/bin/prism_session` when the v2 binaries or a grant are missing; stay alive (`init_prism`'s behaviour) |
+| `mode=prism-session` | start the v1 single-process `/bin/prism_session` and stay alive; the fallback the laptop image boots |
 | `mode=test suite=NAME` | run the suite (`tier1`, or `all`); print the summary; power off |
 | `run=PATH [ARG...]` | spawn `PATH` with the remaining arguments, print `[init] run PATH exited N`, power off |
 
@@ -1042,6 +1043,7 @@ Examples:
 
 ```
 -- mode=prism                                  # make prism
+-- mode=prism-session                          # the v1 session alone
 -- mode=shell                                  # make shell
 boot-test klog-dump smp-user -- mode=test suite=tier1
 -- run=/test/tcp_test
