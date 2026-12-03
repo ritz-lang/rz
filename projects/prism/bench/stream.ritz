@@ -1,0 +1,91 @@
+# bench/stream.ritz - streaming a program's output through a pane
+#
+# A shell writes in bursts; the pump drains what the pty has ready (up to
+# DRAIN_BUDGET) and paints once per batch. This bench replays a ~100 MiB
+# stream through a logged-in session: one timed call is one batched frame
+# (one drain, one paint), so the harness's ns/op is a frame's wall time and
+# its ops/s is frames per second. At 64 KiB a frame, the 100 MiB replay is
+# 1600 frames.
+#
+# The frame's own work -- counters for parsed bytes, changed cells, strips
+# and damage rects -- is checked by test_perf, which also holds the wall-time
+# budget a regression must fail.
+
+import ritzlib.string { String, string_new, string_with_cap }
+import ritzlib.strview { StrView }
+
+import ritzunit.bench { Bencher, iter_state }
+
+import backend.scanout { RamFrame }
+import pump { BufferedSource, DRAIN_BUDGET, Frame, frame_once }
+import session.desk { LoginOutcome, Session, session_paint }
+
+const W: i64 = 1920
+const H: i64 = 1080
+
+# The replay the bench streams: ~100 MiB through the pane.
+const STREAM_BYTES: i64 = 100 * 1024 * 1024
+
+# Lines in the reusable block appended until the stream reaches its size.
+const BLOCK_LINES: i64 = 512
+
+# The rustdoc tree the listing lines name.
+const ITEM_DIR: StrView = "/usr/src/rustc-1.75.0/src/tools/rustdoc/src/librustdoc/"
+
+# A logged-in session: the terminal phase, sized to the 1920x1080 tile.
+fn logged_in() -> Session
+    var session = Session.new(W, H)
+    session.finish_startup()
+    for b in "harland"
+        session.type_byte(b)
+    let _opened: LoginOutcome = session.enter()
+    session
+
+# A rustdoc tree listing: the kind of saturated output a build writes.
+fn listing_block() -> String
+    var out = string_new()
+    for i in 0..BLOCK_LINES
+        match i % 4
+            0 => out.push_str("\e[38;5;51m")
+            1 => out.push_str("\e[38;5;46m")
+            2 => out.push_str("\e[38;5;226m")
+            _ => out.push_str("\e[38;5;201m")
+        format_into(@&out, "{ITEM_DIR}item-{i}.rs\e[0m\n")
+    out
+
+fn stream_text() -> String
+    let block: String = listing_block()
+    var out: String = string_with_cap(STREAM_BYTES + block.len())
+    while out.len() < STREAM_BYTES
+        out.push_str(block.as_view())
+    out
+
+struct StreamState
+    source: BufferedSource
+    session: Session
+    frame: RamFrame
+    buf: [DRAIN_BUDGET]u8
+
+fn stream_state_new() -> StreamState
+    var session: Session = logged_in()
+    var frame: RamFrame = RamFrame.new(W, H)
+    session.show_stream("\e[2J\e[1;1H")
+    session_paint(@&session, @&frame)
+    StreamState {
+        source: BufferedSource.new(stream_text()),
+        session: session,
+        frame: frame,
+        buf: [0; 65536],
+    }
+
+# One frame: drain a batch, paint once. At the end of the stream, rewind so
+# the next timed call streams the same bytes again.
+fn stream_one(st: @&StreamState)
+    match frame_once(@&st.session, @&st.source, @&st.frame, @st.buf, DRAIN_BUDGET)
+        Frame.Painted => pass
+        Frame.Idle => st.source.rewind()
+
+[[bench]]
+fn stream_frame(b: @&Bencher)
+    var st = stream_state_new()
+    iter_state<StreamState>(b, @&st, stream_one)

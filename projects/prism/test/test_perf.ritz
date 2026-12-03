@@ -10,18 +10,21 @@ import ritzlib.fd { Fd, Pipe, pipe }
 import ritzlib.instant { Instant }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_strview }
-import ritzlib.string { String, string_new }
+import ritzlib.string { String, string_new, string_with_cap }
 import ritzlib.strview { StrView }
 import ritzlib.timedread { wait_readable }
 
 import backend.scanout { RamFrame, Scanout }
-import pump { DRAIN_BUDGET, Drained, drain }
+import pump {
+    BufferedSource, DRAIN_BUDGET, Drained, Frame, drain, frame_once, stream_frames,
+}
 import session.desk { LoginOutcome, Session, session_paint }
 import session.terminal { OutputSource, TerminalRead }
 
 const SCREEN_W: i64 = 1920
 const SCREEN_H: i64 = 1080
 const LINES: i64 = 200000
+const ITEM_DIR: StrView = "/usr/src/rustc-1.75.0/src/tools/rustdoc/src/librustdoc/"
 
 fn logged_in() -> Session
     var s: Session = Session.new(SCREEN_W, SCREEN_H)
@@ -36,7 +39,7 @@ fn logged_in() -> Session
 fn listing(lines: i64) -> String
     var out: String = string_new()
     for i in 0..lines
-        format_into(@&out, "/usr/src/rustc-1.75.0/src/tools/rustdoc/src/librustdoc/item-{i}.rs\n")
+        format_into(@&out, "{ITEM_DIR}item-{i}.rs\n")
     out
 
 fn pump(s: @&Session, frame: @&RamFrame, data: StrView, chunk: i64) -> i64
@@ -174,4 +177,85 @@ fn test_a_trickling_output_paints_without_a_full_redraw() -> i32
     session_paint(@&s, @&frame)
     let ms: i64 = pump(@&s, @&frame, data.as_view(), 256)
     assert ms < 4500, "2000 lines from a slow producer stay interactive"
+    0
+
+# The counters name the work of one drain-and-paint frame: the bytes the
+# parser read, the cells and strips the paint changed, and its damage.
+[[test]]
+fn test_frame_counters_report_the_frames_work() -> i32
+    var s: Session = logged_in()
+    var frame: RamFrame = RamFrame.new(SCREEN_W, SCREEN_H)
+    session_paint(@&s, @&frame)
+    s.begin_frame()
+    s.show_stream("hello\n")
+    session_paint(@&s, @&frame)
+    let c = s.frame_counters()
+    assert c.bytes_parsed() == 6, "the batch's six bytes were parsed"
+    assert c.cells_changed() > 0, "the paint changed cells"
+    assert c.strips_rasterised() >= 1, "it rasterised the changed row's strip"
+    assert c.strips_rasterised() <= s.rows(), "no more strips than rows"
+    assert c.rects_composited() == 1, "the changed rows are one damage rect"
+    assert c.frame_micros() >= 0, "the paint is timed"
+    0
+
+# A 200 KiB burst is fed in 64 KiB frames: four drains and four paints, and
+# no frame reads past its budget. A drain that ignored the budget would paint
+# once; a paint per character would paint 200,000 times.
+[[test]]
+fn test_a_burst_is_painted_once_per_budget_not_per_character() -> i32
+    let bytes: i64 = 200 * 1024
+    var payload: String = string_with_cap(bytes)
+    while payload.len() < bytes
+        payload.push_str("0123456789abcdef\r\n")
+    var src: BufferedSource = BufferedSource.new(payload)
+    var s: Session = logged_in()
+    var frame: RamFrame = RamFrame.new(SCREEN_W, SCREEN_H)
+    var buf: [4096]u8
+    let chunk: Span<u8> = @buf
+    let expected: i64 = (src.len() + DRAIN_BUDGET - 1) / DRAIN_BUDGET
+    var frames: i64 = 0
+    var parsed: i64 = 0
+    var rects: i64 = 0
+    loop
+        match frame_once(@&s, @&src, @&frame, chunk, DRAIN_BUDGET)
+            Frame.Painted =>
+                frames += 1
+                let c = s.frame_counters()
+                assert c.bytes_parsed() > 0, "a painted frame parsed bytes"
+                assert c.bytes_parsed() <= DRAIN_BUDGET, "a frame stays in its budget"
+                parsed += c.bytes_parsed()
+                rects += c.rects_composited()
+            Frame.Idle => break
+    assert frames == expected, "one frame per 64 KiB, never one per character"
+    assert parsed == src.len(), "every byte was parsed"
+    assert rects == frames, "each painted frame composited one damage rect"
+    src.rewind()
+    match frame_once(@&s, @&src, @&frame, chunk, DRAIN_BUDGET)
+        Frame.Painted => pass
+        Frame.Idle =>
+            assert false, "rewind replays the stream from its start"
+    0
+
+# The whole 32 MiB stream, frame by frame: every byte parsed, one paint per
+# batch, and the wall time inside the gate's budget.
+[[test]]
+fn test_a_32mib_stream_paints_once_per_batch_within_budget() -> i32
+    let bytes: i64 = 32 * 1024 * 1024
+    var block: String = string_new()
+    for i in 0..256
+        format_into(@&block, "{ITEM_DIR}item-{i}.rs\n")
+    var payload: String = string_with_cap(bytes + block.len())
+    while payload.len() < bytes
+        payload.push_str(block.as_view())
+    var src: BufferedSource = BufferedSource.new(payload)
+    var s: Session = logged_in()
+    var frame: RamFrame = RamFrame.new(SCREEN_W, SCREEN_H)
+    session_paint(@&s, @&frame)
+    var buf: [DRAIN_BUDGET]u8
+    let chunk: Span<u8> = @buf
+    let got = stream_frames(@&s, @&src, @&frame, chunk, DRAIN_BUDGET)
+    let expected: i64 = (src.len() + DRAIN_BUDGET - 1) / DRAIN_BUDGET
+    assert got.frames() == expected, "one paint per drain, not per character"
+    assert got.bytes() == src.len(), "the stream parsed every byte"
+    assert got.millis() < 9000, "32 MiB stays inside the frame budget"
     0
