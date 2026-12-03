@@ -1,0 +1,120 @@
+# The kernel's crypto self-test: the published vectors for the primitives
+# the crypt block layer uses.
+#
+# Pure: it imports only cryptosec and ritzlib core, so the host test
+# test/test_crypto_selftest.ritz runs the same vectors boot-test mode runs at
+# boot (postinit.ritz "crypto").
+
+import cryptosec.chacha20 { chacha20_block_no_stack_burn, chacha20_xor }
+import cryptosec.hkdf_core { hkdf_sha256_extract, hkdf_sha256_expand }
+import cryptosec.poly1305 { poly1305_mac }
+import ritzlib.span { span_from_strview }
+import ritzlib.strview { StrView }
+
+# A hex digit's value. The hex below is a published vector, not caller input.
+fn hex_value(digit: u8) -> u8
+    if digit >= 0x30 and digit <= 0x39
+        return digit - 0x30
+    if digit >= 0x61 and digit <= 0x66
+        return digit - 0x61 + 10
+    if digit >= 0x41 and digit <= 0x46
+        return digit - 0x41 + 10
+    0
+
+# True when `bytes` are the bytes `hex` spells.
+fn bytes_are_hex(bytes: [u8], hex: StrView) -> bool
+    if hex.len != bytes.len * 2
+        return false
+    for i in 0..bytes.len
+        let expected: u8 = (hex_value(hex.get(i * 2)) << 4) | hex_value(hex.get(i * 2 + 1))
+        if bytes[i] != expected
+            return false
+    true
+
+# Write the bytes `hex` spells into `out`.
+fn bytes_from_hex(hex: StrView, out: [u8])
+    for i in 0..out.len
+        out[i] = (hex_value(hex.get(i * 2)) << 4) | hex_value(hex.get(i * 2 + 1))
+
+# Key 00..1f, the key every RFC 8439 §2.3 example uses.
+fn fill_sequential_key(key: [u8])
+    for i in 0..key.len
+        key[i] = i as u8
+
+# RFC 8439 §2.3.2: nonce 00:00:00:09:00:00:00:4a:00:00:00:00 and counter 1
+# give this keystream block.
+fn chacha20_block_matches_rfc8439() -> bool
+    var key: [32]u8
+    fill_sequential_key(@key)
+    var nonce: [12]u8
+    bytes_from_hex("000000090000004a00000000", @nonce)
+    var keystream: [64]u8
+    chacha20_block_no_stack_burn(@key[0], 1, @nonce[0], @keystream[0])
+    bytes_are_hex(@keystream,
+        "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4ed2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e")
+
+# RFC 8439 §2.4.2: the sunscreen sentence under counter 1 and nonce
+# 00:00:00:00:00:00:00:4a:00:00:00:00 encrypts to this ciphertext.
+fn chacha20_sunscreen_matches_rfc8439() -> bool
+    let plaintext: StrView = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+    var key: [32]u8
+    fill_sequential_key(@key)
+    var nonce: [12]u8
+    bytes_from_hex("000000000000004a00000000", @nonce)
+    var pt: [114]u8
+    let pt_view: [u8] = @pt
+    pt_view.copy_from(span_from_strview(plaintext))
+    var ct: [114]u8
+    match chacha20_xor(@key[0], @nonce[0], 1, @pt[0], pt_view.len, @ct[0])
+        Ok(n) =>
+            if n != pt_view.len
+                return false
+        Err(_) => return false
+    bytes_are_hex(@ct,
+        "6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0bf91b65c5524733ab8f593dabcd62b3571639d624e65152ab8f530c359f0861d807ca0dbf500d6a6156a38e088a22b65e52bc514d16ccf806818ce91ab77937365af90bbf74a35be6b40b8eedf2785e42874d")
+
+# RFC 8439 §2.5.2: the Poly1305 tag of the project's name under the RFC key.
+fn poly1305_matches_rfc8439() -> bool
+    var key: [32]u8
+    bytes_from_hex(
+        "85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b", @key)
+    let message: StrView = "Cryptographic Forum Research Group"
+    var data: [34]u8
+    let data_view: [u8] = @data
+    data_view.copy_from(span_from_strview(message))
+    var tag: [16]u8
+    poly1305_mac(@key[0], @data[0], data_view.len, @tag[0])
+    bytes_are_hex(@tag, "a8061dc1305136c6c22b8baf0c0127a9")
+
+# RFC 5869 Appendix A.1: salt 0x00..0x0c, IKM 22 * 0x0b, info 0xf0..0xf9,
+# L = 42. Both the extracted PRK and the expanded OKM are checked.
+fn hkdf_sha256_matches_rfc5869_case1() -> bool
+    var salt: [13]u8
+    for i in 0..13
+        salt[i] = i as u8
+    var ikm: [22]u8 = [0x0b; 22]
+    var info: [10]u8
+    for i in 0..10
+        info[i] = (0xf0 + i) as u8
+
+    let prk: [32]u8 = hkdf_sha256_extract(@salt, @ikm)
+    if not bytes_are_hex(@prk,
+        "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5")
+        return false
+
+    var okm: [42]u8
+    match hkdf_sha256_expand(prk, @info, @okm)
+        Ok(_) => pass
+        Err(_) => return false
+    bytes_are_hex(@okm,
+        "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")
+
+# The boot-test proof (postinit.ritz "crypto"): every vector matches.
+pub fn crypto_self_test() -> bool
+    if not chacha20_block_matches_rfc8439()
+        return false
+    if not chacha20_sunscreen_matches_rfc8439()
+        return false
+    if not poly1305_matches_rfc8439()
+        return false
+    hkdf_sha256_matches_rfc5869_case1()
