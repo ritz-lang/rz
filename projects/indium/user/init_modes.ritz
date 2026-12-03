@@ -4,22 +4,35 @@
 # /bin/init, for the boot images that still install one.
 
 import ritzlib.command { Child, Command, command }
-import ritzlib.errno { Errno }
+import ritzlib.errno { Errno, errno_from_raw }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.strview { StrView }
-import ritzlib.sys { syscall3, SYS_CAP_GRANT }
+import ritzlib.sys {
+    syscall1, syscall2, syscall3, SYS_CAP_DERIVE, SYS_CAP_GRANT, SYS_CAP_REVOKE,
+}
 import ritzlib.time { sleep_ms }
 import boot_abi.cmdline { CmdlineWords }
 import boot_mode { RunCommand }
 
 # init's bootstrap capability handles, in cap_init_bootstrap's insertion
-# order. A handle packs index | generation << 32; the sixth insert is index
-# 5 with generation 6 (harland kernel cap/table.ritz, and the boot-gate test
+# order. A handle packs index | generation << 32; DISPLAY is the second
+# insert (index 1, generation 2) and INPUT the sixth (index 5, generation
+# 6; harland kernel cap/table.ritz, and the boot-gate test
 # test_cap_policy.ritz holds the same contract).
+const INIT_DISPLAY_HANDLE: i64 = (2 << 32) | 1
 const INIT_INPUT_HANDLE: i64 = (6 << 32) | 5
 const CAP_RIGHT_READ: i64 = 1
+const CAP_RIGHT_WRITE: i64 = 2
+
+# What the unlock client may do: draw the prompt on the frame and read the
+# passphrase from the keyboard. Reduced copies, revoked when it exits.
+const UNLOCK_DISPLAY_RIGHTS: i64 = CAP_RIGHT_READ | CAP_RIGHT_WRITE
+const UNLOCK_INPUT_RIGHTS: i64 = CAP_RIGHT_READ
+
+# The unlock client, installed in the initramfs beside init.
+const UNLOCK_CLIENT: StrView = "/bin/unlock"
 
 # Spawn `path` with `args` (args[0] is the program's name) and wait for it.
 fn spawn_and_wait(path: StrView, args: Span<StrView>) -> Result<i32, Errno>
@@ -38,20 +51,107 @@ fn run_alone(path: StrView) -> Result<i32, Errno>
     let args: [1]StrView = [path]
     spawn_and_wait(path, @args)
 
-# Start the display server and give it the input device. It is the one
-# process besides init that reads the keyboard, so init passes the bootstrap
-# INPUT capability here; ambient inheritance deliberately omits it and no
-# other child gets it. The server opens the frame before its first poll, and
-# init's grant follows the spawn on the same CPU.
+# Start the display server with the frame and the input device. It is the
+# one process besides init that reads the keyboard and the one that owns the
+# screen, so init grants both capabilities explicitly rather than relying on
+# ambient DISPLAY inheritance, and no other child is granted INPUT. The
+# server opens the frame before its first poll, and init's grants follow the
+# spawn on the same CPU.
 fn start_display_server(path: StrView) -> Result<Child, Errno>
     let args: [1]StrView = [path]
     let cmd: Command = command(path, @args)
     let child: Child = cmd.spawn()?
-    let granted: i64 = syscall3(
+    let display: i64 = syscall3(
+        SYS_CAP_GRANT, INIT_DISPLAY_HANDLE, child.pid() as i64,
+        CAP_RIGHT_READ | CAP_RIGHT_WRITE)
+    if display < 0
+        print("[init_prism] display capability grant failed ({display})\n")
+    let input: i64 = syscall3(
         SYS_CAP_GRANT, INIT_INPUT_HANDLE, child.pid() as i64, CAP_RIGHT_READ)
-    if granted < 0
-        print("[init_prism] input capability grant failed ({granted})\n")
+    if input < 0
+        print("[init_prism] input capability grant failed ({input})\n")
     Ok(child)
+
+# A reduced handle made from init's `source` capability, or the kernel's
+# refusal. A derived handle has the source type and object and no more than
+# `rights`, so it can be granted without handing over the bootstrap handle.
+fn derive_cap(source: i64, rights: i64) -> Result<i64, Errno>
+    let derived: i64 = syscall2(SYS_CAP_DERIVE, source, rights)
+    if derived < 0
+        return Err(errno_from_raw(derived as i32))
+    Ok(derived)
+
+# The two capabilities the unlock client runs with. They are derived copies
+# of init's DISPLAY and INPUT handles, so revoking them after the client
+# exits revokes exactly what the client was given.
+struct UnlockCaps
+    display: i64
+    input: i64
+
+fn derive_unlock_caps() -> Result<UnlockCaps, Errno>
+    let display: i64 = derive_cap(INIT_DISPLAY_HANDLE, UNLOCK_DISPLAY_RIGHTS)?
+    match derive_cap(INIT_INPUT_HANDLE, UNLOCK_INPUT_RIGHTS)
+        Ok(input) => Ok(UnlockCaps { display: display, input: input })
+        Err(e) =>
+            syscall1(SYS_CAP_REVOKE, display)
+            Err(e)
+
+fn revoke_unlock_caps(caps: @UnlockCaps)
+    syscall1(SYS_CAP_REVOKE, caps.display)
+    syscall1(SYS_CAP_REVOKE, caps.input)
+
+# Give the spawned unlock client `caps`. Nothing else is granted: it holds
+# no spawn, namespace, IPC or power authority while it prompts.
+fn grant_unlock_caps(caps: @UnlockCaps, pid: i32) -> Result<(), Errno>
+    let display: i64 = syscall3(
+        SYS_CAP_GRANT, caps.display, pid as i64, UNLOCK_DISPLAY_RIGHTS)
+    if display < 0
+        return Err(errno_from_raw(display as i32))
+    let input: i64 = syscall3(
+        SYS_CAP_GRANT, caps.input, pid as i64, UNLOCK_INPUT_RIGHTS)
+    if input < 0
+        return Err(errno_from_raw(input as i32))
+    Ok(())
+
+# Why the unlock stage stopped before the mount request.
+enum UnlockError
+    Caps(Errno)                 # a reduced DISPLAY or INPUT handle failed
+    Spawn(Errno)                # the client did not start or could not be waited
+    Client(i32)                 # the client exited with this status
+
+# Run the unlock client with DISPLAY and INPUT and revoke both when it
+# exits. The client maps the frame and reads the keyboard itself; init never
+# sees the passphrase and the client never holds the volume key after it
+# says so.
+fn unlock_stage() -> Result<(), UnlockError>
+    let caps: UnlockCaps = match derive_unlock_caps()
+        Ok(c) => c
+        Err(e) => return Err(UnlockError.Caps(e))
+    defer revoke_unlock_caps(@caps)
+
+    let args: [1]StrView = [UNLOCK_CLIENT]
+    let cmd: Command = command(UNLOCK_CLIENT, @args)
+    var child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(e) => return Err(UnlockError.Spawn(e))
+    match grant_unlock_caps(@caps, child.pid())
+        Ok(_) => pass
+        Err(e) => return Err(UnlockError.Caps(e))
+    match child.wait()
+        Ok(code) =>
+            if code == 0
+                Ok(())
+            else
+                Err(UnlockError.Client(code))
+        Err(e) => Err(UnlockError.Spawn(e))
+
+# Ask the kernel to attach the volume the unlock client keyed and load its
+# Goliath image before anything reads the filesystem. The mount syscall
+# arrives with E1's deferred mount (#5601); until it does, the request fails
+# closed so this path never starts the compositor without a filesystem
+# behind it.
+fn request_mount() -> Result<(), Errno>
+    Err(Errno.NoSys)
 
 # mode=shell: the graphics demo, resolvd, then rzsh on the console. init
 # returns rzsh's status when it exits, which powers the machine off.
@@ -98,6 +198,33 @@ pub fn prism_mode() -> i32
                 Err(e) => print("[init_prism] lost /bin/prism_session (errno {e.code()})\n")
         Err(e) => print("[init_prism] failed to run /bin/prism_session (errno {e.code()})\n")
     stay_alive()
+
+# mode=unlock: the FDE boot order (docs/FULL_DISK_ENCRYPTION.md "Unlock,
+# and why it comes before Prism"). The unlock client runs first with the
+# frame and the keyboard; the mount request follows, and only after it
+# succeeds does the Prism session start. A failure halts before the
+# compositor, so a locked or unmounted volume never reaches a session.
+pub fn unlock_mode() -> i32
+    print("\n[init_unlock] unlocking the storage volume...\n")
+    match unlock_stage()
+        Ok(_) => pass
+        Err(failure) =>
+            match failure
+                Caps(e) =>
+                    print("[init_unlock] no capability for the unlock client (errno {e.code()})\n")
+                Spawn(e) =>
+                    print("[init_unlock] /bin/unlock did not run (errno {e.code()})\n")
+                Client(code) =>
+                    print("[init_unlock] unlock client exited {code}; volume stays locked\n")
+            return 1
+
+    match request_mount()
+        Ok(_) => pass
+        Err(e) =>
+            print("[init_unlock] the filesystem did not mount (errno {e.code()}); halting\n")
+            return 1
+
+    prism_mode()
 
 # run=PATH [ARG...]: run the one program, print its status on the fixed line
 # `[init] run PATH exited N` a boot script reads, and return it, which powers

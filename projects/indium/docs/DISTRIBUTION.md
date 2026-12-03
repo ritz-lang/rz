@@ -1028,6 +1028,7 @@ Init arguments (after `--`), read by indium's `init`:
 | (none) | the Tier-1 suite, as `mode=test`: every boot script that does not yet write a line boots `/bin/init` and expects it |
 | `mode=shell` | rzsh on the console (`init_interactive`'s behaviour) |
 | `mode=prism` | start `/bin/prism_session` and stay alive (`init_prism`'s behaviour) |
+| `mode=unlock` | run the unlock client with DISPLAY and INPUT, request the filesystem mount, then start `/bin/prism_session`; a failed unlock or mount halts |
 | `mode=test suite=NAME` | run the suite (`tier1`, or `all`); print the summary; power off |
 | `run=PATH [ARG...]` | spawn `PATH` with the remaining arguments, print `[init] run PATH exited N`, power off |
 
@@ -1043,6 +1044,7 @@ Examples:
 ```
 -- mode=prism                                  # make prism
 -- mode=shell                                  # make shell
+-- mode=unlock                                 # make unlock-image (FDE boot order)
 boot-test klog-dump smp-user -- mode=test suite=tier1
 -- run=/test/tcp_test
 -- run=/bin/ritz1_bootstrap /src/rz/projects/indium/test/fixtures/hello.ritz -o /tmp/hello.ll

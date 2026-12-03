@@ -35,6 +35,7 @@ What the ticket asks for, and what these pin:
 
 The paths below are spelled out so smoke-plan.sh maps a diff that touches
 projects/indium/Makefile, projects/indium/user/init_modes.ritz,
+projects/indium/user/boot_mode.ritz,
 projects/indium/tools/indium_build.py, projects/indium/ritz.toml,
 projects/indium/tools/test_prism_boot.sh,
 projects/indium/tools/prism_frame.py or
@@ -67,6 +68,7 @@ import indium_build  # noqa: E402
 
 MAKEFILE = INDIUM / "Makefile"
 INIT = INDIUM / "user" / "init_modes.ritz"
+BOOT_MODE = INDIUM / "user" / "boot_mode.ritz"
 BOOT_SCRIPT = INDIUM / "tools" / "test_prism_boot.sh"
 FRAME_TOOL = INDIUM / "tools" / "prism_frame.py"
 README = INDIUM / "README.md"
@@ -256,6 +258,95 @@ def test_init_prism_runs_bin_rz_version_before_starting_prism():
     assert call_at != -1 and session_at != -1, source
     assert call_at < session_at, "rz --version must finish before prism_session starts"
     assert "stay_alive" in source, source
+
+
+# --------------------------------------------------------------------------
+# Unlock mode: the FDE boot order (AGAST #5605)
+# --------------------------------------------------------------------------
+
+
+def _unlock_mode() -> str:
+    """init_modes.ritz's unlock_mode, from its signature to the next
+    top-level item."""
+    text = INIT.read_text()
+    start = text.index("pub fn unlock_mode()")
+    end = text.find("\n# ", start)
+    return text[start:end if end != -1 else len(text)]
+
+
+def _unlock_stage() -> str:
+    """init_modes.ritz's unlock_stage, from its signature to the next
+    top-level item."""
+    text = INIT.read_text()
+    start = text.index("fn unlock_stage()")
+    end = text.find("\n# ", start)
+    return text[start:end if end != -1 else len(text)]
+
+
+@pytest.mark.unit
+def test_unlock_mode_unlocks_then_mounts_then_starts_the_session():
+    """AGAST #5605: the boot order is the unlock client, the mount request,
+    then the compositor. Only a successful stage and mount reaches
+    prism_mode; either failure returns without starting a session."""
+    source = _unlock_mode()
+    stage_at = source.find("unlock_stage()")
+    mount_at = source.find("request_mount()")
+    prism_at = source.find("prism_mode()")
+    assert -1 not in (stage_at, mount_at, prism_at), source
+    assert stage_at < mount_at < prism_at, source
+    assert source.count("return 1") >= 2, source
+
+
+@pytest.mark.unit
+def test_unlock_stage_grants_display_and_input_and_revokes_both():
+    """AGAST #5605: DISPLAY (to draw the prompt) and INPUT (to read the
+    passphrase) are reduced copies granted to the client alone, and both are
+    revoked when it exits. No other authority is handed over."""
+    stage = _unlock_stage()
+    module = INIT.read_text()
+    assert "derive_unlock_caps()" in stage, stage
+    assert "grant_unlock_caps(" in stage, stage
+    assert "child.wait()" in stage, stage
+    assert "defer revoke_unlock_caps(" in stage, stage
+    assert "SYS_CAP_DERIVE" in module and "SYS_CAP_REVOKE" in module, module
+    assert "INIT_DISPLAY_HANDLE" in module and "INIT_INPUT_HANDLE" in module
+    assert '"/bin/unlock"' in module, module
+
+
+@pytest.mark.unit
+def test_the_display_server_is_granted_display_and_input_explicitly():
+    """Prism M0.3: init hands prismd DISPLAY and INPUT; neither rides on
+    ambient inheritance (AGAST #5550)."""
+    module = INIT.read_text()
+    start = module.index("fn start_display_server(")
+    end = module.find("\n# ", start)
+    source = module[start:end if end != -1 else len(module)]
+    assert source.count("SYS_CAP_GRANT") == 2, source
+    assert "INIT_DISPLAY_HANDLE" in source and "INIT_INPUT_HANDLE" in source
+
+
+@pytest.mark.unit
+def test_prism_and_shell_modes_skip_the_unlock_stage():
+    """AGAST #5605: the serial/no-disk paths boot mode=prism or mode=shell
+    and skip the unlock stage. Only mode=unlock chooses it."""
+    module = INIT.read_text()
+    shell = module[module.index("pub fn shell_mode()"):module.index("pub fn prism_mode()")]
+    assert "unlock_stage" not in shell, shell
+    assert "unlock_stage" not in _prism_mode()
+    assert 'name.eq("unlock")' in BOOT_MODE.read_text()
+    assert "Unlock => unlock_mode()" in (INDIUM / "user" / "init.ritz").read_text()
+
+
+@pytest.mark.integration
+def test_unlock_boot_volume_boots_the_one_image_in_unlock_mode():
+    """AGAST #5605: the FDE boot volume differs from prism only in its
+    command line, so the E2 boot gate adds an encrypted disk, not a second
+    image."""
+    r = _make("build/boot/unlock", force=True)
+    assert r.returncode == 0, r.stderr
+    link = "ln -sfr build/indium-initramfs.tar build/boot/unlock/harland/initramfs.tar"
+    assert link in r.stdout, r.stdout
+    assert "'-- mode=unlock' > build/boot/unlock/harland/cmdline" in r.stdout, r.stdout
 
 
 def _image() -> dict:

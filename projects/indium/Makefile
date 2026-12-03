@@ -24,8 +24,13 @@ INDIUM_TAR = $(BUILD_DIR)/indium-initramfs.tar
 BOOT_VOLUMES = $(BUILD_DIR)/boot
 SHELL_BOOT = $(BOOT_VOLUMES)/shell
 PRISM_BOOT = $(BOOT_VOLUMES)/prism
+# The FDE boot order: the unlock client, the mount request, then the Prism
+# session (docs/FULL_DISK_ENCRYPTION.md "Unlock, and why it comes before
+# Prism"). An encrypted storage disk is added by the E2 boot gate.
+UNLOCK_BOOT = $(BOOT_VOLUMES)/unlock
 CMDLINE_shell ?= -- mode=shell
 CMDLINE_prism ?= -- mode=prism
+CMDLINE_unlock ?= -- mode=unlock
 
 # The dev-box layer (AGAST #5384): what a person at the rzsh prompt needs to
 # build and run a program on the guest. The toolchain ELFs ship by the
@@ -161,7 +166,7 @@ RZ_TIMING_ORIGIN := $(shell python3 $(CURDIR)/tools/phase.py origin)
 endif
 export RZ_TIMING_ORIGIN
 
-.PHONY: all clean compiler kernel userspace initramfs-bin iso run run-iso run-uefi image shell shell-image devbox-smoke rdb-smoke prism prism-image debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu help
+.PHONY: all clean compiler kernel userspace initramfs-bin iso run run-iso run-uefi image shell shell-image devbox-smoke rdb-smoke prism prism-image unlock-image debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu help
 
 all: iso
 
@@ -369,7 +374,8 @@ image: $(INDIUM_TAR)
 # under BOOT_VOLUMES, so a volume passed in at another path still builds.
 $(SHELL_BOOT): MODE = shell
 $(PRISM_BOOT): MODE = prism
-$(SHELL_BOOT) $(PRISM_BOOT): kernel $(INDIUM_TAR) FORCE
+$(UNLOCK_BOOT): MODE = unlock
+$(SHELL_BOOT) $(PRISM_BOOT) $(UNLOCK_BOOT): kernel $(INDIUM_TAR) FORCE
 	@mkdir -p $@/EFI/BOOT $@/harland
 	ln -sfr $(BOOTLOADER) $@/EFI/BOOT/BOOTX64.EFI
 	ln -sfr $(KERNEL_ELF) $@/harland/kernel.elf
@@ -383,6 +389,8 @@ FORCE:
 shell-image: $(SHELL_BOOT) $(SHELL_STORAGE)
 
 prism-image: $(PRISM_BOOT)
+
+unlock-image: $(UNLOCK_BOOT)
 
 # The shell target's QEMU argv, without its serial port or display (AGAST
 # #5086): `shell` puts COM1 on the terminal, and `make print-shell-qemu`
@@ -535,6 +543,7 @@ help:
 	@echo "  image       - Build the one Indium initramfs every mode boots"
 	@echo "  shell-image - Build the image, the shell's boot volume (-- mode=shell) and its Goliath disk"
 	@echo "  prism-image - Build the image and Prism's boot volume (-- mode=prism)"
+	@echo "  unlock-image - Build the image and the FDE boot volume (-- mode=unlock)"
 	@echo "  ec2-disk    - Create EC2-compatible UEFI disk (GPT + ESP), rootless"
 	@echo "  ec2-boot    - Boot it once on a t3.micro, save the serial log (iac/run.sh)"
 	@echo ""
