@@ -1,7 +1,7 @@
 # Full disk encryption
 
-Status: design. Decisions marked *recommended* are the defaults this
-document builds on; the ones still open are listed at the end.
+Status: design; decisions accepted 2026-12-03 and recorded at the end.
+The milestones E0–E5 are tracked under AGAST epic #5592.
 
 Full disk encryption (FDE) makes the storage volume unreadable without the
 user's secret. It sits **below Goliath**, at the block layer, so the
@@ -129,8 +129,9 @@ checked against the device size before it is used.
 
 ## Cipher
 
-*Recommended:* **ChaCha20** for the payload, because `cryptosec` has it
-and it needs no SIMD state, which the Harland kernel does not yet save.
+**ChaCha20** is the v1 payload cipher, because `cryptosec` has it and it
+needs no SIMD state, which the Harland kernel does not yet save. XTS is
+added as a second cipher id once E4.3 saves that state.
 
 - Key: 32 bytes. Nonce: 12 bytes, a 4-byte random volume id from the
   header followed by the 8-byte big-endian sector number. Counter starts
@@ -179,11 +180,11 @@ The alternative is a prompt in the UEFI loader with the derived key
 handed through the boot ABI. It keeps the kernel's boot order unchanged,
 but puts Argon2id in the loader and the key in a boot page, and it buys
 little: an attacker who can replace the loader can replace the kernel
-too. *Recommended:* userspace unlock with deferred mount.
+too. The decision is userspace unlock with deferred mount.
 
 ### One secret or two
 
-*Recommended for v1:* two independent secrets — a disk passphrase typed
+Two independent secrets in v1 — a disk passphrase typed
 at boot and a login password typed at the greeter. They have different
 lifetimes and different consequences if captured, and the session model
 stays honest: unlocking the disk does not silently authenticate a
@@ -230,7 +231,7 @@ context, with no allocation and a 16 KiB stack.
 | Harland kernel | A block layer with the crypt wrapper and deferred mount | FDE below Goliath; `kfs_init` after unlock |
 | Harland sys/ABI | `CAP_TYPE_BLOCK` plus `BlockKeyInstall` / `BlockKeyWipe` | The key moves by syscall, never on a channel or argv |
 | Harland kernel | Zeroization that survives the optimizer | Key hygiene |
-| Harland kernel | SIMD state save (optional, for XTS) | AES-NI becomes usable |
+| Harland kernel | SIMD state save (E4.3) | XMM/YMM survive a context switch; AES-NI becomes usable |
 | Indium | An unlock mode between kernel and `prismd`, with explicit DISPLAY/INPUT grants | Pre-desktop prompt |
 | Indium | A formatter and a known-key test image | QEMU boot gate |
 | Goliath 2 | The Merkle tree | Integrity; Goliath 1 plus FDE is confidentiality only |
@@ -243,28 +244,29 @@ context, with no allocation and a 16 KiB stack.
 | **E1** | The crypt block layer, header and keyslots, key install/wipe, deferred mount | A RAM disk and a host file encrypt and read back; a wrong key, torn header, corrupt slot and truncated device each fail with a named error |
 | **E2** | The unlock client and the boot order | `make fde` boots an encrypted volume to `rzsh`; a wrong passphrase halts cleanly |
 | **E3** | Format and keyslot management | Create with a passphrase, add a key file and a recovery code, change and remove them |
-| **E4** | Performance | The bench meets its budget in CI; XTS measured once SIMD state is saved |
+| **E4** | Performance and the XTS path | The bench meets its budget in CI; SIMD state is saved (E4.3); XTS is measured against ChaCha20 |
 | **E5** | Integrity and lifecycle | Goliath 2 detects a flipped ciphertext byte as corruption; lock wipes the key and re-unlock recovers |
 
 E0 is first because nothing below it compiles into the kernel today.
 
-## Open decisions
+## Decisions (accepted 2026-12-03)
 
-1. **Scope.** *Recommended:* encrypt the data volume only; the ESP keeps
-   the loader, kernel and initramfs, which are public artifacts and must
-   be protected by a signature, not by secrecy. Encrypting the boot image
-   needs a loader prompt and a decrypt of `kernel.elf` before handoff.
-2. **Unlock placement.** *Recommended:* userspace unlock before `prismd`;
-   the loader alternative is above.
-3. **Secrets.** *Recommended:* two secrets in v1 (disk and login), with
-   one-secret unification as a later setting.
-4. **Cipher.** *Recommended:* ChaCha20 now, AES-256-XTS when the kernel
-   can use AES-NI. Adiantum is the third option if we want tweakable
-   encryption without AES.
-5. **Integrity.** *Recommended:* rely on Goliath 2's Merkle tree rather
-   than adding per-sector AEAD. Per-sector AEAD is independent of the
-   filesystem but costs 0.4% (4 KiB) to 3% (512 B) of space and a second
-   authentication pass.
-6. **Recovery.** *Recommended:* a recovery-key slot at format time. The
-   alternative to a recovery code is permanent data loss when the
-   passphrase is forgotten; there is no key escrow.
+1. **Scope:** encrypt the data volume only; the ESP keeps the loader,
+   kernel and initramfs, which are public artifacts protected by a
+   signature, not by secrecy. Encrypting the boot image needs a loader
+   prompt and a decrypt of `kernel.elf` before handoff, and is out of
+   scope.
+2. **Unlock placement:** userspace unlock before `prismd`; the loader
+   alternative is rejected.
+3. **Secrets:** two secrets in v1 (disk and login), with one-secret
+   unification as a later setting.
+4. **Cipher:** ChaCha20 now; AES-256-XTS once the kernel can use AES-NI.
+   Adiantum is the third option if we want tweakable encryption without
+   AES.
+5. **Integrity:** rely on Goliath 2's Merkle tree rather than adding
+   per-sector AEAD. Per-sector AEAD is independent of the filesystem but
+   costs 0.4% (4 KiB) to 3% (512 B) of space and a second authentication
+   pass.
+6. **Recovery:** a recovery-key slot at format time. The alternative to a
+   recovery code is permanent data loss when the passphrase is forgotten;
+   there is no key escrow.
