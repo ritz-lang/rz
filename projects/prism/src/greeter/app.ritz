@@ -1,0 +1,97 @@
+# The greeter's driver: keys in, and the hand-off out.
+#
+# The greeter holds no spawn authority. When the password is accepted it
+# asks prism-session to begin the session, releases its channels, and
+# returns HandedOff; the caller exits on that, so the greeter's process is
+# gone before the session's first process exists. The session endpoint is a
+# trait so the host tests drive every path against a mock.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import greeter.core { AuthOutcome, Greeter, KeyOutcome }
+import input.key_event { KeyBytes, key_bytes, keycode }
+import protocol.event { KeyCode, Modifiers }
+
+# Why the auth channel could not carry the check or the hand-off.
+pub enum PortError
+    Send        # the message did not leave
+    Receive     # no answer arrived
+    Closed      # the other end is gone
+
+# prism-session's side of the auth channel, as the greeter uses it. A real
+# port sends one protocol message and waits for the reply; a test port
+# answers directly.
+pub trait SessionPort
+    # Check `password`; Ok(false) is a wrong password, Err is the channel.
+    fn authenticate(self: @&Self, password: StrView) -> Result<bool, PortError>
+    # Tell prism-session to start the session for the accepted account.
+    fn begin_session(self: @&Self) -> Result<(), PortError>
+    # Release the display and auth connections.
+    fn close(self: @&Self) -> Result<(), PortError>
+
+# What a key record says about the key. A repeat is a held key, not a
+# second press; a release types nothing.
+pub enum KeyAction
+    Press
+    Repeat
+    Release
+
+# One key record from the display channel.
+pub struct KeyInput
+    code: u16
+    mods: Modifiers
+    action: KeyAction
+
+# What a key did to the greeter's life.
+pub enum Greeting
+    Running
+    HandedOff   # the session was told to begin: the caller exits
+
+# One byte from the display channel. Enter asks the session to check the
+# password; a refusal stays on the form, an acceptance hands off and closes.
+pub fn greet_key<S: SessionPort>(
+    g: @&Greeter, session: @&S, b: u8
+) -> Result<Greeting, PortError>
+    match g.key(b)
+        KeyOutcome.Ignored => Ok(Greeting.Running)
+        KeyOutcome.Redraw => Ok(Greeting.Running)
+        KeyOutcome.Submit => hand_off(g, session)
+
+# The password check and the hand-off. The secret is wiped whether the
+# session accepts, refuses, or cannot answer.
+fn hand_off<S: SessionPort>(g: @&Greeter, session: @&S) -> Result<Greeting, PortError>
+    let checked: Result<bool, PortError> = session.authenticate(g.password())
+    let ok: bool = match checked
+        Ok(answer) => answer
+        Err(e) =>
+            g.discard_password()
+            return Err(e)
+    match g.auth_result(ok)
+        AuthOutcome.Ignored => Ok(Greeting.Running)
+        AuthOutcome.Denied => Ok(Greeting.Running)
+        AuthOutcome.Opened =>
+            session.begin_session()?
+            session.close()?
+            Ok(Greeting.HandedOff)
+
+# One key event from the display channel. A repeat or a release types
+# nothing; a press types the bytes its key sends.
+pub fn greet_event<S: SessionPort>(
+    g: @&Greeter, session: @&S, input: KeyInput
+) -> Result<Greeting, PortError>
+    match input.action
+        KeyAction.Press => pass
+        KeyAction.Repeat => return Ok(Greeting.Running)
+        KeyAction.Release => return Ok(Greeting.Running)
+    let named: Option<KeyCode> = keycode(input.code)
+    let key: KeyCode = match named
+        Some(k) => k
+        None => return Ok(Greeting.Running)
+    let bytes: KeyBytes = key_bytes(key, input.mods)
+    for i in 0..bytes.len
+        let outcome: Greeting = greet_key(g, session, bytes.bytes[i])?
+        if outcome == Greeting.HandedOff
+            return Ok(Greeting.HandedOff)
+    Ok(Greeting.Running)

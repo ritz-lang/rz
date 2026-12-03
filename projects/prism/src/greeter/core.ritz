@@ -1,0 +1,289 @@
+# The greeter's state and its painted frame.
+#
+# The greeter shows the splash, then the login form, and paints both at the
+# size the display server configures: no fixed resolution, no scaling. It
+# does no I/O and holds no session authority; app.ritz drives it from the
+# display channel and the auth channel. The password lives here only until
+# the session has answered for it.
+
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+
+import backend.scanout { Scanout }
+import session.font { Face, face_for }
+import session.heading { HEAD_H, HEAD_W, head_coverage }
+import types.rect { Rect }
+
+# The splash fill.
+pub const SPLASH: u32 = 0x001B3A4B
+# The bar across the splash.
+pub const ACCENT: u32 = 0x007EC8E3
+# Glyph colour.
+pub const INK: u32 = 0x00E8EEF2
+
+const MAX_EDGE: i64 = 8192
+const PASS_MAX: i64 = 32
+# The bytes a terminal's backspace key sends, and the first printable byte.
+const KEY_BS: u8 = 0x08
+const KEY_DEL: u8 = 0x7F
+const FIRST_PRINTABLE: u8 = 32
+const BAR_H: i64 = 4
+const WORD_GAP: i64 = 8
+const PASSWORD_ROW: i64 = 2
+const DENIED_ROW: i64 = 4
+# The form's width in cells: the password label is its widest fixed line.
+const FORM_COLS: i64 = 8
+const LOGIN_ROWS: i64 = 5
+# Where the masks begin: one cell past the password label.
+const MASK_COL: i64 = FORM_COLS + 1
+
+const ACCOUNT: StrView = "harland"
+const PASSWORD_LABEL: StrView = "password"
+const DENIED_LABEL: StrView = "denied"
+
+# The screen that is up.
+pub enum Phase
+    Splash
+    Login
+    Exiting
+
+# What one key did to the greeter.
+pub enum KeyOutcome
+    Ignored
+    Redraw
+    Submit      # Enter on the login: the password must be checked
+
+# What the session's answer did to the greeter.
+pub enum AuthOutcome
+    Ignored     # no login is up
+    Denied      # wrong password: the form stays and says so
+    Opened      # accepted: begin-session is next, then exit
+
+# The password as it is typed. Wiped once the session has answered.
+struct Secret
+    bytes: [PASS_MAX]u8
+    len: i64
+
+impl Secret
+    # Append `b`; false when the field is full.
+    fn push(self: @&Secret, b: u8) -> bool
+        if self.len >= PASS_MAX
+            return false
+        self.bytes[self.len] = b
+        self.len += 1
+        true
+
+    # Drop the last byte; false when there is none.
+    fn pop(self: @&Secret) -> bool
+        if self.len == 0
+            return false
+        self.len -= 1
+        true
+
+    fn wipe(self: @&Secret)
+        let all: Span<u8> = @self.bytes
+        all.secure_zero()
+        self.len = 0
+
+# The greeter one display surface shows.
+pub struct Greeter
+    phase: Phase
+    width: i64
+    height: i64
+    pass: Secret
+    denied: bool
+
+impl Greeter
+    # A greeter for a width-by-height output, showing the splash.
+    pub fn new(width: i64, height: i64) -> Greeter
+        Greeter {
+            phase: Phase.Splash,
+            width: clamp(width, 1, MAX_EDGE),
+            height: clamp(height, 1, MAX_EDGE),
+            pass: Secret { bytes: [0; PASS_MAX], len: 0 },
+            denied: false,
+        }
+
+    # The configured output width in pixels.
+    pub fn width(self: @Greeter) -> i64
+        self.width
+
+    # The configured output height in pixels.
+    pub fn height(self: @Greeter) -> i64
+        self.height
+
+    # The screen that is up.
+    pub fn phase(self: @Greeter) -> Phase
+        self.phase
+
+    # The output's native size, from the display server's Configure.
+    pub fn configure(self: @&Greeter, width: i64, height: i64)
+        self.width = clamp(width, 1, MAX_EDGE)
+        self.height = clamp(height, 1, MAX_EDGE)
+
+    # Leave the splash for the login form.
+    pub fn show_login(self: @&Greeter)
+        self.phase = Phase.Login
+        self.denied = false
+
+    # One byte from the keyboard. On the splash nothing is typed; on the
+    # login a visible byte is masked, backspace rubs out the last one, and
+    # Enter asks for the check.
+    pub fn key(self: @&Greeter, b: u8) -> KeyOutcome
+        match self.phase
+            Splash => KeyOutcome.Ignored
+            Exiting => KeyOutcome.Ignored
+            Login =>
+                if b == '\r' or b == '\n'
+                    return KeyOutcome.Submit
+                if b == KEY_DEL or b == KEY_BS
+                    if self.pass.pop()
+                        return KeyOutcome.Redraw
+                    return KeyOutcome.Ignored
+                if b < FIRST_PRINTABLE
+                    return KeyOutcome.Ignored
+                if self.pass.push(b)
+                    return KeyOutcome.Redraw
+                KeyOutcome.Ignored
+
+    # The bytes typed since the last wipe.
+    pub fn password(self: @Greeter) -> StrView
+        let all: Span<u8> = @self.pass.bytes
+        all.slice(0, self.pass.len).as_strview()
+
+    # Whether the last check denied the password.
+    pub fn denied(self: @Greeter) -> bool
+        self.denied
+
+    # The session's answer to the password: a denial keeps the form up and
+    # records the message, an acceptance ends the greeter's work. The secret
+    # is wiped either way, and an answer after the hand-off is ignored.
+    pub fn auth_result(self: @&Greeter, ok: bool) -> AuthOutcome
+        if self.phase != Phase.Login
+            return AuthOutcome.Ignored
+        self.pass.wipe()
+        if ok
+            self.phase = Phase.Exiting
+            return AuthOutcome.Opened
+        self.denied = true
+        AuthOutcome.Denied
+
+    # Drop the typed bytes without an answer, for an auth-channel failure.
+    pub fn discard_password(self: @&Greeter)
+        self.pass.wipe()
+
+# Bring `out` up to date with the greeter. Every frame is a full frame: the
+# output is the greeter's alone while it is up. A free function because a
+# method can't be generic.
+pub fn paint<S: Scanout>(g: @Greeter, out: @&S)
+    match g.phase
+        Splash => paint_splash(g, out)
+        Login => paint_login(g, out)
+        Exiting => pass
+
+# The splash: the brand fill, the bar at half height, and the word above it.
+fn paint_splash<S: Scanout>(g: @Greeter, out: @&S)
+    fill_surface(out, SPLASH)
+    let bar_y: i64 = g.height / 2
+    out.fill_rect(0, bar_y, g.width, BAR_H, ACCENT)
+    let word: Rect = splash_word_origin(g.width, g.height)
+    paint_heading(out, word.left() as i64, word.top() as i64)
+
+# The login: the same brand fill and word, with the form beneath it.
+fn paint_login<S: Scanout>(g: @Greeter, out: @&S)
+    fill_surface(out, SPLASH)
+    let form: Rect = login_origin(g.width, g.height)
+    let word: Rect = login_word_origin(g.width, g.height)
+    paint_heading(out, word.left() as i64, word.top() as i64)
+    let face: Face = face_for(g.width)
+    let x: i64 = form.left() as i64
+    let y: i64 = form.top() as i64
+    paint_run(out, face, x, y, ACCOUNT)
+    let row_y: i64 = y + PASSWORD_ROW * face.cell_h()
+    paint_run(out, face, x, row_y, PASSWORD_LABEL)
+    paint_masks(out, face, x + MASK_COL * face.cell_w(), row_y, g.pass.len)
+    if g.denied
+        paint_run(out, face, x, y + DENIED_ROW * face.cell_h(), DENIED_LABEL)
+
+fn fill_surface<S: Scanout>(out: @&S, rgb: u32)
+    out.fill_rect(0, 0, out.width(), out.height(), rgb)
+
+# `text` in `face`, one cell per byte, at screen (x, y).
+fn paint_run<S: Scanout>(out: @&S, face: Face, x: i64, y: i64, text: StrView)
+    let cw: i64 = face.cell_w()
+    for i in 0..text.len()
+        paint_glyph(out, face, x + i * cw, y, text.get(i))
+
+# `count` masks, as the login shows a typed password.
+fn paint_masks<S: Scanout>(out: @&S, face: Face, x: i64, y: i64, count: i64)
+    let cw: i64 = face.cell_w()
+    for i in 0..count
+        paint_glyph(out, face, x + i * cw, y, '*')
+
+# `c`'s ink at screen (x, y), over the splash.
+fn paint_glyph<S: Scanout>(out: @&S, face: Face, x: i64, y: i64, c: u8)
+    let cw: i64 = face.cell_w()
+    let ch: i64 = face.cell_h()
+    for gy in 0..ch
+        for gx in 0..cw
+            let a: u8 = face.coverage(c, gx, gy)
+            if a != 0
+                out.put(x + gx, y + gy, blend(SPLASH, INK, a))
+
+# The stacked word at screen (x0, y0), one coverage pixel per screen pixel.
+fn paint_heading<S: Scanout>(out: @&S, x0: i64, y0: i64)
+    for gy in 0..HEAD_H
+        for gx in 0..HEAD_W
+            let a: u8 = head_coverage(gx, gy)
+            if a != 0
+                out.put(x0 + gx, y0 + gy, blend(SPLASH, INK, a))
+
+# The login form's rect on a width-by-height output: a fixed-width block
+# centred horizontally, with the word and form centred vertically as one
+# block.
+pub fn login_origin(width: i64, height: i64) -> Rect
+    let w: i64 = clamp(width, 1, MAX_EDGE)
+    let h: i64 = clamp(height, 1, MAX_EDGE)
+    let face: Face = face_for(w)
+    let form_w: i64 = FORM_COLS * face.cell_w()
+    let form_h: i64 = LOGIN_ROWS * face.cell_h()
+    let block_h: i64 = HEAD_H + WORD_GAP + form_h
+    let top: i64 = clamp((h - block_h) / 2, 0, MAX_EDGE)
+    let x: i64 = clamp((w - form_w) / 2, 0, MAX_EDGE)
+    let y: i64 = clamp(top + HEAD_H + WORD_GAP, 0, MAX_EDGE)
+    Rect.new(x as i32, y as i32, form_w as u32, form_h as u32)
+
+# The word's rect on the login surface, centred above the form.
+fn login_word_origin(width: i64, height: i64) -> Rect
+    let w: i64 = clamp(width, 1, MAX_EDGE)
+    let form: Rect = login_origin(w, height)
+    let x: i64 = clamp((w - HEAD_W) / 2, 0, MAX_EDGE)
+    let y: i64 = clamp(form.top() as i64 - HEAD_H - WORD_GAP, 0, MAX_EDGE)
+    Rect.new(x as i32, y as i32, HEAD_W as u32, HEAD_H as u32)
+
+# The word's rect on the splash, centred above the bar.
+pub fn splash_word_origin(width: i64, height: i64) -> Rect
+    let w: i64 = clamp(width, 1, MAX_EDGE)
+    let h: i64 = clamp(height, 1, MAX_EDGE)
+    let bar_y: i64 = h / 2
+    let x: i64 = clamp((w - HEAD_W) / 2, 0, MAX_EDGE)
+    let y: i64 = clamp(bar_y - HEAD_H - WORD_GAP, 0, MAX_EDGE)
+    Rect.new(x as i32, y as i32, HEAD_W as u32, HEAD_H as u32)
+
+fn clamp(n: i64, lo: i64, hi: i64) -> i64
+    if n < lo
+        return lo
+    if n > hi
+        return hi
+    n
+
+# `fg` at coverage `a` (0 blank, 255 ink) over `bg`, both 0x00RRGGBB.
+fn blend(bg: u32, fg: u32, a: u8) -> u32
+    if a == 255
+        return fg
+    let w: u32 = a as u32
+    let iw: u32 = 255 - w
+    let r: u32 = (((fg >> 16) & 0xFF) * w + ((bg >> 16) & 0xFF) * iw) / 255
+    let g: u32 = (((fg >> 8) & 0xFF) * w + ((bg >> 8) & 0xFF) * iw) / 255
+    let b: u32 = ((fg & 0xFF) * w + (bg & 0xFF) * iw) / 255
+    (r << 16) | (g << 8) | b

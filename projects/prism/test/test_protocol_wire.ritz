@@ -1,0 +1,308 @@
+# The v2 display and auth wire protocol.
+#
+# ARCHITECTURE_V2.md fixes the messages; these tests pin the wire form: a
+# header the kernel's channel carries unchanged, little-endian fields, and
+# a length that the decoder checks before it reads a byte.
+
+import protocol.wire {
+    ClientMessage, ServerMessage, SurfaceRole, MessageKind,
+    MESSAGE_SIZE, ProtocolError,
+    decode_client, decode_server,
+    sequence,
+}
+
+# A packet encoded from `msg`, and the packet bytes it wrote.
+struct Encoded
+    bytes: [MESSAGE_SIZE]u8
+
+[[test_helper]]
+fn client_packet(msg: ClientMessage, seq: u32) -> Encoded
+    var e: Encoded
+    match msg.encode(seq, @e.bytes)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the client message encodes"
+    e
+
+[[test_helper]]
+fn server_packet(msg: ServerMessage, seq: u32) -> Encoded
+    var e: Encoded
+    match msg.encode(seq, @e.bytes)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the server message encodes"
+    e
+
+# ============================================================================
+# Auth channel
+# ============================================================================
+
+[[test]]
+fn test_wire_authenticate_carries_the_password() -> i32
+    let p: Encoded = client_packet(ClientMessage.Authenticate { password: "harland" }, 7)
+    match decode_client(@p.bytes)
+        Ok(m) =>
+            match m
+                Authenticate { password } =>
+                    assert password.eq("harland"), "the password is unchanged"
+                    assert password.len == 7, "the length is the payload"
+                _ =>
+                    assert false, "an authenticate message"
+        Err(_) =>
+            assert false, "the message decodes"
+    assert sequence(@p.bytes).unwrap_or(0) == 7, "the sequence is carried"
+    0
+
+[[test]]
+fn test_wire_beginsession_has_an_empty_payload() -> i32
+    let p: Encoded = client_packet(ClientMessage.BeginSession, 9)
+    assert p.bytes[12] == 0, "payload length starts zeroed"
+    match decode_client(@p.bytes)
+        Ok(m) =>
+            match m
+                BeginSession => pass
+                _ =>
+                    assert false, "a begin-session message"
+        Err(_) =>
+            assert false, "the message decodes"
+    0
+
+[[test]]
+fn test_wire_auth_result_reads_both_answers() -> i32
+    let yes: Encoded = server_packet(ServerMessage.AuthResult { ok: true }, 1)
+    let no: Encoded = server_packet(ServerMessage.AuthResult { ok: false }, 2)
+    match decode_server(@yes.bytes)
+        Ok(m) =>
+            match m
+                AuthResult { ok } =>
+                    assert ok, "true survives"
+                _ =>
+                    assert false, "an auth result"
+        Err(_) =>
+            assert false, "true decodes"
+    match decode_server(@no.bytes)
+        Ok(m) =>
+            match m
+                AuthResult { ok } =>
+                    assert not ok, "false survives"
+                _ =>
+                    assert false, "an auth result"
+        Err(_) =>
+            assert false, "false decodes"
+    0
+
+# ============================================================================
+# Display channel: what the greeter asks for
+# ============================================================================
+
+[[test]]
+fn test_wire_create_surface_requests_a_fullscreen_layer() -> i32
+    let msg: ClientMessage = ClientMessage.CreateSurface {
+        role: SurfaceRole.Layer,
+        fullscreen: true,
+        width: 1600,
+        height: 900,
+        app_id: "prism-greeter",
+        title: "Prism",
+    }
+    let p: Encoded = client_packet(msg, 3)
+    match decode_client(@p.bytes)
+        Ok(m) =>
+            match m
+                CreateSurface { role, fullscreen, width, height, app_id, title } =>
+                    assert role == SurfaceRole.Layer, "the greeter is a layer"
+                    assert fullscreen, "and fills the output"
+                    assert width == 1600, "the configured width"
+                    assert height == 900, "the configured height"
+                    assert app_id.eq("prism-greeter"), "the app id"
+                    assert title.eq("Prism"), "the title"
+                _ =>
+                    assert false, "a create-surface message"
+        Err(_) =>
+            assert false, "the message decodes"
+    0
+
+[[test]]
+fn test_wire_configure_carries_the_native_size() -> i32
+    let msg: ServerMessage = ServerMessage.Configure {
+        surface: 4,
+        width: 1920,
+        height: 1080,
+        scale: 1,
+        serial: 11,
+    }
+    let p: Encoded = server_packet(msg, 5)
+    match decode_server(@p.bytes)
+        Ok(m) =>
+            match m
+                Configure { surface, width, height, scale, serial } =>
+                    assert surface == 4, "the surface"
+                    assert width == 1920, "the native width"
+                    assert height == 1080, "the native height"
+                    assert scale == 1, "one pixel per pixel"
+                    assert serial == 11, "the serial to ack"
+                _ =>
+                    assert false, "a configure message"
+        Err(_) =>
+            assert false, "the message decodes"
+    0
+
+[[test]]
+fn test_wire_key_carries_press_and_repeat() -> i32
+    let msg: ServerMessage = ServerMessage.Key {
+        code: 28,
+        mods: 0,
+        pressed: true,
+        repeat: false,
+    }
+    let p: Encoded = server_packet(msg, 2)
+    match decode_server(@p.bytes)
+        Ok(m) =>
+            match m
+                Key { code, mods, pressed, repeat } =>
+                    assert code == 28, "Enter's evdev code"
+                    assert mods == 0, "no modifiers"
+                    assert pressed, "a press"
+                    assert not repeat, "not a repeat"
+                _ =>
+                    assert false, "a key message"
+        Err(_) =>
+            assert false, "the message decodes"
+    0
+
+[[test]]
+fn test_wire_commit_and_ack_roundtrip() -> i32
+    let ack: Encoded = client_packet(
+        ClientMessage.AckConfigure { surface: 4, serial: 11 }, 1
+    )
+    match decode_client(@ack.bytes)
+        Ok(m) =>
+            match m
+                AckConfigure { surface, serial } =>
+                    assert surface == 4, "the surface"
+                    assert serial == 11, "the serial"
+                _ =>
+                    assert false, "an ack"
+        Err(_) =>
+            assert false, "the ack decodes"
+    let commit: Encoded = client_packet(ClientMessage.Commit { surface: 4 }, 2)
+    match decode_client(@commit.bytes)
+        Ok(m) =>
+            match m
+                Commit { surface } =>
+                    assert surface == 4, "the committed surface"
+                _ =>
+                    assert false, "a commit"
+        Err(_) =>
+            assert false, "the commit decodes"
+    0
+
+# ============================================================================
+# What the decoder refuses
+# ============================================================================
+
+[[test]]
+fn test_wire_rejects_a_short_buffer() -> i32
+    var tiny: [8]u8
+    match decode_client(@tiny)
+        Ok(_) =>
+            assert false, "8 bytes is no packet"
+        Err(e) =>
+            assert e == ProtocolError.Short, "short"
+    0
+
+[[test]]
+fn test_wire_rejects_a_payload_past_the_buffer() -> i32
+    var buf: [MESSAGE_SIZE]u8
+    # A header that claims more payload than this packet holds.
+    buf[12] = 0xFF
+    buf[13] = 0x0F
+    match decode_server(@buf)
+        Ok(_) =>
+            assert false, "an oversized payload"
+        Err(e) =>
+            assert e == ProtocolError.BadLength, "bad length"
+    0
+
+[[test]]
+fn test_wire_rejects_an_unknown_kind() -> i32
+    var buf: [MESSAGE_SIZE]u8
+    buf[0] = 0xFE
+    match decode_server(@buf)
+        Ok(_) =>
+            assert false, "an unknown kind"
+        Err(e) =>
+            assert e == ProtocolError.UnknownKind, "unknown"
+    0
+
+[[test]]
+fn test_wire_rejects_a_fixed_size_body_of_the_wrong_length() -> i32
+    var buf: [MESSAGE_SIZE]u8
+    # Commit's kind, with a three-byte payload instead of a u64.
+    buf[0] = 5
+    buf[12] = 3
+    match decode_client(@buf)
+        Ok(_) =>
+            assert false, "a three-byte commit"
+        Err(e) =>
+            assert e == ProtocolError.BadLength, "bad length"
+    0
+
+[[test]]
+fn test_wire_rejects_a_bad_role_byte() -> i32
+    var buf: [MESSAGE_SIZE]u8
+    # CreateSurface, a 13-byte body and role 0 (no such role).
+    buf[0] = 2
+    buf[12] = 13
+    buf[16] = 0
+    buf[17] = 0
+    match decode_client(@buf)
+        Ok(_) =>
+            assert false, "role zero is not a role"
+        Err(e) =>
+            assert e == ProtocolError.BadField, "bad role"
+    0
+
+[[test]]
+fn test_wire_rejects_a_password_past_the_limit() -> i32
+    var long: [256]u8
+    long[0] = 'x'
+    let long_bytes: [u8] = @long
+    var buf: [MESSAGE_SIZE]u8
+    let msg: ClientMessage = ClientMessage.Authenticate { password: long_bytes.as_strview() }
+    match msg.encode(1, @buf)
+        Ok(_) =>
+            assert false, "a 256-byte password"
+        Err(e) =>
+            assert e == ProtocolError.PayloadTooLarge, "too long"
+    0
+
+[[test]]
+fn test_wire_rejects_a_buffer_too_small_for_the_header() -> i32
+    var buf: [8]u8
+    let msg: ClientMessage = ClientMessage.BeginSession
+    match msg.encode(1, @buf)
+        Ok(_) =>
+            assert false, "8 bytes cannot hold a packet"
+        Err(e) =>
+            assert e == ProtocolError.BufferTooSmall, "small buffer"
+    0
+
+[[test]]
+fn test_wire_describes_every_error() -> i32
+    assert ProtocolError.BufferTooSmall.describe().len > 0, "small buffer"
+    assert ProtocolError.PayloadTooLarge.describe().len > 0, "too large"
+    assert ProtocolError.Short.describe().len > 0, "short"
+    assert ProtocolError.BadLength.describe().len > 0, "bad length"
+    assert ProtocolError.UnknownKind.describe().len > 0, "unknown kind"
+    assert ProtocolError.BadField.describe().len > 0, "bad field"
+    0
+
+[[test]]
+fn test_wire_names_every_kind_it_writes() -> i32
+    assert MessageKind.Authenticate.value() == 16, "the auth request"
+    assert MessageKind.BeginSession.value() == 17, "the hand-off"
+    assert MessageKind.AuthResult.value() == 35, "the auth answer"
+    assert MessageKind.from(16).unwrap_or(MessageKind.Connect) == MessageKind.Authenticate, "from"
+    assert MessageKind.from(999).is_none(), "an unknown kind has no name"
+    0

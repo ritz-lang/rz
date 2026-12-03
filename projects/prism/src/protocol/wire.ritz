@@ -1,0 +1,507 @@
+# The Prism v2 wire protocol: the display control channel and the login
+# auth channel.
+#
+# ARCHITECTURE_V2.md fixes these messages and the transport they cross: a
+# Harland channel carries one 4096-byte packet per message, a 16-byte header
+# (kind, flags, sequence, payload length) and at most 4080 bytes of
+# little-endian body. prismd, prism-session and the greeter share this
+# module; pixels never cross these channels.
+#
+# encode copies the message into the caller's packet. decode checks every
+# length before reading a field, refuses a value that names no legal state
+# rather than defaulting it, and returns views into the packet, which must
+# outlive the message.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+
+# One channel message, header and body.
+pub const MESSAGE_SIZE: i64 = 4096
+
+const HEADER_SIZE: i64 = 16
+const MAX_PAYLOAD: i64 = MESSAGE_SIZE - HEADER_SIZE
+const LENGTH_OFFSET: i64 = 12
+# The longest password the auth channel carries: the wire bound, so a peer
+# cannot make the greeter copy more than this.
+const MAX_PASSWORD: i64 = 255
+
+# The messages the greeter and the two servers share.
+pub enum MessageKind: u32
+    Connect = 1
+    CreateSurface = 2
+    AckConfigure = 3
+    Attach = 4
+    Commit = 5
+    Authenticate = 16
+    BeginSession = 17
+    Welcome = 32
+    Configure = 33
+    Key = 34
+    AuthResult = 35
+    Close = 36
+    SessionState = 37
+
+impl MessageKind
+    # This kind's value in a packet header.
+    pub fn value(self: MessageKind) -> u32
+        self as u32
+
+    # The kind whose header value is `bits`, or None.
+    pub fn from(bits: u32) -> Option<MessageKind>
+        match bits
+            1 => Some(MessageKind.Connect)
+            2 => Some(MessageKind.CreateSurface)
+            3 => Some(MessageKind.AckConfigure)
+            4 => Some(MessageKind.Attach)
+            5 => Some(MessageKind.Commit)
+            16 => Some(MessageKind.Authenticate)
+            17 => Some(MessageKind.BeginSession)
+            32 => Some(MessageKind.Welcome)
+            33 => Some(MessageKind.Configure)
+            34 => Some(MessageKind.Key)
+            35 => Some(MessageKind.AuthResult)
+            36 => Some(MessageKind.Close)
+            37 => Some(MessageKind.SessionState)
+            _ => None
+
+# A surface's role, granted by prism-session in the CreateSurface that
+# mints it. The greeter is a layer that fills the output.
+pub enum SurfaceRole: u8
+    Toplevel = 1
+    Fullscreen = 2
+    Popup = 3
+    Layer = 4
+    Cursor = 5
+
+impl SurfaceRole
+    # This role's value in a CreateSurface body.
+    pub fn value(self: SurfaceRole) -> u8
+        self as u8
+
+    # The role whose body value is `bits`, or None.
+    pub fn from(bits: u8) -> Option<SurfaceRole>
+        match bits
+            1 => Some(SurfaceRole.Toplevel)
+            2 => Some(SurfaceRole.Fullscreen)
+            3 => Some(SurfaceRole.Popup)
+            4 => Some(SurfaceRole.Layer)
+            5 => Some(SurfaceRole.Cursor)
+            _ => None
+
+# What the greeter sends to prismd, and to prism-session on the auth
+# channel. A StrView views the caller's memory and is copied by encode.
+pub enum ClientMessage
+    Connect
+        version: u32
+    CreateSurface
+        role: SurfaceRole
+        fullscreen: bool
+        width: i64
+        height: i64
+        app_id: StrView
+        title: StrView
+    AckConfigure
+        surface: u64
+        serial: u64
+    Attach
+        surface: u64
+        buffer: u64
+        serial: u64
+    Commit
+        surface: u64
+    Authenticate
+        password: StrView
+    BeginSession
+
+# What prismd and prism-session send back.
+pub enum ServerMessage
+    Welcome
+        client_id: u64
+        seat: u32
+    Configure
+        surface: u64
+        width: i64
+        height: i64
+        scale: i64
+        serial: u64
+    Key
+        code: u16
+        mods: u32
+        pressed: bool
+        repeat: bool
+    AuthResult
+        ok: bool
+    Close
+        surface: u64
+    SessionState
+        attached: bool
+
+# Why a packet is not a message.
+pub enum ProtocolError
+    BufferTooSmall      # the caller's packet buffer cannot hold the message
+    PayloadTooLarge     # the body is past one channel message
+    Short               # no complete header
+    BadLength           # the header's length and the body disagree
+    UnknownKind         # no message has this kind
+    BadField            # a value that names no legal role or bool
+
+impl ProtocolError
+    # A sentence for the caller to print.
+    pub fn describe(self: ProtocolError) -> StrView
+        match self
+            BufferTooSmall => "the packet buffer is too small"
+            PayloadTooLarge => "the payload is larger than one channel message"
+            Short => "no complete message header"
+            BadLength => "the header and the body disagree on the length"
+            UnknownKind => "no message has that kind"
+            BadField => "a field carries no legal value"
+
+# --- The wire, one field at a time ---
+
+struct Writer
+    out: Span<u8>
+    at: i64
+    ok: bool
+
+impl Writer
+    fn put_u8(self: @&Writer, v: u8)
+        if self.at >= self.out.len()
+            self.ok = false
+            return
+        *(self.out.get_ptr(self.at)) = v
+        self.at += 1
+
+    fn put_u16(self: @&Writer, v: u16)
+        self.put_u8((v & 0xFF) as u8)
+        self.put_u8(((v >> 8) & 0xFF) as u8)
+
+    fn put_u32(self: @&Writer, v: u32)
+        self.put_u8((v & 0xFF) as u8)
+        self.put_u8(((v >> 8) & 0xFF) as u8)
+        self.put_u8(((v >> 16) & 0xFF) as u8)
+        self.put_u8(((v >> 24) & 0xFF) as u8)
+
+    fn put_u64(self: @&Writer, v: u64)
+        self.put_u32((v & 0xFFFFFFFF) as u32)
+        self.put_u32((v >> 32) as u32)
+
+    fn put_bytes(self: @&Writer, bytes: [u8])
+        for i in 0..bytes.len()
+            self.put_u8(bytes.get(i))
+
+    fn header(self: @&Writer, kind: MessageKind, seq: u32, body_len: u32)
+        self.put_u32(kind.value())
+        self.put_u32(0)
+        self.put_u32(seq)
+        self.put_u32(body_len)
+
+    # Patch the body length into the header and report whether every byte
+    # fit and the body is one message.
+    fn finish(self: Writer) -> Result<(), ProtocolError>
+        if not self.ok
+            return Err(ProtocolError.BufferTooSmall)
+        let body_len: i64 = self.at - HEADER_SIZE
+        if body_len > MAX_PAYLOAD
+            return Err(ProtocolError.PayloadTooLarge)
+        *(self.out.get_ptr(LENGTH_OFFSET)) = (body_len & 0xFF) as u8
+        *(self.out.get_ptr(LENGTH_OFFSET + 1)) = ((body_len >> 8) & 0xFF) as u8
+        *(self.out.get_ptr(LENGTH_OFFSET + 2)) = ((body_len >> 16) & 0xFF) as u8
+        *(self.out.get_ptr(LENGTH_OFFSET + 3)) = ((body_len >> 24) & 0xFF) as u8
+        Ok(())
+
+struct Reader
+    src: Span<u8>
+    at: i64
+
+impl Reader
+    fn remaining(self: @&Reader) -> i64
+        self.src.len() - self.at
+
+    fn take_u8(self: @&Reader) -> Result<u8, ProtocolError>
+        if self.at >= self.src.len()
+            return Err(ProtocolError.BadLength)
+        let v: u8 = self.src.get(self.at)
+        self.at += 1
+        Ok(v)
+
+    fn take_u16(self: @&Reader) -> Result<u16, ProtocolError>
+        let lo: u16 = self.take_u8()? as u16
+        let hi: u16 = self.take_u8()? as u16
+        Ok(lo | (hi << 8))
+
+    fn take_u32(self: @&Reader) -> Result<u32, ProtocolError>
+        let a: u32 = self.take_u8()? as u32
+        let b: u32 = self.take_u8()? as u32
+        let c: u32 = self.take_u8()? as u32
+        let d: u32 = self.take_u8()? as u32
+        Ok(a | (b << 8) | (c << 16) | (d << 24))
+
+    fn take_u64(self: @&Reader) -> Result<u64, ProtocolError>
+        let lo: u64 = self.take_u32()? as u64
+        let hi: u64 = self.take_u32()? as u64
+        Ok(lo | (hi << 32))
+
+    fn take_bool(self: @&Reader) -> Result<bool, ProtocolError>
+        let v: u8 = self.take_u8()?
+        if v > 1
+            return Err(ProtocolError.BadField)
+        Ok(v == 1)
+
+    # `n` bytes at the reader's position, viewed in its source.
+    fn take_bytes(self: @&Reader, n: i64) -> Result<StrView, ProtocolError>
+        if n < 0 or n > self.remaining()
+            return Err(ProtocolError.BadLength)
+        let view: StrView = self.src.slice(self.at, self.at + n).as_strview()
+        self.at += n
+        Ok(view)
+
+# A packet's header, after its length and kind have been checked.
+struct Header
+    kind: MessageKind
+    seq: u32
+    len: i64
+
+fn read_header(bytes: [u8]) -> Result<Header, ProtocolError>
+    if bytes.len() < HEADER_SIZE
+        return Err(ProtocolError.Short)
+    var r: Reader = Reader { src: bytes.slice(0, HEADER_SIZE), at: 0 }
+    let kind_bits: u32 = r.take_u32()?
+    let _flags: u32 = r.take_u32()?
+    let seq: u32 = r.take_u32()?
+    let len_bits: u32 = r.take_u32()?
+    # The declared length bounds every read below, whatever the kind is.
+    let len: i64 = len_bits as i64
+    if len > MAX_PAYLOAD or HEADER_SIZE + len > bytes.len()
+        return Err(ProtocolError.BadLength)
+    let kind: MessageKind = match MessageKind.from(kind_bits)
+        Some(k) => k
+        None => return Err(ProtocolError.UnknownKind)
+    Ok(Header { kind: kind, seq: seq, len: len })
+
+fn body_of(bytes: [u8], len: i64) -> Span<u8>
+    bytes.slice(HEADER_SIZE, HEADER_SIZE + len)
+
+# The sequence number a packet carries.
+pub fn sequence(bytes: [u8]) -> Result<u32, ProtocolError>
+    let h: Header = read_header(bytes)?
+    Ok(h.seq)
+
+# --- Encode ---
+
+impl ClientMessage
+    # This message in one packet. `Err(BufferTooSmall)` when `out` cannot
+    # hold the header and body; `Err(PayloadTooLarge)` for a body past one
+    # message.
+    pub fn encode(self: ClientMessage, seq: u32, out: [u8]) -> Result<(), ProtocolError>
+        if out.len() < HEADER_SIZE
+            return Err(ProtocolError.BufferTooSmall)
+        var w: Writer = Writer { out: out, at: 0, ok: true }
+        match self
+            Connect { version } =>
+                w.header(MessageKind.Connect, seq, 4)
+                w.put_u32(version)
+            CreateSurface { role, fullscreen, width, height, app_id, title } =>
+                if width < 0 or height < 0
+                    return Err(ProtocolError.PayloadTooLarge)
+                if width > 0xFFFFFFFF or height > 0xFFFFFFFF
+                    return Err(ProtocolError.PayloadTooLarge)
+                if app_id.len > MAX_PAYLOAD - 12 or title.len > MAX_PAYLOAD - 12 - app_id.len
+                    return Err(ProtocolError.PayloadTooLarge)
+                let body: u32 = (12 + app_id.len + title.len) as u32
+                w.header(MessageKind.CreateSurface, seq, body)
+                w.put_u8(role.value())
+                w.put_u8(if fullscreen then 1 else 0)
+                w.put_u32(width as u32)
+                w.put_u32(height as u32)
+                w.put_u16(app_id.len as u16)
+                w.put_u16(title.len as u16)
+                w.put_bytes(app_id.as_bytes())
+                w.put_bytes(title.as_bytes())
+            AckConfigure { surface, serial } =>
+                w.header(MessageKind.AckConfigure, seq, 16)
+                w.put_u64(surface)
+                w.put_u64(serial)
+            Attach { surface, buffer, serial } =>
+                w.header(MessageKind.Attach, seq, 24)
+                w.put_u64(surface)
+                w.put_u64(buffer)
+                w.put_u64(serial)
+            Commit { surface } =>
+                w.header(MessageKind.Commit, seq, 8)
+                w.put_u64(surface)
+            Authenticate { password } =>
+                if password.len > MAX_PASSWORD
+                    return Err(ProtocolError.PayloadTooLarge)
+                w.header(MessageKind.Authenticate, seq, password.len as u32)
+                w.put_bytes(password.as_bytes())
+            BeginSession =>
+                w.header(MessageKind.BeginSession, seq, 0)
+        w.finish()
+
+impl ServerMessage
+    # This message in one packet, for a server or a test to send.
+    pub fn encode(self: ServerMessage, seq: u32, out: [u8]) -> Result<(), ProtocolError>
+        if out.len() < HEADER_SIZE
+            return Err(ProtocolError.BufferTooSmall)
+        var w: Writer = Writer { out: out, at: 0, ok: true }
+        match self
+            Welcome { client_id, seat } =>
+                w.header(MessageKind.Welcome, seq, 12)
+                w.put_u64(client_id)
+                w.put_u32(seat)
+            Configure { surface, width, height, scale, serial } =>
+                if width < 0 or height < 0 or scale < 0
+                    return Err(ProtocolError.PayloadTooLarge)
+                if width > 0xFFFFFFFF or height > 0xFFFFFFFF or scale > 0xFFFFFFFF
+                    return Err(ProtocolError.PayloadTooLarge)
+                w.header(MessageKind.Configure, seq, 28)
+                w.put_u64(surface)
+                w.put_u32(width as u32)
+                w.put_u32(height as u32)
+                w.put_u32(scale as u32)
+                w.put_u64(serial)
+            Key { code, mods, pressed, repeat } =>
+                w.header(MessageKind.Key, seq, 8)
+                w.put_u16(code)
+                w.put_u32(mods)
+                w.put_u8(if pressed then 1 else 0)
+                w.put_u8(if repeat then 1 else 0)
+            AuthResult { ok } =>
+                w.header(MessageKind.AuthResult, seq, 1)
+                w.put_u8(if ok then 1 else 0)
+            Close { surface } =>
+                w.header(MessageKind.Close, seq, 8)
+                w.put_u64(surface)
+            SessionState { attached } =>
+                w.header(MessageKind.SessionState, seq, 1)
+                w.put_u8(if attached then 1 else 0)
+        w.finish()
+
+# --- Decode ---
+
+# A packet the greeter received from prismd or prism-session. A password
+# StrView views `bytes`.
+pub fn decode_server(bytes: [u8]) -> Result<ServerMessage, ProtocolError>
+    let h: Header = read_header(bytes)?
+    var r: Reader = Reader { src: body_of(bytes, h.len), at: 0 }
+    match h.kind
+        Welcome =>
+            if h.len != 12
+                return Err(ProtocolError.BadLength)
+            let client_id: u64 = r.take_u64()?
+            let seat: u32 = r.take_u32()?
+            Ok(ServerMessage.Welcome { client_id: client_id, seat: seat })
+        Configure =>
+            if h.len != 28
+                return Err(ProtocolError.BadLength)
+            let surface: u64 = r.take_u64()?
+            let width: i64 = r.take_u32()? as i64
+            let height: i64 = r.take_u32()? as i64
+            let scale: i64 = r.take_u32()? as i64
+            let serial: u64 = r.take_u64()?
+            Ok(ServerMessage.Configure {
+                surface: surface, width: width, height: height,
+                scale: scale, serial: serial,
+            })
+        Key =>
+            if h.len != 8
+                return Err(ProtocolError.BadLength)
+            let code: u16 = r.take_u16()?
+            let mods: u32 = r.take_u32()?
+            let pressed: bool = r.take_bool()?
+            let repeat: bool = r.take_bool()?
+            Ok(ServerMessage.Key {
+                code: code, mods: mods, pressed: pressed, repeat: repeat,
+            })
+        AuthResult =>
+            if h.len != 1
+                return Err(ProtocolError.BadLength)
+            let ok: bool = r.take_bool()?
+            Ok(ServerMessage.AuthResult { ok: ok })
+        Close =>
+            if h.len != 8
+                return Err(ProtocolError.BadLength)
+            let surface: u64 = r.take_u64()?
+            Ok(ServerMessage.Close { surface: surface })
+        SessionState =>
+            if h.len != 1
+                return Err(ProtocolError.BadLength)
+            let attached: bool = r.take_bool()?
+            Ok(ServerMessage.SessionState { attached: attached })
+        Connect | CreateSurface | AckConfigure | Attach | Commit | Authenticate | BeginSession =>
+            Err(ProtocolError.UnknownKind)
+
+# A packet the greeter sent, for a test or a mock server. A password
+# StrView views `bytes`.
+pub fn decode_client(bytes: [u8]) -> Result<ClientMessage, ProtocolError>
+    let h: Header = read_header(bytes)?
+    let body: Span<u8> = body_of(bytes, h.len)
+    match h.kind
+        Connect =>
+            if h.len != 4
+                return Err(ProtocolError.BadLength)
+            var r: Reader = Reader { src: body, at: 0 }
+            let version: u32 = r.take_u32()?
+            Ok(ClientMessage.Connect { version: version })
+        CreateSurface => decode_create_surface(h, body)
+        AckConfigure =>
+            if h.len != 16
+                return Err(ProtocolError.BadLength)
+            var r: Reader = Reader { src: body, at: 0 }
+            let surface: u64 = r.take_u64()?
+            let serial: u64 = r.take_u64()?
+            Ok(ClientMessage.AckConfigure { surface: surface, serial: serial })
+        Attach =>
+            if h.len != 24
+                return Err(ProtocolError.BadLength)
+            var r: Reader = Reader { src: body, at: 0 }
+            let surface: u64 = r.take_u64()?
+            let buffer: u64 = r.take_u64()?
+            let serial: u64 = r.take_u64()?
+            Ok(ClientMessage.Attach {
+                surface: surface, buffer: buffer, serial: serial,
+            })
+        Commit =>
+            if h.len != 8
+                return Err(ProtocolError.BadLength)
+            var r: Reader = Reader { src: body, at: 0 }
+            let surface: u64 = r.take_u64()?
+            Ok(ClientMessage.Commit { surface: surface })
+        Authenticate => decode_authenticate(h, body)
+        BeginSession =>
+            if h.len != 0
+                return Err(ProtocolError.BadLength)
+            Ok(ClientMessage.BeginSession)
+        Welcome | Configure | Key | AuthResult | Close | SessionState =>
+            Err(ProtocolError.UnknownKind)
+
+fn decode_create_surface(h: Header, body: Span<u8>) -> Result<ClientMessage, ProtocolError>
+    if h.len < 12
+        return Err(ProtocolError.BadLength)
+    var r: Reader = Reader { src: body, at: 0 }
+    let role_bits: u8 = r.take_u8()?
+    let role: SurfaceRole = match SurfaceRole.from(role_bits)
+        Some(role) => role
+        None => return Err(ProtocolError.BadField)
+    let fullscreen: bool = r.take_bool()?
+    let width: i64 = r.take_u32()? as i64
+    let height: i64 = r.take_u32()? as i64
+    let app_id_len: i64 = r.take_u16()? as i64
+    let title_len: i64 = r.take_u16()? as i64
+    if app_id_len + title_len != r.remaining()
+        return Err(ProtocolError.BadLength)
+    let app_id: StrView = r.take_bytes(app_id_len)?
+    let title: StrView = r.take_bytes(title_len)?
+    Ok(ClientMessage.CreateSurface {
+        role: role, fullscreen: fullscreen, width: width, height: height,
+        app_id: app_id, title: title,
+    })
+
+fn decode_authenticate(h: Header, body: Span<u8>) -> Result<ClientMessage, ProtocolError>
+    if h.len > MAX_PASSWORD
+        return Err(ProtocolError.PayloadTooLarge)
+    var r: Reader = Reader { src: body, at: 0 }
+    let password: StrView = r.take_bytes(h.len)?
+    Ok(ClientMessage.Authenticate { password: password })
