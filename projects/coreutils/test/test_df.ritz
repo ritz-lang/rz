@@ -1,22 +1,76 @@
-# df: the mount table's escapes, and GNU's report for file systems whose
+# df: reading /proc/self/mountinfo, choosing the mount for a file and for
+# each device in a WSL-shaped table, and GNU's report for file systems whose
 # numbers hold still (/proc, /sys), its errors, and the shape of a report on
 # the root file system, whose use moves while the tests run.
 
+import ritzlib.fs { read_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.span { span_empty }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
-import coreutils.df { MountEntry, parse_mount_line }
+import coreutils.df { MountEntry, mount_for, one_per_device }
+import coreutils.df { parse_mount_table, parse_mountinfo_line }
 import test.support.gnu { Run, matches_gnu, run_gnu, run_ours }
+
+const WSL_MOUNTINFO: StrView = "test/fixtures/df/wsl.mountinfo"
+const SDD: i64 = 2096                       # makedev(8, 48), as stat(2) gives it
+const LOCK_TMPFS: i64 = 62                  # makedev(0, 62)
+const MY_DISK: i64 = 91                     # makedev(0, 91)
+# The mount points GNU df lists for that table, one a line, in its order.
+const WSL_LISTING: StrView = "test/fixtures/df/wsl.listing"
+const BINFMT_STATUS: StrView = "/proc/sys/fs/binfmt_misc/status"
+const DOCKER_LINE: StrView = "4844 4673 8:48 /var/lib/docker /var/lib/docker rw - ext4 /dev/sdd rw"
+# Small tables, each device 0:9.
+const NONE_THEN_DEVICE: StrView = "1 0 0:9 / /a - ext4 none\n2 0 0:9 / /bb - ext4 /dev/x\n"
+const TWO_ON_M: StrView = "1 0 0:9 / /m rw - tmpfs one rw\n2 0 0:9 / /m rw - tmpfs two rw\n"
+const STACKED_ON_M: StrView = "1 0 0:9 / /m - xfs a\n2 0 0:9 / /m - xfs b\n3 0 0:9 /s /n - xfs b\n"
+const SUBDIR_BIND: StrView = "1 0 0:9 / /srv/data - ext4 /dev/x\n2 0 0:9 /sub /d - ext4 /dev/x\n"
 
 # The entry `line` describes, which must parse.
 [[test_helper]]
 fn entry_of(line: StrView) -> MountEntry
-    match parse_mount_line(line)
+    match parse_mountinfo_line(line)
         Some(m) => m
         None =>
-            assert false, "the mount line parses"
-            MountEntry { source: string_new(), target: string_new(), fs_type: string_new() }
+            assert false, "the mountinfo line parses"
+            MountEntry {
+                source: string_new(),
+                target: string_new(),
+                root: string_new(),
+                fs_type: string_new(),
+                dev: 0
+            }
+
+# The checked-in WSL mount table.
+[[test_helper]]
+fn wsl_mounts() -> Vec<MountEntry>
+    match read_file(WSL_MOUNTINFO)
+        Ok(text) => parse_mount_table(text.as_view())
+        Err(_) =>
+            assert false, "the fixture reads"
+            vec_new<MountEntry>()
+
+# Whether `mount_for` picks the mount at `want` for `path` on `dev`.
+fn point_is(mounts: @Vec<MountEntry>, path: StrView, dev: i64, want: StrView) -> bool
+    match mount_for(mounts, path, dev)
+        Some(i) => mounts[i].target.as_view().eq(want)
+        None => false
+
+# 0, 1, ..., n - 1.
+fn every(n: i64) -> Vec<i64>
+    var all: Vec<i64> = vec_new<i64>()
+    for i in 0..n
+        all.push(i)
+    all
+
+# The mount points a bare listing of all of `mounts` shows, one a line.
+fn listed_points(mounts: @Vec<MountEntry>) -> String
+    let all: Vec<i64> = every(mounts.len())
+    let listed: Vec<i64> = one_per_device(mounts, @all)
+    var out: String = string_new()
+    for l in 0..listed.len()
+        format_into(@&out, "{mounts[listed.get(l)].target.as_view()}\n")
+    out
 
 # The whitespace-separated words of `line`.
 fn words_of(line: StrView) -> Vec<StrView>
@@ -36,24 +90,81 @@ fn line_at(text: StrView, n: i64) -> StrView
     rest.take(rest.find_byte('\n'))
 
 [[test]]
-fn test_df_reads_a_mount_line() -> i32
-    let m: MountEntry = entry_of("/dev/sda1 /boot/efi vfat rw,relatime 0 0")
-    assert m.source.as_view().eq("/dev/sda1"), "source"
-    assert m.target.as_view().eq("/boot/efi"), "target"
-    assert m.fs_type.as_view().eq("vfat"), "type"
+fn test_df_reads_a_mountinfo_line() -> i32
+    let m: MountEntry = entry_of(DOCKER_LINE)
+    assert m.source.as_view().eq("/dev/sdd"), "source"
+    assert m.target.as_view().eq("/var/lib/docker"), "target"
+    assert m.root.as_view().eq("/var/lib/docker"), "root"
+    assert m.fs_type.as_view().eq("ext4"), "type"
+    assert m.dev == SDD
+    let big: MountEntry = entry_of("1 0 4097:257 / /big rw - ext4 /dev/nvme rw")
+    assert big.dev == 0x100000100101, "glibc's makedev past 12 and 8 bits"
     0
 
 [[test]]
-fn test_df_unescapes_a_mount_line() -> i32
-    let m: MountEntry = entry_of("my\\040disk /mnt/a\\040b\\134c ext4 rw 0 0")
+fn test_df_unescapes_a_mountinfo_line() -> i32
+    let m: MountEntry = entry_of("1 0 0:91 /a\\040b /mnt/a\\040b\\134c rw - ext4 my\\040disk rw")
     assert m.source.as_view().eq("my disk"), "\\040 is a space"
     assert m.target.as_view().eq("/mnt/a b\\c"), "\\134 is a backslash"
+    assert m.root.as_view().eq("/a b"), "the root is escaped too"
     0
 
 [[test]]
-fn test_df_refuses_a_short_mount_line() -> i32
-    assert parse_mount_line("").is_none(), "empty"
-    assert parse_mount_line("proc /proc").is_none(), "no type"
+fn test_df_refuses_a_short_mountinfo_line() -> i32
+    assert parse_mountinfo_line("").is_none(), "empty"
+    assert parse_mountinfo_line("1 0 0:5 / /dev rw").is_none(), "no separator"
+    assert parse_mountinfo_line("1 0 0:5 / /dev rw - devtmpfs").is_none(), "no source"
+    let bad_dev: StrView = "1 0 zero / /dev rw - devtmpfs none rw"
+    assert parse_mountinfo_line(bad_dev).is_none(), "a device that is not a number"
+    0
+
+[[test]]
+fn test_df_resolves_an_operand_by_its_longest_mount_point() -> i32
+    let m: Vec<MountEntry> = wsl_mounts()
+    assert m.len() == 16, "every fixture line parses"
+    assert point_is(@m, "/", SDD, "/"), "the root, not the last mount of its device"
+    assert point_is(@m, "/home/aaron", SDD, "/"), "a file under the root"
+    assert point_is(@m, "/var/tmpfile", SDD, "/"), "a prefix that is not a whole name"
+    assert point_is(@m, "/var/tmp/build", SDD, "/var/tmp"), "a file under a bind mount"
+    assert point_is(@m, "/run/lock/x", LOCK_TMPFS, "/run/lock"), "a tmpfs"
+    assert point_is(@m, BINFMT_STATUS, LOCK_TMPFS, BINFMT_STATUS), "a bound file"
+    assert point_is(@m, "/mnt/my disk/x", MY_DISK, "/mnt/my disk"), "an escaped mount point"
+    let over: Vec<MountEntry> = parse_mount_table(STACKED_ON_M)
+    match mount_for(@over, "/m/x", 9)
+        Some(i) =>
+            assert i == 1, "the later of two mounts on one point"
+        None =>
+            assert false, "/m/x is on a mount"
+    0
+
+[[test]]
+fn test_df_falls_back_on_the_device_when_no_point_matches() -> i32
+    let m: Vec<MountEntry> = wsl_mounts()
+    assert point_is(@m, "/run/lock", SDD, "/var/tmp"), "the last mount on the device"
+    assert point_is(@m, "", SDD, "/var/tmp"), "no resolved path"
+    assert mount_for(@m, "/", 12345).is_none(), "a device with no mount"
+    0
+
+[[test]]
+fn test_df_lists_each_device_once_at_its_nearest_point() -> i32
+    let m: Vec<MountEntry> = wsl_mounts()
+    match read_file(WSL_LISTING)
+        Ok(want) =>
+            assert listed_points(@m).as_view().eq(want.as_view()), "GNU's choice for each device"
+        Err(_) =>
+            assert false, "the listing reads"
+    0
+
+[[test]]
+fn test_df_prefers_a_real_device_and_an_overmount() -> i32
+    let named: Vec<MountEntry> = parse_mount_table(NONE_THEN_DEVICE)
+    assert listed_points(@named).as_view().eq("/bb\n"), "a source with a '/' wins"
+    let over: Vec<MountEntry> = parse_mount_table(TWO_ON_M)
+    let both: Vec<i64> = every(2)
+    let listed: Vec<i64> = one_per_device(@over, @both)
+    assert listed.get(0) == 1, "the mount on top"
+    let bound: Vec<MountEntry> = parse_mount_table(SUBDIR_BIND)
+    assert listed_points(@bound).as_view().eq("/srv/data\n"), "a nearer subdirectory bind loses"
     0
 
 [[test]]

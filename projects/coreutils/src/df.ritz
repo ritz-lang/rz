@@ -1,15 +1,15 @@
 # df: how full each file system is.
 #
-# With FILE operands, one row for the file system holding each; with none,
-# one for every mounted file system that has blocks, each device once,
-# leaving out devtmpfs and squashfs as GNU does. The
-# mounts come from /proc/self/mounts, and a file's file system is the last
-# mount whose point is on the same device. Sizes are in 1024-byte blocks;
-# `-h` prints them in human form, `-P` uses POSIX's headers and `-T` adds
+# With FILE operands, one row for the file system holding each: the
+# longest mount point over the file's resolved path, as GNU df picks it.
+# With none, one row for every mounted file system that has blocks, each
+# device once at the mount GNU settles on, leaving out devtmpfs and
+# squashfs as GNU does. The mounts come from /proc/self/mountinfo. Sizes
+# are in 1024-byte blocks; `-h` prints them in human form, `-P` uses POSIX's headers and `-T` adds
 # the type column. Harland has no statfs, so there df reports that.
 
 import ritzlib.errno { Errno }
-import ritzlib.fs { FsSpace, fs_space, read_file, stat }
+import ritzlib.fs { FsSpace, fs_space, read_file, real_path, stat }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -18,7 +18,7 @@ import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import coreutils.tool { EXIT_FAIL, EXIT_OK, KIB, ToolOutput, help_output, human_size }
 
-const MOUNTS_PATH: StrView = "/proc/self/mounts"
+const MOUNTINFO_PATH: StrView = "/proc/self/mountinfo"
 const DF_USAGE: StrView = "df: report file system space usage\nusage: df [-h] [-P] [-T] [FILE...]\n"
 const DF_TRY_HELP: StrView = "Try 'df --help' for more information.\n"
 const SOURCE_MIN: i64 = 14
@@ -26,12 +26,21 @@ const TYPE_MIN: i64 = 4
 const NUMBER_MIN: i64 = 5
 const PERCENT_MIN: i64 = 4
 const COLUMNS: i64 = 7
+# What ends a mountinfo line's optional fields.
+const OPTIONAL_END: StrView = " - "
+# The bit fields of a device number (glibc's makedev).
+const MAJOR_HIGH: i64 = 0xfffff000
+const MAJOR_LOW: i64 = 0xfff
+const MINOR_HIGH: i64 = 0xffffff00
+const MINOR_LOW: i64 = 0xff
 
-# One line of the mount table.
+# One mount, as /proc/self/mountinfo describes it.
 pub struct MountEntry
     source: String
     target: String
+    root: String                # the directory of the source mounted there
     fs_type: String
+    dev: i64                    # the device number its mount point shows
 
 struct DfOptions
     human: bool
@@ -55,6 +64,19 @@ impl DfUsage
             LongFlag(tok) => format_into(@&out, "df: unrecognized option '{tok}'\n{DF_TRY_HELP}")
         out
 
+# The space-separated fields of a line, in order.
+struct Words
+    rest: StrView
+
+impl Words
+    fn next(self: @&Words) -> Option<StrView>
+        if self.rest.is_empty()
+            return None
+        let end: i64 = self.rest.find_byte(' ')
+        let word: StrView = self.rest.take(end)
+        self.rest = self.rest.skip(end + 1)
+        Some(word)
+
 fn octal_digit(b: u8) -> bool
     b >= '0' and b <= '7'
 
@@ -72,26 +94,64 @@ fn unescape(field: StrView) -> String
         i += 1
     out
 
-# The source, mount point and type of a /proc/self/mounts line; None when
-# it has fewer than three fields.
-pub fn parse_mount_line(line: StrView) -> Option<MountEntry>
-    let first = line.split_once(' ')?
-    let second = first.after.split_once(' ')?
-    let fs_type: StrView = second.after.take(second.after.find_byte(' '))
-    if first.before.is_empty() or second.before.is_empty() or fs_type.is_empty()
-        return None
-    Some(MountEntry { source: unescape(first.before), target: unescape(second.before), fs_type: string_from(fs_type) })
+# The device number `major:minor` names, encoded as Linux's stat(2)
+# reports it (glibc's makedev).
+fn device_number(field: StrView) -> Option<i64>
+    let pair = field.split_once(':')?
+    let major: i64 = pair.before.parse_i64()?
+    let minor: i64 = pair.after.parse_i64()?
+    let high: i64 = ((major & MAJOR_HIGH) << 32) | ((minor & MINOR_HIGH) << 12)
+    Some(high | ((major & MAJOR_LOW) << 8) | (minor & MINOR_LOW))
 
-fn read_mounts() -> Result<Vec<MountEntry>, Errno>
-    let text: String = read_file(MOUNTS_PATH)?
+# The mount a /proc/self/mountinfo line describes: `id parent major:minor
+# root target options [optional...] - type source super-options`. None
+# when a field is missing or the device is not a number.
+pub fn parse_mountinfo_line(line: StrView) -> Option<MountEntry>
+    let separator: i64 = line.find(OPTIONAL_END)
+    if separator >= line.len
+        return None
+    var front: Words = Words { rest: line.take(separator) }
+    front.next()?
+    front.next()?
+    let dev: i64 = device_number(front.next()?)?
+    let root: StrView = front.next()?
+    let target: StrView = front.next()?
+    var back: Words = Words { rest: line.skip(separator + OPTIONAL_END.len) }
+    let fs_type: StrView = back.next()?
+    let source: StrView = back.next()?
+    if root.is_empty() or target.is_empty() or fs_type.is_empty() or source.is_empty()
+        return None
+    Some(MountEntry {
+        source: unescape(source),
+        target: unescape(target),
+        root: unescape(root),
+        fs_type: string_from(fs_type),
+        dev: dev
+    })
+
+# The mounts of a whole /proc/self/mountinfo, in its order; a line that
+# does not parse is left out.
+pub fn parse_mount_table(text: StrView) -> Vec<MountEntry>
     var mounts: Vec<MountEntry> = vec_new<MountEntry>()
-    var rest: StrView = text.as_view()
+    var rest: StrView = text
     while not rest.is_empty()
         let end: i64 = rest.find_byte('\n')
-        match parse_mount_line(rest.take(end))
+        match parse_mountinfo_line(rest.take(end))
             Some(m) => mounts.push(m)
             None => pass
         rest = rest.skip(end + 1)
+    mounts
+
+# This process's mounts, each with the device its mount point shows now
+# (an overmounted point shows the mount on top), as GNU df stats them. A
+# point that cannot be stat'd keeps mountinfo's device.
+fn read_mounts() -> Result<Vec<MountEntry>, Errno>
+    let text: String = read_file(MOUNTINFO_PATH)?
+    var mounts: Vec<MountEntry> = parse_mount_table(text.as_view())
+    for i in 0..mounts.len()
+        match stat(mounts[i].target.as_view())
+            Ok(st) => mounts[i].dev = st.st_dev
+            Err(_) => pass
     Ok(mounts)
 
 fn size_cell(bytes: i64, opts: @DfOptions) -> String
@@ -211,25 +271,104 @@ fn parse_options(args: Span<StrView>, opts: @&DfOptions) -> Result<i64, DfUsage>
 fn hidden_type(fs_type: StrView) -> bool
     fs_type.eq("devtmpfs") or fs_type.eq("squashfs")
 
-fn seen_device(devices: @Vec<i64>, dev: i64) -> bool
-    for i in 0..devices.len()
-        if devices.get(i) == dev
-            return true
-    false
+# The slot in `chosen` holding a mount on `dev`.
+fn slot_for(mounts: @Vec<MountEntry>, chosen: @Vec<i64>, dev: i64) -> Option<i64>
+    for slot in 0..chosen.len()
+        if mounts[chosen.get(slot)].dev == dev
+            return Some(slot)
+    None
 
-# The mount holding `path`: the last on its device.
-fn mount_of(mounts: @Vec<MountEntry>, path: StrView) -> Result<i64, Errno>
-    let dev: i64 = stat(path)?.st_dev
-    var found: i64 = -1
+# Whether a bare listing shows `later` instead of `seen`, a mount on the
+# same device found earlier: GNU's choice, in its order. A source that names
+# a device file beats one that does not; a point nearer the root wins,
+# unless it mounts a deeper directory of the device (a bind mount of part
+# of it); and a different source on the same point is the mount on top.
+fn replaces(seen: @MountEntry, later: @MountEntry) -> bool
+    if later.source.contains("/") and not seen.source.contains("/")
+        return true
+    if seen.target.len() > later.target.len() and seen.root.len() >= later.root.len()
+        return true
+    not seen.source.eq_string(@later.source) and seen.target.eq_string(@later.target)
+
+# The mounts a bare `df` lists, out of `candidates` (indices into
+# `mounts`, in table order), leaving out the types GNU hides: one per
+# device, at the place that device first appears, the mount `replaces`
+# settles on.
+pub fn one_per_device(mounts: @Vec<MountEntry>, candidates: @Vec<i64>) -> Vec<i64>
+    var chosen: Vec<i64> = vec_new<i64>()
+    for c in 0..candidates.len()
+        let i: i64 = candidates.get(c)
+        if hidden_type(mounts[i].fs_type.as_view())
+            continue
+        match slot_for(mounts, @chosen, mounts[i].dev)
+            Some(slot) =>
+                if replaces(@mounts[chosen.get(slot)], @mounts[i])
+                    chosen.set(slot, i)
+            None => chosen.push(i)
+    chosen
+
+# Whether the mount point `point` holds `path`: equal, or a whole-name
+# prefix of it.
+fn holds(point: StrView, path: StrView) -> bool
+    if point.eq("/")
+        return path.starts_with("/")
+    path.starts_with(point) and (path.len == point.len or path.get(point.len) == '/')
+
+# The mount holding the file at `path` (absolute, links resolved), whose
+# device is `dev`, as GNU df finds it: the longest mount point holding
+# `path`, the later of two equal ones, when that point shows `dev`; else
+# the last mount on `dev`. None when no mount is on `dev`.
+pub fn mount_for(mounts: @Vec<MountEntry>, path: StrView, dev: i64) -> Option<i64>
+    var best: Option<i64> = None
+    var best_len: i64 = -1
     for i in 0..mounts.len()
-        match stat(mounts[i].target.as_view())
-            Ok(st) =>
-                if st.st_dev == dev
-                    found = i
+        let point: StrView = mounts[i].target.as_view()
+        if point.len >= best_len and holds(point, path)
+            best = Some(i)
+            best_len = point.len
+    match best
+        Some(i) =>
+            if mounts[i].dev == dev
+                return best
+        None => pass
+    var last: Option<i64> = None
+    for i in 0..mounts.len()
+        if mounts[i].dev == dev
+            last = Some(i)
+    last
+
+# The mounts whose file systems have blocks, in table order.
+fn with_blocks(mounts: @Vec<MountEntry>) -> Vec<i64>
+    var out: Vec<i64> = vec_new<i64>()
+    for i in 0..mounts.len()
+        match fs_space(mounts[i].target.as_view())
+            Ok(space) =>
+                if space.blocks > 0
+                    out.push(i)
             Err(_) => pass
-    if found < 0
-        return Err(Errno.NoEnt)
-    Ok(found)
+    out
+
+# Append a bare listing's rows to `rows`.
+fn push_listing(mounts: @Vec<MountEntry>, opts: @DfOptions, rows: @&Vec<Row>)
+    let candidates: Vec<i64> = with_blocks(mounts)
+    let listed: Vec<i64> = one_per_device(mounts, @candidates)
+    for l in 0..listed.len()
+        let m: @MountEntry = @mounts[listed.get(l)]
+        match fs_space(m.target.as_view())
+            Ok(space) => rows.push(row_for(m, @space, opts))
+            Err(_) => pass
+
+# The row for the file system holding `path`.
+fn operand_row(mounts: @Vec<MountEntry>, path: StrView, opts: @DfOptions) -> Result<Row, Errno>
+    let space: FsSpace = fs_space(path)?
+    let dev: i64 = stat(path)?.st_dev
+    # With no resolved path, mount_for falls back on the device alone.
+    let resolved: String = match real_path(path)
+        Ok(p) => p
+        Err(_) => string_new()
+    match mount_for(mounts, resolved.as_view(), dev)
+        Some(index) => Ok(row_for(@mounts[index], @space, opts))
+        None => Err(Errno.NoEnt)
 
 # `df`'s output for `args` (argv, including the program name).
 pub fn df_collect(args: Span<StrView>) -> ToolOutput
@@ -251,32 +390,11 @@ pub fn df_collect(args: Span<StrView>) -> ToolOutput
     var rows: Vec<Row> = vec_new<Row>()
     rows.push(header(@opts))
     if first >= args.len
-        var devices: Vec<i64> = vec_new<i64>()
-        for i in 0..mounts.len()
-            let m: @MountEntry = @mounts[i]
-            let space: FsSpace = match fs_space(m.target.as_view())
-                Ok(s) => s
-                Err(_) => continue
-            if space.blocks == 0 or hidden_type(m.fs_type.as_view())
-                continue
-            let dev: i64 = match stat(m.target.as_view())
-                Ok(st) => st.st_dev
-                Err(_) => continue
-            if seen_device(@devices, dev)
-                continue
-            devices.push(dev)
-            rows.push(row_for(m, @space, @opts))
+        push_listing(@mounts, @opts, @&rows)
     for i in first..args.len
         let path: StrView = args[i]
-        let found: Result<FsSpace, Errno> = fs_space(path)
-        let at: Result<i64, Errno> = mount_of(@mounts, path)
-        match found
-            Ok(space) =>
-                match at
-                    Ok(index) => rows.push(row_for(@mounts[index], @space, @opts))
-                    Err(e) =>
-                        format_into(@&err, "df: {path}: {e.message()}\n")
-                        status = EXIT_FAIL
+        match operand_row(@mounts, path, @opts)
+            Ok(row) => rows.push(row)
             Err(e) =>
                 format_into(@&err, "df: {path}: {e.message()}\n")
                 status = EXIT_FAIL

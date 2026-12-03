@@ -19,6 +19,7 @@
 #                dir_entry_type -> Option<u8>; dir_entry / dir_next_entry
 #   paths        path_join -> String; path_basename / dirname / extension / stem
 #                -> StrView, a view into the input (no allocation)
+#                real_path -> Result<String, Errno>: links, `.` and `..` resolved
 #
 # Every Err is a ritzlib.errno `Errno` (NoEnt, Exist, ...; Other(n) for a code
 # without a variant), never a -1 / null sentinel or a bare number (AGAST
@@ -73,6 +74,9 @@ pub import ritzlib.errno
 
 const FS_PATH_MAX: i64 = 4096
 const FS_ENAMETOOLONG: i32 = 36
+# realpath(3) gives up after this many symbolic links, with ELOOP.
+const FS_LINKS_MAX: i64 = 40
+const FS_ELOOP: i32 = 40
 
 # Copy a (ptr, len) path into `buf` and NUL-terminate it. A StrView carries no
 # terminator, so it cannot be handed to the kernel directly.
@@ -699,6 +703,60 @@ pub fn read_link(path: StrView) -> Result<String, Errno>
 pub fn read_link(path: StrView) -> Result<String, Errno>
     stat(path)?
     Err(Errno.Inval)
+
+# Drop the last name from the absolute path `dir`; "/" stays "/".
+fn fs_pop_name(dir: @&String)
+    while dir.len() > 1 and dir.pop() != '/'
+        pass
+
+# The absolute path of `path` with every `.`, `..` and symbolic link
+# resolved against the file system, as realpath(3) gives it: a link is
+# followed before a `..` after it is applied. A relative `path` starts from
+# the working directory. Every name must exist: Err(NoEnt) for a missing
+# one or an empty `path`, Err(NotDir) when a name that is not a directory
+# has more after it, Err(Other(40)) (ELOOP) after FS_LINKS_MAX links, else
+# lstat's or read_link's Err. Harland has no links, so there it checks that
+# each name exists.
+pub fn real_path(path: StrView) -> Result<String, Errno>
+    if path.is_empty()
+        return Err(Errno.NoEnt)
+    var resolved: String = if path.starts_with("/") then string_from("/") else cwd()?
+    var pending: String = string_from(path)
+    var at: i64 = 0
+    var links: i64 = 0
+    while at < pending.len()
+        let rest: StrView = pending.as_view().skip(at)
+        let end: i64 = rest.find_byte('/')
+        let name: StrView = rest.take(end)
+        let more: bool = end < rest.len
+        at += end + 1
+        if name.is_empty() or name.eq(".")
+            continue
+        if name.eq("..")
+            fs_pop_name(@&resolved)
+            continue
+        let parent_len: i64 = resolved.len()
+        if parent_len > 1
+            resolved.push('/')
+        resolved.push_str(name)
+        let st: Stat = lstat(resolved.as_view())?
+        if mode_is_link(st.st_mode)
+            links += 1
+            if links > FS_LINKS_MAX
+                return Err(errno_from_raw(FS_ELOOP))
+            var next: String = read_link(resolved.as_view())?
+            if more
+                next.push('/')
+                next.push_str(pending.as_view().skip(at))
+            if next.starts_with("/")
+                resolved = string_from("/")
+            else
+                fs_pop_name(@&resolved)
+            pending = next
+            at = 0
+        else if more and not mode_is_dir(st.st_mode)
+            return Err(Errno.NotDir)
+    Ok(resolved)
 
 # One timestamp for set_times: the current time, unchanged, or a moment in
 # nanoseconds since the Unix epoch.
