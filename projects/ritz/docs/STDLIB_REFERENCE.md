@@ -2072,6 +2072,7 @@ frees it).
 |----------|-----------|-------------|
 | `strview_empty` | `fn() -> StrView` | Empty view (`ptr` null, `len` 0) |
 | `strview_from_ptr` | `fn(ptr: *u8, len: i64) -> StrView` | View `len` bytes at `ptr` |
+| `strview_from_bytes` | `fn(bytes: Span<u8>) -> StrView` | View a byte span in place; the view must not outlive it |
 
 **Methods** (`impl StrView`; call `s.method(...)`, the view by value):
 
