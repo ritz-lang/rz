@@ -6,9 +6,10 @@
 # module only binds it to the kernel:
 #
 #   * memory: a goliath Allocator over the kernel heap (kalloc / kfree)
-#   * disk:   a goliath BlockDevice over a virtio-blk device; the namespace
-#             is restored from it at boot and saved with kfs_save, in
-#             goliath's one on-disk image format (goliath.block_store)
+#   * disk:   a goliath BlockDevice over a virtio-blk device; the persistent
+#             subtree is restored from it by kfs_mount (at boot, or after the
+#             volume key is installed) and saved with kfs_save, in goliath's
+#             one on-disk image format (goliath.block_store)
 #   * errors: goliath's ErrorCodes become Errno values for the syscall layer
 #   * /var:   the persistent subtree's commits and saves are fs/persist.ritz
 #             (the save gate, plain and durable commits; AGAST #4835), bound
@@ -42,6 +43,25 @@ import fs.storage_claim { StorageClaim, storage_claim, storage_claimed }
 import goliath.dir_entry { NsEntry }
 
 pub const KFS_OK: i32 = 0
+
+# Whether the storage volume is plain or encrypted, which decides when its
+# image may be mounted. A plain volume is attached at boot; an encrypted
+# volume's cipher key arrives from userspace (BlockKeyInstall, AGAST #5600),
+# so kfs_mount waits for kfs_key_installed.
+pub enum StorageMode
+    Plain            # no cipher layer: mount at boot
+    Encrypted        # mount after the volume key is installed
+
+# Whether this kernel build is for an encrypted volume. The shipped kernel is
+# the plain build CI boots: the image is attached at boot as before. An FDE
+# build flips this, and the mount waits for BlockKeyInstall (AGAST #5600).
+const STORAGE_ENCRYPTED: bool = false
+
+# The storage mode this build uses.
+pub fn storage_mode() -> StorageMode
+    if STORAGE_ENCRYPTED
+        return StorageMode.Encrypted
+    StorageMode.Plain
 
 # ============================================================================
 # Allocator and block device
@@ -113,59 +133,48 @@ var g_kfs_pstore: MemoryBlobStore
 var g_kfs_pns: Namespace
 var g_kfs_dev: BlockDevice
 var g_kfs_has_dev: bool = false
+# The device kfs_init was given: remembered for kfs_mount, which attaches it.
+var g_kfs_storage: *VirtioBlkDevice = 0 as *VirtioBlkDevice
+# The storage-format boot option, held for kfs_mount's claim.
+var g_kfs_format: bool = false
+# The volume's StorageMode, and whether its key has arrived.
+var g_kfs_mode: StorageMode = StorageMode.Plain
+var g_kfs_key_ready: bool = false
+# Whether kfs_mount has run (or found no device): the image is attached once.
+var g_kfs_mounted: bool = false
 # Its commits and saves: the gate, `pending`, the faults (fs/persist.ritz)
 var g_kfs_persist: Persist
-# kfs_init's verdict on the storage device (fs/storage_claim.ritz)
+# kfs_mount's verdict on the storage device (fs/storage_claim.ritz)
 var g_kfs_claim: StorageClaim = StorageClaim.Unreadable
 var g_kfs_initialized: bool = false
+# kfs_inject_faults may run before a deferred kfs_mount, so keep them here
+# and apply them when the Persist is built.
+var g_kfs_fault_persist: bool = false
+var g_kfs_fault_sync: bool = false
 # When kfs_save last ran (time_ns; 0 = never), for kfs_save_later's debounce
 var g_kfs_last_save_ns: u64 = 0
 # The file clock (kfs_clock): this boot's offset, and the last time it gave.
 var g_kfs_clock_base: u64 = 0
 var g_kfs_clock_last: u64 = 0
 
-# Start the kernel namespace. The storage device holds the persistent /var
-# subtree's goliath image (what the last boot saved); a blank device starts
-# it empty. The runtime tree starts empty and the initramfs loads into it, so
-# the image holds what was written, not the initramfs. 0, or -1 if the root
-# directory can't be allocated. A device whose image is damaged or unreadable
-# is logged and not used, so a save can't replace what may still be
-# recoverable; so is a device holding data that is not a goliath image,
-# unless `format` (the storage-format boot option) is set (AGAST #4883).
-pub fn kfs_init(storage: *VirtioBlkDevice, format: bool) -> i32
+# Start the kernel namespace: the runtime tree the initramfs loads into, and
+# an empty persistent /var subtree. The storage device's saved image is NOT
+# read here. kfs_mount attaches it, either at boot (StorageMode.Plain) or once
+# userspace has installed the volume key (StorageMode.Encrypted). The runtime
+# tree is never restored from the image, so a saved file cannot shadow a boot
+# binary. 0, or -1 if the root directory can't be allocated.
+pub fn kfs_init(storage: *VirtioBlkDevice, format: bool, mode: StorageMode) -> i32
     if g_kfs_initialized
         return 0
+    g_kfs_storage = storage
+    g_kfs_format = format
+    g_kfs_mode = mode
     g_kfs_store = memory_store_new_in(kfs_allocator())
     g_kfs_pstore = memory_store_new_in(kfs_allocator())
     g_kfs_ns = namespace_new(@g_kfs_store)
     g_kfs_pns = namespace_new(@g_kfs_pstore)
-    if storage != 0 as *VirtioBlkDevice
-        g_kfs_dev = BlockDevice { dev: storage as *u8, sectors: (*storage).capacity, read: kfs_dev_read, write: kfs_dev_write, flush: kfs_dev_flush }
-        g_kfs_claim = storage_claim(@g_kfs_dev, @g_kfs_pstore, @g_kfs_pns, format)
-        g_kfs_has_dev = storage_claimed(g_kfs_claim)
-        if g_kfs_claim == StorageClaim.Foreign
-            klog("kfs: block device 1 holds data that is not a goliath image; not using it\n" as StrView)
-        else if g_kfs_claim == StorageClaim.Format
-            klog("kfs: block device 1 holds data that is not a goliath image; storage-format set, formatting it\n" as StrView)
-        else if g_kfs_claim == StorageClaim.Unreadable
-            klog("kfs: storage image unreadable; not using it\n" as StrView)
-        if g_kfs_claim != StorageClaim.Image
-            # A failed load may have stored part of the image
-            g_kfs_pstore = memory_store_new_in(kfs_allocator())
-            g_kfs_pns = namespace_new(@g_kfs_pstore)
-    var dev: Option<*BlockDevice> = None
-    if g_kfs_has_dev
-        dev = Some(@g_kfs_dev)
-    g_kfs_persist = persist_new(@g_kfs_pns, dev, kfs_gate())
-    # This boot's file clock starts past every time the image holds
-    g_kfs_clock_base = namespace_max_modified(@g_kfs_pns)
-    g_kfs_clock_last = g_kfs_clock_base
     g_kfs_initialized = true
     if namespace_exists(@g_kfs_ns, "/") == false
-        return -1
-    # /var's mount point, so readdir of / lists it. Without storage there is
-    # none, and a /var path is a missing runtime-tree path.
-    if g_kfs_has_dev and kfs_mkdir(@g_kfs_ns, "/var") != KFS_OK
         return -1
     # /tmp, every process's TMPDIR: in the runtime tree, so it starts empty
     # each boot. The initramfs may list it too; its mkdir then finds it.
@@ -178,6 +187,84 @@ pub fn kfs_init(storage: *VirtioBlkDevice, format: bool) -> i32
     if sys_made != KFS_OK and sys_made != Errno.Exist as i32
         return -1
     0
+
+# The volume key is installed (BlockKeyInstall, AGAST #5600). That syscall
+# calls this and then kfs_mount; an Encrypted volume refuses to mount until
+# it has. A plain volume never waits.
+pub fn kfs_key_installed()
+    g_kfs_key_ready = true
+
+# Mount the storage volume: attach it (the cipher layer wraps the device at
+# the BlockDevice below), load the persistent /var subtree from its goliath
+# image, count this boot and save it. The runtime tree, and the initramfs in
+# it, is not touched: the image holds only /var, so no stale saved file can
+# shadow a boot binary. A blank device starts the subtree empty; a damaged or
+# foreign one is logged and not used, so a save can't replace what may still
+# be recoverable, unless `format` (the storage-format boot option) asks to
+# format it. 0; Errno.Inval before kfs_init; Errno.Perm for an encrypted
+# volume whose key is not installed; -1 if /var's mount point can't be made;
+# 0 with no device (logged).
+pub fn kfs_mount() -> i32
+    if not g_kfs_initialized
+        return Errno.Inval as i32
+    if g_kfs_mounted
+        return KFS_OK
+    if g_kfs_mode == StorageMode.Encrypted and not g_kfs_key_ready
+        return Errno.Perm as i32
+    if g_kfs_storage == 0 as *VirtioBlkDevice
+        kfs_boot(0 as *VirtioBlkDevice)
+        g_kfs_mounted = true
+        return KFS_OK
+    g_kfs_dev = BlockDevice {
+        dev: g_kfs_storage as *u8,
+        sectors: g_kfs_storage.capacity,
+        read: kfs_dev_read,
+        write: kfs_dev_write,
+        flush: kfs_dev_flush
+    }
+    g_kfs_claim = storage_claim(@g_kfs_dev, @g_kfs_pstore, @g_kfs_pns, g_kfs_format)
+    g_kfs_has_dev = storage_claimed(g_kfs_claim)
+    if g_kfs_claim == StorageClaim.Foreign
+        klog("kfs: block device 1 holds data that is not a goliath image; not using it\n" as StrView)
+    else if g_kfs_claim == StorageClaim.Format
+        klog("kfs: block device 1 holds data that is not a goliath image; storage-format set, formatting it\n" as StrView)
+    else if g_kfs_claim == StorageClaim.Unreadable
+        klog("kfs: storage image unreadable; not using it\n" as StrView)
+    if g_kfs_claim != StorageClaim.Image
+        # A failed load may have stored part of the image
+        g_kfs_pstore = memory_store_new_in(kfs_allocator())
+        g_kfs_pns = namespace_new(@g_kfs_pstore)
+    var dev: Option<*BlockDevice> = None
+    if g_kfs_has_dev
+        dev = Some(@g_kfs_dev)
+    g_kfs_persist = persist_new(@g_kfs_pns, dev, kfs_gate())
+    g_kfs_persist.fault_persist = g_kfs_fault_persist
+    g_kfs_persist.fault_sync = g_kfs_fault_sync
+    # This boot's file clock starts past every time the image holds
+    g_kfs_clock_base = namespace_max_modified(@g_kfs_pns)
+    g_kfs_clock_last = g_kfs_clock_base
+    # /var's mount point, so readdir of / lists it. Without a claimed device
+    # there is none, and a /var path is a missing runtime-tree path. The
+    # initramfs may list it too; Exist is the same directory.
+    if g_kfs_has_dev
+        let var_made: i32 = kfs_mkdir(@g_kfs_ns, "/var")
+        if var_made != KFS_OK and var_made != Errno.Exist as i32
+            return -1
+    g_kfs_mounted = true
+    kfs_boot(g_kfs_storage)
+    KFS_OK
+
+# The boot's mount step: attach a plain volume now, and leave an encrypted
+# one for BlockKeyInstall, saying so. A mount failure is logged here because
+# the boot continues without persistent storage.
+pub fn kfs_mount_boot()
+    if g_kfs_mode == StorageMode.Encrypted
+        klog("  [..] Persistent storage (waiting for the volume key)\n" as StrView)
+        return
+    if kfs_mount() != 0
+        # No "[..] Persistent storage" line was printed, so do not overwrite
+        # the previous one.
+        klog("  [!!] Persistent storage (mount failed)\n" as StrView)
 
 # The kernel namespace (null before kfs_init): the runtime tree the initramfs
 # loads into.
@@ -260,9 +347,12 @@ pub fn kfs_save_later() -> i32
 # changes anything; with fault-sync every save to the storage device fails
 # with EIO. The editor's acceptance test checks what a save reports then,
 # and what the running system and the next boot read.
-# main.ritz calls this after kfs_boot, so the boot's own /var write and
-# save are not failed.
+# main.ritz calls this after kfs_mount, so the boot's own /var write and
+# save are not failed. A deferred mount may still be ahead, so the flags are
+# kept and applied when kfs_mount builds the Persist.
 pub fn kfs_inject_faults(persist: bool, sync: bool)
+    g_kfs_fault_persist = persist
+    g_kfs_fault_sync = sync
     g_kfs_persist.fault_persist = persist
     g_kfs_persist.fault_sync = sync
     if persist
@@ -587,8 +677,8 @@ pub fn kfs_record_boot() -> i64
     let ns: *Namespace = kfs_get()
     if ns == 0 as *Namespace
         return Errno.NoDev as i64
-    # The count is the persistent subtree's (/var's): the initramfs has not
-    # loaded yet, and it never holds /var.
+    # The count is the persistent subtree's (/var's): the runtime tree,
+    # the initramfs included, is never saved.
     let pns: *Namespace = kfs_persist_get()
     var size: u64 = 0
     let old: *u8 = kfs_read(pns, "/boots", @size)
@@ -613,7 +703,7 @@ pub fn kfs_record_boot() -> i64
         return src as i64
     boots as i64
 
-# kernel_main's boot phase for the goliath image: count this boot and log the
+# kfs_mount's phase for the goliath image: count this boot and log the
 # "Persistent storage" line the boot gates grep (moved from main.ritz, #4887).
 # storage_dev is the device kfs_init was given; null when none was found.
 pub fn kfs_boot(storage_dev: *VirtioBlkDevice)

@@ -25,16 +25,29 @@ and exec call goliath's `namespace_*` through it.
 
 ## Boot order
 
+The boot is two phases so an encrypted volume can wait for its key, and so
+the runtime tree is never restored from disk. `kfs_init` makes the namespace
+and the initramfs loads into it; `kfs_mount` attaches the image afterwards.
+
 1. `virtio_blk_init_nth(1)`: the storage disk, if there is one.
-2. `kfs_init(storage)`: restore the namespace from the disk's goliath image
-   (`block_store_load`); a blank disk, or none, starts an empty tree.
-3. `kfs_record_boot()`: count this boot in `/var/boots` and save the image
+2. `kfs_init(storage, format, mode)`: make the empty runtime tree and the
+   empty persistent `/var` subtree. The disk's image is not read yet.
+3. The initramfs loads into the runtime tree. The loader collects the whole
+   archive in one goliath `TreeBuild` and commits it once, so each directory
+   is stored once rather than once per file below it.
+4. `kfs_mount()`: attach the disk, restore the persistent `/var` subtree
+   from its goliath image (`block_store_load`; a blank disk, or none, starts
+   an empty subtree), count this boot in `/var/boots` and save
    (`block_store_save`). The log says
    `[OK] Persistent storage (goliath image: boot N, M blobs)`.
-4. The initramfs loads on top, so the saved image holds what was written,
-   not the boot binaries. The loader collects the whole archive in one
-   goliath `TreeBuild` and commits it once, so each directory is stored
-   once rather than once per file below it.
+
+`kfs_mount` never touches the runtime tree, so a stale saved file cannot
+shadow an initramfs binary, and the save writes only the persistent
+subtree, so the image holds what was written, not the boot binaries. On a
+plain volume it runs at boot; on an encrypted volume it runs when
+userspace's `BlockKeyInstall` has installed the key, and it refuses with
+`EPERM` before then. The plain boot is what CI uses (`STORAGE_ENCRYPTED` in
+`kernel/src/fs/kfs.ritz`).
 
 `tools/test_tier1_boot.sh` boots the GRUB image twice on one blank qcow2
 storage disk and requires `boot 1`, then `boot 2`.
@@ -59,5 +72,5 @@ or delete of the path then can't free the bytes under a reader.
 - Nothing saves after boot: files written at run time persist only if a later
   boot's save includes them. A `sync` syscall, or a save on close, is
   follow-up work.
-- Saves write the whole namespace. Once run-time saves exist, they will also
-  write the initramfs binaries.
+- A save writes the whole persistent subtree, not a delta. That subtree is
+  `/var`; the runtime tree, and the initramfs in it, is never written.

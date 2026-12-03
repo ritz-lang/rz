@@ -132,10 +132,20 @@ var g_disk: *u8
 var g_disk_len: u64 = 0
 var g_calls: i32 = 0
 var g_injected: i32 = 0
+var g_inject_failures: bool = true
 
 pub fn blk_stub_set(disk: *u8, len: u64)
     g_disk = disk
     g_disk_len = len
+    g_dev.capacity = len / 512
+
+pub fn blk_stub_dev() -> *VirtioBlkDevice
+    @g_dev
+
+# Read errors are what the initramfs retry test injects; a test that saves a
+# goliath image turns them off.
+pub fn blk_stub_inject(on: bool)
+    g_inject_failures = on
 
 pub fn blk_stub_injected() -> i32
     g_injected
@@ -145,7 +155,7 @@ pub fn virtio_blk_get_device() -> *VirtioBlkDevice
 
 pub fn virtio_blk_read(dev: *VirtioBlkDevice, sector: u64, count: u32, buf: *u8) -> i32
     g_calls = g_calls + 1
-    if g_calls % 4 == 0
+    if g_inject_failures and g_calls % 4 == 0
         g_injected = g_injected + 1
         return -5
     let start: u64 = sector * 512
@@ -160,7 +170,15 @@ pub fn virtio_blk_read(dev: *VirtioBlkDevice, sector: u64, count: u32, buf: *u8)
     0
 
 pub fn virtio_blk_write(dev: *VirtioBlkDevice, sector: u64, count: u32, buf: *u8) -> i32
-    -5
+    let start: u64 = sector * 512
+    let n: u64 = count as u64 * 512
+    if start + n > g_disk_len
+        return -5
+    var i: u64 = 0
+    while i < n
+        *(g_disk + start + i) = *(buf + i)
+        i = i + 1
+    0
 
 pub fn virtio_blk_flush(dev: *VirtioBlkDevice) -> i32
     0
@@ -260,7 +278,7 @@ INITRAMFS = f"""\
 import ritzlib.sys
 import serial {{ StrView }}
 import drivers.virtio.blk {{ VirtioBlkDevice, blk_stub_set, blk_stub_injected }}
-import fs.kfs {{ kfs_init, kfs_get, kfs_read, kfs_blob_count }}
+import fs.kfs {{ kfs_init, kfs_get, kfs_read, kfs_blob_count, StorageMode }}
 import fs.initramfs {{ initramfs_load }}
 import io {{ halt_count }}
 
@@ -293,7 +311,7 @@ fn main() -> i32
     blk_stub_set(@g_image[0], len as u64)
 
     # No storage device: an empty namespace
-    if kfs_init(0 as *VirtioBlkDevice, false) != 0
+    if kfs_init(0 as *VirtioBlkDevice, false, StorageMode.Plain) != 0
         return 91
     initramfs_load()
     if halt_count() != 0
@@ -360,10 +378,10 @@ KFS_BORROWED = """\
 import ritzlib.sys
 import serial { StrView }
 import drivers.virtio.blk { VirtioBlkDevice }
-import fs.kfs { kfs_init, kfs_get, kfs_read, kfs_write_borrowed }
+import fs.kfs { kfs_init, kfs_get, kfs_read, kfs_write_borrowed, StorageMode }
 
 fn main() -> i32
-    if kfs_init(0 as *VirtioBlkDevice, false) != 0
+    if kfs_init(0 as *VirtioBlkDevice, false, StorageMode.Plain) != 0
         return 91
     var data: [4]u8 = [97, 98, 99, 100]
     if kfs_write_borrowed(kfs_get(), "/f", @data[0], 4) != 0
@@ -386,3 +404,178 @@ KFS_BORROWED_CLAIMS = {1: "kfs_write_borrowed stores the file",
 def test_kfs_write_borrowed_adopts_the_callers_bytes(tmp_path):
     rc = _run(tmp_path, KFS_BORROWED)
     assert rc == 0, f"borrowed write claim failed: {KFS_BORROWED_CLAIMS.get(rc, f'exit {rc}')}"
+
+# --- two-phase mount (AGAST #5601) ---------------------------------------------
+
+# kfs_init makes the namespace the initramfs loads into. kfs_mount attaches
+# the saved /var image afterwards, which is what an encrypted volume waits to
+# do until BlockKeyInstall has installed the key. The image holds a stale
+# /bin/init and the old boot count; the mount must not shadow the initramfs
+# binary, and must count and save the boot.
+TWO_PHASE = """\
+import ritzlib.sys
+import ritzlib.span { Span, span_from_ptr }
+import serial { StrView }
+import drivers.virtio.blk {
+    VirtioBlkDevice, virtio_blk_read, virtio_blk_write, virtio_blk_flush,
+    blk_stub_set, blk_stub_dev, blk_stub_inject,
+}
+import fs.kfs {
+    kfs_init, kfs_mount, kfs_key_installed, kfs_get, kfs_persist_get,
+    kfs_read, kfs_has_storage, StorageMode,
+}
+import fs.initramfs { initramfs_set_boot_image, initramfs_load }
+import io { halt_count }
+import goliath.hosted { memory_store_new }
+import goliath.blob_store { MemoryBlobStore }
+import goliath.block_store { BlockDevice, block_store_save, block_store_load }
+import goliath.namespace { Namespace, namespace_new, namespace_write, namespace_mkdir }
+import goliath.error { ErrorCode }
+import syscall.errno { Errno }
+
+var g_store_disk: [1048576]u8
+var g_boot_tar: [65536]u8
+var g_boot_tar_len: u64 = 0
+
+# The storage image's block callbacks: the virtio stub is the one device.
+fn disk_read(ctx: *u8, lba: u64, count: u32, buf: *u8) -> i32
+    virtio_blk_read(blk_stub_dev(), lba, count, buf)
+
+fn disk_write(ctx: *u8, lba: u64, count: u32, buf: *u8) -> i32
+    virtio_blk_write(blk_stub_dev(), lba, count, buf)
+
+fn disk_flush(ctx: *u8) -> i32
+    virtio_blk_flush(blk_stub_dev())
+
+# A goliath image holding a stale /bin/init and boot count 1, as an earlier
+# boot's save could leave behind.
+fn write_image() -> i32
+    let store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    var stale: [6]u8 = [115, 116, 97, 108, 101, 33]     # stale!
+    var one: [1]u8 = [49]                               # 1
+    let stale_bytes: Span<u8> = span_from_ptr<u8>(@stale[0], 6)
+    let one_bytes: Span<u8> = span_from_ptr<u8>(@one[0], 1)
+    if namespace_mkdir(@ns, "/bin") != ErrorCode.Ok
+        return 40
+    if namespace_write(@ns, "/bin/init", @stale_bytes) != ErrorCode.Ok
+        return 41
+    if namespace_write(@ns, "/boots", @one_bytes) != ErrorCode.Ok
+        return 42
+    let dev: BlockDevice = BlockDevice { dev: 0 as *u8, sectors: 2048, read: disk_read, write: disk_write, flush: disk_flush }
+    if block_store_save(@dev, @ns) != ErrorCode.Ok
+        return 43
+    0
+
+fn file_is(ns: *Namespace, path: StrView, want: StrView) -> bool
+    var size: u64 = 0
+    let data: *u8 = kfs_read(ns, path, @size)
+    if data == 0 as *u8 or size != want.len as u64
+        return false
+    var i: i64 = 0
+    while i < want.len
+        if *(data + i) != want.get(i)
+            return false
+        i = i + 1
+    true
+
+fn main() -> i32
+    let fd: i32 = sys_open(c"initramfs.tar", 0)
+    if fd < 0
+        return 90
+    var len: i64 = 0
+    while true
+        let n: i64 = sys_read(fd, @g_boot_tar[0] + len, 65536 - len)
+        if n <= 0
+            break
+        len = len + n
+    sys_close(fd)
+    g_boot_tar_len = len as u64
+    if g_boot_tar_len == 0
+        return 95
+
+    blk_stub_inject(false)
+    blk_stub_set(@g_store_disk[0], 1048576)
+    let built: i32 = write_image()
+    if built != 0
+        return built
+
+    initramfs_set_boot_image(@g_boot_tar[0] as u64, g_boot_tar_len)
+    # Phase 1: the namespace exists and carries the initramfs, and no image
+    # is mounted yet.
+    if kfs_init(blk_stub_dev(), false, StorageMode.Encrypted) != 0
+        return 91
+    initramfs_load()
+    if halt_count() != 0
+        return 96
+    if not file_is(kfs_get(), "/bin/init", "boot!")
+        return 1
+    if kfs_has_storage()
+        return 2
+    # Phase 2 before the key is installed: an encrypted volume refuses.
+    if kfs_mount() != Errno.Perm as i32
+        return 3
+    if not file_is(kfs_get(), "/bin/init", "boot!")
+        return 4
+    # The key is installed: the image loads, the boot is counted and saved,
+    # and the initramfs binary still wins over the image's stale one.
+    kfs_key_installed()
+    if kfs_mount() != 0
+        return 6
+    if not kfs_has_storage()
+        return 7
+    if not file_is(kfs_get(), "/bin/init", "boot!")
+        return 8
+    if not file_is(kfs_persist_get(), "/boots", "2")
+        return 9
+    # The save left the same image the next boot would load.
+    let store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    let dev: BlockDevice = BlockDevice { dev: 0 as *u8, sectors: 2048, read: disk_read, write: disk_write, flush: disk_flush }
+    if block_store_load(@dev, @store, @ns) != ErrorCode.Ok
+        return 10
+    if not file_is(@ns, "/boots", "2")
+        return 11
+    0
+"""
+
+TWO_PHASE_CLAIMS = {
+    1: "the initramfs binary resolves before the mount",
+    2: "no storage is mounted before the key is installed",
+    3: "an encrypted volume refuses to mount without its key",
+    4: "the initramfs binary still resolves after the refused mount",
+    6: "the mount succeeds once the key is installed",
+    7: "the volume is mounted after the key install",
+    8: "the mounted image did not shadow the initramfs binary",
+    9: "the mount counted the boot in the persistent subtree",
+    10: "the mounted image can be loaded back",
+    11: "the save holds the counted boot",
+    90: "test setup: open initramfs.tar",
+    91: "test setup: kfs_init",
+    40: "test setup: make /bin in the storage image",
+    41: "test setup: write the stale binary to the storage image",
+    42: "test setup: write the old boot count",
+    43: "test setup: save the storage image",
+    95: "test setup: read initramfs.tar",
+    96: "test setup: the initramfs loads",
+}
+
+
+def _tiny_tar(path):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+        info = tarfile.TarInfo(name="./bin")
+        info.type = tarfile.DIRTYPE
+        tar.addfile(info)
+        data = b"boot!"
+        info = tarfile.TarInfo(name="./bin/init")
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+    path.write_bytes(buf.getvalue())
+
+
+@pytest.mark.integration
+def test_kfs_mount_waits_for_the_key_and_never_shadows_the_initramfs(tmp_path):
+    _tiny_tar(tmp_path / "initramfs.tar")
+    rc = _run(tmp_path, TWO_PHASE)
+    assert rc == 0, f"two-phase mount claim failed: {TWO_PHASE_CLAIMS.get(rc, f'exit {rc}')}"

@@ -182,8 +182,8 @@ key never enters the kernel.
 ## Unlock, and why it comes before Prism
 
 The storage volume is mounted **after** userspace has unlocked it, which
-changes the kernel's boot order. Today `kfs_init` loads the Goliath image
-at kernel boot, before init runs. With FDE it becomes two phases:
+changes the kernel's boot order. A plain build still mounts at kernel boot,
+before init runs; with FDE it becomes two phases:
 
 ```
 loader (ESP, plaintext) → kernel + initramfs (plaintext) → init
@@ -193,6 +193,14 @@ loader (ESP, plaintext) → kernel + initramfs (plaintext) → init
   3. prismd       compositor starts, now with a filesystem behind it
   4. prism-session → greeter → session
 ```
+
+In the kernel (`fs/kfs.ritz`), `kfs_init` is phase 1: it makes the runtime
+namespace, the initramfs loads into it, and no image is read. `kfs_mount` is
+phase 2: it attaches the block device (where the cipher wrapper plugs in),
+loads the persistent `/var` subtree, counts the boot and saves. An encrypted
+volume's mount refuses with `EPERM` until `BlockKeyInstall` has installed the
+key; the plain volume mounts at boot (`STORAGE_ENCRYPTED` in
+`kernel/src/fs/kfs.ritz` is off, which is the CI build).
 
 The unlock prompt is a userspace program, not the compositor, for one
 reason: `prismd` will own the input device and route every keystroke to
@@ -254,7 +262,7 @@ context, with no allocation and a 16 KiB stack.
 | `cryptosec` | Argon2id | Passphrase KDF; only `bcrypt_pbkdf` exists today |
 | `cryptosec` | ChaCha20, Poly1305 and HKDF-SHA256 built freestanding | The kernel crypt layer; linked, and boot-test mode runs the RFC 8439 and RFC 5869 vectors |
 | Harland kernel | `GetRandom` from RDRAND/RDSEED, and a refusal when neither exists | Salts, keys and volume ids must never fall back |
-| Harland kernel | A block layer with the crypt wrapper and deferred mount | FDE below Goliath; `kfs_init` after unlock |
+| Harland kernel | A block layer with the crypt wrapper and deferred mount | FDE below Goliath; `kfs_mount` after unlock |
 | Harland sys/ABI | `CAP_TYPE_BLOCK` plus `BlockKeyInstall` / `BlockKeyWipe` | The key moves by syscall, never on a channel or argv |
 | Harland kernel | Zeroization that survives the optimizer | Key hygiene |
 | Harland kernel | SIMD state save (E4.3) | XMM/YMM survive a context switch; AES-NI becomes usable |

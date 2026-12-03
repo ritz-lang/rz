@@ -413,7 +413,7 @@ Verified against the tree at the time of writing.
 | Spawn with caps | `spawn_io` carries stdio only; children inherit DISPLAY/CHANNEL/NAMESPACE/RESOLVER ambiently | Explicit capability list at spawn; no ambient DISPLAY |
 | Display authority | `cap_inherit_ambient` copies `CAP_TYPE_DISPLAY` to every child | Seed DISPLAY to init only; grant to `prismd` explicitly; never inherit |
 | Input authority | `InputPoll` (50) / `InputRead` (51) are ungated | `CAP_TYPE_INPUT`; the unlock client and `prismd` hold it, no one else |
-| Storage unlock | `kfs_init` mounts at kernel boot, before any process exists | `CAP_TYPE_BLOCK` and `BlockKeyInstall`; mount deferred until the `unlock` client has installed the volume key |
+| Storage unlock | The plain build's `kfs_mount` runs at kernel boot, before any process exists | `CAP_TYPE_BLOCK` and `BlockKeyInstall`; mount deferred until the `unlock` client has installed the volume key |
 | Cap transfer over IPC | `MSG_FLAG_CAPS_FOLLOW` is defined, not implemented | Not needed for v1: grant the SHM handle by pid; implement later for generality |
 | Process limit | `MAX_PROCS = 32` | 128 |
 | PTY limit | `PTY_MAX = 8` | 64 |
