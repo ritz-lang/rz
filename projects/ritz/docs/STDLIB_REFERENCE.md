@@ -105,6 +105,7 @@ itself.
    - [buf](#buf) - Buffer and parsing utilities
 5. [System Interface](#system-interface)
    - [sys](#sys) - Raw syscall wrappers
+   - [shm](#shm) - Anonymous shared memory as a grantable capability (Harland)
    - [Program entry](#program-entry) - `_start` and the `main` signatures
 6. [I/O Operations](#io-operations)
    - [io](#io) - Console I/O
@@ -2786,6 +2787,53 @@ module-private.
 #### Error Codes
 
 `EPERM`, `ENOENT`, `EINTR`, `EIO`, `EAGAIN`, `ENOMEM`, `EACCES`, `EEXIST`, `ENOTDIR`, `EISDIR`, `EINVAL`, `ENOSPC`, `EPIPE`
+
+---
+
+### shm
+
+**Module**: `ritzlib.shm`
+
+Anonymous shared memory as a grantable capability (Harland; every operation
+is `Err(NoSys)` on Linux). `Shm.create(size)` asks ShmCreate (235) for a
+page-aligned object and holds its packed `CAP_TYPE_SHM` handle;
+`Shm.from_handle(handle, size)` wraps a handle a granter sent you.
+
+| Member | Signature | What it does |
+|--------|-----------|--------------|
+| `Shm.create` | `fn(size: i64) -> Result<Shm, Errno>` | A new object, rounded up to pages; `Err(Inval)` for an empty or over-1-TiB request, `Err(NoMem)` when the kernel is full, `Err(Perm)` with no capability table |
+| `Shm.from_handle` | `fn(handle: i64, size: i64) -> Result<Shm, Errno>` | A Shm for a handle another process granted; `Err(Inval)` unless the size is a positive whole number of pages |
+| `Shm.size` | `fn() -> i64` | The object's bytes |
+| `Shm.map` | `fn() -> Result<Span<u8>, Errno>` | Map it into the caller and return its bytes; writable with the WRITE right; `Err(Perm)` without a handle, `Err(NoDev)` for a retired object |
+| `Shm.grant_to` | `fn(pid: i32, rights: i64) -> Result<i64, Errno>` | Give `pid` a handle with `rights` and return that process's packed handle to send it; needs GRANT |
+| `Shm.revoke` | `fn() -> Result<(), Errno>` | Drop the caller's handle; the last one unmaps the object and frees its pages |
+
+`SHM_RIGHT_READ`, `SHM_RIGHT_WRITE` and `SHM_RIGHT_GRANT` are the rights
+bits, and `SHM_PAGE_SIZE` is 4096. There is no ambient inheritance: a
+spawned process starts with none of its parent's shared objects, so the
+granter sends the packed handle (over a channel, or a pipe as indium's
+`shm_test` does) and the receiver adopts it.
+
+```ritz
+import ritzlib.shm { Shm, SHM_PAGE_SIZE, SHM_RIGHT_READ, SHM_RIGHT_WRITE }
+import ritzlib.errno { Errno }
+
+pub fn main() -> i32
+    match Shm.create(SHM_PAGE_SIZE)
+        Ok(s) =>
+            var shm: Shm = s
+            match shm.map()
+                Ok(bytes) =>
+                    if bytes.len() > 0
+                        *(bytes.get_ptr(0)) = 1
+                Err(_) => pass
+            match shm.grant_to(2, SHM_RIGHT_READ | SHM_RIGHT_WRITE)
+                Ok(_) => pass           # the packed handle, to send child 2
+                Err(_) => pass
+            shm.revoke()
+        Err(_) => pass                  # NoSys off Harland
+    0
+```
 
 ---
 

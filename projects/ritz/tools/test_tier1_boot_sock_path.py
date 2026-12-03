@@ -45,7 +45,7 @@ FAKE_QEMU = textwrap.dedent("""\
     # the kernel's banner and boot-test self-tests (\\harland\\boot-test,
     # #1887), then its ring dump repeating both (\\harland\\klog-dump, #1885)
     names = ("cmdline vmm random crypto higher-half heap ipc channel-close channel-debug-print munmap "
-             "mmap-failure pmm-above-4g mmap-overlap mmap-cursor mmap-driver-window elf-loader clock-realtime sysret nmi-gs ist-nest nmi-nest cap-device shm-map virtio-blk-read proc-create-init proc-pty-stress driver-enter driver-fault driver-preempt driver-reap drv-irq-wait drv-mmio-map drv-dma-alloc drv-dma-free console-poll shm-wait net-attach net-info shm-retire net-addr frame-ring spawn-pages drv-quiesce smp-user").split()
+             "mmap-failure pmm-above-4g mmap-overlap mmap-cursor mmap-driver-window elf-loader clock-realtime sysret nmi-gs ist-nest nmi-nest cap-device shm-map shm-create virtio-blk-read proc-create-init proc-pty-stress driver-enter driver-fault driver-preempt driver-reap drv-irq-wait drv-mmio-map drv-dma-alloc drv-dma-free console-poll shm-wait net-attach net-info shm-retire net-addr frame-ring spawn-pages drv-quiesce smp-user").split()
     log = ("\\n========================================\\n    Hello from Harland!\\n========================================\\n"
            + "\\r  [OK] Entropy source: RDRAND\\n"
            + "".join(f"[boot-test] PASS {n}\\n" for n in names)

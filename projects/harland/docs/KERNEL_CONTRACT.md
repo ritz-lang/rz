@@ -457,16 +457,34 @@ pub struct CapInfo
 
 > **Struck.** This draft once numbered `SYS_SHM_CREATE` 50, `SYS_SHM_MAP` 51,
 > `SYS_SHM_UNMAP` 52, `SYS_IRQ_WAIT` 60, `SYS_DMA_ALLOC` 61, `SYS_DMA_FREE` 62,
-> `SYS_MMIO_MAP` 63 and `SYS_IRQ_ACK` 64. None of them exist, and none of 50–64
-> is allocated for a driver ABI: 50 and 51 are `InputPoll` and `InputRead`
+> `SYS_MMIO_MAP` 63 and `SYS_IRQ_ACK` 64. None of 50–64 is allocated for a
+> driver ABI: 50 and 51 are `InputPoll` and `InputRead`
 > (`syscall/numbers.ritz`), and 60 and 61 stay free for their Linux meanings.
-> Do not reintroduce these numbers.
+> Do not reintroduce these numbers. The live shared-memory calls are
+> `ShmCreate` (235) and `ShmMap` (227), below.
 
 #### Shared memory: `CAP_TYPE_SHM`
 
-Shared memory is a `CAP_TYPE_SHM` capability (`cap/types.ritz`), granted and
-revoked with `SYS_CAP_GRANT` (40) and `SYS_CAP_REVOKE` (41) and mapped with
-`ShmMap` (227). There is no separate `SYS_SHM_*` family.
+Shared memory is a `CAP_TYPE_SHM` capability (`cap/types.ritz`): created by
+`ShmCreate` (235), granted and revoked with `SYS_CAP_GRANT` (40) and
+`SYS_CAP_REVOKE` (41), and mapped with `ShmMap` (227).
+
+#### SYS_SHM_CREATE (235)
+
+```
+shm_create(size) -> shm handle | -errno
+```
+
+- Creates a page-aligned anonymous object of `size` bytes and inserts a
+  read, write and grant handle for it into the caller's table, packed as
+  `index | generation << 32`.
+- Inval for an empty request or one over `SHM_MAX_PAGES` pages (the kernel
+  maximum, smaller than ritzlib's request bound); Perm without a capability
+  table; NoMem when no object slot, frame or capability entry is free.
+- The object has no ambient holder. It lives while any table holds a handle
+  and is retired, unmapped and its pages freed when the last one gives it
+  up. `CapGrant` hands the handle to another process; a spawned process
+  inherits none of its parent's shared objects.
 
 ---
 

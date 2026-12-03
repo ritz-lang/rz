@@ -1,0 +1,161 @@
+# ritzlib/shm.ritz - anonymous shared memory as a grantable capability (Harland)
+#
+# ShmCreate (235) makes a page-aligned anonymous object in the caller's
+# capability table and returns a packed CAP_TYPE_SHM handle. Shm is that
+# handle and its size: create it, map it into the caller, grant the handle
+# to another process, and revoke it. The object lives while any capability
+# table holds a handle; the last revoke unmaps it and returns its pages.
+#
+# A second process maps the same object only after the holder grants it a
+# handle: grant_to returns the packed handle in the target's table, the
+# holder sends it, and the target adopts it with from_handle. There is no
+# ambient inheritance: a spawned process starts with none of its parent's
+# shared objects.
+#
+# Ownership: a Shm owns its capability and must be revoked once with
+# revoke(), which marks it revoked so a second call is Ok(()). Dropping a
+# Shm does not revoke; the process's exit frees its table.
+#
+# On Linux every operation is Err(NoSys): the object and the capability
+# that names it are Harland's.
+
+import ritzlib.sys {
+    syscall1, syscall3, SYS_SHM_CREATE, SYS_SHM_MAP, SYS_CAP_GRANT, SYS_CAP_REVOKE,
+}
+import ritzlib.errno { Errno, errno_from_raw }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_ptr }
+
+# A page, the granularity of an object's size.
+pub const SHM_PAGE_SIZE: i64 = 4096
+
+# The largest request create accepts, 1 TiB: past it the page count would
+# risk overflow. The kernel's own maximum is smaller.
+const SHM_MAX_REQUEST: i64 = 1 << 40
+
+# The read right on a shared object's handle.
+pub const SHM_RIGHT_READ: i64 = 1
+
+# Its write right: a map() is writable only with it.
+pub const SHM_RIGHT_WRITE: i64 = 2
+
+# Its grant right: grant_to needs it on the caller's handle.
+pub const SHM_RIGHT_GRANT: i64 = 8
+
+# A capability handle to an anonymous shared object, and its size.
+pub struct Shm
+    handle: i64    # packed index | generation << 32; -1 once revoked
+    size: i64      # bytes, a multiple of SHM_PAGE_SIZE
+
+impl Shm
+    # A new anonymous object of `size` bytes, rounded up to whole pages.
+    # Err(Inval) for a non-positive request or one past SHM_MAX_REQUEST;
+    # Err(NoSys) off Harland; Err(NoMem) when the kernel has no object,
+    # frame or capability entry free; Err(Perm) without a capability table.
+    pub fn create(size: i64) -> Result<Shm, Errno>
+        let aligned: i64 = align_up(size)
+        if aligned == 0
+            return Err(Errno.Inval)
+        let handle: i64 = platform_create(aligned)?
+        Ok(Shm { handle: handle, size: aligned })
+
+    # The Shm for the packed `handle` a granter sent you, of `size` bytes.
+    # Err(Inval) for a handle that is not positive or a size that is not a
+    # positive whole number of pages. Nothing is checked with the kernel
+    # until map(): a handle you were not granted is Err(Perm) there.
+    pub fn from_handle(handle: i64, size: i64) -> Result<Shm, Errno>
+        if handle <= 0 or size <= 0 or size % SHM_PAGE_SIZE != 0
+            return Err(Errno.Inval)
+        Ok(Shm { handle: handle, size: size })
+
+    # The object's size in bytes.
+    pub fn size(self: @Shm) -> i64
+        self.size
+
+    # Map the object into this process and return its bytes: user, NX,
+    # write-back, writable when the handle has WRITE. Err(BadF) once
+    # revoked; Err(NoSys) off Harland; Err(Perm) when this process holds no
+    # such handle; Err(NoDev) for a retired object, whose handle the kernel
+    # then drops; Err(NoMem) when the mapping or window is full.
+    pub fn map(self: @Shm) -> Result<Span<u8>, Errno>
+        if self.handle < 0
+            return Err(Errno.BadF)
+        let vaddr: i64 = platform_map(self.handle)?
+        Ok(span_from_ptr<u8>(vaddr as *u8, self.size))
+
+    # Give process `pid` a handle for this object with `rights` (a
+    # combination of SHM_RIGHT_*), and return that process's packed handle
+    # for the caller to send it. Err(BadF) once revoked or without GRANT on
+    # this handle; Err(Srch) for a pid with no capability table; Err(NoSys)
+    # off Harland.
+    pub fn grant_to(self: @Shm, pid: i32, rights: i64) -> Result<i64, Errno>
+        if self.handle < 0
+            return Err(Errno.BadF)
+        platform_grant(self.handle, pid, rights)
+
+    # Drop this process's handle. Nothing is retired while another table
+    # still holds one; the last revoke unmaps the object and frees its
+    # pages. Ok(()) once already revoked. Err(NoSys) off Harland; Err(BadF)
+    # for a handle the kernel does not hold, which the Shm is revoked by
+    # either way.
+    pub fn revoke(self: @&Shm) -> Result<(), Errno>
+        if self.handle < 0
+            return Ok(())
+        let handle: i64 = self.handle
+        self.handle = -1
+        platform_revoke(handle)?
+        Ok(())
+
+# `size` rounded up to whole pages, or 0 for a non-positive request or one
+# past SHM_MAX_REQUEST (where the multiplication could overflow).
+fn align_up(size: i64) -> i64
+    if size <= 0 or size > SHM_MAX_REQUEST
+        return 0
+    let pages: i64 = size / SHM_PAGE_SIZE + (if size % SHM_PAGE_SIZE != 0 then 1 else 0)
+    pages * SHM_PAGE_SIZE
+
+# A syscall's return as a Result: its value, or the errno it negated.
+fn checked(rc: i64) -> Result<i64, Errno>
+    if rc < 0
+        return Err(errno_from_raw(rc as i32))
+    Ok(rc)
+
+# ============================================================================
+# Harland: ShmCreate (235), ShmMap (227), CapGrant (40), CapRevoke (41)
+# ============================================================================
+
+[[target_os = "harland"]]
+fn platform_create(size: i64) -> Result<i64, Errno>
+    checked(syscall1(SYS_SHM_CREATE, size))
+
+[[target_os = "harland"]]
+fn platform_map(handle: i64) -> Result<i64, Errno>
+    checked(syscall1(SYS_SHM_MAP, handle))
+
+[[target_os = "harland"]]
+fn platform_grant(handle: i64, pid: i32, rights: i64) -> Result<i64, Errno>
+    checked(syscall3(SYS_CAP_GRANT, handle, pid as i64, rights))
+
+[[target_os = "harland"]]
+fn platform_revoke(handle: i64) -> Result<i64, Errno>
+    checked(syscall1(SYS_CAP_REVOKE, handle))
+
+# ============================================================================
+# Linux: no shared objects and no capability that names one
+# ============================================================================
+
+[[target_os = "linux"]]
+fn platform_create(size: i64) -> Result<i64, Errno>
+    Err(Errno.NoSys)
+
+[[target_os = "linux"]]
+fn platform_map(handle: i64) -> Result<i64, Errno>
+    Err(Errno.NoSys)
+
+[[target_os = "linux"]]
+fn platform_grant(handle: i64, pid: i32, rights: i64) -> Result<i64, Errno>
+    Err(Errno.NoSys)
+
+[[target_os = "linux"]]
+fn platform_revoke(handle: i64) -> Result<i64, Errno>
+    Err(Errno.NoSys)
