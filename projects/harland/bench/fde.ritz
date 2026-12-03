@@ -1,0 +1,281 @@
+# Harland - the full-disk-encryption block layer's performance bench
+#
+# Measures a RAM-backed goliath BlockDevice through the crypt layer
+# (`fs.crypt_block`) at both sector sizes: a sequential read and write over
+# a 64 MiB payload, and a 4 KiB random read and write. A plain RAM device
+# runs the same workloads as the baseline, so `tools/check_fde_bench.py`
+# reports the microseconds the crypt layer adds to each I/O beside the
+# throughput.
+#
+# The sequential workload transfers the whole 64 MiB payload per call;
+# the check runs it with a budget that performs at least 1 GiB, which is
+# the sustained read and write the design budgets. The random workload is
+# one 4 KiB I/O per call at a pseudo-random LBA, whatever the sector size.
+#
+# docs/FULL_DISK_ENCRYPTION.md, "Performance".
+
+import ritzlib.box { Box, box_zeroed }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.io { eprints }
+import ritzlib.span { span_from_ptr }
+import ritzunit.bench { Bencher, iter_state, black_box }
+
+import syscall.errno { Errno }
+import goliath.block_store { BlockDevice }
+import fs.crypt_block {
+    CIPHER_CHACHA20, CRYPT_HEADER_BYTES, CRYPT_SECTOR_512, CRYPT_SECTOR_4096,
+    CryptDevice, crypt_attach,
+}
+
+# The payload the benchmark works over, and so the run of one sequential
+# call. It is larger than the L3 cache of the laptop CPU, so a sequential
+# pass measures memory and cipher throughput rather than cache hits.
+const DISK_BYTES: i64 = 64 * 1024 * 1024
+
+# The random workload's I/O size: 4 KiB is the latency the design budgets,
+# at both device sector sizes (8 sectors at 512 B, one at 4 KiB).
+const RANDOM_IO_BYTES: i64 = 4096
+
+# The random workload's LCG seed. Non-zero and odd, so the first draw is not
+# LBA 0 and the full period is available.
+const RNG_SEED: u64 = 0x9E3779B97F4A7C15
+
+# ---------------------------------------------------------------------------
+# RAM disk behind the goliath BlockDevice ABI
+# ---------------------------------------------------------------------------
+#
+# `BlockDevice` dispatches through three function pointers whose signatures
+# are goliath's C-shaped device ABI: a `*u8` device handle, a `*u8` transfer
+# buffer and an i32 status, which the crypt layer and the test fakes use
+# unchanged. The callbacks are that boundary, so they take the ABI's raw
+# pointers and status rather than losing the device behind a typed wrapper
+# the caller of `BlockDevice.read` cannot see through.
+
+struct RamDisk
+    data: Vec<u8>
+    sectors: u64
+    sector_bytes: i64
+
+# standard-exempt: raw-ptr-param: goliath's BlockDevice.read ABI
+fn ram_read(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
+    let d: *RamDisk = dev as *RamDisk
+    if lba + count as u64 > d.sectors or lba + count as u64 < lba
+        return Errno.Io as i32
+    let base: i64 = (lba * d.sector_bytes as u64) as i64
+    let disk: [u8] = d.data[base..base + count as i64 * d.sector_bytes]
+    let out: [u8] = span_from_ptr<u8>(buf, disk.len)
+    out.copy_from(disk)
+    0
+
+# standard-exempt: raw-ptr-param: goliath's BlockDevice.write ABI
+fn ram_write(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
+    let d: *RamDisk = dev as *RamDisk
+    if lba + count as u64 > d.sectors or lba + count as u64 < lba
+        return Errno.Io as i32
+    let base: i64 = (lba * d.sector_bytes as u64) as i64
+    let disk: [u8] = d.data[base..base + count as i64 * d.sector_bytes]
+    let src: [u8] = span_from_ptr<u8>(buf, disk.len)
+    disk.copy_from(src)
+    0
+
+# standard-exempt: raw-ptr-param: goliath's BlockDevice.flush ABI
+fn ram_flush(dev: *u8) -> i32
+    0
+
+# standard-exempt: raw-ptr-param: the disk is reached through the Box's pointer
+fn ram_device(d: *RamDisk) -> BlockDevice
+    BlockDevice {
+        dev: d as *u8,
+        sectors: d.sectors,
+        read: ram_read,
+        write: ram_write,
+        flush: ram_flush,
+    }
+
+# ---------------------------------------------------------------------------
+# One bench's state
+# ---------------------------------------------------------------------------
+
+# The disk, the crypt volume attached to it, and the caller's transfer buffer.
+# The boxes keep the disk and the volume at stable addresses: the volume's
+# inner device points at the disk, so neither may move after the attach.
+struct BenchState
+    ram: Box<RamDisk>
+    crypt: Box<CryptDevice>
+    scratch: Vec<u8>
+    count: u32              # payload sectors one sequential transfer covers
+    io_sectors: u32         # device sectors one 4 KiB random I/O covers
+    payload_sectors: u64    # the random workload's LBA range
+    rng: u64                # the random workload's LCG state
+
+# A blank device with the two 64 KiB headers beside `payload` sectors, and a
+# crypt volume over it under a fixed key and volume id.
+fn state_new(sector_bytes: u32) -> BenchState
+    let header: u64 = CRYPT_HEADER_BYTES / sector_bytes as u64
+    let payload: u64 = (DISK_BYTES / sector_bytes as i64) as u64
+    let sectors: u64 = header * 2 + payload
+
+    var ram: Box<RamDisk> = box_zeroed<RamDisk>()
+    ram.data = vec_zeroed<u8>((sectors * sector_bytes as u64) as i64)
+    ram.sectors = sectors
+    ram.sector_bytes = sector_bytes as i64
+
+    BenchState {
+        ram: ram,
+        crypt: box_zeroed<CryptDevice>(),
+        scratch: vec_zeroed<u8>(DISK_BYTES),
+        count: (DISK_BYTES / sector_bytes as i64) as u32,
+        io_sectors: (RANDOM_IO_BYTES / sector_bytes as i64) as u32,
+        payload_sectors: payload,
+        rng: RNG_SEED,
+    }
+
+# Attach a fixed key and volume id to `st`'s disk. False if the layer refuses
+# the volume, which this key, cipher id and geometry cannot make it do. The
+# key's bytes are arbitrary but reproducible: a bench needs no secrecy.
+fn attach(st: @&BenchState, sector_bytes: u32) -> bool
+    var key: [32]u8
+    var vol: [4]u8 = [9, 8, 7, 6]
+    for i in 0..32
+        key[i] = 0x40 + i as u8
+    match crypt_attach(st.crypt.as_ptr(), ram_device(st.ram.as_ptr()),
+                       CIPHER_CHACHA20, @key, @vol, sector_bytes)
+        Ok(capacity) => capacity == st.payload_sectors
+        Err(_) => false
+
+# Build and attach the state, then time `routine` on it. A refused attach
+# prints one line and leaves the bench with no result, which the check
+# reports as a missing measurement rather than a number.
+fn run_state(b: @&Bencher, sector_bytes: u32, routine: fn(@&BenchState))
+    var st: BenchState = state_new(sector_bytes)
+    if not attach(@&st, sector_bytes)
+        eprints("fde bench: crypt_attach refused the fixed volume\n")
+        return
+    iter_state<BenchState>(b, @&st, routine)
+
+# ---------------------------------------------------------------------------
+# Sequential: one timed call transfers the whole 64 MiB payload
+# ---------------------------------------------------------------------------
+
+fn seq_read_crypt(s: @&BenchState)
+    let dev: BlockDevice = s.crypt.block_device()
+    let read: fn(*u8, u64, u32, *u8) -> i32 = dev.read
+    black_box(read(dev.dev, 0, s.count, s.scratch.get_ptr(0)) as i64)
+
+fn seq_write_crypt(s: @&BenchState)
+    let dev: BlockDevice = s.crypt.block_device()
+    let write: fn(*u8, u64, u32, *u8) -> i32 = dev.write
+    black_box(write(dev.dev, 0, s.count, s.scratch.get_ptr(0)) as i64)
+
+fn seq_read_plain(s: @&BenchState)
+    let dev: BlockDevice = ram_device(s.ram.as_ptr())
+    let read: fn(*u8, u64, u32, *u8) -> i32 = dev.read
+    black_box(read(dev.dev, 0, s.count, s.scratch.get_ptr(0)) as i64)
+
+fn seq_write_plain(s: @&BenchState)
+    let dev: BlockDevice = ram_device(s.ram.as_ptr())
+    let write: fn(*u8, u64, u32, *u8) -> i32 = dev.write
+    black_box(write(dev.dev, 0, s.count, s.scratch.get_ptr(0)) as i64)
+
+# ---------------------------------------------------------------------------
+# 4 KiB random: one timed call is one payload I/O
+# ---------------------------------------------------------------------------
+
+# The next pseudo-random payload LBA. The multiply and add wrap because that
+# is what an LCG is; being deterministic, every run walks the same LBAs and
+# two measurements describe the same work.
+fn next_lba(s: @&BenchState) -> u64
+    s.rng = s.rng *% 6364136223846793005 +% 1442695040888963407
+    (s.rng >> 33) % (s.payload_sectors - s.io_sectors as u64 + 1)
+
+fn rand_read_crypt(s: @&BenchState)
+    let lba: u64 = next_lba(s)
+    let dev: BlockDevice = s.crypt.block_device()
+    let read: fn(*u8, u64, u32, *u8) -> i32 = dev.read
+    black_box(read(dev.dev, lba, s.io_sectors, s.scratch.get_ptr(0)) as i64)
+
+fn rand_write_crypt(s: @&BenchState)
+    let lba: u64 = next_lba(s)
+    let dev: BlockDevice = s.crypt.block_device()
+    let write: fn(*u8, u64, u32, *u8) -> i32 = dev.write
+    black_box(write(dev.dev, lba, s.io_sectors, s.scratch.get_ptr(0)) as i64)
+
+fn rand_read_plain(s: @&BenchState)
+    let lba: u64 = next_lba(s)
+    let dev: BlockDevice = ram_device(s.ram.as_ptr())
+    let read: fn(*u8, u64, u32, *u8) -> i32 = dev.read
+    black_box(read(dev.dev, lba, s.io_sectors, s.scratch.get_ptr(0)) as i64)
+
+fn rand_write_plain(s: @&BenchState)
+    let lba: u64 = next_lba(s)
+    let dev: BlockDevice = ram_device(s.ram.as_ptr())
+    let write: fn(*u8, u64, u32, *u8) -> i32 = dev.write
+    black_box(write(dev.dev, lba, s.io_sectors, s.scratch.get_ptr(0)) as i64)
+
+# ---------------------------------------------------------------------------
+# The benches
+# ---------------------------------------------------------------------------
+
+[[bench]]
+fn seq_read_512_plain(b: @&Bencher)
+    run_state(b, CRYPT_SECTOR_512, seq_read_plain)
+
+[[bench]]
+fn seq_read_512_crypt(b: @&Bencher)
+    run_state(b, CRYPT_SECTOR_512, seq_read_crypt)
+
+[[bench]]
+fn seq_write_512_plain(b: @&Bencher)
+    run_state(b, CRYPT_SECTOR_512, seq_write_plain)
+
+[[bench]]
+fn seq_write_512_crypt(b: @&Bencher)
+    run_state(b, CRYPT_SECTOR_512, seq_write_crypt)
+
+[[bench]]
+fn seq_read_4096_plain(b: @&Bencher)
+    run_state(b, CRYPT_SECTOR_4096, seq_read_plain)
+
+[[bench]]
+fn seq_read_4096_crypt(b: @&Bencher)
+    run_state(b, CRYPT_SECTOR_4096, seq_read_crypt)
+
+[[bench]]
+fn seq_write_4096_plain(b: @&Bencher)
+    run_state(b, CRYPT_SECTOR_4096, seq_write_plain)
+
+[[bench]]
+fn seq_write_4096_crypt(b: @&Bencher)
+    run_state(b, CRYPT_SECTOR_4096, seq_write_crypt)
+
+[[bench]]
+fn rand_read_512_plain(b: @&Bencher)
+    run_state(b, CRYPT_SECTOR_512, rand_read_plain)
+
+[[bench]]
+fn rand_read_512_crypt(b: @&Bencher)
+    run_state(b, CRYPT_SECTOR_512, rand_read_crypt)
+
+[[bench]]
+fn rand_write_512_plain(b: @&Bencher)
+    run_state(b, CRYPT_SECTOR_512, rand_write_plain)
+
+[[bench]]
+fn rand_write_512_crypt(b: @&Bencher)
+    run_state(b, CRYPT_SECTOR_512, rand_write_crypt)
+
+[[bench]]
+fn rand_read_4096_plain(b: @&Bencher)
+    run_state(b, CRYPT_SECTOR_4096, rand_read_plain)
+
+[[bench]]
+fn rand_read_4096_crypt(b: @&Bencher)
+    run_state(b, CRYPT_SECTOR_4096, rand_read_crypt)
+
+[[bench]]
+fn rand_write_4096_plain(b: @&Bencher)
+    run_state(b, CRYPT_SECTOR_4096, rand_write_plain)
+
+[[bench]]
+fn rand_write_4096_crypt(b: @&Bencher)
+    run_state(b, CRYPT_SECTOR_4096, rand_write_crypt)
