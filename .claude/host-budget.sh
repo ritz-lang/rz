@@ -18,9 +18,11 @@
 #                        RZ_HOST_ENV          (default ~/.config/rz/host.env)
 #
 # PER HOST (AGAST #2998): ~/.config/rz/host.env may set RZ_ROOMS_MEMORY_HIGH /
-# RZ_ROOMS_MEMORY_MAX (the ritz-rooms.slice caps below) and RZ_GATE_SLOTS
-# (run-gate.sh).  Format and rules: .claude/host-env.sh.  No file = the
-# omegalisk defaults below, byte for byte.  --verify prints what is in effect.
+# RZ_ROOMS_MEMORY_MAX (the ritz-rooms.slice caps below), RZ_ROOM_MEMORY_HIGH /
+# RZ_ROOM_MEMORY_MAX (one room's default caps; must fit the slice) and
+# RZ_GATE_SLOTS (run-gate.sh).  Format and rules: .claude/host-env.sh.  No
+# file = the omegalisk defaults below, byte for byte.  --verify prints what is
+# in effect.
 #
 # ---------------------------------------------------------------------------
 # WHY
@@ -175,6 +177,8 @@ if [[ "$MODE" != remove && "$MODE" != clear-room-memory ]]; then
     fi
     ROOMS_MEMORY_HIGH="${HOST_ENV[RZ_ROOMS_MEMORY_HIGH]:-$ROOMS_MEMORY_HIGH}"
     ROOMS_MEMORY_MAX="${HOST_ENV[RZ_ROOMS_MEMORY_MAX]:-$ROOMS_MEMORY_MAX}"
+    ROOM_MEMORY_HIGH="${HOST_ENV[RZ_ROOM_MEMORY_HIGH]:-$ROOM_MEMORY_HIGH}"
+    ROOM_MEMORY_MAX="${HOST_ENV[RZ_ROOM_MEMORY_MAX]:-$ROOM_MEMORY_MAX}"
     GATE_SLOTS="${HOST_ENV[RZ_GATE_SLOTS]:-$GATE_SLOTS}"
     CPU_FACTOR="${HOST_ENV[RZ_CPU_FACTOR]:-$CPU_FACTOR}"
     GATE_JOBS="${HOST_ENV[RZ_GATE_JOBS]:-$GATE_JOBS}"
@@ -183,8 +187,17 @@ if [[ "$MODE" != remove && "$MODE" != clear-room-memory ]]; then
             "MemoryMax=$ROOMS_MEMORY_MAX" >&2
         exit 2
     fi
+    if (($(rz_size_bytes "$ROOM_MEMORY_HIGH") > $(rz_size_bytes "$ROOM_MEMORY_MAX"))); then
+        echo "error: $RZ_HOST_ENV_FILE: per-room MemoryHigh=$ROOM_MEMORY_HIGH is above" \
+            "MemoryMax=$ROOM_MEMORY_MAX" >&2
+        exit 2
+    fi
+    # A per-room Max above the slice Max is not an error: the slice is the
+    # machine's cap and systemd clamps the room to it (AGAST #2998; a small
+    # host may set a 3G slice and leave the 5G room default alone).
 fi
 IN_EFFECT="ritz-rooms.slice: MemoryHigh=$ROOMS_MEMORY_HIGH MemoryMax=$ROOMS_MEMORY_MAX;\
+ per room MemoryHigh=$ROOM_MEMORY_HIGH MemoryMax=$ROOM_MEMORY_MAX;\
  gate slots=$GATE_SLOTS; cpu factor=$CPU_FACTOR; gate jobs=$GATE_JOBS; from $CONFIG_FROM"
 
 DROPIN_DIR="$UNITS/adele-agent@$ROOM.service.d"

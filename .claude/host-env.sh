@@ -7,6 +7,12 @@
 #
 #   RZ_ROOMS_MEMORY_HIGH=28G   ritz-rooms.slice MemoryHigh, all rooms together
 #   RZ_ROOMS_MEMORY_MAX=32G    ritz-rooms.slice MemoryMax,  all rooms together
+#   RZ_ROOM_MEMORY_HIGH=8G     one room's MemoryHigh (default 3500M); High
+#   RZ_ROOM_MEMORY_MAX=10G     must be <= Max.  The slice above still caps
+#                              every room, so a Max above the slice is clamped,
+#                              not an error.  The per-room drop-in
+#                              host-budget.sh writes takes these; --room-memory
+#                              still overrides one room.
 #   RZ_GATE_SLOTS=2            gates run-gate.sh lets run at once on this host
 #   RZ_TRAIN_SLOTS=1           of those, how many only merge-train gates may
 #                              take (AGAST #4031; default 0).  Room gates get
@@ -87,7 +93,7 @@ rz_host_env_load() {
             val="${BASH_REMATCH[1]}"
         fi
         case "$key" in
-            RZ_ROOMS_MEMORY_HIGH | RZ_ROOMS_MEMORY_MAX)
+            RZ_ROOMS_MEMORY_HIGH | RZ_ROOMS_MEMORY_MAX | RZ_ROOM_MEMORY_HIGH | RZ_ROOM_MEMORY_MAX)
                 [[ "$val" =~ ^[1-9][0-9]*[KMG]?$ ]] || {
                     echo "error: $RZ_HOST_ENV_FILE:$n: $key must be a size like 28G: '$val'" >&2
                     return 1
@@ -151,7 +157,8 @@ rz_host_env_load() {
                 ;;
             *)
                 echo "error: $RZ_HOST_ENV_FILE:$n: unknown key $key" \
-                    "(known: RZ_ROOMS_MEMORY_HIGH RZ_ROOMS_MEMORY_MAX RZ_GATE_SLOTS" \
+                    "(known: RZ_ROOMS_MEMORY_HIGH RZ_ROOMS_MEMORY_MAX" \
+                    "RZ_ROOM_MEMORY_HIGH RZ_ROOM_MEMORY_MAX RZ_GATE_SLOTS" \
                     "RZ_TRAIN_SLOTS RZ_TEST_BUDGET_SCALE RZ_CPU_FACTOR RZ_GATE_JOBS" \
                     "RZ_GATE_CASE_TIMEOUT_MS RZ_TRAIN_DEPTH RZ_TRAIN_HOSTS RZ_ROOM_ACCOUNTS" \
                     "RZ_TOOLCHAIN_PUBLISH_DIR RZ_TOOLCHAIN_URL)" >&2

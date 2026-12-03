@@ -332,6 +332,61 @@ def test_config_with_one_key_keeps_the_other_default(tmp_path):
     assert (rp["MemoryHigh"], rp["MemoryMax"]) == ("7G", "12G")
 
 
+def test_config_sets_per_room_memory(tmp_path):
+    """RZ_ROOM_MEMORY_HIGH/MAX set the per-room drop-in (Aaron 2026-12-03:
+    skronk runs 8 rooms at 8G soft / 10G hard each).  The rooms *slice* stays
+    the machine's cap; the room's own drop-in takes the per-room numbers."""
+    env = _env(tmp_path)
+    _host_env(
+        tmp_path,
+        "RZ_ROOMS_MEMORY_HIGH=64G\nRZ_ROOMS_MEMORY_MAX=80G\n"
+        "RZ_ROOM_MEMORY_HIGH=8G\nRZ_ROOM_MEMORY_MAX=10G\n",
+    )
+    r = _budget(tmp_path, env, ROOM)
+    assert r.returncode == 0, r.stderr
+    rooms, gate, dropin = _paths(tmp_path)
+    rp = _props(rooms)
+    assert (rp["MemoryHigh"], rp["MemoryMax"]) == ("64G", "80G")
+    dp = _props(dropin)
+    assert (dp["MemoryHigh"], dp["MemoryMax"]) == ("8G", "10G")
+    assert gate.read_text() == GOLDEN_GATE_SLICE
+
+
+def test_config_with_one_room_key_keeps_the_other_room_default(tmp_path):
+    env = _env(tmp_path)
+    _host_env(tmp_path, "RZ_ROOMS_MEMORY_MAX=20G\nRZ_ROOM_MEMORY_MAX=10G\n")
+    assert _budget(tmp_path, env, ROOM).returncode == 0
+    dp = _props(_paths(tmp_path)[2])
+    assert (dp["MemoryHigh"], dp["MemoryMax"]) == ("3500M", "10G")
+
+
+def test_room_default_above_a_smaller_slice_is_accepted(tmp_path):
+    """A host may lower the slice cap below the 5G room default (test_borque
+    hooks' 3G host, AGAST #2998): the slice binds, the room is clamped to it.
+    Only an inconsistent per-room pair is an error."""
+    env = _env(tmp_path)
+    _host_env(tmp_path, "RZ_ROOMS_MEMORY_HIGH=2G\nRZ_ROOMS_MEMORY_MAX=3G\n")
+    r = _budget(tmp_path, env, ROOM)
+    assert r.returncode == 0, r.stderr
+    rp = _props(_paths(tmp_path)[0])
+    assert (rp["MemoryHigh"], rp["MemoryMax"]) == ("2G", "3G")
+    dp = _props(_paths(tmp_path)[2])
+    assert (dp["MemoryHigh"], dp["MemoryMax"]) == ("3500M", "5G")
+
+
+def test_verify_reports_per_room_memory(tmp_path):
+    env = _env(tmp_path)
+    _host_env(
+        tmp_path,
+        "RZ_ROOMS_MEMORY_HIGH=64G\nRZ_ROOMS_MEMORY_MAX=80G\n"
+        "RZ_ROOM_MEMORY_HIGH=8G\nRZ_ROOM_MEMORY_MAX=10G\n",
+    )
+    assert _budget(tmp_path, env, ROOM).returncode == 0
+    r = _budget(tmp_path, env, "--verify", ROOM)
+    assert r.returncode == 0, r.stderr
+    assert "per room MemoryHigh=8G MemoryMax=10G" in r.stdout
+
+
 def test_verify_reports_the_values_in_effect(tmp_path):
     env = _env(tmp_path)
     assert _budget(tmp_path, env, ROOM).returncode == 0
@@ -364,7 +419,10 @@ def test_verify_reports_the_values_in_effect(tmp_path):
     [
         "RZ_ROOMS_MEMORY_MAX=lots\n",  # not a size
         "RZ_ROOMS_MEMORY_MAX=$(touch pwned)\n",  # parsed, never sourced
-        "RZ_ROOM_MEMORY_MAX=32G\n",  # typo'd key: an error, not ignored
+        "RZ_ROOM_MEMORY_MAX=lots\n",  # per-room key, not a size
+        "RZ_ROOMS_MEMORY_HIGH=64G\nRZ_ROOMS_MEMORY_MAX=80G\n"
+        "RZ_ROOM_MEMORY_HIGH=12G\nRZ_ROOM_MEMORY_MAX=10G\n",  # room high > max
+        "RZ_ROOM_MEMORY_HIGH=9G\n",  # room high > its default max 5G
         "RZ_ROOMS_MEMORY_HIGH=40G\nRZ_ROOMS_MEMORY_MAX=32G\n",  # high > max
         "RZ_ROOMS_MEMORY_HIGH=9G\n",  # high > default max 8G
         "RZ_GATE_SLOTS=0\n",
