@@ -84,8 +84,12 @@ boot() {
             break
         fi
     done
+    # Poll four times a second: the kernel banner and the "No COM1" line are
+    # replayed when the console starts and init's hello_gfx clears the screen
+    # ~0.4 s later, so the 1 s default can step over them (seen on a loaded
+    # gate host: both lines "never on screen", the boot otherwise fine).
     python3 "$SCRIPT_DIR/fbcon_screen.py" watch --qmp "$dir/qmp.sock" --shots "$dir" \
-        --timeout "$TIMEOUT" "$@" -- \
+        --timeout "$TIMEOUT" --poll 0.25 "$@" -- \
         qemu-system-x86_64 -cpu Haswell-v1 -smp 1 -m 2G \
         -serial none -display none -vga std -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
