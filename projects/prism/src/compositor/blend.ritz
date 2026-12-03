@@ -1,0 +1,72 @@
+# Compositing one premultiplied pixel buffer over another.
+#
+# Premultiplied source-over: out = src + dst * (255 - src.a) / 255, one
+# multiply-add per channel. The row pointer is hoisted out of the pixel loop,
+# and the loop branches once per row on `is_opaque`, never per pixel and never
+# through a trait object.
+
+import ritzlib.span { Span }
+
+import api.display_buffer {
+    ALPHA_SHIFT, BLUE_SHIFT, BYTES_PER_PIXEL, CHANNEL_MASK, GREEN_SHIFT,
+}
+import compositor.pixel_buffer { PixelBuffer }
+
+const OPAQUE: u32 = 255
+
+# Composite `src` onto `dst` with its top-left at (x, y), clipped to `dst`.
+pub fn composite(dst: @&PixelBuffer, src: @PixelBuffer, x: i64, y: i64)
+    let src_w: i64 = src.width() as i64
+    let src_h: i64 = src.height() as i64
+    let dst_w: i64 = dst.width() as i64
+    let dst_h: i64 = dst.height() as i64
+    if x >= dst_w or y >= dst_h
+        return
+    # x and y are below the destination's size, so the additions stay far
+    # from the i64 limit.
+    let x0: i64 = if x < 0 then 0 else x
+    let y0: i64 = if y < 0 then 0 else y
+    let right: i64 = x + src_w
+    let bottom: i64 = y + src_h
+    let x1: i64 = if right > dst_w then dst_w else right
+    let y1: i64 = if bottom > dst_h then dst_h else bottom
+    if x0 >= x1 or y0 >= y1
+        return
+
+    let w: i64 = x1 - x0
+    let src_x: i64 = x0 - x
+    let dst_row_words: i64 = (dst.stride() / BYTES_PER_PIXEL) as i64
+    let src_row_words: i64 = (src.stride() / BYTES_PER_PIXEL) as i64
+    let dst_pixels: Span<u32> = dst.pixels()
+    let src_pixels: Span<u32> = src.pixels()
+    let opaque: bool = src.is_opaque()
+
+    for dy in y0..y1
+        let sy: i64 = dy - y
+        # The clip above keeps every offset below inside both spans.
+        let drow: *u32 = dst_pixels.get_ptr(dy * dst_row_words)
+        let srow: *u32 = src_pixels.get_ptr(sy * src_row_words)
+        if opaque
+            for i in 0..w
+                *(drow + x0 + i) = *(srow + src_x + i)
+        else
+            for i in 0..w
+                *(drow + x0 + i) = over(*(drow + x0 + i), *(srow + src_x + i))
+
+# A premultiplied source pixel over a destination pixel: one multiply-add a
+# channel, alpha composed like the colours.
+fn over(dst: u32, src: u32) -> u32
+    let sa: u32 = src >> ALPHA_SHIFT
+    if sa == OPAQUE
+        return src
+    let keep: u32 = OPAQUE - sa
+    let dr: u32 = dst & CHANNEL_MASK
+    let dg: u32 = (dst >> GREEN_SHIFT) & CHANNEL_MASK
+    let db: u32 = (dst >> BLUE_SHIFT) & CHANNEL_MASK
+    let da: u32 = (dst >> ALPHA_SHIFT) & CHANNEL_MASK
+    let r: u32 = (src & CHANNEL_MASK) + ((dr * keep + 127) / 255)
+    let g: u32 = ((src >> GREEN_SHIFT) & CHANNEL_MASK) + ((dg * keep + 127) / 255)
+    let b: u32 = ((src >> BLUE_SHIFT) & CHANNEL_MASK) + ((db * keep + 127) / 255)
+    let a: u32 = sa + ((da * keep + 127) / 255)
+    (r & CHANNEL_MASK) | ((g & CHANNEL_MASK) << GREEN_SHIFT) |
+        ((b & CHANNEL_MASK) << BLUE_SHIFT) | ((a & CHANNEL_MASK) << ALPHA_SHIFT)
