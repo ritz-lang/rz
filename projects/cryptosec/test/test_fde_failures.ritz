@@ -1,0 +1,321 @@
+# test/test_fde_failures.ritz - the E1 gate: FDE header and keyslot refusals.
+#
+# The E1 gate (docs/FULL_DISK_ENCRYPTION.md, Milestones) is that a wrong
+# key, a torn header, a corrupt slot and a truncated device each fail with
+# a named error. Every case here builds the bytes a device would hand the
+# parser and checks the variant, not only that something failed. The
+# geometry is one 512-byte-sector device: 128 header sectors at each end
+# and 1000 payload sectors.
+
+import cryptosec.fde_header
+import cryptosec.mem { mem_eq }
+import ritzlib.endian { endian_write_u16_be, endian_write_u64_be }
+
+const SECTOR_BYTES: u32 = 512
+const REGION_SECTORS: u64 = 128
+const DEVICE_SECTORS: u64 = 1256
+const PAYLOAD_SECTORS: u64 = 1000
+
+# Offsets in the v1 wire layout the module header documents.
+const HEADER_SIZE_AT: i64 = 10
+const GENERATION_AT: i64 = 48
+const KEYSLOT_COUNT_AT: i64 = 56
+# The tag is the last field of a 90-byte keyslot record.
+const SLOT_TAG_AT: i64 = 74
+
+const KEK_A: [32]u8 = [
+    0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
+    0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4E, 0x4F,
+    0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57,
+    0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E, 0x5F
+]
+
+# The KEK a wrong passphrase would derive for the same salt.
+const KEK_B: [32]u8 = [
+    0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7,
+    0xC8, 0xC9, 0xCA, 0xCB, 0xCC, 0xCD, 0xCE, 0xCF,
+    0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7,
+    0xD8, 0xD9, 0xDA, 0xDB, 0xDC, 0xDD, 0xDE, 0xDF
+]
+
+const MASTER: [32]u8 = [
+    0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97,
+    0x98, 0x99, 0x9A, 0x9B, 0x9C, 0x9D, 0x9E, 0x9F,
+    0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7,
+    0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF
+]
+
+fn sample_uuid() -> [16]u8
+    [
+        0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE,
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF
+    ]
+
+fn sample_salt(seed: u8) -> [16]u8
+    var salt: [16]u8 = [0; 16]
+    for i in 0..16
+        salt[i] = seed +% i as u8
+    salt
+
+fn sample_nonce(seed: u8) -> [12]u8
+    var nonce: [12]u8 = [0; 12]
+    for i in 0..12
+        nonce[i] = seed +% i as u8
+    nonce
+
+fn sample_params() -> KdfParams
+    KdfParams.new(65536, 3, 4).unwrap()
+
+fn sample_header() -> Header
+    Header.format(sample_uuid(), SECTOR_BYTES, PAYLOAD_SECTORS,
+                  CipherId.ChaCha20, KdfId.Argon2id).unwrap()
+
+fn sample_slot(seed: u8) -> Keyslot
+    Keyslot.new(KdfId.Argon2id, sample_salt(seed), sample_params(), sample_nonce(seed))
+
+# `seed`'s slot sealed into `index` of `header` under `kek`.
+fn sample_sealed(kek: [32]u8, seed: u8, index: i64, header: @Header) -> Keyslot
+    let master: MasterKey = MasterKey.from_bytes(MASTER)
+    keyslot_seal(kek, @master, index, header, @sample_slot(seed)).unwrap()
+
+# The master key `key` holds reads back as MASTER.
+fn holds_master(key: @MasterKey) -> bool
+    var out: [32]u8 = [0; 32]
+    let master: [32]u8 = MASTER
+    match key.copy_to(@out)
+        Ok(_) => mem_eq(@out[0], @master[0], 32) == 1
+        Err(_) => false
+
+# ============================================================================
+# Wrong key
+# ============================================================================
+
+# A passphrase that derives another KEK fails the slot tag: the named
+# refusal is SlotAuthenticationFailed and no master key is produced.
+[[test]]
+fn test_fde_wrong_passphrase_fails_to_unwrap_with_a_named_error() -> i32
+    let header: Header = sample_header()
+    let sealed: Keyslot = sample_sealed(KEK_A, 1, 0, @header)
+    match keyslot_open(KEK_B, 0, @header, @sealed)
+        Err(e) =>
+            match e
+                HeaderError.SlotAuthenticationFailed => pass
+                _ =>
+                    assert false, "a wrong passphrase names SlotAuthenticationFailed"
+        Ok(_) =>
+            assert false, "a wrong passphrase unwraps no master key"
+    0
+
+# The right KEK still opens the same slot, so the case above fails on the
+# tag and not on a malformed record.
+[[test]]
+fn test_fde_correct_passphrase_opens_the_same_slot() -> i32
+    let header: Header = sample_header()
+    let sealed: Keyslot = sample_sealed(KEK_A, 1, 0, @header)
+    match keyslot_open(KEK_A, 0, @header, @sealed)
+        Ok(key) =>
+            assert holds_master(@key), "the master key round-trips"
+        Err(_) =>
+            assert false, "the same KEK opens the slot"
+    0
+
+# ============================================================================
+# Torn header
+# ============================================================================
+
+# A primary that was torn after its fixed header, and names a newer
+# generation than the backup, still does not win: its incomplete keyslot
+# record fails to parse, so attach uses the backup.
+[[test]]
+fn test_fde_torn_primary_header_falls_back_to_the_backup() -> i32
+    let base: Header = sample_header()
+    let sealed: Keyslot = sample_sealed(KEK_A, 1, 0, @base)
+    let valid: Header = base.add_slot(sealed).unwrap()
+    var backup: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let length: i64 = valid.encode(@backup).unwrap()
+    endian_write_u64_be(@backup, GENERATION_AT, 9)
+
+    var primary: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    for i in 0..length
+        primary[i] = backup[i]
+    endian_write_u64_be(@primary, GENERATION_AT, 99)
+    for i in FIXED_HEADER_BYTES..length
+        primary[i] = 0
+
+    let primary_view: [u8] = @primary
+    let backup_view: [u8] = @backup
+    match headers_attach(primary_view.to(length), backup_view.to(length),
+                         DEVICE_SECTORS, SECTOR_BYTES)
+        Ok(chosen) =>
+            assert chosen.generation() == 9, "the newer-but-torn primary is skipped"
+            match chosen.slot(0)
+                Some(slot) =>
+                    match keyslot_open(KEK_A, 0, @chosen, @slot)
+                        Ok(key) =>
+                            assert holds_master(@key), "the backup's slot opens"
+                        Err(_) =>
+                            assert false, "the backup's slot opens"
+                None =>
+                    assert false, "the backup carries the slot"
+        Err(_) =>
+            assert false, "a torn primary does not stop the mount"
+    0
+
+# With neither copy usable the attach has no header to fall back to.
+[[test]]
+fn test_fde_two_torn_headers_are_refused() -> i32
+    var primary: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    var backup: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let primary_view: [u8] = @primary
+    let backup_view: [u8] = @backup
+    match headers_attach(primary_view.to(FIXED_HEADER_BYTES),
+                         backup_view.to(FIXED_HEADER_BYTES),
+                         DEVICE_SECTORS, SECTOR_BYTES)
+        Err(e) =>
+            match e
+                HeaderError.NoValidHeader => pass
+                _ =>
+                    assert false, "two unparseable copies name NoValidHeader"
+        Ok(_) =>
+            assert false, "two torn headers cannot attach"
+    0
+
+# ============================================================================
+# Corrupt keyslot
+# ============================================================================
+
+# A flipped tag byte in slot 0 is refused under its own KEK, while slot 1
+# still parses and unwraps the same master key.
+[[test]]
+fn test_fde_corrupt_keyslot_does_not_damage_the_others() -> i32
+    let base: Header = sample_header()
+    let first: Keyslot = sample_sealed(KEK_A, 1, 0, @base)
+    let second: Keyslot = sample_sealed(KEK_B, 2, 1, @base)
+    let header: Header = base.add_slot(first).unwrap().add_slot(second).unwrap()
+    var buffer: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let length: i64 = header.encode(@buffer).unwrap()
+    let tag_at: i64 = FIXED_HEADER_BYTES + SLOT_TAG_AT
+    buffer[tag_at] = buffer[tag_at] ^ 1
+
+    let view: [u8] = @buffer
+    match header_parse(view.to(length), DEVICE_SECTORS, SECTOR_BYTES)
+        Ok(parsed) =>
+            assert parsed.keyslot_count() == 2, "both slot records survive"
+            match parsed.slot(0)
+                Some(corrupt) =>
+                    match keyslot_open(KEK_A, 0, @parsed, @corrupt)
+                        Err(e) =>
+                            match e
+                                HeaderError.SlotAuthenticationFailed => pass
+                                _ =>
+                                    assert false, "the corrupt slot names authentication failure"
+                        Ok(_) =>
+                            assert false, "a corrupt tag unwraps nothing"
+                None =>
+                    assert false, "slot 0 is present"
+            match parsed.slot(1)
+                Some(intact) =>
+                    match keyslot_open(KEK_B, 1, @parsed, @intact)
+                        Ok(key) =>
+                            assert holds_master(@key), "slot 1 is undamaged"
+                        Err(_) =>
+                            assert false, "slot 1 is undamaged"
+                None =>
+                    assert false, "slot 1 is present"
+        Err(_) =>
+            assert false, "only the tag is corrupt; the header still parses"
+    0
+
+# ============================================================================
+# Truncated device and oversized counts
+# ============================================================================
+
+# A device one sector shorter than the payload its header names is refused
+# before any keyslot is read.
+[[test]]
+fn test_fde_device_truncated_below_the_payload_is_refused() -> i32
+    let header: Header = sample_header()
+    var buffer: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let length: i64 = header.encode(@buffer).unwrap()
+    let short: u64 = REGION_SECTORS * 2 + PAYLOAD_SECTORS - 1
+    let view: [u8] = @buffer
+    match header_parse(view.to(length), short, SECTOR_BYTES)
+        Err(e) =>
+            match e
+                HeaderError.DeviceTooSmall(seen) =>
+                    assert seen == short, "the refusing device size is named"
+                _ =>
+                    assert false, "a short device names DeviceTooSmall"
+        Ok(_) =>
+            assert false, "the payload must fit the device"
+    0
+
+# A payload count past the device and a keyslot count past the layout are
+# both refused; neither is used as an offset.
+[[test]]
+fn test_fde_counts_larger_than_the_device_are_refused() -> i32
+    let over: Header = Header.format(sample_uuid(), SECTOR_BYTES, DEVICE_SECTORS,
+                                     CipherId.ChaCha20, KdfId.Argon2id).unwrap()
+    var payload_buffer: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let payload_length: i64 = over.encode(@payload_buffer).unwrap()
+    let payload_view: [u8] = @payload_buffer
+    match header_parse(payload_view.to(payload_length), DEVICE_SECTORS, SECTOR_BYTES)
+        Err(e) =>
+            match e
+                HeaderError.DeviceTooSmall(_) => pass
+                _ =>
+                    assert false, "a payload count past the device names DeviceTooSmall"
+        Ok(_) =>
+            assert false, "the payload cannot hold more sectors than the device"
+    0
+
+[[test]]
+fn test_fde_keyslot_count_past_the_layout_is_refused() -> i32
+    let header: Header = sample_header()
+    var buffer: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let length: i64 = header.encode(@buffer).unwrap()
+    endian_write_u16_be(@buffer, KEYSLOT_COUNT_AT, MAX_KEYSLOTS as u16 + 1)
+    let view: [u8] = @buffer
+    match header_parse(view.to(length), DEVICE_SECTORS, SECTOR_BYTES)
+        Err(e) =>
+            match e
+                HeaderError.TooManyKeyslots(count) =>
+                    assert count == MAX_KEYSLOTS + 1, "the count is named"
+                _ =>
+                    assert false, "a count past the layout names TooManyKeyslots"
+        Ok(_) =>
+            assert false, "the layout has no room for a ninth slot"
+    0
+
+# A short buffer and a declared size past the buffer are both structural
+# refusals, not reads past the end.
+[[test]]
+fn test_fde_truncated_header_record_is_refused() -> i32
+    let header: Header = sample_header()
+    var short_buffer: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let short_length: i64 = header.encode(@short_buffer).unwrap()
+    let short_view: [u8] = @short_buffer
+    match header_parse(short_view.to(FIXED_HEADER_BYTES - 1),
+                       DEVICE_SECTORS, SECTOR_BYTES)
+        Err(e) =>
+            match e
+                HeaderError.BufferTooShort(seen) =>
+                    assert seen == FIXED_HEADER_BYTES - 1, "the buffer length is named"
+                _ =>
+                    assert false, "a short buffer names BufferTooShort"
+        Ok(_) =>
+            assert false, "59 bytes hold no header"
+
+    var bad_size: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let bad_length: i64 = header.encode(@bad_size).unwrap()
+    endian_write_u16_be(@bad_size, HEADER_SIZE_AT, (bad_length + 1) as u16)
+    let bad_view: [u8] = @bad_size
+    match header_parse(bad_view.to(bad_length), DEVICE_SECTORS, SECTOR_BYTES)
+        Err(e) =>
+            match e
+                HeaderError.BadHeaderSize(_) => pass
+                _ =>
+                    assert false, "a declared size past the buffer names BadHeaderSize"
+        Ok(_) =>
+            assert false, "the declared size cannot exceed the record"
+    0
