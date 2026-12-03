@@ -525,6 +525,18 @@ Rules:
    Under `--trace`, `RITZ_TRACED=1`: `test-regression-parallel.sh` skips
    its wall-clock checks, which strace's overhead breaks.
 
+### The tools/ suite has its own collected-test cap (AGAST #5629)
+
+`tools/` is a separate gate step with its own `tools/tools_budget.toml`. Its
+`[suite] tests` cap counts *collected* tests, so a parametrized matrix costs
+that many cases on every gate, forever. When the rows differ only in data and
+share one body, make them table rows instead: `case_table.assert_rows(body,
+rows)` in `projects/ritz/tools/` runs each `(name, args)` row inside one test,
+collects every `AssertionError`, and raises once with each failing row's id and
+message. Every row still runs and a failure still names its row; only the
+collection count shrinks. AGAST #5629 turned six such matrices into rows
+(4,082 to 3,923 collected) without dropping an assertion.
+
 ### Stale pytest basetemps: install the sweep timer once per host
 
 A pytest run outside a gate puts its `tmp_path`s in

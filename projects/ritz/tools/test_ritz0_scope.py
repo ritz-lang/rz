@@ -25,6 +25,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import ritz0_scope
+from case_table import assert_rows
 
 pytestmark = pytest.mark.integration  # every test starts a process (AGAST #4092)
 
@@ -590,7 +591,7 @@ def test_the_scope_tool_is_a_harness_input(real_scopes):
                  "projects/ritz/tools/ritz0_scope.py", real_scopes) is not None
 
 
-@pytest.mark.parametrize("path, harness, regression", [
+INPUT_STEP_ROWS = [
     ("projects/ritz/scripts/regression.sh", True, True),
     ("projects/ritz/scripts/test-regression-xpass.sh", True, True),
     ("projects/ritz/scripts/regression_baseline_keys.py", True, True),
@@ -619,12 +620,20 @@ def test_the_scope_tool_is_a_harness_input(real_scopes):
     ("projects/ritz/ritzlib/io.ritz", False, True),
     ("projects/ritz/runtime/ritz_start.x86_64.ll", False, True),
     ("projects/ritz/build.py", False, True),
-])
-def test_a_change_to_each_input_runs_its_step(real_scopes, path, harness, regression):
+]
+
+
+def test_a_change_to_each_input_runs_its_step(real_scopes):
     """A modification to each measured input runs the step that reads it."""
-    for step, reads in ((ritz0_scope.HARNESS, harness), (ritz0_scope.REGRESSION, regression)):
-        why = _real(step, "M", path, real_scopes)
-        assert (why is None) == reads, (step.name, path, why)
+
+    def check(path, harness, regression):
+        for step, reads in ((ritz0_scope.HARNESS, harness),
+                            (ritz0_scope.REGRESSION, regression)):
+            why = _real(step, "M", path, real_scopes)
+            assert (why is None) == reads, (step.name, path, why)
+
+    assert_rows(check, [(path, (path, harness, regression))
+                        for path, harness, regression in INPUT_STEP_ROWS])
 
 
 # --------------------------------------------------------------------------

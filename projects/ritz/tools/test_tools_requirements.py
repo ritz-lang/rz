@@ -43,6 +43,7 @@ REQUIREMENTS = [
 LOCAL_MODULES = {
     "ci_local",
     "boot_pool",  # tools/boot_pool.py, the N-wide boot pool (AGAST #5063)
+    "case_table",  # tools/case_table.py, a matrix's rows in one test (AGAST #5629)
     "manifest",  # projects/ritz/manifest.py, the ritz.toml schema (AGAST #1837)
     "packages",  # projects/ritz/packages.py, rz pack / install (AGAST #4865)
     "package_link",  # projects/ritz/package_link.py, the link swap (AGAST #4866)

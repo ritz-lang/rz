@@ -23,6 +23,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+from case_table import assert_rows
 from standard_report import (
     RULES,
     c_literal_breaches,
@@ -401,10 +402,11 @@ CASES = {
 }
 
 
-@pytest.mark.parametrize("name", sorted(CASES))
-def test_counting_rule(name):
-    text, want = CASES[name]
-    assert keys(text) == sorted(want)
+def test_counting_rule():
+    def check(text, want):
+        assert keys(text) == sorted(want)
+
+    assert_rows(check, [(name, (text, want)) for name, (text, want) in CASES.items()])
 
 
 def test_site_carries_line_and_path():
@@ -661,20 +663,25 @@ def test_cli_callers(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("line, want", [
-    ('    sys_open(c"/tmp/x", 0)', 1),
-    ('    let a = c"one" ; let b = c"two"', 2),
-    ('    print("plain")', 0),
-    ('    print("c")', 0),                       # a plain literal holding c
-    ('    print("\\"c")', 0),                  # an escaped quote, then c, inside a plain one
-    ("    let q = '\"'  ; f(c\"x\")", 1),        # a char literal holding a quote
-    ('    let abc = 1  # c"in a comment"', 0),
-    ('    print("#") ; f(c"after a hash in a string")', 1),
-    ('    magic"x"', 0),                         # some other identifier, not the c prefix
-], ids=["call", "two", "plain", "c-inside", "escaped", "char-quote", "comment",
-        "hash-in-string", "other-prefix"])
-def test_c_literals_counts_only_the_c_prefix(line, want):
-    assert count_c_literals(line) == want
+C_LITERAL_ROWS = [
+    # (id, line, expected count)
+    ("call", '    sys_open(c"/tmp/x", 0)', 1),
+    ("two", '    let a = c"one" ; let b = c"two"', 2),
+    ("plain", '    print("plain")', 0),
+    ("c-inside", '    print("c")', 0),           # a plain literal holding c
+    ("escaped", '    print("\\"c")', 0),         # an escaped quote, then c, inside a plain one
+    ("char-quote", "    let q = '\"'  ; f(c\"x\")", 1),  # a char literal holding a quote
+    ("comment", '    let abc = 1  # c"in a comment"', 0),
+    ("hash-in-string", '    print("#") ; f(c"after a hash in a string")', 1),
+    ("other-prefix", '    magic"x"', 0),         # some other identifier, not the c prefix
+]
+
+
+def test_c_literals_counts_only_the_c_prefix():
+    def check(line, want):
+        assert count_c_literals(line) == want
+
+    assert_rows(check, [(name, (line, want)) for name, line, want in C_LITERAL_ROWS])
 
 
 def test_c_literals_totals_per_project(tmp_path):

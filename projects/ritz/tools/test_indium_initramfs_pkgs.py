@@ -43,8 +43,10 @@ INDIUM_TOOLS = INDIUM / "tools"
 PLANNER = INDIUM_TOOLS / "indium_build.py"
 HARLAND_TOOLS = PROJECTS / "harland" / "tools"
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(INDIUM_TOOLS))
 import indium_build  # noqa: E402
+from case_table import assert_rows  # noqa: E402
 
 # The planner and the Makefile run as subprocesses throughout.
 pytestmark = pytest.mark.integration
@@ -519,14 +521,17 @@ def test_consumers_stage_through_the_planner(plan, consumer: Path):
             f"{consumer} builds {pkg} by hand")
 
 
-@pytest.mark.parametrize("consumer", BOOT_CONSUMERS, ids=lambda p: p.name)
-def test_boot_scripts_consume_the_os_image(consumer: Path):
+def test_boot_scripts_consume_the_os_image():
     """A boot consumes out/<compiler>/<profile>/ read-only: it sources
     os_out.sh and never builds or stages the initramfs itself."""
-    code = _code(consumer)
-    assert "os_out.sh" in code, f"{consumer} does not consume the OS image"
-    assert "indium_build.py" not in code, f"{consumer} stages by hand"
-    assert not re.search(r"\brz\S*\s+build\b", code), f"{consumer} builds by hand"
+
+    def check(consumer: Path):
+        code = _code(consumer)
+        assert "os_out.sh" in code, f"{consumer} does not consume the OS image"
+        assert "indium_build.py" not in code, f"{consumer} stages by hand"
+        assert not re.search(r"\brz\S*\s+build\b", code), f"{consumer} builds by hand"
+
+    assert_rows(check, [(p.name, (p,)) for p in BOOT_CONSUMERS])
 
 
 @pytest.mark.skipif(shutil.which("make") is None, reason="make not installed")
