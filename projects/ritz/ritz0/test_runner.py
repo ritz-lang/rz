@@ -31,6 +31,7 @@ import os
 import shutil
 import threading
 from pathlib import Path
+from collections.abc import Callable
 from typing import List, Tuple, Optional, Dict, Sequence
 
 from lexer import Lexer
@@ -776,14 +777,17 @@ class FileResult(tuple):
     `summary.duration_ms`, or None when the binary did not report one.
     `slow` is `(name, duration_ms)` for every test at or over `SLOW_TEST_MS`.
     `skipped` is `summary.skipped`: tests that could not run (a missing
-    reference program), neither passed nor failed.
+    reference program), neither passed nor failed. `timed_out_s` is the run
+    budget the binary was killed at, or None when it finished.
     """
 
-    def __new__(cls, passed, failed, failures, binary_ms=None, slow=(), skipped=0):
+    def __new__(cls, passed, failed, failures, binary_ms=None, slow=(), skipped=0,
+                timed_out_s=None):
         self = super().__new__(cls, (passed, failed, list(failures)))
         self.binary_ms = binary_ms
         self.slow = tuple(slow)
         self.skipped = int(skipped)
+        self.timed_out_s = timed_out_s
         return self
 
 
@@ -1179,6 +1183,17 @@ def failures_from_report(report: dict) -> List[str]:
     return failures
 
 
+# The test binary's run, not its build: a cold build compiles the file's whole
+# import closure and is bounded separately (build.py's RITZ_TEST_BUILD_TIMEOUT).
+RUN_TIMEOUT_ENV = "RITZ_TEST_TIMEOUT"
+RUN_TIMEOUT_DEFAULT = 180
+
+
+def run_timeout() -> int:
+    """Seconds the test binary may run: RUN_TIMEOUT_ENV, else the default."""
+    return int(os.environ.get(RUN_TIMEOUT_ENV, str(RUN_TIMEOUT_DEFAULT)))
+
+
 def run_test_binary(exe_path: str, cwd: Optional[str] = None,
                     update_snapshots: bool = False,
                     snapshot_state: Optional[str] = None,
@@ -1193,14 +1208,14 @@ def run_test_binary(exe_path: str, cwd: Optional[str] = None,
     With `snapshot_state`, snapshot lines (updated files, stale files) are
     reported on stderr after the run.
     """
-    timeout = int(os.environ.get("RITZ_TEST_TIMEOUT", "180"))
+    timeout = run_timeout()
     try:
         result = subprocess.run(
             [exe_path] + runner_args(update_snapshots, snapshot_state),
             capture_output=True, timeout=timeout, cwd=cwd)
     except subprocess.TimeoutExpired:
         return FileResult(0, 1, [f"test binary timed out after {timeout}s"],
-                          binary_ms=timeout * 1000)
+                          binary_ms=timeout * 1000, timed_out_s=timeout)
     if snapshot_state:
         for line in report_snapshots(snapshot_state, cwd or os.getcwd(), test_names):
             print(line, file=sys.stderr)
@@ -1259,7 +1274,8 @@ def first_diagnostic(error: str) -> str:
 
 
 def run_test_file(source_path: str, verbose: bool = False,
-                  compiler: str = "ritz0", update_snapshots: bool = False) -> FileResult:
+                  compiler: str = "ritz0", update_snapshots: bool = False,
+                  on_built: Callable[[], None] | None = None) -> FileResult:
     """Build `source_path`'s test binary with `compiler` and run it.
 
     Returns (passed, failed, failure_messages), with `binary_ms` and `slow`
@@ -1268,6 +1284,8 @@ def run_test_file(source_path: str, verbose: bool = False,
 
     `update_snapshots` lets the binary rewrite its snapshots; the scratch
     state file in the build directory is what report_snapshots reads.
+    `on_built` is called between the build and the run, so a caller can give
+    each its own time budget.
     """
     tests = find_test_functions(source_path)
     if not tests:
@@ -1281,6 +1299,8 @@ def run_test_file(source_path: str, verbose: bool = False,
         exe_path, error = build_test_binary(source_path, tmpdir, compiler)
         if error:
             raise BuildFailedError(error)
+        if on_built is not None:
+            on_built()
         result = run_test_binary(exe_path, update_snapshots=update_snapshots,
                                  snapshot_state=os.path.join(tmpdir, "snapshot-state"),
                                  test_names=[name for name, _ in tests])
@@ -1307,19 +1327,25 @@ def _print_error(file_path: str, error: str) -> None:
 def _print_timings(result) -> None:
     """Lines build.py reads back out of this report.
 
-    `binary_ms N` is the test binary's own duration. `slow <name> N` is one
-    test that ran at least a second. Both sit above the harness summary, so
-    classify_test_file's "N passed, M failed" scan is unchanged.
+    `binary_ms N` is the test binary's own duration. `binary_timeout N` says
+    it was killed at its N-second run budget, which build.py reports as a
+    TIMEOUT. `slow <name> N` is one test that ran at least a second. All sit
+    above the harness summary, so classify_test_file's "N passed, M failed"
+    scan is unchanged.
     """
     binary_ms = getattr(result, "binary_ms", None)
     if binary_ms is not None:
         print(f"binary_ms {int(binary_ms)}")
+    timed_out_s = getattr(result, "timed_out_s", None)
+    if timed_out_s is not None:
+        print(f"binary_timeout {int(timed_out_s)}")
     for name, ms in getattr(result, "slow", ()):
         print(f"slow {name} {int(ms)}")
 
 
 def run_files(files: List[str], verbose: bool = False, compiler: str = "ritz0",
-              update_snapshots: bool = False) -> int:
+              update_snapshots: bool = False,
+              on_built: Callable[[], None] | None = None) -> int:
     """Run test files; print the report `ritz0 --test` prints; its exit code.
 
     The report ends with "N passed, M failed[, K errored]", which build.py's
@@ -1339,7 +1365,8 @@ def run_files(files: List[str], verbose: bool = False, compiler: str = "ritz0",
         if verbose:
             print(f"\n{file_path}:")
         try:
-            result = run_test_file(file_path, verbose, compiler, update_snapshots)
+            result = run_test_file(file_path, verbose, compiler, update_snapshots,
+                                   on_built=on_built)
             passed, failed, failures = result
             _print_timings(result)
             total_passed += passed

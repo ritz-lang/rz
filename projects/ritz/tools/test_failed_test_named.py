@@ -45,7 +45,7 @@ def test_a_failing_file_names_each_failed_fn_and_its_rc(tmp_path, monkeypatch,
                 "test_crashy: crashed with signal 11\n      boom on stderr"]
     monkeypatch.setattr(test_runner, "run_test_file",
                         lambda path, verbose=False, compiler="ritz0",
-                        update_snapshots=False: (7, 2, failures))
+                        update_snapshots=False, on_built=None: (7, 2, failures))
 
     got = buildpy.run_test_file(t, tmp_path, buildpy.test_env_for_files(), 60)
     out = capsys.readouterr().out

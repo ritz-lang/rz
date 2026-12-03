@@ -299,6 +299,23 @@ mutants passed. ritz1's sigs record its binary's hash in the same way (#1279).
 See `docs/VALIDATION.md` for the full validation workflow (incremental
 vs. clean rebuilds, when matrix-full is needed, hard rules).
 
+### Time budgets
+
+A test file has three bounds, each with an environment override:
+
+| Bound | Default | Covers |
+|---|---|---|
+| `RITZ_TEST_BUILD_TIMEOUT` | 900 s | building the file's test binary: its import closure, harness and link |
+| `RITZ_TEST_TIMEOUT` | 180 s | running the test binary |
+| `RITZ_TEST_CASE_TIMEOUT_MS` | 10 000 ms | one `[[test]]` fn inside the binary (ritzunit's `-t`) |
+
+The build has its own budget because a cold one compiles every module the
+file imports, one ritz0 process at a time: `ritz1/test/test_array_src.ritz`
+took 147 s cold under load against ~10 s warm, and that compile used to be
+charged to the 180 s meant for the run (AGAST #5540). A file that overruns
+either budget is a TIMEOUT, and its line says which: `building the test
+binary` or `running the test binary`.
+
 ### The Sema/emitter agreement probes
 
 `ritz1/src/sema_probe.ritz`, run by `tests/test_ritz1_sema_type.py` and

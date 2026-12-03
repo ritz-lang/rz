@@ -47,6 +47,38 @@ def test_case_timeout_is_configurable_from_the_environment():
     assert value({**base, "RITZ_TEST_CASE_TIMEOUT_MS": "30000"}) == 30000
 
 
+@pytest.mark.integration
+def test_the_binary_run_budget_is_configurable_and_reports_a_timeout(
+        tmp_path, monkeypatch):
+    """AGAST #5540: RITZ_TEST_TIMEOUT bounds the test binary's run, not its
+    build, and a binary that hits it is marked timed out, not merely failed."""
+    monkeypatch.delenv("RITZ_TEST_TIMEOUT", raising=False)
+    assert test_runner.run_timeout() == 180
+    monkeypatch.setenv("RITZ_TEST_TIMEOUT", "1")
+    assert test_runner.run_timeout() == 1
+    wedged = tmp_path / "wedged"
+    wedged.write_text("#!/bin/sh\nexec sleep 30\n")
+    wedged.chmod(0o755)
+    result = test_runner.run_test_binary(str(wedged))
+    assert result.timed_out_s == 1
+    assert result[:2] == (0, 1)
+
+
+@pytest.mark.unit
+def test_on_built_is_called_between_the_build_and_the_run(tmp_path, monkeypatch):
+    """The caller's switch from the build budget to the run budget."""
+    t = tmp_path / "test_x.ritz"
+    t.write_text("[[test]]\nfn test_a() -> i32\n    0\n")
+    order = []
+    monkeypatch.setattr(test_runner, "build_test_binary",
+                        lambda *a: (order.append("build"), ("exe", None))[1])
+    monkeypatch.setattr(test_runner, "run_test_binary",
+                        lambda *a, **k: (order.append("run"),
+                                         test_runner.FileResult(1, 0, []))[1])
+    test_runner.run_test_file(str(t), on_built=lambda: order.append("built"))
+    assert order == ["build", "built", "run"]
+
+
 # Every test builds and runs a binary.
 
 # AGAST #1909: every test below runs both sequentially and under `-j 4`, so

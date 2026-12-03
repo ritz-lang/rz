@@ -307,7 +307,8 @@ def test_in_process_unit_runs_in_the_package_with_the_test_env(tmp_path, monkeyp
     pkg, t = _pkg(tmp_path)
     seen = {}
 
-    def fake(path, verbose=False, compiler="ritz0", update_snapshots=False):
+    def fake(path, verbose=False, compiler="ritz0", update_snapshots=False,
+             on_built=None):
         seen.update(cwd=os.getcwd(), ritz_path=os.environ.get("RITZ_PATH"),
                     marker=os.environ.get("RITZ_1915_MARKER"), path=path, compiler=compiler)
         return 1, 0, []
@@ -324,18 +325,107 @@ def test_in_process_unit_runs_in_the_package_with_the_test_env(tmp_path, monkeyp
     assert dict(os.environ) == env_before
 
 
-@pytest.mark.unit
+def _fake_file(build_s: float, run_s: float, built: bool = True):
+    """A test_runner.run_test_file that "builds" for build_s, says so, then
+    "runs" for run_s. built=False never reaches the run."""
+    def fake(path, verbose=False, compiler="ritz0", update_snapshots=False,
+             on_built=None):
+        time.sleep(build_s)
+        if not built:
+            return 1, 0, []
+        if on_built is not None:
+            on_built()
+        time.sleep(run_s)
+        return 1, 0, []
+    return fake
+
+
+# integration: the wedged "test binary" is a real process that run_test_binary kills.
+@pytest.mark.integration
 def test_in_process_unit_times_out(tmp_path, monkeypatch, buildpy, test_runner, capsys):
+    """A wedged binary TIMEOUTs at the run budget, after a build longer than it."""
     pkg, t = _pkg(tmp_path)
-    monkeypatch.setattr(test_runner, "run_test_file",
-                        lambda *a, **k: (time.sleep(30), (1, 0, []))[1])
+    wedged = tmp_path / "wedged"
+    wedged.write_text("#!/bin/sh\nexec sleep 30\n")
+    wedged.chmod(0o755)
+
+    def fake(path, verbose=False, compiler="ritz0", update_snapshots=False,
+             on_built=None):
+        time.sleep(1.5)   # the build, longer than the 1 s run budget
+        on_built()
+        return test_runner.run_test_binary(str(wedged))
+    monkeypatch.setattr(test_runner, "run_test_file", fake)
+    env = {**buildpy.test_env_for_files(), "RITZ_TEST_TIMEOUT": "1"}
     t0 = time.monotonic()
-    got = buildpy.run_test_file(t, pkg, buildpy.test_env_for_files(), 1)
+    got = buildpy.run_test_file(t, pkg, env, 1)
     assert time.monotonic() - t0 < 10
     assert (got["status"], got["passed"], got["failed"]) == ("timeout", 0, 0)
     out = capsys.readouterr().out
-    assert "TIMEOUT after 1s" in out
-    assert re.search(r"wall \d+\.\d{3}s — binary \d+\.\d{3}s", out)
+    assert "TIMEOUT after 1s running the test binary" in out
+    assert re.search(r"wall \d+\.\d{3}s — binary 1\.000s", out)
+
+
+@pytest.mark.unit
+def test_a_harness_wedged_after_the_build_hits_the_run_backstop(
+        tmp_path, monkeypatch, buildpy, test_runner, capsys):
+    """Past the build only the run budget plus RUN_GRACE_S is left, whatever
+    hangs: the binary's own bound is not the only one."""
+    pkg, t = _pkg(tmp_path)
+    monkeypatch.setattr(buildpy, "RUN_GRACE_S", 1)
+    monkeypatch.setattr(test_runner, "run_test_file", _fake_file(0, 30))
+    t0 = time.monotonic()
+    got = buildpy.run_test_file(t, pkg, buildpy.test_env_for_files(), 1)
+    assert time.monotonic() - t0 < 10
+    assert got["status"] == "timeout"
+    assert "TIMEOUT after 1s running the test binary" in capsys.readouterr().out
+
+
+@pytest.mark.unit
+def test_the_build_is_not_charged_to_the_run_budget(tmp_path, monkeypatch, buildpy,
+                                                     test_runner, capsys):
+    """A cold build longer than the run budget passes (AGAST #5540: a cold
+    ritz0 compile of test_array_src's closure took 147 s of its 180 s)."""
+    pkg, t = _pkg(tmp_path)
+    monkeypatch.setenv("RITZ_TEST_BUILD_TIMEOUT", "30")
+    monkeypatch.setattr(test_runner, "run_test_file", _fake_file(2.5, 0))
+    got = buildpy.run_test_file(t, pkg, buildpy.test_env_for_files(), 1)
+    assert (got["status"], got["passed"]) == ("pass", 1), capsys.readouterr().out
+
+
+@pytest.mark.unit
+def test_a_wedged_build_times_out_at_the_build_budget(tmp_path, monkeypatch, buildpy,
+                                                       test_runner, capsys):
+    pkg, t = _pkg(tmp_path)
+    monkeypatch.setenv("RITZ_TEST_BUILD_TIMEOUT", "1")
+    monkeypatch.setattr(test_runner, "run_test_file", _fake_file(30, 0, built=False))
+    t0 = time.monotonic()
+    got = buildpy.run_test_file(t, pkg, buildpy.test_env_for_files(), 60)
+    assert time.monotonic() - t0 < 10
+    assert got["status"] == "timeout"
+    assert "TIMEOUT after 1s building the test binary" in capsys.readouterr().out
+
+
+@pytest.mark.unit
+def test_a_binary_that_times_out_is_a_timeout_not_a_failure(tmp_path, buildpy):
+    """run_test_binary's own bound is the run budget's verdict, TIMEOUT."""
+    stdout = ("binary_ms 1000\nbinary_timeout 1\n\n0 passed, 1 failed\n\n"
+              "Failures:\n  - test binary timed out after 1s\n")
+    assert buildpy.binary_timeout_from_report(stdout) == 1
+    assert buildpy.binary_timeout_from_report("binary_ms 3\n\n1 passed, 0 failed\n") is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("env, want", [
+    ({}, 900), ({"RITZ_TEST_BUILD_TIMEOUT": "42"}, 42),
+    ({"RITZ_TEST_BUILD_TIMEOUT": "soon"}, 900), ({"RITZ_TEST_BUILD_TIMEOUT": "0"}, 900),
+])
+def test_the_build_budget_is_a_named_knob(monkeypatch, buildpy, env, want):
+    monkeypatch.delenv("RITZ_TEST_BUILD_TIMEOUT", raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    assert buildpy.per_file_build_timeout() == want
+    monkeypatch.delenv("RITZ_TEST_TIMEOUT", raising=False)
+    assert buildpy.per_file_timeout() == 180
 
 
 # integration: it runs the ritz0 stub as a real subprocess (AGAST #3807).
@@ -353,6 +443,24 @@ def test_off_the_main_thread_the_unit_runs_as_a_subprocess(tmp_path, monkeypatch
     th.join()
     assert (out["r"]["status"], out["r"]["passed"], out["r"]["failed"]) == ("pass", 1, 0)
     assert "wall_ms" in out["r"] and "binary_ms" in out["r"]
+
+
+@pytest.mark.unit
+def test_the_subprocess_unit_gets_the_build_and_run_budgets(tmp_path, monkeypatch,
+                                                            buildpy):
+    """The child bounds its own binary run; the parent's bound covers both."""
+    pkg, t = _pkg(tmp_path)
+    monkeypatch.setenv("RITZ_TEST_BUILD_TIMEOUT", "40")
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        seen["timeout"] = kw.get("timeout")
+        return buildpy.subprocess.CompletedProcess(cmd, 0, "1 passed, 0 failed\n", "")
+    monkeypatch.setattr(buildpy.subprocess, "run", fake_run)
+    monkeypatch.setattr(buildpy, "_can_run_in_process", lambda: False)
+    got = buildpy.run_test_file(t, pkg, buildpy.test_env_for_files(), 7)
+    assert got["status"] == "pass"
+    assert seen["timeout"] == 40 + 7 + buildpy.RUN_GRACE_S
 
 
 _SLOW_SRC = """\

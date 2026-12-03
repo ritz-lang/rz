@@ -104,6 +104,7 @@ def format_duration_ms(ms: int) -> str:
 SLOW_TEST_MS = 1000
 _BINARY_MS = re.compile(r"^binary_ms (\d+)$")
 _SLOW_TEST = re.compile(r"^slow (\S+) (\d+)$")
+_BINARY_TIMEOUT = re.compile(r"^binary_timeout (\d+)$")
 
 
 def parse_report_timings(stdout: str) -> tuple[Optional[int], list[tuple[str, int]]]:
@@ -127,6 +128,16 @@ def parse_report_timings(stdout: str) -> tuple[Optional[int], list[tuple[str, in
             if ms >= SLOW_TEST_MS:
                 slow.append((m.group(1), ms))
     return binary, slow
+
+
+def binary_timeout_from_report(stdout: str) -> Optional[int]:
+    """The run budget the test binary was killed at, from `run_files`'
+    `binary_timeout N` line; None when it finished."""
+    for line in (stdout or "").splitlines():
+        m = _BINARY_TIMEOUT.match(line.strip())
+        if m:
+            return int(m.group(1))
+    return None
 
 
 def _timing_suffix(wall_ms: int, binary_ms: Optional[int]) -> str:
@@ -209,9 +220,28 @@ def format_test_summary(n_files: int, tests_passed: int, tests_failed: int,
 
 
 def per_file_timeout() -> int:
-    """Per-file timeout budget. 180s handles even slow elliptic-curve bigint
-    tests on a debug build; can be tuned via RITZ_TEST_TIMEOUT."""
+    """Seconds a test file's binary may run (RITZ_TEST_TIMEOUT, default 180,
+    test_runner.run_timeout's knob). 180 s covers the slow elliptic-curve
+    bigint tests on a debug build. Building the binary is not charged to it:
+    see per_file_build_timeout."""
     return int(os.environ.get("RITZ_TEST_TIMEOUT", "180"))
+
+
+BUILD_TIMEOUT_ENV = "RITZ_TEST_BUILD_TIMEOUT"
+# A cold build compiles the file's whole import closure, one ritz0 process
+# per module: ritz1/test/test_array_src.ritz took 147 s cold at load 5-20 on
+# 12 cores and over 180 s at load 14, against ~10 s warm.
+BUILD_TIMEOUT_DEFAULT = 900
+
+# Slack on top of the run budget for the bound around a whole file unit: the
+# binary's own bound (test_runner.run_test_binary) fires first and is the
+# verdict; this one catches a harness wedged after the binary exits.
+RUN_GRACE_S = 30
+
+
+def per_file_build_timeout() -> int:
+    """Seconds building a test file's binary may take: BUILD_TIMEOUT_ENV."""
+    return bounded_run.env_seconds(BUILD_TIMEOUT_ENV, BUILD_TIMEOUT_DEFAULT)
 
 
 @dataclass
@@ -222,10 +252,21 @@ class _TestRun:
     stderr: str
 
 
+@dataclass
+class _TimedOut:
+    """A file unit stopped by its time budget; `why` names the budget."""
+    why: str
+
+
 def _ritz0_test_subprocess(tfile: Path, pkg_dir: Path, test_env: dict,
                            timeout: int, compiler: str,
-                           update_snapshots: bool = False) -> Optional[_TestRun]:
-    """`ritz0 --test <tfile>` as a child process; None if it timed out."""
+                           update_snapshots: bool = False) -> _TestRun | _TimedOut:
+    """`ritz0 --test <tfile>` as a child process.
+
+    The child bounds its binary's run with `timeout` itself; this bound
+    covers the build and the run together, so a timeout here cannot say which.
+    """
+    bound = per_file_build_timeout() + timeout + RUN_GRACE_S
     cmd = [sys.executable, str(RITZ0), "--test", str(tfile)]
     if compiler != "ritz0":
         cmd += ["--compiler", compiler]
@@ -233,9 +274,10 @@ def _ritz0_test_subprocess(tfile: Path, pkg_dir: Path, test_env: dict,
         cmd.append("--update-snapshots")
     try:
         r = subprocess.run(cmd, cwd=pkg_dir, env=test_env, capture_output=True,
-                           text=True, timeout=timeout)
+                           text=True, timeout=bound)
     except subprocess.TimeoutExpired:
-        return None
+        return _TimedOut(f"TIMEOUT after {bound}s building and running the test "
+                         f"binary ({BUILD_TIMEOUT_ENV} + RITZ_TEST_TIMEOUT)")
     return _TestRun(r.returncode, r.stdout, r.stderr)
 
 
@@ -273,7 +315,7 @@ class _TestFileTimeout(BaseException):
 
 def _ritz0_test_in_process(tfile: Path, pkg_dir: Path, test_env: dict,
                            timeout: int, compiler: str,
-                           update_snapshots: bool = False) -> Optional[_TestRun]:
+                           update_snapshots: bool = False) -> _TestRun | _TimedOut:
     """What `ritz0 --test <tfile>` would print, without starting it.
 
     AGAST #1915: the subprocess cost a second interpreter, ritz0.py's imports
@@ -281,8 +323,12 @@ def _ritz0_test_in_process(tfile: Path, pkg_dir: Path, test_env: dict,
     test_runner.run_files is the code `ritz0 --test` runs, so the report (and
     classify_test_file's verdict) is the same. The child ran in pkg_dir with
     test_env (integration tests `fork/exec ./binary`); so does this, and both
-    are put back afterwards. None if `timeout` expired: SIGALRM unwinds the
-    run, and subprocess.run kills whatever child was running.
+    are put back afterwards.
+
+    Two budgets, one SIGALRM: per_file_build_timeout() while the binary is
+    built, then `timeout` (plus RUN_GRACE_S) once test_runner says it is
+    built. On expiry the alarm unwinds the run, subprocess.run kills whatever
+    child was running, and the result is a _TimedOut naming the budget.
     """
     import contextlib
     import io
@@ -292,23 +338,32 @@ def _ritz0_test_in_process(tfile: Path, pkg_dir: Path, test_env: dict,
     out, err = io.StringIO(), io.StringIO()
     old_cwd, old_env = os.getcwd(), os.environ.copy()
 
+    build_budget = per_file_build_timeout()
+    phase = {"why": f"TIMEOUT after {build_budget}s building the test binary "
+                    f"({BUILD_TIMEOUT_ENV})"}
+
     def on_alarm(_signum, _frame):
         raise _TestFileTimeout()
+
+    def on_built():
+        phase["why"] = f"TIMEOUT after {timeout}s running the test binary"
+        signal.setitimer(signal.ITIMER_REAL, timeout + RUN_GRACE_S)
 
     old_handler = signal.signal(signal.SIGALRM, on_alarm)
     try:
         try:
-            signal.setitimer(signal.ITIMER_REAL, timeout)
+            signal.setitimer(signal.ITIMER_REAL, build_budget)
             os.environ.clear()
             os.environ.update(test_env)
             os.chdir(pkg_dir)
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 rc = tr.run_files([str(tfile)], compiler=compiler,
-                                  update_snapshots=update_snapshots)
+                                  update_snapshots=update_snapshots,
+                                  on_built=on_built)
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
     except _TestFileTimeout:
-        return None
+        return _TimedOut(phase["why"])
     finally:
         signal.signal(signal.SIGALRM, old_handler)
         os.chdir(old_cwd)
@@ -356,10 +411,14 @@ def run_test_file(tfile: Path, pkg_dir: Path, test_env: dict,
     result = run(Path(tfile), Path(pkg_dir), test_env, timeout, compiler,
                  update_snapshots)
     wall_ms = int(round((time.perf_counter() - t0) * 1000))
-    if result is None:
-        print(f"    ⏱  {tfile.name} — TIMEOUT after {timeout}s"
-              f"{_timing_suffix(wall_ms, None)}")
+    if isinstance(result, _TimedOut):
+        print(f"    ⏱  {tfile.name} — {result.why}{_timing_suffix(wall_ms, None)}")
         return _file_outcome("timeout", 0, 0, wall_ms, None, [])
+    binary_timeout = binary_timeout_from_report(result.stdout)
+    if binary_timeout is not None:
+        print(f"    ⏱  {tfile.name} — TIMEOUT after {binary_timeout}s running the "
+              f"test binary{_timing_suffix(wall_ms, binary_timeout * 1000)}")
+        return _file_outcome("timeout", 0, 0, wall_ms, binary_timeout * 1000, [])
 
     relay_compiler_warnings(result.stderr)
     relay_snapshot_lines(result.stderr)

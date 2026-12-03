@@ -36,7 +36,8 @@ def seen(buildpy, monkeypatch):
     """RITZ_NO_CAS as each in-process test file run saw it."""
     record = []
 
-    def run_files(files, verbose=False, compiler="ritz0", update_snapshots=False):
+    def run_files(files, verbose=False, compiler="ritz0", update_snapshots=False,
+                  on_built=None):
         record.extend(os.environ.get("RITZ_NO_CAS") for _ in files)
         print("1 passed, 0 failed")
         return 0
