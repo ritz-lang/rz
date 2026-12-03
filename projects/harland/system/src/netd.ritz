@@ -217,24 +217,21 @@ fn clock_apply<N: Nic>(svc: @&NetSvc<N>)
         None => pass
 
 # A non-zero seed for the service's port PRNG from the kernel's CSPRNG. A
-# CPU without RDSEED/RDRAND answers Errno.Again; netd still has to serve, so
-# it falls back to the TSC and says so rather than pretend the ports are
-# unpredictable.
-fn random_seed() -> u32
+# CPU without RDSEED/RDRAND answers Errno.Again; there is no fallback,
+# because a port a TSC or a counter can predict is not random at all.
+fn random_seed() -> Result<u32, Errno>
     var raw: [4]u8 = [0; 4]
-    match getrandom(@raw)
-        Ok(n) =>
-            if n == 4
-                let b0: u32 = raw[0] as u32
-                let b1: u32 = raw[1] as u32
-                let b2: u32 = raw[2] as u32
-                let b3: u32 = raw[3] as u32
-                let v: u32 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
-                if v != 0
-                    return v
-        Err(_) => pass
-    print("[netd] no hardware entropy: app source ports are TSC-seeded\n")
-    (rdtsc() & 0xFFFFFFFF) as u32
+    let n: u64 = getrandom(@raw)?
+    if n != 4
+        return Err(Errno.Again)
+    let b0: u32 = raw[0] as u32
+    let b1: u32 = raw[1] as u32
+    let b2: u32 = raw[2] as u32
+    let b3: u32 = raw[3] as u32
+    let v: u32 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    if v == 0
+        return Err(Errno.Again)
+    Ok(v)
 
 # ============================================================================
 # State
@@ -582,9 +579,9 @@ fn seat_loop<N: Nic + FirstDma>(svc: @&NetSvc<N>) -> Result<(), Errno>
 # the seat is netd's. Then the seat's drain, its CapRevoke, and DHCP.
 # False when the kernel refused the ready publish: netd drops the page and
 # stays the seat's driver.
-fn take_over<N: Nic>(svc: @&NetSvc<N>) -> bool
+fn take_over<N: Nic>(svc: @&NetSvc<N>, seed: u32) -> bool
     g_tsc_per_ms = g_service.tsc_hz / 1000
-    svc.init(g_addr_va, random_seed())
+    svc.init(g_addr_va, seed)
     let link: NetInfo = svc.nic.link()
     svc.ready(link)
     svc.take_publish_due()
@@ -798,13 +795,20 @@ fn serve<N: Nic + FirstDma>(svc: @&NetSvc<N>) -> i32
 # Steps 4-6 on the NIC brought up in `svc`: the kernel seat's driver until
 # the handoff, then the service.
 fn run<N: Nic + FirstDma>(svc: @&NetSvc<N>) -> i32
+    # The ports must be unpredictable or the service must not start: a CPU
+    # without RDSEED/RDRAND fails here, naming the syscall that refused.
+    let seed: u32 = match random_seed()
+        Ok(s) => s
+        Err(_) =>
+            print("[netd] GetRandom has no entropy: refusing to serve predictable ports\n")
+            return 1
     while true
         match seat_loop(svc)
             Ok(_) => pass
             Err(_) =>
                 print("[netd] DrvIrqWait failed: exiting\n")
                 return 1
-        if take_over(svc)
+        if take_over(svc, seed)
             break
     print("[netd] ready: generation 2 published\n")
     serve(svc)

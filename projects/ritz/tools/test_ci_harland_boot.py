@@ -313,12 +313,17 @@ BOOT_TEST_OK = "".join(f"[boot-test] PASS {t}\n" for t in BOOT_TESTS) + (
     f"[boot-test] {len(BOOT_TESTS)} passed, 0 failed\n"
 )
 KERNEL_BANNER = r"\n========================================\n    Hello from Harland!\n========================================\n"
+# The entropy verdict random_init_and_report logs before the self-tests
+# (AGAST #5596). The boot gate checks it against the CPU QEMU exposed.
+ENTROPY_OK = r"\r  [OK] Entropy source: RDRAND\n"
+ENTROPY_MIXED = r"\r  [OK] Entropy source: RDSEED+RDRAND (mixed)\n"
+ENTROPY_NONE = r"\r  [!!] Entropy source: none (GetRandom fails)\n"
 RING_DUMP_START = r"\n=== RING BUFFER DUMP (kernel log) ===\n"
 RING_DUMP_END = r"\n=== END RING BUFFER ===\n"
 # The kernel's log up to the dump (its boot-test lines included), then the
 # dump repeating it.
-RING_OK = (KERNEL_BANNER + BOOT_TEST_OK + RING_DUMP_START
-           + KERNEL_BANNER + BOOT_TEST_OK + RING_DUMP_END)
+RING_OK = (KERNEL_BANNER + ENTROPY_OK + BOOT_TEST_OK + RING_DUMP_START
+           + KERNEL_BANNER + ENTROPY_OK + BOOT_TEST_OK + RING_DUMP_END)
 PASSED = RING_OK + BLK_MODERN + PERSIST_OK + KEY_OK + PREEMPT_OK + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + DIR_OK + TMP_OK + SYS_OK + SUITE_PASSED + INIT_EXIT
 
 
@@ -808,6 +813,41 @@ def test_one_cpu_with_an_smp_verdict_fails(tree):
 def test_ring_ok_passes(tree):
     r = _run(tree, PASSED)
     assert "PASS (native): the crash ring holds all" in r.stdout, r.stdout + r.stderr
+
+
+@pytest.mark.integration
+def test_entropy_verdict_missing_fails(tree):
+    """A boot on a CPU with an instruction must log which source seeded the
+    CSPRNG (AGAST #5596); a boot that logs no verdict fails."""
+    r = _run(tree, PASSED.replace(ENTROPY_OK, ""))
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "no single entropy-source verdict" in r.stdout
+
+
+@pytest.mark.integration
+def test_entropy_absent_verdict_passes_only_with_both_hidden(tree):
+    """With RDRAND and RDSEED hidden the kernel logs none and GetRandom
+    refuses; the gate accepts that, and only when both flags are off."""
+    serial = PASSED.replace(ENTROPY_OK, ENTROPY_NONE)
+    r = _run(tree, serial, env_extra={"QEMU_CPU": "Haswell-v1,-rdrand,-rdseed"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "no RDRAND/RDSEED; GetRandom refuses" in r.stdout
+    r = _run(tree, serial)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "kernel reports no entropy but QEMU exposes RDRAND/RDSEED" in r.stdout
+
+
+@pytest.mark.integration
+def test_entropy_mixed_verdict_required_when_both_are_on(tree):
+    """The both-present gate: ENTROPY_EXPECT=both accepts only the log line
+    saying the two instructions were mixed, not one of them alone."""
+    env = {"QEMU_CPU": "Haswell-v1,+rdseed", "ENTROPY_EXPECT": "both"}
+    r = _run(tree, PASSED.replace(ENTROPY_OK, ENTROPY_MIXED), env_extra=env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "RDSEED and RDRAND both present and mixed" in r.stdout
+    r = _run(tree, PASSED, env_extra=env)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "expected RDRAND+RDSEED mixed" in r.stdout
 
 
 @pytest.mark.integration

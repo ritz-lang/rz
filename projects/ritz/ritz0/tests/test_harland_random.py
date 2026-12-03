@@ -1,8 +1,8 @@
 """Harland's kernel CSPRNG.
 
 Userspace needs unpredictable bytes (DNS query IDs and source ports, later
-TLS).  The kernel keeps a per-CPU ChaCha20 CSPRNG seeded from RDSEED, falling
-back to RDRAND, and re-keys every RESEED_BYTES.  A CPU with neither
+TLS).  The kernel keeps a per-CPU ChaCha20 CSPRNG seeded from RDSEED and
+RDRAND, mixed when both are present, and re-keys every RESEED_BYTES.  A CPU with neither
 instruction is not "seeded": the GetRandom syscall fails with an error rather
 than returning weak bytes, and boot says so.
 
@@ -24,7 +24,8 @@ from ritz0_inproc import run_ritz0
 
 RITZ0_DIR = Path(__file__).resolve().parents[1]
 RITZ_ROOT = RITZ0_DIR.parent
-KERNEL_SRC = RITZ_ROOT.parent / "harland" / "kernel" / "src"
+HARLAND = RITZ_ROOT.parent / "harland"
+KERNEL_SRC = HARLAND / "kernel" / "src"
 CALC = KERNEL_SRC / "arch" / "x86_64" / "random_calc.ritz"
 RANDOM = KERNEL_SRC / "arch" / "x86_64" / "random.ritz"
 ENTRY = KERNEL_SRC / "syscall" / "runtime" / "entry.ritz"
@@ -55,13 +56,30 @@ PROGRAM = """\
 import arch.x86_64.random_calc
 
 fn entropy_source_choice() -> i32
-    if entropy_source(true, true) != SOURCE_RDSEED
+    if entropy_source(true, true) != SOURCE_BOTH
         return 1
     if entropy_source(false, true) != SOURCE_RDSEED
         return 2
     if entropy_source(true, false) != SOURCE_RDRAND
         return 3
     if entropy_source(false, false) != SOURCE_NONE
+        return 4
+    0
+
+fn mix_separates_inputs() -> i32
+    let a: u64 = 0x0123456789abcdef
+    let b: u64 = 0xfedcba9876543210
+    let m: u64 = mix_entropy(a, b)
+    # A mix, not a passthrough: neither input is the output.
+    if m == a or m == b
+        return 1
+    # Every input bit still decides the word: flipping either changes it.
+    if mix_entropy(a ^ 1, b) == m
+        return 2
+    if mix_entropy(a, b ^ 1) == m
+        return 3
+    # A stuck source does not mask the live one.
+    if mix_entropy(a, 0) == mix_entropy(a, 1)
         return 4
     0
 
@@ -87,20 +105,27 @@ fn different(a: [64]u8, b: [64]u8) -> bool
         i += 1
     false
 
+# The kernel's generators are BSS rows, whose zeroes `is_seeded` reads as
+# unseeded. Locals are uninitialised, so the program's states are globals.
+var g_unseeded: Random
+var g_st: Random
+var g_st2: Random
+var g_st3: Random
+var g_reseed: Random
+
 fn state_stream() -> i32
-    var st: Random
-    if st.is_seeded()
+    if g_unseeded.is_seeded()
         return 1
-    install(@&st)
-    if not st.is_seeded()
+    install(@&g_st)
+    if not g_st.is_seeded()
         return 2
-    if st.reseed_due()
+    if g_st.reseed_due()
         return 3
     var a: [64]u8 = [0; 64]
     var b: [64]u8 = [0; 64]
-    if st.take(@a[0], 64) != 64
+    if g_st.take(@a[0], 64) != 64
         return 4
-    if st.take(@b[0], 64) != 64
+    if g_st.take(@b[0], 64) != 64
         return 5
     # Two consecutive blocks are the keystream, never equal and never the
     # zero buffer an unseeded state would hand out.
@@ -109,17 +134,15 @@ fn state_stream() -> i32
     if all_zero(a)
         return 7
     # A third state reproduces the same stream: install resets the counter.
-    var st2: Random
-    install(@&st2)
+    install(@&g_st2)
     var a2: [64]u8 = [0; 64]
-    st2.take(@a2[0], 64)
+    g_st2.take(@a2[0], 64)
     if different(a, a2)
         return 8
     # The stream crosses block boundaries: 100 bytes are a then b's first 36.
-    var st3: Random
-    install(@&st3)
+    install(@&g_st3)
     var c: [100]u8 = [0; 100]
-    if st3.take(@c[0], 100) != 100
+    if g_st3.take(@c[0], 100) != 100
         return 9
     var i: i32 = 0
     while i < 64
@@ -131,24 +154,23 @@ fn state_stream() -> i32
             return 11
         i += 1
     # A zero-length take copies nothing and consumes no keystream.
-    if st3.take(@c[0], 0) != 0
+    if g_st3.take(@c[0], 0) != 0
         return 12
     0
 
 fn reseed_counter() -> i32
-    var st: Random
-    install(@&st)
+    install(@&g_reseed)
     var chunk: [256]u8 = [0; 256]
     var total: u64 = 0
     while total < RESEED_BYTES
-        total += st.take(@chunk[0], 256) as u64
+        total += g_reseed.take(@chunk[0], 256) as u64
     if total != RESEED_BYTES
         return 1
-    if not st.reseed_due()
+    if not g_reseed.reseed_due()
         return 2
     # Re-keying starts a fresh bound and a fresh stream.
-    install(@&st)
-    if st.reseed_due()
+    install(@&g_reseed)
+    if g_reseed.reseed_due()
         return 3
     0
 
@@ -156,6 +178,9 @@ fn main() -> i32
     let e = entropy_source_choice()
     if e != 0
         return 10 + e
+    let x = mix_separates_inputs()
+    if x != 0
+        return 60 + x
     let s = state_stream()
     if s != 0
         return 20 + s
@@ -166,8 +191,11 @@ fn main() -> i32
 """
 
 CLAIMS = {
-    11: "rdseed wins", 12: "rdseed over rdrand", 13: "rdrand fallback",
-    14: "neither -> none", 21: "unseeded", 22: "install seeds", 23: "fresh state not due",
+    11: "both -> mixed", 12: "rdseed alone", 13: "rdrand alone",
+    14: "neither -> none", 61: "mix is not a passthrough",
+    62: "mix depends on the seed word", 63: "mix depends on the rand word",
+    64: "a stuck source does not mask the other",
+    21: "unseeded", 22: "install seeds", 23: "fresh state not due",
     24: "take 64", 25: "take second 64", 26: "successive blocks differ",
     27: "block is not zeros", 28: "install reproduces the stream", 29: "take 100",
     30: "100 bytes start with block 0", 31: "100 bytes continue with block 1",
@@ -223,7 +251,7 @@ def test_random_calc_holds_no_hardware_and_no_chacha_copy():
         assert private not in code, f"random_calc reimplements cryptosec's {private}"
     assert not re.search(r"\basm\b|\brdrand\b|\brdseed\b|\btsc\b", code, re.M), \
         "the CSPRNG core takes no hardware: random.ritz seeds it"
-    for fn in ("entropy_source", "install_seed", "take", "is_seeded", "reseed_due"):
+    for fn in ("entropy_source", "mix_entropy", "install_seed", "take", "is_seeded", "reseed_due"):
         assert re.search(rf"^[ \t]*(?:pub\s+)?fn {fn}\(", code, re.M), f"random_calc.ritz doesn't export {fn}"
 
 
@@ -261,11 +289,14 @@ def test_rdrand_and_rdseed_gate_on_the_right_cpuid_bits():
 
 
 @pytest.mark.unit
-def test_rdseed_is_tried_before_rdrand():
+def test_rdrand_and_rdseed_are_mixed_when_both_are_present():
     code = _code(RANDOM)
     hw = _body(code, "hw_word")
-    assert hw.index("rdseed_u64") < hw.index("rdrand_u64"), "RDSEED first, RDRAND fallback"
-    # Bounded retries: an underflowing RDSEED must not spin forever.
+    assert hw.index("rdseed_u64") < hw.index("rdrand_u64"), "RDSEED first, RDRAND second"
+    # Both sources are read before the word is returned: preferring RDSEED
+    # alone would leave RDRAND unread when the CPU has both.
+    assert "mix_entropy" in hw, "both hardware words are mixed, not one preferred"
+    # Bounded retries: an underflowing source must not spin forever.
     assert len(re.findall(r"for _ in 0\.\.HW_RETRIES", hw)) == 2, \
         "each source retries a bounded number of times"
     for fn in ("rdseed_u64", "rdrand_u64"):
@@ -293,6 +324,40 @@ def test_no_entropy_is_an_error_not_weak_bytes():
         "random_fill_bytes returns Err(RandomError.NoEntropy)"
     assert not re.search(r"rdtsc|tsc|0xdead|fallback_seed", code), \
         "no weak fallback seed: a TSC-seeded CSPRNG is predictable by an attacker"
+
+
+@pytest.mark.unit
+def test_no_entropy_maps_to_errno_again():
+    syscall = _code(KERNEL_SRC / "syscall" / "runtime" / "random.ritz")
+    handler = _body(syscall, "sys_getrandom_handler")
+    assert re.search(r"RandomError\.NoEntropy\s*=>\s*Errno\.Again\s+as\s+i64", handler), \
+        "the syscall turns NoEntropy into Errno.Again, the named error callers match on"
+
+
+@pytest.mark.unit
+def test_qemu_gate_can_hide_entropy_and_proves_the_absent_path():
+    makefile = (HARLAND / "Makefile").read_text()
+    target = re.search(r"^test-entropy-absent:\n((?:\t.*\n)+)", makefile, re.M)
+    assert target, "make test-entropy-absent boots QEMU with the feature hidden"
+    assert "-rdrand" in target.group(1) and "-rdseed" in target.group(1), \
+        "the target hides both instructions, so GetRandom must fail"
+    tier1 = TIER1.read_text()
+    assert "Entropy source: none (GetRandom fails)" in tier1, \
+        "the boot gate checks the absent verdict, not just a successful boot"
+
+
+@pytest.mark.unit
+def test_qemu_gate_proves_the_both_present_path_is_mixed():
+    makefile = (HARLAND / "Makefile").read_text()
+    target = re.search(r"^test-entropy-both:\n((?:\t.*\n)+)", makefile, re.M)
+    assert target, "make test-entropy-both boots QEMU with both instructions present"
+    body = target.group(1)
+    assert "+rdseed" in body, "Haswell-v1 hides RDSEED; the target enables it"
+    assert "ENTROPY_EXPECT=both" in body, \
+        "the boot gate must require the mixed verdict, not merely one source"
+    tier1 = TIER1.read_text()
+    assert "Entropy source: RDSEED+RDRAND (mixed)" in tier1, \
+        "the boot gate checks that both words were mixed"
 
 
 @pytest.mark.unit
@@ -342,3 +407,12 @@ def test_netd_seeds_its_port_prng_from_getrandom():
     assert "cursor" not in ephem, "a sequential cursor makes source ports predictable"
     netsvc = _code(NETSVC)
     assert re.search(r"ports\.init\([^)]*(?:seed|rand)", netsvc), "netd's seed reaches AppPorts"
+    # A CPU without RDSEED/RDRAND must fail the operation, not seed from a
+    # timestamp: the TSC is attacker-predictable, so it is not a fallback.
+    seed = _body(netd, "random_seed")
+    assert "rdtsc" not in seed, "no timestamp fallback: netd fails instead"
+    assert re.search(r"fn random_seed\(\)\s*->\s*Result<u32, Errno>", netd), \
+        "random_seed reports the absence as an error"
+    assert "match random_seed()" in netd, "run seeds before it serves"
+    assert "refusing to serve predictable ports" in netd, \
+        "run refuses to serve when GetRandom has no entropy"

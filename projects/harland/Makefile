@@ -21,7 +21,7 @@ ISO = $(BUILD_DIR)/harland.iso
 # Phony targets
 # ============================================================================
 
-.PHONY: all build clean test test-smp test-tier1 test-usb test-usb-kbd test-usb-msi test-usb-poll test-usb-hub test-hda test-crash-export test-crash-usb net-latency kernel iso help inventory-img test-inventory image-selfhost test-selfhost laptop-img test-laptop
+.PHONY: all build clean test test-smp test-tier1 test-entropy-absent test-entropy-both test-usb test-usb-kbd test-usb-msi test-usb-poll test-usb-hub test-hda test-crash-export test-crash-usb net-latency kernel iso help inventory-img test-inventory image-selfhost test-selfhost laptop-img test-laptop
 
 all: kernel
 
@@ -78,6 +78,18 @@ test-smp:
 # and check init's Tier-1 suite: the spawn -> exit -> parent resume path (#2132)
 test-tier1:
 	./tools/test_tier1_boot.sh
+
+# AGAST #5596: QEMU can hide the hardware RNG. Boot with both instructions
+# off; the kernel must report no entropy, GetRandom must refuse, and the
+# random boot self-test must pass through the error path, never weak bytes.
+test-entropy-absent:
+	QEMU_CPU='Haswell-v1,-rdrand,-rdseed' ./tools/test_tier1_boot.sh native
+
+# AGAST #5596: QEMU's Haswell model exposes RDRAND but hides RDSEED. Enable
+# RDSEED so the CPU has both instructions; the kernel must report them mixed,
+# proving it reads and combines the two sources, not just one of them.
+test-entropy-both:
+	QEMU_CPU='Haswell-v1,+rdseed' ENTROPY_EXPECT=both ./tools/test_tier1_boot.sh native
 
 # AGAST #4887 (docs/USB.md "Tests"): the xHCI bring-up boot. Two of QEMU's
 # qemu-xhci: two usb-kbd keyboards (high and full speed) on the first, each
@@ -202,6 +214,8 @@ help:
 	@echo "  test         - Run the boot test (= test-tier1)"
 	@echo "  test-smp     - Boot with -smp 2 and check two CPUs in SYSCALL at once (#4192)"
 	@echo "  test-tier1   - Boot with indium under OVMF, check init Tier-1 suite"
+	@echo "  test-entropy-absent - Boot with RDRAND/RDSEED hidden; GetRandom must fail (#5596)"
+	@echo "  test-entropy-both - Boot with both RDRAND and RDSEED on; the seed must be mixed (#5596)"
 	@echo "  test-usb     - Boot with qemu-xhci + usb-kbd, check enumeration (#4887)"
 	@echo "  test-usb-kbd - Type into rzsh on a usb-kbd, no COM1 (#4888)"
 	@echo "  test-usb-hub - Type into rzsh on a usb-kbd behind a usb-hub (#4890)"

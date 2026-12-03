@@ -2,8 +2,9 @@
 #
 # Userspace asks for random bytes through GetRandom (syscall numbers.ritz);
 # this module is what answers. Each CPU keeps its own Random (random_calc.ritz)
-# seeded from RDSEED, falling back to RDRAND, and re-keyed every RESEED_BYTES
-# so one compromised key cannot expose more than that much keystream.
+# seeded from RDSEED and RDRAND, mixed when both are present, and re-keyed
+# every RESEED_BYTES so one compromised key cannot expose more than that much
+# keystream.
 #
 # A CPU with neither instruction is never seeded: GetRandom returns
 # Errno.Again rather than bytes an attacker can predict, and boot logs the
@@ -17,7 +18,7 @@ import ritzlib.result { Result }
 import klog { klog }
 import io { cpuid, CpuidResult }
 import arch.x86_64.percpu { cpu_index }
-import arch.x86_64.random_calc { Random, entropy_source, SOURCE_NONE, SOURCE_RDSEED }
+import arch.x86_64.random_calc { Random, entropy_source, mix_entropy, SOURCE_NONE }
 
 # CPUID.01H:ECX[30] RDRAND; CPUID.07H:EBX[18] RDSEED (Intel SDM).
 const CPUID1_ECX_RDRAND: u32 = 1 << 30
@@ -66,21 +67,23 @@ pub fn random_init() -> bool
 # here and its GetRandom fails, never weak bytes.
 pub fn random_init_and_report()
     klog("\n  [..] Entropy source")
-    if random_init()
-        if random_source_is_rdseed()
-            klog("\r  [OK] Entropy source: RDSEED\n")
-        else
-            klog("\r  [OK] Entropy source: RDRAND\n")
-    else
+    if not random_init()
         klog("\r  [!!] Entropy source: none (GetRandom fails)\n")
+        return
+    if g_have_rdseed and g_have_rdrand
+        klog("\r  [OK] Entropy source: RDSEED+RDRAND (mixed)\n")
+    else if g_have_rdseed
+        klog("\r  [OK] Entropy source: RDSEED\n")
+    else
+        klog("\r  [OK] Entropy source: RDRAND\n")
+
+# Which hardware source this CPU offered at boot (SOURCE_* in random_calc).
+fn random_source() -> u8
+    entropy_source(g_have_rdrand, g_have_rdseed)
 
 # True when this CPU has an instruction to seed from.
 pub fn random_available() -> bool
-    entropy_source(g_have_rdrand, g_have_rdseed) != SOURCE_NONE
-
-# True when the seed comes from RDSEED rather than the RDRAND fallback.
-pub fn random_source_is_rdseed() -> bool
-    entropy_source(g_have_rdrand, g_have_rdseed) == SOURCE_RDSEED
+    random_source() != SOURCE_NONE
 
 # One 64-bit value from RDSEED, if CF says this try produced one. `movl`
 # clears the result word without touching EFLAGS; `xorl` would clear CF, the
@@ -110,20 +113,31 @@ fn rdrand_u64() -> Option<u64>
         return Some(value)
     None
 
-# A word from RDSEED if the CPU has it, else RDRAND; each retried a bounded
-# number of times. None when neither produced one.
+# One word from each instruction the CPU has, each retried a bounded number
+# of times, mixed when both answered. None when no source produced one.
 fn hw_word() -> Option<u64>
+    var seed: Option<u64> = None
+    var rand: Option<u64> = None
     if g_have_rdseed
         for _ in 0..HW_RETRIES
             match rdseed_u64()
-                Some(v) => return Some(v)
+                Some(v) =>
+                    seed = Some(v)
+                    break
                 None => pass
     if g_have_rdrand
         for _ in 0..HW_RETRIES
             match rdrand_u64()
-                Some(v) => return Some(v)
+                Some(v) =>
+                    rand = Some(v)
+                    break
                 None => pass
-    None
+    match seed
+        Some(a) =>
+            match rand
+                Some(b) => Some(mix_entropy(a, b))
+                None => Some(a)
+        None => rand
 
 fn write_u64_le(p: *u8, off: i64, v: u64)
     for i in 0..8
@@ -152,7 +166,7 @@ pub fn random_fill_bytes(out: *u8, len: i64) -> Result<(), RandomError>
     let cpu: i32 = cpu_index()
     if cpu < 0 or cpu >= RANDOM_CPUS
         return Err(RandomError.NoEntropy)
-    if entropy_source(g_have_rdrand, g_have_rdseed) == SOURCE_NONE
+    if random_source() == SOURCE_NONE
         return Err(RandomError.NoEntropy)
     let state: @&Random = @&g_rng[cpu]
     if not state.is_seeded()

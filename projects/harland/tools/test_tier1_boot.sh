@@ -96,6 +96,12 @@
 #                       no AP to ping. Every AP must also serve the
 #                       owner-side unmap and the kernel-half one (AGAST
 #                       #4880); at 1 CPU the kernel says it has no AP for it.
+#        QEMU_CPU=SPEC  QEMU -cpu (default Haswell-v1). `,+rdseed` and
+#                       `,-rdrand,-rdseed` select the both-present and
+#                       no-entropy paths (AGAST #5596).
+#        ENTROPY_EXPECT=none|both  require that entropy verdict; unset, a CPU
+#                       with both instructions disabled must report none and
+#                       any other CPU a present source.
 #        COMPILER=NAME  ritz0, ritz1_bootstrap or ritz1 (AGAST #1848): boot
 #                       out/NAME/<profile>/, built by build_os.sh unless
 #                       SKIP_BUILD=1, and refuse an image any other compiler
@@ -463,6 +469,61 @@ if n_fail != 0 or n_pass != len(passed):
     fail(f"FAIL ({name}): boot-test summary {n_pass} passed, {n_fail} failed disagrees with {len(passed)} PASS lines")
 print(f"PASS ({name}): {n_pass} kernel boot self-tests passed")
 PY
+}
+
+# entropy_source_ok NAME: the kernel logged exactly one entropy verdict and
+# it agrees with the CPU QEMU exposed. ENTROPY_EXPECT names the expected
+# verdict; unset, a CPU with RDRAND and RDSEED hidden must report none and
+# any other CPU a present source. When absent, boot_tests_passed has already
+# required the `random` self-test to pass through the error path.
+entropy_source_ok() {
+    local log="$WORK/$1.log" cpu="${QEMU_CPU:-Haswell-v1}" expect="${ENTROPY_EXPECT:-}"
+    local ok none mixed pre
+    # The crash ring dump repeats the kernel's boot log: count to the marker only.
+    pre=$(awk '/=== RING BUFFER DUMP \(kernel log\) ===/{exit} {print}' "$log")
+    ok=$(printf '%s\n' "$pre" | grep -ac "Entropy source: RDSEED\|Entropy source: RDRAND")
+    none=$(printf '%s\n' "$pre" | grep -ac "Entropy source: none (GetRandom fails)")
+    mixed=$(printf '%s\n' "$pre" | grep -ac "Entropy source: RDSEED+RDRAND (mixed)")
+    if [ "$none" -gt 0 ]; then
+        if [ "$ok" -gt 0 ]; then
+            echo "FAIL ($1): both a present and an absent entropy verdict in the log"
+            return 1
+        fi
+        # A CPU QEMU gives RDRAND/RDSEED must report a source; saying none
+        # there means the CPUID detection broke, not that the CPU is bare.
+        if ! printf '%s' "$cpu" | grep -q -- "-rdrand" ||
+           ! printf '%s' "$cpu" | grep -q -- "-rdseed"; then
+            echo "FAIL ($1): kernel reports no entropy but QEMU exposes RDRAND/RDSEED"
+            return 1
+        fi
+        if [ "$expect" = "both" ]; then
+            echo "FAIL ($1): expected RDRAND+RDSEED mixed (none=$none)"
+            return 1
+        fi
+        if [ "$none" -ne 1 ]; then
+            echo "FAIL ($1): no single no-entropy verdict in the log (got $none)"
+            return 1
+        fi
+        echo "PASS ($1): no RDRAND/RDSEED; GetRandom refuses and the random self-test passed"
+        return 0
+    fi
+    if [ "$expect" = "none" ]; then
+        echo "FAIL ($1): expected no entropy but the kernel reported a source"
+        return 1
+    fi
+    if [ "$expect" = "both" ]; then
+        if [ "$mixed" -ne 1 ] || [ "$ok" -ne 1 ]; then
+            echo "FAIL ($1): expected RDRAND+RDSEED mixed (none=$none mixed=$mixed present=$ok)"
+            return 1
+        fi
+        echo "PASS ($1): RDSEED and RDRAND both present and mixed"
+        return 0
+    fi
+    if [ "$ok" -ne 1 ]; then
+        echo "FAIL ($1): no single entropy-source verdict in the log (got $ok)"
+        return 1
+    fi
+    echo "PASS ($1): entropy source present: $(grep -ao 'Entropy source: [A-Z+]*' "$log" | head -1)"
 }
 
 # no_exception NAME: fail if the kernel took an exception or panicked, and
@@ -1029,6 +1090,7 @@ if [ "$MODE" != grub ]; then
     tmp_ok native || rc=1
     sys_ok native || rc=1
     boot_tests_passed native || rc=1
+    entropy_source_ok native || rc=1
     wall_clock native || rc=1
     smp_stacks native || rc=1
     mbox_round_trip native || rc=1
@@ -1076,6 +1138,7 @@ EOF
     tmp_ok grub || rc=1
     sys_ok grub || rc=1
     boot_tests_passed grub || rc=1
+    entropy_source_ok grub || rc=1
     wall_clock grub || rc=1
     smp_stacks grub || rc=1
     mbox_round_trip grub || rc=1
