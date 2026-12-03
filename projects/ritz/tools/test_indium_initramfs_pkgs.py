@@ -136,8 +136,47 @@ def guest_names() -> dict[str, set[str]]:
     return _named(GUEST_SOURCES, r'"/(bin|test)/([A-Za-z0-9_.-]+)"')
 
 
+BOOT_ELF = re.compile(r"\$\{?INITRAMFS_(BIN|TEST)\}?/([A-Za-z0-9_.-]+)\.elf")
+
+
+def _boot_names_text(text: str) -> dict[str, set[str]]:
+    """The `/bin` and `/test` names a boot script requires the plan to ship.
+
+    A line that probes for a file with `[ -f ... ]` / `[ -e ... ]` is asking
+    whether an optional stage is present, not requiring it: a script may name
+    `/bin/prismd` under a guard while the bin does not exist yet.  A name on
+    any other line is a real requirement."""
+    names: dict[str, set[str]] = {"/bin": set(), "/test": set()}
+    for line in text.splitlines():
+        if "-f " in line or "-e " in line:
+            continue
+        for d, name in BOOT_ELF.findall(line):
+            if not name.endswith(LINK_INPUT_SUFFIXES):
+                names[f"/{d.lower()}"].add(name)
+    return names
+
+
 def boot_names() -> dict[str, set[str]]:
-    return _named(BOOT_SOURCES, r"\$\{?INITRAMFS_(BIN|TEST)\}?/([A-Za-z0-9_.-]+)\.elf")
+    names: dict[str, set[str]] = {"/bin": set(), "/test": set()}
+    for src in BOOT_SOURCES:
+        found = _boot_names_text(src.read_text())
+        for d in names:
+            names[d] |= found[d]
+    return names
+
+
+def test_a_guarded_probe_is_not_a_required_path():
+    """`[ -f $INITRAMFS_BIN/foo.elf ]` asks whether an optional stage is
+    present; it does not require the plan to ship foo.  A copy on any other
+    line is a real requirement."""
+    text = (
+        'if [ -f "$INITRAMFS_BIN/prismd.elf" ]; then\n'
+        '    cp "$INITRAMFS_BIN/hello.elf" "$TMP/bin/"\n'
+        'fi\n'
+    )
+    found = _boot_names_text(text)
+    assert "prismd" not in found["/bin"]
+    assert "hello" in found["/bin"]
 
 
 # --- built but not shipped ---------------------------------------------------
