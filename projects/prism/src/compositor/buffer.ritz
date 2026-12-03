@@ -1,0 +1,206 @@
+# compositor/buffer: a surface's buffer slots and the client's commits.
+#
+# A client draws into a free slot, attaches it, then commits it with the
+# pixels it changed. The compositor samples only a committed buffer, marks
+# it in use for the frame, and releases it when the frame is done; only then
+# may the client write that buffer again. Two or three slots let the client
+# draw the next frame while the current one is on screen.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import types.rect { Rect }
+import types.theme { Theme }
+
+# The fewest slots that let the client draw while a frame is on screen.
+pub const MIN_SLOTS: u32 = 2
+# The most slots a surface is granted.
+pub const MAX_SLOTS: u32 = 3
+
+# One past the largest u32 buffer id.
+const ID_LIMIT: u64 = 4294967296
+
+# Why a buffer operation cannot proceed.
+pub enum BufferError
+    TooFewSlots
+    TooManySlots
+    IdOverflow      # the slot range runs past the last u32 buffer id
+    UnknownBuffer
+    NotFree         # attach or release: the buffer is not the client's to take
+    NotAttached     # commit: the client is not writing this buffer
+    NotInUse        # release: the compositor is not sampling this buffer
+
+# Who owns a buffer right now.
+pub enum BufferState
+    Free            # the client may write it
+    Attached        # the client is writing it
+    Committed       # the client finished; the compositor may sample it
+    InUse           # the compositor is sampling it this frame
+
+pub struct BufferSlot
+    id: u32
+    state: BufferState
+    serial: u64
+    damage: Vec<Rect>
+
+# One client commit: the surface, the buffer, its serial, and the pixels
+# that changed in it.
+pub struct Commit
+    surface: u64
+    buffer: u32
+    serial: u64
+    damage: Vec<Rect>
+
+# The slots of one surface. `surface` is the protocol id a commit names.
+pub struct SurfaceBuffers
+    surface: u64
+    slots: Vec<BufferSlot>
+    opaque: bool
+
+impl SurfaceBuffers
+    # A surface with 2 or 3 slots numbered `first_buffer` onward. Its theme
+    # decides whether the compositor copies or blends the pixels.
+    pub fn new(
+        surface: u64,
+        slot_count: u32,
+        first_buffer: u32,
+        theme: Theme
+    ) -> Result<SurfaceBuffers, BufferError>
+        if slot_count < MIN_SLOTS
+            return Err(BufferError.TooFewSlots)
+        if slot_count > MAX_SLOTS
+            return Err(BufferError.TooManySlots)
+        if first_buffer as u64 + slot_count as u64 > ID_LIMIT
+            return Err(BufferError.IdOverflow)
+        var slots: Vec<BufferSlot> = vec_new<BufferSlot>()
+        for i in 0..slot_count
+            slots.push(BufferSlot {
+                id: first_buffer + i,
+                state: BufferState.Free,
+                serial: 0,
+                damage: vec_new<Rect>()
+            })
+        Ok(SurfaceBuffers {
+            surface: surface,
+            slots: slots,
+            opaque: theme.is_opaque()
+        })
+
+    pub fn slot_count(self: @SurfaceBuffers) -> u64
+        self.slots.len() as u64
+
+    # True when the compositor copies the surface over the damage.
+    pub fn is_opaque(self: @SurfaceBuffers) -> bool
+        self.opaque
+
+    # Re-evaluate opacity after the client changes its theme.
+    pub fn set_theme(self:&, theme: Theme)
+        self.opaque = theme.is_opaque()
+
+    # The client takes `buffer` to write. It must be free.
+    pub fn attach(self:&, buffer: u32) -> Result<(), BufferError>
+        let idx: i64 = match self.index_of(buffer)
+            Some(i) => i
+            None => return Err(BufferError.UnknownBuffer)
+        let slot = self.slots.get_ptr(idx)
+        match slot.state
+            BufferState.Free =>
+                slot.state = BufferState.Attached
+                Ok(())
+            _ => Err(BufferError.NotFree)
+
+    # The client has finished `buffer`; store its serial and damage.
+    pub fn commit(self:&, buffer: u32, serial: u64, damage: Vec<Rect>) -> Result<(), BufferError>
+        let idx: i64 = match self.index_of(buffer)
+            Some(i) => i
+            None => return Err(BufferError.UnknownBuffer)
+        let slot = self.slots.get_ptr(idx)
+        match slot.state
+            BufferState.Attached =>
+                slot.state = BufferState.Committed
+                slot.serial = serial
+                slot.damage = damage
+                Ok(())
+            _ => Err(BufferError.NotAttached)
+
+    # The newest commit, marked in use, or None while a frame is already
+    # sampling a buffer. An attached buffer is never returned.
+    pub fn acquire(self:&) -> Option<Commit>
+        if self.any_in_use()
+            return None
+        var best: i64 = -1
+        var best_serial: u64 = 0
+        for i in 0..self.slots.len()
+            let slot = self.slots.get_ptr(i)
+            match slot.state
+                BufferState.Committed =>
+                    if best < 0 or slot.serial > best_serial
+                        best = i
+                        best_serial = slot.serial
+                _ => pass
+        if best < 0
+            return None
+        let slot = self.slots.get_ptr(best)
+        let buffer: u32 = slot.id
+        let serial: u64 = slot.serial
+        let old: BufferSlot = self.slots.replace(best, BufferSlot {
+            id: buffer,
+            state: BufferState.InUse,
+            serial: serial,
+            damage: vec_new<Rect>()
+        })
+        Some(Commit {
+            surface: self.surface,
+            buffer: buffer,
+            serial: serial,
+            damage: old.damage
+        })
+
+    # The frame has finished reading `buffer`; the client may write it.
+    pub fn release(self:&, buffer: u32) -> Result<(), BufferError>
+        let idx: i64 = match self.index_of(buffer)
+            Some(i) => i
+            None => return Err(BufferError.UnknownBuffer)
+        let slot = self.slots.get_ptr(idx)
+        match slot.state
+            BufferState.InUse =>
+                slot.state = BufferState.Free
+                Ok(())
+            _ => Err(BufferError.NotInUse)
+
+    # True when the client owns `buffer`: free to take, or already attached
+    # and being written. A committed or in-use buffer belongs to the server.
+    pub fn is_writable(self: @&SurfaceBuffers, buffer: u32) -> bool
+        match self.index_of(buffer)
+            Some(i) =>
+                let slot = self.slots.get_ptr(i)
+                match slot.state
+                    BufferState.Free => true
+                    BufferState.Attached => true
+                    _ => false
+            None => false
+
+    # True when the compositor may read `buffer`.
+    pub fn is_readable(self: @&SurfaceBuffers, buffer: u32) -> bool
+        match self.index_of(buffer)
+            Some(i) =>
+                let slot = self.slots.get_ptr(i)
+                match slot.state
+                    BufferState.Committed => true
+                    BufferState.InUse => true
+                    _ => false
+            None => false
+
+    fn index_of(self: @&SurfaceBuffers, buffer: u32) -> Option<i64>
+        for i in 0..self.slots.len()
+            if self.slots.get_ptr(i).id == buffer
+                return Some(i)
+        None
+
+    fn any_in_use(self: @&SurfaceBuffers) -> bool
+        for i in 0..self.slots.len()
+            let slot = self.slots.get_ptr(i)
+            match slot.state
+                BufferState.InUse => return true
+                _ => pass
+        false

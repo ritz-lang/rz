@@ -9,9 +9,11 @@
 import ritzlib.gvec { Vec, vec_zeroed }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
+import types.rect { Rect }
 
 import input.keyboard { ScrollKey }
 import term.cell { Cell }
+import term.damage { CellDamage }
 import term.grid { Screens }
 import term.parser { Action, Csi, Parser, parser_new }
 import term.pen { Pen }
@@ -62,6 +64,7 @@ pub struct Cells
     parser: Parser
     reply: String           # query replies not yet taken
     dirty: RowRange
+    cell_damage: CellDamage # exact changed cells, taken by a commit
     scrolled: i64           # full-screen rows the framebuffer can shift up
     view_top: i64           # absolute line shown at the viewport's top row
     drawn_row: i64          # cursor cell take_dirty last included; -1 for none
@@ -95,6 +98,7 @@ impl Cells
             parser: parser_new(),
             reply: string_new(),
             dirty: RowRange { lo: 0, hi: r },
+            cell_damage: CellDamage.new(),
             scrolled: 0,
             view_top: 0,
             drawn_row: -1,
@@ -289,7 +293,8 @@ impl Cells
             self.wrap_pending = self.autowrap
         else
             self.col = col + n
-        self.mark(row, row + 1)
+        self.mark_rows(row, row + 1)
+        self.cell_damage.add_span(row, col, n)
 
     # Write one byte, as write does.
     pub fn write_byte(self: @&Cells, b: u8)
@@ -316,6 +321,12 @@ impl Cells
             return RowRange { lo: 0, hi: self.rows }
         RowRange { lo: plan.lo, hi: plan.hi }
 
+    # The pixels changed since the last call, scaled from cells to pixels,
+    # and none are pending afterwards. This is the damage a commit carries;
+    # take_paint is the direct-paint alternative and consumes it too.
+    pub fn take_damage(self: @&Cells, cell_w: u32, cell_h: u32) -> Vec<Rect>
+        self.cell_damage.take_pixels(cell_w, cell_h)
+
     # What the next paint must do, and none of it is pending afterwards: the
     # rows to repaint, the full-screen rows the framebuffer may shift up
     # first, and the caret's old block moved up with that shift so its row
@@ -324,6 +335,7 @@ impl Cells
         let scroll: i64 = self.scrolled
         var d: RowRange = self.dirty
         self.dirty = RowRange { lo: 0, hi: 0 }
+        self.cell_damage.clear()
         self.scrolled = 0
         let shown: bool = self.cursor_on_screen()
         let row: i64 = if shown then self.row else -1
@@ -372,7 +384,8 @@ impl Cells
             bg: self.pen.bg,
             attrs: self.pen.attrs
         })
-        self.mark(row, row + 1)
+        self.mark_rows(row, row + 1)
+        self.cell_damage.add_cell(row, col)
 
     fn control(self: @&Cells, b: u8)
         if b == 8
@@ -587,7 +600,8 @@ impl Cells
         let hi: i64 = clamp_i64(c1, 0, self.cols)
         self.screens.current_mut().erase(row, lo, hi)
         if hi > lo
-            self.mark(row, row + 1)
+            self.mark_rows(row, row + 1)
+            self.cell_damage.add_region(row, lo, row + 1, hi)
 
     fn insert_lines(self: @&Cells, n: i64)
         if self.row < self.scroll_top or self.row > self.scroll_bottom
@@ -606,17 +620,20 @@ impl Cells
     fn insert_chars(self: @&Cells, n: i64)
         let count: i64 = clamp_i64(n, 0, self.cols - self.col)
         self.screens.current_mut().insert_chars(self.row, self.col, count)
-        self.mark(self.row, self.row + 1)
+        self.mark_rows(self.row, self.row + 1)
+        self.cell_damage.add_region(self.row, self.col, self.row + 1, self.cols)
 
     fn delete_chars(self: @&Cells, n: i64)
         let count: i64 = clamp_i64(n, 0, self.cols - self.col)
         self.screens.current_mut().delete_chars(self.row, self.col, count)
-        self.mark(self.row, self.row + 1)
+        self.mark_rows(self.row, self.row + 1)
+        self.cell_damage.add_region(self.row, self.col, self.row + 1, self.cols)
 
     fn erase_chars(self: @&Cells, n: i64)
         let count: i64 = clamp_i64(n, 0, self.cols - self.col)
         self.screens.current_mut().erase_chars(self.row, self.col, count)
-        self.mark(self.row, self.row + 1)
+        self.mark_rows(self.row, self.row + 1)
+        self.cell_damage.add_span(self.row, self.col, count)
 
     fn region_scroll_up(self: @&Cells, n: i64)
         let span: i64 = self.scroll_bottom - self.scroll_top + 1
@@ -647,6 +664,11 @@ impl Cells
             self.scrolled += count
             if self.scrolled > self.rows
                 self.scrolled = self.rows
+            # No pixel move happens on a commit: every row of the region
+            # changed. Coarse, but one rectangle for the whole scroll.
+            self.cell_damage.add_region(
+                self.scroll_top, 0, self.scroll_bottom + 1, self.cols
+            )
             if self.dirty.lo < self.dirty.hi
                 let lo: i64 = self.dirty.lo - count
                 self.dirty.lo = if lo < 0 then 0 else lo
@@ -813,7 +835,13 @@ impl Cells
     fn put_raw(self: @&Cells, row: i64, col: i64, cell: Cell)
         self.screens.current_mut().set(row, col, cell)
 
+    # Rows lo..hi (exclusive) changed across their whole width.
     fn mark(self: @&Cells, lo: i64, hi: i64)
+        self.mark_rows(lo, hi)
+        self.cell_damage.add_region(lo, 0, hi, self.cols)
+
+    # The row summary the direct paint path uses.
+    fn mark_rows(self: @&Cells, lo: i64, hi: i64)
         if self.dirty.lo == self.dirty.hi
             self.dirty = RowRange { lo: lo, hi: hi }
             return
