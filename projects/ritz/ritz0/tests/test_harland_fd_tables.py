@@ -815,13 +815,15 @@ def test_openat_and_mkdirat_handlers_resolve_the_base():
 
 # More children than FS_MAX_PROCS, one after another, each leaving an fd open:
 # every one starts with fd 3 free, because exit gave the last one's table back.
+# A few past the table is the claim; the heap stub here is a bump arena, so a
+# large multiple of 128 FsProcs would exhaust it without testing anything more.
 SEQUENTIAL = FS_PRELUDE + """\
 fn main() -> i32
     if fs_process_start(1) != 0
         return 1
     let base: i64 = heap_live()
     var i: i32 = 0
-    while i < 3 * FS_MAX_PROCS
+    while i < FS_MAX_PROCS + 8
         if fs_process_start(2) != 0
             return 2
         if sys_open(c"/a", 2, O_RDONLY, 420) != 3

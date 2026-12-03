@@ -122,8 +122,8 @@ def test_a_respawn_takes_no_stdio_from_the_dying_netd():
 
 @pytest.mark.unit
 def test_kernel_spawned_netd_leaves_no_zombie():
-    """Nobody waits for netd: its exit frees its slot (MAX_PROCS is 8, and
-    four deaths a boot would otherwise hold four)."""
+    """Nobody waits for netd: its exit frees its slot (MAX_PROCS is 128, but
+    four deaths a boot would otherwise hold four zombie slots)."""
     assert "proc_detach(" in _fn_body(_code(RING1), "ring1_spawn_netd")
     assert "proc_detach(" in _fn_body(_code(RING1), "net_netd_respawn")
     body = _fn_body(_code(PROC_TABLE), "proc_detach")

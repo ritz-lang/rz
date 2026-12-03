@@ -947,11 +947,11 @@ def test_init_boot_suite_runs_three_level_nesting():
     assert re.search(r"rzsh -c .*exitcode", src), "no init -> rzsh -> script -> command line"
 
 
-# Buddhafinger M7 (#4954, review finding 9): init, rzsh, the editor, ritz-lsp
-# and the ritz1 it runs per compile take five slots before the ring-1 driver,
-# netd or anything the user starts. The table holds 32, and the one constant
-# per module sizes every per-slot array, so raising it can't leave one behind.
-PROC_SLOTS = 32
+# Prism M0 (#5552): a desktop runs a compositor, session, WM, launcher,
+# greeter, several terminals and their apps at once. The table holds 128, and
+# one constant per module sizes every per-slot array, so raising it cannot
+# leave one behind.
+PROC_SLOTS = 128
 
 PER_SLOT_ARRAYS = [
     ("proc/table.ritz", "procs", "MAX_PROCS", "Proc"),
@@ -965,12 +965,22 @@ PER_SLOT_ARRAYS = [
 
 
 @pytest.mark.unit
-def test_the_table_holds_thirty_two_processes():
+def test_the_table_holds_one_hundred_and_twenty_eight_processes():
     table = _code(KERNEL_SRC / "proc" / "table.ritz")
     assert re.search(rf"^pub const MAX_PROCS: i32 = {PROC_SLOTS}$", table, re.M)
     fs = _code(KERNEL_SRC / "fs" / "syscall.ritz")
     assert re.search(rf"^pub const FS_MAX_PROCS: i32 = {PROC_SLOTS}$", fs, re.M), \
         "an FsProc per Proc slot"
+
+
+@pytest.mark.unit
+def test_the_console_restore_stack_has_one_record_per_process():
+    """restore.ritz keeps one (pid, saved value) record per writer and drops
+    the oldest at MAX_PROCS, so the array must be that long: a shorter one
+    overflows before the bound is reached."""
+    restore = _code(KERNEL_SRC / "tty" / "restore.ritz")
+    assert re.search(r"^    recs: \[MAX_PROCS\]Saved<T>$", restore, re.M), \
+        "SaveStack's records are MAX_PROCS, the bound push() checks"
 
 
 @pytest.mark.unit

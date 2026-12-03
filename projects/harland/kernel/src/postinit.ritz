@@ -11,7 +11,11 @@
 
 import klog { klog, klog_dec, klog_hex }
 import serial { StrView }
-import mm.pmm { PAGE_SIZE, pmm_alloc_page, pmm_alloc_page_high, pmm_alloc_contig, pmm_free_page, pmm_get_free_pages, pmm_get_total_pages, pmm_range_has_free }
+import mm.pmm {
+    PAGE_SIZE, pmm_alloc_page, pmm_alloc_page_high, pmm_alloc_contig,
+    pmm_free_page, pmm_get_free_pages, pmm_get_total_pages,
+    pmm_range_has_free, pmm_kernel_phys_end
+}
 import mm.vmm { PTE_PRESENT, PTE_ACCESSED, PTE_DIRTY, PTE_ADDR_MASK, PTE_WRITABLE, DRV_MMIO_BASE, DRV_DMA_BASE, vmm_map_page, vmm_unmap_page, vmm_virt_to_phys, phys_to_virt, vmm_create_user_pml4, vmm_free_pml4, vmm_pte_in }
 import mm.heap { KERNEL_VIRT_BASE, kalloc, kfree, heap_get_free, heap_check }
 import ipc.message { Message, MSG_FLAG_NONE }
@@ -24,6 +28,7 @@ import drivers.ahci.ahci { ahci_enable_msi, ahci_msi_read_check, ahci_irq_count,
 import drivers.nvme.nvme { nvme_enable_msix, nvme_msix_read_check, nvme_irq_count, nvme_irq_wait_count, nvme_irq_missed_count, nvme_irq_halt_count, nvme_irq_idle_probe }
 import io { enable_interrupts, disable_interrupts, halt_loop, rdtsc }
 import tty.console { tty_console_input, tty_console_get_flags, tty_console_set_flags, tty_console_ldisc }
+import tty.pty { pty_create, pty_count, pty_master, pty_slave, pty_release, PTY_MAX }
 import arch.x86_64.tsc { delay_us, deadline_after_us, deadline_passed, tsc_hz, time_ns }
 import drivers.rtc { realtime_ns_now, set_realtime }
 import arch.x86_64.random { random_self_test }
@@ -57,7 +62,8 @@ import proc.table {
     Proc, MAX_PROCS, PROC_BLOCKED, BLOCK_WAIT, PROC_CHILD_LIVE,
     PROC_REAP_STATUS, proc_state_of, proc_child_status, proc_at,
     proc_current, proc_current_pid, proc_current_slot, proc_is_init,
-    proc_live_count, proc_reap_pending, MarkError
+    proc_live_count, proc_reap_pending, proc_new_child, proc_abort_child,
+    MarkError
 }
 import proc.sched { sched_is_running, sched_start, sched_stop, sched_yield, sched_preemption_count }
 import fs.syscall { fs_process_pid }
@@ -460,6 +466,98 @@ fn proc_create_init_self_test() -> bool
         klog(", teardown left a process or the scheduler")
     klog("\n")
     return created and kept and not running and gone
+
+# The desktop limits: a Prism desktop opens a terminal per window and runs
+# a compositor, session, WM, launcher, greeter and their apps at once. Fill
+# the pty table and the process table to prove the raised limits are whole,
+# and read the image end and free-page count back so a boot reports the
+# memory map they fit in. Run as pid 1 with the scheduler stopped: the
+# children stay NEW and are freed here, so nothing is left for init.
+const STRESS_PTYS: i32 = 32        # a terminal per window at a modest desktop
+const STRESS_PROCS: i32 = 100      # a desktop's processes, well under MAX_PROCS
+
+# The linker refuses an image past physical 8 MiB (kernel/linker.ld); the
+# stress test logs and checks the same end at runtime.
+const KERNEL_IMAGE_PHYS_MAX: u64 = 0x800000
+
+fn proc_pty_stress_self_test() -> bool
+    klog("\nTesting the desktop limits: ptys and processes...\n")
+    let free_before: u64 = pmm_get_free_pages()
+    var ok: bool = true
+
+    var ptys: [PTY_MAX]i32
+    for n in 0..STRESS_PTYS
+        match pty_create()
+            Ok(p) => ptys[n] = p
+            Err(_) =>
+                ptys[n] = -1
+                ok = false
+    if pty_count() != STRESS_PTYS
+        ok = false
+    for m in STRESS_PTYS..PTY_MAX
+        match pty_create()
+            Ok(p) => ptys[m] = p
+            Err(_) =>
+                ptys[m] = -1
+                ok = false
+    if pty_count() != PTY_MAX
+        ok = false
+    match pty_create()
+        Ok(_) => ok = false
+        Err(_) => pass
+    for k in 0..PTY_MAX
+        if ptys[k] >= 0
+            pty_release(pty_master(ptys[k]))
+            pty_release(pty_slave(ptys[k]))
+    if pty_count() != 0
+        ok = false
+
+    var slots: [MAX_PROCS]i32
+    slots[0] = -1                  # init is the live process in slot 0
+    for made in 1..STRESS_PROCS
+        let s: i32 = proc_new_child()
+        slots[made] = s
+        if s < 0
+            ok = false
+    if proc_live_count() != STRESS_PROCS
+        ok = false
+    for filled in STRESS_PROCS..MAX_PROCS
+        let s: i32 = proc_new_child()
+        slots[filled] = s
+        if s < 0
+            ok = false
+    if proc_live_count() != MAX_PROCS
+        ok = false
+    if proc_new_child() != Errno.Again as i32
+        ok = false
+    for slot in 1..MAX_PROCS
+        if slots[slot] >= 0
+            proc_abort_child(slots[slot])
+    if proc_live_count() != 1
+        ok = false
+
+    let free_after: u64 = pmm_get_free_pages()
+    let image_end: u64 = pmm_kernel_phys_end()
+    klog("  ptys ")
+    klog_dec(PTY_MAX as i64)
+    klog(" max (")
+    klog_dec(STRESS_PTYS as i64)
+    klog(" terminals), procs ")
+    klog_dec(MAX_PROCS as i64)
+    klog(" max (")
+    klog_dec(STRESS_PROCS as i64)
+    klog(" live), image ")
+    klog_dec(image_end as i64)
+    klog(" bytes, free pages ")
+    klog_dec(free_after as i64)
+    klog("\n")
+    if free_after != free_before
+        klog("  the stress leaked physical pages\n")
+        ok = false
+    if image_end > KERNEL_IMAGE_PHYS_MAX
+        klog("  the image ends past physical 8 MiB\n")
+        ok = false
+    ok
 
 # A kernel-spawned CPL-3 process (#4713, RING1_DRIVER.md section 2-3, Tests
 # 1-3): pid 1 (made with process_create_init, scheduler stopped) spawns the
@@ -2197,6 +2295,7 @@ pub fn boot_process_tests(smp_user: bool)
     # stack is not mapped in a child's page table. Pid 1 is gone again
     # afterwards, as run_init expects.
     process_create_init()
+    boot_test_result("proc-pty-stress", proc_pty_stress_self_test())
     kstack_call(driver_process_tests as u64, kstack_top(proc_current_slot()))
     process_destroy_init()
     klog("[boot-test] ")
