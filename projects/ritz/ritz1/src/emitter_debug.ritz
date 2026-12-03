@@ -1,0 +1,105 @@
+# ritz1/src/emitter_debug.ritz - the module's source-line debug metadata
+#
+# The LLVM debug records clang turns into DWARF 5 `.debug_line`: a compile
+# unit and file per module, a subprogram per fn, and a DILocation on each
+# statement's instructions.
+#
+# The state and the per-line hook live in emitter_core: IrBuf carries the
+# current scope and location, and out_append tags each instruction line as it
+# is written.  This module opens the module's unit, marks fn and statement
+# boundaries, and renders the records at the module tail.
+#
+# Every record id is fixed up to DBG_FIRST_ID; fn and location ids follow in
+# allocation order, so a module's metadata does not depend on the order its
+# IR happens to be emitted in.
+
+import ritzlib.strview
+import ritzlib.gvec
+import ritzlib.string
+
+import ast
+import diag
+import emitter_core
+
+# Open the module's compile unit: the metadata nodes the module tail renders
+# are the fixed ones, and fn/statement records take the ids after them.
+pub fn dbg_module_init(s: *EmitterState)
+    s.ir.dbg_on = 1
+    s.ir.dbg_next_id = DBG_FIRST_ID
+    s.ir.dbg_scope_id = 0
+    s.ir.dbg_loc_id = 0
+    s.ir.dbg_line = 0
+    s.ir.dbg_col = 0
+
+# The fn about to be emitted is a debug scope: a DISubprogram for its name
+# and declaration line, which the header names with `!dbg`.
+pub fn dbg_begin_fn(s: *EmitterState, f: *FnDef)
+    if s.ir.dbg_on == 0
+        return
+    let id: i32 = s.ir.dbg_next_id
+    s.ir.dbg_next_id = id + 1
+    s.ir.dbg_scope_id = id
+    s.ir.dbg_loc_id = 0
+    s.ir.dbg_line = f.line
+    s.ir.dbg_col = f.col
+    let _: bool = s.ir.dbg_funcs.push(DbgFunc { id: id, name: f.name, line: f.line })
+
+# The fn is complete: the next line belongs to no scope.
+pub fn dbg_end_fn(s: *EmitterState)
+    s.ir.dbg_scope_id = 0
+    s.ir.dbg_loc_id = 0
+    s.ir.dbg_line = 0
+    s.ir.dbg_col = 0
+
+# The statement about to be emitted starts at its own source line; its
+# instructions will carry that location.  The location node itself is
+# allocated by dbg_tag_line, on the first instruction the statement emits.
+pub fn dbg_set_stmt(s: *EmitterState, stmt: *Stmt)
+    if s.ir.dbg_on == 0 or s.ir.dbg_scope_id == 0
+        return
+    let line: i32 = stmt.span.line
+    if line <= 0
+        return
+    var col: i32 = stmt.span.col
+    if col <= 0
+        col = 1
+    if line == s.ir.dbg_line and col == s.ir.dbg_col
+        return
+    s.ir.dbg_line = line
+    s.ir.dbg_col = col
+    s.ir.dbg_loc_id = 0
+
+# The module tail: the compile unit, its file, and every fn and statement
+# location, as LLVM debug metadata.  A module with no fns still gets a unit
+# so the file's line table exists.  A record is split across calls only to
+# keep each source line short; the pieces join in the IR buffer.
+pub fn emit_debug_metadata(s: *EmitterState)
+    if s.ir.dbg_on == 0
+        return
+    # The file as its checkout names it (`lib/a.ritz`), never where the
+    # checkout sits, so two worktrees and the builder image emit one `.ll`.
+    let key: String = diag_symbol_file_key(emitter_source_file())
+    let path: StrView = key.as_view()
+    let slash: i64 = path.rfind("/")
+    let file: StrView = if slash < path.len then path.skip(slash + 1) else path
+    let dir: StrView = if slash < path.len then path.take(slash) else "."
+    format_into(s, "\n!llvm.dbg.cu = !{{!{DBG_CU_ID}}}\n")
+    format_into(s, "!llvm.module.flags = !{{!{DBG_FLAG_DWARF_ID}, !{DBG_FLAG_DEBUG_ID}}}\n\n")
+    format_into(s, "!{DBG_CU_ID} = distinct !DICompileUnit(language: DW_LANG_C,")
+    format_into(s, " file: !{DBG_FILE_ID}, producer: \"ritz1\", isOptimized: false,")
+    format_into(s, " runtimeVersion: 0, emissionKind: FullDebug)\n")
+    format_into(s, "!{DBG_FILE_ID} = !DIFile(filename: \"{file}\", directory: \"{dir}\")\n")
+    format_into(s, "!{DBG_SUBROUTINE_TYPE_ID} = !DISubroutineType(types: !{DBG_EMPTY_ID})\n")
+    format_into(s, "!{DBG_EMPTY_ID} = !{{}}\n")
+    format_into(s, "!{DBG_FLAG_DWARF_ID} = !{{i32 7, !\"Dwarf Version\", i32 5}}\n")
+    format_into(s, "!{DBG_FLAG_DEBUG_ID} = !{{i32 2, !\"Debug Info Version\", i32 3}}\n")
+    for i in 0..s.ir.dbg_funcs.len()
+        let f: DbgFunc = s.ir.dbg_funcs.get(i)
+        format_into(s, "!{f.id} = distinct !DISubprogram(name: \"{f.name}\",")
+        format_into(s, " scope: !{DBG_FILE_ID}, file: !{DBG_FILE_ID}, line: {f.line},")
+        format_into(s, " type: !{DBG_SUBROUTINE_TYPE_ID}, scopeLine: {f.line},")
+        format_into(s, " spFlags: DISPFlagDefinition, unit: !{DBG_CU_ID})\n")
+    for i in 0..s.ir.dbg_locs.len()
+        let loc: DbgLoc = s.ir.dbg_locs.get(i)
+        format_into(s, "!{loc.id} = !DILocation(line: {loc.line}, column: {loc.col},")
+        format_into(s, " scope: !{loc.scope_id})\n")

@@ -22,6 +22,7 @@ import types           # the one primitive type table (AGAST #1889)
 import ast_helpers   # is_enum_type (AGAST #1660)
 import tokens_gen
 import emitter_core
+import emitter_debug   # dbg_begin_fn / dbg_end_fn / emit_debug_metadata
 import emitter_abi   # AGAST #1818: sret / byval moved out of emitter_core
 import emitter_types   # AGAST #1818: type inference moved out of emitter_core
 import emitter_ir
@@ -599,6 +600,14 @@ fn fn_linkage(is_main: bool, is_monomorph: bool, is_pub: i32, from_generated: i3
         return "define "
     "define internal "
 
+# The IR that opens a fn body: the scope's `!dbg` on the header, then the
+# `entry:` label.  dbg_begin_fn has set the scope by this point.
+fn emit_body_open(s: *EmitterState)
+    if s.ir.dbg_scope_id != 0
+        format_into(s, " !dbg !{s.ir.dbg_scope_id} {{\nentry:\n")
+    else
+        format_into(s, " {{\nentry:\n")
+
 fn emit_fn(s: *EmitterState, f: *FnDef)
     # AGAST #194 modular emit: skip imports entirely. The owning .ll
     # emits the body; this .ll just needs a `declare`, which the
@@ -732,7 +741,8 @@ fn emit_fn(s: *EmitterState, f: *FnDef)
     # After attr_pos: an attribute inserted there must precede `comdat`.
     if f.is_local == 1 and (poll_odr or fn_is_odr(is_main, own_copy, f.is_pub, f.from_generated))
         format_into(s, " comdat")   # AGAST #201: see emit_odr_comdat_start
-    format_into(s, " {\nentry:\n")
+    dbg_begin_fn(s, f)
+    emit_body_open(s)
     if edge_counters_on()
         emit_edge_probe(s)
     # AGAST #1685, #4460: static allocas emitted below this point are
@@ -805,6 +815,7 @@ fn emit_fn(s: *EmitterState, f: *FnDef)
         # before the defers run, and emit_implicit_return_tail emits `ret void`.
         if stmt.next == null and stmt.kind == StmtKind.Expr and f.return_type != TypeKind.Void
             has_explicit_return = true
+            dbg_set_stmt(s, stmt)   # the tail's instructions carry its line too
             struct_return_as_int_refused(s, stmt.expr, f.return_type)   # AGAST #3008
             own_tail_moves(s, stmt.expr)   # AGAST #2158: the tail is moved out
             if emit_array_return(s, stmt.expr, ret_array_of(f))
@@ -921,6 +932,7 @@ fn emit_fn(s: *EmitterState, f: *FnDef)
     refuse_huge_frame(s, f, body_start)          # AGAST #3739: before any rewrite
     splice_deferred_struct_loads(s)              # AGAST #4461
     tag_intrinsic_target_features(s, attr_pos)   # AGAST #1737
+    dbg_end_fn(s)
     format_into(s, "}\n\n")
 
 # =============================================================================
@@ -1075,7 +1087,8 @@ fn emit_impl_method(s: *EmitterState, ib: *ImplBlock, method: *FnDef)
     let attr_pos: i64 = s.ir.out.data.len    # AGAST #1737: target attrs go here
     if fn_is_odr(false, im_is_monomorph, im_pub, 0)
         format_into(s, " comdat")   # AGAST #201: see emit_odr_comdat_start
-    format_into(s, " {\nentry:\n")
+    dbg_begin_fn(s, method)
+    emit_body_open(s)
     if edge_counters_on()
         emit_edge_probe(s)
     # AGAST #1685, #4460: static allocas emitted below this point are
@@ -1183,6 +1196,7 @@ fn emit_impl_method(s: *EmitterState, ib: *ImplBlock, method: *FnDef)
         # Check if this is the last statement and it's an expression (implicit return)
         if stmt.next == null and stmt.kind == StmtKind.Expr and method.return_type != TypeKind.Void
             has_explicit_return = true   # AGAST #4072: a procedure's tail is a statement
+            dbg_set_stmt(s, stmt)   # the tail's instructions carry its line too
             struct_return_as_int_refused(s, stmt.expr, method.return_type)   # AGAST #3008
             own_tail_moves(s, stmt.expr)   # AGAST #2158
             if emit_array_return(s, stmt.expr, ret_array_of(method))
@@ -1297,6 +1311,7 @@ fn emit_impl_method(s: *EmitterState, ib: *ImplBlock, method: *FnDef)
     refuse_huge_frame(s, method, body_start)     # AGAST #3739: before any rewrite
     splice_deferred_struct_loads(s)              # AGAST #4461
     tag_intrinsic_target_features(s, attr_pos)   # AGAST #1737
+    dbg_end_fn(s)
     format_into(s, "}\n\n")
 
 # =============================================================================
@@ -2624,7 +2639,15 @@ pub fn emit_module(m: *Module, out: *String, alloc: *Allocator, mono: *MonoCtx, 
             platform_stop: if freestanding then PSTOP_FREESTANDING else 0,   # AGAST #4607
             assert_helpers_used: 0,
             assert_site_used: 0,
-            assert_file_str: -1
+            assert_file_str: -1,
+            dbg_on: 0,
+            dbg_next_id: 0,
+            dbg_scope_id: 0,
+            dbg_loc_id: 0,
+            dbg_line: 0,
+            dbg_col: 0,
+            dbg_funcs: vec_new<DbgFunc>(),
+            dbg_locs: vec_new<DbgLoc>()
         },
         fcx: FnCtx {
             reg_counter: 1,
@@ -2696,6 +2719,7 @@ pub fn emit_module(m: *Module, out: *String, alloc: *Allocator, mono: *MonoCtx, 
     }
     locals_init(@s, LOCALS_INIT_CAP)
     own_init(@s)   # AGAST #2158
+    dbg_module_init(@s)   # the compile unit the module's lines belong to
     namelist_init(@s.ir.strings, STRINGS_INIT_CAP)
     namelist_init(@s.ir.externs, 256)
     namelist_init(@s.ir.emitted_structs, 256)
@@ -2853,6 +2877,8 @@ pub fn emit_module(m: *Module, out: *String, alloc: *Allocator, mono: *MonoCtx, 
     emit_platform_fatal_decl(@s)   # AGAST #4607
 
     # Note: _start is provided by runtime/ritz_crt0.o which properly sets up argc/argv
+
+    emit_debug_metadata(@s)   # the compile unit and every fn/location record
 
     # AGAST #1369 — number of expressions the emitter could not lower.  This
     # used to be a hardcoded 0, and the call site in main.ritz ignored it, so

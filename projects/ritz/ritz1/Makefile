@@ -50,6 +50,7 @@ SOURCES = \
 	generic_infer \
 	ir_operand \
 	emitter_core \
+	emitter_debug \
 	emitter_types \
 	emitter_call_lower \
 	emitter_decl \

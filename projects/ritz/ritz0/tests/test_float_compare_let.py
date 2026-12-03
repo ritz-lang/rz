@@ -24,6 +24,7 @@ merely links but holds the wrong value still fails.
 import subprocess
 
 import pytest
+import test_ir
 
 from test_ref_into_value import COMPILERS, _ids, _run
 from test_ritz1_builtin_struct_shadow import RITZ1_BIN
@@ -115,7 +116,7 @@ def test_ritz1_comparison_let_slot_is_the_bool_slot(ritz1_bin, tmp_path, op, ty)
     ll = tmp_path / f"{op}_{ty}.ll"
     proc = subprocess.run([str(RITZ1_BIN), str(src), "-o", str(ll)], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr[-2000:]
-    body = ll.read_text().split("@main(", 1)[1].split("\n}", 1)[0]
+    body = test_ir.without_debug(ll.read_text()).split("@main(", 1)[1].split("\n}", 1)[0]
     allocas = [ln.split("= alloca ", 1)[1].strip() for ln in body.splitlines() if "= alloca " in ln]
     # Four annotated float operands, then `yes` and `no`.
     assert len(allocas) == 6, body

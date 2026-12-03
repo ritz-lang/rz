@@ -18,6 +18,7 @@ Every program returns 7 only when the right element was read in full
 """
 
 import pytest
+import test_ir
 
 import test_ritz1_for_header as for_header
 
@@ -124,6 +125,6 @@ def test_the_load_is_a_struct_stepped_by_its_size(compile_with, compiler, name):
     """The deref is a `load %D`; the `+` scales by sizeof(D) = 16."""
     comp, ll, _ = compile_with(compiler, name, ALL[name])
     assert comp.returncode == 0, comp.stdout + comp.stderr
-    body = ll.read_text().split("@main(", 1)[1].split("\n}", 1)[0]
+    body = test_ir.without_debug(ll.read_text()).split("@main(", 1)[1].split("\n}", 1)[0]
     assert "= load %D, ptr" in body, body
     assert "mul i64 " in body and ", 16\n" in body, body

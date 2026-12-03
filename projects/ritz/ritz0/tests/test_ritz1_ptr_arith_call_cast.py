@@ -18,6 +18,7 @@ either way and is the control.
 import re
 
 import pytest
+import test_ir
 
 import test_ritz1_for_header as for_header
 
@@ -85,7 +86,7 @@ def test_the_offset_is_scaled_by_sizeof(compile_with, compiler, ty, shape):
     _, size = TYPES[ty]
     comp, ll, _ = compile_with(compiler, f"ir_{ty}_{shape}", _program(ty, shape))
     assert comp.returncode == 0, comp.stdout + comp.stderr
-    body = ll.read_text().split("@main(", 1)[1].split("\n}", 1)[0]
+    body = test_ir.without_debug(ll.read_text()).split("@main(", 1)[1].split("\n}", 1)[0]
     assert f", {size}\n" in body and "mul i64 " in body, body
 
 
@@ -108,7 +109,7 @@ def test_the_load_is_the_element_width(compile_with, compiler, ty, shape):
     prog = _program(ty, "call_add").replace(SHAPES["call_add"], expr)
     comp, ll, _ = compile_with(compiler, f"ld_{ty}_{shape}", prog)
     assert comp.returncode == 0, comp.stdout + comp.stderr
-    body = ll.read_text().split("@main(", 1)[1].split("\n}", 1)[0]
+    body = test_ir.without_debug(ll.read_text()).split("@main(", 1)[1].split("\n}", 1)[0]
     # The deref loads through the computed address (a `getelementptr i8`,
     # a `call ptr` or an `inttoptr` of a cast integer); the `p` / `raw`
     # locals load from their own slots.

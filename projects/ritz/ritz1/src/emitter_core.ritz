@@ -81,6 +81,32 @@ struct DeferredLoad
     state: i32
     used: i32         # 1 once the IR referenced the register as an operand
 
+# A fn's debug scope (its DISubprogram) and one statement's line.  The IR
+# carries one DILocation per statement that emits an instruction; the
+# instruction's line says where it came from without growing the text.
+struct DbgFunc
+    id: i32
+    name: StrView      # the name as the source spelled it, borrowed from the AST
+    line: i32
+
+struct DbgLoc
+    id: i32
+    scope_id: i32      # the enclosing DbgFunc's id, so a fn's lines are its own
+    line: i32
+    col: i32
+
+# The metadata nodes every module opens with: the compile unit, its file,
+# the subroutine type and its empty type list, and the two module flags
+# (Dwarf Version 5, Debug Info Version 3).  Fn and location records are
+# numbered from DBG_FIRST_ID as they are emitted.
+const DBG_CU_ID: i32 = 0
+const DBG_FILE_ID: i32 = 1
+const DBG_SUBROUTINE_TYPE_ID: i32 = 2
+const DBG_EMPTY_ID: i32 = 3
+const DBG_FLAG_DWARF_ID: i32 = 4
+const DBG_FLAG_DEBUG_ID: i32 = 5
+const DBG_FIRST_ID: i32 = 6
+
 # AGAST #4697 — the module's IR as it is written: the output String and its
 # entry-block redirect, the deferred loads, and the per-module sets of what
 # has been emitted or must be defined at the module tail (EmitterState.ir).
@@ -147,6 +173,21 @@ struct IrBuf
     # when it defines the weak hook, so the module tail declares it only
     # when needed (emit_platform_fatal_decl).
     platform_stop: i32
+    # Source-line metadata for debuggers.  dbg_on is 1 once the module's
+    # compile unit is live; dbg_scope_id / dbg_loc_id are the DISubprogram
+    # and DILocation an instruction carries, and dbg_line / dbg_col are
+    # where the current statement starts.  funcs and locs are rendered at
+    # the module tail by emit_debug_metadata.  A location is allocated on
+    # the statement's first instruction, so a statement that emits no
+    # instruction (a comment, an import) costs no node.
+    dbg_on: i32
+    dbg_next_id: i32
+    dbg_scope_id: i32
+    dbg_loc_id: i32
+    dbg_line: i32
+    dbg_col: i32
+    dbg_funcs: Vec<DbgFunc>
+    dbg_locs: Vec<DbgLoc>
 
 # AGAST #4697 — the fn being emitted: registers and labels, locals, the
 # context hints a nested expression reads, and the per-fn tables (narrowing,
@@ -746,27 +787,72 @@ pub fn emit_sv(s: *EmitterState, text: StrView)
 # fixed size: a module whose text outgrows it stops here, rather than writing a
 # truncated .ll that clang would reject (or worse, accept).
 fn out_append(s: *EmitterState, text: StrView)
-    if not s.ir.out.push_span(Span<u8> { ptr: text.ptr, len: text.len })
-        emit_out_exhausted()
-    note_reg_defs(s, text)
+    var rest: StrView = text
+    while rest.len > 0
+        let nl: i64 = rest.find_byte('\n')
+        let line: StrView = if nl < rest.len then rest.take(nl) else rest
+        if not s.ir.out.push_span(line.as_bytes())
+            emit_out_exhausted()
+        if nl >= rest.len
+            break
+        let end: i64 = s.ir.out.data.len
+        dbg_tag_line(s)
+        if not s.ir.out.push(10)
+            emit_out_exhausted()
+        note_reg_def_line(s, end)
+        rest = rest.skip(nl + 1)
 
-# Each line the piece `text` just completed that defines a register notes
-# the register's type (reg_def_of): it is read from the instruction that
-# defined it.
-fn note_reg_defs(s: *EmitterState, text: StrView)
-    if text.find_byte('\n') >= text.len
+# The line that ended at `end` defines a register: note its type from the
+# instruction that defined it (reg_def_of).
+fn note_reg_def_line(s: *EmitterState, end: i64)
+    let out: StrView = s.ir.out.as_view()
+    var start: i64 = end
+    while start > 0 and out.get(start - 1) != '\n'
+        start -= 1
+    match reg_def_of(out.slice(start, end))
+        Some(d) => reg_note(s, d.reg, d.ty)
+        None => pass
+
+# An instruction line carries the current statement's DILocation, so clang
+# writes a .debug_line row for its address.  The location is allocated at
+# the statement's first instruction: a statement that emits nothing costs
+# no metadata node.  Lines the tag must not touch -- labels, a comment, a
+# top-level definition -- do not start with the two-space instruction
+# indent.
+fn dbg_tag_line(s: *EmitterState)
+    if s.ir.dbg_on == 0 or s.ir.dbg_scope_id == 0
         return
     let out: StrView = s.ir.out.as_view()
-    let piece_at: i64 = out.len - text.len
-    for i in 0..text.len
-        if text.get(i) == '\n'
-            let nl: i64 = piece_at + i
-            var start: i64 = nl
-            while start > 0 and out.get(start - 1) != '\n'
-                start -= 1
-            match reg_def_of(out.slice(start, nl))
-                Some(d) => reg_note(s, d.reg, d.ty)
-                None => pass
+    var start: i64 = out.len
+    while start > 0 and out.get(start - 1) != '\n'
+        start -= 1
+    if not dbg_line_is_instruction(out.skip(start))
+        return
+    if s.ir.dbg_loc_id == 0
+        let id: i32 = s.ir.dbg_next_id
+        s.ir.dbg_next_id = id + 1
+        s.ir.dbg_loc_id = id
+        let record: DbgLoc = DbgLoc {
+            id: id, scope_id: s.ir.dbg_scope_id,
+            line: s.ir.dbg_line, col: s.ir.dbg_col
+        }
+        let _: bool = s.ir.dbg_locs.push(record)
+    # Written straight to the IR, not through format_into: this runs inside
+    # out_append, and format_into's pieces must not nest.
+    let loc: i64 = s.ir.dbg_loc_id as i64
+    # push_span in out_append already stops a full arena; the attachment is
+    # the other push that must not leave it silently truncated.
+    if not s.ir.out.push_str(", !dbg !")
+        emit_out_exhausted()
+    if not s.ir.out.push_i64(loc)
+        emit_out_exhausted()
+
+fn dbg_line_is_instruction(line: StrView) -> bool
+    if line.len < 3
+        return false
+    if line.get(0) != ' ' or line.get(1) != ' '
+        return false
+    line.get(2) != ';'
 
 fn emit_out_exhausted()
     eprint("error: ritz1's IR for this module does not fit its arena\n")

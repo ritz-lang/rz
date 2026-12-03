@@ -19,6 +19,7 @@ Each program returns 0, or the number of the first check that failed.
 """
 
 import pytest
+import test_ir
 
 from test_ritz1_for_iterable import RITZ1S, compile_with, run_with  # noqa: F401  (fixtures)
 
@@ -114,6 +115,6 @@ def test_ritz1_usize_generic_arg_is_u64(compile_with, compiler):  # noqa: F811
     """
     comp, ll, _ = compile_with(compiler, "spelling", _program(CASES["generic_pointee"]))
     assert comp.returncode == 0, comp.stdout + comp.stderr
-    ir = ll.read_text()
+    ir = test_ir.without_debug(ll.read_text())
     assert "%P$u64 = type" in ir
     assert "usize" not in ir
