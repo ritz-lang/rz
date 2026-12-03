@@ -1,0 +1,186 @@
+# The WM's grab table and the desktop chords.
+#
+# prismd sees every key before a surface does. The WM registers the chords
+# below; prismd matches them against the modifier state, consumes the ones it
+# finds, and hands the WM the action a GrabChord carries. Everything else is
+# the focused surface's, so a chord never types into a terminal.
+#
+# The mega key is a value (Alt by default; Ctrl+Alt and Super are the other
+# choices). With no modifiers at all, as on a serial console, `serial` uses a
+# prefix key instead. The chord rows are the M3 table in
+# `docs/ARCHITECTURE_V2.md`.
+
+import ritzlib.option { Option }
+
+import protocol.event { KeyCode, Modifiers }
+
+# The modifier a normal chord takes.
+pub enum MegaKey
+    Alt
+    CtrlAlt
+    Super
+
+impl MegaKey
+    # The modifier state a chord of this mega key requires.
+    pub fn modifiers(self: @MegaKey) -> Modifiers
+        match self
+            MegaKey.Alt => Modifiers.none().with_alt()
+            MegaKey.CtrlAlt => Modifiers.none().with_ctrl().with_alt()
+            MegaKey.Super => Modifiers.none().with_meta()
+
+# What a grabbed chord asks the WM to do.
+pub enum ChordAction
+    NewTerminal             # Alt+Enter
+    CycleLayout             # Alt+Space
+    NextPane                # Alt+Tab
+    PrevPane                # Alt+Shift+Tab
+    Desktop1                # Alt+1
+    Desktop2                # Alt+2
+    Desktop3                # Alt+3
+    Desktop4                # Alt+4
+    Desktop5                # Alt+5
+    Desktop6                # Alt+6
+    Desktop7                # Alt+7
+    Desktop8                # Alt+8
+    Desktop9                # Alt+9
+    Desktop10               # Alt+0
+    ToggleLauncher          # Alt+`
+
+# How keys are matched: a mega modifier, or a prefix key on a modifier-less
+# console.
+pub enum GrabMode
+    Mega(MegaKey)
+    Prefix
+
+# What prismd does with a key.
+pub enum Dispatch
+    Grab(ChordAction)       # consumed; send the WM the chord
+    Swallow                 # consumed; nothing reaches the surface
+    Pass                    # the focused surface gets the key
+
+# One registered chord, its key and whether Shift is part of it.
+struct Chord
+    key: KeyCode
+    shift: bool
+    action: ChordAction
+
+# Every chord the WM registers, in row-major order of the desktop digits.
+const CHORDS: [15]Chord = [
+    Chord { key: KeyCode.Enter, shift: false, action: ChordAction.NewTerminal },
+    Chord { key: KeyCode.Space, shift: false, action: ChordAction.CycleLayout },
+    Chord { key: KeyCode.Tab, shift: false, action: ChordAction.NextPane },
+    Chord { key: KeyCode.Tab, shift: true, action: ChordAction.PrevPane },
+    Chord { key: KeyCode.Num1, shift: false, action: ChordAction.Desktop1 },
+    Chord { key: KeyCode.Num2, shift: false, action: ChordAction.Desktop2 },
+    Chord { key: KeyCode.Num3, shift: false, action: ChordAction.Desktop3 },
+    Chord { key: KeyCode.Num4, shift: false, action: ChordAction.Desktop4 },
+    Chord { key: KeyCode.Num5, shift: false, action: ChordAction.Desktop5 },
+    Chord { key: KeyCode.Num6, shift: false, action: ChordAction.Desktop6 },
+    Chord { key: KeyCode.Num7, shift: false, action: ChordAction.Desktop7 },
+    Chord { key: KeyCode.Num8, shift: false, action: ChordAction.Desktop8 },
+    Chord { key: KeyCode.Num9, shift: false, action: ChordAction.Desktop9 },
+    Chord { key: KeyCode.Num0, shift: false, action: ChordAction.Desktop10 },
+    Chord { key: KeyCode.Grave, shift: false, action: ChordAction.ToggleLauncher },
+]
+
+# The serial prefix: Ctrl-A, as tmux uses. It is consumed, then the next key
+# chooses a chord without any modifier.
+pub const SERIAL_PREFIX: KeyCode = KeyCode.A
+
+# A registered chord table and its matching state. `press` is the whole
+# interface: it consumes a key press and says what prismd does with it.
+pub struct GrabTable
+    mode: GrabMode
+    armed: bool                 # the serial prefix waits for its chord key
+    grabbed: Option<KeyCode>    # the chord key held, whose repeats are swallowed
+
+impl GrabTable
+    # A table whose chords take `mega`.
+    pub fn new(mega: MegaKey) -> GrabTable
+        GrabTable { mode: GrabMode.Mega(mega), armed: false, grabbed: None }
+
+    # The default configuration: the Alt mega key.
+    pub fn default() -> GrabTable
+        GrabTable.new(MegaKey.Alt)
+
+    # The table for a console with no modifiers: Ctrl-A, then a chord key.
+    pub fn serial() -> GrabTable
+        GrabTable { mode: GrabMode.Prefix, armed: false, grabbed: None }
+
+    # How this table matches keys.
+    pub fn mode(self: @GrabTable) -> GrabMode
+        self.mode
+
+    # True while a serial prefix waits for the chord key that follows it.
+    pub fn armed(self: @GrabTable) -> bool
+        self.armed
+
+    # Decide what happens to a key press. `repeat` is the device's repeat
+    # flag: a chord acts on the initial press only, and its repeats are
+    # swallowed so the held key cannot type either.
+    pub fn press(
+        self: @&GrabTable, key: KeyCode, mods: Modifiers, repeat: bool
+    ) -> Dispatch
+        if repeat
+            match self.grabbed
+                Some(held) =>
+                    if held == key
+                        return Dispatch.Swallow
+                None => pass
+            if self.armed
+                return Dispatch.Swallow
+            return Dispatch.Pass
+
+        self.grabbed = None
+        match self.mode
+            GrabMode.Mega(mega) =>
+                match mega_chord(key, mods, mega)
+                    Some(action) =>
+                        self.grabbed = Some(key)
+                        Dispatch.Grab(action)
+                    None => Dispatch.Pass
+            GrabMode.Prefix =>
+                if self.armed
+                    self.armed = false
+                    match chord_at(key, mods.shift)
+                        Some(action) =>
+                            self.grabbed = Some(key)
+                            return Dispatch.Grab(action)
+                        None => return Dispatch.Pass
+                if is_prefix(key, mods)
+                    self.armed = true
+                    return Dispatch.Swallow
+                Dispatch.Pass
+
+# The action a chord key with exactly `mega` (and optionally Shift) holds.
+fn mega_chord(key: KeyCode, mods: Modifiers, mega: MegaKey) -> Option<ChordAction>
+    let base: Modifiers = mega.modifiers()
+    if same_mods(mods, base)
+        chord_at(key, false)
+    else if same_mods(mods, base.with_shift())
+        chord_at(key, true)
+    else
+        None
+
+# The action the chord key holds with the given Shift state.
+fn chord_at(key: KeyCode, shift: bool) -> Option<ChordAction>
+    for chord in CHORDS
+        if chord.key == key and chord.shift == shift
+            return Some(chord.action)
+    None
+
+# True when `got` has exactly the modifiers in `want`; an extra modifier is a
+# different key, not this chord.
+fn same_mods(got: Modifiers, want: Modifiers) -> bool
+    got.shift == want.shift and
+    got.ctrl == want.ctrl and
+    got.alt == want.alt and
+    got.meta == want.meta
+
+# True for the serial prefix itself: Ctrl-A with nothing else.
+fn is_prefix(key: KeyCode, mods: Modifiers) -> bool
+    key == SERIAL_PREFIX and
+    mods.ctrl and
+    not mods.shift and
+    not mods.alt and
+    not mods.meta
