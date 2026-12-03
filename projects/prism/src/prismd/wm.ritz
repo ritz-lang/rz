@@ -1,0 +1,492 @@
+# prismd/wm: the display server's side of the window-manager contract.
+#
+# The window manager decides roles, geometry, stacking and grabs; prismd
+# records those decisions and refuses the ones a connection was not granted.
+# A connection can create only the surface roles the session gave it, only
+# the one WM connection can configure, restack or register a grab, and a
+# Configure is acknowledged by the serial the server issued.
+#
+# This is pure state: it touches no frame and sends no message, so the whole
+# contract is exercised on the host. prismd never computes a size here; a
+# Configure carries the width, height and scale the WM chose. The contract is
+# the M3 section of docs/ARCHITECTURE_V2.md.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+# A connection's id, assigned by prism-session at spawn.
+pub struct ClientId
+    raw: u32
+
+impl ClientId
+    # The id the session assigned.
+    pub fn new(raw: u32) -> ClientId
+        ClientId { raw: raw }
+
+    # The wire value.
+    pub fn raw(self: ClientId) -> u32
+        self.raw
+
+# A surface's id, chosen by its client in CreateSurface.
+pub struct SurfaceId
+    raw: u32
+
+impl SurfaceId
+    # The client-chosen id.
+    pub fn new(raw: u32) -> SurfaceId
+        SurfaceId { raw: raw }
+
+    # The wire value.
+    pub fn raw(self: SurfaceId) -> u32
+        self.raw
+
+# The id register_grab assigned to a grab.
+pub struct GrabId
+    raw: u32
+
+impl GrabId
+    # The id register_grab returned.
+    pub fn new(raw: u32) -> GrabId
+        GrabId { raw: raw }
+
+    # The wire value.
+    pub fn raw(self: GrabId) -> u32
+        self.raw
+
+# The size and scale the WM chose for a surface.
+pub struct SurfaceSize
+    width: u32
+    height: u32
+    scale: u32
+
+impl SurfaceSize
+    # A surface at `width` by `height`, drawn at `scale`.
+    pub fn new(width: u32, height: u32, scale: u32) -> SurfaceSize
+        SurfaceSize { width: width, height: height, scale: scale }
+
+# A key chord: the action it names and the modifiers held.
+pub struct Chord
+    action: u32
+    mods: u32
+
+impl Chord
+    # The chord for `action` with `mods`.
+    pub fn new(action: u32, mods: u32) -> Chord
+        Chord { action: action, mods: mods }
+
+# A surface's role, as CreateSurface and the wire spell it.
+pub enum SurfaceRole: u8
+    Toplevel = 1
+    Fullscreen = 2
+    Popup = 3
+    Layer = 4
+    Cursor = 5
+
+impl SurfaceRole
+    # The role a wire byte names, or None outside the five.
+    pub fn from(raw: u8) -> Option<SurfaceRole>
+        match raw
+            1 => Some(SurfaceRole.Toplevel)
+            2 => Some(SurfaceRole.Fullscreen)
+            3 => Some(SurfaceRole.Popup)
+            4 => Some(SurfaceRole.Layer)
+            5 => Some(SurfaceRole.Cursor)
+            _ => None
+
+    # The role's wire byte.
+    pub fn raw(self: SurfaceRole) -> u8
+        self as u8
+
+# What a connection is: an ordinary client or the one window manager.
+pub enum ClientRole
+    Client              # creates surfaces it was granted
+    WindowManager       # decides geometry, stacking and grabs
+
+const ALL_ROLES: u8 = 0x1F
+const UNIT_SCALE: u32 = 1
+
+# The roles one connection was granted at spawn. A connection may create a
+# surface only in a role its set contains.
+pub struct RoleSet
+    bits: u8
+
+impl RoleSet
+    # A grant of no roles: the connection can create no surface.
+    pub fn none() -> RoleSet
+        RoleSet { bits: 0 }
+
+    # A grant of every role.
+    pub fn all() -> RoleSet
+        RoleSet { bits: ALL_ROLES }
+
+    # A grant of exactly `role`.
+    pub fn just(role: SurfaceRole) -> RoleSet
+        RoleSet { bits: role_bit(role) }
+
+    # This grant plus `role`.
+    pub fn with(self: RoleSet, role: SurfaceRole) -> RoleSet
+        RoleSet { bits: self.bits | role_bit(role) }
+
+    # Whether `role` is in the grant.
+    pub fn allows(self: RoleSet, role: SurfaceRole) -> bool
+        (self.bits & role_bit(role)) != 0
+
+fn role_bit(role: SurfaceRole) -> u8
+    (1 as u8) << (role.raw() - 1)
+
+# Why a connection was refused.
+pub enum ConnectError
+    ClientAlreadyConnected      # the client id is taken
+    WindowManagerAlreadyRegistered  # another connection holds the WM role
+
+# Why a surface was refused.
+pub enum SurfaceError
+    UnknownClient
+    UnknownSurface
+    SurfaceIdInUse
+    RoleNotGranted
+    NotOwner
+    NotWindowManager
+
+# Why a Configure was refused.
+pub enum ConfigureError
+    UnknownSurface
+    NotWindowManager
+
+# Why an AckConfigure was refused.
+pub enum AcknowledgeError
+    UnknownSurface
+    NotOwner
+    StaleSerial             # an earlier Configure, already acked or superseded
+    UnknownSerial           # a serial this surface never issued
+
+# Why a grab was refused.
+pub enum GrabError
+    UnknownClient
+    NotWindowManager
+    UnknownGrab
+
+# One connected client and the roles its session granted it.
+struct Client
+    id: ClientId
+    roles: RoleSet
+
+# One registered grab: the chord it claims.
+struct Grab
+    id: GrabId
+    chord: Chord
+
+# A surface the server tracks. Its size is zero until the WM configures it,
+# and `pending` is the newest serial the client has not acknowledged.
+struct SurfaceEntry
+    id: SurfaceId
+    owner: ClientId
+    role: SurfaceRole
+    size: SurfaceSize
+    z: i64
+    issued: bool            # a Configure has been sent
+    last_serial: u32
+    pending: Option<u32>
+
+# What a caller may read about a surface.
+pub struct SurfaceInfo
+    id: SurfaceId
+    owner: ClientId
+    role: SurfaceRole
+    width: u32
+    height: u32
+    scale: u32
+    z: i64                  # stacking height; the lowest is drawn first
+
+# The connections, surfaces and grabs prismd is tracking.
+pub struct Contract
+    clients: Vec<Client>
+    surfaces: Vec<SurfaceEntry>
+    grabs: Vec<Grab>
+    wm: Option<ClientId>
+    next_grab: u32
+
+impl Contract
+    # An empty server.
+    pub fn new() -> Contract
+        Contract {
+            clients: vec_new<Client>(),
+            surfaces: vec_new<SurfaceEntry>(),
+            grabs: vec_new<Grab>(),
+            wm: None,
+            next_grab: 0,
+        }
+
+    # --- Connections ---
+
+    # Register a connection with the roles its session granted it. Only one
+    # connection may hold the WM role; Err(ConnectError) otherwise.
+    pub fn connect(self: @&Contract, client: ClientId, roles: RoleSet,
+                   role: ClientRole) -> Result<(), ConnectError>
+        match self.client_index(client)
+            Some(_) => return Err(ConnectError.ClientAlreadyConnected)
+            None => pass
+        let is_wm: bool = match role
+            ClientRole.Client => false
+            ClientRole.WindowManager => true
+        if is_wm
+            match self.wm
+                Some(_) => return Err(ConnectError.WindowManagerAlreadyRegistered)
+                None => pass
+        self.clients.push(Client { id: client, roles: roles })
+        if is_wm
+            self.wm = Some(client)
+        Ok(())
+
+    # Drop a connection, its surfaces and, if it was the WM, its grabs.
+    # True when the connection existed.
+    pub fn disconnect(self: @&Contract, client: ClientId) -> bool
+        let index: i64 = match self.client_index(client)
+            Some(i) => i
+            None => return false
+        self.clients.remove_at(index)
+        var i: i64 = self.surfaces.len() - 1
+        while i >= 0
+            if self.surfaces.get(i).owner.raw() == client.raw()
+                self.surfaces.remove_at(i)
+            i -= 1
+        let was_wm: bool = match self.wm
+            Some(id) => id.raw() == client.raw()
+            None => false
+        if was_wm
+            self.wm = None
+            self.grabs.clear()
+        true
+
+    # Whether `client` is the WM connection.
+    pub fn is_window_manager(self: @Contract, client: ClientId) -> bool
+        match self.wm
+            Some(id) => id.raw() == client.raw()
+            None => false
+
+    # The WM connection, if one is registered.
+    pub fn window_manager(self: @Contract) -> Option<ClientId>
+        self.wm
+
+    # How many clients are connected.
+    pub fn client_count(self: @Contract) -> i64
+        self.clients.len()
+
+    fn client_index(self: @Contract, client: ClientId) -> Option<i64>
+        for i in 0..self.clients.len()
+            if self.clients.get(i).id.raw() == client.raw()
+                return Some(i)
+        None
+
+    # --- Surfaces ---
+
+    # Create a surface in `role` for `client`. The role must be in the
+    # client's grant and the id must be free; Err names the refusal.
+    pub fn create_surface(self: @&Contract, client: ClientId, surface: SurfaceId,
+                          role: SurfaceRole) -> Result<(), SurfaceError>
+        let index: i64 = match self.client_index(client)
+            Some(i) => i
+            None => return Err(SurfaceError.UnknownClient)
+        match self.surface_index(surface)
+            Some(_) => return Err(SurfaceError.SurfaceIdInUse)
+            None => pass
+        if not self.clients.get(index).roles.allows(role)
+            return Err(SurfaceError.RoleNotGranted)
+        self.surfaces.push(SurfaceEntry {
+            id: surface,
+            owner: client,
+            role: role,
+            size: SurfaceSize.new(0, 0, UNIT_SCALE),
+            z: 0,
+            issued: false,
+            last_serial: 0,
+            pending: None,
+        })
+        Ok(())
+
+    # Destroy `surface`. Only the client that created it may; Err otherwise.
+    pub fn destroy_surface(self: @&Contract, client: ClientId,
+                           surface: SurfaceId) -> Result<(), SurfaceError>
+        let index: i64 = match self.surface_index(surface)
+            Some(i) => i
+            None => return Err(SurfaceError.UnknownSurface)
+        if self.surfaces.get(index).owner.raw() != client.raw()
+            return Err(SurfaceError.NotOwner)
+        self.surfaces.remove_at(index)
+        Ok(())
+
+    # A snapshot of `surface`, or None when it does not exist.
+    pub fn surface(self: @Contract, surface: SurfaceId) -> Option<SurfaceInfo>
+        match self.surface_index(surface)
+            Some(index) =>
+                let entry: SurfaceEntry = self.surfaces.get(index)
+                Some(SurfaceInfo {
+                    id: entry.id,
+                    owner: entry.owner,
+                    role: entry.role,
+                    width: entry.size.width,
+                    height: entry.size.height,
+                    scale: entry.size.scale,
+                    z: entry.z,
+                })
+            None => None
+
+    # How many surfaces exist.
+    pub fn surface_count(self: @Contract) -> i64
+        self.surfaces.len()
+
+    fn surface_index(self: @Contract, surface: SurfaceId) -> Option<i64>
+        for i in 0..self.surfaces.len()
+            if self.surfaces.get(i).id.raw() == surface.raw()
+                return Some(i)
+        None
+
+    # --- Configure and AckConfigure ---
+
+    # Record the geometry the WM chose for `surface` and issue the next
+    # Configure serial. Only the WM may call; prismd computes nothing here.
+    pub fn configure(self: @&Contract, wm: ClientId, surface: SurfaceId,
+                     size: SurfaceSize) -> Result<u32, ConfigureError>
+        if not self.is_window_manager(wm)
+            return Err(ConfigureError.NotWindowManager)
+        let index: i64 = match self.surface_index(surface)
+            Some(i) => i
+            None => return Err(ConfigureError.UnknownSurface)
+        var entry: SurfaceEntry = self.surfaces.get(index)
+        # A Configure serial is a sequence number: it may wrap.
+        entry.issued = true
+        entry.last_serial = entry.last_serial +% 1
+        entry.pending = Some(entry.last_serial)
+        entry.size = size
+        self.surfaces.set(index, entry)
+        Ok(entry.last_serial)
+
+    # The surface's newest Configure serial, or None when the surface does
+    # not exist or no Configure has been issued.
+    pub fn configure_serial(self: @Contract, surface: SurfaceId) -> Option<u32>
+        match self.surface_index(surface)
+            Some(index) =>
+                let entry: SurfaceEntry = self.surfaces.get(index)
+                if entry.issued then Some(entry.last_serial) else None
+            None => None
+
+    # The newest Configure serial the client has not acknowledged.
+    pub fn pending_configure(self: @Contract, surface: SurfaceId) -> Option<u32>
+        match self.surface_index(surface)
+            Some(index) => self.surfaces.get(index).pending
+            None => None
+
+    # Acknowledge Configure `serial` on `surface`. Only the surface's owner
+    # may; an earlier or already-acked serial is stale and changes nothing,
+    # so a late ack never clears the newest pending Configure.
+    pub fn acknowledge(self: @&Contract, client: ClientId, surface: SurfaceId,
+                       serial: u32) -> Result<(), AcknowledgeError>
+        let index: i64 = match self.surface_index(surface)
+            Some(i) => i
+            None => return Err(AcknowledgeError.UnknownSurface)
+        var entry: SurfaceEntry = self.surfaces.get(index)
+        if entry.owner.raw() != client.raw()
+            return Err(AcknowledgeError.NotOwner)
+        if not entry.issued or serial > entry.last_serial
+            return Err(AcknowledgeError.UnknownSerial)
+        if serial < entry.last_serial
+            return Err(AcknowledgeError.StaleSerial)
+        match entry.pending
+            Some(_) =>
+                entry.pending = None
+                self.surfaces.set(index, entry)
+                Ok(())
+            None => Err(AcknowledgeError.StaleSerial)
+
+    # --- Stacking ---
+
+    # Put `surface` at stacking height `z`; the lowest z is drawn first.
+    # Only the WM may restack.
+    pub fn restack(self: @&Contract, wm: ClientId, surface: SurfaceId,
+                   z: i64) -> Result<(), SurfaceError>
+        match self.client_index(wm)
+            Some(_) => pass
+            None => return Err(SurfaceError.UnknownClient)
+        if not self.is_window_manager(wm)
+            return Err(SurfaceError.NotWindowManager)
+        let index: i64 = match self.surface_index(surface)
+            Some(i) => i
+            None => return Err(SurfaceError.UnknownSurface)
+        var entry: SurfaceEntry = self.surfaces.get(index)
+        entry.z = z
+        self.surfaces.set(index, entry)
+        Ok(())
+
+    # `surface`'s rank bottom to top (0 is drawn first), or None when it
+    # does not exist. Surfaces at one z keep their creation order.
+    pub fn stack_rank(self: @Contract, surface: SurfaceId) -> Option<i64>
+        match self.surface_index(surface)
+            Some(index) => Some(self.rank_of(index))
+            None => None
+
+    # The surface at `rank` bottom to top, or None past the ends.
+    pub fn surface_at_rank(self: @Contract, rank: i64) -> Option<SurfaceId>
+        if rank < 0
+            return None
+        for i in 0..self.surfaces.len()
+            if self.rank_of(i) == rank
+                return Some(self.surfaces.get(i).id)
+        None
+
+    fn rank_of(self: @Contract, index: i64) -> i64
+        let target: SurfaceEntry = self.surfaces.get(index)
+        var rank: i64 = 0
+        for i in 0..self.surfaces.len()
+            if i == index
+                continue
+            let other: SurfaceEntry = self.surfaces.get(i)
+            if other.z < target.z or (other.z == target.z and i < index)
+                rank += 1
+        rank
+
+    # --- Grabs ---
+
+    # Register `chord` as a grab. Only the WM may; the assigned GrabId is
+    # what unregister_grab takes.
+    pub fn register_grab(self: @&Contract, client: ClientId,
+                         chord: Chord) -> Result<GrabId, GrabError>
+        match self.client_index(client)
+            Some(_) => pass
+            None => return Err(GrabError.UnknownClient)
+        if not self.is_window_manager(client)
+            return Err(GrabError.NotWindowManager)
+        self.next_grab += 1
+        let id: GrabId = GrabId.new(self.next_grab)
+        self.grabs.push(Grab { id: id, chord: chord })
+        Ok(id)
+
+    # Remove grab `grab`. Only the WM may; an unknown id is
+    # GrabError.UnknownGrab.
+    pub fn unregister_grab(self: @&Contract, client: ClientId,
+                           grab: GrabId) -> Result<(), GrabError>
+        match self.client_index(client)
+            Some(_) => pass
+            None => return Err(GrabError.UnknownClient)
+        if not self.is_window_manager(client)
+            return Err(GrabError.NotWindowManager)
+        match self.grab_index(grab)
+            Some(index) =>
+                self.grabs.remove_at(index)
+                Ok(())
+            None => Err(GrabError.UnknownGrab)
+
+    # The connection that receives GrabChord: the WM, if registered. None
+    # when no connection holds the WM role.
+    pub fn grab_receiver(self: @Contract) -> Option<ClientId>
+        self.wm
+
+    # How many grabs are registered.
+    pub fn grab_count(self: @Contract) -> i64
+        self.grabs.len()
+
+    fn grab_index(self: @Contract, grab: GrabId) -> Option<i64>
+        for i in 0..self.grabs.len()
+            if self.grabs.get(i).id.raw() == grab.raw()
+                return Some(i)
+        None
