@@ -2,24 +2,42 @@
 # chooses): the shell, the Prism session, or one program. init.ritz runs the
 # suite itself; init_interactive and init_prism are these modes as their own
 # /bin/init, for the boot images that still install one.
+#
+# image-optional: /bin/prismd /bin/prismterm
+# The split session's pair; init starts them when the image carries them and
+# falls back to prism_session when either is absent.
 
+import ritzlib.cap {
+    CapHandle, ChannelPair, channel_create, CAP_RIGHT_SEND, CAP_RIGHT_RECV,
+}
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.strview { StrView }
-import ritzlib.sys { syscall3, SYS_CAP_GRANT }
 import ritzlib.time { sleep_ms }
 import boot_abi.cmdline { CmdlineWords }
 import boot_mode { RunCommand }
 
 # init's bootstrap capability handles, in cap_init_bootstrap's insertion
-# order. A handle packs index | generation << 32; the sixth insert is index
-# 5 with generation 6 (harland kernel cap/table.ritz, and the boot-gate test
+# order. A handle packs index | generation << 32: DISPLAY is the second
+# insert (index 1, generation 2) and INPUT the sixth (index 5, generation
+# 6) (harland kernel cap/table.ritz, and the boot-gate test
 # test_cap_policy.ritz holds the same contract).
-const INIT_INPUT_HANDLE: i64 = (6 << 32) | 5
-const CAP_RIGHT_READ: i64 = 1
+const INIT_INPUT_HANDLE: u64 = (6 << 32) | 5
+const INIT_DISPLAY_HANDLE: u64 = (2 << 32) | 1
+const CAP_RIGHT_READ: u32 = 1
+const CAP_RIGHT_WRITE: u32 = 2
+
+# How long prismd gets to map the frame and enter its loop before init
+# starts the terminal. prismd waits up to 500 ms for the display grant
+# (`GRANT_WAIT_MS`, projects/prism/src/prismd.ritz); this is that window
+# plus a margin. A server that exits inside it cannot take a client, and
+# init falls back to the v1 session rather than hang.
+const READY_WAIT_MS: i64 = 700
+const READY_POLL_MS: i64 = 10
 
 # Spawn `path` with `args` (args[0] is the program's name) and wait for it.
 fn spawn_and_wait(path: StrView, args: Span<StrView>) -> Result<i32, Errno>
@@ -38,6 +56,50 @@ fn run_alone(path: StrView) -> Result<i32, Errno>
     let args: [1]StrView = [path]
     spawn_and_wait(path, @args)
 
+# Give `source` to `pid` with `rights`. False when the kernel refuses; the
+# caller decides whether that ends the boot path.
+fn grant(source: CapHandle, pid: i32, rights: u32, what: StrView) -> bool
+    match source.grant(pid as u32, rights)
+        Ok(_) => true
+        Err(e) =>
+            print("[init_prism] {what} capability grant failed (errno {e.code()})\n")
+            false
+
+# Stop and reap a child init started but cannot use. A child already reaped
+# makes kill and wait fail, which is what this wants.
+fn stop(child: @&Child)
+    match child.kill()
+        Ok(_) => pass
+        Err(_) => pass
+    match child.wait()
+        Ok(_) => pass
+        Err(_) => pass
+
+# The child's exit code once it has exited; None while it runs, or when the
+# kernel cannot say.
+fn exit_code(child: @&Child) -> Option<i32>
+    match child.try_wait()
+        Ok(state) => state
+        Err(_) => None
+
+# Wait for prismd to map the frame and start its loop. The server signals a
+# grant it could not use by exiting within its own 500 ms window; a server
+# still running after that window is up. A concrete init-facing ready
+# message is not in the v2 protocol yet (ARCHITECTURE_V2.md "M1 boot"), so
+# this liveness window is the gate; the client's Welcome is the real
+# handshake once prismterm connects.
+fn wait_ready(server: @&Child) -> bool
+    var waited: i64 = 0
+    while waited < READY_WAIT_MS
+        match exit_code(server)
+            Some(code) =>
+                print("[init_prism] prismd exited {code} before it was ready\n")
+                return false
+            None => pass
+        sleep_ms(READY_POLL_MS)
+        waited += READY_POLL_MS
+    true
+
 # Start the display server and give it the input device. It is the one
 # process besides init that reads the keyboard, so init passes the bootstrap
 # INPUT capability here; ambient inheritance deliberately omits it and no
@@ -47,10 +109,8 @@ fn start_display_server(path: StrView) -> Result<Child, Errno>
     let args: [1]StrView = [path]
     let cmd: Command = command(path, @args)
     let child: Child = cmd.spawn()?
-    let granted: i64 = syscall3(
-        SYS_CAP_GRANT, INIT_INPUT_HANDLE, child.pid() as i64, CAP_RIGHT_READ)
-    if granted < 0
-        print("[init_prism] input capability grant failed ({granted})\n")
+    let input: CapHandle = CapHandle.from_packed(INIT_INPUT_HANDLE)
+    let _ = grant(input, child.pid(), CAP_RIGHT_READ, "input")
     Ok(child)
 
 # mode=shell: the graphics demo, resolvd, then rzsh on the console. init
@@ -77,11 +137,9 @@ pub fn shell_mode() -> i32
             print("[init] Failed to spawn rzsh (errno {e.code()})\n")
             1
 
-# mode=prism: print `rz --version` (the gate reads it on COM1 when a serial
-# port is attached), then run the Prism session, which paints the splash,
-# the login and the terminal. init stays PID 1 after the session exits: its
-# exit would power the machine off, and the console takes the frame back.
-pub fn prism_mode() -> i32
+# `/bin/rz --version` on COM1 when a serial port is attached: the gate reads
+# it back as evidence that /bin/rz runs in this image.
+fn print_version()
     let version_args: [2]StrView = ["/bin/rz", "--version"]
     match spawn_and_wait("/bin/rz", @version_args)
         Ok(code) =>
@@ -89,6 +147,10 @@ pub fn prism_mode() -> i32
                 print("[init_prism] rz --version exited {code}\n")
         Err(e) => print("[init_prism] /bin/rz --version did not run (errno {e.code()})\n")
 
+# Start the v1 single-process session (prism_session: splash, login,
+# terminal) and wait for it. init keeps the frame's last contents when the
+# session exits; it does not power off.
+fn run_session()
     print("\n[init_prism] starting Indium...\n")
     match start_display_server("/bin/prism_session")
         Ok(started) =>
@@ -97,6 +159,98 @@ pub fn prism_mode() -> i32
                 Ok(code) => print("[init_prism] the Indium session exited with {code}\n")
                 Err(e) => print("[init_prism] lost /bin/prism_session (errno {e.code()})\n")
         Err(e) => print("[init_prism] failed to run /bin/prism_session (errno {e.code()})\n")
+
+# Drop both ends of a channel the split session never handed over. A copy
+# already granted dies with the child it was given to; this releases init's.
+fn drop_pair(pair: @ChannelPair)
+    let _ = pair.endpoint_a.revoke()
+    let _ = pair.endpoint_b.revoke()
+
+# Start the v2 split session: prismd owns the frame and input, prismterm is
+# its one client. init brokers the channel between them because there is no
+# session broker yet (M2). False when a binary, a grant or the server's
+# start-up window is not there, so the caller runs the v1 session; every
+# child started here is stopped, and the channel dropped, before a false
+# return.
+fn start_split_session() -> bool
+    let pair: ChannelPair = match channel_create()
+        Ok(p) => p
+        Err(e) =>
+            print("[init_prism] no channel for the split session (errno {e.code()})\n")
+            return false
+
+    var server: Child = match start("/bin/prismd")
+        Ok(c) => c
+        Err(e) =>
+            print("[init_prism] /bin/prismd did not start (errno {e.code()})\n")
+            drop_pair(@pair)
+            return false
+
+    # This order is the contract prismd's fixed handles name: INPUT, then
+    # DISPLAY, then its channel endpoint (projects/prism/src/prismd/handles).
+    let input: CapHandle = CapHandle.from_packed(INIT_INPUT_HANDLE)
+    let display: CapHandle = CapHandle.from_packed(INIT_DISPLAY_HANDLE)
+    let rights: u32 = CAP_RIGHT_SEND | CAP_RIGHT_RECV
+    if not grant(input, server.pid(), CAP_RIGHT_READ, "input")
+        stop(@&server)
+        drop_pair(@pair)
+        return false
+    if not grant(display, server.pid(), CAP_RIGHT_WRITE, "display")
+        stop(@&server)
+        drop_pair(@pair)
+        return false
+    if not grant(pair.endpoint_a, server.pid(), rights, "server channel")
+        stop(@&server)
+        drop_pair(@pair)
+        return false
+
+    if not wait_ready(@&server)
+        stop(@&server)
+        drop_pair(@pair)
+        return false
+
+    var client: Child = match start("/bin/prismterm")
+        Ok(c) => c
+        Err(e) =>
+            print("[init_prism] /bin/prismterm did not start (errno {e.code()})\n")
+            stop(@&server)
+            drop_pair(@pair)
+            return false
+
+    if not grant(pair.endpoint_b, client.pid(), rights, "terminal channel")
+        stop(@&client)
+        stop(@&server)
+        drop_pair(@pair)
+        return false
+
+    # The children hold the channel now; init keeps no end, so it cannot
+    # consume a message meant for the terminal and the channel closes with
+    # the last of them.
+    drop_pair(@pair)
+    print("[init_prism] the split session is up\n")
+
+    match client.wait()
+        Ok(code) => print("[init_prism] prismterm exited {code}\n")
+        Err(e) => print("[init_prism] lost /bin/prismterm (errno {e.code()})\n")
+    stop(@&server)
+    true
+
+# mode=prism: the v2 split session, with the v1 session as the fallback when
+# prismd or prismterm is not in the image yet. init stays PID 1 after the
+# session exits: its exit would power the machine off, and the console takes
+# the frame back.
+pub fn prism_mode() -> i32
+    print_version()
+    if not start_split_session()
+        print("[init_prism] the split session did not start; running the v1 session\n")
+        run_session()
+    stay_alive()
+
+# mode=prism-session: the v1 single-process session alone. The laptop stick
+# keeps booting this while the split matures.
+pub fn prism_session_mode() -> i32
+    print_version()
+    run_session()
     stay_alive()
 
 # run=PATH [ARG...]: run the one program, print its status on the fixed line

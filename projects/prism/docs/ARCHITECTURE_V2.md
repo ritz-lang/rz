@@ -123,6 +123,30 @@ mints a bundle, and it hands the greeter a different, disjoint one. A
 per-user credential service (`authd`, hashed credentials) replaces the
 single built-in account later without changing this boundary.
 
+### M1 boot: init brokers the one connection
+
+Until `prism-session` exists (M2), `init` is the broker:
+
+1. `mode=prism` runs `/bin/rz --version`, then starts `/bin/prismd`.
+2. `init` grants its bootstrap INPUT handle, then its DISPLAY handle, then
+   one end of a channel pair. The order fixes the child's handle table;
+   `prismd` names the resulting handles as its input, frame and client
+   endpoint.
+3. `init` waits for the server. `prismd` exits within its 500 ms display
+   grant window if a grant did not land, so a server still running after
+   that window is up. There is no init-facing `Ready` message in the
+   protocol yet; the client's `Welcome` is the real handshake.
+4. `init` starts `/bin/prismterm` and grants it the other channel end as
+   its display connection, then drops both of its own ends.
+5. If either binary, a grant or the server's start-up window is missing,
+   `init` stops what it started and runs the v1 single-process
+   `/bin/prism_session` instead. `mode=prism-session` selects that session
+   directly, which is what the laptop image keeps booting while v2
+   matures.
+
+M0.3 (#5550) will remove ambient DISPLAY inheritance; the grant order above
+does not change, only the indices the children derive from it.
+
 ## Display protocol
 
 ### Transport
