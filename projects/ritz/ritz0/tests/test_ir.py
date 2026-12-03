@@ -45,6 +45,18 @@ def define_text(ir: str, name: str) -> str:
     return m.group(0)
 
 
+_DEBUG_SUFFIX = re.compile(r" ?,? !dbg !\d+")
+_DEBUG_BLOCK = re.compile(r"\n+!llvm\.[^\n]*.*\Z", re.S)
+
+
+def without_debug(ir: str) -> str:
+    """`ir` without the debug metadata: each instruction's `, !dbg !N` (and
+    the `!dbg !N` on a `define` header) and the `!llvm.*` block at the module
+    tail.  A test of the instruction shape reads through this; the metadata
+    itself is test_debug_info.py's."""
+    return _DEBUG_BLOCK.sub("\n", _DEBUG_SUFFIX.sub("", ir))
+
+
 def define_rest(ir: str, name: str) -> str:
     """What the old `ir.split(f" @{name}(")[1].split("\\n}")[0]` gave: the
     rest of `name`'s `define` header, then its body, ending before the

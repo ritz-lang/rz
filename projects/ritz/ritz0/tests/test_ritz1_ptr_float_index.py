@@ -58,7 +58,7 @@ def test_ptr_float_index_ir_uses_float_elements(ritz1_bin, tmp_path, elem, llvm)
         [str(ritz1_bin), str(src), "-o", str(ll)], capture_output=True, text=True
     )
     assert proc.returncode == 0, proc.stderr[-2000:]
-    text = ll.read_text()
+    text = test_ir.without_debug(ll.read_text())
     st, ld, lit = (_fn_ir(text, n) for n in ("st", "ld", "lit"))
     for body in (st, ld, lit):
         assert f"getelementptr {llvm}, ptr" in body, body

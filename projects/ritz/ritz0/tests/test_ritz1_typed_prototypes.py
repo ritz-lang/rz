@@ -138,7 +138,7 @@ def _emit(request, compiler: str, tmp_path: Path, name: str = "t.ritz",
                           cwd=tmp_path, env=env, capture_output=True,
                           text=True, timeout=300)
     assert proc.returncode == 0, (proc.stdout + proc.stderr)[-2000:]
-    return ll.read_text()
+    return test_ir.without_debug(ll.read_text())
 
 
 def _declare(ir: str, name: str) -> str:

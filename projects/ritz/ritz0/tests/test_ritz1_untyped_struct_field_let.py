@@ -23,6 +23,7 @@ ritz0 is the oracle.
 import subprocess
 
 import pytest
+import test_ir
 
 from test_ritz1_builtin_struct_shadow import _run
 
@@ -249,7 +250,7 @@ def test_ritz1_untyped_struct_field_slot_type(ritz1_bin, tmp_path, name):
     ll = tmp_path / f"{name}.ll"
     proc = subprocess.run([str(ritz1_bin), str(src), "-o", str(ll)], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr[-2000:]
-    body = ll.read_text().split("@main(", 1)[1].split("\n}", 1)[0]
+    body = test_ir.without_debug(ll.read_text()).split("@main(", 1)[1].split("\n}", 1)[0]
     allocas = [ln.split("= alloca ", 1)[1].strip() for ln in body.splitlines() if "= alloca " in ln]
     assert "%In" in allocas, body
     assert "store i64" not in "\n".join(ln for ln in body.splitlines() if "%In" in ln), body

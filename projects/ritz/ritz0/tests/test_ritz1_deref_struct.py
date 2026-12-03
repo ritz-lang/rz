@@ -452,7 +452,7 @@ def test_ritz1_repro_ir_loads_struct(ritz1_bin, tmp_path):
     """The repro's deref is a `load %D`, the stride sizeof(D) = 16."""
     comp, ll = _compile("ritz1_bootstrap", tmp_path, "ptr_add_ir", PTR_ADD)
     assert comp.returncode == 0, comp.stderr[-2000:]
-    ir = ll.read_text()
+    ir = test_ir.without_debug(ll.read_text())
     get_body = test_ir.define_rest(ir, "get")
     assert "= load %D, ptr" in get_body
     assert re.search(r"= mul i64 %\.\d+, 16\n", get_body), get_body
@@ -463,7 +463,7 @@ def test_ritz1_global_ptr_add_ir_loads_struct(ritz1_bin, tmp_path):
     """AGAST #2359: `*(g_p + 1)` is a `load %D` stepped by sizeof(D) = 16."""
     comp, ll = _compile("ritz1_bootstrap", tmp_path, "glob_ptr", GLOBAL_PTR_ADD)
     assert comp.returncode == 0, comp.stderr[-2000:]
-    main_body = ll.read_text().split("@main(", 1)[1].split("\n}", 1)[0]
+    main_body = test_ir.without_debug(ll.read_text()).split("@main(", 1)[1].split("\n}", 1)[0]
     assert "= load %D, ptr" in main_body, main_body
     assert re.search(r"= mul i64 %[\w.]+, 16\n", main_body), main_body
 

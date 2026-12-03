@@ -666,7 +666,7 @@ pub fn main() -> i32
 def test_ritz1_splice_is_a_no_op_without_allocas(ritz1_bin, tmp_path):
     ll = _compile("ritz1_bootstrap", tmp_path, "allocafree", ALLOCA_FREE)
     text = ll.read_text()
-    assert "alloca" not in text
+    assert " = alloca " not in text
     assert "entry:\n\n" not in text, "splice inserted a blank line into an empty body"
     # The first instruction after each `entry:` is on the very next line.
     assert re.search(r"^entry:\n  \S", text, re.M), text

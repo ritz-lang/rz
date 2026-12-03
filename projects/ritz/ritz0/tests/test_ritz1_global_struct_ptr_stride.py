@@ -169,7 +169,7 @@ def test_global_struct_ptr_add_is_scaled_in_ir(ritz1_bin, tmp_path):
     ll = tmp_path / "gsp_ir.ll"
     comp = _compile("ritz1_bootstrap", ritz1_bin, src, ll)
     assert comp.returncode == 0, comp.stderr[-2000:]
-    ir = ll.read_text()
+    ir = test_ir.without_debug(ll.read_text())
     m = re.search(rf"define [^\n]*{test_ir.symbol('at')}\(.*?\n}}\n", ir, re.S)
     assert m, ir[:2000]
     assert re.search(r"= mul i64 %[\w.]+, 24\n", m.group(0)), m.group(0)

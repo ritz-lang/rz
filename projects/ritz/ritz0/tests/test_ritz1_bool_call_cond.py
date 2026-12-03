@@ -49,6 +49,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import test_ir
 
 import fast_link
 
@@ -360,7 +361,7 @@ def _i1_failures(tmp_path: Path, compiler: str) -> dict[str, list[str]]:
     proc = subprocess.run([str(binary), str(src), "-o", str(ll)], cwd=tmp_path, env=env,
                           capture_output=True, text=True, timeout=300)
     assert proc.returncode == 0, f"{compiler}: {proc.stderr}"
-    text = ll.read_text()
+    text = test_ir.without_debug(ll.read_text())
     failed = {f"{compiler}:{fn}": bad for fn, check in I1_ROWS.items()
               if (bad := check(_fn_body(text, fn)))}
     # The measured win: clang -O2 folds is_space's compares into one shifted
@@ -369,7 +370,7 @@ def _i1_failures(tmp_path: Path, compiler: str) -> dict[str, list[str]]:
     proc = subprocess.run(["clang", "-O2", "-S", "-emit-llvm", "--target=x86_64-unknown-linux-gnu",
                            str(ll), "-o", str(opt)], capture_output=True, text=True, timeout=120)
     assert proc.returncode == 0, proc.stderr
-    o2 = _fn_body(opt.read_text(), "is_space")
+    o2 = _fn_body(test_ir.without_debug(opt.read_text()), "is_space")
     if not re.search(r"lshr i\d+ -?\d+, ", o2) or "or i1" in o2:
         failed[f"{compiler}:is_space@O2"] = ["not a single bit test:\n" + o2]
     if failed:

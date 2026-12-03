@@ -79,7 +79,7 @@ def test_float_field_assign_ir_stores_field_width(ritz1_bin, tmp_path, elem, llv
         [str(ritz1_bin), str(src), "-o", str(ll)], capture_output=True, text=True
     )
     assert proc.returncode == 0, proc.stderr[-2000:]
-    text = ll.read_text()
+    text = test_ir.without_debug(ll.read_text())
     for name in FNS:
         body = _fn_ir(text, name)
         # The store into the `x` field's GEP (`getelementptr %P, ..., i32 0`)

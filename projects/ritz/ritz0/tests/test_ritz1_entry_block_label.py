@@ -101,7 +101,7 @@ def test_dead_merge_after_returning_arms_is_unreachable(ritz1_bin, tmp_path):
         timeout=300,
     )
     assert proc.returncode == 0 and ll.exists(), (proc.stdout + proc.stderr)[-2000:]
-    bodies = _fn_bodies(ll.read_text())
+    bodies = _fn_bodies(test_ir.without_debug(ll.read_text()))
     checked = []
     for name, body in bodies.items():
         if not (name == "d_fn" or name.endswith("d_m")):

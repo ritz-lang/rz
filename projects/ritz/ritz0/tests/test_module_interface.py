@@ -31,6 +31,7 @@ from pathlib import Path
 
 import fast_link
 import pytest
+import test_ir
 
 RITZ0_DIR = Path(__file__).resolve().parents[1]
 RITZ_DIR = RITZ0_DIR.parent
@@ -492,7 +493,12 @@ class TestRitz1Compiler:
         assert old in LIB
         lib.write_text(LIB.replace(old, new))
         _ritz1(main, tmp_path / "after.ll")
-        assert (tmp_path / "after.ll").read_text() == (tmp_path / "before.ll").read_text()
+        # The instructions ignore the import's body; a line moved there moves
+        # the debug record of a generic instance the importer emits, so the
+        # comparison is metadata-free.
+        after = test_ir.without_debug((tmp_path / "after.ll").read_text())
+        before = test_ir.without_debug((tmp_path / "before.ll").read_text())
+        assert after == before
 
     def test_import_still_compiles_its_own_bodies(self, proj, store, tmp_path):
         """Stripping applies to imports only: lib's own .ll defines them."""
