@@ -24,7 +24,8 @@ import fs.syscall {
     sys_mkdir_at, sys_open_at, fs_dir_abs_path, sys_unlink, sys_rmdir,
     sys_rename, sys_getdents64, is_fs_fd, is_pipe_fd, is_pty_fd,
     fs_pty_get_flags, fs_pty_set_flags, fs_pty_set_fg, fs_pty_overruns,
-    fs_pty_winsize, fs_pty_set_winsize, fs_sync
+    fs_pty_winsize, fs_pty_set_winsize, fs_sync, sys_ftruncate, sys_link,
+    sys_set_modified, SetModified, sys_statfs, Statfs
 }
 import syscall.runtime.pipe { pipe_read_wait, pipe_write_wait, pipe_changed }
 import syscall.runtime.pty { pty_read_wait, pty_write_wait, pty_changed }
@@ -170,6 +171,14 @@ pub fn sys_mkdir_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
 fn at_fdcwd() -> i32
     0 - 100
 
+# utimensat(2)'s special tv_nsec values, Linux's: set the time to now, or
+# leave it as it is.
+const UTIME_NOW: i64 = 1073741823      # (1 << 30) - 1
+const UTIME_OMIT: i64 = 1073741822     # (1 << 30) - 2
+# AT_SYMLINK_NOFOLLOW: accepted, though the namespace has no symlinks to
+# refuse it, as open accepts O_NOFOLLOW.
+const AT_SYMLINK_NOFOLLOW: i32 = 256
+
 # The absolute path openat/mkdirat's dirfd names: the caller's cwd for
 # AT_FDCWD, else the directory fd's own path. Err(BadF) when dirfd is not an
 # open O_DIRECTORY fd of this process (fd 0-2 included: the console).
@@ -255,6 +264,81 @@ pub fn sys_rename_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         Err(e) => return e as i64
     match user_path(rdx, r10, @to_buf)
         Ok(to) => errno_rc(sys_rename(from, to))
+        Err(e) => e as i64
+
+# ftruncate(fd, length): Linux's number and ABI. The resize writes
+# the namespace, so it needs CAP_RIGHT_WRITE.
+pub fn sys_ftruncate_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    if not cap_process_has(current_pid(), CAP_TYPE_NAMESPACE, CAP_RIGHT_WRITE)
+        klog("[syscall] ftruncate denied (no namespace capability)\n")
+        return Errno.Perm as i64
+    sys_ftruncate(rdi as i32, rsi as i64)
+
+# link(from, from_len, to, to_len): both paths as bytes and length, as
+# rename's. A second name is a create, so it needs CAP_RIGHT_CREATE.
+pub fn sys_link_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    if not cap_process_has(current_pid(), CAP_TYPE_NAMESPACE, CAP_RIGHT_CREATE)
+        klog("[syscall] link denied (no namespace capability)\n")
+        return Errno.Perm as i64
+    var from_buf: [GOLIATH_PATH_MAX]u8
+    var to_buf: [GOLIATH_PATH_MAX]u8
+    let from: StrView = match user_path(rdi, rsi, @from_buf)
+        Ok(p) => p
+        Err(e) => return e as i64
+    match user_path(rdx, r10, @to_buf)
+        Ok(to) => errno_rc(sys_link(from, to))
+        Err(e) => e as i64
+
+# utimensat(dirfd, path, times, flags): Linux's number and ABI. Only
+# AT_FDCWD is accepted, since a path here is the caller's own, and a
+# namespace with no symlinks has nothing for AT_SYMLINK_NOFOLLOW to refuse.
+# `times` is two struct timespec (seconds, then nanoseconds); only the
+# modification time is stored. A null `times` is now.
+pub fn sys_utimensat_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    if not cap_process_has(current_pid(), CAP_TYPE_NAMESPACE, CAP_RIGHT_WRITE)
+        klog("[syscall] utimensat denied (no namespace capability)\n")
+        return Errno.Perm as i64
+    if rdi as i32 != at_fdcwd()
+        return Errno.BadF as i64
+    let flags: i32 = r10 as i32
+    if flags != 0 and flags != AT_SYMLINK_NOFOLLOW
+        return Errno.Inval as i64
+    var path_buf: [GOLIATH_PATH_MAX]u8
+    let path: StrView = match user_cstr(rsi, @path_buf)
+        Ok(p) => p
+        Err(e) => return e as i64
+    var when: SetModified = SetModified.Now
+    if rdx != 0
+        if uptr_check_read(rdx as *u8, 32) != 0
+            return Errno.Fault as i64
+        let msec: i64 = *(((rdx as *u8) + 16) as *i64)
+        let mnsec: i64 = *(((rdx as *u8) + 24) as *i64)
+        if mnsec == UTIME_OMIT
+            when = SetModified.Omit
+        else if mnsec != UTIME_NOW
+            if mnsec < 0 or mnsec >= 1000000000 or msec < 0
+                return Errno.Inval as i64
+            if msec > (9223372036854775807 - mnsec) / 1000000000
+                return Errno.Inval as i64
+            when = SetModified.At(msec * 1000000000 + mnsec)
+    errno_rc(sys_set_modified(path, when))
+
+# statfs(path, path_len, *Statfs): Linux's number, the path as bytes and
+# length as stat's, and Linux's struct statfs. Reading needs READ.
+pub fn sys_statfs_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    if not cap_process_has(current_pid(), CAP_TYPE_NAMESPACE, CAP_RIGHT_READ)
+        klog("[syscall] statfs denied (no namespace capability)\n")
+        return Errno.Perm as i64
+    var path_buf: [GOLIATH_PATH_MAX]u8
+    let path: StrView = match user_path(rdi, rsi, @path_buf)
+        Ok(p) => p
+        Err(e) => return e as i64
+    if uptr_check_write(rdx as *u8, sizeof(Statfs) as u64) != 0
+        return Errno.Fault as i64
+    match sys_statfs(path)
+        Ok(st) =>
+            *(rdx as *Statfs) = st
+            0
         Err(e) => e as i64
 
 # write(fd, buf, count), also debug_print: Linux/POSIX write convention.

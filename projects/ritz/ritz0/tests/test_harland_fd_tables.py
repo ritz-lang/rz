@@ -395,6 +395,36 @@ pub fn kfs_is_durable(path: StrView) -> bool
 pub fn kfs_commit_durable(path: StrView, data: Span<u8>, mode: WriteMode, excl: bool) -> Result<(), Errno>
     ns_stub_write(path, data.ptr, data.len as u64)
     Ok(())
+
+# The stub keeps no times and links nothing: the tests that use this tree
+# are about fd tables, so utimensat/link are NoEnt and statfs is empty.
+pub fn kfs_clock() -> u64
+    0
+
+pub fn kfs_link(from: StrView, to: StrView) -> Result<(), Errno>
+    Err(Errno.NoEnt)
+
+pub fn kfs_set_modified(path: StrView, modified: u64) -> Result<(), Errno>
+    Err(Errno.NoEnt)
+
+pub fn kfs_check(path: StrView) -> Result<(), Errno>
+    Ok(())
+
+pub struct KfsSpace
+    fs_type: i64
+    block_size: i64
+    fragment_size: i64
+    blocks: i64
+    free: i64
+    available: i64
+    files: i64
+    files_free: i64
+
+pub fn kfs_space(path: StrView) -> Result<KfsSpace, Errno>
+    Ok(KfsSpace {
+        fs_type: 0, block_size: 4096, fragment_size: 4096,
+        blocks: 0, free: 0, available: 0, files: 0, files_free: 0
+    })
 """
 
 # fs/dirent.ritz's records come from goliath (harland/test/test_dirent.ritz

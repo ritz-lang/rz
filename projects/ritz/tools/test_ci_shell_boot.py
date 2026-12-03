@@ -207,6 +207,15 @@ REPLIES = {
     "cat /tmp/sortb": "b\n",
     "sort /tmp/sorta /tmp/sortb": "a\nb\n",
     "cat /tmp/sorted": "a\n",
+    # ftruncate, utimensat, link and statfs through their coreutils: the
+    # writes pass on the absence of an error, the reads and df have answers.
+    "cat /tmp/trunc-check": "ab\n",
+    "wc /tmp/trunc-check": "0 1 5 /tmp/trunc-check\n",
+    "cat /tmp/link-dst": "linked\n",
+    "/bin/ln -s /tmp/link-src /tmp/link-sym":
+        "ln: /tmp/link-sym: Function not implemented\n",
+    "/bin/df": "Filesystem 1K-blocks Used Available Use% Mounted on\n"
+               "goliath 1024 0 1024 0% /\n",
     # `rz` on Harland (AGAST #5110, #5126). The fixture workspace is staged
     # by the boot script; the cd into it needs no reply (an error would be
     # `cd:`). The guest builds and runs its hello package with the image's
@@ -229,10 +238,11 @@ REPLIES = {
 }
 # tty_session()'s commands (#4254), kept apart so the wrong-answer cases above
 # stay one per SESSION command. `echo $?` is a list because SESSION asks it
-# twice (build and run, both 0) before tty_session asks it twice (both 130).
+# three times (df, build and run, all 0) before tty_session asks it twice
+# (both 130).
 TTY_REPLIES = {
     "echo abc": "abc\n",
-    "echo $?": ["0\n", "0\n", "130\n", "130\n"],
+    "echo $?": ["0\n", "0\n", "0\n", "130\n", "130\n"],
     "echo still-here": "still-here\n",
 }
 TTY_PASSES = (

@@ -33,10 +33,11 @@
 # Harland variants too
 # (AGAST #4959, #5094; Harland has no users, so chmod only checks the path
 # exists). remove_dir_all walks with the portable DirIter and removes with
-# portable unlink / rmdir, so it runs on both. link, symlink and set_times
-# rest on syscalls Harland's kernel does not have: there they are
-# Err(NoSys). creation_mask is 0 there: Harland has no permission bits to
-# mask.
+# portable unlink / rmdir, so it runs on both. set_times stores the modified
+# time there, hard_link gives a file a second name, and fs_space reports the
+# namespace's space; symlink stays Err(NoSys): Harland's namespace
+# has no symbolic links. creation_mask is 0 there: Harland has no permission
+# bits to mask.
 # Harland has no symlinks, so there lstat is stat and is_symlink is false.
 # Harland's kernel takes absolute paths only, so there a relative path is
 # resolved against the working directory first (ritzlib.path path_absolute):
@@ -653,10 +654,23 @@ pub fn hard_link(existing: StrView, new_path: StrView) -> Result<(), Errno>
         return Err(errno_from_raw(terr))
     fs_done(sys_link(@cfrom[0], @cto[0]))
 
-# Harland's kernel has no link(2): Err(NoSys).
+# Harland's link (86): both paths as bytes and length, each resolved
+# against the working directory first if relative. A file within one tree:
+# Err(Other(18)) (EXDEV) between /var and the rest. Both names share one
+# blob, as a hard link shares an inode.
 [[target_os = "harland"]]
 pub fn hard_link(existing: StrView, new_path: StrView) -> Result<(), Errno>
-    Err(Errno.NoSys)
+    if not existing.starts_with("/")
+        let abs: String = path_absolute(existing)?
+        return hard_link(abs.as_view(), new_path)
+    if not new_path.starts_with("/")
+        let abs: String = path_absolute(new_path)?
+        return hard_link(existing, abs.as_view())
+    if existing.len >= FS_PATH_MAX or new_path.len >= FS_PATH_MAX
+        return Err(errno_from_raw(FS_ENAMETOOLONG))
+    let rc: i64 = syscall4(SYS_LINK, existing.ptr as i64, existing.len,
+        new_path.ptr as i64, new_path.len)
+    fs_done(rc as i32)
 
 # A creation mask that masks nothing.
 const NO_MASK: i32 = 0
@@ -766,7 +780,6 @@ pub enum FileTime
     At(i64)
 
 # Fill one utimensat(2) timespec slot (two i64s at `ts`) from `t`.
-[[target_os = "linux"]]
 fn fs_timespec(t: FileTime, ts: @&[2]i64)
     match t
         Now =>
@@ -779,10 +792,8 @@ fn fs_timespec(t: FileTime, ts: @&[2]i64)
             ts[0] = ns / 1000000000
             ts[1] = ns % 1000000000
 
-# Set the access and modification times of `path` (utimensat(2), following
-# symlinks). `touch` is set_times(path, FileTime.Now, FileTime.Now).
-[[target_os = "linux"]]
-pub fn set_times(path: StrView, atime: FileTime, mtime: FileTime) -> Result<(), Errno>
+# utimensat(2) for `path`, which is absolute on Harland.
+fn fs_set_times(path: StrView, atime: FileTime, mtime: FileTime) -> Result<(), Errno>
     var cpath: [4096]u8
     let perr: i32 = fs_path_cstr(path, @cpath[0])
     if perr != 0
@@ -798,11 +809,21 @@ pub fn set_times(path: StrView, atime: FileTime, mtime: FileTime) -> Result<(), 
     times[3] = m[1]
     fs_done(sys_utimensat(at_fdcwd(), @cpath[0], @times[0], 0))
 
-# Harland's kernel has no utimensat(2): Err(NoSys). A write
-# still stamps a file's mtime there.
+# Set the access and modification times of `path` (utimensat(2), following
+# symlinks). `touch` is set_times(path, FileTime.Now, FileTime.Now).
+[[target_os = "linux"]]
+pub fn set_times(path: StrView, atime: FileTime, mtime: FileTime) -> Result<(), Errno>
+    fs_set_times(path, atime, mtime)
+
+# Harland's utimensat (280) keeps the modified time per entry and has
+# no access time, so `atime` changes nothing there; a relative path is
+# resolved against the working directory first.
 [[target_os = "harland"]]
 pub fn set_times(path: StrView, atime: FileTime, mtime: FileTime) -> Result<(), Errno>
-    Err(Errno.NoSys)
+    if not path.starts_with("/")
+        let abs: String = path_absolute(path)?
+        return fs_set_times(abs.as_view(), atime, mtime)
+    fs_set_times(path, atime, mtime)
 
 # ============================================================================
 # Birth time and file system space
@@ -890,10 +911,26 @@ pub fn fs_space(path: StrView) -> Result<FsSpace, Errno>
         files: raw[5], files_free: raw[6]
     })
 
-# Harland has no statfs: Err(NoSys).
+# Harland's statfs (137): the path as bytes and length, resolved
+# against the working directory first if relative, and the same fifteen
+# i64s. The kernel counts the persistent tree's device or the runtime tree's
+# heap and blob store.
 [[target_os = "harland"]]
 pub fn fs_space(path: StrView) -> Result<FsSpace, Errno>
-    Err(Errno.NoSys)
+    if not path.starts_with("/")
+        let abs: String = path_absolute(path)?
+        return fs_space(abs.as_view())
+    if path.len >= FS_PATH_MAX
+        return Err(errno_from_raw(FS_ENAMETOOLONG))
+    var raw: [15]i64
+    let ret: i32 = syscall3(SYS_STATFS, path.ptr as i64, path.len, @raw[0] as i64) as i32
+    if ret < 0
+        return Err(errno_from_raw(ret))
+    Ok(FsSpace {
+        fs_type: raw[0], block_size: raw[1], fragment_size: raw[9],
+        blocks: raw[2], free: raw[3], available: raw[4],
+        files: raw[5], files_free: raw[6]
+    })
 
 # ============================================================================
 # Directory Iteration

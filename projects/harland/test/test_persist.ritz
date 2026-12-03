@@ -23,7 +23,7 @@ import goliath.error { ErrorCode }
 import syscall.errno { Errno }
 import fs.vfs { O_WRONLY, O_CREAT, O_TRUNC, O_EXCL, O_SYNC }
 import fs.open_plan { WriteMode, OpenPlan, open_plan }
-import fs.persist { Persist, SaveGate, FileCommit, RemoveKind, persist_new, persist_save, persist_flush_pending, persist_commit, persist_commit_durable, persist_mkdir, persist_mkdir_mode, persist_remove, remove_entry, persist_rename, rename_entry }
+import fs.persist { Persist, SaveGate, FileCommit, RemoveKind, persist_new, persist_save, persist_flush_pending, persist_commit, persist_commit_durable, persist_mkdir, persist_mkdir_mode, persist_remove, remove_entry, persist_rename, rename_entry, link_entry, persist_link, set_modified_entry, persist_set_modified }
 import fs.route { Route, Tree, route, route_is_var, route_is_sys, TMP_DIR, TMP_MODE }
 
 # ============================================================================
@@ -626,6 +626,112 @@ fn test_persist_rename_is_owed_a_save() -> i32
     assert errno_is(persist_rename(@p, "/f", "/g"), Errno.Io)
     assert reads(@(*r).ns, "/f", "data")
     assert not namespace_exists(@(*r).ns, "/g")
+    assert not p.pending
+    rig_end(r)
+    0
+
+# ============================================================================
+# Hard links and modified times
+# ============================================================================
+
+# link_entry gives a file a second name in either tree: both read the same
+# bytes and report the same size, mode and modified time. A directory, a
+# taken name, a missing source and a missing target directory are refused.
+[[test]]
+fn test_link_entry_names_and_refuses() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    let bytes: Span<u8> = span_from_strview("shared")
+    assert namespace_mkdir(@ns, "/d") == ErrorCode.Ok
+    assert namespace_write_mode(@ns, "/d/f", @bytes, 384, 42) == ErrorCode.Ok
+    assert link_entry(@ns, "/d/f", "/d/g").is_ok()
+    assert reads(@ns, "/d/f", "shared")
+    assert reads(@ns, "/d/g", "shared")
+    match namespace_stat(@ns, "/d/g")
+        Ok(st) =>
+            assert st.size == 6
+            assert st.mode == 384 and st.modified == 42
+        Err(_) => return 1
+    assert errno_is(link_entry(@ns, "/d", "/d/h"), Errno.Perm)
+    assert errno_is(link_entry(@ns, "/d/f", "/d/g"), Errno.Exist)
+    assert errno_is(link_entry(@ns, "/gone", "/d/h"), Errno.NoEnt)
+    assert errno_is(link_entry(@ns, "/d/f", "/nodir/h"), Errno.NoEnt)
+    assert not namespace_exists(@ns, "/d/h")
+    memory_store_free(@store)
+    0
+
+# set_modified_entry rewrites a file with a new modified time through the
+# namespace, keeping its bytes and mode. A directory and a missing path are
+# refused.
+[[test]]
+fn test_set_modified_entry_changes_only_the_time() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    let bytes: Span<u8> = span_from_strview("data")
+    assert namespace_mkdir(@ns, "/d") == ErrorCode.Ok
+    assert namespace_write_mode(@ns, "/f", @bytes, 384, 42) == ErrorCode.Ok
+    assert set_modified_entry(@ns, "/f", 99).is_ok()
+    assert reads(@ns, "/f", "data")
+    match namespace_stat(@ns, "/f")
+        Ok(st) =>
+            assert st.size == 4
+            assert st.modified == 99 and st.mode == 384
+        Err(_) => return 1
+    assert errno_is(set_modified_entry(@ns, "/d", 99), Errno.IsDir)
+    assert errno_is(set_modified_entry(@ns, "/gone", 99), Errno.NoEnt)
+    memory_store_free(@store)
+    0
+
+# A link in the subtree is a plain commit: both names read at once, the save
+# owed, and the next image holds both. A refused link changes nothing and
+# owes nothing; under fault-persist it fails EIO.
+[[test]]
+fn test_persist_link_is_owed_a_save() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = rig_persist(r)
+    assert plain(@p, "/f", "data").is_ok()
+    assert persist_save(@p).is_ok()
+    assert persist_link(@p, "/f", "/g").is_ok()
+    assert reads(@(*r).ns, "/f", "data")
+    assert reads(@(*r).ns, "/g", "data")
+    assert p.pending
+    assert persist_flush_pending(@p).is_ok()
+    assert image_reads(@(*r).dev, "/g", "data")
+    assert errno_is(persist_link(@p, "/f", "/g"), Errno.Exist)
+    assert not p.pending
+    assert errno_is(persist_link(@p, "/gone", "/h"), Errno.NoEnt)
+    assert not p.pending
+    p.fault_persist = true
+    assert errno_is(persist_link(@p, "/f", "/h"), Errno.Io)
+    assert not namespace_exists(@(*r).ns, "/h")
+    assert not p.pending
+    rig_end(r)
+    0
+
+# A modified-time change in the subtree is a plain commit: the file's bytes
+# are unchanged, the new time is live, the save owed and the image holds the
+# bytes. A refusal and fault-persist change nothing and owe nothing.
+[[test]]
+fn test_persist_set_modified_is_owed_a_save() -> i32
+    var rig: Rig = rig_new()
+    let r: *Rig = rig_wire(@rig)
+    var p: Persist = rig_persist(r)
+    assert plain(@p, "/f", "data").is_ok()
+    assert persist_save(@p).is_ok()
+    assert persist_set_modified(@p, "/f", 99).is_ok()
+    assert reads(@(*r).ns, "/f", "data")
+    match namespace_stat(@(*r).ns, "/f")
+        Ok(st) =>
+            assert st.modified == 99
+        Err(_) => return 1
+    assert p.pending
+    assert persist_flush_pending(@p).is_ok()
+    assert image_reads(@(*r).dev, "/f", "data")
+    assert errno_is(persist_set_modified(@p, "/gone", 7), Errno.NoEnt)
+    assert not p.pending
+    p.fault_persist = true
+    assert errno_is(persist_set_modified(@p, "/f", 7), Errno.Io)
     assert not p.pending
     rig_end(r)
     0

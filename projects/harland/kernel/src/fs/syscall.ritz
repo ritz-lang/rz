@@ -21,7 +21,7 @@ import tty.pty {
 import tty.ldisc { TTY_FG_NONE, TTY_FG_CHILDREN, TTY_FG_PID }
 import ritzlib.span { Span }
 import syscall.errno { Errno }
-import fs.kfs { KFS_OK, kfs_get, kfs_ns_for, kfs_local, kfs_is_persist, kfs_is_durable, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_persist_mkdir_mode, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_save, kfs_save_later }
+import fs.kfs { KFS_OK, kfs_get, kfs_ns_for, kfs_local, kfs_is_persist, kfs_is_durable, kfs_check, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_persist_mkdir_mode, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_save, kfs_save_later, kfs_clock, kfs_link, kfs_set_modified, kfs_space, KfsSpace }
 import fs.open_plan { WriteMode, OpenPlan, open_plan }
 import fs.wcommit { commit_size, commit_merge }
 import fs.stat { Stat, stat_of_entry, stat_console, stat_pipe, stat_pty }
@@ -1140,6 +1140,209 @@ pub fn sys_rename(from: StrView, to: StrView) -> Result<(), Errno>
     if kfs_get() == 0 as *Namespace
         return Err(Errno.Inval)
     fs_removed(from, kfs_rename(from, to))
+
+# ============================================================================
+# sys_ftruncate - Resize an open file
+# ============================================================================
+#
+# kfs keeps a whole file per commit, so a resize is a rewrite: the bytes the
+# fd sees (its pending write run merged into the blob it opened) cut to
+# `length`, or extended with zeros, through the fd's path as close would
+# write it. The fd then refers to the new blob at the new size, and a later
+# close writes nothing.
+
+# Resize the file open at `fd` to `length` bytes: 0, or an Errno.
+pub fn sys_ftruncate(fd: i32, length: i64) -> i64
+    let f: *FsFile = fs_file(fs_current_proc(), fd)
+    if f == 0 as *FsFile
+        return Errno.BadF as i64
+    if (*f).dir
+        return Errno.IsDir as i64
+    if length < 0
+        return Errno.Inval as i64
+    # A resize needs the fd open for writing, which is also what keeps the
+    # path a commit writes through.
+    let flags: i32 = (*f).flags
+    if (flags & O_WRONLY) == 0 and (flags & O_RDWR) == 0
+        return Errno.Inval as i64
+    if (*f).path == 0 as *u8
+        return Errno.Inval as i64
+
+    # The fd's bytes as it sees them, with any pending write run merged in.
+    var current: Span<u8> = span_from_ptr<u8>((*f).data_ptr, (*f).size as i64)
+    var merged: *u8 = 0 as *u8
+    if (*f).wbuf != 0 as *u8 and (*f).wbuf_size > 0
+        let pending: Span<u8> = span_from_ptr<u8>((*f).wbuf, (*f).wbuf_size as i64)
+        match fs_commit_bytes(current, pending, (*f).wbuf_pos)
+            Ok(c) =>
+                current = c.bytes
+                merged = c.owned
+            Err(e) =>
+                return e as i64
+
+    let want: u64 = length as u64
+    let have: u64 = current.len as u64
+    var target: Span<u8> = current
+    var grown: *u8 = 0 as *u8
+    if want < have
+        target = span_from_ptr<u8>(current.ptr, length)
+    else if want > have
+        let buf: *u8 = kalloc(want)
+        if buf == 0 as *u8
+            if merged != 0 as *u8
+                kfree(merged)
+            return Errno.NoMem as i64
+        var i: u64 = 0
+        while i < have
+            *(buf + i) = *(current.ptr + i)
+            i = i + 1
+        while i < want
+            *(buf + i) = 0
+            i = i + 1
+        grown = buf
+        target = span_from_ptr<u8>(buf, length)
+
+    let rc: i64 = fs_commit_to_path(f, target) as i64
+    if merged != 0 as *u8
+        kfree(merged)
+    if grown != 0 as *u8
+        kfree(grown)
+    if rc != 0
+        return rc
+
+    # The fd refers to the new blob now. Holding it before releasing the old
+    # one keeps the bytes data_ptr points at alive either side.
+    let ns: *Namespace = (*f).ns
+    let path: StrView = StrView { ptr: (*f).path, len: (*f).path_len as i64 }
+    let local: StrView = kfs_local(path)
+    let new_id: BlobId = namespace_resolve(ns, local)
+    if blob_id_is_zero(@new_id)
+        return Errno.NoEnt as i64
+    if not namespace_hold(ns, @new_id)
+        return Errno.NoEnt as i64
+    let old_id: BlobId = blob_id_copy(@(*f).blob_id)
+    let store: *MemoryBlobStore = namespace_store(ns)
+    (*f).blob_id = blob_id_copy(@new_id)
+    (*f).data_ptr = memory_store_get(store, @new_id)
+    (*f).size = want
+    (*f).meta = fs_open_meta(ns, local)
+    if not blob_id_is_zero(@old_id)
+        namespace_unhold(ns, @old_id)
+
+    # The path is at `length` now: close must neither truncate it again nor
+    # create it again, and its pending writes are part of the new blob.
+    if (*f).wbuf != 0 as *u8
+        kfree((*f).wbuf)
+    (*f).wbuf = 0 as *u8
+    (*f).wbuf_pos = 0
+    (*f).wbuf_size = 0
+    (*f).wbuf_cap = 0
+    if (flags & O_TRUNC) != 0
+        (*f).flags = flags ^ O_TRUNC
+    (*f).create = WriteMode.Keep
+    if kfs_is_persist(path) and not fs_is_sync(flags)
+        kfs_save_later()
+    0
+
+# ============================================================================
+# sys_link - A second name for a file
+# ============================================================================
+#
+# {from, to} as bytes and length, as rename's. A hard link changes both
+# trees' entries, so it needs CREATE by the rules mkdir follows; within one
+# tree as rename (Xdev between /var and the rest).
+
+pub fn sys_link(from: StrView, to: StrView) -> Result<(), Errno>
+    if route_is_sys(from) or route_is_sys(to)
+        return Err(Errno.Perm)
+    if kfs_get() == 0 as *Namespace
+        return Err(Errno.Inval)
+    let r: Result<(), Errno> = kfs_link(from, to)
+    if r.is_ok() and kfs_is_durable(to)
+        kfs_save_later()
+    r
+
+# ============================================================================
+# sys_set_modified - utimensat(2)
+# ============================================================================
+#
+# Harland's namespace keeps a modified time per entry, not an access time,
+# so only `times[1]` matters: `mtime` is Now for the next file-clock reading
+# or At for the caller's nanoseconds since the epoch. Omit leaves the file
+# as it is.
+
+# The modified time utimensat(2) asks for: now, a moment, or no change.
+pub enum SetModified
+    Now
+    At(i64)
+    Omit
+
+# Rewrite the file at `path` with `when` as its modified time: Ok, or an
+# Errno. A namespace has no access time, so utimensat's times[0] is ignored.
+pub fn sys_set_modified(path: StrView, when: SetModified) -> Result<(), Errno>
+    if route_is_sys(path)
+        return Err(Errno.Perm)
+    var changed: bool = true
+    let r: Result<(), Errno> = match when
+        SetModified.Now => kfs_set_modified(path, kfs_clock())
+        SetModified.At(ns) =>
+            if ns < 0
+                return Err(Errno.Inval)
+            kfs_set_modified(path, ns as u64)
+        SetModified.Omit =>
+            changed = false
+            kfs_check(path)
+    if changed and r.is_ok() and kfs_is_durable(path)
+        kfs_save_later()
+    r
+
+# ============================================================================
+# sys_statfs - The namespace's space
+# ============================================================================
+#
+# Linux's struct statfs, fifteen i64s (f_type through f_spare[4]), which
+# ritzlib.fs FsSpace reads. The counts are in f_frsize units.
+
+# statfs(2)'s record, as the kernel fills it: Linux's x86-64 layout.
+pub struct Statfs
+    fs_type: i64
+    block_size: i64
+    blocks: i64
+    free: i64
+    available: i64
+    files: i64
+    files_free: i64
+    fsid: i64
+    namelen: i64
+    fragment_size: i64
+    flags: i64
+    spare0: i64
+    spare1: i64
+    spare2: i64
+    spare3: i64
+
+# The space of the file system holding `path`: the record, or an Errno.
+pub fn sys_statfs(path: StrView) -> Result<Statfs, Errno>
+    if kfs_get() == 0 as *Namespace
+        return Err(Errno.Inval)
+    let space: KfsSpace = kfs_space(path)?
+    Ok(Statfs {
+        fs_type: space.fs_type,
+        block_size: space.block_size,
+        blocks: space.blocks,
+        free: space.free,
+        available: space.available,
+        files: space.files,
+        files_free: space.files_free,
+        fsid: 0,
+        namelen: 255,
+        fragment_size: space.fragment_size,
+        flags: 0,
+        spare0: 0,
+        spare1: 0,
+        spare2: 0,
+        spare3: 0
+    })
 
 # ============================================================================
 # fs_sync - Flush the persistent subtree to the storage device

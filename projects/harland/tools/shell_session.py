@@ -271,6 +271,31 @@ SESSION = [
      _no_error("rm:")),
     ("ls -1 /tmp", "the removed files are gone",
      lambda ls: not ({"sorted", "sorta", "sortb"} & _entries(ls))),
+    # The file-metadata syscalls behind coreutils: ftruncate,
+    # utimensat, link and statfs, exercised by truncate, touch, ln and df.
+    ("echo abc > /tmp/trunc-check", "echo writes the file truncate reads",
+     _no_error("rzsh:")),
+    ("/bin/truncate -s 2 /tmp/trunc-check", "truncate shrinks a file",
+     _no_error("truncate:")),
+    ("cat /tmp/trunc-check", "the truncated file keeps its first bytes",
+     _only("ab")),
+    ("/bin/truncate -s 5 /tmp/trunc-check", "truncate extends a file",
+     _no_error("truncate:")),
+    ("wc /tmp/trunc-check", "the extended file is five bytes",
+     lambda ls: any(line.split()[:3] == ["0", "1", "5"] for line in _listing(ls))),
+    ("/bin/touch /tmp/trunc-check", "touch sets an existing file's times",
+     _no_error("touch:")),
+    ("echo linked > /tmp/link-src", "echo writes the hard link's target",
+     _no_error("rzsh:")),
+    ("/bin/ln /tmp/link-src /tmp/link-dst", "ln gives the file a second name",
+     _no_error("ln:")),
+    ("cat /tmp/link-dst", "the hard link reads the same bytes", _only("linked")),
+    ("/bin/ln -s /tmp/link-src /tmp/link-sym", "ln -s reports NoSys: Harland has no symlinks",
+     lambda ls: any("Function not implemented" in line for line in ls)),
+    ("/bin/df", "df reports the namespace's space",
+     lambda ls: any("Mounted on" in line for line in _listing(ls))
+     and any(line.rstrip().endswith(" /") for line in _listing(ls))),
+    ("echo $?", "df exits 0", _only("0")),
     # `rz` on Harland (AGAST #5110, #5126): list, --help and --version run
     # natively, and so do build, run and clean, through the guest's own
     # ritz1_bootstrap -> rllvm -> rld. The fixture workspace is staged at
