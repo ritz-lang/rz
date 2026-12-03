@@ -23,7 +23,10 @@ rubout in rzsh's editor and in the kernel's cooked mode, Ctrl-C on a program
 blocked in read(0) and on one computing in a loop (`spin`), `$?` = 130 after
 each, and Ctrl-C at the prompt leaving rzsh alive. paste_session() pastes
 into a busy reader (#4831): 8 KiB arrives whole, and past the console's
-16 KiB queue the reader is told how much was dropped.
+16 KiB queue the reader is told how much was dropped. progress_session()
+runs the PROGRESS steps, if a boot fills them in (#5631): each waits for a
+long run's first result on the wire, kills it with Ctrl-C while the shell
+has not prompted, and checks the run exits 130.
 
 Every byte the guest sends is written to LOG. Each check prints one
 `PASS: ...` or `FAIL: ...` line. Exit status: 0 = every check passed;
@@ -327,6 +330,16 @@ SESSION = [
      lambda ls: "after-cat" in ls),
 ]
 
+# (command, needle, description): a progress step types the command, waits
+# for the first output line that contains `needle`, and proves that line
+# reached the serial while the run was still going. A live tool writes each
+# line as it produces it, so the line is on the wire with no prompt behind
+# it, and Ctrl-C then reports 130: the signal killed the process that
+# printed it. A tool that collected its output until the end prints nothing
+# here, and the step times out. Empty in the shell boot; the dev-box image,
+# which ships find, du and ls, fills it in.
+PROGRESS = []
+
 
 class Console:
     def __init__(self, conn: socket.socket, log):
@@ -359,6 +372,26 @@ class Console:
             if i >= 0:
                 out, self.buf = self.buf[: i + len(marker)], self.buf[i + len(marker):]
                 return out
+            if FATAL.search(self.buf) or time.monotonic() > deadline:
+                return None
+            if not self._recv():
+                return None
+
+    def expect_first(self, markers, timeout: float):
+        """Everything up to and including whichever of `markers` shows up
+        first, and that marker's index; None on a timeout, a hang-up or a
+        kernel panic/exception."""
+        deadline = time.monotonic() + timeout
+        while True:
+            best, at = -1, -1
+            for i, marker in enumerate(markers):
+                j = self.buf.find(marker)
+                if j >= 0 and (best < 0 or j < at):
+                    best, at = i, j
+            if best >= 0:
+                end = at + len(markers[best])
+                out, self.buf = self.buf[:end], self.buf[end:]
+                return best, out
             if FATAL.search(self.buf) or time.monotonic() > deadline:
                 return None
             if not self._recv():
@@ -488,6 +521,44 @@ def tty_session(con: "Console", timeout: float) -> int:
                  "Ctrl-C between tty_setattr and spawn does not kill rzsh; cat runs", out)
     con.type_line("unset RZSH_DEBUG_TTY_WINDOW")
     con.expect(PROMPT, timeout)
+    return fails
+
+
+def progress_session(con: "Console", timeout: float) -> int:
+    """Prove on the serial console that a long run prints before it ends.
+
+    Each PROGRESS step waits for the run's first result line, confirms the
+    shell has not prompted behind it (so the process that printed it is
+    still alive), kills it with Ctrl-C, and checks the status is 130.
+    Returns the number of failed checks."""
+    fails = 0
+    for cmd, needle, what in PROGRESS:
+        started = time.monotonic()
+        con.type_line(cmd)
+        hit = con.expect_first([needle, PROMPT], timeout)
+        if hit is None:
+            fails += _ok(False, f"`{cmd}`: {what}; no first line within {timeout:.0f}s", None)
+            con.type_bytes(b"\x03")
+            con.expect(PROMPT, timeout)
+            continue
+        which, out = hit
+        if which == 1:
+            fails += _ok(False, f"`{cmd}`: {what}; the run finished before it printed", out)
+            continue
+        if PROMPT in con.buf:
+            fails += _ok(False, f"`{cmd}`: {what}; the prompt was already behind it", out)
+            con.expect(PROMPT, timeout)
+            continue
+        printed = time.monotonic()
+        con.type_bytes(b"\x03")
+        killed = con.expect(PROMPT, timeout)
+        fails += _ok(killed is not None,
+                     f"`{cmd}`: {what}; first line {printed - started:.3f}s in, "
+                     f"Ctrl-C {time.monotonic() - printed:.3f}s later", killed)
+        con.type_line("echo $?")
+        status = con.expect(PROMPT, timeout)
+        fails += _ok(status is not None and "130" in _lines(status[: -len(PROMPT)]),
+                     f"`{cmd}`: the interrupted run exits 130", status)
     return fails
 
 
@@ -895,6 +966,8 @@ def main(argv: list[str]) -> int:
                 if tty_session(con, timeout):
                     rc = 1
                 if paste_session(con, timeout):
+                    rc = 1
+                if PROGRESS and progress_session(con, timeout):
                     rc = 1
             con.type_line("exit")
             tail = con.drain(timeout)

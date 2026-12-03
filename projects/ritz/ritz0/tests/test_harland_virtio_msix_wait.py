@@ -167,7 +167,7 @@ fn main() -> i32
     0
 """
 
-INPUT_REAL = ["drivers/virtio/input.ritz"] + [r for r in REAL if r != "drivers/virtio/blk.ritz"]
+INPUT_REAL = ["drivers/virtio/input.ritz", "drivers/input/console.ritz"] + [r for r in REAL if r != "drivers/virtio/blk.ritz"]
 
 
 def test_blk_request_sleeps_on_its_msix_vector(tmp_path):
