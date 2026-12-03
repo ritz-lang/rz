@@ -22,21 +22,21 @@
 import klog { klog }
 import serial { StrView }
 import arch.x86_64.tsc { time_ns }
-import mm.heap { kalloc, kfree }
+import mm.heap { kalloc, kfree, heap_get_free }
 import drivers.virtio.blk { VirtioBlkDevice, virtio_blk_read, virtio_blk_write, virtio_blk_flush }
 import io { disable_interrupts, enable_interrupts }
 import syscall.errno { Errno }
 import ritzlib.span { Span, span_from_ptr }
 import ritzlib.fmt.digits { fmt_u64_into }
 import ritzlib.memory { Allocator }
-import goliath.blob_store { MemoryBlobStore, memory_store_new_in, memory_store_count }
-import goliath.namespace { Namespace, namespace_new, namespace_exists, namespace_read, namespace_write, namespace_write_at, namespace_write_mode, namespace_write_borrowed, namespace_mkdir, namespace_mkdir_mode, namespace_list, namespace_max_modified }
+import goliath.blob_store { MemoryBlobStore, memory_store_new_in, memory_store_count, memory_store_total_size, memory_store_capacity }
+import goliath.namespace { Namespace, namespace_new, namespace_exists, namespace_read, namespace_write, namespace_write_at, namespace_write_mode, namespace_write_borrowed, namespace_mkdir, namespace_mkdir_mode, namespace_list, namespace_max_modified, namespace_store }
 import goliath.block_store { BlockDevice }
 import ritzlib.result
 import ritzlib.option
 pub import fs.persist { kfs_errno }
 import fs.open_plan { WriteMode }
-import fs.persist { persist_checked, Persist, SaveGate, FileCommit, RemoveKind, persist_new, persist_save, persist_flush_pending, persist_commit, persist_commit_durable, persist_mkdir, persist_mkdir_mode, persist_remove, remove_entry, persist_rename, rename_entry }
+import fs.persist { persist_checked, Persist, SaveGate, FileCommit, RemoveKind, persist_new, persist_save, persist_flush_pending, persist_commit, persist_commit_durable, persist_mkdir, persist_mkdir_mode, persist_remove, remove_entry, persist_rename, rename_entry, link_entry, persist_link, set_modified_entry, persist_set_modified }
 import fs.route { Tree, route, route_is_var, TMP_DIR, TMP_MODE }
 import fs.storage_claim { StorageClaim, storage_claim, storage_claimed }
 import goliath.dir_entry { NsEntry }
@@ -453,6 +453,127 @@ pub fn kfs_rename(from: StrView, to: StrView) -> Result<(), Errno>
     if not durable
         return rename_entry(kfs_get(), from, to)
     persist_rename(@g_kfs_persist, kfs_local(from), kfs_local(to))
+
+# ============================================================================
+# link, utimensat and statfs
+# ============================================================================
+#
+# The namespace stores a whole file per commit: a second name is a second
+# entry on the same content-addressed blob, and a new modified time is the
+# same bytes written back with the time the caller gave. Both are changes to
+# one tree, as rename is: /var and below in the persistent subtree (owed a
+# save), anywhere else in the runtime tree.
+
+# Give the file at `from` a second name `to` (link(2)): in one tree, Xdev
+# across the two as rename. Perm for a directory, Exist for a taken name,
+# NoEnt for a missing source.
+pub fn kfs_link(from: StrView, to: StrView) -> Result<(), Errno>
+    let durable: bool = kfs_is_durable(from)
+    if durable != kfs_is_durable(to)
+        return Err(Errno.Xdev)
+    if not durable
+        return link_entry(kfs_get(), from, to)
+    persist_link(@g_kfs_persist, kfs_local(from), kfs_local(to))
+
+# Rewrite the file at `path` with `modified` as its modified time
+# (utimensat(2)), keeping its bytes and mode. IsDir for a directory, NoEnt
+# when it is missing.
+pub fn kfs_set_modified(path: StrView, modified: u64) -> Result<(), Errno>
+    if not kfs_is_durable(path)
+        let ns: *Namespace = kfs_get()
+        if ns == 0 as *Namespace
+            return Err(Errno.Inval)
+        return set_modified_entry(ns, path, modified)
+    persist_set_modified(@g_kfs_persist, kfs_local(path), modified)
+
+# Whether `path` names an entry: utimensat's UTIME_OMIT changes nothing but
+# still fails for a missing path, as stat does.
+pub fn kfs_check(path: StrView) -> Result<(), Errno>
+    let ns: *Namespace = kfs_ns_for(path)
+    if ns == 0 as *Namespace
+        return Err(Errno.Inval)
+    match namespace_stat(ns, kfs_local(path))
+        Ok(_) => Ok(())
+        Err(code) => persist_checked(code)
+
+# The space of a file system, as statfs(2) reports it. Counts are in units
+# of `fragment_size` bytes.
+pub struct KfsSpace
+    fs_type: i64
+    block_size: i64
+    fragment_size: i64
+    blocks: i64
+    free: i64
+    available: i64
+    files: i64
+    files_free: i64
+
+# statfs's f_type for the namespace: a private magic, "goli".
+const KFS_SPACE_MAGIC: i64 = 0x676f6c69
+# The unit statfs counts in, and the transfer size it reports: one page.
+const KFS_SPACE_UNIT: u64 = 4096
+
+# `bytes` in whole KFS_SPACE_UNIT blocks.
+fn space_units(bytes: u64) -> u64
+    (bytes + KFS_SPACE_UNIT - 1) / KFS_SPACE_UNIT
+
+# A blob store's slots: how many there are, and how many are free.
+struct StoreFiles
+    files: i64
+    free: i64
+
+fn store_files(store: *MemoryBlobStore) -> StoreFiles
+    let capacity: i64 = memory_store_capacity(store) as i64
+    let used: i64 = memory_store_count(store) as i64
+    StoreFiles { files: capacity, free: capacity - used }
+
+# The space of the runtime tree: the blobs it holds as used, and the heap
+# that backs them as the whole. Without a storage device this is what df
+# reports for the namespace.
+fn runtime_space(store: *MemoryBlobStore) -> KfsSpace
+    let used: u64 = memory_store_total_size(store)
+    let free: u64 = heap_get_free()
+    let files: StoreFiles = store_files(store)
+    KfsSpace {
+        fs_type: KFS_SPACE_MAGIC,
+        block_size: KFS_SPACE_UNIT as i64,
+        fragment_size: KFS_SPACE_UNIT as i64,
+        blocks: space_units(used + free) as i64,
+        free: (free / KFS_SPACE_UNIT) as i64,
+        available: (free / KFS_SPACE_UNIT) as i64,
+        files: files.files,
+        files_free: files.free
+    }
+
+# The space of the persistent subtree: the storage device's sectors as the
+# whole, and the bytes the subtree's blobs hold as used.
+fn persistent_space() -> KfsSpace
+    let total: u64 = g_kfs_dev.sectors * 512
+    let blocks: u64 = total / KFS_SPACE_UNIT
+    let used: u64 = space_units(memory_store_total_size(@g_kfs_pstore))
+    var free: u64 = 0
+    if blocks > used
+        free = blocks - used
+    let files: StoreFiles = store_files(@g_kfs_pstore)
+    KfsSpace {
+        fs_type: KFS_SPACE_MAGIC,
+        block_size: KFS_SPACE_UNIT as i64,
+        fragment_size: KFS_SPACE_UNIT as i64,
+        blocks: blocks as i64,
+        free: free as i64,
+        available: free as i64,
+        files: files.files,
+        files_free: files.free
+    }
+
+# The space of the file system holding `path` (statfs(2)): the persistent
+# subtree's device for /var and below, else the runtime tree. Err when
+# `path` is not there, as stat's.
+pub fn kfs_space(path: StrView) -> Result<KfsSpace, Errno>
+    kfs_check(path)?
+    if kfs_is_durable(path)
+        return Ok(persistent_space())
+    Ok(runtime_space(namespace_store(kfs_ns_for(path))))
 
 # ============================================================================
 # Boot record

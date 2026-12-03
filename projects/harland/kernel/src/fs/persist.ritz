@@ -30,7 +30,7 @@ import ritzlib.result
 import ritzlib.option
 import syscall.errno { Errno }
 import fs.open_plan { WriteMode }
-import goliath.namespace { Namespace, NsStat, namespace_exists, namespace_stat, namespace_read, namespace_write_at, namespace_write_mode, namespace_mkdir, namespace_mkdir_mode, namespace_delete, namespace_fork, namespace_adopt, namespace_drop }
+import goliath.namespace { Namespace, NsStat, namespace_exists, namespace_stat, namespace_read, namespace_write_at, namespace_write_mode, namespace_mkdir, namespace_mkdir_mode, namespace_delete, namespace_fork, namespace_adopt, namespace_drop, namespace_link }
 import goliath.block_store { BlockDevice, block_store_save }
 import goliath.error { ErrorCode }
 
@@ -243,6 +243,51 @@ pub fn persist_rename(p: *Persist, from: StrView, to: StrView) -> Result<(), Err
     var r: Result<(), Errno> = Err(Errno.Io)
     if not (*p).fault_persist
         r = rename_entry((*p).ns, from, to)
+    if r.is_ok()
+        (*p).pending = true
+    gate_leave(@(*p).gate)
+    r
+
+# Give the file at `from` a second name at `to` in `ns`, either tree (link(2)):
+# PermissionDenied for a directory, AlreadyExists for a taken name,
+# NotFound for a missing `from` or `to`'s directory.
+pub fn link_entry(ns: *Namespace, from: StrView, to: StrView) -> Result<(), Errno>
+    match namespace_link(ns, from, to)
+        Ok(_) => Ok(())
+        Err(code) => persist_checked(code)
+
+# link_entry in the subtree, named now and owed a save. Nothing is owed when
+# the link is refused.
+pub fn persist_link(p: *Persist, from: StrView, to: StrView) -> Result<(), Errno>
+    gate_enter(@(*p).gate)?
+    var r: Result<(), Errno> = Err(Errno.Io)
+    if not (*p).fault_persist
+        r = link_entry((*p).ns, from, to)
+    if r.is_ok()
+        (*p).pending = true
+    gate_leave(@(*p).gate)
+    r
+
+# Rewrite the file at `path` in `ns` with `modified` as its modified time,
+# keeping its bytes and mode (utimensat(2)). kfs keeps a whole file
+# per commit, so the time is stored by writing the same bytes back. IsDir
+# for a directory, stat's Err when it is missing.
+pub fn set_modified_entry(ns: *Namespace, path: StrView, modified: u64) -> Result<(), Errno>
+    let st: NsStat = match namespace_stat(ns, path)
+        Ok(found) => found
+        Err(code) => return persist_checked(code)
+    if st.is_dir
+        return Err(Errno.IsDir)
+    let data: Span<u8> = namespace_read(ns, path)
+    persist_checked(namespace_write_at(ns, path, @data, modified))
+
+# set_modified_entry in the subtree, changed now and owed a save. Nothing is
+# owed when the rewrite is refused.
+pub fn persist_set_modified(p: *Persist, path: StrView, modified: u64) -> Result<(), Errno>
+    gate_enter(@(*p).gate)?
+    var r: Result<(), Errno> = Err(Errno.Io)
+    if not (*p).fault_persist
+        r = set_modified_entry((*p).ns, path, modified)
     if r.is_ok()
         (*p).pending = true
     gate_leave(@(*p).gate)

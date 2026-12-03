@@ -11,6 +11,10 @@ the record through a user pointer.
 
 The behaviour (mode, size and mtime through a real boot) is indium's
 stat_test, which tools/test_tier1_boot.sh requires on /tmp and /var.
+
+statfs's record is the same story: kernel/src/fs/syscall.ritz `Statfs` is
+Linux x86-64's fifteen i64s and ritzlib.fs reads them by index, so a field
+reordered or retyped breaks df silently.
 """
 
 import re
@@ -21,6 +25,13 @@ SYS = RITZ_ROOT / "ritzlib" / "sys.ritz"
 FD = RITZ_ROOT / "ritzlib" / "fd.ritz"
 FS = RITZ_ROOT / "ritzlib" / "fs.ritz"
 KERNEL_STAT = RITZ_ROOT.parent / "harland" / "kernel" / "src" / "fs" / "stat.ritz"
+KERNEL_SYSCALL = RITZ_ROOT.parent / "harland" / "kernel" / "src" / "fs" / "syscall.ritz"
+
+STATFS_FIELDS = [
+    "fs_type", "block_size", "blocks", "free", "available", "files",
+    "files_free", "fsid", "namelen", "fragment_size", "flags",
+    "spare0", "spare1", "spare2", "spare3",
+]
 
 SIZES = {"i64": 8, "i32": 4}
 
@@ -79,3 +90,21 @@ def test_stat_and_fd_stat_are_portable():
     assert "target_os" not in preceding_attr(FS, "pub fn stat(")
     assert re.search(r'\[\[target_os = "harland"\]\]\nfn fd_fstat\(', FD.read_text())
     assert re.search(r'\[\[target_os = "harland"\]\]\nfn fs_stat_impl\(', FS.read_text())
+
+
+def test_kernel_statfs_is_linux_struct_statfs():
+    """Fifteen i64s in Linux x86-64's order; ritzlib.fs reads them by index."""
+    fields = struct_fields(KERNEL_SYSCALL, "Statfs")
+    assert [name for name, _ in fields] == STATFS_FIELDS
+    assert all(ty == "i64" for _, ty in fields)
+
+
+def test_statfs_mirror_diff_sees_a_drifted_field(tmp_path):
+    """The list is not vacuous: a reordered field shows."""
+    drifted = tmp_path / "syscall.ritz"
+    drifted.write_text(
+        KERNEL_SYSCALL.read_text().replace(
+            "    blocks: i64\n    free: i64", "    free: i64\n    blocks: i64"
+        )
+    )
+    assert [n for n, _ in struct_fields(drifted, "Statfs")] != STATFS_FIELDS

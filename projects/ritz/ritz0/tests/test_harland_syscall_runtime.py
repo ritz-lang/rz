@@ -72,6 +72,10 @@ AREAS = {
         "sys_rename_handler",  # Rename (82), #4959
         "sys_openat_handler", "sys_mkdirat_handler",  # Openat (257), Mkdirat (258), #5234
         "at_base",
+        # Ftruncate (77), Link (86), Utimensat (280) and Statfs (137): the
+        # coreutils truncate/touch/ln/df syscalls.
+        "sys_ftruncate_handler", "sys_link_handler",
+        "sys_utimensat_handler", "sys_statfs_handler",
     ],
     "ipc": [
         "sys_channel_create_handler", "sys_ipc_send_handler", "sys_ipc_recv_handler",
@@ -286,8 +290,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # (98, #5300); 74 with FbEpoch (212, #5444); 76 with ResolverServe and
     # ResolverAttach (237, 238, #5130); 77 with ResolverNarrow (239, #5131);
     # 78 with SpawnTraced (99, #5493); 79 with TtyAttach (110, the session's
-    # input attachment).
-    assert len(regs) == 79, regs
+    # input attachment); 83 with Ftruncate, Link, Utimensat and Statfs
+    # (77, 86, 280, 137).
+    assert len(regs) == 83, regs
     for _, handler in regs:
         owner = [a for a, fns in AREAS.items() if handler in fns]
         assert len(owner) == 1, f"{handler} is defined in no area module"

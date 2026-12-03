@@ -107,6 +107,19 @@ ABI = {
     "TtyAttach": 110,
     # Rename (82, Linux's number): ritz1's atomic cache writes (#4959).
     "Rename": 82,
+    # Ftruncate (77, Linux's number): resize an open file (coreutils
+    # truncate). kfs keeps a whole file per commit, so the kernel rewrites it.
+    "Ftruncate": 77,
+    # Link (86, Linux's number): a second name for a file (coreutils
+    # ln). Both paths as bytes and length, as Rename's. There is no Symlink:
+    # Harland's namespace has no symbolic links.
+    "Link": 86,
+    # Utimensat (280, Linux's number and ABI): set a file's modified time
+    # (coreutils touch). A rewrite, since kfs stores mtime per entry.
+    "Utimensat": 280,
+    # Statfs (137, Linux's number): the namespace's space (coreutils
+    # df). Harland's ABI: path as bytes and length, then the record.
+    "Statfs": 137,
     "IpcSend": 30, "IpcRecv": 31, "IpcClose": 33,
     "CapGrant": 40, "CapRevoke": 41, "CapDerive": 42, "CapInfo": 43, "CapCheck": 44,
     "InputPoll": 50, "InputRead": 51,
@@ -196,6 +209,7 @@ DISPATCHED = {
     "Rmdir", "Unlink", "Pipe", "SpawnIo", "SpawnTraced", "PtyOpen", "TtyGetwinsize", "TtySetwinsize",
     "TtyAttach",
     "WaitNohang", "Kill", "Nanosleep", "ClockGettime", "ClockSettime", "Rename",
+    "Ftruncate", "Link", "Utimensat", "Statfs",
     "GetRandom", "Openat", "Mkdirat", "SysfsRegister",
     "PcmPlay", "ResolverServe", "ResolverAttach", "ResolverNarrow",
 }
