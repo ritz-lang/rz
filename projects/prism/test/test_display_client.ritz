@@ -1,0 +1,914 @@
+# Prism v2 display client: every command against a mock server, and every
+# server message's state transition.
+#
+# The mock server decodes what the client encoded, so a wrong opcode, field
+# order or state transition fails here rather than on a Harland display.
+
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import types.rect { Rect }
+import api.display_protocol {
+    ClientMessage, Configure, CreateBuffer, FrameCallback, Focus, GrabChord,
+    Key, Pointer, ServerMessage, SetAppId, SetLayer, Welcome, Role,
+    PROTOCOL_VERSION, ProtocolError,
+}
+import api.display_client {
+    BufferStatus, ClientError, DisplayClient, Phase, SurfaceSpec,
+}
+import test.support.mock_display_server { MockDisplayServer }
+
+# Connect and accept the Welcome, leaving `client` connected.
+[[test_helper]]
+fn handshake(client: @&DisplayClient, server: @&MockDisplayServer)
+    var out: [64]u8
+    let n: i64 = match client.connect(@out, PROTOCOL_VERSION)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "Connect encodes"
+            0
+    let all: [u8] = @out
+    server.receive(all[0..n])
+    match server.reply(ServerMessage.Welcome(Welcome { client_id: 9, seat: "seat0" }))
+        Ok(reply) =>
+            match client.receive(reply)
+                Ok(m) =>
+                    match m
+                        Welcome(_) => pass
+                        _ =>
+                            assert false, "Welcome completes the handshake"
+                Err(_) =>
+                    assert false, "Welcome decodes"
+        Err(_) =>
+            assert false, "Welcome encodes"
+
+# Hand `msg` to the client as the server would.
+fn deliver(client: @&DisplayClient, server: @&MockDisplayServer,
+           msg: ServerMessage) -> Result<ServerMessage, ClientError>
+    match server.reply(msg)
+        Ok(frame) => client.receive(frame)
+        Err(e) => Err(ClientError.Protocol(e))
+
+[[test]]
+fn test_handshake_records_the_client_id_and_seat() -> i32
+    var client = DisplayClient.new()
+    var server = MockDisplayServer.new()
+    match client.phase()
+        Phase.Disconnected => pass
+        _ =>
+            assert false, "a new client is disconnected"
+    handshake(@&client, @&server)
+    assert client.is_connected(), "Welcome completes the handshake"
+    assert client.client_id() == 9, "client id"
+    assert client.seat().eq("seat0"), "seat"
+    assert server.count() == 1, "Connect was the only frame"
+    match server.client_message(0)
+        Ok(m) =>
+            match m
+                Connect(c) =>
+                    assert c.version == PROTOCOL_VERSION, "the protocol version"
+                _ =>
+                    assert false, "a Connect"
+        Err(_) =>
+            assert false, "the first frame decodes"
+    0
+
+[[test]]
+fn test_create_surface_before_welcome_is_refused() -> i32
+    var client = DisplayClient.new()
+    var out: [64]u8
+    match client.create_surface(@out, SurfaceSpec.new("app", "title", Role.Toplevel, 10, 10))
+        Ok(_) =>
+            assert false, "no surface before Welcome"
+        Err(e) =>
+            match e
+                ClientError.NotConnected => pass
+                _ =>
+                    assert false, "NotConnected"
+    0
+
+[[test]]
+fn test_create_surface_allocates_an_id_and_sends_the_spec() -> i32
+    var client = DisplayClient.new()
+    var server = MockDisplayServer.new()
+    handshake(@&client, @&server)
+
+    var out: [256]u8
+    let created = match client.create_surface(@out, SurfaceSpec.new(
+        "org.ritz.term", "Term", Role.Layer, 800, 600))
+        Ok(c) => c
+        Err(_) =>
+            assert false, "CreateSurface encodes"
+            return 1
+    assert created.surface() == 1, "the first surface"
+    let all: [u8] = @out
+    server.receive(all[0..created.frame_len()])
+
+    assert client.surface_count() == 1, "the surface is remembered"
+    match client.surface_size(1)
+        Some(sz) =>
+            assert sz.width == 800, "width"
+            assert sz.height == 600, "height"
+        None =>
+            assert false, "the surface exists"
+
+    match server.client_message(1)
+        Ok(m) =>
+            match m
+                CreateSurface(c) =>
+                    assert c.surface == 1, "the allocated id"
+                    assert c.app_id.eq("org.ritz.term"), "app id"
+                    assert c.title.eq("Term"), "title"
+                    match c.role
+                        Role.Layer => pass
+                        _ =>
+                            assert false, "role"
+                    assert c.width == 800, "width"
+                    assert c.height == 600, "height"
+                _ =>
+                    assert false, "a CreateSurface"
+        Err(_) =>
+            assert false, "the frame decodes"
+    0
+
+[[test]]
+fn test_configure_is_pending_until_acknowledged() -> i32
+    var client = DisplayClient.new()
+    var server = MockDisplayServer.new()
+    handshake(@&client, @&server)
+    var out: [256]u8
+    match client.create_surface(@out, SurfaceSpec.new("app", "title", Role.Toplevel, 10, 10))
+        Ok(c) =>
+            let all: [u8] = @out
+            server.receive(all[0..c.frame_len()])
+        Err(_) =>
+            assert false, "CreateSurface encodes"
+            return 1
+
+    match deliver(@&client, @&server, ServerMessage.Configure(Configure {
+        surface: 1, width: 1024, height: 768, scale: 2, serial: 5,
+    }))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "Configure applies"
+    match client.pending_configure(1)
+        Some(serial) =>
+            assert serial == 5, "the configure serial"
+        None =>
+            assert false, "a Configure is pending"
+    match client.surface_size(1)
+        Some(sz) =>
+            assert sz.width == 1024, "the new width"
+            assert sz.height == 768, "the new height"
+        None =>
+            assert false, "the surface exists"
+    match client.surface_scale(1)
+        Some(scale) =>
+            assert scale == 2, "the new scale"
+        None =>
+            assert false, "the surface exists"
+
+    let n: i64 = match client.ack_configure(@out, 1)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "AckConfigure encodes"
+            return 1
+    let all: [u8] = @out
+    server.receive(all[0..n])
+    match server.client_message(2)
+        Ok(m) =>
+            match m
+                AckConfigure(a) =>
+                    assert a.surface == 1, "surface"
+                    assert a.serial == 5, "the acknowledged serial"
+                _ =>
+                    assert false, "an AckConfigure"
+        Err(_) =>
+            assert false, "the frame decodes"
+    match client.acked_serial(1)
+        Some(serial) =>
+            assert serial == 5, "the ack is remembered"
+        None =>
+            assert false, "an ack is recorded"
+    match client.pending_configure(1)
+        Some(_) =>
+            assert false, "nothing is pending after the ack"
+        None => pass
+
+    match client.ack_configure(@out, 1)
+        Ok(_) =>
+            assert false, "there is nothing more to acknowledge"
+        Err(e) =>
+            match e
+                NothingToAck(surface) =>
+                    assert surface == 1, "the surface"
+                _ =>
+                    assert false, "NothingToAck"
+    0
+
+[[test]]
+fn test_buffer_attach_commit_frame_and_release() -> i32
+    var client = DisplayClient.new()
+    var server = MockDisplayServer.new()
+    handshake(@&client, @&server)
+    var out: [256]u8
+    match client.create_surface(@out, SurfaceSpec.new("app", "title", Role.Toplevel, 10, 10))
+        Ok(c) =>
+            let all: [u8] = @out
+            server.receive(all[0..c.frame_len()])
+        Err(_) =>
+            assert false, "CreateSurface encodes"
+            return 1
+
+    match deliver(@&client, @&server, ServerMessage.CreateBuffer(CreateBuffer {
+        buffer: 7, width: 64, height: 32, stride: 256,
+    }))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "CreateBuffer registers the buffer"
+    match client.buffer_status(7)
+        Some(status) =>
+            match status
+                BufferStatus.Idle => pass
+                _ =>
+                    assert false, "a new buffer is idle"
+        None =>
+            assert false, "the buffer exists"
+    match client.buffer_size(7)
+        Some(sz) =>
+            assert sz.width == 64, "width"
+            assert sz.height == 32, "height"
+        None =>
+            assert false, "the buffer exists"
+
+    var rects: [1]Rect
+    rects[0] = Rect.new(0, 0, 64, 32)
+    let attached = match client.attach(@out, 1, 7, @rects)
+        Ok(a) => a
+        Err(_) =>
+            assert false, "Attach encodes"
+            return 1
+    assert attached.serial() == 1, "the first commit serial"
+    let all: [u8] = @out
+    server.receive(all[0..attached.frame_len()])
+    match server.client_message(2)
+        Ok(m) =>
+            match m
+                Attach(a) =>
+                    assert a.surface == 1, "surface"
+                    assert a.buffer == 7, "buffer"
+                    assert a.damage.len() == 1, "one damage rect"
+                    assert a.damage.get(0).width == 64, "damage width"
+                    assert a.serial == 1, "commit serial"
+                _ =>
+                    assert false, "an Attach"
+        Err(_) =>
+            assert false, "the frame decodes"
+    match client.buffer_status(7)
+        Some(status) =>
+            match status
+                Attached(surface) =>
+                    assert surface == 1, "the attached surface"
+                _ =>
+                    assert false, "the buffer is attached to surface 1"
+        None =>
+            assert false, "the buffer exists"
+
+    let cn: i64 = match client.commit(@out, 1)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "Commit encodes"
+            return 1
+    server.receive(all[0..cn])
+    match server.client_message(3)
+        Ok(m) =>
+            match m
+                Commit(surface) =>
+                    assert surface == 1, "surface"
+                _ =>
+                    assert false, "a Commit"
+        Err(_) =>
+            assert false, "the frame decodes"
+    match client.buffer_status(7)
+        Some(status) =>
+            match status
+                Committed(surface) =>
+                    assert surface == 1, "the committed surface"
+                _ =>
+                    assert false, "the buffer is committed"
+        None =>
+            assert false, "the buffer exists"
+    match client.awaiting_frame(1)
+        Some(serial) =>
+            assert serial == 1, "the frame callback serial"
+        None =>
+            assert false, "a frame callback is awaited"
+
+    match deliver(@&client, @&server, ServerMessage.FrameCallback(FrameCallback {
+        surface: 1, serial: 1,
+    }))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "FrameCallback applies"
+    match client.awaiting_frame(1)
+        Some(_) =>
+            assert false, "the callback arrived"
+        None => pass
+
+    match deliver(@&client, @&server, ServerMessage.BufferRelease(7))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "BufferRelease applies"
+    match client.buffer_status(7)
+        Some(status) =>
+            match status
+                BufferStatus.Idle => pass
+                _ =>
+                    assert false, "a released buffer is idle again"
+        None =>
+            assert false, "the buffer exists"
+    0
+
+[[test]]
+fn test_create_buffer_refuses_a_bad_geometry() -> i32
+    var client = DisplayClient.new()
+    var server = MockDisplayServer.new()
+    handshake(@&client, @&server)
+
+    match deliver(@&client, @&server, ServerMessage.CreateBuffer(CreateBuffer {
+        buffer: 7, width: 64, height: 32, stride: 100,
+    }))
+        Ok(_) =>
+            assert false, "100 is not the aligned stride for 64"
+        Err(e) =>
+            match e
+                InvalidStride(buffer) =>
+                    assert buffer == 7, "the buffer"
+                _ =>
+                    assert false, "InvalidStride"
+
+    match deliver(@&client, @&server, ServerMessage.CreateBuffer(CreateBuffer {
+        buffer: 7, width: 0, height: 32, stride: 64,
+    }))
+        Ok(_) =>
+            assert false, "no pixels is no buffer"
+        Err(e) =>
+            match e
+                InvalidBuffer(buffer) =>
+                    assert buffer == 7, "the buffer"
+                _ =>
+                    assert false, "InvalidBuffer"
+
+    match deliver(@&client, @&server, ServerMessage.CreateBuffer(CreateBuffer {
+        buffer: 8, width: 64, height: 32, stride: 256,
+    }))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a valid buffer registers"
+    match deliver(@&client, @&server, ServerMessage.CreateBuffer(CreateBuffer {
+        buffer: 8, width: 64, height: 32, stride: 256,
+    }))
+        Ok(_) =>
+            assert false, "a buffer id is granted once"
+        Err(e) =>
+            match e
+                DuplicateBuffer(buffer) =>
+                    assert buffer == 8, "the buffer"
+                _ =>
+                    assert false, "DuplicateBuffer"
+    0
+
+[[test]]
+fn test_buffer_state_errors_are_named() -> i32
+    var client = DisplayClient.new()
+    var server = MockDisplayServer.new()
+    handshake(@&client, @&server)
+    var out: [256]u8
+    match client.create_surface(@out, SurfaceSpec.new("app", "title", Role.Toplevel, 10, 10))
+        Ok(c) =>
+            let all: [u8] = @out
+            server.receive(all[0..c.frame_len()])
+        Err(_) =>
+            assert false, "CreateSurface encodes"
+            return 1
+
+    match client.commit(@out, 1)
+        Ok(_) =>
+            assert false, "there is no attached buffer"
+        Err(e) =>
+            match e
+                NothingAttached(surface) =>
+                    assert surface == 1, "the surface"
+                _ =>
+                    assert false, "NothingAttached"
+
+    var rects: [1]Rect
+    rects[0] = Rect.new(0, 0, 10, 10)
+    match client.attach(@out, 1, 9, @rects)
+        Ok(_) =>
+            assert false, "buffer 9 was never granted"
+        Err(e) =>
+            match e
+                UnknownBuffer(buffer) =>
+                    assert buffer == 9, "the buffer"
+                _ =>
+                    assert false, "UnknownBuffer"
+
+    match deliver(@&client, @&server, ServerMessage.CreateBuffer(CreateBuffer {
+        buffer: 7, width: 64, height: 32, stride: 256,
+    }))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "CreateBuffer registers the buffer"
+    match client.attach(@out, 1, 7, @rects)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the idle buffer attaches"
+    match client.attach(@out, 1, 7, @rects)
+        Ok(_) =>
+            assert false, "an attached buffer cannot attach again"
+        Err(e) =>
+            match e
+                BufferBusy(buffer) =>
+                    assert buffer == 7, "the buffer"
+                _ =>
+                    assert false, "BufferBusy"
+    match deliver(@&client, @&server, ServerMessage.BufferRelease(7))
+        Ok(_) =>
+            assert false, "an attached buffer was never committed"
+        Err(e) =>
+            match e
+                BufferNotCommitted(buffer) =>
+                    assert buffer == 7, "the buffer"
+                _ =>
+                    assert false, "BufferNotCommitted"
+    0
+
+[[test]]
+fn test_unexpected_frame_callback_is_refused() -> i32
+    var client = DisplayClient.new()
+    var server = MockDisplayServer.new()
+    handshake(@&client, @&server)
+    var out: [256]u8
+    match client.create_surface(@out, SurfaceSpec.new("app", "title", Role.Toplevel, 10, 10))
+        Ok(c) =>
+            let all: [u8] = @out
+            server.receive(all[0..c.frame_len()])
+        Err(_) =>
+            assert false, "CreateSurface encodes"
+            return 1
+
+    match deliver(@&client, @&server, ServerMessage.FrameCallback(FrameCallback {
+        surface: 1, serial: 1,
+    }))
+        Ok(_) =>
+            assert false, "nothing was committed"
+        Err(e) =>
+            match e
+                UnexpectedCallback(serial) =>
+                    assert serial == 1, "the serial"
+                _ =>
+                    assert false, "UnexpectedCallback"
+    0
+
+[[test]]
+fn test_focus_pointer_and_close_transitions() -> i32
+    var client = DisplayClient.new()
+    var server = MockDisplayServer.new()
+    handshake(@&client, @&server)
+    var out: [256]u8
+    match client.create_surface(@out, SurfaceSpec.new("app", "title", Role.Toplevel, 10, 10))
+        Ok(c) =>
+            let all: [u8] = @out
+            server.receive(all[0..c.frame_len()])
+        Err(_) =>
+            assert false, "CreateSurface encodes"
+            return 1
+
+    match deliver(@&client, @&server, ServerMessage.Focus(Focus {
+        surface: 1, focused: true,
+    }))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "Focus applies"
+    assert client.is_focused(1), "the surface is focused"
+    match client.focused_surface()
+        Some(surface) =>
+            assert surface == 1, "the focused surface"
+        None =>
+            assert false, "a surface is focused"
+
+    match deliver(@&client, @&server, ServerMessage.Focus(Focus {
+        surface: 1, focused: false,
+    }))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "Focus applies"
+    assert not client.is_focused(1), "the surface lost focus"
+    match client.focused_surface()
+        Some(_) =>
+            assert false, "no surface is focused"
+        None => pass
+
+    match deliver(@&client, @&server, ServerMessage.SurfaceEnter(1))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "SurfaceEnter applies"
+    match client.pointer_surface()
+        Some(surface) =>
+            assert surface == 1, "the pointer entered surface 1"
+        None =>
+            assert false, "the pointer is on a surface"
+    match deliver(@&client, @&server, ServerMessage.SurfaceLeave(1))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "SurfaceLeave applies"
+    match client.pointer_surface()
+        Some(_) =>
+            assert false, "the pointer left"
+        None => pass
+
+    match deliver(@&client, @&server, ServerMessage.Close(1))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "Close applies"
+    assert client.is_surface_closed(1), "the surface is closed"
+    match client.set_title(@out, 1, "later")
+        Ok(_) =>
+            assert false, "a closed surface takes no commands"
+        Err(e) =>
+            match e
+                SurfaceClosed(surface) =>
+                    assert surface == 1, "the surface"
+                _ =>
+                    assert false, "SurfaceClosed"
+    match deliver(@&client, @&server, ServerMessage.Configure(Configure {
+        surface: 1, width: 20, height: 20, scale: 1, serial: 2,
+    }))
+        Ok(_) =>
+            assert false, "a closed surface is not configured"
+        Err(e) =>
+            match e
+                SurfaceClosed(surface) =>
+                    assert surface == 1, "the surface"
+                _ =>
+                    assert false, "SurfaceClosed"
+    0
+
+[[test]]
+fn test_events_are_returned_with_their_fields() -> i32
+    var client = DisplayClient.new()
+    var server = MockDisplayServer.new()
+    handshake(@&client, @&server)
+
+    match deliver(@&client, @&server, ServerMessage.Key(Key {
+        code: 30, mods: 2, pressed: true, repeat: false,
+    }))
+        Ok(m) =>
+            match m
+                Key(k) =>
+                    assert k.code == 30, "key code"
+                    assert k.mods == 2, "modifiers"
+                    assert k.pressed, "pressed"
+                _ =>
+                    assert false, "a Key event"
+        Err(_) =>
+            assert false, "Key applies"
+
+    match deliver(@&client, @&server, ServerMessage.Pointer(Pointer {
+        x: -3, y: 5, buttons: 1, axis: -120,
+    }))
+        Ok(m) =>
+            match m
+                Pointer(p) =>
+                    assert p.x == -3, "x"
+                    assert p.y == 5, "y"
+                    assert p.buttons == 1, "buttons"
+                    assert p.axis == -120, "axis"
+                _ =>
+                    assert false, "a Pointer event"
+        Err(_) =>
+            assert false, "Pointer applies"
+
+    match deliver(@&client, @&server, ServerMessage.GrabChord(GrabChord {
+        action: 3, mods: 8,
+    }))
+        Ok(m) =>
+            match m
+                GrabChord(g) =>
+                    assert g.action == 3, "action"
+                    assert g.mods == 8, "mods"
+                _ =>
+                    assert false, "a GrabChord event"
+        Err(_) =>
+            assert false, "GrabChord applies"
+
+    match deliver(@&client, @&server, ServerMessage.SessionState(true))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "SessionState applies"
+    assert client.session_attached(), "the session attached"
+    assert client.session_state_seen(), "the state was reported"
+    0
+
+[[test]]
+fn test_a_second_welcome_is_refused() -> i32
+    var client = DisplayClient.new()
+    var server = MockDisplayServer.new()
+    handshake(@&client, @&server)
+    match deliver(@&client, @&server, ServerMessage.Welcome(Welcome {
+        client_id: 10, seat: "other",
+    }))
+        Ok(_) =>
+            assert false, "a connection welcomes once"
+        Err(e) =>
+            match e
+                ClientError.AlreadyConnected => pass
+                _ =>
+                    assert false, "AlreadyConnected"
+    0
+
+[[test]]
+fn test_launch_reply_encodes_the_request_and_pid() -> i32
+    var client = DisplayClient.new()
+    var server = MockDisplayServer.new()
+    handshake(@&client, @&server)
+    var out: [64]u8
+    let n: i64 = match client.launch_reply(@out, 11, 77)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "LaunchReply encodes"
+            return 1
+    let all: [u8] = @out
+    server.receive(all[0..n])
+    match server.client_message(1)
+        Ok(m) =>
+            match m
+                LaunchReply(r) =>
+                    assert r.request == 11, "request"
+                    assert r.pid == 77, "pid"
+                _ =>
+                    assert false, "a LaunchReply"
+        Err(_) =>
+            assert false, "the frame decodes"
+    0
+
+[[test]]
+fn test_destroy_surface_sends_and_closes_it() -> i32
+    var client = DisplayClient.new()
+    var server = MockDisplayServer.new()
+    handshake(@&client, @&server)
+    var out: [256]u8
+    match client.create_surface(@out, SurfaceSpec.new("app", "title", Role.Toplevel, 10, 10))
+        Ok(c) =>
+            let all: [u8] = @out
+            server.receive(all[0..c.frame_len()])
+        Err(_) =>
+            assert false, "CreateSurface encodes"
+            return 1
+
+    let n: i64 = match client.destroy_surface(@out, 1)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "DestroySurface encodes"
+            return 1
+    let all: [u8] = @out
+    server.receive(all[0..n])
+    match server.client_message(2)
+        Ok(m) =>
+            match m
+                DestroySurface(surface) =>
+                    assert surface == 1, "surface"
+                _ =>
+                    assert false, "a DestroySurface"
+        Err(_) =>
+            assert false, "the frame decodes"
+    assert client.is_surface_closed(1), "the surface is closed"
+    0
+
+[[test]]
+fn test_receive_reports_a_bad_server_frame() -> i32
+    var client = DisplayClient.new()
+    var frame: [1]u8
+    frame[0] = 99
+    match client.receive(@frame)
+        Ok(_) =>
+            assert false, "99 is no server operation"
+        Err(e) =>
+            match e
+                Protocol(err) =>
+                    match err
+                        UnknownOp(raw) =>
+                            assert raw == 99, "the byte"
+                        _ =>
+                            assert false, "UnknownOp"
+                _ =>
+                    assert false, "a Protocol error"
+    0
+
+[[test]]
+fn test_a_second_connect_is_refused() -> i32
+    var client = DisplayClient.new()
+    var out: [64]u8
+    match client.connect(@out, PROTOCOL_VERSION)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the first Connect encodes"
+    match client.connect(@out, PROTOCOL_VERSION)
+        Ok(_) =>
+            assert false, "a connection connects once"
+        Err(e) =>
+            match e
+                AlreadyConnected => pass
+                _ =>
+                    assert false, "AlreadyConnected"
+    0
+
+[[test]]
+fn test_welcome_before_connect_is_refused() -> i32
+    var client = DisplayClient.new()
+    var server = MockDisplayServer.new()
+    match server.reply(ServerMessage.Welcome(Welcome { client_id: 9, seat: "seat0" }))
+        Ok(frame) =>
+            match client.receive(frame)
+                Ok(_) =>
+                    assert false, "Welcome needs a Connect first"
+                Err(e) =>
+                    match e
+                        NotConnected => pass
+                        _ =>
+                            assert false, "NotConnected"
+        Err(_) =>
+            assert false, "Welcome encodes"
+    0
+
+[[test]]
+fn test_set_app_id_and_layer_send_their_fields() -> i32
+    var client = DisplayClient.new()
+    var server = MockDisplayServer.new()
+    handshake(@&client, @&server)
+    var out: [256]u8
+    match client.create_surface(@out, SurfaceSpec.new("app", "title", Role.Toplevel, 10, 10))
+        Ok(c) =>
+            let all: [u8] = @out
+            server.receive(all[0..c.frame_len()])
+        Err(_) =>
+            assert false, "CreateSurface encodes"
+            return 1
+
+    let a: i64 = match client.set_app_id(@out, 1, "org.ritz.new")
+        Ok(n) => n
+        Err(_) =>
+            assert false, "SetAppId encodes"
+            return 1
+    let all: [u8] = @out
+    server.receive(all[0..a])
+    match server.client_message(2)
+        Ok(m) =>
+            match m
+                SetAppId(s) =>
+                    assert s.surface == 1, "surface"
+                    assert s.app_id.eq("org.ritz.new"), "app id"
+                _ =>
+                    assert false, "a SetAppId"
+        Err(_) =>
+            assert false, "the frame decodes"
+
+    let b: i64 = match client.set_layer(@out, 1, 4)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "SetLayer encodes"
+            return 1
+    server.receive(all[0..b])
+    match server.client_message(3)
+        Ok(m) =>
+            match m
+                SetLayer(l) =>
+                    assert l.surface == 1, "surface"
+                    assert l.layer == 4, "layer"
+                _ =>
+                    assert false, "a SetLayer"
+        Err(_) =>
+            assert false, "the frame decodes"
+    0
+
+[[test]]
+fn test_a_command_on_an_unknown_surface_is_refused() -> i32
+    var client = DisplayClient.new()
+    var server = MockDisplayServer.new()
+    handshake(@&client, @&server)
+    var out: [64]u8
+    match client.set_title(@out, 99, "x")
+        Ok(_) =>
+            assert false, "surface 99 was never created"
+        Err(e) =>
+            match e
+                UnknownSurface(surface) =>
+                    assert surface == 99, "the surface"
+                _ =>
+                    assert false, "UnknownSurface"
+    0
+
+[[test]]
+fn test_attach_refuses_a_second_buffer_on_the_same_surface() -> i32
+    var client = DisplayClient.new()
+    var server = MockDisplayServer.new()
+    handshake(@&client, @&server)
+    var out: [256]u8
+    match client.create_surface(@out, SurfaceSpec.new("app", "title", Role.Toplevel, 10, 10))
+        Ok(c) =>
+            let all: [u8] = @out
+            server.receive(all[0..c.frame_len()])
+        Err(_) =>
+            assert false, "CreateSurface encodes"
+            return 1
+    match deliver(@&client, @&server, ServerMessage.CreateBuffer(CreateBuffer {
+        buffer: 7, width: 64, height: 32, stride: 256,
+    }))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "buffer 7 registers"
+    match deliver(@&client, @&server, ServerMessage.CreateBuffer(CreateBuffer {
+        buffer: 9, width: 64, height: 32, stride: 256,
+    }))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "buffer 9 registers"
+
+    var rects: [1]Rect
+    rects[0] = Rect.new(0, 0, 64, 32)
+    match client.attach(@out, 1, 7, @rects)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the first buffer attaches"
+    match client.attach(@out, 1, 9, @rects)
+        Ok(_) =>
+            assert false, "a surface holds one attached buffer"
+        Err(e) =>
+            match e
+                SurfaceBusy(surface) =>
+                    assert surface == 1, "the surface"
+                _ =>
+                    assert false, "SurfaceBusy"
+    0
+
+[[test]]
+fn test_commit_waits_for_the_frame_callback() -> i32
+    var client = DisplayClient.new()
+    var server = MockDisplayServer.new()
+    handshake(@&client, @&server)
+    var out: [256]u8
+    match client.create_surface(@out, SurfaceSpec.new("app", "title", Role.Toplevel, 10, 10))
+        Ok(c) =>
+            let all: [u8] = @out
+            server.receive(all[0..c.frame_len()])
+        Err(_) =>
+            assert false, "CreateSurface encodes"
+            return 1
+    match deliver(@&client, @&server, ServerMessage.CreateBuffer(CreateBuffer {
+        buffer: 7, width: 64, height: 32, stride: 256,
+    }))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "buffer 7 registers"
+    match deliver(@&client, @&server, ServerMessage.CreateBuffer(CreateBuffer {
+        buffer: 9, width: 64, height: 32, stride: 256,
+    }))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "buffer 9 registers"
+
+    var rects: [1]Rect
+    rects[0] = Rect.new(0, 0, 64, 32)
+    match client.attach(@out, 1, 7, @rects)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the first buffer attaches"
+    match client.commit(@out, 1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the first commit starts"
+    match client.attach(@out, 1, 9, @rects)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a second buffer attaches while the first is committed"
+    match client.commit(@out, 1)
+        Ok(_) =>
+            assert false, "one commit is in flight per surface"
+        Err(e) =>
+            match e
+                FrameInFlight(surface) =>
+                    assert surface == 1, "the surface"
+                _ =>
+                    assert false, "FrameInFlight"
+
+    match deliver(@&client, @&server, ServerMessage.FrameCallback(FrameCallback {
+        surface: 1, serial: 1,
+    }))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the frame callback applies"
+    match client.commit(@out, 1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the next commit starts after the callback"
+    0
