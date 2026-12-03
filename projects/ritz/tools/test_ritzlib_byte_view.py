@@ -16,9 +16,13 @@ this file pins the shape:
 import json
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from case_table import assert_rows  # noqa: E402
 
 RITZ_DIR = Path(__file__).resolve().parent.parent
 RITZLIB = RITZ_DIR / "ritzlib"
@@ -64,14 +68,16 @@ PREDICATE_METHODS = {
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "fname,method", [(f, m) for f, ms in PREDICATE_METHODS.items() for m in ms]
-)
-def test_predicate_methods_return_bool(fname, method):
-    src = (RITZLIB / fname).read_text()
-    m = re.search(rf"^\s+(?:pub )?fn {method}\([^)]*\)\s*->\s*(\w+)", src, re.M)
-    assert m, f"method {method} not found in {fname}"
-    assert m.group(1) == "bool", f"{fname} {method} returns {m.group(1)}"
+def test_predicate_methods_return_bool():
+    def check(fname, method):
+        src = (RITZLIB / fname).read_text()
+        m = re.search(rf"^\s+(?:pub )?fn {method}\([^)]*\)\s*->\s*(\w+)", src, re.M)
+        assert m, f"method {method} not found in {fname}"
+        assert m.group(1) == "bool", f"{fname} {method} returns {m.group(1)}"
+
+    assert_rows(check, [(f"{fname}:{method}", (fname, method))
+                        for fname, methods in PREDICATE_METHODS.items()
+                        for method in methods])
 
 
 def _method_body(src, method):

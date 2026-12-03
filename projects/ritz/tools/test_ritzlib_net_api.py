@@ -34,9 +34,13 @@ do is covered by ritzlib/tests/test_net_api.ritz.
 """
 
 import re
+import sys
 from pathlib import Path
 
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from case_table import assert_rows  # noqa: E402
 
 RITZ_ROOT = Path(__file__).resolve().parent.parent
 WORKSPACE = RITZ_ROOT.parent.parent
@@ -123,12 +127,14 @@ SIGNATURES = [
 ]
 
 
-@pytest.mark.parametrize("sig", SIGNATURES, ids=lambda s: s.split("(")[0][7:])
-def test_signature(sig):
-    head = sig.split("(")[0]
-    m = re.search(rf"^\s*{re.escape(head)}\(.*$", NET.read_text(), re.MULTILINE)
-    assert m, f"net.ritz has no `{head}(`"
-    assert m.group(0).strip() == sig
+def test_signature():
+    def check(sig):
+        head = sig.split("(")[0]
+        m = re.search(rf"^\s*{re.escape(head)}\(.*$", NET.read_text(), re.MULTILINE)
+        assert m, f"net.ritz has no `{head}(`"
+        assert m.group(0).strip() == sig
+
+    assert_rows(check, [(sig.split("(")[0][7:], (sig,)) for sig in SIGNATURES])
 
 
 def _pub_fn_bodies(path):

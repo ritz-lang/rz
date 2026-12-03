@@ -116,7 +116,12 @@ MEASURED_SUITE_CPU_S = 1407.0
 # cap moved to 4,000 (+4.9%) to match the reading; the CPU cap is unchanged.
 # 2026-12-01, #5422: 3,825 after its consolidations, which fold four tests
 # into two.  The cap stays 4,000.
-MEASURED_TESTS = 3825
+# 2026-12-03, #5629: 3,923 after six single-body matrices (test_counting_rule,
+# test_signature, the byte-view predicates, the indium boot consumers, the
+# per-input scope rows and the c-literal rows) became table rows in one test,
+# each failure naming its row, plus the helper's own two tests.  The cap stays
+# 4,000; the collapse is headroom.
+MEASURED_TESTS = 3923
 # The costliest file is test_cas_harness_and_inprocess_units.py.  #5059 read
 # it at 153.5 raw / 0.487 = 315.2 normalised; by 2026-12-01 the trains' ritz0
 # compile-cost growth took it to 179.5 raw / the pinned 0.497 = 361.2, which
