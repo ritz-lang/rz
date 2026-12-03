@@ -1,0 +1,246 @@
+# The glyph coverage atlas and the precomposed strip it feeds.
+#
+# The baked table is two pixels per byte; the atlas expands each (face,
+# codepoint) once to one coverage byte per pixel. A strip then precomposes
+# the ink over its background so the paint loop only copies pixels.
+
+import backend.scanout { RamFrame }
+import session.atlas {
+    GlyphAtlas, GlyphInk, RowStrip, Theme, compose_alpha, compose_opaque, paint_strip,
+}
+import term.font { Face, FONT_FIRST, FONT_LAST }
+
+const BG: u32 = 0x001B3A4B
+const FG: u32 = 0x00E8EEF2
+
+# The reference blends: each channel is `fg` weighted by coverage over `bg`,
+# divided by 255. The div-free compositions must agree with them exactly.
+fn opaque_reference(bg: u32, fg: u32, coverage: u8) -> u32
+    let w: u32 = coverage as u32
+    let iw: u32 = 255 - w
+    let r: u32 = (((fg >> 16) & 0xFF) * w + ((bg >> 16) & 0xFF) * iw) / 255
+    let g: u32 = (((fg >> 8) & 0xFF) * w + ((bg >> 8) & 0xFF) * iw) / 255
+    let b: u32 = ((fg & 0xFF) * w + (bg & 0xFF) * iw) / 255
+    (r << 16) | (g << 8) | b
+
+fn alpha_reference(bg: u32, fg: u32, coverage: u8) -> u32
+    let w: u32 = coverage as u32
+    let iw: u32 = 255 - w
+    let a: u32 = (((fg >> 24) & 0xFF) * w + ((bg >> 24) & 0xFF) * iw) / 255
+    let r: u32 = (((fg >> 16) & 0xFF) * w + ((bg >> 16) & 0xFF) * iw) / 255
+    let g: u32 = (((fg >> 8) & 0xFF) * w + ((bg >> 8) & 0xFF) * iw) / 255
+    let b: u32 = ((fg & 0xFF) * w + (bg & 0xFF) * iw) / 255
+    (a << 24) | (r << 16) | (g << 8) | b
+
+# ============================================================================
+# Atlas
+# ============================================================================
+
+# Every pixel the atlas hands a rasteriser is the baked coverage of that
+# (face, codepoint).
+[[test_helper]]
+fn assert_atlas_matches(face: Face, c: u8)
+    var atlas: GlyphAtlas = GlyphAtlas.new()
+    for y in 0..face.cell_h()
+        for x in 0..face.cell_w()
+            let got: u8 = atlas.coverage(face, c, x, y)
+            assert got == face.coverage(c, x, y), "atlas agrees with the face"
+
+[[test]]
+fn test_atlas_coverage_matches_the_baked_face() -> i32
+    assert_atlas_matches(Face.Small, 'h')
+    assert_atlas_matches(Face.Small, 'g')
+    assert_atlas_matches(Face.Small, 'W')
+    assert_atlas_matches(Face.Large, 'M')
+    assert_atlas_matches(Face.Large, '@')
+    0
+
+# The whole glyph is expanded when it is first asked for, and a second read
+# of any of its pixels rebuilds nothing.
+[[test]]
+fn test_atlas_expands_each_glyph_once() -> i32
+    var atlas: GlyphAtlas = GlyphAtlas.new()
+    assert not atlas.is_ready(Face.Small, 'h'), "nothing is expanded up front"
+    for y in 0..Face.Small.cell_h()
+        for x in 0..Face.Small.cell_w()
+            let _a: u8 = atlas.coverage(Face.Small, 'h', x, y)
+    assert atlas.is_ready(Face.Small, 'h'), "the glyph is cached"
+    assert atlas.expansions(Face.Small) == 1, "one expansion for one glyph"
+    for y in 0..Face.Small.cell_h()
+        for x in 0..Face.Small.cell_w()
+            let _a: u8 = atlas.coverage(Face.Small, 'h', x, y)
+    assert atlas.expansions(Face.Small) == 1, "a cached glyph is not expanded again"
+    0
+
+# The two faces are cached apart: a small 'A' must not stand in for a large
+# one.
+[[test]]
+fn test_atlas_keys_on_the_face_and_codepoint() -> i32
+    var atlas: GlyphAtlas = GlyphAtlas.new()
+    let _s: u8 = atlas.coverage(Face.Small, 'A', 0, 0)
+    let _l: u8 = atlas.coverage(Face.Large, 'A', 0, 0)
+    assert atlas.expansions(Face.Small) == 1, "the small face cached A"
+    assert atlas.expansions(Face.Large) == 1, "the large face cached its own A"
+    0
+
+# Outside the cell, before the face's first glyph and past its last, the
+# atlas is blank.
+[[test]]
+fn test_atlas_is_blank_outside_the_cell_and_the_face() -> i32
+    var atlas: GlyphAtlas = GlyphAtlas.new()
+    let face: Face = Face.Small
+    assert atlas.coverage(face, 'h', -1, 0) == 0, "left of the cell"
+    assert atlas.coverage(face, 'h', 0, -1) == 0, "above the cell"
+    assert atlas.coverage(face, 'h', face.cell_w(), 0) == 0, "right of the cell"
+    assert atlas.coverage(face, 'h', 0, face.cell_h()) == 0, "below the cell"
+    assert atlas.coverage(face, FONT_FIRST - 1, 0, 0) == 0, "before the first glyph"
+    assert atlas.coverage(face, FONT_LAST + 1, 0, 0) == 0, "past the last glyph"
+    0
+
+# ============================================================================
+# Opaque precomposition
+# ============================================================================
+
+# For every coverage level the div-free composition equals the division the
+# old paint loop did, so the picture does not move.
+[[test_helper]]
+fn assert_opaque_matches(bg: u32, fg: u32)
+    for a in 0..256
+        let c: u8 = a as u8
+        assert compose_opaque(bg, fg, c) == opaque_reference(bg, fg, c), "same blend"
+
+[[test]]
+fn test_opaque_compose_matches_the_division_blend_for_every_level() -> i32
+    assert_opaque_matches(BG, FG)
+    assert_opaque_matches(0x00000000, 0x00FFFFFF)
+    assert_opaque_matches(0x00FF0000, 0x000000FF)
+    assert_opaque_matches(0x00FFFFFF, 0x00000000)
+    0
+
+# An opaque colour has no alpha: composing leaves the high byte clear.
+[[test]]
+fn test_opaque_compose_keeps_the_colour_opaque() -> i32
+    for a in 0..256
+        assert (compose_opaque(BG, FG, a as u8) & 0xFF000000) == 0, "still 0x00RRGGBB"
+    0
+
+# Blank coverage is the background and full coverage is the foreground,
+# exactly.
+[[test]]
+fn test_opaque_compose_ends_are_exact() -> i32
+    assert compose_opaque(BG, FG, 0) == BG, "no ink leaves the background"
+    assert compose_opaque(BG, FG, 255) == FG, "solid ink is the foreground"
+    0
+
+# ============================================================================
+# Alpha precomposition
+# ============================================================================
+
+# A semitransparent background keeps its alpha: the glyph composites with it
+# in premultiplied ARGB rather than replacing it with opaque ink.
+[[test]]
+fn test_alpha_compose_keeps_the_background_alpha() -> i32
+    # 50% blue, premultiplied: 0x80 alpha, blue 0x80.
+    let bg: u32 = 0x80000080
+    let fg: u32 = 0xFFFFFFFF
+    let got: u32 = compose_alpha(bg, fg, 128)
+    assert got == 0xBF8080BF, "alpha 191, premultiplied 128,128,191"
+    for a in 0..256
+        let c: u8 = a as u8
+        assert compose_alpha(bg, fg, c) == alpha_reference(bg, fg, c), "same composite"
+    0
+
+[[test]]
+fn test_alpha_compose_ends_are_exact() -> i32
+    let bg: u32 = 0x80402010
+    let fg: u32 = 0xC0A0B0E0
+    assert compose_alpha(bg, fg, 0) == bg, "no ink leaves the background"
+    assert compose_alpha(bg, fg, 255) == fg, "solid ink is the foreground"
+    0
+
+# ============================================================================
+# The strip
+# ============================================================================
+
+# A row strip cleared to a background and given a glyph holds the glyph's
+# precomposed pixels: ink over that background, one level per pixel.
+[[test]]
+fn test_strip_precomposes_a_glyph_over_its_background() -> i32
+    let face: Face = Face.Large
+    var atlas: GlyphAtlas = GlyphAtlas.new()
+    var strip: RowStrip = RowStrip.new(face.cell_w(), face.cell_h(), Theme.Opaque)
+    let ink = GlyphInk { face: face, c: 'h', x: 0, y: 0, fg: FG }
+    strip.clear(BG)
+    strip.draw_glyph(@&atlas, @ink)
+    for y in 0..face.cell_h()
+        for x in 0..face.cell_w()
+            let a: u8 = face.coverage('h', x, y)
+            assert strip.pixel(x, y) == opaque_reference(BG, FG, a), "ink is precomposed"
+    0
+
+# An alpha strip composites glyph ink with the alpha its background already
+# carries, staying premultiplied.
+[[test]]
+fn test_alpha_strip_composites_with_the_background_alpha() -> i32
+    let face: Face = Face.Small
+    let bg: u32 = 0x80402010
+    let fg: u32 = 0xC0A0B0E0
+    var atlas: GlyphAtlas = GlyphAtlas.new()
+    var strip: RowStrip = RowStrip.new(face.cell_w(), face.cell_h(), Theme.Alpha)
+    let ink = GlyphInk { face: face, c: 'g', x: 0, y: 0, fg: fg }
+    strip.clear(bg)
+    strip.draw_glyph(@&atlas, @ink)
+    for y in 0..face.cell_h()
+        for x in 0..face.cell_w()
+            let a: u8 = face.coverage('g', x, y)
+            assert strip.pixel(x, y) == alpha_reference(bg, fg, a), "alpha is composited"
+    0
+
+# Painting a strip copies its pixels to the scanout unchanged: the paint
+# loop blends nothing.
+[[test]]
+fn test_painting_a_strip_copies_its_pixels() -> i32
+    let face: Face = Face.Small
+    var atlas: GlyphAtlas = GlyphAtlas.new()
+    var strip: RowStrip = RowStrip.new(face.cell_w(), face.cell_h(), Theme.Opaque)
+    let ink = GlyphInk { face: face, c: 'W', x: 0, y: 0, fg: FG }
+    strip.clear(BG)
+    strip.draw_glyph(@&atlas, @ink)
+    let w: i64 = face.cell_w()
+    let h: i64 = face.cell_h()
+    var frame: RamFrame = RamFrame.new(w + 4, h + 4)
+    paint_strip(@&strip, @&frame, 2, 3)
+    for y in 0..h
+        for x in 0..w
+            assert frame.pixel(2 + x, 3 + y) == strip.pixel(x, y), "the strip is copied verbatim"
+    0
+
+# A glyph drawn partly outside the strip is clipped, not indexed past it.
+[[test]]
+fn test_drawing_outside_the_strip_is_clipped() -> i32
+    let face: Face = Face.Small
+    var atlas: GlyphAtlas = GlyphAtlas.new()
+    var strip: RowStrip = RowStrip.new(4, 4, Theme.Opaque)
+    let ink = GlyphInk { face: face, c: 'h', x: -3, y: -3, fg: FG }
+    strip.clear(BG)
+    strip.draw_glyph(@&atlas, @ink)
+    # Inside the 4x4 strip is the glyph's lower right over the background.
+    for y in 0..4
+        for x in 0..4
+            let a: u8 = face.coverage('h', x + 3, y + 3)
+            assert strip.pixel(x, y) == opaque_reference(BG, FG, a), "clipped to the strip"
+    0
+
+# A strip reports the shape and theme it was built with, and reads blank
+# outside itself.
+[[test]]
+fn test_strip_reports_its_shape_and_theme() -> i32
+    let strip: RowStrip = RowStrip.new(7, 3, Theme.Alpha)
+    assert strip.width() == 7, "width"
+    assert strip.height() == 3, "height"
+    assert strip.theme() == Theme.Alpha, "theme"
+    assert strip.pixel(-1, 0) == 0, "left of the strip"
+    assert strip.pixel(0, -1) == 0, "above the strip"
+    assert strip.pixel(7, 0) == 0, "right of the strip"
+    assert strip.pixel(0, 3) == 0, "below the strip"
+    0

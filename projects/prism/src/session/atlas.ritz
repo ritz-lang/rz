@@ -1,0 +1,217 @@
+# The glyph coverage atlas and the strip a row painter precomposes into.
+#
+# The baked face packs two coverage levels per byte, so decoding it per
+# screen pixel costs a function call and two divisions per pixel. The atlas
+# expands each (face, codepoint) once to one coverage byte per pixel, and a
+# strip precomposes the ink over its background so the paint loop only copies
+# pixels.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+
+import backend.scanout { Scanout }
+import term.font { Face, FONT_FIRST, FONT_LAST }
+
+# One expansion per codepoint the baked table holds.
+const GLYPH_COUNT: i64 = (FONT_LAST - FONT_FIRST + 1) as i64
+
+# How a strip's pixels are composed, which fixes what a pixel means.
+pub enum Theme
+    # Every pixel is 0x00RRGGBB and carries no alpha.
+    Opaque
+    # Every pixel is premultiplied 0xAARRGGBB; the surface composites later.
+    Alpha
+
+# Divide a sum of two 8-bit products by 255 without a division. `x` is at
+# most 255*255, where this is exactly `x / 255`; the extra term carries the
+# truncation the division would.
+fn div255(x: u32) -> u32
+    (x + (x >> 8) + 1) >> 8
+
+# `fg` over `bg` at coverage 0..255, both opaque 0x00RRGGBB. The high byte
+# stays clear.
+pub fn compose_opaque(bg: u32, fg: u32, coverage: u8) -> u32
+    if coverage == 0
+        return bg
+    if coverage == 255
+        return fg
+    let w: u32 = coverage as u32
+    let iw: u32 = 255 - w
+    let r: u32 = div255(((fg >> 16) & 0xFF) * w + ((bg >> 16) & 0xFF) * iw)
+    let g: u32 = div255(((fg >> 8) & 0xFF) * w + ((bg >> 8) & 0xFF) * iw)
+    let b: u32 = div255((fg & 0xFF) * w + (bg & 0xFF) * iw)
+    (r << 16) | (g << 8) | b
+
+# `fg` over `bg` at coverage 0..255, both premultiplied 0xAARRGGBB. The
+# background's alpha is part of the composite, so a semitransparent surface
+# keeps it.
+pub fn compose_alpha(bg: u32, fg: u32, coverage: u8) -> u32
+    if coverage == 0
+        return bg
+    if coverage == 255
+        return fg
+    let w: u32 = coverage as u32
+    let iw: u32 = 255 - w
+    let a: u32 = div255(((fg >> 24) & 0xFF) * w + ((bg >> 24) & 0xFF) * iw)
+    let r: u32 = div255(((fg >> 16) & 0xFF) * w + ((bg >> 16) & 0xFF) * iw)
+    let g: u32 = div255(((fg >> 8) & 0xFF) * w + ((bg >> 8) & 0xFF) * iw)
+    let b: u32 = div255((fg & 0xFF) * w + (bg & 0xFF) * iw)
+    (a << 24) | (r << 16) | (g << 8) | b
+
+# One face's expanded coverage: every cell pixel of every glyph it holds.
+struct FaceAtlas
+    face: Face
+    width: i64
+    height: i64
+    ink: Vec<u8>        # width*height*GLYPH_COUNT, one coverage byte per pixel
+    ready: Vec<u8>      # one per codepoint: nonzero once expanded
+    expansions: i64
+
+impl FaceAtlas
+    fn new(face: Face) -> FaceAtlas
+        let w: i64 = face.cell_w()
+        let h: i64 = face.cell_h()
+        FaceAtlas {
+            face: face,
+            width: w,
+            height: h,
+            ink: vec_zeroed<u8>(w * h * GLYPH_COUNT),
+            ready: vec_zeroed<u8>(GLYPH_COUNT),
+            expansions: 0,
+        }
+
+    fn is_ready(self: @FaceAtlas, c: u8) -> bool
+        if c < FONT_FIRST or c > FONT_LAST
+            return false
+        self.ready.get((c - FONT_FIRST) as i64) != 0
+
+    fn coverage(self: @&FaceAtlas, c: u8, x: i64, y: i64) -> u8
+        if x < 0 or y < 0 or x >= self.width or y >= self.height
+            return 0
+        if c < FONT_FIRST or c > FONT_LAST
+            return 0
+        self.expand(c)
+        let gi: i64 = (c - FONT_FIRST) as i64
+        self.ink.get(gi * self.width * self.height + y * self.width + x)
+
+    # Expand `c`'s baked coverage to one byte per pixel, once.
+    fn expand(self: @&FaceAtlas, c: u8)
+        let gi: i64 = (c - FONT_FIRST) as i64
+        if self.ready.get(gi) != 0
+            return
+        let base: i64 = gi * self.width * self.height
+        for y in 0..self.height
+            for x in 0..self.width
+                self.ink.set(base + y * self.width + x, self.face.coverage(c, x, y))
+        self.ready.set(gi, 1)
+        self.expansions += 1
+
+# Coverage per (face, codepoint), expanded on first use.
+pub struct GlyphAtlas
+    small: FaceAtlas
+    large: FaceAtlas
+
+impl GlyphAtlas
+    pub fn new() -> GlyphAtlas
+        GlyphAtlas {
+            small: FaceAtlas.new(Face.Small),
+            large: FaceAtlas.new(Face.Large),
+        }
+
+    # How much of cell pixel (x, y) of `c` is ink, 0..255; zero outside the
+    # cell or the face's codepoint range.
+    pub fn coverage(self: @&GlyphAtlas, face: Face, c: u8, x: i64, y: i64) -> u8
+        match face
+            Face.Small => self.small.coverage(c, x, y)
+            Face.Large => self.large.coverage(c, x, y)
+
+    # Whether glyph `c` of `face` has been expanded yet.
+    pub fn is_ready(self: @GlyphAtlas, face: Face, c: u8) -> bool
+        match face
+            Face.Small => self.small.is_ready(c)
+            Face.Large => self.large.is_ready(c)
+
+    # How many glyphs of `face` the atlas has expanded.
+    pub fn expansions(self: @GlyphAtlas, face: Face) -> i64
+        match face
+            Face.Small => self.small.expansions
+            Face.Large => self.large.expansions
+
+# A glyph to compose: the face and codepoint, where its cell's top-left sits
+# in the strip, and the colour its ink is drawn in.
+pub struct GlyphInk
+    face: Face
+    c: u8
+    x: i64
+    y: i64
+    fg: u32
+
+# A run of precomposed pixels ready to copy to a scanout: one row of a text
+# grid, or one cell of it while the row strip is still to come.
+pub struct RowStrip
+    width: i64
+    height: i64
+    theme: Theme
+    pix: Vec<u32>
+
+impl RowStrip
+    # A width-by-height strip of blank pixels. A negative edge is empty.
+    pub fn new(width: i64, height: i64, theme: Theme) -> RowStrip
+        let w: i64 = if width < 0 then 0 else width
+        let h: i64 = if height < 0 then 0 else height
+        RowStrip {
+            width: w,
+            height: h,
+            theme: theme,
+            pix: vec_zeroed<u32>(w * h),
+        }
+
+    pub fn width(self: @RowStrip) -> i64
+        self.width
+
+    pub fn height(self: @RowStrip) -> i64
+        self.height
+
+    pub fn theme(self: @RowStrip) -> Theme
+        self.theme
+
+    # The composed pixel at (x, y), or 0 outside the strip.
+    pub fn pixel(self: @RowStrip, x: i64, y: i64) -> u32
+        if x < 0 or y < 0 or x >= self.width or y >= self.height
+            return 0
+        self.pix.get(y * self.width + x)
+
+    # Fill every pixel with `rgb`, the background the ink is composed over.
+    pub fn clear(self: @&RowStrip, rgb: u32)
+        for i in 0..self.pix.len()
+            self.pix.set(i, rgb)
+
+    # Compose `ink` over the strip; pixels outside the strip are clipped.
+    pub fn draw_glyph(self: @&RowStrip, atlas: @&GlyphAtlas, ink: @GlyphInk)
+        let cw: i64 = ink.face.cell_w()
+        let ch: i64 = ink.face.cell_h()
+        for gy in 0..ch
+            let y: i64 = ink.y + gy
+            if y < 0 or y >= self.height
+                continue
+            for gx in 0..cw
+                let x: i64 = ink.x + gx
+                if x < 0 or x >= self.width
+                    continue
+                let coverage: u8 = atlas.coverage(ink.face, ink.c, gx, gy)
+                if coverage == 0
+                    continue
+                let at: i64 = y * self.width + x
+                let composed: u32 = match self.theme
+                    Theme.Opaque => compose_opaque(self.pix.get(at), ink.fg, coverage)
+                    Theme.Alpha => compose_alpha(self.pix.get(at), ink.fg, coverage)
+                self.pix.set(at, composed)
+
+# Copy `strip`'s pixels to `out` with its top-left at (x0, y0). The copy
+# blends nothing and divides nothing. A free function because a Scanout is
+# generic and a method cannot carry the type parameter.
+pub fn paint_strip<S: Scanout>(strip: @RowStrip, out: @&S, x0: i64, y0: i64)
+    let w: i64 = strip.width()
+    let h: i64 = strip.height()
+    for y in 0..h
+        for x in 0..w
+            out.put(x0 + x, y0 + y, strip.pixel(x, y))

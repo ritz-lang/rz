@@ -24,9 +24,12 @@ import ritzlib.strview { StrView }
 import types.rect { Rect }
 import backend.scanout { Scanout }
 import input.keyboard { ScrollKey, SequenceMatch, scroll_sequence }
+import session.atlas {
+    GlyphAtlas, GlyphInk, RowStrip, Theme, compose_opaque, paint_strip,
+}
 import session.counters { FrameCounters }
 import session.cube_surface { CubeSurface, cube_paint }
-import term.font { Face, blend, face_for, paint_glyph }
+import term.font { Face, face_for }
 import session.guest_osc { GuestOsc }
 import session.painted { Painted, PaintedGrid }
 import session.heading { HEAD_W, HEAD_H, head_coverage }
@@ -138,6 +141,8 @@ pub struct Session
     grid_y: i64
     cells: Cells
     painted: PaintedGrid    # what the grid has put on the frame
+    atlas: GlyphAtlas       # glyph coverage, expanded once per (face, codepoint)
+    strip: RowStrip         # one cell's precomposed pixels, reused per cell
     pass: Secret
     key_buf: [8]u8          # a scroll sequence arriving from the tty
     key_len: i64
@@ -164,6 +169,8 @@ impl Session
             grid_y: 0,
             cells: Cells.new(1, 1),
             painted: PaintedGrid.new(1, 1),
+            atlas: GlyphAtlas.new(),
+            strip: RowStrip.new(1, 1, Theme.Opaque),
             pass: Secret { bytes: [0; PASS_MAX], len: 0 },
             key_buf: [0; 8],
             key_len: 0,
@@ -200,6 +207,7 @@ impl Session
     # pane's content rect, and a guest tile gets a resize event with its own.
     fn reflow(self: @&Session)
         self.face = face_for(self.width)
+        self.strip = RowStrip.new(self.face.cell_w(), self.face.cell_h(), Theme.Opaque)
         let term: Rect = split_rect(self.area, 0, self.layout.panes(), self.layout.split())
         let inner: Rect = content_rect(term)
         let inner_w: i64 = inner.right() as i64 - inner.left() as i64
@@ -433,6 +441,8 @@ impl Session
             grid_y: 0,
             cells: Cells.new(1, 1),
             painted: PaintedGrid.new(1, 1),
+            atlas: GlyphAtlas.new(),
+            strip: RowStrip.new(1, 1, Theme.Opaque),
             pass: Secret { bytes: [0; PASS_MAX], len: 0 },
             key_buf: [0; 8],
             key_len: 0,
@@ -486,7 +496,7 @@ fn paint_heading_at<S: Scanout>(out: @&S, x0: i64, y0: i64)
         for gx in 0..HEAD_W
             let a: u8 = head_coverage(gx, gy)
             if a != 0
-                out.put(x0 + gx, y0 + gy, blend(SPLASH, INK, a))
+                out.put(x0 + gx, y0 + gy, compose_opaque(SPLASH, INK, a))
 
 # The login form's text grid on a width-by-height screen: a fixed-width
 # block centred horizontally, with the word and form centred vertically as
@@ -742,7 +752,7 @@ fn paint_corners<S: Scanout>(tile: @Tile, out: @&S, rim: u32)
             out.put(xl, yb, tile.colour_rim(xl, yb, rim))
             out.put(xr, yb, tile.colour_rim(xr, yb, rim))
 
-fn paint_cell<S: Scanout>(s: @Session, out: @&S, p: @CellPaint)
+fn paint_cell<S: Scanout>(s: @&Session, out: @&S, p: @CellPaint)
     let cell: Cell = p.cell
     let bold: bool = (cell.attrs & ATTR_BOLD) != 0
     var fg: u32 = if cell.fg.is_default() then INK else cell.fg.value(bold)
@@ -761,14 +771,17 @@ fn paint_cell<S: Scanout>(s: @Session, out: @&S, p: @CellPaint)
     let ch: i64 = s.face.cell_h()
     let x0: i64 = s.grid_x + p.col * cw
     let y0: i64 = s.grid_y + p.row * ch
-    # The cell is its background, then the glyph's coverage over it, one
-    # screen pixel per coverage level. A whole-frame paint already filled
-    # the grid with the surface, so only a cell that differs fills again.
-    # Only a visible glyph needs the coverage pass; most cells are blank.
-    if p.backdrop == Backdrop.PerCell or bg != p.surface
-        out.fill_rect(x0, y0, cw, ch, bg)
+    # A glyph cell is composed into the strip, background and ink together,
+    # and copied: the paint loop blends and divides nothing. A blank or
+    # invisible cell needs only its background. A whole-frame paint already
+    # filled the grid, so it fills again only a cell that differs.
     if cell.ch != ' ' and fg != bg
-        paint_glyph(s.face, cell.ch, x0, y0, fg, bg, out)
+        let ink = GlyphInk { face: s.face, c: cell.ch, x: 0, y: 0, fg: fg }
+        s.strip.clear(bg)
+        s.strip.draw_glyph(@&s.atlas, @ink)
+        paint_strip(@&s.strip, out, x0, y0)
+    else if p.backdrop == Backdrop.PerCell or bg != p.surface
+        out.fill_rect(x0, y0, cw, ch, bg)
     if (cell.attrs & ATTR_UNDERLINE) != 0
         for gx in 0..cw
             out.put(x0 + gx, y0 + ch - 1, fg)
