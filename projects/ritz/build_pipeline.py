@@ -2165,13 +2165,18 @@ def freestanding_target(bin_config: BinaryConfig, opt_level: int = 0) -> Target:
             "-ffreestanding",
         ]
     else:
-        # Harland enables SSE only: its kernel never sets CR4.OSXSAVE or
-        # XCR0, so any VEX/EVEX instruction is #UD (Invalid Opcode) in a
-        # Harland process. A Harland binary names a fixed CPU, never the
-        # build host's: #4912's `-march=native -mno-avx` still emitted
-        # %ymm struct copies on an AVX10 host (+avx10.1-512 survives
-        # -avx), and the object's store key never said which host built it
-        # (AGAST #4965). -mno-avx stays as a belt over a baseline change.
+        # Harland's kernel sets CR4.OSXSAVE and XCR0 for x87/SSE (plus AVX
+        # when the CPU offers it) and saves each process's state with
+        # XSAVE/XRSTOR (AGAST #5617), so VEX instructions are legal for a
+        # process. Compiled code still must not use them: the kernel itself
+        # runs between saves, using SSE only with interrupts disabled, and a
+        # process must start correctly on a CPU whose XCR0 lacks AVX. A Harland
+        # binary therefore names a fixed CPU, never the build host's:
+        # #4912's `-march=native -mno-avx` still emitted %ymm struct copies
+        # on an AVX10 host (+avx10.1-512 survives -avx), and the object's
+        # store key never said which host built it (AGAST #4965). -maes
+        # lets cryptosec's AES-NI path compile; -mno-avx stays as a belt
+        # over a baseline change.
         harland = bin_config.target_os == "harland"
         target = normalize_triple(target)
         clang_flags = [
@@ -2187,6 +2192,7 @@ def freestanding_target(bin_config: BinaryConfig, opt_level: int = 0) -> Target:
                       # pre-Skylake).
         ]
         if harland:
+            clang_flags.append("-maes")
             clang_flags.append("-mno-avx")
         # Add PIC flag if explicitly requested or for Linux targets
         if bin_config.pic or target.endswith("-linux"):

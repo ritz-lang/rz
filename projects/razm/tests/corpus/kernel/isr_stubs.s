@@ -128,10 +128,19 @@ gdt_flush:
     swapgs
     movl $1, %ebx
 2:
+    # %ebx is 1 only when this NMI found the user's GS, so the vectors it
+    # interrupted belong to a process: save them before the handler runs.
+    # A kernel-mode NMI must not touch the saved area.
+    testl %ebx, %ebx
+    jz 4f
+    call simd_save_current
+4:
     movq %rsp, %rdi
     call exception_handler
     testl %ebx, %ebx
     jz 3f
+    # Returning to that process: restore the state the handler replaced.
+    call simd_restore_current
     swapgs                       # back to the GS it interrupted
 3:
     popq %r15
@@ -270,6 +279,14 @@ isr_stub_2:
 # RSP points to InterruptFrame
 .global isr_common
 isr_common:
+    # Save the interrupted process's SIMD state before any C handler can
+    # use the vectors. A kernel-mode trap must not: neither does the kernel
+    # keep a saved area for itself, nor may it overwrite the user's.
+    testq $3, 144(%rsp)
+    jz 9f
+    call simd_save_current
+9:
+
     # Call the Ritz exception handler
     # RDI = pointer to InterruptFrame (first argument in System V ABI)
     movq %rsp, %rdi
@@ -280,6 +297,9 @@ isr_common:
     testq $3, 144(%rsp)
     jz 1f
     call reap_if_marked
+    # Back to that process: load its own state over whatever the handler
+    # left in the vectors.
+    call simd_restore_current
 1:
 
     # Restore all general-purpose registers
@@ -314,6 +334,13 @@ isr_common:
 
 .global irq_common
 irq_common:
+    # As isr_common: a user frame's SIMD state is saved before the handler
+    # and restored on the way back; a kernel-mode IRQ does neither.
+    testq $3, 144(%rsp)
+    jz 9f
+    call simd_save_current
+9:
+
     # Call the Ritz IRQ handler
     movq %rsp, %rdi
     call irq_handler
@@ -323,6 +350,7 @@ irq_common:
     testq $3, 144(%rsp)
     jz 1f
     call reap_if_marked
+    call simd_restore_current
 1:
 
     # Restore all general-purpose registers

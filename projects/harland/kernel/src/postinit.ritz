@@ -9,6 +9,7 @@
 # since #4335: a misbehaving NIC made a real-hardware boot panic before
 # init ran.
 
+import ritzlib.option { Option }
 import klog { klog, klog_dec, klog_hex }
 import serial { StrView }
 import mm.pmm {
@@ -27,13 +28,21 @@ import drivers.msix { msix_print_all, msix_vector_alloc, msix_vector_count }
 import drivers.virtio.net { virtio_net_msix_enabled, virtio_net_irq_count, virtio_net_rx_wait_count, virtio_net_rx_halt_count }
 import drivers.ahci.ahci { ahci_enable_msi, ahci_msi_read_check, ahci_irq_count, ahci_irq_wait_count, ahci_irq_missed_count }
 import drivers.nvme.nvme { nvme_enable_msix, nvme_msix_read_check, nvme_irq_count, nvme_irq_wait_count, nvme_irq_missed_count, nvme_irq_halt_count, nvme_irq_idle_probe }
-import io { enable_interrupts, disable_interrupts, halt_loop, rdtsc }
+import io { enable_interrupts, disable_interrupts, halt_loop, interrupts_enabled, rdtsc }
 import tty.console { tty_console_input, tty_console_get_flags, tty_console_set_flags, tty_console_ldisc }
 import tty.pty { pty_create, pty_count, pty_master, pty_slave, pty_release, PTY_MAX }
 import arch.x86_64.tsc { delay_us, deadline_after_us, deadline_passed, tsc_hz, time_ns }
 import drivers.rtc { realtime_ns_now, set_realtime }
 import arch.x86_64.random { random_self_test }
 import crypto.selftest { crypto_self_test }
+import arch.x86_64.simd {
+    simd_avx_enabled, simd_seed_ymm, simd_slot_word, simd_trap_arm, simd_trap_disarm
+}
+import arch.x86_64.xsave_area {
+    XMM0_OFF, XMM2_OFF, YMM0_HI_OFF, XSTATE_BV_OFF, XSTATE_BV_YMM
+}
+import cryptosec.aes
+import cryptosec.cpuid { cpu_has_aes_ni }
 import boot_options { boot_cmdline, cmdline_unknown_word }
 import arch.x86_64.apcall { ap_run_nvme_probe }
 import drivers.virtio.blk { VirtioBlkDevice, virtio_blk_get_device, virtio_blk_test, virtio_blk_read, virtio_blk_msix_vector, virtio_blk_irq_count, virtio_blk_irq_wait_count, virtio_blk_irq_halt_count }
@@ -374,6 +383,8 @@ pub fn boot_self_tests()
     # The published ChaCha20, Poly1305 and HKDF-SHA256 vectors (RFC 8439,
     # RFC 5869) match, so the crypt block layer's primitives are intact.
     boot_test_result("crypto", crypto_self_test())
+    # Cryptosec's AES-NI path runs in ring 0 on the boot CPU.
+    boot_test_result("aes-ni", aes_ni_self_test())
     boot_test_result("higher-half", higher_half_self_test())
     boot_test_result("heap", heap_self_test())
     let pair: ChannelPair = channel_create()
@@ -601,6 +612,8 @@ const DRIVER_STUB_SHM_WAIT: u64 = 6
 const DRIVER_STUB_MMIO_MAP: u64 = 21
 const DRIVER_STUB_DMA_ALLOC: u64 = 22
 const DRIVER_STUB_DMA_FREE: u64 = 23
+const DRIVER_STUB_SIMD_SPIN: u64 = 50
+const DRIVER_STUB_SIMD_TRAP: u64 = 51
 const DRIVER_STUB_TAIL: u64 = 33
 const DRIVER_STUB_COOKIE: u64 = 0x4713
 # SCHED_HZ is 100: a 50 ms spin spans five ticks.
@@ -716,6 +729,189 @@ fn driver_preempt_self_test() -> bool
     klog_dec(preempted as i64)
     klog("\n")
     return ok and preempted > 0
+
+# Wait for pid's process to stop, then its exit status. None when the caller
+# never had a process.
+fn driver_wait_status(pid: i64) -> Option<i64>
+    if pid <= 0
+        return None
+    var code: i64 = 0
+    while proc_child_status(pid as u64, @code) == PROC_CHILD_LIVE
+        sched_yield()
+    Some(process_wait(pid as i32))
+
+# simd-preempt: two processes run at once, each leaving a distinct pattern in
+# the low halves of xmm0/xmm2 and reading its own lanes back after every
+# preemption. The kernel seeds a distinct YMM0 high half per process and
+# checks both saved areas after the exits, so the AVX half is covered on a
+# CPU that offers it.
+const DRIVER_SIMD_SPIN_MS: u64 = 300
+const DRIVER_SIMD_YMM_LOW_BASE: u64 = 0x5617_0000_0000_0000
+const DRIVER_SIMD_YMM_HIGH_BASE: u64 = 0x5617_0001_0000_0000
+const DRIVER_SIMD_PATTERN_TAG: u64 = 0x5617_0000
+
+# The pattern the stub leaves: its pid shifted and OR-ed into every byte,
+# plus DRIVER_SIMD_PATTERN_TAG. The stub has no immediate multiply, so it
+# builds the value with the same shift/OR loop; the add wraps, as `addq` does.
+fn driver_simd_pattern(pid: u64) -> u64
+    var pattern: u64 = pid
+    for _ in 0..7
+        pattern = (pattern << 8) | pid
+    pattern +% DRIVER_SIMD_PATTERN_TAG
+
+fn driver_simd_ymm_low(pid: u64) -> u64
+    DRIVER_SIMD_YMM_LOW_BASE + pid
+
+fn driver_simd_ymm_high(pid: u64) -> u64
+    DRIVER_SIMD_YMM_HIGH_BASE + pid
+
+# The slot holding `pid`, or None when no process has it.
+fn driver_slot_of_pid(pid: i64) -> Option<i32>
+    for slot in 0..MAX_PROCS
+        if proc_at(slot).pid == pid as u64
+            return Some(slot)
+    None
+
+# Seed the YMM0 high half of the process in `slot`, when there is one.
+fn simd_seed_slot(slot: Option<i32>, pid: i64)
+    match slot
+        Some(s) =>
+            simd_seed_ymm(s, driver_simd_ymm_low(pid as u64), driver_simd_ymm_high(pid as u64))
+        None =>
+            pass
+
+# True when the process in `slot` left the seeded YMM0 high half behind.
+fn simd_slot_matches(slot: Option<i32>, pid: i64) -> bool
+    match slot
+        Some(s) => simd_area_matches(s, pid as u64)
+        None => false
+
+fn simd_word_is(slot: i32, off: u64, want: u64) -> bool
+    match simd_slot_word(slot, off)
+        Some(word) => word == want
+        None => false
+
+# True when slot's saved area holds the lanes its process left: the pattern
+# in xmm0's low half and the stub's `incq` successor (P+1) in xmm2's, zeros
+# above, plus the seeded YMM0 high half when AVX is enabled. XSTATE_BV must
+# say YMM is present then.
+fn simd_area_matches(slot: i32, pid: u64) -> bool
+    let pattern: u64 = driver_simd_pattern(pid)
+    if not simd_word_is(slot, XMM0_OFF, pattern)
+        return false
+    if not simd_word_is(slot, XMM0_OFF + 8, 0)
+        return false
+    if not simd_word_is(slot, XMM2_OFF, pattern +% 1)
+        return false
+    if not simd_word_is(slot, XMM2_OFF + 8, 0)
+        return false
+    if not simd_avx_enabled()
+        return true
+    if not simd_word_is(slot, YMM0_HI_OFF, driver_simd_ymm_low(pid))
+        return false
+    if not simd_word_is(slot, YMM0_HI_OFF + 8, driver_simd_ymm_high(pid))
+        return false
+    match simd_slot_word(slot, XSTATE_BV_OFF)
+        Some(state) => (state & XSTATE_BV_YMM) != 0
+        None => false
+
+fn simd_preempt_self_test() -> bool
+    klog("\nTesting two processes' SIMD state across preemption...\n")
+    let cycles: u64 = tsc_hz() / 1000 * DRIVER_SIMD_SPIN_MS
+    if cycles == 0
+        klog("  no TSC frequency\n")
+        return false
+    let before: u64 = sched_preemption_count()
+    sched_start(proc_current_slot())
+    let first: i64 = process_spawn_image(driver_stub(), DRIVER_STUB_SIMD_SPIN, cycles)
+    let first_slot: Option<i32> = driver_slot_of_pid(first)
+    simd_seed_slot(first_slot, first)
+    var second: i64 = 0
+    if first > 0
+        second = process_spawn_image(driver_stub(), DRIVER_STUB_SIMD_SPIN, cycles)
+    let second_slot: Option<i32> = driver_slot_of_pid(second)
+    simd_seed_slot(second_slot, second)
+    var ok: bool = first > 0 and second > 0 and first_slot.is_some() and second_slot.is_some()
+    if ok
+        let first_code: i64 = driver_wait_status(first).unwrap_or(-1)
+        let second_code: i64 = driver_wait_status(second).unwrap_or(-1)
+        klog("  statuses ")
+        klog_dec(first_code)
+        klog(", ")
+        klog_dec(second_code)
+        klog("\n")
+        ok = first_code == 0 and second_code == 0
+    if ok
+        ok = simd_slot_matches(first_slot, first) and simd_slot_matches(second_slot, second)
+        if not ok
+            klog("  a saved SIMD area does not match its process\n")
+    sched_stop()
+    let preempted: u64 = sched_preemption_count() - before
+    klog("  preemptions ")
+    klog_dec(preempted as i64)
+    klog("\n")
+    ok and preempted > 0
+
+# simd-trap: the process loads known values and executes INT3. The armed
+# handler poisons the live vectors and resumes after the INT3; only the exit
+# path's restore brings the process's own values back, which the stub then
+# checks. The saved area must match after the exit, YMM included.
+fn simd_trap_self_test() -> bool
+    klog("\nTesting a process's SIMD state across a trap...\n")
+    sched_start(proc_current_slot())
+    simd_trap_arm()
+    let pid: i64 = process_spawn_image(driver_stub(), DRIVER_STUB_SIMD_TRAP, 0)
+    let slot: Option<i32> = driver_slot_of_pid(pid)
+    simd_seed_slot(slot, pid)
+    let code: i64 = driver_wait_status(pid).unwrap_or(-1)
+    simd_trap_disarm()
+    sched_stop()
+    klog("  status ")
+    klog_dec(code)
+    klog("\n")
+    var ok: bool = pid > 0 and slot.is_some()
+    if ok
+        ok = code == 0 and simd_slot_matches(slot, pid)
+    ok
+
+# The FIPS-197 C.3 AES-256 vector through cryptosec's AES-NI path, in ring 0.
+# A CPU without AES-NI skips it; the boot gate's QEMU passes Haswell-v1,
+# which has the instruction set.
+fn aes_ni_self_test() -> bool
+    klog("\nTesting the kernel's AES-NI path (FIPS-197 C.3)...\n")
+    if cpu_has_aes_ni() == 0
+        klog("  no AES-NI on this CPU; skipped\n")
+        return true
+    let key: [32]u8 = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F]
+    let plain: [16]u8 = [
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+        0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]
+    let expected: [16]u8 = [
+        0x8E, 0xA2, 0xB7, 0xCA, 0x51, 0x67, 0x45, 0xBF,
+        0xEA, 0xFC, 0x49, 0x90, 0x4B, 0x49, 0x60, 0x89]
+    # The kernel's SIMD use keeps interrupts disabled (simd.ritz): a timer
+    # IRQ between the rounds' loads and stores would run compiled code over
+    # the vector registers the block cipher holds.
+    let had_if: bool = interrupts_enabled()
+    if had_if
+        disable_interrupts()
+    var ctx: Aes256
+    aes256_init(@ctx, @key[0])
+    var cipher: [16]u8
+    aes256_encrypt_block_ni(@ctx, @plain[0], @cipher[0])
+    if had_if
+        enable_interrupts()
+    for i in 0..16
+        if cipher[i] != expected[i]
+            klog("  byte ")
+            klog_dec(i as i64)
+            klog(" is not FIPS-197's ciphertext\n")
+            return false
+    true
 
 # driver-reap (#4714, RING1_DRIVER.md Tests 4): pid 1 marks a spinning stub
 # with process_mark_exit. The stub never makes a syscall, so only the return
@@ -2285,6 +2481,9 @@ fn driver_process_tests()
     boot_test_result("driver-enter", driver_enter_self_test())
     boot_test_result("driver-fault", driver_fault_self_test())
     boot_test_result("driver-preempt", driver_preempt_self_test())
+    # A process's XMM/YMM values survive preemption and a trap.
+    boot_test_result("simd-preempt", simd_preempt_self_test())
+    boot_test_result("simd-trap", simd_trap_self_test())
     boot_test_result("driver-reap", driver_reap_self_test())
     boot_test_result("drv-irq-wait", drv_irq_wait_self_test())
     boot_test_result("console-poll", console_poll_self_test())

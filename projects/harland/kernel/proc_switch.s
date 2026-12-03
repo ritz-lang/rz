@@ -54,6 +54,8 @@ proc_first_entry:
     # A process marked PROC_REAP before it ever ran does not enter user mode
     # either (#4714, syscall_entry.s reap_if_marked).
     call reap_if_marked
+    # Its area was reset by sched_prepare_user: load the INIT state.
+    call simd_restore_current
     popq %r15
     popq %r14
     popq %r13

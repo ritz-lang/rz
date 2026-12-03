@@ -1,8 +1,12 @@
 """AGAST #4912, #4965: a Harland [[bin]] compiles for a fixed, AVX-free CPU.
 
-Harland's kernel enables SSE only (it never sets CR4.OSXSAVE or XCR0), so any
-VEX/EVEX instruction is #UD in a Harland process: buddhafinger died at
-startup on a 256-byte `vmovdqu %ymm` struct copy.
+Harland's kernel enables SSE, and since AGAST #5617 XSAVE with its process
+areas, but compiled code stays at a baseline without AVX: the kernel runs
+between the save and restore and expects no compiler-generated VEX/EVEX
+instruction, and a process must start on a CPU whose XCR0 lacks AVX. Before
+the baseline was fixed, buddhafinger died at startup on a 256-byte
+`vmovdqu %ymm` struct copy, and an AVX10 host kept AVX-512 after
+`-mno-avx`.
 
 #4912 added -mno-avx after -march=native. That is not enough: on an AVX10
 build host (skronk-5's Xeon 6975P-C) -march=native passes `+avx10.1-512`,
@@ -58,6 +62,9 @@ def test_harland_binaries_name_a_fixed_cpu_not_the_build_host(buildpy, tmp_path)
     assert not any("native" in f for f in flags), flags
     assert [f for f in flags if f.startswith("-march=")] == [f"-march={buildpy.HARLAND_MARCH}"]
     assert "-mno-avx" in flags
+    # Cryptosec's AES-NI path compiles for the kernel (AGAST #5617); the
+    # x86-64-v2 baseline does not include it.
+    assert "-maes" in flags
 
 
 @pytest.mark.unit

@@ -255,6 +255,10 @@ syscall_entry:
     pushq %r14
     pushq %r15
 
+    # The caller's SIMD state, before syscall_handler can use the vectors.
+    # The arguments are already on the stack above; the exit restores it.
+    call simd_save_current
+
     # Enable interrupts during syscall handling. The timer IRQ (IST=0)
     # pushes onto this process's kernel stack and only counts the tick: the
     # kernel is never preempted, a syscall leaves the CPU only by blocking
@@ -307,6 +311,8 @@ syscall_entry:
     # enters sys_exit_impl instead, before the sysretq / IRETQ choice. The
     # call clobbers only registers popped from the frame below.
     call reap_if_marked
+    # Not reaped: return the caller's SIMD state over the handler's.
+    call simd_restore_current
 
     # Restore callee-saved registers (CRITICAL: must restore user's RBX!)
     popq %r15
@@ -433,6 +439,10 @@ jump_to_userspace:
     pushq $USER_CS               # CS (64-bit user code, ring 3)
     pushq %rdi                   # RIP (entry point)
 
+    # The frame is built (RSP 16-byte aligned for the call); RDI/RSI are on
+    # it. Restore the process's SIMD state, then enter with zeroed GPRs.
+    call simd_restore_current
+
     # Clear all general purpose registers (security)
     xorq %rax, %rax
     xorq %rbx, %rbx
@@ -503,9 +513,10 @@ jump_to_userspace_with_args:
     # Disable interrupts during transition
     cli
 
-    # Save argc and argv before we clobber RDX/RCX
-    movq %rdx, %r8              # Save argc in R8
-    movq %rcx, %r9              # Save argv in R9
+    # Save argc and argv before we clobber RDX/RCX: R12/R13 survive the
+    # simd_restore_current call, R8/R9 do not.
+    movq %rdx, %r12
+    movq %rcx, %r13
 
     # Build IRET frame for Ring 3
     # Stack layout for IRETQ: RIP, CS, RFLAGS, RSP, SS
@@ -516,11 +527,14 @@ jump_to_userspace_with_args:
     pushq $USER_CS               # CS (64-bit user code, ring 3)
     pushq %rdi                   # RIP (entry point)
 
+    # The frame is built, so RSP is 16-byte aligned for the call.
+    call simd_restore_current
+
     # Set up main() arguments per SysV AMD64 ABI:
     #   RDI = argc (first argument)
     #   RSI = argv (second argument)
-    movq %r8, %rdi              # argc
-    movq %r9, %rsi              # argv
+    movq %r12, %rdi
+    movq %r13, %rsi
 
     # Clear other registers (security)
     xorq %rax, %rax

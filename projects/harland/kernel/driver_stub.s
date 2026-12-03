@@ -200,6 +200,19 @@
 #   mode 42 (QUIESCE_REVOKE): step 2, then 3 CapRevoke of the IRQ handle
 #                   is 0 (the kernel quiesces the device there), 4
 #                   DrvDmaFree of the run is then Errno.Perm. Exit.
+#   modes 50-51: the process's SIMD state survives preemption and a
+#                   trap. Both derive a pattern P from their pid and put it
+#                   in the low 64-bit halves of xmm0 and xmm2 (P+1); MOVQ
+#                   clears each upper half. The kernel seeds ymm0's high half
+#                   in the process's saved area, so AVX needs no stub
+#                   instruction. After the kernel has switched away and back,
+#                   each stub reads its lanes and exits with the number of
+#                   the first that differs, else 0.
+#   mode 50 (SIMD_SPIN): spins RSI TSC cycles, so the timer preempts it
+#                   repeatedly with the values live.
+#   mode 51 (SIMD_TRAP): executes INT3; the armed boot-test handler poisons
+#                   the live vector registers and resumes, so only the exit
+#                   path's restore can pass the check.
 # Report: Getpid, the CPL from CS, and arg1, packed into the exit status
 #   (arg1 & 0x7FFF) << 16 | cpl << 8 | (pid & 0xFF)
 # which the kernel decodes and logs as "[driver] pid N cpl C arg1 K".
@@ -248,6 +261,8 @@
 .equ DRIVER_STUB_QUIESCE, 40
 .equ DRIVER_STUB_QUIESCE_DMA, 41
 .equ DRIVER_STUB_QUIESCE_REVOKE, 42
+.equ DRIVER_STUB_SIMD_SPIN, 50
+.equ DRIVER_STUB_SIMD_TRAP, 51
 
 # DrvMmioMap and DrvDmaAlloc (mm/vmm.ritz, driver_abi/src/dma.ritz,
 # postinit.ritz MMIO_TEST_*)
@@ -412,6 +427,10 @@ driver_stub_start:
     cmpq $DRIVER_STUB_RING_TX, %r12
     jbe .Ldriver_stub_retire
 .Ldriver_stub_not_retire:
+    cmpq $DRIVER_STUB_SIMD_SPIN, %r12
+    je .Ldriver_stub_simd_spin
+    cmpq $DRIVER_STUB_SIMD_TRAP, %r12
+    je .Ldriver_stub_simd_trap
     cmpq $DRIVER_STUB_TAIL, %r12
     je driver_stub_tail
     cmpq $DRIVER_STUB_ADDR, %r12
@@ -1600,6 +1619,63 @@ driver_stub_start:
 .Lquiesce_pass:
     xorl %r15d, %r15d
 .Lquiesce_fail:
+    movl %r15d, %edi
+    movq $SYS_EXIT, %rax
+    syscall
+    ud2
+
+# Modes 50-51. r14 = the spin deadline (0 in mode 51, which traps instead);
+# r8 = P, r9 = P+1, the values the process leaves in xmm0 and xmm2; r15 = the
+# lane that differed. P = the pid repeated in every byte plus 0x56170000, so
+# two concurrent processes load distinct values the kernel can tell apart.
+.Ldriver_stub_simd_spin:
+    movq %r13, %r14
+    jmp .Lsimd_setup
+.Ldriver_stub_simd_trap:
+    xorl %r14d, %r14d
+.Lsimd_setup:
+    movq $SYS_GETPID, %rax
+    syscall
+    movq %rax, %r8
+    movl $7, %ecx
+1:
+    shlq $8, %r8
+    orq %rax, %r8
+    decl %ecx
+    jnz 1b
+    movabsq $0x56170000, %rax
+    addq %rax, %r8                   # P
+    movq %r8, %r9
+    incq %r9                         # P+1
+    movq %r8, %xmm0                  # MOVQ clears xmm0's upper half
+    movq %r9, %xmm2
+    testq %r14, %r14
+    jz .Lsimd_trap
+    rdtsc
+    shlq $32, %rdx
+    orq %rdx, %rax
+    addq %rax, %r14                  # the deadline: now + arg1 cycles
+.Lsimd_spin:
+    pause
+    rdtsc
+    shlq $32, %rdx
+    orq %rdx, %rax
+    cmpq %r14, %rax
+    jb .Lsimd_spin
+    jmp .Lsimd_check
+.Lsimd_trap:
+    int3                             # RIP resumes after it
+.Lsimd_check:
+    movl $1, %r15d                   # 1: xmm0 low
+    movq %xmm0, %rax
+    cmpq %r8, %rax
+    jne .Lsimd_fail
+    movl $2, %r15d                   # 2: xmm2 low
+    movq %xmm2, %rax
+    cmpq %r9, %rax
+    jne .Lsimd_fail
+    xorl %r15d, %r15d
+.Lsimd_fail:
     movl %r15d, %edi
     movq $SYS_EXIT, %rax
     syscall
