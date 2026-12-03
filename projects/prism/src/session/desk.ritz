@@ -15,6 +15,7 @@
 # does.
 
 import ritzlib.ct { ct_eq }
+import ritzlib.instant { Instant }
 import ritzlib.span { Span }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
@@ -22,6 +23,7 @@ import ritzlib.strview { StrView }
 import types.rect { Rect }
 import backend.scanout { Scanout }
 import input.keyboard { ScrollKey, SequenceMatch, scroll_sequence }
+import session.counters { FrameCounters }
 import session.cube_surface { CubeSurface, cube_paint }
 import session.font { Face, blend, face_for, paint_glyph }
 import session.guest_osc { GuestOsc }
@@ -145,6 +147,7 @@ pub struct Session
     guest_on: bool
     guest_dirty: bool       # the guest tile must be painted again
     osc: GuestOsc           # the shell's partial guest request, across reads
+    counters: FrameCounters # work since begin_frame: the pump reports it
 
 impl Session
     # A session for a width-by-height screen, showing the splash.
@@ -169,7 +172,8 @@ impl Session
             guest: CubeSurface.new(),
             guest_on: false,
             guest_dirty: false,
-            osc: GuestOsc.new()
+            osc: GuestOsc.new(),
+            counters: FrameCounters.new()
         }
         s.reflow()
         s
@@ -378,11 +382,20 @@ impl Session
     pub fn needs_paint(self: @Session) -> bool
         self.stale
 
+    # Clear the frame counters. Call it before the frame's first drain, then
+    # read frame_counters after the paint.
+    pub fn begin_frame(self: @&Session)
+        self.counters.reset()
+
+    # The work the frame since begin_frame has done.
+    pub fn frame_counters(self: @Session) -> FrameCounters
+        self.counters
 
     # Raw bytes from the shell on the pty: drawn as a terminal draws them,
     # escape sequences and all, except a guest request, which names a guest
     # and is answered with a split tile. The caller paints.
     pub fn show_stream(self: @&Session, output: StrView)
+        self.counters.add_parsed(output.len())
         var rest: StrView = output
         while rest.len() > 0
             let run: i64 = self.osc.plain_run(rest)
@@ -428,7 +441,8 @@ impl Session
             guest: CubeSurface.new(),
             guest_on: false,
             guest_dirty: false,
-            osc: GuestOsc.new()
+            osc: GuestOsc.new(),
+            counters: FrameCounters.new()
         }
         s.reflow()
         s
@@ -446,11 +460,13 @@ impl Session
 # change, otherwise only the rows that changed. A free function because a
 # method can't be generic.
 pub fn session_paint<S: Scanout>(s: @&Session, out: @&S)
+    let started: Instant = Instant.now()
     match s.phase
         Splash => paint_splash(s, out)
         Login => paint_login(s, out)
         Terminal => paint_cells(s, out)
     s.stale = false
+    s.counters.add_frame_micros(started.elapsed().as_micros())
 
 # The login surface is the compositor's, not a terminal's: the brand fill
 # and word, with the login form centred beneath the word and no tile.
@@ -575,7 +591,9 @@ fn paint_plan<S: Scanout>(s: @&Session, out: @&S, surface: u32, backdrop: Backdr
 # cell, when the session is stale) and record what each now holds.
 fn paint_changed<S: Scanout>(s: @&Session, out: @&S, rows: RowRange, surface: u32, backdrop: Backdrop)
     let cols: i64 = s.cells.cols()
+    var damaged: bool = false
     for row in rows.lo..rows.hi
+        var strip: bool = false
         for col in 0..cols
             let cell: Cell = s.cells.cell_at(row, col)
             let cursor: bool = s.cells.is_cursor(row, col)
@@ -587,6 +605,16 @@ fn paint_changed<S: Scanout>(s: @&Session, out: @&S, rows: RowRange, surface: u3
                 }
                 paint_cell(s, out, @paint)
                 s.painted.record(row, col, now)
+                s.counters.add_changed_cell()
+                strip = true
+        if strip
+            s.counters.add_strip()
+            damaged = true
+    # The changed rows are one damage rect. The damage layer (#5575) splits
+    # them into their own rects; until then this is the rectangle a frame
+    # composites.
+    if damaged
+        s.counters.add_rect()
 
 # The cube in its pane's content rect: the tile fill first, so the previous
 # frame's pixels do not show around the new one.
@@ -617,12 +645,15 @@ fn paint_tile_rect<S: Scanout>(out: @&S, rect: Rect)
 # (Session.pane / Session.relayout). A pane with a guest paints its own two
 # tiles, because the split lives inside the pane.
 pub fn session_paint_pane<S: Scanout>(s: @&Session, out: @&S, rim: u32)
+    let started: Instant = Instant.now()
     if s.guest_on
         paint_split_pane(s, out, rim)
+        s.counters.add_frame_micros(started.elapsed().as_micros())
         return
     # A stale pane is not always one whose tile was just filled.
     paint_plan(s, out, TILE_BG, Backdrop.PerCell)
     s.stale = false
+    s.counters.add_frame_micros(started.elapsed().as_micros())
 
 # The terminal and its guest inside a workspace pane: the pane's area becomes
 # the canvas and the two tiles, and both grids repaint.

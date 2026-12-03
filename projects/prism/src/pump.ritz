@@ -4,10 +4,13 @@
 # spends a whole frame on a few lines of the burst; drain takes everything
 # the terminal has ready, up to a budget, so one paint covers the burst.
 
-import ritzlib.span { Span }
+import ritzlib.instant { Instant }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
-import session.desk { Session }
+import backend.scanout { Scanout }
+import session.desk { Session, session_paint }
 import session.terminal { OutputSource, TerminalRead }
 
 # How much one drain call ingests before returning to the caller to paint.
@@ -42,3 +45,93 @@ fn fed_or(total: i64, none: Drained) -> Drained
     if total == 0
         return none
     Drained.Fed(total)
+
+# What one pumped frame did.
+pub enum Frame
+    Painted     # the drain fed bytes and the session painted once
+    Idle        # nothing was ready or the terminal closed: no paint
+
+# Run one frame: drain a batch, then paint once. The paint is outside the
+# loop in `drain`, so a batch of any size costs one frame, never one per
+# character or per read.
+pub fn frame_once<R: OutputSource, S: Scanout>(
+    s: @&Session, src: @&R, out: @&S, buf: Span<u8>, budget: i64
+) -> Frame
+    s.begin_frame()
+    match drain(s, src, buf, budget)
+        Drained.Fed(_) =>
+            session_paint(s, out)
+            Frame.Painted
+        Drained.Idle => Frame.Idle
+        Drained.Ended => Frame.Idle
+
+# What a whole stream cost: how many frames it took, how many bytes they
+# parsed, and how long the drain-paint loop ran.
+pub struct Stream
+    frames: i64
+    bytes: i64
+    micros: i64
+
+impl Stream
+    # The frames the stream took.
+    pub fn frames(self: @Stream) -> i64
+        self.frames
+
+    # The bytes those frames parsed.
+    pub fn bytes(self: @Stream) -> i64
+        self.bytes
+
+    # The drain-paint loop's wall time, in whole milliseconds.
+    pub fn millis(self: @Stream) -> i64
+        self.micros / 1000
+
+# Feed all of `src` to `s` one frame at a time, until the source reports
+# nothing ready. A stream of N bytes at budget B takes ceil(N / B) paints.
+pub fn stream_frames<R: OutputSource, S: Scanout>(
+    s: @&Session, src: @&R, out: @&S, buf: Span<u8>, budget: i64
+) -> Stream
+    let start: Instant = Instant.now()
+    var frames: i64 = 0
+    var bytes: i64 = 0
+    loop
+        match frame_once(s, src, out, buf, budget)
+            Frame.Painted =>
+                frames += 1
+                bytes += s.frame_counters().bytes_parsed()
+            Frame.Idle =>
+                return Stream {
+                    frames: frames,
+                    bytes: bytes,
+                    micros: start.elapsed().as_micros(),
+                }
+
+# A fixed buffer as a pane's output: each read returns the next slice and,
+# at the end, Idle as a pty with nothing ready. It is the replay source for
+# a benchmark or a test that must not need a writer on the other end.
+pub struct BufferedSource
+    data: String
+    at: i64
+
+impl BufferedSource
+    # A source over `data`, at its start.
+    pub fn new(data: String) -> BufferedSource
+        BufferedSource { data: data, at: 0 }
+
+    # How many bytes it holds.
+    pub fn len(self: @BufferedSource) -> i64
+        self.data.len()
+
+    # Back to the start, for another pass.
+    pub fn rewind(self: @&BufferedSource)
+        self.at = 0
+
+impl OutputSource for BufferedSource
+    fn read_output(self: @&BufferedSource, buf: Span<u8>) -> TerminalRead
+        let left: i64 = self.data.len() - self.at
+        if left <= 0
+            return TerminalRead.Idle
+        let n: i64 = if left < buf.len() then left else buf.len()
+        let run: StrView = self.data.as_view().slice(self.at, self.at + n)
+        let _copied: i64 = buf.copy_from(span_from_strview(run))
+        self.at += n
+        TerminalRead.Bytes(n)
