@@ -111,7 +111,9 @@ rz_host_env_load() {
                     return 1
                 }
                 ;;
-            RZ_TRAIN_DEPTH | RZ_GATE_JOBS)
+            RZ_TRAIN_DEPTH | RZ_GATE_JOBS | RZ_GATE_CASE_TIMEOUT_MS)
+                # RZ_GATE_CASE_TIMEOUT_MS lifts `rz test`'s per-test wall bound
+                # for a loaded gate (AGAST #5540); run-gate.sh already reads it.
                 [[ "$val" =~ ^[1-9][0-9]*$ ]] || {
                     echo "error: $RZ_HOST_ENV_FILE:$n: $key must be a whole number >= 1: '$val'" >&2
                     return 1
@@ -151,7 +153,7 @@ rz_host_env_load() {
                 echo "error: $RZ_HOST_ENV_FILE:$n: unknown key $key" \
                     "(known: RZ_ROOMS_MEMORY_HIGH RZ_ROOMS_MEMORY_MAX RZ_GATE_SLOTS" \
                     "RZ_TRAIN_SLOTS RZ_TEST_BUDGET_SCALE RZ_CPU_FACTOR RZ_GATE_JOBS" \
-                    "RZ_TRAIN_DEPTH RZ_TRAIN_HOSTS RZ_ROOM_ACCOUNTS" \
+                    "RZ_GATE_CASE_TIMEOUT_MS RZ_TRAIN_DEPTH RZ_TRAIN_HOSTS RZ_ROOM_ACCOUNTS" \
                     "RZ_TOOLCHAIN_PUBLISH_DIR RZ_TOOLCHAIN_URL)" >&2
                 return 1
                 ;;

@@ -321,10 +321,15 @@ fi
 # The per-test wall bound for `rz test` (RITZ_TEST_CASE_TIMEOUT_MS).  The
 # suite's 10 s default is sized for one CI runner; a shared gate host can
 # starve a crypto/ssh test past it, a wall-clock flake rather than a
-# regression.  RZ_GATE_CASE_TIMEOUT_MS (this script's environment, per gate)
-# raises it; unset leaves the suite's default.  This relaxes a latency bound,
-# never a correctness one: a hung test still meets the file-level timeout.
-CASE_TIMEOUT_MS="${RZ_GATE_CASE_TIMEOUT_MS:-}"
+# regression.  RZ_GATE_CASE_TIMEOUT_MS in this script's environment (one
+# gate), else host.env's, raises it; unset leaves the suite's default.  This
+# relaxes a latency bound, never a correctness one: a hung test still meets
+# the file-level timeout.
+if [[ -n "${RZ_GATE_CASE_TIMEOUT_MS+set}" ]]; then
+    CASE_TIMEOUT_MS="$RZ_GATE_CASE_TIMEOUT_MS" CASE_TIMEOUT_FROM="environment"
+else
+    CASE_TIMEOUT_MS="${HOST_ENV[RZ_GATE_CASE_TIMEOUT_MS]:-}" CASE_TIMEOUT_FROM="host.env"
+fi
 if [[ -n "$CASE_TIMEOUT_MS" ]]; then
     if [[ ! "$CASE_TIMEOUT_MS" =~ ^[1-9][0-9]*$ ]]; then
         echo "error: RZ_GATE_CASE_TIMEOUT_MS must be a whole number >= 1: '$CASE_TIMEOUT_MS'" >&2
