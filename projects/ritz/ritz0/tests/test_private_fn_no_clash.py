@@ -151,6 +151,41 @@ def test_private_beside_an_unseen_pub(compiler, tmp_path):
 
 
 @pytest.mark.parametrize("compiler", COMPILERS)
+def test_a_private_fn_does_not_capture_an_imported_generics_call(compiler, tmp_path):
+    """AGAST #5627: session's private `start` beside transport's `pub` one.
+
+    The compiled file has a private `start`; an imported module has a generic
+    whose body calls another module's `pub start` by that name.  A merged
+    module has one flat namespace, so the private fn is renamed there, not
+    allowed to take the name: ritz0 bound the imported body's call to
+    session's `start`, whose signature does not fit.  (`make` is never
+    instantiated here; ritz1 checks only a body it emits, ritz0 checks the
+    imported one too.)"""
+    _write(tmp_path, {
+        "transport": "pub fn start(rng: i64, policy: i64) -> i64\n"
+                     "    rng + policy\n",
+        "client": "import transport { start }\n\n"
+                  "pub fn make<T>(seed: T) -> i64\n"
+                  "    start(1, 2)\n",
+        "session": "import client { make }\n\n"
+                   "fn start(a: i64, b: i64) -> bool\n"
+                   "    a < b\n\n"
+                   "struct S\n"
+                   "    n: i64\n\n"
+                   "impl S\n"
+                   "    fn bumped(self: @S) -> bool\n"
+                   "        start(self.n, 2)\n\n"
+                   "pub fn main() -> i32\n"
+                   "    let s: S = S { n: 1 }\n"
+                   "    let b: bool = s.bumped()\n"
+                   "    let c: bool = start(1, 2)\n"
+                   "    if b and c\n"
+                   "        return 0\n"
+                   "    1\n"})
+    assert _run(compiler, tmp_path, ["transport", "client", "session"]) == 0
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
 def test_calling_one_of_two_private_be16s_is_a_located_error(compiler, tmp_path):
     """§15.2's error is still at the call when two imports each have one."""
     _write(tmp_path, {
