@@ -1,0 +1,617 @@
+# Prism v2 - display client state machine
+#
+# The client half of prismd's control channel. Each command method encodes
+# one frame into a caller-supplied buffer and updates the client's state;
+# the caller sends the frame on its channel. receive() decodes one server
+# frame, applies its transition, and returns the message so the caller can
+# act on the event it carries.
+#
+# A caller never writes a buffer the client has committed: buffer_status()
+# says which buffers are idle, and BufferRelease returns one to that state.
+# A frame decoded by receive() may hold views into the frame's bytes, so the
+# caller keeps that frame alive until it has finished with the message.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import types.rect { Rect, Size }
+import api.display_buffer { is_valid_stride }
+import api.display_protocol {
+    AckConfigure, Attach, ClientMessage, Connect, CreateSurface, LaunchReply,
+    ProtocolError, Role, ServerMessage, SetAppId, SetLayer, SetTitle,
+    client_encode, server_decode, MAX_DAMAGE_RECTS,
+}
+
+# Where the handshake has reached.
+pub enum Phase
+    Disconnected
+    Connecting                  # Connect sent, Welcome not yet received
+    Connected
+
+# What a granted buffer is doing.
+pub enum BufferStatus
+    Idle                        # the client may write it
+    Attached(u32)               # named in an Attach, not yet committed (surface)
+    Committed(u32)              # committed to the surface, awaiting BufferRelease
+
+# Why a command or an incoming message was refused.
+pub enum ClientError
+    Protocol(ProtocolError)
+    NotConnected
+    AlreadyConnected
+    UnknownSurface(u32)
+    SurfaceClosed(u32)
+    UnknownBuffer(u32)
+    DuplicateBuffer(u32)
+    InvalidBuffer(u32)
+    InvalidStride(u32)
+    BufferBusy(u32)
+    BufferNotCommitted(u32)
+    SurfaceBusy(u32)            # the surface already has an attached buffer
+    FrameInFlight(u32)          # a commit is awaiting its FrameCallback
+    NothingAttached(u32)
+    NothingToAck(u32)
+    UnexpectedCallback(u32)
+
+# What a surface is created with.
+pub struct SurfaceSpec
+    app_id: StrView
+    title: StrView
+    role: Role
+    width: u32
+    height: u32
+
+impl SurfaceSpec
+    pub fn new(app_id: StrView, title: StrView, role: Role, width: u32, height: u32) -> SurfaceSpec
+        SurfaceSpec {
+            app_id: app_id,
+            title: title,
+            role: role,
+            width: width,
+            height: height,
+        }
+
+# A CreateSurface frame and the surface id it allocated.
+pub struct SurfaceCreated
+    frame_len: i64
+    surface: u32
+
+impl SurfaceCreated
+    pub fn frame_len(self: @SurfaceCreated) -> i64
+        self.frame_len
+
+    pub fn surface(self: @SurfaceCreated) -> u32
+        self.surface
+
+# An Attach frame and the commit serial it carries.
+pub struct Attached
+    frame_len: i64
+    serial: u32
+
+impl Attached
+    pub fn frame_len(self: @Attached) -> i64
+        self.frame_len
+
+    pub fn serial(self: @Attached) -> u32
+        self.serial
+
+struct SurfaceState
+    id: u32
+    role: Role
+    width: u32
+    height: u32
+    scale: u32
+    pending_serial: Option<u32>     # Configure awaiting AckConfigure
+    acked_serial: Option<u32>       # the last Configure acknowledged
+    focused: bool
+    closed: bool
+    attached_buffer: Option<u32>
+    attached_serial: Option<u32>
+    committed_buffer: Option<u32>
+    awaiting_frame: Option<u32>     # serial a FrameCallback should echo
+
+struct BufferEntry
+    id: u32
+    width: u32
+    height: u32
+    stride: u32
+    status: BufferStatus
+
+# The client's view of one display connection.
+pub struct DisplayClient
+    phase: Phase
+    client_id: u32
+    seat: String
+    next_surface: u32
+    next_serial: u32
+    surfaces: Vec<SurfaceState>
+    buffers: Vec<BufferEntry>
+    focused_surface: Option<u32>
+    pointer_surface: Option<u32>
+    session_attached: bool
+    session_state_seen: bool
+
+impl DisplayClient
+    pub fn new() -> DisplayClient
+        DisplayClient {
+            phase: Phase.Disconnected,
+            client_id: 0,
+            seat: string_new(),
+            next_surface: 1,
+            next_serial: 1,
+            surfaces: vec_new<SurfaceState>(),
+            buffers: vec_new<BufferEntry>(),
+            focused_surface: None,
+            pointer_surface: None,
+            session_attached: false,
+            session_state_seen: false,
+        }
+
+    # --- Connection ---
+
+    # Send the protocol version this client speaks. Welcome completes it.
+    pub fn connect(self: @&DisplayClient, out: [u8],
+                   version: u32) -> Result<i64, ClientError>
+        match self.phase
+            Phase.Disconnected => pass
+            Phase.Connecting => return Err(ClientError.AlreadyConnected)
+            Phase.Connected => return Err(ClientError.AlreadyConnected)
+        let n: i64 = wire(client_encode(ClientMessage.Connect(Connect { version: version }), out))?
+        self.phase = Phase.Connecting
+        Ok(n)
+
+    # Where the handshake has reached.
+    pub fn phase(self: @DisplayClient) -> Phase
+        self.phase
+
+    # True once a Welcome has been received.
+    pub fn is_connected(self: @DisplayClient) -> bool
+        match self.phase
+            Phase.Connected => true
+            Phase.Disconnected | Phase.Connecting => false
+
+    # The id Welcome assigned; 0 before it arrives.
+    pub fn client_id(self: @DisplayClient) -> u32
+        self.client_id
+
+    # The seat name Welcome carried; empty before it arrives.
+    pub fn seat(self: @DisplayClient) -> StrView
+        self.seat.as_view()
+
+    # --- Surfaces ---
+
+    # Allocate a surface id, send CreateSurface, and remember the surface.
+    pub fn create_surface(self: @&DisplayClient, out: [u8],
+                          spec: SurfaceSpec) -> Result<SurfaceCreated, ClientError>
+        self.require_connected()?
+        let id: u32 = self.next_surface
+        let n: i64 = wire(client_encode(ClientMessage.CreateSurface(CreateSurface {
+            surface: id,
+            app_id: spec.app_id,
+            title: spec.title,
+            role: spec.role,
+            width: spec.width,
+            height: spec.height,
+        }), out))?
+        # Surface ids are a u32 ring; a wrap needs four billion creations.
+        self.next_surface = self.next_surface +% 1
+        self.surfaces.push(SurfaceState {
+            id: id,
+            role: spec.role,
+            width: spec.width,
+            height: spec.height,
+            scale: 1,
+            pending_serial: None,
+            acked_serial: None,
+            focused: false,
+            closed: false,
+            attached_buffer: None,
+            attached_serial: None,
+            committed_buffer: None,
+            awaiting_frame: None,
+        })
+        Ok(SurfaceCreated { frame_len: n, surface: id })
+
+    # Send DestroySurface and close the surface's state.
+    pub fn destroy_surface(self: @&DisplayClient, out: [u8],
+                           surface: u32) -> Result<i64, ClientError>
+        let idx: i64 = self.surface_index(surface)?
+        self.ensure_open(idx)?
+        let n: i64 = wire(client_encode(ClientMessage.DestroySurface(surface), out))?
+        let s: *SurfaceState = self.surfaces.get_ptr(idx)
+        s.closed = true
+        self.release_attached(idx)
+        Ok(n)
+
+    # Change the surface's title.
+    pub fn set_title(self: @&DisplayClient, out: [u8], surface: u32,
+                     title: StrView) -> Result<i64, ClientError>
+        let idx: i64 = self.surface_index(surface)?
+        self.ensure_open(idx)?
+        wire(client_encode(ClientMessage.SetTitle(SetTitle {
+            surface: surface,
+            title: title,
+        }), out))
+
+    # Change the surface's app id.
+    pub fn set_app_id(self: @&DisplayClient, out: [u8], surface: u32,
+                      app_id: StrView) -> Result<i64, ClientError>
+        let idx: i64 = self.surface_index(surface)?
+        self.ensure_open(idx)?
+        wire(client_encode(ClientMessage.SetAppId(SetAppId {
+            surface: surface,
+            app_id: app_id,
+        }), out))
+
+    # Change the surface's layer.
+    pub fn set_layer(self: @&DisplayClient, out: [u8], surface: u32,
+                     layer: u32) -> Result<i64, ClientError>
+        let idx: i64 = self.surface_index(surface)?
+        self.ensure_open(idx)?
+        wire(client_encode(ClientMessage.SetLayer(SetLayer {
+            surface: surface,
+            layer: layer,
+        }), out))
+
+    # --- Buffers and frames ---
+
+    # Attach an idle buffer to a surface with the areas that changed. The
+    # returned serial is the one a FrameCallback for this commit echoes.
+    pub fn attach(self: @&DisplayClient, out: [u8], surface: u32, buffer: u32,
+                  damage: [Rect]) -> Result<Attached, ClientError>
+        let sidx: i64 = self.surface_index(surface)?
+        self.ensure_open(sidx)?
+        if damage.len > MAX_DAMAGE_RECTS
+            return Err(ClientError.Protocol(ProtocolError.TooManyDamageRects(damage.len as u32)))
+        let bidx: i64 = self.buffer_index(buffer)?
+        match self.buffers.get_ptr(bidx).status
+            BufferStatus.Idle => pass
+            BufferStatus.Attached(_) =>
+                return Err(ClientError.BufferBusy(buffer))
+            BufferStatus.Committed(_) =>
+                return Err(ClientError.BufferBusy(buffer))
+        match self.surfaces.get_ptr(sidx).attached_buffer
+            Some(_) => return Err(ClientError.SurfaceBusy(surface))
+            None => pass
+        var owned: Vec<Rect> = vec_new<Rect>()
+        for r in damage
+            owned.push(r)
+        let serial: u32 = self.next_serial
+        let n: i64 = wire(client_encode(ClientMessage.Attach(Attach {
+            surface: surface,
+            buffer: buffer,
+            damage: owned,
+            serial: serial,
+        }), out))?
+        # A commit serial is a u32 counter; the wrap is the ring.
+        self.next_serial = self.next_serial +% 1
+        self.buffers.get_ptr(bidx).status = BufferStatus.Attached(surface)
+        let s: *SurfaceState = self.surfaces.get_ptr(sidx)
+        s.attached_buffer = Some(buffer)
+        s.attached_serial = Some(serial)
+        Ok(Attached { frame_len: n, serial: serial })
+
+    # Commit the attached buffer. The surface now owns it until BufferRelease,
+    # and no further commit may start until its FrameCallback arrives.
+    pub fn commit(self: @&DisplayClient, out: [u8],
+                  surface: u32) -> Result<i64, ClientError>
+        let sidx: i64 = self.surface_index(surface)?
+        self.ensure_open(sidx)?
+        let s: *SurfaceState = self.surfaces.get_ptr(sidx)
+        match s.awaiting_frame
+            Some(_) => return Err(ClientError.FrameInFlight(surface))
+            None => pass
+        let buffer: u32 = match s.attached_buffer
+            Some(b) => b
+            None => return Err(ClientError.NothingAttached(surface))
+        let n: i64 = wire(client_encode(ClientMessage.Commit(surface), out))?
+        let bidx: i64 = self.buffer_index(buffer)?
+        self.buffers.get_ptr(bidx).status = BufferStatus.Committed(surface)
+        s.committed_buffer = Some(buffer)
+        s.awaiting_frame = s.attached_serial
+        s.attached_buffer = None
+        s.attached_serial = None
+        Ok(n)
+
+    # Acknowledge the last Configure the server sent for this surface.
+    pub fn ack_configure(self: @&DisplayClient, out: [u8],
+                         surface: u32) -> Result<i64, ClientError>
+        let sidx: i64 = self.surface_index(surface)?
+        self.ensure_open(sidx)?
+        let serial: u32 = match self.surfaces.get_ptr(sidx).pending_serial
+            Some(s) => s
+            None => return Err(ClientError.NothingToAck(surface))
+        let n: i64 = wire(client_encode(ClientMessage.AckConfigure(AckConfigure {
+            surface: surface,
+            serial: serial,
+        }), out))?
+        let s: *SurfaceState = self.surfaces.get_ptr(sidx)
+        s.acked_serial = Some(serial)
+        s.pending_serial = None
+        Ok(n)
+
+    # Answer a Launch request. Only prism-session may send this.
+    pub fn launch_reply(self: @&DisplayClient, out: [u8], request: u32,
+                        pid: u32) -> Result<i64, ClientError>
+        self.require_connected()?
+        wire(client_encode(ClientMessage.LaunchReply(LaunchReply {
+            request: request,
+            pid: pid,
+        }), out))
+
+    # --- Incoming ---
+
+    # Decode one server frame, apply the transition it makes, and return it.
+    # A string in the result views `frame`, which must outlive the result.
+    pub fn receive(self: @&DisplayClient, frame: [u8]) -> Result<ServerMessage, ClientError>
+        let msg: ServerMessage = match server_decode(frame)
+            Ok(m) => m
+            Err(e) => return Err(ClientError.Protocol(e))
+        self.apply(@msg)?
+        Ok(msg)
+
+    # --- Queries ---
+
+    # How many surfaces the client has created.
+    pub fn surface_count(self: @DisplayClient) -> i64
+        self.surfaces.len()
+
+    # The surface's current size, or None if it was never created.
+    pub fn surface_size(self: @DisplayClient, surface: u32) -> Option<Size>
+        match self.find_surface(surface)
+            Some(idx) =>
+                let s: SurfaceState = self.surfaces.get(idx)
+                Some(Size.new(s.width, s.height))
+            None => None
+
+    # The scale Configure last set, or None if it was never created.
+    pub fn surface_scale(self: @DisplayClient, surface: u32) -> Option<u32>
+        match self.find_surface(surface)
+            Some(idx) => Some(self.surfaces.get(idx).scale)
+            None => None
+
+    # The serial of the Configure awaiting an ack, or None.
+    pub fn pending_configure(self: @DisplayClient, surface: u32) -> Option<u32>
+        match self.find_surface(surface)
+            Some(idx) => self.surfaces.get(idx).pending_serial
+            None => None
+
+    # The serial of the last Configure acknowledged, or None.
+    pub fn acked_serial(self: @DisplayClient, surface: u32) -> Option<u32>
+        match self.find_surface(surface)
+            Some(idx) => self.surfaces.get(idx).acked_serial
+            None => None
+
+    # True while the surface has keyboard focus; false if it does not exist.
+    pub fn is_focused(self: @DisplayClient, surface: u32) -> bool
+        match self.find_surface(surface)
+            Some(idx) => self.surfaces.get(idx).focused
+            None => false
+
+    # True after the surface was destroyed or the server closed it.
+    pub fn is_surface_closed(self: @DisplayClient, surface: u32) -> bool
+        match self.find_surface(surface)
+            Some(idx) => self.surfaces.get(idx).closed
+            None => false
+
+    # The serial of the commit awaiting a FrameCallback, or None.
+    pub fn awaiting_frame(self: @DisplayClient, surface: u32) -> Option<u32>
+        match self.find_surface(surface)
+            Some(idx) => self.surfaces.get(idx).awaiting_frame
+            None => None
+
+    # The buffer's state, or None if no such buffer was granted.
+    pub fn buffer_status(self: @DisplayClient, buffer: u32) -> Option<BufferStatus>
+        match self.find_buffer(buffer)
+            Some(idx) => Some(self.buffers.get(idx).status)
+            None => None
+
+    # The buffer's size, or None if no such buffer was granted.
+    pub fn buffer_size(self: @DisplayClient, buffer: u32) -> Option<Size>
+        match self.find_buffer(buffer)
+            Some(idx) =>
+                let b: BufferEntry = self.buffers.get(idx)
+                Some(Size.new(b.width, b.height))
+            None => None
+
+    # The surface with keyboard focus, or None.
+    pub fn focused_surface(self: @DisplayClient) -> Option<u32>
+        self.focused_surface
+
+    # The surface the pointer is on, or None.
+    pub fn pointer_surface(self: @DisplayClient) -> Option<u32>
+        self.pointer_surface
+
+    # Whether the session is attached.
+    pub fn session_attached(self: @DisplayClient) -> bool
+        self.session_attached
+
+    # True once a SessionState has been received.
+    pub fn session_state_seen(self: @DisplayClient) -> bool
+        self.session_state_seen
+
+    # --- State transitions ---
+
+    fn apply(self: @&DisplayClient, msg: @ServerMessage) -> Result<(), ClientError>
+        match msg
+            Welcome(w) =>
+                match self.phase
+                    Phase.Connecting => pass
+                    Phase.Disconnected => return Err(ClientError.NotConnected)
+                    Phase.Connected => return Err(ClientError.AlreadyConnected)
+                self.client_id = w.client_id
+                self.seat = string_from(w.seat)
+                self.phase = Phase.Connected
+                Ok(())
+            _ =>
+                self.require_connected()?
+                self.apply_event(msg)
+
+    fn apply_event(self: @&DisplayClient, msg: @ServerMessage) -> Result<(), ClientError>
+        match msg
+            Welcome(_) => Ok(())
+            CreateBuffer(b) => self.apply_create_buffer(b)
+            Configure(c) => self.apply_configure(c)
+            FrameCallback(f) => self.apply_frame_callback(f)
+            BufferRelease(buffer) => self.apply_buffer_release(buffer)
+            Focus(f) => self.apply_focus(f)
+            Close(surface) => self.apply_close(surface)
+            Key(_) => Ok(())
+            Pointer(_) => Ok(())
+            SurfaceEnter(surface) =>
+                self.pointer_surface = Some(surface)
+                Ok(())
+            SurfaceLeave(surface) => self.apply_surface_leave(surface)
+            GrabChord(_) => Ok(())
+            SessionState(attached) =>
+                self.session_attached = attached
+                self.session_state_seen = true
+                Ok(())
+
+    fn apply_create_buffer(self: @&DisplayClient, b: CreateBuffer) -> Result<(), ClientError>
+        if b.width == 0 or b.height == 0
+            return Err(ClientError.InvalidBuffer(b.buffer))
+        if not is_valid_stride(b.width, b.stride)
+            return Err(ClientError.InvalidStride(b.buffer))
+        match self.find_buffer(b.buffer)
+            Some(_) => return Err(ClientError.DuplicateBuffer(b.buffer))
+            None => pass
+        self.buffers.push(BufferEntry {
+            id: b.buffer,
+            width: b.width,
+            height: b.height,
+            stride: b.stride,
+            status: BufferStatus.Idle,
+        })
+        Ok(())
+
+    fn apply_configure(self: @&DisplayClient, c: Configure) -> Result<(), ClientError>
+        let idx: i64 = self.surface_index(c.surface)?
+        self.ensure_open(idx)?
+        let s: *SurfaceState = self.surfaces.get_ptr(idx)
+        s.width = c.width
+        s.height = c.height
+        s.scale = c.scale
+        s.pending_serial = Some(c.serial)
+        Ok(())
+
+    fn apply_frame_callback(self: @&DisplayClient, f: FrameCallback) -> Result<(), ClientError>
+        let idx: i64 = self.surface_index(f.surface)?
+        let s: *SurfaceState = self.surfaces.get_ptr(idx)
+        match s.awaiting_frame
+            Some(serial) =>
+                if serial != f.serial
+                    return Err(ClientError.UnexpectedCallback(f.serial))
+                s.awaiting_frame = None
+                Ok(())
+            None => Err(ClientError.UnexpectedCallback(f.serial))
+
+    fn apply_buffer_release(self: @&DisplayClient, buffer: u32) -> Result<(), ClientError>
+        let idx: i64 = self.buffer_index(buffer)?
+        match self.buffers.get_ptr(idx).status
+            BufferStatus.Committed(surface) =>
+                self.buffers.get_ptr(idx).status = BufferStatus.Idle
+                self.clear_committed(surface, buffer)
+                Ok(())
+            BufferStatus.Attached(_) => Err(ClientError.BufferNotCommitted(buffer))
+            BufferStatus.Idle => Err(ClientError.BufferNotCommitted(buffer))
+
+    fn apply_focus(self: @&DisplayClient, f: Focus) -> Result<(), ClientError>
+        let idx: i64 = self.surface_index(f.surface)?
+        self.surfaces.get_ptr(idx).focused = f.focused
+        if f.focused
+            self.focused_surface = Some(f.surface)
+        else
+            match self.focused_surface
+                Some(cur) =>
+                    if cur == f.surface
+                        self.focused_surface = None
+                None => pass
+        Ok(())
+
+    fn apply_close(self: @&DisplayClient, surface: u32) -> Result<(), ClientError>
+        let idx: i64 = self.surface_index(surface)?
+        self.surfaces.get_ptr(idx).closed = true
+        self.release_attached(idx)
+        match self.focused_surface
+            Some(cur) =>
+                if cur == surface
+                    self.focused_surface = None
+            None => pass
+        Ok(())
+
+    fn apply_surface_leave(self: @&DisplayClient, surface: u32) -> Result<(), ClientError>
+        match self.pointer_surface
+            Some(cur) =>
+                if cur == surface
+                    self.pointer_surface = None
+            None => pass
+        Ok(())
+
+    # --- Helpers ---
+
+    fn require_connected(self: @DisplayClient) -> Result<(), ClientError>
+        match self.phase
+            Phase.Connected => Ok(())
+            Phase.Disconnected | Phase.Connecting => Err(ClientError.NotConnected)
+
+    fn find_surface(self: @DisplayClient, surface: u32) -> Option<i64>
+        for i in 0..self.surfaces.len()
+            if self.surfaces.get(i).id == surface
+                return Some(i)
+        None
+
+    fn surface_index(self: @DisplayClient, surface: u32) -> Result<i64, ClientError>
+        match self.find_surface(surface)
+            Some(idx) => Ok(idx)
+            None => Err(ClientError.UnknownSurface(surface))
+
+    fn ensure_open(self: @&DisplayClient, idx: i64) -> Result<(), ClientError>
+        let s: *SurfaceState = self.surfaces.get_ptr(idx)
+        if s.closed
+            return Err(ClientError.SurfaceClosed(s.id))
+        Ok(())
+
+    fn find_buffer(self: @DisplayClient, buffer: u32) -> Option<i64>
+        for i in 0..self.buffers.len()
+            if self.buffers.get(i).id == buffer
+                return Some(i)
+        None
+
+    fn buffer_index(self: @DisplayClient, buffer: u32) -> Result<i64, ClientError>
+        match self.find_buffer(buffer)
+            Some(idx) => Ok(idx)
+            None => Err(ClientError.UnknownBuffer(buffer))
+
+    # Return a closed surface's uncommitted buffer to the client.
+    fn release_attached(self: @&DisplayClient, sidx: i64)
+        let s: *SurfaceState = self.surfaces.get_ptr(sidx)
+        match s.attached_buffer
+            Some(buffer) =>
+                match self.find_buffer(buffer)
+                    Some(idx) =>
+                        self.buffers.get_ptr(idx).status = BufferStatus.Idle
+                    None => pass
+            None => pass
+        s.attached_buffer = None
+        s.attached_serial = None
+
+    fn clear_committed(self: @&DisplayClient, surface: u32, buffer: u32)
+        let idx: i64 = match self.find_surface(surface)
+            Some(i) => i
+            None => return
+        let s: *SurfaceState = self.surfaces.get_ptr(idx)
+        let committed: Option<u32> = s.committed_buffer
+        match committed
+            Some(b) =>
+                if b == buffer
+                    s.committed_buffer = None
+            None => pass
+
+# A protocol error as the client reports it.
+fn wire(encoded: Result<i64, ProtocolError>) -> Result<i64, ClientError>
+    match encoded
+        Ok(n) => Ok(n)
+        Err(e) => Err(ClientError.Protocol(e))
