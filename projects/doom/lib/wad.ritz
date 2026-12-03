@@ -1,0 +1,570 @@
+# wad: a Doom PWAD or IWAD, checked at every offset, as a map and its lumps.
+import ritzlib.endian { endian_read_u16_le, endian_read_u32_le }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, O_RDONLY, fd_open }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap, vec_zeroed }
+import ritzlib.io { vec_read_all_fd }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
+
+const MAX_FILE: i64 = 4000000
+const MAX_LUMPS: i64 = 16384
+const MAX_VERTS: i64 = 8192
+const MAX_LINES: i64 = 8192
+const MAX_SIDES: i64 = 16384
+const MAX_SECTORS: i64 = 2048
+const MAX_THINGS: i64 = 4096
+const MAX_TEX: i64 = 256
+const MAX_IMAGES: i64 = 128
+
+const THING_PLAYER: i64 = 1
+const THING_ZOMBIE: i64 = 3004
+const THING_IMP: i64 = 3001
+const THING_HEALTH: i64 = 2014
+const THING_CLIP: i64 = 2007
+const THING_SHOTGUN: i64 = 2001
+const THING_BLUE: i64 = 5
+const THING_YELLOW: i64 = 6
+const THING_RED: i64 = 13
+const THING_RED_SKULL: i64 = 38
+const THING_YELLOW_SKULL: i64 = 39
+const THING_BLUE_SKULL: i64 = 40
+const SKILL_MEDIUM: i64 = 2
+const FLAG_MULTIPLAYER: i64 = 16
+
+# Why a wad did not become a level.
+pub enum WadError
+    Unreadable(Errno)
+    Truncated
+    BadMagic
+    BadLump
+    NoMap
+    TooBig
+    NoMem
+
+impl WadError
+    # A short name for the failure. The errno, when there is one, stays in the variant.
+    pub fn describe(self: WadError) -> StrView
+        match self
+            Unreadable(_) => "unreadable"
+            Truncated => "truncated"
+            BadMagic => "bad magic"
+            BadLump => "bad lump"
+            NoMap => "no map"
+            TooBig => "too big"
+            NoMem => "out of memory"
+
+pub struct Vertex
+    x: i64
+    y: i64
+
+pub struct Line
+    v1: i64
+    v2: i64
+    flags: i64
+    special: i64
+    tag: i64
+    side0: i64
+    side1: i64
+
+pub struct Side
+    upper: [8]u8
+    lower: [8]u8
+    mid: [8]u8
+    sector: i64
+
+pub struct Sector
+    floor_h: i64
+    ceil_h: i64
+    floor_tex: [8]u8
+    ceil_tex: [8]u8
+    light: i64
+
+# A former human or an imp. Positions are 16.16 fixed.
+pub enum ActorKind
+    Zombie
+    Imp
+
+pub struct Actor
+    x: i64
+    y: i64
+    angle: u32
+    health: i64
+    radius: i64
+    speed: i64
+    kind: ActorKind
+    reaction: i64
+    awake: bool
+
+# A pickup. `x` and `y` are map units.
+pub enum ItemKind
+    Health
+    Clip
+    Shotgun
+    Yellow
+    Blue
+    Red
+
+pub struct Item
+    x: i64
+    y: i64
+    kind: ItemKind
+    taken: bool
+
+# Palette indices, row-major. A flat is 64 by 64. A missing picture is absent.
+pub struct Image
+    name: [8]u8
+    width: i64
+    height: i64
+    pixels: Vec<u8>
+
+# Everything the sim keeps from one map.
+pub struct Loaded
+    verts: Vec<Vertex>
+    lines: Vec<Line>
+    sides: Vec<Side>
+    sectors: Vec<Sector>
+    monsters: Vec<Actor>
+    items: Vec<Item>
+    images: Vec<Image>
+    pistol: Vec<u8>
+    palette: Vec<u8>
+    player_x: i64
+    player_y: i64
+    player_angle: u32
+    player_found: bool
+
+struct Lump
+    pos: i64
+    size: i64
+    name: [8]u8
+
+fn fits(buf: [u8], at: i64, n: i64) -> bool
+    if at < 0 or n < 0 or at > buf.len
+        return false
+    n <= buf.len - at
+
+fn read_i16(buf: [u8], at: i64) -> Result<i64, WadError>
+    if not fits(buf, at, 2)
+        return Err(WadError.Truncated)
+    let u: i64 = endian_read_u16_le(buf, at) as i64
+    if u >= 32768
+        Ok(u - 65536)
+    else
+        Ok(u)
+
+fn read_i32(buf: [u8], at: i64) -> Result<i64, WadError>
+    if not fits(buf, at, 4)
+        return Err(WadError.Truncated)
+    let u: i64 = endian_read_u32_le(buf, at) as i64
+    if u >= 2147483648
+        Ok(u - 4294967296)
+    else
+        Ok(u)
+
+fn blank_name() -> [8]u8
+    [0, 0, 0, 0, 0, 0, 0, 0]
+
+fn name_copy(buf: [u8], at: i64) -> [8]u8
+    var n: [8]u8 = blank_name()
+    for i in 0..8
+        n[i] = buf[at + i]
+    n
+
+fn name_is(n: [8]u8, text: StrView) -> bool
+    if text.len > 8
+        return false
+    var i: i64 = 0
+    while i < text.len
+        if n[i] != text.get(i)
+            return false
+        i += 1
+    while i < 8
+        if n[i] != 0 and n[i] != 32
+            return false
+        i += 1
+    true
+
+fn is_marker(n: [8]u8, size: i64) -> bool
+    if size != 0
+        return false
+    if n[0] == 'E' and n[2] == 'M'
+        return n[1] >= '0' and n[1] <= '9' and n[3] >= '0' and n[3] <= '9'
+    if n[0] == 'M' and n[1] == 'A' and n[2] == 'P'
+        return n[3] >= '0' and n[3] <= '9' and n[4] >= '0' and n[4] <= '9'
+    false
+
+fn magic_ok(buf: [u8]) -> bool
+    if buf.len < 4
+        return false
+    let iwad: bool = buf[0] == 'I' and buf[1] == 'W' and buf[2] == 'A' and buf[3] == 'D'
+    let pwad: bool = buf[0] == 'P' and buf[1] == 'W' and buf[2] == 'A' and buf[3] == 'D'
+    iwad or pwad
+
+fn bam_from_degrees(deg: i64) -> u32
+    var wrapped: i64 = deg % 360
+    if wrapped < 0
+        wrapped += 360
+    ((wrapped * 4294967296) / 360) as u32
+
+fn read_directory(buf: [u8]) -> Result<Vec<Lump>, WadError>
+    if buf.len < 12
+        return Err(WadError.Truncated)
+    if not magic_ok(buf)
+        return Err(WadError.BadMagic)
+    let count: i64 = read_i32(buf, 4)?
+    let info: i64 = read_i32(buf, 8)?
+    if count < 0 or info < 0
+        return Err(WadError.BadLump)
+    if count > MAX_LUMPS
+        return Err(WadError.TooBig)
+    if info > buf.len or count > (buf.len - info) / 16
+        return Err(WadError.Truncated)
+    var lumps: Vec<Lump> = vec_new<Lump>()
+    for i in 0..count
+        let at: i64 = info + i * 16
+        let pos: i64 = read_i32(buf, at)?
+        let size: i64 = read_i32(buf, at + 4)?
+        if pos < 0 or size < 0
+            return Err(WadError.BadLump)
+        if size > MAX_FILE
+            return Err(WadError.TooBig)
+        if pos > buf.len or size > buf.len - pos
+            return Err(WadError.Truncated)
+        if not fits(buf, at + 8, 8)
+            return Err(WadError.Truncated)
+        let lump = Lump { pos: pos, size: size, name: name_copy(buf, at + 8) }
+        if not lumps.push(lump)
+            return Err(WadError.NoMem)
+    Ok(lumps)
+
+fn find_named(lumps: @Vec<Lump>, text: StrView, from: i64, until: i64) -> i64
+    var i: i64 = from
+    if i < 0
+        i = 0
+    while i < until and i < lumps.len
+        if name_is(lumps.get(i).name, text)
+            return i
+        i += 1
+    -1
+
+fn map_window(lumps: @Vec<Lump>) -> Result<(i64, i64), WadError>
+    var start: i64 = -1
+    for i in 0..lumps.len
+        let lump = lumps.get(i)
+        if is_marker(lump.name, lump.size)
+            start = i
+            break
+    if start < 0
+        return Err(WadError.NoMap)
+    var end: i64 = lumps.len
+    for i in (start + 1)..lumps.len
+        let lump = lumps.get(i)
+        if is_marker(lump.name, lump.size)
+            end = i
+            break
+    Ok((start, end))
+
+fn push_vertices(buf: [u8], lump: Lump, out: @&Vec<Vertex>) -> Result<(), WadError>
+    if (lump.size % 4) != 0
+        return Err(WadError.BadLump)
+    let count: i64 = lump.size / 4
+    if count > MAX_VERTS
+        return Err(WadError.TooBig)
+    for i in 0..count
+        let at: i64 = lump.pos + i * 4
+        let x: i64 = read_i16(buf, at)?
+        let y: i64 = read_i16(buf, at + 2)?
+        if not out.push(Vertex { x: x, y: y })
+            return Err(WadError.NoMem)
+    Ok(())
+
+fn push_sides(buf: [u8], lump: Lump, out: @&Vec<Side>) -> Result<(), WadError>
+    if (lump.size % 30) != 0
+        return Err(WadError.BadLump)
+    let count: i64 = lump.size / 30
+    if count > MAX_SIDES
+        return Err(WadError.TooBig)
+    for i in 0..count
+        let at: i64 = lump.pos + i * 30
+        if not fits(buf, at, 30)
+            return Err(WadError.Truncated)
+        let upper: [8]u8 = name_copy(buf, at + 4)
+        let lower: [8]u8 = name_copy(buf, at + 12)
+        let mid: [8]u8 = name_copy(buf, at + 20)
+        let sector: i64 = read_i16(buf, at + 28)?
+        let side = Side { upper: upper, lower: lower, mid: mid, sector: sector }
+        if not out.push(side)
+            return Err(WadError.NoMem)
+    Ok(())
+
+fn push_lines(buf: [u8], lump: Lump, out: @&Vec<Line>) -> Result<(), WadError>
+    if (lump.size % 14) != 0
+        return Err(WadError.BadLump)
+    let count: i64 = lump.size / 14
+    if count > MAX_LINES
+        return Err(WadError.TooBig)
+    for i in 0..count
+        let at: i64 = lump.pos + i * 14
+        let v1: i64 = read_i16(buf, at)?
+        let v2: i64 = read_i16(buf, at + 2)?
+        let flags: i64 = read_i16(buf, at + 4)?
+        let special: i64 = read_i16(buf, at + 6)?
+        let tag: i64 = read_i16(buf, at + 8)?
+        let side0: i64 = read_i16(buf, at + 10)?
+        let side1: i64 = read_i16(buf, at + 12)?
+        let line = Line {
+            v1: v1,
+            v2: v2,
+            flags: flags,
+            special: special,
+            tag: tag,
+            side0: side0,
+            side1: side1,
+        }
+        if not out.push(line)
+            return Err(WadError.NoMem)
+    Ok(())
+
+fn push_sectors(buf: [u8], lump: Lump, out: @&Vec<Sector>) -> Result<(), WadError>
+    if (lump.size % 26) != 0
+        return Err(WadError.BadLump)
+    let count: i64 = lump.size / 26
+    if count > MAX_SECTORS
+        return Err(WadError.TooBig)
+    for i in 0..count
+        let at: i64 = lump.pos + i * 26
+        if not fits(buf, at, 26)
+            return Err(WadError.Truncated)
+        let floor_h: i64 = read_i16(buf, at)?
+        let ceil_h: i64 = read_i16(buf, at + 2)?
+        let floor_tex: [8]u8 = name_copy(buf, at + 4)
+        let ceil_tex: [8]u8 = name_copy(buf, at + 12)
+        let light: i64 = read_i16(buf, at + 20)?
+        let sector = Sector {
+            floor_h: floor_h,
+            ceil_h: ceil_h,
+            floor_tex: floor_tex,
+            ceil_tex: ceil_tex,
+            light: light,
+        }
+        if not out.push(sector)
+            return Err(WadError.NoMem)
+    Ok(())
+
+fn actor_new(kind: ActorKind, x: i64, y: i64, angle: u32) -> Actor
+    let health: i64 = if kind == ActorKind.Zombie then 20 else 60
+    Actor {
+        x: x << 16,
+        y: y << 16,
+        angle: angle,
+        health: health,
+        radius: 20,
+        speed: 8,
+        kind: kind,
+        reaction: 8,
+        awake: false,
+    }
+
+fn consider_thing(x: i64, y: i64, angle: i64, kind: i64, flags: i64, loaded: @&Loaded) -> Result<(), WadError>
+    if (flags & FLAG_MULTIPLAYER) != 0
+        return Ok(())
+    if (flags & SKILL_MEDIUM) == 0
+        return Ok(())
+    if kind == THING_PLAYER
+        return Ok(())
+    if kind == THING_ZOMBIE or kind == THING_IMP
+        let actor_kind: ActorKind = if kind == THING_ZOMBIE then ActorKind.Zombie else ActorKind.Imp
+        let actor: Actor = actor_new(actor_kind, x, y, bam_from_degrees(angle))
+        if not loaded.monsters.push(actor)
+            return Err(WadError.NoMem)
+        return Ok(())
+    var item_kind: Option<ItemKind> = None
+    if kind == THING_HEALTH
+        item_kind = Some(ItemKind.Health)
+    else if kind == THING_CLIP
+        item_kind = Some(ItemKind.Clip)
+    else if kind == THING_SHOTGUN
+        item_kind = Some(ItemKind.Shotgun)
+    else if kind == THING_YELLOW or kind == THING_YELLOW_SKULL
+        item_kind = Some(ItemKind.Yellow)
+    else if kind == THING_BLUE or kind == THING_BLUE_SKULL
+        item_kind = Some(ItemKind.Blue)
+    else if kind == THING_RED or kind == THING_RED_SKULL
+        item_kind = Some(ItemKind.Red)
+    match item_kind
+        Some(picked) =>
+            let item = Item { x: x, y: y, kind: picked, taken: false }
+            if not loaded.items.push(item)
+                return Err(WadError.NoMem)
+        None => pass
+    Ok(())
+
+fn push_things(buf: [u8], lump: Lump, loaded: @&Loaded) -> Result<(), WadError>
+    if (lump.size % 10) != 0
+        return Err(WadError.BadLump)
+    let count: i64 = lump.size / 10
+    if count > MAX_THINGS
+        return Err(WadError.TooBig)
+    for i in 0..count
+        let at: i64 = lump.pos + i * 10
+        let x: i64 = read_i16(buf, at)?
+        let y: i64 = read_i16(buf, at + 2)?
+        let angle: i64 = read_i16(buf, at + 4)?
+        let kind: i64 = read_i16(buf, at + 6)?
+        let flags: i64 = read_i16(buf, at + 8)?
+        if kind == THING_PLAYER and (flags & SKILL_MEDIUM) != 0 and (flags & FLAG_MULTIPLAYER) == 0
+            loaded.player_x = x << 16
+            loaded.player_y = y << 16
+            loaded.player_angle = bam_from_degrees(angle)
+            loaded.player_found = true
+        consider_thing(x, y, angle, kind, flags, loaded)?
+    Ok(())
+
+fn copy_bytes(buf: [u8], pos: i64, size: i64) -> Result<Vec<u8>, WadError>
+    if not fits(buf, pos, size)
+        return Err(WadError.Truncated)
+    var out: Vec<u8> = vec_with_cap<u8>(size)
+    for i in 0..size
+        if not out.push(buf[pos + i])
+            return Err(WadError.NoMem)
+    Ok(out)
+
+fn decode_flat(buf: [u8], lump: Lump) -> Result<Image, WadError>
+    let pixels: Vec<u8> = copy_bytes(buf, lump.pos, 4096)?
+    Ok(Image { name: lump.name, width: 64, height: 64, pixels: pixels })
+
+fn decode_patch(buf: [u8], lump: Lump) -> Result<Option<Image>, WadError>
+    if lump.size < 8
+        return Ok(None)
+    let w: i64 = read_i16(buf, lump.pos)?
+    let h: i64 = read_i16(buf, lump.pos + 2)?
+    if w < 1 or h < 1 or w > MAX_TEX or h > MAX_TEX
+        return Ok(None)
+    let header: i64 = 8 + w * 4
+    if header > lump.size
+        return Ok(None)
+    var pixels: Vec<u8> = vec_zeroed<u8>(w * h)
+    if pixels.len != w * h
+        return Err(WadError.NoMem)
+    var col: i64 = 0
+    while col < w
+        let ofs: i64 = read_i32(buf, lump.pos + 8 + col * 4)?
+        if ofs < 0 or ofs >= lump.size
+            return Ok(None)
+        var cursor: i64 = lump.pos + ofs
+        let end: i64 = lump.pos + lump.size
+        var posts: i64 = 0
+        var ended: bool = false
+        while posts < 64
+            if cursor >= end
+                return Ok(None)
+            let top: i64 = buf[cursor] as i64
+            if top == 255
+                ended = true
+                break
+            if cursor > end - 2
+                return Ok(None)
+            let length: i64 = buf[cursor + 1] as i64
+            let data_at: i64 = cursor + 3
+            if data_at > end or length > end - data_at
+                return Ok(None)
+            var row: i64 = 0
+            while row < length
+                let y: i64 = top + row
+                if y >= 0 and y < h
+                    pixels.set(y * w + col, buf[data_at + row])
+                row += 1
+            if length > end - data_at - 1
+                return Ok(None)
+            cursor = data_at + length + 1
+            posts += 1
+        if not ended
+            return Ok(None)
+        col += 1
+    Ok(Some(Image { name: lump.name, width: w, height: h, pixels: pixels }))
+
+fn take_pictures(buf: [u8], lumps: @Vec<Lump>, images: @&Vec<Image>) -> Result<(), WadError>
+    for i in 0..lumps.len
+        if images.len >= MAX_IMAGES
+            break
+        let lump = lumps.get(i)
+        if lump.size == 4096
+            let flat: Image = decode_flat(buf, lump)?
+            if not images.push(flat)
+                return Err(WadError.NoMem)
+        else if lump.size > 0
+            match decode_patch(buf, lump)?
+                Some(img) =>
+                    if not images.push(img)
+                        return Err(WadError.NoMem)
+                None => pass
+    Ok(())
+
+fn require_lump(lumps: @Vec<Lump>, text: StrView, from: i64, until: i64) -> Result<Lump, WadError>
+    let index: i64 = find_named(lumps, text, from, until)
+    if index < 0
+        return Err(WadError.BadLump)
+    Ok(lumps.get(index))
+
+# The first map in `buf`, plus pictures, the palette and the pistol lump.
+pub fn load_from_bytes(buf: [u8]) -> Result<Loaded, WadError>
+    if buf.len > MAX_FILE
+        return Err(WadError.TooBig)
+    let lumps: Vec<Lump> = read_directory(buf)?
+    let window: (i64, i64) = map_window(@lumps)?
+    let (start, end) = window
+    var loaded: Loaded = Loaded {
+        verts: vec_new<Vertex>(),
+        lines: vec_new<Line>(),
+        sides: vec_new<Side>(),
+        sectors: vec_new<Sector>(),
+        monsters: vec_new<Actor>(),
+        items: vec_new<Item>(),
+        images: vec_new<Image>(),
+        pistol: vec_new<u8>(),
+        palette: vec_new<u8>(),
+        player_x: 0,
+        player_y: 0,
+        player_angle: 0,
+        player_found: false,
+    }
+    push_vertices(buf, require_lump(@lumps, "VERTEXES", start + 1, end)?, @&loaded.verts)?
+    push_sides(buf, require_lump(@lumps, "SIDEDEFS", start + 1, end)?, @&loaded.sides)?
+    push_lines(buf, require_lump(@lumps, "LINEDEFS", start + 1, end)?, @&loaded.lines)?
+    push_sectors(buf, require_lump(@lumps, "SECTORS", start + 1, end)?, @&loaded.sectors)?
+    push_things(buf, require_lump(@lumps, "THINGS", start + 1, end)?, @&loaded)?
+    if loaded.verts.len == 0 or loaded.lines.len == 0 or not loaded.player_found
+        return Err(WadError.BadLump)
+    take_pictures(buf, @lumps, @&loaded.images)?
+    let pal: i64 = find_named(@lumps, "PLAYPAL", 0, lumps.len)
+    if pal >= 0
+        let lump = lumps.get(pal)
+        if lump.size >= 768
+            loaded.palette = copy_bytes(buf, lump.pos, 768)?
+    let gun: i64 = find_named(@lumps, "DSPISTOL", 0, lumps.len)
+    if gun >= 0
+        let lump = lumps.get(gun)
+        loaded.pistol = copy_bytes(buf, lump.pos, lump.size)?
+    Ok(loaded)
+
+fn read_path(path: StrView) -> Result<Vec<u8>, WadError>
+    var f: Fd = match fd_open(path, O_RDONLY, 0)
+        Ok(opened) => opened
+        Err(e) => return Err(WadError.Unreadable(e))
+    var bytes: Vec<u8> = vec_new<u8>()
+    let read: Result<i64, Errno> = vec_read_all_fd(f.raw(), @&bytes)
+    let closed: Result<(), Errno> = f.close()
+    match read
+        Ok(_) =>
+            match closed
+                Ok(_) => Ok(bytes)
+                Err(e) => Err(WadError.Unreadable(e))
+        Err(e) => Err(WadError.Unreadable(e))
+
+# The map stored at `path`.
+pub fn load_wad(path: StrView) -> Result<Loaded, WadError>
+    let bytes: Vec<u8> = read_path(path)?
+    load_from_bytes(span_from_vec<u8>(@bytes))
