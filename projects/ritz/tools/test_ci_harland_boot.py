@@ -303,7 +303,7 @@ PREEMPT_OK = TIMER_OK + BUSY_OK + SCHED_OK
 # every name in BOOT_TESTS to pass, among them channel-close and
 # channel-debug-print, which the kernel used to skip as page faults.
 BOOT_TESTS = (
-    "cmdline", "vmm", "random", "crypto", "aes-ni", "higher-half", "heap", "ipc", "channel-close",
+    "cmdline", "vmm", "random", "crypto", "fde-layout", "aes-ni", "higher-half", "heap", "ipc", "channel-close",
     "ipc-cap", "channel-debug-print",
     "munmap", "mmap-failure", "pmm-above-4g", "mmap-overlap", "mmap-cursor",
     "mmap-driver-window",
