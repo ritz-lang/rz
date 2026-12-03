@@ -1,129 +1,152 @@
 # Goliath
 
-Content-addressable filesystem for Harland, as a Ritz library and a CLI.
-**What works today:** SHA-256 blob ids, a reference-counted in-memory blob
-store, a path namespace (write/mkdir/delete at any depth; deleting a file
-frees its blobs), and one on-disk image format kept in a host file
-(`file_store`) or on a block device (`block_store`). The core builds
-freestanding: memory comes from an `Allocator`, disks are a `BlockDevice`,
-and only `hosted.ritz`, `file_store.ritz` and the CLI use the hosted ritzlib
-(AGAST #1881). The harland kernel runs this same goliath as its filesystem
-(`harland/kernel/src/fs/kfs.ritz`; see `harland/docs/GOLIATH_INTEGRATION.md`).
-Run `./rz test goliath` for the current test count.
-The `goliath` binary stores files and reads them back: `goliath put FILE`
-prints the file's blob id, `goliath get ID` writes the blob to stdout, and
-`goliath ls PATH` lists the namespace (AGAST #2788).
+Goliath is Harland's filesystem, written in Ritz as a library and a small
+CLI. It is in transition. **Goliath 1** is the store that runs today.
+**Goliath 2** is the accepted design that replaces it: a copy-on-write
+B-tree filesystem whose pointers each carry the address of a block and the
+hash that verifies it. Only Goliath 2's format layer is built so far.
 
 **Part of the [Ritz Ecosystem](../ritz/docs/ECOSYSTEM.md)**
 
-## Overview
+## Goliath 2: the design
 
-Goliath is a modern filesystem designed for the Harland microkernel, built on content-addressing principles. Content is stored by its SHA-256 hash (making each blob immutable and automatically deduplicated), while a separate mutable namespace layer maps human-readable paths to blob IDs.
+Goliath 2 hangs a whole volume off one root hash. A commit atomically
+replaces that root. The design and its reasoning are in
+[`docs/GOLIATH2_PROPOSAL.md`](docs/GOLIATH2_PROPOSAL.md). The fourteen
+decisions it was built on are answered in **§15**, and §15 is the
+authority: read it there rather than from a summary.
+In brief, the design is:
 
-This design makes certain operations trivially cheap: snapshots are just copies of the namespace (not the data), deduplication is automatic (same bytes = same hash = same blob), and integrity is guaranteed (the hash IS the address - any corruption is immediately detectable). Goliath is inspired by Git's object store and Plan 9's namespace design.
+- **The pointer holds the address; the hash verifies it.** A read goes
+  straight to the block and checks its hash. There is no
+  hash-to-location index on the read or write path.
+- **Free space is bitmaps with copy-on-write.** Each chunk has a bitmap,
+  and every free waits three transaction groups, so the last three
+  committed states always stay intact.
+- **Every block carries a BLAKE3-256 hash.** No cheaper mode exists.
+  Each pointer also records which algorithm made its hash.
+- **Files are inodes with fixed-size records.** Small files live inline
+  in the inode. A larger file has one record size, a power of two from
+  4 KiB to 1 MiB. There are no variable extents.
+- **Dedup is opportunistic and per dataset.** No index spans the pool.
+- **Capabilities are the only authority.** Mode and owner are stored and
+  reported, never checked.
+- **The namespace holds files, directories, symbolic links and hard
+  links,** and nothing else.
+- **The first hardware target is a two-way mirror on two devices.**
+- **A damaged newest state** mounts the previous state read-only until
+  someone explicitly rolls back.
 
-Goliath is usable as a standalone library on Linux as well as the native filesystem for Harland. It uses cryptosec for SHA-256 hashing and is designed to eventually support squeeze for compressed blob storage.
+The on-disk bytes are fixed in [`docs/GOLIATH2_FORMAT.md`](docs/GOLIATH2_FORMAT.md):
+labels, the uberblock ring, chunks, `Ref`/`Place` pointers, tree nodes,
+dataset keys, records, and the commit and mount rules.
 
-## Features
+### What exists of it
 
-- Content-addressable blob storage - store by hash, retrieve by hash
-- Automatic deduplication - identical content stored once
-- Mutable namespace layer - paths point to blob IDs
-- Atomic operations - no partial writes ever
-- Integrity verification - hash IS the address
-- Instant snapshots - copy namespace, not data
-- Garbage collection - unreferenced blobs cleaned up
-- Capability-protected namespaces
-- Usable standalone on Linux or as Harland's native filesystem
+The proposal builds Goliath 2 in stages, and each stage ends with something
+usable. This tree holds stage 0, the specification and its oracle:
 
-## Installation
+- the codecs for refs, chunks, records, tree nodes and the uberblock
+  (`src/format.ritz`, `ref.ritz`, `chunk.ritz`, `record.ritz`,
+  `node.ritz`, `uberblock.ritz`), each with a layout test and a seeded
+  fuzz target (`test/test_format_*.ritz`, `test/test_fuzz.ritz`);
+- a model filesystem of plain maps, the executable specification
+  (`test/support/model.ritz`);
+- a simulated device with a write cache and injected faults: torn
+  sectors, lying flushes, rot and power loss
+  (`test/support/sim_device.ritz`). The model runs on it in
+  `test/test_model_device.ritz`.
+
+There is no engine yet. The format tests and the model still hash with
+BLAKE2b, which the format records as hash algorithm 1. They move to
+BLAKE3-256 once `cryptosec` has it (AGAST #5636).
+
+## Goliath 1: what runs today
+
+Goliath 1 is the store the Harland kernel mounts
+(`harland/kernel/src/fs/kfs.ritz`; see
+[`harland/docs/GOLIATH_INTEGRATION.md`](../harland/docs/GOLIATH_INTEGRATION.md)).
+It is content-addressed. Each blob is named by the SHA-256 of its bytes,
+and a reference-counted store in memory holds every blob. A path namespace
+maps names to blobs: you can write, mkdir and delete at any depth, and
+deleting a file frees its blobs. `TreeBuild` (`src/tree_build.ritz`)
+stores a whole tree at once, writing each directory once. Harland's
+initramfs loader builds the boot tree with it.
+
+The durable form is one image holding every live blob (`src/image.ritz`).
+A host file (`src/file_store.ritz`) or a block device
+(`src/block_store.ritz`) holds the image, and the block device keeps two
+image slots so that an interrupted save still loads the previous tree.
+Loading checks every blob against its id and refuses the whole image on
+one mismatch.
+
+These are the limits that Goliath 2 removes:
+
+- every save rewrites every live byte;
+- a write rebuilds every ancestor directory;
+- a directory holds at most 4096 entries;
+- a blob is at most 1 GiB;
+- the whole store lives in RAM.
+
+The core builds freestanding. Memory comes from an `Allocator` and a disk is
+a `BlockDevice`. Only `hosted.ritz`, `file_store.ritz` and the CLI use the
+hosted ritzlib.
+
+## Documents
+
+| Document | What it is |
+|---|---|
+| [`docs/GOLIATH2_PROPOSAL.md`](docs/GOLIATH2_PROPOSAL.md) | The Goliath 2 design: format, algorithms, guarantees, Harland binding, Ritz shape, proof, stages. §15 holds the accepted decisions. |
+| [`docs/GOLIATH2_FORMAT.md`](docs/GOLIATH2_FORMAT.md) | The normative Goliath 2 byte layout, the checks each decoder makes, the commit and mount rules, and the tests that hold them. |
+| [`docs/GENERAL_PURPOSE.md`](docs/GENERAL_PURPOSE.md) | Goliath as a filesystem for desktop documents and server trees, measured against what Goliath 1 does today. |
+| [`docs/DESIGN.md`](docs/DESIGN.md) | Goliath 1's original design notes. Its on-disk format and garbage-collection sections describe the code. The rest is a sketch that Goliath 2 replaces. |
+
+Where these documents disagree, the proposal's §15 wins, then the format
+document.
+
+## Build and test
+
+Run these from the monorepo root. `./rz` sets `RITZ_PATH` itself.
 
 ```bash
-# As a dependency in ritz.toml:
-# [dependencies]
-# goliath = { path = "../goliath" }
-
-# Build and run tests (run from the monorepo root; `rz` sets RITZ_PATH itself)
 ./rz build goliath
-./rz test goliath                               # unit tests + test.sh
+./rz test goliath      # every test/ file, then test.sh
 ```
 
-## Usage
+`test.sh` drives the CLI end to end against a temporary store and checks
+that the core stays freestanding. To use the library from another
+project:
 
-### CLI
+```toml
+[dependencies]
+goliath = { path = "../goliath" }
+```
+
+Goliath depends on `cryptosec`, which supplies SHA-256 for Goliath 1 and
+the block hash for Goliath 2. Goliath 2 will also import `squeeze` for LZ4.
+
+## The CLI (Goliath 1)
 
 ```bash
 export GOLIATH_STORE=/tmp/demo.store   # default: ./goliath.store
-goliath put notes.txt                  # stores it as /notes.txt
-# 1f2c...e9  (the SHA-256 of notes.txt: its blob id)
-goliath get 1f2c...e9 > copy.txt       # the exact bytes back
+goliath put notes.txt                  # stores it as /notes.txt, prints its blob id
+goliath get <blob id> > copy.txt       # the exact bytes back
 goliath ls /                           # ID  SIZE  NAME, one line per entry
 goliath ls /notes.txt                  # just that file's line
 ```
 
-`put` links the file at `/<its name>`, replacing an older file of that name.
-`get` and `ls` only read the store; a missing store is an empty one. Exit
-status: 0 done, 1 failed (not found, unreadable, corrupt store), 2 usage.
+`put` links the file at `/<its name>`, replacing an older file of that
+name. `get` and `ls` only read, and a missing store counts as an empty one.
+The exit status is 0 when done, 1 on failure (not found, unreadable, a
+corrupt store) and 2 on a usage error.
 
-The store file (`src/file_store.ritz`) holds every blob and the namespace
-root. It is read whole and written back whole (to `<store>.tmp.<pid>`, then
-renamed over the store). `put` holds an exclusive `flock` on `<store>.lock`
-from load to save, so concurrent `put`s queue up rather than lose each other's
-updates (#3882). A file that isn't a complete, intact store is refused, never
-half-read. Each blob is checked against its id on load. Limits for now: a
-directory holds 4096 entries; every `put` keeps the superseded root
-directory blob, so the store grows until garbage collection lands (#1881).
-
-### Library
-
-```ritz
-import goliath { BlobStore, Namespace, BlobId }
-
-# Content store - write-once, read-forever
-let store = BlobStore.open("./data")
-
-# Store content by hash
-let data: *u8 = "Hello, Goliath!"
-let id: BlobId = store.put(data, strlen(data))
-# id is now sha256("Hello, Goliath!")
-
-# Retrieve by hash - guaranteed to match
-let retrieved: *u8 = store.get(id)
-
-# Namespace - maps paths to blob IDs
-let ns = Namespace.open("./namespace", store)
-ns.put("/hello.txt", id)
-
-# Resolve path to blob
-let blob_id: BlobId = ns.get("/hello.txt")
-let content = store.get(blob_id)
-```
-
-```ritz
-# Snapshot - just copies the namespace, not the data
-let snapshot_ns = ns.snapshot()
-
-# Delete from namespace: blobs nothing else names are freed at once
-ns.remove("/hello.txt")
-```
-
-## Dependencies
-
-- `cryptosec` - SHA-256 for content addressing
-
-## Status
-
-**Alpha, with a passing suite.** `./rz test goliath` runs the `test/` files
-and `test.sh`, which drives the CLI end to end against a temp store and
-checks the core stays freestanding. Run it to get today's numbers.
-
-Implemented: the blob store with reference counting, namespaces (nested
-write/mkdir/delete), the image format on a host file or block device, and
-`TreeBuild` (`src/tree_build.ritz`), which stores a whole tree at once, each
-directory once: writing N files one at a time rewrites every directory on
-each file's path. Harland's initramfs loader builds the boot tree with it.
-Snapshots are still planned. The CLI has no `mkdir` yet, so `put` only fills
-`/`.
+`put` writes the whole store to `<store>.tmp.<pid>` and renames it over the
+store. It holds an exclusive `flock` on `<store>.lock` from load to save,
+so concurrent `put`s wait in turn instead of losing each other's updates.
+A file that is not a complete, intact store is refused, never half-read.
+Two things are missing: the CLI has no `mkdir`, so it fills only `/`, and
+there is no garbage collection across `put`s, so the store keeps every
+superseded root directory and grows.
 
 ## License
 
