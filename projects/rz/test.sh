@@ -723,13 +723,19 @@ fi
 # Run commands through the Python rz0 and the Ritz rz, each in its own fresh
 # copy of testdata/fixtures/workspace, and compare exit status, normalised
 # output and produced files.
+#
+# `build-real-bin` builds the whole deckard package twice with `--no-cache`
+# (once per implementation), which is minutes of compilation, not seconds:
+# the 300 s per-run default reddened under a loaded gate and hid the real
+# error behind a timeout (AGAST #5540).  Give the build cases room.
 PYRZ=$ROOT/rz0
 if [ ! -x "$PYRZ" ]; then
     echo "FAIL: parity: no Python rz0 at $PYRZ"; fails=$((fails+1))
 elif ! command -v python3 >/dev/null 2>&1; then
     echo "FAIL: parity: python3 not found"; fails=$((fails+1))
 elif python3 "$PWD/test/parity.py" "$PYRZ" "$BIN" \
-        --cases "$PWD/test/parity-cases.txt" --fixtures "$PWD/testdata/fixtures"; then
+        --cases "$PWD/test/parity-cases.txt" --fixtures "$PWD/testdata/fixtures" \
+        --timeout 1200; then
     echo "ok: parity"
 else
     echo "FAIL: parity: a case differs"; fails=$((fails+1))

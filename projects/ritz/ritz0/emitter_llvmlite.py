@@ -2435,7 +2435,16 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         str_type = ir.ArrayType(self.i8, len(str_bytes))
         str_const = ir.Constant(str_type, str_bytes)
 
-        str_gvar = ir.GlobalVariable(self.module, str_type, name=f".str.{name}")
+        # One name can be emitted more than once in a compile: the file
+        # being compiled's own private const, and an imported file's legacy
+        # private view of the same name (AGAST #5478).  Deckard's four
+        # private `OBJECTS_DIR` consts hit this, and llvmlite rejected the
+        # second identical global name (DuplicatedNameError).  Both names
+        # are internal — a reader reaches a const through `const_strviews`
+        # by its Ritz name — so suffix them per emit instead of colliding.
+        str_gvar = ir.GlobalVariable(
+            self.module, str_type, name=f".str.{name}.{self.string_counter}")
+        self.string_counter += 1
         str_gvar.global_constant = True
         str_gvar.initializer = str_const
         str_gvar.linkage = "internal"
@@ -2458,7 +2467,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         strview_const = ir.Constant(strview_type, [str_ptr, length_const])
 
         # Create global variable for the StrView
-        gvar = ir.GlobalVariable(self.module, strview_type, name=name)
+        gvar = ir.GlobalVariable(
+            self.module, strview_type, name=f"{name}.{self.string_counter}")
+        self.string_counter += 1
         gvar.global_constant = True
         gvar.initializer = strview_const
         gvar.linkage = "internal"
