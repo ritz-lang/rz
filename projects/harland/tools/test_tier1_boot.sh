@@ -438,8 +438,7 @@ PY
 # boot_self_tests and boot_process_tests). channel-close and
 # channel-debug-print were skipped as page faults until AGAST #1887; the
 # gate now requires both.
-BOOT_TESTS="cmdline vmm random crypto higher-half heap ipc channel-close ipc-cap channel-debug-print munmap mmap-failure pmm-above-4g mmap-overlap mmap-cursor mmap-driver-window elf-loader clock-realtime sysret nmi-gs ist-nest nmi-nest cap-device shm-map virtio-blk-read proc-create-init proc-pty-stress driver-enter driver-fault driver-preempt driver-reap drv-irq-wait drv-mmio-map drv-dma-alloc drv-dma-free console-poll shm-wait net-attach net-info shm-retire net-addr frame-ring spawn-pages drv-quiesce smp-user"
-
+BOOT_TESTS="cmdline vmm random crypto higher-half heap ipc channel-close ipc-cap channel-debug-print munmap mmap-failure pmm-above-4g mmap-overlap mmap-cursor mmap-driver-window elf-loader clock-realtime sysret nmi-gs ist-nest nmi-nest cap-device shm-map shm-create virtio-blk-read proc-create-init proc-pty-stress driver-enter driver-fault driver-preempt driver-reap drv-irq-wait drv-mmio-map drv-dma-alloc drv-dma-free console-poll shm-wait net-attach net-info shm-retire net-addr frame-ring spawn-pages drv-quiesce smp-user"
 # boot_tests_passed NAME: pass only if the kernel's boot-test summary is in
 # the log (before any ring dump, which repeats it) with 0 failed, no test logged FAIL, and every BOOT_TESTS name
 # logged PASS (AGAST #1887).

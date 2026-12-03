@@ -16,7 +16,7 @@
 
 import ritzlib.option { Option }
 import klog { klog, klog_dec }
-import mm.shm { shm_unmap, shm_forget_pid, shm_retire, shm_closes_on_drop }
+import mm.shm { shm_unmap, shm_forget_pid, shm_retire, shm_closes_on_drop, shm_is_anonymous }
 import driver_abi.wait { EVENT_PEER_CLOSE, EVENT_DRIVER_GONE }
 import proc.waitset { shm_latch_create, shm_latch_drop, shm_latch_held, waitset_forget_pid }
 import proc.table { MAX_PROCS, PROC_BSP_CPU, proc_on_cpu }
@@ -130,6 +130,10 @@ pub fn cap_table_free(table: *CapTable) -> i32
         return -1
 
     irq_owner_release_pid((*table).pid)
+    # An anonymous object no other table holds goes with the last holder
+    # here, so a spawn undone before it ran (cap_retire_held_shm not called)
+    # frees what it was given, not just this process's mapping
+    cap_retire_anonymous_table(table.pid)
     # Its shm mappings end with it; its PML4's teardown leaves their frames
     # to the objects (#4717)
     shm_forget_pid((*table).pid)
@@ -163,12 +167,26 @@ pub fn cap_retire_held_shm(pid: u32)
     var bits: u32 = EVENT_PEER_CLOSE
     if cap_table_holds_type(table, CAP_TYPE_IRQ)
         bits = EVENT_DRIVER_GONE
-    var i: i32 = 0
-    while i < 64
-        let entry: *CapEntry = @(*table).entries[i]
-        if (*entry).cap_type == CAP_TYPE_SHM
-            shm_retire((*entry).object_id, pid as u64, bits)
-        i = i + 1
+    for i in 0..64
+        let entry: *CapEntry = @table.entries[i]
+        if entry.cap_type == CAP_TYPE_SHM
+            # An anonymous buffer lives while any other table holds a
+            # handle for it: this process's exit only drops its own.
+            if not shm_is_anonymous(entry.object_id) or not cap_held_by_other(pid, entry.object_id)
+                shm_retire(entry.object_id, pid as u64, bits)
+
+# Retire every anonymous object `pid`'s table holds that no other table
+# holds a handle for, so cap_table_free frees the last holder's buffer
+# wherever the table goes (exit, or a spawn undone).
+fn cap_retire_anonymous_table(pid: u32)
+    let table: *CapTable = cap_table_get(pid)
+    if table == 0 as *CapTable
+        return
+    for i in 0..64
+        let entry: *CapEntry = @table.entries[i]
+        if entry.cap_type == CAP_TYPE_SHM and shm_is_anonymous(entry.object_id)
+            if not cap_held_by_other(pid, entry.object_id)
+                shm_retire(entry.object_id, pid as u64, 0)
 
 # True if `table` holds any handle of `cap_type`.
 fn cap_table_holds_type(table: *CapTable, cap_type: u8) -> bool
@@ -711,6 +729,17 @@ pub fn cap_holds_object(pid: u32, cap_type: u8, object_id: u64) -> bool
         return false
     return cap_table_holds_object(table, cap_type, object_id)
 
+# True if a capability table other than `pid`'s holds a CAP_TYPE_SHM
+# handle for `object_id`. Anonymous objects use it to tell their last
+# holder from a holder that is only leaving.
+fn cap_held_by_other(pid: u32, object_id: u64) -> bool
+    for i in 0..MAX_CAP_TABLES
+        let table: *CapTable = @cap_tables[i]
+        let elsewhere: bool = cap_tables[i].in_use and cap_tables[i].pid != pid
+        if elsewhere and cap_table_holds_object(table, CAP_TYPE_SHM, object_id)
+            return true
+    return false
+
 # True if `table` still holds a handle of `cap_type` for `object_id`.
 fn cap_table_holds_object(table: *CapTable, cap_type: u8, object_id: u64) -> bool
     var i: i32 = 0
@@ -735,7 +764,12 @@ fn cap_last_handle_dropped(table: *CapTable, cap_type: u8, object_id: u64)
         driver_quiesce_object((*table).pid, object_id)
         irq_owner_release(object_id, (*table).pid)
     else if cap_type == CAP_TYPE_SHM
-        if shm_closes_on_drop(object_id)
+        if shm_is_anonymous(object_id)
+            # An anonymous buffer is retired only when no other table holds
+            # a handle: the holder that leaves does not take another's.
+            if not cap_held_by_other(table.pid, object_id)
+                shm_retire(object_id, table.pid as u64, 0)
+        else if shm_closes_on_drop(object_id)
             shm_retire(object_id, (*table).pid as u64, EVENT_PEER_CLOSE)
         shm_unmap((*table).pid, object_id)
         shm_latch_drop(object_id, (*table).pid as u64)
