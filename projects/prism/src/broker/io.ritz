@@ -1,0 +1,93 @@
+# The production `BrokerIo`: processes through ritzlib.command, the display
+# through prismd's broker channel.
+#
+# The process half is portable and complete: a spawn starts the program with
+# the caller's stdio, the child is kept until it is reaped, and an exit is
+# noticed without blocking.
+#
+# The display half needs the broker channel (AGAST #5555), which does not
+# exist yet: prismd cannot grant a connection, so both calls fail NoSys. The
+# session fails closed rather than start a client with ambient display
+# authority: a child whose grant failed is killed and reaped, never tracked.
+
+import ritzlib.command { Child, command }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.strview { StrView }
+
+import broker.bundle { DisplayAccess }
+import broker.session { BrokerIo }
+
+# The spawned children this process owns, until each is reaped.
+pub struct ProcessIo
+    children: Vec<Child>
+
+
+impl ProcessIo
+    # An io with no children.
+    pub fn new() -> ProcessIo
+        ProcessIo { children: vec_new<Child>() }
+
+    # The index of the child with `pid`, or None.
+    fn slot(self: @&ProcessIo, pid: i32) -> Option<i64>
+        for i in 0..self.children.len()
+            let child: @Child = @self.children[i]
+            if child.pid() == pid
+                return Some(i)
+        None
+
+impl BrokerIo for ProcessIo
+    fn spawn(self: @&ProcessIo, program: StrView, args: Span<StrView>) -> Result<i32, Errno>
+        var argv: Vec<StrView> = vec_new<StrView>()
+        if not argv.push(program)
+            return Err(Errno.NoMem)
+        for i in 0..args.len()
+            if not argv.push(args.get(i))
+                return Err(Errno.NoMem)
+        let cmd: Command = command(program, span_from_vec(@argv))
+        let child: Child = cmd.spawn()?
+        let pid: i32 = child.pid()
+        if not self.children.push(child)
+            return Err(Errno.NoMem)
+        Ok(pid)
+
+    fn connect_display(self: @&ProcessIo, _pid: i32, _access: @DisplayAccess) -> Result<i64, Errno>
+        Err(Errno.NoSys)
+
+    fn revoke_display(self: @&ProcessIo, _connection: i64) -> Result<(), Errno>
+        Err(Errno.NoSys)
+
+    fn kill(self: @&ProcessIo, pid: i32) -> Result<(), Errno>
+        match self.slot(pid)
+            Some(i) =>
+                let child: @Child = @self.children[i]
+                child.kill()
+            None => Err(Errno.Srch)
+
+    fn reap(self: @&ProcessIo, pid: i32) -> Result<(), Errno>
+        let i: i64 = match self.slot(pid)
+            Some(slot) => slot
+            None => return Err(Errno.Srch)
+        let p: *Child = self.children.get_ptr(i)
+        let child: @&Child = @&*p
+        let waited: Result<i32, Errno> = child.wait()
+        self.children.remove_at(i)
+        match waited
+            Ok(_) => Ok(())
+            Err(e) => Err(e)
+
+    fn poll_exit(self: @&ProcessIo) -> Option<i32>
+        for i in 0..self.children.len()
+            let p: *Child = self.children.get_ptr(i)
+            let child: @&Child = @&*p
+            match child.try_wait()
+                Ok(exit) =>
+                    match exit
+                        Some(_) => return Some(child.pid())
+                        None => pass
+                # Not readable yet: the next poll asks again.
+                Err(_) => pass
+        None

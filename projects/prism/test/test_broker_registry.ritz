@@ -1,0 +1,263 @@
+# The app registry: parse, look up, and the failures that stop a launch.
+
+import ritzlib.gvec { vec_new }
+import ritzlib.strview { StrView }
+
+import broker.registry {
+    AppEntry, AppRole, Registry,
+    builtin_registry, load_registry, parse_registry,
+}
+
+const FIXTURE: StrView = "# the desktop's apps\nprism-greeter | Greeter | /bin/prism-greeter | | greeter\nprism-wm | Window manager | /bin/prism-wm | | wm\nprismterm | Terminal | /bin/prismterm | | terminal\nprism-launcher | Launcher | /bin/prism-launcher | | launcher\ndoom | DOOM | /bin/doom | .wad | fullscreen\nbuddhafinger | Buddhafinger | /bin/buddhafinger | .rz,.txt, * | terminal\n"
+
+[[test_helper]]
+fn fixture() -> Registry
+    match parse_registry(FIXTURE)
+        Ok(r) => r
+        Err(_) =>
+            assert false, "the registry fixture parses"
+            Registry { entries: vec_new<AppEntry>() }
+
+# ============================================================================
+# Parsing
+# ============================================================================
+
+[[test]]
+fn test_registry_parses_every_field() -> i32
+    let reg: Registry = fixture()
+    assert reg.len() == 6, "six apps"
+    match reg.find("prism-wm")
+        Some(e) =>
+            assert e.id.eq("prism-wm"), "id"
+            assert e.name.eq("Window manager"), "name"
+            assert e.exec.eq("/bin/prism-wm"), "exec"
+            assert e.accepts.is_empty(), "the WM opens no files"
+            match e.role
+                Wm => pass
+                _ =>
+                    assert false, "the WM role"
+        None =>
+            assert false, "prism-wm is registered"
+    0
+
+[[test]]
+fn test_registry_skips_comments_and_blank_lines() -> i32
+    let reg: Registry = match parse_registry("# a comment\n\nfoo | Foo | /bin/foo | | terminal\n\n")
+        Ok(r) => r
+        Err(_) => return 1
+    assert reg.len() == 1, "one app"
+    0
+
+[[test]]
+fn test_registry_unknown_id_is_none() -> i32
+    let reg: Registry = fixture()
+    assert reg.find("nope").is_none(), "no such app"
+    0
+
+[[test]]
+fn test_registry_rejects_a_line_with_too_few_fields() -> i32
+    match parse_registry("id | name | exec\n")
+        Ok(_) =>
+            assert false, "three fields is not a registry line"
+        Err(e) =>
+            match e
+                FieldCount { line, fields } =>
+                    assert line == 1, "the line number"
+                    assert fields == 3, "the field count"
+                _ =>
+                    assert false, "the error is a field count"
+    0
+
+[[test]]
+fn test_registry_rejects_a_duplicate_id() -> i32
+    match parse_registry("a | A | /bin/a | | terminal\na | A2 | /bin/a2 | | terminal\n")
+        Ok(_) =>
+            assert false, "an id names one app"
+        Err(e) =>
+            match e
+                DuplicateId { line, id } =>
+                    assert line == 2, "the second line"
+                    assert id.eq("a"), "the repeated id"
+                _ =>
+                    assert false, "the error is a duplicate id"
+    0
+
+[[test]]
+fn test_registry_rejects_empty_fields() -> i32
+    match parse_registry(" | A | /bin/a | | terminal\n")
+        Ok(_) =>
+            assert false, "an empty id is a bug"
+        Err(e) =>
+            match e
+                EmptyId(line) =>
+                    assert line == 1, "the line"
+                _ =>
+                    assert false, "the error is an empty id"
+    match parse_registry("a |  | /bin/a | | terminal\n")
+        Ok(_) =>
+            assert false, "an empty name is a bug"
+        Err(e) =>
+            match e
+                EmptyName(_) => pass
+                _ =>
+                    assert false, "the error is an empty name"
+    match parse_registry("a | A |  | | terminal\n")
+        Ok(_) =>
+            assert false, "an empty exec is a bug"
+        Err(e) =>
+            match e
+                EmptyExec(_) => pass
+                _ =>
+                    assert false, "the error is an empty exec"
+    0
+
+[[test]]
+fn test_registry_rejects_an_unknown_role() -> i32
+    match parse_registry("a | A | /bin/a | | wizard\n")
+        Ok(_) =>
+            assert false, "wizard is not a role"
+        Err(e) =>
+            match e
+                UnknownRole { line, role } =>
+                    assert line == 1, "the line"
+                    assert role.eq("wizard"), "the word"
+                _ =>
+                    assert false, "the error is an unknown role"
+    0
+
+# ============================================================================
+# File dispatch
+# ============================================================================
+
+[[test]]
+fn test_registry_extension_match_uses_the_basename() -> i32
+    let reg: Registry = fixture()
+    match reg.find("doom")
+        Some(doom) =>
+            assert doom.accepts_path("/games/DOOM.wad"), "a .wad file"
+            assert not doom.accepts_path("/games/DOOM"), "no extension"
+            assert not doom.accepts_path("/games/wad/DOOM"), "a directory named wad"
+            assert not doom.accepts_path("/games/DOOM.wadx"), "a longer extension"
+        None =>
+            assert false, "doom is registered"
+    0
+
+[[test]]
+fn test_registry_wildcard_accepts_any_extension() -> i32
+    let reg: Registry = fixture()
+    match reg.find("buddhafinger")
+        Some(bf) =>
+            assert bf.accepts_path("/src/x.rz"), "an .rz file"
+            assert bf.accepts_path("/src/x.txt"), "a .txt file"
+            assert bf.accepts_path("/src/x.bin"), "the wildcard"
+            assert not bf.accepts_path("/src/x"), "no extension is no match"
+        None =>
+            assert false, "buddhafinger is registered"
+    0
+
+[[test]]
+fn test_registry_handler_for_takes_the_first_match_in_file_order() -> i32
+    let reg: Registry = match parse_registry("a|A|/a|.rz|terminal\nb|B|/b|.rz|terminal\n")
+        Ok(r) => r
+        Err(_) => return 1
+    match reg.handler_for("/x/y.rz")
+        Some(e) =>
+            assert e.id.eq("a"), "the first entry wins"
+        None =>
+            assert false, "one of them handles .rz"
+    assert reg.handler_for("/x/y.zzz").is_none(), "no handler"
+    0
+
+[[test]]
+fn test_registry_builtin_has_the_session_processes() -> i32
+    let reg: Registry = match builtin_registry()
+        Ok(r) => r
+        Err(_) =>
+            assert false, "the built-in registry parses"
+            return 1
+    match reg.find("prism-greeter")
+        Some(e) =>
+            match e.role
+                Greeter => pass
+                _ =>
+                    assert false, "the greeter role"
+        None =>
+            assert false, "the greeter is registered"
+    match reg.find("prismterm")
+        Some(e) =>
+            match e.role
+                Terminal => pass
+                _ =>
+                    assert false, "the terminal role"
+        None =>
+            assert false, "prismterm is registered"
+    0
+
+[[test]]
+fn test_registry_load_of_a_missing_file_uses_the_builtin() -> i32
+    match load_registry("/no/such/prism/apps.conf")
+        Ok(reg) =>
+            assert reg.find("prism-wm").is_some(), "the built-in table"
+        Err(_) =>
+            assert false, "a missing registry is the built-in table"
+    0
+
+[[test]]
+fn test_registry_load_reports_an_unreadable_path() -> i32
+    match load_registry("/")
+        Ok(_) =>
+            assert false, "a directory is not a registry file"
+        Err(e) =>
+            match e
+                Unreadable(_) => pass
+                _ =>
+                    assert false, "the error is Unreadable"
+    0
+
+# ============================================================================
+# Roles
+# ============================================================================
+
+[[test]]
+fn test_registry_role_words_are_the_protocol_words() -> i32
+    assert AppRole.Terminal.name().eq("terminal"), "terminal"
+    assert AppRole.Wm.name().eq("wm"), "wm"
+    assert AppRole.Greeter.name().eq("greeter"), "greeter"
+    assert AppRole.Launcher.name().eq("launcher"), "launcher"
+    assert AppRole.Toplevel.name().eq("toplevel"), "toplevel"
+    assert AppRole.Fullscreen.name().eq("fullscreen"), "fullscreen"
+    assert AppRole.Popup.name().eq("popup"), "popup"
+    assert AppRole.Layer.name().eq("layer"), "layer"
+    assert AppRole.Cursor.name().eq("cursor"), "cursor"
+    0
+
+[[test]]
+fn test_registry_error_describes_itself() -> i32
+    match parse_registry("a | A | /bin/a | | wizard\n")
+        Ok(_) =>
+            assert false, "wizard is not a role"
+        Err(e) =>
+            assert e.describe().eq("line 1: `wizard` is not a role"), "the description"
+    0
+
+[[test]]
+fn test_registry_role_parse_reads_every_word() -> i32
+    match AppRole.parse("terminal")
+        Some(r) =>
+            match r
+                Terminal => pass
+                _ =>
+                    assert false, "terminal"
+        None =>
+            assert false, "terminal parses"
+    match AppRole.parse("cursor")
+        Some(r) =>
+            match r
+                Cursor => pass
+                _ =>
+                    assert false, "cursor"
+        None =>
+            assert false, "cursor parses"
+    assert AppRole.parse("Terminal").is_none(), "case matters"
+    assert AppRole.parse("").is_none(), "the empty word is no role"
+    0

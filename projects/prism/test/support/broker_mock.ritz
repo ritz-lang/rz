@@ -1,0 +1,221 @@
+# A scripted runtime for the session broker's host tests.
+#
+# It records what the session asked for (spawned programs and arguments,
+# granted display connections, revocations, kills and reaps) and hands out
+# pids and connection ids in order. Each operation can be made to fail once,
+# so the rollback paths are testable.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import broker.bundle { DisplayAccess }
+import broker.session { BrokerIo }
+
+# What one spawn asked for.
+pub struct Spawned
+    program: String
+    arg: String            # the first argument after the program, or ""
+
+# A scripted `BrokerIo` for the session's host tests: it records what the
+# session asked for and can make any one call fail.
+pub struct MockIo
+    spawned: Vec<Spawned>
+    granted: Vec<DisplayAccess>
+    granted_pids: Vec<i32>
+    granted_connections: Vec<i64>
+    revoked: Vec<i64>
+    killed: Vec<i32>
+    reaped: Vec<i32>
+    exits: Vec<i32>
+    next_pid: i32
+    next_connection: i64
+    spawn_calls: i64
+    connect_calls: i64
+    fail_spawn: bool
+    fail_connect: bool
+    fail_spawn_at: i64      # the 1-based spawn call that fails; 0 never
+    fail_connect_at: i64    # the 1-based connect call that fails; 0 never
+    fail_revoke: bool
+    kill_error: Option<Errno>
+    fail_reap: bool
+    reap_error: Option<Errno>
+
+impl MockIo
+    pub fn new() -> MockIo
+        MockIo {
+            spawned: vec_new<Spawned>(),
+            granted: vec_new<DisplayAccess>(),
+            granted_pids: vec_new<i32>(),
+            granted_connections: vec_new<i64>(),
+            revoked: vec_new<i64>(),
+            killed: vec_new<i32>(),
+            reaped: vec_new<i32>(),
+            exits: vec_new<i32>(),
+            next_pid: 100,
+            next_connection: 1,
+            spawn_calls: 0,
+            connect_calls: 0,
+            fail_spawn: false,
+            fail_connect: false,
+            fail_spawn_at: 0,
+            fail_connect_at: 0,
+            fail_revoke: false,
+            kill_error: None,
+            fail_reap: false,
+            reap_error: None,
+        }
+
+    # Make the spawn call at 1-based `n` fail with NoMem, and every other
+    # call succeed.
+    pub fn fail_spawn_on(self: @&MockIo, n: i64)
+        self.fail_spawn_at = n
+
+    # Make the connect call at 1-based `n` fail with Perm, and every other
+    # call succeed.
+    pub fn fail_connect_on(self: @&MockIo, n: i64)
+        self.fail_connect_at = n
+
+    # Report `e` instead of collecting the next child's exit status.
+    pub fn reap_with(self: @&MockIo, e: Errno)
+        self.reap_error = Some(e)
+
+    # Report `e` from the next kill instead of stopping the child.
+    pub fn kill_reports(self: @&MockIo, e: Errno)
+        self.kill_error = Some(e)
+
+    # Refuse the next display grant with Perm.
+    pub fn connect_fails(self: @&MockIo)
+        self.fail_connect = true
+
+    # Refuse to start the next process with NoMem.
+    pub fn spawn_fails(self: @&MockIo)
+        self.fail_spawn = true
+
+    # Refuse the next revocation with ConnReset.
+    pub fn revoke_fails(self: @&MockIo)
+        self.fail_revoke = true
+
+    # Refuse to collect the next exit status with Io.
+    pub fn reap_fails(self: @&MockIo)
+        self.fail_reap = true
+
+    # How many processes the session asked for.
+    pub fn spawn_count(self: @MockIo) -> i64
+        self.spawned.len()
+
+    # The program of spawn `i`.
+    pub fn program_at(self: @MockIo, i: i64) -> StrView
+        let p: *Spawned = self.spawned.as_ptr() + i
+        let s: @Spawned = @*p
+        s.program.as_view()
+
+    # The first argument of spawn `i`, or "".
+    pub fn arg_at(self: @MockIo, i: i64) -> StrView
+        let p: *Spawned = self.spawned.as_ptr() + i
+        let s: @Spawned = @*p
+        s.arg.as_view()
+
+    # The access granted to connection `i` (0-based, in connect order).
+    pub fn access_at(self: @MockIo, i: i64) -> DisplayAccess
+        self.granted.get(i)
+
+    # The pid connection `i` was granted to.
+    pub fn granted_pid_at(self: @MockIo, i: i64) -> i32
+        self.granted_pids.get(i)
+
+    # The connection id granted to `pid`, or -1.
+    pub fn connection_for(self: @MockIo, pid: i32) -> i64
+        for i in 0..self.granted_pids.len()
+            if self.granted_pids.get(i) == pid
+                return self.granted_connections.get(i)
+        -1
+
+    pub fn revoke_count(self: @MockIo) -> i64
+        self.revoked.len()
+
+    pub fn revoked_at(self: @MockIo, i: i64) -> i64
+        self.revoked.get(i)
+
+    pub fn kill_count(self: @MockIo) -> i64
+        self.killed.len()
+
+    pub fn killed_at(self: @MockIo, i: i64) -> i32
+        self.killed.get(i)
+
+    pub fn reap_count(self: @MockIo) -> i64
+        self.reaped.len()
+
+    pub fn reaped_at(self: @MockIo, i: i64) -> i32
+        self.reaped.get(i)
+
+    # Make the next child exit on its own.
+    pub fn exit_next(self: @&MockIo, pid: i32)
+        self.exits.push(pid)
+
+impl BrokerIo for MockIo
+    fn spawn(self: @&MockIo, program: StrView, args: Span<StrView>) -> Result<i32, Errno>
+        self.spawn_calls += 1
+        if self.fail_spawn or fails_on(self.spawn_calls, self.fail_spawn_at)
+            self.fail_spawn = false
+            return Err(Errno.NoMem)
+        var first: StrView = ""
+        if args.len() > 0
+            first = args.get(0)
+        self.spawned.push(Spawned { program: String.from(program), arg: String.from(first) })
+        let pid: i32 = self.next_pid
+        self.next_pid += 1
+        Ok(pid)
+
+    fn connect_display(self: @&MockIo, pid: i32, access: @DisplayAccess) -> Result<i64, Errno>
+        self.connect_calls += 1
+        if self.fail_connect or fails_on(self.connect_calls, self.fail_connect_at)
+            self.fail_connect = false
+            return Err(Errno.Perm)
+        self.granted.push(*access)
+        self.granted_pids.push(pid)
+        let connection: i64 = self.next_connection
+        self.next_connection += 1
+        self.granted_connections.push(connection)
+        Ok(connection)
+
+    fn revoke_display(self: @&MockIo, connection: i64) -> Result<(), Errno>
+        if self.fail_revoke
+            self.fail_revoke = false
+            return Err(Errno.ConnReset)
+        self.revoked.push(connection)
+        Ok(())
+
+    fn kill(self: @&MockIo, pid: i32) -> Result<(), Errno>
+        match self.kill_error
+            Some(e) =>
+                self.kill_error = None
+                return Err(e)
+            None => pass
+        self.killed.push(pid)
+        Ok(())
+
+    fn reap(self: @&MockIo, pid: i32) -> Result<(), Errno>
+        if self.fail_reap
+            self.fail_reap = false
+            return Err(Errno.Io)
+        match self.reap_error
+            Some(e) =>
+                self.reap_error = None
+                return Err(e)
+            None => pass
+        self.reaped.push(pid)
+        Ok(())
+
+    fn poll_exit(self: @&MockIo) -> Option<i32>
+        if self.exits.len() == 0
+            return None
+        Some(self.exits.remove(0))
+
+# True when this is the 1-based call `at` that was told to fail.
+fn fails_on(calls: i64, at: i64) -> bool
+    at != 0 and calls == at

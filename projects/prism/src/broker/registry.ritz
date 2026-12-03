@@ -1,0 +1,292 @@
+# The app registry: the table `prism-session` launches from.
+#
+# `/etc/prism/apps.conf` is line-oriented; a line is
+#
+#     id | name | exec | accepts | role
+#
+# `accepts` is a comma-separated list of file extensions, with or without
+# the dot, or `*` for any; it is empty for an app that opens no files.
+# `role` says how the app runs:
+#
+#     terminal    in a new prismterm (`prismterm -e exec`), which owns the pty
+#     wm          a display client with the WM authority
+#     greeter     a fullscreen layer client with an auth channel, no control
+#     launcher    a layer client that may send launch requests
+#     toplevel, fullscreen, popup, layer, cursor
+#                 an ordinary display client with that compositor role
+#
+# Blank lines and `#` comments are skipped. The registry owns the entries'
+# text: it copies what it keeps, so the caller's file buffer can go away.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+# The compositor role a display client may claim, as the protocol names it.
+pub enum DisplayRole
+    Toplevel
+    Fullscreen
+    Popup
+    Layer
+    Cursor
+
+# What kind of process a registry entry names.
+pub enum AppRole
+    Terminal
+    Wm
+    Greeter
+    Launcher
+    Toplevel
+    Fullscreen
+    Popup
+    Layer
+    Cursor
+
+impl AppRole
+    # The role an entry's `role` field names, or None for a word the registry
+    # does not define.
+    pub fn parse(text: StrView) -> Option<AppRole>
+        match text
+            "terminal" => Some(AppRole.Terminal)
+            "wm" => Some(AppRole.Wm)
+            "greeter" => Some(AppRole.Greeter)
+            "launcher" => Some(AppRole.Launcher)
+            "toplevel" => Some(AppRole.Toplevel)
+            "fullscreen" => Some(AppRole.Fullscreen)
+            "popup" => Some(AppRole.Popup)
+            "layer" => Some(AppRole.Layer)
+            "cursor" => Some(AppRole.Cursor)
+            _ => None
+
+    # The word the registry writes for this role.
+    pub fn name(self: AppRole) -> StrView
+        match self
+            Terminal => "terminal"
+            Wm => "wm"
+            Greeter => "greeter"
+            Launcher => "launcher"
+            Toplevel => "toplevel"
+            Fullscreen => "fullscreen"
+            Popup => "popup"
+            Layer => "layer"
+            Cursor => "cursor"
+
+# Why the registry did not parse or could not be read.
+pub enum RegistryError
+    Unreadable(Errno)               # the file could not be read
+
+    FieldCount
+        line: i64
+        fields: i64
+
+    EmptyId(i64)
+    EmptyName(i64)
+    EmptyExec(i64)
+
+    UnknownRole
+        line: i64
+        role: String
+
+    DuplicateId
+        line: i64
+        id: String
+
+impl RegistryError
+    # One line for the console.
+    pub fn describe(self: RegistryError) -> String
+        var out: String = string_new()
+        match self
+            Unreadable(e) =>
+                format_into(@&out, "cannot read the app registry: {e.name()}")
+            FieldCount { line, fields } =>
+                format_into(@&out, "line {line}: expected 5 fields, found {fields}")
+            EmptyId(line) =>
+                format_into(@&out, "line {line}: the id is empty")
+            EmptyName(line) =>
+                format_into(@&out, "line {line}: the name is empty")
+            EmptyExec(line) =>
+                format_into(@&out, "line {line}: the program is empty")
+            UnknownRole { line, role } =>
+                format_into(@&out, "line {line}: `{role.as_view()}` is not a role")
+            DuplicateId { line, id } =>
+                format_into(@&out, "line {line}: `{id.as_view()}` is already registered")
+        out
+
+# One app. The text is copied, so an entry outlives the file buffer.
+pub struct AppEntry
+    id: String
+    name: String
+    exec: String
+    accepts: String
+    role: AppRole
+
+impl AppEntry
+    # True when this app handles `path` by extension: `*` matches anything,
+    # and an extension matches with or without its leading dot.
+    pub fn accepts_path(self: @AppEntry, path: StrView) -> bool
+        if self.accepts.is_empty()
+            return false
+        let ext: StrView = extension_of(path)
+        if ext.is_empty()
+            return false
+        var rest: StrView = self.accepts.as_view()
+        loop
+            let comma: i64 = rest.find_byte(',')
+            let atom: StrView = rest.take(comma).trim()
+            if atom.eq("*")
+                return true
+            let want: StrView = if atom.starts_with(".") then atom.skip(1) else atom
+            if want.eq(ext)
+                return true
+            if comma >= rest.len
+                return false
+            rest = rest.skip(comma + 1)
+
+# The text after the last `.` of the path's basename, or empty when there is
+# none: `/a/b/c.rz` is `rz`, `/a/.hidden` and `/a/b` are empty.
+fn extension_of(path: StrView) -> StrView
+    let slash: i64 = path.rfind("/")
+    let base: StrView = if slash < path.len then path.skip(slash + 1) else path
+    let dot: i64 = base.rfind(".")
+    if dot == 0 or dot >= base.len
+        return StrView { ptr: base.ptr, len: 0 }
+    base.skip(dot + 1)
+
+# The apps a boot has before `/etc/prism/apps.conf` exists. The last entry
+# wins no files: an unknown extension asks rather than guessing.
+const BUILTIN_APPS: StrView = "prism-greeter | Greeter | /bin/prism-greeter | | greeter\nprism-wm | Window manager | /bin/prism-wm | | wm\nprismterm | Terminal | /bin/prismterm | | terminal\nprism-launcher | Launcher | /bin/prism-launcher | | launcher\nbuddhafinger | Buddhafinger | /bin/buddhafinger | .rz,.txt,.md,.toml,.c,.h | terminal\ndoom | DOOM | /bin/doom | .wad | fullscreen\n"
+
+# The apps a boot has when the image ships no registry.
+pub fn builtin_registry() -> Result<Registry, RegistryError>
+    parse_registry(BUILTIN_APPS)
+
+# The registry at `path`, or the built-in table when the file is absent.
+# Any other read error is the caller's to report.
+pub fn load_registry(path: StrView) -> Result<Registry, RegistryError>
+    match read_file(path)
+        Ok(text) => parse_registry(text.as_view())
+        Err(e) =>
+            match e
+                Errno.NoEnt => builtin_registry()
+                _ => Err(RegistryError.Unreadable(e))
+
+# The registry in `text`.
+pub fn parse_registry(text: StrView) -> Result<Registry, RegistryError>
+    var entries: Vec<AppEntry> = vec_new<AppEntry>()
+    var rest: StrView = text
+    var line_no: i64 = 1
+    loop
+        let newline: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(newline).trim()
+        if line.len != 0 and not line.starts_with("#")
+            let entry: AppEntry = parse_line(line, line_no)?
+            if contains_id(@entries, entry.id.as_view())
+                return Err(RegistryError.DuplicateId { line: line_no, id: entry.id.clone() })
+            if not entries.push(entry)
+                return Err(RegistryError.Unreadable(Errno.NoMem))
+        if newline >= rest.len
+            break
+        rest = rest.skip(newline + 1)
+        line_no += 1
+    Ok(Registry { entries: entries })
+
+# The five fields of one registry line.
+struct Fields
+    id: StrView
+    name: StrView
+    exec: StrView
+    accepts: StrView
+    role: StrView
+
+fn parse_line(line: StrView, line_no: i64) -> Result<AppEntry, RegistryError>
+    let fields: Fields = match split_fields(line)
+        Some(f) => f
+        None => return Err(RegistryError.FieldCount { line: line_no, fields: field_count(line) })
+    if fields.id.len == 0
+        return Err(RegistryError.EmptyId(line_no))
+    if fields.name.len == 0
+        return Err(RegistryError.EmptyName(line_no))
+    if fields.exec.len == 0
+        return Err(RegistryError.EmptyExec(line_no))
+    let role: AppRole = match AppRole.parse(fields.role)
+        Some(r) => r
+        None =>
+            return Err(RegistryError.UnknownRole {
+                line: line_no,
+                role: String.from(fields.role),
+            })
+    Ok(AppEntry {
+        id: String.from(fields.id),
+        name: String.from(fields.name),
+        exec: String.from(fields.exec),
+        accepts: String.from(fields.accepts),
+        role: role,
+    })
+
+# `id | name | exec | accepts | role`, each field trimmed. None when the
+# line has fewer than five fields.
+fn split_fields(line: StrView) -> Option<Fields>
+    let p1 = match line.split_once('|')
+        Some(p) => p
+        None => return None
+    let p2 = match p1.after.split_once('|')
+        Some(p) => p
+        None => return None
+    let p3 = match p2.after.split_once('|')
+        Some(p) => p
+        None => return None
+    let p4 = match p3.after.split_once('|')
+        Some(p) => p
+        None => return None
+    Some(Fields {
+        id: p1.before.trim(),
+        name: p2.before.trim(),
+        exec: p3.before.trim(),
+        accepts: p4.before.trim(),
+        role: p4.after.trim(),
+    })
+
+# How many `|`-separated fields a short line has, for the error message.
+fn field_count(line: StrView) -> i64
+    var n: i64 = 1
+    for b in line
+        if b == '|'
+            n += 1
+    n
+
+fn contains_id(entries: @Vec<AppEntry>, id: StrView) -> bool
+    for i in 0..entries.len()
+        let entry: @AppEntry = @entries[i]
+        if entry.id.eq(id)
+            return true
+    false
+
+# Every app, in file order.
+pub struct Registry
+    entries: Vec<AppEntry>
+
+impl Registry
+    # How many apps the registry holds.
+    pub fn len(self: @Registry) -> i64
+        self.entries.len()
+
+    # The app named `id`, or None.
+    pub fn find(self: @Registry, id: StrView) -> Option<@AppEntry>
+        for i in 0..self.entries.len()
+            let entry: @AppEntry = @self.entries[i]
+            if entry.id.eq(id)
+                return Some(entry)
+        None
+
+    # The first app that accepts `path` by extension, in file order, or None
+    # when no entry handles it.
+    pub fn handler_for(self: @Registry, path: StrView) -> Option<@AppEntry>
+        for i in 0..self.entries.len()
+            let entry: @AppEntry = @self.entries[i]
+            if entry.accepts_path(path)
+                return Some(entry)
+        None
