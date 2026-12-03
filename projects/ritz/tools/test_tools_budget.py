@@ -39,6 +39,7 @@ RITZ0 = PKG / "ritz0"
 
 sys.path.insert(0, str(TOOLS))
 
+import check_suite_count as csc  # noqa: E402
 import check_test_budget as ctb  # noqa: E402
 
 BUDGET_ENV = ("RITZ_TEST_BUDGET_SCALE", "RITZ_TEST_BUDGET_PARTIAL")
@@ -154,6 +155,31 @@ def test_real_budget_default_clears_the_hottest_file():
         f"({MEASURED_HOT_FILE_CPU_S}) with room, without making a slow file free")
 
 
+@pytest.mark.integration
+def test_the_tools_suite_collects_under_its_test_cap():
+    """The concrete red shape (AGAST #5634): `pytest --collect-only tools/`
+    read 4,079 against a 4,000 cap, so main.yml's tools step ran the whole
+    suite, passed every test, and then exited 6 from check_test_budget.py.
+    #5629 collapsed six matrices to 3,923; this asserts the live collection
+    stays under the cap, so the next matrix that grows past it fails as a
+    named test rather than as a bare exit 6 after every test passed."""
+    r = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q",
+         "-p", "no:cacheprovider", "tools/"],
+        cwd=PKG, capture_output=True, text=True, timeout=300, check=False)
+    assert r.returncode == 0, r.stdout + r.stderr
+    # parse_count, not a bare regex: a parametrized id above the summary can
+    # itself read "26800 tests collected" (test_check_suite_count.py), so the
+    # count is the last match, as check_suite_count.py already reads it.
+    collected = csc.parse_count(r.stdout)
+    assert collected is not None, r.stdout[-2000:]
+    cap = int(ctb.load_budget(BUDGET)["suite"]["tests"])
+    assert collected <= cap, (
+        f"tools/ collects {collected} tests, over the {cap} cap in "
+        f"tools/tools_budget.toml: collapse a matrix into table rows "
+        f"(docs/TESTING.md) before adding cases")
+
+
 # --- it still bites ----------------------------------------------------------
 
 
@@ -187,6 +213,25 @@ def test_real_budget_goes_red_on_a_planted_slow_file():
         "tests": 1, "cpu_s": default * 1.01, "wall_s": default}
     errs = ctb.check(r, b)
     assert len(errs) == 1 and "test_planted_slow.py" in errs[0], errs
+
+
+@pytest.mark.unit
+def test_a_count_breach_exits_6_naming_the_count_and_cap(tmp_path, capsys):
+    """AGAST #5634: the tools step's exit 6 was this checker's EXIT_BUDGET, not
+    a pytest internal error -- pytest had passed 4,063 and exited 0.  A count
+    breach must stay an explicit, named result: the cap, the count, and where
+    to read the rule.  A silent exit would hide that from the gate log."""
+    cap = int(ctb.load_budget(BUDGET)["suite"]["tests"])
+    rep = report({f"test_planted_{i}.py": 0.1 for i in range(2)})
+    # One more test than the cap; CPU stays under every other limit.
+    rep["files"]["test_planted_0.py"]["tests"] = cap
+    path = tmp_path / "cost.json"
+    path.write_text(json.dumps(rep))
+    rc = ctb.main([str(path), "--budget", str(BUDGET)])
+    out = capsys.readouterr().out
+    assert rc == ctb.EXIT_BUDGET == 6
+    assert f"suite: {cap + 1} tests over its cap of {cap}" in out
+    assert "Size the matrix to the rule" in out
 
 
 # --- end to end: a planted slow test, through the plugin, red then green ------

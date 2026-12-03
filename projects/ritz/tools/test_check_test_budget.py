@@ -714,6 +714,26 @@ def _session(tmp_path: Path, files: list[str], out: Path, env: dict) -> None:
 
 
 @pytest.mark.integration
+def test_cost_report_writes_a_usable_path_and_creates_a_missing_directory(tmp_path):
+    """The gate's `--cost-report=tools/pytest-cost.json` must be written, and a
+    path whose directory does not exist yet must still be written -- the plugin
+    creates it.  A failure here would surface as a bare exit code after the
+    suite; AGAST #5634's exit 6 was the budget check's breach, not this write
+    path, so this pins which component owns the report."""
+    (tmp_path / "test_fast.py").write_text(FAST)
+
+    usable = tmp_path / "cost.json"
+    _session(tmp_path, ["test_fast.py"], usable, {})
+    assert json.loads(usable.read_text())["files"]["test_fast.py"]["tests"] == 1
+
+    absent = tmp_path / "not" / "yet" / "cost.json"
+    assert not absent.parent.exists()
+    _session(tmp_path, ["test_fast.py"], absent, {})
+    assert absent.is_file(), "a missing report directory must be created"
+    assert json.loads(absent.read_text())["files"]["test_fast.py"]["tests"] == 1
+
+
+@pytest.mark.integration
 def test_included_report_is_folded_into_this_sessions_report(tmp_path):
     (tmp_path / "test_planted_slow.py").write_text(PLANTED)
     (tmp_path / "test_fast.py").write_text(FAST)
