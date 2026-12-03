@@ -1,0 +1,385 @@
+# session/handoff: login and logout as a capability boundary.
+#
+# prismd keeps the screen; prism-session owns process lifetimes and
+# capabilities. While no user session is attached, a greeter holds a
+# fullscreen layer as an ordinary client. A login revokes the greeter's
+# display connection and buffers, registers the session bundle (window
+# manager, first terminal, launcher), and tells prismd a session is
+# attached. A logout or an unsurvivable crash revokes the session's
+# capabilities and tells prismd to fall back to the greeter, which the
+# caller respawns.
+#
+# This is the pure state machine: it does no I/O. The kernel operations it
+# needs are behind `Authority`, which the Harland adapter implements over
+# the capability table and channels; tests implement it with a table that
+# answers Err(Perm) once a handle is revoked.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import protocol.event { SessionStateEvent }
+
+# Slots per surface: a client attaches one of two or three buffers.
+pub const MAX_BUFFERS: i64 = 3
+
+# Which part of the desktop a display client plays.
+pub enum Role
+    Greeter
+    WindowManager
+    Terminal
+    Launcher
+
+impl Role
+    # The role as a name for a message.
+    pub fn name(self: @Role) -> StrView
+        match *self
+            Greeter => "greeter"
+            WindowManager => "window manager"
+            Terminal => "terminal"
+            Launcher => "launcher"
+
+    # True for the processes a login starts; false for the greeter.
+    pub fn is_session(self: @Role) -> bool
+        match *self
+            Greeter => false
+            WindowManager => true
+            Terminal => true
+            Launcher => true
+
+    # One per desktop: a second window manager or launcher has no place,
+    # while terminals multiply with the panes.
+    pub fn is_singleton(self: @Role) -> bool
+        match *self
+            WindowManager => true
+            Launcher => true
+            Greeter => true
+            Terminal => false
+
+    # A session without its window manager has no layout or focus, so it
+    # ends. A terminal or launcher dies alone.
+    pub fn is_critical(self: @Role) -> bool
+        match *self
+            WindowManager => true
+            Greeter => false
+            Terminal => false
+            Launcher => false
+
+# Where the desktop is in the login/logout cycle.
+pub enum Phase
+    Greeter         # no user session; the greeter owns the fullscreen layer
+    Starting        # greeter revoked; the bundle is being spawned
+    Attached        # the user session is up
+
+impl Phase
+    # The phase as a name for a message.
+    pub fn name(self: @Phase) -> StrView
+        match *self
+            Greeter => "greeting"
+            Starting => "starting"
+            Attached => "attached"
+
+# Why a hand-off step was refused.
+pub enum HandoffError
+    WrongPhase(Phase)           # the phase the broker is actually in
+    NoGreeter                   # a login with nothing to revoke
+    DuplicateRole(Role)         # a second singleton (greeter, WM, launcher)
+    DuplicateClient(u32)        # the pid already holds a client record
+    MissingRole(Role)           # the session bundle is incomplete
+    UnknownClient(u32)          # no record for that pid
+    TooManyBuffers(u32)         # the client holds all its buffer slots
+    RevokeFailed(Errno)         # the capability table refused a revoke
+    NotifyFailed(Errno)         # prismd did not hear the new session state
+
+impl HandoffError
+    # The failure as one line a session log can print.
+    pub fn describe(self: HandoffError) -> String
+        var out: String = string_new()
+        match self
+            WrongPhase(phase) =>
+                format_into(@&out, "not valid while the desktop is {phase.name()}")
+            NoGreeter =>
+                format_into(@&out, "no greeter to hand off")
+            DuplicateRole(role) =>
+                format_into(@&out, "a {role.name()} is already attached")
+            DuplicateClient(pid) =>
+                format_into(@&out, "pid {pid} is already a client")
+            MissingRole(role) =>
+                format_into(@&out, "no {role.name()} in the session bundle")
+            UnknownClient(pid) =>
+                format_into(@&out, "pid {pid} is not a client")
+            TooManyBuffers(pid) =>
+                format_into(@&out, "pid {pid} has all its buffers")
+            RevokeFailed(e) =>
+                format_into(@&out, "cannot revoke: {e.message()}")
+            NotifyFailed(e) =>
+                format_into(@&out, "cannot tell prismd: {e.message()}")
+        out
+
+# What a client's exit asks the caller to do.
+pub enum ClientExit
+    ClientGone(Role)        # a terminal or launcher left; the desktop stays
+    GreeterGone             # the greeter left before a login; show a new one
+    SessionGone             # the session ended; show the greeter
+
+# The kernel operations a hand-off needs. The Harland adapter wraps the
+# capability table and IPC; a test supplies a table that fails on purpose.
+pub trait Authority
+    # Revoke `handle` from `pid`'s table. A handle that is already gone is
+    # Ok: revocation is idempotent. Err(Perm) when the broker may not.
+    fn revoke(self: @&Self, pid: u32, handle: CapHandle) -> Result<(), Errno>
+
+    # Deliver `event` on `pid`'s display connection. Err(Perm) once that
+    # connection, or the generation the handle names, is revoked.
+    fn send(
+        self: @&Self,
+        pid: u32,
+        connection: CapHandle,
+        event: SessionStateEvent
+    ) -> Result<(), Errno>
+
+# One process and the display authority the broker granted it.
+struct Client
+    pid: u32
+    role: Role
+    connection: CapHandle
+    buffers: [MAX_BUFFERS]u64      # packed handles; only 0..buffer_count are set
+    buffer_count: i64
+
+# The login/logout state machine.
+pub struct Broker
+    phase: Phase
+    prismd: u32                    # prismd's pid
+    control: CapHandle             # prism-session's control connection to prismd
+    clients: Vec<Client>
+
+impl Broker
+    # A broker at the greeter. `control` is prism-session's connection to
+    # prismd, on which SessionState events travel.
+    pub fn new(prismd: u32, control: CapHandle) -> Broker
+        Broker {
+            phase: Phase.Greeter,
+            prismd: prismd,
+            control: control,
+            clients: vec_new<Client>(),
+        }
+
+    # Where the desktop is in the login/logout cycle.
+    pub fn phase(self: @Broker) -> Phase
+        self.phase
+
+    # How many processes the broker tracks.
+    pub fn client_count(self: @Broker) -> i64
+        self.clients.len()
+
+    # True while `pid` is a registered client.
+    pub fn has_client(self: @Broker, pid: u32) -> bool
+        self.index_of(pid).is_some()
+
+    # The role `pid` plays, or None when it is not a client.
+    pub fn role_of(self: @Broker, pid: u32) -> Option<Role>
+        match self.index_of(pid)
+            Some(i) => Some(self.clients.get(i).role)
+            None => None
+
+    # The live pid playing `role`, or None. A singleton role has at most one.
+    pub fn pid_of(self: @Broker, role: Role) -> Option<u32>
+        match self.index_of_role(role)
+            Some(i) => Some(self.clients.get(i).pid)
+            None => None
+
+    # How many buffers `pid` holds, or None when it is not a client.
+    pub fn buffer_count(self: @Broker, pid: u32) -> Option<i64>
+        match self.index_of(pid)
+            Some(i) => Some(self.clients.get(i).buffer_count)
+            None => None
+
+    # Register a process and the display connection the broker granted it.
+    # A session process may join while the bundle is starting or while the
+    # session is up; the greeter only while no session is attached.
+    pub fn attach(
+        self: @&Broker,
+        pid: u32,
+        role: Role,
+        connection: CapHandle
+    ) -> Result<(), HandoffError>
+        if self.has_client(pid)
+            return Err(HandoffError.DuplicateClient(pid))
+        if role.is_session()
+            if self.phase == Phase.Greeter
+                return Err(HandoffError.WrongPhase(self.phase))
+            if role.is_singleton() and self.pid_of(role).is_some()
+                return Err(HandoffError.DuplicateRole(role))
+        else
+            if self.phase != Phase.Greeter
+                return Err(HandoffError.WrongPhase(self.phase))
+            if self.pid_of(Role.Greeter).is_some()
+                return Err(HandoffError.DuplicateRole(Role.Greeter))
+        let _pushed: bool = self.clients.push(Client {
+            pid: pid,
+            role: role,
+            connection: connection,
+            buffers: [0; MAX_BUFFERS],
+            buffer_count: 0,
+        })
+        Ok(())
+
+    # Add a buffer handle prismd granted `pid`. Its slot is revoked with
+    # the rest of the client's authority.
+    pub fn grant_buffer(self: @&Broker, pid: u32, buffer: CapHandle) -> Result<(), HandoffError>
+        let idx: i64 = match self.index_of(pid)
+            Some(i) => i
+            None => return Err(HandoffError.UnknownClient(pid))
+        var client: Client = self.clients.get(idx)
+        if client.buffer_count >= MAX_BUFFERS
+            return Err(HandoffError.TooManyBuffers(pid))
+        client.buffers[client.buffer_count] = buffer.packed()
+        client.buffer_count += 1
+        self.clients.set(idx, client)
+        Ok(())
+
+    fn index_of(self: @Broker, pid: u32) -> Option<i64>
+        for i in 0..self.clients.len()
+            if self.clients.get(i).pid == pid
+                return Some(i)
+        None
+
+    fn index_of_role(self: @Broker, role: Role) -> Option<i64>
+        for i in 0..self.clients.len()
+            if self.clients.get(i).role == role
+                return Some(i)
+        None
+
+# A generic hand-off step is a free function: a method cannot carry its own
+# type parameters, and the kernel implementation is chosen statically.
+
+# Revoke one process's connection and every buffer the broker granted it.
+# Every handle is attempted; the first failure is the one reported.
+fn revoke_client<K: Authority>(kernel: @&K, client: @Client) -> Result<(), Errno>
+    var first: Option<Errno> = None
+    match kernel.revoke(client.pid, client.connection)
+        Ok(_) => pass
+        Err(e) => first = Some(e)
+    for i in 0..client.buffer_count
+        match kernel.revoke(client.pid, CapHandle.from_packed(client.buffers[i]))
+            Ok(_) => pass
+            Err(e) =>
+                if first.is_none()
+                    first = Some(e)
+    match first
+        Some(e) => Err(e)
+        None => Ok(())
+
+# Revoke and forget every client, collecting the first failure.
+fn evict_all<K: Authority>(broker: @&Broker, kernel: @&K) -> Option<Errno>
+    var first: Option<Errno> = None
+    for i in 0..broker.clients.len()
+        let client: Client = broker.clients.get(i)
+        match revoke_client(kernel, @client)
+            Ok(_) => pass
+            Err(e) =>
+                if first.is_none()
+                    first = Some(e)
+    broker.clients.clear()
+    first
+
+# Tell prismd the session state that its displays should act on.
+fn notify<K: Authority>(
+    broker: @&Broker,
+    kernel: @&K,
+    state: SessionStateEvent
+) -> Result<(), HandoffError>
+    match kernel.send(broker.prismd, broker.control, state)
+        Ok(_) => Ok(())
+        Err(e) => Err(HandoffError.NotifyFailed(e))
+
+# Revoke every session capability and return the desktop to the greeter.
+# The caller respawns the greeter; prismd is told the session ended.
+fn tear_down<K: Authority>(broker: @&Broker, kernel: @&K) -> Result<(), HandoffError>
+    let failed: Option<Errno> = evict_all(broker, kernel)
+    broker.phase = Phase.Greeter
+    match failed
+        Some(e) => Err(HandoffError.RevokeFailed(e))
+        None => notify(broker, kernel, SessionStateEvent.detached())
+
+# The first role a complete login is still missing.
+fn missing_bundle_role(broker: @&Broker) -> Option<Role>
+    if broker.pid_of(Role.WindowManager).is_none()
+        return Some(Role.WindowManager)
+    if broker.pid_of(Role.Terminal).is_none()
+        return Some(Role.Terminal)
+    if broker.pid_of(Role.Launcher).is_none()
+        return Some(Role.Launcher)
+    None
+
+# A login was accepted: revoke the greeter's connection and buffers and
+# leave the broker ready for the session bundle. The caller spawns the
+# bundle; session_ready closes the hand-off. On Err the phase and the
+# greeter's record are unchanged, so a failed revoke can be retried.
+pub fn begin_session<K: Authority>(broker: @&Broker, kernel: @&K) -> Result<(), HandoffError>
+    if broker.phase != Phase.Greeter
+        return Err(HandoffError.WrongPhase(broker.phase))
+    let idx: i64 = match broker.index_of_role(Role.Greeter)
+        Some(i) => i
+        None => return Err(HandoffError.NoGreeter)
+    let greeter: Client = broker.clients.get(idx)
+    match revoke_client(kernel, @greeter)
+        Ok(_) => pass
+        Err(e) => return Err(HandoffError.RevokeFailed(e))
+    broker.clients.remove_at(idx)
+    broker.phase = Phase.Starting
+    Ok(())
+
+# The bundle is spawned and registered: attach the session and tell prismd.
+# Until the WM, first terminal and launcher are all present this refuses.
+pub fn session_ready<K: Authority>(broker: @&Broker, kernel: @&K) -> Result<(), HandoffError>
+    if broker.phase != Phase.Starting
+        return Err(HandoffError.WrongPhase(broker.phase))
+    match missing_bundle_role(broker)
+        Some(role) => return Err(HandoffError.MissingRole(role))
+        None => pass
+    broker.phase = Phase.Attached
+    notify(broker, kernel, SessionStateEvent.attached())
+
+# The user logged out. The caller has stopped the session's processes; the
+# broker revokes what they held and tells prismd to fall back to the
+# greeter, which the caller respawns.
+pub fn logout<K: Authority>(broker: @&Broker, kernel: @&K) -> Result<(), HandoffError>
+    if broker.phase != Phase.Attached
+        return Err(HandoffError.WrongPhase(broker.phase))
+    tear_down(broker, kernel)
+
+# A tracked process exited. Its authority is revoked either way; the exit
+# says whether the desktop survives. A window manager crash, or a crash
+# while the bundle is still starting, ends the session and the caller must
+# show the greeter; a terminal or launcher dies alone.
+#
+# Err(NotifyFailed) means the session already ended in the broker and only
+# prismd's notice failed: treat it as SessionGone and show the greeter.
+pub fn client_exited<K: Authority>(
+    broker: @&Broker,
+    kernel: @&K,
+    pid: u32
+) -> Result<ClientExit, HandoffError>
+    let idx: i64 = match broker.index_of(pid)
+        Some(i) => i
+        None => return Err(HandoffError.UnknownClient(pid))
+    let client: Client = broker.clients.get(idx)
+    let role: Role = client.role
+    match revoke_client(kernel, @client)
+        Ok(_) => pass
+        Err(e) => return Err(HandoffError.RevokeFailed(e))
+    broker.clients.remove_at(idx)
+    if role == Role.Greeter
+        return Ok(ClientExit.GreeterGone)
+    if broker.phase == Phase.Starting
+        tear_down(broker, kernel)?
+        return Ok(ClientExit.SessionGone)
+    if broker.phase == Phase.Attached and role.is_critical()
+        tear_down(broker, kernel)?
+        return Ok(ClientExit.SessionGone)
+    Ok(ClientExit.ClientGone(role))

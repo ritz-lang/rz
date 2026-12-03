@@ -1,0 +1,200 @@
+# The lower half of the hand-off: a logout or an unsurvivable crash revokes
+# the session's capabilities and asks for the greeter again.
+
+import ritzlib.errno { Errno }
+
+import protocol.event { SessionStateEvent }
+import session.handoff {
+    Broker, ClientExit, HandoffError, Phase, Role, begin_session, client_exited, logout,
+}
+import test.support.handoff {
+    FakeAuthority, GREETER_PID, LAUNCHER_PID, TERM_PID, WM_PID,
+    greet, h, logged_in, new_authority, new_broker,
+}
+
+# ============================================================================
+# Logout
+# ============================================================================
+
+[[test]]
+fn test_logout_revokes_every_session_capability() -> i32
+    var b: Broker = new_broker()
+    var k: FakeAuthority = new_authority()
+    logged_in(@&b, @&k)
+    assert logout(@&b, @&k).is_ok(), "the logout is accepted"
+    assert b.phase() == Phase.Greeter, "the greeter owns the desktop again"
+    assert b.client_count() == 0, "no session process is left"
+    assert not k.is_live(WM_PID, h(WM_PID)), "the WM connection is revoked"
+    assert not k.is_live(TERM_PID, h(TERM_PID)), "the terminal connection is revoked"
+    assert not k.is_live(LAUNCHER_PID, h(LAUNCHER_PID)), "the launcher connection is revoked"
+    assert not k.last_attached().unwrap_or(true), "prismd is told the session ended"
+    0
+
+[[test]]
+fn test_logout_makes_a_revoked_session_connection_unusable() -> i32
+    var b: Broker = new_broker()
+    var k: FakeAuthority = new_authority()
+    logged_in(@&b, @&k)
+    assert logout(@&b, @&k).is_ok(), "the logout is accepted"
+    match k.send(TERM_PID, h(TERM_PID), SessionStateEvent.attached())
+        Ok(_) =>
+            assert false, "a revoked terminal cannot send"
+        Err(e) =>
+            assert e.code() == Errno.Perm.code(), "the send fails with Perm"
+    0
+
+[[test]]
+fn test_logout_from_the_greeter_is_refused() -> i32
+    var b: Broker = new_broker()
+    var k: FakeAuthority = new_authority()
+    greet(@&b, @&k)
+    match logout(@&b, @&k)
+        Ok(_) =>
+            assert false, "no session is attached"
+        Err(e) =>
+            match e
+                WrongPhase(phase) =>
+                    assert phase == Phase.Greeter, "the phase is named"
+                _ =>
+                    assert false, "the wrong phase is reported"
+    0
+
+[[test]]
+fn test_a_failed_detached_notice_leaves_the_desktop_greeting() -> i32
+    var b: Broker = new_broker()
+    var k: FakeAuthority = new_authority()
+    logged_in(@&b, @&k)
+    k.set_refuse_send()
+    match logout(@&b, @&k)
+        Ok(_) =>
+            assert false, "the notice fails"
+        Err(e) =>
+            match e
+                NotifyFailed(_) =>
+                    pass
+                _ =>
+                    assert false, "a notice failure is reported"
+    assert b.phase() == Phase.Greeter, "the session is still torn down"
+    assert not k.is_live(WM_PID, h(WM_PID)), "the WM handle is still revoked"
+    0
+
+# ============================================================================
+# Crashes
+# ============================================================================
+
+[[test]]
+fn test_a_terminal_crash_leaves_the_desktop_up() -> i32
+    var b: Broker = new_broker()
+    var k: FakeAuthority = new_authority()
+    logged_in(@&b, @&k)
+    match client_exited(@&b, @&k, TERM_PID)
+        Ok(exit) =>
+            match exit
+                ClientGone(role) =>
+                    assert role == Role.Terminal, "the terminal left"
+                _ =>
+                    assert false, "a terminal dies alone"
+        Err(_) =>
+            assert false, "the terminal is reaped"
+    assert b.phase() == Phase.Attached, "the desktop stays up"
+    assert not k.is_live(TERM_PID, h(TERM_PID)), "the terminal's handles are revoked"
+    assert k.is_live(WM_PID, h(WM_PID)), "the WM keeps its connection"
+    assert k.is_live(LAUNCHER_PID, h(LAUNCHER_PID)), "the launcher keeps its connection"
+    0
+
+[[test]]
+fn test_a_launcher_crash_leaves_the_desktop_up() -> i32
+    var b: Broker = new_broker()
+    var k: FakeAuthority = new_authority()
+    logged_in(@&b, @&k)
+    match client_exited(@&b, @&k, LAUNCHER_PID)
+        Ok(exit) =>
+            match exit
+                ClientGone(role) =>
+                    assert role == Role.Launcher, "the launcher left"
+                _ =>
+                    assert false, "the launcher dies alone"
+        Err(_) =>
+            assert false, "the launcher is reaped"
+    assert b.phase() == Phase.Attached, "the desktop stays up"
+    assert k.is_live(WM_PID, h(WM_PID)), "the WM keeps its connection"
+    0
+
+[[test]]
+fn test_a_window_manager_crash_ends_the_session() -> i32
+    var b: Broker = new_broker()
+    var k: FakeAuthority = new_authority()
+    logged_in(@&b, @&k)
+    match client_exited(@&b, @&k, WM_PID)
+        Ok(exit) =>
+            match exit
+                SessionGone =>
+                    pass
+                _ =>
+                    assert false, "a WM crash ends the session"
+        Err(_) =>
+            assert false, "the WM is reaped"
+    assert b.phase() == Phase.Greeter, "the greeter returns"
+    assert b.client_count() == 0, "the rest of the session is gone"
+    assert not k.is_live(TERM_PID, h(TERM_PID)), "the terminal is revoked"
+    assert not k.is_live(LAUNCHER_PID, h(LAUNCHER_PID)), "the launcher is revoked"
+    assert not k.last_attached().unwrap_or(true), "prismd is told the session ended"
+    0
+
+[[test]]
+fn test_a_crash_while_starting_aborts_the_login() -> i32
+    var b: Broker = new_broker()
+    var k: FakeAuthority = new_authority()
+    greet(@&b, @&k)
+    assert begin_session(@&b, @&k).is_ok(), "the login is accepted"
+    k.grant(WM_PID, h(WM_PID))
+    k.grant(TERM_PID, h(TERM_PID))
+    assert b.attach(WM_PID, Role.WindowManager, h(WM_PID)).is_ok(), "the WM attaches"
+    assert b.attach(TERM_PID, Role.Terminal, h(TERM_PID)).is_ok(), "the terminal attaches"
+    match client_exited(@&b, @&k, TERM_PID)
+        Ok(exit) =>
+            match exit
+                SessionGone =>
+                    pass
+                _ =>
+                    assert false, "an incomplete start aborts"
+        Err(_) =>
+            assert false, "the terminal is reaped"
+    assert b.phase() == Phase.Greeter, "the greeter returns"
+    assert not k.is_live(WM_PID, h(WM_PID)), "the WM is revoked too"
+    0
+
+[[test]]
+fn test_a_greeter_crash_asks_for_a_new_greeter() -> i32
+    var b: Broker = new_broker()
+    var k: FakeAuthority = new_authority()
+    greet(@&b, @&k)
+    match client_exited(@&b, @&k, GREETER_PID)
+        Ok(exit) =>
+            match exit
+                GreeterGone =>
+                    pass
+                _ =>
+                    assert false, "the greeter left before a login"
+        Err(_) =>
+            assert false, "the greeter is reaped"
+    assert b.phase() == Phase.Greeter, "the desktop still greets"
+    assert b.client_count() == 0, "the old greeter is gone"
+    assert not k.is_live(GREETER_PID, h(GREETER_PID)), "its connection is revoked"
+    0
+
+[[test]]
+fn test_an_unknown_client_cannot_exit() -> i32
+    var b: Broker = new_broker()
+    var k: FakeAuthority = new_authority()
+    logged_in(@&b, @&k)
+    match client_exited(@&b, @&k, 99)
+        Ok(_) =>
+            assert false, "pid 99 is not a client"
+        Err(e) =>
+            match e
+                UnknownClient(pid) =>
+                    assert pid == 99, "the pid is named"
+                _ =>
+                    assert false, "an unknown client is reported"
+    0
