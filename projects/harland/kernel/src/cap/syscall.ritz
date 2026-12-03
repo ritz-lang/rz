@@ -4,9 +4,17 @@
 
 import klog { klog, klog_dec }
 import syscall.errno { Errno }
-import cap.types { CapHandle, CapEntry, CapInfo, CAP_TYPE_SHM, CAP_RIGHT_READ, CAP_RIGHT_WRITE, cap_handle_init, cap_type_is_device }
-import mm.shm { shm_map, shm_live }
-import cap.table { CapTable, cap_table_get, cap_table_lookup, cap_revoke, cap_table_derive, cap_grant, cap_table_info, cap_has_rights }
+import cap.types {
+    CapHandle, CapEntry, CapInfo, CAP_TYPE_SHM, CAP_RIGHT_READ, CAP_RIGHT_WRITE,
+    CAP_RIGHT_GRANT, cap_handle_init, cap_type_is_device,
+}
+import mm.shm {
+    shm_map, shm_live, shm_create_anonymous, shm_destroy, shm_pages_for_size,
+}
+import cap.table {
+    CapTable, cap_table_get, cap_table_lookup, cap_revoke, cap_table_derive,
+    cap_grant, cap_kernel_grant, cap_table_info, cap_has_rights,
+}
 
 # ============================================================================
 # Syscall Numbers - imported from single source of truth
@@ -124,6 +132,42 @@ pub fn sys_shm_map(caller_pid: u32, pml4: u64, handle_packed: u64) -> i64
     if mapped == Errno.NoDev as i64 and not shm_live(object_id)
         cap_revoke(table, cap_handle_init(index, generation))
     return mapped
+
+# ============================================================================
+# SYS_SHM_CREATE
+# ============================================================================
+#
+# Create a page-aligned anonymous shared object of `size` bytes and give
+# the caller a CAP_TYPE_SHM handle for it, with READ, WRITE and GRANT so it
+# can be handed to another process. The handle is packed (index | gen << 32).
+# Returns:
+#   The packed handle on success
+#   Errno.Inval: size 0, or more than SHM_MAX_PAGES pages
+#   Errno.Perm: the caller has no capability table
+#   Errno.NoMem: no object slot, frame or capability entry was free
+#
+# The object has no ambient holder: it lives in the caller's table alone
+# until the caller grants the handle, and it is retired and its pages freed
+# when the last table holding one gives it up (cap/table.ritz).
+
+pub fn sys_shm_create(caller_pid: u32, size: u64) -> i64
+    let pages: u64 = shm_pages_for_size(size)
+    if pages == 0
+        return Errno.Inval as i64
+    if cap_table_get(caller_pid) == 0 as *CapTable
+        return Errno.Perm as i64
+    match shm_create_anonymous(pages)
+        Some(object_id) =>
+            let rights: u32 = CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT
+            let handle: CapHandle = cap_kernel_grant(caller_pid, CAP_TYPE_SHM, rights, object_id)
+            let index: u32 = handle.index
+            let generation: u32 = handle.generation
+            if index == 0xFFFFFFFF
+                shm_destroy(object_id)
+                return Errno.NoMem as i64
+            (index as i64) | ((generation as i64) << 32)
+        None =>
+            Errno.NoMem as i64
 
 # ============================================================================
 # SYS_CAP_DERIVE

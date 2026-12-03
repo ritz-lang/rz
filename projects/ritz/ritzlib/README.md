@@ -148,6 +148,7 @@ pub fn main() -> i32
 | `result.ritz` | `ritzlib.result` | `Result<T, E>`, a success value or an error |
 | `sha256.ritz` | `ritzlib.sha256` | SHA-256 (FIPS 180-4) over bytes, as a digest or hex text |
 | `shlex.ritz` | `ritzlib.shlex` | POSIX shell word splitting and quoting |
+| `shm.ritz` | `ritzlib.shm` | anonymous shared memory as a grantable capability (Harland) |
 | `siphash.ritz` | `ritzlib.siphash` | SipHash-1-3 and SipHash-2-4 over a byte span |
 | `sort.ritz` | `ritzlib.sort` | stable in-place sorting of a Vec |
 | `span.ritz` | `ritzlib.span` | Non-owning views into contiguous memory |

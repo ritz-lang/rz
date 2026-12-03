@@ -166,6 +166,10 @@ ABI = {
     "SysfsRegister": 233,
     # PcmPlay (234): one 48 kHz 16-bit stereo buffer on the HD Audio output.
     "PcmPlay": 234,
+    # ShmCreate (235): a page-aligned anonymous shared object and a
+    # grantable CAP_TYPE_SHM handle for it (#5549). 231 was taken by
+    # DrvNotifyWait, so the ticket's request lands on the first free number.
+    "ShmCreate": 235,
     # ResolverServe (237) and ResolverAttach (238): resolvd takes the
     # resolver service, and a client holding CAP_TYPE_RESOLVER gets an
     # exchange with it (#5130, syscall/runtime/resolver.ritz).
@@ -197,7 +201,7 @@ DISPATCHED = {
     "TtyAttach",
     "WaitNohang", "Kill", "Nanosleep", "ClockGettime", "ClockSettime", "Rename",
     "GetRandom", "Openat", "Mkdirat", "SysfsRegister",
-    "PcmPlay", "ResolverServe", "ResolverAttach", "ResolverNarrow",
+    "PcmPlay", "ShmCreate", "ResolverServe", "ResolverAttach", "ResolverNarrow",
 }
 
 

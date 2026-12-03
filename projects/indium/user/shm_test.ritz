@@ -1,0 +1,96 @@
+# shm_test: ShmCreate (235) and the grant path.
+#
+# Creates a 1 MiB anonymous shared object, maps it, writes and reads a
+# pattern, then spawns /test/shm_child with a pipe for stdin. Once the child
+# exists, the parent grants it a read-write handle and sends the packed
+# handle and the size down the pipe. The child maps the same object, checks
+# the parent's byte, writes its own, and revokes its handle. The parent sees
+# the child's byte through its own mapping: one object, two processes, one
+# grant. It then revokes its own handle (the last, the child having exited)
+# and creates and maps a fresh object, which the kernel can still do.
+#
+# Exit 0 only if every step holds; a step number is the failure.
+
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, Pipe, pipe }
+import ritzlib.shm { Shm, SHM_PAGE_SIZE, SHM_RIGHT_READ, SHM_RIGHT_WRITE, SHM_RIGHT_GRANT }
+import ritzlib.span { Span, span_empty, span_of_bytes }
+import ritzlib.strview { StrView }
+
+const BYTES: i64 = 1024 * 1024
+const CHILD: StrView = "/test/shm_child"
+const MARK_A: u8 = 0x5A
+const MARK_B: u8 = 0xC3
+
+fn fail(step: StrView, e: Errno) -> i32
+    eprint("shm_test: {step}: {e.message()}\n")
+    1
+
+pub fn main() -> i32
+    var shm: Shm = match Shm.create(BYTES)
+        Ok(s) => s
+        Err(e) => return fail("create", e)
+
+    var bytes: Span<u8> = match shm.map()
+        Ok(b) => b
+        Err(e) => return fail("map", e)
+    if bytes.len() != BYTES
+        return 2
+    bytes.fill(0)
+    *(bytes.get_ptr(0)) = MARK_A
+    *(bytes.get_ptr(BYTES - 1)) = MARK_A
+    if bytes.get(0) != MARK_A or bytes.get(BYTES - 1) != MARK_A
+        return 3
+
+    var p: Pipe = match pipe()
+        Ok(p) => p
+        Err(e) => return fail("pipe", e)
+    var cmd: Command = command(CHILD, span_empty<StrView>())
+    cmd.stdin_from(@p.read)
+    var child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(e) => return fail("spawn", e)
+    p.read.close()
+
+    # The grant must come after the spawn (the target's table exists then)
+    # and before the write that unblocks the child.
+    let rights: i64 = SHM_RIGHT_READ | SHM_RIGHT_WRITE | SHM_RIGHT_GRANT
+    let child_handle: i64 = match shm.grant_to(child.pid(), rights)
+        Ok(h) => h
+        Err(e) => return fail("grant", e)
+    var handle: i64 = child_handle
+    var size: i64 = BYTES
+    match p.write.write_all(span_of_bytes<i64>(@&handle))
+        Ok(_) => pass
+        Err(e) => return fail("send handle", e)
+    match p.write.write_all(span_of_bytes<i64>(@&size))
+        Ok(_) => pass
+        Err(e) => return fail("send size", e)
+    p.write.close()
+
+    match child.wait()
+        Ok(code) =>
+            if code != 0
+                eprint("shm_test: child exited {code}\n")
+                return 4
+        Err(e) => return fail("wait", e)
+    if bytes.get(1) != MARK_B
+        eprint("shm_test: the child's write is not in the shared object\n")
+        return 5
+
+    # The child has exited and revoked: this is the last handle, so the
+    # kernel unmaps the object and frees its pages.
+    match shm.revoke()
+        Ok(_) => pass
+        Err(e) => return fail("revoke", e)
+    var fresh: Shm = match Shm.create(SHM_PAGE_SIZE)
+        Ok(s) => s
+        Err(e) => return fail("create after revoke", e)
+    match fresh.map()
+        Ok(_) => pass
+        Err(e) => return fail("map after revoke", e)
+    match fresh.revoke()
+        Ok(_) => pass
+        Err(e) => return fail("revoke after revoke", e)
+    0

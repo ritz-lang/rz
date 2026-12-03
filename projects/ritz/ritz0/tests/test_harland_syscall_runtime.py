@@ -78,6 +78,7 @@ AREAS = {
         "sys_ipc_close_handler", "sys_cap_grant_handler", "sys_cap_revoke_handler",
         "sys_cap_derive_handler", "sys_cap_info_handler", "sys_cap_check_handler",
         "sys_shm_map_handler",  # ShmMap (227), #4717
+        "sys_shm_create_handler",  # ShmCreate (235), #5549
     ],
     # SysfsRegister (233): a service registers a /sys prefix.
     "sysfs": ["sys_sysfs_register_handler"],
@@ -286,8 +287,8 @@ def test_table_registers_handlers_imported_from_their_area():
     # (98, #5300); 74 with FbEpoch (212, #5444); 76 with ResolverServe and
     # ResolverAttach (237, 238, #5130); 77 with ResolverNarrow (239, #5131);
     # 78 with SpawnTraced (99, #5493); 79 with TtyAttach (110, the session's
-    # input attachment).
-    assert len(regs) == 79, regs
+    # input attachment); 80 with ShmCreate (235, #5549).
+    assert len(regs) == 80, regs
     for _, handler in regs:
         owner = [a for a, fns in AREAS.items() if handler in fns]
         assert len(owner) == 1, f"{handler} is defined in no area module"

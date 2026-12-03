@@ -23,13 +23,22 @@
 import ritzlib.option
 import mm.pmm { PAGE_SIZE, pmm_get_free_pages, pmm_range_has_free }
 import mm.vmm { PTE_PRESENT, PTE_WRITABLE, PTE_USER, PTE_WRITE_THROUGH, PTE_CACHE_DISABLE, PTE_NO_EXECUTE, PTE_DEVICE, PTE_SHM, PTE_ADDR_MASK, DRV_RING_BASE, vmm_create_user_pml4, vmm_free_pml4, vmm_pte_in, vmm_nx_flag, phys_to_virt }
-import mm.shm { shm_create, shm_destroy, shm_page, shm_map_count, shm_retire, shm_exists, shm_set_close_on_drop }
+import mm.shm {
+    SHM_MAX_PAGES, shm_create, shm_destroy, shm_page, shm_map_count, shm_retire,
+    shm_exists, shm_set_close_on_drop, shm_is_anonymous,
+}
 import proc.waitset { shm_latch_bits }
 import driver_abi.wait { EVENT_PEER_CLOSE }
 import syscall.errno { Errno }
-import cap.types { CapHandle, CAP_TYPE_SHM, CAP_TYPE_MMIO, CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_ALL }
-import cap.table { CapTable, cap_table_alloc, cap_table_free_pid, cap_kernel_grant }
-import cap.syscall { sys_shm_map, sys_cap_revoke }
+import cap.types {
+    CapHandle, CapEntry, CAP_TYPE_SHM, CAP_TYPE_MMIO, CAP_RIGHT_READ,
+    CAP_RIGHT_WRITE, CAP_RIGHT_GRANT, CAP_RIGHT_ALL, cap_handle_init,
+}
+import cap.table {
+    CapTable, cap_table_alloc, cap_table_free_pid, cap_table_get,
+    cap_table_lookup, cap_kernel_grant,
+}
+import cap.syscall { sys_shm_map, sys_cap_revoke, sys_cap_grant, sys_shm_create }
 
 # Pids no process gets: the test runs before /bin/init and frees both.
 const SHM_PID_A: u32 = 0xFFFFFE00
@@ -232,4 +241,186 @@ pub fn shm_map_selftest() -> i32
         step = 27
     if step == 0 and pmm_get_free_pages() != base
         step = 28
+    return step
+
+# ============================================================================
+# "shm-create" boot self-test
+# ============================================================================
+#
+# ShmCreate (235) makes an anonymous object that its holder grants to a
+# second process: A asks for 1 MiB, maps it and writes both ends; B has no
+# handle and cannot map it; A grants B a handle and B maps the same frames;
+# a write through B's leaf is read through A's; B's revoke leaves A's
+# mapping and the pages alone; A's revoke of the last handle unmaps and
+# frees all 256 pages; a create with no map frees its page at once. The
+# argument checks are Inval and Perm.
+#
+# As in shm_map_selftest, the "processes" are the kernel's two fake pids
+# with a capability table and an isolated user PML4 each, and the test
+# drives the handlers ring 3 reaches. A user load or store would be the
+# real write; here the same frame is reached through the leaf's physical
+# address in the kernel's physmap, which is the memory the mapping names.
+
+const SHM_CREATE_PID_A: u32 = 0xFFFFFC00
+const SHM_CREATE_PID_B: u32 = 0xFFFFFC01
+const SHM_CREATE_PID_NONE: u32 = 0xFFFFFC02     # has no capability table
+const SHM_CREATE_BYTES: u64 = 1024 * 1024
+const SHM_CREATE_PAGES: u64 = 256
+const SHM_CREATE_MARKER_A: u64 = 0x53484D4352454154
+const SHM_CREATE_MARKER_B: u64 = 0x53484D4352454155
+
+var g_create_pml4_a: u64 = 0
+var g_create_pml4_b: u64 = 0
+var g_create_obj: u64 = 0
+
+# The object id behind `pid`'s packed handle, or 0 when the table holds no
+# such handle.
+fn shm_create_object(pid: u32, packed: i64) -> u64
+    let table: *CapTable = cap_table_get(pid)
+    if table == 0 as *CapTable
+        return 0
+    let index: u32 = ((packed as u64) & 0xFFFFFFFF) as u32
+    let generation: u32 = (((packed as u64) >> 32) & 0xFFFFFFFF) as u32
+    let entry: *CapEntry = cap_table_lookup(table, cap_handle_init(index, generation))
+    if entry == 0 as *CapEntry
+        return 0
+    return entry.object_id
+
+fn shm_create_steps() -> i32
+    let a: i64 = sys_shm_create(SHM_CREATE_PID_A, SHM_CREATE_BYTES)
+    if a < 0
+        return 3
+    let obj: u64 = shm_create_object(SHM_CREATE_PID_A, a)
+    g_create_obj = obj
+    let fresh: bool = shm_exists(obj) and shm_is_anonymous(obj) and shm_map_count(obj) == 0
+    if obj == 0 or not fresh
+        return 4
+    let map_step: i32 = shm_create_map_steps(a, obj)
+    if map_step != 0
+        return map_step
+    let grant_step: i32 = shm_create_grant_steps(a, obj)
+    if grant_step != 0
+        return grant_step
+    shm_create_free_steps(a, obj)
+
+# Steps 5-10: A maps the 1 MiB and writes both ends; B, which A has given
+# nothing, cannot map it.
+fn shm_create_map_steps(a: i64, obj: u64) -> i32
+    if sys_shm_map(SHM_CREATE_PID_A, g_create_pml4_a, a as u64) != DRV_RING_BASE as i64
+        return 5
+    if not shm_leaves_ok(g_create_pml4_a, DRV_RING_BASE, obj, SHM_CREATE_PAGES)
+        return 6
+    let first: u64 = vmm_pte_in(g_create_pml4_a, DRV_RING_BASE) & PTE_ADDR_MASK
+    let last_addr: u64 = DRV_RING_BASE + (SHM_CREATE_PAGES - 1) * PAGE_SIZE
+    let last: u64 = vmm_pte_in(g_create_pml4_a, last_addr) & PTE_ADDR_MASK
+    if first != shm_page(obj, 0) or last != shm_page(obj, SHM_CREATE_PAGES - 1)
+        return 7
+    *(phys_to_virt(first) as *u64) = SHM_CREATE_MARKER_A
+    *(phys_to_virt(last) as *u64) = SHM_CREATE_MARKER_A
+    if *(phys_to_virt(shm_page(obj, 0)) as *u64) != SHM_CREATE_MARKER_A
+        return 8
+    if *(phys_to_virt(shm_page(obj, SHM_CREATE_PAGES - 1)) as *u64) != SHM_CREATE_MARKER_A
+        return 9
+    if sys_shm_map(SHM_CREATE_PID_B, g_create_pml4_b, a as u64) != Errno.Perm as i64
+        return 10
+    return 0
+
+# Steps 11-21: A grants B the handle; B maps the same frames and writes
+# through its leaf; B's revoke drops B's mapping only.
+fn shm_create_grant_steps(a: i64, obj: u64) -> i32
+    let rights: u32 = CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT
+    let b: i64 = sys_cap_grant(SHM_CREATE_PID_A, a as u64, SHM_CREATE_PID_B, rights)
+    if b < 0 or shm_create_object(SHM_CREATE_PID_B, b) != obj
+        return 11
+    if shm_map_count(obj) != 1
+        return 12
+    if sys_shm_map(SHM_CREATE_PID_B, g_create_pml4_b, b as u64) != DRV_RING_BASE as i64
+        return 13
+    let shared_ok: bool = shm_leaves_ok(g_create_pml4_b, DRV_RING_BASE, obj, SHM_CREATE_PAGES)
+    if not shared_ok or shm_map_count(obj) != 2
+        return 14
+    let first: u64 = vmm_pte_in(g_create_pml4_a, DRV_RING_BASE) & PTE_ADDR_MASK
+    let b_first: u64 = vmm_pte_in(g_create_pml4_b, DRV_RING_BASE) & PTE_ADDR_MASK
+    if b_first != first
+        return 15
+    *(phys_to_virt(b_first) as *u64) = SHM_CREATE_MARKER_B
+    if *(phys_to_virt(first) as *u64) != SHM_CREATE_MARKER_B
+        return 16
+    if sys_cap_revoke(SHM_CREATE_PID_B, b as u64) != 0
+        return 17
+    if not shm_exists(obj) or shm_map_count(obj) != 1
+        return 18
+    if vmm_pte_in(g_create_pml4_b, DRV_RING_BASE) != 0
+        return 19
+    if vmm_pte_in(g_create_pml4_a, DRV_RING_BASE) == 0
+        return 20
+    if sys_shm_map(SHM_CREATE_PID_B, g_create_pml4_b, b as u64) != Errno.Perm as i64
+        return 21
+    return 0
+
+# Steps 22-31: A's last revoke unmaps the object and frees every page; an
+# unmapped object frees its page on the last revoke; the argument checks.
+fn shm_create_free_steps(a: i64, obj: u64) -> i32
+    let free: u64 = pmm_get_free_pages()
+    if sys_cap_revoke(SHM_CREATE_PID_A, a as u64) != 0
+        return 22
+    if shm_exists(obj) or shm_map_count(obj) != 0
+        return 23
+    if vmm_pte_in(g_create_pml4_a, DRV_RING_BASE) != 0
+        return 24
+    if pmm_get_free_pages() != free + SHM_CREATE_PAGES
+        return 25
+    g_create_obj = 0
+    let one: i64 = sys_shm_create(SHM_CREATE_PID_A, PAGE_SIZE)
+    if one < 0
+        return 26
+    let one_obj: u64 = shm_create_object(SHM_CREATE_PID_A, one)
+    let free_one: u64 = pmm_get_free_pages()
+    if sys_cap_revoke(SHM_CREATE_PID_A, one as u64) != 0 or shm_exists(one_obj)
+        return 27
+    if pmm_get_free_pages() != free_one + 1
+        return 28
+    if sys_shm_create(SHM_CREATE_PID_A, 0) != Errno.Inval as i64
+        return 29
+    if sys_shm_create(SHM_CREATE_PID_A, SHM_MAX_PAGES * PAGE_SIZE + 1) != Errno.Inval as i64
+        return 30
+    if sys_shm_create(SHM_CREATE_PID_NONE, PAGE_SIZE) != Errno.Perm as i64
+        return 31
+    return 0
+
+# 0 on pass, else the number of the step that failed (an i32 for the boot
+# log, as shm_map_selftest). Gives back every page it took: a leak is
+# step 33.
+pub fn shm_create_selftest() -> i32
+    let base: u64 = pmm_get_free_pages()
+    g_create_obj = 0
+    if cap_table_alloc(SHM_CREATE_PID_A) == 0 as *CapTable
+        return 1
+    if cap_table_alloc(SHM_CREATE_PID_B) == 0 as *CapTable
+        cap_table_free_pid(SHM_CREATE_PID_A)
+        return 1
+    g_create_pml4_a = vmm_create_user_pml4()
+    g_create_pml4_b = vmm_create_user_pml4()
+    var step: i32 = 2
+    if g_create_pml4_a != 0 and g_create_pml4_b != 0
+        step = shm_create_steps()
+
+    # Teardown whichever step failed: both processes exit, then the window
+    # tables and the two PML4s. The last anonymous holder's table frees
+    # the object on the way out.
+    cap_table_free_pid(SHM_CREATE_PID_B)
+    cap_table_free_pid(SHM_CREATE_PID_A)
+    if g_create_pml4_a != 0
+        vmm_free_pml4(g_create_pml4_a)
+    if g_create_pml4_b != 0
+        vmm_free_pml4(g_create_pml4_b)
+    g_create_pml4_a = 0
+    g_create_pml4_b = 0
+    if g_create_obj != 0 and shm_exists(g_create_obj)
+        shm_destroy(g_create_obj)
+        if step == 0
+            step = 32
+    g_create_obj = 0
+    if step == 0 and pmm_get_free_pages() != base
+        step = 33
     return step
