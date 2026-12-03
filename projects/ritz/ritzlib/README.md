@@ -75,6 +75,7 @@ pub fn main() -> i32
 | `box.ritz` | `ritzlib.box` | Owned heap allocation |
 | `btree.ritz` | `ritzlib.btree` | ordered map and set: BTreeMap<K: Ord, V>, BTreeSet<K> |
 | `buf.ritz` | `ritzlib.buf` | Buffer and reader utilities for parsing |
+| `cap.ritz` | `ritzlib.cap` | typed capability handles and channel endpoints (Harland) |
 | `cmp.ritz` | `ritzlib.cmp` | Ordering, the result of a three-way comparison |
 | `command.ritz` | `ritzlib.command` | start a program with its stdin, stdout and stderr |
 | `confined.ritz` | `ritzlib.confined` | resolve and open untrusted relative paths under a directory root |

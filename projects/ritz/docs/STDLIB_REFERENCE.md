@@ -105,6 +105,7 @@ itself.
    - [buf](#buf) - Buffer and parsing utilities
 5. [System Interface](#system-interface)
    - [sys](#sys) - Raw syscall wrappers
+   - [cap](#cap) - Capability handles and channel endpoints (Harland)
    - [Program entry](#program-entry) - `_start` and the `main` signatures
 6. [I/O Operations](#io-operations)
    - [io](#io) - Console I/O
@@ -2786,6 +2787,64 @@ module-private.
 #### Error Codes
 
 `EPERM`, `ENOENT`, `EINTR`, `EIO`, `EAGAIN`, `ENOMEM`, `EACCES`, `EEXIST`, `ENOTDIR`, `EISDIR`, `EINVAL`, `ENOSPC`, `EPIPE`
+
+---
+
+### cap
+
+**Module**: `ritzlib.cap`
+
+Typed capability handles and channel endpoints (AGAST #5548). On Harland
+every capability is a handle in the calling process's table; a handle carries
+an index and a generation and is packed as `index | generation << 32`
+whenever a register or a message field carries it. `CapHandle` and
+`ChannelPair` are that packed value as a type, and every operation returns
+`Result<_, Errno>`.
+
+A channel endpoint is a `CapHandle` to a `CAP_TYPE_CHANNEL` entry. Sending
+needs `CAP_RIGHT_SEND` on the entry, receiving `CAP_RIGHT_RECV`, and copying
+the handle to another process `CAP_RIGHT_GRANT`; revoking a copy withdraws
+only that copy. The channel closes when no handle names either endpoint.
+
+**Targets**: Linux has no capability table, so `channel_create`, `grant` and
+`revoke` are `Err(NoSys)` there.
+
+```ritz
+pub struct CapHandle
+    index: u32
+    generation: u32
+
+pub struct ChannelPair
+    endpoint_a: CapHandle
+    endpoint_b: CapHandle
+```
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `channel_create` | `fn() -> Result<ChannelPair, Errno>` | A new channel pair, both endpoints in the caller's table with SEND, RECV and GRANT. `Err(Perm)` without a channel capability, `Err(NoMem)` when the table is full |
+
+The rights a channel endpoint handle can carry are the `u32` constants
+`CAP_RIGHT_GRANT` (8), `CAP_RIGHT_SEND` (32) and `CAP_RIGHT_RECV` (64).
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `h.from_packed(packed)` | `fn(u64) -> CapHandle` | The handle a register or message field carries; the kernel's invalid index is `0xFFFFFFFF` |
+| `h.packed()` | `fn() -> u64` | The packed form to pass to a syscall: index in the low half, generation in the high half |
+| `h.is_valid()` | `fn() -> bool` | False for the kernel's invalid handle |
+| `h.grant(target_pid, rights)` | `fn(u32, u32) -> Result<CapHandle, Errno>` | Give `target_pid` a copy intersected with `rights`; `Err(Perm)` without `CAP_RIGHT_GRANT` or when the target has no table, `Err(NoMem)` when it is full |
+| `h.revoke()` | `fn() -> Result<(), Errno>` | Drop this handle; other processes' copies stay. `Err(Perm)` when the caller no longer holds it |
+
+```ritz
+import ritzlib.cap
+import ritzlib.errno
+import ritzlib.result
+
+# Give `child_pid` the sending end of a new channel; on Ok the caller holds
+# the receiving end, and its own copy of the sending end.
+fn hand_sending_end(child_pid: u32) -> Result<CapHandle, Errno>
+    let pair: ChannelPair = channel_create()?
+    pair.endpoint_b.grant(child_pid, CAP_RIGHT_SEND)
+```
 
 ---
 

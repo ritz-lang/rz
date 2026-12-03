@@ -176,7 +176,6 @@ CHANNEL_PRELUDE = """\
     sender.state = CHAN_STATE_OPEN
     sender.peer = @full
     var msg: Message
-    ipc_syscall_init()
 """
 
 
@@ -194,15 +193,15 @@ def test_ipc_errors_are_errno(compiler, tmp_path):
         (f"channel_recv({none}, @msg, 0 as *u32)", "Errno.Inval as i32"),
         ("channel_recv(@closed, @msg, 0 as *u32)", "Errno.BadF as i32"),
         ("channel_recv(@lonely, @msg, 0 as *u32)", "Errno.Again as i32"),
-        ("sys_ipc_send(1, 7, @msg)", "Errno.BadF as i64"),
-        ("sys_ipc_recv(1, 7, @msg, 0 as *u32)", "Errno.BadF as i64"),
-        ("sys_ipc_close(1, -1)", "Errno.BadF as i64"),
         (f"channel_close({none})", "Errno.Inval as i32"),
     ]
+    # The syscall layer's handle checks live in harland/test/test_ipc_cap.ritz,
+    # which links the cap table; these cases stay on the channel functions
+    # underneath.
     header = ("import ritzlib.option\nimport syscall.errno\nimport ipc.message\n"
-              "import ipc.channel\nimport ipc.syscall\n\n" + PMM_STUB)
+              "import ipc.channel\n\n" + PMM_STUB)
     _check(compiler, tmp_path, header, cases,
-           ["syscall.errno", "ipc.syscall", "ipc.channel", "ipc.message", "mm.heap", "mm.pmm", "sync.spin", "mm.vmm", *SERIAL],
+           ["syscall.errno", "ipc.channel", "ipc.message", "mm.heap", "mm.pmm", "sync.spin", "mm.vmm", *SERIAL],
            prelude=CHANNEL_PRELUDE)
 
 

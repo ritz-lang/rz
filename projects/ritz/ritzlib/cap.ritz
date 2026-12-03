@@ -1,0 +1,112 @@
+# ritzlib/cap.ritz - typed capability handles and channel endpoints (Harland)
+#
+# On Harland every capability is a handle in the calling process's table;
+# a handle is index | generation << 32 whenever a register or message
+# carries it. This is the typed layer over the capability and IPC syscalls:
+# a CapHandle or a ChannelPair, and an Errno, never a packed integer.
+#
+#     match channel_create()                     # Result<ChannelPair, Errno>
+#         Ok(pair) =>
+#             match pair.endpoint_b.grant(child_pid, CAP_RIGHT_SEND)
+#                 Ok(granted) => ...             # the child may send on that end
+#                 Err(e) => ...                  # Perm: no GRANT right
+#         Err(e) => ...
+#
+# A channel endpoint has one entry per holder: an endpoint handle is
+# CAP_RIGHT_SEND to send on it, CAP_RIGHT_RECV to receive, and CAP_RIGHT_GRANT
+# to copy it to another process. Revoking a copy withdraws only that copy;
+# the channel closes when no handle names an endpoint.
+#
+# Linux has no capability table; there the wrappers answer Err(NoSys).
+
+import ritzlib.sys
+import ritzlib.result
+# Errno is part of this API (every Err), so importers of cap get it too.
+pub import ritzlib.errno
+
+# Rights a channel endpoint handle can carry (kernel cap/types.ritz).
+pub const CAP_RIGHT_GRANT: u32 = 8     # may copy the handle to another process
+pub const CAP_RIGHT_SEND: u32 = 32     # may send on the endpoint
+pub const CAP_RIGHT_RECV: u32 = 64     # may receive on the endpoint
+
+# A capability handle: an index into the process's table plus the generation
+# that tells a live entry from a stale handle for a reused slot.
+pub struct CapHandle
+    index: u32
+    generation: u32
+
+impl CapHandle
+    # The packed form a syscall register or message field carries:
+    # index in the low half, generation in the high half.
+    pub fn packed(self: @CapHandle) -> u64
+        (self.index as u64) | ((self.generation as u64) << 32)
+
+    # The handle packed in a syscall's return value or message field.
+    pub fn from_packed(packed: u64) -> CapHandle
+        CapHandle { index: (packed & 0xFFFFFFFF) as u32, generation: (packed >> 32) as u32 }
+
+    # False for the kernel's invalid handle (index 0xFFFFFFFF).
+    pub fn is_valid(self: @CapHandle) -> bool
+        self.index != 0xFFFFFFFF
+
+    # Give process `target_pid` a copy of this capability, intersected with
+    # `rights`: its handle, Err(Perm) without CAP_RIGHT_GRANT or when the
+    # target has no table, Err(NoMem) when its table is full.
+    pub fn grant(self: @CapHandle, target_pid: u32, rights: u32) -> Result<CapHandle, Errno>
+        cap_sys_grant(self, target_pid, rights)
+
+    # Drop this handle. Other processes' copies of the capability stay;
+    # Err(Perm) when the caller no longer holds it.
+    pub fn revoke(self: @CapHandle) -> Result<(), Errno>
+        cap_sys_revoke(self)
+
+# The two endpoints of a new channel. Either can send and receive; give one
+# to the peer with grant() and keep the other.
+pub struct ChannelPair
+    endpoint_a: CapHandle
+    endpoint_b: CapHandle
+
+# A new channel pair, both endpoint handles in the caller's table with
+# SEND, RECV and GRANT. Err(Perm) without a channel capability, Err(NoMem)
+# when the table is full.
+pub fn channel_create() -> Result<ChannelPair, Errno>
+    cap_sys_channel_create()
+
+[[target_os = "harland"]]
+fn cap_sys_grant(handle: @CapHandle, target_pid: u32, rights: u32) -> Result<CapHandle, Errno>
+    let rc: i64 = syscall3(SYS_CAP_GRANT, handle.packed() as i64, target_pid as i64, rights as i64)
+    if rc < 0
+        return Err(errno_from_raw(rc as i32))
+    Ok(CapHandle.from_packed(rc as u64))
+
+[[target_os = "linux"]]
+fn cap_sys_grant(handle: @CapHandle, target_pid: u32, rights: u32) -> Result<CapHandle, Errno>
+    Err(Errno.NoSys)
+
+[[target_os = "harland"]]
+fn cap_sys_revoke(handle: @CapHandle) -> Result<(), Errno>
+    let rc: i64 = syscall1(SYS_CAP_REVOKE, handle.packed() as i64)
+    if rc < 0
+        return Err(errno_from_raw(rc as i32))
+    Ok(())
+
+[[target_os = "linux"]]
+fn cap_sys_revoke(handle: @CapHandle) -> Result<(), Errno>
+    Err(Errno.NoSys)
+
+[[target_os = "harland"]]
+fn cap_sys_channel_create() -> Result<ChannelPair, Errno>
+    var pair: [2]u64
+    pair[0] = 0
+    pair[1] = 0
+    let rc: i64 = syscall1(SYS_CHANNEL_CREATE, @pair[0] as i64)
+    if rc < 0
+        return Err(errno_from_raw(rc as i32))
+    Ok(ChannelPair {
+        endpoint_a: CapHandle.from_packed(pair[0]),
+        endpoint_b: CapHandle.from_packed(pair[1]),
+    })
+
+[[target_os = "linux"]]
+fn cap_sys_channel_create() -> Result<ChannelPair, Errno>
+    Err(Errno.NoSys)

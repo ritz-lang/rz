@@ -1,0 +1,102 @@
+# Harland IPC capability self-test
+#
+# The done-when flow through the syscall layer: a parent creates a channel
+# pair, grants one endpoint to a child, the child sends and the parent
+# receives, and revoking the child's copy makes its next send Errno.Perm.
+# The endpoints live in the per-process capability table, so the grant and
+# the revoke are ordinary capability operations.
+#
+# Runs in boot-test mode, after the cap tables are initialized and with the
+# kernel heap up. The hosted test/test_ipc_cap.ritz covers the same policy
+# without the delivery the host heap cannot make.
+
+import ipc.message { Message, MSG_FLAG_NONE }
+import syscall.errno { Errno }
+import cap.types { CapHandle, CAP_RIGHT_SEND, cap_handle_pack, cap_handle_is_valid }
+import cap.table {
+    CapTable, cap_table_alloc, cap_table_free_pid, cap_table_get, cap_grant, cap_revoke,
+}
+import ipc.syscall { ChannelHandles, sys_channel_create, sys_ipc_send, sys_ipc_recv }
+import mm.heap { kalloc, kfree }
+
+# The parent and child of this test. Not real processes: throwaway tables
+# are enough, and they cannot collide with a spawned pid.
+const CAP_TEST_PARENT: u32 = 0xFFFFFF10
+const CAP_TEST_CHILD: u32 = 0xFFFFFF11
+const CAP_TEST_MSG_TYPE: u32 = 0x5548
+const CAP_TEST_PAYLOAD: u8 = 0x48
+const CAP_TEST_PAYLOAD_LEN: i64 = 4
+
+# True when every byte of the payload survived the round trip.
+fn cap_test_payload_ok(msg: @Message) -> bool
+    for i in 0..CAP_TEST_PAYLOAD_LEN
+        if msg.payload[i as i32] != CAP_TEST_PAYLOAD
+            return false
+    return true
+
+# The channel's two endpoints and a message buffer, once the tables exist.
+fn cap_test_flow() -> i32
+    let handles: ChannelHandles = sys_channel_create(CAP_TEST_PARENT)
+    if not cap_handle_is_valid(handles.endpoint_a)
+        return 1
+    if not cap_handle_is_valid(handles.endpoint_b)
+        return 1
+    let parent: *CapTable = cap_table_get(CAP_TEST_PARENT)
+    let child: *CapTable = cap_table_get(CAP_TEST_CHILD)
+    let granted: CapHandle = cap_grant(parent, handles.endpoint_b, child, CAP_RIGHT_SEND)
+    if not cap_handle_is_valid(granted)
+        return 2
+
+    let msg: *Message = kalloc(sizeof(Message) as u64) as *Message
+    if msg == 0 as *Message
+        return 3
+    msg.header.msg_type = CAP_TEST_MSG_TYPE
+    msg.header.flags = MSG_FLAG_NONE
+    msg.header.seq = 0
+    msg.header.payload_len = CAP_TEST_PAYLOAD_LEN as u32
+    for i in 0..CAP_TEST_PAYLOAD_LEN
+        msg.payload[i as i32] = CAP_TEST_PAYLOAD
+
+    # The child sends on its granted copy; the parent receives on endpoint A.
+    let a_handle: u64 = cap_handle_pack(handles.endpoint_a)
+    let granted_handle: u64 = cap_handle_pack(granted)
+    let sent: i64 = sys_ipc_send(CAP_TEST_CHILD, granted_handle, msg)
+    var sender: u32 = 0
+    let received: i64 = sys_ipc_recv(CAP_TEST_PARENT, a_handle, msg, @sender)
+
+    # Revoking the child's copy withdraws SEND; the parent's own copy stays.
+    let revoked: bool = cap_revoke(child, granted)
+    let denied: i64 = sys_ipc_send(CAP_TEST_CHILD, granted_handle, msg)
+    let parent_still_sends: i64 = sys_ipc_send(CAP_TEST_PARENT, a_handle, msg)
+
+    var code: i32 = 0
+    if sent != 0
+        code = 4
+    else if received != CAP_TEST_PAYLOAD_LEN
+        code = 5
+    else if msg.header.msg_type != CAP_TEST_MSG_TYPE or sender != CAP_TEST_CHILD
+        code = 6
+    else if not cap_test_payload_ok(@(*msg))
+        code = 7
+    else if not revoked
+        code = 8
+    else if denied != Errno.Perm as i64
+        code = 9
+    else if parent_still_sends != 0
+        code = 10
+
+    kfree(msg as *u8)
+    code
+
+# 0 when the flow passes, otherwise the step that failed (logged by the
+# caller). The throwaway tables are freed on every path.
+pub fn ipc_cap_selftest() -> i32
+    if cap_table_alloc(CAP_TEST_PARENT) == 0 as *CapTable
+        return 100
+    if cap_table_alloc(CAP_TEST_CHILD) == 0 as *CapTable
+        cap_table_free_pid(CAP_TEST_PARENT)
+        return 101
+    let code: i32 = cap_test_flow()
+    cap_table_free_pid(CAP_TEST_PARENT)
+    cap_table_free_pid(CAP_TEST_CHILD)
+    code
