@@ -72,7 +72,7 @@ def test_shell_image_packs_the_dev_box_inputs():
         "isr_stubs.s:/lib/isr_stubs.s",
         "isr_stubs.linux.o:/lib/isr_stubs.linux.o",
         "devbox-home:/home",
-        "map.wad:/share/doom/map.wad",
+        "e1m1.wad:/share/doom/e1m1.wad",
         "--layer build/src/src.tar",
     ):
         assert want in out, f"Indium image is missing {want}:\n{out}"

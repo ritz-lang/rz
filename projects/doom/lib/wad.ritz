@@ -9,15 +9,17 @@ import ritzlib.result { Result }
 import ritzlib.span { span_from_vec }
 import ritzlib.strview { StrView }
 
-const MAX_FILE: i64 = 4000000
-const MAX_LUMPS: i64 = 16384
+# A Freedoom Phase 1 IWAD is about 28 MB. Shareware doom1.wad is just over 4 MB.
+const MAX_FILE: i64 = 41943040
+const MAX_LUMPS: i64 = 32768
 const MAX_VERTS: i64 = 8192
 const MAX_LINES: i64 = 8192
 const MAX_SIDES: i64 = 16384
 const MAX_SECTORS: i64 = 2048
 const MAX_THINGS: i64 = 4096
-const MAX_TEX: i64 = 256
-const MAX_IMAGES: i64 = 128
+const MAX_TEX: i64 = 1024
+const MAX_PIXELS: i64 = 262144
+const MAX_IMAGES: i64 = 512
 
 const THING_PLAYER: i64 = 1
 const THING_ZOMBIE: i64 = 3004
@@ -32,6 +34,7 @@ const THING_RED_SKULL: i64 = 38
 const THING_YELLOW_SKULL: i64 = 39
 const THING_BLUE_SKULL: i64 = 40
 const SKILL_MEDIUM: i64 = 2
+const SKILL_ANY: i64 = 7                 # easy | medium | hard
 const FLAG_MULTIPLAYER: i64 = 16
 
 # Why a wad did not become a level.
@@ -371,7 +374,11 @@ fn actor_new(kind: ActorKind, x: i64, y: i64, angle: u32) -> Actor
 fn consider_thing(x: i64, y: i64, angle: i64, kind: i64, flags: i64, loaded: @&Loaded) -> Result<(), WadError>
     if (flags & FLAG_MULTIPLAYER) != 0
         return Ok(())
-    if (flags & SKILL_MEDIUM) == 0
+    # Freedoom E1M1's only single-player shotgun is easy-skill. A weapon still counts.
+    if kind == THING_SHOTGUN
+        if (flags & SKILL_ANY) == 0
+            return Ok(())
+    else if (flags & SKILL_MEDIUM) == 0
         return Ok(())
     if kind == THING_PLAYER
         return Ok(())
@@ -486,21 +493,277 @@ fn decode_patch(buf: [u8], lump: Lump) -> Result<Option<Image>, WadError>
         col += 1
     Ok(Some(Image { name: lump.name, width: w, height: h, pixels: pixels }))
 
-fn take_pictures(buf: [u8], lumps: @Vec<Lump>, images: @&Vec<Image>) -> Result<(), WadError>
-    for i in 0..lumps.len
+fn name_starts(n: [8]u8, text: StrView) -> bool
+    if text.len > 8
+        return false
+    var i: i64 = 0
+    while i < text.len
+        if n[i] != text.get(i)
+            return false
+        i += 1
+    true
+
+fn name_eq(a: [8]u8, b: [8]u8) -> bool
+    var i: i64 = 0
+    while i < 8
+        if a[i] != b[i]
+            return false
+        i += 1
+    true
+
+fn already_have(images: @Vec<Image>, name: [8]u8) -> bool
+    var i: i64 = 0
+    while i < images.len
+        if name_eq(images[i].name, name)
+            return true
+        i += 1
+    false
+
+fn push_image(images: @&Vec<Image>, image: Image) -> Result<(), WadError>
+    if images.len >= MAX_IMAGES
+        return Ok(())
+    if not images.push(image)
+        return Err(WadError.NoMem)
+    Ok(())
+
+fn last_named(lumps: @Vec<Lump>, text: StrView) -> i64
+    var found: i64 = -1
+    var i: i64 = 0
+    while i < lumps.len
+        if name_is(lumps.get(i).name, text)
+            found = i
+        i += 1
+    found
+
+# Palette index 0 is the transparent post. A flat has no transparency.
+fn blit_patch(dst: @&Vec<u8>, dw: i64, dh: i64, image: @Image, ox: i64, oy: i64)
+    var y: i64 = 0
+    while y < image.height
+        var x: i64 = 0
+        while x < image.width
+            let dx: i64 = ox + x
+            let dy: i64 = oy + y
+            if dx >= 0 and dy >= 0 and dx < dw and dy < dh
+                let index: u8 = image.pixels.get(y * image.width + x)
+                if index != 0
+                    dst.set(dy * dw + dx, index)
+            x += 1
+        y += 1
+
+fn compose_texture(buf: [u8], lumps: @Vec<Lump>, pnames: @Vec<Lump>, tex: [u8], at: i64) -> Result<Option<Image>, WadError>
+    if at < 0 or at + 22 > tex.len
+        return Ok(None)
+    let name: [8]u8 = name_copy(tex, at)
+    let wide: i64 = read_i16(tex, at + 12)?
+    let high: i64 = read_i16(tex, at + 14)?
+    let patches: i64 = read_i16(tex, at + 20)?
+    if wide < 1 or high < 1 or wide > MAX_TEX or high > MAX_TEX
+        return Ok(None)
+    if wide > MAX_PIXELS / high
+        return Ok(None)
+    if patches < 0 or patches > 64
+        return Ok(None)
+    let body: i64 = at + 22
+    if patches > (tex.len - body) / 10
+        return Ok(None)
+    var pixels: Vec<u8> = vec_zeroed<u8>(wide * high)
+    if pixels.len != wide * high
+        return Err(WadError.NoMem)
+    var p: i64 = 0
+    while p < patches
+        let row: i64 = body + p * 10
+        let ox: i64 = read_i16(tex, row)?
+        let oy: i64 = read_i16(tex, row + 2)?
+        let which: i64 = read_i16(tex, row + 4)?
+        if which >= 0 and which < pnames.len
+            let patch_name: [8]u8 = pnames.get(which).name
+            let index: i64 = last_named_bytes(lumps, patch_name)
+            if index >= 0
+                match decode_patch(buf, lumps.get(index))?
+                    Some(image) => blit_patch(@&pixels, wide, high, @image, ox, oy)
+                    None => pass
+        p += 1
+    Ok(Some(Image { name: name, width: wide, height: high, pixels: pixels }))
+
+fn last_named_bytes(lumps: @Vec<Lump>, name: [8]u8) -> i64
+    var found: i64 = -1
+    var i: i64 = 0
+    while i < lumps.len
+        if name_eq(lumps.get(i).name, name)
+            found = i
+        i += 1
+    found
+
+fn remember_name(names: @&Vec<Lump>, raw: [8]u8) -> Result<(), WadError>
+    if name_blank(raw)
+        return Ok(())
+    var i: i64 = 0
+    while i < names.len
+        if name_eq(names.get(i).name, raw)
+            return Ok(())
+        i += 1
+    let lump = Lump { pos: 0, size: 0, name: raw }
+    if not names.push(lump)
+        return Err(WadError.NoMem)
+    Ok(())
+
+fn name_blank(n: [8]u8) -> bool
+    var i: i64 = 0
+    while i < 8
+        if n[i] != 0 and n[i] != 32 and n[i] != '-'
+            return false
+        i += 1
+    true
+
+fn wall_names(buf: [u8], lumps: @Vec<Lump>, start: i64, end: i64) -> Result<Vec<Lump>, WadError>
+    var names: Vec<Lump> = vec_new<Lump>()
+    let sides: i64 = find_named(lumps, "SIDEDEFS", start, end)
+    if sides >= 0
+        let lump = lumps.get(sides)
+        var at: i64 = 0
+        while at + 30 <= lump.size
+            remember_name(@&names, name_copy(buf, lump.pos + at + 4))?
+            remember_name(@&names, name_copy(buf, lump.pos + at + 12))?
+            remember_name(@&names, name_copy(buf, lump.pos + at + 20))?
+            at += 30
+    let sectors: i64 = find_named(lumps, "SECTORS", start, end)
+    if sectors >= 0
+        let lump = lumps.get(sectors)
+        var at: i64 = 0
+        while at + 26 <= lump.size
+            remember_name(@&names, name_copy(buf, lump.pos + at + 4))?
+            remember_name(@&names, name_copy(buf, lump.pos + at + 12))?
+            at += 26
+    Ok(names)
+
+fn read_pnames(buf: [u8], lump: Lump) -> Result<Vec<Lump>, WadError>
+    if lump.size < 4
+        return Err(WadError.Truncated)
+    let count: i64 = read_i32(buf, lump.pos)?
+    if count < 0 or count > MAX_LUMPS
+        return Err(WadError.TooBig)
+    if count > (lump.size - 4) / 8
+        return Err(WadError.Truncated)
+    var names: Vec<Lump> = vec_new<Lump>()
+    var i: i64 = 0
+    while i < count
+        let named = Lump { pos: 0, size: 0, name: name_copy(buf, lump.pos + 4 + i * 8) }
+        if not names.push(named)
+            return Err(WadError.NoMem)
+        i += 1
+    Ok(names)
+
+fn texture_dir(buf: [u8], lump: Lump) -> Result<Vec<Lump>, WadError>
+    if lump.size < 4
+        return Err(WadError.Truncated)
+    let count: i64 = read_i32(buf, lump.pos)?
+    if count < 0 or count > 4096
+        return Err(WadError.TooBig)
+    if count > (lump.size - 4) / 4
+        return Err(WadError.Truncated)
+    var rows: Vec<Lump> = vec_new<Lump>()
+    var i: i64 = 0
+    while i < count
+        let rel: i64 = read_i32(buf, lump.pos + 4 + i * 4)?
+        if rel < 0 or rel + 8 > lump.size
+            return Err(WadError.BadLump)
+        let row = Lump { pos: lump.pos + rel, size: lump.size - rel, name: name_copy(buf, lump.pos + rel) }
+        if not rows.push(row)
+            return Err(WadError.NoMem)
+        i += 1
+    Ok(rows)
+
+fn find_texture(rows: @Vec<Lump>, name: [8]u8) -> i64
+    var i: i64 = 0
+    while i < rows.len
+        if name_eq(rows.get(i).name, name)
+            return i
+        i += 1
+    -1
+
+fn load_one(buf: [u8], lumps: @Vec<Lump>, pnames: @Vec<Lump>, rows: @Vec<Lump>, tex_blob: [u8], tex_pos: i64, name: [8]u8, images: @&Vec<Image>) -> Result<(), WadError>
+    if already_have(images, name) or images.len >= MAX_IMAGES
+        return Ok(())
+    let composed: i64 = find_texture(rows, name)
+    if composed >= 0
+        let row = rows.get(composed)
+        let local: i64 = row.pos - tex_pos
+        match compose_texture(buf, lumps, pnames, tex_blob, local)?
+            Some(image) => return push_image(images, image)
+            None => pass
+    let index: i64 = last_named_bytes(lumps, name)
+    if index < 0
+        return Ok(())
+    let lump = lumps.get(index)
+    if lump.size == 4096
+        return push_image(images, decode_flat(buf, lump)?)
+    match decode_patch(buf, lump)?
+        Some(image) =>
+            var named: Image = image
+            named.name = name
+            push_image(images, named)
+        None => Ok(())
+
+fn load_sprites(buf: [u8], lumps: @Vec<Lump>, prefix: StrView, images: @&Vec<Image>) -> Result<(), WadError>
+    var i: i64 = 0
+    while i < lumps.len
         if images.len >= MAX_IMAGES
-            break
+            return Ok(())
         let lump = lumps.get(i)
-        if lump.size == 4096
-            let flat: Image = decode_flat(buf, lump)?
-            if not images.push(flat)
-                return Err(WadError.NoMem)
-        else if lump.size > 0
-            match decode_patch(buf, lump)?
-                Some(img) =>
-                    if not images.push(img)
-                        return Err(WadError.NoMem)
-                None => pass
+        if name_starts(lump.name, prefix)
+            let frame_at: i64 = prefix.len
+            let frame: u8 = if frame_at < 8 then lump.name[frame_at] else 0
+            if frame == 0 or frame == 'A'
+                match decode_patch(buf, lump)?
+                    Some(image) => push_image(images, image)?
+                    None => pass
+        i += 1
+    Ok(())
+
+# Pictures the map names, composed when TEXTURE1 defines them, plus the
+# standing sprite of each actor the sim knows and the pistol lump's neighbours.
+fn load_pictures(buf: [u8], lumps: @Vec<Lump>, start: i64, end: i64, images: @&Vec<Image>) -> Result<(), WadError>
+    let names: Vec<Lump> = wall_names(buf, lumps, start, end)?
+    var pnames: Vec<Lump> = vec_new<Lump>()
+    var rows: Vec<Lump> = vec_new<Lump>()
+    var tex_pos: i64 = 0
+    var tex_len: i64 = 0
+    let pindex: i64 = last_named(lumps, "PNAMES")
+    if pindex >= 0
+        pnames = read_pnames(buf, lumps.get(pindex))?
+    let tindex: i64 = last_named(lumps, "TEXTURE1")
+    if tindex >= 0
+        let tlump = lumps.get(tindex)
+        tex_pos = tlump.pos
+        tex_len = tlump.size
+        rows = texture_dir(buf, tlump)?
+    let tex_blob: [u8] = if tex_len > 0 and fits(buf, tex_pos, tex_len) then buf.slice(tex_pos, tex_pos + tex_len) else buf.slice(0, 0)
+    var i: i64 = 0
+    while i < names.len
+        load_one(buf, lumps, @pnames, @rows, tex_blob, tex_pos, names.get(i).name, images)?
+        i += 1
+    load_sprites(buf, lumps, "POSS", images)?
+    load_sprites(buf, lumps, "SPOS", images)?
+    load_sprites(buf, lumps, "TROO", images)?
+    load_sprites(buf, lumps, "SARG", images)?
+    load_sprites(buf, lumps, "CLIP", images)?
+    load_sprites(buf, lumps, "SHEL", images)?
+    load_sprites(buf, lumps, "SHOT", images)?
+    load_sprites(buf, lumps, "BON1", images)?
+    load_sprites(buf, lumps, "BON2", images)?
+    load_sprites(buf, lumps, "STIM", images)?
+    load_sprites(buf, lumps, "MEDI", images)?
+    load_sprites(buf, lumps, "BKEY", images)?
+    load_sprites(buf, lumps, "YKEY", images)?
+    load_sprites(buf, lumps, "RKEY", images)?
+    load_sprites(buf, lumps, "BSKU", images)?
+    load_sprites(buf, lumps, "YSKU", images)?
+    load_sprites(buf, lumps, "RSKU", images)?
+    let sprite: i64 = last_named(lumps, "SPRITE")
+    if sprite >= 0
+        match decode_patch(buf, lumps.get(sprite))?
+            Some(image) => push_image(images, image)?
+            None => pass
     Ok(())
 
 fn require_lump(lumps: @Vec<Lump>, text: StrView, from: i64, until: i64) -> Result<Lump, WadError>
@@ -538,7 +801,7 @@ pub fn load_from_bytes(buf: [u8]) -> Result<Loaded, WadError>
     push_things(buf, require_lump(@lumps, "THINGS", start + 1, end)?, @&loaded)?
     if loaded.verts.len == 0 or loaded.lines.len == 0 or not loaded.player_found
         return Err(WadError.BadLump)
-    take_pictures(buf, @lumps, @&loaded.images)?
+    load_pictures(buf, @lumps, start, end, @&loaded.images)?
     let pal: i64 = find_named(@lumps, "PLAYPAL", 0, lumps.len)
     if pal >= 0
         let lump = lumps.get(pal)

@@ -1,0 +1,77 @@
+# Console modifier events when no virtio keyboard is present.
+# Shift and Ctrl type no terminal byte. The keyboard IRQ posts the edge
+# here, and the input syscall reads it back. The first empty read arms the
+# queue and answers that there is no device, so a session keeps reading
+# terminal bytes instead of treating one modifier as an evdev keyboard.
+
+const EV_KEY: u16 = 1
+const RING: i64 = 256
+const PRESS: i32 = 1
+const RELEASE: i32 = 0
+
+# One 8-byte input record: type, code, value. The syscall copies it out.
+pub struct ConsoleEvent
+    event_type: u16
+    code: u16
+    value: i32
+
+# What one read of the console queue found. NoDevice is an empty queue,
+# including the read that arms it.
+pub enum ConsolePoll
+    Event(ConsoleEvent)
+    NoDevice
+
+struct Queue
+    events: [256]ConsoleEvent
+    head: i64
+    tail: i64
+    count: i64
+
+var g_queue: Queue
+var g_armed: bool = false
+var g_blocked: bool = false
+
+# Boot state: empty, not armed, and not blocked by a virtio keyboard.
+pub fn console_keys_init()
+    g_armed = false
+    g_blocked = false
+    g_queue.head = 0
+    g_queue.tail = 0
+    g_queue.count = 0
+
+# Drop queued edges. The armed flag stays: a session that has already looked
+# still receives the next modifier. This does not clear a virtio block.
+pub fn console_keys_discard()
+    g_queue.head = 0
+    g_queue.tail = 0
+    g_queue.count = 0
+
+# A virtio keyboard delivers the same keys itself. While blocked, a console
+# edge is not posted beside it.
+pub fn console_block(blocked: bool)
+    g_blocked = blocked
+
+# A modifier changed. Posted only after a reader has looked, and only when
+# no virtio keyboard is already delivering the same keys. `down` is the press.
+# A code of 0 is not an edge: arrows and letters stay on the terminal byte path.
+pub fn input_post_key(code: u16, down: bool)
+    if code == 0 or not g_armed or g_blocked
+        return
+    if g_queue.count >= RING
+        return
+    let value: i32 = if down then PRESS else RELEASE
+    let event: ConsoleEvent = ConsoleEvent { event_type: EV_KEY, code: code, value: value }
+    g_queue.events[g_queue.head] = event
+    g_queue.head = (g_queue.head + 1) % RING
+    g_queue.count += 1
+
+# The next console edge. The first empty read arms the queue and is NoDevice,
+# so the caller keeps its byte path. A later empty read is NoDevice too.
+pub fn console_key_read() -> ConsolePoll
+    if g_queue.count > 0
+        let event: ConsoleEvent = g_queue.events[g_queue.tail]
+        g_queue.tail = (g_queue.tail + 1) % RING
+        g_queue.count -= 1
+        return ConsolePoll.Event(event)
+    g_armed = true
+    ConsolePoll.NoDevice

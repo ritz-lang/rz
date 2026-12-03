@@ -1,23 +1,105 @@
-# doom: load a map and step one tic, so the linux binary links the sim.
-import ritzlib.span { Span }
+# doom: the menu and one map. `--dump FILE` writes the menu and exits.
+# With no terminal, one frame is drawn and the process exits. A terminal
+# reads keys until the menu's Quit.
+import ritzlib.fd { Fd, fd_stdin }
+import ritzlib.fs { write_file_bytes }
+import ritzlib.gvec { Vec, vec_with_cap, vec_zeroed }
+import ritzlib.span { Span, span_from_vec }
 import ritzlib.strview { StrView }
+import ritzlib.termsession { KeyDecoder, key_decoder, term_enter_raw }
+import ritzlib.timedread { wait_readable }
 
-import lib.input { command_from, held_none }
-import lib.sim { world_from_file }
+import lib.input { Held, held_none }
+import lib.play { Game, Phase, game_from_file, held_or, hold_key }
+
+const VIEW_W: i64 = 320
+const VIEW_H: i64 = 200
 
 pub fn main(args: Span<StrView>) -> i32
-    if args.len < 2
-        eprint("doom: usage: doom MAP.wad\n")
-        return 1
-    match world_from_file(args[1])
+    var wad: StrView = "test/fixtures/e1m1.wad"
+    var dump: StrView = ""
+    var i: i64 = 1
+    while i < args.len
+        if args[i].eq("--dump") and i + 1 < args.len
+            dump = args[i + 1]
+            i += 2
+        else
+            wad = args[i]
+            i += 1
+    match game_from_file(wad)
+        Err(_) =>
+            eprint("doom: no map {wad}\n")
+            1
         Ok(loaded) =>
-            var world = loaded
-            var held = held_none()
-            held.up = true
-            world.tic(command_from(held))
-            if world.player_x() == 0
-                return 2
+            var game: Game = loaded
+            if dump.len > 0
+                return write_menu(@game, dump)
+            print("doom: frame {VIEW_W}x{VIEW_H}\n")
+            let raw = term_enter_raw(fd_stdin().raw())
+            if raw.is_err()
+                return 0
+            play_keys(@&game, fd_stdin())
+
+fn write_menu(game: @Game, path: StrView) -> i32
+    var color: Vec<u8> = vec_zeroed<u8>(VIEW_W * VIEW_H * 4)
+    if not game.draw(span_from_vec<u8>(@color), VIEW_W, VIEW_H)
+        eprint("doom: the menu did not draw\n")
+        return 1
+    var out: Vec<u8> = vec_with_cap<u8>(VIEW_W * VIEW_H * 3 + 32)
+    if not out.push_view("P6\n320 200\n255\n")
+        return 1
+    var i: i64 = 0
+    while i < color.len
+        if not out.push(color.get(i))
+            return 1
+        if not out.push(color.get(i + 1))
+            return 1
+        if not out.push(color.get(i + 2))
+            return 1
+        i += 4
+    match write_file_bytes(path, span_from_vec<u8>(@out))
+        Ok(_) =>
+            print("doom: frame {VIEW_W}x{VIEW_H}\n")
             0
         Err(_) =>
-            eprint("doom: no map {args[1]}\n")
+            eprint("doom: could not write {path}\n")
             1
+
+fn play_keys(game: @&Game, input: Fd) -> i32
+    var decoder: KeyDecoder = key_decoder()
+    var sticky: Held = held_none()
+    var buf: [256]u8
+    let chunk: Span<u8> = @buf
+    while game.phase() != Phase.Quit
+        var pulse: Held = held_none()
+        var got: bool = false
+        match wait_readable(input.raw(), 28)
+            Ok(ready) =>
+                if ready
+                    match input.read(chunk)
+                        Ok(n) =>
+                            if n <= 0
+                                return 0
+                            got = true
+                            var k: i64 = 0
+                            while k < n
+                                feed(game, @&decoder, @&pulse, chunk[k])
+                                k += 1
+                        Err(_) => pass
+            Err(_) => pass
+        if decoder.pending() and not got
+            match decoder.flush()
+                Some(key) => game.on_key(hold_key(@&pulse, key))
+                None => pass
+        if game.phase() == Phase.Quit
+            return 0
+        game.tic(held_or(sticky, pulse))
+    0
+
+fn feed(game: @&Game, decoder: @&KeyDecoder, pulse: @&Held, byte: u8)
+    match decoder.feed(byte)
+        Some(key) => game.on_key(hold_key(pulse, key))
+        None => pass
+    match decoder.take_held()
+        Some(key) => game.on_key(hold_key(pulse, key))
+        None => pass

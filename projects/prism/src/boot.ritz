@@ -10,14 +10,17 @@
 # moves the keyboard between them. A command can also ask its pane for a guest
 # tile through a private OSC (`vkcube`): the pane splits into the terminal and
 # the guest, the guest animates, and Ctrl-T swaps the split's orientation. A
-# client that maps the display owns the frame until the session next has
-# input. init stays PID 1 and waits on this process; if it exits, the console
+# client that maps the display owns the frame until that client exits. Keys
+# still reach it. init stays PID 1 and waits on this process; if it exits, the console
 # takes the frame back.
 #
 # Input has two sources. With an input device, key events carry the
 # modifiers the chords need, and they are typed into the focused pane too.
 # Without one (a serial console, or a bare machine), the console's byte
-# stream is forwarded exactly as before.
+# stream is forwarded exactly as before. Shift and Ctrl type no byte; the
+# console keyboard posts them as events once a reader has looked. The
+# session drops those events while it owns the frame, and leaves them for
+# a client that has taken the frame.
 
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, fd_stdin }
@@ -36,6 +39,7 @@ import input.key_event {
 import input.keyboard { KeyboardState }
 import ritzlib.input { input_poll }
 import session.desk { LoginOutcome, Phase, Session, session_paint }
+import session.hold { FrameClock }
 import session.workspace { Workspace, workspace_paint }
 
 # How long the splash stays up, so a poller sees it before the login.
@@ -145,6 +149,7 @@ fn run_login_bytes(s: @&Session, gop: @&Gop) -> Result<bool, Errno>
     var buf: [READ_CHUNK]u8
     let chunk: Span<u8> = @buf
     loop
+        discard_keys()
         let n: i64 = input.read(chunk)?
         if n == 0
             return Ok(false)
@@ -160,36 +165,40 @@ fn run_login_bytes(s: @&Session, gop: @&Gop) -> Result<bool, Errno>
 
 # The desktop loop: typed keys and chords go to the focused pane, every
 # pane's shell is pumped and reaped, a guest tile turns while it is up, and
-# the frame is repainted when something changed. `epoch` is the frame's
-# version; a rise means a client owns the display, and it stays until the
-# session has input again.
+# the frame is repainted when something changed. A client that maps the
+# frame keeps it, keys included, until that client exits.
 fn run_workspace(ws: @&Workspace, gop: @&Gop, keys: bool) -> Result<(), Errno>
     let input: Fd = fd_stdin()
     var buf: [READ_CHUNK]u8
     let chunk: Span<u8> = @buf
-    var epoch: u64 = fb_epoch()
-    var frame_owned: bool = false
+    var clock: FrameClock = FrameClock.new()
+    clock.sample(fb_epoch())
     let started: Instant = Instant.now()
     var frame_at: Instant = started
     var painted_at: Instant = started
     loop
         var changed: bool = false
         var streaming: bool = false
-        if keys
+        let was_held: bool = clock.holds()
+        clock.sample(fb_epoch())
+        if was_held and not clock.holds()
+            ws.invalidate()
+            changed = true
+        if keys and clock.takes_device_keys()
             loop
                 match input_poll()
                     InputPoll.Event(event) =>
-                        # A client's frame stays until the session has input
-                        # again, exactly as the console byte path below.
-                        if frame_owned
-                            frame_owned = false
-                            ws.invalidate()
                         match ws.key_event(event)
                             Some(_) => changed = true
                             None => pass
                     InputPoll.Empty => break
                     InputPoll.NoDevice => break
-        else
+        else if not keys
+            # Modifier events are for the client that holds the frame. While
+            # the session owns it, drop them so a later client does not
+            # replay a shift that was held in the shell.
+            if not clock.holds()
+                discard_keys()
             match wait_readable(input.raw(), 0)
                 Ok(ready) =>
                     if ready
@@ -197,9 +206,6 @@ fn run_workspace(ws: @&Workspace, gop: @&Gop, keys: bool) -> Result<(), Errno>
                             Ok(n) =>
                                 if n <= 0
                                     return Ok(())
-                                if frame_owned
-                                    frame_owned = false
-                                    ws.invalidate()
                                 for b in chunk.slice(0, n)
                                     ws.key_byte(b)
                                 changed = true
@@ -213,8 +219,8 @@ fn run_workspace(ws: @&Workspace, gop: @&Gop, keys: bool) -> Result<(), Errno>
         if ws.needs_paint()
             changed = true
         # A guest tile turns at its own frame interval, whether or not the
-        # shell produced anything.
-        if ws.has_guest() and not frame_owned
+        # shell produced anything. A client that owns the frame is the picture.
+        if ws.has_guest() and clock.paint_after_input()
             match Instant.now().duration_since(frame_at)
                 Some(waited) =>
                     if waited.as_millis() >= GUEST_FRAME_MS
@@ -222,16 +228,10 @@ fn run_workspace(ws: @&Workspace, gop: @&Gop, keys: bool) -> Result<(), Errno>
                         frame_at = Instant.now()
                         changed = true
                 None => pass
-        # A client that mapped the frame owns it. Sampled after the output
-        # that announced it; input above has already taken it back.
-        let current: u64 = fb_epoch()
-        if current != epoch
-            epoch = current
-            frame_owned = true
         # While output streams, the paint waits for the frame interval; the
         # workspace stays dirty, so the paint after the last burst still comes.
-        let held: bool = streaming and painted_at.elapsed().as_millis() < FRAME_MS
-        if changed and not frame_owned and not held
+        let paced: bool = streaming and painted_at.elapsed().as_millis() < FRAME_MS
+        if changed and clock.paint_after_input() and not paced
             workspace_paint(ws, gop)
             painted_at = Instant.now()
         if not changed
