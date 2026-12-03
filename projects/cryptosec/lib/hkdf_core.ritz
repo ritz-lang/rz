@@ -1,0 +1,113 @@
+# HKDF-SHA256, heap-free: RFC 5869's two stages over caller storage.
+#
+# A kernel crypt layer imports this module: every function takes spans it
+# already has and allocates nothing. cryptosec.hkdf adds the owning `Okm`
+# convenience API on top for hosted callers.
+#
+# HKDF consists of two stages:
+#   1. Extract: PRK = HMAC-SHA256(salt, IKM)
+#   2. Expand:  OKM = T(1) || T(2) || ... || T(N)
+#               T(i) = HMAC-SHA256(PRK, T(i-1) || info || i)
+
+import crypto_error
+import hmac { hmac_sha256 }
+import mem
+import sha256
+import ritzlib.span
+
+const HKDF_SHA256_HASH_LEN: i64 = 32
+
+# Most output one HKDF-SHA256 expand can give: 255 * HashLen (RFC 5869 §2.3).
+# The block counter is one octet, so T(256) does not exist.
+pub const HKDF_SHA256_MAX_OKM_LEN: u64 = 8160
+
+# PRK = HMAC-SHA256(salt, ikm), RFC 5869 §2.2. An empty `salt` is the HashLen
+# zeros the RFC defines for "no salt". Writes nothing anywhere else.
+pub fn hkdf_sha256_extract(salt: [u8], ikm: [u8]) -> [32]u8
+    if salt.len == 0
+        var zero_salt: [32]u8 = [0; 32]
+        let prk: [32]u8 = hmac_sha256(@zero_salt, ikm)
+        let view: [u8] = @zero_salt
+        view.secure_zero()
+        return prk
+    hmac_sha256(salt, ikm)
+
+# out = T(i) = HMAC-SHA256(PRK, T(i-1) || info || i), RFC 5869 §2.3.
+# HMAC is streamed through SHA-256 so `info` of any length is hashed in place:
+# no concatenation buffer to outgrow. `t_prev` is empty for T(1) (T(0) is
+# empty) and 32 bytes after.
+fn hkdf_sha256_block(prk: [32]u8, t_prev: [u8], info: [u8], counter: u8, out: [u8])
+    # PRK is HashLen (32) bytes, under the 64-byte block, so K' = PRK || 0*.
+    var pad: [64]u8 = [0; 64]
+    mem_copy(@pad[0], @prk[0], HKDF_SHA256_HASH_LEN)
+    for i in 0..64
+        pad[i] = pad[i] ^ 0x36
+
+    var ctx = Sha256.new()
+    ctx.update(@pad)
+    if t_prev.len > 0
+        ctx.update(t_prev)
+    if info.len > 0
+        ctx.update(info)
+    var c: [1]u8
+    c[0] = counter
+    ctx.update(@c)
+    let inner: [32]u8 = ctx.finish()
+
+    # K' ^ opad = (K' ^ ipad) ^ (0x36 ^ 0x5c)
+    for i in 0..64
+        pad[i] = pad[i] ^ 0x6a
+    var outer_ctx = Sha256.new()
+    outer_ctx.update(@pad)
+    outer_ctx.update(@inner)
+    let digest: [32]u8 = outer_ctx.finish()
+    for j in 0..32
+        out[j] = digest[j]
+
+    let pad_view: [u8] = @pad
+    pad_view.secure_zero()
+    let inner_view: [u8] = @inner
+    inner_view.secure_zero()
+    let digest_view: [u8] = @digest
+    digest_view.secure_zero()
+    span_of_bytes<Sha256>(@&ctx).secure_zero()
+    span_of_bytes<Sha256>(@&outer_ctx).secure_zero()
+
+# HKDF-Expand (RFC 5869 §2.3) into `out`: writes `out.len` bytes of
+# T(1) || T(2) || ... Err(InvalidLength) with `out` untouched when `out.len`
+# is negative or over 255 * HashLen, or `info` is null with a non-zero length.
+# Allocates nothing.
+[[must_use]]
+pub fn hkdf_sha256_expand(prk: [32]u8, info: [u8], out: [u8]) -> Result<(), CryptoError>
+    if out.len < 0 or out.len > HKDF_SHA256_MAX_OKM_LEN as i64
+        return Err(CryptoError.InvalidLength)
+    if info.ptr == null and info.len > 0
+        return Err(CryptoError.InvalidLength)
+
+    # N = ceil(out.len / hash_len) <= 255
+    let n: i64 = (out.len + HKDF_SHA256_HASH_LEN - 1) / HKDF_SHA256_HASH_LEN
+
+    var t: [32]u8 = [0; 32]
+    var offset: i64 = 0
+    var i: i64 = 1
+    while i <= n
+        # T(i-1) is t; T(0) is empty. Reading and writing t in one call is
+        # safe: t_prev is fully hashed before out is written.
+        var prev: [u8] = @t
+        if i == 1
+            prev = prev.to(0)
+        hkdf_sha256_block(prk, prev, info, i as u8, @t)
+
+        # Copy to output (may be partial for the last block)
+        var to_copy: i64 = HKDF_SHA256_HASH_LEN
+        if offset + to_copy > out.len
+            to_copy = out.len - offset
+        for j in 0..to_copy
+            out[offset + j] = t[j]
+        offset = offset + to_copy
+
+        i += 1
+
+    let t_view: [u8] = @t
+    t_view.secure_zero()
+    Ok(())

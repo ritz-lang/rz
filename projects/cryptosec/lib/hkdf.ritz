@@ -1,148 +1,21 @@
-# lib/hkdf.ritz - HKDF (HMAC-based Key Derivation Function)
+# HKDF (HMAC-based Key Derivation Function) with an owning API.
 #
-# Implementation of HKDF as defined in RFC 5869.
-# Uses HMAC-SHA-256 as the underlying PRF.
+# RFC 5869, HMAC-SHA-256. The two stages live in cryptosec.hkdf_core, which
+# is heap-free and re-exported here; this module adds `Prk`, `Okm` and
+# `Hkdf` for hosted callers that want the output owned.
 #
 # HKDF consists of two stages:
 #   1. Extract: PRK = HMAC-Hash(salt, IKM)
 #   2. Expand:  OKM = T(1) || T(2) || ... || T(N)
-#              where T(i) = HMAC-Hash(PRK, T(i-1) || info || i)
+#               where T(i) = HMAC-Hash(PRK, T(i-1) || info || i)
+
+pub import hkdf_core
 
 import ritzlib.gvec { Vec, vec_zeroed }
 
 import crypto_error
-import hmac
 import mem
-import sha256
 import ritzlib.span
-
-# ============================================================================
-# Constants
-# ============================================================================
-
-const HKDF_SHA256_HASH_LEN: u64 = 32
-
-# ============================================================================
-# HKDF-Extract
-# ============================================================================
-
-# Extract a pseudorandom key (PRK) from input keying material
-# salt: optional salt value (can be null, defaults to hash_len zeros)
-# salt_len: length of salt in bytes
-# ikm: input keying material
-# ikm_len: length of IKM in bytes
-# prk: output buffer for PRK (must be 32 bytes for SHA-256)
-fn hkdf_extract(salt: *u8, salt_len: u64, ikm: *u8, ikm_len: u64, prk: *u8)
-    let ikm_view: [u8] = span_from_ptr<u8>(ikm, ikm_len as i64)
-    var zero_salt: [32]u8 = [0; 32]
-    var digest: [32]u8
-    if salt == null || salt_len == 0
-        # Use a string of hash_len zeros as salt
-        digest = hmac_sha256(@zero_salt, ikm_view)
-    else
-        let salt_view: [u8] = span_from_ptr<u8>(salt, salt_len as i64)
-        digest = hmac_sha256(salt_view, ikm_view)
-    for i in 0..32
-        prk[i] = digest[i]
-    let digest_view: [u8] = @digest
-    digest_view.secure_zero()
-
-# ============================================================================
-# HKDF-Expand
-# ============================================================================
-
-# Most output one HKDF-SHA256 expand can give: 255 * HashLen (RFC 5869 §2.3).
-# The block counter is one octet, so T(256) does not exist.
-pub const HKDF_SHA256_MAX_OKM_LEN: u64 = 8160
-
-# out = T(i) = HMAC-SHA256(PRK, T(i-1) || info || i), RFC 5869 §2.3.
-# HMAC is streamed through SHA-256 so info of any length is hashed in place:
-# no concatenation buffer to outgrow (AGAST #2579, GitHub #140).
-# t_prev_len is 0 for T(1) (T(0) is empty) and 32 after.
-fn hkdf_sha256_block(prk: *u8, t_prev: *u8, t_prev_len: u64, info: *u8, info_len: u64, counter: u8, out: *u8)
-    # PRK is HashLen (32) bytes, under the 64-byte block, so K' = PRK || 0*.
-    var pad: [64]u8 = [0; 64]
-    mem_copy(@pad[0], prk, 32)
-    var i: i32 = 0
-    while i < 64
-        pad[i] = pad[i] ^ 0x36
-        i += 1
-
-    var ctx = Sha256.new()
-    ctx.update(@pad)
-    if t_prev_len > 0
-        ctx.update(span_from_ptr<u8>(t_prev, t_prev_len as i64))
-    if info_len > 0
-        ctx.update(span_from_ptr<u8>(info, info_len as i64))
-    var c: [1]u8
-    c[0] = counter
-    ctx.update(@c)
-    let inner: [32]u8 = ctx.finish()
-
-    # K' ^ opad = (K' ^ ipad) ^ (0x36 ^ 0x5c)
-    i = 0
-    while i < 64
-        pad[i] = pad[i] ^ 0x6a
-        i += 1
-    var outer_ctx = Sha256.new()
-    outer_ctx.update(@pad)
-    outer_ctx.update(@inner)
-    let digest: [32]u8 = outer_ctx.finish()
-    for j in 0..32
-        out[j] = digest[j]
-
-    let pad_view1: [u8] = @pad
-    pad_view1.secure_zero()
-    let inner_view2: [u8] = @inner
-    inner_view2.secure_zero()
-    let digest_view3: [u8] = @digest
-    digest_view3.secure_zero()
-    span_of_bytes<Sha256>(@&ctx).secure_zero()
-    span_of_bytes<Sha256>(@&outer_ctx).secure_zero()
-
-# Expand a pseudorandom key into output keying material (RFC 5869 §2.3)
-# prk: pseudorandom key (from extract, 32 bytes)
-# info: optional context/application-specific info (null only if info_len is 0)
-# info_len: length of info in bytes (no limit)
-# okm: output keying material buffer
-# okm_len: desired length of OKM in bytes, at most HKDF_SHA256_MAX_OKM_LEN
-#
-# Ok(okm_len) on success. Err(InvalidLength) if okm_len is over the maximum
-# or info is null with a non-zero info_len; nothing is written then.
-[[must_use]]
-fn hkdf_expand(prk: *u8, info: *u8, info_len: u64, okm: *u8, okm_len: u64) -> Result<i64, CryptoError>
-    if okm_len > HKDF_SHA256_MAX_OKM_LEN
-        return Err(CryptoError.InvalidLength)
-    if info == null && info_len > 0
-        return Err(CryptoError.InvalidLength)
-
-    let hash_len: u64 = 32
-    # N = ceil(okm_len / hash_len) <= 255
-    let n: u64 = (okm_len + hash_len - 1) / hash_len
-
-    var t: [32]u8
-    var offset: u64 = 0
-    var i: u64 = 1
-    while i <= n
-        # T(i-1) is t; T(0) is empty. Reading and writing t in one call is
-        # safe: t_prev is fully hashed before out is written.
-        var t_prev_len: u64 = 32
-        if i == 1
-            t_prev_len = 0
-        hkdf_sha256_block(prk, @t[0], t_prev_len, info, info_len, i as u8, @t[0])
-
-        # Copy to output (may be partial for last block)
-        var to_copy: u64 = hash_len
-        if offset + to_copy > okm_len
-            to_copy = okm_len - offset
-        mem_copy(@okm[offset], @t[0], to_copy as i64)
-        offset = offset + to_copy
-
-        i += 1
-
-    let t_view3: [u8] = @t
-    t_view3.secure_zero()
-    return Ok(okm_len as i64)
 
 # ============================================================================
 # Idiomatic API: slices in, an owning result out
@@ -175,12 +48,8 @@ impl Hkdf
     # HKDF-Extract (RFC 5869 §2.2): PRK = HMAC-SHA256(salt, ikm). An empty
     # `salt` is the HashLen zero salt the RFC defines for "no salt".
     pub fn extract(salt: [u8], ikm: [u8]) -> Prk
-        var prk: [32]u8
-        hkdf_extract(salt.ptr, salt.len as u64, ikm.ptr, ikm.len as u64, @prk[0])
-        let out: Prk = Prk { bytes: prk }
-        let view: [u8] = @prk
-        view.secure_zero()
-        out
+        let bytes: [32]u8 = hkdf_sha256_extract(salt, ikm)
+        Prk { bytes: bytes }
 
 impl Prk
     # A PRK from the 32 bytes a key schedule already holds. A TLS 1.3 traffic
@@ -200,6 +69,11 @@ impl Prk
         mem_copy(dst.ptr, view.ptr, 32)
         Ok(())
 
+    # HKDF-Expand (RFC 5869 §2.3) into the caller's buffer: writes `out.len`
+    # bytes, allocating nothing. See hkdf_sha256_expand for the refusal.
+    pub fn expand_into(self: @Prk, info: [u8], out: [u8]) -> Result<(), CryptoError>
+        hkdf_sha256_expand(self.bytes, info, out)
+
     # HKDF-Expand (RFC 5869 §2.3): the first `len` bytes of
     # T(1) || T(2) || ..., where T(i) = HMAC-SHA256(PRK, T(i-1) || info || i).
     # Err(InvalidLength) when `len` is negative or over 255 * HashLen, and no
@@ -212,14 +86,8 @@ impl Prk
         let okm: Okm = match Okm.alloc(len)
             Some(o) => o
             None => return Err(CryptoError.AllocationFailed)
-        let prk: [u8] = @self.bytes
-        let dst: [u8] = span_from_ptr<u8>(okm.data.as_ptr(), okm.data.len())
-        let ilen: u64 = info.len as u64
-        let olen: u64 = len as u64
-        let r: Result<i64, CryptoError> = hkdf_expand(prk.ptr, info.ptr, ilen, dst.ptr, olen)
-        match r
-            Ok(_) => pass
-            Err(e) => return Err(e)
+        let dst: [u8] = span_from_ptr<u8>(okm.data.as_ptr(), len)
+        self.expand_into(info, dst)?
         Ok(okm)
 
 impl Okm

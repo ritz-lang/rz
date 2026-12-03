@@ -17,9 +17,10 @@ PROJECTS = Path(__file__).resolve().parents[3]
 
 # (source file under projects/, fn) for every fn the ticket names.
 MUST_USE = [
-    # `Prk.expand` calls this private core; an impl method cannot carry an
-    # attribute, so the check lives on the core it propagates.
-    ("cryptosec/lib/hkdf.ritz", "hkdf_expand"),
+    # `Prk.expand` and `Prk.expand_into` call this heap-free core; an impl
+    # method cannot carry an attribute, so the check lives on the core it
+    # propagates.
+    ("cryptosec/lib/hkdf_core.ritz", "hkdf_sha256_expand"),
     ("cryptosec/lib/tls13_kdf.ritz", "hkdf_expand_label"),
     ("cryptosec/lib/tls13_kdf.ritz", "derive_secret"),
     ("cryptosec/lib/tls13_kdf.ritz", "tls13_derive_traffic_keys"),

@@ -226,7 +226,7 @@ context, with no allocation and a 16 KiB stack.
 | Where | What | Why |
 |---|---|---|
 | `cryptosec` | Argon2id | Passphrase KDF; only `bcrypt_pbkdf` exists today |
-| `cryptosec` | ChaCha20, Poly1305 and HKDF-SHA256 built freestanding | The kernel crypt layer; today they are hosted only |
+| `cryptosec` | ChaCha20, Poly1305 and HKDF-SHA256 built freestanding | The kernel crypt layer; linked, and boot-test mode runs the RFC 8439 and RFC 5869 vectors |
 | Harland kernel | `GetRandom` from RDRAND/RDSEED, and a refusal when neither exists | Salts, keys and volume ids must never fall back |
 | Harland kernel | A block layer with the crypt wrapper and deferred mount | FDE below Goliath; `kfs_init` after unlock |
 | Harland sys/ABI | `CAP_TYPE_BLOCK` plus `BlockKeyInstall` / `BlockKeyWipe` | The key moves by syscall, never on a channel or argv |
