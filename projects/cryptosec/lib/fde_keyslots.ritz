@@ -1,0 +1,158 @@
+# lib/fde_keyslots.ritz - manage the credentials on a formatted FDE volume.
+#
+# The header codec (fde_header) reads, writes and repairs records; this module
+# performs what an operator asks for: add a credential, change the credential
+# that unlocks a slot, and remove a slot. Every operation authenticates with
+# an existing credential first, so a caller who can write the device but knows
+# no secret cannot install one.
+#
+# A credential is a secret, not a key: its KEK is
+# Argon2id(secret, the slot's salt and stored cost). A new slot's salt, cost
+# and nonce come from the caller, which owns the policy that picks them (the
+# formatter and the unlock client). A removed slot keeps its position empty
+# and a later credential reuses it, because the AEAD binds the slot index.
+import ritzlib.span
+import ritzlib.strview { StrView }
+
+import argon2
+import fde_header
+
+# Why a management operation was refused: the header codec refused a record,
+# or the credential KDF refused its inputs.
+pub enum KeyslotError
+    Header(HeaderError)
+    Derivation(Argon2Error)
+
+impl KeyslotError
+    # Stable, human-readable description for logs and error messages.
+    pub fn message(self: KeyslotError) -> StrView
+        match self
+            KeyslotError.Header(e) => e.message()
+            KeyslotError.Derivation(e) => e.message()
+
+# A credential offered to authorize an operation: the slot that holds it and
+# the secret that opens that slot. The secret is a view the caller keeps
+# alive for the call.
+pub struct Credential
+    index: i64
+    secret: [u8]
+
+impl Credential
+    # The credential in the slot at `index`, opened by `secret`.
+    pub fn new(index: i64, secret: [u8]) -> Credential
+        Credential { index: index, secret: secret }
+
+# A header-codec result as a management result, so `?` passes a refusal on.
+fn header_result<T>(result: Result<T, HeaderError>) -> Result<T, KeyslotError>
+    match result
+        Ok(value) => Ok(value)
+        Err(e) => Err(KeyslotError.Header(e))
+
+# The Argon2id cost a slot stores, as the KDF takes it. The stored values
+# were already bounded by KdfParams.new.
+fn derivation_params(params: @KdfParams) -> Argon2Params
+    var out: Argon2Params = Argon2Params.new()
+    out = out.with_memory_kib(params.memory_kib())
+    out = out.with_passes(params.passes())
+    out = out.with_lanes(params.lanes())
+    out
+
+# The KEK `secret` derives for `slot`, under the salt and cost the slot
+# stores. Err(SlotEmpty) for a record that holds no credential;
+# Err(Derivation) when Argon2id refuses the inputs the slot names.
+pub fn credential_kek(secret: [u8], slot: @Keyslot) -> Result<[32]u8, KeyslotError>
+    if slot.is_empty()
+        return Err(KeyslotError.Header(HeaderError.SlotEmpty))
+    let salt: [16]u8 = slot.salt()
+    let salt_view: [u8] = @salt
+    let params: Argon2Params = derivation_params(@slot.params())
+    let inputs: Argon2Inputs = Argon2Inputs.new(secret, salt_view)
+    match inputs.derive_key(@params)
+        Ok(kek) => Ok(kek)
+        Err(e) => Err(KeyslotError.Derivation(e))
+
+# The slot at `index`, or Err(SlotIndexOutOfRange) outside the records.
+fn stored_slot(header: @Header, index: i64) -> Result<Keyslot, KeyslotError>
+    match header.slot(index)
+        Some(slot) => Ok(slot)
+        None => Err(KeyslotError.Header(HeaderError.SlotIndexOutOfRange(index)))
+
+# The master key `cred` unwraps, wiped when the value goes out of scope. The
+# KEK is wiped here and by keyslot_open.
+fn unwrap_secret(header: @Header, cred: @Credential) -> Result<MasterKey, KeyslotError>
+    let slot: Keyslot = stored_slot(header, cred.index)?
+    let kek: [32]u8 = credential_kek(cred.secret, @slot)?
+    let kek_view: [u8] = @kek
+    defer kek_view.secure_zero()
+    header_result(keyslot_open(kek, cred.index, header, @slot))
+
+# `master` sealed into `slot` at `index` under the KEK `secret` derives.
+fn seal_secret(
+    header: @Header,
+    index: i64,
+    slot: @Keyslot,
+    secret: [u8],
+    master: @MasterKey
+) -> Result<Keyslot, KeyslotError>
+    let kek: [32]u8 = credential_kek(secret, slot)?
+    let kek_view: [u8] = @kek
+    defer kek_view.secure_zero()
+    header_result(keyslot_seal(kek, master, index, header, slot))
+
+# Unwrap the master key with `auth`, seal it into `new_slot` at the first
+# free position, and write both header copies at the next generation. Ok is
+# the header as written.
+#
+# Err(SlotAuthenticationFailed) or Err(SlotEmpty) when `auth` does not open;
+# Err(TooManyKeyslots) when all records are occupied; Err(Io) when the
+# device refuses the write, and then the copy not yet written still holds
+# the previous record.
+pub fn keyslot_add<T: HeaderIo>(
+    io: @&T,
+    header: @Header,
+    auth: @Credential,
+    new_slot: @Keyslot,
+    new_secret: [u8]
+) -> Result<Header, KeyslotError>
+    let master: MasterKey = unwrap_secret(header, auth)?
+    let index: i64 = header_result(header.free_slot_index())?
+    let sealed: Keyslot = seal_secret(header, index, new_slot, new_secret, @master)?
+    let next: Header = header_result(header.with_slot(index, sealed))?
+    header_result(headers_write(io, @next))
+
+# Replace the credential in the slot `old.index` names: `old.secret` unwraps
+# the master key, the new slot material and secret wrap it again at the same
+# index, and both header copies are written at the next generation. The
+# other slots keep their positions and tags.
+#
+# Err(SlotAuthenticationFailed) when `old.secret` does not open the slot;
+# Err(SlotEmpty) when the slot holds no credential; Err(Io) as keyslot_add.
+pub fn keyslot_change<T: HeaderIo>(
+    io: @&T,
+    header: @Header,
+    old: @Credential,
+    new_slot: @Keyslot,
+    new_secret: [u8]
+) -> Result<Header, KeyslotError>
+    let master: MasterKey = unwrap_secret(header, old)?
+    let sealed: Keyslot = seal_secret(header, old.index, new_slot, new_secret, @master)?
+    let next: Header = header_result(header.with_slot(old.index, sealed))?
+    header_result(headers_write(io, @next))
+
+# Remove the credential at `remove_index`, authorizing with `auth`, and write
+# both header copies at the next generation. Removing the volume's last
+# credential is refused, as is removing a record that is already empty.
+#
+# Err(LastKeyslot) when `remove_index` is the only credential; Err(SlotEmpty)
+# for an empty record; Err(SlotIndexOutOfRange) outside the records;
+# Err(SlotAuthenticationFailed) when `auth` does not open; Err(Io) as
+# keyslot_add.
+pub fn keyslot_remove<T: HeaderIo>(
+    io: @&T,
+    header: @Header,
+    auth: @Credential,
+    remove_index: i64
+) -> Result<Header, KeyslotError>
+    let _master: MasterKey = unwrap_secret(header, auth)?
+    let next: Header = header_result(header.remove_slot(remove_index))?
+    header_result(headers_write(io, @next))

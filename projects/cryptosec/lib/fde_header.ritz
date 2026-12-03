@@ -25,7 +25,7 @@
 #   58   2  flags (0; an unknown bit refuses the header)
 #
 #   keyslot (offset within the 90-byte record)
-#   0    2  KDF id
+#   0    2  KDF id (0 = empty, 1 = Argon2id)
 #   2   16  Argon2id salt
 #   18   4  Argon2id memory in KiB
 #   22   4  Argon2id passes
@@ -38,6 +38,11 @@
 # derives. Its associated data binds the slot index, the volume UUID, the
 # cipher id, the slot's KDF id and the payload geometry, so an edited header
 # unwraps nothing instead of unwrapping the wrong key.
+#
+# Because the tag binds the slot index, a live slot never moves. Removing a
+# credential marks its record empty (KDF id 0) and leaves the others where
+# they are; a later credential reuses the free position. Trailing empty
+# records are dropped so the count stays the highest occupied index plus one.
 #
 # Nothing here trusts the device. Every count and length is checked against
 # the buffer and the device geometry before a byte is read, and no field is
@@ -108,14 +113,17 @@ impl CipherId
             1 => Some(CipherId.ChaCha20)
             _ => None
 
-# The passphrase KDF a keyslot names.
+# The passphrase KDF a keyslot names. An empty slot has no credential and
+# names no KDF; it marks a free position a later credential may use.
 pub enum KdfId: u16
+    Empty = 0
     Argon2id = 1
 
 impl KdfId
     # The KDF the wire id names, or None for an id v1 does not define.
     pub fn from(value: u16) -> Option<KdfId>
         match value
+            0 => Some(KdfId.Empty)
             1 => Some(KdfId.Argon2id)
             _ => None
 
@@ -159,6 +167,10 @@ pub enum HeaderError
     BadKdfParams
     # A keyslot index is not 0..MAX_KEYSLOTS.
     SlotIndexOutOfRange(i64)
+    # The record holds no credential.
+    SlotEmpty
+    # Removing a slot would leave the volume with no credential.
+    LastKeyslot
     # The keyslot's tag did not verify under the KEK.
     SlotAuthenticationFailed
     # Neither copy of the header parsed.
@@ -190,6 +202,8 @@ impl HeaderError
             HeaderError.EmptyPayload => "empty payload"
             HeaderError.BadKdfParams => "bad KDF parameters"
             HeaderError.SlotIndexOutOfRange(_) => "slot index out of range"
+            HeaderError.SlotEmpty => "keyslot is empty"
+            HeaderError.LastKeyslot => "cannot remove the last keyslot"
             HeaderError.SlotAuthenticationFailed => "keyslot authentication failed"
             HeaderError.NoValidHeader => "no valid header"
             HeaderError.GenerationAmbiguous => "ambiguous generation"
@@ -280,10 +294,17 @@ impl Keyslot
     pub fn tag(self: @Keyslot) -> [16]u8
         self.tag
 
-# A slot the decoder has not filled. Never read: only indexes below the
-# header's keyslot count are returned or encoded.
+    # True when the record holds no credential.
+    pub fn is_empty(self: @Keyslot) -> bool
+        match self.kdf
+            KdfId.Empty => true
+            KdfId.Argon2id => false
+
+# A slot holding no credential. Its canonical record is what an empty
+# position encodes to and what the decoder returns, so a re-encoded header
+# is byte-identical.
 const EMPTY_SLOT: Keyslot = Keyslot {
-    kdf: KdfId.Argon2id,
+    kdf: KdfId.Empty,
     salt: [0; 16],
     params: KdfParams { memory_kib: 1, passes: 1, lanes: 1 },
     nonce: [0; 12],
@@ -335,6 +356,8 @@ impl Header
     # `sector_bytes`; Err(EmptyPayload) when `payload_sectors` is zero.
     pub fn format(volume_uuid: [16]u8, sector_bytes: u32, payload_sectors: u64,
                   cipher: CipherId, kdf: KdfId) -> Result<Header, HeaderError>
+        if kdf == KdfId.Empty
+            return Err(HeaderError.UnknownKdf(KdfId.Empty as u16))
         let first: u64 = header_sectors(sector_bytes)?
         if payload_sectors == 0
             return Err(HeaderError.EmptyPayload)
@@ -358,6 +381,59 @@ impl Header
         var out: Header = *self
         out.slots[self.keyslot_count] = slot
         out.keyslot_count = self.keyslot_count + 1
+        Ok(out)
+
+    # A copy with `slot` at `index`: it replaces an existing record, or is
+    # appended when `index` is the current count. Err(SlotIndexOutOfRange)
+    # past the count; Err(TooManyKeyslots) when appending to a full header.
+    pub fn with_slot(self: @Header, index: i64, slot: Keyslot) -> Result<Header, HeaderError>
+        if index < 0 or index > self.keyslot_count
+            return Err(HeaderError.SlotIndexOutOfRange(index))
+        if index >= MAX_KEYSLOTS
+            return Err(HeaderError.TooManyKeyslots(index))
+        var out: Header = *self
+        out.slots[index] = slot
+        if index == self.keyslot_count
+            out.keyslot_count = self.keyslot_count + 1
+        Ok(out)
+
+    # The records that still hold a credential.
+    pub fn live_keyslot_count(self: @Header) -> i64
+        var live: i64 = 0
+        for i in 0..self.keyslot_count
+            if not self.slots[i].is_empty()
+                live += 1
+        live
+
+    # The position a new credential may occupy: the first empty record, or
+    # the record after the last when there is no gap.
+    # Err(TooManyKeyslots) when every record is occupied.
+    pub fn free_slot_index(self: @Header) -> Result<i64, HeaderError>
+        for i in 0..self.keyslot_count
+            if self.slots[i].is_empty()
+                return Ok(i)
+        if self.keyslot_count >= MAX_KEYSLOTS
+            return Err(HeaderError.TooManyKeyslots(self.keyslot_count))
+        Ok(self.keyslot_count)
+
+    # A copy with `index` marked empty. The other live slots keep their
+    # positions and tags, and trailing empty records are dropped.
+    # Err(SlotIndexOutOfRange) outside the records; Err(SlotEmpty) for a
+    # record that already holds no credential; Err(LastKeyslot) when it is
+    # the volume's only credential.
+    pub fn remove_slot(self: @Header, index: i64) -> Result<Header, HeaderError>
+        if index < 0 or index >= self.keyslot_count
+            return Err(HeaderError.SlotIndexOutOfRange(index))
+        if self.slots[index].is_empty()
+            return Err(HeaderError.SlotEmpty)
+        if self.live_keyslot_count() <= 1
+            return Err(HeaderError.LastKeyslot)
+        var out: Header = *self
+        out.slots[index] = EMPTY_SLOT
+        while out.keyslot_count > 0
+            if not out.slots[out.keyslot_count - 1].is_empty()
+                break
+            out.keyslot_count -= 1
         Ok(out)
 
     # The cipher the payload is encrypted with.
@@ -472,8 +548,10 @@ fn write_aad(out: [u8], index: i64, header: @Header, kdf: KdfId) -> void
 fn keyslot_parse(bytes: [u8], at: i64) -> Result<Keyslot, HeaderError>
     let kdf_id: u16 = endian_read_u16_be(bytes, at)
     let kdf: KdfId = match KdfId.from(kdf_id)
-        Some(k) => k
+        Some(kind) => kind
         None => return Err(HeaderError.UnknownKdf(kdf_id))
+    if kdf == KdfId.Empty
+        return Ok(EMPTY_SLOT)
     var salt: [16]u8 = [0; 16]
     var nonce: [12]u8 = [0; 12]
     var wrapped: [32]u8 = [0; 32]
@@ -523,8 +601,10 @@ pub fn header_parse(bytes: [u8], device_sectors: u64,
         None => return Err(HeaderError.UnknownCipher(cipher_id))
     let kdf_id: u16 = endian_read_u16_be(bytes, 14)
     let kdf: KdfId = match KdfId.from(kdf_id)
-        Some(k) => k
+        Some(kind) => kind
         None => return Err(HeaderError.UnknownKdf(kdf_id))
+    if kdf == KdfId.Empty
+        return Err(HeaderError.UnknownKdf(kdf_id))
     let flags: u16 = endian_read_u16_be(bytes, 58)
     if flags != FLAGS_NONE
         return Err(HeaderError.UnknownFlags(flags))
@@ -612,6 +692,8 @@ pub fn keyslot_seal(kek: [32]u8, master_key: @MasterKey, index: i64,
     let kek_view: [u8] = @kek
     defer kek_view.secure_zero()
     let at: i64 = checked_slot_index(index)?
+    if slot.is_empty()
+        return Err(HeaderError.SlotEmpty)
     var aad: [AAD_BYTES]u8 = [0; AAD_BYTES]
     write_aad(@aad, at, header, slot.kdf)
     var sealed: Keyslot = *slot
@@ -635,6 +717,8 @@ pub fn keyslot_open(kek: [32]u8, index: i64,
     let kek_view: [u8] = @kek
     defer kek_view.secure_zero()
     let at: i64 = checked_slot_index(index)?
+    if slot.is_empty()
+        return Err(HeaderError.SlotEmpty)
     var aad: [AAD_BYTES]u8 = [0; AAD_BYTES]
     write_aad(@aad, at, header, slot.kdf)
     var plain: [32]u8 = [0; 32]
@@ -671,11 +755,6 @@ fn same_header(a: @Header, b: @Header) -> bool
         return false
     mem_eq(@a_bytes[0], @b_bytes[0], a_len) == 1
 
-# Pick the header to use from the two copies. A copy that does not parse is
-# ignored, so a torn primary still mounts from the backup; the newer
-# generation wins, and two valid copies at one generation must agree.
-# Err(NoValidHeader) when neither copy parses, Err(GenerationAmbiguous) when
-# both do, at one generation, and differ.
 # The newer of two valid copies, or the one record they agree on when their
 # generations match. Err(GenerationAmbiguous) when one generation names two
 # different records.
@@ -688,6 +767,10 @@ fn newer_header(primary: @Header, backup: @Header) -> Result<Header, HeaderError
         return Ok(*primary)
     Err(HeaderError.GenerationAmbiguous)
 
+# The header to attach from the two regions' bytes. A copy that does not parse
+# is ignored, so a torn primary still mounts from the backup; the newer
+# generation wins. Err(NoValidHeader) when neither copy parses,
+# Err(GenerationAmbiguous) when both do, at one generation, and differ.
 pub fn headers_attach(primary: [u8], backup: [u8],
                       device_sectors: u64, sector_bytes: u32) -> Result<Header, HeaderError>
     let primary_result = header_parse(primary, device_sectors, sector_bytes)
@@ -740,16 +823,21 @@ fn read_copy<T: HeaderIo>(io: @&T, copy: HeaderCopy,
     let view: [u8] = @bytes
     header_parse(view.to(len), device_sectors, sector_bytes)
 
-# The generation of a parsed copy, or None when it does not parse. A device
-# error is not a blank copy: the caller cannot plan a write over a read it
-# could not make.
-fn copy_generation(parsed: Result<Header, HeaderError>) -> Result<Option<u64>, HeaderError>
+# A copy that parses, or None when it is torn or blank. A device error is not
+# a blank copy: the caller cannot plan a write over a read it could not make.
+fn valid_copy(parsed: Result<Header, HeaderError>) -> Result<Option<Header>, HeaderError>
     match parsed
-        Ok(h) => Ok(Some(h.generation()))
+        Ok(h) => Ok(Some(h))
         Err(e) =>
             match e
                 HeaderError.Io => Err(HeaderError.Io)
                 _ => Ok(None)
+
+# The generation of a parsed copy, or None when it does not parse.
+fn copy_generation(parsed: Result<Header, HeaderError>) -> Result<Option<u64>, HeaderError>
+    match valid_copy(parsed)?
+        Some(h) => Ok(Some(h.generation()))
+        None => Ok(None)
 
 # The larger of two generations, or the one that exists.
 fn highest(a: Option<u64>, b: Option<u64>) -> Option<u64>
@@ -815,3 +903,39 @@ pub fn headers_write<T: HeaderIo>(io: @&T, header: @Header) -> Result<Header, He
     io.write_header(other_copy(plan.spare), encoded_view.to(encoded_len))?
     io.flush()?
     Ok(written)
+
+# The valid copy to keep when one is lost or torn. A device error is never
+# treated as a lost copy: the caller cannot repair a device it cannot read.
+# Err(NoValidHeader) when neither copy parses, Err(GenerationAmbiguous) when
+# both parse at one generation and disagree.
+fn choose_valid(
+    primary: Result<Header, HeaderError>,
+    backup: Result<Header, HeaderError>
+) -> Result<Header, HeaderError>
+    let kept: Option<Header> = valid_copy(primary)?
+    let other: Option<Header> = valid_copy(backup)?
+    match kept
+        Some(p) =>
+            match other
+                Some(b) => newer_header(@p, @b)
+                None => Ok(p)
+        None =>
+            match other
+                Some(b) => Ok(b)
+                None => Err(HeaderError.NoValidHeader)
+
+# Repair a lost or torn header copy: read both, keep the newer valid one,
+# and write it to both copies at the next generation. Ok is the header as
+# rewritten. This is the recovery path when the primary region was damaged
+# and only the backup still parses.
+#
+# Err(NoValidHeader) when neither copy parses; Err(GenerationAmbiguous) when
+# they disagree at one generation; Err(Io) when the device refuses a read or
+# write, and then the copy not yet written still holds its previous record.
+pub fn headers_restore<T: HeaderIo>(io: @&T) -> Result<Header, HeaderError>
+    let device_sectors: u64 = io.device_sectors()
+    let sector_bytes: u32 = io.sector_bytes()
+    let primary = read_copy(io, HeaderCopy.Primary, device_sectors, sector_bytes)
+    let backup = read_copy(io, HeaderCopy.Backup, device_sectors, sector_bytes)
+    let chosen: Header = choose_valid(primary, backup)?
+    headers_write(io, @chosen)

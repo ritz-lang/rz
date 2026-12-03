@@ -146,12 +146,19 @@ kernel all link. The fixed header is 60 bytes, followed by
 | 56 | 2 | keyslot count (at most 8) |
 | 58 | 2 | flags (0) |
 
-A keyslot is its KDF id (2), 16-byte Argon2id salt, memory in KiB, passes
-and lanes (4 each), a 12-byte ChaCha20-Poly1305 nonce, the 32-byte wrapped
-master key and its 16-byte tag. The tag's associated data is the slot
-index, cipher id, KDF id, payload first sector and sector count, and the
-volume UUID, in that order, so an edited field makes the unwrap fail rather
-than producing a key.
+A keyslot is its KDF id (2; 0 marks an empty slot), 16-byte Argon2id
+salt, memory in KiB, passes and lanes (4 each), a 12-byte
+ChaCha20-Poly1305 nonce, the 32-byte wrapped master key and its 16-byte
+tag. The tag's associated data is the slot index, cipher id, KDF id,
+payload first sector and sector count, and the volume UUID, in that order,
+so an edited field makes the unwrap fail rather than producing a key.
+
+Because the tag binds the slot index, a live slot never moves. Removing a
+credential empties its slot instead of shifting the ones after it, and a
+later credential reuses the free index; trailing empty slots are dropped
+from the count so the header keeps its smallest size. Removing the last
+remaining credential is refused: a volume with no credential cannot be
+unlocked, and the data would be lost.
 
 ## Cipher
 
