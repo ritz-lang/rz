@@ -26,6 +26,9 @@ Cryptosec is also used by Goliath (content-addressable filesystem) for SHA-256 c
 - P-256/ECDSA (for TLS compatibility)
 - P-384/ECDSA verification (X.509 chains through P-384 CAs, TLS CertificateVerify)
 - Full TLS 1.3 handshake support
+- Full-disk-encryption header and keyslot codec (`fde_header`): the primary
+  and backup volume header, Argon2id slot parameters, and the
+  ChaCha20-Poly1305 wrap whose associated data binds the volume identity
 - Certificate validation
 - Constant-time implementations (side-channel resistant)
 - No C dependencies - pure Ritz
@@ -40,7 +43,7 @@ Cryptosec is also used by Goliath (content-addressable filesystem) for SHA-256 c
 # Build from source (run from the monorepo root; `rz` sets RITZ_PATH itself)
 ./rz build cryptosec
 
-# Run the test suite (1031 [[test]] functions; takes several minutes)
+# Run the test suite (takes several minutes)
 ./rz test cryptosec
 ```
 
@@ -101,8 +104,8 @@ match secret.diffie_hellman(@peer)
 **Active development** - `./rz build cryptosec` is green. AES-GCM,
 ChaCha20-Poly1305, X25519, Ed25519, P-256, SHA-2, HMAC and the TLS 1.3 handshake
 all have implementations in `lib/` with tests — this README described them as
-"in progress" long after they landed. 1031 `[[test]]` functions are present; run
-`./rz test cryptosec` for the current pass count (it takes several minutes).
+"in progress" long after they landed. Run `./rz test cryptosec` for the
+current count and pass rate (it takes several minutes).
 
 ## License
 

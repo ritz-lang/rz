@@ -1,0 +1,806 @@
+# test/test_fde_header.ritz - the FDE header and keyslot codec.
+#
+# Every case drives production code with bytes the parser would see on a
+# device: a valid record, then the same record with one field edited. The
+# expected error is the one its message names, and the keyslot cases prove
+# the AEAD associated data binds what the design says it binds.
+
+import cryptosec.fde_header
+import cryptosec.mem { mem_eq }
+import ritzlib.endian
+
+# A 512-byte sector device: two 128-sector header regions and 1000 payload
+# sectors.
+const DEVICE_512: u64 = 1256
+const PAYLOAD_512: u64 = 1000
+const SECTOR_512: u32 = 512
+# u64's maximum, the last generation a header can carry.
+const GEN_MAX: u64 = 18446744073709551615
+
+fn sample_uuid() -> [16]u8
+    [
+        0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE,
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF
+    ]
+
+fn other_uuid() -> [16]u8
+    [
+        0xFF, 0xEE, 0xDD, 0xCC, 0xBB, 0xAA, 0x99, 0x88,
+        0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x00
+    ]
+
+fn sample_salt() -> [16]u8
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+
+fn sample_nonce() -> [12]u8
+    [21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
+
+fn sample_kek() -> [32]u8
+    [
+        0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
+        0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4E, 0x4F,
+        0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57,
+        0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E, 0x5F
+    ]
+
+fn other_kek() -> [32]u8
+    [
+        0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7,
+        0xC8, 0xC9, 0xCA, 0xCB, 0xCC, 0xCD, 0xCE, 0xCF,
+        0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7,
+        0xD8, 0xD9, 0xDA, 0xDB, 0xDC, 0xDD, 0xDE, 0xDF
+    ]
+
+fn sample_master() -> [32]u8
+    [
+        0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97,
+        0x98, 0x99, 0x9A, 0x9B, 0x9C, 0x9D, 0x9E, 0x9F,
+        0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7,
+        0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF
+    ]
+
+# The cost the design's default names, which the slot stores and a reader
+# must honour.
+fn sample_params() -> KdfParams
+    match KdfParams.new(65536, 3, 4)
+        Ok(p) => p
+        Err(_) => KdfParams.new(1, 1, 1).unwrap()
+
+fn sample_slot() -> Keyslot
+    Keyslot.new(KdfId.Argon2id, sample_salt(), sample_params(), sample_nonce())
+
+fn sample_header() -> Header
+    Header.format(sample_uuid(), SECTOR_512, PAYLOAD_512,
+                  CipherId.ChaCha20, KdfId.Argon2id).unwrap()
+
+fn sample_sealed(header: @Header) -> Keyslot
+    let master: MasterKey = MasterKey.from_bytes(sample_master())
+    keyslot_seal(sample_kek(), @master, 0, header, @sample_slot()).unwrap()
+
+# A whole header and its slot into `out`; returns the encoded length.
+fn encode_sample(out: [u8]) -> i64
+    let base: Header = sample_header()
+    let header: Header = base.add_slot(sample_slot()).unwrap()
+    header.encode(out).unwrap()
+
+# ============================================================================
+# Round trips
+# ============================================================================
+
+[[test]]
+fn test_fde_header_round_trips_every_field() -> i32
+    let header: Header = sample_header()
+    var buffer: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let n: i64 = header.encode(@buffer).unwrap()
+    assert n == FIXED_HEADER_BYTES, "an empty header is the fixed part"
+    let view: [u8] = @buffer
+    match header_parse(view.to(n), DEVICE_512, SECTOR_512)
+        Ok(parsed) =>
+            assert parsed.cipher() == CipherId.ChaCha20, "cipher"
+            assert parsed.kdf() == KdfId.Argon2id, "KDF"
+            assert parsed.payload_first_sector() == 128, "payload starts after the region"
+            assert parsed.payload_sector_count() == PAYLOAD_512, "payload length"
+            assert parsed.generation() == 0, "a fresh header is generation zero"
+            assert parsed.keyslot_count() == 0, "no slots"
+            assert parsed.flags() == 0, "no flags"
+            let uuid: [16]u8 = parsed.volume_uuid()
+            let expected: [16]u8 = sample_uuid()
+            assert mem_eq(@uuid[0], @expected[0], 16) == 1, "uuid"
+        Err(_) =>
+            assert false, "a header this module wrote parses"
+    0
+
+[[test]]
+fn test_fde_header_round_trips_a_keyslot() -> i32
+    let base: Header = sample_header()
+    let header: Header = base.add_slot(sample_slot()).unwrap()
+    var buffer: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let n: i64 = header.encode(@buffer).unwrap()
+    assert n == FIXED_HEADER_BYTES + KEYSLOT_BYTES, "one slot after the fixed part"
+    let view: [u8] = @buffer
+    match header_parse(view.to(n), DEVICE_512, SECTOR_512)
+        Ok(parsed) =>
+            assert parsed.keyslot_count() == 1, "one slot"
+            match parsed.slot(0)
+                Some(slot) =>
+                    assert slot.kdf() == KdfId.Argon2id, "KDF id"
+                    assert slot.params().memory_kib() == 65536, "memory"
+                    assert slot.params().passes() == 3, "passes"
+                    assert slot.params().lanes() == 4, "lanes"
+                    let salt: [16]u8 = slot.salt()
+                    let nonce: [12]u8 = slot.nonce()
+                    let expected_salt: [16]u8 = sample_salt()
+                    let expected_nonce: [12]u8 = sample_nonce()
+                    assert mem_eq(@salt[0], @expected_salt[0], 16) == 1, "salt"
+                    assert mem_eq(@nonce[0], @expected_nonce[0], 12) == 1, "nonce"
+                None =>
+                    assert false, "slot 0 exists"
+            assert parsed.slot(1).is_none(), "a second slot was not written"
+        Err(_) =>
+            assert false, "a header with a slot parses"
+    0
+
+[[test]]
+fn test_fde_header_accepts_a_4096_byte_sector_device() -> i32
+    match Header.format(sample_uuid(), 4096, 100, CipherId.ChaCha20, KdfId.Argon2id)
+        Ok(header) =>
+            assert header.payload_first_sector() == 16, "64 KiB is 16 sectors of 4 KiB"
+            var buffer: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+            let n: i64 = header.encode(@buffer).unwrap()
+            let view: [u8] = @buffer
+            match header_parse(view.to(n), 132, 4096)
+                Ok(parsed) =>
+                    assert parsed.payload_sector_count() == 100, "payload"
+                Err(_) =>
+                    assert false, "a 4 KiB device parses"
+        Err(_) =>
+            assert false, "4096 divides the region"
+    0
+
+# ============================================================================
+# Structural refusals
+# ============================================================================
+
+[[test]]
+fn test_fde_header_refuses_a_short_buffer() -> i32
+    var buffer: [FIXED_HEADER_BYTES]u8 = [0; FIXED_HEADER_BYTES]
+    let view: [u8] = @buffer
+    match header_parse(view.to(FIXED_HEADER_BYTES - 1), DEVICE_512, SECTOR_512)
+        Err(e) =>
+            assert e.message().eq("buffer too short"), "short buffer"
+        Ok(_) =>
+            assert false, "59 bytes is not a header"
+    0
+
+[[test]]
+fn test_fde_header_encode_refuses_a_short_buffer() -> i32
+    let header: Header = sample_header()
+    var buffer: [FIXED_HEADER_BYTES - 1]u8 = [0; FIXED_HEADER_BYTES - 1]
+    match header.encode(@buffer)
+        Err(e) =>
+            assert e.message().eq("buffer too short"), "one byte short"
+        Ok(_) =>
+            assert false, "a header needs the fixed part"
+    0
+
+[[test]]
+fn test_fde_header_refuses_a_bad_magic() -> i32
+    var buffer: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let n: i64 = encode_sample(@buffer)
+    buffer[0] = 0x00
+    let view: [u8] = @buffer
+    match header_parse(view.to(n), DEVICE_512, SECTOR_512)
+        Err(e) =>
+            assert e.message().eq("bad magic"), "bad magic"
+        Ok(_) =>
+            assert false, "a header without the magic is refused"
+    0
+
+[[test]]
+fn test_fde_header_refuses_a_future_version() -> i32
+    var buffer: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let n: i64 = encode_sample(@buffer)
+    endian_write_u16_be(@buffer, 8, 2)
+    let view: [u8] = @buffer
+    match header_parse(view.to(n), DEVICE_512, SECTOR_512)
+        Err(e) =>
+            assert e.message().eq("unsupported version"), "version 2"
+        Ok(_) =>
+            assert false, "a version this module does not write is refused"
+    0
+
+[[test]]
+fn test_fde_header_refuses_a_size_that_disagrees_with_the_slots() -> i32
+    var buffer: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let n: i64 = encode_sample(@buffer)
+    endian_write_u16_be(@buffer, 10, (FIXED_HEADER_BYTES + 2 * KEYSLOT_BYTES) as u16)
+    let view: [u8] = @buffer
+    match header_parse(view.to(n), DEVICE_512, SECTOR_512)
+        Err(e) =>
+            assert e.message().eq("bad header size"), "size says two slots, count says one"
+        Ok(_) =>
+            assert false, "the size must be the fixed part plus the slots"
+    0
+
+[[test]]
+fn test_fde_header_refuses_an_unknown_cipher() -> i32
+    var buffer: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let n: i64 = encode_sample(@buffer)
+    endian_write_u16_be(@buffer, 12, 2)
+    let view: [u8] = @buffer
+    match header_parse(view.to(n), DEVICE_512, SECTOR_512)
+        Err(e) =>
+            assert e.message().eq("unknown cipher"), "cipher id 2"
+        Ok(_) =>
+            assert false, "an unknown cipher is refused, not guessed"
+    0
+
+[[test]]
+fn test_fde_header_refuses_an_unknown_kdf() -> i32
+    var buffer: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let n: i64 = encode_sample(@buffer)
+    endian_write_u16_be(@buffer, 14, 9)
+    let view: [u8] = @buffer
+    match header_parse(view.to(n), DEVICE_512, SECTOR_512)
+        Err(e) =>
+            assert e.message().eq("unknown KDF"), "KDF id 9"
+        Ok(_) =>
+            assert false, "an unknown KDF is refused"
+    0
+
+[[test]]
+fn test_fde_header_refuses_unknown_flags() -> i32
+    var buffer: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let n: i64 = encode_sample(@buffer)
+    endian_write_u16_be(@buffer, 58, 1)
+    let view: [u8] = @buffer
+    match header_parse(view.to(n), DEVICE_512, SECTOR_512)
+        Err(e) =>
+            assert e.message().eq("unknown flags"), "flag bit 0"
+        Ok(_) =>
+            assert false, "a flag v1 does not define is refused"
+    0
+
+[[test]]
+fn test_fde_header_refuses_too_many_keyslots() -> i32
+    var buffer: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let n: i64 = encode_sample(@buffer)
+    endian_write_u16_be(@buffer, 56, 9)
+    let view: [u8] = @buffer
+    match header_parse(view.to(n), DEVICE_512, SECTOR_512)
+        Err(e) =>
+            assert e.message().eq("too many keyslots"), "nine slots"
+        Ok(_) =>
+            assert false, "a count past MAX_KEYSLOTS is refused before any read"
+    0
+
+[[test]]
+fn test_fde_header_refuses_a_slot_with_zero_kdf_params() -> i32
+    var buffer: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let n: i64 = encode_sample(@buffer)
+    endian_write_u32_be(@buffer, FIXED_HEADER_BYTES + 18, 0)
+    let view: [u8] = @buffer
+    match header_parse(view.to(n), DEVICE_512, SECTOR_512)
+        Err(e) =>
+            assert e.message().eq("bad KDF parameters"), "zero memory"
+        Ok(_) =>
+            assert false, "a slot whose KDF cost is zero is refused"
+    0
+
+[[test]]
+fn test_fde_header_refuses_a_slot_with_a_cost_past_the_budget() -> i32
+    var buffer: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let n: i64 = encode_sample(@buffer)
+    endian_write_u32_be(@buffer, FIXED_HEADER_BYTES + 18, MAX_KDF_MEMORY_KIB + 1)
+    let view: [u8] = @buffer
+    match header_parse(view.to(n), DEVICE_512, SECTOR_512)
+        Err(e) =>
+            assert e.message().eq("bad KDF parameters"), "an edited working set"
+        Ok(_) =>
+            assert false, "a header cannot choose the working set"
+    0
+
+[[test]]
+fn test_fde_kdf_params_refuse_a_cost_past_the_budget() -> i32
+    match KdfParams.new(MAX_KDF_MEMORY_KIB + 1, 3, 4)
+        Err(e) =>
+            assert e.message().eq("bad KDF parameters"), "memory past the budget"
+        Ok(_) =>
+            assert false, "a keyslot cannot ask for an unbounded working set"
+    match KdfParams.new(65536, MAX_KDF_PASSES + 1, 4)
+        Err(e) =>
+            assert e.message().eq("bad KDF parameters"), "passes past the budget"
+        Ok(_) =>
+            assert false, "a keyslot cannot ask for unbounded passes"
+    match KdfParams.new(65536, 3, MAX_KDF_LANES + 1)
+        Err(e) =>
+            assert e.message().eq("bad KDF parameters"), "lanes past the budget"
+        Ok(_) =>
+            assert false, "a keyslot cannot ask for unbounded lanes"
+    0
+
+# ============================================================================
+# Geometry against the device
+# ============================================================================
+
+[[test]]
+fn test_fde_header_refuses_a_payload_on_the_wrong_sector() -> i32
+    var buffer: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let n: i64 = encode_sample(@buffer)
+    endian_write_u64_be(@buffer, 16, 1)
+    let view: [u8] = @buffer
+    match header_parse(view.to(n), DEVICE_512, SECTOR_512)
+        Err(e) =>
+            assert e.message().eq("payload start mismatch"), "first sector 1"
+        Ok(_) =>
+            assert false, "the payload must start after the primary region"
+    0
+
+[[test]]
+fn test_fde_header_refuses_a_payload_past_the_device() -> i32
+    var buffer: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let n: i64 = encode_sample(@buffer)
+    endian_write_u64_be(@buffer, 24, PAYLOAD_512 + 1)
+    let view: [u8] = @buffer
+    match header_parse(view.to(n), DEVICE_512, SECTOR_512)
+        Err(e) =>
+            assert e.message().eq("device too small"), "one sector too many"
+        Ok(_) =>
+            assert false, "a payload longer than the device is refused"
+    0
+
+[[test]]
+fn test_fde_header_refuses_an_empty_payload() -> i32
+    var buffer: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let n: i64 = encode_sample(@buffer)
+    endian_write_u64_be(@buffer, 24, 0)
+    let view: [u8] = @buffer
+    match header_parse(view.to(n), DEVICE_512, SECTOR_512)
+        Err(e) =>
+            assert e.message().eq("empty payload"), "zero payload sectors"
+        Ok(_) =>
+            assert false, "a volume must have payload"
+    0
+
+[[test]]
+fn test_fde_header_refuses_a_device_with_no_room() -> i32
+    var buffer: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let n: i64 = encode_sample(@buffer)
+    let view: [u8] = @buffer
+    match header_parse(view.to(n), 256, SECTOR_512)
+        Err(e) =>
+            assert e.message().eq("device too small"), "only both regions"
+        Ok(_) =>
+            assert false, "two header regions and no payload is not a volume"
+    0
+
+[[test]]
+fn test_fde_header_refuses_a_sector_size_that_does_not_divide_the_region() -> i32
+    var buffer: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let n: i64 = encode_sample(@buffer)
+    let view: [u8] = @buffer
+    match header_parse(view.to(n), DEVICE_512, 300)
+        Err(e) =>
+            assert e.message().eq("bad sector size"), "65536 / 300"
+        Ok(_) =>
+            assert false, "the region must divide into whole sectors"
+    0
+
+[[test]]
+fn test_fde_header_refuses_a_truncated_header_size() -> i32
+    var buffer: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let n: i64 = encode_sample(@buffer)
+    let view: [u8] = @buffer
+    match header_parse(view.to(n - 1), DEVICE_512, SECTOR_512)
+        Err(e) =>
+            assert e.message().eq("bad header size"), "one byte short"
+        Ok(_) =>
+            assert false, "a buffer shorter than the declared size is refused"
+    0
+
+# ============================================================================
+# Keyslot wrap and the bound associated data
+# ============================================================================
+
+[[test]]
+fn test_fde_keyslot_round_trips_the_master_key() -> i32
+    let header: Header = sample_header()
+    let sealed: Keyslot = sample_sealed(@header)
+    match keyslot_open(sample_kek(), 0, @header, @sealed)
+        Ok(key) =>
+            var out: [32]u8 = [0; 32]
+            match key.copy_to(@out)
+                Ok(_) =>
+                    let master: [32]u8 = sample_master()
+                    assert mem_eq(@out[0], @master[0], 32) == 1, "the master key round-trips"
+                Err(_) =>
+                    assert false, "32 bytes is the right size"
+        Err(_) =>
+            assert false, "the slot opens under the same identity"
+    0
+
+[[test]]
+fn test_fde_keyslot_round_trips_its_sealed_record() -> i32
+    let base: Header = sample_header()
+    let sealed: Keyslot = sample_sealed(@base)
+    let expected_key: [32]u8 = sealed.wrapped_key()
+    let expected_tag: [16]u8 = sealed.tag()
+    let header: Header = base.add_slot(sealed).unwrap()
+    var buffer: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let n: i64 = header.encode(@buffer).unwrap()
+    let view: [u8] = @buffer
+    match header_parse(view.to(n), DEVICE_512, SECTOR_512)
+        Ok(parsed) =>
+            match parsed.slot(0)
+                Some(slot) =>
+                    let wrapped: [32]u8 = slot.wrapped_key()
+                    let tag: [16]u8 = slot.tag()
+                    assert mem_eq(@wrapped[0], @expected_key[0], 32) == 1, "wrapped key"
+                    assert mem_eq(@tag[0], @expected_tag[0], 16) == 1, "tag"
+                None =>
+                    assert false, "the sealed slot was written"
+        Err(_) =>
+            assert false, "the sealed header parses"
+    0
+
+[[test]]
+fn test_fde_keyslot_refuses_a_different_kek() -> i32
+    let header: Header = sample_header()
+    let sealed: Keyslot = sample_sealed(@header)
+    match keyslot_open(other_kek(), 0, @header, @sealed)
+        Err(e) =>
+            assert e.message().eq("keyslot authentication failed"), "wrong KEK"
+        Ok(_) =>
+            assert false, "a wrong KEK unwraps nothing"
+    0
+
+[[test]]
+fn test_fde_keyslot_refuses_the_same_slot_at_another_index() -> i32
+    let header: Header = sample_header()
+    let sealed: Keyslot = sample_sealed(@header)
+    match keyslot_open(sample_kek(), 1, @header, @sealed)
+        Err(e) =>
+            assert e.message().eq("keyslot authentication failed"), "index 1"
+        Ok(_) =>
+            assert false, "the slot index is bound into the tag"
+    0
+
+[[test]]
+fn test_fde_keyslot_refuses_an_edited_volume_uuid() -> i32
+    let sealed_header: Header = sample_header()
+    let sealed: Keyslot = sample_sealed(@sealed_header)
+    let edited: Header = Header.format(other_uuid(), SECTOR_512, PAYLOAD_512,
+                                       CipherId.ChaCha20, KdfId.Argon2id).unwrap()
+    match keyslot_open(sample_kek(), 0, @edited, @sealed)
+        Err(e) =>
+            assert e.message().eq("keyslot authentication failed"), "another uuid"
+        Ok(_) =>
+            assert false, "the volume UUID is bound into the tag"
+    0
+
+[[test]]
+fn test_fde_keyslot_refuses_edited_payload_geometry() -> i32
+    let sealed_header: Header = sample_header()
+    let sealed: Keyslot = sample_sealed(@sealed_header)
+    let edited: Header = Header.format(sample_uuid(), SECTOR_512, PAYLOAD_512 + 1,
+                                       CipherId.ChaCha20, KdfId.Argon2id).unwrap()
+    match keyslot_open(sample_kek(), 0, @edited, @sealed)
+        Err(e) =>
+            assert e.message().eq("keyslot authentication failed"), "another length"
+        Ok(_) =>
+            assert false, "the payload geometry is bound into the tag"
+    0
+
+[[test]]
+fn test_fde_keyslot_refuses_an_edited_wrapped_key() -> i32
+    let base: Header = sample_header()
+    let sealed: Keyslot = sample_sealed(@base)
+    let header: Header = base.add_slot(sealed).unwrap()
+    var buffer: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let n: i64 = header.encode(@buffer).unwrap()
+    buffer[FIXED_HEADER_BYTES + 42] = buffer[FIXED_HEADER_BYTES + 42] ^ 1
+    let view: [u8] = @buffer
+    match header_parse(view.to(n), DEVICE_512, SECTOR_512)
+        Ok(parsed) =>
+            match parsed.slot(0)
+                Some(slot) =>
+                    match keyslot_open(sample_kek(), 0, @parsed, @slot)
+                        Err(e) =>
+                            let message = e.message()
+                            assert message.eq("keyslot authentication failed"), "flipped key byte"
+                        Ok(_) =>
+                            assert false, "a flipped ciphertext byte fails the tag"
+                None =>
+                    assert false, "the slot was written"
+        Err(_) =>
+            assert false, "the edited header still parses; the tag is what refuses"
+    0
+
+[[test]]
+fn test_fde_keyslot_refuses_an_index_outside_the_layout() -> i32
+    let header: Header = sample_header()
+    let slot: Keyslot = sample_slot()
+    let master: MasterKey = MasterKey.from_bytes(sample_master())
+    match keyslot_seal(sample_kek(), @master, MAX_KEYSLOTS, @header, @slot)
+        Err(e) =>
+            assert e.message().eq("slot index out of range"), "index MAX_KEYSLOTS"
+        Ok(_) =>
+            assert false, "the layout has eight slots"
+    0
+
+[[test]]
+fn test_fde_master_key_copy_requires_32_bytes() -> i32
+    let header: Header = sample_header()
+    let sealed: Keyslot = sample_sealed(@header)
+    match keyslot_open(sample_kek(), 0, @header, @sealed)
+        Ok(key) =>
+            var short: [16]u8 = [0; 16]
+            match key.copy_to(@short)
+                Err(e) =>
+                    assert e.message().eq("buffer too short"), "16 is not 32"
+                Ok(_) =>
+                    assert false, "a short destination is refused"
+        Err(_) =>
+            assert false, "the slot opens"
+    0
+
+# ============================================================================
+# Attach
+# ============================================================================
+
+[[test]]
+fn test_fde_attach_takes_the_newer_generation() -> i32
+    let older: Header = sample_header()
+    let base: Header = sample_header()
+    let newer: Header = base.add_slot(sample_slot()).unwrap()
+    var primary: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    var backup: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let pn: i64 = older.encode(@primary).unwrap()
+    let bn: i64 = newer.encode(@backup).unwrap()
+    endian_write_u64_be(@primary, 48, 1)
+    endian_write_u64_be(@backup, 48, 2)
+    let pview: [u8] = @primary
+    let bview: [u8] = @backup
+    match headers_attach(pview.to(pn), bview.to(bn), DEVICE_512, SECTOR_512)
+        Ok(chosen) =>
+            assert chosen.generation() == 2, "the newer copy wins"
+            assert chosen.keyslot_count() == 1, "and it is the backup's header"
+        Err(_) =>
+            assert false, "one copy is newer and valid"
+    0
+
+[[test]]
+fn test_fde_attach_falls_back_from_a_torn_primary() -> i32
+    let header: Header = sample_header()
+    var primary: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    var backup: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let bn: i64 = header.encode(@backup).unwrap()
+    endian_write_u64_be(@backup, 48, 7)
+    let pview: [u8] = @primary
+    let bview: [u8] = @backup
+    match headers_attach(pview.to(FIXED_HEADER_BYTES), bview.to(bn), DEVICE_512, SECTOR_512)
+        Ok(chosen) =>
+            assert chosen.generation() == 7, "the valid backup is used"
+        Err(_) =>
+            assert false, "a torn primary does not stop the mount"
+    0
+
+[[test]]
+fn test_fde_attach_refuses_two_torn_copies() -> i32
+    var primary: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    var backup: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let pview: [u8] = @primary
+    let bview: [u8] = @backup
+    match headers_attach(pview.to(FIXED_HEADER_BYTES), bview.to(FIXED_HEADER_BYTES),
+                         DEVICE_512, SECTOR_512)
+        Err(e) =>
+            assert e.message().eq("no valid header"), "two zeroed copies"
+        Ok(_) =>
+            assert false, "a volume with no header cannot attach"
+    0
+
+[[test]]
+fn test_fde_attach_refuses_one_generation_with_two_contents() -> i32
+    let first: Header = sample_header()
+    let second: Header = Header.format(other_uuid(), SECTOR_512, PAYLOAD_512,
+                                       CipherId.ChaCha20, KdfId.Argon2id).unwrap()
+    var primary: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    var backup: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let pn: i64 = first.encode(@primary).unwrap()
+    let bn: i64 = second.encode(@backup).unwrap()
+    endian_write_u64_be(@primary, 48, 3)
+    endian_write_u64_be(@backup, 48, 3)
+    let pview: [u8] = @primary
+    let bview: [u8] = @backup
+    match headers_attach(pview.to(pn), bview.to(bn), DEVICE_512, SECTOR_512)
+        Err(e) =>
+            assert e.message().eq("ambiguous generation"), "two different copies, one generation"
+        Ok(_) =>
+            assert false, "one generation cannot name two records"
+    0
+
+[[test]]
+fn test_fde_attach_accepts_two_identical_copies() -> i32
+    let header: Header = sample_header()
+    var primary: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    var backup: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let pn: i64 = header.encode(@primary).unwrap()
+    let bn: i64 = header.encode(@backup).unwrap()
+    endian_write_u64_be(@primary, 48, 4)
+    endian_write_u64_be(@backup, 48, 4)
+    let pview: [u8] = @primary
+    let bview: [u8] = @backup
+    match headers_attach(pview.to(pn), bview.to(bn), DEVICE_512, SECTOR_512)
+        Ok(chosen) =>
+            assert chosen.generation() == 4, "identical copies are one record"
+        Err(_) =>
+            assert false, "identical copies attach"
+    0
+
+# ============================================================================
+# Double-buffered write
+# ============================================================================
+
+struct FakeIo
+    device: u64
+    sector: u32
+    primary: [HEADER_MAX_BYTES]u8
+    backup: [HEADER_MAX_BYTES]u8
+    primary_len: i64
+    backup_len: i64
+    order: [8]u8          # 1 for primary, 2 for backup, in write order
+    writes: i64
+    flushes: i64
+    fail_read: bool
+    fail_write: bool
+
+impl HeaderIo for FakeIo
+    fn device_sectors(self: @FakeIo) -> u64
+        self.device
+
+    fn sector_bytes(self: @FakeIo) -> u32
+        self.sector
+
+    fn read_header(self: @&FakeIo, copy: HeaderCopy, out: [u8]) -> Result<i64, HeaderError>
+        if self.fail_read
+            return Err(HeaderError.Io)
+        match copy
+            HeaderCopy.Primary =>
+                var n: i64 = self.primary_len
+                if n > out.len
+                    n = out.len
+                for i in 0..n
+                    out[i] = self.primary[i]
+                Ok(n)
+            HeaderCopy.Backup =>
+                var n: i64 = self.backup_len
+                if n > out.len
+                    n = out.len
+                for i in 0..n
+                    out[i] = self.backup[i]
+                Ok(n)
+
+    fn write_header(self: @&FakeIo, copy: HeaderCopy, data: [u8]) -> Result<(), HeaderError>
+        if self.fail_write
+            return Err(HeaderError.Io)
+        match copy
+            HeaderCopy.Primary =>
+                for i in 0..data.len
+                    self.primary[i] = data[i]
+                self.primary_len = data.len
+                self.order[self.writes] = 1
+            HeaderCopy.Backup =>
+                for i in 0..data.len
+                    self.backup[i] = data[i]
+                self.backup_len = data.len
+                self.order[self.writes] = 2
+        self.writes += 1
+        Ok(())
+
+    fn flush(self: @&FakeIo) -> Result<(), HeaderError>
+        self.flushes += 1
+        Ok(())
+
+# A whole header at `generation`, padded to the buffer with zeros.
+fn encoded_at(header: @Header, generation: u64) -> [HEADER_MAX_BYTES]u8
+    var buffer: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let n: i64 = header.encode(@buffer).unwrap()
+    endian_write_u64_be(@buffer, 48, generation)
+    buffer
+
+[[test]]
+fn test_fde_headers_write_puts_the_spare_copy_first() -> i32
+    var io: FakeIo = FakeIo { device: DEVICE_512, sector: SECTOR_512 }
+    let header: Header = sample_header()
+    match headers_write(@&io, @header)
+        Ok(written) =>
+            assert written.generation() == 1, "a fresh volume starts at generation 1"
+            assert io.writes == 2, "both copies are written"
+            assert io.flushes == 2, "each copy is durable before the next"
+            assert io.order[0] == 2, "the backup is the spare"
+            assert io.order[1] == 1, "the primary is updated second"
+            assert io.primary_len == FIXED_HEADER_BYTES, "an empty header's length"
+            let plen: i64 = io.primary_len
+            let blen: i64 = io.backup_len
+            let pview: [u8] = @io.primary
+            let bview: [u8] = @io.backup
+            match headers_attach(pview.to(plen), bview.to(blen), DEVICE_512, SECTOR_512)
+                Ok(attached) =>
+                    assert attached.generation() == 1, "both copies carry it"
+                Err(_) =>
+                    assert false, "the written pair attaches"
+        Err(_) =>
+            assert false, "a working device accepts the write"
+    0
+
+[[test]]
+fn test_fde_headers_write_updates_the_copy_the_backup_is_newer_in() -> i32
+    var io: FakeIo = FakeIo { device: DEVICE_512, sector: SECTOR_512 }
+    let base: Header = sample_header()
+    let header: Header = base.add_slot(sample_slot()).unwrap()
+    io.primary = encoded_at(@header, 1)
+    io.primary_len = HEADER_MAX_BYTES
+    io.backup = encoded_at(@header, 2)
+    io.backup_len = HEADER_MAX_BYTES
+    match headers_write(@&io, @header)
+        Ok(written) =>
+            assert written.generation() == 3, "one past the newest"
+            assert io.order[0] == 1, "the primary is the spare when the backup is newer"
+            assert io.order[1] == 2, "the backup is updated second"
+        Err(_) =>
+            assert false, "the device accepts the write"
+    0
+
+[[test]]
+fn test_fde_headers_write_refuses_an_exhausted_generation() -> i32
+    var io: FakeIo = FakeIo { device: DEVICE_512, sector: SECTOR_512 }
+    let header: Header = sample_header()
+    io.primary = encoded_at(@header, GEN_MAX)
+    io.primary_len = HEADER_MAX_BYTES
+    match headers_write(@&io, @header)
+        Err(e) =>
+            assert e.message().eq("generation exhausted"), "the last generation"
+            assert io.writes == 0, "nothing is written"
+        Ok(_) =>
+            assert false, "the counter cannot pass u64's maximum"
+    0
+
+[[test]]
+fn test_fde_headers_write_reports_a_device_failure() -> i32
+    var io: FakeIo = FakeIo { device: DEVICE_512, sector: SECTOR_512 }
+    io.fail_write = true
+    let header: Header = sample_header()
+    match headers_write(@&io, @header)
+        Err(e) =>
+            assert e.message().eq("header I/O failed"), "the device refused"
+        Ok(_) =>
+            assert false, "a refused write is an error, not silence"
+    0
+
+[[test]]
+fn test_fde_headers_write_reports_a_read_failure() -> i32
+    var io: FakeIo = FakeIo { device: DEVICE_512, sector: SECTOR_512 }
+    io.fail_read = true
+    let header: Header = sample_header()
+    match headers_write(@&io, @header)
+        Err(e) =>
+            assert e.message().eq("header I/O failed"), "the device refused the read"
+            assert io.writes == 0, "nothing is written before the read succeeds"
+        Ok(_) =>
+            assert false, "a refused read is an error, not a format"
+    0
+
+[[test]]
+fn test_fde_headers_write_fills_a_torn_primary_first() -> i32
+    var io: FakeIo = FakeIo { device: DEVICE_512, sector: SECTOR_512 }
+    let header: Header = sample_header()
+    io.backup = encoded_at(@header, 5)
+    io.backup_len = HEADER_MAX_BYTES
+    match headers_write(@&io, @header)
+        Ok(written) =>
+            assert written.generation() == 6, "one past the valid backup"
+            assert io.order[0] == 1, "the primary is the spare when the backup is valid"
+            assert io.order[1] == 2, "the valid backup is updated second"
+        Err(_) =>
+            assert false, "the device accepts the write"
+    0
