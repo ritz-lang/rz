@@ -1,0 +1,163 @@
+# test/support/handoff: a capability table a hand-off test can fail on purpose.
+#
+# The fake kernel holds a capability table per process and answers Err(Perm)
+# to a send on a handle that has been revoked, so "no revoked handle is still
+# usable" is an assertion, not a comment. The builders put the broker in the
+# greeter or in the attached session and register every handle those clients
+# hold.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import protocol.event { SessionStateEvent }
+import session.handoff { Authority, Broker, Role, begin_session, session_ready }
+
+pub const PRISMD_PID: u32 = 1
+pub const CONTROL: u64 = 9000
+pub const GREETER_PID: u32 = 10
+pub const WM_PID: u32 = 20
+pub const TERM_PID: u32 = 21
+pub const LAUNCHER_PID: u32 = 22
+
+# A capability a process held, and whether it is still live.
+struct Held
+    pid: u32
+    handle: CapHandle
+    live: bool
+
+# One event a send delivered.
+struct Deliver
+    pid: u32
+    handle: CapHandle
+    attached: bool
+
+# The kernel's capability table and channel delivery, under test control.
+pub struct FakeAuthority
+    held: Vec<Held>
+    delivered: Vec<Deliver>
+    refuse_revoke: bool
+    refuse_send: bool
+
+impl FakeAuthority
+    pub fn new() -> FakeAuthority
+        FakeAuthority {
+            held: vec_new<Held>(),
+            delivered: vec_new<Deliver>(),
+            refuse_revoke: false,
+            refuse_send: false,
+        }
+
+    # `pid` now holds `handle`, as after a grant at spawn.
+    pub fn grant(self: @&FakeAuthority, pid: u32, handle: CapHandle)
+        let _pushed: bool = self.held.push(Held { pid: pid, handle: handle, live: true })
+
+    # True while `pid` may still send on `handle`.
+    pub fn is_live(self: @FakeAuthority, pid: u32, handle: CapHandle) -> bool
+        for i in 0..self.held.len()
+            let h: Held = self.held.get(i)
+            if h.pid == pid and h.handle.packed() == handle.packed()
+                return h.live
+        false
+
+    # How many capabilities the table still holds.
+    pub fn live_count(self: @FakeAuthority) -> i64
+        var n: i64 = 0
+        for i in 0..self.held.len()
+            if self.held.get(i).live
+                n += 1
+        n
+
+    # How many display events the kernel delivered.
+    pub fn deliver_count(self: @FakeAuthority) -> i64
+        self.delivered.len()
+
+    # The attachment flag of the latest display event, if any.
+    pub fn last_attached(self: @FakeAuthority) -> Option<bool>
+        if self.delivered.len() == 0
+            return None
+        Some(self.delivered.get(self.delivered.len() - 1).attached)
+
+    # Make every revoke fail, as a capability broker that lost its table.
+    pub fn set_refuse_revoke(self: @&FakeAuthority)
+        self.refuse_revoke = true
+
+    # Make every send fail, as a display connection prismd cannot reach.
+    pub fn set_refuse_send(self: @&FakeAuthority)
+        self.refuse_send = true
+
+impl Authority for FakeAuthority
+    fn revoke(self: @&FakeAuthority, pid: u32, handle: CapHandle) -> Result<(), Errno>
+        if self.refuse_revoke
+            return Err(Errno.Io)
+        for i in 0..self.held.len()
+            let h: *Held = self.held.get_ptr(i)
+            if h.pid == pid and h.handle.packed() == handle.packed()
+                h.live = false
+                return Ok(())
+        # Revocation is idempotent: a handle already gone is Ok.
+        Ok(())
+
+    fn send(
+        self: @&FakeAuthority,
+        pid: u32,
+        handle: CapHandle,
+        event: SessionStateEvent
+    ) -> Result<(), Errno>
+        if self.refuse_send
+            return Err(Errno.Io)
+        for i in 0..self.held.len()
+            let h: Held = self.held.get(i)
+            if h.pid == pid and h.handle.packed() == handle.packed()
+                if not h.live
+                    return Err(Errno.Perm)
+                let _pushed: bool = self.delivered.push(Deliver {
+                    pid: pid,
+                    handle: handle,
+                    attached: event.is_attached(),
+                })
+                return Ok(())
+        Err(Errno.Perm)
+
+pub fn h(packed: u64) -> CapHandle
+    CapHandle.from_packed(packed)
+
+pub fn control() -> CapHandle
+    CapHandle.from_packed(CONTROL)
+
+pub fn new_broker() -> Broker
+    Broker.new(PRISMD_PID, control())
+
+# A kernel with prism-session's control connection to prismd live.
+pub fn new_authority() -> FakeAuthority
+    var k: FakeAuthority = FakeAuthority.new()
+    k.grant(PRISMD_PID, control())
+    k
+
+# Broker at the greeter, with the greeter's connection and two buffers.
+[[test_helper]]
+pub fn greet(b: @&Broker, k: @&FakeAuthority)
+    assert b.attach(GREETER_PID, Role.Greeter, h(GREETER_PID)).is_ok(), "the greeter attaches"
+    assert b.grant_buffer(GREETER_PID, h(11)).is_ok(), "the first buffer is granted"
+    assert b.grant_buffer(GREETER_PID, h(12)).is_ok(), "the second buffer is granted"
+    k.grant(GREETER_PID, h(GREETER_PID))
+    k.grant(GREETER_PID, h(11))
+    k.grant(GREETER_PID, h(12))
+
+# Broker with the greeter revoked and the whole bundle registered, attached.
+[[test_helper]]
+pub fn logged_in(b: @&Broker, k: @&FakeAuthority)
+    greet(b, k)
+    assert begin_session(b, k).is_ok(), "the login begins"
+    k.grant(WM_PID, h(WM_PID))
+    k.grant(TERM_PID, h(TERM_PID))
+    k.grant(LAUNCHER_PID, h(LAUNCHER_PID))
+    assert b.attach(WM_PID, Role.WindowManager, h(WM_PID)).is_ok(), "the WM attaches"
+    assert b.attach(TERM_PID, Role.Terminal, h(TERM_PID)).is_ok(), "the terminal attaches"
+    assert b.attach(LAUNCHER_PID, Role.Launcher, h(LAUNCHER_PID)).is_ok(), "the launcher attaches"
+    assert session_ready(b, k).is_ok(), "the session is ready"
+    assert k.is_live(WM_PID, h(WM_PID)), "the WM holds its connection"
+    assert k.is_live(TERM_PID, h(TERM_PID)), "the terminal holds its connection"
+    assert k.is_live(LAUNCHER_PID, h(LAUNCHER_PID)), "the launcher holds its connection"

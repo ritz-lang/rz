@@ -1,0 +1,317 @@
+# The upper half of the hand-off: the greeter owns the screen, a login
+# revokes it, and the session bundle becomes the desktop once complete.
+
+import ritzlib.errno { Errno }
+import ritzlib.string { String }
+
+import protocol.event { SessionStateEvent, WindowEvent }
+import session.handoff {
+    Broker, HandoffError, MAX_BUFFERS, Phase, Role, begin_session, session_ready,
+}
+import test.support.handoff {
+    FakeAuthority, GREETER_PID, LAUNCHER_PID, TERM_PID, WM_PID,
+    greet, h, logged_in, new_authority, new_broker,
+}
+
+# ============================================================================
+# The web: SessionState
+# ============================================================================
+
+[[test]]
+fn test_session_state_event_reports_attachment() -> i32
+    assert SessionStateEvent.attached().is_attached(), "a login is attached"
+    assert not SessionStateEvent.detached().is_attached(), "a logout is detached"
+    0
+
+[[test]]
+fn test_session_state_is_a_window_event() -> i32
+    let event: WindowEvent = WindowEvent.SessionState(SessionStateEvent.attached())
+    match event
+        WindowEvent.SessionState(state) =>
+            assert state.is_attached(), "the event carries the state"
+        _ =>
+            assert false, "the event is a session state"
+    0
+
+# ============================================================================
+# Login
+# ============================================================================
+
+[[test]]
+fn test_the_greeter_holds_the_screen_until_a_session_is_attached() -> i32
+    var b: Broker = new_broker()
+    var k: FakeAuthority = new_authority()
+    greet(@&b, @&k)
+    assert b.phase() == Phase.Greeter, "no user session is attached"
+    assert b.client_count() == 1, "the greeter is the only client"
+    assert k.deliver_count() == 0, "prismd is told nothing before the login"
+    0
+
+[[test]]
+fn test_login_revokes_the_greeter_connection_and_buffers() -> i32
+    var b: Broker = new_broker()
+    var k: FakeAuthority = new_authority()
+    greet(@&b, @&k)
+    assert k.is_live(GREETER_PID, h(GREETER_PID)), "the greeter holds its connection"
+    assert begin_session(@&b, @&k).is_ok(), "the login is accepted"
+    assert b.phase() == Phase.Starting, "the session is starting"
+    assert not k.is_live(GREETER_PID, h(GREETER_PID)), "the connection is revoked"
+    assert not k.is_live(GREETER_PID, h(11)), "the first buffer is revoked"
+    assert not k.is_live(GREETER_PID, h(12)), "the second buffer is revoked"
+    assert not b.has_client(GREETER_PID), "the greeter leaves the broker"
+    0
+
+[[test]]
+fn test_a_revoked_greeter_connection_cannot_send() -> i32
+    var b: Broker = new_broker()
+    var k: FakeAuthority = new_authority()
+    greet(@&b, @&k)
+    assert begin_session(@&b, @&k).is_ok(), "the login is accepted"
+    match k.send(GREETER_PID, h(GREETER_PID), SessionStateEvent.attached())
+        Ok(_) =>
+            assert false, "a revoked connection cannot send"
+        Err(e) =>
+            assert e.code() == Errno.Perm.code(), "the send fails with Perm"
+    0
+
+[[test]]
+fn test_the_bundle_becomes_attached_only_when_complete() -> i32
+    var b: Broker = new_broker()
+    var k: FakeAuthority = new_authority()
+    greet(@&b, @&k)
+    assert begin_session(@&b, @&k).is_ok(), "the login is accepted"
+    assert b.attach(WM_PID, Role.WindowManager, h(WM_PID)).is_ok(), "the WM attaches"
+    assert b.attach(TERM_PID, Role.Terminal, h(TERM_PID)).is_ok(), "the terminal attaches"
+    assert b.phase() == Phase.Starting, "a partial bundle is not a session"
+    assert session_ready(@&b, @&k).is_err(), "the session is not ready"
+    assert b.attach(LAUNCHER_PID, Role.Launcher, h(LAUNCHER_PID)).is_ok(), "the launcher attaches"
+    assert session_ready(@&b, @&k).is_ok(), "the session is ready"
+    assert b.phase() == Phase.Attached, "the session is attached"
+    assert k.last_attached().unwrap_or(false), "prismd is told the session is attached"
+    0
+
+[[test]]
+fn test_ready_reports_the_role_the_bundle_is_missing() -> i32
+    var b: Broker = new_broker()
+    var k: FakeAuthority = new_authority()
+    greet(@&b, @&k)
+    assert begin_session(@&b, @&k).is_ok(), "the login is accepted"
+    assert b.attach(WM_PID, Role.WindowManager, h(WM_PID)).is_ok(), "the WM attaches"
+    assert b.attach(TERM_PID, Role.Terminal, h(TERM_PID)).is_ok(), "the terminal attaches"
+    match session_ready(@&b, @&k)
+        Ok(_) =>
+            assert false, "the launcher is missing"
+        Err(e) =>
+            match e
+                MissingRole(role) =>
+                    assert role == Role.Launcher, "the launcher is missing"
+                _ =>
+                    assert false, "a missing role is reported"
+    0
+
+[[test]]
+fn test_login_without_a_greeter_is_refused() -> i32
+    var b: Broker = new_broker()
+    var k: FakeAuthority = new_authority()
+    match begin_session(@&b, @&k)
+        Ok(_) =>
+            assert false, "there is no greeter to revoke"
+        Err(e) =>
+            match e
+                NoGreeter =>
+                    pass
+                _ =>
+                    assert false, "the missing greeter is named"
+    assert b.phase() == Phase.Greeter, "the desktop still greets"
+    0
+
+[[test]]
+fn test_a_failed_revoke_stops_the_login() -> i32
+    var b: Broker = new_broker()
+    var k: FakeAuthority = new_authority()
+    greet(@&b, @&k)
+    k.set_refuse_revoke()
+    match begin_session(@&b, @&k)
+        Ok(_) =>
+            assert false, "the revoke fails"
+        Err(e) =>
+            match e
+                RevokeFailed(_) =>
+                    pass
+                _ =>
+                    assert false, "a revoke failure is reported"
+    assert b.phase() == Phase.Greeter, "the greeter is still the desktop"
+    assert b.has_client(GREETER_PID), "the greeter stays registered"
+    0
+
+[[test]]
+fn test_a_failed_attached_notice_does_not_roll_back_the_session() -> i32
+    var b: Broker = new_broker()
+    var k: FakeAuthority = new_authority()
+    greet(@&b, @&k)
+    assert begin_session(@&b, @&k).is_ok(), "the login is accepted"
+    assert b.attach(WM_PID, Role.WindowManager, h(WM_PID)).is_ok(), "the WM attaches"
+    assert b.attach(TERM_PID, Role.Terminal, h(TERM_PID)).is_ok(), "the terminal attaches"
+    assert b.attach(LAUNCHER_PID, Role.Launcher, h(LAUNCHER_PID)).is_ok(), "the launcher attaches"
+    k.set_refuse_send()
+    match session_ready(@&b, @&k)
+        Ok(_) =>
+            assert false, "the notice fails"
+        Err(e) =>
+            match e
+                NotifyFailed(_) =>
+                    pass
+                _ =>
+                    assert false, "a notice failure is reported"
+    assert b.phase() == Phase.Attached, "the session is up whatever prismd heard"
+    0
+
+# ============================================================================
+# Registration rules
+# ============================================================================
+
+[[test]]
+fn test_attaching_a_session_process_while_greeting_is_refused() -> i32
+    var b: Broker = new_broker()
+    match b.attach(WM_PID, Role.WindowManager, h(WM_PID))
+        Ok(_) =>
+            assert false, "no session may attach while greeter is up"
+        Err(e) =>
+            match e
+                WrongPhase(phase) =>
+                    assert phase == Phase.Greeter, "the phase is named"
+                _ =>
+                    assert false, "the wrong phase is reported"
+    0
+
+[[test]]
+fn test_a_second_greeter_is_refused() -> i32
+    var b: Broker = new_broker()
+    var k: FakeAuthority = new_authority()
+    greet(@&b, @&k)
+    match b.attach(11, Role.Greeter, h(11))
+        Ok(_) =>
+            assert false, "one greeter owns the screen"
+        Err(e) =>
+            match e
+                DuplicateRole(role) =>
+                    assert role == Role.Greeter, "the greeter is named"
+                _ =>
+                    assert false, "the duplicate role is reported"
+    0
+
+[[test]]
+fn test_a_terminal_joins_an_attached_session() -> i32
+    var b: Broker = new_broker()
+    var k: FakeAuthority = new_authority()
+    logged_in(@&b, @&k)
+    assert b.attach(23, Role.Terminal, h(23)).is_ok(), "a second terminal is allowed"
+    assert b.phase() == Phase.Attached, "the session stays attached"
+    assert b.client_count() == 4, "the new terminal joins the desktop"
+    0
+
+[[test]]
+fn test_a_pid_cannot_hold_two_clients() -> i32
+    var b: Broker = new_broker()
+    var k: FakeAuthority = new_authority()
+    greet(@&b, @&k)
+    match b.attach(GREETER_PID, Role.Greeter, h(77))
+        Ok(_) =>
+            assert false, "one pid is one client"
+        Err(e) =>
+            match e
+                DuplicateClient(pid) =>
+                    assert pid == GREETER_PID, "the pid is named"
+                _ =>
+                    assert false, "the duplicate client is reported"
+    0
+
+[[test]]
+fn test_a_buffer_cannot_be_granted_to_an_unknown_client() -> i32
+    var b: Broker = new_broker()
+    match b.grant_buffer(99, h(1))
+        Ok(_) =>
+            assert false, "pid 99 is not a client"
+        Err(e) =>
+            match e
+                UnknownClient(pid) =>
+                    assert pid == 99, "the pid is named"
+                _ =>
+                    assert false, "an unknown client is reported"
+    0
+
+[[test]]
+fn test_the_bundle_has_room_for_each_buffer() -> i32
+    var b: Broker = new_broker()
+    var k: FakeAuthority = new_authority()
+    assert b.attach(GREETER_PID, Role.Greeter, h(GREETER_PID)).is_ok(), "the greeter attaches"
+    for i in 0..MAX_BUFFERS
+        assert b.grant_buffer(GREETER_PID, h(100 + i)).is_ok(), "buffer within the limit"
+    match b.grant_buffer(GREETER_PID, h(200))
+        Ok(_) =>
+            assert false, "the buffer limit is finite"
+        Err(e) =>
+            match e
+                TooManyBuffers(pid) =>
+                    assert pid == GREETER_PID, "the pid is named"
+                _ =>
+                    assert false, "the buffer limit is reported"
+    0
+
+# ============================================================================
+# Errors and names
+# ============================================================================
+
+[[test]]
+fn test_a_handoff_error_describes_the_phase() -> i32
+    let text: String = HandoffError.WrongPhase(Phase.Greeter).describe()
+    assert text.eq("not valid while the desktop is greeting"), "the phase is named"
+    0
+
+[[test]]
+fn test_roles_have_names() -> i32
+    assert Role.Greeter.name().eq("greeter"), "the greeter"
+    assert Role.WindowManager.name().eq("window manager"), "the WM"
+    assert Role.Terminal.name().eq("terminal"), "the terminal"
+    assert Role.Launcher.name().eq("launcher"), "the launcher"
+    0
+
+[[test]]
+fn test_phase_names_say_where_the_desktop_is() -> i32
+    assert Phase.Greeter.name().eq("greeting"), "the greeter is up"
+    assert Phase.Starting.name().eq("starting"), "the bundle is spawning"
+    assert Phase.Attached.name().eq("attached"), "the session is up"
+    0
+
+[[test]]
+fn test_roles_classify_the_session() -> i32
+    assert not Role.Greeter.is_session(), "the greeter is not the user session"
+    assert Role.WindowManager.is_session(), "the WM is the session"
+    assert Role.Terminal.is_session(), "a terminal is the session"
+    assert Role.Launcher.is_session(), "the launcher is the session"
+    assert Role.WindowManager.is_critical(), "a WM crash ends the session"
+    assert not Role.Greeter.is_critical(), "the greeter is handled separately"
+    assert not Role.Terminal.is_critical(), "a terminal dies alone"
+    assert not Role.Launcher.is_critical(), "the launcher dies alone"
+    assert Role.Greeter.is_singleton(), "one greeter"
+    assert Role.WindowManager.is_singleton(), "one WM"
+    assert Role.Launcher.is_singleton(), "one launcher"
+    assert not Role.Terminal.is_singleton(), "terminals multiply"
+    0
+
+[[test]]
+fn test_client_lookups_return_the_registration() -> i32
+    var b: Broker = new_broker()
+    var k: FakeAuthority = new_authority()
+    greet(@&b, @&k)
+    match b.role_of(GREETER_PID)
+        Some(role) =>
+            assert role == Role.Greeter, "the greeter's role"
+        None =>
+            assert false, "the greeter is registered"
+    assert b.pid_of(Role.Greeter).unwrap_or(0) == GREETER_PID, "the greeter's pid"
+    assert b.buffer_count(GREETER_PID).unwrap_or(-1) == 2, "two buffers are held"
+    assert b.role_of(99).is_none(), "an unregistered pid has no role"
+    assert b.pid_of(Role.Terminal).is_none(), "no terminal is registered"
+    assert b.buffer_count(99).is_none(), "an unregistered pid has no buffers"
+    0
