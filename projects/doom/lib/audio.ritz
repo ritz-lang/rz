@@ -1,0 +1,110 @@
+# audio: the pistol lump as 48 kHz stereo PCM for Harland HDA.
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.pcm { pcm_play }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+const HEADER: i64 = 8
+const OUT_RATE: i64 = 48000
+const FRAME_BYTES: i64 = 4
+const ALIGN: i64 = 128
+const MAX_SAMPLES: i64 = 200000
+const MAX_PCM: i64 = 262144
+const SILENCE: i64 = 128
+const DOOM_SOUND: i64 = 3
+
+# Why a weapon lump did not play.
+pub enum AudioError
+    Truncated
+    BadFormat
+    NoMem
+    Device(Errno)
+
+impl AudioError
+    # A short name for the failure. The errno, when there is one, stays in the variant.
+    pub fn describe(self: AudioError) -> StrView
+        match self
+            Truncated => "truncated"
+            BadFormat => "bad format"
+            NoMem => "out of memory"
+            Device(_) => "device"
+
+# Something that accepts one PCM buffer.
+pub trait Speaker
+    fn play(self: @&Self, pcm: [u8]) -> Result<(), AudioError>
+
+# Harland's HD Audio output. On Linux the call is refused: there is no device.
+pub struct Hda
+    on: bool
+
+impl Speaker for Hda
+    fn play(self: @&Hda, pcm: [u8]) -> Result<(), AudioError>
+        if not self.on
+            return Err(AudioError.BadFormat)
+        match pcm_play(pcm)
+            Ok(_) => Ok(())
+            Err(e) => Err(AudioError.Device(e))
+
+fn read_u16(buf: [u8], at: i64) -> i64
+    (buf[at] as i64) | ((buf[at + 1] as i64) << 8)
+
+fn read_u32(buf: [u8], at: i64) -> i64
+    read_u16(buf, at) | (read_u16(buf, at + 2) << 16)
+
+fn sample_at(buf: [u8], count: i64, index: i64) -> i64
+    if index < 0 or index >= count
+        return 0
+    let u: i64 = buf[HEADER + index] as i64
+    (u - SILENCE) * 256
+
+fn push_frame(out: @&Vec<u8>, sample: i64) -> bool
+    var bits: i64 = sample
+    if bits < -32768
+        bits = -32768
+    if bits > 32767
+        bits = 32767
+    if bits < 0
+        bits = bits + 65536
+    let lo: u8 = (bits & 255) as u8
+    let hi: u8 = ((bits >> 8) & 255) as u8
+    out.push(lo) and out.push(hi) and out.push(lo) and out.push(hi)
+
+fn weapon_pcm(lump: [u8]) -> Result<Vec<u8>, AudioError>
+    if lump.len < HEADER
+        return Err(AudioError.Truncated)
+    let format: i64 = read_u16(lump, 0)
+    let rate: i64 = read_u16(lump, 2)
+    let count: i64 = read_u32(lump, 4)
+    if format != DOOM_SOUND or rate <= 0
+        return Err(AudioError.BadFormat)
+    if count <= 0 or count > MAX_SAMPLES
+        return Err(AudioError.BadFormat)
+    if count > lump.len - HEADER
+        return Err(AudioError.Truncated)
+    let frames: i64 = (count * OUT_RATE) / rate
+    if frames <= 0 or frames > MAX_PCM / FRAME_BYTES
+        return Err(AudioError.BadFormat)
+    var out: Vec<u8> = vec_new<u8>()
+    var i: i64 = 0
+    while i < frames
+        let pos: i64 = i * rate
+        let idx: i64 = pos / OUT_RATE
+        let frac: i64 = pos % OUT_RATE
+        let a: i64 = sample_at(lump, count, idx)
+        let b: i64 = sample_at(lump, count, idx + 1)
+        let mixed: i64 = a + ((b - a) * frac) / OUT_RATE
+        if not push_frame(@&out, mixed)
+            return Err(AudioError.NoMem)
+        i += 1
+    let zero: u8 = 0
+    while (out.len % ALIGN) != 0
+        if not out.push(zero)
+            return Err(AudioError.NoMem)
+    Ok(out)
+
+# Resample `lump` (Doom format 3) and play it. The PCM is 48 kHz signed
+# 16-bit stereo, a whole number of 128-byte units.
+pub fn play_weapon<S: Speaker>(speaker: @&S, lump: [u8]) -> Result<(), AudioError>
+    let pcm: Vec<u8> = weapon_pcm(lump)?
+    speaker.play(@pcm)

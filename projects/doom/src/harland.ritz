@@ -1,0 +1,142 @@
+# harland: Freedoom's first map on the Prism framebuffer.
+# The frame is mapped and filled before the wad is read. Keys move, and the
+# picture stays up until the menu's Quit. A missing map keeps that first frame.
+import ritzlib.fd { Fd, fd_stdin }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.input { InputPoll, input_poll }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.strview { StrView }
+import ritzlib.termsession { KeyDecoder, key_decoder }
+import ritzlib.timedread { wait_readable }
+import ritzlib.time { sleep_ms }
+
+import prism.backend.gop { GopMode, PixelOrder }
+import prism.backend.harland_fb { fb_info, fb_map }
+
+import lib.device { hold_event }
+import lib.input { Held, held_none }
+import lib.play { Game, GameKey, Phase, game_from_file, game_key_from, held_or, hold_key }
+import lib.raster { present_nearest }
+
+const VIEW_W: i64 = 320
+const VIEW_H: i64 = 200
+const TIC_MS: i64 = 29
+
+pub fn main(args: Span<StrView>) -> i32
+    let path: StrView = if args.len >= 2 then args[1] else "/share/doom/e1m1.wad"
+    loop
+        match fb_info()
+            Ok(info) =>
+                match GopMode.from_info(@info)
+                    Ok(mode) =>
+                        match fb_map(@mode)
+                            Ok(frame) =>
+                                if frame.len >= mode.pixels()
+                                    return session(mode, frame, path)
+                            Err(_) => pass
+                    Err(_) => pass
+            Err(_) => pass
+        sleep_ms(20)
+
+fn session(mode: GopMode, frame: Span<u32>, path: StrView) -> i32
+    let rgbx: bool = mode.order == PixelOrder.Rgbx
+    let solid: [4]u8 = [8, 8, 8, 255]
+    if not present_nearest(@solid, 1, 1, frame, mode.width, mode.height, mode.stride, rgbx)
+        sleep_ms(20)
+    let fw: i64 = mode.width
+    let fh: i64 = mode.height
+    print("doom: frame {fw}x{fh}\n")
+    match game_from_file(path)
+        Err(_) => wait_for_quit()
+        Ok(loaded) => play(loaded, mode, frame, rgbx)
+
+fn play(loaded: Game, mode: GopMode, frame: Span<u32>, rgbx: bool) -> i32
+    var game: Game = loaded
+    var color: Vec<u8> = vec_zeroed<u8>(VIEW_W * VIEW_H * 4)
+    var sticky: Held = held_none()
+    var decoder: KeyDecoder = key_decoder()
+    let input: Fd = fd_stdin()
+    loop
+        var pulse: Held = held_none()
+        read_device(@&game, @&sticky)
+        read_bytes(@&game, @&decoder, @&pulse, input)
+        if game.phase() == Phase.Quit
+            return 0
+        game.tic(held_or(sticky, pulse))
+        if game.phase() == Phase.Quit
+            return 0
+        if game.draw(span_from_vec<u8>(@color), VIEW_W, VIEW_H)
+            if not present_nearest(span_from_vec<u8>(@color), VIEW_W, VIEW_H, frame, mode.width, mode.height, mode.stride, rgbx)
+                pass
+        sleep_ms(TIC_MS)
+
+# The first frame is already up. Stay until Escape, which is the quit.
+fn wait_for_quit() -> i32
+    var decoder: KeyDecoder = key_decoder()
+    let input: Fd = fd_stdin()
+    var buf: [64]u8
+    let chunk: Span<u8> = @buf
+    loop
+        var leave: bool = false
+        match wait_readable(input.raw(), 50)
+            Ok(ready) =>
+                if ready
+                    match input.read(chunk)
+                        Ok(n) =>
+                            var k: i64 = 0
+                            while k < n
+                                match decoder.feed(chunk[k])
+                                    Some(key) =>
+                                        if game_key_from(key) == GameKey.Escape
+                                            leave = true
+                                    None => pass
+                                k += 1
+                        Err(_) => pass
+            Err(_) => pass
+        if decoder.pending()
+            match decoder.flush()
+                Some(key) =>
+                    if game_key_from(key) == GameKey.Escape
+                        leave = true
+                None => pass
+        if leave
+            return 0
+
+fn read_device(game: @&Game, sticky: @&Held)
+    var n: i64 = 0
+    while n < 32
+        match input_poll()
+            InputPoll.Event(event) =>
+                let which: GameKey = hold_event(sticky, event.kind, event.code, event.value)
+                if event.is_press()
+                    game.on_key(which)
+                n += 1
+            InputPoll.Empty => return
+            InputPoll.NoDevice => return
+
+fn read_bytes(game: @&Game, decoder: @&KeyDecoder, pulse: @&Held, input: Fd)
+    var buf: [256]u8
+    let chunk: Span<u8> = @buf
+    var got: bool = false
+    match wait_readable(input.raw(), 0)
+        Ok(ready) =>
+            if ready
+                match input.read(chunk)
+                    Ok(n) =>
+                        got = n > 0
+                        var k: i64 = 0
+                        while k < n
+                            match decoder.feed(chunk[k])
+                                Some(key) => game.on_key(hold_key(pulse, key))
+                                None => pass
+                            match decoder.take_held()
+                                Some(key) => game.on_key(hold_key(pulse, key))
+                                None => pass
+                            k += 1
+                    Err(_) => pass
+        Err(_) => pass
+    if decoder.pending() and not got
+        match decoder.flush()
+            Some(key) => game.on_key(hold_key(pulse, key))
+            None => pass
+

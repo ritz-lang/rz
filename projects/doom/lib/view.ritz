@@ -1,0 +1,392 @@
+# view: the player's camera as a textured mesh for the Vulkan software device.
+# Floors and ceilings are sector rectangles, walls follow the linedefs, and a
+# monster is a billboard. Health and ammo are a second pass.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.strview { StrView }
+
+import prism.gpu.shaders { VERTEX_SPIRV }
+import prism.gpu.textured { TexVert, TexView, draw_textured, spirv_has }
+
+import lib.sim { World }
+import lib.trig { cos_bam, sin_bam }
+import lib.wad { Actor, Image, Line, Sector, Side, Vertex }
+
+const EYE_Z: f32 = 41.0
+const CLIP_NEAR: f32 = 1.0
+# Clip-Y scale. 1 keeps a ceiling 87 above the eye, 128 ahead, inside NDC.
+# The pixel aspect would push that point past the top of a wide window.
+const VERT_SCALE: f32 = 1.0
+const SPRITE_HALF: f32 = 16.0
+const SPRITE_TALL: f32 = 56.0
+const TEXEL: f32 = 16.0
+const OP_MATRIX: u32 = 145
+const OP_SAMPLE: u32 = 87
+const GLYPH_W: i64 = 5
+const GLYPH_H: i64 = 7
+const ATLAS_W: i64 = 50
+const HUD_WHITE: u8 = 8
+const DIGIT_W: f32 = 5.0
+const DIGIT_H: f32 = 7.0
+const DIGIT_STEP: f32 = 6.0
+
+# OpImageSampleImplicitLod fragment module. The vertex module is Prism's.
+const FRAG_SPIRV: [79]u32 = [
+    0x07230203, 0x00010000, 0x00000000, 0x0000000F, 0x00000000, 0x00020011, 0x00000001, 0x0003000E,
+    0x00000000, 0x00000001, 0x0005000F, 0x00000004, 0x0000000A, 0x6E69616D, 0x00000000, 0x00030010,
+    0x0000000A, 0x00000007, 0x00020013, 0x00000001, 0x00030016, 0x00000002, 0x00000020, 0x00040017,
+    0x00000003, 0x00000002, 0x00000004, 0x00090019, 0x00000004, 0x00000002, 0x00000001, 0x00000000,
+    0x00000000, 0x00000000, 0x00000001, 0x00000000, 0x0003001B, 0x00000005, 0x00000004, 0x00040020,
+    0x00000006, 0x00000000, 0x00000005, 0x00030021, 0x00000007, 0x00000001, 0x0004002B, 0x00000002,
+    0x00000009, 0x00000000, 0x0004003B, 0x00000006, 0x00000008, 0x00000000, 0x00050036, 0x00000001,
+    0x0000000A, 0x00000000, 0x00000007, 0x000200F8, 0x0000000B, 0x0004003D, 0x00000005, 0x0000000C,
+    0x00000008, 0x00070050, 0x00000003, 0x0000000D, 0x00000009, 0x00000009, 0x00000009, 0x00000009,
+    0x00050057, 0x00000003, 0x0000000E, 0x0000000C, 0x0000000D, 0x000100FD, 0x00010038
+]
+
+# 5 by 7 digits. Bit 4 is the left column.
+const DIGIT_BITS: [70]u8 = [
+    0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E,
+    0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E,
+    0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F,
+    0x0E, 0x11, 0x01, 0x06, 0x01, 0x11, 0x0E,
+    0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02,
+    0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E,
+    0x0E, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x0E,
+    0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08,
+    0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E,
+    0x0E, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x0E
+]
+
+struct Box
+    min_x: i64
+    min_y: i64
+    max_x: i64
+    max_y: i64
+    any: bool
+
+fn shaders_ok() -> bool
+    spirv_has(@VERTEX_SPIRV, OP_MATRIX) and spirv_has(@FRAG_SPIRV, OP_SAMPLE)
+
+fn view_mvp(angle: u32, cx: f32, cy: f32, cz: f32) -> [16]f32
+    let s: f32 = (sin_bam(angle) as f32) / 65536.0
+    let c: f32 = (cos_bam(angle) as f32) / 65536.0
+    var m: [16]f32 = [0.0; 16]
+    m[0] = s
+    m[2] = c
+    m[3] = c
+    m[4] = 0.0 - c
+    m[6] = s
+    m[7] = s
+    m[9] = 0.0 - VERT_SCALE
+    m[12] = (0.0 - s) * cx + c * cy
+    m[13] = VERT_SCALE * cz
+    m[14] = (0.0 - c) * cx - s * cy - CLIP_NEAR
+    m[15] = (0.0 - c) * cx - s * cy
+    m
+
+fn hud_mvp(width: f32, height: f32) -> [16]f32
+    var m: [16]f32 = [0.0; 16]
+    m[0] = 2.0 / width
+    m[5] = 2.0 / height
+    m[12] = 0.0 - 1.0
+    m[13] = 0.0 - 1.0
+    m[15] = 1.0
+    m
+
+fn push_tri(verts: @&Vec<TexVert>, a: TexVert, b: TexVert, c: TexVert) -> bool
+    verts.push(a) and verts.push(b) and verts.push(c)
+
+fn push_quad(verts: @&Vec<TexVert>, a: TexVert, b: TexVert, c: TexVert, d: TexVert) -> bool
+    push_tri(verts, a, b, c) and push_tri(verts, a, c, d)
+
+fn same_name(a: [8]u8, b: [8]u8) -> bool
+    var i: i64 = 0
+    while i < 8
+        if a[i] != b[i]
+            return false
+        i += 1
+    true
+
+fn blank_name(n: [8]u8) -> bool
+    var i: i64 = 0
+    while i < 8
+        if n[i] != 0 and n[i] != 32 and n[i] != '-'
+            return false
+        i += 1
+    true
+
+fn name_bytes(text: StrView) -> [8]u8
+    var n: [8]u8 = [0, 0, 0, 0, 0, 0, 0, 0]
+    var i: i64 = 0
+    while i < text.len and i < 8
+        n[i] = text.get(i)
+        i += 1
+    n
+
+fn find_image(world: @World, name: [8]u8) -> i64
+    var i: i64 = 0
+    while i < world.images.len
+        let image: @Image = @world.images[i]
+        if same_name(image.name, name)
+            return i
+        i += 1
+    -1
+
+fn sector_of(world: @World, side: i64) -> i64
+    if side < 0 or side >= world.sides.len
+        return -1
+    let sec: i64 = world.sides.get(side).sector
+    if sec < 0 or sec >= world.sectors.len
+        return -1
+    sec
+
+fn include(box: @&Box, x: i64, y: i64)
+    if not box.any or x < box.min_x
+        box.min_x = x
+    if not box.any or y < box.min_y
+        box.min_y = y
+    if not box.any or x > box.max_x
+        box.max_x = x
+    if not box.any or y > box.max_y
+        box.max_y = y
+    box.any = true
+
+fn bounds_of(world: @World, sector: i64) -> Box
+    var box = Box { min_x: 0, min_y: 0, max_x: 0, max_y: 0, any: false }
+    var i: i64 = 0
+    while i < world.lines.len
+        let line: Line = world.lines.get(i)
+        let front: i64 = sector_of(world, line.side0)
+        let back: i64 = sector_of(world, line.side1)
+        if front == sector or back == sector
+            if line.v1 >= 0 and line.v1 < world.verts.len
+                let v: Vertex = world.verts.get(line.v1)
+                include(@&box, v.x, v.y)
+            if line.v2 >= 0 and line.v2 < world.verts.len
+                let w: Vertex = world.verts.get(line.v2)
+                include(@&box, w.x, w.y)
+        i += 1
+    box
+
+fn push_flat(verts: @&Vec<TexVert>, world: @World, sector: i64, z: f32, name: [8]u8) -> bool
+    let image: i64 = find_image(world, name)
+    if image < 0
+        return true
+    let box: Box = bounds_of(world, sector)
+    if not box.any or box.min_x == box.max_x or box.min_y == box.max_y
+        return true
+    let x0: f32 = box.min_x as f32
+    let y0: f32 = box.min_y as f32
+    let x1: f32 = box.max_x as f32
+    let y1: f32 = box.max_y as f32
+    push_quad(verts, TexVert.new(x0, y0, z, 0.0, 0.0, image), TexVert.new(x1, y0, z, TEXEL, 0.0, image), TexVert.new(x1, y1, z, TEXEL, TEXEL, image), TexVert.new(x0, y1, z, 0.0, TEXEL, image))
+
+fn push_floors(verts: @&Vec<TexVert>, world: @World) -> bool
+    var i: i64 = 0
+    while i < world.sectors.len
+        let sector: Sector = world.sectors.get(i)
+        if not push_flat(verts, world, i, sector.floor_h as f32, sector.floor_tex)
+            return false
+        if sector.ceil_h > sector.floor_h
+            if not push_flat(verts, world, i, sector.ceil_h as f32, sector.ceil_tex)
+                return false
+        i += 1
+    true
+
+fn push_segment(verts: @&Vec<TexVert>, x1: i64, y1: i64, x2: i64, y2: i64, z0: i64, z1: i64, image: i64) -> bool
+    if image < 0 or z1 <= z0
+        return true
+    let ax: f32 = x1 as f32
+    let ay: f32 = y1 as f32
+    let bx: f32 = x2 as f32
+    let by: f32 = y2 as f32
+    let lo: f32 = z0 as f32
+    let hi: f32 = z1 as f32
+    push_quad(verts, TexVert.new(ax, ay, hi, 0.0, 0.0, image), TexVert.new(bx, by, hi, TEXEL, 0.0, image), TexVert.new(bx, by, lo, TEXEL, TEXEL, image), TexVert.new(ax, ay, lo, 0.0, TEXEL, image))
+
+fn push_walls(verts: @&Vec<TexVert>, world: @World) -> bool
+    var i: i64 = 0
+    while i < world.lines.len
+        let line: Line = world.lines.get(i)
+        let have_verts: bool = line.v1 >= 0 and line.v2 >= 0 and line.v1 < world.verts.len and line.v2 < world.verts.len
+        let front: i64 = sector_of(world, line.side0)
+        if have_verts and front >= 0 and line.side0 >= 0 and line.side0 < world.sides.len
+            let a: Vertex = world.verts.get(line.v1)
+            let b: Vertex = world.verts.get(line.v2)
+            let front_sec: Sector = world.sectors.get(front)
+            let side: Side = world.sides.get(line.side0)
+            if line.side1 < 0
+                var name: [8]u8 = side.mid
+                if blank_name(side.mid)
+                    name = side.upper
+                let image: i64 = find_image(world, name)
+                if not push_segment(verts, a.x, a.y, b.x, b.y, front_sec.floor_h, front_sec.ceil_h, image)
+                    return false
+            else
+                let back: i64 = sector_of(world, line.side1)
+                if back >= 0
+                    let back_sec: Sector = world.sectors.get(back)
+                    var lo: i64 = front_sec.ceil_h
+                    var hi: i64 = back_sec.ceil_h
+                    if lo > hi
+                        let swap: i64 = lo
+                        lo = hi
+                        hi = swap
+                    let image: i64 = find_image(world, side.upper)
+                    if not push_segment(verts, a.x, a.y, b.x, b.y, lo, hi, image)
+                        return false
+        i += 1
+    true
+
+fn push_sprites(verts: @&Vec<TexVert>, world: @World, angle: u32) -> bool
+    let image: i64 = find_image(world, name_bytes("SPRITE"))
+    if image < 0 or image >= world.images.len
+        return true
+    let picture: @Image = @world.images[image]
+    if picture.width <= 0 or picture.height <= 0
+        return true
+    let s: f32 = (sin_bam(angle) as f32) / 65536.0
+    let c: f32 = (cos_bam(angle) as f32) / 65536.0
+    let rx: f32 = s * SPRITE_HALF
+    let ry: f32 = (0.0 - c) * SPRITE_HALF
+    let u1: f32 = picture.width as f32
+    let v1: f32 = picture.height as f32
+    var i: i64 = 0
+    while i < world.monsters.len
+        let actor: Actor = world.monsters.get(i)
+        if actor.health > 0
+            let mx: f32 = (actor.x as f32) / 65536.0
+            let my: f32 = (actor.y as f32) / 65536.0
+            let left_x: f32 = mx - rx
+            let left_y: f32 = my - ry
+            let right_x: f32 = mx + rx
+            let right_y: f32 = my + ry
+            if not push_quad(verts, TexVert.new(left_x, left_y, SPRITE_TALL, 0.0, 0.0, image), TexVert.new(right_x, right_y, SPRITE_TALL, u1, 0.0, image), TexVert.new(right_x, right_y, 0.0, u1, v1, image), TexVert.new(left_x, left_y, 0.0, 0.0, v1, image))
+                return false
+        i += 1
+    true
+
+fn font_pixels() -> Vec<u8>
+    var pixels: Vec<u8> = vec_new<u8>()
+    var row: i64 = 0
+    while row < GLYPH_H
+        var x: i64 = 0
+        while x < ATLAS_W
+            let digit: i64 = x / GLYPH_W
+            let col: i64 = x % GLYPH_W
+            let bits: i64 = DIGIT_BITS[digit * GLYPH_H + row] as i64
+            let bit: i64 = (bits >> (4 - col)) & 1
+            var index: u8 = 0
+            if bit != 0
+                index = HUD_WHITE
+            if not pixels.push(index)
+                return pixels
+            x += 1
+        row += 1
+    pixels
+
+fn push_digit(verts: @&Vec<TexVert>, digit: i64, x: f32, y: f32) -> bool
+    var d: i64 = digit
+    if d < 0
+        d = 0
+    if d > 9
+        d = 9
+    let u: f32 = (d * GLYPH_W) as f32
+    push_quad(verts, TexVert.new(x, y, 0.0, u, 0.0, 0), TexVert.new(x + DIGIT_W, y, 0.0, u + DIGIT_W, 0.0, 0), TexVert.new(x + DIGIT_W, y + DIGIT_H, 0.0, u + DIGIT_W, DIGIT_H, 0), TexVert.new(x, y + DIGIT_H, 0.0, u, DIGIT_H, 0))
+
+fn push_three(verts: @&Vec<TexVert>, n: i64, x: f32, y: f32) -> bool
+    var v: i64 = n
+    if v < 0
+        v = 0
+    if v > 999
+        v = 999
+    if not push_digit(verts, v / 100, x, y)
+        return false
+    if not push_digit(verts, (v / 10) % 10, x + DIGIT_STEP, y)
+        return false
+    push_digit(verts, v % 10, x + DIGIT_STEP + DIGIT_STEP, y)
+
+fn push_hud(verts: @&Vec<TexVert>, health: i64, ammo: i64, height: i64) -> bool
+    let y: f32 = (height - 10) as f32
+    if not push_three(verts, health, 2.0, y)
+        return false
+    var n: i64 = ammo
+    if n < 0
+        n = 0
+    if n > 999
+        n = 999
+    if n >= 100
+        return push_three(verts, n, 28.0, y)
+    if not push_digit(verts, n / 10, 28.0, y)
+        return false
+    push_digit(verts, n % 10, 28.0 + DIGIT_STEP, y)
+
+fn collect_images(views: @&Vec<TexView>, world: @World) -> bool
+    var i: i64 = 0
+    while i < world.images.len
+        let image: @Image = @world.images[i]
+        let view: TexView = TexView.new(span_from_vec<u8>(@image.pixels), image.width, image.height)
+        if not views.push(view)
+            return false
+        i += 1
+    true
+
+fn copy_u8(src: @Vec<u8>) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    var i: i64 = 0
+    while i < src.len
+        if not out.push(src.get(i))
+            return out
+        i += 1
+    out
+
+# Draw the player's view into `color` (RGBA) and `depth`, `width` by `height`.
+# The world pass samples the map. The HUD pass draws health and ammo in white
+# and discards the digit background. False when the buffers are the wrong
+# size, a shader module is refused, or a vertex does not fit.
+pub fn draw_view(world: @World, color: Span<u8>, depth: Span<f32>, width: i64, height: i64) -> bool
+    if width < 2 or height < 2
+        return false
+    if color.len != width * height * 4 or depth.len != width * height
+        return false
+    if not shaders_ok()
+        return false
+    let health: i64 = world.health()
+    let ammo: i64 = world.bullets()
+    let angle: u32 = world.player_angle()
+    let cx: f32 = (world.player_x() as f32) / 65536.0
+    let cy: f32 = (world.player_y() as f32) / 65536.0
+    let mvp: [16]f32 = view_mvp(angle, cx, cy, EYE_Z)
+    var palette: Vec<u8> = copy_u8(@world.palette)
+    if palette.len != world.palette.len
+        return false
+    var mesh: Vec<TexVert> = vec_new<TexVert>()
+    if not push_floors(@&mesh, world)
+        return false
+    if not push_walls(@&mesh, world)
+        return false
+    if not push_sprites(@&mesh, world, angle)
+        return false
+    var images: Vec<TexView> = vec_new<TexView>()
+    if not collect_images(@&images, world)
+        return false
+    let mesh_span: Span<TexVert> = span_from_vec<TexVert>(@mesh)
+    let image_span: Span<TexView> = span_from_vec<TexView>(@images)
+    let palette_span: Span<u8> = span_from_vec<u8>(@palette)
+    if not draw_textured(color, depth, width, height, mvp, mesh_span, image_span, palette_span, true, false)
+        return false
+    var hud: Vec<TexVert> = vec_new<TexVert>()
+    if not push_hud(@&hud, health, ammo, height)
+        return false
+    var font: Vec<u8> = font_pixels()
+    if font.len != ATLAS_W * GLYPH_H
+        return false
+    var font_views: Vec<TexView> = vec_new<TexView>()
+    let font_span: Span<u8> = span_from_vec<u8>(@font)
+    if not font_views.push(TexView.new(font_span, ATLAS_W, GLYPH_H))
+        return false
+    let hud_span: Span<TexVert> = span_from_vec<TexVert>(@hud)
+    let font_view_span: Span<TexView> = span_from_vec<TexView>(@font_views)
+    let ortho: [16]f32 = hud_mvp(width as f32, height as f32)
+    draw_textured(color, depth, width, height, ortho, hud_span, font_view_span, palette_span, false, true)

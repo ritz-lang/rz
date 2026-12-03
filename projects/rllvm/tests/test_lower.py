@@ -854,6 +854,86 @@ def test_hex_integer_literals_match_clang(rllvm_bin, tmp_path):
     assert ours == oracle
 
 
+# --- hex float constants (LLVM's IEEE bit-pattern spelling) ---------------
+
+# llvmlite prints an exact float as `0x` plus the IEEE binary64 bits
+# (`double 0x3ff0000000000000` is 1.0), not as decimal. A decimal parser
+# reads the leading 0 and stops at `x`, so every such literal lowers as
+# 0.0. The fptrunc form is what a freestanding f32 literal becomes. A
+# `float` hex literal is the same binary64 pattern, narrowed. A shorter
+# digit string is the low bits of that pattern (`double 0x3f800000`).
+# Decimal stays exact.
+HEX_FLOAT_IR = r"""
+declare void @rt_hex(...)
+
+define i32 @main() {
+entry:
+  %one = fptrunc double 0x3ff0000000000000 to float
+  %oneb = bitcast float %one to i32
+  %onez = zext i32 %oneb to i64
+  call void (...) @rt_hex(i64 %onez)
+
+  %half = fptrunc double 0x3fe0000000000000 to float
+  %halfb = bitcast float %half to i32
+  %halfz = zext i32 %halfb to i64
+  call void (...) @rt_hex(i64 %halfz)
+
+  %big = fptrunc double 0x40f0000000000000 to float
+  %bigb = bitcast float %big to i32
+  %bigz = zext i32 %bigb to i64
+  call void (...) @rt_hex(i64 %bigz)
+
+  %neg = fptrunc double 0xBFF0000000000000 to float
+  %negb = bitcast float %neg to i32
+  %negz = zext i32 %negb to i64
+  call void (...) @rt_hex(i64 %negz)
+
+  %onef = fadd float 0x3ff0000000000000, 0.0
+  %onefb = bitcast float %onef to i32
+  %onefz = zext i32 %onefb to i64
+  call void (...) @rt_hex(i64 %onefz)
+
+  %negf = fadd float 0xBFF0000000000000, 0.0
+  %negfb = bitcast float %negf to i32
+  %negfz = zext i32 %negfb to i64
+  call void (...) @rt_hex(i64 %negfz)
+
+  %oned = fadd double 0x3ff0000000000000, 0.0
+  %onedb = bitcast double %oned to i64
+  call void (...) @rt_hex(i64 %onedb)
+
+  %short = fadd double 0x3f800000, 0.0
+  %shortb = bitcast double %short to i64
+  call void (...) @rt_hex(i64 %shortb)
+
+  %dec = fadd double 1.5, -0.5
+  %decb = bitcast double %dec to i64
+  call void (...) @rt_hex(i64 %decb)
+
+  ret i32 0
+}
+"""
+
+
+def test_hex_float_constants_match_clang(rllvm_bin, tmp_path):
+    src = tmp_path / "hexfloat.ll"
+    src.write_text(HEAD + HEX_FLOAT_IR)
+    shim = c.clang_compile(c.entry("hosted/shim.ll"), tmp_path / "shim.o")
+    extra = c.assemble("hosted", tmp_path / "extra.o")
+    results = []
+    for tool in (["clang"], [rllvm_bin]):
+        obj = tmp_path / f"hexfloat.{Path(tool[0]).name}.o"
+        p = run([*tool, *c.PROFILE_FLAGS["hosted"], str(src), "-o", str(obj)])
+        assert p.returncode == 0, p.stderr
+        exe = tmp_path / f"hexfloat.{Path(tool[0]).name}"
+        link = c.link_hosted([shim, obj, extra], exe)
+        assert link.returncode == 0, link.stderr
+        results.append(c.run(exe))
+    oracle, ours = results
+    assert oracle.status == 0 and oracle.stdout.count(b"\n") == 9
+    assert ours == oracle
+
+
 # --- constant getelementptr off null and off another GEP -----------------
 
 # ritz1's sizeof/offsetof idiom, `ptrtoint (getelementptr (T, ptr null,

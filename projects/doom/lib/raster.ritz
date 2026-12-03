@@ -1,0 +1,915 @@
+# raster: the play view. One column at a time, from the map's own pictures,
+# then the game image nearest-scaled into the framebuffer.
+import ritzlib.gvec { Vec, vec_new, vec_with_cap, vec_zeroed }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.strview { StrView }
+
+import lib.sim { World }
+import lib.trig { cos_bam, sin_bam }
+import lib.wad { ActorKind, Image, Line }
+
+const EYE_Z: f64 = 41.0
+const WALL_GAP: i64 = 56
+const MAX_DIM: i64 = 4096
+const MAX_HITS: i64 = 128
+const DIGIT_W: i64 = 5
+const DIGIT_H: i64 = 7
+
+# 5 by 7 digits. Bit 4 is the left column.
+const DIGIT_BITS: [70]u8 = [
+    0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E,
+    0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E,
+    0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F,
+    0x0E, 0x11, 0x01, 0x06, 0x01, 0x11, 0x0E,
+    0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02,
+    0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E,
+    0x0E, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x0E,
+    0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08,
+    0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E,
+    0x0E, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x0E
+]
+
+struct Cam
+    px: f64
+    py: f64
+    fx: f64
+    fy: f64
+    rx: f64
+    ry: f64
+    horizon: f64
+    focal: f64
+    half: i64
+
+struct RayHit
+    t: f64
+    u: f64
+    line: i64
+
+struct Grid
+    origin_x: i64
+    origin_y: i64
+    cell: i64
+    cols: i64
+    rows: i64
+    head: Vec<i64>
+    next: Vec<i64>
+    line: Vec<i64>
+
+struct Pics
+    floor: Vec<i64>
+    ceil: Vec<i64>
+    upper: Vec<i64>
+    lower: Vec<i64>
+    mid: Vec<i64>
+
+fn isqrt(n: i64) -> i64
+    if n <= 0
+        return 0
+    var x: i64 = n
+    var y: i64 = (x + 1) / 2
+    while y < x
+        x = y
+        y = (x + n / x) / 2
+    x
+
+fn blank_name(n: [8]u8) -> bool
+    var i: i64 = 0
+    while i < 8
+        if n[i] != 0 and n[i] != 32 and n[i] != '-'
+            return false
+        i += 1
+    true
+
+fn same_name(a: [8]u8, b: [8]u8) -> bool
+    var i: i64 = 0
+    while i < 8
+        if a[i] != b[i]
+            return false
+        i += 1
+    true
+
+fn name_starts(n: [8]u8, text: StrView) -> bool
+    if text.len > 8
+        return false
+    var i: i64 = 0
+    while i < text.len
+        if n[i] != text.get(i)
+            return false
+        i += 1
+    true
+
+fn find_image(world: @World, name: [8]u8) -> i64
+    if blank_name(name)
+        return -1
+    var i: i64 = 0
+    while i < world.images.len
+        if same_name(world.images[i].name, name)
+            return i
+        i += 1
+    -1
+
+fn find_prefix(world: @World, text: StrView) -> i64
+    var i: i64 = 0
+    while i < world.images.len
+        if name_starts(world.images[i].name, text)
+            return i
+        i += 1
+    -1
+
+fn sector_of_side(world: @World, side: i64) -> i64
+    if side < 0 or side >= world.sides.len
+        return -1
+    let sec: i64 = world.sides.get(side).sector
+    if sec < 0 or sec >= world.sectors.len
+        return -1
+    sec
+
+fn gap_of(world: @World, line: Line) -> i64
+    if line.side1 < 0
+        return 0
+    let a: i64 = sector_of_side(world, line.side0)
+    let b: i64 = sector_of_side(world, line.side1)
+    if a < 0 or b < 0
+        return 0
+    let sa = world.sectors.get(a)
+    let sb = world.sectors.get(b)
+    var top: i64 = sa.ceil_h
+    if sb.ceil_h < top
+        top = sb.ceil_h
+    var bot: i64 = sa.floor_h
+    if sb.floor_h > bot
+        bot = sb.floor_h
+    top - bot
+
+fn occludes(world: @World, line: Line) -> bool
+    line.side1 < 0 or gap_of(world, line) < WALL_GAP
+
+fn dist2_seg(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64
+    let sx: f64 = x2 - x1
+    let sy: f64 = y2 - y1
+    let len2: f64 = sx * sx + sy * sy
+    if len2 == 0.0
+        let ox: f64 = px - x1
+        let oy: f64 = py - y1
+        return ox * ox + oy * oy
+    var u: f64 = ((px - x1) * sx + (py - y1) * sy) / len2
+    if u < 0.0
+        u = 0.0
+    if u > 1.0
+        u = 1.0
+    let qx: f64 = x1 + u * sx
+    let qy: f64 = y1 + u * sy
+    let dx: f64 = px - qx
+    let dy: f64 = py - qy
+    dx * dx + dy * dy
+
+# The sector on the player's side of the nearest linedef.
+fn sector_at(world: @World, px: f64, py: f64) -> i64
+    var best: f64 = 1000000000.0
+    var found: i64 = 0
+    var i: i64 = 0
+    while i < world.lines.len
+        let line: Line = world.lines.get(i)
+        if line.v1 >= 0 and line.v2 >= 0 and line.v1 < world.verts.len and line.v2 < world.verts.len
+            let a = world.verts.get(line.v1)
+            let b = world.verts.get(line.v2)
+            let d2: f64 = dist2_seg(px, py, a.x as f64, a.y as f64, b.x as f64, b.y as f64)
+            if d2 < best
+                let sx: f64 = (b.x - a.x) as f64
+                let sy: f64 = (b.y - a.y) as f64
+                let cross: f64 = sx * (py - (a.y as f64)) - sy * (px - (a.x as f64))
+                var side: i64 = line.side0
+                if cross >= 0.0
+                    side = line.side1
+                if side < 0
+                    side = line.side0
+                let sec: i64 = sector_of_side(world, side)
+                if sec >= 0
+                    best = d2
+                    found = sec
+        i += 1
+    found
+
+fn choose_cell(span_x: i64, span_y: i64) -> i64
+    var cell: i64 = 128
+    if span_x / cell > 64 or span_y / cell > 64
+        cell = 512
+    if span_x / cell > 128 or span_y / cell > 128
+        cell = span_x
+        if span_y > cell
+            cell = span_y
+        if cell < 1
+            cell = 1
+    cell
+
+fn cell_of(origin: i64, cell: i64, v: i64) -> i64
+    if cell <= 0
+        return 0
+    let rel: i64 = v - origin
+    if rel >= 0
+        return rel / cell
+    var q: i64 = rel / cell
+    if rel % cell != 0
+        q -= 1
+    q
+
+fn cell_of_f(origin: i64, cell: i64, v: f64) -> i64
+    var iv: i64 = v as i64
+    if (iv as f64) > v
+        iv -= 1
+    cell_of(origin, cell, iv)
+
+fn grid_add(grid: @&Grid, cx: i64, cy: i64, line: i64)
+    if cx < 0 or cy < 0 or cx >= grid.cols or cy >= grid.rows
+        return
+    let at: i64 = cy * grid.cols + cx
+    if at < 0 or at >= grid.head.len
+        return
+    let id: i64 = grid.line.len
+    if not grid.line.push(line)
+        return
+    if not grid.next.push(grid.head.get(at))
+        return
+    grid.head.set(at, id)
+
+fn grid_cover(grid: @&Grid, x0: i64, y0: i64, x1: i64, y1: i64, line: i64)
+    var ax: i64 = cell_of(grid.origin_x, grid.cell, x0)
+    var bx: i64 = cell_of(grid.origin_x, grid.cell, x1)
+    if ax > bx
+        let swap_x: i64 = ax
+        ax = bx
+        bx = swap_x
+    var ay: i64 = cell_of(grid.origin_y, grid.cell, y0)
+    var by: i64 = cell_of(grid.origin_y, grid.cell, y1)
+    if ay > by
+        let swap_y: i64 = ay
+        ay = by
+        by = swap_y
+    if ax < 0
+        ax = 0
+    if ay < 0
+        ay = 0
+    if bx >= grid.cols
+        bx = grid.cols - 1
+    if by >= grid.rows
+        by = grid.rows - 1
+    if ax > bx or ay > by
+        return
+    var y: i64 = ay
+    while y <= by
+        var x: i64 = ax
+        while x <= bx
+            grid_add(grid, x, y, line)
+            x += 1
+        y += 1
+
+fn build_grid(world: @World) -> Grid
+    var min_x: i64 = 0
+    var min_y: i64 = 0
+    var max_x: i64 = 0
+    var max_y: i64 = 0
+    var any: bool = false
+    var i: i64 = 0
+    while i < world.verts.len
+        let v = world.verts.get(i)
+        if not any or v.x < min_x
+            min_x = v.x
+        if not any or v.y < min_y
+            min_y = v.y
+        if not any or v.x > max_x
+            max_x = v.x
+        if not any or v.y > max_y
+            max_y = v.y
+        any = true
+        i += 1
+    var span_x: i64 = max_x - min_x
+    var span_y: i64 = max_y - min_y
+    if span_x < 1
+        span_x = 1
+    if span_y < 1
+        span_y = 1
+    let cell: i64 = choose_cell(span_x, span_y)
+    var cols: i64 = span_x / cell + 1
+    var rows: i64 = span_y / cell + 1
+    if cols < 1
+        cols = 1
+    if rows < 1
+        rows = 1
+    var head: Vec<i64> = vec_with_cap<i64>(cols * rows)
+    var n: i64 = 0
+    while n < cols * rows
+        if not head.push(-1)
+            break
+        n += 1
+    var grid = Grid {
+        origin_x: min_x,
+        origin_y: min_y,
+        cell: cell,
+        cols: cols,
+        rows: rows,
+        head: head,
+        next: vec_new<i64>(),
+        line: vec_new<i64>(),
+    }
+    var li: i64 = 0
+    while li < world.lines.len
+        let line: Line = world.lines.get(li)
+        if line.v1 >= 0 and line.v2 >= 0 and line.v1 < world.verts.len and line.v2 < world.verts.len
+            let a = world.verts.get(line.v1)
+            let b = world.verts.get(line.v2)
+            grid_cover(@&grid, a.x, a.y, b.x, b.y, li)
+        li += 1
+    grid
+
+fn push_ids(dst: @&Vec<i64>, n: i64)
+    var i: i64 = 0
+    while i < n
+        if not dst.push(-1)
+            return
+        i += 1
+
+fn build_pics(world: @World) -> Pics
+    var pics = Pics {
+        floor: vec_new<i64>(),
+        ceil: vec_new<i64>(),
+        upper: vec_new<i64>(),
+        lower: vec_new<i64>(),
+        mid: vec_new<i64>(),
+    }
+    push_ids(@&pics.floor, world.sectors.len)
+    push_ids(@&pics.ceil, world.sectors.len)
+    push_ids(@&pics.upper, world.sides.len)
+    push_ids(@&pics.lower, world.sides.len)
+    push_ids(@&pics.mid, world.sides.len)
+    var s: i64 = 0
+    while s < world.sectors.len and s < pics.floor.len
+        let sector = world.sectors.get(s)
+        pics.floor.set(s, find_image(world, sector.floor_tex))
+        pics.ceil.set(s, find_image(world, sector.ceil_tex))
+        s += 1
+    var i: i64 = 0
+    while i < world.sides.len and i < pics.mid.len
+        let side = world.sides.get(i)
+        pics.upper.set(i, find_image(world, side.upper))
+        pics.lower.set(i, find_image(world, side.lower))
+        pics.mid.set(i, find_image(world, side.mid))
+        i += 1
+    pics
+
+fn id_at(ids: @Vec<i64>, i: i64) -> i64
+    if i < 0 or i >= ids.len
+        return -1
+    ids.get(i)
+
+fn floor_i(v: f64) -> i64
+    var iv: i64 = v as i64
+    if (iv as f64) > v
+        iv -= 1
+    iv
+
+fn wrap_into(v: i64, n: i64) -> i64
+    if n <= 0
+        return 0
+    var m: i64 = v % n
+    if m < 0
+        m += n
+    m
+
+fn write_index(color: Span<u8>, width: i64, x: i64, y: i64, world: @World, image_i: i64, tx: i64, ty: i64)
+    if image_i < 0 or image_i >= world.images.len
+        return
+    if x < 0 or y < 0
+        return
+    let image: @Image = @world.images[image_i]
+    if image.width <= 0 or image.height <= 0
+        return
+    let sx: i64 = wrap_into(tx, image.width)
+    let sy: i64 = wrap_into(ty, image.height)
+    let pix: i64 = sy * image.width + sx
+    if pix < 0 or pix >= image.pixels.len
+        return
+    let index: i64 = image.pixels.get(pix) as i64
+    if index == 0
+        return
+    let pal_at: i64 = index * 3
+    if pal_at < 0 or pal_at + 2 >= world.palette.len
+        return
+    let at: i64 = (y * width + x) * 4
+    if at < 0 or at + 3 >= color.len
+        return
+    color[at] = world.palette.get(pal_at)
+    color[at + 1] = world.palette.get(pal_at + 1)
+    color[at + 2] = world.palette.get(pal_at + 2)
+    color[at + 3] = 255
+
+fn paint_flat(color: Span<u8>, width: i64, x: i64, y0: i64, y1: i64, height: i64, cam: @Cam, cam_x: f64, world: @World, image_i: i64, z: i64, ceiling: bool)
+    if image_i < 0 or y0 >= y1
+        return
+    if cam.focal <= 0.0
+        return
+    let dx: f64 = cam.fx + cam.rx * cam_x
+    let dy: f64 = cam.fy + cam.ry * cam_x
+    let zf: f64 = z as f64
+    var y: i64 = y0
+    if y < 0
+        y = 0
+    var stop: i64 = y1
+    if stop > height
+        stop = height
+    while y < stop
+        let row: f64 = (y as f64) - cam.horizon
+        var dist: f64 = 0.0
+        if ceiling
+            if row < 0.0
+                dist = (zf - EYE_Z) * cam.focal / (0.0 - row)
+        else if row > 0.0
+            dist = (EYE_Z - zf) * cam.focal / row
+        if dist > 0.5
+            let wx: f64 = cam.px + dx * dist
+            let wy: f64 = cam.py + dy * dist
+            write_index(color, width, x, y, world, image_i, floor_i(wx), floor_i(wy))
+        y += 1
+
+fn proj_y(z: i64, cam: @Cam, dist: f64) -> i64
+    if dist <= 0.5 or cam.focal <= 0.0
+        return 0
+    let y: f64 = cam.horizon - ((z as f64) - EYE_Z) * cam.focal / dist
+    y as i64
+
+fn paint_wall(color: Span<u8>, width: i64, x: i64, y0: i64, y1: i64, height: i64, cam: @Cam, dist: f64, along: i64, ceil_z: i64, world: @World, image_i: i64)
+    if image_i < 0 or y0 >= y1 or dist <= 0.5 or cam.focal <= 0.0
+        return
+    var y: i64 = y0
+    if y < 0
+        y = 0
+    var stop: i64 = y1
+    if stop > height
+        stop = height
+    while y < stop
+        let z: f64 = EYE_Z + (cam.horizon - ((y as f64) + 0.5)) * dist / cam.focal
+        let ty: i64 = floor_i((ceil_z as f64) - z)
+        write_index(color, width, x, y, world, image_i, along, ty)
+        y += 1
+
+fn along_of(u: f64, x1: i64, y1: i64, x2: i64, y2: i64) -> i64
+    let sx: i64 = x2 - x1
+    let sy: i64 = y2 - y1
+    let len: i64 = isqrt(sx * sx + sy * sy)
+    floor_i(u * (len as f64))
+
+fn side_facing(world: @World, line: Line, sector: i64) -> i64
+    if sector_of_side(world, line.side0) == sector
+        return line.side0
+    if sector_of_side(world, line.side1) == sector
+        return line.side1
+    if line.side0 >= 0
+        return line.side0
+    line.side1
+
+fn other_sector(world: @World, line: Line, sector: i64) -> i64
+    let a: i64 = sector_of_side(world, line.side0)
+    let b: i64 = sector_of_side(world, line.side1)
+    if a == sector
+        return b
+    if b == sector
+        return a
+    if b >= 0
+        return b
+    a
+
+fn solid_image(pics: @Pics, side: i64) -> i64
+    let mid: i64 = id_at(@pics.mid, side)
+    if mid >= 0
+        return mid
+    let upper: i64 = id_at(@pics.upper, side)
+    if upper >= 0
+        return upper
+    id_at(@pics.lower, side)
+
+fn clamp_lo(y: i64, lo: i64) -> i64
+    if y < lo
+        return lo
+    y
+
+fn clamp_hi(y: i64, hi: i64) -> i64
+    if y > hi
+        return hi
+    y
+
+fn sort_hits(hits: @&Vec<RayHit>)
+    var i: i64 = 1
+    while i < hits.len
+        let key: RayHit = hits.get(i)
+        var j: i64 = i
+        while j > 0
+            let prev: RayHit = hits.get(j - 1)
+            if prev.t <= key.t
+                break
+            hits.set(j, prev)
+            j -= 1
+        hits.set(j, key)
+        i += 1
+
+fn ray_seg(px: f64, py: f64, dx: f64, dy: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> RayHit
+    var miss = RayHit { t: -1.0, u: 0.0, line: -1 }
+    let sx: f64 = x2 - x1
+    let sy: f64 = y2 - y1
+    let den: f64 = dx * sy - dy * sx
+    if den < 0.00000001 and den > -0.00000001
+        return miss
+    let qx: f64 = x1 - px
+    let qy: f64 = y1 - py
+    let t: f64 = (qx * sy - qy * sx) / den
+    let u: f64 = (qx * dy - qy * dx) / den
+    if t <= 0.5 or u < 0.0 or u > 1.0
+        return miss
+    miss.t = t
+    miss.u = u
+    miss
+
+fn consider_line(world: @World, px: f64, py: f64, dx: f64, dy: f64, line_i: i64, hits: @&Vec<RayHit>) -> f64
+    if hits.len >= MAX_HITS
+        return -1.0
+    if line_i < 0 or line_i >= world.lines.len
+        return -1.0
+    let line: Line = world.lines.get(line_i)
+    if line.v1 < 0 or line.v2 < 0 or line.v1 >= world.verts.len or line.v2 >= world.verts.len
+        return -1.0
+    let a = world.verts.get(line.v1)
+    let b = world.verts.get(line.v2)
+    var hit: RayHit = ray_seg(px, py, dx, dy, a.x as f64, a.y as f64, b.x as f64, b.y as f64)
+    if hit.t <= 0.5
+        return -1.0
+    hit.line = line_i
+    if not hits.push(hit)
+        return -1.0
+    hit.t
+
+fn column_hits(world: @World, grid: @Grid, stamp: @&Vec<i64>, mark: i64, hits: @&Vec<RayHit>, px: f64, py: f64, dx: f64, dy: f64)
+    hits.clear()
+    if grid.cols <= 0 or grid.rows <= 0 or grid.cell <= 0
+        return
+    var cx: i64 = cell_of_f(grid.origin_x, grid.cell, px)
+    var cy: i64 = cell_of_f(grid.origin_y, grid.cell, py)
+    if cx < 0
+        cx = 0
+    if cy < 0
+        cy = 0
+    if cx >= grid.cols
+        cx = grid.cols - 1
+    if cy >= grid.rows
+        cy = grid.rows - 1
+    var step_x: i64 = 0
+    var step_y: i64 = 0
+    var t_max_x: f64 = 1000000000.0
+    var t_max_y: f64 = 1000000000.0
+    var t_delta_x: f64 = 1000000000.0
+    var t_delta_y: f64 = 1000000000.0
+    let cell_f: f64 = grid.cell as f64
+    if dx > 0.0000001
+        step_x = 1
+        let edge_east: f64 = (grid.origin_x + (cx + 1) * grid.cell) as f64
+        t_max_x = (edge_east - px) / dx
+        t_delta_x = cell_f / dx
+    else if dx < -0.0000001
+        step_x = -1
+        let edge_west: f64 = (grid.origin_x + cx * grid.cell) as f64
+        t_max_x = (edge_west - px) / dx
+        t_delta_x = cell_f / (0.0 - dx)
+    if dy > 0.0000001
+        step_y = 1
+        let edge_north: f64 = (grid.origin_y + (cy + 1) * grid.cell) as f64
+        t_max_y = (edge_north - py) / dy
+        t_delta_y = cell_f / dy
+    else if dy < -0.0000001
+        step_y = -1
+        let edge_south: f64 = (grid.origin_y + cy * grid.cell) as f64
+        t_max_y = (edge_south - py) / dy
+        t_delta_y = cell_f / (0.0 - dy)
+    if step_x == 0 and step_y == 0
+        return
+    var occluder: f64 = 1000000000.0
+    var steps: i64 = 0
+    while steps < 256 and cx >= 0 and cy >= 0 and cx < grid.cols and cy < grid.rows
+        let at: i64 = cy * grid.cols + cx
+        if at >= 0 and at < grid.head.len
+            var link: i64 = grid.head.get(at)
+            while link >= 0 and link < grid.line.len and hits.len < MAX_HITS
+                let line_i: i64 = grid.line.get(link)
+                if line_i >= 0 and line_i < stamp.len and stamp.get(line_i) != mark
+                    stamp.set(line_i, mark)
+                    let got: f64 = consider_line(world, px, py, dx, dy, line_i, hits)
+                    if got > 0.5 and got < occluder and line_i < world.lines.len and occludes(world, world.lines.get(line_i))
+                        occluder = got
+                if link < grid.next.len
+                    link = grid.next.get(link)
+                else
+                    link = -1
+        if t_max_x > occluder and t_max_y > occluder
+            break
+        if t_max_x < t_max_y
+            if step_x == 0
+                break
+            cx += step_x
+            t_max_x += t_delta_x
+        else
+            if step_y == 0
+                break
+            cy += step_y
+            t_max_y += t_delta_y
+        steps += 1
+
+# Front sector floor and ceiling, then the wall or the lips, and the sector
+# the ray enters. `clip_top` and `clip_bot` shrink to the opening.
+fn walk_hits(world: @World, pics: @Pics, cam: @Cam, color: Span<u8>, width: i64, height: i64, x: i64, cam_x: f64, hits: @Vec<RayHit>, sector0: i64) -> f64
+    var clip_top: i64 = 0
+    var clip_bot: i64 = height
+    var sector: i64 = sector0
+    var solid: f64 = 1000000000.0
+    var n: i64 = 0
+    while n < hits.len and clip_top < clip_bot
+        let hit: RayHit = hits.get(n)
+        if hit.t > 0.5 and hit.line >= 0 and hit.line < world.lines.len and sector >= 0 and sector < world.sectors.len
+            let line: Line = world.lines.get(hit.line)
+            let front = world.sectors.get(sector)
+            let y_ceil: i64 = proj_y(front.ceil_h, cam, hit.t)
+            let y_floor: i64 = proj_y(front.floor_h, cam, hit.t)
+            paint_flat(color, width, x, clip_top, clamp_hi(y_ceil, clip_bot), height, cam, cam_x, world, id_at(@pics.ceil, sector), front.ceil_h, true)
+            paint_flat(color, width, x, clamp_lo(y_floor, clip_top), clip_bot, height, cam, cam_x, world, id_at(@pics.floor, sector), front.floor_h, false)
+            let side: i64 = side_facing(world, line, sector)
+            var x1: i64 = 0
+            var y1: i64 = 0
+            var x2: i64 = 0
+            var y2: i64 = 0
+            if line.v1 >= 0 and line.v2 >= 0 and line.v1 < world.verts.len and line.v2 < world.verts.len
+                let a = world.verts.get(line.v1)
+                let b = world.verts.get(line.v2)
+                x1 = a.x
+                y1 = a.y
+                x2 = b.x
+                y2 = b.y
+            let along: i64 = along_of(hit.u, x1, y1, x2, y2)
+            if occludes(world, line)
+                let wall_top: i64 = clamp_lo(y_ceil, clip_top)
+                let wall_bot: i64 = clamp_hi(y_floor, clip_bot)
+                paint_wall(color, width, x, wall_top, wall_bot, height, cam, hit.t, along, front.ceil_h, world, solid_image(pics, side))
+                solid = hit.t
+                clip_top = clip_bot
+            else
+                let back_i: i64 = other_sector(world, line, sector)
+                if back_i >= 0 and back_i < world.sectors.len
+                    let back = world.sectors.get(back_i)
+                    let y_back_ceil: i64 = proj_y(back.ceil_h, cam, hit.t)
+                    let y_back_floor: i64 = proj_y(back.floor_h, cam, hit.t)
+                    let up_top: i64 = clamp_lo(y_ceil, clip_top)
+                    let up_bot: i64 = clamp_hi(y_back_ceil, clip_bot)
+                    paint_wall(color, width, x, up_top, up_bot, height, cam, hit.t, along, front.ceil_h, world, id_at(@pics.upper, side))
+                    let lo_top: i64 = clamp_lo(y_back_floor, clip_top)
+                    let lo_bot: i64 = clamp_hi(y_floor, clip_bot)
+                    paint_wall(color, width, x, lo_top, lo_bot, height, cam, hit.t, along, back.ceil_h, world, id_at(@pics.lower, side))
+                    if y_back_ceil > clip_top
+                        clip_top = y_back_ceil
+                    if y_back_floor < clip_bot
+                        clip_bot = y_back_floor
+                    sector = back_i
+                else
+                    solid = hit.t
+                    clip_top = clip_bot
+        n += 1
+    if sector >= 0 and sector < world.sectors.len and clip_top < clip_bot
+        let rest = world.sectors.get(sector)
+        paint_flat(color, width, x, clip_top, clip_bot, height, cam, cam_x, world, id_at(@pics.ceil, sector), rest.ceil_h, true)
+        paint_flat(color, width, x, clip_top, clip_bot, height, cam, cam_x, world, id_at(@pics.floor, sector), rest.floor_h, false)
+    solid
+
+fn draw_digit(color: Span<u8>, width: i64, height: i64, digit: i64, x0: i64, y0: i64)
+    var d: i64 = digit
+    if d < 0
+        d = 0
+    if d > 9
+        d = 9
+    var row: i64 = 0
+    while row < DIGIT_H
+        let bits: i64 = DIGIT_BITS[d * DIGIT_H + row] as i64
+        var col: i64 = 0
+        while col < DIGIT_W
+            let bit: i64 = (bits >> (4 - col)) & 1
+            if bit != 0
+                var sy: i64 = 0
+                while sy < 2
+                    var sx: i64 = 0
+                    while sx < 2
+                        let x: i64 = x0 + col * 2 + sx
+                        let y: i64 = y0 + row * 2 + sy
+                        if x >= 0 and y >= 0 and x < width and y < height
+                            let at: i64 = (y * width + x) * 4
+                            if at >= 0 and at + 3 < color.len
+                                color[at] = 255
+                                color[at + 1] = 255
+                                color[at + 2] = 255
+                                color[at + 3] = 255
+                        sx += 1
+                    sy += 1
+            col += 1
+        row += 1
+
+fn draw_number(color: Span<u8>, width: i64, height: i64, n: i64, x: i64, y: i64)
+    var v: i64 = n
+    if v < 0
+        v = 0
+    if v > 999
+        v = 999
+    draw_digit(color, width, height, v / 100, x, y)
+    draw_digit(color, width, height, (v / 10) % 10, x + 12, y)
+    draw_digit(color, width, height, v % 10, x + 24, y)
+
+fn sprite_image(world: @World, kind: ActorKind) -> i64
+    let prefixed: i64 = match kind
+        Zombie => find_prefix(world, "POSS")
+        Imp => find_prefix(world, "TROO")
+    if prefixed >= 0
+        return prefixed
+    find_prefix(world, "SPRITE")
+
+fn draw_sprites(world: @World, cam: @Cam, color: Span<u8>, width: i64, height: i64, solid: @Vec<f64>)
+    var i: i64 = 0
+    while i < world.monsters.len
+        let actor = world.monsters.get(i)
+        if actor.health > 0
+            let mx: f64 = (actor.x as f64) / 65536.0
+            let my: f64 = (actor.y as f64) / 65536.0
+            let dx: f64 = mx - cam.px
+            let dy: f64 = my - cam.py
+            let fwd: f64 = dx * cam.fx + dy * cam.fy
+            let right: f64 = dx * cam.rx + dy * cam.ry
+            if fwd > 8.0
+                let image_i: i64 = sprite_image(world, actor.kind)
+                if image_i >= 0 and image_i < world.images.len
+                    let image: @Image = @world.images[image_i]
+                    if image.width > 0 and image.height > 0 and cam.half > 0
+                        let screen: f64 = (cam.half as f64) + right / fwd * (cam.half as f64)
+                        let sw: f64 = (image.width as f64) * cam.focal / fwd
+                        let y_top: i64 = proj_y(image.height, cam, fwd)
+                        let y_bot: i64 = proj_y(0, cam, fwd)
+                        let x0: i64 = floor_i(screen - sw / 2.0)
+                        let x1: i64 = floor_i(screen + sw / 2.0)
+                        var sx: i64 = x0
+                        if sx < 0
+                            sx = 0
+                        var stop: i64 = x1
+                        if stop > width
+                            stop = width
+                        while sx < stop and sx < solid.len
+                            if fwd < solid.get(sx)
+                                let u: i64 = if sw > 0.0 then floor_i(((sx as f64) - (screen - sw / 2.0)) / sw * (image.width as f64)) else 0
+                                var sy: i64 = y_top
+                                if sy < 0
+                                    sy = 0
+                                var y_stop: i64 = y_bot
+                                if y_stop > height
+                                    y_stop = height
+                                let span_h: i64 = y_bot - y_top
+                                while sy < y_stop
+                                    var v: i64 = 0
+                                    if span_h > 0
+                                        v = (sy - y_top) * image.height / span_h
+                                    write_index(color, width, sx, sy, world, image_i, u, v)
+                                    sy += 1
+                            sx += 1
+        i += 1
+
+fn draw_world(world: @World, color: Span<u8>, width: i64, height: i64) -> bool
+    let angle: u32 = world.player_angle()
+    let cam = Cam {
+        px: (world.player_x() as f64) / 65536.0,
+        py: (world.player_y() as f64) / 65536.0,
+        fx: (cos_bam(angle) as f64) / 65536.0,
+        fy: (sin_bam(angle) as f64) / 65536.0,
+        rx: (sin_bam(angle) as f64) / 65536.0,
+        ry: 0.0 - (cos_bam(angle) as f64) / 65536.0,
+        horizon: (height as f64) / 2.0,
+        focal: (height as f64) * 0.55,
+        half: width / 2,
+    }
+    if cam.half < 1
+        return false
+    let sector: i64 = sector_at(world, cam.px, cam.py)
+    let grid: Grid = build_grid(world)
+    let pics: Pics = build_pics(world)
+    var stamp: Vec<i64> = vec_zeroed<i64>(world.lines.len)
+    var solid: Vec<f64> = vec_with_cap<f64>(width)
+    var hits: Vec<RayHit> = vec_new<RayHit>()
+    var x: i64 = 0
+    while x < width
+        let cam_x: f64 = ((x - cam.half) as f64) / (cam.half as f64)
+        let dx: f64 = cam.fx + cam.rx * cam_x
+        let dy: f64 = cam.fy + cam.ry * cam_x
+        column_hits(world, @grid, @&stamp, x + 1, @&hits, cam.px, cam.py, dx, dy)
+        sort_hits(@&hits)
+        let dist: f64 = walk_hits(world, @pics, @cam, color, width, height, x, cam_x, @hits, sector)
+        if not solid.push(dist)
+            return false
+        x += 1
+    draw_sprites(world, @cam, color, width, height, @solid)
+    let hud_y: i64 = height - 16
+    if hud_y > 0
+        draw_number(color, width, height, world.health(), 2, hud_y)
+        draw_number(color, width, height, world.bullets(), 42, hud_y)
+    true
+
+# The player's view at `width` by `height`, RGBA. Walls, flats and sprites
+# come from the wad. Health and ammo are white digits along the bottom.
+# False when the buffer is the wrong size.
+pub fn draw_level(world: @World, color: Span<u8>, width: i64, height: i64) -> bool
+    if width < 2 or height < 2 or width > MAX_DIM or height > MAX_DIM
+        return false
+    if color.len != width * height * 4
+        return false
+    color.zero()
+    draw_world(world, color, width, height)
+
+fn pack_src(src: [u8], sw: i64, sx: i64, sy: i64, rgbx: bool) -> u32
+    let at: i64 = (sy * sw + sx) * 4
+    if at < 0 or at + 2 >= src.len
+        return 0
+    let r: u32 = src[at] as u32
+    let g: u32 = src[at + 1] as u32
+    let b: u32 = src[at + 2] as u32
+    if rgbx
+        return (b << 16) | (g << 8) | r
+    (r << 16) | (g << 8) | b
+
+fn blit_row(dst: Span<u32>, stride: i64, y: i64, row: @Vec<u32>, dw: i64)
+    if y < 0 or stride <= 0
+        return
+    let start: i64 = y * stride
+    if start < 0 or start >= dst.len
+        return
+    let dest: Span<u32> = dst.slice(start, start + dw)
+    dest.copy_from(span_from_vec<u32>(row))
+
+fn expand_scaled(src: [u8], sw: i64, sy: i64, scale: i64, row: @&Vec<u32>, rgbx: bool)
+    var sx: i64 = 0
+    while sx < sw
+        let packed: u32 = pack_src(src, sw, sx, sy, rgbx)
+        let base: i64 = sx * scale
+        var k: i64 = 0
+        while k < scale and base + k < row.len
+            row.set(base + k, packed)
+            k += 1
+        sx += 1
+
+fn expand_mapped(src: [u8], sw: i64, sy: i64, mapx: @Vec<i64>, row: @&Vec<u32>, rgbx: bool)
+    var x: i64 = 0
+    while x < row.len and x < mapx.len
+        let sx: i64 = mapx.get(x)
+        if sx >= 0 and sx < sw
+            row.set(x, pack_src(src, sw, sx, sy, rgbx))
+        x += 1
+
+# `src` is RGBA `sw` by `sh`. Each destination pixel is the nearest source
+# pixel, packed R<<16|G<<8|B, or B<<16|G<<8|R when `rgbx`. One source row is
+# expanded once and copied onto every destination row that uses it.
+# False when a dimension is outside 1..4096 or a buffer is short.
+pub fn present_nearest(src: [u8], sw: i64, sh: i64, dst: Span<u32>, dw: i64, dh: i64, stride: i64, rgbx: bool) -> bool
+    if sw < 1 or sh < 1 or dw < 1 or dh < 1
+        return false
+    if sw > MAX_DIM or sh > MAX_DIM or dw > MAX_DIM or dh > MAX_DIM or stride > MAX_DIM
+        return false
+    if stride < dw
+        return false
+    if src.len < sw * sh * 4
+        return false
+    if dst.len / stride < dh
+        return false
+    var row: Vec<u32> = vec_zeroed<u32>(dw)
+    if row.len != dw
+        return false
+    if dw % sw == 0 and dh % sh == 0
+        let scale_x: i64 = dw / sw
+        let scale_y: i64 = dh / sh
+        var sy: i64 = 0
+        while sy < sh
+            expand_scaled(src, sw, sy, scale_x, @&row, rgbx)
+            var k: i64 = 0
+            while k < scale_y
+                blit_row(dst, stride, sy * scale_y + k, @row, dw)
+                k += 1
+            sy += 1
+        return true
+    var mapx: Vec<i64> = vec_with_cap<i64>(dw)
+    var x: i64 = 0
+    while x < dw
+        if not mapx.push(x * sw / dw)
+            return false
+        x += 1
+    var y: i64 = 0
+    var prev: i64 = -1
+    while y < dh
+        let sy: i64 = y * sh / dh
+        if sy != prev
+            expand_mapped(src, sw, sy, @mapx, @&row, rgbx)
+            prev = sy
+        blit_row(dst, stride, y, @row, dw)
+        y += 1
+    true

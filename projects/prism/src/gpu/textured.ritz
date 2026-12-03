@@ -1,0 +1,332 @@
+# textured: nearest-sample triangles for a Vulkan-style mesh.
+#
+# The cube rasterizer stays flat-colored. This one is the software device
+# for a shader that multiplies by a matrix and samples an image: it checks
+# those opcodes are in the SPIR-V, then draws the mesh itself. UVs are
+# texels. Depth is less-than, clear is opaque black, and the far plane is 1.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { Span, span_from_vec }
+
+const NEAR: f32 = 1.0
+const FAR_DEPTH: f32 = 1.0
+const CLEAR_ALPHA: u8 = 255
+const DEGENERATE: f32 = 0.000001
+
+# One image the fragment stage samples. An empty span samples as black.
+pub struct TexView
+    pixels: Span<u8>
+    width: i64
+    height: i64
+
+# A vertex in world space. `u` and `v` are texel coordinates.
+pub struct TexVert
+    x: f32
+    y: f32
+    z: f32
+    u: f32
+    v: f32
+    image: i64
+
+impl TexView
+    # Palette indices, `width` by `height`, row-major. `pixels` outlives the view.
+    pub fn new(pixels: Span<u8>, width: i64, height: i64) -> TexView
+        TexView { pixels: pixels, width: width, height: height }
+
+impl TexVert
+    # One vertex. `u` and `v` are texel coordinates into image `image`.
+    pub fn new(x: f32, y: f32, z: f32, u: f32, v: f32, image: i64) -> TexVert
+        TexVert { x: x, y: y, z: z, u: u, v: v, image: image }
+
+struct Sample
+    r: i64
+    g: i64
+    b: i64
+    a: i64
+
+struct ClipV
+    x: f32
+    y: f32
+    z: f32
+    w: f32
+    u: f32
+    v: f32
+    image: i64
+
+struct Screen
+    x: f32
+    y: f32
+    z: f32
+    inv_w: f32
+    u_w: f32
+    v_w: f32
+    image: i64
+
+struct Buf
+    color: Span<u8>
+    depth: Span<f32>
+    width: i64
+    height: i64
+    discard_zero: bool
+
+# 0: no result id. 1: a result id and no type. 2: a result type then an id.
+fn opcode_kind(op: u32) -> i64
+    if op == 14 or op == 15 or op == 16 or op == 17
+        return 0
+    if op == 56 or op == 62 or op == 71 or op == 72 or op == 253
+        return 0
+    if op == 248 or (op >= 19 and op <= 39)
+        return 1
+    2
+
+fn ids_fit(words: [u32], at: i64, count: i64, kind: i64, bound: u32) -> bool
+    if kind == 0
+        return true
+    if kind == 1
+        if count < 2
+            return false
+        return words[at + 1] < bound
+    if count < 3
+        return false
+    words[at + 1] < bound and words[at + 2] < bound
+
+# True when `words` is a SPIR-V module whose instructions fit, whose ids sit
+# below the bound, and which contains `opcode`.
+pub fn spirv_has(words: [u32], opcode: u32) -> bool
+    if words.len < 5
+        return false
+    if words[0] != 0x07230203
+        return false
+    let bound: u32 = words[3]
+    if bound == 0
+        return false
+    var at: i64 = 5
+    var found: bool = false
+    while at < words.len
+        let header: u32 = words[at]
+        let count: i64 = (header >> 16) as i64
+        let op: u32 = header & 0xFFFF
+        if count < 1 or at + count > words.len
+            return false
+        if op == opcode
+            found = true
+        if not ids_fit(words, at, count, opcode_kind(op), bound)
+            return false
+        at = at + count
+    at == words.len and found
+
+fn edge(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32
+    (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+
+fn min_f(a: f32, b: f32) -> f32
+    if a < b then a else b
+
+fn max_f(a: f32, b: f32) -> f32
+    if a > b then a else b
+
+fn black() -> Sample
+    Sample { r: 0, g: 0, b: 0, a: 255 }
+
+fn sample_at(images: [TexView], palette: [u8], image: i64, u: f32, v: f32) -> Sample
+    if image < 0 or image >= images.len
+        return black()
+    let view: TexView = images.get(image)
+    if view.width <= 0 or view.height <= 0
+        return black()
+    if view.pixels.len < view.width * view.height
+        return black()
+    var iu: i64 = u as i64
+    var iv: i64 = v as i64
+    if iu < 0
+        iu = 0
+    if iv < 0
+        iv = 0
+    iu = iu % view.width
+    iv = iv % view.height
+    let index: i64 = view.pixels.get(iv * view.width + iu) as i64
+    if index == 0
+        return Sample { r: 0, g: 0, b: 0, a: 0 }
+    if index < 0 or index * 3 + 2 >= palette.len
+        return black()
+    Sample {
+        r: palette.get(index * 3) as i64,
+        g: palette.get(index * 3 + 1) as i64,
+        b: palette.get(index * 3 + 2) as i64,
+        a: 255,
+    }
+
+fn paint(buf: Buf, x: i64, y: i64, sample: Sample)
+    let at: i64 = (y * buf.width + x) * 4
+    let dst: *u8 = buf.color.get_ptr(at)
+    *dst = sample.r as u8
+    *(dst + 1) = sample.g as u8
+    *(dst + 2) = sample.b as u8
+    *(dst + 3) = CLEAR_ALPHA
+
+fn raster_tri(buf: Buf, a: Screen, b: Screen, c: Screen, images: [TexView], palette: [u8])
+    let area: f32 = edge(a.x, a.y, b.x, b.y, c.x, c.y)
+    if area <= DEGENERATE and area >= 0.0 - DEGENERATE
+        return
+    let side: f32 = if area > 0.0 then 1.0 else -1.0
+    let inv_area: f32 = side / area
+    var min_x: i64 = (min_f(min_f(a.x, b.x), c.x) as i64) - 1
+    var max_x: i64 = (max_f(max_f(a.x, b.x), c.x) as i64) + 1
+    var min_y: i64 = (min_f(min_f(a.y, b.y), c.y) as i64) - 1
+    var max_y: i64 = (max_f(max_f(a.y, b.y), c.y) as i64) + 1
+    if min_x < 0
+        min_x = 0
+    if min_y < 0
+        min_y = 0
+    if max_x >= buf.width
+        max_x = buf.width - 1
+    if max_y >= buf.height
+        max_y = buf.height - 1
+    var y: i64 = min_y
+    while y <= max_y
+        var x: i64 = min_x
+        while x <= max_x
+            let px: f32 = (x as f32) + 0.5
+            let py: f32 = (y as f32) + 0.5
+            let w0: f32 = side * edge(b.x, b.y, c.x, c.y, px, py)
+            let w1: f32 = side * edge(c.x, c.y, a.x, a.y, px, py)
+            let w2: f32 = side * edge(a.x, a.y, b.x, b.y, px, py)
+            if w0 >= 0.0 and w1 >= 0.0 and w2 >= 0.0
+                let z: f32 = (w0 * a.z + w1 * b.z + w2 * c.z) * inv_area
+                let inv_w: f32 = (w0 * a.inv_w + w1 * b.inv_w + w2 * c.inv_w) * inv_area
+                let slot: i64 = y * buf.width + x
+                let stored: f32 = *(buf.depth.get_ptr(slot))
+                if z >= 0.0 and z <= 1.0 and z < stored and inv_w > 0.0000001
+                    let u: f32 = (w0 * a.u_w + w1 * b.u_w + w2 * c.u_w) * inv_area / inv_w
+                    let v: f32 = (w0 * a.v_w + w1 * b.v_w + w2 * c.v_w) * inv_area / inv_w
+                    let texel: Sample = sample_at(images, palette, a.image, u, v)
+                    if not (buf.discard_zero and texel.a == 0)
+                        *(buf.depth.get_ptr(slot)) = z
+                        paint(buf, x, y, texel)
+            x = x + 1
+        y = y + 1
+
+fn lerp(a: f32, b: f32, t: f32) -> f32
+    a + (b - a) * t
+
+fn clip_point(a: ClipV, b: ClipV) -> ClipV
+    let den: f32 = b.w - a.w
+    var t: f32 = 0.0
+    if den > 0.0000001 or den < 0.0 - 0.0000001
+        t = (NEAR - a.w) / den
+    ClipV {
+        x: lerp(a.x, b.x, t),
+        y: lerp(a.y, b.y, t),
+        z: lerp(a.z, b.z, t),
+        w: lerp(a.w, b.w, t),
+        u: lerp(a.u, b.u, t),
+        v: lerp(a.v, b.v, t),
+        image: a.image,
+    }
+
+fn clip_near(src: Span<ClipV>, dst: @&Vec<ClipV>) -> bool
+    dst.clear()
+    if src.len == 0
+        return true
+    var i: i64 = 0
+    while i < src.len
+        let a: ClipV = src.get(i)
+        let b: ClipV = src.get((i + 1) % src.len)
+        let a_in: bool = a.w >= NEAR
+        let b_in: bool = b.w >= NEAR
+        if a_in and b_in
+            if not dst.push(b)
+                return false
+        else if a_in and not b_in
+            if not dst.push(clip_point(a, b))
+                return false
+        else if not a_in and b_in
+            if not dst.push(clip_point(a, b))
+                return false
+            if not dst.push(b)
+                return false
+        i = i + 1
+    true
+
+fn transform(mvp: [16]f32, vert: TexVert) -> ClipV
+    ClipV {
+        x: mvp[0] * vert.x + mvp[4] * vert.y + mvp[8] * vert.z + mvp[12],
+        y: mvp[1] * vert.x + mvp[5] * vert.y + mvp[9] * vert.z + mvp[13],
+        z: mvp[2] * vert.x + mvp[6] * vert.y + mvp[10] * vert.z + mvp[14],
+        w: mvp[3] * vert.x + mvp[7] * vert.y + mvp[11] * vert.z + mvp[15],
+        u: vert.u,
+        v: vert.v,
+        image: vert.image,
+    }
+
+fn project(c: ClipV, width: f32, height: f32) -> Screen
+    let inv: f32 = 1.0 / c.w
+    Screen {
+        x: (c.x * inv * 0.5 + 0.5) * width,
+        y: (c.y * inv * 0.5 + 0.5) * height,
+        z: c.z * inv,
+        inv_w: inv,
+        u_w: c.u * inv,
+        v_w: c.v * inv,
+        image: c.image,
+    }
+
+fn clear_buf(buf: Buf)
+    let pixels: i64 = buf.width * buf.height
+    var i: i64 = 0
+    while i < pixels
+        let at: i64 = i * 4
+        let dst: *u8 = buf.color.get_ptr(at)
+        *dst = 0
+        *(dst + 1) = 0
+        *(dst + 2) = 0
+        *(dst + 3) = CLEAR_ALPHA
+        *(buf.depth.get_ptr(i)) = FAR_DEPTH
+        i = i + 1
+
+fn draw_fan(buf: Buf, poly: @Vec<ClipV>, width: f32, height: f32, images: [TexView], palette: [u8])
+    if poly.len < 3
+        return
+    let origin: Screen = project(poly.get(0), width, height)
+    var i: i64 = 1
+    while i + 1 < poly.len
+        let b: Screen = project(poly.get(i), width, height)
+        let c: Screen = project(poly.get(i + 1), width, height)
+        raster_tri(buf, origin, b, c, images, palette)
+        i = i + 1
+
+# Draw `verts` as a triangle list. The vertex stage is the matrix in `mvp`
+# (column-major, clip w is the depth). The fragment stage samples `images`
+# through `palette`. A zero palette index is discarded when `discard_zero`
+# is set, which is the HUD's transparent background. False when the buffers
+# are the wrong size for `width` and `height`.
+pub fn draw_textured(color: Span<u8>, depth: Span<f32>, width: i64, height: i64, mvp: [16]f32, verts: [TexVert], images: [TexView], palette: [u8], clear: bool, discard_zero: bool) -> bool
+    if width < 2 or height < 2
+        return false
+    if color.len != width * height * 4 or depth.len != width * height
+        return false
+    let buf = Buf {
+        color: color,
+        depth: depth,
+        width: width,
+        height: height,
+        discard_zero: discard_zero,
+    }
+    if clear
+        clear_buf(buf)
+    var src: Vec<ClipV> = vec_new<ClipV>()
+    var dst: Vec<ClipV> = vec_new<ClipV>()
+    let width_f: f32 = width as f32
+    let height_f: f32 = height as f32
+    var first: i64 = 0
+    while first + 2 < verts.len
+        src.clear()
+        if not src.push(transform(mvp, verts.get(first)))
+            return false
+        if not src.push(transform(mvp, verts.get(first + 1)))
+            return false
+        if not src.push(transform(mvp, verts.get(first + 2)))
+            return false
+        if not clip_near(span_from_vec<ClipV>(@src), @&dst)
+            return false
+        draw_fan(buf, @dst, width_f, height_f, images, palette)
+        first = first + 3
+    true
