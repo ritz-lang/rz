@@ -1,0 +1,432 @@
+# Harland - the full-disk-encryption block layer
+#
+# A RAM disk at both sector sizes, seen through the crypt wrapper exactly as
+# Goliath sees a volume: payload sector 0 is the first sector after the
+# primary header, the primary and backup 64 KiB headers stay in the clear,
+# each sector has its own ChaCha20 nonce with the counter at zero, and a
+# rewritten sector decrypts to the newest plaintext.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.endian { endian_write_u64_be }
+import ritzlib.span { span_from_ptr }
+import cryptosec.chacha20 { chacha20_xor }
+import goliath.block_store { BlockDevice }
+import fs.crypt_block
+
+# ---------------------------------------------------------------------------
+# RAM disk behind the same BlockDevice the storage driver fills in
+# ---------------------------------------------------------------------------
+#
+# The three callbacks take the raw device token and buffer that the goliath
+# BlockDevice ABI defines; the helpers below build one and hand out its
+# function pointers, so the same raw shapes appear here.
+
+struct RamDisk
+    data: Vec<u8>
+    sectors: u64
+    sector_bytes: i64
+
+fn ram_read(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
+    let d: *RamDisk = dev as *RamDisk
+    if lba + count as u64 > d.sectors or lba + count as u64 < lba
+        return -5
+    let base: i64 = (lba * d.sector_bytes as u64) as i64
+    let disk: [u8] = d.data[base..base + count as i64 * d.sector_bytes]
+    let out: [u8] = span_from_ptr<u8>(buf, disk.len)
+    out.copy_from(disk)
+    0
+
+fn ram_write(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
+    let d: *RamDisk = dev as *RamDisk
+    if lba + count as u64 > d.sectors or lba + count as u64 < lba
+        return -5
+    let base: i64 = (lba * d.sector_bytes as u64) as i64
+    let disk: [u8] = d.data[base..base + count as i64 * d.sector_bytes]
+    let src: [u8] = span_from_ptr<u8>(buf, disk.len)
+    disk.copy_from(src)
+    0
+
+fn ram_flush(dev: *u8) -> i32
+    0
+
+fn ram_new(sectors: u64, sector_bytes: i64) -> RamDisk
+    let bytes: i64 = (sectors * sector_bytes as u64) as i64
+    RamDisk {
+        data: vec_zeroed<u8>(bytes),
+        sectors: sectors,
+        sector_bytes: sector_bytes,
+    }
+
+fn ram_device(d: *RamDisk) -> BlockDevice
+    BlockDevice {
+        dev: d as *u8,
+        sectors: d.sectors,
+        read: ram_read,
+        write: ram_write,
+        flush: ram_flush,
+    }
+
+fn ram_free(d: *RamDisk)
+    d.data.deinit()
+
+# ---------------------------------------------------------------------------
+# Byte helpers
+# ---------------------------------------------------------------------------
+
+# Byte helpers over the raw transfer buffers, whose lengths are the length
+# argument: the same raw shape the BlockDevice ABI hands the callbacks.
+fn bytes_equal(a: *u8, b: *u8, len: i64) -> bool
+    for i in 0..len
+        if a[i] != b[i]
+            return false
+    true
+
+fn fill(buf: *u8, len: i64, seed: u8)
+    for i in 0..len
+        buf[i] = (i as u8) *% 7 +% seed
+
+fn zero_bytes(disk: *RamDisk, start: i64, end: i64) -> bool
+    for i in start..end
+        if disk.data.get(i) != 0
+            return false
+    true
+
+# A deterministic key and volume id, so a test can rebuild the nonce.
+fn test_key(out: *u8)
+    fill(out, 32, 0x40)
+
+fn test_volume(out: *u8)
+    out[0] = 9
+    out[1] = 8
+    out[2] = 7
+    out[3] = 6
+
+# A blank device holding `payload` payload sectors at `sector_bytes` beside
+# the two headers.
+fn test_disk(payload: u64, sector_bytes: u32) -> RamDisk
+    let header: u64 = CRYPT_HEADER_BYTES / sector_bytes as u64
+    ram_new(header * 2 + payload, sector_bytes as i64)
+
+# Attach the test key to `ram`, checking that the payload capacity is
+# `payload` sectors. The caller's `ram` and `crypt` outlive the device.
+fn attach_ok(ram: *RamDisk, crypt: *CryptDevice, payload: u64, sector_bytes: u32) -> bool
+    var key: [32]u8
+    var vol: [4]u8
+    test_key(@key[0])
+    test_volume(@vol[0])
+    let inner: BlockDevice = ram_device(ram)
+    match crypt_attach(crypt, inner, CIPHER_CHACHA20, @key, @vol, sector_bytes)
+        Ok(cap) =>
+            cap == payload
+        Err(_) =>
+            false
+
+# The transfer functions of a device, spelled once.
+fn dev_read(dev: BlockDevice, lba: u64, count: u32, buf: *u8) -> i32
+    let f: fn(*u8, u64, u32, *u8) -> i32 = dev.read
+    f(dev.dev, lba, count, buf)
+
+fn dev_write(dev: BlockDevice, lba: u64, count: u32, buf: *u8) -> i32
+    let f: fn(*u8, u64, u32, *u8) -> i32 = dev.write
+    f(dev.dev, lba, count, buf)
+
+# ---------------------------------------------------------------------------
+# Round trip
+# ---------------------------------------------------------------------------
+
+# One payload sector of a pattern written through the crypt layer reads back
+# exactly, at 512-byte and at 4 KiB sectors.
+fn round_trip(sector_bytes: u32) -> bool
+    var ram: RamDisk = test_disk(5, sector_bytes)
+    var crypt: CryptDevice
+    if not attach_ok(@ram, @crypt, 5, sector_bytes)
+        return false
+    let dev: BlockDevice = crypt.block_device()
+    let len: i64 = sector_bytes as i64
+    var plain: [8192]u8
+    var want: [8192]u8
+    var got: [8192]u8
+    fill(@plain[0], len, 0x21)
+    let copied: i64 = span_from_ptr<u8>(@want[0], len).copy_from(span_from_ptr<u8>(@plain[0], len))
+    # A write encrypts the caller's buffer in place, so it is no longer the
+    # plaintext that was handed in.
+    if dev_write(dev, 0, 1, @plain[0]) != 0 or bytes_equal(@plain[0], @want[0], len)
+        ram_free(@ram)
+        return false
+    fill(@got[0], len, 0)
+    let ok: bool = dev_read(dev, 0, 1, @got[0]) == 0 and bytes_equal(@got[0], @want[0], len)
+    ram_free(@ram)
+    ok and copied == len
+
+[[test]]
+fn test_crypt_round_trips_512_byte_sectors() -> i32
+    assert round_trip(CRYPT_SECTOR_512), "a 512-byte sector round-trips"
+    0
+
+[[test]]
+fn test_crypt_round_trips_4096_byte_sectors() -> i32
+    assert round_trip(CRYPT_SECTOR_4096), "a 4 KiB sector round-trips"
+    0
+
+# A transfer of several sectors keeps each sector's own nonce and plaintext.
+[[test]]
+fn test_crypt_multi_sector_transfer_round_trips() -> i32
+    let sector_bytes: i64 = CRYPT_SECTOR_512 as i64
+    let count: u32 = 3
+    let len: i64 = sector_bytes * count as i64
+    var ram: RamDisk = test_disk(5, CRYPT_SECTOR_512)
+    var crypt: CryptDevice
+    if not attach_ok(@ram, @crypt, 5, CRYPT_SECTOR_512)
+        return 1
+    let dev: BlockDevice = crypt.block_device()
+    var plain: [8192]u8
+    var want: [8192]u8
+    var got: [8192]u8
+    for s in 0..count as i64
+        fill(@plain[s * sector_bytes], sector_bytes, 0x30 + s as u8)
+    let copied: i64 = span_from_ptr<u8>(@want[0], len).copy_from(span_from_ptr<u8>(@plain[0], len))
+    if copied != len or dev_write(dev, 1, count, @plain[0]) != 0
+        ram_free(@ram)
+        return 1
+    fill(@got[0], len, 0)
+    let ok: bool = dev_read(dev, 1, count, @got[0]) == 0 and bytes_equal(@got[0], @want[0], len)
+    ram_free(@ram)
+    if ok then 0 else 2
+
+# ---------------------------------------------------------------------------
+# Sector addressing and nonces
+# ---------------------------------------------------------------------------
+
+# Payload sector 0 lands on the first sector after the primary header, the
+# two header regions stay zero, and the ciphertext is ChaCha20 under the
+# nonce the design names: volume id || big-endian payload sector number.
+[[test]]
+fn test_crypt_payload_zero_follows_primary_header() -> i32
+    var ram: RamDisk = test_disk(5, CRYPT_SECTOR_512)
+    var crypt: CryptDevice
+    if not attach_ok(@ram, @crypt, 5, CRYPT_SECTOR_512)
+        return 1
+    let dev: BlockDevice = crypt.block_device()
+    let len: i64 = CRYPT_SECTOR_512 as i64
+    let header: u64 = CRYPT_HEADER_BYTES / CRYPT_SECTOR_512 as u64
+    var plain: [4096]u8
+    fill(@plain[0], len, 0x55)
+    if dev_write(dev, 0, 1, @plain[0]) != 0
+        ram_free(@ram)
+        return 1
+
+    # The expected ciphertext, built from ChaCha20 directly.
+    var expected: [4096]u8
+    fill(@expected[0], len, 0x55)
+    var key: [32]u8
+    var vol: [4]u8
+    test_key(@key[0])
+    test_volume(@vol[0])
+    var nonce: [12]u8
+    nonce[0] = vol[0]
+    nonce[1] = vol[1]
+    nonce[2] = vol[2]
+    nonce[3] = vol[3]
+    endian_write_u64_be(@nonce, 4, 0)
+    match chacha20_xor(@key[0], @nonce[0], 0, @expected[0], len, @expected[0])
+        Ok(_) => pass
+        Err(_) =>
+            ram_free(@ram)
+            return 2
+
+    let at: i64 = (header * CRYPT_SECTOR_512 as u64) as i64
+    let disk: [u8] = ram.data[at..at + len]
+    let encrypted_ok: bool = bytes_equal(disk.ptr, @expected[0], len)
+    let prefix_ok: bool = zero_bytes(@ram, 0, at)
+    let disk_bytes: i64 = (ram.sectors * CRYPT_SECTOR_512 as u64) as i64
+    let backup_ok: bool = zero_bytes(@ram, disk_bytes - at, disk_bytes)
+    ram_free(@ram)
+    if encrypted_ok and prefix_ok and backup_ok then 0 else 3
+
+# The same plaintext at two payload sectors gives different ciphertext,
+# because the sector number is part of the nonce.
+[[test]]
+fn test_crypt_sectors_have_distinct_nonces() -> i32
+    var ram: RamDisk = test_disk(5, CRYPT_SECTOR_512)
+    var crypt: CryptDevice
+    if not attach_ok(@ram, @crypt, 5, CRYPT_SECTOR_512)
+        return 1
+    let dev: BlockDevice = crypt.block_device()
+    let len: i64 = CRYPT_SECTOR_512 as i64
+    var plain: [4096]u8
+    fill(@plain[0], len, 0x77)
+    if dev_write(dev, 0, 1, @plain[0]) != 0
+        ram_free(@ram)
+        return 1
+    var first: [4096]u8
+    let copied: i64 = span_from_ptr<u8>(@first[0], len).copy_from(span_from_ptr<u8>(@plain[0], len))
+    fill(@plain[0], len, 0x77)
+    if copied != len or dev_write(dev, 1, 1, @plain[0]) != 0
+        ram_free(@ram)
+        return 1
+    let distinct: bool = not bytes_equal(@first[0], @plain[0], len)
+    ram_free(@ram)
+    if distinct then 0 else 2
+
+# ---------------------------------------------------------------------------
+# Rewrite
+# ---------------------------------------------------------------------------
+
+# Writing a sector twice replaces what it held: a read decrypts to the
+# second plaintext, at both sector sizes.
+fn rewrite_reads_second(sector_bytes: u32) -> bool
+    var ram: RamDisk = test_disk(5, sector_bytes)
+    var crypt: CryptDevice
+    if not attach_ok(@ram, @crypt, 5, sector_bytes)
+        return false
+    let dev: BlockDevice = crypt.block_device()
+    let len: i64 = sector_bytes as i64
+    var plain: [4096]u8
+    var want: [4096]u8
+    var got: [4096]u8
+    fill(@plain[0], len, 0x10)
+    if dev_write(dev, 0, 1, @plain[0]) != 0
+        ram_free(@ram)
+        return false
+    fill(@plain[0], len, 0xA0)
+    let copied: i64 = span_from_ptr<u8>(@want[0], len).copy_from(span_from_ptr<u8>(@plain[0], len))
+    if copied != len or dev_write(dev, 0, 1, @plain[0]) != 0
+        ram_free(@ram)
+        return false
+    fill(@got[0], len, 0)
+    let ok: bool = dev_read(dev, 0, 1, @got[0]) == 0 and bytes_equal(@got[0], @want[0], len)
+    ram_free(@ram)
+    ok
+
+[[test]]
+fn test_crypt_rewrite_decrypts_second_plaintext_512() -> i32
+    assert rewrite_reads_second(CRYPT_SECTOR_512), "512-byte sector, second write"
+    0
+
+[[test]]
+fn test_crypt_rewrite_decrypts_second_plaintext_4096() -> i32
+    assert rewrite_reads_second(CRYPT_SECTOR_4096), "4 KiB sector, second write"
+    0
+
+# ---------------------------------------------------------------------------
+# Refusals
+# ---------------------------------------------------------------------------
+
+# A cipher id this layer does not implement is refused, not guessed.
+[[test]]
+fn test_crypt_rejects_unknown_cipher() -> i32
+    var ram: RamDisk = ram_new(300, 512)
+    var crypt: CryptDevice
+    var key: [32]u8
+    var vol: [4]u8
+    test_key(@key[0])
+    test_volume(@vol[0])
+    let inner: BlockDevice = ram_device(@ram)
+    var rc: i32 = 0
+    match crypt_attach(@crypt, inner, 2, @key, @vol, CRYPT_SECTOR_512)
+        Ok(_) =>
+            rc = 1
+        Err(e) =>
+            match e
+                CryptError.UnknownCipher(id) =>
+                    if id != 2
+                        rc = 2
+                _ =>
+                    rc = 3
+    ram_free(@ram)
+    assert rc == 0, "cipher 2 is refused as unknown"
+    rc
+
+# A sector size this layer does not implement is refused.
+[[test]]
+fn test_crypt_rejects_bad_sector_size() -> i32
+    var ram: RamDisk = ram_new(300, 512)
+    var crypt: CryptDevice
+    var key: [32]u8
+    var vol: [4]u8
+    test_key(@key[0])
+    test_volume(@vol[0])
+    let inner: BlockDevice = ram_device(@ram)
+    var rc: i32 = 0
+    match crypt_attach(@crypt, inner, CIPHER_CHACHA20, @key, @vol, 1024)
+        Ok(_) =>
+            rc = 1
+        Err(e) =>
+            match e
+                CryptError.BadSectorSize(n) =>
+                    if n != 1024
+                        rc = 2
+                _ =>
+                    rc = 3
+    ram_free(@ram)
+    assert rc == 0, "1024-byte sectors are refused"
+    rc
+
+# A device with room for the two headers and no payload is refused.
+[[test]]
+fn test_crypt_rejects_device_without_payload() -> i32
+    let header: u64 = CRYPT_HEADER_BYTES / CRYPT_SECTOR_512 as u64
+    var tiny: RamDisk = ram_new(header * 2, 512)
+    var crypt: CryptDevice
+    var key: [32]u8
+    var vol: [4]u8
+    test_key(@key[0])
+    test_volume(@vol[0])
+    let inner: BlockDevice = ram_device(@tiny)
+    var rc: i32 = 0
+    match crypt_attach(@crypt, inner, CIPHER_CHACHA20, @key, @vol, CRYPT_SECTOR_512)
+        Ok(_) =>
+            rc = 1
+        Err(e) =>
+            match e
+                CryptError.DeviceTooSmall(_) => pass
+                _ => rc = 2
+    ram_free(@tiny)
+    assert rc == 0, "a header-only device has no payload"
+    rc
+
+# A key that is not 32 bytes is refused before it is scheduled.
+[[test]]
+fn test_crypt_rejects_short_key() -> i32
+    var ram: RamDisk = ram_new(300, 512)
+    var crypt: CryptDevice
+    var key: [32]u8
+    var vol: [4]u8
+    test_key(@key[0])
+    test_volume(@vol[0])
+    let inner: BlockDevice = ram_device(@ram)
+    let short_key: [u8] = span_from_ptr<u8>(@key[0], 31)
+    var rc: i32 = 0
+    match crypt_attach(@crypt, inner, CIPHER_CHACHA20, short_key, @vol, CRYPT_SECTOR_512)
+        Ok(_) =>
+            rc = 1
+        Err(e) =>
+            match e
+                CryptError.BadKey => pass
+                _ => rc = 2
+    ram_free(@ram)
+    assert rc == 0, "a 31-byte key is refused"
+    rc
+
+# A volume id that is not 4 bytes is refused before a nonce uses it.
+[[test]]
+fn test_crypt_rejects_short_volume_id() -> i32
+    var ram: RamDisk = ram_new(300, 512)
+    var crypt: CryptDevice
+    var key: [32]u8
+    var vol: [4]u8
+    test_key(@key[0])
+    test_volume(@vol[0])
+    let inner: BlockDevice = ram_device(@ram)
+    let short_vol: [u8] = span_from_ptr<u8>(@vol[0], 3)
+    var rc: i32 = 0
+    match crypt_attach(@crypt, inner, CIPHER_CHACHA20, @key, short_vol, CRYPT_SECTOR_512)
+        Ok(_) =>
+            rc = 1
+        Err(e) =>
+            match e
+                CryptError.BadVolumeId => pass
+                _ => rc = 2
+    ram_free(@ram)
+    assert rc == 0, "a 3-byte volume id is refused"
+    rc

@@ -299,3 +299,94 @@ pub fn chacha20_xor64(
     # One burn for the loop: every block_core64 frame sat at the same depth.
     mem_burn_stack()
     Ok(len)
+
+# =============================================================================
+# Key schedule reused across nonces
+# =============================================================================
+#
+# A disk sector is one ChaCha20 unit with its own nonce and block counter 0,
+# so a multi-sector transfer changes the nonce between sectors but never the
+# key. Scheduling the key once for the transfer keeps the key words out of
+# the per-block setup chacha20_block does.
+
+# A ChaCha20 key scheduled once for many nonces. Words 0..12 are the sigma
+# constants and the key. A call copies them into its own frame for the nonce
+# and counter, so once scheduled the value is read-only and may be shared
+# between transfers. It is secret material: wipe it with `wipe`.
+pub struct ChaCha20Key
+    state: [16]u32
+
+# One 64-byte keystream block from a call's copy of the scheduled key, with
+# the nonce already in state[13..16]; `counter` goes in state[12]. The
+# caller's frame holds the key words, this frame the mixed state, so it is
+# [[noinline]] and its caller burns the stack once after a run of blocks.
+[[noinline]]
+fn chacha20_key_block(state: *u32, counter: u32, out: *u8)
+    var working: [16]u32
+    state[12] = counter
+    chacha20_mix(state, @working[0])
+    chacha20_store(@working[0], out)
+    let working_view: [u32] = @working
+    working_view.secure_zero()
+
+impl ChaCha20Key
+    # Schedule a 32-byte key into this value. The key is copied, so the
+    # caller may wipe its own copy.
+    pub fn schedule(self: @&ChaCha20Key, key: *u8)
+        chacha20_key_setup(@self.state[0], key)
+        self.state[12] = 0
+        self.state[13] = 0
+        self.state[14] = 0
+        self.state[15] = 0
+
+    # Wipe the schedule: the sigma constants and key words. The volatile
+    # stores survive the optimiser.
+    pub fn wipe(self: @&ChaCha20Key)
+        let state_view: [u32] = @self.state
+        state_view.secure_zero()
+
+    # XOR `len` bytes of keystream into `output` from block `counter` on,
+    # with the 12-byte `nonce`. The buffers are raw because a disk transfer
+    # encrypts a sub-range of a DMA buffer in place: `input` and `output` may
+    # be the same. Err(CounterExhausted) if the blocks needed would pass
+    # 0xFFFFFFFF; then nothing is written.
+    pub fn xor(
+        self: @ChaCha20Key,
+        nonce: *u8,
+        counter: u32,
+        input: *u8,
+        len: i64,
+        output: *u8
+    ) -> Result<i64, CryptoError>
+        if not chacha20_counter_room(counter as u64, len)
+            return Err(CryptoError.CounterExhausted)
+        if len <= 0
+            return Ok(0)
+        let n: [u8] = span_from_ptr<u8>(nonce, 12)
+        # A private copy: the schedule stays read-only, so concurrent
+        # transfers sharing it cannot race on the nonce words.
+        var state: [16]u32
+        for word in 0..16
+            state[word] = self.state[word]
+        state[12] = counter
+        state[13] = endian_read_u32_le(n, 0)
+        state[14] = endian_read_u32_le(n, 4)
+        state[15] = endian_read_u32_le(n, 8)
+        var block: [64]u8
+        var ctr: u64 = counter as u64
+        var i: i64 = 0
+        while i < len
+            chacha20_key_block(@state[0], ctr as u32, @block[0])
+            ctr += 1
+            var j: i64 = 0
+            while j < 64 and (i + j) < len
+                output[i + j] = input[i + j] ^ block[j]
+                j += 1
+            i = i + 64
+        let state_view: [u32] = @state
+        state_view.secure_zero()
+        let block_view: [u8] = @block
+        block_view.secure_zero()
+        # One burn for the loop: every key_block frame sat at the same depth.
+        mem_burn_stack()
+        Ok(len)

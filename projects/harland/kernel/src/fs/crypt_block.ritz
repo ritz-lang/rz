@@ -1,0 +1,174 @@
+# Harland - the full-disk-encryption block layer
+#
+# A goliath BlockDevice over a storage driver that encrypts the payload with
+# ChaCha20 and keeps the primary and backup headers in the clear. The volume
+# is laid out as
+#
+#     primary header   64 KiB at the start
+#     payload          capacity sectors: Goliath's sector 0 is this region's 0
+#     backup header    64 KiB at the end
+#
+# so a caller that hands in a device of `inner.sectors` sectors sees
+# `inner.sectors - 2 * header_sectors` and never a header. Each payload
+# sector is its own ChaCha20 unit: nonce = 4-byte volume id || 8-byte
+# big-endian payload sector number, block counter 0. A transfer is encrypted
+# in the caller's buffer with one key schedule and no allocation.
+#
+# `sector_bytes` is the device's logical block size. Goliath uses 512-byte
+# sectors; a 4 KiB device works the same way, with 16 header sectors.
+# docs/FULL_DISK_ENCRYPTION.md, "Cipher".
+
+import ritzlib.endian { endian_write_u64_be }
+import ritzlib.span { span_from_ptr }
+import cryptosec.chacha20 { ChaCha20Key }
+import goliath.block_store { BlockDevice }
+
+# Payload cipher ids from the on-disk header. A reader refuses an id it does
+# not implement rather than guessing.
+pub const CIPHER_CHACHA20: u32 = 1
+
+# Each of the two headers: the primary at the start, the backup at the end.
+pub const CRYPT_HEADER_BYTES: u64 = 65536
+
+pub const CRYPT_SECTOR_512: u32 = 512
+pub const CRYPT_SECTOR_4096: u32 = 4096
+
+const CRYPT_NONCE_BYTES: i64 = 12
+const CRYPT_KEY_BYTES: i64 = 32
+const CRYPT_VOLUME_ID_BYTES: i64 = 4
+# The failure value of the goliath BlockDevice callbacks.
+const CRYPT_IO_ERROR: i32 = -5
+
+# Why a volume could not be attached.
+pub enum CryptError
+    # The header names a cipher this layer does not implement.
+    UnknownCipher(u32)
+    # A sector size other than 512 or 4096 bytes.
+    BadSectorSize(u32)
+    # The device has no payload between its two headers.
+    DeviceTooSmall(u64)
+    # Fewer than 32 bytes were supplied as the cipher key.
+    BadKey
+    # Fewer than 4 bytes were supplied as the volume id.
+    BadVolumeId
+
+# An attached volume: the driver below, the scheduled key, and the geometry.
+pub struct CryptDevice
+    inner: BlockDevice
+    key: ChaCha20Key
+    volume_id: [4]u8
+    sector_bytes: u32
+    header_sectors: u64
+
+impl CryptDevice
+    # Payload capacity in sectors: the device without its two headers.
+    fn payload_sectors(self: @CryptDevice) -> u64
+        self.inner.sectors - self.header_sectors * 2
+
+    # Whether `count` payload sectors from `lba` lie inside the payload.
+    fn holds(self: @CryptDevice, lba: u64, count: u32) -> bool
+        let capacity: u64 = self.payload_sectors()
+        if lba > capacity
+            return false
+        count as u64 <= capacity - lba
+
+    # The 12-byte nonce for payload sector `lba`: the volume id, then the
+    # sector number big-endian.
+    fn sector_nonce(self: @CryptDevice, lba: u64) -> [12]u8
+        var nonce: [12]u8
+        for i in 0..CRYPT_VOLUME_ID_BYTES
+            nonce[i] = self.volume_id[i]
+        let n: [u8] = span_from_ptr<u8>(@nonce[0], CRYPT_NONCE_BYTES)
+        endian_write_u64_be(n, CRYPT_VOLUME_ID_BYTES, lba)
+        nonce
+
+    # Encrypt or decrypt `count` sectors starting at payload sector `first`,
+    # in place, one nonce per sector. False if the cipher refuses, which a
+    # single sector (at most 64 blocks) cannot make it do.
+    fn crypt_sectors(self: @CryptDevice, first: u64, count: u32, buf: *u8) -> bool
+        let len: i64 = self.sector_bytes as i64
+        let sectors: i64 = count as i64
+        for i in 0..sectors
+            let nonce: [12]u8 = self.sector_nonce(first + (i as u64))
+            let p: *u8 = buf + i * len
+            match self.key.xor(@nonce[0], 0, p, len, p)
+                Ok(_) =>
+                    pass
+                Err(_) =>
+                    return false
+        true
+
+    # The encrypted volume as Goliath sees it: sector 0 is payload sector 0
+    # and the capacity leaves both headers out. The result borrows `self`,
+    # which must outlive it.
+    pub fn block_device(self: @CryptDevice) -> BlockDevice
+        BlockDevice {
+            dev: self as *u8,
+            sectors: self.payload_sectors(),
+            read: crypt_read,
+            write: crypt_write,
+            flush: crypt_flush,
+        }
+
+# The goliath BlockDevice callbacks. Each receives the raw device token the
+# BlockDevice hands back and the caller's transfer buffer, and returns 0 or
+# the driver's negative error: that ABI is C-shaped, so these three are the
+# module's raw-pointer boundary.
+fn crypt_read(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
+    let state: *CryptDevice = dev as *CryptDevice
+    if not (*state).holds(lba, count)
+        return CRYPT_IO_ERROR
+    let f: fn(*u8, u64, u32, *u8) -> i32 = state.inner.read
+    let rc: i32 = f(state.inner.dev, state.header_sectors + lba, count, buf)
+    if rc != 0
+        return rc
+    if not (*state).crypt_sectors(lba, count, buf)
+        return CRYPT_IO_ERROR
+    0
+
+fn crypt_write(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
+    let state: *CryptDevice = dev as *CryptDevice
+    if not (*state).holds(lba, count)
+        return CRYPT_IO_ERROR
+    if not (*state).crypt_sectors(lba, count, buf)
+        return CRYPT_IO_ERROR
+    let f: fn(*u8, u64, u32, *u8) -> i32 = state.inner.write
+    f(state.inner.dev, state.header_sectors + lba, count, buf)
+
+fn crypt_flush(dev: *u8) -> i32
+    let state: *CryptDevice = dev as *CryptDevice
+    let f: fn(*u8) -> i32 = state.inner.flush
+    f(state.inner.dev)
+
+# Attach `inner` as an encrypted volume. `cipher`, `key` (32 bytes) and
+# `volume_id` (4 bytes) come from the header; `sector_bytes` is the device's
+# logical block size. Returns the payload capacity in sectors, and fills
+# `state` in place so the key never passes through a return slot, which a
+# caller that keeps the volume in a static cannot afford. On an error
+# `state` is untouched.
+pub fn crypt_attach(
+    state: *CryptDevice,
+    inner: BlockDevice,
+    cipher: u32,
+    key: [u8],
+    volume_id: [u8],
+    sector_bytes: u32
+) -> Result<u64, CryptError>
+    if cipher != CIPHER_CHACHA20
+        return Err(CryptError.UnknownCipher(cipher))
+    if sector_bytes != CRYPT_SECTOR_512 and sector_bytes != CRYPT_SECTOR_4096
+        return Err(CryptError.BadSectorSize(sector_bytes))
+    if key.len < CRYPT_KEY_BYTES
+        return Err(CryptError.BadKey)
+    if volume_id.len < CRYPT_VOLUME_ID_BYTES
+        return Err(CryptError.BadVolumeId)
+    let header_sectors: u64 = CRYPT_HEADER_BYTES / sector_bytes as u64
+    if inner.sectors <= header_sectors * 2
+        return Err(CryptError.DeviceTooSmall(inner.sectors))
+    state.inner = inner
+    state.key.schedule(key.ptr)
+    let id: [u8] = span_from_ptr<u8>(@state.volume_id[0], CRYPT_VOLUME_ID_BYTES)
+    id.copy_from(volume_id)
+    state.sector_bytes = sector_bytes
+    state.header_sectors = header_sectors
+    Ok(inner.sectors - header_sectors * 2)
