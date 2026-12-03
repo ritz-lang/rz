@@ -26,6 +26,7 @@ import session.cube_surface { CubeSurface, cube_paint }
 import session.font { Face, face_for }
 import session.guest_osc { GuestOsc }
 import session.painted { Painted, PaintedGrid }
+import session.row_strip { RowStrip, StripRing, StripTag }
 import session.heading { HEAD_W, HEAD_H, head_coverage }
 import session.tile {
     CANVAS, TILE_BG, TILE_BORDER, Layout, Tile, content_rect, inner_rect, split_rect,
@@ -141,7 +142,9 @@ pub struct Session
     grid_x: i64             # the text grid origin: tile inner rect, or the login form
     grid_y: i64
     cells: Cells
-    painted: PaintedGrid    # what the grid has put on the frame
+    painted: PaintedGrid    # what the login grid has put on the frame
+    strips: StripRing       # the terminal grid's visible surface, one strip per row
+    rasterised: i64         # rows rasterised since the session started
     pass: Secret
     key_buf: [8]u8          # a scroll sequence arriving from the tty
     key_len: i64
@@ -167,6 +170,8 @@ impl Session
             grid_y: 0,
             cells: Cells.new(1, 1),
             painted: PaintedGrid.new(1, 1),
+            strips: StripRing.new(1, 1, 1),
+            rasterised: 0,
             pass: Secret { bytes: [0; PASS_MAX], len: 0 },
             key_buf: [0; 8],
             key_len: 0,
@@ -210,6 +215,7 @@ impl Session
         let rows: i64 = clamp(inner_h / self.face.cell_h(), 1, MAX_ROWS)
         self.cells.resize(cols, rows)
         self.painted = PaintedGrid.new(cols, rows)
+        self.strips = StripRing.new(rows, cols * self.face.cell_w(), self.face.cell_h())
         if self.guest_on
             let guest: Rect = content_rect(
                 split_rect(self.area, 1, self.layout.panes(), self.layout.split())
@@ -385,6 +391,11 @@ impl Session
     pub fn needs_paint(self: @Session) -> bool
         self.stale
 
+    # How many terminal rows have been rasterised into strips since the
+    # session started: the counter a scroll's cost is measured with.
+    pub fn strips_rasterised(self: @Session) -> i64
+        self.rasterised
+
 
     # Raw bytes from the shell on the pty: drawn as a terminal draws them,
     # escape sequences and all, except a guest request, which names a guest
@@ -426,6 +437,8 @@ impl Session
             grid_y: 0,
             cells: Cells.new(1, 1),
             painted: PaintedGrid.new(1, 1),
+            strips: StripRing.new(1, 1, 1),
+            rasterised: 0,
             pass: Secret { bytes: [0; PASS_MAX], len: 0 },
             key_buf: [0; 8],
             key_len: 0,
@@ -450,8 +463,8 @@ impl Session
         self.reflow()
 
 # Bring `out` up to date with the session: the whole screen after a phase
-# change, otherwise only the rows that changed. A free function because a
-# method can't be generic.
+# change, otherwise only the rows that changed or scrolled. A free function
+# because a method can't be generic.
 pub fn session_paint<S: Scanout>(s: @&Session, out: @&S)
     match s.phase
         Splash => paint_splash(s, out)
@@ -559,35 +572,51 @@ fn paint_split<S: Scanout>(s: @&Session, out: @&S)
         paint_guest(s, out, guest)
         s.guest_dirty = false
 
-# The grid on its tile when a stale paint filled the tile, grid included,
-# with TILE_BG first; otherwise each changed cell fills its own background.
+# Bring the terminal grid's visible surface up to date. Each row is one
+# strip, tagged with the logical line it shows and that line's revision; a
+# strip is rasterised only when that tag changed. A scroll rotates the ring,
+# so the strips still on screen keep their pixels and nothing moves rows.
 fn paint_grid<S: Scanout>(s: @&Session, out: @&S)
-    let backdrop: Backdrop = if s.stale then Backdrop.Filled else Backdrop.PerCell
-    paint_plan(s, out, TILE_BG, backdrop)
+    # Reset the dirty range and record that the cursor was drawn; the row
+    # tags, not the plan, decide what is rasterised.
+    let _plan: PaintPlan = s.cells.take_paint()
+    let view_top: i64 = s.cells.view_top()
+    let moved: bool = view_top != s.strips.view_top()
+    s.strips.scroll_to(view_top)
+    let present_all: bool = s.stale or moved
+    for row in 0..s.cells.rows()
+        let tag: StripTag = StripTag.new(s.strips.line_at(row), s.cells.row_revision(row))
+        let stale_row: bool = s.strips.needs_raster(row, tag)
+        if stale_row
+            raster_row(s, row)
+            s.strips.mark(row, tag)
+            s.rasterised += 1
+        if stale_row or present_all
+            present_row(s, out, row)
 
-# Paint the grid rows the screen changed, every row when the session is
-# stale. A full-screen scroll shifts the rows already on the frame up first,
-# and the painted record with them, so only the rows it exposed and the rows
-# written since are drawn again.
-fn paint_plan<S: Scanout>(s: @&Session, out: @&S, surface: u32, backdrop: Backdrop)
-    let plan: PaintPlan = s.cells.take_paint()
-    let rows: i64 = s.cells.rows()
-    var lo: i64 = plan.lo
-    var hi: i64 = plan.hi
-    if s.stale or plan.scroll >= rows or (lo == 0 and hi >= rows)
-        lo = 0
-        hi = rows
-    else if plan.scroll > 0
-        let cell_h: i64 = s.face.cell_h()
-        out.move_rows(
-            s.grid_y,
-            s.grid_y + plan.scroll * cell_h,
-            s.grid_x,
-            s.cells.cols() * s.face.cell_w(),
-            (rows - plan.scroll) * cell_h
-        )
-        s.painted.scroll_up(plan.scroll)
-    paint_changed(s, out, RowRange { lo: lo, hi: hi }, surface, backdrop)
+# Rasterise viewport row `row` into its strip, over the tile's fill.
+fn raster_row(s: @&Session, row: i64)
+    let face: Face = s.face
+    let strip: @&RowStrip = s.strips.strip_mut(row)
+    strip.fill_rect(0, 0, strip.width(), strip.height(), TILE_BG)
+    for col in 0..s.cells.cols()
+        let paint: CellPaint = CellPaint {
+            cell: s.cells.cell_at(row, col),
+            cursor: s.cells.is_cursor(row, col),
+            row: 0, col: col, surface: TILE_BG, backdrop: Backdrop.Filled,
+        }
+        paint_cell_at(face, strip, @paint, 0, 0)
+
+# Copy viewport row `row`'s strip to the frame.
+fn present_row<S: Scanout>(s: @&Session, out: @&S, row: i64)
+    let strip: @RowStrip = s.strips.strip(row)
+    out.blit(
+        s.grid_x,
+        s.grid_y + row * s.face.cell_h(),
+        strip.width(),
+        strip.height(),
+        strip.pixels()
+    )
 
 # Paint the cells of `rows` that differ from what the frame shows (every
 # cell, when the session is stale) and record what each now holds.
@@ -603,7 +632,7 @@ fn paint_changed<S: Scanout>(s: @&Session, out: @&S, rows: RowRange, surface: u3
                     cell: cell, cursor: cursor, row: row, col: col,
                     surface: surface, backdrop: backdrop,
                 }
-                paint_cell(s, out, @paint)
+                paint_cell_at(s.face, out, @paint, s.grid_x, s.grid_y)
                 s.painted.record(row, col, now)
 
 # The cube in its pane's content rect: the tile fill first, so the previous
@@ -639,7 +668,7 @@ pub fn session_paint_pane<S: Scanout>(s: @&Session, out: @&S, rim: u32)
         paint_split_pane(s, out, rim)
         return
     # A stale pane is not always one whose tile was just filled.
-    paint_plan(s, out, TILE_BG, Backdrop.PerCell)
+    paint_grid(s, out)
     s.stale = false
 
 # The terminal and its guest inside a workspace pane: the pane's area becomes
@@ -689,7 +718,7 @@ fn paint_corners<S: Scanout>(tile: @Tile, out: @&S, rim: u32)
             out.put(xl, yb, tile.colour_rim(xl, yb, rim))
             out.put(xr, yb, tile.colour_rim(xr, yb, rim))
 
-fn paint_cell<S: Scanout>(s: @Session, out: @&S, p: @CellPaint)
+fn paint_cell_at<S: Scanout>(face: Face, out: @&S, p: @CellPaint, origin_x: i64, origin_y: i64)
     let cell: Cell = p.cell
     let bold: bool = (cell.attrs & ATTR_BOLD) != 0
     var fg: u32 = if cell.fg.is_default() then INK else cell.fg.value(bold)
@@ -704,10 +733,10 @@ fn paint_cell<S: Scanout>(s: @Session, out: @&S, p: @CellPaint)
         let swap: u32 = fg
         fg = bg
         bg = swap
-    let cw: i64 = s.face.cell_w()
-    let ch: i64 = s.face.cell_h()
-    let x0: i64 = s.grid_x + p.col * cw
-    let y0: i64 = s.grid_y + p.row * ch
+    let cw: i64 = face.cell_w()
+    let ch: i64 = face.cell_h()
+    let x0: i64 = origin_x + p.col * cw
+    let y0: i64 = origin_y + p.row * ch
     # The cell is its background, then the glyph's coverage over it, one
     # screen pixel per coverage level. A whole-frame paint already filled
     # the grid with the surface, so only a cell that differs fills again.
@@ -716,7 +745,7 @@ fn paint_cell<S: Scanout>(s: @Session, out: @&S, p: @CellPaint)
         out.fill_rect(x0, y0, cw, ch, bg)
     if cell.ch != ' ' and fg != bg
         let glyph = GlyphPaint { x: x0, y: y0, bg: bg, fg: fg }
-        paint_glyph(s.face, cell.ch, @glyph, out)
+        paint_glyph(face, cell.ch, @glyph, out)
     if (cell.attrs & ATTR_UNDERLINE) != 0
         for gx in 0..cw
             out.put(x0 + gx, y0 + ch - 1, fg)

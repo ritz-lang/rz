@@ -1,0 +1,189 @@
+# A ring of rasterised text-row strips: the terminal's visible surface.
+#
+# Each visible row is one `RowStrip`: its own pixels, tagged with the logical
+# line it shows and a revision of that line's content. Scrolling rotates the
+# ring so the strips still on screen keep their pixels; only the rows that
+# enter have to be rasterised again. Nothing shifts pixels on screen.
+
+import ritzlib.gvec { Vec, vec_with_cap, vec_zeroed }
+import ritzlib.span { Span, span_from_vec }
+
+import backend.scanout { Scanout }
+
+const OPAQUE: u32 = 0xFF000000
+const RGB_MASK: u32 = 0x00FFFFFF
+
+# The identity of a strip's pixels: the logical line it shows and a
+# revision of that line's visible content.
+pub struct StripTag
+    line: i64
+    revision: u64
+
+impl StripTag
+    # A tag for `line` at `revision`.
+    pub fn new(line: i64, revision: u64) -> StripTag
+        StripTag { line: line, revision: revision }
+
+    # Whether both name the same line at the same revision.
+    fn same(self: @StripTag, other: StripTag) -> bool
+        self.line == other.line and self.revision == other.revision
+
+# One text row as pixels: width by height, opaque 0xAARRGGBB, premultiplied.
+# A strip paints like any other surface, so the row's cells rasterise into it.
+pub struct RowStrip
+    width: i64
+    height: i64
+    pix: Vec<u32>
+    tag: StripTag
+    valid: bool
+
+impl RowStrip
+    # An unpainted width-by-height strip; a negative edge is empty.
+    pub fn new(width: i64, height: i64) -> RowStrip
+        let w: i64 = if width < 0 then 0 else width
+        let h: i64 = if height < 0 then 0 else height
+        RowStrip {
+            width: w,
+            height: h,
+            pix: vec_zeroed<u32>(w * h),
+            tag: StripTag.new(0, 0),
+            valid: false,
+        }
+
+    # The strip's pixels, width * height of them.
+    pub fn pixels(self: @RowStrip) -> Span<u32>
+        span_from_vec(@self.pix)
+
+    # Whether the pixels are still `tag`'s.
+    pub fn holds(self: @RowStrip, tag: StripTag) -> bool
+        self.valid and self.tag.same(tag)
+
+    # Note that the pixels now show `tag`.
+    fn mark(self: @&RowStrip, tag: StripTag)
+        self.tag = tag
+        self.valid = true
+
+    # Mark the pixels stale, so the next paint rasterises them.
+    fn invalidate(self: @&RowStrip)
+        self.valid = false
+
+    fn index(self: @RowStrip, x: i64, y: i64) -> i64
+        y * self.width + x
+
+    fn inside(self: @RowStrip, x: i64, y: i64) -> bool
+        x >= 0 and y >= 0 and x < self.width and y < self.height
+
+# A strip is a paint target like the framebuffer; a pixel of it is opaque.
+impl Scanout for RowStrip
+    fn width(self: @RowStrip) -> i64
+        self.width
+
+    fn height(self: @RowStrip) -> i64
+        self.height
+
+    fn put(self: @&RowStrip, x: i64, y: i64, rgb: u32)
+        if not self.inside(x, y)
+            return
+        *(self.pix.get_ptr(self.index(x, y))) = OPAQUE | (rgb & RGB_MASK)
+
+    fn fill_rect(self: @&RowStrip, x: i64, y: i64, w: i64, h: i64, rgb: u32)
+        let x0: i64 = clamp_edge(x, 0, self.width)
+        let x1: i64 = clamp_edge(x + w, 0, self.width)
+        let y0: i64 = clamp_edge(y, 0, self.height)
+        let y1: i64 = clamp_edge(y + h, 0, self.height)
+        let pixel: u32 = OPAQUE | (rgb & RGB_MASK)
+        for yy in y0..y1
+            for xx in x0..x1
+                *(self.pix.get_ptr(self.index(xx, yy))) = pixel
+
+    # Copy a w-by-h block of `src` into the strip. A strip is a target, not a
+    # presenter, so this exists only to satisfy the trait.
+    fn blit(self: @&RowStrip, x: i64, y: i64, w: i64, h: i64, src: Span<u32>)
+        let x0: i64 = clamp_edge(x, 0, self.width)
+        let x1: i64 = clamp_edge(x + w, 0, self.width)
+        let y0: i64 = clamp_edge(y, 0, self.height)
+        let y1: i64 = clamp_edge(y + h, 0, self.height)
+        for yy in y0..y1
+            for xx in x0..x1
+                let at: i64 = (yy - y) * w + (xx - x)
+                if at < src.len()
+                    *(self.pix.get_ptr(self.index(xx, yy))) = OPAQUE | (src.get(at) & RGB_MASK)
+
+# The viewport as a ring of strips: viewport row `r` is physical slot
+# `(top + r) mod rows`, and `view_top` is the logical line at row 0. Rotating
+# `top` moves every row by the same amount while reusing the pixels.
+pub struct StripRing
+    rows: i64
+    top: i64                # physical slot of viewport row 0
+    view_top: i64           # logical line shown at viewport row 0
+    strips: Vec<RowStrip>
+
+impl StripRing
+    # An unpainted ring of `rows` strips, each width by height.
+    pub fn new(rows: i64, width: i64, height: i64) -> StripRing
+        let r: i64 = if rows < 1 then 1 else rows
+        var strips: Vec<RowStrip> = vec_with_cap<RowStrip>(r)
+        for _ in 0..r
+            let _pushed: bool = strips.push(RowStrip.new(width, height))
+        StripRing { rows: r, top: 0, view_top: 0, strips: strips }
+
+    # The logical line at the top of the viewport.
+    pub fn view_top(self: @StripRing) -> i64
+        self.view_top
+
+    # The logical line viewport row `row` shows.
+    pub fn line_at(self: @StripRing, row: i64) -> i64
+        self.view_top + row
+
+    # The slot viewport row `row` occupies.
+    fn slot(self: @StripRing, row: i64) -> i64
+        (self.top + row) % self.rows
+
+    # The strip viewport row `row` shows.
+    pub fn strip(self: @&StripRing, row: i64) -> @RowStrip
+        @*self.strips.get_ptr(self.slot(row))
+
+    # The strip viewport row `row` shows, to rasterise into.
+    pub fn strip_mut(self: @&StripRing, row: i64) -> @&RowStrip
+        @&*self.strips.get_ptr(self.slot(row))
+
+    # Whether viewport row `row` must be rasterised to show `tag`.
+    pub fn needs_raster(self: @&StripRing, row: i64, tag: StripTag) -> bool
+        if row < 0 or row >= self.rows
+            return true
+        not self.strip(row).holds(tag)
+
+    # Note that viewport row `row` now shows `tag`.
+    pub fn mark(self: @&StripRing, row: i64, tag: StripTag)
+        if row < 0 or row >= self.rows
+            return
+        self.strip_mut(row).mark(tag)
+
+    # Force viewport row `row` to be rasterised again.
+    pub fn invalidate(self: @&StripRing, row: i64)
+        if row < 0 or row >= self.rows
+            return
+        self.strip_mut(row).invalidate()
+
+    # Show the viewport whose top line is `view_top`. A scroll the ring can
+    # follow rotates the slot mapping, reusing every strip still on screen;
+    # a jump too large to follow starts the mapping over.
+    pub fn scroll_to(self: @&StripRing, view_top: i64)
+        let delta: i64 = view_top - self.view_top
+        if delta == 0
+            return
+        if delta > 0 and delta < self.rows
+            self.top = (self.top + delta) % self.rows
+        else if delta < 0 and -delta < self.rows
+            self.top = (self.top + self.rows + delta) % self.rows
+        else
+            self.top = 0
+        self.view_top = view_top
+
+# `n` limited to lo..hi.
+fn clamp_edge(n: i64, lo: i64, hi: i64) -> i64
+    if n < lo
+        return lo
+    if n > hi
+        return hi
+    n
