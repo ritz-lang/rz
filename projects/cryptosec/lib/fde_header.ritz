@@ -1,0 +1,817 @@
+# lib/fde_header.ritz - the full-disk-encryption volume header and keyslots.
+#
+# A volume's first and last 64 KiB are the primary and backup header
+# (FULL_DISK_ENCRYPTION.md, "On-disk header and keyslots"). This module
+# parses and writes those records and seals and opens the master key in a
+# keyslot. It is bytes in, bytes out: a caller reads a header region from a
+# block device and hands the bytes here, so the unlock client, a format tool
+# and the kernel share one implementation.
+#
+# Layout v1, big-endian throughout. The fixed header is 60 bytes, followed by
+# `keyslot_count` slots of 90 bytes; the header size field is exactly that
+# total.
+#
+#   fixed header (offset, size, field)
+#   0    8  magic "RZFDE001"
+#   8    2  version (1)
+#   10   2  header size in bytes
+#   12   2  cipher id (1 = ChaCha20)
+#   14   2  KDF id (1 = Argon2id)
+#   16   8  payload first sector
+#   24   8  payload sector count
+#   32  16  volume UUID
+#   48   8  generation
+#   56   2  keyslot count
+#   58   2  flags (0; an unknown bit refuses the header)
+#
+#   keyslot (offset within the 90-byte record)
+#   0    2  KDF id
+#   2   16  Argon2id salt
+#   18   4  Argon2id memory in KiB
+#   22   4  Argon2id passes
+#   26   4  Argon2id lanes
+#   30  12  ChaCha20-Poly1305 nonce
+#   42  32  wrapped master key (ciphertext)
+#   74  16  Poly1305 tag
+#
+# A keyslot's tag authenticates the wrapped master key under the KEK the KDF
+# derives. Its associated data binds the slot index, the volume UUID, the
+# cipher id, the slot's KDF id and the payload geometry, so an edited header
+# unwraps nothing instead of unwrapping the wrong key.
+#
+# Nothing here trusts the device. Every count and length is checked against
+# the buffer and the device geometry before a byte is read, and no field is
+# ever used as an offset without that check (safety.md, "Input you don't
+# control").
+
+import ritzlib.endian
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+import chacha20_poly1305
+import crypto_error
+import mem
+
+# ============================================================================
+# Layout constants
+# ============================================================================
+
+# The primary and backup header regions at either end of the volume.
+pub const HEADER_REGION_BYTES: i64 = 65536
+# The fixed part before the keyslot array.
+pub const FIXED_HEADER_BYTES: i64 = 60
+# One keyslot record: KDF id, salt, params, nonce, wrapped key, tag.
+pub const KEYSLOT_BYTES: i64 = 90
+# Enough for the four credentials the design names (passphrase, key file,
+# recovery code, TPM) and bounded so a header is never a request for stack.
+pub const MAX_KEYSLOTS: i64 = 8
+# The largest a v1 header can be, and the buffer Header.encode needs.
+pub const HEADER_MAX_BYTES: i64 = FIXED_HEADER_BYTES + MAX_KEYSLOTS * KEYSLOT_BYTES
+
+pub const SALT_BYTES: i64 = 16
+pub const NONCE_BYTES: i64 = 12
+pub const MASTER_KEY_BYTES: i64 = 32
+pub const SLOT_TAG_BYTES: i64 = 16
+
+# The largest Argon2id cost a keyslot may ask for. The stored cost is
+# honoured, not clamped, so a slot above the budget is refused: an edited
+# header must not choose the working set the unlock client allocates
+# (argon2.ritz leaves this bound to the caller).
+pub const MAX_KDF_MEMORY_KIB: u32 = 1048576   # 1 GiB
+pub const MAX_KDF_PASSES: u32 = 64
+pub const MAX_KDF_LANES: u32 = 64
+
+# slot index, cipher id, KDF id, payload first sector, payload sector count,
+# volume UUID: the AEAD associated data, in that order.
+const AAD_BYTES: i64 = 2 + 2 + 2 + 8 + 8 + 16
+
+const MAGIC: [8]u8 = [0x52, 0x5A, 0x46, 0x44, 0x45, 0x30, 0x30, 0x31]
+const VERSION: u16 = 1
+const FLAGS_NONE: u16 = 0
+# The last generation a header can carry before it must be re-formatted.
+const GENERATION_MAX: u64 = 18446744073709551615
+
+# ============================================================================
+# Wire enums
+# ============================================================================
+
+# The payload cipher a volume was formatted with. An unknown id is refused,
+# never guessed: a volume whose cipher the reader does not know must not be
+# read as one it does.
+pub enum CipherId: u16
+    ChaCha20 = 1
+
+impl CipherId
+    # The cipher the wire id names, or None for an id v1 does not define.
+    pub fn from(value: u16) -> Option<CipherId>
+        match value
+            1 => Some(CipherId.ChaCha20)
+            _ => None
+
+# The passphrase KDF a keyslot names.
+pub enum KdfId: u16
+    Argon2id = 1
+
+impl KdfId
+    # The KDF the wire id names, or None for an id v1 does not define.
+    pub fn from(value: u16) -> Option<KdfId>
+        match value
+            1 => Some(KdfId.Argon2id)
+            _ => None
+
+# Which of the two header copies an operation names.
+pub enum HeaderCopy
+    Primary
+    Backup
+
+# ============================================================================
+# Errors
+# ============================================================================
+
+# Why the header or a keyslot was refused. Every structural check names the
+# value it refused; no variant carries key material.
+pub enum HeaderError
+    # A buffer is shorter than the record it must hold or receive.
+    BufferTooShort(i64)
+    # The header does not start with MAGIC.
+    BadMagic
+    # The version is not one this module writes.
+    UnsupportedVersion(u16)
+    # The declared size is not 60 + keyslot count * 90, or does not fit.
+    BadHeaderSize(i64)
+    # The cipher id is not a CipherId.
+    UnknownCipher(u16)
+    # The KDF id is not a KdfId.
+    UnknownKdf(u16)
+    # A flag bit v1 does not define is set.
+    UnknownFlags(u16)
+    # More keyslots than MAX_KEYSLOTS.
+    TooManyKeyslots(i64)
+    # A sector size the 64 KiB region cannot be divided into.
+    BadSectorSize(u32)
+    # The device has no room for both header regions and a payload.
+    DeviceTooSmall(u64)
+    # The payload does not start where the header region ends.
+    PayloadStartMismatch(u64)
+    # A volume with no payload sectors.
+    EmptyPayload
+    # A KDF parameter is zero, so the slot cannot be honoured.
+    BadKdfParams
+    # A keyslot index is not 0..MAX_KEYSLOTS.
+    SlotIndexOutOfRange(i64)
+    # The keyslot's tag did not verify under the KEK.
+    SlotAuthenticationFailed
+    # Neither copy of the header parsed.
+    NoValidHeader
+    # Both copies are valid at the same generation but are not identical.
+    GenerationAmbiguous
+    # The generation is u64's maximum and cannot advance.
+    GenerationExhausted
+    # The storage behind HeaderIo refused a read, write or flush.
+    Io
+    # The AEAD refused an input the fixed layout should make impossible.
+    CryptoRefused
+
+impl HeaderError
+    # A stable, human-readable description for logs and error messages.
+    pub fn message(self: HeaderError) -> StrView
+        match self
+            HeaderError.BufferTooShort(_) => "buffer too short"
+            HeaderError.BadMagic => "bad magic"
+            HeaderError.UnsupportedVersion(_) => "unsupported version"
+            HeaderError.BadHeaderSize(_) => "bad header size"
+            HeaderError.UnknownCipher(_) => "unknown cipher"
+            HeaderError.UnknownKdf(_) => "unknown KDF"
+            HeaderError.UnknownFlags(_) => "unknown flags"
+            HeaderError.TooManyKeyslots(_) => "too many keyslots"
+            HeaderError.BadSectorSize(_) => "bad sector size"
+            HeaderError.DeviceTooSmall(_) => "device too small"
+            HeaderError.PayloadStartMismatch(_) => "payload start mismatch"
+            HeaderError.EmptyPayload => "empty payload"
+            HeaderError.BadKdfParams => "bad KDF parameters"
+            HeaderError.SlotIndexOutOfRange(_) => "slot index out of range"
+            HeaderError.SlotAuthenticationFailed => "keyslot authentication failed"
+            HeaderError.NoValidHeader => "no valid header"
+            HeaderError.GenerationAmbiguous => "ambiguous generation"
+            HeaderError.GenerationExhausted => "generation exhausted"
+            HeaderError.Io => "header I/O failed"
+            HeaderError.CryptoRefused => "cipher refused the slot"
+
+# ============================================================================
+# Values
+# ============================================================================
+
+# The Argon2id cost a keyslot stores. A reader must honour these values
+# rather than substituting its own (FULL_DISK_ENCRYPTION.md, "Key
+# hierarchy").
+pub struct KdfParams
+    memory_kib: u32
+    passes: u32
+    lanes: u32
+
+impl KdfParams
+    # The stored cost, or Err(BadKdfParams) when a value is zero or past the
+    # module's budget (MAX_KDF_*).
+    pub fn new(memory_kib: u32, passes: u32, lanes: u32) -> Result<KdfParams, HeaderError>
+        if memory_kib == 0 or memory_kib > MAX_KDF_MEMORY_KIB
+            return Err(HeaderError.BadKdfParams)
+        if passes == 0 or passes > MAX_KDF_PASSES
+            return Err(HeaderError.BadKdfParams)
+        if lanes == 0 or lanes > MAX_KDF_LANES
+            return Err(HeaderError.BadKdfParams)
+        Ok(KdfParams { memory_kib: memory_kib, passes: passes, lanes: lanes })
+
+    # Argon2id working set in KiB.
+    pub fn memory_kib(self: @KdfParams) -> u32
+        self.memory_kib
+
+    # Argon2id passes.
+    pub fn passes(self: @KdfParams) -> u32
+        self.passes
+
+    # Argon2id lanes.
+    pub fn lanes(self: @KdfParams) -> u32
+        self.lanes
+
+# One credential's slot: the KDF material that derives its KEK and the
+# master key wrapped under it.
+pub struct Keyslot
+    kdf: KdfId
+    salt: [16]u8
+    params: KdfParams
+    nonce: [12]u8
+    wrapped_key: [32]u8
+    tag: [16]u8
+
+impl Keyslot
+    # A slot with its KDF material; the wrapped key and tag stay zero until
+    # keyslot_seal fills them.
+    pub fn new(kdf: KdfId, salt: [16]u8, params: KdfParams, nonce: [12]u8) -> Keyslot
+        Keyslot {
+            kdf: kdf,
+            salt: salt,
+            params: params,
+            nonce: nonce,
+            wrapped_key: [0; 32],
+            tag: [0; 16]
+        }
+
+    # The KDF bound into the tag.
+    pub fn kdf(self: @Keyslot) -> KdfId
+        self.kdf
+
+    # The Argon2id salt.
+    pub fn salt(self: @Keyslot) -> [16]u8
+        self.salt
+
+    # The stored Argon2id cost.
+    pub fn params(self: @Keyslot) -> KdfParams
+        self.params
+
+    # The per-slot nonce; never reused for another wrap under the same KEK.
+    pub fn nonce(self: @Keyslot) -> [12]u8
+        self.nonce
+
+    # The wrapped master key.
+    pub fn wrapped_key(self: @Keyslot) -> [32]u8
+        self.wrapped_key
+
+    # The Poly1305 tag over the wrapped key and the slot's associated data.
+    pub fn tag(self: @Keyslot) -> [16]u8
+        self.tag
+
+# A slot the decoder has not filled. Never read: only indexes below the
+# header's keyslot count are returned or encoded.
+const EMPTY_SLOT: Keyslot = Keyslot {
+    kdf: KdfId.Argon2id,
+    salt: [0; 16],
+    params: KdfParams { memory_kib: 1, passes: 1, lanes: 1 },
+    nonce: [0; 12],
+    wrapped_key: [0; 32],
+    tag: [0; 16]
+}
+
+# The master key a keyslot unwrapped, wiped when it goes out of scope.
+pub struct MasterKey
+    bytes: [32]u8
+
+impl Drop for MasterKey
+    fn drop(self: @&MasterKey)
+        let view: [u8] = @self.bytes
+        view.secure_zero()
+
+impl MasterKey
+    # Take ownership of exactly 32 master-key bytes; they are wiped when the
+    # value goes out of scope.
+    pub fn from_bytes(bytes: [32]u8) -> MasterKey
+        MasterKey { bytes: bytes }
+
+    # Copy the 32 bytes into `dst`, or Err(BufferTooShort) when it is not
+    # exactly MASTER_KEY_BYTES long.
+    pub fn copy_to(self: @MasterKey, dst: [u8]) -> Result<(), HeaderError>
+        if dst.len != MASTER_KEY_BYTES
+            return Err(HeaderError.BufferTooShort(dst.len))
+        for i in 0..MASTER_KEY_BYTES
+            dst[i] = self.bytes[i]
+        Ok(())
+
+# The decoded primary or backup header.
+pub struct Header
+    cipher: CipherId
+    kdf: KdfId
+    payload_first_sector: u64
+    payload_sector_count: u64
+    volume_uuid: [16]u8
+    generation: u64
+    flags: u16
+    keyslot_count: i64
+    slots: [MAX_KEYSLOTS]Keyslot
+
+impl Header
+    # An empty header for a new volume: generation zero, no keyslots, the
+    # payload starting after the primary header region.
+    #
+    # Err(BadSectorSize) when the 64 KiB region does not divide into
+    # `sector_bytes`; Err(EmptyPayload) when `payload_sectors` is zero.
+    pub fn format(volume_uuid: [16]u8, sector_bytes: u32, payload_sectors: u64,
+                  cipher: CipherId, kdf: KdfId) -> Result<Header, HeaderError>
+        let first: u64 = header_sectors(sector_bytes)?
+        if payload_sectors == 0
+            return Err(HeaderError.EmptyPayload)
+        Ok(Header {
+            cipher: cipher,
+            kdf: kdf,
+            payload_first_sector: first,
+            payload_sector_count: payload_sectors,
+            volume_uuid: volume_uuid,
+            generation: 0,
+            flags: FLAGS_NONE,
+            keyslot_count: 0,
+            slots: [EMPTY_SLOT; MAX_KEYSLOTS]
+        })
+
+    # A copy of this header with `slot` appended, or Err(TooManyKeyslots)
+    # when all MAX_KEYSLOTS are used.
+    pub fn add_slot(self: @Header, slot: Keyslot) -> Result<Header, HeaderError>
+        if self.keyslot_count >= MAX_KEYSLOTS
+            return Err(HeaderError.TooManyKeyslots(self.keyslot_count))
+        var out: Header = *self
+        out.slots[self.keyslot_count] = slot
+        out.keyslot_count = self.keyslot_count + 1
+        Ok(out)
+
+    # The cipher the payload is encrypted with.
+    pub fn cipher(self: @Header) -> CipherId
+        self.cipher
+
+    # The KDF the format was created with; each slot carries its own id too.
+    pub fn kdf(self: @Header) -> KdfId
+        self.kdf
+
+    # The payload's first sector, which is always the header region's length.
+    pub fn payload_first_sector(self: @Header) -> u64
+        self.payload_first_sector
+
+    # The payload's length in sectors.
+    pub fn payload_sector_count(self: @Header) -> u64
+        self.payload_sector_count
+
+    # The volume UUID bound into every slot's tag.
+    pub fn volume_uuid(self: @Header) -> [16]u8
+        self.volume_uuid
+
+    # The generation this copy was written at.
+    pub fn generation(self: @Header) -> u64
+        self.generation
+
+    # Reserved flags; zero in a valid v1 header.
+    pub fn flags(self: @Header) -> u16
+        self.flags
+
+    # The number of keyslots, 0..MAX_KEYSLOTS.
+    pub fn keyslot_count(self: @Header) -> i64
+        self.keyslot_count
+
+    # A copy of the slot at `index`, or None outside 0..keyslot_count.
+    pub fn slot(self: @Header, index: i64) -> Option<Keyslot>
+        if index < 0 or index >= self.keyslot_count
+            return None
+        Some(self.slots[index])
+
+    # A copy with a different generation. Only headers_write uses it; the
+    # generation is the writer's to assign.
+    fn with_generation(self: @Header, generation: u64) -> Header
+        var out: Header = *self
+        out.generation = generation
+        out
+
+    # The header's bytes into `out`; Ok is the number written. The caller
+    # passes at least HEADER_MAX_BYTES, or Err(BufferTooShort).
+    pub fn encode(self: @Header, out: [u8]) -> Result<i64, HeaderError>
+        if self.keyslot_count > MAX_KEYSLOTS
+            return Err(HeaderError.TooManyKeyslots(self.keyslot_count))
+        let size: i64 = FIXED_HEADER_BYTES + self.keyslot_count * KEYSLOT_BYTES
+        if out.len < size
+            return Err(HeaderError.BufferTooShort(out.len))
+        for i in 0..8
+            out[i] = MAGIC[i]
+        endian_write_u16_be(out, 8, VERSION)
+        endian_write_u16_be(out, 10, size as u16)
+        endian_write_u16_be(out, 12, self.cipher as u16)
+        endian_write_u16_be(out, 14, self.kdf as u16)
+        endian_write_u64_be(out, 16, self.payload_first_sector)
+        endian_write_u64_be(out, 24, self.payload_sector_count)
+        let uuid: [16]u8 = self.volume_uuid
+        for i in 0..16
+            out[32 + i] = uuid[i]
+        endian_write_u64_be(out, 48, self.generation)
+        endian_write_u16_be(out, 56, self.keyslot_count as u16)
+        endian_write_u16_be(out, 58, self.flags)
+        for i in 0..self.keyslot_count
+            let slot: Keyslot = self.slots[i]
+            keyslot_encode(@slot, out, FIXED_HEADER_BYTES + i * KEYSLOT_BYTES)
+        Ok(size)
+
+# ============================================================================
+# Geometry and slot indexes
+# ============================================================================
+
+# One header region in sectors. Err(BadSectorSize) when the region does not
+# divide into the device's sectors.
+fn header_sectors(sector_bytes: u32) -> Result<u64, HeaderError>
+    if sector_bytes == 0
+        return Err(HeaderError.BadSectorSize(sector_bytes))
+    if HEADER_REGION_BYTES % (sector_bytes as i64) != 0
+        return Err(HeaderError.BadSectorSize(sector_bytes))
+    Ok((HEADER_REGION_BYTES / (sector_bytes as i64)) as u64)
+
+# A slot index checked against the layout, or Err(SlotIndexOutOfRange).
+fn checked_slot_index(index: i64) -> Result<i64, HeaderError>
+    if index < 0 or index >= MAX_KEYSLOTS
+        return Err(HeaderError.SlotIndexOutOfRange(index))
+    Ok(index)
+
+# The slot's associated data: every header field a successful unwrap must
+# match, in the order the layout names.
+fn write_aad(out: [u8], index: i64, header: @Header, kdf: KdfId) -> void
+    endian_write_u16_be(out, 0, index as u16)
+    endian_write_u16_be(out, 2, header.cipher as u16)
+    endian_write_u16_be(out, 4, kdf as u16)
+    endian_write_u64_be(out, 6, header.payload_first_sector)
+    endian_write_u64_be(out, 14, header.payload_sector_count)
+    let uuid: [16]u8 = header.volume_uuid
+    for i in 0..16
+        out[22 + i] = uuid[i]
+
+# ============================================================================
+# Decoding
+# ============================================================================
+
+# One 90-byte keyslot at `at`, whose bytes lie in `bytes`. The caller has
+# checked that offset against the header size and the buffer.
+fn keyslot_parse(bytes: [u8], at: i64) -> Result<Keyslot, HeaderError>
+    let kdf_id: u16 = endian_read_u16_be(bytes, at)
+    let kdf: KdfId = match KdfId.from(kdf_id)
+        Some(k) => k
+        None => return Err(HeaderError.UnknownKdf(kdf_id))
+    var salt: [16]u8 = [0; 16]
+    var nonce: [12]u8 = [0; 12]
+    var wrapped: [32]u8 = [0; 32]
+    var tag: [16]u8 = [0; 16]
+    for i in 0..SALT_BYTES
+        salt[i] = bytes[at + 2 + i]
+    for i in 0..NONCE_BYTES
+        nonce[i] = bytes[at + 30 + i]
+    for i in 0..MASTER_KEY_BYTES
+        wrapped[i] = bytes[at + 42 + i]
+    for i in 0..SLOT_TAG_BYTES
+        tag[i] = bytes[at + 74 + i]
+    let memory_kib: u32 = endian_read_u32_be(bytes, at + 18)
+    let passes: u32 = endian_read_u32_be(bytes, at + 22)
+    let lanes: u32 = endian_read_u32_be(bytes, at + 26)
+    let params: KdfParams = KdfParams.new(memory_kib, passes, lanes)?
+    Ok(Keyslot {
+        kdf: kdf,
+        salt: salt,
+        params: params,
+        nonce: nonce,
+        wrapped_key: wrapped,
+        tag: tag
+    })
+
+# Decode a header from `bytes` on a device of `device_sectors` sectors of
+# `sector_bytes` bytes. The geometry is part of the check: a header written
+# for another device, sector size or cipher does not parse as this one.
+# Every return of Err leaves `bytes` untouched; nothing is read past the
+# header size the record declares.
+pub fn header_parse(bytes: [u8], device_sectors: u64,
+                    sector_bytes: u32) -> Result<Header, HeaderError>
+    if bytes.len < FIXED_HEADER_BYTES
+        return Err(HeaderError.BufferTooShort(bytes.len))
+    for i in 0..8
+        if bytes[i] != MAGIC[i]
+            return Err(HeaderError.BadMagic)
+    let version: u16 = endian_read_u16_be(bytes, 8)
+    if version != VERSION
+        return Err(HeaderError.UnsupportedVersion(version))
+    let declared_size: i64 = endian_read_u16_be(bytes, 10) as i64
+    if declared_size < FIXED_HEADER_BYTES or declared_size > bytes.len
+        return Err(HeaderError.BadHeaderSize(declared_size))
+    let cipher_id: u16 = endian_read_u16_be(bytes, 12)
+    let cipher: CipherId = match CipherId.from(cipher_id)
+        Some(c) => c
+        None => return Err(HeaderError.UnknownCipher(cipher_id))
+    let kdf_id: u16 = endian_read_u16_be(bytes, 14)
+    let kdf: KdfId = match KdfId.from(kdf_id)
+        Some(k) => k
+        None => return Err(HeaderError.UnknownKdf(kdf_id))
+    let flags: u16 = endian_read_u16_be(bytes, 58)
+    if flags != FLAGS_NONE
+        return Err(HeaderError.UnknownFlags(flags))
+    let count: i64 = endian_read_u16_be(bytes, 56) as i64
+    if count > MAX_KEYSLOTS
+        return Err(HeaderError.TooManyKeyslots(count))
+    let expected_size: i64 = FIXED_HEADER_BYTES + count * KEYSLOT_BYTES
+    if declared_size != expected_size or expected_size > bytes.len
+        return Err(HeaderError.BadHeaderSize(declared_size))
+    let first_sector: u64 = endian_read_u64_be(bytes, 16)
+    let payload_sectors: u64 = endian_read_u64_be(bytes, 24)
+    let region: u64 = header_sectors(sector_bytes)?
+    if device_sectors < region * 2 + 1
+        return Err(HeaderError.DeviceTooSmall(device_sectors))
+    if first_sector != region
+        return Err(HeaderError.PayloadStartMismatch(first_sector))
+    if payload_sectors == 0
+        return Err(HeaderError.EmptyPayload)
+    if payload_sectors > device_sectors - region * 2
+        return Err(HeaderError.DeviceTooSmall(device_sectors))
+    var uuid: [16]u8 = [0; 16]
+    for i in 0..16
+        uuid[i] = bytes[32 + i]
+    var slots: [MAX_KEYSLOTS]Keyslot = [EMPTY_SLOT; MAX_KEYSLOTS]
+    for i in 0..count
+        slots[i] = keyslot_parse(bytes, FIXED_HEADER_BYTES + i * KEYSLOT_BYTES)?
+    Ok(Header {
+        cipher: cipher,
+        kdf: kdf,
+        payload_first_sector: first_sector,
+        payload_sector_count: payload_sectors,
+        volume_uuid: uuid,
+        generation: endian_read_u64_be(bytes, 48),
+        flags: flags,
+        keyslot_count: count,
+        slots: slots
+    })
+
+# ============================================================================
+# Encoding
+# ============================================================================
+
+# One keyslot into `out` at `at`, whose 90 bytes lie in `out`.
+fn keyslot_encode(slot: @Keyslot, out: [u8], at: i64) -> void
+    endian_write_u16_be(out, at, slot.kdf as u16)
+    let salt: [16]u8 = slot.salt
+    let nonce: [12]u8 = slot.nonce
+    let wrapped: [32]u8 = slot.wrapped_key
+    let tag: [16]u8 = slot.tag
+    for i in 0..SALT_BYTES
+        out[at + 2 + i] = salt[i]
+    endian_write_u32_be(out, at + 18, slot.params.memory_kib)
+    endian_write_u32_be(out, at + 22, slot.params.passes)
+    endian_write_u32_be(out, at + 26, slot.params.lanes)
+    for i in 0..NONCE_BYTES
+        out[at + 30 + i] = nonce[i]
+    for i in 0..MASTER_KEY_BYTES
+        out[at + 42 + i] = wrapped[i]
+    for i in 0..SLOT_TAG_BYTES
+        out[at + 74 + i] = tag[i]
+
+# ============================================================================
+# Keyslot wrap
+# ============================================================================
+
+# Map the AEAD's refusal to this module's. Authentication is the only one a
+# reader can cause; the others mean the fixed layout was violated.
+fn crypto_refusal(e: CryptoError) -> HeaderError
+    match e
+        CryptoError.AuthenticationFailed => HeaderError.SlotAuthenticationFailed
+        CryptoError.CounterExhausted => HeaderError.CryptoRefused
+        CryptoError.MessageTooLong => HeaderError.CryptoRefused
+        CryptoError.InvalidLength => HeaderError.CryptoRefused
+        CryptoError.SmallOrderPoint => HeaderError.CryptoRefused
+        CryptoError.InvalidPublicKey => HeaderError.CryptoRefused
+        CryptoError.RandomFailed => HeaderError.CryptoRefused
+        CryptoError.AllocationFailed => HeaderError.CryptoRefused
+        CryptoError.CollisionDetected => HeaderError.CryptoRefused
+
+# Wrap `master_key` into `slot` under `kek`, as the slot at `index` of
+# `header`. Ok is a copy of the slot with its wrapped key and tag filled;
+# Err(SlotIndexOutOfRange) for an index the layout has no room for.
+pub fn keyslot_seal(kek: [32]u8, master_key: @MasterKey, index: i64,
+                    header: @Header, slot: @Keyslot) -> Result<Keyslot, HeaderError>
+    let kek_view: [u8] = @kek
+    defer kek_view.secure_zero()
+    let at: i64 = checked_slot_index(index)?
+    var aad: [AAD_BYTES]u8 = [0; AAD_BYTES]
+    write_aad(@aad, at, header, slot.kdf)
+    var sealed: Keyslot = *slot
+    let aad_view: [u8] = @aad
+    let plain_view: [u8] = @master_key.bytes
+    let wrapped_view: [u8] = @sealed.wrapped_key
+    let cipher: ChaCha20Poly1305 = ChaCha20Poly1305.new(kek)
+    match cipher.seal(sealed.nonce, aad_view, plain_view, wrapped_view)
+        Ok(tag) =>
+            sealed.tag = tag
+            Ok(sealed)
+        Err(e) => Err(crypto_refusal(e))
+
+# Unwrap the master key from `slot` under `kek`, for the slot at `index` of
+# `header`. Ok is the master key, wiped when it goes out of scope.
+# Err(SlotIndexOutOfRange) for an index the layout has no room for;
+# Err(SlotAuthenticationFailed) when the tag, the KEK or any field the tag
+# binds does not match, and then no key is produced.
+pub fn keyslot_open(kek: [32]u8, index: i64,
+                    header: @Header, slot: @Keyslot) -> Result<MasterKey, HeaderError>
+    let kek_view: [u8] = @kek
+    defer kek_view.secure_zero()
+    let at: i64 = checked_slot_index(index)?
+    var aad: [AAD_BYTES]u8 = [0; AAD_BYTES]
+    write_aad(@aad, at, header, slot.kdf)
+    var plain: [32]u8 = [0; 32]
+    let plain_view: [u8] = @plain
+    let aad_view: [u8] = @aad
+    let wrapped_view: [u8] = @slot.wrapped_key
+    let nonce: [12]u8 = slot.nonce
+    let tag: [16]u8 = slot.tag
+    let cipher: ChaCha20Poly1305 = ChaCha20Poly1305.new(kek)
+    match cipher.open(nonce, aad_view, wrapped_view, tag, plain_view)
+        Ok(_) =>
+            let key: MasterKey = MasterKey { bytes: plain }
+            plain_view.secure_zero()
+            Ok(key)
+        Err(e) =>
+            plain_view.secure_zero()
+            Err(crypto_refusal(e))
+
+# ============================================================================
+# Attach
+# ============================================================================
+
+# Two decoded headers are the same record.
+fn same_header(a: @Header, b: @Header) -> bool
+    var a_bytes: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    var b_bytes: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let a_len: i64 = match a.encode(@a_bytes)
+        Ok(n) => n
+        Err(_) => return false
+    let b_len: i64 = match b.encode(@b_bytes)
+        Ok(n) => n
+        Err(_) => return false
+    if a_len != b_len
+        return false
+    mem_eq(@a_bytes[0], @b_bytes[0], a_len) == 1
+
+# Pick the header to use from the two copies. A copy that does not parse is
+# ignored, so a torn primary still mounts from the backup; the newer
+# generation wins, and two valid copies at one generation must agree.
+# Err(NoValidHeader) when neither copy parses, Err(GenerationAmbiguous) when
+# both do, at one generation, and differ.
+# The newer of two valid copies, or the one record they agree on when their
+# generations match. Err(GenerationAmbiguous) when one generation names two
+# different records.
+fn newer_header(primary: @Header, backup: @Header) -> Result<Header, HeaderError>
+    if backup.generation() > primary.generation()
+        return Ok(*backup)
+    if primary.generation() > backup.generation()
+        return Ok(*primary)
+    if same_header(primary, backup)
+        return Ok(*primary)
+    Err(HeaderError.GenerationAmbiguous)
+
+pub fn headers_attach(primary: [u8], backup: [u8],
+                      device_sectors: u64, sector_bytes: u32) -> Result<Header, HeaderError>
+    let primary_result = header_parse(primary, device_sectors, sector_bytes)
+    let backup_result = header_parse(backup, device_sectors, sector_bytes)
+    match primary_result
+        Ok(p) =>
+            match backup_result
+                Err(_) => Ok(p)
+                Ok(b) => newer_header(@p, @b)
+        Err(_) =>
+            match backup_result
+                Ok(b) => Ok(b)
+                Err(_) => Err(HeaderError.NoValidHeader)
+
+# ============================================================================
+# Double-buffered write
+# ============================================================================
+
+# The storage behind the two header regions. An implementation knows the
+# device geometry and where each copy lives, and maps its driver's failures
+# to Err(Io).
+pub trait HeaderIo
+    # The device's size in sectors, as the geometry check sees it.
+    fn device_sectors(self: @Self) -> u64
+
+    # The device's sector size in bytes.
+    fn sector_bytes(self: @Self) -> u32
+
+    # Read up to out.len bytes of `copy` from the start of its region. Ok is
+    # the number read; a short read is a torn or never-written header.
+    fn read_header(self: @&Self, copy: HeaderCopy, out: [u8]) -> Result<i64, HeaderError>
+
+    # Write `data` at the start of `copy`'s region.
+    fn write_header(self: @&Self, copy: HeaderCopy, data: [u8]) -> Result<(), HeaderError>
+
+    # Make every preceding write durable before the next copy is touched.
+    fn flush(self: @&Self) -> Result<(), HeaderError>
+
+# The other copy.
+fn other_copy(copy: HeaderCopy) -> HeaderCopy
+    match copy
+        HeaderCopy.Primary => HeaderCopy.Backup
+        HeaderCopy.Backup => HeaderCopy.Primary
+
+# One copy read and parsed; a short read or a torn record is Err.
+fn read_copy<T: HeaderIo>(io: @&T, copy: HeaderCopy,
+                          device_sectors: u64, sector_bytes: u32) -> Result<Header, HeaderError>
+    var bytes: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let len: i64 = io.read_header(copy, @bytes)?
+    let view: [u8] = @bytes
+    header_parse(view.to(len), device_sectors, sector_bytes)
+
+# The generation of a parsed copy, or None when it does not parse. A device
+# error is not a blank copy: the caller cannot plan a write over a read it
+# could not make.
+fn copy_generation(parsed: Result<Header, HeaderError>) -> Result<Option<u64>, HeaderError>
+    match parsed
+        Ok(h) => Ok(Some(h.generation()))
+        Err(e) =>
+            match e
+                HeaderError.Io => Err(HeaderError.Io)
+                _ => Ok(None)
+
+# The larger of two generations, or the one that exists.
+fn highest(a: Option<u64>, b: Option<u64>) -> Option<u64>
+    match a
+        None => b
+        Some(x) =>
+            match b
+                None => Some(x)
+                Some(y) => if y > x then Some(y) else Some(x)
+
+# The copy to write first and the generation to write.
+struct WritePlan
+    spare: HeaderCopy
+    generation: u64
+
+# The copy to write first: the one not carrying the newest generation. With
+# neither valid the backup is written first, so a torn format leaves the
+# primary region zero and still fails its magic.
+fn spare_after(primary: Option<u64>, backup: Option<u64>) -> HeaderCopy
+    match primary
+        Some(p) =>
+            match backup
+                Some(b) => if b > p then HeaderCopy.Primary else HeaderCopy.Backup
+                None => HeaderCopy.Backup
+        None =>
+            match backup
+                Some(_) => HeaderCopy.Primary
+                None => HeaderCopy.Backup
+
+# The copy to write first and the generation to write, one past the newest
+# valid one.
+fn plan_write(primary: Option<u64>, backup: Option<u64>) -> Result<WritePlan, HeaderError>
+    let generation: u64 = match highest(primary, backup)
+        Some(last) =>
+            if last == GENERATION_MAX
+                return Err(HeaderError.GenerationExhausted)
+            last + 1
+        None => 1
+    Ok(WritePlan { spare: spare_after(primary, backup), generation: generation })
+
+# Write `header` to both copies with a generation one past the newest valid
+# one. The spare copy is written and flushed first, so a crash at any point
+# leaves at least one copy at the current generation; the other is updated
+# afterwards. Ok is the header as written, including its new generation.
+#
+# Err(GenerationExhausted) when the newest generation is u64's maximum;
+# Err(Io) when the device refuses a read, write or flush, and then the copy
+# not yet written still holds the previous generation.
+pub fn headers_write<T: HeaderIo>(io: @&T, header: @Header) -> Result<Header, HeaderError>
+    let device_sectors: u64 = io.device_sectors()
+    let sector_bytes: u32 = io.sector_bytes()
+    let primary_result = read_copy(io, HeaderCopy.Primary, device_sectors, sector_bytes)
+    let backup_result = read_copy(io, HeaderCopy.Backup, device_sectors, sector_bytes)
+    let primary_generation: Option<u64> = copy_generation(primary_result)?
+    let backup_generation: Option<u64> = copy_generation(backup_result)?
+    let plan = plan_write(primary_generation, backup_generation)?
+    let written: Header = header.with_generation(plan.generation)
+    var encoded: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let encoded_len: i64 = written.encode(@encoded)?
+    let encoded_view: [u8] = @encoded
+    io.write_header(plan.spare, encoded_view.to(encoded_len))?
+    io.flush()?
+    io.write_header(other_copy(plan.spare), encoded_view.to(encoded_len))?
+    io.flush()?
+    Ok(written)
