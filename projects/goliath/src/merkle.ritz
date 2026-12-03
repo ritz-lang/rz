@@ -1,0 +1,342 @@
+# merkle: the authenticated block layer above FDE (GOLIATH2_PROPOSAL.md 3, 5).
+#
+# A pointer to a block carries the BLAKE2b hash of the block it points at, and
+# the volume hangs off one superblock hash. Reading a data block hashes the
+# decrypted bytes and compares them with the pointer's Ref; reading a node
+# compares the parent Ref over the header and body, then checks the node's
+# own trailer (its address and a hash over the trailer). Mount verifies the
+# superblock's hash before it believes the root.
+#
+# The crypt layer is below this one, so a hash covers the plaintext block as
+# this layer sees it. The hashes themselves live in blocks the crypt layer
+# encrypts, which is what makes them authentic: an attacker who flips a
+# ciphertext byte changes the plaintext that is hashed, and an attacker
+# without the key cannot recompute the parent. That is the difference between
+# confidentiality and authentication (FULL_DISK_ENCRYPTION.md, "Threat
+# model").
+#
+# Blocks are 4 KiB. A node's parent Ref covers its header and body (everything
+# before the trailer); the trailer is not covered by the parent, so it carries
+# its own hash and its own address. A node read at a different LBA than the
+# one in its trailer is a misdirected read and is refused.
+
+import ritzlib.endian
+import ritzlib.result
+import cryptosec.blake2 { Blake2bParams, Blake2bDigest, blake2b }
+import goliath.fde { CryptDevice, CryptError, FDE_SECTOR_BYTES }
+
+pub const BLOCK_BYTES: i64 = 4096
+pub const BLOCK_SECTORS: u32 = (BLOCK_BYTES / FDE_SECTOR_BYTES) as u32
+pub const HASH_BYTES: i64 = 32
+
+const NODE_HEADER_BYTES: i64 = 32
+const NODE_TRAILER_BYTES: i64 = 32
+# The parent Ref covers the header, body and padding, not the trailer.
+const NODE_COVERED_BYTES: i64 = BLOCK_BYTES - NODE_TRAILER_BYTES
+const NODE_MAX_BODY: i64 = NODE_COVERED_BYTES - NODE_HEADER_BYTES
+const NODE_TRAILER_HASH_AT: i64 = NODE_COVERED_BYTES + 16
+const NODE_TRAILER_HASH_BYTES: i64 = 16
+const NODE_MAGIC_AT: i64 = 0
+const NODE_ITEM_COUNT_AT: i64 = 6
+const NODE_BODY_LEN_AT: i64 = 8
+const NODE_STORED_LEN_AT: i64 = 12
+const NODE_ADDRESS_AT: i64 = NODE_COVERED_BYTES
+
+const NODE_MAGIC: u32 = 0x324E3247       # "G2N2" little-endian
+const SUPERBLOCK_MAGIC: u32 = 0x42533247 # "G2SB" little-endian
+const SUPERBLOCK_MAGIC_AT: i64 = 0
+const SUPERBLOCK_VERSION_AT: i64 = 4
+const SUPERBLOCK_TXG_AT: i64 = 8
+const SUPERBLOCK_POOL_ID_AT: i64 = 16
+const SUPERBLOCK_POOL_ID_BYTES: i64 = 16
+const SUPERBLOCK_ROOT_LBA_AT: i64 = 32
+const SUPERBLOCK_ROOT_HASH_AT: i64 = 40
+const SUPERBLOCK_STORED_LEN_AT: i64 = 72
+const SUPERBLOCK_LOGICAL_LEN_AT: i64 = 76
+const SUPERBLOCK_HASH_AT: i64 = BLOCK_BYTES - HASH_BYTES
+const SUPERBLOCK_VERSION: u16 = 1
+# The largest block address whose sector offset still fits a u64.
+const MAX_BLOCK_ADDRESS: u64 = 0x1FFFFFFFFFFFFFFF
+
+# Why a block was refused. Every tamper path has its own variant, so a caller
+# logs which check caught it instead of a generic failure.
+pub enum IntegrityError
+    Io                        # the device refused a read or a write
+    OutOfRange                # outside the payload
+    BadLength                 # a length that cannot fit the block or buffer
+    HashUnavailable           # BLAKE2b refused its parameters (a bug)
+    CipherUnavailable         # ChaCha20 refused the fixed-size inputs (a bug)
+    DataHashMismatch          # a data block differs from its Ref
+    NodeHashMismatch          # a node's header/body differ from its parent Ref
+    NodeTrailerMismatch       # a node's trailer hash does not match its trailer
+    NodeAddressMismatch       # a node was read at an LBA it does not name
+    NodeBadMagic              # a block that is not a node
+    SuperblockHashMismatch    # the superblock differs from its own hash
+    SuperblockBadMagic        # a block that is not a superblock
+
+# What a pointer promises: the hash of the block's plaintext bytes and their
+# lengths. The crypt layer is below this one, so those bytes are what the
+# filesystem sees; the pointer that holds this Ref is itself encrypted.
+# `logical_len` is the caller's payload size; a data block is hashed whole.
+pub struct Ref
+    hash: [HASH_BYTES]u8
+    stored_len: i64
+    logical_len: i64
+
+impl Ref
+    # An all-zero Ref, for a caller that must bind a value before a fallible
+    # write replaces it. It never verifies a real block.
+    pub fn zero() -> Ref
+        Ref { hash: [0; HASH_BYTES], stored_len: 0, logical_len: 0 }
+
+# The decoded root of one committed state.
+pub struct Superblock
+    txg: u64
+    root_lba: u64
+    root: Ref
+    pool_id: [SUPERBLOCK_POOL_ID_BYTES]u8
+
+impl Superblock
+    # The pointer to the root tree.
+    pub fn root(self: @Superblock) -> Ref
+        self.root
+
+    # The transaction group this state was committed in.
+    pub fn txg(self: @Superblock) -> u64
+        self.txg
+
+    # The block address the root tree is stored at.
+    pub fn root_lba(self: @Superblock) -> u64
+        self.root_lba
+
+    # The pool this volume belongs to. A copy, because the caller may keep it
+    # after the superblock is dropped.
+    pub fn pool_id(self: @Superblock) -> [SUPERBLOCK_POOL_ID_BYTES]u8
+        self.pool_id
+
+    # The state that has no valid superblock, for a caller that must bind a
+    # value before mount replaces it.
+    pub fn empty() -> Superblock
+        Superblock {
+            txg: 0,
+            root_lba: 0,
+            root: Ref.zero(),
+            pool_id: [0; SUPERBLOCK_POOL_ID_BYTES],
+        }
+
+# The authenticated block store over an FDE crypt device.
+pub struct MerkleStore
+    device: CryptDevice
+
+# The store over `device`.
+pub fn merkle_store_new(device: CryptDevice) -> MerkleStore
+    MerkleStore { device: device }
+
+fn crypt_error(e: CryptError) -> IntegrityError
+    match e
+        CryptError.OutOfRange => IntegrityError.OutOfRange
+        CryptError.BadLength => IntegrityError.BadLength
+        CryptError.CipherUnavailable => IntegrityError.CipherUnavailable
+        CryptError.Io => IntegrityError.Io
+
+# The BLAKE2b digest of `data` with `digest_len` bytes (at most 32). The
+# unused tail of the returned array is zero.
+fn digest(data: [u8], digest_len: i64) -> Result<[HASH_BYTES]u8, IntegrityError>
+    let params: Blake2bParams = Blake2bParams.new().with_digest_len(digest_len)
+    let digest_value: Blake2bDigest = match blake2b(data, @params)
+        Ok(d) => d
+        Err(_) => return Err(IntegrityError.HashUnavailable)
+    let bytes: [u8] = digest_value.as_slice()
+    var out: [HASH_BYTES]u8 = [0; HASH_BYTES]
+    let out_view: [u8] = @out
+    out_view.copy_from(bytes.slice(0, digest_len))
+    Ok(out)
+
+fn same_bytes(a: [u8], b: [u8], n: i64) -> bool
+    var same: bool = true
+    for i in 0..n
+        if a[i] != b[i]
+            same = false
+    same
+
+# The node header, checked before a hash is believed: it names the block kind
+# and bounds the body. A block that is not a node is refused here.
+fn node_header_check(block: [u8]) -> Result<i64, IntegrityError>
+    if block.len != BLOCK_BYTES
+        return Err(IntegrityError.BadLength)
+    if endian_read_u32_le(block, NODE_MAGIC_AT) != NODE_MAGIC
+        return Err(IntegrityError.NodeBadMagic)
+    let body_len: i64 = endian_read_u32_le(block, NODE_BODY_LEN_AT) as i64
+    if body_len > NODE_MAX_BODY
+        return Err(IntegrityError.BadLength)
+    Ok(body_len)
+
+# The node's own check: its trailer hash, then the LBA it names.
+fn node_trailer_check(block: [u8], lba: u64) -> Result<(), IntegrityError>
+    let covered: [u8] = block[NODE_COVERED_BYTES..NODE_TRAILER_HASH_AT]
+    let want: [HASH_BYTES]u8 = digest(covered, NODE_TRAILER_HASH_BYTES)?
+    let got: [u8] = block[NODE_TRAILER_HASH_AT..BLOCK_BYTES]
+    if not same_bytes(@want, got, NODE_TRAILER_HASH_BYTES)
+        return Err(IntegrityError.NodeTrailerMismatch)
+    if endian_read_u64_le(block, NODE_ADDRESS_AT) != lba
+        return Err(IntegrityError.NodeAddressMismatch)
+    Ok(())
+
+# Build a leaf node holding `body` at `lba` into `out`.
+fn node_build(lba: u64, body: [u8], out: [u8]) -> Result<(), IntegrityError>
+    if out.len != BLOCK_BYTES or body.len > NODE_MAX_BODY
+        return Err(IntegrityError.BadLength)
+    out.zero()
+    endian_write_u32_le(out, NODE_MAGIC_AT, NODE_MAGIC)
+    endian_write_u16_le(out, NODE_ITEM_COUNT_AT, 1)
+    endian_write_u32_le(out, NODE_BODY_LEN_AT, body.len as u32)
+    endian_write_u32_le(out, NODE_STORED_LEN_AT, BLOCK_BYTES as u32)
+    out[NODE_HEADER_BYTES..NODE_HEADER_BYTES + body.len].copy_from(body)
+    endian_write_u64_le(out, NODE_ADDRESS_AT, lba)
+    let covered: [u8] = out[NODE_COVERED_BYTES..NODE_TRAILER_HASH_AT]
+    let check: [HASH_BYTES]u8 = digest(covered, NODE_TRAILER_HASH_BYTES)?
+    let check_view: [u8] = @check
+    out[NODE_TRAILER_HASH_AT..BLOCK_BYTES].copy_from(check_view.slice(0, NODE_TRAILER_HASH_BYTES))
+    Ok(())
+
+fn superblock_decode(block: [u8]) -> Result<Superblock, IntegrityError>
+    if block.len != BLOCK_BYTES
+        return Err(IntegrityError.BadLength)
+    if endian_read_u32_le(block, SUPERBLOCK_MAGIC_AT) != SUPERBLOCK_MAGIC
+        return Err(IntegrityError.SuperblockBadMagic)
+    let check: [HASH_BYTES]u8 = digest(block[0..SUPERBLOCK_HASH_AT], HASH_BYTES)?
+    let stored: [u8] = block[SUPERBLOCK_HASH_AT..BLOCK_BYTES]
+    if not same_bytes(@check, stored, HASH_BYTES)
+        return Err(IntegrityError.SuperblockHashMismatch)
+    var root_hash: [HASH_BYTES]u8 = [0; HASH_BYTES]
+    let root_hash_view: [u8] = @root_hash
+    let hash_end: i64 = SUPERBLOCK_ROOT_HASH_AT + HASH_BYTES
+    root_hash_view.copy_from(block[SUPERBLOCK_ROOT_HASH_AT..hash_end])
+    var pool_id: [SUPERBLOCK_POOL_ID_BYTES]u8 = [0; SUPERBLOCK_POOL_ID_BYTES]
+    let pool_view: [u8] = @pool_id
+    let pool_end: i64 = SUPERBLOCK_POOL_ID_AT + SUPERBLOCK_POOL_ID_BYTES
+    pool_view.copy_from(block[SUPERBLOCK_POOL_ID_AT..pool_end])
+    let root: Ref = Ref {
+        hash: root_hash,
+        stored_len: endian_read_u32_le(block, SUPERBLOCK_STORED_LEN_AT) as i64,
+        logical_len: endian_read_u32_le(block, SUPERBLOCK_LOGICAL_LEN_AT) as i64,
+    }
+    Ok(Superblock {
+        txg: endian_read_u64_le(block, SUPERBLOCK_TXG_AT),
+        root_lba: endian_read_u64_le(block, SUPERBLOCK_ROOT_LBA_AT),
+        root: root,
+        pool_id: pool_id,
+    })
+
+impl MerkleStore
+    # A block address is a 4 KiB block; the crypt layer speaks 512-byte
+    # sectors.
+    fn read_block(self: @&MerkleStore, lba: u64, out: [u8]) -> Result<(), IntegrityError>
+        if lba > MAX_BLOCK_ADDRESS
+            return Err(IntegrityError.OutOfRange)
+        match self.device.read(lba * BLOCK_SECTORS as u64, BLOCK_SECTORS, out)
+            Ok(_) => Ok(())
+            Err(e) => Err(crypt_error(e))
+
+    fn write_block(self: @&MerkleStore, lba: u64, block: [u8]) -> Result<(), IntegrityError>
+        if lba > MAX_BLOCK_ADDRESS
+            return Err(IntegrityError.OutOfRange)
+        match self.device.write(lba * BLOCK_SECTORS as u64, BLOCK_SECTORS, block)
+            Ok(_) => Ok(())
+            Err(e) => Err(crypt_error(e))
+
+    # Write a data block and return the Ref that names it. `logical_len` is
+    # the caller's payload size; the hash covers the whole 4 KiB block.
+    pub fn write_data(self: @&MerkleStore, lba: u64, data: [u8],
+                      logical_len: i64) -> Result<Ref, IntegrityError>
+        if data.len != BLOCK_BYTES or logical_len < 0 or logical_len > BLOCK_BYTES
+            return Err(IntegrityError.BadLength)
+        let hash: [HASH_BYTES]u8 = digest(data, HASH_BYTES)?
+        self.write_block(lba, data)?
+        Ok(Ref { hash: hash, stored_len: BLOCK_BYTES, logical_len: logical_len })
+
+    # Read a data block at `lba` and verify it against `r`. Verification
+    # happens in a scratch block, so `out` receives only authenticated bytes;
+    # on corruption it is left untouched.
+    pub fn read_data(self: @&MerkleStore, lba: u64, r: @Ref,
+                     out: [u8]) -> Result<(), IntegrityError>
+        if r.stored_len != BLOCK_BYTES or out.len < r.stored_len
+            return Err(IntegrityError.BadLength)
+        var block: [BLOCK_BYTES]u8 = [0; BLOCK_BYTES]
+        self.read_block(lba, @block)?
+        let block_view: [u8] = @block
+        let got: [HASH_BYTES]u8 = digest(block_view[0..r.stored_len], HASH_BYTES)?
+        if not same_bytes(@got, @r.hash, HASH_BYTES)
+            return Err(IntegrityError.DataHashMismatch)
+        out[0..r.stored_len].copy_from(block_view[0..r.stored_len])
+        Ok(())
+
+    # Write a leaf node holding `body` at `lba` and return its parent Ref.
+    pub fn write_node(self: @&MerkleStore, lba: u64, body: [u8]) -> Result<Ref, IntegrityError>
+        var block: [BLOCK_BYTES]u8 = [0; BLOCK_BYTES]
+        node_build(lba, body, @block)?
+        let block_view: [u8] = @block
+        let hash: [HASH_BYTES]u8 = digest(block_view[0..NODE_COVERED_BYTES], HASH_BYTES)?
+        self.write_block(lba, @block)?
+        Ok(Ref { hash: hash, stored_len: BLOCK_BYTES, logical_len: BLOCK_BYTES })
+
+    # Read the node at `lba`, verify the parent Ref over its header and body,
+    # then its trailer. Returns the body length.
+    pub fn read_node(self: @&MerkleStore, lba: u64, r: @Ref) -> Result<i64, IntegrityError>
+        if r.stored_len != BLOCK_BYTES
+            return Err(IntegrityError.BadLength)
+        var block: [BLOCK_BYTES]u8 = [0; BLOCK_BYTES]
+        self.read_block(lba, @block)?
+        let body_len: i64 = node_header_check(@block)?
+        let block_view: [u8] = @block
+        let got: [HASH_BYTES]u8 = digest(block_view[0..NODE_COVERED_BYTES], HASH_BYTES)?
+        if not same_bytes(@got, @r.hash, HASH_BYTES)
+            return Err(IntegrityError.NodeHashMismatch)
+        node_trailer_check(@block, lba)?
+        Ok(body_len)
+
+    # Write the superblock that roots one committed state at `lba`.
+    pub fn write_superblock(self: @&MerkleStore, lba: u64, root_lba: u64,
+                            root: @Ref, txg: u64,
+                            pool_id: [SUPERBLOCK_POOL_ID_BYTES]u8) -> Result<(), IntegrityError>
+        var block: [BLOCK_BYTES]u8 = [0; BLOCK_BYTES]
+        let block_view: [u8] = @block
+        endian_write_u32_le(@block, SUPERBLOCK_MAGIC_AT, SUPERBLOCK_MAGIC)
+        endian_write_u16_le(@block, SUPERBLOCK_VERSION_AT, SUPERBLOCK_VERSION)
+        endian_write_u64_le(@block, SUPERBLOCK_TXG_AT, txg)
+        let pool: [u8] = @pool_id
+        let pool_end: i64 = SUPERBLOCK_POOL_ID_AT + SUPERBLOCK_POOL_ID_BYTES
+        block_view[SUPERBLOCK_POOL_ID_AT..pool_end].copy_from(pool)
+        endian_write_u64_le(@block, SUPERBLOCK_ROOT_LBA_AT, root_lba)
+        let root_hash: [HASH_BYTES]u8 = root.hash
+        let root_view: [u8] = @root_hash
+        let hash_end: i64 = SUPERBLOCK_ROOT_HASH_AT + HASH_BYTES
+        block_view[SUPERBLOCK_ROOT_HASH_AT..hash_end].copy_from(root_view)
+        endian_write_u32_le(@block, SUPERBLOCK_STORED_LEN_AT, root.stored_len as u32)
+        endian_write_u32_le(@block, SUPERBLOCK_LOGICAL_LEN_AT, root.logical_len as u32)
+        let check: [HASH_BYTES]u8 = digest(block_view[0..SUPERBLOCK_HASH_AT], HASH_BYTES)?
+        let check_view: [u8] = @check
+        block_view[SUPERBLOCK_HASH_AT..BLOCK_BYTES].copy_from(check_view)
+        self.write_block(lba, @block)
+
+    # Mount: read and authenticate the superblock at `lba`. A tampered
+    # superblock is refused before its root is believed.
+    pub fn mount(self: @&MerkleStore, lba: u64) -> Result<Superblock, IntegrityError>
+        var block: [BLOCK_BYTES]u8 = [0; BLOCK_BYTES]
+        self.read_block(lba, @block)?
+        superblock_decode(@block)
+
+    # One block's plaintext at `lba`, without checking a Ref. Relocation,
+    # scrub and tests need this; a caller moving a block must update the
+    # pointer that names it, or every read of it will be misdirected.
+    pub fn read_block_plain(self: @&MerkleStore, lba: u64, out: [u8]) -> Result<(), IntegrityError>
+        if out.len < BLOCK_BYTES
+            return Err(IntegrityError.BadLength)
+        self.read_block(lba, out)
+
+    # Write one plaintext block at `lba`. See `read_block_plain`.
+    pub fn write_block_plain(self: @&MerkleStore, lba: u64,
+                             block: [u8]) -> Result<(), IntegrityError>
+        if block.len != BLOCK_BYTES
+            return Err(IntegrityError.BadLength)
+        self.write_block(lba, block)

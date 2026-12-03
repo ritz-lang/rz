@@ -1,0 +1,501 @@
+# Tamper detection under full disk encryption.
+#
+# FDE alone keeps a volume confidential: ChaCha20 has no per-sector tag, so a
+# flipped ciphertext byte decrypts to a flipped plaintext byte. Goliath 2's
+# Merkle tree supplies the integrity, because every hash it checks lives in a
+# block the crypt layer encrypts (FULL_DISK_ENCRYPTION.md, "Threat model" and
+# "What must exist first"; GOLIATH2_PROPOSAL.md sections 3, 5.2, 5.4, 5.5).
+#
+# Each case flips one ciphertext byte and requires a named corruption:
+# a data block on read, a tree node on read, the superblock on mount. A block
+# copied to another LBA must also fail, so a read never trusts a location the
+# block itself does not name. A clean volume reads and mounts first, so a
+# failure means the tamper was seen and not that the fixture never worked.
+#
+# The disk is a RAM disk behind the same BlockDevice seam a kernel driver
+# fills. goliath.fde is the crypt layer over it; goliath.merkle is the
+# authenticated layer above. Fixture layout: superblock at block 0, one leaf
+# tree node at block 20, one 4 KiB data block at block 10.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.span { span_from_vec }
+import goliath.block_store { BlockDevice }
+import goliath.fde { CryptDevice, CryptError, crypt_device_new, FDE_SECTOR_BYTES }
+import goliath.merkle {
+    MerkleStore, merkle_store_new, Ref, Superblock, IntegrityError,
+    BLOCK_BYTES, BLOCK_SECTORS,
+}
+
+# The volume's first 64 KiB are the unencrypted FDE header region; Goliath's
+# block 0 is the payload's first sector.
+const HEADER_SECTORS: u64 = 128
+const DISK_SECTORS: u64 = 512
+
+const SUPERBLOCK_LBA: u64 = 0
+const DATA_LBA: u64 = 10
+const NODE_LBA: u64 = 20
+
+# A fixed known key: this is a tamper test, not a key-management one.
+const TEST_KEY: [32]u8 = [
+    0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+    0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF,
+    0x0F, 0x1E, 0x2D, 0x3C, 0x4B, 0x5A, 0x69, 0x78,
+    0x87, 0x96, 0xA5, 0xB4, 0xC3, 0xD2, 0xE1, 0xF0
+]
+const TEST_VOLUME_ID: [4]u8 = [0x7A, 0x11, 0xC3, 0x5E]
+const POOL_ID_BYTES: i64 = 16
+const TEST_POOL_ID: [POOL_ID_BYTES]u8 = [
+    0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF,
+    0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10
+]
+
+# ---------------------------------------------------------------------------
+# RAM disk
+# ---------------------------------------------------------------------------
+
+struct RamDisk
+    data: Vec<u8>
+    sectors: u64
+    fail_io: bool
+
+# The three callbacks take raw pointers because that is BlockDevice's vtable
+# ABI, and the helpers pass the RamDisk as one because the store's
+# BlockDevice holds it; the RamDisk outlives the store in every test.
+# `count` is a sector count, bounds-checked before the pointer is used.
+fn ram_read(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
+    let d: *RamDisk = dev as *RamDisk
+    if d.fail_io or lba + count as u64 > d.sectors
+        return -5
+    let base: i64 = (lba * FDE_SECTOR_BYTES as u64) as i64
+    let disk: [u8] = d.data[base..base + count as i64 * FDE_SECTOR_BYTES]
+    for i in 0..disk.len
+        *(buf + i) = disk[i]
+    0
+
+fn ram_write(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
+    let d: *RamDisk = dev as *RamDisk
+    if d.fail_io or lba + count as u64 > d.sectors
+        return -5
+    let base: i64 = (lba * FDE_SECTOR_BYTES as u64) as i64
+    let disk: [u8] = d.data[base..base + count as i64 * FDE_SECTOR_BYTES]
+    for i in 0..disk.len
+        disk[i] = *(buf + i)
+    0
+
+fn ram_flush(dev: *u8) -> i32
+    let d: *RamDisk = dev as *RamDisk
+    if d.fail_io
+        return -5
+    0
+
+fn ram_new(sectors: u64) -> RamDisk
+    let bytes: i64 = (sectors * FDE_SECTOR_BYTES as u64) as i64
+    RamDisk { data: vec_zeroed<u8>(bytes), sectors: sectors, fail_io: false }
+
+impl Drop for RamDisk
+    fn drop(self: @&RamDisk)
+        self.data.deinit()
+
+fn ram_device(d: *RamDisk) -> BlockDevice
+    BlockDevice {
+        dev: d as *u8,
+        sectors: d.sectors,
+        read: ram_read,
+        write: ram_write,
+        flush: ram_flush,
+    }
+
+# The encrypted block store over `d`. `d` must outlive the store.
+fn store_over(d: *RamDisk) -> MerkleStore
+    let payload_sectors: u64 = d.sectors - HEADER_SECTORS
+    let crypt: CryptDevice = crypt_device_new(
+        ram_device(d), TEST_KEY, TEST_VOLUME_ID, HEADER_SECTORS, payload_sectors)
+    merkle_store_new(crypt)
+
+# Flip one bit in the ciphertext of block `lba`, at byte `offset` in the
+# block. `lba` is a Goliath block; the crypt layer maps it after the header.
+fn flip_block_byte(d: *RamDisk, lba: u64, offset: i64)
+    let physical: u64 = HEADER_SECTORS + lba * BLOCK_SECTORS as u64
+    let at: i64 = (physical * FDE_SECTOR_BYTES as u64) as i64 + offset
+    d.data[at] = d.data[at] ^ 0xFF
+
+# The ciphertext of block `lba` as it sits on the media.
+fn ciphertext_at(d: *RamDisk, lba: u64, out: [u8])
+    let physical: u64 = HEADER_SECTORS + lba * BLOCK_SECTORS as u64
+    let base: i64 = (physical * FDE_SECTOR_BYTES as u64) as i64
+    let media: [u8] = span_from_vec(@d.data)
+    out.copy_from(media[base..base + out.len])
+
+# Write raw ciphertext to block `lba`, as moving a block on the media does.
+fn ciphertext_to(d: *RamDisk, lba: u64, bytes: [u8])
+    let physical: u64 = HEADER_SECTORS + lba * BLOCK_SECTORS as u64
+    let base: i64 = (physical * FDE_SECTOR_BYTES as u64) as i64
+    let media: [u8] = span_from_vec(@d.data)
+    media[base..base + bytes.len].copy_from(bytes)
+
+# ---------------------------------------------------------------------------
+# Fixture
+# ---------------------------------------------------------------------------
+
+# Write a clean volume: a data block, a leaf node and the superblock that
+# roots it. Returns the data block's Ref.
+[[test_helper]]
+fn format_volume(store: @&MerkleStore) -> Ref
+    var data: [BLOCK_BYTES]u8 = [0; BLOCK_BYTES]
+    let data_view: [u8] = @data
+    for i in 0..BLOCK_BYTES
+        data_view[i] = (i * 7 + 13) as u8
+    var data_ref: Ref = Ref.zero()
+    match store.write_data(DATA_LBA, data_view, BLOCK_BYTES)
+        Ok(r) => data_ref = r
+        Err(_) =>
+            assert false, "format: the data block writes"
+
+    var body: [64]u8 = [0; 64]
+    let body_view: [u8] = @body
+    for i in 0..body_view.len
+        body_view[i] = (i * 3 + 1) as u8
+    var node_ref: Ref = Ref.zero()
+    match store.write_node(NODE_LBA, body_view)
+        Ok(r) => node_ref = r
+        Err(_) =>
+            assert false, "format: the tree node writes"
+
+    match store.write_superblock(
+        SUPERBLOCK_LBA, NODE_LBA, @node_ref, 1, TEST_POOL_ID)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "format: the superblock writes"
+    data_ref
+
+# The node Ref of a clean volume.
+[[test_helper]]
+fn node_ref_of(store: @&MerkleStore) -> Ref
+    var sb: Superblock = Superblock.empty()
+    match store.mount(SUPERBLOCK_LBA)
+        Ok(s) => sb = s
+        Err(_) =>
+            assert false, "the clean superblock mounts"
+    sb.root()
+
+# The mounted superblock names the fixture's pool.
+[[test_helper]]
+fn same_pool(id: [POOL_ID_BYTES]u8) -> bool
+    var same: bool = true
+    for i in 0..POOL_ID_BYTES
+        if id[i] != TEST_POOL_ID[i]
+            same = false
+    same
+
+# Wrong-nonce plaintext is garbage, so the header check or the parent Ref
+# catches a moved ciphertext block; either one is a named corruption.
+[[test_helper]]
+fn moved_ciphertext_is_named(e: IntegrityError) -> bool
+    e == IntegrityError.NodeBadMagic or e == IntegrityError.NodeHashMismatch
+
+[[test_helper]]
+fn expect_read(store: @&MerkleStore, lba: u64, r: @Ref, out: [u8])
+    match store.read_data(lba, r, out)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a clean data block reads"
+
+[[test_helper]]
+fn expect_node(store: @&MerkleStore, lba: u64, r: @Ref)
+    match store.read_node(lba, r)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a clean tree node verifies"
+
+# ---------------------------------------------------------------------------
+# The clean case, so each tamper failure is attributable to the flip
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_fde_tamper_clean_volume_reads_and_mounts() -> i32
+    var disk: RamDisk = ram_new(DISK_SECTORS)
+    var store: MerkleStore = store_over(@disk)
+    let data_ref: Ref = format_volume(@&store)
+
+    var out: [BLOCK_BYTES]u8 = [0; BLOCK_BYTES]
+    expect_read(@&store, DATA_LBA, @data_ref, @out)
+    let node_ref: Ref = node_ref_of(@&store)
+    expect_node(@&store, NODE_LBA, @node_ref)
+    match store.mount(SUPERBLOCK_LBA)
+        Ok(sb) =>
+            assert sb.txg() == 1, "the committed state's txg"
+            assert sb.root_lba() == NODE_LBA, "the root is the leaf node"
+            assert same_pool(sb.pool_id()), "the committed state's pool"
+        Err(_) =>
+            assert false, "a clean superblock mounts"
+
+    0
+
+# ---------------------------------------------------------------------------
+# A flipped ciphertext byte of a data block fails the Merkle hash
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_fde_tamper_data_block_byte_is_a_named_corruption() -> i32
+    var disk: RamDisk = ram_new(DISK_SECTORS)
+    var store: MerkleStore = store_over(@disk)
+    let data_ref: Ref = format_volume(@&store)
+
+    var out: [BLOCK_BYTES]u8 = [0; BLOCK_BYTES]
+    expect_read(@&store, DATA_LBA, @data_ref, @out)
+
+    flip_block_byte(@disk, DATA_LBA, 100)
+    match store.read_data(DATA_LBA, @data_ref, @out)
+        Ok(_) =>
+            assert false, "a flipped data byte read as forged data"
+        Err(e) =>
+            assert e == IntegrityError.DataHashMismatch, "a flipped data byte is DataHashMismatch"
+
+    0
+
+# ---------------------------------------------------------------------------
+# A flipped ciphertext byte of a tree node fails its parent's Ref hash
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_fde_tamper_tree_node_byte_is_a_named_corruption() -> i32
+    var disk: RamDisk = ram_new(DISK_SECTORS)
+    var store: MerkleStore = store_over(@disk)
+    let data_ref: Ref = format_volume(@&store)
+    let node_ref: Ref = node_ref_of(@&store)
+    expect_node(@&store, NODE_LBA, @node_ref)
+
+    # Byte 100 is inside the header/body region the parent Ref covers, not
+    # the trailer, so this is the node's content hash that must fail.
+    flip_block_byte(@disk, NODE_LBA, 100)
+    match store.read_node(NODE_LBA, @node_ref)
+        Ok(_) =>
+            assert false, "a flipped node byte verified as a forged node"
+        Err(e) =>
+            assert e == IntegrityError.NodeHashMismatch, "a flipped node byte is NodeHashMismatch"
+
+    # The data block is untouched: the damage stays local to the node.
+    var out: [BLOCK_BYTES]u8 = [0; BLOCK_BYTES]
+    expect_read(@&store, DATA_LBA, @data_ref, @out)
+
+    0
+
+# ---------------------------------------------------------------------------
+# A flipped ciphertext byte of the superblock fails the mount
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_fde_tamper_superblock_byte_is_a_named_corruption() -> i32
+    var disk: RamDisk = ram_new(DISK_SECTORS)
+    var store: MerkleStore = store_over(@disk)
+    format_volume(@&store)
+    match store.mount(SUPERBLOCK_LBA)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the clean superblock mounts"
+
+    flip_block_byte(@disk, SUPERBLOCK_LBA, 40)
+    match store.mount(SUPERBLOCK_LBA)
+        Ok(_) =>
+            assert false, "a flipped superblock mounted as a forged root"
+        Err(e) =>
+            assert e == IntegrityError.SuperblockHashMismatch, "a flipped superblock hash"
+
+    0
+
+# ---------------------------------------------------------------------------
+# A block moved to another LBA does not verify where it is read
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_fde_tamper_block_moved_to_another_lba_fails() -> i32
+    var disk: RamDisk = ram_new(DISK_SECTORS)
+    var store: MerkleStore = store_over(@disk)
+    format_volume(@&store)
+    let node_ref: Ref = node_ref_of(@&store)
+    expect_node(@&store, NODE_LBA, @node_ref)
+
+    # The ciphertext copied to another LBA decrypts under that LBA's nonce,
+    # so its plaintext differs from the one the Ref names: FDE binds a
+    # sector's keystream to its address.
+    var cipher: [BLOCK_BYTES]u8 = [0; BLOCK_BYTES]
+    ciphertext_at(@disk, NODE_LBA, @cipher)
+    ciphertext_to(@disk, NODE_LBA + 1, @cipher)
+    match store.read_node(NODE_LBA + 1, @node_ref)
+        Ok(_) =>
+            assert false, "moved ciphertext verified at its new LBA"
+        Err(e) =>
+            # Wrong-nonce plaintext is garbage, so either the header check or
+            # the parent Ref catches it; both are named corruption.
+            assert moved_ciphertext_is_named(e), "moved ciphertext is a named corruption"
+
+    # A block relocated with its plaintext intact (the attacker holds the
+    # key, or a pointer is misdirected) still fails: the node names the LBA
+    # it was written at, and the parent Ref does not authenticate a new one.
+    var block: [BLOCK_BYTES]u8 = [0; BLOCK_BYTES]
+    match store.read_block_plain(NODE_LBA, @block)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the clean node block reads"
+    match store.write_block_plain(NODE_LBA + 2, @block)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the relocated node writes"
+    match store.read_node(NODE_LBA + 2, @node_ref)
+        Ok(_) =>
+            assert false, "a relocated node verified at its new LBA"
+        Err(e) =>
+            assert e == IntegrityError.NodeAddressMismatch, "a relocated node fails"
+
+    0
+
+# ---------------------------------------------------------------------------
+# The crypt layer itself: round trip, nonce binding, and its named failures
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_fde_crypt_round_trips_and_binds_sector() -> i32
+    var disk: RamDisk = ram_new(DISK_SECTORS)
+    let dev: BlockDevice = ram_device(@disk)
+    var crypt: CryptDevice = crypt_device_new(
+        dev, TEST_KEY, TEST_VOLUME_ID, HEADER_SECTORS,
+        DISK_SECTORS - HEADER_SECTORS)
+    assert crypt.sectors() == DISK_SECTORS - HEADER_SECTORS, "the payload sector count"
+
+    var plain: [FDE_SECTOR_BYTES]u8 = [0; FDE_SECTOR_BYTES]
+    let plain_view: [u8] = @plain
+    for i in 0..plain_view.len
+        plain_view[i] = (i * 5 + 1) as u8
+    match crypt.write(3, 1, plain_view)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a payload sector writes"
+    match crypt.flush()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the payload write flushes"
+
+    # The media holds ciphertext, not the plaintext the store gave it.
+    let at: i64 = ((HEADER_SECTORS + 3) * FDE_SECTOR_BYTES as u64) as i64
+    var differs: bool = false
+    for i in 0..plain_view.len
+        if disk.data[at + i] != plain_view[i]
+            differs = true
+    assert differs, "the payload sector is ciphertext"
+
+    var back: [FDE_SECTOR_BYTES]u8 = [0; FDE_SECTOR_BYTES]
+    let back_view: [u8] = @back
+    match crypt.read(3, 1, back_view)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a payload sector reads"
+    var same: bool = true
+    for i in 0..plain_view.len
+        if back_view[i] != plain_view[i]
+            same = false
+    assert same, "the payload sector round-trips"
+
+    match crypt.read(crypt.sectors(), 1, back_view)
+        Ok(_) =>
+            assert false, "a read past the payload fails"
+        Err(e) =>
+            assert e == CryptError.OutOfRange, "a read past the payload is OutOfRange"
+
+    var short: [16]u8 = [0; 16]
+    let short_view: [u8] = @short
+    match crypt.read(3, 1, short_view)
+        Ok(_) =>
+            assert false, "a short buffer read as a payload sector"
+        Err(e) =>
+            assert e == CryptError.BadLength, "a short buffer is BadLength"
+
+    let beyond: CryptDevice = crypt_device_new(
+        ram_device(@disk), TEST_KEY, TEST_VOLUME_ID, 0xFFFFFFFFFFFFFFFC, 8)
+    match beyond.read(0, 1, back_view)
+        Ok(_) =>
+            assert false, "an unaddressable geometry read"
+        Err(e) =>
+            assert e == CryptError.OutOfRange, "unaddressable geometry is OutOfRange"
+
+    disk.fail_io = true
+    match crypt.flush()
+        Ok(_) =>
+            assert false, "a failed flush is reported"
+        Err(e) =>
+            assert e == CryptError.Io, "a failed flush is Io"
+
+    0
+
+# ---------------------------------------------------------------------------
+# The node trailer is outside its parent's Ref, so it carries its own check
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_fde_tamper_node_trailer_byte_is_a_named_corruption() -> i32
+    var disk: RamDisk = ram_new(DISK_SECTORS)
+    var store: MerkleStore = store_over(@disk)
+    format_volume(@&store)
+    let node_ref: Ref = node_ref_of(@&store)
+    expect_node(@&store, NODE_LBA, @node_ref)
+
+    # A trailer byte is not covered by the parent Ref: the node's own hash
+    # must be what catches it.
+    flip_block_byte(@disk, NODE_LBA, BLOCK_BYTES - 24)
+    match store.read_node(NODE_LBA, @node_ref)
+        Ok(_) =>
+            assert false, "a flipped trailer byte verified as a node"
+        Err(e) =>
+            assert e == IntegrityError.NodeTrailerMismatch, "a flipped trailer byte"
+
+    0
+
+# ---------------------------------------------------------------------------
+# Blocks of the wrong kind, bad lengths, out-of-range addresses and I/O
+# errors are named, not confused with a hash mismatch
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_fde_foreign_block_and_limits_are_named() -> i32
+    var disk: RamDisk = ram_new(DISK_SECTORS)
+    var store: MerkleStore = store_over(@disk)
+    let data_ref: Ref = format_volume(@&store)
+
+    match store.read_node(DATA_LBA, @data_ref)
+        Ok(_) =>
+            assert false, "a data block read as a node"
+        Err(e) =>
+            assert e == IntegrityError.NodeBadMagic, "a data block as a node is NodeBadMagic"
+
+    var zeros: [BLOCK_BYTES]u8 = [0; BLOCK_BYTES]
+    match store.write_block_plain(NODE_LBA + 5, @zeros)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a plain block writes"
+    match store.mount(NODE_LBA + 5)
+        Ok(_) =>
+            assert false, "a zero block mounted as a superblock"
+        Err(e) =>
+            assert e == IntegrityError.SuperblockBadMagic, "a zero block is SuperblockBadMagic"
+
+    var tiny: [16]u8 = [0; 16]
+    match store.write_data(DATA_LBA, @tiny, 16)
+        Ok(_) =>
+            assert false, "a short buffer was written as a block"
+        Err(e) =>
+            assert e == IntegrityError.BadLength, "a short block is BadLength"
+
+    var out: [BLOCK_BYTES]u8 = [0; BLOCK_BYTES]
+    match store.read_data(DISK_SECTORS, @data_ref, @out)
+        Ok(_) =>
+            assert false, "a block past the payload read"
+        Err(e) =>
+            assert e == IntegrityError.OutOfRange, "a block past the payload is OutOfRange"
+
+    disk.fail_io = true
+    match store.mount(SUPERBLOCK_LBA)
+        Ok(_) =>
+            assert false, "a failed device read mounted"
+        Err(e) =>
+            assert e == IntegrityError.Io, "a failed device read is Io"
+
+    0

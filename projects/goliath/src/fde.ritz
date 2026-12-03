@@ -1,0 +1,141 @@
+# fde: the full-disk-encryption block layer (FULL_DISK_ENCRYPTION.md).
+#
+# Wraps a BlockDevice and encrypts every 512-byte payload sector with
+# ChaCha20 under the volume's cipher key. The volume's first and last 64 KiB
+# are unencrypted headers; this layer maps Goliath's logical sector 0 to the
+# payload's first sector, so the filesystem sees a device that starts at zero.
+#
+# The nonce is the 4-byte volume id followed by the 8-byte big-endian logical
+# sector number, so every sector is independently addressable and a torn
+# multi-sector write cannot corrupt its neighbours. There is no per-sector
+# tag: FDE gives confidentiality only, and goliath.merkle supplies integrity
+# because its hashes live in blocks this layer encrypts.
+
+import ritzlib.endian { endian_write_u64_be }
+import ritzlib.result
+import ritzlib.span
+import cryptosec.chacha20 { chacha20_xor }
+import goliath.block_store { BlockDevice }
+
+pub const FDE_SECTOR_BYTES: i64 = 512
+pub const FDE_KEY_BYTES: i64 = 32
+pub const FDE_VOLUME_ID_BYTES: i64 = 4
+const FDE_NONCE_BYTES: i64 = FDE_VOLUME_ID_BYTES + 8
+# Counter starts at zero for each sector: 512 bytes is exactly eight blocks.
+const FDE_COUNTER_START: u32 = 0
+const U64_MAX: u64 = 0xFFFFFFFFFFFFFFFF
+
+# Why the crypt layer refused an operation. It never reports corruption:
+# without a tag every ciphertext decrypts to some plaintext.
+pub enum CryptError
+    OutOfRange          # outside the payload, or a geometry that cannot be addressed
+    BadLength           # the caller's buffer is shorter than the sectors asked for
+    CipherUnavailable   # ChaCha20 refused the fixed-size key, nonce and counter (a bug)
+    Io                  # the device refused a read, write or flush
+
+# A volume's cipher key and identity, as the kernel's crypt layer holds them.
+pub struct CryptDevice
+    inner: BlockDevice
+    key: [FDE_KEY_BYTES]u8
+    volume_id: [FDE_VOLUME_ID_BYTES]u8
+    first_sector: u64   # physical sector of logical sector 0
+    sectors: u64        # logical sectors the filesystem sees
+
+# The crypt layer over `inner`. Logical sector 0 is physical `first_sector`,
+# and the payload is `sectors` long.
+pub fn crypt_device_new(inner: BlockDevice, key: [FDE_KEY_BYTES]u8,
+                        volume_id: [FDE_VOLUME_ID_BYTES]u8,
+                        first_sector: u64, sectors: u64) -> CryptDevice
+    CryptDevice {
+        inner: inner,
+        key: key,
+        volume_id: volume_id,
+        first_sector: first_sector,
+        sectors: sectors,
+    }
+
+impl CryptDevice
+    # The logical range `lba .. lba + count` lies inside the payload and the
+    # physical range of the whole payload can be addressed. The subtraction
+    # runs only after the bound, so a hostile huge `lba` cannot wrap the
+    # addition into range; the geometry check keeps `first_sector + lba`
+    # from overflowing.
+    fn in_range(self: @&CryptDevice, lba: u64, count: u32) -> bool
+        if self.first_sector > U64_MAX - self.sectors
+            return false
+        if lba > self.sectors
+            return false
+        count as u64 <= self.sectors - lba
+
+    # XOR one sector with the ChaCha20 keystream for its logical index. The
+    # same operation encrypts and decrypts, in place. `data` points at one
+    # whole sector: chacha20_xor's ABI is raw pointers, and this layer checks
+    # the caller's length before it gets here.
+    fn crypt_sector(self: @&CryptDevice, index: u64, data: *u8) -> Result<(), CryptError>
+        var nonce: [FDE_NONCE_BYTES]u8 = [0; FDE_NONCE_BYTES]
+        for i in 0..FDE_VOLUME_ID_BYTES
+            nonce[i] = self.volume_id[i]
+        endian_write_u64_be(@nonce, FDE_VOLUME_ID_BYTES, index)
+        match chacha20_xor(@self.key[0], @nonce[0], FDE_COUNTER_START, data, FDE_SECTOR_BYTES, data)
+            Ok(_) => Ok(())
+            Err(_) => Err(CryptError.CipherUnavailable)
+
+    # Logical sectors the filesystem sees.
+    pub fn sectors(self: @CryptDevice) -> u64
+        self.sectors
+
+    # Read `count` payload sectors at logical `lba` into `buf` and decrypt
+    # them. `buf` must hold `count` sectors; the device read happens first, so
+    # a failed read leaves `buf` as the driver left it and no keystream is
+    # consumed.
+    pub fn read(self: @&CryptDevice, lba: u64, count: u32, buf: [u8]) -> Result<(), CryptError>
+        let fits: bool = self.in_range(lba, count)
+        if not fits
+            return Err(CryptError.OutOfRange)
+        if buf.len < count as i64 * FDE_SECTOR_BYTES
+            return Err(CryptError.BadLength)
+        let read_fn: fn(*u8, u64, u32, *u8) -> i32 = self.inner.read
+        if read_fn(self.inner.dev, self.first_sector + lba, count, buf.as_ptr()) != 0
+            return Err(CryptError.Io)
+        var s: i64 = 0
+        while s < count as i64
+            self.crypt_sector(lba + s as u64, buf.get_ptr(s * FDE_SECTOR_BYTES))?
+            s += 1
+        Ok(())
+
+    # Encrypt `count` payload sectors from `buf` and write them. The caller's
+    # plaintext is not modified: each sector is encrypted into a scratch
+    # buffer and written on its own, so a torn write cannot corrupt a
+    # neighbour.
+    pub fn write(self: @&CryptDevice, lba: u64, count: u32, buf: [u8]) -> Result<(), CryptError>
+        let fits: bool = self.in_range(lba, count)
+        if not fits
+            return Err(CryptError.OutOfRange)
+        if buf.len < count as i64 * FDE_SECTOR_BYTES
+            return Err(CryptError.BadLength)
+        let write_fn: fn(*u8, u64, u32, *u8) -> i32 = self.inner.write
+        var s: i64 = 0
+        while s < count as i64
+            var sector: [FDE_SECTOR_BYTES]u8 = [0; FDE_SECTOR_BYTES]
+            let sector_view: [u8] = @sector
+            sector_view.copy_from(buf.slice(s * FDE_SECTOR_BYTES, (s + 1) * FDE_SECTOR_BYTES))
+            self.crypt_sector(lba + s as u64, sector_view.as_ptr())?
+            let physical: u64 = self.first_sector + lba + s as u64
+            if write_fn(self.inner.dev, physical, 1, sector_view.as_ptr()) != 0
+                return Err(CryptError.Io)
+            s += 1
+        Ok(())
+
+    # Flush every write this layer acknowledged.
+    pub fn flush(self: @&CryptDevice) -> Result<(), CryptError>
+        let flush_fn: fn(*u8) -> i32 = self.inner.flush
+        if flush_fn(self.inner.dev) != 0
+            return Err(CryptError.Io)
+        Ok(())
+
+# Wipe the cipher key once the volume is locked or shut down (the lifecycle
+# half of E5). secure_zero is volatile, so the optimizer cannot elide it.
+impl Drop for CryptDevice
+    fn drop(self: @&CryptDevice)
+        let key_view: [u8] = @self.key
+        key_view.secure_zero()

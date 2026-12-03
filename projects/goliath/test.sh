@@ -140,6 +140,20 @@ declare -A seen=() via=()
 # a violation can print the path.
 closure_walk() {
     local mod=$1 from=$2 rel dir file dep
+    # A bare import is a sibling module of the importer's package: the
+    # compiler's namespace is flat within a package, so cryptosec's
+    # `import mem` is cryptosec.mem. Resolve it before the package case.
+    case $mod in
+        *.*) ;;
+        cryptosec.*) ;;
+        *)
+            case $from in
+                cryptosec.*) mod="cryptosec.$mod" ;;
+                goliath.*)   mod="goliath.$mod" ;;
+                ritzlib.*)   mod="ritzlib.$mod" ;;
+            esac
+            ;;
+    esac
     [ -n "${seen[$mod]+x}" ] && return 0
     seen[$mod]=1; via[$mod]=$from
     case $mod in
