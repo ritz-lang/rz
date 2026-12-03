@@ -1,0 +1,330 @@
+# The window manager's workspace geometry: a tree of splits and leaves.
+#
+# A workspace is one tree. A split divides its rect among its children in
+# proportion to their weights; a leaf is one client surface. The four
+# presets name the tree Alt+Space cycles through, and `places` turns a tree
+# into the rect each live surface must be configured to. `configure_all`
+# delivers those rects through a `SurfaceSink`, so the protocol side (which
+# sends Configure) and a test's mock are the same caller.
+#
+# The tree is an arena: a node is an index into `Tree.nodes`, and a split's
+# children are a run of `Tree.branches`. Nodes and branches are copy values,
+# so walking the tree borrows it without moving any node out.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+
+import types.id { SurfaceId }
+import types.rect { Rect }
+
+# Screen space between two neighbouring panes.
+pub const GAP: i64 = 8
+
+# The weight of an equal share in a split.
+const EQUAL_WEIGHT: f32 = 1.0
+# The master pane's share beside one equal column: two thirds.
+const MASTER_WEIGHT: f32 = 2.0
+
+# The direction a split lays its children out.
+enum SplitDir
+    Columns     # left to right
+    Rows        # top to bottom
+
+# The workspace layouts Alt+Space cycles through, in chord order.
+pub enum Preset
+    Vsplit      # N equal columns
+    Hsplit      # N equal rows
+    Bento       # a master pane and a grid for the rest
+    Full        # one leaf shown; the others stay alive and configured
+
+impl Preset
+    # The next preset in the Alt+Space cycle.
+    pub fn cycled(self: Preset) -> Preset
+        match self
+            Vsplit => Hsplit
+            Hsplit => Bento
+            Bento => Full
+            Full => Vsplit
+
+# One child of a split: the node it points at and its share of the split.
+struct Branch
+    node: i64
+    weight: f32
+
+# A node of the arena tree. A split names a run of branches in `Tree.branches`
+# by its first index and count.
+enum NodeKind
+    Split(SplitDir, i64, i64)
+    Leaf(SurfaceId)
+
+# One surface's rect in a laid-out workspace. `visible` is false for a live
+# leaf the `full` preset has configured but does not show.
+pub struct Place
+    surface: SurfaceId
+    rect: Rect
+    visible: bool
+
+impl Place
+    # The surface this place configures.
+    pub fn surface(self: @Place) -> SurfaceId
+        self.surface
+
+    # The area the surface fills.
+    pub fn rect(self: @Place) -> Rect
+        self.rect
+
+    # Whether the compositor draws this surface now.
+    pub fn visible(self: @Place) -> bool
+        self.visible
+
+# Where a Configure goes. The window manager's client implements it with the
+# display connection; a test implements it with a list of calls.
+pub trait SurfaceSink
+    fn configure(self: @&Self, surface: SurfaceId, rect: Rect)
+
+# A workspace tree over `surfaces`, arranged by `preset`. `focused` is an
+# index into `surfaces`; a bento layout puts that surface in the master cell.
+# An empty list makes an empty tree, and out-of-range focus clamps.
+pub struct Tree
+    nodes: Vec<NodeKind>
+    branches: Vec<Branch>
+    surfaces: Vec<SurfaceId>    # insertion order, the caller's pane list
+    preset: Preset
+    focus: i64                  # an index into surfaces
+    root: Option<i64>           # the root node, or None when there are no surfaces
+
+impl Tree
+    # The tree for `preset` over `surfaces`, focused on index `focused`.
+    pub fn preset(preset: Preset, surfaces: [SurfaceId], focused: i64) -> Tree
+        var stored: Vec<SurfaceId> = vec_new<SurfaceId>()
+        for i in 0..surfaces.len()
+            stored.push(surfaces.get(i))
+        var tree: Tree = Tree {
+            nodes: vec_new<NodeKind>(),
+            branches: vec_new<Branch>(),
+            surfaces: stored,
+            preset: preset,
+            focus: 0,
+            root: None
+        }
+        if tree.surfaces.len() > 0
+            tree.focus = clamp_index(focused, tree.surfaces.len())
+        tree.rebuild()
+        tree
+
+    # The configured, laid-out places of every surface, in spatial order.
+    # In `full`, every surface is configured to the whole area (so it is
+    # ready whichever becomes shown) and only the focused one is visible.
+    pub fn places(self: @Tree, area: Rect) -> Vec<Place>
+        var out: Vec<Place> = vec_new<Place>()
+        let count: i64 = self.surfaces.len()
+        if count == 0
+            return out
+        if self.preset == Preset.Full
+            let shown: SurfaceId = self.surfaces.get(self.focus)
+            for i in 0..count
+                let surface: SurfaceId = self.surfaces.get(i)
+                out.push(Place {
+                    surface: surface,
+                    rect: area,
+                    visible: surface.raw() == shown.raw()
+                })
+            return out
+        match self.root
+            Some(root) =>
+                self.layout_node(root, area, @&out)
+            None => pass
+        out
+
+    # The index of the focused surface.
+    pub fn focus_index(self: @Tree) -> i64
+        self.focus
+
+    # Focus the surface at `index` (clamped). A bento layout rebuilds so the
+    # focused surface moves into the master cell.
+    pub fn set_focus(self: @&Tree, index: i64)
+        if self.surfaces.len() == 0
+            return
+        self.focus = clamp_index(index, self.surfaces.len())
+        self.rebuild()
+
+    # Rebuild the nodes from the surfaces and the current preset.
+    fn rebuild(self: @&Tree)
+        self.nodes.clear()
+        self.branches.clear()
+        let count: i64 = self.surfaces.len()
+        if count == 0
+            self.root = None
+            return
+        let order: Vec<SurfaceId> = self.ordered()
+        match self.preset
+            Preset.Vsplit => self.root = Some(self.uniform(SplitDir.Columns, @order))
+            Preset.Hsplit => self.root = Some(self.uniform(SplitDir.Rows, @order))
+            Preset.Bento => self.root = Some(self.bento(@order))
+            Preset.Full => self.root = None     # `places` handles full itself
+
+    # The surfaces in tree order: the focused surface first in a bento tree
+    # of three or more, otherwise the caller's order.
+    fn ordered(self: @Tree) -> Vec<SurfaceId>
+        var out: Vec<SurfaceId> = vec_new<SurfaceId>()
+        let count: i64 = self.surfaces.len()
+        if self.preset == Preset.Bento and count >= 3
+            out.push(self.surfaces.get(self.focus))
+            for i in 0..count
+                if i != self.focus
+                    out.push(self.surfaces.get(i))
+        else
+            for i in 0..count
+                out.push(self.surfaces.get(i))
+        out
+
+    # Append one leaf and return its node index.
+    fn leaf(self: @&Tree, surface: SurfaceId) -> i64
+        self.nodes.push(NodeKind.Leaf(surface))
+        self.nodes.len() - 1
+
+    # Append a split over `parts` and return its node index.
+    fn split(self: @&Tree, dir: SplitDir, parts: [Branch]) -> i64
+        let first: i64 = self.branches.len()
+        for i in 0..parts.len()
+            self.branches.push(parts.get(i))
+        self.nodes.push(NodeKind.Split(dir, first, parts.len()))
+        self.nodes.len() - 1
+
+    # A one-weight split over every surface in `order`.
+    fn uniform(self: @&Tree, dir: SplitDir, order: @Vec<SurfaceId>) -> i64
+        var parts: Vec<Branch> = vec_new<Branch>()
+        for i in 0..order.len()
+            parts.push(Branch { node: self.leaf(order.get(i)), weight: EQUAL_WEIGHT })
+        self.split(dir, span_from_vec<Branch>(@parts))
+
+    # A 1:1 split over two existing nodes.
+    fn pair(self: @&Tree, dir: SplitDir, a: i64, b: i64) -> i64
+        var parts: Vec<Branch> = vec_new<Branch>()
+        parts.push(Branch { node: a, weight: EQUAL_WEIGHT })
+        parts.push(Branch { node: b, weight: EQUAL_WEIGHT })
+        self.split(dir, span_from_vec<Branch>(@parts))
+
+    # The bento tree over `order`: the first surface is the master.
+    fn bento(self: @&Tree, order: @Vec<SurfaceId>) -> i64
+        let count: i64 = order.len()
+        match count
+            1 => self.leaf(order.get(0))
+            2 => self.uniform(SplitDir.Columns, order)
+            3 =>
+                # Master left at two thirds, two stacked right.
+                let master: i64 = self.leaf(order.get(0))
+                let right: i64 = self.pair(
+                    SplitDir.Rows, self.leaf(order.get(1)), self.leaf(order.get(2))
+                )
+                var parts: Vec<Branch> = vec_new<Branch>()
+                parts.push(Branch { node: master, weight: MASTER_WEIGHT })
+                parts.push(Branch { node: right, weight: EQUAL_WEIGHT })
+                self.split(SplitDir.Columns, span_from_vec<Branch>(@parts))
+            4 =>
+                let top: i64 = self.pair(
+                    SplitDir.Columns, self.leaf(order.get(0)), self.leaf(order.get(1))
+                )
+                let bottom: i64 = self.pair(
+                    SplitDir.Columns, self.leaf(order.get(2)), self.leaf(order.get(3))
+                )
+                self.pair(SplitDir.Rows, top, bottom)
+            _ =>
+                # Two balanced rows: the top takes the odd pane.
+                let top_count: i64 = (count + 1) / 2
+                let top: i64 = self.row(SplitDir.Columns, order, 0, top_count)
+                let bottom: i64 = self.row(
+                    SplitDir.Columns, order, top_count, count - top_count
+                )
+                self.pair(SplitDir.Rows, top, bottom)
+
+    # A one-weight split over `count` surfaces from `order` starting at `from`.
+    fn row(
+        self: @&Tree, dir: SplitDir, order: @Vec<SurfaceId>, from: i64, count: i64
+    ) -> i64
+        var parts: Vec<Branch> = vec_new<Branch>()
+        for i in 0..count
+            parts.push(Branch {
+                node: self.leaf(order.get(from + i)),
+                weight: EQUAL_WEIGHT
+            })
+        self.split(dir, span_from_vec<Branch>(@parts))
+
+    # Walk one node, dividing `area` among a split's children.
+    fn layout_node(self: @Tree, node: i64, area: Rect, out: @&Vec<Place>)
+        match self.nodes.get(node)
+            NodeKind.Leaf(surface) =>
+                out.push(Place { surface: surface, rect: area, visible: true })
+            NodeKind.Split(dir, first, count) =>
+                let rects: Vec<Rect> = self.child_rects(area, dir, first, count)
+                for i in 0..count
+                    let branch: Branch = self.branches.get(first + i)
+                    self.layout_node(branch.node, rects.get(i), out)
+
+    # The rects of `count` children of a split over `area`. The weights, the
+    # gaps and every child's extent add up to the area's length; equal weights
+    # leave the rounding remainder to the last children.
+    fn child_rects(
+        self: @Tree, area: Rect, dir: SplitDir, first: i64, count: i64
+    ) -> Vec<Rect>
+        var rects: Vec<Rect> = vec_new<Rect>()
+        if count <= 0
+            return rects
+        let columns: bool = match dir
+            SplitDir.Columns => true
+            SplitDir.Rows => false
+        let length: i64 = if columns then area.width as i64 else area.height as i64
+        let gaps: i64 = count - 1
+        let gap: i64 = if gaps == 0 then 0 else min_i64(GAP, max_i64(length - count, 0) / gaps)
+        let avail: i64 = max_i64(length - gaps * gap, count)
+        var total: f32 = 0.0
+        var positive: bool = true
+        for i in 0..count
+            let weight: f32 = self.branches.get(first + i).weight
+            if weight > 0.0
+                total += weight
+            else
+                positive = false
+        if not positive
+            total = count as f32
+        let origin: i64 = if columns then area.left() as i64 else area.top() as i64
+        var cumulative: f32 = 0.0
+        var used: i64 = 0
+        for i in 0..count
+            let weight: f32 = self.branches.get(first + i).weight
+            let share: f32 = if positive then weight else 1.0
+            cumulative += share
+            let end: i64 = rounded(avail as f32 * cumulative / total)
+            let size: i64 = end - used
+            let start: i64 = origin + used + gap * i
+            if columns
+                rects.push(Rect.new(start as i32, area.top(), size as u32, area.height))
+            else
+                rects.push(Rect.new(area.left(), start as i32, area.width, size as u32))
+            used = end
+        rects
+
+# Send every place's rect to `sink` as a Configure: one per live surface.
+pub fn configure_all<S: SurfaceSink>(tree: @Tree, area: Rect, sink: @&S)
+    let places: Vec<Place> = tree.places(area)
+    for i in 0..places.len()
+        let place: Place = places.get(i)
+        sink.configure(place.surface, place.rect)
+
+fn clamp_index(index: i64, count: i64) -> i64
+    if index < 0
+        return 0
+    if index >= count
+        return count - 1
+    index
+
+# `x` rounded to the nearest i64; the cast saturates.
+fn rounded(x: f32) -> i64
+    (x + 0.5) as i64
+
+fn min_i64(a: i64, b: i64) -> i64
+    if a < b then a else b
+
+fn max_i64(a: i64, b: i64) -> i64
+    if a > b then a else b
