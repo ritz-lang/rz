@@ -36,22 +36,24 @@ sections below give the mechanics; this is the policy they serve:
    judges it can break (#4777), each in full. It never runs a full gate
    unless it chooses to. The full gate runs once per train, on its tip.
    `main` never moves without a full gate on the landed SHA.
-5. **Rooms never chase the train; the conductor catches them up** (Aaron,
-   2026-11-25: "We are speculatively & optimistically rebasing off the back
-   of the train, but it's up to the train orchestrator to rebase and catch
-   up. We shouldn't be chasing main in every branch."). A room is based on
-   the deepest tail **once, at spawn** (item 3), and stays on that base
-   until it REAPs. When trains stack, land or are rebuilt, `rz` sends **no**
-   "newer tail", "rebase onto" or "base update" message: `train.sh build`
-   cherry-picks the REAPed commit onto whatever the tail is by then
-   (`APPLIED`), and the train gate covers it. A `CONFLICT` whose resolution
-   is obvious is also the conductor's: `rz` resolves it in the train
-   (Reaping step 7). A room hears about its base only when its car can't
-   board: a `CONFLICT` that isn't obvious (sent to the room that arrived
-   later), a `BAD`, or a red gate that names it (Reaping steps 6 and 7).
-   Never bounce a REAP because `main` or a tail moved. (On 2026-11-24, #4639 was sent four
-   "newer tail" rebases in two hours, and #4677 and #4657 were told to move
-   tails mid-work. That is what this rule forbids.)
+5. **Rooms rebase once, before they submit; the conductor stacks** (Aaron,
+   2026-12-03: "We should be using speculative optimistic merge trains
+   with fix forwarding. Don't have the rooms chase the tip - they start
+   from the tip, they rebase off the tip & run the smoke before
+   submitting to rz, and then rz does the rebase & stack on the queue.").
+   A room starts on the deepest tail at spawn (item 3) and does **not**
+   rebase while it works. Just before its REAP it fetches, rebases its
+   single squashed commit onto the deepest tail, resolves conflicts in
+   its own branch, reruns its smoke plan on the rebased tip,
+   force-pushes with `--force-with-lease`, and REAPs the rebased SHA.
+   `rz` then stacks the car with `train.sh build`, cherry-picking it onto
+   whatever the tail is by then (`APPLIED`); the train gate covers it.
+   Once submitted, a moved tail is the conductor's: never send a room a
+   "newer tail" rebase for a REAP that already arrived (on 2026-11-24,
+   #4639 was sent four in two hours -- that is what this forbids). A
+   `CONFLICT` whose resolution is obvious is resolved in the train by
+   `rz` (Reaping step 7); one that is not goes back to the room, with the
+   exact tip, as a single rebase. Rooms never merge, land or gate.
 6. **A red train is fixed in the train** (Reaping step 6, "Fix forward
    first"). Name the culprit from the failing lines, hold the train's cars
    with `train.sh fail` (trains behind it keep moving), and have the
