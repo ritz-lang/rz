@@ -1,0 +1,422 @@
+# The greeter at native resolution, and the login hand-off.
+#
+# The greeter is a display client: it paints a whole frame at the size the
+# server configures, takes keys, and asks the session to check the password
+# over the auth channel. A failed login is a visible message and the form
+# stays; a successful one sends begin-session and the process is done. It
+# holds no spawn authority, so nothing in this tree starts the session.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import backend.scanout { RamFrame }
+import greeter.app {
+    Greeting, KeyAction, KeyInput, PortError, SessionPort, greet_event, greet_key,
+}
+import greeter.core {
+    AuthOutcome, Greeter, KeyOutcome, Phase, paint,
+    login_origin, splash_word_origin,
+    SPLASH, ACCENT, DENIED_ROW, PASSWORD_ROW,
+}
+import protocol.event { Modifiers }
+import session.font { Face, face_for }
+import types.rect { Rect }
+
+const WIDTH: i64 = 1600
+const HEIGHT: i64 = 900
+const OTHER_WIDTH: i64 = 1920
+const OTHER_HEIGHT: i64 = 1080
+const PASSWORD_LABEL_COLS: i64 = 8
+const BAR_H: i64 = 4
+
+# A session endpoint that remembers what the greeter asked it.
+struct MockSession
+    accept: bool
+    auth_calls: i64
+    begin_calls: i64
+    close_calls: i64
+    last_password: String
+    ops: [8]i64
+    op_count: i64
+
+impl MockSession
+    fn new(accept: bool) -> MockSession
+        MockSession {
+            accept: accept,
+            auth_calls: 0,
+            begin_calls: 0,
+            close_calls: 0,
+            last_password: string_from(""),
+            ops: [0; 8],
+            op_count: 0,
+        }
+
+    fn record(self: @&MockSession, op: i64)
+        if self.op_count >= 8
+            return
+        self.ops[self.op_count] = op
+        self.op_count += 1
+
+impl SessionPort for MockSession
+    fn authenticate(self: @&MockSession, password: StrView) -> Result<bool, PortError>
+        self.auth_calls += 1
+        self.last_password = string_from(password)
+        self.record(1)
+        Ok(self.accept)
+
+    fn begin_session(self: @&MockSession) -> Result<(), PortError>
+        self.begin_calls += 1
+        self.record(2)
+        Ok(())
+
+    fn close(self: @&MockSession) -> Result<(), PortError>
+        self.close_calls += 1
+        self.record(3)
+        Ok(())
+
+# A session endpoint that fails where it is told to.
+struct FailingSession
+    fail_auth: Option<PortError>
+    fail_begin: Option<PortError>
+    fail_close: Option<PortError>
+
+impl SessionPort for FailingSession
+    fn authenticate(self: @&FailingSession, password: StrView) -> Result<bool, PortError>
+        match self.fail_auth
+            Some(e) => Err(e)
+            None => Ok(true)
+
+    fn begin_session(self: @&FailingSession) -> Result<(), PortError>
+        match self.fail_begin
+            Some(e) => Err(e)
+            None => Ok(())
+
+    fn close(self: @&FailingSession) -> Result<(), PortError>
+        match self.fail_close
+            Some(e) => Err(e)
+            None => Ok(())
+
+# Type `text` one byte at a time; the last outcome is the Enter's, if any.
+fn type_text(g: @&Greeter, text: StrView) -> KeyOutcome
+    var last: KeyOutcome = KeyOutcome.Ignored
+    for b in text
+        last = g.key(b)
+    last
+
+# Pixels of the frame inside `r` that are neither the splash fill nor empty.
+[[test_helper]]
+fn ink_in(f: @RamFrame, r: Rect) -> i64
+    var n: i64 = 0
+    for y in r.top() as i64..r.bottom() as i64
+        for x in r.left() as i64..r.right() as i64
+            let p: u32 = f.pixel(x, y)
+            if p != SPLASH and p != 0
+                n += 1
+    n
+
+# The rect of one form row, `cols` cells wide.
+fn form_row(width: i64, height: i64, row: i64, cols: i64) -> Rect
+    let form: Rect = login_origin(width, height)
+    let face: Face = face_for(width)
+    Rect.new(
+        form.left(),
+        form.top() + (row * face.cell_h()) as i32,
+        (cols * face.cell_w()) as u32,
+        face.cell_h() as u32,
+    )
+
+# The password mask starts one cell past the label.
+fn mask_rect(width: i64, height: i64, cols: i64) -> Rect
+    let form: Rect = login_origin(width, height)
+    let face: Face = face_for(width)
+    Rect.new(
+        form.left() + ((PASSWORD_LABEL_COLS + 1) * face.cell_w()) as i32,
+        form.top() + (PASSWORD_ROW * face.cell_h()) as i32,
+        (cols * face.cell_w()) as u32,
+        face.cell_h() as u32,
+    )
+
+# ============================================================================
+# Native resolution
+# ============================================================================
+
+[[test]]
+fn test_greeter_splash_paints_every_pixel_at_the_configured_size() -> i32
+    var g: Greeter = Greeter.new(WIDTH, HEIGHT)
+    var f: RamFrame = RamFrame.new(WIDTH, HEIGHT)
+    paint(@g, @&f)
+    assert f.pixel(0, 0) == SPLASH, "the top-left corner is the splash"
+    assert f.pixel(WIDTH - 1, HEIGHT - 1) == SPLASH, "the bottom-right corner too"
+    assert f.pixel(WIDTH / 2, HEIGHT / 2) == ACCENT, "the bar is at half height"
+    assert f.pixel(0, HEIGHT / 2) == ACCENT, "and spans the whole width"
+    assert f.pixel(WIDTH - 1, HEIGHT / 2 + BAR_H - 1) == ACCENT, "the bar's last row"
+    assert f.pixel(0, HEIGHT / 2 - 1) == SPLASH, "nothing above the bar at the edge"
+    let word: Rect = splash_word_origin(WIDTH, HEIGHT)
+    assert ink_in(@f, word) > 100, "the wordmark is drawn"
+    0
+
+[[test]]
+fn test_greeter_redraws_at_a_new_native_size() -> i32
+    var g: Greeter = Greeter.new(800, 600)
+    g.configure(OTHER_WIDTH, OTHER_HEIGHT)
+    assert g.width() == OTHER_WIDTH, "the greeter took the width"
+    assert g.height() == OTHER_HEIGHT, "the greeter took the height"
+    var f: RamFrame = RamFrame.new(OTHER_WIDTH, OTHER_HEIGHT)
+    paint(@g, @&f)
+    assert f.pixel(0, OTHER_HEIGHT / 2) == ACCENT, "the bar follows the new height"
+    assert f.pixel(OTHER_WIDTH - 1, OTHER_HEIGHT / 2 + BAR_H - 1) == ACCENT, "to the new edge"
+    assert f.pixel(0, 0) == SPLASH, "the whole new frame is filled"
+    let word: Rect = splash_word_origin(OTHER_WIDTH, OTHER_HEIGHT)
+    assert ink_in(@f, word) > 100, "the wordmark moved with the frame"
+    0
+
+# ============================================================================
+# The login form
+# ============================================================================
+
+[[test]]
+fn test_greeter_shows_the_login_after_the_splash() -> i32
+    var g: Greeter = Greeter.new(WIDTH, HEIGHT)
+    g.show_login()
+    assert g.phase() == Phase.Login, "the login is up"
+    var f: RamFrame = RamFrame.new(WIDTH, HEIGHT)
+    paint(@g, @&f)
+    let label: Rect = form_row(WIDTH, HEIGHT, PASSWORD_ROW, PASSWORD_LABEL_COLS)
+    let denial: Rect = form_row(WIDTH, HEIGHT, DENIED_ROW, PASSWORD_LABEL_COLS)
+    assert ink_in(@f, label) > 10, "the password label"
+    assert ink_in(@f, denial) == 0, "no denial yet"
+    0
+
+[[test]]
+fn test_greeter_masks_the_password_as_it_is_typed() -> i32
+    var g: Greeter = Greeter.new(WIDTH, HEIGHT)
+    g.show_login()
+    var before: RamFrame = RamFrame.new(WIDTH, HEIGHT)
+    paint(@g, @&before)
+    assert ink_in(@before, mask_rect(WIDTH, HEIGHT, 8)) == 0, "an empty field draws nothing"
+    let _outcome: KeyOutcome = type_text(@&g, "abcdef")
+    assert g.password().eq("abcdef"), "the secret is the typed bytes"
+    var after: RamFrame = RamFrame.new(WIDTH, HEIGHT)
+    paint(@g, @&after)
+    assert ink_in(@after, mask_rect(WIDTH, HEIGHT, 8)) > 10, "six masks are visible"
+    0
+
+[[test]]
+fn test_greeter_backspace_edits_the_password() -> i32
+    var g: Greeter = Greeter.new(WIDTH, HEIGHT)
+    g.show_login()
+    let _typed: KeyOutcome = type_text(@&g, "harlanx")
+    assert g.key(0x7F) == KeyOutcome.Redraw, "backspace changes the field"
+    assert g.password().eq("harlan"), "the last byte is gone"
+    assert g.key(0x08) == KeyOutcome.Redraw, "and the tty backspace too"
+    assert g.password().eq("harla"), "two bytes gone"
+    let _d: KeyOutcome = type_text(@&g, "nd")
+    assert g.password().eq("harland"), "typing resumes"
+    0
+
+[[test]]
+fn test_greeter_ignores_enter_on_the_splash() -> i32
+    var g: Greeter = Greeter.new(WIDTH, HEIGHT)
+    assert g.key('\r') == KeyOutcome.Ignored, "the splash has no form"
+    assert g.phase() == Phase.Splash, "and it stays up"
+    0
+
+# ============================================================================
+# The auth channel
+# ============================================================================
+
+[[test]]
+fn test_greeter_a_failed_login_stays_and_says_so() -> i32
+    var g: Greeter = Greeter.new(WIDTH, HEIGHT)
+    g.show_login()
+    let _typed: KeyOutcome = type_text(@&g, "nope")
+    var session: MockSession = MockSession.new(false)
+    match greet_key(@&g, @&session, '\r')
+        Ok(state) =>
+            assert state == Greeting.Running, "the greeter keeps going"
+        Err(_) =>
+            assert false, "the mock session answers"
+    assert session.auth_calls == 1, "the password was checked once"
+    assert session.last_password.eq("nope"), "the typed password reached the session"
+    assert session.begin_calls == 0, "a denial starts nothing"
+    assert g.phase() == Phase.Login, "the form is still up"
+    assert g.denied(), "the denial is recorded"
+    assert g.password().is_empty(), "the secret is wiped after the check"
+    var f: RamFrame = RamFrame.new(WIDTH, HEIGHT)
+    paint(@g, @&f)
+    let denial: Rect = form_row(WIDTH, HEIGHT, DENIED_ROW, PASSWORD_LABEL_COLS)
+    assert ink_in(@f, denial) > 10, "denied is visibly drawn"
+    0
+
+[[test]]
+fn test_greeter_a_good_login_hands_off_and_exits() -> i32
+    var g: Greeter = Greeter.new(WIDTH, HEIGHT)
+    g.show_login()
+    let _typed: KeyOutcome = type_text(@&g, "harland")
+    var session: MockSession = MockSession.new(true)
+    match greet_key(@&g, @&session, '\r')
+        Ok(state) =>
+            assert state == Greeting.HandedOff, "the hand-off is done"
+        Err(_) =>
+            assert false, "the mock session answers"
+    assert session.auth_calls == 1, "one password check"
+    assert session.last_password.eq("harland"), "the accepted password"
+    # Order matters: check, begin-session, close. The caller returns from
+    # main on HandedOff, so the greeter's pid is gone before the session's
+    # first process exists.
+    assert session.op_count == 3, "three operations"
+    assert session.ops[0] == 1, "authenticate first"
+    assert session.ops[1] == 2, "begin-session second"
+    assert session.ops[2] == 3, "close third"
+    assert session.begin_calls == 1, "begin-session was sent"
+    assert session.close_calls == 1, "the display/auth connection is released"
+    assert g.phase() == Phase.Exiting, "the greeter has nothing left to draw"
+    assert g.password().is_empty(), "the secret is wiped on success too"
+    0
+
+[[test]]
+fn test_greeter_maps_a_configured_key_to_the_password() -> i32
+    var g: Greeter = Greeter.new(WIDTH, HEIGHT)
+    g.show_login()
+    var session: MockSession = MockSession.new(true)
+    let mods: Modifiers = Modifiers.none()
+    # `harland` then Enter, by evdev code from the display protocol.
+    let codes: [8]u16 = [35, 30, 19, 38, 30, 49, 32, 28]
+    var state: Greeting = Greeting.Running
+    for code in codes
+        let input: KeyInput = KeyInput {
+            code: code, mods: mods, action: KeyAction.Press,
+        }
+        match greet_event(@&g, @&session, input)
+            Ok(s) => state = s
+            Err(_) =>
+                assert false, "the mock session answers"
+    assert state == Greeting.HandedOff, "the keyboard path completes the login"
+    assert session.last_password.eq("harland"), "the key bytes are the password"
+    0
+
+[[test]]
+fn test_greeter_ignores_key_repeats() -> i32
+    var g: Greeter = Greeter.new(WIDTH, HEIGHT)
+    g.show_login()
+    var session: MockSession = MockSession.new(true)
+    let mods: Modifiers = Modifiers.none()
+    let repeated: KeyInput = KeyInput {
+        code: 35, mods: mods, action: KeyAction.Repeat,
+    }
+    let pressed: KeyInput = KeyInput {
+        code: 35, mods: mods, action: KeyAction.Press,
+    }
+    let _repeated: Greeting = match greet_event(@&g, @&session, repeated)
+        Ok(s) => s
+        Err(_) => Greeting.Running
+    let _pressed: Greeting = match greet_event(@&g, @&session, pressed)
+        Ok(s) => s
+        Err(_) => Greeting.Running
+    assert g.password().eq("h"), "a repeat types nothing, a press types once"
+    0
+
+[[test]]
+fn test_greeter_ignores_a_key_release() -> i32
+    var g: Greeter = Greeter.new(WIDTH, HEIGHT)
+    g.show_login()
+    var session: MockSession = MockSession.new(true)
+    let input: KeyInput = KeyInput {
+        code: 35, mods: Modifiers.none(), action: KeyAction.Release,
+    }
+    match greet_event(@&g, @&session, input)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the mock session is not asked"
+    assert g.password().is_empty(), "a release types nothing"
+    0
+
+[[test]]
+fn test_greeter_propagates_an_auth_send_failure() -> i32
+    var g: Greeter = Greeter.new(WIDTH, HEIGHT)
+    g.show_login()
+    let _typed: KeyOutcome = type_text(@&g, "x")
+    var session: FailingSession = FailingSession {
+        fail_auth: Some(PortError.Send),
+        fail_begin: None,
+        fail_close: None,
+    }
+    match greet_key(@&g, @&session, '\r')
+        Ok(_) =>
+            assert false, "a failed send is not success"
+        Err(e) =>
+            assert e == PortError.Send, "the send failure is returned"
+    assert g.password().is_empty(), "the secret is wiped when the channel fails"
+    0
+
+[[test]]
+fn test_greeter_propagates_an_auth_receive_failure() -> i32
+    var g: Greeter = Greeter.new(WIDTH, HEIGHT)
+    g.show_login()
+    let _typed: KeyOutcome = type_text(@&g, "x")
+    var session: FailingSession = FailingSession {
+        fail_auth: Some(PortError.Receive),
+        fail_begin: None,
+        fail_close: None,
+    }
+    match greet_key(@&g, @&session, '\r')
+        Ok(_) =>
+            assert false, "a failed receive is not success"
+        Err(e) =>
+            assert e == PortError.Receive, "the receive failure is returned"
+    0
+
+[[test]]
+fn test_greeter_propagates_a_handoff_failure() -> i32
+    var g: Greeter = Greeter.new(WIDTH, HEIGHT)
+    g.show_login()
+    let _typed: KeyOutcome = type_text(@&g, "x")
+    var session: FailingSession = FailingSession {
+        fail_auth: None,
+        fail_begin: Some(PortError.Closed),
+        fail_close: None,
+    }
+    match greet_key(@&g, @&session, '\r')
+        Ok(_) =>
+            assert false, "a refused hand-off is not success"
+        Err(e) =>
+            assert e == PortError.Closed, "the hand-off failure is returned"
+    0
+
+[[test]]
+fn test_greeter_propagates_a_close_failure() -> i32
+    var g: Greeter = Greeter.new(WIDTH, HEIGHT)
+    g.show_login()
+    let _typed: KeyOutcome = type_text(@&g, "x")
+    var session: FailingSession = FailingSession {
+        fail_auth: None,
+        fail_begin: None,
+        fail_close: Some(PortError.Closed),
+    }
+    match greet_key(@&g, @&session, '\r')
+        Ok(_) =>
+            assert false, "a failed close is reported"
+        Err(e) =>
+            assert e == PortError.Closed, "the close failure is returned"
+    0
+
+[[test]]
+fn test_greeter_success_outcome_matches_the_phase() -> i32
+    var g: Greeter = Greeter.new(WIDTH, HEIGHT)
+    g.show_login()
+    let _typed: KeyOutcome = type_text(@&g, "harland")
+    assert g.auth_result(true) == AuthOutcome.Opened, "the core opens"
+    assert g.phase() == Phase.Exiting, "and is done"
+    assert g.auth_result(true) == AuthOutcome.Ignored, "a second result is ignored"
+    0
+
+[[test]]
+fn test_greeter_discards_the_password_on_request() -> i32
+    var g: Greeter = Greeter.new(WIDTH, HEIGHT)
+    g.show_login()
+    let _typed: KeyOutcome = type_text(@&g, "secret")
+    g.discard_password()
+    assert g.password().is_empty(), "the typed bytes are gone"
+    0
