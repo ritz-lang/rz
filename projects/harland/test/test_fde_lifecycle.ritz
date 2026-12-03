@@ -1,0 +1,291 @@
+# Harland - when the FDE volume cipher key exists (FDE E5.2).
+#
+# The crypt layer can only read plaintext while the cipher key is installed.
+# These tests hold the policy transitions to the design in
+# FULL_DISK_ENCRYPTION.md, "Lock, logout and shutdown": logout keeps the key
+# for the greeter, lock and shutdown wipe it, suspend-to-RAM keeps it, and
+# suspend-to-disk is a named refusal until it has key handling of its own.
+#
+# A wipe is tested two ways: the key is no longer readable through the API,
+# and the bytes at the key's address are zero, so the key material itself is
+# gone and not merely hidden.
+
+import fs.fde_lifecycle {
+    CIPHER_KEY_BYTES, LifecycleError, VolumeKeyring, VolumeState
+}
+import ritzlib.span { Span, span_empty }
+
+# A 32-byte key whose bytes all come from `seed`.
+fn sample_key(seed: u8) -> [32]u8
+    var key: [32]u8 = [0; 32]
+    for i in 0..CIPHER_KEY_BYTES
+        key[i] = seed
+    key
+
+# The cipher key the ring currently holds, or a failed assertion.
+[[test_helper]]
+fn readable_key(ring: @VolumeKeyring) -> Span<u8>
+    match ring.cipher_key()
+        Some(view) => view
+        None =>
+            assert false, "the volume key is readable"
+            span_empty<u8>()
+
+# Unlock `ring` with a key of `seed`, asserting success.
+[[test_helper]]
+fn unlock_with(ring: @&VolumeKeyring, seed: u8)
+    let key: [32]u8 = sample_key(seed)
+    match ring.unlock(@key)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a 32-byte key unlocks the volume"
+            pass
+
+# True when every byte at `ptr` is zero.
+[[test_helper]]
+fn key_bytes_are_zero(ptr: *u8) -> bool
+    for i in 0..CIPHER_KEY_BYTES
+        if ptr[i] != 0
+            return false
+    true
+
+# ---------------------------------------------------------------------------
+# Unlock
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_a_new_volume_is_locked() -> i32
+    let ring: VolumeKeyring = VolumeKeyring.new()
+    assert not ring.is_unlocked(), "a fresh volume is locked"
+    assert ring.state() == Locked, "locked state"
+    assert ring.cipher_key().is_none(), "no cipher key is installed"
+    0
+
+[[test]]
+fn test_unlock_installs_the_cipher_key() -> i32
+    var ring: VolumeKeyring = VolumeKeyring.new()
+    unlock_with(@&ring, 0xA1)
+    assert ring.is_unlocked(), "unlocked"
+    assert ring.state() == Unlocked, "unlocked state"
+    let view: Span<u8> = readable_key(@ring)
+    assert view.len == CIPHER_KEY_BYTES, "a 32-byte cipher key"
+    assert view.ptr[0] == 0xA1 and view.ptr[31] == 0xA1, "the key's bytes"
+    0
+
+[[test]]
+fn test_unlock_refuses_a_key_of_the_wrong_length() -> i32
+    var ring: VolumeKeyring = VolumeKeyring.new()
+    var short: [31]u8 = [0; 31]
+    match ring.unlock(@short)
+        Err(e) =>
+            match e
+                WrongKeyLength(n) =>
+                    assert n == 31, "the provided length"
+                    pass
+                _ =>
+                    assert false, "the refusal names the wrong length"
+                    pass
+        Ok(_) =>
+            assert false, "a 31-byte key is refused"
+            pass
+    assert ring.state() == Locked, "a refused key installs nothing"
+
+    unlock_with(@&ring, 0xB2)
+    var long: [33]u8 = [0; 33]
+    match ring.unlock(@long)
+        Err(e) =>
+            match e
+                WrongKeyLength(n) =>
+                    assert n == 33, "the provided length"
+                    pass
+                _ =>
+                    assert false, "the refusal names the wrong length"
+                    pass
+        Ok(_) =>
+            assert false, "a 33-byte key is refused"
+            pass
+    assert readable_key(@ring).ptr[0] == 0xB2, "the installed key is untouched"
+    0
+
+[[test]]
+fn test_unlock_refuses_when_already_unlocked() -> i32
+    var ring: VolumeKeyring = VolumeKeyring.new()
+    unlock_with(@&ring, 0xC3)
+    let other: [32]u8 = sample_key(0xC4)
+    match ring.unlock(@other)
+        Err(e) =>
+            match e
+                AlreadyUnlocked => pass
+                _ =>
+                    assert false, "the refusal is AlreadyUnlocked"
+                    pass
+        Ok(_) =>
+            assert false, "a second unlock is refused"
+            pass
+    assert readable_key(@ring).ptr[0] == 0xC3, "the first key stays installed"
+    0
+
+# ---------------------------------------------------------------------------
+# Logout keeps the volume unlocked
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_logout_keeps_the_volume_unlocked() -> i32
+    var ring: VolumeKeyring = VolumeKeyring.new()
+    unlock_with(@&ring, 0xD5)
+    let key_ptr: *u8 = readable_key(@ring).ptr
+    match ring.logout()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "logout succeeds on an unlocked volume"
+            pass
+    assert ring.is_unlocked(), "the volume stays unlocked for the greeter"
+    assert ring.state() == Unlocked, "unlocked state"
+    assert readable_key(@ring).len == CIPHER_KEY_BYTES, "the key is still readable"
+    assert key_ptr[0] == 0xD5, "logout does not wipe the key"
+    0
+
+[[test]]
+fn test_logout_refuses_when_locked() -> i32
+    var ring: VolumeKeyring = VolumeKeyring.new()
+    match ring.logout()
+        Err(e) =>
+            match e
+                NotUnlocked => pass
+                _ =>
+                    assert false, "the refusal is NotUnlocked"
+                    pass
+        Ok(_) =>
+            assert false, "a locked volume has no session to log out"
+            pass
+    assert ring.state() == Locked, "still locked"
+    0
+
+# ---------------------------------------------------------------------------
+# Lock wipes the key and requires unlock again
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_lock_wipes_the_cipher_key() -> i32
+    var ring: VolumeKeyring = VolumeKeyring.new()
+    unlock_with(@&ring, 0xE6)
+    let key_ptr: *u8 = readable_key(@ring).ptr
+    match ring.lock()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "lock succeeds on an unlocked volume"
+            pass
+    assert ring.state() == Locked, "locked"
+    assert ring.cipher_key().is_none(), "the key is no longer readable"
+    assert key_bytes_are_zero(key_ptr), "the key bytes are wiped, not just hidden"
+    0
+
+[[test]]
+fn test_lock_requires_unlock_again() -> i32
+    var ring: VolumeKeyring = VolumeKeyring.new()
+    unlock_with(@&ring, 0x11)
+    match ring.lock()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "lock succeeds"
+            pass
+    assert not ring.is_unlocked(), "the volume is locked"
+    unlock_with(@&ring, 0x12)
+    assert readable_key(@ring).ptr[0] == 0x12, "the next unlock installs a new key"
+    0
+
+[[test]]
+fn test_lock_refuses_when_already_locked() -> i32
+    var ring: VolumeKeyring = VolumeKeyring.new()
+    match ring.lock()
+        Err(e) =>
+            match e
+                NotUnlocked => pass
+                _ =>
+                    assert false, "the refusal is NotUnlocked"
+                    pass
+        Ok(_) =>
+            assert false, "locking a locked volume is refused"
+            pass
+    assert ring.state() == Locked, "still locked"
+    0
+
+# ---------------------------------------------------------------------------
+# Shutdown wipes the key
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_shutdown_wipes_the_cipher_key() -> i32
+    var ring: VolumeKeyring = VolumeKeyring.new()
+    unlock_with(@&ring, 0x77)
+    let key_ptr: *u8 = readable_key(@ring).ptr
+    ring.shutdown()
+    assert ring.state() == Locked, "shutdown locks the volume"
+    assert ring.cipher_key().is_none(), "the key is no longer readable"
+    assert key_bytes_are_zero(key_ptr), "the key bytes are wiped"
+    0
+
+[[test]]
+fn test_shutdown_of_a_locked_volume_leaves_it_locked() -> i32
+    var ring: VolumeKeyring = VolumeKeyring.new()
+    ring.shutdown()
+    assert ring.state() == Locked, "shutdown is safe on a locked volume"
+    0
+
+# ---------------------------------------------------------------------------
+# Suspend
+# ---------------------------------------------------------------------------
+
+[[test]]
+fn test_suspend_to_ram_keeps_the_cipher_key() -> i32
+    var ring: VolumeKeyring = VolumeKeyring.new()
+    unlock_with(@&ring, 0x88)
+    let key_ptr: *u8 = readable_key(@ring).ptr
+    ring.suspend_to_ram()
+    assert ring.is_unlocked(), "the volume stays unlocked across RAM suspend"
+    assert key_ptr[0] == 0x88, "the key is still in RAM"
+    assert readable_key(@ring).len == CIPHER_KEY_BYTES, "the key is still readable"
+    0
+
+[[test]]
+fn test_suspend_to_ram_leaves_a_locked_volume_locked() -> i32
+    var ring: VolumeKeyring = VolumeKeyring.new()
+    ring.suspend_to_ram()
+    assert ring.state() == Locked, "a RAM suspend changes no key state"
+    assert ring.cipher_key().is_none(), "no key appears"
+    0
+
+[[test]]
+fn test_suspend_to_disk_is_refused_and_changes_nothing() -> i32
+    var ring: VolumeKeyring = VolumeKeyring.new()
+    unlock_with(@&ring, 0x99)
+    let key_ptr: *u8 = readable_key(@ring).ptr
+    match ring.suspend_to_disk()
+        Err(e) =>
+            match e
+                SuspendToDiskUnsupported => pass
+                _ =>
+                    assert false, "the refusal names suspend-to-disk"
+                    pass
+        Ok(_) =>
+            assert false, "suspend-to-disk is refused"
+            pass
+    assert ring.is_unlocked(), "the refusal does not touch the key"
+    assert key_ptr[0] == 0x99, "the key is untouched"
+    0
+
+[[test]]
+fn test_suspend_to_disk_of_a_locked_volume_is_still_refused() -> i32
+    var ring: VolumeKeyring = VolumeKeyring.new()
+    match ring.suspend_to_disk()
+        Err(e) =>
+            match e
+                SuspendToDiskUnsupported => pass
+                _ =>
+                    assert false, "the refusal names suspend-to-disk"
+                    pass
+        Ok(_) =>
+            assert false, "suspend-to-disk is refused while locked too"
+            pass
+    assert ring.state() == Locked, "no key appears"
+    0

@@ -230,6 +230,24 @@ wipe the cipher key; the next unlock re-derives it. Suspend-to-RAM keeps
 the key in RAM, as every FDE system does. Never write the key to disk or
 to a crash dump.
 
+The kernel enforces this in `kernel/src/fs/fde_lifecycle.ritz`: one
+`VolumeKeyring` owns the key and every transition goes through it.
+
+| Transition | Cipher key | Result |
+|---|---|---|
+| unlock | installed | only from Locked; a wrong length or a second unlock is refused by name |
+| logout | kept | back to the greeter, still unlocked |
+| lock | wiped | Locked; the next use must unlock |
+| shutdown | wiped | Locked; safe to call when already locked |
+| suspend-to-RAM | kept | a locked volume stays locked |
+| suspend-to-disk | untouched | `SuspendToDiskUnsupported`: it needs its own key handling |
+
+`fde_lifecycle` imports no filesystem, block device or crash-export path,
+and crash export carries the klog ring only, so no transition can persist
+the key. The wipe is `Span.secure_zero`'s volatile stores, so it survives
+the optimizer. A block layer asks the keyring for the key, never for a
+copy of it, and `cipher_key` answers nothing unless the volume is unlocked.
+
 ## Performance
 
 The crypt layer runs on every block read and write, in the caller's

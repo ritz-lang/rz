@@ -1,0 +1,131 @@
+# fs/fde_lifecycle.ritz - when the FDE volume's cipher key exists.
+#
+# The crypt layer can read and write the payload only while the cipher key is
+# installed. This module is the one owner of that key and of the transitions
+# that create or destroy it, so no caller decides for itself whether the
+# volume is unlocked (FULL_DISK_ENCRYPTION.md, "Lock, logout and shutdown"):
+#
+#   unlock            installs the 32-byte cipher key
+#   logout            keeps it: the greeter runs on the same, still-on machine
+#   lock              wipes it; the next use must unlock again
+#   shutdown          wipes it
+#   suspend-to-RAM    keeps it, as every FDE system does
+#   suspend-to-disk   refused until it has key handling of its own
+#
+# The key never leaves this module as an owned value: `cipher_key` lends a
+# view while the volume is unlocked, and `lock`, `shutdown` and drop zero the
+# bytes in place with volatile stores, so the wipe cannot be optimised away.
+# Nothing here can persist the key. This module imports no filesystem, block
+# device or crash-export path, and crash export carries the klog ring only, so
+# no transition writes the key to a disk or a dump.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+
+# The volume cipher key's size: ChaCha20's 256-bit key (FDE "Cipher").
+pub const CIPHER_KEY_BYTES: i64 = 32
+
+# Whether the volume key is installed. A locked volume refuses payload I/O.
+pub enum VolumeState
+    Locked
+    Unlocked
+
+# Why a lifecycle transition did not happen.
+pub enum LifecycleError
+    # The supplied cipher key is not CIPHER_KEY_BYTES long; the value is the
+    # length that was supplied.
+    WrongKeyLength(i64)
+    # Unlock was asked for while a key was already installed; the old key
+    # stays in place.
+    AlreadyUnlocked
+    # The transition needs an unlocked volume and there is no key.
+    NotUnlocked
+    # Suspend-to-disk would need its own key handling before it may run.
+    SuspendToDiskUnsupported
+
+# The volume's cipher key and whether it is installed. A fresh keyring is
+# locked; `unlock` installs a key and every wipe returns it to Locked.
+pub struct VolumeKeyring
+    key: [32]u8
+    state: VolumeState
+
+impl Drop for VolumeKeyring
+    fn drop(self: @&VolumeKeyring)
+        self.wipe()
+
+impl VolumeKeyring
+    # A locked keyring with no key material.
+    pub fn new() -> VolumeKeyring
+        VolumeKeyring { key: [0; 32], state: VolumeState.Locked }
+
+    # The current lifecycle state.
+    pub fn state(self: @VolumeKeyring) -> VolumeState
+        self.state
+
+    # True while the cipher key is installed and payload I/O may proceed.
+    pub fn is_unlocked(self: @VolumeKeyring) -> bool
+        self.state == VolumeState.Unlocked
+
+    # A view of the cipher key, or None while the volume is locked. The crypt
+    # layer uses it to run one transfer; it must not outlive the unlock.
+    pub fn cipher_key(self: @VolumeKeyring) -> Option<Span<u8>>
+        match self.state
+            VolumeState.Unlocked => Some(@self.key)
+            VolumeState.Locked => None
+
+    # Install `cipher_key` as the volume key. Err(WrongKeyLength) when the
+    # slice is not CIPHER_KEY_BYTES; Err(AlreadyUnlocked) when a key is already
+    # installed, and the old key is then kept.
+    pub fn unlock(
+        self: @&VolumeKeyring,
+        cipher_key: [u8]
+    ) -> Result<(), LifecycleError>
+        if cipher_key.len != CIPHER_KEY_BYTES
+            return Err(LifecycleError.WrongKeyLength(cipher_key.len))
+        match self.state
+            VolumeState.Unlocked => Err(LifecycleError.AlreadyUnlocked)
+            VolumeState.Locked =>
+                let dst: [u8] = @self.key
+                dst.copy_from(cipher_key)
+                self.state = VolumeState.Unlocked
+                Ok(())
+
+    # Return to the greeter. The volume stays unlocked and the key is kept:
+    # the machine is still on and the next login must not re-prompt for it.
+    # Err(NotUnlocked) when there is no session to log out.
+    pub fn logout(self: @VolumeKeyring) -> Result<(), LifecycleError>
+        match self.state
+            VolumeState.Unlocked => Ok(())
+            VolumeState.Locked => Err(LifecycleError.NotUnlocked)
+
+    # Lock the volume: wipe the cipher key, so the next use must unlock again.
+    # Err(NotUnlocked) when it is already locked, and nothing is wiped.
+    pub fn lock(self: @&VolumeKeyring) -> Result<(), LifecycleError>
+        match self.state
+            VolumeState.Unlocked =>
+                self.wipe()
+                Ok(())
+            VolumeState.Locked => Err(LifecycleError.NotUnlocked)
+
+    # Wipe the cipher key for shutdown. Safe on a volume that is already
+    # locked, so a shutdown path never has to branch on the state.
+    pub fn shutdown(self: @&VolumeKeyring)
+        self.wipe()
+
+    # Suspend to RAM. The key stays in RAM and the volume stays unlocked; a
+    # locked volume stays locked. Nothing is wiped, so resume needs no unlock.
+    pub fn suspend_to_ram(self: @VolumeKeyring)
+        pass
+
+    # Suspend to disk is refused: it would have to survive with the key
+    # absent from RAM, which needs its own key handling. The current key is
+    # not touched. Always Err(SuspendToDiskUnsupported).
+    pub fn suspend_to_disk(self: @VolumeKeyring) -> Result<(), LifecycleError>
+        Err(LifecycleError.SuspendToDiskUnsupported)
+
+    # Zero the key material and mark the volume locked.
+    fn wipe(self: @&VolumeKeyring)
+        let view: [u8] = @self.key
+        view.secure_zero()
+        self.state = VolumeState.Locked
