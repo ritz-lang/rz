@@ -1,0 +1,259 @@
+# Harland IPC capability tests
+#
+# A channel endpoint is a CAP_TYPE_CHANNEL entry in the per-process
+# capability table, so there is one handle namespace: IpcSend needs
+# CAP_RIGHT_SEND on the entry, IpcRecv CAP_RIGHT_RECV, and a grant copies
+# the entry while a revoke of the copy withdraws the right. The kernel heap
+# is not initialized on the host, so a send or receive that gets past the
+# rights check returns Errno.Inval for a null message (or Errno.NoMem from
+# the queue allocation) rather than Perm; that is the signal these tests
+# read. Actual delivery is the ipc-cap boot test.
+#
+# These tests never call cap_table_init (it logs to the serial port, which a
+# hosted test does not have), so the registry starts zeroed. The pids are
+# unique per test because the registry outlives each test function.
+
+import syscall.errno { Errno }
+import ipc.message { Message }
+import ipc.channel { ChannelEndpoint, channel_is_open, channel_from_object }
+import ipc.syscall {
+    ChannelHandles, sys_channel_create, sys_ipc_send, sys_ipc_recv, sys_ipc_close, sys_ipc_poll,
+}
+import cap.table {
+    CapTable, cap_table_alloc, cap_table_get, cap_table_free, cap_table_insert, cap_grant,
+    cap_revoke, cap_inherit_ambient, cap_process_has,
+}
+import cap.types {
+    CapEntry, CapHandle, CAP_TYPE_CHANNEL, CAP_RIGHT_SEND, CAP_RIGHT_RECV, CAP_RIGHT_GRANT,
+    cap_handle_init, cap_handle_pack, cap_handle_unpack,
+}
+
+# cap/table.ritz declares syscall/runtime/driver.ritz driver_quiesce_object
+# for the last IRQ handle dropped; on the host no device is bound.
+pub fn driver_quiesce_object(pid: u32, object_id: u64)
+    return
+
+# mm/pmm.ritz, proc/table.ritz and fs/syscall.ritz (reached through the cap
+# table's shm and page-table code) declare the kernel's percpu cpu_index,
+# and proc/table.ritz sync/idle.ritz's cpu_kick_if_idle. On the host there
+# is one CPU, never idle.
+pub fn cpu_index() -> i32
+    0
+
+pub fn cpu_kick_if_idle(cpu: i32)
+    return
+
+# mm/shm.ritz unmaps through mm/tlb.ritz, which posts to sync/mbox.ritz, and
+# that declares the kernel's IPI and EOI and ap_call_run. On the host every
+# process is on CPU 0, so every unmap is local and none of them is called.
+pub fn lapic_send_fixed_ipi(dest_apic: u32, vector: u8)
+    return
+
+pub fn lapic_eoi()
+    return
+
+pub fn ap_call_run(kind: u32) -> i32
+    -1
+
+# Entry `i` of pid's table, or null.
+fn entry_at(pid: u32, i: u32) -> *CapEntry
+    let table: *CapTable = cap_table_get(pid)
+    if table == 0 as *CapTable
+        return 0 as *CapEntry
+    @table.entries[i as i32]
+
+# A handle is a valid channel entry when it names one with `rights`.
+fn is_channel(pid: u32, handle: CapHandle, rights: u32) -> bool
+    let entry: *CapEntry = entry_at(pid, handle.index)
+    if entry == 0 as *CapEntry
+        return false
+    return entry.cap_type == CAP_TYPE_CHANNEL and (entry.rights & rights) == rights
+
+# The endpoint object a handle names.
+fn endpoint_object(pid: u32, handle: CapHandle) -> u64
+    entry_at(pid, handle.index).object_id
+
+# cap_handle_pack carries index in the low half and generation in the high.
+[[test]]
+fn test_packed_handle_round_trips() -> i32
+    let handle: CapHandle = cap_handle_init(7, 9)
+    let packed: u64 = cap_handle_pack(handle)
+    if packed != (7 as u64 | (9 as u64 << 32))
+        return 1
+    let back: CapHandle = cap_handle_unpack(packed)
+    if back.index != 7 or back.generation != 9
+        return 2
+    0
+
+# Creating a pair names both endpoints in the caller's table, with SEND,
+# RECV and GRANT, and returns two distinct valid handles.
+[[test]]
+fn test_channel_create_names_two_endpoints_in_the_table() -> i32
+    if cap_table_alloc(200) == 0 as *CapTable
+        return 1
+    let handles: ChannelHandles = sys_channel_create(200)
+    if not is_channel(200, handles.endpoint_a, CAP_RIGHT_SEND | CAP_RIGHT_RECV | CAP_RIGHT_GRANT)
+        return 2
+    if not is_channel(200, handles.endpoint_b, CAP_RIGHT_SEND | CAP_RIGHT_RECV | CAP_RIGHT_GRANT)
+        return 3
+    if handles.endpoint_a.index == handles.endpoint_b.index
+        return 4
+    let a: u64 = endpoint_object(200, handles.endpoint_a)
+    let b: u64 = endpoint_object(200, handles.endpoint_b)
+    if a == 0 or b == 0 or a == b
+        return 5
+    0
+
+# Send and receive are per-entry: a SEND-only copy of the endpoint sends
+# (Inval for the null message, not Perm) but cannot receive.
+[[test]]
+fn test_send_and_recv_check_the_entry_rights() -> i32
+    if cap_table_alloc(201) == 0 as *CapTable
+        return 1
+    let handles: ChannelHandles = sys_channel_create(201)
+    let table: *CapTable = cap_table_get(201)
+    let object_b: u64 = endpoint_object(201, handles.endpoint_b)
+    let a_handle: u64 = cap_handle_pack(handles.endpoint_a)
+    let b_handle: u64 = cap_handle_pack(handles.endpoint_b)
+
+    if sys_ipc_send(201, a_handle, 0 as *Message) != Errno.Inval as i64
+        return 2
+    if sys_ipc_recv(201, b_handle, 0 as *Message, 0 as *u32) != Errno.Inval as i64
+        return 3
+    if sys_ipc_poll(201, a_handle) != 0
+        return 7
+
+    let send_only: CapHandle = cap_table_insert(table, CAP_TYPE_CHANNEL, CAP_RIGHT_SEND, object_b)
+    if not is_channel(201, send_only, CAP_RIGHT_SEND)
+        return 4
+    let send_only_handle: u64 = cap_handle_pack(send_only)
+    if sys_ipc_send(201, send_only_handle, 0 as *Message) != Errno.Inval as i64
+        return 5
+    if sys_ipc_recv(201, send_only_handle, 0 as *Message, 0 as *u32) != Errno.Perm as i64
+        return 6
+    # Poll checks RECV on the entry, like receive.
+    if sys_ipc_poll(201, send_only_handle) != Errno.Perm as i64
+        return 8
+    0
+
+# The done-when path, without the delivery the host heap cannot make: the
+# parent grants endpoint B to a child, the child may send on it, revoking
+# the child's copy makes the send Perm, and the parent's own copy survives.
+[[test]]
+fn test_revoking_the_child_copy_makes_send_permission_denied() -> i32
+    if cap_table_alloc(202) == 0 as *CapTable
+        return 1
+    if cap_table_alloc(203) == 0 as *CapTable
+        return 2
+    let handles: ChannelHandles = sys_channel_create(202)
+    let parent: *CapTable = cap_table_get(202)
+    let child: *CapTable = cap_table_get(203)
+
+    let granted: CapHandle = cap_grant(parent, handles.endpoint_b, child, CAP_RIGHT_SEND)
+    if not is_channel(203, granted, CAP_RIGHT_SEND)
+        return 3
+    let granted_handle: u64 = cap_handle_pack(granted)
+    let a_handle: u64 = cap_handle_pack(handles.endpoint_a)
+    if sys_ipc_send(203, granted_handle, 0 as *Message) != Errno.Inval as i64
+        return 4
+    if sys_ipc_recv(203, granted_handle, 0 as *Message, 0 as *u32) != Errno.Perm as i64
+        return 5
+
+    if not cap_revoke(child, granted)
+        return 6
+    if sys_ipc_send(203, granted_handle, 0 as *Message) != Errno.Perm as i64
+        return 7
+    # Revoking the child's copy left the parent's endpoint open.
+    if sys_ipc_send(202, a_handle, 0 as *Message) != Errno.Inval as i64
+        return 8
+    0
+
+# Closing a handle withdraws only that entry: the endpoint stays open while
+# the peer handle lives, and closing the second frees the channel. A second
+# close of the same handle is Perm.
+[[test]]
+fn test_closing_a_handle_keeps_the_channel_until_both_go() -> i32
+    if cap_table_alloc(204) == 0 as *CapTable
+        return 1
+    let handles: ChannelHandles = sys_channel_create(204)
+    let object_a: u64 = endpoint_object(204, handles.endpoint_a)
+    let object_b: u64 = endpoint_object(204, handles.endpoint_b)
+    let a_handle: u64 = cap_handle_pack(handles.endpoint_a)
+    let b_handle: u64 = cap_handle_pack(handles.endpoint_b)
+    if not channel_is_open(channel_from_object(object_a))
+        return 2
+
+    if sys_ipc_close(204, b_handle) != 0
+        return 3
+    if channel_is_open(channel_from_object(object_b))
+        return 4
+    if not channel_is_open(channel_from_object(object_a))
+        return 5
+
+    if sys_ipc_close(204, a_handle) != 0
+        return 6
+    if channel_is_open(channel_from_object(object_a))
+        return 7
+    if sys_ipc_close(204, a_handle) != Errno.Perm as i64
+        return 8
+    0
+
+# Freeing the table drops each entry's reference, so its endpoints close
+# whether or not userspace closed them.
+[[test]]
+fn test_freeing_the_table_closes_its_endpoints() -> i32
+    if cap_table_alloc(205) == 0 as *CapTable
+        return 1
+    let handles: ChannelHandles = sys_channel_create(205)
+    let object_a: u64 = endpoint_object(205, handles.endpoint_a)
+    let object_b: u64 = endpoint_object(205, handles.endpoint_b)
+    if cap_table_free(cap_table_get(205)) != 0
+        return 2
+    let a_open: bool = channel_is_open(channel_from_object(object_a))
+    let b_open: bool = channel_is_open(channel_from_object(object_b))
+    if a_open or b_open
+        return 3
+    0
+
+# Spawning copies the ambient channel authority, never a handle naming a
+# real endpoint: an endpoint reaches another process only by grant().
+[[test]]
+fn test_spawn_does_not_inherit_a_real_endpoint() -> i32
+    if cap_table_alloc(207) == 0 as *CapTable
+        return 1
+    if cap_table_alloc(208) == 0 as *CapTable
+        return 2
+    let parent: *CapTable = cap_table_get(207)
+    if cap_table_insert(parent, CAP_TYPE_CHANNEL, CAP_RIGHT_SEND, 0).index == 0xFFFFFFFF
+        return 3
+    let handles: ChannelHandles = sys_channel_create(207)
+    if not is_channel(207, handles.endpoint_a, CAP_RIGHT_SEND)
+        return 4
+    if cap_inherit_ambient(207, 208) != 0
+        return 5
+    let ambient: bool = cap_process_has(208, CAP_TYPE_CHANNEL, CAP_RIGHT_SEND)
+    assert ambient, "the ambient authority is inherited"
+
+    let child: *CapTable = cap_table_get(208)
+    var endpoints: i32 = 0
+    for i in 0..64
+        let entry: *CapEntry = @child.entries[i as i32]
+        if entry.cap_type == CAP_TYPE_CHANNEL and entry.object_id != 0
+            endpoints = endpoints + 1
+    assert endpoints == 0, "no real endpoint is inherited"
+    0
+
+# A handle with the wrong generation is not the entry: the table refuses it.
+[[test]]
+fn test_a_stale_generation_is_not_a_handle() -> i32
+    if cap_table_alloc(206) == 0 as *CapTable
+        return 1
+    let handles: ChannelHandles = sys_channel_create(206)
+    let index: u32 = handles.endpoint_a.index
+    let next_gen: u32 = handles.endpoint_a.generation + 1
+    let stale: CapHandle = cap_handle_init(index, next_gen)
+    if sys_ipc_close(206, cap_handle_pack(stale)) != Errno.Perm as i64
+        return 2
+    if not is_channel(206, handles.endpoint_a, CAP_RIGHT_SEND)
+        return 3
+    0

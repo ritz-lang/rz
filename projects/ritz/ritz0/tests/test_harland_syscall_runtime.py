@@ -320,11 +320,16 @@ def test_channel_create_handler_gates_on_channel_capability():
     """SYS_CHANNEL_CREATE mints endpoint handles, so a process whose CHANNEL
     capability was revoked must be refused before the endpoint table is
     touched (AGAST #4479). Either channel right qualifies, as for
-    SYS_IPC_CLOSE (#4472)."""
+    SYS_IPC_CLOSE (#4472). On success it writes the two packed handles
+    through the caller's out pointer, so the pair keeps the packed-handle
+    ABI."""
     body = _body(_code(_area("ipc")), "sys_channel_create_handler")
     assert "cap_process_has_any(pid, CAP_TYPE_CHANNEL, CAP_RIGHT_SEND | CAP_RIGHT_RECV)" in body, body
     assert "Errno.Perm as i64" in body, body
-    assert "return sys_channel_create(pid)" in body, body
+    assert "uptr_check_write(rdi as *u8, 16)" in body, body
+    assert "sys_channel_create(pid)" in body, body
+    assert "cap_handle_pack(handles.endpoint_a)" in body, body
+    assert "cap_handle_pack(handles.endpoint_b)" in body, body
 
 
 @pytest.mark.integration   # runs ritz-metrics in a subprocess (AGAST #1805)
