@@ -18,7 +18,7 @@
   - `drivers/iommu/vtd.ritz` ("only the BSP calls").
   - The `mm/shm.ritz` and `cap/table.ritz` tables ("take no lock").
 - **The process table has a single current slot.** `proc/table.ritz proc_cur` and `fs/syscall.ritz fs_current` are single globals. An exiting process idles on its own kernel stack in `sched_exit` until something is runnable.
-- **No FPU/SSE state is saved on a switch** (no `fxsave`/`xsave` in `proc_switch.s`). This is a gap already on one CPU. Pinning neither adds to it nor fixes it.
+- **A process's SIMD state is saved per kernel boundary, not per switch** (`arch/x86_64/simd.ritz`, #5617). `isr_common`, `irq_common`, the syscall entry and the paranoid NMI body save the interrupted process's FXSAVE/XSAVE area on entry from ring 1/3 and restore it on the way back out; the kernel may use SSE in between only with interrupts disabled. A switch inside the kernel therefore carries nothing extra, and with a per-process area it would also follow a migrated process.
 
 ## Decisions
 
@@ -107,7 +107,7 @@ Everything else is forwarded: Exit, the fs and tty syscalls, Spawn/SpawnArgs/Spa
 2. The BSP takes the message at a safe point and makes the process runnable there. Its normal pick switches to it: its CR3, its kernel stack, its TSS `rsp0`. The process continues inside `syscall_handler` and runs the handler, blocking and waking on the BSP like any BSP process.
 3. When the handler returns, the process sets `on` back to its home and switches away on the BSP. That switch also loads the kernel PML4 if the BSP has nothing else to run. The BSP then posts `RETURN{pid}`. The home picks it, loads its CR3 and returns to user.
 
-So a process's per-process rows are owned by the CPU it is **on**: its home, except during a forwarded syscall, when it is the BSP. A space is loaded only where its process is on, so the BSP's unmaps during a forwarded call are local `invlpg`s and the freed frames go straight to the BSP's cache. Only one CPU holds the process at a time: the sender is off its stack and out of its space before it publishes the move. User code runs only on the home. The kernel uses no FPU/SSE, so the user's FPU registers are not touched by the move (the missing save on a switch is the existing gap, see "Today").
+So a process's per-process rows are owned by the CPU it is **on**: its home, except during a forwarded syscall, when it is the BSP. A space is loaded only where its process is on, so the BSP's unmaps during a forwarded call are local `invlpg`s and the freed frames go straight to the BSP's cache. Only one CPU holds the process at a time: the sender is off its stack and out of its space before it publishes the move. User code runs only on the home. The user's SIMD area is per process and saved at the kernel boundary (#5617), so the move carries no live register state.
 
 The cost is two kicks, two switches and two CR3 loads per forwarded syscall, none of them on netd's echo path.
 

@@ -95,7 +95,7 @@ Mnemonics, the union of those `.s` files and the inline-asm templates:
 
 `jmp` and `jmpq` are the same instruction, and so are `call`/`callq`, `ret`/`retq`, and `lea`/`leaq`. The current `.code16` / `.code32` / `.code64` selects the default operand size.
 
-Operands are a GPR at any width; `%cr0`, `%cr2`, `%cr3`, `%cr4`; the segment registers `%cs`, `%ds`, `%es`, `%fs`, `%gs`, `%ss`; an immediate `$expr`; `*%reg`; AT&T memory `disp(%base,%index,scale)` with any part omitted, and with an optional segment override (`%gs:PC_USER_RIP` in `syscall_entry.s`); `sym(%rip)`; and an absolute memory operand whose address is an expression (`lgdt gdt64_ptr`, `lgdt (ap_gdt32_ptr - ap_trampoline_start + AP_TRAMPOLINE_BASE)`). In a macro body, `\param` substitutes into any token, including an identifier (`isr_stub_\num:`) and an immediate (`pushq $\num`).
+Operands are a GPR at any width; an `%xmm0`–`%xmm15` register as a `mov` operand (`movq %r8, %xmm0` sets one lane; the kernel's SIMD self-test needs it); `%cr0`, `%cr2`, `%cr3`, `%cr4`; the segment registers `%cs`, `%ds`, `%es`, `%fs`, `%gs`, `%ss`; an immediate `$expr`; `*%reg`; AT&T memory `disp(%base,%index,scale)` with any part omitted, and with an optional segment override (`%gs:PC_USER_RIP` in `syscall_entry.s`); `sym(%rip)`; and an absolute memory operand whose address is an expression (`lgdt gdt64_ptr`, `lgdt (ap_gdt32_ptr - ap_trampoline_start + AP_TRAMPOLINE_BASE)`). In a macro body, `\param` substitutes into any token, including an identifier (`isr_stub_\num:`) and an immediate (`pushq $\num`).
 
 ### Library
 
@@ -114,7 +114,7 @@ The encoder set is the text dialect plus what rllvm selects. rllvm selects from 
 - x87, for [returns](#abi) only: `flds`, `fldl`, `fstps`, `fstpl`.
 - Gated by `"target-features"`: `sha256rnds2`, `sha256msg1`, `sha256msg2` (`+sha`); `aesenc`, `aesenclast`, `aesdec`, `aesdeclast`, `aesimc`, `aeskeygenassist` (`+aes`); `pclmulqdq` (`+pclmul`).
 
-Every encoder-only form has a unit test that compares razm's bytes with `as --64` on the same instruction text. That test calls `encode` directly; the text parser still rejects the form.
+Every encoder-only form has a unit test that compares razm's bytes with `as --64` on the same instruction text. That test calls `encode` directly; the text parser still rejects the form, except for `movd`/`movq` with an `%xmm` operand, which the dialect admits because the kernel's SIMD self-test writes and reads a lane.
 
 ### What razm checks
 

@@ -110,8 +110,10 @@ MAIN_SLOC_BEFORE = 595
 # (the boot_line import and the path in the load log; the cmdline handling
 # itself is boot_line.ritz); #5468: the boot-stick crash test adds its two
 # (the import and kernel_tail's crash-usb call after the seat handoff); the
-# cap holds the rest of main.ritz at 379.
-MAIN_SLOC_AFTER_MAX = 391
+# SIMD bring-up adds its two (the simd import and the boot call after the
+# virtual memory is up, before SMP); the cap holds the rest of main.ritz at
+# 381.
+MAIN_SLOC_AFTER_MAX = 393
 
 
 def _code(path):

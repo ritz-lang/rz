@@ -156,8 +156,8 @@ than producing a key.
 ## Cipher
 
 **ChaCha20** is the v1 payload cipher, because `cryptosec` has it and it
-needs no SIMD state, which the Harland kernel does not yet save. XTS is
-added as a second cipher id once E4.3 saves that state.
+needs no SIMD state. XTS is added as a second cipher id (E4, #5613); the
+kernel has saved SIMD state and had AES-NI built in since #5617.
 
 - Key: 32 bytes. Nonce: 12 bytes, a 4-byte random volume id from the
   header followed by the 8-byte big-endian sector number. Counter starts
@@ -170,9 +170,9 @@ added as a second cipher id once E4.3 saves that state.
   plaintext to anyone holding both ciphertexts. Goliath 2's copy-on-write
   makes same-sector rewrites rare, which is a real mitigation, but
   Goliath 1's alternating whole-image save does rewrite the same sectors.
-  **AES-256-XTS is the fix**, and it becomes available when the kernel
-  saves SIMD state and can use AES-NI. Until then the header's cipher id
-  lets a volume move to XTS without a format.
+  **AES-256-XTS is the fix**; the kernel now saves a process's SIMD state
+  and runs cryptosec's AES-NI (#5617). The header's cipher id lets a
+  volume move to XTS without a format.
 
 Integrity is the filesystem's job (see the threat model). The header and
 keyslots are authenticated with ChaCha20-Poly1305. When the storage stack
@@ -257,7 +257,6 @@ context, with no allocation and a 16 KiB stack.
 | Harland kernel | A block layer with the crypt wrapper and deferred mount | FDE below Goliath; `kfs_init` after unlock |
 | Harland sys/ABI | `CAP_TYPE_BLOCK` plus `BlockKeyInstall` / `BlockKeyWipe` | The key moves by syscall, never on a channel or argv |
 | Harland kernel | Zeroization that survives the optimizer | Key hygiene |
-| Harland kernel | SIMD state save (E4.3) | XMM/YMM survive a context switch; AES-NI becomes usable |
 | Indium | An unlock mode between kernel and `prismd`, with explicit DISPLAY/INPUT grants | Pre-desktop prompt |
 | Indium | A formatter and a known-key test image | QEMU boot gate |
 | Goliath 2 | The Merkle tree | Integrity; Goliath 1 plus FDE is confidentiality only |

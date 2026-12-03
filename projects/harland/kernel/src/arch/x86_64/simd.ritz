@@ -1,0 +1,223 @@
+# Harland - a process's SIMD state across kernel entries and exits.
+#
+# A process's SIMD state is saved on every entry from ring 1 or 3 to the
+# kernel and restored on every exit back to it. Between those boundaries the
+# saved per-process area is the only copy that has to survive, so kernel code
+# may use SSE - cryptosec's AES-NI does - only with interrupts disabled
+# across the loads and stores: the kernel keeps no vector state of its own,
+# and an interrupt arriving mid-sequence would run compiled code over it.
+# Kernel code is built -mno-avx at a fixed baseline, so no compiler-generated
+# instruction touches YMM. Nothing else may write CR4.OSXSAVE, XCR0, or a
+# process's area.
+#
+# Each process owns one 64-byte-aligned area, `stride` bytes, sized by
+# CPUID.0DH.0:EBX after XCR0 is set (the query reports the size for the
+# current XCR0). With XSAVE the area holds the 512-byte legacy image and the
+# XSAVE header; YMM is covered when AVX is enabled, and XRSTOR sets it to
+# zero for a fresh task because the header's XSTATE_BV names only x87/SSE.
+# A CPU without XSAVE falls back to FXSAVE/FXRSTOR, which cannot save YMM -
+# so AVX is enabled only when XSAVE is.
+
+import ritzlib.option { Option }
+import io { CpuidResult, cpuid, halt_loop, read_cr4, write_cr4, xgetbv, xsetbv }
+import klog { klog, klog_dec }
+import mm.pmm { PAGE_SIZE, pmm_alloc_contig }
+import mm.vmm { phys_to_virt }
+import proc.table { MAX_PROCS, proc_current_slot }
+import arch.x86_64.xsave_area {
+    FXSAVE_BYTES, XSAVE_HEADER_BYTES,
+    xsave_area_stride, xsave_area_init, xsave_seed_ymm, xsave_area_word
+}
+
+# CR4: SSE state in FXSAVE/XSAVE, SIMD exceptions as #XM, and XSETBV legal.
+pub const CR4_OSFXSR: u64 = 1 << 9
+pub const CR4_OSXMMEXCPT: u64 = 1 << 10
+pub const CR4_OSXSAVE: u64 = 1 << 18
+
+# XCR0: x87 (bit 0) and SSE (bit 1) are required once OSFXSR is set; AVX
+# adds the YMM state in bit 2.
+pub const XCR0_X87_SSE: u64 = 3
+pub const XCR0_AVX: u64 = 7
+
+# XSAVE always writes the 512-byte legacy image and then a 64-byte header.
+const XSAVE_MIN_BYTES: u64 = FXSAVE_BYTES + XSAVE_HEADER_BYTES
+
+var g_simd_ready: bool = false
+var g_simd_xsave: bool = false
+var g_simd_avx: bool = false
+var g_simd_stride: u64 = 0
+var g_simd_base: u64 = 0
+# EDX:EAX for XSAVE/XRSTOR: exactly the components XCR0 enables.
+var g_simd_mask: u64 = XCR0_X87_SSE
+# The "simd-trap" self-test arms a resumed #BP here.
+var g_trap_armed: u32 = 0
+
+fn xsave_supported() -> bool
+    (cpuid(1).ecx & (1 << 26)) != 0
+
+# AVX may be enabled only when the CPU has XSAVE and AVX and CPUID.0DH.0
+# reports the YMM component. CPUID.1:ECX[27] (OSXSAVE) only echoes CR4.
+fn avx_supported() -> bool
+    let features: CpuidResult = cpuid(1)
+    let needed: u32 = (1 << 26) | (1 << 28)
+    if (features.ecx & needed) != needed
+        return false
+    let states: CpuidResult = cpuid(0xD)
+    (states.eax & (1 << 2)) != 0
+
+# Enable this CPU's SSE and, when the CPU offers it, XSAVE with AVX. Called
+# on every CPU at bring-up; idempotent.
+pub fn simd_cpu_init()
+    var cr4: u64 = read_cr4()
+    cr4 = cr4 | CR4_OSFXSR | CR4_OSXMMEXCPT
+    if not xsave_supported()
+        write_cr4(cr4)
+        return
+    # OSXSAVE must be set before XSETBV executes.
+    cr4 = cr4 | CR4_OSXSAVE
+    write_cr4(cr4)
+    var xcr0: u64 = XCR0_X87_SSE
+    if avx_supported()
+        xcr0 = XCR0_AVX
+    xsetbv(0, xcr0)
+
+fn simd_area(slot: i32) -> *u8
+    (g_simd_base + (slot as u64) * g_simd_stride) as *u8
+
+fn simd_slot_valid(slot: i32) -> bool
+    slot >= 0 and slot < MAX_PROCS
+
+# True when the areas hold YMM and user code may execute AVX.
+pub fn simd_avx_enabled() -> bool
+    g_simd_avx
+
+# The BSP's boot-time half: enable XSAVE, size one area per process from
+# CPUID, allocate them in one page-aligned run and initialise them. Called
+# after the physical allocator and direct map exist, before any process.
+pub fn simd_init()
+    simd_cpu_init()
+    g_simd_xsave = xsave_supported()
+    g_simd_avx = false
+    g_simd_mask = XCR0_X87_SSE
+    var stride: u64 = FXSAVE_BYTES
+    if g_simd_xsave
+        let xcr0: u64 = xgetbv(0)
+        if (xcr0 & XCR0_AVX) == XCR0_AVX
+            g_simd_avx = true
+            g_simd_mask = XCR0_AVX
+        stride = xsave_area_stride(cpuid(0xD).ebx)
+        if stride < XSAVE_MIN_BYTES
+            stride = XSAVE_MIN_BYTES
+    g_simd_stride = stride
+    let pages: u64 = (stride * (MAX_PROCS as u64) + PAGE_SIZE - 1) / PAGE_SIZE
+    let phys: u64 = pmm_alloc_contig(pages)
+    if phys == 0
+        klog("[simd] no memory for the per-process SIMD areas\n")
+        halt_loop()
+    g_simd_base = phys_to_virt(phys)
+    g_simd_ready = true
+
+    for slot in 0..MAX_PROCS
+        simd_reset_slot(slot)
+
+    klog("[simd] ")
+    if g_simd_xsave
+        if g_simd_avx
+            klog("XSAVE/XRSTOR x87+SSE+AVX")
+        else
+            klog("XSAVE/XRSTOR x87+SSE")
+    else
+        klog("FXSAVE/FXRSTOR")
+    klog(", ")
+    klog_dec(stride as i64)
+    klog(" bytes per process\n")
+
+# Make slot's area the architectural INIT state; its process reads zeros in
+# XMM/YMM until it writes them.
+pub fn simd_reset_slot(slot: i32)
+    if not g_simd_ready or not simd_slot_valid(slot)
+        return
+    xsave_area_init(simd_area(slot), g_simd_stride)
+
+# Put a known YMM0 high half in slot's saved area, for the boot test that
+# proves an AVX state survives a switch. A CPU without AVX is left alone.
+pub fn simd_seed_ymm(slot: i32, low: u64, high: u64)
+    if not g_simd_ready or not g_simd_avx or not simd_slot_valid(slot)
+        return
+    xsave_seed_ymm(simd_area(slot), g_simd_stride, low, high)
+
+# One 64-bit word of slot's saved area, or None when the slot or offset is
+# outside the areas. The boot test reads back the lanes a process left.
+pub fn simd_slot_word(slot: i32, off: u64) -> Option<u64>
+    if not g_simd_ready or not simd_slot_valid(slot)
+        return None
+    if off > g_simd_stride or g_simd_stride - off < 8
+        return None
+    Some(xsave_area_word(simd_area(slot), off))
+
+# Save the current process's live state. Called from asm after the frame's
+# GPRs are on its kernel stack and before any C handler runs, so no compiler
+# code has touched the vectors yet.
+pub fn simd_save_current()
+    if not g_simd_ready
+        return
+    let slot: i32 = proc_current_slot()
+    if not simd_slot_valid(slot)
+        return
+    var area: *u8 = simd_area(slot)
+    let mask: u32 = g_simd_mask as u32
+    if g_simd_xsave
+        asm x86_64 (in area: rdi, in mask: rax, clobber rdx):
+            xorl %edx, %edx
+            xsave64 (%rdi)
+    else
+        asm x86_64 (in area: rdi):
+            fxsave64 (%rdi)
+
+# Load the current process's saved state over whatever the kernel left in
+# the registers. Called from asm immediately before the exit to ring 1/3.
+pub fn simd_restore_current()
+    if not g_simd_ready
+        return
+    let slot: i32 = proc_current_slot()
+    if not simd_slot_valid(slot)
+        return
+    var area: *u8 = simd_area(slot)
+    let mask: u32 = g_simd_mask as u32
+    if g_simd_xsave
+        asm x86_64 (in area: rdi, in mask: rax, clobber rdx):
+            xorl %edx, %edx
+            xrstor64 (%rdi)
+    else
+        asm x86_64 (in area: rdi):
+            fxrstor64 (%rdi)
+
+# The "simd-trap" boot test: the next ring-1/3 #BP is resumed after INT3
+# instead of killing the process, after the handler's own vector use.
+pub fn simd_trap_arm()
+    atomic_store(@g_trap_armed as *u32, 1)
+
+# Disarm the "simd-trap" self-test's #BP catch.
+pub fn simd_trap_disarm()
+    atomic_store(@g_trap_armed as *u32, 0)
+
+# Values the trapped process cannot have left in xmm0-xmm3, so a missing
+# restore on the way out shows as a mismatch in the stub.
+fn simd_poison_vectors()
+    asm x86_64:
+        pxor %xmm0, %xmm0
+        pcmpeqd %xmm1, %xmm1
+        pcmpeqd %xmm2, %xmm2
+        pxor %xmm3, %xmm3
+
+# True when this #BP from a process is the armed self-test one: record it,
+# poison the live registers and let exception_handler return, which resumes
+# after the INT3 and restores the process's saved area.
+pub fn simd_trap_catch(vector: u64, cs: u64) -> bool
+    if vector != 3 or (cs & 3) == 0
+        return false
+    if atomic_load(@g_trap_armed as *u32) == 0
+        return false
+    atomic_store(@g_trap_armed as *u32, 0)
+    simd_poison_vectors()
+    true

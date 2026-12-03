@@ -1,0 +1,84 @@
+# Harland - the initial contents of a process's FXSAVE/XSAVE area.
+#
+# Host-testable layout only: everything here runs in a unit test, and the
+# privileged side (CR4, XCR0, XSAVE/XRSTOR) lives in simd.ritz. A process's
+# area starts as the architectural INIT state so a fresh task reads zeros in
+# its XMM/YMM registers (Intel SDM Vol. 1, 13.5.4) instead of whatever the
+# previous task left there.
+
+pub const FXSAVE_BYTES: u64 = 512
+pub const XSAVE_HEADER_BYTES: u64 = 64
+pub const XSAVE_ALIGN: u64 = 64
+
+# x87 and SSE (bit 0 and bit 1) are initialised; a clear AVX bit tells XRSTOR
+# to set YMM to its architectural zero rather than preserve stale bytes.
+pub const XSTATE_BV_INIT: u64 = 3
+pub const XSTATE_BV_YMM: u64 = 4
+
+# The legacy region's first two XMM lanes, whose low halves hold the values
+# `movq` sets, and the AVX region's high half of YMM0 (Intel SDM Vol. 1,
+# 13.4.4 and 13.4.7).
+pub const XMM0_OFF: u64 = 160
+pub const XMM2_OFF: u64 = 192
+pub const YMM0_HI_OFF: u64 = 576
+pub const YMM0_HI_BYTES: u64 = 16
+
+# The XSAVE header's XSTATE_BV, which follows the legacy region.
+pub const XSTATE_BV_OFF: u64 = FXSAVE_BYTES
+
+const FCW_OFF: u64 = 0
+const MXCSR_OFF: u64 = 24
+const MXCSR_MASK_OFF: u64 = 28
+# Default control word: all exceptions masked, 64-bit precision.
+const FCW_INIT: u16 = 0x037F
+# Default MXCSR: all exceptions masked, round to nearest, gradual underflow
+# and denormals as the hardware gives them.
+const MXCSR_INIT: u32 = 0x1F80
+const MXCSR_MASK: u32 = 0xFFFF
+
+# The area a process needs: CPUID's size when XSAVE is offered, rounded up to
+# the 64-byte XSAVE alignment, and never below the 512 bytes FXSAVE itself
+# writes.
+pub fn xsave_area_stride(cpuid_size: u32) -> u64
+    let size: u64 = cpuid_size as u64
+    let rounded: u64 = (size + XSAVE_ALIGN - 1) / XSAVE_ALIGN * XSAVE_ALIGN
+    if rounded < FXSAVE_BYTES then FXSAVE_BYTES else rounded
+
+# The 64-bit word at byte `off` of `area`. The caller bounds `off`.
+pub fn xsave_area_word(area: *u8, off: u64) -> u64
+    *((area as u64 + off) as *u64)
+
+fn put_u16(area: *u8, off: u64, v: u16)
+    *((area as u64 + off) as *u16) = v
+
+fn put_u32(area: *u8, off: u64, v: u32)
+    *((area as u64 + off) as *u32) = v
+
+fn put_u64(area: *u8, off: u64, v: u64)
+    *((area as u64 + off) as *u64) = v
+
+fn zero(area: *u8, from: u64, len: u64)
+    for i in 0..len
+        *((area as u64 + from + i) as *u8) = 0
+
+# Write the INIT state into the first `stride` bytes at `area`. A stride with
+# room past the legacy image gets the XSAVE header; an FXSAVE-sized one does
+# not.
+pub fn xsave_area_init(area: *u8, stride: u64)
+    zero(area, 0, FXSAVE_BYTES)
+    put_u16(area, FCW_OFF, FCW_INIT)
+    put_u32(area, MXCSR_OFF, MXCSR_INIT)
+    put_u32(area, MXCSR_MASK_OFF, MXCSR_MASK)
+    if stride >= FXSAVE_BYTES + XSAVE_HEADER_BYTES
+        zero(area, FXSAVE_BYTES, stride - FXSAVE_BYTES)
+        put_u64(area, FXSAVE_BYTES, XSTATE_BV_INIT)
+
+# Make YMM0's high half `low:high` and mark the YMM component present, so a
+# process starts with a non-zero AVX state the kernel can read back from the
+# area after a switch. An area too small for AVX state is left alone.
+pub fn xsave_seed_ymm(area: *u8, stride: u64, low: u64, high: u64)
+    if stride < YMM0_HI_OFF + YMM0_HI_BYTES
+        return
+    put_u64(area, YMM0_HI_OFF, low)
+    put_u64(area, YMM0_HI_OFF + 8, high)
+    put_u64(area, XSTATE_BV_OFF, xsave_area_word(area, XSTATE_BV_OFF) | XSTATE_BV_YMM)
