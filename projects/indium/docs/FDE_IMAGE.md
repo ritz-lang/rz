@@ -1,0 +1,98 @@
+# The encrypted Indium data volume
+
+The image-build half of full disk encryption (FDE E3.3): how an Indium build
+turns a passphrase known only to its operator into an encrypted data volume,
+and how the boot gate gets a volume whose key it knows. The design is
+[`../../harland/docs/FULL_DISK_ENCRYPTION.md`](../../harland/docs/FULL_DISK_ENCRYPTION.md);
+this page is the recipe and the formatter contract.
+
+The default developer image is unchanged. `make shell-image`, `make
+prism-image`, `make run` and every existing boot test still boot the plain
+Goliath qcow2 disk (`SHELL_STORAGE`). Only the two targets below produce an
+encrypted volume.
+
+## Two targets, one recipe
+
+```sh
+# The real thing: the passphrase comes from an out-of-band file.
+make -C projects/indium fde FDE_PASSPHRASE_FILE=$HOME/.config/indium/fde
+
+# The gate: a key generated once under build/, known to the test.
+make -C projects/indium fde-test
+```
+
+| Target | Volume | Passphrase source |
+|---|---|---|
+| `fde` | `build/fde/storage.raw` | `FDE_PASSPHRASE_FILE`, outside git |
+| `fde-test` | `build/fde/storage-test.raw` | `build/fde/test-passphrase` (generated, git-ignored) |
+
+Both run `tools/fde_image.py build` through the one Make variable
+`FDE_BUILD`; the only difference is `--output` and `--passphrase-file`. The
+ticket's DONE WHEN is that sameness, and
+`projects/ritz/tools/test_ci_indium_fde.py` pins it.
+
+`FDE_SIZE` (default `512M`), `FDE_FORMAT` (the formatter path) and
+`FDE_TEST_PASSPHRASE` (an out-of-band key for CI) are Make variables.
+
+The recipe never reformats a volume that already exists: doing so would draw
+a new master key and lose the payload. To reformat on purpose, remove the
+image (or run `tools/fde_image.py build --force`). Changing a passphrase is
+a keyslot operation (E3.2, AGAST #5609), not a reformat.
+
+## The passphrase never lives in the repository
+
+`tools/fde_image.py` is the only place the secret is read:
+
+* it comes from a file (`--passphrase-file`) supplied out of band. There is
+  deliberately no `--passphrase` argument and no `FDE_PASSPHRASE` variable:
+  an argument is visible in `ps`, in a build log and in a crash dump's argv,
+  and an environment variable leaks to every child;
+* a file git tracks is refused before anything is read. The same check
+  refuses a git-tracked output, so a rebuild cannot overwrite a committed
+  file;
+* the passphrase is handed to the formatter on **stdin**, never in the
+  formatter's argv or environment;
+* a file readable beyond its owner gets a warning (it should be `0600`).
+
+The test key is generated with `secrets.token_bytes(32)`, written `0600`
+under `build/` (which `.gitignore` excludes), and reused: the known-key
+volume is deterministic in this workspace until `build/` is cleaned. No
+committed file contains it. `make clean` removes it with the rest of
+`build/`, and the next `make fde-test` makes a fresh one.
+
+## Formatter contract
+
+The formatter is E3.1 (AGAST **#5608**), cryptosec's hosted `fde_format`.
+The recipe is written against this contract and does not block on it: until
+`./rz build cryptosec` produces the binary, `make fde` fails with a message
+naming #5608 and the formatter path. The pin test drives a stub that
+implements the same contract.
+
+```text
+fde_format format --volume PATH --size BYTES --passphrase-stdin
+```
+
+* Reads the passphrase from stdin as one line. The trailing newline is a
+  terminator, not part of the secret; the passphrase may contain no newline.
+* `PATH` is a raw image the recipe already created at exactly `BYTES`, with
+  `BYTES` a multiple of 512 and at least 128 KiB + one sector.
+* Draws a random master key and volume uuid, derives the KEK with Argon2id
+  and its calibrated parameters, and writes the primary header at offset 0
+  and the backup at `BYTES - 65536` (`HEADER_REGION_BYTES` in
+  `cryptosec/lib/fde_header.ritz`).
+* Prints nothing secret. Exits 0 on success.
+
+After it returns, `fde_image.py` reads `RZFDE001` at both offsets. A
+formatter that wrote nothing, or only the primary copy, fails the build then
+rather than at boot.
+
+## Why a raw image
+
+The volume is a raw file because the headers are plain bytes at absolute
+offsets, and `qemu-img`/`qemu-nbd` are not needed to write them. A QEMU
+machine attaches it with `format=raw`. The payload between the headers is
+what the guest's crypt block layer encrypts; Goliath still sees a device
+that starts at zero.
+
+Building the guest-side attach (`make fde` booting to a shell) is E2
+(AGAST #5603), not this target.

@@ -147,6 +147,30 @@ QEMU_DISPLAY ?=
 INITRAMFS = $(BUILD_DIR)/initramfs.qcow2
 STORAGE = $(BUILD_DIR)/storage.qcow2
 
+# The encrypted data volume (FDE E3.3, ../harland/docs/FULL_DISK_ENCRYPTION.md,
+# docs/FDE_IMAGE.md). It is a raw image with the FDE primary and backup
+# headers at either end; Goliath's payload sits between them once the guest
+# attaches the crypt layer. `make fde` and `make fde-test` run ONE recipe,
+# FDE_BUILD, and differ only in where the passphrase comes from.
+#
+# The formatter is cryptosec's hosted `fde_format` from E3.1 (AGAST #5608),
+# built by `./rz build cryptosec`; until it lands, this target names the
+# dependency instead of blocking on it. FDE_FORMAT overrides the path.
+FDE_DIR = $(BUILD_DIR)/fde
+FDE_STORAGE = $(FDE_DIR)/storage.raw
+FDE_TEST_STORAGE = $(FDE_DIR)/storage-test.raw
+FDE_TEST_PASSPHRASE ?= $(FDE_DIR)/test-passphrase
+FDE_FORMAT ?= $(REPO_ROOT)/projects/cryptosec/build/debug/fde_format
+FDE_SIZE ?= 512M
+# The passphrase is a FILE supplied out of band, never a word in this
+# recipe: it is read by tools/fde_image.py and handed to the formatter on
+# stdin. A tracked file is refused.
+FDE_PASSPHRASE_FILE ?=
+# No --force here: a volume that already holds data is never silently
+# reformatted (that would draw a new master key). To reformat on purpose,
+# remove the volume or run the tool with --force.
+FDE_BUILD = python3 tools/fde_image.py build --size $(FDE_SIZE) --formatter "$(FDE_FORMAT)"
+
 # ============================================================================
 # Phony targets
 # ============================================================================
@@ -161,7 +185,7 @@ RZ_TIMING_ORIGIN := $(shell python3 $(CURDIR)/tools/phase.py origin)
 endif
 export RZ_TIMING_ORIGIN
 
-.PHONY: all clean compiler kernel userspace initramfs-bin iso run run-iso run-uefi image shell shell-image devbox-smoke rdb-smoke prism prism-image debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu help
+.PHONY: all clean compiler kernel userspace initramfs-bin iso run run-iso run-uefi image shell shell-image devbox-smoke rdb-smoke prism prism-image fde fde-test debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu help
 
 all: iso
 
@@ -384,6 +408,36 @@ shell-image: $(SHELL_BOOT) $(SHELL_STORAGE)
 
 prism-image: $(PRISM_BOOT)
 
+# `make fde`: the encrypted data volume, with the passphrase supplied out of
+# band. FDE_PASSPHRASE_FILE must name a file outside git; tools/fde_image.py
+# refuses a tracked one and never puts the secret on the command line. The
+# default developer image above is untouched, so existing boot tests still
+# boot the plain Goliath disk.
+fde: $(FDE_STORAGE)
+
+$(FDE_STORAGE): tools/fde_image.py
+	@test -n "$(FDE_PASSPHRASE_FILE)" || { \
+		echo "error: set FDE_PASSPHRASE_FILE to a passphrase file outside the repository:" >&2; \
+		echo "  make fde FDE_PASSPHRASE_FILE=/path/outside/the/repo" >&2; \
+		exit 1; }
+	@$(PHASE) "=== Building the encrypted data volume ==="
+	$(FDE_BUILD) --output $@ --passphrase-file "$(FDE_PASSPHRASE_FILE)"
+
+# `make fde-test`: the deterministic known-key volume a boot gate unlocks.
+# The key is generated once into build/ (git-ignored) and reused, so it is
+# known to the test and appears in no committed file. CI can point
+# FDE_TEST_PASSPHRASE at a secret instead. Only the passphrase source
+# differs from `make fde` above.
+fde-test: $(FDE_TEST_STORAGE)
+
+$(FDE_TEST_PASSPHRASE):
+	@mkdir -p $(@D)
+	python3 tools/fde_image.py test-key --output $@
+
+$(FDE_TEST_STORAGE): tools/fde_image.py $(FDE_TEST_PASSPHRASE)
+	@$(PHASE) "=== Building the known-key test data volume ==="
+	$(FDE_BUILD) --output $@ --passphrase-file "$(FDE_TEST_PASSPHRASE)"
+
 # The shell target's QEMU argv, without its serial port or display (AGAST
 # #5086): `shell` puts COM1 on the terminal, and `make print-shell-qemu`
 # hands the same machine to tools/shell_session.py --net, which plugs in a
@@ -535,6 +589,8 @@ help:
 	@echo "  image       - Build the one Indium initramfs every mode boots"
 	@echo "  shell-image - Build the image, the shell's boot volume (-- mode=shell) and its Goliath disk"
 	@echo "  prism-image - Build the image and Prism's boot volume (-- mode=prism)"
+	@echo "  fde         - Build the encrypted data volume (FDE_PASSPHRASE_FILE=... outside git)"
+	@echo "  fde-test    - Build the deterministic known-key test data volume (key under build/)"
 	@echo "  ec2-disk    - Create EC2-compatible UEFI disk (GPT + ESP), rootless"
 	@echo "  ec2-boot    - Boot it once on a t3.micro, save the serial log (iac/run.sh)"
 	@echo ""
