@@ -1,0 +1,347 @@
+# lib/fde_format.ritz - create an encrypted volume.
+#
+# A format draws the master key and volume UUID from the CSPRNG, writes both
+# header copies through HeaderIo, and wraps the master key under every
+# credential it is given: the passphrase always, a printed recovery code
+# when asked. Nothing is written until both existing copies have been read:
+# a device with a valid header is refused without Overwrite.Force, and one
+# whose keyslots cannot be read is refused even with it, because replacing
+# it would destroy the only way to the data. The caller supplies the KDF
+# cost; calibrate_passes picks a pass count for a machine and a target time.
+
+import ritzlib.instant { Instant }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_strview }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import argon2 { Argon2Error, Argon2Inputs, Argon2Params }
+import fde_header
+import random { random_bytes }
+
+# The password calibration measures with; not a secret and never stored.
+const CALIBRATION_PASSWORD: StrView = "fde-format calibration"
+
+# What a format does when the device already holds a header.
+pub enum Overwrite
+    # Refuse: the existing volume and its keyslots are left untouched.
+    Refuse
+    # Replace: the caller has read the header and means to start over.
+    Force
+
+# Everything a format needs besides the device. `passphrase` is borrowed for
+# the duration of the call and not stored.
+pub struct FormatOptions
+    passphrase: [u8]
+    params: KdfParams
+    overwrite: Overwrite
+    recovery: bool
+
+impl FormatOptions
+    # Options for a new volume at `params`, refusing an existing header and
+    # creating no recovery slot.
+    pub fn new(passphrase: [u8], params: KdfParams) -> FormatOptions
+        FormatOptions {
+            passphrase: passphrase,
+            params: params,
+            overwrite: Overwrite.Refuse,
+            recovery: false,
+        }
+
+    # The same options, replacing an existing header instead of refusing it.
+    pub fn with_overwrite(self: @FormatOptions, overwrite: Overwrite) -> FormatOptions
+        var out: FormatOptions = *self
+        out.overwrite = overwrite
+        out
+
+    # The same options, also wrapping the master key under a recovery code
+    # the report returns.
+    pub fn with_recovery(self: @FormatOptions) -> FormatOptions
+        var out: FormatOptions = *self
+        out.recovery = true
+        out
+
+# What a successful format wrote.
+pub struct FormatReport
+    volume_uuid: [16]u8
+    generation: u64
+    keyslot_count: i64
+    recovery_code: Option<[32]u8>
+    params: KdfParams
+    payload_sectors: u64
+    sector_bytes: u32
+    payload_first_sector: u64
+
+impl FormatReport
+    # The random identity bound into every slot's tag.
+    pub fn volume_uuid(self: @FormatReport) -> [16]u8
+        self.volume_uuid
+
+    # The generation both copies now carry.
+    pub fn generation(self: @FormatReport) -> u64
+        self.generation
+
+    # How many keyslots the header holds: one, or two with a recovery code.
+    pub fn keyslot_count(self: @FormatReport) -> i64
+        self.keyslot_count
+
+    # The recovery code, present only when it was asked for. Print it once
+    # and wipe it; it is the only copy the user will see.
+    pub fn recovery_code(self: @FormatReport) -> Option<[32]u8>
+        self.recovery_code
+
+    # The Argon2id cost stored in each slot.
+    pub fn params(self: @FormatReport) -> KdfParams
+        self.params
+
+    # The payload's length in sectors.
+    pub fn payload_sectors(self: @FormatReport) -> u64
+        self.payload_sectors
+
+    # The device's sector size.
+    pub fn sector_bytes(self: @FormatReport) -> u32
+        self.sector_bytes
+
+    # The first sector of the payload, after the primary header region.
+    pub fn payload_first_sector(self: @FormatReport) -> u64
+        self.payload_first_sector
+
+# Why a format did not happen. No variant carries key material.
+pub enum FormatError
+    # A valid header is present and Overwrite.Refuse was chosen.
+    AlreadyFormatted
+    # A header copy is present but does not parse, so its keyslots cannot be
+    # read. Overwriting would destroy the only route to the data.
+    UnreadableHeader
+    # Two header regions leave no payload.
+    DeviceTooSmall(u64)
+    # A credential must be non-empty.
+    EmptyPassphrase
+    # Calibration was given a zero memory or lane count, a memory too small
+    # for its lanes, or a negative target time.
+    BadCalibrationTarget
+    # The CSPRNG did not fill a key, salt or nonce.
+    Random
+    # The header codec refused a value or the device.
+    Header(HeaderError)
+    # Argon2id refused the credential or cost.
+    Argon2(Argon2Error)
+
+impl FormatError
+    # A message for the user, naming the refusal and what to do about it.
+    pub fn describe(self: @FormatError) -> String
+        var out: String = string_new()
+        match *self
+            AlreadyFormatted =>
+                format_into(@&out, "a valid header is present; pass --force to replace it")
+            UnreadableHeader =>
+                format_into(@&out, "a header's keyslots cannot be read; refusing to overwrite")
+            DeviceTooSmall(sectors) =>
+                format_into(@&out, "the device has {sectors} sectors; two headers leave no payload")
+            EmptyPassphrase =>
+                format_into(@&out, "the passphrase is empty")
+            BadCalibrationTarget =>
+                format_into(@&out, "the calibration target is not a usable Argon2id cost")
+            Random =>
+                format_into(@&out, "the system random source failed")
+            Header(e) =>
+                format_into(@&out, "the header layer refused: {e.message()}")
+            Argon2(e) =>
+                format_into(@&out, "argon2id refused: {e.message()}")
+        out
+
+# What a preflight read found in one header region.
+enum Existing
+    Absent
+    Readable
+    Unreadable
+
+# One copy read through the seam; a device error makes the copy unreadable,
+# which is enough to refuse.
+fn read_header_copy<T: HeaderIo>(io: @&T, copy: HeaderCopy, out: [u8]) -> Result<i64, FormatError>
+    match io.read_header(copy, out)
+        Ok(n) => Ok(n)
+        Err(_) => Err(FormatError.UnreadableHeader)
+
+# A region with no bytes, or bytes that do not start with the magic, has
+# never held a header. Anything else that fails to parse might hold keyslots
+# this formatter cannot read.
+fn classify(bytes: [u8], len: i64, sectors: u64, sector: u32) -> Existing
+    if len <= 0
+        return Existing.Absent
+    if len < FIXED_HEADER_BYTES
+        return Existing.Unreadable
+    let parsed: Result<Header, HeaderError> = header_parse(bytes.to(len), sectors, sector)
+    match parsed
+        Ok(_) => Existing.Readable
+        Err(e) =>
+            match e
+                HeaderError.BadMagic => Existing.Absent
+                _ => Existing.Unreadable
+
+# Both copies as one state: an unreadable copy wins, then a readable one.
+fn combine(primary: Existing, backup: Existing) -> Existing
+    match primary
+        Existing.Unreadable => Existing.Unreadable
+        _ =>
+            match backup
+                Existing.Unreadable => Existing.Unreadable
+                Existing.Readable => Existing.Readable
+                Existing.Absent => primary
+
+# Read both copies and refuse per `overwrite`: an unreadable copy always
+# refuses, a readable one refuses unless forced, and a blank device is
+# formatted. Nothing is written here, so a refusal leaves the device alone.
+fn check_existing<T: HeaderIo>(io: @&T, device_sectors: u64,
+                               sector_bytes: u32,
+                               overwrite: Overwrite) -> Result<(), FormatError>
+    var primary: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    var backup: [HEADER_MAX_BYTES]u8 = [0; HEADER_MAX_BYTES]
+    let primary_len: i64 = read_header_copy(io, HeaderCopy.Primary, @primary)?
+    let backup_len: i64 = read_header_copy(io, HeaderCopy.Backup, @backup)?
+    let primary_state: Existing = classify(@primary, primary_len, device_sectors, sector_bytes)
+    let backup_state: Existing = classify(@backup, backup_len, device_sectors, sector_bytes)
+    match combine(primary_state, backup_state)
+        Existing.Unreadable => Err(FormatError.UnreadableHeader)
+        Existing.Readable =>
+            match overwrite
+                Overwrite.Refuse => Err(FormatError.AlreadyFormatted)
+                Overwrite.Force => Ok(())
+        Existing.Absent => Ok(())
+
+fn fill_random(out: [u8]) -> Result<(), FormatError>
+    if random_bytes(out.as_ptr(), out.len as u64) != 0
+        return Err(FormatError.Random)
+    Ok(())
+
+# Derive the KEK, wrap the master key into a slot with random salt and
+# nonce, and wipe the KEK on every path.
+fn seal_slot(header: @Header, index: i64, credential: [u8], master: @MasterKey,
+             params: KdfParams) -> Result<Keyslot, FormatError>
+    var salt: [16]u8 = [0; 16]
+    var nonce: [12]u8 = [0; 12]
+    fill_random(@salt)?
+    fill_random(@nonce)?
+    let salt_view: [u8] = @salt
+    let inputs: Argon2Inputs = Argon2Inputs.new(credential, salt_view)
+    var argon: Argon2Params = Argon2Params.new()
+    argon = argon.with_memory_kib(params.memory_kib())
+    argon = argon.with_passes(params.passes())
+    argon = argon.with_lanes(params.lanes())
+    let kek: [32]u8 = match inputs.derive_key(@argon)
+        Ok(k) => k
+        Err(e) => return Err(FormatError.Argon2(e))
+    let kek_view: [u8] = @kek
+    defer kek_view.secure_zero()
+    let slot: Keyslot = Keyslot.new(KdfId.Argon2id, salt, params, nonce)
+    match keyslot_seal(kek, master, index, header, @slot)
+        Ok(sealed) => Ok(sealed)
+        Err(e) => Err(FormatError.Header(e))
+
+# Format the device behind `io`. Reads both copies, refuses per
+# FormatOptions.overwrite, draws a UUID and master key, seals the passphrase
+# slot and any recovery slot, and writes both copies spare first. Ok is what
+# was written; every Err leaves the device untouched as far as a refusal is
+# concerned, and a device error is reported as a header error.
+pub fn format_volume<T: HeaderIo>(io: @&T,
+                                  options: @FormatOptions) -> Result<FormatReport, FormatError>
+    if options.passphrase.len == 0
+        return Err(FormatError.EmptyPassphrase)
+
+    let device_sectors: u64 = io.device_sectors()
+    let sector_bytes: u32 = io.sector_bytes()
+    if sector_bytes == 0 or HEADER_REGION_BYTES % sector_bytes as i64 != 0
+        return Err(FormatError.Header(HeaderError.BadSectorSize(sector_bytes)))
+    let header_sectors: u64 = HEADER_REGION_BYTES as u64 / sector_bytes as u64
+    if device_sectors <= 2 * header_sectors
+        return Err(FormatError.DeviceTooSmall(device_sectors))
+    let payload_sectors: u64 = device_sectors - 2 * header_sectors
+
+    check_existing(io, device_sectors, sector_bytes, options.overwrite)?
+
+    var volume_uuid: [16]u8 = [0; 16]
+    fill_random(@volume_uuid)?
+    var master_bytes: [32]u8 = [0; 32]
+    fill_random(@master_bytes)?
+    let master: MasterKey = MasterKey.from_bytes(master_bytes)
+    let master_view: [u8] = @master_bytes
+    master_view.secure_zero()
+
+    var header: Header = match Header.format(volume_uuid, sector_bytes, payload_sectors,
+                                            CipherId.ChaCha20, KdfId.Argon2id)
+        Ok(h) => h
+        Err(e) => return Err(FormatError.Header(e))
+
+    let passphrase_slot: Keyslot = seal_slot(@header, 0, options.passphrase,
+                                             @master, options.params)?
+    header = match header.add_slot(passphrase_slot)
+        Ok(h) => h
+        Err(e) => return Err(FormatError.Header(e))
+
+    var recovery_code: Option<[32]u8> = None
+    if options.recovery
+        var code: [32]u8 = [0; 32]
+        fill_random(@code)?
+        let code_view: [u8] = @code
+        let recovery_slot: Keyslot = seal_slot(@header, 1, code_view, @master, options.params)?
+        header = match header.add_slot(recovery_slot)
+            Ok(h) => h
+            Err(e) => return Err(FormatError.Header(e))
+        recovery_code = Some(code)
+        code_view.secure_zero()
+
+    let written: Header = match headers_write(io, @header)
+        Ok(h) => h
+        Err(e) => return Err(FormatError.Header(e))
+
+    Ok(FormatReport {
+        volume_uuid: written.volume_uuid(),
+        generation: written.generation(),
+        keyslot_count: written.keyslot_count(),
+        recovery_code: recovery_code,
+        params: options.params,
+        payload_sectors: payload_sectors,
+        sector_bytes: sector_bytes,
+        payload_first_sector: written.payload_first_sector(),
+    })
+
+# How long one Argon2id derivation at this cost takes.
+fn calibration_millis(memory_kib: u32, passes: u32, lanes: u32) -> Result<i64, FormatError>
+    var params: Argon2Params = Argon2Params.new()
+    params = params.with_memory_kib(memory_kib)
+    params = params.with_passes(passes)
+    params = params.with_lanes(lanes)
+    var salt: [16]u8 = [0; 16]
+    let salt_view: [u8] = @salt
+    let inputs: Argon2Inputs = Argon2Inputs.new(span_from_strview(CALIBRATION_PASSWORD), salt_view)
+    let start: Instant = Instant.now()
+    match inputs.derive_key(@params)
+        Ok(_) => Ok(start.elapsed().as_millis())
+        Err(e) => Err(FormatError.Argon2(e))
+
+# The smallest pass count at this memory and lane count whose derivation
+# takes at least `target_millis`, capped at MAX_KDF_PASSES. Doubling keeps
+# the number of timed runs logarithmic. A target of zero asks for one pass.
+# Never exceeds what a keyslot may store, so the result is always usable.
+pub fn calibrate_passes(memory_kib: u32, lanes: u32,
+                        target_millis: i64) -> Result<KdfParams, FormatError>
+    if memory_kib == 0 or lanes == 0 or target_millis < 0
+        return Err(FormatError.BadCalibrationTarget)
+    if lanes > MAX_KDF_LANES or memory_kib < 8 * lanes
+        return Err(FormatError.BadCalibrationTarget)
+    if memory_kib > MAX_KDF_MEMORY_KIB
+        return Err(FormatError.BadCalibrationTarget)
+
+    var passes: u32 = 1
+    var done: bool = false
+    while not done
+        let elapsed: i64 = calibration_millis(memory_kib, passes, lanes)?
+        if elapsed >= target_millis or passes >= MAX_KDF_PASSES
+            done = true
+        else
+            passes = passes * 2
+            if passes > MAX_KDF_PASSES
+                passes = MAX_KDF_PASSES
+    match KdfParams.new(memory_kib, passes, lanes)
+        Ok(params) => Ok(params)
+        Err(_) => Err(FormatError.BadCalibrationTarget)

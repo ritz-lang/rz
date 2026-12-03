@@ -1,0 +1,310 @@
+# src/fde_format/main.ritz - create an encrypted FDE volume.
+#
+# Wraps `cryptosec.fde_format` in a device: opens the block device or image
+# read-write, maps its header regions through HeaderIo, reads the
+# passphrase from a file or stdin, and calls the formatter. The flags cover
+# the formatter's policy (--force) and its optional recovery code
+# (--recovery); --memory-kib, --passes and --lanes fix the Argon2id cost,
+# and when none is given the pass count is calibrated to --target-ms.
+#
+# The passphrase is held in a String for the length of the run and wiped
+# before exit. A recovery code is printed once, only when asked for.
+
+import ritzlib.argspec { ArgSpec, ParsedArgs, argspec_new }
+import ritzlib.fd {
+    Fd, SEEK_SET, O_RDONLY, O_RDWR, fd_open, fd_stdin
+}
+import ritzlib.hex { hex_encode_upper }
+import ritzlib.io { eprintln, eprints, println, prints }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import cryptosec.fde_format {
+    FormatError, FormatOptions, FormatReport, Overwrite, calibrate_passes,
+    format_volume
+}
+import cryptosec.fde_header {
+    HeaderCopy, HeaderError, HeaderIo, KdfParams, HEADER_REGION_BYTES
+}
+
+const EXIT_OK: i32 = 0
+const EXIT_FAIL: i32 = 1
+const EXIT_USAGE: i32 = 2
+
+# A passphrase longer than this is not a passphrase but a mistake.
+const MAX_PASSPHRASE_BYTES: i64 = 1024
+
+const MAX_U32: i64 = 4_294_967_295
+const MAX_I64: i64 = 9_223_372_036_854_775_807
+
+# The device behind HeaderIo: a file or block device whose first and last
+# 64 KiB are the header regions.
+struct DeviceIo
+    file: Fd
+    device: u64
+    sector: u32
+
+impl HeaderIo for DeviceIo
+    fn device_sectors(self: @DeviceIo) -> u64
+        self.device
+
+    fn sector_bytes(self: @DeviceIo) -> u32
+        self.sector
+
+    fn read_header(self: @&DeviceIo, copy: HeaderCopy, out: [u8]) -> Result<i64, HeaderError>
+        let offset: i64 = match copy
+            HeaderCopy.Primary => 0
+            HeaderCopy.Backup =>
+                let header_sectors: u64 = HEADER_REGION_BYTES as u64 / self.sector as u64
+                ((self.device - header_sectors) * self.sector as u64) as i64
+        match self.file.seek(offset, SEEK_SET)
+            Ok(_) => pass
+            Err(_) => return Err(HeaderError.Io)
+        match self.file.read(out)
+            Ok(n) => Ok(n)
+            Err(_) => Err(HeaderError.Io)
+
+    fn write_header(self: @&DeviceIo, copy: HeaderCopy, data: [u8]) -> Result<(), HeaderError>
+        let offset: i64 = match copy
+            HeaderCopy.Primary => 0
+            HeaderCopy.Backup =>
+                let header_sectors: u64 = HEADER_REGION_BYTES as u64 / self.sector as u64
+                ((self.device - header_sectors) * self.sector as u64) as i64
+        match self.file.seek(offset, SEEK_SET)
+            Ok(_) => pass
+            Err(_) => return Err(HeaderError.Io)
+        match self.file.write_all(data)
+            Ok(_) => Ok(())
+            Err(_) => Err(HeaderError.Io)
+
+    fn flush(self: @&DeviceIo) -> Result<(), HeaderError>
+        match self.file.fsync()
+            Ok(_) => Ok(())
+            Err(_) => Err(HeaderError.Io)
+
+# "fde-format: <message>" on stderr; the failure status.
+fn fail(message: StrView) -> i32
+    eprints("fde-format: ")
+    eprints(message)
+    eprintln("")
+    EXIT_FAIL
+
+fn report_failure(e: FormatError) -> i32
+    let why: String = e.describe()
+    fail(why.as_view())
+
+# One trailing newline, and its CR, is not part of a typed passphrase.
+fn stripped(text: StrView) -> StrView
+    var view: StrView = text
+    if view.len > 0 and view.get(view.len - 1) == 10
+        view = view.take(view.len - 1)
+    if view.len > 0 and view.get(view.len - 1) == 13
+        view = view.take(view.len - 1)
+    view
+
+# Fill `out` from --passphrase-file, else stdin. False when the source
+# cannot be read or is longer than a passphrase may be.
+fn read_credential(parsed: @&ParsedArgs, out: @&String) -> bool
+    match parsed.value("passphrase-file")
+        Some(path) =>
+            var file: Fd = match fd_open(path, O_RDONLY, 0)
+                Ok(f) => f
+                Err(_) => return false
+            defer file.close()
+            match file.read_to_end(out)
+                Ok(_) => out.len() <= MAX_PASSPHRASE_BYTES
+                Err(_) => false
+        None =>
+            let input: Fd = fd_stdin()
+            match input.read_to_end(out)
+                Ok(_) => out.len() <= MAX_PASSPHRASE_BYTES
+                Err(_) => false
+
+fn to_u32(value: i64) -> Option<u32>
+    if value < 0 or value > MAX_U32
+        None
+    else
+        Some(value as u32)
+
+# A numeric option as a u32, or None when its text is not one.
+fn option_u32(parsed: @&ParsedArgs, name: StrView) -> Option<u32>
+    match parsed.int(name)
+        Ok(value) => to_u32(value)
+        Err(_) => None
+
+fn build_spec() -> ArgSpec
+    var spec: ArgSpec = argspec_new("fde-format",
+        "Create an encrypted FDE volume and a passphrase keyslot")
+    spec.positionals("DEVICE", "Block device or image file to format", 1, 1)
+    spec.switch('f', "force", "Replace an existing valid header")
+    spec.switch('r', "recovery", "Create a recovery-code slot and print the code")
+    spec.option('p', "passphrase-file", "FILE",
+        "Read the passphrase from FILE (one trailing newline is ignored); default stdin",
+        None)
+    spec.option('t', "target-ms", "MS", "Calibration target in milliseconds", Some("500"))
+    spec.option('m', "memory-kib", "KIB",
+        "Argon2id memory; any of -m/-P/-l fixes the cost instead of calibrating",
+        Some("65536"))
+    spec.option('P', "passes", "N", "Argon2id passes", Some("3"))
+    spec.option('l', "lanes", "N", "Argon2id lanes", Some("4"))
+    spec.option('s', "sector-bytes", "BYTES", "Device sector size", Some("512"))
+    spec.option('S', "sectors", "N",
+        "Device size in sectors (required when stat reports none)", None)
+    spec
+
+# The cost to store in the slots: the flags when any was given, else a
+# calibrated pass count at the default memory and lane count.
+fn choose_params(parsed: @&ParsedArgs) -> Result<KdfParams, FormatError>
+    let memory: u32 = match option_u32(parsed, "memory-kib")
+        Some(v) => v
+        None => return Err(FormatError.BadCalibrationTarget)
+    let passes: u32 = match option_u32(parsed, "passes")
+        Some(v) => v
+        None => return Err(FormatError.BadCalibrationTarget)
+    let lanes: u32 = match option_u32(parsed, "lanes")
+        Some(v) => v
+        None => return Err(FormatError.BadCalibrationTarget)
+    let explicit: bool = parsed.is_set("memory-kib") or
+        parsed.is_set("passes") or parsed.is_set("lanes")
+    if explicit
+        match KdfParams.new(memory, passes, lanes)
+            Ok(params) => Ok(params)
+            Err(_) => Err(FormatError.BadCalibrationTarget)
+    else
+        let target: i64 = match parsed.int("target-ms")
+            Ok(v) => v
+            Err(_) => return Err(FormatError.BadCalibrationTarget)
+        calibrate_passes(memory, lanes, target)
+
+# The device's size in sectors: --sectors, else the file's size.
+fn device_sectors(parsed: @&ParsedArgs, file: @Fd, sector_bytes: u32) -> Result<u64, StrView>
+    if parsed.is_set("sectors")
+        let sectors: i64 = match parsed.int("sectors")
+            Ok(v) => v
+            Err(_) => return Err("--sectors is not a number")
+        if sectors <= 0
+            return Err("--sectors must be positive")
+        let header_sectors: i64 = HEADER_REGION_BYTES / sector_bytes as i64
+        if sectors <= 2 * header_sectors
+            return Err("--sectors leaves no payload between the header regions")
+        if sectors - header_sectors > MAX_I64 / sector_bytes as i64
+            return Err("--sectors is larger than the last header can address")
+        return Ok(sectors as u64)
+    let size: i64 = match file.stat()
+        Ok(st) => st.st_size
+        Err(_) => 0
+    if size <= 0
+        return Err("the device reports no size; pass --sectors")
+    if size % sector_bytes as i64 != 0
+        return Err("the device size is not a whole number of sectors")
+    Ok((size / sector_bytes as i64) as u64)
+
+fn print_report(device: StrView, report: @FormatReport) -> void
+    let uuid: [16]u8 = report.volume_uuid()
+    let uuid_text: String = hex_encode_upper(@uuid)
+    let cost: KdfParams = report.params()
+    let memory: u32 = cost.memory_kib()
+    let passes: u32 = cost.passes()
+    let lanes: u32 = cost.lanes()
+    let payload: u64 = report.payload_sectors()
+    let sector: u32 = report.sector_bytes()
+    let slots: i64 = report.keyslot_count()
+    prints("fde-format: formatted ")
+    prints(device)
+    println("")
+    prints("  volume uuid: ")
+    prints(uuid_text.as_view())
+    println("")
+    print("  payload: {payload} sectors of {sector} bytes\n")
+    print("  argon2id: {memory} KiB, {passes} passes, {lanes} lanes\n")
+    print("  keyslots: {slots}\n")
+
+fn run(parsed: @&ParsedArgs) -> i32
+    let device: StrView = match parsed.positional(0)
+        Some(path) => path
+        None =>
+            return fail("missing DEVICE")
+
+    let sector: u32 = match option_u32(parsed, "sector-bytes")
+        Some(v) => v
+        None => return fail("--sector-bytes is not a sector size")
+    if sector == 0
+        return fail("--sector-bytes must be positive")
+
+    let params: KdfParams = match choose_params(parsed)
+        Ok(p) => p
+        Err(e) => return report_failure(e)
+
+    var credential: String = string_new()
+    if not read_credential(parsed, @&credential)
+        let cred_view: [u8] = span_from_strview(credential.as_view())
+        cred_view.secure_zero()
+        return fail("cannot read the passphrase")
+    let passphrase: [u8] = span_from_strview(stripped(credential.as_view()))
+    if passphrase.len == 0
+        let cred_view: [u8] = span_from_strview(credential.as_view())
+        cred_view.secure_zero()
+        return fail("the passphrase is empty")
+
+    var file: Fd = match fd_open(device, O_RDWR, 0)
+        Ok(f) => f
+        Err(_) =>
+            let cred_view: [u8] = span_from_strview(credential.as_view())
+            cred_view.secure_zero()
+            return fail("cannot open the device read-write")
+
+    let sectors: u64 = match device_sectors(parsed, @file, sector)
+        Ok(n) => n
+        Err(why) =>
+            file.close()
+            let cred_view: [u8] = span_from_strview(credential.as_view())
+            cred_view.secure_zero()
+            return fail(why)
+
+    var io: DeviceIo = DeviceIo {
+        file: file,
+        device: sectors,
+        sector: sector,
+    }
+    var options: FormatOptions = FormatOptions.new(passphrase, params)
+    if parsed.switch("force")
+        options = options.with_overwrite(Overwrite.Force)
+    if parsed.switch("recovery")
+        options = options.with_recovery()
+
+    let outcome: Result<FormatReport, FormatError> = format_volume(@&io, @options)
+    io.file.close()
+    let cred_view: [u8] = span_from_strview(credential.as_view())
+    cred_view.secure_zero()
+    match outcome
+        Ok(report) =>
+            print_report(device, @report)
+            match report.recovery_code()
+                Some(code) =>
+                    let code_text: String = hex_encode_upper(@code)
+                    prints("recovery code: ")
+                    prints(code_text.as_view())
+                    println("")
+                    let code_view: [u8] = @code
+                    code_view.secure_zero()
+                None =>
+                    pass
+            EXIT_OK
+        Err(e) =>
+            report_failure(e)
+
+pub fn main(args: Span<StrView>) -> i32
+    var spec: ArgSpec = build_spec()
+    let status: i32 = match spec.parse(args.from(1))
+        Ok(parsed) =>
+            var p: ParsedArgs = parsed
+            let code: i32 = run(@&p)
+            p.deinit()
+            code
+        Err(e) =>
+            spec.error_print(@e)
+            EXIT_USAGE
+    spec.deinit()
+    status
