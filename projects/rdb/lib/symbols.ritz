@@ -1,0 +1,204 @@
+# symbols: the functions of an ELF64 x86-64 executable, from its `.symtab`
+# (or `.dynsym` when the image is stripped), looked up by address and by Ritz
+# name. Function names are views into the image the caller read: the image
+# must outlive the Symbols and every name taken from it.
+#
+# ritz0 and ritz1 link a pub fn (and `main`) under its own name, a method as
+# `Type_method`, a generic's instance as `name$args`, and a private free fn
+# as `name__<8 hex digits>`: its name and the hash of its file, so two files'
+# private fns of one name are two symbols. `ritz_name` takes the hash off.
+import ritzlib.cmp { Ord, Ordering }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sort { sort }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import rdb.elf_image
+
+const SHT_SYMTAB: i64 = 2
+const SHT_DYNSYM: i64 = 11
+const SYM_SIZE: i64 = 24
+const STT_FUNC: u8 = 2
+const SHN_UNDEF: u64 = 0
+# A private fn's suffix: `__` and eight lowercase hex digits.
+const HASH_SEPARATOR: StrView = "__"
+const HASH_DIGITS: i64 = 8
+
+# Why an image's function symbols cannot be read.
+pub enum SymbolError
+    Elf(ElfError)               # the section table could not be read
+    NoSymbolTable               # neither .symtab nor .dynsym
+    BadSymbolTable(StrView)     # what is wrong with the table
+
+impl SymbolError
+    # One line saying what is wrong, for the user.
+    pub fn describe(self: SymbolError) -> String
+        match self
+            Elf(e) => e.describe()
+            NoSymbolTable =>
+                var out: String = string_new()
+                format_into(@&out, "no .symtab or .dynsym")
+                out
+            BadSymbolTable(what) =>
+                var out: String = string_new()
+                format_into(@&out, "bad symbol table: {what}")
+                out
+
+# One function with a body.
+pub struct Func
+    name: StrView               # the symbol as linked: a view into the image
+    addr: u64
+    size: u64                   # bytes; never 0
+
+impl Ord for Func
+    fn compare(self: @Func, other: @Func) -> Ordering
+        if self.addr < other.addr
+            return Ordering.Less
+        if self.addr > other.addr
+            return Ordering.Greater
+        Ordering.Equal
+
+# The function an address is in.
+pub struct FuncHit
+    name: StrView               # its Ritz name (ritz_name of the symbol)
+    symbol: StrView             # the symbol as linked
+    start: u64
+    offset: u64                 # the address minus start
+
+pub struct Symbols
+    funcs: Vec<Func>            # by address; equal addresses in table order
+
+fn is_hex_digit(b: u8) -> bool
+    (b >= '0' and b <= '9') or (b >= 'a' and b <= 'f')
+
+# The Ritz name of a linked symbol: a private fn's symbol without its
+# `__<hash>` suffix; any other symbol as it is.
+pub fn ritz_name(symbol: StrView) -> StrView
+    let suffix: i64 = HASH_SEPARATOR.len + HASH_DIGITS
+    if symbol.len <= suffix
+        return symbol
+    let name_len: i64 = symbol.len - suffix
+    if not symbol.skip(name_len).starts_with(HASH_SEPARATOR)
+        return symbol
+    for b in symbol.skip(name_len + HASH_SEPARATOR.len)
+        if not is_hex_digit(b)
+            return symbol
+    symbol.take(name_len)
+
+# Whether `wanted`, as a Ritz program writes it, names `symbol`: the symbol
+# itself, its Ritz name, or a method as `Type.method` for `Type_method`.
+fn names(symbol: StrView, wanted: StrView) -> bool
+    if wanted.len == 0
+        return false
+    if symbol.eq(wanted)
+        return true
+    let name: StrView = ritz_name(symbol)
+    if name.len != wanted.len
+        return false
+    for i in 0..name.len
+        let have: u8 = name.get(i)
+        let want: u8 = wanted.get(i)
+        if have != want and not (have == '_' and want == '.')
+            return false
+    true
+
+# The symbol table rdb reads: .symtab, or .dynsym when there is none.
+fn symbol_table(elf: @ElfImage) -> Option<Section>
+    match elf.section(".symtab")
+        Some(s) =>
+            if s.kind == SHT_SYMTAB
+                return Some(s)
+        None => pass
+    match elf.section(".dynsym")
+        Some(s) =>
+            if s.kind == SHT_DYNSYM
+                return Some(s)
+        None => pass
+    None
+
+# st_value or st_size: eight bytes at `at`, least significant first. The
+# caller has checked the range.
+fn le64(bytes: [u8], at: i64) -> u64
+    var v: u64 = 0
+    for i in 0..8
+        v = v | ((bytes[at + i] as u64) << ((8 * i) as u64))
+    v
+
+fn le32(bytes: [u8], at: i64) -> u64
+    var v: u64 = 0
+    for i in 0..4
+        v = v | ((bytes[at + i] as u64) << ((8 * i) as u64))
+    v
+
+impl Symbols
+    # The functions with a body (STT_FUNC, defined, nonzero size) in the
+    # image's .symtab, or its .dynsym when it has no .symtab. Err when the
+    # image's section table cannot be read, it has neither table, or the
+    # table is inconsistent: entries not 24 bytes, a string table that is not
+    # there, a name outside it.
+    pub fn from_elf(image: [u8]) -> Result<Symbols, SymbolError>
+        let elf: ElfImage = match ElfImage.read(image)
+            Ok(e) => e
+            Err(e) => return Err(SymbolError.Elf(e))
+        let table: Section = match symbol_table(@elf)
+            Some(t) => t
+            None => return Err(SymbolError.NoSymbolTable)
+        if table.entsize != SYM_SIZE
+            return Err(SymbolError.BadSymbolTable("symbol entry size is not 24"))
+        if table.data.len % SYM_SIZE != 0
+            return Err(SymbolError.BadSymbolTable("size is not a whole number of entries"))
+        let strings: [u8] = match elf.section_at(table.link)
+            Some(s) => s.data
+            None => return Err(SymbolError.BadSymbolTable("no string table"))
+        var funcs: Vec<Func> = vec_new<Func>()
+        for i in 0..(table.data.len / SYM_SIZE)
+            let at: i64 = i * SYM_SIZE
+            let info: u8 = table.data[at + 4]
+            let shndx: u64 = (table.data[at + 6] as u64) | ((table.data[at + 7] as u64) << 8)
+            let addr: u64 = le64(table.data, at + 8)
+            let size: u64 = le64(table.data, at + 16)
+            if (info & 0x0f) != STT_FUNC or shndx == SHN_UNDEF or size == 0
+                continue
+            match table_string(strings, le32(table.data, at))
+                Some(name) => funcs.push(Func { name: name, addr: addr, size: size })
+                None => return Err(SymbolError.BadSymbolTable("a symbol name is outside its string table"))
+        sort<Func>(@&funcs)
+        Ok(Symbols { funcs: funcs })
+
+    # Every function, lowest address first: a view of the table, valid while
+    # it lives.
+    pub fn funcs(self: @Symbols) -> [Func]
+        span_from_vec<Func>(@self.funcs)
+
+    # The function whose bytes include `addr`, or None when no function's
+    # [addr, addr + size) does. Where functions overlap (aliases), the one
+    # that starts last wins.
+    pub fn function_at(self: @Symbols, addr: u64) -> Option<FuncHit>
+        # The first function that starts above addr, by binary search.
+        var lo: i64 = 0
+        var hi: i64 = self.funcs.len
+        while lo < hi
+            let mid: i64 = lo + (hi - lo) / 2
+            if self.funcs[mid].addr <= addr
+                lo = mid + 1
+            else
+                hi = mid
+        var i: i64 = lo - 1
+        while i >= 0
+            let f: Func = self.funcs[i]
+            if addr - f.addr < f.size
+                return Some(FuncHit { name: ritz_name(f.name), symbol: f.name, start: f.addr, offset: addr - f.addr })
+            i -= 1
+        None
+
+    # The address of the function `name` names: a symbol as linked, a private
+    # fn by its Ritz name (without its file hash), or a method as
+    # `Type.method`. The lowest address when two match (two files' private
+    # fns of one name); None when none does.
+    pub fn address_of(self: @Symbols, name: StrView) -> Option<u64>
+        for f in self.funcs
+            if names(f.name, name)
+                return Some(f.addr)
+        None

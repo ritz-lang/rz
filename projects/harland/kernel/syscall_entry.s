@@ -641,6 +641,7 @@ kstack_get_current:
 .set SYSRET_BASE, 0x13                 # arch/x86_64/gdt.ritz GDT_SYSRET_BASE
 .set RFLAGS_IF, 0x200
 .set RFLAGS_DF, 0x400
+.set RFLAGS_TF, 0x100
 .global syscall_msr_init
 .type syscall_msr_init, @function
 syscall_msr_init:
@@ -661,10 +662,11 @@ syscall_msr_init:
     shrq $32, %rdx
     movl $MSR_LSTAR, %ecx
     wrmsr
-    # SFMASK = RFLAGS.IF | DF: SYSCALL enters the kernel with IF=0 and DF=0
-    # (the ABI's, and isr_stub_2's nested-NMI check, AGAST #4650)
+    # SFMASK = RFLAGS.IF | DF | TF: SYSCALL enters the kernel with IF=0,
+    # DF=0 (the ABI's, and isr_stub_2's nested-NMI check) and TF=0 (a
+    # debugger stepping the SYSCALL takes its #DB in the program, after it)
     movl $MSR_SFMASK, %ecx
-    movl $(RFLAGS_IF | RFLAGS_DF), %eax
+    movl $(RFLAGS_IF | RFLAGS_DF | RFLAGS_TF), %eax
     xorl %edx, %edx
     wrmsr
     ret

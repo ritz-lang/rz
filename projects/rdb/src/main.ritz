@@ -1,0 +1,233 @@
+# rdb: the Ritz debugger's command line (../DESIGN.md).
+#
+#   rdb --pipe BASE [--batch FILE] PROGRAM.elf
+#
+# Reads PROGRAM's symbols and source lines, reaches the stub through QEMU's
+# `-serial pipe:BASE` FIFOs (writes BASE.in, reads BASE.out), and runs one
+# command per line from FILE, or from stdin with a prompt. A batch echoes
+# each command as `(rdb) LINE` before its output, and stops at the first
+# command that fails.
+import ritzlib.fd { Fd, O_RDWR, O_RDONLY, fd_open, fd_stdin }
+import ritzlib.fmt
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.timedread { TimedRead, read_timeout }
+import rdb.console
+import rdb.lines
+import rdb.remote
+import rdb.session
+
+const EXIT_FAILED: i32 = 1
+const USAGE: StrView = "Usage: rdb --pipe BASE [--batch FILE] PROGRAM.elf"
+const PROMPT: StrView = "(rdb) "
+# How long rdb waits for the stub's next byte. A `continue` waits as long
+# for the program to stop.
+const REPLY_TIMEOUT_MS: i32 = 60000
+# Lines `list` shows on each side of the stop's line.
+const LIST_CONTEXT: i64 = 3
+
+# The line to the stub: the two FIFOs of QEMU's `-serial pipe:BASE`.
+struct FifoWire
+    to_stub: Fd         # BASE.in, which the guest's COM2 reads
+    from_stub: Fd       # BASE.out, which it writes
+
+impl Transport for FifoWire
+    fn read_byte(self: @&FifoWire) -> Option<u8>
+        var one: [1]u8
+        match read_timeout(self.from_stub.raw(), @one, REPLY_TIMEOUT_MS)
+            Ok(got) =>
+                match got
+                    Read(n) => if n == 1 then Some(one[0]) else None
+                    TimedOut => None
+            Err(_) => None
+
+    fn discard_pending(self: @&FifoWire)
+        var one: [1]u8
+        loop
+            match read_timeout(self.from_stub.raw(), @one, 0)
+                Ok(got) =>
+                    match got
+                        Read(n) =>
+                            if n != 1
+                                return
+                        TimedOut => return
+                Err(_) => return
+
+    fn write(self: @&FifoWire, bytes: [u8]) -> Result<(), RemoteError>
+        match self.to_stub.write_all(bytes)
+            Ok(_) => Ok(())
+            Err(_) => Err(RemoteError.Closed)
+
+# Both FIFOs of `base`, opened read-write so neither open waits for QEMU.
+fn open_pipe(base: StrView) -> Option<FifoWire>
+    var in_path: String = string_from(base)
+    in_path.push_str(".in")
+    var out_path: String = string_from(base)
+    out_path.push_str(".out")
+    let to_stub: Fd = match fd_open(in_path.as_view(), O_RDWR, 0)
+        Ok(fd) => fd
+        Err(_) => return None
+    let from_stub: Fd = match fd_open(out_path.as_view(), O_RDWR, 0)
+        Ok(fd) => fd
+        Err(_) => return None
+    Some(FifoWire { to_stub: to_stub, from_stub: from_stub })
+
+# Lines from a file or stdin, without their newlines.
+struct LineReader
+    fd: Fd
+    buf: String
+    at: i64             # the start of the first line not yet returned
+    ended: bool
+
+impl LineReader
+    fn next_line(self: @&LineReader) -> Option<String>
+        loop
+            let rest: StrView = self.buf.as_view().skip(self.at)
+            let newline: i64 = rest.find_byte('\n')
+            if newline < rest.len
+                self.at += newline + 1
+                return Some(string_from(rest.take(newline)))
+            if self.ended
+                if rest.is_empty()
+                    return None
+                self.at = self.buf.len()
+                return Some(string_from(rest))
+            var chunk: [512]u8
+            let room: [u8] = @chunk
+            match self.fd.read(room)
+                Ok(n) =>
+                    if n == 0
+                        self.ended = true
+                    else
+                        self.buf.push_bytes(room[0..n])
+                Err(_) => self.ended = true
+
+# The lines around `at` in its source file, the line itself marked `=>`.
+fn print_source(at: Location)
+    let text: String = match read_file(at.file)
+        Ok(t) => t
+        Err(_) =>
+            eprint("rdb: {at.file}: cannot read the source\n")
+            return
+    var number: i64 = 1
+    var rest: StrView = text.as_view()
+    while not rest.is_empty() and number <= at.line + LIST_CONTEXT
+        let newline: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(newline)
+        if number >= at.line - LIST_CONTEXT
+            let mark: StrView = if number == at.line then "=>" else "  "
+            print("{mark} {number}\t{line}\n")
+        rest = rest.skip(newline + 1)
+        number += 1
+
+# Where the commands come from: the batch file, or stdin when `batch` is
+# empty. None when the file can't be opened.
+fn open_commands(batch: StrView) -> Option<Fd>
+    if batch.is_empty()
+        return Some(fd_stdin())
+    match fd_open(batch, O_RDONLY, 0)
+        Ok(fd) => Some(fd)
+        Err(_) => None
+
+fn usage_error(msg: StrView) -> i32
+    eprint("rdb: {msg}\n{USAGE}\n")
+    EXIT_FAILED
+
+pub fn main(args: Span<StrView>) -> i32
+    var pipe_base: StrView = ""
+    var batch: StrView = ""
+    var program_path: StrView = ""
+    var i: i64 = 1
+    while i < args.len
+        let arg: StrView = args[i]
+        if arg.eq("--help") or arg.eq("-h")
+            print("{USAGE}\n")
+            return 0
+        else if arg.eq("--pipe") or arg.eq("--batch")
+            if i + 1 >= args.len
+                return usage_error("--pipe and --batch need a path")
+            i += 1
+            if arg.eq("--pipe")
+                pipe_base = args[i]
+            else
+                batch = args[i]
+        else if arg.starts_with("-")
+            return usage_error("unknown option")
+        else if program_path.len > 0
+            return usage_error("more than one program")
+        else
+            program_path = arg
+        i += 1
+    if pipe_base.len == 0
+        return usage_error("--pipe BASE is required")
+    if program_path.len == 0
+        return usage_error("no program")
+
+    let image: String = match read_file(program_path)
+        Ok(t) => t
+        Err(_) =>
+            eprint("rdb: {program_path}: cannot read the program\n")
+            return EXIT_FAILED
+    var bytes: Vec<u8> = vec_new<u8>()
+    bytes.push_view(image.as_view())
+    let program: Program = match Program.load(bytes)
+        Ok(p) => p
+        Err(e) =>
+            let why: String = e.describe()
+            eprint("rdb: {program_path}: {why.as_view()}\n")
+            return EXIT_FAILED
+    let wire: FifoWire = match open_pipe(pipe_base)
+        Some(w) => w
+        None =>
+            eprint("rdb: {pipe_base}: cannot open {pipe_base}.in and {pipe_base}.out\n")
+            return EXIT_FAILED
+    let remote: Remote<FifoWire> = Remote.new(wire)
+    var session: Session<FifoWire> = match session_start(remote, program)
+        Ok(s) => s
+        Err(e) =>
+            let why: String = e.describe()
+            eprint("rdb: no stub on {pipe_base}: {why.as_view()}\n")
+            return EXIT_FAILED
+
+    let interactive: bool = batch.len == 0
+    let input: Fd = match open_commands(batch)
+        Some(fd) => fd
+        None =>
+            eprint("rdb: {batch}: cannot read the commands\n")
+            return EXIT_FAILED
+    var reader = LineReader { fd: input, buf: string_new(), at: 0, ended: false }
+    loop
+        if interactive
+            print("{PROMPT}")
+        let line: String = match reader.next_line()
+            Some(l) => l
+            None => return 0
+        if not interactive
+            print("{PROMPT}{line.as_view()}\n")
+        let request: Request = match parse_request(line.as_view())
+            Ok(r) => r
+            Err(e) =>
+                eprint("rdb: {line.as_view()}: {e.describe()}\n")
+                if interactive
+                    continue
+                return EXIT_FAILED
+        var out: String = string_new()
+        let outcome: Result<Outcome, SessionError> = run_request(@&session, request, @&out)
+        print("{out.as_view()}")
+        match outcome
+            Ok(o) =>
+                match o
+                    Done => pass
+                    ShowSource(at) => print_source(at)
+                    NoSource => print("no source line here\n")
+                    Finished => return 0
+            Err(e) =>
+                let why: String = e.describe()
+                eprint("rdb: {line.as_view()}: {why.as_view()}\n")
+                if not interactive
+                    return EXIT_FAILED

@@ -1,0 +1,202 @@
+# elf_image: the section table of an ELF64 little-endian x86-64 image the
+# caller has already read. Every offset and size in the header and the
+# section table is checked against the image before it is used, so a
+# malformed file is an ElfError, never a read out of bounds. Names and
+# section bytes are views into the image: it must outlive the ElfImage and
+# everything taken from it.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Bytes, Span, span_empty }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+const ELF_MAGIC: StrView = "\x7fELF"
+const EHDR_SIZE: i64 = 64
+const SHDR_SIZE: i64 = 64
+const EI_CLASS: i64 = 4
+const EI_DATA: i64 = 5
+const ELFCLASS64: u64 = 2
+const ELFDATA2LSB: u64 = 1
+const EM_X86_64: u64 = 62
+const E_MACHINE: i64 = 18
+const E_SHOFF: i64 = 40
+const E_SHENTSIZE: i64 = 58
+const E_SHNUM: i64 = 60
+const E_SHSTRNDX: i64 = 62
+# An e_shnum or e_shstrndx this large means the real value is in section 0.
+const SHN_LORESERVE: i64 = 0xff00
+
+const SHT_NOBITS: i64 = 8
+# sh_flags: the section's bytes are an Elf64_Chdr and compressed data.
+pub const SHF_COMPRESSED: u64 = 0x800
+
+# Why an image's section table cannot be read.
+pub enum ElfError
+    NotElf                      # no ELF magic
+    Unsupported(StrView)        # the kind of ELF this is, which rdb does not read
+    Truncated(StrView)          # the structure that runs past the end of the image
+    SectionOutside(StrView)     # the section (its name) whose bytes are not in the image
+    Malformed(StrView)          # what is inconsistent
+
+impl ElfError
+    # One line saying what is wrong, for the user.
+    pub fn describe(self: ElfError) -> String
+        var out: String = string_new()
+        match self
+            NotElf => format_into(@&out, "not an ELF file")
+            Unsupported(what) => format_into(@&out, "unsupported: {what}")
+            Truncated(what) => format_into(@&out, "truncated: {what}")
+            SectionOutside(name) => format_into(@&out, "section {name} lies outside the file")
+            Malformed(what) => format_into(@&out, "malformed: {what}")
+        out
+
+# One section: its header fields rdb reads, and its bytes.
+pub struct Section
+    name: StrView               # a view into the image
+    kind: i64                   # sh_type
+    flags: u64                  # sh_flags
+    addr: u64                   # sh_addr
+    link: i64                   # sh_link: for a symbol table, its string table
+    entsize: i64                # sh_entsize
+    data: [u8]                  # a view into the image; empty for SHT_NOBITS
+
+pub struct ElfImage
+    sections: Vec<Section>      # in section-table order, index 0 the null section
+
+# `bytes[at, at + width)`, least significant byte first. The caller has
+# checked the range.
+fn le(bytes: [u8], at: i64, width: i64) -> u64
+    var v: u64 = 0
+    for i in 0..width
+        v = v | ((bytes[at + i] as u64) << ((8 * i) as u64))
+    v
+
+# A file offset or size from the image, as an i64 index: None when it is
+# past the end of an i64, and so past the end of every image.
+fn index_of(v: u64) -> Option<i64>
+    if v > 0x7fffffffffffffff
+        return None
+    Some(v as i64)
+
+# Whether [at, at + n) lies inside `len` bytes.
+fn inside(at: i64, n: i64, len: i64) -> bool
+    at >= 0 and n >= 0 and at <= len and n <= len - at
+
+# The bytes `[offset, offset + size)` of `image`, both read from the file.
+fn range_of(image: [u8], offset: u64, size: u64) -> Option<[u8]>
+    let at: i64 = index_of(offset)?
+    let n: i64 = index_of(size)?
+    if not inside(at, n, image.len)
+        return None
+    Some(image[at..(at + n)])
+
+# The NUL-terminated name at `at` in a string table. None when `at` or the
+# NUL is outside it.
+pub fn table_string(table: [u8], at: u64) -> Option<StrView>
+    let start: i64 = index_of(at)?
+    if start >= table.len
+        return None
+    let rest: StrView = table.as_strview().skip(start)
+    let end: i64 = rest.find_byte(0)
+    if end >= rest.len
+        return None
+    Some(rest.take(end))
+
+fn check_header(image: [u8]) -> Result<(), ElfError>
+    if not image.as_strview().starts_with(ELF_MAGIC)
+        return Err(ElfError.NotElf)
+    if image.len < EHDR_SIZE
+        return Err(ElfError.Truncated("ELF header"))
+    if le(image, EI_CLASS, 1) != ELFCLASS64
+        return Err(ElfError.Unsupported("ELF32"))
+    if le(image, EI_DATA, 1) != ELFDATA2LSB
+        return Err(ElfError.Unsupported("big-endian"))
+    if le(image, E_MACHINE, 2) != EM_X86_64
+        return Err(ElfError.Unsupported("not x86-64"))
+    Ok(())
+
+# The raw fields of one section header.
+struct RawHeader
+    name: u64
+    kind: i64
+    flags: u64
+    addr: u64
+    offset: u64
+    size: u64
+    link: i64
+    entsize: u64
+
+fn raw_header(table: [u8], index: i64) -> RawHeader
+    let at: i64 = index * SHDR_SIZE
+    RawHeader {
+        name: le(table, at, 4),
+        kind: le(table, at + 4, 4) as i64,         # 32 bits: always fits
+        flags: le(table, at + 8, 8),
+        addr: le(table, at + 16, 8),
+        offset: le(table, at + 24, 8),
+        size: le(table, at + 32, 8),
+        link: le(table, at + 40, 4) as i64,
+        entsize: le(table, at + 56, 8)
+    }
+
+impl ElfImage
+    # The section table of `image`. Err when the image is not an ELF64
+    # little-endian x86-64 file, or when the header, the section table, a
+    # section name or a section's bytes are not inside it. An image with no
+    # section table reads as one with no sections.
+    pub fn read(image: [u8]) -> Result<ElfImage, ElfError>
+        check_header(image)?
+        let shoff: u64 = le(image, E_SHOFF, 8)
+        let shnum: i64 = le(image, E_SHNUM, 2) as i64
+        let shstrndx: i64 = le(image, E_SHSTRNDX, 2) as i64
+        var sections: Vec<Section> = vec_new<Section>()
+        if shnum == 0 and shoff == 0
+            return Ok(ElfImage { sections: sections })
+        if shnum == 0 or shstrndx >= SHN_LORESERVE
+            return Err(ElfError.Unsupported("extended section numbering"))
+        if le(image, E_SHENTSIZE, 2) as i64 != SHDR_SIZE
+            return Err(ElfError.Malformed("section header size is not 64"))
+        let table: [u8] = match range_of(image, shoff, (shnum * SHDR_SIZE) as u64)
+            Some(t) => t
+            None => return Err(ElfError.Truncated("section header table"))
+        if shstrndx >= shnum
+            return Err(ElfError.Malformed("no section-name table"))
+        let names_header: RawHeader = raw_header(table, shstrndx)
+        let names: [u8] = match range_of(image, names_header.offset, names_header.size)
+            Some(n) => n
+            None => return Err(ElfError.SectionOutside(".shstrtab"))
+        for i in 0..shnum
+            let h: RawHeader = raw_header(table, i)
+            let name: StrView = match table_string(names, h.name)
+                Some(n) => n
+                None => return Err(ElfError.Malformed("a section name is outside .shstrtab"))
+            let data: [u8] = if h.kind == SHT_NOBITS or i == 0
+                span_empty<u8>()
+            else
+                match range_of(image, h.offset, h.size)
+                    Some(d) => d
+                    None => return Err(ElfError.SectionOutside(name))
+            let entsize: i64 = match index_of(h.entsize)
+                Some(n) => n
+                None => return Err(ElfError.Malformed("a section's entry size is past 2^63"))
+            sections.push(Section { name: name, kind: h.kind, flags: h.flags, addr: h.addr, link: h.link, entsize: entsize, data: data })
+        Ok(ElfImage { sections: sections })
+
+    # How many sections the table has, the null section included.
+    pub fn count(self: @ElfImage) -> i64
+        self.sections.len
+
+    # The first section called `name`, or None. The null section has no name
+    # to find.
+    pub fn section(self: @ElfImage, name: StrView) -> Option<Section>
+        for i in 1..self.sections.len
+            if self.sections[i].name.eq(name)
+                return Some(self.sections[i])
+        None
+
+    # Section `index` of the table, or None when there is no such index.
+    pub fn section_at(self: @ElfImage, index: i64) -> Option<Section>
+        if index < 0 or index >= self.sections.len
+            return None
+        Some(self.sections[index])

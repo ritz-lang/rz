@@ -1,0 +1,215 @@
+# elf_image: the section table of an ELF64 x86-64 image, and every way a
+# malformed one is refused.
+import ritzlib.endian { endian_read_u64_le }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { Bytes }
+import ritzlib.strview { StrView }
+import rdb.elf_image
+import test.support.elf_fixture
+
+const E_IDENT_CLASS: i64 = 4
+const E_IDENT_DATA: i64 = 5
+const E_MACHINE_AT: i64 = 18
+const E_SHOFF_AT: i64 = 40
+const E_SHENTSIZE_AT: i64 = 58
+const E_SHNUM_AT: i64 = 60
+const E_SHSTRNDX_AT: i64 = 62
+const SH_OFFSET_AT: i64 = 24
+const SHDR_BYTES: i64 = 64
+const ELFCLASS32: u64 = 1
+const ELFDATA2MSB: u64 = 2
+const EM_AARCH64: u64 = 183
+
+# An image with a four-byte .text and an empty .bss.
+fn two_sections() -> Vec<u8>
+    var elf = ElfFixture.new()
+    elf.add(".text", SHT_PROGBITS, "code")
+    elf.add(".bss", SHT_NOBITS, "")
+    elf.image()
+
+# Where section `index`'s header starts in `image`.
+fn shdr_at(image: @Vec<u8>, index: i64) -> i64
+    (endian_read_u64_le(image, E_SHOFF_AT) as i64) + index * SHDR_BYTES
+
+[[test_helper]]
+fn read_err(image: [u8]) -> ElfError
+    match ElfImage.read(image)
+        Ok(_) =>
+            assert false, "the image is refused"
+            ElfError.NotElf
+        Err(e) => e
+
+[[test]]
+fn test_elf_image_section_finds_by_name() -> i32
+    let image = two_sections()
+    let elf = match ElfImage.read(@image)
+        Ok(e) => e
+        Err(_) =>
+            assert false, "the image reads"
+            return 1
+    match elf.section(".text")
+        Some(s) =>
+            assert s.name.eq(".text"), "the name"
+            assert s.kind == SHT_PROGBITS, "the type"
+            assert s.data.as_strview().eq("code"), "its bytes"
+        None =>
+            assert false, ".text is there"
+    match elf.section(".bss")
+        Some(s) =>
+            assert s.data.len == 0, "NOBITS has no bytes in the file"
+        None =>
+            assert false, ".bss is there"
+    assert elf.section(".debug_line").is_none(), "an absent section is None"
+    assert elf.section("").is_none(), "the null section has no name to find"
+    0
+
+[[test]]
+fn test_elf_image_section_at_indexes_the_table() -> i32
+    let image = two_sections()
+    let elf = match ElfImage.read(@image)
+        Ok(e) => e
+        Err(_) =>
+            assert false, "the image reads"
+            return 1
+    assert elf.count() == 4, "null, .text, .bss, .shstrtab"
+    match elf.section_at(1)
+        Some(s) =>
+            assert s.name.eq(".text"), "index 1 is the first added"
+        None =>
+            assert false, "index 1 exists"
+    match elf.section_at(3)
+        Some(s) =>
+            assert s.name.eq(".shstrtab"), "the names are last"
+        None =>
+            assert false, "index 3 exists"
+    assert elf.section_at(4).is_none(), "one past the end"
+    assert elf.section_at(-1).is_none(), "a negative index"
+    0
+
+[[test]]
+fn test_elf_image_without_sections_reads_empty() -> i32
+    var image = two_sections()
+    patch_le(@&image, E_SHOFF_AT, 0, 8)
+    patch_le(@&image, E_SHNUM_AT, 0, 2)
+    patch_le(@&image, E_SHSTRNDX_AT, 0, 2)
+    let elf = match ElfImage.read(@image)
+        Ok(e) => e
+        Err(_) =>
+            assert false, "the image reads"
+            return 1
+    assert elf.count() == 0, "no sections"
+    assert elf.section(".text").is_none(), "nothing to find"
+    0
+
+[[test]]
+fn test_elf_image_refuses_non_elf() -> i32
+    match read_err("#!/bin/sh\necho this is a script, long enough to hold a header\n")
+        NotElf => pass
+        _ =>
+            assert false, "a script is NotElf"
+    match read_err("")
+        NotElf => pass
+        _ =>
+            assert false, "an empty file is NotElf"
+    0
+
+[[test]]
+fn test_elf_image_refuses_a_cut_header() -> i32
+    let image = two_sections()
+    let cut: [u8] = image[0..20]
+    match read_err(cut)
+        Truncated(what) =>
+            assert what.eq("ELF header"), "names the header"
+        _ =>
+            assert false, "a short header is Truncated"
+    0
+
+[[test]]
+fn test_elf_image_refuses_other_formats() -> i32
+    var elf32 = two_sections()
+    patch_le(@&elf32, E_IDENT_CLASS, ELFCLASS32, 1)
+    match read_err(@elf32)
+        Unsupported(what) =>
+            assert what.eq("ELF32"), "ELF32"
+        _ =>
+            assert false, "ELF32 is Unsupported"
+    var big = two_sections()
+    patch_le(@&big, E_IDENT_DATA, ELFDATA2MSB, 1)
+    match read_err(@big)
+        Unsupported(what) =>
+            assert what.eq("big-endian"), "big-endian"
+        _ =>
+            assert false, "big-endian is Unsupported"
+    var arm = two_sections()
+    patch_le(@&arm, E_MACHINE_AT, EM_AARCH64, 2)
+    match read_err(@arm)
+        Unsupported(what) =>
+            assert what.eq("not x86-64"), "the machine"
+        _ =>
+            assert false, "AArch64 is Unsupported"
+    0
+
+[[test]]
+fn test_elf_image_refuses_a_cut_section_table() -> i32
+    let image = two_sections()
+    let cut: [u8] = image[0..(image.len - 1)]
+    match read_err(cut)
+        Truncated(what) =>
+            assert what.eq("section header table"), "names the table"
+        _ =>
+            assert false, "a cut table is Truncated"
+    var far = two_sections()
+    patch_le(@&far, E_SHOFF_AT, 0xffffffffffffff00, 8)
+    match read_err(@far)
+        Truncated(what) =>
+            assert what.eq("section header table"), "an offset past every image"
+        _ =>
+            assert false, "a far table is Truncated"
+    0
+
+[[test]]
+fn test_elf_image_refuses_a_section_outside_the_image() -> i32
+    var image = two_sections()
+    let text: i64 = shdr_at(@image, 1)
+    patch_le(@&image, text + SH_OFFSET_AT, image.len as u64, 8)
+    match read_err(@image)
+        SectionOutside(name) =>
+            assert name.eq(".text"), "names the section"
+        _ =>
+            assert false, "bytes past the end are SectionOutside"
+    0
+
+[[test]]
+fn test_elf_image_refuses_an_inconsistent_table() -> i32
+    var size = two_sections()
+    patch_le(@&size, E_SHENTSIZE_AT, 40, 2)
+    match read_err(@size)
+        Malformed(what) =>
+            assert what.eq("section header size is not 64"), "entry size"
+        _ =>
+            assert false, "a wrong entry size is Malformed"
+    var names = two_sections()
+    patch_le(@&names, E_SHSTRNDX_AT, 9, 2)
+    match read_err(@names)
+        Malformed(what) =>
+            assert what.eq("no section-name table"), "shstrndx"
+        _ =>
+            assert false, "a shstrndx past the table is Malformed"
+    var name = two_sections()
+    let text: i64 = shdr_at(@name, 1)
+    patch_le(@&name, text, 0xffff, 4)
+    match read_err(@name)
+        Malformed(what) =>
+            assert what.eq("a section name is outside .shstrtab"), "sh_name"
+        _ =>
+            assert false, "a name past the table is Malformed"
+    0
+
+[[test]]
+fn test_elf_error_describe_says_what() -> i32
+    assert ElfError.NotElf.describe().eq("not an ELF file"), "NotElf"
+    assert ElfError.Truncated("ELF header").describe().eq("truncated: ELF header"), "Truncated"
+    assert ElfError.Unsupported("ELF32").describe().eq("unsupported: ELF32"), "Unsupported"
+    assert ElfError.SectionOutside(".text").describe().eq("section .text lies outside the file"), "SectionOutside"
+    assert ElfError.Malformed("x").describe().eq("malformed: x"), "Malformed"
+    0

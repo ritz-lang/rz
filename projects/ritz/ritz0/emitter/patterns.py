@@ -22,6 +22,20 @@ from name_resolver import BUILTIN_ENUM_VARIANTS
 from emitter.common import (EmitError, NoValue, _PASS_ARM, has_no_value)
 
 
+
+def _arms_join(incoming: list) -> bool:
+    """Whether a match's arm values can meet in one phi: one type, or all
+    integers. A bool is not an integer here (AGAST #5493): a bool arm beside
+    an integer one leaves the match with no value, so a statement match of
+    `format_into(..)` and `push_str(..)` arms builds, and reading such a
+    match's value is refused where it is read (MatchHasNoValue)."""
+    first = incoming[0][0].type
+    return all(
+        v.type == first
+        or (isinstance(v.type, ir.IntType) and isinstance(first, ir.IntType)
+            and (v.type.width == 1) == (first.width == 1))
+        for v, _ in incoming)
+
 class PatternEmitter:
     """Pattern and match emission for `LLVMEmitter`; mixed in with its bases."""
 
@@ -540,6 +554,20 @@ class PatternEmitter:
         for val, _ in incoming:
             self._reject_pointer_into_float(val, float_ty)
         return self._merge_arms_at_float(incoming, float_ty)
+
+    def _why_arms_dont_join(self, incoming: list) -> Optional[Exception]:
+        """The bool-beside-integer error a read of this match's value
+        raises, when that is why its arms don't join; None otherwise.  The
+        check emits nothing: it is the one _merge_match_arms starts with."""
+        first = incoming[0][0].type
+        if not all(isinstance(v.type, ir.IntType) for v, _ in incoming):
+            return None
+        try:
+            for val, _ in incoming[1:]:
+                self._check_bool_slot(val, first, None)
+        except EmitError as e:
+            return e
+        return None
 
     def _unify_tuple_arms(self, incoming: list) -> list:
         """Tuple arms of a match retyped to the first live arm's tuple type.
@@ -1172,12 +1200,8 @@ class PatternEmitter:
             # Reading a NoValue raises MatchHasNoValue, located at this match
             # (#1357; it was a raw `'_Undefined' ... no attribute 'type'`).
             incoming = self._unify_tuple_arms(incoming)  # AGAST #3022
-            if incoming and not all(
-                    v.type == incoming[0][0].type
-                    or (isinstance(v.type, ir.IntType)
-                        and isinstance(incoming[0][0].type, ir.IntType))
-                    for v, _ in incoming):
-                return NoValue(getattr(expr, "span", None))
+            if incoming and not _arms_join(incoming):
+                return NoValue(getattr(expr, "span", None), self._why_arms_dont_join(incoming))
             if incoming:
                 return self._merge_match_arms(incoming)
 
@@ -1452,12 +1476,8 @@ class PatternEmitter:
             # invalid IR (AGAST #1321, angelo font.ritz ensure_cmap).
             # All-integer mixes are fine: they widen below / convert.
             incoming = self._unify_tuple_arms(incoming)  # AGAST #3022
-            if incoming and not all(
-                    v.type == incoming[0][0].type
-                    or (isinstance(v.type, ir.IntType)
-                        and isinstance(incoming[0][0].type, ir.IntType))
-                    for v, _ in incoming):
-                return NoValue(getattr(expr, "span", None))
+            if incoming and not _arms_join(incoming):
+                return NoValue(getattr(expr, "span", None), self._why_arms_dont_join(incoming))
             if incoming:
                 return self._merge_match_arms(incoming)
 

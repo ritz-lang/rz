@@ -1,0 +1,235 @@
+# rdb_abi.packet: the GDB remote serial protocol's framing.
+#
+# A packet is `$payload#cc`: `cc` is the payload's byte sum mod 256 as two
+# hex digits. The receiver answers `+` (taken) or `-` (send it again). A lone
+# 0x03 asks a running target to stop. `#`, `$` and `}` inside a payload are
+# sent as `}` and the byte XOR 0x20. Both buffers are fixed: the kernel's
+# stub has no heap. Run-length encoding (`*`) is not used by either side.
+# The protocol and its use are ../../../rdb/DESIGN.md.
+
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+# The largest payload either side sends or accepts, after unescaping. The
+# stub advertises it in its qSupported reply as PacketSize.
+pub const PACKET_MAX: i64 = 1024
+
+const START: u8 = '$'
+const END: u8 = '#'
+const ESCAPE: u8 = '}'
+const ESCAPE_XOR: u8 = 0x20
+const ACK: u8 = '+'
+const NACK: u8 = '-'
+# Ctrl-C: the host asks a running target to stop.
+const INTERRUPT: u8 = 0x03
+# `$`, `#`, the two checksum digits.
+const FRAMING_BYTES: i64 = 4
+# Each hex digit by its value, lower case.
+pub const HEX_DIGITS: StrView = "0123456789abcdef"
+const U64_HEX_DIGITS_MAX: i64 = 16
+
+# What a byte fed to a PacketReader completed.
+pub enum Inbound
+    Packet              # a whole packet with a good checksum: payload()
+    BadChecksum         # a whole packet whose checksum is wrong
+    Overflow            # a payload longer than PACKET_MAX, dropped
+    Ack
+    Nack
+    Interrupt
+
+enum ReadState
+    Idle
+    Body
+    Escaped
+    CheckHigh
+    CheckLow
+
+# Turns a byte stream into packets and control bytes. Holds the last
+# payload until the next byte is fed.
+pub struct PacketReader
+    buf: [PACKET_MAX]u8
+    len: i64
+    sum: u8             # of the bytes as sent, escapes included
+    check: u8           # the high digit's value, while reading the low one
+    state: ReadState
+
+impl PacketReader
+    pub fn new() -> PacketReader
+        PacketReader { len: 0, sum: 0, check: 0, state: ReadState.Idle }
+
+    # Take one byte. Some(event) when it ends a packet or is a control byte
+    # between packets; None while a packet is still arriving, or for noise.
+    pub fn feed(self: @&PacketReader, b: u8) -> Option<Inbound>
+        if b == START
+            self.start()
+            return None
+        match self.state
+            ReadState.Idle => idle_event(b)
+            ReadState.Body => self.body(b)
+            ReadState.Escaped =>
+                self.sum = self.sum +% b
+                self.store(b ^ ESCAPE_XOR)
+            ReadState.CheckHigh =>
+                match hex_digit_value(b)
+                    Some(v) =>
+                        self.check = v << 4
+                        self.state = ReadState.CheckLow
+                        None
+                    None => self.finish(false)
+            ReadState.CheckLow =>
+                match hex_digit_value(b)
+                    Some(v) => self.finish((self.check | v) == self.sum)
+                    None => self.finish(false)
+
+    # The payload of the last Packet, unescaped.
+    pub fn payload(self: @PacketReader) -> [u8]
+        let all: [u8] = @self.buf
+        all[0..self.len]
+
+    fn start(self: @&PacketReader)
+        self.len = 0
+        self.sum = 0
+        self.state = ReadState.Body
+
+    fn body(self: @&PacketReader, b: u8) -> Option<Inbound>
+        if b == END
+            self.state = ReadState.CheckHigh
+            return None
+        self.sum = self.sum +% b
+        if b == ESCAPE
+            self.state = ReadState.Escaped
+            return None
+        self.store(b)
+
+    fn store(self: @&PacketReader, b: u8) -> Option<Inbound>
+        if self.len >= PACKET_MAX
+            self.state = ReadState.Idle
+            return Some(Inbound.Overflow)
+        self.buf[self.len] = b
+        self.len += 1
+        self.state = ReadState.Body
+        None
+
+    fn finish(self: @&PacketReader, good: bool) -> Option<Inbound>
+        self.state = ReadState.Idle
+        if good then Some(Inbound.Packet) else Some(Inbound.BadChecksum)
+
+fn idle_event(b: u8) -> Option<Inbound>
+    match b
+        ACK => Some(Inbound.Ack)
+        NACK => Some(Inbound.Nack)
+        INTERRUPT => Some(Inbound.Interrupt)
+        _ => None
+
+# Builds one packet at a time in a fixed buffer. Pushes past PACKET_MAX are
+# remembered and make finish() refuse the packet.
+pub struct PacketWriter
+    buf: [PACKET_MAX * 2 + FRAMING_BYTES]u8     # every payload byte escaped, at worst
+    len: i64
+    payload_len: i64
+    sum: u8
+    overflow: bool
+
+impl PacketWriter
+    pub fn new() -> PacketWriter
+        var w = PacketWriter { len: 1, payload_len: 0, sum: 0, overflow: false }
+        w.buf[0] = START
+        w
+
+    # Append payload bytes, escaping the framing bytes.
+    pub fn push(self: @&PacketWriter, bytes: [u8])
+        for b in bytes
+            self.push_byte(b)
+
+    # Append text as payload bytes.
+    pub fn push_text(self: @&PacketWriter, text: StrView)
+        for b in text
+            self.push_byte(b)
+
+    # Append one payload byte, escaping the framing bytes.
+    pub fn push_byte(self: @&PacketWriter, b: u8)
+        if self.payload_len >= PACKET_MAX
+            self.overflow = true
+            return
+        self.payload_len += 1
+        if b == START or b == END or b == ESCAPE
+            self.put(ESCAPE)
+            self.put(b ^ ESCAPE_XOR)
+        else
+            self.put(b)
+
+    # Append `b` as two lower-case hex digits.
+    pub fn push_hex_byte(self: @&PacketWriter, b: u8)
+        self.push_byte(HEX_DIGITS.get((b >> 4) as i64))
+        self.push_byte(HEX_DIGITS.get((b & 0x0f) as i64))
+
+    # Append `n` as hex text, most significant digit first, no leading
+    # zeros: the protocol's form for addresses and lengths.
+    pub fn push_hex_u64(self: @&PacketWriter, n: u64)
+        var shift: u64 = 60
+        var started = false
+        loop
+            let digit: u64 = (n >> shift) & 0x0f
+            if digit != 0 or started or shift == 0
+                started = true
+                self.push_byte(HEX_DIGITS.get(digit as i64))
+            if shift == 0
+                break
+            shift -= 4
+
+    # Append the low `bytes` bytes of `n` in the target's order
+    # (little-endian), two hex digits a byte: the form of a register value.
+    pub fn push_hex_le(self: @&PacketWriter, n: u64, bytes: i64)
+        for i in 0..bytes
+            self.push_hex_byte(((n >> ((i * 8) as u64)) & 0xff) as u8)
+
+    # The framed packet, `$payload#cc`, valid until the next push; the
+    # writer starts a fresh packet. None when a push overflowed PACKET_MAX
+    # (the payload is dropped).
+    pub fn finish(self: @&PacketWriter) -> Option<[u8]>
+        let overflowed = self.overflow
+        let sum = self.sum
+        let end = self.len
+        self.len = 1
+        self.payload_len = 0
+        self.sum = 0
+        self.overflow = false
+        if overflowed
+            return None
+        self.buf[end] = END
+        self.buf[end + 1] = HEX_DIGITS.get((sum >> 4) as i64)
+        self.buf[end + 2] = HEX_DIGITS.get((sum & 0x0f) as i64)
+        let all: [u8] = @self.buf
+        Some(all[0..end + 3])
+
+    fn put(self: @&PacketWriter, b: u8)
+        self.buf[self.len] = b
+        self.len += 1
+        self.sum = self.sum +% b
+
+# The byte sum of `payload` mod 256: a packet's checksum.
+pub fn packet_checksum(payload: [u8]) -> u8
+    var sum: u8 = 0
+    for b in payload
+        sum = sum +% b
+    sum
+
+# The value of one hex digit of either case; None for any other byte.
+pub fn hex_digit_value(c: u8) -> Option<u8>
+    if c >= '0' and c <= '9'
+        return Some(c - '0')
+    if c >= 'a' and c <= 'f'
+        return Some(c - 'a' + 10)
+    if c >= 'A' and c <= 'F'
+        return Some(c - 'A' + 10)
+    None
+
+# `text` as a hex number of 1 to 16 digits; None when it is empty, longer
+# or holds a non-digit.
+pub fn parse_hex_u64(text: StrView) -> Option<u64>
+    if text.len == 0 or text.len > U64_HEX_DIGITS_MAX
+        return None
+    var n: u64 = 0
+    for c in text
+        n = (n << 4) | (hex_digit_value(c)? as u64)
+    Some(n)

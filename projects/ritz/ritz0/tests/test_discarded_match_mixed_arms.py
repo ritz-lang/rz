@@ -21,6 +21,10 @@ AGAST #5497: the same holds for an inline `if` expression whose value
 nothing reads -- a match arm's body, a loop body's last statement, a
 statement, the tail of a fn with no return type.
 
+An arm that assigns has no value either (AGAST #5493): ritz0 joined the
+assigned values, refusing a bool beside an integer. Nor do a statement
+match's arms of a bool and an integer join: ritz0 took both for integers.
+
 Every row runs on ritz0, ritz1_bootstrap and ritz1.
 """
 
@@ -136,6 +140,23 @@ ROWS = {
         + "fn main() -> i32\n    for c in 0..2\n        match c\n"
         "            0 => if c > 0 then pair() else num()\n            _ => pass\n"
         "    g as i32\n", 10),
+    # AGAST #5493: arms that assign, an integer field beside a bool one
+    # (rdb's DWARF line machine). An assignment is a statement: the arm has
+    # no value, as a `pass` arm has none. ritz0 merged the assigned values.
+    "assignment_arms": (
+        "struct M\n    n: i64\n    flag: bool\n"
+        "fn f(m: @&M, c: i32) -> i32\n    match c\n        0 => m.n = 7\n"
+        "        _ => m.flag = not m.flag\n    0\n"
+        "fn main() -> i32\n    var m = M { n: 0, flag: false }\n    f(@&m, 0)\n"
+        "    f(@&m, 1)\n    if m.flag\n        return m.n as i32\n    1\n", 7),
+    # ...and arms that call, a bool fn beside an integer one (rdb's
+    # `describe`: `format_into` beside `push_str`). ritz0 took bool and i64
+    # for integers it could join, then refused the bool.
+    "bool_call_beside_int_call": (
+        PRELUDE
+        + "fn yes() -> bool\n    g = g + 100\n    true\n"
+        "fn f(c: i32) -> i32\n    match c\n        0 => num()\n        _ => yes()\n    7\n"
+        "fn main() -> i32\n    f(0) + f(1) + g as i32\n", 124),
 }
 
 

@@ -85,16 +85,21 @@ class NoValue:
     ir.Undefined, so a consumer in value position (a `let`, an assignment, a
     `return`, an operand...) died with a raw `'_Undefined' object has no
     attribute 'type'`.  This carries the match's span, and any attribute read
-    (`.type`, `.get_reference()`...) raises MatchHasNoValue there (#1357)."""
+    (`.type`, `.get_reference()`...) raises MatchHasNoValue there (#1357), or
+    `why`, when the arms say more precisely why they don't join (a bool arm
+    beside an integer one, located at the arm: AGAST #5493)."""
 
-    __slots__ = ("span",)
+    __slots__ = ("span", "why")
 
-    def __init__(self, span: Optional[rast.Span]):
+    def __init__(self, span: Optional[rast.Span], why: Optional[Exception] = None):
         self.span = span
+        self.why = why
 
     def __getattr__(self, name):
         if name.startswith("__"):
             raise AttributeError(name)
+        if self.why is not None:
+            raise self.why
         raise MatchHasNoValue(self.span)
 
     def __repr__(self):

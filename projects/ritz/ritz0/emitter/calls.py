@@ -605,6 +605,11 @@ class CallEmitter:
         # `all[a..b].copy_from(src)` (AGAST #4843, buddhafinger's buffer.ritz).
         if isinstance(expr.expr, rast.Index) and isinstance(expr.expr.index, rast.Range):
             receiver_is_lvalue = False
+        # So is a variant named through its enum, `E.A.describe()` (AGAST
+        # #5493): it was taken for field A of a variable E, "Unknown
+        # variable: E".
+        if self._is_variant_on_type(expr.expr):
+            receiver_is_lvalue = False
 
         (type_name, is_static_call, receiver_is_lvalue,
          receiver_probe, receiver_slot, rvalue_field, early) = \
@@ -674,6 +679,17 @@ class CallEmitter:
         return self._emit_instance_method_call(
             expr, fn, fn_def, mangled_name, receiver_probe, receiver_slot,
             receiver_is_lvalue, rvalue_field)
+
+    def _is_variant_on_type(self, expr: rast.Expr) -> bool:
+        """`Enum.Variant` with no arguments: a value, not field `Variant` of
+        a variable. A local, parameter or global named like the enum
+        shadows it (AGAST #2101)."""
+        if not (isinstance(expr, rast.Field) and isinstance(expr.expr, rast.Ident)):
+            return False
+        name = expr.expr.name
+        return (name in self.enum_types and name not in self.locals
+                and name not in self.params and name not in self.globals
+                and self._has_enum_variant(name, expr.field))
 
     def _try_emit_enum_ctor_on_type(self, expr: rast.MethodCall) -> Optional[ir.Value]:
         """`Enum.Variant(args)`, which parses as a method call, or None.

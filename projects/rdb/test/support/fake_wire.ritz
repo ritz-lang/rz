@@ -1,0 +1,97 @@
+# support/fake_wire: a scripted stub on the other end of rdb's line.
+#
+# FakeWire plays the stub's bytes from a script and records what rdb sends.
+# Each scripted reply is what rdb_abi's stub sends for a request: the ack,
+# then the reply packet.
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import rdb_abi.packet { HEX_DIGITS, PacketWriter }
+import rdb.remote
+
+pub struct FakeWire
+    script: String
+    at: i64
+    stale_end: i64      # script[..stale_end] was on the line before rdb opened it
+    sent: String
+    broken: bool        # every write fails: the line went away
+
+impl FakeWire
+    # A wire with nothing scripted and nothing sent.
+    pub fn new() -> FakeWire
+        FakeWire { script: string_new(), at: 0, stale_end: 0, sent: string_new(), broken: false }
+
+    # Script `bytes` as already waiting on the line when rdb opens it: what
+    # firmware and the boot printed on the port, and the stub's first stop.
+    pub fn stale(self: @&FakeWire, bytes: StrView)
+        self.script.push_str(bytes)
+        self.stale_end = self.script.len()
+
+    # Script the ack of a request and `reply`, its answer.
+    pub fn answer(self: @&FakeWire, reply: StrView)
+        self.script.push_str("+")
+        let packet: String = framed(reply)
+        self.script.push_str(packet.as_view())
+
+impl Transport for FakeWire
+    fn read_byte(self: @&FakeWire) -> Option<u8>
+        if self.at >= self.script.len()
+            return None
+        let b: u8 = self.script.get(self.at)
+        self.at += 1
+        Some(b)
+
+    fn discard_pending(self: @&FakeWire)
+        if self.at < self.stale_end
+            self.at = self.stale_end
+
+    fn write(self: @&FakeWire, bytes: [u8]) -> Result<(), RemoteError>
+        if self.broken
+            return Err(RemoteError.Closed)
+        self.sent.push_bytes(bytes)
+        Ok(())
+
+# `$payload#cc` as the stub frames it.
+pub fn framed(payload: StrView) -> String
+    var out: String = string_new()
+    var w = PacketWriter.new()
+    w.push_text(payload)
+    match w.finish()
+        Some(wire) => out.push_bytes(wire)
+        None => pass
+    out
+
+# A stub that acks each request and answers with `replies`, in order.
+pub fn stub_answering(replies: [StrView]) -> Remote<FakeWire>
+    var wire = FakeWire.new()
+    for r in replies
+        wire.answer(r)
+    Remote.new(wire)
+
+# What rdb sent, as one string.
+pub fn sent(remote: @Remote<FakeWire>) -> StrView
+    remote.wire.sent.as_view()
+
+# Each request in `payloads` framed, then each reply's `+`.
+pub fn requests_and_acks(payloads: [StrView]) -> String
+    var out: String = string_new()
+    for p in payloads
+        let packet: String = framed(p)
+        out.push_str(packet.as_view())
+        out.push_str("+")
+    out
+
+# A `g` reply: every register 0 but rip, and eflags 0x246.
+pub fn g_reply(rip: u64) -> String
+    var out: String = string_new()
+    for i in 0..16
+        out.push_str("0000000000000000")
+    for i in 0..8
+        let byte: u64 = (rip >> ((8 * i) as u64)) & 0xff
+        out.push(HEX_DIGITS.get((byte >> 4) as i64))
+        out.push(HEX_DIGITS.get((byte & 0xf) as i64))
+    out.push_str("46020000")
+    for i in 0..6
+        out.push_str("00000000")
+    out

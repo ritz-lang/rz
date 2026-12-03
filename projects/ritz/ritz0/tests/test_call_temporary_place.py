@@ -130,6 +130,16 @@ fn mra() -> [2]R
     a[1].n[2] = 30
     return a
 
+enum K
+    U
+    V(i32)
+
+impl K
+    fn tag(self: @K) -> i32
+        match *self
+            U => 1
+            V(n) => n
+
 """
 
 # Line 1 of the body is this line of the program.
@@ -206,6 +216,10 @@ RUNS = {
     "read_method_field": "if mo().r.get() != 1\n    return 1",
     # ...and so does one on an element of an array one (#3234).
     "read_method_array_elem": "if mra()[1].get() != 1\n    return 1",
+    # ...and one on a variant, a value with no place (AGAST #5493: ritz0
+    # looked for a variable named for the enum).
+    "read_method_unit_variant": "if K.U.tag() != 1 or K.V(3).tag() != 3\n    return 1\n"
+                                "if mk().x != 1\n    return 1",
     "read_array_elem_array": "if mra()[1].n[2] != 30\n    return 1",
     "read_array_elem_copy": "let q = mra()[1]\nif q.x != 1\n    return 1",
     "arg_array_elem": "if look(@mra()[1]) != 1\n    return 1",

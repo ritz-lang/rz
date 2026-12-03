@@ -1,0 +1,493 @@
+# lines: .debug_line, versions 4 and 5, read into a line table, and the two
+# questions a debugger asks it. The programs are written opcode by opcode
+# here; the rows each must give follow from DWARF 5 §6.2.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { span_empty }
+import ritzlib.strview { StrView }
+import rdb.elf_image
+import rdb.lines
+import test.support.elf_fixture
+
+# Byte offsets in a 32-bit version-4 unit header.
+const V4_VERSION_AT: i64 = 4
+const V4_MAX_OPS_AT: i64 = 11
+const V4_LINE_RANGE_AT: i64 = 14
+# ... and in a version-5 one.
+const V5_ADDRESS_SIZE_AT: i64 = 6
+
+# A version-4 unit with two sequences, the higher one first:
+#
+#   0x3000 line 20, 0x3008 line 21, end at 0x300c            (hello.ritz)
+#   0x1000 line 3, 0x1004 line 4, 0x100a line 6,
+#   0x100c line 6 (not a statement), 0x1010 line 10 (util.ritz), end at 0x1020
+fn v4_program() -> Vec<u8>
+    var p: Vec<u8> = vec_new<u8>()
+    op_set_address(@&p, 0x3000)
+    op_advance_line(@&p, 19)
+    op_copy(@&p)
+    op_special(@&p, 8, 1)
+    op_advance_pc(@&p, 4)
+    op_end_sequence(@&p)
+
+    op_set_address(@&p, 0x1000)
+    op_advance_line(@&p, 2)
+    op_copy(@&p)
+    op_special(@&p, 4, 1)
+    op_special(@&p, 6, 2)
+    p.push(DW_LNS_NEGATE_STMT)
+    op_special(@&p, 2, 0)
+    p.push(DW_LNS_NEGATE_STMT)
+    op_set_file(@&p, 2)
+    op_advance_line(@&p, 4)
+    op_special(@&p, 4, 0)
+    op_advance_pc(@&p, 0x10)
+    op_end_sequence(@&p)
+    p
+
+fn v4_unit() -> Vec<u8>
+    let dirs: [1]StrView = ["/src/app"]
+    let files: [2]FileEntry = [FileEntry { name: "hello.ritz", dir: 1 }, FileEntry { name: "util.ritz", dir: 0 }]
+    let program = v4_program()
+    unit_v4(@dirs, @files, @program)
+
+# A version-5 unit: file 1 (the initial file register) is lib.ritz under
+# /src/lib, file 0 main.ritz in the compilation directory /build, and file 2
+# rel.ritz under `inc`, a directory relative to /build.
+#
+#   0x2000 line 1 (lib.ritz), 0x2004 line 2 (main.ritz),
+#   0x2008 line 3 (rel.ritz), end at 0x200c
+fn v5_unit(form: PathForm, line_str: @&Vec<u8>) -> Vec<u8>
+    let dirs: [3]StrView = ["/build", "/src/lib", "inc"]
+    let files: [3]FileEntry = [
+        FileEntry { name: "main.ritz", dir: 0 },
+        FileEntry { name: "lib.ritz", dir: 1 },
+        FileEntry { name: "rel.ritz", dir: 2 }
+    ]
+    var p: Vec<u8> = vec_new<u8>()
+    op_set_address(@&p, 0x2000)
+    op_copy(@&p)
+    op_set_file(@&p, 0)
+    op_special(@&p, 4, 1)
+    op_set_file(@&p, 2)
+    op_special(@&p, 4, 1)
+    op_advance_pc(@&p, 4)
+    op_end_sequence(@&p)
+    unit_v5(@dirs, @files, @p, form, line_str)
+
+[[test_helper]]
+fn table_of(debug_line: [u8], line_str: [u8]) -> LineTable
+    let image = image_with_lines(debug_line, line_str)
+    match LineTable.from_elf(@image)
+        Ok(t) => t
+        Err(_) =>
+            assert false, "the line table reads"
+            LineTable.new()
+
+[[test_helper]]
+fn lines_err(debug_line: [u8], line_str: [u8]) -> LineError
+    let image = image_with_lines(debug_line, line_str)
+    match LineTable.from_elf(@image)
+        Ok(_) =>
+            assert false, "the line table is refused"
+            LineError.NoDebugLine
+        Err(e) => e
+
+[[test_helper]]
+fn at(table: @LineTable, addr: u64, file: StrView, line: i64)
+    match table.location_of(addr)
+        Some(loc) =>
+            assert loc.file.eq(file), "the file"
+            assert loc.line == line, "the line"
+        None =>
+            assert false, "a row covers the address"
+
+[[test]]
+fn test_line_table_from_elf_reads_v4_rows() -> i32
+    let unit = v4_unit()
+    let table = table_of(@unit, span_empty<u8>())
+    let rows: [LineRow] = table.rows()
+    assert rows.len == 9, "three rows and six"
+    assert rows[0].addr == 0x3000, "program order"
+    assert rows[0].line == 20, "line 20"
+    assert rows[2].end_sequence, "the first sequence ends"
+    assert rows[2].addr == 0x300c, "at 0x300c"
+    assert rows[3].addr == 0x1000, "the second starts"
+    assert rows[3].line == 3, "on line 3"
+    assert rows[3].is_stmt, "a statement"
+    assert rows[6].addr == 0x100c, "the special opcode's address"
+    assert not rows[6].is_stmt, "negate_stmt cleared is_stmt"
+    assert rows[7].is_stmt, "and set it again"
+    assert rows[8].end_sequence, "the last row ends its sequence"
+    match table.file(rows[3].file)
+        Some(path) =>
+            assert path.eq("/src/app/hello.ritz"), "include directory 1 joined to the name"
+        None =>
+            assert false, "the row's file exists"
+    match table.file(rows[7].file)
+        Some(path) =>
+            assert path.eq("util.ritz"), "directory 0 is the compilation directory, not in v4's table"
+        None =>
+            assert false, "the row's file exists"
+    assert table.file(table.file_count()).is_none(), "one past the files"
+    assert table.file(-1).is_none(), "a negative index"
+    0
+
+[[test]]
+fn test_line_table_location_of_covers_each_row_range() -> i32
+    let unit = v4_unit()
+    let table = table_of(@unit, span_empty<u8>())
+    at(@table, 0x1000, "/src/app/hello.ritz", 3)
+    at(@table, 0x1003, "/src/app/hello.ritz", 3)
+    at(@table, 0x1004, "/src/app/hello.ritz", 4)
+    at(@table, 0x1009, "/src/app/hello.ritz", 4)
+    at(@table, 0x100a, "/src/app/hello.ritz", 6)
+    at(@table, 0x100c, "/src/app/hello.ritz", 6)
+    at(@table, 0x1010, "util.ritz", 10)
+    at(@table, 0x101f, "util.ritz", 10)
+    at(@table, 0x3000, "/src/app/hello.ritz", 20)
+    at(@table, 0x300b, "/src/app/hello.ritz", 21)
+    assert table.location_of(0x0fff).is_none(), "below the first sequence"
+    assert table.location_of(0x1020).is_none(), "the end_sequence address is past the sequence"
+    assert table.location_of(0x2000).is_none(), "between sequences"
+    assert table.location_of(0x300c).is_none(), "past the last"
+    0
+
+[[test]]
+fn test_line_table_location_of_skips_line_zero() -> i32
+    var p: Vec<u8> = vec_new<u8>()
+    op_set_address(@&p, 0x1000)
+    op_copy(@&p)
+    op_special(@&p, 4, -1)
+    op_advance_pc(@&p, 4)
+    op_end_sequence(@&p)
+    let dirs: [0]StrView = []
+    let files: [1]FileEntry = [FileEntry { name: "a.ritz", dir: 0 }]
+    let unit = unit_v4(@dirs, @files, @p)
+    let table = table_of(@unit, span_empty<u8>())
+    at(@table, 0x1000, "a.ritz", 1)
+    assert table.location_of(0x1004).is_none(), "line 0 is code with no source line"
+    0
+
+[[test]]
+fn test_line_table_address_of_finds_the_first_statement() -> i32
+    let unit = v4_unit()
+    let table = table_of(@unit, span_empty<u8>())
+    assert table.address_of("hello.ritz", 3).unwrap_or(0) == 0x1000, "by file name"
+    assert table.address_of("app/hello.ritz", 4).unwrap_or(0) == 0x1004, "by a longer suffix"
+    assert table.address_of("/src/app/hello.ritz", 4).unwrap_or(0) == 0x1004, "by the whole path"
+    assert table.address_of("hello.ritz", 6).unwrap_or(0) == 0x100a, "the statement, not the later non-statement row"
+    assert table.address_of("util.ritz", 10).unwrap_or(0) == 0x1010, "another file"
+    assert table.address_of("hello.ritz", 21).unwrap_or(0) == 0x3008, "the other sequence"
+    0
+
+[[test]]
+fn test_line_table_address_of_moves_to_the_next_line_with_code() -> i32
+    let unit = v4_unit()
+    let table = table_of(@unit, span_empty<u8>())
+    assert table.address_of("hello.ritz", 5).unwrap_or(0) == 0x100a, "line 5 has no code: line 6"
+    assert table.address_of("hello.ritz", 7).unwrap_or(0) == 0x3000, "the next line in that file, line 20"
+    assert table.address_of("hello.ritz", 1).unwrap_or(0) == 0x1000, "before the first line"
+    assert table.address_of("hello.ritz", 22).is_none(), "after the last line"
+    assert table.address_of("util.ritz", 11).is_none(), "line 20 is in another file"
+    0
+
+[[test]]
+fn test_line_table_address_of_matches_whole_path_components() -> i32
+    let unit = v4_unit()
+    let table = table_of(@unit, span_empty<u8>())
+    assert table.address_of("lo.ritz", 3).is_none(), "a suffix inside a component"
+    assert table.address_of("pp/hello.ritz", 3).is_none(), "a cut directory"
+    assert table.address_of("other.ritz", 3).is_none(), "another file"
+    assert table.address_of("", 3).is_none(), "no file"
+    0
+
+[[test_helper]]
+fn check_v5(table: @LineTable)
+    at(table, 0x2000, "/src/lib/lib.ritz", 1)
+    at(table, 0x2004, "/build/main.ritz", 2)
+    at(table, 0x2009, "/build/inc/rel.ritz", 3)
+    assert table.address_of("main.ritz", 2).unwrap_or(0) == 0x2004, "file 0 by name"
+    assert table.address_of("inc/rel.ritz", 3).unwrap_or(0) == 0x2008, "a relative directory"
+
+[[test]]
+fn test_line_table_from_elf_reads_v5_inline_paths() -> i32
+    var line_str: Vec<u8> = vec_new<u8>()
+    let unit = v5_unit(PathForm.Inline, @&line_str)
+    let table = table_of(@unit, @line_str)
+    check_v5(@table)
+    0
+
+[[test]]
+fn test_line_table_from_elf_reads_v5_line_strp_paths() -> i32
+    var line_str: Vec<u8> = vec_new<u8>()
+    let unit = v5_unit(PathForm.LineStr, @&line_str)
+    let table = table_of(@unit, @line_str)
+    check_v5(@table)
+    0
+
+[[test]]
+fn test_line_table_from_elf_joins_units() -> i32
+    var line_str: Vec<u8> = vec_new<u8>()
+    var both = v4_unit()
+    let second = v5_unit(PathForm.LineStr, @&line_str)
+    both.push_span(@second)
+    let table = table_of(@both, @line_str)
+    at(@table, 0x1004, "/src/app/hello.ritz", 4)
+    check_v5(@table)
+    assert table.file_count() == 5, "two files and three"
+    0
+
+[[test]]
+fn test_line_table_reads_every_address_opcode() -> i32
+    var p: Vec<u8> = vec_new<u8>()
+    op_set_address(@&p, 0x1000)
+    op_copy(@&p)                                        # 0x1000 line 1
+    p.push(DW_LNS_CONST_ADD_PC)                         # + (255 - 13) / 14 = 17
+    op_copy(@&p)                                        # 0x1011
+    p.push(DW_LNS_FIXED_ADVANCE_PC)
+    push_le(@&p, 0x0100, 2)
+    p.push(DW_LNS_SET_COLUMN)
+    push_uleb(@&p, 7)
+    op_advance_line(@&p, 1)
+    op_copy(@&p)                                        # 0x1111 line 2
+    p.push(0)                                           # DW_LNE_set_discriminator 3
+    push_uleb(@&p, 2)
+    p.push(DW_LNE_SET_DISCRIMINATOR)
+    push_uleb(@&p, 3)
+    p.push(0)                                           # an extended opcode rdb does not know
+    push_uleb(@&p, 3)
+    p.push(0x80)
+    p.push(0xaa)
+    p.push(0xbb)
+    op_special(@&p, 2, 1)                               # 0x1113 line 3
+    op_advance_pc(@&p, 1)
+    op_end_sequence(@&p)
+    let dirs: [0]StrView = []
+    let files: [1]FileEntry = [FileEntry { name: "a.ritz", dir: 0 }]
+    let unit = unit_v4(@dirs, @files, @p)
+    let table = table_of(@unit, span_empty<u8>())
+    at(@table, 0x1010, "a.ritz", 1)
+    at(@table, 0x1011, "a.ritz", 1)
+    at(@table, 0x1111, "a.ritz", 2)
+    at(@table, 0x1113, "a.ritz", 3)
+    assert table.location_of(0x1114).is_none(), "the sequence ends at 0x1114"
+    0
+
+[[test]]
+fn test_line_table_from_elf_without_debug_line() -> i32
+    var elf = ElfFixture.new()
+    elf.add(".text", SHT_PROGBITS, "code")
+    let image = elf.image()
+    match LineTable.from_elf(@image)
+        Ok(_) =>
+            assert false, "no table to read"
+        Err(e) =>
+            match e
+                NoDebugLine => pass
+                _ =>
+                    assert false, "NoDebugLine"
+    0
+
+[[test]]
+fn test_line_table_from_elf_passes_elf_errors_on() -> i32
+    match LineTable.from_elf("a text file, not an ELF image, long enough for a header....")
+        Ok(_) =>
+            assert false, "not ELF"
+        Err(e) =>
+            match e
+                Elf(_) => pass
+                _ =>
+                    assert false, "the ELF layer's error, wrapped"
+    0
+
+[[test]]
+fn test_line_table_from_elf_refuses_a_cut_unit() -> i32
+    let unit = v4_unit()
+    match lines_err(unit[0..(unit.len - 1)], span_empty<u8>())
+        Truncated(what) =>
+            assert what.eq(".debug_line unit"), "the unit is longer than the section"
+        _ =>
+            assert false, "a cut unit is Truncated"
+    match lines_err(unit[0..2], span_empty<u8>())
+        Truncated(what) =>
+            assert what.eq(".debug_line unit"), "a cut unit_length"
+        _ =>
+            assert false, "a cut length is Truncated"
+    var p: Vec<u8> = vec_new<u8>()
+    op_set_address(@&p, 0x1000)
+    p.push(DW_LNS_ADVANCE_PC)                           # a ULEB128 with no last byte
+    p.push(0x80)
+    let dirs: [0]StrView = []
+    let files: [1]FileEntry = [FileEntry { name: "a.ritz", dir: 0 }]
+    let cut = unit_v4(@dirs, @files, @p)
+    match lines_err(@cut, span_empty<u8>())
+        Truncated(what) =>
+            assert what.eq("line program"), "an operand runs off the unit"
+        _ =>
+            assert false, "a cut operand is Truncated"
+    0
+
+[[test]]
+fn test_line_table_from_elf_refuses_malformed_programs() -> i32
+    var range = v4_unit()
+    patch_le(@&range, V4_LINE_RANGE_AT, 0, 1)
+    match lines_err(@range, span_empty<u8>())
+        Malformed(what) =>
+            assert what.eq("line_range is 0"), "line_range"
+        _ =>
+            assert false, "a zero line_range divides by zero"
+
+    let dirs: [0]StrView = []
+    let files: [1]FileEntry = [FileEntry { name: "a.ritz", dir: 0 }]
+    var file: Vec<u8> = vec_new<u8>()
+    op_set_address(@&file, 0x1000)
+    op_set_file(@&file, 9)
+    op_copy(@&file)
+    op_end_sequence(@&file)
+    let bad_file = unit_v4(@dirs, @files, @file)
+    match lines_err(@bad_file, span_empty<u8>())
+        Malformed(what) =>
+            assert what.eq("a row names a file the header does not list"), "file index"
+        _ =>
+            assert false, "a file past the list"
+
+    var back: Vec<u8> = vec_new<u8>()
+    op_set_address(@&back, 0x1000)
+    op_copy(@&back)
+    op_set_address(@&back, 0x0800)
+    op_copy(@&back)
+    op_end_sequence(@&back)
+    let backwards = unit_v4(@dirs, @files, @back)
+    match lines_err(@backwards, span_empty<u8>())
+        Malformed(what) =>
+            assert what.eq("an address goes backwards in a sequence"), "order"
+        _ =>
+            assert false, "a sequence that goes backwards"
+
+    var open: Vec<u8> = vec_new<u8>()
+    op_set_address(@&open, 0x1000)
+    op_copy(@&open)
+    let unended = unit_v4(@dirs, @files, @open)
+    match lines_err(@unended, span_empty<u8>())
+        Malformed(what) =>
+            assert what.eq("a sequence does not end"), "no end_sequence"
+        _ =>
+            assert false, "a sequence with no end"
+
+    var wide: Vec<u8> = vec_new<u8>()
+    wide.push(DW_LNS_ADVANCE_PC)
+    for i in 0..10
+        wide.push(0xff)
+    wide.push(0x01)
+    let too_wide = unit_v4(@dirs, @files, @wide)
+    match lines_err(@too_wide, span_empty<u8>())
+        Malformed(what) =>
+            assert what.eq("a LEB128 number is wider than 64 bits"), "LEB128"
+        _ =>
+            assert false, "an 11-byte LEB128"
+
+    var big: Vec<u8> = vec_new<u8>()
+    op_set_address(@&big, 0xfffffffffffffff0)
+    op_advance_pc(@&big, 0x20)
+    let overflow = unit_v4(@dirs, @files, @big)
+    match lines_err(@overflow, span_empty<u8>())
+        Malformed(what) =>
+            assert what.eq("an address passes 2^64"), "address overflow"
+        _ =>
+            assert false, "an address that wraps"
+    0
+
+[[test]]
+fn test_line_table_from_elf_refuses_unsupported_units() -> i32
+    var compressed = ElfFixture.new()
+    let unit = v4_unit()
+    compressed.add_full(".debug_line", SHT_PROGBITS, SHF_COMPRESSED, 0, 0, @unit)
+    let image = compressed.image()
+    match LineTable.from_elf(@image)
+        Ok(_) =>
+            assert false, "a compressed section"
+        Err(e) =>
+            match e
+                Unsupported(what) =>
+                    assert what.eq("compressed .debug_line"), "compressed"
+                _ =>
+                    assert false, "compression is Unsupported"
+
+    var vliw = v4_unit()
+    patch_le(@&vliw, V4_MAX_OPS_AT, 4, 1)
+    match lines_err(@vliw, span_empty<u8>())
+        Unsupported(what) =>
+            assert what.eq("more than one operation per instruction"), "VLIW"
+        _ =>
+            assert false, "VLIW is Unsupported"
+
+    var line_str: Vec<u8> = vec_new<u8>()
+    var narrow = v5_unit(PathForm.Inline, @&line_str)
+    patch_le(@&narrow, V5_ADDRESS_SIZE_AT, 4, 1)
+    match lines_err(@narrow, span_empty<u8>())
+        Unsupported(what) =>
+            assert what.eq("addresses that are not 8 bytes"), "address_size"
+        _ =>
+            assert false, "32-bit addresses are Unsupported"
+    0
+
+[[test]]
+fn test_line_table_from_elf_refuses_other_versions() -> i32
+    var v3 = v4_unit()
+    patch_le(@&v3, V4_VERSION_AT, 3, 2)
+    match lines_err(@v3, span_empty<u8>())
+        UnsupportedVersion(v) =>
+            assert v == 3, "version 3"
+        _ =>
+            assert false, "version 3 is UnsupportedVersion"
+    var v6 = v4_unit()
+    patch_le(@&v6, V4_VERSION_AT, 6, 2)
+    match lines_err(@v6, span_empty<u8>())
+        UnsupportedVersion(v) =>
+            assert v == 6, "version 6"
+        _ =>
+            assert false, "version 6 is UnsupportedVersion"
+    0
+
+[[test]]
+fn test_line_table_from_elf_refuses_unknown_forms() -> i32
+    var line_str: Vec<u8> = vec_new<u8>()
+    var unit = v5_unit(PathForm.Inline, @&line_str)
+    # The directory format's form, after unit_length, version, the two sizes,
+    # header_length, the six parameter bytes, the 12 opcode lengths, the
+    # format count and DW_LNCT_path.
+    let form_at: i64 = 4 + 2 + 2 + 4 + 6 + 12 + 1 + 1
+    patch_le(@&unit, form_at, DW_FORM_STRX1, 1)
+    match lines_err(@unit, span_empty<u8>())
+        UnsupportedForm(f) =>
+            assert f == 0x25, "DW_FORM_strx1"
+        _ =>
+            assert false, "strx needs .debug_str_offsets: UnsupportedForm"
+    0
+
+[[test]]
+fn test_line_table_from_elf_refuses_a_path_outside_line_str() -> i32
+    var line_str: Vec<u8> = vec_new<u8>()
+    let unit = v5_unit(PathForm.LineStr, @&line_str)
+    match lines_err(@unit, line_str[0..4])
+        Malformed(what) =>
+            assert what.eq("a path is outside .debug_line_str"), "a cut .debug_line_str"
+        _ =>
+            assert false, "an offset past the strings"
+    match lines_err(@unit, span_empty<u8>())
+        Malformed(what) =>
+            assert what.eq("a path is outside .debug_line_str"), "no .debug_line_str"
+        _ =>
+            assert false, "line_strp with no section"
+    0
+
+[[test]]
+fn test_line_error_describe_says_what() -> i32
+    assert LineError.NoDebugLine.describe().eq("no .debug_line"), "NoDebugLine"
+    assert LineError.Elf(ElfError.NotElf).describe().eq("not an ELF file"), "Elf"
+    assert LineError.Truncated("line program").describe().eq("truncated: line program"), "Truncated"
+    assert LineError.Malformed("x").describe().eq("malformed: x"), "Malformed"
+    assert LineError.Unsupported("x").describe().eq("unsupported: x"), "Unsupported"
+    assert LineError.UnsupportedVersion(3).describe().eq("unsupported .debug_line version 3"), "version"
+    assert LineError.UnsupportedForm(37).describe().eq("unsupported DWARF form 0x25"), "form"
+    0

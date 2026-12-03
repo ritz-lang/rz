@@ -108,6 +108,14 @@ PRISM_SERIAL ?= $(if $(filter 1,$(PRISM_LOG)),file:$(BUILD_DIR)/prism-serial.log
 # Prism stays on PRISM_SERIAL and does not use this. Words hold no spaces.
 COM1_BAUD := 921600
 SERIAL_MON = -chardev stdio,mux=on,id=con,signal=off -mon chardev=con,mode=readline -serial none -device isa-serial,chardev=con,iobase=0x3f8,irq=4,baudbase=$(COM1_BAUD)
+# `make shell RDB_PIPE=BASE` (or RDB_PIPE in the environment) adds COM2 for
+# rdb's debug stub (../rdb/DESIGN.md, "The transport"): the guest reads the
+# FIFO BASE.in and writes BASE.out, made when missing, and `rdb --pipe BASE`
+# opens them the other way round. Unset, the command line is unchanged.
+RDB_PIPE ?=
+RDB_SERIAL_ARGS = -chardev pipe,id=rdb,path=$(RDB_PIPE) -device isa-serial,chardev=rdb,iobase=0x2f8,irq=3
+RDB_SERIAL = $(if $(RDB_PIPE),$(empty) $(RDB_SERIAL_ARGS))
+RDB_FIFOS = $(if $(RDB_PIPE),for f in $(RDB_PIPE).in $(RDB_PIPE).out; do [ -p "$$f" ] || mkfifo "$$f" || exit 1; done)
 
 # The Prism screen's GOP mode (AGAST #5459). OVMF's std-VGA driver takes the
 # preferred mode from the EDID QEMU advertises, so the kernel inherits a
@@ -150,7 +158,7 @@ RZ_TIMING_ORIGIN := $(shell python3 $(CURDIR)/tools/phase.py origin)
 endif
 export RZ_TIMING_ORIGIN
 
-.PHONY: all clean compiler kernel userspace initramfs-bin iso run run-iso run-uefi image shell shell-image devbox-smoke prism prism-image debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu help
+.PHONY: all clean compiler kernel userspace initramfs-bin iso run run-iso run-uefi image shell shell-image devbox-smoke rdb-smoke prism prism-image debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu help
 
 all: iso
 
@@ -395,7 +403,8 @@ shell: QEMU_DISPLAY = -display none
 shell: shell-image
 	@if [ -z "$(OVMF_CODE)" ]; then echo "ERROR: OVMF not found. Install ovmf package."; exit 1; fi
 	@$(PHASE) "=== Booting to rzsh on this terminal (Ctrl-A x quits QEMU) ==="
-	$(SHELL_QEMU) $(SERIAL_MON) $(QEMU_DISPLAY) -no-reboot
+	$(RDB_FIFOS)
+	$(SHELL_QEMU) $(SERIAL_MON)$(RDB_SERIAL) $(QEMU_DISPLAY) -no-reboot
 
 # Boot the same image under a scripted session and check, from its serial
 # log, that /bin holds the tools and /lib the link inputs, `rz` runs, the
@@ -406,6 +415,13 @@ devbox-smoke: shell-image
 	SKIP_BUILD=1 SHELL_BOOT=$(abspath $(SHELL_BOOT)) \
 		SHELL_STORAGE=$(abspath $(SHELL_STORAGE)) \
 		INDIUM_TAR=$(abspath $(INDIUM_TAR)) bash ./tools/devbox_smoke.sh
+
+# Boot the same image and debug /test/hello on it from the host with rdb over
+# COM2 (tools/rdb_smoke.sh, ../rdb/DESIGN.md).
+rdb-smoke: shell-image
+	cd $(abspath ../..) && ./rz build rdb
+	SKIP_BUILD=1 SHELL_BOOT=$(abspath $(SHELL_BOOT)) \
+		SHELL_STORAGE=$(abspath $(SHELL_STORAGE)) bash ./tools/rdb_smoke.sh
 
 # `make prism`: boot straight into Prism on a real QEMU display (gtk/sdl by
 # default; QEMU_DISPLAY overrides it), at a 1600x900 GOP mode (GOP_WIDTH /
@@ -525,6 +541,7 @@ help:
 	@echo "  run-uefi    - Boot in QEMU (UEFI, translating IOMMU); headless: QEMU_DISPLAY=\"-display none\""
 	@echo "  shell       - Boot to an rzsh prompt on this terminal (UEFI + IOMMU; Ctrl-A x quits); try ping 10.0.2.2"
 	@echo "  devbox-smoke - Boot the same image headless and check /bin, rz, a guest hello build and rz new/build/run"
+	@echo "  rdb-smoke    - Boot the same image and debug /test/hello from the host with rdb"
 	@echo "  prism       - Boot straight into Indium on a display: splash, compositor login, then a terminal; 1600x900 GOP (GOP_WIDTH/GOP_HEIGHT); no serial console (close the window to quit); PRISM_LOG=1 keeps build/prism-serial.log"
 	@echo "  debug       - Boot with GDB server on :1234 (BIOS; no ring-3 networking)"
 	@echo "  debug-uefi  - Boot with GDB server on :1234 (UEFI, translating IOMMU)"

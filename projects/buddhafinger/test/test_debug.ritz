@@ -1,0 +1,767 @@
+# test/test_debug.ritz - the debugger as the editor shows it (core/debug.ritz).
+#
+# The commands, driven by keys: the state they leave, the DebugAsks they
+# queue for the platform, and the message each error says. Then the
+# platform's reports (a stop shows its file at its line through the
+# FileStore), and the frame: the sign column, the stop line's background
+# and the inspect pane.
+
+import ritzlib.gvec
+import ritzlib.option
+import ritzlib.result { Result }
+import ritzlib.span
+import ritzlib.strview
+import ritzlib.string
+import ritzlib.termsession { Color, Key, term_out }
+
+import core.buffer { Buffer }
+import core.commands { Command, parse_command }
+import core.debug {
+    DEFAULT_MEM_LEN, DebugAsk, DebugCommand, DebugError, Location, MAX_MEM_LEN, RunState, StopAt,
+    debugger_new, parse_location, parse_memory
+}
+import core.editor { Editor, debug_stopped, editor_new, editor_open, handle_key }
+import core.files { FileStore, JournalError, LoadError, PathList, SaveError, path_list_new }
+import core.paint { painter_new }
+import core.screen {
+    NumberMode, SIGN_COLS, Screen, Signs, Size, color_eq, gutter_width_for, no_signs, view_new,
+    window_gutter
+}
+import core.theme { theme_16, theme_dark }
+
+# ============================================================================
+# A FileStore with two files, and helpers
+# ============================================================================
+
+# Holds "src/main.ritz" (MAIN_TEXT) and "lib.ritz"; nothing else loads.
+struct TwoFiles
+    loads: i64
+
+const MAIN_TEXT: StrView = "fn main() -> i32\n    let x = 1\n    x\n"
+
+impl FileStore for TwoFiles
+    fn load(self: @&TwoFiles, path: StrView) -> Result<Vec<u8>, LoadError>
+        self.loads += 1
+        var out: Vec<u8> = vec_new<u8>()
+        if path.eq("src/main.ritz")
+            out.push_view(MAIN_TEXT)
+            return Ok(out)
+        if path.eq("lib.ritz")
+            out.push_view("pub fn f()\n")
+            return Ok(out)
+        Err(LoadError.NotFound)
+
+    fn save(self: @&TwoFiles, path: StrView, buf: @Buffer) -> Result<(), SaveError>
+        Ok(())
+
+    fn list(self: @&TwoFiles, limit: i64) -> PathList
+        var l = path_list_new()
+        l.push("src/main.ritz")
+        l.push("lib.ritz")
+        l
+
+    fn journal_recover(self: @&TwoFiles, path: StrView) -> Result<Vec<u8>, JournalError>
+        Err(JournalError.Missing)
+
+    fn journal_write(self: @&TwoFiles, path: StrView, data: [u8]) -> Result<(), JournalError>
+        Ok(())
+
+    fn journal_remove(self: @&TwoFiles, path: StrView) -> Result<(), JournalError>
+        Ok(())
+
+# Each byte of `text` a key: `\r` Enter, 0x1B Escape, else the character.
+fn keys(ed: @&Editor, text: StrView)
+    var files = TwoFiles { loads: 0 }
+    for i in 0..text.len()
+        let c = text.get(i)
+        let k = if c == '\r' then Key.Enter else if c == 0x1B then Key.Escape else Key.Char(c as u32)
+        handle_key<TwoFiles>(ed, @&files, k)
+
+# An editor on "a.c", four lines, with `typed` fed to it.
+fn on_a(typed: StrView) -> Editor
+    var ed = editor_open("a.c", span_from_strview("one\ntwo\nthree\nfour\n"))
+    keys(@&ed, typed)
+    ed
+
+fn says(ed: @Editor, want: StrView) -> bool
+    ed.message.as_view().eq(want)
+
+fn is_off(ed: @Editor) -> bool
+    match ed.debugger().state()
+        RunState.Off => true
+        _ => false
+
+fn is_running(ed: @Editor) -> bool
+    match ed.debugger().state()
+        RunState.Running => true
+        _ => false
+
+fn is_stopped(ed: @Editor) -> bool
+    match ed.debugger().state()
+        RunState.Stopped => true
+        _ => false
+
+# The exit code, while the state is Exited.
+fn exit_code(ed: @Editor) -> Option<i64>
+    match ed.debugger().state()
+        RunState.Exited(code) => Some(code)
+        _ => None
+
+# The next request is Start with `target`.
+[[test_helper]]
+fn takes_start(ed: @&Editor, target: StrView) -> bool
+    match ed.take_debug_ask()
+        Some(a) =>
+            match a
+                DebugAsk.Start(t) => t.eq(target)
+                _ => false
+        None => false
+
+[[test_helper]]
+fn takes_set(ed: @&Editor, path: StrView, line: i64) -> bool
+    match ed.take_debug_ask()
+        Some(a) =>
+            match a
+                DebugAsk.SetBreak(p, l) => p.eq(path) and l == line
+                _ => false
+        None => false
+
+[[test_helper]]
+fn takes_clear(ed: @&Editor, path: StrView, line: i64) -> bool
+    match ed.take_debug_ask()
+        Some(a) =>
+            match a
+                DebugAsk.ClearBreak(p, l) => p.eq(path) and l == line
+                _ => false
+        None => false
+
+[[test_helper]]
+fn takes_step(ed: @&Editor) -> bool
+    match ed.take_debug_ask()
+        Some(a) =>
+            match a
+                DebugAsk.Step => true
+                _ => false
+        None => false
+
+[[test_helper]]
+fn takes_continue(ed: @&Editor) -> bool
+    match ed.take_debug_ask()
+        Some(a) =>
+            match a
+                DebugAsk.Continue => true
+                _ => false
+        None => false
+
+[[test_helper]]
+fn takes_read(ed: @&Editor, expr: StrView, len: i64) -> bool
+    match ed.take_debug_ask()
+        Some(a) =>
+            match a
+                DebugAsk.ReadMemory(e, n) => e.eq(expr) and n == len
+                _ => false
+        None => false
+
+[[test_helper]]
+fn takes_stop(ed: @&Editor) -> bool
+    match ed.take_debug_ask()
+        Some(a) =>
+            match a
+                DebugAsk.Stop => true
+                _ => false
+        None => false
+
+fn nothing_asked(ed: @&Editor) -> bool
+    ed.take_debug_ask().is_none()
+
+# A session on "a.c" (Start taken) stopped at a.c:2 in `main`.
+fn stopped_on_a() -> Editor
+    var ed = on_a(":Rdb ./a.out\r")
+    var files = TwoFiles { loads: 0 }
+    let started = ed.take_debug_ask()
+    let there = debug_stopped<TwoFiles>(@&ed, @&files, StopAt { path: "a.c", line: 2, function: "main" }, "rip 0x401000\nrsp 0x7ffc")
+    ed
+
+fn location(path: StrView, line: i64) -> Location
+    Location { path: path, line: line }
+
+# ============================================================================
+# Parsing
+# ============================================================================
+
+[[test]]
+fn test_parse_command_reads_each_debugger_command() -> i32
+    assert is_debug(parse_command("Rdb ./prog --flag")), "Rdb"
+    assert is_debug(parse_command("Break")), "Break"
+    assert is_debug(parse_command("Break src/a.c:12")), "Break with a location"
+    assert is_debug(parse_command("Clear")), "Clear"
+    assert is_debug(parse_command("Step")), "Step"
+    assert is_debug(parse_command("Continue")), "Continue"
+    assert is_debug(parse_command("Inspect")), "Inspect"
+    assert is_debug(parse_command("Mem $rsp 16")), "Mem"
+    assert is_debug(parse_command("RdbStop")), "RdbStop"
+    0
+
+[[test]]
+fn test_parse_command_refuses_lowercase_and_stray_arguments() -> i32
+    assert parse_command("step").is_none(), "user commands are capitalised"
+    assert parse_command("rdb x").is_none(), "rdb"
+    assert parse_command("Step 2").is_none(), "Step takes no argument"
+    assert parse_command("Continue x").is_none(), "Continue takes no argument"
+    assert parse_command("Inspect x").is_none(), "Inspect takes no argument"
+    assert parse_command("RdbStop now").is_none(), "RdbStop takes no argument"
+    assert parse_command("Step!").is_none(), "no bang"
+    0
+
+fn is_debug(c: Option<Command>) -> bool
+    match c
+        Some(cmd) =>
+            match cmd
+                Command.Debug(_) => true
+                _ => false
+        None => false
+
+[[test]]
+fn test_parse_location_splits_at_the_last_colon() -> i32
+    match parse_location("c:/src/a.c:12")
+        Ok(at) =>
+            assert at.path.eq("c:/src/a.c"), "the path keeps its colons"
+            assert at.line == 12
+        Err(_) =>
+            assert false, "a location"
+    0
+
+[[test]]
+fn test_parse_location_refuses_what_is_not_a_location() -> i32
+    assert parse_location("a.c").is_err(), "no colon"
+    assert parse_location(":3").is_err(), "no file"
+    assert parse_location("a.c:").is_err(), "no line"
+    assert parse_location("a.c:x").is_err(), "not a number"
+    assert parse_location("a.c:0").is_err(), "lines start at 1"
+    assert parse_location("a.c:-2").is_err(), "a negative line"
+    0
+
+[[test]]
+fn test_parse_memory_takes_a_length_or_the_default() -> i32
+    match parse_memory("$rsp")
+        Ok(m) =>
+            assert m.expr.eq("$rsp")
+            assert m.len == DEFAULT_MEM_LEN
+        Err(_) =>
+            assert false, "an expression alone"
+    match parse_memory("buf 4096")
+        Ok(m) =>
+            assert m.expr.eq("buf")
+            assert m.len == MAX_MEM_LEN
+        Err(_) =>
+            assert false, "the largest length"
+    0
+
+[[test]]
+fn test_parse_memory_refuses_a_bad_length_or_no_expression() -> i32
+    assert parse_memory("  ").is_err(), "no expression"
+    assert parse_memory("buf 0").is_err(), "zero bytes"
+    assert parse_memory("buf 4097").is_err(), "past MAX_MEM_LEN"
+    assert parse_memory("buf ten").is_err(), "not a number"
+    0
+
+# ============================================================================
+# Commands and the requests they queue
+# ============================================================================
+
+[[test]]
+fn test_rdb_starts_a_session_and_queues_start() -> i32
+    var ed = on_a(":Rdb ./a.out arg\r")
+    assert is_running(@ed), "a session is open"
+    assert says(@ed, "rdb: starting ./a.out arg")
+    assert takes_start(@&ed, "./a.out arg")
+    assert nothing_asked(@&ed)
+    0
+
+[[test]]
+fn test_rdb_without_a_target_says_so() -> i32
+    var ed = on_a(":Rdb\r")
+    assert is_off(@ed)
+    assert says(@ed, "rdb: no target (:Rdb {target})")
+    assert nothing_asked(@&ed)
+    0
+
+[[test]]
+fn test_rdb_in_a_session_says_one_is_open() -> i32
+    var ed = on_a(":Rdb ./a.out\r:Rdb ./b.out\r")
+    assert says(@ed, "rdb: a session is open (:RdbStop ends it)")
+    assert takes_start(@&ed, "./a.out")
+    assert nothing_asked(@&ed), "no second Start"
+    0
+
+[[test]]
+fn test_step_and_continue_without_a_session_say_so() -> i32
+    var ed = on_a(":Step\r")
+    assert says(@ed, "rdb: no session (:Rdb {target})")
+    keys(@&ed, ":Continue\r")
+    assert says(@ed, "rdb: no session (:Rdb {target})")
+    keys(@&ed, ":Mem $rsp\r")
+    assert says(@ed, "rdb: no session (:Rdb {target})")
+    assert nothing_asked(@&ed)
+    0
+
+[[test]]
+fn test_step_while_running_says_the_program_runs() -> i32
+    var ed = on_a(":Rdb ./a.out\r:Step\r")
+    assert says(@ed, "rdb: the program is running")
+    assert takes_start(@&ed, "./a.out")
+    assert nothing_asked(@&ed), "no Step queued"
+    0
+
+[[test]]
+fn test_step_when_stopped_queues_step_and_runs() -> i32
+    var ed = stopped_on_a()
+    keys(@&ed, ":Step\r")
+    assert takes_step(@&ed)
+    assert is_running(@ed)
+    assert ed.debugger().stopped_at().is_none(), "the stop is gone until the next report"
+    0
+
+[[test]]
+fn test_continue_when_stopped_queues_continue() -> i32
+    var ed = stopped_on_a()
+    keys(@&ed, ":Continue\r")
+    assert takes_continue(@&ed)
+    assert is_running(@ed)
+    0
+
+[[test]]
+fn test_step_after_the_program_exited_says_its_code() -> i32
+    var ed = on_a(":Rdb ./a.out\r")
+    ed.debug_exited(3)
+    assert says(@ed, "rdb: the program exited with code 3")
+    assert exit_code(@ed).unwrap_or(-1) == 3
+    keys(@&ed, ":Step\r")
+    assert says(@ed, "rdb: the program exited with code 3 (:Rdb {target} runs it again)")
+    0
+
+[[test]]
+fn test_break_toggles_the_cursor_line_and_only_records_while_off() -> i32
+    var ed = on_a("j:Break\r")
+    assert says(@ed, "rdb: breakpoint at a.c:2")
+    assert ed.debugger().has_break(location("a.c", 2)), "the cursor's line, 1-based"
+    assert ed.debugger().breaks().len == 1
+    assert nothing_asked(@&ed), "no session: only recorded"
+    keys(@&ed, ":Break\r")
+    assert says(@ed, "rdb: cleared a.c:2")
+    assert ed.debugger().breaks().len == 0
+    assert nothing_asked(@&ed)
+    0
+
+[[test]]
+fn test_breaks_recorded_before_rdb_are_listed_for_start() -> i32
+    var ed = on_a(":Break\rjj:Break\r:Rdb ./a.out\r")
+    let bs = ed.debugger().breaks()
+    assert bs.len == 2
+    assert bs[0].path.eq("a.c") and bs[0].line == 1
+    assert bs[1].path.eq("a.c") and bs[1].line == 3
+    assert takes_start(@&ed, "./a.out")
+    assert nothing_asked(@&ed), "the platform sends breaks() with Start"
+    0
+
+[[test]]
+fn test_break_in_a_session_queues_set_and_clear() -> i32
+    var ed = on_a(":Rdb ./a.out\r")
+    assert takes_start(@&ed, "./a.out")
+    keys(@&ed, "jj:Break\r:Break\r")
+    assert takes_set(@&ed, "a.c", 3)
+    assert takes_clear(@&ed, "a.c", 3)
+    assert nothing_asked(@&ed)
+    0
+
+[[test]]
+fn test_break_with_a_location_sets_that_line_once() -> i32
+    var ed = on_a(":Rdb ./a.out\r")
+    assert takes_start(@&ed, "./a.out")
+    keys(@&ed, ":Break lib.ritz:7\r:Break lib.ritz:7\r")
+    assert says(@ed, "rdb: breakpoint at lib.ritz:7")
+    assert ed.debugger().breaks().len == 1, "an explicit location sets, never toggles"
+    assert takes_set(@&ed, "lib.ritz", 7)
+    assert nothing_asked(@&ed)
+    0
+
+[[test]]
+fn test_break_with_a_bad_location_says_so() -> i32
+    var ed = on_a(":Break lib.ritz\r")
+    assert says(@ed, "rdb: not a {file}:{line}: lib.ritz")
+    keys(@&ed, ":Break lib.ritz:0\r")
+    assert says(@ed, "rdb: not a {file}:{line}: lib.ritz:0")
+    assert ed.debugger().breaks().len == 0
+    0
+
+[[test]]
+fn test_break_in_a_buffer_with_no_file_says_so() -> i32
+    var ed = editor_new()
+    keys(@&ed, ":Break\r")
+    assert says(@ed, "rdb: the buffer has no file name")
+    keys(@&ed, ":Clear\r")
+    assert says(@ed, "rdb: the buffer has no file name")
+    0
+
+[[test]]
+fn test_clear_removes_the_cursor_line_breakpoint() -> i32
+    var ed = on_a("j:Break\r:Rdb ./a.out\r")
+    assert takes_start(@&ed, "./a.out")
+    keys(@&ed, ":Clear\r")
+    assert says(@ed, "rdb: cleared a.c:2")
+    assert ed.debugger().breaks().len == 0
+    assert takes_clear(@&ed, "a.c", 2)
+    0
+
+[[test]]
+fn test_clear_with_a_location_removes_that_breakpoint() -> i32
+    var ed = on_a(":Break lib.ritz:7\r:Clear lib.ritz:7\r")
+    assert says(@ed, "rdb: cleared lib.ritz:7")
+    assert ed.debugger().breaks().len == 0
+    0
+
+[[test]]
+fn test_clear_where_there_is_no_breakpoint_says_so() -> i32
+    var ed = on_a(":Clear\r")
+    assert says(@ed, "rdb: no breakpoint there")
+    keys(@&ed, ":Clear a.c:x\r")
+    assert says(@ed, "rdb: not a {file}:{line}: a.c:x")
+    0
+
+[[test]]
+fn test_mem_when_stopped_queues_a_read() -> i32
+    var ed = stopped_on_a()
+    keys(@&ed, ":Mem $rsp\r:Mem buf 16\r")
+    assert takes_read(@&ed, "$rsp", DEFAULT_MEM_LEN)
+    assert takes_read(@&ed, "buf", 16)
+    assert is_stopped(@ed), "a read leaves the program stopped"
+    0
+
+[[test]]
+fn test_mem_with_no_expression_or_a_bad_length_says_so() -> i32
+    var ed = stopped_on_a()
+    keys(@&ed, ":Mem\r")
+    assert says(@ed, "rdb: no expression (:Mem {expr} [{len}])")
+    keys(@&ed, ":Mem buf 0\r")
+    assert says(@ed, "rdb: not a length from 1 to 4096: 0")
+    assert nothing_asked(@&ed)
+    0
+
+[[test]]
+fn test_rdbstop_ends_the_session_and_queues_stop() -> i32
+    var ed = stopped_on_a()
+    keys(@&ed, ":RdbStop\r")
+    assert says(@ed, "rdb: session ended")
+    assert is_off(@ed)
+    assert ed.debugger().stopped_at().is_none()
+    assert takes_stop(@&ed)
+    0
+
+[[test]]
+fn test_rdbstop_after_exit_ends_the_session() -> i32
+    var ed = on_a(":Rdb ./a.out\r")
+    assert takes_start(@&ed, "./a.out")
+    ed.debug_exited(0)
+    keys(@&ed, ":RdbStop\r")
+    assert is_off(@ed)
+    assert takes_stop(@&ed)
+    0
+
+[[test]]
+fn test_rdbstop_without_a_session_says_so() -> i32
+    var ed = on_a(":RdbStop\r")
+    assert says(@ed, "rdb: no session (:Rdb {target})")
+    assert nothing_asked(@&ed)
+    0
+
+[[test]]
+fn test_inspect_toggles_the_pane() -> i32
+    var ed = on_a(":Inspect\r")
+    assert ed.debugger().pane_shown()
+    assert ed.inspect_cols() > 0
+    keys(@&ed, ":Inspect\r")
+    assert not ed.debugger().pane_shown()
+    assert ed.inspect_cols() == 0
+    0
+
+[[test]]
+fn test_debug_errors_describe_themselves() -> i32
+    let busy = DebugError.Busy.describe()
+    assert busy.eq("rdb: the program is running")
+    let bad = DebugError.BadLength("x").describe()
+    assert bad.eq("rdb: not a length from 1 to 4096: x")
+    0
+
+# ============================================================================
+# The platform's reports
+# ============================================================================
+
+[[test]]
+fn test_debug_stopped_in_this_file_moves_the_cursor_there() -> i32
+    var ed = stopped_on_a()
+    assert is_stopped(@ed)
+    assert ed.cursor.line == 1, "line 2, 1-based, is Pos line 1"
+    assert says(@ed, "rdb: stopped in main at a.c:2")
+    match ed.debugger().stopped_at()
+        Some(s) =>
+            assert s.path.eq("a.c")
+            assert s.line == 2
+            assert s.function.eq("main")
+        None =>
+            assert false, "stopped"
+    0
+
+[[test]]
+fn test_debug_stopped_fills_and_shows_the_inspect_pane() -> i32
+    let ed = stopped_on_a()
+    assert ed.debugger().pane_shown(), "a stop shows the pane"
+    assert ed.debugger().inspect_count() == 2
+    assert ed.debugger().inspect_line(0).eq("rip 0x401000")
+    assert ed.debugger().inspect_line(1).eq("rsp 0x7ffc")
+    assert ed.debugger().inspect_line(2).eq(""), "past the last"
+    0
+
+[[test]]
+fn test_debug_stopped_in_another_file_opens_it() -> i32
+    var ed = on_a(":Rdb ./a.out\r")
+    var files = TwoFiles { loads: 0 }
+    let there = debug_stopped<TwoFiles>(@&ed, @&files, StopAt { path: "src/main.ritz", line: 2, function: "main" }, "")
+    assert there
+    assert ed.path().eq("src/main.ritz")
+    assert files.loads == 1
+    assert ed.cursor.line == 1
+    assert ed.cursor.col == 4, "the line's first non-blank"
+    0
+
+[[test]]
+fn test_debug_stopped_in_a_missing_file_still_notes_the_stop() -> i32
+    var ed = on_a(":Rdb ./a.out\r")
+    var files = TwoFiles { loads: 0 }
+    let there = debug_stopped<TwoFiles>(@&ed, @&files, StopAt { path: "gone.c", line: 9, function: "f" }, "")
+    assert not there
+    assert ed.path().eq("a.c"), "the buffer stays"
+    assert is_stopped(@ed)
+    assert ed.debugger().stop_line_in("gone.c").unwrap_or(0) == 9
+    0
+
+[[test]]
+fn test_debug_running_clears_the_stop() -> i32
+    var ed = stopped_on_a()
+    ed.debug_running()
+    assert is_running(@ed)
+    assert ed.debugger().stop_line_in("a.c").is_none()
+    0
+
+[[test]]
+fn test_debug_inspect_replaces_the_pane_lines() -> i32
+    var ed = stopped_on_a()
+    ed.debug_inspect("0x0000: 00 01 02 03\n0x0004: 04 05 06 07\n")
+    assert ed.debugger().inspect_count() == 2, "a trailing newline ends the last line"
+    assert ed.debugger().inspect_line(1).eq("0x0004: 04 05 06 07")
+    0
+
+[[test]]
+fn test_debug_failed_says_why_and_keeps_the_session() -> i32
+    var ed = stopped_on_a()
+    ed.debug_failed("rdb: no symbol buf")
+    assert says(@ed, "rdb: no symbol buf")
+    assert is_stopped(@ed)
+    0
+
+[[test]]
+fn test_debug_ended_closes_the_session() -> i32
+    var ed = on_a(":Rdb ./missing\r")
+    ed.debug_ended("rdb: cannot run ./missing")
+    assert says(@ed, "rdb: cannot run ./missing")
+    assert is_off(@ed)
+    keys(@&ed, ":Rdb ./a.out\r")
+    assert is_running(@ed), "a new session can start"
+    0
+
+[[test]]
+fn test_debug_started_says_it_runs() -> i32
+    var ed = on_a(":Rdb ./a.out\r")
+    ed.debug_started()
+    assert says(@ed, "rdb: running")
+    assert is_running(@ed)
+    0
+
+# ============================================================================
+# The frame
+# ============================================================================
+
+fn size(rows: i32, cols: i32) -> Size
+    Size { rows: rows, cols: cols }
+
+[[test]]
+fn test_no_sign_column_without_marks() -> i32
+    var ed = on_a("")
+    var p = painter_new(size(6, 30))
+    var out = term_out()
+    p.compose(@&ed, "", "", @&out)
+    assert p.screen.row_text(0).as_view().starts_with("  1 one")
+    0
+
+[[test]]
+fn test_sign_column_marks_a_breakpoint_line() -> i32
+    var ed = on_a("j:Break\r")
+    var p = painter_new(size(6, 30))
+    var out = term_out()
+    p.compose(@&ed, "", "", @&out)
+    assert p.screen.row_text(0).as_view().starts_with("    1 one"), "a blank sign"
+    assert p.screen.row_text(1).as_view().starts_with("●   2 two")
+    assert p.screen.cursor_col() == 6, "past the sign column and the numbers"
+    0
+
+[[test]]
+fn test_sign_column_only_in_the_file_with_marks() -> i32
+    var ed = on_a(":Break lib.ritz:1\r")
+    var p = painter_new(size(6, 30))
+    var out = term_out()
+    p.compose(@&ed, "", "", @&out)
+    assert p.screen.row_text(0).as_view().starts_with("  1 one")
+    0
+
+[[test]]
+fn test_stop_sign_wins_over_a_breakpoint() -> i32
+    var ed = on_a("j:Break\r:Rdb ./a.out\r")
+    var files = TwoFiles { loads: 0 }
+    let there = debug_stopped<TwoFiles>(@&ed, @&files, StopAt { path: "a.c", line: 2, function: "main" }, "")
+    keys(@&ed, ":Inspect\r")
+    var p = painter_new(size(6, 30))
+    var out = term_out()
+    p.compose(@&ed, "", "", @&out)
+    assert p.screen.row_text(1).as_view().starts_with("▶   2 two")
+    0
+
+[[test]]
+fn test_stop_line_has_the_stop_background_across_the_window() -> i32
+    var ed = stopped_on_a()
+    keys(@&ed, ":Inspect\r")
+    var p = painter_new(size(6, 30))
+    var out = term_out()
+    p.compose(@&ed, "", "", @&out)
+    let stop_bg = theme_16(theme_dark()).stop_bg
+    assert color_eq(p.screen.cell(1, 0).style.bg, stop_bg), "the sign column"
+    assert color_eq(p.screen.cell(1, 6).style.bg, stop_bg), "the text"
+    assert color_eq(p.screen.cell(1, 29).style.bg, stop_bg), "the last column"
+    assert color_eq(p.screen.cell(0, 6).style.bg, Color.Default), "another line"
+    0
+
+[[test]]
+fn test_stop_line_has_the_stop_background_when_wrapped() -> i32
+    var ed = stopped_on_a()
+    keys(@&ed, ":Inspect\r:set wrap\r")
+    var p = painter_new(size(6, 30))
+    var out = term_out()
+    p.compose(@&ed, "", "", @&out)
+    assert p.screen.row_text(1).as_view().starts_with("▶   2 two")
+    assert color_eq(p.screen.cell(1, 29).style.bg, theme_16(theme_dark()).stop_bg)
+    0
+
+[[test]]
+fn test_inspect_pane_draws_right_of_the_windows() -> i32
+    var ed = stopped_on_a()
+    var p = painter_new(size(6, 60))
+    var out = term_out()
+    p.compose(@&ed, "", "", @&out)
+    let pane = ed.inspect_cols()
+    assert pane == 20, "a third of 60"
+    let col = 60 - pane
+    assert p.screen.cell(0, col - 1).ch == '|' as u32, "a bar before the pane"
+    assert cells_read(@p.screen, 0, col, "rdb: stopped in main"), "the title"
+    assert cells_read(@p.screen, 1, col, "rip 0x401000"), "the first line, beside the stop's sign"
+    assert cells_read(@p.screen, 2, col, "rsp 0x7ffc"), "the second line"
+    0
+
+# True when row `r` of `screen` reads `text` from column `col`, cell by
+# cell: a row's text is UTF-8, so a byte offset into it is not a column.
+fn cells_read(screen: @Screen, r: i64, col: i64, text: StrView) -> bool
+    for i in 0..text.len
+        if screen.cell(r, col + i).ch != text.get(i) as u32
+            return false
+    true
+
+[[test]]
+fn test_inspect_pane_narrows_the_windows() -> i32
+    var ed = on_a(":Inspect\r")
+    ed.resize(size(6, 60))
+    let t = ed.tiling()
+    match t.rect_of(t.wins.get(0).win)
+        Some(r) =>
+            assert r.col == 0
+            assert r.cols == 39, "60 less the pane and its bar"
+        None =>
+            assert false, "one window"
+    0
+
+# ============================================================================
+# The pieces the editor and the painter read
+# ============================================================================
+
+[[test]]
+fn test_a_new_debugger_is_off_with_nothing_set() -> i32
+    let dbg = debugger_new()
+    let off: bool = match dbg.state()
+        RunState.Off => true
+        _ => false
+    assert off, "a new debugger has no session"
+    assert dbg.breaks().len == 0
+    assert dbg.inspect_count() == 0
+    assert not dbg.marks_file("a.c"), "nothing set: no sign column"
+    0
+
+[[test]]
+fn test_break_lines_in_lists_one_files_lines_in_the_order_set() -> i32
+    var dbg = debugger_new()
+    let here = location("a.c", 1)
+    assert dbg.run(DebugCommand.Break("a.c:3"), here).is_ok()
+    assert dbg.run(DebugCommand.Break("b.c:7"), here).is_ok()
+    assert dbg.run(DebugCommand.Break("a.c:1"), here).is_ok()
+    let lines = dbg.break_lines_in("a.c")
+    assert lines.len() == 2, "b.c's breakpoint is not a.c's"
+    assert lines[0] == 3 and lines[1] == 1, "in the order set"
+    assert dbg.break_lines_in("c.c").len() == 0
+    0
+
+[[test]]
+fn test_marks_file_is_true_only_for_a_file_with_a_breakpoint() -> i32
+    var dbg = debugger_new()
+    assert dbg.run(DebugCommand.Break("a.c:2"), location("a.c", 1)).is_ok()
+    assert dbg.marks_file("a.c")
+    assert not dbg.marks_file("b.c")
+    0
+
+[[test]]
+fn test_set_inspect_splits_lines_and_replaces_the_pane() -> i32
+    var dbg = debugger_new()
+    dbg.set_inspect("rip 0x401000\nrsp 0x7ff0\n")
+    assert dbg.inspect_count() == 2, "a trailing newline ends the last line"
+    assert dbg.inspect_line(0).eq("rip 0x401000")
+    assert dbg.inspect_line(1).eq("rsp 0x7ff0")
+    dbg.set_inspect("#0 main")
+    assert dbg.inspect_count() == 1, "the old text is gone"
+    assert dbg.inspect_line(0).eq("#0 main"), "a last line with no newline is kept"
+    0
+
+[[test]]
+fn test_window_gutter_adds_the_sign_column_only_with_marks() -> i32
+    let view = view_new()
+    let numbers = gutter_width_for(4, 80, 0, NumberMode.Absolute)
+    assert window_gutter(4, 80, @view, @no_signs()) == numbers
+    let lines: [1]i64 = [2]
+    let marked = Signs { breaks: @lines, stop: None }
+    let with_signs = SIGN_COLS + gutter_width_for(4, 80 - SIGN_COLS, 0, NumberMode.Absolute)
+    assert window_gutter(4, 80, @view, @marked) == with_signs
+    assert window_gutter(4, SIGN_COLS, @view, @marked) == 0, "no room past the signs: no gutter"
+    0
+
+[[test]]
+fn test_debug_command_acts_at_the_cursor_and_says_the_error() -> i32
+    var ed = on_a("jj")
+    ed.debug_command(DebugCommand.Break(""))
+    assert ed.debugger().has_break(location("a.c", 3)), "the cursor's line, 1-based"
+    assert says(@ed, "rdb: breakpoint at a.c:3")
+    ed.debug_command(DebugCommand.Step)
+    assert says(@ed, "rdb: no session (:Rdb {target})"), "no session to step"
+    0
