@@ -1,0 +1,213 @@
+# test/test_fde_image.ritz - E1.5: a Goliath image behind the crypt layer.
+#
+# The crypt block layer wraps a device the way kfs will: Goliath writes
+# plaintext sectors and the layer encrypts each one under its payload LBA,
+# leaving the two 64 KiB headers in the clear. An attacker at rest who
+# copies or reorders a ciphertext sector makes it decrypt under another
+# LBA's nonce, and Goliath 1's content hashes report the image as
+# CorruptBlob. The geometry case shows a device without room for a payload
+# is refused before any key is installed.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.span { Span, span_from_ptr }
+import goliath.hosted { memory_store_new }
+import goliath.blob_store { MemoryBlobStore, memory_store_free }
+import goliath.block_store { BlockDevice, block_store_save, block_store_load }
+import goliath.namespace { Namespace, namespace_new, namespace_write }
+import goliath.error { ErrorCode }
+import fs.crypt_block
+
+const SECTOR_BYTES: u32 = 512
+const SECTOR: i64 = 512
+# Enough payload for Goliath's two slot headers, the image and a second
+# generation's room.
+const PAYLOAD_SECTORS: u64 = 64
+# The first image sector's payload LBA: Goliath's slot headers are 0 and 1.
+const FIRST_IMAGE_LBA: u64 = 2
+
+# ---------------------------------------------------------------------------
+# RAM disk behind the same BlockDevice the storage driver fills in
+# ---------------------------------------------------------------------------
+
+struct RamDisk
+    data: Vec<u8>
+    sectors: u64
+
+fn ram_read(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
+    let disk: *RamDisk = dev as *RamDisk
+    if lba + count as u64 > disk.sectors or lba + count as u64 < lba
+        return -5
+    let at: i64 = (lba * SECTOR_BYTES as u64) as i64
+    let src: [u8] = disk.data[at..at + count as i64 * SECTOR]
+    let dst: [u8] = span_from_ptr<u8>(buf, src.len)
+    dst.copy_from(src)
+    0
+
+fn ram_write(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
+    let disk: *RamDisk = dev as *RamDisk
+    if lba + count as u64 > disk.sectors or lba + count as u64 < lba
+        return -5
+    let at: i64 = (lba * SECTOR_BYTES as u64) as i64
+    let dst: [u8] = disk.data[at..at + count as i64 * SECTOR]
+    let src: [u8] = span_from_ptr<u8>(buf, dst.len)
+    dst.copy_from(src)
+    0
+
+fn ram_flush(dev: *u8) -> i32
+    0
+
+fn ram_new(sectors: u64) -> RamDisk
+    let bytes: i64 = (sectors * SECTOR_BYTES as u64) as i64
+    RamDisk { data: vec_zeroed<u8>(bytes), sectors: sectors }
+
+fn ram_device(disk: *RamDisk) -> BlockDevice
+    BlockDevice {
+        dev: disk as *u8,
+        sectors: disk.sectors,
+        read: ram_read,
+        write: ram_write,
+        flush: ram_flush,
+    }
+
+fn ram_free(disk: *RamDisk)
+    disk.data.deinit()
+
+# ---------------------------------------------------------------------------
+# The test volume
+# ---------------------------------------------------------------------------
+
+fn test_key(out: *u8)
+    for i in 0..32
+        out[i] = 0x40 +% i as u8
+
+fn test_volume(out: *u8)
+    out[0] = 9
+    out[1] = 8
+    out[2] = 7
+    out[3] = 6
+
+# A payload of `payload` sectors beside the two 64 KiB headers.
+fn test_disk(payload: u64) -> RamDisk
+    let header: u64 = CRYPT_HEADER_BYTES / SECTOR_BYTES as u64
+    ram_new(header * 2 + payload)
+
+fn attach_test_key(disk: *RamDisk, crypt: *CryptDevice) -> bool
+    var key: [32]u8
+    var volume: [4]u8
+    test_key(@key[0])
+    test_volume(@volume[0])
+    match crypt_attach(crypt, ram_device(disk), CIPHER_CHACHA20, @key, @volume, SECTOR_BYTES)
+        Ok(_) => true
+        Err(_) => false
+
+# A Goliath namespace saved through `crypt`: 2 KiB of content, so the image
+# spans more than one payload sector.
+fn save_image(crypt: *CryptDevice) -> bool
+    var store: MemoryBlobStore = memory_store_new()
+    var tree: Namespace = namespace_new(@store)
+    var content: Vec<u8> = vec_zeroed<u8>(2048)
+    for i in 0..2048
+        content.set(i, (i * 7 + 3) as u8)
+    let data: Span<u8> = content[0..2048]
+    let wrote: ErrorCode = namespace_write(@tree, "/secret", @data)
+    var device: BlockDevice = crypt.block_device()
+    let saved: ErrorCode = block_store_save(@device, @tree)
+    memory_store_free(@store)
+    wrote == ErrorCode.Ok and saved == ErrorCode.Ok
+
+fn load_image(crypt: *CryptDevice) -> ErrorCode
+    var device: BlockDevice = crypt.block_device()
+    var store: MemoryBlobStore = memory_store_new()
+    var tree: Namespace
+    let result: ErrorCode = block_store_load(@device, @store, @tree)
+    memory_store_free(@store)
+    result
+
+# The raw byte where payload LBA `lba` starts: the two header regions are
+# not payload, so a payload sector sits `header_sectors` further in.
+fn payload_offset(lba: u64) -> i64
+    let header: u64 = CRYPT_HEADER_BYTES / SECTOR_BYTES as u64
+    ((header + lba) * SECTOR_BYTES as u64) as i64
+
+# Copy one ciphertext sector over another, as an attacker at rest would.
+fn copy_sector(disk: *RamDisk, from: u64, to: u64)
+    let src: i64 = payload_offset(from)
+    let dst: i64 = payload_offset(to)
+    for i in 0..SECTOR
+        disk.data.set(dst + i, disk.data.get(src + i))
+
+# Exchange two ciphertext sectors.
+fn swap_sectors(disk: *RamDisk, a: u64, b: u64)
+    let first: i64 = payload_offset(a)
+    let second: i64 = payload_offset(b)
+    for i in 0..SECTOR
+        let at_first: u8 = disk.data.get(first + i)
+        disk.data.set(first + i, disk.data.get(second + i))
+        disk.data.set(second + i, at_first)
+
+# ============================================================================
+# Geometry
+# ============================================================================
+
+# A device with room for the two headers and no payload is refused with the
+# size it named, before a key is scheduled.
+[[test]]
+fn test_fde_attach_refuses_a_device_truncated_below_the_payload() -> i32
+    let header: u64 = CRYPT_HEADER_BYTES / SECTOR_BYTES as u64
+    var disk: RamDisk = ram_new(header * 2)
+    var crypt: CryptDevice
+    var key: [32]u8
+    var volume: [4]u8
+    test_key(@key[0])
+    test_volume(@volume[0])
+    var attached: bool = false
+    var named: bool = false
+    match crypt_attach(@crypt, ram_device(@disk), CIPHER_CHACHA20, @key, @volume, SECTOR_BYTES)
+        Ok(_) =>
+            attached = true
+        Err(e) =>
+            match e
+                CryptError.DeviceTooSmall(sectors) =>
+                    assert sectors == header * 2, "the refused size is named"
+                    named = true
+                _ =>
+                    pass
+    ram_free(@disk)
+    assert not attached, "a header-only device cannot attach"
+    assert named, "the refusal is DeviceTooSmall"
+    0
+
+# ============================================================================
+# Integrity through Goliath 1
+# ============================================================================
+
+# The image loads untouched. Copying one ciphertext sector to another
+# payload LBA decrypts it under the destination's nonce, and Goliath's blob
+# hashes report CorruptBlob rather than returning damaged content.
+[[test]]
+fn test_fde_copied_sector_fails_the_goliath_hash() -> i32
+    var disk: RamDisk = test_disk(PAYLOAD_SECTORS)
+    var crypt: CryptDevice
+    assert attach_test_key(@disk, @crypt), "the test volume attaches"
+    assert save_image(@crypt), "the image is saved through the crypt layer"
+    assert load_image(@crypt) == ErrorCode.Ok, "the untouched image loads"
+    copy_sector(@disk, FIRST_IMAGE_LBA, FIRST_IMAGE_LBA + 1)
+    let damaged: ErrorCode = load_image(@crypt)
+    ram_free(@disk)
+    assert damaged == ErrorCode.CorruptBlob, "a copied ciphertext sector is corruption"
+    0
+
+# Reordering two ciphertext sectors has the same outcome: both decrypt to
+# the wrong plaintext and the image no longer matches its hashes.
+[[test]]
+fn test_fde_reordered_sectors_fail_the_goliath_hash() -> i32
+    var disk: RamDisk = test_disk(PAYLOAD_SECTORS)
+    var crypt: CryptDevice
+    assert attach_test_key(@disk, @crypt), "the test volume attaches"
+    assert save_image(@crypt), "the image is saved through the crypt layer"
+    assert load_image(@crypt) == ErrorCode.Ok, "the untouched image loads"
+    swap_sectors(@disk, FIRST_IMAGE_LBA, FIRST_IMAGE_LBA + 1)
+    let damaged: ErrorCode = load_image(@crypt)
+    ram_free(@disk)
+    assert damaged == ErrorCode.CorruptBlob, "reordered ciphertext sectors are corruption"
+    0
