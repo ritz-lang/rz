@@ -11,9 +11,10 @@ directions and restate no list:
     exactly once, or is `ship = false` with a reason, or sits in a fixture
     workspace;
   * shipped or expected but not built: every /bin/NAME and /test/NAME that
-    init, the shell session, the dev-box smoke or a boot script names is
-    planned; no path has two owners; nothing is in both /bin and /test; the
-    staged directories hold exactly the plan;
+    init, the shell session, the dev-box smoke or a boot script requires is
+    planned (a path a boot script probes inside an `if` may be absent, and it
+    prints SKIP); no path has two owners; nothing is in both /bin and /test;
+    the staged directories hold exactly the plan;
   * the planner, against a fake workspace: a new Harland bin ships with no
     other edit, and each plan error stops the build before anything runs;
   * every consumer stages through the planner and keeps no list of its own;
@@ -122,22 +123,38 @@ def _harland_bins(path: Path) -> list[str]:
             if b.get("target_os") == indium_build.TARGET_OS]
 
 
+# A shell test on one line (`[ -f "$INITRAMFS_BIN/x.elf" ]`). Inside an
+# `if`, the script branches on the file and can print SKIP, so the path is a
+# capability probe, not a requirement (#5559's M1.5 prism gate names
+# prismd/prismterm while #5557/#5558 build them). A bare `[ -f x ] || {
+# exit 1; }` is still a requirement: only an `if` condition is stripped.
+_TEST_EXPR = re.compile(r"\[[^\]]*\]")
+_IF_TEST = re.compile(r"^\s*(?:el)?if\s+\[")
+
+GUEST_PATH = r'"/(bin|test)/([A-Za-z0-9_.-]+)"'
+BOOT_PATH = r"\$\{?INITRAMFS_(BIN|TEST)\}?/([A-Za-z0-9_.-]+)\.elf"
+
+
 def _named(sources, pattern: str) -> dict[str, set[str]]:
-    """Each image directory's names `pattern` finds, keyed /bin and /test."""
+    """Each image directory's names `pattern` finds, keyed /bin and /test,
+    counting only references outside an `if` test (see `_TEST_EXPR`)."""
     names: dict[str, set[str]] = {"/bin": set(), "/test": set()}
     for src in sources:
-        for d, name in re.findall(pattern, src.read_text()):
-            if not name.endswith(LINK_INPUT_SUFFIXES):
-                names[f"/{d.lower()}"].add(name)
+        for line in src.read_text().splitlines():
+            if _IF_TEST.match(line):
+                line = _TEST_EXPR.sub("", line)
+            for d, name in re.findall(pattern, line):
+                if not name.endswith(LINK_INPUT_SUFFIXES):
+                    names[f"/{d.lower()}"].add(name)
     return names
 
 
 def guest_names() -> dict[str, set[str]]:
-    return _named(GUEST_SOURCES, r'"/(bin|test)/([A-Za-z0-9_.-]+)"')
+    return _named(GUEST_SOURCES, GUEST_PATH)
 
 
 def boot_names() -> dict[str, set[str]]:
-    return _named(BOOT_SOURCES, r"\$\{?INITRAMFS_(BIN|TEST)\}?/([A-Za-z0-9_.-]+)\.elf")
+    return _named(BOOT_SOURCES, BOOT_PATH)
 
 
 # --- built but not shipped ---------------------------------------------------
@@ -192,6 +209,20 @@ def test_every_indium_table_is_on_a_harland_bin():
 
 
 # --- shipped or expected but not built ---------------------------------------
+
+
+def test_a_path_inside_a_shell_test_is_a_probe_not_a_requirement(tmp_path):
+    """#5559's M1.5 gate names prismd/prismterm only inside an
+    `if [ -f ... ]` probe while #5557/#5558 build them, so those must not be
+    demanded of the image: a boot script that can skip a phase names an
+    optional path. A bare `[ -f ... ] || exit 1` stays a requirement."""
+    script = tmp_path / "gate.sh"
+    script.write_text(
+        'if [ -f "$INITRAMFS_BIN/future.elf" ]; then echo waiting; fi\n'
+        'exec "$INITRAMFS_BIN/now.elf"\n'
+        '[ -f "$INITRAMFS_TEST/required.elf" ] || { exit 1; }\n')
+    assert _named([script], BOOT_PATH) == {
+        "/bin": {"now"}, "/test": {"required"}}
 
 
 @pytest.mark.parametrize("source", ["guest", "boot"])
