@@ -1,0 +1,395 @@
+# The session broker: the only process that starts a user-session program.
+#
+# `prism-session` owns CAP_SPAWN. It reads the app registry, starts each
+# process with a capability bundle minted from that registry, asks prismd
+# over the broker channel for the child's display connection, and tracks
+# what it started. When a child exits it revokes the display connection it
+# had and reaps the child; a logout terminates and revokes every child.
+#
+# It never maps the frame, reads input or holds CAP_DISPLAY. The display
+# peer is behind `BrokerIo` so the supervisor is host-testable: the tests
+# drive a mock peer and a mock spawner, and the Harland implementation is
+# `broker.io`.
+#
+# Order on teardown is revoke, kill, reap. Revoking first means the child
+# cannot draw after the broker has decided it is gone; the reap then takes
+# the exit status. A child that already died is still reaped: `terminate`
+# treats Err(Srch) from kill and Err(Child) from reap as the postcondition.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_empty, span_from_ptr }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import broker.bundle { Bundle, DisplayAccess, bundle_for }
+import broker.registry { AppEntry, Registry }
+import broker.request {
+    ControlRequest, RequestError, parse_control_request,
+}
+
+# The terminal client the broker starts for a terminal app; it owns the pty.
+const TERMINAL_PROGRAM: StrView = "/bin/prismterm"
+# The processes a user session is made of, in start order: the WM first so
+# the surfaces it lays out have a manager when they map, then the terminal,
+# then the launcher.
+const SESSION_APPS: [3]StrView = ["prism-wm", "prismterm", "prism-launcher"]
+# The app that runs before authentication and after the last session process
+# exits. The supervisor compares a child's id with this too.
+pub const GREETER_APP: StrView = "prism-greeter"
+
+# What the broker cannot do by itself: start and stop processes, and ask
+# prismd for a child's display connection. A host test supplies a mock; the
+# Harland process supplies `broker.io`.
+pub trait BrokerIo
+    # Start `program` with `args` (argv[1..]); Ok is its pid.
+    fn spawn(self: @&Self, program: StrView, args: Span<StrView>) -> Result<i32, Errno>
+    # Ask prismd to give `pid` a connection and its buffers. Ok is the
+    # connection id the broker revokes later.
+    fn connect_display(self: @&Self, pid: i32, access: @DisplayAccess) -> Result<i64, Errno>
+    # Withdraw a connection granted by `connect_display`.
+    fn revoke_display(self: @&Self, connection: i64) -> Result<(), Errno>
+    # Asynchronously stop a child.
+    fn kill(self: @&Self, pid: i32) -> Result<(), Errno>
+    # Collect a child's exit status.
+    fn reap(self: @&Self, pid: i32) -> Result<(), Errno>
+    # The pid of a started child that has exited, or None. Never blocks.
+    fn poll_exit(self: @&Self) -> Option<i32>
+
+# Why a control request did not start a process.
+pub enum LaunchError
+    Unauthorized                 # the sender holds no control endpoint
+    BadRequest(RequestError)
+    UnknownApp(String)           # the id is not in the registry
+    NoHandler(String)            # no registered app accepts the path
+    Spawn(Errno)
+    Connect(Errno)               # prismd refused or could not grant
+
+impl LaunchError
+    # One line for the console.
+    pub fn describe(self: LaunchError) -> String
+        var out: String = string_new()
+        match self
+            Unauthorized =>
+                out.push_str("the sender holds no session-control endpoint")
+            BadRequest(e) =>
+                out.push_str(e.describe().as_view())
+            UnknownApp(id) =>
+                format_into(@&out, "no app `{id.as_view()}` in the registry")
+            NoHandler(path) =>
+                format_into(@&out, "no app accepts `{path.as_view()}`")
+            Spawn(e) =>
+                format_into(@&out, "cannot start it: {e.name()}")
+            Connect(e) =>
+                format_into(@&out, "cannot connect it to prismd: {e.name()}")
+        out
+
+# Why the broker could not tear a child down.
+pub enum SessionError
+    UnknownChild(i32)
+    Revoke(Errno)
+    Kill(Errno)
+    Reap(Errno)
+
+impl SessionError
+    # One line for the console.
+    pub fn describe(self: SessionError) -> String
+        var out: String = string_new()
+        match self
+            UnknownChild(pid) =>
+                format_into(@&out, "no child {pid} in the session")
+            Revoke(e) =>
+                format_into(@&out, "cannot revoke its display connection: {e.name()}")
+            Kill(e) =>
+                format_into(@&out, "cannot stop it: {e.name()}")
+            Reap(e) =>
+                format_into(@&out, "cannot reap it: {e.name()}")
+        out
+
+# The pid the broker assigned the request.
+pub struct LaunchReply
+    request: i64
+    pid: i32
+
+# One process the session started and has not torn down.
+pub struct SessionChild
+    pid: i32
+    app: String            # the registry id it was launched as
+    connection: Option<i64> # the display connection the broker granted
+    control: bool          # holds the session-control endpoint
+
+# What a request resolves to before anything is started: the registry
+# entry's text and the bundle, owned so the registry borrow ends here.
+struct Plan
+    app_id: String
+    exec: String
+    bundle: Bundle
+
+# The supervisor: the runtime it spawns with, the registry it launches from,
+# and the children it has not torn down.
+pub struct Session<I: BrokerIo>
+    io: I
+    registry: Registry
+    children: Vec<SessionChild>
+    next_request: i64
+
+impl<I: BrokerIo> Session<I>
+    # A session over `io`, launching from `registry`, with no children.
+    pub fn new(io: I, registry: Registry) -> Session<I>
+        Session {
+            io: io,
+            registry: registry,
+            children: vec_new<SessionChild>(),
+            next_request: 0,
+        }
+
+    # How many children the session is tracking.
+    pub fn child_count(self: @&Session<I>) -> i64
+        self.children.len()
+
+    # The runtime behind the session: the owner's bookkeeping, for a caller
+    # that needs to inspect or drive it.
+    pub fn io(self: @&Session<I>) -> @&I
+        @&self.io
+
+    # The child with `pid`, or None.
+    pub fn child(self: @&Session<I>, pid: i32) -> Option<@SessionChild>
+        match self.index_of(pid)
+            Some(i) =>
+                let p: *SessionChild = self.children.get_ptr(i)
+                Some(@*p)
+            None => None
+
+    # True when `pid` is a tracked child that holds a control endpoint.
+    pub fn can_control(self: @&Session<I>, pid: i32) -> bool
+        match self.child(pid)
+            Some(c) => c.control
+            None => false
+
+    # Handle one session-control message from `from_pid`.
+    pub fn submit(
+        self: @&Session<I>,
+        from_pid: i32,
+        text: StrView
+    ) -> Result<LaunchReply, LaunchError>
+        if not self.can_control(from_pid)
+            return Err(LaunchError.Unauthorized)
+        let request: ControlRequest = match parse_control_request(text)
+            Ok(r) => r
+            Err(e) => return Err(LaunchError.BadRequest(e))
+        let plan: Plan = self.resolve(request)?
+        let pid: i32 = self.launch_plan(plan)?
+        self.next_request += 1
+        Ok(LaunchReply { request: self.next_request, pid: pid })
+
+    # Start the greeter with its own bundle; it exits at hand-off.
+    pub fn start_greeter(self: @&Session<I>) -> Result<i32, LaunchError>
+        self.launch_app(GREETER_APP)
+
+    # Start the user session, in `SESSION_APPS` order. If one fails, the
+    # ones already started are torn down and the failure is returned: a
+    # half-started session is not left holding display connections.
+    pub fn start_session(self: @&Session<I>) -> Result<i64, LaunchError>
+        var started: Vec<i32> = vec_new<i32>()
+        for app in SESSION_APPS
+            match self.launch_app(app)
+                Ok(pid) =>
+                    if not started.push(pid)
+                        self.roll_back(@started)
+                        return Err(LaunchError.Spawn(Errno.NoMem))
+                Err(e) =>
+                    self.roll_back(@started)
+                    return Err(e)
+        Ok(started.len())
+
+    # Start the registered app `id` without a control request: the broker's
+    # own path for the greeter and the session's standard processes.
+    pub fn launch_app(self: @&Session<I>, id: StrView) -> Result<i32, LaunchError>
+        let entry: @AppEntry = match self.registry.find(id)
+            Some(e) => e
+            None => return Err(LaunchError.UnknownApp(String.from(id)))
+        self.launch_plan(plan_for(entry))
+
+    # A child exited on its own: revoke what it held, reap it and forget it.
+    pub fn child_exited(self: @&Session<I>, pid: i32) -> Result<(), SessionError>
+        let idx: i64 = match self.index_of(pid)
+            Some(i) => i
+            None => return Err(SessionError.UnknownChild(pid))
+        let child: @SessionChild = @*self.children.get_ptr(idx)
+        let connection: Option<i64> = child.connection
+        match connection
+            Some(conn) =>
+                match self.io.revoke_display(conn)
+                    Ok(_) => pass
+                    Err(e) => return Err(SessionError.Revoke(e))
+            None => pass
+        match self.io.reap(pid)
+            Ok(_) => pass
+            Err(e) =>
+                match e
+                    Errno.Child => pass
+                    _ => return Err(SessionError.Reap(e))
+        self.children.remove_at(idx)
+        Ok(())
+
+    # Stop, reap and revoke one child. Every step runs even when an earlier
+    # one fails; the first failure is reported.
+    pub fn terminate(self: @&Session<I>, pid: i32) -> Result<(), SessionError>
+        let idx: i64 = match self.index_of(pid)
+            Some(i) => i
+            None => return Err(SessionError.UnknownChild(pid))
+        let child: @SessionChild = @*self.children.get_ptr(idx)
+        let revoked: Option<SessionError> = self.revoke_of(child)
+        let stopped: Option<SessionError> = self.stop(pid)
+        let reaped: Option<SessionError> = self.reap(pid)
+        self.children.remove_at(idx)
+        match first_failure(first_failure(revoked, stopped), reaped)
+            Some(e) => Err(e)
+            None => Ok(())
+
+    # Terminate every child: logout and process exit both revoke all.
+    # Every child is attempted even if one fails; the first failure is
+    # reported after the table is empty.
+    pub fn logout(self: @&Session<I>) -> Result<i64, SessionError>
+        var done: i64 = 0
+        var failure: Option<SessionError> = None
+        while self.children.len() > 0
+            let first: @SessionChild = @*self.children.get_ptr(0)
+            let pid: i32 = first.pid
+            match self.terminate(pid)
+                Ok(_) =>
+                    done += 1
+                Err(e) =>
+                    failure = first_failure(failure, Some(e))
+        match failure
+            Some(e) => Err(e)
+            None => Ok(done)
+
+    # Logout, for a caller that does not want its own name for it.
+    pub fn shutdown(self: @&Session<I>) -> Result<i64, SessionError>
+        self.logout()
+
+    # The pid of a started child that has exited, or None.
+    pub fn poll_exit(self: @&Session<I>) -> Option<i32>
+        self.io.poll_exit()
+
+    fn index_of(self: @&Session<I>, pid: i32) -> Option<i64>
+        for i in 0..self.children.len()
+            let p: @SessionChild = @*self.children.get_ptr(i)
+            if p.pid == pid
+                return Some(i)
+        None
+
+    # Revoke `child`'s display connection; None when it held none or the
+    # revocation succeeded.
+    fn revoke_of(self: @&Session<I>, child: @SessionChild) -> Option<SessionError>
+        match child.connection
+            Some(conn) =>
+                match self.io.revoke_display(conn)
+                    Ok(_) => None
+                    Err(e) => Some(SessionError.Revoke(e))
+            None => None
+
+    # Stop `pid`; a child that is already gone counts as stopped.
+    fn stop(self: @&Session<I>, pid: i32) -> Option<SessionError>
+        match self.io.kill(pid)
+            Ok(_) => None
+            Err(e) =>
+                match e
+                    Errno.Srch => None
+                    _ => Some(SessionError.Kill(e))
+
+    # Collect `pid`'s exit status; one already collected counts as done.
+    fn reap(self: @&Session<I>, pid: i32) -> Option<SessionError>
+        match self.io.reap(pid)
+            Ok(_) => None
+            Err(e) =>
+                match e
+                    Errno.Child => None
+                    _ => Some(SessionError.Reap(e))
+
+    fn resolve(self: @&Session<I>, request: ControlRequest) -> Result<Plan, LaunchError>
+        match request
+            ControlRequest.Launch { app } =>
+                self.plan_for_id(app)
+            ControlRequest.Open { path, app } =>
+                match app
+                    Some(id) => self.plan_for_id(id)
+                    None => self.plan_for_path(path)
+
+    # The plan for the registered app `id`.
+    fn plan_for_id(self: @&Session<I>, id: String) -> Result<Plan, LaunchError>
+        match self.registry.find(id.as_view())
+            Some(entry) => Ok(plan_for(entry))
+            None => Err(LaunchError.UnknownApp(id))
+
+    # The plan for the app that accepts `path`'s extension.
+    fn plan_for_path(self: @&Session<I>, path: String) -> Result<Plan, LaunchError>
+        match self.registry.handler_for(path.as_view())
+            Some(entry) => Ok(plan_for(entry))
+            None => Err(LaunchError.NoHandler(path))
+
+    fn launch_plan(self: @&Session<I>, plan: Plan) -> Result<i32, LaunchError>
+        let terminal: bool = plan.bundle.is_terminal()
+        let access: DisplayAccess = plan.bundle.access()
+        var pid: i32 = -1
+        if terminal
+            var argv: [2]StrView = ["-e", plan.exec.as_view()]
+            match self.io.spawn(TERMINAL_PROGRAM, span_from_ptr<StrView>(@argv[0], 2))
+                Ok(p) => pid = p
+                Err(e) => return Err(LaunchError.Spawn(e))
+        else
+            match self.io.spawn(plan.exec.as_view(), span_empty<StrView>())
+                Ok(p) => pid = p
+                Err(e) => return Err(LaunchError.Spawn(e))
+        var connection: Option<i64> = None
+        match self.io.connect_display(pid, @access)
+            Ok(conn) => connection = Some(conn)
+            Err(e) =>
+                self.abandon(pid)
+                return Err(LaunchError.Connect(e))
+        let child: SessionChild = SessionChild {
+            pid: pid,
+            app: plan.app_id,
+            connection: connection,
+            control: access.control,
+        }
+        if not self.children.push(child)
+            self.abandon(pid)
+            return Err(LaunchError.Spawn(Errno.NoMem))
+        Ok(pid)
+
+    # Kill and reap a child that never became a session member. Nothing was
+    # granted to it, so there is no connection to revoke.
+    fn abandon(self: @&Session<I>, pid: i32)
+        match self.io.kill(pid)
+            Ok(_) => pass
+            Err(_) => pass
+        match self.io.reap(pid)
+            Ok(_) => pass
+            Err(_) => pass
+
+    fn roll_back(self: @&Session<I>, pids: @Vec<i32>)
+        var i: i64 = pids.len() - 1
+        while i >= 0
+            match self.terminate(pids.get(i))
+                Ok(_) => pass
+                Err(_) => pass
+            i -= 1
+
+# The first of two failures: the step that ran first is the one reported.
+fn first_failure(a: Option<SessionError>, b: Option<SessionError>) -> Option<SessionError>
+    match a
+        Some(e) => Some(e)
+        None => b
+
+# The plan for a registry entry: its id, the program to start, and the
+# bundle. Owned because the registry borrow ends at the call.
+fn plan_for(entry: @AppEntry) -> Plan
+    Plan {
+        app_id: entry.id.clone(),
+        exec: entry.exec.clone(),
+        bundle: bundle_for(entry),
+    }

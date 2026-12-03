@@ -1,0 +1,170 @@
+# Session-control requests: what a session process may ask the broker to do.
+#
+# A session-control message is one line of text:
+#
+#     launch <id>
+#     open <path>
+#     open --with <id> <path>
+#
+# The broker answers `launch` by starting the registered app, and `open` by
+# starting the app registered for the path's extension (or the named app,
+# for `--with`). Parsing is structural only: the registry and the caller's
+# authority are checked by the session, which owns both.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+# The control channel's message size; a longer request is not one the
+# transport could have delivered whole.
+pub const MAX_REQUEST: i64 = 4096
+# The longest path a request may open. Harland's paths are shorter; the cap
+# keeps a request from making the session allocate without bound.
+pub const MAX_PATH: i64 = 1024
+# The longest app id, which the registry's `id` field shares.
+pub const MAX_APP_ID: i64 = 64
+
+# A well-formed request. The text is owned, so a reply or error can outlive
+# the message buffer the transport read it into.
+pub enum ControlRequest
+    Launch
+        app: String
+
+    Open
+        path: String
+        app: Option<String>
+
+# Why a request is not one the broker accepts. Every variant owns the text
+# it names, so the error is safe to print after the message is reused.
+pub enum RequestError
+    Empty
+    TooLong
+    EmbeddedControl              # a NUL, CR or LF inside the message
+    UnknownCommand(String)
+    MissingApp
+    MissingPath
+    UnexpectedArgument(String)
+    BadAppId(String)             # the id has a character an id cannot hold
+    PathTooLong(String)
+    RelativePath(String)         # `open` needs an absolute path
+
+impl RequestError
+    # One line for the console.
+    pub fn describe(self: RequestError) -> String
+        var out: String = string_new()
+        match self
+            Empty =>
+                out.push_str("the request is empty")
+            TooLong =>
+                out.push_str("the request is too long for the control channel")
+            EmbeddedControl =>
+                out.push_str("the request has a NUL, CR or LF in it")
+            UnknownCommand(word) =>
+                format_into(@&out, "`{word.as_view()}` is not a session-control command")
+            MissingApp =>
+                out.push_str("launch or open --with needs an app id")
+            MissingPath =>
+                out.push_str("open needs a path")
+            UnexpectedArgument(word) =>
+                format_into(@&out, "unexpected `{word.as_view()}` after the request")
+            BadAppId(id) =>
+                format_into(@&out, "`{id.as_view()}` is not an app id")
+            PathTooLong(path) =>
+                format_into(@&out, "`{path.as_view()}` is too long for a path")
+            RelativePath(path) =>
+                format_into(@&out, "`{path.as_view()}` is not an absolute path")
+        out
+
+# The request `text` names, or why it is not one.
+pub fn parse_control_request(text: StrView) -> Result<ControlRequest, RequestError>
+    if text.len == 0
+        return Err(RequestError.Empty)
+    if text.len > MAX_REQUEST
+        return Err(RequestError.TooLong)
+    for b in text
+        if b == 0 or b == '\n' or b == '\r'
+            return Err(RequestError.EmbeddedControl)
+    let head: Token = match next_token(text)
+        Some(t) => t
+        None => return Err(RequestError.Empty)
+    match head.word
+        "launch" => parse_launch(head.rest)
+        "open" => parse_open(head.rest)
+        _ => Err(RequestError.UnknownCommand(String.from(head.word)))
+
+fn parse_launch(rest: StrView) -> Result<ControlRequest, RequestError>
+    let app: Token = match next_token(rest)
+        Some(t) => t
+        None => return Err(RequestError.MissingApp)
+    match next_token(app.rest)
+        Some(extra) => return Err(RequestError.UnexpectedArgument(String.from(extra.word)))
+        None => pass
+    validate_app_id(app.word)?
+    Ok(ControlRequest.Launch { app: String.from(app.word) })
+
+fn parse_open(rest: StrView) -> Result<ControlRequest, RequestError>
+    let first: Token = match next_token(rest)
+        Some(t) => t
+        None => return Err(RequestError.MissingPath)
+    if not first.word.eq("--with")
+        match next_token(first.rest)
+            Some(extra) => return Err(RequestError.UnexpectedArgument(String.from(extra.word)))
+            None => pass
+        validate_path(first.word)?
+        return Ok(ControlRequest.Open { path: String.from(first.word), app: None })
+    let app: Token = match next_token(first.rest)
+        Some(t) => t
+        None => return Err(RequestError.MissingApp)
+    let path: Token = match next_token(app.rest)
+        Some(t) => t
+        None => return Err(RequestError.MissingPath)
+    match next_token(path.rest)
+        Some(extra) => return Err(RequestError.UnexpectedArgument(String.from(extra.word)))
+        None => pass
+    validate_app_id(app.word)?
+    validate_path(path.word)?
+    Ok(ControlRequest.Open {
+        path: String.from(path.word),
+        app: Some(String.from(app.word)),
+    })
+
+# An app id is a non-empty run of letters, digits, `.`, `_` and `-`.
+fn validate_app_id(id: StrView) -> Result<(), RequestError>
+    if id.len == 0 or id.len > MAX_APP_ID
+        return Err(RequestError.BadAppId(String.from(id)))
+    for b in id
+        if not is_id_byte(b)
+            return Err(RequestError.BadAppId(String.from(id)))
+    Ok(())
+
+fn is_id_byte(b: u8) -> bool
+    (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or
+    (b >= '0' and b <= '9') or b == '.' or b == '_' or b == '-'
+
+# A path must be absolute: the session's working directory is not the
+# caller's, so a relative path would name the wrong file.
+fn validate_path(path: StrView) -> Result<(), RequestError>
+    if path.len > MAX_PATH
+        return Err(RequestError.PathTooLong(String.from(path)))
+    if not path.starts_with("/")
+        return Err(RequestError.RelativePath(String.from(path)))
+    Ok(())
+
+# A leading word and the trimmed text after it.
+struct Token
+    word: StrView
+    rest: StrView
+
+fn next_token(text: StrView) -> Option<Token>
+    let trimmed: StrView = text.trim_start()
+    if trimmed.len == 0
+        return None
+    let end: i64 = first_space(trimmed)
+    Some(Token { word: trimmed.take(end), rest: trimmed.skip(end).trim_start() })
+
+# The index of the first space or tab in `text`, or its length.
+fn first_space(text: StrView) -> i64
+    let space: i64 = text.find_byte(' ')
+    let tab: i64 = text.find_byte('\t')
+    if tab < space then tab else space

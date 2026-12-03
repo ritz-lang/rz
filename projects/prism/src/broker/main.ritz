@@ -1,0 +1,78 @@
+# prism-session: the only process that starts a user-session program.
+#
+# init starts it after prismd. It owns CAP_SPAWN and no display authority:
+# it reads the app registry, starts each process with the bundle the registry
+# assigns it, and revokes what it granted when the process exits. The display
+# connection itself comes from prismd's broker channel (AGAST #5555); until
+# that channel exists `broker.io` fails the grant and this process fails
+# closed rather than let a client inherit ambient authority.
+#
+# The greeter runs first; when it exits, authentication has finished and the
+# standard session starts. When the last session process exits, the greeter
+# runs again. A process the broker started that exits is revoked and reaped
+# before the session's membership is considered again.
+#
+# Session-control requests (launch, open) arrive on an endpoint held only by
+# session processes once the channel from #5555 carries them; the request
+# parser and the authority check are `broker.request` and `broker.session`.
+
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+
+import broker.io { ProcessIo }
+import broker.registry { Registry, load_registry }
+import broker.session { GREETER_APP, Session }
+
+const APPS_PATH: StrView = "/etc/prism/apps.conf"
+const POLL_MS: i64 = 50
+
+pub fn main() -> i32
+    let registry: Registry = match load_registry(APPS_PATH)
+        Ok(r) => r
+        Err(e) =>
+            print("prism-session: {e.describe().as_view()}\n")
+            return 1
+    var session: Session<ProcessIo> = Session.new(ProcessIo.new(), registry)
+    match session.start_greeter()
+        Ok(_) => pass
+        Err(e) =>
+            print("prism-session: cannot start the greeter: {e.describe().as_view()}\n")
+            return 1
+    event_loop(@&session)
+
+# Collect exited children until the session cannot continue.
+fn event_loop(session: @&Session<ProcessIo>) -> i32
+    loop
+        match session.poll_exit()
+            Some(pid) =>
+                if not collect(session, pid)
+                    return 1
+            None =>
+                sleep_ms(POLL_MS)
+
+# Revoke and forget the child `pid`, then start or return to the greeter as
+# the session's membership changed. False when the session cannot continue.
+fn collect(session: @&Session<ProcessIo>, pid: i32) -> bool
+    var was_greeter: bool = false
+    match session.child(pid)
+        Some(child) =>
+            was_greeter = child.app.eq(GREETER_APP)
+        None => pass
+    match session.child_exited(pid)
+        Ok(_) => pass
+        Err(e) =>
+            print("prism-session: {e.describe().as_view()}\n")
+            return false
+    if was_greeter
+        match session.start_session()
+            Ok(_) => return true
+            Err(e) =>
+                print("prism-session: cannot start the session: {e.describe().as_view()}\n")
+                return false
+    if session.child_count() == 0
+        match session.start_greeter()
+            Ok(_) => return true
+            Err(e) =>
+                print("prism-session: cannot restart the greeter: {e.describe().as_view()}\n")
+                return false
+    true

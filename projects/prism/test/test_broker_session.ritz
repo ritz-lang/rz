@@ -1,0 +1,642 @@
+# The session broker: who may launch, what gets started, and what teardown
+# takes back.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { vec_new }
+import ritzlib.strview { StrView }
+
+import broker.registry { AppEntry, Registry, parse_registry }
+import broker.session { LaunchError, Session, SessionError }
+import test.support.broker_mock { MockIo }
+
+const APPS: StrView = "prism-greeter | Greeter | /bin/prism-greeter | | greeter\nprism-wm | Window manager | /bin/prism-wm | | wm\nprismterm | Terminal | /bin/prismterm | | terminal\nprism-launcher | Launcher | /bin/prism-launcher | | launcher\nbuddhafinger | Buddhafinger | /bin/buddhafinger | .rz,.txt | terminal\ndoom | DOOM | /bin/doom | .wad | fullscreen\n"
+const NO_CONTROL_MESSAGE: StrView = "the sender holds no session-control endpoint"
+
+[[test_helper]]
+fn app_registry() -> Registry
+    match parse_registry(APPS)
+        Ok(r) => r
+        Err(_) =>
+            assert false, "the session registry fixture parses"
+            Registry { entries: vec_new<AppEntry>() }
+
+fn session() -> Session<MockIo>
+    Session.new(MockIo.new(), app_registry())
+
+fn session_with(io: MockIo) -> Session<MockIo>
+    Session.new(io, app_registry())
+
+# ============================================================================
+# Starting the session's own processes
+# ============================================================================
+
+[[test]]
+fn test_session_starts_with_no_children() -> i32
+    var s: Session<MockIo> = session()
+    assert s.child_count() == 0, "no children"
+    assert not s.can_control(100), "no pid holds the endpoint"
+    assert s.child(100).is_none(), "no child 100"
+    assert s.io().spawn_count() == 0, "nothing was started"
+    0
+
+[[test]]
+fn test_session_start_greeter_connects_it_to_the_display() -> i32
+    var s: Session<MockIo> = session()
+    match s.start_greeter()
+        Ok(pid) =>
+            assert pid == 100, "the first pid"
+            assert s.io().spawn_count() == 1, "one process"
+            assert s.io().program_at(0).eq("/bin/prism-greeter"), "the greeter program"
+            assert s.io().connection_for(100) == 1, "the greeter's connection"
+            assert not s.can_control(100), "the greeter cannot launch"
+            assert s.child_count() == 1, "one tracked child"
+            match s.child(100)
+                Some(child) =>
+                    assert child.app.eq("prism-greeter"), "the app id"
+                    match child.connection
+                        Some(conn) =>
+                            assert conn == 1, "the connection"
+                        None =>
+                            assert false, "the greeter has a connection"
+                None =>
+                    assert false, "the greeter is tracked"
+        Err(_) =>
+            assert false, "the greeter starts"
+    0
+
+[[test]]
+fn test_session_start_greeter_rolls_back_a_spawn_failure() -> i32
+    var io: MockIo = MockIo.new()
+    io.spawn_fails()
+    var s: Session<MockIo> = session_with(io)
+    match s.start_greeter()
+        Ok(_) =>
+            assert false, "a failed spawn starts nothing"
+        Err(e) =>
+            match e
+                Spawn(_) => pass
+                _ =>
+                    assert false, "the error is Spawn"
+    assert s.child_count() == 0, "no child"
+    assert s.io().kill_count() == 0, "nothing to stop"
+    assert s.io().reap_count() == 0, "nothing to reap"
+    0
+
+[[test]]
+fn test_session_start_greeter_rolls_back_a_connect_failure() -> i32
+    var io: MockIo = MockIo.new()
+    io.connect_fails()
+    var s: Session<MockIo> = session_with(io)
+    match s.start_greeter()
+        Ok(_) =>
+            assert false, "a child without a display is not a session member"
+        Err(e) =>
+            match e
+                Connect(_) => pass
+                _ =>
+                    assert false, "the error is Connect"
+    assert s.child_count() == 0, "no child"
+    assert s.io().kill_count() == 1, "the spawned process was stopped"
+    assert s.io().killed_at(0) == 100, "the spawned pid"
+    assert s.io().reap_count() == 1, "the spawned process was reaped"
+    assert s.io().revoke_count() == 0, "it was never granted a connection"
+    0
+
+[[test]]
+fn test_session_starts_the_standard_apps_in_order() -> i32
+    var s: Session<MockIo> = session()
+    match s.start_session()
+        Ok(n) =>
+            assert n == 3, "three processes"
+            assert s.child_count() == 3, "three children"
+            assert s.io().program_at(0).eq("/bin/prism-wm"), "the WM first"
+            assert s.io().program_at(1).eq("/bin/prismterm"), "the terminal second"
+            assert s.io().program_at(2).eq("/bin/prism-launcher"), "the launcher third"
+            assert s.can_control(100), "the WM may launch"
+            assert s.can_control(101), "the terminal may launch"
+            assert s.can_control(102), "the launcher may launch"
+            assert s.io().connection_for(100) == 1, "the WM's connection"
+            assert s.io().connection_for(101) == 2, "the terminal's connection"
+            assert s.io().connection_for(102) == 3, "the launcher's connection"
+        Err(_) =>
+            assert false, "the standard session starts"
+    0
+
+[[test]]
+fn test_session_terminal_apps_run_inside_prismterm() -> i32
+    var s: Session<MockIo> = session()
+    match s.start_session()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the standard session starts"
+    assert s.io().arg_at(1).eq("-e"), "prismterm takes the program after -e"
+    0
+
+[[test]]
+fn test_session_rolls_back_a_half_started_session() -> i32
+    var io: MockIo = MockIo.new()
+    io.fail_spawn_on(2)
+    var s: Session<MockIo> = session_with(io)
+    match s.start_session()
+        Ok(_) =>
+            assert false, "a failed spawn fails the session"
+        Err(e) =>
+            match e
+                Spawn(_) => pass
+                _ =>
+                    assert false, "the error is Spawn"
+    assert s.child_count() == 0, "no child is left"
+    assert s.io().spawn_count() == 1, "only the first process started"
+    assert s.io().revoke_count() == 1, "the first child's connection was revoked"
+    assert s.io().revoked_at(0) == 1, "the first child's connection"
+    assert s.io().kill_count() == 1, "the first child was stopped"
+    assert s.io().killed_at(0) == 100, "the first child's pid"
+    assert s.io().reap_count() == 1, "the first child was reaped"
+    0
+
+[[test]]
+fn test_session_rolls_back_when_the_second_display_grant_fails() -> i32
+    var io: MockIo = MockIo.new()
+    io.fail_connect_on(2)
+    var s: Session<MockIo> = session_with(io)
+    match s.start_session()
+        Ok(_) =>
+            assert false, "a child with no display fails the session"
+        Err(e) =>
+            match e
+                Connect(_) => pass
+                _ =>
+                    assert false, "the error is Connect"
+    assert s.child_count() == 0, "no child is left"
+    assert s.io().spawn_count() == 2, "two processes started"
+    assert s.io().kill_count() == 2, "both were stopped"
+    assert s.io().reap_count() == 2, "both were reaped"
+    assert s.io().revoke_count() == 1, "only the first was granted a connection"
+    0
+
+[[test]]
+fn test_session_launch_app_reports_an_unknown_id() -> i32
+    var s: Session<MockIo> = session()
+    match s.launch_app("nope")
+        Ok(_) =>
+            assert false, "an unregistered app starts nothing"
+        Err(e) =>
+            match e
+                UnknownApp(id) =>
+                    assert id.eq("nope"), "the id"
+                _ =>
+                    assert false, "the error is UnknownApp"
+    assert s.io().spawn_count() == 0, "nothing was started"
+    0
+
+# ============================================================================
+# Who may launch
+# ============================================================================
+
+[[test]]
+fn test_session_rejects_a_sender_it_does_not_track() -> i32
+    var s: Session<MockIo> = session()
+    match s.submit(999, "launch doom")
+        Ok(_) =>
+            assert false, "an unknown pid holds no endpoint"
+        Err(e) =>
+            match e
+                Unauthorized => pass
+                _ =>
+                    assert false, "the error is Unauthorized"
+    assert s.io().spawn_count() == 0, "nothing was started"
+    0
+
+[[test]]
+fn test_session_rejects_a_launch_from_the_greeter() -> i32
+    var s: Session<MockIo> = session()
+    match s.start_greeter()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the greeter starts"
+    match s.submit(100, "launch doom")
+        Ok(_) =>
+            assert false, "the greeter holds no endpoint"
+        Err(e) =>
+            match e
+                Unauthorized => pass
+                _ =>
+                    assert false, "the error is Unauthorized"
+    assert s.io().spawn_count() == 1, "only the greeter was started"
+    assert s.child_count() == 1, "the greeter is the only child"
+    0
+
+[[test]]
+fn test_session_launch_from_the_wm_starts_the_app() -> i32
+    var s: Session<MockIo> = session()
+    match s.start_session()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the standard session starts"
+    match s.submit(100, "launch doom")
+        Ok(reply) =>
+            assert reply.request == 1, "the first request"
+            assert reply.pid == 103, "the next pid"
+            assert s.child_count() == 4, "the app joined the session"
+            assert s.io().program_at(3).eq("/bin/doom"), "the app's program"
+            assert s.can_control(103), "the app may launch"
+        Err(_) =>
+            assert false, "the WM may launch"
+    0
+
+[[test]]
+fn test_session_numbers_replies_in_order() -> i32
+    var s: Session<MockIo> = session()
+    match s.start_session()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the standard session starts"
+    match s.submit(100, "launch doom")
+        Ok(first) =>
+            assert first.request == 1, "the first reply"
+        Err(_) =>
+            assert false, "the first launch"
+    match s.submit(101, "launch doom")
+        Ok(second) =>
+            assert second.request == 2, "the second reply"
+        Err(_) =>
+            assert false, "the second launch"
+    0
+
+[[test]]
+fn test_session_rejects_a_malformed_request() -> i32
+    var s: Session<MockIo> = session()
+    match s.start_session()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the standard session starts"
+    match s.submit(100, "")
+        Ok(_) =>
+            assert false, "an empty request starts nothing"
+        Err(e) =>
+            match e
+                BadRequest(_) => pass
+                _ =>
+                    assert false, "the error is BadRequest"
+    assert s.io().spawn_count() == 3, "only the standard session was started"
+    0
+
+[[test]]
+fn test_session_rejects_an_unregistered_launch() -> i32
+    var s: Session<MockIo> = session()
+    match s.start_session()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the standard session starts"
+    match s.submit(100, "launch nope")
+        Ok(_) =>
+            assert false, "an unregistered app starts nothing"
+        Err(e) =>
+            match e
+                UnknownApp(id) =>
+                    assert id.eq("nope"), "the id"
+                _ =>
+                    assert false, "the error is UnknownApp"
+    0
+
+# ============================================================================
+# Open requests
+# ============================================================================
+
+[[test]]
+fn test_session_open_dispatches_on_the_extension() -> i32
+    var s: Session<MockIo> = session()
+    match s.start_session()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the standard session starts"
+    match s.submit(100, "open /games/DOOM.wad")
+        Ok(reply) =>
+            assert reply.pid == 103, "the app's pid"
+            assert s.io().program_at(3).eq("/bin/doom"), "the registered handler"
+        Err(_) =>
+            assert false, "a .wad file opens"
+    0
+
+[[test]]
+fn test_session_open_with_runs_inside_prismterm() -> i32
+    var s: Session<MockIo> = session()
+    match s.start_session()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the standard session starts"
+    match s.submit(100, "open --with buddhafinger /src/main.rz")
+        Ok(reply) =>
+            assert reply.pid == 103, "the app's pid"
+            assert s.io().program_at(3).eq("/bin/prismterm"), "a terminal app runs in prismterm"
+            assert s.io().arg_at(3).eq("-e"), "prismterm takes the program after -e"
+            match s.child(103)
+                Some(child) =>
+                    assert child.app.eq("buddhafinger"), "the app id"
+                None =>
+                    assert false, "the app is tracked"
+        Err(_) =>
+            assert false, "the named app opens"
+    0
+
+[[test]]
+fn test_session_open_without_a_handler_names_the_path() -> i32
+    var s: Session<MockIo> = session()
+    match s.start_session()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the standard session starts"
+    match s.submit(100, "open /src/notes.zzz")
+        Ok(_) =>
+            assert false, "no app handles .zzz"
+        Err(e) =>
+            match e
+                NoHandler(path) =>
+                    assert path.eq("/src/notes.zzz"), "the path"
+                _ =>
+                    assert false, "the error is NoHandler"
+    assert s.io().spawn_count() == 3, "nothing was started"
+    0
+
+[[test]]
+fn test_session_open_with_an_unregistered_app() -> i32
+    var s: Session<MockIo> = session()
+    match s.start_session()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the standard session starts"
+    match s.submit(100, "open --with nope /src/x")
+        Ok(_) =>
+            assert false, "an unregistered app starts nothing"
+        Err(e) =>
+            match e
+                UnknownApp(id) =>
+                    assert id.eq("nope"), "the id"
+                _ =>
+                    assert false, "the error is UnknownApp"
+    0
+
+# ============================================================================
+# Teardown
+# ============================================================================
+
+[[test]]
+fn test_session_terminate_revokes_stops_and_reaps() -> i32
+    var s: Session<MockIo> = session()
+    match s.start_session()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the standard session starts"
+    match s.terminate(101)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the child is terminated"
+    assert s.child_count() == 2, "the other two remain"
+    assert s.child(101).is_none(), "the child is forgotten"
+    assert s.io().revoke_count() == 1, "its connection was revoked"
+    assert s.io().revoked_at(0) == 2, "its connection id"
+    assert s.io().kill_count() == 1, "it was stopped"
+    assert s.io().killed_at(0) == 101, "its pid"
+    assert s.io().reap_count() == 1, "it was reaped"
+    assert s.io().reaped_at(0) == 101, "its pid"
+    0
+
+[[test]]
+fn test_session_terminate_rejects_an_unknown_child() -> i32
+    var s: Session<MockIo> = session()
+    match s.terminate(999)
+        Ok(_) =>
+            assert false, "an unknown pid is not a child"
+        Err(e) =>
+            match e
+                UnknownChild(pid) =>
+                    assert pid == 999, "the pid"
+                _ =>
+                    assert false, "the error is UnknownChild"
+    0
+
+[[test]]
+fn test_session_terminate_twice_reports_the_second_as_unknown() -> i32
+    var s: Session<MockIo> = session()
+    match s.start_session()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the standard session starts"
+    match s.terminate(100)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the first terminate"
+    match s.terminate(100)
+        Ok(_) =>
+            assert false, "the child is already gone"
+        Err(e) =>
+            match e
+                UnknownChild(_) => pass
+                _ =>
+                    assert false, "the error is UnknownChild"
+    0
+
+[[test]]
+fn test_session_terminate_tolerates_a_child_that_already_exited() -> i32
+    var io: MockIo = MockIo.new()
+    io.kill_reports(Errno.Srch)
+    var s: Session<MockIo> = session_with(io)
+    match s.start_session()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the standard session starts"
+    match s.terminate(100)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "an already-dead child is still torn down"
+    assert s.child_count() == 2, "the child is forgotten"
+    assert s.io().revoke_count() == 1, "its connection was still revoked"
+    assert s.io().reap_count() == 1, "its exit status was still collected"
+    0
+
+[[test]]
+fn test_session_terminate_tolerates_an_already_reaped_child() -> i32
+    var io: MockIo = MockIo.new()
+    io.reap_with(Errno.Child)
+    var s: Session<MockIo> = session_with(io)
+    match s.start_session()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the standard session starts"
+    match s.terminate(100)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "an already-reaped child is still torn down"
+    assert s.child_count() == 2, "the child is forgotten"
+    assert s.io().kill_count() == 1, "it was stopped"
+    0
+
+[[test]]
+fn test_session_terminate_reports_a_reap_failure() -> i32
+    var io: MockIo = MockIo.new()
+    io.reap_fails()
+    var s: Session<MockIo> = session_with(io)
+    match s.start_session()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the standard session starts"
+    match s.terminate(100)
+        Ok(_) =>
+            assert false, "a failed reap is a failure"
+        Err(e) =>
+            match e
+                Reap(_) => pass
+                _ =>
+                    assert false, "the error is Reap"
+    assert s.child_count() == 2, "the child is still forgotten"
+    assert s.io().revoke_count() == 1, "its connection was revoked"
+    assert s.io().kill_count() == 1, "it was stopped"
+    0
+
+[[test]]
+fn test_session_terminate_reports_a_kill_failure() -> i32
+    var io: MockIo = MockIo.new()
+    io.kill_reports(Errno.Perm)
+    var s: Session<MockIo> = session_with(io)
+    match s.start_session()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the standard session starts"
+    match s.terminate(100)
+        Ok(_) =>
+            assert false, "a failed kill is a failure"
+        Err(e) =>
+            match e
+                Kill(_) => pass
+                _ =>
+                    assert false, "the error is Kill"
+    assert s.child_count() == 2, "the child is still forgotten"
+    assert s.io().revoke_count() == 1, "its connection was revoked"
+    assert s.io().reap_count() == 1, "it was still reaped"
+    0
+
+[[test]]
+fn test_session_child_exited_revokes_and_reaps_without_killing() -> i32
+    var s: Session<MockIo> = session()
+    match s.start_session()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the standard session starts"
+    match s.child_exited(101)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the exited child is collected"
+    assert s.child_count() == 2, "the child is forgotten"
+    assert s.io().revoke_count() == 1, "its connection was revoked"
+    assert s.io().revoked_at(0) == 2, "its connection id"
+    assert s.io().kill_count() == 0, "it was not killed"
+    assert s.io().reap_count() == 1, "it was reaped"
+    0
+
+[[test]]
+fn test_session_child_exited_rejects_an_unknown_child() -> i32
+    var s: Session<MockIo> = session()
+    match s.child_exited(999)
+        Ok(_) =>
+            assert false, "an unknown pid is not a child"
+        Err(e) =>
+            match e
+                UnknownChild(pid) =>
+                    assert pid == 999, "the pid"
+                _ =>
+                    assert false, "the error is UnknownChild"
+    0
+
+[[test]]
+fn test_session_logout_tears_everything_down() -> i32
+    var s: Session<MockIo> = session()
+    match s.start_session()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the standard session starts"
+    match s.logout()
+        Ok(n) =>
+            assert n == 3, "three children were torn down"
+            assert s.child_count() == 0, "no child remains"
+            assert s.io().revoke_count() == 3, "every connection was revoked"
+            assert s.io().kill_count() == 3, "every child was stopped"
+            assert s.io().reap_count() == 3, "every child was reaped"
+        Err(_) =>
+            assert false, "the session logs out"
+    0
+
+[[test]]
+fn test_session_logout_keeps_going_after_a_revoke_failure() -> i32
+    var io: MockIo = MockIo.new()
+    io.revoke_fails()
+    var s: Session<MockIo> = session_with(io)
+    match s.start_session()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the standard session starts"
+    match s.logout()
+        Ok(_) =>
+            assert false, "the failed revocation is reported"
+        Err(e) =>
+            match e
+                Revoke(_) => pass
+                _ =>
+                    assert false, "the error is Revoke"
+    assert s.child_count() == 0, "every child is still torn down"
+    assert s.io().kill_count() == 3, "every child was stopped"
+    assert s.io().reap_count() == 3, "every child was reaped"
+    0
+
+[[test]]
+fn test_session_shutdown_is_logout() -> i32
+    var s: Session<MockIo> = session()
+    match s.start_greeter()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the greeter starts"
+    match s.shutdown()
+        Ok(n) =>
+            assert n == 1, "the greeter was torn down"
+        Err(_) =>
+            assert false, "the session shuts down"
+    0
+
+[[test]]
+fn test_session_poll_exit_passes_the_io_answer() -> i32
+    var io: MockIo = MockIo.new()
+    io.exit_next(101)
+    var s: Session<MockIo> = session_with(io)
+    match s.poll_exit()
+        Some(pid) =>
+            assert pid == 101, "the exited pid"
+        None =>
+            assert false, "the io reported an exit"
+    match s.poll_exit()
+        Some(_) =>
+            assert false, "the exit is reported once"
+        None => pass
+    0
+
+# ============================================================================
+# Descriptions
+# ============================================================================
+
+[[test]]
+fn test_session_launch_error_describes_itself() -> i32
+    var s: Session<MockIo> = session()
+    match s.submit(999, "launch doom")
+        Ok(_) =>
+            assert false, "an unknown pid holds no endpoint"
+        Err(e) =>
+            assert e.describe().eq(NO_CONTROL_MESSAGE), "the description"
+    0
+
+[[test]]
+fn test_session_error_describes_itself() -> i32
+    var s: Session<MockIo> = session()
+    match s.terminate(999)
+        Ok(_) =>
+            assert false, "an unknown pid is not a child"
+        Err(e) =>
+            assert e.describe().eq("no child 999 in the session"), "the description"
+    0
