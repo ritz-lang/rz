@@ -89,9 +89,36 @@ fn main() -> i32
     0
 """
 
+# `describe`: the last arm is a block whose tail is a bool, beside an arm
+# whose value is a String (AGAST #5627). #5479 left this shape refused with
+# "cannot use bool as an integer" at the next statement.
+STATEMENT_MATCH_BOOL_TAIL = """\
+import ritzlib.string { String, string_new }
+
+enum E
+    A
+    B(i64)
+
+fn grow(s: @&String) -> bool
+    true
+
+fn describe(e: E) -> String
+    var out: String = string_new()
+    match e
+        A => format_into(@&out, "a")
+        B(n) =>
+            format_into(@&out, "b {n}")
+            grow(@&out)
+    out
+
+fn main() -> i32
+    0
+"""
+
 ROWS = {
     "event_loop": DRAIN_EVENTS,
     "identity_file_set": IDENTITY_FILES,
+    "statement_match_bool_tail": STATEMENT_MATCH_BOOL_TAIL,
 }
 
 

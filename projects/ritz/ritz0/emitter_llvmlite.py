@@ -5869,10 +5869,15 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         """A private fn's symbol: its name and its defining file's hash, so
         two files' `be16`s are two symbols (AGAST #1858).  The path is
         resolved, as the file's own compile and every importer see it, and
-        hashed relative to its checkout (symbol_file_key, AGAST #4626)."""
+        hashed relative to its checkout (symbol_file_key, AGAST #4626).
+
+        A fn renamed in this compile keeps the symbol its written name gives
+        (`original_fn_name`), so importers, which compute it from the name
+        they read, agree (import_resolver._rename_own_private_fn, #5627)."""
+        name = getattr(fn_def, 'original_fn_name', None) or fn_def.name
         digest = hashlib.sha256(
             symbol_file_key(fn_def.source_file).encode()).hexdigest()[:8]
-        return f"{fn_def.name}__{digest}"
+        return f"{name}__{digest}"
 
     def _method_symbol(self, type_name: str, method: rast.FnDef) -> str:
         """`Type_method`, with the type declaration's hash when the type is

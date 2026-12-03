@@ -26,7 +26,7 @@ compilers to one table.
 
 import re
 from dataclasses import fields, is_dataclass
-from typing import Dict, Iterator, List, Optional
+from typing import Dict, Iterator, List, Optional, Set
 
 import ritz_ast as rast
 from name_resolver import BUILTIN_VARIANTS
@@ -54,9 +54,11 @@ def module_values(module: rast.Module) -> Dict[str, str]:
 _PRIVATE_CONST = re.compile(r"__priv_[0-9a-f]{8}_(.+)")
 
 
-def private_const_name(digest: str, name: str) -> str:
-    """The name an imported file's private const `name` takes in this
-    compile: one per file, so it can't reach or clash with another file's."""
+def private_name(digest: str, name: str) -> str:
+    """The name a private const or fn `name` takes in one compile: one per
+    file, so it can't reach or clash with another file's (AGAST #5478,
+    #5627).  A merged module has one flat namespace; an item that belongs to
+    its own file only must not take a name another file's `pub` item has."""
     return f"__priv_{digest}_{name}"
 
 
@@ -202,6 +204,90 @@ def _children(node) -> Iterator:
                 yield from (part for part in item if is_dataclass(part))
             elif is_dataclass(item) and not isinstance(item, type):
                 yield item
+
+
+class _UseRenamer:
+    """Rewrite a free fn's uses while a local of its name keeps the local's.
+
+    Walks a fn's body with the scopes `_Judge` walks, so a use the fn's own
+    file shadows with a local stays the local (LANGUAGE_SPEC §4.3: a local
+    may take a fn's name, and it wins).  A fn's declaration is the caller's
+    to rename; a `FnDef`'s name field is not a use.
+    """
+
+    def __init__(self, old: str, new: str):
+        self.old = old
+        self.new = new
+        self.frames: List[Set[str]] = []
+
+    def shadowed(self) -> bool:
+        return any(self.old in frame for frame in self.frames)
+
+    def bind(self, name: str) -> None:
+        if name != '_':
+            self.frames[-1].add(name)
+
+    def scoped(self, *nodes) -> None:
+        self.frames.append(set())
+        for node in nodes:
+            self.walk(node)
+        self.frames.pop()
+
+    def params(self, node) -> None:
+        self.frames.append(set())
+        for param in node.params:
+            self.bind(param.name)
+        self.walk(node.body)
+        self.frames.pop()
+
+    def pattern(self, pattern) -> None:
+        if isinstance(pattern, rast.IdentPattern):
+            self.bind(pattern.name)
+        elif isinstance(pattern, rast.VariantPattern):
+            for field_pattern in pattern.fields:
+                self.pattern(field_pattern)
+        elif isinstance(pattern, rast.StructPattern):
+            for _, field_pattern in pattern.fields:
+                self.pattern(field_pattern)
+
+    def walk(self, node) -> None:
+        if node is None:
+            return
+        if isinstance(node, rast.FnDef):
+            self.params(node)
+        elif isinstance(node, rast.Block):
+            self.scoped(*node.stmts, node.expr)
+        elif isinstance(node, (rast.LetStmt, rast.VarStmt)):
+            self.walk(node.value)
+            self.bind(node.name)
+        elif isinstance(node, rast.LetTupleStmt):
+            self.walk(node.value)
+            for name in node.names:
+                self.bind(name)
+        elif isinstance(node, rast.ForStmt):
+            self.walk(node.iter)
+            self.frames.append(set())
+            self.bind(node.var)
+            self.walk(node.body)
+            self.frames.pop()
+        elif isinstance(node, rast.MatchArm):
+            self.frames.append(set())
+            self.pattern(node.pattern)
+            self.walk(node.guard)
+            self.walk(node.body)
+            self.frames.pop()
+        elif isinstance(node, rast.Ident):
+            if node.name == self.old and not self.shadowed():
+                node.name = self.new
+        else:
+            for child in _children(node):
+                self.walk(child)
+
+
+def rename_fn_uses(node, old: str, new: str) -> None:
+    """Every use of the free fn `old` under `node` names `new`, but for one a
+    local in scope shadows (import_resolver._rename_own_private_fn)."""
+    _UseRenamer(old, new).walk(node)
 
 
 def _judged_fns(module: rast.Module, source_path: Optional[str]) -> Iterator[rast.FnDef]:
