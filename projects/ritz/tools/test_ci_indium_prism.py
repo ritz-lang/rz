@@ -225,10 +225,14 @@ def _prism_mode() -> str:
 def test_init_prism_starts_prism_and_never_rzsh():
     source = _prism_mode()
     assert '"/bin/prism_session"' in source, source
+    # The display server is the one process with the input device: init
+    # grants its bootstrap INPUT handle after the spawn.
+    module = INIT.read_text()
+    assert "SYS_CAP_GRANT" in module, module
+    assert "start_display_server(" in source, source
     # A Harland process start goes through ritzlib.command's StrView API
     # (AGAST #4955), command(path, argv) + Child.wait(): no raw sys_spawn /
     # sys_wait at the call site, and no c"" (S-TEXT-1).
-    module = INIT.read_text()
     assert "import ritzlib.command" in module, module
     assert "command(" in module and ".spawn()" in module, module
     assert ".wait()" in module, module
@@ -248,7 +252,7 @@ def test_init_prism_runs_bin_rz_version_before_starting_prism():
     source = _prism_mode()
     assert '"--version"' in source, source
     call_at = source.find('spawn_and_wait("/bin/rz"')
-    session_at = source.find('run_alone("/bin/prism_session")')
+    session_at = source.find('start_display_server("/bin/prism_session")')
     assert call_at != -1 and session_at != -1, source
     assert call_at < session_at, "rz --version must finish before prism_session starts"
     assert "stay_alive" in source, source

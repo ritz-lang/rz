@@ -9,9 +9,17 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.strview { StrView }
+import ritzlib.sys { syscall3, SYS_CAP_GRANT }
 import ritzlib.time { sleep_ms }
 import boot_abi.cmdline { CmdlineWords }
 import boot_mode { RunCommand }
+
+# init's bootstrap capability handles, in cap_init_bootstrap's insertion
+# order. A handle packs index | generation << 32; the sixth insert is index
+# 5 with generation 6 (harland kernel cap/table.ritz, and the boot-gate test
+# test_cap_policy.ritz holds the same contract).
+const INIT_INPUT_HANDLE: i64 = (6 << 32) | 5
+const CAP_RIGHT_READ: i64 = 1
 
 # Spawn `path` with `args` (args[0] is the program's name) and wait for it.
 fn spawn_and_wait(path: StrView, args: Span<StrView>) -> Result<i32, Errno>
@@ -29,6 +37,21 @@ fn start(path: StrView) -> Result<Child, Errno>
 fn run_alone(path: StrView) -> Result<i32, Errno>
     let args: [1]StrView = [path]
     spawn_and_wait(path, @args)
+
+# Start the display server and give it the input device. It is the one
+# process besides init that reads the keyboard, so init passes the bootstrap
+# INPUT capability here; ambient inheritance deliberately omits it and no
+# other child gets it. The server opens the frame before its first poll, and
+# init's grant follows the spawn on the same CPU.
+fn start_display_server(path: StrView) -> Result<Child, Errno>
+    let args: [1]StrView = [path]
+    let cmd: Command = command(path, @args)
+    let child: Child = cmd.spawn()?
+    let granted: i64 = syscall3(
+        SYS_CAP_GRANT, INIT_INPUT_HANDLE, child.pid() as i64, CAP_RIGHT_READ)
+    if granted < 0
+        print("[init_prism] input capability grant failed ({granted})\n")
+    Ok(child)
 
 # mode=shell: the graphics demo, resolvd, then rzsh on the console. init
 # returns rzsh's status when it exits, which powers the machine off.
@@ -67,8 +90,12 @@ pub fn prism_mode() -> i32
         Err(e) => print("[init_prism] /bin/rz --version did not run (errno {e.code()})\n")
 
     print("\n[init_prism] starting Indium...\n")
-    match run_alone("/bin/prism_session")
-        Ok(code) => print("[init_prism] the Indium session exited with {code}\n")
+    match start_display_server("/bin/prism_session")
+        Ok(started) =>
+            var child: Child = started
+            match child.wait()
+                Ok(code) => print("[init_prism] the Indium session exited with {code}\n")
+                Err(e) => print("[init_prism] lost /bin/prism_session (errno {e.code()})\n")
         Err(e) => print("[init_prism] failed to run /bin/prism_session (errno {e.code()})\n")
     stay_alive()
 
