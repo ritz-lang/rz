@@ -28,7 +28,11 @@
 # boots print their time-to-first-frame, so the cost of driving COM1 is
 # measured, not guessed. A third boot runs the guest-surface scenario:
 # `vkcube` splits the screen, `Ctrl-T` swaps the split and resizes the cube,
-# and the cube keeps spinning (AGAST #5465).
+# and the cube keeps spinning (AGAST #5465). A fourth boot runs `-- mode=prismd`:
+# init starts /bin/prismd and /bin/prism_client, the client creates a surface
+# on a buffer prismd grants, prismd composites it and logs a frame time, the
+# client disconnects, and init's exit powers the machine off. Its transcript
+# is the prismd serial log.
 #
 # Usage: tools/test_prism_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
@@ -83,7 +87,8 @@ os_out_build
 NIC_DEV="virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on"
 
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
-         "$INITRAMFS_BIN/prism_demo.elf" "$INITRAMFS_BIN/prism_session.elf"; do
+         "$INITRAMFS_BIN/prism_demo.elf" "$INITRAMFS_BIN/prism_session.elf" \
+         "$INITRAMFS_BIN/prismd.elf" "$INITRAMFS_BIN/prism_client.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
@@ -101,6 +106,9 @@ cleanup() {
         done
         if [ -e "$WORK/serial.log" ]; then
             cp "$WORK/serial.log" "$KEEP_WORK/prism-serial.log"
+        fi
+        if [ -e "$WORK/prismd/serial.log" ]; then
+            cp "$WORK/prismd/serial.log" "$KEEP_WORK/prismd-serial.log"
         fi
     fi
     rm -rf "$WORK"
@@ -153,6 +161,32 @@ boot() {
 frame_time() { printf '%s\n' "$1" | awk '/^FRAME /{print $2}'; }
 # The GOP mode prism_session.py prints for the first frame, WxH.
 resolution() { printf '%s\n' "$1" | awk '/^RESOLUTION /{print $2; exit}'; }
+
+# One boot of `-- mode=prismd`: no screen reader, because init's exit powers
+# the machine off and the serial log carries what prismd and its client
+# printed. It needs no NIC: init starts no network service in this mode. The
+# cmdline is rewritten in the shared ESP; this boot runs last.
+boot_prismd() {
+    local dir="$WORK/prismd"
+    local serial="$dir/serial.log"
+    mkdir -p "$dir"
+    printf '%s\n' "-- mode=prismd" > "$WORK/esp/harland/cmdline"
+    local pvars=()
+    for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do
+        if [ -f "$p" ]; then
+            cp "$p" "$WORK/prismd-vars.fd"
+            pvars=(-drive "if=pflash,format=raw,file=$WORK/prismd-vars.fd")
+            break
+        fi
+    done
+    timeout "$TIMEOUT" qemu-system-x86_64 -cpu Haswell-v1 -smp 4 -m 2G \
+        -machine q35 \
+        -device "VGA,edid=on,xres=$GOP_WIDTH,yres=$GOP_HEIGHT" \
+        -device "virtio-keyboard-pci,romfile=" \
+        -serial "file:$serial" -display none -no-reboot -monitor none \
+        -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${pvars[@]}" \
+        -drive "format=raw,file=fat:rw:$WORK/esp" >/dev/null 2>&1
+}
 
 rc=0
 out_none="$(boot no-serial none)" || rc=1
@@ -219,6 +253,29 @@ if [ "$rc" -eq 0 ]; then
     done
 fi
 
+# The display-server boot: one client creates a surface on a buffer prismd
+# grants, prismd composites it and logs a frame time, then both stop and the
+# machine powers off (AGAST #5555).
+prismd_rc=0
+boot_prismd || prismd_rc=$?
+if [ "$prismd_rc" -ne 0 ]; then
+    echo "FAIL: the mode=prismd boot did not power off (qemu $prismd_rc)" >&2
+    rc=1
+fi
+for marker in "prismd: client connected" "prismd: surface 1 64x48" \
+              "prismd: frame 1 composite" "prismd: sample at" "rgb 255 0 0" \
+              "prism_client: filled 64x48" "prism_client: frame 1 for surface 1" \
+              "[init_prismd] client exited 0" "[init_prismd] prismd exited 0"; do
+    if ! grep -aqF "$marker" "$WORK/prismd/serial.log" 2>/dev/null; then
+        echo "FAIL: the mode=prismd boot did not report '$marker' (AGAST #5555)" >&2
+        rc=1
+    fi
+done
+if [ "$rc" -ne 0 ] && [ -f "$WORK/prismd/serial.log" ]; then
+    echo "----- mode=prismd serial log (tail) -----" >&2
+    tail -40 "$WORK/prismd/serial.log" | sed 's/^/  prismd: /' >&2
+fi
+
 if [ "$rc" -eq 0 ]; then
     echo "PASS: make prism boots the Indium session, no serial console"
     echo "PASS: the login is compositor-drawn under the Indium wordmark, not a terminal tile"
@@ -226,6 +283,7 @@ if [ "$rc" -eq 0 ]; then
     echo "PASS: one Ctrl-C stopped a running ping and returned the prompt"
     echo "PASS: vkcube splits the screen, resizes with the layout, and spins"
     echo "PASS: /bin/rz --version ran in the Indium image (serial log)"
+    echo "PASS: prismd took a client, composited its surface, logged a frame time, and stopped"
     echo "PASS: Indium renders at ${size_none} (min ${GOP_MIN_WIDTH}x${GOP_MIN_HEIGHT})"
     echo "Indium first frame: no serial ${t_none}s; serial file ${t_file}s"
 fi
