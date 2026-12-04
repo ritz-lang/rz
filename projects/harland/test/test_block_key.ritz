@@ -1,0 +1,164 @@
+# Harland block-key tests: the syscall's capability gate, the store's
+# install/copy/wipe contract, and the absent-key answer the crypt layer
+# reads. The kernel's "block-key" boot self-test drives the same handlers
+# on a real ChaCha20 round trip (cap/blockkey_selftest.ritz).
+#
+# As in test_shm_create.ritz the cap tables outlive each test function, so
+# each test uses pids of its own and never calls cap_table_init (it prints
+# through the serial port).
+
+import syscall.errno { Errno }
+import cap.types { CAP_TYPE_BLOCK, CAP_RIGHT_READ, CAP_RIGHT_WRITE }
+import cap.table { CapTable, cap_table_alloc, cap_table_free_pid, cap_kernel_grant }
+import cap.syscall { sys_block_key_install, sys_block_key_wipe }
+import fs.block_key {
+    BLOCK_KEY_BYTES, block_key_install, block_key_installed, block_key_take,
+    block_key_wipe,
+}
+
+# The last IRQ handle dropped quiesces its device; on the host none is bound.
+pub fn driver_quiesce_object(pid: u32, object_id: u64)
+    return
+
+# The host has one CPU, never idle.
+pub fn cpu_index() -> i32
+    0
+
+pub fn cpu_kick_if_idle(cpu: i32)
+    return
+
+# Every host process is on CPU 0, so every unmap is local.
+pub fn lapic_send_fixed_ipi(dest_apic: u32, vector: u8)
+    return
+
+pub fn lapic_eoi()
+    return
+
+pub fn ap_call_run(kind: u32) -> i32
+    -1
+
+const PID_WRITE: u32 = 0xFFFFFA00
+const PID_READ: u32 = 0xFFFFFA01
+const PID_NONE: u32 = 0xFFFFFA02
+const PID_TABLE: u32 = 0xFFFFFA03
+
+# A key with every byte distinct, so a copy that shifts or truncates shows.
+fn test_key() -> [32]u8
+    var key: [32]u8
+    for i in 0..BLOCK_KEY_BYTES
+        key[i] = (0xA0 + i) as u8
+    key
+
+# A table for `pid`, then a CAP_TYPE_BLOCK handle with `rights`.
+fn table_with_block(pid: u32, rights: u32) -> bool
+    if cap_table_alloc(pid) == 0 as *CapTable
+        return false
+    cap_kernel_grant(pid, CAP_TYPE_BLOCK, rights, 0).index != 0xFFFFFFFF
+
+[[test]]
+fn test_install_needs_cap_block_with_write() -> i32
+    block_key_wipe()
+    let key: [32]u8 = test_key()
+    if not table_with_block(PID_WRITE, CAP_RIGHT_WRITE)
+        return 1
+    if not table_with_block(PID_READ, CAP_RIGHT_READ)
+        return 2
+    if cap_table_alloc(PID_TABLE) == 0 as *CapTable
+        return 3
+    assert sys_block_key_install(PID_NONE, @key) == Errno.Perm as i64, "no table"
+    assert sys_block_key_install(PID_TABLE, @key) == Errno.Perm as i64, "no block cap"
+    assert sys_block_key_install(PID_READ, @key) == Errno.Perm as i64, "read has no write"
+    assert not block_key_installed(), "a refused install leaves no key"
+    cap_table_free_pid(PID_TABLE)
+    cap_table_free_pid(PID_WRITE)
+    cap_table_free_pid(PID_READ)
+    0
+
+[[test]]
+fn test_install_rejects_a_short_key() -> i32
+    block_key_wipe()
+    if not table_with_block(PID_WRITE, CAP_RIGHT_WRITE)
+        return 1
+    var short: [16]u8
+    var long: [48]u8
+    assert sys_block_key_install(PID_WRITE, @short) == Errno.Inval as i64, "16 bytes"
+    assert sys_block_key_install(PID_WRITE, @long) == Errno.Inval as i64, "48 bytes"
+    assert not block_key_installed(), "a refused install leaves no key"
+    cap_table_free_pid(PID_WRITE)
+    0
+
+[[test]]
+fn test_install_copies_the_key_in_and_take_reads_it() -> i32
+    block_key_wipe()
+    if not table_with_block(PID_WRITE, CAP_RIGHT_WRITE)
+        return 1
+    let key: [32]u8 = test_key()
+    assert sys_block_key_install(PID_WRITE, @key) == 0, "a write cap installs"
+    assert block_key_installed(), "the store holds a key"
+    match block_key_take()
+        Some(out) =>
+            for i in 0..BLOCK_KEY_BYTES
+                assert out[i] == key[i], "the byte copied back is the byte installed"
+        None =>
+            assert false, "an installed key is readable"
+    block_key_wipe()
+    cap_table_free_pid(PID_WRITE)
+    0
+
+[[test]]
+fn test_wipe_removes_the_key_and_is_idempotent() -> i32
+    block_key_wipe()
+    if not table_with_block(PID_WRITE, CAP_RIGHT_WRITE)
+        return 1
+    let key: [32]u8 = test_key()
+    assert sys_block_key_install(PID_WRITE, @key) == 0, "install"
+    assert sys_block_key_wipe(PID_WRITE) == 0, "wipe"
+    assert not block_key_installed(), "no key after a wipe"
+    match block_key_take()
+        Some(_) =>
+            assert false, "an absent key is not readable"
+        None => pass
+    assert sys_block_key_wipe(PID_WRITE) == 0, "a second wipe is a no-op"
+    cap_table_free_pid(PID_WRITE)
+    0
+
+[[test]]
+fn test_wipe_needs_cap_block_with_write() -> i32
+    block_key_wipe()
+    if not table_with_block(PID_WRITE, CAP_RIGHT_WRITE)
+        return 1
+    if not table_with_block(PID_READ, CAP_RIGHT_READ)
+        return 2
+    let key: [32]u8 = test_key()
+    assert sys_block_key_install(PID_WRITE, @key) == 0, "install first"
+    assert sys_block_key_wipe(PID_NONE) == Errno.Perm as i64, "no table"
+    assert sys_block_key_wipe(PID_READ) == Errno.Perm as i64, "read has no write"
+    assert block_key_installed(), "a refused wipe leaves the key"
+    assert sys_block_key_wipe(PID_WRITE) == 0, "the holder wipes"
+    cap_table_free_pid(PID_WRITE)
+    cap_table_free_pid(PID_READ)
+    0
+
+# A second install replaces the first: the copy back is the new key, never a
+# mix of the two.
+[[test]]
+fn test_a_second_install_replaces_the_key() -> i32
+    block_key_wipe()
+    var first: [32]u8 = [0x11; 32]
+    var second: [32]u8 = [0x22; 32]
+    match block_key_install(@first)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the first install"
+    match block_key_install(@second)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the second install"
+    match block_key_take()
+        Some(out) =>
+            for i in 0..BLOCK_KEY_BYTES
+                assert out[i] == 0x22, "every byte is the second key's"
+        None =>
+            assert false, "the replacement is readable"
+    block_key_wipe()
+    0
