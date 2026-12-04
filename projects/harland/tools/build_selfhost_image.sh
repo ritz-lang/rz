@@ -23,7 +23,7 @@
 # default Makefile targets or the Indium plan's /bin; src_check
 # stages in /test and is only this image's /bin/init.
 #
-# Environment: COMPILER (the OS build's compiler, default ritz0),
+# Environment: COMPILER (the OS build's compiler, default ritz1_bootstrap),
 # SKIP_BUILD=1 consumes an existing out/ and never rebuilds it (the gate).
 #
 # Exit: 0 the image is written; 1 a build or the manifest check failed;

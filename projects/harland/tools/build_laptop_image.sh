@@ -14,7 +14,8 @@
 # boots, so the rehearsal and CI see what Aaron writes.
 #
 # Usage: tools/build_laptop_image.sh [OUT.img] [SIZE_MIB]
-#        COMPILER=ritz0        compiler whose OS layer to build (default ritz0)
+#        COMPILER=NAME         compiler whose OS layer to build (default
+#                              ritz1_bootstrap; ritz0 only when named)
 #        SKIP_BUILD=1          consume an existing out/ tree read-only
 #
 # Exit: 0 built (prints the path and size); 1 a build failed;

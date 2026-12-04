@@ -627,34 +627,41 @@ def classify(step: Step, rc: int) -> str:
 _KEEP_WORK = re.compile(r'KEEP_WORK="([^"]+)"')
 
 
-# The env var build_os.sh and os_out.sh take the OS image's compiler from
-# (ritz0 when unset), and the compiler a userland gate builds it with.
+# The env var build_os.sh and os_out.sh take the OS image's compiler from,
+# the compiler they default to, and the override a compiler change needs.
 OS_COMPILER_ENV = "RZ_OS_COMPILER"
-USERLAND_OS_COMPILER = "ritz1_bootstrap"
+DEFAULT_OS_COMPILER = "ritz1_bootstrap"
+COMPILER_CHANGE_OS_COMPILER = "ritz0"
 
 
 def scope_os_compiler(steps: list[Step], diff_base: str | None) -> list[str]:
-    """Build build-all's OS image, and boot it, under ritz1_bootstrap when no
-    change since `diff_base` can reach the compiler (AGAST #5656).
+    """Build build-all's OS image, and boot it, under ritz0 only when a
+    change since `diff_base` may reach the compiler.
 
-    ritz0 and ritz1 are at parity, so only a change to the compiler needs
-    the image ritz0 builds; tools/compiler_scope.py is the same fail-safe
-    verdict that leaves the bootstrap job out.  Sets RZ_OS_COMPILER on each
-    build-all step whose workflow `env:` does not name one, and returns the
-    lines to print: none without a base or a build-all step.
+    build_os.sh and os_out.sh default to ritz1_bootstrap; ritz0 and ritz1
+    are at parity, so only a compiler change needs the image ritz0 builds.
+    tools/compiler_scope.py is the same fail-safe verdict that leaves the
+    bootstrap job out, and with no `diff_base` to judge, the gate takes
+    ritz0 too.  Sets RZ_OS_COMPILER=ritz0 on each build-all step whose
+    workflow `env:` does not name a compiler, and returns the lines to
+    print: none without a build-all step.
     """
     os_steps = [s for s in steps if s.job == "build-all"]
-    if not diff_base or not os_steps:
+    if not os_steps:
         return []
-    decision = compiler_scope.decide(REPO_ROOT, diff_base)
-    if not decision.skip:
-        return ["build-all: the OS image and its boots under ritz0 "
-                "(tools/compiler_scope.py: a change may reach the compiler)"]
+    if diff_base:
+        decision = compiler_scope.decide(REPO_ROOT, diff_base)
+        if decision.skip:
+            return [f"build-all: the OS image and its boots under "
+                    f"{DEFAULT_OS_COMPILER} (tools/compiler_scope.py: no "
+                    "change can reach the compiler)"]
+        why = "tools/compiler_scope.py: a change may reach the compiler"
+    else:
+        why = "no --diff-base: a change may reach the compiler"
     for s in os_steps:
-        s.env.setdefault(OS_COMPILER_ENV, USERLAND_OS_COMPILER)
-    return [f"build-all: the OS image and its boots under {USERLAND_OS_COMPILER}, "
-            "not ritz0 (tools/compiler_scope.py: no change can reach the "
-            "compiler, AGAST #5656)"]
+        s.env.setdefault(OS_COMPILER_ENV, COMPILER_CHANGE_OS_COMPILER)
+    return [f"build-all: the OS image and its boots under "
+            f"{COMPILER_CHANGE_OS_COMPILER}, not {DEFAULT_OS_COMPILER} ({why})"]
 
 
 def plan_boot_order(steps: list[Step], boot_names: set[str], *,

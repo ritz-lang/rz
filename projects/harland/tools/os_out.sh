@@ -6,7 +6,8 @@
 #
 # Defines:
 #   OS_COMPILER    the compiler whose image to boot (COMPILER, else
-#                  RZ_OS_COMPILER, else ritz0)
+#                  RZ_OS_COMPILER, else ritz1_bootstrap; ritz0 only when
+#                  one of them names it)
 #   OUT_DIR        out/<compiler>/<profile>
 #   KERNEL_ELF      $OUT_DIR/harland.elf
 #   LOADER_EFI      $OUT_DIR/BOOTX64.EFI
@@ -32,7 +33,7 @@ PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
 OS_BUILD_PY="$PROJECTS_DIR/indium/tools/os_build.py"
 
-OS_COMPILER="${COMPILER:-${RZ_OS_COMPILER:-ritz0}}"
+OS_COMPILER="${COMPILER:-${RZ_OS_COMPILER:-ritz1_bootstrap}}"
 OS_PROFILE="${OS_PROFILE:-debug}"
 OUT_DIR="$ROOT_DIR/out/$OS_COMPILER/$OS_PROFILE"
 KERNEL_ELF="$OUT_DIR/harland.elf"

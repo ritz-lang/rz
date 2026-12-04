@@ -132,10 +132,10 @@ def _tree(root: Path) -> Path:
 
 
 def _plant_image(root: Path) -> None:
-    """out/ritz0/debug/ with the ELFs the boot needs + a matching MANIFEST."""
+    """out/ritz1_bootstrap/debug/ with the ELFs the boot needs + a matching MANIFEST."""
     import hashlib
     import json as _json
-    out = root / "out" / "ritz0" / "debug"
+    out = root / "out" / "ritz1_bootstrap" / "debug"
     (out / "initramfs").mkdir(parents=True, exist_ok=True)
     files = {}
     for rel in ("harland.elf", "BOOTX64.EFI", "initramfs/init.elf"):
@@ -143,7 +143,7 @@ def _plant_image(root: Path) -> None:
         p.touch()
         files[rel] = hashlib.sha256(b"").hexdigest()
     (out / "MANIFEST").write_text(_json.dumps({
-        "version": 1, "compiler": "ritz0", "profile": "debug",
+        "version": 1, "compiler": "ritz1_bootstrap", "profile": "debug",
         "source_tree": "", "files": files,
     }))
 

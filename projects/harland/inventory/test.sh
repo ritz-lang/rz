@@ -58,7 +58,7 @@ fi
 [ -n "${OVMF_CODE:-}" ] && [ -f "$OVMF_CODE" ] || setup_error "OVMF not found (ovmf package)"
 
 os_out_build
-[ -f "$EFI" ] || setup_error "no $EFI (build the OS: projects/indium/tools/build_os.sh ritz0)"
+[ -f "$EFI" ] || setup_error "no $EFI (build the OS: projects/indium/tools/build_os.sh)"
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/hwinv-test.XXXXXX")
 cleanup() {

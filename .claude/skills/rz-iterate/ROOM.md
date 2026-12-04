@@ -75,8 +75,8 @@ vouches that the subsystems you changed pass **in full** on that commit.
    runtime,ritzlib}/`) plans `pkg:<p>`: its build and tests under
    ritz1_bootstrap. A diff that does plans `parity:<p>`, all three
    compilers. Boot tests you run by hand (`test_prism_boot.sh`, harland's
-   `test_*_boot.sh`) default to the ritz0 image: give them
-   `COMPILER=ritz1_bootstrap` (and `build_os.sh ritz1_bootstrap`) unless
+   `test_*_boot.sh`) and `build_os.sh` default to the ritz1_bootstrap
+   image; give them `COMPILER=ritz0` (and `build_os.sh ritz0`) only when
    your diff touches the language
    (`projects/ritz/docs/TESTING.md`, "Which compiler tests a package").
 
