@@ -4965,6 +4965,7 @@ went with that shape of `main` (AGAST #204).
 | `p.is_set` | `fn(name: StrView) -> bool` | Option given at all? |
 | `p.value` | `fn(name: StrView) -> Option<StrView>` | Given value (the last, when repeated), else default, else None |
 | `p.values` | `fn(name: StrView) -> Vec<StrView>` | Every value given for a repeatable option, in order; no default, empty for a switch or unknown name |
+| `p.values_of` | `fn(names: [StrView]) -> Vec<ArgValue>` | Every value of any of `names`, interleaved in command-line order; each `ArgValue { which, value }` names its option by index into `names` |
 | `p.count` | `fn(name: StrView) -> i64` | How many times the option was given (`-vvv` is 3); 0 for an unknown name |
 | `p.int` | `fn(name: StrView) -> Result<i64, ArgError>` | `p.value(name)` as an i64 |
 | `p.positional` | `fn(i: i64) -> Option<StrView>` | i-th positional |
