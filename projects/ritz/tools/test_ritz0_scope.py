@@ -603,6 +603,10 @@ INPUT_STEP_ROWS = [
     # execs it; regression.sh calls it too.
     ("projects/ritz/tools/job_sizing.py", True, True),
     ("projects/ritz/Makefile", True, True),
+    # AGAST #5635: Stage 2's `make -C ritz1 ritz1_bootstrap` resolves the
+    # tree's default seed through ../scripts/release-seed.sh, which reads the
+    # registry.  The harness self-tests never touch ritz1's Makefile.
+    ("projects/ritz/release/seeds", False, True),
     ("projects/ritz/examples/tier1_basics/01_hello/src/main.ritz", True, True),
     ("projects/ritz/examples/tier1_basics/01_hello/test.sh", True, True),
     ("known-failures/4000.toml", True, True),
@@ -973,6 +977,20 @@ def test_the_harness_audit_covers_the_makefiles_job_sizing_read():
         '1 openat(AT_FDCWD</x>, "@/projects/ritz/tools/job_sizing.py", O_RDONLY|O_CLOEXEC) = 3</x/projects/ritz/tools/job_sizing.py>',
     )
     assert ritz0_scope.audit(REAL, ritz0_scope.HARNESS, log) == []
+
+
+def test_the_regression_audit_covers_the_release_seed_registry():
+    """AGAST #5635: Stage 2's `make -C ritz1 ritz1_bootstrap` parses ritz1's
+    Makefile, which runs ../scripts/release-seed.sh to resolve the tree's
+    default SEED; the script opens and stats the registry.  Both are inputs:
+    the seed decides which compiler builds stage 1, so its registry must run
+    the regression."""
+    log = _trace(
+        REAL,
+        '1 openat(AT_FDCWD<@/projects/ritz>, "release/seeds", O_RDONLY|O_CLOEXEC) = 3<@/projects/ritz/release/seeds>',
+        '1 newfstatat(AT_FDCWD</x>, "@/projects/ritz/release/seeds", {st_mode=S_IFREG|0644, ...}, 0) = 0',
+    )
+    assert ritz0_scope.audit(REAL, ritz0_scope.REGRESSION, log) == []
 
 
 def test_the_harness_audit_covers_the_reject_parity_pytest_run():

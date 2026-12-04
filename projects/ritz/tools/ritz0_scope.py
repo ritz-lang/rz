@@ -269,6 +269,11 @@ REGRESSION = Step(
            "projects/ritz/runtime/",
            "projects/ritz/examples/",
            "projects/ritz/scripts/",
+           # Stage 2 runs `make -C ritz1 ritz1_bootstrap`, whose Makefile
+           # resolves the tree's default SEED through
+           # scripts/release-seed.sh, which reads this registry.  A change to
+           # it changes which compiler builds stage 1 (AGAST #5635).
+           "projects/ritz/release/seeds",
            "projects/ritz/tools/job_sizing.py",
            "projects/ritz/tools/known_failures.py",
            "projects/ritz/Makefile",
