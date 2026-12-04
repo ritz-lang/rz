@@ -1484,6 +1484,9 @@ def test_wide_integers_match_clang(rllvm_bin, tmp_path):
     ("%a = load i96, ptr %p\n  %b = add i96 %a, 1\n  store i96 %b, ptr %p", "add on i96"),
     ("%a = load i96, ptr %p\n  %b = trunc i96 %a to i64\n  store i64 %b, ptr %p", "trunc on i96"),
     ("%a = load i72, ptr %p\n  store i72 %a, ptr %p", "type 'i72'"),
+    # 2^64: a decimal literal past i64 is refused, never wrapped to 0.
+    ("store i128 18446744073709551616, ptr %p",
+     "a wide integer literal past i64 '18446744073709551616'"),
 ])
 def test_other_wide_integer_uses_are_unsupported(rllvm_bin, tmp_path, body, what):
     src = tmp_path / "w.ll"

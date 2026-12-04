@@ -13,37 +13,35 @@
 #
 # The alloca keeps its wide type: layout.ritz sizes and aligns it.
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMap, hashmap_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import rllvm.gen { fail_named, fail_unsupported }
 import rllvm.ir
-import rllvm.lower { int_value, opcode_name }
-import rllvm.opt_ir { add_int, add_local, emit, fresh, inst_blank, rebuild_block, reserve_pool }
+import rllvm.lower { opcode_name }
+import rllvm.opt_ir {
+    add_int, add_local, emit, fresh, inst_blank, rebuild_block, reserve_pool
+}
 import rllvm.parse { Fail }
 
 const WORD_BITS: i64 = 64
 const WORD_BYTES: i64 = 8
 const HEX_DIGITS_PER_WORD: i64 = 16
 
-# A wide SSA value and the names of its words, low word first.
-struct WideLocal
-    name: StrView
-    first: i64      # in WideSplit.words
-    count: i64
-
+# The names of each wide SSA value's words, low word first: `first` maps
+# the value's name to where its words start in `words`.
 struct WideSplit
-    locals: Vec<WideLocal>
+    first: HashMap<StrView, i64>
     words: Vec<StrView>
 
 impl WideSplit
-    fn words_of(self: @WideSplit, name: StrView) -> Option<WideLocal>
-        for i in 0..self.locals.len
-            let w: WideLocal = self.locals.get(i)
-            if w.name.eq(name)
-                return Some(w)
-        None
+    # The name of word `k` of the wide value `name`, if it was split.
+    fn word_name(self: @WideSplit, name: StrView, k: i64) -> Option<StrView>
+        match self.first.get(name)
+            Some(at) => Some(self.words.get(at + k))
+            None => None
 
 # Split every integer wider than 64 bits in `m` into words. A module with
 # none is left as it is.
@@ -110,34 +108,48 @@ fn check_carriers(m: @Module) -> Result<(), Fail>
                 return Err(fail_unsupported(f.line, "a wide integer parameter"))
     Ok(())
 
-# What an instruction does with a wide integer.
+# What an instruction does with a wide integer, and that integer's type.
 enum WideUse
     Untouched
     Alloca
-    Load
-    Store
-    Bitwise
-    Compare
-    Other(i64)      # the wide type, for the message
+    Load(i64)
+    Store(i64)
+    Bitwise(i64)
+    Compare(i64)
+    Other(i64)
+
+# The type written before `inst`'s first operand, when it has one.
+fn first_operand_type(m: @Module, inst: @Inst) -> Option<i64>
+    if inst.count == 0
+        return None
+    Some(m.values.get(m.value_lists.get(inst.first)).ty)
+
+# A volatile or atomic wide access is not split: one access must stay one.
+fn access_use(inst: @Inst, ty: i64, split: WideUse) -> WideUse
+    if inst.is_volatile or inst.is_atomic then WideUse.Other(ty) else split
 
 fn wide_use(m: @Module, inst: @Inst) -> WideUse
-    let first_ty: i64 = if inst.count > 0 then m.values.get(m.value_lists.get(inst.first)).ty else -1
+    let first_ty: i64 = match first_operand_type(m, inst)
+        Some(ty) => ty
+        None => TY_VOID
     match inst.op
         Opcode.Alloca =>
             if is_wide(m, inst.ty)
                 return WideUse.Alloca
         Opcode.Load =>
             if is_wide(m, inst.ty)
-                return if inst.is_volatile or inst.is_atomic then WideUse.Other(inst.ty) else WideUse.Load
+                return access_use(inst, inst.ty, WideUse.Load(inst.ty))
         Opcode.Store =>
             if is_wide(m, first_ty)
-                return if inst.is_volatile or inst.is_atomic then WideUse.Other(first_ty) else WideUse.Store
+                return access_use(inst, first_ty, WideUse.Store(first_ty))
         Opcode.And | Opcode.Or | Opcode.Xor =>
             if is_wide(m, first_ty)
-                return WideUse.Bitwise
+                return WideUse.Bitwise(first_ty)
         Opcode.ICmp =>
             if is_wide(m, first_ty)
-                return if inst.pred.eq("eq") or inst.pred.eq("ne") then WideUse.Compare else WideUse.Other(first_ty)
+                if inst.pred.eq("eq") or inst.pred.eq("ne")
+                    return WideUse.Compare(first_ty)
+                return WideUse.Other(first_ty)
         _ => pass
     if is_wide(m, inst.ty)
         return WideUse.Other(inst.ty)
@@ -163,20 +175,15 @@ fn unsupported_use(m: @Module, inst: @Inst, ty: i64) -> Fail
 fn split_function(m: @&Module, f: @Function) -> Result<(), Fail>
     # Name every wide result's words first: a use may sit in a block laid
     # out before its definition's.
-    var split = WideSplit { locals: vec_new<WideLocal>(), words: vec_new<StrView>() }
+    var split = WideSplit { first: hashmap_new<StrView, i64>(), words: vec_new<StrView>() }
     for b in 0..f.nblocks
         let blk: Block = m.blocks.get(f.first_block + b)
         for i in 0..blk.count
             let inst: Inst = m.insts.get(blk.first + i)
-            let ty: i64 = match wide_use(m, @inst)
-                WideUse.Load => inst.ty
-                WideUse.Bitwise => m.values.get(m.value_lists.get(inst.first)).ty
-                _ => -1
-            if ty >= 0
-                let first: i64 = split.words.len
-                for _ in 0..word_count(width_of(m, ty))
-                    split.words.push(fresh(m))
-                split.locals.push(WideLocal { name: inst.name, first: first, count: split.words.len - first })
+            match wide_use(m, @inst)
+                WideUse.Load(ty) => name_words(m, @&split, inst.name, ty)
+                WideUse.Bitwise(ty) => name_words(m, @&split, inst.name, ty)
+                _ => pass
     for b in 0..f.nblocks
         let bi: i64 = f.first_block + b
         let blk: Block = m.blocks.get(bi)
@@ -187,13 +194,19 @@ fn split_function(m: @&Module, f: @Function) -> Result<(), Fail>
             match wide_use(m, @inst)
                 WideUse.Untouched => keep.push(at)
                 WideUse.Alloca => keep.push(at)
-                WideUse.Load => split_load(m, @split, @inst, @&keep)?
-                WideUse.Store => split_store(m, @split, @inst, @&keep)?
-                WideUse.Bitwise => split_bitwise(m, @split, @inst, @&keep)?
-                WideUse.Compare => split_compare(m, @split, @inst, @&keep)?
+                WideUse.Load(ty) => split_load(m, @split, @inst, ty, @&keep)
+                WideUse.Store(ty) => split_store(m, @split, @inst, ty, @&keep)?
+                WideUse.Bitwise(ty) => split_bitwise(m, @split, @inst, ty, @&keep)?
+                WideUse.Compare(ty) => split_compare(m, @split, @inst, ty, @&keep)?
                 WideUse.Other(ty) => return Err(unsupported_use(m, @inst, ty))
         rebuild_block(m, bi, @keep)
     Ok(())
+
+# A fresh name for each word of the wide value `name` of type `ty`.
+fn name_words(m: @&Module, split: @&WideSplit, name: StrView, ty: i64)
+    split.first.insert(name, split.words.len)
+    for _ in 0..word_count(width_of(m, ty))
+        split.words.push(fresh(m))
 
 fn operand_of(m: @Module, inst: @Inst, k: i64) -> i64
     m.value_lists.get(inst.first + k)
@@ -219,39 +232,34 @@ fn word_address(m: @&Module, ptr: i64, k: i64, inst: @Inst, keep: @&Vec<i64>) ->
     add_local(m, TY_PTR, name)
 
 # Word `k` of the wide operand `vid`: a split local's word, or a constant's.
-fn word_operand(m: @&Module, split: @WideSplit, vid: i64, k: i64, line: i64) -> Result<i64, Fail>
+fn word_operand(m: @&Module, split: @WideSplit, vid: i64, k: i64,
+                line: i64) -> Result<i64, Fail>
     let v: IrValue = m.values.get(vid)
-    let bits: i64 = width_of(m, v.ty)
-    let ty: i64 = word_type(bits, k)
+    let ty: i64 = word_type(width_of(m, v.ty), k)
     match v.kind
         ValueKind.Local =>
-            match split.words_of(v.text)
-                Some(w) => Ok(add_local(m, ty, split.words.get(w.first + k)))
+            match split.word_name(v.text, k)
+                Some(name) => Ok(add_local(m, ty, name))
                 None => Err(fail_named(line, "a wide integer from", v.text))
-        ValueKind.Int => Ok(add_int(m, ty, literal_word(v.text, k)))
+        ValueKind.Int => Ok(add_int(m, ty, literal_word(v.text, k, line)?))
         ValueKind.Zero | ValueKind.Undef => Ok(add_int(m, ty, 0))
         _ => Err(fail_unsupported(line, "this wide integer operand"))
 
-fn result_word(m: @&Module, split: @WideSplit, name: StrView, k: i64) -> StrView
-    match split.words_of(name)
-        Some(w) => split.words.get(w.first + k)
-        None => fresh(m)
-
-fn split_load(m: @&Module, split: @WideSplit, inst: @Inst, keep: @&Vec<i64>) -> Result<(), Fail>
-    let bits: i64 = width_of(m, inst.ty)
+fn split_load(m: @&Module, split: @WideSplit, inst: @Inst, ty: i64, keep: @&Vec<i64>)
+    let bits: i64 = width_of(m, ty)
     let ptr: i64 = operand_of(m, inst, 0)
     for k in 0..word_count(bits)
         let address: i64 = word_address(m, ptr, k, inst, keep)
         var ops: Vec<i64> = vec_new<i64>()
         ops.push(address)
-        let name: StrView = result_word(m, split, inst.name, k)
+        let name: StrView = split.word_name(inst.name, k).unwrap_or("")
         keep.push(emit(m, placed(Opcode.Load, name, word_type(bits, k), inst), @ops))
-    Ok(())
 
-fn split_store(m: @&Module, split: @WideSplit, inst: @Inst, keep: @&Vec<i64>) -> Result<(), Fail>
+fn split_store(m: @&Module, split: @WideSplit, inst: @Inst, ty: i64,
+               keep: @&Vec<i64>) -> Result<(), Fail>
     let value: i64 = operand_of(m, inst, 0)
     let ptr: i64 = operand_of(m, inst, 1)
-    let bits: i64 = width_of(m, m.values.get(value).ty)
+    let bits: i64 = width_of(m, ty)
     for k in 0..word_count(bits)
         let word: i64 = word_operand(m, split, value, k, inst.line)?
         let address: i64 = word_address(m, ptr, k, inst, keep)
@@ -261,24 +269,26 @@ fn split_store(m: @&Module, split: @WideSplit, inst: @Inst, keep: @&Vec<i64>) ->
         keep.push(emit(m, placed(Opcode.Store, "", -1, inst), @ops))
     Ok(())
 
-fn split_bitwise(m: @&Module, split: @WideSplit, inst: @Inst, keep: @&Vec<i64>) -> Result<(), Fail>
+fn split_bitwise(m: @&Module, split: @WideSplit, inst: @Inst, ty: i64,
+                 keep: @&Vec<i64>) -> Result<(), Fail>
     let a: i64 = operand_of(m, inst, 0)
     let b: i64 = operand_of(m, inst, 1)
-    let bits: i64 = width_of(m, m.values.get(a).ty)
+    let bits: i64 = width_of(m, ty)
     for k in 0..word_count(bits)
         var ops: Vec<i64> = vec_new<i64>()
         ops.push(word_operand(m, split, a, k, inst.line)?)
         ops.push(word_operand(m, split, b, k, inst.line)?)
-        let name: StrView = result_word(m, split, inst.name, k)
+        let name: StrView = split.word_name(inst.name, k).unwrap_or("")
         keep.push(emit(m, placed(inst.op, name, -1, inst), @ops))
     Ok(())
 
 # `icmp eq` is every word equal, `icmp ne` any word different: the words'
 # compares joined by `and` or `or`, the last join taking the result's name.
-fn split_compare(m: @&Module, split: @WideSplit, inst: @Inst, keep: @&Vec<i64>) -> Result<(), Fail>
+fn split_compare(m: @&Module, split: @WideSplit, inst: @Inst, ty: i64,
+                 keep: @&Vec<i64>) -> Result<(), Fail>
     let a: i64 = operand_of(m, inst, 0)
     let b: i64 = operand_of(m, inst, 1)
-    let bits: i64 = width_of(m, m.values.get(a).ty)
+    let bits: i64 = width_of(m, ty)
     let join: Opcode = if inst.pred.eq("eq") then Opcode.And else Opcode.Or
     let words: i64 = word_count(bits)
     var acc: StrView = ""
@@ -303,14 +313,16 @@ fn split_compare(m: @&Module, split: @WideSplit, inst: @Inst, keep: @&Vec<i64>) 
 
 # Bits [64k, 64k + 64) of an integer literal: decimal (sign-extended past
 # its i64), `u0x` hex (zero-extended) or `s0x` hex (sign-extended from its
-# top digit).
-fn literal_word(text: StrView, k: i64) -> i64
+# top digit). A decimal literal past i64 is Unsupported, never wrapped.
+fn literal_word(text: StrView, k: i64, line: i64) -> Result<i64, Fail>
     let hex: bool = text.len > 3 and (text.starts_with("u0x") or text.starts_with("s0x"))
     if not hex
-        let v: i64 = int_value(text)
+        let v: i64 = match text.parse_i64()
+            Some(n) => n
+            None => return Err(fail_named(line, "a wide integer literal past i64", text))
         if k == 0
-            return v
-        return if v < 0 then -1 else 0
+            return Ok(v)
+        return Ok(if v < 0 then -1 else 0)
     let digits: StrView = text.skip(3)
     let negative: bool = text.starts_with("s0x") and hex_digit(digits.get(0)) >= 8
     var word: i64 = 0
@@ -322,7 +334,7 @@ fn literal_word(text: StrView, k: i64) -> i64
         else if negative
             d = 15
         word = word | (d << (4 * j))
-    word
+    Ok(word)
 
 fn hex_digit(c: u8) -> i64
     if c >= 'a' and c <= 'f'
