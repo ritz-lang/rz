@@ -1,12 +1,14 @@
-# The tiled desktop: one or two terminal panes side by side, on the
-# wallpaper.
+# The tiled desktops: terminal panes on the wallpaper, on ten desktops.
 #
 # Each pane is a session showing the grid of an interactive `/bin/rzsh` on
 # its own pseudo-terminal. The workspace pumps every pane's shell every
-# turn, so both keep running; only the focused pane's keys are forwarded.
-# Super+Space opens the second pane (a third is refused: the layout has
-# two), and Alt+Tab moves focus. `exit` in a pane closes it and the
-# survivor fills the screen; `exit` in the last pane logs out.
+# turn, on every desktop, so all keep running; only the focused pane of the
+# shown desktop gets typed keys. Every key event goes through the WM's grab
+# table first (`input.chords`): Alt+Enter (or Super+Space) opens a pane
+# tiled beside the others, Alt+Space cycles the layout, Alt+Tab moves the
+# focus and Alt+1..Alt+9, Alt+0 show desktops 1..10. `session.tiling` owns
+# where each pane goes. `exit` in a pane closes it and the rest retile;
+# `exit` in the session's last pane logs out.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
@@ -15,27 +17,38 @@ import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
 import backend.scanout { Scanout }
-import input.focus { PaneFocus }
+import input.chords { ChordAction, Dispatch, GrabTable }
 import input.key_event { InputEvent, KeyBytes, KEY_REPEAT, key_bytes, keycode }
+import input.keyboard { KeyboardState, ScrollKey }
 import input.router { HotkeyAction, InputRouter }
 import pump { DRAIN_BUDGET, Drained, drain }
-import protocol.event { KeyCode }
+import prismd.protocol { DESKTOP_COUNT }
+import protocol.event { KeyCode, KeyEvent }
 import session.art { paint_backdrop }
 import session.chrome { paint_tile_at }
 import session.desk { ACCENT, Session, session_paint_pane }
 import term.terminal { Terminal, shell_start }
-import session.tile { MAX_PANES, TILE_BORDER, Split, Tile, pane_rect }
+import session.tile {
+    DOT_EMPTY, DOT_OCCUPIED, TILE_BORDER, Tile, desktop_dot, tile_rect
+}
+import session.tiling { TileChange, Tiling }
+import types.id { SurfaceId }
 import types.picture { Picture }
 import types.rect { Rect }
+import wm.layout { Place, Preset }
 
 # One read from a shell's terminal; a burst is several, up to DRAIN_BUDGET.
 const SHELL_READ_CHUNK: i64 = 4096
 
-# One terminal tile: its screen session and the index of its shell in the
-# workspace's list (-1 once its shell has exited).
+# One terminal tile: its screen session, the index of its shell in the
+# workspace's list (-1 once its shell has exited), and where the tiling put
+# it. A pane on a desktop not shown keeps its rect and is not painted.
 struct Pane
     session: Session
     terminal: i64
+    surface: SurfaceId      # the tiling's name for the pane
+    rect: Rect
+    shown: bool
 
 pub struct Workspace
     width: i64
@@ -43,7 +56,8 @@ pub struct Workspace
     panes: Vec<Pane>
     terminals: Vec<Terminal>
     owners: Vec<i64>        # the pane index of each terminal
-    focus: PaneFocus
+    tiling: Tiling
+    grabs: GrabTable        # the WM's chords, matched before anything else
     router: InputRouter
     wallpaper: Picture      # behind the tiles, covering the screen from its top left
     chrome_stale: bool      # the wallpaper, tiles and rims must be repainted
@@ -54,66 +68,54 @@ impl Workspace
     # A workspace whose first pane is `session`, with a shell started on it,
     # on `wallpaper`, a picture the size of the screen.
     pub fn single(session: Session, wallpaper: Picture, width: i64, height: i64) -> Workspace
-        var panes: Vec<Pane> = vec_new<Pane>()
-        panes.push(Pane { session: session, terminal: -1 })
+        let area: Rect = tile_rect(width, height)
         var ws: Workspace = Workspace {
             width: width,
             height: height,
-            panes: panes,
+            panes: vec_new<Pane>(),
             terminals: vec_new<Terminal>(),
             owners: vec_new<i64>(),
-            focus: PaneFocus.new(1),
+            tiling: Tiling.new(area),
+            grabs: GrabTable.default(),
             router: InputRouter.new(),
             wallpaper: wallpaper,
             chrome_stale: true,
             dirty: true,
             logged_out: false
         }
-        let _started: bool = ws.start_shell(0)
+        # A new tiling's desktop is empty, so it has room for this pane.
+        match ws.tiling.open()
+            Some(first) =>
+                ws.panes.push(Pane {
+                    session: session, terminal: -1, surface: first, rect: area, shown: true
+                })
+                let _started: bool = ws.start_shell(0)
+            None => pass
         ws
 
     # How many panes are open.
     pub fn pane_count(self: @Workspace) -> i64
         self.panes.len()
 
-    # Super+Space: open a second pane on the right, focus it, and start its
-    # shell. False when the layout is already full (a third press does
-    # nothing).
-    pub fn open_terminal(self: @&Workspace) -> bool
-        if self.panes.len() >= MAX_PANES
-            return false
-        let count: i64 = self.panes.len() + 1
-        for i in 0..self.panes.len()
-            let p: @&Pane = @&*self.panes.get_ptr(i)
-            p.session.relayout(pane_rect(i, count, Split.Columns, self.width, self.height))
-            self.resize_terminal(i)
-        let slot: i64 = self.panes.len()
-        let s: Session = Session.pane(
-            pane_rect(slot, count, Split.Columns, self.width, self.height)
-        )
-        self.panes.push(Pane { session: s, terminal: -1 })
-        self.focus.set_count(count)
-        self.focus.focus(slot)
-        self.chrome_stale = true
-        self.dirty = true
-        let _started: bool = self.start_shell(slot)
-        true
+    # Move the keyboard to the shown desktop's next pane.
+    fn cycle_focus(self: @&Workspace)
+        if self.tiling.focus_next()
+            self.retile()
 
-    # Alt+Tab: the other pane takes the keyboard.
-    pub fn cycle_focus(self: @&Workspace)
-        self.focus.cycle()
-        self.chrome_stale = true
-        self.dirty = true
-
-    # The focused pane's index.
-    pub fn focused(self: @Workspace) -> i64
-        self.focus.focused()
+    # The index of the pane that takes typed keys, or None when the shown
+    # desktop is empty.
+    fn focused_pane(self: @Workspace) -> Option<i64>
+        match self.tiling.focused()
+            Some(surface) => pane_of(self, surface)
+            None => None
 
     # One key byte from the console. Forwarded to the focused pane's shell;
     # the session also reads the scroll sequences among them, and consumes the
     # compositor's Ctrl-T while a guest tile is up.
     pub fn key_byte(self: @&Workspace, b: u8)
-        let i: i64 = self.focus.focused()
+        let i: i64 = match self.focused_pane()
+            Some(found) => found
+            None => return
         let p: @&Pane = @&*self.panes.get_ptr(i)
         if p.session.guest_key(b)
             self.dirty = true
@@ -125,36 +127,53 @@ impl Workspace
             let _ok: bool = t.write(@one)
         self.dirty = true
 
-    # One key event from the input device: a window chord, or text for the
+    # One key event from the input device. The grab table sees it first: a
+    # chord drives the tiling and never reaches a pane. Otherwise the session's
+    # own hotkeys (Super+Space) are checked, and the rest is text for the
     # focused pane. The device carries modifiers the console bytes drop.
-    pub fn key_event(self: @&Workspace, event: InputEvent) -> Option<HotkeyAction>
+    pub fn key_event(self: @&Workspace, event: InputEvent)
         if not event.is_key()
-            return None
-        match keycode(event.code)
-            Some(key) =>
-                if event.is_release()
-                    self.router.handle_key_up(key)
-                    return None
-                let repeat: bool = event.value == KEY_REPEAT
-                let action: Option<HotkeyAction> = self.router.handle_key_down(key)
-                match action
-                    Some(a) =>
-                        # A held chord repeats the chord; it must not also
-                        # type the key into the pane.
-                        if not repeat
-                            self.apply_hotkey(a)
-                        Some(a)
-                    None =>
-                        self.type_key(key)
-                        None
-            None => None
+            return
+        let key: KeyCode = match keycode(event.code)
+            Some(k) => k
+            None => return
+        if event.is_release()
+            self.router.handle_key_up(key)
+            return
+        let repeat: bool = event.value == KEY_REPEAT
+        match self.grabs.press(key, self.router.current_modifiers(), repeat)
+            Dispatch.Grab(action) =>
+                self.hold(key)
+                self.apply_chord(action)
+                return
+            Dispatch.Swallow =>
+                self.hold(key)
+                return
+            Dispatch.Pass => pass
+        match self.router.handle_key_down(key)
+            Some(action) =>
+                # A held hotkey repeats the hotkey; it must not also type
+                # the key into the pane.
+                if not repeat
+                    self.apply_hotkey(action)
+            None => self.type_key(key)
+
+    # Record a key the grab table consumed as held, so its release balances.
+    fn hold(self: @&Workspace, key: KeyCode)
+        let kbd: @&KeyboardState = self.router.keyboard_state()
+        let _down: KeyEvent = kbd.key_down(key)
 
     # The bytes `key` types, into the focused pane's shell (a scroll key
     # moves the viewport instead).
     fn type_key(self: @&Workspace, key: KeyCode)
-        let i: i64 = self.focus.focused()
+        # Taken before the focus is looked up, so a scroll key pressed on an
+        # empty desktop does not wait for the next key typed into a pane.
+        let scroll: Option<ScrollKey> = self.router.take_scroll_request()
+        let i: i64 = match self.focused_pane()
+            Some(found) => found
+            None => return
         let p: @&Pane = @&*self.panes.get_ptr(i)
-        match self.router.take_scroll_request()
+        match scroll
             Some(request) =>
                 p.session.scroll(request)
                 self.dirty = true
@@ -210,9 +229,9 @@ impl Workspace
             self.dirty = true
         changed
 
-    # Close every shell that has exited. A pane that is not the last closes
-    # (an `exit`), and the survivors relayout; the last pane restarts its
-    # shell. True when the layout changed.
+    # Close every shell that has exited. A pane that is not the session's
+    # last closes (an `exit`) and its desktop retiles; the last pane's exit
+    # logs out. True when the layout changed.
     pub fn reap(self: @&Workspace) -> bool
         var reaped: bool = false
         var j: i64 = 0
@@ -286,22 +305,63 @@ impl Workspace
                 self.dirty = true
                 false
 
-    # `exit` at a pane's shell closes it: the other fills the screen. The
-    # last pane stays (a blank desktop is not useful).
+    # `exit` at a pane's shell closes it, and its desktop retiles. The
+    # session's last pane stays: its exit is the logout.
     fn close_pane(self: @&Workspace, i: i64)
         if self.panes.len() <= 1
             return
-        let _gone: Pane = self.panes.remove(i)
+        let gone: Pane = self.panes.remove(i)
+        let _closed: bool = self.tiling.close(gone.surface)
         self.renumber_owners(i)
-        let count: i64 = self.panes.len()
-        for k in 0..count
-            let p: @&Pane = @&*self.panes.get_ptr(k)
-            p.session.relayout(pane_rect(k, count, Split.Columns, self.width, self.height))
-            self.resize_terminal(k)
-        self.focus.set_count(count)
-        self.focus.focus(0)
+        self.retile()
+
+    # A new pane for `surface`, which the tiling just opened, at its place
+    # on the shown desktop, with its shell started.
+    fn add_pane(self: @&Workspace, surface: SurfaceId)
+        let slot: i64 = self.panes.len()
+        let places: Vec<Place> = self.tiling.places()
+        let rect: Rect = match place_of(@places, surface)
+            Some(place) => place.rect()
+            None => tile_rect(self.width, self.height)
+        self.panes.push(Pane {
+            session: Session.pane(rect), terminal: -1, surface: surface, rect: rect, shown: true
+        })
+        self.retile()
+        let _started: bool = self.start_shell(slot)
+
+    # Lay every pane out where the tiling puts it: the shown desktop's panes
+    # at their places, resized when the place moved; the rest hidden. The
+    # state goes on the console, so a transcript shows each change.
+    fn retile(self: @&Workspace)
+        let places: Vec<Place> = self.tiling.places()
+        for i in 0..self.panes.len()
+            let p: @&Pane = @&*self.panes.get_ptr(i)
+            match place_of(@places, p.surface)
+                Some(place) =>
+                    p.shown = place.visible()
+                    if not same_rect(p.rect, place.rect())
+                        p.rect = place.rect()
+                        p.session.relayout(p.rect)
+                        self.resize_terminal(i)
+                None => p.shown = false
         self.chrome_stale = true
         self.dirty = true
+        let desktop: i64 = self.tiling.active() + 1
+        let shown: i64 = self.tiling.count_on(self.tiling.active())
+        let layout: StrView = preset_name(self.tiling.preset())
+        print("prism: desktop {desktop}, {shown} panes, {layout}\n")
+
+    # A chord the grab table took. The launcher is not part of this session
+    # yet, so its chord is consumed and does nothing.
+    fn apply_chord(self: @&Workspace, action: ChordAction)
+        match self.tiling.apply(action)
+            TileChange.Opened(surface) => self.add_pane(surface)
+            TileChange.Full => pass
+            TileChange.Switched(_) => self.retile()
+            TileChange.Cycled(_) => self.retile()
+            TileChange.Focused => self.retile()
+            TileChange.Launcher => pass
+            TileChange.Unchanged => pass
 
     # After pane `gone` closed, the panes its right-hand neighbours own are
     # one index lower in the workspace's list.
@@ -320,8 +380,7 @@ impl Workspace
 
     fn apply_hotkey(self: @&Workspace, action: HotkeyAction)
         match action
-            HotkeyAction.OpenTerminal =>
-                let _opened: bool = self.open_terminal()
+            HotkeyAction.OpenTerminal => self.apply_chord(ChordAction.NewTerminal)
             HotkeyAction.CycleWindows => self.cycle_focus()
             HotkeyAction.OpenCommandPrompt => pass
             HotkeyAction.SplayWindows => pass
@@ -335,6 +394,33 @@ fn terminal_exited(w: @&Workspace, j: i64) -> bool
     let t: @&Terminal = @&*w.terminals.get_ptr(j)
     t.ended() and t.exited()
 
+# The index of the pane the tiling calls `surface`.
+fn pane_of(w: @Workspace, surface: SurfaceId) -> Option<i64>
+    for i in 0..w.panes.len()
+        let p: @Pane = @w.panes[i]
+        if p.surface.raw() == surface.raw()
+            return Some(i)
+    None
+
+# The place `surface` has among `places`.
+fn place_of(places: @Vec<Place>, surface: SurfaceId) -> Option<Place>
+    for i in 0..places.len()
+        let place: Place = places.get(i)
+        if place.surface().raw() == surface.raw()
+            return Some(place)
+    None
+
+fn same_rect(a: Rect, b: Rect) -> bool
+    a.x == b.x and a.y == b.y and a.width == b.width and a.height == b.height
+
+# The layout's name in the console's state line.
+fn preset_name(preset: Preset) -> StrView
+    match preset
+        Preset.Vsplit => "columns"
+        Preset.Hsplit => "rows"
+        Preset.Bento => "bento"
+        Preset.Full => "full"
+
 # Point the panes that owned a terminal after `gone` one index lower.
 fn renumber_terminals(w: @&Workspace, gone: i64)
     for k in 0..w.panes.len()
@@ -342,25 +428,43 @@ fn renumber_terminals(w: @&Workspace, gone: i64)
         if pk.terminal > gone
             pk.terminal = pk.terminal - 1
 
-# Repaint the wallpaper, the tiles and their rims, then each pane's grid. The
-# painter is generic over Scanout, and the compiler has no method generics,
-# so it is a free function.
+# Repaint the wallpaper, the desktop dots, the shown tiles and their rims,
+# then each shown pane's grid. The painter is generic over Scanout, and the
+# compiler has no method generics, so it is a free function.
 pub fn workspace_paint<S: Scanout>(w: @&Workspace, out: @&S)
+    let focus: u64 = match w.tiling.focused()
+        Some(surface) => surface.raw()
+        None => 0
     if w.chrome_stale
         paint_backdrop(@w.wallpaper, out, Rect.new(0, 0, w.width as u32, w.height as u32))
+        paint_desktop_dots(w, out)
         for i in 0..w.panes.len()
             let p: @&Pane = @&*w.panes.get_ptr(i)
             p.session.invalidate()
             # A pane with a guest paints its own two tiles inside the pane;
             # the outer tile would be wrong beside them.
-            if not p.session.has_guest()
-                let rect: Rect = pane_rect(i, w.panes.len(), Split.Columns, w.width, w.height)
-                let tile: Tile = Tile.from_rect(rect)
-                let rim: u32 = if i == w.focus.focused() then ACCENT else TILE_BORDER
+            if p.shown and not p.session.has_guest()
+                let tile: Tile = Tile.from_rect(p.rect)
+                let rim: u32 = if p.surface.raw() == focus then ACCENT else TILE_BORDER
                 paint_tile_at(@tile, out, rim, @w.wallpaper)
         w.chrome_stale = false
     for j in 0..w.panes.len()
         let p: @&Pane = @&*w.panes.get_ptr(j)
-        let rim: u32 = if j == w.focus.focused() then ACCENT else TILE_BORDER
-        session_paint_pane(@&p.session, out, rim, @w.wallpaper)
+        if p.shown
+            let rim: u32 = if p.surface.raw() == focus then ACCENT else TILE_BORDER
+            session_paint_pane(@&p.session, out, rim, @w.wallpaper)
     w.dirty = false
+
+# One dot per desktop: the shown one in the accent, one with panes lighter
+# than an empty one.
+fn paint_desktop_dots<S: Scanout>(w: @Workspace, out: @&S)
+    for d in 0..DESKTOP_COUNT
+        let dot: Rect = desktop_dot(d, DESKTOP_COUNT, w.width, w.height)
+        var colour: u32 = DOT_EMPTY
+        if d == w.tiling.active()
+            colour = ACCENT
+        else if w.tiling.count_on(d) > 0
+            colour = DOT_OCCUPIED
+        out.fill_rect(
+            dot.left() as i64, dot.top() as i64, dot.width as i64, dot.height as i64, colour
+        )

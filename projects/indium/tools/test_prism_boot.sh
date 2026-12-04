@@ -45,6 +45,13 @@
 # a wrong password and open a new terminal, and the serial boot's COM1 must
 # show both logins announced by the same process id.
 #
+# The session boots also type the WM chords (AGAST #5674): Alt+Enter twice
+# tiles three columns, Alt+Space stacks them as rows, Alt+2..Alt+9 and Alt+0
+# each show their empty desktop (the indicator's dot is read off the frame),
+# Alt+Enter on desktop 10 fills it, Alt+1 brings desktop 1's rows back as
+# they were, and `exit` empties desktop 10 and retiles desktop 1 to two rows,
+# then one pane.
+#
 # A PS/2 boot repeats the first one's session on a machine with no virtio
 # keyboard, so the login, the shell and the chords are typed on the i8042
 # keyboard alone.
@@ -272,6 +279,19 @@ same_session_pid() {
         && [ "$(printf '%s\n' "$pids" | sort -u | grep -c .)" -eq 1 ]
 }
 
+# What the chord phases print, in order (AGAST #5674).
+CHORD_MARKERS=(
+    "CHORD Alt+Enter three tiled columns"
+    "CHORD Alt+Space three rows"
+    "CHORD Alt+2..Alt+9, Alt+0 each showed its empty desktop"
+    "CHORD Alt+Enter on desktop 10, one pane fills it"
+    "CHORD Alt+1 showed desktop 1's three rows, desktop 10 occupied"
+    "CHORD Alt+0 showed desktop 10's pane as it was"
+    "CHORD exit closed desktop 10's last pane, the desktop is empty"
+    "CHORD exit retiled two rows"
+    "CHORD exit retiled one pane filling the screen"
+)
+
 frame_time() { printf '%s\n' "$1" | awk '/^FRAME /{print $2}'; }
 # The GOP mode prism_session.py prints for the first frame, WxH.
 resolution() { printf '%s\n' "$1" | awk '/^RESOLUTION /{print $2; exit}'; }
@@ -358,6 +378,7 @@ if [ "$rc" -eq 0 ]; then
     for marker in "ECHO before Enter" "MIDLINE insert at the caret" "CLEAR" \
                   "TOOL /bin/deckard --help" "TOOL /bin/grab --help" "TOOL /bin/ssh-keygen -h" \
                   "CTRL-C stopped ping" "TILING both tiles" "TILING closed, one pane fills the screen" \
+                  "${CHORD_MARKERS[@]}" \
                   "DENIED" "LOGOUT the login came back" "RELOGIN denied a wrong password" "RELOGIN terminal"; do
         if ! printf '%s\n' "$out_none" | grep -qF "$marker"; then
             echo "FAIL: the Prism terminal did not report '$marker' (AGAST #5474)" >&2
@@ -371,7 +392,8 @@ fi
 out_ps2="$(boot ps2 none ps2)" || rc=1
 printf '%s\n' "$out_ps2"
 if [ "$rc" -eq 0 ]; then
-    for marker in "ECHO before Enter" "CLEAR" "CTRL-C stopped ping" "TILING both tiles" "TILING closed, one pane fills the screen"; do
+    for marker in "ECHO before Enter" "CLEAR" "CTRL-C stopped ping" "TILING both tiles" "TILING closed, one pane fills the screen" \
+                  "${CHORD_MARKERS[@]}"; do
         if ! printf '%s\n' "$out_ps2" | grep -qF "$marker"; then
             echo "FAIL: the PS/2-only boot did not report '$marker' (AGAST #5653)" >&2
             rc=1
@@ -514,6 +536,7 @@ if [ "$rc" -eq 0 ]; then
     echo "PASS: the shell echoed keys before Enter, the editor inserted at the caret, and clear left only a prompt"
     echo "PASS: one Ctrl-C stopped a running ping and returned the prompt"
     echo "PASS: over PS/2 alone, with no virtio keyboard, the login, the shell and Super+Space / Alt+Tab work"
+    echo "PASS: Alt+Enter tiles terminals, Alt+Space cycles the layout, Alt+1..Alt+0 switch among ten desktops, and exit retiles"
     echo "PASS: vkcube splits the screen, resizes with the layout, and spins"
     echo "PASS: rz, ssh, ssh-keygen, deckard and grab are in the initramfs; init ran none at boot"
     echo "PASS: deckard --help, grab --help and ssh-keygen -h ran from the shell"
