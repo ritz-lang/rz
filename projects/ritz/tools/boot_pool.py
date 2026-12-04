@@ -206,6 +206,29 @@ def _run_one(job: BootJob) -> tuple[int, float, bool]:
     return rc, time.monotonic() - t0, rc == 124
 
 
+# How much of each serial log a failed or killed boot prints into the gate
+# log: its private log directory lives in a gate tree that is deleted after
+# the run, so these lines are the only evidence of where it stopped.
+SERIAL_TAIL_LINES = 20
+
+
+def serial_tail(log: str | None, lines: int = SERIAL_TAIL_LINES) -> str:
+    """The last `lines` lines of each `*.log` in the directory `log`, each
+    under a `----- <name> -----` header; empty when there is none."""
+    if not log or not os.path.isdir(log):
+        return ""
+    parts = []
+    for path in sorted(Path(log).glob("*.log")):
+        try:
+            text = path.read_bytes().decode(errors="replace").replace("\r", "")
+        except OSError:
+            continue
+        tail = text.splitlines()[-lines:]
+        parts.append(f"----- {path.name} (last {len(tail)} lines) -----")
+        parts.extend(tail)
+    return "\n".join(parts)
+
+
 def run_pool(jobs: list[BootJob], width: int, *,
              stop_on_failure: bool = False) -> list[BootResult]:
     """Run `jobs` with at most `width` in flight; results in job order.
@@ -255,10 +278,16 @@ def run_pool(jobs: list[BootJob], width: int, *,
             where = f" -- log: {job.log}" if job.log else ""
             print(f"[boot pool] TIMEOUT {job.name} after {res.secs:.1f}s{where}",
                   flush=True)
+            tail = serial_tail(job.log)
+            if tail:
+                print(tail, flush=True)
         elif res.rc:
             where = f" -- log: {job.log}" if job.log else ""
             print(f"[boot pool] FAILED {job.name} (exit {res.rc}, "
                   f"{res.secs:.1f}s){where}", flush=True)
+            tail = serial_tail(job.log)
+            if tail:
+                print(tail, flush=True)
         out.append(res)
     return out
 

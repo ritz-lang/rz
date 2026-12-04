@@ -447,6 +447,48 @@ def test_rdb_pipe_adds_com2_on_two_fifos(tree):
 
 
 @pytest.mark.integration
+def test_a_step_killed_at_its_timeout_keeps_its_serial_log(tree):
+    """The gate SIGKILLs a boot's process group at timeout-minutes, so no
+    trap runs: the transcript must already be in KEEP_WORK, line by line."""
+    import signal
+    import time
+
+    keep = tree["tmp"] / "logs"
+    keep.mkdir()
+    stubs = tree["stubs"]
+    _stub(stubs, "qemu-img", QEMU_IMG_STUB)
+    _stub(stubs, "qemu-system-x86_64", QEMU_STUB)
+    env = {
+        "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}",
+        "HOME": str(tree["tmp"]),
+        "SKIP_BUILD": "1",
+        "BOOT_TIMEOUT": "120",
+        "OVMF_CODE": str(tree["ovmf"]),
+        "STUB_LOG": str(tree["tmp"] / "stub.log"),
+        "FAKE_REPLIES": json.dumps({}),
+        "FAKE_EXIT": EXIT,
+        "FAKE_NO_PROMPT": "1",
+        "FAKE_BANNER": "last words before the hang\r\n",
+        "KEEP_WORK": str(keep),
+    }
+    proc = subprocess.Popen(["/bin/bash", str(tree["script"])], env=env,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True)
+    log = keep / "shell.log"
+    try:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if log.exists() and "last words" in log.read_text(errors="replace"):
+                break
+            time.sleep(0.2)
+    finally:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+    assert log.exists(), "a killed step left no serial log in KEEP_WORK"
+    assert "last words before the hang" in log.read_text(errors="replace")
+
+
+@pytest.mark.integration
 def test_no_prompt_fails(tree):
     """The Tier-1 init (or a renamed prompt) never prompts: main before #4252."""
     r = _run(tree, env_extra={"FAKE_NO_PROMPT": "1", "FAKE_BANNER": "ALL TESTS PASSED\r\n"})
