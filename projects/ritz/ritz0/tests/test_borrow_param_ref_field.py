@@ -3697,6 +3697,99 @@ pub fn main() -> i32
 }
 
 
+# AGAST #5481: an enum is a type of its own, as a struct is: an enum value is
+# never a struct of another type, nor the reverse, nor one enum another.  The
+# same rule and words as a struct's, at each slot, on all three compilers; a
+# generic instance is named as ritz1 spells it.  `^` marks where it's reported.
+ANOTHER_ENUM = {
+    # The ticket's program: a fn changed to return a Result, its caller not.
+    "result_into_vec_let": ("""
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+
+enum E
+    Bad
+
+fn make() -> Result<Vec<u8>, E>
+    Ok(vec_new<u8>())
+
+fn size(v: @Vec<u8>) -> i64
+    v.len
+
+pub fn main() -> i32
+    ^let out: Vec<u8> = make()
+    size(@out) as i32
+""", another_struct("out", "Vec$u8", "Result$Vec$u8$E")),
+    "option_into_struct_var": ("""
+fn mk() -> Option<D>
+    Some(D { a: 1, b: 2 })
+
+pub fn main() -> i32
+    ^var d: D = mk()
+    return 3
+""", another_struct("d", "D", "Option$D")),
+    "unit_enum_into_struct_let": ("""
+enum E
+    Bad
+
+fn mk() -> E
+    E.Bad
+
+pub fn main() -> i32
+    ^let d: D = mk()
+    return 3
+""", another_struct("d", "D", "E")),
+    "struct_into_result_let": ("""
+enum E
+    Bad
+
+fn mk() -> D
+    D { a: 1, b: 2 }
+
+pub fn main() -> i32
+    ^let r: Result<D, E> = mk()
+    return 3
+""", another_struct("r", "Result$D$E", "D")),
+    "option_into_result_let": ("""
+enum E
+    Bad
+
+fn mk() -> Option<D>
+    None
+
+pub fn main() -> i32
+    ^let r: Result<D, E> = mk()
+    return 3
+""", another_struct("r", "Result$D$E", "Option$D")),
+    "result_return": ("""
+enum E
+    Bad
+
+fn mk() -> Result<D, E>
+    Err(E.Bad)
+
+fn f() -> D
+    ^return mk()
+
+pub fn main() -> i32
+    return 3
+""", another_struct_return("D", "Result$D$E")),
+    "result_argument": ("""
+enum E
+    Bad
+
+fn mk() -> Result<D, E>
+    Err(E.Bad)
+
+fn g(n: i32, d: D) -> i32
+    return n
+
+pub fn main() -> i32
+    return g(3, ^mk())
+""", another_struct_argument("d", "D", "Result$D$E")),
+}
+
+
 # A written reference returned is the caller's address.
 # test_borrow_param_ref_slot.py has the rest of #2249's slots.
 RETURNS_THE_BORROW = {
@@ -4005,6 +4098,10 @@ def _refusal_rows():
     for name in sorted(ANOTHER_STRUCT_SLOT):
         program, message = ANOTHER_STRUCT_SLOT[name]
         rows[f"a_struct_of_another_type_in_a_by_value_slot_is_refused_at_the_slot[{name}]"] = (
+            ANOTHER_D + program, message)
+    for name in sorted(ANOTHER_ENUM):
+        program, message = ANOTHER_ENUM[name]
+        rows[f"a_value_of_another_named_type_is_refused_at_the_slot[{name}]"] = (
             ANOTHER_D + program, message)
     for name in sorted(NOT_INDEXED):
         type_name, program = NOT_INDEXED[name]

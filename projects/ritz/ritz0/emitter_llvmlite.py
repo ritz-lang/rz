@@ -7119,11 +7119,19 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 return f"cannot assign to field `{target.field}`: {llvm_msg}"
         return llvm_msg
 
+    def _named_aggregates(self) -> Dict[ir.Type, str]:
+        """{LLVM type: name as a diagnostic spells it} of every struct and
+        enum: an enum is a type of its own, as a struct is, so neither is ever
+        the other (AGAST #5481)."""
+        names = {ty: name for name, (ty, _) in self.enum_types.items()}
+        names.update((ty, name) for name, ty in self.struct_types.items())
+        return {ty: instance_display_name(name) for ty, name in names.items()}
+
     def _another_struct_names(self, declared: str, actual: str):
         """(declared, actual) struct names for two LLVM type spellings that are
         known structs of different names, else None (AGAST #3294).  llvmlite's
         store and call complaints are the only record of the two types."""
-        by_llvm = {str(ty): name for name, ty in self.struct_types.items()}
+        by_llvm = {str(ty): name for ty, name in self._named_aggregates().items()}
         want, got = by_llvm.get(declared.strip()), by_llvm.get(actual.strip())
         if want is None or got is None or want == got:
             return None
@@ -14553,8 +14561,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             actual = actual.pointee
         if not isinstance(actual, ir.IdentifiedStructType) or actual == declared_ty:
             return None
-        declared = self._get_struct_name_from_type(declared_ty)
-        found = self._get_struct_name_from_type(actual)
+        names = self._named_aggregates()
+        declared, found = names.get(declared_ty), names.get(actual)
         if declared is None or found is None or declared == found:
             return None
         return declared, found
