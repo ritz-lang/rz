@@ -108,6 +108,7 @@ itself.
    - [cap](#cap) - Capability handles and channel endpoints (Harland)
    - [shm](#shm) - Anonymous shared memory as a grantable capability (Harland)
    - [block](#block) - The storage volume's cipher key (Harland)
+   - [profiler](#profiler) - Sample a process's CPU time with the kernel's profiler (Harland)
    - [Program entry](#program-entry) - `_start` and the `main` signatures
 6. [I/O Operations](#io-operations)
    - [io](#io) - Console I/O
@@ -2890,6 +2891,44 @@ pub fn main() -> i32
                 Ok(_) => pass           # the packed handle, to send child 2
                 Err(_) => pass
             shm.revoke()
+        Err(_) => pass                  # NoSys off Harland
+    0
+```
+
+### profiler
+
+**Module**: `ritzlib.profiler`
+
+Sample a process's CPU time with the kernel's profiler (Harland; every
+operation is `Err(NoSys)` on Linux). The kernel samples one process at a
+time, the caller or a live child of its own, at each timer tick or, where
+the CPU counts core cycles, each counter overflow. The session's owner
+drains the samples as 32-byte records in prof_abi's wire form
+(`projects/harland/docs/PROFILING.md`).
+
+| Member | Signature | What it does |
+|--------|-----------|--------------|
+| `ProfileSession.start` | `fn(pid: i32) -> Result<ProfileSession, Errno>` | Start sampling `pid` (0: the caller); `Err(Srch)` for a process that is not the caller or a live child, `Err(Again)` while another process's session runs |
+| `ProfileSession.source` | `fn() -> SampleSource` | `Timer` or `Pmu`: what raises the samples |
+| `ProfileSession.drain` | `fn(out: [u8]) -> Result<i64, Errno>` | Move the oldest whole records into `out`: the bytes written, 0 when none waits; `Err(Inval)` under one record |
+| `ProfileSession.stop` | `fn() -> Result<u64, Errno>` | Stop sampling: the samples the kernel's ring dropped since the start; the rest stay drainable |
+
+`PROFILE_RECORD_LEN` is 32.
+
+```ritz
+import ritzlib.profiler { ProfileSession, PROFILE_RECORD_LEN }
+import ritzlib.errno { Errno }
+
+pub fn main() -> i32
+    match ProfileSession.start(0)
+        Ok(session) =>
+            var buf: [8 * PROFILE_RECORD_LEN]u8
+            match session.drain(@buf)
+                Ok(_) => pass           # bytes of whole records
+                Err(_) => pass
+            match session.stop()
+                Ok(_) => pass           # samples the ring dropped
+                Err(_) => pass
         Err(_) => pass                  # NoSys off Harland
     0
 ```

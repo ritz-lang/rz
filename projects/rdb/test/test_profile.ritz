@@ -1,0 +1,101 @@
+# rdb.profile: a collected profile named by the program's functions and
+# source lines, as rprof's report and as callgrind's format.
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import prof_abi.sample { Sample, SampleKind, SAMPLE_WIRE_LEN }
+import prof_abi.report { TextBuf }
+import prof_abi.frame { FRAME_BYTES, encode_begin, encode_data, encode_end }
+import prof_abi.collect { Collector }
+import rdb.profile
+import rdb.session
+import test.support.program_fixture
+
+const PID: u32 = 7
+const KERNEL_IP: u64 = 0xffff_8000_0010_0000
+
+fn at(ip: u64, caller: u64) -> Sample
+    Sample { pid: PID, cpu: 0, kind: SampleKind.Timer, ip: ip, caller: caller, stamp: 0 }
+
+# Six samples, as the program loaded at LOAD saw them: three in main at line
+# 4, two in square (line 10) called from main's line 6, one in the kernel.
+fn collected() -> Collector
+    let samples: [6]Sample = [
+        at(LOAD + 0x1006, 0), at(LOAD + 0x1006, 0), at(LOAD + 0x1007, 0),
+        at(LOAD + 0x1044, LOAD + 0x100c), at(LOAD + 0x1048, LOAD + 0x100c),
+        at(KERNEL_IP, 0),
+    ]
+    var log = TextBuf.new()
+    encode_begin(PID, SampleKind.Timer, @&log)
+    var seq: u64 = 0
+    var raw: [FRAME_BYTES]u8
+    let bytes: [u8] = @raw
+    var at_byte: i64 = 0
+    for s in samples
+        let _ = s.encode(bytes[at_byte..at_byte + SAMPLE_WIRE_LEN])
+        at_byte += SAMPLE_WIRE_LEN
+        if at_byte == FRAME_BYTES
+            let _ = encode_data(seq, bytes, @&log)
+            seq += 1
+            at_byte = 0
+    let _ = encode_data(seq, bytes[0..at_byte], @&log)
+    encode_end(seq + 1, 4, @&log)
+    var c = Collector.new()
+    c.feed_text(log.text())
+    c
+
+[[test]]
+fn test_profile_report_ranks_functions_and_lines() -> i32
+    let c: Collector = collected()
+    let prog: Program = program()
+    var out: String = string_new()
+    render_report(@c, @prog, LOAD, 10, @&out)
+    let text: StrView = out.as_view()
+    assert text.contains("pid 7, timer: 6 samples"), "the header"
+    assert text.contains("dropped by the kernel 4"), "the ring's drops"
+    assert text.contains("     3  50.0%  main\n"), "main first"
+    assert text.contains("     2  33.3%  square\n"), "square second"
+    assert text.contains("     1  16.7%  [outside the program]\n"), "the kernel sample"
+    assert text.contains("     3  50.0%  /src/app/hello.ritz:4  main\n"), "main's hot line"
+    assert text.contains("     2  33.3%  /src/app/hello.ritz:10  square\n"), "square's line"
+    assert text.contains("     2  main (/src/app/hello.ritz:6) -> square\n"), "the call edge"
+    assert text.find("main\n") < text.find("square\n"), "ranked by hits"
+    0
+
+[[test]]
+fn test_profile_report_keeps_only_the_top_rows() -> i32
+    let c: Collector = collected()
+    let prog: Program = program()
+    var out: String = string_new()
+    render_report(@c, @prog, LOAD, 1, @&out)
+    let text: StrView = out.as_view()
+    assert text.contains("  main\n"), "the top function"
+    assert not text.contains("  square\n"), "nothing below the top one"
+    0
+
+[[test]]
+fn test_profile_with_the_wrong_base_names_nothing() -> i32
+    let c: Collector = collected()
+    let prog: Program = program()
+    var out: String = string_new()
+    render_report(@c, @prog, 0, 10, @&out)
+    let text: StrView = out.as_view()
+    assert text.contains("     6 100.0%  [outside the program]\n"), "no function at these addresses"
+    0
+
+[[test]]
+fn test_profile_callgrind_has_costs_per_line_and_calls() -> i32
+    let c: Collector = collected()
+    let prog: Program = program()
+    var out: String = string_new()
+    render_callgrind(@c, @prog, LOAD, "hello.elf", @&out)
+    let text: StrView = out.as_view()
+    assert text.starts_with("# callgrind format\nversion: 1\ncreator: rprof\n"), "the header"
+    assert text.contains("cmd: hello.elf\n"), "the command"
+    assert text.contains("positions: line\nevents: Samples\n"), "the events"
+    assert text.contains("summary: 6\n"), "every sample"
+    assert text.contains("fl=/src/app/hello.ritz\nfn=main\n4 3\n"), "main's cost at line 4"
+    assert text.contains("fn=square\n10 2\n"), "square's cost at line 10"
+    let call: StrView = "fn=main\ncfl=/src/app/hello.ritz\ncfn=square\ncalls=2 10\n6 2\n"
+    assert text.contains(call), "the call from line 6"
+    assert text.contains("fl=???\nfn=[outside the program]\n0 1\n"), "the kernel sample"
+    0

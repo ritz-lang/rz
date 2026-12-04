@@ -1,0 +1,265 @@
+# profile: a profile collected from a Harland console log, named by its
+# program's functions and source lines (prof_abi.collect, rdb.symbols,
+# rdb.lines; ../harland/docs/PROFILING.md).
+#
+# rprof's report ranks the hits by function, by source line and by call
+# edge; render_callgrind writes the same counts in callgrind's format
+# (positions: line, one event, Samples), for callgrind_annotate or
+# KCachegrind. A sample's address is the run-time one: `base` is what the
+# loader added to the program's link-time addresses, and an address no
+# function of the program holds (the kernel's, on the program's behalf) is
+# counted as outside the program.
+import ritzlib.cmp { Ord, Ordering }
+import ritzlib.fmt.digits { fmt_u64_into, FMT_DEC_MAX }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.sort { sort }
+import ritzlib.string { String }
+import ritzlib.strview { StrView, strview_from_bytes }
+import prof_abi.collect { Collector }
+import prof_abi.profile { FlatCount, EdgeCount }
+import rdb.lines
+import rdb.session
+import rdb.symbols
+
+# Where Harland loads every program (its kernel's USER_IMAGE_BASE): a
+# Harland sample's address minus this is the link-time one.
+pub const HARLAND_IMAGE_BASE: u64 = 0x1_0000_0000
+
+const OUTSIDE: StrView = "[outside the program]"
+const NO_FILE: StrView = "???"
+const HITS_WIDTH: i64 = 6
+const PERCENT_WIDTH: i64 = 5
+const PERMILLE: u64 = 1000
+
+# Where a sample's address is in the program.
+struct Spot
+    func: StrView               # the function's Ritz name, or OUTSIDE
+    file: StrView               # the source path, or NO_FILE
+    line: i64                   # 0 when no source line accounts for it
+
+# Hits per function.
+struct FuncTotal
+    func: StrView
+    hits: u64
+
+# Hits per source line.
+struct LineTotal
+    spot: Spot
+    hits: u64
+
+# Hits per call: the caller's line to the callee function.
+struct EdgeTotal
+    caller: Spot
+    callee: Spot
+    hits: u64
+
+trait Hits
+    fn hit_count(self: @Self) -> u64
+
+impl Hits for FuncTotal
+    fn hit_count(self: @FuncTotal) -> u64
+        self.hits
+
+impl Hits for LineTotal
+    fn hit_count(self: @LineTotal) -> u64
+        self.hits
+
+impl Hits for EdgeTotal
+    fn hit_count(self: @EdgeTotal) -> u64
+        self.hits
+
+# Most hits first; the sort is stable, so ties keep first-seen order.
+fn by_hits<T: Hits>(a: @T, b: @T) -> Ordering
+    let x: u64 = a.hit_count()
+    let y: u64 = b.hit_count()
+    if x > y
+        return Ordering.Less
+    if x < y
+        return Ordering.Greater
+    Ordering.Equal
+
+impl Ord for FuncTotal
+    fn compare(self: @FuncTotal, other: @FuncTotal) -> Ordering
+        by_hits(self, other)
+
+impl Ord for LineTotal
+    fn compare(self: @LineTotal, other: @LineTotal) -> Ordering
+        by_hits(self, other)
+
+impl Ord for EdgeTotal
+    fn compare(self: @EdgeTotal, other: @EdgeTotal) -> Ordering
+        by_hits(self, other)
+
+fn same_line(a: @Spot, b: @Spot) -> bool
+    a.func.eq(b.func) and a.file.eq(b.file) and a.line == b.line
+
+# The program's place for run-time address `ip`.
+fn spot_of(prog: @Program, base: u64, ip: u64) -> Spot
+    let outside = Spot { func: OUTSIDE, file: NO_FILE, line: 0 }
+    if ip < base
+        return outside
+    let link: u64 = ip - base
+    let func: FuncHit = match prog.symbols.function_at(link)
+        Some(f) => f
+        None => return outside
+    match prog.lines.location_of(link)
+        Some(at) => Spot { func: func.name, file: at.file, line: at.line }
+        None => Spot { func: func.name, file: NO_FILE, line: 0 }
+
+# The profile's counts, named and summed: what both renderings print.
+struct Totals
+    funcs: Vec<FuncTotal>
+    lines: Vec<LineTotal>
+    edges: Vec<EdgeTotal>
+
+fn add_func(totals: @&Totals, func: StrView, hits: u64)
+    for i in 0..totals.funcs.len
+        if totals.funcs[i].func.eq(func)
+            totals.funcs[i].hits += hits
+            return
+    totals.funcs.push(FuncTotal { func: func, hits: hits })
+
+fn add_line(totals: @&Totals, spot: Spot, hits: u64)
+    for i in 0..totals.lines.len
+        if same_line(@totals.lines[i].spot, @spot)
+            totals.lines[i].hits += hits
+            return
+    totals.lines.push(LineTotal { spot: spot, hits: hits })
+
+fn add_edge(totals: @&Totals, caller: Spot, callee: Spot, hits: u64)
+    for i in 0..totals.edges.len
+        let e: EdgeTotal = totals.edges[i]
+        let same_callee: bool = e.callee.func.eq(callee.func) and e.callee.file.eq(callee.file)
+        if same_line(@e.caller, @caller) and same_callee
+            totals.edges[i].hits += hits
+            return
+    totals.edges.push(EdgeTotal { caller: caller, callee: callee, hits: hits })
+
+# The collector's counts named by `prog`, each table ranked by hits.
+fn totals_of(c: @Collector, prog: @Program, base: u64) -> Totals
+    var totals = Totals {
+        funcs: vec_new<FuncTotal>(), lines: vec_new<LineTotal>(), edges: vec_new<EdgeTotal>()
+    }
+    for f in c.profile.flat
+        if f.hits == 0
+            continue
+        let spot: Spot = spot_of(prog, base, f.ip)
+        add_func(@&totals, spot.func, f.hits)
+        add_line(@&totals, spot, f.hits)
+    for e in c.profile.edges
+        if e.hits == 0
+            continue
+        add_edge(@&totals, spot_of(prog, base, e.caller), spot_of(prog, base, e.callee), e.hits)
+    sort<FuncTotal>(@&totals.funcs)
+    sort<LineTotal>(@&totals.lines)
+    sort<EdgeTotal>(@&totals.edges)
+    totals
+
+fn push_dec(out: @&String, n: u64)
+    var digits: [FMT_DEC_MAX]u8
+    let d: [u8] = @digits
+    out.push_str(fmt_u64_into(d, n))
+
+# `text` right-aligned in `width` columns.
+fn push_right(out: @&String, text: StrView, width: i64)
+    for _ in text.len..width
+        out.push_str(" ")
+    out.push_str(text)
+
+fn push_hits(out: @&String, hits: u64)
+    var digits: [FMT_DEC_MAX]u8
+    let d: [u8] = @digits
+    push_right(out, fmt_u64_into(d, hits), HITS_WIDTH)
+
+# `hits` of `total` as a percentage to a tenth, right-aligned, then `%`.
+fn push_percent(out: @&String, hits: u64, total: u64)
+    let tenths: u64 = if total == 0 then 0 else (hits * PERMILLE + total / 2) / total
+    var digits: [FMT_DEC_MAX + 2]u8
+    var n: i64 = 0
+    var whole_digits: [FMT_DEC_MAX]u8
+    let whole: StrView = fmt_u64_into(@whole_digits, tenths / 10)
+    for b in whole
+        digits[n] = b
+        n += 1
+    digits[n] = '.'
+    digits[n + 1] = '0' + (tenths % 10) as u8
+    let all: [u8] = @digits
+    push_right(out, strview_from_bytes(all[0..n + 2]), PERCENT_WIDTH)
+    out.push_str("%")
+
+fn push_place(out: @&String, spot: @Spot)
+    out.push_str(spot.file)
+    out.push_str(":")
+    push_dec(out, spot.line as u64)
+
+# rprof's report of `c`, the program `prog` loaded at `base`: a header with
+# what the wire and the kernel lost, then the top `top` functions, source
+# lines and call edges by hits.
+pub fn render_report(c: @Collector, prog: @Program, base: u64, top: i64, out: @&String)
+    let total: u64 = c.profile.total
+    format_into(out, "rprof: pid {c.pid}, {c.kind.name()}: {total} samples; ")
+    format_into(out, "frames {c.frames} of {c.sent}, damaged lines {c.damaged}; ")
+    format_into(out, "dropped by the kernel {c.dropped}; not counted {c.profile.lost}\n")
+    let totals: Totals = totals_of(c, prog, base)
+
+    out.push_str("\nfunctions\n  hits      %  function\n")
+    for i in 0..totals.funcs.len
+        if i >= top
+            break
+        let f: FuncTotal = totals.funcs[i]
+        push_hits(out, f.hits)
+        out.push_str(" ")
+        push_percent(out, f.hits, total)
+        out.push_str("  ")
+        out.push_str(f.func)
+        out.push_str("\n")
+
+    out.push_str("\nsource lines\n  hits      %  line  function\n")
+    for i in 0..totals.lines.len
+        if i >= top
+            break
+        let l: LineTotal = totals.lines[i]
+        push_hits(out, l.hits)
+        out.push_str(" ")
+        push_percent(out, l.hits, total)
+        out.push_str("  ")
+        push_place(out, @l.spot)
+        out.push_str("  ")
+        out.push_str(l.spot.func)
+        out.push_str("\n")
+
+    out.push_str("\ncalls\n  hits  caller (line) -> callee\n")
+    for i in 0..totals.edges.len
+        if i >= top
+            break
+        let e: EdgeTotal = totals.edges[i]
+        push_hits(out, e.hits)
+        out.push_str("  ")
+        out.push_str(e.caller.func)
+        out.push_str(" (")
+        push_place(out, @e.caller)
+        out.push_str(") -> ")
+        out.push_str(e.callee.func)
+        out.push_str("\n")
+
+# `c` in callgrind's format for the program `prog` loaded at `base`, run as
+# `cmd`: each source line's samples under its file and function, and each
+# call edge's under the caller's line.
+pub fn render_callgrind(c: @Collector, prog: @Program, base: u64, cmd: StrView, out: @&String)
+    out.push_str("# callgrind format\nversion: 1\ncreator: rprof\n")
+    format_into(out, "pid: {c.pid}\ncmd: {cmd}\npositions: line\nevents: Samples\n")
+    format_into(out, "summary: {c.profile.total}\n")
+    let totals: Totals = totals_of(c, prog, base)
+    for l in totals.lines
+        format_into(out, "\nfl={l.spot.file}\nfn={l.spot.func}\n")
+        push_dec(out, l.spot.line as u64)
+        format_into(out, " {l.hits}\n")
+    for e in totals.edges
+        format_into(out, "\nfl={e.caller.file}\nfn={e.caller.func}\n")
+        format_into(out, "cfl={e.callee.file}\ncfn={e.callee.func}\n")
+        format_into(out, "calls={e.hits} ")
+        push_dec(out, e.callee.line as u64)
+        out.push_str("\n")
+        push_dec(out, e.caller.line as u64)
+        format_into(out, " {e.hits}\n")

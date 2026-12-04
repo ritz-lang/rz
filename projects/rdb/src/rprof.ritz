@@ -1,0 +1,104 @@
+# rprof: the host's report of a profile a Harland guest wrote on its console
+# (../harland/docs/PROFILING.md).
+#
+#   rprof [--base ADDR] [--top N] [--callgrind FILE] PROGRAM.elf LOG
+#
+# Reads the `@prof` frames /bin/prof wrote into LOG (a captured serial log;
+# other output around them is skipped) and names their addresses by
+# PROGRAM's functions and DWARF source lines. Prints the report on stdout,
+# and with --callgrind writes the counts in callgrind's format to FILE.
+# --base is the load address to subtract (Harland's, by default); --top the
+# rows per table (20). Exits 1 when LOG holds no whole profile session.
+import ritzlib.fs { read_file, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import prof_abi.collect { Collector }
+import rdb.profile
+import rdb.session
+
+const EXIT_FAILED: i32 = 1
+const DEFAULT_TOP: i64 = 20
+const USAGE: StrView = "Usage: rprof [--base ADDR] [--top N] [--callgrind FILE] PROGRAM.elf LOG"
+
+fn usage_error(msg: StrView) -> i32
+    eprint("rprof: {msg}\n{USAGE}\n")
+    EXIT_FAILED
+
+pub fn main(args: Span<StrView>) -> i32
+    var base: u64 = HARLAND_IMAGE_BASE
+    var top: i64 = DEFAULT_TOP
+    var callgrind: StrView = ""
+    var program_path: StrView = ""
+    var log_path: StrView = ""
+    var i: i64 = 1
+    while i < args.len
+        let arg: StrView = args[i]
+        if arg.eq("--help") or arg.eq("-h")
+            print("{USAGE}\n")
+            return 0
+        else if arg.eq("--base") or arg.eq("--top") or arg.eq("--callgrind")
+            if i + 1 >= args.len
+                return usage_error("--base, --top and --callgrind need a value")
+            i += 1
+            let value: StrView = args[i]
+            if arg.eq("--base")
+                base = match parse_address(value)
+                    Some(a) => a
+                    None => return usage_error("--base needs an address")
+            else if arg.eq("--top")
+                top = value.parse_i64().unwrap_or(0)
+                if top <= 0
+                    return usage_error("--top needs a positive count")
+            else
+                callgrind = value
+        else if arg.starts_with("-")
+            return usage_error("unknown option")
+        else if program_path.len == 0
+            program_path = arg
+        else if log_path.len == 0
+            log_path = arg
+        else
+            return usage_error("more than a program and a log")
+        i += 1
+    if log_path.len == 0
+        return usage_error("a program and a log are required")
+
+    let image: String = match read_file(program_path)
+        Ok(t) => t
+        Err(_) =>
+            eprint("rprof: {program_path}: cannot read the program\n")
+            return EXIT_FAILED
+    var bytes: Vec<u8> = vec_new<u8>()
+    bytes.push_view(image.as_view())
+    let program: Program = match Program.load(bytes)
+        Ok(p) => p
+        Err(e) =>
+            let why: String = e.describe()
+            eprint("rprof: {program_path}: {why.as_view()}\n")
+            return EXIT_FAILED
+    let log: String = match read_file(log_path)
+        Ok(t) => t
+        Err(_) =>
+            eprint("rprof: {log_path}: cannot read the log\n")
+            return EXIT_FAILED
+
+    var collector = Collector.new()
+    collector.feed_text(log.as_view())
+    if not collector.began or not collector.ended
+        eprint("rprof: {log_path}: no whole profile session (no @prof begin and end)\n")
+        return EXIT_FAILED
+
+    var report: String = string_new()
+    render_report(@collector, @program, base, top, @&report)
+    print("{report.as_view()}")
+    if callgrind.len > 0
+        var cg: String = string_new()
+        render_callgrind(@collector, @program, base, program_path, @&cg)
+        match write_file(callgrind, cg.as_view())
+            Ok(_) => pass
+            Err(_) =>
+                eprint("rprof: {callgrind}: cannot write the callgrind file\n")
+                return EXIT_FAILED
+    0

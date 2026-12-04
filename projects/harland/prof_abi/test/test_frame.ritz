@@ -1,0 +1,264 @@
+# prof_abi.frame and prof_abi.collect: the console framing of a drain and
+# the host's fold of a captured log.
+
+import ritzlib.strview { StrView, strview_from_bytes }
+import prof_abi.sample { Sample, SampleKind, SAMPLE_WIRE_LEN }
+import prof_abi.report { TextBuf }
+import prof_abi.frame {
+    Frame, FrameError, FRAME_RECORDS, FRAME_BYTES,
+    encode_begin, encode_data, encode_end, parse_frame, frame_check,
+}
+import prof_abi.collect { Collector }
+
+fn timer_at(pid: u32, ip: u64, caller: u64) -> Sample
+    Sample { pid: pid, cpu: 1, kind: SampleKind.Timer, ip: ip, caller: caller, stamp: 77 }
+
+# `n` records of pid 9, the i-th at ip 0x1000 + i.
+fn records(n: i64, out: [u8])
+    for i in 0..n
+        let s: Sample = timer_at(9, 0x1000 + i as u64, 0x2000)
+        let at: i64 = i * SAMPLE_WIRE_LEN
+        let _ = s.encode(out[at..at + SAMPLE_WIRE_LEN])
+
+# The first line of `text`, without its newline.
+fn first_line(text: StrView) -> StrView
+    text.take(text.find_byte('\n'))
+
+[[test]]
+fn test_frame_check_is_fnv1a_32() -> i32
+    # FNV-1a 32 of "" and "a" (the published test vectors).
+    assert frame_check("") == 0x811c9dc5, "empty"
+    assert frame_check("a") == 0xe40c292c, "a"
+    0
+
+[[test]]
+fn test_frame_begin_round_trips() -> i32
+    var out = TextBuf.new()
+    encode_begin(42, SampleKind.Pmu, @&out)
+    let line: StrView = out.text()
+    assert line.starts_with("@prof begin 42 pmu "), "the begin line names pid and kind"
+    assert line.ends_with("\n"), "one whole line"
+    var payload: [FRAME_BYTES]u8
+    match parse_frame(first_line(line), @payload)
+        Ok(f) =>
+            match f
+                Begin(pid, kind) =>
+                    assert pid == 42, "pid"
+                    assert kind == SampleKind.Pmu, "kind"
+                Data | End =>
+                    assert false, "a begin frame"
+        Err(_) =>
+            assert false, "the begin line parses"
+    0
+
+[[test]]
+fn test_frame_data_round_trips_records() -> i32
+    var raw: [FRAME_BYTES]u8
+    records(FRAME_RECORDS, @raw)
+    var out = TextBuf.new()
+    match encode_data(7, @raw, @&out)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a full frame encodes"
+    var payload: [FRAME_BYTES]u8
+    match parse_frame(first_line(out.text()), @payload)
+        Ok(f) =>
+            match f
+                Data(seq, len) =>
+                    assert seq == 7, "seq"
+                    assert len == FRAME_BYTES, "every record"
+                    for i in 0..FRAME_BYTES
+                        assert payload[i] == raw[i], "the bytes as sent"
+                Begin | End =>
+                    assert false, "a data frame"
+        Err(_) =>
+            assert false, "the data line parses"
+    0
+
+[[test]]
+fn test_frame_end_round_trips() -> i32
+    var out = TextBuf.new()
+    encode_end(12, 3, @&out)
+    var payload: [FRAME_BYTES]u8
+    match parse_frame(first_line(out.text()), @payload)
+        Ok(f) =>
+            match f
+                End(frames, dropped) =>
+                    assert frames == 12, "frames"
+                    assert dropped == 3, "dropped"
+                Begin | Data =>
+                    assert false, "an end frame"
+        Err(_) =>
+            assert false, "the end line parses"
+    0
+
+[[test]]
+fn test_frame_data_refuses_partial_or_oversize_records() -> i32
+    var raw: [FRAME_BYTES + SAMPLE_WIRE_LEN]u8
+    let all: [u8] = @raw
+    var out = TextBuf.new()
+    match encode_data(0, all[0..SAMPLE_WIRE_LEN - 1], @&out)
+        Ok(_) =>
+            assert false, "a part record is refused"
+        Err(e) =>
+            assert e == FrameError.Malformed, "partial: malformed"
+    match encode_data(0, all, @&out)
+        Ok(_) =>
+            assert false, "more than a frame holds is refused"
+        Err(e) =>
+            assert e == FrameError.Oversize, "oversize"
+    match encode_data(0, all[0..0], @&out)
+        Ok(_) =>
+            assert false, "an empty frame is refused"
+        Err(e) =>
+            assert e == FrameError.Malformed, "empty: malformed"
+    assert out.len == 0, "nothing written for a refused frame"
+    0
+
+[[test]]
+fn test_parse_frame_tells_other_output_from_damage() -> i32
+    var payload: [FRAME_BYTES]u8
+    match parse_frame("[init] run /bin/prof exited 0", @payload)
+        Ok(_) =>
+            assert false, "console text is no frame"
+        Err(e) =>
+            assert e == FrameError.NotFrame, "not a frame"
+    var out = TextBuf.new()
+    encode_end(12, 3, @&out)
+    let good: StrView = first_line(out.text())
+    var bent: [128]u8
+    for i in 0..good.len
+        bent[i] = good.get(i)
+    bent[11] = '3'                       # "@prof end 13 ...": one digit changed
+    let all: [u8] = @bent
+    match parse_frame(strview_from_bytes(all[0..good.len]), @payload)
+        Ok(_) =>
+            assert false, "a damaged line is refused"
+        Err(e) =>
+            assert e == FrameError.BadCheck, "the check catches it"
+    match parse_frame("@prof x", @payload)
+        Ok(_) =>
+            assert false, "a prefix with no room for a check is refused"
+        Err(e) =>
+            assert e == FrameError.Malformed, "too short"
+    0
+
+[[test]]
+fn test_parse_frame_ignores_a_trailing_carriage_return() -> i32
+    var out = TextBuf.new()
+    encode_end(1, 0, @&out)
+    let line: StrView = first_line(out.text())
+    var crlf: [128]u8
+    for i in 0..line.len
+        crlf[i] = line.get(i)
+    crlf[line.len] = '\r'
+    let all: [u8] = @crlf
+    var payload: [FRAME_BYTES]u8
+    match parse_frame(strview_from_bytes(all[0..line.len + 1]), @payload)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a console's CRLF still parses"
+    0
+
+[[test]]
+fn test_parse_frame_refuses_a_data_frame_larger_than_the_buffer() -> i32
+    var raw: [FRAME_BYTES]u8
+    records(FRAME_RECORDS, @raw)
+    var out = TextBuf.new()
+    let _ = encode_data(0, @raw, @&out)
+    var small: [SAMPLE_WIRE_LEN]u8
+    match parse_frame(first_line(out.text()), @small)
+        Ok(_) =>
+            assert false, "four records do not fit one"
+        Err(e) =>
+            assert e == FrameError.Oversize, "oversize"
+    0
+
+# A captured log: other console lines around the frames of one session.
+fn session_log(out: @&TextBuf, raw: [u8])
+    out.push("[init] run /bin/prof /test/prof_target\n")
+    encode_begin(9, SampleKind.Timer, out)
+    let _ = encode_data(0, raw, out)
+    out.push("[kernel] a log line between frames\r\n")
+    let _ = encode_data(1, raw[0..SAMPLE_WIRE_LEN], out)
+    encode_end(2, 5, out)
+
+[[test]]
+fn test_collector_folds_a_session_from_a_log() -> i32
+    var raw: [FRAME_BYTES]u8
+    records(FRAME_RECORDS, @raw)
+    var log = TextBuf.new()
+    session_log(@&log, @raw)
+    var c = Collector.new()
+    c.feed_text(log.text())
+    assert c.began and c.ended, "the session's ends"
+    assert c.pid == 9, "pid"
+    assert c.kind == SampleKind.Timer, "kind"
+    assert c.frames == 2, "both data frames"
+    assert c.missing_frames() == 0, "none lost"
+    assert c.damaged == 0, "none damaged"
+    assert c.dropped == 5, "the ring's drops"
+    assert c.profile.total == (FRAME_RECORDS + 1) as u64, "every record"
+    assert c.profile.flat_hits(9, 0x1000) == 2, "record 0 came twice"
+    assert c.profile.edge_hits(9, 0x2000, 0x1001) == 1, "an edge"
+    0
+
+[[test]]
+fn test_collector_counts_damaged_and_missing_frames() -> i32
+    var raw: [FRAME_BYTES]u8
+    records(FRAME_RECORDS, @raw)
+    var log = TextBuf.new()
+    encode_begin(9, SampleKind.Timer, @&log)
+    log.push("@prof data 0 00ff deadbeef\n")
+    encode_end(3, 0, @&log)
+    var c = Collector.new()
+    c.feed_text(log.text())
+    assert c.damaged == 1, "the bad line"
+    assert c.frames == 0, "nothing accepted"
+    assert c.missing_frames() == 3, "the end said three were sent"
+    0
+
+[[test]]
+fn test_collector_without_an_end_reports_nothing_missing() -> i32
+    var c = Collector.new()
+    c.feed_text("no frames here\n")
+    assert not c.began and not c.ended, "no session"
+    assert c.missing_frames() == 0, "unknown, not negative"
+    0
+
+[[test]]
+fn test_collector_feed_line_takes_one_crlf_line() -> i32
+    var line = TextBuf.new()
+    encode_begin(3, SampleKind.Pmu, @&line)
+    let text: StrView = first_line(line.text())
+    var crlf: [128]u8
+    for i in 0..text.len
+        crlf[i] = text.get(i)
+    crlf[text.len] = '\r'
+    let all: [u8] = @crlf
+    var c = Collector.new()
+    c.feed_line(strview_from_bytes(all[0..text.len + 1]))
+    assert c.began, "the begin frame"
+    assert c.pid == 3, "pid"
+    assert c.kind == SampleKind.Pmu, "kind"
+    c.feed_line("@prof begin 4 timer 00000000")
+    assert c.damaged == 1, "a bad check is damage"
+    assert c.pid == 3, "and changes nothing"
+    0
+
+[[test]]
+fn test_sample_kind_names_are_the_frame_words() -> i32
+    assert SampleKind.Timer.name().eq("timer"), "timer"
+    assert SampleKind.Pmu.name().eq("pmu"), "pmu"
+    0
+
+[[test]]
+fn test_textbuf_push_byte_and_clear() -> i32
+    var out = TextBuf.new()
+    out.push_byte('a')
+    out.push("bc")
+    assert out.text().eq("abc"), "bytes and text append"
+    out.clear()
+    assert out.len == 0, "cleared"
+    assert out.text().eq(""), "empty"
+    0

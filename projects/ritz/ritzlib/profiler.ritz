@@ -1,0 +1,97 @@
+# ritzlib/profiler.ritz - sample a process's CPU time with the kernel's profiler (Harland)
+#
+# Harland's kernel samples one process at a time: each timer tick (or, where
+# the CPU has an architectural core-cycles counter, each counter overflow)
+# that interrupts the target records its instruction pointer and caller into
+# a ring the session's owner drains (projects/harland/docs/PROFILING.md).
+# A process profiles itself or a live child of its own. The records are prof_abi's wire form (projects/harland/prof_abi/src/
+# sample.ritz); this module moves them and does not decode them.
+#
+# On Linux every operation is Err(NoSys): the sampler is Harland's.
+
+import ritzlib.sys { syscall0, syscall1, syscall2, SYS_PROF_START, SYS_PROF_STOP, SYS_PROF_DRAIN }
+import ritzlib.errno { Errno, errno_from_raw }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+# The bytes of one sample record; a drain returns whole records only.
+pub const PROFILE_RECORD_LEN: i64 = 32
+
+# What raises a session's samples: the kernel picks it from the CPU.
+pub enum SampleSource: u8
+    Timer = 1       # the periodic tick: works everywhere, QEMU included
+    Pmu = 2         # a core-cycles counter overflow: hardware only
+
+# The caller's running (or stopped, undrained) profiling session.
+pub struct ProfileSession
+    source: SampleSource
+
+impl ProfileSession
+    # Start sampling `pid`: the caller itself (0) or a live child. Err(Srch)
+    # for any other process, Err(Again) while another process's session
+    # runs, Err(NoSys) off Harland, Err(Io) when the kernel names a sample
+    # source this library does not know.
+    pub fn start(pid: i32) -> Result<ProfileSession, Errno>
+        let raw: i64 = platform_start(pid)?
+        match SampleSource.from(raw as u8)
+            Some(source) => Ok(ProfileSession { source: source })
+            None => Err(Errno.Io)
+
+    # What raises this session's samples.
+    pub fn source(self: @ProfileSession) -> SampleSource
+        self.source
+
+    # Move the oldest whole records into the start of `out`: the bytes
+    # written, a multiple of PROFILE_RECORD_LEN, 0 when none waits. Still
+    # works after stop(), until the next start. Err(Inval) when `out` holds
+    # no whole record, Err(Perm) when another process's session replaced
+    # this one.
+    pub fn drain(self: @ProfileSession, out: [u8]) -> Result<i64, Errno>
+        if out.len < PROFILE_RECORD_LEN
+            return Err(Errno.Inval)
+        platform_drain(out)
+
+    # Stop sampling: the samples the kernel's ring dropped for want of room
+    # since the start. The samples already taken stay drainable. Err(Perm)
+    # when the session is not running.
+    pub fn stop(self: @ProfileSession) -> Result<u64, Errno>
+        let dropped: i64 = platform_stop()?
+        Ok(dropped as u64)
+
+# A syscall's return as a Result: its value, or the errno it negated.
+fn checked(rc: i64) -> Result<i64, Errno>
+    if rc < 0
+        return Err(errno_from_raw(rc as i32))
+    Ok(rc)
+
+# ============================================================================
+# Harland: ProfStart (242), ProfStop (243), ProfDrain (244)
+# ============================================================================
+
+[[target_os = "harland"]]
+fn platform_start(pid: i32) -> Result<i64, Errno>
+    checked(syscall1(SYS_PROF_START, pid as i64))
+
+[[target_os = "harland"]]
+fn platform_stop() -> Result<i64, Errno>
+    checked(syscall0(SYS_PROF_STOP))
+
+[[target_os = "harland"]]
+fn platform_drain(out: [u8]) -> Result<i64, Errno>
+    checked(syscall2(SYS_PROF_DRAIN, out.ptr as i64, out.len))
+
+# ============================================================================
+# Linux: no kernel sampler
+# ============================================================================
+
+[[target_os = "linux"]]
+fn platform_start(pid: i32) -> Result<i64, Errno>
+    Err(Errno.NoSys)
+
+[[target_os = "linux"]]
+fn platform_stop() -> Result<i64, Errno>
+    Err(Errno.NoSys)
+
+[[target_os = "linux"]]
+fn platform_drain(out: [u8]) -> Result<i64, Errno>
+    Err(Errno.NoSys)

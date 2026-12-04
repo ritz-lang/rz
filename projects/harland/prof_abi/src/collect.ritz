@@ -1,0 +1,73 @@
+# prof_abi.collect: fold a captured console log's profile frames into a
+# Profile, counting what the trip over the wire lost.
+#
+# The host reads a serial log line by line and hands each to the Collector:
+# lines that are no frame are skipped, damaged frames are counted, and every
+# record of every good data frame is added to the profile. The end frame
+# says how many data frames were sent, so the frames that never arrived are
+# known too; the ring's own drops arrive in the same frame.
+
+import ritzlib.strview { StrView }
+import prof_abi.sample { Sample, SampleKind, SAMPLE_WIRE_LEN }
+import prof_abi.profile { Profile }
+import prof_abi.frame { Frame, FrameError, FRAME_BYTES, parse_frame }
+
+pub struct Collector
+    profile: Profile
+    pid: u32            # from the begin frame
+    kind: SampleKind    # from the begin frame
+    began: bool
+    ended: bool
+    frames: u64         # data frames accepted
+    sent: u64           # data frames the end frame says were sent
+    dropped: u64        # samples the kernel's ring dropped, from the end frame
+    damaged: u64        # profile lines refused: a bad check, field or record
+
+impl Collector
+    pub fn new() -> Collector
+        Collector { profile: Profile.new(), kind: SampleKind.Timer }
+
+    # Data frames sent that never arrived whole; 0 before the end frame.
+    pub fn missing_frames(self: @Collector) -> u64
+        if not self.ended or self.sent < self.frames
+            return 0
+        self.sent - self.frames
+
+    # Fold every line of `text`.
+    pub fn feed_text(self: @&Collector, text: StrView)
+        var rest: StrView = text
+        while rest.len > 0
+            let eol: i64 = rest.find_byte('\n')
+            self.feed_line(rest.take(eol))
+            rest = if eol < rest.len then rest.skip(eol + 1) else rest.skip(rest.len)
+
+    # Fold one console line (without its newline).
+    pub fn feed_line(self: @&Collector, line: StrView)
+        var payload: [FRAME_BYTES]u8
+        let all: [u8] = @payload
+        match parse_frame(line, all)
+            Ok(f) =>
+                match f
+                    Begin(pid, kind) =>
+                        self.began = true
+                        self.pid = pid
+                        self.kind = kind
+                    Data(_, len) =>
+                        self.frames += 1
+                        self.add_records(all[0..len])
+                    End(frames, dropped) =>
+                        self.ended = true
+                        self.sent = frames
+                        self.dropped = dropped
+            Err(e) =>
+                if e != FrameError.NotFrame
+                    self.damaged += 1
+
+    fn add_records(self: @&Collector, records: [u8])
+        var at: i64 = 0
+        while at + SAMPLE_WIRE_LEN <= records.len
+            match Sample.decode(records[at..at + SAMPLE_WIRE_LEN])
+                Ok(s) => self.profile.add(@s)
+                Err(_) =>
+                    self.damaged += 1
+            at += SAMPLE_WIRE_LEN

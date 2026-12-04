@@ -1,0 +1,112 @@
+# prof: run a program under the kernel's profiler and write its samples to
+# the console as profile frames (projects/harland/docs/PROFILING.md).
+#
+# Usage: prof PATH [ARG...]
+#
+# prof starts PATH, profiles it from the kernel's sampler, and drains the
+# samples while it runs, often enough that the kernel's ring never fills at
+# the timer's rate. Each batch goes out as an `@prof data` line between an
+# `@prof begin` and an `@prof end` (prof_abi.frame), so the host picks the
+# profile out of a serial log with `rprof` (projects/rdb). prof exits with
+# the program's own status; it exits 1 when the program could not be started
+# or profiled, which it says on stderr.
+
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.option { Option }
+import ritzlib.profiler { ProfileSession, SampleSource }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+import prof_abi.ring { RING_CAP }
+import prof_abi.sample { SampleKind, SAMPLE_WIRE_LEN }
+import prof_abi.report { TextBuf }
+import prof_abi.frame { FRAME_BYTES, encode_begin, encode_data, encode_end }
+
+const EXIT_USAGE: i32 = 2
+const EXIT_FAILED: i32 = 1
+# A drain every 20 ms empties the ring long before 256 ticks of 10 ms fill it.
+const POLL_MS: i64 = 20
+const DRAIN_BYTES: i64 = RING_CAP * SAMPLE_WIRE_LEN
+
+# The frames written so far, and the line each is built in.
+struct Emitter
+    line: TextBuf
+    frames: u64
+
+impl Emitter
+    fn new() -> Emitter
+        Emitter { line: TextBuf.new(), frames: 0 }
+
+    fn begin(self: @&Emitter, pid: i32, source: SampleSource)
+        self.line.clear()
+        encode_begin(pid as u32, kind_of(source), @&self.line)
+        print("{self.line.text()}")
+
+    # Drain the session until it is empty, a data frame per FRAME_BYTES.
+    fn drain(self: @&Emitter, session: @ProfileSession) -> Result<(), Errno>
+        var buf: [DRAIN_BYTES]u8
+        let all: [u8] = @buf
+        loop
+            let n: i64 = session.drain(all)?
+            if n == 0
+                return Ok(())
+            var at: i64 = 0
+            while at < n
+                let end: i64 = if n - at > FRAME_BYTES then at + FRAME_BYTES else n
+                self.line.clear()
+                match encode_data(self.frames, all[at..end], @&self.line)
+                    Ok(_) =>
+                        print("{self.line.text()}")
+                        self.frames += 1
+                    Err(_) => return Err(Errno.Io)
+                at = end
+
+    fn end(self: @&Emitter, dropped: u64)
+        self.line.clear()
+        encode_end(self.frames, dropped, @&self.line)
+        print("{self.line.text()}")
+
+fn kind_of(source: SampleSource) -> SampleKind
+    match source
+        Timer => SampleKind.Timer
+        Pmu => SampleKind.Pmu
+
+# Drain while the child runs: its exit code once it has exited.
+fn follow(child: @&Child, session: @ProfileSession, out: @&Emitter) -> Result<i32, Errno>
+    loop
+        out.drain(session)?
+        match child.try_wait()?
+            Some(code) => return Ok(code)
+            None => sleep_ms(POLL_MS)
+
+# Profile the started child to its exit: its exit code.
+fn profile(child: @&Child) -> Result<i32, Errno>
+    let session: ProfileSession = ProfileSession.start(child.pid())?
+    var out = Emitter.new()
+    out.begin(child.pid(), session.source())
+    let code: i32 = follow(child, @session, @&out)?
+    let dropped: u64 = session.stop()?
+    out.drain(@session)?
+    out.end(dropped)
+    Ok(code)
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len < 2
+        eprint("usage: prof PATH [ARG...]\n")
+        return EXIT_USAGE
+    let path: StrView = args[1]
+    let cmd: Command = command(path, args.from(1))
+    var child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(e) =>
+            eprint("prof: cannot start {path} (errno {e.code()})\n")
+            return EXIT_FAILED
+    match profile(@&child)
+        Ok(code) => code
+        Err(e) =>
+            eprint("prof: profiling {path} failed (errno {e.code()})\n")
+            let _ = child.kill()
+            let _ = child.wait()
+            EXIT_FAILED

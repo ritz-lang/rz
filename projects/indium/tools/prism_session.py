@@ -87,6 +87,7 @@ FONT_SRC = ROOT / "projects" / "prism" / "src" / "term" / "font.ritz"
 FONT_DATA_SRC = ROOT / "projects" / "prism" / "src" / "term" / "font_data.ritz"
 TILE_SRC = ROOT / "projects" / "prism" / "src" / "session" / "tile.ritz"
 LAUNCHER_SRC = ROOT / "projects" / "prism" / "src" / "wm" / "launcher.ritz"
+THEME_SRC = ROOT / "projects" / "prism" / "src" / "term" / "theme.ritz"
 sys.path.insert(0, str(FBCON_TOOLS))
 
 import fbcon_screen  # noqa: E402
@@ -351,6 +352,16 @@ def _rgb(hex6: str) -> tuple[int, int, int]:
     return (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF
 
 
+def _colour(text: str, name: str) -> tuple[int, int, int]:
+    """The colour `pub const NAME: u32` holds in `text`: a 0x00RRGGBB literal,
+    or the name of a theme.ritz colour it is defined as."""
+    value = re.search(rf"pub const {name}: u32 = (\w+)", text).group(1)
+    literal = re.fullmatch(r"0x00([0-9A-Fa-f]{6})", value)
+    if literal:
+        return _rgb(literal.group(1))
+    return _colour(THEME_SRC.read_text(), value)
+
+
 def load_tile(
     src: Path = TILE_SRC,
 ) -> tuple[int, int, int, tuple[int, int, int], tuple[int, int, int]]:
@@ -359,12 +370,8 @@ def load_tile(
     margin = int(re.search(r"pub const MARGIN: i64 = (\d+)", text).group(1))
     pad = int(re.search(r"pub const PAD: i64 = (\d+)", text).group(1))
     gap = int(re.search(r"pub const GAP: i64 = (\d+)", text).group(1))
-    tile_bg = _rgb(
-        re.search(r"pub const TILE_BG: u32 = 0x00([0-9A-Fa-f]{6})", text).group(1)
-    )
-    border = _rgb(
-        re.search(r"pub const TILE_BORDER: u32 = 0x00([0-9A-Fa-f]{6})", text).group(1)
-    )
+    tile_bg = _colour(text, "TILE_BG")
+    border = _colour(text, "TILE_BORDER")
     return margin, pad, gap, tile_bg, border
 
 
