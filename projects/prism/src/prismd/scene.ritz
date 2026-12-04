@@ -1,0 +1,360 @@
+# prismd/scene: the display server's scene graph and compositor.
+#
+# A scene is a screen, a z-ordered run of surfaces each carrying a 4x4
+# transform, and the damage left to redraw. composite() repaints only the
+# damaged regions: the background, then each visible surface bottom to top,
+# sampled through the inverse of its transform. The server owns the
+# surfaces' pixels; the scene holds only a view of them.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+import types.rect { Rect }
+import compositor.damage { DamageTracker }
+import backend.scanout { Scanout }
+import prismd.transform { Mat4, Point2 }
+
+# What a damaged region is repainted with before the surfaces in it.
+pub const BACKGROUND: u32 = 0x00101828
+
+# A surface's role, from the protocol's Configure message.
+pub const ROLE_TOPLEVEL: u32 = 1
+pub const ROLE_FULLSCREEN: u32 = 2
+pub const ROLE_POPUP: u32 = 3
+pub const ROLE_LAYER: u32 = 4
+pub const ROLE_CURSOR: u32 = 5
+
+# One client surface: its logical size, the stride of its pixel run
+# (pixels per row, padding included), and premultiplied RGBA8888 pixels
+# with red in the low byte. Opaque surfaces are copied; the others blend.
+pub struct Surface
+    width: i64
+    height: i64
+    stride: i64
+    pixels: Span<u32>
+    role: u32
+    opaque: bool
+
+impl Surface
+    # A view of `pixels`, which the caller keeps alive: the scene does not
+    # own or copy them. A stride shorter than the width is a caller bug;
+    # composite() checks the index it reads anyway.
+    pub fn new(width: i64, height: i64, stride: i64, pixels: Span<u32>,
+               role: u32, opaque: bool) -> Surface
+        Surface {
+            width: width,
+            height: height,
+            stride: stride,
+            pixels: pixels,
+            role: role,
+            opaque: opaque,
+        }
+
+    # The pixel at (x, y), or None outside the surface.
+    pub fn pixel(self: @Surface, x: i64, y: i64) -> Option<u32>
+        if x < 0 or y < 0 or x >= self.width or y >= self.height
+            return None
+        let idx: i64 = y * self.stride + x
+        if idx < 0 or idx >= self.pixels.len()
+            return None
+        Some(self.pixels.get(idx))
+
+# A surface on the screen: its client id, where it sits, and whether it
+# takes part in the frame.
+pub struct SceneNode
+    id: u64
+    surface: Surface
+    transform: Mat4
+    z: i64
+    visible: bool
+
+# The screen, its surfaces and the damage pending for the next frame.
+pub struct Scene
+    width: i64
+    height: i64
+    nodes: Vec<SceneNode>
+    damage: DamageTracker
+    focus: Option<u64>
+    next_id: u64
+
+impl Scene
+    # An empty screen. The first composite repaints all of it.
+    pub fn new(width: i64, height: i64) -> Scene
+        let w: i64 = if width < 0 then 0 else width
+        let h: i64 = if height < 0 then 0 else height
+        var damage: DamageTracker = DamageTracker.new(w as u32, h as u32)
+        damage.damage_all()
+        Scene {
+            width: w,
+            height: h,
+            nodes: vec_new<SceneNode>(),
+            damage: damage,
+            focus: None,
+            next_id: 1,
+        }
+
+    pub fn width(self: @Scene) -> i64
+        self.width
+
+    pub fn height(self: @Scene) -> i64
+        self.height
+
+    pub fn node_count(self: @Scene) -> i64
+        self.nodes.len()
+
+    # Add `surface` with its top-left at (x, y) and its stacking at `z`;
+    # the lowest z is drawn first. Returns the new surface's id and damages
+    # the place it lands.
+    pub fn add_surface(self: @&Scene, surface: Surface, x: i64, y: i64, z: i64) -> u64
+        let id: u64 = self.next_id
+        self.next_id = self.next_id + 1
+        let transform: Mat4 = Mat4.translation(x as f32, y as f32, 0.0)
+        self.add_damage(node_bounds(@surface, @transform))
+        let node: SceneNode = SceneNode {
+            id: id,
+            surface: surface,
+            transform: transform,
+            z: z,
+            visible: true,
+        }
+        var i: i64 = 0
+        while i < self.nodes.len() and self.nodes.get(i).z <= z
+            i += 1
+        self.nodes.insert(i, node)
+        id
+
+    # Put `id`'s transform at `m`, damaging where it was and where it goes.
+    # False when no such surface is in the scene.
+    pub fn set_transform(self: @&Scene, id: u64, m: @Mat4) -> bool
+        match self.index_of(id)
+            Some(i) =>
+                let old: SceneNode = self.nodes.get(i)
+                self.add_damage(node_bounds(@old.surface, @old.transform))
+                self.add_damage(node_bounds(@old.surface, m))
+                let node: *SceneNode = self.nodes.get_ptr(i)
+                node.transform = *m
+                true
+            None => false
+
+    # Move `id` to (x, y), keeping the rest of its transform. False when no
+    # such surface is in the scene.
+    pub fn set_position(self: @&Scene, id: u64, x: i64, y: i64) -> bool
+        match self.index_of(id)
+            Some(i) =>
+                let old: SceneNode = self.nodes.get(i)
+                let moved: Mat4 = old.transform.with_translation(x as f32, y as f32, 0.0)
+                self.set_transform(id, @moved)
+            None => false
+
+    # Show or hide `id`, damaging its area either way. False when no such
+    # surface is in the scene.
+    pub fn set_visible(self: @&Scene, id: u64, visible: bool) -> bool
+        match self.index_of(id)
+            Some(i) =>
+                let node: *SceneNode = self.nodes.get_ptr(i)
+                node.visible = visible
+                let surface: Surface = node.surface
+                let transform: Mat4 = node.transform
+                self.add_damage(node_bounds(@surface, @transform))
+                true
+            None => false
+
+    # Restack `id` at `z`. Restacking repaints the whole screen, because a
+    # node may now sit under any surface it did not before.
+    pub fn set_z(self: @&Scene, id: u64, z: i64) -> bool
+        match self.index_of(id)
+            Some(i) =>
+                let node: SceneNode = self.nodes.get(i)
+                self.nodes.remove_at(i)
+                var moved: SceneNode = node
+                moved.z = z
+                var at: i64 = 0
+                while at < self.nodes.len() and self.nodes.get(at).z <= z
+                    at += 1
+                self.nodes.insert(at, moved)
+                self.damage.damage_all()
+                true
+            None => false
+
+    # Remove `id`, damaging its area and dropping the focus if it held it.
+    pub fn remove_surface(self: @&Scene, id: u64) -> bool
+        match self.index_of(id)
+            Some(i) =>
+                let node: SceneNode = self.nodes.get(i)
+                self.add_damage(node_bounds(@node.surface, @node.transform))
+                self.nodes.remove_at(i)
+                if self.focused() == id
+                    self.focus = None
+                true
+            None => false
+
+    # The topmost visible surface at screen pixel (x, y), or None.
+    pub fn hit_test(self: @Scene, x: i64, y: i64) -> Option<u64>
+        var i: i64 = self.nodes.len()
+        while i > 0
+            i -= 1
+            let node: SceneNode = self.nodes.get(i)
+            if not node.visible
+                continue
+            let b: Rect = node_bounds(@node.surface, @node.transform)
+            if x >= b.x as i64 and y >= b.y as i64 and
+               x < b.right() as i64 and y < b.bottom() as i64
+                return Some(node.id)
+        None
+
+    # Make `id` the focused surface. False when it is not in the scene.
+    pub fn set_focus(self: @&Scene, id: u64) -> bool
+        match self.index_of(id)
+            Some(_) =>
+                self.focus = Some(id)
+                true
+            None => false
+
+    # The focused surface's id, if one is focused.
+    pub fn focus(self: @Scene) -> Option<u64>
+        self.focus
+
+    # Damage `rect`; the region is clipped to the screen.
+    pub fn add_damage(self: @&Scene, rect: Rect)
+        self.damage.add_damage(rect, 0)
+
+    # Damage the whole screen.
+    pub fn damage_all(self: @&Scene)
+        self.damage.damage_all()
+
+    pub fn has_damage(self: @Scene) -> bool
+        self.damage.has_damage()
+
+    pub fn region_count(self: @Scene) -> u64
+        self.damage.region_count()
+
+    # Damage `id`'s area: the client changed its pixels or its visibility.
+    pub fn damage_surface(self: @&Scene, id: u64) -> bool
+        match self.index_of(id)
+            Some(i) =>
+                let node: SceneNode = self.nodes.get(i)
+                self.add_damage(node_bounds(@node.surface, @node.transform))
+                true
+            None => false
+
+    fn index_of(self: @Scene, id: u64) -> Option<i64>
+        var i: i64 = 0
+        while i < self.nodes.len()
+            if self.nodes.get(i).id == id
+                return Some(i)
+            i += 1
+        None
+
+    fn focused(self: @Scene) -> u64
+        match self.focus
+            Some(id) => id
+            None => 0
+
+# Repaint the damaged regions of `scene` into `out`, then clear the damage.
+# A region is filled with BACKGROUND and each visible surface is drawn in
+# z order, clipped to it, so pixels outside the damage are never written.
+pub fn composite<S: Scanout>(scene: @&Scene, out: @&S)
+    let regions: Vec<Rect> = damage_rects(scene)
+    scene.damage.clear()
+    for i in 0..regions.len()
+        composite_region(scene, out, regions.get(i))
+
+# The damage regions as plain rectangles, so the caller can clear the
+# tracker before painting without holding a borrow of it.
+fn damage_rects(scene: @Scene) -> Vec<Rect>
+    var out: Vec<Rect> = vec_new<Rect>()
+    let regions = scene.damage.get_regions()
+    var i: i64 = 0
+    while i < regions.len()
+        out.push(regions.get(i).rect)
+        i += 1
+    out
+
+fn composite_region<S: Scanout>(scene: @&Scene, out: @&S, rect: Rect)
+    if rect.is_empty()
+        return
+    out.fill_rect(rect.x as i64, rect.y as i64,
+                  rect.width as i64, rect.height as i64, BACKGROUND)
+    for i in 0..scene.nodes.len()
+        let node: SceneNode = scene.nodes.get(i)
+        if node.visible
+            blit_node(out, @node, rect)
+
+fn blit_node<S: Scanout>(out: @&S, node: @SceneNode, rect: Rect)
+    let bounds: Rect = node_bounds(@node.surface, @node.transform)
+    let clip: Rect = rect.intersection(bounds)
+    if clip.is_empty()
+        return
+    let inv: Mat4 = match node.transform.invert_2d()
+        Some(m) => m
+        None => return
+    let width: f32 = node.surface.width as f32
+    let height: f32 = node.surface.height as f32
+    for sy in clip.y as i64..clip.bottom() as i64
+        for sx in clip.x as i64..clip.right() as i64
+            let p = inv.apply_xy(sx as f32 + 0.5, sy as f32 + 0.5)
+            if p.x < 0.0 or p.y < 0.0 or p.x >= width or p.y >= height
+                continue
+            match node.surface.pixel(p.x as i64, p.y as i64)
+                Some(src) => blit_pixel(out, sx, sy, src, node.surface.opaque)
+                None => continue
+
+# One premultiplied RGBA8888 source pixel over the scanout's pixel.
+fn blit_pixel<S: Scanout>(out: @&S, x: i64, y: i64, src: u32, opaque: bool)
+    let alpha: u32 = (src >> 24) & 0xFF
+    if alpha == 0
+        return
+    if opaque or alpha == 255
+        out.put(x, y, rgb_of(src))
+        return
+    let bg: u32 = out.get(x, y)
+    let keep: u32 = 255 - alpha
+    let r: u32 = min_u32((src & 0xFF) + ((bg >> 16) & 0xFF) * keep / 255)
+    let g: u32 = min_u32(((src >> 8) & 0xFF) + ((bg >> 8) & 0xFF) * keep / 255)
+    let b: u32 = min_u32(((src >> 16) & 0xFF) + (bg & 0xFF) * keep / 255)
+    out.put(x, y, (r << 16) | (g << 8) | b)
+
+# Premultiplied RGBA8888 to the scanout's 0x00RRGGBB.
+fn rgb_of(px: u32) -> u32
+    ((px & 0xFF) << 16) | (px & 0xFF00) | ((px >> 16) & 0xFF)
+
+fn min_u32(n: u32) -> u32
+    if n > 255 then 255 else n
+
+# The screen rectangle a surface's transformed corners cover.
+fn node_bounds(surface: @Surface, transform: @Mat4) -> Rect
+    var corners: [4]Point2 = [
+        transform.apply_xy(0.0, 0.0),
+        transform.apply_xy(surface.width as f32, 0.0),
+        transform.apply_xy(0.0, surface.height as f32),
+        transform.apply_xy(surface.width as f32, surface.height as f32),
+    ]
+    var min_x: f32 = corners[0].x
+    var min_y: f32 = corners[0].y
+    var max_x: f32 = corners[0].x
+    var max_y: f32 = corners[0].y
+    for i in 1..4
+        let p = corners[i]
+        if p.x < min_x
+            min_x = p.x
+        if p.y < min_y
+            min_y = p.y
+        if p.x > max_x
+            max_x = p.x
+        if p.y > max_y
+            max_y = p.y
+    let x0: i64 = floor_f32(min_x)
+    let y0: i64 = floor_f32(min_y)
+    let x1: i64 = ceil_f32(max_x)
+    let y1: i64 = ceil_f32(max_y)
+    if x1 <= x0 or y1 <= y0
+        return Rect.zero()
+    Rect.new(x0 as i32, y0 as i32, (x1 - x0) as u32, (y1 - y0) as u32)
+
+fn floor_f32(v: f32) -> i64
+    let t: i64 = v as i64
+    if v < 0.0 and (t as f32) > v then t - 1 else t
+
+fn ceil_f32(v: f32) -> i64
+    let t: i64 = v as i64
+    if (t as f32) < v then t + 1 else t

@@ -2934,6 +2934,73 @@ pub fn main() -> i32
     0
 ```
 
+### ipc
+
+**Module**: `ritzlib.ipc`
+
+Fixed-size messages between processes over a channel endpoint (Harland;
+`send`, `recv` and `close` are `Err(NoSys)` on Linux). A channel comes from
+`ritzlib.cap`'s `channel_create`, one endpoint is granted to the peer, and
+either end sends `Message`s of 4096 bytes: a 16-byte header and up to 4080
+payload bytes. `recv` is non-blocking and answers `Err(Again)` when the
+queue is empty, which is how a server polls for work.
+
+**Targets**: Harland only.
+
+```ritz
+pub struct MessageHeader
+    msg_type: u32
+    flags: u32
+    seq: u32
+    payload_len: u32
+
+pub struct Message
+    header: MessageHeader
+    payload: [4080]u8
+
+pub struct Received
+    sender: u32
+    len: i64
+```
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `send` | `fn(to: @CapHandle, msg: @Message) -> Result<(), Errno>` | Send on the endpoint `to` names; `Err(Perm)` without SEND |
+| `recv` | `fn(from: @CapHandle, msg: @&Message) -> Result<Received, Errno>` | Take one message; `Err(Again)` when empty, `Err(Perm)` without RECV |
+| `close` | `fn(endpoint: @CapHandle) -> Result<(), Errno>` | Drop the caller's endpoint handle |
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `Message.new` | `fn(msg_type: u32) -> Message` | An empty message of that type |
+| `m.write_u32(off, value)` | `fn(i64, u32) -> bool` | Big-endian into the payload; false when four bytes do not fit at `off` |
+| `m.read_u32(off)` | `fn(i64) -> Option<u32>` | The field at `off`, or `None` when it does not fit |
+| `m.set_payload_len(n)` | `fn(i64)` | Clamped to `0..MSG_MAX_PAYLOAD` |
+| `m.msg_type()` / `m.set_msg_type(t)` | `fn() -> u32` / `fn(u32)` | The header type |
+| `m.seq()` / `m.set_seq(n)` | `fn() -> u32` / `fn(u32)` | The header sequence number |
+
+A payload field is read with `Option` because its offset may come from the
+wire: check `payload_len()` first, then decode.
+
+```ritz
+import ritzlib.ipc { Message, send }
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
+
+# A request with one field in its payload.
+fn describe(width: u32) -> Message
+    var msg: Message = Message.new(7)
+    let _ = msg.write_u32(0, width)
+    msg.set_payload_len(4)
+    msg
+
+# Off Harland there is no channel, so a send is Err(NoSys).
+fn has_no_channel(endpoint: @CapHandle) -> bool
+    let msg: Message = describe(640)
+    match send(endpoint, @msg)
+        Ok(_) => false
+        Err(e) => e.code() == Errno.NoSys.code()
+```
+
 ---
 
 ### Program entry

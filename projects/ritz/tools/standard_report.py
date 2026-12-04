@@ -29,8 +29,9 @@ fns are never counted.
 
   bool-return      API fn with an integer return whose name is a predicate:
                    a ``_``-separated word in PREDICATE_WORDS, a name
-                   ending in ``eq`` (``streq``, ``memeq``), or a C ctype
-                   name matching ``^is[a-z]+$`` (``isdigit``).
+                   ending in ``eq`` (``streq``, ``memeq``) but not the
+                   noun ``seq``, or a C ctype name matching
+                   ``^is[a-z]+$`` (``isdigit``).
   sentinel-return  API fn with an integer return whose body has
                    ``return -<digit>``.
   status-return    API fn with an integer return whose body has
@@ -280,7 +281,9 @@ def base_type(ty: str) -> str:
 
 def is_predicate(name: str) -> bool:
     words = name.split("_")
-    return (bool(PREDICATE_WORDS.intersection(words)) or name.endswith("eq")
+    # `seq` is a sequence number, not a C-style `streq`-like comparison.
+    return (bool(PREDICATE_WORDS.intersection(words))
+            or (name.endswith("eq") and name != "seq")
             or bool(CTYPE_PRED_RE.match(name)))
 
 

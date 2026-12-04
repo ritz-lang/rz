@@ -309,7 +309,11 @@ def test_prism_boot_script_reads_the_first_frame_headless():
     text = BOOT_SCRIPT.read_text()
     assert "-serial none" in text, "the gate boot must have no COM1"
     assert "-display none" in text, "the gate boot must be headless"
-    assert 'PRISM_CMDLINE="${PRISM_CMDLINE:--- mode=prism}"' in text, text
+    # The session boots select the v1 session explicitly; the split session
+    # is the M1.5 stage, which boots `-- mode=prism` itself once the image
+    # carries a v2 display server.
+    assert 'PRISM_CMDLINE="${PRISM_CMDLINE:--- mode=prism-session}"' in text, text
+    assert '"-- mode=prism" > "$WORK/esp/harland/cmdline"' in text, text
     assert "harland/cmdline" in text, text
     assert "--init" not in text, text
     assert "prism_session.py" in text, text
@@ -506,9 +510,9 @@ def test_prism_session_runs_one_interactive_shell_on_a_pty():
     """AGAST #5303: the session starts `/bin/rzsh` with no `-c`, on a pty
     sized to the grid, with the console raw and the master read without
     blocking. It must not spawn a shell per line. PT6 keeps the spawn in
-    session/terminal.ritz, one interactive shell per pane."""
+    term/terminal.ritz, one interactive shell per pane."""
     boot = (PROJECTS / "prism" / "src" / "boot.ritz").read_text()
-    terminal = (PROJECTS / "prism" / "src" / "session" / "terminal.ritz").read_text()
+    terminal = (PROJECTS / "prism" / "src" / "term" / "terminal.ritz").read_text()
     workspace = (PROJECTS / "prism" / "src" / "session" / "workspace.ritz").read_text()
     assert 'const RZSH: StrView = "/bin/rzsh"' in terminal, terminal
     assert "shell_start" in terminal and "pty_open()" in terminal, terminal
