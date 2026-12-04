@@ -303,8 +303,16 @@ class MonoRewriteMixin:
                              self._rewrite_expr(expr.expr),
                              expr.field, expr.name_span)
         elif isinstance(expr, rast.MethodCall):
+            recv = expr.expr
+            if isinstance(recv, rast.TypeExpr) and isinstance(recv.ty, rast.NamedType) \
+                    and recv.ty.args:
+                # `Slot<u8>.mk(v)`, inferred: a static call on the instance,
+                # which the emitter knows by its mangled name, `Slot$u8`.
+                recv = rast.Ident(recv.span, self._rewrite_type(recv.ty).name)
+            else:
+                recv = self._rewrite_expr(recv)
             return rast.MethodCall(expr.span,
-                                   self._rewrite_expr(expr.expr),
+                                   recv,
                                    expr.method,
                                    [self._rewrite_expr(arg) for arg in expr.args],
                                    expr.name_span)

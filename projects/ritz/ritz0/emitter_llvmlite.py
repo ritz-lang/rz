@@ -13203,11 +13203,12 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
     def _generic_static_instance(self, expr: rast.MethodCall) -> str:
         """The instance `Slot.mk(5)` calls `mk` on: the slot's (AGAST #2185).
 
-        The receiver spells no type argument, so it takes them from the slot
-        the call fills, as a bare variant constructor does (§11.3): a typed
-        `let`'s, a parameter's, the fn's return type.  Nothing else supplies
-        them: with no slot, or one that isn't an instance of this type, it's
-        an error at the call.
+        A call whose arguments or slot bind every type parameter reaches here
+        already named for its instance (monomorph_infer._infer_static_call).
+        What's left takes its instance from the slot the call fills, as a
+        bare variant constructor does (§11.3): a typed `let`'s, a
+        parameter's, the fn's return type.  With no slot, or one that isn't
+        an instance of this type, it's an error at the call.
         """
         name = expr.expr.name
         expected = self.expected_ritz_type

@@ -8,7 +8,8 @@ from typing import Dict, List, Optional
 
 import ritz_ast as rast
 from monomorph_core import (GenericInferError, TypeSubstitution, _names_type_param,
-                            bind_type_params, resolve_alias)
+                            bind_type_params, is_int_literal, resolve_alias,
+                            unify_type_params)
 
 
 def _at(ty: rast.Type, span) -> rast.Type:
@@ -49,6 +50,10 @@ class MonoInferMixin:
         self.var_types = {}
         self._tuple_lit_names = set()
         self._infer_ret_type = fn.ret_type
+        # In a generic body an argument's type names the body's own params:
+        # its static calls are left to each instance's slot.
+        self._infer_in_generic = bool(fn.type_params or impl_type_params)
+        self._static_call_types: Dict[int, rast.Type] = {}
         # The slot each args-less generic struct literal fills, by id (§9.2):
         # filled top-down here and by _mark_lit_slots, read by
         # _infer_struct_lit_args.  The fn's tail is the return type's slot.
@@ -92,7 +97,8 @@ class MonoInferMixin:
         if isinstance(node, (rast.LetStmt, rast.VarStmt)):
             self._note_tuple_lit_let(node)
             if node.type is None and node.value is not None:
-                node.type = self._infer_variant_let(node.value)
+                node.type = (self._static_call_type(node.value)
+                             or self._infer_variant_let(node.value))
             if node.type is not None:
                 self.var_types[node.name] = node.type
             elif node.value is not None:
@@ -101,6 +107,8 @@ class MonoInferMixin:
                     self.var_types[node.name] = inferred
         elif isinstance(node, rast.Call):
             self._infer_one_call(node)
+        elif isinstance(node, rast.MethodCall):
+            self._infer_static_call(node)
         elif isinstance(node, rast.StructLit):
             self._infer_struct_lit_args(node)
         elif isinstance(node, rast.Match) and node.ctor_type is None:
@@ -138,7 +146,7 @@ class MonoInferMixin:
         elif isinstance(expr, rast.Match):
             for arm in expr.arms:
                 self._mark_lit_slot(arm.body, ty)
-        elif isinstance(expr, rast.StructLit):
+        elif isinstance(expr, (rast.StructLit, rast.MethodCall)):
             self._lit_slots[id(expr)] = ty
 
     def _mark_lit_slots(self, node) -> None:
@@ -335,3 +343,60 @@ class MonoInferMixin:
                     f"can't infer `{tp}` for `{fn_name}`: write `{fn_name}<{tp}>(...)`",
                     call.span)
         call.type_args = [_at(bound[tp], call.span) for tp in params]
+
+    def _generic_static_method(self, call: rast.MethodCall):
+        """(impl type params, method) of the inherent generic impl that
+        `call`, a `Slot.mk(args)`, calls statically, else None."""
+        recv = call.expr
+        if not isinstance(recv, rast.Ident) or recv.name in self.var_types:
+            return None
+        for impl in self.generic_impls.get(recv.name, ()):
+            if impl.trait_name is not None:
+                continue
+            for method in impl.methods:
+                if method.name == call.method:
+                    if method.params and method.params[0].name == 'self':
+                        return None
+                    return impl.type_params, method
+        return None
+
+    def _infer_static_call(self, call: rast.MethodCall) -> None:
+        """Name the instance a static call `Slot.mk(args)` on `impl<T>
+        Slot<T>` is on, when its arguments and its slot bind every T.
+
+        The arguments bind by section 4.4's call rule, an integer literal
+        excepted: it binds nothing here, so `let c: Cell<u8> = Cell.mk(200)`
+        is the slot's u8.  The slot, a typed let's, the fn's return type, a
+        param's, binds through the method's return type, so `-> Result<Cell<T>,
+        E>` into a `Result<Cell<u8>, E>` is Cell<u8>.  Bound, the receiver is
+        the instance, as if written `Cell<u8>.mk(200)`.  Unbound, or bound two
+        ways, the call is left as written, for the emitter to refuse at it."""
+        if self._infer_in_generic:
+            return
+        found = self._generic_static_method(call)
+        if found is None:
+            return
+        params, method = found
+        bound, conflict = bind_type_params(
+            params, [(param.type, arg, self._type_of(arg))
+                     for param, arg in zip(method.params, call.args)
+                     if not is_int_literal(arg)])
+        slot = self._lit_slots.get(id(call))
+        if slot is not None and method.ret_type is not None:
+            unify_type_params(method.ret_type, slot, params, bound, conflict)
+        if any(tp not in bound or tp in conflict for tp in params):
+            return
+        recv = call.expr
+        args = [_at(bound[tp], recv.span) for tp in params]
+        call.expr = rast.TypeExpr(recv.span, rast.NamedType(recv.span, recv.name, args))
+        self._static_call_types[id(call)] = \
+            TypeSubstitution(dict(zip(params, args))).apply(method.ret_type)
+
+    def _static_call_type(self, value: rast.Expr) -> Optional[rast.Type]:
+        """The type of an inferred static call `Slot.mk(v)`, its method's
+        return type at the instance, which types an untyped let of it: the
+        typing pass, before inference, has the template's `Slot<T>`."""
+        while isinstance(value, rast.Grouped):
+            value = value.expr
+        ty = self._static_call_types.get(id(value))
+        return copy.deepcopy(ty) if ty is not None else None
