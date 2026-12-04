@@ -106,7 +106,7 @@ if [ -n "$OVMF_VARS" ]; then
 fi
 SERIAL="$WORK/nvme-ap.log"
 : > "$SERIAL"
-timeout "$TIMEOUT" qemu-system-x86_64 -cpu Haswell-v1 -smp 2 -m 2G \
+timeout "$TIMEOUT" qemu-system-x86_64 -audio none -cpu Haswell-v1 -smp 2 -m 2G \
     -display none -no-reboot -monitor none \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
     -drive "format=raw,file=fat:rw:$WORK/esp" \

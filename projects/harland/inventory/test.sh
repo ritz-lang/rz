@@ -90,7 +90,7 @@ boot_and_check() {
     : > "$serial"
     # Haswell, as tools/test_tier1_boot.sh: LLVM may emit BMI1 instructions
     # qemu64 lacks.
-    timeout "$TIMEOUT" qemu-system-x86_64 \
+    timeout "$TIMEOUT" qemu-system-x86_64 -audio none \
         -machine "q35,smbios-entry-point-type=$ep" -cpu Haswell -smp "$CPUS" -m "${MEM_MIB}M" \
         -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
         -smbios "type=1,manufacturer=$SMBIOS_MFR,product=$SMBIOS_PRODUCT,serial=$SMBIOS_SERIAL" \

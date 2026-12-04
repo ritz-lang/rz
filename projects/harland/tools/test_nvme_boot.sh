@@ -140,7 +140,7 @@ fi
 # regex, QEMU exits or TIMEOUT passes; timed_out=1 on the last.
 boot() {
     : > "$1"
-    timeout "$TIMEOUT" qemu-system-x86_64 -cpu Haswell-v1 -smp 4 -m 2G \
+    timeout "$TIMEOUT" qemu-system-x86_64 -audio none -cpu Haswell-v1 -smp 4 -m 2G \
         -display none -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
         -drive "format=raw,file=fat:rw:$WORK/esp" \

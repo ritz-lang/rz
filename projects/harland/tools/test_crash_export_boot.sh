@@ -97,7 +97,7 @@ python3 -I "$SCRIPT_DIR/crash_export_wire.py" --listen "$WIRE_PORT" --qemu "$QEM
     --out "$EXPORT" --log "$FIXTURE_LOG" >"$WORK/fixture.out" 2>&1 &
 FIXTURE=$!
 
-qemu-system-x86_64 -machine q35,kernel-irqchip=split -accel "${ACCEL:-tcg}" \
+qemu-system-x86_64 -audio none -machine q35,kernel-irqchip=split -accel "${ACCEL:-tcg}" \
     -cpu Haswell-v1 -smp 1 -m 2G \
     -display none -no-reboot -monitor none \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \

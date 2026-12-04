@@ -106,7 +106,7 @@ fi
 # q35 with the PS/2 controller off, no USB controller and no other input
 # device: virtio-keyboard-pci is the machine's only keyboard.
 python3 - "$WORK/serial.log" "$TIMEOUT" "$POWEROFF_WAIT" "$KEYS" -- \
-    qemu-system-x86_64 -cpu Haswell-v1 -smp 1 -m 512M \
+    qemu-system-x86_64 -audio none -cpu Haswell-v1 -smp 1 -m 512M \
     -machine q35,accel=tcg,i8042=off \
     -display none -no-reboot \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \

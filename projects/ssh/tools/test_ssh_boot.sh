@@ -168,7 +168,7 @@ rc=0
 printf '%s\n' "-- run=/bin/ssh $SSH_COMMAND" > "$WORK/esp/harland/cmdline"
 RUN_LOG="$WORK/run.log"
 echo "--- boot: run /bin/ssh $SSH_COMMAND"
-timeout "$TIMEOUT" qemu-system-x86_64 -cpu Haswell-v1 -smp 4 -m 2G \
+timeout "$TIMEOUT" qemu-system-x86_64 -audio none -cpu Haswell-v1 -smp 4 -m 2G \
     -machine q35,kernel-irqchip=split -accel "$ACCEL" \
     -device intel-iommu,intremap=on,eim=on \
     -device "$NIC_DEV" -netdev user,id=net0 \
@@ -198,7 +198,7 @@ if [ "$rc" -eq 0 ]; then
     python3 "$PROJECTS_DIR/indium/tools/prism_session.py" watch \
         --qmp "$WORK/prism/qmp.sock" --shots "$WORK/prism" \
         --timeout "$TIMEOUT" --ssh "$SSH_PORT" "$SSH_USER" --ssh-pty "$SSH_PTY" -- \
-        qemu-system-x86_64 -cpu Haswell-v1 -smp 4 -m 2G \
+        qemu-system-x86_64 -audio none -cpu Haswell-v1 -smp 4 -m 2G \
         -machine q35,kernel-irqchip=split -accel "$ACCEL" \
         -device intel-iommu,intremap=on,eim=on \
         -device "$NIC_DEV" -netdev user,id=net0 \

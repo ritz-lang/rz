@@ -86,7 +86,7 @@ WAV="$WORK/out.wav"
 # whatever the voice has not written when the stream stops. Compat mode
 # writes each chunk as the codec pulls it, so the captured duration stays
 # within 10% of the tone.
-timeout "$TIMEOUT" qemu-system-x86_64 -cpu Haswell-v1 -smp 1 -m 2G \
+timeout "$TIMEOUT" qemu-system-x86_64 -audio none -cpu Haswell-v1 -smp 1 -m 2G \
     -machine q35 -display none -no-reboot -monitor none \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
     -drive "format=raw,file=fat:rw:$ESP" \

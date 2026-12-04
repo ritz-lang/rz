@@ -216,7 +216,7 @@ boot() {
     [ "$scenario" = "ps2" ] && machine=("${qemu_ps2[@]}")
     python3 "$SCRIPT_DIR/prism_session.py" watch --qmp "$dir/qmp.sock" \
         --shots "$dir" --timeout "$TIMEOUT" ${vk[@]+"${vk[@]}"} -- \
-        qemu-system-x86_64 "${machine[@]}" -serial "$serial" -display none
+        qemu-system-x86_64 -audio none "${machine[@]}" -serial "$serial" -display none
 }
 
 # M1.5: the split session (prismd + one fullscreen prismterm). prism_m1.py
@@ -228,7 +228,7 @@ boot_split() {
     printf '%s\n' "-- mode=prism" > "$WORK/esp/harland/cmdline"
     python3 "$SCRIPT_DIR/prism_m1.py" watch --qmp "$dir/qmp.sock" \
         --serial "$WORK/m1-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
-        qemu-system-x86_64 "${qemu_machine[@]}" -display none
+        qemu-system-x86_64 -audio none "${qemu_machine[@]}" -display none
 }
 
 frame_time() { printf '%s\n' "$1" | awk '/^FRAME /{print $2}'; }
@@ -252,7 +252,7 @@ boot_prismd() {
             break
         fi
     done
-    timeout "$TIMEOUT" qemu-system-x86_64 -cpu Haswell-v1 -smp 4 -m 2G \
+    timeout "$TIMEOUT" qemu-system-x86_64 -audio none -cpu Haswell-v1 -smp 4 -m 2G \
         -machine q35 \
         -device "VGA,edid=on,xres=$GOP_WIDTH,yres=$GOP_HEIGHT" \
         -device "virtio-keyboard-pci,romfile=" \

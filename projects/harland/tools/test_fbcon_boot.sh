@@ -90,7 +90,7 @@ boot() {
     # gate host: both lines "never on screen", the boot otherwise fine).
     python3 "$SCRIPT_DIR/fbcon_screen.py" watch --qmp "$dir/qmp.sock" --shots "$dir" \
         --timeout "$TIMEOUT" --poll 0.25 "$@" -- \
-        qemu-system-x86_64 -cpu Haswell-v1 -smp 1 -m 2G \
+        qemu-system-x86_64 -audio none -cpu Haswell-v1 -smp 1 -m 2G \
         -serial none -display none -vga std -no-reboot -monitor none \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
         -drive "format=raw,file=fat:rw:$WORK/esp" \

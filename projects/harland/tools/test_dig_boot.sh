@@ -141,7 +141,7 @@ run_nic() {
     echo "=== Boot ($name): /bin/dig against the fixture on 127.0.0.1:$port"
     timeout "$TIMEOUT" python3 "$SCRIPT_DIR/dig_session.py" \
         "$serial" "$TIMEOUT" "$port" -- \
-        qemu-system-x86_64 -machine q35,kernel-irqchip=split -accel "$ACCEL" \
+        qemu-system-x86_64 -audio none -machine q35,kernel-irqchip=split -accel "$ACCEL" \
         -cpu Haswell-v1 -smp 4 -m 2G \
         -device intel-iommu,intremap=on,eim=on \
         -display none -no-reboot -monitor none \

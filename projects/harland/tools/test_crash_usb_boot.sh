@@ -85,7 +85,7 @@ done
 SERIAL="$WORK/serial.log"
 : > "$SERIAL"
 
-qemu-system-x86_64 -machine q35,kernel-irqchip=split -accel "$ACCEL" -cpu Haswell-v1 -smp 4 -m 2G \
+qemu-system-x86_64 -audio none -machine q35,kernel-irqchip=split -accel "$ACCEL" -cpu Haswell-v1 -smp 4 -m 2G \
     -device intel-iommu,intremap=on,eim=on \
     -display none -no-reboot -monitor none \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \

@@ -227,7 +227,7 @@ boot() {
     qemu-img create -q -f qcow2 -F qcow2 -b "$WORK/initramfs.qcow2" "$WORK/$name-initramfs.qcow2"
     # The loop below enforces $TIMEOUT; this one only backs it up, late enough
     # that a hung guest's monitor is still there to report on.
-    timeout "$((TIMEOUT + 30))" qemu-system-x86_64 -cpu "${QEMU_CPU:-Haswell-v1}" -smp "$SMP" -m "$MEM" \
+    timeout "$((TIMEOUT + 30))" qemu-system-x86_64 -audio none -cpu "${QEMU_CPU:-Haswell-v1}" -smp "$SMP" -m "$MEM" \
         -display none -no-reboot -monitor "unix:$SOCK_DIR/$name-mon.sock,server,nowait" \
         -rtc base=utc \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \

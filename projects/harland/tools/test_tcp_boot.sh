@@ -142,7 +142,7 @@ print(*(x.getsockname()[1] for x in s))')
     local proxy=$!
 
     echo "=== Boot ($name): netd + tcp_test on $nic_dev"
-    timeout "$(accel_timeout "${BOOT_TIMEOUT:-900}")" qemu-system-x86_64 \
+    timeout "$(accel_timeout "${BOOT_TIMEOUT:-900}")" qemu-system-x86_64 -audio none \
         -machine q35,kernel-irqchip=split -accel "$ACCEL" \
         -cpu Haswell-v1 -smp 2 -m 2G \
         -device intel-iommu,intremap=on,eim=on \
@@ -253,7 +253,7 @@ print(*(x.getsockname()[1] for x in s))')
     fi
 
     echo "=== Boot ($tag): tcp_serve_test on $nic_dev"
-    timeout "$(accel_timeout "${BOOT_TIMEOUT:-300}")" qemu-system-x86_64 \
+    timeout "$(accel_timeout "${BOOT_TIMEOUT:-300}")" qemu-system-x86_64 -audio none \
         -machine q35,kernel-irqchip=split -accel "$ACCEL" \
         -cpu Haswell-v1 -smp 2 -m 2G \
         -device intel-iommu,intremap=on,eim=on \
