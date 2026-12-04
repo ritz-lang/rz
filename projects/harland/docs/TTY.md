@@ -147,6 +147,12 @@ same terminal, so the program's own editor sees the keys.
   mode but not on `resume()`.
 - `projects/harland/tools/test_tier1_boot.sh`: a key injected as soon as the
   virtio keyboard is up reaches init's input check.
+- `projects/harland/tools/test_virtio_keyboard_boot.sh`: a q35 boot whose
+  only keyboard is `virtio-keyboard-pci`. QEMU's monitor injects F13-F17,
+  F24, Menu, SysRq and the media keys; every Linux evdev code must appear in
+  the kernel's input queue and in init's input read. QEMU 10.2's `sendkey`
+  rejects `www`, `homepage` and `bookmark`, so KEY_WWW, KEY_HOMEPAGE and
+  KEY_BOOKMARKS are not exercised.
 - `projects/prism/test/test_term.ritz`: the terminal reads only the Shift
   scroll sequences, leaving plain Home/End to the program.
 - `projects/prism/test/test_session.ritz`: Up/Down recall and Ctrl-C

@@ -70,6 +70,7 @@ BOOT_CONSUMERS = tuple(
         "test_resolvd_boot.sh", "test_resolve_boot.sh",
         "test_fbcon_boot.sh", "test_ps2_boot.sh", "test_usb_boot.sh",
         "test_hda_boot.sh", "test_msix_boot.sh",
+        "test_virtio_keyboard_boot.sh",
         "test_esp_initramfs_boot.sh", "test_ahci_boot.sh", "test_nvme_boot.sh",
         "test_nvme_ap_boot.sh", "test_irq_dest_boot.sh", "test_ritz1_boot.sh",
         "test_toolchain_boot.sh", "test_selfhost_boot.sh",
