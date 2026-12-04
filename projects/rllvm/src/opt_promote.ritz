@@ -1,0 +1,563 @@
+# opt_promote: allocas become SSA values across blocks (mem2reg). An
+# entry-block alloca of one integer, pointer or float whose every use is a
+# plain load or store of its own type is a value: each load becomes the
+# value stored on the paths that reach it, and a block where paths bringing
+# different values meet gets a phi. Dominators come from Cooper, Harvey and
+# Kennedy's iteration over reverse postorder ("A Simple, Fast Dominance
+# Algorithm"); phis go on the iterated dominance frontier of the blocks that
+# store, and only where the alloca is live in.
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import rllvm.ir
+import rllvm.opt_ir
+
+# Promote every promotable alloca in `m`. True when one was.
+pub fn promote_allocas(m: @&Module) -> bool
+    var changed: bool = false
+    for fi in 0..m.funcs.len
+        let f: Function = m.funcs.get(fi)
+        if has_body(@f) and promote_fn(m, @f)
+            changed = true
+    changed
+
+# The control-flow graph of one function, by block index. Successors and
+# predecessors are one entry per edge, so a switch with two cases to one
+# block lists it twice, as a phi there must.
+struct Cfg
+    nb: i64
+    succ_first: Vec<i64>    # block b's successors: succs[succ_first[b]..succ_first[b + 1]]
+    succs: Vec<i64>
+    pred_first: Vec<i64>
+    preds: Vec<i64>
+    rpo: Vec<i64>           # the blocks the entry reaches, in reverse postorder
+    order: Vec<i64>         # each block's index in rpo; -1 when unreachable
+    idom: Vec<i64>          # each block's immediate dominator; the entry's is itself
+    df_first: Vec<i64>      # dominance frontiers, laid out like succs
+    df: Vec<i64>
+
+impl Cfg
+    fn reachable(self: @Cfg, b: i64) -> bool
+        self.order.get(b) >= 0
+
+# An alloca that may be promoted: every use so far is a plain access.
+struct Candidate
+    name: StrView           # without the sigil
+    ty: i64
+
+# One alloca being promoted, and the undef a load of it reads where no
+# store reaches.
+struct Promoted
+    name: StrView
+    ty: i64
+    undef: i64
+
+# The allocas of one function being promoted.
+struct Promotion
+    slots: Vec<Promoted>
+    by_name: HashMap<StrView, i64>  # name without the sigil -> index in slots
+
+# Per (block, slot), at block * slots + slot: a load before any store in the
+# block (upward exposed), and a store anywhere in it. 1 or 0.
+struct Accesses
+    exposed: Vec<i64>
+    stores: Vec<i64>
+
+# A phi this pass places: alloca `slot` at the top of block `block`.
+struct NewPhi
+    block: i64
+    slot: i64
+    name: StrView           # %oN
+    vid: i64                # the value naming it
+
+# The phis this pass places, and where: block * slots + slot -> index.
+struct Phis
+    list: Vec<NewPhi>
+    at: HashMap<i64, i64>
+
+# What promoting one function's allocas works from.
+struct Plan
+    promo: Promotion
+    cfg: Cfg
+    phis: Phis
+
+# The value of each slot at the end of each block, by block * slots + slot,
+# and the value that replaces each promoted load, by the load's name.
+struct Renamed
+    exits: Vec<i64>
+    replaced: HashMap<StrView, i64>
+
+fn promote_fn(m: @&Module, f: @Function) -> bool
+    let promo: Promotion = find_candidates(m, f)
+    let ns: i64 = promo.slots.len
+    if ns == 0
+        return false
+    let cfg: Cfg = cfg_new(m, f)
+    let acc: Accesses = scan_accesses(m, f, @promo, cfg.nb)
+    let live_in: Vec<i64> = live_ins(@cfg, ns, @acc)
+    let needs: Vec<i64> = place_phis(@cfg, ns, @acc.stores, @live_in)
+    var phis = Phis { list: vec_new<NewPhi>(), at: hashmap_new<i64, i64>() }
+    for i in 0..needs.len
+        if needs.get(i) != 0
+            let name: StrView = fresh(m)
+            let vid: i64 = add_local(m, promo.slots.get(i % ns).ty, name)
+            phis.at.insert(i, phis.list.len)
+            phis.list.push(NewPhi { block: i / ns, slot: i % ns, name: name, vid: vid })
+    let nb: i64 = cfg.nb
+    let plan = Plan { promo: promo, cfg: cfg, phis: phis }
+    let named: Renamed = rename_slots(m, f, @plan)
+    let phi_insts: Vec<i64> = emit_phis(m, f, @plan, @named.exits)
+    for b in 0..nb
+        rewrite_block(m, f, b, @plan, @phi_insts)
+    substitute(m, f, @named.replaced)
+    true
+
+# The promotable allocas of `f`: entry-block scalars every use of which is
+# the pointer of a plain load or store of the alloca's own type.
+fn find_candidates(m: @&Module, f: @Function) -> Promotion
+    var promo = Promotion { slots: vec_new<Promoted>(), by_name: hashmap_new<StrView, i64>() }
+    var all: Vec<Candidate> = vec_new<Candidate>()
+    var index: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+    let entry: Block = m.blocks.get(f.first_block)
+    for k in 0..entry.count
+        let inst: Inst = m.insts.get(entry.first + k)
+        if inst.op == Opcode.Alloca and single_scalar(m, @inst)
+            let name: StrView = sigil_name(inst.name)
+            index.insert(name, all.len)
+            all.push(Candidate { name: name, ty: inst.ty })
+    if all.len == 0
+        return promo
+    var ok: Vec<i64> = vec_zeroed<i64>(all.len)
+    for c in 0..all.len
+        ok.set(c, 1)
+    for b in 0..f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        for k in 0..blk.count
+            let inst: Inst = m.insts.get(blk.first + k)
+            if inst.op != Opcode.Alloca
+                refuse_other_uses(m, @inst, @index, @all, @&ok)
+    for c in 0..all.len
+        if ok.get(c) != 0
+            let cand: Candidate = all.get(c)
+            let undef: i64 = m.add_value(value_new(ValueKind.Undef, cand.ty, "undef"))
+            promo.by_name.insert(cand.name, promo.slots.len)
+            promo.slots.push(Promoted { name: cand.name, ty: cand.ty, undef: undef })
+    promo
+
+# Clear `ok` for each candidate `inst` uses other than as a plain access.
+fn refuse_other_uses(m: @Module, inst: @Inst, index: @HashMap<StrView, i64>,
+                     all: @Vec<Candidate>, ok: @&Vec<i64>)
+    for i in 0..inst.count
+        match slot_named(m, index, operand(m, inst, i))
+            Some(c) =>
+                if not plain_access(m, inst, i, all.get(c).ty)
+                    ok.set(c, 0)
+            None => pass
+
+fn scan_accesses(m: @Module, f: @Function, promo: @Promotion, nb: i64) -> Accesses
+    let ns: i64 = promo.slots.len
+    var acc = Accesses { exposed: vec_zeroed<i64>(nb * ns), stores: vec_zeroed<i64>(nb * ns) }
+    for b in 0..nb
+        let blk: Block = m.blocks.get(f.first_block + b)
+        for k in 0..blk.count
+            let inst: Inst = m.insts.get(blk.first + k)
+            let s: i64 = match accessed(m, @inst, @promo.by_name)
+                Some(s) => s
+                None => continue
+            if inst.op == Opcode.Store
+                acc.stores.set(b * ns + s, 1)
+            else if acc.stores.get(b * ns + s) == 0
+                acc.exposed.set(b * ns + s, 1)
+    acc
+
+# Walk the blocks in reverse postorder, so a block's immediate dominator is
+# done before it, then the unreachable ones. A block starts with its phi's
+# value, else the value its dominator ends with; a store changes the value
+# and a load reads it.
+fn rename_slots(m: @Module, f: @Function, plan: @Plan) -> Renamed
+    let ns: i64 = plan.promo.slots.len
+    let exits: Vec<i64> = vec_zeroed<i64>(plan.cfg.nb * ns)
+    var named = Renamed { exits: exits, replaced: hashmap_new<StrView, i64>() }
+    var walk: Vec<i64> = plan.cfg.rpo.clone()
+    for b in 0..plan.cfg.nb
+        if not plan.cfg.reachable(b)
+            walk.push(b)
+    var cur: Vec<i64> = vec_zeroed<i64>(ns)
+    for w in 0..walk.len
+        let b: i64 = walk.get(w)
+        for s in 0..ns
+            cur.set(s, entering(plan, @named.exits, b, s))
+        let blk: Block = m.blocks.get(f.first_block + b)
+        for k in 0..blk.count
+            let inst: Inst = m.insts.get(blk.first + k)
+            let s: i64 = match accessed(m, @inst, @plan.promo.by_name)
+                Some(s) => s
+                None => continue
+            if inst.op == Opcode.Store
+                cur.set(s, resolved(m, @named.replaced, operand(m, @inst, 0)))
+            else
+                named.replaced.insert(sigil_name(inst.name), cur.get(s))
+        for s in 0..ns
+            named.exits.set(b * ns + s, cur.get(s))
+    named
+
+# Slot `s`'s value at the top of block `b`: its phi there, else what the
+# block's immediate dominator ends with. Undef in the entry and in a block
+# nothing reaches.
+fn entering(plan: @Plan, exits: @Vec<i64>, b: i64, s: i64) -> i64
+    let ns: i64 = plan.promo.slots.len
+    match plan.phis.at.get(b * ns + s)
+        Some(p) => return plan.phis.list.get(p).vid
+        None => pass
+    if b == 0 or not plan.cfg.reachable(b)
+        return plan.promo.slots.get(s).undef
+    exits.get(plan.cfg.idom.get(b) * ns + s)
+
+# Each new phi as an instruction: one input per predecessor edge, the value
+# the slot has at the end of that predecessor. Returns their indices, in
+# the order of `phis`.
+fn emit_phis(m: @&Module, f: @Function, plan: @Plan, exits: @Vec<i64>) -> Vec<i64>
+    let ns: i64 = plan.promo.slots.len
+    # One label value per predecessor, however many phis name it: the pool
+    # the names go in is never grown.
+    var labels: HashMap<i64, i64> = hashmap_new<i64, i64>()
+    var out: Vec<i64> = vec_new<i64>()
+    for p in 0..plan.phis.list.len
+        let ph: NewPhi = plan.phis.list.get(p)
+        var ops: Vec<i64> = vec_new<i64>()
+        for e in plan.cfg.pred_first.get(ph.block)..plan.cfg.pred_first.get(ph.block + 1)
+            let pred: i64 = plan.cfg.preds.get(e)
+            let label: i64 = match labels.get(pred)
+                Some(l) => l
+                None =>
+                    let l: i64 = add_label(m, block_name(m, f, pred))
+                    labels.insert(pred, l)
+                    l
+            ops.push(exits.get(pred * ns + ph.slot))
+            ops.push(label)
+        out.push(emit(m, inst_blank(Opcode.Phi, ph.name, plan.promo.slots.get(ph.slot).ty), @ops))
+    out
+
+# `alloca T` or `alloca T, i64 1` of an integer, a pointer or a float.
+fn single_scalar(m: @Module, inst: @Inst) -> bool
+    if inst.name.len == 0 or inst.count > 1
+        return false
+    if inst.count == 1
+        match int_of(m, operand(m, inst, 0))
+            Some(n) =>
+                if n != 1
+                    return false
+            None => return false
+    match scalar_kind(m, inst.ty)
+        TypeKind.Int | TypeKind.Ptr | TypeKind.Float | TypeKind.Double => true
+        _ => false
+
+# Operand `i` of `inst` is the pointer of a non-volatile, non-atomic load
+# or store whose type is the alloca's `ty`.
+fn plain_access(m: @Module, inst: @Inst, i: i64, ty: i64) -> bool
+    if inst.is_volatile or inst.is_atomic
+        return false
+    if inst.op == Opcode.Load
+        return i == 0 and same_scalar(m, inst.ty, ty)
+    if inst.op == Opcode.Store
+        let stored: i64 = m.values.get(operand(m, inst, 0)).ty
+        return i == 1 and inst.count == 2 and same_scalar(m, stored, ty)
+    false
+
+# The kind of type `ty` after resolving a name; Void when it has none.
+fn scalar_kind(m: @Module, ty: i64) -> TypeKind
+    if ty < 0 or ty >= m.types.len
+        return TypeKind.Void
+    let id: i64 = m.resolve(ty)
+    if id < 0 or id >= m.types.len
+        return TypeKind.Void
+    m.types.get(id).kind
+
+# The same scalar type: an integer of the same width, a float of the same
+# precision, or any two pointers (a typed pointer's pointee is spelling).
+fn same_scalar(m: @Module, a: i64, b: i64) -> bool
+    let ka: TypeKind = scalar_kind(m, a)
+    if ka != scalar_kind(m, b)
+        return false
+    match ka
+        TypeKind.Int => m.types.get(m.resolve(a)).width == m.types.get(m.resolve(b)).width
+        TypeKind.Ptr | TypeKind.Float | TypeKind.Double => true
+        _ => false
+
+fn slot_named(m: @Module, index: @HashMap<StrView, i64>, vid: i64) -> Option<i64>
+    let v: IrValue = m.values.get(vid)
+    if v.kind != ValueKind.Local or v.ty == TY_LABEL
+        return None
+    index.get(sigil_name(v.text))
+
+# The promoted slot `inst` loads or stores, if it is one.
+fn accessed(m: @Module, inst: @Inst, by_name: @HashMap<StrView, i64>) -> Option<i64>
+    if inst.op == Opcode.Load and inst.count >= 1
+        return slot_named(m, by_name, operand(m, inst, 0))
+    if inst.op == Opcode.Store and inst.count == 2
+        return slot_named(m, by_name, operand(m, inst, 1))
+    None
+
+# What `vid` stands for once loads are replaced.
+fn resolved(m: @Module, replaced: @HashMap<StrView, i64>, vid: i64) -> i64
+    let v: IrValue = m.values.get(vid)
+    if v.kind != ValueKind.Local or v.ty == TY_LABEL
+        return vid
+    match replaced.get(sigil_name(v.text))
+        Some(next) => if next == vid then vid else resolved(m, replaced, next)
+        None => vid
+
+fn cfg_new(m: @Module, f: @Function) -> Cfg
+    let nb: i64 = f.nblocks
+    var blocks: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+    for b in 0..nb
+        blocks.insert(block_name(m, f, b), b)
+    var succ_first: Vec<i64> = vec_new<i64>()
+    var succs: Vec<i64> = vec_new<i64>()
+    for b in 0..nb
+        succ_first.push(succs.len)
+        let blk: Block = m.blocks.get(f.first_block + b)
+        if blk.count == 0
+            continue
+        let term: Inst = m.insts.get(blk.first + blk.count - 1)
+        if term.op != Opcode.Br and term.op != Opcode.Switch
+            continue
+        for i in 0..term.count
+            let v: IrValue = m.values.get(operand(m, @term, i))
+            if v.ty == TY_LABEL
+                match blocks.get(sigil_name(v.text))
+                    Some(s) => succs.push(s)
+                    None => pass
+    succ_first.push(succs.len)
+
+    var pred_first: Vec<i64> = vec_zeroed<i64>(nb + 1)
+    for e in 0..succs.len
+        let s: i64 = succs.get(e)
+        pred_first.set(s + 1, pred_first.get(s + 1) + 1)
+    for b in 0..nb
+        pred_first.set(b + 1, pred_first.get(b + 1) + pred_first.get(b))
+    var fill: Vec<i64> = pred_first.clone()
+    var preds: Vec<i64> = vec_zeroed<i64>(succs.len)
+    for b in 0..nb
+        for e in succ_first.get(b)..succ_first.get(b + 1)
+            let s: i64 = succs.get(e)
+            preds.set(fill.get(s), b)
+            fill.set(s, fill.get(s) + 1)
+
+    var cfg = Cfg {
+        nb: nb,
+        succ_first: succ_first,
+        succs: succs,
+        pred_first: pred_first,
+        preds: preds,
+        rpo: vec_new<i64>(),
+        order: vec_new<i64>(),
+        idom: vec_new<i64>(),
+        df_first: vec_new<i64>(),
+        df: vec_new<i64>()
+    }
+    number_blocks(@&cfg)
+    find_idoms(@&cfg)
+    find_frontiers(@&cfg)
+    cfg
+
+# Reverse postorder from the entry, by an explicit stack of (block, next
+# successor edge).
+fn number_blocks(cfg: @&Cfg)
+    let nb: i64 = cfg.nb
+    var order: Vec<i64> = vec_zeroed<i64>(nb)
+    var seen: Vec<i64> = vec_zeroed<i64>(nb)
+    var post: Vec<i64> = vec_new<i64>()
+    var stack_b: Vec<i64> = vec_new<i64>()
+    var stack_e: Vec<i64> = vec_new<i64>()
+    stack_b.push(0)
+    stack_e.push(cfg.succ_first.get(0))
+    seen.set(0, 1)
+    while stack_b.len > 0
+        let top: i64 = stack_b.len - 1
+        let b: i64 = stack_b.get(top)
+        let e: i64 = stack_e.get(top)
+        if e < cfg.succ_first.get(b + 1)
+            stack_e.set(top, e + 1)
+            let s: i64 = cfg.succs.get(e)
+            if seen.get(s) == 0
+                seen.set(s, 1)
+                stack_b.push(s)
+                stack_e.push(cfg.succ_first.get(s))
+        else
+            post.push(b)
+            stack_b.truncate(top)
+            stack_e.truncate(top)
+    for b in 0..nb
+        order.set(b, -1)
+    var rpo: Vec<i64> = vec_new<i64>()
+    var i: i64 = post.len
+    while i > 0
+        i -= 1
+        order.set(post.get(i), rpo.len)
+        rpo.push(post.get(i))
+    cfg.rpo = rpo
+    cfg.order = order
+
+fn find_idoms(cfg: @&Cfg)
+    var idom: Vec<i64> = vec_zeroed<i64>(cfg.nb)
+    for b in 0..cfg.nb
+        idom.set(b, -1)
+    idom.set(0, 0)
+    var changed: bool = true
+    while changed
+        changed = false
+        for r in 1..cfg.rpo.len
+            let b: i64 = cfg.rpo.get(r)
+            var best: i64 = -1
+            for e in cfg.pred_first.get(b)..cfg.pred_first.get(b + 1)
+                let p: i64 = cfg.preds.get(e)
+                if idom.get(p) < 0
+                    continue
+                best = if best < 0 then p else intersect(@idom, @cfg.order, best, p)
+            if best != idom.get(b)
+                idom.set(b, best)
+                changed = true
+    cfg.idom = idom
+
+# The nearest common dominator of `a` and `b`: walk the one later in
+# reverse postorder up the tree until the two meet.
+fn intersect(idom: @Vec<i64>, order: @Vec<i64>, a: i64, b: i64) -> i64
+    var x: i64 = a
+    var y: i64 = b
+    while x != y
+        while order.get(x) > order.get(y)
+            x = idom.get(x)
+        while order.get(y) > order.get(x)
+            y = idom.get(y)
+    x
+
+# A join's frontier members: walk up from each predecessor to the join's
+# immediate dominator; every block passed has the join in its frontier.
+fn find_frontiers(cfg: @&Cfg)
+    let nb: i64 = cfg.nb
+    var from: Vec<i64> = vec_new<i64>()
+    var to: Vec<i64> = vec_new<i64>()
+    var mark: Vec<i64> = vec_zeroed<i64>(nb)
+    for b in 0..nb
+        mark.set(b, -1)
+    for b in 0..nb
+        if not cfg.reachable(b) or cfg.pred_first.get(b + 1) - cfg.pred_first.get(b) < 2
+            continue
+        for e in cfg.pred_first.get(b)..cfg.pred_first.get(b + 1)
+            var runner: i64 = cfg.preds.get(e)
+            if not cfg.reachable(runner)
+                continue
+            while runner != cfg.idom.get(b) and mark.get(runner) != b
+                mark.set(runner, b)
+                from.push(runner)
+                to.push(b)
+                runner = cfg.idom.get(runner)
+    var df_first: Vec<i64> = vec_zeroed<i64>(nb + 1)
+    for i in 0..from.len
+        df_first.set(from.get(i) + 1, df_first.get(from.get(i) + 1) + 1)
+    for b in 0..nb
+        df_first.set(b + 1, df_first.get(b + 1) + df_first.get(b))
+    var fill: Vec<i64> = df_first.clone()
+    var df: Vec<i64> = vec_zeroed<i64>(from.len)
+    for i in 0..from.len
+        let x: i64 = from.get(i)
+        df.set(fill.get(x), to.get(i))
+        fill.set(x, fill.get(x) + 1)
+    cfg.df_first = df_first
+    cfg.df = df
+
+# Blocks each slot is live into: from each upward-exposed load back
+# through predecessors until a store.
+fn live_ins(cfg: @Cfg, ns: i64, acc: @Accesses) -> Vec<i64>
+    var live: Vec<i64> = vec_zeroed<i64>(cfg.nb * ns)
+    var work: Vec<i64> = vec_new<i64>()
+    for s in 0..ns
+        for b in 0..cfg.nb
+            if acc.exposed.get(b * ns + s) != 0
+                live.set(b * ns + s, 1)
+                work.push(b)
+        while work.len > 0
+            let b: i64 = work.get(work.len - 1)
+            work.truncate(work.len - 1)
+            for e in cfg.pred_first.get(b)..cfg.pred_first.get(b + 1)
+                let p: i64 = cfg.preds.get(e)
+                if acc.stores.get(p * ns + s) == 0 and live.get(p * ns + s) == 0
+                    live.set(p * ns + s, 1)
+                    work.push(p)
+    live
+
+# 1 at each (block, slot) that needs a phi, else 0: the iterated frontier
+# of the slot's stores, where the slot is live in.
+fn place_phis(cfg: @Cfg, ns: i64, stores: @Vec<i64>, live: @Vec<i64>) -> Vec<i64>
+    var at: Vec<i64> = vec_zeroed<i64>(cfg.nb * ns)
+    var queued: Vec<i64> = vec_zeroed<i64>(cfg.nb)
+    var work: Vec<i64> = vec_new<i64>()
+    for s in 0..ns
+        for b in 0..cfg.nb
+            queued.set(b, 0)
+            if stores.get(b * ns + s) != 0 and cfg.reachable(b)
+                queued.set(b, 1)
+                work.push(b)
+        while work.len > 0
+            let x: i64 = work.get(work.len - 1)
+            work.truncate(work.len - 1)
+            for i in cfg.df_first.get(x)..cfg.df_first.get(x + 1)
+                let y: i64 = cfg.df.get(i)
+                if at.get(y * ns + s) != 0 or live.get(y * ns + s) == 0
+                    continue
+                at.set(y * ns + s, 1)
+                if queued.get(y) == 0
+                    queued.set(y, 1)
+                    work.push(y)
+    at
+
+# Block `b` without the promoted allocas, loads and stores, with its new
+# phis after the ones it had.
+fn rewrite_block(m: @&Module, f: @Function, b: i64, plan: @Plan, phi_insts: @Vec<i64>)
+    let ns: i64 = plan.promo.slots.len
+    let blk: Block = m.blocks.get(f.first_block + b)
+    var keep: Vec<i64> = vec_new<i64>()
+    var touched: bool = false
+    var k: i64 = 0
+    while k < blk.count and m.insts.get(blk.first + k).op == Opcode.Phi
+        keep.push(blk.first + k)
+        k += 1
+    for s in 0..ns
+        match plan.phis.at.get(b * ns + s)
+            Some(p) =>
+                keep.push(phi_insts.get(p))
+                touched = true
+            None => pass
+    while k < blk.count
+        let at: i64 = blk.first + k
+        let inst: Inst = m.insts.get(at)
+        k += 1
+        if inst.op == Opcode.Alloca and plan.promo.by_name.get(sigil_name(inst.name)).is_some()
+            touched = true
+            continue
+        if accessed(m, @inst, @plan.promo.by_name).is_some()
+            touched = true
+            continue
+        keep.push(at)
+    if touched
+        rebuild_block(m, f.first_block + b, @keep)
+
+# Every operand naming a replaced load now names its value.
+fn substitute(m: @&Module, f: @Function, replaced: @HashMap<StrView, i64>)
+    for b in 0..f.nblocks
+        let blk: Block = m.blocks.get(f.first_block + b)
+        for k in 0..blk.count
+            let at: i64 = blk.first + k
+            let inst: Inst = m.insts.get(at)
+            var ops: Vec<i64> = vec_new<i64>()
+            var hit: bool = false
+            for i in 0..inst.count
+                let old: i64 = operand(m, @inst, i)
+                let now: i64 = resolved(m, replaced, old)
+                if now != old
+                    hit = true
+                ops.push(now)
+            if hit
+                set_ops(m, at, @ops)

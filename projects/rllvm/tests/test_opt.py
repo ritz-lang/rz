@@ -223,10 +223,10 @@ def test_cfg_drops_an_empty_jump(rllvm_bin, tmp_path):
 define i32 @chain() {
 entry:
   br label %mid
-mid:
-  br label %end
 end:
   ret i32 11
+mid:
+  br label %end
 }
 define i32 @main() {
 entry:
@@ -483,7 +483,7 @@ entry:
 
 
 def test_affine_suite_matches_o0_and_clang(rllvm_bin, tmp_path):
-    """The bench's six programs, at a short trip count, plus the stride shift."""
+    """The bench's seven programs, at a short trip count, plus the stride shift."""
     for name, work, x0, scale in opt_bench.programs():
         text = opt_bench.module(work, x0, opt_bench.N_CHECK)
         src = tmp_path / f"{name}.ll"

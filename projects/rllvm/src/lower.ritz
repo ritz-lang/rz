@@ -320,6 +320,7 @@ pub struct FnLower
     agg_elem: HashMap<StrView, i64>    # insertvalue node -> the value it sets
     agg_alias: HashMap<StrView, i64>   # extractvalue of a folded chain -> its field's value
     branch_cond: HashMap<StrView, i64> # icmp used only by br -> its instruction position
+    phi_ins: HashMap<StrView, i64>     # phi -> the slot its incoming copy is written to
 
 # `coff`: the module is a UEFI object, whose default calling convention is
 # Win64. Elsewhere `win64cc` selects it per function and per call.
@@ -359,7 +360,8 @@ pub fn fn_lower(m: @Module, f: Function, coff: bool) -> FnLower
         agg_idx: hashmap_new<StrView, i64>(),
         agg_elem: hashmap_new<StrView, i64>(),
         agg_alias: hashmap_new<StrView, i64>(),
-        branch_cond: hashmap_new<StrView, i64>()
+        branch_cond: hashmap_new<StrView, i64>(),
+        phi_ins: hashmap_new<StrView, i64>()
     }
 
 impl FnLower
@@ -566,15 +568,14 @@ impl FnLower
                     continue
                 let ty: i64 = self.result_type(@inst)?
                 let sa: SizeAlign = size_align(self.m, ty)
-                if inst.op != Opcode.Phi
-                    self.index.insert(sigil_name(inst.name), self.shared.len)
-                    self.shared.push(SharedValue { name: inst.name, ty: ty, size: sa.size, align: sa.align })
-                    continue
-                # A phi and its incoming copy keep their own slots: the copy is
-                # written on every edge into the block, the phi read anywhere.
-                let off: i64 = self.reserve(sa.size, sa.align)
-                let phi_in: i64 = self.reserve(sa.size, sa.align)
-                self.add_slot(inst.name, ValueSlot { offset: off, ty: ty, is_alloca: false, realign: 0, phi_in: phi_in })
+                # A phi's incoming copy keeps its own slot: it is written on
+                # every edge into the block. The phi itself is a value like
+                # any other from the top of its block.
+                if inst.op == Opcode.Phi
+                    self.phi_ins.insert(sigil_name(inst.name), self.reserve(sa.size, sa.align))
+                self.index.insert(sigil_name(inst.name), self.shared.len)
+                let v = SharedValue { name: inst.name, ty: ty, size: sa.size, align: sa.align }
+                self.shared.push(v)
         self.share_slots()?
         if scratch > 0
             self.scratch = self.reserve(scratch, 16)
@@ -619,7 +620,10 @@ impl FnLower
                     let at: i64 = self.reserve(size, v.align)
                     pool.push(Shared { offset: at, size: size, busy: range.end })
                     at
-            self.add_slot(v.name, ValueSlot { offset: off, ty: v.ty, is_alloca: false, realign: 0, phi_in: 0 })
+            let phi_in: i64 = self.phi_ins.get(sigil_name(v.name)).unwrap_or(0)
+            let at = ValueSlot { offset: off, ty: v.ty, is_alloca: false, realign: 0,
+                                 phi_in: phi_in }
+            self.add_slot(v.name, at)
         Ok(())
 
     # ------------------------------------------------------ constant folds
@@ -1103,7 +1107,9 @@ impl FnLower
     fn clobbers_fixed(self: @FnLower, inst: @Inst) -> bool
         match inst.op
             Opcode.Call | Opcode.Cmpxchg | Opcode.AtomicRmw => return true
-            Opcode.Ret => return true
+            # A scalar return only moves its one operand into %rax, so that
+            # operand may be read from any register.
+            Opcode.Ret => return not self.returns_in_rax(inst)
             Opcode.ExtractElement | Opcode.InsertElement | Opcode.ShuffleVector => return true
             Opcode.FNeg | Opcode.FAdd | Opcode.FSub | Opcode.FMul | Opcode.FDiv | Opcode.FCmp | Opcode.FPTrunc | Opcode.FPExt | Opcode.SIToFP | Opcode.UIToFP | Opcode.FPToSI => return true
             Opcode.ICmp =>
@@ -1122,12 +1128,17 @@ impl FnLower
                 return true
         false
 
+    # A `ret` of nothing, or of one integer or pointer in %rax.
+    fn returns_in_rax(self: @FnLower, inst: @Inst) -> bool
+        inst.count == 0 or (self.sret == 0 and self.is_gpr(self.f.ret_ty))
+
     # A linear scan over the live ranges slots.ritz computed: each value that
     # can be held in a GPR for its whole range gets one, so a value survives
     # a branch and the basic blocks after it in the same register, and block
     # boundaries need no spills. Values a fixed-register instruction reaches
-    # (clobbers_fixed), parameters (the prologue writes their slot, not a
-    # chosen register) and folded constants stay in their slots.
+    # (clobbers_fixed) and folded constants stay in their slots. A parameter
+    # is live from position -1: the prologue writes its slot, then loads the
+    # register it is given (load_params).
     fn assign_registers(self: @&FnLower)
         # A position per instruction, and a prefix count of the clobbering
         # positions, so "does this range cross one" is one subtraction.
@@ -1164,7 +1175,7 @@ impl FnLower
         for k in 0..order.len
             let v: i64 = order.get(k)
             let range: Live = self.live.get(v)
-            if range.start < 0
+            if range.end < 0
                 continue
             if not self.is_gpr(self.shared.get(v).ty)
                 continue
@@ -1819,6 +1830,17 @@ impl FnLower
         self.phi_copies(g, target)?
         g.jump("jmp", self.first_label + target)
 
+    fn has_phis(self: @FnLower, target: i64) -> bool
+        let blk: Block = self.m.blocks.get(self.f.first_block + target)
+        blk.count > 0 and self.m.insts.get(blk.first).op == Opcode.Phi
+
+    # The block's last edge: no jump when `target` is the next block, which
+    # the code falls into.
+    fn branch_last(self: @&FnLower, g: @&Gen, target: i64) -> Result<(), Fail>
+        if target == self.block + 1
+            return self.phi_copies(g, target)
+        self.branch_to(g, target)
+
     # -------------------------------------------------------- the function
 
     pub fn lower(self: @&FnLower, g: @&Gen) -> Result<(), Fail>
@@ -1915,6 +1937,19 @@ impl FnLower
                 g.store(R11, RBP, disp, 1)?
             else
                 g.copy(RBP, disp, RBP, from, pt.size)?
+        self.load_params(g)
+
+    # Each parameter the assignment gave a register, from the slot the
+    # prologue just wrote it to.
+    fn load_params(self: @FnLower, g: @&Gen) -> Result<(), Fail>
+        for i in 0..self.f.nparams
+            let p: Param = self.m.params.get(self.f.first_param + i)
+            match self.assigned_of(p.name)
+                Some(r) =>
+                    match self.slot_of(p.name)
+                        Some(s) => g.load(r, RBP, 0 - s.offset, type_size(self.m, s.ty))?
+                        None => pass
+                None => pass
         Ok(())
 
     fn epilogue(self: @FnLower, g: @&Gen) -> Result<(), Fail>
@@ -1952,9 +1987,12 @@ impl FnLower
                     return self.lower_dynamic_alloca(g, inst)
                 Ok(())
             Opcode.Phi =>
-                match self.result_slot(inst)
-                    Some(s) => g.copy(RBP, 0 - s.offset, RBP, 0 - s.phi_in, type_size(self.m, s.ty))
-                    None => Ok(())
+                let s: ValueSlot = match self.result_slot(inst)
+                    Some(s) => s
+                    None => return Ok(())
+                match self.result_assign(inst)
+                    Some(r) => g.load(r, RBP, 0 - s.phi_in, type_size(self.m, s.ty))
+                    None => g.copy(RBP, 0 - s.offset, RBP, 0 - s.phi_in, type_size(self.m, s.ty))
             Opcode.Load => self.lower_load(g, inst)
             Opcode.Store => self.lower_store(g, inst)
             Opcode.Gep => self.lower_gep(g, inst)
@@ -2027,7 +2065,7 @@ impl FnLower
     fn lower_br(self: @&FnLower, g: @&Gen, inst: @Inst) -> Result<(), Fail>
         if inst.count == 1
             let t: i64 = self.block_index(self.value(self.operand(inst, 0)).text, inst.line)?
-            return self.branch_to(g, t)
+            return self.branch_last(g, t)
         let t: i64 = self.block_index(self.value(self.operand(inst, 1)).text, inst.line)?
         let f: i64 = self.block_index(self.value(self.operand(inst, 2)).text, inst.line)?
         # The condition is an icmp only this branch reads: emit the compare
@@ -2035,7 +2073,7 @@ impl FnLower
         let cvid: i64 = self.operand(inst, 0)
         # A condition folded to a constant is one edge, no compare.
         match self.konst_operand(cvid)
-            Some(k) => return self.branch_to(g, if k != 0 then t else f)
+            Some(k) => return self.branch_last(g, if k != 0 then t else f)
             None => pass
         let cv: IrValue = self.value(cvid)
         if cv.kind == ValueKind.Local
@@ -2050,7 +2088,7 @@ impl FnLower
         g.jump("je", other)?
         self.branch_to(g, t)?
         g.bind(other)?
-        self.branch_to(g, f)
+        self.branch_last(g, f)
 
     # `cmp` then `jcc` for a branch whose condition an icmp names, taking the
     # edge that falls through to the next block without a jump when one does.
@@ -2071,6 +2109,16 @@ impl FnLower
                 if ci.pred.starts_with("s")
                     rb = self.sext_operand(g, self.operand(ci, 1), rb, bits)?
                 g.op2("cmp", OpSize.Quad, r64(rb), r64(ra))?
+        # An edge into a block without phis needs no copies, so the jump
+        # can go straight there.
+        if f == self.block + 1 and not self.has_phis(t)
+            let jt: String = jump_cc(ci.pred, false)
+            g.jump(jt.as_view(), self.first_label + t)?
+            return self.phi_copies(g, f)
+        if t == self.block + 1 and not self.has_phis(f)
+            let jf: String = jump_cc(ci.pred, true)
+            g.jump(jf.as_view(), self.first_label + f)?
+            return self.phi_copies(g, t)
         let other: i64 = g.new_label()
         if f == self.block + 1
             # False edge falls through: jump away when the condition is false.
