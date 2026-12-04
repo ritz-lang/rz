@@ -205,8 +205,11 @@ def test_win64_callee_preserves_rsi_and_rdi(rllvm_bin, tmp_path, module):
 
 
 def test_sysv_callee_does_not_save_rsi_and_rdi(rllvm_bin, tmp_path):
+    # The prologue may load a parameter into %rsi or %rdi to compute with;
+    # the epilogue restores neither.
     code = body(compile_ll(rllvm_bin, tmp_path, ELF + SIX.format(cc=""), flags=["-fPIC"]), "six")
-    assert not any(re.fullmatch(r"movq -0x[0-9a-f]+\(%rbp\), %r[sd]i", ln) for ln in code), code
+    tail = code[code.index("movq %rbp, %rsp") - 2:]
+    assert not any(re.fullmatch(r"movq -0x[0-9a-f]+\(%rbp\), %r[sd]i", ln) for ln in tail), code
 
 
 def test_win64_caller_reserves_the_shadow_area(rllvm_bin, tmp_path):

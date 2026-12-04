@@ -242,6 +242,48 @@ entry:
         assert "-0x" not in ln or "(%rsp)" not in ln, ln
 
 
+# --- branches ---------------------------------------------------------------
+
+# `classify` jumps to the next block, and branches with its false edge next
+# and its true edge to a block with no phis; `main` exits with
+# classify(3) * 10 + classify(30) = 1 * 10 + 2.
+BRANCHES = """
+define i64 @classify(i64 %x) {
+entry:
+  br label %test
+test:
+  %c = icmp slt i64 %x, 10
+  br i1 %c, label %small, label %big
+big:
+  ret i64 2
+small:
+  ret i64 1
+}
+define i32 @main() {
+entry:
+  %a = call i64 @classify(i64 3)
+  %b = call i64 @classify(i64 30)
+  %t = mul i64 %a, 10
+  %s = add i64 %t, %b
+  %r = trunc i64 %s to i32
+  ret i32 %r
+}
+"""
+
+
+def test_a_branch_to_the_next_block_falls_through(rllvm_bin, tmp_path):
+    obj = compile_ll(rllvm_bin, tmp_path, BRANCHES)
+    code = function_body(disassembly(obj), "classify")
+    # No jump to `test`, the next block; the compare jumps straight to
+    # `small` and falls into `big`.
+    assert not any(ln.startswith("jmp") for ln in code), code
+    assert sum(1 for ln in code if ln.startswith("j")) == 1, code
+    exe = tmp_path / "branches"
+    linked = run(["clang", "-no-pie", str(obj), "-o", str(exe)])
+    assert linked.returncode == 0, linked.stderr
+    assert subprocess.run([str(exe)]).returncode == 12
+
+
 def test_naked_function_has_no_prologue(rllvm_bin, tmp_path):
     obj = compile_ll(rllvm_bin, tmp_path, """
 define void @entry() naked {

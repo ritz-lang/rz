@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Before/after bench for rllvm's optimizing pipeline.
 
-Six counted affine loops. Each is written so one pass has to fire before the
+Seven counted affine loops. Each is written so one pass has to fire before the
 loop matches the strided form: a dead edge, a dead multiply, a redundant
-multiply, a loop-invariant multiply, or a single-block call. The script
-discards one warmup, times each program five times, and prints the geometric
-mean of the medians for rllvm -O0, rllvm -O2 and clang -O2.
+multiply, a loop-invariant multiply, a single-block call, or every local
+in an alloca, as ritz0 writes it. The script discards one warmup, times each
+program five times, and prints the geometric mean of the medians for rllvm
+-O0, rllvm -O2 and clang -O2.
 
     python3 tests/opt_bench.py [out.txt]
 """
@@ -96,6 +97,44 @@ entry:
         "  %x1 = call i64 @step(i64 %x, i64 %a, i64 %b)",
         "add i64 %i, 1",
     )
+    # ritz0's shape: every local an alloca, reloaded in each block that reads
+    # it. Promotion has to turn the slots back into the phis above.
+    alloca = """define i64 @work(i64 %a.arg, i64 %b.arg, i64 %n.arg, i64 %x0) {
+entry:
+  %a = alloca i64
+  %b = alloca i64
+  %n = alloca i64
+  %x = alloca i64
+  %i = alloca i64
+  store i64 %a.arg, ptr %a
+  store i64 %b.arg, ptr %b
+  store i64 %n.arg, ptr %n
+  store i64 %x0, ptr %x
+  store i64 0, ptr %i
+  br label %body
+body:
+  %xv = load i64, ptr %x
+  %av = load i64, ptr %a
+  %p = mul i64 %xv, %av
+  %bv = load i64, ptr %b
+  %x1 = add i64 %p, %bv
+  store i64 %x1, ptr %x
+  br label %incr
+incr:
+  %iv = load i64, ptr %i
+  %i1 = add i64 %iv, 1
+  store i64 %i1, ptr %i
+  br label %cond
+cond:
+  %i2 = load i64, ptr %i
+  %nv = load i64, ptr %n
+  %c = icmp slt i64 %i2, %nv
+  br i1 %c, label %body, label %exit
+exit:
+  %r = load i64, ptr %x
+  ret i64 %r
+}
+"""
     return [
         ("clean", step, 1, 1),
         ("dead", dead, 2, 1),
@@ -103,6 +142,7 @@ entry:
         ("cse", cse, 9, 1),
         ("licm", licm, 4, 3),
         ("inline", inline, 11, 1),
+        ("alloca", alloca, 13, 1),
     ]
 
 
