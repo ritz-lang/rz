@@ -1,0 +1,224 @@
+# The session's tiling: which panes are on which of the ten desktops, how
+# each desktop arranges its panes, and which pane has the keyboard.
+#
+# A pane is named by the SurfaceId `open` hands out; the workspace keeps the
+# pane's grid and shell beside that id. Each desktop has its own preset
+# (Alt+Space cycles it) and its own focus. Only the shown desktop is laid
+# out on screen: the panes of the others keep running, unseen, until their
+# desktop is shown again. A desktop whose last pane closed is empty, and
+# still a place to switch to.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+
+import input.chords { ChordAction }
+import prismd.protocol { DESKTOP_COUNT }
+import types.id { SurfaceId }
+import types.rect { Rect }
+import wm.layout { Place, Preset, Tree }
+
+# The most panes one desktop tiles. Eight columns of a 1600-pixel screen are
+# still a usable grid; more would not be.
+pub const MAX_DESKTOP_PANES: i64 = 8
+
+# What a chord did to the tiling.
+pub enum TileChange
+    Opened(SurfaceId)       # a new pane on the shown desktop: start its terminal
+    Full                    # the shown desktop already tiles MAX_DESKTOP_PANES
+    Switched(i64)           # this desktop (0 for desktop 1) is shown now
+    Cycled(Preset)          # the shown desktop's new layout
+    Focused                 # the keyboard moved to another pane
+    Launcher                # the launcher's chord, for the workspace to toggle
+    Unchanged               # the chord had nothing to change
+
+struct Tiled
+    surface: SurfaceId
+    desktop: i64
+
+struct Desk
+    preset: Preset
+    focus: Option<SurfaceId>
+
+# Every pane of the ten desktops, in the order they opened.
+pub struct Tiling
+    area: Rect              # where the shown desktop's panes are laid out
+    panes: Vec<Tiled>
+    desks: Vec<Desk>        # DESKTOP_COUNT entries
+    active: i64
+    next: u64               # the raw id the next pane gets
+
+impl Tiling
+    # Ten empty desktops laid out in `area`, desktop 1 shown.
+    pub fn new(area: Rect) -> Tiling
+        var desks: Vec<Desk> = vec_new<Desk>()
+        for i in 0..DESKTOP_COUNT
+            desks.push(Desk { preset: Preset.Vsplit, focus: None })
+        Tiling { area: area, panes: vec_new<Tiled>(), desks: desks, active: 0, next: 1 }
+
+    # The desktop shown, 0 for desktop 1.
+    pub fn active(self: @Tiling) -> i64
+        self.active
+
+    # How many panes are open on every desktop together.
+    pub fn pane_count(self: @Tiling) -> i64
+        self.panes.len()
+
+    # How many panes are open on `desktop`.
+    pub fn count_on(self: @Tiling, desktop: i64) -> i64
+        var n: i64 = 0
+        for i in 0..self.panes.len()
+            if self.panes.get(i).desktop == desktop
+                n += 1
+        n
+
+    # The desktop `surface` is on, or None when no pane has it.
+    pub fn desktop_holding(self: @Tiling, surface: SurfaceId) -> Option<i64>
+        match index_of(self, surface)
+            Some(i) => Some(self.panes.get(i).desktop)
+            None => None
+
+    # The pane that takes typed keys, or None when the shown desktop is empty.
+    pub fn focused(self: @Tiling) -> Option<SurfaceId>
+        self.desks.get(self.active).focus
+
+    # The shown desktop's layout.
+    pub fn preset(self: @Tiling) -> Preset
+        self.desks.get(self.active).preset
+
+    # Open a pane on the shown desktop and focus it. None when the desktop
+    # already tiles MAX_DESKTOP_PANES.
+    pub fn open(self: @&Tiling) -> Option<SurfaceId>
+        if self.count_on(self.active) >= MAX_DESKTOP_PANES
+            return None
+        let surface: SurfaceId = SurfaceId.new(self.next)
+        self.next += 1
+        self.panes.push(Tiled { surface: surface, desktop: self.active })
+        self.set_focus(self.active, Some(surface))
+        Some(surface)
+
+    # Close `surface`'s pane. Its desktop's focus, if it was there, moves to
+    # the pane that took its place in the order, or the one before; the
+    # desktop is empty when it was the last. False when no pane has it.
+    pub fn close(self: @&Tiling, surface: SurfaceId) -> bool
+        let i: i64 = match index_of(self, surface)
+            Some(found) => found
+            None => return false
+        let gone: Tiled = self.panes.remove(i)
+        let desk: Desk = self.desks.get(gone.desktop)
+        match desk.focus
+            Some(f) =>
+                if f.raw() == surface.raw()
+                    self.set_focus(gone.desktop, heir(self, gone.desktop, i))
+            None => pass
+        true
+
+    # Show `desktop`. False when it is already shown or is not one of the
+    # ten.
+    pub fn switch_to(self: @&Tiling, desktop: i64) -> bool
+        if desktop < 0 or desktop >= DESKTOP_COUNT or desktop == self.active
+            return false
+        self.active = desktop
+        true
+
+    # Switch the shown desktop to the next layout preset, and return it.
+    pub fn cycle_layout(self: @&Tiling) -> Preset
+        let desk: Desk = self.desks.get(self.active)
+        let next: Preset = desk.preset.cycled()
+        self.desks.set(self.active, Desk { preset: next, focus: desk.focus })
+        next
+
+    # Move the focus to the shown desktop's next pane, wrapping. False when
+    # the desktop has no pane to move to.
+    pub fn focus_next(self: @&Tiling) -> bool
+        self.focus_by(1)
+
+    # Move the focus to the shown desktop's previous pane, wrapping. False
+    # when the desktop has no pane to move to.
+    pub fn focus_previous(self: @&Tiling) -> bool
+        self.focus_by(-1)
+
+    # The shown desktop's panes and the rect each is laid out in. A pane
+    # the `full` preset keeps but does not show is there, not visible.
+    pub fn places(self: @Tiling) -> Vec<Place>
+        let shown: Vec<SurfaceId> = surfaces_on(self, self.active)
+        let tree: Tree = Tree.preset(
+            self.preset(), span_from_vec<SurfaceId>(@shown), focus_index(self, @shown)
+        )
+        tree.places(self.area)
+
+    # Apply a chord the grab table took. Opening a pane only names it: the
+    # caller starts its terminal.
+    pub fn apply(self: @&Tiling, action: ChordAction) -> TileChange
+        match action
+            ChordAction.NewTerminal =>
+                match self.open()
+                    Some(surface) => TileChange.Opened(surface)
+                    None => TileChange.Full
+            ChordAction.CycleLayout => TileChange.Cycled(self.cycle_layout())
+            ChordAction.NextPane => focus_change(self.focus_next())
+            ChordAction.PrevPane => focus_change(self.focus_previous())
+            ChordAction.ToggleLauncher => TileChange.Launcher
+            _ =>
+                match action.desktop()
+                    Some(desktop) => self.switch_change(desktop)
+                    None => TileChange.Unchanged
+
+    fn switch_change(self: @&Tiling, desktop: i64) -> TileChange
+        if self.switch_to(desktop) then TileChange.Switched(desktop) else TileChange.Unchanged
+
+    # Move the shown desktop's focus `delta` panes along its order, wrapping.
+    fn focus_by(self: @&Tiling, delta: i64) -> bool
+        let shown: Vec<SurfaceId> = surfaces_on(self, self.active)
+        let n: i64 = shown.len()
+        if n == 0
+            return false
+        let to: i64 = (focus_index(self, @shown) + delta + n) % n
+        self.set_focus(self.active, Some(shown.get(to)))
+        true
+
+    fn set_focus(self: @&Tiling, desktop: i64, focus: Option<SurfaceId>)
+        let desk: Desk = self.desks.get(desktop)
+        self.desks.set(desktop, Desk { preset: desk.preset, focus: focus })
+
+fn focus_change(moved: bool) -> TileChange
+    if moved then TileChange.Focused else TileChange.Unchanged
+
+fn index_of(t: @Tiling, surface: SurfaceId) -> Option<i64>
+    for i in 0..t.panes.len()
+        if t.panes.get(i).surface.raw() == surface.raw()
+            return Some(i)
+    None
+
+# The panes on `desktop`, in the order they opened.
+fn surfaces_on(t: @Tiling, desktop: i64) -> Vec<SurfaceId>
+    var out: Vec<SurfaceId> = vec_new<SurfaceId>()
+    for i in 0..t.panes.len()
+        let p: Tiled = t.panes.get(i)
+        if p.desktop == desktop
+            out.push(p.surface)
+    out
+
+# The position of the shown desktop's focus among `shown`; 0 without one.
+fn focus_index(t: @Tiling, shown: @Vec<SurfaceId>) -> i64
+    match t.focused()
+        Some(f) =>
+            for i in 0..shown.len()
+                if shown.get(i).raw() == f.raw()
+                    return i
+            0
+        None => 0
+
+# The pane on `desktop` that inherits the focus from the one removed at
+# `removed` in the order: the next one on that desktop, else the last before.
+fn heir(t: @Tiling, desktop: i64, removed: i64) -> Option<SurfaceId>
+    for i in removed..t.panes.len()
+        let p: Tiled = t.panes.get(i)
+        if p.desktop == desktop
+            return Some(p.surface)
+    var before: Option<SurfaceId> = None
+    for i in 0..removed
+        let p: Tiled = t.panes.get(i)
+        if p.desktop == desktop
+            before = Some(p.surface)
+    before

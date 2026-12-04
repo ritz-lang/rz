@@ -97,6 +97,18 @@ ACCENT = (0x7E, 0xC8, 0xE3)
 # Super+Space opens the second pane; Alt+Tab moves focus (AGAST #5305).
 SUPER_SPACE = "meta_l-spc"
 ALT_TAB = "alt-tab"
+# The WM chords the session's grab table takes (AGAST #5674): Alt+Enter
+# tiles another terminal, Alt+Space cycles the layout (columns, rows, ...),
+# and Alt+1..Alt+9, Alt+0 show desktops 1..10.
+ALT_ENTER = "alt-ret"
+ALT_SPACE = "alt-spc"
+DESKTOP_COUNT = 10
+ECHO_TEN = "e c h o spc t e n ret"
+
+
+def alt_desktop(desktop: int) -> str:
+    """The chord that shows `desktop`, 1..10: Alt+0 is desktop 10."""
+    return f"alt-{desktop % 10}"
 FBCON_BG = (0x10, 0x20, 0x40)
 GREY = (0x80, 0x80, 0x80)
 # The painter's ink (session/desk.ritz INK): the cursor block is this colour.
@@ -353,6 +365,20 @@ def load_tile(
 MARGIN, PAD, GAP, TILE_BG, TILE_BORDER = load_tile()
 
 
+def load_dots(src: Path = TILE_SRC) -> tuple[int, int, tuple[int, int, int]]:
+    """The desktop indicator: (DOT, DOT_STEP, the colour of an occupied dot)."""
+    text = src.read_text()
+    dot = int(re.search(r"pub const DOT: i64 = (\d+)", text).group(1))
+    step = int(re.search(r"pub const DOT_STEP: i64 = (\d+)", text).group(1))
+    occupied = _rgb(
+        re.search(r"pub const DOT_OCCUPIED: u32 = 0x00([0-9A-Fa-f]{6})", text).group(1)
+    )
+    return dot, step, occupied
+
+
+DOT, DOT_STEP, DOT_OCCUPIED = load_dots()
+
+
 def tile_origin(width: int, height: int) -> tuple[int, int]:
     """Where the tile's text grid starts, as the painter computes it."""
     margin = min(MARGIN, min(width, height) // 4)
@@ -399,6 +425,83 @@ def pane_rect(layout: str, index: int, width: int, height: int) -> tuple[int, in
     if index <= 0:
         return x0, y0, area_w, first
     return x0, y0 + first + GAP, area_w, second
+
+
+def tiled_rects(axis: str, count: int, width: int, height: int) -> list[tuple[int, int, int, int]]:
+    """The rects of `count` panes in equal columns or rows of the tile area,
+    as session/tiling.ritz lays them out through wm/layout.ritz's Tree."""
+    margin = min(MARGIN, min(width, height) // 4)
+    area_w = max(width - 2 * margin, 1)
+    area_h = max(height - 2 * margin, 1)
+    columns = axis == "columns"
+    length = area_w if columns else area_h
+    gaps = count - 1
+    gap = 0 if gaps == 0 else min(GAP, max(length - count, 0) // gaps)
+    avail = max(length - gaps * gap, count)
+    rects = []
+    used = 0
+    for i in range(count):
+        end = int(avail * (i + 1) / count + 0.5)
+        start = used + gap * i
+        size = end - used
+        if columns:
+            rects.append((margin + start, margin, size, area_h))
+        else:
+            rects.append((margin, margin + start, area_w, size))
+        used = end
+    return rects
+
+
+def tiles_problem(
+    width: int, height: int, rgb: bytes, axis: str,
+    rects: list[tuple[int, int, int, int]], focused: int,
+) -> str | None:
+    """Why the frame is not exactly these tiles, or None: each tile's top rim
+    is drawn (the focused one in the accent) and the wallpaper shows in the
+    gap after each tile but the last."""
+    for i, (x, y, w, h) in enumerate(rects):
+        rim = pixel(rgb, width, x + w // 2, y)
+        want = ACCENT if i == focused else TILE_BORDER
+        if rim != want:
+            return f"tile {i} at {x},{y} {w}x{h} has rim {rim}, not {want}"
+        if i + 1 < len(rects):
+            if axis == "columns":
+                gx, gy = x + w + GAP // 2, y + h // 2
+            else:
+                gx, gy = x + w // 2, y + h + GAP // 2
+            if pixel(rgb, width, gx, gy) in (TILE_BG, TILE_BORDER, ACCENT):
+                return f"no gap after tile {i} at {gx},{gy}"
+    return None
+
+
+def describe_rects(rects: list[tuple[int, int, int, int]]) -> str:
+    return " ".join(f"{x},{y},{w}x{h}" for x, y, w, h in rects)
+
+
+def dot_centre(desktop: int, width: int, height: int) -> tuple[int, int]:
+    """The centre of the desktop indicator's dot for `desktop`, 1..10, as
+    session/tile.ritz desktop_dot places it."""
+    margin = min(MARGIN, min(width, height) // 4)
+    row = DESKTOP_COUNT * DOT_STEP - (DOT_STEP - DOT)
+    x = (width - row) // 2 + (desktop - 1) * DOT_STEP
+    y = max((margin - DOT) // 2, 0)
+    return x + DOT // 2, y + DOT // 2
+
+
+def shown_desktop(width: int, height: int, rgb: bytes) -> int | None:
+    """The desktop, 1..10, whose dot is the accent; None unless exactly one is."""
+    lit = [d for d in range(1, DESKTOP_COUNT + 1)
+           if pixel(rgb, width, *dot_centre(d, width, height)) == ACCENT]
+    return lit[0] if len(lit) == 1 else None
+
+
+def desktop_is_empty(width: int, height: int, rgb: bytes) -> bool:
+    """Whether no tile is drawn: the wallpaper shows at the tile area's centre
+    and at its top-left rim."""
+    margin = min(MARGIN, min(width, height) // 4)
+    centre = pixel(rgb, width, width // 2, height // 2)
+    corner = pixel(rgb, width, margin + 2 * PAD, margin)
+    return all(c not in (TILE_BG, TILE_BORDER, ACCENT) for c in (centre, corner))
 
 
 def content_rect(rect: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
@@ -907,6 +1010,8 @@ def watch(args: argparse.Namespace) -> int:
     # The DOOM scenario: when its phase began, and the pictures seen.
     phase_at = 0.0
     doom_sigs: set[int] = set()
+    # The chord phases: the desktops Alt+2..Alt+9 still to step through.
+    chord_desktops: list[int] = []
     # The vkcube scenario's recorded cube, and the turn it must still show.
     vk_columns_extent = 0
     vk_spin_at = 0.0
@@ -1163,6 +1268,126 @@ def watch(args: argparse.Namespace) -> int:
                 if not two_panes(width, height, rgb) and terminal_ready(lines):
                     save(shots, "tiling-close", shot, text)
                     print("TILING closed, one pane fills the screen")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_ENTER))
+                    phase = "chord-two"
+                time.sleep(0.1)
+                continue
+            # The WM chords (AGAST #5674). Each step is read off the frame:
+            # the tiles' rims and gaps, the new pane's prompt, and the lit
+            # dot of the desktop indicator.
+            if phase == "chord-two":
+                rects = tiled_rects("columns", 2, width, height)
+                new = decode_pane_rect(width, height, rgb, pane_face(faces, large_at, rects[1]), rects[1])
+                if tiles_problem(width, height, rgb, "columns", rects, 1) is None \
+                        and terminal_ready(new):
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_ENTER))
+                    phase = "chord-three"
+                time.sleep(0.1)
+                continue
+            if phase == "chord-three":
+                rects = tiled_rects("columns", 3, width, height)
+                new = decode_pane_rect(width, height, rgb, pane_face(faces, large_at, rects[2]), rects[2])
+                if tiles_problem(width, height, rgb, "columns", rects, 2) is None \
+                        and terminal_ready(new) and shown_desktop(width, height, rgb) == 1:
+                    save(shots, "chord-three", shot, text)
+                    print(f"CHORD Alt+Enter three tiled columns {describe_rects(rects)}")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_SPACE))
+                    phase = "chord-rows"
+                time.sleep(0.1)
+                continue
+            if phase == "chord-rows":
+                rects = tiled_rects("rows", 3, width, height)
+                if tiles_problem(width, height, rgb, "rows", rects, 2) is None:
+                    save(shots, "chord-rows", shot, text)
+                    print(f"CHORD Alt+Space three rows {describe_rects(rects)}")
+                    chord_desktops = list(range(2, DESKTOP_COUNT + 1))
+                    fbcon_screen.send_keys(
+                        qmp, fbcon_screen.parse_keys(alt_desktop(chord_desktops[0])))
+                    phase = "chord-desktops"
+                time.sleep(0.1)
+                continue
+            if phase == "chord-desktops":
+                want = chord_desktops[0]
+                if shown_desktop(width, height, rgb) == want \
+                        and desktop_is_empty(width, height, rgb):
+                    chord_desktops.pop(0)
+                    if chord_desktops:
+                        fbcon_screen.send_keys(
+                            qmp, fbcon_screen.parse_keys(alt_desktop(chord_desktops[0])))
+                    else:
+                        save(shots, "chord-desktop-10", shot, text)
+                        print("CHORD Alt+2..Alt+9, Alt+0 each showed its empty desktop")
+                        fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ALT_ENTER))
+                        phase = "chord-ten-open"
+                time.sleep(0.1)
+                continue
+            if phase == "chord-ten-open":
+                rects = tiled_rects("columns", 1, width, height)
+                if tiles_problem(width, height, rgb, "columns", rects, 0) is None \
+                        and terminal_ready(lines):
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(ECHO_TEN))
+                    phase = "chord-ten-echo"
+                time.sleep(0.1)
+                continue
+            if phase == "chord-ten-echo":
+                if has_line(lines, "ten") and terminal_ready(lines):
+                    save(shots, "chord-ten", shot, text)
+                    print("CHORD Alt+Enter on desktop 10, one pane fills it")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(alt_desktop(1)))
+                    phase = "chord-back"
+                time.sleep(0.1)
+                continue
+            if phase == "chord-back":
+                rects = tiled_rects("rows", 3, width, height)
+                ten = pixel(rgb, width, *dot_centre(10, width, height))
+                if shown_desktop(width, height, rgb) == 1 and ten == DOT_OCCUPIED \
+                        and tiles_problem(width, height, rgb, "rows", rects, 2) is None:
+                    save(shots, "chord-back", shot, text)
+                    print("CHORD Alt+1 showed desktop 1's three rows, desktop 10 occupied")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(alt_desktop(10)))
+                    phase = "chord-ten-kept"
+                time.sleep(0.1)
+                continue
+            if phase == "chord-ten-kept":
+                if shown_desktop(width, height, rgb) == 10 and has_line(lines, "ten") \
+                        and terminal_ready(lines):
+                    print("CHORD Alt+0 showed desktop 10's pane as it was")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(EXIT))
+                    phase = "chord-ten-exit"
+                time.sleep(0.1)
+                continue
+            if phase == "chord-ten-exit":
+                if shown_desktop(width, height, rgb) == 10 and desktop_is_empty(width, height, rgb):
+                    save(shots, "chord-ten-exit", shot, text)
+                    print("CHORD exit closed desktop 10's last pane, the desktop is empty")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(alt_desktop(1)))
+                    phase = "chord-exit-three"
+                time.sleep(0.1)
+                continue
+            if phase == "chord-exit-three":
+                rects = tiled_rects("rows", 3, width, height)
+                if shown_desktop(width, height, rgb) == 1 \
+                        and tiles_problem(width, height, rgb, "rows", rects, 2) is None:
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(EXIT))
+                    phase = "chord-exit-two"
+                time.sleep(0.1)
+                continue
+            if phase == "chord-exit-two":
+                rects = tiled_rects("rows", 2, width, height)
+                # The closed pane's focus passes to the pane before it.
+                if tiles_problem(width, height, rgb, "rows", rects, 1) is None:
+                    save(shots, "chord-exit-two", shot, text)
+                    print(f"CHORD exit retiled two rows {describe_rects(rects)}")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(EXIT))
+                    phase = "chord-exit-one"
+                time.sleep(0.1)
+                continue
+            if phase == "chord-exit-one":
+                rects = tiled_rects("rows", 1, width, height)
+                if tiles_problem(width, height, rgb, "rows", rects, 0) is None \
+                        and terminal_ready(lines):
+                    save(shots, "chord-exit-one", shot, text)
+                    print("CHORD exit retiled one pane filling the screen")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(TAB_COMMAND))
                     phase = "tab-command"
                 time.sleep(0.1)
