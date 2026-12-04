@@ -1,0 +1,366 @@
+# test/test_lang_makefile.ritz - the Makefile lexer, one construct at a time.
+#
+# Each case lexes lines in order, as a Makefile's, and compares each line's
+# "shape": the line with every byte replaced by the class of the token it is
+# in (`.` outside any token).
+#   K keyword   T type (a target)   L literal (a variable)   E escape
+#   # comment
+
+import ritzlib.gvec
+import ritzlib.strview { StrView }
+import ritzlib.string { String, string_new }
+
+import syntax.lexer { Kind, LineState, Token, line_state_new }
+import syntax.lang_makefile { lex_makefile_line }
+
+fn letter(k: Kind) -> u8
+    match k
+        Kind.Keyword => 'K'
+        Kind.Type => 'T'
+        Kind.Literal => 'L'
+        Kind.Number => 'N'
+        Kind.String => 'S'
+        Kind.Escape => 'E'
+        Kind.Char => 'C'
+        Kind.Comment => '#'
+        Kind.Attribute => 'A'
+
+# The shape of `line`, lexed after the lines `state` has seen; also checks
+# the tokens are ascending, non-empty and inside the line.
+[[test_helper]]
+fn shape(state: @&LineState, line: StrView) -> String
+    var toks: Vec<Token> = vec_new<Token>()
+    lex_makefile_line(line, state, @&toks)
+    var out = string_new()
+    for i in 0..line.len
+        out.push('.')
+    var end: i64 = 0
+    for i in 0..toks.len()
+        let t = toks.get(i)
+        assert t.len > 0
+        assert t.start >= end
+        assert t.start + t.len <= line.len
+        end = t.start + t.len
+        for k in t.start..end
+            out.set_char(k, letter(t.kind))
+    out
+
+# True when `line`, lexed next in `state`'s file, has shape `want`.
+[[test_helper]]
+fn lexes(state: @&LineState, line: StrView, want: StrView) -> bool
+    let got = shape(state, line)
+    if not got.eq(want)
+        print("lex  {line}\nwant {want}\ngot  {got.as_view()}\n")
+        return false
+    true
+
+# True when `line`, alone at the top of a file, has shape `want`.
+[[test_helper]]
+fn alone(line: StrView, want: StrView) -> bool
+    var st = line_state_new()
+    lexes(@&st, line, want)
+
+# ============================================================================
+# Assignments
+# ============================================================================
+
+[[test]]
+fn test_makefile_assignment_colors_the_name_for_every_operator() -> i32
+    assert alone("X = 1", "L....")
+    assert alone("CC := gcc", "LL.......")
+    assert alone("Y::=z", "L....")
+    assert alone("Z:::=z", "L.....")
+    assert alone("CFLAGS ?= -O2", "LLLLLL.......")
+    assert alone("LIBS += -lm", "LLLL.......")
+    assert alone("OUT != date", "LLL........")
+    0
+
+[[test]]
+fn test_makefile_assignment_with_a_computed_name_colors_its_references() -> i32
+    assert alone("$(ARCH)_FLAGS = -m", "LLLLLLL...........")
+    0
+
+[[test]]
+fn test_makefile_directive_word_assigned_is_a_variable() -> i32
+    assert alone("include = x", "LLLLLLL....")
+    assert alone("define := y", "LLLLLL.....")
+    0
+
+# ============================================================================
+# References
+# ============================================================================
+
+[[test]]
+fn test_makefile_references_and_automatic_variables_are_literals() -> i32
+    assert alone("A = $(B) ${C} $@ $< $^ $$", "L...LLLL.LLLL.LL.LL.LL.EE")
+    assert alone("A = $(SRC:.c=.o)", "L...LLLLLLLLLLLL")
+    0
+
+[[test]]
+fn test_makefile_computed_reference_frames_its_inner_reference() -> i32
+    assert alone("A = $($(ARCH)_CFLAGS)", "L...LLLLLLLLL.......L")
+    0
+
+[[test]]
+fn test_makefile_dollar_ending_the_line_is_text() -> i32
+    assert alone("A = x$", "L.....")
+    0
+
+[[test]]
+fn test_makefile_unclosed_reference_runs_to_the_line_end() -> i32
+    assert alone("A = $(B", "L...LLL")
+    0
+
+# ============================================================================
+# Functions
+# ============================================================================
+
+[[test]]
+fn test_makefile_function_call_colors_name_and_close_as_keywords() -> i32
+    assert alone("F = $(shell date)", "L...KKKKKKK.....K")
+    assert alone("S = $(wildcard $(D)/*.c)", "L...KKKKKKKKKK.LLLL....K")
+    0
+
+[[test]]
+fn test_makefile_function_name_needs_arguments() -> i32
+    assert alone("V = $(shellx) $(if)", "L...LLLLLLLLL.LLLLL")
+    0
+
+# ============================================================================
+# Rules
+# ============================================================================
+
+[[test]]
+fn test_makefile_rule_targets_are_types() -> i32
+    assert alone("all: main.o util.o", "TTT...............")
+    assert alone("a b:: d", "T.T....")
+    assert alone("%.o: %.S", "TTT.....")
+    0
+
+[[test]]
+fn test_makefile_rule_prerequisite_references_are_literals() -> i32
+    assert alone("main.o: main.c $(HDRS)", "TTTTTT.........LLLLLLL")
+    assert alone("$(OBJ): x.h", "LLLLLL.....")
+    0
+
+[[test]]
+fn test_makefile_special_targets_are_keywords() -> i32
+    assert alone(".PHONY: all clean", "KKKKKK...........")
+    assert alone(".DELETE_ON_ERROR:", "KKKKKKKKKKKKKKKK.")
+    0
+
+[[test]]
+fn test_makefile_rule_recipe_after_semicolon() -> i32
+    assert alone("all: ; @echo a=b", "TTT....K........")
+    0
+
+[[test]]
+fn test_makefile_target_specific_assignment() -> i32
+    assert alone("debug: CFLAGS += -g", "TTTTT..LLLLLL......")
+    0
+
+[[test]]
+fn test_makefile_rule_comment() -> i32
+    assert alone("all: x # done", "TTT....######")
+    0
+
+# ============================================================================
+# Directives
+# ============================================================================
+
+[[test]]
+fn test_makefile_include_directives() -> i32
+    assert alone("include config.mk", "KKKKKKK..........")
+    assert alone("-include $(DEPS)", "KKKKKKKK.LLLLLLL")
+    assert alone("sinclude x", "KKKKKKKK..")
+    0
+
+[[test]]
+fn test_makefile_conditionals() -> i32
+    assert alone("ifeq ($(CC),gcc)", "KKKK..LLLLL.....")
+    assert alone("ifneq (a,b)", "KKKKK......")
+    assert alone("ifdef DEBUG", "KKKKK.LLLLL")
+    assert alone("ifndef DEBUG", "KKKKKK.LLLLL")
+    assert alone("else", "KKKK")
+    assert alone("else ifeq ($(X),1)", "KKKK.KKKK..LLLL...")
+    assert alone("  endif", "..KKKKK")
+    0
+
+[[test]]
+fn test_makefile_export_names_or_assigns() -> i32
+    assert alone("export PATH HOME", "KKKKKK.LLLL.LLLL")
+    assert alone("export CC = gcc", "KKKKKK.LL......")
+    assert alone("unexport X", "KKKKKKKK.L")
+    assert alone("undefine X", "KKKKKKKK.L")
+    assert alone("private X = 1", "KKKKKKK.L....")
+    assert alone("override CFLAGS += -Wall", "KKKKKKKK.LLLLLL.........")
+    assert alone("vpath %.c src", "KKKKK........")
+    0
+
+# ============================================================================
+# define ... endef
+# ============================================================================
+
+[[test]]
+fn test_makefile_define_body_is_a_value_until_endef() -> i32
+    var st = line_state_new()
+    assert lexes(@&st, "define HELP", "KKKKKK.LLLL")
+    assert lexes(@&st, "Usage: $(NAME) # not a comment", ".......LLLLLLL................")
+    assert lexes(@&st, "\tall: x", ".......")
+    assert lexes(@&st, "endef", "KKKKK")
+    assert lexes(@&st, "X = 1", "L....")
+    0
+
+[[test]]
+fn test_makefile_define_with_an_operator() -> i32
+    var st = line_state_new()
+    assert lexes(@&st, "define X =", "KKKKKK.L..")
+    assert lexes(@&st, "include y", ".........")
+    assert lexes(@&st, "  endef  # done", "..KKKKK..######")
+    assert lexes(@&st, "include y", "KKKKKKK..")
+    0
+
+[[test]]
+fn test_makefile_override_define() -> i32
+    var st = line_state_new()
+    assert lexes(@&st, "override define X", "KKKKKKKK.KKKKKK.L")
+    assert lexes(@&st, "a = b", ".....")
+    assert lexes(@&st, "endef", "KKKKK")
+    0
+
+# ============================================================================
+# Recipes
+# ============================================================================
+
+[[test]]
+fn test_makefile_recipe_prefixes_are_keywords() -> i32
+    assert alone("\t@echo hi", ".K.......")
+    assert alone("\t-rm -f *.o", ".K.........")
+    assert alone("\t+$(MAKE) -C sub", ".KLLLLLLL.......")
+    assert alone("\t@-rm x", ".KK....")
+    0
+
+[[test]]
+fn test_makefile_recipe_colors_make_references_only() -> i32
+    assert alone("\techo $(CC) $$HOME $@", "......LLLLL.EE.....LL")
+    assert alone("\tX = 1 # sh", "...........")
+    0
+
+# ============================================================================
+# Comments
+# ============================================================================
+
+[[test]]
+fn test_makefile_comments() -> i32
+    assert alone("# a comment", "###########")
+    assert alone("  # indented", "..##########")
+    assert alone("X = 1 # one", "L.....#####")
+    0
+
+[[test]]
+fn test_makefile_escaped_hash_is_not_a_comment() -> i32
+    assert alone("X = a\\#b", "L.......")
+    0
+
+# ============================================================================
+# Line continuations
+# ============================================================================
+
+[[test]]
+fn test_makefile_continued_assignment_is_a_value() -> i32
+    var st = line_state_new()
+    assert lexes(@&st, "SRCS = a.c \\", "LLLL........")
+    assert lexes(@&st, "\tb.c $(X) \\", ".....LLLL..")
+    assert lexes(@&st, "include", ".......")
+    assert lexes(@&st, "Y = 1", "L....")
+    0
+
+[[test]]
+fn test_makefile_continued_recipe_stays_a_recipe() -> i32
+    var st = line_state_new()
+    assert lexes(@&st, "\techo a \\", ".........")
+    assert lexes(@&st, "  X = $(B) # x", "......LLLL....")
+    assert lexes(@&st, "Y = 1", "L....")
+    0
+
+[[test]]
+fn test_makefile_continued_comment_stays_a_comment() -> i32
+    var st = line_state_new()
+    assert lexes(@&st, "# one \\", "#######")
+    assert lexes(@&st, "two $(X)", "########")
+    assert lexes(@&st, "Y = 1", "L....")
+    0
+
+[[test]]
+fn test_makefile_comment_after_a_value_continues() -> i32
+    var st = line_state_new()
+    assert lexes(@&st, "X = 1 # c \\", "L.....#####")
+    assert lexes(@&st, "more", "####")
+    assert lexes(@&st, "Y = 1", "L....")
+    0
+
+[[test]]
+fn test_makefile_continued_rule_and_directive() -> i32
+    var st = line_state_new()
+    assert lexes(@&st, "all: a \\", "TTT.....")
+    assert lexes(@&st, "  $(B)", "..LLLL")
+    assert lexes(@&st, "ifeq (a, \\", "KKKK......")
+    assert lexes(@&st, "  b)", "....")
+    assert lexes(@&st, "endif", "KKKKK")
+    0
+
+[[test]]
+fn test_makefile_escaped_backslash_does_not_continue() -> i32
+    var st = line_state_new()
+    assert lexes(@&st, "X = a\\\\", "L......")
+    assert lexes(@&st, "Y = 1", "L....")
+    0
+
+[[test]]
+fn test_makefile_empty_line_ends_nothing_and_starts_nothing() -> i32
+    var st = line_state_new()
+    assert lexes(@&st, "", "")
+    assert lexes(@&st, "X = 1", "L....")
+    0
+
+[[test]]
+fn test_makefile_nested_define_ends_at_its_own_endef() -> i32
+    var st = line_state_new()
+    assert lexes(@&st, "define OUTER", "KKKKKK.LLLLL")
+    assert lexes(@&st, "define INNER", "KKKKKK......")
+    assert lexes(@&st, "X = $(Y)", "....LLLL")
+    assert lexes(@&st, "endef", "KKKKK")
+    assert lexes(@&st, "include x", ".........")
+    assert lexes(@&st, "endef", "KKKKK")
+    assert lexes(@&st, "include x", "KKKKKKK..")
+    0
+
+# ============================================================================
+# Hostile input
+# ============================================================================
+
+[[test]]
+fn test_makefile_deep_reference_nesting_is_capped() -> i32
+    var deep = string_new()
+    for k in 0..100000
+        deep.push_str("$(shell ")
+    var st = line_state_new()
+    let got = shape(@&st, deep.as_view())
+    let v = got.as_view()
+    assert v.take(16).eq("KKKKKKK.KKKKKKK."), "outer calls are keywords"
+    assert v.slice(120, 136).eq("KKKKKKK.LLLLLLLL"), "the 17th is one literal"
+    assert v.skip(v.len - 8).eq("LLLLLLLL"), "to the line's end"
+    0
+
+[[test]]
+fn test_makefile_long_directive_prefix_chain_lexes() -> i32
+    var line = string_new()
+    for k in 0..100000
+        line.push_str("else ")
+    line.push_str("X = 1")
+    var st = line_state_new()
+    let got = shape(@&st, line.as_view())
+    let v = got.as_view()
+    assert v.take(10).eq("KKKK.KKKK."), "each else a keyword"
+    assert v.skip(v.len - 5).eq("L...."), "then the assignment"
+    0
