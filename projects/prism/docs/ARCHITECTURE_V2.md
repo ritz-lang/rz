@@ -281,7 +281,9 @@ drag-to-resize and floating layers later without a protocol change.
 Ten workspaces, each with its own tree and focus. Switching sends
 `SwitchTo(desktop, transition)` to `prismd`, which owns the execution:
 
-- each workspace is a scene subtree;
+- each workspace is a scene subtree: the WM puts a surface in one with
+  `SetDesktop(surface, desktop)`, and a surface in none (a layer, the
+  cursor) is drawn on every desktop;
 - a transition is a transform on the outgoing and incoming subtrees;
 - v1 is a 2D slide/fade;
 - the carousel later renders each visible workspace to an offscreen

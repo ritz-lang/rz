@@ -1,0 +1,297 @@
+# test_prismd_switch.ritz - SwitchTo on the wire and the motion prismd plays
+#
+# The WM sends SwitchTo(desktop, transition); prismd moves the outgoing and
+# incoming desktops' subtrees through their 4x4 transforms and alpha until
+# only the incoming one is drawn. These tests drive the scene on RamFrame.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+import backend.scanout { RamFrame }
+import prismd.protocol { DESKTOP_COUNT, ClientOp, Control }
+import prismd.scene { Scene, Surface, BACKGROUND, ROLE_TOPLEVEL, ROLE_LAYER, composite }
+import prismd.switch { SWITCH_FRAMES, Motion, SetDesktop, SlideDir, Switch, SwitchTo, Transition }
+import prismd.transform { Mat4 }
+
+const RED: u32 = 0xFF0000FF
+const GREEN: u32 = 0xFF00FF00
+const BLUE: u32 = 0xFFFF0000
+const RED_RGB: u32 = 0x00FF0000
+const GREEN_RGB: u32 = 0x0000FF00
+const BLUE_RGB: u32 = 0x000000FF
+
+fn solid(w: i64, h: i64, px: u32) -> Vec<u32>
+    var v: Vec<u32> = vec_new<u32>()
+    for i in 0..(w * h)
+        v.push(px)
+    v
+
+fn surface_of(pixels: @Vec<u32>, w: i64, h: i64, role: u32) -> Surface
+    Surface.new(w, h, w, span_from_vec(pixels), role, true)
+
+[[test_helper]]
+fn round_trips(transition: Transition) -> bool
+    let sent: SwitchTo = SwitchTo.new(7, transition)
+    match SwitchTo.from_control(@sent.control())
+        Some(got) => got.desktop() == 7 and got.transition().same(transition)
+        None => false
+
+[[test]]
+fn test_switch_to_round_trips_every_transition_on_the_wire() -> i32
+    assert round_trips(Transition.Instant), "instant"
+    assert round_trips(Transition.Fade), "fade"
+    assert round_trips(Transition.Slide(SlideDir.FromLeft)), "slide from the left"
+    assert round_trips(Transition.Slide(SlideDir.FromBottom)), "slide from the bottom"
+    assert round_trips(Transition.SlideFade(SlideDir.FromRight)), "slide-fade from the right"
+    assert round_trips(Transition.SlideFade(SlideDir.FromTop)), "slide-fade from the top"
+    0
+
+[[test]]
+fn test_switch_to_is_a_client_op_carrying_the_desktop() -> i32
+    let control: Control = SwitchTo.new(3, Transition.Fade).control()
+    assert control.op == ClientOp.SwitchTo.code(), "the SwitchTo op"
+    assert control.a == 3, "a = desktop"
+    match ClientOp.from(control.op)
+        Some(op) =>
+            assert op == ClientOp.SwitchTo, "the op decodes"
+        None =>
+            assert false, "the op decodes"
+    0
+
+[[test]]
+fn test_switch_to_refuses_a_desktop_or_transition_it_does_not_know() -> i32
+    let good: Control = SwitchTo.new(0, Transition.Fade).control()
+    let far: Control = Control.new(good.op, DESKTOP_COUNT as u32, good.b, good.c, 0, 0)
+    assert SwitchTo.from_control(@far).is_none(), "desktop ten does not exist"
+    let odd: Control = Control.new(good.op, 0, 99, 0, 0, 0)
+    assert SwitchTo.from_control(@odd).is_none(), "an unknown transition kind"
+    let no_dir: Control = Control.new(good.op, 0, 2, 9, 0, 0)
+    assert SwitchTo.from_control(@no_dir).is_none(), "a slide with an unknown edge"
+    let other: Control = Control.new(ClientOp.Commit.code(), 0, 0, 0, 0, 0)
+    assert SwitchTo.from_control(@other).is_none(), "another op"
+    0
+
+[[test]]
+fn test_a_slide_from_the_right_moves_both_desktops_by_the_screen_width() -> i32
+    let slide: Transition = Transition.Slide(SlideDir.FromRight)
+    let start: Motion = Motion.at(slide, 0.0, 100.0, 50.0)
+    assert start.incoming().at(3, 0) == 100.0, "the incoming desktop starts a screen right"
+    assert start.outgoing().is_identity(), "the outgoing one starts in place"
+    let half: Motion = Motion.at(slide, 0.5, 100.0, 50.0)
+    assert half.incoming().at(3, 0) == 50.0, "halfway in"
+    assert half.outgoing().at(3, 0) == -50.0, "halfway out to the left"
+    assert half.incoming_alpha() == 1.0, "a plain slide does not fade in"
+    assert half.outgoing_alpha() == 1.0, "nor out"
+    let done: Motion = Motion.at(slide, 2.0, 100.0, 50.0)
+    assert done.incoming().is_identity(), "progress clamps: the incoming desktop is home"
+    assert done.outgoing().at(3, 0) == -100.0, "and the outgoing one a screen left"
+    0
+
+[[test]]
+fn test_a_vertical_slide_moves_by_the_screen_height() -> i32
+    let half: Motion = Motion.at(Transition.Slide(SlideDir.FromTop), 0.5, 100.0, 50.0)
+    assert half.incoming().at(3, 1) == -25.0, "entering from above"
+    assert half.incoming().at(3, 0) == 0.0, "and not sideways"
+    assert half.outgoing().at(3, 1) == 25.0, "leaving below"
+    0
+
+[[test]]
+fn test_a_fade_cross_fades_in_place() -> i32
+    let quarter: Motion = Motion.at(Transition.Fade, 0.25, 100.0, 50.0)
+    assert quarter.incoming().is_identity(), "no motion"
+    assert quarter.incoming_alpha() == 0.25, "fading in"
+    assert quarter.outgoing_alpha() == 0.75, "fading out"
+    let slide_fade: Motion = Motion.at(Transition.SlideFade(SlideDir.FromLeft), 0.25, 100.0, 50.0)
+    assert slide_fade.incoming().at(3, 0) == -75.0, "a slide-fade moves"
+    assert slide_fade.incoming_alpha() == 0.25, "and fades"
+    0
+
+# Desktop 0 holds a red surface, desktop 1 a green one, and a blue launcher
+# layer belongs to no desktop. The screen is 4x2 and each surface 2x2.
+struct Fixture
+    red: Vec<u32>
+    green: Vec<u32>
+    blue: Vec<u32>
+
+fn fixture() -> Fixture
+    Fixture { red: solid(4, 2, RED), green: solid(4, 2, GREEN), blue: solid(1, 1, BLUE) }
+
+[[test]]
+fn test_only_the_active_desktop_and_desktopless_surfaces_are_drawn() -> i32
+    let px: Fixture = fixture()
+    var frame = RamFrame.new(4, 2)
+    var scene = Scene.new(4, 2)
+    let red = scene.add_surface(surface_of(@px.red, 4, 2, ROLE_TOPLEVEL), 0, 0, 0)
+    let green = scene.add_surface(surface_of(@px.green, 4, 2, ROLE_TOPLEVEL), 0, 0, 0)
+    let _layer = scene.add_surface(surface_of(@px.blue, 1, 1, ROLE_LAYER), 3, 1, 10)
+    assert scene.set_desktop(red, 0), "red joins desktop 1"
+    assert scene.set_desktop(green, 1), "green joins desktop 2"
+    assert not scene.set_desktop(green, DESKTOP_COUNT), "there is no desktop 11"
+    assert scene.active_desktop() == 0, "desktop 1 is shown first"
+    composite(@&scene, @&frame)
+    assert frame.pixel(0, 0) == RED_RGB, "desktop 1's surface"
+    assert frame.pixel(3, 1) == BLUE_RGB, "the layer on every desktop"
+    match scene.hit_test(0, 0)
+        Some(id) =>
+            assert id == red, "a hidden desktop takes no pointer"
+        None =>
+            assert false, "the shown surface is hit"
+    0
+
+[[test]]
+fn test_a_switch_moves_both_subtrees_and_ends_on_the_incoming_desktop() -> i32
+    let px: Fixture = fixture()
+    var frame = RamFrame.new(4, 2)
+    var scene = Scene.new(4, 2)
+    let red = scene.add_surface(surface_of(@px.red, 4, 2, ROLE_TOPLEVEL), 0, 0, 0)
+    let green = scene.add_surface(surface_of(@px.green, 4, 2, ROLE_TOPLEVEL), 0, 0, 0)
+    let _layer = scene.add_surface(surface_of(@px.blue, 1, 1, ROLE_LAYER), 3, 1, 10)
+    let _ = scene.set_desktop(red, 0)
+    let _ = scene.set_desktop(green, 1)
+    composite(@&scene, @&frame)
+    var switch = Switch.begin(@&scene, SwitchTo.new(1, Transition.Slide(SlideDir.FromRight)))
+    assert switch.running(), "a slide takes frames"
+    switch.step(@&scene, 0.5)
+    composite(@&scene, @&frame)
+    assert frame.pixel(0, 0) == RED_RGB, "the outgoing desktop's right half, on the left"
+    assert frame.pixel(1, 1) == RED_RGB, "still the outgoing desktop"
+    assert frame.pixel(2, 0) == GREEN_RGB, "the incoming desktop's left half, on the right"
+    assert frame.pixel(3, 1) == BLUE_RGB, "the layer does not move"
+    switch.step(@&scene, 1.0)
+    assert not switch.running(), "the switch is over"
+    composite(@&scene, @&frame)
+    assert scene.active_desktop() == 1, "desktop 2 is shown"
+    assert frame.pixel(0, 0) == GREEN_RGB, "the incoming desktop, home"
+    assert frame.pixel(2, 0) == GREEN_RGB, "covering the screen"
+    match scene.hit_test(0, 0)
+        Some(id) =>
+            assert id == green, "input goes to the incoming desktop"
+        None =>
+            assert false, "the shown surface is hit"
+    0
+
+[[test]]
+fn test_a_fade_blends_the_two_desktops() -> i32
+    let px: Fixture = fixture()
+    var frame = RamFrame.new(4, 2)
+    var scene = Scene.new(4, 2)
+    let red = scene.add_surface(surface_of(@px.red, 4, 2, ROLE_TOPLEVEL), 0, 0, 0)
+    let green = scene.add_surface(surface_of(@px.green, 4, 2, ROLE_TOPLEVEL), 0, 0, 0)
+    let _ = scene.set_desktop(red, 0)
+    let _ = scene.set_desktop(green, 1)
+    var switch = Switch.begin(@&scene, SwitchTo.new(1, Transition.Fade))
+    switch.step(@&scene, 0.5)
+    composite(@&scene, @&frame)
+    let mixed: u32 = frame.pixel(1, 1)
+    let r: u32 = (mixed >> 16) & 0xFF
+    let g: u32 = (mixed >> 8) & 0xFF
+    assert r > 0 and r < 255, "some of the outgoing red"
+    assert g > 0 and g < 255, "some of the incoming green"
+    0
+
+[[test]]
+fn test_an_instant_switch_and_a_switch_to_an_empty_desktop() -> i32
+    let px: Fixture = fixture()
+    var frame = RamFrame.new(4, 2)
+    var scene = Scene.new(4, 2)
+    let red = scene.add_surface(surface_of(@px.red, 4, 2, ROLE_TOPLEVEL), 0, 0, 0)
+    let _ = scene.set_desktop(red, 0)
+    let switch = Switch.begin(@&scene, SwitchTo.new(9, Transition.Instant))
+    assert not switch.running(), "nothing to animate"
+    assert scene.active_desktop() == 9, "desktop 10 is shown at once"
+    composite(@&scene, @&frame)
+    assert frame.pixel(0, 0) == BACKGROUND, "an empty desktop is just the background"
+    assert scene.hit_test(0, 0).is_none(), "and takes no pointer"
+    0
+
+[[test]]
+fn test_a_switch_advanced_frame_by_frame_ends_after_switch_frames() -> i32
+    let px: Fixture = fixture()
+    var scene = Scene.new(4, 2)
+    let green = scene.add_surface(surface_of(@px.green, 4, 2, ROLE_TOPLEVEL), 0, 0, 0)
+    let _ = scene.set_desktop(green, 4)
+    var switch = Switch.begin(@&scene, SwitchTo.new(4, Transition.Fade))
+    for i in 0..(SWITCH_FRAMES - 1)
+        switch.advance(@&scene)
+    assert switch.running(), "one frame short of the end"
+    assert scene.active_desktop() == 0, "the old desktop is still active"
+    switch.advance(@&scene)
+    assert not switch.running(), "the last frame ends it"
+    assert scene.active_desktop() == 4, "desktop 5 is shown"
+    0
+
+[[test]]
+fn test_transitions_compare_by_kind_and_edge() -> i32
+    let left: Transition = Transition.Slide(SlideDir.FromLeft)
+    assert left.same(Transition.Slide(SlideDir.FromLeft)), "the same slide"
+    assert not left.same(Transition.Slide(SlideDir.FromRight)), "another edge"
+    assert not left.same(Transition.SlideFade(SlideDir.FromLeft)), "another kind"
+    0
+
+[[test]]
+fn test_set_desktop_round_trips_and_refuses_a_desktop_past_ten() -> i32
+    let sent: SetDesktop = SetDesktop.new(42, 9)
+    let control: Control = sent.control()
+    assert control.op == ClientOp.SetDesktop.code(), "the SetDesktop op"
+    match SetDesktop.from_control(@control)
+        Some(got) =>
+            assert got.surface() == 42, "the surface"
+            assert got.desktop() == 9, "desktop 10"
+        None =>
+            assert false, "the assignment decodes"
+    let far: Control = Control.new(control.op, 42, DESKTOP_COUNT as u32, 0, 0, 0)
+    assert SetDesktop.from_control(@far).is_none(), "desktop 11 does not exist"
+    let other: Control = SwitchTo.new(1, Transition.Fade).control()
+    assert SetDesktop.from_control(@other).is_none(), "another op"
+    0
+
+[[test]]
+fn test_mid_switch_only_the_active_desktop_takes_input() -> i32
+    let px: Fixture = fixture()
+    var scene = Scene.new(4, 2)
+    let red = scene.add_surface(surface_of(@px.red, 4, 2, ROLE_TOPLEVEL), 0, 0, 0)
+    let green = scene.add_surface(surface_of(@px.green, 4, 2, ROLE_TOPLEVEL), 0, 0, 0)
+    let _ = scene.set_desktop(red, 0)
+    let _ = scene.set_desktop(green, 1)
+    var switch = Switch.begin(@&scene, SwitchTo.new(1, Transition.Slide(SlideDir.FromRight)))
+    switch.step(@&scene, 0.5)
+    assert scene.hit_test(3, 0).is_none(), "the incoming desktop takes no pointer until it lands"
+    match scene.hit_test(0, 0)
+        Some(id) =>
+            assert id == red, "the outgoing desktop still does"
+        None =>
+            assert false, "the active desktop is hit"
+    0
+
+[[test]]
+fn test_showing_a_desktop_drops_a_focus_left_behind() -> i32
+    let px: Fixture = fixture()
+    var scene = Scene.new(4, 2)
+    let red = scene.add_surface(surface_of(@px.red, 4, 2, ROLE_TOPLEVEL), 0, 0, 0)
+    let layer = scene.add_surface(surface_of(@px.blue, 1, 1, ROLE_LAYER), 3, 1, 10)
+    let _ = scene.set_desktop(red, 0)
+    assert scene.set_focus(red), "focus the red surface"
+    scene.show_desktop(1)
+    assert scene.focus().is_none(), "a hidden desktop keeps no focus"
+    assert scene.set_focus(layer), "focus the layer"
+    scene.show_desktop(2)
+    match scene.focus()
+        Some(id) =>
+            assert id == layer, "a surface on no desktop keeps it"
+        None =>
+            assert false, "the layer keeps the focus"
+    0
+
+[[test]]
+fn test_a_desktop_view_draws_a_hidden_desktop_moved_and_keeps_the_active_one() -> i32
+    let px: Fixture = fixture()
+    var frame = RamFrame.new(4, 2)
+    var scene = Scene.new(4, 2)
+    let green = scene.add_surface(surface_of(@px.green, 4, 2, ROLE_TOPLEVEL), 0, 0, 0)
+    let _ = scene.set_desktop(green, 3)
+    scene.set_desktop_view(3, @Mat4.translation(3.0, 0.0, 0.0), 1.0)
+    composite(@&scene, @&frame)
+    assert frame.pixel(2, 0) == BACKGROUND, "left of the moved desktop"
+    assert frame.pixel(3, 0) == GREEN_RGB, "desktop 4 drawn three pixels right"
+    assert scene.active_desktop() == 0, "a view does not change the active desktop"
+    0

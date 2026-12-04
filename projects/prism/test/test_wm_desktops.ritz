@@ -1,0 +1,170 @@
+# The ten desktops: each holds its own layout and focus, a switch leaves
+# every other desktop as it was, and an empty desktop is a valid target.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import input.chords { ChordAction }
+import prismd.protocol { DESKTOP_COUNT }
+import prismd.switch { SlideDir, Transition }
+import types.id { SurfaceId }
+import types.rect { Rect }
+import wm.desktops { Desktops, desktop_of, transition_between }
+import wm.layout { Preset, SurfaceSink }
+import wm.panes { PaneHost, PaneManager, SpawnError, SpawnedPane, open_pane }
+
+const SCREEN: Rect = Rect { x: 0, y: 0, width: 320, height: 200 }
+
+# A host that hands out surfaces 1, 2, 3... and ignores the rest.
+struct Host
+    next: u64
+
+impl PaneHost for Host
+    fn spawn_terminal(self: @&Host) -> Result<SpawnedPane, SpawnError>
+        let surface: u64 = self.next
+        self.next += 1
+        Ok(SpawnedPane.new(SurfaceId.new(surface), surface as u32))
+
+    fn kill_terminal(self: @&Host, pid: u32)
+        pass
+
+    fn destroy(self: @&Host, surface: SurfaceId)
+        pass
+
+impl SurfaceSink for Host
+    fn configure(self: @&Host, surface: SurfaceId, rect: Rect)
+        pass
+
+# A workspace of `panes` panes from `host`, laid out by `preset`.
+fn workspace(host: @&Host, panes: i64, preset: Preset) -> PaneManager
+    let first: u64 = host.next
+    host.next += 1
+    var m: PaneManager = PaneManager.with_first(SurfaceId.new(first), first as u32, SCREEN)
+    for i in 1..panes
+        let _ = open_pane(@&m, host)
+    m.set_preset(preset)
+    m
+
+# The pane count, layout and focused surface of `desktop`'s workspace.
+fn shape(desktops: @&Desktops, desktop: i64) -> Option<Shape>
+    match desktops.workspace(desktop)
+        Some(m) =>
+            Some(Shape { panes: m.pane_count(), preset: m.preset(), focused: m.focused().raw() })
+        None => None
+
+struct Shape
+    panes: i64
+    preset: Preset
+    focused: u64
+
+[[test_helper]]
+fn expect(desktops: @&Desktops, desktop: i64, panes: i64, preset: Preset, focused: u64)
+    match shape(desktops, desktop)
+        Some(s) =>
+            assert s.panes == panes, "the desktop's pane count"
+            assert s.preset == preset, "the desktop's layout"
+            assert s.focused == focused, "the desktop's focus"
+        None =>
+            assert false, "the desktop holds a workspace"
+
+[[test]]
+fn test_desktops_start_as_ten_empty_valid_desktops() -> i32
+    var desktops: Desktops = Desktops.new()
+    assert desktops.active() == 0, "desktop 1 is shown"
+    for d in 0..DESKTOP_COUNT
+        assert desktops.is_empty(d), "every desktop is empty"
+        assert desktops.workspace(d).is_none(), "with no workspace"
+    assert desktops.active_workspace().is_none(), "the shown one too"
+    match desktops.switch_to(9)
+        Some(_) =>
+            assert desktops.active() == 9, "an empty desktop can be shown"
+        None =>
+            assert false, "switching to an empty desktop is allowed"
+    assert desktops.is_empty(9), "and stays empty"
+    0
+
+[[test]]
+fn test_desktops_hold_different_layouts_and_keep_them_across_switches() -> i32
+    var host: Host = Host { next: 1 }
+    var desktops: Desktops = Desktops.new()
+    assert desktops.install(0, workspace(@&host, 1, Preset.Vsplit)), "desktop 1"
+    assert desktops.install(1, workspace(@&host, 3, Preset.Bento)), "desktop 2"
+    assert desktops.install(9, workspace(@&host, 2, Preset.Hsplit)), "desktop 10"
+    match desktops.workspace(1)
+        Some(m) => m.focus_next()
+        None =>
+            assert false, "desktop 2 holds a workspace"
+    expect(@&desktops, 1, 3, Preset.Bento, 2)
+    let _ = desktops.switch_to(1)
+    let _ = desktops.switch_to(9)
+    match desktops.active_workspace()
+        Some(m) => m.set_preset(Preset.Full)
+        None =>
+            assert false, "desktop 10 holds a workspace"
+    let _ = desktops.switch_to(0)
+    expect(@&desktops, 0, 1, Preset.Vsplit, 1)
+    expect(@&desktops, 1, 3, Preset.Bento, 2)
+    expect(@&desktops, 9, 2, Preset.Full, 6)
+    assert desktops.is_empty(4), "an untouched desktop stays empty"
+    0
+
+[[test]]
+fn test_desktops_refuse_a_second_workspace_or_a_desktop_that_is_not_one() -> i32
+    var host: Host = Host { next: 1 }
+    var desktops: Desktops = Desktops.new()
+    assert desktops.install(2, workspace(@&host, 2, Preset.Hsplit)), "the first install"
+    assert not desktops.install(2, workspace(@&host, 1, Preset.Vsplit)), "a second one"
+    expect(@&desktops, 2, 2, Preset.Hsplit, 2)
+    assert not desktops.install(DESKTOP_COUNT, workspace(@&host, 1, Preset.Vsplit)), "desktop 11"
+    assert not desktops.install(-1, workspace(@&host, 1, Preset.Vsplit)), "desktop 0"
+    0
+
+[[test]]
+fn test_a_switch_names_the_desktop_and_the_direction_of_travel() -> i32
+    var desktops: Desktops = Desktops.new()
+    match desktops.switch_to(4)
+        Some(message) =>
+            assert message.desktop() == 4, "to desktop 5"
+            let up: Transition = Transition.SlideFade(SlideDir.FromRight)
+            assert message.transition().same(up), "upward enters from the right"
+        None =>
+            assert false, "a switch happens"
+    match desktops.switch_to(2)
+        Some(message) =>
+            let down: Transition = Transition.SlideFade(SlideDir.FromLeft)
+            assert message.transition().same(down), "downward enters from the left"
+        None =>
+            assert false, "a switch happens"
+    assert desktops.switch_to(2).is_none(), "the shown desktop is not a switch"
+    assert desktops.switch_to(DESKTOP_COUNT).is_none(), "desktop 11 is not a desktop"
+    assert desktops.switch_to(-1).is_none(), "nor is desktop 0"
+    assert desktops.active() == 2, "a refused switch changes nothing"
+    assert transition_between(3, 3).same(Transition.Instant), "no travel, no motion"
+    0
+
+[[test]]
+fn test_alt_digit_chords_pick_desktops_one_to_ten() -> i32
+    match desktop_of(ChordAction.Desktop1)
+        Some(d) =>
+            assert d == 0, "Alt+1 is desktop 1"
+        None =>
+            assert false, "Alt+1 picks a desktop"
+    match desktop_of(ChordAction.Desktop9)
+        Some(d) =>
+            assert d == 8, "Alt+9 is desktop 9"
+        None =>
+            assert false, "Alt+9 picks a desktop"
+    match desktop_of(ChordAction.Desktop10)
+        Some(d) =>
+            assert d == 9, "Alt+0 is desktop 10"
+        None =>
+            assert false, "Alt+0 picks a desktop"
+    assert desktop_of(ChordAction.NewTerminal).is_none(), "Alt+Enter is not a desktop"
+    var desktops: Desktops = Desktops.new()
+    match desktops.apply(ChordAction.Desktop10)
+        Some(message) =>
+            assert message.desktop() == 9, "Alt+0 switches to desktop 10"
+        None =>
+            assert false, "the chord switches"
+    assert desktops.apply(ChordAction.CycleLayout).is_none(), "another chord switches nothing"
+    0
