@@ -9,23 +9,17 @@
 import ritzlib.result { Result }
 import ritzlib.gvec { Vec }
 import ritzlib.strview { StrView }
-import test.support.sim_device { SimDevice, sim_new }
 import test.support.model { Model, model_new, model_add_dataset, model_put, model_read, model_len, model_unlink, model_snapshot, model_rollback, model_clone, model_serialize }
 import cryptosec.hash { HASH_ID_BLAKE3, hash_256 }
-import goliath.format { HASH_LEN, SECTOR_SIZE }
+import goliath.format { HASH_LEN, SECTOR_SIZE, UBERBLOCK_SLOTS }
 import goliath.ref { HASH_ALG_BLAKE3 }
-import goliath.uberblock { Uberblock, UBERBLOCK_SIZE, uberblock_slot, uberblock_decode }
-import test.support.volume {
-    RING_BASE, RECORD_HEADER, RECORD_PAYLOAD_MAX, record_byte, volume_commit, volume_mount
-}
+import goliath.uberblock { Uberblock, uberblock_slot, uberblock_decode }
+import goliath.uberblock_ring { RingError, LABEL_COUNT, ring_slot_byte }
+import test.support.volume { Volume, VolumeError, RECORD_HEADER, VOLUME_SECTORS, record_byte }
 
 # The bytes of `text`, for a model file or a volume state.
 fn bytes_of(text: StrView) -> [u8]
     Span<u8> { ptr: text.ptr, len: text.len }
-
-# A device big enough for the label, the ring and the record slots.
-fn sim_start() -> SimDevice
-    sim_new(512)
 
 fn bytes_equal(a: @Vec<u8>, b: @Vec<u8>) -> bool
     if a.len() != b.len()
@@ -36,22 +30,22 @@ fn bytes_equal(a: @Vec<u8>, b: @Vec<u8>) -> bool
     true
 
 [[test_helper]]
-fn commit_ok(dev: @&SimDevice, txg: u64, state: [u8])
-    match volume_commit(dev, txg, state)
+fn commit_ok(vol: @&Volume, txg: u64, state: [u8])
+    match vol.commit(txg, state)
         Ok(_) => pass
         Err(_) =>
             assert false, "commit failed"
 
 [[test_helper]]
-fn commit_fails(dev: @&SimDevice, txg: u64, state: [u8])
-    match volume_commit(dev, txg, state)
+fn commit_fails(vol: @&Volume, txg: u64, state: [u8])
+    match vol.commit(txg, state)
         Ok(_) =>
             assert false, "commit succeeded"
         Err(_) => pass
 
 [[test_helper]]
-fn mount_equals(dev: @&SimDevice, want: [u8])
-    match volume_mount(dev)
+fn mount_equals(vol: @&Volume, want: [u8])
+    match vol.mount()
         Ok(state) =>
             assert state.len() == want.len, "mounted state length"
             for i in 0..want.len
@@ -59,9 +53,14 @@ fn mount_equals(dev: @&SimDevice, want: [u8])
         Err(_) =>
             assert false, "mount failed"
 
+# The byte offset of `txg`'s uberblock in `label` of the volume's device.
+fn slot_byte(label: i64, txg: u64) -> i64
+    let bytes: i64 = VOLUME_SECTORS * SECTOR_SIZE
+    ring_slot_byte(bytes, label, uberblock_slot(txg) as i64).unwrap_or(-1)
+
 [[test_helper]]
-fn mount_fails(dev: @&SimDevice)
-    match volume_mount(dev)
+fn mount_fails(vol: @&Volume)
+    match vol.mount()
         Ok(_) =>
             assert false, "mount returned a state"
         Err(_) => pass
@@ -159,23 +158,22 @@ fn test_model_serialize_is_the_observable_state() -> i32
 
 [[test]]
 fn test_volume_commit_then_mount_returns_the_newest_state() -> i32
-    var dev: SimDevice = sim_start()
-    assert dev.sector_count() == 512, "the device is 512 sectors"
-    commit_ok(@&dev, 1, bytes_of("first state"))
-    assert dev.flush_count() == 2, "a commit flushes the record and the uberblock"
-    mount_equals(@&dev, bytes_of("first state"))
-    commit_ok(@&dev, 2, bytes_of("second state"))
-    assert dev.flush_count() == 4, "two commits, four flushes"
-    mount_equals(@&dev, bytes_of("second state"))
+    var vol: Volume = Volume.new()
+    assert vol.sim().sector_count() == VOLUME_SECTORS, "the volume's device"
+    commit_ok(@&vol, 1, bytes_of("first state"))
+    assert vol.sim().flush_count() == 2, "a commit flushes the record and the uberblock"
+    mount_equals(@&vol, bytes_of("first state"))
+    commit_ok(@&vol, 2, bytes_of("second state"))
+    assert vol.sim().flush_count() == 4, "two commits, four flushes"
+    mount_equals(@&vol, bytes_of("second state"))
     0
 
 [[test]]
 fn test_volume_hashes_a_new_pool_with_blake3() -> i32
-    var dev: SimDevice = sim_start()
-    commit_ok(@&dev, 1, bytes_of("blake3"))
+    var vol: Volume = Volume.new()
+    commit_ok(@&vol, 1, bytes_of("blake3"))
     var ring: [4096]u8
-    let ring_off: i64 = RING_BASE + uberblock_slot(1) as i64 * UBERBLOCK_SIZE
-    match dev.read(ring_off / SECTOR_SIZE, @ring)
+    match vol.sim().read(slot_byte(0, 1) / SECTOR_SIZE, @ring)
         Ok(_) => pass
         Err(_) =>
             assert false, "read the uberblock"
@@ -186,7 +184,7 @@ fn test_volume_hashes_a_new_pool_with_blake3() -> i32
             return 1
     assert uber.root.want.hash_alg == HASH_ALG_BLAKE3, "the root Ref names BLAKE3"
     var record: [4096]u8
-    match dev.read(record_byte(1) / SECTOR_SIZE, @record)
+    match vol.sim().read(record_byte(1) / SECTOR_SIZE, @record)
         Ok(_) => pass
         Err(_) =>
             assert false, "read the record"
@@ -201,79 +199,154 @@ fn test_volume_hashes_a_new_pool_with_blake3() -> i32
 
 [[test]]
 fn test_volume_without_a_commit_has_no_state() -> i32
-    var dev: SimDevice = sim_start()
-    mount_fails(@&dev)
+    var vol: Volume = Volume.new()
+    mount_fails(@&vol)
     0
 
 [[test]]
 fn test_volume_refuses_a_state_too_big_and_txg_zero() -> i32
-    var dev: SimDevice = sim_start()
+    var vol: Volume = Volume.new()
     var big: [4089]u8
-    commit_fails(@&dev, 1, @big)
-    mount_fails(@&dev)
-    commit_fails(@&dev, 0, bytes_of("x"))
-    mount_fails(@&dev)
+    commit_fails(@&vol, 1, @big)
+    mount_fails(@&vol)
+    commit_fails(@&vol, 0, bytes_of("x"))
+    mount_fails(@&vol)
     0
 
 [[test]]
 fn test_volume_survives_a_power_loss_after_both_flushes() -> i32
-    var dev: SimDevice = sim_start()
-    commit_ok(@&dev, 1, bytes_of("durable"))
-    dev.power_loss()
-    mount_equals(@&dev, bytes_of("durable"))
+    var vol: Volume = Volume.new()
+    commit_ok(@&vol, 1, bytes_of("durable"))
+    vol.sim().power_loss()
+    mount_equals(@&vol, bytes_of("durable"))
     0
 
 [[test]]
 fn test_volume_write_failure_keeps_the_previous_state() -> i32
-    var dev: SimDevice = sim_start()
-    commit_ok(@&dev, 1, bytes_of("kept"))
-    dev.set_write_budget(0)
-    commit_fails(@&dev, 2, bytes_of("lost"))
-    mount_equals(@&dev, bytes_of("kept"))
+    var vol: Volume = Volume.new()
+    commit_ok(@&vol, 1, bytes_of("kept"))
+    vol.sim().set_write_budget(0)
+    commit_fails(@&vol, 2, bytes_of("lost"))
+    mount_equals(@&vol, bytes_of("kept"))
     0
 
 [[test]]
 fn test_volume_offline_device_refuses_to_commit_or_mount() -> i32
-    var dev: SimDevice = sim_start()
-    commit_ok(@&dev, 1, bytes_of("offline"))
-    dev.set_offline(true)
-    commit_fails(@&dev, 2, bytes_of("refused"))
-    mount_fails(@&dev)
-    dev.set_offline(false)
-    mount_equals(@&dev, bytes_of("offline"))
+    var vol: Volume = Volume.new()
+    commit_ok(@&vol, 1, bytes_of("offline"))
+    vol.sim().set_offline(true)
+    commit_fails(@&vol, 2, bytes_of("refused"))
+    mount_fails(@&vol)
+    vol.sim().set_offline(false)
+    mount_equals(@&vol, bytes_of("offline"))
     0
 
 [[test]]
 fn test_volume_torn_uberblock_is_not_state() -> i32
-    var dev: SimDevice = sim_start()
-    commit_ok(@&dev, 1, bytes_of("kept"))
+    var vol: Volume = Volume.new()
+    commit_ok(@&vol, 1, bytes_of("kept"))
     # The record writes its eight sectors, then the uberblock write runs out
     # of budget and tears mid-sector.
-    dev.set_write_budget(8)
-    dev.set_torn(true)
-    commit_fails(@&dev, 2, bytes_of("torn"))
-    mount_equals(@&dev, bytes_of("kept"))
+    vol.sim().set_write_budget(8)
+    vol.sim().set_torn(true)
+    commit_fails(@&vol, 2, bytes_of("torn"))
+    mount_equals(@&vol, bytes_of("kept"))
     0
 
 [[test]]
 fn test_volume_rotted_record_falls_back_to_the_older_txg() -> i32
-    var dev: SimDevice = sim_start()
-    commit_ok(@&dev, 1, bytes_of("old"))
-    commit_ok(@&dev, 2, bytes_of("new"))
-    dev.rot_byte(record_byte(2) + RECORD_HEADER, 255)
-    mount_equals(@&dev, bytes_of("old"))
+    var vol: Volume = Volume.new()
+    commit_ok(@&vol, 1, bytes_of("old"))
+    commit_ok(@&vol, 2, bytes_of("new"))
+    vol.sim().rot_byte(record_byte(2) + RECORD_HEADER, 255)
+    mount_equals(@&vol, bytes_of("old"))
     0
 
 [[test]]
 fn test_volume_lying_flush_then_power_loss_falls_back() -> i32
-    var dev: SimDevice = sim_start()
-    commit_ok(@&dev, 1, bytes_of("old"))
+    var vol: Volume = Volume.new()
+    commit_ok(@&vol, 1, bytes_of("old"))
     # The record's flush acknowledges but commits nothing; the uberblock's
     # flush then lands, so the ring points at a record that was never durable.
-    dev.set_lose_next_flush(true)
-    commit_ok(@&dev, 2, bytes_of("lie"))
-    dev.power_loss()
-    mount_equals(@&dev, bytes_of("old"))
+    vol.sim().set_lose_next_flush(true)
+    commit_ok(@&vol, 2, bytes_of("lie"))
+    vol.sim().power_loss()
+    mount_equals(@&vol, bytes_of("old"))
+    0
+
+[[test]]
+fn test_volume_writes_the_uberblock_to_every_label() -> i32
+    var vol: Volume = Volume.new()
+    commit_ok(@&vol, 1, bytes_of("everywhere"))
+    for label in 0..LABEL_COUNT
+        var block: [4096]u8
+        match vol.sim().read(slot_byte(label, 1) / SECTOR_SIZE, @block)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "read a label's copy"
+        match uberblock_decode(@block)
+            Ok(u) =>
+                assert u.txg == 1, "each label holds txg 1"
+            Err(_) =>
+                assert false, "each label's copy decodes"
+    0
+
+# Overwrite `label`'s copy of `txg`'s uberblock with zeros, durably.
+[[test_helper]]
+fn blank_copy(vol: @&Volume, label: i64, txg: u64)
+    var zeros: [4096]u8 = [0; 4096]
+    match vol.sim().write(slot_byte(label, txg) / SECTOR_SIZE, @zeros)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "blank a copy"
+    match vol.sim().flush()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "flush the blank copy"
+
+[[test]]
+fn test_volume_mounts_from_the_one_label_that_survived() -> i32
+    var vol: Volume = Volume.new()
+    commit_ok(@&vol, 1, bytes_of("old"))
+    commit_ok(@&vol, 2, bytes_of("new"))
+    for label in 0..LABEL_COUNT - 1
+        blank_copy(@&vol, label, 2)
+    mount_equals(@&vol, bytes_of("new"))
+    blank_copy(@&vol, LABEL_COUNT - 1, 2)
+    mount_equals(@&vol, bytes_of("old"))
+    0
+
+[[test]]
+fn test_volume_refuses_a_txg_not_newer_than_the_last() -> i32
+    var vol: Volume = Volume.new()
+    commit_ok(@&vol, 2, bytes_of("two"))
+    match vol.commit(2, bytes_of("again"))
+        Ok(_) =>
+            assert false, "a repeat txg is refused"
+        Err(why) =>
+            match why
+                VolumeError.Ring(r) =>
+                    match r
+                        RingError.BadTxg => pass
+                        _ =>
+                            assert false, "refused as BadTxg"
+                _ =>
+                    assert false, "refused by the ring"
+    commit_fails(@&vol, 1, bytes_of("older"))
+    mount_equals(@&vol, bytes_of("two"))
+    0
+
+[[test]]
+fn test_volume_opened_again_continues_the_ring_on_disk() -> i32
+    var vol: Volume = Volume.new()
+    for txg in 1..4
+        commit_ok(@&vol, txg as u64, bytes_of("early"))
+    var again: Volume = Volume.open(vol.close())
+    mount_equals(@&again, bytes_of("early"))
+    commit_fails(@&again, 3, bytes_of("not newer"))
+    commit_fails(@&again, (UBERBLOCK_SLOTS + 1) as u64, bytes_of("txg 1's slot"))
+    commit_ok(@&again, (UBERBLOCK_SLOTS + 4) as u64, bytes_of("wrapped"))
+    mount_equals(@&again, bytes_of("wrapped"))
     0
 
 # --- The model filesystem on the device --------------------------------------
@@ -284,9 +357,9 @@ fn test_model_filesystem_runs_on_the_simulated_device() -> i32
     assert model_add_dataset(@&m, "d"), "dataset"
     assert model_put(@&m, "d", "/a", bytes_of("alpha")), "put"
     let s1: Vec<u8> = model_serialize(@m)
-    var dev: SimDevice = sim_start()
-    commit_ok(@&dev, 1, s1[0..s1.len()])
-    match volume_mount(@&dev)
+    var vol: Volume = Volume.new()
+    commit_ok(@&vol, 1, s1[0..s1.len()])
+    match vol.mount()
         Ok(back) =>
             assert bytes_equal(@back, @s1), "the mounted state is the model's"
         Err(_) =>
@@ -296,9 +369,9 @@ fn test_model_filesystem_runs_on_the_simulated_device() -> i32
     assert model_snapshot(@&m, "d", "before"), "snapshot"
     assert model_put(@&m, "d", "/b", bytes_of("gamma")), "second file"
     let s2: Vec<u8> = model_serialize(@m)
-    commit_ok(@&dev, 2, s2[0..s2.len()])
-    dev.power_loss()
-    match volume_mount(@&dev)
+    commit_ok(@&vol, 2, s2[0..s2.len()])
+    vol.sim().power_loss()
+    match vol.mount()
         Ok(back) =>
             assert bytes_equal(@back, @s2), "the newest state survives a power loss"
         Err(_) =>
@@ -306,8 +379,8 @@ fn test_model_filesystem_runs_on_the_simulated_device() -> i32
 
     assert model_rollback(@&m, "d", "before"), "rollback"
     let s3: Vec<u8> = model_serialize(@m)
-    commit_ok(@&dev, 3, s3[0..s3.len()])
-    match volume_mount(@&dev)
+    commit_ok(@&vol, 3, s3[0..s3.len()])
+    match vol.mount()
         Ok(back) =>
             assert bytes_equal(@back, @s3), "the rolled-back state mounts"
         Err(_) =>
