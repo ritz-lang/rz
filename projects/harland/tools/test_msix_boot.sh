@@ -730,9 +730,11 @@ restart_checks() {
 
 # e1000e_checks SERIAL: the e1000e boot's own lines (AGAST #4893,
 # docs/E1000E.md "Kernel side"): the kernel probed QEMU's 82574L, not a
-# virtio-net (one NIC a boot), granted BAR0 as one 128 KiB window and kept
-# the MSI-X table; netd's e1000e library came up with the ring's 31 RX
-# buffers. Sets rc=1 on any failure.
+# virtio-net (one NIC a boot), named the DMAR unit it is behind, granted
+# BAR0 as one 128 KiB window and kept the MSI-X table; netd's e1000e
+# library came up with the ring's 31 RX buffers and logged the link's
+# speed and duplex (the lines an X99 boot log is read by, AGAST #4896).
+# Sets rc=1 on any failure.
 e1000e_checks() {
     local SERIAL="$1"
     if grep -aqE "\[e1000e\] Probing 8086:10D3 at [0-9]+:[0-9]+\.[0-7] for the ring-1 driver" "$SERIAL"; then
@@ -746,6 +748,13 @@ e1000e_checks() {
         echo "FAIL: the e1000e boot probed a virtio-net too: one NIC a boot"
         rc=1
     fi
+    if grep -aqE "\[nic-dma\] e1000e is behind the DMAR unit at 0x[0-9A-F]+( \(INCLUDE_PCI_ALL\))?" "$SERIAL"; then
+        echo "PASS: the kernel named the DMAR unit the e1000e is behind"
+    else
+        grep -a "\[nic-dma\]" "$SERIAL" | head -3
+        echo "FAIL: the kernel did not name the DMAR unit the e1000e is behind"
+        rc=1
+    fi
     if grep -aqE "\[e1000e\] BAR0 0x[0-9A-Fa-f]+ granted as one window of 128 KiB; the MSI-X table stays the kernel's" "$SERIAL"; then
         echo "PASS: BAR0 is netd's one 128 KiB window; the MSI-X table (BAR3) is not granted"
     else
@@ -757,6 +766,13 @@ e1000e_checks() {
     else
         grep -a "\[e1000e\] up\|\[netd\] bring-up" "$SERIAL" | head -3
         echo "FAIL: netd's e1000e did not come up with 31 RX buffers posted"
+        rc=1
+    fi
+    if grep -aqF "[e1000e] link up, 1000 Mb/s full duplex" "$SERIAL"; then
+        echo "PASS: netd logged the 82574L's link: 1000 Mb/s, full duplex"
+    else
+        grep -a "\[e1000e\] link" "$SERIAL" | head -3
+        echo "FAIL: netd did not log the e1000e's link speed and duplex"
         rc=1
     fi
 }
