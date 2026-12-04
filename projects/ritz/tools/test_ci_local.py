@@ -20,6 +20,7 @@ Run with:
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -673,14 +674,57 @@ def test_parallel_overlap_holds_under_cpu_load(tmp_path, monkeypatch):
                 p.wait()
 
 
+def _wait_until_dead(pid: int, timeout: float) -> tuple[bool, float]:
+    """Poll until `pid` is no longer running; return (gone, seconds_waited)."""
+    start = time.monotonic()
+    while time.monotonic() - start < timeout:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True, time.monotonic() - start
+        except PermissionError:  # exists, but not ours to signal
+            pass
+        time.sleep(0.01)
+    return False, time.monotonic() - start
+
+
 @pytest.mark.integration
 def test_parallel_fail_fast_kills_the_other_job(tmp_path, monkeypatch, capsys):
+    """AGAST #5632: observe beta's process, never race a fixed sleep.
+
+    alpha fails at once, so the kill can land before beta's step has started
+    -- the window where a signal inherited from pytest is swallowed.  beta
+    records its pid and then blocks far longer than the kill path's grace, so
+    a survivor is observed as a still-live pid (or, if the kill landed before
+    the first command, as the recorded cancellation) rather than by a race
+    against a fixed sleep.
+    """
+    pidfile = tmp_path / "beta.pid"
     marker = tmp_path / "beta-ran"
-    _two_jobs(tmp_path, monkeypatch, a="exit 1", b=f"sleep 5; touch {marker}")
+    # Renamed into place so a reader never sees a partial pid.
+    b = (f"echo $$ > {pidfile}.tmp; mv {pidfile}.tmp {pidfile}; "
+         f"sleep 30; touch {marker}")
+    _two_jobs(tmp_path, monkeypatch, a="exit 1", b=b)
+    monkeypatch.setenv("RZ_CI_LOCAL_KILL_GRACE_S", "2")
+
+    t0 = time.monotonic()
     assert ci_local.main(
         ["--parallel", "--fail-fast", "--job", "alpha", "--job", "beta"]) == 1
-    # beta's step touches the marker only after 5 s; a killed group never does.
-    assert not marker.exists(), "--fail-fast did not kill the other job's group"
+    wall = time.monotonic() - t0
+
+    assert not marker.exists(), (
+        f"beta ran to completion after the failure: {marker} exists")
+    if pidfile.is_file():
+        # beta's shell had started; its process must be gone now.
+        beta_pid = int(pidfile.read_text())
+        gone, waited = _wait_until_dead(beta_pid, timeout=10)
+        assert gone, (
+            f"--fail-fast did not kill beta's process group: pid {beta_pid} "
+            f"was still alive {waited:.1f}s after ci_local returned "
+            f"(wall {wall:.1f}s)")
+    # Either way, the run must record beta as cancelled -- a killed step is
+    # never silently dropped from the summary.
+    assert wall < 30, f"fail-fast wall time was {wall:.1f}s, not a quick cancel"
     out = capsys.readouterr().out
     assert "failed:\n  - [alpha] A (exit 1)" in out
     assert "cancelled" in out and "[beta]" in out
